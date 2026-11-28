@@ -32,7 +32,7 @@
 #define JUG_FLIGHT   1.00    /* how long a ball is in the air */
 #define JUG_CYCLE    (3.0 * JUG_SLOT)   /* each ball is thrown every 1.5 s */
 #define JUG_ARM_PER  1.00    /* a hand throws, and scoops, once a second */
-#define JUG_APEX     2.40    /* rise of a 1.0 s throw; gravity follows */
+#define JUG_APEX     3.20    /* rise of a 1.0 s throw; gravity follows */
 #define JUG_G        (8.0 * JUG_APEX / (JUG_FLIGHT * JUG_FLIGHT))
 #define JUG_SUBSTEPS 4       /* 240 Hz integration for a 60 Hz frame */
 #define JUG_DT       (1.0 / (60.0 * JUG_SUBSTEPS))
@@ -40,7 +40,7 @@
 #define JUG_ARM_MAX    64
 #define JUG_ARM_LIFT   0.30   /* radians of swing about x: up/down */
 #define JUG_ARM_SWEEP  0.12   /* radians about z: forward/back, 90 deg out of phase */
-#define JUG_BODY_AMP   0.18   /* how far the body rises */
+#define JUG_BODY_AMP   0.26   /* how far the body rises (knee travels half) */
 #define JUG_BODY_PER   1.00
 #define JUG_BALL_LIFT  0.18   /* ball height above the hand centre */
 
@@ -59,6 +59,7 @@ static double jug_rest[JUG_MAX_SPHERES * 3];
 static int    jug_leg_first[4];
 static int    jug_leg_count[4];
 static int    jug_leg_n;
+static double jug_leg_hip = 2.9;
 
 static int    jug_arm_n;
 static int    jug_arm_first[2];
@@ -83,6 +84,10 @@ static int jug_stage = 1;
 static double jug_stage_alt = 8.0;      /* added to robot.dat's altitude, degrees */
 static double jug_stage_focal = 25.0;
 static double jug_stage_z = -2.2;    /* camera height offset, scene units */
+static int    jug_orbit = 1;         /* slowly circle the juggler */
+static double jug_orbit_rate = 5.0;  /* degrees per second (~72 s per turn) */
+static double jug_orbit_radius = 10.8;
+static int    jug_orbit_ready = 0;
 
 static void jug_sim_step(double dt);
 
@@ -117,6 +122,20 @@ static double jug_body_z(double t) {
     double u = t / JUG_BODY_PER;
     u -= floor(u);
     return JUG_BODY_AMP * 0.5 * (1.0 + cos(2.0 * JUG_PI * u));
+}
+
+/* Our contribution to a 1987 classic: the camera walks around the juggler. The
+ * orbited camera looks at the chest, so the figure stays centred while the
+ * checkerboard and the reflections sweep past. */
+static void jug_update_camera(void) {
+    double th, R = jug_orbit_radius;
+    if (!jug_stage) return;
+    if (!jug_orbit) return;
+    th = atan2(-4.0, -10.0) + (jug_orbit_rate * JUG_PI / 180.0) * jug_t;
+    rt_camera_lookat(&jug_obs,
+                     R * cos(th), R * sin(th), 4.0 - 0.7,
+                     0.0, 0.0, 4.0);
+    jug_orbit_ready = 1;
 }
 
 static void jug_hand_pos(int h, double t, double *out) {
@@ -163,9 +182,9 @@ static int jug_init(const char *dat) {
         for (k = 0; k < 3; k++) jug_rest[i * 3 + k] = jug_world.sp[i].pos[k];
     }
 
-    /* Legs: objects that start near the hips and reach the floor; they stay
-     * planted while the upper body bobs. */
+    /* Legs: objects that start near the hips and reach the floor. */
     jug_leg_n = 0;
+    jug_leg_hip = 0.0;
     for (i = 0; i < rt_scene_objects() && jug_leg_n < 4; i++) {
         int first = rt_scene_obj_first(i);
         int n = rt_scene_obj_count(i);
@@ -176,6 +195,7 @@ static int jug_init(const char *dat) {
             jug_leg_first[jug_leg_n] = first;
             jug_leg_count[jug_leg_n] = n;
             jug_leg_n++;
+            if (s0->pos[2] > jug_leg_hip) jug_leg_hip = s0->pos[2];
         }
     }
 
@@ -224,6 +244,7 @@ static int jug_init(const char *dat) {
         jug_bv[i * 3 + 0] = jug_bv[i * 3 + 1] = jug_bv[i * 3 + 2] = 0.0;
     }
     for (i = 0; i < (int)(3.0 / JUG_DT); i++) jug_sim_step(JUG_DT);
+    jug_update_camera();
 
     jug_ready = 1;
     return 1;
@@ -233,6 +254,9 @@ static void jug_pose_reset(void) {
     int i, k;
     for (i = 0; i < jug_world.numsp; i++)
         for (k = 0; k < 3; k++) jug_world.sp[i].pos[k] = jug_rest[i * 3 + k];
+    jug_t = 0.0;
+    jug_orbit_ready = 0;
+    jug_update_camera();
 }
 
 /* First slot strictly after t with index congruent to b mod 3. */
@@ -299,6 +323,7 @@ static void jug_animate(void) {
     if (jug_balls <= 0 || jug_arm_n < 2) return;
     for (i = 0; i < JUG_SUBSTEPS; i++) jug_sim_step(JUG_DT);
 
+    jug_update_camera();
     dz = jug_body_z(jug_t);
 
     /* Upper body: rest pose lifted by the bob. Legs stay put. */
@@ -307,9 +332,20 @@ static void jug_animate(void) {
         for (k = 0; k < 3; k++) jug_world.sp[i].pos[k] = jug_rest[i * 3 + k];
         jug_world.sp[i].pos[2] += dz;
     }
-    for (b = 0; b < jug_leg_n; b++)
-        for (i = jug_leg_first[b]; i < jug_leg_first[b] + jug_leg_count[b]; i++)
-            jug_world.sp[i].pos[2] = jug_rest[i * 3 + 2];
+    /* Legs: the hip rides the bob and the foot stays planted, so the knee rises
+     * and falls by half of it. A linear taper down the chain is exactly that. */
+    for (b = 0; b < jug_leg_n; b++) {
+        for (i = jug_leg_first[b]; i < jug_leg_first[b] + jug_leg_count[b]; i++) {
+            double z = jug_rest[i * 3 + 2];
+            double tpar;
+            if (jug_leg_hip > 1e-6) tpar = (jug_leg_hip - z) / jug_leg_hip;
+            else tpar = 1.0;
+            if (tpar < 0.0) tpar = 0.0;
+            if (tpar > 1.0) tpar = 1.0;
+            /* cubic taper: the knee rises almost with the hip, the foot stays */
+            jug_world.sp[i].pos[2] = z + dz * (1.0 - tpar * tpar * tpar);
+        }
+    }
 
     for (b = 0; b < jug_arm_n; b++) {
         double tx, ty;

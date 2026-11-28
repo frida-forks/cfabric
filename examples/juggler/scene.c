@@ -207,6 +207,23 @@ static void rt_camera_stage(struct rt_observer *o, double alt_delta, double foca
     rt_camera_basis(o, o->nx, o->ny);
 }
 
+/* Point the observer at `target` from `pos`, keeping the focal length and pixel
+ * scale already set up. Used by the orbiting animation camera. */
+static void rt_camera_lookat(struct rt_observer *o,
+                             double px, double py, double pz,
+                             double tx, double ty, double tz) {
+    double dx = tx - px, dy = ty - py, dz = tz - pz;
+    double len = sqrt(dx * dx + dy * dy + dz * dz);
+    double h;
+    if (len < 1e-9) return;
+    dx /= len; dy /= len; dz /= len;
+    h = sqrt(dx * dx + dy * dy);
+    o->obspos[0] = px; o->obspos[1] = py; o->obspos[2] = pz;
+    o->viewdir[0] = dx; o->viewdir[1] = dy; o->viewdir[2] = dz;
+    o->uhat[0] = dy / h; o->uhat[1] = -dx / h; o->uhat[2] = 0.0;
+    o->vhat[0] = -dx * dz / h; o->vhat[1] = -dy * dz / h; o->vhat[2] = h;
+}
+
 /* Parse rt_scene_text into w. Returns 1 on success. */
 static int rt_scene_parse(struct rt_world *w, struct rt_observer *o,
                           int nx, int ny) {

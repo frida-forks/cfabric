@@ -36,13 +36,15 @@ stub `setup()` and the HAM encoder) are exactly the parts reimplemented here.
    ships, and the rendered frame is the test.
 2. **Mirror recursion is bounded** at 32 bounces. The original had no limit.
    The deepest bounce observed on the shipped scene is 6.
-3. **The animation camera is staged.** `robot.dat`'s `-10°` is a still-life
-   framing: a ball thrown above the head leaves the frame. The animated demo
+3. **The animation camera is staged, and it orbits.** `robot.dat`'s `-10°` is a
+   still-life framing: a ball thrown above the head leaves the frame. The demo
    drops the camera to waist height (`z 3.3`), levels it to `-2°` and uses focal
-   25, which puts the horizon near the middle of the frame and leaves room for
-   the arc — the framing the 1987 animation actually used. Position offset,
-   altitude and focal are the only changes; azimuth, scene and renderer are
-   untouched, and `juggler_cli --dat-camera` renders Graham's exact still view.
+   25, which puts the horizon near the middle and leaves room for the arc — the
+   framing the 1987 animation used. On top of that the camera **circles the
+   juggler** at 5°/s (72 s per revolution), which is our addition to the classic:
+   the checkerboard, the shadow and the reflections sweep past while the figure
+   stays centred. `--orbit-rate` sets the speed and `--no-orbit` pins it;
+   `juggler_cli --dat-camera` still renders Graham's exact still view.
 4. **The animation is ours, and it is simulated.** The 24 per-frame scene files
    of the original were never published — only the static `robot.dat` pose.
    The pattern is a three-ball **cascade**: a throw every 0.5 s alternating
@@ -51,11 +53,16 @@ stub `setup()` and the HAM encoder) are exactly the parts reimplemented here.
    arrangement the original shows. Flight is integrated under gravity
    (semi-implicit Euler, 240 Hz) and the release velocity is solved so the ball
    meets the receiving hand at the scheduled arrival.
+   Every throw arcs **over the head** (apex 3.2 units above the hand, so the two
+   crossing balls pass with 0.3 units of clearance over the head) — there is no
+   low pass between the hands any more.
    A carried ball is never parked: each hand traces a small ellipse (0.30 rad of
    lift, 0.12 rad of sweep, a quarter period apart), so the ball it holds keeps
    moving for its whole dwell. The figure bobs as well — torso, head and arms
-   ride 0.18 units up on every beat while the legs stay planted — and the hands
-   aim the throws from wherever that puts them.
+   ride 0.26 units up on every beat — and the **legs bend**: the hip follows the
+   bob and the foot stays planted, with a cubic taper down the chain, so the knee
+   rises and falls by roughly half the bob. The hands aim the throws from
+   wherever that puts them.
 5. **HAM is approximated.** `--ham` quantises each channel to the 15 levels of a
    4-bit DAC with a 2×2 ordered dither. The real HAM-6 mode encoded
    "modify one channel of the previous pixel" in the Denise chip, not in this

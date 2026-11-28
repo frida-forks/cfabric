@@ -48,6 +48,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--cam-alt") == 0 && i + 1 < argc) jug_stage_alt = atof(argv[++i]);
         else if (strcmp(argv[i], "--cam-focal") == 0 && i + 1 < argc) jug_stage_focal = atof(argv[++i]);
         else if (strcmp(argv[i], "--cam-z") == 0 && i + 1 < argc) jug_stage_z = atof(argv[++i]);
+        else if (strcmp(argv[i], "--no-orbit") == 0) jug_orbit = 0;
+        else if (strcmp(argv[i], "--orbit-rate") == 0 && i + 1 < argc) jug_orbit_rate = atof(argv[++i]);
         else if (strcmp(argv[i], "--trace") == 0) trace = 1;
         else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) ppm = argv[++i];
         else if (strcmp(argv[i], "--dat") == 0 && i + 1 < argc) dat = argv[++i];
