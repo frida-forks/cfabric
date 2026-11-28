@@ -50,6 +50,17 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--cam-z") == 0 && i + 1 < argc) jug_stage_z = atof(argv[++i]);
         else if (strcmp(argv[i], "--no-orbit") == 0) jug_orbit = 0;
         else if (strcmp(argv[i], "--orbit-rate") == 0 && i + 1 < argc) jug_orbit_rate = atof(argv[++i]);
+        else if (strcmp(argv[i], "--orbit-swing") == 0) {
+            /* bare flag = 40 degrees; "--orbit-swing X" sets the amplitude */
+            jug_orbit_swing = 40.0;
+            if (i + 1 < argc) {
+                const char *n = argv[i + 1];
+                if ((n[0] >= '0' && n[0] <= '9') || n[0] == '.' ||
+                    ((n[0] == '-' || n[0] == '+') && (n[1] == '.' ||
+                     (n[1] >= '0' && n[1] <= '9'))))
+                    jug_orbit_swing = atof(argv[++i]);
+            }
+        }
         else if (strcmp(argv[i], "--trace") == 0) trace = 1;
         else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) ppm = argv[++i];
         else if (strcmp(argv[i], "--dat") == 0 && i + 1 < argc) dat = argv[++i];

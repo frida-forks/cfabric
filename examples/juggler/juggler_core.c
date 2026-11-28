@@ -105,6 +105,8 @@ static double jug_stage_focal = 23.0;
 static double jug_stage_z = -2.2;    /* camera height offset, scene units */
 static int    jug_orbit = 1;         /* slowly circle the juggler */
 static double jug_orbit_rate = 5.0;  /* degrees per second (~72 s per turn) */
+static double jug_orbit_swing = 0.0; /* >0: swing +-this many degrees instead
+                                      * of a full revolution */
 static double jug_orbit_radius = 11.8;
 static int    jug_orbit_ready = 0;
 
@@ -151,7 +153,15 @@ static void jug_update_camera(void) {
     double th, R = jug_orbit_radius;
     if (!jug_stage) return;
     if (!jug_orbit) return;
-    th = atan2(-4.0, -10.0) + (jug_orbit_rate * JUG_PI / 180.0) * jug_t;
+    /* Full revolution by default (unchanged math); a swing value oscillates
+     * around the classic three-quarter view instead, so the pattern reads
+     * clearly at all times. */
+    double base = atan2(-4.0, -10.0);
+    if (jug_orbit_swing > 0.0)
+        th = base + (jug_orbit_swing *
+                     sin((jug_orbit_rate * JUG_PI / 180.0) * jug_t)) * JUG_PI / 180.0;
+    else
+        th = base + (jug_orbit_rate * JUG_PI / 180.0) * jug_t;
     rt_camera_lookat(&jug_obs,
                      R * cos(th), R * sin(th), 4.0 - 0.7,
                      0.0, 0.0, 4.0);

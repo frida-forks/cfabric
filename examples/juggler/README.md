@@ -43,8 +43,9 @@ stub `setup()` and the HAM encoder) are exactly the parts reimplemented here.
    framing the 1987 animation used. On top of that the camera **circles the
    juggler** at 5°/s (72 s per revolution), which is our addition to the classic:
    the checkerboard, the shadow and the reflections sweep past while the figure
-   stays centred. `--orbit-rate` sets the speed and `--no-orbit` pins it;
-   `juggler_cli --dat-camera` still renders Graham's exact still view.
+   stays centred. `--orbit-rate` sets the speed and `--no-orbit` pins it, and `--orbit-swing` (bare flag = 40, or `--orbit-swing X`)
+   swings ±X° around the classic three-quarter view instead of a full revolution
+   so the pattern reads clearly the whole time; `juggler_cli --dat-camera` --dat-camera` still renders Graham's exact still view.
 4. **The animation is ours, and it is simulated.** The 24 per-frame scene files
    of the original were never published — only the static `robot.dat` pose.
    All three balls run **one closed circuit, one after the other**: the right
