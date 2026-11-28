@@ -1,16 +1,23 @@
-/* SDL2 window host for CFabric-compiled tigr.
+/* SDL2 window host for a CFabric-compiled TIGR cart.
  *
- * CFabric compiles the tigr CPU rasteriser into native code (see tigr_demo.c);
- * this host is ordinary C compiled by clang and does nothing but put pixels on
- * screen. All SDL calls stay on the host side, so no SDL struct/union ever
- * crosses into JIT code and the rendered function stays pure computation.
+ * The host is ordinary C compiled by clang. At startup it reads the vendored
+ * tigr sources plus tigr_cart.c, concatenates them (dropping #include lines so
+ * no path resolution is needed), hands the result to CFabric's JIT, and then
+ * blits the cart's framebuffer into an SDL texture every frame. All SDL calls
+ * stay on the host side, so no SDL struct crosses into JIT'd code and the cart
+ * itself stays pure computation (the same cart runs on bare-metal RISC-V).
  *
- * Build:
- *   clang -O2 -I../.. -o tigr_sdl tigr_sdl.c -L/opt/homebrew/lib -lSDL2 -Wl,-rpath,/opt/homebrew/lib
- *   (or: brew install sdl2)
+ * Build (from the repository root):
+ *   clang -O2 -Iinclude -Iexamples/tigr -I/opt/homebrew/include/SDL2 \
+ *         -DTIGR_DIR='"<abs path>/examples/tigr"' \
+ *         -o tigr_sdl examples/tigr/tigr_sdl.c \
+ *         -L. -lcfabric -L/opt/homebrew/lib -lSDL2 \
+ *         -Wl,-rpath,<abs path> -Wl,-rpath,/opt/homebrew/lib
+ *   (or just: make demo-tigr-window)
+ *
  * Run:
  *   ./tigr_sdl            # 60 fps, ESC or window close to quit
- *   ./tigr_sdl 5          # render 5 frames headless and exit (CI friendly)
+ *   ./tigr_sdl 3          # headless: render 3 frames, print a hash, exit
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,63 +25,82 @@
 
 #include <SDL.h>
 
-#include "../../include/cfabric.h"
+#define TIGR_HEADLESS
+#include "tigr.h"
 
-#define W 320
-#define H 240
-#define SCALE 3
+#include "cfabric.h"
 
-/* The CFabric-compiled tigr scene: fills a WxH BGRA buffer, returns a checksum. */
-static const char *CART =
-    "static unsigned frame_count;\n"
-    "static void put(unsigned *px, unsigned x, unsigned y, unsigned c) {\n"
-    "    if (x < 320u && y < 240u) px[y * 320u + x] = c;\n"
-    "}\n"
-    "unsigned render(unsigned *px, unsigned t) {\n"
-    "    unsigned bg = 0xff241c18u;\n"          /* 0xAARRGGBB (little endian: BGRA in mem) */
-    "    for (unsigned i = 0; i < 320u * 240u; i++) px[i] = bg;\n"
-    "    /* moving box */\n"
-    "    unsigned bx = (t * 3u) % 288u;\n"
-    "    for (unsigned y = 0; y < 48u; y++)\n"
-    "        for (unsigned x = 0; x < 32u; x++)\n"
-    "            put(px, bx + x, 40u + y, 0xff40b0f0u);\n"
-    "    /* circle sweep */\n"
-    "    for (unsigned a = 0; a < 360u; a += 3u) {\n"
-    "        int dx = (int)(t * 2u + a) % 120 - 60;\n"
-    "        unsigned cx = (unsigned)(160 + (dx * dx) / 90 - 40);\n"
-    "        put(px, cx, (a / 3u) % 240u, 0xff30d060u);\n"
-    "    }\n"
-    "    /* scanline gradient */\n"
-    "    for (unsigned y = 0; y < 240u; y++)\n"
-    "        for (unsigned x = 0; x < 320u; x += 8u)\n"
-    "            put(px, x, y, 0xff000000u | ((x * 255u / 320u) << 16) | ((y * 255u / 240u)));\n"
-    "    frame_count++;\n"
-    "    return frame_count;\n"
-    "}\n";
+#ifndef TIGR_DIR
+#define TIGR_DIR "examples/tigr"
+#endif
 
-typedef unsigned (*render_fn)(unsigned *, unsigned);
+static const char *PARTS[] = {
+    "tigr.h", "tigr_internal.h", "tigr_bitmaps.c", "tigr_utils.c", "tigr_cart.c"
+};
+
+/* Reads the tigr sources into one translation unit, stripping #include lines:
+ * the cart includes "tigr.h" / "tigr_internal.h" itself and those are already
+ * in the concatenation, and CFabric resolves quoted includes relative to the
+ * source file (which does not exist here — we compile from memory). */
+static char *build_source(void) {
+    size_t cap = 1 << 20, len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return NULL;
+    /* The JIT'd translation unit has no platform backend either. */
+    memcpy(buf, "#define TIGR_HEADLESS\n", 22);
+    len = 22;
+    for (size_t p = 0; p < sizeof(PARTS) / sizeof(PARTS[0]); p++) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/%s", TIGR_DIR, PARTS[p]);
+        FILE *f = fopen(path, "rb");
+        if (!f) { fprintf(stderr, "cannot open %s\n", path); free(buf); return NULL; }
+        char line[4096];
+        while (fgets(line, sizeof(line), f)) {
+            /* Drop quoted includes (the files are already concatenated above);
+             * keep <system.h> includes so CFabric injects its virtual headers. */
+            if (strncmp(line, "#include \"", 10) == 0) continue;
+            size_t n = strlen(line);
+            if (len + n + 1 >= cap) break;
+            memcpy(buf + len, line, n);
+            len += n;
+        }
+        fclose(f);
+        if (len + 1 < cap) buf[len++] = '\n';
+    }
+    buf[len] = '\0';
+    return buf;
+}
+
+typedef Tigr *(*frame_fn)(unsigned);
 
 int main(int argc, char **argv) {
     int max_frames = (argc > 1) ? atoi(argv[1]) : 0;   /* 0 = run until quit */
 
-    if (cf_compile(CART) != 0) {
-        fprintf(stderr, "CFabric compile failed\n");
+    char *src = build_source();
+    if (!src) return 1;
+    if (cf_compile(src) != 0) {
+        fprintf(stderr, "CFabric compile failed: %s\n", cf_last_error());
+        free(src);
         return 1;
     }
-    render_fn render = (render_fn)cf_get_fn("render");
-    if (!render) {
-        fprintf(stderr, "render() not found\n");
-        return 1;
-    }
+    free(src);
 
-    static unsigned px[W * H];
+    frame_fn frame = (frame_fn)cf_get_fn("frame");
+    if (!frame) { fprintf(stderr, "frame() not found\n"); return 1; }
+
+    int W = 320, H = 240, SCALE = 3;
+
     if (max_frames > 0) {
         /* Headless: no window, no SDL init — just prove the render path works. */
-        unsigned chk = 0;
-        for (int i = 0; i < max_frames; i++) chk = render(px, (unsigned)i);
+        Tigr *t = NULL;
+        for (int i = 0; i < max_frames; i++) t = frame((unsigned)i);
+        if (!t) { fprintf(stderr, "frame() returned NULL\n"); return 1; }
         unsigned long long h = 0xcbf29ce484222325ULL;
-        for (int i = 0; i < W * H; i++) { h ^= px[i]; h *= 0x100000001b3ULL; }
-        printf("tigr_sdl headless frames=%u hash=0x%016llx\n", chk, h);
+        for (int i = 0; i < t->w * t->h; i++) {
+            unsigned v = *(unsigned *)&t->pix[i];
+            h ^= v; h *= 0x100000001b3ULL;
+        }
+        printf("tigr_sdl headless frames=%d %dx%d hash=0x%016llx\n", max_frames, t->w, t->h, h);
         return 0;
     }
 
@@ -82,10 +108,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
-    SDL_Window *win = SDL_CreateWindow("CFabric x tigr (SDL2)",
+    SDL_Window *win = SDL_CreateWindow("CFabric x tigr",
                                        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                        W * SCALE, H * SCALE, SDL_WINDOW_SHOWN);
     if (!win) { fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError()); SDL_Quit(); return 1; }
+
     SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!ren) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
     SDL_Texture *tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
@@ -93,15 +120,16 @@ int main(int argc, char **argv) {
     if (!ren || !tex) { fprintf(stderr, "SDL renderer/texture: %s\n", SDL_GetError()); SDL_Quit(); return 1; }
 
     int quit = 0;
-    unsigned t = 0;
+    unsigned tick = 0;
     while (!quit) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_QUIT) quit = 1;
             else if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE) quit = 1;
         }
-        render(px, t++);
-        SDL_UpdateTexture(tex, NULL, px, W * 4);
+        Tigr *t = frame(tick++);
+        if (!t) break;
+        SDL_UpdateTexture(tex, NULL, t->pix, W * 4);
         SDL_RenderClear(ren);
         SDL_RenderCopy(ren, tex, NULL, NULL);
         SDL_RenderPresent(ren);
@@ -111,6 +139,5 @@ int main(int argc, char **argv) {
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
     SDL_Quit();
-    cf_reset_globals();
     return 0;
 }

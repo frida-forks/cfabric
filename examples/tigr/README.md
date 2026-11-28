@@ -14,23 +14,37 @@ The vendored files are unmodified upstream copies:
 | `tigr_internal.h` | 155 | backend-facing structs (GL/X11/Win32 parts are `#if`'d out) |
 | `tigr_bitmaps.c` | 405 | the rasteriser: clear/fill/line/rect/circle/plot/blit/clip |
 | `tigr_utils.c` | 141 | UTF-8 helpers + `tigrReadFile` |
-| `tigr_demo.c` | 73 | CFabric demo: builds a scene, hashes it, writes a PPM |
-| `tigr_sdl.c` | 118 | clang+SDL2 host that blits the framebuffer to a window |
+| `tigr_demo.c` | 73 | static scene: hash + PPM, diffed against clang in `make test` |
+| `tigr_cart.c` | 78 | animated tigr cart (blits, tint, clip) for the window |
+| `tigr_sdl.c` | 168 | clang+SDL2 host: compiles the cart with CFabric and blits `Tigr::pix` |
 
 ## Run it
 
-```sh
-# Rasterise, print an FNV-1a hash of the 320x240 framebuffer, write a PPM
-./cfabric examples/tigr/tigr_demo.c
-open tigr_demo.ppm          # or: qlmanage -p tigr_demo.ppm
+From the repository root, two commands:
 
-# Same scene in a window (SDL2 host, ordinary C compiled by clang)
-brew install sdl2           # if needed
-clang -O2 -I../.. -I/opt/homebrew/include/SDL2 -o tigr_sdl tigr_sdl.c \
-      -L../.. -lcfabric -L/opt/homebrew/lib -lSDL2 \
-      -Wl,-rpath,../.. -Wl,-rpath,/opt/homebrew/lib
-./tigr_sdl                  # 60 fps, ESC to quit
-./tigr_sdl 3                # headless: render 3 frames and exit (CI)
+```sh
+make demo-tigr          # rasterise a scene -> tigr_demo.ppm (+ printed FNV hash)
+open tigr_demo.ppm      # or: qlmanage -p tigr_demo.ppm
+
+make demo-tigr-window   # build the SDL2 host, compile the cart with CFabric,
+                        # and open a 960x720 window at 60 fps (ESC quits)
+```
+
+`make demo-tigr-window` needs SDL2 (`brew install sdl2`). It builds the host with
+clang, and the host then **compiles `tigr_cart.c` with CFabric at startup** —
+the window is showing JIT-compiled tigr rasterisation, not a pre-baked image.
+
+Manual equivalents (same thing without make):
+
+```sh
+./cfabric examples/tigr/tigr_demo.c
+
+clang -O2 -Iinclude -Iexamples/tigr -I/opt/homebrew/include/SDL2 \
+      -DTIGR_DIR="\"$PWD/examples/tigr\"" -o tigr_sdl examples/tigr/tigr_sdl.c \
+      -L$PWD -lcfabric -L/opt/homebrew/lib -lSDL2 \
+      -Wl,-rpath,$PWD -Wl,-rpath,/opt/homebrew/lib
+./tigr_sdl              # window, ESC to quit
+./tigr_sdl 3            # headless: 3 frames + framebuffer hash, no window
 ```
 
 `make test` runs `tests/test_tigr.py`, which compiles the demo with both CFabric

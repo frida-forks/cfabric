@@ -76,7 +76,10 @@ def test_sdl_host_headless():
     src = os.path.join(ROOT, "examples", "tigr", "tigr_sdl.c")
     with tempfile.TemporaryDirectory() as td:
         binp = os.path.join(td, "tigr_sdl")
-        r = run([cc, "-O2", "-I" + ROOT, "-I" + sdl_inc, "-o", binp, src,
+        tigr_dir = os.path.join(ROOT, "examples", "tigr")
+        r = run([cc, "-O2", "-I" + os.path.join(ROOT, "include"),
+                 "-I" + tigr_dir, "-I" + sdl_inc,
+                 '-DTIGR_DIR="%s"' % tigr_dir, "-o", binp, src,
                  "-L" + ROOT, "-lcfabric", "-L/opt/homebrew/lib", "-lSDL2",
                  "-Wl,-rpath," + ROOT, "-Wl,-rpath,/opt/homebrew/lib"])
         if r.returncode != 0:

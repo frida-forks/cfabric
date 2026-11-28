@@ -45,7 +45,7 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test bench bench-rv64 bench-examples
+.PHONY: all lib x64 clean test bench bench-rv64 bench-examples demo-tigr demo-tigr-window
 
 all: $(TARGET) $(LIB_TARGET)
 
@@ -97,5 +97,21 @@ bench-rv64: all
 bench-examples: all
 	python3 bench/examples_matrix.py
 
+# --- TIGR demo (real 2D rasteriser, see examples/tigr/README.md) ---
+TIGR_DIR  := $(CURDIR)/examples/tigr
+SDL2_DIR  := $(shell brew --prefix sdl2 2>/dev/null || echo /opt/homebrew)
+
+demo-tigr: all
+	$(TIGR_DEMO_PRE) ./cfabric examples/tigr/tigr_demo.c
+	@echo "wrote tigr_demo.ppm  (open tigr_demo.ppm)"
+
+demo-tigr-window: all
+	$(CC) -O2 -Iinclude -Iexamples/tigr -I$(SDL2_DIR)/include/SDL2 \
+	      -DTIGR_DIR='"$(TIGR_DIR)"' -o tigr_sdl examples/tigr/tigr_sdl.c \
+	      -L$(CURDIR) -lcfabric -L$(SDL2_DIR)/lib -lSDL2 \
+	      -Wl,-rpath,$(CURDIR) -Wl,-rpath,$(SDL2_DIR)/lib
+	@echo "running tigr_sdl (ESC to quit)..."
+	./tigr_sdl
+
 clean:
-	rm -rf build build_x64 $(TARGET) $(LIB_TARGET) cfabric-x64 libcfabric-x64.dylib
+	rm -rf build build_x64 $(TARGET) $(LIB_TARGET) cfabric-x64 libcfabric-x64.dylib tigr_sdl tigr_demo.ppm

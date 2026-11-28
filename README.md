@@ -108,15 +108,13 @@ arch -x86_64 ./cfabric-x64 --stats examples/sudoku_dlx.c
 
 ### 1b. Real libraries: the TIGR rasteriser (`examples/tigr`)
 ```sh
-# tigr's backend-free core (TIGR_HEADLESS): 1,067 lines of unmodified 2D
-# rasteriser. CFabric output is byte-identical to clang's (hash + full PPM).
-./cfabric examples/tigr/tigr_demo.c     # -> tigr_demo.ppm
-clang -O2 -I. -I/opt/homebrew/include/SDL2 -o tigr_sdl examples/tigr/tigr_sdl.c \
-      -L. -lcfabric -L/opt/homebrew/lib -lSDL2 -Wl,-rpath,. -Wl,-rpath,/opt/homebrew/lib
-./tigr_sdl                              # same scene in an SDL2 window, 60 fps
+make demo-tigr          # 1,067 lines of unmodified tigr -> tigr_demo.ppm
+                        # (output is byte-identical to clang's: hash + full PPM)
+make demo-tigr-window   # SDL2 window; the host compiles tigr_cart.c with CFabric
+                        # at startup and blits TIGR's framebuffer at 60 fps
 ```
-Compiling it required four real compiler fixes (struct parameters/returns by
-value, `(*p) = v` lvalues, the ARM64 9th-argument ABI, and missing virtual
+Compiling it required five real compiler fixes (struct parameters and returns by
+value, `(*p) = v` lvalues, the AAPCS64 9th-argument ABI, and missing virtual
 `<stdio.h>` declarations) — see [`examples/tigr/README.md`](examples/tigr/README.md).
 
 ### 2. Embeddable Micro-JIT (`libcfabric`)
