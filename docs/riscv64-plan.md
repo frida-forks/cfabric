@@ -110,6 +110,8 @@ Also worth knowing (compiler limits, unrelated to RV64): 2-D array decay (`mat[0
 - Compile+link: **4.4 ms** vs 88.8 ms (GCC `-O2`) and 250.9 ms (Clang `-O2`).
 - All five engines produced **bit-identical checksums on 9/9 benchmarks**, which additionally cross-validates this backend against two independent compilers.
 
+The five **example programs** were benchmarked the same way: 1.22×–1.80× of the best GCC/Clang RV64 build on instructions retired (Quick Sort closest at 1.22×, Sudoku MRV furthest at 1.80×), 4.5–6.2 ms compile time, and byte-identical output for all five. See `bench/examples_matrix.py` (`make bench-examples`).
+
 The full tables and caveats (instructions ≠ cycles; QEMU TCG; no TinyCC for RISC-V) live in [`docs/performance.md`](../docs/performance.md).
 
 ## 6. Untested / unreachable by construction

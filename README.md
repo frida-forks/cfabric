@@ -59,6 +59,20 @@ No RISC-V hardware is available here, so every engine is booted as a freestandin
 
 CFabric lands within **1.27× of Clang `-O2`** and **1.47× of GCC `-O2`** on instructions retired, **wins Prime Sieve outright**, compiles **20×–57× faster** (4.4 ms vs 89 ms / 251 ms), and all five engines produce **bit-identical checksums on 9/9 benchmarks**. The outlier is Collatz (2.76×): RV64IMAFD has no `csel`, so the branchless MUX costs 5 extra instructions per step where GCC simply branches. Full methodology, image-size table and caveats: [`docs/performance.md`](docs/performance.md#4-risc-v-64-bit-rv64imafd--bare-metal-qemu-matrix); reproduce with `make bench-rv64`.
 
+### Example Programs (end-to-end, ARM64)
+
+The five flagship programs in `examples/` (real `main()`, `printf`, `malloc`) rather than isolated kernels. Execution time is the minimum of 25 process runs with the ~2.4 ms macOS process-startup constant subtracted. Reproduce with `make bench-examples`; full ARM64/x86-64/RV64 tables are in [`docs/performance.md` §5](docs/performance.md#5-example-programs--end-to-end-compile--execution).
+
+| Example | **CFabric compile** | **CFabric run** | Clang `-O3` compile | Clang `-O3` run | CFabric run vs `-O3` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **raytracer** (320×200, `f64`) | **0.77 ms** | **2.40 ms** | 94 ms | 2.88 ms | **0.83×** |
+| **sort_merge** (N=100k) | **0.47 ms** | 4.90 ms | 97 ms | **4.51 ms** | 1.08× |
+| **sort_quick** (N=100k ×3) | **0.40 ms** | **8.30 ms** | 90 ms | 9.48 ms | **0.88×** |
+| **sudoku** (3 puzzles) | **1.27 ms** | **2.18 ms** | 153 ms | 3.51 ms | **0.62×** |
+| **sudoku_dlx** (4 hard) | **1.90 ms** | 5.68 ms | 245 ms | **4.29 ms** | 1.32× |
+
+All five also produce byte-identical output when compiled for RV64 and booted under QEMU, and land at 1.22×–1.80× of the best GCC/Clang RV64 build on instructions retired.
+
 ### Compiler Overview
 
 | Dimension | **CFabric** | **TinyCC (`mob`)** | **Clang 21 (`-O3`)** |
@@ -144,6 +158,7 @@ make test   # Runs 15 ARM64 + 15 x86-64 differential tests vs clang -O2, libcfab
             # and a 24-kernel RV64 bare-metal differential suite vs clang -O2!
 make bench  # Runs CFabric vs TinyCC vs Clang (-O0/-O3) across both host ISAs
 make bench-rv64  # CFabric vs GCC vs Clang on RV64, bare-metal under QEMU
+make bench-examples  # examples/ end-to-end: compile + execution on all three ISAs
 ```
 
 See [`docs/architecture.md`](docs/architecture.md) for the IR, tri-ISA register partition, and lowering specification, and [`docs/performance.md`](docs/performance.md) for full CFabric vs. TinyCC vs. Clang benchmarks.

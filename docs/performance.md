@@ -125,7 +125,57 @@ There is no RISC-V hardware and no `qemu-riscv64` user-mode emulator on this hos
 
 ---
 
-## 5. Key Takeaways
+## 5. Example Programs — End-to-End (compile + execution)
+
+Sections 1–4 measure isolated kernels. This section runs the **five flagship programs in `examples/`** (each a complete `main()` with `printf`/`malloc`) through CFabric, Clang and GCC on all three ISAs. Reproduce with `make bench-examples` ([`bench/examples_matrix.py`](../bench/examples_matrix.py)); raw output in [`bench/examples_results.txt`](../bench/examples_results.txt).
+
+**Methodology**
+- **Native (ARM64, x86-64)**: real compile + real execution time. Execution is the **minimum of 25 process runs** with the **process-startup constant subtracted** (a do-nothing binary built and launched the same way: ≈2.4 ms on ARM64, ≈12 ms for `arch -x86_64`/Rosetta). Without that correction macOS dyld startup alone would dominate these 2–10 ms programs. CFabric's execution time comes from its in-process `--stats` measurement, which excludes startup by construction.
+- **RV64**: compile time plus **instructions retired**, measured in-guest from `mtime` under `-icount shift=0` (1 tick = 100 instructions, see §4). The examples' libc surface is shimmed (`printf` → a fixed-arity formatter, `malloc` → a static bump arena, `sqrt` → `fsqrt.d`, `floor` → one shared helper).
+- **Correctness gate**: the shimmed RV64 output is hashed (FNV-1a 64) and compared with the native program's stdout — **all five match byte-for-byte** (36 to 999 characters).
+
+### 5.1 ARM64 native (Apple M1)
+
+| Example | **CFabric compile** | **CFabric exec** | Clang `-O0` compile | Clang `-O0` exec* | Clang `-O3` compile | Clang `-O3` exec* | CFabric exec vs `-O3` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **raytracer** (320×200, `f64`) | **0.77 ms** | **2.40 ms** | 103 ms | 8.10 ms | 94 ms | 2.88 ms | **0.83×** |
+| **sort_merge** (N=100k) | **0.47 ms** | 4.90 ms | 61 ms | 12.45 ms | 97 ms | **4.51 ms** | 1.08× |
+| **sort_quick** (N=100k ×3) | **0.40 ms** | **8.30 ms** | 67 ms | 16.02 ms | 90 ms | 9.48 ms | **0.88×** |
+| **sudoku** (3 puzzles) | **1.27 ms** | **2.18 ms** | 84 ms | 7.33 ms | 153 ms | 3.51 ms | **0.62×** |
+| **sudoku_dlx** (4 hard) | **1.90 ms** | 5.68 ms | 66 ms | 11.94 ms | 245 ms | **4.29 ms** | 1.32× |
+
+### 5.2 x86-64 native (SysV AMD64 via Rosetta 2)
+
+| Example | **CFabric compile** | **CFabric exec** | Clang `-O3` compile | Clang `-O3` exec* | CFabric exec vs `-O3` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **raytracer** | **4.09 ms** | 5.31 ms | 78 ms | **3.10 ms** | 1.71× |
+| **sort_merge** | **3.94 ms** | **6.24 ms** | 94 ms | 6.34 ms | **0.98×** |
+| **sort_quick** | **3.74 ms** | **8.54 ms** | 91 ms | 8.79 ms | **0.97×** |
+| **sudoku** | **5.50 ms** | **3.00 ms** | 101 ms | 3.02 ms | **0.99×** |
+| **sudoku_dlx** | **5.41 ms** | 6.45 ms | 209 ms | **4.93 ms** | 1.31× |
+
+<sub>\* net of the startup constant; Rosetta subtracts ~12 ms, so this column carries roughly ±20% run-to-run noise. It is indicative, not a precise split.</sub>
+
+### 5.3 RV64 bare metal (QEMU virt)
+
+| Example | **CFabric compile** | GCC `-O2` | GCC `-O3` | Clang `-O2` | Clang `-O3` | **CFabric instr** | GCC `-O2` | GCC `-O3` | Clang `-O2` | Clang `-O3` | vs best |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **raytracer** | **5.5 ms** | 121 ms | 152 ms | 232 ms | 242 ms | 36.65M | 29.77M | **25.01M** | 28.42M | 28.42M | 1.465× |
+| **sort_merge** | **4.5 ms** | 122 ms | 187 ms | 268 ms | 275 ms | 52.26M | 34.08M | **33.23M** | 37.36M | 34.79M | 1.573× |
+| **sort_quick** | **5.4 ms** | 102 ms | 122 ms | 236 ms | 297 ms | 51.75M | **42.27M** | 42.35M | 42.67M | 42.69M | 1.224× |
+| **sudoku** | **4.6 ms** | 123 ms | 280 ms | 260 ms | 268 ms | 29.04M | 16.82M | **16.13M** | 18.94M | 18.19M | 1.800× |
+| **sudoku_dlx** | **6.2 ms** | 255 ms | 631 ms | 306 ms | 341 ms | 64.53M | 46.86M | **37.12M** | 70.66M | 66.80M | 1.739× |
+
+### 5.4 What the examples say
+
+1. **Compile speed is the headline**: 0.4–1.9 ms per example on ARM64 versus 61–245 ms for Clang (≈80–250×) and 102–631 ms for GCC on RV64 (≈20–100×). That gap is end-to-end and includes linking for the reference compilers.
+2. **ARM64 execution lands at 0.62×–1.32× of Clang `-O3`** — CFabric is *faster* on the raytracer, Quick Sort and both Sudoku programs, and 8–32% slower on Merge Sort and DLX. This matches the kernel matrix (§1): CFabric is at `-O3` parity on real programs too, not just microbenchmarks.
+3. **x86-64 is at parity on three of five** (0.97×–0.99×) and 1.3–1.7× slower on DLX and the FP-heavy raytracer — the same shape as the kernel matrix, where the raytracer kernel is 1.90× slower than `-O3` on x86-64.
+4. **RV64 sits at 1.22×–1.80× of the best reference** on instructions retired, with Quick Sort closest (1.22×) and Sudoku MRV furthest (1.80×); compile time is 4.5–6.2 ms versus 102–631 ms. All five programs produce **byte-identical output** to the native runs.
+
+---
+
+## 6. Key Takeaways
 
 1. **95.0% of Clang `-O3` speed on ARM64 (91.7% on x86-64) at 145×–465× faster compile time**: Under hot-P-core batched benchmarking with identical C99 source and identical `CLOCK_MONOTONIC` timing, CFabric achieves a **1.052× geometric mean vs. Clang `-O3` on ARM64** (beating `-O3` on **Sudoku MRV `0.83×`**, **Raytracer `0.88×`**, **Quick Sort `0.98×`**, and **Mandelbrot `0.99×`**, and tying **Collatz `1.00×`**) and **1.090× vs. Clang `-O3` on x86-64** (beating `-O3` on **Sudoku MRV `0.89×`**, **Merge Sort `0.90×`**, **Prime Sieve `0.94×`**, and **Quick Sort `0.96×`**).
 2. **Beats TinyCC 18/18 across both ISAs**: CFabric executes **1.37×–5.01× faster than TinyCC on ARM64** (**2.40× geomean**) and **1.24×–3.95× faster on x86-64** (**1.94× geomean**), while compiling **6×–48× faster than `tcc -run`** and shipping in a smaller single multi-target binary (`293 KB` `-Os` vs. `~400 KB` single-arch `tcc`).
