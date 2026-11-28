@@ -1,0 +1,543 @@
+/* ============================================================================
+ * CFabric — Shared Constants, 16-Byte FPGA Circuit Netlist IR & Static State
+ * Zero heap allocation inside the entire compiler pipeline.
+ * ============================================================================ */
+#ifndef CFABRIC_IR_H
+#define CFABRIC_IR_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <setjmp.h>
+
+/* --- Static Table Capacities --- */
+#define SRC_BUF_SIZE      1048576   /* 1 MB source / preprocessed buffer */
+#define MAX_TOKENS        131072    /* 128K tokens * 16B = 2 MB */
+#define MAX_NODES         65534     /* 64K-2 netlist nodes (u16 before WIRE_NONE) */
+#define MAX_CONSTS        32768     /* 32K 64-bit constants (int64 / f64 / f32) */
+#define STR_POOL_SIZE     131072    /* 128 KB string literals */
+#define MAX_CORES         512       /* Up to 512 C functions (IP Cores) */
+#define MAX_LABELS        16384     /* Control-flow labels */
+#define MAX_FIXUPS        16384     /* Forward branch/call patch entries */
+#define MAX_LOCALS        128       /* Up to 128 local variables per function */
+#define MAX_GLOBALS       256       /* Up to 256 global/static variables */
+#define MAX_EXTERNS       256       /* Up to 256 external libc/host functions */
+#define MAX_USER_SYMS     256       /* Up to 256 cf_add_symbol() host bindings */
+#define MAX_STRUCTS       128       /* Up to 128 struct definitions */
+#define MAX_STRUCT_FIELDS 32        /* Up to 32 fields per struct */
+#define MAX_TYPEDEFS      256       /* Up to 256 typedef aliases */
+#define MAX_ENUMS         512       /* Up to 512 enum constants */
+#define MAX_MACROS        512       /* Up to 512 #define object-like macros */
+#define MAX_INC_DIRS      8         /* Up to 8 -I include search paths */
+#define JIT_BUF_SIZE      4194304   /* 4 MB executable JIT fabric slab */
+#define DATA_ARENA_SIZE   16777216  /* 16 MB lazy-paged global/static data arena */
+
+#define WIRE_NONE         0xFFFFu
+#define REG_NONE          0xFFu
+#define REG_SPILLED       0xFEu
+
+/* Target Architectures */
+#define ARCH_ARM64        0
+#define ARCH_X64          1
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define HOST_ARCH         ARCH_ARM64
+#elif defined(__x86_64__) || defined(_M_X64)
+#define HOST_ARCH         ARCH_X64
+#else
+#error "CFabric requires an ARM64 (AArch64) or x86-64 host"
+#endif
+
+/* CLI Flags */
+#define CLI_DUMP_NETLIST  (1u << 0)
+#define CLI_DUMP_DISASM   (1u << 1)
+#define CLI_DUMP_STATS    (1u << 2)
+#define CLI_INLINE_CODE   (1u << 3)
+#define CLI_BARE_METAL    (1u << 4)
+#define CLI_VERILOG       (1u << 5)
+
+/* ============================================================================
+ * Token Struct (16 bytes)
+ * ============================================================================ */
+typedef struct {
+    uint16_t kind;
+    uint16_t len;
+    uint32_t line;
+    int64_t  val;     /* int64 / f64 bit-pattern / ptr-offset into src_buf or str_pool */
+} Token;
+
+enum TokKind {
+    TOK_EOF = 0,
+    TOK_INT,          /* val = int64 value, len = suffix flags (1=U, 2=L/LL) */
+    TOK_FLOAT,        /* val = f64 bits, len = 1 if 'f' suffix (f32) else 0 */
+    TOK_CHAR,         /* val = char byte */
+    TOK_STR,          /* val = offset into g_cf.str_pool, len = byte length (excl NUL) */
+    TOK_IDENT,        /* val = offset into g_cf.pp_buf, len = ident len */
+
+    /* Keywords */
+    TOK_KW_VOID = 10,
+    TOK_KW_BOOL,
+    TOK_KW_CHAR,
+    TOK_KW_SHORT,
+    TOK_KW_INT,
+    TOK_KW_LONG,
+    TOK_KW_SIGNED,
+    TOK_KW_UNSIGNED,
+    TOK_KW_FLOAT,
+    TOK_KW_DOUBLE,
+    TOK_KW_STRUCT,
+    TOK_KW_ENUM,
+    TOK_KW_TYPEDEF,
+    TOK_KW_CONST,
+    TOK_KW_STATIC,
+    TOK_KW_EXTERN,
+    TOK_KW_INLINE,
+    TOK_KW_RESTRICT,
+    TOK_KW_VOLATILE,
+    TOK_KW_IF,
+    TOK_KW_ELSE,
+    TOK_KW_WHILE,
+    TOK_KW_DO,
+    TOK_KW_FOR,
+    TOK_KW_SWITCH,
+    TOK_KW_CASE,
+    TOK_KW_DEFAULT,
+    TOK_KW_BREAK,
+    TOK_KW_CONTINUE,
+    TOK_KW_RETURN,
+    TOK_KW_SIZEOF,
+    TOK_KW_TRUE,
+    TOK_KW_FALSE,
+    TOK_KW_NULL,
+
+    /* Single-char punctuation & operators */
+    TOK_LPAREN = 60,
+    TOK_RPAREN,
+    TOK_LBRACE,
+    TOK_RBRACE,
+    TOK_LBRACK,
+    TOK_RBRACK,
+    TOK_SEMI,
+    TOK_COMMA,
+    TOK_DOT,
+    TOK_COLON,
+    TOK_QUEST,
+    TOK_PLUS,
+    TOK_MINUS,
+    TOK_STAR,
+    TOK_SLASH,
+    TOK_PERCENT,
+    TOK_AMP,
+    TOK_PIPE,
+    TOK_CARET,
+    TOK_TILDE,
+    TOK_BANG,
+    TOK_ASSIGN,
+    TOK_LT,
+    TOK_GT,
+
+    /* Multi-char operators */
+    TOK_ARROW = 90,   /* -> */
+    TOK_INC,          /* ++ */
+    TOK_DEC,          /* -- */
+    TOK_LSHIFT,       /* << */
+    TOK_RSHIFT,       /* >> */
+    TOK_LE,           /* <= */
+    TOK_GE,           /* >= */
+    TOK_EQ,           /* == */
+    TOK_NE,           /* != */
+    TOK_LAND,         /* && */
+    TOK_LOR,          /* || */
+    TOK_PLUSEQ,       /* += */
+    TOK_MINUSEQ,      /* -= */
+    TOK_STAREQ,       /* *= */
+    TOK_SLASHEQ,      /* /= */
+    TOK_PERCENTEQ,    /* %= */
+    TOK_AMPEQ,        /* &= */
+    TOK_PIPEEQ,       /* |= */
+    TOK_CARETEQ,      /* ^= */
+    TOK_LSHIFTEQ,     /* <<= */
+    TOK_RSHIFTEQ,     /* >>= */
+    TOK_ELLIPSIS      /* ... */
+};
+
+/* ============================================================================
+ * 16-Byte Flat FPGA Circuit Netlist Node
+ * ============================================================================ */
+#define FLAG_LIVE    0x01u
+#define FLAG_PURE    0x02u
+#define FLAG_NONNEG  0x04u
+#define FLAG_BOOL    0x08u
+#define FLAG_PINNED  0x10u
+#define FLAG_DEAD    0x20u
+#define FLAG_FLOAT   0x40u   /* Wire carries FP value (d-reg/xmm-reg) */
+#define FLAG_F32     0x80u   /* Combined with FLAG_FLOAT: 32-bit float (else f64) */
+
+typedef struct {
+    uint8_t  op;
+    uint8_t  flags;
+    uint8_t  reg;     /* 0..31 GPR, 32..63 FP/XMM, REG_SPILLED, REG_NONE */
+    uint8_t  aux;     /* CC_*, shift/scale, mem_kind|scale, arg_reg_idx */
+    uint16_t in0;
+    uint16_t in1;
+    uint16_t in2;
+    uint16_t next;    /* spill slot, imm2, vararg_slot, or extra count */
+    int32_t  imm;     /* const_pool idx, byte offset, label_id, slot, core/extern id */
+} Node;
+
+/* Physical register encoding helpers */
+#define REG_IS_FP(r)     ((r) >= 32 && (r) < 64)
+#define REG_FP_NUM(r)    ((r) - 32)
+#define REG_MAKE_FP(n)   ((uint8_t)(32 + (n)))
+
+/* Condition Codes (portable across ARM64, x86-64, Verilog) */
+enum CondCode {
+    CC_EQ = 0,        /* == */
+    CC_NE = 1,        /* != */
+    CC_LT = 2,        /* <  (signed) */
+    CC_LE = 3,        /* <= (signed) */
+    CC_GT = 4,        /* >  (signed) */
+    CC_GE = 5,        /* >= (signed) */
+    CC_LO = 6,        /* <  (unsigned) */
+    CC_LS = 7,        /* <= (unsigned) */
+    CC_HI = 8,        /* >  (unsigned) */
+    CC_HS = 9         /* >= (unsigned) */
+};
+
+/* Memory width & signedness kinds (stored in aux & 0x0F of OP_MEM_LD/ST) */
+enum MemKind {
+    MEM_I8  = 0,
+    MEM_U8  = 1,
+    MEM_I16 = 2,
+    MEM_U16 = 3,
+    MEM_I32 = 4,
+    MEM_U32 = 5,
+    MEM_I64 = 6,
+    MEM_F32 = 7,
+    MEM_F64 = 8
+};
+
+#define MEM_AUX(kind, scale)  ((uint8_t)(((kind) & 0x0F) | (((scale) & 0x03) << 4)))
+#define MEM_AUX_KIND(aux)     ((aux) & 0x0F)
+#define MEM_AUX_SCALE(aux)    (((aux) >> 4) & 0x03)
+
+/* Netlist Opcodes */
+enum NetOp {
+    OP_NOP = 0,
+    OP_CONST,         /* imm = const_pool idx */
+    OP_COPY,          /* in0 */
+
+    /* Combinational Integer LUT Ops (pure) */
+    OP_ADD,
+    OP_SUB,
+    OP_MUL,
+    OP_SDIV,          /* C signed truncating division */
+    OP_SMOD,          /* C signed remainder */
+    OP_UDIV,          /* C unsigned division */
+    OP_UMOD,          /* C unsigned remainder */
+    OP_AND,
+    OP_OR,
+    OP_XOR,
+    OP_SHL,
+    OP_ASR,           /* signed arithmetic right shift */
+    OP_LSR,           /* unsigned logical right shift */
+    OP_NEG,
+    OP_BITNOT,
+    OP_LNOT,
+    OP_ABS,
+    OP_CMP,           /* in0 <aux:CC> in1 -> 0/1 */
+
+    /* Width Sign / Zero Extensions (pure) */
+    OP_SXTB,
+    OP_SXTH,
+    OP_SXTW,
+    OP_UXTB,
+    OP_UXTH,
+    OP_UXTW,
+
+    /* FPGA Branchless MUX, DSP Slices & Immediate Peepholes (pure) */
+    OP_MUX,           /* in2 ? in0 : in1 (int, f32, or f64) */
+    OP_MUX_CMP_IMM,   /* (in2 <aux:CC> imm) ? in0 : in1 */
+    OP_DSP_MADD,      /* in0 * in1 + in2 */
+    OP_DSP_MSUB,      /* in2 - in0 * in1 */
+    OP_DSP_ADD_SHL,   /* in0 + (in1 << aux) */
+    OP_SHL_IMM,       /* in0 << aux */
+    OP_ASR_IMM,       /* in0 >>s aux */
+    OP_LSR_IMM,       /* in0 >>u aux */
+    OP_AND_IMM,       /* in0 & const[imm] */
+    OP_ADD_IMM,       /* in0 + imm */
+    OP_SUB_IMM,       /* in0 - imm */
+    OP_CMP_IMM,       /* in0 <aux:CC> imm -> 0/1 */
+
+    /* IEEE-754 Floating-Point Hardware Ops (pure; FLAG_FLOAT [+ FLAG_F32]) */
+    OP_FADD,
+    OP_FSUB,
+    OP_FMUL,
+    OP_FDIV,
+    OP_FNEG,
+    OP_FABS,
+    OP_FSQRT,
+    OP_FFLOOR,
+    OP_FCMP,          /* in0 <aux:CC> in1 -> int 0/1 */
+    OP_DSP_FMADD,     /* in0 * in1 + in2 */
+    OP_DSP_FMSUB,     /* in2 - in0 * in1 */
+    OP_ITOF,          /* signed int64 -> f64/f32 */
+    OP_UTOF,          /* unsigned uint64 -> f64/f32 */
+    OP_FTOI,          /* f64/f32 -> signed int64 (trunc) */
+    OP_FTOU,          /* f64/f32 -> unsigned uint64 (trunc) */
+    OP_F32_TO_F64,
+    OP_F64_TO_F32,
+
+    /* Flip-Flops (Local Variables) */
+    OP_FFLOP_RD,      /* imm = local_slot */
+    OP_FFLOP_WR,      /* imm = local_slot, in0 = wire */
+
+    /* Addresses & Typed Memory */
+    OP_STACK_ADDR,    /* imm = offset within core's local_mem frame */
+    OP_GLOB_ADDR,     /* imm = byte offset within g_cf.data_arena */
+    OP_STR_ADDR,      /* imm = byte offset within g_cf.str_pool */
+    OP_MEM_LD,        /* in0 = base, in1 = idx/WIRE_NONE, imm = off, aux = MEM_AUX */
+    OP_MEM_ST,        /* in0 = base, in1 = idx/WIRE_NONE, in2 = val, imm = off, aux = MEM_AUX */
+
+    /* Control Flow & IP Cores */
+    OP_LABEL,         /* imm = label_id */
+    OP_JMP,           /* imm = label_id */
+    OP_BRZ,           /* if in0 == 0 goto label[imm] */
+    OP_BRNZ,          /* if in0 != 0 goto label[imm] */
+    OP_BR_CMP,        /* if (in0 <aux:CC> in1) goto label[imm] */
+    OP_BR_CMP_IMM,    /* if (in0 <aux:CC> (int16_t)next) goto label[imm] */
+    OP_BR_FCMP,       /* if (fp in0 <aux:CC> in1) goto label[imm] */
+    OP_ARG,           /* in0 = val, aux = reg_idx, next = vararg_slot(0xFFFF if fixed), flags = FLOAT/F32 */
+    OP_CORE_CALL,     /* imm = core_id, aux = (nfp<<4)|nint, next = nvarargs */
+    OP_CORE_TAIL,     /* imm = core_id, aux = (nfp<<4)|nint */
+    OP_EXTERN_CALL,   /* imm = extern_id, aux = (nfp<<4)|nint, next = nvarargs */
+    OP_RET,           /* in0 = return wire or WIRE_NONE */
+
+    /* Bare-Metal MMIO & CPU Intrinsics */
+    OP_PEEK8,
+    OP_PEEK32,
+    OP_PEEK64,
+    OP_POKE8,
+    OP_POKE32,
+    OP_POKE64,
+    OP_INB,
+    OP_OUTB,
+    OP_OUTW,
+    OP_TIMER_TICKS,
+    OP_TIMER_FREQ,
+    OP_WFI,
+    OP_POWEROFF,
+
+    OP_COUNT
+};
+
+/* ============================================================================
+ * Compact C99 Type System Representation
+ * ============================================================================ */
+enum BaseType {
+    TY_VOID = 0,
+    TY_BOOL,
+    TY_I8,
+    TY_U8,
+    TY_I16,
+    TY_U16,
+    TY_I32,
+    TY_U32,
+    TY_I64,
+    TY_U64,
+    TY_F32,
+    TY_F64,
+    TY_STRUCT_BASE = 16   /* 16 .. 16 + MAX_STRUCTS - 1 */
+};
+
+typedef struct {
+    uint8_t  base;        /* enum BaseType or TY_STRUCT_BASE + struct_id */
+    uint8_t  ptr_depth;   /* 0 = value, 1 = T*, 2 = T**, ... */
+    uint16_t is_array;    /* 1 if array type (decays to pointer in rvalue) */
+    uint32_t array_len;   /* element count when is_array == 1 (supports multi-dim via elem_stride) */
+    uint32_t inner_len;   /* 2nd dim length for 2D arrays T[M][N] (0 for 1D) */
+} CType;
+
+static inline bool ty_is_float(CType t) {
+    return t.ptr_depth == 0 && !t.is_array && (t.base == TY_F32 || t.base == TY_F64);
+}
+static inline bool ty_is_f32(CType t) {
+    return t.ptr_depth == 0 && !t.is_array && t.base == TY_F32;
+}
+static inline bool ty_is_ptr_or_arr(CType t) {
+    return t.ptr_depth > 0 || t.is_array != 0;
+}
+static inline bool ty_is_unsigned(CType t) {
+    if (t.ptr_depth > 0 || t.is_array) return true;
+    return t.base == TY_BOOL || t.base == TY_U8 || t.base == TY_U16 ||
+           t.base == TY_U32  || t.base == TY_U64;
+}
+static inline bool ty_is_struct(CType t) {
+    return t.ptr_depth == 0 && !t.is_array && t.base >= TY_STRUCT_BASE;
+}
+
+/* ============================================================================
+ * Metadata Structs (Struct, Global, Extern, IP Core)
+ * ============================================================================ */
+typedef struct {
+    char     name[48];
+    CType    type;
+    uint32_t offset;
+} StructField;
+
+typedef struct {
+    char        name[48];
+    uint32_t    size;
+    uint32_t    align;
+    uint16_t    num_fields;
+    uint16_t    defined;
+    StructField fields[MAX_STRUCT_FIELDS];
+} StructDef;
+
+typedef struct {
+    char     name[48];
+    CType    type;
+    uint32_t data_off;
+    uint32_t byte_size;
+    uint8_t  has_init;
+    int64_t  init_val;
+} GlobalVar;
+
+typedef struct {
+    char     name[64];
+    CType    ret_type;
+    CType    param_types[16];
+    uint8_t  num_params;
+    uint8_t  is_variadic;
+    void    *resolved_addr;
+} ExternFn;
+
+typedef struct {
+    char     name[64];
+    void    *addr;
+} UserSym;
+
+typedef struct {
+    char     name[64];
+    CType    ret_type;
+    CType    param_types[16];
+    uint8_t  num_params;
+    uint8_t  is_defined;
+    uint8_t  has_calls;
+    uint8_t  is_static;
+    uint32_t start_node;
+    uint32_t end_node;
+    uint16_t num_int_flops;    /* Integer Flip-Flop slots used */
+    uint16_t num_fp_flops;     /* FP Flip-Flop slots used */
+    uint16_t num_spills;       /* Spilled combinational wires */
+    uint16_t pad;
+    uint32_t local_mem_bytes;  /* Stack bytes for &local, local arrays & structs */
+    uint32_t jit_offset;       /* Byte offset of prologue in jit_buf */
+    uint32_t body_offset;      /* Byte offset right after prologue for tail-call */
+    /* Per-slot FP/F32 metadata for Flip-Flop bank mapping */
+    uint8_t  flop_is_fp[MAX_LOCALS];
+    uint8_t  flop_is_f32[MAX_LOCALS];
+    uint8_t  flop_bank_slot[MAX_LOCALS]; /* 0..num_int_flops-1 or 0..num_fp_flops-1 */
+    uint16_t num_locals;
+} IPCore;
+
+/* ============================================================================
+ * Master Static Compiler State (Zero Malloc!)
+ * ============================================================================ */
+typedef struct {
+    /* Source & Preprocessed Buffer */
+    char     src_buf[SRC_BUF_SIZE];
+    char     pp_buf[SRC_BUF_SIZE];
+    uint32_t pp_len;
+
+    /* Tokens */
+    Token    tokens[MAX_TOKENS];
+    uint32_t tok_count;
+
+    /* Flat 16-Byte Circuit Netlist */
+    Node     nodes[MAX_NODES];
+    uint32_t node_count;
+    int64_t  consts[MAX_CONSTS];
+    uint32_t const_count;
+    char     str_pool[STR_POOL_SIZE];
+    uint32_t str_used;
+    uint32_t label_count;
+
+    /* Program Symbol & Type Tables */
+    StructDef structs[MAX_STRUCTS];
+    uint32_t  struct_count;
+    GlobalVar globals[MAX_GLOBALS];
+    uint32_t  global_count;
+    uint32_t  data_used;
+    ExternFn  externs[MAX_EXTERNS];
+    uint32_t  extern_count;
+    IPCore    cores[MAX_CORES];
+    uint32_t  core_count;
+    int32_t   init_core_id;    /* Core initializing non-zero globals, or -1 */
+    int32_t   main_core_id;    /* Entry core (`main` or `kmain`), or -1 */
+
+    /* Persistent Host Bindings (survive across cf_compile calls) */
+    UserSym   user_syms[MAX_USER_SYMS];
+    uint32_t  user_sym_count;
+
+    /* Include search paths & CLI -D macros */
+    char      inc_dirs[MAX_INC_DIRS][256];
+    uint32_t  inc_dir_count;
+    char      base_dir[256];
+    char      cli_defs_name[64][64];
+    char      cli_defs_val[64][128];
+    uint32_t  cli_def_count;
+
+    /* JIT & Data Fabric Arenas */
+    uint8_t  *jit_slab_base;
+    uint8_t  *jit_slab_cur;
+    uint8_t  *jit_buf;
+    uint32_t  jit_len;
+    uint8_t  *data_arena;
+
+    /* Compilation Config & Telemetry */
+    uint32_t  cli_flags;
+    int       target_arch;
+    int64_t   compile_ns;
+    int64_t   exec_ns;
+    uint32_t  stat_const_fold;
+    uint32_t  stat_dsp_fusions;
+    uint32_t  stat_mux_gates;
+    uint32_t  stat_tail_calls;
+    uint32_t  stat_dead_pruned;
+    uint32_t  stat_nodes_live;
+
+    /* Error Trapping for libcfabric */
+    int       lib_mode;
+    jmp_buf   err_jmpbuf;
+    char      last_err[512];
+} CFState;
+
+extern CFState g_cf;
+
+/* --- Cross-Module Pipeline Entry Points --- */
+int      cf_fabric_init(void);
+void     cf_fabric_write_enable(void);
+void     cf_fabric_exec_enable(void);
+void     cf_fabric_flush_icache(void *ptr, size_t len);
+int64_t  cf_now_ns(void);
+void     cf_die(int line, const char *fmt, ...);
+void    *cf_resolve_extern(const char *name);
+
+void     cf_lex_and_preprocess(const char *src);
+void     cf_synth_program(void);
+uint32_t cf_type_size(CType t);
+uint32_t cf_type_align(CType t);
+void     cf_opt_netlist(void);
+void     cf_pnr_allocate(int target_arch);
+
+void     cf_bitstream_emit_arm64(void);
+void     cf_bitstream_emit_x64(void);
+uint32_t cf_bm_arm64_emit_stub(uint8_t *buf, uint32_t *main_bl_off, uint32_t *str_off_patch);
+void     cf_bm_x64_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
+                             uint32_t entry_off, const uint8_t *str_pool, uint32_t str_len);
+void     cf_verilog_emit(int out_fd);
+
+int      cf_compile_pipeline(const char *src);
+
+#endif /* CFABRIC_IR_H */

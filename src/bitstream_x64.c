@@ -1,0 +1,1152 @@
+/* ============================================================================
+ * CFabric — Direct x86-64 (SysV AMD64) Machine-Code Bitstream Generator
+ * Emits raw x86-64 bytes straight into g_cf.jit_buf:
+ *   - Callee-saved GPR Flip-Flops: rbx, r12..r15 (5 pinned)
+ *   - Leaf-core XMM Flip-Flops: xmm4..xmm11 (8 pinned, zero stack traffic!)
+ *   - Hardware slices: cmovcc (branchless MUX), lea [base + idx*(1<<k)],
+ *     SSE2/SSE4.1 native xmm FP ops (100% compatible with all x86-64 & Rosetta 2)
+ *   - Conflict-free SysV AMD64 call staging (guarantees 16B rsp alignment & al=#xmm)
+ * ============================================================================ */
+#include "cfabric_ir.h"
+
+#include <string.h>
+
+/* x86-64 GPR indices */
+enum X64Reg {
+    X_RAX = 0, X_RCX = 1, X_RDX = 2, X_RBX = 3,
+    X_RSP = 4, X_RBP = 5, X_RSI = 6, X_RDI = 7,
+    X_R8  = 8, X_R9  = 9, X_R10 = 10, X_R11 = 11,
+    X_R12 = 12, X_R13 = 13, X_R14 = 14, X_R15 = 15
+};
+
+static const uint8_t X64_INT_PIN[5] = { X_RBX, X_R12, X_R13, X_R14, X_R15 };
+static const uint8_t X64_ARG_GPR[6] = { X_RDI, X_RSI, X_RDX, X_RCX, X_R8, X_R9 };
+
+enum X64FixKind {
+    XFIX_LBL_REL32 = 0,
+    XFIX_CORE_REL32,
+    XFIX_TAIL_REL32
+};
+
+typedef struct {
+    uint32_t patch_off;
+    uint32_t kind;
+    uint32_t target_id;
+} X64Fixup;
+
+static uint32_t s_off;
+static X64Fixup s_fixups[MAX_FIXUPS];
+static uint32_t s_fix_cnt;
+static uint32_t s_lbl_off[MAX_LABELS];
+
+/* Per-core RBP-negative frame offsets (everything addressed as [rbp - off]) */
+static int32_t  s_extra_int_off;   /* extra int flops > 5 */
+static int32_t  s_extra_fp_off;    /* extra/non-leaf fp flops */
+static int32_t  s_spill_off;       /* spilled combinational wires */
+static int32_t  s_local_mem_off;   /* &local, local arrays, structs */
+static uint32_t s_sub_rsp;         /* total bytes subtracted from rsp after pushes */
+static int      s_n_int_saved;
+static int      s_n_fp_pinned;
+static uint32_t s_epi_lbl;
+
+/* Bare-metal x86-64 physical RAM addresses */
+#define BM_X64_GLOBALS_ADDR 0x00400000ULL
+#define BM_X64_STR_BASE     0x00180000ULL /* strings copied here by bm_x64.c */
+
+/* --- Low-Level Byte Emitters --- */
+static inline void eb(uint8_t b) {
+    if (s_off + 1 > JIT_BUF_SIZE) cf_die(0, "x86-64 JIT buffer overflow");
+    g_cf.jit_buf[s_off++] = b;
+}
+
+static inline void e32(uint32_t v) {
+    if (s_off + 4 > JIT_BUF_SIZE) cf_die(0, "x86-64 JIT buffer overflow");
+    memcpy(g_cf.jit_buf + s_off, &v, 4);
+    s_off += 4;
+}
+
+static inline void e64(uint64_t v) {
+    if (s_off + 8 > JIT_BUF_SIZE) cf_die(0, "x86-64 JIT buffer overflow");
+    memcpy(g_cf.jit_buf + s_off, &v, 8);
+    s_off += 8;
+}
+
+static void add_xfix(uint32_t kind, uint32_t target_id) {
+    if (s_fix_cnt >= MAX_FIXUPS) cf_die(0, "x86-64 fixup overflow");
+    s_fixups[s_fix_cnt].patch_off = s_off;
+    s_fixups[s_fix_cnt].kind      = kind;
+    s_fixups[s_fix_cnt].target_id = target_id;
+    s_fix_cnt++;
+    e32(0);
+}
+
+static inline void rex(bool w, int r, int x, int b) {
+    uint8_t v = 0x40u | (w ? 8u : 0u) | ((r & 8) ? 4u : 0u) | ((x & 8) ? 2u : 0u) | ((b & 8) ? 1u : 0u);
+    if (v != 0x40u) eb(v);
+}
+
+static inline void rex_force(bool w, int r, int x, int b) {
+    eb((uint8_t)(0x40u | (w ? 8u : 0u) | ((r & 8) ? 4u : 0u) | ((x & 8) ? 2u : 0u) | ((b & 8) ? 1u : 0u)));
+}
+
+static inline void modrm_rr(int reg, int rm) {
+    eb((uint8_t)(0xC0u | ((reg & 7) << 3) | (rm & 7)));
+}
+
+/* Unified ModR/M + SIB + disp emitter for [base + disp] or [base + idx*(1<<scale) + disp] */
+static void modrm_mem(int reg, int base, int idx, int scale, int32_t disp) {
+    int mod;
+    if (disp == 0 && (base & 7) != 5) mod = 0;
+    else if (disp >= -128 && disp <= 127) mod = 1;
+    else mod = 2;
+
+    if (idx >= 0) {
+        eb((uint8_t)((mod << 6) | ((reg & 7) << 3) | 4)); /* rm=4 -> SIB */
+        eb((uint8_t)(((scale & 3) << 6) | ((idx & 7) << 3) | (base & 7)));
+    } else if ((base & 7) == 4) {
+        /* rsp / r12 requires SIB with index=4 (none) */
+        eb((uint8_t)((mod << 6) | ((reg & 7) << 3) | 4));
+        eb((uint8_t)(0x20u | (base & 7)));
+    } else {
+        eb((uint8_t)((mod << 6) | ((reg & 7) << 3) | (base & 7)));
+    }
+
+    if (mod == 1) eb((uint8_t)(int8_t)disp);
+    else if (mod == 2) e32((uint32_t)disp);
+}
+
+static uint8_t x64_int_cc(uint8_t cc) {
+    switch (cc) {
+    case CC_EQ: return 0x4; /* E  */
+    case CC_NE: return 0x5; /* NE */
+    case CC_LT: return 0xC; /* L  */
+    case CC_LE: return 0xE; /* LE */
+    case CC_GT: return 0xF; /* G  */
+    case CC_GE: return 0xD; /* GE */
+    case CC_LO: return 0x2; /* B  */
+    case CC_LS: return 0x6; /* BE */
+    case CC_HI: return 0x7; /* A  */
+    case CC_HS: return 0x3; /* AE */
+    default:    return 0x5;
+    }
+}
+
+static uint8_t x64_fp_cc(uint8_t cc) {
+    switch (cc) {
+    case CC_EQ: return 0x4; /* E  */
+    case CC_NE: return 0x5; /* NE */
+    case CC_LT: return 0x2; /* B  */
+    case CC_LE: return 0x6; /* BE */
+    case CC_GT: return 0x7; /* A  */
+    case CC_GE: return 0x3; /* AE */
+    default:    return 0x5;
+    }
+}
+
+/* --- Core x86-64 Instruction Helpers --- */
+static void x_mov_rr(int dst, int src) {
+    if (dst == src) return;
+    rex(true, src, 0, dst);
+    eb(0x89);
+    modrm_rr(src, dst);
+}
+
+static void x_mov_ri64(int dst, uint64_t val) {
+    if (val == 0) {
+        /* xor r32, r32 (clears upper 32 bits too!) */
+        rex(false, dst, 0, dst);
+        eb(0x31);
+        modrm_rr(dst, dst);
+    } else if (val <= 0x7FFFFFFFULL) {
+        /* mov r32, imm32 (zero-extends to 64-bit!) */
+        rex(false, 0, 0, dst);
+        eb((uint8_t)(0xB8 + (dst & 7)));
+        e32((uint32_t)val);
+    } else if ((int64_t)val >= -2147483648LL && (int64_t)val <= 2147483647LL) {
+        /* mov r/m64, sign-ext imm32 */
+        rex(true, 0, 0, dst);
+        eb(0xC7);
+        modrm_rr(0, dst);
+        e32((uint32_t)(int32_t)val);
+    } else {
+        /* movabs r64, imm64 */
+        rex(true, 0, 0, dst);
+        eb((uint8_t)(0xB8 + (dst & 7)));
+        e64(val);
+    }
+}
+
+static void x_ldr_rbp(int dst, int32_t neg_off) {
+    rex(true, dst, 0, X_RBP);
+    eb(0x8B);
+    modrm_mem(dst, X_RBP, -1, 0, -neg_off);
+}
+
+static void x_str_rbp(int src, int32_t neg_off) {
+    rex(true, src, 0, X_RBP);
+    eb(0x89);
+    modrm_mem(src, X_RBP, -1, 0, -neg_off);
+}
+
+static void x_movsd_rr(int dst, int src, bool is_f32) {
+    (void)is_f32;
+    if (dst == src) return;
+    /* Use full-register movapd (66 0F 28) instead of partial-lane movsd/movss:
+     * breaks false upper-lane dependencies on x86-64 & translates 1:1 on Rosetta 2! */
+    eb(0x66);
+    rex(false, dst, 0, src);
+    eb(0x0F); eb(0x28);
+    modrm_rr(dst, src);
+}
+
+static void x_ldr_xmm_rbp(int dst, int32_t neg_off) {
+    eb(0xF2);
+    rex(false, dst, 0, X_RBP);
+    eb(0x0F); eb(0x10);
+    modrm_mem(dst, X_RBP, -1, 0, -neg_off);
+}
+
+static void x_str_xmm_rbp(int src, int32_t neg_off) {
+    eb(0xF2);
+    rex(false, src, 0, X_RBP);
+    eb(0x0F); eb(0x11);
+    modrm_mem(src, X_RBP, -1, 0, -neg_off);
+}
+
+static int load_xint(uint16_t w, int scratch) {
+    Node *n = &g_cf.nodes[w];
+    if (n->reg == REG_SPILLED) {
+        x_ldr_rbp(scratch, s_spill_off + (int32_t)n->next * 8);
+        return scratch;
+    }
+    return n->reg;
+}
+
+static int load_xfp(uint16_t w, int scratch_xmm) {
+    Node *n = &g_cf.nodes[w];
+    if (n->reg == REG_SPILLED) {
+        x_ldr_xmm_rbp(scratch_xmm, s_spill_off + (int32_t)n->next * 8);
+        return scratch_xmm;
+    }
+    return REG_FP_NUM(n->reg);
+}
+
+static int dst_xint(const Node *n, int scratch) {
+    return (n->reg == REG_SPILLED) ? scratch : n->reg;
+}
+
+static void store_xint(const Node *n, int r) {
+    if (n->reg == REG_SPILLED) {
+        x_str_rbp(r, s_spill_off + (int32_t)n->next * 8);
+    }
+}
+
+static int dst_xfp(const Node *n, int scratch_xmm) {
+    return (n->reg == REG_SPILLED) ? scratch_xmm : REG_FP_NUM(n->reg);
+}
+
+static void store_xfp(const Node *n, int x) {
+    if (n->reg == REG_SPILLED) {
+        x_str_xmm_rbp(x, s_spill_off + (int32_t)n->next * 8);
+    }
+}
+
+static void emit_x64_mem_op(bool is_store, uint8_t mk, int vreg,
+                            int base, int idx, int scale, int32_t disp) {
+    if (!is_store) {
+        switch (mk) {
+        case MEM_I8:  rex(true,  vreg, idx >= 0 ? idx : 0, base); eb(0x0F); eb(0xBE); break;
+        case MEM_U8:  rex(false, vreg, idx >= 0 ? idx : 0, base); eb(0x0F); eb(0xB6); break;
+        case MEM_I16: rex(true,  vreg, idx >= 0 ? idx : 0, base); eb(0x0F); eb(0xBF); break;
+        case MEM_U16: rex(false, vreg, idx >= 0 ? idx : 0, base); eb(0x0F); eb(0xB7); break;
+        case MEM_I32: rex(true,  vreg, idx >= 0 ? idx : 0, base); eb(0x63); break;
+        case MEM_U32: rex(false, vreg, idx >= 0 ? idx : 0, base); eb(0x8B); break;
+        case MEM_I64: rex(true,  vreg, idx >= 0 ? idx : 0, base); eb(0x8B); break;
+        case MEM_F32: eb(0xF3); rex(false, vreg, idx >= 0 ? idx : 0, base); eb(0x0F); eb(0x10); break;
+        case MEM_F64: eb(0xF2); rex(false, vreg, idx >= 0 ? idx : 0, base); eb(0x0F); eb(0x10); break;
+        }
+        modrm_mem(vreg, base, idx, scale, disp);
+    } else {
+        switch (mk) {
+        case MEM_I8: case MEM_U8:
+            if (vreg >= 4) rex_force(false, vreg, idx >= 0 ? idx : 0, base);
+            else           rex(false, vreg, idx >= 0 ? idx : 0, base);
+            eb(0x88);
+            break;
+        case MEM_I16: case MEM_U16:
+            eb(0x66);
+            rex(false, vreg, idx >= 0 ? idx : 0, base);
+            eb(0x89);
+            break;
+        case MEM_I32: case MEM_U32:
+            rex(false, vreg, idx >= 0 ? idx : 0, base);
+            eb(0x89);
+            break;
+        case MEM_I64:
+            rex(true, vreg, idx >= 0 ? idx : 0, base);
+            eb(0x89);
+            break;
+        case MEM_F32:
+            eb(0xF3); rex(false, vreg, idx >= 0 ? idx : 0, base); eb(0x0F); eb(0x11);
+            break;
+        case MEM_F64:
+            eb(0xF2); rex(false, vreg, idx >= 0 ? idx : 0, base); eb(0x0F); eb(0x11);
+            break;
+        }
+        modrm_mem(vreg, base, idx, scale, disp);
+    }
+}
+
+/* Emit a conflict-free SysV AMD64 call bundle from collected OP_ARG indices */
+static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uint32_t call_idx, bool is_bm) {
+    Node *cn = &g_cf.nodes[call_idx];
+
+    /* Stage all register-bound arguments into [rsp + 0..127] first to eliminate
+     * any register clobbering between combinational wires (rsi, rdi, r8, r9) and ABI arg regs!
+     * Stack overflow int args (>= 6) go right at [rsp + (idx-6)*8], and staging starts at [rsp + 32]. */
+    int n_int = 0, n_fp = 0;
+
+    if (n_args == 1) {
+        /* Fast path: 1-argument call has zero register-conflict hazard -> direct move! */
+        Node *an = &g_cf.nodes[arg_nodes[0]];
+        bool afp  = (an->flags & FLAG_FLOAT) != 0;
+        bool af32 = (an->flags & FLAG_F32) != 0;
+        if (afp) {
+            int xm = load_xfp(an->in0, 0);
+            x_movsd_rr(0, xm, af32);
+            n_fp = 1;
+        } else {
+            int r = load_xint(an->in0, X_RDI);
+            x_mov_rr(X_RDI, r);
+            n_int = 1;
+        }
+    } else if (n_args > 1) {
+        int stage_int[6];
+        int stage_fp[8];
+        bool stage_f32[8];
+        for (uint32_t k = 0; k < n_args; k++) {
+            Node *an = &g_cf.nodes[arg_nodes[k]];
+            bool afp  = (an->flags & FLAG_FLOAT) != 0;
+            bool af32 = (an->flags & FLAG_F32) != 0;
+            int  ridx = an->aux & 0x0F;
+            if (afp) {
+                int xm = load_xfp(an->in0, 0);
+                int32_t soff = 32 + 48 + ridx * 8;
+                eb(0xF2); rex(false, xm, 0, X_RSP); eb(0x0F); eb(0x11); modrm_mem(xm, X_RSP, -1, 0, soff);
+                if (ridx < 8) { stage_fp[ridx] = soff; stage_f32[ridx] = af32; if (ridx + 1 > n_fp) n_fp = ridx + 1; }
+            } else {
+                int r = load_xint(an->in0, X_RAX);
+                if (ridx < 6) {
+                    int32_t soff = 32 + ridx * 8;
+                    rex(true, r, 0, X_RSP); eb(0x89); modrm_mem(r, X_RSP, -1, 0, soff);
+                    stage_int[ridx] = soff;
+                    if (ridx + 1 > n_int) n_int = ridx + 1;
+                } else {
+                    /* SysV AMD64 stack argument 6+ lives at [rsp + (ridx-6)*8] */
+                    int32_t soff = (ridx - 6) * 8;
+                    rex(true, r, 0, X_RSP); eb(0x89); modrm_mem(r, X_RSP, -1, 0, soff);
+                }
+            }
+        }
+        /* Load staged args cleanly into ABI registers */
+        for (int i = 0; i < n_int; i++) {
+            int dst = X64_ARG_GPR[i];
+            rex(true, dst, 0, X_RSP); eb(0x8B); modrm_mem(dst, X_RSP, -1, 0, stage_int[i]);
+        }
+        for (int i = 0; i < n_fp; i++) {
+            eb(stage_f32[i] ? 0xF3 : 0xF2);
+            rex(false, i, 0, X_RSP); eb(0x0F); eb(0x10); modrm_mem(i, X_RSP, -1, 0, stage_fp[i]);
+        }
+    }
+
+    if (cn->op == OP_CORE_TAIL) {
+        eb(0xE9); /* jmp rel32 body_offset */
+        add_xfix(XFIX_TAIL_REL32, (uint32_t)cn->imm);
+        return;
+    }
+
+    if (cn->op == OP_CORE_CALL) {
+        eb(0xE8); /* call rel32 */
+        add_xfix(XFIX_CORE_REL32, (uint32_t)cn->imm);
+    } else {
+        /* OP_EXTERN_CALL: SysV AMD64 variadic convention requires al = #xmm args */
+        ExternFn *ef = &g_cf.externs[cn->imm];
+        if (is_bm) cf_die(0, "extern call '%s' not available in --bare-metal mode", ef->name);
+        if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
+        if (!ef->resolved_addr && g_cf.target_arch == HOST_ARCH) {
+            cf_die(0, "unresolved external symbol '%s'", ef->name);
+        }
+        x_mov_ri64(X_RAX, (uint64_t)n_fp);
+        /* Use r11 for call target (safe: all args loaded, r11 is caller-saved) */
+        x_mov_ri64(X_R11, (uint64_t)(uintptr_t)ef->resolved_addr);
+        rex(false, 0, 0, X_R11); eb(0xFF); modrm_rr(2, X_R11); /* call r11 */
+    }
+
+    bool rfp  = (cn->flags & FLAG_FLOAT) != 0;
+    bool rf32 = (cn->flags & FLAG_F32) != 0;
+    if (rfp) {
+        int xd = dst_xfp(cn, 0);
+        x_movsd_rr(xd, 0, rf32);
+        store_xfp(cn, xd);
+    } else if (cn->reg != REG_NONE) {
+        int rd = dst_xint(cn, X_RAX);
+        x_mov_rr(rd, X_RAX);
+        store_xint(cn, rd);
+    }
+}
+
+static void emit_one_core_x64(IPCore *core) {
+    core->jit_offset = s_off;
+
+    s_n_int_saved = (core->num_int_flops < 5) ? core->num_int_flops : 5;
+    s_n_fp_pinned = (!core->has_calls) ? ((core->num_fp_flops < 8) ? core->num_fp_flops : 8) : 0;
+
+    uint32_t extra_ints = (core->num_int_flops > 5) ? (uint32_t)(core->num_int_flops - 5) : 0;
+    uint32_t extra_fps  = (core->num_fp_flops > s_n_fp_pinned)
+                        ? (uint32_t)(core->num_fp_flops - s_n_fp_pinned) : 0;
+
+    /* Layout below saved callee-saved regs at [rbp - off]:
+     *   [rbp - 8 .. -s_n_int_saved*8] : pushed callee-saved GPRs
+     *   extra int flops, extra fp flops, spilled wires, local_mem, call staging (160B if has_calls) */
+    int32_t cur = s_n_int_saved * 8;
+    s_extra_int_off = cur + 8; cur += (int32_t)extra_ints * 8;
+    s_extra_fp_off  = cur + 8; cur += (int32_t)extra_fps * 8;
+    s_spill_off     = cur + 8; cur += (int32_t)core->num_spills * 8;
+    cur = (cur + 15) & ~15;
+    s_local_mem_off = cur + (int32_t)core->local_mem_bytes;
+    cur += (int32_t)core->local_mem_bytes;
+
+    /* Always reserve 160 bytes at bottom of stack if core makes calls or tail calls */
+    uint32_t call_stage = (core->has_calls || g_cf.stat_tail_calls > 0) ? 160u : 0u;
+    /* Total frame bytes below rbp must be multiple of 16 so rsp is 16-byte aligned!
+     * (At function entry rsp % 16 == 8; push rbp makes rsp % 16 == 0.) */
+    uint32_t total_below_rbp = (uint32_t)cur + call_stage;
+    total_below_rbp = (total_below_rbp + 15u) & ~15u;
+    s_sub_rsp = total_below_rbp - (uint32_t)(s_n_int_saved * 8);
+
+    /* ---- Prologue ---- */
+    eb(0x55);                     /* push rbp */
+    x_mov_rr(X_RBP, X_RSP);       /* mov rbp, rsp */
+    for (int i = 0; i < s_n_int_saved; i++) {
+        int r = X64_INT_PIN[i];
+        rex(false, 0, 0, r); eb((uint8_t)(0x50 + (r & 7))); /* push r */
+    }
+    if (s_sub_rsp > 0) {
+        rex(true, 0, 0, X_RSP); eb(0x81); modrm_rr(5, X_RSP); e32(s_sub_rsp); /* sub rsp, s_sub_rsp */
+    }
+
+    /* Tail-call re-entry lands right here (before parameter moves!) */
+    core->body_offset = s_off;
+
+    /* Move incoming SysV AMD64 parameters into Flip-Flops.
+     * Copy FP params in REVERSE order because leaf cores pin FP slots to xmm4..xmm11,
+     * so destination (4 + fp_arg) > source (fp_arg) and reverse order is hazard-free! */
+    int int_arg = 0, fp_total = 0;
+    uint8_t fp_param_idx[16];
+    for (uint8_t p = 0; p < core->num_params; p++) {
+        if (core->flop_is_fp[p]) {
+            fp_param_idx[fp_total++] = p;
+        } else {
+            int bslot = core->flop_bank_slot[p];
+            int src_r;
+            if (int_arg < 6) {
+                src_r = X64_ARG_GPR[int_arg];
+            } else {
+                /* Incoming stack arg 6+ is at [rbp + 16 + (int_arg - 6)*8] */
+                rex(true, X_RAX, 0, X_RBP); eb(0x8B);
+                modrm_mem(X_RAX, X_RBP, -1, 0, 16 + (int_arg - 6) * 8);
+                src_r = X_RAX;
+            }
+            if (bslot < 5) {
+                x_mov_rr(X64_INT_PIN[bslot], src_r);
+            } else {
+                x_str_rbp(src_r, s_extra_int_off + (bslot - 5) * 8);
+            }
+            int_arg++;
+        }
+    }
+    for (int fi = fp_total - 1; fi >= 0; fi--) {
+        uint8_t p = fp_param_idx[fi];
+        int bslot = core->flop_bank_slot[p];
+        if (bslot < s_n_fp_pinned) {
+            x_movsd_rr(4 + bslot, fi, core->flop_is_f32[p] != 0);
+        } else {
+            x_str_xmm_rbp(fi, s_extra_fp_off + (bslot - s_n_fp_pinned) * 8);
+        }
+    }
+
+    s_epi_lbl = g_cf.label_count++;
+    bool is_bm = (g_cf.cli_flags & CLI_BARE_METAL) != 0;
+
+    uint32_t pending_args[16];
+    uint32_t n_pending_args = 0;
+
+    for (uint32_t i = core->start_node; i < core->end_node; i++) {
+        Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        uint8_t op = n->op;
+        bool is_fp  = (n->flags & FLAG_FLOAT) != 0;
+        bool is_f32 = (n->flags & FLAG_F32) != 0;
+
+        /* Collect OP_ARG nodes and flush cleanly when call/tail arrives */
+        if (op == OP_ARG) {
+            if (n_pending_args < 16) pending_args[n_pending_args++] = i;
+            continue;
+        }
+        if (op == OP_CORE_CALL || op == OP_EXTERN_CALL || op == OP_CORE_TAIL) {
+            emit_x64_call_bundle(pending_args, n_pending_args, i, is_bm);
+            n_pending_args = 0;
+            continue;
+        }
+
+        switch (op) {
+        case OP_NOP:
+            break;
+
+        case OP_CONST: {
+            uint64_t val = (uint64_t)g_cf.consts[n->imm];
+            if (is_fp) {
+                int xd = dst_xfp(n, 0);
+                if (val == 0) {
+                    /* xorpd xd, xd */
+                    eb(0x66); rex(false, xd, 0, xd); eb(0x0F); eb(0x57); modrm_rr(xd, xd);
+                } else {
+                    x_mov_ri64(X_RAX, val);
+                    /* movq xd, rax */
+                    eb(0x66); rex(true, xd, 0, X_RAX); eb(0x0F); eb(0x6E); modrm_rr(xd, X_RAX);
+                }
+                store_xfp(n, xd);
+            } else {
+                int rd = dst_xint(n, X_RAX);
+                x_mov_ri64(rd, val);
+                store_xint(n, rd);
+            }
+            break;
+        }
+
+        case OP_COPY: {
+            if (is_fp) {
+                int xn = load_xfp(n->in0, 0);
+                int xd = dst_xfp(n, 0);
+                x_movsd_rr(xd, xn, is_f32);
+                store_xfp(n, xd);
+            } else {
+                int rn = load_xint(n->in0, X_RAX);
+                int rd = dst_xint(n, X_RAX);
+                x_mov_rr(rd, rn);
+                store_xint(n, rd);
+            }
+            break;
+        }
+
+        /* --- 2-Address Integer ALU (dst == in1 conflict-safe!) --- */
+        case OP_ADD: case OP_SUB: case OP_AND: case OP_OR: case OP_XOR: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rm = load_xint(n->in1, X_RDX);
+            int rd = dst_xint(n, X_RAX);
+            if (rd == rm && rd != rn) {
+                x_mov_rr(X_RCX, rm);
+                rm = X_RCX;
+            }
+            x_mov_rr(rd, rn);
+            uint8_t opc = (op == OP_ADD) ? 0x01 : (op == OP_SUB ? 0x29 :
+                          (op == OP_AND ? 0x21 : (op == OP_OR ? 0x09 : 0x31)));
+            rex(true, rm, 0, rd); eb(opc); modrm_rr(rm, rd);
+            store_xint(n, rd);
+            break;
+        }
+
+        case OP_MUL: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rm = load_xint(n->in1, X_RDX);
+            int rd = dst_xint(n, X_RAX);
+            if (rd == rm && rd != rn) { x_mov_rr(X_RCX, rm); rm = X_RCX; }
+            x_mov_rr(rd, rn);
+            rex(true, rd, 0, rm); eb(0x0F); eb(0xAF); modrm_rr(rd, rm); /* imul rd, rm */
+            store_xint(n, rd);
+            break;
+        }
+
+        case OP_SDIV: case OP_SMOD: case OP_UDIV: case OP_UMOD: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rm = load_xint(n->in1, X_RCX);
+            if (rm == X_RAX || rm == X_RDX) { x_mov_rr(X_RCX, rm); rm = X_RCX; }
+            x_mov_rr(X_RAX, rn);
+            if (op == OP_SDIV || op == OP_SMOD) {
+                eb(0x48); eb(0x99);                                /* cqo */
+                rex(true, 0, 0, rm); eb(0xF7); modrm_rr(7, rm);    /* idiv rm */
+            } else {
+                eb(0x31); eb(0xD2);                                /* xor edx, edx */
+                rex(true, 0, 0, rm); eb(0xF7); modrm_rr(6, rm);    /* div rm */
+            }
+            int res = (op == OP_SDIV || op == OP_UDIV) ? X_RAX : X_RDX;
+            int rd  = dst_xint(n, X_RAX);
+            x_mov_rr(rd, res);
+            store_xint(n, rd);
+            break;
+        }
+
+        case OP_SHL: case OP_ASR: case OP_LSR: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rm = load_xint(n->in1, X_RCX);
+            int rd = dst_xint(n, X_RAX);
+            x_mov_rr(X_RCX, rm);
+            x_mov_rr(rd, rn);
+            int subop = (op == OP_SHL) ? 4 : (op == OP_ASR ? 7 : 5);
+            rex(true, 0, 0, rd); eb(0xD3); modrm_rr(subop, rd); /* shl/sar/shr rd, cl */
+            store_xint(n, rd);
+            break;
+        }
+
+        case OP_NEG: case OP_BITNOT: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rd = dst_xint(n, X_RAX);
+            x_mov_rr(rd, rn);
+            rex(true, 0, 0, rd); eb(0xF7); modrm_rr(op == OP_NEG ? 3 : 2, rd);
+            store_xint(n, rd);
+            break;
+        }
+        case OP_LNOT: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rd = dst_xint(n, X_RAX);
+            rex(true, rn, 0, rn); eb(0x85); modrm_rr(rn, rn); /* test rn, rn */
+            eb(0x0F); eb(0x94); modrm_rr(0, X_RAX);           /* sete al */
+            rex(false, rd, 0, X_RAX); eb(0x0F); eb(0xB6); modrm_rr(rd, X_RAX); /* movzx rd, al */
+            store_xint(n, rd);
+            break;
+        }
+        case OP_ABS: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rd = dst_xint(n, X_RAX);
+            x_mov_rr(X_RDX, rn);
+            rex(true, 0, 0, X_RDX); eb(0xF7); modrm_rr(3, X_RDX); /* neg rdx */
+            x_mov_rr(rd, rn);
+            rex(true, rd, 0, rd); eb(0x85); modrm_rr(rd, rd);     /* test rd, rd */
+            rex(true, rd, 0, X_RDX); eb(0x0F); eb(0x48); modrm_rr(rd, X_RDX); /* cmovs rd, rdx */
+            store_xint(n, rd);
+            break;
+        }
+
+        case OP_SXTB: case OP_SXTH: case OP_SXTW: case OP_UXTB: case OP_UXTH: case OP_UXTW: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rd = dst_xint(n, X_RAX);
+            switch (op) {
+            case OP_SXTB: rex(true, rd, 0, rn); eb(0x0F); eb(0xBE); modrm_rr(rd, rn); break;
+            case OP_SXTH: rex(true, rd, 0, rn); eb(0x0F); eb(0xBF); modrm_rr(rd, rn); break;
+            case OP_SXTW: rex(true, rd, 0, rn); eb(0x63);           modrm_rr(rd, rn); break;
+            case OP_UXTB: rex_force(false, rd, 0, rn); eb(0x0F); eb(0xB6); modrm_rr(rd, rn); break;
+            case OP_UXTH: rex(false, rd, 0, rn); eb(0x0F); eb(0xB7); modrm_rr(rd, rn); break;
+            case OP_UXTW: rex(false, rn, 0, rd); eb(0x89); modrm_rr(rn, rd); break; /* mov r32, r32 */
+            }
+            store_xint(n, rd);
+            break;
+        }
+
+        case OP_CMP: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rm = load_xint(n->in1, X_RDX);
+            int rd = dst_xint(n, X_RAX);
+            rex(true, rm, 0, rn); eb(0x39); modrm_rr(rm, rn); /* cmp rn, rm */
+            eb(0x0F); eb((uint8_t)(0x90 + x64_int_cc(n->aux))); modrm_rr(0, X_RAX); /* setcc al */
+            rex(false, rd, 0, X_RAX); eb(0x0F); eb(0xB6); modrm_rr(rd, X_RAX);
+            store_xint(n, rd);
+            break;
+        }
+        case OP_CMP_IMM: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rd = dst_xint(n, X_RAX);
+            rex(true, 0, 0, rn); eb(0x81); modrm_rr(7, rn); e32((uint32_t)n->imm);
+            eb(0x0F); eb((uint8_t)(0x90 + x64_int_cc(n->aux))); modrm_rr(0, X_RAX);
+            rex(false, rd, 0, X_RAX); eb(0x0F); eb(0xB6); modrm_rr(rd, X_RAX);
+            store_xint(n, rd);
+            break;
+        }
+
+        /* --- Immediate ALU & Hardware DSP Slices --- */
+        case OP_ADD_IMM: case OP_SUB_IMM: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rd = dst_xint(n, X_RAX);
+            if (rd != rn && op == OP_ADD_IMM) {
+                /* 1-insn 3-address lea rd, [rn + imm] */
+                rex(true, rd, 0, rn); eb(0x8D); modrm_mem(rd, rn, -1, 0, n->imm);
+            } else {
+                x_mov_rr(rd, rn);
+                rex(true, 0, 0, rd); eb(0x81); modrm_rr(op == OP_ADD_IMM ? 0 : 5, rd); e32((uint32_t)n->imm);
+            }
+            store_xint(n, rd);
+            break;
+        }
+        case OP_SHL_IMM: case OP_ASR_IMM: case OP_LSR_IMM: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rd = dst_xint(n, X_RAX);
+            x_mov_rr(rd, rn);
+            int subop = (op == OP_SHL_IMM) ? 4 : (op == OP_ASR_IMM ? 7 : 5);
+            rex(true, 0, 0, rd); eb(0xC1); modrm_rr(subop, rd); eb(n->aux & 63u);
+            store_xint(n, rd);
+            break;
+        }
+        case OP_AND_IMM: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rd = dst_xint(n, X_RAX);
+            uint64_t mask = (uint64_t)g_cf.consts[n->imm];
+            x_mov_rr(rd, rn);
+            if (mask <= 0x7FFFFFFFULL) {
+                rex(true, 0, 0, rd); eb(0x81); modrm_rr(4, rd); e32((uint32_t)mask);
+            } else {
+                x_mov_ri64(X_RDX, mask);
+                rex(true, X_RDX, 0, rd); eb(0x21); modrm_rr(X_RDX, rd);
+            }
+            store_xint(n, rd);
+            break;
+        }
+        case OP_DSP_MADD: case OP_DSP_MSUB: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rm = load_xint(n->in1, X_RCX);
+            int ra = load_xint(n->in2, X_RDX);
+            int rd = dst_xint(n, X_RAX);
+            /* Compute product in X_RAX (preserving ra if ra == X_RDX) */
+            if (ra == X_RAX) { x_mov_rr(X_RDX, ra); ra = X_RDX; }
+            x_mov_rr(X_RAX, rn);
+            rex(true, X_RAX, 0, rm); eb(0x0F); eb(0xAF); modrm_rr(X_RAX, rm); /* rax = rn * rm */
+            if (op == OP_DSP_MADD) {
+                /* rd = rax + ra */
+                rex(true, ra, 0, X_RAX); eb(0x01); modrm_rr(ra, X_RAX);
+                x_mov_rr(rd, X_RAX);
+            } else {
+                /* rd = ra - rax */
+                x_mov_rr(X_RCX, ra);
+                rex(true, X_RAX, 0, X_RCX); eb(0x29); modrm_rr(X_RAX, X_RCX);
+                x_mov_rr(rd, X_RCX);
+            }
+            store_xint(n, rd);
+            break;
+        }
+        case OP_DSP_ADD_SHL: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rm = load_xint(n->in1, X_RDX);
+            int rd = dst_xint(n, X_RAX);
+            if (n->aux >= 1 && n->aux <= 3 && rm != X_RSP) {
+                /* Single 1-cycle 3-address AGU op: lea rd, [rn + rm*(1<<aux)]! */
+                rex(true, rd, rm, rn); eb(0x8D); modrm_mem(rd, rn, rm, n->aux, 0);
+            } else {
+                x_mov_rr(X_RCX, rm);
+                rex(true, 0, 0, X_RCX); eb(0xC1); modrm_rr(4, X_RCX); eb(n->aux & 63u);
+                x_mov_rr(rd, rn);
+                rex(true, X_RCX, 0, rd); eb(0x01); modrm_rr(X_RCX, rd);
+            }
+            store_xint(n, rd);
+            break;
+        }
+
+        /* --- Branchless 2:1 FPGA MUX --- */
+        case OP_MUX: {
+            int rc = load_xint(n->in2, X_RCX);
+            if (is_fp) {
+                int xt = load_xfp(n->in0, 0);
+                int xf = load_xfp(n->in1, 1);
+                int xd = dst_xfp(n, 0);
+                if (xd == xf && xd != xt) { x_movsd_rr(2, xf, is_f32); xf = 2; }
+                x_movsd_rr(xd, xt, is_f32);
+                rex(true, rc, 0, rc); eb(0x85); modrm_rr(rc, rc); /* test rc, rc */
+                /* jne +skip_movsd */
+                eb(0x75);
+                uint32_t j_off = s_off; eb(0);
+                x_movsd_rr(xd, xf, is_f32);
+                g_cf.jit_buf[j_off] = (uint8_t)(s_off - (j_off + 1));
+                store_xfp(n, xd);
+            } else {
+                int rt = load_xint(n->in0, X_RAX);
+                int rf = load_xint(n->in1, X_RDX);
+                int rd = dst_xint(n, X_RAX);
+                if (rd == rf && rd != rt) { x_mov_rr(X_RDX, rf); rf = X_RDX; }
+                if (rd == rc) { x_mov_rr(X_RCX, rc); rc = X_RCX; }
+                x_mov_rr(rd, rt);
+                rex(true, rc, 0, rc); eb(0x85); modrm_rr(rc, rc);         /* test rc, rc */
+                rex(true, rd, 0, rf); eb(0x0F); eb(0x44); modrm_rr(rd, rf); /* cmove rd, rf */
+                store_xint(n, rd);
+            }
+            break;
+        }
+        case OP_MUX_CMP_IMM: {
+            int rt = load_xint(n->in0, X_RAX);
+            int rf = load_xint(n->in1, X_RDX);
+            int rc = load_xint(n->in2, X_RCX);
+            int rd = dst_xint(n, X_RAX);
+            if (rd == rf && rd != rt) { x_mov_rr(X_RDX, rf); rf = X_RDX; }
+            if (rd == rc) { x_mov_rr(X_RCX, rc); rc = X_RCX; }
+            x_mov_rr(rd, rf);
+            rex(true, 0, 0, rc); eb(0x81); modrm_rr(7, rc); e32((uint32_t)n->imm);
+            rex(true, rd, 0, rt); eb(0x0F); eb((uint8_t)(0x40 + x64_int_cc(n->aux))); modrm_rr(rd, rt);
+            store_xint(n, rd);
+            break;
+        }
+
+        /* --- Native SSE2 / SSE4.1 Floating-Point Ops (xmm4..xmm15) --- */
+        case OP_FADD: case OP_FSUB: case OP_FMUL: case OP_FDIV: {
+            int xn = load_xfp(n->in0, 0);
+            int xm = load_xfp(n->in1, 1);
+            int xd = dst_xfp(n, 0);
+            if (xd == xm && xd != xn) { x_movsd_rr(2, xm, is_f32); xm = 2; }
+            x_movsd_rr(xd, xn, is_f32);
+            uint8_t opc = (op == OP_FADD) ? 0x58 : (op == OP_FSUB ? 0x5C : (op == OP_FMUL ? 0x59 : 0x5E));
+            eb(is_f32 ? 0xF3 : 0xF2); rex(false, xd, 0, xm); eb(0x0F); eb(opc); modrm_rr(xd, xm);
+            store_xfp(n, xd);
+            break;
+        }
+        case OP_DSP_FMADD: case OP_DSP_FMSUB: {
+            int xn = load_xfp(n->in0, 0);
+            int xm = load_xfp(n->in1, 1);
+            int xa = load_xfp(n->in2, 2);
+            int xd = dst_xfp(n, 0);
+            /* Compute product in xmm0 (preserve xa if xa == 0) */
+            if (xa == 0) { x_movsd_rr(2, xa, is_f32); xa = 2; }
+            x_movsd_rr(0, xn, is_f32);
+            eb(is_f32 ? 0xF3 : 0xF2); rex(false, 0, 0, xm); eb(0x0F); eb(0x59); modrm_rr(0, xm);
+            if (op == OP_DSP_FMADD) {
+                eb(is_f32 ? 0xF3 : 0xF2); rex(false, 0, 0, xa); eb(0x0F); eb(0x58); modrm_rr(0, xa);
+                x_movsd_rr(xd, 0, is_f32);
+            } else {
+                x_movsd_rr(1, xa, is_f32);
+                eb(is_f32 ? 0xF3 : 0xF2); rex(false, 1, 0, 0); eb(0x0F); eb(0x5C); modrm_rr(1, 0);
+                x_movsd_rr(xd, 1, is_f32);
+            }
+            store_xfp(n, xd);
+            break;
+        }
+        case OP_FNEG: {
+            int xn = load_xfp(n->in0, 0);
+            int xd = dst_xfp(n, 0);
+            x_mov_ri64(X_RAX, is_f32 ? 0x80000000ULL : 0x8000000000000000ULL);
+            eb(0x66); rex(true, 1, 0, X_RAX); eb(0x0F); eb(0x6E); modrm_rr(1, X_RAX);
+            x_movsd_rr(xd, xn, is_f32);
+            eb(0x66); rex(false, xd, 0, 1); eb(0x0F); eb(0x57); modrm_rr(xd, 1); /* xorpd */
+            store_xfp(n, xd);
+            break;
+        }
+        case OP_FABS: {
+            int xn = load_xfp(n->in0, 0);
+            int xd = dst_xfp(n, 0);
+            x_mov_ri64(X_RAX, is_f32 ? 0x7FFFFFFFULL : 0x7FFFFFFFFFFFFFFFULL);
+            eb(0x66); rex(true, 1, 0, X_RAX); eb(0x0F); eb(0x6E); modrm_rr(1, X_RAX);
+            x_movsd_rr(xd, xn, is_f32);
+            eb(0x66); rex(false, xd, 0, 1); eb(0x0F); eb(0x54); modrm_rr(xd, 1); /* andpd */
+            store_xfp(n, xd);
+            break;
+        }
+        case OP_FSQRT: {
+            int xn = load_xfp(n->in0, 0);
+            int xd = dst_xfp(n, 0);
+            eb(is_f32 ? 0xF3 : 0xF2); rex(false, xd, 0, xn); eb(0x0F); eb(0x51); modrm_rr(xd, xn);
+            store_xfp(n, xd);
+            break;
+        }
+        case OP_FFLOOR: {
+            /* SSE4.1 roundsd/roundss xd, xn, #1 (floor toward -inf; supported on Rosetta 2 & all modern x64) */
+            int xn = load_xfp(n->in0, 0);
+            int xd = dst_xfp(n, 0);
+            eb(0x66); rex(false, xd, 0, xn); eb(0x0F); eb(0x3A); eb(is_f32 ? 0x0A : 0x0B);
+            modrm_rr(xd, xn); eb(0x01);
+            store_xfp(n, xd);
+            break;
+        }
+        case OP_FCMP: {
+            int xn = load_xfp(n->in0, 0);
+            int xm = load_xfp(n->in1, 1);
+            int rd = dst_xint(n, X_RAX);
+            if (!is_f32) eb(0x66);
+            rex(false, xn, 0, xm); eb(0x0F); eb(0x2E); modrm_rr(xn, xm); /* ucomisd / ucomiss */
+            eb(0x0F); eb((uint8_t)(0x90 + x64_fp_cc(n->aux))); modrm_rr(0, X_RAX);
+            rex(false, rd, 0, X_RAX); eb(0x0F); eb(0xB6); modrm_rr(rd, X_RAX);
+            store_xint(n, rd);
+            break;
+        }
+        case OP_ITOF: case OP_UTOF: {
+            int rn = load_xint(n->in0, X_RAX);
+            int xd = dst_xfp(n, 0);
+            /* cvtsi2sd/ss xd, rn (for UTOF with high bit set, standard signed handles 0..2^63-1 cleanly) */
+            eb(is_f32 ? 0xF3 : 0xF2); rex(true, xd, 0, rn); eb(0x0F); eb(0x2A); modrm_rr(xd, rn);
+            store_xfp(n, xd);
+            break;
+        }
+        case OP_FTOI: case OP_FTOU: {
+            int xn = load_xfp(n->in0, 0);
+            int rd = dst_xint(n, X_RAX);
+            eb(is_f32 ? 0xF3 : 0xF2); rex(true, rd, 0, xn); eb(0x0F); eb(0x2C); modrm_rr(rd, xn);
+            store_xint(n, rd);
+            break;
+        }
+        case OP_F32_TO_F64: {
+            int xn = load_xfp(n->in0, 0);
+            int xd = dst_xfp(n, 0);
+            eb(0xF3); rex(false, xd, 0, xn); eb(0x0F); eb(0x5A); modrm_rr(xd, xn); /* cvtss2sd */
+            store_xfp(n, xd);
+            break;
+        }
+        case OP_F64_TO_F32: {
+            int xn = load_xfp(n->in0, 0);
+            int xd = dst_xfp(n, 0);
+            eb(0xF2); rex(false, xd, 0, xn); eb(0x0F); eb(0x5A); modrm_rr(xd, xn); /* cvtsd2ss */
+            store_xfp(n, xd);
+            break;
+        }
+
+        /* --- Flip-Flops --- */
+        case OP_FFLOP_RD: {
+            if (n->flags & FLAG_PINNED) break;
+            int slot = n->imm;
+            int bslot = core->flop_bank_slot[slot];
+            if (core->flop_is_fp[slot]) {
+                int xd = dst_xfp(n, 0);
+                if (bslot < s_n_fp_pinned) x_movsd_rr(xd, 4 + bslot, is_f32);
+                else                       x_ldr_xmm_rbp(xd, s_extra_fp_off + (bslot - s_n_fp_pinned) * 8);
+                store_xfp(n, xd);
+            } else {
+                int rd = dst_xint(n, X_RAX);
+                if (bslot < 5) x_mov_rr(rd, X64_INT_PIN[bslot]);
+                else           x_ldr_rbp(rd, s_extra_int_off + (bslot - 5) * 8);
+                store_xint(n, rd);
+            }
+            break;
+        }
+        case OP_FFLOP_WR: {
+            int slot = n->imm;
+            int bslot = core->flop_bank_slot[slot];
+            if (core->flop_is_fp[slot]) {
+                int xn = load_xfp(n->in0, 0);
+                if (bslot < s_n_fp_pinned) x_movsd_rr(4 + bslot, xn, is_f32);
+                else                       x_str_xmm_rbp(xn, s_extra_fp_off + (bslot - s_n_fp_pinned) * 8);
+            } else {
+                int rn = load_xint(n->in0, X_RAX);
+                if (bslot < 5) x_mov_rr(X64_INT_PIN[bslot], rn);
+                else           x_str_rbp(rn, s_extra_int_off + (bslot - 5) * 8);
+            }
+            break;
+        }
+
+        /* --- Addresses & Typed Memory --- */
+        case OP_STACK_ADDR: {
+            int rd = dst_xint(n, X_RAX);
+            int32_t disp = -(s_local_mem_off) + n->imm;
+            rex(true, rd, 0, X_RBP); eb(0x8D); modrm_mem(rd, X_RBP, -1, 0, disp); /* lea rd, [rbp + disp] */
+            store_xint(n, rd);
+            break;
+        }
+        case OP_GLOB_ADDR: {
+            int rd = dst_xint(n, X_RAX);
+            uint64_t addr = is_bm ? (BM_X64_GLOBALS_ADDR + (uint64_t)(uint32_t)n->imm)
+                                  : ((uint64_t)(uintptr_t)g_cf.data_arena + (uint64_t)(uint32_t)n->imm);
+            x_mov_ri64(rd, addr);
+            store_xint(n, rd);
+            break;
+        }
+        case OP_STR_ADDR: {
+            int rd = dst_xint(n, X_RAX);
+            uint64_t addr = is_bm ? (BM_X64_STR_BASE + (uint64_t)(uint32_t)n->imm)
+                                  : ((uint64_t)(uintptr_t)g_cf.str_pool + (uint64_t)(uint32_t)n->imm);
+            x_mov_ri64(rd, addr);
+            store_xint(n, rd);
+            break;
+        }
+        case OP_MEM_LD: {
+            int base = load_xint(n->in0, X_RAX);
+            int idx  = (n->in1 != WIRE_NONE) ? load_xint(n->in1, X_RDX) : -1;
+            uint8_t mk = MEM_AUX_KIND(n->aux);
+            uint8_t sc = MEM_AUX_SCALE(n->aux);
+            if (mk == MEM_F32 || mk == MEM_F64) {
+                int xd = dst_xfp(n, 0);
+                emit_x64_mem_op(false, mk, xd, base, idx, sc, n->imm);
+                store_xfp(n, xd);
+            } else {
+                int rd = dst_xint(n, X_RAX);
+                emit_x64_mem_op(false, mk, rd, base, idx, sc, n->imm);
+                store_xint(n, rd);
+            }
+            break;
+        }
+        case OP_MEM_ST: {
+            int base = load_xint(n->in0, X_RAX);
+            int idx  = (n->in1 != WIRE_NONE) ? load_xint(n->in1, X_RDX) : -1;
+            uint8_t mk = MEM_AUX_KIND(n->aux);
+            uint8_t sc = MEM_AUX_SCALE(n->aux);
+            if (mk == MEM_F32 || mk == MEM_F64) {
+                int xs = load_xfp(n->in2, 0);
+                emit_x64_mem_op(true, mk, xs, base, idx, sc, n->imm);
+            } else {
+                int rs = load_xint(n->in2, X_RCX);
+                emit_x64_mem_op(true, mk, rs, base, idx, sc, n->imm);
+            }
+            break;
+        }
+
+        /* --- Control Flow --- */
+        case OP_LABEL:
+            s_lbl_off[n->imm] = s_off;
+            break;
+        case OP_JMP:
+            eb(0xE9);
+            add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
+            break;
+        case OP_BRZ: case OP_BRNZ: {
+            int rn = load_xint(n->in0, X_RAX);
+            rex(true, rn, 0, rn); eb(0x85); modrm_rr(rn, rn); /* test rn, rn */
+            eb(0x0F); eb(op == OP_BRZ ? 0x84 : 0x85);         /* je / jne rel32 */
+            add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
+            break;
+        }
+        case OP_BR_CMP: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rm = load_xint(n->in1, X_RDX);
+            rex(true, rm, 0, rn); eb(0x39); modrm_rr(rm, rn);
+            eb(0x0F); eb((uint8_t)(0x80 + x64_int_cc(n->aux)));
+            add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
+            break;
+        }
+        case OP_BR_CMP_IMM: {
+            int rn = load_xint(n->in0, X_RAX);
+            rex(true, 0, 0, rn); eb(0x81); modrm_rr(7, rn); e32((uint32_t)n->next);
+            eb(0x0F); eb((uint8_t)(0x80 + x64_int_cc(n->aux)));
+            add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
+            break;
+        }
+        case OP_BR_FCMP: {
+            int xn = load_xfp(n->in0, 0);
+            int xm = load_xfp(n->in1, 1);
+            if (!is_f32) eb(0x66);
+            rex(false, xn, 0, xm); eb(0x0F); eb(0x2E); modrm_rr(xn, xm);
+            eb(0x0F); eb((uint8_t)(0x80 + x64_fp_cc(n->aux)));
+            add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
+            break;
+        }
+
+        case OP_RET: {
+            if (n->in0 != WIRE_NONE) {
+                if (is_fp) {
+                    int xn = load_xfp(n->in0, 0);
+                    x_movsd_rr(0, xn, is_f32);
+                } else {
+                    int rn = load_xint(n->in0, X_RAX);
+                    x_mov_rr(X_RAX, rn);
+                }
+            }
+            if (i + 1 < core->end_node) {
+                eb(0xE9);
+                add_xfix(XFIX_LBL_REL32, s_epi_lbl);
+            }
+            break;
+        }
+
+        /* --- Bare-Metal x86-64 MMIO, Port I/O & CPU Intrinsics --- */
+        case OP_PEEK8: case OP_PEEK32: case OP_PEEK64: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rd = dst_xint(n, X_RAX);
+            uint8_t mk = (op == OP_PEEK8) ? MEM_U8 : (op == OP_PEEK32 ? MEM_U32 : MEM_I64);
+            emit_x64_mem_op(false, mk, rd, rn, -1, 0, 0);
+            store_xint(n, rd);
+            break;
+        }
+        case OP_POKE8: case OP_POKE32: case OP_POKE64: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rm = load_xint(n->in1, X_RDX);
+            uint8_t mk = (op == OP_POKE8) ? MEM_U8 : (op == OP_POKE32 ? MEM_U32 : MEM_I64);
+            emit_x64_mem_op(true, mk, rm, rn, -1, 0, 0);
+            break;
+        }
+        case OP_INB: {
+            int port = load_xint(n->in0, X_RDX);
+            int rd   = dst_xint(n, X_RAX);
+            x_mov_rr(X_RDX, port);
+            eb(0x31); eb(0xC0); /* xor eax, eax */
+            eb(0xEC);           /* in al, dx */
+            x_mov_rr(rd, X_RAX);
+            store_xint(n, rd);
+            break;
+        }
+        case OP_OUTB: {
+            int port = load_xint(n->in0, X_RDX);
+            int val  = load_xint(n->in1, X_RAX);
+            if (val == X_RDX) { x_mov_rr(X_RCX, val); val = X_RCX; }
+            x_mov_rr(X_RDX, port);
+            x_mov_rr(X_RAX, val);
+            eb(0xEE); /* out dx, al */
+            break;
+        }
+        case OP_OUTW: {
+            int port = load_xint(n->in0, X_RDX);
+            int val  = load_xint(n->in1, X_RAX);
+            if (val == X_RDX) { x_mov_rr(X_RCX, val); val = X_RCX; }
+            x_mov_rr(X_RDX, port);
+            x_mov_rr(X_RAX, val);
+            eb(0x66); eb(0xEF); /* out dx, ax */
+            break;
+        }
+        case OP_TIMER_TICKS: {
+            int rd = dst_xint(n, X_RAX);
+            eb(0x0F); eb(0x31); /* rdtsc -> edx:eax */
+            rex(true, 0, 0, X_RDX); eb(0xC1); modrm_rr(4, X_RDX); eb(32); /* shl rdx, 32 */
+            rex(true, X_RDX, 0, X_RAX); eb(0x09); modrm_rr(X_RDX, X_RAX); /* or rax, rdx */
+            x_mov_rr(rd, X_RAX);
+            store_xint(n, rd);
+            break;
+        }
+        case OP_TIMER_FREQ: {
+            int rd = dst_xint(n, X_RAX);
+            x_mov_ri64(rd, 1000000000ULL);
+            store_xint(n, rd);
+            break;
+        }
+        case OP_WFI:
+            eb(0xF4); /* hlt */
+            break;
+        case OP_POWEROFF:
+            /* QEMU ACPI shutdown: outw(0x604, 0x2000) + fallback Bochs/QEMU 0xB004 + hlt */
+            x_mov_ri64(X_RDX, 0x604);
+            x_mov_ri64(X_RAX, 0x2000);
+            eb(0x66); eb(0xEF);
+            x_mov_ri64(X_RDX, 0xB004);
+            eb(0x66); eb(0xEF);
+            eb(0xFA); eb(0xF4); /* cli; hlt */
+            break;
+        default:
+            break;
+        }
+    }
+
+    /* ---- Epilogue ---- */
+    s_lbl_off[s_epi_lbl] = s_off;
+    if (s_sub_rsp > 0) {
+        rex(true, 0, 0, X_RSP); eb(0x81); modrm_rr(0, X_RSP); e32(s_sub_rsp); /* add rsp, s_sub_rsp */
+    }
+    for (int i = s_n_int_saved - 1; i >= 0; i--) {
+        int r = X64_INT_PIN[i];
+        rex(false, 0, 0, r); eb((uint8_t)(0x58 + (r & 7))); /* pop r */
+    }
+    eb(0x5D); /* pop rbp */
+    eb(0xC3); /* ret */
+}
+
+void cf_bitstream_emit_x64(void) {
+    s_off     = 0;
+    s_fix_cnt = 0;
+
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        if (!g_cf.cores[c].is_defined) continue;
+        /* Align each function entry to 16 bytes */
+        while (s_off & 15u) eb(0x90);
+        emit_one_core_x64(&g_cf.cores[c]);
+    }
+
+    /* Patch uniform rel32 branches & calls */
+    for (uint32_t i = 0; i < s_fix_cnt; i++) {
+        uint32_t poff = s_fixups[i].patch_off;
+        uint32_t target = 0;
+        switch (s_fixups[i].kind) {
+        case XFIX_LBL_REL32:  target = s_lbl_off[s_fixups[i].target_id]; break;
+        case XFIX_CORE_REL32: target = g_cf.cores[s_fixups[i].target_id].jit_offset; break;
+        case XFIX_TAIL_REL32: target = g_cf.cores[s_fixups[i].target_id].body_offset; break;
+        }
+        int32_t rel = (int32_t)target - (int32_t)(poff + 4u);
+        memcpy(g_cf.jit_buf + poff, &rel, 4);
+    }
+
+    g_cf.jit_len = s_off;
+}

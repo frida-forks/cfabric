@@ -1,0 +1,85 @@
+/* ============================================================================
+ * CFabric — Embeddable C-ABI Micro-JIT Library Interface (libcfabric)
+ * Works natively on both ARM64 and x86-64 hosts with zero wrapper overhead.
+ * ============================================================================ */
+#include "cfabric.h"
+#include "cfabric_ir.h"
+
+#include <string.h>
+
+int cf_compile(const char *c_src) {
+    if (!c_src) {
+        strcpy(g_cf.last_err, "cfabric: NULL source string");
+        return -1;
+    }
+    g_cf.last_err[0] = '\0';
+    g_cf.lib_mode    = 1;
+    g_cf.cli_flags   = 0;
+    g_cf.target_arch = HOST_ARCH;
+
+    if (cf_fabric_init() != 0) {
+        strcpy(g_cf.last_err, "cfabric: failed to initialize JIT fabric");
+        return -1;
+    }
+
+    if (setjmp(g_cf.err_jmpbuf) != 0) {
+        return -1;
+    }
+
+    /* Advance jit_buf cursor so previously compiled function pointers stay live */
+    size_t used = (size_t)(g_cf.jit_slab_cur - g_cf.jit_slab_base);
+    if (used + 65536 >= JIT_BUF_SIZE) {
+        g_cf.jit_slab_cur = g_cf.jit_slab_base;
+    }
+    g_cf.jit_buf = g_cf.jit_slab_cur;
+
+    cf_compile_pipeline(c_src);
+
+    /* Advance slab cursor (16-byte aligned) */
+    uint32_t adv = (g_cf.jit_len + 15u) & ~15u;
+    g_cf.jit_slab_cur = g_cf.jit_buf + adv;
+
+    /* Run global initializer core if present */
+    if (g_cf.init_core_id >= 0) {
+        void (*init_fn)(void) = (void (*)(void))(void *)(g_cf.jit_buf + g_cf.cores[g_cf.init_core_id].jit_offset);
+        init_fn();
+    }
+
+    return 0;
+}
+
+void *cf_get_fn(const char *name) {
+    if (!name || !g_cf.jit_buf) return NULL;
+    for (uint32_t i = 0; i < g_cf.core_count; i++) {
+        if (g_cf.cores[i].is_defined && strcmp(g_cf.cores[i].name, name) == 0) {
+            return (void *)(g_cf.jit_buf + g_cf.cores[i].jit_offset);
+        }
+    }
+    return NULL;
+}
+
+int cf_add_symbol(const char *name, void *addr) {
+    if (!name || !addr) return -1;
+    for (uint32_t i = 0; i < g_cf.user_sym_count; i++) {
+        if (strcmp(g_cf.user_syms[i].name, name) == 0) {
+            g_cf.user_syms[i].addr = addr;
+            return 0;
+        }
+    }
+    if (g_cf.user_sym_count >= MAX_USER_SYMS) return -1;
+    strncpy(g_cf.user_syms[g_cf.user_sym_count].name, name, 63);
+    g_cf.user_syms[g_cf.user_sym_count].name[63] = '\0';
+    g_cf.user_syms[g_cf.user_sym_count].addr = addr;
+    g_cf.user_sym_count++;
+    return 0;
+}
+
+int64_t cf_compile_ns(void) { return g_cf.compile_ns; }
+int64_t cf_code_bytes(void) { return (int64_t)g_cf.jit_len; }
+const char *cf_last_error(void) { return g_cf.last_err; }
+
+void cf_reset_globals(void) {
+    if (g_cf.data_arena && g_cf.data_used > 0) {
+        memset(g_cf.data_arena, 0, g_cf.data_used);
+    }
+}

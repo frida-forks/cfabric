@@ -1,0 +1,13 @@
+build/
+build_x64/
+cfabric
+cfabric-x64
+libcfabric.dylib
+libcfabric-x64.dylib
+libcfabric.so
+examples/*.bin
+examples/*.elf
+examples/*.ppm
+__pycache__/
+*.pyc
+.DS_Store

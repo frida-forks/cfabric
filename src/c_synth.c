@@ -1,0 +1,2815 @@
+/* ============================================================================
+ * CFabric — Synthesizable C99 Type System & FPGA HLS Netlist Synthesizer
+ * Lowers g_cf.tokens[] -> flat 16-byte Circuit Netlist in g_cf.nodes[].
+ * Features:
+ *   - Full C99 scalar types (i8..u64, f32, f64, bool, void), pointers, arrays
+ *   - struct layout & alignment, enum constants, typedef table
+ *   - Automatic addr_taken prescan: non-escaped locals -> pinned Flip-Flops;
+ *     &local, local arrays, and structs -> aligned stack-frame memory
+ *   - Straight-line SSA wire tracking & automatic branchless OP_MUX synthesis
+ *   - Tail-call optimization (OP_CORE_TAIL), libc FFI (OP_EXTERN_CALL),
+ *     hardware math (sqrt/fabs/floor/abs) & bare-metal MMIO intrinsics
+ * ============================================================================ */
+#include "cfabric_ir.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ============================================================================
+ * Synthesizer Static Tables (Zero Malloc)
+ * ============================================================================ */
+typedef struct {
+    char  name[48];
+    CType type;
+} TypedefEntry;
+
+typedef struct {
+    char    name[48];
+    int64_t val;
+} EnumEntry;
+
+typedef struct {
+    char     name[48];
+    CType    type;
+    uint16_t slot;         /* Flip-Flop slot (if !on_stack) */
+    uint32_t stack_off;    /* Stack offset in local_mem (if on_stack) */
+    uint8_t  on_stack;     /* 1 if &local taken, local array, or struct */
+    uint8_t  scope_depth;
+} LocalVar;
+
+typedef struct {
+    int      core_id;
+    uint32_t body_tok;     /* Token index of '{' */
+    char     param_names[16][48];
+} FuncBodyInfo;
+
+typedef struct {
+    uint16_t wire;
+    CType    type;
+} ExprVal;
+
+enum LValKind { LV_NONE = 0, LV_FLOP, LV_MEM };
+
+typedef struct {
+    int      kind;
+    int      slot;         /* LV_FLOP: local Flip-Flop slot */
+    uint16_t addr_wire;    /* LV_MEM: base address wire */
+    uint16_t idx_wire;     /* LV_MEM: optional index wire or WIRE_NONE */
+    int32_t  offset;       /* LV_MEM: constant byte offset */
+    uint8_t  scale;        /* LV_MEM: 0..3 shift on idx_wire */
+    CType    type;
+} LVal;
+
+static TypedefEntry s_typedefs[MAX_TYPEDEFS];
+static uint32_t     s_typedef_count;
+static EnumEntry    s_enums[MAX_ENUMS];
+static uint32_t     s_enum_count;
+static FuncBodyInfo s_func_bodies[MAX_CORES];
+static uint32_t     s_func_body_count;
+
+/* Per-function synthesis state */
+static uint32_t s_pos;
+static int      s_cur_core_id;
+static IPCore  *s_cur_core;
+static LocalVar s_locals[MAX_LOCALS];
+static uint32_t s_local_count;
+static uint8_t  s_scope_depth;
+static char     s_escaped_names[64][48];
+static uint32_t s_escaped_count;
+
+/* Straight-line SSA wire cache for Flip-Flops */
+static uint16_t s_var_wire[MAX_LOCALS];
+static uint8_t  s_var_dirty[MAX_LOCALS];
+
+/* Loop / switch break & continue stacks */
+static uint32_t s_break_lbl[32];
+static uint32_t s_cont_lbl[32];
+static uint8_t  s_loop_is_switch[32];
+static int      s_loop_sp;
+
+/* Deferred global constant initializers (emitted into __cf_init_globals) */
+typedef struct {
+    uint32_t data_off;
+    uint8_t  mem_kind;
+    int64_t  val;
+} GlobInit;
+#define MAX_GLOB_INITS 4096
+static GlobInit s_glob_inits[MAX_GLOB_INITS];
+static uint32_t s_glob_init_count;
+
+/* ============================================================================
+ * Token & Type Utilities
+ * ============================================================================ */
+static inline Token *cur_tok(void) { return &g_cf.tokens[s_pos]; }
+static inline uint16_t peek_kind(void) { return g_cf.tokens[s_pos].kind; }
+static inline uint32_t cur_line(void) { return g_cf.tokens[s_pos].line; }
+
+static void tok_ident_str(const Token *t, char *buf, size_t cap) {
+    size_t n = t->len;
+    if (n >= cap) n = cap - 1;
+    memcpy(buf, g_cf.pp_buf + t->val, n);
+    buf[n] = '\0';
+}
+
+static bool tok_is_ident_eq(const Token *t, const char *s) {
+    if (t->kind != TOK_IDENT) return false;
+    size_t slen = strlen(s);
+    return t->len == slen && memcmp(g_cf.pp_buf + t->val, s, slen) == 0;
+}
+
+static void expect_tok(uint16_t kind, const char *what) {
+    if (peek_kind() != kind) {
+        cf_die((int)cur_line(), "expected %s", what);
+    }
+    s_pos++;
+}
+
+static CType make_type(uint8_t base) {
+    CType t;
+    memset(&t, 0, sizeof(t));
+    t.base = base;
+    return t;
+}
+
+static CType ptr_to(CType t) {
+    if (t.is_array) {
+        /* Array decays to pointer to element */
+        t.is_array = 0;
+        t.array_len = 0;
+        if (t.inner_len > 0) {
+            t.is_array = 1;
+            t.array_len = t.inner_len;
+            t.inner_len = 0;
+        }
+    }
+    t.ptr_depth++;
+    return t;
+}
+
+static CType deref_type(CType t) {
+    if (t.is_array) {
+        t.is_array = 0;
+        t.array_len = 0;
+        if (t.inner_len > 0) {
+            t.is_array = 1;
+            t.array_len = t.inner_len;
+            t.inner_len = 0;
+        }
+        return t;
+    }
+    if (t.ptr_depth > 0) {
+        t.ptr_depth--;
+        return t;
+    }
+    cf_die((int)cur_line(), "cannot dereference non-pointer type");
+    return t;
+}
+
+uint32_t cf_type_align(CType t) {
+    if (t.is_array) {
+        CType elem = deref_type(t);
+        return cf_type_align(elem);
+    }
+    if (t.ptr_depth > 0) return 8;
+    switch (t.base) {
+    case TY_VOID: case TY_BOOL: case TY_I8: case TY_U8: return 1;
+    case TY_I16:  case TY_U16: return 2;
+    case TY_I32:  case TY_U32: case TY_F32: return 4;
+    case TY_I64:  case TY_U64: case TY_F64: return 8;
+    default:
+        if (t.base >= TY_STRUCT_BASE) {
+            uint32_t sid = (uint32_t)(t.base - TY_STRUCT_BASE);
+            if (sid < g_cf.struct_count && g_cf.structs[sid].align > 0) {
+                return g_cf.structs[sid].align;
+            }
+        }
+        return 8;
+    }
+}
+
+uint32_t cf_type_size(CType t) {
+    if (t.is_array) {
+        CType elem = deref_type(t);
+        return t.array_len * cf_type_size(elem);
+    }
+    if (t.ptr_depth > 0) return 8;
+    switch (t.base) {
+    case TY_VOID: return 1;
+    case TY_BOOL: case TY_I8: case TY_U8: return 1;
+    case TY_I16:  case TY_U16: return 2;
+    case TY_I32:  case TY_U32: case TY_F32: return 4;
+    case TY_I64:  case TY_U64: case TY_F64: return 8;
+    default:
+        if (t.base >= TY_STRUCT_BASE) {
+            uint32_t sid = (uint32_t)(t.base - TY_STRUCT_BASE);
+            if (sid < g_cf.struct_count) return g_cf.structs[sid].size;
+        }
+        return 8;
+    }
+}
+
+static uint8_t type_to_mem_kind(CType t) {
+    if (t.ptr_depth > 0) return MEM_I64;
+    switch (t.base) {
+    case TY_BOOL: case TY_U8: return MEM_U8;
+    case TY_I8:   return MEM_I8;
+    case TY_I16:  return MEM_I16;
+    case TY_U16:  return MEM_U16;
+    case TY_I32:  return MEM_I32;
+    case TY_U32:  return MEM_U32;
+    case TY_I64:  case TY_U64: return MEM_I64;
+    case TY_F32:  return MEM_F32;
+    case TY_F64:  return MEM_F64;
+    default:      return MEM_I64;
+    }
+}
+
+static uint8_t type_wire_flags(CType t) {
+    if (ty_is_f32(t))   return FLAG_FLOAT | FLAG_F32;
+    if (ty_is_float(t)) return FLAG_FLOAT;
+    return 0;
+}
+
+static uint8_t size_to_scale(uint32_t sz) {
+    if (sz == 1) return 0;
+    if (sz == 2) return 1;
+    if (sz == 4) return 2;
+    if (sz == 8) return 3;
+    return 0xFF;
+}
+
+/* ============================================================================
+ * Symbol Lookups
+ * ============================================================================ */
+static int find_typedef(const char *name) {
+    for (uint32_t i = 0; i < s_typedef_count; i++) {
+        if (strcmp(s_typedefs[i].name, name) == 0) return (int)i;
+    }
+    return -1;
+}
+
+static void add_typedef(const char *name, CType t) {
+    int idx = find_typedef(name);
+    if (idx >= 0) {
+        s_typedefs[idx].type = t;
+        return;
+    }
+    if (s_typedef_count >= MAX_TYPEDEFS) cf_die((int)cur_line(), "too many typedefs");
+    strncpy(s_typedefs[s_typedef_count].name, name, 47);
+    s_typedefs[s_typedef_count].name[47] = '\0';
+    s_typedefs[s_typedef_count].type = t;
+    s_typedef_count++;
+}
+
+static int find_struct(const char *name) {
+    for (uint32_t i = 0; i < g_cf.struct_count; i++) {
+        if (strcmp(g_cf.structs[i].name, name) == 0) return (int)i;
+    }
+    return -1;
+}
+
+static int find_enum(const char *name) {
+    for (uint32_t i = 0; i < s_enum_count; i++) {
+        if (strcmp(s_enums[i].name, name) == 0) return (int)i;
+    }
+    return -1;
+}
+
+static int find_global(const char *name) {
+    for (uint32_t i = 0; i < g_cf.global_count; i++) {
+        if (strcmp(g_cf.globals[i].name, name) == 0) return (int)i;
+    }
+    return -1;
+}
+
+static int find_core(const char *name) {
+    for (uint32_t i = 0; i < g_cf.core_count; i++) {
+        if (strcmp(g_cf.cores[i].name, name) == 0) return (int)i;
+    }
+    return -1;
+}
+
+static int find_extern(const char *name) {
+    for (uint32_t i = 0; i < g_cf.extern_count; i++) {
+        if (strcmp(g_cf.externs[i].name, name) == 0) return (int)i;
+    }
+    return -1;
+}
+
+static int find_local(const char *name) {
+    for (int i = (int)s_local_count - 1; i >= 0; i--) {
+        if (strcmp(s_locals[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+static bool is_escaped_name(const char *name) {
+    for (uint32_t i = 0; i < s_escaped_count; i++) {
+        if (strcmp(s_escaped_names[i], name) == 0) return true;
+    }
+    return false;
+}
+
+/* ============================================================================
+ * Netlist Node Emission Helpers
+ * ============================================================================ */
+static uint16_t emit_node(uint8_t op, uint8_t flags, uint8_t aux,
+                          uint16_t in0, uint16_t in1, uint16_t in2, int32_t imm) {
+    if (g_cf.node_count >= MAX_NODES) {
+        cf_die((int)cur_line(), "netlist node overflow (max %d)", MAX_NODES);
+    }
+    uint16_t id = (uint16_t)g_cf.node_count++;
+    Node *n = &g_cf.nodes[id];
+    n->op    = op;
+    n->flags = flags;
+    n->reg   = REG_NONE;
+    n->aux   = aux;
+    n->in0   = in0;
+    n->in1   = in1;
+    n->in2   = in2;
+    n->next  = 0;
+    n->imm   = imm;
+    return id;
+}
+
+static uint32_t add_const_val(int64_t val) {
+    if (g_cf.const_count >= MAX_CONSTS) {
+        cf_die((int)cur_line(), "constant pool overflow (max %d)", MAX_CONSTS);
+    }
+    uint32_t idx = g_cf.const_count++;
+    g_cf.consts[idx] = val;
+    return idx;
+}
+
+static uint16_t emit_const_int(int64_t val) {
+    uint8_t fl = FLAG_PURE | (val >= 0 ? FLAG_NONNEG : 0);
+    return emit_node(OP_CONST, fl, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)add_const_val(val));
+}
+
+static uint16_t emit_const_f64(int64_t bits) {
+    return emit_node(OP_CONST, FLAG_PURE | FLAG_FLOAT, 0,
+                     WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)add_const_val(bits));
+}
+
+static uint16_t emit_const_f32(float f) {
+    uint32_t bits = 0;
+    memcpy(&bits, &f, 4);
+    return emit_node(OP_CONST, FLAG_PURE | FLAG_FLOAT | FLAG_F32, 0,
+                     WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)add_const_val((int64_t)(uint64_t)bits));
+}
+
+static uint32_t alloc_label(void) {
+    if (g_cf.label_count >= MAX_LABELS) {
+        cf_die((int)cur_line(), "label table overflow");
+    }
+    return g_cf.label_count++;
+}
+
+static void emit_label(uint32_t lbl) {
+    emit_node(OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lbl);
+}
+
+/* ============================================================================
+ * Flip-Flop SSA Wire Tracking (Latch & Invalidate at CFG Boundaries)
+ * ============================================================================ */
+static void flush_dirty_flops(void) {
+    for (uint32_t i = 0; i < s_local_count; i++) {
+        if (!s_locals[i].on_stack) {
+            uint16_t slot = s_locals[i].slot;
+            if (s_var_dirty[slot] && s_var_wire[slot] != WIRE_NONE) {
+                uint8_t fl = s_cur_core->flop_is_fp[slot]
+                           ? (FLAG_FLOAT | (s_cur_core->flop_is_f32[slot] ? FLAG_F32 : 0))
+                           : 0;
+                emit_node(OP_FFLOP_WR, fl, 0, s_var_wire[slot], WIRE_NONE, WIRE_NONE, (int32_t)slot);
+                s_var_dirty[slot] = 0;
+            }
+        }
+    }
+}
+
+static void flush_and_invalidate_flops(void) {
+    flush_dirty_flops();
+    for (uint32_t i = 0; i < MAX_LOCALS; i++) {
+        s_var_wire[i]  = WIRE_NONE;
+        s_var_dirty[i] = 0;
+    }
+}
+
+static uint16_t read_flop(uint16_t slot) {
+    if (s_var_wire[slot] != WIRE_NONE) {
+        return s_var_wire[slot];
+    }
+    uint8_t fl = FLAG_PURE;
+    if (s_cur_core->flop_is_fp[slot]) {
+        fl |= FLAG_FLOAT;
+        if (s_cur_core->flop_is_f32[slot]) fl |= FLAG_F32;
+    }
+    uint16_t w = emit_node(OP_FFLOP_RD, fl, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)slot);
+    s_var_wire[slot] = w;
+    return w;
+}
+
+static void write_flop(uint16_t slot, uint16_t wire) {
+    s_var_wire[slot]  = wire;
+    s_var_dirty[slot] = 1;
+}
+
+/* ============================================================================
+ * Type Conversion / Coercion Helpers
+ * ============================================================================ */
+static uint16_t coerce_wire(uint16_t w, CType from, CType to) {
+    if (from.ptr_depth > 0 || from.is_array) {
+        if (to.ptr_depth > 0 || to.is_array) return w;
+        if (to.base == TY_BOOL) {
+            uint16_t z = emit_const_int(0);
+            return emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE, w, z, WIRE_NONE, 0);
+        }
+        if (ty_is_float(to)) {
+            return emit_node(OP_UTOF, FLAG_PURE | type_wire_flags(to), 0, w, WIRE_NONE, WIRE_NONE, 0);
+        }
+        return w;
+    }
+    if (to.ptr_depth > 0 || to.is_array) {
+        if (ty_is_float(from)) {
+            return emit_node(OP_FTOU, FLAG_PURE, 0, w, WIRE_NONE, WIRE_NONE, 0);
+        }
+        return w;
+    }
+
+    bool f_flt = ty_is_float(from);
+    bool t_flt = ty_is_float(to);
+
+    if (f_flt && t_flt) {
+        if (from.base == TY_F32 && to.base == TY_F64) {
+            return emit_node(OP_F32_TO_F64, FLAG_PURE | FLAG_FLOAT, 0, w, WIRE_NONE, WIRE_NONE, 0);
+        }
+        if (from.base == TY_F64 && to.base == TY_F32) {
+            return emit_node(OP_F64_TO_F32, FLAG_PURE | FLAG_FLOAT | FLAG_F32, 0, w, WIRE_NONE, WIRE_NONE, 0);
+        }
+        return w;
+    }
+    if (!f_flt && t_flt) {
+        uint8_t op = ty_is_unsigned(from) ? OP_UTOF : OP_ITOF;
+        return emit_node(op, FLAG_PURE | type_wire_flags(to), 0, w, WIRE_NONE, WIRE_NONE, 0);
+    }
+    if (f_flt && !t_flt) {
+        if (to.base == TY_BOOL) {
+            uint16_t z = ty_is_f32(from) ? emit_const_f32(0.0f) : emit_const_f64(0);
+            return emit_node(OP_FCMP, FLAG_PURE | FLAG_BOOL | (ty_is_f32(from) ? FLAG_F32 : 0),
+                             CC_NE, w, z, WIRE_NONE, 0);
+        }
+        uint8_t op = ty_is_unsigned(to) ? OP_FTOU : OP_FTOI;
+        uint16_t iw = emit_node(op, FLAG_PURE | (ty_is_f32(from) ? FLAG_F32 : 0), 0, w, WIRE_NONE, WIRE_NONE, 0);
+        if (to.base == TY_I8)  return emit_node(OP_SXTB, FLAG_PURE, 0, iw, WIRE_NONE, WIRE_NONE, 0);
+        if (to.base == TY_U8)  return emit_node(OP_UXTB, FLAG_PURE | FLAG_NONNEG, 0, iw, WIRE_NONE, WIRE_NONE, 0);
+        if (to.base == TY_I16) return emit_node(OP_SXTH, FLAG_PURE, 0, iw, WIRE_NONE, WIRE_NONE, 0);
+        if (to.base == TY_U16) return emit_node(OP_UXTH, FLAG_PURE | FLAG_NONNEG, 0, iw, WIRE_NONE, WIRE_NONE, 0);
+        if (to.base == TY_I32) return emit_node(OP_SXTW, FLAG_PURE, 0, iw, WIRE_NONE, WIRE_NONE, 0);
+        if (to.base == TY_U32) return emit_node(OP_UXTW, FLAG_PURE | FLAG_NONNEG, 0, iw, WIRE_NONE, WIRE_NONE, 0);
+        return iw;
+    }
+
+    /* Int -> Int conversions */
+    if (from.base == to.base) return w;
+    if (to.base == TY_BOOL) {
+        uint16_t z = emit_const_int(0);
+        return emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE, w, z, WIRE_NONE, 0);
+    }
+    switch (to.base) {
+    case TY_I8:  return emit_node(OP_SXTB, FLAG_PURE, 0, w, WIRE_NONE, WIRE_NONE, 0);
+    case TY_U8:  return emit_node(OP_UXTB, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
+    case TY_I16: return emit_node(OP_SXTH, FLAG_PURE, 0, w, WIRE_NONE, WIRE_NONE, 0);
+    case TY_U16: return emit_node(OP_UXTH, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
+    case TY_I32: return emit_node(OP_SXTW, FLAG_PURE, 0, w, WIRE_NONE, WIRE_NONE, 0);
+    case TY_U32: return emit_node(OP_UXTW, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
+    case TY_I64:
+    case TY_U64:
+        /* Ensure 32-bit unsigned promoted properly if coming from narrow/signed */
+        if (from.base == TY_U32) return emit_node(OP_UXTW, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
+        if (from.base == TY_I32) return emit_node(OP_SXTW, FLAG_PURE, 0, w, WIRE_NONE, WIRE_NONE, 0);
+        if (from.base == TY_U16) return emit_node(OP_UXTH, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
+        if (from.base == TY_I16) return emit_node(OP_SXTH, FLAG_PURE, 0, w, WIRE_NONE, WIRE_NONE, 0);
+        if (from.base == TY_U8)  return emit_node(OP_UXTB, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
+        if (from.base == TY_I8)  return emit_node(OP_SXTB, FLAG_PURE, 0, w, WIRE_NONE, WIRE_NONE, 0);
+        return w;
+    default:
+        return w;
+    }
+}
+
+static CType usual_arith_type(CType a, CType b) {
+    if (a.base == TY_F64 || b.base == TY_F64) return make_type(TY_F64);
+    if (a.base == TY_F32 || b.base == TY_F32) return make_type(TY_F32);
+    if (a.base == TY_U64 || b.base == TY_U64) return make_type(TY_U64);
+    if (a.base == TY_I64 || b.base == TY_I64) return make_type(TY_I64);
+    if (a.base == TY_U32 || b.base == TY_U32) return make_type(TY_U32);
+    return make_type(TY_I32);
+}
+
+/* ============================================================================
+ * Constant Expression Parser (Array Sizes, Enum Values, Case Labels, Globals)
+ * ============================================================================ */
+static bool is_type_start(uint32_t pos);
+static CType parse_type_name(void);
+static int64_t parse_const_expr(void);
+
+static int64_t parse_const_primary(void) {
+    Token *t = cur_tok();
+    if (t->kind == TOK_INT || t->kind == TOK_CHAR) { s_pos++; return t->val; }
+    if (t->kind == TOK_KW_TRUE)  { s_pos++; return 1; }
+    if (t->kind == TOK_KW_FALSE || t->kind == TOK_KW_NULL) { s_pos++; return 0; }
+    if (t->kind == TOK_FLOAT) {
+        s_pos++;
+        double dv = 0.0;
+        memcpy(&dv, &t->val, 8);
+        return (int64_t)dv;
+    }
+    if (t->kind == TOK_IDENT) {
+        char name[48];
+        tok_ident_str(t, name, sizeof(name));
+        int e = find_enum(name);
+        if (e >= 0) { s_pos++; return s_enums[e].val; }
+        cf_die((int)t->line, "non-constant identifier '%s' in constant expression", name);
+    }
+    if (t->kind == TOK_KW_SIZEOF) {
+        s_pos++;
+        expect_tok(TOK_LPAREN, "'(' after sizeof");
+        CType ty = parse_type_name();
+        expect_tok(TOK_RPAREN, "')' after sizeof");
+        return (int64_t)cf_type_size(ty);
+    }
+    if (t->kind == TOK_LPAREN) {
+        s_pos++;
+        if (is_type_start(s_pos)) {
+            CType ty = parse_type_name();
+            expect_tok(TOK_RPAREN, "')'");
+            int64_t v = parse_const_primary();
+            if (ty.base == TY_U32) return (int64_t)(uint32_t)v;
+            if (ty.base == TY_I32) return (int64_t)(int32_t)v;
+            return v;
+        }
+        int64_t v = parse_const_expr();
+        expect_tok(TOK_RPAREN, "')'");
+        return v;
+    }
+    if (t->kind == TOK_MINUS) { s_pos++; return -parse_const_primary(); }
+    if (t->kind == TOK_PLUS)  { s_pos++; return +parse_const_primary(); }
+    if (t->kind == TOK_TILDE) { s_pos++; return ~parse_const_primary(); }
+    if (t->kind == TOK_BANG)  { s_pos++; return !parse_const_primary(); }
+    cf_die((int)t->line, "expected constant expression");
+    return 0;
+}
+
+static int64_t parse_const_mul(void) {
+    int64_t v = parse_const_primary();
+    while (peek_kind() == TOK_STAR || peek_kind() == TOK_SLASH || peek_kind() == TOK_PERCENT) {
+        uint16_t op = peek_kind(); s_pos++;
+        int64_t r = parse_const_primary();
+        if (op == TOK_STAR) v *= r;
+        else if (op == TOK_SLASH) v = (r != 0) ? (v / r) : 0;
+        else v = (r != 0) ? (v % r) : 0;
+    }
+    return v;
+}
+
+static int64_t parse_const_add(void) {
+    int64_t v = parse_const_mul();
+    while (peek_kind() == TOK_PLUS || peek_kind() == TOK_MINUS) {
+        uint16_t op = peek_kind(); s_pos++;
+        int64_t r = parse_const_mul();
+        v = (op == TOK_PLUS) ? (v + r) : (v - r);
+    }
+    return v;
+}
+
+static int64_t parse_const_shift(void) {
+    int64_t v = parse_const_add();
+    while (peek_kind() == TOK_LSHIFT || peek_kind() == TOK_RSHIFT) {
+        uint16_t op = peek_kind(); s_pos++;
+        int64_t r = parse_const_add();
+        v = (op == TOK_LSHIFT) ? (v << r) : (v >> r);
+    }
+    return v;
+}
+
+static int64_t parse_const_bit(void) {
+    int64_t v = parse_const_shift();
+    while (peek_kind() == TOK_AMP || peek_kind() == TOK_CARET || peek_kind() == TOK_PIPE) {
+        uint16_t op = peek_kind(); s_pos++;
+        int64_t r = parse_const_shift();
+        if (op == TOK_AMP) v &= r;
+        else if (op == TOK_CARET) v ^= r;
+        else v |= r;
+    }
+    return v;
+}
+
+static int64_t parse_const_expr(void) {
+    return parse_const_bit();
+}
+
+/* ============================================================================
+ * Type Specifier & Declarator Parsing
+ * ============================================================================ */
+static bool is_type_start(uint32_t pos) {
+    uint16_t k = g_cf.tokens[pos].kind;
+    switch (k) {
+    case TOK_KW_VOID: case TOK_KW_BOOL: case TOK_KW_CHAR: case TOK_KW_SHORT:
+    case TOK_KW_INT: case TOK_KW_LONG: case TOK_KW_SIGNED: case TOK_KW_UNSIGNED:
+    case TOK_KW_FLOAT: case TOK_KW_DOUBLE: case TOK_KW_STRUCT: case TOK_KW_ENUM:
+    case TOK_KW_CONST: case TOK_KW_STATIC: case TOK_KW_EXTERN: case TOK_KW_INLINE:
+    case TOK_KW_RESTRICT: case TOK_KW_VOLATILE:
+        return true;
+    case TOK_IDENT: {
+        char name[48];
+        tok_ident_str(&g_cf.tokens[pos], name, sizeof(name));
+        return find_typedef(name) >= 0;
+    }
+    default:
+        return false;
+    }
+}
+
+static CType parse_type_spec(bool *out_is_extern, bool *out_is_static);
+
+static void parse_struct_body(int sid) {
+    StructDef *sd = &g_cf.structs[sid];
+    sd->num_fields = 0;
+    sd->size  = 0;
+    sd->align = 1;
+    uint32_t off = 0;
+
+    expect_tok(TOK_LBRACE, "'{' in struct");
+    while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
+        CType fbase = parse_type_spec(NULL, NULL);
+        for (;;) {
+            CType ft = fbase;
+            while (peek_kind() == TOK_STAR) {
+                s_pos++;
+                ft.ptr_depth++;
+                while (peek_kind() == TOK_KW_CONST || peek_kind() == TOK_KW_RESTRICT) s_pos++;
+            }
+            if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected struct field name");
+            char fname[48];
+            tok_ident_str(cur_tok(), fname, sizeof(fname));
+            s_pos++;
+            if (peek_kind() == TOK_LBRACK) {
+                s_pos++;
+                uint32_t alen = (uint32_t)parse_const_expr();
+                expect_tok(TOK_RBRACK, "']'");
+                ft.is_array = 1;
+                ft.array_len = alen;
+                if (peek_kind() == TOK_LBRACK) {
+                    s_pos++;
+                    ft.inner_len = (uint32_t)parse_const_expr();
+                    expect_tok(TOK_RBRACK, "']'");
+                }
+            }
+            if (sd->num_fields >= MAX_STRUCT_FIELDS) cf_die((int)cur_line(), "too many struct fields");
+            uint32_t fa = cf_type_align(ft);
+            uint32_t fs = cf_type_size(ft);
+            if (fa > sd->align) sd->align = fa;
+            off = (off + fa - 1) & ~(fa - 1);
+            StructField *sf = &sd->fields[sd->num_fields++];
+            strncpy(sf->name, fname, 47);
+            sf->name[47] = '\0';
+            sf->type   = ft;
+            sf->offset = off;
+            off += fs;
+
+            if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
+            break;
+        }
+        expect_tok(TOK_SEMI, "';' after struct field");
+    }
+    expect_tok(TOK_RBRACE, "'}' after struct body");
+    sd->size = (off + sd->align - 1) & ~(sd->align - 1);
+    if (sd->size == 0) sd->size = 1;
+    sd->defined = 1;
+}
+
+static void parse_enum_body(void) {
+    expect_tok(TOK_LBRACE, "'{' in enum");
+    int64_t next_val = 0;
+    while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
+        if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected enum constant");
+        char ename[48];
+        tok_ident_str(cur_tok(), ename, sizeof(ename));
+        s_pos++;
+        if (peek_kind() == TOK_ASSIGN) {
+            s_pos++;
+            next_val = parse_const_expr();
+        }
+        if (s_enum_count >= MAX_ENUMS) cf_die((int)cur_line(), "too many enum constants");
+        strncpy(s_enums[s_enum_count].name, ename, 47);
+        s_enums[s_enum_count].name[47] = '\0';
+        s_enums[s_enum_count].val = next_val++;
+        s_enum_count++;
+        if (peek_kind() == TOK_COMMA) s_pos++;
+    }
+    expect_tok(TOK_RBRACE, "'}' after enum");
+}
+
+static CType parse_type_spec(bool *out_is_extern, bool *out_is_static) {
+    if (out_is_extern) *out_is_extern = false;
+    if (out_is_static) *out_is_static = false;
+
+    bool is_unsigned = false, is_signed = false;
+    int  long_cnt = 0;
+    bool is_short = false, is_char = false, is_int = false;
+    bool is_void = false, is_bool = false, is_float = false, is_double = false;
+    bool got_base = false;
+    CType res = make_type(TY_I32);
+
+    for (;;) {
+        uint16_t k = peek_kind();
+        if (k == TOK_KW_CONST || k == TOK_KW_INLINE || k == TOK_KW_RESTRICT || k == TOK_KW_VOLATILE) {
+            s_pos++;
+            continue;
+        }
+        if (k == TOK_KW_EXTERN) { if (out_is_extern) *out_is_extern = true; s_pos++; continue; }
+        if (k == TOK_KW_STATIC) { if (out_is_static) *out_is_static = true; s_pos++; continue; }
+        if (k == TOK_KW_UNSIGNED) { is_unsigned = true; got_base = true; s_pos++; continue; }
+        if (k == TOK_KW_SIGNED)   { is_signed   = true; got_base = true; s_pos++; continue; }
+        if (k == TOK_KW_SHORT)    { is_short    = true; got_base = true; s_pos++; continue; }
+        if (k == TOK_KW_LONG)     { long_cnt++;         got_base = true; s_pos++; continue; }
+        if (k == TOK_KW_CHAR)     { is_char     = true; got_base = true; s_pos++; continue; }
+        if (k == TOK_KW_INT)      { is_int      = true; got_base = true; s_pos++; continue; }
+        if (k == TOK_KW_VOID)     { is_void     = true; got_base = true; s_pos++; continue; }
+        if (k == TOK_KW_BOOL)     { is_bool     = true; got_base = true; s_pos++; continue; }
+        if (k == TOK_KW_FLOAT)    { is_float    = true; got_base = true; s_pos++; continue; }
+        if (k == TOK_KW_DOUBLE)   { is_double   = true; got_base = true; s_pos++; continue; }
+
+        if (k == TOK_KW_STRUCT && !got_base) {
+            s_pos++;
+            char sname[48];
+            sname[0] = '\0';
+            if (peek_kind() == TOK_IDENT) {
+                tok_ident_str(cur_tok(), sname, sizeof(sname));
+                s_pos++;
+            } else {
+                snprintf(sname, sizeof(sname), "__anon_struct_%u", g_cf.struct_count);
+            }
+            int sid = find_struct(sname);
+            if (sid < 0) {
+                if (g_cf.struct_count >= MAX_STRUCTS) cf_die((int)cur_line(), "too many structs");
+                sid = (int)g_cf.struct_count++;
+                memset(&g_cf.structs[sid], 0, sizeof(StructDef));
+                strncpy(g_cf.structs[sid].name, sname, 47);
+            }
+            if (peek_kind() == TOK_LBRACE) {
+                parse_struct_body(sid);
+            }
+            return make_type((uint8_t)(TY_STRUCT_BASE + sid));
+        }
+
+        if (k == TOK_KW_ENUM && !got_base) {
+            s_pos++;
+            if (peek_kind() == TOK_IDENT) s_pos++;
+            if (peek_kind() == TOK_LBRACE) parse_enum_body();
+            return make_type(TY_I32);
+        }
+
+        if (k == TOK_IDENT && !got_base) {
+            char name[48];
+            tok_ident_str(cur_tok(), name, sizeof(name));
+            int td = find_typedef(name);
+            if (td >= 0) {
+                s_pos++;
+                return s_typedefs[td].type;
+            }
+        }
+        break;
+    }
+
+    (void)is_signed; (void)is_int;
+    if (!got_base) {
+        cf_die((int)cur_line(), "expected type specifier");
+    }
+    if (is_void)        res = make_type(TY_VOID);
+    else if (is_bool)   res = make_type(TY_BOOL);
+    else if (is_float)  res = make_type(TY_F32);
+    else if (is_double) res = make_type(TY_F64);
+    else if (is_char)   res = make_type(is_unsigned ? TY_U8 : TY_I8);
+    else if (is_short)  res = make_type(is_unsigned ? TY_U16 : TY_I16);
+    else if (long_cnt >= 1) res = make_type(is_unsigned ? TY_U64 : TY_I64);
+    else                res = make_type(is_unsigned ? TY_U32 : TY_I32);
+    return res;
+}
+
+static CType parse_type_name(void) {
+    CType t = parse_type_spec(NULL, NULL);
+    while (peek_kind() == TOK_STAR) {
+        s_pos++;
+        t.ptr_depth++;
+        while (peek_kind() == TOK_KW_CONST || peek_kind() == TOK_KW_RESTRICT) s_pos++;
+    }
+    return t;
+}
+
+/* ============================================================================
+ * Expression & LValue Synthesis
+ * ============================================================================ */
+static ExprVal synth_expr(void);
+static ExprVal synth_assign(void);
+static ExprVal synth_cond(void);
+static ExprVal synth_unary(void);
+static void    synth_stmt(void);
+
+static uint16_t emit_mem_load(LVal lv) {
+    uint8_t mk = type_to_mem_kind(lv.type);
+    uint8_t fl = FLAG_PURE | type_wire_flags(lv.type);
+    if (mk == MEM_U8 || mk == MEM_U16 || mk == MEM_U32) fl |= FLAG_NONNEG;
+    return emit_node(OP_MEM_LD, fl, MEM_AUX(mk, lv.scale),
+                     lv.addr_wire, lv.idx_wire, WIRE_NONE, lv.offset);
+}
+
+static void emit_mem_store(LVal lv, uint16_t val_wire) {
+    uint8_t mk = type_to_mem_kind(lv.type);
+    uint8_t fl = type_wire_flags(lv.type);
+    emit_node(OP_MEM_ST, fl, MEM_AUX(mk, lv.scale),
+              lv.addr_wire, lv.idx_wire, val_wire, lv.offset);
+}
+
+static uint16_t lval_address(LVal lv) {
+    if (lv.kind != LV_MEM) {
+        cf_die((int)cur_line(), "cannot take address of non-memory expression");
+    }
+    uint16_t addr = lv.addr_wire;
+    if (lv.idx_wire != WIRE_NONE) {
+        uint16_t scaled = lv.idx_wire;
+        if (lv.scale > 0) {
+            scaled = emit_node(OP_SHL_IMM, FLAG_PURE, lv.scale, lv.idx_wire, WIRE_NONE, WIRE_NONE, 0);
+        }
+        addr = emit_node(OP_ADD, FLAG_PURE, 0, addr, scaled, WIRE_NONE, 0);
+    }
+    if (lv.offset != 0) {
+        uint16_t c = emit_const_int(lv.offset);
+        addr = emit_node(OP_ADD, FLAG_PURE, 0, addr, c, WIRE_NONE, 0);
+    }
+    return addr;
+}
+
+static void emit_struct_copy(uint16_t dst_addr, uint16_t src_addr, uint32_t bytes) {
+    uint32_t off = 0;
+    while (off + 8 <= bytes) {
+        uint16_t v = emit_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(MEM_I64, 0),
+                               src_addr, WIRE_NONE, WIRE_NONE, (int32_t)off);
+        emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_I64, 0),
+                  dst_addr, WIRE_NONE, v, (int32_t)off);
+        off += 8;
+    }
+    while (off + 4 <= bytes) {
+        uint16_t v = emit_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(MEM_U32, 0),
+                               src_addr, WIRE_NONE, WIRE_NONE, (int32_t)off);
+        emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_U32, 0),
+                  dst_addr, WIRE_NONE, v, (int32_t)off);
+        off += 4;
+    }
+    while (off < bytes) {
+        uint16_t v = emit_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(MEM_U8, 0),
+                               src_addr, WIRE_NONE, WIRE_NONE, (int32_t)off);
+        emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_U8, 0),
+                  dst_addr, WIRE_NONE, v, (int32_t)off);
+        off += 1;
+    }
+}
+
+static ExprVal lval_to_rval(LVal lv) {
+    ExprVal ev;
+    ev.type = lv.type;
+    if (lv.kind == LV_FLOP) {
+        ev.wire = read_flop((uint16_t)lv.slot);
+        return ev;
+    }
+    if (lv.type.is_array || ty_is_struct(lv.type)) {
+        /* Arrays decay to address; structs pass around by address internally */
+        ev.wire = lval_address(lv);
+        if (lv.type.is_array) {
+            ev.type = ptr_to(deref_type(lv.type));
+        }
+        return ev;
+    }
+    ev.wire = emit_mem_load(lv);
+    return ev;
+}
+
+static ExprVal synth_call_by_name(const char *name, uint32_t line);
+
+/* Parse postfix / primary returning either LVal (if out_lv != NULL and lvalue) or ExprVal */
+static ExprVal synth_postfix(LVal *out_lv) {
+    if (out_lv) out_lv->kind = LV_NONE;
+    Token *t = cur_tok();
+    ExprVal ev = { WIRE_NONE, make_type(TY_I32) };
+    LVal lv;
+    memset(&lv, 0, sizeof(lv));
+    lv.kind = LV_NONE;
+    lv.idx_wire = WIRE_NONE;
+
+    if (t->kind == TOK_INT) {
+        s_pos++;
+        ev.wire = emit_const_int(t->val);
+        bool u = (t->len & 1) != 0;
+        bool l = (t->len & 2) != 0;
+        if (l || t->val > 2147483647LL || t->val < -2147483648LL) {
+            ev.type = make_type(u ? TY_U64 : TY_I64);
+        } else {
+            ev.type = make_type(u ? TY_U32 : TY_I32);
+        }
+    } else if (t->kind == TOK_CHAR) {
+        s_pos++;
+        ev.wire = emit_const_int(t->val);
+        ev.type = make_type(TY_I32);
+    } else if (t->kind == TOK_KW_TRUE) {
+        s_pos++;
+        ev.wire = emit_const_int(1);
+        ev.type = make_type(TY_BOOL);
+    } else if (t->kind == TOK_KW_FALSE) {
+        s_pos++;
+        ev.wire = emit_const_int(0);
+        ev.type = make_type(TY_BOOL);
+    } else if (t->kind == TOK_KW_NULL) {
+        s_pos++;
+        ev.wire = emit_const_int(0);
+        ev.type = ptr_to(make_type(TY_VOID));
+    } else if (t->kind == TOK_FLOAT) {
+        s_pos++;
+        if (t->len == 1) {
+            double dv = 0.0;
+            memcpy(&dv, &t->val, 8);
+            ev.wire = emit_const_f32((float)dv);
+            ev.type = make_type(TY_F32);
+        } else {
+            ev.wire = emit_const_f64(t->val);
+            ev.type = make_type(TY_F64);
+        }
+    } else if (t->kind == TOK_STR) {
+        s_pos++;
+        ev.wire = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)t->val);
+        ev.type = ptr_to(make_type(TY_I8));
+    } else if (t->kind == TOK_LPAREN) {
+        s_pos++;
+        ev = synth_expr();
+        expect_tok(TOK_RPAREN, "')'");
+    } else if (t->kind == TOK_IDENT) {
+        char name[64];
+        tok_ident_str(t, name, sizeof(name));
+        uint32_t line = t->line;
+        s_pos++;
+
+        if (peek_kind() == TOK_LPAREN) {
+            ev = synth_call_by_name(name, line);
+        } else {
+            int li = find_local(name);
+            if (li >= 0) {
+                LocalVar *v = &s_locals[li];
+                if (v->on_stack) {
+                    lv.kind      = LV_MEM;
+                    lv.addr_wire = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
+                                             WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)v->stack_off);
+                    lv.idx_wire  = WIRE_NONE;
+                    lv.offset    = 0;
+                    lv.scale     = 0;
+                    lv.type      = v->type;
+                } else {
+                    lv.kind = LV_FLOP;
+                    lv.slot = v->slot;
+                    lv.type = v->type;
+                }
+            } else {
+                int gi = find_global(name);
+                if (gi >= 0) {
+                    GlobalVar *g = &g_cf.globals[gi];
+                    lv.kind      = LV_MEM;
+                    lv.addr_wire = emit_node(OP_GLOB_ADDR, FLAG_PURE, 0,
+                                             WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)g->data_off);
+                    lv.idx_wire  = WIRE_NONE;
+                    lv.offset    = 0;
+                    lv.scale     = 0;
+                    lv.type      = g->type;
+                } else {
+                    int ei = find_enum(name);
+                    if (ei >= 0) {
+                        ev.wire = emit_const_int(s_enums[ei].val);
+                        ev.type = make_type(TY_I32);
+                    } else {
+                        cf_die((int)line, "undeclared identifier '%s'", name);
+                    }
+                }
+            }
+        }
+    } else {
+        cf_die((int)t->line, "unexpected token in expression");
+    }
+
+    /* Postfix suffixes: [idx], .field, ->field, ++, -- */
+    for (;;) {
+        uint16_t k = peek_kind();
+        if (k == TOK_LBRACK) {
+            s_pos++;
+            ExprVal base_ev = (lv.kind != LV_NONE) ? lval_to_rval(lv) : ev;
+            if (!ty_is_ptr_or_arr(base_ev.type)) {
+                cf_die((int)cur_line(), "subscripted value is not a pointer or array");
+            }
+            CType elem_ty = deref_type(base_ev.type);
+            ExprVal idx_ev = synth_expr();
+            expect_tok(TOK_RBRACK, "']'");
+            uint16_t idx_w = coerce_wire(idx_ev.wire, idx_ev.type, make_type(TY_I64));
+
+            uint32_t esz = cf_type_size(elem_ty);
+            uint8_t sc = size_to_scale(esz);
+            lv.kind   = LV_MEM;
+            lv.offset = 0;
+            lv.type   = elem_ty;
+            if (sc != 0xFF) {
+                lv.addr_wire = base_ev.wire;
+                lv.idx_wire  = idx_w;
+                lv.scale     = sc;
+            } else {
+                uint16_t sc_c = emit_const_int((int64_t)esz);
+                uint16_t boff = emit_node(OP_MUL, FLAG_PURE, 0, idx_w, sc_c, WIRE_NONE, 0);
+                lv.addr_wire = emit_node(OP_ADD, FLAG_PURE, 0, base_ev.wire, boff, WIRE_NONE, 0);
+                lv.idx_wire  = WIRE_NONE;
+                lv.scale     = 0;
+            }
+            ev.wire = WIRE_NONE;
+            continue;
+        }
+        if (k == TOK_DOT || k == TOK_ARROW) {
+            s_pos++;
+            uint16_t base_addr;
+            CType st_ty;
+            if (k == TOK_DOT) {
+                if (lv.kind == LV_MEM) {
+                    base_addr = lval_address(lv);
+                    st_ty = lv.type;
+                } else {
+                    base_addr = ev.wire;
+                    st_ty = ev.type;
+                }
+            } else {
+                ExprVal pev = (lv.kind != LV_NONE) ? lval_to_rval(lv) : ev;
+                base_addr = pev.wire;
+                st_ty = deref_type(pev.type);
+            }
+            if (!ty_is_struct(st_ty)) {
+                cf_die((int)cur_line(), "member access on non-struct type");
+            }
+            if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected field name");
+            char fname[48];
+            tok_ident_str(cur_tok(), fname, sizeof(fname));
+            s_pos++;
+
+            StructDef *sd = &g_cf.structs[st_ty.base - TY_STRUCT_BASE];
+            int fi = -1;
+            for (uint16_t i = 0; i < sd->num_fields; i++) {
+                if (strcmp(sd->fields[i].name, fname) == 0) { fi = i; break; }
+            }
+            if (fi < 0) cf_die((int)cur_line(), "struct '%s' has no field '%s'", sd->name, fname);
+
+            lv.kind      = LV_MEM;
+            lv.addr_wire = base_addr;
+            lv.idx_wire  = WIRE_NONE;
+            lv.offset    = (int32_t)sd->fields[fi].offset;
+            lv.scale     = 0;
+            lv.type      = sd->fields[fi].type;
+            ev.wire      = WIRE_NONE;
+            continue;
+        }
+        if (k == TOK_INC || k == TOK_DEC) {
+            s_pos++;
+            if (lv.kind == LV_NONE) cf_die((int)cur_line(), "lvalue required for postfix ++/--");
+            ExprVal old_v = lval_to_rval(lv);
+            uint16_t next_w;
+            if (ty_is_float(lv.type)) {
+                uint16_t one = ty_is_f32(lv.type) ? emit_const_f32(1.0f) : emit_const_f64(0x3FF0000000000000LL);
+                next_w = emit_node(k == TOK_INC ? OP_FADD : OP_FSUB, FLAG_PURE | type_wire_flags(lv.type),
+                                   0, old_v.wire, one, WIRE_NONE, 0);
+            } else {
+                int64_t step = (lv.type.ptr_depth > 0) ? (int64_t)cf_type_size(deref_type(lv.type)) : 1;
+                uint16_t one = emit_const_int(step);
+                next_w = emit_node(k == TOK_INC ? OP_ADD : OP_SUB, FLAG_PURE, 0, old_v.wire, one, WIRE_NONE, 0);
+                if (lv.type.ptr_depth == 0) next_w = coerce_wire(next_w, make_type(TY_I64), lv.type);
+            }
+            if (lv.kind == LV_FLOP) write_flop((uint16_t)lv.slot, next_w);
+            else emit_mem_store(lv, next_w);
+            lv.kind = LV_NONE;
+            ev = old_v;
+            continue;
+        }
+        break;
+    }
+
+    if (out_lv && lv.kind != LV_NONE) {
+        *out_lv = lv;
+        ev.type = lv.type;
+        return ev;
+    }
+    if (lv.kind != LV_NONE) {
+        return lval_to_rval(lv);
+    }
+    return ev;
+}
+
+static ExprVal synth_call_by_name(const char *name, uint32_t line) {
+    expect_tok(TOK_LPAREN, "'('");
+
+    /* Hardware Math & Bare-Metal Built-in Intrinsics */
+    if (strcmp(name, "sqrt") == 0 || strcmp(name, "sqrtf") == 0) {
+        bool f32 = (name[4] == 'f');
+        CType ty = make_type(f32 ? TY_F32 : TY_F64);
+        ExprVal a = synth_assign();
+        expect_tok(TOK_RPAREN, "')'");
+        uint16_t w = coerce_wire(a.wire, a.type, ty);
+        ExprVal r = { emit_node(OP_FSQRT, FLAG_PURE | type_wire_flags(ty), 0, w, WIRE_NONE, WIRE_NONE, 0), ty };
+        return r;
+    }
+    if (strcmp(name, "fabs") == 0 || strcmp(name, "fabsf") == 0) {
+        bool f32 = (name[4] == 'f');
+        CType ty = make_type(f32 ? TY_F32 : TY_F64);
+        ExprVal a = synth_assign();
+        expect_tok(TOK_RPAREN, "')'");
+        uint16_t w = coerce_wire(a.wire, a.type, ty);
+        ExprVal r = { emit_node(OP_FABS, FLAG_PURE | type_wire_flags(ty), 0, w, WIRE_NONE, WIRE_NONE, 0), ty };
+        return r;
+    }
+    if (strcmp(name, "floor") == 0 || strcmp(name, "floorf") == 0) {
+        bool f32 = (name[5] == 'f');
+        CType ty = make_type(f32 ? TY_F32 : TY_F64);
+        ExprVal a = synth_assign();
+        expect_tok(TOK_RPAREN, "')'");
+        uint16_t w = coerce_wire(a.wire, a.type, ty);
+        ExprVal r = { emit_node(OP_FFLOOR, FLAG_PURE | type_wire_flags(ty), 0, w, WIRE_NONE, WIRE_NONE, 0), ty };
+        return r;
+    }
+    if (strcmp(name, "abs") == 0 || strcmp(name, "llabs") == 0) {
+        CType ty = make_type(name[0] == 'l' ? TY_I64 : TY_I32);
+        ExprVal a = synth_assign();
+        expect_tok(TOK_RPAREN, "')'");
+        uint16_t w = coerce_wire(a.wire, a.type, ty);
+        ExprVal r = { emit_node(OP_ABS, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0), ty };
+        return r;
+    }
+    if (strcmp(name, "mmio_read8") == 0 || strcmp(name, "mmio_read32") == 0 || strcmp(name, "mmio_read64") == 0) {
+        ExprVal a = synth_assign();
+        expect_tok(TOK_RPAREN, "')'");
+        uint8_t op = (name[9] == '8') ? OP_PEEK8 : (name[9] == '3' ? OP_PEEK32 : OP_PEEK64);
+        CType ty   = make_type((name[9] == '8') ? TY_U8 : (name[9] == '3' ? TY_U32 : TY_U64));
+        ExprVal r  = { emit_node(op, FLAG_NONNEG, 0, a.wire, WIRE_NONE, WIRE_NONE, 0), ty };
+        return r;
+    }
+    if (strcmp(name, "mmio_write8") == 0 || strcmp(name, "mmio_write32") == 0 || strcmp(name, "mmio_write64") == 0) {
+        ExprVal a = synth_assign(); expect_tok(TOK_COMMA, "','");
+        ExprVal v = synth_assign(); expect_tok(TOK_RPAREN, "')'");
+        uint8_t op = (name[10] == '8') ? OP_POKE8 : (name[10] == '3' ? OP_POKE32 : OP_POKE64);
+        emit_node(op, 0, 0, a.wire, v.wire, WIRE_NONE, 0);
+        ExprVal r = { emit_const_int(0), make_type(TY_VOID) };
+        return r;
+    }
+    if (strcmp(name, "io_inb") == 0) {
+        ExprVal p = synth_assign(); expect_tok(TOK_RPAREN, "')'");
+        ExprVal r = { emit_node(OP_INB, FLAG_NONNEG, 0, p.wire, WIRE_NONE, WIRE_NONE, 0), make_type(TY_U8) };
+        return r;
+    }
+    if (strcmp(name, "io_outb") == 0 || strcmp(name, "io_outw") == 0) {
+        ExprVal p = synth_assign(); expect_tok(TOK_COMMA, "','");
+        ExprVal v = synth_assign(); expect_tok(TOK_RPAREN, "')'");
+        emit_node(name[6] == 'b' ? OP_OUTB : OP_OUTW, 0, 0, p.wire, v.wire, WIRE_NONE, 0);
+        ExprVal r = { emit_const_int(0), make_type(TY_VOID) };
+        return r;
+    }
+    if (strcmp(name, "timer_ticks") == 0) {
+        expect_tok(TOK_RPAREN, "')'");
+        ExprVal r = { emit_node(OP_TIMER_TICKS, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0), make_type(TY_U64) };
+        return r;
+    }
+    if (strcmp(name, "timer_freq") == 0) {
+        expect_tok(TOK_RPAREN, "')'");
+        ExprVal r = { emit_node(OP_TIMER_FREQ, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0), make_type(TY_U64) };
+        return r;
+    }
+    if (strcmp(name, "cpu_wfi") == 0) {
+        expect_tok(TOK_RPAREN, "')'");
+        emit_node(OP_WFI, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+        ExprVal r = { emit_const_int(0), make_type(TY_VOID) };
+        return r;
+    }
+    if (strcmp(name, "cpu_poweroff") == 0) {
+        expect_tok(TOK_RPAREN, "')'");
+        emit_node(OP_POWEROFF, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+        ExprVal r = { emit_const_int(0), make_type(TY_VOID) };
+        return r;
+    }
+
+    /* Evaluate argument expressions first (so all OP_ARG nodes are contiguous!) */
+    ExprVal args[16];
+    uint8_t nargs = 0;
+    if (peek_kind() != TOK_RPAREN) {
+        for (;;) {
+            if (nargs >= 16) cf_die((int)line, "too many call arguments (max 16)");
+            args[nargs++] = synth_assign();
+            if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
+            break;
+        }
+    }
+    expect_tok(TOK_RPAREN, "')'");
+
+    /* Check internal IP Core first, then Extern C FFI */
+    int cid = find_core(name);
+    if (cid >= 0) {
+        IPCore *cal = &g_cf.cores[cid];
+        uint16_t coerced[16];
+        CType    ptys[16];
+        for (uint8_t i = 0; i < nargs; i++) {
+            ptys[i]    = (i < cal->num_params) ? cal->param_types[i] : args[i].type;
+            coerced[i] = coerce_wire(args[i].wire, args[i].type, ptys[i]);
+        }
+        uint8_t int_idx = 0, fp_idx = 0;
+        for (uint8_t i = 0; i < nargs; i++) {
+            uint8_t fl = type_wire_flags(ptys[i]);
+            uint8_t ridx = (fl & FLAG_FLOAT) ? fp_idx++ : int_idx++;
+            uint16_t an = emit_node(OP_ARG, fl, ridx, coerced[i], WIRE_NONE, WIRE_NONE, 0);
+            g_cf.nodes[an].next = 0xFFFFu; /* fixed arg */
+        }
+        uint8_t rfl = type_wire_flags(cal->ret_type);
+        uint16_t call_w = emit_node(OP_CORE_CALL, rfl, (uint8_t)((fp_idx << 4) | (int_idx & 0xF)),
+                                    WIRE_NONE, WIRE_NONE, WIRE_NONE, cid);
+        ExprVal r = { call_w, cal->ret_type };
+        return r;
+    }
+
+    int eid = find_extern(name);
+    if (eid < 0) {
+        /* Allow implicit extern lookup if symbol is registered or in host libc */
+        if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)line, "too many extern symbols");
+        eid = (int)g_cf.extern_count++;
+        ExternFn *ef = &g_cf.externs[eid];
+        memset(ef, 0, sizeof(*ef));
+        strncpy(ef->name, name, 63);
+        ef->ret_type = make_type(TY_I64);
+        ef->is_variadic = 1;
+    }
+    ExternFn *ef = &g_cf.externs[eid];
+    uint16_t coerced[16];
+    CType    ptys[16];
+    bool     is_vas[16];
+    for (uint8_t i = 0; i < nargs; i++) {
+        is_vas[i] = ef->is_variadic && (i >= ef->num_params);
+        if (!is_vas[i] && i < ef->num_params) {
+            ptys[i] = ef->param_types[i];
+        } else {
+            ptys[i] = args[i].type;
+            if (ty_is_f32(ptys[i])) ptys[i] = make_type(TY_F64);
+            else if (!ty_is_float(ptys[i]) && !ty_is_ptr_or_arr(ptys[i]) && cf_type_size(ptys[i]) < 4) {
+                ptys[i] = make_type(TY_I32);
+            }
+        }
+        coerced[i] = coerce_wire(args[i].wire, args[i].type, ptys[i]);
+    }
+    uint8_t int_idx = 0, fp_idx = 0;
+    uint16_t vararg_cnt = 0;
+    for (uint8_t i = 0; i < nargs; i++) {
+        uint8_t fl = type_wire_flags(ptys[i]);
+        uint8_t ridx = (fl & FLAG_FLOAT) ? fp_idx++ : int_idx++;
+        uint16_t an = emit_node(OP_ARG, fl, ridx, coerced[i], WIRE_NONE, WIRE_NONE, 0);
+        g_cf.nodes[an].next = is_vas[i] ? vararg_cnt++ : 0xFFFFu;
+    }
+    uint8_t rfl = type_wire_flags(ef->ret_type);
+    uint16_t call_w = emit_node(OP_EXTERN_CALL, rfl, (uint8_t)((fp_idx << 4) | (int_idx & 0xF)),
+                                WIRE_NONE, WIRE_NONE, WIRE_NONE, eid);
+    g_cf.nodes[call_w].next = vararg_cnt;
+    ExprVal r = { call_w, ef->ret_type };
+    return r;
+}
+
+static ExprVal synth_unary(void) {
+    uint16_t k = peek_kind();
+
+    /* Cast: (Type)expr */
+    if (k == TOK_LPAREN && is_type_start(s_pos + 1)) {
+        s_pos++;
+        CType target = parse_type_name();
+        expect_tok(TOK_RPAREN, "')' after cast");
+        ExprVal v = synth_unary();
+        ExprVal r = { coerce_wire(v.wire, v.type, target), target };
+        return r;
+    }
+
+    if (k == TOK_KW_SIZEOF) {
+        s_pos++;
+        if (peek_kind() == TOK_LPAREN && is_type_start(s_pos + 1)) {
+            s_pos++;
+            CType ty = parse_type_name();
+            expect_tok(TOK_RPAREN, "')' after sizeof");
+            ExprVal r = { emit_const_int((int64_t)cf_type_size(ty)), make_type(TY_U64) };
+            return r;
+        }
+        /* sizeof(expr): evaluate type without side effects by parsing or matching ident */
+        bool has_lp = (peek_kind() == TOK_LPAREN);
+        if (has_lp) s_pos++;
+        uint32_t saved_nodes = g_cf.node_count;
+        LVal lv;
+        ExprVal ev = synth_postfix(&lv);
+        if (has_lp) expect_tok(TOK_RPAREN, "')'");
+        CType ty = (lv.kind != LV_NONE) ? lv.type : ev.type;
+        g_cf.node_count = saved_nodes; /* discard speculative nodes */
+        ExprVal r = { emit_const_int((int64_t)cf_type_size(ty)), make_type(TY_U64) };
+        return r;
+    }
+
+    if (k == TOK_PLUS) {
+        s_pos++;
+        return synth_unary();
+    }
+    if (k == TOK_MINUS) {
+        s_pos++;
+        ExprVal v = synth_unary();
+        if (ty_is_float(v.type)) {
+            ExprVal r = { emit_node(OP_FNEG, FLAG_PURE | type_wire_flags(v.type), 0,
+                                    v.wire, WIRE_NONE, WIRE_NONE, 0), v.type };
+            return r;
+        }
+        CType rt = (cf_type_size(v.type) < 4) ? make_type(TY_I32) : v.type;
+        uint16_t w = emit_node(OP_NEG, FLAG_PURE, 0, v.wire, WIRE_NONE, WIRE_NONE, 0);
+        if (rt.base == TY_U32) w = emit_node(OP_UXTW, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
+        else if (rt.base == TY_I32) w = emit_node(OP_SXTW, FLAG_PURE, 0, w, WIRE_NONE, WIRE_NONE, 0);
+        ExprVal r = { w, rt };
+        return r;
+    }
+    if (k == TOK_TILDE) {
+        s_pos++;
+        ExprVal v = synth_unary();
+        CType rt = (cf_type_size(v.type) < 4) ? make_type(TY_I32) : v.type;
+        uint16_t w = emit_node(OP_BITNOT, FLAG_PURE, 0, v.wire, WIRE_NONE, WIRE_NONE, 0);
+        if (rt.base == TY_U32) w = emit_node(OP_UXTW, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
+        else if (rt.base == TY_I32) w = emit_node(OP_SXTW, FLAG_PURE, 0, w, WIRE_NONE, WIRE_NONE, 0);
+        ExprVal r = { w, rt };
+        return r;
+    }
+    if (k == TOK_BANG) {
+        s_pos++;
+        ExprVal v = synth_unary();
+        if (ty_is_float(v.type)) {
+            uint16_t z = ty_is_f32(v.type) ? emit_const_f32(0.0f) : emit_const_f64(0);
+            ExprVal r = { emit_node(OP_FCMP, FLAG_PURE | FLAG_BOOL | (ty_is_f32(v.type) ? FLAG_F32 : 0),
+                                    CC_EQ, v.wire, z, WIRE_NONE, 0), make_type(TY_I32) };
+            return r;
+        }
+        ExprVal r = { emit_node(OP_LNOT, FLAG_PURE | FLAG_BOOL, 0, v.wire, WIRE_NONE, WIRE_NONE, 0),
+                      make_type(TY_I32) };
+        return r;
+    }
+    if (k == TOK_AMP) {
+        s_pos++;
+        LVal lv;
+        synth_postfix(&lv);
+        if (lv.kind != LV_MEM) cf_die((int)cur_line(), "cannot take address of non-lvalue");
+        ExprVal r = { lval_address(lv), ptr_to(lv.type) };
+        return r;
+    }
+    if (k == TOK_STAR) {
+        s_pos++;
+        ExprVal p = synth_unary();
+        CType dt = deref_type(p.type);
+        if (ty_is_struct(dt) || dt.is_array) {
+            ExprVal r = { p.wire, dt };
+            return r;
+        }
+        LVal lv = { LV_MEM, 0, p.wire, WIRE_NONE, 0, 0, dt };
+        ExprVal r = { emit_mem_load(lv), dt };
+        return r;
+    }
+    if (k == TOK_INC || k == TOK_DEC) {
+        s_pos++;
+        LVal lv;
+        synth_postfix(&lv);
+        if (lv.kind == LV_NONE) cf_die((int)cur_line(), "lvalue required for prefix ++/--");
+        ExprVal old_v = lval_to_rval(lv);
+        uint16_t next_w;
+        if (ty_is_float(lv.type)) {
+            uint16_t one = ty_is_f32(lv.type) ? emit_const_f32(1.0f) : emit_const_f64(0x3FF0000000000000LL);
+            next_w = emit_node(k == TOK_INC ? OP_FADD : OP_FSUB, FLAG_PURE | type_wire_flags(lv.type),
+                               0, old_v.wire, one, WIRE_NONE, 0);
+        } else {
+            int64_t step = (lv.type.ptr_depth > 0) ? (int64_t)cf_type_size(deref_type(lv.type)) : 1;
+            uint16_t one = emit_const_int(step);
+            next_w = emit_node(k == TOK_INC ? OP_ADD : OP_SUB, FLAG_PURE, 0, old_v.wire, one, WIRE_NONE, 0);
+            if (lv.type.ptr_depth == 0) next_w = coerce_wire(next_w, make_type(TY_I64), lv.type);
+        }
+        if (lv.kind == LV_FLOP) write_flop((uint16_t)lv.slot, next_w);
+        else emit_mem_store(lv, next_w);
+        ExprVal r = { next_w, lv.type };
+        return r;
+    }
+
+    return synth_postfix(NULL);
+}
+
+static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
+    /* Pointer arithmetic */
+    if ((op == TOK_PLUS || op == TOK_MINUS) && (ty_is_ptr_or_arr(lhs.type) || ty_is_ptr_or_arr(rhs.type))) {
+        if (op == TOK_MINUS && ty_is_ptr_or_arr(lhs.type) && ty_is_ptr_or_arr(rhs.type)) {
+            uint32_t esz = cf_type_size(deref_type(lhs.type));
+            uint16_t diff = emit_node(OP_SUB, FLAG_PURE, 0, lhs.wire, rhs.wire, WIRE_NONE, 0);
+            if (esz > 1) {
+                uint16_t c = emit_const_int((int64_t)esz);
+                diff = emit_node(OP_SDIV, FLAG_PURE, 0, diff, c, WIRE_NONE, 0);
+            }
+            ExprVal r = { diff, make_type(TY_I64) };
+            return r;
+        }
+        ExprVal ptr = ty_is_ptr_or_arr(lhs.type) ? lhs : rhs;
+        ExprVal idx = ty_is_ptr_or_arr(lhs.type) ? rhs : lhs;
+        uint32_t esz = cf_type_size(deref_type(ptr.type));
+        uint16_t iw = coerce_wire(idx.wire, idx.type, make_type(TY_I64));
+        if (esz > 1) {
+            uint16_t c = emit_const_int((int64_t)esz);
+            iw = emit_node(OP_MUL, FLAG_PURE, 0, iw, c, WIRE_NONE, 0);
+        }
+        uint16_t w = emit_node(op == TOK_PLUS ? OP_ADD : OP_SUB, FLAG_PURE, 0, ptr.wire, iw, WIRE_NONE, 0);
+        ExprVal r = { w, ptr.type };
+        return r;
+    }
+
+    /* Comparison operators */
+    if (op == TOK_EQ || op == TOK_NE || op == TOK_LT || op == TOK_LE || op == TOK_GT || op == TOK_GE) {
+        if (ty_is_float(lhs.type) || ty_is_float(rhs.type)) {
+            CType ct = usual_arith_type(lhs.type, rhs.type);
+            uint16_t lw = coerce_wire(lhs.wire, lhs.type, ct);
+            uint16_t rw = coerce_wire(rhs.wire, rhs.type, ct);
+            uint8_t cc = CC_EQ;
+            if (op == TOK_EQ) cc = CC_EQ;
+            else if (op == TOK_NE) cc = CC_NE;
+            else if (op == TOK_LT) cc = CC_LT;
+            else if (op == TOK_LE) cc = CC_LE;
+            else if (op == TOK_GT) cc = CC_GT;
+            else if (op == TOK_GE) cc = CC_GE;
+            uint16_t w = emit_node(OP_FCMP, FLAG_PURE | FLAG_BOOL | (ty_is_f32(ct) ? FLAG_F32 : 0),
+                                   cc, lw, rw, WIRE_NONE, 0);
+            ExprVal r = { w, make_type(TY_I32) };
+            return r;
+        }
+        CType ct = (ty_is_ptr_or_arr(lhs.type) || ty_is_ptr_or_arr(rhs.type))
+                   ? make_type(TY_U64) : usual_arith_type(lhs.type, rhs.type);
+        uint16_t lw = coerce_wire(lhs.wire, lhs.type, ct);
+        uint16_t rw = coerce_wire(rhs.wire, rhs.type, ct);
+        bool u = ty_is_unsigned(ct);
+        uint8_t cc = CC_EQ;
+        if (op == TOK_EQ) cc = CC_EQ;
+        else if (op == TOK_NE) cc = CC_NE;
+        else if (op == TOK_LT) cc = u ? CC_LO : CC_LT;
+        else if (op == TOK_LE) cc = u ? CC_LS : CC_LE;
+        else if (op == TOK_GT) cc = u ? CC_HI : CC_GT;
+        else if (op == TOK_GE) cc = u ? CC_HS : CC_GE;
+        ExprVal r = { emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, cc, lw, rw, WIRE_NONE, 0), make_type(TY_I32) };
+        return r;
+    }
+
+    /* Arithmetic & Bitwise */
+    CType ct = usual_arith_type(lhs.type, rhs.type);
+    uint16_t lw = coerce_wire(lhs.wire, lhs.type, ct);
+    uint16_t rw = coerce_wire(rhs.wire, rhs.type, ct);
+
+    if (ty_is_float(ct)) {
+        uint8_t nop = OP_FADD;
+        if (op == TOK_PLUS)  nop = OP_FADD;
+        else if (op == TOK_MINUS) nop = OP_FSUB;
+        else if (op == TOK_STAR)  nop = OP_FMUL;
+        else if (op == TOK_SLASH) nop = OP_FDIV;
+        else cf_die((int)cur_line(), "invalid floating-point operator");
+        ExprVal r = { emit_node(nop, FLAG_PURE | type_wire_flags(ct), 0, lw, rw, WIRE_NONE, 0), ct };
+        return r;
+    }
+
+    bool u = ty_is_unsigned(ct);
+    uint8_t nop = OP_ADD;
+    switch (op) {
+    case TOK_PLUS:    nop = OP_ADD; break;
+    case TOK_MINUS:   nop = OP_SUB; break;
+    case TOK_STAR:    nop = OP_MUL; break;
+    case TOK_SLASH:   nop = u ? OP_UDIV : OP_SDIV; break;
+    case TOK_PERCENT: nop = u ? OP_UMOD : OP_SMOD; break;
+    case TOK_AMP:     nop = OP_AND; break;
+    case TOK_PIPE:    nop = OP_OR;  break;
+    case TOK_CARET:   nop = OP_XOR; break;
+    case TOK_LSHIFT:  nop = OP_SHL; break;
+    case TOK_RSHIFT:  nop = u ? OP_LSR : OP_ASR; break;
+    default: cf_die((int)cur_line(), "invalid binary operator");
+    }
+    uint16_t w = emit_node(nop, FLAG_PURE, 0, lw, rw, WIRE_NONE, 0);
+    if (ct.base == TY_U32 && (nop == OP_ADD || nop == OP_SUB || nop == OP_MUL || nop == OP_SHL)) {
+        w = emit_node(OP_UXTW, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
+    } else if (ct.base == TY_I32 && (nop == OP_SHL)) {
+        w = emit_node(OP_SXTW, FLAG_PURE, 0, w, WIRE_NONE, WIRE_NONE, 0);
+    }
+    ExprVal r = { w, ct };
+    return r;
+}
+
+static int binop_prec(uint16_t k) {
+    switch (k) {
+    case TOK_STAR: case TOK_SLASH: case TOK_PERCENT: return 10;
+    case TOK_PLUS: case TOK_MINUS: return 9;
+    case TOK_LSHIFT: case TOK_RSHIFT: return 8;
+    case TOK_LT: case TOK_LE: case TOK_GT: case TOK_GE: return 7;
+    case TOK_EQ: case TOK_NE: return 6;
+    case TOK_AMP: return 5;
+    case TOK_CARET: return 4;
+    case TOK_PIPE: return 3;
+    case TOK_LAND: return 2;
+    case TOK_LOR: return 1;
+    default: return 0;
+    }
+}
+
+static uint16_t to_bool_wire(ExprVal v) {
+    if (ty_is_float(v.type)) {
+        uint16_t z = ty_is_f32(v.type) ? emit_const_f32(0.0f) : emit_const_f64(0);
+        return emit_node(OP_FCMP, FLAG_PURE | FLAG_BOOL | (ty_is_f32(v.type) ? FLAG_F32 : 0),
+                         CC_NE, v.wire, z, WIRE_NONE, 0);
+    }
+    return v.wire;
+}
+
+static ExprVal synth_prec(int min_prec) {
+    ExprVal lhs = synth_unary();
+    for (;;) {
+        uint16_t op = peek_kind();
+        int prec = binop_prec(op);
+        if (prec < min_prec) break;
+        s_pos++;
+
+        if (op == TOK_LAND || op == TOK_LOR) {
+            /* Short-circuit && / || */
+            uint32_t lbl_short = alloc_label();
+            uint32_t lbl_end   = alloc_label();
+            /* Allocate a temporary Flip-Flop slot? Even cleaner: evaluate via local temp slot */
+            int tmp_slot = s_cur_core->num_locals;
+            if (tmp_slot >= MAX_LOCALS) cf_die((int)cur_line(), "too many locals for &&/||");
+            s_cur_core->num_locals++;
+            s_cur_core->flop_is_fp[tmp_slot] = 0;
+            s_cur_core->flop_is_f32[tmp_slot] = 0;
+            s_cur_core->flop_bank_slot[tmp_slot] = (uint8_t)s_cur_core->num_int_flops++;
+
+            uint16_t lc = to_bool_wire(lhs);
+            flush_dirty_flops();
+            if (op == TOK_LAND) {
+                emit_node(OP_BRZ, 0, 0, lc, WIRE_NONE, WIRE_NONE, (int32_t)lbl_short);
+            } else {
+                emit_node(OP_BRNZ, 0, 0, lc, WIRE_NONE, WIRE_NONE, (int32_t)lbl_short);
+            }
+            flush_and_invalidate_flops();
+            ExprVal rhs = synth_prec(prec + 1);
+            uint16_t rb = coerce_wire(rhs.wire, rhs.type, make_type(TY_BOOL));
+            emit_node(OP_FFLOP_WR, 0, 0, rb, WIRE_NONE, WIRE_NONE, tmp_slot);
+            flush_and_invalidate_flops();
+            emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
+
+            emit_label(lbl_short);
+            uint16_t sc = emit_const_int(op == TOK_LAND ? 0 : 1);
+            emit_node(OP_FFLOP_WR, 0, 0, sc, WIRE_NONE, WIRE_NONE, tmp_slot);
+            flush_and_invalidate_flops();
+
+            emit_label(lbl_end);
+            lhs.wire = emit_node(OP_FFLOP_RD, FLAG_PURE | FLAG_BOOL, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, tmp_slot);
+            lhs.type = make_type(TY_I32);
+            continue;
+        }
+
+        ExprVal rhs = synth_prec(prec + 1);
+        lhs = synth_binary_op(op, lhs, rhs);
+    }
+    return lhs;
+}
+
+static bool expr_tokens_are_pure(uint32_t start, uint32_t end) {
+    for (uint32_t i = start; i < end; i++) {
+        uint16_t k = g_cf.tokens[i].kind;
+        if (k == TOK_INC || k == TOK_DEC || k == TOK_ASSIGN ||
+            (k >= TOK_PLUSEQ && k <= TOK_RSHIFTEQ) ||
+            k == TOK_LAND || k == TOK_LOR || k == TOK_LBRACK || k == TOK_STAR || k == TOK_ARROW) {
+            return false;
+        }
+        if (k == TOK_IDENT && i + 1 < end && g_cf.tokens[i + 1].kind == TOK_LPAREN) {
+            return false; /* function call */
+        }
+    }
+    return true;
+}
+
+static ExprVal synth_cond(void) {
+    ExprVal c = synth_prec(1);
+    if (peek_kind() != TOK_QUEST) return c;
+    s_pos++;
+
+    /* Scan to find ':' and end of ternary to test if pure -> Branchless OP_MUX! */
+    uint32_t t_start = s_pos;
+    int depth = 0, qdepth = 0;
+    uint32_t colon_pos = 0;
+    uint32_t p = s_pos;
+    while (g_cf.tokens[p].kind != TOK_EOF) {
+        uint16_t k = g_cf.tokens[p].kind;
+        if (k == TOK_LPAREN || k == TOK_LBRACK) depth++;
+        else if (k == TOK_RPAREN || k == TOK_RBRACK) { if (depth == 0) break; depth--; }
+        else if (k == TOK_QUEST && depth == 0) qdepth++;
+        else if (k == TOK_COLON && depth == 0) {
+            if (qdepth == 0) { colon_pos = p; break; }
+            qdepth--;
+        } else if ((k == TOK_SEMI || k == TOK_COMMA || k == TOK_RBRACE) && depth == 0) break;
+        p++;
+    }
+    uint32_t f_start = colon_pos + 1;
+    p = f_start; depth = 0;
+    while (g_cf.tokens[p].kind != TOK_EOF) {
+        uint16_t k = g_cf.tokens[p].kind;
+        if (k == TOK_LPAREN || k == TOK_LBRACK) depth++;
+        else if (k == TOK_RPAREN || k == TOK_RBRACK) { if (depth == 0) break; depth--; }
+        else if ((k == TOK_SEMI || k == TOK_COMMA || k == TOK_RBRACE || k == TOK_COLON) && depth == 0) break;
+        p++;
+    }
+    uint32_t f_end = p;
+
+    if (colon_pos > t_start && expr_tokens_are_pure(t_start, colon_pos) && expr_tokens_are_pure(f_start, f_end)) {
+        /* Pure branchless FPGA 2:1 MUX! */
+        uint16_t cw = to_bool_wire(c);
+        ExprVal tv = synth_expr();
+        expect_tok(TOK_COLON, "':' in ternary");
+        ExprVal fv = synth_cond();
+        CType rt = (ty_is_ptr_or_arr(tv.type)) ? tv.type : usual_arith_type(tv.type, fv.type);
+        uint16_t tw = coerce_wire(tv.wire, tv.type, rt);
+        uint16_t fw = coerce_wire(fv.wire, fv.type, rt);
+        g_cf.stat_mux_gates++;
+        ExprVal r = { emit_node(OP_MUX, FLAG_PURE | type_wire_flags(rt), 0, tw, fw, cw, 0), rt };
+        return r;
+    }
+
+    /* General branching ternary (supports calls / memory loads / side effects) */
+    uint32_t lbl_else = alloc_label();
+    uint32_t lbl_end  = alloc_label();
+    uint16_t cw = to_bool_wire(c);
+    flush_dirty_flops();
+    emit_node(OP_BRZ, 0, 0, cw, WIRE_NONE, WIRE_NONE, (int32_t)lbl_else);
+    flush_and_invalidate_flops();
+
+    ExprVal tv = synth_expr();
+    expect_tok(TOK_COLON, "':' in ternary");
+
+    int tmp_slot = s_cur_core->num_locals++;
+    if (tmp_slot >= MAX_LOCALS) cf_die((int)cur_line(), "too many locals for ternary");
+    bool is_fp = ty_is_float(tv.type);
+    s_cur_core->flop_is_fp[tmp_slot]  = is_fp ? 1 : 0;
+    s_cur_core->flop_is_f32[tmp_slot] = ty_is_f32(tv.type) ? 1 : 0;
+    s_cur_core->flop_bank_slot[tmp_slot] = (uint8_t)(is_fp ? s_cur_core->num_fp_flops++ : s_cur_core->num_int_flops++);
+
+    emit_node(OP_FFLOP_WR, type_wire_flags(tv.type), 0, tv.wire, WIRE_NONE, WIRE_NONE, tmp_slot);
+    flush_and_invalidate_flops();
+    emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
+
+    emit_label(lbl_else);
+    ExprVal fv = synth_cond();
+    uint16_t fw = coerce_wire(fv.wire, fv.type, tv.type);
+    emit_node(OP_FFLOP_WR, type_wire_flags(tv.type), 0, fw, WIRE_NONE, WIRE_NONE, tmp_slot);
+    flush_and_invalidate_flops();
+
+    emit_label(lbl_end);
+    ExprVal r = { emit_node(OP_FFLOP_RD, FLAG_PURE | type_wire_flags(tv.type), 0,
+                            WIRE_NONE, WIRE_NONE, WIRE_NONE, tmp_slot), tv.type };
+    return r;
+}
+
+static bool is_assign_op(uint16_t k) {
+    return k == TOK_ASSIGN || (k >= TOK_PLUSEQ && k <= TOK_RSHIFTEQ);
+}
+
+static uint16_t compound_to_binop(uint16_t k) {
+    switch (k) {
+    case TOK_PLUSEQ:    return TOK_PLUS;
+    case TOK_MINUSEQ:   return TOK_MINUS;
+    case TOK_STAREQ:    return TOK_STAR;
+    case TOK_SLASHEQ:   return TOK_SLASH;
+    case TOK_PERCENTEQ: return TOK_PERCENT;
+    case TOK_AMPEQ:     return TOK_AMP;
+    case TOK_PIPEEQ:    return TOK_PIPE;
+    case TOK_CARETEQ:   return TOK_CARET;
+    case TOK_LSHIFTEQ:  return TOK_LSHIFT;
+    case TOK_RSHIFTEQ:  return TOK_RSHIFT;
+    default: return TOK_PLUS;
+    }
+}
+
+static ExprVal synth_assign(void) {
+    /* Speculatively try parsing an lvalue if followed by assignment op */
+    uint32_t save_pos   = s_pos;
+    uint32_t save_nodes = g_cf.node_count;
+    uint32_t save_consts = g_cf.const_count;
+    uint16_t save_vw[MAX_LOCALS];
+    uint8_t  save_vd[MAX_LOCALS];
+    memcpy(save_vw, s_var_wire, sizeof(save_vw));
+    memcpy(save_vd, s_var_dirty, sizeof(save_vd));
+
+    LVal lv;
+    lv.kind = LV_NONE;
+    if (peek_kind() == TOK_STAR) {
+        s_pos++;
+        ExprVal p = synth_unary();
+        if (is_assign_op(peek_kind())) {
+            lv.kind      = LV_MEM;
+            lv.addr_wire = p.wire;
+            lv.idx_wire  = WIRE_NONE;
+            lv.offset    = 0;
+            lv.scale     = 0;
+            lv.type      = deref_type(p.type);
+        }
+    } else if (peek_kind() == TOK_IDENT) {
+        synth_postfix(&lv);
+        if (!is_assign_op(peek_kind())) {
+            lv.kind = LV_NONE;
+        }
+    }
+
+    if (lv.kind != LV_NONE && is_assign_op(peek_kind())) {
+        uint16_t aop = peek_kind();
+        s_pos++;
+        ExprVal rhs = synth_assign();
+        if (aop == TOK_ASSIGN && ty_is_struct(lv.type)) {
+            emit_struct_copy(lval_address(lv), rhs.wire, cf_type_size(lv.type));
+            ExprVal r = { lval_address(lv), lv.type };
+            return r;
+        }
+        uint16_t val_w;
+        if (aop == TOK_ASSIGN) {
+            val_w = coerce_wire(rhs.wire, rhs.type, lv.type);
+        } else {
+            ExprVal cur = lval_to_rval(lv);
+            ExprVal res = synth_binary_op(compound_to_binop(aop), cur, rhs);
+            val_w = coerce_wire(res.wire, res.type, lv.type);
+        }
+        if (lv.kind == LV_FLOP) write_flop((uint16_t)lv.slot, val_w);
+        else emit_mem_store(lv, val_w);
+        ExprVal r = { val_w, lv.type };
+        return r;
+    }
+
+    /* Rollback and parse conditional expression */
+    s_pos            = save_pos;
+    g_cf.node_count  = save_nodes;
+    g_cf.const_count = save_consts;
+    memcpy(s_var_wire, save_vw, sizeof(save_vw));
+    memcpy(s_var_dirty, save_vd, sizeof(save_vd));
+    return synth_cond();
+}
+
+static ExprVal synth_expr(void) {
+    ExprVal v = synth_assign();
+    while (peek_kind() == TOK_COMMA) {
+        s_pos++;
+        v = synth_assign();
+    }
+    return v;
+}
+
+/* ============================================================================
+ * Automatic Branchless MUX Lookahead for `if (cond) { ... } else { ... }`
+ * ============================================================================ */
+static bool can_mux_branch(uint32_t *ppos) {
+    uint32_t p = *ppos;
+    bool braced = (g_cf.tokens[p].kind == TOK_LBRACE);
+    if (braced) p++;
+    int stmts = 0;
+    for (;;) {
+        if (braced && g_cf.tokens[p].kind == TOK_RBRACE) { p++; break; }
+        if (!braced && stmts >= 1) break;
+        if (stmts >= 4) return false;
+        /* Must be simple `local = pure_expr;` or `local op= pure_expr;` */
+        if (g_cf.tokens[p].kind != TOK_IDENT) return false;
+        char name[48];
+        tok_ident_str(&g_cf.tokens[p], name, sizeof(name));
+        int li = find_local(name);
+        if (li < 0 || s_locals[li].on_stack) return false;
+        p++;
+        if (!is_assign_op(g_cf.tokens[p].kind)) return false;
+        p++;
+        uint32_t estart = p;
+        while (g_cf.tokens[p].kind != TOK_SEMI && g_cf.tokens[p].kind != TOK_EOF) {
+            uint16_t k = g_cf.tokens[p].kind;
+            if (k == TOK_LBRACE || k == TOK_RBRACE) return false;
+            p++;
+        }
+        if (g_cf.tokens[p].kind != TOK_SEMI) return false;
+        if (!expr_tokens_are_pure(estart, p)) return false;
+        p++; /* skip ';' */
+        stmts++;
+    }
+    if (stmts == 0) return false;
+    *ppos = p;
+    return true;
+}
+
+/* ============================================================================
+ * Statement & Local Declaration Synthesis
+ * ============================================================================ */
+static void add_local_var(const char *name, CType ty, bool has_init) {
+    if (s_local_count >= MAX_LOCALS) cf_die((int)cur_line(), "too many local variables");
+    LocalVar *v = &s_locals[s_local_count++];
+    strncpy(v->name, name, 47);
+    v->name[47] = '\0';
+    v->type        = ty;
+    v->scope_depth = s_scope_depth;
+
+    bool stack_needed = ty.is_array || ty_is_struct(ty) || is_escaped_name(name);
+    if (stack_needed) {
+        uint32_t al = cf_type_align(ty);
+        uint32_t sz = cf_type_size(ty);
+        s_cur_core->local_mem_bytes = (s_cur_core->local_mem_bytes + al - 1) & ~(al - 1);
+        v->on_stack  = 1;
+        v->stack_off = s_cur_core->local_mem_bytes;
+        s_cur_core->local_mem_bytes += sz;
+    } else {
+        uint16_t slot = s_cur_core->num_locals++;
+        if (slot >= MAX_LOCALS) cf_die((int)cur_line(), "Flip-Flop slot overflow");
+        bool is_fp = ty_is_float(ty);
+        s_cur_core->flop_is_fp[slot]     = is_fp ? 1 : 0;
+        s_cur_core->flop_is_f32[slot]    = ty_is_f32(ty) ? 1 : 0;
+        s_cur_core->flop_bank_slot[slot] = (uint8_t)(is_fp ? s_cur_core->num_fp_flops++
+                                                           : s_cur_core->num_int_flops++);
+        v->on_stack = 0;
+        v->slot     = slot;
+        s_var_wire[slot]  = WIRE_NONE;
+        s_var_dirty[slot] = 0;
+    }
+
+    if (has_init) {
+        if (peek_kind() == TOK_LBRACE && (ty.is_array || ty_is_struct(ty))) {
+            s_pos++;
+            uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
+                                      WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)v->stack_off);
+            if (ty.is_array) {
+                CType ety = deref_type(ty);
+                uint32_t esz = cf_type_size(ety);
+                uint32_t idx = 0;
+                while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
+                    ExprVal iv = synth_assign();
+                    uint16_t w = coerce_wire(iv.wire, iv.type, ety);
+                    LVal lv = { LV_MEM, 0, base, WIRE_NONE, (int32_t)(idx * esz), 0, ety };
+                    emit_mem_store(lv, w);
+                    idx++;
+                    if (peek_kind() == TOK_COMMA) s_pos++;
+                }
+                expect_tok(TOK_RBRACE, "'}'");
+                /* Zero remaining elements */
+                while (idx < ty.array_len) {
+                    uint16_t z = ty_is_f32(ety) ? emit_const_f32(0.0f)
+                               : (ty_is_float(ety) ? emit_const_f64(0) : emit_const_int(0));
+                    LVal lv = { LV_MEM, 0, base, WIRE_NONE, (int32_t)(idx * esz), 0, ety };
+                    emit_mem_store(lv, z);
+                    idx++;
+                }
+            } else {
+                StructDef *sd = &g_cf.structs[ty.base - TY_STRUCT_BASE];
+                uint16_t fi = 0;
+                while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF && fi < sd->num_fields) {
+                    ExprVal iv = synth_assign();
+                    CType fty = sd->fields[fi].type;
+                    if (ty_is_struct(fty)) {
+                        uint16_t faddr = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
+                                                   (int32_t)(v->stack_off + sd->fields[fi].offset));
+                        emit_struct_copy(faddr, iv.wire, cf_type_size(fty));
+                    } else {
+                        uint16_t w = coerce_wire(iv.wire, iv.type, fty);
+                        LVal lv = { LV_MEM, 0, base, WIRE_NONE, (int32_t)sd->fields[fi].offset, 0, fty };
+                        emit_mem_store(lv, w);
+                    }
+                    fi++;
+                    if (peek_kind() == TOK_COMMA) s_pos++;
+                }
+                expect_tok(TOK_RBRACE, "'}'");
+            }
+        } else {
+            ExprVal iv = synth_assign();
+            if (v->on_stack) {
+                uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
+                                          WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)v->stack_off);
+                if (ty_is_struct(ty)) {
+                    emit_struct_copy(base, iv.wire, cf_type_size(ty));
+                } else {
+                    uint16_t w = coerce_wire(iv.wire, iv.type, ty);
+                    LVal lv = { LV_MEM, 0, base, WIRE_NONE, 0, 0, ty };
+                    emit_mem_store(lv, w);
+                }
+            } else {
+                uint16_t w = coerce_wire(iv.wire, iv.type, ty);
+                write_flop(v->slot, w);
+            }
+        }
+    }
+}
+
+static void synth_local_decl(void) {
+    CType base = parse_type_spec(NULL, NULL);
+    for (;;) {
+        CType ty = base;
+        while (peek_kind() == TOK_STAR) {
+            s_pos++;
+            ty.ptr_depth++;
+            while (peek_kind() == TOK_KW_CONST || peek_kind() == TOK_KW_RESTRICT) s_pos++;
+        }
+        if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected variable name");
+        char name[48];
+        tok_ident_str(cur_tok(), name, sizeof(name));
+        s_pos++;
+        if (peek_kind() == TOK_LBRACK) {
+            s_pos++;
+            uint32_t alen = (uint32_t)parse_const_expr();
+            expect_tok(TOK_RBRACK, "']'");
+            ty.is_array = 1;
+            ty.array_len = alen;
+            if (peek_kind() == TOK_LBRACK) {
+                s_pos++;
+                ty.inner_len = (uint32_t)parse_const_expr();
+                expect_tok(TOK_RBRACK, "']'");
+            }
+        }
+        bool has_init = false;
+        if (peek_kind() == TOK_ASSIGN) {
+            s_pos++;
+            has_init = true;
+        }
+        add_local_var(name, ty, has_init);
+        if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
+        break;
+    }
+    expect_tok(TOK_SEMI, "';' after declaration");
+}
+
+static void synth_block(void) {
+    expect_tok(TOK_LBRACE, "'{'");
+    uint32_t prev_locals = s_local_count;
+    s_scope_depth++;
+    while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
+        if (is_type_start(s_pos)) {
+            synth_local_decl();
+        } else {
+            synth_stmt();
+        }
+    }
+    expect_tok(TOK_RBRACE, "'}'");
+    flush_dirty_flops();
+    s_scope_depth--;
+    s_local_count = prev_locals;
+}
+
+static void synth_stmt(void) {
+    uint16_t k = peek_kind();
+
+    if (k == TOK_SEMI) { s_pos++; return; }
+    if (k == TOK_LBRACE) { synth_block(); return; }
+
+    /* return [expr]; (with automatic O(1) self-tail-call optimization!) */
+    if (k == TOK_KW_RETURN) {
+        s_pos++;
+        if (peek_kind() == TOK_SEMI) {
+            s_pos++;
+            flush_dirty_flops();
+            emit_node(OP_RET, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+            flush_and_invalidate_flops();
+            return;
+        }
+        /* Check for direct self-tail-call: return <cur_core_name>(args); */
+        if (peek_kind() == TOK_IDENT &&
+            tok_is_ident_eq(cur_tok(), s_cur_core->name) &&
+            g_cf.tokens[s_pos + 1].kind == TOK_LPAREN &&
+            s_cur_core->local_mem_bytes == 0) {
+            uint32_t p = s_pos + 2;
+            int depth = 1;
+            while (g_cf.tokens[p].kind != TOK_EOF && depth > 0) {
+                if (g_cf.tokens[p].kind == TOK_LPAREN) depth++;
+                else if (g_cf.tokens[p].kind == TOK_RPAREN) depth--;
+                p++;
+            }
+            if (g_cf.tokens[p].kind == TOK_SEMI) {
+                s_pos += 2; /* skip name and '(' */
+                ExprVal args[16];
+                uint8_t nargs = 0;
+                if (peek_kind() != TOK_RPAREN) {
+                    for (;;) {
+                        args[nargs++] = synth_assign();
+                        if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
+                        break;
+                    }
+                }
+                expect_tok(TOK_RPAREN, "')'");
+                expect_tok(TOK_SEMI, "';'");
+                uint16_t coerced[16];
+                for (uint8_t i = 0; i < nargs; i++) {
+                    coerced[i] = coerce_wire(args[i].wire, args[i].type, s_cur_core->param_types[i]);
+                }
+                uint8_t int_idx = 0, fp_idx = 0;
+                for (uint8_t i = 0; i < nargs; i++) {
+                    CType pty = s_cur_core->param_types[i];
+                    uint8_t fl = type_wire_flags(pty);
+                    uint8_t ridx = (fl & FLAG_FLOAT) ? fp_idx++ : int_idx++;
+                    uint16_t an = emit_node(OP_ARG, fl, ridx, coerced[i], WIRE_NONE, WIRE_NONE, 0);
+                    g_cf.nodes[an].next = 0xFFFFu;
+                }
+                emit_node(OP_CORE_TAIL, 0, (uint8_t)((fp_idx << 4) | (int_idx & 0xF)),
+                          WIRE_NONE, WIRE_NONE, WIRE_NONE, s_cur_core_id);
+                g_cf.stat_tail_calls++;
+                flush_and_invalidate_flops();
+                return;
+            }
+        }
+        ExprVal rv = synth_expr();
+        expect_tok(TOK_SEMI, "';' after return");
+        uint16_t rw = coerce_wire(rv.wire, rv.type, s_cur_core->ret_type);
+        flush_dirty_flops();
+        emit_node(OP_RET, type_wire_flags(s_cur_core->ret_type), 0, rw, WIRE_NONE, WIRE_NONE, 0);
+        flush_and_invalidate_flops();
+        return;
+    }
+
+    /* if (cond) stmt [else stmt] — with automatic Branchless OP_MUX synthesis! */
+    if (k == TOK_KW_IF) {
+        s_pos++;
+        expect_tok(TOK_LPAREN, "'(' after if");
+        ExprVal cond = synth_expr();
+        expect_tok(TOK_RPAREN, "')' after if condition");
+        uint16_t cw = to_bool_wire(cond);
+
+        /* Lookahead: can both branches synthesize as pure branchless MUX? */
+        uint32_t probe = s_pos;
+        if (can_mux_branch(&probe) && g_cf.tokens[probe].kind == TOK_KW_ELSE) {
+            uint32_t probe_else = probe + 1;
+            if (can_mux_branch(&probe_else)) {
+                /* Snapshot SSA wire table before then-branch */
+                uint16_t base_w[MAX_LOCALS], then_w[MAX_LOCALS];
+                uint8_t  base_d[MAX_LOCALS], then_d[MAX_LOCALS];
+                memcpy(base_w, s_var_wire, sizeof(base_w));
+                memcpy(base_d, s_var_dirty, sizeof(base_d));
+
+                /* Synthesize then-arm combinationally */
+                if (peek_kind() == TOK_LBRACE) {
+                    s_pos++;
+                    while (peek_kind() != TOK_RBRACE) synth_stmt();
+                    s_pos++;
+                } else {
+                    synth_stmt();
+                }
+                memcpy(then_w, s_var_wire, sizeof(then_w));
+                memcpy(then_d, s_var_dirty, sizeof(then_d));
+
+                /* Restore pre-if wires and synthesize else-arm combinationally */
+                memcpy(s_var_wire, base_w, sizeof(base_w));
+                memcpy(s_var_dirty, base_d, sizeof(base_d));
+                expect_tok(TOK_KW_ELSE, "'else'");
+                if (peek_kind() == TOK_LBRACE) {
+                    s_pos++;
+                    while (peek_kind() != TOK_RBRACE) synth_stmt();
+                    s_pos++;
+                } else {
+                    synth_stmt();
+                }
+
+                /* Emit OP_MUX for every variable modified in either arm */
+                for (uint32_t i = 0; i < s_local_count; i++) {
+                    if (s_locals[i].on_stack) continue;
+                    uint16_t sl = s_locals[i].slot;
+                    if (then_w[sl] != base_w[sl] || s_var_wire[sl] != base_w[sl]) {
+                        uint16_t wt = (then_w[sl] != WIRE_NONE) ? then_w[sl] : read_flop(sl);
+                        uint16_t wf = (s_var_wire[sl] != WIRE_NONE) ? s_var_wire[sl] : read_flop(sl);
+                        uint8_t fl = FLAG_PURE;
+                        if (s_cur_core->flop_is_fp[sl]) {
+                            fl |= FLAG_FLOAT | (s_cur_core->flop_is_f32[sl] ? FLAG_F32 : 0);
+                        }
+                        uint16_t mw = emit_node(OP_MUX, fl, 0, wt, wf, cw, 0);
+                        write_flop(sl, mw);
+                        g_cf.stat_mux_gates++;
+                    }
+                }
+                return;
+            }
+        }
+
+        /* Standard branching if/else */
+        uint32_t lbl_else = alloc_label();
+        uint32_t lbl_end  = alloc_label();
+        flush_dirty_flops();
+        emit_node(OP_BRZ, 0, 0, cw, WIRE_NONE, WIRE_NONE, (int32_t)lbl_else);
+        flush_and_invalidate_flops();
+
+        synth_stmt();
+        flush_and_invalidate_flops();
+
+        if (peek_kind() == TOK_KW_ELSE) {
+            s_pos++;
+            emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
+            emit_label(lbl_else);
+            synth_stmt();
+            flush_and_invalidate_flops();
+            emit_label(lbl_end);
+        } else {
+            emit_label(lbl_else);
+        }
+        return;
+    }
+
+    /* while (cond) body */
+    if (k == TOK_KW_WHILE) {
+        s_pos++;
+        uint32_t lbl_top = alloc_label();
+        uint32_t lbl_end = alloc_label();
+        flush_and_invalidate_flops();
+        emit_label(lbl_top);
+
+        expect_tok(TOK_LPAREN, "'(' after while");
+        ExprVal cond = synth_expr();
+        expect_tok(TOK_RPAREN, "')'");
+        uint16_t cw = to_bool_wire(cond);
+        flush_dirty_flops();
+        emit_node(OP_BRZ, 0, 0, cw, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
+        flush_and_invalidate_flops();
+
+        s_break_lbl[s_loop_sp]      = lbl_end;
+        s_cont_lbl[s_loop_sp]       = lbl_top;
+        s_loop_is_switch[s_loop_sp] = 0;
+        s_loop_sp++;
+        synth_stmt();
+        s_loop_sp--;
+
+        flush_and_invalidate_flops();
+        emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
+        emit_label(lbl_end);
+        return;
+    }
+
+    /* do stmt while (cond); */
+    if (k == TOK_KW_DO) {
+        s_pos++;
+        uint32_t lbl_top  = alloc_label();
+        uint32_t lbl_cond = alloc_label();
+        uint32_t lbl_end  = alloc_label();
+        flush_and_invalidate_flops();
+        emit_label(lbl_top);
+
+        s_break_lbl[s_loop_sp]      = lbl_end;
+        s_cont_lbl[s_loop_sp]       = lbl_cond;
+        s_loop_is_switch[s_loop_sp] = 0;
+        s_loop_sp++;
+        synth_stmt();
+        s_loop_sp--;
+
+        flush_and_invalidate_flops();
+        emit_label(lbl_cond);
+        expect_tok(TOK_KW_WHILE, "'while' after do body");
+        expect_tok(TOK_LPAREN, "'('");
+        ExprVal cond = synth_expr();
+        expect_tok(TOK_RPAREN, "')'");
+        expect_tok(TOK_SEMI, "';'");
+        uint16_t cw = to_bool_wire(cond);
+        flush_dirty_flops();
+        emit_node(OP_BRNZ, 0, 0, cw, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
+        flush_and_invalidate_flops();
+        emit_label(lbl_end);
+        return;
+    }
+
+    /* for (init; cond; step) body */
+    if (k == TOK_KW_FOR) {
+        s_pos++;
+        uint32_t prev_locals = s_local_count;
+        s_scope_depth++;
+        expect_tok(TOK_LPAREN, "'(' after for");
+
+        /* Init */
+        if (peek_kind() == TOK_SEMI) {
+            s_pos++;
+        } else if (is_type_start(s_pos)) {
+            synth_local_decl();
+        } else {
+            synth_expr();
+            expect_tok(TOK_SEMI, "';' in for init");
+        }
+
+        uint32_t lbl_top  = alloc_label();
+        uint32_t lbl_step = alloc_label();
+        uint32_t lbl_end  = alloc_label();
+        flush_and_invalidate_flops();
+        emit_label(lbl_top);
+
+        /* Condition */
+        if (peek_kind() != TOK_SEMI) {
+            ExprVal cond = synth_expr();
+            uint16_t cw = to_bool_wire(cond);
+            flush_dirty_flops();
+            emit_node(OP_BRZ, 0, 0, cw, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
+            flush_and_invalidate_flops();
+        }
+        expect_tok(TOK_SEMI, "';' in for cond");
+
+        /* Record step tokens, skip to ')' so body synthesizes before step */
+        uint32_t step_pos = s_pos;
+        bool has_step = (peek_kind() != TOK_RPAREN);
+        if (has_step) {
+            int depth = 0;
+            while (peek_kind() != TOK_EOF) {
+                if (peek_kind() == TOK_LPAREN) depth++;
+                else if (peek_kind() == TOK_RPAREN) {
+                    if (depth == 0) break;
+                    depth--;
+                }
+                s_pos++;
+            }
+        }
+        expect_tok(TOK_RPAREN, "')' in for");
+
+        s_break_lbl[s_loop_sp]      = lbl_end;
+        s_cont_lbl[s_loop_sp]       = lbl_step;
+        s_loop_is_switch[s_loop_sp] = 0;
+        s_loop_sp++;
+        synth_stmt();
+        s_loop_sp--;
+
+        flush_and_invalidate_flops();
+        emit_label(lbl_step);
+        if (has_step) {
+            uint32_t after_body = s_pos;
+            s_pos = step_pos;
+            synth_expr();
+            s_pos = after_body;
+            flush_and_invalidate_flops();
+        }
+        emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
+        emit_label(lbl_end);
+
+        s_scope_depth--;
+        s_local_count = prev_locals;
+        return;
+    }
+
+    /* switch (expr) { case C: ... default: ... } */
+    if (k == TOK_KW_SWITCH) {
+        s_pos++;
+        expect_tok(TOK_LPAREN, "'(' after switch");
+        ExprVal sv = synth_expr();
+        expect_tok(TOK_RPAREN, "')'");
+        expect_tok(TOK_LBRACE, "'{' after switch");
+
+        /* Save switch value in a temp Flip-Flop */
+        int sw_slot = s_cur_core->num_locals++;
+        if (sw_slot >= MAX_LOCALS) cf_die((int)cur_line(), "too many locals for switch");
+        s_cur_core->flop_is_fp[sw_slot]     = 0;
+        s_cur_core->flop_is_f32[sw_slot]    = 0;
+        s_cur_core->flop_bank_slot[sw_slot] = (uint8_t)s_cur_core->num_int_flops++;
+        emit_node(OP_FFLOP_WR, 0, 0, coerce_wire(sv.wire, sv.type, make_type(TY_I64)),
+                  WIRE_NONE, WIRE_NONE, sw_slot);
+        flush_and_invalidate_flops();
+
+        /* Pre-scan cases at this brace depth */
+        int64_t  case_vals[128];
+        uint32_t case_lbls[128];
+        uint32_t case_toks[128];
+        uint32_t ncases = 0;
+        uint32_t def_lbl = 0;
+        bool     has_def = false;
+        uint32_t lbl_end = alloc_label();
+
+        uint32_t body_start = s_pos;
+        int depth = 0;
+        uint32_t p = s_pos;
+        while (g_cf.tokens[p].kind != TOK_EOF) {
+            uint16_t tk = g_cf.tokens[p].kind;
+            if (tk == TOK_LBRACE) depth++;
+            else if (tk == TOK_RBRACE) { if (depth == 0) break; depth--; }
+            else if (depth == 0 && tk == TOK_KW_CASE) {
+                uint32_t save = s_pos;
+                s_pos = p + 1;
+                int64_t cv = parse_const_expr();
+                expect_tok(TOK_COLON, "':' after case");
+                if (ncases < 128) {
+                    case_vals[ncases] = cv;
+                    case_lbls[ncases] = alloc_label();
+                    case_toks[ncases] = p;
+                    ncases++;
+                }
+                p = s_pos;
+                s_pos = save;
+                continue;
+            } else if (depth == 0 && tk == TOK_KW_DEFAULT) {
+                def_lbl = alloc_label();
+                has_def = true;
+            }
+            p++;
+        }
+
+        /* Emit dispatch chain */
+        uint16_t sw_w = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, sw_slot);
+        for (uint32_t i = 0; i < ncases; i++) {
+            uint16_t cv_w = emit_const_int(case_vals[i]);
+            uint16_t cmp  = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, sw_w, cv_w, WIRE_NONE, 0);
+            emit_node(OP_BRNZ, 0, 0, cmp, WIRE_NONE, WIRE_NONE, (int32_t)case_lbls[i]);
+        }
+        emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)(has_def ? def_lbl : lbl_end));
+        flush_and_invalidate_flops();
+
+        /* Synthesize switch body */
+        s_pos = body_start;
+        s_break_lbl[s_loop_sp]      = lbl_end;
+        s_cont_lbl[s_loop_sp]       = (s_loop_sp > 0) ? s_cont_lbl[s_loop_sp - 1] : 0;
+        s_loop_is_switch[s_loop_sp] = 1;
+        s_loop_sp++;
+
+        uint32_t next_case = 0;
+        while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
+            if (peek_kind() == TOK_KW_CASE) {
+                flush_and_invalidate_flops();
+                if (next_case < ncases && case_toks[next_case] == s_pos) {
+                    emit_label(case_lbls[next_case++]);
+                }
+                s_pos++;
+                (void)parse_const_expr();
+                expect_tok(TOK_COLON, "':'");
+                continue;
+            }
+            if (peek_kind() == TOK_KW_DEFAULT) {
+                flush_and_invalidate_flops();
+                emit_label(def_lbl);
+                s_pos++;
+                expect_tok(TOK_COLON, "':'");
+                continue;
+            }
+            if (is_type_start(s_pos)) synth_local_decl();
+            else synth_stmt();
+        }
+        expect_tok(TOK_RBRACE, "'}'");
+        s_loop_sp--;
+        flush_and_invalidate_flops();
+        emit_label(lbl_end);
+        return;
+    }
+
+    if (k == TOK_KW_BREAK) {
+        s_pos++;
+        expect_tok(TOK_SEMI, "';'");
+        if (s_loop_sp <= 0) cf_die((int)cur_line(), "break outside loop/switch");
+        flush_and_invalidate_flops();
+        emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)s_break_lbl[s_loop_sp - 1]);
+        return;
+    }
+    if (k == TOK_KW_CONTINUE) {
+        s_pos++;
+        expect_tok(TOK_SEMI, "';'");
+        int sp = s_loop_sp - 1;
+        while (sp >= 0 && s_loop_is_switch[sp]) sp--;
+        if (sp < 0) cf_die((int)cur_line(), "continue outside loop");
+        flush_and_invalidate_flops();
+        emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)s_cont_lbl[sp]);
+        return;
+    }
+
+    /* Expression statement */
+    synth_expr();
+    expect_tok(TOK_SEMI, "';'");
+}
+
+/* ============================================================================
+ * Mini `addr_taken` Escape Prescan for Function Body
+ * ============================================================================ */
+static void prescan_escaped_locals(uint32_t body_tok) {
+    s_escaped_count = 0;
+    uint32_t p = body_tok;
+    int depth = 0;
+    while (g_cf.tokens[p].kind != TOK_EOF) {
+        uint16_t k = g_cf.tokens[p].kind;
+        if (k == TOK_LBRACE) depth++;
+        else if (k == TOK_RBRACE) { depth--; if (depth == 0) break; }
+        else if (k == TOK_AMP && g_cf.tokens[p + 1].kind == TOK_IDENT) {
+            /* Unary '&ident': check predecessor isn't an expression end (binary &) */
+            uint16_t prev = (p > 0) ? g_cf.tokens[p - 1].kind : TOK_SEMI;
+            bool is_unary = (prev != TOK_IDENT && prev != TOK_INT && prev != TOK_CHAR &&
+                             prev != TOK_RPAREN && prev != TOK_RBRACK);
+            if (is_unary && s_escaped_count < 64) {
+                char name[48];
+                tok_ident_str(&g_cf.tokens[p + 1], name, sizeof(name));
+                if (!is_escaped_name(name)) {
+                    strncpy(s_escaped_names[s_escaped_count++], name, 47);
+                }
+            }
+        }
+        p++;
+    }
+}
+
+/* ============================================================================
+ * Two-Pass Top-Level Translation Unit Synthesizer
+ * ============================================================================ */
+static void register_builtin_typedefs(void) {
+    add_typedef("int8_t",    make_type(TY_I8));
+    add_typedef("uint8_t",   make_type(TY_U8));
+    add_typedef("int16_t",   make_type(TY_I16));
+    add_typedef("uint16_t",  make_type(TY_U16));
+    add_typedef("int32_t",   make_type(TY_I32));
+    add_typedef("uint32_t",  make_type(TY_U32));
+    add_typedef("int64_t",   make_type(TY_I64));
+    add_typedef("uint64_t",  make_type(TY_U64));
+    add_typedef("size_t",    make_type(TY_U64));
+    add_typedef("ssize_t",   make_type(TY_I64));
+    add_typedef("ptrdiff_t", make_type(TY_I64));
+    add_typedef("intptr_t",  make_type(TY_I64));
+    add_typedef("uintptr_t", make_type(TY_U64));
+}
+
+static void record_glob_init(uint32_t off, uint8_t mk, int64_t val) {
+    if (val == 0) return;
+    if (s_glob_init_count >= MAX_GLOB_INITS) cf_die((int)cur_line(), "too many global initializers");
+    s_glob_inits[s_glob_init_count].data_off = off;
+    s_glob_inits[s_glob_init_count].mem_kind = mk;
+    s_glob_inits[s_glob_init_count].val      = val;
+    s_glob_init_count++;
+}
+
+static int64_t parse_const_val_for_type(CType ty) {
+    if (ty_is_float(ty)) {
+        bool neg = false;
+        if (peek_kind() == TOK_MINUS) { neg = true; s_pos++; }
+        else if (peek_kind() == TOK_PLUS) { s_pos++; }
+        double dv = 0.0;
+        if (peek_kind() == TOK_FLOAT) {
+            memcpy(&dv, &cur_tok()->val, 8);
+            s_pos++;
+        } else {
+            dv = (double)parse_const_expr();
+        }
+        if (neg) dv = -dv;
+        if (ty_is_f32(ty)) {
+            float fv = (float)dv;
+            uint32_t bits = 0;
+            memcpy(&bits, &fv, 4);
+            return (int64_t)(uint64_t)bits;
+        }
+        int64_t bits = 0;
+        memcpy(&bits, &dv, 8);
+        return bits;
+    }
+    return parse_const_expr();
+}
+
+void cf_synth_program(void) {
+    g_cf.node_count    = 0;
+    g_cf.const_count   = 0;
+    g_cf.label_count   = 0;
+    g_cf.struct_count  = 0;
+    g_cf.global_count  = 0;
+    g_cf.data_used     = 0;
+    g_cf.extern_count  = 0;
+    g_cf.core_count    = 0;
+    g_cf.init_core_id  = -1;
+    g_cf.main_core_id  = -1;
+    g_cf.stat_mux_gates  = 0;
+    g_cf.stat_tail_calls = 0;
+
+    s_typedef_count   = 0;
+    s_enum_count      = 0;
+    s_func_body_count = 0;
+    s_glob_init_count = 0;
+    s_pos             = 0;
+
+    register_builtin_typedefs();
+
+    /* ---- Pass A: Top-level declarations (types, globals, externs, func headers) ---- */
+    while (peek_kind() != TOK_EOF) {
+        if (peek_kind() == TOK_SEMI) { s_pos++; continue; }
+
+        if (peek_kind() == TOK_KW_TYPEDEF) {
+            s_pos++;
+            CType base = parse_type_spec(NULL, NULL);
+            while (peek_kind() == TOK_STAR) { s_pos++; base.ptr_depth++; }
+            if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected typedef alias name");
+            char alias[48];
+            tok_ident_str(cur_tok(), alias, sizeof(alias));
+            s_pos++;
+            expect_tok(TOK_SEMI, "';' after typedef");
+            add_typedef(alias, base);
+            continue;
+        }
+
+        bool is_ext = false, is_stat = false;
+        CType base = parse_type_spec(&is_ext, &is_stat);
+        if (peek_kind() == TOK_SEMI) {
+            /* Standalone `struct S { ... };` or `enum E { ... };` */
+            s_pos++;
+            continue;
+        }
+
+        CType ty = base;
+        while (peek_kind() == TOK_STAR) {
+            s_pos++;
+            ty.ptr_depth++;
+            while (peek_kind() == TOK_KW_CONST || peek_kind() == TOK_KW_RESTRICT) s_pos++;
+        }
+        if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected declaration identifier");
+        char name[64];
+        tok_ident_str(cur_tok(), name, sizeof(name));
+        s_pos++;
+
+        if (peek_kind() == TOK_LPAREN) {
+            /* Function prototype or definition */
+            s_pos++;
+            CType ptypes[16];
+            char  pnames[16][48];
+            uint8_t nparams = 0;
+            bool is_va = false;
+
+            if (peek_kind() == TOK_KW_VOID && g_cf.tokens[s_pos + 1].kind == TOK_RPAREN) {
+                s_pos++;
+            } else if (peek_kind() != TOK_RPAREN) {
+                for (;;) {
+                    if (peek_kind() == TOK_ELLIPSIS) { is_va = true; s_pos++; break; }
+                    CType pt = parse_type_spec(NULL, NULL);
+                    while (peek_kind() == TOK_STAR) {
+                        s_pos++;
+                        pt.ptr_depth++;
+                        while (peek_kind() == TOK_KW_CONST || peek_kind() == TOK_KW_RESTRICT) s_pos++;
+                    }
+                    pnames[nparams][0] = '\0';
+                    if (peek_kind() == TOK_IDENT) {
+                        tok_ident_str(cur_tok(), pnames[nparams], 48);
+                        s_pos++;
+                    }
+                    if (peek_kind() == TOK_LBRACK) {
+                        /* Array parameter decays to pointer */
+                        s_pos++;
+                        if (peek_kind() != TOK_RBRACK) (void)parse_const_expr();
+                        expect_tok(TOK_RBRACK, "']'");
+                        pt.ptr_depth++;
+                    }
+                    if (nparams >= 16) cf_die((int)cur_line(), "too many parameters (max 16)");
+                    ptypes[nparams++] = pt;
+                    if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
+                    break;
+                }
+            }
+            expect_tok(TOK_RPAREN, "')' after parameter list");
+
+            if (peek_kind() == TOK_SEMI) {
+                s_pos++;
+                /* Prototype: register as extern if marked extern (or until defined) */
+                if (is_ext || is_va) {
+                    int eid = find_extern(name);
+                    if (eid < 0) {
+                        if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
+                        eid = (int)g_cf.extern_count++;
+                    }
+                    ExternFn *ef = &g_cf.externs[eid];
+                    memset(ef, 0, sizeof(*ef));
+                    strncpy(ef->name, name, 63);
+                    ef->ret_type    = ty;
+                    ef->num_params  = nparams;
+                    ef->is_variadic = is_va ? 1 : 0;
+                    for (uint8_t i = 0; i < nparams; i++) ef->param_types[i] = ptypes[i];
+                } else {
+                    /* Forward declaration of internal function */
+                    int cid = find_core(name);
+                    if (cid < 0) {
+                        if (g_cf.core_count >= MAX_CORES) cf_die((int)cur_line(), "too many functions");
+                        cid = (int)g_cf.core_count++;
+                        IPCore *c = &g_cf.cores[cid];
+                        memset(c, 0, sizeof(*c));
+                        strncpy(c->name, name, 63);
+                        c->ret_type   = ty;
+                        c->num_params = nparams;
+                        c->is_static  = is_stat ? 1 : 0;
+                        for (uint8_t i = 0; i < nparams; i++) c->param_types[i] = ptypes[i];
+                    }
+                }
+            } else if (peek_kind() == TOK_LBRACE) {
+                int cid = find_core(name);
+                if (cid < 0) {
+                    if (g_cf.core_count >= MAX_CORES) cf_die((int)cur_line(), "too many functions");
+                    cid = (int)g_cf.core_count++;
+                }
+                IPCore *c = &g_cf.cores[cid];
+                memset(c, 0, sizeof(*c));
+                strncpy(c->name, name, 63);
+                c->ret_type   = ty;
+                c->num_params = nparams;
+                c->is_defined = 1;
+                c->is_static  = is_stat ? 1 : 0;
+                for (uint8_t i = 0; i < nparams; i++) c->param_types[i] = ptypes[i];
+
+                if (strcmp(name, "main") == 0 || strcmp(name, "kmain") == 0) {
+                    g_cf.main_core_id = cid;
+                }
+
+                FuncBodyInfo *fb = &s_func_bodies[s_func_body_count++];
+                fb->core_id  = cid;
+                fb->body_tok = s_pos;
+                for (uint8_t i = 0; i < nparams; i++) strncpy(fb->param_names[i], pnames[i], 47);
+
+                /* Skip balanced { ... } body */
+                int depth = 0;
+                while (peek_kind() != TOK_EOF) {
+                    if (peek_kind() == TOK_LBRACE) depth++;
+                    else if (peek_kind() == TOK_RBRACE) { depth--; s_pos++; if (depth == 0) break; continue; }
+                    s_pos++;
+                }
+            } else {
+                cf_die((int)cur_line(), "expected ';' or '{' after function header");
+            }
+            continue;
+        }
+
+        /* Global variable declaration(s) */
+        for (;;) {
+            if (peek_kind() == TOK_LBRACK) {
+                s_pos++;
+                uint32_t alen = (peek_kind() == TOK_RBRACK) ? 0 : (uint32_t)parse_const_expr();
+                expect_tok(TOK_RBRACK, "']'");
+                ty.is_array = 1;
+                ty.array_len = alen;
+                if (peek_kind() == TOK_LBRACK) {
+                    s_pos++;
+                    ty.inner_len = (uint32_t)parse_const_expr();
+                    expect_tok(TOK_RBRACK, "']'");
+                }
+            }
+            if (g_cf.global_count >= MAX_GLOBALS) cf_die((int)cur_line(), "too many global variables");
+            GlobalVar *gv = &g_cf.globals[g_cf.global_count++];
+            memset(gv, 0, sizeof(*gv));
+            strncpy(gv->name, name, 47);
+
+            /* Parse optional initializer first if unsized array `int a[] = {1,2,3};` */
+            uint32_t al = cf_type_align(ty);
+            g_cf.data_used = (g_cf.data_used + al - 1) & ~(al - 1);
+            gv->data_off = g_cf.data_used;
+
+            if (peek_kind() == TOK_ASSIGN) {
+                s_pos++;
+                if (peek_kind() == TOK_LBRACE && ty.is_array) {
+                    s_pos++;
+                    CType ety = deref_type(ty);
+                    uint32_t esz = cf_type_size(ety);
+                    uint8_t mk = type_to_mem_kind(ety);
+                    uint32_t idx = 0;
+                    while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
+                        int64_t val = parse_const_val_for_type(ety);
+                        record_glob_init(gv->data_off + idx * esz, mk, val);
+                        idx++;
+                        if (peek_kind() == TOK_COMMA) s_pos++;
+                    }
+                    expect_tok(TOK_RBRACE, "'}'");
+                    if (ty.array_len == 0) ty.array_len = idx;
+                } else if (peek_kind() == TOK_STR && ty.is_array && (ty.base == TY_I8 || ty.base == TY_U8)) {
+                    Token *st = cur_tok(); s_pos++;
+                    const char *str = g_cf.str_pool + st->val;
+                    uint32_t slen = st->len + 1;
+                    if (ty.array_len == 0) ty.array_len = slen;
+                    for (uint32_t i = 0; i < slen && i < ty.array_len; i++) {
+                        record_glob_init(gv->data_off + i, MEM_U8, (unsigned char)str[i]);
+                    }
+                } else {
+                    int64_t val = parse_const_val_for_type(ty);
+                    gv->has_init = 1;
+                    gv->init_val = val;
+                    record_glob_init(gv->data_off, type_to_mem_kind(ty), val);
+                }
+            }
+            gv->type      = ty;
+            gv->byte_size = cf_type_size(ty);
+            g_cf.data_used += gv->byte_size;
+            if (g_cf.data_used >= DATA_ARENA_SIZE) cf_die((int)cur_line(), "global data arena overflow");
+
+            if (peek_kind() == TOK_COMMA) {
+                s_pos++;
+                ty = base;
+                while (peek_kind() == TOK_STAR) { s_pos++; ty.ptr_depth++; }
+                if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected global name");
+                tok_ident_str(cur_tok(), name, sizeof(name));
+                s_pos++;
+                continue;
+            }
+            break;
+        }
+        expect_tok(TOK_SEMI, "';' after global declaration");
+    }
+
+    /* Convert any forward-declared but undefined cores into externs */
+    for (uint32_t i = 0; i < g_cf.core_count; i++) {
+        if (!g_cf.cores[i].is_defined && find_extern(g_cf.cores[i].name) < 0) {
+            if (g_cf.extern_count < MAX_EXTERNS) {
+                ExternFn *ef = &g_cf.externs[g_cf.extern_count++];
+                memset(ef, 0, sizeof(*ef));
+                strncpy(ef->name, g_cf.cores[i].name, 63);
+                ef->ret_type   = g_cf.cores[i].ret_type;
+                ef->num_params = g_cf.cores[i].num_params;
+                for (uint8_t p = 0; p < ef->num_params; p++) ef->param_types[p] = g_cf.cores[i].param_types[p];
+            }
+        }
+    }
+
+    /* ---- Emit __cf_init_globals core if non-zero global initializers exist ---- */
+    if (s_glob_init_count > 0) {
+        int icid = (int)g_cf.core_count++;
+        IPCore *ic = &g_cf.cores[icid];
+        memset(ic, 0, sizeof(*ic));
+        strcpy(ic->name, "__cf_init_globals");
+        ic->ret_type   = make_type(TY_VOID);
+        ic->is_defined = 1;
+        ic->start_node = g_cf.node_count;
+        for (uint32_t i = 0; i < s_glob_init_count; i++) {
+            uint16_t ga = emit_node(OP_GLOB_ADDR, FLAG_PURE, 0,
+                                    WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)s_glob_inits[i].data_off);
+            uint8_t mk = s_glob_inits[i].mem_kind;
+            uint16_t vw;
+            if (mk == MEM_F64) {
+                vw = emit_const_f64(s_glob_inits[i].val);
+            } else if (mk == MEM_F32) {
+                vw = emit_node(OP_CONST, FLAG_PURE | FLAG_FLOAT | FLAG_F32, 0,
+                               WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)add_const_val(s_glob_inits[i].val));
+            } else {
+                vw = emit_const_int(s_glob_inits[i].val);
+            }
+            uint8_t fl = (mk == MEM_F64) ? FLAG_FLOAT : ((mk == MEM_F32) ? (FLAG_FLOAT | FLAG_F32) : 0);
+            emit_node(OP_MEM_ST, fl, MEM_AUX(mk, 0), ga, WIRE_NONE, vw, 0);
+        }
+        emit_node(OP_RET, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+        ic->end_node = g_cf.node_count;
+        g_cf.init_core_id = icid;
+    }
+
+    /* ---- Pass B: Synthesize every defined IP Core ---- */
+    for (uint32_t f = 0; f < s_func_body_count; f++) {
+        FuncBodyInfo *fb = &s_func_bodies[f];
+        s_cur_core_id = fb->core_id;
+        s_cur_core    = &g_cf.cores[fb->core_id];
+        s_cur_core->start_node      = g_cf.node_count;
+        s_cur_core->num_locals      = 0;
+        s_cur_core->num_int_flops   = 0;
+        s_cur_core->num_fp_flops    = 0;
+        s_cur_core->local_mem_bytes = 0;
+
+        s_local_count = 0;
+        s_scope_depth = 0;
+        s_loop_sp     = 0;
+        for (uint32_t i = 0; i < MAX_LOCALS; i++) {
+            s_var_wire[i]  = WIRE_NONE;
+            s_var_dirty[i] = 0;
+        }
+
+        prescan_escaped_locals(fb->body_tok);
+
+        /* Allocate Flip-Flops for parameters (and spill to stack if &param taken) */
+        for (uint8_t p = 0; p < s_cur_core->num_params; p++) {
+            CType pty = s_cur_core->param_types[p];
+            uint16_t slot = s_cur_core->num_locals++;
+            bool is_fp = ty_is_float(pty);
+            s_cur_core->flop_is_fp[slot]     = is_fp ? 1 : 0;
+            s_cur_core->flop_is_f32[slot]    = ty_is_f32(pty) ? 1 : 0;
+            s_cur_core->flop_bank_slot[slot] = (uint8_t)(is_fp ? s_cur_core->num_fp_flops++
+                                                               : s_cur_core->num_int_flops++);
+
+            LocalVar *lv = &s_locals[s_local_count++];
+            strncpy(lv->name, fb->param_names[p], 47);
+            lv->name[47]   = '\0';
+            lv->type       = pty;
+            lv->scope_depth = 0;
+
+            if (is_escaped_name(lv->name)) {
+                uint32_t al = cf_type_align(pty);
+                uint32_t sz = cf_type_size(pty);
+                s_cur_core->local_mem_bytes = (s_cur_core->local_mem_bytes + al - 1) & ~(al - 1);
+                lv->on_stack  = 1;
+                lv->stack_off = s_cur_core->local_mem_bytes;
+                s_cur_core->local_mem_bytes += sz;
+                uint16_t pw = emit_node(OP_FFLOP_RD, FLAG_PURE | type_wire_flags(pty),
+                                        0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)slot);
+                uint16_t sa = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
+                                        WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lv->stack_off);
+                LVal slv = { LV_MEM, 0, sa, WIRE_NONE, 0, 0, pty };
+                emit_mem_store(slv, pw);
+            } else {
+                lv->on_stack = 0;
+                lv->slot     = slot;
+            }
+        }
+
+        s_pos = fb->body_tok;
+        synth_block();
+        flush_dirty_flops();
+
+        /* Ensure implicit return at end of function */
+        if (g_cf.node_count == s_cur_core->start_node ||
+            g_cf.nodes[g_cf.node_count - 1].op != OP_RET) {
+            if (s_cur_core->ret_type.base == TY_VOID && s_cur_core->ret_type.ptr_depth == 0) {
+                emit_node(OP_RET, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+            } else {
+                uint16_t z = ty_is_f32(s_cur_core->ret_type) ? emit_const_f32(0.0f)
+                           : (ty_is_float(s_cur_core->ret_type) ? emit_const_f64(0) : emit_const_int(0));
+                emit_node(OP_RET, type_wire_flags(s_cur_core->ret_type), 0, z, WIRE_NONE, WIRE_NONE, 0);
+            }
+        }
+
+        /* 16-byte align local_mem_bytes */
+        s_cur_core->local_mem_bytes = (s_cur_core->local_mem_bytes + 15u) & ~15u;
+        s_cur_core->end_node = g_cf.node_count;
+    }
+}

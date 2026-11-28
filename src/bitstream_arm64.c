@@ -1,0 +1,1089 @@
+/* ============================================================================
+ * CFabric — Direct ARM64 (AArch64) Machine-Code Bitstream Generator
+ * Emits raw 32-bit AArch64 words straight into g_cf.jit_buf:
+ *   - Native d8..d31 / s8..s31 FP instructions (zero GPR fmov round-trips!)
+ *   - Full exact-width loads/stores (i8/u8/i16/u16/i32/u32/i64/f32/f64)
+ *   - Hardware DSP slices (madd/msub/fmadd/fmsub/add lsl), csel/fcsel MUX
+ *   - Darwin ARM64 stack-varargs & Linux AAPCS64 register-varargs FFI
+ *   - Bare-metal EL1 kernel mode (--bare-metal --arch=arm64)
+ * ============================================================================ */
+#include "cfabric_ir.h"
+
+#include <string.h>
+
+enum ArmFixKind {
+    AFIX_LBL_B26 = 0,
+    AFIX_LBL_COND19,
+    AFIX_CORE_BL26,
+    AFIX_CORE_TAIL26
+};
+
+typedef struct {
+    uint32_t patch_off;
+    uint32_t kind;
+    uint32_t target_id;
+} ArmFixup;
+
+static uint32_t s_off;
+static ArmFixup s_fixups[MAX_FIXUPS];
+static uint32_t s_fix_cnt;
+static uint32_t s_lbl_off[MAX_LABELS];
+
+/* Per-core stack frame offsets */
+static uint32_t s_fp_save_base;
+static uint32_t s_extra_int_base;
+static uint32_t s_extra_fp_base;
+static uint32_t s_spill_base;
+static uint32_t s_local_mem_base;
+static uint32_t s_frame_size;
+static int      s_gpr_pairs;
+static int      s_fp_pairs;
+static uint32_t s_epi_lbl;
+
+/* ARM64 pinned Flip-Flop register mapping (matches pnr.c) */
+static const uint8_t ARM_INT_PIN[10] = { 19,20,21,22,23,24,25,26,27,28 };
+static const uint8_t ARM_FP_PIN[8]   = { 8,9,10,11,12,13,14,15 };
+
+static inline void emit32(uint32_t insn) {
+    if (s_off + 4 > JIT_BUF_SIZE) cf_die(0, "ARM64 JIT buffer overflow");
+    memcpy(g_cf.jit_buf + s_off, &insn, 4);
+    s_off += 4;
+}
+
+static void add_fixup(uint32_t kind, uint32_t target_id) {
+    if (s_fix_cnt >= MAX_FIXUPS) cf_die(0, "ARM64 fixup table overflow");
+    s_fixups[s_fix_cnt].patch_off = s_off;
+    s_fixups[s_fix_cnt].kind      = kind;
+    s_fixups[s_fix_cnt].target_id = target_id;
+    s_fix_cnt++;
+}
+
+static uint32_t arm64_int_cc(uint8_t cc) {
+    switch (cc) {
+    case CC_EQ: return 0x0;
+    case CC_NE: return 0x1;
+    case CC_LT: return 0xB;
+    case CC_LE: return 0xD;
+    case CC_GT: return 0xC;
+    case CC_GE: return 0xA;
+    case CC_LO: return 0x3;
+    case CC_LS: return 0x9;
+    case CC_HI: return 0x8;
+    case CC_HS: return 0x2;
+    default:    return 0x1;
+    }
+}
+
+static uint32_t arm64_fp_cc(uint8_t cc) {
+    switch (cc) {
+    case CC_EQ: return 0x0; /* EQ */
+    case CC_NE: return 0x1; /* NE */
+    case CC_LT: return 0x4; /* MI */
+    case CC_LE: return 0x9; /* LS */
+    case CC_GT: return 0xC; /* GT */
+    case CC_GE: return 0xA; /* GE */
+    default:    return 0x1;
+    }
+}
+
+/* --- Core Instruction Emitters --- */
+static void a_mov_reg(uint32_t rd, uint32_t rm) {
+    if (rd == rm) return;
+    emit32(0xAA0003E0u | (rm << 16) | rd);
+}
+
+static void a_fmov_reg(uint32_t dd, uint32_t dn, bool is_f32) {
+    if (dd == dn) return;
+    uint32_t ft = is_f32 ? 0u : 1u;
+    emit32(0x1E204000u | (ft << 22) | (dn << 5) | dd);
+}
+
+static void a_mov_imm64(uint32_t rd, uint64_t val) {
+    int64_t sv = (int64_t)val;
+    if (sv < 0 && (~val >> 16) == 0) {
+        emit32(0x92800000u | (((uint32_t)(~val) & 0xFFFFu) << 5) | rd); /* MOVN */
+        return;
+    }
+    emit32(0xD2800000u | (((uint32_t)val & 0xFFFFu) << 5) | rd); /* MOVZ */
+    for (uint32_t hw = 1; hw < 4; hw++) {
+        uint32_t chunk = (uint32_t)((val >> (hw * 16)) & 0xFFFFu);
+        if (chunk != 0) {
+            emit32(0xF2800000u | (hw << 21) | (chunk << 5) | rd); /* MOVK */
+        }
+    }
+}
+
+static void a_add_imm(uint32_t rd, uint32_t rn, uint32_t imm) {
+    if (imm == 0 && rd == rn) return;
+    if (imm <= 4095) {
+        emit32(0x91000000u | (imm << 10) | (rn << 5) | rd);
+    } else if ((imm & 0xFFFu) == 0 && (imm >> 12) <= 4095) {
+        emit32(0x91400000u | ((imm >> 12) << 10) | (rn << 5) | rd);
+    } else {
+        a_mov_imm64(16, imm);
+        emit32(0x8B000000u | (16u << 16) | (rn << 5) | rd);
+    }
+}
+
+static void a_sub_imm(uint32_t rd, uint32_t rn, uint32_t imm) {
+    if (imm == 0 && rd == rn) return;
+    if (imm <= 4095) {
+        emit32(0xD1000000u | (imm << 10) | (rn << 5) | rd);
+    } else if ((imm & 0xFFFu) == 0 && (imm >> 12) <= 4095) {
+        emit32(0xD1400000u | ((imm >> 12) << 10) | (rn << 5) | rd);
+    } else {
+        a_mov_imm64(16, imm);
+        emit32(0xCB000000u | (16u << 16) | (rn << 5) | rd);
+    }
+}
+
+/* Load/Store 64-bit integer or FP at [SP + byte_off] (handles arbitrary offsets) */
+static void a_ldr_sp_x(uint32_t rd, uint32_t off) {
+    if ((off & 7u) == 0 && (off >> 3) <= 4095) {
+        emit32(0xF94003E0u | ((off >> 3) << 10) | rd);
+    } else {
+        a_add_imm(16, 31, off);
+        emit32(0xF9400000u | (16u << 5) | rd);
+    }
+}
+
+static void a_str_sp_x(uint32_t rs, uint32_t off) {
+    if ((off & 7u) == 0 && (off >> 3) <= 4095) {
+        emit32(0xF90003E0u | ((off >> 3) << 10) | rs);
+    } else {
+        a_add_imm(16, 31, off);
+        emit32(0xF9000000u | (16u << 5) | rs);
+    }
+}
+
+static void a_ldr_sp_d(uint32_t dd, uint32_t off) {
+    if ((off & 7u) == 0 && (off >> 3) <= 4095) {
+        emit32(0xFD4003E0u | ((off >> 3) << 10) | dd);
+    } else {
+        a_add_imm(16, 31, off);
+        emit32(0xFD400000u | (16u << 5) | dd);
+    }
+}
+
+static void a_str_sp_d(uint32_t ds, uint32_t off) {
+    if ((off & 7u) == 0 && (off >> 3) <= 4095) {
+        emit32(0xFD0003E0u | ((off >> 3) << 10) | ds);
+    } else {
+        a_add_imm(16, 31, off);
+        emit32(0xFD000000u | (16u << 5) | ds);
+    }
+}
+
+/* Load operand wire into GPR (returns register id; uses scratch if spilled) */
+static uint32_t load_int_op(uint16_t w, uint32_t scratch) {
+    Node *n = &g_cf.nodes[w];
+    if (n->reg == REG_SPILLED) {
+        a_ldr_sp_x(scratch, s_spill_base + (uint32_t)n->next * 8u);
+        return scratch;
+    }
+    return n->reg;
+}
+
+/* Load operand wire into FP reg d0..d31 (returns d-reg number 0..31) */
+static uint32_t load_fp_op(uint16_t w, uint32_t scratch_d) {
+    Node *n = &g_cf.nodes[w];
+    if (n->reg == REG_SPILLED) {
+        a_ldr_sp_d(scratch_d, s_spill_base + (uint32_t)n->next * 8u);
+        return scratch_d;
+    }
+    return REG_FP_NUM(n->reg);
+}
+
+static uint32_t dst_int_reg(const Node *n, uint32_t scratch) {
+    return (n->reg == REG_SPILLED) ? scratch : n->reg;
+}
+
+static void store_int_dst(const Node *n, uint32_t r) {
+    if (n->reg == REG_SPILLED) {
+        a_str_sp_x(r, s_spill_base + (uint32_t)n->next * 8u);
+    }
+}
+
+static uint32_t dst_fp_reg(const Node *n, uint32_t scratch_d) {
+    return (n->reg == REG_SPILLED) ? scratch_d : REG_FP_NUM(n->reg);
+}
+
+static void store_fp_dst(const Node *n, uint32_t d) {
+    if (n->reg == REG_SPILLED) {
+        a_str_sp_d(d, s_spill_base + (uint32_t)n->next * 8u);
+    }
+}
+
+/* Emit typed memory load/store (base_reg, optional idx_reg, scale 0..3, byte offset) */
+static void emit_arm_mem_op(bool is_store, uint8_t mk, uint32_t val_reg,
+                            uint32_t base_reg, uint16_t idx_w, uint8_t scale, int32_t off) {
+    uint32_t nat_shift = 3;
+    switch (mk) {
+    case MEM_I8: case MEM_U8:   nat_shift = 0; break;
+    case MEM_I16: case MEM_U16: nat_shift = 1; break;
+    case MEM_I32: case MEM_U32: case MEM_F32: nat_shift = 2; break;
+    case MEM_I64: case MEM_F64: nat_shift = 3; break;
+    }
+
+    uint32_t addr = base_reg;
+    if (idx_w != WIRE_NONE) {
+        if (off != 0) {
+            if (off > 0) a_add_imm(16, addr, (uint32_t)off);
+            else         a_sub_imm(16, addr, (uint32_t)(-off));
+            addr = 16;
+        }
+        uint32_t idx_r = load_int_op(idx_w, 17);
+        if (scale != 0 && scale != nat_shift) {
+            /* Unusual scale != natural element size: materialize base + (idx << scale) */
+            emit32(0x8B000000u | (idx_r << 16) | ((uint32_t)scale << 10) | (addr << 5) | 16u);
+            addr = 16;
+            idx_w = WIRE_NONE;
+            off = 0;
+        } else {
+            uint32_t sbit = (scale > 0 && scale == nat_shift) ? (1u << 12) : 0u;
+            uint32_t opc = 0;
+            if (!is_store) {
+                switch (mk) {
+                case MEM_I8:  opc = 0x38A06800u; break;
+                case MEM_U8:  opc = 0x38606800u; break;
+                case MEM_I16: opc = 0x78A06800u; break;
+                case MEM_U16: opc = 0x78606800u; break;
+                case MEM_I32: opc = 0xB8A06800u; break;
+                case MEM_U32: opc = 0xB8606800u; break;
+                case MEM_I64: opc = 0xF8606800u; break;
+                case MEM_F32: opc = 0xBC606800u; break;
+                case MEM_F64: opc = 0xFC606800u; break;
+                }
+            } else {
+                switch (mk) {
+                case MEM_I8: case MEM_U8:   opc = 0x38206800u; break;
+                case MEM_I16: case MEM_U16: opc = 0x78206800u; break;
+                case MEM_I32: case MEM_U32: opc = 0xB8206800u; break;
+                case MEM_I64:               opc = 0xF8206800u; break;
+                case MEM_F32:               opc = 0xBC206800u; break;
+                case MEM_F64:               opc = 0xFC206800u; break;
+                }
+            }
+            emit32(opc | sbit | (idx_r << 16) | (addr << 5) | val_reg);
+            return;
+        }
+    }
+
+    /* Base + constant offset */
+    uint32_t mask = (1u << nat_shift) - 1u;
+    uint32_t uimm12 = 0;
+    if (off >= 0 && ((uint32_t)off & mask) == 0 && ((uint32_t)off >> nat_shift) <= 4095u) {
+        uimm12 = (uint32_t)off >> nat_shift;
+    } else if (off != 0) {
+        if (off > 0) a_add_imm(16, addr, (uint32_t)off);
+        else         a_sub_imm(16, addr, (uint32_t)(-off));
+        addr = 16;
+        uimm12 = 0;
+    }
+
+    uint32_t opc = 0;
+    if (!is_store) {
+        switch (mk) {
+        case MEM_I8:  opc = 0x39800000u; break;
+        case MEM_U8:  opc = 0x39400000u; break;
+        case MEM_I16: opc = 0x79800000u; break;
+        case MEM_U16: opc = 0x79400000u; break;
+        case MEM_I32: opc = 0xB9800000u; break;
+        case MEM_U32: opc = 0xB9400000u; break;
+        case MEM_I64: opc = 0xF9400000u; break;
+        case MEM_F32: opc = 0xBD400000u; break;
+        case MEM_F64: opc = 0xFD400000u; break;
+        }
+    } else {
+        switch (mk) {
+        case MEM_I8: case MEM_U8:   opc = 0x39000000u; break;
+        case MEM_I16: case MEM_U16: opc = 0x79000000u; break;
+        case MEM_I32: case MEM_U32: opc = 0xB9000000u; break;
+        case MEM_I64:               opc = 0xF9000000u; break;
+        case MEM_F32:               opc = 0xBD000000u; break;
+        case MEM_F64:               opc = 0xFD000000u; break;
+        }
+    }
+    emit32(opc | (uimm12 << 10) | (addr << 5) | val_reg);
+}
+
+static void emit_one_core_arm64(IPCore *core) {
+    core->jit_offset = s_off;
+
+    int int_pins = (core->num_int_flops < 10) ? core->num_int_flops : 10;
+    int fp_pins  = (core->num_fp_flops  < 8)  ? core->num_fp_flops  : 8;
+    s_gpr_pairs  = (int_pins + 1) / 2;
+    s_fp_pairs   = (fp_pins  + 1) / 2;
+
+    uint32_t extra_ints = (core->num_int_flops > 10) ? (uint32_t)(core->num_int_flops - 10) : 0;
+    uint32_t extra_fps  = (core->num_fp_flops  > 8)  ? (uint32_t)(core->num_fp_flops  - 8)  : 0;
+
+    s_fp_save_base   = (uint32_t)s_gpr_pairs * 16u;
+    s_extra_int_base = s_fp_save_base + (uint32_t)s_fp_pairs * 16u;
+    s_extra_fp_base  = s_extra_int_base + extra_ints * 8u;
+    s_spill_base     = s_extra_fp_base  + extra_fps * 8u;
+    s_local_mem_base = (s_spill_base + (uint32_t)core->num_spills * 8u + 15u) & ~15u;
+    s_frame_size     = (s_local_mem_base + core->local_mem_bytes + 15u) & ~15u;
+
+    /* ---- Prologue: Save FP/LR, allocate frame, save used x19..x28 & d8..d15 ---- */
+    emit32(0xA9BF7BFDu); /* stp x29, x30, [sp, #-16]! */
+    emit32(0x910003FDu); /* mov x29, sp */
+    if (s_frame_size > 0) a_sub_imm(31, 31, s_frame_size);
+
+    for (int p = 0; p < s_gpr_pairs; p++) {
+        uint32_t r1 = ARM_INT_PIN[p * 2];
+        uint32_t r2 = ARM_INT_PIN[p * 2 + 1];
+        uint32_t imm7 = (uint32_t)(p * 2);
+        emit32(0xA90003E0u | (imm7 << 15) | (r2 << 10) | r1); /* stp r1, r2, [sp, #p*16] */
+    }
+    for (int p = 0; p < s_fp_pairs; p++) {
+        uint32_t d1 = ARM_FP_PIN[p * 2];
+        uint32_t d2 = ARM_FP_PIN[p * 2 + 1];
+        uint32_t imm7 = (s_fp_save_base + (uint32_t)p * 16u) >> 3;
+        emit32(0x6D0003E0u | ((imm7 & 0x7Fu) << 15) | (d2 << 10) | d1); /* stp d1, d2, [sp, #off] */
+    }
+
+    /* Tail-call re-entry lands right here (before parameter-to-Flip-Flop moves!) */
+    core->body_offset = s_off;
+
+    /* Move incoming AAPCS64 parameters (x0..x7 / d0..d7) into Flip-Flops */
+    uint32_t int_arg = 0, fp_arg = 0;
+    for (uint8_t p = 0; p < core->num_params; p++) {
+        uint8_t bslot = core->flop_bank_slot[p];
+        if (core->flop_is_fp[p]) {
+            if (bslot < 8) {
+                a_fmov_reg(ARM_FP_PIN[bslot], fp_arg, core->flop_is_f32[p] != 0);
+            } else {
+                a_str_sp_d(fp_arg, s_extra_fp_base + (uint32_t)(bslot - 8) * 8u);
+            }
+            fp_arg++;
+        } else {
+            if (bslot < 10) {
+                a_mov_reg(ARM_INT_PIN[bslot], int_arg);
+            } else {
+                a_str_sp_x(int_arg, s_extra_int_base + (uint32_t)(bslot - 10) * 8u);
+            }
+            int_arg++;
+        }
+    }
+
+    /* Reserve an epilogue label for OP_RET */
+    s_epi_lbl = g_cf.label_count++;
+    bool is_bm = (g_cf.cli_flags & CLI_BARE_METAL) != 0;
+
+    /* Pending call arguments bundle (Darwin ARM64 variadic args go on stack) */
+    uint32_t vararg_stack = 0;
+
+    for (uint32_t i = core->start_node; i < core->end_node; i++) {
+        Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        uint8_t op = n->op;
+        bool is_fp  = (n->flags & FLAG_FLOAT) != 0;
+        bool is_f32 = (n->flags & FLAG_F32) != 0;
+
+        switch (op) {
+        case OP_NOP:
+            break;
+
+        case OP_CONST: {
+            uint64_t val = (uint64_t)g_cf.consts[n->imm];
+            if (is_fp) {
+                uint32_t dd = dst_fp_reg(n, 0);
+                a_mov_imm64(8, val);
+                if (is_f32) emit32(0x1E270000u | (8u << 5) | dd); /* fmov sd, w8 */
+                else        emit32(0x9E670000u | (8u << 5) | dd); /* fmov dd, x8 */
+                store_fp_dst(n, dd);
+            } else {
+                uint32_t rd = dst_int_reg(n, 8);
+                a_mov_imm64(rd, val);
+                store_int_dst(n, rd);
+            }
+            break;
+        }
+
+        case OP_COPY: {
+            if (is_fp) {
+                uint32_t sn = load_fp_op(n->in0, 0);
+                uint32_t dd = dst_fp_reg(n, 0);
+                a_fmov_reg(dd, sn, is_f32);
+                store_fp_dst(n, dd);
+            } else {
+                uint32_t rn = load_int_op(n->in0, 8);
+                uint32_t rd = dst_int_reg(n, 8);
+                a_mov_reg(rd, rn);
+                store_int_dst(n, rd);
+            }
+            break;
+        }
+
+        /* --- Integer ALU --- */
+        case OP_ADD: case OP_SUB: case OP_MUL: case OP_AND: case OP_OR: case OP_XOR:
+        case OP_SHL: case OP_ASR: case OP_LSR: case OP_SDIV: case OP_UDIV: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rm = load_int_op(n->in1, 16);
+            uint32_t rd = dst_int_reg(n, 8);
+            uint32_t opc = 0;
+            switch (op) {
+            case OP_ADD:  opc = 0x8B000000u; break;
+            case OP_SUB:  opc = 0xCB000000u; break;
+            case OP_MUL:  opc = 0x9B007C00u; break;
+            case OP_AND:  opc = 0x8A000000u; break;
+            case OP_OR:   opc = 0xAA000000u; break;
+            case OP_XOR:  opc = 0xCA000000u; break;
+            case OP_SHL:  opc = 0x9AC02000u; break;
+            case OP_ASR:  opc = 0x9AC02800u; break;
+            case OP_LSR:  opc = 0x9AC02400u; break;
+            case OP_SDIV: opc = 0x9AC00C00u; break;
+            case OP_UDIV: opc = 0x9AC00800u; break;
+            }
+            emit32(opc | (rm << 16) | (rn << 5) | rd);
+            store_int_dst(n, rd);
+            break;
+        }
+
+        case OP_SMOD: case OP_UMOD: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rm = load_int_op(n->in1, 16);
+            uint32_t rd = dst_int_reg(n, 8);
+            uint32_t div_opc = (op == OP_SMOD) ? 0x9AC00C00u : 0x9AC00800u;
+            emit32(div_opc | (rm << 16) | (rn << 5) | 17u);                /* q = rn / rm */
+            emit32(0x9B008000u | (rm << 16) | (rn << 10) | (17u << 5) | rd); /* rd = rn - q*rm */
+            store_int_dst(n, rd);
+            break;
+        }
+
+        case OP_NEG: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rd = dst_int_reg(n, 8);
+            emit32(0xCB0003E0u | (rn << 16) | rd); /* sub rd, xzr, rn */
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_BITNOT: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rd = dst_int_reg(n, 8);
+            emit32(0xAA2003E0u | (rn << 16) | rd); /* mvn rd, rn */
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_LNOT: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rd = dst_int_reg(n, 8);
+            emit32(0xF100001Fu | (rn << 5));       /* cmp rn, #0 */
+            emit32(0x9A9F17E0u | rd);              /* cset rd, eq */
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_ABS: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rd = dst_int_reg(n, 8);
+            emit32(0xF100001Fu | (rn << 5));                              /* cmp rn, #0 */
+            emit32(0xDA800400u | (rn << 16) | (0xAu << 12) | (rn << 5) | rd); /* csneg rd, rn, rn, ge */
+            store_int_dst(n, rd);
+            break;
+        }
+
+        case OP_SXTB: case OP_SXTH: case OP_SXTW: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rd = dst_int_reg(n, 8);
+            uint32_t imms = (op == OP_SXTB) ? 7u : (op == OP_SXTH ? 15u : 31u);
+            emit32(0x93400000u | (imms << 10) | (rn << 5) | rd);
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_UXTB: case OP_UXTH: case OP_UXTW: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rd = dst_int_reg(n, 8);
+            if (op == OP_UXTB)      emit32(0x53001C00u | (rn << 5) | rd);
+            else if (op == OP_UXTH) emit32(0x53003C00u | (rn << 5) | rd);
+            else                    emit32(0x2A0003E0u | (rn << 16) | rd); /* mov wd, wn */
+            store_int_dst(n, rd);
+            break;
+        }
+
+        case OP_CMP: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rm = load_int_op(n->in1, 16);
+            uint32_t rd = dst_int_reg(n, 8);
+            uint32_t cc = arm64_int_cc(n->aux);
+            emit32(0xEB00001Fu | (rm << 16) | (rn << 5));
+            emit32(0x9A9F07E0u | ((cc ^ 1u) << 12) | rd);
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_CMP_IMM: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rd = dst_int_reg(n, 8);
+            uint32_t cc = arm64_int_cc(n->aux);
+            emit32(0xF100001Fu | (((uint32_t)n->imm & 0xFFFu) << 10) | (rn << 5));
+            emit32(0x9A9F07E0u | ((cc ^ 1u) << 12) | rd);
+            store_int_dst(n, rd);
+            break;
+        }
+
+        /* --- Immediate ALU & DSP Slices --- */
+        case OP_ADD_IMM: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rd = dst_int_reg(n, 8);
+            a_add_imm(rd, rn, (uint32_t)n->imm);
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_SUB_IMM: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rd = dst_int_reg(n, 8);
+            a_sub_imm(rd, rn, (uint32_t)n->imm);
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_SHL_IMM: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rd = dst_int_reg(n, 8);
+            uint32_t k  = n->aux & 63u;
+            uint32_t immr = (64u - k) & 63u;
+            uint32_t imms = 63u - k;
+            emit32(0xD3400000u | (immr << 16) | (imms << 10) | (rn << 5) | rd);
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_ASR_IMM: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rd = dst_int_reg(n, 8);
+            emit32(0x9340FC00u | (((uint32_t)n->aux & 63u) << 16) | (rn << 5) | rd);
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_LSR_IMM: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rd = dst_int_reg(n, 8);
+            emit32(0xD340FC00u | (((uint32_t)n->aux & 63u) << 16) | (rn << 5) | rd);
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_AND_IMM: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rd = dst_int_reg(n, 8);
+            uint64_t mask = (uint64_t)g_cf.consts[n->imm];
+            /* Single-instruction logical immediate for 2^k - 1 masks */
+            if (mask > 0 && ((mask + 1) & mask) == 0 && mask != ~0ULL) {
+                uint32_t bits = 0;
+                uint64_t m = mask;
+                while (m & 1u) { bits++; m >>= 1; }
+                emit32(0x92400000u | ((bits - 1u) << 10) | (rn << 5) | rd);
+            } else {
+                a_mov_imm64(16, mask);
+                emit32(0x8A000000u | (16u << 16) | (rn << 5) | rd);
+            }
+            store_int_dst(n, rd);
+            break;
+        }
+
+        case OP_DSP_MADD: case OP_DSP_MSUB: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rm = load_int_op(n->in1, 16);
+            uint32_t ra = load_int_op(n->in2, 17);
+            uint32_t rd = dst_int_reg(n, 8);
+            uint32_t opc = (op == OP_DSP_MADD) ? 0x9B000000u : 0x9B008000u;
+            emit32(opc | (rm << 16) | (ra << 10) | (rn << 5) | rd);
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_DSP_ADD_SHL: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rm = load_int_op(n->in1, 16);
+            uint32_t rd = dst_int_reg(n, 8);
+            emit32(0x8B000000u | (rm << 16) | (((uint32_t)n->aux & 63u) << 10) | (rn << 5) | rd);
+            store_int_dst(n, rd);
+            break;
+        }
+
+        /* --- Branchless 2:1 FPGA MUX --- */
+        case OP_MUX: {
+            uint32_t rc = load_int_op(n->in2, 17);
+            emit32(0xF100001Fu | (rc << 5)); /* cmp rc, #0 */
+            if (is_fp) {
+                uint32_t dt = load_fp_op(n->in0, 0);
+                uint32_t df = load_fp_op(n->in1, 1);
+                uint32_t dd = dst_fp_reg(n, 0);
+                uint32_t ft = is_f32 ? 0u : 1u;
+                emit32(0x1E200C00u | (ft << 22) | (df << 16) | (1u << 12) | (dt << 5) | dd); /* fcsel ne */
+                store_fp_dst(n, dd);
+            } else {
+                uint32_t rt = load_int_op(n->in0, 8);
+                uint32_t rf = load_int_op(n->in1, 16);
+                uint32_t rd = dst_int_reg(n, 8);
+                emit32(0x9A800000u | (rf << 16) | (1u << 12) | (rt << 5) | rd); /* csel ne */
+                store_int_dst(n, rd);
+            }
+            break;
+        }
+        case OP_MUX_CMP_IMM: {
+            uint32_t rt = load_int_op(n->in0, 8);
+            uint32_t rf = load_int_op(n->in1, 16);
+            uint32_t rc = load_int_op(n->in2, 17);
+            uint32_t rd = dst_int_reg(n, 8);
+            uint32_t cc = arm64_int_cc(n->aux);
+            emit32(0xF100001Fu | (((uint32_t)n->imm & 0xFFFu) << 10) | (rc << 5));
+            emit32(0x9A800000u | (rf << 16) | (cc << 12) | (rt << 5) | rd);
+            store_int_dst(n, rd);
+            break;
+        }
+
+        /* --- Native IEEE-754 Floating-Point Hardware Ops (d8..d31 / s8..s31!) --- */
+        case OP_FADD: case OP_FSUB: case OP_FMUL: case OP_FDIV: {
+            uint32_t dn = load_fp_op(n->in0, 0);
+            uint32_t dm = load_fp_op(n->in1, 1);
+            uint32_t dd = dst_fp_reg(n, 0);
+            uint32_t ft = is_f32 ? 0u : 1u;
+            uint32_t opc = (op == OP_FADD) ? 0x1E202800u :
+                           (op == OP_FSUB) ? 0x1E203800u :
+                           (op == OP_FMUL) ? 0x1E200800u : 0x1E201800u;
+            emit32(opc | (ft << 22) | (dm << 16) | (dn << 5) | dd);
+            store_fp_dst(n, dd);
+            break;
+        }
+        case OP_DSP_FMADD: case OP_DSP_FMSUB: {
+            uint32_t dn = load_fp_op(n->in0, 0);
+            uint32_t dm = load_fp_op(n->in1, 1);
+            uint32_t da = load_fp_op(n->in2, 2);
+            uint32_t dd = dst_fp_reg(n, 0);
+            uint32_t ft = is_f32 ? 0u : 1u;
+            uint32_t opc = (op == OP_DSP_FMADD) ? 0x1F000000u : 0x1F008000u;
+            emit32(opc | (ft << 22) | (dm << 16) | (da << 10) | (dn << 5) | dd);
+            store_fp_dst(n, dd);
+            break;
+        }
+        case OP_FNEG: case OP_FABS: case OP_FSQRT: case OP_FFLOOR: {
+            uint32_t dn = load_fp_op(n->in0, 0);
+            uint32_t dd = dst_fp_reg(n, 0);
+            uint32_t ft = is_f32 ? 0u : 1u;
+            uint32_t opc = (op == OP_FNEG)  ? 0x1E214000u :
+                           (op == OP_FABS)  ? 0x1E20C000u :
+                           (op == OP_FSQRT) ? 0x1E21C000u : 0x1E254000u; /* frintm */
+            emit32(opc | (ft << 22) | (dn << 5) | dd);
+            store_fp_dst(n, dd);
+            break;
+        }
+        case OP_FCMP: {
+            uint32_t dn = load_fp_op(n->in0, 0);
+            uint32_t dm = load_fp_op(n->in1, 1);
+            uint32_t rd = dst_int_reg(n, 8);
+            uint32_t ft = is_f32 ? 0u : 1u;
+            uint32_t cc = arm64_fp_cc(n->aux);
+            emit32(0x1E202000u | (ft << 22) | (dm << 16) | (dn << 5));
+            emit32(0x9A9F07E0u | ((cc ^ 1u) << 12) | rd);
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_ITOF: case OP_UTOF: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t dd = dst_fp_reg(n, 0);
+            uint32_t ft = is_f32 ? 0u : 1u;
+            uint32_t opc = (op == OP_ITOF) ? 0x9E220000u : 0x9E230000u;
+            emit32(opc | (ft << 22) | (rn << 5) | dd);
+            store_fp_dst(n, dd);
+            break;
+        }
+        case OP_FTOI: case OP_FTOU: {
+            uint32_t dn = load_fp_op(n->in0, 0);
+            uint32_t rd = dst_int_reg(n, 8);
+            uint32_t ft = is_f32 ? 0u : 1u;
+            uint32_t opc = (op == OP_FTOI) ? 0x9E380000u : 0x9E390000u;
+            emit32(opc | (ft << 22) | (dn << 5) | rd);
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_F32_TO_F64: {
+            uint32_t sn = load_fp_op(n->in0, 0);
+            uint32_t dd = dst_fp_reg(n, 0);
+            emit32(0x1E22C000u | (sn << 5) | dd); /* fcvt dd, sn */
+            store_fp_dst(n, dd);
+            break;
+        }
+        case OP_F64_TO_F32: {
+            uint32_t dn = load_fp_op(n->in0, 0);
+            uint32_t sd = dst_fp_reg(n, 0);
+            emit32(0x1E624000u | (dn << 5) | sd); /* fcvt sd, dn */
+            store_fp_dst(n, sd);
+            break;
+        }
+
+        /* --- Flip-Flops --- */
+        case OP_FFLOP_RD: {
+            if (n->flags & FLAG_PINNED) break; /* 0 instructions! */
+            int slot = n->imm;
+            uint8_t bslot = core->flop_bank_slot[slot];
+            if (core->flop_is_fp[slot]) {
+                uint32_t dd = dst_fp_reg(n, 0);
+                if (bslot < 8) a_fmov_reg(dd, ARM_FP_PIN[bslot], is_f32);
+                else           a_ldr_sp_d(dd, s_extra_fp_base + (uint32_t)(bslot - 8) * 8u);
+                store_fp_dst(n, dd);
+            } else {
+                uint32_t rd = dst_int_reg(n, 8);
+                if (bslot < 10) a_mov_reg(rd, ARM_INT_PIN[bslot]);
+                else            a_ldr_sp_x(rd, s_extra_int_base + (uint32_t)(bslot - 10) * 8u);
+                store_int_dst(n, rd);
+            }
+            break;
+        }
+        case OP_FFLOP_WR: {
+            int slot = n->imm;
+            uint8_t bslot = core->flop_bank_slot[slot];
+            if (core->flop_is_fp[slot]) {
+                uint32_t dn = load_fp_op(n->in0, 0);
+                if (bslot < 8) a_fmov_reg(ARM_FP_PIN[bslot], dn, is_f32);
+                else           a_str_sp_d(dn, s_extra_fp_base + (uint32_t)(bslot - 8) * 8u);
+            } else {
+                uint32_t rn = load_int_op(n->in0, 8);
+                if (bslot < 10) a_mov_reg(ARM_INT_PIN[bslot], rn);
+                else            a_str_sp_x(rn, s_extra_int_base + (uint32_t)(bslot - 10) * 8u);
+            }
+            break;
+        }
+
+        /* --- Addresses & Typed Memory --- */
+        case OP_STACK_ADDR: {
+            uint32_t rd = dst_int_reg(n, 8);
+            a_add_imm(rd, 31, s_local_mem_base + (uint32_t)n->imm);
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_GLOB_ADDR: {
+            uint32_t rd = dst_int_reg(n, 8);
+            uint64_t addr = is_bm ? (0x41000000ULL + (uint64_t)(uint32_t)n->imm)
+                                  : ((uint64_t)(uintptr_t)g_cf.data_arena + (uint64_t)(uint32_t)n->imm);
+            a_mov_imm64(rd, addr);
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_STR_ADDR: {
+            uint32_t rd = dst_int_reg(n, 8);
+            if (is_bm) {
+                /* In bare-metal ARM64, strings sit at load_base (0x40080000) + str_off;
+                 * _bm_meta[+8] holds runtime PC-relative load_base + str_pool_off! */
+                a_mov_imm64(16, 0x41001008ULL);
+                emit32(0xF9400000u | (16u << 5) | rd); /* ldr rd, [x16] */
+                a_add_imm(rd, rd, (uint32_t)n->imm);
+            } else {
+                uint64_t addr = (uint64_t)(uintptr_t)g_cf.str_pool + (uint64_t)(uint32_t)n->imm;
+                a_mov_imm64(rd, addr);
+            }
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_MEM_LD: {
+            uint32_t base = load_int_op(n->in0, 8);
+            uint8_t mk = MEM_AUX_KIND(n->aux);
+            uint8_t sc = MEM_AUX_SCALE(n->aux);
+            if (mk == MEM_F32 || mk == MEM_F64) {
+                uint32_t dd = dst_fp_reg(n, 0);
+                emit_arm_mem_op(false, mk, dd, base, n->in1, sc, n->imm);
+                store_fp_dst(n, dd);
+            } else {
+                uint32_t rd = dst_int_reg(n, 8);
+                emit_arm_mem_op(false, mk, rd, base, n->in1, sc, n->imm);
+                store_int_dst(n, rd);
+            }
+            break;
+        }
+        case OP_MEM_ST: {
+            uint32_t base = load_int_op(n->in0, 8);
+            uint8_t mk = MEM_AUX_KIND(n->aux);
+            uint8_t sc = MEM_AUX_SCALE(n->aux);
+            if (mk == MEM_F32 || mk == MEM_F64) {
+                uint32_t ds = load_fp_op(n->in2, 0);
+                emit_arm_mem_op(true, mk, ds, base, n->in1, sc, n->imm);
+            } else {
+                uint32_t rs = load_int_op(n->in2, 16);
+                /* If base was in x8 and rs needs x16, safe because emit_arm_mem_op uses x16/x17 carefully;
+                 * copy rs to x8 if base != 8, or copy base to x8 first! */
+                if (rs == 16 && (n->in1 != WIRE_NONE || n->imm != 0)) {
+                    a_mov_reg(17, rs);
+                    rs = 17;
+                }
+                emit_arm_mem_op(true, mk, rs, base, n->in1, sc, n->imm);
+            }
+            break;
+        }
+
+        /* --- Control Flow --- */
+        case OP_LABEL:
+            s_lbl_off[n->imm] = s_off;
+            break;
+        case OP_JMP:
+            add_fixup(AFIX_LBL_B26, (uint32_t)n->imm);
+            emit32(0x14000000u); /* b #0 */
+            break;
+        case OP_BRZ: case OP_BRNZ: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            add_fixup(AFIX_LBL_COND19, (uint32_t)n->imm);
+            emit32((op == OP_BRZ ? 0xB4000000u : 0xB5000000u) | rn); /* cbz / cbnz */
+            break;
+        }
+        case OP_BR_CMP: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rm = load_int_op(n->in1, 16);
+            emit32(0xEB00001Fu | (rm << 16) | (rn << 5));
+            add_fixup(AFIX_LBL_COND19, (uint32_t)n->imm);
+            emit32(0x54000000u | arm64_int_cc(n->aux)); /* b.cond */
+            break;
+        }
+        case OP_BR_CMP_IMM: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            emit32(0xF100001Fu | (((uint32_t)n->next & 0xFFFu) << 10) | (rn << 5));
+            add_fixup(AFIX_LBL_COND19, (uint32_t)n->imm);
+            emit32(0x54000000u | arm64_int_cc(n->aux));
+            break;
+        }
+        case OP_BR_FCMP: {
+            uint32_t dn = load_fp_op(n->in0, 0);
+            uint32_t dm = load_fp_op(n->in1, 1);
+            uint32_t ft = is_f32 ? 0u : 1u;
+            emit32(0x1E202000u | (ft << 22) | (dm << 16) | (dn << 5));
+            add_fixup(AFIX_LBL_COND19, (uint32_t)n->imm);
+            emit32(0x54000000u | arm64_fp_cc(n->aux));
+            break;
+        }
+
+        /* --- Function Calls & Variadic Darwin/Linux ABI --- */
+        case OP_ARG: {
+            /* Check if this is the first arg of an upcoming variadic call on Darwin ARM64 */
+            bool is_va = (n->next != 0xFFFFu);
+#if defined(__APPLE__)
+            if (is_va) {
+                if (vararg_stack == 0) {
+                    /* Look ahead to count total varargs in this call bundle */
+                    uint32_t j = i;
+                    uint32_t max_va = 0;
+                    while (j < core->end_node && g_cf.nodes[j].op == OP_ARG) {
+                        if (g_cf.nodes[j].next != 0xFFFFu && (uint32_t)g_cf.nodes[j].next + 1u > max_va) {
+                            max_va = (uint32_t)g_cf.nodes[j].next + 1u;
+                        }
+                        j++;
+                    }
+                    vararg_stack = ((max_va * 8u) + 15u) & ~15u;
+                    a_sub_imm(31, 31, vararg_stack);
+                }
+                /* Note: sp shifted down by vararg_stack, so adjust spill loads if spilled! */
+                if (is_fp) {
+                    uint32_t dn;
+                    Node *src = &g_cf.nodes[n->in0];
+                    if (src->reg == REG_SPILLED) {
+                        a_ldr_sp_d(0, vararg_stack + s_spill_base + (uint32_t)src->next * 8u);
+                        dn = 0;
+                    } else {
+                        dn = REG_FP_NUM(src->reg);
+                    }
+                    a_str_sp_d(dn, (uint32_t)n->next * 8u);
+                } else {
+                    uint32_t rn;
+                    Node *src = &g_cf.nodes[n->in0];
+                    if (src->reg == REG_SPILLED) {
+                        a_ldr_sp_x(8, vararg_stack + s_spill_base + (uint32_t)src->next * 8u);
+                        rn = 8;
+                    } else {
+                        rn = src->reg;
+                    }
+                    a_str_sp_x(rn, (uint32_t)n->next * 8u);
+                }
+                break;
+            }
+#else
+            (void)is_va;
+#endif
+            /* Fixed argument (or Linux ARM64 vararg) -> x0..x7 / d0..d7 */
+            uint32_t ridx = n->aux & 7u;
+            if (is_fp) {
+                Node *src = &g_cf.nodes[n->in0];
+                if (src->reg == REG_SPILLED) {
+                    a_ldr_sp_d(ridx, vararg_stack + s_spill_base + (uint32_t)src->next * 8u);
+                } else {
+                    a_fmov_reg(ridx, REG_FP_NUM(src->reg), is_f32);
+                }
+            } else {
+                Node *src = &g_cf.nodes[n->in0];
+                if (src->reg == REG_SPILLED) {
+                    a_ldr_sp_x(ridx, vararg_stack + s_spill_base + (uint32_t)src->next * 8u);
+                } else {
+                    a_mov_reg(ridx, src->reg);
+                }
+            }
+            break;
+        }
+
+        case OP_CORE_CALL: {
+            add_fixup(AFIX_CORE_BL26, (uint32_t)n->imm);
+            emit32(0x94000000u); /* bl #0 */
+            if (vararg_stack > 0) { a_add_imm(31, 31, vararg_stack); vararg_stack = 0; }
+            if (is_fp) {
+                uint32_t dd = dst_fp_reg(n, 0);
+                a_fmov_reg(dd, 0, is_f32);
+                store_fp_dst(n, dd);
+            } else if (n->reg != REG_NONE) {
+                uint32_t rd = dst_int_reg(n, 8);
+                a_mov_reg(rd, 0);
+                store_int_dst(n, rd);
+            }
+            break;
+        }
+        case OP_CORE_TAIL: {
+            add_fixup(AFIX_CORE_TAIL26, (uint32_t)n->imm);
+            emit32(0x14000000u); /* b body_offset */
+            break;
+        }
+        case OP_EXTERN_CALL: {
+            ExternFn *ef = &g_cf.externs[n->imm];
+            if (is_bm) cf_die(0, "extern call '%s' not available in --bare-metal mode", ef->name);
+            if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
+            if (!ef->resolved_addr && g_cf.target_arch == HOST_ARCH) {
+                cf_die(0, "unresolved external symbol '%s'", ef->name);
+            }
+            a_mov_imm64(16, (uint64_t)(uintptr_t)ef->resolved_addr);
+            emit32(0xD63F0200u); /* blr x16 */
+            if (vararg_stack > 0) { a_add_imm(31, 31, vararg_stack); vararg_stack = 0; }
+            if (is_fp) {
+                uint32_t dd = dst_fp_reg(n, 0);
+                a_fmov_reg(dd, 0, is_f32);
+                store_fp_dst(n, dd);
+            } else if (n->reg != REG_NONE) {
+                uint32_t rd = dst_int_reg(n, 8);
+                a_mov_reg(rd, 0);
+                store_int_dst(n, rd);
+            }
+            break;
+        }
+
+        case OP_RET: {
+            if (n->in0 != WIRE_NONE) {
+                if (is_fp) {
+                    uint32_t dn = load_fp_op(n->in0, 0);
+                    a_fmov_reg(0, dn, is_f32);
+                } else {
+                    uint32_t rn = load_int_op(n->in0, 0);
+                    a_mov_reg(0, rn);
+                }
+            }
+            if (i + 1 < core->end_node) {
+                add_fixup(AFIX_LBL_B26, s_epi_lbl);
+                emit32(0x14000000u);
+            }
+            break;
+        }
+
+        /* --- Bare-Metal Hardware Intrinsics --- */
+        case OP_PEEK8: case OP_PEEK32: case OP_PEEK64: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rd = dst_int_reg(n, 8);
+            uint32_t opc = (op == OP_PEEK8) ? 0x39400000u : (op == OP_PEEK32 ? 0xB9400000u : 0xF9400000u);
+            emit32(opc | (rn << 5) | rd);
+            emit32(0xD5033FBFu); /* dmb sy */
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_POKE8: case OP_POKE32: case OP_POKE64: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rm = load_int_op(n->in1, 16);
+            uint32_t opc = (op == OP_POKE8) ? 0x39000000u : (op == OP_POKE32 ? 0xB9000000u : 0xF9000000u);
+            emit32(0xD5033FBFu); /* dmb sy */
+            emit32(opc | (rn << 5) | rm);
+            emit32(0xD5033FBFu); /* dmb sy */
+            break;
+        }
+        case OP_TIMER_TICKS: {
+            uint32_t rd = dst_int_reg(n, 8);
+            emit32(0xD53BE020u | rd); /* mrs rd, CNTPCT_EL0 */
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_TIMER_FREQ: {
+            uint32_t rd = dst_int_reg(n, 8);
+            emit32(0xD53BE000u | rd); /* mrs rd, CNTFRQ_EL0 */
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_WFI:
+            emit32(0xD503207Fu); /* wfi */
+            break;
+        case OP_POWEROFF:
+            a_mov_imm64(0, 0x84000008ULL); /* PSCI SYSTEM_OFF */
+            emit32(0xD4000002u);           /* hvc #0 */
+            break;
+        default:
+            break;
+        }
+    }
+
+    /* ---- Epilogue: Restore d8..d15, x19..x28, frame, FP/LR, ret ---- */
+    s_lbl_off[s_epi_lbl] = s_off;
+
+    for (int p = 0; p < s_fp_pairs; p++) {
+        uint32_t d1 = ARM_FP_PIN[p * 2];
+        uint32_t d2 = ARM_FP_PIN[p * 2 + 1];
+        uint32_t imm7 = (s_fp_save_base + (uint32_t)p * 16u) >> 3;
+        emit32(0x6D4003E0u | ((imm7 & 0x7Fu) << 15) | (d2 << 10) | d1);
+    }
+    for (int p = 0; p < s_gpr_pairs; p++) {
+        uint32_t r1 = ARM_INT_PIN[p * 2];
+        uint32_t r2 = ARM_INT_PIN[p * 2 + 1];
+        uint32_t imm7 = (uint32_t)(p * 2);
+        emit32(0xA94003E0u | (imm7 << 15) | (r2 << 10) | r1);
+    }
+    if (s_frame_size > 0) a_add_imm(31, 31, s_frame_size);
+    emit32(0xA8C17BFDu); /* ldp x29, x30, [sp], #16 */
+    emit32(0xD65F03C0u); /* ret */
+}
+
+void cf_bitstream_emit_arm64(void) {
+    s_off     = 0;
+    s_fix_cnt = 0;
+
+    bool is_bm = (g_cf.cli_flags & CLI_BARE_METAL) != 0;
+    uint32_t bm_main_bl = 0, bm_str_patch = 0;
+
+    if (is_bm) {
+        s_off = cf_bm_arm64_emit_stub(g_cf.jit_buf, &bm_main_bl, &bm_str_patch);
+        if (g_cf.main_core_id < 0) cf_die(0, "--bare-metal requires main() or kmain()");
+        s_fixups[s_fix_cnt].patch_off = bm_main_bl;
+        s_fixups[s_fix_cnt].kind      = AFIX_CORE_BL26;
+        s_fixups[s_fix_cnt].target_id = (uint32_t)g_cf.main_core_id;
+        s_fix_cnt++;
+    }
+
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        if (!g_cf.cores[c].is_defined) continue;
+        emit_one_core_arm64(&g_cf.cores[c]);
+    }
+
+    /* Patch all forward branches & calls */
+    for (uint32_t i = 0; i < s_fix_cnt; i++) {
+        uint32_t poff = s_fixups[i].patch_off;
+        uint32_t target = 0;
+        switch (s_fixups[i].kind) {
+        case AFIX_LBL_B26:
+        case AFIX_LBL_COND19:  target = s_lbl_off[s_fixups[i].target_id]; break;
+        case AFIX_CORE_BL26:   target = g_cf.cores[s_fixups[i].target_id].jit_offset; break;
+        case AFIX_CORE_TAIL26: target = g_cf.cores[s_fixups[i].target_id].body_offset; break;
+        }
+        int32_t delta = ((int32_t)target - (int32_t)poff) >> 2;
+        uint32_t insn = 0;
+        memcpy(&insn, g_cf.jit_buf + poff, 4);
+        if (s_fixups[i].kind == AFIX_LBL_COND19) {
+            insn |= ((uint32_t)delta & 0x7FFFFu) << 5;
+        } else {
+            insn |= ((uint32_t)delta & 0x03FFFFFFu);
+        }
+        memcpy(g_cf.jit_buf + poff, &insn, 4);
+    }
+
+    /* In bare-metal mode, append g_cf.str_pool and patch str_off */
+    if (is_bm) {
+        uint32_t str_off = s_off;
+        memcpy(g_cf.jit_buf + bm_str_patch, &str_off, 4);
+        if (g_cf.str_used > 0) {
+            memcpy(g_cf.jit_buf + s_off, g_cf.str_pool, g_cf.str_used);
+            s_off = (s_off + g_cf.str_used + 7u) & ~7u;
+        }
+    }
+
+    g_cf.jit_len = s_off;
+}

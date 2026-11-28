@@ -1,0 +1,91 @@
+# CFabric — Dual-ISA (ARM64 & x86-64) FPGA-HLS C99 Compiler & Micro-JIT
+# Zero external dependencies. Supports macOS (ARM64 & x86-64/Rosetta) & Linux (ARM64 & x86-64).
+
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+
+CC      := cc
+CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Iinclude
+
+CORE_SRCS := src/runtime.c \
+             src/c_lexer.c \
+             src/c_synth.c \
+             src/opt.c \
+             src/pnr.c \
+             src/bitstream_arm64.c \
+             src/bitstream_x64.c \
+             src/bm_arm64.c \
+             src/bm_x64.c \
+             src/verilog.c
+
+CLI_SRCS := src/main.c $(CORE_SRCS)
+LIB_SRCS := src/api.c  $(CORE_SRCS)
+
+CLI_OBJS := $(patsubst src/%.c,build/%.o,$(CLI_SRCS))
+LIB_OBJS := $(patsubst src/%.c,build/%.o,$(LIB_SRCS))
+
+TARGET   := cfabric
+
+ifeq ($(UNAME_S),Darwin)
+    LIB_TARGET     := libcfabric.dylib
+    LDFLAGS        :=
+    LIB_LDFLAGS    := -dynamiclib -install_name @rpath/libcfabric.dylib
+    # On Apple Silicon, also support building an x86-64 slice testable under Rosetta 2
+    X64_CFLAGS     := $(CFLAGS) -arch x86_64
+    X64_CLI_OBJS   := $(patsubst src/%.c,build_x64/%.o,$(CLI_SRCS))
+    X64_LIB_OBJS   := $(patsubst src/%.c,build_x64/%.o,$(LIB_SRCS))
+    X64_TARGET     := cfabric-x64
+    X64_LIB_TARGET := libcfabric-x64.dylib
+else
+    LIB_TARGET     := libcfabric.so
+    CFLAGS         += -fPIC -D_GNU_SOURCE
+    LDFLAGS        := -ldl -lm
+    LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -ldl -lm
+endif
+
+.PHONY: all lib x64 clean test bench
+
+all: $(TARGET) $(LIB_TARGET)
+
+lib: $(LIB_TARGET)
+
+build:
+	mkdir -p build
+
+build/%.o: src/%.c src/cfabric_ir.h include/cfabric.h | build
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(TARGET): $(CLI_OBJS)
+	$(CC) $(CFLAGS) -o $@ $(CLI_OBJS) $(LDFLAGS)
+
+$(LIB_TARGET): $(LIB_OBJS)
+	$(CC) $(CFLAGS) $(LIB_LDFLAGS) -o $@ $(LIB_OBJS)
+
+ifeq ($(UNAME_S),Darwin)
+build_x64:
+	mkdir -p build_x64
+
+build_x64/%.o: src/%.c src/cfabric_ir.h include/cfabric.h | build_x64
+	$(CC) $(X64_CFLAGS) -c -o $@ $<
+
+$(X64_TARGET): $(X64_CLI_OBJS)
+	$(CC) $(X64_CFLAGS) -o $@ $(X64_CLI_OBJS)
+
+$(X64_LIB_TARGET): $(X64_LIB_OBJS)
+	$(CC) $(X64_CFLAGS) -dynamiclib -install_name @rpath/$(X64_LIB_TARGET) -o $@ $(X64_LIB_OBJS)
+
+x64: $(X64_TARGET) $(X64_LIB_TARGET)
+else
+x64: all
+endif
+
+test: all
+	python3 tests/run_tests.py
+	python3 tests/test_libcfabric.py
+	python3 tests/test_verilog_and_bm.py
+
+bench: all
+	python3 bench/benchmark_vs_clang.py
+
+clean:
+	rm -rf build build_x64 $(TARGET) $(LIB_TARGET) cfabric-x64 libcfabric-x64.dylib

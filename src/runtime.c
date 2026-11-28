@@ -1,0 +1,167 @@
+/* ============================================================================
+ * CFabric — Dual-OS / Dual-ISA Runtime Fabric, W^X JIT Slab, Timer & dlsym FFI
+ * ============================================================================ */
+#include "cfabric_ir.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <dlfcn.h>
+
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+#include <pthread.h>
+#include <libkern/OSCacheControl.h>
+#ifndef MAP_JIT
+#define MAP_JIT 0x0800
+#endif
+static mach_timebase_info_data_t g_timebase;
+#else
+#include <time.h>
+#endif
+
+/* Master static compiler state in .bss (zero malloc in pipeline) */
+CFState g_cf;
+
+int cf_fabric_init(void) {
+    if (g_cf.jit_slab_base != NULL) {
+        return 0;
+    }
+
+    /* 1. Allocate 4 MB executable JIT fabric slab */
+#if defined(__APPLE__) && defined(__aarch64__)
+    void *jit = mmap(NULL, JIT_BUF_SIZE,
+                     PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+#else
+    void *jit = mmap(NULL, JIT_BUF_SIZE,
+                     PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANON, -1, 0);
+#endif
+    if (jit == MAP_FAILED) {
+        return -1;
+    }
+    g_cf.jit_slab_base = (uint8_t *)jit;
+    g_cf.jit_slab_cur  = (uint8_t *)jit;
+    g_cf.jit_buf       = (uint8_t *)jit;
+
+    /* 2. Allocate 16 MB lazy-paged global/static data arena */
+    void *data = mmap(NULL, DATA_ARENA_SIZE,
+                      PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (data == MAP_FAILED) {
+        return -1;
+    }
+    g_cf.data_arena = (uint8_t *)data;
+
+#if defined(__APPLE__)
+    mach_timebase_info(&g_timebase);
+#endif
+    return 0;
+}
+
+void cf_fabric_write_enable(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    pthread_jit_write_protect_np(0);
+#else
+    mprotect(g_cf.jit_slab_base, JIT_BUF_SIZE, PROT_READ | PROT_WRITE);
+#endif
+}
+
+void cf_fabric_exec_enable(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    pthread_jit_write_protect_np(1);
+#else
+    mprotect(g_cf.jit_slab_base, JIT_BUF_SIZE, PROT_READ | PROT_EXEC);
+#endif
+}
+
+void cf_fabric_flush_icache(void *ptr, size_t len) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    sys_icache_invalidate(ptr, len);
+#elif defined(__aarch64__)
+    __builtin___clear_cache((char *)ptr, (char *)ptr + len);
+#else
+    (void)ptr;
+    (void)len;
+#endif
+}
+
+int64_t cf_now_ns(void) {
+#if defined(__APPLE__)
+    uint64_t t = mach_absolute_time();
+    return (int64_t)((t * g_timebase.numer) / g_timebase.denom);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+#endif
+}
+
+void cf_die(int line, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    if (line > 0) {
+        int n = snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: line %d: ", line);
+        if (n < 0) n = 0;
+        if ((size_t)n < sizeof(g_cf.last_err)) {
+            vsnprintf(g_cf.last_err + n, sizeof(g_cf.last_err) - (size_t)n, fmt, ap);
+        }
+    } else {
+        int n = snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: ");
+        if (n < 0) n = 0;
+        if ((size_t)n < sizeof(g_cf.last_err)) {
+            vsnprintf(g_cf.last_err + n, sizeof(g_cf.last_err) - (size_t)n, fmt, ap);
+        }
+    }
+    va_end(ap);
+
+    if (g_cf.lib_mode) {
+        longjmp(g_cf.err_jmpbuf, 1);
+    }
+    fprintf(stderr, "%s\n", g_cf.last_err);
+    exit(1);
+}
+
+void *cf_resolve_extern(const char *name) {
+    /* 1. Check host-registered symbols from cf_add_symbol() */
+    for (uint32_t i = 0; i < g_cf.user_sym_count; i++) {
+        if (strcmp(g_cf.user_syms[i].name, name) == 0) {
+            return g_cf.user_syms[i].addr;
+        }
+    }
+    /* 2. Dynamic lookup in host libc/libSystem/libm via dlsym */
+    void *sym = dlsym(RTLD_DEFAULT, name);
+    if (sym != NULL) {
+        return sym;
+    }
+    return NULL;
+}
+
+int cf_compile_pipeline(const char *src) {
+    int64_t t0 = cf_now_ns();
+
+    cf_lex_and_preprocess(src);
+    cf_synth_program();
+    cf_opt_netlist();
+    cf_pnr_allocate(g_cf.target_arch);
+
+    if (!(g_cf.cli_flags & CLI_VERILOG)) {
+        cf_fabric_write_enable();
+        if (g_cf.target_arch == ARCH_ARM64) {
+            cf_bitstream_emit_arm64();
+        } else {
+            cf_bitstream_emit_x64();
+        }
+        cf_fabric_exec_enable();
+        if (!(g_cf.cli_flags & CLI_BARE_METAL) && g_cf.target_arch == HOST_ARCH) {
+            cf_fabric_flush_icache(g_cf.jit_buf, g_cf.jit_len);
+        }
+    }
+
+    int64_t t1 = cf_now_ns();
+    g_cf.compile_ns = t1 - t0;
+    return 0;
+}

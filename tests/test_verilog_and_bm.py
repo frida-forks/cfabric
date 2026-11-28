@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Tests for C-to-Verilog-2001 HLS (Verilator lint) & Bare-Metal ARM64 + x86-64 QEMU boot."""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CF = os.path.join(ROOT, "cfabric")
+
+
+def run(cmd, timeout=20):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def test_verilog():
+    print("\n=== Verilog-2001 HLS Tests ===")
+    c_src = """
+    #include <stdint.h>
+    int64_t poly_mac(int64_t a, int64_t b, int64_t c, int64_t d) {
+        int64_t t1 = a * b + c;
+        int64_t t2 = d - a * c;
+        int64_t t3 = t1 + (b << 3);
+        return t3 + t2 * 5;
+    }
+    int64_t gcd_rtl(int64_t a, int64_t b) {
+        if (b == 0) return a;
+        return gcd_rtl(b, a % b);
+    }
+    """
+    with tempfile.TemporaryDirectory() as td:
+        c_path = os.path.join(td, "accel.c")
+        v_path = os.path.join(td, "accel.v")
+        with open(c_path, "w") as f:
+            f.write(c_src)
+
+        r = run([CF, "--verilog", "-o", v_path, c_path])
+        assert r.returncode == 0, f"verilog emit failed: {r.stderr}"
+        vtxt = open(v_path).read()
+        assert "module poly_mac" in vtxt and "module gcd_rtl" in vtxt
+        print(f"  [PASS] emitted Verilog-2001 ({len(vtxt)} bytes)")
+
+        verilator = shutil.which("verilator")
+        if verilator:
+            for top in ("poly_mac", "gcd_rtl"):
+                vl = run([verilator, "--lint-only", "-Wno-WIDTH", "--top-module", top, v_path])
+                assert vl.returncode == 0, f"verilator lint failed for {top}:\n{vl.stderr}"
+                print(f"  [PASS] verilator --lint-only --top-module {top}")
+        else:
+            print("  [SKIP] verilator not installed")
+
+
+def test_bare_metal_arm64():
+    print("\n=== Bare-Metal ARM64 EL1 Kernel Test ===")
+    src = os.path.join(ROOT, "examples", "cos_kernel_arm64.c")
+    with tempfile.TemporaryDirectory() as td:
+        img = os.path.join(td, "cos_arm64.bin")
+        r = run([CF, "--bare-metal", "--arch=arm64", "--stats", "-o", img, src])
+        assert r.returncode == 0, f"bm arm64 build failed: {r.stderr}"
+        data = open(img, "rb").read()
+        assert data[0x38:0x3C] == b"ARM\x64", "missing ARM64 boot magic"
+        print(f"  [PASS] emitted ARM64 EL1 image ({len(data)} bytes)")
+
+        qemu = shutil.which("qemu-system-aarch64")
+        if qemu:
+            q = run([qemu, "-M", "virt", "-cpu", "cortex-a72", "-m", "128M",
+                     "-nographic", "-kernel", img], timeout=15)
+            assert "CFabric ARM64 EL1" in q.stdout and "sum=5050" in q.stdout, (
+                f"unexpected QEMU ARM64 output:\nstdout={q.stdout!r}\nstderr={q.stderr!r}"
+            )
+            print("  [PASS] qemu-system-aarch64 EL1 boot & serial output verified!")
+        else:
+            print("  [SKIP] qemu-system-aarch64 not installed")
+
+
+def test_bare_metal_x64():
+    print("\n=== Bare-Metal x86-64 Long Mode Kernel Test ===")
+    src = os.path.join(ROOT, "examples", "cos_kernel_x64.c")
+    with tempfile.TemporaryDirectory() as td:
+        img = os.path.join(td, "cos_x64.elf")
+        r = run([CF, "--bare-metal", "--arch=x64", "--stats", "-o", img, src])
+        assert r.returncode == 0, f"bm x64 build failed: {r.stderr}"
+        data = open(img, "rb").read()
+        assert data[0:4] == b"\x7fELF", "missing ELF header"
+        print(f"  [PASS] emitted x86-64 Multiboot1 ELF ({len(data)} bytes)")
+
+        qemu = shutil.which("qemu-system-x86_64")
+        if qemu:
+            q = run([qemu, "-nographic", "-no-reboot", "-kernel", img], timeout=15)
+            assert "CFabric x86-64 Long Mode" in q.stdout and "sum=5050" in q.stdout, (
+                f"unexpected QEMU x86-64 output:\nstdout={q.stdout!r}\nstderr={q.stderr!r}"
+            )
+            print("  [PASS] qemu-system-x86_64 Long Mode boot & COM1 serial output verified!")
+        else:
+            print("  [SKIP] qemu-system-x86_64 not installed")
+
+
+def main():
+    test_verilog()
+    test_bare_metal_arm64()
+    test_bare_metal_x64()
+    print("\nAll Verilog & Bare-Metal tests passed!")
+
+
+if __name__ == "__main__":
+    main()
