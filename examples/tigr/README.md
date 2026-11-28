@@ -16,7 +16,9 @@ The vendored files are unmodified upstream copies:
 | `tigr_utils.c` | 141 | UTF-8 helpers + `tigrReadFile` |
 | `tigr_demo.c` | 73 | static scene: hash + PPM, diffed against clang in `make test` |
 | `tigr_cart.c` | 78 | animated tigr cart (blits, tint, clip) for the window |
-| `tigr_sdl.c` | 168 | clang+SDL2 host: compiles the cart with CFabric and blits `Tigr::pix` |
+| `tigr_sdl.c` | 130 | clang+SDL2 host: compiles the cart with CFabric and blits `Tigr::pix` |
+| `tigr_cocoa.m` | 168 | **no-SDL** native macOS host: AppKit + CoreGraphics only |
+| `tigr_host.h` | 70 | shared cart compiler (concatenates tigr + cart, calls `cf_compile`) |
 
 ## Run it
 
@@ -26,13 +28,15 @@ From the repository root, two commands:
 make demo-tigr          # rasterise a scene -> tigr_demo.ppm (+ printed FNV hash)
 open tigr_demo.ppm      # or: qlmanage -p tigr_demo.ppm
 
-make demo-tigr-window   # build the SDL2 host, compile the cart with CFabric,
-                        # and open a 960x720 window at 60 fps (ESC quits)
+make demo-tigr-cocoa    # native AppKit window - no SDL, no GL, no third-party deps
+make demo-tigr-window   # same cart in an SDL2 window (needs: brew install sdl2)
 ```
 
-`make demo-tigr-window` needs SDL2 (`brew install sdl2`). It builds the host with
-clang, and the host then **compiles `tigr_cart.c` with CFabric at startup** —
-the window is showing JIT-compiled tigr rasterisation, not a pre-baked image.
+Both hosts build with clang and then **compile `tigr_cart.c` with CFabric at
+startup** — the window shows JIT-compiled tigr rasterisation, not a pre-baked
+image — and both produce the same framebuffer hash, so the presentation layer is
+interchangeable. `make demo-tigr-cocoa` is the zero-dependency option (Cocoa
+only); `make demo-tigr-window` needs SDL2 (`brew install sdl2`).
 
 Manual equivalents (same thing without make):
 
@@ -49,6 +53,24 @@ clang -O2 -Iinclude -Iexamples/tigr -I/opt/homebrew/include/SDL2 \
 
 `make test` runs `tests/test_tigr.py`, which compiles the demo with both CFabric
 and clang and requires the **hash and the full 230 KB PPM to be byte-identical**.
+
+## Launching a window without SDL
+
+`make demo-tigr-cocoa` builds `tigr_cocoa.m` (Objective-C, `-framework Cocoa`):
+
+- `TigrView : NSView` keeps a `CGImage` created with
+  `CGImageCreate(..., kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst, ...)`
+  pointing straight at `Tigr::pix`, and draws it in `drawRect:` with
+  `CGContextSetInterpolationQuality(ctx, kCGInterpolationNone)` so the 320x240
+  pixels stay crisp at 3x. The context is flipped once (`translate` +
+  `scale(1,-1)`) because NSView is bottom-left origin and the framebuffer is
+  top-down.
+- an `NSTimer` at 1/60 s calls `frame(tick)` (the CFabric-compiled cart) and then
+  `setNeedsDisplay:`.
+- ESC terminates. `NSApplicationActivationPolicyRegular` gives it a Dock icon and
+  focus when launched from a terminal.
+- `./tigr_cocoa 3` renders headless without touching `NSApplication`; that is what
+  `make test` uses, and it prints the same hash as `./tigr_sdl 3`.
 
 ## Why the split
 

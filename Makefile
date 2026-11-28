@@ -45,7 +45,7 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test bench bench-rv64 bench-examples demo-tigr demo-tigr-window
+.PHONY: all lib x64 clean test bench bench-rv64 bench-examples demo-tigr demo-tigr-window demo-tigr-cocoa
 
 all: $(TARGET) $(LIB_TARGET)
 
@@ -113,5 +113,14 @@ demo-tigr-window: all
 	@echo "running tigr_sdl (ESC to quit)..."
 	./tigr_sdl
 
+# Same cart, native Cocoa window: no SDL, no GL — AppKit + CoreGraphics only.
+demo-tigr-cocoa: all
+	$(CC) -O2 -fobjc-arc -Iinclude -Iexamples/tigr \
+	      -DTIGR_DIR='"$(TIGR_DIR)"' -o tigr_cocoa examples/tigr/tigr_cocoa.m \
+	      -L$(CURDIR) -lcfabric -framework Cocoa \
+	      -Wl,-rpath,$(CURDIR)
+	@echo "running tigr_cocoa (ESC to quit)..."
+	./tigr_cocoa
+
 clean:
-	rm -rf build build_x64 $(TARGET) $(LIB_TARGET) cfabric-x64 libcfabric-x64.dylib tigr_sdl tigr_demo.ppm
+	rm -rf build build_x64 $(TARGET) $(LIB_TARGET) cfabric-x64 libcfabric-x64.dylib tigr_sdl tigr_cocoa tigr_demo.ppm

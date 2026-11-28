@@ -110,8 +110,9 @@ arch -x86_64 ./cfabric-x64 --stats examples/sudoku_dlx.c
 ```sh
 make demo-tigr          # 1,067 lines of unmodified tigr -> tigr_demo.ppm
                         # (output is byte-identical to clang's: hash + full PPM)
-make demo-tigr-window   # SDL2 window; the host compiles tigr_cart.c with CFabric
-                        # at startup and blits TIGR's framebuffer at 60 fps
+make demo-tigr-cocoa    # native AppKit window, no SDL/GL/deps: the host JIT-compiles
+                        # tigr_cart.c and blits Tigr::pix via CoreGraphics
+make demo-tigr-window   # the same cart in an SDL2 window (brew install sdl2)
 ```
 Compiling it required five real compiler fixes (struct parameters and returns by
 value, `(*p) = v` lvalues, the AAPCS64 9th-argument ABI, and missing virtual

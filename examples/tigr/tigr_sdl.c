@@ -28,65 +28,15 @@
 #define TIGR_HEADLESS
 #include "tigr.h"
 
-#include "cfabric.h"
-
-#ifndef TIGR_DIR
-#define TIGR_DIR "examples/tigr"
-#endif
-
-static const char *PARTS[] = {
-    "tigr.h", "tigr_internal.h", "tigr_bitmaps.c", "tigr_utils.c", "tigr_cart.c"
-};
-
-/* Reads the tigr sources into one translation unit, stripping #include lines:
- * the cart includes "tigr.h" / "tigr_internal.h" itself and those are already
- * in the concatenation, and CFabric resolves quoted includes relative to the
- * source file (which does not exist here — we compile from memory). */
-static char *build_source(void) {
-    size_t cap = 1 << 20, len = 0;
-    char *buf = (char *)malloc(cap);
-    if (!buf) return NULL;
-    /* The JIT'd translation unit has no platform backend either. */
-    memcpy(buf, "#define TIGR_HEADLESS\n", 22);
-    len = 22;
-    for (size_t p = 0; p < sizeof(PARTS) / sizeof(PARTS[0]); p++) {
-        char path[1024];
-        snprintf(path, sizeof(path), "%s/%s", TIGR_DIR, PARTS[p]);
-        FILE *f = fopen(path, "rb");
-        if (!f) { fprintf(stderr, "cannot open %s\n", path); free(buf); return NULL; }
-        char line[4096];
-        while (fgets(line, sizeof(line), f)) {
-            /* Drop quoted includes (the files are already concatenated above);
-             * keep <system.h> includes so CFabric injects its virtual headers. */
-            if (strncmp(line, "#include \"", 10) == 0) continue;
-            size_t n = strlen(line);
-            if (len + n + 1 >= cap) break;
-            memcpy(buf + len, line, n);
-            len += n;
-        }
-        fclose(f);
-        if (len + 1 < cap) buf[len++] = '\n';
-    }
-    buf[len] = '\0';
-    return buf;
-}
+#include "tigr_host.h"
 
 typedef Tigr *(*frame_fn)(unsigned);
 
 int main(int argc, char **argv) {
     int max_frames = (argc > 1) ? atoi(argv[1]) : 0;   /* 0 = run until quit */
 
-    char *src = build_source();
-    if (!src) return 1;
-    if (cf_compile(src) != 0) {
-        fprintf(stderr, "CFabric compile failed: %s\n", cf_last_error());
-        free(src);
-        return 1;
-    }
-    free(src);
-
-    frame_fn frame = (frame_fn)cf_get_fn("frame");
-    if (!frame) { fprintf(stderr, "frame() not found\n"); return 1; }
+    frame_fn frame = (frame_fn)tigr_build_cart(TIGR_DIR);
+    if (!frame) return 1;
 
     int W = 320, H = 240, SCALE = 3;
 

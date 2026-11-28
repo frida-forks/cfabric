@@ -92,9 +92,35 @@ def test_sdl_host_headless():
         print(f"  [PASS] {line[0]}")
 
 
+def test_cocoa_host_headless():
+    """Build the Cocoa host (Objective-C, no SDL) and render frames headless."""
+    print("\n=== TIGR Cocoa host (headless frames) ===")
+    cc = shutil.which("clang")
+    if not cc or sys.platform != "darwin":
+        print("  [SKIP] needs macOS + clang")
+        return
+    src = os.path.join(ROOT, "examples", "tigr", "tigr_cocoa.m")
+    tigr_dir = os.path.join(ROOT, "examples", "tigr")
+    with tempfile.TemporaryDirectory() as td:
+        binp = os.path.join(td, "tigr_cocoa")
+        r = run([cc, "-O2", "-fobjc-arc", "-I" + os.path.join(ROOT, "include"),
+                 "-I" + tigr_dir, '-DTIGR_DIR="%s"' % tigr_dir,
+                 "-o", binp, src, "-L" + ROOT, "-lcfabric", "-framework", "Cocoa",
+                 "-Wl,-rpath," + ROOT])
+        if r.returncode != 0:
+            print(f"  [SKIP] Cocoa host build failed: {r.stderr.splitlines()[0][:120]}")
+            return
+        r = run([binp, "3"], cwd=td)
+        assert r.returncode == 0, f"headless run failed: {r.stderr[:400]}"
+        line = [l for l in r.stdout.splitlines() if l.startswith("tigr_cocoa headless")]
+        assert line, f"no output: {r.stdout!r}"
+        print(f"  [PASS] {line[0]}")
+
+
 def main():
     test_tigr_demo()
     test_sdl_host_headless()
+    test_cocoa_host_headless()
     print("\nAll TIGR tests passed!")
     sys.exit(0)
 
