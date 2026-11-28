@@ -14,21 +14,21 @@ Measured via [`bench/benchmark_vs_clang.py`](bench/benchmark_vs_clang.py) (2 war
 
 | Benchmark | Metric | **CFabric** | **TinyCC (`tcc -run`)** | **Clang `-O0`** | **Clang `-O3`** |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **Mandelbrot 240×160** | Compile / Exec / **Total** | **150 µs** / 2.10 ms / **2.25 ms** | 14.0 ms / 2.66 ms / 16.66 ms | ~85 ms / 2.77 ms / ~88 ms | 99.9 ms / **1.89 ms** / 101.8 ms |
-| **Collatz 1..100k** | Compile / Exec / **Total** | **125 µs** / 25.69 ms / **25.82 ms** | 14.4 ms / 37.75 ms / 52.15 ms | ~85 ms / 38.43 ms / ~123 ms | 98.5 ms / **17.61 ms** / 116.1 ms |
-| **Prime Sieve N=1M** | Compile / Exec / **Total** | **149 µs** / 4.07 ms / **4.22 ms** | 14.1 ms / 8.64 ms / 22.74 ms | ~90 ms / 11.11 ms / ~101 ms | 104.5 ms / **1.23 ms** / 105.7 ms |
-| **`fib(35)`** | Compile / Exec / **Total** | **117 µs** / 65.25 ms / **65.37 ms** | 15.3 ms / 72.98 ms / 88.28 ms | ~85 ms / 80.85 ms / ~166 ms | 96.1 ms / **44.30 ms** / 140.4 ms |
-| **Raytracer 320×200 (`f64`)** | Compile / Exec / **Total** | **454 µs** / 7.13 ms / **7.58 ms** | 14.3 ms / 11.66 ms / 25.96 ms | ~95 ms / 11.70 ms / ~107 ms | 111.3 ms / **4.07 ms** / 115.4 ms |
+| **Mandelbrot 240×160** | Compile / Exec / **Total** | **180 µs** / 2.26 ms / **2.44 ms** | 15.8 ms / 2.67 ms / 18.47 ms | ~95 ms / 2.83 ms / ~98 ms | 129.6 ms / **1.90 ms** / 131.5 ms |
+| **Collatz 1..100k** | Compile / Exec / **Total** | **150 µs** / 26.33 ms / **26.48 ms** | 16.1 ms / 37.93 ms / 54.03 ms | ~95 ms / 43.78 ms / ~139 ms | 143.3 ms / **17.81 ms** / 161.1 ms |
+| **Prime Sieve N=1M** | Compile / Exec / **Total** | **170 µs** / 4.08 ms / **4.25 ms** | 16.2 ms / 8.66 ms / 24.86 ms | ~95 ms / 11.17 ms / ~106 ms | 137.0 ms / **1.42 ms** / 138.4 ms |
+| **`fib(35)`** | Compile / Exec / **Total** | **134 µs** / 65.71 ms / **65.84 ms** | 16.0 ms / 73.46 ms / 89.46 ms | ~95 ms / 80.89 ms / ~176 ms | 128.5 ms / **44.84 ms** / 173.3 ms |
+| **Raytracer 320×200 (`f64`)** | Compile / Exec / **Total** | **565 µs** / 6.83 ms / **7.40 ms** | 16.1 ms / 11.76 ms / 27.86 ms | ~100 ms / 11.68 ms / ~112 ms | 144.3 ms / **4.14 ms** / 148.4 ms |
 
 ### x86-64 (SysV AMD64 via Rosetta 2)
 
 | Benchmark | Metric | **CFabric** | **TinyCC (`tcc -run`)** | **Clang `-O0`** | **Clang `-O3`** |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **Mandelbrot 240×160** | Compile / Exec / **Total** | **1.12 ms** / 2.44 ms / **3.56 ms** | 32.5 ms / 2.47 ms / 34.97 ms | ~95 ms / 3.00 ms / ~98 ms | 131.1 ms / **1.93 ms** / 133.0 ms |
-| **Collatz 1..100k** | Compile / Exec / **Total** | **1.07 ms** / **26.16 ms** / **27.23 ms** | 32.1 ms / 29.07 ms / 61.17 ms | ~95 ms / 29.17 ms / ~124 ms | 111.7 ms / 26.30 ms / 138.0 ms |
-| **Prime Sieve N=1M** | Compile / Exec / **Total** | **1.09 ms** / 4.19 ms / **5.28 ms** | 31.8 ms / 7.08 ms / 38.88 ms | ~95 ms / 5.80 ms / ~101 ms | 116.6 ms / **2.02 ms** / 118.6 ms |
-| **`fib(35)`** | Compile / Exec / **Total** | **1.04 ms** / 90.58 ms / **91.62 ms** | 34.3 ms / 117.66 ms / 151.96 ms | ~95 ms / 100.44 ms / ~195 ms | 114.7 ms / **49.85 ms** / 164.6 ms |
-| **Raytracer 320×200 (`f64`)** | Compile / Exec / **Total** | **1.87 ms** / 10.09 ms / **11.96 ms** | 31.8 ms / 13.78 ms / 45.58 ms | ~100 ms / 13.61 ms / ~114 ms | 125.3 ms / **4.11 ms** / 129.4 ms |
+| **Mandelbrot 240×160** | Compile / Exec / **Total** | **1.57 ms** / 2.18 ms / **3.75 ms** | 34.4 ms / 2.56 ms / 36.96 ms | ~95 ms / 2.66 ms / ~98 ms | 121.7 ms / **1.93 ms** / 123.6 ms |
+| **Collatz 1..100k** | Compile / Exec / **Total** | **1.58 ms** / 27.45 ms / **29.03 ms** | 32.5 ms / 29.11 ms / 61.61 ms | ~95 ms / 28.65 ms / ~124 ms | 117.0 ms / **26.25 ms** / 143.3 ms |
+| **Prime Sieve N=1M** | Compile / Exec / **Total** | **1.56 ms** / 4.40 ms / **5.96 ms** | 31.5 ms / 7.05 ms / 38.55 ms | ~95 ms / 5.72 ms / ~101 ms | 130.0 ms / **2.03 ms** / 132.0 ms |
+| **`fib(35)`** | Compile / Exec / **Total** | **1.46 ms** / 89.54 ms / **91.00 ms** | 32.7 ms / 115.00 ms / 147.70 ms | ~95 ms / 97.31 ms / ~192 ms | 123.4 ms / **49.52 ms** / 172.9 ms |
+| **Raytracer 320×200 (`f64`)** | Compile / Exec / **Total** | **2.40 ms** / 11.38 ms / **13.78 ms** | 32.6 ms / 13.82 ms / 46.42 ms | ~100 ms / 13.38 ms / ~113 ms | 130.0 ms / **4.10 ms** / 134.1 ms |
 
 ### Compiler Overview
 

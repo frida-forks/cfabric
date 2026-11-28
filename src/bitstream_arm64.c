@@ -315,13 +315,10 @@ static void emit_one_core_arm64(IPCore *core) {
     s_gpr_pairs  = (int_pins + 1) / 2;
     s_fp_pairs   = (fp_pins  + 1) / 2;
 
-    uint32_t extra_ints = (core->num_int_flops > 10) ? (uint32_t)(core->num_int_flops - 10) : 0;
-    uint32_t extra_fps  = (core->num_fp_flops  > 8)  ? (uint32_t)(core->num_fp_flops  - 8)  : 0;
-
     s_fp_save_base   = (uint32_t)s_gpr_pairs * 16u;
     s_extra_int_base = s_fp_save_base + (uint32_t)s_fp_pairs * 16u;
-    s_extra_fp_base  = s_extra_int_base + extra_ints * 8u;
-    s_spill_base     = s_extra_fp_base  + extra_fps * 8u;
+    s_extra_fp_base  = s_extra_int_base;
+    s_spill_base     = s_extra_int_base + (uint32_t)core->num_extra_flops * 8u;
     s_local_mem_base = (s_spill_base + (uint32_t)core->num_spills * 8u + 15u) & ~15u;
     s_frame_size     = (s_local_mem_base + core->local_mem_bytes + 15u) & ~15u;
 
@@ -346,22 +343,22 @@ static void emit_one_core_arm64(IPCore *core) {
     /* Tail-call re-entry lands right here (before parameter-to-Flip-Flop moves!) */
     core->body_offset = s_off;
 
-    /* Move incoming AAPCS64 parameters (x0..x7 / d0..d7) into Flip-Flops */
+    /* Move incoming AAPCS64 parameters (x0..x7 / d0..d7) into PnR-assigned Flip-Flops */
     uint32_t int_arg = 0, fp_arg = 0;
     for (uint8_t p = 0; p < core->num_params; p++) {
-        uint8_t bslot = core->flop_bank_slot[p];
+        uint8_t phys = core->flop_phys[p];
         if (core->flop_is_fp[p]) {
-            if (bslot < 8) {
-                a_fmov_reg(ARM_FP_PIN[bslot], fp_arg, core->flop_is_f32[p] != 0);
+            if (phys != REG_SPILLED && phys != REG_NONE) {
+                a_fmov_reg(REG_FP_NUM(phys), fp_arg, core->flop_is_f32[p] != 0);
             } else {
-                a_str_sp_d(fp_arg, s_extra_fp_base + (uint32_t)(bslot - 8) * 8u);
+                a_str_sp_d(fp_arg, s_extra_int_base + (uint32_t)core->flop_spill_idx[p] * 8u);
             }
             fp_arg++;
         } else {
-            if (bslot < 10) {
-                a_mov_reg(ARM_INT_PIN[bslot], int_arg);
+            if (phys != REG_SPILLED && phys != REG_NONE) {
+                a_mov_reg(phys, int_arg);
             } else {
-                a_str_sp_x(int_arg, s_extra_int_base + (uint32_t)(bslot - 10) * 8u);
+                a_str_sp_x(int_arg, s_extra_int_base + (uint32_t)core->flop_spill_idx[p] * 8u);
             }
             int_arg++;
         }
@@ -714,31 +711,31 @@ static void emit_one_core_arm64(IPCore *core) {
         case OP_FFLOP_RD: {
             if (n->flags & FLAG_PINNED) break; /* 0 instructions! */
             int slot = n->imm;
-            uint8_t bslot = core->flop_bank_slot[slot];
+            uint8_t phys = core->flop_phys[slot];
             if (core->flop_is_fp[slot]) {
                 uint32_t dd = dst_fp_reg(n, 0);
-                if (bslot < 8) a_fmov_reg(dd, ARM_FP_PIN[bslot], is_f32);
-                else           a_ldr_sp_d(dd, s_extra_fp_base + (uint32_t)(bslot - 8) * 8u);
+                if (phys != REG_SPILLED && phys != REG_NONE) a_fmov_reg(dd, REG_FP_NUM(phys), is_f32);
+                else a_ldr_sp_d(dd, s_extra_int_base + (uint32_t)core->flop_spill_idx[slot] * 8u);
                 store_fp_dst(n, dd);
             } else {
                 uint32_t rd = dst_int_reg(n, 8);
-                if (bslot < 10) a_mov_reg(rd, ARM_INT_PIN[bslot]);
-                else            a_ldr_sp_x(rd, s_extra_int_base + (uint32_t)(bslot - 10) * 8u);
+                if (phys != REG_SPILLED && phys != REG_NONE) a_mov_reg(rd, phys);
+                else a_ldr_sp_x(rd, s_extra_int_base + (uint32_t)core->flop_spill_idx[slot] * 8u);
                 store_int_dst(n, rd);
             }
             break;
         }
         case OP_FFLOP_WR: {
             int slot = n->imm;
-            uint8_t bslot = core->flop_bank_slot[slot];
+            uint8_t phys = core->flop_phys[slot];
             if (core->flop_is_fp[slot]) {
                 uint32_t dn = load_fp_op(n->in0, 0);
-                if (bslot < 8) a_fmov_reg(ARM_FP_PIN[bslot], dn, is_f32);
-                else           a_str_sp_d(dn, s_extra_fp_base + (uint32_t)(bslot - 8) * 8u);
+                if (phys != REG_SPILLED && phys != REG_NONE) a_fmov_reg(REG_FP_NUM(phys), dn, is_f32);
+                else a_str_sp_d(dn, s_extra_int_base + (uint32_t)core->flop_spill_idx[slot] * 8u);
             } else {
                 uint32_t rn = load_int_op(n->in0, 8);
-                if (bslot < 10) a_mov_reg(ARM_INT_PIN[bslot], rn);
-                else            a_str_sp_x(rn, s_extra_int_base + (uint32_t)(bslot - 10) * 8u);
+                if (phys != REG_SPILLED && phys != REG_NONE) a_mov_reg(phys, rn);
+                else a_str_sp_x(rn, s_extra_int_base + (uint32_t)core->flop_spill_idx[slot] * 8u);
             }
             break;
         }

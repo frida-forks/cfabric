@@ -434,11 +434,15 @@ typedef struct {
     uint32_t local_mem_bytes;  /* Stack bytes for &local, local arrays & structs */
     uint32_t jit_offset;       /* Byte offset of prologue in jit_buf */
     uint32_t body_offset;      /* Byte offset right after prologue for tail-call */
-    /* Per-slot FP/F32 metadata for Flip-Flop bank mapping */
+    /* Per-slot FP/F32 metadata & PnR-assigned Flip-Flop physical locations */
     uint8_t  flop_is_fp[MAX_LOCALS];
     uint8_t  flop_is_f32[MAX_LOCALS];
     uint8_t  flop_bank_slot[MAX_LOCALS]; /* 0..num_int_flops-1 or 0..num_fp_flops-1 */
+    uint8_t  flop_phys[MAX_LOCALS];      /* Assigned physical reg (or REG_SPILLED) */
+    uint8_t  flop_spill_idx[MAX_LOCALS]; /* Overflow stack slot idx if flop_phys == REG_SPILLED */
+    uint16_t num_extra_flops;            /* Count of spilled Flip-Flop slots */
     uint16_t num_locals;
+    uint32_t used_callee_mask;           /* Bitmask of callee-saved GPRs used by this core */
 } IPCore;
 
 /* ============================================================================

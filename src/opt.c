@@ -491,17 +491,278 @@ static void pass_dce(uint32_t start, uint32_t end) {
     }
 }
 
+/* ============================================================================
+ * Small-Leaf IP Core Inlining (Netlist-to-Netlist Circuit Instantiation)
+ * Inlines small pure-leaf functions (mandel_iter, clamp01, collatz_steps, ...)
+ * directly into caller netlists so BOTH ARM64, x86-64, and Verilog benefit!
+ * ============================================================================ */
+#define INLINE_MAX_LIVE_NODES 96
+#define INLINE_BUF_CAP        16384
+
+static Node     s_inl_buf[INLINE_BUF_CAP];
+static uint16_t s_caller_map[MAX_NODES];
+static uint16_t s_cal_map[MAX_NODES];
+static int32_t  s_lbl_remap[MAX_LABELS];
+
+static bool core_is_small_leaf(uint32_t cid) {
+    const IPCore *cal = &g_cf.cores[cid];
+    if (!cal->is_defined || cal->local_mem_bytes > 0) return false;
+    if (strcmp(cal->name, "__cf_init_globals") == 0) return false;
+    uint32_t live = 0;
+    for (uint32_t i = cal->start_node; i < cal->end_node; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        if (n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL ||
+            n->op == OP_EXTERN_CALL || n->op == OP_STACK_ADDR) {
+            return false;
+        }
+        live++;
+    }
+    return live > 0 && live <= INLINE_MAX_LIVE_NODES;
+}
+
+static bool inline_into_core(uint32_t caller_id) {
+    IPCore *caller = &g_cf.cores[caller_id];
+    uint32_t start = caller->start_node;
+    uint32_t end   = caller->end_node;
+
+    /* Quick scan: does caller have any inlinable OP_CORE_CALL? */
+    bool any_cand = false;
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) && n->op == OP_CORE_CALL &&
+            (uint32_t)n->imm != caller_id && core_is_small_leaf((uint32_t)n->imm)) {
+            any_cand = true;
+            break;
+        }
+    }
+    if (!any_cand) return false;
+
+    uint32_t out_cnt = 0;
+    bool did_inline  = false;
+    uint32_t pending_args[16];
+    uint32_t n_pending = 0;
+
+    for (uint32_t i = start; i < end; i++) {
+        Node n = g_cf.nodes[i];
+        if (n.flags & FLAG_DEAD) {
+            s_caller_map[i] = WIRE_NONE;
+            continue;
+        }
+        if (n.op == OP_ARG) {
+            if (n_pending < 16) pending_args[n_pending++] = i;
+            s_caller_map[i] = WIRE_NONE;
+            continue;
+        }
+
+        if (n.op == OP_CORE_CALL && (uint32_t)n.imm != caller_id &&
+            core_is_small_leaf((uint32_t)n.imm)) {
+            IPCore *cal = &g_cf.cores[n.imm];
+            bool has_ret = !(cal->ret_type.base == TY_VOID && cal->ret_type.ptr_depth == 0);
+            uint32_t need_slots = (uint32_t)cal->num_locals + (has_ret ? 1u : 0u);
+            uint32_t cal_span   = cal->end_node - cal->start_node;
+
+            if (caller->num_locals + need_slots <= MAX_LOCALS &&
+                out_cnt + cal_span + 32 < INLINE_BUF_CAP &&
+                g_cf.node_count + out_cnt + cal_span + 64 < MAX_NODES) {
+                did_inline = true;
+
+                /* 1. Allocate fresh Flip-Flop slots in caller for callee's locals */
+                uint16_t slot_map[MAX_LOCALS];
+                for (uint16_t s = 0; s < cal->num_locals; s++) {
+                    uint16_t ns = caller->num_locals++;
+                    caller->flop_is_fp[ns]     = cal->flop_is_fp[s];
+                    caller->flop_is_f32[ns]    = cal->flop_is_f32[s];
+                    caller->flop_bank_slot[ns] = (uint8_t)(cal->flop_is_fp[s]
+                                               ? caller->num_fp_flops++
+                                               : caller->num_int_flops++);
+                    slot_map[s] = ns;
+                }
+                int ret_slot = -1;
+                if (has_ret) {
+                    uint16_t rs = caller->num_locals++;
+                    bool rfp = ty_is_float(cal->ret_type);
+                    caller->flop_is_fp[rs]     = rfp ? 1 : 0;
+                    caller->flop_is_f32[rs]    = ty_is_f32(cal->ret_type) ? 1 : 0;
+                    caller->flop_bank_slot[rs] = (uint8_t)(rfp ? caller->num_fp_flops++
+                                                               : caller->num_int_flops++);
+                    ret_slot = (int)rs;
+                }
+
+                /* 2. Bind arguments -> callee parameter Flip-Flops */
+                uint8_t int_idx = 0, fp_idx = 0;
+                for (uint8_t p = 0; p < cal->num_params; p++) {
+                    bool pfp = (cal->flop_is_fp[p] != 0);
+                    uint8_t want_ridx = pfp ? fp_idx++ : int_idx++;
+                    uint16_t arg_wire = WIRE_NONE;
+                    for (uint32_t a = 0; a < n_pending; a++) {
+                        const Node *an = &g_cf.nodes[pending_args[a]];
+                        bool afp = (an->flags & FLAG_FLOAT) != 0;
+                        if (afp == pfp && (an->aux & 0x0F) == want_ridx) {
+                            arg_wire = s_caller_map[an->in0];
+                            break;
+                        }
+                    }
+                    if (arg_wire != WIRE_NONE) {
+                        Node wr;
+                        memset(&wr, 0, sizeof(wr));
+                        wr.op    = OP_FFLOP_WR;
+                        wr.flags = pfp ? (FLAG_FLOAT | (cal->flop_is_f32[p] ? FLAG_F32 : 0)) : 0;
+                        wr.reg   = REG_NONE;
+                        wr.in0   = arg_wire;
+                        wr.in1   = WIRE_NONE;
+                        wr.in2   = WIRE_NONE;
+                        wr.imm   = (int32_t)slot_map[p];
+                        s_inl_buf[out_cnt++] = wr;
+                    }
+                }
+                n_pending = 0;
+
+                /* 3. Pre-allocate fresh labels for all labels in callee + end_lbl */
+                uint32_t end_lbl = g_cf.label_count++;
+                for (uint32_t j = cal->start_node; j < cal->end_node; j++) {
+                    const Node *cn = &g_cf.nodes[j];
+                    if (!(cn->flags & FLAG_DEAD) && cn->op == OP_LABEL) {
+                        if (g_cf.label_count >= MAX_LABELS) cf_die(0, "label overflow during inlining");
+                        s_lbl_remap[cn->imm] = (int32_t)(g_cf.label_count++);
+                    }
+                }
+
+                /* 4. Clone callee nodes with remapped wires, slots, labels & OP_RET */
+                for (uint32_t j = cal->start_node; j < cal->end_node; j++) {
+                    Node cn = g_cf.nodes[j];
+                    if (cn.flags & FLAG_DEAD) {
+                        s_cal_map[j] = WIRE_NONE;
+                        continue;
+                    }
+                    if (cn.in0 != WIRE_NONE) cn.in0 = s_cal_map[cn.in0];
+                    if (cn.in1 != WIRE_NONE) cn.in1 = s_cal_map[cn.in1];
+                    if (cn.in2 != WIRE_NONE) cn.in2 = s_cal_map[cn.in2];
+                    cn.reg = REG_NONE;
+
+                    if (cn.op == OP_FFLOP_RD || cn.op == OP_FFLOP_WR) {
+                        cn.imm = (int32_t)slot_map[cn.imm];
+                    } else if (cn.op == OP_LABEL || cn.op == OP_JMP || cn.op == OP_BRZ ||
+                               cn.op == OP_BRNZ || cn.op == OP_BR_CMP ||
+                               cn.op == OP_BR_CMP_IMM || cn.op == OP_BR_FCMP) {
+                        cn.imm = s_lbl_remap[cn.imm];
+                    } else if (cn.op == OP_RET) {
+                        if (ret_slot >= 0 && cn.in0 != WIRE_NONE) {
+                            Node wr;
+                            memset(&wr, 0, sizeof(wr));
+                            wr.op    = OP_FFLOP_WR;
+                            wr.flags = cn.flags & (FLAG_FLOAT | FLAG_F32);
+                            wr.reg   = REG_NONE;
+                            wr.in0   = cn.in0;
+                            wr.in1   = WIRE_NONE;
+                            wr.in2   = WIRE_NONE;
+                            wr.imm   = (int32_t)ret_slot;
+                            s_inl_buf[out_cnt++] = wr;
+                        }
+                        if (j + 1 < cal->end_node) {
+                            Node jmp;
+                            memset(&jmp, 0, sizeof(jmp));
+                            jmp.op  = OP_JMP;
+                            jmp.reg = REG_NONE;
+                            jmp.in0 = jmp.in1 = jmp.in2 = WIRE_NONE;
+                            jmp.imm = (int32_t)end_lbl;
+                            s_inl_buf[out_cnt++] = jmp;
+                        }
+                        s_cal_map[j] = WIRE_NONE;
+                        continue;
+                    }
+                    s_cal_map[j] = (uint16_t)out_cnt;
+                    s_inl_buf[out_cnt++] = cn;
+                }
+
+                /* 5. Emit end_lbl and read return value wire */
+                Node el;
+                memset(&el, 0, sizeof(el));
+                el.op  = OP_LABEL;
+                el.reg = REG_NONE;
+                el.in0 = el.in1 = el.in2 = WIRE_NONE;
+                el.imm = (int32_t)end_lbl;
+                s_inl_buf[out_cnt++] = el;
+
+                if (ret_slot >= 0) {
+                    Node rd;
+                    memset(&rd, 0, sizeof(rd));
+                    rd.op    = OP_FFLOP_RD;
+                    rd.flags = FLAG_PURE | (n.flags & (FLAG_FLOAT | FLAG_F32));
+                    rd.reg   = REG_NONE;
+                    rd.in0   = rd.in1 = rd.in2 = WIRE_NONE;
+                    rd.imm   = (int32_t)ret_slot;
+                    s_caller_map[i] = (uint16_t)out_cnt;
+                    s_inl_buf[out_cnt++] = rd;
+                } else {
+                    s_caller_map[i] = WIRE_NONE;
+                }
+                continue;
+            }
+        }
+
+        /* Flush buffered OP_ARG nodes for non-inlined calls */
+        if (n_pending > 0 && (n.op == OP_CORE_CALL || n.op == OP_CORE_TAIL || n.op == OP_EXTERN_CALL)) {
+            for (uint32_t a = 0; a < n_pending; a++) {
+                Node an = g_cf.nodes[pending_args[a]];
+                if (an.in0 != WIRE_NONE) an.in0 = s_caller_map[an.in0];
+                an.reg = REG_NONE;
+                if (out_cnt >= INLINE_BUF_CAP) cf_die(0, "inline buffer overflow");
+                s_inl_buf[out_cnt++] = an;
+            }
+            n_pending = 0;
+        }
+
+        if (n.in0 != WIRE_NONE) n.in0 = s_caller_map[n.in0];
+        if (n.in1 != WIRE_NONE) n.in1 = s_caller_map[n.in1];
+        if (n.in2 != WIRE_NONE) n.in2 = s_caller_map[n.in2];
+        n.reg = REG_NONE;
+        if (out_cnt >= INLINE_BUF_CAP) cf_die(0, "inline buffer overflow");
+        s_caller_map[i] = (uint16_t)out_cnt;
+        s_inl_buf[out_cnt++] = n;
+    }
+
+    if (!did_inline) return false;
+    if (g_cf.node_count + out_cnt >= MAX_NODES) return false;
+
+    /* Copy expanded netlist into g_cf.nodes[] and rebase internal wire IDs */
+    uint32_t base = g_cf.node_count;
+    for (uint32_t k = 0; k < out_cnt; k++) {
+        Node cn = s_inl_buf[k];
+        if (cn.in0 != WIRE_NONE) cn.in0 = (uint16_t)(cn.in0 + base);
+        if (cn.in1 != WIRE_NONE) cn.in1 = (uint16_t)(cn.in1 + base);
+        if (cn.in2 != WIRE_NONE) cn.in2 = (uint16_t)(cn.in2 + base);
+        g_cf.nodes[base + k] = cn;
+    }
+    g_cf.node_count    = base + out_cnt;
+    caller->start_node = base;
+    caller->end_node   = base + out_cnt;
+    return true;
+}
+
 void cf_opt_netlist(void) {
     g_cf.stat_const_fold  = 0;
     g_cf.stat_dsp_fusions = 0;
     g_cf.stat_dead_pruned = 0;
     g_cf.stat_nodes_live  = 0;
 
+    /* Round 1: Optimize every core so leaf sizes & dead writes are accurate before inlining */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
         if (!core->is_defined) continue;
         pass_const_and_sr(core->start_node, core->end_node);
         pass_dsp_fusion(core->start_node, core->end_node);
         pass_dce(core->start_node, core->end_node);
+    }
+
+    /* Round 2: Inline small pure-leaf IP Cores & re-optimize expanded callers */
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        IPCore *core = &g_cf.cores[c];
+        if (!core->is_defined) continue;
+        if (inline_into_core(c)) {
+            pass_const_and_sr(core->start_node, core->end_node);
+            pass_dsp_fusion(core->start_node, core->end_node);
+            pass_dce(core->start_node, core->end_node);
+        }
     }
 }

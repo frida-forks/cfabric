@@ -19,9 +19,7 @@ enum X64Reg {
     X_R12 = 12, X_R13 = 13, X_R14 = 14, X_R15 = 15
 };
 
-static const uint8_t X64_INT_PIN[8] = {
-    X_RBX, X_R12, X_R13, X_R14, X_R15, X_R8, X_R9, X_R10
-};
+static const uint8_t X64_CALLEE_LIST[5] = { X_RBX, X_R12, X_R13, X_R14, X_R15 };
 static const uint8_t X64_ARG_GPR[6] = { X_RDI, X_RSI, X_RDX, X_RCX, X_R8, X_R9 };
 
 enum X64FixKind {
@@ -42,14 +40,12 @@ static uint32_t s_fix_cnt;
 static uint32_t s_lbl_off[MAX_LABELS];
 
 /* Per-core RBP-negative frame offsets (everything addressed as [rbp - off]) */
-static int32_t  s_extra_int_off;   /* extra int flops > 5 */
-static int32_t  s_extra_fp_off;    /* extra/non-leaf fp flops */
+static int32_t  s_extra_flop_off;  /* spilled Flip-Flops (int or FP) */
 static int32_t  s_spill_off;       /* spilled combinational wires */
 static int32_t  s_local_mem_off;   /* &local, local arrays, structs */
 static uint32_t s_sub_rsp;         /* total bytes subtracted from rsp after pushes */
+static uint8_t  s_saved_gprs[5];
 static int      s_n_int_saved;
-static int      s_n_int_pinned;
-static int      s_n_fp_pinned;
 static uint32_t s_epi_lbl;
 
 /* Bare-metal x86-64 physical RAM addresses */
@@ -430,43 +426,36 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
 static void emit_one_core_x64(IPCore *core) {
     core->jit_offset = s_off;
 
-    s_n_int_saved  = (core->num_int_flops < 5) ? core->num_int_flops : 5;
-    s_n_int_pinned = (!core->has_calls) ? ((core->num_int_flops < 8) ? core->num_int_flops : 8) : s_n_int_saved;
-    s_n_fp_pinned  = (!core->has_calls) ? ((core->num_fp_flops  < 8) ? core->num_fp_flops  : 8) : 0;
+    /* Collect exact callee-saved GPRs actually assigned by PnR */
+    s_n_int_saved = 0;
+    for (int k = 0; k < 5; k++) {
+        uint8_t r = X64_CALLEE_LIST[k];
+        if (core->used_callee_mask & (1u << r)) {
+            s_saved_gprs[s_n_int_saved++] = r;
+        }
+    }
 
-    uint32_t extra_ints = (core->num_int_flops > s_n_int_pinned)
-                        ? (uint32_t)(core->num_int_flops - s_n_int_pinned) : 0;
-    uint32_t extra_fps  = (core->num_fp_flops > s_n_fp_pinned)
-                        ? (uint32_t)(core->num_fp_flops - s_n_fp_pinned) : 0;
-
-    /* Layout below saved callee-saved regs at [rbp - off]:
-     *   [rbp - 8 .. -s_n_int_saved*8] : pushed callee-saved GPRs
-     *   extra int flops, extra fp flops, spilled wires, local_mem, call staging (160B if has_calls) */
     int32_t cur = s_n_int_saved * 8;
-    s_extra_int_off = cur + 8; cur += (int32_t)extra_ints * 8;
-    s_extra_fp_off  = cur + 8; cur += (int32_t)extra_fps * 8;
-    s_spill_off     = cur + 8; cur += (int32_t)core->num_spills * 8;
+    s_extra_flop_off = cur + 8; cur += (int32_t)core->num_extra_flops * 8;
+    s_spill_off      = cur + 8; cur += (int32_t)core->num_spills * 8;
     cur = (cur + 15) & ~15;
     s_local_mem_off = cur + (int32_t)core->local_mem_bytes;
     cur += (int32_t)core->local_mem_bytes;
 
-    /* Always reserve 160 bytes at bottom of stack if core makes calls or tail calls */
+    /* Reserve 160 bytes at bottom of stack if core makes calls or tail calls */
     uint32_t call_stage = (core->has_calls || g_cf.stat_tail_calls > 0) ? 160u : 0u;
-    /* Total frame bytes below rbp must be multiple of 16 so rsp is 16-byte aligned!
-     * (At function entry rsp % 16 == 8; push rbp makes rsp % 16 == 0.) */
     uint32_t total_below_rbp = (uint32_t)cur + call_stage;
     total_below_rbp = (total_below_rbp + 15u) & ~15u;
     s_sub_rsp = total_below_rbp - (uint32_t)(s_n_int_saved * 8);
 
-    /* Frameless leaf fast path: skip push rbp / mov rbp, rsp / sub rsp when
-     * no calls, no stack memory, no spills, no overflow flops, and <=6 int params! */
+    /* Frameless leaf fast path when no calls, no stack memory, no spills, no extra flops, and <=6 int params */
     int n_int_params = 0;
     for (uint8_t p = 0; p < core->num_params; p++) {
         if (!core->flop_is_fp[p]) n_int_params++;
     }
     bool frameless = (!core->has_calls && g_cf.stat_tail_calls == 0 &&
                       core->local_mem_bytes == 0 && core->num_spills == 0 &&
-                      extra_ints == 0 && extra_fps == 0 && n_int_params <= 6);
+                      core->num_extra_flops == 0 && n_int_params <= 6);
 
     /* ---- Prologue ---- */
     if (!frameless) {
@@ -474,7 +463,7 @@ static void emit_one_core_x64(IPCore *core) {
         x_mov_rr(X_RBP, X_RSP);       /* mov rbp, rsp */
     }
     for (int i = 0; i < s_n_int_saved; i++) {
-        int r = X64_INT_PIN[i];
+        int r = s_saved_gprs[i];
         rex(false, 0, 0, r); eb((uint8_t)(0x50 + (r & 7))); /* push r */
     }
     if (!frameless && s_sub_rsp > 0) {
@@ -484,40 +473,38 @@ static void emit_one_core_x64(IPCore *core) {
     /* Tail-call re-entry lands right here (before parameter moves!) */
     core->body_offset = s_off;
 
-    /* Move incoming SysV AMD64 parameters into Flip-Flops.
-     * Copy FP params in REVERSE order because leaf cores pin FP slots to xmm4..xmm11,
-     * so destination (4 + fp_arg) > source (fp_arg) and reverse order is hazard-free! */
+    /* Move incoming SysV AMD64 parameters into their PnR-assigned Flip-Flop locations.
+     * Copy FP params in REVERSE order because destinations xmm4..xmm11 > sources xmm0..xmm7! */
     int int_arg = 0, fp_total = 0;
     uint8_t fp_param_idx[16];
     for (uint8_t p = 0; p < core->num_params; p++) {
         if (core->flop_is_fp[p]) {
             fp_param_idx[fp_total++] = p;
         } else {
-            int bslot = core->flop_bank_slot[p];
             int src_r;
             if (int_arg < 6) {
                 src_r = X64_ARG_GPR[int_arg];
             } else {
-                /* Incoming stack arg 6+ is at [rbp + 16 + (int_arg - 6)*8] */
                 rex(true, X_RAX, 0, X_RBP); eb(0x8B);
                 modrm_mem(X_RAX, X_RBP, -1, 0, 16 + (int_arg - 6) * 8);
                 src_r = X_RAX;
             }
-            if (bslot < s_n_int_pinned) {
-                x_mov_rr(X64_INT_PIN[bslot], src_r);
+            uint8_t phys = core->flop_phys[p];
+            if (phys != REG_SPILLED && phys != REG_NONE) {
+                x_mov_rr(phys, src_r);
             } else {
-                x_str_rbp(src_r, s_extra_int_off + (bslot - s_n_int_pinned) * 8);
+                x_str_rbp(src_r, s_extra_flop_off + (int32_t)core->flop_spill_idx[p] * 8);
             }
             int_arg++;
         }
     }
     for (int fi = fp_total - 1; fi >= 0; fi--) {
         uint8_t p = fp_param_idx[fi];
-        int bslot = core->flop_bank_slot[p];
-        if (bslot < s_n_fp_pinned) {
-            x_movsd_rr(4 + bslot, fi, core->flop_is_f32[p] != 0);
+        uint8_t phys = core->flop_phys[p];
+        if (phys != REG_SPILLED && phys != REG_NONE) {
+            x_movsd_rr(REG_FP_NUM(phys), fi, core->flop_is_f32[p] != 0);
         } else {
-            x_str_xmm_rbp(fi, s_extra_fp_off + (bslot - s_n_fp_pinned) * 8);
+            x_str_xmm_rbp(fi, s_extra_flop_off + (int32_t)core->flop_spill_idx[p] * 8);
         }
     }
 
@@ -955,31 +942,31 @@ static void emit_one_core_x64(IPCore *core) {
         case OP_FFLOP_RD: {
             if (n->flags & FLAG_PINNED) break;
             int slot = n->imm;
-            int bslot = core->flop_bank_slot[slot];
+            uint8_t phys = core->flop_phys[slot];
             if (core->flop_is_fp[slot]) {
                 int xd = dst_xfp(n, 0);
-                if (bslot < s_n_fp_pinned) x_movsd_rr(xd, 4 + bslot, is_f32);
-                else                       x_ldr_xmm_rbp(xd, s_extra_fp_off + (bslot - s_n_fp_pinned) * 8);
+                if (phys != REG_SPILLED && phys != REG_NONE) x_movsd_rr(xd, REG_FP_NUM(phys), is_f32);
+                else x_ldr_xmm_rbp(xd, s_extra_flop_off + (int32_t)core->flop_spill_idx[slot] * 8);
                 store_xfp(n, xd);
             } else {
                 int rd = dst_xint(n, X_RAX);
-                if (bslot < s_n_int_pinned) x_mov_rr(rd, X64_INT_PIN[bslot]);
-                else                        x_ldr_rbp(rd, s_extra_int_off + (bslot - s_n_int_pinned) * 8);
+                if (phys != REG_SPILLED && phys != REG_NONE) x_mov_rr(rd, phys);
+                else x_ldr_rbp(rd, s_extra_flop_off + (int32_t)core->flop_spill_idx[slot] * 8);
                 store_xint(n, rd);
             }
             break;
         }
         case OP_FFLOP_WR: {
             int slot = n->imm;
-            int bslot = core->flop_bank_slot[slot];
+            uint8_t phys = core->flop_phys[slot];
             if (core->flop_is_fp[slot]) {
                 int xn = load_xfp(n->in0, 0);
-                if (bslot < s_n_fp_pinned) x_movsd_rr(4 + bslot, xn, is_f32);
-                else                       x_str_xmm_rbp(xn, s_extra_fp_off + (bslot - s_n_fp_pinned) * 8);
+                if (phys != REG_SPILLED && phys != REG_NONE) x_movsd_rr(REG_FP_NUM(phys), xn, is_f32);
+                else x_str_xmm_rbp(xn, s_extra_flop_off + (int32_t)core->flop_spill_idx[slot] * 8);
             } else {
                 int rn = load_xint(n->in0, X_RAX);
-                if (bslot < s_n_int_pinned) x_mov_rr(X64_INT_PIN[bslot], rn);
-                else                        x_str_rbp(rn, s_extra_int_off + (bslot - s_n_int_pinned) * 8);
+                if (phys != REG_SPILLED && phys != REG_NONE) x_mov_rr(phys, rn);
+                else x_str_rbp(rn, s_extra_flop_off + (int32_t)core->flop_spill_idx[slot] * 8);
             }
             break;
         }
@@ -1178,7 +1165,7 @@ static void emit_one_core_x64(IPCore *core) {
         rex(true, 0, 0, X_RSP); eb(0x81); modrm_rr(0, X_RSP); e32(s_sub_rsp); /* add rsp, s_sub_rsp */
     }
     for (int i = s_n_int_saved - 1; i >= 0; i--) {
-        int r = X64_INT_PIN[i];
+        int r = s_saved_gprs[i];
         rex(false, 0, 0, r); eb((uint8_t)(0x58 + (r & 7))); /* pop r */
     }
     if (!frameless) eb(0x5D); /* pop rbp */
