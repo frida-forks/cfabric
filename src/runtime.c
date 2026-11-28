@@ -132,7 +132,29 @@ void *cf_resolve_extern(const char *name) {
             return g_cf.user_syms[i].addr;
         }
     }
-    /* 2. Dynamic lookup in host libc/libSystem/libm via dlsym */
+    /* 2. Fast pre-bound table for common libc functions (avoids cold dlsym overhead!) */
+    if (strcmp(name, "printf")   == 0) return (void *)(uintptr_t)&printf;
+    if (strcmp(name, "fprintf")  == 0) return (void *)(uintptr_t)&fprintf;
+    if (strcmp(name, "snprintf") == 0) return (void *)(uintptr_t)&snprintf;
+    if (strcmp(name, "puts")     == 0) return (void *)(uintptr_t)&puts;
+    if (strcmp(name, "putchar")  == 0) return (void *)(uintptr_t)&putchar;
+    if (strcmp(name, "malloc")   == 0) return (void *)(uintptr_t)&malloc;
+    if (strcmp(name, "calloc")   == 0) return (void *)(uintptr_t)&calloc;
+    if (strcmp(name, "realloc")  == 0) return (void *)(uintptr_t)&realloc;
+    if (strcmp(name, "free")     == 0) return (void *)(uintptr_t)&free;
+    if (strcmp(name, "memcpy")   == 0) return (void *)(uintptr_t)&memcpy;
+    if (strcmp(name, "memmove")  == 0) return (void *)(uintptr_t)&memmove;
+    if (strcmp(name, "memset")   == 0) return (void *)(uintptr_t)&memset;
+    if (strcmp(name, "memcmp")   == 0) return (void *)(uintptr_t)&memcmp;
+    if (strcmp(name, "strlen")   == 0) return (void *)(uintptr_t)&strlen;
+    if (strcmp(name, "strcmp")   == 0) return (void *)(uintptr_t)&strcmp;
+    if (strcmp(name, "fopen")    == 0) return (void *)(uintptr_t)&fopen;
+    if (strcmp(name, "fread")    == 0) return (void *)(uintptr_t)&fread;
+    if (strcmp(name, "fwrite")   == 0) return (void *)(uintptr_t)&fwrite;
+    if (strcmp(name, "fclose")   == 0) return (void *)(uintptr_t)&fclose;
+    if (strcmp(name, "exit")     == 0) return (void *)(uintptr_t)&exit;
+
+    /* 3. Dynamic lookup in host libc/libSystem/libm via dlsym */
     void *sym = dlsym(RTLD_DEFAULT, name);
     if (sym != NULL) {
         return sym;

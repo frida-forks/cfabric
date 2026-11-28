@@ -515,7 +515,9 @@ static void emit_one_core_arm64(IPCore *core) {
             uint32_t rn = load_int_op(n->in0, 8);
             uint32_t rd = dst_int_reg(n, 8);
             uint32_t cc = arm64_int_cc(n->aux);
-            emit32(0xF100001Fu | (((uint32_t)n->imm & 0xFFFu) << 10) | (rn << 5));
+            uint32_t imm = (uint32_t)n->imm;
+            if (imm <= 4095u) emit32(0xF100001Fu | (imm << 10) | (rn << 5));
+            else              emit32(0xF140001Fu | (((imm >> 12) & 0xFFFu) << 10) | (rn << 5));
             emit32(0x9A9F07E0u | ((cc ^ 1u) << 12) | rd);
             store_int_dst(n, rd);
             break;
@@ -830,7 +832,9 @@ static void emit_one_core_arm64(IPCore *core) {
         }
         case OP_BR_CMP_IMM: {
             uint32_t rn = load_int_op(n->in0, 8);
-            emit32(0xF100001Fu | (((uint32_t)n->next & 0xFFFu) << 10) | (rn << 5));
+            uint32_t imm = (uint32_t)n->next;
+            if (imm <= 4095u) emit32(0xF100001Fu | (imm << 10) | (rn << 5));
+            else              emit32(0xF140001Fu | (((imm >> 12) & 0xFFFu) << 10) | (rn << 5));
             add_fixup(AFIX_LBL_COND19, (uint32_t)n->imm);
             emit32(0x54000000u | arm64_int_cc(n->aux));
             break;

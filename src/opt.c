@@ -242,7 +242,8 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
         } else if (op == OP_AND && k1 && is_pow2(c1 + 1) >= 1) {
             n->op = OP_AND_IMM; n->in1 = WIRE_NONE; n->imm = (int32_t)opt_add_const(c1);
             n->flags |= FLAG_NONNEG; continue;
-        } else if (op == OP_CMP && k1 && c1 >= 0 && c1 <= 4095) {
+        } else if (op == OP_CMP && k1 &&
+                   (c1 >= 0 && (c1 <= 4095 || ((c1 & 4095) == 0 && c1 <= 61440)))) {
             n->op  = OP_CMP_IMM;
             n->in1 = WIRE_NONE;
             n->imm = (int32_t)c1;
@@ -259,7 +260,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                 n->in1 = cn->in1;
                 continue;
             }
-            if (cn->op == OP_CMP_IMM && cn->imm >= 0 && cn->imm <= 4095) {
+            if (cn->op == OP_CMP_IMM && cn->imm >= 0 && cn->imm <= 61440) {
                 n->op   = OP_BR_CMP_IMM;
                 n->aux  = (op == OP_BRZ) ? invert_cc(cn->aux) : cn->aux;
                 n->in0  = cn->in0;
@@ -409,7 +410,6 @@ static void pass_dsp_fusion(uint32_t start, uint32_t end) {
 
 static bool is_side_effect_root(uint8_t op) {
     switch (op) {
-    case OP_FFLOP_WR:
     case OP_MEM_ST:
     case OP_LABEL:
     case OP_JMP:
@@ -435,23 +435,59 @@ static bool is_side_effect_root(uint8_t op) {
 }
 
 static void pass_dce(uint32_t start, uint32_t end) {
+    /* Exact fixed-point DCE including dead Flip-Flop store elimination:
+     * OP_FFLOP_WR(slot) is only live if at least one live OP_FFLOP_RD(slot) exists! */
+    uint8_t flop_live[MAX_LOCALS];
+    memset(flop_live, 0, sizeof(flop_live));
+
     for (uint32_t i = start; i < end; i++) {
         g_cf.nodes[i].flags &= (uint8_t)~(FLAG_LIVE | FLAG_DEAD);
         if (is_side_effect_root(g_cf.nodes[i].op)) {
             g_cf.nodes[i].flags |= FLAG_LIVE;
         }
     }
-    for (int64_t i = (int64_t)end - 1; i >= (int64_t)start; i--) {
+
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (int64_t i = (int64_t)end - 1; i >= (int64_t)start; i--) {
+            Node *n = &g_cf.nodes[i];
+            if (!(n->flags & FLAG_LIVE)) continue;
+            if (n->op == OP_FFLOP_RD && n->imm >= 0 && n->imm < MAX_LOCALS && !flop_live[n->imm]) {
+                flop_live[n->imm] = 1;
+                changed = true;
+            }
+            if (n->in0 != WIRE_NONE && !(g_cf.nodes[n->in0].flags & FLAG_LIVE)) {
+                g_cf.nodes[n->in0].flags |= FLAG_LIVE;
+                changed = true;
+            }
+            if (n->in1 != WIRE_NONE && !(g_cf.nodes[n->in1].flags & FLAG_LIVE)) {
+                g_cf.nodes[n->in1].flags |= FLAG_LIVE;
+                changed = true;
+            }
+            if (n->in2 != WIRE_NONE && !(g_cf.nodes[n->in2].flags & FLAG_LIVE)) {
+                g_cf.nodes[n->in2].flags |= FLAG_LIVE;
+                changed = true;
+            }
+        }
+        for (uint32_t i = start; i < end; i++) {
+            Node *n = &g_cf.nodes[i];
+            if (n->op == OP_FFLOP_WR && !(n->flags & FLAG_LIVE) &&
+                n->imm >= 0 && n->imm < MAX_LOCALS && flop_live[n->imm]) {
+                n->flags |= FLAG_LIVE;
+                changed = true;
+            }
+        }
+    }
+
+    for (uint32_t i = start; i < end; i++) {
         Node *n = &g_cf.nodes[i];
         if (!(n->flags & FLAG_LIVE)) {
             n->flags |= FLAG_DEAD;
             g_cf.stat_dead_pruned++;
-            continue;
+        } else {
+            g_cf.stat_nodes_live++;
         }
-        g_cf.stat_nodes_live++;
-        if (n->in0 != WIRE_NONE) g_cf.nodes[n->in0].flags |= FLAG_LIVE;
-        if (n->in1 != WIRE_NONE) g_cf.nodes[n->in1].flags |= FLAG_LIVE;
-        if (n->in2 != WIRE_NONE) g_cf.nodes[n->in2].flags |= FLAG_LIVE;
     }
 }
 

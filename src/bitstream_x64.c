@@ -19,7 +19,9 @@ enum X64Reg {
     X_R12 = 12, X_R13 = 13, X_R14 = 14, X_R15 = 15
 };
 
-static const uint8_t X64_INT_PIN[5] = { X_RBX, X_R12, X_R13, X_R14, X_R15 };
+static const uint8_t X64_INT_PIN[8] = {
+    X_RBX, X_R12, X_R13, X_R14, X_R15, X_R8, X_R9, X_R10
+};
 static const uint8_t X64_ARG_GPR[6] = { X_RDI, X_RSI, X_RDX, X_RCX, X_R8, X_R9 };
 
 enum X64FixKind {
@@ -46,6 +48,7 @@ static int32_t  s_spill_off;       /* spilled combinational wires */
 static int32_t  s_local_mem_off;   /* &local, local arrays, structs */
 static uint32_t s_sub_rsp;         /* total bytes subtracted from rsp after pushes */
 static int      s_n_int_saved;
+static int      s_n_int_pinned;
 static int      s_n_fp_pinned;
 static uint32_t s_epi_lbl;
 
@@ -306,19 +309,48 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
      * Stack overflow int args (>= 6) go right at [rsp + (idx-6)*8], and staging starts at [rsp + 32]. */
     int n_int = 0, n_fp = 0;
 
-    if (n_args == 1) {
-        /* Fast path: 1-argument call has zero register-conflict hazard -> direct move! */
-        Node *an = &g_cf.nodes[arg_nodes[0]];
+    /* Check if direct register moves are conflict-free (no later arg reads a reg
+     * overwritten by an earlier arg, and all int args fit in registers < 6). */
+    bool direct_ok = true;
+    uint32_t written_gpr_mask = 0;
+    uint32_t written_xmm_mask = 0;
+    for (uint32_t k = 0; k < n_args && direct_ok; k++) {
+        Node *an  = &g_cf.nodes[arg_nodes[k]];
+        Node *src = &g_cf.nodes[an->in0];
         bool afp  = (an->flags & FLAG_FLOAT) != 0;
-        bool af32 = (an->flags & FLAG_F32) != 0;
+        int  ridx = an->aux & 0x0F;
         if (afp) {
-            int xm = load_xfp(an->in0, 0);
-            x_movsd_rr(0, xm, af32);
-            n_fp = 1;
+            if (ridx >= 8) { direct_ok = false; break; }
+            if (src->reg != REG_SPILLED) {
+                int sreg = REG_FP_NUM(src->reg);
+                if (written_xmm_mask & (1u << sreg)) { direct_ok = false; break; }
+            }
+            written_xmm_mask |= (1u << ridx);
         } else {
-            int r = load_xint(an->in0, X_RDI);
-            x_mov_rr(X_RDI, r);
-            n_int = 1;
+            if (ridx >= 6) { direct_ok = false; break; }
+            if (src->reg != REG_SPILLED) {
+                if (written_gpr_mask & (1u << src->reg)) { direct_ok = false; break; }
+            }
+            written_gpr_mask |= (1u << X64_ARG_GPR[ridx]);
+        }
+    }
+
+    if (direct_ok) {
+        for (uint32_t k = 0; k < n_args; k++) {
+            Node *an  = &g_cf.nodes[arg_nodes[k]];
+            bool afp  = (an->flags & FLAG_FLOAT) != 0;
+            bool af32 = (an->flags & FLAG_F32) != 0;
+            int  ridx = an->aux & 0x0F;
+            if (afp) {
+                int xm = load_xfp(an->in0, ridx);
+                x_movsd_rr(ridx, xm, af32);
+                if (ridx + 1 > n_fp) n_fp = ridx + 1;
+            } else {
+                int dst = X64_ARG_GPR[ridx];
+                int r = load_xint(an->in0, dst);
+                x_mov_rr(dst, r);
+                if (ridx + 1 > n_int) n_int = ridx + 1;
+            }
         }
     } else if (n_args > 1) {
         int stage_int[6];
@@ -398,10 +430,12 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
 static void emit_one_core_x64(IPCore *core) {
     core->jit_offset = s_off;
 
-    s_n_int_saved = (core->num_int_flops < 5) ? core->num_int_flops : 5;
-    s_n_fp_pinned = (!core->has_calls) ? ((core->num_fp_flops < 8) ? core->num_fp_flops : 8) : 0;
+    s_n_int_saved  = (core->num_int_flops < 5) ? core->num_int_flops : 5;
+    s_n_int_pinned = (!core->has_calls) ? ((core->num_int_flops < 8) ? core->num_int_flops : 8) : s_n_int_saved;
+    s_n_fp_pinned  = (!core->has_calls) ? ((core->num_fp_flops  < 8) ? core->num_fp_flops  : 8) : 0;
 
-    uint32_t extra_ints = (core->num_int_flops > 5) ? (uint32_t)(core->num_int_flops - 5) : 0;
+    uint32_t extra_ints = (core->num_int_flops > s_n_int_pinned)
+                        ? (uint32_t)(core->num_int_flops - s_n_int_pinned) : 0;
     uint32_t extra_fps  = (core->num_fp_flops > s_n_fp_pinned)
                         ? (uint32_t)(core->num_fp_flops - s_n_fp_pinned) : 0;
 
@@ -424,14 +458,26 @@ static void emit_one_core_x64(IPCore *core) {
     total_below_rbp = (total_below_rbp + 15u) & ~15u;
     s_sub_rsp = total_below_rbp - (uint32_t)(s_n_int_saved * 8);
 
+    /* Frameless leaf fast path: skip push rbp / mov rbp, rsp / sub rsp when
+     * no calls, no stack memory, no spills, no overflow flops, and <=6 int params! */
+    int n_int_params = 0;
+    for (uint8_t p = 0; p < core->num_params; p++) {
+        if (!core->flop_is_fp[p]) n_int_params++;
+    }
+    bool frameless = (!core->has_calls && g_cf.stat_tail_calls == 0 &&
+                      core->local_mem_bytes == 0 && core->num_spills == 0 &&
+                      extra_ints == 0 && extra_fps == 0 && n_int_params <= 6);
+
     /* ---- Prologue ---- */
-    eb(0x55);                     /* push rbp */
-    x_mov_rr(X_RBP, X_RSP);       /* mov rbp, rsp */
+    if (!frameless) {
+        eb(0x55);                     /* push rbp */
+        x_mov_rr(X_RBP, X_RSP);       /* mov rbp, rsp */
+    }
     for (int i = 0; i < s_n_int_saved; i++) {
         int r = X64_INT_PIN[i];
         rex(false, 0, 0, r); eb((uint8_t)(0x50 + (r & 7))); /* push r */
     }
-    if (s_sub_rsp > 0) {
+    if (!frameless && s_sub_rsp > 0) {
         rex(true, 0, 0, X_RSP); eb(0x81); modrm_rr(5, X_RSP); e32(s_sub_rsp); /* sub rsp, s_sub_rsp */
     }
 
@@ -457,10 +503,10 @@ static void emit_one_core_x64(IPCore *core) {
                 modrm_mem(X_RAX, X_RBP, -1, 0, 16 + (int_arg - 6) * 8);
                 src_r = X_RAX;
             }
-            if (bslot < 5) {
+            if (bslot < s_n_int_pinned) {
                 x_mov_rr(X64_INT_PIN[bslot], src_r);
             } else {
-                x_str_rbp(src_r, s_extra_int_off + (bslot - 5) * 8);
+                x_str_rbp(src_r, s_extra_int_off + (bslot - s_n_int_pinned) * 8);
             }
             int_arg++;
         }
@@ -539,14 +585,29 @@ static void emit_one_core_x64(IPCore *core) {
             break;
         }
 
-        /* --- 2-Address Integer ALU (dst == in1 conflict-safe!) --- */
+        /* --- 2-Address Integer ALU (with 1-insn 3-address LEA for ADD!) --- */
         case OP_ADD: case OP_SUB: case OP_AND: case OP_OR: case OP_XOR: {
             int rn = load_xint(n->in0, X_RAX);
             int rm = load_xint(n->in1, X_RDX);
             int rd = dst_xint(n, X_RAX);
+            if (op == OP_ADD && rd != rn && rd != rm) {
+                /* 3-address 1-cycle AGU add: lea rd, [rn + rm] (rm != rsp) */
+                int base = rn, idx = rm;
+                if (idx == X_RSP) { base = rm; idx = rn; }
+                if (idx != X_RSP) {
+                    rex(true, rd, idx, base); eb(0x8D); modrm_mem(rd, base, idx, 0, 0);
+                    store_xint(n, rd);
+                    break;
+                }
+            }
             if (rd == rm && rd != rn) {
-                x_mov_rr(X_RCX, rm);
-                rm = X_RCX;
+                if (op == OP_ADD || op == OP_AND || op == OP_OR || op == OP_XOR) {
+                    /* Commutative: swap rn and rm so rd == rn (0 moves!) */
+                    int tmp = rn; rn = rm; rm = tmp;
+                } else {
+                    x_mov_rr(X_RCX, rm);
+                    rm = X_RCX;
+                }
             }
             x_mov_rr(rd, rn);
             uint8_t opc = (op == OP_ADD) ? 0x01 : (op == OP_SUB ? 0x29 :
@@ -902,8 +963,8 @@ static void emit_one_core_x64(IPCore *core) {
                 store_xfp(n, xd);
             } else {
                 int rd = dst_xint(n, X_RAX);
-                if (bslot < 5) x_mov_rr(rd, X64_INT_PIN[bslot]);
-                else           x_ldr_rbp(rd, s_extra_int_off + (bslot - 5) * 8);
+                if (bslot < s_n_int_pinned) x_mov_rr(rd, X64_INT_PIN[bslot]);
+                else                        x_ldr_rbp(rd, s_extra_int_off + (bslot - s_n_int_pinned) * 8);
                 store_xint(n, rd);
             }
             break;
@@ -917,8 +978,8 @@ static void emit_one_core_x64(IPCore *core) {
                 else                       x_str_xmm_rbp(xn, s_extra_fp_off + (bslot - s_n_fp_pinned) * 8);
             } else {
                 int rn = load_xint(n->in0, X_RAX);
-                if (bslot < 5) x_mov_rr(X64_INT_PIN[bslot], rn);
-                else           x_str_rbp(rn, s_extra_int_off + (bslot - 5) * 8);
+                if (bslot < s_n_int_pinned) x_mov_rr(X64_INT_PIN[bslot], rn);
+                else                        x_str_rbp(rn, s_extra_int_off + (bslot - s_n_int_pinned) * 8);
             }
             break;
         }
@@ -1113,14 +1174,14 @@ static void emit_one_core_x64(IPCore *core) {
 
     /* ---- Epilogue ---- */
     s_lbl_off[s_epi_lbl] = s_off;
-    if (s_sub_rsp > 0) {
+    if (!frameless && s_sub_rsp > 0) {
         rex(true, 0, 0, X_RSP); eb(0x81); modrm_rr(0, X_RSP); e32(s_sub_rsp); /* add rsp, s_sub_rsp */
     }
     for (int i = s_n_int_saved - 1; i >= 0; i--) {
         int r = X64_INT_PIN[i];
         rex(false, 0, 0, r); eb((uint8_t)(0x58 + (r & 7))); /* pop r */
     }
-    eb(0x5D); /* pop rbp */
+    if (!frameless) eb(0x5D); /* pop rbp */
     eb(0xC3); /* ret */
 }
 

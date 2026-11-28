@@ -15,7 +15,8 @@ static uint32_t s_last_use[MAX_NODES];
 static uint32_t s_call_pref[MAX_NODES];
 
 typedef struct {
-    int     n_int_pin;
+    int     n_int_pin_leaf;
+    int     n_int_pin_call;
     uint8_t int_pin[10];
     int     n_int_comb;
     uint8_t int_comb[8];
@@ -27,30 +28,34 @@ typedef struct {
 } TargetRegs;
 
 static const TargetRegs REGS_ARM64 = {
-    .n_int_pin     = 10,
-    .int_pin       = { 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 },
-    .n_int_comb    = 7,
-    .int_comb      = { 9, 10, 11, 12, 13, 14, 15 },
-    .n_fp_pin_leaf = 8,
-    .n_fp_pin_call = 8,
-    .fp_pin        = { 32+8, 32+9, 32+10, 32+11, 32+12, 32+13, 32+14, 32+15 },
-    .n_fp_comb     = 16,
-    .fp_comb       = { 32+16, 32+17, 32+18, 32+19, 32+20, 32+21, 32+22, 32+23,
-                       32+24, 32+25, 32+26, 32+27, 32+28, 32+29, 32+30, 32+31 }
+    .n_int_pin_leaf = 10,
+    .n_int_pin_call = 10,
+    .int_pin        = { 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 },
+    .n_int_comb     = 7,
+    .int_comb       = { 9, 10, 11, 12, 13, 14, 15 },
+    .n_fp_pin_leaf  = 8,
+    .n_fp_pin_call  = 8,
+    .fp_pin         = { 32+8, 32+9, 32+10, 32+11, 32+12, 32+13, 32+14, 32+15 },
+    .n_fp_comb      = 16,
+    .fp_comb        = { 32+16, 32+17, 32+18, 32+19, 32+20, 32+21, 32+22, 32+23,
+                        32+24, 32+25, 32+26, 32+27, 32+28, 32+29, 32+30, 32+31 }
 };
 
-/* x86-64 physical reg IDs: 0=rax,1=rcx,2=rdx,3=rbx,4=rsp,5=rbp,6=rsi,7=rdi,8..15=r8..r15 */
+/* x86-64 physical reg IDs: 0=rax,1=rcx,2=rdx,3=rbx,4=rsp,5=rbp,6=rsi,7=rdi,8..15=r8..r15
+ * Leaf cores (has_calls==0) pin up to 8 int Flip-Flops (rbx, r12..r15 + r8..r10),
+ * always keeping at least 3 combinational GPRs (rsi, rdi, r11) spill-free! */
 static const TargetRegs REGS_X64 = {
-    .n_int_pin     = 5,
-    .int_pin       = { 3, 12, 13, 14, 15 },
-    .n_int_comb    = 6,
-    .int_comb      = { 6, 7, 8, 9, 10, 11 },
-    .n_fp_pin_leaf = 8,
-    .n_fp_pin_call = 0,
-    .fp_pin        = { 32+4, 32+5, 32+6, 32+7, 32+8, 32+9, 32+10, 32+11 },
-    .n_fp_comb     = 12,
-    .fp_comb       = { 32+12, 32+13, 32+14, 32+15, 32+4, 32+5, 32+6, 32+7,
-                       32+8, 32+9, 32+10, 32+11 }
+    .n_int_pin_leaf = 8,
+    .n_int_pin_call = 5,
+    .int_pin        = { 3, 12, 13, 14, 15, 8, 9, 10 },
+    .n_int_comb     = 6,
+    .int_comb       = { 6, 7, 11, 10, 9, 8 },
+    .n_fp_pin_leaf  = 8,
+    .n_fp_pin_call  = 0,
+    .fp_pin         = { 32+4, 32+5, 32+6, 32+7, 32+8, 32+9, 32+10, 32+11 },
+    .n_fp_comb      = 12,
+    .fp_comb        = { 32+12, 32+13, 32+14, 32+15, 32+4, 32+5, 32+6, 32+7,
+                        32+8, 32+9, 32+10, 32+11 }
 };
 
 static bool op_produces_value(uint8_t op) {
@@ -84,7 +89,8 @@ static uint8_t flop_pinned_reg(const IPCore *core, const TargetRegs *tr, int slo
         if (bank_slot < max_fp) return tr->fp_pin[bank_slot];
         return REG_NONE;
     } else {
-        if (bank_slot < tr->n_int_pin) return tr->int_pin[bank_slot];
+        int max_int = core->has_calls ? tr->n_int_pin_call : tr->n_int_pin_leaf;
+        if (bank_slot < max_int) return tr->int_pin[bank_slot];
         return REG_NONE;
     }
 }
@@ -111,22 +117,45 @@ static void pnr_one_core(IPCore *core, const TargetRegs *tr) {
         s_call_pref[i] = call_cnt;
     }
 
-    /* Determine active FP combinational pool (on x64 leaf cores, exclude pinned FP regs!) */
+    /* Determine active Int & FP combinational pools (exclude ONLY live pinned Flip-Flops!) */
+    uint32_t live_int_pin_mask = 0;
+    uint32_t live_fp_pin_mask  = 0;
+    int max_int_pin = core->has_calls ? tr->n_int_pin_call : tr->n_int_pin_leaf;
+    int max_fp_pin  = core->has_calls ? tr->n_fp_pin_call  : tr->n_fp_pin_leaf;
+    for (uint8_t p = 0; p < core->num_params; p++) {
+        int bslot = core->flop_bank_slot[p];
+        if (core->flop_is_fp[p]) { if (bslot < max_fp_pin)  live_fp_pin_mask  |= (1u << bslot); }
+        else                     { if (bslot < max_int_pin) live_int_pin_mask |= (1u << bslot); }
+    }
+    for (uint32_t i = start; i < end; i++) {
+        Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        if (n->op == OP_FFLOP_RD || n->op == OP_FFLOP_WR) {
+            int slot = n->imm;
+            int bslot = core->flop_bank_slot[slot];
+            if (core->flop_is_fp[slot]) { if (bslot < max_fp_pin)  live_fp_pin_mask  |= (1u << bslot); }
+            else                        { if (bslot < max_int_pin) live_int_pin_mask |= (1u << bslot); }
+        }
+    }
+
+    uint8_t active_int_comb[8];
+    int     n_active_int_comb = 0;
+    for (int k = 0; k < tr->n_int_comb; k++) {
+        uint8_t cand = tr->int_comb[k];
+        bool conflict = false;
+        for (int p = 0; p < max_int_pin; p++) {
+            if ((live_int_pin_mask & (1u << p)) && tr->int_pin[p] == cand) { conflict = true; break; }
+        }
+        if (!conflict) active_int_comb[n_active_int_comb++] = cand;
+    }
+
     uint8_t active_fp_comb[16];
     int     n_active_fp_comb = 0;
-    int     n_fp_pinned_used = 0;
-    if (!core->has_calls && tr->n_fp_pin_leaf > 0) {
-        n_fp_pinned_used = (core->num_fp_flops < tr->n_fp_pin_leaf)
-                         ? core->num_fp_flops : tr->n_fp_pin_leaf;
-    } else if (core->has_calls && tr->n_fp_pin_call > 0) {
-        n_fp_pinned_used = (core->num_fp_flops < tr->n_fp_pin_call)
-                         ? core->num_fp_flops : tr->n_fp_pin_call;
-    }
     for (int k = 0; k < tr->n_fp_comb; k++) {
         uint8_t cand = tr->fp_comb[k];
         bool conflict = false;
-        for (int p = 0; p < n_fp_pinned_used; p++) {
-            if (tr->fp_pin[p] == cand) { conflict = true; break; }
+        for (int p = 0; p < max_fp_pin; p++) {
+            if ((live_fp_pin_mask & (1u << p)) && tr->fp_pin[p] == cand) { conflict = true; break; }
         }
         if (!conflict) active_fp_comb[n_active_fp_comb++] = cand;
     }
@@ -210,7 +239,7 @@ static void pnr_one_core(IPCore *core, const TargetRegs *tr) {
             continue;
         }
 
-        /* 2d. Allocate from appropriate combinational register pool */
+        /* 2d. Allocate from appropriate combinational register pool (lowest-first maximizes xd==xn) */
         bool got = false;
         if (is_fp) {
             for (int r = 0; r < n_active_fp_comb; r++) {
@@ -222,10 +251,10 @@ static void pnr_one_core(IPCore *core, const TargetRegs *tr) {
                 }
             }
         } else {
-            for (int r = 0; r < tr->n_int_comb; r++) {
+            for (int r = 0; r < n_active_int_comb; r++) {
                 if (int_free_at[r] <= (int32_t)i) {
                     int_free_at[r] = (int32_t)end_use;
-                    n->reg = tr->int_comb[r];
+                    n->reg = active_int_comb[r];
                     got = true;
                     break;
                 }

@@ -24,11 +24,11 @@ Measured via [`bench/benchmark_vs_clang.py`](bench/benchmark_vs_clang.py) (2 war
 
 | Benchmark | Metric | **CFabric** | **TinyCC (`tcc -run`)** | **Clang `-O0`** | **Clang `-O3`** |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **Mandelbrot 240×160** | Compile / Exec / **Total** | **862 µs** / 2.43 ms / **3.29 ms** | 29.9 ms / 2.46 ms / 32.36 ms | ~85 ms / 2.60 ms / ~88 ms | 93.3 ms / **1.92 ms** / 95.2 ms |
-| **Collatz 1..100k** | Compile / Exec / **Total** | **809 µs** / **25.71 ms** / **26.52 ms** | 30.0 ms / 29.11 ms / 59.11 ms | ~85 ms / 28.38 ms / ~113 ms | 91.4 ms / 26.25 ms / 117.7 ms |
-| **Prime Sieve N=1M** | Compile / Exec / **Total** | **860 µs** / 4.18 ms / **5.04 ms** | 30.2 ms / 7.07 ms / 37.27 ms | ~90 ms / 5.74 ms / ~96 ms | 101.6 ms / **2.01 ms** / 103.6 ms |
-| **`fib(35)`** | Compile / Exec / **Total** | **789 µs** / 90.69 ms / **91.48 ms** | 30.6 ms / 116.41 ms / 147.01 ms | ~85 ms / 97.63 ms / ~183 ms | 99.6 ms / **49.52 ms** / 149.1 ms |
-| **Raytracer 320×200 (`f64`)** | Compile / Exec / **Total** | **1,714 µs** / 13.66 ms / **15.37 ms** | 30.1 ms / 13.85 ms / 43.95 ms | ~95 ms / 13.35 ms / ~108 ms | 107.1 ms / **4.10 ms** / 111.2 ms |
+| **Mandelbrot 240×160** | Compile / Exec / **Total** | **1.12 ms** / 2.44 ms / **3.56 ms** | 32.5 ms / 2.47 ms / 34.97 ms | ~95 ms / 3.00 ms / ~98 ms | 131.1 ms / **1.93 ms** / 133.0 ms |
+| **Collatz 1..100k** | Compile / Exec / **Total** | **1.07 ms** / **26.16 ms** / **27.23 ms** | 32.1 ms / 29.07 ms / 61.17 ms | ~95 ms / 29.17 ms / ~124 ms | 111.7 ms / 26.30 ms / 138.0 ms |
+| **Prime Sieve N=1M** | Compile / Exec / **Total** | **1.09 ms** / 4.19 ms / **5.28 ms** | 31.8 ms / 7.08 ms / 38.88 ms | ~95 ms / 5.80 ms / ~101 ms | 116.6 ms / **2.02 ms** / 118.6 ms |
+| **`fib(35)`** | Compile / Exec / **Total** | **1.04 ms** / 90.58 ms / **91.62 ms** | 34.3 ms / 117.66 ms / 151.96 ms | ~95 ms / 100.44 ms / ~195 ms | 114.7 ms / **49.85 ms** / 164.6 ms |
+| **Raytracer 320×200 (`f64`)** | Compile / Exec / **Total** | **1.87 ms** / 10.09 ms / **11.96 ms** | 31.8 ms / 13.78 ms / 45.58 ms | ~100 ms / 13.61 ms / ~114 ms | 125.3 ms / **4.11 ms** / 129.4 ms |
 
 ### Compiler Overview
 
