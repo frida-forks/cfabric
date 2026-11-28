@@ -390,6 +390,9 @@ typedef struct {
     uint8_t  base;        /* enum BaseType or TY_STRUCT_BASE + struct_id */
     uint8_t  ptr_depth;   /* 0 = value, 1 = T*, 2 = T**, ... */
     uint8_t  is_array;    /* 1 if array type (decays to pointer in rvalue) */
+    uint8_t  ptr_to_arr;  /* 1 for T(*)[N]: deref peels the pointer, not a level
+                           * of the array (disambiguates `int (*p)[4]` from
+                           * `int *p[4]`, both `{pd=1,is_array=1,array_len=4}`) */
     uint8_t  fn_sig;      /* 0 = normal type, 1..MAX_FN_SIGS = fn-ptr sig id + 1 */
     uint32_t array_len;   /* element count when is_array == 1 (supports multi-dim via elem_stride) */
     uint32_t inner_len;   /* 2nd dim length for 2D arrays T[M][N] (0 for 1D) */

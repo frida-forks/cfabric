@@ -20,8 +20,9 @@
  * 240 Hz, and the release velocity is solved so the ball meets the receiving
  * hand at the scheduled arrival.
  *
- * Layout notes: CFabric does not support `m[i][j]` yet, so every 2-D table here
- * is flattened by hand.
+ * Layout notes: CFabric now supports 2-D arrays (`m[i][j]`, row pointers,
+ * `typedef int Row[4]` — see tests/test_2d_arrays.py), but these tables predate
+ * that and stay flat: three floats per element, indexed by hand.
  * ========================================================================== */
 #ifndef JUGGLER_CORE_C
 #define JUGGLER_CORE_C

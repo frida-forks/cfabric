@@ -148,13 +148,21 @@ static CType make_type(uint8_t base) {
 
 static CType ptr_to(CType t) {
     if (t.is_array) {
-        /* Array decays to pointer to element */
+        if (t.ptr_to_arr) {
+            /* T(**)[N]: one more pointer over the same shape */
+            t.ptr_depth++;
+            return t;
+        }
         t.is_array = 0;
         t.array_len = 0;
+        t.ptr_to_arr = 0;
         if (t.inner_len > 0) {
+            /* Decaying T[M][N] yields the row pointer T(*)[N], not T*: the
+             * row shape survives so a second subscript can chain through it. */
             t.is_array = 1;
             t.array_len = t.inner_len;
             t.inner_len = 0;
+            t.ptr_to_arr = 1;
         }
     }
     t.ptr_depth++;
@@ -163,8 +171,18 @@ static CType ptr_to(CType t) {
 
 static CType deref_type(CType t) {
     if (t.is_array) {
+        /* Pointer-to-array T(*)[M][N]: the pointer level peels off and the
+         * array shape survives (deref(int(*)[4]) == int[4]). */
+        if (t.ptr_to_arr && t.ptr_depth > 0) {
+            t.ptr_depth--;
+            t.ptr_to_arr = 0;
+            return t;
+        }
+        /* Plain array object T[M][N] -> element T[N]; T[M] -> T. The pointer
+         * depth belongs to the element (array of fn ptrs, array of T*). */
         t.is_array = 0;
         t.array_len = 0;
+        t.ptr_to_arr = 0;
         if (t.inner_len > 0) {
             t.is_array = 1;
             t.array_len = t.inner_len;
@@ -180,7 +198,41 @@ static CType deref_type(CType t) {
     return t;
 }
 
+/* &arr yields pointer-to-array (T(*)[N]), &scalar is T*. */
+static CType addr_of_type(CType t) {
+    if (t.is_array && t.ptr_depth == 0) {
+        t.ptr_depth++;
+        t.ptr_to_arr = 1;
+        return t;
+    }
+    if (t.is_array) {          /* &rowptr: one more pointer over the shape */
+        t.ptr_depth++;
+        return t;
+    }
+    return ptr_to(t);
+}
+
+/* Apply `name[len][inner]` to a declared type. For a plain base the first dim
+ * is array_len and the second becomes inner_len (T[M][N]); for a typedef'd
+ * array base (Row m[3], Row == int[4]) the new dim wraps the existing shape. */
+static void decl_apply_dims(CType *ty, uint32_t alen) {
+    if (ty->is_array && ty->array_len > 0) {
+        if (ty->inner_len > 0) cf_die((int)cur_line(), "more than two array dimensions");
+        ty->inner_len = ty->array_len;
+        ty->array_len = alen;
+        return;
+    }
+    ty->is_array = 1;
+    ty->array_len = alen;
+}
+
+static void decl_apply_inner(CType *ty, uint32_t ilen) {
+    if (ty->inner_len > 0) cf_die((int)cur_line(), "more than two array dimensions");
+    ty->inner_len = ilen;
+}
+
 uint32_t cf_type_align(CType t) {
+    if (t.is_array && t.ptr_to_arr) return 8;   /* T(*)[N] is a pointer */
     if (t.is_array) {
         CType elem = deref_type(t);
         return cf_type_align(elem);
@@ -203,6 +255,7 @@ uint32_t cf_type_align(CType t) {
 }
 
 uint32_t cf_type_size(CType t) {
+    if (t.is_array && t.ptr_to_arr) return 8;   /* T(*)[N] is a pointer */
     if (t.is_array) {
         CType elem = deref_type(t);
         return t.array_len * cf_type_size(elem);
@@ -525,6 +578,7 @@ static CType usual_arith_type(CType a, CType b) {
  * Constant Expression Parser (Array Sizes, Enum Values, Case Labels, Globals)
  * ============================================================================ */
 static bool is_type_start(uint32_t pos);
+static void parse_typedef_decl(void);
 static CType parse_type_name(void);
 static int64_t parse_const_expr(void);
 
@@ -684,6 +738,29 @@ static bool try_parse_fn_ptr_decl(CType ret_ty, char *out_name, size_t name_cap,
         is_arr = 1;
     }
     expect_tok(TOK_RPAREN, "')' in function pointer declarator");
+    if (!is_arr && peek_kind() == TOK_LBRACK) {
+        /* int (*p)[4]  or  int (*p)[3][4]: pointer-to-array declarator. */
+        s_pos++;
+        uint32_t n1 = (peek_kind() == TOK_RBRACK) ? 0 : (uint32_t)parse_const_expr();
+        expect_tok(TOK_RBRACK, "']' in pointer-to-array declarator");
+        uint32_t n2 = 0;
+        if (peek_kind() == TOK_LBRACK) {
+            s_pos++;
+            n2 = (peek_kind() == TOK_RBRACK) ? 0 : (uint32_t)parse_const_expr();
+            expect_tok(TOK_RBRACK, "']' in pointer-to-array declarator");
+        }
+        if (n1 == 0)
+            cf_die((int)cur_line(), "pointer to array needs a size: int (*p)[4]");
+        CType at = ret_ty;
+        at.is_array   = 1;
+        at.ptr_to_arr = 1;
+        at.array_len  = n1;
+        at.inner_len  = n2;
+        at.ptr_depth  = (uint8_t)(ret_ty.ptr_depth + 1);
+        at.fn_sig     = 0;
+        *out_ty = at;
+        return true;
+    }
     expect_tok(TOK_LPAREN, "'(' for function pointer parameters");
 
     FnSig sig;
@@ -710,6 +787,18 @@ static bool try_parse_fn_ptr_decl(CType ret_ty, char *out_name, size_t name_cap,
                     s_pos++;
                     if (peek_kind() != TOK_RBRACK) (void)parse_const_expr();
                     expect_tok(TOK_RBRACK, "']'");
+                    if (peek_kind() == TOK_LBRACK) {
+                        s_pos++;
+                        uint32_t n2 = (peek_kind() == TOK_RBRACK)
+                                      ? 0 : (uint32_t)parse_const_expr();
+                        expect_tok(TOK_RBRACK, "']'");
+                        if (n2 == 0)
+                            cf_die((int)cur_line(),
+                                   "array parameter needs an inner size: int m[][4]");
+                        pt.is_array  = 1;
+                        pt.array_len = n2;
+                        pt.inner_len = 0;
+                    }
                     pt.ptr_depth++;
                 }
             }
@@ -762,11 +851,10 @@ static void parse_struct_body(int sid, bool is_union) {
                     s_pos++;
                     uint32_t alen = (uint32_t)parse_const_expr();
                     expect_tok(TOK_RBRACK, "']'");
-                    ft.is_array = 1;
-                    ft.array_len = alen;
+                    decl_apply_dims(&ft, alen);
                     if (peek_kind() == TOK_LBRACK) {
                         s_pos++;
-                        ft.inner_len = (uint32_t)parse_const_expr();
+                        decl_apply_inner(&ft, (uint32_t)parse_const_expr());
                         expect_tok(TOK_RBRACK, "']'");
                     }
                 }
@@ -1000,11 +1088,14 @@ static ExprVal lval_to_rval(LVal lv) {
         ev.wire = read_flop((uint16_t)lv.slot);
         return ev;
     }
-    if (lv.type.is_array || ty_is_struct(lv.type)) {
-        /* Arrays decay to address; structs pass around by address internally */
+    if ((lv.type.is_array && !lv.type.ptr_to_arr) || ty_is_struct(lv.type)) {
+        /* Array objects decay to address (ptr_to keeps the row shape for 2-D
+         * arrays: T[M][N] decays to T(*)[N], so a second subscript chains
+         * through it); structs pass around by address internally. A pointer to
+         * array (ptr_to_arr) is an ordinary 8-byte pointer value, loaded. */
         ev.wire = lval_address(lv);
         if (lv.type.is_array) {
-            ev.type = ptr_to(deref_type(lv.type));
+            ev.type = ptr_to(lv.type);
         }
         return ev;
     }
@@ -1664,7 +1755,7 @@ static ExprVal synth_unary(void) {
         LVal lv;
         synth_postfix(&lv);
         if (lv.kind != LV_MEM) cf_die((int)cur_line(), "cannot take address of non-lvalue");
-        ExprVal r = { lval_address(lv), ptr_to(lv.type) };
+        ExprVal r = { lval_address(lv), addr_of_type(lv.type) };
         return r;
     }
     if (k == TOK_STAR) {
@@ -2157,6 +2248,42 @@ static void emit_zero_stack_bytes(uint32_t stack_off, uint32_t sz) {
     }
 }
 
+/* Nested-brace initializer for stack arrays (2-D arrays, arrays of structs).
+ * `stack_off` is where this array lives; the caller zeroes the whole object
+ * up front, so omitted elements (here and in subranges) stay zero. */
+static void parse_local_arr_init(uint32_t stack_off, CType ty) {
+    CType ety = deref_type(ty);
+    uint32_t esz = cf_type_size(ety);
+    uint32_t idx = 0;
+    expect_tok(TOK_LBRACE, "'{' in array initializer");
+    while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
+        if (peek_kind() == TOK_LBRACK) {
+            s_pos++;
+            idx = (uint32_t)parse_const_expr();
+            expect_tok(TOK_RBRACK, "']' in array designator");
+            expect_tok(TOK_ASSIGN, "'=' after array designator");
+        }
+        if ((ety.is_array || ty_is_struct(ety)) && peek_kind() == TOK_LBRACE) {
+            /* Row of rows / row of structs: zero the subrange and recurse. */
+            emit_zero_stack_bytes(stack_off + idx * esz, cf_type_size(ety));
+            parse_local_arr_init(stack_off + idx * esz, ety);
+        } else if (ety.is_array) {
+            cf_die((int)cur_line(),
+                   "flat initializer for a multi-dimensional array; use nested braces");
+        } else {
+            ExprVal iv = synth_assign();
+            uint16_t w = coerce_wire(iv.wire, iv.type, ety);
+            uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE,
+                                      WIRE_NONE, (int32_t)(stack_off + idx * esz));
+            LVal lv2 = { LV_MEM, 0, base, WIRE_NONE, 0, 0, ety };
+            emit_mem_store(lv2, w);
+        }
+        idx++;
+        if (peek_kind() == TOK_COMMA) s_pos++;
+    }
+    expect_tok(TOK_RBRACE, "'}'");
+}
+
 static void add_local_var(const char *name, CType ty, bool has_init) {
     if (s_local_count >= MAX_LOCALS) cf_die((int)cur_line(), "too many local variables");
     LocalVar *v = &s_locals[s_local_count++];
@@ -2190,32 +2317,15 @@ static void add_local_var(const char *name, CType ty, bool has_init) {
 
     if (has_init) {
         if (peek_kind() == TOK_LBRACE && (ty.is_array || ty_is_struct(ty))) {
-            s_pos++;
             /* Zero-initialize aggregate up front so designated/partial initializers leave omitted elements 0! */
             emit_zero_stack_bytes(v->stack_off, cf_type_size(ty));
             uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
                                       WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)v->stack_off);
             if (ty.is_array) {
-                CType ety = deref_type(ty);
-                uint32_t esz = cf_type_size(ety);
-                uint32_t idx = 0;
-                while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-                    if (peek_kind() == TOK_LBRACK) {
-                        s_pos++;
-                        idx = (uint32_t)parse_const_expr();
-                        expect_tok(TOK_RBRACK, "']' in array designator");
-                        expect_tok(TOK_ASSIGN, "'=' after array designator");
-                    }
-                    ExprVal iv = synth_assign();
-                    uint16_t w = coerce_wire(iv.wire, iv.type, ety);
-                    LVal lv = { LV_MEM, 0, base, WIRE_NONE, (int32_t)(idx * esz), 0, ety };
-                    emit_mem_store(lv, w);
-                    idx++;
-                    if (peek_kind() == TOK_COMMA) s_pos++;
-                }
-                expect_tok(TOK_RBRACE, "'}'");
+                parse_local_arr_init(v->stack_off, ty);   /* consumes '{' */
             } else {
                 StructDef *sd = &g_cf.structs[ty.base - TY_STRUCT_BASE];
+                expect_tok(TOK_LBRACE, "'{' in struct initializer");
                 uint16_t fi = 0;
                 while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
                     if (peek_kind() == TOK_DOT) {
@@ -2292,11 +2402,10 @@ static void synth_local_decl(void) {
                 s_pos++;
                 uint32_t alen = (peek_kind() == TOK_RBRACK) ? 0 : (uint32_t)parse_const_expr();
                 expect_tok(TOK_RBRACK, "']'");
-                ty.is_array = 1;
-                ty.array_len = alen;
+                decl_apply_dims(&ty, alen);
                 if (peek_kind() == TOK_LBRACK) {
                     s_pos++;
-                    ty.inner_len = (uint32_t)parse_const_expr();
+                    decl_apply_inner(&ty, (uint32_t)parse_const_expr());
                     expect_tok(TOK_RBRACK, "']'");
                 }
             }
@@ -2341,7 +2450,9 @@ static void synth_block(void) {
     uint32_t prev_locals = s_local_count;
     s_scope_depth++;
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-        if (is_type_start(s_pos)) {
+        if (peek_kind() == TOK_KW_TYPEDEF) {
+            parse_typedef_decl();
+        } else if (is_type_start(s_pos)) {
             synth_local_decl();
         } else {
             synth_stmt();
@@ -4557,6 +4668,37 @@ static int64_t parse_const_val_for_type(CType ty) {
     return parse_const_expr();
 }
 
+/* `typedef int Row[4];` — legal at file and block scope in C. */
+static void parse_typedef_decl(void) {
+    s_pos++; /* 'typedef' */
+    CType base = parse_type_spec(NULL, NULL);
+    while (peek_kind() == TOK_STAR) { s_pos++; base.ptr_depth++; }
+    char alias[48];
+    if (is_fn_ptr_declarator()) {
+        CType fpt;
+        try_parse_fn_ptr_decl(base, alias, sizeof(alias), &fpt);
+        base = fpt;
+    } else {
+        if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected typedef alias name");
+        tok_ident_str(cur_tok(), alias, sizeof(alias));
+        s_pos++;
+        /* typedef int Row[4]; typedef int Grid[3][4]; */
+        if (peek_kind() == TOK_LBRACK) {
+            s_pos++;
+            uint32_t alen = (peek_kind() == TOK_RBRACK) ? 0 : (uint32_t)parse_const_expr();
+            expect_tok(TOK_RBRACK, "']' in typedef");
+            decl_apply_dims(&base, alen);
+            if (peek_kind() == TOK_LBRACK) {
+                s_pos++;
+                decl_apply_inner(&base, (uint32_t)parse_const_expr());
+                expect_tok(TOK_RBRACK, "']' in typedef");
+            }
+        }
+    }
+    expect_tok(TOK_SEMI, "';' after typedef");
+    add_typedef(alias, base);
+}
+
 void cf_synth_program(void) {
     g_cf.node_count    = 0;
     g_cf.const_count   = 0;
@@ -4586,21 +4728,7 @@ void cf_synth_program(void) {
         if (peek_kind() == TOK_SEMI) { s_pos++; continue; }
 
         if (peek_kind() == TOK_KW_TYPEDEF) {
-            s_pos++;
-            CType base = parse_type_spec(NULL, NULL);
-            while (peek_kind() == TOK_STAR) { s_pos++; base.ptr_depth++; }
-            char alias[48];
-            if (is_fn_ptr_declarator()) {
-                CType fpt;
-                try_parse_fn_ptr_decl(base, alias, sizeof(alias), &fpt);
-                base = fpt;
-            } else {
-                if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected typedef alias name");
-                tok_ident_str(cur_tok(), alias, sizeof(alias));
-                s_pos++;
-            }
-            expect_tok(TOK_SEMI, "';' after typedef");
-            add_typedef(alias, base);
+            parse_typedef_decl();
             continue;
         }
 
@@ -4661,10 +4789,25 @@ void cf_synth_program(void) {
                             s_pos++;
                         }
                         if (peek_kind() == TOK_LBRACK) {
-                            /* Array parameter decays to pointer */
+                            /* Array parameter decays to pointer; a second dim
+                             * makes it a row pointer: int m[3][4] and int m[][4]
+                             * both decay to int(*)[4]. */
                             s_pos++;
                             if (peek_kind() != TOK_RBRACK) (void)parse_const_expr();
                             expect_tok(TOK_RBRACK, "']'");
+                            if (peek_kind() == TOK_LBRACK) {
+                                s_pos++;
+                                uint32_t n2 = (peek_kind() == TOK_RBRACK)
+                                              ? 0 : (uint32_t)parse_const_expr();
+                                expect_tok(TOK_RBRACK, "']'");
+                                if (n2 == 0)
+                                    cf_die((int)cur_line(),
+                                           "array parameter needs an inner size: int m[][4]");
+                                pt.is_array   = 1;
+                                pt.ptr_to_arr = 1;
+                                pt.array_len  = n2;
+                                pt.inner_len  = 0;
+                            }
                             pt.ptr_depth++;
                         }
                     }
@@ -4750,11 +4893,11 @@ void cf_synth_program(void) {
                 s_pos++;
                 uint32_t alen = (peek_kind() == TOK_RBRACK) ? 0 : (uint32_t)parse_const_expr();
                 expect_tok(TOK_RBRACK, "']'");
-                ty.is_array = 1;
-                ty.array_len = alen;
+                decl_apply_dims(&ty, alen);
                 if (peek_kind() == TOK_LBRACK) {
                     s_pos++;
-                    ty.inner_len = (uint32_t)parse_const_expr();
+                    decl_apply_inner(&ty, (peek_kind() == TOK_RBRACK)
+                                          ? 0 : (uint32_t)parse_const_expr());
                     expect_tok(TOK_RBRACK, "']'");
                 }
             }
