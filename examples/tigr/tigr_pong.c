@@ -51,10 +51,13 @@ static void draw_digit(int x, int y, int d, int scale, TPixel c) {
     }
 }
 
+/* Draws `v` left-aligned at x. (Digits used to be placed at fixed offsets 0, 4s
+ * and 8s inside a 3-digit field, which silently pushed a 1-digit score 8*scale
+ * pixels to the right — that put both scores on the right half.) */
 static void draw_number(int x, int y, int v, int scale, TPixel c) {
-    if (v >= 100) draw_digit(x, y, v / 100, scale, c);
-    if (v >= 10)  draw_digit(x + 4 * scale, y, (v / 10) % 10, scale, c);
-    draw_digit(x + 8 * scale, y, v % 10, scale, c);
+    if (v >= 100) { draw_digit(x, y, v / 100, scale, c); x += 4 * scale; v %= 100; }
+    if (v >= 10)  { draw_digit(x, y, v / 10, scale, c);  x += 4 * scale; v %= 10; }
+    draw_digit(x, y, v, scale, c);
 }
 
 /* Width of draw_number()'s output for `v` at `scale` (3 tall cells + 1 gap). */
@@ -227,22 +230,40 @@ int main(void) {
          * steps: the old per-frame target wobble moved ±speed every other frame. */
         if (d1 != 0) { if (last1 != 0 && ((d1 > 0) != (last1 > 0))) rev1++; last1 = d1; }
         if (d2 != 0) { if (last2 != 0 && ((d2 > 0) != (last2 > 0))) rev2++; last2 = d2; }
-        /* centre band must stay clear of score glyphs */
-        for (int x = W / 2 - 3; x <= W / 2 + 3; x++)
-            for (int y = 14; y < 40; y++)
-                if (is_score_colour(g_screen->pix[y * W + x])) {
-                    printf("FAIL frame %d: score glyph at (%d,%d) overlaps the centre line\n", i, x, y);
-                    fails++;
-                    break;
+        /* one score on each side: blue must stay left of the centre line, red to
+         * its right (a "band is clear" check alone passed while both numbers had
+         * drifted onto the right half) */
+        int blue_min = W, blue_max = -1, red_min = W, red_max = -1;
+        for (int x = 0; x < W; x++)
+            for (int y = 14; y < 40; y++) {
+                TPixel p = g_screen->pix[y * W + x];
+                if (p.r < 170 && p.g > 185 && p.b > 245) {
+                    if (x < blue_min) blue_min = x;
+                    if (x > blue_max) blue_max = x;
+                } else if (p.r > 245 && p.g < 170 && p.b < 170) {
+                    if (x < red_min) red_min = x;
+                    if (x > red_max) red_max = x;
                 }
+            }
+        if (blue_max < 0 || red_min == W) {
+            printf("FAIL frame %d: missing score glyph (blue_max=%d red_min=%d)\n", i, blue_max, red_min);
+            fails++;
+            break;
+        }
+        if (blue_max >= W / 2 - 2 || red_min <= W / 2 + 2) {
+            printf("FAIL frame %d: scores not centred (blue %d..%d, red %d..%d, line at %d)\n",
+                   i, blue_min, blue_max, red_min, red_max, W / 2);
+            fails++;
+            break;
+        }
     }
     if (!fails && (rev1 > 240 || rev2 > 240)) {
         printf("FAIL paddle oscillation: %d/%d direction reversals in 1200 frames\n", rev1, rev2);
         fails++;
     }
     if (!fails) {
-        printf("pong selftest ok: 1200 frames, reversals %d/%d, score clear of x=%d..%d\n",
-               rev1, rev2, W / 2 - 3, W / 2 + 3);
+        printf("pong selftest ok: 1200 frames, reversals %d/%d, scores centred on x=%d\n",
+               rev1, rev2, W / 2);
     }
     return fails ? 1 : 0;
 }

@@ -71,8 +71,9 @@ rallies indefinitely.
 
 The Pong cart's invariants are regression-tested (build `tigr_pong_check.c` with
 `-DPONG_SELFTEST`): over 1200 frames the score glyphs never enter the centre band
-and each paddle's per-frame delta never reverses direction more than ~20% of the
-time. That second check is what catches the *vibration* — with a target that is
+each paddle's per-frame delta never reverses direction more than ~20% of the
+time, and (from the score-placement bug) the blue glyph stays strictly left of
+the centre line while the red one stays strictly right of it. That second check is what catches the *vibration* — with a target that is
 re-rolled every frame the paddles still move at a legal speed, they just oscillate
 (measured: 271/402 direction reversals before the fix, 6/8 after).
 
@@ -85,7 +86,10 @@ Two API details that bite:
   yet, so the Pong score is drawn as 3x5 rect glyphs. Each number is aligned
   *away* from the centre line (`draw_number_right(W/2-10, …)` and
   `draw_number(W/2+10, …)`); placing the left score at `W/2-40` put its 12 px
-  glyph straight on top of the dashed line.
+  glyph straight on top of the dashed line. `draw_number()` must be *left*-
+  aligned from `x`: it used to place digits at fixed offsets `0, 4s, 8s` inside a
+  3-digit field, so a 1-digit score appeared `8*scale` px too far right and both
+  numbers drifted into the right half.
 
 ## Launching a window without SDL
 
