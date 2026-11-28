@@ -6,39 +6,39 @@ Built as a sibling project to [PyFabric](../python), CFabric applies the exact s
 
 ---
 
-## Performance: CFabric vs. TinyCC (`tcc`) vs. Clang (`-O0` / `-O3`)
+## Performance: CFabric vs. TinyCC (`tcc`) vs. Clang
 
-Measured via [`bench/benchmark_vs_clang.py`](bench/benchmark_vs_clang.py) (2 warmup + 7 measured runs, median pure in-process execution time via `CLOCK_MONOTONIC` / `mach_absolute_time`, verified identical checksums across all engines, and fair in-memory `tcc -run` compile time):
+Measured via [`bench/benchmark_vs_clang.py`](bench/benchmark_vs_clang.py) (2 warmup + 7 measured runs, median pure in-process execution time, fair in-memory `tcc -run` compile time, verified identical checksums across all engines; see [`docs/performance.md`](docs/performance.md) for full breakdown):
 
-### ARM64 Native (Apple Silicon `arm64-apple-darwin`)
+### ARM64 Native (Apple Silicon)
 
-| Benchmark | **CFabric Comp** | **TCC `-run` Comp** | **Clang `-O3` Comp** | **CFabric Exec** | **TCC Exec** | **Clang `-O0`** | **Clang `-O3`** | **vs. TCC** | **vs. `-O3`** |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Mandelbrot 240×160** | **150 µs** | 14.0 ms | 99.9 ms | **2.10 ms** | 2.66 ms | 2.77 ms | 1.89 ms | **1.27× faster** | **1.11×** |
-| **Collatz 1..100k** *(MUX)* | **125 µs** | 14.4 ms | 98.5 ms | **25.69 ms** | 37.75 ms | 38.43 ms | 17.61 ms | **1.47× faster** | **1.46×** |
-| **Prime Sieve N=1M** | **149 µs** | 14.1 ms | 104.5 ms | **4.07 ms** | 8.64 ms | 11.11 ms | 1.23 ms | **2.12× faster** | **3.30×** |
-| **`fib(35)`** *(Recursion)* | **117 µs** | 15.3 ms | 96.1 ms | **65.25 ms** | 72.98 ms | 80.85 ms | 44.30 ms | **1.12× faster** | **1.47×** |
-| **Raytracer 320×200** *(`f64`)* | **454 µs** | 14.3 ms | 111.3 ms | **7.13 ms** | 11.66 ms | 11.70 ms | 4.07 ms | **1.64× faster** | **1.75×** |
+| Benchmark | Metric | **CFabric** | **TinyCC (`tcc -run`)** | **Clang `-O0`** | **Clang `-O3`** |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Mandelbrot 240×160** | Compile / Exec / **Total** | **150 µs** / 2.10 ms / **2.25 ms** | 14.0 ms / 2.66 ms / 16.66 ms | ~85 ms / 2.77 ms / ~88 ms | 99.9 ms / **1.89 ms** / 101.8 ms |
+| **Collatz 1..100k** | Compile / Exec / **Total** | **125 µs** / 25.69 ms / **25.82 ms** | 14.4 ms / 37.75 ms / 52.15 ms | ~85 ms / 38.43 ms / ~123 ms | 98.5 ms / **17.61 ms** / 116.1 ms |
+| **Prime Sieve N=1M** | Compile / Exec / **Total** | **149 µs** / 4.07 ms / **4.22 ms** | 14.1 ms / 8.64 ms / 22.74 ms | ~90 ms / 11.11 ms / ~101 ms | 104.5 ms / **1.23 ms** / 105.7 ms |
+| **`fib(35)`** | Compile / Exec / **Total** | **117 µs** / 65.25 ms / **65.37 ms** | 15.3 ms / 72.98 ms / 88.28 ms | ~85 ms / 80.85 ms / ~166 ms | 96.1 ms / **44.30 ms** / 140.4 ms |
+| **Raytracer 320×200 (`f64`)** | Compile / Exec / **Total** | **454 µs** / 7.13 ms / **7.58 ms** | 14.3 ms / 11.66 ms / 25.96 ms | ~95 ms / 11.70 ms / ~107 ms | 111.3 ms / **4.07 ms** / 115.4 ms |
 
 ### x86-64 (SysV AMD64 via Rosetta 2)
 
-| Benchmark | **CFabric Comp** | **TCC `-run` Comp** | **Clang `-O3` Comp** | **CFabric Exec** | **TCC Exec** | **Clang `-O0`** | **Clang `-O3`** | **vs. TCC** | **vs. `-O3`** |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Mandelbrot 240×160** | **862 µs** | 29.9 ms | 93.3 ms | **2.43 ms** | 2.46 ms | 2.60 ms | 1.92 ms | **1.01× faster** | **1.26×** |
-| **Collatz 1..100k** *(MUX)* | **809 µs** | 30.0 ms | 91.4 ms | **25.71 ms** | 29.11 ms | 28.38 ms | 26.25 ms | **1.13× faster** | **0.98× (faster!)** |
-| **Prime Sieve N=1M** | **860 µs** | 30.2 ms | 101.6 ms | **4.18 ms** | 7.07 ms | 5.74 ms | 2.01 ms | **1.69× faster** | **2.08×** |
-| **`fib(35)`** *(Recursion)* | **789 µs** | 30.6 ms | 99.6 ms | **90.69 ms** | 116.41 ms | 97.63 ms | 49.52 ms | **1.28× faster** | **1.83×** |
-| **Raytracer 320×200** *(`f64`)* | **1,714 µs** | 30.1 ms | 107.1 ms | **13.66 ms** | 13.85 ms | 13.35 ms | 4.10 ms | **1.01× faster** | **3.33×** |
+| Benchmark | Metric | **CFabric** | **TinyCC (`tcc -run`)** | **Clang `-O0`** | **Clang `-O3`** |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Mandelbrot 240×160** | Compile / Exec / **Total** | **862 µs** / 2.43 ms / **3.29 ms** | 29.9 ms / 2.46 ms / 32.36 ms | ~85 ms / 2.60 ms / ~88 ms | 93.3 ms / **1.92 ms** / 95.2 ms |
+| **Collatz 1..100k** | Compile / Exec / **Total** | **809 µs** / **25.71 ms** / **26.52 ms** | 30.0 ms / 29.11 ms / 59.11 ms | ~85 ms / 28.38 ms / ~113 ms | 91.4 ms / 26.25 ms / 117.7 ms |
+| **Prime Sieve N=1M** | Compile / Exec / **Total** | **860 µs** / 4.18 ms / **5.04 ms** | 30.2 ms / 7.07 ms / 37.27 ms | ~90 ms / 5.74 ms / ~96 ms | 101.6 ms / **2.01 ms** / 103.6 ms |
+| **`fib(35)`** | Compile / Exec / **Total** | **789 µs** / 90.69 ms / **91.48 ms** | 30.6 ms / 116.41 ms / 147.01 ms | ~85 ms / 97.63 ms / ~183 ms | 99.6 ms / **49.52 ms** / 149.1 ms |
+| **Raytracer 320×200 (`f64`)** | Compile / Exec / **Total** | **1,714 µs** / 13.66 ms / **15.37 ms** | 30.1 ms / 13.85 ms / 43.95 ms | ~95 ms / 13.35 ms / ~108 ms | 107.1 ms / **4.10 ms** / 111.2 ms |
 
-### Binary Size (Stripped)
+### Compiler Overview
 
-| Binary | Targets Included | Stripped Size |
-| :--- | :--- | :---: |
-| **`cfabric`** (ARM64) | ARM64 + x86-64 + Verilog-2001 + Bare-Metal (ARM64 EL1 & x86-64 Long Mode) | **212 KB** |
-| **`cfabric-x64`** (x86-64) | ARM64 + x86-64 + Verilog-2001 + Bare-Metal (ARM64 EL1 & x86-64 Long Mode) | **195 KB** |
-| **`libcfabric.dylib`** | Embeddable Micro-JIT shared library (`cf_compile`, `cf_get_fn`, `cf_add_symbol`) | **197 KB** |
-| **TinyCC `tcc` (`mob`)** | Single-architecture C compiler | **398–407 KB** *(~2× larger)* |
-| **Apple Clang 21** | Full LLVM/Clang toolchain | **118.8 MB** *(~560× larger)* |
+| Dimension | **CFabric** | **TinyCC (`mob`)** | **Clang 21 (`-O3`)** |
+| :--- | :--- | :--- | :--- |
+| **Stripped Binary Size** | **195–212 KB** *(all targets in 1 bin)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
+| **C Standard Coverage** | Synthesizable C99 + virtual headers + `dlsym` `libc` | Full C99 / partial C11 + real SDK headers | Full C89/C99/C11/C17/C23 |
+| **Optimization Passes** | Const fold, SR, DSP FMA/LEA fusion, branchless MUX, DCE, Dual-Bank PnR | Single-pass naive register/stack codegen | Full LLVM SSA, LICM, inlining, auto-vectorization |
+| **Targets in Single Binary** | ARM64 + x86-64 + Verilog-2001 + Bare-Metal (ARM64 EL1 & x86-64) | Single configured CPU | Multi-ISA (with external linker) |
+| **Embeddable In-Process JIT** | `libcfabric` (**197 KB**) | `libtcc` | LLVM OrcJIT (~tens of MB) |
 
 ---
 
@@ -105,7 +105,7 @@ make test   # Runs 12 ARM64 + 12 x86-64 differential tests vs clang -O2,
 make bench  # Runs CFabric vs TinyCC vs Clang (-O0/-O3) across both ISAs
 ```
 
-See [`docs/architecture.md`](docs/architecture.md) for the full IR, dual-ISA register partition, and lowering specification.
+See [`docs/architecture.md`](docs/architecture.md) for the IR, dual-ISA register partition, and lowering specification, and [`docs/performance.md`](docs/performance.md) for full CFabric vs. TinyCC vs. Clang benchmarks.
 
 ## License
 
