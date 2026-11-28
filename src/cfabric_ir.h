@@ -207,6 +207,15 @@ enum CondCode {
     CC_HS = 9         /* >= (unsigned) */
 };
 
+/* 128-bit SIMD Vector Lane Kinds (stored in aux of OP_V*) */
+enum VecKind {
+    VEC_I8x16 = 0,
+    VEC_I32x4 = 1,
+    VEC_F32x4 = 2,
+    VEC_F64x2 = 3,
+    VEC_I64x2 = 4
+};
+
 /* Memory width & signedness kinds (stored in aux & 0x0F of OP_MEM_LD/ST) */
 enum MemKind {
     MEM_I8  = 0,
@@ -324,6 +333,17 @@ enum NetOp {
     OP_EXTERN_CALL,   /* imm = extern_id, aux = (nfp<<4)|nint, next = nvarargs */
     OP_CALL_IND,      /* in0 = fn ptr wire, aux = (nfp<<4)|nint, next = nvarargs */
     OP_RET,           /* in0 = return wire or WIRE_NONE */
+
+    /* 128-bit SIMD Vector Ops (NEON on ARM64 / SSE2+SSE4.1 on x86-64; FLAG_FLOAT) */
+    OP_VLOAD,         /* 128-bit load: in0=base, in1=idx/WIRE_NONE, imm=off */
+    OP_VSTORE,        /* 128-bit store: in0=base, in1=idx/WIRE_NONE, in2=val, imm=off */
+    OP_VSPLAT,        /* broadcast scalar in0 to 128-bit lane kind aux=VEC_* */
+    OP_VADD,          /* 128-bit lane add (aux=VEC_*) */
+    OP_VSUB,          /* 128-bit lane sub (aux=VEC_*) */
+    OP_VMUL,          /* 128-bit lane mul (aux=VEC_*) */
+    OP_VFMA,          /* 128-bit in2 + in0 * in1 (aux=VEC_F32x4/VEC_F64x2) */
+    OP_VBIT,          /* 128-bit bitwise: aux=0:AND, 1:OR, 2:XOR */
+    OP_VHSUM,         /* horizontal sum of 128-bit in0 (aux=VEC_*) -> scalar */
 
     /* Bare-Metal MMIO & CPU Intrinsics */
     OP_PEEK8,
@@ -458,6 +478,7 @@ typedef struct {
     /* Per-slot FP/F32 metadata & PnR-assigned Flip-Flop physical locations */
     uint8_t  flop_is_fp[MAX_LOCALS];
     uint8_t  flop_is_f32[MAX_LOCALS];
+    uint8_t  flop_is_vec[MAX_LOCALS];    /* 1 if 128-bit SIMD vector Flip-Flop */
     uint8_t  flop_bank_slot[MAX_LOCALS]; /* 0..num_int_flops-1 or 0..num_fp_flops-1 */
     uint8_t  flop_phys[MAX_LOCALS];      /* Assigned physical reg (or REG_SPILLED) */
     uint8_t  flop_spill_idx[MAX_LOCALS]; /* Overflow stack slot idx if flop_phys == REG_SPILLED */

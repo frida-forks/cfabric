@@ -64,6 +64,7 @@ static inline void pnr_ext_mask(uint32_t *s_first, uint32_t *s_last, uint8_t *s_
 static const uint8_t ARM_INT_PIN[10]  = { 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 };
 static const uint8_t ARM_INT_COMB[7]  = { 9, 10, 11, 12, 13, 14, 15 };
 static const uint8_t ARM_FP_PIN[8]    = { 32+8, 32+9, 32+10, 32+11, 32+12, 32+13, 32+14, 32+15 };
+static const uint8_t ARM_VEC_PIN[4]   = { 32+4, 32+5, 32+6, 32+7 }; /* call-free 128-bit q4..q7 */
 static const uint8_t ARM_FP_COMB[16]  = { 32+16, 32+17, 32+18, 32+19, 32+20, 32+21, 32+22, 32+23,
                                           32+24, 32+25, 32+26, 32+27, 32+28, 32+29, 32+30, 32+31 };
 
@@ -80,6 +81,7 @@ static bool op_produces_value(uint8_t op) {
     case OP_NOP:
     case OP_FFLOP_WR:
     case OP_MEM_ST:
+    case OP_VSTORE:
     case OP_LABEL:
     case OP_JMP:
     case OP_BRZ:
@@ -420,7 +422,23 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         for (uint16_t idx = 0; idx < core->num_locals; idx++) {
             uint16_t s = slot_order[idx];
             if (!slot_used[s]) continue;
-            if (core->flop_is_fp[s]) {
+            if (core->flop_is_vec[s]) {
+                bool assigned = false;
+                if (!slot_cross_call[s]) {
+                    for (int k = 0; k < 4; k++) {
+                        uint8_t r = ARM_VEC_PIN[k];
+                        if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                                  slot_first, slot_last, slot_used)) {
+                            core->flop_phys[s] = r;
+                            assigned = true;
+                            break;
+                        }
+                    }
+                }
+                if (!assigned) {
+                    core->flop_spill_idx[s] = (uint8_t)core->num_extra_flops++;
+                }
+            } else if (core->flop_is_fp[s]) {
                 bool assigned = false;
                 for (int k = 0; k < 8; k++) {
                     uint8_t r = ARM_FP_PIN[k];

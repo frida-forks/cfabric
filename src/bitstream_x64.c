@@ -1253,6 +1253,138 @@ static void emit_one_core_x64(IPCore *core) {
             break;
         }
 
+        /* --- 128-bit SSE2 / SSE4.1 SIMD Vector Ops --- */
+        case OP_VLOAD: {
+            int base = load_xint(n->in0, X_RAX);
+            int idx  = (n->in1 != WIRE_NONE) ? load_xint(n->in1, X_RDX) : -1;
+            int xd   = dst_xfp(n, 0);
+            eb(0xF3); rex(false, xd, idx >= 0 ? idx : 0, base); eb(0x0F); eb(0x6F);
+            modrm_mem(xd, base, idx, 0, n->imm); /* movdqu xd, [mem] */
+            store_xfp(n, xd);
+            break;
+        }
+        case OP_VSTORE: {
+            int base = load_xint(n->in0, X_RAX);
+            int idx  = (n->in1 != WIRE_NONE) ? load_xint(n->in1, X_RDX) : -1;
+            int xs   = load_xfp(n->in2, 0);
+            eb(0xF3); rex(false, xs, idx >= 0 ? idx : 0, base); eb(0x0F); eb(0x7F);
+            modrm_mem(xs, base, idx, 0, n->imm); /* movdqu [mem], xs */
+            break;
+        }
+        case OP_VSPLAT: {
+            int xd = dst_xfp(n, 0);
+            if (n->aux == VEC_F32x4) {
+                int xn = load_xfp(n->in0, 0);
+                x_movsd_rr(xd, xn, false);
+                rex(false, xd, 0, xd); eb(0x0F); eb(0xC6); modrm_rr(xd, xd); eb(0x00); /* shufps xd, xd, 0 */
+            } else if (n->aux == VEC_F64x2) {
+                int xn = load_xfp(n->in0, 0);
+                x_movsd_rr(xd, xn, false);
+                eb(0x66); rex(false, xd, 0, xd); eb(0x0F); eb(0x14); modrm_rr(xd, xd); /* unpcklpd xd, xd */
+            } else if (n->aux == VEC_I8x16) {
+                int rn = load_xint(n->in0, X_RAX);
+                rex_force(false, X_RAX, 0, rn); eb(0x0F); eb(0xB6); modrm_rr(X_RAX, rn); /* movzx eax, r8b */
+                x_mov_ri64(X_RDX, 0x0101010101010101ULL);
+                rex(true, X_RAX, 0, X_RDX); eb(0x0F); eb(0xAF); modrm_rr(X_RAX, X_RDX); /* imul rax, rdx */
+                eb(0x66); rex(true, xd, 0, X_RAX); eb(0x0F); eb(0x6E); modrm_rr(xd, X_RAX); /* movq xd, rax */
+                eb(0x66); rex(false, xd, 0, xd); eb(0x0F); eb(0x6C); modrm_rr(xd, xd); /* punpcklqdq xd, xd */
+            } else if (n->aux == VEC_I32x4) {
+                int rn = load_xint(n->in0, X_RAX);
+                eb(0x66); rex(false, xd, 0, rn); eb(0x0F); eb(0x6E); modrm_rr(xd, rn); /* movd xd, r32 */
+                eb(0x66); rex(false, xd, 0, xd); eb(0x0F); eb(0x70); modrm_rr(xd, xd); eb(0x00); /* pshufd xd, xd, 0 */
+            } else { /* VEC_I64x2 */
+                int rn = load_xint(n->in0, X_RAX);
+                eb(0x66); rex(true, xd, 0, rn); eb(0x0F); eb(0x6E); modrm_rr(xd, rn); /* movq xd, r64 */
+                eb(0x66); rex(false, xd, 0, xd); eb(0x0F); eb(0x6C); modrm_rr(xd, xd); /* punpcklqdq xd, xd */
+            }
+            store_xfp(n, xd);
+            break;
+        }
+        case OP_VADD: case OP_VSUB: case OP_VMUL: case OP_VBIT: {
+            int xn = load_xfp(n->in0, 0);
+            int xm = load_xfp(n->in1, 1);
+            int xd = dst_xfp(n, 0);
+            if (xd == xm && xd != xn) { x_movsd_rr(2, xm, false); xm = 2; }
+            x_movsd_rr(xd, xn, false);
+            if (op == OP_VBIT) {
+                uint8_t opc = (n->aux == 0) ? 0xDB : (n->aux == 1 ? 0xEB : 0xEF);
+                eb(0x66); rex(false, xd, 0, xm); eb(0x0F); eb(opc); modrm_rr(xd, xm);
+            } else if (op == OP_VMUL && n->aux == VEC_I32x4) {
+                eb(0x66); rex(false, xd, 0, xm); eb(0x0F); eb(0x38); eb(0x40); modrm_rr(xd, xm); /* pmulld */
+            } else {
+                bool need_66 = (n->aux != VEC_F32x4);
+                uint8_t opc = 0;
+                if (op == OP_VADD) {
+                    opc = (n->aux == VEC_I32x4) ? 0xFE : (n->aux == VEC_I64x2 ? 0xD4 : 0x58);
+                } else if (op == OP_VSUB) {
+                    opc = (n->aux == VEC_I32x4) ? 0xFA : (n->aux == VEC_I64x2 ? 0xFB : 0x5C);
+                } else {
+                    opc = 0x59; /* mulps / mulpd */
+                }
+                if (need_66) eb(0x66);
+                rex(false, xd, 0, xm); eb(0x0F); eb(opc); modrm_rr(xd, xm);
+            }
+            store_xfp(n, xd);
+            break;
+        }
+        case OP_VFMA: {
+            int xn = load_xfp(n->in0, 0);
+            int xm = load_xfp(n->in1, 1);
+            int xa = load_xfp(n->in2, 2);
+            int xd = dst_xfp(n, 2);
+            bool need_66 = (n->aux == VEC_F64x2);
+            if (xa == 0) { x_movsd_rr(2, xa, false); xa = 2; }
+            x_movsd_rr(0, xn, false);
+            if (need_66) eb(0x66);
+            rex(false, 0, 0, xm); eb(0x0F); eb(0x59); modrm_rr(0, xm); /* xmm0 = xn * xm */
+            if (xd == xa) {
+                if (need_66) eb(0x66);
+                rex(false, xd, 0, 0); eb(0x0F); eb(0x58); modrm_rr(xd, 0); /* xd += xmm0 */
+            } else {
+                if (need_66) eb(0x66);
+                rex(false, 0, 0, xa); eb(0x0F); eb(0x58); modrm_rr(0, xa); /* xmm0 += xa */
+                x_movsd_rr(xd, 0, false);
+            }
+            store_xfp(n, xd);
+            break;
+        }
+        case OP_VHSUM: {
+            int xn = load_xfp(n->in0, 0);
+            if (n->aux == VEC_F64x2) {
+                int xd = dst_xfp(n, 0);
+                rex(false, 1, 0, xn); eb(0x0F); eb(0x12); modrm_rr(1, xn); /* movhlps xmm1, xn */
+                x_movsd_rr(xd, xn, false);
+                eb(0xF2); rex(false, xd, 0, 1); eb(0x0F); eb(0x58); modrm_rr(xd, 1); /* addsd xd, xmm1 */
+                store_xfp(n, xd);
+            } else if (n->aux == VEC_F32x4) {
+                int xd = dst_xfp(n, 0);
+                rex(false, 1, 0, xn); eb(0x0F); eb(0x12); modrm_rr(1, xn); /* movhlps xmm1, xn */
+                x_movsd_rr(xd, xn, false);
+                rex(false, xd, 0, 1); eb(0x0F); eb(0x58); modrm_rr(xd, 1); /* addps xd, xmm1 */
+                eb(0x66); rex(false, 1, 0, xd); eb(0x0F); eb(0x70); modrm_rr(1, xd); eb(0x01); /* pshufd xmm1, xd, 1 */
+                eb(0xF3); rex(false, xd, 0, 1); eb(0x0F); eb(0x58); modrm_rr(xd, 1); /* addss xd, xmm1 */
+                store_xfp(n, xd);
+            } else if (n->aux == VEC_I32x4) {
+                int rd = dst_xint(n, X_RAX);
+                eb(0x66); rex(false, 1, 0, xn); eb(0x0F); eb(0x70); modrm_rr(1, xn); eb(0xEE); /* pshufd xmm1, xn, 0xEE */
+                x_movsd_rr(0, xn, false);
+                eb(0x66); eb(0x0F); eb(0xFE); modrm_rr(0, 1); /* paddd xmm0, xmm1 */
+                eb(0x66); eb(0x0F); eb(0x70); modrm_rr(1, 0); eb(0x55); /* pshufd xmm1, xmm0, 0x55 */
+                eb(0x66); eb(0x0F); eb(0xFE); modrm_rr(0, 1); /* paddd xmm0, xmm1 */
+                eb(0x66); eb(0x0F); eb(0x7E); modrm_rr(0, X_RAX); /* movd eax, xmm0 */
+                rex(true, rd, 0, X_RAX); eb(0x63); modrm_rr(rd, X_RAX); /* movsxd rd, eax */
+                store_xint(n, rd);
+            } else { /* VEC_I64x2 */
+                int rd = dst_xint(n, X_RAX);
+                eb(0x66); rex(false, 1, 0, xn); eb(0x0F); eb(0x70); modrm_rr(1, xn); eb(0xEE); /* pshufd xmm1, xn, 0xEE */
+                x_movsd_rr(0, xn, false);
+                eb(0x66); eb(0x0F); eb(0xD4); modrm_rr(0, 1); /* paddq xmm0, xmm1 */
+                eb(0x66); rex(true, 0, 0, rd); eb(0x0F); eb(0x7E); modrm_rr(0, rd); /* movq rd, xmm0 */
+                store_xint(n, rd);
+            }
+            break;
+        }
+
         /* --- Bare-Metal x86-64 MMIO, Port I/O & CPU Intrinsics --- */
         case OP_PEEK8: case OP_PEEK32: case OP_PEEK64: {
             int rn = load_xint(n->in0, X_RAX);

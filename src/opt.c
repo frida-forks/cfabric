@@ -284,7 +284,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
         }
         prev_uncond_term = false;
 
-        if (op == OP_POKE8 || op == OP_POKE32 || op == OP_POKE64) {
+        if (op == OP_POKE8 || op == OP_POKE32 || op == OP_POKE64 || op == OP_VSTORE) {
             lc_cnt = 0;
         } else if (op == OP_MEM_ST) {
             /* Only evict load-cache entries that might alias this store! */
@@ -917,6 +917,7 @@ static void pass_dsp_fusion(uint32_t start, uint32_t end) {
 static bool is_side_effect_root(uint8_t op) {
     switch (op) {
     case OP_MEM_ST:
+    case OP_VSTORE:
     case OP_LABEL:
     case OP_JMP:
     case OP_BRZ:
@@ -1207,6 +1208,7 @@ static bool inline_into_core(uint32_t caller_id) {
                     uint16_t ns = caller->num_locals++;
                     caller->flop_is_fp[ns]     = cal->flop_is_fp[s];
                     caller->flop_is_f32[ns]    = cal->flop_is_f32[s];
+                    caller->flop_is_vec[ns]    = cal->flop_is_vec[s];
                     caller->flop_bank_slot[ns] = (uint8_t)(cal->flop_is_fp[s]
                                                ? caller->num_fp_flops++
                                                : caller->num_int_flops++);
@@ -2381,7 +2383,7 @@ static bool pass_licm(IPCore *core) {
                 lp->has_call = true;
                 lp->has_mem_st = true;
             }
-            if (kn->op == OP_MEM_ST || kn->op == OP_POKE8 || kn->op == OP_POKE32 || kn->op == OP_POKE64) {
+            if (kn->op == OP_MEM_ST || kn->op == OP_VSTORE || kn->op == OP_POKE8 || kn->op == OP_POKE32 || kn->op == OP_POKE64) {
                 lp->has_mem_st = true;
             }
         }

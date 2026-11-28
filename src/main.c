@@ -34,6 +34,7 @@ static const char *op_name(uint8_t op) {
         "FFLOP_RD","FFLOP_WR","STACK_ADDR","GLOB_ADDR","STR_ADDR","CORE_ADDR","MEM_LD","MEM_ST",
         "LABEL","JMP","BRZ","BRNZ","BR_CMP","BR_CMP_IMM","BR_FCMP",
         "ARG","CORE_CALL","CORE_TAIL","EXTERN_CALL","CALL_IND","RET",
+        "VLOAD","VSTORE","VSPLAT","VADD","VSUB","VMUL","VFMA","VBIT","VHSUM",
         "PEEK8","PEEK32","PEEK64","POKE8","POKE32","POKE64",
         "INB","OUTB","OUTW","TIMER_TICKS","TIMER_FREQ","WFI","POWEROFF"
     };

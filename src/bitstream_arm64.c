@@ -138,6 +138,11 @@ static void a_fmov_reg(uint32_t dd, uint32_t dn, bool is_f32) {
     emit32(0x1E204000u | (ft << 22) | (dn << 5) | dd);
 }
 
+static void a_vmov_reg(uint32_t vd, uint32_t vn) {
+    if (vd == vn) return;
+    emit32(0x4EA01C00u | (vn << 16) | (vn << 5) | vd); /* orr vd.16b, vn.16b, vn.16b */
+}
+
 static void a_mov_imm64(uint32_t rd, uint64_t val) {
     int64_t sv = (int64_t)val;
     if (sv < 0 && (~val >> 16) == 0) {
@@ -251,6 +256,23 @@ static uint32_t dst_fp_reg(const Node *n, uint32_t scratch_d) {
 static void store_fp_dst(const Node *n, uint32_t d) {
     if (n->reg == REG_SPILLED) {
         a_str_sp_d(d, s_spill_base + (uint32_t)n->next * 8u);
+    }
+}
+
+static void a_vmem_op(bool is_store, uint32_t vreg, uint32_t base_reg, uint16_t idx_w, int32_t off) {
+    uint32_t addr = base_reg;
+    if (idx_w != WIRE_NONE) {
+        uint32_t idx_r = load_int_op(idx_w, 17);
+        emit32(0x8B000000u | (idx_r << 16) | (addr << 5) | 16u); /* add x16, addr, idx_r */
+        addr = 16;
+    }
+    uint32_t opc = is_store ? 0x3D800000u : 0x3DC00000u; /* str/ldr qt, [xn, #uimm12*16] */
+    if (off >= 0 && ((uint32_t)off & 15u) == 0 && ((uint32_t)off >> 4) <= 4095u) {
+        emit32(opc | (((uint32_t)off >> 4) << 10) | (addr << 5) | vreg);
+    } else {
+        if (off > 0) a_add_imm(16, addr, (uint32_t)off);
+        else if (off < 0) a_sub_imm(16, addr, (uint32_t)(-off));
+        emit32(opc | ((off != 0 ? 16u : addr) << 5) | vreg);
     }
 }
 
@@ -878,7 +900,11 @@ static void emit_one_core_arm64(IPCore *core) {
             if (n->flags & FLAG_PINNED) break; /* 0 instructions! */
             int slot = n->imm;
             uint8_t phys = core->flop_phys[slot];
-            if (core->flop_is_fp[slot]) {
+            if (core->flop_is_vec[slot]) {
+                uint32_t dd = dst_fp_reg(n, 0);
+                if (phys != REG_SPILLED && phys != REG_NONE) a_vmov_reg(dd, REG_FP_NUM(phys));
+                store_fp_dst(n, dd);
+            } else if (core->flop_is_fp[slot]) {
                 uint32_t dd = dst_fp_reg(n, 0);
                 if (phys != REG_SPILLED && phys != REG_NONE) a_fmov_reg(dd, REG_FP_NUM(phys), is_f32);
                 else a_ldr_sp_d(dd, s_extra_int_base + (uint32_t)core->flop_spill_idx[slot] * 8u);
@@ -894,7 +920,10 @@ static void emit_one_core_arm64(IPCore *core) {
         case OP_FFLOP_WR: {
             int slot = n->imm;
             uint8_t phys = core->flop_phys[slot];
-            if (core->flop_is_fp[slot]) {
+            if (core->flop_is_vec[slot]) {
+                uint32_t dn = load_fp_op(n->in0, 0);
+                if (phys != REG_SPILLED && phys != REG_NONE) a_vmov_reg(REG_FP_NUM(phys), dn);
+            } else if (core->flop_is_fp[slot]) {
                 uint32_t dn = load_fp_op(n->in0, 0);
                 if (phys != REG_SPILLED && phys != REG_NONE) a_fmov_reg(REG_FP_NUM(phys), dn, is_f32);
                 else a_str_sp_d(dn, s_extra_int_base + (uint32_t)core->flop_spill_idx[slot] * 8u);
@@ -1190,6 +1219,102 @@ static void emit_one_core_arm64(IPCore *core) {
             if (i + 1 < core->end_node) {
                 add_fixup(AFIX_LBL_B26, s_epi_lbl);
                 emit32(0x14000000u);
+            }
+            break;
+        }
+
+        /* --- 128-bit NEON SIMD Vector Ops --- */
+        case OP_VLOAD: {
+            uint32_t base = load_int_op(n->in0, 8);
+            uint32_t vd   = dst_fp_reg(n, 0);
+            a_vmem_op(false, vd, base, n->in1, n->imm);
+            store_fp_dst(n, vd);
+            break;
+        }
+        case OP_VSTORE: {
+            uint32_t base = load_int_op(n->in0, 8);
+            uint32_t vs   = load_fp_op(n->in2, 0);
+            a_vmem_op(true, vs, base, n->in1, n->imm);
+            break;
+        }
+        case OP_VSPLAT: {
+            uint32_t vd = dst_fp_reg(n, 0);
+            if (n->aux == VEC_F32x4 || n->aux == VEC_F64x2) {
+                uint32_t vn = load_fp_op(n->in0, 0);
+                uint32_t imm5 = (n->aux == VEC_F32x4) ? 0x04u : 0x08u;
+                emit32(0x4E000400u | (imm5 << 16) | (vn << 5) | vd); /* dup vd.4s/2d, vn[0] */
+            } else {
+                uint32_t rn = load_int_op(n->in0, 8);
+                uint32_t imm5 = (n->aux == VEC_I8x16) ? 0x01u : (n->aux == VEC_I32x4 ? 0x04u : 0x08u);
+                emit32(0x4E000C00u | (imm5 << 16) | (rn << 5) | vd); /* dup vd.16b/4s/2d, rn */
+            }
+            store_fp_dst(n, vd);
+            break;
+        }
+        case OP_VADD: case OP_VSUB: case OP_VMUL: {
+            uint32_t vn = load_fp_op(n->in0, 0);
+            uint32_t vm = load_fp_op(n->in1, 1);
+            uint32_t vd = dst_fp_reg(n, 0);
+            uint32_t opc = 0;
+            if (op == OP_VADD) {
+                opc = (n->aux == VEC_I32x4) ? 0x4EA08400u :
+                      (n->aux == VEC_I64x2) ? 0x4EE08400u :
+                      (n->aux == VEC_F32x4) ? 0x4E20D400u : 0x4E60D400u;
+            } else if (op == OP_VSUB) {
+                opc = (n->aux == VEC_I32x4) ? 0x6EA08400u :
+                      (n->aux == VEC_I64x2) ? 0x6EE08400u :
+                      (n->aux == VEC_F32x4) ? 0x4EA0D400u : 0x4EE0D400u;
+            } else {
+                opc = (n->aux == VEC_I32x4) ? 0x4EA09C00u :
+                      (n->aux == VEC_F32x4) ? 0x6E20DC00u : 0x6E60DC00u;
+            }
+            emit32(opc | (vm << 16) | (vn << 5) | vd);
+            store_fp_dst(n, vd);
+            break;
+        }
+        case OP_VFMA: {
+            uint32_t vn = load_fp_op(n->in0, 0);
+            uint32_t vm = load_fp_op(n->in1, 1);
+            uint32_t va = load_fp_op(n->in2, 2);
+            uint32_t vd = dst_fp_reg(n, 2);
+            if (vd == vn && vd != va) { a_vmov_reg(0, vn); vn = 0; }
+            if (vd == vm && vd != va) { a_vmov_reg(1, vm); vm = 1; }
+            a_vmov_reg(vd, va);
+            uint32_t opc = (n->aux == VEC_F32x4) ? 0x4E20CC00u : 0x4E60CC00u; /* fmla.4s / fmla.2d */
+            emit32(opc | (vm << 16) | (vn << 5) | vd);
+            store_fp_dst(n, vd);
+            break;
+        }
+        case OP_VBIT: {
+            uint32_t vn = load_fp_op(n->in0, 0);
+            uint32_t vm = load_fp_op(n->in1, 1);
+            uint32_t vd = dst_fp_reg(n, 0);
+            uint32_t opc = (n->aux == 0) ? 0x4E201C00u : (n->aux == 1 ? 0x4EA01C00u : 0x6E201C00u);
+            emit32(opc | (vm << 16) | (vn << 5) | vd);
+            store_fp_dst(n, vd);
+            break;
+        }
+        case OP_VHSUM: {
+            uint32_t vn = load_fp_op(n->in0, 0);
+            if (n->aux == VEC_F64x2) {
+                uint32_t dd = dst_fp_reg(n, 0);
+                emit32(0x7E70D800u | (vn << 5) | dd); /* faddp dd, vn.2d */
+                store_fp_dst(n, dd);
+            } else if (n->aux == VEC_F32x4) {
+                uint32_t sd = dst_fp_reg(n, 0);
+                emit32(0x6E20D400u | (vn << 16) | (vn << 5) | 0u); /* faddp v0.4s, vn.4s, vn.4s */
+                emit32(0x7E30D800u | (0u << 5) | sd);              /* faddp sd, v0.2s */
+                store_fp_dst(n, sd);
+            } else if (n->aux == VEC_I32x4) {
+                uint32_t rd = dst_int_reg(n, 8);
+                emit32(0x4EB1B800u | (vn << 5) | 0u); /* addv s0, vn.4s */
+                emit32(0x4E042C00u | (0u << 5) | rd); /* smov rd, v0.s[0] */
+                store_int_dst(n, rd);
+            } else { /* VEC_I64x2 */
+                uint32_t rd = dst_int_reg(n, 8);
+                emit32(0x5EF1B800u | (vn << 5) | 0u); /* addp d0, vn.2d */
+                emit32(0x9E660000u | (0u << 5) | rd); /* fmov rd, d0 */
+                store_int_dst(n, rd);
             }
             break;
         }
