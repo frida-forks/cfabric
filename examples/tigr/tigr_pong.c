@@ -29,6 +29,7 @@ static int bx, by, bvx, bvy;
 static int p1y, p2y;
 static int s1, s2;
 static int frame_no;
+static int wob1, wob2;   /* AI aiming error, fixed for the whole rally */
 
 /* 3x5 glyph rows, flattened: CFabric can declare and initialise a 2-D array
  * (row-major, verified against clang) but `digit_rows[d][row]` indexing is not
@@ -56,11 +57,26 @@ static void draw_number(int x, int y, int v, int scale, TPixel c) {
     draw_digit(x + 8 * scale, y, v % 10, scale, c);
 }
 
+/* Width of draw_number()'s output for `v` at `scale` (3 tall cells + 1 gap). */
+static int number_width(int v, int scale) {
+    int digits = (v >= 100) ? 3 : (v >= 10 ? 2 : 1);
+    return ((digits - 1) * 4 + 3) * scale;
+}
+
+/* Draw `v` so that its right edge lands on `x_right`. */
+static void draw_number_right(int x_right, int y, int v, int scale, TPixel c) {
+    draw_number(x_right - number_width(v, scale), y, v, scale, c);
+}
+
 static void serve(int dir) {
     bx = W / 2;
     by = H / 2;
     bvx = 2 * dir;
     bvy = (frame_no & 2) ? 1 : -1;
+    /* New rally, new (fixed) aiming error for each paddle. Re-rolling this every
+     * frame is what made the paddles buzz around the predicted intercept. */
+    wob1 = ((frame_no * 7) % 19) - 9;
+    wob2 = ((frame_no * 5) % 13) - 6;
 }
 
 static void reset(void) {
@@ -85,10 +101,20 @@ static int predict_y(int target_x, int wobble) {
     return y + wobble;
 }
 
+/* Move the paddle towards `target` without overshooting: full speed while far
+ * away, the exact remaining distance when close. A fixed ±deadzone stop band
+ * plus a constant target is what removes the per-frame oscillation. */
 static void ai_paddle(int *py, int target, int speed) {
     int center = *py + PH / 2;
-    if (target < center - 3)      *py -= speed;
-    else if (target > center + 3) *py += speed;
+    int diff = target - center;
+    int dz = 2;
+    if (diff > dz) {
+        int step = diff - dz;
+        *py += (step < speed) ? step : speed;
+    } else if (diff < -dz) {
+        int step = -diff - dz;
+        *py -= (step < speed) ? step : speed;
+    }
     if (*py < 0) *py = 0;
     if (*py > H - PH) *py = H - PH;
 }
@@ -96,12 +122,12 @@ static void ai_paddle(int *py, int target, int speed) {
 static void step(void) {
     frame_no++;
 
-    /* paddle AI: left reacts a little slower and with more error than right,
-     * so the rally eventually breaks and the score changes */
-    int wob_l = ((frame_no * 7) % 17) - 8;
-    int wob_r = ((frame_no * 5) % 11) - 5;
-    ai_paddle(&p1y, predict_y(PLX + PW + BR, wob_l), 3);
-    ai_paddle(&p2y, predict_y(PRX - BR, wob_r), 4);
+    /* paddle AI: track the incoming ball, otherwise ease back to the middle.
+     * Left reacts slower than right, so the rally eventually breaks. */
+    int t1 = (bvx < 0) ? predict_y(PLX + PW + BR, wob1) : H / 2;
+    int t2 = (bvx > 0) ? predict_y(PRX - BR, wob2) : H / 2;
+    ai_paddle(&p1y, t1, 3);
+    ai_paddle(&p2y, t2, 4);
 
     /* ball */
     bx += bvx;
@@ -154,9 +180,70 @@ Tigr *frame(unsigned tick) {
     tigrFill(g_screen, PRX, p2y, PW, PH, tigrRGB(230, 230, 240));
     tigrFillCircle(g_screen, bx, by, BR, tigrRGB(255, 220, 70));
 
-    /* score */
-    draw_number(W / 2 - 40, 16, s1, 4, tigrRGB(120, 200, 255));
-    draw_number(W / 2 + 16, 16, s2, 4, tigrRGB(255, 130, 130));
+    /* score: right-aligned 10px left of the centre line, left-aligned 10px
+     * right of it, so the dashes always sit between the two numbers */
+    draw_number_right(W / 2 - 10, 16, s1, 4, tigrRGB(120, 200, 255));
+    draw_number(W / 2 + 10, 16, s2, 4, tigrRGB(255, 130, 130));
 
     return g_screen;
 }
+
+#ifdef PONG_SELFTEST
+/* Layout + motion invariants, compiled by clang in tests/test_tigr.py:
+ *   - the two score numbers never touch the centre line
+ *   - paddles stay inside the court and never move more than their speed
+ *     (catches the per-frame target wobble that made them vibrate)
+ */
+#include <stdio.h>
+
+static int is_score_colour(TPixel p) {
+    /* exact-ish match for the two glyph colours; the ball is (255,220,70) and
+     * the paddles are (230,230,240), so they must not be confused with them */
+    int blue = (p.r < 170 && p.g > 185 && p.b > 245);
+    int red  = (p.r > 245 && p.g < 170 && p.b < 170);
+    return blue || red;
+}
+
+int main(void) {
+    int fails = 0;
+    int rev1 = 0, rev2 = 0;      /* direction reversals = visible vibration */
+    int last1 = 0, last2 = 0;
+    frame(0);
+    for (int i = 1; i < 1200; i++) {
+        int prev1 = p1y, prev2 = p2y;
+        frame((unsigned)i);
+        if (p1y < 0 || p1y > H - PH || p2y < 0 || p2y > H - PH) {
+            printf("FAIL frame %d: paddle out of court (%d,%d)\n", i, p1y, p2y);
+            fails++;
+            break;
+        }
+        int d1 = p1y - prev1, d2 = p2y - prev2;
+        if (d1 > 3 || d1 < -3 || d2 > 4 || d2 < -4) {
+            printf("FAIL frame %d: paddle jump d1=%d d2=%d (speed 3/4)\n", i, d1, d2);
+            fails++;
+            break;
+        }
+        /* Oscillation shows up as sign flips of the per-frame delta, not as big
+         * steps: the old per-frame target wobble moved ±speed every other frame. */
+        if (d1 != 0) { if (last1 != 0 && ((d1 > 0) != (last1 > 0))) rev1++; last1 = d1; }
+        if (d2 != 0) { if (last2 != 0 && ((d2 > 0) != (last2 > 0))) rev2++; last2 = d2; }
+        /* centre band must stay clear of score glyphs */
+        for (int x = W / 2 - 3; x <= W / 2 + 3; x++)
+            for (int y = 14; y < 40; y++)
+                if (is_score_colour(g_screen->pix[y * W + x])) {
+                    printf("FAIL frame %d: score glyph at (%d,%d) overlaps the centre line\n", i, x, y);
+                    fails++;
+                    break;
+                }
+    }
+    if (!fails && (rev1 > 240 || rev2 > 240)) {
+        printf("FAIL paddle oscillation: %d/%d direction reversals in 1200 frames\n", rev1, rev2);
+        fails++;
+    }
+    if (!fails) {
+        printf("pong selftest ok: 1200 frames, reversals %d/%d, score clear of x=%d..%d\n",
+               rev1, rev2, W / 2 - 3, W / 2 + 3);
+    }
+    return fails ? 1 : 0;
+}
+#endif

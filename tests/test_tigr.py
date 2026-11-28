@@ -219,6 +219,26 @@ def test_cocoa_host_headless():
         print(f"  [PASS] {line[0]}")
 
 
+def test_pong_invariants():
+    """Score must not touch the centre line; paddles must not oscillate."""
+    print("\n=== TIGR Pong cart invariants ===")
+    cc = shutil.which("clang")
+    if not cc:
+        print("  [SKIP] no clang")
+        return
+    tigr_dir = os.path.join(ROOT, "examples", "tigr")
+    src = os.path.join(tigr_dir, "tigr_pong_check.c")
+    with tempfile.TemporaryDirectory() as td:
+        binp = os.path.join(td, "pongcheck")
+        r = run([cc, "-O1", "-I" + tigr_dir, "-DPONG_SELFTEST", "-o", binp, src])
+        assert r.returncode == 0, f"self-test build failed: {r.stderr[:400]}"
+        r = run([binp], cwd=td)
+        assert r.returncode == 0, f"Pong invariants violated:\n{r.stdout}{r.stderr}"
+        line = [l for l in r.stdout.splitlines() if "selftest ok" in l]
+        assert line, f"no self-test output: {r.stdout!r}"
+        print(f"  [PASS] {line[0]}")
+
+
 def test_hosts_agree():
     print("\n=== TIGR hosts render the same framebuffer ===")
     checked = 0
@@ -238,6 +258,7 @@ def main():
     test_cocoa_host_headless()
     test_cocoa_color_channels()
     test_sdl_color_channels()
+    test_pong_invariants()
     test_hosts_agree()
     print("\nAll TIGR tests passed!")
     sys.exit(0)

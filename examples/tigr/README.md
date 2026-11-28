@@ -16,7 +16,8 @@ The vendored files are unmodified upstream copies:
 | `tigr_utils.c` | 141 | UTF-8 helpers + `tigrReadFile` |
 | `tigr_demo.c` | 73 | static scene: hash + PPM, diffed against clang in `make test` |
 | `tigr_cart.c` | 89 | animated shapes cart (blits, tint, clip) |
-| `tigr_pong.c` | 175 | **auto-playing Pong**: integer physics, two AI paddles, rect-drawn score |
+| `tigr_pong.c` | 233 | **auto-playing Pong**: integer physics, two AI paddles, rect-drawn score |
+| `tigr_pong_check.c` | 8 | clang driver for the cart's `PONG_SELFTEST` invariants |
 | `tigr_sdl.c` | 130 | clang+SDL2 host: compiles the cart with CFabric and blits `Tigr::pix` |
 | `tigr_cocoa.m` | 168 | **no-SDL** native macOS host: AppKit + CoreGraphics only |
 | `tigr_host.h` | 70 | shared cart compiler (concatenates tigr + cart, calls `cf_compile`) |
@@ -68,13 +69,23 @@ frame. State lives in the cart's statics, so a game just advances one step per
 call — `tigr_pong.c` keeps the ball, both paddles and the score between frames and
 rallies indefinitely.
 
+The Pong cart's invariants are regression-tested (build `tigr_pong_check.c` with
+`-DPONG_SELFTEST`): over 1200 frames the score glyphs never enter the centre band
+and each paddle's per-frame delta never reverses direction more than ~20% of the
+time. That second check is what catches the *vibration* — with a target that is
+re-rolled every frame the paddles still move at a legal speed, they just oscillate
+(measured: 271/402 direction reversals before the fix, 6/8 after).
+
 Two API details that bite:
 
 - `tigrFillRect()` **insets by one pixel on each side** (it fills the inside of a
   1-px border); a 2-px wide bar becomes zero-width and vanishes. Use `tigrFill()`
   for thin/filled shapes and `tigrRect()` for outlines.
 - `tigrPrint()` needs variadic function definitions, which CFabric does not have
-  yet, so the Pong score is drawn as 3x5 rect glyphs.
+  yet, so the Pong score is drawn as 3x5 rect glyphs. Each number is aligned
+  *away* from the centre line (`draw_number_right(W/2-10, …)` and
+  `draw_number(W/2+10, …)`); placing the left score at `W/2-40` put its 12 px
+  glyph straight on top of the dashed line.
 
 ## Launching a window without SDL
 
