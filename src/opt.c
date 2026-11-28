@@ -76,6 +76,46 @@ static bool is_int_const(uint16_t w, int64_t *out) {
     return false;
 }
 
+static bool is_fp_const_val(uint16_t w, double *out) {
+    if (w == WIRE_NONE) return false;
+    const Node *n = &g_cf.nodes[w];
+    if (n->op == OP_CONST && (n->flags & FLAG_FLOAT)) {
+        if (n->flags & FLAG_F32) {
+            uint32_t bits = (uint32_t)g_cf.consts[n->imm];
+            float f = 0.0f;
+            memcpy(&f, &bits, 4);
+            *out = (double)f;
+        } else {
+            double d = 0.0;
+            memcpy(&d, &g_cf.consts[n->imm], 8);
+            *out = d;
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool same_fp_val(uint16_t u, uint16_t v, uint32_t bb_start) {
+    if (u == v) return true;
+    if (u == WIRE_NONE || v == WIRE_NONE) return false;
+    const Node *nu = &g_cf.nodes[u], *nv = &g_cf.nodes[v];
+    if (nu->op == OP_CONST && nv->op == OP_CONST &&
+        (nu->flags & (FLAG_FLOAT | FLAG_F32)) == (nv->flags & (FLAG_FLOAT | FLAG_F32)) &&
+        g_cf.consts[nu->imm] == g_cf.consts[nv->imm]) {
+        return true;
+    }
+    if (nu->op == OP_FFLOP_RD && nv->op == OP_FFLOP_RD && nu->imm == nv->imm &&
+        u >= bb_start && v >= bb_start) {
+        uint32_t lo = u < v ? u : v, hi = u < v ? v : u;
+        for (uint32_t k = lo + 1; k < hi; k++) {
+            const Node *kn = &g_cf.nodes[k];
+            if (!(kn->flags & FLAG_DEAD) && kn->op == OP_FFLOP_WR && kn->imm == nu->imm) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 static bool is_barrier_op(uint8_t op) {
     return op == OP_LABEL || op == OP_JMP || op == OP_BRZ || op == OP_BRNZ ||
            op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP ||
@@ -83,38 +123,101 @@ static bool is_barrier_op(uint8_t op) {
            op == OP_CALL_IND || op == OP_RET;
 }
 
+static bool is_vn_eligible(uint8_t op, uint8_t flags) {
+    switch (op) {
+    case OP_FFLOP_RD:
+    case OP_GLOB_ADDR: case OP_STACK_ADDR: case OP_STR_ADDR:
+    case OP_ADD: case OP_SUB: case OP_MUL: case OP_AND: case OP_OR: case OP_XOR:
+    case OP_SHL: case OP_ASR: case OP_LSR: case OP_NEG: case OP_BITNOT: case OP_LNOT: case OP_ABS:
+    case OP_POPCNT: case OP_CTZ:
+    case OP_ADD_IMM: case OP_SUB_IMM: case OP_SHL_IMM: case OP_ASR_IMM: case OP_LSR_IMM: case OP_AND_IMM:
+    case OP_SXTB: case OP_SXTH: case OP_SXTW: case OP_UXTB: case OP_UXTH: case OP_UXTW:
+    case OP_FADD: case OP_FSUB: case OP_FMUL: case OP_FDIV: case OP_FNEG: case OP_FABS:
+    case OP_FSQRT: case OP_FFLOOR: case OP_FMIN: case OP_FMAX:
+    case OP_ITOF: case OP_UTOF: case OP_FTOI: case OP_FTOU: case OP_F32_TO_F64: case OP_F64_TO_F32:
+    case OP_DSP_ADD_SHL: case OP_DSP_ADD_ASR: case OP_DSP_MADD: case OP_DSP_MSUB:
+    case OP_DSP_FMADD: case OP_DSP_FMSUB:
+        return true;
+    case OP_CONST:
+        return (flags & FLAG_FLOAT) != 0; /* deduplicate FP literals in same BB */
+    default:
+        return false;
+    }
+}
+
+static bool is_comm_op(uint8_t op) {
+    return op == OP_ADD || op == OP_MUL || op == OP_AND || op == OP_OR || op == OP_XOR ||
+           op == OP_FADD || op == OP_FMUL;
+}
+
+static uint32_t s_opt_lbl_pos[MAX_LABELS];
+static uint32_t s_opt_lbl_uses[MAX_LABELS];
+
+/* Exact non-aliasing check for two base wires (e.g. distinct STACK_ADDR offsets or STACK vs GLOB) */
+static bool mem_bases_disjoint(uint16_t b1, int32_t off1, uint16_t b2, int32_t off2) {
+    if (b1 == WIRE_NONE || b2 == WIRE_NONE) return false;
+    const Node *n1 = &g_cf.nodes[b1], *n2 = &g_cf.nodes[b2];
+    if (n1->op == OP_STACK_ADDR && n2->op == OP_GLOB_ADDR) return true;
+    if (n1->op == OP_GLOB_ADDR  && n2->op == OP_STACK_ADDR) return true;
+    if (n1->op == OP_STACK_ADDR && n2->op == OP_STACK_ADDR) {
+        int64_t a1 = (int64_t)n1->imm + (int64_t)off1;
+        int64_t a2 = (int64_t)n2->imm + (int64_t)off2;
+        if (a1 + 8 <= a2 || a2 + 8 <= a1) return true;
+    }
+    return false;
+}
+
+/* Single-predecessor forward-branch snapshot for Cross-BB Dominating Load-CSE */
+#define DOM_SNAP_MAX 8
+typedef struct {
+    int32_t  lbl_id;
+    uint32_t br_pos;
+    int      lc_cnt;
+    uint16_t lc_wire[16], lc_base[16], lc_idx[16];
+    int32_t  lc_imm[16];
+    uint8_t  lc_aux[16];
+    int      vn_cnt;
+    uint16_t vn_wire[48];
+} DomSnap;
+
 static void pass_const_and_sr(uint32_t start, uint32_t end) {
     uint32_t bb_start = start;
 
-    /* Small per-BB redundant load cache (Load-CSE) */
+    /* Pre-count label uses & positions for Cross-BB Dominating Load-CSE */
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) {
+            s_opt_lbl_uses[n->imm] = 0;
+        }
+    }
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) &&
+            (n->op == OP_JMP || n->op == OP_BRZ || n->op == OP_BRNZ ||
+             n->op == OP_BR_CMP || n->op == OP_BR_CMP_IMM || n->op == OP_BR_FCMP)) {
+            s_opt_lbl_uses[n->imm]++;
+        }
+    }
+
+    /* Per-BB + Dominated-Fallthrough Local Value Numbering (Pure CSE) table */
+    uint16_t vn_wire[48];
+    int      vn_cnt = 0;
+
+    /* Per-BB + Cross-BB Dominating Load-CSE & Store-to-Load Forwarding cache */
     uint16_t lc_wire[16];
-    int16_t  lc_base[16], lc_idx[16];
+    uint16_t lc_base[16], lc_idx[16];
     int32_t  lc_imm[16];
     uint8_t  lc_aux[16];
     int      lc_cnt = 0;
 
+    DomSnap  snaps[DOM_SNAP_MAX];
+    int      n_snaps = 0;
+    bool     prev_uncond_term = false;
+    uint32_t last_call_pos = 0;
+
     for (uint32_t i = start; i < end; i++) {
         Node *n = &g_cf.nodes[i];
         if (n->flags & FLAG_DEAD) continue;
-
-        if (n->op == OP_LABEL) { bb_start = i + 1; lc_cnt = 0; }
-        if (is_barrier_op(n->op) || n->op == OP_MEM_ST ||
-            n->op == OP_POKE8 || n->op == OP_POKE32 || n->op == OP_POKE64) {
-            lc_cnt = 0;
-        }
-        if (n->op == OP_FFLOP_WR) {
-            int16_t ws = (int16_t)n->imm;
-            for (int c = 0; c < lc_cnt; ) {
-                if (lc_base[c] == ws || lc_idx[c] == ws) {
-                    lc_cnt--;
-                    lc_wire[c] = lc_wire[lc_cnt]; lc_base[c] = lc_base[lc_cnt];
-                    lc_idx[c]  = lc_idx[lc_cnt];  lc_imm[c]  = lc_imm[lc_cnt];
-                    lc_aux[c]  = lc_aux[lc_cnt];
-                } else {
-                    c++;
-                }
-            }
-        }
 
         /* Bypass OP_COPY on all inputs */
         n->in0 = resolve_copy(n->in0);
@@ -123,37 +226,129 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
 
         uint8_t op = n->op;
 
-        /* Same-BB Redundant Load Elimination (Load-CSE) */
-        if (op == OP_MEM_LD && n->in0 != WIRE_NONE && g_cf.nodes[n->in0].op == OP_FFLOP_RD &&
-            (n->in1 == WIRE_NONE || g_cf.nodes[n->in1].op == OP_FFLOP_RD)) {
-            int16_t bs = (int16_t)g_cf.nodes[n->in0].imm;
-            int16_t is = (n->in1 == WIRE_NONE) ? -1 : (int16_t)g_cf.nodes[n->in1].imm;
-            int hit = -1;
+        if (op == OP_LABEL) {
+            bb_start = i + 1;
+            if (s_opt_lbl_uses[n->imm] == 0) {
+                /* Unused label (e.g. dead continue): fallthrough domination preserved! */
+                if (prev_uncond_term) { lc_cnt = 0; vn_cnt = 0; }
+            } else if (prev_uncond_term && s_opt_lbl_uses[n->imm] == 1) {
+                /* Single-predecessor forward label after RET/JMP: restore dominating snapshot if call-free! */
+                lc_cnt = 0; vn_cnt = 0;
+                for (int s = 0; s < n_snaps; s++) {
+                    if (snaps[s].lbl_id == n->imm && last_call_pos < snaps[s].br_pos) {
+                        lc_cnt = snaps[s].lc_cnt;
+                        memcpy(lc_wire, snaps[s].lc_wire, sizeof(lc_wire));
+                        memcpy(lc_base, snaps[s].lc_base, sizeof(lc_base));
+                        memcpy(lc_idx,  snaps[s].lc_idx,  sizeof(lc_idx));
+                        memcpy(lc_imm,  snaps[s].lc_imm,  sizeof(lc_imm));
+                        memcpy(lc_aux,  snaps[s].lc_aux,  sizeof(lc_aux));
+                        vn_cnt = snaps[s].vn_cnt;
+                        memcpy(vn_wire, snaps[s].vn_wire, sizeof(vn_wire));
+                        break;
+                    }
+                }
+            } else {
+                lc_cnt = 0;
+                vn_cnt = 0;
+            }
+            prev_uncond_term = false;
+            continue;
+        }
+
+        if (op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_EXTERN_CALL || op == OP_CALL_IND) {
+            last_call_pos = i;
+            lc_cnt = 0;
+            vn_cnt = 0;
+            bb_start = i + 1;
+            prev_uncond_term = (op == OP_CORE_TAIL);
+            continue;
+        }
+        if (op == OP_JMP || op == OP_RET) {
+            if (op == OP_JMP && s_opt_lbl_uses[n->imm] == 1 && (lc_cnt > 0 || vn_cnt > 0) && n_snaps < DOM_SNAP_MAX) {
+                DomSnap *ds = &snaps[n_snaps++];
+                ds->lbl_id = n->imm; ds->br_pos = i;
+                ds->lc_cnt = lc_cnt;
+                memcpy(ds->lc_wire, lc_wire, sizeof(lc_wire));
+                memcpy(ds->lc_base, lc_base, sizeof(lc_base));
+                memcpy(ds->lc_idx,  lc_idx,  sizeof(lc_idx));
+                memcpy(ds->lc_imm,  lc_imm,  sizeof(lc_imm));
+                memcpy(ds->lc_aux,  lc_aux,  sizeof(lc_aux));
+                ds->vn_cnt = vn_cnt;
+                memcpy(ds->vn_wire, vn_wire, sizeof(vn_wire));
+            }
+            lc_cnt = 0;
+            vn_cnt = 0;
+            bb_start = i + 1;
+            prev_uncond_term = true;
+            continue;
+        }
+        prev_uncond_term = false;
+
+        if (op == OP_POKE8 || op == OP_POKE32 || op == OP_POKE64) {
+            lc_cnt = 0;
+        } else if (op == OP_MEM_ST) {
+            /* Only evict load-cache entries that might alias this store! */
+            int out_lc = 0;
             for (int c = 0; c < lc_cnt; c++) {
-                if (lc_base[c] == bs && lc_idx[c] == is && lc_imm[c] == n->imm && lc_aux[c] == n->aux) {
-                    hit = c; break;
+                if (n->in1 == WIRE_NONE && lc_idx[c] == WIRE_NONE &&
+                    mem_bases_disjoint(n->in0, n->imm, lc_base[c], lc_imm[c])) {
+                    if (out_lc != c) {
+                        lc_wire[out_lc] = lc_wire[c]; lc_base[out_lc] = lc_base[c];
+                        lc_idx[out_lc]  = lc_idx[c];  lc_imm[out_lc]  = lc_imm[c];
+                        lc_aux[out_lc]  = lc_aux[c];
+                    }
+                    out_lc++;
                 }
             }
-            if (hit >= 0) {
-                n->op  = OP_COPY;
-                n->in0 = lc_wire[hit];
-                n->in1 = WIRE_NONE;
-                n->in2 = WIRE_NONE;
-                g_cf.stat_const_fold++;
-                continue;
-            }
-            if (lc_cnt < 16) {
-                lc_wire[lc_cnt] = (uint16_t)i;
-                lc_base[lc_cnt] = bs;
-                lc_idx[lc_cnt]  = is;
+            lc_cnt = out_lc;
+            /* Store-to-Load Forwarding: record exact-width store value in load cache */
+            uint16_t b_w = n->in0;
+            uint16_t i_w = n->in1;
+            uint16_t v_w = n->in2;
+            uint8_t  mk  = MEM_AUX_KIND(n->aux);
+            if (b_w != WIRE_NONE && v_w != WIRE_NONE && lc_cnt < 16 &&
+                (mk == MEM_I64 || mk == MEM_F64 || mk == MEM_F32 ||
+                 (mk == MEM_I32 && (g_cf.nodes[v_w].op == OP_SXTW ||
+                                    (g_cf.nodes[v_w].op == OP_CONST && !(g_cf.nodes[v_w].flags & FLAG_FLOAT) &&
+                                     g_cf.consts[g_cf.nodes[v_w].imm] >= -2147483648LL &&
+                                     g_cf.consts[g_cf.nodes[v_w].imm] <= 2147483647LL))))) {
+                lc_wire[lc_cnt] = v_w;
+                lc_base[lc_cnt] = b_w;
+                lc_idx[lc_cnt]  = i_w;
                 lc_imm[lc_cnt]  = n->imm;
                 lc_aux[lc_cnt]  = n->aux;
                 lc_cnt++;
             }
         }
+        if (op == OP_FFLOP_WR) {
+            int32_t ws = n->imm;
+            /* Evict cached FFLOP_RD(ws) from VN so subsequent reads get a fresh wire ID */
+            for (int v = 0; v < vn_cnt; ) {
+                const Node *vn = &g_cf.nodes[vn_wire[v]];
+                if (vn->op == OP_FFLOP_RD && vn->imm == ws) {
+                    vn_wire[v] = vn_wire[--vn_cnt];
+                } else {
+                    v++;
+                }
+            }
+        }
         int64_t c0 = 0, c1 = 0;
         bool k0 = is_int_const(n->in0, &c0);
         bool k1 = is_int_const(n->in1, &c1);
+
+        /* --- Constant Folding (Unary FP FNEG / FABS) --- */
+        if ((op == OP_FNEG || op == OP_FABS) && n->in0 != WIRE_NONE &&
+            g_cf.nodes[n->in0].op == OP_CONST && (g_cf.nodes[n->in0].flags & FLAG_FLOAT)) {
+            uint64_t bits = (uint64_t)g_cf.consts[g_cf.nodes[n->in0].imm];
+            uint64_t sbit = (n->flags & FLAG_F32) ? 0x80000000ULL : 0x8000000000000000ULL;
+            bits = (op == OP_FNEG) ? (bits ^ sbit) : (bits & ~sbit);
+            n->op  = OP_CONST;
+            n->in0 = WIRE_NONE;
+            n->imm = (int32_t)opt_add_const((int64_t)bits);
+            g_cf.stat_const_fold++;
+            /* fall through so FP literal enters VN */
+            op = OP_CONST;
+        }
 
         /* --- Constant Folding (Unary Int & Width Ext) --- */
         if (k0 && (op == OP_NEG || op == OP_BITNOT || op == OP_LNOT || op == OP_ABS ||
@@ -244,13 +439,13 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                 n->op  = OP_ADD_IMM;
                 n->in1 = WIRE_NONE;
                 n->imm = (int32_t)c1;
-                continue;
+                goto vn_check;
             }
             if (k1 && c1 < 0 && -c1 <= 4095) {
                 n->op  = OP_SUB_IMM;
                 n->in1 = WIRE_NONE;
                 n->imm = (int32_t)(-c1);
-                continue;
+                goto vn_check;
             }
         } else if (op == OP_SUB) {
             if (k1 && c1 == 0) { n->op = OP_COPY; n->in1 = WIRE_NONE; continue; }
@@ -258,13 +453,13 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                 n->op  = OP_SUB_IMM;
                 n->in1 = WIRE_NONE;
                 n->imm = (int32_t)c1;
-                continue;
+                goto vn_check;
             }
             if (k1 && c1 < 0 && -c1 <= 4095) {
                 n->op  = OP_ADD_IMM;
                 n->in1 = WIRE_NONE;
                 n->imm = (int32_t)(-c1);
-                continue;
+                goto vn_check;
             }
         } else if (op == OP_MUL) {
             if (k0 && !k1) { uint16_t t = n->in0; n->in0 = n->in1; n->in1 = t; c1 = c0; k1 = true; }
@@ -277,7 +472,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                 if (c1 == 1) { n->op = OP_COPY; n->in1 = WIRE_NONE; continue; }
                 int p2 = is_pow2(c1);
                 if (p2 > 0) {
-                    n->op = OP_SHL_IMM; n->aux = (uint8_t)p2; n->in1 = WIRE_NONE; continue;
+                    n->op = OP_SHL_IMM; n->aux = (uint8_t)p2; n->in1 = WIRE_NONE; goto vn_check;
                 }
                 /* Odd small multipliers *3, *5, *9 -> 1-cycle shifted-add / LEA! */
                 if (c1 == 3 || c1 == 5 || c1 == 9) {
@@ -285,13 +480,13 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                     n->in1 = n->in0;
                     n->aux = (c1 == 3) ? 1 : (c1 == 5 ? 2 : 3);
                     g_cf.stat_dsp_fusions++;
-                    continue;
+                    goto vn_check;
                 }
             }
         } else if (op == OP_UDIV && k1) {
             if (c1 == 1) { n->op = OP_COPY; n->in1 = WIRE_NONE; continue; }
             int p2 = is_pow2(c1);
-            if (p2 > 0) { n->op = OP_LSR_IMM; n->aux = (uint8_t)p2; n->in1 = WIRE_NONE; continue; }
+            if (p2 > 0) { n->op = OP_LSR_IMM; n->aux = (uint8_t)p2; n->in1 = WIRE_NONE; goto vn_check; }
         } else if (op == OP_UMOD && k1) {
             int p2 = is_pow2(c1);
             if (p2 >= 0) {
@@ -357,24 +552,39 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                 n->aux = (op == OP_BRZ) ? invert_cc(cn->aux) : cn->aux;
                 n->in0 = cn->in0;
                 n->in1 = cn->in1;
-                continue;
-            }
-            if (cn->op == OP_CMP_IMM && cn->imm >= 0 && cn->imm <= 61440) {
+                op = n->op;
+            } else if (cn->op == OP_CMP_IMM && cn->imm >= 0 && cn->imm <= 61440) {
                 n->op   = OP_BR_CMP_IMM;
                 n->aux  = (op == OP_BRZ) ? invert_cc(cn->aux) : cn->aux;
                 n->in0  = cn->in0;
                 n->in1  = WIRE_NONE;
                 n->next = (uint16_t)cn->imm;
-                continue;
-            }
-            if (cn->op == OP_FCMP) {
+                op = n->op;
+            } else if (cn->op == OP_FCMP) {
                 n->op    = OP_BR_FCMP;
                 n->aux   = (op == OP_BRZ) ? invert_cc(cn->aux) : cn->aux;
                 n->flags = (cn->flags & FLAG_F32);
                 n->in0   = cn->in0;
                 n->in1   = cn->in1;
-                continue;
+                op = n->op;
             }
+        }
+        /* Snapshot dominated (lc, vn) for single-pred forward targets & reset bb_start (fallthrough keeps lc/vn!) */
+        if (op == OP_BRZ || op == OP_BRNZ || op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP) {
+            if (s_opt_lbl_uses[n->imm] == 1 && (lc_cnt > 0 || vn_cnt > 0) && n_snaps < DOM_SNAP_MAX) {
+                DomSnap *ds = &snaps[n_snaps++];
+                ds->lbl_id = n->imm; ds->br_pos = i;
+                ds->lc_cnt = lc_cnt;
+                memcpy(ds->lc_wire, lc_wire, sizeof(lc_wire));
+                memcpy(ds->lc_base, lc_base, sizeof(lc_base));
+                memcpy(ds->lc_idx,  lc_idx,  sizeof(lc_idx));
+                memcpy(ds->lc_imm,  lc_imm,  sizeof(lc_imm));
+                memcpy(ds->lc_aux,  lc_aux,  sizeof(lc_aux));
+                ds->vn_cnt = vn_cnt;
+                memcpy(ds->vn_wire, vn_wire, sizeof(vn_wire));
+            }
+            bb_start = i + 1;
+            continue;
         }
 
         /* --- Fused Compare-MUX --- */
@@ -388,6 +598,45 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                 continue;
             }
             Node *cn = &g_cf.nodes[n->in2];
+            if (cn->op == OP_FCMP && (n->flags & FLAG_FLOAT) &&
+                !(g_cf.cli_flags & CLI_VERILOG)) {
+                uint16_t a = cn->in0, b = cn->in1, t = n->in0, f = n->in1;
+                uint8_t cc = cn->aux;
+                if (cc == CC_LT || cc == CC_LE) {
+                    if (same_fp_val(t, a, bb_start) && same_fp_val(f, b, bb_start)) {
+                        n->op = OP_FMIN; n->in0 = a; n->in1 = b; n->in2 = WIRE_NONE;
+                        g_cf.stat_const_fold++; continue;
+                    }
+                    if (same_fp_val(t, b, bb_start) && same_fp_val(f, a, bb_start)) {
+                        n->op = OP_FMAX; n->in0 = b; n->in1 = a; n->in2 = WIRE_NONE;
+                        g_cf.stat_const_fold++; continue;
+                    }
+                    /* Chained clamp: (v < lo) ? lo : fmin(hi, v) -> fmax(lo, fmin(hi, v)) when lo <= hi */
+                    double lo = 0.0, hi = 0.0;
+                    if (same_fp_val(t, b, bb_start) && f >= bb_start &&
+                        g_cf.nodes[f].op == OP_FMIN && same_fp_val(g_cf.nodes[f].in1, a, bb_start) &&
+                        is_fp_const_val(b, &lo) && is_fp_const_val(g_cf.nodes[f].in0, &hi) && lo <= hi) {
+                        n->op = OP_FMAX; n->in0 = t; n->in1 = f; n->in2 = WIRE_NONE;
+                        g_cf.stat_const_fold++; continue;
+                    }
+                } else if (cc == CC_GT || cc == CC_GE) {
+                    if (same_fp_val(t, a, bb_start) && same_fp_val(f, b, bb_start)) {
+                        n->op = OP_FMAX; n->in0 = a; n->in1 = b; n->in2 = WIRE_NONE;
+                        g_cf.stat_const_fold++; continue;
+                    }
+                    if (same_fp_val(t, b, bb_start) && same_fp_val(f, a, bb_start)) {
+                        n->op = OP_FMIN; n->in0 = b; n->in1 = a; n->in2 = WIRE_NONE;
+                        g_cf.stat_const_fold++; continue;
+                    }
+                    double lo = 0.0, hi = 0.0;
+                    if (same_fp_val(t, b, bb_start) && f >= bb_start &&
+                        g_cf.nodes[f].op == OP_FMAX && same_fp_val(g_cf.nodes[f].in1, a, bb_start) &&
+                        is_fp_const_val(b, &hi) && is_fp_const_val(g_cf.nodes[f].in0, &lo) && lo <= hi) {
+                        n->op = OP_FMIN; n->in0 = t; n->in1 = f; n->in2 = WIRE_NONE;
+                        g_cf.stat_const_fold++; continue;
+                    }
+                }
+            }
             if (cn->op == OP_CMP_IMM && !(n->flags & FLAG_FLOAT) && cn->imm >= 0 && cn->imm <= 4095) {
                 /* Special bit-0 test MUX fusion: ((x & 1) == 0) ? a : b  (or != 0) */
                 if (cn->imm == 0 && (cn->aux == CC_EQ || cn->aux == CC_NE) &&
@@ -436,6 +685,78 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
             if (bn->op == OP_ADD_IMM && n->imm + bn->imm >= 0 && n->imm + bn->imm <= 4095) {
                 n->in0 = bn->in0;
                 n->imm += bn->imm;
+            }
+        }
+
+        /* Same-BB Redundant Load Elimination (Load-CSE on folded & VN-canonicalized wires) */
+        if (n->op == OP_MEM_LD && n->in0 != WIRE_NONE) {
+            int hit = -1;
+            for (int c = 0; c < lc_cnt; c++) {
+                if (lc_base[c] == n->in0 && lc_idx[c] == n->in1 &&
+                    lc_imm[c] == n->imm && lc_aux[c] == n->aux) {
+                    hit = c; break;
+                }
+            }
+            if (hit >= 0) {
+                n->op  = OP_COPY;
+                n->in0 = lc_wire[hit];
+                n->in1 = WIRE_NONE;
+                n->in2 = WIRE_NONE;
+                g_cf.stat_const_fold++;
+                continue;
+            }
+            if (lc_cnt < 16) {
+                lc_wire[lc_cnt] = (uint16_t)i;
+                lc_base[lc_cnt] = n->in0;
+                lc_idx[lc_cnt]  = n->in1;
+                lc_imm[lc_cnt]  = n->imm;
+                lc_aux[lc_cnt]  = n->aux;
+                lc_cnt++;
+            }
+            continue;
+        }
+
+    vn_check:
+        /* --- Per-BB Local Value Numbering (Pure Expression CSE) --- */
+        op = n->op;
+        if (is_vn_eligible(op, n->flags)) {
+            uint32_t max_dist = (op == OP_CONST || op == OP_GLOB_ADDR || op == OP_STACK_ADDR) ? 18u : 36u;
+            uint8_t fmask = n->flags & (FLAG_FLOAT | FLAG_F32);
+            int hit = -1;
+            for (int v = vn_cnt - 1; v >= 0; v--) {
+                uint16_t ew = vn_wire[v];
+                if (i - ew > max_dist) continue;
+                const Node *en = &g_cf.nodes[ew];
+                if (en->op != op || en->aux != n->aux ||
+                    (en->flags & (FLAG_FLOAT | FLAG_F32)) != fmask) continue;
+                if (op == OP_CONST) {
+                    if (g_cf.consts[en->imm] == g_cf.consts[n->imm]) { hit = v; break; }
+                    continue;
+                }
+                if (op == OP_AND_IMM) {
+                    if (en->in0 == n->in0 && g_cf.consts[en->imm] == g_cf.consts[n->imm]) { hit = v; break; }
+                    continue;
+                }
+                if (en->imm != n->imm || en->in2 != n->in2) continue;
+                if ((en->in0 == n->in0 && en->in1 == n->in1) ||
+                    (is_comm_op(op) && en->in0 == n->in1 && en->in1 == n->in0)) {
+                    hit = v;
+                    break;
+                }
+            }
+            if (hit >= 0) {
+                n->op  = OP_COPY;
+                n->in0 = vn_wire[hit];
+                n->in1 = WIRE_NONE;
+                n->in2 = WIRE_NONE;
+                g_cf.stat_const_fold++;
+                continue;
+            }
+            if (vn_cnt < 48) {
+                vn_wire[vn_cnt++] = (uint16_t)i;
+            } else {
+                memmove(vn_wire, vn_wire + 1, 47 * sizeof(uint16_t));
+                vn_wire[47] = (uint16_t)i;
             }
         }
     }
@@ -682,29 +1003,81 @@ static void pass_dce(uint32_t start, uint32_t end) {
  * Inlines small pure-leaf functions (mandel_iter, clamp01, collatz_steps, ...)
  * directly into caller netlists so BOTH ARM64, x86-64, and Verilog benefit!
  * ============================================================================ */
-#define INLINE_MAX_LIVE_NODES 128
-#define INLINE_BUF_CAP        16384
+#define INLINE_MAX_LEAF_NODES    160
+#define INLINE_MAX_SINGLE_LEAF   260
+#define INLINE_MAX_NONLEAF_NODES 48
+#define INLINE_BUF_CAP           16384
 
 static Node     s_inl_buf[INLINE_BUF_CAP];
 static uint16_t s_caller_map[MAX_NODES];
 static uint16_t s_cal_map[MAX_NODES];
 static int32_t  s_lbl_remap[MAX_LABELS];
 
-static bool core_is_small_leaf(uint32_t cid) {
+static uint32_t count_core_callsites(uint32_t cid) {
+    uint32_t sites = 0;
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        const IPCore *cr = &g_cf.cores[c];
+        if (!cr->is_defined) continue;
+        for (uint32_t i = cr->start_node; i < cr->end_node; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if (!(n->flags & FLAG_DEAD) && (n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL) &&
+                (uint32_t)n->imm == cid) {
+                sites++;
+            }
+        }
+    }
+    return sites;
+}
+
+static uint32_t count_core_loops(const IPCore *c) {
+    uint32_t loops = 0;
+    for (uint32_t i = c->start_node; i < c->end_node; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) s_opt_lbl_pos[n->imm] = i;
+    }
+    for (uint32_t i = c->start_node; i < c->end_node; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) &&
+            (n->op == OP_JMP || n->op == OP_BRZ || n->op == OP_BRNZ ||
+             n->op == OP_BR_CMP || n->op == OP_BR_CMP_IMM || n->op == OP_BR_FCMP)) {
+            uint32_t t = s_opt_lbl_pos[n->imm];
+            if (t >= c->start_node && t < i) loops++;
+        }
+    }
+    return loops;
+}
+
+static bool core_is_inlinable(uint32_t cid, uint32_t caller_id) {
+    if (cid == caller_id) return false;
     const IPCore *cal = &g_cf.cores[cid];
     if (!cal->is_defined || cal->local_mem_bytes > 0) return false;
-    if (strcmp(cal->name, "__cf_init_globals") == 0) return false;
+    if (strcmp(cal->name, "__cf_init_globals") == 0 || strcmp(cal->name, "main") == 0) return false;
     uint32_t live = 0;
+    bool has_call = false;
     for (uint32_t i = cal->start_node; i < cal->end_node; i++) {
         const Node *n = &g_cf.nodes[i];
         if (n->flags & FLAG_DEAD) continue;
-        if (n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL ||
-            n->op == OP_EXTERN_CALL || n->op == OP_CALL_IND || n->op == OP_STACK_ADDR) {
-            return false;
+        if (n->op == OP_STACK_ADDR || n->op == OP_CORE_TAIL) return false;
+        if (n->op == OP_CORE_CALL) {
+            if ((uint32_t)n->imm == cid || (uint32_t)n->imm == caller_id) return false;
+            has_call = true;
+        } else if (n->op == OP_EXTERN_CALL || n->op == OP_CALL_IND) {
+            has_call = true;
         }
         live++;
     }
-    return live > 0 && live <= INLINE_MAX_LIVE_NODES;
+    if (live == 0) return false;
+    /* Never inline multi-loop / nested-loop callees into a looping/calling caller (destroys regalloc!) */
+    uint32_t cal_loops = count_core_loops(cal);
+    if (cal_loops >= 2) return false;
+    if (!has_call) {
+        if (live <= INLINE_MAX_LEAF_NODES) return true;
+        if (live <= INLINE_MAX_SINGLE_LEAF && count_core_callsites(cid) <= 3) return true;
+        return false;
+    }
+    /* Small non-leaf helper (1-level non-recursive, loop-free, <= 4 call sites) */
+    if ((g_cf.cli_flags & CLI_VERILOG) || cal_loops > 0) return false;
+    return live <= INLINE_MAX_NONLEAF_NODES && count_core_callsites(cid) <= 4;
 }
 
 static bool inline_into_core(uint32_t caller_id) {
@@ -717,7 +1090,7 @@ static bool inline_into_core(uint32_t caller_id) {
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
         if (!(n->flags & FLAG_DEAD) && n->op == OP_CORE_CALL &&
-            (uint32_t)n->imm != caller_id && core_is_small_leaf((uint32_t)n->imm)) {
+            core_is_inlinable((uint32_t)n->imm, caller_id)) {
             any_cand = true;
             break;
         }
@@ -741,8 +1114,7 @@ static bool inline_into_core(uint32_t caller_id) {
             continue;
         }
 
-        if (n.op == OP_CORE_CALL && (uint32_t)n.imm != caller_id &&
-            core_is_small_leaf((uint32_t)n.imm)) {
+        if (n.op == OP_CORE_CALL && core_is_inlinable((uint32_t)n.imm, caller_id)) {
             IPCore *cal = &g_cf.cores[n.imm];
             bool has_ret = !(cal->ret_type.base == TY_VOID && cal->ret_type.ptr_depth == 0);
             uint32_t cal_span = cal->end_node - cal->start_node;
@@ -776,7 +1148,8 @@ static bool inline_into_core(uint32_t caller_id) {
                             const Node *src = &g_cf.nodes[an->in0];
                             if (src->op == OP_FFLOP_RD) {
                                 reuse_caller_slot[p] = src->imm;
-                            } else if (src->op == OP_CONST && !pfp) {
+                            } else if ((src->op == OP_CONST && !pfp) ||
+                                       src->op == OP_STACK_ADDR || src->op == OP_GLOB_ADDR) {
                                 reuse_const_node[p] = (int)an->in0;
                             }
                             break;
@@ -804,9 +1177,14 @@ static bool inline_into_core(uint32_t caller_id) {
                     caller_int_cnt++;
                 }
             }
+            /* Gate looping callees against register-pressure thrashing in already-saturated callers */
+            uint32_t cal_loops = count_core_loops(cal);
             bool reg_ok = true;
-            if (g_cf.target_arch == ARCH_ARM64 && cal_span > 48 &&
-                caller_int_cnt + new_int_slots > 10) {
+            if (cal_loops > 0) {
+                uint32_t limit = (g_cf.target_arch == ARCH_ARM64) ? 10u : 7u;
+                if (caller_int_cnt + new_int_slots > limit) reg_ok = false;
+            } else if (g_cf.target_arch == ARCH_ARM64 && cal_span > 96 && new_int_slots > 4 &&
+                       caller_int_cnt + new_int_slots > 12) {
                 reg_ok = false;
             }
 
@@ -900,7 +1278,7 @@ static bool inline_into_core(uint32_t caller_id) {
                     if (cn.op == OP_FFLOP_RD && cn.imm < cal->num_params &&
                         reuse_const_node[cn.imm] >= 0) {
                         const Node *kn = &g_cf.nodes[reuse_const_node[cn.imm]];
-                        cn.op    = OP_CONST;
+                        cn.op    = kn->op;
                         cn.flags = kn->flags;
                         cn.in0   = cn.in1 = cn.in2 = WIRE_NONE;
                         cn.imm   = kn->imm;
@@ -1017,8 +1395,6 @@ static bool is_opt_branch(uint8_t op) {
  * into branchless OP_MUX / conditional-increment instructions, eliminating
  * unpredictable branch mispredictions and redundant loads!
  * ============================================================================ */
-static uint32_t s_opt_lbl_pos[MAX_LABELS];
-static uint32_t s_opt_lbl_uses[MAX_LABELS];
 static uint32_t s_opt_loop_end[MAX_NODES];
 static uint8_t  s_opt_skip_node[MAX_NODES];
 static uint16_t s_ifc_subst[MAX_NODES];
@@ -1074,8 +1450,9 @@ static bool pass_if_convert(IPCore *core) {
         Node n = g_cf.nodes[i];
         if (n.flags & FLAG_DEAD) { s_caller_map[i] = WIRE_NONE; continue; }
 
-        /* Try diamond if-conversion at conditional branch `i` */
-        if ((n.op == OP_BR_CMP || n.op == OP_BR_CMP_IMM || n.op == OP_BRZ || n.op == OP_BRNZ) &&
+        /* Try early-return or diamond if-conversion at conditional branch `i` */
+        if ((n.op == OP_BR_CMP || n.op == OP_BR_CMP_IMM || n.op == OP_BR_FCMP ||
+             n.op == OP_BRZ || n.op == OP_BRNZ) &&
             out_cnt + 96 < INLINE_BUF_CAP) {
             uint32_t else_lbl = (uint32_t)n.imm;
             uint32_t else_pos = s_opt_lbl_pos[else_lbl];
@@ -1084,6 +1461,113 @@ static bool pass_if_convert(IPCore *core) {
                 for (int32_t k = (int32_t)else_pos - 1; k > (int32_t)i; k--) {
                     if (!(g_cf.nodes[k].flags & FLAG_DEAD)) { jmp_pos = k; break; }
                 }
+                /* Case A: Early-return guard `if (cond) return v0; return v1;` -> `return OP_MUX(v0, v1, cond)` */
+                if (jmp_pos > (int32_t)i && g_cf.nodes[jmp_pos].op == OP_RET &&
+                    g_cf.nodes[jmp_pos].in0 != WIRE_NONE) {
+                    int32_t ret1_pos = -1;
+                    bool ok_ret = true;
+                    uint32_t cnt0 = 0, cnt1 = 0;
+                    for (uint32_t k = i + 1; k < (uint32_t)jmp_pos && ok_ret; k++) {
+                        const Node *kn = &g_cf.nodes[k];
+                        if (kn->flags & FLAG_DEAD) continue;
+                        if (++cnt0 > 12) { ok_ret = false; break; }
+                        uint8_t kop = kn->op;
+                        if (kop == OP_LABEL || is_opt_branch(kop) || kop == OP_FFLOP_WR ||
+                            kop == OP_MEM_LD || kop == OP_MEM_ST || kop == OP_RET || kop == OP_ARG ||
+                            kop == OP_CORE_CALL || kop == OP_CORE_TAIL || kop == OP_EXTERN_CALL || kop == OP_CALL_IND ||
+                            kop == OP_SDIV || kop == OP_SMOD || kop == OP_UDIV || kop == OP_UMOD || kop == OP_FDIV ||
+                            kop == OP_POKE8 || kop == OP_POKE32 || kop == OP_POKE64 ||
+                            kop == OP_OUTB || kop == OP_OUTW || kop == OP_WFI || kop == OP_POWEROFF) {
+                            ok_ret = false;
+                        }
+                    }
+                    for (uint32_t k = else_pos + 1; k < end && ok_ret; k++) {
+                        const Node *kn = &g_cf.nodes[k];
+                        if (kn->flags & FLAG_DEAD) continue;
+                        if (kn->op == OP_RET) { ret1_pos = (int32_t)k; break; }
+                        if (++cnt1 > 12) { ok_ret = false; break; }
+                        uint8_t kop = kn->op;
+                        if (kop == OP_LABEL || is_opt_branch(kop) || kop == OP_FFLOP_WR ||
+                            kop == OP_MEM_LD || kop == OP_MEM_ST || kop == OP_ARG ||
+                            kop == OP_CORE_CALL || kop == OP_CORE_TAIL || kop == OP_EXTERN_CALL || kop == OP_CALL_IND ||
+                            kop == OP_SDIV || kop == OP_SMOD || kop == OP_UDIV || kop == OP_UMOD || kop == OP_FDIV ||
+                            kop == OP_POKE8 || kop == OP_POKE32 || kop == OP_POKE64 ||
+                            kop == OP_OUTB || kop == OP_OUTW || kop == OP_WFI || kop == OP_POWEROFF) {
+                            ok_ret = false;
+                        }
+                    }
+                    if (ok_ret && ret1_pos > (int32_t)else_pos &&
+                        g_cf.nodes[ret1_pos].in0 != WIRE_NONE &&
+                        (g_cf.nodes[jmp_pos].flags & (FLAG_FLOAT | FLAG_F32)) ==
+                        (g_cf.nodes[ret1_pos].flags & (FLAG_FLOAT | FLAG_F32))) {
+                        for (uint32_t u = (uint32_t)ret1_pos + 1; ok_ret && u < end; u++) {
+                            const Node *un = &g_cf.nodes[u];
+                            if (un->flags & FLAG_DEAD) continue;
+                            if ((un->in0 != WIRE_NONE && un->in0 > i && un->in0 <= (uint32_t)ret1_pos) ||
+                                (un->in1 != WIRE_NONE && un->in1 > i && un->in1 <= (uint32_t)ret1_pos) ||
+                                (un->in2 != WIRE_NONE && un->in2 > i && un->in2 <= (uint32_t)ret1_pos)) {
+                                ok_ret = false;
+                            }
+                        }
+                        if (ok_ret) {
+                            did_any = true;
+                            uint16_t cond_w = WIRE_NONE;
+                            if (n.op == OP_BR_CMP) {
+                                cond_w = inl_emit(&out_cnt, OP_CMP, FLAG_PURE | FLAG_BOOL,
+                                                  invert_cc(n.aux), s_caller_map[n.in0], s_caller_map[n.in1],
+                                                  WIRE_NONE, 0);
+                            } else if (n.op == OP_BR_CMP_IMM) {
+                                cond_w = inl_emit(&out_cnt, OP_CMP_IMM, FLAG_PURE | FLAG_BOOL,
+                                                  invert_cc(n.aux), s_caller_map[n.in0], WIRE_NONE,
+                                                  WIRE_NONE, (int32_t)(int16_t)n.next);
+                            } else if (n.op == OP_BR_FCMP) {
+                                cond_w = inl_emit(&out_cnt, OP_FCMP, FLAG_PURE | FLAG_BOOL | (n.flags & FLAG_F32),
+                                                  invert_cc(n.aux), s_caller_map[n.in0], s_caller_map[n.in1],
+                                                  WIRE_NONE, 0);
+                            } else if (n.op == OP_BRZ) {
+                                uint16_t ci = s_caller_map[n.in0];
+                                if (s_inl_buf[ci].flags & FLAG_BOOL) cond_w = ci;
+                                else cond_w = inl_emit(&out_cnt, OP_CMP_IMM, FLAG_PURE | FLAG_BOOL,
+                                                       CC_NE, ci, WIRE_NONE, WIRE_NONE, 0);
+                            } else {
+                                cond_w = inl_emit(&out_cnt, OP_CMP_IMM, FLAG_PURE | FLAG_BOOL,
+                                                  CC_EQ, s_caller_map[n.in0], WIRE_NONE, WIRE_NONE, 0);
+                            }
+                            for (uint32_t k = i + 1; k < (uint32_t)jmp_pos; k++) {
+                                Node kn = g_cf.nodes[k];
+                                if (kn.flags & FLAG_DEAD) { s_ifc_arm_map[k] = WIRE_NONE; continue; }
+                                if (kn.in0 != WIRE_NONE) kn.in0 = (kn.in0 > i) ? s_ifc_arm_map[kn.in0] : s_caller_map[kn.in0];
+                                if (kn.in1 != WIRE_NONE) kn.in1 = (kn.in1 > i) ? s_ifc_arm_map[kn.in1] : s_caller_map[kn.in1];
+                                if (kn.in2 != WIRE_NONE) kn.in2 = (kn.in2 > i) ? s_ifc_arm_map[kn.in2] : s_caller_map[kn.in2];
+                                kn.reg = REG_NONE;
+                                s_ifc_arm_map[k] = (uint16_t)out_cnt;
+                                s_inl_buf[out_cnt++] = kn;
+                            }
+                            for (uint32_t k = else_pos + 1; k < (uint32_t)ret1_pos; k++) {
+                                Node kn = g_cf.nodes[k];
+                                if (kn.flags & FLAG_DEAD) { s_ifc_arm_map[k] = WIRE_NONE; continue; }
+                                if (kn.in0 != WIRE_NONE) kn.in0 = (kn.in0 > i) ? s_ifc_arm_map[kn.in0] : s_caller_map[kn.in0];
+                                if (kn.in1 != WIRE_NONE) kn.in1 = (kn.in1 > i) ? s_ifc_arm_map[kn.in1] : s_caller_map[kn.in1];
+                                if (kn.in2 != WIRE_NONE) kn.in2 = (kn.in2 > i) ? s_ifc_arm_map[kn.in2] : s_caller_map[kn.in2];
+                                kn.reg = REG_NONE;
+                                s_ifc_arm_map[k] = (uint16_t)out_cnt;
+                                s_inl_buf[out_cnt++] = kn;
+                            }
+                            uint16_t v0 = g_cf.nodes[jmp_pos].in0;
+                            uint16_t v1 = g_cf.nodes[ret1_pos].in0;
+                            uint16_t mv0 = (v0 > i) ? s_ifc_arm_map[v0] : s_caller_map[v0];
+                            uint16_t mv1 = (v1 > i) ? s_ifc_arm_map[v1] : s_caller_map[v1];
+                            uint8_t rfl = g_cf.nodes[jmp_pos].flags & (FLAG_FLOAT | FLAG_F32);
+                            uint16_t res_w = inl_emit(&out_cnt, OP_MUX, FLAG_PURE | rfl, 0, mv0, mv1, cond_w, 0);
+                            inl_emit(&out_cnt, OP_RET, rfl, 0, res_w, WIRE_NONE, WIRE_NONE, 0);
+                            g_cf.stat_mux_gates++;
+                            pl_cnt = 0;
+                            i = (uint32_t)ret1_pos;
+                            continue;
+                        }
+                    }
+                }
+                /* Case B: Straight-line if/else diamond */
                 if (jmp_pos > (int32_t)i && g_cf.nodes[jmp_pos].op == OP_JMP) {
                     uint32_t join_lbl = (uint32_t)g_cf.nodes[jmp_pos].imm;
                     uint32_t join_pos = s_opt_lbl_pos[join_lbl];
@@ -1201,6 +1685,10 @@ static bool pass_if_convert(IPCore *core) {
                                 cond_w = inl_emit(&out_cnt, OP_CMP_IMM, FLAG_PURE | FLAG_BOOL,
                                                   invert_cc(n.aux), s_caller_map[n.in0], WIRE_NONE,
                                                   WIRE_NONE, (int32_t)(int16_t)n.next);
+                            } else if (n.op == OP_BR_FCMP) {
+                                cond_w = inl_emit(&out_cnt, OP_FCMP, FLAG_PURE | FLAG_BOOL | (n.flags & FLAG_F32),
+                                                  invert_cc(n.aux), s_caller_map[n.in0], s_caller_map[n.in1],
+                                                  WIRE_NONE, 0);
                             } else if (n.op == OP_BRZ) {
                                 uint16_t ci = s_caller_map[n.in0];
                                 if (s_inl_buf[ci].flags & FLAG_BOOL) cond_w = ci;
@@ -1286,12 +1774,26 @@ static bool pass_if_convert(IPCore *core) {
                                 if (arm_wr[0][sl] && arm_wr[1][sl] &&
                                     arm_is_add[0][sl] && arm_is_add[1][sl] &&
                                     arm_add_c[0][sl] == arm_add_c[1][sl]) {
-                                    res_w = arm_final[0][sl];
+                                    /* Re-emit sl + c AFTER MEM_ST so it coalesces directly into sl with 0 spills! */
+                                    uint16_t rd = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE, 0,
+                                                           WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)sl);
+                                    res_w = inl_emit(&out_cnt, OP_ADD_IMM, FLAG_PURE, 0,
+                                                     rd, WIRE_NONE, WIRE_NONE, arm_add_c[0][sl]);
                                 } else if (arm_wr[0][sl] && !arm_wr[1][sl] &&
                                            arm_is_add[0][sl] && arm_add_c[0][sl] == 1 && !core->flop_is_fp[sl]) {
                                     uint16_t rd = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE, 0,
                                                            WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)sl);
                                     res_w = inl_emit(&out_cnt, OP_ADD, FLAG_PURE, 0, rd, cond_w, WIRE_NONE, 0);
+                                } else if (!arm_wr[0][sl] && arm_wr[1][sl] &&
+                                           arm_is_add[1][sl] && arm_add_c[1][sl] == 1 && !core->flop_is_fp[sl]) {
+                                    /* Symmetric ELSE increment: sl += (cond ^ 1) AFTER MEM_ST -> 0 spills! */
+                                    uint16_t rd = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE, 0,
+                                                           WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)sl);
+                                    uint16_t one = inl_emit(&out_cnt, OP_CONST, FLAG_PURE | FLAG_NONNEG, 0,
+                                                            WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)opt_add_const(1));
+                                    uint16_t nc = inl_emit(&out_cnt, OP_XOR, FLAG_PURE | FLAG_BOOL, 0,
+                                                           cond_w, one, WIRE_NONE, 0);
+                                    res_w = inl_emit(&out_cnt, OP_ADD, FLAG_PURE, 0, rd, nc, WIRE_NONE, 0);
                                 } else {
                                     uint16_t vt = arm_wr[0][sl] ? arm_final[0][sl]
                                                   : inl_emit(&out_cnt, OP_FFLOP_RD, fl, 0,
@@ -1339,6 +1841,212 @@ static bool pass_if_convert(IPCore *core) {
             pl_imm[pl_cnt]  = n.imm;
             pl_aux[pl_cnt]  = n.aux;
             pl_cnt++;
+        }
+
+        if (n.in0 != WIRE_NONE) n.in0 = s_caller_map[n.in0];
+        if (n.in1 != WIRE_NONE) n.in1 = s_caller_map[n.in1];
+        if (n.in2 != WIRE_NONE) n.in2 = s_caller_map[n.in2];
+        n.reg = REG_NONE;
+        if (out_cnt >= INLINE_BUF_CAP) return false;
+        s_caller_map[i] = (uint16_t)out_cnt;
+        s_inl_buf[out_cnt++] = n;
+    }
+
+    if (!did_any) return false;
+    if (g_cf.node_count + out_cnt >= MAX_NODES) return false;
+
+    uint32_t base = g_cf.node_count;
+    for (uint32_t k = 0; k < out_cnt; k++) {
+        Node cn = s_inl_buf[k];
+        if (cn.in0 != WIRE_NONE) cn.in0 = (uint16_t)(cn.in0 + base);
+        if (cn.in1 != WIRE_NONE) cn.in1 = (uint16_t)(cn.in1 + base);
+        if (cn.in2 != WIRE_NONE) cn.in2 = (uint16_t)(cn.in2 + base);
+        g_cf.nodes[base + k] = cn;
+    }
+    g_cf.node_count  = base + out_cnt;
+    core->start_node = base;
+    core->end_node   = base + out_cnt;
+    return true;
+}
+
+/* ============================================================================
+ * Pass 4a2: Bit-Manipulation Loop Idiom Recognition (Brian Kernighan POPCNT)
+ * Recognizes `while (m != 0) { m &= m - 1; c++; }` and lowers it directly to
+ * hardware `c += OP_POPCNT(m); m = 0;` (zero branches, O(1) instructions!).
+ * ============================================================================ */
+static bool pass_recognize_bit_idioms(IPCore *core) {
+    if (g_cf.cli_flags & CLI_VERILOG) return false;
+    if (g_cf.target_arch == ARCH_X64 && (g_cf.cli_flags & CLI_BARE_METAL)) return false;
+    uint32_t start = core->start_node;
+    uint32_t end   = core->end_node;
+    if (end <= start) return false;
+
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) {
+            s_opt_lbl_pos[n->imm]  = i;
+            s_opt_lbl_uses[n->imm] = 0;
+        }
+    }
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) && is_opt_branch(n->op)) {
+            s_opt_lbl_uses[n->imm]++;
+        }
+    }
+
+    uint32_t out_cnt = 0;
+    bool did_any = false;
+    for (uint32_t i = start; i < end; i++) {
+        Node n = g_cf.nodes[i];
+        if (n.flags & FLAG_DEAD) { s_caller_map[i] = WIRE_NONE; continue; }
+
+        /* Look for Brian Kernighan popcount loop (header-tested OR rotated bottom-tested!) */
+        if (n.op == OP_LABEL && s_opt_lbl_uses[n.imm] == 1 && out_cnt + 16 < INLINE_BUF_CAP) {
+            uint32_t hdr_lbl = (uint32_t)n.imm;
+            /* Find the unique back-edge branch to hdr_lbl */
+            int32_t back_pos = -1;
+            for (uint32_t k = i + 1; k < end && k < i + 36; k++) {
+                const Node *kn = &g_cf.nodes[k];
+                if (kn->flags & FLAG_DEAD) continue;
+                if (is_opt_branch(kn->op) && (uint32_t)kn->imm == hdr_lbl) { back_pos = (int32_t)k; break; }
+            }
+            if (back_pos > (int32_t)i + 3) {
+                const Node *bk = &g_cf.nodes[back_pos];
+                int sm = -1, sc = -1;
+                uint32_t body_start = i + 1;
+                bool shape_ok = false;
+
+                if (bk->op == OP_JMP) {
+                    /* Header-tested: L_hdr: rd_m = FFLOP_RD(sm); BRZ/BR_CMP_IMM(==0)->L_exit; ...; JMP L_hdr; L_exit: */
+                    int32_t p1 = -1, p2 = -1;
+                    for (uint32_t k = i + 1; k < (uint32_t)back_pos; k++) {
+                        if (g_cf.nodes[k].flags & FLAG_DEAD) continue;
+                        if (p1 < 0) p1 = (int32_t)k;
+                        else { p2 = (int32_t)k; break; }
+                    }
+                    if (p1 > 0 && p2 > 0 && g_cf.nodes[p1].op == OP_FFLOP_RD) {
+                        const Node *br = &g_cf.nodes[p2];
+                        bool is_zero_exit = (br->op == OP_BRZ && br->in0 == (uint16_t)p1) ||
+                                            (br->op == OP_BR_CMP_IMM && br->in0 == (uint16_t)p1 &&
+                                             br->aux == CC_EQ && br->next == 0);
+                        uint32_t exit_pos = is_zero_exit ? s_opt_lbl_pos[br->imm] : 0;
+                        if (is_zero_exit && exit_pos > (uint32_t)back_pos && exit_pos < end) {
+                            bool adj = true;
+                            for (uint32_t k = (uint32_t)back_pos + 1; k < exit_pos; k++) {
+                                if (!(g_cf.nodes[k].flags & FLAG_DEAD)) { adj = false; break; }
+                            }
+                            if (adj) {
+                                sm = g_cf.nodes[p1].imm;
+                                body_start = (uint32_t)p2 + 1;
+                                shape_ok = true;
+                            }
+                        }
+                    }
+                } else if ((bk->op == OP_BRNZ ||
+                            (bk->op == OP_BR_CMP_IMM && bk->aux == CC_NE && bk->next == 0)) &&
+                           bk->in0 > i && bk->in0 < (uint32_t)back_pos &&
+                           g_cf.nodes[bk->in0].op == OP_FFLOP_RD) {
+                    /* Rotated bottom-tested: L_hdr: ...; BRNZ/BR_CMP_IMM(m != 0)->L_hdr */
+                    sm = g_cf.nodes[bk->in0].imm;
+                    body_start = i + 1;
+                    shape_ok = true;
+                }
+
+                if (shape_ok && sm >= 0 && !core->flop_is_fp[sm]) {
+                    bool saw_m_wr = false, saw_c_wr = false, is_32bit = false, ok = true;
+                    for (uint32_t k = body_start; k < (uint32_t)back_pos && ok; k++) {
+                        const Node *kn = &g_cf.nodes[k];
+                        if (kn->flags & FLAG_DEAD) continue;
+                        uint8_t kop = kn->op;
+                        if (kop == OP_LABEL) {
+                            /* Allow dead continue labels with 0 incoming branches */
+                            if (s_opt_lbl_uses[kn->imm] != 0) { ok = false; break; }
+                            continue;
+                        }
+                        if (is_opt_branch(kop) || kop == OP_MEM_LD || kop == OP_MEM_ST ||
+                            kop == OP_CORE_CALL || kop == OP_CORE_TAIL || kop == OP_EXTERN_CALL ||
+                            kop == OP_CALL_IND || kop == OP_RET || kop == OP_ARG) {
+                            ok = false; break;
+                        }
+                        if (kop == OP_FFLOP_WR) {
+                            if (kn->imm == sm && !saw_m_wr) {
+                                /* Must write sm = sm & (sm - 1) (optionally SXTW/UXTW) */
+                                uint16_t w = kn->in0;
+                                if (w > i && (g_cf.nodes[w].op == OP_SXTW || g_cf.nodes[w].op == OP_UXTW)) {
+                                    is_32bit = true;
+                                    w = g_cf.nodes[w].in0;
+                                }
+                                if (w > i && g_cf.nodes[w].op == OP_AND) {
+                                    uint16_t a = g_cf.nodes[w].in0, b = g_cf.nodes[w].in1;
+                                    bool m_a = (a > i && g_cf.nodes[a].op == OP_FFLOP_RD && g_cf.nodes[a].imm == sm);
+                                    bool m_b = (b > i && g_cf.nodes[b].op == OP_FFLOP_RD && g_cf.nodes[b].imm == sm);
+                                    uint16_t sub_w = m_a ? b : (m_b ? a : WIRE_NONE);
+                                    if (sub_w != WIRE_NONE && sub_w > i) {
+                                        const Node *sn = &g_cf.nodes[sub_w];
+                                        bool is_m1 = (sn->op == OP_SUB_IMM && sn->imm == 1) ||
+                                                     (sn->op == OP_ADD_IMM && sn->imm == -1);
+                                        bool sub_of_m = is_m1 && sn->in0 > i &&
+                                                        g_cf.nodes[sn->in0].op == OP_FFLOP_RD &&
+                                                        g_cf.nodes[sn->in0].imm == sm;
+                                        if (sub_of_m) saw_m_wr = true;
+                                        else ok = false;
+                                    } else ok = false;
+                                } else ok = false;
+                            } else if (kn->imm != sm && !saw_c_wr && !core->flop_is_fp[kn->imm]) {
+                                /* Must write sc = sc + 1 (optionally SXTW/UXTW) */
+                                sc = kn->imm;
+                                uint16_t w = kn->in0;
+                                if (w > i && (g_cf.nodes[w].op == OP_SXTW || g_cf.nodes[w].op == OP_UXTW)) {
+                                    w = g_cf.nodes[w].in0;
+                                }
+                                if (w > i && g_cf.nodes[w].op == OP_ADD_IMM && g_cf.nodes[w].imm == 1 &&
+                                    g_cf.nodes[w].in0 > i && g_cf.nodes[g_cf.nodes[w].in0].op == OP_FFLOP_RD &&
+                                    g_cf.nodes[g_cf.nodes[w].in0].imm == sc) {
+                                    saw_c_wr = true;
+                                } else ok = false;
+                            } else {
+                                ok = false;
+                            }
+                        }
+                    }
+                    /* Verify no external wire references into [i..back_pos] */
+                    for (uint32_t u = (uint32_t)back_pos + 1; ok && u < end; u++) {
+                        const Node *un = &g_cf.nodes[u];
+                        if (un->flags & FLAG_DEAD) continue;
+                        if ((un->in0 != WIRE_NONE && un->in0 >= i && un->in0 <= (uint32_t)back_pos) ||
+                            (un->in1 != WIRE_NONE && un->in1 >= i && un->in1 <= (uint32_t)back_pos) ||
+                            (un->in2 != WIRE_NONE && un->in2 >= i && un->in2 <= (uint32_t)back_pos)) {
+                            ok = false;
+                        }
+                    }
+                    if (ok && saw_m_wr && saw_c_wr && sc >= 0) {
+                        did_any = true;
+                        /* Emit L_hdr: c += popcnt(m); m = 0; */
+                        s_caller_map[i] = (uint16_t)out_cnt;
+                        s_inl_buf[out_cnt++] = n; /* OP_LABEL hdr_lbl */
+                        uint16_t wm = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE, 0,
+                                               WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)sm);
+                        if (is_32bit) {
+                            wm = inl_emit(&out_cnt, OP_UXTW, FLAG_PURE | FLAG_NONNEG, 0,
+                                          wm, WIRE_NONE, WIRE_NONE, 0);
+                        }
+                        uint16_t wpc = inl_emit(&out_cnt, OP_POPCNT, FLAG_PURE | FLAG_NONNEG, 0,
+                                                wm, WIRE_NONE, WIRE_NONE, 0);
+                        uint16_t wc  = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE, 0,
+                                                WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)sc);
+                        uint16_t wadd = inl_emit(&out_cnt, OP_ADD, FLAG_PURE, 0,
+                                                 wc, wpc, WIRE_NONE, 0);
+                        inl_emit(&out_cnt, OP_FFLOP_WR, 0, 0, wadd, WIRE_NONE, WIRE_NONE, (int32_t)sc);
+                        uint16_t wz = inl_emit(&out_cnt, OP_CONST, FLAG_PURE | FLAG_NONNEG, 0,
+                                               WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)opt_add_const(0));
+                        inl_emit(&out_cnt, OP_FFLOP_WR, 0, 0, wz, WIRE_NONE, WIRE_NONE, (int32_t)sm);
+                        g_cf.stat_const_fold++;
+                        i = (uint32_t)back_pos;
+                        continue;
+                    }
+                }
+            }
         }
 
         if (n.in0 != WIRE_NONE) n.in0 = s_caller_map[n.in0];
@@ -1499,6 +2207,496 @@ static bool pass_expand_const_div(IPCore *core) {
         s_inl_buf[out_cnt++] = n;
     }
 
+    uint32_t base = g_cf.node_count;
+    for (uint32_t k = 0; k < out_cnt; k++) {
+        Node cn = s_inl_buf[k];
+        if (cn.in0 != WIRE_NONE) cn.in0 = (uint16_t)(cn.in0 + base);
+        if (cn.in1 != WIRE_NONE) cn.in1 = (uint16_t)(cn.in1 + base);
+        if (cn.in2 != WIRE_NONE) cn.in2 = (uint16_t)(cn.in2 + base);
+        g_cf.nodes[base + k] = cn;
+    }
+    g_cf.node_count  = base + out_cnt;
+    core->start_node = base;
+    core->end_node   = base + out_cnt;
+    return true;
+}
+
+/* ============================================================================
+ * Pass 4b2: General Loop-Invariant Code Motion (LICM) & Base+Inv Strength Red.
+ * Detects natural single-entry loops (unique preheader right before L_hdr):
+ *   1. Indexed Base+Invariant Strength Reduction:
+ *        arr[base + k] -> (arr + base*scale)[k]   (hoisted to outermost inv loop!)
+ *   2. Pure Loop-Invariant Computation Hoisting (ALU/FP ops on invariant inputs)
+ *   3. Header-BB Read-Only Loop-Invariant MEM_LD Hoisting (store/call-free loops)
+ * Strictly register-pressure-aware so hoisting never induces Flip-Flop spills!
+ * ============================================================================ */
+typedef struct {
+    uint32_t hdr, back;
+    uint32_t first_br;
+    uint64_t wr_mask[2];
+    bool     has_call;
+    bool     has_mem_st;
+    uint16_t live_int;
+    uint16_t live_fp;
+} LicmLoop;
+
+typedef struct {
+    uint8_t  kind;     /* 1 = BASE+INV<<sc, 2 = PURE EXPR, 3 = RO LOAD */
+    uint8_t  op;
+    uint8_t  aux;
+    uint8_t  flags;
+    uint32_t pre_hdr;
+    int      loop_idx;
+    int32_t  imm;
+    uint8_t  l0_op, l1_op;
+    uint8_t  l0_fl, l1_fl;
+    int32_t  l0_imm, l1_imm;
+    uint16_t h_slot;
+} LicmHoist;
+
+static int8_t   s_licm_node_h[MAX_NODES];   /* hoist index for rewritten node, or -1 */
+static uint16_t s_licm_var_idx[MAX_NODES];  /* variant index wire for kind==1 */
+
+static inline bool licm_mask_has(const uint64_t m[2], int slot) {
+    if (slot < 0 || slot >= MAX_LOCALS) return true;
+    return (m[slot >> 6] & (1ULL << (slot & 63))) != 0;
+}
+
+static bool licm_is_inv_leaf(uint16_t w, const LicmLoop *lp, const IPCore *core,
+                             const uint32_t *first_wr, uint8_t *out_op,
+                             uint8_t *out_fl, int32_t *out_imm) {
+    if (w == WIRE_NONE) return false;
+    const Node *n = &g_cf.nodes[w];
+    if (n->op == OP_FFLOP_RD) {
+        int s = n->imm;
+        if (s < 0 || s >= (int)core->num_locals) return false;
+        if (licm_mask_has(lp->wr_mask, s)) return false;
+        if (s >= (int)core->num_params && first_wr[s] >= lp->hdr) return false;
+        *out_op = OP_FFLOP_RD; *out_fl = n->flags; *out_imm = s;
+        return true;
+    }
+    if (n->op == OP_GLOB_ADDR || n->op == OP_STACK_ADDR || n->op == OP_CONST) {
+        *out_op = n->op; *out_fl = n->flags; *out_imm = n->imm;
+        return true;
+    }
+    return false;
+}
+
+static bool licm_budget_ok(const LicmLoop *lp, bool is_fp) {
+    if (g_cf.target_arch == ARCH_ARM64) {
+        return is_fp ? (lp->live_fp < 7) : (lp->live_int < 9);
+    } else {
+        if (is_fp) return (!lp->has_call && lp->live_fp < 7);
+        return lp->live_int < (lp->has_call ? 4 : 6);
+    }
+}
+
+static bool pass_licm(IPCore *core) {
+    if (g_cf.cli_flags & CLI_VERILOG) return false;
+    uint32_t start = core->start_node;
+    uint32_t end   = core->end_node;
+    if (end <= start) return false;
+
+    for (uint32_t i = start; i < end; i++) {
+        s_licm_node_h[i]  = -1;
+        s_licm_var_idx[i] = WIRE_NONE;
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) {
+            s_opt_lbl_pos[n->imm]  = i;
+            s_opt_lbl_uses[n->imm] = 0;
+        }
+    }
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) && is_opt_branch(n->op)) {
+            s_opt_lbl_uses[n->imm]++;
+        }
+    }
+
+    /* Compute per-slot first/last access & first write */
+    uint32_t s_first[MAX_LOCALS], s_last[MAX_LOCALS], first_wr[MAX_LOCALS];
+    uint8_t  s_seen[MAX_LOCALS];
+    memset(s_seen, 0, sizeof(s_seen));
+    for (uint16_t s = 0; s < core->num_locals; s++) first_wr[s] = UINT32_MAX;
+    for (uint8_t p = 0; p < core->num_params; p++) {
+        s_seen[p] = 1; s_first[p] = start; s_last[p] = start; first_wr[p] = start;
+    }
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        if (n->op == OP_FFLOP_RD || n->op == OP_FFLOP_WR) {
+            int s = n->imm;
+            if (!s_seen[s]) { s_seen[s] = 1; s_first[s] = i; s_last[s] = i; }
+            else { if (i < s_first[s]) s_first[s] = i; if (i > s_last[s]) s_last[s] = i; }
+            if (n->op == OP_FFLOP_WR && i < first_wr[s]) first_wr[s] = i;
+        }
+    }
+
+    /* Collect single-entry natural loops */
+    LicmLoop loops[64];
+    int n_loops = 0;
+    for (uint32_t i = start; i < end && n_loops < 64; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || !is_opt_branch(n->op)) continue;
+        uint32_t t = s_opt_lbl_pos[n->imm];
+        if (t < start || t >= i) continue;
+        if (s_opt_lbl_uses[n->imm] != 1) continue; /* require unique preheader */
+
+        /* Preheader must fall through cleanly into t */
+        bool fallthrough = true;
+        for (int64_t p = (int64_t)t - 1; p >= (int64_t)start; p--) {
+            if (g_cf.nodes[p].flags & FLAG_DEAD) continue;
+            uint8_t pop = g_cf.nodes[p].op;
+            if (pop == OP_JMP || pop == OP_RET || pop == OP_CORE_TAIL) fallthrough = false;
+            break;
+        }
+        if (!fallthrough) continue;
+
+        /* Ensure no branch outside [t..i] jumps into [t..i] */
+        bool single_entry = true;
+        for (uint32_t b = start; b < end && single_entry; b++) {
+            if (b >= t && b <= i) continue;
+            const Node *bn = &g_cf.nodes[b];
+            if ((bn->flags & FLAG_DEAD) || !is_opt_branch(bn->op)) continue;
+            uint32_t bt = s_opt_lbl_pos[bn->imm];
+            if (bt >= t && bt <= i) single_entry = false;
+        }
+        if (!single_entry) continue;
+
+        LicmLoop *lp = &loops[n_loops++];
+        memset(lp, 0, sizeof(*lp));
+        lp->hdr      = t;
+        lp->back     = i;
+        lp->first_br = i;
+        for (uint32_t k = t + 1; k <= i; k++) {
+            const Node *kn = &g_cf.nodes[k];
+            if (kn->flags & FLAG_DEAD) continue;
+            if (k < lp->first_br && (is_opt_branch(kn->op) || kn->op == OP_RET || kn->op == OP_LABEL)) {
+                lp->first_br = k;
+            }
+            if (kn->op == OP_FFLOP_WR && kn->imm >= 0 && kn->imm < MAX_LOCALS) {
+                lp->wr_mask[kn->imm >> 6] |= (1ULL << (kn->imm & 63));
+            }
+            if (kn->op == OP_CORE_CALL || kn->op == OP_EXTERN_CALL || kn->op == OP_CALL_IND) {
+                lp->has_call = true;
+                lp->has_mem_st = true;
+            }
+            if (kn->op == OP_MEM_ST || kn->op == OP_POKE8 || kn->op == OP_POKE32 || kn->op == OP_POKE64) {
+                lp->has_mem_st = true;
+            }
+        }
+        for (uint16_t s = 0; s < core->num_locals; s++) {
+            if (!s_seen[s]) continue;
+            if (s_first[s] <= i && s_last[s] >= t) {
+                if (core->flop_is_fp[s]) lp->live_fp++;
+                else                     lp->live_int++;
+            }
+        }
+    }
+    if (n_loops == 0) return false;
+
+    /* Plan hoists */
+    LicmHoist hoists[16];
+    int n_hoists = 0;
+
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+
+        /* Find innermost loop containing i */
+        int inner = -1;
+        for (int L = 0; L < n_loops; L++) {
+            if (i > loops[L].hdr && i < loops[L].back) {
+                if (inner < 0 || (loops[L].back - loops[L].hdr) < (loops[inner].back - loops[inner].hdr)) {
+                    inner = L;
+                }
+            }
+        }
+        if (inner < 0) continue;
+
+        /* Kind 1: Indexed Base + Invariant Offset: MEM_LD/ST(inv_base, ADD(inv_slot, var_w), scale, off) */
+        if ((n->op == OP_MEM_LD || n->op == OP_MEM_ST) && n->in0 != WIRE_NONE && n->in1 != WIRE_NONE &&
+            n->in1 > loops[inner].hdr && g_cf.nodes[n->in1].op == OP_ADD) {
+            const Node *an = &g_cf.nodes[n->in1];
+            uint8_t bop = 0, bfl = 0, iop = 0, ifl = 0;
+            int32_t bimm = 0, iimm = 0;
+            if (licm_is_inv_leaf(n->in0, &loops[inner], core, first_wr, &bop, &bfl, &bimm) &&
+                bop != OP_CONST && !(bfl & FLAG_FLOAT)) {
+                uint16_t inv_w = WIRE_NONE, var_w = WIRE_NONE;
+                bool a_inv = licm_is_inv_leaf(an->in0, &loops[inner], core, first_wr, &iop, &ifl, &iimm) &&
+                             iop == OP_FFLOP_RD && !(ifl & FLAG_FLOAT);
+                bool b_inv = !a_inv && licm_is_inv_leaf(an->in1, &loops[inner], core, first_wr, &iop, &ifl, &iimm) &&
+                             iop == OP_FFLOP_RD && !(ifl & FLAG_FLOAT);
+                if (a_inv)      { inv_w = an->in0; var_w = an->in1; }
+                else if (b_inv) { inv_w = an->in1; var_w = an->in0; }
+
+                if (inv_w != WIRE_NONE && var_w != WIRE_NONE) {
+                    /* Ensure var_w actually varies inside inner loop (don't split inv+inv) */
+                    uint8_t top = 0, tfl = 0; int32_t timm = 0;
+                    if (!licm_is_inv_leaf(var_w, &loops[inner], core, first_wr, &top, &tfl, &timm)) {
+                        /* Hoist to outermost enclosing loop where both base & inv_slot are invariant */
+                        int target_L = inner;
+                        for (int L = 0; L < n_loops; L++) {
+                            if (i > loops[L].hdr && i < loops[L].back &&
+                                (loops[L].back - loops[L].hdr) > (loops[target_L].back - loops[target_L].hdr)) {
+                                uint8_t tb = 0, tbf = 0, ti = 0, tif = 0; int32_t tbi = 0, tii = 0;
+                                if (licm_is_inv_leaf(n->in0, &loops[L], core, first_wr, &tb, &tbf, &tbi) &&
+                                    licm_is_inv_leaf(inv_w, &loops[L], core, first_wr, &ti, &tif, &tii)) {
+                                    target_L = L;
+                                }
+                            }
+                        }
+                        uint8_t sc = MEM_AUX_SCALE(n->aux);
+                        int hit = -1;
+                        for (int h = 0; h < n_hoists; h++) {
+                            if (hoists[h].kind == 1 && hoists[h].pre_hdr == loops[target_L].hdr &&
+                                hoists[h].aux == sc && hoists[h].l0_op == bop && hoists[h].l0_imm == bimm &&
+                                hoists[h].l1_imm == iimm) {
+                                hit = h; break;
+                            }
+                        }
+                        /* Check if inv_sl is ONLY used in base+inv MEM_LD/ST inside target_L (0 net reg cost!) */
+                        bool zero_reg_cost = true;
+                        for (uint32_t u = loops[target_L].hdr; u <= loops[target_L].back && zero_reg_cost; u++) {
+                            const Node *un = &g_cf.nodes[u];
+                            if ((un->flags & FLAG_DEAD) || un->op != OP_FFLOP_RD || un->imm != iimm) continue;
+                            /* Every user of this FFLOP_RD(inv_sl) must be an ADD feeding MEM_LD/ST(base, ADD) */
+                            for (uint32_t v = u + 1; v <= loops[target_L].back && zero_reg_cost; v++) {
+                                const Node *vn = &g_cf.nodes[v];
+                                if (vn->flags & FLAG_DEAD) continue;
+                                if (vn->in0 == u || vn->in1 == u || vn->in2 == u) {
+                                    if (vn->op != OP_ADD) { zero_reg_cost = false; break; }
+                                    bool only_mem = false;
+                                    for (uint32_t m = v + 1; m <= loops[target_L].back; m++) {
+                                        const Node *mn = &g_cf.nodes[m];
+                                        if (mn->flags & FLAG_DEAD) continue;
+                                        if (mn->in0 == v || mn->in2 == v) { zero_reg_cost = false; break; }
+                                        if (mn->in1 == v) {
+                                            if (mn->op == OP_MEM_LD || mn->op == OP_MEM_ST) only_mem = true;
+                                            else { zero_reg_cost = false; break; }
+                                        }
+                                    }
+                                    if (!only_mem) zero_reg_cost = false;
+                                }
+                            }
+                        }
+                        if (hit < 0 && n_hoists < 16 && core->num_locals < MAX_LOCALS &&
+                            (zero_reg_cost || licm_budget_ok(&loops[target_L], false))) {
+                            hit = n_hoists++;
+                            LicmHoist *hs = &hoists[hit];
+                            memset(hs, 0, sizeof(*hs));
+                            hs->kind     = 1;
+                            hs->aux      = sc;
+                            hs->pre_hdr  = loops[target_L].hdr;
+                            hs->loop_idx = target_L;
+                            hs->l0_op    = bop; hs->l0_fl = bfl; hs->l0_imm = bimm;
+                            hs->l1_op    = iop; hs->l1_fl = ifl; hs->l1_imm = iimm;
+                            uint16_t sl  = core->num_locals++;
+                            core->flop_is_fp[sl] = 0; core->flop_is_f32[sl] = 0;
+                            core->flop_bank_slot[sl] = (uint8_t)core->num_int_flops++;
+                            hs->h_slot = sl;
+                            for (int L = 0; L < n_loops; L++) {
+                                if (loops[L].hdr >= loops[target_L].hdr && loops[L].back <= loops[target_L].back) {
+                                    loops[L].live_int++;
+                                }
+                            }
+                        }
+                        if (hit >= 0) {
+                            s_licm_node_h[i]  = (int8_t)hit;
+                            s_licm_var_idx[i] = var_w;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        /* Kind 3: Header-BB Read-Only Loop-Invariant MEM_LD in store-free & call-free loops */
+        if (n->op == OP_MEM_LD && !loops[inner].has_mem_st && i < loops[inner].first_br &&
+            n->in0 != WIRE_NONE) {
+            uint8_t bop = 0, bfl = 0, iop = 0, ifl = 0;
+            int32_t bimm = 0, iimm = 0;
+            bool b_ok = licm_is_inv_leaf(n->in0, &loops[inner], core, first_wr, &bop, &bfl, &bimm);
+            bool i_ok = (n->in1 == WIRE_NONE) ||
+                        licm_is_inv_leaf(n->in1, &loops[inner], core, first_wr, &iop, &ifl, &iimm);
+            if (b_ok && i_ok) {
+                bool is_fp = (n->flags & FLAG_FLOAT) != 0;
+                int hit = -1;
+                for (int h = 0; h < n_hoists; h++) {
+                    if (hoists[h].kind == 3 && hoists[h].pre_hdr == loops[inner].hdr &&
+                        hoists[h].aux == n->aux && hoists[h].imm == n->imm &&
+                        hoists[h].l0_op == bop && hoists[h].l0_imm == bimm &&
+                        hoists[h].l1_op == iop && hoists[h].l1_imm == iimm) {
+                        hit = h; break;
+                    }
+                }
+                if (hit < 0 && n_hoists < 16 && core->num_locals < MAX_LOCALS &&
+                    licm_budget_ok(&loops[inner], is_fp)) {
+                    hit = n_hoists++;
+                    LicmHoist *hs = &hoists[hit];
+                    memset(hs, 0, sizeof(*hs));
+                    hs->kind     = 3;
+                    hs->op       = OP_MEM_LD;
+                    hs->aux      = n->aux;
+                    hs->flags    = n->flags;
+                    hs->imm      = n->imm;
+                    hs->pre_hdr  = loops[inner].hdr;
+                    hs->loop_idx = inner;
+                    hs->l0_op    = bop; hs->l0_fl = bfl; hs->l0_imm = bimm;
+                    hs->l1_op    = (n->in1 == WIRE_NONE) ? 0 : iop;
+                    hs->l1_fl    = ifl; hs->l1_imm = iimm;
+                    uint16_t sl  = core->num_locals++;
+                    core->flop_is_fp[sl]  = is_fp ? 1 : 0;
+                    core->flop_is_f32[sl] = (n->flags & FLAG_F32) ? 1 : 0;
+                    core->flop_bank_slot[sl] = (uint8_t)(is_fp ? core->num_fp_flops++ : core->num_int_flops++);
+                    hs->h_slot = sl;
+                    if (is_fp) loops[inner].live_fp++;
+                    else       loops[inner].live_int++;
+                }
+                if (hit >= 0) {
+                    s_licm_node_h[i] = (int8_t)hit;
+                    continue;
+                }
+            }
+        }
+
+        /* Kind 2: Pure Loop-Invariant Computation (ALU/FP on invariant leaf inputs) */
+        if (n->op == OP_MUL || n->op == OP_FMUL || n->op == OP_FDIV || n->op == OP_FSQRT ||
+            n->op == OP_FADD || n->op == OP_FSUB || n->op == OP_SHL_IMM ||
+            n->op == OP_ASR_IMM || n->op == OP_LSR_IMM || n->op == OP_DSP_ADD_SHL ||
+            n->op == OP_ITOF || n->op == OP_UTOF) {
+            uint8_t l0_op = 0, l0_fl = 0, l1_op = 0, l1_fl = 0;
+            int32_t l0_imm = 0, l1_imm = 0;
+            bool ok0 = licm_is_inv_leaf(n->in0, &loops[inner], core, first_wr, &l0_op, &l0_fl, &l0_imm);
+            bool ok1 = (n->in1 == WIRE_NONE) ||
+                       licm_is_inv_leaf(n->in1, &loops[inner], core, first_wr, &l1_op, &l1_fl, &l1_imm);
+            if (ok0 && ok1 && (l0_op == OP_FFLOP_RD || l1_op == OP_FFLOP_RD)) {
+                int target_L = inner;
+                for (int L = 0; L < n_loops; L++) {
+                    if (i > loops[L].hdr && i < loops[L].back &&
+                        (loops[L].back - loops[L].hdr) > (loops[target_L].back - loops[target_L].hdr)) {
+                        uint8_t t0 = 0, t0f = 0, t1 = 0, t1f = 0; int32_t t0i = 0, t1i = 0;
+                        bool o0 = licm_is_inv_leaf(n->in0, &loops[L], core, first_wr, &t0, &t0f, &t0i);
+                        bool o1 = (n->in1 == WIRE_NONE) ||
+                                  licm_is_inv_leaf(n->in1, &loops[L], core, first_wr, &t1, &t1f, &t1i);
+                        if (o0 && o1) target_L = L;
+                    }
+                }
+                bool is_fp = (n->flags & FLAG_FLOAT) != 0;
+                int hit = -1;
+                for (int h = 0; h < n_hoists; h++) {
+                    if (hoists[h].kind == 2 && hoists[h].pre_hdr == loops[target_L].hdr &&
+                        hoists[h].op == n->op && hoists[h].aux == n->aux && hoists[h].imm == n->imm &&
+                        hoists[h].l0_op == l0_op && hoists[h].l0_imm == l0_imm &&
+                        hoists[h].l1_op == l1_op && hoists[h].l1_imm == l1_imm) {
+                        hit = h; break;
+                    }
+                }
+                if (hit < 0 && n_hoists < 16 && core->num_locals < MAX_LOCALS &&
+                    licm_budget_ok(&loops[target_L], is_fp)) {
+                    hit = n_hoists++;
+                    LicmHoist *hs = &hoists[hit];
+                    memset(hs, 0, sizeof(*hs));
+                    hs->kind     = 2;
+                    hs->op       = n->op;
+                    hs->aux      = n->aux;
+                    hs->flags    = n->flags;
+                    hs->imm      = n->imm;
+                    hs->pre_hdr  = loops[target_L].hdr;
+                    hs->loop_idx = target_L;
+                    hs->l0_op    = l0_op; hs->l0_fl = l0_fl; hs->l0_imm = l0_imm;
+                    hs->l1_op    = (n->in1 == WIRE_NONE) ? 0 : l1_op;
+                    hs->l1_fl    = l1_fl; hs->l1_imm = l1_imm;
+                    uint16_t sl  = core->num_locals++;
+                    core->flop_is_fp[sl]  = is_fp ? 1 : 0;
+                    core->flop_is_f32[sl] = (n->flags & FLAG_F32) ? 1 : 0;
+                    core->flop_bank_slot[sl] = (uint8_t)(is_fp ? core->num_fp_flops++ : core->num_int_flops++);
+                    hs->h_slot = sl;
+                    for (int L = 0; L < n_loops; L++) {
+                        if (loops[L].hdr >= loops[target_L].hdr && loops[L].back <= loops[target_L].back) {
+                            if (is_fp) loops[L].live_fp++;
+                            else       loops[L].live_int++;
+                        }
+                    }
+                }
+                if (hit >= 0) {
+                    s_licm_node_h[i] = (int8_t)hit;
+                }
+            }
+        }
+    }
+
+    if (n_hoists == 0) return false;
+    uint32_t est = (end - start) + (uint32_t)n_hoists * 6 + 32;
+    if (est >= INLINE_BUF_CAP || g_cf.node_count + est >= MAX_NODES) return false;
+
+    uint32_t out_cnt = 0;
+    for (uint32_t i = start; i < end; i++) {
+        /* Emit preheader computations right before L_hdr */
+        for (int h = 0; h < n_hoists; h++) {
+            if (hoists[h].pre_hdr == i) {
+                const LicmHoist *hs = &hoists[h];
+                uint16_t w0 = inl_emit(&out_cnt, hs->l0_op, hs->l0_fl & (FLAG_PURE | FLAG_FLOAT | FLAG_F32 | FLAG_NONNEG),
+                                       0, WIRE_NONE, WIRE_NONE, WIRE_NONE, hs->l0_imm);
+                uint16_t w1 = WIRE_NONE;
+                if (hs->l1_op != 0) {
+                    w1 = inl_emit(&out_cnt, hs->l1_op, hs->l1_fl & (FLAG_PURE | FLAG_FLOAT | FLAG_F32 | FLAG_NONNEG),
+                                  0, WIRE_NONE, WIRE_NONE, WIRE_NONE, hs->l1_imm);
+                }
+                uint16_t wr_val = WIRE_NONE;
+                if (hs->kind == 1) {
+                    if (hs->aux > 0) {
+                        wr_val = inl_emit(&out_cnt, OP_DSP_ADD_SHL, FLAG_PURE, hs->aux, w0, w1, WIRE_NONE, 0);
+                    } else {
+                        wr_val = inl_emit(&out_cnt, OP_ADD, FLAG_PURE, 0, w0, w1, WIRE_NONE, 0);
+                    }
+                    inl_emit(&out_cnt, OP_FFLOP_WR, 0, 0, wr_val, WIRE_NONE, WIRE_NONE, (int32_t)hs->h_slot);
+                } else {
+                    wr_val = inl_emit(&out_cnt, hs->op, hs->flags & (FLAG_PURE | FLAG_FLOAT | FLAG_F32 | FLAG_NONNEG),
+                                      hs->aux, w0, w1, WIRE_NONE, hs->imm);
+                    inl_emit(&out_cnt, OP_FFLOP_WR, hs->flags & (FLAG_FLOAT | FLAG_F32), 0,
+                             wr_val, WIRE_NONE, WIRE_NONE, (int32_t)hs->h_slot);
+                }
+            }
+        }
+
+        Node n = g_cf.nodes[i];
+        if (n.flags & FLAG_DEAD) { s_caller_map[i] = WIRE_NONE; continue; }
+
+        int8_t hi = s_licm_node_h[i];
+        if (hi >= 0) {
+            const LicmHoist *hs = &hoists[hi];
+            if (hs->kind == 1) {
+                uint16_t wptr = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE, 0,
+                                         WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)hs->h_slot);
+                n.in0 = wptr;
+                n.in1 = s_caller_map[s_licm_var_idx[i]];
+                if (n.in2 != WIRE_NONE) n.in2 = s_caller_map[n.in2];
+                n.reg = REG_NONE;
+                s_caller_map[i] = (uint16_t)out_cnt;
+                s_inl_buf[out_cnt++] = n;
+                g_cf.stat_const_fold++;
+                continue;
+            } else {
+                uint8_t rfl = FLAG_PURE | (hs->flags & (FLAG_FLOAT | FLAG_F32));
+                uint16_t wrd = inl_emit(&out_cnt, OP_FFLOP_RD, rfl, 0,
+                                        WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)hs->h_slot);
+                s_caller_map[i] = wrd;
+                g_cf.stat_const_fold++;
+                continue;
+            }
+        }
+
+        if (n.in0 != WIRE_NONE) n.in0 = s_caller_map[n.in0];
+        if (n.in1 != WIRE_NONE) n.in1 = s_caller_map[n.in1];
+        if (n.in2 != WIRE_NONE) n.in2 = s_caller_map[n.in2];
+        n.reg = REG_NONE;
+        if (out_cnt >= INLINE_BUF_CAP) return false;
+        s_caller_map[i] = (uint16_t)out_cnt;
+        s_inl_buf[out_cnt++] = n;
+    }
+
+    if (g_cf.node_count + out_cnt >= MAX_NODES) return false;
     uint32_t base = g_cf.node_count;
     for (uint32_t k = 0; k < out_cnt; k++) {
         Node cn = s_inl_buf[k];
@@ -2008,6 +3206,209 @@ static void pass_outline_cold_exits(IPCore *core) {
     core->end_node   = base + out_cnt;
 }
 
+/* ============================================================================
+ * Pass 3b: Associative Self-Recursion Accumulator Loopify (TRE)
+ * Converts associative integer accumulator recursion:
+ *     return expr + f(a...);   (or *, |, ^; e.g. fib(n-1)+fib(n-2), n*fact(n-1))
+ * into an iterative accumulator loop (cuts fib calls by 50%, turns fact/sum
+ * into 0-call loops!).
+ * ============================================================================ */
+static bool pass_tail_accum_loop(uint32_t cid) {
+    if (g_cf.cli_flags & CLI_VERILOG) return false;
+    IPCore *core = &g_cf.cores[cid];
+    if (!core->is_defined || core->local_mem_bytes > 0) return false;
+    if (ty_is_float(core->ret_type) || (core->ret_type.base == TY_VOID && core->ret_type.ptr_depth == 0)) return false;
+    if (core->num_params == 0 || core->num_params > 6 || core->num_locals + 1 >= MAX_LOCALS) return false;
+
+    uint32_t start = core->start_node;
+    uint32_t end   = core->end_node;
+    if (end <= start || (end - start) + 32 >= INLINE_BUF_CAP) return false;
+
+    /* Count wire uses in core */
+    for (uint32_t i = start; i < end; i++) s_dsp_uses[i] = 0;
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        if (n->op == OP_CORE_TAIL) return false;
+        if (n->in0 != WIRE_NONE && n->in0 >= start && n->in0 < end) s_dsp_uses[n->in0]++;
+        if (n->in1 != WIRE_NONE && n->in1 >= start && n->in1 < end) s_dsp_uses[n->in1]++;
+        if (n->in2 != WIRE_NONE && n->in2 >= start && n->in2 < end) s_dsp_uses[n->in2]++;
+    }
+
+    typedef struct {
+        uint32_t ret_pos;
+        uint32_t call_pos;
+        uint32_t arg_start;
+        uint16_t other_w;
+    } TailSite;
+    TailSite sites[8];
+    int      n_sites = 0;
+    int      n_base  = 0;
+    uint8_t  acc_op  = 0;
+    uint8_t  ext_op  = 0;
+
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || n->op != OP_RET) continue;
+        if (n->in0 == WIRE_NONE) return false;
+
+        uint16_t rv = n->in0;
+        uint8_t  this_ext = 0;
+        if (rv >= start && rv < i &&
+            (g_cf.nodes[rv].op == OP_SXTW || g_cf.nodes[rv].op == OP_UXTW) &&
+            s_dsp_uses[rv] == 1) {
+            this_ext = g_cf.nodes[rv].op;
+            rv = g_cf.nodes[rv].in0;
+        }
+        bool matched = false;
+        if (rv >= start && rv < i && s_dsp_uses[rv] == 1 && !(g_cf.nodes[rv].flags & FLAG_FLOAT)) {
+            uint8_t rop = g_cf.nodes[rv].op;
+            if (rop == OP_ADD || rop == OP_MUL || rop == OP_OR || rop == OP_XOR) {
+                uint16_t a = g_cf.nodes[rv].in0, b = g_cf.nodes[rv].in1;
+                uint16_t cw = WIRE_NONE, ow = WIRE_NONE;
+                if (b >= start && b < rv && g_cf.nodes[b].op == OP_CORE_CALL &&
+                    (uint32_t)g_cf.nodes[b].imm == cid && s_dsp_uses[b] == 1) {
+                    cw = b; ow = a;
+                } else if (a >= start && a < rv && g_cf.nodes[a].op == OP_CORE_CALL &&
+                           (uint32_t)g_cf.nodes[a].imm == cid && s_dsp_uses[a] == 1) {
+                    cw = a; ow = b;
+                }
+                if (cw != WIRE_NONE && ow != WIRE_NONE && ow < cw) {
+                    /* Walk backwards from cw to find contiguous OP_ARG bundle */
+                    uint32_t as = cw;
+                    while (as > start) {
+                        const Node *pn = &g_cf.nodes[as - 1];
+                        if (pn->flags & FLAG_DEAD) { as--; continue; }
+                        if (pn->op == OP_ARG) { as--; continue; }
+                        break;
+                    }
+                    /* Verify ow was computed BEFORE arg bundle, and nothing side-effecting lies in (cw..i) */
+                    bool clean = (ow < as);
+                    for (uint32_t k = cw + 1; k < i && clean; k++) {
+                        const Node *kn = &g_cf.nodes[k];
+                        if (kn->flags & FLAG_DEAD) continue;
+                        if (k == rv || k == n->in0) continue;
+                        clean = false;
+                    }
+                    if (clean && n_sites < 8) {
+                        if (n_sites == 0) { acc_op = rop; ext_op = this_ext; }
+                        else if (acc_op != rop || ext_op != this_ext) return false;
+                        sites[n_sites].ret_pos   = i;
+                        sites[n_sites].call_pos  = cw;
+                        sites[n_sites].arg_start = as;
+                        sites[n_sites].other_w   = ow;
+                        n_sites++;
+                        matched = true;
+                    }
+                }
+            }
+        }
+        if (!matched) n_base++;
+    }
+
+    if (n_sites == 0 || n_base == 0 || g_cf.label_count + 1 >= MAX_LABELS) return false;
+    if (g_cf.node_count + (end - start) + 32 >= MAX_NODES) return false;
+
+    uint16_t acc_slot = core->num_locals++;
+    core->flop_is_fp[acc_slot]     = 0;
+    core->flop_is_f32[acc_slot]    = 0;
+    core->flop_bank_slot[acc_slot] = (uint8_t)core->num_int_flops++;
+    uint32_t loop_lbl = g_cf.label_count++;
+
+    uint32_t out_cnt = 0;
+    uint16_t w_id = inl_emit(&out_cnt, OP_CONST, FLAG_PURE | FLAG_NONNEG, 0,
+                             WIRE_NONE, WIRE_NONE, WIRE_NONE,
+                             (int32_t)opt_add_const(acc_op == OP_MUL ? 1 : 0));
+    inl_emit(&out_cnt, OP_FFLOP_WR, 0, 0, w_id, WIRE_NONE, WIRE_NONE, (int32_t)acc_slot);
+    inl_emit(&out_cnt, OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)loop_lbl);
+
+    for (uint32_t i = start; i < end; i++) {
+        Node n = g_cf.nodes[i];
+        if (n.flags & FLAG_DEAD) { s_caller_map[i] = WIRE_NONE; continue; }
+
+        /* Check if i starts a tail-accum site */
+        int hit = -1;
+        for (int s = 0; s < n_sites; s++) {
+            if (i == sites[s].arg_start) { hit = s; break; }
+        }
+        if (hit >= 0) {
+            uint16_t arg_w[8];
+            for (int p = 0; p < 8; p++) arg_w[p] = WIRE_NONE;
+            for (uint32_t k = sites[hit].arg_start; k < sites[hit].call_pos; k++) {
+                const Node *an = &g_cf.nodes[k];
+                if (!(an->flags & FLAG_DEAD) && an->op == OP_ARG) {
+                    uint8_t ridx = an->aux & 0x0F;
+                    /* Find param slot corresponding to integer/fp ridx */
+                    uint8_t pi = 0, pf = 0;
+                    bool afp = (an->flags & FLAG_FLOAT) != 0;
+                    for (uint8_t p = 0; p < core->num_params; p++) {
+                        bool pfp = (core->flop_is_fp[p] != 0);
+                        uint8_t want = pfp ? pf++ : pi++;
+                        if (pfp == afp && want == ridx) {
+                            arg_w[p] = s_caller_map[an->in0];
+                            break;
+                        }
+                    }
+                }
+            }
+            /* acc = acc_op(acc, other); param_p = arg_w[p]; goto loop_lbl; */
+            uint16_t w_acc = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE, 0,
+                                      WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)acc_slot);
+            uint16_t w_upd = inl_emit(&out_cnt, acc_op, FLAG_PURE, 0,
+                                      w_acc, s_caller_map[sites[hit].other_w], WIRE_NONE, 0);
+            if (ext_op) {
+                w_upd = inl_emit(&out_cnt, ext_op, FLAG_PURE, 0, w_upd, WIRE_NONE, WIRE_NONE, 0);
+            }
+            inl_emit(&out_cnt, OP_FFLOP_WR, 0, 0, w_upd, WIRE_NONE, WIRE_NONE, (int32_t)acc_slot);
+            for (uint8_t p = 0; p < core->num_params; p++) {
+                if (arg_w[p] != WIRE_NONE) {
+                    uint8_t fl = core->flop_is_fp[p]
+                                 ? (FLAG_FLOAT | (core->flop_is_f32[p] ? FLAG_F32 : 0)) : 0;
+                    inl_emit(&out_cnt, OP_FFLOP_WR, fl, 0, arg_w[p], WIRE_NONE, WIRE_NONE, (int32_t)p);
+                }
+            }
+            inl_emit(&out_cnt, OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)loop_lbl);
+            i = sites[hit].ret_pos;
+            continue;
+        }
+
+        if (n.op == OP_RET && n.in0 != WIRE_NONE) {
+            uint16_t w_acc = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE, 0,
+                                      WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)acc_slot);
+            uint16_t w_fin = inl_emit(&out_cnt, acc_op, FLAG_PURE, 0,
+                                      w_acc, s_caller_map[n.in0], WIRE_NONE, 0);
+            if (ext_op) {
+                w_fin = inl_emit(&out_cnt, ext_op, FLAG_PURE, 0, w_fin, WIRE_NONE, WIRE_NONE, 0);
+            }
+            inl_emit(&out_cnt, OP_RET, n.flags & (FLAG_FLOAT | FLAG_F32), 0,
+                     w_fin, WIRE_NONE, WIRE_NONE, 0);
+            continue;
+        }
+
+        if (n.in0 != WIRE_NONE) n.in0 = s_caller_map[n.in0];
+        if (n.in1 != WIRE_NONE) n.in1 = s_caller_map[n.in1];
+        if (n.in2 != WIRE_NONE) n.in2 = s_caller_map[n.in2];
+        n.reg = REG_NONE;
+        if (out_cnt >= INLINE_BUF_CAP) return false;
+        s_caller_map[i] = (uint16_t)out_cnt;
+        s_inl_buf[out_cnt++] = n;
+    }
+
+    uint32_t base = g_cf.node_count;
+    for (uint32_t k = 0; k < out_cnt; k++) {
+        Node cn = s_inl_buf[k];
+        if (cn.in0 != WIRE_NONE) cn.in0 = (uint16_t)(cn.in0 + base);
+        if (cn.in1 != WIRE_NONE) cn.in1 = (uint16_t)(cn.in1 + base);
+        if (cn.in2 != WIRE_NONE) cn.in2 = (uint16_t)(cn.in2 + base);
+        g_cf.nodes[base + k] = cn;
+    }
+    g_cf.node_count  = base + out_cnt;
+    core->start_node = base;
+    core->end_node   = base + out_cnt;
+    g_cf.stat_tail_calls++;
+    return true;
+}
+
 void cf_opt_netlist(void) {
     g_cf.stat_const_fold  = 0;
     g_cf.stat_dsp_fusions = 0;
@@ -2019,7 +3420,13 @@ void cf_opt_netlist(void) {
         IPCore *core = &g_cf.cores[c];
         if (!core->is_defined) continue;
         pass_const_and_sr(core->start_node, core->end_node);
-        if (pass_if_convert(core)) {
+        if (pass_tail_accum_loop(c)) {
+            pass_const_and_sr(core->start_node, core->end_node);
+        }
+        for (int it = 0; it < 4 && pass_if_convert(core); it++) {
+            pass_const_and_sr(core->start_node, core->end_node);
+        }
+        if (pass_recognize_bit_idioms(core)) {
             pass_const_and_sr(core->start_node, core->end_node);
         }
         if (pass_expand_const_div(core)) {
@@ -2035,7 +3442,10 @@ void cf_opt_netlist(void) {
         if (!core->is_defined) continue;
         if (inline_into_core(c)) {
             pass_const_and_sr(core->start_node, core->end_node);
-            if (pass_if_convert(core)) {
+            for (int it = 0; it < 4 && pass_if_convert(core); it++) {
+                pass_const_and_sr(core->start_node, core->end_node);
+            }
+            if (pass_recognize_bit_idioms(core)) {
                 pass_const_and_sr(core->start_node, core->end_node);
             }
             if (pass_expand_const_div(core)) {
@@ -2046,10 +3456,15 @@ void cf_opt_netlist(void) {
         }
     }
 
-    /* Round 3: Hoist global base addresses & outline cold loop-exit blocks */
+    /* Round 3: General LICM, global base hoisting & cold loop-exit outlining */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
         if (!core->is_defined) continue;
+        if (pass_licm(core)) {
+            pass_const_and_sr(core->start_node, core->end_node);
+            pass_dsp_fusion(core->start_node, core->end_node);
+            pass_dce(core->start_node, core->end_node);
+        }
         pass_hoist_global_addrs(core);
         pass_outline_cold_exits(core);
     }

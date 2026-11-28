@@ -71,9 +71,9 @@ static const uint8_t ARM_FP_COMB[16]  = { 32+16, 32+17, 32+18, 32+19, 32+20, 32+
 static const uint8_t X64_CALLEE_INT[5] = { 3, 12, 13, 14, 15 };
 static const uint8_t X64_CALLER_INT[3] = { 8, 9, 10 };
 static const uint8_t X64_INT_COMB[6]   = { 6, 7, 11, 10, 9, 8 };
-static const uint8_t X64_CALLER_FP[8]  = { 32+4, 32+5, 32+6, 32+7, 32+8, 32+9, 32+10, 32+11 };
-static const uint8_t X64_FP_COMB[12]   = { 32+12, 32+13, 32+14, 32+15, 32+4, 32+5, 32+6, 32+7,
-                                           32+8, 32+9, 32+10, 32+11 };
+static const uint8_t X64_CALLER_FP[6]  = { 32+6, 32+7, 32+8, 32+9, 32+10, 32+11 };
+static const uint8_t X64_FP_COMB[13]   = { 32+12, 32+13, 32+14, 32+15, 32+3, 32+4, 32+5,
+                                           32+6, 32+7, 32+8, 32+9, 32+10, 32+11 };
 
 static bool op_produces_value(uint8_t op) {
     switch (op) {
@@ -486,7 +486,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             if (core->flop_is_fp[s]) {
                 bool assigned = false;
                 if (!slot_cross_call[s]) {
-                    for (int k = 0; k < 8; k++) {
+                    for (int k = 0; k < 6; k++) {
                         uint8_t xr = X64_CALLER_FP[k];
                         if (pnr_reg_free_for_slot(core, xr, slot_first[s], slot_last[s],
                                                   slot_first, slot_last, slot_used)) {
@@ -555,7 +555,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             uint8_t cand = X64_INT_COMB[k];
             if (!(pinned_gpr_mask & (1u << cand))) active_int_comb[n_active_int_comb++] = cand;
         }
-        for (int k = 0; k < 12; k++) {
+        for (int k = 0; k < 13; k++) {
             uint8_t cand = X64_FP_COMB[k];
             if (!(pinned_xmm_mask & (1u << REG_FP_NUM(cand)))) active_fp_comb[n_active_fp_comb++] = cand;
         }

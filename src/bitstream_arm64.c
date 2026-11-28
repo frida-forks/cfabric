@@ -16,7 +16,8 @@ enum ArmFixKind {
     AFIX_LBL_COND19,
     AFIX_CORE_BL26,
     AFIX_CORE_TAIL26,
-    AFIX_CORE_MOV64
+    AFIX_CORE_MOV64,
+    AFIX_FP_POOL19
 };
 
 typedef struct {
@@ -25,12 +26,50 @@ typedef struct {
     uint32_t target_id;
 } ArmFixup;
 
+#define ARM_FP_POOL_MAX 2048
 static uint32_t s_off;
 static ArmFixup s_fixups[MAX_FIXUPS];
 static uint32_t s_fix_cnt;
 static uint32_t s_lbl_off[MAX_LABELS];
+static uint64_t s_fp_pool[ARM_FP_POOL_MAX];
+static uint32_t s_fp_pool_cnt;
+
+static uint32_t arm64_add_fp_pool(uint64_t val) {
+    for (uint32_t i = 0; i < s_fp_pool_cnt; i++) {
+        if (s_fp_pool[i] == val) return i;
+    }
+    uint32_t idx = s_fp_pool_cnt++;
+    s_fp_pool[idx] = val;
+    return idx;
+}
+
+static bool arm64_try_fmov_imm8(uint64_t val, bool is_f32, uint32_t *out_imm8) {
+    if (is_f32) {
+        uint32_t v = (uint32_t)val;
+        uint32_t sign = (v >> 31) & 1u;
+        uint32_t exp  = (v >> 23) & 0xFFu;
+        uint32_t frac = v & 0x7FFFFFu;
+        if ((frac & 0x7FFFFu) != 0 || exp < 124u || exp > 131u) return false;
+        uint32_t b    = (exp < 128u) ? 1u : 0u;
+        uint32_t cd   = exp & 3u;
+        uint32_t efgh = (v >> 19) & 0xFu;
+        *out_imm8 = (sign << 7) | (b << 6) | (cd << 4) | efgh;
+        return true;
+    } else {
+        uint32_t sign = (uint32_t)((val >> 63) & 1ULL);
+        uint32_t exp  = (uint32_t)((val >> 52) & 0x7FFULL);
+        uint64_t frac = val & ((1ULL << 52) - 1ULL);
+        if ((frac & ((1ULL << 48) - 1ULL)) != 0 || exp < 1020u || exp > 1027u) return false;
+        uint32_t b    = (exp < 1024u) ? 1u : 0u;
+        uint32_t cd   = exp & 3u;
+        uint32_t efgh = (uint32_t)((val >> 48) & 0xFULL);
+        *out_imm8 = (sign << 7) | (b << 6) | (cd << 4) | efgh;
+        return true;
+    }
+}
 
 /* Per-core stack frame offsets */
+static uint32_t s_gpr_save_base;
 static uint32_t s_fp_save_base;
 static uint32_t s_extra_int_base;
 static uint32_t s_extra_fp_base;
@@ -316,29 +355,46 @@ static void emit_one_core_arm64(IPCore *core) {
     s_gpr_pairs  = (int_pins + 1) / 2;
     s_fp_pairs   = (fp_pins  + 1) / 2;
 
-    s_fp_save_base   = (uint32_t)s_gpr_pairs * 16u;
+    uint32_t body_frame = (uint32_t)s_gpr_pairs * 16u + (uint32_t)s_fp_pairs * 16u +
+                          (uint32_t)core->num_extra_flops * 8u + (uint32_t)core->num_spills * 8u;
+    body_frame = (body_frame + 15u) & ~15u;
+    body_frame = (body_frame + core->local_mem_bytes + 15u) & ~15u;
+
+    /* Frameless leaf fast-path when no calls, no callee saves, no spills, no local stack memory */
+    bool arm_frameless = (!core->has_calls && g_cf.stat_tail_calls == 0 && body_frame == 0);
+    bool arm_merged    = (!arm_frameless && body_frame + 16u <= 496u);
+
+    s_gpr_save_base  = arm_merged ? 16u : 0u;
+    s_fp_save_base   = s_gpr_save_base + (uint32_t)s_gpr_pairs * 16u;
     s_extra_int_base = s_fp_save_base + (uint32_t)s_fp_pairs * 16u;
     s_extra_fp_base  = s_extra_int_base;
     s_spill_base     = s_extra_int_base + (uint32_t)core->num_extra_flops * 8u;
     s_local_mem_base = (s_spill_base + (uint32_t)core->num_spills * 8u + 15u) & ~15u;
-    s_frame_size     = (s_local_mem_base + core->local_mem_bytes + 15u) & ~15u;
+    s_frame_size     = arm_merged ? (body_frame + 16u) : body_frame;
 
-    /* ---- Prologue: Save FP/LR, allocate frame, save used x19..x28 & d8..d15 ---- */
-    emit32(0xA9BF7BFDu); /* stp x29, x30, [sp, #-16]! */
-    emit32(0x910003FDu); /* mov x29, sp */
-    if (s_frame_size > 0) a_sub_imm(31, 31, s_frame_size);
-
-    for (int p = 0; p < s_gpr_pairs; p++) {
-        uint32_t r1 = ARM_INT_PIN[p * 2];
-        uint32_t r2 = ARM_INT_PIN[p * 2 + 1];
-        uint32_t imm7 = (uint32_t)(p * 2);
-        emit32(0xA90003E0u | (imm7 << 15) | (r2 << 10) | r1); /* stp r1, r2, [sp, #p*16] */
-    }
-    for (int p = 0; p < s_fp_pairs; p++) {
-        uint32_t d1 = ARM_FP_PIN[p * 2];
-        uint32_t d2 = ARM_FP_PIN[p * 2 + 1];
-        uint32_t imm7 = (s_fp_save_base + (uint32_t)p * 16u) >> 3;
-        emit32(0x6D0003E0u | ((imm7 & 0x7Fu) << 15) | (d2 << 10) | d1); /* stp d1, d2, [sp, #off] */
+    /* ---- Prologue: Frameless leaf, single-insn merged frame, or large split frame ---- */
+    if (!arm_frameless) {
+        if (arm_merged) {
+            uint32_t neg_imm7 = (uint32_t)(-(int32_t)(s_frame_size >> 3)) & 0x7Fu;
+            emit32(0xA9807BFDu | (neg_imm7 << 15)); /* stp x29, x30, [sp, #-total]! */
+            emit32(0x910003FDu);                    /* mov x29, sp */
+        } else {
+            emit32(0xA9BF7BFDu); /* stp x29, x30, [sp, #-16]! */
+            emit32(0x910003FDu); /* mov x29, sp */
+            if (s_frame_size > 0) a_sub_imm(31, 31, s_frame_size);
+        }
+        for (int p = 0; p < s_gpr_pairs; p++) {
+            uint32_t r1 = ARM_INT_PIN[p * 2];
+            uint32_t r2 = ARM_INT_PIN[p * 2 + 1];
+            uint32_t imm7 = (s_gpr_save_base + (uint32_t)p * 16u) >> 3;
+            emit32(0xA90003E0u | ((imm7 & 0x7Fu) << 15) | (r2 << 10) | r1); /* stp r1, r2, [sp, #off] */
+        }
+        for (int p = 0; p < s_fp_pairs; p++) {
+            uint32_t d1 = ARM_FP_PIN[p * 2];
+            uint32_t d2 = ARM_FP_PIN[p * 2 + 1];
+            uint32_t imm7 = (s_fp_save_base + (uint32_t)p * 16u) >> 3;
+            emit32(0x6D0003E0u | ((imm7 & 0x7Fu) << 15) | (d2 << 10) | d1); /* stp d1, d2, [sp, #off] */
+        }
     }
 
     /* Tail-call re-entry lands right here (before parameter-to-Flip-Flop moves!) */
@@ -398,9 +454,24 @@ static void emit_one_core_arm64(IPCore *core) {
             uint64_t val = (uint64_t)g_cf.consts[n->imm];
             if (is_fp) {
                 uint32_t dd = dst_fp_reg(n, 0);
-                a_mov_imm64(8, val);
-                if (is_f32) emit32(0x1E270000u | (8u << 5) | dd); /* fmov sd, w8 */
-                else        emit32(0x9E670000u | (8u << 5) | dd); /* fmov dd, x8 */
+                uint32_t imm8 = 0;
+                if (val == 0) {
+                    /* 1-insn zero: fmov dd, xzr / fmov sd, wzr */
+                    emit32((is_f32 ? 0x1E2703E0u : 0x9E6703E0u) | dd);
+                } else if (arm64_try_fmov_imm8(val, is_f32, &imm8)) {
+                    /* 1-insn immediate: fmov dd/sd, #imm8 (covers 0.5, 1.0, 2.0, etc.) */
+                    uint32_t ft = is_f32 ? 0u : 1u;
+                    emit32(0x1E201000u | (ft << 22) | (imm8 << 13) | dd);
+                } else if (s_fp_pool_cnt < ARM_FP_POOL_MAX) {
+                    /* 1-insn PC-relative literal pool load: ldr dd/sd, [pc, #off] */
+                    uint32_t pidx = arm64_add_fp_pool(val);
+                    add_fixup(AFIX_FP_POOL19, pidx);
+                    emit32((is_f32 ? 0x1C000000u : 0x5C000000u) | dd);
+                } else {
+                    a_mov_imm64(8, val);
+                    if (is_f32) emit32(0x1E270000u | (8u << 5) | dd); /* fmov sd, w8 */
+                    else        emit32(0x9E670000u | (8u << 5) | dd); /* fmov dd, x8 */
+                }
                 store_fp_dst(n, dd);
             } else {
                 /* Skip materializing integer 0 if exclusively stored via OP_MEM_ST (uses wzr/xzr!) */
@@ -505,6 +576,24 @@ static void emit_one_core_arm64(IPCore *core) {
             uint32_t rd = dst_int_reg(n, 8);
             emit32(0xF100001Fu | (rn << 5));                              /* cmp rn, #0 */
             emit32(0xDA800400u | (rn << 16) | (0xAu << 12) | (rn << 5) | rd); /* csneg rd, rn, rn, ge */
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_POPCNT: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rd = dst_int_reg(n, 8);
+            emit32(0x9E670000u | (rn << 5) | 0u); /* fmov d0, rn */
+            emit32(0x0E205800u);                  /* cnt v0.8b, v0.8b */
+            emit32(0x0E31B800u);                  /* addv b0, v0.8b */
+            emit32(0x0E013C00u | rd);             /* umov wd, v0.b[0] */
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_CTZ: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rd = dst_int_reg(n, 8);
+            emit32(0xDAC00000u | (rn << 5) | 16u); /* rbit x16, rn */
+            emit32(0xDAC01000u | (16u << 5) | rd); /* clz rd, x16 */
             store_int_dst(n, rd);
             break;
         }
@@ -704,14 +793,16 @@ static void emit_one_core_arm64(IPCore *core) {
         }
 
         /* --- Native IEEE-754 Floating-Point Hardware Ops (d8..d31 / s8..s31!) --- */
-        case OP_FADD: case OP_FSUB: case OP_FMUL: case OP_FDIV: {
+        case OP_FADD: case OP_FSUB: case OP_FMUL: case OP_FDIV: case OP_FMIN: case OP_FMAX: {
             uint32_t dn = load_fp_op(n->in0, 0);
             uint32_t dm = load_fp_op(n->in1, 1);
             uint32_t dd = dst_fp_reg(n, 0);
             uint32_t ft = is_f32 ? 0u : 1u;
             uint32_t opc = (op == OP_FADD) ? 0x1E202800u :
                            (op == OP_FSUB) ? 0x1E203800u :
-                           (op == OP_FMUL) ? 0x1E200800u : 0x1E201800u;
+                           (op == OP_FMUL) ? 0x1E200800u :
+                           (op == OP_FDIV) ? 0x1E201800u :
+                           (op == OP_FMIN) ? 0x1E205800u : 0x1E204800u;
             emit32(opc | (ft << 22) | (dm << 16) | (dn << 5) | dd);
             store_fp_dst(n, dd);
             break;
@@ -892,13 +983,8 @@ static void emit_one_core_arm64(IPCore *core) {
                 /* Hardware zero register wzr/xzr (reg 31) — 0 mov instructions! */
                 emit_arm_mem_op(true, mk, 31u, base, n->in1, sc, n->imm);
             } else {
-                uint32_t rs = load_int_op(n->in2, 16);
-                /* If base was in x8 and rs needs x16, safe because emit_arm_mem_op uses x16/x17 carefully;
-                 * copy rs to x8 if base != 8, or copy base to x8 first! */
-                if (rs == 16 && (n->in1 != WIRE_NONE || n->imm != 0)) {
-                    a_mov_reg(17, rs);
-                    rs = 17;
-                }
+                /* Use x7 as scratch for spilled store value so it never collides with x8 (base), x16 (addr), or x17 (idx)! */
+                uint32_t rs = load_int_op(n->in2, 7);
                 emit_arm_mem_op(true, mk, rs, base, n->in1, sc, n->imm);
             }
             break;
@@ -1154,26 +1240,34 @@ static void emit_one_core_arm64(IPCore *core) {
     /* ---- Epilogue: Restore d8..d15, x19..x28, frame, FP/LR, ret ---- */
     s_lbl_off[s_epi_lbl] = s_off;
 
-    for (int p = 0; p < s_fp_pairs; p++) {
-        uint32_t d1 = ARM_FP_PIN[p * 2];
-        uint32_t d2 = ARM_FP_PIN[p * 2 + 1];
-        uint32_t imm7 = (s_fp_save_base + (uint32_t)p * 16u) >> 3;
-        emit32(0x6D4003E0u | ((imm7 & 0x7Fu) << 15) | (d2 << 10) | d1);
+    if (!arm_frameless) {
+        for (int p = 0; p < s_fp_pairs; p++) {
+            uint32_t d1 = ARM_FP_PIN[p * 2];
+            uint32_t d2 = ARM_FP_PIN[p * 2 + 1];
+            uint32_t imm7 = (s_fp_save_base + (uint32_t)p * 16u) >> 3;
+            emit32(0x6D4003E0u | ((imm7 & 0x7Fu) << 15) | (d2 << 10) | d1);
+        }
+        for (int p = 0; p < s_gpr_pairs; p++) {
+            uint32_t r1 = ARM_INT_PIN[p * 2];
+            uint32_t r2 = ARM_INT_PIN[p * 2 + 1];
+            uint32_t imm7 = (s_gpr_save_base + (uint32_t)p * 16u) >> 3;
+            emit32(0xA94003E0u | ((imm7 & 0x7Fu) << 15) | (r2 << 10) | r1);
+        }
+        if (arm_merged) {
+            uint32_t pos_imm7 = (s_frame_size >> 3) & 0x7Fu;
+            emit32(0xA8C07BFDu | (pos_imm7 << 15)); /* ldp x29, x30, [sp], #total */
+        } else {
+            if (s_frame_size > 0) a_add_imm(31, 31, s_frame_size);
+            emit32(0xA8C17BFDu); /* ldp x29, x30, [sp], #16 */
+        }
     }
-    for (int p = 0; p < s_gpr_pairs; p++) {
-        uint32_t r1 = ARM_INT_PIN[p * 2];
-        uint32_t r2 = ARM_INT_PIN[p * 2 + 1];
-        uint32_t imm7 = (uint32_t)(p * 2);
-        emit32(0xA94003E0u | (imm7 << 15) | (r2 << 10) | r1);
-    }
-    if (s_frame_size > 0) a_add_imm(31, 31, s_frame_size);
-    emit32(0xA8C17BFDu); /* ldp x29, x30, [sp], #16 */
     emit32(0xD65F03C0u); /* ret */
 }
 
 void cf_bitstream_emit_arm64(void) {
-    s_off     = 0;
-    s_fix_cnt = 0;
+    s_off         = 0;
+    s_fix_cnt     = 0;
+    s_fp_pool_cnt = 0;
 
     bool is_bm = (g_cf.cli_flags & CLI_BARE_METAL) != 0;
     uint32_t bm_main_bl = 0, bm_str_patch = 0;
@@ -1192,7 +1286,17 @@ void cf_bitstream_emit_arm64(void) {
         emit_one_core_arm64(&g_cf.cores[c]);
     }
 
-    /* Patch all forward branches & calls */
+    /* Emit 8-byte aligned read-only FP constant pool right after executable code */
+    uint32_t fp_pool_base = 0;
+    if (s_fp_pool_cnt > 0) {
+        if (s_off & 4u) emit32(0xD503201Fu); /* nop to 8-byte align */
+        fp_pool_base = s_off;
+        if (s_off + s_fp_pool_cnt * 8u > JIT_BUF_SIZE) cf_die(0, "ARM64 JIT FP pool overflow");
+        memcpy(g_cf.jit_buf + s_off, s_fp_pool, (size_t)s_fp_pool_cnt * 8u);
+        s_off += s_fp_pool_cnt * 8u;
+    }
+
+    /* Patch all forward branches, calls & FP literal pool loads */
     for (uint32_t i = 0; i < s_fix_cnt; i++) {
         uint32_t poff = s_fixups[i].patch_off;
         if (s_fixups[i].kind == AFIX_CORE_MOV64) {
@@ -1212,11 +1316,12 @@ void cf_bitstream_emit_arm64(void) {
         case AFIX_LBL_COND19:  target = s_lbl_off[s_fixups[i].target_id]; break;
         case AFIX_CORE_BL26:   target = g_cf.cores[s_fixups[i].target_id].jit_offset; break;
         case AFIX_CORE_TAIL26: target = g_cf.cores[s_fixups[i].target_id].body_offset; break;
+        case AFIX_FP_POOL19:   target = fp_pool_base + s_fixups[i].target_id * 8u; break;
         }
         int32_t delta = ((int32_t)target - (int32_t)poff) >> 2;
         uint32_t insn = 0;
         memcpy(&insn, g_cf.jit_buf + poff, 4);
-        if (s_fixups[i].kind == AFIX_LBL_COND19) {
+        if (s_fixups[i].kind == AFIX_LBL_COND19 || s_fixups[i].kind == AFIX_FP_POOL19) {
             insn |= ((uint32_t)delta & 0x7FFFFu) << 5;
         } else {
             insn |= ((uint32_t)delta & 0x03FFFFFFu);

@@ -25,11 +25,11 @@
 static const char *op_name(uint8_t op) {
     static const char *names[OP_COUNT] = {
         "NOP","CONST","COPY","ADD","SUB","MUL","SDIV","SMOD","UDIV","UMOD",
-        "AND","OR","XOR","SHL","ASR","LSR","NEG","BITNOT","LNOT","ABS","CMP",
+        "AND","OR","XOR","SHL","ASR","LSR","NEG","BITNOT","LNOT","ABS","POPCNT","CTZ","CMP",
         "SXTB","SXTH","SXTW","UXTB","UXTH","UXTW",
         "MUX","MUX_CMP_IMM","MUX_TST1","DSP_MADD","DSP_MSUB","DSP_ADD_SHL","DSP_ADD_ASR","SMULH",
         "SHL_IMM","ASR_IMM","LSR_IMM","AND_IMM","ADD_IMM","SUB_IMM","CMP_IMM",
-        "FADD","FSUB","FMUL","FDIV","FNEG","FABS","FSQRT","FFLOOR","FCMP",
+        "FADD","FSUB","FMUL","FDIV","FNEG","FABS","FSQRT","FFLOOR","FMIN","FMAX","FCMP",
         "DSP_FMADD","DSP_FMSUB","ITOF","UTOF","FTOI","FTOU","F32_TO_F64","F64_TO_F32",
         "FFLOP_RD","FFLOP_WR","STACK_ADDR","GLOB_ADDR","STR_ADDR","CORE_ADDR","MEM_LD","MEM_ST",
         "LABEL","JMP","BRZ","BRNZ","BR_CMP","BR_CMP_IMM","BR_FCMP",

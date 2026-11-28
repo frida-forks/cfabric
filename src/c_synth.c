@@ -1372,6 +1372,41 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
         ExprVal r = { emit_node(OP_FFLOOR, FLAG_PURE | type_wire_flags(ty), 0, w, WIRE_NONE, WIRE_NONE, 0), ty };
         return r;
     }
+    if (strcmp(name, "fmin") == 0 || strcmp(name, "fminf") == 0 ||
+        strcmp(name, "fmax") == 0 || strcmp(name, "fmaxf") == 0) {
+        bool f32 = (name[4] == 'f');
+        bool is_max = (name[2] == 'a');
+        CType ty = make_type(f32 ? TY_F32 : TY_F64);
+        ExprVal a = synth_assign(); expect_tok(TOK_COMMA, "','");
+        ExprVal b = synth_assign(); expect_tok(TOK_RPAREN, "')'");
+        uint16_t wa = coerce_wire(a.wire, a.type, ty);
+        uint16_t wb = coerce_wire(b.wire, b.type, ty);
+        ExprVal r = { emit_node(is_max ? OP_FMAX : OP_FMIN, FLAG_PURE | type_wire_flags(ty), 0,
+                                wa, wb, WIRE_NONE, 0), ty };
+        return r;
+    }
+    if (strcmp(name, "__builtin_popcount") == 0 || strcmp(name, "__builtin_popcountl") == 0 ||
+        strcmp(name, "__builtin_popcountll") == 0) {
+        bool is32 = (name[18] == '\0');
+        ExprVal a = synth_assign();
+        expect_tok(TOK_RPAREN, "')'");
+        uint16_t w = coerce_wire(a.wire, a.type, make_type(is32 ? TY_U32 : TY_U64));
+        if (is32) w = emit_node(OP_UXTW, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
+        ExprVal r = { emit_node(OP_POPCNT, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0),
+                      make_type(TY_I32) };
+        return r;
+    }
+    if (strcmp(name, "__builtin_ctz") == 0 || strcmp(name, "__builtin_ctzl") == 0 ||
+        strcmp(name, "__builtin_ctzll") == 0) {
+        bool is32 = (name[13] == '\0');
+        ExprVal a = synth_assign();
+        expect_tok(TOK_RPAREN, "')'");
+        uint16_t w = coerce_wire(a.wire, a.type, make_type(is32 ? TY_U32 : TY_U64));
+        if (is32) w = emit_node(OP_UXTW, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
+        ExprVal r = { emit_node(OP_CTZ, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0),
+                      make_type(TY_I32) };
+        return r;
+    }
     if (strcmp(name, "abs") == 0 || strcmp(name, "llabs") == 0) {
         CType ty = make_type(name[0] == 'l' ? TY_I64 : TY_I32);
         ExprVal a = synth_assign();

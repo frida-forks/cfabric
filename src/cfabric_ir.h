@@ -248,6 +248,8 @@ enum NetOp {
     OP_BITNOT,
     OP_LNOT,
     OP_ABS,
+    OP_POPCNT,        /* 64-bit population count */
+    OP_CTZ,           /* 64-bit count trailing zeros (64 if 0) */
     OP_CMP,           /* in0 <aux:CC> in1 -> 0/1 */
 
     /* Width Sign / Zero Extensions (pure) */
@@ -284,6 +286,8 @@ enum NetOp {
     OP_FABS,
     OP_FSQRT,
     OP_FFLOOR,
+    OP_FMIN,          /* IEEE-754 min (in0 < in1 ? in0 : in1) */
+    OP_FMAX,          /* IEEE-754 max (in0 > in1 ? in0 : in1) */
     OP_FCMP,          /* in0 <aux:CC> in1 -> int 0/1 */
     OP_DSP_FMADD,     /* in0 * in1 + in2 */
     OP_DSP_FMSUB,     /* in2 - in0 * in1 */

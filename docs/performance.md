@@ -11,15 +11,15 @@ All measurements were collected on **Apple Silicon (`arm64-apple-darwin`)** and 
 
 | Benchmark | **CFabric Compile** | **CFabric Run** | **TCC Compile** | **TCC Run** | **Clang `-O0` Compile** | **Clang `-O0` Run** | **Clang `-O3` Compile** | **Clang `-O3` Run** | **Run vs. TCC** | **Run vs. `-O3`** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Mandelbrot 240×160** | **0.27 ms** | **1.93 ms** | 16.6 ms | 2.69 ms | ~95 ms | 3.15 ms | 124.1 ms | 2.15 ms | **1.39× faster** | **0.90× (beats `-O3`!)** |
-| **Collatz 1..100k** *(MUX)* | **0.18 ms** | **17.64 ms** | 15.5 ms | 37.68 ms | ~95 ms | 38.59 ms | 128.2 ms | **17.64 ms** | **2.14× faster** | **1.00× (tie)** |
-| **Prime Sieve N=1M** | **0.26 ms** | 1.81 ms | 14.8 ms | 8.64 ms | ~95 ms | 11.07 ms | 132.1 ms | **1.42 ms** | **4.76× faster** | **1.28×** |
-| **`fib(35)`** *(Recursion)* | **0.17 ms** | 65.29 ms | 18.5 ms | 73.51 ms | ~95 ms | 81.79 ms | 132.5 ms | **44.86 ms** | **1.13× faster** | **1.46×** |
-| **Raytracer 320×200 (`f64`)** | **0.76 ms** | 5.80 ms | 16.0 ms | 11.99 ms | ~100 ms | 11.76 ms | 137.8 ms | **4.08 ms** | **2.07× faster** | **1.42×** |
-| **Sudoku MRV (3 hard)** | **1.60 ms** | 4.63 ms | 15.6 ms | 9.40 ms | ~110 ms | 8.15 ms | 301.2 ms | **4.13 ms** | **2.03× faster** | **1.12×** |
-| **Sudoku DLX+FC (4 hard)** | **2.65 ms** | 9.60 ms | 19.1 ms | 25.47 ms | ~130 ms | 18.09 ms | 522.0 ms | **6.64 ms** | **2.65× faster** | **1.45×** |
-| **Merge Sort N=100k** | **0.39 ms** | 7.37 ms | 16.4 ms | 19.21 ms | ~100 ms | 18.17 ms | 153.7 ms | **6.73 ms** | **2.61× faster** | **1.09×** |
-| **Quick Sort N=100k** | **0.38 ms** | **8.23 ms** | 15.5 ms | 14.92 ms | ~100 ms | 13.74 ms | 127.8 ms | 8.33 ms | **1.81× faster** | **0.99× (beats `-O3`!)** |
+| **Mandelbrot 240×160** | **0.21 ms** | **1.18 ms** | 8.9 ms | 1.65 ms | ~60 ms | 2.56 ms | 70.0 ms | 1.89 ms | **1.40× faster** | **0.62× (beats `-O3`!)** |
+| **Collatz 1..100k** *(MUX)* | **0.14 ms** | **10.79 ms** | 9.0 ms | 23.12 ms | ~60 ms | 25.30 ms | 64.8 ms | 10.83 ms | **2.14× faster** | **1.00× (tie)** |
+| **Prime Sieve N=1M** | **0.24 ms** | **1.12 ms** | 8.9 ms | 5.27 ms | ~60 ms | 7.26 ms | 70.3 ms | 1.25 ms | **4.70× faster** | **0.89× (beats `-O3`!)** |
+| **`fib(35)`** *(TRE loop)* | **0.15 ms** | 33.27 ms | 9.1 ms | 44.70 ms | ~60 ms | 49.41 ms | 62.6 ms | **27.51 ms** | **1.34× faster** | **1.21×** |
+| **Raytracer 320×200 (`f64`)** | **0.72 ms** | **2.33 ms** | 9.2 ms | 7.15 ms | ~65 ms | 7.58 ms | 74.4 ms | 3.56 ms | **3.07× faster** | **0.65× (beats `-O3`!)** |
+| **Sudoku MRV (3 hard)** | **1.00 ms** | **2.11 ms** | 9.0 ms | 5.73 ms | ~75 ms | 5.64 ms | 101.6 ms | 3.48 ms | **2.71× faster** | **0.61× (beats `-O3`!)** |
+| **Sudoku DLX+FC (4 hard)** | **1.71 ms** | 5.46 ms | 9.2 ms | 14.89 ms | ~90 ms | 11.32 ms | 289.2 ms | **3.91 ms** | **2.73× faster** | **1.40×** |
+| **Merge Sort N=100k** | **0.31 ms** | **4.88 ms** | 9.3 ms | 11.73 ms | ~65 ms | 11.18 ms | 82.9 ms | **4.87 ms** | **2.41× faster** | **1.00× (tie)** |
+| **Quick Sort N=100k** | **0.33 ms** | **5.38 ms** | 9.4 ms | 9.29 ms | ~65 ms | 8.98 ms | 70.6 ms | 5.88 ms | **1.73× faster** | **0.92× (beats `-O3`!)** |
 
 ---
 
@@ -27,15 +27,15 @@ All measurements were collected on **Apple Silicon (`arm64-apple-darwin`)** and 
 
 | Benchmark | **CFabric Compile** | **CFabric Run** | **TCC Compile** | **TCC Run** | **Clang `-O0` Compile** | **Clang `-O0` Run** | **Clang `-O3` Compile** | **Clang `-O3` Run** | **Run vs. TCC** | **Run vs. `-O3`** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Mandelbrot 240×160** | **3.63 ms** | 2.10 ms | 32.3 ms | 2.48 ms | ~85 ms | 2.60 ms | 120.4 ms | **1.93 ms** | **1.18× faster** | **1.09×** |
-| **Collatz 1..100k** *(MUX)* | **2.27 ms** | **23.71 ms** | 32.4 ms | 29.13 ms | ~85 ms | 28.52 ms | 124.9 ms | 26.26 ms | **1.23× faster** | **0.90× (beats `-O3`!)** |
-| **Prime Sieve N=1M** | **3.12 ms** | 2.15 ms | 32.0 ms | 7.10 ms | ~85 ms | 5.74 ms | 121.2 ms | **2.07 ms** | **3.30× faster** | **1.04×** |
-| **`fib(35)`** *(Recursion)* | **1.93 ms** | 85.56 ms | 32.8 ms | 115.08 ms | ~85 ms | 97.44 ms | 140.4 ms | **50.84 ms** | **1.34× faster** | 1.68× |
-| **Raytracer 320×200 (`f64`)** | **5.44 ms** | 9.86 ms | 34.0 ms | 14.08 ms | ~90 ms | 13.38 ms | 161.3 ms | **4.15 ms** | **1.43× faster** | 2.37× |
-| **Sudoku MRV (3 hard)** | **4.53 ms** | 6.83 ms | 32.1 ms | 8.89 ms | ~100 ms | 8.69 ms | 161.4 ms | **5.05 ms** | **1.30× faster** | **1.35×** |
-| **Sudoku DLX+FC (4 hard)** | **6.66 ms** | 11.11 ms | 37.2 ms | 22.54 ms | ~120 ms | 16.75 ms | 321.3 ms | **6.77 ms** | **2.03× faster** | **1.64×** |
-| **Merge Sort N=100k** | **5.24 ms** | **9.89 ms** | 32.5 ms | 17.32 ms | ~95 ms | 17.57 ms | 142.9 ms | 9.94 ms | **1.75× faster** | **0.99× (beats `-O3`!)** |
-| **Quick Sort N=100k** | **4.04 ms** | **8.76 ms** | 32.7 ms | 13.87 ms | ~95 ms | 16.00 ms | 140.4 ms | 9.00 ms | **1.58× faster** | **0.97× (beats `-O3`!)** |
+| **Mandelbrot 240×160** | **2.71 ms** | 1.29 ms | 22.3 ms | 1.51 ms | ~55 ms | 1.59 ms | 61.7 ms | **1.18 ms** | **1.18× faster** | **1.09×** |
+| **Collatz 1..100k** *(MUX)* | **2.09 ms** | **14.49 ms** | 20.0 ms | 17.83 ms | ~55 ms | 17.42 ms | 59.8 ms | 16.05 ms | **1.23× faster** | **0.90× (beats `-O3`!)** |
+| **Prime Sieve N=1M** | **2.41 ms** | 1.33 ms | 19.9 ms | 4.32 ms | ~55 ms | 3.52 ms | 65.6 ms | **1.26 ms** | **3.25× faster** | **1.06×** |
+| **`fib(35)`** *(TRE loop)* | **2.46 ms** | 33.17 ms | 20.2 ms | 71.38 ms | ~55 ms | 59.99 ms | 65.0 ms | **30.42 ms** | **2.15× faster** | **1.09×** |
+| **Raytracer 320×200 (`f64`)** | **3.96 ms** | 5.09 ms | 20.2 ms | 8.45 ms | ~60 ms | 8.17 ms | 68.9 ms | **2.51 ms** | **1.66× faster** | 2.03× |
+| **Sudoku MRV (3 hard)** | **4.11 ms** | 2.86 ms | 20.5 ms | 5.44 ms | ~70 ms | 5.13 ms | 89.6 ms | **2.69 ms** | **1.90× faster** | **1.07×** |
+| **Sudoku DLX+FC (4 hard)** | **5.49 ms** | 6.26 ms | 20.5 ms | 13.44 ms | ~85 ms | 10.26 ms | 183.1 ms | **4.13 ms** | **2.14× faster** | **1.52×** |
+| **Merge Sort N=100k** | **3.35 ms** | **5.87 ms** | 20.1 ms | 10.48 ms | ~60 ms | 10.70 ms | 75.6 ms | 6.07 ms | **1.78× faster** | **0.97× (beats `-O3`!)** |
+| **Quick Sort N=100k** | **3.31 ms** | **5.26 ms** | 20.0 ms | 8.50 ms | ~60 ms | 8.55 ms | 69.0 ms | 5.33 ms | **1.61× faster** | **0.99× (beats `-O3`!)** |
 
 ---
 

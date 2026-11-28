@@ -26,7 +26,8 @@ enum X64FixKind {
     XFIX_LBL_REL32 = 0,
     XFIX_CORE_REL32,
     XFIX_TAIL_REL32,
-    XFIX_CORE_ABS64
+    XFIX_CORE_ABS64,
+    XFIX_FP_POOL32
 };
 
 typedef struct {
@@ -35,10 +36,22 @@ typedef struct {
     uint32_t target_id;
 } X64Fixup;
 
+#define X64_FP_POOL_MAX 2048
 static uint32_t s_off;
 static X64Fixup s_fixups[MAX_FIXUPS];
 static uint32_t s_fix_cnt;
 static uint32_t s_lbl_off[MAX_LABELS];
+static uint64_t s_fp_pool[X64_FP_POOL_MAX];
+static uint32_t s_fp_pool_cnt;
+
+static uint32_t x64_add_fp_pool(uint64_t val) {
+    for (uint32_t i = 0; i < s_fp_pool_cnt; i++) {
+        if (s_fp_pool[i] == val) return i;
+    }
+    uint32_t idx = s_fp_pool_cnt++;
+    s_fp_pool[idx] = val;
+    return idx;
+}
 
 /* Per-core RBP-negative frame offsets (everything addressed as [rbp - off]) */
 static int32_t  s_extra_flop_off;  /* spilled Flip-Flops (int or FP) */
@@ -197,6 +210,15 @@ static void x_movsd_rr(int dst, int src, bool is_f32) {
     rex(false, dst, 0, src);
     eb(0x0F); eb(0x28);
     modrm_rr(dst, src);
+}
+
+static void x_movsd_rip_pool(int xd, uint64_t val, bool is_f32) {
+    uint32_t pidx = x64_add_fp_pool(val);
+    eb(is_f32 ? 0xF3 : 0xF2);
+    rex(false, xd, 0, 0);
+    eb(0x0F); eb(0x10);
+    eb((uint8_t)(((xd & 7) << 3) | 5)); /* [rip + disp32] */
+    add_xfix(XFIX_FP_POOL32, pidx);
 }
 
 static void x_ldr_xmm_rbp(int dst, int32_t neg_off) {
@@ -554,6 +576,9 @@ static void emit_one_core_x64(IPCore *core) {
                 if (val == 0) {
                     /* xorpd xd, xd */
                     eb(0x66); rex(false, xd, 0, xd); eb(0x0F); eb(0x57); modrm_rr(xd, xd);
+                } else if (s_fp_pool_cnt < X64_FP_POOL_MAX) {
+                    /* 1-insn RIP-relative constant pool load (zero GPR/FP domain crossing!) */
+                    x_movsd_rip_pool(xd, val, is_f32);
                 } else {
                     x_mov_ri64(X_RAX, val);
                     /* movq xd, rax */
@@ -702,6 +727,25 @@ static void emit_one_core_x64(IPCore *core) {
             x_mov_rr(rd, rn);
             rex(true, rd, 0, rd); eb(0x85); modrm_rr(rd, rd);     /* test rd, rd */
             rex(true, rd, 0, X_RDX); eb(0x0F); eb(0x48); modrm_rr(rd, X_RDX); /* cmovs rd, rdx */
+            store_xint(n, rd);
+            break;
+        }
+        case OP_POPCNT: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rd = dst_xint(n, X_RAX);
+            if (rd != rn) { rex(false, rd, 0, rd); eb(0x31); modrm_rr(rd, rd); }
+            eb(0xF3); rex(true, rd, 0, rn); eb(0x0F); eb(0xB8); modrm_rr(rd, rn); /* popcnt rd, rn */
+            store_xint(n, rd);
+            break;
+        }
+        case OP_CTZ: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rd = dst_xint(n, X_RAX);
+            int tmp = (rd == rn) ? X_RDX : rd;
+            rex(true, tmp, 0, rn); eb(0x0F); eb(0xBC); modrm_rr(tmp, rn); /* bsf tmp, rn */
+            x_mov_ri64(X_RCX, 64);
+            rex(true, tmp, 0, X_RCX); eb(0x0F); eb(0x44); modrm_rr(tmp, X_RCX); /* cmove tmp, rcx */
+            x_mov_rr(rd, tmp);
             store_xint(n, rd);
             break;
         }
@@ -893,13 +937,15 @@ static void emit_one_core_x64(IPCore *core) {
         }
 
         /* --- Native SSE2 / SSE4.1 Floating-Point Ops (xmm4..xmm15) --- */
-        case OP_FADD: case OP_FSUB: case OP_FMUL: case OP_FDIV: {
+        case OP_FADD: case OP_FSUB: case OP_FMUL: case OP_FDIV: case OP_FMIN: case OP_FMAX: {
             int xn = load_xfp(n->in0, 0);
             int xm = load_xfp(n->in1, 1);
             int xd = dst_xfp(n, 0);
             if (xd == xm && xd != xn) { x_movsd_rr(2, xm, is_f32); xm = 2; }
             x_movsd_rr(xd, xn, is_f32);
-            uint8_t opc = (op == OP_FADD) ? 0x58 : (op == OP_FSUB ? 0x5C : (op == OP_FMUL ? 0x59 : 0x5E));
+            uint8_t opc = (op == OP_FADD) ? 0x58 : (op == OP_FSUB ? 0x5C :
+                          (op == OP_FMUL ? 0x59 : (op == OP_FDIV ? 0x5E :
+                          (op == OP_FMIN ? 0x5D : 0x5F))));
             eb(is_f32 ? 0xF3 : 0xF2); rex(false, xd, 0, xm); eb(0x0F); eb(opc); modrm_rr(xd, xm);
             store_xfp(n, xd);
             break;
@@ -927,8 +973,13 @@ static void emit_one_core_x64(IPCore *core) {
         case OP_FNEG: {
             int xn = load_xfp(n->in0, 0);
             int xd = dst_xfp(n, 0);
-            x_mov_ri64(X_RAX, is_f32 ? 0x80000000ULL : 0x8000000000000000ULL);
-            eb(0x66); rex(true, 1, 0, X_RAX); eb(0x0F); eb(0x6E); modrm_rr(1, X_RAX);
+            uint64_t mask = is_f32 ? 0x80000000ULL : 0x8000000000000000ULL;
+            if (s_fp_pool_cnt < X64_FP_POOL_MAX) {
+                x_movsd_rip_pool(1, mask, is_f32);
+            } else {
+                x_mov_ri64(X_RAX, mask);
+                eb(0x66); rex(true, 1, 0, X_RAX); eb(0x0F); eb(0x6E); modrm_rr(1, X_RAX);
+            }
             x_movsd_rr(xd, xn, is_f32);
             eb(0x66); rex(false, xd, 0, 1); eb(0x0F); eb(0x57); modrm_rr(xd, 1); /* xorpd */
             store_xfp(n, xd);
@@ -937,8 +988,13 @@ static void emit_one_core_x64(IPCore *core) {
         case OP_FABS: {
             int xn = load_xfp(n->in0, 0);
             int xd = dst_xfp(n, 0);
-            x_mov_ri64(X_RAX, is_f32 ? 0x7FFFFFFFULL : 0x7FFFFFFFFFFFFFFFULL);
-            eb(0x66); rex(true, 1, 0, X_RAX); eb(0x0F); eb(0x6E); modrm_rr(1, X_RAX);
+            uint64_t mask = is_f32 ? 0x7FFFFFFFULL : 0x7FFFFFFFFFFFFFFFULL;
+            if (s_fp_pool_cnt < X64_FP_POOL_MAX) {
+                x_movsd_rip_pool(1, mask, is_f32);
+            } else {
+                x_mov_ri64(X_RAX, mask);
+                eb(0x66); rex(true, 1, 0, X_RAX); eb(0x0F); eb(0x6E); modrm_rr(1, X_RAX);
+            }
             x_movsd_rr(xd, xn, is_f32);
             eb(0x66); rex(false, xd, 0, 1); eb(0x0F); eb(0x54); modrm_rr(xd, 1); /* andpd */
             store_xfp(n, xd);
@@ -1287,8 +1343,9 @@ static void emit_one_core_x64(IPCore *core) {
 }
 
 void cf_bitstream_emit_x64(void) {
-    s_off     = 0;
-    s_fix_cnt = 0;
+    s_off         = 0;
+    s_fix_cnt     = 0;
+    s_fp_pool_cnt = 0;
 
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         if (!g_cf.cores[c].is_defined) continue;
@@ -1297,7 +1354,15 @@ void cf_bitstream_emit_x64(void) {
         emit_one_core_x64(&g_cf.cores[c]);
     }
 
-    /* Patch uniform rel32 branches & calls (+ abs64 core addresses) */
+    /* Emit 8-byte aligned read-only FP constant pool right after executable code */
+    uint32_t fp_pool_base = 0;
+    if (s_fp_pool_cnt > 0) {
+        while (s_off & 7u) eb(0x90);
+        fp_pool_base = s_off;
+        for (uint32_t k = 0; k < s_fp_pool_cnt; k++) e64(s_fp_pool[k]);
+    }
+
+    /* Patch uniform rel32 branches, calls, FP pool loads & abs64 core addresses */
     for (uint32_t i = 0; i < s_fix_cnt; i++) {
         uint32_t poff = s_fixups[i].patch_off;
         if (s_fixups[i].kind == XFIX_CORE_ABS64) {
@@ -1311,6 +1376,7 @@ void cf_bitstream_emit_x64(void) {
         case XFIX_LBL_REL32:  target = s_lbl_off[s_fixups[i].target_id]; break;
         case XFIX_CORE_REL32: target = g_cf.cores[s_fixups[i].target_id].jit_offset; break;
         case XFIX_TAIL_REL32: target = g_cf.cores[s_fixups[i].target_id].body_offset; break;
+        case XFIX_FP_POOL32:  target = fp_pool_base + s_fixups[i].target_id * 8u; break;
         }
         int32_t rel = (int32_t)target - (int32_t)(poff + 4u);
         memcpy(g_cf.jit_buf + poff, &rel, 4);
