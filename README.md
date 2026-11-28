@@ -122,6 +122,19 @@ Compiling it required five real compiler fixes (struct parameters and returns by
 value, `(*p) = v` lvalues, the AAPCS64 9th-argument ABI, and missing virtual
 `<stdio.h>` declarations) — see [`examples/tigr/README.md`](examples/tigr/README.md).
 
+### 1c. The Juggler: Eric Graham's 1987 raytracer, live (`examples/juggler`)
+```sh
+make demo-juggler       # Graham's own rt1.c + robot.dat (79 spheres), 8.2 ms/frame
+make demo-juggler-ham   # the same, quantised like a HAM-6 display
+```
+The real 1987 renderer over the real 1987 scene — three chrome balls and a
+humanoid built from interpolated sphere chains, swinging its arms and juggling.
+CFabric is within **1.26×** of clang `-O2` (8.2 vs 6.5 ms/frame) and the frames
+are **bit-identical**; a new BVH makes it 3× faster than testing all 79 spheres
+per ray, with `--brute` asserted to produce the same image. The original took
+reportedly 45 minutes per frame on a 7.14 MHz Amiga. See
+[`examples/juggler/README.md`](examples/juggler/README.md).
+
 ### 2. Embeddable Micro-JIT (`libcfabric`)
 ```c
 #include "cfabric.h"

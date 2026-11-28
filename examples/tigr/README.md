@@ -36,7 +36,21 @@ make demo-tigr-window   # shapes cart in an SDL2 window (needs: brew install sdl
 
 ./tigr_cocoa --cart tigr_pong.c      # any cart, any host
 ./tigr_sdl   --cart tigr_pong.c
+
+# A cart may span several files. --include inlines each one (in order) after
+# tigr and before the cart; --define prepends a #define, so one cart can have
+# host-selectable variants without editing source:
+./tigr_cocoa --define JUGGLER_HAM=1 \
+             --include examples/juggler/graham_rt1.c \
+             --include examples/juggler/bvh.c \
+             --include examples/juggler/scene.c \
+             --include examples/juggler/juggler_core.c \
+             --cart examples/juggler/juggler_cart.c
 ```
+
+The window sizes itself from the cart's first frame (`Tigr::w × Tigr::h`, 3× on
+screen), so the 320×240 Pong cart and the 320×200 Juggler both fill it correctly,
+and the title bar reports the achieved frame rate plus the cart's own render cost.
 
 Both hosts build with clang and then **compile `tigr_cart.c` with CFabric at
 startup** — the window shows JIT-compiled tigr rasterisation, not a pre-baked

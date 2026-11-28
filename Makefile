@@ -45,7 +45,7 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test bench bench-rv64 bench-examples bench-compile demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong
+.PHONY: all lib x64 clean test bench bench-rv64 bench-examples bench-compile demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong demo-juggler demo-juggler-ham
 
 all: $(TARGET) $(LIB_TARGET)
 
@@ -87,6 +87,7 @@ test: all
 	python3 tests/test_verilog_and_bm.py
 	python3 tests/test_rv64_qemu.py
 	python3 tests/test_tigr.py
+	python3 tests/test_juggler.py
 
 bench: all
 	python3 bench/benchmark_vs_clang.py
@@ -134,5 +135,29 @@ demo-tigr-pong: all
 	@echo "running Pong (ESC to quit)..."
 	./tigr_cocoa --cart tigr_pong.c
 
+# --- The Juggler: Eric Graham's 1987 raytracer + scene, realtime (Cocoa only) ---
+# The cart is four translation units that the host inlines into one JIT input;
+# see examples/tigr/tigr_host.h and examples/juggler/README.md.
+JUGGLER_PARTS := --include examples/juggler/graham_rt1.c \
+                 --include examples/juggler/bvh.c \
+                 --include examples/juggler/scene.c \
+                 --include examples/juggler/juggler_core.c
+
+tigr_cocoa: all examples/tigr/tigr_cocoa.m examples/tigr/tigr_host.h
+	$(CC) -O2 -fobjc-arc -Iinclude -Iexamples/tigr \
+	      -DTIGR_DIR='"$(TIGR_DIR)"' -o tigr_cocoa examples/tigr/tigr_cocoa.m \
+	      -L$(CURDIR) -lcfabric -framework Cocoa -framework ImageIO \
+	      -Wl,-rpath,$(CURDIR)
+
+demo-juggler: tigr_cocoa
+	@echo "running the Juggler (ESC to quit)..."
+	./tigr_cocoa $(JUGGLER_PARTS) --cart examples/juggler/juggler_cart.c
+
+# The same render, quantised to 15 levels per channel with a 2x2 ordered dither,
+# i.e. roughly what a 4-bit-per-channel HAM-6 display could show.
+demo-juggler-ham: tigr_cocoa
+	@echo "running the Juggler, HAM-6 style (ESC to quit)..."
+	./tigr_cocoa --define JUGGLER_HAM=1 $(JUGGLER_PARTS) --cart examples/juggler/juggler_cart.c
+
 clean:
-	rm -rf build build_x64 $(TARGET) $(LIB_TARGET) cfabric-x64 libcfabric-x64.dylib tigr_sdl tigr_cocoa tigr_demo.ppm
+	rm -rf build build_x64 $(TARGET) $(LIB_TARGET) cfabric-x64 libcfabric-x64.dylib tigr_sdl tigr_cocoa tigr_demo.ppm juggler.ppm

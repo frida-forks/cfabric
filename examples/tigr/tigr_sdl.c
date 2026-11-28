@@ -54,9 +54,23 @@ int main(int argc, char **argv) {
     }
 
     const char *cart = NULL;
-    for (int i = 1; i + 1 < argc; i++)
-        if (strcmp(argv[i], "--cart") == 0) cart = argv[i + 1];
-    frame_fn frame = (frame_fn)tigr_build_cart(TIGR_DIR, cart);
+    const char *extra[TIGR_MAX_EXTRA];
+    const char *defs[TIGR_MAX_DEFINES];
+    int n_extra = 0, n_defs = 0;
+    struct tigr_build_opts opts;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--cart") == 0 && i + 1 < argc) {
+            cart = argv[++i];
+        } else if (strcmp(argv[i], "--include") == 0 && i + 1 < argc) {
+            if (n_extra < TIGR_MAX_EXTRA) extra[n_extra++] = argv[++i];
+        } else if (strcmp(argv[i], "--define") == 0 && i + 1 < argc) {
+            if (n_defs < TIGR_MAX_DEFINES) defs[n_defs++] = argv[++i];
+        }
+    }
+    opts.dir = TIGR_DIR; opts.cart = cart;
+    opts.extra = extra; opts.n_extra = n_extra;
+    opts.defines = defs; opts.n_defines = n_defs;
+    frame_fn frame = (frame_fn)tigr_build_cart_opts(&opts);
     if (!frame) return 1;
 
     int W = 320, H = 240, SCALE = 3;
@@ -74,6 +88,11 @@ int main(int argc, char **argv) {
         printf("tigr_sdl headless frames=%d %dx%d hash=0x%016llx\n", max_frames, t->w, t->h, h);
         return 0;
     }
+
+    /* Size the window from the cart: the Juggler is 320x200, Pong 320x240. */
+    Tigr *first = frame(0);
+    if (!first) { fprintf(stderr, "frame() returned NULL\n"); return 1; }
+    W = first->w; H = first->h;
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
@@ -93,7 +112,7 @@ int main(int argc, char **argv) {
     if (!ren || !tex) { fprintf(stderr, "SDL renderer/texture: %s\n", SDL_GetError()); SDL_Quit(); return 1; }
 
     int quit = 0;
-    unsigned tick = 0;
+    unsigned tick = 1;                          /* frame 0 already rendered above */
     while (!quit) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
@@ -102,7 +121,7 @@ int main(int argc, char **argv) {
         }
         Tigr *t = frame(tick++);
         if (!t) break;
-        SDL_UpdateTexture(tex, NULL, t->pix, W * 4);
+        SDL_UpdateTexture(tex, NULL, t->pix, t->w * 4);
         SDL_RenderClear(ren);
         SDL_RenderCopy(ren, tex, NULL, NULL);
         SDL_RenderPresent(ren);

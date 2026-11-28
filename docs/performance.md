@@ -190,6 +190,34 @@ Sections 1–4 measure isolated kernels. This section runs the **five flagship p
 3. **x86-64 is at parity on three of five** (0.97×–0.99×) and 1.3–1.7× slower on DLX and the FP-heavy raytracer — the same shape as the kernel matrix, where the raytracer kernel is 1.90× slower than `-O3` on x86-64.
 4. **RV64 sits at 1.22×–1.80× of the best reference** on instructions retired, with Quick Sort closest (1.22×) and Sudoku MRV furthest (1.80×); compile time is 3.6–5.4 ms versus 94–578 ms. All five programs produce **byte-identical output** to the native runs.
 
+### 5.5 The Juggler — Eric Graham's 1987 raytracer, realtime
+
+`make demo-juggler` runs Graham's own renderer (`examples/juggler/graham_rt1.c`,
+notice retained) over his own scene (`robot.dat`: 79 spheres, three chrome balls,
+a humanoid assembled from interpolated sphere chains) in a Cocoa window at 60 fps.
+The published 1987 source had no `.dat` reader, so `scene.c` is new; `bvh.c` is
+new and is the only reason the scene is realtime.
+
+320×200, 24 frames, Apple M1:
+
+| Engine | 24 frames | ms/frame | equivalent fps |
+| :--- | ---: | ---: | ---: |
+| **CFabric, BVH** | 196 ms | **8.2** | 122 |
+| CFabric, brute force (79 spheres) | 586 ms | 24.4 | 41 |
+| clang `-O2`, BVH | 155 ms | 6.5 | 154 |
+
+CFabric is within **1.26×** of clang on a recursive f64 renderer, and the BVH is
+**3.0×** faster than testing all 79 spheres per ray. The acceleration is
+observation-only: `--brute` and BVH produce bit-identical framebuffers, asserted
+in `tests/test_juggler.py`.
+
+The 1987 comparison is the point of the exercise. The Amiga 1000 ran a 7.14 MHz
+68000; the original 24-frame loop is commonly reported at **45 minutes to an hour
+per frame**, i.e. roughly a day of rendering for one second of animation. The
+same scene, same shading model, now renders in 8 ms.
+
+Full provenance, deviations and the animation design: [`examples/juggler/README.md`](../examples/juggler/README.md).
+
 ---
 
 ## 6. Compile Time & Code Size (CFabric vs TinyCC vs Clang)

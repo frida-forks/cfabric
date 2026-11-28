@@ -104,19 +104,36 @@ static void tigr_draw_image(CGContextRef ctx, CGRect rect, CGImageRef img) {
 @property (strong) NSWindow *win;
 @property (strong) TigrView *view;
 @property (assign) NSUInteger tick;
+@property (assign) NSTimeInterval lastTick;
 @end
 
 @implementation TigrApp
 
 - (void)tick:(NSTimer *)t {
     if (!g_frame) return;
+    NSTimeInterval t0 = [NSDate timeIntervalSinceReferenceDate];
     Tigr *screen = g_frame((unsigned)(self.tick++));
+    NSTimeInterval cost = [NSDate timeIntervalSinceReferenceDate] - t0;
     if (!screen) return;
     [self.view setFramePixels:screen->pix width:screen->w height:screen->h];
+
+    /* Live readout: fps is what the display achieves, "render" is what the
+     * CFabric-compiled cart actually costs per frame. Showing both is how you
+     * can tell a 60 fps budget from a 60 fps ceiling. */
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    NSTimeInterval dt = now - self.lastTick;
+    self.lastTick = now;
+    if (self.tick > 20 && dt > 0.0 && dt < 1.0 && (self.tick & 15) == 0) {
+        [self.win setTitle:[NSString stringWithFormat:@"CFabric x tigr — %.1f fps, %.1f ms render",
+                                                      1.0 / dt, cost * 1000.0]];
+    }
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
-    int W = 320, H = 240, scale = 3;
+    /* Size the window from what the cart actually rendered: the Juggler is
+     * 320x200, Pong is 320x240, and neither should be letterboxed. */
+    Tigr *first = g_frame ? g_frame(0) : NULL;
+    int W = first ? first->w : 320, H = first ? first->h : 240, scale = 3;
     NSRect content = NSMakeRect(0, 0, W * scale, H * scale);
     self.win = [[NSWindow alloc]
         initWithContentRect:content
@@ -132,6 +149,10 @@ static void tigr_draw_image(CGContextRef ctx, CGRect rect, CGImageRef img) {
     [self.win makeKeyAndOrderFront:nil];
     [self.win makeFirstResponder:self.view];
     [NSApp activateIgnoringOtherApps:YES];
+
+    self.tick = 1;                            /* frame 0 is already on screen */
+    self.lastTick = [NSDate timeIntervalSinceReferenceDate];
+    if (first) [self.view setFramePixels:first->pix width:first->w height:first->h];
 
     [NSTimer scheduledTimerWithTimeInterval:1.0 / 60.0
                                      target:self
@@ -207,10 +228,24 @@ int main(int argc, char **argv) {
     int do_orient  = (argc > 1) && strcmp(argv[1], "--orient") == 0;
     int do_color   = (argc > 2) && strcmp(argv[1], "--dumpcolor") == 0;
     const char *cart = NULL;
-    for (int i = 1; i + 1 < argc; i++)
-        if (strcmp(argv[i], "--cart") == 0) cart = argv[i + 1];
+    const char *extra[TIGR_MAX_EXTRA];
+    const char *defs[TIGR_MAX_DEFINES];
+    int n_extra = 0, n_defs = 0;
+    struct tigr_build_opts opts;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--cart") == 0 && i + 1 < argc) {
+            cart = argv[++i];
+        } else if (strcmp(argv[i], "--include") == 0 && i + 1 < argc) {
+            if (n_extra < TIGR_MAX_EXTRA) extra[n_extra++] = argv[++i];
+        } else if (strcmp(argv[i], "--define") == 0 && i + 1 < argc) {
+            if (n_defs < TIGR_MAX_DEFINES) defs[n_defs++] = argv[++i];
+        }
+    }
+    opts.dir = TIGR_DIR; opts.cart = cart;
+    opts.extra = extra; opts.n_extra = n_extra;
+    opts.defines = defs; opts.n_defines = n_defs;
 
-    g_frame = (frame_fn)tigr_build_cart(TIGR_DIR, cart);
+    g_frame = (frame_fn)tigr_build_cart_opts(&opts);
     if (!g_frame) return 1;
 
     if (do_orient) return orientation_selftest();
