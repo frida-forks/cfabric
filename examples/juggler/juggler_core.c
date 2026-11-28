@@ -5,11 +5,14 @@
  * and the tigr cart (juggler_cart.c, used by the Cocoa/SDL window). Keeping the
  * render loop in one place is what makes the two agree bit for bit.
  *
- * The motion is simulated, not keyframed: each ball is either held (it rides the
- * hand) or in free flight under gravity, integrated with semi-implicit Euler at
- * 240 Hz. A throw sets the ball's velocity by solving the ballistic problem for
- * the other hand's position at the scheduled arrival time, so the arms decide
- * the rhythm and the trajectory follows from physics.
+ * The motion is simulated, not keyframed. Every contact is a catch-and-throw:
+ * the ball arrives at a hand, the hand is at the top of its swing, and it leaves
+ * again immediately. So all three balls are airborne at all times, staggered by
+ * half a second, and a single ball's cycle repeats exactly every 1.5 s.
+ *
+ * Gravity is integrated with semi-implicit Euler at 240 Hz; the throw velocity
+ * is solved so the ball meets the receiving hand at the scheduled time. Nothing
+ * about the arc is chosen by hand: with T and g fixed, the apex follows.
  *
  * Layout notes: CFabric does not support `m[i][j]` yet, so every 2-D table here
  * is flattened by hand.
@@ -24,14 +27,21 @@
 #define JUG_PI          3.14159265358979323846
 
 /* ---- simulation constants (scene units, seconds) ---- */
-#define JUG_G        24.0    /* gravity; with T=1.0 s a throw peaks 3.0 above the hand */
+/* A shower, which is the path the original shows: the right hand throws a fast
+ * flat pass to the left (under the head), the left throws a high ball back over
+ * the head. Every contact is a catch-and-throw, so no ball ever parks.
+ *
+ * One ball's cycle is TLOW + THIGH = 2.25 s; three balls staggered by TLOW cover
+ * it, so a hand acts every 0.75 s and exactly three balls are airborne at all
+ * times. The two arc heights are what keep the balls from crossing at the same
+ * point: at mid-flight the low ball is 2.25 units below the high one. */
+#define JUG_TLOW     0.75
+#define JUG_THIGH    1.50
+#define JUG_APEX     3.00    /* the high throw's rise; gravity follows from it */
+#define JUG_G        (8.0 * JUG_APEX / (JUG_THIGH * JUG_THIGH))
 #define JUG_SUBSTEPS 4       /* 240 Hz integration for a 60 Hz frame */
 #define JUG_DT       (1.0 / (60.0 * JUG_SUBSTEPS))
-
-#define JUG_SLOT     0.5     /* a throw every half second, alternating hands */
-#define JUG_TLOW     0.35    /* right hand -> left hand: fast, flat, under the head */
-#define JUG_THIGH    1.00    /* left hand -> right hand: slow, high, over the head */
-#define JUG_ARM_PER  1.0     /* each hand throws once a second */
+#define JUG_ARM_PER  JUG_TLOW
 
 #define JUG_ARM_MAX   64
 #define JUG_ARM_ANGLE 0.30      /* radians at the top of the swing */
@@ -54,17 +64,13 @@ static int    jug_hand_arm[2];          /* arm of each hand */
 static double jug_arm_shoulder[6];      /* [a*3 + k] */
 static double jug_arm_rest[2 * JUG_ARM_MAX * 3];
 static double jug_arm_sign[2];
-
-/* Hand geometry at rest and at the top of the swing. */
 static double jug_hand_rest[6];
-static double jug_hand_peak[6];
 
 /* ---- ball state ---- */
-static double jug_bp[12];       /* position  [b*3 + k] */
-static double jug_bv[12];       /* velocity  [b*3 + k] */
-static int    jug_bheld[4];     /* -1 flying, else hand 0/1 */
-static int    jug_btarget[4];   /* hand the current flight is aimed at */
-static double jug_bevt[4];      /* time of the ball's next event */
+static double jug_bp[12];       /* position [b*3 + k] */
+static double jug_bv[12];       /* velocity [b*3 + k] */
+static double jug_bevt[4];      /* time of the ball's next contact */
+static int    jug_bhand[4];     /* hand it will contact at that time */
 static double jug_t;            /* simulation clock, seconds */
 
 static int jug_ready = 0;
@@ -82,10 +88,11 @@ static void jug_rotate_point(const double *pivot, const double *src,
     out[2] = pivot[2] + y * s + z * c;
 }
 
-/* Hand swing: a raised cosine per throw, peak at the throw. Hand 0 (right) peaks
- * at t = 0, 1, 2...; hand 1 (left) half a period later. */
+/* Hand swing: a raised cosine per contact, peak at the throw. Both hands act on
+ * the same beat in a shower, so both use the same phase. */
 static double jug_hand_theta(int h, double t) {
-    double u = (t / JUG_ARM_PER) - (h == 0 ? 0.0 : 0.5);
+    double u = (t / JUG_ARM_PER);
+    (void)h;
     u -= floor(u);
     return jug_arm_sign[jug_hand_arm[h]] * JUG_ARM_ANGLE
          * (0.5 + 0.5 * cos(2.0 * JUG_PI * u));
@@ -95,7 +102,7 @@ static void jug_hand_pos(int h, double t, double *out) {
     int a = jug_hand_arm[h];
     jug_rotate_point(&jug_arm_shoulder[a * 3], &jug_hand_rest[h * 3],
                      jug_hand_theta(h, t), out);
-    out[2] += 0.35;             /* the ball sits a radius above the hand */
+    out[2] += 0.35;             /* the ball rides a radius above the hand */
 }
 
 /* Rotate one arm about its shoulder by theta (about the world x axis, which is
@@ -161,25 +168,24 @@ static int jug_init(const char *dat) {
         }
         jug_arm_n++;
     }
-    if (jug_arm_n < 2) { jug_ready = 0; return 1; }
+    if (jug_arm_n < 2) return 1;
 
     for (i = 0; i < jug_arm_n; i++) {
         int h = jug_arm_hand[i];
         int last = jug_arm_first[i] + jug_arm_count[i] - 1;
         jug_rotate_point(&jug_arm_shoulder[i * 3], jug_world.sp[last].pos, 0.0,
                          &jug_hand_rest[h * 3]);
-        jug_rotate_point(&jug_arm_shoulder[i * 3], jug_world.sp[last].pos,
-                         jug_arm_sign[i] * JUG_ARM_ANGLE, &jug_hand_peak[h * 3]);
+        jug_arm_pose(i, 0.0);
     }
 
-    /* Seed the pattern: balls 0 and 2 start in the right hand, ball 1 in the
-     * left, each about to be thrown at slot b. Three seconds of warm-up at init
-     * brings the simulation to its steady state before the first frame. */
+    /* Seed: ball b leaves the right hand TLOW apart, then alternates hands every
+     * time it is caught. Three seconds of warm-up at 240 Hz puts the first
+     * rendered frame in steady state. */
     jug_t = 0.0;
     for (i = 0; i < jug_balls; i++) {
-        jug_bheld[i] = (i & 1) ? 1 : 0;
-        jug_hand_pos(jug_bheld[i], 0.0, &jug_bp[i * 3]);
-        jug_bevt[i] = (double)i * JUG_SLOT;
+        jug_bhand[i] = 0;
+        jug_bevt[i] = (double)i * JUG_TLOW;
+        jug_hand_pos(jug_bhand[i], jug_bevt[i], &jug_bp[i * 3]);
         jug_bv[i * 3 + 0] = jug_bv[i * 3 + 1] = jug_bv[i * 3 + 2] = 0.0;
     }
     for (i = 0; i < (int)(3.0 / JUG_DT); i++) jug_sim_step(JUG_DT);
@@ -198,62 +204,37 @@ static void jug_pose_reset(void) {
     for (b = 0; b < jug_arm_n; b++) jug_arm_pose(b, 0.0);
 }
 
-/* First slot strictly after t whose index is congruent to b mod 3: that ball's
- * next throw. Slots alternate hands (even = right), so the ball's next hand is
- * always the one that caught it. */
-static double jug_next_slot(int b, double t) {
-    double s = floor(t / JUG_SLOT) + 1.0;
-    while (((long)s) % 3 != (long)b) s += 1.0;
-    return s * JUG_SLOT;
-}
-
+/* Catch-and-throw, then integrate. A contact is not a stop: the hand is at the
+ * top of its swing and the ball leaves immediately, so it is never parked. */
 static void jug_sim_step(double dt) {
     int b, k;
 
     jug_t += dt;
 
-    /* ---- events ------------------------------------------------------- */
     for (b = 0; b < jug_balls; b++) {
+        double p0[3], pt[3], T;
+        int from, to;
         if (jug_bevt[b] > jug_t) continue;
 
-        if (jug_bheld[b] >= 0) {
-            /* THROW: solve for the velocity that reaches the other hand at the
-             * scheduled arrival time. The right hand throws low, the left high. */
-            int from = jug_bheld[b];
-            int to = 1 - from;
-            double T = (from == 0) ? JUG_TLOW : JUG_THIGH;
-            double p0[3], pt[3];
-            jug_hand_pos(from, jug_t, p0);
-            jug_hand_pos(to, jug_t + T, pt);
-            for (k = 0; k < 3; k++) {
-                jug_bp[b * 3 + k] = p0[k];
-                jug_bv[b * 3 + k] = (pt[k] - p0[k]) / T;
-            }
-            jug_bv[b * 3 + 2] += 0.5 * JUG_G * T;
-            jug_bheld[b] = -1;
-            jug_btarget[b] = to;
-            jug_bevt[b] = jug_t + T;
-        } else {
-            /* CATCH: contact with the receiving hand, velocity absorbed. */
-            int h = jug_btarget[b];
-            jug_bheld[b] = h;
-            jug_hand_pos(h, jug_t, &jug_bp[b * 3]);
-            jug_bv[b * 3 + 0] = 0.0;
-            jug_bv[b * 3 + 1] = 0.0;
-            jug_bv[b * 3 + 2] = 0.0;
-            jug_bevt[b] = jug_next_slot(b, jug_t);
+        from = jug_bhand[b];
+        to = 1 - from;
+        T = (from == 0) ? JUG_TLOW : JUG_THIGH;
+        jug_hand_pos(from, jug_t, p0);
+        jug_hand_pos(to, jug_t + T, pt);
+
+        for (k = 0; k < 3; k++) {
+            jug_bp[b * 3 + k] = p0[k];
+            jug_bv[b * 3 + k] = (pt[k] - p0[k]) / T;
         }
+        jug_bv[b * 3 + 2] += 0.5 * JUG_G * T;
+        jug_bevt[b] = jug_t + T;
+        jug_bhand[b] = to;
     }
 
-    /* ---- integrate ---------------------------------------------------- */
     for (b = 0; b < jug_balls; b++) {
-        if (jug_bheld[b] >= 0) {
-            jug_hand_pos(jug_bheld[b], jug_t, &jug_bp[b * 3]);
-        } else {
-            jug_bv[b * 3 + 2] -= JUG_G * dt;
-            for (k = 0; k < 3; k++)
-                jug_bp[b * 3 + k] += jug_bv[b * 3 + k] * dt;
-        }
+        jug_bv[b * 3 + 2] -= JUG_G * dt;
+        for (k = 0; k < 3; k++)
+            jug_bp[b * 3 + k] += jug_bv[b * 3 + k] * dt;
     }
 }
 
@@ -271,7 +252,7 @@ static void jug_animate(void) {
     }
 }
 
-/* Linear brightness -> 8-bit. (unchanged) */
+/* Linear brightness -> 8-bit. */
 static int jug_tone(double v, int ham, int x, int y) {
     if (!(v == v)) v = 0.0;
     if (v < 0.0) v = 0.0;

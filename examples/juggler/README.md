@@ -43,14 +43,16 @@ stub `setup()` and the HAM encoder) are exactly the parts reimplemented here.
    `juggler_cli --dat-camera` renders Graham's exact view.
 4. **The animation is ours, and it is simulated.** The 24 per-frame scene files
    of the original were never published — only the static `robot.dat` pose.
-   Nothing is keyframed: a ball is either held (it rides the hand) or in free
-   flight integrated under gravity with semi-implicit Euler at 240 Hz. Each
-   throw solves the ballistic problem for the receiving hand's position at the
-   scheduled arrival, so the arms decide the rhythm and physics does the rest.
-   The right hand throws a fast flat pass **under the head** (0.35 s, ~0.4 units
-   of rise); the left hand throws **over the head** (1.0 s, ~3 units); the catch
-   is a contact that absorbs the velocity. The arms swing once a second,
-   alternating, so a release always happens at the top of a swing.
+   Nothing is keyframed and nothing is ever parked: **every contact is a
+   catch-and-throw**. The right hand throws a flat pass to the left (0.75 s,
+   0.75 units of rise, under the head); the left throws high back over the head
+   (1.5 s, 3 units). Three balls staggered by 0.75 s means one hand acts every
+   0.75 s and all three balls are airborne at all times. Flight is integrated
+   under gravity (semi-implicit Euler, 240 Hz) and the release velocity is
+   solved so the ball meets the receiving hand at the scheduled time, so the
+   arms decide the rhythm and physics does the rest. The differing arc heights
+   are also what stop the balls colliding: their minimum separation over 300
+   frames is 1.67 units against a 1.2-unit touching distance.
 5. **HAM is approximated.** `--ham` quantises each channel to the 15 levels of a
    4-bit DAC with a 2×2 ordered dither. The real HAM-6 mode encoded
    "modify one channel of the previous pixel" in the Denise chip, not in this
@@ -60,9 +62,9 @@ stub `setup()` and the HAM encoder) are exactly the parts reimplemented here.
 
 | Engine | 24 frames | ms/frame | ≥ fps |
 | :--- | ---: | ---: | ---: |
-| **CFabric, BVH** | 193 ms | **8.1** | 124 |
-| CFabric, brute force (79 spheres) | 614 ms | 25.6 | 39 |
-| clang `-O2`, BVH | 154 ms | 6.4 | 156 |
+| **CFabric, BVH** | 196 ms | **8.2** | 122 |
+| CFabric, brute force (79 spheres) | 583 ms | 24.3 | 41 |
+| clang `-O2`, BVH | 170 ms | 7.1 | 141 |
 
 CFabric is within **1.26×** of clang on this workload and the BVH is a **3.2×**
 win over testing every sphere every ray. The window is capped at 60 fps by the

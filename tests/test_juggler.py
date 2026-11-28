@@ -15,6 +15,7 @@ The invariants:
   4. HAM mode quantises to 15 levels per channel (multiples of 17).
   5. The tigr host's framebuffer matches a clang build of the same cart.
 """
+import math
 import os
 import re
 import shutil
@@ -200,6 +201,53 @@ def test_host_matches_clang():
         print("  [PASS] host framebuffer == clang cart framebuffer")
 
 
+def test_motion_is_continuous():
+    """No ball may park in a hand, and no two may occupy the same point."""
+    print("\n=== Juggler: continuous motion, no collisions ===")
+    assert CC, "no host C compiler"
+    with tempfile.TemporaryDirectory() as td:
+        binp = os.path.join(td, "juggler_cli")
+        r = run([CC, "-O2", "-I", JDIR, "-o", binp, CLI, "-lm"])
+        assert r.returncode == 0, r.stderr[:400]
+        r = run([binp, "--dat", DAT, "--frames", "240", "--trace"], cwd=ROOT)
+        assert r.returncode == 0, r.stderr[:400]
+
+        pos = {}
+        for line in r.stdout.splitlines():
+            p = line.split()
+            if len(p) == 6 and p[0] == "ball":
+                pos.setdefault(int(p[2]), {})[int(p[1])] = tuple(float(v) for v in p[3:6])
+        assert len(pos) == 3, f"expected 3 balls, got {len(pos)}"
+
+        min_step, max_step = 1e9, 0.0
+        for b, frames in pos.items():
+            fs = sorted(frames)
+            assert fs == list(range(240)), f"ball {b} missing frames"
+            for a, c in zip(fs, fs[1:]):
+                d = math.dist(frames[a], frames[c])
+                min_step = min(min_step, d)
+                max_step = max(max_step, d)
+        print(f"  per-frame travel: min {min_step:.3f}, max {max_step:.3f} units")
+
+        # A parked ball would show a run of near-zero steps; a teleport would
+        # show a spike. The shower keeps every ball moving every frame.
+        assert min_step > 0.005, f"ball froze for a frame (step {min_step:.4f})"
+        assert max_step < 0.40, f"ball teleported (step {max_step:.3f})"
+
+        min_sep, where = 1e9, None
+        for f in range(240):
+            for a in range(3):
+                for b in range(a + 1, 3):
+                    d = math.dist(pos[a][f], pos[b][f])
+                    if d < min_sep:
+                        min_sep, where = d, (f, a, b)
+        # Two mirror balls touch at 1.2 (radius 0.6 each).
+        print(f"  closest approach: {min_sep:.2f} units at frame {where[0]} "
+              f"(balls {where[1]}/{where[2]})")
+        assert min_sep > 1.2, f"balls interpenetrate: {min_sep:.2f} units"
+        print("  [PASS] every ball moves every frame, and they never touch")
+
+
 def test_realtime_cost():
     print("\n=== Juggler: realtime cost (24 frames) ===")
     best = None
@@ -220,6 +268,7 @@ def test_realtime_cost():
 def main():
     test_render_parity()
     test_ham_quantisation()
+    test_motion_is_continuous()
     test_host_matches_clang()
     test_realtime_cost()
     print("\nAll Juggler tests passed!")
