@@ -52,7 +52,12 @@ stub `setup()` and the HAM encoder) are exactly the parts reimplemented here.
    solved so the ball meets the receiving hand at the scheduled time, so the
    arms decide the rhythm and physics does the rest. The differing arc heights
    are also what stop the balls colliding: their minimum separation over 300
-   frames is 1.67 units against a 1.2-unit touching distance.
+   frames is 1.36 units against a 1.2-unit touching distance.
+   The figure itself bobs: the torso, head and arms ride 0.18 units up on every
+   second beat while the legs stay planted (the torso's bottom sphere still
+   overlaps the leg tops, so the waist never opens), and the arms swing about
+   their shoulders by 0.22 rad on every beat. The hands therefore move both with
+   the body and with their own swing, which is what the throws are aimed from.
 5. **HAM is approximated.** `--ham` quantises each channel to the 15 levels of a
    4-bit DAC with a 2×2 ordered dither. The real HAM-6 mode encoded
    "modify one channel of the previous pixel" in the Denise chip, not in this

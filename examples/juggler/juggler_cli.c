@@ -59,6 +59,7 @@ int main(int argc, char **argv) {
         int b;
         jug_frame((unsigned)i, animate, ham, g_img);
         if (trace) {
+            printf("body %d %.4f\n", i, jug_body_z(jug_t));
             for (b = 0; b < jug_balls; b++) {
                 struct rt_sphere *s = &jug_world.sp[jug_ball_index[b]];
                 printf("ball %d %d %.4f %.4f %.4f\n", i, b, s->pos[0], s->pos[1], s->pos[2]);
