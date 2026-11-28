@@ -205,6 +205,23 @@ static void inject_virtual_header(const char *hdr) {
                 "extern char *strncpy(char *, const char *, size_t);\n"
             );
         }
+    } else if (strcmp(hdr, "time.h") == 0) {
+        if (!s_vhdr_seen[5]) {
+            s_vhdr_seen[5] = 1;
+#ifdef __APPLE__
+            define_macro("CLOCK_REALTIME",  "0");
+            define_macro("CLOCK_MONOTONIC", "6");
+#else
+            define_macro("CLOCK_REALTIME",  "0");
+            define_macro("CLOCK_MONOTONIC", "1");
+#endif
+            pp_emit_str(
+                "typedef long time_t;\n"
+                "struct timespec { long tv_sec; long tv_nsec; };\n"
+                "extern int clock_gettime(int, struct timespec *);\n"
+                "extern time_t time(time_t *);\n"
+            );
+        }
     } else if (strcmp(hdr, "cfabric/mmio.h") == 0 || strcmp(hdr, "mmio.h") == 0) {
         /* Intrinsics recognized natively by c_synth.c */
     }

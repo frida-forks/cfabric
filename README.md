@@ -1,6 +1,6 @@
 # CFabric
 
-**A ~200 KB (stripped), dual-ISA (ARM64 & x86-64), zero-dependency FPGA-HLS C99 compiler, embeddable micro-JIT, Verilog-2001 RTL emitter, and bare-metal kernel compiler.**
+**A ~260 KB (stripped `-Os`), dual-ISA (ARM64 & x86-64), zero-dependency FPGA-HLS C99 compiler, embeddable micro-JIT, Verilog-2001 RTL emitter, and bare-metal kernel compiler.**
 
 Built as a sibling project to [PyFabric](../python), CFabric applies the exact same **zero-`malloc` flat 16-byte FPGA circuit netlist** architecture to **Synthesizable C99 + `libc` FFI** across **both ARM64 (AArch64) and x86-64 (SysV AMD64)** from a single zero-dependency C99 codebase.
 
@@ -8,45 +8,47 @@ Built as a sibling project to [PyFabric](../python), CFabric applies the exact s
 
 ## Performance: CFabric vs. TinyCC (`tcc`) vs. Clang
 
-Measured via [`bench/benchmark_vs_clang.py`](bench/benchmark_vs_clang.py) (2 warmup + 7 measured runs, median pure in-process execution time, fair in-memory `tcc -run` compile time, verified identical checksums across all engines; see [`docs/performance.md`](docs/performance.md) for full breakdown):
+Measured via [`bench/benchmark_vs_clang.py`](bench/benchmark_vs_clang.py) using **100% identical C99 source** and in-process `clock_gettime(CLOCK_MONOTONIC)` across all 4 engines: each process runs an in-process warmup (~25–50 ms for hot P-core promotion) followed by a ~130–200 ms timed batch (median of 5 batched runs, `volatile` anti-hoisting guards, verified identical checksums, separate compile-latency timing; see [`docs/performance.md`](docs/performance.md) for full breakdown):
 
 ### ARM64 Native (Apple Silicon)
 
 | Benchmark | **CFabric Compile** | **CFabric Run** | **TCC Compile** | **TCC Run** | **Clang `-O0` Compile** | **Clang `-O0` Run** | **Clang `-O3` Compile** | **Clang `-O3` Run** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Mandelbrot 240×160** | **0.22 ms** | **1.17 ms** | 8.8 ms | 1.65 ms | ~60 ms | 2.77 ms | 72.7 ms | 1.93 ms |
-| **Collatz 1..100k** *(MUX)* | **0.14 ms** | **10.78 ms** | 9.1 ms | 23.16 ms | ~60 ms | 23.55 ms | 67.0 ms | 10.90 ms |
-| **Prime Sieve N=1M** *(SIMD)* | **0.24 ms** | **1.15 ms** | 8.8 ms | 5.26 ms | ~60 ms | 7.21 ms | 73.7 ms | 1.30 ms |
-| **`fib(35)`** *(TRE loop)* | **0.13 ms** | 32.81 ms | 9.2 ms | 44.70 ms | ~60 ms | 49.38 ms | 61.1 ms | **27.49 ms** |
-| **Raytracer 320×200 (`f64`)** | **0.71 ms** | **2.32 ms** | 9.3 ms | 7.21 ms | ~65 ms | 7.50 ms | 75.2 ms | 3.46 ms |
-| **Sudoku MRV (3 hard)** | **1.02 ms** | **2.11 ms** | 9.1 ms | 5.75 ms | ~75 ms | 6.05 ms | 97.4 ms | 3.65 ms |
-| **Sudoku DLX+FC (4 hard)** | **1.73 ms** | 5.50 ms | 11.0 ms | 15.76 ms | ~90 ms | 11.52 ms | 238.9 ms | **4.50 ms** |
-| **Merge Sort N=100k** *(SIMD)* | **0.31 ms** | **4.68 ms** | 9.1 ms | 11.67 ms | ~65 ms | 11.02 ms | 78.5 ms | 4.78 ms |
-| **Quick Sort N=100k** | **0.31 ms** | **5.08 ms** | 9.1 ms | 9.10 ms | ~65 ms | 8.81 ms | 70.8 ms | 5.91 ms |
+| **Mandelbrot 240×160** | **0.25 ms** | **1.16 ms** | 10.6 ms | 1.68 ms | 93.5 ms | 1.69 ms | 101.9 ms | 1.16 ms |
+| **Collatz 1..100k** *(MUX)* | **0.21 ms** | 10.86 ms | 9.8 ms | 23.22 ms | 96.2 ms | 24.25 ms | 96.7 ms | **10.82 ms** |
+| **Prime Sieve N=1M** *(SIMD)* | **0.29 ms** | 1.05 ms | 9.9 ms | 5.25 ms | 92.2 ms | 6.72 ms | 105.2 ms | **1.00 ms** |
+| **`fib(35)`** *(TRE loop)* | **0.21 ms** | 32.73 ms | 9.9 ms | 44.98 ms | 95.0 ms | 49.90 ms | 96.0 ms | **27.13 ms** |
+| **Raytracer 320×200 (`f64`)** | **0.76 ms** | **2.25 ms** | 9.9 ms | 7.21 ms | 98.9 ms | 7.17 ms | 109.6 ms | 2.56 ms |
+| **Sudoku MRV (3 hard)** | **1.11 ms** | **2.06 ms** | 10.0 ms | 5.82 ms | 93.3 ms | 5.06 ms | 138.1 ms | 2.47 ms |
+| **Sudoku DLX+FC (4 hard)** | **1.82 ms** | 5.43 ms | 10.0 ms | 15.14 ms | 99.1 ms | 10.95 ms | 266.8 ms | **3.60 ms** |
+| **Merge Sort N=100k** *(SIMD)* | **0.39 ms** | 4.46 ms | 14.8 ms | 11.72 ms | 93.6 ms | 10.95 ms | 111.6 ms | **3.84 ms** |
+| **Quick Sort N=100k** | **0.37 ms** | **4.92 ms** | 10.0 ms | 9.17 ms | 94.8 ms | 8.40 ms | 108.1 ms | 5.03 ms |
+| **Geometric Mean** | **0.46 ms** | **2.40× vs TCC · 95.0% of `-O3`** | 10.5 ms | — | 95.2 ms | — | 119.3 ms | — |
 
 ### x86-64 (SysV AMD64 via Rosetta 2)
 
 | Benchmark | **CFabric Compile** | **CFabric Run** | **TCC Compile** | **TCC Run** | **Clang `-O0` Compile** | **Clang `-O0` Run** | **Clang `-O3` Compile** | **Clang `-O3` Run** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Mandelbrot 240×160** | **2.08 ms** | 1.29 ms | 19.9 ms | 1.50 ms | ~55 ms | 1.59 ms | 60.9 ms | **1.18 ms** |
-| **Collatz 1..100k** *(MUX)* | **1.54 ms** | **15.64 ms** | 21.1 ms | 18.15 ms | ~55 ms | 17.52 ms | 60.2 ms | 16.11 ms |
-| **Prime Sieve N=1M** *(SIMD)* | **1.70 ms** | 1.33 ms | 19.8 ms | 4.34 ms | ~55 ms | 3.52 ms | 63.0 ms | **1.25 ms** |
-| **`fib(35)`** *(TRE loop)* | **1.89 ms** | 33.16 ms | 20.0 ms | 71.65 ms | ~55 ms | 60.45 ms | 65.6 ms | **30.44 ms** |
-| **Raytracer 320×200 (`f64`)** | **3.22 ms** | 5.15 ms | 20.4 ms | 8.50 ms | ~60 ms | 8.16 ms | 71.1 ms | **3.24 ms** |
-| **Sudoku MRV (3 hard)** | **3.26 ms** | **2.89 ms** | 20.6 ms | 5.45 ms | ~70 ms | 4.95 ms | 94.3 ms | 2.91 ms |
-| **Sudoku DLX+FC (4 hard)** | **4.50 ms** | 6.54 ms | 21.1 ms | 13.59 ms | ~85 ms | 10.33 ms | 194.0 ms | **4.30 ms** |
-| **Merge Sort N=100k** *(SIMD)* | **3.03 ms** | **5.77 ms** | 20.0 ms | 10.63 ms | ~60 ms | 10.78 ms | 76.2 ms | 6.08 ms |
-| **Quick Sort N=100k** | **2.45 ms** | **5.30 ms** | 19.9 ms | 8.47 ms | ~60 ms | 8.57 ms | 69.5 ms | 5.35 ms |
+| **Mandelbrot 240×160** | **2.59 ms** | 1.21 ms | 23.0 ms | 1.50 ms | 87.0 ms | 1.62 ms | 98.0 ms | **1.13 ms** |
+| **Collatz 1..100k** *(MUX)* | **1.91 ms** | 14.50 ms | 22.8 ms | 18.15 ms | 89.6 ms | 17.54 ms | 94.0 ms | **13.99 ms** |
+| **Prime Sieve N=1M** *(SIMD)* | **2.11 ms** | **1.07 ms** | 22.8 ms | 4.22 ms | 86.6 ms | 3.36 ms | 101.2 ms | 1.13 ms |
+| **`fib(35)`** *(TRE loop)* | **2.39 ms** | 33.65 ms | 22.7 ms | 69.34 ms | 86.4 ms | 60.76 ms | 90.9 ms | **30.78 ms** |
+| **Raytracer 320×200 (`f64`)** | **3.77 ms** | 4.78 ms | 22.9 ms | 8.43 ms | 89.7 ms | 8.21 ms | 102.5 ms | **2.52 ms** |
+| **Sudoku MRV (3 hard)** | **3.64 ms** | **2.45 ms** | 22.5 ms | 5.38 ms | 90.1 ms | 4.96 ms | 121.0 ms | 2.76 ms |
+| **Sudoku DLX+FC (4 hard)** | **4.76 ms** | 5.39 ms | 23.3 ms | 13.64 ms | 91.6 ms | 10.36 ms | 215.9 ms | **4.11 ms** |
+| **Merge Sort N=100k** *(SIMD)* | **3.38 ms** | **5.53 ms** | 22.8 ms | 10.46 ms | 88.6 ms | 10.70 ms | 108.8 ms | 6.16 ms |
+| **Quick Sort N=100k** | **2.86 ms** | **5.07 ms** | 22.0 ms | 8.45 ms | 92.4 ms | 8.62 ms | 111.1 ms | 5.25 ms |
+| **Geometric Mean** | **2.94 ms** | **1.94× vs TCC · 91.7% of `-O3`** | 22.8 ms | — | 89.1 ms | — | 112.1 ms | — |
 
 ### Compiler Overview
 
 | Dimension | **CFabric** | **TinyCC (`mob`)** | **Clang 21 (`-O3`)** |
 | :--- | :--- | :--- | :--- |
-| **Stripped Binary Size** | **~200 KB (`-Os`) / 256–262 KB (`-O2`)** *(all targets in 1 bin)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
+| **Stripped Binary Size** | **261 KB (`-Os`) / 342 KB (`-O2`)** *(all 5 targets in 1 bin)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
 | **C Standard Coverage** | Synthesizable C99 + virtual headers + `dlsym` `libc` | Full C99 / partial C11 + real SDK headers | Full C89/C99/C11/C17/C23 |
-| **Optimization Passes** | Const fold, magic-div `SMULH` SR, Load-CSE, DSP FMA/LEA fusion, branchless MUX & netlist if-conversion, direct `&&`/`\|\|` short-circuit, small-leaf inlining, counted-loop unrolling, 32B word-fill & SWAR sum, global-addr hoisting, cold-exit outlining, DCE, Exact-CFG Interval-Coloring PnR | Single-pass naive register/stack codegen | Full LLVM SSA, LICM, inlining, auto-vectorization |
+| **Optimization Passes** | Const fold, magic-div `SMULH` SR, LVN & dominating Load-CSE + Store-to-Load Forwarding, LICM, DSP FMA/LEA fusion, hardware `fmin`/`fmax`/`popcnt`/`ctz` & FP literal pools, branchless MUX & netlist if-conversion, direct `&&`/`\|\|` short-circuit, selective loop-aware inlining, associative TRE accumulator loopify, counted-loop unrolling, 128-bit NEON/SSE SIMD auto-vectorizer, global-addr hoisting, cold-exit outlining, DCE, Exact-CFG Interval-Coloring PnR | Single-pass naive register/stack codegen | Full LLVM SSA, LICM, inlining, auto-vectorization |
 | **Targets in Single Binary** | ARM64 + x86-64 + Verilog-2001 + Bare-Metal (ARM64 EL1 & x86-64) | Single configured CPU | Multi-ISA (with external linker) |
-| **Embeddable In-Process JIT** | `libcfabric` (**~200 KB `-Os` / 253–267 KB `-O2`**) | `libtcc` | LLVM OrcJIT (~tens of MB) |
+| **Embeddable In-Process JIT** | `libcfabric` (**~260 KB `-Os` / ~340 KB `-O2`**) | `libtcc` | LLVM OrcJIT (~tens of MB) |
 
 ---
 
@@ -103,7 +105,7 @@ qemu-system-x86_64 -nographic -no-reboot -kernel examples/cos_x64.elf
 
 - **Types**: `void`, `bool`/`_Bool`, `char`, `short`, `int`, `long`, `long long`, `int8/16/32/64_t`, `uint8/16/32/64_t`, `size_t`, `float`, `double`, pointers (`T*`, `void*`, multi-level), fixed arrays (`T a[N]`, 2D arrays), `struct` & `union` (natural alignment, nesting, by-value assignment), designated initializers (`.field = v`, `[i] = v`), `enum`, `typedef`, function pointers (`int (*fp)(int, int)`, typedefs, tables, indirect calls & `libc` `qsort()` callbacks), `static` function-local variables, `goto` & labeled statements, `const`/`static`/`extern`/`inline`/`restrict`/`volatile`.
 - **Automatic `addr_taken` Escape Analysis**: Scalar locals never having `&x` taken live purely in pinned Flip-Flop registers (`x19`–`x28` / `d8`–`d15` on ARM64; `rbx`/`r12`–`r15` / `r8`–`r10` / leaf `xmm4`–`xmm11` on x86-64); `&local`, local arrays, and structs/unions live in aligned stack-frame memory.
-- **Preprocessor & Virtual Std Headers**: Object-like & function-like `#define F(a, b)` macros (with `#` stringification and `##` token pasting), `#undef`, `#ifdef`/`#ifndef`/`#if` (full constant integer expressions & `defined(...)`)/`#elif`/`#else`/`#endif`, `#include "local.h"`, and instant virtualized `<stdint.h>`, `<stdbool.h>`, `<stddef.h>`, `<limits.h>`, `<inttypes.h>`, `<math.h>`, `<stdio.h>`, `<stdlib.h>` (incl. `qsort`), `<string.h>`, `<cfabric/mmio.h>` backed by `dlsym` host `libc` FFI (supporting both Darwin ARM64 stack-varargs and SysV AMD64 `al = #xmm` varargs for `printf`/`snprintf`).
+- **Preprocessor & Virtual Std Headers**: Object-like & function-like `#define F(a, b)` macros (with `#` stringification and `##` token pasting), `#undef`, `#ifdef`/`#ifndef`/`#if` (full constant integer expressions & `defined(...)`)/`#elif`/`#else`/`#endif`, `#include "local.h"`, and instant virtualized `<stdint.h>`, `<stdbool.h>`, `<stddef.h>`, `<limits.h>`, `<inttypes.h>`, `<math.h>`, `<stdio.h>`, `<stdlib.h>` (incl. `qsort`), `<string.h>`, `<time.h>`, `<cfabric/mmio.h>` backed by `dlsym` host `libc` FFI (supporting both Darwin ARM64 stack-varargs and SysV AMD64 `al = #xmm` varargs for `printf`/`snprintf`).
 - **Out of Scope (v1)**: Host `/usr/include` header parsing, variadic `#define` (`__VA_ARGS__`), bitfields, VLAs, compound literals, passing/returning `struct` by value across calls, `setjmp`/`longjmp`, and inline `asm`.
 
 ---

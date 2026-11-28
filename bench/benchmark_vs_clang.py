@@ -1,8 +1,18 @@
 #!/usr/bin/env python3
-"""Reproducible Dual-ISA Benchmarks: CFabric vs TinyCC (tcc) vs Clang (-O0, -O2, -O3).
-Measures pure in-process execution time (via CLOCK_MONOTONIC / mach_absolute_time inside C,
-or CFabric's built-in nanosecond timer) AND compile latency on both ARM64 and x86-64.
+"""Reproducible Dual-ISA Benchmarks: CFabric vs TinyCC (tcc) vs Clang (-O0, -O3).
+
+Methodology (eliminating Apple Silicon E-core / cold-start & process-spawn bias):
+  - Identical C99 source across ALL engines (CFabric, TinyCC, Clang -O0, Clang -O3).
+  - Every engine uses the exact same in-process clock_gettime(CLOCK_MONOTONIC) timer.
+  - Each process runs an in-process warmup loop (~25-50 ms) to promote the thread onto
+    a full-clock Performance Core (P-core) and warm caches/branch predictors, followed by
+    a multi-iteration timed batch (~130-200 ms) reporting ms/iter (batch_ms / TIMED_ITERS).
+  - A `volatile int _bench_zero = 0` parameter and `volatile uint64_t _bench_sink` guard
+    prevent Clang -O3 from hoisting, memoizing, or dead-code-eliminating iterations.
+  - Checksums are verified bit-for-bit identical across all engines on every benchmark.
+  - Compile latencies are measured cleanly and separately for every engine.
 """
+import math
 import os
 import platform
 import re
@@ -16,34 +26,48 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CF_ARM = os.path.join(ROOT, "cfabric")
 CF_X64 = os.path.join(ROOT, "cfabric-x64")
 
-# Self-timed C benchmarks (report pure compute ms via clock_gettime inside main,
-# so clang/tcc/CFabric execution times are 100% free of process-spawn noise!)
-TIMER_PRELUDE = """
+BENCH_PRELUDE = """
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <math.h>
-#ifdef __CFABRIC__
-static void bench_start(void) {}
-static void bench_end(uint64_t chk) { printf("%llu\\n", (unsigned long long)chk); }
-#else
 #include <time.h>
-static double _bench_t0;
+
+static volatile int _bench_zero = 0;
+static volatile uint64_t _bench_sink = 0;
+
 static double _now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
-static void bench_start(void) { _bench_t0 = _now_ms(); }
-static void bench_end(uint64_t chk) {
-    double t1 = _now_ms();
-    printf("%llu %.4f\\n", (unsigned long long)chk, t1 - _bench_t0);
-}
-#endif
 """
 
+BENCH_DRIVER = """
+int main(void) {
+    for (int _w = 0; _w < BENCH_WARMUP; _w++) {
+        _bench_sink = bench_kernel(_bench_zero);
+    }
+    if (BENCH_TIMED <= 0) {
+        printf("0 0.000000\\n");
+        return 0;
+    }
+    double _t0 = _now_ms();
+    uint64_t _chk = 0;
+    for (int _it = 0; _it < BENCH_TIMED; _it++) {
+        _chk = bench_kernel(_bench_zero);
+        _bench_sink = _chk;
+    }
+    double _t1 = _now_ms();
+    printf("%llu %.6f\\n", (unsigned long long)_chk, (_t1 - _t0) / (double)BENCH_TIMED);
+    return 0;
+}
+"""
+
+# Each entry: (warmup_iters, timed_iters, kernel_source)
+# Tuned so warmup is ~25-50 ms and timed batch is ~130-200 ms on Clang -O3.
 BENCHMARKS = {
-    "Mandelbrot 240x160": TIMER_PRELUDE + """
+    "Mandelbrot 240x160": (25, 120, """
 static int mandel_iter(int64_t cx, int64_t cy) {
     int64_t zx = 0, zy = 0;
     for (int i = 0; i < 64; i++) {
@@ -56,25 +80,24 @@ static int mandel_iter(int64_t cx, int64_t cy) {
     }
     return 64;
 }
-int main(void) {
-    bench_start();
+static uint64_t bench_kernel(int z) {
     int64_t total = 0;
-    for (int py = 0; py < 160; py++) {
+    int H = 160 + z;
+    for (int py = 0; py < H; py++) {
         int64_t cy = -1280 + py * 16;
         for (int px = 0; px < 240; px++) {
             int64_t cx = -2304 + px * 14;
             total += mandel_iter(cx, cy);
         }
     }
-    bench_end(total);
-    return 0;
+    return (uint64_t)total;
 }
-""",
-    "Collatz 1..100k": TIMER_PRELUDE + """
-int main(void) {
-    bench_start();
+"""),
+    "Collatz 1..100k": (3, 15, """
+static uint64_t bench_kernel(int z) {
     int64_t total = 0;
-    for (int64_t n = 1; n <= 100000; n++) {
+    int64_t limit = 100000 + (int64_t)z;
+    for (int64_t n = 1; n <= limit; n++) {
         int64_t x = n;
         while (x != 1) {
             if ((x & 1) == 0) x = x >> 1;
@@ -82,14 +105,12 @@ int main(void) {
             total++;
         }
     }
-    bench_end(total);
-    return 0;
+    return (uint64_t)total;
 }
-""",
-    "Prime Sieve N=1M": TIMER_PRELUDE + """
-int main(void) {
-    bench_start();
-    int n = 1000000;
+"""),
+    "Prime Sieve N=1M": (30, 150, """
+static uint64_t bench_kernel(int z) {
+    int n = 1000000 + z;
     uint8_t *p = (uint8_t *)malloc((size_t)n);
     for (int i = 0; i < n; i++) p[i] = 1;
     p[0] = 0; p[1] = 0;
@@ -101,23 +122,19 @@ int main(void) {
     int64_t cnt = 0;
     for (int i = 0; i < n; i++) cnt += p[i];
     free(p);
-    bench_end(cnt);
-    return 0;
+    return (uint64_t)cnt;
 }
-""",
-    "fib(35)": TIMER_PRELUDE + """
-int fib(int n) {
+"""),
+    "fib(35)": (2, 6, """
+static int fib(int n) {
     if (n <= 1) return n;
     return fib(n - 1) + fib(n - 2);
 }
-int main(void) {
-    bench_start();
-    int r = fib(35);
-    bench_end(r);
-    return 0;
+static uint64_t bench_kernel(int z) {
+    return (uint64_t)fib(35 + z);
 }
-""",
-    "Raytracer 320x200 (f64)": TIMER_PRELUDE + """
+"""),
+    "Raytracer 320x200 (f64)": (12, 60, """
 typedef struct { double cx, cy, cz, r, cr, cg, cb, refl; } Sphere;
 static Sphere g_spheres[3];
 static double clamp01(double v) { return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); }
@@ -198,15 +215,14 @@ static void shade(double ox, double oy, double oz,
     }
     *rr = clamp01(lr); *rg = clamp01(lg); *rb = clamp01(lb);
 }
-int main(void) {
-    bench_start();
+static uint64_t bench_kernel(int z) {
     g_spheres[0].cx =  0.0; g_spheres[0].cy =  0.0; g_spheres[0].cz = 4.0; g_spheres[0].r = 1.0;
     g_spheres[0].cr = 0.90; g_spheres[0].cg = 0.22; g_spheres[0].cb = 0.20; g_spheres[0].refl = 0.35;
     g_spheres[1].cx = -1.9; g_spheres[1].cy = -0.2; g_spheres[1].cz = 4.6; g_spheres[1].r = 0.8;
     g_spheres[1].cr = 0.20; g_spheres[1].cg = 0.78; g_spheres[1].cb = 0.35; g_spheres[1].refl = 0.30;
     g_spheres[2].cx =  1.8; g_spheres[2].cy = -0.3; g_spheres[2].cz = 3.5; g_spheres[2].r = 0.7;
     g_spheres[2].cr = 0.25; g_spheres[2].cg = 0.45; g_spheres[2].cb = 0.92; g_spheres[2].refl = 0.45;
-    int W = 320, H = 200;
+    int W = 320, H = 200 + z;
     uint8_t *img = (uint8_t *)malloc((size_t)(W * H * 3));
     uint64_t checksum = 0;
     for (int y = 0; y < H; y++) {
@@ -223,11 +239,10 @@ int main(void) {
         }
     }
     free(img);
-    bench_end(checksum);
-    return 0;
+    return checksum;
 }
-""",
-    "Sudoku MRV (3 hard)": TIMER_PRELUDE + """
+"""),
+    "Sudoku MRV (3 hard)": (12, 60, """
 static int64_t BOARD[81], ROW_MASK[9], COL_MASK[9], BOX_MASK[9], NODES = 0;
 static int64_t popcount9(int64_t m) {
     int64_t c = 0;
@@ -295,11 +310,10 @@ static int64_t verify_solution(void) {
         }
     return 1;
 }
-int main(void) {
-    bench_start();
+static uint64_t bench_kernel(int z) {
     uint64_t chk = 0;
     reset_board();
-    set_row(0, 1530070000LL); set_row(1, 1600195000LL); set_row(2, 1098000060LL);
+    set_row(0, 1530070000LL + (int64_t)z); set_row(1, 1600195000LL); set_row(2, 1098000060LL);
     set_row(3, 1800060003LL); set_row(4, 1400803001LL); set_row(5, 1700020006LL);
     set_row(6, 1060000280LL); set_row(7, 1000419005LL); set_row(8, 1000080079LL);
     chk += (uint64_t)(solve() * verify_solution() * NODES);
@@ -313,11 +327,10 @@ int main(void) {
     set_row(3, 1050007000LL); set_row(4, 1000045700LL); set_row(5, 1000100030LL);
     set_row(6, 1001000068LL); set_row(7, 1008500010LL); set_row(8, 1090000400LL);
     chk += (uint64_t)(solve() * verify_solution() * NODES);
-    bench_end(chk);
-    return 0;
+    return chk;
 }
-""",
-    "Sudoku DLX+FC (4 hard)": TIMER_PRELUDE + """
+"""),
+    "Sudoku DLX+FC (4 hard)": (8, 35, """
 #define MAX_DLX 3400
 static int64_t PUZZLE[81], SOLVED[81];
 static int64_t DLX_L[MAX_DLX], DLX_R[MAX_DLX], DLX_U[MAX_DLX], DLX_D[MAX_DLX];
@@ -568,12 +581,11 @@ static int64_t verify_solution(void) {
     for (int64_t i = 0; i < 81; i++) if (PUZZLE[i] != 0 && SOLVED[i] != PUZZLE[i]) return 0;
     return 1;
 }
-int main(void) {
-    bench_start();
+static uint64_t bench_kernel(int z) {
     init_topology();
     int64_t sum_nodes = 0, sum_fc = 0, ok = 1;
     reset_puzzle();
-    set_row(0, 1800000000LL); set_row(1, 1003600000LL); set_row(2, 1070090200LL);
+    set_row(0, 1800000000LL + (int64_t)z); set_row(1, 1003600000LL); set_row(2, 1070090200LL);
     set_row(3, 1050007000LL); set_row(4, 1000045700LL); set_row(5, 1000100030LL);
     set_row(6, 1001000068LL); set_row(7, 1008500010LL); set_row(8, 1090000400LL);
     ok &= solve_dlx() & verify_solution(); sum_nodes += DLX_NODES; sum_fc += analyze_with_forcing_chains();
@@ -592,11 +604,10 @@ int main(void) {
     set_row(3, 1001800005LL); set_row(4, 1060070800LL); set_row(5, 1000009000LL);
     set_row(6, 1008500000LL); set_row(7, 1900040500LL); set_row(8, 1470006000LL);
     ok &= solve_dlx() & verify_solution(); sum_nodes += DLX_NODES; sum_fc += analyze_with_forcing_chains();
-    bench_end((uint64_t)(ok * (sum_nodes * 1000 + sum_fc)));
-    return 0;
+    return (uint64_t)(ok * (sum_nodes * 1000 + sum_fc));
 }
-""",
-    "Merge Sort N=100k": TIMER_PRELUDE + """
+"""),
+    "Merge Sort N=100k": (8, 35, """
 static void merge_i32(int32_t *a, int32_t *tmp, int lo, int mid, int hi) {
     int i = lo, j = mid, k = lo;
     while (i < mid && j < hi) {
@@ -623,12 +634,11 @@ static void mergesort_i32(int32_t *a, int32_t *tmp, int lo, int hi) {
     if (a[mid - 1] <= a[mid]) return;
     merge_i32(a, tmp, lo, mid, hi);
 }
-int main(void) {
-    bench_start();
+static uint64_t bench_kernel(int z) {
     int n = 100000;
     int32_t *a   = (int32_t *)malloc((size_t)n * sizeof(int32_t));
     int32_t *tmp = (int32_t *)malloc((size_t)n * sizeof(int32_t));
-    uint32_t rng = 0x12345678u;
+    uint32_t rng = 0x12345678u + (uint32_t)z;
     for (int i = 0; i < n; i++) {
         rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
         a[i] = (int32_t)rng;
@@ -641,11 +651,10 @@ int main(void) {
         h = h * 31ULL + (uint64_t)(uint32_t)a[i];
     }
     free(a); free(tmp);
-    bench_end(ok ? h : 0ULL);
-    return 0;
+    return ok ? h : 0ULL;
 }
-""",
-    "Quick Sort N=100k": TIMER_PRELUDE + """
+"""),
+    "Quick Sort N=100k": (6, 30, """
 static int32_t median3(int32_t a, int32_t b, int32_t c) {
     if (a < b) { if (b < c) return b; return (a < c) ? c : a; }
     else       { if (a < c) return a; return (b < c) ? c : b; }
@@ -672,11 +681,10 @@ static void quicksort_i32(int32_t *a, int lo, int hi) {
         a[j + 1] = v;
     }
 }
-int main(void) {
-    bench_start();
+static uint64_t bench_kernel(int z) {
     int n = 100000;
     int32_t *a = (int32_t *)malloc((size_t)n * sizeof(int32_t));
-    uint32_t rng = 0x12345678u;
+    uint32_t rng = 0x12345678u + (uint32_t)z;
     for (int i = 0; i < n; i++) {
         rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
         a[i] = (int32_t)rng;
@@ -689,18 +697,25 @@ int main(void) {
         h = h * 31ULL + (uint64_t)(uint32_t)a[i];
     }
     free(a);
-    bench_end(ok ? h : 0ULL);
-    return 0;
+    return ok ? h : 0ULL;
 }
-""",
+"""),
 }
 
 
-def parse_stats(stderr_txt):
-    m = re.search(r"compile=([0-9.]+) us \| exec=([0-9.]+) ms", stderr_txt)
+def build_source(warmup_iters, timed_iters, kernel_src):
+    defs = (
+        f"#ifndef BENCH_WARMUP\n#define BENCH_WARMUP {warmup_iters}\n#endif\n"
+        f"#ifndef BENCH_TIMED\n#define BENCH_TIMED {timed_iters}\n#endif\n"
+    )
+    return defs + BENCH_PRELUDE + kernel_src + BENCH_DRIVER
+
+
+def parse_cf_compile_us(stderr_txt):
+    m = re.search(r"compile=([0-9.]+) us", stderr_txt)
     if not m:
         raise RuntimeError(f"Failed to parse stats: {stderr_txt}")
-    return float(m.group(1)), float(m.group(2))
+    return float(m.group(1))
 
 
 def find_tcc(is_x64):
@@ -712,88 +727,126 @@ def find_tcc(is_x64):
     return None
 
 
+def geomean(vals):
+    return math.exp(sum(math.log(v) for v in vals) / len(vals))
+
+
 def bench_suite(arch_label, cf_cmd, clang_flags, run_prefix, tcc_path):
     has_tcc = tcc_path is not None
-    print(f"\n=== Pure In-Process Execution & Compile Benchmark [{arch_label}] (median of 7 runs) ===")
+    n_runs = 5
+    print(f"\n=== Hot-P-Core Batched In-Process Benchmark [{arch_label}] "
+          f"(identical C99 + CLOCK_MONOTONIC, median of {n_runs} batched runs) ===")
     if has_tcc:
-        print(f"{'Benchmark':<23} | {'CF Comp':>8} | {'TCC Comp':>8} | {'O3 Comp':>8} || {'CF Exec':>8} | {'TCC Exec':>8} | {'C -O0':>8} | {'C -O3':>8} | {'vs TCC':>7} | {'vs O3':>6}")
-        print("-" * 124)
+        print(f"{'Benchmark':<23} | {'CF Comp':>8} | {'TCC Comp':>8} | {'O0 Comp':>8} | {'O3 Comp':>8} || "
+              f"{'CF Run':>8} | {'TCC Run':>8} | {'C -O0':>8} | {'C -O3':>8} | {'vs TCC':>7} | {'vs O3':>6}")
+        print("-" * 135)
     else:
-        print(f"{'Benchmark':<23} | {'CF Comp':>8} | {'O3 Comp':>8} || {'CF Exec':>8} | {'C -O0':>8} | {'C -O2':>8} | {'C -O3':>8} | {'vs O3':>6}")
-        print("-" * 100)
+        print(f"{'Benchmark':<23} | {'CF Comp':>8} | {'O0 Comp':>8} | {'O3 Comp':>8} || "
+              f"{'CF Run':>8} | {'C -O0':>8} | {'C -O3':>8} | {'vs O3':>6}")
+        print("-" * 102)
+
+    ratios_vs_tcc = []
+    ratios_vs_o3 = []
 
     with tempfile.TemporaryDirectory() as td:
-        for name, code in BENCHMARKS.items():
+        for name, (w_iters, t_iters, kernel_src) in BENCHMARKS.items():
             cfile = os.path.join(td, "b.c")
             with open(cfile, "w") as f:
-                f.write(code)
+                f.write(build_source(w_iters, t_iters, kernel_src))
 
-            # 1. CFabric (2 warmup + 7 measured)
+            # 1. CFabric (identical C99 source, in-process warmup + timed batch, 5 runs)
             cf_comp, cf_exec = [], []
             cf_chk = ""
-            for k in range(9):
+            for _ in range(n_runs):
                 r = subprocess.run(cf_cmd + ["--stats", cfile], capture_output=True, text=True)
-                assert r.returncode == 0, f"{name} failed: {r.stderr}"
-                c_us, e_ms = parse_stats(r.stderr)
-                if k >= 2:
-                    cf_comp.append(c_us)
-                    cf_exec.append(e_ms)
-                cf_chk = r.stdout.strip()
+                assert r.returncode == 0, f"CFabric failed on {name}: {r.stderr}"
+                c_us = parse_cf_compile_us(r.stderr)
+                parts = r.stdout.strip().split()
+                assert len(parts) == 2, f"Unexpected CFabric output on {name}: {r.stdout!r}"
+                cf_chk = parts[0]
+                cf_comp.append(c_us)
+                cf_exec.append(float(parts[1]))
             med_cf_comp = statistics.median(cf_comp)
             med_cf_exec = statistics.median(cf_exec)
 
-            # 2. TinyCC (if available): measure pure in-memory `tcc -run` compile + exec
-            #    (avoids macOS `codesign` overhead from `tcc -o` for fairest comparison!)
+            # 2. TinyCC (if available):
+            #    - Compile latency: tcc -run -DBENCH_WARMUP=0 -DBENCH_TIMED=0 (exact same source, zero exec)
+            #    - Run latency: tcc -run with full in-process warmup + timed batch (5 runs)
             med_tcc_comp = 0.0
             med_tcc_exec = 0.0
             if has_tcc:
-                tcc_ctimes, tcc_etimes = [], []
-                for k in range(9):
+                tcc_ctimes = []
+                for k in range(6):
                     t0 = time.perf_counter()
+                    rr = subprocess.run(
+                        run_prefix + [tcc_path, "-DBENCH_WARMUP=0", "-DBENCH_TIMED=0", "-run", cfile],
+                        capture_output=True, text=True)
+                    t1 = time.perf_counter()
+                    assert rr.returncode == 0, f"tcc -run (compile) failed on {name}: {rr.stderr}"
+                    if k >= 1:
+                        tcc_ctimes.append((t1 - t0) * 1000.0)
+                med_tcc_comp = statistics.median(tcc_ctimes)
+
+                tcc_etimes = []
+                for _ in range(n_runs):
                     rr = subprocess.run(run_prefix + [tcc_path, "-run", cfile],
                                         capture_output=True, text=True)
-                    t1 = time.perf_counter()
                     assert rr.returncode == 0, f"tcc -run failed on {name}: {rr.stderr}"
                     parts = rr.stdout.strip().split()
                     assert parts[0] == cf_chk, f"TCC mismatch on {name}: {parts[0]} vs {cf_chk}"
-                    ems = float(parts[1])
-                    if k >= 2:
-                        tcc_etimes.append(ems)
-                        tcc_ctimes.append(max(0.0, (t1 - t0) * 1000.0 - ems))
-                med_tcc_comp = statistics.median(tcc_ctimes)
+                    tcc_etimes.append(float(parts[1]))
                 med_tcc_exec = statistics.median(tcc_etimes)
 
-            # 3. Clang -O0 / -O2 / -O3
+            # 3. Clang -O0 / -O3 (1 warmup + 3 measured compiles; 5 batched runs)
             c_meds = {}
-            o3_comp_ms = 0.0
-            for opt in ("-O0", "-O2", "-O3"):
+            c_comps = {}
+            for opt in ("-O0", "-O3"):
                 out_bin = os.path.join(td, f"b{opt}")
-                t0 = time.perf_counter()
-                cc = subprocess.run(["clang", opt, "-std=c99"] + clang_flags + [cfile, "-lm", "-o", out_bin],
-                                    capture_output=True, text=True)
-                t1 = time.perf_counter()
-                assert cc.returncode == 0, cc.stderr
-                if opt == "-O3":
-                    o3_comp_ms = (t1 - t0) * 1000.0
+                ctimes = []
+                for k in range(4):
+                    t0 = time.perf_counter()
+                    cc = subprocess.run(["clang", opt, "-std=c99"] + clang_flags + [cfile, "-lm", "-o", out_bin],
+                                        capture_output=True, text=True)
+                    t1 = time.perf_counter()
+                    assert cc.returncode == 0, cc.stderr
+                    if k >= 1:
+                        ctimes.append((t1 - t0) * 1000.0)
+                c_comps[opt] = statistics.median(ctimes)
+
                 etimes = []
-                for k in range(9):
+                for _ in range(n_runs):
                     rr = subprocess.run(run_prefix + [out_bin], capture_output=True, text=True)
                     assert rr.returncode == 0
                     parts = rr.stdout.strip().split()
                     assert parts[0] == cf_chk, f"Clang {opt} mismatch on {name}: {parts[0]} vs {cf_chk}"
-                    if k >= 2:
-                        etimes.append(float(parts[1]))
+                    etimes.append(float(parts[1]))
                 c_meds[opt] = statistics.median(etimes)
 
             vs_o3 = med_cf_exec / max(c_meds["-O3"], 1e-6)
+            ratios_vs_o3.append(vs_o3)
             if has_tcc:
                 vs_tcc = med_tcc_exec / max(med_cf_exec, 1e-6)
-                print(f"{name:<23} | {med_cf_comp:5.0f} us | {med_tcc_comp:5.1f} ms | {o3_comp_ms:5.1f} ms || "
-                      f"{med_cf_exec:5.2f} ms | {med_tcc_exec:5.2f} ms | {c_meds['-O0']:5.2f} ms | {c_meds['-O3']:5.2f} ms | "
-                      f"{vs_tcc:5.2f}x | {vs_o3:5.2f}x")
+                ratios_vs_tcc.append(vs_tcc)
+                print(f"{name:<23} | {med_cf_comp:5.0f} us | {med_tcc_comp:5.1f} ms | "
+                      f"{c_comps['-O0']:5.1f} ms | {c_comps['-O3']:5.1f} ms || "
+                      f"{med_cf_exec:5.2f} ms | {med_tcc_exec:5.2f} ms | "
+                      f"{c_meds['-O0']:5.2f} ms | {c_meds['-O3']:5.2f} ms | "
+                      f"{vs_tcc:5.2f}x | {vs_o3:5.2f}x", flush=True)
             else:
-                print(f"{name:<23} | {med_cf_comp:5.0f} us | {o3_comp_ms:5.1f} ms || "
-                      f"{med_cf_exec:5.2f} ms | {c_meds['-O0']:5.2f} ms | {c_meds['-O2']:5.2f} ms | {c_meds['-O3']:5.2f} ms | {vs_o3:5.2f}x")
+                print(f"{name:<23} | {med_cf_comp:5.0f} us | {c_comps['-O0']:5.1f} ms | {c_comps['-O3']:5.1f} ms || "
+                      f"{med_cf_exec:5.2f} ms | {c_meds['-O0']:5.2f} ms | {c_meds['-O3']:5.2f} ms | {vs_o3:5.2f}x",
+                      flush=True)
+
+    gm_o3 = geomean(ratios_vs_o3)
+    pct_o3 = 100.0 / gm_o3
+    if has_tcc:
+        gm_tcc = geomean(ratios_vs_tcc)
+        print("-" * 135)
+        print(f"Geometric Mean [{arch_label}]: {gm_tcc:.2f}x faster than TCC | "
+              f"{gm_o3:.3f}x vs Clang -O3 ({pct_o3:.1f}% of -O3 speed)", flush=True)
+    else:
+        print("-" * 102)
+        print(f"Geometric Mean [{arch_label}]: {gm_o3:.3f}x vs Clang -O3 ({pct_o3:.1f}% of -O3 speed)", flush=True)
 
 
 def main():
