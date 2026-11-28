@@ -429,6 +429,7 @@ typedef struct {
     uint8_t  is_static;
     uint32_t start_node;
     uint32_t end_node;
+    uint32_t cold_start;       /* Start of outlined cold loop-exit blocks (0 if none) */
     uint16_t num_int_flops;    /* Integer Flip-Flop slots used */
     uint16_t num_fp_flops;     /* FP Flip-Flop slots used */
     uint16_t num_spills;       /* Spilled combinational wires */

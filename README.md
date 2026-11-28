@@ -14,21 +14,21 @@ Measured via [`bench/benchmark_vs_clang.py`](bench/benchmark_vs_clang.py) (2 war
 
 | Benchmark | **CFabric Compile** | **CFabric Run** | **TCC Compile** | **TCC Run** | **Clang `-O0` Compile** | **Clang `-O0` Run** | **Clang `-O3` Compile** | **Clang `-O3` Run** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Mandelbrot 240×160** | **0.17 ms** | 2.12 ms | 14.8 ms | 2.67 ms | ~95 ms | 2.78 ms | 120.0 ms | **1.90 ms** |
-| **Collatz 1..100k** *(MUX)* | **0.15 ms** | **17.77 ms** | 15.5 ms | 38.10 ms | ~95 ms | 38.71 ms | 105.4 ms | 17.81 ms |
-| **Prime Sieve N=1M** | **0.17 ms** | 4.57 ms | 15.5 ms | 8.73 ms | ~95 ms | 11.23 ms | 109.4 ms | **1.31 ms** |
-| **`fib(35)`** *(Recursion)* | **0.13 ms** | 65.46 ms | 15.1 ms | 73.47 ms | ~95 ms | 80.79 ms | 106.0 ms | **44.35 ms** |
-| **Raytracer 320×200 (`f64`)** | **0.56 ms** | 6.79 ms | 14.7 ms | 11.68 ms | ~100 ms | 11.63 ms | 112.5 ms | **4.07 ms** |
+| **Mandelbrot 240×160** | **0.21 ms** | 1.97 ms | 14.4 ms | 2.66 ms | ~95 ms | 2.77 ms | 106.6 ms | **1.90 ms** |
+| **Collatz 1..100k** *(MUX)* | **0.16 ms** | **17.73 ms** | 14.9 ms | 37.96 ms | ~95 ms | 38.72 ms | 101.4 ms | **17.73 ms** |
+| **Prime Sieve N=1M** | **0.19 ms** | 2.85 ms | 14.9 ms | 8.67 ms | ~95 ms | 11.07 ms | 107.9 ms | **1.32 ms** |
+| **`fib(35)`** *(Recursion)* | **0.15 ms** | 65.63 ms | 15.4 ms | 73.88 ms | ~95 ms | 80.97 ms | 97.7 ms | **44.64 ms** |
+| **Raytracer 320×200 (`f64`)** | **0.62 ms** | 6.49 ms | 15.2 ms | 11.81 ms | ~100 ms | 11.73 ms | 118.3 ms | **4.07 ms** |
 
 ### x86-64 (SysV AMD64 via Rosetta 2)
 
 | Benchmark | **CFabric Compile** | **CFabric Run** | **TCC Compile** | **TCC Run** | **Clang `-O0` Compile** | **Clang `-O0` Run** | **Clang `-O3` Compile** | **Clang `-O3` Run** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Mandelbrot 240×160** | **1.36 ms** | 2.47 ms | 30.3 ms | 2.47 ms | ~90 ms | 2.60 ms | 94.6 ms | **1.93 ms** |
-| **Collatz 1..100k** *(MUX)* | **1.14 ms** | **23.73 ms** | 30.6 ms | 29.36 ms | ~90 ms | 28.41 ms | 92.9 ms | 26.26 ms |
-| **Prime Sieve N=1M** | **1.49 ms** | 4.37 ms | 30.2 ms | 7.08 ms | ~90 ms | 5.72 ms | 94.5 ms | **2.03 ms** |
-| **`fib(35)`** *(Recursion)* | **1.06 ms** | 89.95 ms | 30.7 ms | 115.28 ms | ~90 ms | 97.64 ms | 94.2 ms | **49.74 ms** |
-| **Raytracer 320×200 (`f64`)** | **2.40 ms** | 14.54 ms | 30.3 ms | 13.79 ms | ~95 ms | 13.37 ms | 115.3 ms | **4.12 ms** |
+| **Mandelbrot 240×160** | **1.45 ms** | 2.10 ms | 30.8 ms | 2.52 ms | ~85 ms | 2.62 ms | 100.6 ms | **1.93 ms** |
+| **Collatz 1..100k** *(MUX)* | **1.42 ms** | **23.76 ms** | 30.7 ms | 29.26 ms | ~85 ms | 28.63 ms | 96.4 ms | 26.30 ms |
+| **Prime Sieve N=1M** | **1.78 ms** | 3.20 ms | 31.3 ms | 7.19 ms | ~85 ms | 5.75 ms | 98.8 ms | **2.02 ms** |
+| **`fib(35)`** *(Recursion)* | **1.29 ms** | 89.89 ms | 31.3 ms | 115.79 ms | ~85 ms | 97.70 ms | 97.0 ms | **49.67 ms** |
+| **Raytracer 320×200 (`f64`)** | **2.73 ms** | 11.08 ms | 31.9 ms | 14.18 ms | ~90 ms | 13.39 ms | 122.1 ms | **4.09 ms** |
 
 ### Compiler Overview
 

@@ -1090,7 +1090,9 @@ static ExprVal synth_postfix(LVal *out_lv) {
                 int64_t step = (lv.type.ptr_depth > 0) ? (int64_t)cf_type_size(deref_type(lv.type)) : 1;
                 uint16_t one = emit_const_int(step);
                 next_w = emit_node(k == TOK_INC ? OP_ADD : OP_SUB, FLAG_PURE, 0, old_v.wire, one, WIRE_NONE, 0);
-                if (lv.type.ptr_depth == 0) next_w = coerce_wire(next_w, make_type(TY_I64), lv.type);
+                if (lv.type.ptr_depth == 0 && lv.type.base != TY_I32 && lv.type.base != TY_I64 && lv.type.base != TY_U64) {
+                    next_w = coerce_wire(next_w, make_type(TY_I64), lv.type);
+                }
             }
             if (lv.kind == LV_FLOP) write_flop((uint16_t)lv.slot, next_w);
             else emit_mem_store(lv, next_w);
@@ -1395,7 +1397,9 @@ static ExprVal synth_unary(void) {
             int64_t step = (lv.type.ptr_depth > 0) ? (int64_t)cf_type_size(deref_type(lv.type)) : 1;
             uint16_t one = emit_const_int(step);
             next_w = emit_node(k == TOK_INC ? OP_ADD : OP_SUB, FLAG_PURE, 0, old_v.wire, one, WIRE_NONE, 0);
-            if (lv.type.ptr_depth == 0) next_w = coerce_wire(next_w, make_type(TY_I64), lv.type);
+            if (lv.type.ptr_depth == 0 && lv.type.base != TY_I32 && lv.type.base != TY_I64 && lv.type.base != TY_U64) {
+                next_w = coerce_wire(next_w, make_type(TY_I64), lv.type);
+            }
         }
         if (lv.kind == LV_FLOP) write_flop((uint16_t)lv.slot, next_w);
         else emit_mem_store(lv, next_w);

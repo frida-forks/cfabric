@@ -833,6 +833,24 @@ static void emit_one_core_arm64(IPCore *core) {
 
         /* --- Control Flow --- */
         case OP_LABEL:
+            /* 16-byte align loop-header labels for optimal Apple Silicon / ARM64 fetch */
+            if (i < (core->cold_start ? core->cold_start : core->end_node)) {
+                bool is_loop_hdr = false;
+                uint32_t scan_end = core->cold_start ? core->cold_start : core->end_node;
+                for (uint32_t b = i + 1; b < scan_end; b++) {
+                    const Node *bn = &g_cf.nodes[b];
+                    if (!(bn->flags & FLAG_DEAD) &&
+                        (bn->op == OP_JMP || bn->op == OP_BRZ || bn->op == OP_BRNZ ||
+                         bn->op == OP_BR_CMP || bn->op == OP_BR_CMP_IMM || bn->op == OP_BR_FCMP) &&
+                        bn->imm == n->imm) {
+                        is_loop_hdr = true;
+                        break;
+                    }
+                }
+                if (is_loop_hdr) {
+                    while ((s_off & 15u) != 0) emit32(0xD503201Fu); /* nop */
+                }
+            }
             s_lbl_off[n->imm] = s_off;
             break;
         case OP_JMP:
