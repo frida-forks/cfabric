@@ -15,7 +15,7 @@ The vendored files are unmodified upstream copies:
 | `tigr_bitmaps.c` | 405 | the rasteriser: clear/fill/line/rect/circle/plot/blit/clip |
 | `tigr_utils.c` | 141 | UTF-8 helpers + `tigrReadFile` |
 | `tigr_demo.c` | 73 | static scene: hash + PPM, diffed against clang in `make test` |
-| `tigr_cart.c` | 78 | animated tigr cart (blits, tint, clip) for the window |
+| `tigr_cart.c` | 89 | animated tigr cart (blits, tint, clip) for the window |
 | `tigr_sdl.c` | 130 | clang+SDL2 host: compiles the cart with CFabric and blits `Tigr::pix` |
 | `tigr_cocoa.m` | 168 | **no-SDL** native macOS host: AppKit + CoreGraphics only |
 | `tigr_host.h` | 70 | shared cart compiler (concatenates tigr + cart, calls `cf_compile`) |

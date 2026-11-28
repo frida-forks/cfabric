@@ -15,6 +15,15 @@
 static Tigr *g_screen;
 static Tigr *g_sprite;
 
+/* 0..period..0 triangle wave: gives back-and-forth motion instead of the
+ * sawtooth jump a plain `% period` produces at the wrap point. */
+static int tri(int t, int period) {
+    if (period <= 0) return 0;
+    int m = t % (2 * period);
+    if (m < 0) m += 2 * period;
+    return (m < period) ? m : (2 * period - m);
+}
+
 /* Procedural 16x16 sprite (no PNG: tigr_inflate needs setjmp). */
 static void make_sprite(void) {
     g_sprite = tigrBitmap(16, 16);
@@ -41,22 +50,21 @@ Tigr *frame(unsigned tick) {
         tigrLine(g_screen, 0, y, W - 1, y, tigrRGB(v / 4, v / 3, v / 2));
     }
 
-    /* orbiting circles, alpha blended */
+    /* alpha-blended circles: each bounces inside the frame at its own speed */
     for (int i = 0; i < 10; i++) {
-        int a = t * 3 + i * 36;
-        int cx = 160 + (int)((a + i * 10) % 240) - 120;
-        int cy = 120 + ((t * (i + 1)) / 3 + i * 24) % 160 - 80;
+        int cx = 24 + tri(t * (2 + i / 3) + i * 37, W - 48);
+        int cy = 20 + tri(t * (1 + i / 4) + i * 53, H - 40);
         tigrFillCircle(g_screen, cx, cy, 12 + i, tigrRGBA(240, 60 + i * 18, 90, 150));
     }
 
-    /* streak lines that follow the tick */
+    /* diagonal streaks: they scroll up and wrap entirely off-screen, so no jump */
     for (int i = 0; i < 14; i++) {
-        int y = (t * (i + 2) / 2 + i * 17) % H;
-        tigrLine(g_screen, 0, y, W - 1, (y + 60) % H, tigrRGB(40 + i * 14, 200 - i * 8, 160));
+        int y = H - ((t * (1 + i / 4) + i * 41) % (H + 80));
+        tigrLine(g_screen, 0, y, W - 1, y + 60, tigrRGB(40 + i * 14, 200 - i * 8, 160));
     }
 
-    /* sprite: plain, alpha, tinted (9-argument tigrBlitTint) */
-    int bx = (t * 2) % (W + 64) - 32;
+    /* sprite: plain (bounces), alpha (mirrored), tinted (9-arg tigrBlitTint) */
+    int bx = tri(t * 2, W - 16);
     tigrBlit(g_screen, g_sprite, bx, 24, 0, 0, 16, 16);
     tigrBlitAlpha(g_screen, g_sprite, W - bx - 16, 60, 0, 0, 16, 16, 0.6f);
     tigrBlitTint(g_screen, g_sprite, W / 2 - 8, H - 40, 0, 0, 16, 16,
