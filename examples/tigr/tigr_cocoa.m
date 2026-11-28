@@ -64,6 +64,17 @@ static frame_fn g_frame = NULL;
     [self setNeedsDisplay:YES];
 }
 
+/* Draw a top-down framebuffer image into `rect`.
+ *
+ * CGContextDrawImage() maps image row 0 to the *top* of the destination rect, so
+ * a top-down buffer (tigr's TPixel rows are y=0 first, exactly like the SDL
+ * host's SDL_UpdateTexture) must NOT be flipped. Adding a flip here inverts the
+ * picture relative to the SDL window — verified by the --orient self-test. */
+static void tigr_draw_image(CGContextRef ctx, CGRect rect, CGImageRef img) {
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);   /* crisp pixels */
+    CGContextDrawImage(ctx, rect, img);
+}
+
 - (void)drawRect:(NSRect)dirty {
     CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
     if (!ctx) return;
@@ -72,13 +83,7 @@ static frame_fn g_frame = NULL;
         NSRectFill(dirty);
         return;
     }
-    CGContextSetInterpolationQuality(ctx, kCGInterpolationNone);   /* crisp pixels */
-    /* NSView is bottom-left origin; our bitmap is top-down. */
-    CGContextSaveGState(ctx);
-    CGContextTranslateCTM(ctx, 0, self.bounds.size.height);
-    CGContextScaleCTM(ctx, 1, -1);
-    CGContextDrawImage(ctx, self.bounds, _img);
-    CGContextRestoreGState(ctx);
+    tigr_draw_image(ctx, self.bounds, _img);
 }
 
 - (void)keyDown:(NSEvent *)e {
@@ -136,11 +141,46 @@ static frame_fn g_frame = NULL;
 
 /* ------------------------------------------------------------------ */
 
+/* Headless orientation check: render one cart frame, then draw it through the
+ * exact same transform drawRect: uses into an offscreen bitmap and compare the
+ * row order with the source. Catches Y-flip regressions (SDL and Cocoa must
+ * present the same picture). */
+static int orientation_selftest(void) {
+    Tigr *t = g_frame(0);
+    if (!t) { fprintf(stderr, "frame() returned NULL\n"); return 1; }
+    int w = t->w, h = t->h;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, t->pix, (size_t)w * h * 4, NULL);
+    CGImageRef img = CGImageCreate(w, h, 8, 32, (size_t)w * 4, cs,
+                                   kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst,
+                                   prov, NULL, false, kCGRenderingIntentDefault);
+    unsigned char *dst = (unsigned char *)calloc((size_t)w * h * 4, 1);
+    CGContextRef ctx = CGBitmapContextCreate(dst, w, h, 8, (size_t)w * 4, cs,
+                                             kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst);
+    if (!img || !ctx) return 1;
+    tigr_draw_image(ctx, CGRectMake(0, 0, w, h), img);
+
+    int rows_ok = 0;
+    for (int y = 0; y < h; y++) {
+        const unsigned char *a = (const unsigned char *)t->pix + (size_t)y * w * 4;
+        const unsigned char *b = dst + (size_t)y * w * 4;
+        if (memcmp(a, b, (size_t)w * 4) == 0) rows_ok++;
+    }
+    printf("tigr_cocoa orient %dx%d rows_matching=%d/%d %s\n",
+           w, h, rows_ok, h, rows_ok == h ? "upright" : "INVERTED");
+    CGContextRelease(ctx); CGImageRelease(img); CGDataProviderRelease(prov); CGColorSpaceRelease(cs);
+    free(dst);
+    return (rows_ok == h) ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     int max_frames = (argc > 1) ? atoi(argv[1]) : 0;
+    int do_orient  = (argc > 1) && strcmp(argv[1], "--orient") == 0;
 
     g_frame = (frame_fn)tigr_build_cart(TIGR_DIR);
     if (!g_frame) return 1;
+
+    if (do_orient) return orientation_selftest();
 
     if (max_frames > 0) {
         /* Headless: no NSApplication at all (works over SSH / in tests). */

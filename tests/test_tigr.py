@@ -116,6 +116,16 @@ def test_cocoa_host_headless():
         assert line, f"no output: {r.stdout!r}"
         print(f"  [PASS] {line[0]}")
 
+        # Y-orientation: the Cocoa presentation must keep tigr's row 0 at the top,
+        # i.e. match what the SDL host uploads (SDL_UpdateTexture is top-down).
+        r = run([binp, "--orient"], cwd=td)
+        assert r.returncode == 0, (
+            f"orientation self-test failed (Y axis inverted vs SDL):\n{r.stdout}{r.stderr}"
+        )
+        line = [l for l in r.stdout.splitlines() if l.startswith("tigr_cocoa orient")]
+        assert line, f"no orientation output: {r.stdout!r}"
+        print(f"  [PASS] {line[0]}")
+
 
 def main():
     test_tigr_demo()

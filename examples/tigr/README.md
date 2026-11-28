@@ -62,15 +62,21 @@ and clang and requires the **hash and the full 230 KB PPM to be byte-identical**
   `CGImageCreate(..., kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst, ...)`
   pointing straight at `Tigr::pix`, and draws it in `drawRect:` with
   `CGContextSetInterpolationQuality(ctx, kCGInterpolationNone)` so the 320x240
-  pixels stay crisp at 3x. The context is flipped once (`translate` +
-  `scale(1,-1)`) because NSView is bottom-left origin and the framebuffer is
-  top-down.
+  pixels stay crisp at 3x. **No Y flip**: `CGContextDrawImage` already maps image
+  row 0 to the top of the destination rect, which is exactly what the SDL host
+  gets from `SDL_UpdateTexture`. (Adding the usual AppKit `translate` +
+  `scale(1,-1)` flip makes the picture upside down relative to SDL — measured,
+  see the self-test below.)
 - an `NSTimer` at 1/60 s calls `frame(tick)` (the CFabric-compiled cart) and then
   `setNeedsDisplay:`.
 - ESC terminates. `NSApplicationActivationPolicyRegular` gives it a Dock icon and
   focus when launched from a terminal.
 - `./tigr_cocoa 3` renders headless without touching `NSApplication`; that is what
   `make test` uses, and it prints the same hash as `./tigr_sdl 3`.
+- `./tigr_cocoa --orient` renders one frame, draws it through the *same* transform
+  `drawRect:` uses into an offscreen bitmap and compares rows with the source
+  (`rows_matching=240/240 upright`). With the naive AppKit flip restored it
+  reports `0/240 INVERTED`, so the Y-axis orientation is now regression-tested.
 
 ## Why the split
 
