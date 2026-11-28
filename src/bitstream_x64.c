@@ -550,6 +550,26 @@ static void emit_one_core_x64(IPCore *core) {
                 }
                 store_xfp(n, xd);
             } else {
+                /* Skip materializing small int const if exclusively stored via byte/dword OP_MEM_ST */
+                int64_t sval = (int64_t)val;
+                if (sval >= -2147483648LL && sval <= 2147483647LL && i + 1 < core->end_node) {
+                    bool only_imm_st = true;
+                    bool any_use = false;
+                    for (uint32_t u = i + 1; u < core->end_node; u++) {
+                        const Node *un = &g_cf.nodes[u];
+                        if (un->flags & FLAG_DEAD) continue;
+                        if (un->in0 == i || un->in1 == i) { only_imm_st = false; break; }
+                        if (un->in2 == i) {
+                            any_use = true;
+                            if (un->op != OP_MEM_ST) { only_imm_st = false; break; }
+                            uint8_t mk = MEM_AUX_KIND(un->aux);
+                            if (mk != MEM_I8 && mk != MEM_U8 && mk != MEM_I32 && mk != MEM_U32) {
+                                only_imm_st = false; break;
+                            }
+                        }
+                    }
+                    if (any_use && only_imm_st) break;
+                }
                 int rd = dst_xint(n, X_RAX);
                 x_mov_ri64(rd, val);
                 store_xint(n, rd);
@@ -1038,6 +1058,18 @@ static void emit_one_core_x64(IPCore *core) {
             if (mk == MEM_F32 || mk == MEM_F64) {
                 int xs = load_xfp(n->in2, 0);
                 emit_x64_mem_op(true, mk, xs, base, idx, sc, n->imm);
+            } else if (!(g_cf.nodes[n->in2].flags & FLAG_FLOAT) &&
+                       g_cf.nodes[n->in2].op == OP_CONST &&
+                       (mk == MEM_I8 || mk == MEM_U8 || mk == MEM_I32 || mk == MEM_U32) &&
+                       g_cf.consts[g_cf.nodes[n->in2].imm] >= -2147483648LL &&
+                       g_cf.consts[g_cf.nodes[n->in2].imm] <= 2147483647LL) {
+                /* Direct immediate store: mov byte/dword ptr [base + idx*sc + disp], imm */
+                int64_t val = g_cf.consts[g_cf.nodes[n->in2].imm];
+                rex(false, 0, idx >= 0 ? idx : 0, base);
+                eb((mk == MEM_I8 || mk == MEM_U8) ? 0xC6 : 0xC7);
+                modrm_mem(0, base, idx, sc, n->imm);
+                if (mk == MEM_I8 || mk == MEM_U8) eb((uint8_t)val);
+                else                              e32((uint32_t)val);
             } else {
                 int rs = load_xint(n->in2, X_RCX);
                 emit_x64_mem_op(true, mk, rs, base, idx, sc, n->imm);
@@ -1047,6 +1079,23 @@ static void emit_one_core_x64(IPCore *core) {
 
         /* --- Control Flow --- */
         case OP_LABEL:
+            if (i < (core->cold_start ? core->cold_start : core->end_node)) {
+                bool is_loop_hdr = false;
+                uint32_t scan_end = core->cold_start ? core->cold_start : core->end_node;
+                for (uint32_t b = i + 1; b < scan_end; b++) {
+                    const Node *bn = &g_cf.nodes[b];
+                    if (!(bn->flags & FLAG_DEAD) &&
+                        (bn->op == OP_JMP || bn->op == OP_BRZ || bn->op == OP_BRNZ ||
+                         bn->op == OP_BR_CMP || bn->op == OP_BR_CMP_IMM || bn->op == OP_BR_FCMP) &&
+                        bn->imm == n->imm) {
+                        is_loop_hdr = true;
+                        break;
+                    }
+                }
+                if (is_loop_hdr) {
+                    while ((s_off & 15u) != 0) eb(0x90); /* nop */
+                }
+            }
             s_lbl_off[n->imm] = s_off;
             break;
         case OP_JMP:

@@ -391,6 +391,23 @@ static void emit_one_core_arm64(IPCore *core) {
                 else        emit32(0x9E670000u | (8u << 5) | dd); /* fmov dd, x8 */
                 store_fp_dst(n, dd);
             } else {
+                /* Skip materializing integer 0 if exclusively stored via OP_MEM_ST (uses wzr/xzr!) */
+                if (val == 0 && i + 1 < core->end_node) {
+                    bool only_zero_st = true;
+                    bool any_use = false;
+                    for (uint32_t u = i + 1; u < core->end_node; u++) {
+                        const Node *un = &g_cf.nodes[u];
+                        if (un->flags & FLAG_DEAD) continue;
+                        if (un->in0 == i || un->in1 == i) { only_zero_st = false; break; }
+                        if (un->in2 == i) {
+                            any_use = true;
+                            if (un->op != OP_MEM_ST) { only_zero_st = false; break; }
+                            uint8_t mk = MEM_AUX_KIND(un->aux);
+                            if (mk == MEM_F32 || mk == MEM_F64) { only_zero_st = false; break; }
+                        }
+                    }
+                    if (any_use && only_zero_st) break;
+                }
                 uint32_t rd = dst_int_reg(n, 8);
                 a_mov_imm64(rd, val);
                 store_int_dst(n, rd);
@@ -818,6 +835,11 @@ static void emit_one_core_arm64(IPCore *core) {
             if (mk == MEM_F32 || mk == MEM_F64) {
                 uint32_t ds = load_fp_op(n->in2, 0);
                 emit_arm_mem_op(true, mk, ds, base, n->in1, sc, n->imm);
+            } else if (!(g_cf.nodes[n->in2].flags & FLAG_FLOAT) &&
+                       g_cf.nodes[n->in2].op == OP_CONST &&
+                       g_cf.consts[g_cf.nodes[n->in2].imm] == 0) {
+                /* Hardware zero register wzr/xzr (reg 31) — 0 mov instructions! */
+                emit_arm_mem_op(true, mk, 31u, base, n->in1, sc, n->imm);
             } else {
                 uint32_t rs = load_int_op(n->in2, 16);
                 /* If base was in x8 and rs needs x16, safe because emit_arm_mem_op uses x16/x17 carefully;

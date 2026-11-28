@@ -363,7 +363,19 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
             }
         }
 
-        /* --- Base + Immediate Offset Folding on OP_MEM_LD / OP_MEM_ST --- */
+        /* --- Constant Index & Base + Immediate Offset Folding on OP_MEM_LD / OP_MEM_ST --- */
+        if ((op == OP_MEM_LD || op == OP_MEM_ST) && n->in1 != WIRE_NONE) {
+            int64_t ic = 0;
+            if (is_int_const(n->in1, &ic)) {
+                int64_t total = (int64_t)n->imm + (ic << MEM_AUX_SCALE(n->aux));
+                if (total >= 0 && total <= 4095) {
+                    n->in1 = WIRE_NONE;
+                    n->imm = (int32_t)total;
+                    n->aux = MEM_AUX(MEM_AUX_KIND(n->aux), 0);
+                    g_cf.stat_const_fold++;
+                }
+            }
+        }
         if ((op == OP_MEM_LD || op == OP_MEM_ST) && n->in1 == WIRE_NONE &&
             n->in0 != WIRE_NONE && n->in0 >= bb_start) {
             Node *bn = &g_cf.nodes[n->in0];
@@ -395,6 +407,29 @@ static void pass_dsp_fusion(uint32_t start, uint32_t end) {
         if (is_barrier_op(n->op)) { bb_start = i + 1; continue; }
 
         if (n->op == OP_ADD) {
+            /* Algebraic reassociation (3-address ARM64): (a - b) + c -> (a + c) - b
+             * (starts a + c as soon as a is ready, hiding b's latency; on 2-addr x86-64,
+             * keeping OP_ADD last preserves 1-insn 3-address LEA into the destination reg!) */
+            if (g_cf.target_arch == ARCH_ARM64 &&
+                i >= bb_start + 2 && n->in0 == i - 2 && n->in1 == i - 1 &&
+                g_cf.nodes[i - 2].op == OP_SUB && s_dsp_uses[i - 2] == 1 &&
+                g_cf.nodes[i - 1].op == OP_FFLOP_RD && s_dsp_uses[i - 1] == 1 &&
+                !(n->flags & FLAG_FLOAT)) {
+                uint16_t a = g_cf.nodes[i - 2].in0;
+                uint16_t b = g_cf.nodes[i - 2].in1;
+                Node rd_c = g_cf.nodes[i - 1];
+                g_cf.nodes[i - 2] = rd_c;
+                g_cf.nodes[i - 1].op    = OP_ADD;
+                g_cf.nodes[i - 1].flags = FLAG_PURE;
+                g_cf.nodes[i - 1].in0   = a;
+                g_cf.nodes[i - 1].in1   = (uint16_t)(i - 2);
+                g_cf.nodes[i - 1].in2   = WIRE_NONE;
+                g_cf.nodes[i - 1].imm   = 0;
+                n->op  = OP_SUB;
+                n->in0 = (uint16_t)(i - 1);
+                n->in1 = b;
+                continue;
+            }
             /* MADD: a*b + c or c + a*b (only when MUL is single-use) */
             if (n->in0 >= bb_start && g_cf.nodes[n->in0].op == OP_MUL && s_dsp_uses[n->in0] == 1) {
                 Node *m = &g_cf.nodes[n->in0];
@@ -592,7 +627,7 @@ static void pass_dce(uint32_t start, uint32_t end) {
  * Inlines small pure-leaf functions (mandel_iter, clamp01, collatz_steps, ...)
  * directly into caller netlists so BOTH ARM64, x86-64, and Verilog benefit!
  * ============================================================================ */
-#define INLINE_MAX_LIVE_NODES 96
+#define INLINE_MAX_LIVE_NODES 128
 #define INLINE_BUF_CAP        16384
 
 static Node     s_inl_buf[INLINE_BUF_CAP];

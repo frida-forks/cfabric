@@ -1015,7 +1015,10 @@ static ExprVal synth_postfix(LVal *out_lv) {
             CType elem_ty = deref_type(base_ev.type);
             ExprVal idx_ev = synth_expr();
             expect_tok(TOK_RBRACK, "']'");
-            uint16_t idx_w = coerce_wire(idx_ev.wire, idx_ev.type, make_type(TY_I64));
+            uint16_t idx_w = (idx_ev.type.ptr_depth == 0 && !idx_ev.type.is_array &&
+                              (idx_ev.type.base == TY_I32 || idx_ev.type.base == TY_I64))
+                             ? idx_ev.wire
+                             : coerce_wire(idx_ev.wire, idx_ev.type, make_type(TY_I64));
 
             uint32_t esz = cf_type_size(elem_ty);
             uint8_t sc = size_to_scale(esz);
@@ -1972,6 +1975,99 @@ static void synth_block(void) {
     s_local_count = prev_locals;
 }
 
+/* ============================================================================
+ * General Counted `for`-Loop Unroller Helpers
+ * Supports:
+ *   A. Full unrolling for tiny constant-trip loops (1..4 trips, e.g. 3D/4D loops)
+ *   B. 2x unrolling for constant even-trip inner loops (e.g. for (i=0; i<64; i++))
+ *   C. 4x unrolling + 1x remainder for tight branch-free strided inner loops
+ * ============================================================================ */
+static uint32_t skip_for_body_stmt(uint32_t pos) {
+    uint16_t k = g_cf.tokens[pos].kind;
+    if (k == TOK_LBRACE) {
+        int depth = 0;
+        uint32_t p = pos;
+        while (g_cf.tokens[p].kind != TOK_EOF) {
+            if (g_cf.tokens[p].kind == TOK_LBRACE) depth++;
+            else if (g_cf.tokens[p].kind == TOK_RBRACE) {
+                depth--;
+                if (depth == 0) return p + 1;
+            }
+            p++;
+        }
+        return 0;
+    }
+    if (k == TOK_KW_IF || k == TOK_KW_FOR || k == TOK_KW_WHILE ||
+        k == TOK_KW_DO || k == TOK_KW_SWITCH || k == TOK_EOF) {
+        return 0;
+    }
+    int pdepth = 0;
+    uint32_t p = pos;
+    while (g_cf.tokens[p].kind != TOK_EOF) {
+        uint16_t tk = g_cf.tokens[p].kind;
+        if (tk == TOK_LPAREN || tk == TOK_LBRACK) pdepth++;
+        else if (tk == TOK_RPAREN || tk == TOK_RBRACK) { if (pdepth > 0) pdepth--; }
+        else if (tk == TOK_SEMI && pdepth == 0) return p + 1;
+        else if (tk == TOK_LBRACE || tk == TOK_RBRACE) return 0;
+        p++;
+    }
+    return 0;
+}
+
+static bool ident_modified_in_tokens(uint32_t start, uint32_t end, const char *name) {
+    for (uint32_t p = start; p < end; p++) {
+        if (!tok_is_ident_eq(&g_cf.tokens[p], name)) continue;
+        if (p > start) {
+            uint16_t prev = g_cf.tokens[p - 1].kind;
+            if (prev == TOK_INC || prev == TOK_DEC || prev == TOK_AMP) return true;
+        }
+        if (p + 1 < end) {
+            uint16_t next = g_cf.tokens[p + 1].kind;
+            if (next == TOK_ASSIGN || (next >= TOK_PLUSEQ && next <= TOK_RSHIFTEQ) ||
+                next == TOK_INC || next == TOK_DEC) return true;
+        }
+    }
+    return false;
+}
+
+static void scan_for_body_features(uint32_t start, uint32_t end,
+                                   bool *has_nested, bool *has_ctrl, bool *has_cont,
+                                   bool *has_branch, bool *has_call, bool *has_decl) {
+    *has_nested = *has_ctrl = *has_cont = *has_branch = *has_call = *has_decl = false;
+    for (uint32_t p = start; p < end; p++) {
+        uint16_t tk = g_cf.tokens[p].kind;
+        if (tk == TOK_KW_FOR || tk == TOK_KW_WHILE || tk == TOK_KW_DO || tk == TOK_KW_SWITCH) {
+            *has_nested = true;
+        } else if (tk == TOK_KW_BREAK || tk == TOK_KW_RETURN) {
+            *has_ctrl = true;
+        } else if (tk == TOK_KW_CONTINUE) {
+            *has_ctrl = true;
+            *has_cont = true;
+        } else if (tk == TOK_KW_IF || tk == TOK_KW_ELSE || tk == TOK_QUEST ||
+                   tk == TOK_LAND || tk == TOK_LOR) {
+            *has_branch = true;
+        } else if (tk == TOK_IDENT && p + 1 < end && g_cf.tokens[p + 1].kind == TOK_LPAREN) {
+            /* Hardware math builtins (sqrt/fabs/floor/abs) are 1-insn pure ops, not calls */
+            if (!tok_is_ident_eq(&g_cf.tokens[p], "sqrt") &&
+                !tok_is_ident_eq(&g_cf.tokens[p], "sqrtf") &&
+                !tok_is_ident_eq(&g_cf.tokens[p], "fabs") &&
+                !tok_is_ident_eq(&g_cf.tokens[p], "fabsf") &&
+                !tok_is_ident_eq(&g_cf.tokens[p], "floor") &&
+                !tok_is_ident_eq(&g_cf.tokens[p], "floorf") &&
+                !tok_is_ident_eq(&g_cf.tokens[p], "abs")) {
+                *has_call = true;
+            }
+        } else if (is_type_start(p)) {
+            *has_decl = true;
+        }
+    }
+}
+
+static bool is_unroll_int_var(const LocalVar *lv) {
+    return lv && !lv->on_stack && lv->type.ptr_depth == 0 && !lv->type.is_array &&
+           (lv->type.base == TY_I32 || lv->type.base == TY_I64);
+}
+
 static void synth_stmt(void) {
     uint16_t k = peek_kind();
 
@@ -2198,14 +2294,15 @@ static void synth_stmt(void) {
         return;
     }
 
-    /* for (init; cond; step) body — loop-rotated (1 conditional branch per iteration!) */
+    /* for (init; cond; step) body — loop-rotated + general counted-loop unrolling! */
     if (k == TOK_KW_FOR) {
         s_pos++;
         uint32_t prev_locals = s_local_count;
         s_scope_depth++;
         expect_tok(TOK_LPAREN, "'(' after for");
 
-        /* Init */
+        /* Record init token range and synthesize init */
+        uint32_t init_start = s_pos;
         if (peek_kind() == TOK_SEMI) {
             s_pos++;
         } else if (is_type_start(s_pos)) {
@@ -2214,13 +2311,355 @@ static void synth_stmt(void) {
             synth_expr();
             expect_tok(TOK_SEMI, "';' in for init");
         }
+        uint32_t init_end = s_pos; /* token just after ';' */
+
+        /* Check if init was a simple constant assignment to iv: [type] iv = [-]INT ; */
+        bool has_const_init = false;
+        int64_t init_c0 = 0;
+        char init_iv_name[48];
+        init_iv_name[0] = '\0';
+        if (init_end >= init_start + 4 && g_cf.tokens[init_end - 1].kind == TOK_SEMI) {
+            uint32_t eq_p = init_end - 1;
+            if (init_end >= init_start + 4 &&
+                g_cf.tokens[init_end - 2].kind == TOK_INT &&
+                g_cf.tokens[init_end - 3].kind == TOK_ASSIGN &&
+                g_cf.tokens[init_end - 4].kind == TOK_IDENT) {
+                tok_ident_str(&g_cf.tokens[init_end - 4], init_iv_name, sizeof(init_iv_name));
+                init_c0 = g_cf.tokens[init_end - 2].val;
+                has_const_init = true;
+            } else if (init_end >= init_start + 5 &&
+                       g_cf.tokens[init_end - 2].kind == TOK_INT &&
+                       g_cf.tokens[init_end - 3].kind == TOK_MINUS &&
+                       g_cf.tokens[init_end - 4].kind == TOK_ASSIGN &&
+                       g_cf.tokens[init_end - 5].kind == TOK_IDENT) {
+                tok_ident_str(&g_cf.tokens[init_end - 5], init_iv_name, sizeof(init_iv_name));
+                init_c0 = -g_cf.tokens[init_end - 2].val;
+                has_const_init = true;
+            }
+            (void)eq_p;
+        }
+
+        /* Pre-scan cond, step, and body boundaries to detect general unrollable counted loops */
+        uint32_t cond_pos = s_pos;
+        uint32_t cond_end = cond_pos;
+        {
+            int depth = 0;
+            while (g_cf.tokens[cond_end].kind != TOK_EOF) {
+                uint16_t tk = g_cf.tokens[cond_end].kind;
+                if (tk == TOK_LPAREN || tk == TOK_LBRACK) depth++;
+                else if (tk == TOK_RPAREN || tk == TOK_RBRACK) { if (depth > 0) depth--; }
+                else if (tk == TOK_SEMI && depth == 0) break;
+                cond_end++;
+            }
+        }
+        uint32_t step_pos = (g_cf.tokens[cond_end].kind == TOK_SEMI) ? cond_end + 1 : cond_end;
+        uint32_t step_end = step_pos;
+        {
+            int depth = 0;
+            while (g_cf.tokens[step_end].kind != TOK_EOF) {
+                uint16_t tk = g_cf.tokens[step_end].kind;
+                if (tk == TOK_LPAREN) depth++;
+                else if (tk == TOK_RPAREN) { if (depth == 0) break; depth--; }
+                step_end++;
+            }
+        }
+        uint32_t body_pos = (g_cf.tokens[step_end].kind == TOK_RPAREN) ? step_end + 1 : step_end;
+        uint32_t body_end = (body_pos > step_end) ? skip_for_body_stmt(body_pos) : 0;
+
+        /* Pattern-match counted loop: iv < bound ; (iv++ | ++iv | iv += step) */
+        if (body_end > body_pos && cond_end - cond_pos == 3 &&
+            g_cf.tokens[cond_pos].kind == TOK_IDENT &&
+            g_cf.tokens[cond_pos + 1].kind == TOK_LT &&
+            s_cur_core->num_locals + 4 < MAX_LOCALS &&
+            g_cf.node_count + 1024 < MAX_NODES) {
+            char iv_name[48];
+            tok_ident_str(&g_cf.tokens[cond_pos], iv_name, sizeof(iv_name));
+            int iv_idx = find_local(iv_name);
+            LocalVar *iv_loc = (iv_idx >= 0) ? &s_locals[iv_idx] : NULL;
+
+            bool bound_is_const = false, bound_is_var = false;
+            int64_t bound_c = 0;
+            char bound_name[48]; bound_name[0] = '\0';
+            LocalVar *bound_loc = NULL;
+            if (g_cf.tokens[cond_pos + 2].kind == TOK_INT) {
+                bound_is_const = true;
+                bound_c = g_cf.tokens[cond_pos + 2].val;
+            } else if (g_cf.tokens[cond_pos + 2].kind == TOK_IDENT) {
+                tok_ident_str(&g_cf.tokens[cond_pos + 2], bound_name, sizeof(bound_name));
+                int b_idx = find_local(bound_name);
+                bound_loc = (b_idx >= 0) ? &s_locals[b_idx] : NULL;
+                if (is_unroll_int_var(bound_loc) && bound_loc != iv_loc) bound_is_var = true;
+            }
+
+            bool step_is_const = false, step_is_var = false;
+            int64_t step_c = 0;
+            char step_name[48]; step_name[0] = '\0';
+            LocalVar *step_loc = NULL;
+            uint32_t step_len = step_end - step_pos;
+            if (step_len == 2 &&
+                ((tok_is_ident_eq(&g_cf.tokens[step_pos], iv_name) && g_cf.tokens[step_pos + 1].kind == TOK_INC) ||
+                 (g_cf.tokens[step_pos].kind == TOK_INC && tok_is_ident_eq(&g_cf.tokens[step_pos + 1], iv_name)))) {
+                step_is_const = true;
+                step_c = 1;
+            } else if (step_len == 3 &&
+                       tok_is_ident_eq(&g_cf.tokens[step_pos], iv_name) &&
+                       g_cf.tokens[step_pos + 1].kind == TOK_PLUSEQ) {
+                if (g_cf.tokens[step_pos + 2].kind == TOK_INT && g_cf.tokens[step_pos + 2].val > 0) {
+                    step_is_const = true;
+                    step_c = g_cf.tokens[step_pos + 2].val;
+                } else if (g_cf.tokens[step_pos + 2].kind == TOK_IDENT) {
+                    tok_ident_str(&g_cf.tokens[step_pos + 2], step_name, sizeof(step_name));
+                    int s_idx = find_local(step_name);
+                    step_loc = (s_idx >= 0) ? &s_locals[s_idx] : NULL;
+                    if (is_unroll_int_var(step_loc) && step_loc != iv_loc) step_is_var = true;
+                }
+            }
+
+            bool has_nested, has_ctrl, has_cont, has_branch, has_call, has_decl;
+            scan_for_body_features(body_pos, body_end,
+                                   &has_nested, &has_ctrl, &has_cont,
+                                   &has_branch, &has_call, &has_decl);
+
+            bool iv_ok = is_unroll_int_var(iv_loc) &&
+                         !has_nested &&
+                         !ident_modified_in_tokens(body_pos, body_end, iv_name) &&
+                         (!bound_is_var || !ident_modified_in_tokens(body_pos, body_end, bound_name)) &&
+                         (!step_is_var  || !ident_modified_in_tokens(body_pos, body_end, step_name));
+            bool const_init_match = has_const_init && strcmp(init_iv_name, iv_name) == 0;
+            uint32_t body_len = body_end - body_pos;
+
+            /* Case A: Full unroll tiny constant-trip loops (1..4 trips, e.g. 3D/4D vectors/spheres) */
+            if (iv_ok && const_init_match && bound_is_const && step_is_const && step_c > 0 &&
+                bound_c > init_c0 && body_len <= 160) {
+                int64_t trips = (bound_c - init_c0 + step_c - 1) / step_c;
+                if (trips >= 1 && trips <= 4) {
+                    uint32_t lbl_end = alloc_label();
+                    uint16_t saved_nloc = s_cur_core->num_locals;
+                    uint16_t saved_nif  = s_cur_core->num_int_flops;
+                    uint16_t saved_nff  = s_cur_core->num_fp_flops;
+                    uint32_t saved_lmem = s_cur_core->local_mem_bytes;
+
+                    for (int64_t t = 0; t < trips; t++) {
+                        if (t > 0 && s_cur_core->local_mem_bytes == saved_lmem) {
+                            for (uint16_t s = saved_nloc; s < s_cur_core->num_locals; s++) {
+                                s_var_wire[s]  = WIRE_NONE;
+                                s_var_dirty[s] = 0;
+                            }
+                            s_cur_core->num_locals    = saved_nloc;
+                            s_cur_core->num_int_flops = saved_nif;
+                            s_cur_core->num_fp_flops  = saved_nff;
+                        }
+                        write_flop(iv_loc->slot, emit_const_int(init_c0 + t * step_c));
+                        uint32_t lbl_iter = alloc_label();
+                        s_break_lbl[s_loop_sp]      = lbl_end;
+                        s_cont_lbl[s_loop_sp]       = lbl_iter;
+                        s_loop_is_switch[s_loop_sp] = 0;
+                        s_loop_sp++;
+                        s_pos = body_pos;
+                        synth_stmt();
+                        s_loop_sp--;
+                        if (has_cont) {
+                            flush_dirty_flops();
+                            emit_label(lbl_iter);
+                            flush_and_invalidate_flops();
+                        }
+                    }
+                    write_flop(iv_loc->slot, emit_const_int(init_c0 + trips * step_c));
+                    flush_dirty_flops();
+                    emit_label(lbl_end);
+                    flush_and_invalidate_flops();
+
+                    s_pos = body_end;
+                    s_scope_depth--;
+                    s_local_count = prev_locals;
+                    return;
+                }
+            }
+
+            /* Case B: 2x unroll constant even-trip inner loops (e.g. Mandelbrot i < 64) */
+            if (iv_ok && const_init_match && bound_is_const && step_is_const && step_c > 0 &&
+                bound_c > init_c0 && !has_call && body_len <= 90) {
+                int64_t trips = (bound_c - init_c0 + step_c - 1) / step_c;
+                if (trips >= 8 && (trips % 2) == 0 && init_c0 + trips * step_c == bound_c) {
+                    uint32_t lbl_top  = alloc_label();
+                    uint32_t lbl_mid  = alloc_label();
+                    uint32_t lbl_step = alloc_label();
+                    uint32_t lbl_end  = alloc_label();
+
+                    flush_and_invalidate_flops();
+                    emit_label(lbl_top);
+
+                    uint16_t saved_nloc = s_cur_core->num_locals;
+                    uint16_t saved_nif  = s_cur_core->num_int_flops;
+                    uint16_t saved_nff  = s_cur_core->num_fp_flops;
+                    uint32_t saved_lmem = s_cur_core->local_mem_bytes;
+
+                    /* Half 1 */
+                    s_break_lbl[s_loop_sp]      = lbl_end;
+                    s_cont_lbl[s_loop_sp]       = lbl_mid;
+                    s_loop_is_switch[s_loop_sp] = 0;
+                    s_loop_sp++;
+                    s_pos = body_pos;
+                    synth_stmt();
+                    s_loop_sp--;
+                    if (has_cont) {
+                        flush_dirty_flops();
+                        emit_label(lbl_mid);
+                        flush_and_invalidate_flops();
+                    }
+                    /* iv += step_c between Half 1 and Half 2 */
+                    {
+                        uint16_t cur = read_flop(iv_loc->slot);
+                        uint16_t sw  = emit_const_int(step_c);
+                        uint16_t nxt = emit_node(OP_ADD, FLAG_PURE, 0, cur, sw, WIRE_NONE, 0);
+                        write_flop(iv_loc->slot, nxt);
+                    }
+
+                    /* Reuse Half 1's block-local Flip-Flop slots for Half 2 (0 extra regs!) */
+                    if (s_cur_core->local_mem_bytes == saved_lmem) {
+                        for (uint16_t s = saved_nloc; s < s_cur_core->num_locals; s++) {
+                            s_var_wire[s]  = WIRE_NONE;
+                            s_var_dirty[s] = 0;
+                        }
+                        s_cur_core->num_locals    = saved_nloc;
+                        s_cur_core->num_int_flops = saved_nif;
+                        s_cur_core->num_fp_flops  = saved_nff;
+                    }
+
+                    /* Half 2 */
+                    s_break_lbl[s_loop_sp]      = lbl_end;
+                    s_cont_lbl[s_loop_sp]       = lbl_step;
+                    s_loop_is_switch[s_loop_sp] = 0;
+                    s_loop_sp++;
+                    s_pos = body_pos;
+                    synth_stmt();
+                    s_loop_sp--;
+                    if (has_cont) {
+                        flush_dirty_flops();
+                        emit_label(lbl_step);
+                        flush_and_invalidate_flops();
+                    }
+                    {
+                        uint16_t cur = read_flop(iv_loc->slot);
+                        uint16_t sw  = emit_const_int(step_c);
+                        uint16_t nxt = emit_node(OP_ADD, FLAG_PURE, 0, cur, sw, WIRE_NONE, 0);
+                        write_flop(iv_loc->slot, nxt);
+                        uint16_t bw  = emit_const_int(bound_c);
+                        uint16_t cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, nxt, bw, WIRE_NONE, 0);
+                        flush_dirty_flops();
+                        emit_node(OP_BRNZ, 0, 0, cmp, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
+                        flush_and_invalidate_flops();
+                    }
+                    emit_label(lbl_end);
+
+                    s_pos = body_end;
+                    s_scope_depth--;
+                    s_local_count = prev_locals;
+                    return;
+                }
+            }
+
+            /* Case C: 4x unroll + 1x remainder for tight branch-free strided inner loops
+             * (e.g. Prime Sieve p[m]=0, p[i]=1, cnt+=p[i], SAXPY, dot product!) */
+            if (iv_ok && !has_branch && !has_ctrl && !has_call && !has_decl &&
+                body_len <= 32 && (bound_is_const || bound_is_var) &&
+                (step_is_const || step_is_var) &&
+                (!step_is_const || step_c <= 1024)) {
+                int lim4_slot = s_cur_core->num_locals++;
+                s_cur_core->flop_is_fp[lim4_slot]     = 0;
+                s_cur_core->flop_is_f32[lim4_slot]    = 0;
+                s_cur_core->flop_bank_slot[lim4_slot] = (uint8_t)s_cur_core->num_int_flops++;
+
+                uint32_t lbl_u4        = alloc_label();
+                uint32_t lbl_rem_check = alloc_label();
+                uint32_t lbl_rem       = alloc_label();
+                uint32_t lbl_end       = alloc_label();
+
+                /* Compute lim4 = bound - 3 * step (in 64-bit reg, overflow-free for 32-bit int) */
+                uint16_t bw0 = bound_is_const ? emit_const_int(bound_c) : read_flop(bound_loc->slot);
+                uint16_t lim4_w;
+                if (step_is_const) {
+                    uint16_t s3 = emit_const_int(3 * step_c);
+                    lim4_w = emit_node(OP_SUB, FLAG_PURE, 0, bw0, s3, WIRE_NONE, 0);
+                } else {
+                    uint16_t sw0 = read_flop(step_loc->slot);
+                    uint16_t z0  = emit_const_int(0);
+                    uint16_t pos_cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_GT, sw0, z0, WIRE_NONE, 0);
+                    flush_dirty_flops();
+                    emit_node(OP_BRZ, 0, 0, pos_cmp, WIRE_NONE, WIRE_NONE, (int32_t)lbl_rem_check);
+                    uint16_t sw1 = read_flop(step_loc->slot);
+                    uint16_t k3  = emit_const_int(3);
+                    uint16_t s3  = emit_node(OP_MUL, FLAG_PURE, 0, sw1, k3, WIRE_NONE, 0);
+                    uint16_t bw1 = bound_is_const ? emit_const_int(bound_c) : read_flop(bound_loc->slot);
+                    lim4_w = emit_node(OP_SUB, FLAG_PURE, 0, bw1, s3, WIRE_NONE, 0);
+                }
+                emit_node(OP_FFLOP_WR, 0, 0, lim4_w, WIRE_NONE, WIRE_NONE, lim4_slot);
+
+                /* Entry check for 4x unrolled loop: if (iv < lim4) */
+                {
+                    uint16_t iv0 = read_flop(iv_loc->slot);
+                    uint16_t c0  = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, iv0, lim4_w, WIRE_NONE, 0);
+                    flush_dirty_flops();
+                    emit_node(OP_BRZ, 0, 0, c0, WIRE_NONE, WIRE_NONE, (int32_t)lbl_rem_check);
+                }
+                flush_and_invalidate_flops();
+                emit_label(lbl_u4);
+
+                for (int u = 0; u < 4; u++) {
+                    s_pos = body_pos;
+                    synth_stmt();
+                    uint16_t cur = read_flop(iv_loc->slot);
+                    uint16_t sw  = step_is_const ? emit_const_int(step_c) : read_flop(step_loc->slot);
+                    uint16_t nxt = emit_node(OP_ADD, FLAG_PURE, 0, cur, sw, WIRE_NONE, 0);
+                    write_flop(iv_loc->slot, nxt);
+                }
+                {
+                    uint16_t iv_u = read_flop(iv_loc->slot);
+                    uint16_t l4   = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, lim4_slot);
+                    uint16_t cu   = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, iv_u, l4, WIRE_NONE, 0);
+                    flush_dirty_flops();
+                    emit_node(OP_BRNZ, 0, 0, cu, WIRE_NONE, WIRE_NONE, (int32_t)lbl_u4);
+                    flush_and_invalidate_flops();
+                }
+
+                /* 1x Remainder loop: while (iv < bound) */
+                emit_label(lbl_rem_check);
+                {
+                    uint16_t iv_r = read_flop(iv_loc->slot);
+                    uint16_t bw_r = bound_is_const ? emit_const_int(bound_c) : read_flop(bound_loc->slot);
+                    uint16_t cr   = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, iv_r, bw_r, WIRE_NONE, 0);
+                    flush_dirty_flops();
+                    emit_node(OP_BRZ, 0, 0, cr, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
+                }
+                flush_and_invalidate_flops();
+                emit_label(lbl_rem);
+                s_pos = body_pos;
+                synth_stmt();
+                {
+                    uint16_t cur = read_flop(iv_loc->slot);
+                    uint16_t sw  = step_is_const ? emit_const_int(step_c) : read_flop(step_loc->slot);
+                    uint16_t nxt = emit_node(OP_ADD, FLAG_PURE, 0, cur, sw, WIRE_NONE, 0);
+                    write_flop(iv_loc->slot, nxt);
+                    uint16_t bw_r = bound_is_const ? emit_const_int(bound_c) : read_flop(bound_loc->slot);
+                    uint16_t cr2  = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, nxt, bw_r, WIRE_NONE, 0);
+                    flush_dirty_flops();
+                    emit_node(OP_BRNZ, 0, 0, cr2, WIRE_NONE, WIRE_NONE, (int32_t)lbl_rem);
+                    flush_and_invalidate_flops();
+                }
+                emit_label(lbl_end);
+
+                s_pos = body_end;
+                s_scope_depth--;
+                s_local_count = prev_locals;
+                return;
+            }
+        }
 
         uint32_t lbl_top  = alloc_label();
         uint32_t lbl_step = alloc_label();
         uint32_t lbl_end  = alloc_label();
 
         /* Entry guard */
-        uint32_t cond_pos = s_pos;
         bool has_cond = (peek_kind() != TOK_SEMI);
         if (has_cond) {
             ExprVal cond = synth_expr();
@@ -2233,7 +2672,7 @@ static void synth_stmt(void) {
         emit_label(lbl_top);
 
         /* Record step tokens, skip to ')' so body synthesizes before step */
-        uint32_t step_pos = s_pos;
+        step_pos = s_pos;
         bool has_step = (peek_kind() != TOK_RPAREN);
         if (has_step) {
             int depth = 0;
