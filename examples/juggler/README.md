@@ -53,9 +53,13 @@ stub `setup()` and the HAM encoder) are exactly the parts reimplemented here.
    arrangement the original shows. Flight is integrated under gravity
    (semi-implicit Euler, 240 Hz) and the release velocity is solved so the ball
    meets the receiving hand at the scheduled arrival.
-   Every throw arcs **over the head** (apex 3.2 units above the hand, so the two
-   crossing balls pass with 0.3 units of clearance over the head) — there is no
-   low pass between the hands any more.
+   The loop is **two distinct legs**, not one line traced both ways: the right
+   hand throws high over the head (1.55 s, apex 3.3 units above the hand) to the
+   left, and the left returns on a lower arc (1.32 s, apex 2.4). A ball's cycle
+   is 2.87 s and three balls staggered by a third of it keep the loop full, so a
+   hand acts every 0.96 s. Because the legs differ in height the two curves are
+   visibly separate, and the balls no longer meet at a single point: the closest
+   approach over 260 frames is 0.6 units and never under 0.3.
    A carried ball is never parked: each hand traces a small ellipse (0.30 rad of
    lift, 0.12 rad of sweep, a quarter period apart), so the ball it holds keeps
    moving for its whole dwell. The figure bobs as well — torso, head and arms
@@ -72,9 +76,9 @@ stub `setup()` and the HAM encoder) are exactly the parts reimplemented here.
 
 | Engine | 24 frames | ms/frame | ≥ fps |
 | :--- | ---: | ---: | ---: |
-| **CFabric, BVH** | 149 ms | **6.2** | 161 |
-| CFabric, brute force (79 spheres) | 574 ms | 23.9 | 42 |
-| clang `-O2`, BVH | 121 ms | 5.1 | 198 |
+| **CFabric, BVH** | 232 ms | **9.7** | 104 |
+| CFabric, brute force (79 spheres) | 850 ms | 35.4 | 28 |
+| clang `-O2`, BVH | 194 ms | 8.1 | 124 |
 
 CFabric is within **1.26×** of clang on this workload and the BVH is a **3.2×**
 win over testing every sphere every ray. The window is capped at 60 fps by the

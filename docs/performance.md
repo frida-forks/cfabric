@@ -202,12 +202,12 @@ new and is the only reason the scene is realtime.
 
 | Engine | 24 frames | ms/frame | equivalent fps |
 | :--- | ---: | ---: | ---: |
-| **CFabric, BVH** | 149 ms | **6.2** | 161 |
-| CFabric, brute force (79 spheres) | 574 ms | 23.9 | 42 |
-| clang `-O2`, BVH | 121 ms | 5.1 | 198 |
+| **CFabric, BVH** | 232 ms | **9.7** | 104 |
+| CFabric, brute force (79 spheres) | 850 ms | 35.4 | 28 |
+| clang `-O2`, BVH | 194 ms | 8.1 | 124 |
 
-CFabric is within **1.23×** of clang on a recursive f64 renderer, and the BVH is
-**3.9×** faster than testing all 79 spheres per ray. The acceleration is
+CFabric is within **1.20×** of clang on a recursive f64 renderer, and the BVH is
+**3.7×** faster than testing all 79 spheres per ray. The acceleration is
 observation-only: `--brute` and BVH produce bit-identical framebuffers, asserted
 in `tests/test_juggler.py`.
 

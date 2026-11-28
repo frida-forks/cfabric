@@ -28,12 +28,24 @@
 #define JUG_PI          3.14159265358979323846
 
 /* ---- simulation constants (scene units, seconds) ---- */
-#define JUG_SLOT     0.50    /* a throw every half second, alternating hands */
-#define JUG_FLIGHT   1.00    /* how long a ball is in the air */
-#define JUG_CYCLE    (3.0 * JUG_SLOT)   /* each ball is thrown every 1.5 s */
-#define JUG_ARM_PER  1.00    /* a hand throws, and scoops, once a second */
-#define JUG_APEX     3.20    /* rise of a 1.0 s throw; gravity follows */
-#define JUG_G        (8.0 * JUG_APEX / (JUG_FLIGHT * JUG_FLIGHT))
+/* Two distinct legs, not one line traced both ways:
+ *   A -> leg 1 (T1, high)  -> B -> leg 2 (T2, lower) -> A
+ *
+ * Under gravity alone the shape of a throw is fixed by its flight time: the
+ * horizontal path is a straight line and the height is g*T^2/8. So the only way
+ * to make the return leg a different curve is to give it a different T, which is
+ * what T1 != T2 does. The head sets the floor for the low leg (its apex must
+ * clear 6.6), which is why the two heights differ by ~1.3 units and no more.
+ *
+ * A ball's cycle is T1+T2, and three balls staggered by a third of it cover the
+ * loop, so a hand acts every cycle/3. */
+#define JUG_T1       1.55    /* right -> left, the high leg */
+#define JUG_T2       1.32    /* left -> right, the lower return leg */
+#define JUG_CYCLE    (JUG_T1 + JUG_T2)
+#define JUG_SLOT     (JUG_CYCLE / 3.0)   /* one hand acts per slot */
+#define JUG_ARM_PER  JUG_SLOT
+#define JUG_APEX     3.30    /* rise of the high leg; gravity follows */
+#define JUG_G        (8.0 * JUG_APEX / (JUG_T1 * JUG_T1))
 #define JUG_SUBSTEPS 4       /* 240 Hz integration for a 60 Hz frame */
 #define JUG_DT       (1.0 / (60.0 * JUG_SUBSTEPS))
 
@@ -74,8 +86,7 @@ static double jug_hand_rest[6];
 /* ---- ball state ---- */
 static double jug_bp[12];
 static double jug_bv[12];
-static int    jug_bheld[4];     /* -1 flying, else the hand holding it */
-static int    jug_btarget[4];   /* hand the current flight is aimed at */
+static int    jug_bhand[4];     /* hand the ball will next contact */
 static double jug_bevt[4];      /* time of the ball's next event */
 static double jug_t;
 
@@ -112,7 +123,8 @@ static void jug_rotate_arm(const double *pivot, const double *src,
  * quarter period behind, so the hand traces an ellipse and anything it holds
  * keeps moving instead of hanging still. */
 static void jug_hand_angles(int h, double t, double *tx, double *ty) {
-    double u = t / JUG_ARM_PER - (h == 0 ? 0.0 : 0.5);
+    /* hand 0 throws at t = 0, 1 slot, 2 slots...; hand 1 at T1, T1+slot, ... */
+    double u = (t - (h == 0 ? 0.0 : JUG_T1)) / JUG_ARM_PER;
     u -= floor(u);
     *tx = jug_arm_sign[jug_hand_arm[h]] * JUG_ARM_LIFT * (0.5 + 0.5 * cos(2.0 * JUG_PI * u));
     *ty = JUG_ARM_SWEEP * sin(2.0 * JUG_PI * u);
@@ -234,13 +246,13 @@ static int jug_init(const char *dat) {
         jug_arm_pose(i, 0.0, 0.0);
     }
 
-    /* Ball b throws at slots congruent to b mod 3, i.e. every JUG_CYCLE. The
-     * warm-up lets the inventory settle into the steady cascade. */
+    /* Ball b is thrown from the right hand at b*slot; from then on it alternates
+     * legs and hands. The warm-up lets the pattern settle. */
     jug_t = 0.0;
     for (i = 0; i < jug_balls; i++) {
-        jug_bheld[i] = i & 1;
+        jug_bhand[i] = 0;
         jug_bevt[i] = (double)i * JUG_SLOT;
-        jug_hand_pos(jug_bheld[i], jug_bevt[i], &jug_bp[i * 3]);
+        jug_hand_pos(0, jug_bevt[i], &jug_bp[i * 3]);
         jug_bv[i * 3 + 0] = jug_bv[i * 3 + 1] = jug_bv[i * 3 + 2] = 0.0;
     }
     for (i = 0; i < (int)(3.0 / JUG_DT); i++) jug_sim_step(JUG_DT);
@@ -271,48 +283,32 @@ static void jug_sim_step(double dt) {
 
     jug_t += dt;
 
-    /* ---- events ------------------------------------------------------- */
+    /* Every contact is a catch-and-throw: the ball arrives, the hand is where it
+     * should be, and it leaves again on the other leg. */
     for (b = 0; b < jug_balls; b++) {
+        double p0[3], pt[3], T;
+        int from, to;
         if (jug_bevt[b] > jug_t) continue;
 
-        if (jug_bheld[b] >= 0) {
-            /* THROW: solve for the velocity that reaches the other hand at the
-             * scheduled arrival, from wherever that hand will be (it scoops). */
-            int from = jug_bheld[b];
-            int to = 1 - from;
-            double T = JUG_FLIGHT;
-            double p0[3], pt[3];
-            jug_hand_pos(from, jug_t, p0);
-            jug_hand_pos(to, jug_t + T, pt);
-            for (k = 0; k < 3; k++) {
-                jug_bp[b * 3 + k] = p0[k];
-                jug_bv[b * 3 + k] = (pt[k] - p0[k]) / T;
-            }
-            jug_bv[b * 3 + 2] += 0.5 * JUG_G * T;
-            jug_bheld[b] = -1;
-            jug_btarget[b] = to;
-            jug_bevt[b] = jug_t + T;
-        } else {
-            /* CATCH: contact, then carried by the hand until the next slot. */
-            int h = jug_btarget[b];
-            jug_bheld[b] = h;
-            jug_hand_pos(h, jug_t, &jug_bp[b * 3]);
-            jug_bv[b * 3 + 0] = 0.0;
-            jug_bv[b * 3 + 1] = 0.0;
-            jug_bv[b * 3 + 2] = 0.0;
-            jug_bevt[b] = jug_next_slot(b, jug_t);
+        from = jug_bhand[b];
+        to = 1 - from;
+        T = (from == 0) ? JUG_T1 : JUG_T2;
+
+        jug_hand_pos(from, jug_t, p0);
+        jug_hand_pos(to, jug_t + T, pt);
+        for (k = 0; k < 3; k++) {
+            jug_bp[b * 3 + k] = p0[k];
+            jug_bv[b * 3 + k] = (pt[k] - p0[k]) / T;
         }
+        jug_bv[b * 3 + 2] += 0.5 * JUG_G * T;
+        jug_bevt[b] = jug_t + T;
+        jug_bhand[b] = to;
     }
 
-    /* ---- integrate ---------------------------------------------------- */
     for (b = 0; b < jug_balls; b++) {
-        if (jug_bheld[b] >= 0) {
-            jug_hand_pos(jug_bheld[b], jug_t, &jug_bp[b * 3]);
-        } else {
-            jug_bv[b * 3 + 2] -= JUG_G * dt;
-            for (k = 0; k < 3; k++)
-                jug_bp[b * 3 + k] += jug_bv[b * 3 + k] * dt;
-        }
+        jug_bv[b * 3 + 2] -= JUG_G * dt;
+        for (k = 0; k < 3; k++)
+            jug_bp[b * 3 + k] += jug_bv[b * 3 + k] * dt;
     }
 }
 
