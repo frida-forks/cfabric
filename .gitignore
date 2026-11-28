@@ -11,3 +11,5 @@ examples/*.ppm
 __pycache__/
 *.pyc
 .DS_Store
+tigr_cocoa
+tigr_sdl

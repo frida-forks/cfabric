@@ -5,10 +5,15 @@
  * and the tigr cart (juggler_cart.c, used by the Cocoa/SDL window). Keeping the
  * render loop in one place is what makes the two agree bit for bit.
  *
- * The pattern is a three-ball cascade. A throw happens every 0.5 s, alternating
- * hands; each ball flies for 1.0 s and is then carried for 0.5 s until its next
- * throw. At the instant of a throw that puts one ball at each hand and the third
- * at the top of its arc, which is the shape the original shows.
+ * All three balls run one closed circuit, one after the other:
+ *
+ *   right hand -- low direct pass --> left hand -- high arc over the head --> ...
+ *
+ * The two legs are different curves (0.7 s low across the front, 1.7 s over the
+ * head), and the balls are staggered by a third of the 2.4 s lap, which strings
+ * them evenly around the loop: at any instant one ball is crossing low, one is
+ * climbing from the left hand and one is near the top of the arc. Every ball is
+ * at a different phase of the same lap, so no two can ever meet.
  *
  * A ball in a hand is not parked: the hand traces a small ellipse (lift + sweep)
  * on every beat and the ball follows it. Flight is integrated under gravity at
@@ -28,24 +33,26 @@
 #define JUG_PI          3.14159265358979323846
 
 /* ---- simulation constants (scene units, seconds) ---- */
-/* Two distinct legs, not one line traced both ways:
- *   A -> leg 1 (T1, high)  -> B -> leg 2 (T2, lower) -> A
+/* One closed circuit in two legs:
+ *   A -> low direct pass (T_LOW,  across the front of the figure) -> B
+ *   B -> high arc        (T_HIGH, over the head)                   -> A
  *
- * Under gravity alone the shape of a throw is fixed by its flight time: the
- * horizontal path is a straight line and the height is g*T^2/8. So the only way
- * to make the return leg a different, lower curve is to give it a shorter T,
- * which is what T2 < T1 does. The head sets the floor for the low leg (its apex
- * must clear z = 6.6), which is why the return apex is 2.05 and no lower.
+ * Under gravity the shape of a throw is fixed by its flight time (height
+ * g*T^2/8), so the two legs of the loop are two different curves simply
+ * because T_HIGH != T_LOW. The high leg rises 3.1 units above the hand and
+ * clears the head (top z 6.6); the low leg rises only ~0.5 and crosses in
+ * front of the chest and chin, both hands being ~1 unit in front of the body.
  *
- * A ball's cycle is T1+T2, and three balls staggered by a third of it cover the
- * loop, so a hand acts every cycle/3. */
-#define JUG_T1       1.55    /* right -> left, the high leg */
-#define JUG_T2       1.26    /* left -> right, the low return leg (head clearance floor) */
-#define JUG_CYCLE    (JUG_T1 + JUG_T2)
+ * A ball's lap is T_LOW + T_HIGH, and three balls staggered by a third of it
+ * string the loop, so a hand acts every cycle/3. Because every ball is at a
+ * different phase of the same lap, two balls can never meet. */
+#define JUG_T_LOW    0.70    /* right -> left: the direct pass */
+#define JUG_T_HIGH   1.70    /* left -> right: over the head */
+#define JUG_CYCLE    (JUG_T_LOW + JUG_T_HIGH)
 #define JUG_SLOT     (JUG_CYCLE / 3.0)   /* one hand acts per slot */
 #define JUG_ARM_PER  JUG_SLOT
 #define JUG_APEX     3.10    /* rise of the high leg; gravity follows */
-#define JUG_G        (8.0 * JUG_APEX / (JUG_T1 * JUG_T1))
+#define JUG_G        (8.0 * JUG_APEX / (JUG_T_HIGH * JUG_T_HIGH))
 #define JUG_SUBSTEPS 4       /* 240 Hz integration for a 60 Hz frame */
 #define JUG_DT       (1.0 / (60.0 * JUG_SUBSTEPS))
 
@@ -123,8 +130,8 @@ static void jug_rotate_arm(const double *pivot, const double *src,
  * quarter period behind, so the hand traces an ellipse and anything it holds
  * keeps moving instead of hanging still. */
 static void jug_hand_angles(int h, double t, double *tx, double *ty) {
-    /* hand 0 throws at t = 0, 1 slot, 2 slots...; hand 1 at T1, T1+slot, ... */
-    double u = (t - (h == 0 ? 0.0 : JUG_T1)) / JUG_ARM_PER;
+    /* hand 0 throws at t = 0, 1 slot, 2 slots...; hand 1 at T_LOW, +slot, ... */
+    double u = (t - (h == 0 ? 0.0 : JUG_T_LOW)) / JUG_ARM_PER;
     u -= floor(u);
     *tx = jug_arm_sign[jug_hand_arm[h]] * JUG_ARM_LIFT * (0.5 + 0.5 * cos(2.0 * JUG_PI * u));
     *ty = JUG_ARM_SWEEP * sin(2.0 * JUG_PI * u);
@@ -272,12 +279,6 @@ static void jug_pose_reset(void) {
 }
 
 /* First slot strictly after t with index congruent to b mod 3. */
-static double jug_next_slot(int b, double t) {
-    double s = floor(t / JUG_SLOT) + 1.0;
-    while (((long)s) % 3 != (long)b) s += 1.0;
-    return s * JUG_SLOT;
-}
-
 static void jug_sim_step(double dt) {
     int b, k;
 
@@ -292,7 +293,7 @@ static void jug_sim_step(double dt) {
 
         from = jug_bhand[b];
         to = 1 - from;
-        T = (from == 0) ? JUG_T1 : JUG_T2;
+        T = (from == 0) ? JUG_T_LOW : JUG_T_HIGH;
 
         jug_hand_pos(from, jug_t, p0);
         jug_hand_pos(to, jug_t + T, pt);

@@ -47,23 +47,23 @@ stub `setup()` and the HAM encoder) are exactly the parts reimplemented here.
    `juggler_cli --dat-camera` still renders Graham's exact still view.
 4. **The animation is ours, and it is simulated.** The 24 per-frame scene files
    of the original were never published — only the static `robot.dat` pose.
-   The pattern is a three-ball **cascade**: a throw every 0.5 s alternating
-   hands, each ball in the air for 1.0 s and then carried for 0.5 s. At a throw
-   that puts one ball in each hand and the third at the top of its arc — the
-   arrangement the original shows. Flight is integrated under gravity
-   (semi-implicit Euler, 240 Hz) and the release velocity is solved so the ball
-   meets the receiving hand at the scheduled arrival.
-   The loop is **two distinct legs**, not one line traced both ways: the right
-   hand throws high over the head (1.55 s, apex 3.1 units above the hand) to the
-   left, and the left returns **lower** (1.26 s, apex 2.05). A ball's cycle is
-   2.81 s and three balls staggered by a third of it keep the loop full, so a
-   hand acts every 0.94 s. The low leg is as low as it can go: its apex must
-   clear the head at z = 6.6. Because the legs differ the two curves are visibly
-   separate and the balls never meet — the closest approach over 260 frames is
-   0.79 units.
-   A carried ball is never parked: each hand traces a small ellipse (0.30 rad of
-   lift, 0.12 rad of sweep, a quarter period apart), so the ball it holds keeps
-   moving for its whole dwell. The figure bobs as well — torso, head and arms
+   All three balls run **one closed circuit, one after the other**: the right
+   hand throws a **low direct pass** across the front of the figure (0.7 s,
+   rising only ~0.5 units, in front of chest and chin — both hands sit about a
+   unit in front of the body), and the left hand returns the ball on a **high
+   arc over the head** (1.7 s, apex 3.1 units above the hand). The balls are
+   staggered by a third of the 2.4 s lap, which strings them evenly around the
+   loop: at any instant one ball is crossing low, one is climbing from the left
+   hand and one is near the top of the arc. Because every ball is at a
+   different phase of the same lap, no two can ever meet — the closest
+   approach over 260 frames is **1.96 units**, a full three ball-diameters.
+   Flight is integrated under gravity (semi-implicit Euler, 240 Hz) and the
+   release velocity is solved so the ball meets the receiving hand at the
+   scheduled arrival.
+   The hands never sit still either: each traces a small ellipse (0.30 rad of
+   lift, 0.12 rad of sweep, a quarter period apart) and peaks exactly on its
+   throw beat, so the catch point — and with it every throw — moves all the
+   time. The figure bobs as well — torso, head and arms
    ride 0.26 units up on every beat — and the **legs bend**: the hip follows the
    bob and the foot stays planted, with a cubic taper down the chain, so the knee
    rises and falls by roughly half the bob. The hands aim the throws from
@@ -77,11 +77,11 @@ stub `setup()` and the HAM encoder) are exactly the parts reimplemented here.
 
 | Engine | 24 frames | ms/frame | ≥ fps |
 | :--- | ---: | ---: | ---: |
-| **CFabric, BVH** | 232 ms | **9.7** | 104 |
-| CFabric, brute force (79 spheres) | 850 ms | 35.4 | 28 |
-| clang `-O2`, BVH | 194 ms | 8.1 | 124 |
+| **CFabric, BVH** | 196 ms | **8.2** | 122 |
+| CFabric, brute force (79 spheres) | 835 ms | 34.8 | 29 |
+| clang `-O2`, BVH | 158 ms | 6.6 | 152 |
 
-CFabric is within **1.26×** of clang on this workload and the BVH is a **3.2×**
+CFabric is within **1.24×** of clang on this workload and the BVH is a **4.3×**
 win over testing every sphere every ray. The window is capped at 60 fps by the
 host's `NSTimer`, so both engines sit at the cap with headroom; the title bar
 shows the achieved rate and the cart's actual render cost.
