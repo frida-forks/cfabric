@@ -59,6 +59,7 @@
 #define CLI_INLINE_CODE   (1u << 3)
 #define CLI_BARE_METAL    (1u << 4)
 #define CLI_VERILOG       (1u << 5)
+#define CLI_ZBB           (1u << 6)   /* RV64 only: use Zbb (cpop/ctz) instead of SWAR */
 
 /* ============================================================================
  * Token Struct (16 bytes)

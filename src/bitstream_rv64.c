@@ -173,6 +173,10 @@ static inline void rv_divu(uint32_t rd, uint32_t r1, uint32_t r2)  { emit32(enc_
 static inline void rv_rem(uint32_t rd, uint32_t r1, uint32_t r2)   { emit32(enc_r(0x01, r2, r1, 6, rd, 0x33)); }
 static inline void rv_remu(uint32_t rd, uint32_t r1, uint32_t r2)  { emit32(enc_r(0x01, r2, r1, 7, rd, 0x33)); }
 
+/* Zbb unary ops live in the OP-IMM space with a fixed 12-bit imm and funct3=001 */
+static inline void rv_cpop(uint32_t rd, uint32_t r1)   { emit32(enc_i(0x602, r1, 1, rd, 0x13)); }
+static inline void rv_ctz(uint32_t rd, uint32_t r1)    { emit32(enc_i(0x601, r1, 1, rd, 0x13)); }
+
 static inline void rv_addi(uint32_t rd, uint32_t r1, int32_t imm)  { emit32(enc_i(imm, r1, 0, rd, 0x13)); }
 static inline void rv_addiw(uint32_t rd, uint32_t r1, int32_t imm) { emit32(enc_i(imm, r1, 0, rd, 0x1B)); }
 static inline void rv_slti(uint32_t rd, uint32_t r1, int32_t imm)  { emit32(enc_i(imm, r1, 2, rd, 0x13)); }
@@ -879,9 +883,14 @@ static void emit_one_core_rv64(IPCore *core) {
             break;
         }
         case OP_POPCNT: {
-            /* Branchless 64-bit SWAR popcount (universal RV64IMAFD, no Zbb required!) */
             uint32_t rs = load_int_op(n->in0, RV_T0);
             uint32_t rd = dst_int_reg(n, RV_T0);
+            if (g_cf.cli_flags & CLI_ZBB) {
+                rv_cpop(rd, rs); /* Zbb: 1 instruction instead of the 16-instruction SWAR */
+                store_int_dst(n, rd);
+                break;
+            }
+            /* Branchless 64-bit SWAR popcount (universal RV64IMAFD, no Zbb required!) */
             rv_mv(rd, rs);
             rv_srli(RV_T1, rd, 1);
             rv_mov_imm64(RV_T2, 0x5555555555555555ULL);
@@ -903,9 +912,14 @@ static void emit_one_core_rv64(IPCore *core) {
             break;
         }
         case OP_CTZ: {
-            /* Universal RV64I 64-bit count trailing zeros (returns 64 when input == 0) */
             uint32_t rs = load_int_op(n->in0, RV_T0);
             uint32_t rd = dst_int_reg(n, RV_T0);
+            if (g_cf.cli_flags & CLI_ZBB) {
+                rv_ctz(rd, rs); /* Zbb ctz: returns 64 for 0, matching __builtin_ctzll */
+                store_int_dst(n, rd);
+                break;
+            }
+            /* Universal RV64I 64-bit count trailing zeros (returns 64 when input == 0) */
             /* Binary search on lowest set bit: x &= -x, then popcnt(x - 1)!
              * Wait: if rs == 0, x = 0, x - 1 = ~0, popcnt(~0) = 64!
              * And if rs != 0, (rs & -rs) - 1 has exactly ctz(rs) trailing 1-bits -> popcnt = ctz(rs)! */

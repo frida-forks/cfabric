@@ -49,15 +49,15 @@ No RISC-V hardware is available here, so every engine is booted as a freestandin
 | **Mandelbrot 240×160** | 10.46M | **8.21M** | **8.21M** | 9.19M | 9.19M |
 | **Collatz 1..100k** | 90.10M | **47.00M** | 48.88M | 61.60M | 61.60M |
 | **Prime Sieve N=1M** | **14.15M** | 17.62M | 14.99M | 15.50M | 15.50M |
+| **Sudoku MRV (3 hard)** | 28.99M | 16.79M | **16.11M** | 18.92M | 18.16M |
 | **`fib(30)`** | 37.70M | **18.25M** | 18.98M | 30.45M | 30.45M |
 | **Raytracer 320×200 (`f64`)** | 36.41M | 29.48M | **24.99M** | 28.42M | 28.42M |
-| **Sudoku MRV (3 hard)** | 28.99M | 16.79M | **16.11M** | 18.92M | 18.16M |
 | **Sudoku DLX+FC (4 hard)** | 64.47M | 46.84M | **37.10M** | 70.64M | 66.79M |
 | **Merge Sort N=100k** | 38.93M | 32.53M | **31.56M** | 35.48M | 32.92M |
 | **Quick Sort N=100k** | 20.55M | **16.60M** | 16.64M | 16.70M | 16.71M |
 | **Geometric Mean** | 31.12M | **22.62M** | **21.28M** | 26.30M | 25.80M |
 
-CFabric lands within **1.18× of Clang `-O2`** and **1.38× of GCC `-O2`** on instructions retired, **wins Prime Sieve outright**, compiles **20×–57× faster** (4.3 ms vs 89 ms / 251 ms), and all five engines produce **bit-identical checksums on 9/9 benchmarks**. Because RV64IMAFD has no `csel`, if-conversion is disabled for this target and `?:` lowers to a real branch (Collatz −30%, Merge Sort −22% versus eager MUX synthesis). Full methodology, image-size table and caveats: [`docs/performance.md`](docs/performance.md#4-risc-v-64-bit-rv64imafd--bare-metal-qemu-matrix); reproduce with `make bench-rv64`.
+CFabric lands within **1.18× of Clang `-O2`** and **1.38× of GCC `-O2`** on instructions retired, **wins Prime Sieve outright**, compiles **20×–57× faster** (4.3 ms vs 89 ms / 251 ms), and all five engines produce **bit-identical checksums on 9/9 benchmarks**. Because RV64IMAFD has no `csel`, if-conversion is disabled for this target and `?:` lowers to a real branch (Collatz −30%, Merge Sort −22% versus eager MUX synthesis). The optional `--zbb` profile replaces the 24-instruction SWAR `popcount`/`ctz` with single `cpop`/`ctz` instructions (**−70%** on bit-manipulation code, beating the ARM64 build of the same source). Full methodology, image-size table and caveats: [`docs/performance.md`](docs/performance.md#4-risc-v-64-bit-rv64imafd--bare-metal-qemu-matrix); reproduce with `make bench-rv64`.
 
 ### Example Programs (end-to-end, ARM64)
 

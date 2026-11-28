@@ -54,6 +54,49 @@ def test_smoke_compile():
     print(f"[RV64] {len(programs)}/{len(programs)} compiled.")
 
 
+def _differential_run(cc, tag, cf_extra, qemu_extra):
+    """Build the shared kernel source with CFabric + a host reference, boot, diff."""
+    with tempfile.TemporaryDirectory() as td:
+        bm_src = os.path.join(RV64_DIR, "rv64_bm_main.c")
+        host_src = os.path.join(RV64_DIR, "rv64_host_main.c")
+        elf = os.path.join(td, "rv64_diff_%s.elf" % tag)
+        ref = os.path.join(td, "rv64_diff_host_%s" % tag)
+
+        r = run([CF, "--bare-metal", "--arch=rv64"] + cf_extra + ["--stats", "-o", elf, bm_src])
+        assert r.returncode == 0, f"[{tag}] RV64 kernel build failed: {r.stderr}"
+        data = open(elf, "rb").read()
+        assert data[0:4] == b"\x7fELF", f"[{tag}] missing ELF header"
+        assert int.from_bytes(data[0x12:0x14], "little") == 243, f"[{tag}] not EM_RISCV"
+        assert int.from_bytes(data[0x18:0x20], "little") == 0x80000000, f"[{tag}] bad entry point"
+        print(f"  [PASS] [{tag}] emitted RV64 differential kernel ({len(data)} bytes)")
+
+        r = run([cc, "-O2", "-std=c99", "-o", ref, host_src, "-lm"])
+        assert r.returncode == 0, f"[{tag}] host reference build failed: {r.stderr}"
+        ref_out = run([ref]).stdout
+
+        q = run([QEMU, "-M", "virt", "-bios", "none", "-m", "128M", "-nographic"]
+                + qemu_extra + ["-kernel", elf], timeout=30)
+        bm_out = q.stdout
+
+        ref_lines = [l for l in ref_out.splitlines() if l.startswith("t") or l == "DONE"]
+        bm_lines = [l for l in bm_out.splitlines() if l.startswith("t") or l == "DONE"]
+        assert bm_lines and bm_lines[-1] == "DONE", (
+            f"[{tag}] RV64 kernel did not finish:\nstdout={bm_out!r}\nstderr={q.stderr!r}"
+        )
+        assert len(bm_lines) == len(ref_lines), (
+            f"[{tag}] line count mismatch: rv64={len(bm_lines)} host={len(ref_lines)}"
+        )
+        failures = 0
+        for want, got in zip(ref_lines, bm_lines):
+            if want == got:
+                print(f"  [PASS] [{tag}] {want}")
+            else:
+                print(f"  [FAIL] [{tag}] rv64={got!r} host={want!r}")
+                failures += 1
+        assert failures == 0, f"[{tag}] {failures} RV64 differential mismatch(es)"
+        return len(ref_lines) - 1
+
+
 def test_differential():
     print("\n=== RV64 Bare-Metal Differential Suite (24 kernels) ===")
     cc = host_cc()
@@ -64,47 +107,14 @@ def test_differential():
         print("  [SKIP] qemu-system-riscv64 not installed")
         return
 
-    bm_src = os.path.join(RV64_DIR, "rv64_bm_main.c")
-    host_src = os.path.join(RV64_DIR, "rv64_host_main.c")
+    n = _differential_run(cc, "rv64gc", [], [])
+    print(f"[RV64] {n}/{n} checksums match clang -O2.")
 
-    with tempfile.TemporaryDirectory() as td:
-        elf = os.path.join(td, "rv64_diff.elf")
-        ref = os.path.join(td, "rv64_diff_host")
-
-        r = run([CF, "--bare-metal", "--arch=rv64", "--stats", "-o", elf, bm_src])
-        assert r.returncode == 0, f"RV64 kernel build failed: {r.stderr}"
-        data = open(elf, "rb").read()
-        assert data[0:4] == b"\x7fELF", "missing ELF header"
-        assert int.from_bytes(data[0x12:0x14], "little") == 243, "not EM_RISCV"
-        assert int.from_bytes(data[0x18:0x20], "little") == 0x80000000, "bad entry point"
-        print(f"  [PASS] emitted RV64 differential kernel ({len(data)} bytes)")
-
-        r = run([cc, "-O2", "-std=c99", "-o", ref, host_src, "-lm"])
-        assert r.returncode == 0, f"host reference build failed: {r.stderr}"
-        ref_out = run([ref]).stdout
-
-        q = run([QEMU, "-M", "virt", "-bios", "none", "-m", "128M",
-                 "-nographic", "-kernel", elf], timeout=30)
-        bm_out = q.stdout
-
-        ref_lines = [l for l in ref_out.splitlines() if l.startswith("t") or l == "DONE"]
-        bm_lines = [l for l in bm_out.splitlines() if l.startswith("t") or l == "DONE"]
-        assert bm_lines and bm_lines[-1] == "DONE", (
-            f"RV64 kernel did not finish:\nstdout={bm_out!r}\nstderr={q.stderr!r}"
-        )
-        assert len(bm_lines) == len(ref_lines), (
-            f"line count mismatch: rv64={len(bm_lines)} host={len(ref_lines)}"
-        )
-
-        failures = 0
-        for want, got in zip(ref_lines, bm_lines):
-            if want == got:
-                print(f"  [PASS] {want}")
-            else:
-                print(f"  [FAIL] rv64={got!r} host={want!r}")
-                failures += 1
-        assert failures == 0, f"{failures} RV64 differential mismatch(es)"
-        print(f"[RV64] {len(ref_lines) - 1}/{len(ref_lines) - 1} checksums match clang -O2.")
+    # Same 24 kernels built for RV64GC + Zbb (cpop/ctz instead of the SWAR
+    # sequences). The ISA profile must not change a single result.
+    print("\n=== RV64 + Zbb Differential Suite ===")
+    n = _differential_run(cc, "rv64gc_zbb", ["--zbb"], ["-cpu", "rv64,zbb=true"])
+    print(f"[RV64+Zbb] {n}/{n} checksums match clang -O2.")
 
 
 def main():

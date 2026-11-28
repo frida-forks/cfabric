@@ -156,10 +156,17 @@ int main(void) {
 # FMA contraction is left at each compiler's default: CFabric always fuses
 # a*b+c into fmadd, so the references must be allowed to as well. All engines
 # still produce bit-identical checksums for every benchmark (verified).
-GCC_FLAGS = ["-march=rv64gc", "-mabi=lp64d", "-mcmodel=medany", "-ffreestanding",
+# --zbb switches the whole run to the RV64GC+Zbb profile: CFabric gets --zbb, the
+# references get -march=rv64gc_zbb, and QEMU is told the CPU has the extension.
+ZBB = "--zbb" in sys.argv
+MARCH = "rv64gc_zbb" if ZBB else "rv64gc"
+CF_FLAGS = ["--bare-metal", "--arch=rv64"] + (["--zbb"] if ZBB else [])
+QEMU_CPU = ["-cpu", "rv64,zbb=true"] if ZBB else []
+
+GCC_FLAGS = ["-march=" + MARCH, "-mabi=lp64d", "-mcmodel=medany", "-ffreestanding",
              "-fno-math-errno", "-fno-common", "-nostdlib",
              "-Wl,--no-warn-rwx-segments", "-T", LINK_LD]
-CLANG_FLAGS = ["--target=riscv64-unknown-elf", "-march=rv64gc", "-mabi=lp64d",
+CLANG_FLAGS = ["--target=riscv64-unknown-elf", "-march=" + MARCH, "-mabi=lp64d",
                "-mcmodel=medany", "-ffreestanding", "-fno-math-errno",
                "-fno-common", "-nostdlib", "-fuse-ld=lld", "-T", LINK_LD]
 
@@ -180,11 +187,11 @@ def build_all(name, kernel_src, td):
     out = {}
 
     elf = os.path.join(td, "cf.elf")
-    run([CF, "--bare-metal", "--arch=rv64", "-o", elf, src])   # warm-up
+    run([CF] + CF_FLAGS + ["-o", elf, src])   # warm-up
     times = []
     for _ in range(3):
         t0 = time.perf_counter()
-        r = run([CF, "--bare-metal", "--arch=rv64", "-o", elf, src])
+        r = run([CF] + CF_FLAGS + ["-o", elf, src])
         times.append((time.perf_counter() - t0) * 1000.0)
     if r.returncode != 0:
         raise RuntimeError(f"CFabric build failed: {r.stderr}")
@@ -244,7 +251,7 @@ def run_ticks(elf, repeat=2):
     vals = []
     for _ in range(repeat):
         r = run([QEMU, "-M", "virt", "-bios", "none", "-nographic",
-                 "-icount", "shift=0", "-kernel", elf], timeout=300)
+                 "-icount", "shift=0"] + QEMU_CPU + ["-kernel", elf], timeout=300)
         m = re.search(r"^(0x[0-9a-f]+) (0x[0-9a-f]+)$", r.stdout, re.M)
         if not m:
             raise RuntimeError(f"no measurement from {os.path.basename(elf)}: "
@@ -266,6 +273,7 @@ def main():
         return 1
 
     os.makedirs(BUILD, exist_ok=True)
+    print("profile: %s (CFabric %s)" % (MARCH, " ".join(CF_FLAGS)))
     engines = None
     rows = []
     agree = 0

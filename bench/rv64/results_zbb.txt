@@ -1,0 +1,63 @@
+profile: rv64gc_zbb (CFabric --bare-metal --arch=rv64 --zbb)
+  Mandelbrot 240x160         CFabric   10,462,100 insn   GCC -O2=8,205,500  GCC -O3=8,205,500  Clang -O2=9,194,200  Clang -O3=9,194,200
+  Collatz 1..100k            CFabric   90,095,600 insn   GCC -O2=47,001,200  GCC -O3=48,882,300  Clang -O2=61,599,000  Clang -O3=61,599,000
+  Prime Sieve N=1M           CFabric   14,151,500 insn   GCC -O2=17,618,400  GCC -O3=14,993,400  Clang -O2=15,496,900  Clang -O3=15,496,900
+  fib(30)                    CFabric   37,695,500 insn   GCC -O2=18,251,300  GCC -O3=18,981,100  Clang -O2=30,449,900  Clang -O3=30,449,900
+  Raytracer 320x200 (f64)    CFabric   36,406,500 insn   GCC -O2=29,480,400  GCC -O3=24,991,000  Clang -O2=28,417,600  Clang -O3=28,417,600
+  Sudoku MRV (3 hard)        CFabric   23,780,300 insn   GCC -O2=13,834,100  GCC -O3=13,154,800  Clang -O2=18,655,500  Clang -O3=17,901,100
+  Sudoku DLX+FC (4 hard)     CFabric   64,472,700 insn   GCC -O2=46,841,100  GCC -O3=37,101,000  Clang -O2=69,509,700  Clang -O3=65,505,500
+  Merge Sort N=100k          CFabric   38,934,300 insn   GCC -O2=32,526,500  GCC -O3=31,562,500  Clang -O2=33,554,300  Clang -O3=30,989,500
+  Quick Sort N=100k          CFabric   20,550,000 insn   GCC -O2=16,582,300  GCC -O3=16,617,900  Clang -O2=16,663,800  Clang -O3=16,663,800
+
+### Instructions retired per kernel invocation (lower is better)
+
+| Benchmark | CFabric | GCC -O2 | GCC -O3 | Clang -O2 | Clang -O3 | CFabric vs best |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| Mandelbrot 240x160 | 10,462,100 | **8,205,500** | **8,205,500** | 9,194,200 | 9,194,200 | 1.275 |
+| Collatz 1..100k | 90,095,600 | **47,001,200** | 48,882,300 | 61,599,000 | 61,599,000 | 1.917 |
+| Prime Sieve N=1M | **14,151,500** | 17,618,400 | 14,993,400 | 15,496,900 | 15,496,900 | 1.000 |
+| fib(30) | 37,695,500 | **18,251,300** | 18,981,100 | 30,449,900 | 30,449,900 | 2.065 |
+| Raytracer 320x200 (f64) | 36,406,500 | 29,480,400 | **24,991,000** | 28,417,600 | 28,417,600 | 1.457 |
+| Sudoku MRV (3 hard) | 23,780,300 | 13,834,100 | **13,154,800** | 18,655,500 | 17,901,100 | 1.808 |
+| Sudoku DLX+FC (4 hard) | 64,472,700 | 46,841,100 | **37,101,000** | 69,509,700 | 65,505,500 | 1.738 |
+| Merge Sort N=100k | 38,934,300 | 32,526,500 | 31,562,500 | 33,554,300 | **30,989,500** | 1.256 |
+| Quick Sort N=100k | 20,550,000 | **16,582,300** | 16,617,900 | 16,663,800 | 16,663,800 | 1.239 |
+
+### Loadable image size, bytes (lower is better)
+
+| Benchmark | CFabric | GCC -O2 | GCC -O3 | Clang -O2 | Clang -O3 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Mandelbrot 240x160 | 2,024 | 361 | 825 | 715 | 975 |
+| Collatz 1..100k | 1,760 | 337 | 865 | 593 | 849 |
+| Prime Sieve N=1M | 2,272 | 433 | 1,096 | 821 | 1,099 |
+| fib(30) | 1,848 | 985 | 1,537 | 525 | 789 |
+| Raytracer 320x200 (f64) | 6,064 | 2,432 | 4,048 | 2,644 | 2,936 |
+| Sudoku MRV (3 hard) | 10,728 | 1,713 | 5,985 | 3,893 | 5,775 |
+| Sudoku DLX+FC (4 hard) | 14,888 | 5,753 | 16,441 | 8,575 | 12,715 |
+| Merge Sort N=100k | 2,936 | 881 | 2,513 | 1,227 | 1,505 |
+| Quick Sort N=100k | 2,712 | 729 | 1,233 | 1,105 | 1,375 |
+
+### Compile time, ms (lower is better)
+
+| Benchmark | CFabric | GCC -O2 | GCC -O3 | Clang -O2 | Clang -O3 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Mandelbrot 240x160 | 3.6 | 141.8 | 68.1 | 268.6 | 210.4 |
+| Collatz 1..100k | 3.1 | 55.7 | 66.1 | 208.0 | 213.8 |
+| Prime Sieve N=1M | 3.5 | 58.8 | 70.6 | 212.5 | 216.0 |
+| fib(30) | 3.2 | 78.4 | 87.4 | 213.3 | 212.5 |
+| Raytracer 320x200 (f64) | 4.4 | 91.4 | 116.6 | 222.1 | 215.9 |
+| Sudoku MRV (3 hard) | 4.1 | 86.1 | 146.6 | 230.0 | 233.5 |
+| Sudoku DLX+FC (4 hard) | 5.6 | 259.4 | 524.4 | 280.9 | 326.5 |
+| Merge Sort N=100k | 4.0 | 85.4 | 180.9 | 230.7 | 221.8 |
+| Quick Sort N=100k | 3.9 | 75.4 | 76.2 | 214.3 | 221.2 |
+
+### Geometric mean
+
+| Metric | CFabric | GCC -O2 | GCC -O3 | Clang -O2 | Clang -O3 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Instructions | 30442562 | 22139259 | 20804839 | 26040742 | 25524739 |
+| Image bytes | 3651 | 975 | 2251 | 1409 | 1898 |
+| Compile ms | 3.88 | 92.12 | 114.68 | 229.92 | 228.04 |
+
+Checksums identical across all 5 engines: 9/9 benchmarks
+CFabric instructions vs GCC -O2: 1.375x; vs Clang -O2: 1.169x (1.000 = parity, <1 = CFabric needs fewer instructions)

@@ -121,6 +121,23 @@ There is no RISC-V hardware and no `qemu-riscv64` user-mode emulator on this hos
 4. **Images are larger (3.7× GCC `-O2`, 2.6× Clang `-O2` on the geomean)** because every CFabric image carries the fixed 128-byte M-mode stub, a per-module deduplicated 8-byte literal/FP pool, and no cross-function specialization; the gap narrows against `-O3` (1.63×) and CFabric is **smaller than GCC `-O3` on Sudoku DLX+FC**.
 5. **Compile+link is 20× faster than GCC `-O2` and 57× faster than Clang `-O2`** end-to-end, with all five engines producing bit-identical results.
 
+### 4.5 Optional RV64GC+Zbb profile (`--zbb`)
+
+The baseline above is RV64IMAFD (RV64GC), which has no bit-manipulation extension, so `__builtin_popcountll` becomes a 24-instruction SWAR sequence and `ctz` derives from it. With `--zbb` (CFabric) / `-march=rv64gc_zbb` (references) / `-cpu rv64,zbb=true` (QEMU) those become single `cpop` / `ctz` instructions.
+
+| Measurement | RV64GC | RV64GC + Zbb | Change |
+| :--- | ---: | ---: | ---: |
+| `popcount`+`ctz` probe (200k iterations) | 12.00M insn | **3.59M insn** | **−70%** |
+| Sudoku MRV (3 hard) — CFabric | 28.99M | **23.78M** | −18% |
+| Sudoku MRV — GCC `-O3` | 16.11M | 13.15M | −18% |
+| All 9 kernels (CFabric geomean) | 31.12M | **30.44M** | −2% |
+| CFabric vs GCC `-O2` (geomean) | 1.376× | 1.375× | — |
+| CFabric vs Clang `-O2` (geomean) | 1.183× | **1.169×** | |
+
+Two things are worth noting. First, the probe now runs **faster than the same source on ARM64** (3.59M vs 4.60M instructions) — the 2.6× bit-manipulation penalty measured in §4.4 is gone. Second, the *relative* position barely moves (Sudoku stays at 1.81×) because GCC and Clang use `cpop` in this profile as well, and because they were paying the same SWAR cost in the baseline — a useful reminder that a symmetric ISA cost never explains a cross-compiler gap. The 24-kernel differential suite is run in both profiles and produces **bit-identical checksums**, including the `ctz(0) = 64` edge case.
+
+Full Zbb run: [`bench/rv64/results_zbb.txt`](../bench/rv64/results_zbb.txt) (`python3 bench/rv64/benchmark_rv64.py --zbb`).
+
 > **Caveat:** these are **instructions retired**, not cycles. RV64 cores vary widely in width/IPC, and branch mispredictions are not modelled — which *understates* the branchless Collatz result and *overstates* the branchy references. Treat the table as a deterministic code-quality metric, not as wall-clock time. No RV64 column appears in sections 1–3 for the same reason: there is no hardware to time on.
 
 ---
