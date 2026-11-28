@@ -4472,9 +4472,13 @@ static void parse_glob_init_into(uint32_t data_off, CType *ty) {
                 expect_tok(TOK_RBRACK, "']' in array designator");
                 expect_tok(TOK_ASSIGN, "'=' after array designator");
             }
-            if (ty_is_struct(ety) && peek_kind() == TOK_LBRACE) {
+            if ((ty_is_struct(ety) || ety.is_array) && peek_kind() == TOK_LBRACE) {
+                /* Nested braces: aggregates of aggregates (2-D arrays, structs). */
                 CType ety_copy = ety;
                 parse_glob_init_into(data_off + idx * esz, &ety_copy);
+            } else if (ety.is_array) {
+                cf_die((int)cur_line(),
+                       "flat initializer for a multi-dimensional array; use nested braces");
             } else {
                 parse_glob_scalar_init(data_off + idx * esz, ety);
             }

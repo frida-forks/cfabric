@@ -16,6 +16,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CART_HASHES = {}   # cart -> {host: hash}, compared across hosts
 CF = os.path.join(ROOT, "cfabric")
 DEMO = os.path.join(ROOT, "examples", "tigr", "tigr_demo.c")
 
@@ -90,6 +91,15 @@ def test_sdl_host_headless():
         line = [l for l in r.stdout.splitlines() if l.startswith("tigr_sdl headless")]
         assert line, f"no output: {r.stdout!r}"
         print(f"  [PASS] {line[0]}")
+        CART_HASHES.setdefault("tigr_cart.c", {})["sdl"] = line[0].split("hash=")[1]
+
+        # Animated cart with persistent game state (auto-playing Pong).
+        r = run([binp, "600", "--cart", "tigr_pong.c"], cwd=td)
+        assert r.returncode == 0, f"pong run failed: {r.stderr[:400]}"
+        line = [l for l in r.stdout.splitlines() if l.startswith("tigr_sdl headless")]
+        assert line, f"no pong output: {r.stdout!r}"
+        print(f"  [PASS] pong {line[0]}")
+        CART_HASHES.setdefault("tigr_pong.c", {})["sdl"] = line[0].split("hash=")[1]
 
 
 def png_first_pixel_rgb(path):
@@ -189,6 +199,14 @@ def test_cocoa_host_headless():
         line = [l for l in r.stdout.splitlines() if l.startswith("tigr_cocoa headless")]
         assert line, f"no output: {r.stdout!r}"
         print(f"  [PASS] {line[0]}")
+        CART_HASHES.setdefault("tigr_cart.c", {})["cocoa"] = line[0].split("hash=")[1]
+
+        r = run([binp, "600", "--cart", "tigr_pong.c"], cwd=td)
+        assert r.returncode == 0, f"pong run failed: {r.stderr[:400]}"
+        line = [l for l in r.stdout.splitlines() if l.startswith("tigr_cocoa headless")]
+        assert line, f"no pong output: {r.stdout!r}"
+        print(f"  [PASS] pong {line[0]}")
+        CART_HASHES.setdefault("tigr_pong.c", {})["cocoa"] = line[0].split("hash=")[1]
 
         # Y-orientation: the Cocoa presentation must keep tigr's row 0 at the top,
         # i.e. match what the SDL host uploads (SDL_UpdateTexture is top-down).
@@ -201,12 +219,26 @@ def test_cocoa_host_headless():
         print(f"  [PASS] {line[0]}")
 
 
+def test_hosts_agree():
+    print("\n=== TIGR hosts render the same framebuffer ===")
+    checked = 0
+    for cart, hosts in CART_HASHES.items():
+        if len(hosts) == 2:
+            assert hosts["sdl"] == hosts["cocoa"], (
+                f"{cart}: sdl={hosts['sdl']} cocoa={hosts['cocoa']}")
+            print(f"  [PASS] {cart}: {hosts['sdl']}")
+            checked += 1
+    if checked == 0:
+        print("  [SKIP] need both hosts built")
+
+
 def main():
     test_tigr_demo()
     test_sdl_host_headless()
     test_cocoa_host_headless()
     test_cocoa_color_channels()
     test_sdl_color_channels()
+    test_hosts_agree()
     print("\nAll TIGR tests passed!")
     sys.exit(0)
 

@@ -53,7 +53,10 @@ int main(int argc, char **argv) {
         return rc;
     }
 
-    frame_fn frame = (frame_fn)tigr_build_cart(TIGR_DIR);
+    const char *cart = NULL;
+    for (int i = 1; i + 1 < argc; i++)
+        if (strcmp(argv[i], "--cart") == 0) cart = argv[i + 1];
+    frame_fn frame = (frame_fn)tigr_build_cart(TIGR_DIR, cart);
     if (!frame) return 1;
 
     int W = 320, H = 240, SCALE = 3;

@@ -15,7 +15,8 @@ The vendored files are unmodified upstream copies:
 | `tigr_bitmaps.c` | 405 | the rasteriser: clear/fill/line/rect/circle/plot/blit/clip |
 | `tigr_utils.c` | 141 | UTF-8 helpers + `tigrReadFile` |
 | `tigr_demo.c` | 73 | static scene: hash + PPM, diffed against clang in `make test` |
-| `tigr_cart.c` | 89 | animated tigr cart (blits, tint, clip) for the window |
+| `tigr_cart.c` | 89 | animated shapes cart (blits, tint, clip) |
+| `tigr_pong.c` | 175 | **auto-playing Pong**: integer physics, two AI paddles, rect-drawn score |
 | `tigr_sdl.c` | 130 | clang+SDL2 host: compiles the cart with CFabric and blits `Tigr::pix` |
 | `tigr_cocoa.m` | 168 | **no-SDL** native macOS host: AppKit + CoreGraphics only |
 | `tigr_host.h` | 70 | shared cart compiler (concatenates tigr + cart, calls `cf_compile`) |
@@ -29,7 +30,11 @@ make demo-tigr          # rasterise a scene -> tigr_demo.ppm (+ printed FNV hash
 open tigr_demo.ppm      # or: qlmanage -p tigr_demo.ppm
 
 make demo-tigr-cocoa    # native AppKit window - no SDL, no GL, no third-party deps
-make demo-tigr-window   # same cart in an SDL2 window (needs: brew install sdl2)
+make demo-tigr-pong     # auto-playing Pong in the same window
+make demo-tigr-window   # shapes cart in an SDL2 window (needs: brew install sdl2)
+
+./tigr_cocoa --cart tigr_pong.c      # any cart, any host
+./tigr_sdl   --cart tigr_pong.c
 ```
 
 Both hosts build with clang and then **compile `tigr_cart.c` with CFabric at
@@ -53,6 +58,23 @@ clang -O2 -Iinclude -Iexamples/tigr -I/opt/homebrew/include/SDL2 \
 
 `make test` runs `tests/test_tigr.py`, which compiles the demo with both CFabric
 and clang and requires the **hash and the full 230 KB PPM to be byte-identical**.
+
+## Carts
+
+A cart is any C file in this directory exposing `Tigr *frame(unsigned tick)`. The
+host concatenates `tigr.h` + `tigr_internal.h` + `tigr_bitmaps.c` + `tigr_utils.c`
++ the cart, JIT-compiles it with CFabric, and calls `frame()` once per displayed
+frame. State lives in the cart's statics, so a game just advances one step per
+call — `tigr_pong.c` keeps the ball, both paddles and the score between frames and
+rallies indefinitely.
+
+Two API details that bite:
+
+- `tigrFillRect()` **insets by one pixel on each side** (it fills the inside of a
+  1-px border); a 2-px wide bar becomes zero-width and vanishes. Use `tigrFill()`
+  for thin/filled shapes and `tigrRect()` for outlines.
+- `tigrPrint()` needs variadic function definitions, which CFabric does not have
+  yet, so the Pong score is drawn as 3x5 rect glyphs.
 
 ## Launching a window without SDL
 

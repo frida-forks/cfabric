@@ -11,8 +11,9 @@
  *         -L. -lcfabric -framework Cocoa -Wl,-rpath,<abs>
  *
  * Run:
- *   ./tigr_cocoa            # window, 60 fps, ESC or Cmd-Q quits
- *   ./tigr_cocoa 3          # headless: render 3 frames, print a hash, exit
+ *   ./tigr_cocoa                       # window, 60 fps, ESC or Cmd-Q quits
+ *   ./tigr_cocoa 3                     # headless: 3 frames, print a hash, exit
+ *   ./tigr_cocoa --cart tigr_pong.c    # auto-playing Pong instead of the shapes
  */
 #import <Cocoa/Cocoa.h>
 #import <ImageIO/ImageIO.h>
@@ -205,8 +206,11 @@ int main(int argc, char **argv) {
     int max_frames = (argc > 1) ? atoi(argv[1]) : 0;
     int do_orient  = (argc > 1) && strcmp(argv[1], "--orient") == 0;
     int do_color   = (argc > 2) && strcmp(argv[1], "--dumpcolor") == 0;
+    const char *cart = NULL;
+    for (int i = 1; i + 1 < argc; i++)
+        if (strcmp(argv[i], "--cart") == 0) cart = argv[i + 1];
 
-    g_frame = (frame_fn)tigr_build_cart(TIGR_DIR);
+    g_frame = (frame_fn)tigr_build_cart(TIGR_DIR, cart);
     if (!g_frame) return 1;
 
     if (do_orient) return orientation_selftest();
