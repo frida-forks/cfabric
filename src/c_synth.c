@@ -2068,6 +2068,15 @@ static bool is_unroll_int_var(const LocalVar *lv) {
            (lv->type.base == TY_I32 || lv->type.base == TY_I64);
 }
 
+static int alloc_temp_int_slot(void) {
+    int sl = s_cur_core->num_locals++;
+    if (sl >= MAX_LOCALS) cf_die((int)cur_line(), "too many locals");
+    s_cur_core->flop_is_fp[sl]     = 0;
+    s_cur_core->flop_is_f32[sl]    = 0;
+    s_cur_core->flop_bank_slot[sl] = (uint8_t)s_cur_core->num_int_flops++;
+    return sl;
+}
+
 static void synth_stmt(void) {
     uint16_t k = peek_kind();
 
@@ -2559,16 +2568,391 @@ static void synth_stmt(void) {
                 }
             }
 
-            /* Case C: 4x unroll + 1x remainder for tight branch-free strided inner loops
-             * (e.g. Prime Sieve p[m]=0, p[i]=1, cnt+=p[i], SAXPY, dot product!) */
+            /* Case C: Tight branch-free strided inner loops —
+             *   C1. 32-byte/iter 64-bit word-wide byte fill (for ptr[i] = val on uint8_t/char*)
+             *   C2. 32-byte/iter SWAR 64-bit uint8_t sum reduction (for acc += ptr[i])
+             *   C3s. 4x parallel-stride pointer store (for ptr[m] = val with variable step)
+             *   C3. General 4x parallel-offset unroll + 1x remainder (SAXPY, dot, arrays, etc.) */
             if (iv_ok && !has_branch && !has_ctrl && !has_call && !has_decl &&
                 body_len <= 32 && (bound_is_const || bound_is_var) &&
                 (step_is_const || step_is_var) &&
                 (!step_is_const || step_c <= 1024)) {
-                int lim4_slot = s_cur_core->num_locals++;
-                s_cur_core->flop_is_fp[lim4_slot]     = 0;
-                s_cur_core->flop_is_f32[lim4_slot]    = 0;
-                s_cur_core->flop_bank_slot[lim4_slot] = (uint8_t)s_cur_core->num_int_flops++;
+
+                /* Unwrap optional single-statement { ... } for idiom detection */
+                uint32_t in_s = body_pos, in_e = body_end;
+                if (in_e >= in_s + 2 &&
+                    g_cf.tokens[in_s].kind == TOK_LBRACE &&
+                    g_cf.tokens[in_e - 1].kind == TOK_RBRACE) {
+                    in_s++;
+                    in_e--;
+                }
+                uint32_t in_len = (in_e > in_s) ? (in_e - in_s) : 0;
+
+                /* Detect C1 / C3s: ptr[iv] = val; on uint8_t* / char* (non-Verilog) */
+                if (!(g_cf.cli_flags & CLI_VERILOG) &&
+                    s_cur_core->num_locals + 8 < MAX_LOCALS &&
+                    (in_len == 6 || in_len == 7) &&
+                    g_cf.tokens[in_s].kind == TOK_IDENT &&
+                    g_cf.tokens[in_s + 1].kind == TOK_LBRACK &&
+                    tok_is_ident_eq(&g_cf.tokens[in_s + 2], iv_name) &&
+                    g_cf.tokens[in_s + 3].kind == TOK_RBRACK &&
+                    g_cf.tokens[in_s + 4].kind == TOK_ASSIGN &&
+                    g_cf.tokens[in_e - 1].kind == TOK_SEMI) {
+                    char p_name[48];
+                    tok_ident_str(&g_cf.tokens[in_s], p_name, sizeof(p_name));
+                    int p_idx = find_local(p_name);
+                    LocalVar *ptr_loc = (p_idx >= 0) ? &s_locals[p_idx] : NULL;
+                    bool val_is_c = false, val_is_v = false;
+                    int64_t val_c = 0;
+                    LocalVar *val_loc = NULL;
+                    if (in_len == 6 && g_cf.tokens[in_s + 5].kind == TOK_INT) {
+                        val_is_c = true;
+                        val_c = g_cf.tokens[in_s + 5].val;
+                    } else if (in_len == 7 && g_cf.tokens[in_s + 5].kind == TOK_MINUS &&
+                               g_cf.tokens[in_s + 6].kind == TOK_INT) {
+                        val_is_c = true;
+                        val_c = -g_cf.tokens[in_s + 6].val;
+                    } else if (in_len == 6 && g_cf.tokens[in_s + 5].kind == TOK_IDENT) {
+                        char v_name[48];
+                        tok_ident_str(&g_cf.tokens[in_s + 5], v_name, sizeof(v_name));
+                        int v_idx = find_local(v_name);
+                        val_loc = (v_idx >= 0) ? &s_locals[v_idx] : NULL;
+                        if (is_unroll_int_var(val_loc) && val_loc != iv_loc) val_is_v = true;
+                    }
+                    bool ptr_byte = ptr_loc && !ptr_loc->on_stack &&
+                                    ptr_loc->type.ptr_depth == 1 && !ptr_loc->type.is_array &&
+                                    (ptr_loc->type.base == TY_U8 || ptr_loc->type.base == TY_I8) &&
+                                    ptr_loc != iv_loc && ptr_loc != bound_loc && ptr_loc != step_loc;
+
+                    /* C1: 32-byte/iter 64-bit word-wide byte fill (step == 1) */
+                    if (ptr_byte && (val_is_c || val_is_v) && step_is_const && step_c == 1) {
+                        int cur_slot = alloc_temp_int_slot();
+                        int end_slot = alloc_temp_int_slot();
+                        int w64_slot = alloc_temp_int_slot();
+                        uint32_t lbl_w32       = alloc_label();
+                        uint32_t lbl_rem_check = alloc_label();
+                        uint32_t lbl_rem       = alloc_label();
+                        uint32_t lbl_end       = alloc_label();
+
+                        uint16_t bw0   = bound_is_const ? emit_const_int(bound_c) : read_flop(bound_loc->slot);
+                        uint16_t k31   = emit_const_int(31);
+                        uint16_t lim32 = emit_node(OP_SUB, FLAG_PURE, 0, bw0, k31, WIRE_NONE, 0);
+                        uint16_t iv0   = read_flop(iv_loc->slot);
+                        uint16_t c0    = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, iv0, lim32, WIRE_NONE, 0);
+                        flush_dirty_flops();
+                        emit_node(OP_BRZ, 0, 0, c0, WIRE_NONE, WIRE_NONE, (int32_t)lbl_rem_check);
+
+                        /* Broadcast byte to 64-bit word, compute cur = ptr + iv, end = ptr + lim32 */
+                        uint16_t w64_w;
+                        if (val_is_c) {
+                            uint64_t b = (uint64_t)((uint8_t)val_c);
+                            w64_w = emit_const_int((int64_t)(b * 0x0101010101010101ULL));
+                        } else {
+                            uint16_t vw   = read_flop(val_loc->slot);
+                            uint16_t b8   = emit_node(OP_UXTB, FLAG_PURE | FLAG_NONNEG, 0, vw, WIRE_NONE, WIRE_NONE, 0);
+                            uint16_t m01  = emit_const_int((int64_t)0x0101010101010101ULL);
+                            w64_w = emit_node(OP_MUL, FLAG_PURE, 0, b8, m01, WIRE_NONE, 0);
+                        }
+                        uint16_t pw0   = read_flop(ptr_loc->slot);
+                        uint16_t cur0  = emit_node(OP_ADD, FLAG_PURE, 0, pw0, iv0, WIRE_NONE, 0);
+                        uint16_t end0  = emit_node(OP_ADD, FLAG_PURE, 0, pw0, lim32, WIRE_NONE, 0);
+                        emit_node(OP_FFLOP_WR, 0, 0, w64_w, WIRE_NONE, WIRE_NONE, w64_slot);
+                        emit_node(OP_FFLOP_WR, 0, 0, cur0,  WIRE_NONE, WIRE_NONE, cur_slot);
+                        emit_node(OP_FFLOP_WR, 0, 0, end0,  WIRE_NONE, WIRE_NONE, end_slot);
+                        flush_and_invalidate_flops();
+
+                        emit_label(lbl_w32);
+                        {
+                            uint16_t cp  = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cur_slot);
+                            uint16_t wv  = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, w64_slot);
+                            emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_I64, 0), cp, WIRE_NONE, wv, 0);
+                            emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_I64, 0), cp, WIRE_NONE, wv, 8);
+                            emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_I64, 0), cp, WIRE_NONE, wv, 16);
+                            emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_I64, 0), cp, WIRE_NONE, wv, 24);
+                            uint16_t k32 = emit_const_int(32);
+                            uint16_t np  = emit_node(OP_ADD, FLAG_PURE, 0, cp, k32, WIRE_NONE, 0);
+                            uint16_t ep  = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, end_slot);
+                            emit_node(OP_FFLOP_WR, 0, 0, np, WIRE_NONE, WIRE_NONE, cur_slot);
+                            uint16_t cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LO, np, ep, WIRE_NONE, 0);
+                            emit_node(OP_BRNZ, 0, 0, cmp, WIRE_NONE, WIRE_NONE, (int32_t)lbl_w32);
+                        }
+                        flush_and_invalidate_flops();
+                        /* Restore iv = cur - ptr */
+                        {
+                            uint16_t cp  = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cur_slot);
+                            uint16_t pw  = read_flop(ptr_loc->slot);
+                            uint16_t niv = emit_node(OP_SUB, FLAG_PURE, 0, cp, pw, WIRE_NONE, 0);
+                            write_flop(iv_loc->slot, niv);
+                            flush_dirty_flops();
+                        }
+                        flush_and_invalidate_flops();
+
+                        /* 1-byte remainder loop */
+                        emit_label(lbl_rem_check);
+                        {
+                            uint16_t iv_r = read_flop(iv_loc->slot);
+                            uint16_t bw_r = bound_is_const ? emit_const_int(bound_c) : read_flop(bound_loc->slot);
+                            uint16_t cr   = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, iv_r, bw_r, WIRE_NONE, 0);
+                            flush_dirty_flops();
+                            emit_node(OP_BRZ, 0, 0, cr, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
+                        }
+                        flush_and_invalidate_flops();
+                        emit_label(lbl_rem);
+                        s_pos = body_pos;
+                        synth_stmt();
+                        {
+                            uint16_t cur  = read_flop(iv_loc->slot);
+                            uint16_t k1   = emit_const_int(1);
+                            uint16_t nxt  = emit_node(OP_ADD, FLAG_PURE, 0, cur, k1, WIRE_NONE, 0);
+                            write_flop(iv_loc->slot, nxt);
+                            uint16_t bw_r = bound_is_const ? emit_const_int(bound_c) : read_flop(bound_loc->slot);
+                            uint16_t cr2  = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, nxt, bw_r, WIRE_NONE, 0);
+                            flush_dirty_flops();
+                            emit_node(OP_BRNZ, 0, 0, cr2, WIRE_NONE, WIRE_NONE, (int32_t)lbl_rem);
+                            flush_and_invalidate_flops();
+                        }
+                        emit_label(lbl_end);
+
+                        s_pos = body_end;
+                        s_scope_depth--;
+                        s_local_count = prev_locals;
+                        return;
+                    }
+
+                    /* C3s: 4x parallel-stride pointer store (strb [cur], [cur+s], [cur+2s], [cur+3s]; cur += 4s) */
+                    if (ptr_byte && (val_is_c || val_is_v) && step_is_var) {
+                        int cur_slot = alloc_temp_int_slot();
+                        int end_slot = alloc_temp_int_slot();
+                        int s2_slot  = alloc_temp_int_slot();
+                        int s3_slot  = alloc_temp_int_slot();
+                        int s4_slot  = alloc_temp_int_slot();
+                        uint32_t lbl_u4        = alloc_label();
+                        uint32_t lbl_rem_check = alloc_label();
+                        uint32_t lbl_rem       = alloc_label();
+                        uint32_t lbl_end       = alloc_label();
+
+                        uint16_t sw0 = read_flop(step_loc->slot);
+                        uint16_t z0  = emit_const_int(0);
+                        uint16_t pos_cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_GT, sw0, z0, WIRE_NONE, 0);
+                        flush_dirty_flops();
+                        emit_node(OP_BRZ, 0, 0, pos_cmp, WIRE_NONE, WIRE_NONE, (int32_t)lbl_rem_check);
+
+                        uint16_t sw1 = read_flop(step_loc->slot);
+                        uint16_t s2w = emit_node(OP_ADD, FLAG_PURE, 0, sw1, sw1, WIRE_NONE, 0);
+                        uint16_t s3w = emit_node(OP_ADD, FLAG_PURE, 0, s2w, sw1, WIRE_NONE, 0);
+                        uint16_t s4w = emit_node(OP_ADD, FLAG_PURE, 0, s2w, s2w, WIRE_NONE, 0);
+                        uint16_t bw0 = bound_is_const ? emit_const_int(bound_c) : read_flop(bound_loc->slot);
+                        uint16_t lim4 = emit_node(OP_SUB, FLAG_PURE, 0, bw0, s3w, WIRE_NONE, 0);
+                        uint16_t iv0 = read_flop(iv_loc->slot);
+                        uint16_t c0  = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, iv0, lim4, WIRE_NONE, 0);
+                        flush_dirty_flops();
+                        emit_node(OP_BRZ, 0, 0, c0, WIRE_NONE, WIRE_NONE, (int32_t)lbl_rem_check);
+
+                        uint16_t pw0  = read_flop(ptr_loc->slot);
+                        uint16_t cur0 = emit_node(OP_ADD, FLAG_PURE, 0, pw0, iv0, WIRE_NONE, 0);
+                        uint16_t end0 = emit_node(OP_ADD, FLAG_PURE, 0, pw0, lim4, WIRE_NONE, 0);
+                        emit_node(OP_FFLOP_WR, 0, 0, cur0, WIRE_NONE, WIRE_NONE, cur_slot);
+                        emit_node(OP_FFLOP_WR, 0, 0, end0, WIRE_NONE, WIRE_NONE, end_slot);
+                        emit_node(OP_FFLOP_WR, 0, 0, s2w,  WIRE_NONE, WIRE_NONE, s2_slot);
+                        emit_node(OP_FFLOP_WR, 0, 0, s3w,  WIRE_NONE, WIRE_NONE, s3_slot);
+                        emit_node(OP_FFLOP_WR, 0, 0, s4w,  WIRE_NONE, WIRE_NONE, s4_slot);
+                        flush_and_invalidate_flops();
+
+                        emit_label(lbl_u4);
+                        {
+                            uint16_t cp = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cur_slot);
+                            uint16_t s1 = read_flop(step_loc->slot);
+                            uint16_t s2 = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, s2_slot);
+                            uint16_t s3 = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, s3_slot);
+                            uint16_t s4 = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, s4_slot);
+                            uint16_t v0 = val_is_c ? emit_const_int(val_c) : read_flop(val_loc->slot);
+                            uint16_t v1 = val_is_c ? emit_const_int(val_c) : v0;
+                            uint16_t v2 = val_is_c ? emit_const_int(val_c) : v0;
+                            uint16_t v3 = val_is_c ? emit_const_int(val_c) : v0;
+                            emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_U8, 0), cp, WIRE_NONE, v0, 0);
+                            emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_U8, 0), cp, s1,        v1, 0);
+                            emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_U8, 0), cp, s2,        v2, 0);
+                            emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_U8, 0), cp, s3,        v3, 0);
+                            uint16_t np  = emit_node(OP_ADD, FLAG_PURE, 0, cp, s4, WIRE_NONE, 0);
+                            uint16_t ep  = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, end_slot);
+                            emit_node(OP_FFLOP_WR, 0, 0, np, WIRE_NONE, WIRE_NONE, cur_slot);
+                            uint16_t cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LO, np, ep, WIRE_NONE, 0);
+                            emit_node(OP_BRNZ, 0, 0, cmp, WIRE_NONE, WIRE_NONE, (int32_t)lbl_u4);
+                        }
+                        flush_and_invalidate_flops();
+                        {
+                            uint16_t cp  = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cur_slot);
+                            uint16_t pw  = read_flop(ptr_loc->slot);
+                            uint16_t niv = emit_node(OP_SUB, FLAG_PURE, 0, cp, pw, WIRE_NONE, 0);
+                            write_flop(iv_loc->slot, niv);
+                            flush_dirty_flops();
+                        }
+                        flush_and_invalidate_flops();
+
+                        /* 1x remainder loop */
+                        emit_label(lbl_rem_check);
+                        {
+                            uint16_t iv_r = read_flop(iv_loc->slot);
+                            uint16_t bw_r = bound_is_const ? emit_const_int(bound_c) : read_flop(bound_loc->slot);
+                            uint16_t cr   = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, iv_r, bw_r, WIRE_NONE, 0);
+                            flush_dirty_flops();
+                            emit_node(OP_BRZ, 0, 0, cr, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
+                        }
+                        flush_and_invalidate_flops();
+                        emit_label(lbl_rem);
+                        s_pos = body_pos;
+                        synth_stmt();
+                        {
+                            uint16_t cur  = read_flop(iv_loc->slot);
+                            uint16_t sw   = read_flop(step_loc->slot);
+                            uint16_t nxt  = emit_node(OP_ADD, FLAG_PURE, 0, cur, sw, WIRE_NONE, 0);
+                            write_flop(iv_loc->slot, nxt);
+                            uint16_t bw_r = bound_is_const ? emit_const_int(bound_c) : read_flop(bound_loc->slot);
+                            uint16_t cr2  = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, nxt, bw_r, WIRE_NONE, 0);
+                            flush_dirty_flops();
+                            emit_node(OP_BRNZ, 0, 0, cr2, WIRE_NONE, WIRE_NONE, (int32_t)lbl_rem);
+                            flush_and_invalidate_flops();
+                        }
+                        emit_label(lbl_end);
+
+                        s_pos = body_end;
+                        s_scope_depth--;
+                        s_local_count = prev_locals;
+                        return;
+                    }
+                }
+
+                /* Detect C2: 32-byte/iter SWAR 64-bit uint8_t sum reduction: acc += ptr[iv]; */
+                if (!(g_cf.cli_flags & CLI_VERILOG) &&
+                    step_is_const && step_c == 1 &&
+                    s_cur_core->num_locals + 6 < MAX_LOCALS &&
+                    in_len == 7 &&
+                    g_cf.tokens[in_s].kind == TOK_IDENT &&
+                    g_cf.tokens[in_s + 1].kind == TOK_PLUSEQ &&
+                    g_cf.tokens[in_s + 2].kind == TOK_IDENT &&
+                    g_cf.tokens[in_s + 3].kind == TOK_LBRACK &&
+                    tok_is_ident_eq(&g_cf.tokens[in_s + 4], iv_name) &&
+                    g_cf.tokens[in_s + 5].kind == TOK_RBRACK &&
+                    g_cf.tokens[in_s + 6].kind == TOK_SEMI) {
+                    char a_name[48], p_name[48];
+                    tok_ident_str(&g_cf.tokens[in_s], a_name, sizeof(a_name));
+                    tok_ident_str(&g_cf.tokens[in_s + 2], p_name, sizeof(p_name));
+                    int a_idx = find_local(a_name);
+                    int p_idx = find_local(p_name);
+                    LocalVar *acc_loc = (a_idx >= 0) ? &s_locals[a_idx] : NULL;
+                    LocalVar *ptr_loc = (p_idx >= 0) ? &s_locals[p_idx] : NULL;
+                    bool acc_ok = acc_loc && !acc_loc->on_stack &&
+                                  acc_loc->type.ptr_depth == 0 && !acc_loc->type.is_array &&
+                                  (acc_loc->type.base == TY_I64 || acc_loc->type.base == TY_U64 ||
+                                   acc_loc->type.base == TY_I32) &&
+                                  acc_loc != iv_loc && acc_loc != bound_loc;
+                    bool ptr_u8 = ptr_loc && !ptr_loc->on_stack &&
+                                  ptr_loc->type.ptr_depth == 1 && !ptr_loc->type.is_array &&
+                                  ptr_loc->type.base == TY_U8 &&
+                                  ptr_loc != iv_loc && ptr_loc != bound_loc;
+                    if (acc_ok && ptr_u8) {
+                        int cur_slot  = alloc_temp_int_slot();
+                        int end_slot  = alloc_temp_int_slot();
+                        int mask_slot = alloc_temp_int_slot();
+                        int mul1_slot = alloc_temp_int_slot();
+                        uint32_t lbl_s32       = alloc_label();
+                        uint32_t lbl_rem_check = alloc_label();
+                        uint32_t lbl_rem       = alloc_label();
+                        uint32_t lbl_end       = alloc_label();
+
+                        uint16_t bw0   = bound_is_const ? emit_const_int(bound_c) : read_flop(bound_loc->slot);
+                        uint16_t k31   = emit_const_int(31);
+                        uint16_t lim32 = emit_node(OP_SUB, FLAG_PURE, 0, bw0, k31, WIRE_NONE, 0);
+                        uint16_t iv0   = read_flop(iv_loc->slot);
+                        uint16_t c0    = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, iv0, lim32, WIRE_NONE, 0);
+                        flush_dirty_flops();
+                        emit_node(OP_BRZ, 0, 0, c0, WIRE_NONE, WIRE_NONE, (int32_t)lbl_rem_check);
+
+                        uint16_t pw0   = read_flop(ptr_loc->slot);
+                        uint16_t cur0  = emit_node(OP_ADD, FLAG_PURE, 0, pw0, iv0, WIRE_NONE, 0);
+                        uint16_t end0  = emit_node(OP_ADD, FLAG_PURE, 0, pw0, lim32, WIRE_NONE, 0);
+                        uint16_t m00ff = emit_const_int((int64_t)0x00FF00FF00FF00FFULL);
+                        uint16_t m0001 = emit_const_int((int64_t)0x0001000100010001ULL);
+                        emit_node(OP_FFLOP_WR, 0, 0, cur0,  WIRE_NONE, WIRE_NONE, cur_slot);
+                        emit_node(OP_FFLOP_WR, 0, 0, end0,  WIRE_NONE, WIRE_NONE, end_slot);
+                        emit_node(OP_FFLOP_WR, 0, 0, m00ff, WIRE_NONE, WIRE_NONE, mask_slot);
+                        emit_node(OP_FFLOP_WR, 0, 0, m0001, WIRE_NONE, WIRE_NONE, mul1_slot);
+                        flush_and_invalidate_flops();
+
+                        emit_label(lbl_s32);
+                        {
+                            uint16_t cp   = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cur_slot);
+                            uint16_t msk  = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, mask_slot);
+                            uint16_t sum  = WIRE_NONE;
+                            for (int b = 0; b < 4; b++) {
+                                uint16_t w  = emit_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(MEM_I64, 0),
+                                                        cp, WIRE_NONE, WIRE_NONE, b * 8);
+                                uint16_t lo = emit_node(OP_AND, FLAG_PURE, 0, w, msk, WIRE_NONE, 0);
+                                uint16_t hi = emit_node(OP_LSR_IMM, FLAG_PURE, 8, w, WIRE_NONE, WIRE_NONE, 0);
+                                hi          = emit_node(OP_AND, FLAG_PURE, 0, hi, msk, WIRE_NONE, 0);
+                                uint16_t pr = emit_node(OP_ADD, FLAG_PURE, 0, lo, hi, WIRE_NONE, 0);
+                                sum = (sum == WIRE_NONE) ? pr : emit_node(OP_ADD, FLAG_PURE, 0, sum, pr, WIRE_NONE, 0);
+                            }
+                            /* Exact horizontal sum of 4x16-bit lanes (max 32*255 = 8160 < 65535) */
+                            uint16_t mul1 = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, mul1_slot);
+                            uint16_t prod = emit_node(OP_MUL, FLAG_PURE, 0, sum, mul1, WIRE_NONE, 0);
+                            uint16_t hsum = emit_node(OP_LSR_IMM, FLAG_PURE | FLAG_NONNEG, 48, prod, WIRE_NONE, WIRE_NONE, 0);
+                            uint16_t acc0 = read_flop(acc_loc->slot);
+                            uint16_t acc1 = emit_node(OP_ADD, FLAG_PURE, 0, acc0, hsum, WIRE_NONE, 0);
+                            write_flop(acc_loc->slot, acc1);
+                            uint16_t k32  = emit_const_int(32);
+                            uint16_t np   = emit_node(OP_ADD, FLAG_PURE, 0, cp, k32, WIRE_NONE, 0);
+                            uint16_t ep   = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, end_slot);
+                            emit_node(OP_FFLOP_WR, 0, 0, np, WIRE_NONE, WIRE_NONE, cur_slot);
+                            uint16_t cmp  = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LO, np, ep, WIRE_NONE, 0);
+                            flush_dirty_flops();
+                            emit_node(OP_BRNZ, 0, 0, cmp, WIRE_NONE, WIRE_NONE, (int32_t)lbl_s32);
+                        }
+                        flush_and_invalidate_flops();
+                        {
+                            uint16_t cp  = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cur_slot);
+                            uint16_t pw  = read_flop(ptr_loc->slot);
+                            uint16_t niv = emit_node(OP_SUB, FLAG_PURE, 0, cp, pw, WIRE_NONE, 0);
+                            write_flop(iv_loc->slot, niv);
+                            flush_dirty_flops();
+                        }
+                        flush_and_invalidate_flops();
+
+                        /* 1-byte remainder loop */
+                        emit_label(lbl_rem_check);
+                        {
+                            uint16_t iv_r = read_flop(iv_loc->slot);
+                            uint16_t bw_r = bound_is_const ? emit_const_int(bound_c) : read_flop(bound_loc->slot);
+                            uint16_t cr   = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, iv_r, bw_r, WIRE_NONE, 0);
+                            flush_dirty_flops();
+                            emit_node(OP_BRZ, 0, 0, cr, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
+                        }
+                        flush_and_invalidate_flops();
+                        emit_label(lbl_rem);
+                        s_pos = body_pos;
+                        synth_stmt();
+                        {
+                            uint16_t cur  = read_flop(iv_loc->slot);
+                            uint16_t k1   = emit_const_int(1);
+                            uint16_t nxt  = emit_node(OP_ADD, FLAG_PURE, 0, cur, k1, WIRE_NONE, 0);
+                            write_flop(iv_loc->slot, nxt);
+                            uint16_t bw_r = bound_is_const ? emit_const_int(bound_c) : read_flop(bound_loc->slot);
+                            uint16_t cr2  = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, nxt, bw_r, WIRE_NONE, 0);
+                            flush_dirty_flops();
+                            emit_node(OP_BRNZ, 0, 0, cr2, WIRE_NONE, WIRE_NONE, (int32_t)lbl_rem);
+                            flush_and_invalidate_flops();
+                        }
+                        emit_label(lbl_end);
+
+                        s_pos = body_end;
+                        s_scope_depth--;
+                        s_local_count = prev_locals;
+                        return;
+                    }
+                }
+
+                /* General C3: 4x parallel-offset unroll + 1x remainder (SAXPY, dot, general loops) */
+                int lim4_slot = alloc_temp_int_slot();
 
                 uint32_t lbl_u4        = alloc_label();
                 uint32_t lbl_rem_check = alloc_label();
@@ -2605,13 +2989,30 @@ static void synth_stmt(void) {
                 flush_and_invalidate_flops();
                 emit_label(lbl_u4);
 
-                for (int u = 0; u < 4; u++) {
-                    s_pos = body_pos;
-                    synth_stmt();
-                    uint16_t cur = read_flop(iv_loc->slot);
-                    uint16_t sw  = step_is_const ? emit_const_int(step_c) : read_flop(step_loc->slot);
-                    uint16_t nxt = emit_node(OP_ADD, FLAG_PURE, 0, cur, sw, WIRE_NONE, 0);
+                if (step_is_const) {
+                    /* Parallel constant offsets iv0 + k*step_c -> 1-cycle loop-carried latency on iv! */
+                    uint16_t iv_base = read_flop(iv_loc->slot);
+                    for (int u = 0; u < 4; u++) {
+                        if (u > 0) {
+                            uint16_t ku = emit_const_int((int64_t)u * step_c);
+                            uint16_t wu = emit_node(OP_ADD, FLAG_PURE, 0, iv_base, ku, WIRE_NONE, 0);
+                            write_flop(iv_loc->slot, wu);
+                        }
+                        s_pos = body_pos;
+                        synth_stmt();
+                    }
+                    uint16_t k4  = emit_const_int(4 * step_c);
+                    uint16_t nxt = emit_node(OP_ADD, FLAG_PURE, 0, iv_base, k4, WIRE_NONE, 0);
                     write_flop(iv_loc->slot, nxt);
+                } else {
+                    for (int u = 0; u < 4; u++) {
+                        s_pos = body_pos;
+                        synth_stmt();
+                        uint16_t cur = read_flop(iv_loc->slot);
+                        uint16_t sw  = read_flop(step_loc->slot);
+                        uint16_t nxt = emit_node(OP_ADD, FLAG_PURE, 0, cur, sw, WIRE_NONE, 0);
+                        write_flop(iv_loc->slot, nxt);
+                    }
                 }
                 {
                     uint16_t iv_u = read_flop(iv_loc->slot);

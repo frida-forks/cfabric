@@ -65,6 +65,17 @@ static bool is_branch_op(uint8_t op) {
            op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP;
 }
 
+static bool pnr_reg_free_for_slot(const IPCore *core, uint8_t reg,
+                                  uint32_t s_first, uint32_t s_last,
+                                  const uint32_t *slot_first, const uint32_t *slot_last,
+                                  const uint8_t *slot_used) {
+    for (uint16_t o = 0; o < core->num_locals; o++) {
+        if (!slot_used[o] || core->flop_phys[o] != reg) continue;
+        if (slot_first[o] <= s_last && s_first <= slot_last[o]) return false;
+    }
+    return true;
+}
+
 static void pnr_one_core(IPCore *core, int target_arch) {
     uint32_t start    = core->start_node;
     uint32_t end      = core->end_node;
@@ -151,13 +162,15 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         if (n->op == OP_FFLOP_RD || n->op == OP_FFLOP_WR) {
             int s = n->imm;
             uint32_t eff = s_cold_origin[i];
+            uint32_t eff_end = (i < main_end && n->op == OP_FFLOP_RD && s_last_use[i] < main_end &&
+                                s_last_use[i] > eff) ? s_last_use[i] : eff;
             if (!slot_used[s]) {
                 slot_used[s]  = 1;
                 slot_first[s] = eff;
-                slot_last[s]  = eff;
+                slot_last[s]  = eff_end;
             } else {
-                if (eff < slot_first[s]) slot_first[s] = eff;
-                if (eff > slot_last[s])  slot_last[s]  = eff;
+                if (eff < slot_first[s])    slot_first[s] = eff;
+                if (eff_end > slot_last[s]) slot_last[s]  = eff_end;
             }
             if (s_in_call_loop[i]) slot_cross_call[s] = 1;
             if (i < main_end) {
@@ -169,6 +182,27 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             }
         }
     }
+
+    /* Loop-close Flip-Flop live intervals: any slot live inside a back-edge loop [target..i]
+     * extends to cover that full loop so disjoint sequential loops can safely share registers! */
+    for (int pass = 0; pass < 6; pass++) {
+        bool changed = false;
+        for (uint32_t i = start; i < main_end; i++) {
+            Node *n = &g_cf.nodes[i];
+            if ((n->flags & FLAG_DEAD) || !is_branch_op(n->op)) continue;
+            uint32_t target = s_lbl_node[n->imm];
+            if (target < start || target >= i) continue;
+            for (uint16_t s = 0; s < core->num_locals; s++) {
+                if (!slot_used[s]) continue;
+                if (slot_first[s] <= i && slot_last[s] >= target) {
+                    if (target < slot_first[s]) { slot_first[s] = target; changed = true; }
+                    if (i > slot_last[s])       { slot_last[s]  = i;      changed = true; }
+                }
+            }
+        }
+        if (!changed) break;
+    }
+
     for (uint16_t s = 0; s < core->num_locals; s++) {
         if (!slot_used[s]) continue;
         if (s_call_pref[slot_last[s]] > s_call_pref[slot_first[s]]) {
@@ -193,100 +227,146 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         slot_order[b + 1] = key;
     }
 
-    /* Step 3: Assign Flip-Flop physical registers (core->flop_phys[s]) */
+    /* Step 3: Interval-coloring Flip-Flop physical register assignment
+     * Non-overlapping Flip-Flops share hardware registers, eliminating spills in multi-phase functions! */
     uint8_t active_int_comb[8];
     int     n_active_int_comb = 0;
     uint8_t active_fp_comb[16];
     int     n_active_fp_comb  = 0;
 
+    for (uint16_t s = 0; s < core->num_locals; s++) {
+        core->flop_phys[s] = REG_SPILLED;
+        core->flop_spill_idx[s] = 0;
+    }
+
     if (target_arch == ARCH_ARM64) {
-        /* ARM64: prioritize hottest inner-loop slots into x19..x28 (10) & d8..d15 (8) */
-        int int_pin_cnt = 0, fp_pin_cnt = 0;
+        /* ARM64: interval-color hottest slots into x19..x28 (10) & d8..d15 (8) */
+        int max_int_used = 0, max_fp_used = 0;
         for (uint16_t idx = 0; idx < core->num_locals; idx++) {
             uint16_t s = slot_order[idx];
-            core->flop_phys[s] = REG_SPILLED;
-            core->flop_spill_idx[s] = 0;
             if (!slot_used[s]) continue;
             if (core->flop_is_fp[s]) {
-                if (fp_pin_cnt < 8) {
-                    core->flop_phys[s] = ARM_FP_PIN[fp_pin_cnt++];
-                } else {
+                bool assigned = false;
+                for (int k = 0; k < 8; k++) {
+                    uint8_t r = ARM_FP_PIN[k];
+                    if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                              slot_first, slot_last, slot_used)) {
+                        core->flop_phys[s] = r;
+                        if (k + 1 > max_fp_used) max_fp_used = k + 1;
+                        assigned = true;
+                        break;
+                    }
+                }
+                if (!assigned) {
                     core->flop_spill_idx[s] = (uint8_t)core->num_extra_flops++;
                 }
             } else {
-                if (int_pin_cnt < 10) {
-                    uint8_t r = ARM_INT_PIN[int_pin_cnt++];
-                    core->flop_phys[s] = r;
-                    core->used_callee_mask |= (1u << r);
-                } else {
+                bool assigned = false;
+                for (int k = 0; k < 10; k++) {
+                    uint8_t r = ARM_INT_PIN[k];
+                    if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                              slot_first, slot_last, slot_used)) {
+                        core->flop_phys[s] = r;
+                        core->used_callee_mask |= (1u << r);
+                        if (k + 1 > max_int_used) max_int_used = k + 1;
+                        assigned = true;
+                        break;
+                    }
+                }
+                if (!assigned) {
                     core->flop_spill_idx[s] = (uint8_t)core->num_extra_flops++;
                 }
             }
         }
-        core->num_int_flops = (uint16_t)int_pin_cnt;
-        core->num_fp_flops  = (uint16_t)fp_pin_cnt;
+        core->num_int_flops = (uint16_t)max_int_used;
+        core->num_fp_flops  = (uint16_t)max_fp_used;
         for (int k = 0; k < 7;  k++) active_int_comb[n_active_int_comb++] = ARM_INT_COMB[k];
         for (int k = 0; k < 16; k++) active_fp_comb[n_active_fp_comb++]   = ARM_FP_COMB[k];
     } else {
-        /* x86-64:
-         *  - Int slots crossing calls -> callee-saved rbx, r12..r15 (5)
-         *  - Int slots NOT crossing calls -> remaining callee-saved OR caller-saved r8..r10 (+3)
-         *    (prioritized by loop-depth weighted frequency!)
-         *  - FP slots NOT crossing calls -> caller-saved xmm4..xmm11 (8)
-         *  - All remaining slots -> spilled Flip-Flops on stack (flop_spill_idx) */
-        int callee_int_used = 0;
-        int caller_int_used = 0;
-        int caller_fp_used  = 0;
+        /* x86-64: interval-color call-crossing int -> rbx, r12..r15 (5);
+         * call-free int -> r8..r10 (+3) or rbx, r12..r15; call-free FP -> xmm4..xmm11 (8) */
         uint32_t pinned_gpr_mask = 0;
         uint32_t pinned_xmm_mask = 0;
-
-        for (uint16_t s = 0; s < core->num_locals; s++) {
-            core->flop_phys[s] = REG_SPILLED;
-            core->flop_spill_idx[s] = 0;
-        }
 
         /* Pass 3a: Prioritize hottest call-crossing int slots for callee-saved rbx, r12..r15 */
         for (uint16_t idx = 0; idx < core->num_locals; idx++) {
             uint16_t s = slot_order[idx];
             if (!slot_used[s] || core->flop_is_fp[s] || !slot_cross_call[s]) continue;
-            if (callee_int_used < 5) {
-                uint8_t r = X64_CALLEE_INT[callee_int_used++];
-                core->flop_phys[s] = r;
-                core->used_callee_mask |= (1u << r);
-                pinned_gpr_mask |= (1u << r);
+            for (int k = 0; k < 5; k++) {
+                uint8_t r = X64_CALLEE_INT[k];
+                if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                          slot_first, slot_last, slot_used)) {
+                    core->flop_phys[s] = r;
+                    core->used_callee_mask |= (1u << r);
+                    pinned_gpr_mask |= (1u << r);
+                    break;
+                }
             }
         }
 
-        /* Pass 3b: Assign hottest call-free int & FP slots (and spill overflow) */
+        /* Pass 3b: Interval-color hottest call-free int & FP slots (and spill overflow) */
         for (uint16_t idx = 0; idx < core->num_locals; idx++) {
             uint16_t s = slot_order[idx];
             if (!slot_used[s]) continue;
             if (core->flop_is_fp[s]) {
-                if (!slot_cross_call[s] && caller_fp_used < 8) {
-                    uint8_t xr = X64_CALLER_FP[caller_fp_used++];
-                    core->flop_phys[s] = xr;
-                    pinned_xmm_mask |= (1u << REG_FP_NUM(xr));
-                } else {
+                bool assigned = false;
+                if (!slot_cross_call[s]) {
+                    for (int k = 0; k < 8; k++) {
+                        uint8_t xr = X64_CALLER_FP[k];
+                        if (pnr_reg_free_for_slot(core, xr, slot_first[s], slot_last[s],
+                                                  slot_first, slot_last, slot_used)) {
+                            core->flop_phys[s] = xr;
+                            pinned_xmm_mask |= (1u << REG_FP_NUM(xr));
+                            assigned = true;
+                            break;
+                        }
+                    }
+                }
+                if (!assigned) {
                     core->flop_phys[s] = REG_SPILLED;
                     core->flop_spill_idx[s] = (uint8_t)core->num_extra_flops++;
                 }
             } else {
                 if (core->flop_phys[s] != REG_SPILLED) continue; /* already assigned in 3a */
-                if (!slot_cross_call[s] && caller_int_used < 3 && s >= core->num_params) {
-                    /* Caller-saved r8..r10: zero push/pop cost AND zero param conflict! */
-                    uint8_t r = X64_CALLER_INT[caller_int_used++];
-                    core->flop_phys[s] = r;
-                    pinned_gpr_mask |= (1u << r);
-                } else if (callee_int_used < 5) {
-                    uint8_t r = X64_CALLEE_INT[callee_int_used++];
-                    core->flop_phys[s] = r;
-                    core->used_callee_mask |= (1u << r);
-                    pinned_gpr_mask |= (1u << r);
-                } else if (!slot_cross_call[s] && caller_int_used < 3) {
-                    uint8_t r = X64_CALLER_INT[caller_int_used++];
-                    core->flop_phys[s] = r;
-                    pinned_gpr_mask |= (1u << r);
-                } else {
+                bool assigned = false;
+                if (!slot_cross_call[s] && s >= core->num_params) {
+                    for (int k = 0; k < 3; k++) {
+                        uint8_t r = X64_CALLER_INT[k];
+                        if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                                  slot_first, slot_last, slot_used)) {
+                            core->flop_phys[s] = r;
+                            pinned_gpr_mask |= (1u << r);
+                            assigned = true;
+                            break;
+                        }
+                    }
+                }
+                if (!assigned) {
+                    for (int k = 0; k < 5; k++) {
+                        uint8_t r = X64_CALLEE_INT[k];
+                        if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                                  slot_first, slot_last, slot_used)) {
+                            core->flop_phys[s] = r;
+                            core->used_callee_mask |= (1u << r);
+                            pinned_gpr_mask |= (1u << r);
+                            assigned = true;
+                            break;
+                        }
+                    }
+                }
+                if (!assigned && !slot_cross_call[s]) {
+                    for (int k = 0; k < 3; k++) {
+                        uint8_t r = X64_CALLER_INT[k];
+                        if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                                  slot_first, slot_last, slot_used)) {
+                            core->flop_phys[s] = r;
+                            pinned_gpr_mask |= (1u << r);
+                            assigned = true;
+                            break;
+                        }
+                    }
+                }
+                if (!assigned) {
                     core->flop_phys[s] = REG_SPILLED;
                     core->flop_spill_idx[s] = (uint8_t)core->num_extra_flops++;
                 }
@@ -327,7 +407,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 bool clobbered = false;
                 for (uint32_t k = i + 1; k < end_use; k++) {
                     Node *kn = &g_cf.nodes[k];
-                    if (!(kn->flags & FLAG_DEAD) && kn->op == OP_FFLOP_WR && kn->imm == slot) {
+                    if (!(kn->flags & FLAG_DEAD) && kn->op == OP_FFLOP_WR &&
+                        core->flop_phys[kn->imm] == preg) {
                         clobbered = true;
                         break;
                     }
@@ -408,9 +489,9 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                         if (k == coal_wr_idx) continue;
                         Node *kn = &g_cf.nodes[k];
                         if (kn->flags & FLAG_DEAD) continue;
-                        if (kn->op == OP_FFLOP_WR && kn->imm == coal_slot) {
+                        if (kn->op == OP_FFLOP_WR && core->flop_phys[kn->imm] == preg) {
                             safe = false;
-                        } else if (kn->op == OP_FFLOP_RD && kn->imm == coal_slot && k < coal_wr_idx) {
+                        } else if (kn->op == OP_FFLOP_RD && core->flop_phys[kn->imm] == preg && k < coal_wr_idx) {
                             safe = false;
                         } else if (k < coal_end && (kn->op == OP_LABEL || is_branch_op(kn->op))) {
                             safe = false;
