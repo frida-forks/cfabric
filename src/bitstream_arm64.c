@@ -15,7 +15,8 @@ enum ArmFixKind {
     AFIX_LBL_B26 = 0,
     AFIX_LBL_COND19,
     AFIX_CORE_BL26,
-    AFIX_CORE_TAIL26
+    AFIX_CORE_TAIL26,
+    AFIX_CORE_MOV64
 };
 
 typedef struct {
@@ -383,7 +384,7 @@ static void emit_one_core_arm64(IPCore *core) {
         /* Invalidate cached NZCV condition flags on control flow or flag-clobbering ops */
         if (op == OP_LABEL || op == OP_JMP || op == OP_BRZ || op == OP_BRNZ ||
             op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP ||
-            op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_EXTERN_CALL || op == OP_RET ||
+            op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_EXTERN_CALL || op == OP_CALL_IND || op == OP_RET ||
             op == OP_CMP || op == OP_CMP_IMM || op == OP_FCMP || op == OP_LNOT || op == OP_ABS ||
             op == OP_MUX_CMP_IMM || op == OP_MUX_TST1) {
             s_flag_wire = -1;
@@ -844,6 +845,25 @@ static void emit_one_core_arm64(IPCore *core) {
             store_int_dst(n, rd);
             break;
         }
+        case OP_CORE_ADDR: {
+            uint32_t rd = dst_int_reg(n, 8);
+            if (n->aux == 1) {
+                ExternFn *ef = &g_cf.externs[n->imm];
+                if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
+                if (!ef->resolved_addr && g_cf.target_arch == HOST_ARCH) {
+                    cf_die(0, "unresolved external symbol '%s'", ef->name);
+                }
+                a_mov_imm64(rd, (uint64_t)(uintptr_t)ef->resolved_addr);
+            } else {
+                add_fixup(AFIX_CORE_MOV64, (uint32_t)n->imm);
+                emit32(0xD2800000u | rd); /* movz rd, #0, lsl #0  */
+                emit32(0xF2A00000u | rd); /* movk rd, #0, lsl #16 */
+                emit32(0xF2C00000u | rd); /* movk rd, #0, lsl #32 */
+                emit32(0xF2E00000u | rd); /* movk rd, #0, lsl #48 */
+            }
+            store_int_dst(n, rd);
+            break;
+        }
         case OP_MEM_LD: {
             uint32_t base = load_int_op(n->in0, 8);
             uint8_t mk = MEM_AUX_KIND(n->aux);
@@ -1050,6 +1070,26 @@ static void emit_one_core_arm64(IPCore *core) {
             }
             break;
         }
+        case OP_CALL_IND: {
+            const Node *src = &g_cf.nodes[n->in0];
+            if (src->reg == REG_SPILLED) {
+                a_ldr_sp_x(17, vararg_stack + s_spill_base + (uint32_t)src->next * 8u);
+            } else {
+                a_mov_reg(17, src->reg);
+            }
+            emit32(0xD63F0000u | (17u << 5)); /* blr x17 */
+            if (vararg_stack > 0) { a_add_imm(31, 31, vararg_stack); vararg_stack = 0; }
+            if (is_fp) {
+                uint32_t dd = dst_fp_reg(n, 0);
+                a_fmov_reg(dd, 0, is_f32);
+                store_fp_dst(n, dd);
+            } else if (n->reg != REG_NONE) {
+                uint32_t rd = dst_int_reg(n, 8);
+                a_mov_reg(rd, 0);
+                store_int_dst(n, rd);
+            }
+            break;
+        }
 
         case OP_RET: {
             if (n->in0 != WIRE_NONE) {
@@ -1155,6 +1195,17 @@ void cf_bitstream_emit_arm64(void) {
     /* Patch all forward branches & calls */
     for (uint32_t i = 0; i < s_fix_cnt; i++) {
         uint32_t poff = s_fixups[i].patch_off;
+        if (s_fixups[i].kind == AFIX_CORE_MOV64) {
+            uint64_t addr = (is_bm ? 0x40080000ULL : (uint64_t)(uintptr_t)g_cf.jit_buf) +
+                            (uint64_t)g_cf.cores[s_fixups[i].target_id].jit_offset;
+            for (int k = 0; k < 4; k++) {
+                uint32_t insn = 0;
+                memcpy(&insn, g_cf.jit_buf + poff + (uint32_t)k * 4u, 4);
+                insn |= (uint32_t)((addr >> (k * 16)) & 0xFFFFu) << 5;
+                memcpy(g_cf.jit_buf + poff + (uint32_t)k * 4u, &insn, 4);
+            }
+            continue;
+        }
         uint32_t target = 0;
         switch (s_fixups[i].kind) {
         case AFIX_LBL_B26:

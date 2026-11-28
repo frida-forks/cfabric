@@ -138,7 +138,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             if (n->in1 != WIRE_NONE) s_last_use[n->in1] = i;
             if (n->in2 != WIRE_NONE) s_last_use[n->in2] = i;
             if (n->op == OP_LABEL) s_lbl_node[n->imm] = i;
-            if (n->op == OP_CORE_CALL || n->op == OP_EXTERN_CALL) {
+            if (n->op == OP_CORE_CALL || n->op == OP_EXTERN_CALL || n->op == OP_CALL_IND) {
                 call_cnt++;
                 core->has_calls = 1;
             }
@@ -324,7 +324,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             for (int32_t i = (int32_t)be - 1; i >= (int32_t)bs; i--) {
                 const Node *n = &g_cf.nodes[i];
                 if (n->flags & FLAG_DEAD) continue;
-                if (n->op == OP_CORE_CALL || n->op == OP_EXTERN_CALL) {
+                if (n->op == OP_CORE_CALL || n->op == OP_EXTERN_CALL || n->op == OP_CALL_IND) {
                     uint64_t m0 = cur0, m1 = cur1;
                     while (m0) { slot_cross_call[__builtin_ctzll(m0)] = 1; m0 &= m0 - 1; }
                     while (m1) { slot_cross_call[64 + __builtin_ctzll(m1)] = 1; m1 &= m1 - 1; }
@@ -694,8 +694,20 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         if (is_fp) {
             for (int r = 0; r < n_active_fp_comb; r++) {
                 if (fp_free_at[r] <= (int32_t)i) {
+                    uint8_t cand = active_fp_comb[r];
+                    if (i >= main_end) {
+                        uint32_t orig = s_cold_origin[i];
+                        bool clash = false;
+                        for (uint32_t k = start; k < orig; k++) {
+                            const Node *kn = &g_cf.nodes[k];
+                            if (!(kn->flags & FLAG_DEAD) && kn->reg == cand && s_last_use[k] > orig) {
+                                clash = true; break;
+                            }
+                        }
+                        if (clash) continue;
+                    }
                     fp_free_at[r] = (int32_t)end_use;
-                    n->reg = active_fp_comb[r];
+                    n->reg = cand;
                     got = true;
                     break;
                 }
@@ -703,8 +715,20 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         } else {
             for (int r = 0; r < n_active_int_comb; r++) {
                 if (int_free_at[r] <= (int32_t)i) {
+                    uint8_t cand = active_int_comb[r];
+                    if (i >= main_end) {
+                        uint32_t orig = s_cold_origin[i];
+                        bool clash = false;
+                        for (uint32_t k = start; k < orig; k++) {
+                            const Node *kn = &g_cf.nodes[k];
+                            if (!(kn->flags & FLAG_DEAD) && kn->reg == cand && s_last_use[k] > orig) {
+                                clash = true; break;
+                            }
+                        }
+                        if (clash) continue;
+                    }
                     int_free_at[r] = (int32_t)end_use;
-                    n->reg = active_int_comb[r];
+                    n->reg = cand;
                     got = true;
                     break;
                 }

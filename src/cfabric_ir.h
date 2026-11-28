@@ -23,9 +23,10 @@
 #define MAX_GLOBALS       256       /* Up to 256 global/static variables */
 #define MAX_EXTERNS       256       /* Up to 256 external libc/host functions */
 #define MAX_USER_SYMS     256       /* Up to 256 cf_add_symbol() host bindings */
-#define MAX_STRUCTS       128       /* Up to 128 struct definitions */
-#define MAX_STRUCT_FIELDS 32        /* Up to 32 fields per struct */
+#define MAX_STRUCTS       128       /* Up to 128 struct/union definitions */
+#define MAX_STRUCT_FIELDS 32        /* Up to 32 fields per struct/union */
 #define MAX_TYPEDEFS      256       /* Up to 256 typedef aliases */
+#define MAX_FN_SIGS       64        /* Up to 64 function pointer signatures */
 #define MAX_ENUMS         512       /* Up to 512 enum constants */
 #define MAX_MACROS        512       /* Up to 512 #define object-like macros */
 #define MAX_INC_DIRS      8         /* Up to 8 -I include search paths */
@@ -86,6 +87,7 @@ enum TokKind {
     TOK_KW_FLOAT,
     TOK_KW_DOUBLE,
     TOK_KW_STRUCT,
+    TOK_KW_UNION,
     TOK_KW_ENUM,
     TOK_KW_TYPEDEF,
     TOK_KW_CONST,
@@ -104,6 +106,7 @@ enum TokKind {
     TOK_KW_DEFAULT,
     TOK_KW_BREAK,
     TOK_KW_CONTINUE,
+    TOK_KW_GOTO,
     TOK_KW_RETURN,
     TOK_KW_SIZEOF,
     TOK_KW_TRUE,
@@ -299,6 +302,7 @@ enum NetOp {
     OP_STACK_ADDR,    /* imm = offset within core's local_mem frame */
     OP_GLOB_ADDR,     /* imm = byte offset within g_cf.data_arena */
     OP_STR_ADDR,      /* imm = byte offset within g_cf.str_pool */
+    OP_CORE_ADDR,     /* imm = core_id -> runtime JIT code pointer */
     OP_MEM_LD,        /* in0 = base, in1 = idx/WIRE_NONE, imm = off, aux = MEM_AUX */
     OP_MEM_ST,        /* in0 = base, in1 = idx/WIRE_NONE, in2 = val, imm = off, aux = MEM_AUX */
 
@@ -314,6 +318,7 @@ enum NetOp {
     OP_CORE_CALL,     /* imm = core_id, aux = (nfp<<4)|nint, next = nvarargs */
     OP_CORE_TAIL,     /* imm = core_id, aux = (nfp<<4)|nint */
     OP_EXTERN_CALL,   /* imm = extern_id, aux = (nfp<<4)|nint, next = nvarargs */
+    OP_CALL_IND,      /* in0 = fn ptr wire, aux = (nfp<<4)|nint, next = nvarargs */
     OP_RET,           /* in0 = return wire or WIRE_NONE */
 
     /* Bare-Metal MMIO & CPU Intrinsics */
@@ -356,10 +361,18 @@ enum BaseType {
 typedef struct {
     uint8_t  base;        /* enum BaseType or TY_STRUCT_BASE + struct_id */
     uint8_t  ptr_depth;   /* 0 = value, 1 = T*, 2 = T**, ... */
-    uint16_t is_array;    /* 1 if array type (decays to pointer in rvalue) */
+    uint8_t  is_array;    /* 1 if array type (decays to pointer in rvalue) */
+    uint8_t  fn_sig;      /* 0 = normal type, 1..MAX_FN_SIGS = fn-ptr sig id + 1 */
     uint32_t array_len;   /* element count when is_array == 1 (supports multi-dim via elem_stride) */
     uint32_t inner_len;   /* 2nd dim length for 2D arrays T[M][N] (0 for 1D) */
 } CType;
+
+typedef struct {
+    CType   ret_type;
+    CType   param_types[16];
+    uint8_t num_params;
+    uint8_t is_variadic;
+} FnSig;
 
 static inline bool ty_is_float(CType t) {
     return t.ptr_depth == 0 && !t.is_array && (t.base == TY_F32 || t.base == TY_F64);
@@ -474,6 +487,8 @@ typedef struct {
     /* Program Symbol & Type Tables */
     StructDef structs[MAX_STRUCTS];
     uint32_t  struct_count;
+    FnSig     fn_sigs[MAX_FN_SIGS];
+    uint32_t  fn_sig_count;
     GlobalVar globals[MAX_GLOBALS];
     uint32_t  global_count;
     uint32_t  data_used;

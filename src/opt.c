@@ -79,7 +79,8 @@ static bool is_int_const(uint16_t w, int64_t *out) {
 static bool is_barrier_op(uint8_t op) {
     return op == OP_LABEL || op == OP_JMP || op == OP_BRZ || op == OP_BRNZ ||
            op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP ||
-           op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_EXTERN_CALL || op == OP_RET;
+           op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_EXTERN_CALL ||
+           op == OP_CALL_IND || op == OP_RET;
 }
 
 static void pass_const_and_sr(uint32_t start, uint32_t end) {
@@ -606,6 +607,7 @@ static bool is_side_effect_root(uint8_t op) {
     case OP_CORE_CALL:
     case OP_CORE_TAIL:
     case OP_EXTERN_CALL:
+    case OP_CALL_IND:
     case OP_RET:
     case OP_PEEK8: case OP_PEEK32: case OP_PEEK64:
     case OP_POKE8: case OP_POKE32: case OP_POKE64:
@@ -697,7 +699,7 @@ static bool core_is_small_leaf(uint32_t cid) {
         const Node *n = &g_cf.nodes[i];
         if (n->flags & FLAG_DEAD) continue;
         if (n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL ||
-            n->op == OP_EXTERN_CALL || n->op == OP_STACK_ADDR) {
+            n->op == OP_EXTERN_CALL || n->op == OP_CALL_IND || n->op == OP_STACK_ADDR) {
             return false;
         }
         live++;
@@ -964,7 +966,8 @@ static bool inline_into_core(uint32_t caller_id) {
         }
 
         /* Flush buffered OP_ARG nodes for non-inlined calls */
-        if (n_pending > 0 && (n.op == OP_CORE_CALL || n.op == OP_CORE_TAIL || n.op == OP_EXTERN_CALL)) {
+        if (n_pending > 0 && (n.op == OP_CORE_CALL || n.op == OP_CORE_TAIL ||
+                              n.op == OP_EXTERN_CALL || n.op == OP_CALL_IND)) {
             for (uint32_t a = 0; a < n_pending; a++) {
                 Node an = g_cf.nodes[pending_args[a]];
                 if (an.in0 != WIRE_NONE) an.in0 = s_caller_map[an.in0];
@@ -1111,7 +1114,7 @@ static bool pass_if_convert(IPCore *core) {
                                 uint8_t kop = kn->op;
                                 if (kop == OP_LABEL || is_opt_branch(kop) ||
                                     kop == OP_CORE_CALL || kop == OP_CORE_TAIL ||
-                                    kop == OP_EXTERN_CALL || kop == OP_RET || kop == OP_ARG ||
+                                    kop == OP_EXTERN_CALL || kop == OP_CALL_IND || kop == OP_RET || kop == OP_ARG ||
                                     kop == OP_SDIV || kop == OP_SMOD || kop == OP_UDIV ||
                                     kop == OP_UMOD || kop == OP_FDIV ||
                                     kop == OP_POKE8 || kop == OP_POKE32 || kop == OP_POKE64 ||
@@ -1894,7 +1897,7 @@ static void pass_outline_cold_exits(IPCore *core) {
             const Node *kn = &g_cf.nodes[k];
             if (kn->flags & FLAG_DEAD) continue;
             if (kn->op == OP_LABEL || kn->op == OP_CORE_CALL ||
-                kn->op == OP_EXTERN_CALL || kn->op == OP_CORE_TAIL || kn->op == OP_ARG) {
+                kn->op == OP_EXTERN_CALL || kn->op == OP_CALL_IND || kn->op == OP_CORE_TAIL || kn->op == OP_ARG) {
                 ok = false; break;
             }
             if ((kn->in0 != WIRE_NONE && (kn->in0 < bstart || kn->in0 >= k)) ||

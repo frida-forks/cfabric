@@ -25,7 +25,8 @@ static const uint8_t X64_ARG_GPR[6] = { X_RDI, X_RSI, X_RDX, X_RCX, X_R8, X_R9 }
 enum X64FixKind {
     XFIX_LBL_REL32 = 0,
     XFIX_CORE_REL32,
-    XFIX_TAIL_REL32
+    XFIX_TAIL_REL32,
+    XFIX_CORE_ABS64
 };
 
 typedef struct {
@@ -300,6 +301,12 @@ static void emit_x64_mem_op(bool is_store, uint8_t mk, int vreg,
 static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uint32_t call_idx, bool is_bm) {
     Node *cn = &g_cf.nodes[call_idx];
 
+    /* For indirect calls, save target fn ptr into [rsp + 144] before moving arguments */
+    if (cn->op == OP_CALL_IND) {
+        int fpr = load_xint(cn->in0, X_RAX);
+        rex(true, fpr, 0, X_RSP); eb(0x89); modrm_mem(fpr, X_RSP, -1, 0, 144);
+    }
+
     /* Stage all register-bound arguments into [rsp + 0..127] first to eliminate
      * any register clobbering between combinational wires (rsi, rdi, r8, r9) and ABI arg regs!
      * Stack overflow int args (>= 6) go right at [rsp + (idx-6)*8], and staging starts at [rsp + 32]. */
@@ -396,6 +403,10 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
     if (cn->op == OP_CORE_CALL) {
         eb(0xE8); /* call rel32 */
         add_xfix(XFIX_CORE_REL32, (uint32_t)cn->imm);
+    } else if (cn->op == OP_CALL_IND) {
+        x_mov_ri64(X_RAX, (uint64_t)n_fp);
+        rex(true, X_R11, 0, X_RSP); eb(0x8B); modrm_mem(X_R11, X_RSP, -1, 0, 144);
+        rex(false, 0, 0, X_R11); eb(0xFF); modrm_rr(2, X_R11); /* call r11 */
     } else {
         /* OP_EXTERN_CALL: SysV AMD64 variadic convention requires al = #xmm args */
         ExternFn *ef = &g_cf.externs[cn->imm];
@@ -526,7 +537,7 @@ static void emit_one_core_x64(IPCore *core) {
             if (n_pending_args < 16) pending_args[n_pending_args++] = i;
             continue;
         }
-        if (op == OP_CORE_CALL || op == OP_EXTERN_CALL || op == OP_CORE_TAIL) {
+        if (op == OP_CORE_CALL || op == OP_EXTERN_CALL || op == OP_CORE_TAIL || op == OP_CALL_IND) {
             emit_x64_call_bundle(pending_args, n_pending_args, i, is_bm);
             n_pending_args = 0;
             continue;
@@ -1047,6 +1058,28 @@ static void emit_one_core_x64(IPCore *core) {
             store_xint(n, rd);
             break;
         }
+        case OP_CORE_ADDR: {
+            int rd = dst_xint(n, X_RAX);
+            if (n->aux == 1) {
+                ExternFn *ef = &g_cf.externs[n->imm];
+                if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
+                if (!ef->resolved_addr && g_cf.target_arch == HOST_ARCH) {
+                    cf_die(0, "unresolved external symbol '%s'", ef->name);
+                }
+                x_mov_ri64(rd, (uint64_t)(uintptr_t)ef->resolved_addr);
+            } else {
+                rex_force(true, 0, 0, rd);
+                eb((uint8_t)(0xB8 + (rd & 7))); /* movabs rd, imm64 */
+                if (s_fix_cnt >= MAX_FIXUPS) cf_die(0, "x86-64 fixup overflow");
+                s_fixups[s_fix_cnt].patch_off = s_off;
+                s_fixups[s_fix_cnt].kind      = XFIX_CORE_ABS64;
+                s_fixups[s_fix_cnt].target_id = (uint32_t)n->imm;
+                s_fix_cnt++;
+                e64(0);
+            }
+            store_xint(n, rd);
+            break;
+        }
         case OP_MEM_LD: {
             int base = load_xint(n->in0, X_RAX);
             int idx  = (n->in1 != WIRE_NONE) ? load_xint(n->in1, X_RDX) : -1;
@@ -1264,9 +1297,15 @@ void cf_bitstream_emit_x64(void) {
         emit_one_core_x64(&g_cf.cores[c]);
     }
 
-    /* Patch uniform rel32 branches & calls */
+    /* Patch uniform rel32 branches & calls (+ abs64 core addresses) */
     for (uint32_t i = 0; i < s_fix_cnt; i++) {
         uint32_t poff = s_fixups[i].patch_off;
+        if (s_fixups[i].kind == XFIX_CORE_ABS64) {
+            uint64_t addr = ((g_cf.cli_flags & CLI_BARE_METAL) ? 0x00100000ULL : (uint64_t)(uintptr_t)g_cf.jit_buf) +
+                            (uint64_t)g_cf.cores[s_fixups[i].target_id].jit_offset;
+            memcpy(g_cf.jit_buf + poff, &addr, 8);
+            continue;
+        }
         uint32_t target = 0;
         switch (s_fixups[i].kind) {
         case XFIX_LBL_REL32:  target = s_lbl_off[s_fixups[i].target_id]; break;

@@ -15,9 +15,13 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#define MAX_MACRO_PARAMS 16
+
 typedef struct {
-    char name[64];
-    char body[256];
+    char    name[64];
+    char    body[512];
+    char    params[MAX_MACRO_PARAMS][32];
+    int8_t  num_params; /* -1 = object-like, 0..16 = function-like */
 } MacroDef;
 
 static MacroDef s_macros[MAX_MACROS];
@@ -52,7 +56,8 @@ static int find_macro(const char *name, size_t len) {
     return -1;
 }
 
-static void define_macro(const char *name, const char *body) {
+static void define_macro_fn(const char *name, const char *body,
+                            const char params[][32], int nparams) {
     size_t nlen = strlen(name);
     if (nlen == 0 || nlen >= sizeof(s_macros[0].name)) return;
     int idx = find_macro(name, nlen);
@@ -67,6 +72,15 @@ static void define_macro(const char *name, const char *body) {
     if (blen >= sizeof(s_macros[0].body)) blen = sizeof(s_macros[0].body) - 1;
     memcpy(s_macros[idx].body, body, blen);
     s_macros[idx].body[blen] = '\0';
+    s_macros[idx].num_params = (int8_t)nparams;
+    for (int i = 0; i < nparams && i < MAX_MACRO_PARAMS; i++) {
+        strncpy(s_macros[idx].params[i], params[i], 31);
+        s_macros[idx].params[i][31] = '\0';
+    }
+}
+
+static void define_macro(const char *name, const char *body) {
+    define_macro_fn(name, body, NULL, -1);
 }
 
 static void undef_macro(const char *name) {
@@ -173,6 +187,7 @@ static void inject_virtual_header(const char *hdr) {
                 "extern void srand(unsigned int);\n"
                 "extern int abs(int);\n"
                 "extern long long llabs(long long);\n"
+                "extern void qsort(void *, size_t, size_t, int (*)(const void *, const void *));\n"
             );
         }
     } else if (strcmp(hdr, "string.h") == 0) {
@@ -206,57 +221,350 @@ static bool is_ident_char(char c) {
 /* Forward declaration for recursive #include "file.h" */
 static void preprocess_text(const char *src, int depth);
 
-static void expand_line_with_macros(const char *p, const char *end, int exp_depth) {
+static void expand_to_buf(const char *p, const char *end, int exp_depth,
+                          char *out, size_t *out_len, size_t out_cap) {
     while (p < end) {
         if (*p == '"' || *p == '\'') {
             char q = *p;
-            pp_emit_char(*p++);
+            if (*out_len + 1 < out_cap) out[(*out_len)++] = *p;
+            p++;
             while (p < end && *p != q) {
                 if (*p == '\\' && p + 1 < end) {
-                    pp_emit_char(*p++);
+                    if (*out_len + 1 < out_cap) out[(*out_len)++] = *p;
+                    p++;
                 }
-                pp_emit_char(*p++);
+                if (*out_len + 1 < out_cap) out[(*out_len)++] = *p;
+                p++;
             }
-            if (p < end) pp_emit_char(*p++);
+            if (p < end) {
+                if (*out_len + 1 < out_cap) out[(*out_len)++] = *p;
+                p++;
+            }
             continue;
         }
         if (is_ident_start(*p)) {
             const char *st = p;
             while (p < end && is_ident_char(*p)) p++;
             size_t len = (size_t)(p - st);
-            int midx = (exp_depth < 8) ? find_macro(st, len) : -1;
+            int midx = (exp_depth < 12) ? find_macro(st, len) : -1;
             if (midx >= 0) {
-                const char *body = s_macros[midx].body;
-                expand_line_with_macros(body, body + strlen(body), exp_depth + 1);
-            } else {
-                for (size_t k = 0; k < len; k++) pp_emit_char(st[k]);
+                const MacroDef *m = &s_macros[midx];
+                if (m->num_params < 0) {
+                    expand_to_buf(m->body, m->body + strlen(m->body), exp_depth + 1, out, out_len, out_cap);
+                    continue;
+                }
+                /* Function-like macro: must be followed by '(' */
+                const char *q = p;
+                while (q < end && (*q == ' ' || *q == '\t')) q++;
+                if (q < end && *q == '(') {
+                    q++;
+                    char args[MAX_MACRO_PARAMS][256];
+                    int nargs = 0;
+                    int paren = 0;
+                    const char *arg_s = q;
+                    while (q < end) {
+                        if (*q == '"' || *q == '\'') {
+                            char qc = *q++;
+                            while (q < end && *q != qc) { if (*q == '\\' && q + 1 < end) q++; q++; }
+                            if (q < end) q++;
+                            continue;
+                        }
+                        if (*q == '(') { paren++; q++; continue; }
+                        if (*q == ')') {
+                            if (paren == 0) {
+                                const char *ae = q;
+                                while (arg_s < ae && (*arg_s == ' ' || *arg_s == '\t')) arg_s++;
+                                while (ae > arg_s && (ae[-1] == ' ' || ae[-1] == '\t')) ae--;
+                                if (nargs > 0 || ae > arg_s || m->num_params > 0) {
+                                    if (nargs < MAX_MACRO_PARAMS) {
+                                        size_t al = (size_t)(ae - arg_s);
+                                        if (al >= sizeof(args[0])) al = sizeof(args[0]) - 1;
+                                        memcpy(args[nargs], arg_s, al);
+                                        args[nargs][al] = '\0';
+                                        nargs++;
+                                    }
+                                }
+                                q++;
+                                break;
+                            }
+                            paren--; q++; continue;
+                        }
+                        if (*q == ',' && paren == 0) {
+                            const char *ae = q;
+                            while (arg_s < ae && (*arg_s == ' ' || *arg_s == '\t')) arg_s++;
+                            while (ae > arg_s && (ae[-1] == ' ' || ae[-1] == '\t')) ae--;
+                            if (nargs < MAX_MACRO_PARAMS) {
+                                size_t al = (size_t)(ae - arg_s);
+                                if (al >= sizeof(args[0])) al = sizeof(args[0]) - 1;
+                                memcpy(args[nargs], arg_s, al);
+                                args[nargs][al] = '\0';
+                                nargs++;
+                            }
+                            q++;
+                            arg_s = q;
+                            continue;
+                        }
+                        q++;
+                    }
+                    p = q;
+                    /* Substitute parameters into temporary buffer (supporting # and ##) */
+                    char sub[2048];
+                    size_t slen = 0;
+                    const char *b = m->body;
+                    while (*b) {
+                        if (*b == '"' || *b == '\'') {
+                            char qc = *b;
+                            if (slen + 1 < sizeof(sub)) sub[slen++] = *b;
+                            b++;
+                            while (*b && *b != qc) {
+                                if (*b == '\\' && b[1]) {
+                                    if (slen + 1 < sizeof(sub)) sub[slen++] = *b;
+                                    b++;
+                                }
+                                if (slen + 1 < sizeof(sub)) sub[slen++] = *b;
+                                b++;
+                            }
+                            if (*b) { if (slen + 1 < sizeof(sub)) sub[slen++] = *b; b++; }
+                            continue;
+                        }
+                        if (b[0] == '#' && b[1] == '#') {
+                            while (slen > 0 && (sub[slen - 1] == ' ' || sub[slen - 1] == '\t')) slen--;
+                            b += 2;
+                            while (*b == ' ' || *b == '\t') b++;
+                            continue;
+                        }
+                        if (b[0] == '#') {
+                            b++;
+                            while (*b == ' ' || *b == '\t') b++;
+                            const char *ps = b;
+                            while (is_ident_char(*b)) b++;
+                            int pidx = -1;
+                            for (int pi = 0; pi < m->num_params; pi++) {
+                                if (strlen(m->params[pi]) == (size_t)(b - ps) &&
+                                    memcmp(m->params[pi], ps, (size_t)(b - ps)) == 0) { pidx = pi; break; }
+                            }
+                            if (pidx >= 0 && pidx < nargs) {
+                                if (slen + 1 < sizeof(sub)) sub[slen++] = '"';
+                                for (const char *ap = args[pidx]; *ap; ap++) {
+                                    if ((*ap == '"' || *ap == '\\') && slen + 1 < sizeof(sub)) sub[slen++] = '\\';
+                                    if (slen + 1 < sizeof(sub)) sub[slen++] = *ap;
+                                }
+                                if (slen + 1 < sizeof(sub)) sub[slen++] = '"';
+                            }
+                            continue;
+                        }
+                        if (is_ident_start(*b)) {
+                            const char *ps = b;
+                            while (is_ident_char(*b)) b++;
+                            size_t pl = (size_t)(b - ps);
+                            int pidx = -1;
+                            for (int pi = 0; pi < m->num_params; pi++) {
+                                if (strlen(m->params[pi]) == pl && memcmp(m->params[pi], ps, pl) == 0) {
+                                    pidx = pi; break;
+                                }
+                            }
+                            if (pidx >= 0 && pidx < nargs) {
+                                const char *ap = args[pidx];
+                                while (*ap && slen + 1 < sizeof(sub)) sub[slen++] = *ap++;
+                            } else {
+                                for (size_t k = 0; k < pl && slen + 1 < sizeof(sub); k++) sub[slen++] = ps[k];
+                            }
+                            continue;
+                        }
+                        if (slen + 1 < sizeof(sub)) sub[slen++] = *b;
+                        b++;
+                    }
+                    sub[slen] = '\0';
+                    expand_to_buf(sub, sub + slen, exp_depth + 1, out, out_len, out_cap);
+                    continue;
+                }
             }
+            for (size_t k = 0; k < len && *out_len + 1 < out_cap; k++) out[(*out_len)++] = st[k];
             continue;
         }
-        pp_emit_char(*p++);
+        if (*out_len + 1 < out_cap) out[(*out_len)++] = *p;
+        p++;
     }
+    out[*out_len] = '\0';
+}
+
+static void expand_line_with_macros(const char *p, const char *end, int exp_depth) {
+    char tmp[8192];
+    size_t tlen = 0;
+    expand_to_buf(p, end, exp_depth, tmp, &tlen, sizeof(tmp));
+    for (size_t i = 0; i < tlen; i++) pp_emit_char(tmp[i]);
+}
+
+/* Full ISO C99 #if / #elif constant-expression evaluator */
+static const char *s_pe;
+static void pe_skip(void) { while (*s_pe == ' ' || *s_pe == '\t' || *s_pe == '\r') s_pe++; }
+static int64_t pe_expr(void);
+
+static int64_t pe_primary(void) {
+    pe_skip();
+    if (*s_pe == '(') {
+        s_pe++;
+        int64_t v = pe_expr();
+        pe_skip();
+        if (*s_pe == ')') s_pe++;
+        return v;
+    }
+    if (*s_pe == '\'') {
+        s_pe++;
+        int64_t v = 0;
+        if (*s_pe == '\\') {
+            s_pe++;
+            if (*s_pe == 'n') v = '\n';
+            else if (*s_pe == 't') v = '\t';
+            else if (*s_pe == '0') v = 0;
+            else v = (unsigned char)*s_pe;
+            if (*s_pe) s_pe++;
+        } else if (*s_pe) {
+            v = (unsigned char)*s_pe++;
+        }
+        if (*s_pe == '\'') s_pe++;
+        return v;
+    }
+    if (isdigit((unsigned char)*s_pe)) {
+        char *endp = NULL;
+        int64_t v = (int64_t)strtoull(s_pe, &endp, 0);
+        s_pe = endp;
+        while (*s_pe == 'u' || *s_pe == 'U' || *s_pe == 'l' || *s_pe == 'L') s_pe++;
+        return v;
+    }
+    if (is_ident_start(*s_pe)) {
+        while (is_ident_char(*s_pe)) s_pe++;
+        return 0; /* C99 §6.10.1: undefined identifiers in #if evaluate to 0 */
+    }
+    return 0;
+}
+static int64_t pe_unary(void) {
+    pe_skip();
+    if (*s_pe == '!') { s_pe++; return !pe_unary(); }
+    if (*s_pe == '~') { s_pe++; return ~pe_unary(); }
+    if (*s_pe == '-') { s_pe++; return -pe_unary(); }
+    if (*s_pe == '+') { s_pe++; return +pe_unary(); }
+    return pe_primary();
+}
+static int64_t pe_mul(void) {
+    int64_t v = pe_unary();
+    for (;;) {
+        pe_skip();
+        if (*s_pe == '*')      { s_pe++; v *= pe_unary(); }
+        else if (*s_pe == '/') { s_pe++; int64_t r = pe_unary(); v = r ? (v / r) : 0; }
+        else if (*s_pe == '%') { s_pe++; int64_t r = pe_unary(); v = r ? (v % r) : 0; }
+        else break;
+    }
+    return v;
+}
+static int64_t pe_add(void) {
+    int64_t v = pe_mul();
+    for (;;) {
+        pe_skip();
+        if (*s_pe == '+')      { s_pe++; v += pe_mul(); }
+        else if (*s_pe == '-') { s_pe++; v -= pe_mul(); }
+        else break;
+    }
+    return v;
+}
+static int64_t pe_shift(void) {
+    int64_t v = pe_add();
+    for (;;) {
+        pe_skip();
+        if (s_pe[0] == '<' && s_pe[1] == '<')      { s_pe += 2; v <<= pe_add(); }
+        else if (s_pe[0] == '>' && s_pe[1] == '>') { s_pe += 2; v >>= pe_add(); }
+        else break;
+    }
+    return v;
+}
+static int64_t pe_rel(void) {
+    int64_t v = pe_shift();
+    for (;;) {
+        pe_skip();
+        if (s_pe[0] == '<' && s_pe[1] == '=')      { s_pe += 2; v = (v <= pe_shift()); }
+        else if (s_pe[0] == '>' && s_pe[1] == '=') { s_pe += 2; v = (v >= pe_shift()); }
+        else if (s_pe[0] == '<' && s_pe[1] != '<') { s_pe += 1; v = (v <  pe_shift()); }
+        else if (s_pe[0] == '>' && s_pe[1] != '>') { s_pe += 1; v = (v >  pe_shift()); }
+        else break;
+    }
+    return v;
+}
+static int64_t pe_eq(void) {
+    int64_t v = pe_rel();
+    for (;;) {
+        pe_skip();
+        if (s_pe[0] == '=' && s_pe[1] == '=')      { s_pe += 2; v = (v == pe_rel()); }
+        else if (s_pe[0] == '!' && s_pe[1] == '=') { s_pe += 2; v = (v != pe_rel()); }
+        else break;
+    }
+    return v;
+}
+static int64_t pe_band(void) {
+    int64_t v = pe_eq();
+    for (;;) { pe_skip(); if (s_pe[0] == '&' && s_pe[1] != '&') { s_pe++; v &= pe_eq(); } else break; }
+    return v;
+}
+static int64_t pe_bxor(void) {
+    int64_t v = pe_band();
+    for (;;) { pe_skip(); if (*s_pe == '^') { s_pe++; v ^= pe_band(); } else break; }
+    return v;
+}
+static int64_t pe_bor(void) {
+    int64_t v = pe_bxor();
+    for (;;) { pe_skip(); if (s_pe[0] == '|' && s_pe[1] != '|') { s_pe++; v |= pe_bxor(); } else break; }
+    return v;
+}
+static int64_t pe_land(void) {
+    int64_t v = pe_bor();
+    for (;;) { pe_skip(); if (s_pe[0] == '&' && s_pe[1] == '&') { s_pe += 2; int64_t r = pe_bor(); v = (v && r); } else break; }
+    return v;
+}
+static int64_t pe_lor(void) {
+    int64_t v = pe_land();
+    for (;;) { pe_skip(); if (s_pe[0] == '|' && s_pe[1] == '|') { s_pe += 2; int64_t r = pe_land(); v = (v || r); } else break; }
+    return v;
+}
+static int64_t pe_expr(void) {
+    int64_t c = pe_lor();
+    pe_skip();
+    if (*s_pe == '?') {
+        s_pe++;
+        int64_t tv = pe_expr();
+        pe_skip();
+        if (*s_pe == ':') s_pe++;
+        int64_t fv = pe_expr();
+        return c ? tv : fv;
+    }
+    return c;
 }
 
 static bool eval_pp_if_cond(const char *p) {
-    while (*p == ' ' || *p == '\t') p++;
-    if (strncmp(p, "defined", 7) == 0 && !is_ident_char(p[7])) {
-        p += 7;
-        while (*p == ' ' || *p == '\t' || *p == '(') p++;
-        const char *st = p;
-        while (is_ident_char(*p)) p++;
-        return find_macro(st, (size_t)(p - st)) >= 0;
+    /* Step 1: resolve defined(X) / defined X before macro expansion */
+    char pre[2048];
+    size_t plen = 0;
+    while (*p && plen + 2 < sizeof(pre)) {
+        if (strncmp(p, "defined", 7) == 0 && !is_ident_char(p[7])) {
+            p += 7;
+            while (*p == ' ' || *p == '\t') p++;
+            bool has_p = (*p == '(');
+            if (has_p) { p++; while (*p == ' ' || *p == '\t') p++; }
+            const char *st = p;
+            while (is_ident_char(*p)) p++;
+            bool is_def = (find_macro(st, (size_t)(p - st)) >= 0);
+            if (has_p) { while (*p == ' ' || *p == '\t') p++; if (*p == ')') p++; }
+            pre[plen++] = is_def ? '1' : '0';
+        } else {
+            pre[plen++] = *p++;
+        }
     }
-    if (*p == '!') {
-        return !eval_pp_if_cond(p + 1);
-    }
-    if (is_ident_start(*p)) {
-        const char *st = p;
-        while (is_ident_char(*p)) p++;
-        int idx = find_macro(st, (size_t)(p - st));
-        if (idx < 0) return false;
-        return strtoll(s_macros[idx].body, NULL, 0) != 0;
-    }
-    return strtoll(p, NULL, 0) != 0;
+    pre[plen] = '\0';
+    /* Step 2: expand macros */
+    char exp[4096];
+    size_t elen = 0;
+    expand_to_buf(pre, pre + plen, 0, exp, &elen, sizeof(exp));
+    /* Step 3: evaluate constant integer expression */
+    s_pe = exp;
+    return pe_expr() != 0;
 }
 
 static void include_local_file(const char *fname, int depth, int line) {
@@ -382,13 +690,22 @@ static void preprocess_text(const char *src, int depth) {
                 bool ok = active && eval_pp_if_cond(q);
                 if (cond_sp < 32) cond_stack[cond_sp++] = (active ? 2 : 0) | (ok ? 1 : 0);
                 active = ok;
+            } else if (klen == 4 && memcmp(kw, "elif", 4) == 0) {
+                if (cond_sp > 0) {
+                    int prev = cond_stack[cond_sp - 1];
+                    bool parent_active = (prev & 2) != 0;
+                    bool was_taken = (prev & 1) != 0;
+                    bool ok = parent_active && !was_taken && eval_pp_if_cond(q);
+                    active = ok;
+                    if (ok) cond_stack[cond_sp - 1] |= 1;
+                }
             } else if (klen == 4 && memcmp(kw, "else", 4) == 0) {
                 if (cond_sp > 0) {
                     int prev = cond_stack[cond_sp - 1];
                     bool parent_active = (prev & 2) != 0;
                     bool was_taken = (prev & 1) != 0;
                     active = parent_active && !was_taken;
-                    cond_stack[cond_sp - 1] = (prev & 2) | (active ? 1 : 0);
+                    cond_stack[cond_sp - 1] = (prev & 2) | 1;
                 }
             } else if (klen == 5 && memcmp(kw, "endif", 5) == 0) {
                 if (cond_sp > 0) {
@@ -403,18 +720,35 @@ static void preprocess_text(const char *src, int depth) {
                 if (ml >= sizeof(mname)) ml = sizeof(mname) - 1;
                 memcpy(mname, id, ml);
                 mname[ml] = '\0';
-                /* Skip function-like macro params unsupported warning cleanly */
-                if (*q != '(') {
-                    while (*q == ' ' || *q == '\t') q++;
-                    /* Trim trailing whitespace */
-                    char mbody[256];
-                    size_t bl = strlen(q);
-                    while (bl > 0 && (q[bl - 1] == ' ' || q[bl - 1] == '\t' || q[bl - 1] == '\r')) bl--;
-                    if (bl >= sizeof(mbody)) bl = sizeof(mbody) - 1;
-                    memcpy(mbody, q, bl);
-                    mbody[bl] = '\0';
-                    define_macro(mname, mbody);
+                char params[MAX_MACRO_PARAMS][32];
+                int nparams = -1;
+                if (*q == '(') {
+                    nparams = 0;
+                    q++;
+                    while (*q && *q != ')') {
+                        while (*q == ' ' || *q == '\t' || *q == ',') q++;
+                        if (*q == ')') break;
+                        const char *ps = q;
+                        while (is_ident_char(*q)) q++;
+                        size_t pl = (size_t)(q - ps);
+                        if (pl > 0 && nparams < MAX_MACRO_PARAMS) {
+                            if (pl >= 32) pl = 31;
+                            memcpy(params[nparams], ps, pl);
+                            params[nparams][pl] = '\0';
+                            nparams++;
+                        }
+                        while (*q && *q != ',' && *q != ')') q++;
+                    }
+                    if (*q == ')') q++;
                 }
+                while (*q == ' ' || *q == '\t') q++;
+                char mbody[512];
+                size_t bl = strlen(q);
+                while (bl > 0 && (q[bl - 1] == ' ' || q[bl - 1] == '\t' || q[bl - 1] == '\r')) bl--;
+                if (bl >= sizeof(mbody)) bl = sizeof(mbody) - 1;
+                memcpy(mbody, q, bl);
+                mbody[bl] = '\0';
+                define_macro_fn(mname, mbody, params, nparams);
             } else if (active && klen == 5 && memcmp(kw, "undef", 5) == 0) {
                 const char *id = q;
                 while (is_ident_char(*q)) q++;
@@ -491,6 +825,7 @@ static uint16_t lookup_keyword(const char *s, size_t len) {
         if (memcmp(s, "else", 4) == 0) return TOK_KW_ELSE;
         if (memcmp(s, "case", 4) == 0) return TOK_KW_CASE;
         if (memcmp(s, "enum", 4) == 0) return TOK_KW_ENUM;
+        if (memcmp(s, "goto", 4) == 0) return TOK_KW_GOTO;
         if (memcmp(s, "true", 4) == 0) return TOK_KW_TRUE;
         if (memcmp(s, "NULL", 4) == 0) return TOK_KW_NULL;
         break;
@@ -500,6 +835,7 @@ static uint16_t lookup_keyword(const char *s, size_t len) {
         if (memcmp(s, "const", 5) == 0) return TOK_KW_CONST;
         if (memcmp(s, "while", 5) == 0) return TOK_KW_WHILE;
         if (memcmp(s, "break", 5) == 0) return TOK_KW_BREAK;
+        if (memcmp(s, "union", 5) == 0) return TOK_KW_UNION;
         if (memcmp(s, "false", 5) == 0) return TOK_KW_FALSE;
         if (memcmp(s, "_Bool", 5) == 0) return TOK_KW_BOOL;
         break;
