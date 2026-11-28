@@ -41,15 +41,16 @@ stub `setup()` and the HAM encoder) are exactly the parts reimplemented here.
    lifts the horizon to `-5°` and uses focal 30 so the whole arc and the feet
    fit. Observer position, azimuth, scene and renderer are untouched;
    `juggler_cli --dat-camera` renders Graham's exact view.
-4. **The animation is ours.** The 24 per-frame scene files of the original were
-   never published — only the static `robot.dat` pose. The balls follow the path
-   the original shows: a **low pass under the head** (right hand to left hand,
-   apex z≈5.2, just under the chin) and a **high throw over the head** on the way
-   back (apex z≈8.0). Each ball is held for a third of its cycle and airborne for
-   the other two thirds, so two are in the air and one is in a hand at all times.
-   The arms are rotated as rigid bodies about their shoulders, one swing per
-   throw, alternating hands, and the held ball rides the hand: every release
-   happens at the top of its swing and every catch at the bottom.
+4. **The animation is ours, and it is simulated.** The 24 per-frame scene files
+   of the original were never published — only the static `robot.dat` pose.
+   Nothing is keyframed: a ball is either held (it rides the hand) or in free
+   flight integrated under gravity with semi-implicit Euler at 240 Hz. Each
+   throw solves the ballistic problem for the receiving hand's position at the
+   scheduled arrival, so the arms decide the rhythm and physics does the rest.
+   The right hand throws a fast flat pass **under the head** (0.35 s, ~0.4 units
+   of rise); the left hand throws **over the head** (1.0 s, ~3 units); the catch
+   is a contact that absorbs the velocity. The arms swing once a second,
+   alternating, so a release always happens at the top of a swing.
 5. **HAM is approximated.** `--ham` quantises each channel to the 15 levels of a
    4-bit DAC with a 2×2 ordered dither. The real HAM-6 mode encoded
    "modify one channel of the previous pixel" in the Denise chip, not in this
@@ -59,11 +60,11 @@ stub `setup()` and the HAM encoder) are exactly the parts reimplemented here.
 
 | Engine | 24 frames | ms/frame | ≥ fps |
 | :--- | ---: | ---: | ---: |
-| **CFabric, BVH** | 185 ms | **7.7** | 130 |
-| CFabric, brute force (79 spheres) | 638 ms | 26.6 | 38 |
-| clang `-O2`, BVH | 149 ms | 6.2 | 161 |
+| **CFabric, BVH** | 193 ms | **8.1** | 124 |
+| CFabric, brute force (79 spheres) | 614 ms | 25.6 | 39 |
+| clang `-O2`, BVH | 154 ms | 6.4 | 156 |
 
-CFabric is within **1.24×** of clang on this workload and the BVH is a **3.5×**
+CFabric is within **1.26×** of clang on this workload and the BVH is a **3.2×**
 win over testing every sphere every ray. The window is capped at 60 fps by the
 host's `NSTimer`, so both engines sit at the cap with headroom; the title bar
 shows the achieved rate and the cart's actual render cost.

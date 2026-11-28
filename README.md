@@ -124,13 +124,13 @@ value, `(*p) = v` lvalues, the AAPCS64 9th-argument ABI, and missing virtual
 
 ### 1c. The Juggler: Eric Graham's 1987 raytracer, live (`examples/juggler`)
 ```sh
-make demo-juggler       # Graham's own rt1.c + robot.dat (79 spheres), 7.7 ms/frame
+make demo-juggler       # Graham's own rt1.c + robot.dat (79 spheres), 8.1 ms/frame
 make demo-juggler-ham   # the same, quantised like a HAM-6 display
 ```
 The real 1987 renderer over the real 1987 scene — three chrome balls and a
 humanoid built from interpolated sphere chains, swinging its arms and juggling.
-CFabric is within **1.24×** of clang `-O2` (7.7 vs 6.2 ms/frame) and the frames
-are **bit-identical**; a new BVH makes it 3.5× faster than testing all 79 spheres
+CFabric is within **1.26×** of clang `-O2` (8.1 vs 6.4 ms/frame) and the frames
+are **bit-identical**; a new BVH makes it 3.2× faster than testing all 79 spheres
 per ray, with `--brute` asserted to produce the same image. The original took
 reportedly 45 minutes per frame on a 7.14 MHz Amiga. See
 [`examples/juggler/README.md`](examples/juggler/README.md).
