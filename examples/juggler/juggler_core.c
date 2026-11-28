@@ -13,47 +13,84 @@
 #define JUG_MAX_SPHERES 512
 #define JUG_MAX_LAMPS   8
 
-/* One toss per 90 frames at 60 Hz = 1.5 s; a three-ball cascade. */
+/* One throw every JUG_PERIOD/3 frames. At 60 Hz a 90-frame cycle is 1.5 s, i.e.
+ * a new ball every 0.5 s and each ball airborne for two thirds of its cycle —
+ * the classic 3-ball cascade ratio (flight = 2 x throw interval). */
 #define JUG_PERIOD 90
-#define JUG_APEX   2.30   /* needs the stage camera's headroom (see jug_init) */
+/* Two throw heights, as the original's path shows: the ball crosses under the
+ * head to the other hand, then returns over the head. The low pass tops out just
+ * below the chin (head centre z = 6.1, radius 0.5); the high pass clears it. */
+#define JUG_APEX_LOW  0.12   /* tops out just under the chin (ball top < 5.6) */
+#define JUG_APEX_HIGH 3.00
+#define JUG_PI     3.14159265358979323846
 
-static struct rt_sphere  jug_spheres[JUG_MAX_SPHERES];
-static struct rt_lamp    jug_lamps[JUG_MAX_LAMPS];
-static struct rt_world   jug_world;
+/* The two arms are interpolated sphere chains in the .dat, so they can be swung
+ * as rigid bodies about the shoulder: the hand rides up for the throw and drops
+ * to catch. That is what makes this a juggler rather than three balls floating
+ * past a statue.
+ *
+ * Layout notes: CFabric does not support `m[i][j]` yet, so every 2-D table here
+ * is flattened by hand. */
+#define JUG_ARM_MAX   64
+#define JUG_ARM_ANGLE 0.30      /* radians at the top of the swing */
+
+static struct rt_sphere   jug_spheres[JUG_MAX_SPHERES];
+static struct rt_lamp     jug_lamps[JUG_MAX_LAMPS];
+static struct rt_world    jug_world;
 static struct rt_observer jug_obs;
 
 /* The chrome balls are the MIRROR spheres; remember where Graham put them. */
 static int    jug_balls;
 static int    jug_ball_index[4];
-/* flattened: CFabric does not support `m[i][j]` yet, so index by hand */
-static double jug_ball_home[12];
-
-/* The two arms are interpolated sphere chains in the .dat, so they can be swung
- * as rigid bodies about the shoulder. That is what makes this a juggler rather
- * than three balls floating past a statue: each throw lands on a hand at the top
- * of its swing (see jug_animate below).
- *
- * Layout notes: CFabric does not support `m[i][j]` yet, so every 2-D table here
- * is flattened by hand. */
-#define JUG_PI        3.14159265358979323846
-#define JUG_ARM_MAX   64
-#define JUG_ARM_ANGLE 0.30      /* radians at the top of the swing */
+static double jug_ball_home[12];        /* flattened [b*3 + k] */
 
 static int    jug_arm_n;
 static int    jug_arm_first[2];
 static int    jug_arm_count[2];
-static double jug_arm_shoulder[6];                    /* [a*3 + k] */
-static double jug_arm_rest[2 * JUG_ARM_MAX * 3];      /* [(a*MAX + i)*3 + k] */
-static double jug_arm_sign[2];                        /* +1 if the hand is above the shoulder */
+static int    jug_arm_hand[2];          /* which hand (0 = A, 1 = B) each arm is */
+static double jug_arm_shoulder[6];      /* [a*3 + k] */
+static double jug_arm_rest[2 * JUG_ARM_MAX * 3];
+static double jug_arm_sign[2];          /* +1 if the hand is above the shoulder */
 
-/* Release / catch points: just above the tips of the two raised arms
- * (robot.dat's arm chains end at (-1.1,-2.0,4.1) and (-1.0,1.9,4.8)). */
-static double jug_hand_a[3] = { -1.05, -2.00, 4.85 };
-static double jug_hand_b[3] = { -1.05,  1.90, 5.55 };
-static double jug_depth[4]  = { -0.14, 0.14, 0.0, 0.0 };
+/* Hand geometry, precomputed once:
+ *   rest[h]  hand centre with the arm hanging at its rest angle (the catch point)
+ *   peak[h]  hand centre at the top of the swing (the release point)
+ *   from[h]  where a ball leaves the hand: peak[h] plus a ball radius of lift */
+static double jug_hand_rest[6];
+static double jug_hand_peak[6];
+static double jug_hand_from[6];
+static double jug_hand_now[6];
+
+static double jug_depth[4] = { -0.10, 0.10, 0.0, 0.0 };
 
 static int jug_ready = 0;
-static int jug_stage = 1;      /* set to 0 for robot.dat's exact still framing */
+static int jug_stage = 1;      /* 0 = robot.dat's exact still framing */
+
+static void jug_rotate_point(const double *pivot, const double *src,
+                             double theta, double *out) {
+    double c = cos(theta), s = sin(theta);
+    double y = src[1] - pivot[1];
+    double z = src[2] - pivot[2];
+    out[0] = src[0];
+    out[1] = pivot[1] + y * c - z * s;
+    out[2] = pivot[2] + y * s + z * c;
+}
+
+/* Rotate one arm about its shoulder by theta (about the world x axis, which is
+ * the camera's view axis, so the hand swings up and down on screen). */
+static void jug_arm_pose(int a, double theta) {
+    int i;
+    if (a < 0 || a >= jug_arm_n) return;
+    for (i = 0; i < jug_arm_count[a]; i++) {
+        int si = jug_arm_first[a] + i;
+        double *pivot = &jug_arm_shoulder[a * 3];
+        double *rest = &jug_arm_rest[(a * JUG_ARM_MAX + i) * 3];
+        jug_rotate_point(pivot, rest, theta, jug_world.sp[si].pos);
+    }
+    jug_rotate_point(&jug_arm_shoulder[a * 3],
+                     &jug_hand_rest[jug_arm_hand[a] * 3],
+                     theta, &jug_hand_now[jug_arm_hand[a] * 3]);
+}
 
 static int jug_init(const char *dat) {
     int i;
@@ -61,6 +98,10 @@ static int jug_init(const char *dat) {
                        jug_spheres, JUG_MAX_SPHERES,
                        jug_lamps, JUG_MAX_LAMPS))
         return 0;
+
+    /* The still-life framing clips a ball thrown above the head; lift the camera
+     * for the show. Position, azimuth and every object stay as Graham defined. */
+    if (jug_stage) rt_camera_stage(&jug_obs, 5.0, 30.0);
 
     jug_balls = 0;
     for (i = 0; i < jug_world.numsp && jug_balls < 4; i++) {
@@ -72,8 +113,6 @@ static int jug_init(const char *dat) {
             jug_balls++;
         }
     }
-    /* The still-life framing clips a thrown ball; lift the camera for the show. */
-    if (jug_stage) rt_camera_stage(&jug_obs, 5.0, 30.0);
 
     /* Find the arms: objects that start at shoulder height (z > 5) and end in a
      * small hand sphere well above the ground. Legs start at z = 2.9, the torso
@@ -91,6 +130,7 @@ static int jug_init(const char *dat) {
         b = jug_arm_n;
         jug_arm_first[b] = first;
         jug_arm_count[b] = n;
+        jug_arm_hand[b] = (sl->pos[1] < 0.0) ? 0 : 1;
         for (k = 0; k < 3; k++) jug_arm_shoulder[b * 3 + k] = s0->pos[k];
         jug_arm_sign[b] = (sl->pos[1] > s0->pos[1]) ? 1.0 : -1.0;
         for (k = 0; k < n; k++) {
@@ -101,28 +141,24 @@ static int jug_init(const char *dat) {
         jug_arm_n++;
     }
 
+    /* Hand points: rest (catch) and peak (release), plus the release point. */
+    for (i = 0; i < jug_arm_n; i++) {
+        int h = jug_arm_hand[i];
+        int last = jug_arm_first[i] + jug_arm_count[i] - 1;
+        double *pivot = &jug_arm_shoulder[i * 3];
+        jug_rotate_point(pivot, jug_world.sp[last].pos, 0.0, &jug_hand_rest[h * 3]);
+        jug_rotate_point(pivot, jug_world.sp[last].pos,
+                         jug_arm_sign[i] * JUG_ARM_ANGLE, &jug_hand_peak[h * 3]);
+        jug_hand_from[h * 3 + 0] = jug_hand_peak[h * 3 + 0];
+        jug_hand_from[h * 3 + 1] = jug_hand_peak[h * 3 + 1];
+        jug_hand_from[h * 3 + 2] = jug_hand_peak[h * 3 + 2] + 0.35;
+        jug_hand_now[h * 3 + 0] = jug_hand_rest[h * 3 + 0];
+        jug_hand_now[h * 3 + 1] = jug_hand_rest[h * 3 + 1];
+        jug_hand_now[h * 3 + 2] = jug_hand_rest[h * 3 + 2];
+    }
+
     jug_ready = 1;
     return 1;
-}
-
-/* Rotate one arm about its shoulder by `theta` (about the world x axis, which is
- * the camera's view axis, so the hand swings up and down on screen). */
-static void jug_arm_pose(int a, double theta) {
-    double shy, shz, c, s;
-    int i;
-    if (a < 0 || a >= jug_arm_n) return;
-    c = cos(theta);
-    s = sin(theta);
-    shy = jug_arm_shoulder[a * 3 + 1];
-    shz = jug_arm_shoulder[a * 3 + 2];
-    for (i = 0; i < jug_arm_count[a]; i++) {
-        int si = jug_arm_first[a] + i;
-        double ry = jug_arm_rest[(a * JUG_ARM_MAX + i) * 3 + 1] - shy;
-        double rz = jug_arm_rest[(a * JUG_ARM_MAX + i) * 3 + 2] - shz;
-        jug_world.sp[si].pos[0] = jug_arm_rest[(a * JUG_ARM_MAX + i) * 3 + 0];
-        jug_world.sp[si].pos[1] = shy + ry * c - rz * s;
-        jug_world.sp[si].pos[2] = shz + ry * s + rz * c;
-    }
 }
 
 /* Restore Graham's exact pose (used for the reference-image comparison). */
@@ -135,39 +171,64 @@ static void jug_pose_reset(void) {
     for (b = 0; b < jug_arm_n; b++) jug_arm_pose(b, 0.0);
 }
 
-/* Deterministic three-ball cascade: ball b is at phase (f/PERIOD + b/3) mod 1,
- * travels A->B over the first half of its phase and back over the second, and
- * follows a parabola (z rises by APEX*4s(1-s)) while doing it. */
+/* Hand height over one throw cycle: peak at the throw, trough at the catch. */
+static double jug_arm_theta(int a, unsigned f) {
+    unsigned per = (unsigned)((JUG_PERIOD * 2) / 3);   /* 60 frames = one throw per arm */
+    unsigned off = (a == 0) ? 0u : per / 2;            /* hands alternate */
+    unsigned ph = (f + off) % per;
+    double u = (double)ph / (double)per;
+    double hump = 0.5 + 0.5 * cos(2.0 * JUG_PI * u);
+    return jug_arm_sign[a] * JUG_ARM_ANGLE * hump;
+}
+
+/* Deterministic three-ball cascade.
+ *
+ * One throw every JUG_PERIOD/3 frames, alternating hands; each ball is held for
+ * a third of its cycle and flies for the other two thirds along a parabola that
+ * clears the head. That is the path the original shows: hand -> over the head ->
+ * other hand, with two balls airborne and one in a hand at all times (so no two
+ * balls ever share a point on the arc).
+ *
+ * Hand assignment: ball b's throw in window w is global slot 3w+1-b, so the hand
+ * is that slot's parity; successive flights of the same ball therefore alternate
+ * hands, which is exactly a cascade.
+ *
+ * While a ball is held it rides the hand: its position is the release point plus
+ * however far the hand has dropped from its peak. */
 static void jug_animate(unsigned f) {
-    int b, k;
+    int b, k, a;
     if (jug_balls <= 0) return;
+
+    /* Arms first: the held ball needs the hand's current position. */
+    for (a = 0; a < jug_arm_n; a++) jug_arm_pose(a, jug_arm_theta(a, f));
+
     for (b = 0; b < jug_balls; b++) {
-        unsigned step = (unsigned)((f + (unsigned)((b * JUG_PERIOD) / jug_balls))
-                                   % (unsigned)JUG_PERIOD);
-        double t = (double)step / (double)JUG_PERIOD;
-        double s, *from, *to;
+        unsigned base = (unsigned)((b * JUG_PERIOD) / jug_balls);
+        unsigned g = f + base;
+        unsigned w = g / (unsigned)JUG_PERIOD;
+        unsigned ph = g % (unsigned)JUG_PERIOD;
+        double t = (double)ph / (double)JUG_PERIOD;
+        int dir = ((int)w + 1 - b) & 1;          /* 0 = A->B, 1 = B->A */
+        int hfrom = dir ? 1 : 0;
+        int hto = 1 - hfrom;
         struct rt_sphere *sp = &jug_world.sp[jug_ball_index[b]];
 
-        if (t < 0.5) { s = t * 2.0; from = jug_hand_a; to = jug_hand_b; }
-        else         { s = (t - 0.5) * 2.0; from = jug_hand_b; to = jug_hand_a; }
-
-        for (k = 0; k < 3; k++)
-            sp->pos[k] = from[k] + (to[k] - from[k]) * s;
-        sp->pos[2] += JUG_APEX * 4.0 * s * (1.0 - s);
-        sp->pos[1] += jug_depth[b % 4];
-    }
-
-    /* Hands: one swing per throw. A throw happens every JUG_PERIOD/3 frames and
-     * alternates hands, so arm A peaks at f = 0 (mod 30) and arm B at f = 15.
-     * Every ball leaves a hand exactly on one of those peaks, which is why the
-     * motion reads as catching and throwing rather than as a floating statue. */
-    for (b = 0; b < jug_arm_n; b++) {
-        unsigned per = (unsigned)(JUG_PERIOD / 3);
-        unsigned off = (b == 0) ? 0u : per / 2;
-        unsigned ph = (f + off) % per;
-        double u = (double)ph / (double)per;
-        double hump = 0.5 + 0.5 * cos(2.0 * JUG_PI * u);
-        jug_arm_pose(b, jug_arm_sign[b] * JUG_ARM_ANGLE * hump);
+        if (t < 1.0 / 3.0) {
+            /* held: release point + (hand_now - hand_peak) */
+            for (k = 0; k < 3; k++)
+                sp->pos[k] = jug_hand_from[hfrom * 3 + k]
+                           + (jug_hand_now[hfrom * 3 + k] - jug_hand_peak[hfrom * 3 + k]);
+        } else {
+            double s = (t - 1.0 / 3.0) * 1.5;    /* 0..1 over the flight */
+            double apex = (dir == 0) ? JUG_APEX_LOW : JUG_APEX_HIGH;
+            for (k = 0; k < 3; k++) {
+                double from = jug_hand_from[hfrom * 3 + k];
+                double to = jug_hand_rest[hto * 3 + k] + (k == 2 ? 0.35 : 0.0);
+                sp->pos[k] = from + (to - from) * s;
+            }
+            sp->pos[2] += apex * 4.0 * s * (1.0 - s);
+            sp->pos[1] += jug_depth[b % 4] * 4.0 * s * (1.0 - s);
+        }
     }
 }
 

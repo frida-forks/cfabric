@@ -42,10 +42,14 @@ stub `setup()` and the HAM encoder) are exactly the parts reimplemented here.
    fit. Observer position, azimuth, scene and renderer are untouched;
    `juggler_cli --dat-camera` renders Graham's exact view.
 4. **The animation is ours.** The 24 per-frame scene files of the original were
-   never published — only the static `robot.dat` pose. The balls follow real
-   parabolas between the hands (no trig in the motion), and the arms are rotated
-   as rigid bodies about their shoulders, one swing per throw, alternating
-   hands, so every release lands on a hand at the top of its swing.
+   never published — only the static `robot.dat` pose. The balls follow the path
+   the original shows: a **low pass under the head** (right hand to left hand,
+   apex z≈5.2, just under the chin) and a **high throw over the head** on the way
+   back (apex z≈8.0). Each ball is held for a third of its cycle and airborne for
+   the other two thirds, so two are in the air and one is in a hand at all times.
+   The arms are rotated as rigid bodies about their shoulders, one swing per
+   throw, alternating hands, and the held ball rides the hand: every release
+   happens at the top of its swing and every catch at the bottom.
 5. **HAM is approximated.** `--ham` quantises each channel to the 15 levels of a
    4-bit DAC with a 2×2 ordered dither. The real HAM-6 mode encoded
    "modify one channel of the previous pixel" in the Denise chip, not in this
@@ -55,11 +59,11 @@ stub `setup()` and the HAM encoder) are exactly the parts reimplemented here.
 
 | Engine | 24 frames | ms/frame | ≥ fps |
 | :--- | ---: | ---: | ---: |
-| **CFabric, BVH** | 196 ms | **8.2** | 122 |
-| CFabric, brute force (79 spheres) | 586 ms | 24.4 | 41 |
-| clang `-O2`, BVH | 155 ms | 6.5 | 154 |
+| **CFabric, BVH** | 185 ms | **7.7** | 130 |
+| CFabric, brute force (79 spheres) | 638 ms | 26.6 | 38 |
+| clang `-O2`, BVH | 149 ms | 6.2 | 161 |
 
-CFabric is within **1.26×** of clang on this workload and the BVH is a **3.0×**
+CFabric is within **1.24×** of clang on this workload and the BVH is a **3.5×**
 win over testing every sphere every ray. The window is capped at 60 fps by the
 host's `NSTimer`, so both engines sit at the cap with headroom; the title bar
 shows the achieved rate and the cart's actual render cost.

@@ -202,19 +202,19 @@ new and is the only reason the scene is realtime.
 
 | Engine | 24 frames | ms/frame | equivalent fps |
 | :--- | ---: | ---: | ---: |
-| **CFabric, BVH** | 196 ms | **8.2** | 122 |
-| CFabric, brute force (79 spheres) | 586 ms | 24.4 | 41 |
-| clang `-O2`, BVH | 155 ms | 6.5 | 154 |
+| **CFabric, BVH** | 185 ms | **7.7** | 130 |
+| CFabric, brute force (79 spheres) | 638 ms | 26.6 | 38 |
+| clang `-O2`, BVH | 149 ms | 6.2 | 161 |
 
-CFabric is within **1.26×** of clang on a recursive f64 renderer, and the BVH is
-**3.0×** faster than testing all 79 spheres per ray. The acceleration is
+CFabric is within **1.24×** of clang on a recursive f64 renderer, and the BVH is
+**3.5×** faster than testing all 79 spheres per ray. The acceleration is
 observation-only: `--brute` and BVH produce bit-identical framebuffers, asserted
 in `tests/test_juggler.py`.
 
 The 1987 comparison is the point of the exercise. The Amiga 1000 ran a 7.14 MHz
 68000; the original 24-frame loop is commonly reported at **45 minutes to an hour
 per frame**, i.e. roughly a day of rendering for one second of animation. The
-same scene, same shading model, now renders in 8 ms.
+same scene, same shading model, now renders in 7.7 ms.
 
 Full provenance, deviations and the animation design: [`examples/juggler/README.md`](../examples/juggler/README.md).
 

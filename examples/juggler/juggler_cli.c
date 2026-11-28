@@ -34,7 +34,7 @@ static int jug_write_ppm(const char *path, const unsigned char *img) {
 int main(int argc, char **argv) {
     const char *dat = "examples/juggler/juggler.dat";
     const char *ppm = 0;
-    int frames = 1, animate = 1, ham = 0, i;
+    int frames = 1, animate = 1, ham = 0, i, trace = 0;
     unsigned long long h;
     int rc = 0;
 
@@ -44,6 +44,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--ham") == 0) ham = 1;
         else if (strcmp(argv[i], "--brute") == 0) rt_bvh_enabled = 0;
         else if (strcmp(argv[i], "--dat-camera") == 0) jug_stage = 0;
+        else if (strcmp(argv[i], "--trace") == 0) trace = 1;
         else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) ppm = argv[++i];
         else if (strcmp(argv[i], "--dat") == 0 && i + 1 < argc) dat = argv[++i];
     }
@@ -54,8 +55,16 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    for (i = 0; i < frames; i++)
+    for (i = 0; i < frames; i++) {
+        int b;
         jug_frame((unsigned)i, animate, ham, g_img);
+        if (trace) {
+            for (b = 0; b < jug_balls; b++) {
+                struct rt_sphere *s = &jug_world.sp[jug_ball_index[b]];
+                printf("ball %d %d %.4f %.4f %.4f\n", i, b, s->pos[0], s->pos[1], s->pos[2]);
+            }
+        }
+    }
 
     h = jug_hash(g_img, JUG_W * JUG_H * 3);
     if (ppm && !jug_write_ppm(ppm, g_img)) rc = 2;
