@@ -47,17 +47,17 @@ No RISC-V hardware is available here, so every engine is booted as a freestandin
 | Benchmark (instructions retired) | **CFabric** | GCC `-O2` | GCC `-O3` | Clang `-O2` | Clang `-O3` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Mandelbrot 240×160** | 10.46M | **8.21M** | **8.21M** | 9.19M | 9.19M |
-| **Collatz 1..100k** | 129.55M | **47.00M** | 48.88M | 61.60M | 61.60M |
+| **Collatz 1..100k** | 90.10M | **47.00M** | 48.88M | 61.60M | 61.60M |
 | **Prime Sieve N=1M** | **14.15M** | 17.62M | 14.99M | 15.50M | 15.50M |
 | **`fib(30)`** | 37.70M | **18.25M** | 18.98M | 30.45M | 30.45M |
-| **Raytracer 320×200 (`f64`)** | 36.58M | 29.48M | **24.99M** | 28.42M | 28.42M |
+| **Raytracer 320×200 (`f64`)** | 36.41M | 29.48M | **24.99M** | 28.42M | 28.42M |
 | **Sudoku MRV (3 hard)** | 28.99M | 16.79M | **16.11M** | 18.92M | 18.16M |
 | **Sudoku DLX+FC (4 hard)** | 64.47M | 46.84M | **37.10M** | 70.64M | 66.79M |
-| **Merge Sort N=100k** | 49.85M | 32.53M | **31.56M** | 35.48M | 32.92M |
-| **Quick Sort N=100k** | 20.64M | **16.60M** | 16.64M | 16.70M | 16.71M |
-| **Geometric Mean** | 33.34M | **22.62M** | **21.28M** | 26.30M | 25.80M |
+| **Merge Sort N=100k** | 38.93M | 32.53M | **31.56M** | 35.48M | 32.92M |
+| **Quick Sort N=100k** | 20.55M | **16.60M** | 16.64M | 16.70M | 16.71M |
+| **Geometric Mean** | 31.12M | **22.62M** | **21.28M** | 26.30M | 25.80M |
 
-CFabric lands within **1.27× of Clang `-O2`** and **1.47× of GCC `-O2`** on instructions retired, **wins Prime Sieve outright**, compiles **20×–57× faster** (4.4 ms vs 89 ms / 251 ms), and all five engines produce **bit-identical checksums on 9/9 benchmarks**. The outlier is Collatz (2.76×): RV64IMAFD has no `csel`, so the branchless MUX costs 5 extra instructions per step where GCC simply branches. Full methodology, image-size table and caveats: [`docs/performance.md`](docs/performance.md#4-risc-v-64-bit-rv64imafd--bare-metal-qemu-matrix); reproduce with `make bench-rv64`.
+CFabric lands within **1.18× of Clang `-O2`** and **1.38× of GCC `-O2`** on instructions retired, **wins Prime Sieve outright**, compiles **20×–57× faster** (4.3 ms vs 89 ms / 251 ms), and all five engines produce **bit-identical checksums on 9/9 benchmarks**. Because RV64IMAFD has no `csel`, if-conversion is disabled for this target and `?:` lowers to a real branch (Collatz −30%, Merge Sort −22% versus eager MUX synthesis). Full methodology, image-size table and caveats: [`docs/performance.md`](docs/performance.md#4-risc-v-64-bit-rv64imafd--bare-metal-qemu-matrix); reproduce with `make bench-rv64`.
 
 ### Example Programs (end-to-end, ARM64)
 
@@ -71,7 +71,7 @@ The five flagship programs in `examples/` (real `main()`, `printf`, `malloc`) ra
 | **sudoku** (3 puzzles) | **1.27 ms** | **2.18 ms** | 153 ms | 3.51 ms | **0.62×** |
 | **sudoku_dlx** (4 hard) | **1.90 ms** | 5.68 ms | 245 ms | **4.29 ms** | 1.32× |
 
-All five also produce byte-identical output when compiled for RV64 and booted under QEMU, and land at 1.22×–1.80× of the best GCC/Clang RV64 build on instructions retired.
+All five also produce byte-identical output when compiled for RV64 and booted under QEMU, and land at 1.22×–1.80× of the best GCC/Clang RV64 build on instructions retired (3.6–5.4 ms compile time).
 
 ### Compiler Overview
 

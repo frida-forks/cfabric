@@ -647,6 +647,29 @@ static uint32_t flush_pending_args(uint32_t call_fn_reg_preserve) {
 /* ============================================================================
  * Per-Core RV64 Emission
  * ============================================================================ */
+/* rd = cond ? rt : rf.
+ *
+ * RV64IMAFD has no conditional-select instruction, so this is a real branch:
+ * 2-3 instructions (and only one arm is materialised at the call site) instead
+ * of the 5-instruction XOR-mask (sltu/sub/xor/and/xor) it replaces. GCC and
+ * Clang lower `?:` the same way for RISC-V.
+ *
+ * Precondition: `cond` is not `rd` and is not written before the branch, and it
+ * may be any value (only its zero/non-zero-ness is tested). */
+static void rv_select_br(uint32_t rd, uint32_t cond, uint32_t rt, uint32_t rf) {
+    if (rd == rf) {
+        emit32(enc_b(8, RV_ZERO, cond, 0)); /* beq cond, zero, +8 : keep rf */
+        rv_mv(rd, rt);
+    } else if (rd == rt) {
+        emit32(enc_b(8, RV_ZERO, cond, 1)); /* bne cond, zero, +8 : keep rt */
+        rv_mv(rd, rf);
+    } else {
+        rv_mv(rd, rf);
+        emit32(enc_b(8, RV_ZERO, cond, 0)); /* beq cond, zero, +8 : keep rf */
+        rv_mv(rd, rt);
+    }
+}
+
 static void emit_one_core_rv64(IPCore *core) {
     core->jit_offset = s_off;
     s_parg_cnt = 0;
@@ -1068,35 +1091,31 @@ static void emit_one_core_rv64(IPCore *core) {
                 uint32_t ra = load_int_op(n->in0, RV_T0);
                 uint32_t rb = load_int_op(n->in1, RV_T1);
                 uint32_t rd = dst_int_reg(n, RV_T0);
-                /* Branchless XOR-mask MUX: mask = -(rc != 0); rd = rb ^ ((ra ^ rb) & mask) */
-                rv_sltu(RV_T2, RV_ZERO, rc);
-                rv_sub(RV_T2, RV_ZERO, RV_T2);
-                rv_xor(RV_T0, ra, rb);
-                rv_and(RV_T0, RV_T0, RV_T2);
-                rv_xor(rd, rb, RV_T0);
+                /* Branch select (no csel in RV64IMAFD). If the destination aliases
+                 * the condition wire, materialise 0/1 into the scratch first. */
+                if (rd == rc) {
+                    rv_sltu(RV_T2, RV_ZERO, rc);
+                    rc = RV_T2;
+                }
+                rv_select_br(rd, rc, ra, rb);
                 store_int_dst(n, rd);
             }
             break;
         }
         case OP_MUX_CMP_IMM: {
             uint32_t rc = load_int_op(n->in2, RV_T2);
-            uint32_t ra = load_int_op(n->in0, RV_T0);
-            uint32_t rb = load_int_op(n->in1, RV_T1);
-            uint32_t rd = dst_int_reg(n, RV_T0);
-            /* Compute cond = (rc <cc> imm) into RV_T2 (save ra/rb if spilled into T0/T1?
-             * Wait: if imm != 0, we need a scratch reg for imm; load ra/rb AFTER cond!) */
+            /* Compute cond = (rc <cc> imm) into RV_T2 before touching ra/rb:
+             * a non-zero imm needs RV_T0 as scratch. */
             if (n->imm == 0) {
                 rv_emit_cmp_val(n->aux, RV_T2, rc, RV_ZERO);
             } else {
                 rv_mov_imm64(RV_T0, (uint64_t)(int64_t)n->imm);
                 rv_emit_cmp_val(n->aux, RV_T2, rc, RV_T0);
             }
-            ra = load_int_op(n->in0, RV_T0);
-            rb = load_int_op(n->in1, RV_T1);
-            rv_sub(RV_T2, RV_ZERO, RV_T2);
-            rv_xor(RV_T0, ra, rb);
-            rv_and(RV_T0, RV_T0, RV_T2);
-            rv_xor(rd, rb, RV_T0);
+            uint32_t ra = load_int_op(n->in0, RV_T0);
+            uint32_t rb = load_int_op(n->in1, RV_T1);
+            uint32_t rd = dst_int_reg(n, RV_T0);
+            rv_select_br(rd, RV_T2, ra, rb); /* rd is a pin or RV_T0, never RV_T2 */
             store_int_dst(n, rd);
             break;
         }
@@ -1106,15 +1125,13 @@ static void emit_one_core_rv64(IPCore *core) {
             uint32_t ra = load_int_op(n->in0, RV_T0);
             uint32_t rb = load_int_op(n->in1, RV_T1);
             uint32_t rd = dst_int_reg(n, RV_T0);
-            rv_andi(RV_T2, rc, 1);         /* 0 if even, 1 if odd */
-            rv_addi(RV_T2, RV_T2, -1);     /* -1 if even (pick ra), 0 if odd (pick rb+aux) */
+            rv_andi(RV_T2, rc, 1);         /* 1 if odd -> pick (in1 + aux) */
+            uint32_t rv_odd = rb;
             if (n->aux != 0) {
                 rv_addi(RV_T1, rb, (int32_t)n->aux);
-                rb = RV_T1;
+                rv_odd = RV_T1;
             }
-            rv_xor(RV_T0, ra, rb);
-            rv_and(RV_T0, RV_T0, RV_T2);
-            rv_xor(rd, rb, RV_T0);
+            rv_select_br(rd, RV_T2, rv_odd, ra);
             store_int_dst(n, rd);
             break;
         }

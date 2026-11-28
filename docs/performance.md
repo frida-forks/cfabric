@@ -73,15 +73,15 @@ There is no RISC-V hardware and no `qemu-riscv64` user-mode emulator on this hos
 | Benchmark | **CFabric** | GCC `-O2` | GCC `-O3` | Clang `-O2` | Clang `-O3` | CFabric vs best |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Mandelbrot 240×160** | 10,462,100 | **8,205,500** | **8,205,500** | 9,194,200 | 9,194,200 | 1.275× |
-| **Collatz 1..100k** *(MUX)* | 129,546,100 | **47,001,200** | 48,882,300 | 61,599,000 | 61,599,000 | 2.756× |
+| **Collatz 1..100k** | 90,095,600 | **47,001,200** | 48,882,300 | 61,599,000 | 61,599,000 | 1.917× |
 | **Prime Sieve N=1M** | **14,151,500** | 17,618,400 | 14,993,400 | 15,496,900 | 15,496,900 | **1.000×** |
 | **`fib(30)`** | 37,695,500 | **18,251,300** | 18,981,100 | 30,449,900 | 30,449,900 | 2.065× |
-| **Raytracer 320×200 (`f64`)** | 36,584,600 | 29,480,400 | **24,991,000** | 28,417,600 | 28,417,600 | 1.464× |
+| **Raytracer 320×200 (`f64`)** | 36,406,600 | 29,480,400 | **24,991,000** | 28,417,600 | 28,417,600 | 1.457× |
 | **Sudoku MRV (3 hard)** | 28,994,400 | 16,790,100 | **16,110,800** | 18,916,200 | 18,161,800 | 1.800× |
 | **Sudoku DLX+FC (4 hard)** | 64,472,700 | 46,841,100 | **37,101,000** | 70,644,500 | 66,786,400 | 1.738× |
-| **Merge Sort N=100k** | 49,854,400 | 32,526,500 | **31,562,500** | 35,483,100 | 32,918,300 | 1.580× |
-| **Quick Sort N=100k** | 20,636,700 | **16,600,500** | 16,636,000 | 16,704,900 | 16,708,200 | 1.243× |
-| **Geometric Mean** | 33,338,097 | **22,623,548** | **21,281,308** | 26,297,858 | 25,800,940 | **1.268× vs Clang `-O2`** |
+| **Merge Sort N=100k** | 38,934,300 | 32,526,500 | **31,562,500** | 35,483,100 | 32,918,300 | 1.234× |
+| **Quick Sort N=100k** | 20,550,000 | **16,600,500** | 16,636,000 | 16,704,900 | 16,708,200 | 1.238× |
+| **Geometric Mean** | 31,120,577 | **22,623,548** | **21,281,308** | 26,297,858 | 25,800,940 | **1.183× vs Clang `-O2`** |
 
 ### 4.2 Loadable image size, bytes (lower is better)
 
@@ -115,8 +115,8 @@ There is no RISC-V hardware and no `qemu-riscv64` user-mode emulator on this hos
 
 ### 4.4 What the RV64 numbers say
 
-1. **Code quality is within 1.27× of Clang `-O2` and 1.47× of GCC `-O2` on instructions retired**, with a win on **Prime Sieve** (14.15M instructions, fewer than every reference including both `-O3` builds) and near-parity on **Quick Sort** (1.24×). Against the *same* compiler's `-O3`, CFabric is 1.29× (Clang) and 1.57× (GCC).
-2. **Collatz is the outlier at 2.76× and it is a pure ISA-shape effect**: RV64IMAFD has **no conditional-select instruction**, so CFabric's branchless if-conversion emits a 5-instruction XOR-mask select and the inner loop becomes 12 instructions per step, versus ~4.4 for GCC's predictable branch. On ARM64 the same benchmark is a single `csel` and CFabric beats `-O3`. Actionable follow-up: make netlist if-conversion cost-aware on RV64 (prefer a branch, or `czero.*` when Zicond is available) — tracked in [`riscv64-plan.md`](riscv64-plan.md) Phase D.
+1. **Code quality is within 1.18× of Clang `-O2` and 1.38× of GCC `-O2` on instructions retired**, with a win on **Prime Sieve** (14.15M instructions, fewer than every reference including both `-O3` builds) and near-parity on **Quick Sort** (1.24×) and **Merge Sort** (1.23×). Against the *same* compiler's `-O3`, CFabric is 1.21× (Clang) and 1.46× (GCC).
+2. **RV64IMAFD has no conditional-select instruction, and CFabric now stops pretending it does.** Netlist if-conversion (`if/else` diamond → branchless `OP_MUX`) is disabled for RV64 and the remaining `?:` nodes lower to a 2–3 instruction branch instead of a 5-instruction XOR mask, matching GCC/Clang. Measured effect: **Collatz 129.5M → 90.1M instructions (−30%)** and **Merge Sort 49.9M → 38.9M (−22%)**, taking the geomean from 33.3M to 31.1M. The two benchmarks that did *not* move (Sudoku, DLX) were already branchy — their gap comes from CFabric's out-of-line `popcount9` calls and heavy save/restore prologues, a shared weakness that the M1's out-of-order window hides on ARM64 but an instruction count does not. The one regression is the example-level raytracer (36.65M → 38.14M, +4%): its 3-variable FP `if/else` stays in Flip-Flops when if-converted, while the branching form flushes them. Collatz is still 1.92× because GCC additionally rewrites the Collatz recurrence (`3x+1` is always even, so it fuses "odd step + halving") and unrolls the loop by two.
 3. **`fib` at 2.07×** is an algorithmic difference, not a codegen one: GCC rewrites the naive double recursion into a linear loop that needs one call per two levels, while CFabric's TRE only fires on true self tail calls.
 4. **Images are larger (3.7× GCC `-O2`, 2.6× Clang `-O2` on the geomean)** because every CFabric image carries the fixed 128-byte M-mode stub, a per-module deduplicated 8-byte literal/FP pool, and no cross-function specialization; the gap narrows against `-O3` (1.63×) and CFabric is **smaller than GCC `-O3` on Sudoku DLX+FC**.
 5. **Compile+link is 20× faster than GCC `-O2` and 57× faster than Clang `-O2`** end-to-end, with all five engines producing bit-identical results.
@@ -160,18 +160,18 @@ Sections 1–4 measure isolated kernels. This section runs the **five flagship p
 
 | Example | **CFabric compile** | GCC `-O2` | GCC `-O3` | Clang `-O2` | Clang `-O3` | **CFabric instr** | GCC `-O2` | GCC `-O3` | Clang `-O2` | Clang `-O3` | vs best |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **raytracer** | **5.5 ms** | 121 ms | 152 ms | 232 ms | 242 ms | 36.65M | 29.77M | **25.01M** | 28.42M | 28.42M | 1.465× |
-| **sort_merge** | **4.5 ms** | 122 ms | 187 ms | 268 ms | 275 ms | 52.26M | 34.08M | **33.23M** | 37.36M | 34.79M | 1.573× |
-| **sort_quick** | **5.4 ms** | 102 ms | 122 ms | 236 ms | 297 ms | 51.75M | **42.27M** | 42.35M | 42.67M | 42.69M | 1.224× |
-| **sudoku** | **4.6 ms** | 123 ms | 280 ms | 260 ms | 268 ms | 29.04M | 16.82M | **16.13M** | 18.94M | 18.19M | 1.800× |
-| **sudoku_dlx** | **6.2 ms** | 255 ms | 631 ms | 306 ms | 341 ms | 64.53M | 46.86M | **37.12M** | 70.66M | 66.80M | 1.739× |
+| **raytracer** | **4.3 ms** | 104 ms | 143 ms | 224 ms | 227 ms | 38.14M | 29.77M | **25.01M** | 28.42M | 28.42M | 1.525× |
+| **sort_merge** | **3.8 ms** | 113 ms | 166 ms | 228 ms | 233 ms | 41.34M | 34.08M | **33.23M** | 37.36M | 34.79M | 1.244× |
+| **sort_quick** | **3.6 ms** | 94 ms | 112 ms | 221 ms | 233 ms | 51.51M | **42.27M** | 42.35M | 42.67M | 42.69M | 1.219× |
+| **sudoku** | **4.8 ms** | 115 ms | 221 ms | 240 ms | 241 ms | 29.04M | 16.82M | **16.13M** | 18.94M | 18.19M | 1.800× |
+| **sudoku_dlx** | **5.4 ms** | 229 ms | 578 ms | 279 ms | 310 ms | 64.53M | 46.86M | **37.12M** | 70.66M | 66.80M | 1.739× |
 
 ### 5.4 What the examples say
 
 1. **Compile speed is the headline**: 0.4–1.9 ms per example on ARM64 versus 61–245 ms for Clang (≈80–250×) and 102–631 ms for GCC on RV64 (≈20–100×). That gap is end-to-end and includes linking for the reference compilers.
 2. **ARM64 execution lands at 0.62×–1.32× of Clang `-O3`** — CFabric is *faster* on the raytracer, Quick Sort and both Sudoku programs, and 8–32% slower on Merge Sort and DLX. This matches the kernel matrix (§1): CFabric is at `-O3` parity on real programs too, not just microbenchmarks.
 3. **x86-64 is at parity on three of five** (0.97×–0.99×) and 1.3–1.7× slower on DLX and the FP-heavy raytracer — the same shape as the kernel matrix, where the raytracer kernel is 1.90× slower than `-O3` on x86-64.
-4. **RV64 sits at 1.22×–1.80× of the best reference** on instructions retired, with Quick Sort closest (1.22×) and Sudoku MRV furthest (1.80×); compile time is 4.5–6.2 ms versus 102–631 ms. All five programs produce **byte-identical output** to the native runs.
+4. **RV64 sits at 1.22×–1.80× of the best reference** on instructions retired, with Quick Sort closest (1.22×) and Sudoku MRV furthest (1.80×); compile time is 3.6–5.4 ms versus 94–578 ms. All five programs produce **byte-identical output** to the native runs.
 
 ---
 

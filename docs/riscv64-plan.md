@@ -40,8 +40,11 @@
 - [x] Hardening: link-time `cf_die` guards for code+pool overruns past the string pool, string pool past the data arena, data arena past the stack top, and a boot-stub length assertion (`p <= 0x78`).
 
 ### Phase D — optional follow-ups
-- [ ] **Cost-aware if-conversion on RV64** (biggest measured win): RV64IMAFD has no conditional select, so the branchless XOR-mask MUX costs 5 instructions per select. On `Collatz 1..100k` that makes CFabric need **2.76× the instructions of GCC `-O2`** (12-instruction inner loop vs ~4.4 for a branch), whereas on ARM64 the same code is one `csel` and wins. Prefer a real branch (or `czero.eqz`/`czero.nez` under Zicond) when the select is cheap to predict.
-- [ ] `Zbb`/`Zba`: `cpop`, `ctz`, `sh1add`/`sh2add`/`sh3add`, `min`/`max`, replacing the SWAR sequences.
+- [x] **Cost-aware if-conversion on RV64** (biggest measured win, implemented): RV64IMAFD has no conditional select, so netlist if-conversion (`if/else` diamond → branchless `OP_MUX`) is now disabled for this target in both `c_synth.c` and `opt.c::pass_if_convert`, and the remaining `?:` nodes (`OP_MUX`, `OP_MUX_CMP_IMM`, `OP_MUX_TST1`) lower to a 2–3 instruction branch (`rv_select_br`) instead of the 5-instruction XOR mask. Only the taken arm is materialised. Measured: **Collatz 129.5M → 90.1M instructions (−30%)**, **Merge Sort 49.9M → 38.9M (−22%)**, RV64 geomean 33.3M → 31.1M, and vs the references 1.27× → 1.18× (Clang `-O2`) / 1.47× → 1.38× (GCC `-O2`). One regression: the example-level raytracer +4% (its 3-variable FP diamond stays in Flip-Flops when if-converted but is flushed by the branching form).
+- [ ] `Zbb`/`Zba`: `cpop`, `ctz`, `sh1add`/`sh2add`/`sh3add`, `min`/`max`, replacing the SWAR sequences (measured at 2.6× instruction cost versus ARM64 on a popcount/ctz loop).
+- [ ] Inline hot tiny helpers such as `popcount9` into their callers: it currently stays an out-of-line call with a 13-instruction save/restore prologue in the Sudoku MRV inner loop, which is the main reason Sudoku MRV (1.80×) and Sudoku DLX (1.74×) are the two worst RV64 results.
+- [ ] Emit RVC (compressed) instructions: GCC encodes 30% of the same Sudoku program in 16-bit form; CFabric emits none, which accounts for most of the image-size gap and costs I-cache density on real cores.
+- [ ] Collatz-style algebraic rewrites (GCC fuses the `3x+1` odd step with the following halving and unrolls by two), and general 2x loop unrolling, which together account for the remaining 1.92× on that benchmark.
 - [ ] RVV 1.0 lowering of Brick #5 (`vsetivli`, `vle*.v`, `vfmacc.vv`, `vfredusum.vs`).
 - [ ] Native RV64 Linux JIT test (needs real hardware or a Linux guest under QEMU).
 - [ ] RV64 column in the benchmark harness (only worthwhile natively).
@@ -60,7 +63,7 @@
 | Frame | `[sp+0]=ra`, `[sp+8]=s0`, then saved `s*`, saved `fs*`, extra flops, spills, locals. Leaf functions with no frame emit only `ret`. |
 | Constants | ±2 KB `addi`, ±2 GB `lui+addiw`, otherwise a deduplicated 8-byte literal pool loaded via `auipc+ld`. FP constants use `auipc+fld/flw`. `+0.0` is `fmv.d.x zero`. |
 | Branches | One `B`-type instruction (±4 KB) in small cores (≤260 live nodes). Larger cores use inverted-branch plus `jal` (±1 MB). Out-of-range fixups abort loudly. |
-| MUX | Branchless XOR-mask for integers, short branch for FP. |
+| MUX | Real conditional branch for every type (RV64IMAFD has no `csel`), and netlist if-conversion is disabled so only the taken arm is computed. |
 | FP | `fadd/fsub/fmul/fdiv/fsqrt/fmin/fmax`, `fmadd` / `fnmsub` for the DSP ops, `fsgnj*` for neg/abs, `feq/flt/fle`, `fcvt.*` (RTZ for FP→int), inline `OP_FFLOOR`. |
 | popcnt / ctz | Portable SWAR sequences. `ctz(x) = popcnt((x & -x) - 1)`, which gives 64 for 0. |
 | Bare-metal | M-mode stub at `0x80000000`. It parks other harts, sets `mstatus.FS`, sets `sp=0x81000000`, zeroes globals at `0x80200000`, runs init and `kmain`, then writes `0x5555` to the SiFive Test Finisher at `0x100000`. Code starts at `0x80000080`; strings at `0x80180000`. |
@@ -105,12 +108,12 @@ Also worth knowing (compiler limits, unrelated to RV64): 2-D array decay (`mat[0
 
 `make bench-rv64` (`bench/rv64/`) compiles the nine `benchmark_vs_clang.py` kernels for CFabric, `riscv64-elf-gcc` 16.2 and Clang 23 (`-O2`/`-O3`), boots each on `qemu-system-riscv64` and counts **instructions retired** in-guest from `mtime` under `-icount shift=0` (1 tick = 100 instructions, deterministic and validated against hand-counted loops).
 
-- Instructions retired (geomean): **CFabric 33.34M**, GCC `-O2` 22.62M / `-O3` 21.28M, Clang `-O2` 26.30M / `-O3` 25.80M → CFabric is **1.27× Clang `-O2`** and **1.47× GCC `-O2`**, and **wins Prime Sieve outright** (14.15M vs 14.99M for GCC `-O3`).
+- Instructions retired (geomean): **CFabric 31.12M**, GCC `-O2` 22.62M / `-O3` 21.28M, Clang `-O2` 26.30M / `-O3` 25.80M → CFabric is **1.18× Clang `-O2`** and **1.38× GCC `-O2`**, and **wins Prime Sieve outright** (14.15M vs 14.99M for GCC `-O3`).
 - Image bytes (geomean): CFabric 3,676 vs GCC `-O2` 979 / `-O3` 2,255, Clang `-O2` 1,414 / `-O3` 1,905. The fixed 128-byte M-mode stub and the per-module literal pool dominate the small kernels; CFabric is smaller than GCC `-O3` on Sudoku DLX+FC.
-- Compile+link: **4.4 ms** vs 88.8 ms (GCC `-O2`) and 250.9 ms (Clang `-O2`).
+- Compile+link: **3.7 ms** vs 78.6 ms (GCC `-O2`) and 222.8 ms (Clang `-O2`).
 - All five engines produced **bit-identical checksums on 9/9 benchmarks**, which additionally cross-validates this backend against two independent compilers.
 
-The five **example programs** were benchmarked the same way: 1.22×–1.80× of the best GCC/Clang RV64 build on instructions retired (Quick Sort closest at 1.22×, Sudoku MRV furthest at 1.80×), 4.5–6.2 ms compile time, and byte-identical output for all five. See `bench/examples_matrix.py` (`make bench-examples`).
+The five **example programs** were benchmarked the same way: 1.22×–1.80× of the best GCC/Clang RV64 build on instructions retired (Quick Sort closest at 1.22×, Sudoku MRV furthest at 1.80×), 3.6–5.4 ms compile time, and byte-identical output for all five. See `bench/examples_matrix.py` (`make bench-examples`).
 
 The full tables and caveats (instructions ≠ cycles; QEMU TCG; no TinyCC for RISC-V) live in [`docs/performance.md`](../docs/performance.md).
 

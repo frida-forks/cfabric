@@ -1423,6 +1423,11 @@ static uint16_t inl_emit(uint32_t *out_cnt, uint8_t op, uint8_t flags, uint8_t a
 
 static bool pass_if_convert(IPCore *core) {
     if (g_cf.cli_flags & CLI_VERILOG) return false;
+    /* RV64IMAFD has no csel: a branchless select costs 5 instructions
+     * (mask build + xor/and/xor) and forces both arms to be evaluated, whereas
+     * a real branch costs 2-3 and executes only one arm. GCC and Clang also
+     * branch here on RISC-V, so keep control flow intact for that target. */
+    if (g_cf.target_arch == ARCH_RV64) return false;
     uint32_t start = core->start_node;
     uint32_t end   = core->end_node;
     if (end <= start) return false;

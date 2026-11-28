@@ -3209,9 +3209,14 @@ static void synth_stmt(void) {
         expect_tok(TOK_RPAREN, "')' after if condition");
         uint16_t cw = to_bool_wire(cond);
 
-        /* Lookahead: can both branches synthesize as pure branchless MUX? */
+        /* Lookahead: can both branches synthesize as pure branchless MUX?
+         * RV64IMAFD has no conditional select, so if-conversion is a pessimisation
+         * there: it forces both arms to be computed eagerly, while a real branch
+         * executes only one. Keep the branching form on RV64 (same reason the SIMD
+         * path is disabled for it). */
         uint32_t probe = s_pos;
-        if (can_mux_branch(&probe) && g_cf.tokens[probe].kind == TOK_KW_ELSE) {
+        if (g_cf.target_arch != ARCH_RV64 &&
+            can_mux_branch(&probe) && g_cf.tokens[probe].kind == TOK_KW_ELSE) {
             uint32_t probe_else = probe + 1;
             if (can_mux_branch(&probe_else)) {
                 /* Snapshot SSA wire table before then-branch */
