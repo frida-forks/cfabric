@@ -77,6 +77,13 @@ and clang and requires the **hash and the full 230 KB PPM to be byte-identical**
   `drawRect:` uses into an offscreen bitmap and compares rows with the source
   (`rows_matching=240/240 upright`). With the naive AppKit flip restored it
   reports `0/240 INVERTED`, so the Y-axis orientation is now regression-tested.
+- **Colour layout** matters as much as orientation: tigr stores `R,G,B,A` bytes,
+  which is `kCGBitmapByteOrder32Big | kCGImageAlphaNoneSkipLast` for CoreGraphics
+  and `SDL_PIXELFORMAT_ABGR8888` for SDL. The intuitive-looking
+  `32Little | AlphaNoneSkipFirst` / `ARGB8888` both **swap red and blue**
+  (a red rectangle rendered blue). `--dumpcolor` writes a 1x1 PNG through the
+  view's exact `CGImage` layout and `tests/test_tigr.py` decodes it as an
+  independent oracle; the SDL side converts through `SDL_ConvertPixels`.
 
 ## Why the split
 

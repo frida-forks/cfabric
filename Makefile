@@ -117,7 +117,7 @@ demo-tigr-window: all
 demo-tigr-cocoa: all
 	$(CC) -O2 -fobjc-arc -Iinclude -Iexamples/tigr \
 	      -DTIGR_DIR='"$(TIGR_DIR)"' -o tigr_cocoa examples/tigr/tigr_cocoa.m \
-	      -L$(CURDIR) -lcfabric -framework Cocoa \
+	      -L$(CURDIR) -lcfabric -framework Cocoa -framework ImageIO \
 	      -Wl,-rpath,$(CURDIR)
 	@echo "running tigr_cocoa (ESC to quit)..."
 	./tigr_cocoa

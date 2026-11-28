@@ -15,6 +15,7 @@
  *   ./tigr_cocoa 3          # headless: render 3 frames, print a hash, exit
  */
 #import <Cocoa/Cocoa.h>
+#import <ImageIO/ImageIO.h>
 
 #include "tigr_host.h"
 
@@ -57,8 +58,11 @@ static frame_fn g_frame = NULL;
     /* tigr's TPixel is 4 bytes: r,g,b,a in memory -> 32-bit BGRA little-endian. */
     CGDataProviderRef src = CGDataProviderCreateWithData(NULL, pix, (size_t)w * h * 4, NULL);
     if (!src) return;
+    /* tigr's TPixel is four bytes R,G,B,A. With big-endian 32-bit components and
+     * alpha skipped in the *last* byte, CoreGraphics reads exactly that layout.
+     * (32Little/AlphaNoneSkipFirst swaps R and B - verified by --dumpcolor.) */
     _img = CGImageCreate(w, h, 8, 32, (size_t)w * 4, _cs,
-                         kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst,
+                         kCGBitmapByteOrder32Big | kCGImageAlphaNoneSkipLast,
                          src, NULL, false, kCGRenderingIntentDefault);
     CGDataProviderRelease(src);
     [self setNeedsDisplay:YES];
@@ -152,11 +156,11 @@ static int orientation_selftest(void) {
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, t->pix, (size_t)w * h * 4, NULL);
     CGImageRef img = CGImageCreate(w, h, 8, 32, (size_t)w * 4, cs,
-                                   kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst,
+                                   kCGBitmapByteOrder32Big | kCGImageAlphaNoneSkipLast,
                                    prov, NULL, false, kCGRenderingIntentDefault);
     unsigned char *dst = (unsigned char *)calloc((size_t)w * h * 4, 1);
     CGContextRef ctx = CGBitmapContextCreate(dst, w, h, 8, (size_t)w * 4, cs,
-                                             kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst);
+                                             kCGBitmapByteOrder32Big | kCGImageAlphaNoneSkipLast);
     if (!img || !ctx) return 1;
     tigr_draw_image(ctx, CGRectMake(0, 0, w, h), img);
 
@@ -173,14 +177,40 @@ static int orientation_selftest(void) {
     return (rows_ok == h) ? 0 : 1;
 }
 
+/* Colour-channel check: encode a pixel with the same CGImage layout the view
+ * uses and write it as a PNG. PNG byte order is defined by the file format, so
+ * decoding it (in the test) is an independent oracle for R/B ordering. */
+static int dumpcolor(const char *path) {
+    unsigned char px[4] = {200, 40, 40, 255};   /* R,G,B,A exactly as tigr stores it */
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, px, 4, NULL);
+    CGImageRef img = CGImageCreate(1, 1, 8, 32, 4, cs,
+                                   kCGBitmapByteOrder32Big | kCGImageAlphaNoneSkipLast,
+                                   prov, NULL, false, kCGRenderingIntentDefault);
+    NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+    CGImageDestinationRef dst = CGImageDestinationCreateWithURL((__bridge CFURLRef)url,
+                                                               CFSTR("public.png"), 1, NULL);
+    int ok = 0;
+    if (dst) {
+        CGImageDestinationAddImage(dst, img, NULL);
+        ok = CGImageDestinationFinalize(dst) ? 1 : 0;
+        CFRelease(dst);
+    }
+    CGImageRelease(img); CGDataProviderRelease(prov); CGColorSpaceRelease(cs);
+    printf("tigr_cocoa dumpcolor %s %s\n", path, ok ? "ok" : "failed");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     int max_frames = (argc > 1) ? atoi(argv[1]) : 0;
     int do_orient  = (argc > 1) && strcmp(argv[1], "--orient") == 0;
+    int do_color   = (argc > 2) && strcmp(argv[1], "--dumpcolor") == 0;
 
     g_frame = (frame_fn)tigr_build_cart(TIGR_DIR);
     if (!g_frame) return 1;
 
     if (do_orient) return orientation_selftest();
+    if (do_color)  return dumpcolor(argv[2]);
 
     if (max_frames > 0) {
         /* Headless: no NSApplication at all (works over SSH / in tests). */

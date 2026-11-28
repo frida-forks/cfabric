@@ -92,6 +92,80 @@ def test_sdl_host_headless():
         print(f"  [PASS] {line[0]}")
 
 
+def png_first_pixel_rgb(path):
+    """Minimal PNG decoder for the 1x1 8-bit RGB/RGBA files CGImageDestination writes."""
+    import struct, zlib
+    d = open(path, "rb").read()
+    assert d[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG"
+    pos, idat, w, h, ct = 8, b"", 0, 0, 0
+    while pos < len(d):
+        ln = struct.unpack(">I", d[pos:pos + 4])[0]
+        typ = d[pos + 4:pos + 8]
+        data = d[pos + 8:pos + 8 + ln]
+        if typ == b"IHDR":
+            w, h, _bd, ct = struct.unpack(">IIBB", data[:10])
+        elif typ == b"IDAT":
+            idat += data
+        elif typ == b"IEND":
+            break
+        pos += 12 + ln
+    raw = zlib.decompress(idat)
+    bpp = 3 if ct == 2 else 4
+    row = raw[1:1 + w * bpp]          # single scanline, filter byte first
+    return row[0], row[1], row[2]
+
+
+def test_cocoa_color_channels():
+    """The view's CGImage layout must not swap R and B (PNG is the oracle)."""
+    print("\n=== TIGR Cocoa colour channels ===")
+    cc = shutil.which("clang")
+    if not cc or sys.platform != "darwin":
+        print("  [SKIP] needs macOS + clang")
+        return
+    src = os.path.join(ROOT, "examples", "tigr", "tigr_cocoa.m")
+    tigr_dir = os.path.join(ROOT, "examples", "tigr")
+    with tempfile.TemporaryDirectory() as td:
+        binp = os.path.join(td, "tigr_cocoa")
+        r = run([cc, "-O2", "-fobjc-arc", "-I" + os.path.join(ROOT, "include"),
+                 "-I" + tigr_dir, '-DTIGR_DIR="%s"' % tigr_dir,
+                 "-o", binp, src, "-L" + ROOT, "-lcfabric", "-framework", "Cocoa",
+                 "-framework", "ImageIO", "-Wl,-rpath," + ROOT])
+        if r.returncode != 0:
+            print(f"  [SKIP] build failed: {r.stderr.splitlines()[0][:120]}")
+            return
+        png = os.path.join(td, "one.png")
+        r = run([binp, "--dumpcolor", png], cwd=td)
+        assert r.returncode == 0, f"dumpcolor failed: {r.stdout}{r.stderr}"
+        rgb = png_first_pixel_rgb(png)
+        assert rgb == (200, 40, 40), f"R/B swapped: CGImage wrote rgb={rgb}, expected (200,40,40)"
+        print(f"  [PASS] tigr TPixel(200,40,40) -> PNG rgb={rgb}")
+
+
+def test_sdl_color_channels():
+    print("\n=== TIGR SDL colour channels ===")
+    cc = shutil.which("clang") or shutil.which("cc")
+    sdl_inc = "/opt/homebrew/include/SDL2"
+    if not cc or not os.path.isdir(sdl_inc):
+        print("  [SKIP] SDL2 headers not found")
+        return
+    src = os.path.join(ROOT, "examples", "tigr", "tigr_sdl.c")
+    tigr_dir = os.path.join(ROOT, "examples", "tigr")
+    with tempfile.TemporaryDirectory() as td:
+        binp = os.path.join(td, "tigr_sdl")
+        r = run([cc, "-O2", "-I" + os.path.join(ROOT, "include"), "-I" + tigr_dir,
+                 "-I" + sdl_inc, '-DTIGR_DIR="%s"' % tigr_dir, "-o", binp, src,
+                 "-L" + ROOT, "-lcfabric", "-L/opt/homebrew/lib", "-lSDL2",
+                 "-Wl,-rpath," + ROOT, "-Wl,-rpath,/opt/homebrew/lib"])
+        if r.returncode != 0:
+            print(f"  [SKIP] build failed: {r.stderr.splitlines()[0][:120]}")
+            return
+        r = run([binp, "--dumpcolor"], cwd=td)
+        assert r.returncode == 0, f"dumpcolor failed: {r.stdout}{r.stderr}"
+        line = [l for l in r.stdout.splitlines() if "dumpcolor" in l]
+        assert line, f"no output: {r.stdout!r}"
+        print(f"  [PASS] {line[0]}")
+
+
 def test_cocoa_host_headless():
     """Build the Cocoa host (Objective-C, no SDL) and render frames headless."""
     print("\n=== TIGR Cocoa host (headless frames) ===")
@@ -105,7 +179,7 @@ def test_cocoa_host_headless():
         binp = os.path.join(td, "tigr_cocoa")
         r = run([cc, "-O2", "-fobjc-arc", "-I" + os.path.join(ROOT, "include"),
                  "-I" + tigr_dir, '-DTIGR_DIR="%s"' % tigr_dir,
-                 "-o", binp, src, "-L" + ROOT, "-lcfabric", "-framework", "Cocoa",
+                 "-o", binp, src, "-L" + ROOT, "-lcfabric", "-framework", "Cocoa", "-framework", "ImageIO",
                  "-Wl,-rpath," + ROOT])
         if r.returncode != 0:
             print(f"  [SKIP] Cocoa host build failed: {r.stderr.splitlines()[0][:120]}")
@@ -131,6 +205,8 @@ def main():
     test_tigr_demo()
     test_sdl_host_headless()
     test_cocoa_host_headless()
+    test_cocoa_color_channels()
+    test_sdl_color_channels()
     print("\nAll TIGR tests passed!")
     sys.exit(0)
 

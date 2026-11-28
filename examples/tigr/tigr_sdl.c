@@ -32,8 +32,26 @@
 
 typedef Tigr *(*frame_fn)(unsigned);
 
+/* Colour-channel check: convert tigr's R,G,B,A byte order through the same
+ * SDL texture format the window uses and report the RGB a consumer would see. */
+static int dumpcolor(void) {
+    unsigned char src[4] = {200, 40, 40, 255};   /* exactly how tigr stores a pixel */
+    unsigned char out[3] = {0, 0, 0};
+    SDL_ConvertPixels(1, 1, SDL_PIXELFORMAT_ABGR8888, src, 4,
+                      SDL_PIXELFORMAT_RGB24, out, 3);
+    printf("tigr_sdl dumpcolor rgb=(%d,%d,%d)%s\n", out[0], out[1], out[2],
+           (out[0] == 200 && out[1] == 40 && out[2] == 40) ? "" : " MISMATCH");
+    return (out[0] == 200 && out[1] == 40 && out[2] == 40) ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     int max_frames = (argc > 1) ? atoi(argv[1]) : 0;   /* 0 = run until quit */
+    if (argc > 1 && strcmp(argv[1], "--dumpcolor") == 0) {
+        if (SDL_Init(SDL_INIT_VIDEO) != 0) return 1;
+        int rc = dumpcolor();
+        SDL_Quit();
+        return rc;
+    }
 
     frame_fn frame = (frame_fn)tigr_build_cart(TIGR_DIR);
     if (!frame) return 1;
@@ -65,7 +83,9 @@ int main(int argc, char **argv) {
 
     SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!ren) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
-    SDL_Texture *tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
+    /* tigr's TPixel memory order is R,G,B,A, which is ABGR8888 on little-endian
+     * (ARGB8888 would swap red and blue). */
+    SDL_Texture *tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ABGR8888,
                                         SDL_TEXTUREACCESS_STREAMING, W, H);
     if (!ren || !tex) { fprintf(stderr, "SDL renderer/texture: %s\n", SDL_GetError()); SDL_Quit(); return 1; }
 
