@@ -217,7 +217,7 @@ static void bm_out(const char *fmt, int64_t a1, int64_t a2, int64_t a3,
 #define printf bm_out
 
 /* libc shims */
-#define BM_ARENA_BYTES (12u * 1024u * 1024u)
+#define BM_ARENA_BYTES (4u * 1024u * 1024u)
 static uint8_t bm_arena[BM_ARENA_BYTES];
 static size_t  bm_arena_used = 0;
 static void *bm_alloc(size_t n) {

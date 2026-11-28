@@ -106,7 +106,7 @@ static void bm_put_hex(uint64_t v) {
 static uint64_t bm_ticks(void) { return *(volatile uint64_t *)MTIME; }
 
 /* --- libc shims ---------------------------------------------------------- */
-#define BM_ARENA_BYTES (12u * 1024u * 1024u)
+#define BM_ARENA_BYTES (4u * 1024u * 1024u)
 static uint8_t bm_arena[BM_ARENA_BYTES];
 static size_t  bm_arena_used = 0;
 
