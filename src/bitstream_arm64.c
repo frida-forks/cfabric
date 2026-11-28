@@ -370,6 +370,8 @@ static void emit_one_core_arm64(IPCore *core) {
 
     /* Pending call arguments bundle (Darwin ARM64 variadic args go on stack) */
     uint32_t vararg_stack = 0;
+    int32_t  s_flag_wire  = -1;
+    uint32_t s_flag_cc    = 1u; /* NE */
 
     for (uint32_t i = core->start_node; i < core->end_node; i++) {
         Node *n = &g_cf.nodes[i];
@@ -377,6 +379,15 @@ static void emit_one_core_arm64(IPCore *core) {
         uint8_t op = n->op;
         bool is_fp  = (n->flags & FLAG_FLOAT) != 0;
         bool is_f32 = (n->flags & FLAG_F32) != 0;
+
+        /* Invalidate cached NZCV condition flags on control flow or flag-clobbering ops */
+        if (op == OP_LABEL || op == OP_JMP || op == OP_BRZ || op == OP_BRNZ ||
+            op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP ||
+            op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_EXTERN_CALL || op == OP_RET ||
+            op == OP_CMP || op == OP_CMP_IMM || op == OP_FCMP || op == OP_LNOT || op == OP_ABS ||
+            op == OP_MUX_CMP_IMM || op == OP_MUX_TST1) {
+            s_flag_wire = -1;
+        }
 
         switch (op) {
         case OP_NOP:
@@ -523,6 +534,8 @@ static void emit_one_core_arm64(IPCore *core) {
             emit32(0xEB00001Fu | (rm << 16) | (rn << 5));
             emit32(0x9A9F07E0u | ((cc ^ 1u) << 12) | rd);
             store_int_dst(n, rd);
+            s_flag_wire = (int32_t)i;
+            s_flag_cc   = cc;
             break;
         }
         case OP_CMP_IMM: {
@@ -534,6 +547,8 @@ static void emit_one_core_arm64(IPCore *core) {
             else              emit32(0xF140001Fu | (((imm >> 12) & 0xFFFu) << 10) | (rn << 5));
             emit32(0x9A9F07E0u | ((cc ^ 1u) << 12) | rd);
             store_int_dst(n, rd);
+            s_flag_wire = (int32_t)i;
+            s_flag_cc   = cc;
             break;
         }
 
@@ -633,20 +648,27 @@ static void emit_one_core_arm64(IPCore *core) {
 
         /* --- Branchless 2:1 FPGA MUX --- */
         case OP_MUX: {
-            uint32_t rc = load_int_op(n->in2, 17);
-            emit32(0xF100001Fu | (rc << 5)); /* cmp rc, #0 */
+            uint32_t cc = 1u; /* NE */
+            if ((int32_t)n->in2 == s_flag_wire) {
+                cc = s_flag_cc;
+            } else {
+                uint32_t rc = load_int_op(n->in2, 17);
+                emit32(0xF100001Fu | (rc << 5)); /* cmp rc, #0 */
+                s_flag_wire = (int32_t)n->in2;
+                s_flag_cc   = 1u;
+            }
             if (is_fp) {
                 uint32_t dt = load_fp_op(n->in0, 0);
                 uint32_t df = load_fp_op(n->in1, 1);
                 uint32_t dd = dst_fp_reg(n, 0);
                 uint32_t ft = is_f32 ? 0u : 1u;
-                emit32(0x1E200C00u | (ft << 22) | (df << 16) | (1u << 12) | (dt << 5) | dd); /* fcsel ne */
+                emit32(0x1E200C00u | (ft << 22) | (df << 16) | (cc << 12) | (dt << 5) | dd); /* fcsel cc */
                 store_fp_dst(n, dd);
             } else {
                 uint32_t rt = load_int_op(n->in0, 8);
                 uint32_t rf = load_int_op(n->in1, 16);
                 uint32_t rd = dst_int_reg(n, 8);
-                emit32(0x9A800000u | (rf << 16) | (1u << 12) | (rt << 5) | rd); /* csel ne */
+                emit32(0x9A800000u | (rf << 16) | (cc << 12) | (rt << 5) | rd); /* csel cc */
                 store_int_dst(n, rd);
             }
             break;

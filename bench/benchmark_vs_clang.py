@@ -596,6 +596,103 @@ int main(void) {
     return 0;
 }
 """,
+    "Merge Sort N=100k": TIMER_PRELUDE + """
+static void merge_i32(int32_t *a, int32_t *tmp, int lo, int mid, int hi) {
+    int i = lo, j = mid, k = lo;
+    while (i < mid && j < hi) {
+        if (a[i] <= a[j]) tmp[k++] = a[i++];
+        else              tmp[k++] = a[j++];
+    }
+    while (i < mid) tmp[k++] = a[i++];
+    while (j < hi)  tmp[k++] = a[j++];
+    for (int p = lo; p < hi; p++) a[p] = tmp[p];
+}
+static void mergesort_i32(int32_t *a, int32_t *tmp, int lo, int hi) {
+    if (hi - lo <= 16) {
+        for (int i = lo + 1; i < hi; i++) {
+            int32_t v = a[i];
+            int j = i - 1;
+            while (j >= lo && a[j] > v) { a[j + 1] = a[j]; j--; }
+            a[j + 1] = v;
+        }
+        return;
+    }
+    int mid = lo + ((hi - lo) >> 1);
+    mergesort_i32(a, tmp, lo, mid);
+    mergesort_i32(a, tmp, mid, hi);
+    if (a[mid - 1] <= a[mid]) return;
+    merge_i32(a, tmp, lo, mid, hi);
+}
+int main(void) {
+    bench_start();
+    int n = 100000;
+    int32_t *a   = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+    int32_t *tmp = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+    uint32_t rng = 0x12345678u;
+    for (int i = 0; i < n; i++) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        a[i] = (int32_t)rng;
+    }
+    mergesort_i32(a, tmp, 0, n);
+    uint64_t h = (uint64_t)(uint32_t)a[0];
+    int ok = 1;
+    for (int i = 1; i < n; i++) {
+        if (a[i - 1] > a[i]) ok = 0;
+        h = h * 31ULL + (uint64_t)(uint32_t)a[i];
+    }
+    free(a); free(tmp);
+    bench_end(ok ? h : 0ULL);
+    return 0;
+}
+""",
+    "Quick Sort N=100k": TIMER_PRELUDE + """
+static int32_t median3(int32_t a, int32_t b, int32_t c) {
+    if (a < b) { if (b < c) return b; return (a < c) ? c : a; }
+    else       { if (a < c) return a; return (b < c) ? c : b; }
+}
+static void quicksort_i32(int32_t *a, int lo, int hi) {
+    while (hi - lo > 16) {
+        int mid = lo + ((hi - lo) >> 1);
+        int32_t pivot = median3(a[lo], a[mid], a[hi - 1]);
+        int i = lo - 1, j = hi;
+        for (;;) {
+            do { i++; } while (a[i] < pivot);
+            do { j--; } while (a[j] > pivot);
+            if (i >= j) break;
+            int32_t t = a[i]; a[i] = a[j]; a[j] = t;
+        }
+        int split = j + 1;
+        if (split - lo < hi - split) { quicksort_i32(a, lo, split); lo = split; }
+        else                         { quicksort_i32(a, split, hi); hi = split; }
+    }
+    for (int i = lo + 1; i < hi; i++) {
+        int32_t v = a[i];
+        int j = i - 1;
+        while (j >= lo && a[j] > v) { a[j + 1] = a[j]; j--; }
+        a[j + 1] = v;
+    }
+}
+int main(void) {
+    bench_start();
+    int n = 100000;
+    int32_t *a = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+    uint32_t rng = 0x12345678u;
+    for (int i = 0; i < n; i++) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        a[i] = (int32_t)rng;
+    }
+    quicksort_i32(a, 0, n);
+    uint64_t h = (uint64_t)(uint32_t)a[0];
+    int ok = 1;
+    for (int i = 1; i < n; i++) {
+        if (a[i - 1] > a[i]) ok = 0;
+        h = h * 31ULL + (uint64_t)(uint32_t)a[i];
+    }
+    free(a);
+    bench_end(ok ? h : 0ULL);
+    return 0;
+}
+""",
 }
 
 
