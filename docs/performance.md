@@ -192,7 +192,68 @@ Sections 1–4 measure isolated kernels. This section runs the **five flagship p
 
 ---
 
-## 6. Key Takeaways
+## 6. Compile Time & Code Size (CFabric vs TinyCC vs Clang)
+
+`bench/compile_matrix.py` (run it with `make bench-compile`) compiles the same 20
+sources — the 15 differential-suite programs plus the 5 examples — for the host
+ISA with all three compilers. Raw output: [`bench/compile_results.txt`](../bench/compile_results.txt).
+
+### 6.1 Compile time, milliseconds (lower is better)
+
+| Engine | Geometric mean | What it includes |
+| :--- | ---: | :--- |
+| **CFabric (pipeline)** | **0.288 ms** | lex → synth → opt → PnR → emit, in-process, excludes the ~2.4 ms process start |
+| **CFabric (wall, compile only)** | **3.55 ms** | whole process, cross-target build (`--arch=x64`) so the program is not executed |
+| TinyCC `mob@79ba990` | 28.3 ms | parse + codegen + link a Mach-O executable |
+| Clang 21 `-O2` | 70.4 ms | parse + codegen + link (dominated by SDK header parsing) |
+
+Smallest inputs: `01_arith_and_unsigned` 0.138 ms pipeline / 4.5 ms wall versus
+28.8 ms (tcc) and 55.9 ms (clang). Largest: `examples/sudoku_dlx.c` 1.82 ms / 4.8 ms
+versus 28.4 ms and 169.5 ms — **35× faster than Clang end to end** on the biggest
+input (93× on the pipeline figure alone), because CFabric's cost grows with the
+netlist while Clang's grows with inlining and header parsing.
+
+Two caveats: CFabric never produces a standalone executable (it JITs), so its
+"wall" column is a compile-only cross build and does not include linking; and
+roughly 2.4 ms of that 3.55 ms is `exec` + dynamic linking of the CFabric binary
+itself, so the pipeline figure is the real code-generation cost.
+
+### 6.2 Generated machine code, bytes (lower is better)
+
+| Engine | Geometric mean | Metric |
+| :--- | ---: | :--- |
+| **CFabric** | **1,176** | `code=` from `--stats`: emitted instructions **plus its literal pool** |
+| TinyCC | 1,284 | `__text` section of the produced executable |
+| Clang `-O2` | **418** | `__text` section of the produced executable |
+
+CFabric emits **8% less code than TinyCC** on average and often much less on
+optimisation-heavy inputs (`14_core_bricks_opt.c`: 2,016 B vs 4,208 B; `07_structs`:
+592 B vs 700 B; `09_globals`: 456 B vs 292 B, a rare loss). Against Clang it is
+2.8× larger on the geometric mean, but that number is dominated by the tiny test
+programs, where `-O2` constant-folds the fixed checksums down to 64–208 bytes of
+`__text`. On the examples, which do real work on runtime values, the gap is much
+smaller: `sort_merge` 2,300 B vs 2,264 B (**1.02×**), `sudoku_dlx` 12,344 vs 8,340
+(1.48×), `raytracer` 3,888 vs 2,072 (1.88×).
+
+Note the metric is not perfectly symmetric: CFabric's figure includes the 8-byte
+literal pool it emits with the code, while Clang and TinyCC put constants in
+`__const`/`__cstring`, outside `__text`.
+
+### 6.3 Executable file size (TinyCC/Clang only)
+
+| | TinyCC | Clang `-O2` |
+| :--- | ---: | ---: |
+| Typical program | ~34.7 KB | ~33.4 KB |
+| Largest (`sudoku_dlx`) | 68.8 KB | 34.5 KB |
+
+Both are dominated by the CRT and dyld stubs, which is why the totals track each
+other within ~4% even when the generated code differs by 2–3×. CFabric has no
+counterpart here: its output is a JIT'd code buffer, and the only image it writes
+is the bare-metal kernel (4–17 KB ELF depending on the program).
+
+---
+
+## 7. Key Takeaways
 
 1. **95.0% of Clang `-O3` speed on ARM64 (91.7% on x86-64) at 145×–465× faster compile time**: Under hot-P-core batched benchmarking with identical C99 source and identical `CLOCK_MONOTONIC` timing, CFabric achieves a **1.052× geometric mean vs. Clang `-O3` on ARM64** (beating `-O3` on **Sudoku MRV `0.83×`**, **Raytracer `0.88×`**, **Quick Sort `0.98×`**, and **Mandelbrot `0.99×`**, and tying **Collatz `1.00×`**) and **1.090× vs. Clang `-O3` on x86-64** (beating `-O3` on **Sudoku MRV `0.89×`**, **Merge Sort `0.90×`**, **Prime Sieve `0.94×`**, and **Quick Sort `0.96×`**).
 2. **Beats TinyCC 18/18 across both ISAs**: CFabric executes **1.37×–5.01× faster than TinyCC on ARM64** (**2.40× geomean**) and **1.24×–3.95× faster on x86-64** (**1.94× geomean**), while compiling **6×–48× faster than `tcc -run`** and shipping in a smaller single multi-target binary (`293 KB` `-Os` vs. `~400 KB` single-arch `tcc`).

@@ -78,6 +78,8 @@ All five also produce byte-identical output when compiled for RV64 and booted un
 | Dimension | **CFabric** | **TinyCC (`mob`)** | **Clang 21 (`-O3`)** |
 | :--- | :--- | :--- | :--- |
 | **Stripped Binary Size** | **293 KB (`-Os`) / 374 KB (`-O2`)** *(all 6 targets in 1 bin)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
+| **Compile Latency (20 programs)** | **0.29 ms pipeline / 3.6 ms wall** | 28.3 ms | 70.4 ms |
+| **Generated Code (`__text`) vs Clang** | 1,176 B (2.8×) | 1,284 B (3.1×) | **418 B** |
 | **C Standard Coverage** | Synthesizable C99 + virtual headers + `dlsym` `libc` | Full C99 / partial C11 + real SDK headers | Full C89/C99/C11/C17/C23 |
 | **Optimization Passes** | Const fold, magic-div `SMULH` SR, LVN & dominating Load-CSE + Store-to-Load Forwarding, LICM, DSP FMA/LEA fusion, hardware `fmin`/`fmax`/`popcnt`/`ctz` & FP literal pools, branchless MUX & netlist if-conversion, direct `&&`/`\|\|` short-circuit, selective loop-aware inlining, associative TRE accumulator loopify, counted-loop unrolling, 128-bit NEON/SSE SIMD auto-vectorizer, global-addr hoisting, cold-exit outlining, DCE, Exact-CFG Interval-Coloring PnR | Single-pass naive register/stack codegen | Full LLVM SSA, LICM, inlining, auto-vectorization |
 | **Targets in Single Binary** | ARM64 + x86-64 + RV64 + Verilog-2001 + Bare-Metal (ARM64 EL1, x86-64 Long Mode & RV64 M-Mode) | Single configured CPU | Multi-ISA (with external linker) |
@@ -171,6 +173,7 @@ make test   # Runs 15 ARM64 + 15 x86-64 differential tests vs clang -O2, libcfab
             # tests, Verilator RTL lint, QEMU ARM64 + x86-64 + RISC-V 64 boot tests,
             # and a 24-kernel RV64 bare-metal differential suite vs clang -O2!
 make bench  # Runs CFabric vs TinyCC vs Clang (-O0/-O3) across both host ISAs
+make bench-compile   # compile time + generated code size: CFabric vs tcc vs clang
 make bench-rv64  # CFabric vs GCC vs Clang on RV64, bare-metal under QEMU
 make bench-examples  # examples/ end-to-end: compile + execution on all three ISAs
 ```

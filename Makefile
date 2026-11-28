@@ -45,7 +45,7 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test bench bench-rv64 bench-examples demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong
+.PHONY: all lib x64 clean test bench bench-rv64 bench-examples bench-compile demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong
 
 all: $(TARGET) $(LIB_TARGET)
 
@@ -96,6 +96,9 @@ bench-rv64: all
 
 bench-examples: all
 	python3 bench/examples_matrix.py
+
+bench-compile: all
+	python3 bench/compile_matrix.py
 
 # --- TIGR demo (real 2D rasteriser, see examples/tigr/README.md) ---
 TIGR_DIR  := $(CURDIR)/examples/tigr
