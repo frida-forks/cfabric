@@ -45,7 +45,7 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test bench
+.PHONY: all lib x64 clean test bench bench-rv64
 
 all: $(TARGET) $(LIB_TARGET)
 
@@ -89,6 +89,9 @@ test: all
 
 bench: all
 	python3 bench/benchmark_vs_clang.py
+
+bench-rv64: all
+	python3 bench/rv64/benchmark_rv64.py
 
 clean:
 	rm -rf build build_x64 $(TARGET) $(LIB_TARGET) cfabric-x64 libcfabric-x64.dylib

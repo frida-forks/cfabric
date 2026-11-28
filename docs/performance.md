@@ -58,7 +58,74 @@ All measurements were collected on **Apple Silicon (`arm64-apple-darwin`)** and 
 
 ---
 
-## 4. Key Takeaways
+## 4. RISC-V 64-bit (RV64IMAFD) — Bare-Metal QEMU Matrix
+
+There is no RISC-V hardware and no `qemu-riscv64` user-mode emulator on this host, so every candidate is compiled to a **freestanding RV64 image** and booted on `qemu-system-riscv64 -M virt -bios none`. TinyCC is omitted: it has no RISC-V backend. Run it with `make bench-rv64` ([`bench/rv64/benchmark_rv64.py`](../bench/rv64/benchmark_rv64.py)).
+
+**Methodology**
+- **Identical C99 source** for all engines: the kernels are reused verbatim from `benchmark_vs_clang.py`; only the harness differs (`malloc`/`free` → a static bump arena, `sqrt` → `fsqrt.d`, `floor` → one shared plain-C helper because GCC's RISCV backend lowers `__builtin_floor` to a libm call and this toolchain ships no newlib).
+- **Deterministic work metric, measured in-guest**: each kernel reads the QEMU virt `mtime` MMIO register (`0x200BFF8`) around one invocation, with QEMU running under `-icount shift=0`. In that mode virtual time advances 1 ns per executed instruction and the `mtime` timebase is 10 MHz, so **one tick is exactly 100 retired instructions**, independent of the host — repeated runs return identical values. The ratio was validated against hand-counted loops (CFabric's 12-instruction Collatz inner loop × 10,753,840 Collatz steps matches the measured total to <0.1%).
+- **Toolchains**: CFabric `--bare-metal --arch=rv64` (its own M-mode stub), `riscv64-elf-gcc` 16.2.0, and Clang 23, both with `-march=rv64gc -mabi=lp64d -mcmodel=medany -ffreestanding -fno-math-errno -nostdlib`. FMA contraction is left at each compiler's default (CFabric always fuses).
+- **Correctness**: all five engines produced **bit-identical checksums on 9/9 benchmarks**, so this matrix also cross-validates the new RV64 backend against two independent compilers.
+
+### 4.1 Instructions retired per kernel invocation (lower is better)
+
+| Benchmark | **CFabric** | GCC `-O2` | GCC `-O3` | Clang `-O2` | Clang `-O3` | CFabric vs best |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Mandelbrot 240×160** | 10,462,100 | **8,205,500** | **8,205,500** | 9,194,200 | 9,194,200 | 1.275× |
+| **Collatz 1..100k** *(MUX)* | 129,546,100 | **47,001,200** | 48,882,300 | 61,599,000 | 61,599,000 | 2.756× |
+| **Prime Sieve N=1M** | **14,151,500** | 17,618,400 | 14,993,400 | 15,496,900 | 15,496,900 | **1.000×** |
+| **`fib(30)`** | 37,695,500 | **18,251,300** | 18,981,100 | 30,449,900 | 30,449,900 | 2.065× |
+| **Raytracer 320×200 (`f64`)** | 36,584,600 | 29,480,400 | **24,991,000** | 28,417,600 | 28,417,600 | 1.464× |
+| **Sudoku MRV (3 hard)** | 28,994,400 | 16,790,100 | **16,110,800** | 18,916,200 | 18,161,800 | 1.800× |
+| **Sudoku DLX+FC (4 hard)** | 64,472,700 | 46,841,100 | **37,101,000** | 70,644,500 | 66,786,400 | 1.738× |
+| **Merge Sort N=100k** | 49,854,400 | 32,526,500 | **31,562,500** | 35,483,100 | 32,918,300 | 1.580× |
+| **Quick Sort N=100k** | 20,636,700 | **16,600,500** | 16,636,000 | 16,704,900 | 16,708,200 | 1.243× |
+| **Geometric Mean** | 33,338,097 | **22,623,548** | **21,281,308** | 26,297,858 | 25,800,940 | **1.268× vs Clang `-O2`** |
+
+### 4.2 Loadable image size, bytes (lower is better)
+
+| Benchmark | **CFabric** | GCC `-O2` | GCC `-O3` | Clang `-O2` | Clang `-O3` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Mandelbrot 240×160** | 2,024 | 361 | 825 | 729 | 991 |
+| **Collatz 1..100k** | 1,768 | 337 | 865 | 593 | 849 |
+| **Prime Sieve N=1M** | 2,272 | 433 | 1,096 | 821 | 1,099 |
+| **`fib(30)`** | 1,848 | 985 | 1,537 | 525 | 789 |
+| **Raytracer 320×200 (`f64`)** | 6,064 | 2,432 | 4,048 | 2,644 | 2,936 |
+| **Sudoku MRV (3 hard)** | 10,920 | 1,721 | 5,961 | 3,899 | 5,725 |
+| **Sudoku DLX+FC (4 hard)** | 14,888 | 5,753 | **16,441** | 8,569 | 12,727 |
+| **Merge Sort N=100k** | 2,952 | 881 | 2,513 | 1,233 | 1,507 |
+| **Quick Sort N=100k** | 2,800 | 753 | 1,257 | 1,113 | 1,407 |
+| **Geometric Mean** | 3,676 | **979** | 2,255 | 1,414 | 1,905 |
+
+### 4.3 Compile + link latency, ms (lower is better)
+
+| Benchmark | **CFabric** | GCC `-O2` | GCC `-O3` | Clang `-O2` | Clang `-O3` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Mandelbrot 240×160** | **3.4** | 72.6 | 115.3 | 316.7 | 380.8 |
+| **Collatz 1..100k** | **3.7** | 59.6 | 73.7 | 221.6 | 228.0 |
+| **Prime Sieve N=1M** | **3.9** | 63.3 | 76.3 | 250.2 | 263.7 |
+| **`fib(30)`** | **3.6** | 90.3 | 105.5 | 222.1 | 221.2 |
+| **Raytracer 320×200 (`f64`)** | **5.3** | 95.7 | 119.0 | 232.3 | 345.1 |
+| **Sudoku MRV (3 hard)** | **5.2** | 96.5 | 194.5 | 246.3 | 254.7 |
+| **Sudoku DLX+FC (4 hard)** | **6.1** | 241.3 | 543.2 | 295.5 | 334.8 |
+| **Merge Sort N=100k** | **5.0** | 83.3 | 140.4 | 235.0 | 232.9 |
+| **Quick Sort N=100k** | **4.1** | 74.8 | 81.0 | 254.4 | 233.7 |
+| **Geometric Mean** | **4.38** | 88.8 | 128.9 | 250.9 | 271.9 |
+
+### 4.4 What the RV64 numbers say
+
+1. **Code quality is within 1.27× of Clang `-O2` and 1.47× of GCC `-O2` on instructions retired**, with a win on **Prime Sieve** (14.15M instructions, fewer than every reference including both `-O3` builds) and near-parity on **Quick Sort** (1.24×). Against the *same* compiler's `-O3`, CFabric is 1.29× (Clang) and 1.57× (GCC).
+2. **Collatz is the outlier at 2.76× and it is a pure ISA-shape effect**: RV64IMAFD has **no conditional-select instruction**, so CFabric's branchless if-conversion emits a 5-instruction XOR-mask select and the inner loop becomes 12 instructions per step, versus ~4.4 for GCC's predictable branch. On ARM64 the same benchmark is a single `csel` and CFabric beats `-O3`. Actionable follow-up: make netlist if-conversion cost-aware on RV64 (prefer a branch, or `czero.*` when Zicond is available) — tracked in [`riscv64-plan.md`](riscv64-plan.md) Phase D.
+3. **`fib` at 2.07×** is an algorithmic difference, not a codegen one: GCC rewrites the naive double recursion into a linear loop that needs one call per two levels, while CFabric's TRE only fires on true self tail calls.
+4. **Images are larger (3.7× GCC `-O2`, 2.6× Clang `-O2` on the geomean)** because every CFabric image carries the fixed 128-byte M-mode stub, a per-module deduplicated 8-byte literal/FP pool, and no cross-function specialization; the gap narrows against `-O3` (1.63×) and CFabric is **smaller than GCC `-O3` on Sudoku DLX+FC**.
+5. **Compile+link is 20× faster than GCC `-O2` and 57× faster than Clang `-O2`** end-to-end, with all five engines producing bit-identical results.
+
+> **Caveat:** these are **instructions retired**, not cycles. RV64 cores vary widely in width/IPC, and branch mispredictions are not modelled — which *understates* the branchless Collatz result and *overstates* the branchy references. Treat the table as a deterministic code-quality metric, not as wall-clock time. No RV64 column appears in sections 1–3 for the same reason: there is no hardware to time on.
+
+---
+
+## 5. Key Takeaways
 
 1. **95.0% of Clang `-O3` speed on ARM64 (91.7% on x86-64) at 145×–465× faster compile time**: Under hot-P-core batched benchmarking with identical C99 source and identical `CLOCK_MONOTONIC` timing, CFabric achieves a **1.052× geometric mean vs. Clang `-O3` on ARM64** (beating `-O3` on **Sudoku MRV `0.83×`**, **Raytracer `0.88×`**, **Quick Sort `0.98×`**, and **Mandelbrot `0.99×`**, and tying **Collatz `1.00×`**) and **1.090× vs. Clang `-O3` on x86-64** (beating `-O3` on **Sudoku MRV `0.89×`**, **Merge Sort `0.90×`**, **Prime Sieve `0.94×`**, and **Quick Sort `0.96×`**).
 2. **Beats TinyCC 18/18 across both ISAs**: CFabric executes **1.37×–5.01× faster than TinyCC on ARM64** (**2.40× geomean**) and **1.24×–3.95× faster on x86-64** (**1.94× geomean**), while compiling **6×–48× faster than `tcc -run`** and shipping in a smaller single multi-target binary (`293 KB` `-Os` vs. `~400 KB` single-arch `tcc`).

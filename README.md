@@ -40,6 +40,25 @@ Measured via [`bench/benchmark_vs_clang.py`](bench/benchmark_vs_clang.py) using 
 | **Quick Sort N=100k** | **2.86 ms** | **5.07 ms** | 22.0 ms | 8.45 ms | 92.4 ms | 8.62 ms | 111.1 ms | 5.25 ms |
 | **Geometric Mean** | **2.94 ms** | **1.94× vs TCC · 91.7% of `-O3`** | 22.8 ms | — | 89.1 ms | — | 112.1 ms | — |
 
+### RISC-V 64 (RV64IMAFD, bare-metal QEMU)
+
+No RISC-V hardware is available here, so every engine is booted as a freestanding image on `qemu-system-riscv64` and compared by **instructions retired**, measured in-guest from the `mtime` register under `-icount shift=0` (deterministic; 1 tick = 100 instructions). TinyCC has no RISC-V backend, so the field is CFabric vs GCC 16.2 vs Clang 23.
+
+| Benchmark (instructions retired) | **CFabric** | GCC `-O2` | GCC `-O3` | Clang `-O2` | Clang `-O3` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Mandelbrot 240×160** | 10.46M | **8.21M** | **8.21M** | 9.19M | 9.19M |
+| **Collatz 1..100k** | 129.55M | **47.00M** | 48.88M | 61.60M | 61.60M |
+| **Prime Sieve N=1M** | **14.15M** | 17.62M | 14.99M | 15.50M | 15.50M |
+| **`fib(30)`** | 37.70M | **18.25M** | 18.98M | 30.45M | 30.45M |
+| **Raytracer 320×200 (`f64`)** | 36.58M | 29.48M | **24.99M** | 28.42M | 28.42M |
+| **Sudoku MRV (3 hard)** | 28.99M | 16.79M | **16.11M** | 18.92M | 18.16M |
+| **Sudoku DLX+FC (4 hard)** | 64.47M | 46.84M | **37.10M** | 70.64M | 66.79M |
+| **Merge Sort N=100k** | 49.85M | 32.53M | **31.56M** | 35.48M | 32.92M |
+| **Quick Sort N=100k** | 20.64M | **16.60M** | 16.64M | 16.70M | 16.71M |
+| **Geometric Mean** | 33.34M | **22.62M** | **21.28M** | 26.30M | 25.80M |
+
+CFabric lands within **1.27× of Clang `-O2`** and **1.47× of GCC `-O2`** on instructions retired, **wins Prime Sieve outright**, compiles **20×–57× faster** (4.4 ms vs 89 ms / 251 ms), and all five engines produce **bit-identical checksums on 9/9 benchmarks**. The outlier is Collatz (2.76×): RV64IMAFD has no `csel`, so the branchless MUX costs 5 extra instructions per step where GCC simply branches. Full methodology, image-size table and caveats: [`docs/performance.md`](docs/performance.md#4-risc-v-64-bit-rv64imafd--bare-metal-qemu-matrix); reproduce with `make bench-rv64`.
+
 ### Compiler Overview
 
 | Dimension | **CFabric** | **TinyCC (`mob`)** | **Clang 21 (`-O3`)** |
@@ -124,6 +143,7 @@ make test   # Runs 15 ARM64 + 15 x86-64 differential tests vs clang -O2, libcfab
             # tests, Verilator RTL lint, QEMU ARM64 + x86-64 + RISC-V 64 boot tests,
             # and a 24-kernel RV64 bare-metal differential suite vs clang -O2!
 make bench  # Runs CFabric vs TinyCC vs Clang (-O0/-O3) across both host ISAs
+make bench-rv64  # CFabric vs GCC vs Clang on RV64, bare-metal under QEMU
 ```
 
 See [`docs/architecture.md`](docs/architecture.md) for the IR, tri-ISA register partition, and lowering specification, and [`docs/performance.md`](docs/performance.md) for full CFabric vs. TinyCC vs. Clang benchmarks.

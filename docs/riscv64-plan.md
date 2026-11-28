@@ -4,7 +4,7 @@
 **Decisions (confirmed):** baseline profile is universal `RV64IMAFD` (RV64GC). Flags are `--arch=rv64` and `--arch=riscv64` (also `--arch=riscv`). Zba/Zbb and RVV 1.0 are a later phase.
 **Test vehicle:** `qemu-system-riscv64` 11.1.3, bare-metal only: `qemu-system-riscv64 -M virt -bios none -nographic -kernel x.elf`. No RISC-V cross-compiler and no `qemu-riscv64` user-mode emulator is required (or installed).
 
-> **Status (2026-11-28): Phase A, B and C are complete and verified.** The backend builds at zero warnings, the full existing suite still passes, the bare-metal RV64 kernel boots under QEMU, and 24 differential checksum kernels produce results identical to `clang -O2`.
+> **Status (2026-11-28): Phase A, B and C are complete and verified.** The backend builds at zero warnings, the full existing suite still passes, the bare-metal RV64 kernel boots under QEMU, 24 differential checksum kernels produce results identical to `clang -O2`, and the backend has been benchmarked head-to-head against GCC 16.2 and Clang 23 (see section 5 and `docs/performance.md` §4).
 
 ---
 
@@ -40,6 +40,7 @@
 - [x] Hardening: link-time `cf_die` guards for code+pool overruns past the string pool, string pool past the data arena, data arena past the stack top, and a boot-stub length assertion (`p <= 0x78`).
 
 ### Phase D — optional follow-ups
+- [ ] **Cost-aware if-conversion on RV64** (biggest measured win): RV64IMAFD has no conditional select, so the branchless XOR-mask MUX costs 5 instructions per select. On `Collatz 1..100k` that makes CFabric need **2.76× the instructions of GCC `-O2`** (12-instruction inner loop vs ~4.4 for a branch), whereas on ARM64 the same code is one `csel` and wins. Prefer a real branch (or `czero.eqz`/`czero.nez` under Zicond) when the select is cheap to predict.
 - [ ] `Zbb`/`Zba`: `cpop`, `ctz`, `sh1add`/`sh2add`/`sh3add`, `min`/`max`, replacing the SWAR sequences.
 - [ ] RVV 1.0 lowering of Brick #5 (`vsetivli`, `vle*.v`, `vfmacc.vv`, `vfredusum.vs`).
 - [ ] Native RV64 Linux JIT test (needs real hardware or a Linux guest under QEMU).
@@ -100,14 +101,25 @@ Both reproduce identically on ARM64 and x86-64, so the RV64 backend faithfully m
 
 Also worth knowing (compiler limits, unrelated to RV64): 2-D array decay (`mat[0]`, `&mat[0][0]`) is unsupported, at most 16 parameters/arguments, and `sizeof` of a string literal is wrong (item 1).
 
-## 5. Untested / unreachable by construction
+## 5. Head-to-head comparison (verified)
+
+`make bench-rv64` (`bench/rv64/`) compiles the nine `benchmark_vs_clang.py` kernels for CFabric, `riscv64-elf-gcc` 16.2 and Clang 23 (`-O2`/`-O3`), boots each on `qemu-system-riscv64` and counts **instructions retired** in-guest from `mtime` under `-icount shift=0` (1 tick = 100 instructions, deterministic and validated against hand-counted loops).
+
+- Instructions retired (geomean): **CFabric 33.34M**, GCC `-O2` 22.62M / `-O3` 21.28M, Clang `-O2` 26.30M / `-O3` 25.80M → CFabric is **1.27× Clang `-O2`** and **1.47× GCC `-O2`**, and **wins Prime Sieve outright** (14.15M vs 14.99M for GCC `-O3`).
+- Image bytes (geomean): CFabric 3,676 vs GCC `-O2` 979 / `-O3` 2,255, Clang `-O2` 1,414 / `-O3` 1,905. The fixed 128-byte M-mode stub and the per-module literal pool dominate the small kernels; CFabric is smaller than GCC `-O3` on Sudoku DLX+FC.
+- Compile+link: **4.4 ms** vs 88.8 ms (GCC `-O2`) and 250.9 ms (Clang `-O2`).
+- All five engines produced **bit-identical checksums on 9/9 benchmarks**, which additionally cross-validates this backend against two independent compilers.
+
+The full tables and caveats (instructions ≠ cycles; QEMU TCG; no TinyCC for RISC-V) live in [`docs/performance.md`](../docs/performance.md).
+
+## 6. Untested / unreachable by construction
 
 - **Native RV64 Linux JIT**: compiled in on RV64 hosts (`HOST_ARCH == ARCH_RV64`), but cannot be executed here.
 - **Variadic calls with FP arguments**: needs real `printf`-style externs, i.e. native RISC-V Linux. Note that FP *stack* arguments are unreachable anyway: LP64D has 8 FP argument registers and the front end caps calls at 16 arguments, so 8 int + 8 FP always fits in registers.
 - **Branch ranges beyond ±4 KB / ±1 MB**: guarded by explicit `cf_die` checks, not exercised.
 - **Zba/Zbb/RVV**: not implemented (see Phase D).
 
-## 6. Binary size
+## 7. Binary size
 
 Stripped `cfabric` (all targets in one binary, `cc -std=c99 -Wall -Wextra`, then `strip`):
 
@@ -119,13 +131,14 @@ Stripped `cfabric` (all targets in one binary, `cc -std=c99 -Wall -Wextra`, then
 
 The +16…+33 KB is the third backend (`bitstream_rv64.c`, 1.6 KLOC) plus the RV64 ELF writer, and is reflected in `README.md`, `docs/architecture.md` and `docs/performance.md`.
 
-## 7. How to resume
+## 8. How to resume
 
 ```sh
 cd /Users/lasarux/ai/projects/cfabric
 make clean && make all x64            # zero warnings
 make test                             # regression gate + RV64 suite
 python3 tests/test_rv64_qemu.py       # just the 15-program smoke + 24-kernel differential
+make bench-rv64                       # CFabric vs GCC vs Clang, bare-metal under QEMU
 ./cfabric --arch=rv64 --netlist --disasm -e 'int add(int a,int b){return a+b;}'
 ./cfabric --bare-metal --arch=rv64 -o /tmp/k.elf examples/cos_kernel_riscv64.c
 qemu-system-riscv64 -M virt -bios none -nographic -kernel /tmp/k.elf
