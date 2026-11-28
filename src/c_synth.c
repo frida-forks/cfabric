@@ -2077,6 +2077,125 @@ static int alloc_temp_int_slot(void) {
     return sl;
 }
 
+static bool expr_has_short_circuit(uint32_t pos, uint16_t end_tok) {
+    int depth = 0;
+    bool found = false;
+    while (g_cf.tokens[pos].kind != TOK_EOF) {
+        uint16_t tk = g_cf.tokens[pos].kind;
+        if (tk == TOK_LPAREN || tk == TOK_LBRACK) {
+            depth++;
+        } else if (tk == TOK_RPAREN || tk == TOK_RBRACK) {
+            if (depth == 0) {
+                if (tk == end_tok) break;
+                return false;
+            }
+            depth--;
+        } else if (depth == 0) {
+            if (tk == end_tok) break;
+            if (tk == TOK_LAND || tk == TOK_LOR) found = true;
+            else if (tk == TOK_COMMA || tk == TOK_QUEST || tk == TOK_COLON ||
+                     tk == TOK_ASSIGN || (tk >= TOK_PLUSEQ && tk <= TOK_RSHIFTEQ)) {
+                return false;
+            }
+        }
+        pos++;
+    }
+    return found;
+}
+
+static bool scan_next_top_op(uint32_t pos, uint16_t stop_tok, uint16_t target_op) {
+    int depth = 0;
+    while (g_cf.tokens[pos].kind != TOK_EOF) {
+        uint16_t tk = g_cf.tokens[pos].kind;
+        if (tk == TOK_LPAREN || tk == TOK_LBRACK) depth++;
+        else if (tk == TOK_RPAREN || tk == TOK_RBRACK) {
+            if (depth == 0) return false;
+            depth--;
+        } else if (depth == 0) {
+            if (tk == target_op) return true;
+            if (tk == stop_tok || tk == TOK_SEMI) return false;
+        }
+        pos++;
+    }
+    return false;
+}
+
+static void synth_branch_false_or(uint32_t false_lbl);
+static void synth_branch_true_or(uint32_t true_lbl);
+
+static void synth_branch_atom(bool jump_if_true, uint32_t target_lbl) {
+    if (peek_kind() == TOK_LPAREN && expr_has_short_circuit(s_pos + 1, TOK_RPAREN)) {
+        uint32_t p = s_pos + 1;
+        int depth = 0;
+        while (g_cf.tokens[p].kind != TOK_EOF) {
+            uint16_t tk = g_cf.tokens[p].kind;
+            if (tk == TOK_LPAREN || tk == TOK_LBRACK) depth++;
+            else if (tk == TOK_RPAREN || tk == TOK_RBRACK) {
+                if (depth == 0) break;
+                depth--;
+            }
+            p++;
+        }
+        uint16_t after = (g_cf.tokens[p].kind == TOK_RPAREN) ? g_cf.tokens[p + 1].kind : TOK_EOF;
+        if (after == TOK_RPAREN || after == TOK_SEMI || after == TOK_LAND || after == TOK_LOR) {
+            s_pos++;
+            if (jump_if_true) synth_branch_true_or(target_lbl);
+            else              synth_branch_false_or(target_lbl);
+            expect_tok(TOK_RPAREN, "')'");
+            return;
+        }
+    }
+    ExprVal v = synth_prec(3);
+    uint16_t bw = to_bool_wire(v);
+    flush_dirty_flops();
+    emit_node(jump_if_true ? OP_BRNZ : OP_BRZ, 0, 0, bw, WIRE_NONE, WIRE_NONE, (int32_t)target_lbl);
+    flush_and_invalidate_flops();
+}
+
+static void synth_branch_false_and(uint32_t false_lbl) {
+    synth_branch_atom(false, false_lbl);
+    while (peek_kind() == TOK_LAND) {
+        s_pos++;
+        synth_branch_atom(false, false_lbl);
+    }
+}
+
+static void synth_branch_true_and(uint32_t true_lbl) {
+    if (!scan_next_top_op(s_pos, TOK_LOR, TOK_LAND)) {
+        synth_branch_atom(true, true_lbl);
+        return;
+    }
+    uint32_t lbl_skip = alloc_label();
+    while (scan_next_top_op(s_pos, TOK_LOR, TOK_LAND)) {
+        synth_branch_atom(false, lbl_skip);
+        expect_tok(TOK_LAND, "'&&'");
+    }
+    synth_branch_atom(true, true_lbl);
+    emit_label(lbl_skip);
+}
+
+static void synth_branch_false_or(uint32_t false_lbl) {
+    if (!scan_next_top_op(s_pos, TOK_RPAREN, TOK_LOR)) {
+        synth_branch_false_and(false_lbl);
+        return;
+    }
+    uint32_t lbl_true = alloc_label();
+    while (scan_next_top_op(s_pos, TOK_RPAREN, TOK_LOR)) {
+        synth_branch_true_and(lbl_true);
+        expect_tok(TOK_LOR, "'||'");
+    }
+    synth_branch_false_and(false_lbl);
+    emit_label(lbl_true);
+}
+
+static void synth_branch_true_or(uint32_t true_lbl) {
+    synth_branch_true_and(true_lbl);
+    while (peek_kind() == TOK_LOR) {
+        s_pos++;
+        synth_branch_true_and(true_lbl);
+    }
+}
+
 static void synth_stmt(void) {
     uint16_t k = peek_kind();
 
@@ -2146,10 +2265,29 @@ static void synth_stmt(void) {
         return;
     }
 
-    /* if (cond) stmt [else stmt] — with automatic Branchless OP_MUX synthesis! */
+    /* if (cond) stmt [else stmt] — with automatic Branchless OP_MUX & direct short-circuit! */
     if (k == TOK_KW_IF) {
         s_pos++;
         expect_tok(TOK_LPAREN, "'(' after if");
+        if (expr_has_short_circuit(s_pos, TOK_RPAREN)) {
+            uint32_t lbl_else = alloc_label();
+            uint32_t lbl_end  = alloc_label();
+            synth_branch_false_or(lbl_else);
+            expect_tok(TOK_RPAREN, "')' after if condition");
+            synth_stmt();
+            flush_and_invalidate_flops();
+            if (peek_kind() == TOK_KW_ELSE) {
+                s_pos++;
+                emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
+                emit_label(lbl_else);
+                synth_stmt();
+                flush_and_invalidate_flops();
+                emit_label(lbl_end);
+            } else {
+                emit_label(lbl_else);
+            }
+            return;
+        }
         ExprVal cond = synth_expr();
         expect_tok(TOK_RPAREN, "')' after if condition");
         uint16_t cw = to_bool_wire(cond);
@@ -2240,13 +2378,19 @@ static void synth_stmt(void) {
 
         expect_tok(TOK_LPAREN, "'(' after while");
         uint32_t cond_pos = s_pos;
+        bool sc_cond = expr_has_short_circuit(cond_pos, TOK_RPAREN);
         /* Entry guard: skip loop completely if cond is initially false */
-        ExprVal cond = synth_expr();
-        expect_tok(TOK_RPAREN, "')'");
-        uint16_t cw = to_bool_wire(cond);
-        flush_dirty_flops();
-        emit_node(OP_BRZ, 0, 0, cw, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
-        flush_and_invalidate_flops();
+        if (sc_cond) {
+            synth_branch_false_or(lbl_end);
+            expect_tok(TOK_RPAREN, "')'");
+        } else {
+            ExprVal cond = synth_expr();
+            expect_tok(TOK_RPAREN, "')'");
+            uint16_t cw = to_bool_wire(cond);
+            flush_dirty_flops();
+            emit_node(OP_BRZ, 0, 0, cw, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
+            flush_and_invalidate_flops();
+        }
 
         emit_label(lbl_top);
         s_break_lbl[s_loop_sp]      = lbl_end;
@@ -2262,12 +2406,17 @@ static void synth_stmt(void) {
         flush_and_invalidate_flops();
         uint32_t after_body = s_pos;
         s_pos = cond_pos;
-        ExprVal cond2 = synth_expr();
-        s_pos = after_body;
-        uint16_t cw2 = to_bool_wire(cond2);
-        flush_dirty_flops();
-        emit_node(OP_BRNZ, 0, 0, cw2, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
-        flush_and_invalidate_flops();
+        if (sc_cond) {
+            synth_branch_true_or(lbl_top);
+            s_pos = after_body;
+        } else {
+            ExprVal cond2 = synth_expr();
+            s_pos = after_body;
+            uint16_t cw2 = to_bool_wire(cond2);
+            flush_dirty_flops();
+            emit_node(OP_BRNZ, 0, 0, cw2, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
+            flush_and_invalidate_flops();
+        }
         emit_label(lbl_end);
         return;
     }
@@ -2292,13 +2441,19 @@ static void synth_stmt(void) {
         emit_label(lbl_cond);
         expect_tok(TOK_KW_WHILE, "'while' after do body");
         expect_tok(TOK_LPAREN, "'('");
-        ExprVal cond = synth_expr();
-        expect_tok(TOK_RPAREN, "')'");
-        expect_tok(TOK_SEMI, "';'");
-        uint16_t cw = to_bool_wire(cond);
-        flush_dirty_flops();
-        emit_node(OP_BRNZ, 0, 0, cw, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
-        flush_and_invalidate_flops();
+        if (expr_has_short_circuit(s_pos, TOK_RPAREN)) {
+            synth_branch_true_or(lbl_top);
+            expect_tok(TOK_RPAREN, "')'");
+            expect_tok(TOK_SEMI, "';'");
+        } else {
+            ExprVal cond = synth_expr();
+            expect_tok(TOK_RPAREN, "')'");
+            expect_tok(TOK_SEMI, "';'");
+            uint16_t cw = to_bool_wire(cond);
+            flush_dirty_flops();
+            emit_node(OP_BRNZ, 0, 0, cw, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
+            flush_and_invalidate_flops();
+        }
         emit_label(lbl_end);
         return;
     }
@@ -3062,11 +3217,16 @@ static void synth_stmt(void) {
 
         /* Entry guard */
         bool has_cond = (peek_kind() != TOK_SEMI);
+        bool sc_cond  = has_cond && expr_has_short_circuit(cond_pos, TOK_SEMI);
         if (has_cond) {
-            ExprVal cond = synth_expr();
-            uint16_t cw = to_bool_wire(cond);
-            flush_dirty_flops();
-            emit_node(OP_BRZ, 0, 0, cw, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
+            if (sc_cond) {
+                synth_branch_false_or(lbl_end);
+            } else {
+                ExprVal cond = synth_expr();
+                uint16_t cw = to_bool_wire(cond);
+                flush_dirty_flops();
+                emit_node(OP_BRZ, 0, 0, cw, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
+            }
         }
         expect_tok(TOK_SEMI, "';' in for cond");
         flush_and_invalidate_flops();
@@ -3105,11 +3265,15 @@ static void synth_stmt(void) {
         }
         if (has_cond) {
             s_pos = cond_pos;
-            ExprVal cond2 = synth_expr();
-            uint16_t cw2 = to_bool_wire(cond2);
-            flush_dirty_flops();
-            emit_node(OP_BRNZ, 0, 0, cw2, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
-            flush_and_invalidate_flops();
+            if (sc_cond) {
+                synth_branch_true_or(lbl_top);
+            } else {
+                ExprVal cond2 = synth_expr();
+                uint16_t cw2 = to_bool_wire(cond2);
+                flush_dirty_flops();
+                emit_node(OP_BRNZ, 0, 0, cw2, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
+                flush_and_invalidate_flops();
+            }
         } else {
             flush_and_invalidate_flops();
             emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);

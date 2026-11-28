@@ -734,11 +734,13 @@ static void emit_one_core_x64(IPCore *core) {
         case OP_ADD_IMM: case OP_SUB_IMM: {
             int rn = load_xint(n->in0, X_RAX);
             int rd = dst_xint(n, X_RAX);
-            if (rd != rn && op == OP_ADD_IMM) {
+            int32_t imm = (op == OP_ADD_IMM) ? n->imm : -n->imm;
+            if (rd != rn) {
                 /* 1-insn 3-address lea rd, [rn + imm] */
-                rex(true, rd, 0, rn); eb(0x8D); modrm_mem(rd, rn, -1, 0, n->imm);
+                rex(true, rd, 0, rn); eb(0x8D); modrm_mem(rd, rn, -1, 0, imm);
+            } else if (n->imm >= -128 && n->imm <= 127) {
+                rex(true, 0, 0, rd); eb(0x83); modrm_rr(op == OP_ADD_IMM ? 0 : 5, rd); eb((uint8_t)(int8_t)n->imm);
             } else {
-                x_mov_rr(rd, rn);
                 rex(true, 0, 0, rd); eb(0x81); modrm_rr(op == OP_ADD_IMM ? 0 : 5, rd); e32((uint32_t)n->imm);
             }
             store_xint(n, rd);
@@ -802,6 +804,17 @@ static void emit_one_core_x64(IPCore *core) {
                 x_mov_rr(rd, rn);
                 rex(true, X_RCX, 0, rd); eb(0x01); modrm_rr(X_RCX, rd);
             }
+            store_xint(n, rd);
+            break;
+        }
+        case OP_SMULH: {
+            int rn = load_xint(n->in0, X_RAX);
+            int rm = load_xint(n->in1, X_RCX);
+            int rd = dst_xint(n, X_RDX);
+            if (rm == X_RAX) { x_mov_rr(X_RCX, rm); rm = X_RCX; }
+            x_mov_rr(X_RAX, rn);
+            rex(true, 0, 0, rm); eb(0xF7); modrm_rr(5, rm); /* imul rm -> rdx:rax */
+            x_mov_rr(rd, X_RDX);
             store_xint(n, rd);
             break;
         }
@@ -1060,12 +1073,12 @@ static void emit_one_core_x64(IPCore *core) {
                 emit_x64_mem_op(true, mk, xs, base, idx, sc, n->imm);
             } else if (!(g_cf.nodes[n->in2].flags & FLAG_FLOAT) &&
                        g_cf.nodes[n->in2].op == OP_CONST &&
-                       (mk == MEM_I8 || mk == MEM_U8 || mk == MEM_I32 || mk == MEM_U32) &&
+                       (mk == MEM_I8 || mk == MEM_U8 || mk == MEM_I32 || mk == MEM_U32 || mk == MEM_I64) &&
                        g_cf.consts[g_cf.nodes[n->in2].imm] >= -2147483648LL &&
                        g_cf.consts[g_cf.nodes[n->in2].imm] <= 2147483647LL) {
-                /* Direct immediate store: mov byte/dword ptr [base + idx*sc + disp], imm */
+                /* Direct immediate store: mov byte/dword/qword ptr [base + idx*sc + disp], imm */
                 int64_t val = g_cf.consts[g_cf.nodes[n->in2].imm];
-                rex(false, 0, idx >= 0 ? idx : 0, base);
+                rex(mk == MEM_I64, 0, idx >= 0 ? idx : 0, base);
                 eb((mk == MEM_I8 || mk == MEM_U8) ? 0xC6 : 0xC7);
                 modrm_mem(0, base, idx, sc, n->imm);
                 if (mk == MEM_I8 || mk == MEM_U8) eb((uint8_t)val);

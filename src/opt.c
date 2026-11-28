@@ -955,6 +955,477 @@ static bool is_opt_branch(uint8_t op) {
 }
 
 /* ============================================================================
+ * Pass 4b: Signed Constant-Divisor Strength Reduction (Granlund-Montgomery)
+ * Replaces OP_SDIV(x, C) and OP_SMOD(x, C) (for non-pow2 C >= 3) with exact
+ * 64-bit signed magic-multiply (OP_SMULH + shift + sign-adjust), reusing the
+ * quotient wire when x / C and x % C appear in the same basic block!
+ * ============================================================================ */
+typedef struct {
+    int64_t M;
+    int     shift;
+    bool    add_n;
+} DivMagic64;
+
+static DivMagic64 compute_sdiv_magic64(int64_t d) {
+    uint64_t ad  = (uint64_t)d;
+    uint64_t t   = 0x8000000000000000ULL;
+    uint64_t anc = t - 1ULL - (t % ad);
+    int      p   = 63;
+    uint64_t q1  = t / anc;
+    uint64_t r1  = t - q1 * anc;
+    uint64_t q2  = t / ad;
+    uint64_t r2  = t - q2 * ad;
+    uint64_t delta;
+    do {
+        p++;
+        q1 <<= 1; r1 <<= 1;
+        if (r1 >= anc) { q1++; r1 -= anc; }
+        q2 <<= 1; r2 <<= 1;
+        if (r2 >= ad)  { q2++; r2 -= ad;  }
+        delta = ad - r2;
+    } while (q1 < delta || (q1 == delta && r1 == 0));
+    DivMagic64 res;
+    res.M     = (int64_t)(q2 + 1ULL);
+    res.shift = p - 64;
+    res.add_n = (res.M < 0);
+    return res;
+}
+
+static uint16_t inl_emit(uint32_t *out_cnt, uint8_t op, uint8_t flags, uint8_t aux,
+                         uint16_t in0, uint16_t in1, uint16_t in2, int32_t imm) {
+    Node nd;
+    memset(&nd, 0, sizeof(nd));
+    nd.op    = op;
+    nd.flags = flags;
+    nd.aux   = aux;
+    nd.reg   = REG_NONE;
+    nd.in0   = in0;
+    nd.in1   = in1;
+    nd.in2   = in2;
+    nd.imm   = imm;
+    uint16_t id = (uint16_t)(*out_cnt);
+    s_inl_buf[(*out_cnt)++] = nd;
+    return id;
+}
+
+static bool pass_expand_const_div(IPCore *core) {
+    if (g_cf.cli_flags & CLI_VERILOG) return false;
+    uint32_t start = core->start_node;
+    uint32_t end   = core->end_node;
+    if (end <= start) return false;
+
+    uint32_t n_divs = 0;
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        if (n->op == OP_SDIV || n->op == OP_SMOD) {
+            int64_t d = 0;
+            if (is_int_const(n->in1, &d) && d >= 3 && is_pow2(d) < 0) n_divs++;
+        }
+    }
+    if (n_divs == 0) return false;
+    uint32_t est = (end - start) + n_divs * 10 + 16;
+    if (est >= INLINE_BUF_CAP || g_cf.node_count + est >= MAX_NODES) return false;
+
+    /* Small per-BB quotient cache so `r = x / C; c = x % C;` shares one SMULH! */
+    uint16_t qc_x[4], qc_q[4];
+    int16_t  qc_slot[4];
+    int64_t  qc_d[4];
+    int      qc_n = 0;
+
+    uint32_t out_cnt = 0;
+    for (uint32_t i = start; i < end; i++) {
+        Node n = g_cf.nodes[i];
+        if (n.flags & FLAG_DEAD) {
+            s_caller_map[i] = WIRE_NONE;
+            continue;
+        }
+        if (is_barrier_op(n.op)) qc_n = 0;
+        if (n.op == OP_FFLOP_WR) {
+            for (int c = 0; c < qc_n; c++) {
+                if (qc_slot[c] == n.imm) qc_slot[c] = -1;
+            }
+        }
+
+        int64_t d = 0;
+        if ((n.op == OP_SDIV || n.op == OP_SMOD) &&
+            is_int_const(n.in1, &d) && d >= 3 && is_pow2(d) < 0) {
+            uint16_t mx = s_caller_map[n.in0];
+            int16_t  xslot = (g_cf.nodes[n.in0].op == OP_FFLOP_RD) ? (int16_t)g_cf.nodes[n.in0].imm : -1;
+
+            /* Check same-BB quotient cache */
+            uint16_t q_wire = WIRE_NONE;
+            for (int c = 0; c < qc_n; c++) {
+                if (qc_d[c] == d && (qc_x[c] == mx || (xslot >= 0 && qc_slot[c] == xslot))) {
+                    q_wire = qc_q[c];
+                    break;
+                }
+            }
+            if (q_wire == WIRE_NONE) {
+                DivMagic64 mg = compute_sdiv_magic64(d);
+                uint16_t w_m = inl_emit(&out_cnt, OP_CONST, FLAG_PURE, 0,
+                                        WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)opt_add_const(mg.M));
+                uint16_t w_q = inl_emit(&out_cnt, OP_SMULH, FLAG_PURE, 0,
+                                        mx, w_m, WIRE_NONE, 0);
+                if (mg.add_n) {
+                    w_q = inl_emit(&out_cnt, OP_ADD, FLAG_PURE, 0, w_q, mx, WIRE_NONE, 0);
+                }
+                if (mg.shift > 0) {
+                    w_q = inl_emit(&out_cnt, OP_ASR_IMM, FLAG_PURE, (uint8_t)mg.shift,
+                                   w_q, WIRE_NONE, WIRE_NONE, 0);
+                }
+                uint16_t w_s = inl_emit(&out_cnt, OP_LSR_IMM, FLAG_PURE | FLAG_NONNEG, 63,
+                                        w_q, WIRE_NONE, WIRE_NONE, 0);
+                q_wire = inl_emit(&out_cnt, OP_ADD, FLAG_PURE, 0, w_q, w_s, WIRE_NONE, 0);
+                if (qc_n < 4) {
+                    qc_x[qc_n] = mx; qc_slot[qc_n] = xslot; qc_d[qc_n] = d; qc_q[qc_n] = q_wire;
+                    qc_n++;
+                }
+            }
+            if (n.op == OP_SDIV) {
+                s_caller_map[i] = q_wire;
+            } else {
+                uint16_t w_d  = inl_emit(&out_cnt, OP_CONST, FLAG_PURE | FLAG_NONNEG, 0,
+                                         WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)opt_add_const(d));
+                uint16_t w_qd = inl_emit(&out_cnt, OP_MUL, FLAG_PURE, 0, q_wire, w_d, WIRE_NONE, 0);
+                uint16_t w_rm = inl_emit(&out_cnt, OP_SUB, FLAG_PURE, 0, mx, w_qd, WIRE_NONE, 0);
+                s_caller_map[i] = w_rm;
+            }
+            g_cf.stat_const_fold++;
+            continue;
+        }
+
+        if (n.in0 != WIRE_NONE) n.in0 = s_caller_map[n.in0];
+        if (n.in1 != WIRE_NONE) n.in1 = s_caller_map[n.in1];
+        if (n.in2 != WIRE_NONE) n.in2 = s_caller_map[n.in2];
+        n.reg = REG_NONE;
+        s_caller_map[i] = (uint16_t)out_cnt;
+        s_inl_buf[out_cnt++] = n;
+    }
+
+    uint32_t base = g_cf.node_count;
+    for (uint32_t k = 0; k < out_cnt; k++) {
+        Node cn = s_inl_buf[k];
+        if (cn.in0 != WIRE_NONE) cn.in0 = (uint16_t)(cn.in0 + base);
+        if (cn.in1 != WIRE_NONE) cn.in1 = (uint16_t)(cn.in1 + base);
+        if (cn.in2 != WIRE_NONE) cn.in2 = (uint16_t)(cn.in2 + base);
+        g_cf.nodes[base + k] = cn;
+    }
+    g_cf.node_count  = base + out_cnt;
+    core->start_node = base;
+    core->end_node   = base + out_cnt;
+    return true;
+}
+
+/* ============================================================================
+ * Pass 4c: Global Data-Arena Addressing & Loop-Invariant OP_GLOB_ADDR Hoisting
+ *   - x86-64: Hoists ONE data_arena base register per core and folds every
+ *             global array/scalar offset directly into `[base + idx*sc + disp32]`,
+ *             eliminating ALL 10-byte `movabs` & register spills in global loops!
+ *   - ARM64:  Hoists the hottest loop-invariant OP_GLOB_ADDR(off) bases into
+ *             spare callee-saved Flip-Flop registers, eliminating repeated
+ *             3-instruction `movz+movk+movk` materializations inside loops!
+ * ============================================================================ */
+static uint32_t s_opt_lbl_pos[MAX_LABELS];
+static uint32_t s_opt_lbl_uses[MAX_LABELS];
+static uint32_t s_opt_loop_end[MAX_NODES];
+static uint8_t  s_opt_skip_node[MAX_NODES];
+static uint8_t  s_glob_elig[MAX_NODES];
+static uint8_t  s_glob_ldepth[MAX_NODES];
+
+static void pass_hoist_global_addrs(IPCore *core) {
+    if (g_cf.cli_flags & CLI_VERILOG) return;
+    uint32_t start = core->start_node;
+    uint32_t end   = core->end_node;
+    if (end <= start) return;
+
+    /* Compute label positions & loop depth for each node */
+    for (uint32_t i = start; i < end; i++) {
+        s_glob_ldepth[i] = 0;
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) {
+            s_opt_lbl_pos[n->imm] = i;
+        }
+    }
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || !is_opt_branch(n->op)) continue;
+        uint32_t target = s_opt_lbl_pos[n->imm];
+        if (target >= start && target < i) {
+            for (uint32_t k = target; k <= i; k++) {
+                if (s_glob_ldepth[k] < 6) s_glob_ldepth[k]++;
+            }
+        }
+    }
+
+    if (g_cf.target_arch == ARCH_X64) {
+        /* x86-64: Check which OP_GLOB_ADDR nodes are used EXCLUSIVELY as in0 of MEM_LD/MEM_ST */
+        for (uint32_t i = start; i < end; i++) {
+            const Node *n = &g_cf.nodes[i];
+            s_glob_elig[i] = (!(n->flags & FLAG_DEAD) && n->op == OP_GLOB_ADDR) ? 1 : 0;
+            s_dsp_uses[i]  = 0;
+        }
+        uint32_t elig_mem = 0, loop_mem = 0;
+        for (uint32_t i = start; i < end; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if (n->flags & FLAG_DEAD) continue;
+            if (n->in0 != WIRE_NONE && n->in0 >= start && n->in0 < end && s_glob_elig[n->in0]) {
+                if ((n->op == OP_MEM_LD || n->op == OP_MEM_ST) && n->in1 != n->in0 && n->in2 != n->in0) {
+                    int64_t disp = (int64_t)g_cf.nodes[n->in0].imm + (int64_t)n->imm;
+                    if (disp >= -2147483648LL && disp <= 2147483647LL) {
+                        s_dsp_uses[n->in0]++;
+                        elig_mem++;
+                        if (s_glob_ldepth[i] > 0) loop_mem++;
+                    } else {
+                        s_glob_elig[n->in0] = 0;
+                    }
+                } else {
+                    s_glob_elig[n->in0] = 0;
+                }
+            }
+            if (n->in1 != WIRE_NONE && n->in1 >= start && n->in1 < end) s_glob_elig[n->in1] = 0;
+            if (n->in2 != WIRE_NONE && n->in2 >= start && n->in2 < end) s_glob_elig[n->in2] = 0;
+        }
+        if ((elig_mem < 2 && loop_mem < 1) || core->num_locals >= MAX_LOCALS) return;
+        if ((end - start) + 8 >= INLINE_BUF_CAP || g_cf.node_count + (end - start) + 8 >= MAX_NODES) return;
+
+        uint16_t arena_slot = core->num_locals++;
+        core->flop_is_fp[arena_slot]     = 0;
+        core->flop_is_f32[arena_slot]    = 0;
+        core->flop_bank_slot[arena_slot] = (uint8_t)core->num_int_flops++;
+
+        uint32_t out_cnt = 0;
+        uint16_t w_base = inl_emit(&out_cnt, OP_GLOB_ADDR, FLAG_PURE, 0,
+                                   WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+        inl_emit(&out_cnt, OP_FFLOP_WR, 0, 0, w_base, WIRE_NONE, WIRE_NONE, (int32_t)arena_slot);
+
+        for (uint32_t i = start; i < end; i++) {
+            Node n = g_cf.nodes[i];
+            if (n.flags & FLAG_DEAD) { s_caller_map[i] = WIRE_NONE; continue; }
+            if (s_glob_elig[i] && s_dsp_uses[i] > 0) {
+                n.op    = OP_FFLOP_RD;
+                n.flags = FLAG_PURE;
+                n.in0   = n.in1 = n.in2 = WIRE_NONE;
+                n.imm   = (int32_t)arena_slot;
+            } else {
+                if ((n.op == OP_MEM_LD || n.op == OP_MEM_ST) &&
+                    n.in0 != WIRE_NONE && n.in0 >= start && n.in0 < end &&
+                    s_glob_elig[n.in0] && s_dsp_uses[n.in0] > 0) {
+                    n.imm += g_cf.nodes[n.in0].imm;
+                }
+                if (n.in0 != WIRE_NONE) n.in0 = s_caller_map[n.in0];
+                if (n.in1 != WIRE_NONE) n.in1 = s_caller_map[n.in1];
+                if (n.in2 != WIRE_NONE) n.in2 = s_caller_map[n.in2];
+            }
+            n.reg = REG_NONE;
+            s_caller_map[i] = (uint16_t)out_cnt;
+            s_inl_buf[out_cnt++] = n;
+        }
+        uint32_t base = g_cf.node_count;
+        for (uint32_t k = 0; k < out_cnt; k++) {
+            Node cn = s_inl_buf[k];
+            if (cn.in0 != WIRE_NONE) cn.in0 = (uint16_t)(cn.in0 + base);
+            if (cn.in1 != WIRE_NONE) cn.in1 = (uint16_t)(cn.in1 + base);
+            if (cn.in2 != WIRE_NONE) cn.in2 = (uint16_t)(cn.in2 + base);
+            g_cf.nodes[base + k] = cn;
+        }
+        g_cf.node_count  = base + out_cnt;
+        core->start_node = base;
+        core->end_node   = base + out_cnt;
+        return;
+    }
+
+    /* ARM64: Collect distinct loop-invariant OP_GLOB_ADDR(off) weighted by loop depth */
+    int32_t  g_off[32];
+    uint32_t g_wt[32];
+    uint8_t  g_maxd[32];
+    uint32_t g_first[32], g_last[32];
+    int      n_globs = 0;
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || n->op != OP_GLOB_ADDR || s_glob_ldepth[i] == 0) continue;
+        int32_t off = n->imm;
+        uint32_t d = s_glob_ldepth[i] > 5 ? 5 : s_glob_ldepth[i];
+        uint32_t w = 1u << (d * 3);
+        int found = -1;
+        for (int g = 0; g < n_globs; g++) {
+            if (g_off[g] == off) { found = g; break; }
+        }
+        if (found >= 0) {
+            g_wt[found] += w;
+            if (s_glob_ldepth[i] > g_maxd[found]) g_maxd[found] = s_glob_ldepth[i];
+            if (i < g_first[found]) g_first[found] = i;
+            if (i > g_last[found])  g_last[found]  = i;
+        } else if (n_globs < 32) {
+            g_off[n_globs]   = off;
+            g_wt[n_globs]    = w;
+            g_maxd[n_globs]  = s_glob_ldepth[i];
+            g_first[n_globs] = i;
+            g_last[n_globs]  = i;
+            n_globs++;
+        }
+    }
+    if (n_globs == 0) return;
+
+    /* Also extend [g_first, g_last] to cover any non-loop uses of the same offset */
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || n->op != OP_GLOB_ADDR) continue;
+        for (int g = 0; g < n_globs; g++) {
+            if (g_off[g] == n->imm) {
+                if (i < g_first[g]) g_first[g] = i;
+                if (i > g_last[g])  g_last[g]  = i;
+                break;
+            }
+        }
+    }
+
+    /* Estimate peak simultaneous int Flip-Flops in any loop to avoid evicting hot loop locals */
+    uint32_t s_first[MAX_LOCALS], s_last[MAX_LOCALS];
+    uint8_t  s_seen[MAX_LOCALS];
+    memset(s_seen, 0, sizeof(s_seen));
+    for (uint8_t p = 0; p < core->num_params; p++) {
+        if (!core->flop_is_fp[p]) { s_seen[p] = 1; s_first[p] = start; s_last[p] = start; }
+    }
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || (n->op != OP_FFLOP_RD && n->op != OP_FFLOP_WR)) continue;
+        int s = n->imm;
+        if (core->flop_is_fp[s]) continue;
+        if (!s_seen[s]) { s_seen[s] = 1; s_first[s] = i; s_last[s] = i; }
+        else { if (i < s_first[s]) s_first[s] = i; if (i > s_last[s]) s_last[s] = i; }
+    }
+    int peak = 0;
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || !is_opt_branch(n->op)) continue;
+        uint32_t target = s_opt_lbl_pos[n->imm];
+        if (target < start || target >= i) continue;
+        int cnt = 0;
+        for (uint16_t s = 0; s < core->num_locals; s++) {
+            if (!s_seen[s]) continue;
+            if (s_first[s] <= i && s_last[s] >= target) cnt++;
+        }
+        if (cnt > peak) peak = cnt;
+    }
+
+    /* Sort distinct global offsets by descending loop weight */
+    for (int a = 1; a < n_globs; a++) {
+        int32_t  ko = g_off[a];
+        uint32_t kw = g_wt[a], kf = g_first[a], kl = g_last[a];
+        uint8_t  kd = g_maxd[a];
+        int b = a - 1;
+        while (b >= 0 && g_wt[b] < kw) {
+            g_off[b + 1] = g_off[b]; g_wt[b + 1] = g_wt[b]; g_maxd[b + 1] = g_maxd[b];
+            g_first[b + 1] = g_first[b]; g_last[b + 1] = g_last[b]; b--;
+        }
+        g_off[b + 1] = ko; g_wt[b + 1] = kw; g_maxd[b + 1] = kd;
+        g_first[b + 1] = kf; g_last[b + 1] = kl;
+    }
+
+    int budget = (peak < 10) ? (10 - peak) : 0;
+    /* Allow up to 2 deeply-nested (depth >= 2) inner-loop global bases to compete in PnR */
+    if (budget == 0) {
+        for (int g = 0; g < n_globs && budget < 2; g++) {
+            if (g_maxd[g] >= 2) budget++;
+        }
+    }
+    if (budget > 6) budget = 6;
+    if (budget > n_globs) budget = n_globs;
+    if (budget > (int)(MAX_LOCALS - core->num_locals)) budget = (int)(MAX_LOCALS - core->num_locals);
+    if (budget <= 0) return;
+
+    uint32_t est = (end - start) + (uint32_t)budget * 2 + 8;
+    if (est >= INLINE_BUF_CAP || g_cf.node_count + est >= MAX_NODES) return;
+
+    /* Place each hoisted global's init before its outermost enclosing loop that doesn't
+     * also span a disjoint hoisted global — so sequential phases share the same register! */
+    uint32_t h_ins[6];
+    uint16_t h_slots[6];
+    for (int g = 0; g < budget; g++) {
+        uint16_t sl = core->num_locals++;
+        core->flop_is_fp[sl]     = 0;
+        core->flop_is_f32[sl]    = 0;
+        core->flop_bank_slot[sl] = (uint8_t)core->num_int_flops++;
+        h_slots[g] = sl;
+
+        uint32_t ins = start;
+        if (peak + budget > 10) {
+            bool has_disjoint_peer = false;
+            for (int o = 0; o < budget; o++) {
+                if (o != g && (g_last[o] < g_first[g] || g_first[o] > g_last[g])) {
+                    has_disjoint_peer = true; break;
+                }
+            }
+            if (has_disjoint_peer) {
+                uint32_t best_t = UINT32_MAX;
+                for (uint32_t i = start; i < end; i++) {
+                    const Node *n = &g_cf.nodes[i];
+                    if ((n->flags & FLAG_DEAD) || !is_opt_branch(n->op)) continue;
+                    uint32_t t = s_opt_lbl_pos[n->imm];
+                    if (t < start || t >= i) continue;
+                    if (t <= g_first[g] && i >= g_last[g] && t < best_t) {
+                        bool spans_disjoint = false;
+                        for (int o = 0; o < budget; o++) {
+                            if (o != g && g_first[o] >= t && g_last[o] <= i &&
+                                (g_last[o] < g_first[g] || g_first[o] > g_last[g])) {
+                                spans_disjoint = true; break;
+                            }
+                        }
+                        if (!spans_disjoint) best_t = t;
+                    }
+                }
+                if (best_t < g_first[g]) ins = best_t;
+            }
+        }
+        h_ins[g] = ins;
+    }
+
+    uint32_t out_cnt = 0;
+    for (uint32_t i = start; i < end; i++) {
+        for (int g = 0; g < budget; g++) {
+            if (h_ins[g] == i) {
+                uint16_t wg = inl_emit(&out_cnt, OP_GLOB_ADDR, FLAG_PURE, 0,
+                                       WIRE_NONE, WIRE_NONE, WIRE_NONE, g_off[g]);
+                inl_emit(&out_cnt, OP_FFLOP_WR, 0, 0, wg, WIRE_NONE, WIRE_NONE, (int32_t)h_slots[g]);
+            }
+        }
+        Node n = g_cf.nodes[i];
+        if (n.flags & FLAG_DEAD) { s_caller_map[i] = WIRE_NONE; continue; }
+        if (n.op == OP_GLOB_ADDR) {
+            for (int g = 0; g < budget; g++) {
+                if (n.imm == g_off[g]) {
+                    n.op    = OP_FFLOP_RD;
+                    n.flags = FLAG_PURE;
+                    n.in0   = n.in1 = n.in2 = WIRE_NONE;
+                    n.imm   = (int32_t)h_slots[g];
+                    break;
+                }
+            }
+        } else {
+            if (n.in0 != WIRE_NONE) n.in0 = s_caller_map[n.in0];
+            if (n.in1 != WIRE_NONE) n.in1 = s_caller_map[n.in1];
+            if (n.in2 != WIRE_NONE) n.in2 = s_caller_map[n.in2];
+        }
+        n.reg = REG_NONE;
+        s_caller_map[i] = (uint16_t)out_cnt;
+        s_inl_buf[out_cnt++] = n;
+    }
+
+    uint32_t base = g_cf.node_count;
+    for (uint32_t k = 0; k < out_cnt; k++) {
+        Node cn = s_inl_buf[k];
+        if (cn.in0 != WIRE_NONE) cn.in0 = (uint16_t)(cn.in0 + base);
+        if (cn.in1 != WIRE_NONE) cn.in1 = (uint16_t)(cn.in1 + base);
+        if (cn.in2 != WIRE_NONE) cn.in2 = (uint16_t)(cn.in2 + base);
+        g_cf.nodes[base + k] = cn;
+    }
+    g_cf.node_count  = base + out_cnt;
+    core->start_node = base;
+    core->end_node   = base + out_cnt;
+}
+
+/* ============================================================================
  * Pass 5: Out-of-Line Cold Loop-Exit Layout
  * Inside loops, turns:
  *     if (!exit_cond) goto L_cont;   // TAKEN on every hot iteration!
@@ -968,11 +1439,6 @@ static bool is_opt_branch(uint8_t op) {
  *   L_cold:
  *     <short exit: return / break>
  * ============================================================================ */
-static uint32_t s_opt_lbl_pos[MAX_LABELS];
-static uint32_t s_opt_lbl_uses[MAX_LABELS];
-static uint32_t s_opt_loop_end[MAX_NODES];
-static uint8_t  s_opt_skip_node[MAX_NODES];
-
 static void pass_outline_cold_exits(IPCore *core) {
     uint32_t start = core->start_node;
     uint32_t end   = core->end_node;
@@ -1161,6 +1627,9 @@ void cf_opt_netlist(void) {
         IPCore *core = &g_cf.cores[c];
         if (!core->is_defined) continue;
         pass_const_and_sr(core->start_node, core->end_node);
+        if (pass_expand_const_div(core)) {
+            pass_const_and_sr(core->start_node, core->end_node);
+        }
         pass_dsp_fusion(core->start_node, core->end_node);
         pass_dce(core->start_node, core->end_node);
     }
@@ -1171,15 +1640,19 @@ void cf_opt_netlist(void) {
         if (!core->is_defined) continue;
         if (inline_into_core(c)) {
             pass_const_and_sr(core->start_node, core->end_node);
+            if (pass_expand_const_div(core)) {
+                pass_const_and_sr(core->start_node, core->end_node);
+            }
             pass_dsp_fusion(core->start_node, core->end_node);
             pass_dce(core->start_node, core->end_node);
         }
     }
 
-    /* Round 3: Outline cold loop-exit blocks (return/break inside loops -> straight-line hot fallthrough) */
+    /* Round 3: Hoist global base addresses & outline cold loop-exit blocks */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
         if (!core->is_defined) continue;
+        pass_hoist_global_addrs(core);
         pass_outline_cold_exits(core);
     }
 }

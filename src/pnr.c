@@ -22,6 +22,45 @@ static uint8_t  s_loop_depth[MAX_NODES];
 static uint32_t s_cold_origin[MAX_NODES];
 static uint32_t s_lbl_node[MAX_LABELS];
 
+/* Exact CFG Backwards Dataflow Liveness tables (zero malloc, up to 128 Flip-Flops) */
+#define MAX_PNR_BBS 2048
+static uint32_t s_bb_start[MAX_PNR_BBS];
+static uint32_t s_bb_end[MAX_PNR_BBS];
+static int32_t  s_bb_succ0[MAX_PNR_BBS];
+static int32_t  s_bb_succ1[MAX_PNR_BBS];
+static uint64_t s_bb_use[MAX_PNR_BBS][2];
+static uint64_t s_bb_def[MAX_PNR_BBS][2];
+static uint64_t s_bb_cold[MAX_PNR_BBS][2];
+static uint64_t s_bb_in[MAX_PNR_BBS][2];
+static uint64_t s_bb_out[MAX_PNR_BBS][2];
+static int32_t  s_node_bb[MAX_NODES];
+
+static inline void pnr_ext_iv(uint32_t *s_first, uint32_t *s_last, uint8_t *s_has,
+                              uint16_t s, uint32_t pos) {
+    if (!s_has[s]) {
+        s_has[s]   = 1;
+        s_first[s] = pos;
+        s_last[s]  = pos;
+    } else {
+        if (pos < s_first[s]) s_first[s] = pos;
+        if (pos > s_last[s])  s_last[s]  = pos;
+    }
+}
+
+static inline void pnr_ext_mask(uint32_t *s_first, uint32_t *s_last, uint8_t *s_has,
+                                uint64_t m0, uint64_t m1, uint32_t pos) {
+    while (m0) {
+        uint16_t s = (uint16_t)__builtin_ctzll(m0);
+        pnr_ext_iv(s_first, s_last, s_has, s, pos);
+        m0 &= m0 - 1;
+    }
+    while (m1) {
+        uint16_t s = (uint16_t)(64 + __builtin_ctzll(m1));
+        pnr_ext_iv(s_first, s_last, s_has, s, pos);
+        m1 &= m1 - 1;
+    }
+}
+
 static const uint8_t ARM_INT_PIN[10]  = { 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 };
 static const uint8_t ARM_INT_COMB[7]  = { 9, 10, 11, 12, 13, 14, 15 };
 static const uint8_t ARM_FP_PIN[8]    = { 32+8, 32+9, 32+10, 32+11, 32+12, 32+13, 32+14, 32+15 };
@@ -140,7 +179,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         }
     }
 
-    /* Step 2: Per-Flip-Flop liveness, loop-depth weight & call-crossing analysis */
+    /* Step 2: Per-Flip-Flop exact CFG backwards dataflow liveness, loop-depth weight & call-crossing */
     uint32_t slot_first[MAX_LOCALS];
     uint32_t slot_last[MAX_LOCALS];
     uint32_t slot_weight[MAX_LOCALS];
@@ -164,15 +203,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             uint32_t eff = s_cold_origin[i];
             uint32_t eff_end = (i < main_end && n->op == OP_FFLOP_RD && s_last_use[i] < main_end &&
                                 s_last_use[i] > eff) ? s_last_use[i] : eff;
-            if (!slot_used[s]) {
-                slot_used[s]  = 1;
-                slot_first[s] = eff;
-                slot_last[s]  = eff_end;
-            } else {
-                if (eff < slot_first[s])    slot_first[s] = eff;
-                if (eff_end > slot_last[s]) slot_last[s]  = eff_end;
-            }
-            if (s_in_call_loop[i]) slot_cross_call[s] = 1;
+            pnr_ext_iv(slot_first, slot_last, slot_used, (uint16_t)s, eff);
+            if (eff_end != eff) pnr_ext_iv(slot_first, slot_last, slot_used, (uint16_t)s, eff_end);
             if (i < main_end) {
                 uint32_t d = s_loop_depth[i] > 5 ? 5 : s_loop_depth[i];
                 uint32_t w = 1u << (d * 3);
@@ -183,33 +215,176 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         }
     }
 
-    /* Loop-close Flip-Flop live intervals: any slot live inside a back-edge loop [target..i]
-     * extends to cover that full loop so disjoint sequential loops can safely share registers! */
-    for (int pass = 0; pass < 6; pass++) {
-        bool changed = false;
-        for (uint32_t i = start; i < main_end; i++) {
-            Node *n = &g_cf.nodes[i];
-            if ((n->flags & FLAG_DEAD) || !is_branch_op(n->op)) continue;
-            uint32_t target = s_lbl_node[n->imm];
-            if (target < start || target >= i) continue;
-            for (uint16_t s = 0; s < core->num_locals; s++) {
-                if (!slot_used[s]) continue;
-                if (slot_first[s] <= i && slot_last[s] >= target) {
-                    if (target < slot_first[s]) { slot_first[s] = target; changed = true; }
-                    if (i > slot_last[s])       { slot_last[s]  = i;      changed = true; }
+    /* Partition [start..main_end) into Basic Blocks for exact backwards Flip-Flop liveness */
+    int32_t n_bbs = 0;
+    bool cfg_ok = (main_end > start);
+    bool in_bb  = false;
+    for (uint32_t i = start; i < main_end && cfg_ok; i++) {
+        const Node *n = &g_cf.nodes[i];
+        bool live = !(n->flags & FLAG_DEAD);
+        if (!in_bb || (live && n->op == OP_LABEL)) {
+            if (in_bb) s_bb_end[n_bbs - 1] = i;
+            if (n_bbs >= MAX_PNR_BBS) { cfg_ok = false; break; }
+            int32_t b = n_bbs++;
+            s_bb_start[b] = i;
+            s_bb_end[b]   = main_end;
+            s_bb_succ0[b] = -1;
+            s_bb_succ1[b] = -1;
+            s_bb_use[b][0]  = s_bb_use[b][1]  = 0;
+            s_bb_def[b][0]  = s_bb_def[b][1]  = 0;
+            s_bb_cold[b][0] = s_bb_cold[b][1] = 0;
+            s_bb_in[b][0]   = s_bb_in[b][1]   = 0;
+            s_bb_out[b][0]  = s_bb_out[b][1]  = 0;
+            in_bb = true;
+        }
+        s_node_bb[i] = n_bbs - 1;
+        if (live && (is_branch_op(n->op) || n->op == OP_RET || n->op == OP_CORE_TAIL)) {
+            s_bb_end[n_bbs - 1] = i + 1;
+            in_bb = false;
+        }
+    }
+    if (in_bb && cfg_ok) s_bb_end[n_bbs - 1] = main_end;
+
+    if (cfg_ok && n_bbs > 0) {
+        for (int32_t b = 0; b < n_bbs; b++) {
+            int32_t last_live = -1;
+            for (uint32_t i = s_bb_start[b]; i < s_bb_end[b]; i++) {
+                const Node *n = &g_cf.nodes[i];
+                if (n->flags & FLAG_DEAD) continue;
+                last_live = (int32_t)i;
+                if (n->op == OP_FFLOP_RD) {
+                    int s = n->imm;
+                    int w = s >> 6;
+                    uint64_t bit = 1ULL << (s & 63);
+                    if (!(s_bb_def[b][w] & bit)) s_bb_use[b][w] |= bit;
+                } else if (n->op == OP_FFLOP_WR) {
+                    int s = n->imm;
+                    s_bb_def[b][s >> 6] |= (1ULL << (s & 63));
+                }
+            }
+            if (last_live >= 0) {
+                const Node *ln = &g_cf.nodes[last_live];
+                if (ln->op == OP_RET || ln->op == OP_CORE_TAIL) {
+                    /* exit block */
+                } else if (ln->op == OP_JMP) {
+                    uint32_t t = s_lbl_node[ln->imm];
+                    if (t >= start && t < main_end) s_bb_succ0[b] = s_node_bb[t];
+                } else if (is_branch_op(ln->op)) {
+                    if (b + 1 < n_bbs) s_bb_succ0[b] = b + 1;
+                    uint32_t t = s_lbl_node[ln->imm];
+                    if (t >= start && t < main_end) s_bb_succ1[b] = s_node_bb[t];
+                } else {
+                    if (b + 1 < n_bbs) s_bb_succ0[b] = b + 1;
+                }
+            } else if (b + 1 < n_bbs) {
+                s_bb_succ0[b] = b + 1;
+            }
+        }
+        /* Cold blocks [main_end..end) inject live-out reads at their originating branch BB */
+        for (uint32_t k = main_end; k < end; k++) {
+            const Node *kn = &g_cf.nodes[k];
+            if (kn->flags & FLAG_DEAD) continue;
+            if (kn->op == OP_FFLOP_RD) {
+                uint32_t orig = s_cold_origin[k];
+                if (orig >= start && orig < main_end) {
+                    int32_t cb = s_node_bb[orig];
+                    s_bb_cold[cb][kn->imm >> 6] |= (1ULL << (kn->imm & 63));
                 }
             }
         }
-        if (!changed) break;
-    }
-
-    for (uint16_t s = 0; s < core->num_locals; s++) {
-        if (!slot_used[s]) continue;
-        if (s_call_pref[slot_last[s]] > s_call_pref[slot_first[s]]) {
-            slot_cross_call[s] = 1;
+        /* Backwards dataflow fixpoint */
+        bool ch = true;
+        while (ch) {
+            ch = false;
+            for (int32_t b = n_bbs - 1; b >= 0; b--) {
+                uint64_t o0 = s_bb_cold[b][0], o1 = s_bb_cold[b][1];
+                int32_t s0 = s_bb_succ0[b], s1 = s_bb_succ1[b];
+                if (s0 >= 0) { o0 |= s_bb_in[s0][0]; o1 |= s_bb_in[s0][1]; }
+                if (s1 >= 0) { o0 |= s_bb_in[s1][0]; o1 |= s_bb_in[s1][1]; }
+                uint64_t i0 = s_bb_use[b][0] | (o0 & ~s_bb_def[b][0]);
+                uint64_t i1 = s_bb_use[b][1] | (o1 & ~s_bb_def[b][1]);
+                if (o0 != s_bb_out[b][0] || o1 != s_bb_out[b][1] ||
+                    i0 != s_bb_in[b][0]  || i1 != s_bb_in[b][1]) {
+                    s_bb_out[b][0] = o0; s_bb_out[b][1] = o1;
+                    s_bb_in[b][0]  = i0; s_bb_in[b][1]  = i1;
+                    ch = true;
+                }
+            }
         }
-        if (s < core->num_params && s_call_pref[slot_last[s]] > 0) {
-            slot_cross_call[s] = 1;
+        /* Rebuild exact [slot_first, slot_last] & exact call-crossing from dataflow solution */
+        uint8_t has_iv[MAX_LOCALS];
+        memset(has_iv, 0, sizeof(has_iv));
+        for (uint8_t p = 0; p < core->num_params; p++) {
+            pnr_ext_iv(slot_first, slot_last, has_iv, p, start);
+        }
+        for (int32_t b = 0; b < n_bbs; b++) {
+            uint32_t bs = s_bb_start[b], be = s_bb_end[b];
+            uint64_t cur0 = s_bb_out[b][0], cur1 = s_bb_out[b][1];
+            pnr_ext_mask(slot_first, slot_last, has_iv, cur0, cur1, be - 1);
+            for (int32_t i = (int32_t)be - 1; i >= (int32_t)bs; i--) {
+                const Node *n = &g_cf.nodes[i];
+                if (n->flags & FLAG_DEAD) continue;
+                if (n->op == OP_CORE_CALL || n->op == OP_EXTERN_CALL) {
+                    uint64_t m0 = cur0, m1 = cur1;
+                    while (m0) { slot_cross_call[__builtin_ctzll(m0)] = 1; m0 &= m0 - 1; }
+                    while (m1) { slot_cross_call[64 + __builtin_ctzll(m1)] = 1; m1 &= m1 - 1; }
+                } else if (n->op == OP_FFLOP_WR) {
+                    int s = n->imm;
+                    pnr_ext_iv(slot_first, slot_last, has_iv, (uint16_t)s, (uint32_t)i);
+                    if (s < 64) cur0 &= ~(1ULL << s);
+                    else        cur1 &= ~(1ULL << (s - 64));
+                } else if (n->op == OP_FFLOP_RD) {
+                    int s = n->imm;
+                    uint32_t eff_end = (s_last_use[i] < main_end && s_last_use[i] > (uint32_t)i)
+                                       ? s_last_use[i] : (uint32_t)i;
+                    pnr_ext_iv(slot_first, slot_last, has_iv, (uint16_t)s, (uint32_t)i);
+                    if (eff_end != (uint32_t)i) {
+                        pnr_ext_iv(slot_first, slot_last, has_iv, (uint16_t)s, eff_end);
+                        if (s_call_pref[eff_end] > s_call_pref[i]) slot_cross_call[s] = 1;
+                    }
+                    if (s < 64) cur0 |= (1ULL << s);
+                    else        cur1 |= (1ULL << (s - 64));
+                }
+            }
+            pnr_ext_mask(slot_first, slot_last, has_iv, s_bb_in[b][0], s_bb_in[b][1], bs);
+        }
+        for (uint32_t k = main_end; k < end; k++) {
+            const Node *kn = &g_cf.nodes[k];
+            if (kn->flags & FLAG_DEAD) continue;
+            if (kn->op == OP_FFLOP_RD || kn->op == OP_FFLOP_WR) {
+                pnr_ext_iv(slot_first, slot_last, has_iv, (uint16_t)kn->imm, s_cold_origin[k]);
+            }
+        }
+    } else {
+        /* Fallback conservative loop-closure for oversized functions (>2048 BBs) */
+        for (uint32_t i = start; i < end; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if (!(n->flags & FLAG_DEAD) && (n->op == OP_FFLOP_RD || n->op == OP_FFLOP_WR) &&
+                s_in_call_loop[i]) {
+                slot_cross_call[n->imm] = 1;
+            }
+        }
+        for (int pass = 0; pass < 6; pass++) {
+            bool changed = false;
+            for (uint32_t i = start; i < main_end; i++) {
+                Node *n = &g_cf.nodes[i];
+                if ((n->flags & FLAG_DEAD) || !is_branch_op(n->op)) continue;
+                uint32_t target = s_lbl_node[n->imm];
+                if (target < start || target >= i) continue;
+                for (uint16_t s = 0; s < core->num_locals; s++) {
+                    if (!slot_used[s]) continue;
+                    if (slot_first[s] <= i && slot_last[s] >= target) {
+                        if (target < slot_first[s]) { slot_first[s] = target; changed = true; }
+                        if (i > slot_last[s])       { slot_last[s]  = i;      changed = true; }
+                    }
+                }
+            }
+            if (!changed) break;
+        }
+        for (uint16_t s = 0; s < core->num_locals; s++) {
+            if (!slot_used[s]) continue;
+            if (s_call_pref[slot_last[s]] > s_call_pref[slot_first[s]]) slot_cross_call[s] = 1;
+            if (s < core->num_params && s_call_pref[slot_last[s]] > 0) slot_cross_call[s] = 1;
         }
     }
 
@@ -374,6 +549,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         }
 
         /* Build combinational register pools excluding pinned regs */
+        core->num_int_flops = (uint16_t)__builtin_popcount(pinned_gpr_mask);
+        core->num_fp_flops  = (uint16_t)__builtin_popcount(pinned_xmm_mask);
         for (int k = 0; k < 6; k++) {
             uint8_t cand = X64_INT_COMB[k];
             if (!(pinned_gpr_mask & (1u << cand))) active_int_comb[n_active_int_comb++] = cand;

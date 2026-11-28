@@ -263,6 +263,7 @@ enum NetOp {
     OP_DSP_MSUB,      /* in2 - in0 * in1 */
     OP_DSP_ADD_SHL,   /* in0 + (in1 << aux) */
     OP_DSP_ADD_ASR,   /* in0 + (in1 >>s aux) */
+    OP_SMULH,         /* signed high 64 bits of (in0 * in1) */
     OP_SHL_IMM,       /* in0 << aux */
     OP_ASR_IMM,       /* in0 >>s aux */
     OP_LSR_IMM,       /* in0 >>u aux */

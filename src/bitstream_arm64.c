@@ -621,6 +621,15 @@ static void emit_one_core_arm64(IPCore *core) {
             store_int_dst(n, rd);
             break;
         }
+        case OP_SMULH: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rm = load_int_op(n->in1, 16);
+            uint32_t rd = dst_int_reg(n, 8);
+            /* SMULH Xd, Xn, Xm */
+            emit32(0x9B407C00u | (rm << 16) | (rn << 5) | rd);
+            store_int_dst(n, rd);
+            break;
+        }
 
         /* --- Branchless 2:1 FPGA MUX --- */
         case OP_MUX: {

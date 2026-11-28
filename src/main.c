@@ -27,7 +27,7 @@ static const char *op_name(uint8_t op) {
         "NOP","CONST","COPY","ADD","SUB","MUL","SDIV","SMOD","UDIV","UMOD",
         "AND","OR","XOR","SHL","ASR","LSR","NEG","BITNOT","LNOT","ABS","CMP",
         "SXTB","SXTH","SXTW","UXTB","UXTH","UXTW",
-        "MUX","MUX_CMP_IMM","MUX_TST1","DSP_MADD","DSP_MSUB","DSP_ADD_SHL","DSP_ADD_ASR",
+        "MUX","MUX_CMP_IMM","MUX_TST1","DSP_MADD","DSP_MSUB","DSP_ADD_SHL","DSP_ADD_ASR","SMULH",
         "SHL_IMM","ASR_IMM","LSR_IMM","AND_IMM","ADD_IMM","SUB_IMM","CMP_IMM",
         "FADD","FSUB","FMUL","FDIV","FNEG","FABS","FSQRT","FFLOOR","FCMP",
         "DSP_FMADD","DSP_FMSUB","ITOF","UTOF","FTOI","FTOU","F32_TO_F64","F64_TO_F32",
