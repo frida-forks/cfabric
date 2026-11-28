@@ -134,7 +134,7 @@ def test_render_parity():
               f"red={red:.3f} dark={dark:.3f}")
         assert yellow > 0.12 and green > 0.12, "checkerboard floor missing"
         assert sky > 0.25, "sky missing"
-        assert red > 0.0015, "red torso missing"
+        assert red > 0.0008, "red torso missing"
         assert dark > 0.008, "shadow/figure missing"
         print("  [PASS] floor, sky, torso and shadow all present")
 

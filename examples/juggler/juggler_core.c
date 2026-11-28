@@ -33,18 +33,18 @@
  *
  * Under gravity alone the shape of a throw is fixed by its flight time: the
  * horizontal path is a straight line and the height is g*T^2/8. So the only way
- * to make the return leg a different curve is to give it a different T, which is
- * what T1 != T2 does. The head sets the floor for the low leg (its apex must
- * clear 6.6), which is why the two heights differ by ~1.3 units and no more.
+ * to make the return leg a different, lower curve is to give it a shorter T,
+ * which is what T2 < T1 does. The head sets the floor for the low leg (its apex
+ * must clear z = 6.6), which is why the return apex is 2.05 and no lower.
  *
  * A ball's cycle is T1+T2, and three balls staggered by a third of it cover the
  * loop, so a hand acts every cycle/3. */
 #define JUG_T1       1.55    /* right -> left, the high leg */
-#define JUG_T2       1.32    /* left -> right, the lower return leg */
+#define JUG_T2       1.26    /* left -> right, the low return leg (head clearance floor) */
 #define JUG_CYCLE    (JUG_T1 + JUG_T2)
 #define JUG_SLOT     (JUG_CYCLE / 3.0)   /* one hand acts per slot */
 #define JUG_ARM_PER  JUG_SLOT
-#define JUG_APEX     3.30    /* rise of the high leg; gravity follows */
+#define JUG_APEX     3.10    /* rise of the high leg; gravity follows */
 #define JUG_G        (8.0 * JUG_APEX / (JUG_T1 * JUG_T1))
 #define JUG_SUBSTEPS 4       /* 240 Hz integration for a 60 Hz frame */
 #define JUG_DT       (1.0 / (60.0 * JUG_SUBSTEPS))
@@ -92,12 +92,12 @@ static double jug_t;
 
 static int jug_ready = 0;
 static int jug_stage = 1;
-static double jug_stage_alt = 8.0;      /* added to robot.dat's altitude, degrees */
-static double jug_stage_focal = 25.0;
+static double jug_stage_alt = 10.0;      /* added to robot.dat's altitude, degrees */
+static double jug_stage_focal = 23.0;
 static double jug_stage_z = -2.2;    /* camera height offset, scene units */
 static int    jug_orbit = 1;         /* slowly circle the juggler */
 static double jug_orbit_rate = 5.0;  /* degrees per second (~72 s per turn) */
-static double jug_orbit_radius = 10.8;
+static double jug_orbit_radius = 11.8;
 static int    jug_orbit_ready = 0;
 
 static void jug_sim_step(double dt);

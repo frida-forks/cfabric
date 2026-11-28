@@ -54,12 +54,13 @@ stub `setup()` and the HAM encoder) are exactly the parts reimplemented here.
    (semi-implicit Euler, 240 Hz) and the release velocity is solved so the ball
    meets the receiving hand at the scheduled arrival.
    The loop is **two distinct legs**, not one line traced both ways: the right
-   hand throws high over the head (1.55 s, apex 3.3 units above the hand) to the
-   left, and the left returns on a lower arc (1.32 s, apex 2.4). A ball's cycle
-   is 2.87 s and three balls staggered by a third of it keep the loop full, so a
-   hand acts every 0.96 s. Because the legs differ in height the two curves are
-   visibly separate, and the balls no longer meet at a single point: the closest
-   approach over 260 frames is 0.6 units and never under 0.3.
+   hand throws high over the head (1.55 s, apex 3.1 units above the hand) to the
+   left, and the left returns **lower** (1.26 s, apex 2.05). A ball's cycle is
+   2.81 s and three balls staggered by a third of it keep the loop full, so a
+   hand acts every 0.94 s. The low leg is as low as it can go: its apex must
+   clear the head at z = 6.6. Because the legs differ the two curves are visibly
+   separate and the balls never meet — the closest approach over 260 frames is
+   0.79 units.
    A carried ball is never parked: each hand traces a small ellipse (0.30 rad of
    lift, 0.12 rad of sweep, a quarter period apart), so the ball it holds keeps
    moving for its whole dwell. The figure bobs as well — torso, head and arms
