@@ -308,6 +308,17 @@ static void emit_verilog_core(const IPCore *core) {
                 v_printf(" + ("); emit_verilog_wire_ref(n->in1, b);
                 v_printf(" << %u);\n", (unsigned)n->aux);
                 break;
+            case OP_DSP_ADD_ASR:
+                v_printf("                w%u = ", i); emit_verilog_wire_ref(n->in0, b);
+                v_printf(" + ("); emit_verilog_wire_ref(n->in1, b);
+                v_printf(" >>> %u);\n", (unsigned)n->aux);
+                break;
+            case OP_MUX_TST1:
+                v_printf("                w%u = ((", i); emit_verilog_wire_ref(n->in2, b);
+                v_printf(" & 64'sd1) == 64'sd0) ? "); emit_verilog_wire_ref(n->in0, b);
+                v_printf(" : ("); emit_verilog_wire_ref(n->in1, b);
+                v_printf(" + 64'sd%u);\n", (unsigned)n->aux);
+                break;
             case OP_MUX:
                 v_printf("                w%u = (", i); emit_verilog_wire_ref(n->in2, b);
                 v_printf(" != 64'sd0) ? "); emit_verilog_wire_ref(n->in0, b);

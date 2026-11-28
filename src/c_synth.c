@@ -1588,8 +1588,17 @@ static bool expr_tokens_are_pure(uint32_t start, uint32_t end) {
         uint16_t k = g_cf.tokens[i].kind;
         if (k == TOK_INC || k == TOK_DEC || k == TOK_ASSIGN ||
             (k >= TOK_PLUSEQ && k <= TOK_RSHIFTEQ) ||
-            k == TOK_LAND || k == TOK_LOR || k == TOK_LBRACK || k == TOK_STAR || k == TOK_ARROW) {
+            k == TOK_LAND || k == TOK_LOR || k == TOK_LBRACK || k == TOK_ARROW) {
             return false;
+        }
+        if (k == TOK_STAR) {
+            /* Allow binary multiply (preceded by value), reject unary pointer dereference *p */
+            if (i == start) return false;
+            uint16_t prev = g_cf.tokens[i - 1].kind;
+            if (prev != TOK_IDENT && prev != TOK_INT && prev != TOK_FLOAT &&
+                prev != TOK_CHAR && prev != TOK_RPAREN) {
+                return false;
+            }
         }
         if (k == TOK_IDENT && i + 1 < end && g_cf.tokens[i + 1].kind == TOK_LPAREN) {
             return false; /* function call */
@@ -2113,15 +2122,16 @@ static void synth_stmt(void) {
         return;
     }
 
-    /* while (cond) body */
+    /* while (cond) body — loop-rotated (1 conditional branch per iteration!) */
     if (k == TOK_KW_WHILE) {
         s_pos++;
-        uint32_t lbl_top = alloc_label();
-        uint32_t lbl_end = alloc_label();
-        flush_and_invalidate_flops();
-        emit_label(lbl_top);
+        uint32_t lbl_top  = alloc_label();
+        uint32_t lbl_cont = alloc_label();
+        uint32_t lbl_end  = alloc_label();
 
         expect_tok(TOK_LPAREN, "'(' after while");
+        uint32_t cond_pos = s_pos;
+        /* Entry guard: skip loop completely if cond is initially false */
         ExprVal cond = synth_expr();
         expect_tok(TOK_RPAREN, "')'");
         uint16_t cw = to_bool_wire(cond);
@@ -2129,15 +2139,26 @@ static void synth_stmt(void) {
         emit_node(OP_BRZ, 0, 0, cw, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
         flush_and_invalidate_flops();
 
+        emit_label(lbl_top);
         s_break_lbl[s_loop_sp]      = lbl_end;
-        s_cont_lbl[s_loop_sp]       = lbl_top;
+        s_cont_lbl[s_loop_sp]       = lbl_cont;
         s_loop_is_switch[s_loop_sp] = 0;
         s_loop_sp++;
         synth_stmt();
         s_loop_sp--;
 
+        /* Bottom loop test: single conditional back-edge branch! */
+        flush_dirty_flops();
+        emit_label(lbl_cont);
         flush_and_invalidate_flops();
-        emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
+        uint32_t after_body = s_pos;
+        s_pos = cond_pos;
+        ExprVal cond2 = synth_expr();
+        s_pos = after_body;
+        uint16_t cw2 = to_bool_wire(cond2);
+        flush_dirty_flops();
+        emit_node(OP_BRNZ, 0, 0, cw2, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
+        flush_and_invalidate_flops();
         emit_label(lbl_end);
         return;
     }
@@ -2173,7 +2194,7 @@ static void synth_stmt(void) {
         return;
     }
 
-    /* for (init; cond; step) body */
+    /* for (init; cond; step) body — loop-rotated (1 conditional branch per iteration!) */
     if (k == TOK_KW_FOR) {
         s_pos++;
         uint32_t prev_locals = s_local_count;
@@ -2193,18 +2214,19 @@ static void synth_stmt(void) {
         uint32_t lbl_top  = alloc_label();
         uint32_t lbl_step = alloc_label();
         uint32_t lbl_end  = alloc_label();
-        flush_and_invalidate_flops();
-        emit_label(lbl_top);
 
-        /* Condition */
-        if (peek_kind() != TOK_SEMI) {
+        /* Entry guard */
+        uint32_t cond_pos = s_pos;
+        bool has_cond = (peek_kind() != TOK_SEMI);
+        if (has_cond) {
             ExprVal cond = synth_expr();
             uint16_t cw = to_bool_wire(cond);
             flush_dirty_flops();
             emit_node(OP_BRZ, 0, 0, cw, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
-            flush_and_invalidate_flops();
         }
         expect_tok(TOK_SEMI, "';' in for cond");
+        flush_and_invalidate_flops();
+        emit_label(lbl_top);
 
         /* Record step tokens, skip to ')' so body synthesizes before step */
         uint32_t step_pos = s_pos;
@@ -2229,16 +2251,26 @@ static void synth_stmt(void) {
         synth_stmt();
         s_loop_sp--;
 
-        flush_and_invalidate_flops();
+        flush_dirty_flops();
         emit_label(lbl_step);
+        flush_and_invalidate_flops();
+        uint32_t after_body = s_pos;
         if (has_step) {
-            uint32_t after_body = s_pos;
             s_pos = step_pos;
             synth_expr();
-            s_pos = after_body;
-            flush_and_invalidate_flops();
         }
-        emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
+        if (has_cond) {
+            s_pos = cond_pos;
+            ExprVal cond2 = synth_expr();
+            uint16_t cw2 = to_bool_wire(cond2);
+            flush_dirty_flops();
+            emit_node(OP_BRNZ, 0, 0, cw2, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
+            flush_and_invalidate_flops();
+        } else {
+            flush_and_invalidate_flops();
+            emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
+        }
+        s_pos = after_body;
         emit_label(lbl_end);
 
         s_scope_depth--;

@@ -290,6 +290,26 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
             }
             Node *cn = &g_cf.nodes[n->in2];
             if (cn->op == OP_CMP_IMM && !(n->flags & FLAG_FLOAT) && cn->imm >= 0 && cn->imm <= 4095) {
+                /* Special bit-0 test MUX fusion: ((x & 1) == 0) ? a : b  (or != 0) */
+                if (cn->imm == 0 && (cn->aux == CC_EQ || cn->aux == CC_NE) &&
+                    cn->in0 != WIRE_NONE && cn->in0 >= bb_start &&
+                    g_cf.nodes[cn->in0].op == OP_AND_IMM &&
+                    g_cf.consts[g_cf.nodes[cn->in0].imm] == 1) {
+                    uint16_t even_w = (cn->aux == CC_EQ) ? n->in0 : n->in1;
+                    uint16_t odd_w  = (cn->aux == CC_EQ) ? n->in1 : n->in0;
+                    uint8_t  inc    = 0;
+                    if (odd_w >= bb_start && g_cf.nodes[odd_w].op == OP_ADD_IMM &&
+                        g_cf.nodes[odd_w].imm == 1) {
+                        odd_w = g_cf.nodes[odd_w].in0;
+                        inc   = 1; /* ARM64 csinc rd, even_w, odd_w, eq! */
+                    }
+                    n->op  = OP_MUX_TST1;
+                    n->aux = inc;
+                    n->in0 = even_w;
+                    n->in1 = odd_w;
+                    n->in2 = g_cf.nodes[cn->in0].in0;
+                    continue;
+                }
                 n->op  = OP_MUX_CMP_IMM;
                 n->aux = cn->aux;
                 n->in2 = cn->in0;
@@ -355,6 +375,26 @@ static void pass_dsp_fusion(uint32_t start, uint32_t end) {
                 Node *s = &g_cf.nodes[n->in0];
                 if (s->aux >= 1 && s->aux <= 3) {
                     n->op  = OP_DSP_ADD_SHL;
+                    n->in0 = n->in1;
+                    n->in1 = s->in0;
+                    n->aux = s->aux;
+                    g_cf.stat_dsp_fusions++;
+                    continue;
+                }
+            }
+            /* Shifted-ADD with arithmetic right shift: a + (b >>s k) -> 1-insn ARM64 ADD ..., ASR #k! */
+            if (g_cf.target_arch == ARCH_ARM64) {
+                if (n->in1 >= bb_start && g_cf.nodes[n->in1].op == OP_ASR_IMM) {
+                    Node *s = &g_cf.nodes[n->in1];
+                    n->op  = OP_DSP_ADD_ASR;
+                    n->in1 = s->in0;
+                    n->aux = s->aux;
+                    g_cf.stat_dsp_fusions++;
+                    continue;
+                }
+                if (n->in0 >= bb_start && g_cf.nodes[n->in0].op == OP_ASR_IMM) {
+                    Node *s = &g_cf.nodes[n->in0];
+                    n->op  = OP_DSP_ADD_ASR;
                     n->in0 = n->in1;
                     n->in1 = s->in0;
                     n->aux = s->aux;
@@ -561,8 +601,14 @@ static bool inline_into_core(uint32_t caller_id) {
             bool has_ret = !(cal->ret_type.base == TY_VOID && cal->ret_type.ptr_depth == 0);
             uint32_t need_slots = (uint32_t)cal->num_locals + (has_ret ? 1u : 0u);
             uint32_t cal_span   = cal->end_node - cal->start_node;
+            /* On ARM64, don't inline large loop callees if combined Flip-Flops exceed x19..x28 */
+            bool reg_ok = true;
+            if (g_cf.target_arch == ARCH_ARM64 && cal_span > 25 &&
+                caller->num_int_flops + cal->num_int_flops > 10) {
+                reg_ok = false;
+            }
 
-            if (caller->num_locals + need_slots <= MAX_LOCALS &&
+            if (reg_ok && caller->num_locals + need_slots <= MAX_LOCALS &&
                 out_cnt + cal_span + 32 < INLINE_BUF_CAP &&
                 g_cf.node_count + out_cnt + cal_span + 64 < MAX_NODES) {
                 did_inline = true;

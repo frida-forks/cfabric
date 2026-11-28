@@ -258,9 +258,11 @@ enum NetOp {
     /* FPGA Branchless MUX, DSP Slices & Immediate Peepholes (pure) */
     OP_MUX,           /* in2 ? in0 : in1 (int, f32, or f64) */
     OP_MUX_CMP_IMM,   /* (in2 <aux:CC> imm) ? in0 : in1 */
+    OP_MUX_TST1,      /* (in2 & 1) == 0 ? in0 : (in1 + aux)  (aux=0: csel, aux=1: csinc!) */
     OP_DSP_MADD,      /* in0 * in1 + in2 */
     OP_DSP_MSUB,      /* in2 - in0 * in1 */
     OP_DSP_ADD_SHL,   /* in0 + (in1 << aux) */
+    OP_DSP_ADD_ASR,   /* in0 + (in1 >>s aux) */
     OP_SHL_IMM,       /* in0 << aux */
     OP_ASR_IMM,       /* in0 >>s aux */
     OP_LSR_IMM,       /* in0 >>u aux */

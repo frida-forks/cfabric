@@ -595,6 +595,15 @@ static void emit_one_core_arm64(IPCore *core) {
             store_int_dst(n, rd);
             break;
         }
+        case OP_DSP_ADD_ASR: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            uint32_t rm = load_int_op(n->in1, 16);
+            uint32_t rd = dst_int_reg(n, 8);
+            /* ADD Xd, Xn, Xm, ASR #k  (shift = 0b10 << 22 = 0x00800000) */
+            emit32(0x8B800000u | (rm << 16) | (((uint32_t)n->aux & 63u) << 10) | (rn << 5) | rd);
+            store_int_dst(n, rd);
+            break;
+        }
 
         /* --- Branchless 2:1 FPGA MUX --- */
         case OP_MUX: {
@@ -624,6 +633,23 @@ static void emit_one_core_arm64(IPCore *core) {
             uint32_t cc = arm64_int_cc(n->aux);
             emit32(0xF100001Fu | (((uint32_t)n->imm & 0xFFFu) << 10) | (rc << 5));
             emit32(0x9A800000u | (rf << 16) | (cc << 12) | (rt << 5) | rd);
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_MUX_TST1: {
+            uint32_t rt = load_int_op(n->in0, 8);
+            uint32_t rf = load_int_op(n->in1, 16);
+            uint32_t rc = load_int_op(n->in2, 17);
+            uint32_t rd = dst_int_reg(n, 8);
+            /* TST Xc, #1  (ANDS XZR, Xc, #1: sf=1, opc=11, 100100, N=1, immr=0, imms=0 -> 0xF240001F) */
+            emit32(0xF240001Fu | (rc << 5));
+            if (n->aux == 1) {
+                /* CSINC Xd, Xt, Xf, EQ  (0x9A800400 | rf<<16 | 0<<12 | rt<<5 | rd) */
+                emit32(0x9A800400u | (rf << 16) | (rt << 5) | rd);
+            } else {
+                /* CSEL Xd, Xt, Xf, EQ */
+                emit32(0x9A800000u | (rf << 16) | (rt << 5) | rd);
+            }
             store_int_dst(n, rd);
             break;
         }

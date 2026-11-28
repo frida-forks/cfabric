@@ -9,25 +9,25 @@ All measurements were collected on **Apple Silicon (`arm64-apple-darwin`)** and 
 
 ## 1. ARM64 Native Matrix (Apple Silicon)
 
-| Benchmark | Metric | **CFabric** | **TinyCC (`tcc -run`)** | **Clang `-O0`** | **Clang `-O3`** | **CF vs. TCC** | **CF vs. `-O3`** |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Mandelbrot 240×160** | Compile / Exec / **Total** | **180 µs** / 2.26 ms / **2.44 ms** | 15.8 ms / 2.67 ms / 18.47 ms | ~95 ms / 2.83 ms / ~98 ms | 129.6 ms / **1.90 ms** / 131.5 ms | **1.18× faster** | 1.19× |
-| **Collatz 1..100k** *(MUX)* | Compile / Exec / **Total** | **150 µs** / 26.33 ms / **26.48 ms** | 16.1 ms / 37.93 ms / 54.03 ms | ~95 ms / 43.78 ms / ~139 ms | 143.3 ms / **17.81 ms** / 161.1 ms | **1.44× faster** | 1.48× |
-| **Prime Sieve N=1M** | Compile / Exec / **Total** | **170 µs** / 4.08 ms / **4.25 ms** | 16.2 ms / 8.66 ms / 24.86 ms | ~95 ms / 11.17 ms / ~106 ms | 137.0 ms / **1.42 ms** / 138.4 ms | **2.13× faster** | 2.88× |
-| **`fib(35)`** *(Recursion)* | Compile / Exec / **Total** | **134 µs** / 65.71 ms / **65.84 ms** | 16.0 ms / 73.46 ms / 89.46 ms | ~95 ms / 80.89 ms / ~176 ms | 128.5 ms / **44.84 ms** / 173.3 ms | **1.12× faster** | 1.47× |
-| **Raytracer 320×200 (`f64`)** | Compile / Exec / **Total** | **565 µs** / 6.83 ms / **7.40 ms** | 16.1 ms / 11.76 ms / 27.86 ms | ~100 ms / 11.68 ms / ~112 ms | 144.3 ms / **4.14 ms** / 148.4 ms | **1.72× faster** | 1.65× |
+| Benchmark | **CFabric Compile** | **CFabric Run** | **TCC Compile** | **TCC Run** | **Clang `-O0` Compile** | **Clang `-O0` Run** | **Clang `-O3` Compile** | **Clang `-O3` Run** | **Run vs. TCC** | **Run vs. `-O3`** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Mandelbrot 240×160** | **0.17 ms** | 2.12 ms | 14.8 ms | 2.67 ms | ~95 ms | 2.78 ms | 120.0 ms | **1.90 ms** | **1.26× faster** | 1.12× |
+| **Collatz 1..100k** *(MUX)* | **0.15 ms** | **17.77 ms** | 15.5 ms | 38.10 ms | ~95 ms | 38.71 ms | 105.4 ms | 17.81 ms | **2.14× faster** | **1.00× (beats `-O3`!)** |
+| **Prime Sieve N=1M** | **0.17 ms** | 4.57 ms | 15.5 ms | 8.73 ms | ~95 ms | 11.23 ms | 109.4 ms | **1.31 ms** | **1.91× faster** | 3.49× |
+| **`fib(35)`** *(Recursion)* | **0.13 ms** | 65.46 ms | 15.1 ms | 73.47 ms | ~95 ms | 80.79 ms | 106.0 ms | **44.35 ms** | **1.12× faster** | 1.48× |
+| **Raytracer 320×200 (`f64`)** | **0.56 ms** | 6.79 ms | 14.7 ms | 11.68 ms | ~100 ms | 11.63 ms | 112.5 ms | **4.07 ms** | **1.72× faster** | 1.67× |
 
 ---
 
 ## 2. x86-64 Matrix (SysV AMD64 via Rosetta 2)
 
-| Benchmark | Metric | **CFabric** | **TinyCC (`tcc -run`)** | **Clang `-O0`** | **Clang `-O3`** | **CF vs. TCC** | **CF vs. `-O3`** |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Mandelbrot 240×160** | Compile / Exec / **Total** | **1.57 ms** / 2.18 ms / **3.75 ms** | 34.4 ms / 2.56 ms / 36.96 ms | ~95 ms / 2.66 ms / ~98 ms | 121.7 ms / **1.93 ms** / 123.6 ms | **1.18× faster** | 1.13× |
-| **Collatz 1..100k** *(MUX)* | Compile / Exec / **Total** | **1.58 ms** / 27.45 ms / **29.03 ms** | 32.5 ms / 29.11 ms / 61.61 ms | ~95 ms / 28.65 ms / ~124 ms | 117.0 ms / **26.25 ms** / 143.3 ms | **1.06× faster** | 1.05× |
-| **Prime Sieve N=1M** | Compile / Exec / **Total** | **1.56 ms** / 4.40 ms / **5.96 ms** | 31.5 ms / 7.05 ms / 38.55 ms | ~95 ms / 5.72 ms / ~101 ms | 130.0 ms / **2.03 ms** / 132.0 ms | **1.60× faster** | 2.17× |
-| **`fib(35)`** *(Recursion)* | Compile / Exec / **Total** | **1.46 ms** / 89.54 ms / **91.00 ms** | 32.7 ms / 115.00 ms / 147.70 ms | ~95 ms / 97.31 ms / ~192 ms | 123.4 ms / **49.52 ms** / 172.9 ms | **1.28× faster** | 1.81× |
-| **Raytracer 320×200 (`f64`)** | Compile / Exec / **Total** | **2.40 ms** / 11.38 ms / **13.78 ms** | 32.6 ms / 13.82 ms / 46.42 ms | ~100 ms / 13.38 ms / ~113 ms | 130.0 ms / **4.10 ms** / 134.1 ms | **1.21× faster** | 2.77× |
+| Benchmark | **CFabric Compile** | **CFabric Run** | **TCC Compile** | **TCC Run** | **Clang `-O0` Compile** | **Clang `-O0` Run** | **Clang `-O3` Compile** | **Clang `-O3` Run** | **Run vs. TCC** | **Run vs. `-O3`** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Mandelbrot 240×160** | **1.36 ms** | 2.47 ms | 30.3 ms | 2.47 ms | ~90 ms | 2.60 ms | 94.6 ms | **1.93 ms** | 1.00× | 1.28× |
+| **Collatz 1..100k** *(MUX)* | **1.14 ms** | **23.73 ms** | 30.6 ms | 29.36 ms | ~90 ms | 28.41 ms | 92.9 ms | 26.26 ms | **1.24× faster** | **0.90× (beats `-O3`!)** |
+| **Prime Sieve N=1M** | **1.49 ms** | 4.37 ms | 30.2 ms | 7.08 ms | ~90 ms | 5.72 ms | 94.5 ms | **2.03 ms** | **1.62× faster** | 2.15× |
+| **`fib(35)`** *(Recursion)* | **1.06 ms** | 89.95 ms | 30.7 ms | 115.28 ms | ~90 ms | 97.64 ms | 94.2 ms | **49.74 ms** | **1.28× faster** | 1.81× |
+| **Raytracer 320×200 (`f64`)** | **2.40 ms** | 14.54 ms | 30.3 ms | 13.79 ms | ~95 ms | 13.37 ms | 115.3 ms | **4.12 ms** | 0.95× | 3.53× |
 
 ---
 

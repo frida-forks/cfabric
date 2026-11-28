@@ -820,11 +820,30 @@ static void emit_one_core_x64(IPCore *core) {
             int rf = load_xint(n->in1, X_RDX);
             int rc = load_xint(n->in2, X_RCX);
             int rd = dst_xint(n, X_RAX);
-            if (rd == rf && rd != rt) { x_mov_rr(X_RDX, rf); rf = X_RDX; }
+            if (rd == rt && rd != rf) { x_mov_rr(X_RAX, rt); rt = X_RAX; }
             if (rd == rc) { x_mov_rr(X_RCX, rc); rc = X_RCX; }
             x_mov_rr(rd, rf);
             rex(true, 0, 0, rc); eb(0x81); modrm_rr(7, rc); e32((uint32_t)n->imm);
             rex(true, rd, 0, rt); eb(0x0F); eb((uint8_t)(0x40 + x64_int_cc(n->aux))); modrm_rr(rd, rt);
+            store_xint(n, rd);
+            break;
+        }
+        case OP_MUX_TST1: {
+            int rt = load_xint(n->in0, X_RAX);
+            int rf = load_xint(n->in1, X_RDX);
+            int rc = load_xint(n->in2, X_RCX);
+            int rd = dst_xint(n, X_RAX);
+            if (n->aux == 1) {
+                /* Compute rf + 1 into X_RDX via 1-insn lea rdx, [rf + 1] */
+                rex(true, X_RDX, 0, rf); eb(0x8D); modrm_mem(X_RDX, rf, -1, 0, 1);
+                rf = X_RDX;
+            }
+            if (rd == rf && rd != rt) { x_mov_rr(X_RDX, rf); rf = X_RDX; }
+            if (rd == rc) { x_mov_rr(X_RCX, rc); rc = X_RCX; }
+            x_mov_rr(rd, rt);
+            /* test rc, 1  (REX.W F7 /0 imm32, or test r8b, 1 -> rex F6 /0 imm8) */
+            rex_force(false, 0, 0, rc); eb(0xF6); modrm_rr(0, rc); eb(0x01);
+            rex(true, rd, 0, rf); eb(0x0F); eb(0x45); modrm_rr(rd, rf); /* cmovne rd, rf */
             store_xint(n, rd);
             break;
         }
