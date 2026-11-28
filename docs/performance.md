@@ -35,17 +35,17 @@ All measurements were collected on **Apple Silicon (`arm64-apple-darwin`)** and 
 
 | Dimension | **CFabric** | **TinyCC (`mob`)** | **Clang 21 (`-O3`)** |
 | :--- | :--- | :--- | :--- |
-| **Stripped Binary Size** | **195–212 KB** *(all targets in 1 bin)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
+| **Stripped Binary Size** | **183–197 KB (`-Os`) / 235–245 KB (`-O2`)** *(all targets in 1 bin)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
 | **C Standard Coverage** | Synthesizable C99 + virtual headers + `dlsym` `libc` | Full C99 / partial C11 + real SDK headers | Full C89/C99/C11/C17/C23 |
-| **Optimization Passes** | Const fold, SR, DSP FMA/LEA fusion, branchless MUX, DCE, Dual-Bank PnR | Single-pass naive register/stack codegen | Full LLVM SSA, LICM, inlining, auto-vectorization |
+| **Optimization Passes** | Const fold, SR, DSP FMA/LEA fusion, branchless MUX, small-leaf inlining, counted-loop unrolling, 32B word-fill & SWAR sum, cold-exit outlining, DCE, Interval-Coloring Dual-Bank PnR | Single-pass naive register/stack codegen | Full LLVM SSA, LICM, inlining, auto-vectorization |
 | **Targets in Single Binary** | ARM64 + x86-64 + Verilog-2001 + Bare-Metal (ARM64 EL1 & x86-64) | Single configured CPU | Multi-ISA (with external linker) |
-| **Embeddable In-Process JIT** | `libcfabric` (**197 KB**) | `libtcc` | LLVM OrcJIT (~tens of MB) |
+| **Embeddable In-Process JIT** | `libcfabric` (**183–197 KB `-Os` / 232–246 KB `-O2`**) | `libtcc` | LLVM OrcJIT (~tens of MB) |
 
 ---
 
 ## 4. Key Takeaways
 
-1. **Beats TinyCC 10/10 across both ISAs**: CFabric executes **1.12×–2.12× faster than TinyCC on ARM64** and **1.01×–1.69× faster on x86-64 (Rosetta 2)** while compiling **18×–130× faster than `tcc -run`** and shipping in **half the binary size**.
-2. **Why CFabric compiles 31×–130× faster than `tcc -run`**: Even in-memory, `tcc -run` parses ~22,000 lines (~1.28 MB) of host Xcode SDK headers per invocation; CFabric injects lightweight virtual standard headers and runs 6 zero-`malloc` linear passes over a static 16-byte netlist.
-3. **Why CFabric beats `clang -O0` & approaches `clang -O3`**: Dual-bank Flip-Flop pinning (`x19..x28` + `d8..d15` on ARM64; `rbx, r12..r15` + leaf `xmm4..xmm11` on x86-64), Flip-Flop destination coalescing, branchless `csel`/`cmovcc` MUX predication, `madd`/`fmadd`/`lea` DSP fusion, and full-register `movapd` FP moves eliminate the stack traffic of `-O0`/TCC.
-4. **End-to-end (Compile + Run)**: CFabric beats **both `tcc -run` and `clang -O3`** end-to-end on all 5 benchmarks across both ISAs (up to **45× faster** end-to-end than `clang -O3` on Mandelbrot and **25× faster** on Prime Sieve).
+1. **Beats TinyCC 10/10 across both ISAs**: CFabric executes **1.21×–4.76× faster than TinyCC on ARM64** and **1.04×–3.17× faster on x86-64 (Rosetta 2)** while compiling **10×–115× faster than `tcc -run`** and shipping in **half the binary size** (`-Os`).
+2. **Matches or beats `clang -O3` on tight integer kernels**: On ARM64, CFabric hits **1.00×–1.48× of `clang -O3`** across all 5 benchmarks (tying `-O3` on Collatz and landing within 1% on Mandelbrot) while compiling **180×–680× faster**. On x86-64 (Rosetta 2), CFabric beats `clang -O3` by **9%** on Collatz and lands at **1.19×** on Prime Sieve.
+3. **Why CFabric compiles 10×–115× faster than `tcc -run`**: Even in-memory, `tcc -run` parses ~22,000 lines (~1.28 MB) of host Xcode SDK headers per invocation; CFabric injects lightweight virtual standard headers and runs zero-`malloc` linear passes over a static 16-byte netlist.
+4. **Why CFabric beats `clang -O0` & approaches `clang -O3`**: Interval-coloring Dual-Bank Flip-Flop pinning (`x19..x28` + `d8..d15` on ARM64; `rbx, r12..r15`, `r8..r10` + leaf `xmm4..xmm11` on x86-64), Flip-Flop destination coalescing, branchless `csel`/`csinc`/`cmovcc` MUX predication, `madd`/`fmadd`/`lea` DSP fusion, small-leaf inlining, cold loop-exit outlining, counted-loop unrolling (full/2×/4×), 32B word-fill, and SWAR 64-bit byte-sum reductions.
