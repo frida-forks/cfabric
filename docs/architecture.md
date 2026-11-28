@@ -69,3 +69,63 @@ All RV64 Flip-Flops are callee-saved, so single-use destinations may be coalesce
 | Bare-metal memory map | `0x80000000` 128-byte M-mode stub, `0x80000080` code + pool, `0x80180000` string pool, `0x80200000` zero-initialized data arena, `sp = 0x81000000`. SiFive Test Finisher at `0x100000`, NS16550A UART at `0x10000000`. Region overruns abort at link time. |
 
 Backend status, verification coverage and known deviations per ISA are tracked in [`riscv64-plan.md`](riscv64-plan.md).
+
+---
+
+## 5. Execution Model: Why There Is No Tiering
+
+CFabric is a JIT by delivery mechanism, not by policy. `cf_compile_pipeline()`
+(`src/runtime.c`) runs the entire translation unit through
+lex → synth → opt → PnR → emit, `mprotect`s the slab `PROT_EXEC`, flushes the
+icache and jumps straight into `main`. There is no interpreter, no bytecode, no
+profiler and no second compilation: `src/` contains no evaluator and no
+`deopt`/`OSR`/profiling path, and no call site carries a counter (the only two
+occurrences of the word *baseline* in the tree mean the RV64IMAFD **ISA**
+baseline, not a JIT tier).
+
+That places it outside the textbook tiered-JIT model, which assumes compilation
+is expensive and therefore worth spending only where profiling says it pays. The
+argument for tiering is amortisation: interpret (or baseline-compile) until a hot
+loop has run often enough to repay an expensive optimising compilation, and never
+compile code that is dead.
+
+CFabric removes the premise instead of solving the problem. Compiling the same 20
+sources costs **0.288 ms** pipelined and **3.55 ms** wall (`make bench-compile`;
+see §6 of [`performance.md`](performance.md#6-compile-time--code-size-cfabric-vs-tinycc-vs-clang)),
+against 28.3 ms for TinyCC and 70.4 ms for Clang. At that price the bookkeeping
+needed to *discover* that a function is never called costs more than compiling
+it: CFabric compiles uncalled functions too — an unused `dead()` grows the image
+from 9 B to 89 B on the x86-64 cross target — and the waste is under a
+millisecond. Tiering exists to amortise an expensive compile; with nothing to
+amortise, there is nothing to tier.
+
+| Textbook concept | CFabric |
+| :--- | :--- |
+| Interpret, then tier up | One pass, one codegen quality, executed immediately |
+| Profile code heat | No counters, no call counting, no deopt points |
+| Skip dead code | Compiles it; the cost is negligible |
+| Warm → baseline tier | Absent; the only quality is the optimising one |
+| Hot → opt-compile | LICM, LVN/CSE, unrolling, inlining, if-conversion, SIMD — all decided statically, sound for every input |
+| Retain source context | Yes: `--netlist` and `--disasm` map emitted frames back to the netlist and source |
+
+The tradeoff is explicit: because every optimisation must be valid for all
+inputs, CFabric cannot speculate. There is no devirtualisation, no
+profile-driven hot/cold splitting and no guarded specialisation — which is why it
+lands at 95.0% of Clang `-O3` on ARM64 and within 1.18× of Clang `-O2` on RV64
+rather than ahead of them. It also has a far smaller dynamic surface than a
+managed JIT: the only runtime symbol resolution is `dlsym(RTLD_DEFAULT, …)` for
+libc FFI (`src/runtime.c`), so there is no inline-cache invalidation and no class
+hierarchy to track.
+
+In short: **JIT-delivered AOT.** The runtime jump-into-fresh-code mechanics of a
+JIT, with the profiling policy of an ahead-of-time compiler.
+
+## 6. References
+
+- Vaidehi Joshi, *"A Most Perfect Union: Just-In-Time Compilers"*, basecs
+  (Medium), 30 Dec 2017.
+  <https://medium.com/basecs/a-most-perfect-union-just-in-time-compilers-2938712a9f6a>
+  — the interpreter + profiling + baseline/opt-compile tiering model that §5
+  positions CFabric against. Note that the article's O(n)-vs-O(1) framing is
+  pedagogical: baseline and opt-compiled code are both constant-time per call,
+  and differ only in that constant.

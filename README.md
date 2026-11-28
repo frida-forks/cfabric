@@ -79,6 +79,7 @@ All five also produce byte-identical output when compiled for RV64 and booted un
 | :--- | :--- | :--- | :--- |
 | **Stripped Binary Size** | **293 KB (`-Os`) / 374 KB (`-O2`)** *(all 6 targets in 1 bin)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
 | **Compile Latency (20 programs)** | **0.29 ms pipeline / 3.6 ms wall** | 28.3 ms | 70.4 ms |
+| **Execution Model** | One-shot whole-program JIT into a W^X slab — no interpreter, no tiers | Compile-and-go to a file | AOT, static binary |
 | **Generated Code (`__text`) vs Clang** | 1,176 B (2.8×) | 1,284 B (3.1×) | **418 B** |
 | **C Standard Coverage** | Synthesizable C99 + virtual headers + `dlsym` `libc` | Full C99 / partial C11 + real SDK headers | Full C89/C99/C11/C17/C23 |
 | **Optimization Passes** | Const fold, magic-div `SMULH` SR, LVN & dominating Load-CSE + Store-to-Load Forwarding, LICM, DSP FMA/LEA fusion, hardware `fmin`/`fmax`/`popcnt`/`ctz` & FP literal pools, branchless MUX & netlist if-conversion, direct `&&`/`\|\|` short-circuit, selective loop-aware inlining, associative TRE accumulator loopify, counted-loop unrolling, 128-bit NEON/SSE SIMD auto-vectorizer, global-addr hoisting, cold-exit outlining, DCE, Exact-CFG Interval-Coloring PnR | Single-pass naive register/stack codegen | Full LLVM SSA, LICM, inlining, auto-vectorization |

@@ -251,9 +251,19 @@ other within ~4% even when the generated code differs by 2–3×. CFabric has no
 counterpart here: its output is a JIT'd code buffer, and the only image it writes
 is the bare-metal kernel (4–17 KB ELF depending on the program).
 
+### 6.4 Why there is no tiering
+
+These compile times are the design argument. A tiered JIT — interpret until hot,
+then baseline-compile, then opt-compile, with deopt points — exists to amortise an
+expensive compilation. At 0.288 ms for the whole pipeline, amortising it is
+unnecessary, so CFabric has no interpreter, no profiler and no tiers: it compiles
+everything once and jumps in. The taxonomy this sits in, and the cost it buys (no
+speculation, so 95% of `-O3` rather than above it), is in
+[`architecture.md` §5](architecture.md#5-execution-model-why-there-is-no-tiering).
+
 ---
 
-## 7. Key Takeaways
+## 8. Key Takeaways
 
 1. **95.0% of Clang `-O3` speed on ARM64 (91.7% on x86-64) at 145×–465× faster compile time**: Under hot-P-core batched benchmarking with identical C99 source and identical `CLOCK_MONOTONIC` timing, CFabric achieves a **1.052× geometric mean vs. Clang `-O3` on ARM64** (beating `-O3` on **Sudoku MRV `0.83×`**, **Raytracer `0.88×`**, **Quick Sort `0.98×`**, and **Mandelbrot `0.99×`**, and tying **Collatz `1.00×`**) and **1.090× vs. Clang `-O3` on x86-64** (beating `-O3` on **Sudoku MRV `0.89×`**, **Merge Sort `0.90×`**, **Prime Sieve `0.94×`**, and **Quick Sort `0.96×`**).
 2. **Beats TinyCC 18/18 across both ISAs**: CFabric executes **1.37×–5.01× faster than TinyCC on ARM64** (**2.40× geomean**) and **1.24×–3.95× faster on x86-64** (**1.94× geomean**), while compiling **6×–48× faster than `tcc -run`** and shipping in a smaller single multi-target binary (`293 KB` `-Os` vs. `~400 KB` single-arch `tcc`).
