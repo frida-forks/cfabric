@@ -9,6 +9,7 @@
  *
  * Options: --frames N  --static  --ham  --brute  --ppm PATH  --dat PATH
  *          --dat-camera   (robot.dat's exact -10 degree still framing)
+ *          --cam-alt X  --cam-focal Y   (stage camera override, degrees / focal)
  * ========================================================================== */
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +45,9 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--ham") == 0) ham = 1;
         else if (strcmp(argv[i], "--brute") == 0) rt_bvh_enabled = 0;
         else if (strcmp(argv[i], "--dat-camera") == 0) jug_stage = 0;
+        else if (strcmp(argv[i], "--cam-alt") == 0 && i + 1 < argc) jug_stage_alt = atof(argv[++i]);
+        else if (strcmp(argv[i], "--cam-focal") == 0 && i + 1 < argc) jug_stage_focal = atof(argv[++i]);
+        else if (strcmp(argv[i], "--cam-z") == 0 && i + 1 < argc) jug_stage_z = atof(argv[++i]);
         else if (strcmp(argv[i], "--trace") == 0) trace = 1;
         else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) ppm = argv[++i];
         else if (strcmp(argv[i], "--dat") == 0 && i + 1 < argc) dat = argv[++i];

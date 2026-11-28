@@ -38,26 +38,24 @@ stub `setup()` and the HAM encoder) are exactly the parts reimplemented here.
    The deepest bounce observed on the shipped scene is 6.
 3. **The animation camera is staged.** `robot.dat`'s `-10°` is a still-life
    framing: a ball thrown above the head leaves the frame. The animated demo
-   lifts the horizon to `-5°` and uses focal 30 so the whole arc and the feet
-   fit. Observer position, azimuth, scene and renderer are untouched;
-   `juggler_cli --dat-camera` renders Graham's exact view.
+   drops the camera to waist height (`z 3.3`), levels it to `-2°` and uses focal
+   25, which puts the horizon near the middle of the frame and leaves room for
+   the arc — the framing the 1987 animation actually used. Position offset,
+   altitude and focal are the only changes; azimuth, scene and renderer are
+   untouched, and `juggler_cli --dat-camera` renders Graham's exact still view.
 4. **The animation is ours, and it is simulated.** The 24 per-frame scene files
    of the original were never published — only the static `robot.dat` pose.
-   Nothing is keyframed and nothing is ever parked: **every contact is a
-   catch-and-throw**. The right hand throws a flat pass to the left (0.75 s,
-   0.75 units of rise, under the head); the left throws high back over the head
-   (1.5 s, 3 units). Three balls staggered by 0.75 s means one hand acts every
-   0.75 s and all three balls are airborne at all times. Flight is integrated
-   under gravity (semi-implicit Euler, 240 Hz) and the release velocity is
-   solved so the ball meets the receiving hand at the scheduled time, so the
-   arms decide the rhythm and physics does the rest. The differing arc heights
-   are also what stop the balls colliding: their minimum separation over 300
-   frames is 1.36 units against a 1.2-unit touching distance.
-   The figure itself bobs: the torso, head and arms ride 0.18 units up on every
-   second beat while the legs stay planted (the torso's bottom sphere still
-   overlaps the leg tops, so the waist never opens), and the arms swing about
-   their shoulders by 0.22 rad on every beat. The hands therefore move both with
-   the body and with their own swing, which is what the throws are aimed from.
+   The pattern is a three-ball **cascade**: a throw every 0.5 s alternating
+   hands, each ball in the air for 1.0 s and then carried for 0.5 s. At a throw
+   that puts one ball in each hand and the third at the top of its arc — the
+   arrangement the original shows. Flight is integrated under gravity
+   (semi-implicit Euler, 240 Hz) and the release velocity is solved so the ball
+   meets the receiving hand at the scheduled arrival.
+   A carried ball is never parked: each hand traces a small ellipse (0.30 rad of
+   lift, 0.12 rad of sweep, a quarter period apart), so the ball it holds keeps
+   moving for its whole dwell. The figure bobs as well — torso, head and arms
+   ride 0.18 units up on every beat while the legs stay planted — and the hands
+   aim the throws from wherever that puts them.
 5. **HAM is approximated.** `--ham` quantises each channel to the 15 levels of a
    4-bit DAC with a 2×2 ordered dither. The real HAM-6 mode encoded
    "modify one channel of the previous pixel" in the Denise chip, not in this
@@ -67,9 +65,9 @@ stub `setup()` and the HAM encoder) are exactly the parts reimplemented here.
 
 | Engine | 24 frames | ms/frame | ≥ fps |
 | :--- | ---: | ---: | ---: |
-| **CFabric, BVH** | 196 ms | **8.2** | 122 |
-| CFabric, brute force (79 spheres) | 583 ms | 24.3 | 41 |
-| clang `-O2`, BVH | 170 ms | 7.1 | 141 |
+| **CFabric, BVH** | 149 ms | **6.2** | 161 |
+| CFabric, brute force (79 spheres) | 574 ms | 23.9 | 42 |
+| clang `-O2`, BVH | 121 ms | 5.1 | 198 |
 
 CFabric is within **1.26×** of clang on this workload and the BVH is a **3.2×**
 win over testing every sphere every ray. The window is capped at 60 fps by the

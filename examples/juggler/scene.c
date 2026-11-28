@@ -199,9 +199,11 @@ static void rt_camera_basis(struct rt_observer *o, int nx, int ny) {
  * clips anything thrown above the head. The animated demo needs headroom for the
  * balls, so it lifts the horizon and pulls in slightly. Purely a camera change:
  * position, azimuth and every object stay exactly as Graham defined them. */
-static void rt_camera_stage(struct rt_observer *o, double alt_delta, double focal) {
+static void rt_camera_stage(struct rt_observer *o, double alt_delta, double focal,
+                            double z_delta) {
     rt_camera_alt_deg += alt_delta;
     rt_camera_focal = focal;
+    o->obspos[2] += z_delta;
     rt_camera_basis(o, o->nx, o->ny);
 }
 

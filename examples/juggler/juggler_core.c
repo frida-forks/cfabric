@@ -5,14 +5,15 @@
  * and the tigr cart (juggler_cart.c, used by the Cocoa/SDL window). Keeping the
  * render loop in one place is what makes the two agree bit for bit.
  *
- * The motion is simulated, not keyframed. Every contact is a catch-and-throw:
- * the ball arrives at a hand, the hand is at the top of its swing, and it leaves
- * again immediately. So all three balls are airborne at all times, staggered by
- * half a second, and a single ball's cycle repeats exactly every 1.5 s.
+ * The pattern is a three-ball cascade. A throw happens every 0.5 s, alternating
+ * hands; each ball flies for 1.0 s and is then carried for 0.5 s until its next
+ * throw. At the instant of a throw that puts one ball at each hand and the third
+ * at the top of its arc, which is the shape the original shows.
  *
- * Gravity is integrated with semi-implicit Euler at 240 Hz; the throw velocity
- * is solved so the ball meets the receiving hand at the scheduled time. Nothing
- * about the arc is chosen by hand: with T and g fixed, the apex follows.
+ * A ball in a hand is not parked: the hand traces a small ellipse (lift + sweep)
+ * on every beat and the ball follows it. Flight is integrated under gravity at
+ * 240 Hz, and the release velocity is solved so the ball meets the receiving
+ * hand at the scheduled arrival.
  *
  * Layout notes: CFabric does not support `m[i][j]` yet, so every 2-D table here
  * is flattened by hand.
@@ -27,110 +28,113 @@
 #define JUG_PI          3.14159265358979323846
 
 /* ---- simulation constants (scene units, seconds) ---- */
-/* A shower, which is the path the original shows: the right hand throws a fast
- * flat pass to the left (under the head), the left throws a high ball back over
- * the head. Every contact is a catch-and-throw, so no ball ever parks.
- *
- * One ball's cycle is TLOW + THIGH = 2.25 s; three balls staggered by TLOW cover
- * it, so a hand acts every 0.75 s and exactly three balls are airborne at all
- * times. The two arc heights are what keep the balls from crossing at the same
- * point: at mid-flight the low ball is 2.25 units below the high one. */
-#define JUG_TLOW     0.52
-#define JUG_THIGH    1.50
-#define JUG_APEX     3.00    /* the high throw's rise; gravity follows from it */
-#define JUG_G        (8.0 * JUG_APEX / (JUG_THIGH * JUG_THIGH))
+#define JUG_SLOT     0.50    /* a throw every half second, alternating hands */
+#define JUG_FLIGHT   1.00    /* how long a ball is in the air */
+#define JUG_CYCLE    (3.0 * JUG_SLOT)   /* each ball is thrown every 1.5 s */
+#define JUG_ARM_PER  1.00    /* a hand throws, and scoops, once a second */
+#define JUG_APEX     2.40    /* rise of a 1.0 s throw; gravity follows */
+#define JUG_G        (8.0 * JUG_APEX / (JUG_FLIGHT * JUG_FLIGHT))
 #define JUG_SUBSTEPS 4       /* 240 Hz integration for a 60 Hz frame */
 #define JUG_DT       (1.0 / (60.0 * JUG_SUBSTEPS))
-#define JUG_ARM_PER  JUG_TLOW
 
-#define JUG_ARM_MAX   64
-#define JUG_ARM_ANGLE 0.22      /* radians: "a bit", not a windmill */
-#define JUG_BODY_AMP  0.18      /* how far the body rises on each beat */
+#define JUG_ARM_MAX    64
+#define JUG_ARM_LIFT   0.30   /* radians of swing about x: up/down */
+#define JUG_ARM_SWEEP  0.12   /* radians about z: forward/back, 90 deg out of phase */
+#define JUG_BODY_AMP   0.18   /* how far the body rises */
+#define JUG_BODY_PER   1.00
+#define JUG_BALL_LIFT  0.18   /* ball height above the hand centre */
 
 static struct rt_sphere   jug_spheres[JUG_MAX_SPHERES];
 static struct rt_lamp     jug_lamps[JUG_MAX_LAMPS];
 static struct rt_world    jug_world;
 static struct rt_observer jug_obs;
 
-/* The chrome balls are the MIRROR spheres; remember where Graham put them. */
 static int    jug_balls;
 static int    jug_ball_index[4];
-static double jug_ball_home[12];        /* flattened [b*3 + k] */
+static double jug_ball_home[12];
 
-/* Full rest pose of every sphere, so the body bob and the leg compression can be
- * re-applied from scratch each frame instead of accumulating. */
+/* Rest pose of every sphere, so the bob and the arm swing are recomputed from
+ * scratch each frame instead of accumulating. */
 static double jug_rest[JUG_MAX_SPHERES * 3];
 static int    jug_leg_first[4];
 static int    jug_leg_count[4];
 static int    jug_leg_n;
-static double jug_leg_hip;              /* z of the top leg sphere (~2.9) */
 
 static int    jug_arm_n;
 static int    jug_arm_first[2];
 static int    jug_arm_count[2];
-static int    jug_arm_hand[2];          /* hand (0 = right/A, 1 = left/B) of each arm */
-static int    jug_hand_arm[2];          /* arm of each hand */
-static double jug_arm_shoulder[6];      /* [a*3 + k] */
+static int    jug_arm_hand[2];          /* hand (0 = right, 1 = left) of each arm */
+static int    jug_hand_arm[2];
+static double jug_arm_shoulder[6];
 static double jug_arm_rest[2 * JUG_ARM_MAX * 3];
 static double jug_arm_sign[2];
 static double jug_hand_rest[6];
 
 /* ---- ball state ---- */
-static double jug_bp[12];       /* position [b*3 + k] */
-static double jug_bv[12];       /* velocity [b*3 + k] */
-static double jug_bevt[4];      /* time of the ball's next contact */
-static int    jug_bhand[4];     /* hand it will contact at that time */
-static double jug_t;            /* simulation clock, seconds */
+static double jug_bp[12];
+static double jug_bv[12];
+static int    jug_bheld[4];     /* -1 flying, else the hand holding it */
+static int    jug_btarget[4];   /* hand the current flight is aimed at */
+static double jug_bevt[4];      /* time of the ball's next event */
+static double jug_t;
 
 static int jug_ready = 0;
-static int jug_stage = 1;       /* 0 = robot.dat's exact still framing */
+static int jug_stage = 1;
+static double jug_stage_alt = 8.0;      /* added to robot.dat's altitude, degrees */
+static double jug_stage_focal = 25.0;
+static double jug_stage_z = -2.2;    /* camera height offset, scene units */
 
 static void jug_sim_step(double dt);
 
-static void jug_rotate_point(const double *pivot, const double *src,
-                             double theta, double *out) {
-    double c = cos(theta), s = sin(theta);
+/* Rotate about x (lift), then about z (sweep). The pivot is the shoulder. */
+static void jug_rotate_arm(const double *pivot, const double *src,
+                           double tx, double ty, double *out) {
+    double c1 = cos(tx), s1 = sin(tx);
+    double c2 = cos(ty), s2 = sin(ty);
+    double x = src[0] - pivot[0];
     double y = src[1] - pivot[1];
     double z = src[2] - pivot[2];
-    out[0] = src[0];
-    out[1] = pivot[1] + y * c - z * s;
-    out[2] = pivot[2] + y * s + z * c;
+    double y1 = y * c1 - z * s1;
+    double z1 = y * s1 + z * c1;
+    double x2 = x * c2 - y1 * s2;
+    double y2 = x * s2 + y1 * c2;
+    out[0] = pivot[0] + x2;
+    out[1] = pivot[1] + y2;
+    out[2] = pivot[2] + z1;
 }
 
-/* Hand swing: a raised cosine per contact, peak at the throw. Both hands act on
- * the same beat in a shower, so both use the same phase. */
-static double jug_hand_theta(int h, double t) {
-    double u = (t / JUG_ARM_PER);
-    (void)h;
+/* Hand angles at time t: the lift peaks on the throw beat, the sweep is a
+ * quarter period behind, so the hand traces an ellipse and anything it holds
+ * keeps moving instead of hanging still. */
+static void jug_hand_angles(int h, double t, double *tx, double *ty) {
+    double u = t / JUG_ARM_PER - (h == 0 ? 0.0 : 0.5);
     u -= floor(u);
-    return jug_arm_sign[jug_hand_arm[h]] * JUG_ARM_ANGLE
-         * (0.5 + 0.5 * cos(2.0 * JUG_PI * u));
+    *tx = jug_arm_sign[jug_hand_arm[h]] * JUG_ARM_LIFT * (0.5 + 0.5 * cos(2.0 * JUG_PI * u));
+    *ty = JUG_ARM_SWEEP * sin(2.0 * JUG_PI * u);
 }
 
-/* The figure bobs on every beat: rises as the hands throw, settles between. */
 static double jug_body_z(double t) {
-    double u = t / (2.0 * JUG_ARM_PER);   /* one bob per two throws */
+    double u = t / JUG_BODY_PER;
     u -= floor(u);
     return JUG_BODY_AMP * 0.5 * (1.0 + cos(2.0 * JUG_PI * u));
 }
 
 static void jug_hand_pos(int h, double t, double *out) {
     int a = jug_hand_arm[h];
-    jug_rotate_point(&jug_arm_shoulder[a * 3], &jug_hand_rest[h * 3],
-                     jug_hand_theta(h, t), out);
-    out[2] += 0.18 + jug_body_z(t);   /* ball just above the hand, on the bob */
+    double tx, ty;
+    jug_hand_angles(h, t, &tx, &ty);
+    jug_rotate_arm(&jug_arm_shoulder[a * 3], &jug_hand_rest[h * 3], tx, ty, out);
+    out[2] += JUG_BALL_LIFT + jug_body_z(t);
 }
 
-/* Rotate one arm about its shoulder by theta (about the world x axis, which is
- * the camera's view axis, so the hand swings up and down on screen). */
-static void jug_arm_pose(int a, double theta) {
+static void jug_arm_pose(int a, double tx, double ty) {
     int i;
     if (a < 0 || a >= jug_arm_n) return;
     for (i = 0; i < jug_arm_count[a]; i++) {
         int si = jug_arm_first[a] + i;
-        jug_rotate_point(&jug_arm_shoulder[a * 3],
-                         &jug_arm_rest[(a * JUG_ARM_MAX + i) * 3],
-                         theta, jug_world.sp[si].pos);
+        jug_rotate_arm(&jug_arm_shoulder[a * 3],
+                       &jug_arm_rest[(a * JUG_ARM_MAX + i) * 3],
+                       tx, ty, jug_world.sp[si].pos);
     }
 }
 
@@ -141,9 +145,7 @@ static int jug_init(const char *dat) {
                        jug_lamps, JUG_MAX_LAMPS))
         return 0;
 
-    /* The still-life framing clips a ball thrown above the head; lift the camera
-     * for the show. Position, azimuth and every object stay as Graham defined. */
-    if (jug_stage) rt_camera_stage(&jug_obs, 5.0, 30.0);
+    if (jug_stage) rt_camera_stage(&jug_obs, jug_stage_alt, jug_stage_focal, jug_stage_z);
 
     jug_balls = 0;
     for (i = 0; i < jug_world.numsp && jug_balls < 4; i++) {
@@ -156,17 +158,14 @@ static int jug_init(const char *dat) {
         }
     }
 
-    /* Keep the rest pose of every sphere, for the body bob. */
     for (i = 0; i < jug_world.numsp; i++) {
         int k;
         for (k = 0; k < 3; k++) jug_rest[i * 3 + k] = jug_world.sp[i].pos[k];
     }
 
-    /* Find the legs: objects that start near the hips and reach the floor. Their
-     * z is compressed rather than translated, so the feet stay planted while the
-     * body rises. */
+    /* Legs: objects that start near the hips and reach the floor; they stay
+     * planted while the upper body bobs. */
     jug_leg_n = 0;
-    jug_leg_hip = 0.0;
     for (i = 0; i < rt_scene_objects() && jug_leg_n < 4; i++) {
         int first = rt_scene_obj_first(i);
         int n = rt_scene_obj_count(i);
@@ -177,13 +176,10 @@ static int jug_init(const char *dat) {
             jug_leg_first[jug_leg_n] = first;
             jug_leg_count[jug_leg_n] = n;
             jug_leg_n++;
-            if (s0->pos[2] > jug_leg_hip) jug_leg_hip = s0->pos[2];
         }
     }
 
-    /* Find the arms: objects that start at shoulder height (z > 5) and end in a
-     * small hand sphere well above the ground. Legs start at z = 2.9, the torso
-     * at 4.6, so the test is unambiguous for robot.dat. */
+    /* Arms: objects that start at shoulder height and end in a small hand. */
     jug_arm_n = 0;
     for (i = 0; i < rt_scene_objects() && jug_arm_n < 2; i++) {
         int first = rt_scene_obj_first(i);
@@ -197,8 +193,7 @@ static int jug_init(const char *dat) {
         b = jug_arm_n;
         jug_arm_first[b] = first;
         jug_arm_count[b] = n;
-        /* screen right is -y (uhat points along -y), so the right hand is y < 0 */
-        jug_arm_hand[b] = (sl->pos[1] < 0.0) ? 0 : 1;
+        jug_arm_hand[b] = (sl->pos[1] < 0.0) ? 0 : 1;   /* screen right is -y */
         jug_hand_arm[jug_arm_hand[b]] = b;
         for (k = 0; k < 3; k++) jug_arm_shoulder[b * 3 + k] = s0->pos[k];
         jug_arm_sign[b] = (sl->pos[1] > s0->pos[1]) ? 1.0 : -1.0;
@@ -214,19 +209,18 @@ static int jug_init(const char *dat) {
     for (i = 0; i < jug_arm_n; i++) {
         int h = jug_arm_hand[i];
         int last = jug_arm_first[i] + jug_arm_count[i] - 1;
-        jug_rotate_point(&jug_arm_shoulder[i * 3], jug_world.sp[last].pos, 0.0,
-                         &jug_hand_rest[h * 3]);
-        jug_arm_pose(i, 0.0);
+        int k;
+        for (k = 0; k < 3; k++) jug_hand_rest[h * 3 + k] = jug_world.sp[last].pos[k];
+        jug_arm_pose(i, 0.0, 0.0);
     }
 
-    /* Seed: ball b leaves the right hand TLOW apart, then alternates hands every
-     * time it is caught. Three seconds of warm-up at 240 Hz puts the first
-     * rendered frame in steady state. */
+    /* Ball b throws at slots congruent to b mod 3, i.e. every JUG_CYCLE. The
+     * warm-up lets the inventory settle into the steady cascade. */
     jug_t = 0.0;
     for (i = 0; i < jug_balls; i++) {
-        jug_bhand[i] = 0;
-        jug_bevt[i] = (double)i * JUG_TLOW;
-        jug_hand_pos(jug_bhand[i], jug_bevt[i], &jug_bp[i * 3]);
+        jug_bheld[i] = i & 1;
+        jug_bevt[i] = (double)i * JUG_SLOT;
+        jug_hand_pos(jug_bheld[i], jug_bevt[i], &jug_bp[i * 3]);
         jug_bv[i * 3 + 0] = jug_bv[i * 3 + 1] = jug_bv[i * 3 + 2] = 0.0;
     }
     for (i = 0; i < (int)(3.0 / JUG_DT); i++) jug_sim_step(JUG_DT);
@@ -235,52 +229,69 @@ static int jug_init(const char *dat) {
     return 1;
 }
 
-/* Restore Graham's exact pose (used for the still reference render). */
 static void jug_pose_reset(void) {
-    int b, i, k;
-    for (b = 0; b < jug_balls; b++) {
-        struct rt_sphere *s = &jug_world.sp[jug_ball_index[b]];
-        for (k = 0; k < 3; k++) s->pos[k] = jug_ball_home[b * 3 + k];
-    }
+    int i, k;
     for (i = 0; i < jug_world.numsp; i++)
         for (k = 0; k < 3; k++) jug_world.sp[i].pos[k] = jug_rest[i * 3 + k];
 }
 
-/* Catch-and-throw, then integrate. A contact is not a stop: the hand is at the
- * top of its swing and the ball leaves immediately, so it is never parked. */
+/* First slot strictly after t with index congruent to b mod 3. */
+static double jug_next_slot(int b, double t) {
+    double s = floor(t / JUG_SLOT) + 1.0;
+    while (((long)s) % 3 != (long)b) s += 1.0;
+    return s * JUG_SLOT;
+}
+
 static void jug_sim_step(double dt) {
     int b, k;
 
     jug_t += dt;
 
+    /* ---- events ------------------------------------------------------- */
     for (b = 0; b < jug_balls; b++) {
-        double p0[3], pt[3], T;
-        int from, to;
         if (jug_bevt[b] > jug_t) continue;
 
-        from = jug_bhand[b];
-        to = 1 - from;
-        T = (from == 0) ? JUG_TLOW : JUG_THIGH;
-        jug_hand_pos(from, jug_t, p0);
-        jug_hand_pos(to, jug_t + T, pt);
-
-        for (k = 0; k < 3; k++) {
-            jug_bp[b * 3 + k] = p0[k];
-            jug_bv[b * 3 + k] = (pt[k] - p0[k]) / T;
+        if (jug_bheld[b] >= 0) {
+            /* THROW: solve for the velocity that reaches the other hand at the
+             * scheduled arrival, from wherever that hand will be (it scoops). */
+            int from = jug_bheld[b];
+            int to = 1 - from;
+            double T = JUG_FLIGHT;
+            double p0[3], pt[3];
+            jug_hand_pos(from, jug_t, p0);
+            jug_hand_pos(to, jug_t + T, pt);
+            for (k = 0; k < 3; k++) {
+                jug_bp[b * 3 + k] = p0[k];
+                jug_bv[b * 3 + k] = (pt[k] - p0[k]) / T;
+            }
+            jug_bv[b * 3 + 2] += 0.5 * JUG_G * T;
+            jug_bheld[b] = -1;
+            jug_btarget[b] = to;
+            jug_bevt[b] = jug_t + T;
+        } else {
+            /* CATCH: contact, then carried by the hand until the next slot. */
+            int h = jug_btarget[b];
+            jug_bheld[b] = h;
+            jug_hand_pos(h, jug_t, &jug_bp[b * 3]);
+            jug_bv[b * 3 + 0] = 0.0;
+            jug_bv[b * 3 + 1] = 0.0;
+            jug_bv[b * 3 + 2] = 0.0;
+            jug_bevt[b] = jug_next_slot(b, jug_t);
         }
-        jug_bv[b * 3 + 2] += 0.5 * JUG_G * T;
-        jug_bevt[b] = jug_t + T;
-        jug_bhand[b] = to;
     }
 
+    /* ---- integrate ---------------------------------------------------- */
     for (b = 0; b < jug_balls; b++) {
-        jug_bv[b * 3 + 2] -= JUG_G * dt;
-        for (k = 0; k < 3; k++)
-            jug_bp[b * 3 + k] += jug_bv[b * 3 + k] * dt;
+        if (jug_bheld[b] >= 0) {
+            jug_hand_pos(jug_bheld[b], jug_t, &jug_bp[b * 3]);
+        } else {
+            jug_bv[b * 3 + 2] -= JUG_G * dt;
+            for (k = 0; k < 3; k++)
+                jug_bp[b * 3 + k] += jug_bv[b * 3 + k] * dt;
+        }
     }
 }
 
-/* Advance one frame's worth of simulation, then place the figure and the balls. */
 static void jug_animate(void) {
     double dz;
     int b, i, k;
@@ -290,22 +301,20 @@ static void jug_animate(void) {
 
     dz = jug_body_z(jug_t);
 
-    /* Body: everything except the balls and the legs rides the bob. The legs
-     * stay planted and the torso's bottom sphere still overlaps their tops by
-     * more than the bob, so the waist never opens up. */
+    /* Upper body: rest pose lifted by the bob. Legs stay put. */
     for (i = 0; i < jug_world.numsp; i++) {
-        if (jug_world.sp[i].type == RT_MIRROR) continue;   /* balls below */
+        if (jug_world.sp[i].type == RT_MIRROR) continue;
         for (k = 0; k < 3; k++) jug_world.sp[i].pos[k] = jug_rest[i * 3 + k];
         jug_world.sp[i].pos[2] += dz;
     }
-    for (b = 0; b < jug_leg_n; b++) {
+    for (b = 0; b < jug_leg_n; b++)
         for (i = jug_leg_first[b]; i < jug_leg_first[b] + jug_leg_count[b]; i++)
             jug_world.sp[i].pos[2] = jug_rest[i * 3 + 2];
-    }
 
-    /* Arms: swing about the shoulder, then ride the bob. */
     for (b = 0; b < jug_arm_n; b++) {
-        jug_arm_pose(b, jug_hand_theta(jug_arm_hand[b], jug_t));
+        double tx, ty;
+        jug_hand_angles(jug_arm_hand[b], jug_t, &tx, &ty);
+        jug_arm_pose(b, tx, ty);
         for (i = jug_arm_first[b]; i < jug_arm_first[b] + jug_arm_count[b]; i++)
             jug_world.sp[i].pos[2] += dz;
     }
