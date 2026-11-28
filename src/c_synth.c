@@ -1500,6 +1500,21 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
         uint16_t call_w = emit_node(OP_CORE_CALL, rfl, (uint8_t)((fp_idx << 4) | (int_idx & 0xF)),
                                     WIRE_NONE, WIRE_NONE, WIRE_NONE, cid);
         ExprVal r = { call_w, cal->ret_type };
+        if (ty_is_struct(cal->ret_type)) {
+            /* The callee returns the address of its own frame object. Copy it into a
+             * caller temp immediately: the next callee's prologue reuses that memory,
+             * so passing the address straight through would read clobbered bytes
+             * (e.g. f(g()) where both take/return a struct by value). */
+            uint32_t al = cf_type_align(cal->ret_type);
+            uint32_t sz = cf_type_size(cal->ret_type);
+            s_cur_core->local_mem_bytes = (s_cur_core->local_mem_bytes + al - 1) & ~(al - 1);
+            int32_t off = (int32_t)s_cur_core->local_mem_bytes;
+            s_cur_core->local_mem_bytes += sz;
+            uint16_t dst = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
+                                     WIRE_NONE, WIRE_NONE, WIRE_NONE, off);
+            emit_struct_copy(dst, call_w, sz);
+            r.wire = dst;
+        }
         return r;
     }
 
@@ -2011,6 +2026,20 @@ static ExprVal synth_assign(void) {
     if (peek_kind() == TOK_STAR) {
         s_pos++;
         ExprVal p = synth_unary();
+        if (is_assign_op(peek_kind())) {
+            lv.kind      = LV_MEM;
+            lv.addr_wire = p.wire;
+            lv.idx_wire  = WIRE_NONE;
+            lv.offset    = 0;
+            lv.scale     = 0;
+            lv.type      = deref_type(p.type);
+        }
+    } else if (peek_kind() == TOK_LPAREN && g_cf.tokens[s_pos + 1].kind == TOK_STAR) {
+        /* Parenthesised dereference as an assignment target: (*p) = v; / (*p) += v;
+         * Common in real code (e.g. hand-written UTF-8 decoders). */
+        s_pos += 2;
+        ExprVal p = synth_unary();
+        if (peek_kind() == TOK_RPAREN) s_pos++;
         if (is_assign_op(peek_kind())) {
             lv.kind      = LV_MEM;
             lv.addr_wire = p.wire;
@@ -3133,7 +3162,8 @@ static void synth_stmt(void) {
         if (peek_kind() == TOK_IDENT &&
             tok_is_ident_eq(cur_tok(), s_cur_core->name) &&
             g_cf.tokens[s_pos + 1].kind == TOK_LPAREN &&
-            s_cur_core->local_mem_bytes == 0) {
+            s_cur_core->local_mem_bytes == 0 &&
+            !ty_is_struct(s_cur_core->ret_type)) {
             uint32_t p = s_pos + 2;
             int depth = 1;
             while (g_cf.tokens[p].kind != TOK_EOF && depth > 0) {
@@ -4816,7 +4846,10 @@ void cf_synth_program(void) {
             lv->scope_depth = 0;
             lv->global_idx  = -1;
 
-            if (is_escaped_name(lv->name)) {
+            if (is_escaped_name(lv->name) || ty_is_struct(pty)) {
+                /* Struct params are passed as the address of the caller's object;
+                 * give the callee its own memory copy so field access and writes
+                 * are safe and identical to pass-by-value semantics. */
                 uint32_t al = cf_type_align(pty);
                 uint32_t sz = cf_type_size(pty);
                 s_cur_core->local_mem_bytes = (s_cur_core->local_mem_bytes + al - 1) & ~(al - 1);
@@ -4827,8 +4860,12 @@ void cf_synth_program(void) {
                                         0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)slot);
                 uint16_t sa = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
                                         WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lv->stack_off);
-                LVal slv = { LV_MEM, 0, sa, WIRE_NONE, 0, 0, pty };
-                emit_mem_store(slv, pw);
+                if (ty_is_struct(pty)) {
+                    emit_struct_copy(sa, pw, sz);
+                } else {
+                    LVal slv = { LV_MEM, 0, sa, WIRE_NONE, 0, 0, pty };
+                    emit_mem_store(slv, pw);
+                }
             } else {
                 lv->on_stack = 0;
                 lv->slot     = slot;

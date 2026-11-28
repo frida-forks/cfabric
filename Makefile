@@ -86,6 +86,7 @@ test: all
 	python3 tests/test_libcfabric.py
 	python3 tests/test_verilog_and_bm.py
 	python3 tests/test_rv64_qemu.py
+	python3 tests/test_tigr.py
 
 bench: all
 	python3 bench/benchmark_vs_clang.py

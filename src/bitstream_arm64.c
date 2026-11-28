@@ -422,22 +422,31 @@ static void emit_one_core_arm64(IPCore *core) {
     /* Tail-call re-entry lands right here (before parameter-to-Flip-Flop moves!) */
     core->body_offset = s_off;
 
-    /* Move incoming AAPCS64 parameters (x0..x7 / d0..d7) into PnR-assigned Flip-Flops */
+    /* Move incoming AAPCS64 parameters (x0..x7 / d0..d7) into PnR-assigned Flip-Flops.
+     * Arguments past the 8th travel on the caller's stack at [sp] in the callee's
+     * entry frame, i.e. at [sp + args_off] once our own frame is allocated. */
+    uint32_t args_off = arm_frameless ? 0u : (arm_merged ? s_frame_size : s_frame_size + 16u);
     uint32_t int_arg = 0, fp_arg = 0;
     for (uint8_t p = 0; p < core->num_params; p++) {
         uint8_t phys = core->flop_phys[p];
         if (core->flop_is_fp[p]) {
+            uint32_t sreg = (fp_arg < 8u) ? fp_arg : 0u;
+            bool on_stk = (fp_arg >= 8u);
+            if (on_stk) { a_ldr_sp_d(9, args_off + (fp_arg - 8u) * 8u); sreg = 9; }
             if (phys != REG_SPILLED && phys != REG_NONE) {
-                a_fmov_reg(REG_FP_NUM(phys), fp_arg, core->flop_is_f32[p] != 0);
+                a_fmov_reg(REG_FP_NUM(phys), sreg, core->flop_is_f32[p] != 0);
             } else {
-                a_str_sp_d(fp_arg, s_extra_int_base + (uint32_t)core->flop_spill_idx[p] * 8u);
+                a_str_sp_d(sreg, s_extra_int_base + (uint32_t)core->flop_spill_idx[p] * 8u);
             }
             fp_arg++;
         } else {
+            uint32_t sreg = (int_arg < 8u) ? int_arg : 9u;
+            bool on_stk = (int_arg >= 8u);
+            if (on_stk) a_ldr_sp_x(sreg, args_off + (int_arg - 8u) * 8u);
             if (phys != REG_SPILLED && phys != REG_NONE) {
-                a_mov_reg(phys, int_arg);
+                a_mov_reg(phys, sreg);
             } else {
-                a_str_sp_x(int_arg, s_extra_int_base + (uint32_t)core->flop_spill_idx[p] * 8u);
+                a_str_sp_x(sreg, s_extra_int_base + (uint32_t)core->flop_spill_idx[p] * 8u);
             }
             int_arg++;
         }
@@ -1124,8 +1133,50 @@ static void emit_one_core_arm64(IPCore *core) {
 #else
             (void)is_va;
 #endif
-            /* Fixed argument (or Linux ARM64 vararg) -> x0..x7 / d0..d7 */
-            uint32_t ridx = n->aux & 7u;
+            /* Fixed argument (or Linux ARM64 vararg) -> x0..x7 / d0..d7,
+             * spill 9th+ onto the caller's outgoing stack area. */
+            uint32_t ridx = n->aux; /* do NOT mask: args past the 8th go on the stack */
+            if (ridx >= 8u) {
+                if (vararg_stack == 0) {
+                    /* One-shot reservation for the fixed stack args of this call
+                     * (plus any varargs, which are laid out after them). */
+                    uint32_t j = i, max_va = 0, max_fix = 0;
+                    while (j < core->end_node && g_cf.nodes[j].op == OP_ARG) {
+                        if (g_cf.nodes[j].next != 0xFFFFu) {
+                            if ((uint32_t)g_cf.nodes[j].next + 1u > max_va) max_va = (uint32_t)g_cf.nodes[j].next + 1u;
+                        } else if (!(g_cf.nodes[j].flags & FLAG_FLOAT) && (uint32_t)g_cf.nodes[j].aux >= 8u) {
+                            if ((uint32_t)g_cf.nodes[j].aux - 8u + 1u > max_fix) max_fix = (uint32_t)g_cf.nodes[j].aux - 8u + 1u;
+                        } else if ((g_cf.nodes[j].flags & FLAG_FLOAT) && (uint32_t)g_cf.nodes[j].aux >= 8u) {
+                            if ((uint32_t)g_cf.nodes[j].aux - 8u + 1u > max_fix) max_fix = (uint32_t)g_cf.nodes[j].aux - 8u + 1u;
+                        }
+                        j++;
+                    }
+                    vararg_stack = ((max_fix * 8u) + (max_va * 8u) + 15u) & ~15u;
+                    a_sub_imm(31, 31, vararg_stack);
+                }
+                Node *src = &g_cf.nodes[n->in0];
+                uint32_t soff = (ridx - 8u) * 8u;
+                if (is_fp) {
+                    uint32_t dn;
+                    if (src->reg == REG_SPILLED) {
+                        a_ldr_sp_d(0, vararg_stack + s_spill_base + (uint32_t)src->next * 8u);
+                        dn = 0;
+                    } else {
+                        dn = REG_FP_NUM(src->reg);
+                    }
+                    a_str_sp_d(dn, soff);
+                } else {
+                    uint32_t rn;
+                    if (src->reg == REG_SPILLED) {
+                        a_ldr_sp_x(8, vararg_stack + s_spill_base + (uint32_t)src->next * 8u);
+                        rn = 8;
+                    } else {
+                        rn = src->reg;
+                    }
+                    a_str_sp_x(rn, soff);
+                }
+                break;
+            }
             if (is_fp) {
                 Node *src = &g_cf.nodes[n->in0];
                 if (src->reg == REG_SPILLED) {

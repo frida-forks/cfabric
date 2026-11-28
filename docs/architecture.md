@@ -31,7 +31,7 @@ flowchart LR
 | `src/pnr.c` | ISA-parameterized Dual-Bank Linear-Scan allocator: pins integer & FP Flip-Flops with swap safety, coalesces single-use ALU destinations into Flip-Flops, and spills cross-call wires. |
 | `src/bitstream_arm64.c` | Direct 32-bit AArch64 encoder with native `d8..d31`/`s8..s31` FP ops, exact-width loads/stores, `madd`/`fmadd`/`csel`/`fcsel`, and Darwin stack-varargs / Linux AAPCS64 FFI. |
 | `src/bitstream_x64.c` | Direct SysV AMD64 encoder with `rbx, r12..r15` int Flip-Flops, leaf-core `xmm4..xmm11` FP Flip-Flops, `movapd` full-reg FP moves, `lea` shifted-adds, `cmovcc` MUX, conflict-free call staging, and `al = #xmm` varargs. |
-| `src/bitstream_rv64.c` | Direct RV64IMAFD (LP64D) encoder: R/I/S/B/U/J/R4 formats, `s1`/`s2..s11` + `fs0`/`fs2..fs11` Flip-Flops, `auipc`-relative literal & FP pools, SWAR `popcnt`/`ctz`, and a fixed 3-region bare-metal memory map. |
+| `src/bitstream_rv64.c` | Direct RV64IMAFD (LP64D) encoder: R/I/S/B/U/J/R4 formats, `s1`/`s2..s11` + `fs0`/`fs2..fs11` Flip-Flops, `auipc`-relative literal & FP pools, SWAR `popcnt`/`ctz` (or single `cpop`/`ctz` under `--zbb`), and a fixed 3-region bare-metal memory map. |
 | `src/bm_arm64.c` | Bare-metal ARM64 EL1 boot header (`"ARM\x64"`, EL1 FP/SIMD enable, PL011 UART0, PSCI shutdown). |
 | `src/bm_x64.c` | Bare-metal x86-64 Multiboot1 ELF32 container with 32-bit → 64-bit Long Mode trampoline (1 GB 2 MB identity page tables, SSE enable, COM1 `0x3F8` serial, QEMU ACPI poweroff). |
 | `src/bm_rv64.c` | Bare-metal RV64 ELF64 (`EM_RISCV`, `EF_RISCV_FLOAT_ABI_DOUBLE`) writer with a 128-byte M-mode stub: parks secondary harts, sets `mstatus.FS`, `sp = 0x81000000`, zero-fills the data arena, runs the global initializer + `kmain`, then writes the SiFive Test Finisher. |
@@ -61,10 +61,11 @@ All RV64 Flip-Flops are callee-saved, so single-use destinations may be coalesce
 | Frame | `[sp+0]=ra`, `[sp+8]=s0`, then saved `s*`, saved `fs*`, extra Flip-Flops, spills, locals. Frameless leaf cores emit only `ret`. |
 | Constants | ±2 KB `addi`; ±2 GB `lui`+`addiw`; otherwise a deduplicated 8-byte literal pool loaded with `auipc`+`ld`. FP literals use `auipc`+`fld`/`flw`; `+0.0` is `fmv.d.x zero`. |
 | Branches | One `B`-type instruction (±4 KB) in cores with ≤260 live nodes; larger cores invert the condition and use `jal` (±1 MB). Out-of-range fixups abort loudly. |
-| MUX | Branchless XOR-mask for integers, a short branch for FP. |
+| MUX | A real conditional branch for every type (RV64IMAFD has no `csel`), and netlist if-conversion is disabled for this target so only the taken arm is computed. |
 | FP | `fadd`/`fsub`/`fmul`/`fdiv`/`fsqrt`/`fmin`/`fmax`, `fmadd`/`fnmsub` for the DSP nodes, `fsgnj*` for neg/abs, `feq`/`flt`/`fle`, `fcvt.*` (RTZ for FP→int), inline `OP_FFLOOR`. |
-| popcnt / ctz | Portable SWAR sequences (no Zbb in the baseline); `ctz(x) = popcnt((x & -x) - 1)`, which yields 64 for `x == 0`. |
+| popcnt / ctz | Portable SWAR sequences by default (no Zbb in the RV64GC baseline); `ctz(x) = popcnt((x & -x) - 1)`, which yields 64 for `x == 0`. With `--zbb` both collapse to one instruction (`cpop` / `ctz`, OP-IMM encoding, `ctz(0) = 64`). |
 | SIMD | Disabled for RV64: no vector unit in the RV64IMAFD baseline, so `try_synth_simd_for()` returns false and loops stay scalar/unrolled. |
+| Extensions | `--zbb` (alias `--arch=rv64_zbb`) enables the Zbb `cpop`/`ctz` lowering and defines `__riscv_zbb` for the source; the default stays universal RV64IMAFD. |
 | Bare-metal memory map | `0x80000000` 128-byte M-mode stub, `0x80000080` code + pool, `0x80180000` string pool, `0x80200000` zero-initialized data arena, `sp = 0x81000000`. SiFive Test Finisher at `0x100000`, NS16550A UART at `0x10000000`. Region overruns abort at link time. |
 
 Backend status, verification coverage and known deviations per ISA are tracked in [`riscv64-plan.md`](riscv64-plan.md).

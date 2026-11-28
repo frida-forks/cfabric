@@ -14,7 +14,7 @@
 - [x] `src/cfabric_ir.h`: `ARCH_RV64 = 2`, RISC-V `HOST_ARCH` detection (`__riscv && __riscv_xlen == 64`), `cf_bitstream_emit_rv64()` and `cf_bm_rv64_write_elf()` prototypes.
 - [x] `src/runtime.c`: `__builtin___clear_cache` for `__riscv` hosts; dispatch to the RV64 emitter.
 - [x] `src/c_lexer.c`: defines `__riscv` and `__riscv_xlen=64` for the RV64 target.
-- [x] `src/main.c`: `--arch=rv64|riscv64|riscv`, `arch_label()`, RISC-V ABI register names in `--netlist`, 32-bit word dump for `--disasm`, RV64 `--bare-metal` path, updated usage text.
+- [x] `src/main.c`: `--arch=rv64|riscv64|riscv`, `--zbb`, `arch_label()`, RISC-V ABI register names in `--netlist`, 32-bit word dump for `--disasm`, RV64 `--bare-metal` path, updated usage text.
 - [x] `src/pnr.c`: RV64 dual-bank partition.
   - 11 callee-saved int flops: `s1`, `s2..s11`.
   - 12 callee-saved FP flops: `fs0..fs1`, `fs2..fs11`.
@@ -67,7 +67,7 @@
 | Branches | One `B`-type instruction (±4 KB) in small cores (≤260 live nodes). Larger cores use inverted-branch plus `jal` (±1 MB). Out-of-range fixups abort loudly. |
 | MUX | Real conditional branch for every type (RV64IMAFD has no `csel`), and netlist if-conversion is disabled so only the taken arm is computed. |
 | FP | `fadd/fsub/fmul/fdiv/fsqrt/fmin/fmax`, `fmadd` / `fnmsub` for the DSP ops, `fsgnj*` for neg/abs, `feq/flt/fle`, `fcvt.*` (RTZ for FP→int), inline `OP_FFLOOR`. |
-| popcnt / ctz | Portable SWAR sequences. `ctz(x) = popcnt((x & -x) - 1)`, which gives 64 for 0. |
+| popcnt / ctz | Portable SWAR sequences by default. `ctz(x) = popcnt((x & -x) - 1)`, which gives 64 for 0. Under `--zbb`: one `cpop` / `ctz` instruction each. |
 | Bare-metal | M-mode stub at `0x80000000`. It parks other harts, sets `mstatus.FS`, sets `sp=0x81000000`, zeroes globals at `0x80200000`, runs init and `kmain`, then writes `0x5555` to the SiFive Test Finisher at `0x100000`. Code starts at `0x80000080`; strings at `0x80180000`. |
 
 ## 3. Verification (how it is proven)
@@ -76,7 +76,7 @@
 2. **Regression:** `make test` → full pass; no behaviour change on ARM64 or x86-64.
 3. **Smoke compile:** `tests/test_rv64_qemu.py` compiles all 15 files in `tests/programs/` with `--arch=rv64 --stats` (15/15, 392 B – 4824 B of code).
 4. **Bare-metal boot:** `tests/test_verilog_and_bm.py::test_bare_metal_rv64` boots the ELF and checks the serial output.
-5. **Differential execution in QEMU:** `tests/rv64/rv64_bodies.h` holds 24 deterministic checksum kernels. The same header is compiled by CFabric into a bare-metal RV64 ELF (output over the NS16550A UART) and by `clang -O2` for the host (output over `printf`); the outputs must match byte for byte. **24/24 match.** Coverage:
+5. **Differential execution in QEMU:** `tests/rv64/rv64_bodies.h` holds 24 deterministic checksum kernels. The same header is compiled by CFabric into a bare-metal RV64 ELF (output over the NS16550A UART) and by `clang -O2` for the host (output over `printf`); the outputs must match byte for byte. **24/24 match**, and the suite is run twice — once for RV64GC and once for RV64GC+Zbb (`--zbb`, `-cpu rv64,zbb=true`) — with identical checksums. Coverage:
    - arithmetic, shifts, 32/64-bit wraparound, signed/unsigned division and remainder
    - division by constants (the Granlund-Montgomery `SMULH` strength-reduction path)
    - MUX/ternary, loops, nested loops, `break`/`continue`, recursion, self tail calls
@@ -117,6 +117,8 @@ Also worth knowing (compiler limits, unrelated to RV64): 2-D array decay (`mat[0
 
 The five **example programs** were benchmarked the same way: 1.22×–1.80× of the best GCC/Clang RV64 build on instructions retired (Quick Sort closest at 1.22×, Sudoku MRV furthest at 1.80×), 3.6–5.4 ms compile time, and byte-identical output for all five. See `bench/examples_matrix.py` (`make bench-examples`).
 
+With `--zbb` (`-march=rv64gc_zbb` for the references) a `popcount`+`ctz` probe drops from 12.00M to **3.59M** instructions (−70%), i.e. below the ARM64 build of the same source; the 9-kernel geomean moves 31.12M → 30.44M. The *relative* gap is unchanged because GCC and Clang also emit `cpop` in that profile.
+
 The full tables and caveats (instructions ≠ cycles; QEMU TCG; no TinyCC for RISC-V) live in [`docs/performance.md`](../docs/performance.md).
 
 ## 6. Untested / unreachable by construction
@@ -124,7 +126,7 @@ The full tables and caveats (instructions ≠ cycles; QEMU TCG; no TinyCC for RI
 - **Native RV64 Linux JIT**: compiled in on RV64 hosts (`HOST_ARCH == ARCH_RV64`), but cannot be executed here.
 - **Variadic calls with FP arguments**: needs real `printf`-style externs, i.e. native RISC-V Linux. Note that FP *stack* arguments are unreachable anyway: LP64D has 8 FP argument registers and the front end caps calls at 16 arguments, so 8 int + 8 FP always fits in registers.
 - **Branch ranges beyond ±4 KB / ±1 MB**: guarded by explicit `cf_die` checks, not exercised.
-- **Zba/Zbb/RVV**: not implemented (see Phase D).
+- **RVV, and the remaining Zba/Zbb ops** (`sh1add`/`sh2add`/`sh3add`, `min`/`max`, `rev8`): not implemented (see Phase D). The `cpop`/`ctz` half of Zbb *is* implemented behind `--zbb` and is covered by the differential suite in both profiles.
 
 ## 7. Binary size
 
