@@ -1182,9 +1182,11 @@ static bool inline_into_core(uint32_t caller_id) {
             uint32_t cal_loops = count_core_loops(cal);
             bool reg_ok = true;
             if (cal_loops > 0) {
-                uint32_t limit = (g_cf.target_arch == ARCH_ARM64) ? 10u : 7u;
+                uint32_t limit = (g_cf.target_arch == ARCH_RV64) ? 11u :
+                                 (g_cf.target_arch == ARCH_ARM64) ? 10u : 7u;
                 if (caller_int_cnt + new_int_slots > limit) reg_ok = false;
-            } else if (g_cf.target_arch == ARCH_ARM64 && cal_span > 96 && new_int_slots > 4 &&
+            } else if ((g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_RV64) &&
+                       cal_span > 96 && new_int_slots > 4 &&
                        caller_int_cnt + new_int_slots > 12) {
                 reg_ok = false;
             }
@@ -2285,7 +2287,9 @@ static bool licm_is_inv_leaf(uint16_t w, const LicmLoop *lp, const IPCore *core,
 }
 
 static bool licm_budget_ok(const LicmLoop *lp, bool is_fp) {
-    if (g_cf.target_arch == ARCH_ARM64) {
+    if (g_cf.target_arch == ARCH_RV64) {
+        return is_fp ? (lp->live_fp < 11) : (lp->live_int < 10);
+    } else if (g_cf.target_arch == ARCH_ARM64) {
         return is_fp ? (lp->live_fp < 7) : (lp->live_int < 9);
     } else {
         if (is_fp) return (!lp->has_call && lp->live_fp < 7);

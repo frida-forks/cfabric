@@ -8,6 +8,8 @@ All measurements were collected on **Apple Silicon (`arm64-apple-darwin`)** and 
 - **Compile latency**: Measured cleanly and separately for every engine — CFabric via `--stats` in-process compile time, TinyCC via `tcc -run -DBENCH_WARMUP=0 -DBENCH_TIMED=0` (full compile of the identical source file in-memory, zero disk/`codesign` overhead), and Clang `-O0`/`-O3` via median of 3 measured compiles after 1 warmup.
 - **Toolchains**: CFabric (`cfabric` / `cfabric-x64`), TinyCC `mob` (`0.9.28rc`, built natively for ARM64 and x86-64), and Apple Clang 21 (`-O0` and `-O3`).
 
+> **RV64 note:** the RV64IMAFD backend is verified functionally (bare-metal QEMU kernel boot plus a 24-kernel differential suite against `clang -O2` in [`test_rv64_qemu.py`](../tests/test_rv64_qemu.py)), but it is **not** in the benchmark matrix below: no RISC-V hardware and no `qemu-riscv64` user-mode emulator are available here, so any RV64 timing would measure QEMU's TCG interpreter rather than the generated code. Representative RV64 code sizes from `--arch=rv64 --stats` are 392 B (`01_arith_and_unsigned`), 1040 B (`05_functions_recursion_tco`) and 4824 B (`15_simd_autovec`), between the ARM64 and x86-64 figures.
+
 ---
 
 ## 1. ARM64 Native Matrix (Apple Silicon)
@@ -48,17 +50,17 @@ All measurements were collected on **Apple Silicon (`arm64-apple-darwin`)** and 
 
 | Dimension | **CFabric** | **TinyCC (`mob`)** | **Clang 21 (`-O3`)** |
 | :--- | :--- | :--- | :--- |
-| **Stripped Binary Size** | **261 KB (`-Os`) / 342 KB (`-O2`)** *(all 5 targets in 1 bin)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
+| **Stripped Binary Size** | **293 KB (`-Os`) / 374 KB (`-O2`)** *(all 6 targets in 1 bin)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
 | **C Standard Coverage** | Synthesizable C99 + virtual headers + `dlsym` `libc` | Full C99 / partial C11 + real SDK headers | Full C89/C99/C11/C17/C23 |
 | **Optimization Passes** | Const fold, magic-div `SMULH` SR, LVN & dominating Load-CSE + Store-to-Load Forwarding, LICM, DSP FMA/LEA fusion, hardware `fmin`/`fmax`/`popcnt`/`ctz` & FP literal pools, branchless MUX & netlist if-conversion, direct `&&`/`\|\|` short-circuit, selective loop-aware inlining, associative TRE accumulator loopify, counted-loop unrolling, 128-bit NEON/SSE SIMD auto-vectorizer, global-addr hoisting, cold-exit outlining, DCE, Exact-CFG Interval-Coloring PnR | Single-pass naive register/stack codegen | Full LLVM SSA, LICM, inlining, auto-vectorization |
-| **Targets in Single Binary** | ARM64 + x86-64 + Verilog-2001 + Bare-Metal (ARM64 EL1 & x86-64) | Single configured CPU | Multi-ISA (with external linker) |
-| **Embeddable In-Process JIT** | `libcfabric` (**~260 KB `-Os` / ~340 KB `-O2`**) | `libtcc` | LLVM OrcJIT (~tens of MB) |
+| **Targets in Single Binary** | ARM64 + x86-64 + RV64 + Verilog-2001 + Bare-Metal (ARM64 EL1, x86-64 Long Mode & RV64 M-Mode) | Single configured CPU | Multi-ISA (with external linker) |
+| **Embeddable In-Process JIT** | `libcfabric` (**~290 KB `-Os` / ~370 KB `-O2`**) | `libtcc` | LLVM OrcJIT (~tens of MB) |
 
 ---
 
 ## 4. Key Takeaways
 
 1. **95.0% of Clang `-O3` speed on ARM64 (91.7% on x86-64) at 145×–465× faster compile time**: Under hot-P-core batched benchmarking with identical C99 source and identical `CLOCK_MONOTONIC` timing, CFabric achieves a **1.052× geometric mean vs. Clang `-O3` on ARM64** (beating `-O3` on **Sudoku MRV `0.83×`**, **Raytracer `0.88×`**, **Quick Sort `0.98×`**, and **Mandelbrot `0.99×`**, and tying **Collatz `1.00×`**) and **1.090× vs. Clang `-O3` on x86-64** (beating `-O3` on **Sudoku MRV `0.89×`**, **Merge Sort `0.90×`**, **Prime Sieve `0.94×`**, and **Quick Sort `0.96×`**).
-2. **Beats TinyCC 18/18 across both ISAs**: CFabric executes **1.37×–5.01× faster than TinyCC on ARM64** (**2.40× geomean**) and **1.24×–3.95× faster on x86-64** (**1.94× geomean**), while compiling **6×–48× faster than `tcc -run`** and shipping in a smaller single multi-target binary (`261 KB` `-Os` vs. `~400 KB` single-arch `tcc`).
+2. **Beats TinyCC 18/18 across both ISAs**: CFabric executes **1.37×–5.01× faster than TinyCC on ARM64** (**2.40× geomean**) and **1.24×–3.95× faster on x86-64** (**1.94× geomean**), while compiling **6×–48× faster than `tcc -run`** and shipping in a smaller single multi-target binary (`293 KB` `-Os` vs. `~400 KB` single-arch `tcc`).
 3. **Why CFabric compiles 6×–48× faster than `tcc -run` and 145×–465× faster than `clang -O3`**: Even in-memory, `tcc -run` parses ~22,000 lines (~1.28 MB) of host Xcode SDK headers per invocation; CFabric injects lightweight virtual standard headers and runs zero-`malloc` linear passes over a static 16-byte netlist.
-4. **Why CFabric approaches and beats `clang -O3`**: Exact-CFG backwards dataflow liveness with interval-coloring Dual-Bank Flip-Flop pinning (`x19..x28` + `d8..d15` + call-free `q4..q7` on ARM64; `rbx, r12..r15`, `r8..r10` + `xmm6..11` on x86-64), frameless leaf prologues, PC/RIP-relative FP literal pools, hardware `fmin`/`fmax`/`popcnt`/`ctz`, LVN + dominating Load-CSE & non-aliasing Store-to-Load Forwarding, LICM, selective loop-aware inlining, associative TRE accumulator loopify, netlist branchless if-conversion, Granlund-Montgomery `SMULH` strength reduction, `madd`/`fmadd`/`lea` DSP fusion, and a 128-bit NEON/SSE2+SSE4.1 counted-loop auto-vectorizer.
+4. **Why CFabric approaches and beats `clang -O3`**: Exact-CFG backwards dataflow liveness with interval-coloring Dual-Bank Flip-Flop pinning (`x19..x28` + `d8..d15` + call-free `q4..q7` on ARM64; `rbx, r12..r15`, `r8..r10` + `xmm6..11` on x86-64; `s1, s2..s11` + `fs0, fs2..fs11` on RV64), frameless leaf prologues, PC/RIP-relative FP literal pools, hardware `fmin`/`fmax`/`popcnt`/`ctz`, LVN + dominating Load-CSE & non-aliasing Store-to-Load Forwarding, LICM, selective loop-aware inlining, associative TRE accumulator loopify, netlist branchless if-conversion, Granlund-Montgomery `SMULH` strength reduction, `madd`/`fmadd`/`lea` DSP fusion, and a 128-bit NEON/SSE2+SSE4.1 counted-loop auto-vectorizer.

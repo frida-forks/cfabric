@@ -40,13 +40,16 @@
 /* Target Architectures */
 #define ARCH_ARM64        0
 #define ARCH_X64          1
+#define ARCH_RV64         2
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define HOST_ARCH         ARCH_ARM64
 #elif defined(__x86_64__) || defined(_M_X64)
 #define HOST_ARCH         ARCH_X64
+#elif defined(__riscv) && (__riscv_xlen == 64)
+#define HOST_ARCH         ARCH_RV64
 #else
-#error "CFabric requires an ARM64 (AArch64) or x86-64 host"
+#error "CFabric requires an ARM64 (AArch64), x86-64, or RISC-V 64-bit host"
 #endif
 
 /* CLI Flags */
@@ -581,9 +584,13 @@ void     cf_pnr_allocate(int target_arch);
 
 void     cf_bitstream_emit_arm64(void);
 void     cf_bitstream_emit_x64(void);
+void     cf_bitstream_emit_rv64(void);
 uint32_t cf_bm_arm64_emit_stub(uint8_t *buf, uint32_t *main_bl_off, uint32_t *str_off_patch);
 void     cf_bm_x64_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
                              uint32_t entry_off, const uint8_t *str_pool, uint32_t str_len);
+void     cf_bm_rv64_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
+                              uint32_t entry_off, uint32_t init_off, bool has_init,
+                              const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
 void     cf_verilog_emit(int out_fd);
 
 int      cf_compile_pipeline(const char *src);

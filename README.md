@@ -1,8 +1,8 @@
 # CFabric
 
-**A ~260 KB (stripped `-Os`), dual-ISA (ARM64 & x86-64), zero-dependency FPGA-HLS C99 compiler, embeddable micro-JIT, Verilog-2001 RTL emitter, and bare-metal kernel compiler.**
+**A ~293 KB (stripped `-Os`), tri-ISA (ARM64, x86-64 & RV64), zero-dependency FPGA-HLS C99 compiler, embeddable micro-JIT, Verilog-2001 RTL emitter, and bare-metal kernel compiler.**
 
-Built as a sibling project to [PyFabric](../python), CFabric applies the exact same **zero-`malloc` flat 16-byte FPGA circuit netlist** architecture to **Synthesizable C99 + `libc` FFI** across **both ARM64 (AArch64) and x86-64 (SysV AMD64)** from a single zero-dependency C99 codebase.
+Built as a sibling project to [PyFabric](../python), CFabric applies the exact same **zero-`malloc` flat 16-byte FPGA circuit netlist** architecture to **Synthesizable C99 + `libc` FFI** across **ARM64 (AArch64), x86-64 (SysV AMD64) and RISC-V 64 (RV64IMAFD / LP64D)** from a single zero-dependency C99 codebase.
 
 ---
 
@@ -44,17 +44,17 @@ Measured via [`bench/benchmark_vs_clang.py`](bench/benchmark_vs_clang.py) using 
 
 | Dimension | **CFabric** | **TinyCC (`mob`)** | **Clang 21 (`-O3`)** |
 | :--- | :--- | :--- | :--- |
-| **Stripped Binary Size** | **261 KB (`-Os`) / 342 KB (`-O2`)** *(all 5 targets in 1 bin)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
+| **Stripped Binary Size** | **293 KB (`-Os`) / 374 KB (`-O2`)** *(all 6 targets in 1 bin)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
 | **C Standard Coverage** | Synthesizable C99 + virtual headers + `dlsym` `libc` | Full C99 / partial C11 + real SDK headers | Full C89/C99/C11/C17/C23 |
 | **Optimization Passes** | Const fold, magic-div `SMULH` SR, LVN & dominating Load-CSE + Store-to-Load Forwarding, LICM, DSP FMA/LEA fusion, hardware `fmin`/`fmax`/`popcnt`/`ctz` & FP literal pools, branchless MUX & netlist if-conversion, direct `&&`/`\|\|` short-circuit, selective loop-aware inlining, associative TRE accumulator loopify, counted-loop unrolling, 128-bit NEON/SSE SIMD auto-vectorizer, global-addr hoisting, cold-exit outlining, DCE, Exact-CFG Interval-Coloring PnR | Single-pass naive register/stack codegen | Full LLVM SSA, LICM, inlining, auto-vectorization |
-| **Targets in Single Binary** | ARM64 + x86-64 + Verilog-2001 + Bare-Metal (ARM64 EL1 & x86-64) | Single configured CPU | Multi-ISA (with external linker) |
-| **Embeddable In-Process JIT** | `libcfabric` (**~260 KB `-Os` / ~340 KB `-O2`**) | `libtcc` | LLVM OrcJIT (~tens of MB) |
+| **Targets in Single Binary** | ARM64 + x86-64 + RV64 + Verilog-2001 + Bare-Metal (ARM64 EL1, x86-64 Long Mode & RV64 M-Mode) | Single configured CPU | Multi-ISA (with external linker) |
+| **Embeddable In-Process JIT** | `libcfabric` (**~290 KB `-Os` / ~370 KB `-O2`**) | `libtcc` | LLVM OrcJIT (~tens of MB) |
 
 ---
 
 ## Four Ways to Use CFabric
 
-### 1. Standalone Dual-ISA C99 JIT Runner
+### 1. Standalone Tri-ISA C99 JIT Runner
 ```sh
 make          # builds native cfabric + libcfabric.dylib/.so
 make x64      # on Apple Silicon macOS, also builds cfabric-x64 + libcfabric-x64.dylib
@@ -66,9 +66,10 @@ make x64      # on Apple Silicon macOS, also builds cfabric-x64 + libcfabric-x64
 ./cfabric --stats examples/sort_quick.c
 arch -x86_64 ./cfabric-x64 --stats examples/sudoku_dlx.c
 
-# Inspect synthesized FPGA circuit netlist or emitted machine-code bitstream for either ISA
+# Inspect synthesized FPGA circuit netlist or emitted machine-code bitstream for any ISA
 ./cfabric --netlist --stats tests/programs/03_dsp_fusion.c
 ./cfabric --arch=x64 --disasm -e 'int add(int a, int b) { return a + b; }'
+./cfabric --arch=rv64 --netlist --disasm -e 'int add(int a, int b) { return a + b; }'
 ```
 
 ### 2. Embeddable Micro-JIT (`libcfabric`)
@@ -88,7 +89,7 @@ if (cf_compile("double saxpy(double a, const double *x, double *y, int n) { ... 
 verilator --lint-only -Wno-WIDTH --top-module poly_mac accel.v
 ```
 
-### 4. Bare-Metal Kernels for Both ARM64 EL1 & x86-64 Long Mode (`--bare-metal`)
+### 4. Bare-Metal Kernels for ARM64 EL1, x86-64 Long Mode & RISC-V 64 M-Mode (`--bare-metal`)
 ```sh
 # ARM64 EL1 kernel (688 B image with "ARM\x64" header, PL011 UART0 & PSCI shutdown)
 ./cfabric --bare-metal --arch=arm64 -o examples/cos_arm64.bin examples/cos_kernel_arm64.c
@@ -97,6 +98,11 @@ qemu-system-aarch64 -M virt -cpu cortex-a72 -m 128M -nographic -kernel examples/
 # x86-64 Long Mode kernel (5.2 KB Multiboot1 ELF32 -> 1 GB 2 MB page tables -> 64-bit Long Mode + COM1)
 ./cfabric --bare-metal --arch=x64 -o examples/cos_x64.elf examples/cos_kernel_x64.c
 qemu-system-x86_64 -nographic -no-reboot -kernel examples/cos_x64.elf
+
+# RISC-V 64 kernel (4.9 KB ELF64 EM_RISCV @ 0x80000000, M-mode stub parks secondary harts,
+# enables mstatus.FS, NS16550A UART0 @ 0x10000000, SiFive Test Finisher poweroff)
+./cfabric --bare-metal --arch=rv64 -o examples/cos_kernel_riscv64.elf examples/cos_kernel_riscv64.c
+qemu-system-riscv64 -M virt -bios none -nographic -kernel examples/cos_kernel_riscv64.elf
 ```
 
 ---
@@ -104,7 +110,7 @@ qemu-system-x86_64 -nographic -no-reboot -kernel examples/cos_x64.elf
 ## Supported Language Subset ("Synthesizable C99 + `libc` FFI")
 
 - **Types**: `void`, `bool`/`_Bool`, `char`, `short`, `int`, `long`, `long long`, `int8/16/32/64_t`, `uint8/16/32/64_t`, `size_t`, `float`, `double`, pointers (`T*`, `void*`, multi-level), fixed arrays (`T a[N]`, 2D arrays), `struct` & `union` (natural alignment, nesting, by-value assignment), designated initializers (`.field = v`, `[i] = v`), `enum`, `typedef`, function pointers (`int (*fp)(int, int)`, typedefs, tables, indirect calls & `libc` `qsort()` callbacks), `static` function-local variables, `goto` & labeled statements, `const`/`static`/`extern`/`inline`/`restrict`/`volatile`.
-- **Automatic `addr_taken` Escape Analysis**: Scalar locals never having `&x` taken live purely in pinned Flip-Flop registers (`x19`–`x28` / `d8`–`d15` on ARM64; `rbx`/`r12`–`r15` / `r8`–`r10` / leaf `xmm4`–`xmm11` on x86-64); `&local`, local arrays, and structs/unions live in aligned stack-frame memory.
+- **Automatic `addr_taken` Escape Analysis**: Scalar locals never having `&x` taken live purely in pinned Flip-Flop registers (`x19`–`x28` / `d8`–`d15` on ARM64; `rbx`/`r12`–`r15` / `r8`–`r10` / leaf `xmm4`–`xmm11` on x86-64; `s1`, `s2`–`s11` / `fs0`–`fs11` on RV64); `&local`, local arrays, and structs/unions live in aligned stack-frame memory.
 - **Preprocessor & Virtual Std Headers**: Object-like & function-like `#define F(a, b)` macros (with `#` stringification and `##` token pasting), `#undef`, `#ifdef`/`#ifndef`/`#if` (full constant integer expressions & `defined(...)`)/`#elif`/`#else`/`#endif`, `#include "local.h"`, and instant virtualized `<stdint.h>`, `<stdbool.h>`, `<stddef.h>`, `<limits.h>`, `<inttypes.h>`, `<math.h>`, `<stdio.h>`, `<stdlib.h>` (incl. `qsort`), `<string.h>`, `<time.h>`, `<cfabric/mmio.h>` backed by `dlsym` host `libc` FFI (supporting both Darwin ARM64 stack-varargs and SysV AMD64 `al = #xmm` varargs for `printf`/`snprintf`).
 - **Out of Scope (v1)**: Host `/usr/include` header parsing, variadic `#define` (`__VA_ARGS__`), bitfields, VLAs, compound literals, passing/returning `struct` by value across calls, `setjmp`/`longjmp`, and inline `asm`.
 
@@ -114,12 +120,13 @@ qemu-system-x86_64 -nographic -no-reboot -kernel examples/cos_x64.elf
 
 ```sh
 make && make x64
-make test   # Runs 15 ARM64 + 15 x86-64 differential tests vs clang -O2,
-            # libcfabric tests, Verilator RTL lint, and QEMU ARM64 + x86-64 boot tests!
-make bench  # Runs CFabric vs TinyCC vs Clang (-O0/-O3) across both ISAs
+make test   # Runs 15 ARM64 + 15 x86-64 differential tests vs clang -O2, libcfabric
+            # tests, Verilator RTL lint, QEMU ARM64 + x86-64 + RISC-V 64 boot tests,
+            # and a 24-kernel RV64 bare-metal differential suite vs clang -O2!
+make bench  # Runs CFabric vs TinyCC vs Clang (-O0/-O3) across both host ISAs
 ```
 
-See [`docs/architecture.md`](docs/architecture.md) for the IR, dual-ISA register partition, and lowering specification, and [`docs/performance.md`](docs/performance.md) for full CFabric vs. TinyCC vs. Clang benchmarks.
+See [`docs/architecture.md`](docs/architecture.md) for the IR, tri-ISA register partition, and lowering specification, and [`docs/performance.md`](docs/performance.md) for full CFabric vs. TinyCC vs. Clang benchmarks.
 
 ## License
 

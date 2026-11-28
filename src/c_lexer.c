@@ -932,6 +932,9 @@ void cf_lex_and_preprocess(const char *src) {
     define_macro("__CFABRIC__", "1");
     if (g_cf.target_arch == ARCH_ARM64) {
         define_macro("__aarch64__", "1");
+    } else if (g_cf.target_arch == ARCH_RV64) {
+        define_macro("__riscv", "1");
+        define_macro("__riscv_xlen", "64");
     } else {
         define_macro("__x86_64__", "1");
     }

@@ -1,5 +1,5 @@
-# CFabric — Dual-ISA (ARM64 & x86-64) FPGA-HLS C99 Compiler & Micro-JIT
-# Zero external dependencies. Supports macOS (ARM64 & x86-64/Rosetta) & Linux (ARM64 & x86-64).
+# CFabric — Tri-ISA (ARM64, x86-64 & RV64) FPGA-HLS C99 Compiler & Micro-JIT
+# Zero external dependencies. Supports macOS (ARM64 & x86-64/Rosetta) & Linux (ARM64, x86-64 & RV64).
 
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
@@ -14,8 +14,10 @@ CORE_SRCS := src/runtime.c \
              src/pnr.c \
              src/bitstream_arm64.c \
              src/bitstream_x64.c \
+             src/bitstream_rv64.c \
              src/bm_arm64.c \
              src/bm_x64.c \
+             src/bm_rv64.c \
              src/verilog.c
 
 CLI_SRCS := src/main.c $(CORE_SRCS)
@@ -83,6 +85,7 @@ test: all
 	python3 tests/run_tests.py
 	python3 tests/test_libcfabric.py
 	python3 tests/test_verilog_and_bm.py
+	python3 tests/test_rv64_qemu.py
 
 bench: all
 	python3 bench/benchmark_vs_clang.py

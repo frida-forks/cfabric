@@ -81,7 +81,7 @@ void cf_fabric_exec_enable(void) {
 void cf_fabric_flush_icache(void *ptr, size_t len) {
 #if defined(__APPLE__) && defined(__aarch64__)
     sys_icache_invalidate(ptr, len);
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(__riscv)
     __builtin___clear_cache((char *)ptr, (char *)ptr + len);
 #else
     (void)ptr;
@@ -174,6 +174,8 @@ int cf_compile_pipeline(const char *src) {
         cf_fabric_write_enable();
         if (g_cf.target_arch == ARCH_ARM64) {
             cf_bitstream_emit_arm64();
+        } else if (g_cf.target_arch == ARCH_RV64) {
+            cf_bitstream_emit_rv64();
         } else {
             cf_bitstream_emit_x64();
         }

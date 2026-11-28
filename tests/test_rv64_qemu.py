@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""RISC-V 64-bit (RV64IMAFD / LP64D) backend tests.
+
+Two layers:
+
+  1. Smoke-compile every program in tests/programs/ with `--arch=rv64`. Those use
+     printf/malloc, so they cannot run bare-metal, but the RV64 backend must accept
+     and lower all of them without cf_die.
+
+  2. Differential execution. tests/rv64/rv64_bodies.h holds 24 deterministic
+     checksum kernels. They are compiled twice: by CFabric into a bare-metal RV64
+     ELF (output over the QEMU virt NS16550A UART) and by clang -O2 for the host
+     (output over printf). The two outputs must match byte for byte.
+
+Bare-metal is the only option here: no RISC-V cross-compiler and no
+qemu-riscv64 user-mode emulator are required, only qemu-system-riscv64.
+"""
+import glob
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CF = os.path.join(ROOT, "cfabric")
+PROG_DIR = os.path.join(ROOT, "tests", "programs")
+RV64_DIR = os.path.join(ROOT, "tests", "rv64")
+QEMU = shutil.which("qemu-system-riscv64")
+
+
+def run(cmd, timeout=60):
+    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+
+
+def host_cc():
+    for name in ("clang", "cc", "gcc"):
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
+def test_smoke_compile():
+    print("\n=== RV64 Backend Smoke Compile (tests/programs) ===")
+    programs = sorted(glob.glob(os.path.join(PROG_DIR, "*.c")))
+    assert programs, "No test programs found!"
+    for path in programs:
+        name = os.path.basename(path)
+        r = run([CF, "--arch=rv64", "--stats", path])
+        assert r.returncode == 0, f"RV64 smoke compile failed for {name}: {r.stderr.strip()}"
+        assert "code=" in r.stderr, f"RV64 produced no code for {name}"
+        print(f"  [PASS] {name}")
+    print(f"[RV64] {len(programs)}/{len(programs)} compiled.")
+
+
+def test_differential():
+    print("\n=== RV64 Bare-Metal Differential Suite (24 kernels) ===")
+    cc = host_cc()
+    if not cc:
+        print("  [SKIP] no host C compiler (clang/cc/gcc) for the reference build")
+        return
+    if not QEMU:
+        print("  [SKIP] qemu-system-riscv64 not installed")
+        return
+
+    bm_src = os.path.join(RV64_DIR, "rv64_bm_main.c")
+    host_src = os.path.join(RV64_DIR, "rv64_host_main.c")
+
+    with tempfile.TemporaryDirectory() as td:
+        elf = os.path.join(td, "rv64_diff.elf")
+        ref = os.path.join(td, "rv64_diff_host")
+
+        r = run([CF, "--bare-metal", "--arch=rv64", "--stats", "-o", elf, bm_src])
+        assert r.returncode == 0, f"RV64 kernel build failed: {r.stderr}"
+        data = open(elf, "rb").read()
+        assert data[0:4] == b"\x7fELF", "missing ELF header"
+        assert int.from_bytes(data[0x12:0x14], "little") == 243, "not EM_RISCV"
+        assert int.from_bytes(data[0x18:0x20], "little") == 0x80000000, "bad entry point"
+        print(f"  [PASS] emitted RV64 differential kernel ({len(data)} bytes)")
+
+        r = run([cc, "-O2", "-std=c99", "-o", ref, host_src, "-lm"])
+        assert r.returncode == 0, f"host reference build failed: {r.stderr}"
+        ref_out = run([ref]).stdout
+
+        q = run([QEMU, "-M", "virt", "-bios", "none", "-m", "128M",
+                 "-nographic", "-kernel", elf], timeout=30)
+        bm_out = q.stdout
+
+        ref_lines = [l for l in ref_out.splitlines() if l.startswith("t") or l == "DONE"]
+        bm_lines = [l for l in bm_out.splitlines() if l.startswith("t") or l == "DONE"]
+        assert bm_lines and bm_lines[-1] == "DONE", (
+            f"RV64 kernel did not finish:\nstdout={bm_out!r}\nstderr={q.stderr!r}"
+        )
+        assert len(bm_lines) == len(ref_lines), (
+            f"line count mismatch: rv64={len(bm_lines)} host={len(ref_lines)}"
+        )
+
+        failures = 0
+        for want, got in zip(ref_lines, bm_lines):
+            if want == got:
+                print(f"  [PASS] {want}")
+            else:
+                print(f"  [FAIL] rv64={got!r} host={want!r}")
+                failures += 1
+        assert failures == 0, f"{failures} RV64 differential mismatch(es)"
+        print(f"[RV64] {len(ref_lines) - 1}/{len(ref_lines) - 1} checksums match clang -O2.")
+
+
+def main():
+    if not os.path.exists(CF):
+        print("cfabric binary not found; run `make` first")
+        sys.exit(1)
+    test_smoke_compile()
+    test_differential()
+    print("\nAll RV64 tests passed!")
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

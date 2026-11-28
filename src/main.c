@@ -41,20 +41,41 @@ static const char *op_name(uint8_t op) {
     return (op < OP_COUNT && names[op]) ? names[op] : "?";
 }
 
+static const char *arch_label(int arch) {
+    if (arch == ARCH_ARM64) return "ARM64";
+    if (arch == ARCH_RV64)  return "RV64";
+    return "x86-64";
+}
+
 static void fmt_reg(uint8_t reg, int arch, char *buf) {
     static const char *x64_gpr[16] = {
         "rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi",
         "r8","r9","r10","r11","r12","r13","r14","r15"
     };
+    static const char *rv_gpr[32] = {
+        "zero","ra","sp","gp","tp","t0","t1","t2",
+        "s0","s1","a0","a1","a2","a3","a4","a5",
+        "a6","a7","s2","s3","s4","s5","s6","s7",
+        "s8","s9","s10","s11","t3","t4","t5","t6"
+    };
+    static const char *rv_fpr[32] = {
+        "ft0","ft1","ft2","ft3","ft4","ft5","ft6","ft7",
+        "fs0","fs1","fa0","fa1","fa2","fa3","fa4","fa5",
+        "fa6","fa7","fs2","fs3","fs4","fs5","fs6","fs7",
+        "fs8","fs9","fs10","fs11","ft8","ft9","ft10","ft11"
+    };
     if (reg == REG_NONE)    { strcpy(buf, "-"); return; }
     if (reg == REG_SPILLED) { strcpy(buf, "SPILL"); return; }
     if (REG_IS_FP(reg)) {
-        if (arch == ARCH_ARM64) sprintf(buf, "d%u", (unsigned)REG_FP_NUM(reg));
-        else                    sprintf(buf, "xmm%u", (unsigned)REG_FP_NUM(reg));
+        unsigned fn = (unsigned)REG_FP_NUM(reg);
+        if (arch == ARCH_ARM64)     sprintf(buf, "d%u", fn);
+        else if (arch == ARCH_RV64) strcpy(buf, (fn < 32) ? rv_fpr[fn] : "?");
+        else                        sprintf(buf, "xmm%u", fn);
         return;
     }
-    if (arch == ARCH_ARM64) sprintf(buf, "x%u", (unsigned)reg);
-    else                    strcpy(buf, (reg < 16) ? x64_gpr[reg] : "?");
+    if (arch == ARCH_ARM64)     sprintf(buf, "x%u", (unsigned)reg);
+    else if (arch == ARCH_RV64) strcpy(buf, (reg < 32) ? rv_gpr[reg] : "?");
+    else                        strcpy(buf, (reg < 16) ? x64_gpr[reg] : "?");
 }
 
 static void dump_netlist(void) {
@@ -92,8 +113,8 @@ static void dump_netlist(void) {
 
 static void dump_disasm(void) {
     fprintf(stderr, "=== Emitted %s Bitstream (%u bytes) ===\n",
-            g_cf.target_arch == ARCH_ARM64 ? "ARM64" : "x86-64", g_cf.jit_len);
-    if (g_cf.target_arch == ARCH_ARM64) {
+            arch_label(g_cf.target_arch), g_cf.jit_len);
+    if (g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_RV64) {
         for (uint32_t off = 0; off + 4 <= g_cf.jit_len; off += 4) {
             uint32_t w = 0;
             memcpy(&w, g_cf.jit_buf + off, 4);
@@ -112,20 +133,20 @@ static void dump_disasm(void) {
 
 static void print_usage(void) {
     fprintf(stderr,
-        "CFabric — Dual-ISA (ARM64 & x86-64) FPGA-HLS C99 Compiler & Micro-JIT\n"
+        "CFabric — Tri-ISA (ARM64, x86-64 & RISC-V 64) FPGA-HLS C99 Compiler & Micro-JIT\n"
         "Usage: cfabric [options] <file.c> [prog_args...]\n"
         "       cfabric [options] -e \"<c_code>\"\n"
         "Options:\n"
-        "  --arch=arm64|x64   Target ISA (default: %s)\n"
-        "  --netlist          Print synthesized FPGA circuit netlist\n"
-        "  --disasm           Dump emitted machine-code hex bitstream\n"
-        "  --stats            Print compile/run telemetry\n"
-        "  --verilog          Emit Verilator-clean Verilog-2001 RTL\n"
-        "  --bare-metal       Emit bootable bare-metal kernel (-o path)\n"
-        "  -o <path>          Output file path\n"
-        "  -I <dir>           Add #include search directory\n"
-        "  -D NAME[=VAL]      Define macro\n",
-        HOST_ARCH == ARCH_ARM64 ? "arm64" : "x64");
+        "  --arch=arm64|x64|rv64  Target ISA (default: %s)\n"
+        "  --netlist              Print synthesized FPGA circuit netlist\n"
+        "  --disasm               Dump emitted machine-code hex bitstream\n"
+        "  --stats                Print compile/run telemetry\n"
+        "  --verilog              Emit Verilator-clean Verilog-2001 RTL\n"
+        "  --bare-metal           Emit bootable bare-metal kernel (-o path)\n"
+        "  -o <path>              Output file path\n"
+        "  -I <dir>               Add #include search directory\n"
+        "  -D NAME[=VAL]          Define macro\n",
+        HOST_ARCH == ARCH_ARM64 ? "arm64" : (HOST_ARCH == ARCH_RV64 ? "rv64" : "x64"));
 }
 
 int main(int argc, char **argv) {
@@ -156,6 +177,9 @@ int main(int argc, char **argv) {
         }
         if (strcmp(a, "--arch=x64") == 0 || strcmp(a, "--arch=x86_64") == 0 || strcmp(a, "--arch=x86-64") == 0) {
             g_cf.target_arch = ARCH_X64; continue;
+        }
+        if (strcmp(a, "--arch=rv64") == 0 || strcmp(a, "--arch=riscv64") == 0 || strcmp(a, "--arch=riscv") == 0) {
+            g_cf.target_arch = ARCH_RV64; continue;
         }
         if (strcmp(a, "-o") == 0 && i + 1 < argc) { out_path = argv[++i]; continue; }
         if (strcmp(a, "-e") == 0 && i + 1 < argc) {
@@ -250,7 +274,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    /* Mode 2: Bare-Metal Kernel Emission (ARM64 EL1 or x86-64 Long Mode) */
+    /* Mode 2: Bare-Metal Kernel Emission (ARM64 EL1, x86-64 Long Mode, or RISC-V 64 M-Mode) */
     if (g_cf.cli_flags & CLI_BARE_METAL) {
         if (!out_path) cf_die(0, "--bare-metal requires -o <output_path>");
         if (g_cf.target_arch == ARCH_ARM64) {
@@ -258,6 +282,13 @@ int main(int argc, char **argv) {
             if (!fp) cf_die(0, "cannot create '%s'", out_path);
             fwrite(g_cf.jit_buf, 1, g_cf.jit_len, fp);
             fclose(fp);
+        } else if (g_cf.target_arch == ARCH_RV64) {
+            if (g_cf.main_core_id < 0) cf_die(0, "--bare-metal requires main() or kmain()");
+            uint32_t init_off = (g_cf.init_core_id >= 0) ? g_cf.cores[g_cf.init_core_id].jit_offset : 0u;
+            cf_bm_rv64_write_elf(out_path, g_cf.jit_buf, g_cf.jit_len,
+                                 g_cf.cores[g_cf.main_core_id].jit_offset,
+                                 init_off, g_cf.init_core_id >= 0,
+                                 (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
         } else {
             if (g_cf.main_core_id < 0) cf_die(0, "--bare-metal requires main() or kmain()");
             cf_bm_x64_write_elf(out_path, g_cf.jit_buf, g_cf.jit_len,
@@ -266,7 +297,7 @@ int main(int argc, char **argv) {
         }
         if (g_cf.cli_flags & CLI_DUMP_STATS) {
             fprintf(stderr, "[CFabric Bare-Metal %s] compile=%.1f us | code=%u B | out=%s\n",
-                    g_cf.target_arch == ARCH_ARM64 ? "ARM64" : "x86-64",
+                    arch_label(g_cf.target_arch),
                     (double)g_cf.compile_ns / 1000.0, g_cf.jit_len, out_path);
         }
         return 0;
@@ -276,7 +307,7 @@ int main(int argc, char **argv) {
     if (g_cf.target_arch != HOST_ARCH) {
         if (g_cf.cli_flags & CLI_DUMP_STATS) {
             fprintf(stderr, "[CFabric Cross-%s] compile=%.1f us | code=%u B | live=%u mux=%u dsp=%u\n",
-                    g_cf.target_arch == ARCH_ARM64 ? "ARM64" : "x86-64",
+                    arch_label(g_cf.target_arch),
                     (double)g_cf.compile_ns / 1000.0, g_cf.jit_len,
                     g_cf.stat_nodes_live, g_cf.stat_mux_gates, g_cf.stat_dsp_fusions);
         }
@@ -311,7 +342,7 @@ int main(int argc, char **argv) {
         fprintf(stderr,
                 "[CFabric %s] compile=%.1f us | exec=%.3f ms | code=%u B | "
                 "nodes=%u live=%u dead=%u fold=%u dsp=%u mux=%u tail=%u\n",
-                g_cf.target_arch == ARCH_ARM64 ? "ARM64" : "x86-64",
+                arch_label(g_cf.target_arch),
                 (double)g_cf.compile_ns / 1000.0,
                 (double)g_cf.exec_ns / 1000000.0,
                 g_cf.jit_len, g_cf.node_count, g_cf.stat_nodes_live, g_cf.stat_dead_pruned,

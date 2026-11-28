@@ -96,10 +96,41 @@ def test_bare_metal_x64():
             print("  [SKIP] qemu-system-x86_64 not installed")
 
 
+def test_bare_metal_rv64():
+    print("\n=== Bare-Metal RISC-V 64-bit M-Mode Kernel Test ===")
+    src = os.path.join(ROOT, "examples", "cos_kernel_riscv64.c")
+    with tempfile.TemporaryDirectory() as td:
+        img = os.path.join(td, "cos_rv64.elf")
+        r = run([CF, "--bare-metal", "--arch=rv64", "--stats", "-o", img, src])
+        assert r.returncode == 0, f"bm rv64 build failed: {r.stderr}"
+        data = open(img, "rb").read()
+        assert data[0:4] == b"\x7fELF", "missing ELF header"
+        assert data[4] == 2, "not ELFCLASS64"
+        e_machine = int.from_bytes(data[0x12:0x14], "little")
+        e_entry = int.from_bytes(data[0x18:0x20], "little")
+        e_flags = int.from_bytes(data[0x30:0x34], "little")
+        assert e_machine == 243, f"not EM_RISCV (got {e_machine})"
+        assert e_entry == 0x80000000, f"unexpected entry point 0x{e_entry:x}"
+        assert e_flags == 0x4, f"not EF_RISCV_FLOAT_ABI_DOUBLE (got 0x{e_flags:x})"
+        print(f"  [PASS] emitted RV64 ELF64 (EM_RISCV) kernel ({len(data)} bytes)")
+
+        qemu = shutil.which("qemu-system-riscv64")
+        if qemu:
+            q = run([qemu, "-M", "virt", "-bios", "none", "-m", "128M",
+                     "-nographic", "-kernel", img], timeout=15)
+            assert "CFabric RISC-V 64-bit" in q.stdout and "sum=5050" in q.stdout, (
+                f"unexpected QEMU RISC-V output:\nstdout={q.stdout!r}\nstderr={q.stderr!r}"
+            )
+            print("  [PASS] qemu-system-riscv64 M-Mode boot & NS16550A serial output verified!")
+        else:
+            print("  [SKIP] qemu-system-riscv64 not installed")
+
+
 def main():
     test_verilog()
     test_bare_metal_arm64()
     test_bare_metal_x64()
+    test_bare_metal_rv64()
     print("\nAll Verilog & Bare-Metal tests passed!")
 
 

@@ -68,6 +68,17 @@ static const uint8_t ARM_VEC_PIN[4]   = { 32+4, 32+5, 32+6, 32+7 }; /* call-free
 static const uint8_t ARM_FP_COMB[16]  = { 32+16, 32+17, 32+18, 32+19, 32+20, 32+21, 32+22, 32+23,
                                           32+24, 32+25, 32+26, 32+27, 32+28, 32+29, 32+30, 32+31 };
 
+/* RISC-V 64 (LP64D) physical reg IDs: x0..x31, f0..f31 (encoded 32+f)
+ * Callee-saved Int Flip-Flops: s1(x9), s2..s11(x18..x27) (11 regs!)
+ * Int Comb:                    t3..t6(x28..x31), a4..a7(x14..x17) (8 regs)
+ * Callee-saved FP Flip-Flops:  fs0..fs1(f8..f9), fs2..fs11(f18..f27) (12 regs!)
+ * FP Comb:                     ft3..ft7(f3..f7), ft8..ft11(f28..f31) (9 regs) */
+static const uint8_t RV64_INT_PIN[11] = { 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27 };
+static const uint8_t RV64_INT_COMB[8] = { 28, 29, 30, 31, 14, 15, 16, 17 };
+static const uint8_t RV64_FP_PIN[12]  = { 32+8, 32+9, 32+18, 32+19, 32+20, 32+21,
+                                          32+22, 32+23, 32+24, 32+25, 32+26, 32+27 };
+static const uint8_t RV64_FP_COMB[9]  = { 32+3, 32+4, 32+5, 32+6, 32+7, 32+28, 32+29, 32+30, 32+31 };
+
 /* x86-64 physical reg IDs: 0=rax,1=rcx,2=rdx,3=rbx,4=rsp,5=rbp,6=rsi,7=rdi,8..15=r8..r15 */
 static const uint8_t X64_CALLEE_INT[5] = { 3, 12, 13, 14, 15 };
 static const uint8_t X64_CALLER_INT[3] = { 8, 9, 10 };
@@ -475,6 +486,49 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         core->num_fp_flops  = (uint16_t)max_fp_used;
         for (int k = 0; k < 7;  k++) active_int_comb[n_active_int_comb++] = ARM_INT_COMB[k];
         for (int k = 0; k < 16; k++) active_fp_comb[n_active_fp_comb++]   = ARM_FP_COMB[k];
+    } else if (target_arch == ARCH_RV64) {
+        /* RISC-V 64 (LP64D): interval-color hottest slots into s1..s11 (11) & fs0..fs11 (12) */
+        int max_int_used = 0, max_fp_used = 0;
+        for (uint16_t idx = 0; idx < core->num_locals; idx++) {
+            uint16_t s = slot_order[idx];
+            if (!slot_used[s]) continue;
+            if (core->flop_is_fp[s]) {
+                bool assigned = false;
+                for (int k = 0; k < 12; k++) {
+                    uint8_t r = RV64_FP_PIN[k];
+                    if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                              slot_first, slot_last, slot_used)) {
+                        core->flop_phys[s] = r;
+                        if (k + 1 > max_fp_used) max_fp_used = k + 1;
+                        assigned = true;
+                        break;
+                    }
+                }
+                if (!assigned) {
+                    core->flop_spill_idx[s] = (uint8_t)core->num_extra_flops++;
+                }
+            } else {
+                bool assigned = false;
+                for (int k = 0; k < 11; k++) {
+                    uint8_t r = RV64_INT_PIN[k];
+                    if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                              slot_first, slot_last, slot_used)) {
+                        core->flop_phys[s] = r;
+                        core->used_callee_mask |= (1u << r);
+                        if (k + 1 > max_int_used) max_int_used = k + 1;
+                        assigned = true;
+                        break;
+                    }
+                }
+                if (!assigned) {
+                    core->flop_spill_idx[s] = (uint8_t)core->num_extra_flops++;
+                }
+            }
+        }
+        core->num_int_flops = (uint16_t)max_int_used;
+        core->num_fp_flops  = (uint16_t)max_fp_used;
+        for (int k = 0; k < 8; k++) active_int_comb[n_active_int_comb++] = RV64_INT_COMB[k];
+        for (int k = 0; k < 9; k++) active_fp_comb[n_active_fp_comb++]   = RV64_FP_COMB[k];
     } else {
         /* x86-64: interval-color call-crossing int -> rbx, r12..r15 (5);
          * call-free int -> r8..r10 (+3) or rbx, r12..r15; call-free FP -> xmm4..xmm11 (8) */
@@ -666,7 +720,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                     bool safe = true;
                     /* Never coalesce across a call into a caller-saved register! */
                     if (s_call_pref[coal_end] > s_call_pref[i] &&
-                        !(target_arch == ARCH_ARM64 || (!REG_IS_FP(preg) && (core->used_callee_mask & (1u << preg))))) {
+                        !(target_arch == ARCH_ARM64 || target_arch == ARCH_RV64 ||
+                          (!REG_IS_FP(preg) && (core->used_callee_mask & (1u << preg))))) {
                         safe = false;
                     }
                     for (uint32_t k = start; safe && k < i; k++) {

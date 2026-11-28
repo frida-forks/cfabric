@@ -1,0 +1,134 @@
+# RISC-V 64-bit (RV64IMAFD / LP64D) Backend — Plan & Progress Tracker
+
+**Goal:** make CFabric Tri-ISA (ARM64 + x86-64 + RV64) without losing its zero-`malloc`, zero-dependency, single-binary design.
+**Decisions (confirmed):** baseline profile is universal `RV64IMAFD` (RV64GC). Flags are `--arch=rv64` and `--arch=riscv64` (also `--arch=riscv`). Zba/Zbb and RVV 1.0 are a later phase.
+**Test vehicle:** `qemu-system-riscv64` 11.1.3, bare-metal only: `qemu-system-riscv64 -M virt -bios none -nographic -kernel x.elf`. No RISC-V cross-compiler and no `qemu-riscv64` user-mode emulator is required (or installed).
+
+> **Status (2026-11-28): Phase A, B and C are complete and verified.** The backend builds at zero warnings, the full existing suite still passes, the bare-metal RV64 kernel boots under QEMU, and 24 differential checksum kernels produce results identical to `clang -O2`.
+
+---
+
+## 1. Progress checklist
+
+### Phase A — plumbing (done, verified)
+- [x] `src/cfabric_ir.h`: `ARCH_RV64 = 2`, RISC-V `HOST_ARCH` detection (`__riscv && __riscv_xlen == 64`), `cf_bitstream_emit_rv64()` and `cf_bm_rv64_write_elf()` prototypes.
+- [x] `src/runtime.c`: `__builtin___clear_cache` for `__riscv` hosts; dispatch to the RV64 emitter.
+- [x] `src/c_lexer.c`: defines `__riscv` and `__riscv_xlen=64` for the RV64 target.
+- [x] `src/main.c`: `--arch=rv64|riscv64|riscv`, `arch_label()`, RISC-V ABI register names in `--netlist`, 32-bit word dump for `--disasm`, RV64 `--bare-metal` path, updated usage text.
+- [x] `src/pnr.c`: RV64 dual-bank partition.
+  - 11 callee-saved int flops: `s1`, `s2..s11`.
+  - 12 callee-saved FP flops: `fs0..fs1`, `fs2..fs11`.
+  - Combinational pool: `t3..t6` + `a4..a7` (int), `ft3..ft7` + `ft8..ft11` (FP).
+  - Emitter scratch: `t0..t2` and `ft0..ft2`.
+  - Coalescing across calls is treated like ARM64 (all flops are callee-saved).
+- [x] `src/opt.c`: RV64 inline register limit (11) and LICM budgets (int < 10, FP < 11).
+- [x] `src/c_synth.c`: `try_synth_simd_for()` returns false for RV64 (no vector unit in the baseline).
+- [x] `Makefile`: adds `bitstream_rv64.c` and `bm_rv64.c` to `CORE_SRCS`, runs `tests/test_rv64_qemu.py` from `make test`, Tri-ISA header comment.
+
+### Phase B — backend (done, verified)
+- [x] `src/bitstream_rv64.c`: R/I/S/B/U/J/R4 encoders and the full opcode lowering. Every opcode the ARM64 emitter handles is covered except the 128-bit SIMD `OP_V*` set (intentionally unavailable); the `default:` case now calls `cf_die` instead of silently emitting nothing.
+- [x] `src/bm_rv64.c`: ELF64 `EM_RISCV` writer with an M-mode boot stub.
+
+### Phase C — build, test, document (done)
+- [x] **Build** with `make all x64` at zero warnings under `-O2 -Wall -Wextra -std=c99` (the unused `rv_ori` helper that triggered the last `-Wunused-function` warning was removed).
+- [x] Confirm the existing suite still passes: `make test` → 15/15 ARM64, 15/15 x86-64, libcfabric, Verilator lint, QEMU ARM64 + x86-64 boot. No behaviour change on the other two ISAs.
+- [x] `examples/cos_kernel_riscv64.c`: NS16550A UART at `0x10000000`, `cpu_poweroff()` via the SiFive Test Finisher, prints `CFabric RISC-V 64-bit Kernel booted!` and `sum=5050`.
+- [x] `tests/test_verilog_and_bm.py`: `test_bare_metal_rv64()` — ELF class/magic, `EM_RISCV` (243), entry `0x80000000`, `EF_RISCV_FLOAT_ABI_DOUBLE` (4), QEMU boot, serial output check.
+- [x] `tests/rv64/` + `tests/test_rv64_qemu.py`: see section 3.
+- [x] Binary size check (`-Oz`, `-Os`, `-O2`, stripped), compared with the pre-RV64 baselines.
+- [x] Update `README.md`, `docs/architecture.md` and `docs/performance.md` (Tri-ISA wording, sizes, RV64 register partition, lowering notes).
+- [x] Hardening: link-time `cf_die` guards for code+pool overruns past the string pool, string pool past the data arena, data arena past the stack top, and a boot-stub length assertion (`p <= 0x78`).
+
+### Phase D — optional follow-ups
+- [ ] `Zbb`/`Zba`: `cpop`, `ctz`, `sh1add`/`sh2add`/`sh3add`, `min`/`max`, replacing the SWAR sequences.
+- [ ] RVV 1.0 lowering of Brick #5 (`vsetivli`, `vle*.v`, `vfmacc.vv`, `vfredusum.vs`).
+- [ ] Native RV64 Linux JIT test (needs real hardware or a Linux guest under QEMU).
+- [ ] RV64 column in the benchmark harness (only worthwhile natively).
+- [ ] Variadic FP arguments: LP64D puts FP varargs in integer registers, and there is no way to exercise it in bare-metal. Needs native RV64 Linux.
+- [ ] Frameless leaf cores on RV64: `_emit_one_core_rv64` currently emits a frame even for leaf cores in the single-expression `-e` path, matching ARM64/x86-64 behaviour there, so this is a shared front-end attribute rather than an RV64 gap.
+
+---
+
+## 2. Design summary (what the code does)
+
+| Area | Choice |
+| :--- | :--- |
+| ABI | LP64D. Integer args `a0..a7`, FP args `fa0..fa7`, return in `a0` / `fa0`. |
+| Variadics | All variadic args go into integer registers (FP via `fmv.x.d` / `fmv.x.w`), then the stack. Unverified (no bare-metal printf). |
+| Arg setup | `OP_ARG` nodes are buffered and flushed at the call by `flush_pending_args()`. It does a parallel move with cycle breaking via `t1`, because `a4..a7` are also in the combinational pool. |
+| Frame | `[sp+0]=ra`, `[sp+8]=s0`, then saved `s*`, saved `fs*`, extra flops, spills, locals. Leaf functions with no frame emit only `ret`. |
+| Constants | ±2 KB `addi`, ±2 GB `lui+addiw`, otherwise a deduplicated 8-byte literal pool loaded via `auipc+ld`. FP constants use `auipc+fld/flw`. `+0.0` is `fmv.d.x zero`. |
+| Branches | One `B`-type instruction (±4 KB) in small cores (≤260 live nodes). Larger cores use inverted-branch plus `jal` (±1 MB). Out-of-range fixups abort loudly. |
+| MUX | Branchless XOR-mask for integers, short branch for FP. |
+| FP | `fadd/fsub/fmul/fdiv/fsqrt/fmin/fmax`, `fmadd` / `fnmsub` for the DSP ops, `fsgnj*` for neg/abs, `feq/flt/fle`, `fcvt.*` (RTZ for FP→int), inline `OP_FFLOOR`. |
+| popcnt / ctz | Portable SWAR sequences. `ctz(x) = popcnt((x & -x) - 1)`, which gives 64 for 0. |
+| Bare-metal | M-mode stub at `0x80000000`. It parks other harts, sets `mstatus.FS`, sets `sp=0x81000000`, zeroes globals at `0x80200000`, runs init and `kmain`, then writes `0x5555` to the SiFive Test Finisher at `0x100000`. Code starts at `0x80000080`; strings at `0x80180000`. |
+
+## 3. Verification (how it is proven)
+
+1. **Build:** `make clean && make all x64` → zero warnings.
+2. **Regression:** `make test` → full pass; no behaviour change on ARM64 or x86-64.
+3. **Smoke compile:** `tests/test_rv64_qemu.py` compiles all 15 files in `tests/programs/` with `--arch=rv64 --stats` (15/15, 392 B – 4824 B of code).
+4. **Bare-metal boot:** `tests/test_verilog_and_bm.py::test_bare_metal_rv64` boots the ELF and checks the serial output.
+5. **Differential execution in QEMU:** `tests/rv64/rv64_bodies.h` holds 24 deterministic checksum kernels. The same header is compiled by CFabric into a bare-metal RV64 ELF (output over the NS16550A UART) and by `clang -O2` for the host (output over `printf`); the outputs must match byte for byte. **24/24 match.** Coverage:
+   - arithmetic, shifts, 32/64-bit wraparound, signed/unsigned division and remainder
+   - division by constants (the Granlund-Montgomery `SMULH` strength-reduction path)
+   - MUX/ternary, loops, nested loops, `break`/`continue`, recursion, self tail calls
+   - `&local`, structs, unions, arrays of structs, pointer arithmetic, flat index math
+   - f32/f64, FMA, `fmin`/`fmax`/`sqrt`/`floor`/`fabs`, conversions in both directions, FP compares
+   - `popcnt`/`ctz`, width extensions and truncation, 32-bit wraparound
+   - globals with initializers (int, array, double), static function-local state, function pointers
+   - 10 integer args (2 spill to the stack), 16 params with 10 int + 6 double, 11 live integers + 3 doubles across calls
+   - Mandelbrot, Prime Sieve, Merge Sort, `switch` (dense/sparse/fallthrough), string literals and signed `char`
+   - 64 KB `.bss` + 8 KB `.data` image (exercises the `data_used > 2047` boot-stub path)
+6. **Disassembly spot-check:** `llvm-objdump` exists via `xcrun` but the Xcode build **has no RISC-V target**, so `--disasm` output is decoded with QEMU instead:
+   ```sh
+   qemu-system-riscv64 -M virt -bios none -nographic -kernel k.elf -d in_asm -D tb.log
+   ```
+   This prints every translated basic block (`auipc`/`addi`/`jal`/`bnez`/`fld`/…) and was used to confirm the boot stub and prologues.
+
+## 4. Known deviations (pre-existing, **not** RV64 backend bugs)
+
+Both reproduce identically on ARM64 and x86-64, so the RV64 backend faithfully mirrors the existing compiler. The differential bodies deliberately avoid them; they are tracked here so nobody blames the new backend.
+
+1. **`sizeof("string literal")` returns 8**, i.e. the pointer size, instead of the array length (`printf("%zu", sizeof("abcde"))` → `8` on every target). Fix belongs in `c_synth.c` (give a string-literal expression an array type with its known length).
+2. **`goto` to a label at the tail of a `for` body miscompiles.**
+   ```c
+   for (int i = 0; i < 10; i++) { if (i == 2) goto skip; h += i; skip: h ^= i << 8; }
+   ```
+   `clang` → `0x12b`, CFabric (ARM64, x86-64 and RV64) → `0xb35`. Backward `goto` is fine. Looks like a block-ordering/CFG issue where the label lands on the loop latch.
+
+Also worth knowing (compiler limits, unrelated to RV64): 2-D array decay (`mat[0]`, `&mat[0][0]`) is unsupported, at most 16 parameters/arguments, and `sizeof` of a string literal is wrong (item 1).
+
+## 5. Untested / unreachable by construction
+
+- **Native RV64 Linux JIT**: compiled in on RV64 hosts (`HOST_ARCH == ARCH_RV64`), but cannot be executed here.
+- **Variadic calls with FP arguments**: needs real `printf`-style externs, i.e. native RISC-V Linux. Note that FP *stack* arguments are unreachable anyway: LP64D has 8 FP argument registers and the front end caps calls at 16 arguments, so 8 int + 8 FP always fits in registers.
+- **Branch ranges beyond ±4 KB / ±1 MB**: guarded by explicit `cf_die` checks, not exercised.
+- **Zba/Zbb/RVV**: not implemented (see Phase D).
+
+## 6. Binary size
+
+Stripped `cfabric` (all targets in one binary, `cc -std=c99 -Wall -Wextra`, then `strip`):
+
+| Build | Before RV64 (`HEAD~`) | After RV64 |
+| :--- | :---: | :---: |
+| `-Oz` | 197 KB | **213 KB** |
+| `-Os` | 261 KB | **293 KB** |
+| `-O2` | 341 KB | **374 KB** |
+
+The +16…+33 KB is the third backend (`bitstream_rv64.c`, 1.6 KLOC) plus the RV64 ELF writer, and is reflected in `README.md`, `docs/architecture.md` and `docs/performance.md`.
+
+## 7. How to resume
+
+```sh
+cd /Users/lasarux/ai/projects/cfabric
+make clean && make all x64            # zero warnings
+make test                             # regression gate + RV64 suite
+python3 tests/test_rv64_qemu.py       # just the 15-program smoke + 24-kernel differential
+./cfabric --arch=rv64 --netlist --disasm -e 'int add(int a,int b){return a+b;}'
+./cfabric --bare-metal --arch=rv64 -o /tmp/k.elf examples/cos_kernel_riscv64.c
+qemu-system-riscv64 -M virt -bios none -nographic -kernel /tmp/k.elf
+```
+
+Related: the approved design is in the implementation plan artifact `riscv64_implementation_plan.md`. This file is the live tracker.
