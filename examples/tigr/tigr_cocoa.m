@@ -137,8 +137,8 @@ static int host_tigr_key_from_event(NSEvent *e) {
     case 53:          return  TK_ESCAPE;
     case 123:         return  TK_LEFT;
     case 124:         return  TK_RIGHT;
-    case 125:         return  TK_UP;
-    case 126:         return  TK_DOWN;
+    case 125:         return  TK_DOWN;    /* kVK_DownArrow */
+    case 126:         return  TK_UP;      /* kVK_UpArrow */
     case 54:          return  0;            /* compose/menu key: unmapped */
     case 56: case 60: return  TK_SHIFT;
     case 59: case 62: return  TK_CONTROL;
