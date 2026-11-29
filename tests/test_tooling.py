@@ -120,6 +120,30 @@ def main():
                 if not ok:
                     fails += 1
 
+        # Implicit declarations are rejected (C99) instead of miscompiling: the
+        # ABI needs the fixed/variadic split to place arguments correctly.
+        with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
+            f.write("int main(void){ return strlen(\"abc\") == 3 ? 0 : 1; }\n")
+            imp = f.name
+        with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
+            f.write("#include <string.h>\n"
+                    "int main(void){ return strlen(\"abc\") == 3 ? 0 : 1; }\n")
+            decl = f.name
+        try:
+            a = run([CF, imp])
+            ok = (a.returncode != 0 and "implicit declaration" in a.stderr)
+            print(f"  [{'PASS' if ok else 'FAIL'}] implicit declaration rejected")
+            if not ok:
+                fails += 1
+            b = run([CF, decl])
+            ok = (b.returncode == 0)
+            print(f"  [{'PASS' if ok else 'FAIL'}] declared function still compiles")
+            if not ok:
+                fails += 1
+        finally:
+            os.unlink(imp)
+            os.unlink(decl)
+
         # --disasm prints a hex bitstream.
         r = run([CF, "--disasm", src])
         ok = bool(re.search(r"^  [0-9a-f]{4}: ", r.stderr, re.M))

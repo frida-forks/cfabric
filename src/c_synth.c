@@ -1617,14 +1617,12 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
 
     int eid = find_extern(name);
     if (eid < 0) {
-        /* Allow implicit extern lookup if symbol is registered or in host libc */
-        if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)line, "too many extern symbols");
-        eid = (int)g_cf.extern_count++;
-        ExternFn *ef = &g_cf.externs[eid];
-        memset(ef, 0, sizeof(*ef));
-        strncpy(ef->name, name, 63);
-        ef->ret_type = make_type(TY_I64);
-        ef->is_variadic = 1;
+        /* Implicit declarations are invalid in C99 and cannot be lowered
+         * correctly: the ABI needs the fixed/variadic split to know which
+         * arguments go in registers and which on the stack. Guessing produced
+         * a call whose callee read a garbage register and segfaulted. */
+        cf_die((int)line, "implicit declaration of function '%s' "
+                          "(add its header or a prototype)", name);
     }
     ExternFn *ef = &g_cf.externs[eid];
     uint16_t coerced[16];
