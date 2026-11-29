@@ -75,21 +75,43 @@ def main():
                 print(f"         suite did not reach \"Passed\" (rc={hc.returncode})")
                 fails += 1
 
-        # determinism: the sensitive timing suite must hash identically twice
+        # golden frames: Libbet (freely licensed homebrew, roms/README.md)
+        # boots, renders its copyright/title screens, and must hash identically
+        # through both compilers, deterministically (CLI keys are all up).
+        for frames, want_hash in ((300, 0xc1b85b5d7fb20e92),
+                                  (600, 0x0d97c15248070ccc)):
+            hc = run([cc_bin, "--rom", os.path.join(GB, "roms", "libbet.gb"),
+                      "--frames", str(frames)])
+            cf = run([cf_bin, "-I", GB, os.path.join(GB, "gb_cli.c"),
+                      "--rom", os.path.join(GB, "roms", "libbet.gb"),
+                      "--frames", str(frames)])
+            ok = (hc.returncode == cf.returncode == 0 and
+                  hc.stdout == cf.stdout and
+                  ("hash=0x%016x" % want_hash) in hc.stdout)
+            tag = "PASS" if ok else "FAIL"
+            print(f"  [{tag}] libbet golden frames={frames}: "
+                  f"want 0x{want_hash:016x}")
+            if not ok:
+                print("         got:", hc.stdout.strip()[:160], "/",
+                      cf.stdout.strip()[:160])
+                fails += 1
+
+        # determinism: the timing suite hashes identically twice, JIT-to-JIT
         once = run([cf_bin, "-I", GB, os.path.join(GB, "gb_cli.c"),
                     "--rom", os.path.join(GB, "roms", "instr_timing.gb"),
                     "--cycles", "200000000", "--quiet"])
         twice = run([cf_bin, "-I", GB, os.path.join(GB, "gb_cli.c"),
                      "--rom", os.path.join(GB, "roms", "instr_timing.gb"),
                      "--cycles", "200000000", "--quiet"])
-        d = "[PASS]" if (once.stdout == twice.stdout and once.returncode == twice.returncode) else "[FAIL]"
+        d = "[PASS]" if (once.stdout == twice.stdout and
+                         once.returncode == twice.returncode) else "[FAIL]"
         print(f"  {d} determinism: instr_timing run twice through CFabric JIT")
         if d == "[FAIL]":
             fails += 1
-
     if fails:
-        print(f"\n{fails} gameboy test(s) FAILED")
-        return 1
+        if fails:
+            print(f"\n{fails} gameboy test(s) FAILED")
+            return 1
     print("  all Game Boy differential tests passed")
     return 0
 

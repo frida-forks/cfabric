@@ -1,14 +1,16 @@
 /* ============================================================================
  * GB_CLI.C — headless runner for the Game Boy core (tests and benchmarks).
  *
- *   ./gb_cli --rom path.gb [--cycles N] [--quiet]
+ *   ./gb_cli --rom path.gb [--cycles N] [--frames N] [--ppm out.ppm] [--quiet]
  *
- * Loads the ROM, runs until the cycle budget or a serial verdict, prints the
- * captured serial stream and a state hash, and exits with:
- *   0  serial said  "Passed"      1  serial said "Failed"
- *   2  neither (cycle budget reached)
- * The hash (FNV-1a over VRAM/WRAM/HRAM/OAM/registers/IF/IE/TIMA/PC/SP) is what
- * makes CFabric-vs-clang parity assertable byte-for-byte.
+ * --cycles: run a cycle budget (blargg suites; verdict over serial).
+ * --frames: run exactly N emulated frames (60.0988 Hz each), then stop — the
+ *           frame route for golden-frame parity and screenshots.
+ * --ppm:    write the final 160x144 framebuffer as a PPM (DMG palette).
+ * Exit codes: 0 serial said "Passed", 1 "Failed", 2 neither;
+ * with --frames the exit is always 0.
+ * The hash (FNV-1a over VRAM/WRAM/HRAM/OAM/IO/registers/clocks) makes
+ * CFabric-vs-clang parity assertable byte-for-byte.
  * ========================================================================== */
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +20,10 @@
 #include "gb_core.c"
 
 static uint8_t rombuf[1024 * 1024];
+
+static const uint8_t dmg_pal[4][3] = {
+    {0xE0, 0xF8, 0xD0}, {0x88, 0xC0, 0x70}, {0x34, 0x68, 0x56}, {0x08, 0x18, 0x20}
+};
 
 static unsigned long long gb_state_hash(void) {
     unsigned long long h = 0xcbf29ce484222325ULL;
@@ -42,18 +48,33 @@ static unsigned long long gb_state_hash(void) {
     return h;
 }
 
+static void write_ppm(const char *path) {
+    FILE *f = fopen(path, "wb");
+    int x, y;
+    if (!f) { printf("gb_cli: cannot write %s\n", path); return; }
+    fprintf(f, "P6\n160 144\n255\n");
+    for (y = 0; y < 144; y++)
+        for (x = 0; x < 160; x++) {
+            uint8_t s = gb_fb[y][x] & 3u;
+            fwrite(dmg_pal[s], 1, 3, f);
+        }
+    fclose(f);
+}
+
 int main(int argc, char **argv) {
-    const char *rom = NULL;
+    const char *rom = NULL, *ppm = NULL;
     long long cycles = 4000000000LL;
-    int quiet = 0, i;
+    long frames = -1;
+    int quiet = 0, i, v = 2;
     FILE *f;
 
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--rom") == 0 && i + 1 < argc) rom = argv[++i];
         else if (strcmp(argv[i], "--cycles") == 0 && i + 1 < argc) cycles = atoll(argv[++i]);
+        else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) frames = atol(argv[++i]);
+        else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) ppm = argv[++i];
         else if (strcmp(argv[i], "--quiet") == 0) quiet = 1;
-        else if (strcmp(argv[i], "--trace") == 0 && i + 1 < argc) gb_trace_left = (uint32_t)atol(argv[++i]);
-        else { printf("usage: gb_cli --rom x.gb [--cycles N] [--quiet]\n"); return 3; }
+        else { printf("usage: gb_cli --rom x.gb [--cycles N | --frames N] [--ppm out.ppm] [--quiet]\n"); return 3; }
     }
     if (!rom) { printf("usage: gb_cli --rom x.gb\n"); return 3; }
 
@@ -67,25 +88,21 @@ int main(int argc, char **argv) {
     }
 
     gb_reset();
-    {
-        int v = gb_run((uint64_t)cycles);
-        if (!quiet) {
-            printf("%s", (const char *)gb_serial);
-            printf("hash=0x%016llx cycles=%llu verdict=%d\n",
-                   gb_state_hash(), gb_cyc, v);
-            if (gb_trace_n) {
-                uint32_t ti, st2;
-                printf("trace:");
-                st2 = (gb_trace_n > 64) ? (gb_trace_n - 64) : 0;
-                for (ti = st2; ti < gb_trace_n; ti++) {
-                    if ((ti - st2) % 8 == 0) printf("\n");
-                    printf("%04X/%02X ", gb_trace_pc[ti & 255], gb_trace_op[ti & 255]);
-                }
-                printf("\n");
-            }
-            printf("final pc=0x%04X sp=0x%04X a=%02X f=%02X b=%02X c=%02X hl=%02X%02X if=%02X ie=%02X ime=%d halted=%d serial_len=%u\n",
-                   rPC, rSP, rA, rF, rB, rC, rH, rL, IF_REG, IE_REG, rIME, rHalted, gb_serial_len);
-        }
-        return v == 1 ? 0 : (v == -1 ? 1 : 2);
+    if (frames >= 0) {
+        long fr;
+        for (fr = 0; fr < frames; fr++) gb_run_frame();
+        v = 0;
+    } else {
+        v = gb_run((uint64_t)cycles);
     }
+
+    if (ppm) write_ppm(ppm);
+    if (!quiet) {
+        printf("%s", (const char *)gb_serial);
+        printf("hash=0x%016llx cycles=%llu verdict=%d\n",
+               gb_state_hash(), gb_cyc, v);
+        printf("final pc=0x%04X sp=0x%04X a=%02X f=%02X b=%02X c=%02X hl=%02X%02X if=%02X ie=%02X ime=%d halted=%d serial_len=%u\n",
+               rPC, rSP, rA, rF, rB, rC, rH, rL, IF_REG, IE_REG, rIME, rHalted, gb_serial_len);
+    }
+    return v == 1 ? 0 : (v == -1 ? 1 : (frames >= 0 ? 0 : 2));
 }

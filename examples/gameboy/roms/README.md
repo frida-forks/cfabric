@@ -5,7 +5,7 @@ at <https://github.com/retrio/gb-test-roms> (original home:
 <http://blargg.8bitalley.com/parodius/gb-tests/>). Author: Shay Green
 (blargg). The suites are freely redistributable per their own documentation
 (readme.txt); they are test utilities, not games, and are kept here only as
-regression inputs for `tests/test_gameboy.py`. Fetched 2026-11-29.
+regression inputs for `tests/test_gameboy.py`. Fetched 2026-11-29. SHA-256 for every file is listed below.
 
 ```
 fe61349cbaee10cc384b50f356e541c90d1bc380185716706b5d8c465a03cf89  cpu_instrs_01_special.gb
@@ -23,3 +23,17 @@ b28e1be5cd95f22bd1ecacdd33c6f03e607d68870e31a47b15a0229033d5ba2a  cpu_instrs_09_
 646067b3d6c79fda810e9c3f1cb7c0efd5abb0a7ac06437c54e65720c15d9925  instr_timing.gb
 791cb418fd054b482a6ada5017e2405b96c2373a0f3914c6b23afeee76fa98ce  mem_timing.gb
 ```
+
+## Libbet and the Magic Floor (phase-2 golden-frames ROM)
+
+`libbet.gb` v0.08 — (c) 2024 Damian Yerrick, **zlib license** (LICENSE.txt in
+this directory), source: <https://github.com/pinobatch/libbet>. An actual
+homebrew game (used for the interactive demo and golden-frame hashes), not a
+test suite.
+
+```
+3607412031c8287cf878299ce96e581e85b852dde703806343b95576fa3ff1a9  libbet.gb
+7bd353e765c8d32a7a048929d008e9bb17fa28d7ee4b619f80b67538e9bb82ff  LICENSE.txt
+```
+
+`GB_ROM=/path/to/rom.gb make demo-gameboy` runs any DMG ROM you provide.

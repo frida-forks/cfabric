@@ -28,6 +28,9 @@
 
 /* ---- register file ---- */
 static uint8_t  rA, rF, rB, rC, rD, rE, rH, rL;
+/* joypad: two groups, bit set = pressed (group selected by P1 bits 4/5) */
+static uint8_t  gb_keys_btn;                 /* A B Select Start -> bits 0,1,2,3 */
+static uint8_t  gb_keys_dpad;                /* Right Left Up Down -> bits 0,1,2,3 */
 static uint16_t rSP, rPC;
 static uint8_t  rIME;
 static uint8_t  rHalted;
@@ -59,6 +62,183 @@ static uint64_t gb_cyc;                      /* total T-cycles executed */
 #define IF_REG  io[0x0F]
 #define IE_REG  hram[127]
 
+
+/* ---- PPU (phase 2): scanline renderer ----
+ * Line = 456 T-cycles; modes: 2 at 0..79 (OAM), 3 at 80..251 (draw), 0 at
+ * 252+(hblank); lines 144..153 = mode 1 VBlank. A line is rendered when the
+ * hblank edge is crossed (one scanline latency, like real hardware where the
+ * pixels were still shifting out). STAT IRQs fire on entering mode 0/1/2 and
+ * on the LYC==LY edge, each gated by its STAT enable bit. Framebuffer holds
+ * raw shade indices 0..3 (DMG), converted to RGB by the cart/CLI. */
+static uint8_t  gb_ly;              /* 0..153 current scanline */
+static uint16_t gb_lline;           /* T-cycle inside line, 0..455 */
+static uint8_t  gb_vblank_fired;    /* set on the 143->144 edge */
+static uint16_t gb_wly;             /* window internal line counter */
+static uint8_t  gb_fb[144][160];
+
+static uint8_t  gb_read8(uint16_t a);
+static void     gb_write8(uint16_t a, uint8_t v);
+
+static uint8_t gb_stat_mode(void) {
+    if (gb_ly >= 144) return 1;
+    if (gb_lline < 80) return 2;
+    if (gb_lline < 252) return 3;
+    return 0;
+}
+
+static void gb_render_line(uint8_t ly) {
+    uint8_t lcdc = io[0x40];
+    uint8_t row[160];
+    uint8_t i, x;
+
+    if (!(lcdc & 0x80u)) {                          /* LCD off: white line */
+        for (x = 0; x < 160; x++) gb_fb[ly][x] = 0;
+        return;
+    }
+
+    /* --- background / window (color indices before BGP, for OBJ priority) --- */
+    for (x = 0; x < 160; x++) row[x] = 0;
+    if (lcdc & 0x01u) {
+        uint16_t mapbase = (lcdc & 0x08u) ? 0x1C00u : 0x1800u;
+        uint8_t  signed_map = !(lcdc & 0x10u);
+        uint8_t scy = io[0x42], scx = io[0x43];
+        uint16_t my = (uint16_t)(((scy + ly) & 0xFFu) >> 3);
+        uint8_t  finy = (uint8_t)(((scy + ly) & 7u));
+        uint8_t tlo = vram[(mapbase + my * 32u) & 0x1FFFu];
+        (void)tlo;
+        for (x = 0; x < 160; x++) {
+            uint16_t mx = (uint16_t)(((scx + x) & 0xFFu) >> 3);
+            uint8_t  finx = (uint8_t)(((scx + x) & 7u));
+            uint8_t  idx = vram[(mapbase + my * 32u + mx) & 0x1FFFu];
+            uint16_t taddr;
+            uint8_t  ta, tb, col;
+            if (signed_map) taddr = (uint16_t)(0x1000u + (int16_t)((int8_t)idx) * 16u);
+            else            taddr = (uint16_t)(idx * 16u);
+            ta = vram[(taddr + finy * 2u) & 0x1FFFu];
+            tb = vram[(taddr + finy * 2u + 1u) & 0x1FFFu];
+            col = (uint8_t)(((tb >> (7 - finx)) & 1u) << 1) | (uint8_t)((ta >> (7 - finx)) & 1u);
+            row[x] = col;
+        }
+    }
+
+    /* --- window overlay --- */
+    if ((lcdc & 0x20u) && ly >= io[0x4A] && io[0x4B] < 167u) {
+        uint16_t wmap = (lcdc & 0x40u) ? 0x1C00u : 0x1800u;
+        uint8_t  signed_map = !(lcdc & 0x10u);
+        uint16_t my = (uint16_t)(gb_wly >> 3);
+        uint8_t  finy = (uint8_t)(gb_wly & 7u);
+        for (x = 0; x < 160; x++) {
+            int wx = (int)io[0x4B] - 7;
+            int rx = (int)x - wx;
+            uint8_t idx, ta, tb, col;
+            uint16_t taddr;
+            if (rx < 0) continue;
+            idx = vram[(wmap + my * 32u + (uint16_t)(rx >> 3)) & 0x1FFFu];
+            if (signed_map) taddr = (uint16_t)(0x1000u + (int16_t)((int8_t)idx) * 16u);
+            else            taddr = (uint16_t)(idx * 16u);
+            ta = vram[(taddr + finy * 2u) & 0x1FFFu];
+            tb = vram[(taddr + finy * 2u + 1u) & 0x1FFFu];
+            row[x] = (uint8_t)((((tb >> (7 - (rx & 7))) & 1u) << 1) |
+                               ((ta >> (7 - (rx & 7))) & 1u));
+        }
+        gb_wly++;                                    /* hardware: one per drawn line */
+    }
+
+    /* apply BGP */
+    for (x = 0; x < 160; x++)
+        gb_fb[ly][x] = (uint8_t)((io[0x47] >> (row[x] * 2u)) & 3u);
+
+    /* --- sprites (first 10 in OAM order win; drawn back to front) --- */
+    if (lcdc & 0x02u) {
+        uint8_t picked[10][4];
+        int np = 0, h = (lcdc & 0x04u) ? 16 : 8, k;
+        for (i = 0; i < 40 && np < 10; i++) {
+            uint16_t oy = (uint16_t)(oam[i * 4] - 16u);
+            int dy = (int)ly - oy;
+            if (dy >= 0 && dy < h) {
+                picked[np][0] = oam[i * 4];
+                picked[np][1] = oam[i * 4 + 1];
+                picked[np][2] = oam[i * 4 + 2];
+                picked[np][3] = oam[i * 4 + 3];
+                np++;
+            }
+        }
+        for (k = np - 1; k >= 0; k--) {
+            uint8_t oy = picked[k][0], ox = picked[k][1];
+            uint8_t tile = picked[k][2], attr = picked[k][3];
+            uint8_t pal = (attr & 0x10u) ? io[0x49] : io[0x48];
+            int dy = (int)ly - ((int)oy - 16);
+            int rowoff = (attr & 0x40u) ? (h - 1 - dy) : dy;
+            uint16_t taddr = tile & (h == 16 ? 0xFEu : 0xFFu);
+            uint8_t ta, tb;
+            int px0 = (int)ox - 8, px;
+            if (h == 16 && rowoff >= 8) taddr = (uint16_t)((taddr & 0xFEu) | 1u);
+            rowoff &= 7u;
+            ta = vram[(taddr * 16u + rowoff * 2u) & 0x1FFFu];
+            tb = vram[(taddr * 16u + rowoff * 2u + 1u) & 0x1FFFu];
+            for (px = 0; px < 8; px++) {
+                int sx = px0 + px;
+                int bit = (attr & 0x20u) ? px : (7 - px);
+                uint8_t col;
+                if (sx < 0 || sx >= 160) continue;
+                col = (uint8_t)((((tb >> bit) & 1u) << 1) | ((ta >> bit) & 1u));
+                if (col == 0) continue;                      /* transparent */
+                if ((attr & 0x80u) && row[sx] != 0) continue; /* OBJ behind BG */
+                gb_fb[ly][sx] = (uint8_t)((pal >> (col * 2u)) & 3u);
+                row[sx] = 0;                                 /* sprite wins over other OBJs */
+            }
+        }
+    }
+}
+
+static void gb_ppu_cycle(void) {
+    uint8_t old_ly = gb_ly;
+    uint16_t old_lline = gb_lline;
+    uint8_t old_mode = gb_stat_mode();
+
+    gb_lline++;
+    if (gb_lline >= 456u) {
+        gb_lline = 0;
+        gb_ly++;
+        if (gb_ly == 144u) {
+            IF_REG = (uint8_t)(IF_REG | 1u);
+            if (io[0x41] & 0x10u) IF_REG = (uint8_t)(IF_REG | 2u);
+            gb_vblank_fired = 1;
+        }
+        if (gb_ly > 153u) { gb_ly = 0; gb_wly = 0; }
+    } else if (gb_ly < 144u) {
+        if (old_lline == 251u) {                             /* hblank edge */
+            if (io[0x41] & 0x08u) IF_REG = (uint8_t)(IF_REG | 2u);
+        }
+    }
+    /* mode-2 edge fires only on entry into a visible line */
+    if (gb_ly != old_ly && gb_ly < 144u) {
+        if (io[0x41] & 0x20u) IF_REG = (uint8_t)(IF_REG | 2u);
+        gb_lline = 0;                                        /* safety alignment */
+    }
+    /* render line when hblank edge crossed */
+    if (old_lline == 251u && gb_ly < 144u && old_mode != 0)
+        gb_render_line(gb_ly);
+    /* LYC compare edge */
+    if ((uint8_t)io[0x45] == gb_ly) {
+        if (!(io[0x41] & 0x40u)) {                           /* not yet latched */
+            io[0x41] = (uint8_t)(io[0x41] | 0x40u);
+            if (io[0x41] & 0x40u) {
+                if (((io[0x41] >> 6) & 1u)) IF_REG = (uint8_t)(IF_REG | 2u);
+            }
+        }
+    } else io[0x41] = (uint8_t)(io[0x41] & ~0x40u);
+}
+
+/* OAM DMA: FF46 write copies 160 bytes immediately. The 160-cycle bus stall
+ * is not modeled (documented). */
+static void gb_oam_dma(uint8_t page) {
+    int i;
+    uint16_t src = (uint16_t)(page << 8);
+    for (i = 0; i < 160; i++) oam[i] = gb_read8((uint16_t)(src + i));
+}
+
+/* window internal line resets when LY wraps */
 /* ---- timer ---- */
 static uint16_t divCnt;                      /* ticks every T-cycle; DIV = high byte */
 static uint8_t  tima, tma;
@@ -497,7 +677,15 @@ static uint8_t gb_read8(uint16_t a) {
         if (a == 0xFF05u) return tima;
         if (a == 0xFF07u) return (uint8_t)(io[7] | 0xF8u);
         if (a == 0xFF0Fu) return (uint8_t)(io[0x0Fu] | 0xE0u);
-        if (a == 0xFF00u) return 0xFFu;             /* joypad: no buttons held */
+        if (a == 0xFF44u) return gb_ly;
+        if (a == 0xFF41u)
+            return (uint8_t)((io[0x41] & 0x78u) | (gb_stat_mode()));
+        if (a == 0xFF00u) {                          /* joypad matrix */
+            uint8_t sel = io[0], out = 0x0Fu;
+            if (!(sel & 0x10u)) out &= (uint8_t)~gb_keys_btn;
+            if (!(sel & 0x20u)) out &= (uint8_t)~gb_keys_dpad;
+            return (uint8_t)(sel | 0xC0u | out);
+        }
         return io[a - 0xFF00u];
     }
     if (a == 0xFFFFu) return IE_REG;
@@ -534,6 +722,13 @@ static void gb_write8(uint16_t a, uint8_t v) {
         if (a == 0xFF04u) { divCnt = 0; return; }   /* writing DIV resets it */
         if (a == 0xFF05u) { tima = v; timaReload = 0; return; }
         if (a == 0xFF07u) { io[7] = (uint8_t)(v & 7u); return; }
+        if (a == 0xFF41u) { io[0x41] = (uint8_t)(v & 0x78u); return; }
+        if (a == 0xFF46u) { gb_oam_dma(v); io[0x46] = v; return; }
+        if (a == 0xFF40u) {
+            if (!(v & 0x80u)) { gb_ly = 0; gb_lline = 0; gb_wly = 0; }
+            io[0x40] = v;
+            return;
+        }
         if (a == 0xFF0Fu) { IF_REG = (uint8_t)(v & 0x1Fu); return; }
         io[a - 0xFF00u] = v;
         return;
@@ -544,8 +739,9 @@ static void gb_write8(uint16_t a, uint8_t v) {
 
 /* ---- timer: chunk-accumulated, per-T-cycle threshold semantics ---- */
 static void gb_tick(uint32_t cycles) {
-    uint32_t period;
+    uint32_t period, left = cycles;
     divCnt = (uint16_t)(divCnt + cycles);
+    while (left--) gb_ppu_cycle();
     if (!(io[7] & 4u)) {
         if (timaReload) {
             if (cycles >= timaReload) { tima = tma; timaReload = 0; }
@@ -644,7 +840,7 @@ static void gb_attach_rom(uint8_t *bytes, uint32_t size) {
 }
 
 static void gb_reset(void) {
-    int i;
+    int i, j;
     regp[0] = &rB; regp[1] = &rC; regp[2] = &rD; regp[3] = &rE;
     regp[4] = &rH; regp[5] = &rL; regp[6] = 0;   regp[7] = &rA;
     gb_build_tables();
@@ -660,6 +856,10 @@ static void gb_reset(void) {
     for (i = 0; i < 0x80; i++) io[i] = 0;
     IF_REG = 0xE1; IE_REG = 0;
     gb_cyc = 0;
+    gb_ly = 0; gb_lline = 0; gb_vblank_fired = 0; gb_wly = 0;
+    for (i = 0; i < 144; i++)
+        for (j = 0; j < 160; j++) gb_fb[i][j] = 0;
+    gb_keys_btn = 0; gb_keys_dpad = 0;
     gb_serial_len = 0;
     gb_serial[0] = 0;
 }
@@ -686,5 +886,17 @@ static int gb_run(uint64_t budget) {
     }
     return 0;
 }
+
+/* runs one frame: until the 143->144 edge (VBlank) or a generous budget */
+static void gb_run_frame(void) {
+    uint64_t start = gb_cyc;
+    gb_vblank_fired = 0;
+    do {
+        gb_step();
+        if (gb_vblank_fired) return;
+    } while (gb_cyc - start < 70224u + 64u);
+}
+
+/* total frames emulated is caller-visible via gb_vblank_fired / return */
 
 #endif /* GB_CORE_C */

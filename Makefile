@@ -45,7 +45,7 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test bench bench-rv64 bench-examples bench-compile demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong demo-juggler demo-juggler-ham
+.PHONY: all lib x64 clean test bench bench-rv64 bench-examples bench-compile demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong demo-juggler demo-juggler-ham demo-gameboy
 
 all: $(TARGET) $(LIB_TARGET)
 
@@ -155,6 +155,10 @@ tigr_cocoa: all examples/tigr/tigr_cocoa.m examples/tigr/tigr_host.h
 demo-juggler: tigr_cocoa
 	@echo "running the Juggler (ESC to quit)..."
 	./tigr_cocoa $(JUGGLER_PARTS) --cart examples/juggler/juggler_cart.c
+
+demo-gameboy: tigr_cocoa
+	@echo "running the Game Boy -- Libbet (arrows/X/Z/Return/Shift, ESC to quit)..."
+	./tigr_cocoa --include examples/gameboy/gb_core.c --cart examples/gameboy/gb_cart.c
 
 # The same render, quantised to 15 levels per channel with a 2x2 ordered dither,
 # i.e. roughly what a 4-bit-per-channel HAM-6 display could show.

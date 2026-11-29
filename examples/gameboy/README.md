@@ -6,9 +6,29 @@ translation unit (`gb_core.c`, no stdio/malloc) included by both a headless CLI
 (`gb_cli.c`) and (phase 2) a tigr cart. Dispatch is a function-pointer table,
 the shape `bench/gb_dispatch_spike.c` proved clears realtime by ~200×.
 
+## Phase 2: it plays
+
+The scanline PPU (background, window, 8x8/8x16 sprites with DMG priority and
+flip attributes, BGP/OBP palettes), STAT/LYC interrupt edges, OAM DMA and the
+joypad matrix are live, and the core boots **Libbet and the Magic Floor**
+(zlib-licensed homebrew) at a locked 60 fps in a Cocoa window:
+
+```sh
+make demo-gameboy              # arrows + X/Z + Return/Shift
+GB_ROM=/other/rom.gb make demo-gameboy
+```
+
+Render cost measured from the window title: **~0.9-2.2 ms/frame** against the
+60 Hz cap. Keyboard: arrow keys are the D-pad, X = A, Z = B, Return = Start,
+Shift = Select; `GB_ROM` (via the getenv FFI) selects any other DMG ROM.
+Golden frames: 300/600-frame attract-loop runs hash identically through clang
+and CFabric, deterministically (pinned in tests/test_gameboy.py).
+
 ## Status
 
-**12 of 13 blargg hardware suites pass** through both compilers:
+**12 of 13 blargg hardware suites pass** through both compilers -- now with
+the PPU live, the core still renders the suites' screens and matches cycle
+counts:
 
 | suite | verdict |
 | :--- | :--- |
@@ -49,7 +69,7 @@ CPU-semantics bugs were fixed.
 - STOP behaves like HALT. No joypad input is sampled (reads return 0xFF).
 - No PPU, no APU: their registers are plain RAM that reads back.
 
-## Provenance
+## Provenance (blargg suites)
 
 Only freely redistributable test ROMs are vendored — see
 [`roms/README.md`](roms/README.md) for source, author (Shay Green / blargg)
