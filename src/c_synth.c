@@ -6091,6 +6091,7 @@ void cf_synth_program(void) {
             GlobalVar *gv = &g_cf.globals[g_cf.global_count++];
             memset(gv, 0, sizeof(*gv));
             strncpy(gv->name, name, 47);
+            gv->is_static = is_stat ? 1 : 0;
 
             /* Parse optional initializer first if unsized array `int a[] = {1,2,3};` */
             uint32_t al = cf_type_align(ty);

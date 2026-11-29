@@ -74,6 +74,7 @@
 #define CLI_ZBB           (1u << 6)   /* RV64 only: use Zbb (cpop/ctz) instead of SWAR */
 #define CLI_WASM_NAMES    (1u << 7)   /* emit the wasm "name" custom section */
 #define CLI_EMIT_ONLY     (1u << 8)   /* native: emit but do not execute (tooling/triage) */
+#define CLI_LINK          (1u << 9)   /* multiple sources: separate compilation + link */
 
 /* ============================================================================
  * Token Struct (16 bytes)
@@ -463,6 +464,7 @@ typedef struct {
     uint32_t data_off;
     uint32_t byte_size;
     uint8_t  has_init;
+    uint8_t  is_static;    /* file-scope `static`: not a link-visible symbol */
     int64_t  init_val;
 } GlobalVar;
 
@@ -570,6 +572,8 @@ typedef struct {
     uint8_t  *jit_slab_cur;
     uint8_t  *jit_buf;
     uint32_t  jit_len;
+    uint32_t  jit_base_off;    /* link mode: where this TU's code starts in jit_buf */
+    uint32_t  data_base;       /* link mode: where this TU's data starts in data_arena */
     uint8_t  *data_arena;
 
     /* Compilation Config & Telemetry */
@@ -599,6 +603,20 @@ int      cf_fabric_init(void);
 void     cf_fabric_write_enable(void);
 void     cf_fabric_exec_enable(void);
 void     cf_fabric_flush_icache(void *ptr, size_t len);
+
+/* --- Separate compilation / link mode (CLI_LINK) --- */
+void     cf_link_begin(void);
+int      cf_link_active(void);
+uint32_t cf_link_data_end(void);
+uint32_t cf_link_reloc_count(void);
+void     cf_link_set_data_end(uint32_t end);
+void     cf_link_add_sym(const char *name, int is_code, uint32_t value);
+void    *cf_link_lookup(const char *name);
+void     cf_link_record_reloc(uint32_t patch_off, const char *name);
+void     cf_link_note_init(uint32_t jit_off);
+int      cf_link_finalize(void);
+void     cf_link_run_inits(void);
+void    *cf_resolve_extern_quiet(const char *name);
 int64_t  cf_now_ns(void);
 void     cf_die(int line, const char *fmt, ...);
 void    *cf_resolve_extern(const char *name);

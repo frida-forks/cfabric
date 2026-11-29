@@ -100,6 +100,7 @@ test: all x64
 	python3 tests/test_tooling.py
 	python3 tests/test_parallel.py
 	python3 tests/test_varargs.py
+	python3 tests/test_link.py
 	python3 tests/fuzz_diff.py --cases 6 --seed 20261129 --targets native,wasm
 
 # Random differential fuzzing (UB-free generated C, clang as the oracle).
@@ -121,6 +122,13 @@ bench: all
 doom-progress: all
 	@test -n "$(DOOM_SRC)" || { echo "set DOOM_SRC=/path/to/doomgeneric"; exit 1; }
 	python3 tools/doom_triage.py --doom "$(DOOM_SRC)"
+
+# Separate compilation: link the whole engine (M2).  DOOM_LINK_RUN=1 also runs
+# it, which without an IWAD executes the startup sequence and stops at the
+# missing WAD.  See docs/doom.md.
+doom-link: all
+	@test -n "$(DOOM_SRC)" || { echo "set DOOM_SRC=/path/to/doomgeneric"; exit 1; }
+	python3 tools/doom_link.py --doom "$(DOOM_SRC)" $(if $(DOOM_LINK_RUN),--run,)
 
 # CFabric --parallel vs gcc -fopenmp on the shared benchmark kernels.
 #   make bench-par            # 5 reps, all CPUs

@@ -158,6 +158,15 @@ static void a_mov_imm64(uint32_t rd, uint64_t val) {
     }
 }
 
+/* Always four instructions, unlike a_mov_imm64() which drops zero chunks.
+ * Link relocations patch all four immediates in place. */
+static void a_mov64_placeholder(uint32_t rd) {
+    emit32(0xD2800000u | rd);   /* movz rd, #0, lsl 0  */
+    emit32(0xF2A00000u | rd);   /* movk rd, #0, lsl 16 */
+    emit32(0xF2C00000u | rd);   /* movk rd, #0, lsl 32 */
+    emit32(0xF2E00000u | rd);   /* movk rd, #0, lsl 48 */
+}
+
 static void a_add_imm(uint32_t rd, uint32_t rn, uint32_t imm) {
     if (imm == 0 && rd == rn) return;
     if (imm <= 4095) {
@@ -964,7 +973,8 @@ static void emit_one_core_arm64(IPCore *core) {
         case OP_GLOB_ADDR: {
             uint32_t rd = dst_int_reg(n, 8);
             uint64_t addr = is_bm ? (0x41000000ULL + (uint64_t)(uint32_t)n->imm)
-                                  : ((uint64_t)(uintptr_t)g_cf.data_arena + (uint64_t)(uint32_t)n->imm);
+                                  : ((uint64_t)(uintptr_t)g_cf.data_arena +
+                                     (uint64_t)g_cf.data_base + (uint64_t)(uint32_t)n->imm);
             a_mov_imm64(rd, addr);
             store_int_dst(n, rd);
             break;
@@ -977,6 +987,12 @@ static void emit_one_core_arm64(IPCore *core) {
                 a_mov_imm64(16, 0x41001008ULL);
                 emit32(0xF9400000u | (16u << 5) | rd); /* ldr rd, [x16] */
                 a_add_imm(rd, rd, (uint32_t)n->imm);
+            } else if (cf_link_active()) {
+                uint64_t addr = (uint64_t)(uintptr_t)g_cf.data_arena +
+                                (uint64_t)g_cf.data_base +
+                                (uint64_t)((g_cf.data_used + 15u) & ~15u) +
+                                (uint64_t)(uint32_t)n->imm;
+                a_mov_imm64(rd, addr);
             } else {
                 uint64_t addr = (uint64_t)(uintptr_t)g_cf.str_pool + (uint64_t)(uint32_t)n->imm;
                 a_mov_imm64(rd, addr);
@@ -988,6 +1004,17 @@ static void emit_one_core_arm64(IPCore *core) {
             uint32_t rd = dst_int_reg(n, 8);
             if (n->aux == 1) {
                 ExternFn *ef = &g_cf.externs[n->imm];
+                bool link = cf_link_active();
+                if (!ef->resolved_addr && link) {
+                    ef->resolved_addr = cf_link_lookup(ef->name);
+                    if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern_quiet(ef->name);
+                    if (!ef->resolved_addr) {
+                        cf_link_record_reloc(s_off, ef->name);
+                        a_mov64_placeholder(rd);
+                        store_int_dst(n, rd);
+                        break;
+                    }
+                }
                 if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
                 if (!ef->resolved_addr && g_cf.target_arch == HOST_ARCH) {
                     cf_die(0, "unresolved external symbol '%s'", ef->name);
@@ -1228,6 +1255,23 @@ static void emit_one_core_arm64(IPCore *core) {
         case OP_EXTERN_CALL: {
             ExternFn *ef = &g_cf.externs[n->imm];
             if (is_bm) cf_die(0, "extern call '%s' not available in --bare-metal mode", ef->name);
+            if (cf_link_active()) {
+                if (!ef->resolved_addr) {
+                    ef->resolved_addr = cf_link_lookup(ef->name);
+                    if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern_quiet(ef->name);
+                }
+                if (ef->resolved_addr) {
+                    a_mov_imm64(16, (uint64_t)(uintptr_t)ef->resolved_addr);
+                } else {
+                    cf_link_record_reloc(s_off, ef->name);
+                    a_mov64_placeholder(16);
+                }
+                emit32(0xD63F0200u); /* blr x16 */
+                if (vararg_stack > 0) { a_add_imm(31, 31, vararg_stack); vararg_stack = 0; }
+                if (is_fp) { uint32_t dd = dst_fp_reg(n, 0); a_fmov_reg(dd, 0, is_f32); store_fp_dst(n, dd); }
+                else if (n->reg != REG_NONE) { uint32_t rd = dst_int_reg(n, 8); a_mov_reg(rd, 0); store_int_dst(n, rd); }
+                break;
+            }
             if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
             if (!ef->resolved_addr && g_cf.target_arch == HOST_ARCH) {
                 cf_die(0, "unresolved external symbol '%s'", ef->name);
@@ -1456,7 +1500,7 @@ static void emit_one_core_arm64(IPCore *core) {
 }
 
 void cf_bitstream_emit_arm64(void) {
-    s_off         = 0;
+    s_off         = cf_link_active() ? g_cf.jit_base_off : 0;
     s_fix_cnt     = 0;
     s_fp_pool_cnt = 0;
 

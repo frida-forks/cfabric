@@ -148,6 +148,7 @@ static void print_usage(void) {
         "  --disasm               Dump emitted machine-code hex bitstream\n"
         "  --stats                Print compile/run telemetry\n"
         "  --emit-only            Compile and emit, then stop before running (native)\n"
+        "  --link a.c b.c ...     Compile each file separately and link them (ARM64)\n"
         "  --parallel[=N]         Split eligible loops across N threads (default: all CPUs)\n"
         "  --par-unroll[=N]       Force spatial unroll (N lanes, no threads; testing)\n"
         "  --verilog              Emit Verilator-clean Verilog-2001 RTL\n"
@@ -156,6 +157,120 @@ static void print_usage(void) {
         "  -I <dir>               Add #include search directory\n"
         "  -D NAME[=VAL]          Define macro\n",
         HOST_ARCH == ARCH_ARM64 ? "arm64" : (HOST_ARCH == ARCH_RV64 ? "rv64" : "x64"));
+}
+
+static int load_source(const char *path) {
+    const char *slash = strrchr(path, '/');
+    if (slash) {
+        size_t dl = (size_t)(slash - path);
+        if (dl >= sizeof(g_cf.base_dir)) dl = sizeof(g_cf.base_dir) - 1;
+        memcpy(g_cf.base_dir, path, dl);
+        g_cf.base_dir[dl] = '\0';
+    }
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "cfabric: cannot open '%s'\n", path);
+        return -1;
+    }
+    ssize_t n = read(fd, g_cf.src_buf, SRC_BUF_SIZE - 1);
+    close(fd);
+    if (n < 0) n = 0;
+    g_cf.src_buf[n] = '\0';
+    return 0;
+}
+
+/* Separate compilation: every input is compiled on its own and appended to
+ * the JIT slab / data arena, then the recorded cross-TU references are
+ * resolved and patched.  This is what turns 80 Doom TUs into one program. */
+static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog_start) {
+    int64_t t0 = cf_now_ns();
+
+    if (g_cf.target_arch != HOST_ARCH || HOST_ARCH != ARCH_ARM64) {
+        fprintf(stderr, "cfabric: --link is implemented for ARM64 hosts only\n");
+        return 1;
+    }
+    if (g_cf.cli_flags & (CLI_BARE_METAL | CLI_VERILOG)) {
+        fprintf(stderr, "cfabric: --link cannot be combined with --bare-metal/--verilog\n");
+        return 1;
+    }
+
+    cf_link_begin();
+    g_cf.jit_len = 0;
+    int main_off = -1;
+
+    for (int i = 0; i < n_inputs; i++) {
+        if (load_source(inputs[i]) != 0) return 1;
+
+        g_cf.jit_base_off = g_cf.jit_len;
+        g_cf.data_base    = cf_link_data_end();
+
+        cf_compile_pipeline(g_cf.src_buf);
+
+        /* Publish this TU's externally visible symbols.  `static` functions and
+         * objects are invisible to other TUs, so they must not enter the table
+         * (Doom has many file-local helpers with identical names). */
+        for (uint32_t c = 0; c < g_cf.core_count; c++) {
+            IPCore *co = &g_cf.cores[c];
+            if (co->is_defined && !co->is_static)
+                cf_link_add_sym(co->name, 1, co->jit_offset);
+        }
+        for (uint32_t gi = 0; gi < g_cf.global_count; gi++) {
+            GlobalVar *gv = &g_cf.globals[gi];
+            if (gv->is_static || strncmp(gv->name, "__sl_", 5) == 0) continue;
+            cf_link_add_sym(gv->name, 0, g_cf.data_base + gv->data_off);
+        }
+        if (g_cf.main_core_id >= 0) main_off = (int)g_cf.cores[g_cf.main_core_id].jit_offset;
+        if (g_cf.init_core_id >= 0) cf_link_note_init(g_cf.cores[g_cf.init_core_id].jit_offset);
+
+        /* Strings go into the arena after this TU's globals: the compiler's
+         * str_pool is reset for the next TU, so they cannot stay there. */
+        uint32_t str_off  = (g_cf.data_used + 15u) & ~15u;
+        uint32_t tu_end   = str_off + g_cf.str_used;
+        if ((uint64_t)g_cf.data_base + tu_end >= DATA_ARENA_SIZE) {
+            cf_die(0, "link: data arena overflow (%u TUs, %u bytes)",
+                   (unsigned)n_inputs, (unsigned)(g_cf.data_base + tu_end));
+        }
+        if (g_cf.str_used > 0) {
+            memcpy(g_cf.data_arena + g_cf.data_base + str_off, g_cf.str_pool, g_cf.str_used);
+        }
+        cf_link_set_data_end(g_cf.data_base + ((tu_end + 15u) & ~15u));
+    }
+
+    int unresolved = cf_link_finalize();
+    if (unresolved > 0) {
+        fprintf(stderr, "cfabric: %d undefined symbol%s across %d translation unit%s\n",
+                unresolved, unresolved == 1 ? "" : "s",
+                n_inputs, n_inputs == 1 ? "" : "s");
+        return 1;
+    }
+
+    cf_fabric_exec_enable();
+    cf_fabric_flush_icache(g_cf.jit_buf, g_cf.jit_len);
+
+    int64_t t1 = cf_now_ns();
+    if (g_cf.cli_flags & CLI_DUMP_STATS) {
+        fprintf(stderr, "[CFabric link] %d TUs | code=%u B | data=%u B | relocs=%u | compile=%.1f us\n",
+                n_inputs, g_cf.jit_len, cf_link_data_end(), cf_link_reloc_count(),
+                (double)(t1 - t0) / 1000.0);
+    }
+    if (g_cf.cli_flags & CLI_EMIT_ONLY) return 0;
+
+    if (main_off < 0) {
+        fprintf(stderr, "cfabric: linked program has no main()\n");
+        return 1;
+    }
+
+    cf_link_run_inits();
+
+    int p_argc = 1 + (argc - prog_start);
+    char *p_argv[64];
+    int pi = 0;
+    p_argv[pi++] = (char *)inputs[0];
+    for (int i = prog_start; i < argc && pi < 63; i++) p_argv[pi++] = argv[i];
+    p_argv[pi] = NULL;
+
+    int (*entry)(int, char **) = (int (*)(int, char **))(void *)(g_cf.jit_buf + main_off);
+    return entry(p_argc, p_argv);
 }
 
 int main(int argc, char **argv) {
@@ -169,13 +284,22 @@ int main(int argc, char **argv) {
     const char *input_arg = NULL;
     const char *out_path  = NULL;
     int prog_arg_start    = argc;
+    char *link_inputs[256];
+    int   link_count = 0;
+    bool  link_mode = false;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
+        if (link_mode && strcmp(a, "--") == 0) { prog_arg_start = i + 1; break; }
+        if (link_mode && a[0] != '-') {
+            if (link_count < 256) link_inputs[link_count++] = argv[i];
+            continue;
+        }
         if (input_arg != NULL) {
             prog_arg_start = i;
             break;
         }
+        if (strcmp(a, "--link") == 0) { link_mode = true; continue; }
         if (strcmp(a, "--netlist") == 0)    { g_cf.cli_flags |= CLI_DUMP_NETLIST; continue; }
         if (strcmp(a, "--disasm") == 0)     { g_cf.cli_flags |= CLI_DUMP_DISASM;  continue; }
         if (strcmp(a, "--stats") == 0)      { g_cf.cli_flags |= CLI_DUMP_STATS;   continue; }
@@ -257,6 +381,14 @@ int main(int argc, char **argv) {
         input_arg = a;
     }
 
+    if (link_mode && link_count > 0) {
+        if (cf_fabric_init() != 0) {
+            fprintf(stderr, "cfabric: failed to initialize JIT fabric\n");
+            return 1;
+        }
+        return run_link(link_inputs, link_count, argc, argv,
+                        prog_arg_start < argc ? prog_arg_start : argc);
+    }
     if (!input_arg) {
         print_usage();
         return 1;
@@ -271,23 +403,7 @@ int main(int argc, char **argv) {
         strncpy(g_cf.src_buf, input_arg, SRC_BUF_SIZE - 1);
         g_cf.src_buf[SRC_BUF_SIZE - 1] = '\0';
     } else {
-        /* Extract directory of input file for local #include "..." */
-        const char *slash = strrchr(input_arg, '/');
-        if (slash) {
-            size_t dl = (size_t)(slash - input_arg);
-            if (dl >= sizeof(g_cf.base_dir)) dl = sizeof(g_cf.base_dir) - 1;
-            memcpy(g_cf.base_dir, input_arg, dl);
-            g_cf.base_dir[dl] = '\0';
-        }
-        int fd = open(input_arg, O_RDONLY);
-        if (fd < 0) {
-            fprintf(stderr, "cfabric: cannot open '%s'\n", input_arg);
-            return 1;
-        }
-        ssize_t n = read(fd, g_cf.src_buf, SRC_BUF_SIZE - 1);
-        close(fd);
-        if (n < 0) n = 0;
-        g_cf.src_buf[n] = '\0';
+        if (load_source(input_arg) != 0) return 1;
     }
 
     cf_compile_pipeline(g_cf.src_buf);

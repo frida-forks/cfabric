@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Separate compilation: link several translation units into one program.
+
+Covers the cases where a linker is not just "concatenate the code":
+
+  * a call to a function defined in a *later* TU (forward reference) and to one
+    defined earlier (resolved eagerly) must behave identically
+  * a global variable defined in one TU and `extern`-declared in another
+  * a string constant owned by the defining TU (the compiler's own string pool
+    is reset per TU, so literals must be copied into the shared arena)
+  * a function pointer stored in a table in one TU and called through another
+  * `static` isolation: two TUs may each define `static int counter` and
+    `static int helper(void)` with different values, and neither may bind to
+    the other's symbol
+  * a missing symbol must be reported as an undefined symbol, not a crash
+
+The last check is deliberately the negative case: a linker that silently binds
+two same-named statics, or that accepts an undefined symbol, is worse than no
+linker.
+"""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CF = os.path.join(ROOT, "cfabric")
+
+A = r"""
+#include <stdio.h>
+int shared_counter = 41;
+const char *greeting = "hello from A";
+int add(int a, int b) { return a * 10 + b; }
+static int hidden(void) { return 100; }
+int a_entry(void) { return hidden() + 1; }
+
+/* TU-local static objects: these must NOT be visible to B even though B
+ * declares its own identically named statics. */
+static int counter = 7;
+static int helper(void) { return 70; }
+int a_local(void) { return counter + helper(); }
+
+struct ops { int (*fn)(int, int); };
+struct ops table = { add };
+struct ops *get_ops(void) { return &table; }
+"""
+
+B = r"""
+#include <stdio.h>
+extern int shared_counter;
+extern const char *greeting;
+int add(int, int);
+int a_entry(void);
+int a_local(void);
+struct ops { int (*fn)(int, int); };
+extern struct ops *get_ops(void);
+
+/* same names, different values: a link error or wrong binding here is the
+ * classic "static leaked into the global namespace" bug */
+static int counter = 3;
+static int helper(void) { return 30; }
+
+int main(void) {
+    printf("%s\n", greeting);
+    printf("%d %d %d %d\n", add(2, 3), shared_counter, a_entry(), a_local());
+    printf("%d %d\n", get_ops()->fn(4, 5), counter + helper());
+    return 0;
+}
+"""
+
+UNDEF = r"""
+extern int nobody_defines_this(int);
+int main(void) { return nobody_defines_this(1); }
+"""
+
+
+def run(args, timeout=180):
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+
+
+def main():
+    print("\n=== Separate compilation / link (ARM64) ===")
+    if sys.platform != "darwin" or os.uname().machine != "arm64":
+        print("  skipped: link mode is implemented for ARM64/Darwin")
+        return 0
+    clang = shutil.which("clang") or shutil.which("cc")
+    fails = 0
+
+    with tempfile.TemporaryDirectory() as td:
+        a = os.path.join(td, "a.c")
+        b = os.path.join(td, "b.c")
+        open(a, "w").write(A)
+        open(b, "w").write(B)
+
+        ref = os.path.join(td, "ref")
+        if run([clang, "-w", "-o", ref, a, b]).returncode != 0:
+            print("  [FAIL] clang could not build the reference")
+            return 1
+        want = run([ref]).stdout
+
+        # Both link orders must produce the same program: the first puts every
+        # cross-TU reference on the relocation path, the second resolves them
+        # eagerly while emitting.
+        for order in ((a, b), (b, a)):
+            r = run([CF, "--link"] + list(order))
+            label = "forward" if order[0] == b else "eager"
+            if r.returncode != 0:
+                print("  [FAIL] %-7s link failed: %s" % (label, (r.stderr or r.stdout).strip()[:300]))
+                fails += 1
+            elif r.stdout != want:
+                print("  [FAIL] %-7s output differs from clang" % label)
+                print("    cfabric: %r" % r.stdout)
+                print("    clang:   %r" % want)
+                fails += 1
+            else:
+                print("  [PASS] %-7s refs: output matches clang" % label)
+
+        # An undefined symbol must be diagnosed, not executed.
+        u = os.path.join(td, "u.c")
+        open(u, "w").write(UNDEF)
+        r = run([CF, "--link", u, "--emit-only"])
+        if r.returncode == 0 or "nobody_defines_this" not in (r.stderr + r.stdout):
+            print("  [FAIL] undefined symbol was not reported")
+            fails += 1
+        else:
+            print("  [PASS] undefined symbols are reported with their name")
+
+    if fails:
+        print("link: %d failure(s)" % fails)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

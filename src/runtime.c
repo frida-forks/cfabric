@@ -210,7 +210,7 @@ void cf_die(int line, const char *fmt, ...) {
     exit(1);
 }
 
-void *cf_resolve_extern(const char *name) {
+static void *cf_resolve_internal(const char *name, int loud) {
     /* 1. Check host-registered symbols from cf_add_symbol() */
     for (uint32_t i = 0; i < g_cf.user_sym_count; i++) {
         if (strcmp(g_cf.user_syms[i].name, name) == 0) {
@@ -252,8 +252,126 @@ void *cf_resolve_extern(const char *name) {
     if (sym != NULL) {
         return sym;
     }
-    fprintf(stderr, "cf_resolve: MISS '%s'\n", name);
+    if (loud) fprintf(stderr, "cf_resolve: MISS '%s'\n", name);
     return NULL;
+}
+
+void *cf_resolve_extern(const char *name) { return cf_resolve_internal(name, 1); }
+
+/* Link mode: a miss is not (yet) an error -- a later translation unit may
+ * define the symbol, so the reference is recorded as a relocation instead. */
+void *cf_resolve_extern_quiet(const char *name) { return cf_resolve_internal(name, 0); }
+
+
+
+/* ============================================================================
+ * Multi-translation-unit link state (separate compilation)
+ *
+ * Each input is compiled on its own: its code is appended to the JIT slab at
+ * g_cf.jit_base_off, its data to the arena at g_cf.data_base.  A reference to a
+ * symbol that this TU neither defines nor finds in libc becomes a relocation
+ * (a `movz/movk` address sequence left at zero) and is patched once every TU
+ * has published its symbols.
+ * ========================================================================== */
+#define CF_LINK_MAX_SYMS   8192
+#define CF_LINK_MAX_RELOCS 16384
+#define CF_LINK_MAX_INITS  1024
+
+typedef struct { char name[64]; uint32_t value; uint8_t is_code; } CfLinkSym;
+typedef struct { uint32_t patch_off; char name[64]; } CfLinkReloc;
+
+typedef struct {
+    CfLinkSym   syms[CF_LINK_MAX_SYMS];
+    uint32_t    sym_count;
+    CfLinkReloc relocs[CF_LINK_MAX_RELOCS];
+    uint32_t    reloc_count;
+    uint32_t    inits[CF_LINK_MAX_INITS];
+    uint32_t    init_count;
+    uint32_t    data_end;      /* next free byte in the data arena */
+    int         active;
+} CfLinkState;
+
+static CfLinkState s_link;
+
+void cf_link_begin(void) {
+    memset(&s_link, 0, sizeof(s_link));
+    s_link.active = 1;
+}
+
+int cf_link_active(void) { return s_link.active; }
+
+uint32_t cf_link_data_end(void) { return s_link.data_end; }
+uint32_t cf_link_reloc_count(void) { return s_link.reloc_count; }
+void cf_link_set_data_end(uint32_t end) { s_link.data_end = end; }
+
+void cf_link_add_sym(const char *name, int is_code, uint32_t value) {
+    if (s_link.sym_count >= CF_LINK_MAX_SYMS) return;
+    CfLinkSym *sy = &s_link.syms[s_link.sym_count++];
+    memset(sy, 0, sizeof(*sy));
+    strncpy(sy->name, name, 63);
+    sy->is_code = (uint8_t)(is_code ? 1 : 0);
+    sy->value   = value;
+}
+
+void *cf_link_lookup(const char *name) {
+    for (uint32_t i = 0; i < s_link.sym_count; i++) {
+        if (strcmp(s_link.syms[i].name, name) == 0) {
+            return s_link.syms[i].is_code
+                 ? (void *)(g_cf.jit_buf + s_link.syms[i].value)
+                 : (void *)(g_cf.data_arena + s_link.syms[i].value);
+        }
+    }
+    return NULL;
+}
+
+void cf_link_record_reloc(uint32_t patch_off, const char *name) {
+    if (s_link.reloc_count >= CF_LINK_MAX_RELOCS) {
+        cf_die(0, "link: too many relocations (max %d)", CF_LINK_MAX_RELOCS);
+    }
+    CfLinkReloc *r = &s_link.relocs[s_link.reloc_count++];
+    r->patch_off = patch_off;
+    strncpy(r->name, name, 63);
+    r->name[63] = '\0';
+}
+
+void cf_link_note_init(uint32_t jit_off) {
+    if (s_link.init_count < CF_LINK_MAX_INITS) s_link.inits[s_link.init_count++] = jit_off;
+}
+
+/* Patch the 4-insn movz/movk sequence that a_mov_imm64 emitted with a zero
+ * immediate.  Same encoding the backend's AFIX_CORE_MOV64 uses. */
+static void link_patch_mov64(uint32_t off, uint64_t addr) {
+    for (int k = 0; k < 4; k++) {
+        uint32_t insn = 0;
+        memcpy(&insn, g_cf.jit_buf + off + (uint32_t)k * 4u, 4);
+        insn |= (uint32_t)((addr >> (k * 16)) & 0xFFFFu) << 5;
+        memcpy(g_cf.jit_buf + off + (uint32_t)k * 4u, &insn, 4);
+    }
+}
+
+/* Resolve every recorded reference and patch it.  Returns the number of
+ * symbols that are still undefined (0 = the program is fully linked). */
+int cf_link_finalize(void) {
+    int unresolved = 0;
+    for (uint32_t i = 0; i < s_link.reloc_count; i++) {
+        CfLinkReloc *r = &s_link.relocs[i];
+        void *addr = cf_link_lookup(r->name);
+        if (!addr) addr = cf_resolve_extern_quiet(r->name);
+        if (!addr) {
+            fprintf(stderr, "cfabric: undefined symbol '%s'\n", r->name);
+            unresolved++;
+            continue;
+        }
+        link_patch_mov64(r->patch_off, (uint64_t)(uintptr_t)addr);
+    }
+    return unresolved;
+}
+
+void cf_link_run_inits(void) {
+    for (uint32_t i = 0; i < s_link.init_count; i++) {
+        void (*fn)(void) = (void (*)(void))(void *)(g_cf.jit_buf + s_link.inits[i]);
+        fn();
+    }
 }
 
 int cf_compile_pipeline(const char *src) {
@@ -283,9 +401,11 @@ int cf_compile_pipeline(const char *src) {
         } else {
             cf_bitstream_emit_x64();
         }
-        cf_fabric_exec_enable();
-        if (!(g_cf.cli_flags & CLI_BARE_METAL) && g_cf.target_arch == HOST_ARCH) {
-            cf_fabric_flush_icache(g_cf.jit_buf, g_cf.jit_len);
+        if (!cf_link_active()) {
+            cf_fabric_exec_enable();
+            if (!(g_cf.cli_flags & CLI_BARE_METAL) && g_cf.target_arch == HOST_ARCH) {
+                cf_fabric_flush_icache(g_cf.jit_buf, g_cf.jit_len);
+            }
         }
     }
 

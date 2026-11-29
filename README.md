@@ -256,17 +256,22 @@ outlined-core lowering and the measured scaling.
 
 ### Real-code stress test: Doom
 
-**80 of 80** of doomgeneric's engine translation units now compile on ARM64.
-Getting there closed real C99 gaps found by running the frontend over 57k lines
-of 1993-era code
+**80 of 80** of doomgeneric's engine translation units compile on ARM64, and
+all 82 objects (engine + port) **link with 0 undefined symbols** — the linked
+engine runs Doom's real startup sequence and stops only when it asks for an
+IWAD. Getting there closed real C99 gaps found by running the frontend over 57k
+lines of 1993-era code
 (block-scope enums, `register`, string literals in global initializers,
 `sizeof(*tbl)` in constants, nested local aggregate initializers,
 parenthesised lvalues, multi-line macro calls, `\`-spliced strings, extern
-variables such as `stderr`, and C99 varargs). What still blocks a running game
-is the absence of separate compilation, not parsing:
+variables such as `stderr`, and C99 varargs), then added `--link`: per-TU code
+and data placement, a symbol table, and relocations patched after every TU is
+compiled (`static` symbols stay TU-local, which Doom's identically named
+file-local helpers require).
 
 ```sh
-make doom-progress DOOM_SRC=/path/to/doomgeneric
+make doom-progress DOOM_SRC=/path/to/doomgeneric   # 80/80 compile
+make doom-link     DOOM_SRC=/path/to/doomgeneric   # 82 TUs link, 0 undefined
 ```
 
 See [`docs/doom.md`](docs/doom.md) for the measured table, the construct-by-construct

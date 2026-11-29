@@ -1,8 +1,15 @@
 # Can CFabric compile Doom?
 
-Short answer: **every Doom translation unit compiles**; what is missing for a
-running game is separate compilation — a linker — not parsing. **80 of 80** of
-Doom's engine TUs compile to machine code on ARM64/macOS.
+Short answer: **Doom now compiles, links and runs its startup sequence.**
+All 80 engine translation units compile, all 82 objects (engine + port) link
+with 0 undefined symbols, and the linked engine executes until it asks for an
+IWAD — which this machine does not have. On ARM64/macOS:
+
+```sh
+make doom-progress DOOM_SRC=/path/to/doomgeneric   # 80/80 compile
+make doom-link     DOOM_SRC=/path/to/doomgeneric   # 82 TUs link, 0 undefined
+make doom-link DOOM_SRC=... DOOM_LINK_RUN=1        # ...and run the startup
+```
 
 Reproduce:
 
@@ -41,6 +48,49 @@ which now exists on ARM64 (see below).
 
 Doom also needs a `doom1.wad` at runtime and a port, but those are not
 compiler questions.
+
+## Separate compilation and linking (M2, ARM64)
+
+`--link a.c b.c …` compiles each TU independently and links them in-process:
+
+- each TU gets a **code base** (`g_cf.jit_base_off`) in the JIT slab and a
+  **data base** (`g_cf.data_base`) in the arena, so `static` objects and code
+  never collide between TUs;
+- string literals are copied into the arena after each TU's globals — the
+  compiler's own `str_pool` is reset per TU, so leaving them there would alias;
+- a reference to a symbol this TU neither defines nor finds in libc becomes a
+  **relocation**: a fixed-width 4-instruction `movz/movk` address placeholder
+  plus the symbol name. After every TU has been compiled, each is resolved
+  against the link symbol table (then `dlsym`) and patched;
+- only **non-static** functions and objects enter the symbol table. Doom has
+  many file-local helpers with identical names; publishing them would bind the
+  wrong one. `tests/test_link.py` pins this with two TUs that each define
+  `static int counter` and `static int helper(void)`.
+
+The linker is a real one, not a concatenation: forward references (a TU calling
+a function defined in a later TU) go through the relocation path, backward
+references resolve eagerly, and both orders are tested against clang.
+
+Measured on doomgeneric:
+
+| | |
+|---|---|
+| TUs linked | **82** (80 engine + stub port + driver) |
+| code | 1,034,080 B |
+| data | 459,904 B |
+| cross-TU relocations patched | **2,104** |
+| undefined symbols | **0** |
+| link+compile time | ~0.6 s for all 82 TUs |
+
+Running the linked engine without an IWAD prints the real startup sequence —
+banner, `Z_Init` with its 600,000-byte zone, defaults, `.default.cfg`, IWAD
+probing — and exits the way Doom does when no game data is found. That output
+is byte-identical to a clang build of the same 82 files, except the malloc'd
+zone address.
+
+Still missing for a playable game: an IWAD (`doom1.wad`) and a real port. The
+port above is a 12-line headless stub for the six `DG_*` hooks; a windowed one
+can use TIGR, which is already in `examples/tigr`.
 
 ## C99 varargs (ARM64)
 
@@ -117,9 +167,9 @@ So the sequence is:
 - ~~**M1 — varargs**~~: done for ARM64/Darwin (above). x86-64 and RV64 need
   their own `va_list` layouts before those targets can define variadic
   functions.
-- **M2 — separate compilation + a static linker**: relocatable objects (calls,
-  globals, string/FP literals, function pointers), a symbol table and a link
-  step. This unblocks *any* program over ~60k tokens, not just Doom.
+- ~~**M2 — separate compilation + a linker**~~: done for ARM64 (above). Other
+  targets need their own relocation patchers; the design (per-TU code/data
+  base + symbol table + `movz/movk` fixups) carries over.
 - **M3 — port**: doomgeneric's surface is six functions (`DG_Init`,
   `DG_DrawFrame`, `DG_SleepMs`, `DG_GetTicksMs`, `DG_GetKey`,
   `DG_SetWindowTitle`); TIGR is already in `examples/tigr` and opens a Cocoa
