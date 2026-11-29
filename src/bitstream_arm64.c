@@ -951,6 +951,16 @@ static void emit_one_core_arm64(IPCore *core) {
             store_int_dst(n, rd);
             break;
         }
+        case OP_VA_BASE: {
+            /* First variadic argument.  On Darwin ARM64 the caller passes
+             * variadic arguments on the stack, so this is the caller's sp,
+             * which the prologue left at sp + s_frame_size (+ any transient
+             * vararg area this function has pushed for its own calls). */
+            uint32_t rd = dst_int_reg(n, 8);
+            a_add_imm(rd, 31, s_frame_size + (uint32_t)n->imm + vararg_stack);
+            store_int_dst(n, rd);
+            break;
+        }
         case OP_GLOB_ADDR: {
             uint32_t rd = dst_int_reg(n, 8);
             uint64_t addr = is_bm ? (0x41000000ULL + (uint64_t)(uint32_t)n->imm)

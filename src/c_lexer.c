@@ -198,6 +198,9 @@ static void inject_virtual_header(const char *hdr) {
                 "extern int rename(const char *, const char *);\n"
                 "extern int sscanf(const char *, const char *, ...);\n"
                 "extern int vsnprintf(char *, size_t, const char *, va_list);\n"
+                "extern int vsprintf(char *, const char *, va_list);\n"
+                "extern int vfprintf(void *, const char *, va_list);\n"
+                "extern int vprintf(const char *, va_list);\n"
                 /* Resolved through dlsym as *variables*: the value loaded is
                  * the host's FILE*, which is what fprintf() wants. */
                 "extern void *stdout;\n"

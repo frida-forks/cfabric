@@ -1,9 +1,8 @@
 # Can CFabric compile Doom?
 
-Short answer: **not yet, but the frontend is not what stops it.** As of this
-work, **78 of 80** of Doom's engine translation units compile to machine code
-on ARM64/macOS. The remaining two both *define* variadic functions. What is
-missing for a running game is separate compilation — a linker — not parsing.
+Short answer: **every Doom translation unit compiles**; what is missing for a
+running game is separate compilation — a linker — not parsing. **80 of 80** of
+Doom's engine TUs compile to machine code on ARM64/macOS.
 
 Reproduce:
 
@@ -32,18 +31,38 @@ doomgeneric @ `SRC_DOOM` (82 `.c` files, 2 of which define `main`):
 | | TUs |
 |---|---|
 | PASS | 19 |
-| LINK | 59 |
-| ERROR | 2 |
-| **compiles** | **78 / 80 (98%)** |
+| LINK | 61 |
+| ERROR | 0 |
+| **compiles** | **80 / 80 (100%)** |
 
-The two residuals are `i_system.c` and `m_misc.c`, and both fail on the same
-thing: they *define* variadic functions (`I_Error`, `M_snprintf`,
-`M_vsnprintf`) and therefore call `va_start`. Declaring `...` already works
-(extern calls have been variadic for a while, as have prototypes); reading a
-`va_list` in the callee does not exist yet. That is M1 below.
+The last two holders were `i_system.c` and `m_misc.c`, which *define* variadic
+functions (`I_Error`, `M_snprintf`, `M_vsnprintf`). They needed C99 varargs,
+which now exists on ARM64 (see below).
 
 Doom also needs a `doom1.wad` at runtime and a port, but those are not
 compiler questions.
+
+## C99 varargs (ARM64)
+
+`va_start`, `va_arg`, `va_end` and `va_copy` are implemented for ARM64/Darwin,
+in the callee. Two facts make it small:
+
+- On Darwin/ARM64 variadic arguments are passed **on the stack** in a contiguous
+  area, which CFabric's `OP_ARG` already did for calls to `printf` and friends.
+- Therefore `va_list` is a plain pointer that walks that area, and
+  `sizeof(va_list) == 8` — the same as clang. `va_list` is typedef'd to
+  `char *`, so a `va_list` parameter (`M_vsnprintf`) and forwarding one to
+  `vsnprintf` are ABI-exact.
+
+`OP_VA_BASE` materialises the first variadic argument (`sp + frame_size +
+named-stack bytes`); `va_arg` is ordinary IR — load at the pointer, then
+`ap += 8` — so no new node type per type.
+
+`tests/test_varargs.py` compares a variadic `sum`, a `va_copy`, a mixed
+`(const char *, double, int, long long)` list and a `vsnprintf` forwarder
+against a clang build byte for byte. Other targets reject variadic
+*definitions* with a clear message rather than miscompiling: SysV and RV64 use
+different `va_list` representations.
 
 ## What was missing (and is now implemented)
 
@@ -95,9 +114,9 @@ ceiling by design.
 
 So the sequence is:
 
-- **M1 — varargs** (the last 2 TUs): `va_list` as a real type plus
-  callee-side `va_start`/`va_arg`. `va_list` currently exists only as a
-  declaration-time placeholder, so prototypes parse; using one is an error.
+- ~~**M1 — varargs**~~: done for ARM64/Darwin (above). x86-64 and RV64 need
+  their own `va_list` layouts before those targets can define variadic
+  functions.
 - **M2 — separate compilation + a static linker**: relocatable objects (calls,
   globals, string/FP literals, function pointers), a symbol table and a link
   step. This unblocks *any* program over ~60k tokens, not just Doom.

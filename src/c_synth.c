@@ -1149,8 +1149,9 @@ static CType fn_ptr_type_for_core(int cid) {
     const IPCore *c = &g_cf.cores[cid];
     FnSig sig;
     memset(&sig, 0, sizeof(sig));
-    sig.ret_type   = c->ret_type;
-    sig.num_params = c->num_params;
+    sig.ret_type    = c->ret_type;
+    sig.num_params  = c->num_params;
+    sig.is_variadic = c->is_variadic;
     for (uint8_t i = 0; i < c->num_params; i++) sig.param_types[i] = c->param_types[i];
     CType ft;
     memset(&ft, 0, sizeof(ft));
@@ -1491,6 +1492,74 @@ static ExprVal synth_postfix(LVal *out_lv) {
 static ExprVal synth_call_by_name(const char *name, uint32_t line) {
     expect_tok(TOK_LPAREN, "'('");
 
+    /* ---- C99 varargs (ARM64/Darwin: variadic args live contiguously on the
+     * caller's stack, and va_list is a pointer that walks them) ---- */
+    if (strcmp(name, "va_start") == 0 || strcmp(name, "va_arg") == 0 ||
+        strcmp(name, "va_end") == 0 || strcmp(name, "va_copy") == 0) {
+        if (!s_cur_core || !s_cur_core->is_variadic) {
+            cf_die((int)line, "'%s' used in a non-variadic function", name);
+        }
+        LVal ap_lv;
+        ap_lv.kind = LV_NONE;
+        synth_postfix(&ap_lv);
+        if (ap_lv.kind == LV_NONE || !ty_is_ptr_or_arr(ap_lv.type)) {
+            cf_die((int)line, "%s: first argument must be a va_list", name);
+        }
+
+        if (strcmp(name, "va_start") == 0) {
+            /* Skip the last named parameter; the ABI base is what matters. */
+            if (peek_kind() == TOK_COMMA) {
+                s_pos++;
+                (void)synth_assign();
+            }
+            expect_tok(TOK_RPAREN, "')' after va_start");
+            uint32_t named_gp = 0;
+            for (uint8_t i = 0; i < s_cur_core->num_params; i++) {
+                if (!ty_is_float(s_cur_core->param_types[i])) named_gp++;
+            }
+            int32_t named_stack = (named_gp > 8) ? (int32_t)((named_gp - 8) * 8) : 0;
+            uint16_t base = emit_node(OP_VA_BASE, FLAG_PURE, 0,
+                                      WIRE_NONE, WIRE_NONE, WIRE_NONE, named_stack);
+            if (ap_lv.kind == LV_FLOP) write_flop((uint16_t)ap_lv.slot, base);
+            else emit_mem_store(ap_lv, base);
+            ExprVal r = { emit_const_int(0), make_type(TY_VOID) };
+            return r;
+        }
+        if (strcmp(name, "va_end") == 0) {
+            expect_tok(TOK_RPAREN, "')' after va_end");
+            ExprVal r = { emit_const_int(0), make_type(TY_VOID) };
+            return r;
+        }
+        if (strcmp(name, "va_copy") == 0) {
+            /* va_copy(dest, src): the first argument is the destination. */
+            expect_tok(TOK_COMMA, "','");
+            LVal src_lv;
+            src_lv.kind = LV_NONE;
+            synth_postfix(&src_lv);
+            if (src_lv.kind == LV_NONE) cf_die((int)line, "va_copy: second argument must be a va_list");
+            ExprVal src = lval_to_rval(src_lv);
+            if (ap_lv.kind == LV_FLOP) write_flop((uint16_t)ap_lv.slot, src.wire);
+            else emit_mem_store(ap_lv, src.wire);
+            expect_tok(TOK_RPAREN, "')' after va_copy");
+            ExprVal r = { emit_const_int(0), make_type(TY_VOID) };
+            return r;
+        }
+        /* va_arg(ap, T): load T at ap, then advance by one 8-byte slot. */
+        expect_tok(TOK_COMMA, "',' before the va_arg type");
+        CType ty = parse_type_name();
+        while (peek_kind() == TOK_STAR) { s_pos++; ty.ptr_depth++; }
+        expect_tok(TOK_RPAREN, "')' after va_arg");
+        ExprVal cur = lval_to_rval(ap_lv);
+        LVal val_lv = { LV_MEM, 0, cur.wire, WIRE_NONE, 0, 0, ty };
+        uint16_t val = emit_mem_load(val_lv);
+        uint16_t eight = emit_const_int(8);
+        uint16_t next = emit_node(OP_ADD, FLAG_PURE, 0, cur.wire, eight, WIRE_NONE, 0);
+        if (ap_lv.kind == LV_FLOP) write_flop((uint16_t)ap_lv.slot, next);
+        else emit_mem_store(ap_lv, next);
+        ExprVal r = { val, ty };
+        return r;
+    }
+
     /* Hardware Math & Bare-Metal Built-in Intrinsics */
     if (strcmp(name, "sqrt") == 0 || strcmp(name, "sqrtf") == 0) {
         bool f32 = (name[4] == 'f');
@@ -1637,15 +1706,18 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
             coerced[i] = coerce_wire(args[i].wire, args[i].type, ptys[i]);
         }
         uint8_t int_idx = 0, fp_idx = 0;
+        uint16_t vararg_cnt = 0;
         for (uint8_t i = 0; i < nargs; i++) {
             uint8_t fl = type_wire_flags(ptys[i]);
             uint8_t ridx = (fl & FLAG_FLOAT) ? fp_idx++ : int_idx++;
+            bool is_va = cal->is_variadic && (i >= cal->num_params);
             uint16_t an = emit_node(OP_ARG, fl, ridx, coerced[i], WIRE_NONE, WIRE_NONE, 0);
-            g_cf.nodes[an].next = 0xFFFFu; /* fixed arg */
+            g_cf.nodes[an].next = is_va ? vararg_cnt++ : 0xFFFFu;
         }
         uint8_t rfl = type_wire_flags(cal->ret_type);
         uint16_t call_w = emit_node(OP_CORE_CALL, rfl, (uint8_t)((fp_idx << 4) | (int_idx & 0xF)),
                                     WIRE_NONE, WIRE_NONE, WIRE_NONE, cid);
+        g_cf.nodes[call_w].next = vararg_cnt;   /* nvarargs, not an operand */
         ExprVal r = { call_w, cal->ret_type };
         if (ty_is_struct(cal->ret_type)) {
             /* The callee returns the address of its own frame object. Copy it into a
@@ -5546,8 +5618,15 @@ static void register_builtin_typedefs(void) {
      * va_list (printf-family wrappers) parse.  Reading one (va_start/va_arg)
      * is still unsupported and is diagnosed at the call site; see §M1 in
      * docs/doom.md. */
-    add_typedef("va_list",   make_type(TY_I64));
-    add_typedef("__builtin_va_list", make_type(TY_I64));
+    /* Darwin/ARM64's va_list is a plain pointer that walks a contiguous
+     * argument area (variadic arguments are passed on the stack there), so a
+     * char* is the exact ABI type -- sizeof(va_list) == 8, same as clang. */
+    {
+        CType vaptr = make_type(TY_I8);
+        vaptr.ptr_depth = 1;
+        add_typedef("va_list", vaptr);
+        add_typedef("__builtin_va_list", vaptr);
+    }
     add_typedef("ptrdiff_t", make_type(TY_I64));
     add_typedef("intptr_t",  make_type(TY_I64));
     add_typedef("uintptr_t", make_type(TY_U64));
@@ -5922,9 +6001,10 @@ void cf_synth_program(void) {
                         IPCore *c = &g_cf.cores[cid];
                         memset(c, 0, sizeof(*c));
                         strncpy(c->name, name, 63);
-                        c->ret_type   = ty;
-                        c->num_params = nparams;
-                        c->is_static  = is_stat ? 1 : 0;
+                        c->ret_type    = ty;
+                        c->num_params  = nparams;
+                        c->is_variadic = is_va ? 1 : 0;
+                        c->is_static   = is_stat ? 1 : 0;
                         for (uint8_t i = 0; i < nparams; i++) c->param_types[i] = ptypes[i];
                     }
                 }
@@ -5937,9 +6017,10 @@ void cf_synth_program(void) {
                 IPCore *c = &g_cf.cores[cid];
                 memset(c, 0, sizeof(*c));
                 strncpy(c->name, name, 63);
-                c->ret_type   = ty;
-                c->num_params = nparams;
-                c->is_defined = 1;
+                c->ret_type    = ty;
+                c->num_params  = nparams;
+                c->is_variadic = is_va ? 1 : 0;
+                c->is_defined  = 1;
                 c->is_static  = is_stat ? 1 : 0;
                 for (uint8_t i = 0; i < nparams; i++) c->param_types[i] = ptypes[i];
 

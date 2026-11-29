@@ -352,6 +352,7 @@ enum NetOp {
     OP_EXTERN_CALL,   /* imm = extern_id, aux = (nfp<<4)|nint, next = nvarargs */
     OP_CALL_IND,      /* in0 = fn ptr wire, aux = (nfp<<4)|nint, next = nvarargs */
     OP_RET,           /* in0 = return wire or WIRE_NONE */
+    OP_VA_BASE,       /* address of the first variadic argument (imm = named stack bytes) */
 
     /* 128-bit SIMD Vector Ops (NEON on ARM64 / SSE2+SSE4.1 on x86-64; FLAG_FLOAT) */
     OP_VLOAD,         /* 128-bit load: in0=base, in1=idx/WIRE_NONE, imm=off */
@@ -494,6 +495,8 @@ typedef struct {
     uint16_t num_int_flops;    /* Integer Flip-Flop slots used */
     uint16_t num_fp_flops;     /* FP Flip-Flop slots used */
     uint16_t num_spills;       /* Spilled combinational wires */
+    uint8_t  is_variadic;      /* 1 if defined with `...` (va_start is legal) */
+    uint8_t  pad8;
     uint16_t pad;
     uint32_t local_mem_bytes;  /* Stack bytes for &local, local arrays & structs */
     uint32_t jit_offset;       /* Byte offset of prologue in jit_buf */

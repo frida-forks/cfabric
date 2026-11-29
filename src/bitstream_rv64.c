@@ -1291,6 +1291,9 @@ static void emit_one_core_rv64(IPCore *core) {
         }
 
         /* --- Addresses & Typed Memory --- */
+        case OP_VA_BASE:
+            cf_die(0, "variadic function definitions are not implemented for RV64 yet");
+            break;
         case OP_STACK_ADDR: {
             uint32_t rd = dst_int_reg(n, RV_T0);
             rv_add_imm(rd, RV_SP, (int32_t)(s_local_mem_base + (uint32_t)n->imm), RV_T1);

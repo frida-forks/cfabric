@@ -663,6 +663,10 @@ static void emit_value_node(const Node *n) {
         break;
 
     /* Addresses */
+    case OP_VA_BASE:
+        wasm_die("variadic function definitions are not supported in the Wasm backend yet");
+        set_node(id);
+        break;
     case OP_STACK_ADDR:
         if (!s_need_frame) wasm_die("stack address without frame");
         local_get(s_frame_local);

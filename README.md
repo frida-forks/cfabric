@@ -256,14 +256,14 @@ outlined-core lowering and the measured scaling.
 
 ### Real-code stress test: Doom
 
-**78 of 80** of doomgeneric's engine translation units now compile on ARM64 —
-the two remaining ones define variadic functions. Getting there closed real
-C99 gaps found by running the frontend over 57k lines of 1993-era code
+**80 of 80** of doomgeneric's engine translation units now compile on ARM64.
+Getting there closed real C99 gaps found by running the frontend over 57k lines
+of 1993-era code
 (block-scope enums, `register`, string literals in global initializers,
 `sizeof(*tbl)` in constants, nested local aggregate initializers,
 parenthesised lvalues, multi-line macro calls, `\`-spliced strings, extern
-variables such as `stderr`). What still blocks a running game is the absence of
-separate compilation, not parsing:
+variables such as `stderr`, and C99 varargs). What still blocks a running game
+is the absence of separate compilation, not parsing:
 
 ```sh
 make doom-progress DOOM_SRC=/path/to/doomgeneric

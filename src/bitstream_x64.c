@@ -1091,6 +1091,9 @@ static void emit_one_core_x64(IPCore *core) {
         }
 
         /* --- Addresses & Typed Memory --- */
+        case OP_VA_BASE:
+            cf_die(0, "variadic function definitions are not implemented for x86-64 yet");
+            break;
         case OP_STACK_ADDR: {
             int rd = dst_xint(n, X_RAX);
             int32_t disp = -(s_local_mem_off) + n->imm;
