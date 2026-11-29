@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Game Boy CPU core (phase 1): differential tests of the JIT against clang.
+"""Game Boy emulator: differential and behavioural tests of the JIT vs clang.
 
 The core (examples/gameboy/gb_core.c) executes blargg'sLR35902 test suites,
 whose verdicts travel over the serial port. For every ROM we assert:
@@ -10,13 +10,20 @@ whose verdicts travel over the serial port. For every ROM we assert:
   2. CFabric JIT vs clang -O2: identical serial bytes, identical state hash,
      identical exit code, identical cycle count.
 
+Phase 3 adds the APU: the Libbet sample stream must be byte-identical through
+both compilers, synthetic ROMs pin square/wave pitch, and blargg's dmg_sound
+suite is checked with its six known deviations pinned.
+
 ROM provenance lives in examples/gameboy/roms/README.md (blargg's freely
 redistributable test suites, mirrored at retrio/gb-test-roms).
 """
+import array
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import wave
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GB = os.path.join(ROOT, "examples", "gameboy")
@@ -117,6 +124,112 @@ def main():
         print(f"  [{tag}] MBC5 conformance ROM: rc={hc.returncode}/{cf.returncode} "
               f"(ROM-only control rc={neg_r.returncode}, want 1)")
         if not ok:
+            fails += 1
+
+        # APU / audio: Libbet's title music must be non-silent and the whole
+        # sample stream byte-identical through both compilers. The core mixes
+        # into a ring at 44.1 kHz; --audio-hash covers every emitted sample, so
+        # this exercises the channel timers, frame sequencer and mixer even
+        # though the CLI never drains the ring.
+        libbet = os.path.join(GB, "roms", "libbet.gb")
+        ah = run([cc_bin, "--rom", libbet, "--frames", "600", "--audio-hash"])
+        ac = run([cf_bin, "-I", GB, os.path.join(GB, "gb_cli.c"),
+                  "--rom", libbet, "--frames", "600", "--audio-hash"])
+        m = re.search(r"audio=0x([0-9a-f]{16}) samples=(\d+) peak=(-?\d+)",
+                      ah.stdout)
+        ok = (ah.returncode == ac.returncode == 0 and ah.stdout == ac.stdout
+              and m is not None and int(m.group(2)) > 400000
+              and int(m.group(3)) > 0)
+        tag = "PASS" if ok else "FAIL"
+        if m:
+            print(f"  [{tag}] APU: libbet 600 frames, {m.group(2)} samples, "
+                  f"peak={m.group(3)}, audio=0x{m.group(1)}")
+        else:
+            print(f"  [{tag}] APU: libbet 600 frames (no audio line)")
+        if not ok:
+            print("         clang:", ah.stdout.strip()[:120])
+            print("         cfabric:", ac.stdout.strip()[:120])
+            fails += 1
+
+        # Synthetic pitch oracle: hand-assembled ROMs hold one channel at a
+        # known frequency. Zero-crossing analysis of the rendered WAV is
+        # independent of the emulator's own frequency math; the audio hash must
+        # also match between clang and CFabric.
+        gen_apu = os.path.join(ROOT, "tests", "gen_apu_rom.py")
+        for mode, want_hz in (("square", 131072.0 / 298.0),   # x = 0x6D6
+                              ("wave",   65536.0 / 512.0)):  # x = 0x600
+            rom = os.path.join(td, "apu_%s.gb" % mode)
+            wav = os.path.join(td, "apu_%s.wav" % mode)
+            subprocess.run([sys.executable, gen_apu, mode, rom],
+                           check=True, capture_output=True)
+            hc = run([cc_bin, "--rom", rom, "--frames", "120",
+                      "--audio-wav", wav, "--audio-hash"])
+            cf = run([cf_bin, "-I", GB, os.path.join(GB, "gb_cli.c"),
+                      "--rom", rom, "--frames", "120", "--audio-hash"])
+            hline = hc.stdout.splitlines()[0] if hc.stdout else ""
+            cline = cf.stdout.splitlines()[0] if cf.stdout else ""
+            got_hz = 0.0
+            try:
+                w = wave.open(wav)
+                a = array.array("h")
+                a.frombytes(w.readframes(w.getnframes()))
+                rate = w.getframerate()
+                left = a[0::2]                                # de-interleave
+                seg = left[rate // 2: rate + rate // 2]       # middle second
+                trans = sum(1 for i in range(1, len(seg))
+                            if (seg[i - 1] < 0) != (seg[i] < 0))
+                got_hz = trans / 2.0
+                w.close()
+            except Exception as e:
+                print("         wav analysis failed:", e)
+            ok = (hc.returncode == cf.returncode == 0
+                  and hline == cline and hline.startswith("audio=")
+                  and abs(got_hz - want_hz) < want_hz * 0.01)
+            tag = "PASS" if ok else "FAIL"
+            print(f"  [{tag}] APU pitch: {mode}, {got_hz:.1f} Hz "
+                  f"(want {want_hz:.1f}), hash parity")
+            if not ok:
+                print("         clang:", hline, "/ cfabric:", cline)
+                fails += 1
+
+        # blargg's DMG sound hardware tests, verdict in cart RAM ($A000).
+        # Six pass outright; six are pinned known deviations (wave-RAM access
+        # while channel 3 plays, plus two sweep-timer edges). Pinning the
+        # failure codes makes any change -- improvement or regression --
+        # visible instead of silently ignored.
+        SOUND = [
+            ("01-registers.gb",                0x00),
+            ("02-len ctr.gb",                  0x00),
+            ("03-trigger.gb",                  0x00),
+            ("04-sweep.gb",                    0x0A),
+            ("05-sweep details.gb",            0x04),
+            ("06-overflow on trigger.gb",      0x00),
+            ("07-len sweep period sync.gb",    0x02),
+            ("08-len ctr during power.gb",     0x00),
+            ("09-wave read while on.gb",       0x01),
+            ("10-wave trigger while on.gb",    0x01),
+            ("11-regs after power.gb",         0x00),
+            ("12-wave write while on.gb",      0x01),
+        ]
+        passed = sum(1 for _, want in SOUND if want == 0)
+        bad = []
+        for rom, want in SOUND:
+            path = os.path.join(GB, "roms", "dmg_sound", rom)
+            hc = run([cc_bin, "--rom", path, "--cycles", "80000000",
+                      "--cartram"])
+            cf = run([cf_bin, "-I", GB, os.path.join(GB, "gb_cli.c"),
+                      "--rom", path, "--cycles", "80000000", "--cartram"])
+            m = re.search(r"status=([0-9A-F]{2})", hc.stdout)
+            got = int(m.group(1), 16) if m else -1
+            if hc.stdout != cf.stdout or got != want:
+                bad.append((rom, want, got,
+                            "JIT mismatch" if hc.stdout != cf.stdout else ""))
+        tag = "PASS" if not bad else "FAIL"
+        print(f"  [{tag}] dmg_sound: {passed}/12 blargg sound tests pass, "
+              f"{12 - passed} pinned known deviations")
+        for rom, want, got, why in bad:
+            print(f"         {rom}: want status={want:02X} got {got:02X} {why}")
+        if bad:
             fails += 1
 
         # determinism: the timing suite hashes identically twice, JIT-to-JIT

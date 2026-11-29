@@ -124,7 +124,7 @@ demo-tigr-window: all
 demo-tigr-cocoa: all
 	$(CC) -O2 -fobjc-arc -Iinclude -Iexamples/tigr \
 	      -DTIGR_DIR='"$(TIGR_DIR)"' -o tigr_cocoa examples/tigr/tigr_cocoa.m \
-	      -L$(CURDIR) -lcfabric -framework Cocoa -framework ImageIO \
+	      -L$(CURDIR) -lcfabric -framework Cocoa -framework ImageIO -framework AudioToolbox \
 	      -Wl,-rpath,$(CURDIR)
 	@echo "running tigr_cocoa (ESC to quit)..."
 	./tigr_cocoa
@@ -133,7 +133,7 @@ demo-tigr-cocoa: all
 demo-tigr-pong: all
 	$(CC) -O2 -fobjc-arc -Iinclude -Iexamples/tigr \
 	      -DTIGR_DIR='"$(TIGR_DIR)"' -o tigr_cocoa examples/tigr/tigr_cocoa.m \
-	      -L$(CURDIR) -lcfabric -framework Cocoa -framework ImageIO \
+	      -L$(CURDIR) -lcfabric -framework Cocoa -framework ImageIO -framework AudioToolbox \
 	      -Wl,-rpath,$(CURDIR)
 	@echo "running Pong (ESC to quit)..."
 	./tigr_cocoa --cart tigr_pong.c
@@ -149,7 +149,7 @@ JUGGLER_PARTS := --include examples/juggler/graham_rt1.c \
 tigr_cocoa: all examples/tigr/tigr_cocoa.m examples/tigr/tigr_host.h
 	$(CC) -O2 -fobjc-arc -Iinclude -Iexamples/tigr \
 	      -DTIGR_DIR='"$(TIGR_DIR)"' -o tigr_cocoa examples/tigr/tigr_cocoa.m \
-	      -L$(CURDIR) -lcfabric -framework Cocoa -framework ImageIO \
+	      -L$(CURDIR) -lcfabric -framework Cocoa -framework ImageIO -framework AudioToolbox \
 	      -Wl,-rpath,$(CURDIR)
 
 demo-juggler: tigr_cocoa
@@ -157,7 +157,7 @@ demo-juggler: tigr_cocoa
 	./tigr_cocoa $(JUGGLER_PARTS) --cart examples/juggler/juggler_cart.c
 
 demo-gameboy: tigr_cocoa
-	@echo "running the Game Boy -- Libbet (arrows/X/Z/Return/Shift, ESC to quit)..."
+	@echo "running the Game Boy -- Libbet (arrows/X/Z/Return/Shift, ESC to quit, sound on)..."
 	./tigr_cocoa --include examples/gameboy/gb_core.c --cart examples/gameboy/gb_cart.c
 
 # The same render, quantised to 15 levels per channel with a 2x2 ordered dither,

@@ -17,6 +17,8 @@
  */
 #import <Cocoa/Cocoa.h>
 #import <ImageIO/ImageIO.h>
+#import <AudioToolbox/AudioToolbox.h>
+#include <stdatomic.h>
 
 #include "tigr_host.h"
 
@@ -162,11 +164,118 @@ int tigrKeyDown(Tigr *bmp, int key) {
     return g_kdown[key] && !g_kprev[key];
 }
 
+void host_audio_push(const int16_t *buf, int frames);
+
 static int tigr_build_cart_register_keys(void) {
     if (cf_add_symbol("tigrKeyHeld", (void *)tigrKeyHeld) != 0) return -1;
     if (cf_add_symbol("tigrKeyDown", (void *)tigrKeyDown) != 0) return -1;
+    if (cf_add_symbol("host_audio_push", (void *)host_audio_push) != 0) return -1;
     return 0;
 }
+
+/* ------------------------------------------------------------------ */
+/* Audio: the cart mixes the emulated APU into a small lock-free ring and
+ * calls host_audio_push() once per frame. An AudioQueue pulls 1024-frame
+ * blocks on its own thread. All buffers are static; the CFabric cart only
+ * sees the symbol, never these types. */
+
+#define HA_RING_FRAMES 16384u            /* power of two, interleaved stereo */
+#define HA_QBUF_FRAMES 1024
+
+static int16_t ha_ring[HA_RING_FRAMES * 2];
+static _Atomic uint32_t ha_w, ha_r;
+static AudioQueueRef ha_q;
+static AudioQueueBufferRef ha_bufs[3];
+static int ha_started;
+
+static void ha_fill(AudioQueueBufferRef b) {
+    int16_t *dst = (int16_t *)b->mAudioData;
+    int frames = (int)(b->mAudioDataBytesCapacity / 4);
+    uint32_t r = atomic_load_explicit(&ha_r, memory_order_relaxed);
+    uint32_t w = atomic_load_explicit(&ha_w, memory_order_acquire);
+    int i;
+    for (i = 0; i < frames; i++) {
+        if (r != w) {
+            uint32_t idx = (r & (HA_RING_FRAMES - 1u)) * 2u;
+            dst[i * 2]     = ha_ring[idx];
+            dst[i * 2 + 1] = ha_ring[idx + 1];
+            r++;
+        } else {
+            dst[i * 2] = 0;
+            dst[i * 2 + 1] = 0;
+        }
+    }
+    atomic_store_explicit(&ha_r, r, memory_order_release);
+    b->mAudioDataByteSize = (UInt32)(frames * 4);
+    AudioQueueEnqueueBuffer(ha_q, b, 0, NULL);
+}
+
+static void ha_callback(void *ud, AudioQueueRef q, AudioQueueBufferRef b) {
+    (void)ud; (void)q;
+    ha_fill(b);
+}
+
+/* Called from the JIT'd cart once per emulated frame. */
+void host_audio_push(const int16_t *buf, int frames) {
+    static int dbg = -1;
+    static unsigned long long dbg_hash;
+    static unsigned ha_dbg_calls;
+    int i;
+    if (dbg < 0) {
+        dbg = getenv("GB_AUDIO_DEBUG") != NULL;
+        dbg_hash = 0xcbf29ce484222325ULL;
+    }
+    if (dbg) {
+        /* Proves the JIT -> host call carries the right samples: the hash is
+         * the same FNV-1a stream the core reports via gb_cli --audio-hash. */
+        for (i = 0; i < frames; i++) {
+            dbg_hash ^= (uint16_t)buf[i * 2];     dbg_hash *= 0x100000001b3ULL;
+            dbg_hash ^= (uint16_t)buf[i * 2 + 1]; dbg_hash *= 0x100000001b3ULL;
+        }
+        if (++ha_dbg_calls % 60 == 0)
+            printf("audio-cart frames=%u hash=0x%016llx\n",
+                   ha_dbg_calls, dbg_hash);
+    }
+    if (!ha_started) return;
+    for (i = 0; i < frames; i++) {
+        uint32_t w = atomic_load_explicit(&ha_w, memory_order_relaxed);
+        uint32_t r = atomic_load_explicit(&ha_r, memory_order_acquire);
+        if (w - r >= HA_RING_FRAMES)          /* full: drop this new sample */
+            continue;
+        {
+            uint32_t idx = (w & (HA_RING_FRAMES - 1u)) * 2u;
+            ha_ring[idx]     = buf[i * 2];
+            ha_ring[idx + 1] = buf[i * 2 + 1];
+        }
+        atomic_store_explicit(&ha_w, w + 1, memory_order_release);
+    }
+}
+
+static int host_audio_start(void) {
+    AudioStreamBasicDescription fmt;
+    int i;
+    if (ha_started) return 0;
+    memset(&fmt, 0, sizeof fmt);
+    fmt.mSampleRate = 44100.0;
+    fmt.mFormatID = kAudioFormatLinearPCM;
+    fmt.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    fmt.mBytesPerPacket = 4;
+    fmt.mFramesPerPacket = 1;
+    fmt.mBytesPerFrame = 4;
+    fmt.mChannelsPerFrame = 2;
+    fmt.mBitsPerChannel = 16;
+    if (AudioQueueNewOutput(&fmt, ha_callback, NULL, NULL, NULL, 0, &ha_q) != noErr)
+        return -1;
+    for (i = 0; i < 3; i++) {
+        if (AudioQueueAllocateBuffer(ha_q, HA_QBUF_FRAMES * 4, &ha_bufs[i]) != noErr)
+            return -1;
+        ha_fill(ha_bufs[i]);                  /* pre-fill with silence */
+    }
+    ha_started = 1;
+    if (AudioQueueStart(ha_q, NULL) != noErr) return -1;
+    return 0;
+}
+
 
 /* ------------------------------------------------------------------ */
 
@@ -250,8 +359,12 @@ static int tigr_build_cart_register_keys(void) {
     self.tick = 1;                            /* frame 0 is already on screen */
     self.lastTick = [NSDate timeIntervalSinceReferenceDate];
     if (first) [self.view setFramePixels:first->pix width:first->w height:first->h];
+    if (host_audio_start() != 0)
+        fprintf(stderr, "audio: AudioQueue unavailable; running video only\n");
 
-    [NSTimer scheduledTimerWithTimeInterval:1.0 / 60.0
+    /* 59.7275 Hz is the DMG's real frame rate. Matching it here keeps audio
+     * production and consumption in step instead of slowly filling the ring. */
+    [NSTimer scheduledTimerWithTimeInterval:1.0 / 59.7275
                                      target:self
                                    selector:@selector(tick:)
                                    userInfo:nil

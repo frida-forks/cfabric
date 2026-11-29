@@ -14,12 +14,17 @@
 #include "tigr.h"
 #include "gb_core.c"
 
+/* Host audio sink (registered with cf_add_symbol by tigr_cocoa). Headless
+ * carts never call this. */
+extern void host_audio_push(const int16_t *buf, int frames);
+
 #ifndef GB_DEFAULT_ROM
 #define GB_DEFAULT_ROM "examples/gameboy/roms/libbet.gb"
 #endif
 
 static Tigr *gb_screen;
 static uint8_t gb_rombuf[1024 * 1024];
+static int16_t gb_abuf[4096 * 2];
 static int gb_cart_ready;
 
 static void gb_cart_keys(Tigr *bmp) {
@@ -80,6 +85,12 @@ Tigr *frame(unsigned i) {
 
     gb_cart_keys(gb_screen);
     gb_run_frame();
+
+    /* Hand this frame's APU samples to the host (no-op when headless). */
+    {
+        int n = gb_audio_render(gb_abuf, 4096);
+        if (n > 0) host_audio_push(gb_abuf, n);
+    }
 
     for (y = 0; y < 144; y++)
         for (x = 0; x < 160; x++) {

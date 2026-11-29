@@ -139,7 +139,8 @@ def test_cocoa_color_channels():
         r = run([cc, "-O2", "-fobjc-arc", "-I" + os.path.join(ROOT, "include"),
                  "-I" + tigr_dir, '-DTIGR_DIR="%s"' % tigr_dir,
                  "-o", binp, src, "-L" + ROOT, "-lcfabric", "-framework", "Cocoa",
-                 "-framework", "ImageIO", "-Wl,-rpath," + ROOT])
+                 "-framework", "ImageIO", "-framework", "AudioToolbox",
+                 "-Wl,-rpath," + ROOT])
         if r.returncode != 0:
             print(f"  [SKIP] build failed: {r.stderr.splitlines()[0][:120]}")
             return
@@ -189,7 +190,8 @@ def test_cocoa_host_headless():
         binp = os.path.join(td, "tigr_cocoa")
         r = run([cc, "-O2", "-fobjc-arc", "-I" + os.path.join(ROOT, "include"),
                  "-I" + tigr_dir, '-DTIGR_DIR="%s"' % tigr_dir,
-                 "-o", binp, src, "-L" + ROOT, "-lcfabric", "-framework", "Cocoa", "-framework", "ImageIO",
+                 "-o", binp, src, "-L" + ROOT, "-lcfabric", "-framework", "Cocoa",
+                 "-framework", "ImageIO", "-framework", "AudioToolbox",
                  "-Wl,-rpath," + ROOT])
         if r.returncode != 0:
             print(f"  [SKIP] Cocoa host build failed: {r.stderr.splitlines()[0][:120]}")

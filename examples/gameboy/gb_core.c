@@ -1,5 +1,5 @@
 /* ============================================================================
- * GB_CORE.C — LR35902 CPU core, memory map, timer, interrupts, serial. Phase 1.
+ * GB_CORE.C — LR35902 CPU, memory map, PPU, timer, interrupts, serial, APU.
  *
  * Scope (deliberately):
  *   - full opcode set (base 256 + CB 256), instruction-level timing with a
@@ -13,7 +13,9 @@
  *   - interrupts: IE/IF, EI-with-one-instruction-delay, RETI, HALT (wakes on
  *     any unmasked pending IRQ; with IME=0 execution simply continues -- the
  *     HALT bug is not emulated; illegal opcodes are quiet 4-cycle NOPs).
- *   - no PPU, no APU: their registers are plain RAM that reads back.
+ *   - scanline PPU (background, window, sprites, DMA) and a four-channel
+ *     DMG APU (square+sweep, square, wave, noise) mixed at 44.1 kHz; the
+ *     cart drains the ring to the Cocoa host, the CLI hashes it.
  *
  * Constraints: no stdio, no malloc, no 3-D arrays, no variadic definitions;
  * dispatch is a function-pointer table (bench/gb_dispatch_spike.c: >100x
@@ -132,7 +134,7 @@ static void gb_render_line(uint8_t ly) {
         for (x = 0; x < 160; x++) {
             int wx = (int)io[0x4B] - 7;
             int rx = (int)x - wx;
-            uint8_t idx, ta, tb, col;
+            uint8_t idx, ta, tb;
             uint16_t taddr;
             if (rx < 0) continue;
             idx = vram[(wmap + my * 32u + (uint16_t)(rx >> 3)) & 0x1FFFu];
@@ -240,6 +242,415 @@ static void gb_oam_dma(uint8_t page) {
     for (i = 0; i < 160; i++) oam[i] = gb_read8((uint16_t)(src + i));
 }
 
+/* ---- APU (phase 3): four DMG channels, frame sequencer at 512 Hz ----
+ * Channel timers are advanced in blocks bounded by the 44.1 kHz output
+ * period (~95 T-cycles), which keeps each channel's real period exactly and
+ * costs ~12% of the frame budget instead of ~85% for per-instruction
+ * clocking. The mix goes into a small ring: the tigr cart drains it per frame
+ * and hands the block to the host; the CLI hashes it. No heap.
+ *
+ * Register file: FF10-FF2F live in io[] exactly as last written (masked to
+ * their writable bits), wave RAM in apu_wave[]. Channel state that is not a
+ * register lives in the arrays below. */
+#define APU_RING_FRAMES 8192u                /* power of two */
+static int16_t  apu_ring[APU_RING_FRAMES * 2];
+static uint32_t apu_ring_w, apu_ring_r;      /* free-running frame counters */
+static uint8_t  apu_wave[16];
+static uint32_t apu_fs_acc;                  /* T-cycles into the 512 Hz step */
+static uint8_t  apu_fs_step;
+static uint32_t apu_smp_acc;                 /* 16.16 T-cycles into next sample */
+static uint32_t apu_pending;                 /* cycles not yet clocked (batched) */
+static uint32_t apu_smp_period;              /* 16.16 T-cycles per sample */
+static uint64_t apu_hash;                    /* FNV-1a over emitted samples */
+static uint32_t apu_nsamples;
+static int      apu_peak;                    /* max |sample| (silence detector) */
+static uint8_t  apu_on[4];                   /* channel enabled (triggered) */
+static uint8_t  apu_dac[4];                  /* DAC powered */
+static uint16_t apu_len[4];                  /* length counter (wave: 256) */
+static uint8_t  apu_vol[4];                  /* current envelope volume */
+static uint8_t  apu_envt[4];                 /* envelope timer */
+static uint32_t apu_timer[4];                /* T-cycles until the next step */
+static uint8_t  apu_pos[4];                  /* duty step / wave sample index */
+static uint16_t apu_lfsr;                    /* noise shift register */
+static uint8_t  apu_sw_timer, apu_sw_period;
+static uint16_t apu_sw_shadow;
+
+/* ---- APU: channel clocks, frame sequencer, mixer ----
+ * Register names below use their Pan Docs offsets from FF00. */
+static uint16_t apu_freq(int ch) {
+    if (ch == 0) return (uint16_t)(io[0x13] | ((io[0x14] & 7u) << 8));
+    if (ch == 1) return (uint16_t)(io[0x18] | ((io[0x19] & 7u) << 8));
+    if (ch == 2) return (uint16_t)(io[0x1D] | ((io[0x1E] & 7u) << 8));
+    return 0;
+}
+
+static uint32_t apu_period(int ch) {
+    uint32_t f;
+    if (ch == 3) {
+        static const uint16_t divs[8] = { 8, 16, 32, 48, 64, 80, 96, 112 };
+        uint32_t d = divs[io[0x22] & 7u] << ((io[0x22] >> 4) & 0x0Fu);
+        return 16u * d;
+    }
+    f = apu_freq(ch);
+    if (ch == 2) return 2u * (2048u - f);        /* wave: 32 steps/period */
+    return 4u * (2048u - f);                     /* square: 8 steps/period */
+}
+
+/* Envelope tick (64 Hz). */
+static void apu_env_clock(int ch) {
+    uint8_t nrx2;
+    if (ch == 2) return;                         /* wave channel has none */
+    nrx2 = (ch == 0) ? io[0x12] : (ch == 1) ? io[0x17] : io[0x22];
+    if ((nrx2 & 7u) == 0) return;
+    if (apu_envt[ch]) apu_envt[ch]--;
+    if (apu_envt[ch] == 0) {
+        apu_envt[ch] = (uint8_t)(nrx2 & 7u);
+        if (nrx2 & 0x08u) { if (apu_vol[ch] < 15u) apu_vol[ch]++; }
+        else              { if (apu_vol[ch] > 0u)  apu_vol[ch]--; }
+    }
+}
+
+/* Length tick (256 Hz, frame sequencer steps 0/2/4/6). */
+static void apu_len_clock(int ch) {
+    uint8_t en;
+    if (ch == 0)      en = (uint8_t)((io[0x14] >> 6) & 1u);
+    else if (ch == 1) en = (uint8_t)((io[0x19] >> 6) & 1u);
+    else if (ch == 2) en = (uint8_t)((io[0x1E] >> 6) & 1u);
+    else              en = (uint8_t)((io[0x23] >> 6) & 1u);
+    if (en && apu_len[ch]) {
+        apu_len[ch]--;
+        if (apu_len[ch] == 0) apu_on[ch] = 0;
+    }
+}
+
+/* Channel 1 frequency sweep (128 Hz, steps 2/6). */
+static uint16_t apu_sweep_next(void) {
+    uint16_t delta = (uint16_t)(apu_sw_shadow >> (io[0x10] & 7u));
+    if (io[0x10] & 0x08u) return (uint16_t)(apu_sw_shadow - delta);
+    return (uint16_t)(apu_sw_shadow + delta);
+}
+
+static void apu_sweep_clock(void) {
+    uint16_t nf;
+    uint8_t period = (uint8_t)((io[0x10] >> 4) & 7u);
+    if (!((io[0x10] & 0x70u) || (io[0x10] & 7u))) return;   /* disabled */
+    if (apu_sw_timer) apu_sw_timer--;
+    if (apu_sw_timer) return;
+    apu_sw_timer = period ? period : 8u;         /* period 0 reloads with 8 */
+    if (!period) return;                         /* but never calculates */
+    nf = apu_sweep_next();
+    if (nf > 2047u) { apu_on[0] = 0; return; }
+    if ((io[0x10] & 7u) == 0) return;            /* shift 0: no write-back */
+    apu_sw_shadow = nf;
+    io[0x13] = (uint8_t)(nf & 0xFFu);
+    io[0x14] = (uint8_t)((io[0x14] & 0xF8u) | (nf >> 8));
+    if (apu_sweep_next() > 2047u) apu_on[0] = 0;
+}
+
+static void apu_fs_clock(void) {
+    uint8_t s = apu_fs_step;
+    int ch;
+    if ((s & 1u) == 0) {                         /* steps 0,2,4,6 */
+        for (ch = 0; ch < 4; ch++) apu_len_clock(ch);
+    }
+    if (s == 2 || s == 6) apu_sweep_clock();
+    if (s == 7) for (ch = 0; ch < 4; ch++) apu_env_clock(ch);
+    apu_fs_step = (uint8_t)((s + 1u) & 7u);
+}
+
+static void apu_step(int ch) {
+    if (ch == 3) {
+        uint16_t bit = (uint16_t)((apu_lfsr ^ (apu_lfsr >> 1)) & 1u);
+        apu_lfsr = (uint16_t)((apu_lfsr >> 1) | (bit << 14));
+        if (io[0x22] & 0x08u) {
+            apu_lfsr = (uint16_t)((apu_lfsr & ~(1u << 6)) | (bit << 6));
+        }
+    } else if (ch == 2) apu_pos[2] = (uint8_t)((apu_pos[2] + 1u) & 31u);
+    else                apu_pos[ch] = (uint8_t)((apu_pos[ch] + 1u) & 7u);
+}
+
+static void apu_clock(uint32_t cycles) {
+    int ch;
+    uint32_t rem;
+    apu_fs_acc += cycles;
+    while (apu_fs_acc >= 8192u) { apu_fs_acc -= 8192u; apu_fs_clock(); }
+    for (ch = 0; ch < 4; ch++) {
+        uint32_t per;
+        if (!apu_on[ch] || !apu_dac[ch]) continue;
+        per = apu_period(ch);
+        if (per == 0) per = 4;
+        rem = cycles;
+        while (rem >= apu_timer[ch]) {
+            rem -= apu_timer[ch];
+            apu_timer[ch] = per;
+            apu_step(ch);
+        }
+        apu_timer[ch] -= rem;
+    }
+}
+
+/* Channel outputs: signed so silence is 0 and the mix has no DC step. */
+static int apu_square_out(int ch) {
+    static const uint8_t duty[4] = { 0x01, 0x81, 0x87, 0x7E };  /* 12.5/25/50/75% */
+    uint8_t d;
+    if (!apu_on[ch] || !apu_dac[ch]) return 0;
+    d = (ch == 0) ? (uint8_t)(io[0x11] >> 6) : (uint8_t)(io[0x16] >> 6);
+    if ((duty[d] >> apu_pos[ch]) & 1u) return (int)apu_vol[ch];
+    return -(int)apu_vol[ch];
+}
+
+static int apu_wave_out(void) {
+    uint8_t s, lvl;
+    if (!apu_on[2] || !apu_dac[2]) return 0;
+    s = apu_wave[apu_pos[2] >> 1];
+    s = (apu_pos[2] & 1u) ? (uint8_t)(s & 0x0Fu) : (uint8_t)(s >> 4);
+    lvl = (uint8_t)((io[0x1C] >> 5) & 3u);
+    if (lvl == 0) return 0;                      /* muted */
+    lvl--;                                       /* 0 = 100%, 1 = 50%, 2 = 25% */
+    s = (uint8_t)(s >> lvl);
+    return ((int)s - (8 >> lvl)) * 2;            /* centre on zero, scale by level */
+}
+
+static int apu_noise_out(void) {
+    if (!apu_on[3] || !apu_dac[3]) return 0;
+    if (apu_lfsr & 1u) return -(int)apu_vol[3];
+    return (int)apu_vol[3];
+}
+
+static void apu_emit(void) {
+    int ch, o, l = 0, r = 0;
+    if (io[0x26] & 0x80u) {
+        for (ch = 0; ch < 4; ch++) {
+            if (ch < 2)      o = apu_square_out(ch);
+            else if (ch == 2) o = apu_wave_out();
+            else             o = apu_noise_out();
+            if (io[0x25] & (1u << ch))        r += o;  /* NR51 low: right */
+            if (io[0x25] & (0x10u << ch))     l += o;  /* NR51 high: left */
+        }
+        l *= (int)(((io[0x24] >> 4) & 7u) + 1u);
+        r *= (int)((io[0x24] & 7u) + 1u);
+    }
+    l *= 40; r *= 40;                            /* |max| = 4*15*8*40 = 19200 */
+    if (l > apu_peak) apu_peak = l;
+    if (-l > apu_peak) apu_peak = -l;
+    if (r > apu_peak) apu_peak = r;
+    if (-r > apu_peak) apu_peak = -r;
+    apu_ring[(apu_ring_w & (APU_RING_FRAMES - 1u)) * 2u]     = (int16_t)l;
+    apu_ring[(apu_ring_w & (APU_RING_FRAMES - 1u)) * 2u + 1u] = (int16_t)r;
+    apu_ring_w++;
+    if (apu_ring_w - apu_ring_r > APU_RING_FRAMES)   /* producer overran consumer */
+        apu_ring_r = apu_ring_w - APU_RING_FRAMES;
+    apu_hash ^= (uint16_t)l; apu_hash *= 0x100000001b3ULL;
+    apu_hash ^= (uint16_t)r; apu_hash *= 0x100000001b3ULL;
+    apu_nsamples++;
+}
+
+static void apu_advance(uint32_t cycles) {
+    apu_pending += cycles;
+    apu_smp_acc += cycles << 16;
+    while (apu_smp_acc >= apu_smp_period) {
+        apu_smp_acc -= apu_smp_period;
+        apu_clock(apu_pending);                  /* one ~95-cycle block */
+        apu_pending = 0;
+        apu_emit();
+    }
+}
+
+static void apu_trigger(int ch);
+
+/* Full length: 64 for square/noise, 256 for wave. */
+static uint16_t apu_full_len(int ch) { return (ch == 2) ? 256u : 64u; }
+
+/* NRx4 write: bit 6 is length enable, bit 7 trigger. On DMG, raising the
+ * enable bit during the first half of a length period clocks the counter once
+ * immediately (blargg's 03-trigger). */
+static void apu_nr4_write(int ch, uint8_t v) {
+    static const uint8_t offs[4] = { 0x14, 0x19, 0x1E, 0x23 };
+    uint8_t off = offs[ch];
+    uint8_t old_en = (uint8_t)((io[off] >> 6) & 1u);
+    uint8_t new_en = (uint8_t)((v >> 6) & 1u);
+    if ((apu_fs_step & 1u) && new_en && !old_en && apu_len[ch] > 0) {
+        apu_len[ch]--;
+        if (apu_len[ch] == 0 && !(v & 0x80u)) apu_on[ch] = 0;
+    }
+    io[off] = (uint8_t)(v & 0xC7u);
+    if (v & 0x80u) apu_trigger(ch);
+}
+
+/* Trigger handlers. Length reload rule: a zero counter becomes 64 first. */
+static void apu_trigger(int ch) {
+    if (ch == 0) {
+        uint16_t f = apu_freq(0);
+        apu_on[0] = 1;
+        if (apu_len[0] == 0)
+            apu_len[0] = (uint16_t)(((apu_fs_step & 1u) && (io[0x14] & 0x40u))
+                                    ? apu_full_len(0) - 1u : apu_full_len(0));
+        apu_timer[0] = 4u * (2048u - f);
+        apu_pos[0] = 0;
+        apu_vol[0] = (uint8_t)(io[0x12] >> 4);
+        apu_envt[0] = (uint8_t)(io[0x12] & 7u);
+        apu_dac[0] = (uint8_t)((io[0x12] & 0xF8u) != 0);
+        if (!apu_dac[0]) apu_on[0] = 0;
+        apu_sw_shadow = f;
+        apu_sw_period = (uint8_t)((io[0x10] >> 4) & 7u);
+        apu_sw_timer = apu_sw_period ? apu_sw_period : 8u;
+        if (io[0x10] & 7u) { if (apu_sweep_next() > 2047u) apu_on[0] = 0; }
+    } else if (ch == 1) {
+        uint16_t f = apu_freq(1);
+        apu_on[1] = 1;
+        if (apu_len[1] == 0)
+            apu_len[1] = (uint16_t)(((apu_fs_step & 1u) && (io[0x19] & 0x40u))
+                                    ? apu_full_len(1) - 1u : apu_full_len(1));
+        apu_timer[1] = 4u * (2048u - f);
+        apu_pos[1] = 0;
+        apu_vol[1] = (uint8_t)(io[0x17] >> 4);
+        apu_envt[1] = (uint8_t)(io[0x17] & 7u);
+        apu_dac[1] = (uint8_t)((io[0x17] & 0xF8u) != 0);
+        if (!apu_dac[1]) apu_on[1] = 0;
+    } else if (ch == 2) {
+        uint16_t f = apu_freq(2);
+        apu_on[2] = 1;
+        if (apu_len[2] == 0)
+            apu_len[2] = (uint16_t)(((apu_fs_step & 1u) && (io[0x1E] & 0x40u))
+                                    ? apu_full_len(2) - 1u : apu_full_len(2));
+        apu_timer[2] = 2u * (2048u - f);
+        apu_pos[2] = 0;
+        apu_dac[2] = (uint8_t)((io[0x1A] & 0x80u) != 0);
+        if (!apu_dac[2]) apu_on[2] = 0;
+    } else {
+        apu_on[3] = 1;
+        if (apu_len[3] == 0)
+            apu_len[3] = (uint16_t)(((apu_fs_step & 1u) && (io[0x23] & 0x40u))
+                                    ? apu_full_len(3) - 1u : apu_full_len(3));
+        { /* noise period = 16 * (divisor << shift), divisor 8/16/.../112 */
+            static const uint16_t divs[8] = { 8, 16, 32, 48, 64, 80, 96, 112 };
+            uint32_t d = divs[io[0x22] & 7u];
+            if (d == 0) d = 8;
+            apu_timer[3] = 16u * (d << ((io[0x22] >> 4) & 0x0Fu));
+        }
+        apu_lfsr = 0x7FFFu;
+        apu_vol[3] = (uint8_t)(io[0x21] >> 4);
+        apu_envt[3] = (uint8_t)(io[0x21] & 7u);
+        apu_dac[3] = (uint8_t)((io[0x21] & 0xF8u) != 0);
+        if (!apu_dac[3]) apu_on[3] = 0;
+    }
+}
+
+/* APU register access. io[] holds masked writer state; reads add the
+ * read-only bits hardware forces. */
+static uint8_t apu_read_reg(uint16_t a) {
+    uint8_t i = (uint8_t)(a - 0xFF00u);
+    static const uint8_t rd_or[0x16] = {
+        0x80, 0x3F, 0x00, 0xFF, 0xBF, 0xFF, 0x3F, 0x00, 0xFF, 0xBF,
+        0x7F, 0xFF, 0x9F, 0xFF, 0xBF, 0xFF, 0xFF, 0x00, 0x00, 0xBF,
+        0x00, 0x00
+    };
+    if (i >= 0x30u && i <= 0x3Fu) return apu_wave[i - 0x30u];
+    if (i == 0x26u) {
+        uint8_t st = 0;
+        if (apu_on[0]) st |= 1u;
+        if (apu_on[1]) st |= 2u;
+        if (apu_on[2]) st |= 4u;
+        if (apu_on[3]) st |= 8u;
+        return (uint8_t)(0x70u | (io[0x26] & 0x80u) | st);
+    }
+    if (i > 0x26u) return 0xFFu;
+    if (i == 0x11u || i == 0x16u)               /* duty readable, length not */
+        return (uint8_t)((io[i] & 0xC0u) | 0x3Fu);
+    return (uint8_t)(io[i] | rd_or[i - 0x10u]);
+}
+
+static void apu_write_reg(uint16_t a, uint8_t v) {
+    uint8_t i = (uint8_t)(a - 0xFF00u);
+    if (i >= 0x30u && i <= 0x3Fu) { apu_wave[i - 0x30u] = v; return; }
+    if (i == 0x26u) {
+        if (v & 0x80u) { io[0x26] = 0x80u; return; }
+        io[0x26] = 0;                            /* power off clears the file */
+        { int k; for (k = 0x10; k <= 0x25; k++) io[k] = 0; }
+        { int k; for (k = 0; k < 4; k++) {
+            apu_on[k] = 0; apu_dac[k] = 0;
+            apu_vol[k] = 0; apu_envt[k] = 0; apu_pos[k] = 0; } }
+        /* DMG: the length counters survive (blargg 08/11). */
+        return;
+    }
+    if (i > 0x26u) return;                       /* FF27-FF2F unused */
+    if (!(io[0x26] & 0x80u)) {                   /* DMG: only length loads work */
+        if (i == 0x11u) apu_len[0] = (uint16_t)(64u - (v & 0x3Fu));
+        else if (i == 0x16u) apu_len[1] = (uint16_t)(64u - (v & 0x3Fu));
+        else if (i == 0x1Bu) apu_len[2] = (uint16_t)(256u - v);
+        else if (i == 0x20u) apu_len[3] = (uint16_t)(64u - (v & 0x3Fu));
+        return;
+    }
+    switch (i) {
+    case 0x10: io[0x10] = (uint8_t)(v & 0x7Fu); return;
+    case 0x11: io[0x11] = v;
+               apu_len[0] = (uint8_t)(64u - (v & 0x3Fu)); return;
+    case 0x12: io[0x12] = v; apu_dac[0] = (uint8_t)((v & 0xF8u) != 0);
+               if (!apu_dac[0]) apu_on[0] = 0; return;
+    case 0x13: io[0x13] = v; return;
+    case 0x14: apu_nr4_write(0, v); return;
+    case 0x16: io[0x16] = v;
+               apu_len[1] = (uint8_t)(64u - (v & 0x3Fu)); return;
+    case 0x17: io[0x17] = v; apu_dac[1] = (uint8_t)((v & 0xF8u) != 0);
+               if (!apu_dac[1]) apu_on[1] = 0; return;
+    case 0x18: io[0x18] = v; return;
+    case 0x19: apu_nr4_write(1, v); return;
+    case 0x1A: io[0x1A] = (uint8_t)(v & 0x80u);
+               apu_dac[2] = (uint8_t)((v & 0x80u) != 0);
+               if (!apu_dac[2]) apu_on[2] = 0; return;
+    case 0x1B: io[0x1B] = v;
+               apu_len[2] = (uint16_t)(256u - v); return;
+    case 0x1C: io[0x1C] = (uint8_t)(v & 0x60u); return;
+    case 0x1D: io[0x1D] = v; return;
+    case 0x1E: apu_nr4_write(2, v); return;
+    case 0x20: io[0x20] = v;
+               apu_len[3] = (uint8_t)(64u - (v & 0x3Fu)); return;
+    case 0x21: io[0x21] = v; apu_dac[3] = (uint8_t)((v & 0xF8u) != 0);
+               if (!apu_dac[3]) apu_on[3] = 0; return;
+    case 0x22: io[0x22] = v; return;
+    case 0x23: apu_nr4_write(3, v); return;
+    case 0x24: io[0x24] = v; return;
+    case 0x25: io[0x25] = v; return;
+    default:   io[i] = v; return;
+    }
+}
+
+static void apu_reset(void) {
+    int k;
+    for (k = 0; k < 16; k++) apu_wave[k] = 0;
+    for (k = 0; k < 0x17; k++) io[0x10 + k] = 0;
+    for (k = 0; k < 4; k++) {
+        apu_on[k] = 0; apu_dac[k] = 0; apu_len[k] = 0;
+        apu_vol[k] = 0; apu_envt[k] = 0; apu_pos[k] = 0; apu_timer[k] = 4;
+    }
+    io[0x26] = 0x80u;                            /* post-boot: powered */
+    apu_fs_acc = 0; apu_fs_step = 0;
+    apu_smp_acc = 0;
+    apu_pending = 0;
+    apu_smp_period = 6233059u;                   /* (4194304<<16)/44100 */
+    apu_ring_w = apu_ring_r = 0;
+    apu_hash = 0xcbf29ce484222325ULL;
+    apu_nsamples = 0;
+    apu_peak = 0;
+    apu_lfsr = 0x7FFFu;
+    apu_sw_timer = apu_sw_period = 0;
+    apu_sw_shadow = 0;
+}
+
+/* Cart-facing: drain generated stereo samples (0 if the ring ran dry). */
+static int gb_audio_render(int16_t *out, int frames) {
+    int n = 0;
+    while (n < frames && apu_ring_r != apu_ring_w) {
+        uint32_t i = (apu_ring_r & (APU_RING_FRAMES - 1u)) * 2u;
+        out[n * 2]     = apu_ring[i];
+        out[n * 2 + 1] = apu_ring[i + 1];
+        apu_ring_r++;
+        n++;
+    }
+    return n;
+}
+
+
 /* window internal line resets when LY wraps */
 /* ---- timer ---- */
 static uint16_t divCnt;                      /* ticks every T-cycle; DIV = high byte */
@@ -252,6 +663,7 @@ static const uint16_t tacPeriod[4] = { 1024, 16, 64, 256 };
 static char     gb_serial[8192];
 static uint16_t serialTimer;                 /* T-cycles until transfer completes */
 static uint32_t gb_serial_len;
+
 
 /* ---- 8-bit register pointer table (index 6 = (HL), built at reset:
  * file-scope initialisation with data addresses is not a CFabric feature,
@@ -676,6 +1088,7 @@ static uint8_t gb_read8(uint16_t a) {
     if (a < 0xFE00u) return wram[a - 0xC000u];      /* 0xC000-0xFDFF + echo region */
     if (a < 0xFF00u) return oam[a - 0xFE00u];
     if (a < 0xFF80u) {
+        if (a >= 0xFF10u && a <= 0xFF3Fu) return apu_read_reg(a);
         if (a == 0xFF04u) return (uint8_t)(divCnt >> 8);
         if (a == 0xFF05u) return tima;
         if (a == 0xFF07u) return (uint8_t)(io[7] | 0xF8u);
@@ -720,6 +1133,7 @@ static void gb_write8(uint16_t a, uint8_t v) {
     if (a < 0xFE00u) { wram[a - 0xC000u] = v; return; }
     if (a < 0xFF00u) { oam[a - 0xFE00u] = v; return; }
     if (a < 0xFF80u) {
+        if (a >= 0xFF10u && a <= 0xFF3Fu) { apu_write_reg(a, v); return; }
         if (a == 0xFF02u) {
             io[2] = v;
             if (v & 0x80u) {
@@ -753,6 +1167,7 @@ static void gb_write8(uint16_t a, uint8_t v) {
 static void gb_tick(uint32_t cycles) {
     uint32_t period, left = cycles;
     divCnt = (uint16_t)(divCnt + cycles);
+    apu_advance(cycles);
     while (left--) gb_ppu_cycle();
     if (serialTimer) {
         if (cycles >= serialTimer) {
@@ -886,6 +1301,7 @@ static void gb_reset(void) {
     for (i = 0; i < 128; i++) hram[i] = 0;
     for (i = 0; i < 0x80; i++) io[i] = 0;
     IF_REG = 0xE1; IE_REG = 0;
+    apu_reset();
     gb_cyc = 0;
     gb_ly = 0; gb_lline = 0; gb_vblank_fired = 0; gb_wly = 0;
     for (i = 0; i < 144; i++)
