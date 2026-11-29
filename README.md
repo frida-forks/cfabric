@@ -87,7 +87,7 @@ libm). Structural tail calls lower to `return_call`, so deep tail recursion
 does not grow the stack. SIMD is still disabled for `ARCH_WASM`, and
 `--wasm-names` adds a `name` section for readable DevTools/stack traces.
 
-That makes the compiler's whole 18-program differential suite runnable as
+That makes the compiler's whole 22-program differential suite runnable as
 Wasm: `python3 tests/run_tests.py --wasm` (part of `make test`) compiles every
 `tests/programs/*.c` to a module, validates it and diffs its output against
 clang. `make fuzz` complements it with generated UB-free programs compared on

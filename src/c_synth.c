@@ -308,12 +308,90 @@ static uint8_t size_to_scale(uint32_t sz) {
 
 /* ============================================================================
  * Symbol Lookups
+ *
+ * Every table here is append-only within a translation unit -- entries are only
+ * removed by cf_synth_program() zeroing the whole table -- and every table
+ * starts with a fixed-size `name` field, so one FNV-1a index serves all of them.
+ * A linear scan was quadratic in the number of declarations: every header's
+ * enum constants accumulate in the same table, so a lookup late in a
+ * translation unit compared against almost all of them on every identifier.
+ *
+ * The index is built lazily by sym_index_sync(), which hashes any entries
+ * appended since the previous lookup.  That keeps the dozens of `count++` sites
+ * from having to touch the index, at the cost of requiring an *explicit* reset
+ * in cf_synth_program(): inferring the reset from a shrunken count is unsound,
+ * because a table that grows back past its previous size before its next lookup
+ * would keep a stale chain and resolve names to the wrong slot.
+ *
+ * Chains are prepended, so a bucket lists indices in descending order and the
+ * *last* match is the lowest index: exactly what the old linear scan returned
+ * when a name is declared twice (Doom does this with `enum { false, true }`).
  * ============================================================================ */
-static int find_typedef(const char *name) {
-    for (uint32_t i = 0; i < s_typedef_count; i++) {
-        if (strcmp(s_typedefs[i].name, name) == 0) return (int)i;
+#define SYM_HASH_BUCKETS 4096
+#define SYM_HASH_MAX     2048   /* >= MAX_ENUMS, the largest table */
+
+typedef struct {
+    uint32_t head[SYM_HASH_BUCKETS];  /* entry index + 1; 0 = empty bucket */
+    uint32_t next[SYM_HASH_MAX];      /* next entry index + 1; 0 = end of chain */
+    uint32_t indexed;                 /* entries already hashed */
+} SymIndex;
+
+static SymIndex s_ix_typedef, s_ix_struct, s_ix_enum;
+static SymIndex s_ix_global,  s_ix_core,   s_ix_extern;
+
+static uint32_t sym_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    while (*s) {
+        h ^= (uint8_t)*s++;
+        h *= 16777619u;
     }
-    return -1;
+    return h;
+}
+
+/* Forget everything indexed so far.  cf_synth_program() calls this for every
+ * table it zeroes, so the index can never outlive the table it describes. */
+static void sym_index_clear(SymIndex *ix) {
+    memset(ix->head, 0, sizeof(ix->head));
+    ix->indexed = 0;
+}
+
+static void sym_index_clear_all(void) {
+    sym_index_clear(&s_ix_typedef);
+    sym_index_clear(&s_ix_struct);
+    sym_index_clear(&s_ix_enum);
+    sym_index_clear(&s_ix_global);
+    sym_index_clear(&s_ix_core);
+    sym_index_clear(&s_ix_extern);
+}
+
+/* Index any entries appended since the last call. */
+static void sym_index_sync(SymIndex *ix, const void *base, size_t stride,
+                           uint32_t count) {
+    if (count > SYM_HASH_MAX) cf_die(0, "symbol index overflow");
+    for (uint32_t i = ix->indexed; i < count; i++) {
+        const char *name = (const char *)base + (size_t)i * stride;
+        uint32_t b = sym_hash(name) & (SYM_HASH_BUCKETS - 1);
+        ix->next[i] = ix->head[b];
+        ix->head[b] = i + 1;
+    }
+    ix->indexed = count;
+}
+
+static int sym_index_find(const SymIndex *ix, const void *base, size_t stride,
+                          const char *name) {
+    int found = -1;
+    for (uint32_t e = ix->head[sym_hash(name) & (SYM_HASH_BUCKETS - 1)];
+         e; e = ix->next[e - 1]) {
+        if (strcmp((const char *)base + (size_t)(e - 1) * stride, name) == 0)
+            found = (int)(e - 1);   /* keep scanning: last hit is the lowest index */
+    }
+    return found;
+}
+
+static int find_typedef(const char *name) {
+    sym_index_sync(&s_ix_typedef, s_typedefs, sizeof(s_typedefs[0]),
+                   s_typedef_count);
+    return sym_index_find(&s_ix_typedef, s_typedefs, sizeof(s_typedefs[0]), name);
 }
 
 static void add_typedef(const char *name, CType t) {
@@ -330,38 +408,35 @@ static void add_typedef(const char *name, CType t) {
 }
 
 static int find_struct(const char *name) {
-    for (uint32_t i = 0; i < g_cf.struct_count; i++) {
-        if (strcmp(g_cf.structs[i].name, name) == 0) return (int)i;
-    }
-    return -1;
+    sym_index_sync(&s_ix_struct, g_cf.structs, sizeof(g_cf.structs[0]),
+                   g_cf.struct_count);
+    return sym_index_find(&s_ix_struct, g_cf.structs, sizeof(g_cf.structs[0]),
+                          name);
 }
 
 static int find_enum(const char *name) {
-    for (uint32_t i = 0; i < s_enum_count; i++) {
-        if (strcmp(s_enums[i].name, name) == 0) return (int)i;
-    }
-    return -1;
+    sym_index_sync(&s_ix_enum, s_enums, sizeof(s_enums[0]), s_enum_count);
+    return sym_index_find(&s_ix_enum, s_enums, sizeof(s_enums[0]), name);
 }
 
 static int find_global(const char *name) {
-    for (uint32_t i = 0; i < g_cf.global_count; i++) {
-        if (strcmp(g_cf.globals[i].name, name) == 0) return (int)i;
-    }
-    return -1;
+    sym_index_sync(&s_ix_global, g_cf.globals, sizeof(g_cf.globals[0]),
+                   g_cf.global_count);
+    return sym_index_find(&s_ix_global, g_cf.globals, sizeof(g_cf.globals[0]),
+                          name);
 }
 
 static int find_core(const char *name) {
-    for (uint32_t i = 0; i < g_cf.core_count; i++) {
-        if (strcmp(g_cf.cores[i].name, name) == 0) return (int)i;
-    }
-    return -1;
+    sym_index_sync(&s_ix_core, g_cf.cores, sizeof(g_cf.cores[0]),
+                   g_cf.core_count);
+    return sym_index_find(&s_ix_core, g_cf.cores, sizeof(g_cf.cores[0]), name);
 }
 
 static int find_extern(const char *name) {
-    for (uint32_t i = 0; i < g_cf.extern_count; i++) {
-        if (strcmp(g_cf.externs[i].name, name) == 0) return (int)i;
-    }
-    return -1;
+    sym_index_sync(&s_ix_extern, g_cf.externs, sizeof(g_cf.externs[0]),
+                   g_cf.extern_count);
+    return sym_index_find(&s_ix_extern, g_cf.externs, sizeof(g_cf.externs[0]),
+                          name);
 }
 
 static int find_local(const char *name) {
@@ -6037,6 +6112,9 @@ void cf_synth_program(void) {
     s_glob_init_count  = 0;
     s_static_local_seq = 0;
     s_pos              = 0;
+
+    /* The name indexes must be cleared with the tables they describe. */
+    sym_index_clear_all();
 
     register_builtin_typedefs();
 

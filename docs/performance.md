@@ -233,50 +233,58 @@ Full provenance, deviations and the animation design: [`examples/juggler/README.
 
 ## 6. Compile Time & Code Size (CFabric vs GCC vs TinyCC vs Clang)
 
-`bench/compile_matrix.py` (`make bench-compile`) compiles the same 26 sources — the
-21 differential-suite programs plus the 5 examples — for the host ISA (arm64 here)
+`bench/compile_matrix.py` (`make bench-compile`) compiles the same 27 sources — the
+22 differential-suite programs plus the 5 examples — for the host ISA (arm64 here)
 with all four engines. Native compilers get `-std=c99 -O2`; CFabric implements C99
 and has no optimisation levels. Per-program raw output:
 [`bench/compile_results.txt`](../bench/compile_results.txt). §6.4 adds a real
 workload (doomgeneric, 82 translation units) via `make bench-doom`.
 
+The 27th program is `tests/programs/22_symbol_table_index.c`, added with the
+synthesizer symbol-table fix described in §6.4. It is deliberately wide (96
+typedefs, 96 enum constants, 64 globals, 24 structs), so it is one of the larger
+inputs and it moves the geometric means on its own. On the 26 programs that
+predate it the generated code is **byte-identical** to the previous run —
+1,039 / 372 / 1,016 / 341 B — which is the useful cross-check: the change below is
+speed, not codegen.
+
 ### 6.1 Compile time, milliseconds (lower is better)
 
 | Engine | Geometric mean | What it includes |
 | :--- | ---: | :--- |
-| **CFabric (pipeline)** | **0.245 ms** | lex → synth → opt → PnR → emit, in-process, excludes process start |
-| **CFabric (wall, compile only)** | **3.13 ms** | whole process, cross-target build (`--arch=x64`) so the program is not executed |
-| GCC 16.2 `-O2` | 124.2 ms | parse + codegen + external `as` + `ld64` + write Mach-O |
-| TinyCC 0.9.28 | 26.4 ms | parse + codegen + link a Mach-O executable |
-| Clang 21 `-O2` | 64.0 ms | parse + codegen + link (dominated by SDK header parsing) |
+| **CFabric (pipeline)** | **0.257 ms** | lex → synth → opt → PnR → emit, in-process, excludes process start |
+| **CFabric (wall, compile only)** | **3.20 ms** | whole process, cross-target build (`--arch=x64`) so the program is not executed |
+| GCC 16.2 `-O2` | 125.2 ms | parse + codegen + external `as` + `ld64` + write Mach-O |
+| TinyCC 0.9.28 | 26.6 ms | parse + codegen + link a Mach-O executable |
+| Clang 21 `-O2` | 64.4 ms | parse + codegen + link (dominated by SDK header parsing) |
 
-So the in-process pipeline is **~108× faster than TinyCC** and **~507× faster than
+So the in-process pipeline is **~104× faster than TinyCC** and **~487× faster than
 GCC**, and the full CFabric process is still ~8× faster than TinyCC, ~20× faster
-than Clang and ~40× faster than GCC. GCC is the slowest of the four on these small
+than Clang and ~39× faster than GCC. GCC is the slowest of the four on these small
 inputs because on macOS it drives an external assembler and `ld64` for every file;
-most of TinyCC's 26 ms is process start, not compilation.
+most of TinyCC's 27 ms is process start, not compilation.
 
 The scaling is the interesting part: on the largest input, `examples/sudoku_dlx.c`,
-CFabric takes 1.79 ms pipeline / 4.51 ms wall against 26.2 ms (tcc), 162.2 ms
-(clang) and 277.4 ms (gcc) — CFabric's cost tracks the netlist, while the native
+CFabric takes 1.77 ms pipeline / 5.46 ms wall against 28.5 ms (tcc), 180.9 ms
+(clang) and 281.1 ms (gcc) — CFabric's cost tracks the netlist, while the native
 compilers' tracks inlining and header parsing.
 
 Two caveats. CFabric never produces a standalone executable (it JITs), so its
 "wall" column is a compile-only cross build and includes no linking; and roughly
-2.9 ms of that 3.13 ms is `exec` plus dynamic linking of the CFabric binary itself,
+2.9 ms of that 3.20 ms is `exec` plus dynamic linking of the CFabric binary itself,
 which is why the pipeline figure is the honest code-generation cost.
 
 ### 6.2 Generated machine code, bytes (lower is better)
 
 | Engine | Geometric mean | Metric |
 | :--- | ---: | :--- |
-| **CFabric** | 1,039 | `code=` from `--stats`: emitted instructions **plus its literal pool** |
-| GCC `-O2` | 372 | sum of `__text*` sections of the produced executable |
-| TinyCC | 1,016 | `__text` section of the produced executable |
-| Clang `-O2` | **341** | `__text` section of the produced executable |
+| **CFabric** | 1,076 | `code=` from `--stats`: emitted instructions **plus its literal pool** |
+| GCC `-O2` | 383 | sum of `__text*` sections of the produced executable |
+| TinyCC | 1,071 | `__text` section of the produced executable |
+| Clang `-O2` | **353** | `__text` section of the produced executable |
 
-CFabric is within 2% of TinyCC on the geometric mean, 3.04× Clang and 2.79× GCC,
-and it wins where the source is branch-heavy rather than constant-foldable:
+CFabric is level with TinyCC on the geometric mean (1.00×), 3.05× Clang and 2.81×
+GCC, and it wins where the source is branch-heavy rather than constant-foldable:
 `05_functions_recursion_tco.c` is **844 B vs GCC's 1,388 B** and
 `14_core_bricks_opt.c` is **2,048 B vs TinyCC's 4,208 B**. It loses badly on the
 tiny fixed-checksum tests, where `-O2` folds whole computations to 64–348 bytes of
@@ -292,11 +300,11 @@ pool it emits with the code, while the native compilers put constants in
 
 | | GCC `-O2` | TinyCC | Clang `-O2` |
 | :--- | ---: | ---: | ---: |
-| Geometric mean | 35,142 B | 38,149 B | 35,146 B |
-| Smallest / largest | 33,432 / 50,136 B | 34,656 / 68,832 B | 33,432 / 50,168 B |
+| Geometric mean | 35,654 B | 38,629 B | 35,659 B |
+| Smallest / largest | 33,432 / 51,960 B | 34,656 / 68,832 B | 33,432 / 51,960 B |
 
 All three are dominated by the CRT and dyld stubs, which is why the totals track
-each other within ~9% even when the generated code differs by 2–3×. CFabric has no
+each other within ~8% even when the generated code differs by 2–3×. CFabric has no
 counterpart here: its output is a JIT'd code buffer, and the only image it writes
 is the bare-metal kernel (4–17 KB ELF depending on the program).
 
@@ -311,17 +319,17 @@ normal executable, so their wall time includes assembling, object I/O and linkin
 
 | Metric | CFabric | GCC `-O2` | TinyCC | Clang `-O2` |
 | :--- | ---: | ---: | ---: | ---: |
-| Wall clock (ms) | **260.6** | 10,624.3 | 443.9 | 3,643.8 |
-| In-process pipeline (ms) | **256.2** | n/a | n/a | n/a |
+| Wall clock (ms) | **176.5** | 10,393.9 | 448.8 | 3,700.8 |
+| In-process pipeline (ms) | **172.6** | n/a | n/a | n/a |
 | Generated code (B) | 1,034,892 | **223,396** | 441,556 | 270,836 |
 | Executable (B) | n/a (JIT) | 583,400 | 790,336 | **567,048** |
 
 Two things change at this scale. First, CFabric's process overhead disappears into
-the work: pipeline and wall clock converge at ~256 ms, because the ~2.9 ms startup
-is noise against 82 compilations. It is **1.70× faster than TinyCC** end to end
-(TinyCC has no optimiser to amortise either) and **14.0× faster than Clang** and
-**40.8× faster than GCC** — the same ordering, but the margin over TinyCC shrinks
-from 8× on 2 KB test programs to 1.7× once per-file overhead stops dominating.
+the work: pipeline and wall clock converge at ~173 ms, because the ~2.9 ms startup
+is noise against 82 compilations. It is **2.54× faster than TinyCC** end to end
+(TinyCC has no optimiser to amortise either) and **21.0× faster than Clang** and
+**58.9× faster than GCC** — the same ordering, but the margin over TinyCC shrinks
+from ~8× on 2 KB test programs to 2.5× once per-file overhead stops dominating.
 
 Second, the code-size ratio gets worse, not better: 1.03 MB of JIT image against
 271 KB of Clang `__text` (**3.8×**), 442 KB of TinyCC (2.3×) and 223 KB of GCC
@@ -342,6 +350,25 @@ hash index (and storing each name's length) cut the 82-TU build from 398 ms to
 256 ms with the same emitted code size and all four Doom frame hashes unchanged (`3945b019`, `40bc03a5`, `8db2d52d`, `3b05b325`). `#undef`
 removes entries by swap-remove, so the index re-links the moved entry;
 `tests/programs/21_macro_undef_redefine.c` pins that path.
+
+The same trace then exposed the second one. After the macro fix, `synth` was the
+largest phase (101 ms of 256) and the synthesizer had exactly the same shape: six
+name tables — typedefs, struct tags, enum constants, globals, cores, externs —
+searched by linear `strcmp`, with Doom's headers accumulating ~1,800 enum constants
+in one table, so an identifier late in a TU walked most of it. All six now share
+one FNV-1a index whose chain order preserves the old "first declaration wins"
+result, rebuilt lazily on the first lookup after an append and cleared explicitly
+when each translation unit starts. `synth` fell from **101.4 ms to 17.6 ms** and
+the 82-TU build from **256.2 ms to 172.6 ms**, again with byte-identical code
+(1,034,892 B) and all six frame hashes unchanged. The index lives in `c_synth.c`
+and costs 144 KB of static BSS; its per-TU reset has a regression test
+(`tests/test_link.py`, "symbol tables are reset between translation units"), because
+an earlier version inferred the reset from a shrunken count and miscompiled
+real Doom when a table grew back before its next lookup.
+
+Lexing is now the largest phase, at 86.7 ms (54%). It is mostly headers: every one
+of the 82 TUs re-preprocesses the same chain, so the next lever is a header cache,
+not more synthesizer work.
 
 All timings are the **fastest of five runs** after a warm-up (the machine is
 shared; the minimum is the run least disturbed by other load, and reproduces an
@@ -367,8 +394,8 @@ Two adjustments were needed to make the native columns comparable:
 
 These compile times are the design argument. A tiered JIT — interpret until hot,
 then baseline-compile, then opt-compile, with deopt points — exists to amortise an
-expensive compilation. At 0.245 ms for the whole pipeline (0.256 s for 82 TUs of
-Doom, i.e. ~3.1 ms per TU), amortising it is unnecessary, so CFabric has no
+expensive compilation. At 0.257 ms for the whole pipeline (0.173 s for 82 TUs of
+Doom, i.e. ~2.1 ms per TU), amortising it is unnecessary, so CFabric has no
 interpreter, no profiler and no tiers: it compiles everything once and jumps in.
 The taxonomy this sits in, and the cost it buys (no speculation, so 95% of `-O3`
 rather than above it), is in
@@ -472,7 +499,7 @@ types and the declared return type, with one import per distinct signature
 (growing linear memory above the stack), mem*/str*, qsort with a C comparator
 via the exported table, getenv/atoi/atoll and libm. Structural tail calls use
 `return_call`, so `sum_tail(100000, 0)` runs in constant stack. The whole
-18-program differential suite runs under Wasm (`tests/run_tests.py --wasm`)
+22-program differential suite runs under Wasm (`tests/run_tests.py --wasm`)
 with identical stdout to clang.
 
 Remaining limitations: SIMD is disabled for `ARCH_WASM` (Brick #5 is scalar

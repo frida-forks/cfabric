@@ -142,6 +142,47 @@ int main(void) {
 """
 
 
+# The synthesizer's name tables (enum constants, globals, struct tags, typedefs)
+# are searched through a hash index that is built lazily on lookup and must be
+# cleared when the next translation unit starts.  An earlier version inferred
+# the reset from a shrunken count, so a table that grew past the size the
+# previous TU left behind *before its next lookup* kept the old chains and
+# resolved names against another TU's slots.  Enum bodies and global definitions
+# do not look a name up, which makes these two TUs take exactly that path -- and
+# both of them define `RESET_A0`, with different values, so a stale hit is a
+# wrong number rather than just a missing symbol.
+RESET_A = r"""
+enum { RESET_A0 = 2, RESET_A1 = 3 };
+int ra_global0 = 5;
+int ra_global1 = 7;
+int ra_total(void) { return RESET_A0 + RESET_A1 + ra_global0 + ra_global1; }
+"""
+
+RESET_B = r"""
+#include <stdio.h>
+enum {
+    RESET_B0 = 100, RESET_B1 = 101, RESET_B2 = 102, RESET_B3 = 103,
+    RESET_B4 = 104, RESET_B5 = 105, RESET_B6 = 106, RESET_B7 = 107,
+    RESET_B8 = 108, RESET_B9 = 109, RESET_B10 = 110, RESET_B11 = 111
+};
+/* Same name as the first TU's, different value: only the local one is right. */
+enum { RESET_A0 = 40 };
+int rb_global0 = 11;
+int rb_global1 = 13;
+int rb_global2 = 17;
+int rb_global3 = 19;
+int rb_global4 = 23;
+int rb_global5 = 29;
+int ra_total(void);
+int main(void) {
+    int sum = RESET_B0 + RESET_B11 + RESET_A0 + RESET_B5;
+    printf("%d %d %d\n", sum, ra_total(),
+           rb_global0 + rb_global1 + rb_global2 + rb_global3 + rb_global4 + rb_global5);
+    return 0;
+}
+"""
+
+
 def run(args, timeout=180, cwd=None):
     return subprocess.run(args, capture_output=True, text=True, timeout=timeout, cwd=cwd)
 
@@ -226,6 +267,33 @@ def main():
             fails += 1
         else:
             print("  [PASS] block-scope extern objects alias the real ones")
+
+        # The second TU declares more enum constants and globals than the first,
+        # so its symbol tables grow past the size the first TU left behind before
+        # their first lookup.  Both link orders must agree with clang.
+        za = os.path.join(td, "za.c")
+        zb = os.path.join(td, "zb.c")
+        open(za, "w").write(RESET_A)
+        open(zb, "w").write(RESET_B)
+        zref = os.path.join(td, "zref")
+        zc = run([clang, "-w", "-o", zref, za, zb])
+        if zc.returncode != 0:
+            print("  [FAIL] clang could not build the symbol-table reference: %s"
+                  % (zc.stderr or "").strip()[:200])
+            fails += 1
+        else:
+            zwant = run([zref]).stdout
+            for order in ((za, zb), (zb, za)):
+                r = run([CF, "--link"] + list(order))
+                label = "A then B" if order[0] == za else "B then A"
+                if r.returncode != 0 or r.stdout != zwant:
+                    print("  [FAIL] symbol tables reset between TUs (%s): rc=%d out=%r err=%r"
+                          % (label, r.returncode, r.stdout.strip(),
+                             (r.stderr or "").strip()[:200]))
+                    fails += 1
+                    break
+            else:
+                print("  [PASS] symbol tables are reset between translation units")
 
         # The library face of the linker: a clang-built host links two TUs at
         # run time with cf_link_files() and calls the resulting main().
