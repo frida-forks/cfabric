@@ -263,7 +263,7 @@ A parallel loop is a pure optimization, so the test is differential:
 | 1 | Splitter, stack ctx, `cf_run_parallel`, R1/R2/R4 | done (~700 LOC) | `--parallel` works end to end |
 | 2 | Reductions (R3) | done (~200 LOC) | `raytracer.c` parallelizes **unmodified**: 4.61× |
 | 3 | `--verilog --parallel=N` | done (~150 LOC) | N datapath lanes, Verilator-clean |
-| 4 | RV64 multi-hart bare metal | ~500 LOC | 8 harts under `qemu -smp 8` |
+| 4 | RV64 multi-hart bare metal | **scaffolding landed, blocked** | boot stub + dispatcher work; region path livelocks |
 
 ### 7.1 What is implemented
 
@@ -327,6 +327,39 @@ A parallel loop is a pure optimization, so the test is differential:
   `fib`, both sudokus and both sorts are loop-carried or recursion-bound, and
   parallelizing them needs algorithmic changes, not a compiler flag.
 - Guarded off for `--verilog`, `--bare-metal`, wasm32 and RV64.
+
+### 7.4 RV64 multi-hart: scaffolding landed, end-to-end blocked
+
+The bare-metal RV64 image now boots an SMP-capable stub (`src/bm_rv64.c`):
+
+- secondary harts get their own 1 MB stack (`sp = 0x81000000 - hart*0x100000`),
+  enable `mstatus.FS` themselves, and park on a `BOOT_READY` flag until the boot
+  hart has zeroed the data arena and published the handshake block;
+- a 512-byte dispatcher at a fixed address implements
+  `cf_run_parallel(fn, nchunks, ctx, trips)`: publish the job, release the
+  harts, drain a chunk counter with `amoadd.w`, and wait for
+  `CHUNKS_DONE == nchunks` — so it is correct whether one hart or all eight
+  participate;
+- one byte per hart in the handshake block records participation, which is how
+  a test can prove helpers joined even though QEMU's RISC-V TCG is
+  single-threaded and no speedup is observable;
+- `OP_EXTERN_CALL cf_run_parallel` lowers to a PC-relative `auipc/addi/jalr`
+  into the dispatcher instead of the usual "externs are unavailable" abort.
+
+Verified: the full RV64 differential suite (24 kernels x 2 profiles) still
+passes, the image boots with `-smp 1..8`, and the dispatcher assembles and
+runs without trapping.
+
+**Blocked:** with the gate enabled, a parallel region livelocks — no trap, no
+output past the first statement, and `-d int` logs nothing, so it is a spin, not
+a fault. The outlined core's netlist looks correct (induction check against the
+constant bound, 4x-unrolled body, `i += nchunks*step`, back edge, partial store,
+`ret`), and the call site resolves to the dispatcher. The remaining suspects are
+the interaction between the hand-written dispatcher's callee-saved registers
+(`s0`/`s1`/`s2`) and the outlined core's prologue, or the inner-loop remainder
+path. `--parallel` is therefore still gated off for `--bare-metal`; the stub and
+dispatcher stay because they are regression-tested, and flipping the gate back
+is a one-line change once the livelock is found.
 
 ---
 

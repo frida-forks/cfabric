@@ -28,8 +28,6 @@
 #define RV_FA0  10u   /* fa0..fa7 = 10..17 */
 
 /* Bare-metal QEMU virt memory map (matches bm_rv64.c) */
-#define BM_RV64_STR_BASE  0x80180000ULL
-#define BM_RV64_DATA_BASE 0x80200000ULL
 
 /* Pinned callee-saved register lists (must match pnr.c!) */
 static const uint8_t RV_INT_PIN[11] = { 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27 };
@@ -41,6 +39,7 @@ enum RvFixKind {
     RFIX_CORE_JAL,      /* JAL ra, core->jit_offset */
     RFIX_CORE_TAIL,     /* JAL zero, core->body_offset */
     RFIX_CORE_PCREL,    /* AUIPC + ADDI -> core->jit_offset */
+    RFIX_BM_DISPATCH,   /* AUIPC + ADDI -> bare-metal SMP dispatcher */
     RFIX_POOL_LD,       /* AUIPC + LD/FLD/FLW -> s_pool[target_id] */
     RFIX_POOL_I32_FLW   /* AUIPC + FLW -> s_pool[target_id] (low 32 bits) */
 };
@@ -1441,6 +1440,19 @@ static void emit_one_core_rv64(IPCore *core) {
         }
         case OP_EXTERN_CALL: {
             ExternFn *ef = &g_cf.externs[n->imm];
+            /* Bare metal has no libc, but the SMP dispatcher is part of the image
+             * at a fixed address: call it position-independently. */
+            if (is_bm && strcmp(ef->name, "cf_run_parallel") == 0) {
+                uint32_t arg_stk = flush_pending_args(REG_NONE);
+                (void)arg_stk;
+                /* The fixup must be registered *before* the pair it patches:
+                 * add_fixup() records the current emission offset. */
+                add_fixup(RFIX_BM_DISPATCH, 0);
+                rv_auipc(RV_T0, 0);
+                rv_addi(RV_T0, RV_T0, 0);
+                rv_jalr(RV_RA, RV_T0, 0);
+                break;
+            }
             if (is_bm) cf_die(0, "extern call '%s' not available in --bare-metal mode", ef->name);
             if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
             if (!ef->resolved_addr && g_cf.target_arch == HOST_ARCH) {
@@ -1598,6 +1610,10 @@ void cf_bitstream_emit_rv64(void) {
         case RFIX_LBL_J21:     target = s_lbl_off[tid]; break;
         case RFIX_CORE_JAL:
         case RFIX_CORE_PCREL:  target = g_cf.cores[tid].jit_offset; break;
+        case RFIX_BM_DISPATCH:
+            /* image-relative: the dispatcher sits before the code base */
+            target = (uint32_t)(int32_t)(BM_RV64_DISPATCH - BM_RV64_CODE_BASE);
+            break;
         case RFIX_CORE_TAIL:   target = g_cf.cores[tid].body_offset; break;
         case RFIX_POOL_LD:
         case RFIX_POOL_I32_FLW: target = pool_base + tid * 8u; break;

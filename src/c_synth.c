@@ -5090,8 +5090,11 @@ static void synth_stmt(void) {
          * lives in the caller's frame, so regions are re-entrant, and a region
          * entered from inside another one degrades to serial (runtime depth guard). */
         if (g_cf.par_threads > 0 && par_eligible &&
-            !(g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL)) &&
-            g_cf.target_arch != ARCH_WASM && g_cf.target_arch != ARCH_RV64 &&
+            !(g_cf.cli_flags & CLI_VERILOG) &&
+            /* Threads need a host runtime. RV64 bare metal has an SMP dispatcher
+             * (src/bm_rv64.c) but the region path is not enabled yet: it
+             * livelocks, with no trap logged. Gate it off rather than ship it. */
+            !(g_cf.cli_flags & CLI_BARE_METAL) && g_cf.target_arch == HOST_ARCH &&
             try_synth_parallel_for(body_pos, body_end, par_iv_name, par_iv_loc,
                                    par_bound_const, par_bound_c, par_bound_loc,
                                    par_init_c, par_step_c)) {

@@ -31,6 +31,16 @@
 #define MAX_ENUMS         512       /* Up to 512 enum constants */
 #define MAX_MACROS        512       /* Up to 512 #define object-like macros */
 #define MAX_INC_DIRS      8         /* Up to 8 -I include search paths */
+/* RV64 bare-metal fixed layout (see src/bm_rv64.c) */
+#define BM_RV64_BASE        0x80000000ULL  /* 512-byte M-mode boot stub */
+#define BM_RV64_DISPATCH    0x80000200ULL  /* SMP dispatcher window (512 B) */
+#define BM_RV64_SYNC        0x80000400ULL  /* SMP handshake block (128 B) */
+#define BM_RV64_CODE_BASE   0x80000480ULL  /* compiled code + literal pool */
+#define BM_RV64_STR_BASE    0x80180000ULL  /* string literal pool */
+#define BM_RV64_DATA_BASE   0x80200000ULL  /* global/static data arena */
+#define BM_RV64_STACK_TOP   0x81000000ULL
+#define BM_RV64_MAX_HARTS   8
+
 #define JIT_BUF_SIZE      4194304   /* 4 MB executable JIT fabric slab */
 #define DATA_ARENA_SIZE   16777216  /* 16 MB lazy-paged global/static data arena */
 
