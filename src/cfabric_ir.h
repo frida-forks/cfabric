@@ -20,7 +20,7 @@
 #define MAX_CORES         1024       /* Up to 1024 C functions (IP Cores) */
 #define MAX_LABELS        16384     /* Control-flow labels */
 #define MAX_FIXUPS        16384     /* Forward branch/call patch entries */
-#define MAX_LOCALS        128       /* Up to 128 local variables per function */
+#define MAX_LOCALS        512       /* Up to 512 scalar variables per function */
 #define MAX_GLOBALS       1024       /* Up to 1024 global/static variables */
 #define MAX_EXTERNS       1024       /* Up to 1024 external libc/host functions */
 #define MAX_USER_SYMS     256       /* Up to 256 cf_add_symbol() host bindings */
@@ -29,6 +29,7 @@
 #define MAX_TYPEDEFS      1024       /* Up to 1024 typedef aliases */
 #define MAX_FN_SIGS       64        /* Up to 64 function pointer signatures */
 #define MAX_ENUMS         2048       /* Up to 2048 enum constants */
+#define MAX_SWITCH_CASES  512        /* Cases per switch statement (per nesting level) */
 #define MAX_MACROS        4096       /* Up to 4096 #define object-like macros */
 #define MAX_INC_DIRS      8         /* Up to 8 -I include search paths */
 /* RV64 bare-metal fixed layout (see src/bm_rv64.c) */
@@ -507,9 +508,9 @@ typedef struct {
     uint8_t  flop_is_fp[MAX_LOCALS];
     uint8_t  flop_is_f32[MAX_LOCALS];
     uint8_t  flop_is_vec[MAX_LOCALS];    /* 1 if 128-bit SIMD vector Flip-Flop */
-    uint8_t  flop_bank_slot[MAX_LOCALS]; /* 0..num_int_flops-1 or 0..num_fp_flops-1 */
+    uint16_t flop_bank_slot[MAX_LOCALS]; /* 0..num_int_flops-1 or 0..num_fp_flops-1 */
     uint8_t  flop_phys[MAX_LOCALS];      /* Assigned physical reg (or REG_SPILLED) */
-    uint8_t  flop_spill_idx[MAX_LOCALS]; /* Overflow stack slot idx if flop_phys == REG_SPILLED */
+    uint16_t flop_spill_idx[MAX_LOCALS]; /* Overflow stack slot idx if flop_phys == REG_SPILLED */
     uint16_t num_extra_flops;            /* Count of spilled Flip-Flop slots */
     uint16_t num_locals;
     uint32_t used_callee_mask;           /* Bitmask of callee-saved GPRs used by this core */

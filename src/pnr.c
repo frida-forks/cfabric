@@ -447,7 +447,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                     }
                 }
                 if (!assigned) {
-                    core->flop_spill_idx[s] = (uint8_t)core->num_extra_flops++;
+                    core->flop_spill_idx[s] = core->num_extra_flops++;
                 }
             } else if (core->flop_is_fp[s]) {
                 bool assigned = false;
@@ -462,7 +462,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                     }
                 }
                 if (!assigned) {
-                    core->flop_spill_idx[s] = (uint8_t)core->num_extra_flops++;
+                    core->flop_spill_idx[s] = core->num_extra_flops++;
                 }
             } else {
                 bool assigned = false;
@@ -478,7 +478,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                     }
                 }
                 if (!assigned) {
-                    core->flop_spill_idx[s] = (uint8_t)core->num_extra_flops++;
+                    core->flop_spill_idx[s] = core->num_extra_flops++;
                 }
             }
         }
@@ -505,7 +505,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                     }
                 }
                 if (!assigned) {
-                    core->flop_spill_idx[s] = (uint8_t)core->num_extra_flops++;
+                    core->flop_spill_idx[s] = core->num_extra_flops++;
                 }
             } else {
                 bool assigned = false;
@@ -521,7 +521,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                     }
                 }
                 if (!assigned) {
-                    core->flop_spill_idx[s] = (uint8_t)core->num_extra_flops++;
+                    core->flop_spill_idx[s] = core->num_extra_flops++;
                 }
             }
         }
@@ -571,7 +571,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 }
                 if (!assigned) {
                     core->flop_phys[s] = REG_SPILLED;
-                    core->flop_spill_idx[s] = (uint8_t)core->num_extra_flops++;
+                    core->flop_spill_idx[s] = core->num_extra_flops++;
                 }
             } else {
                 if (core->flop_phys[s] != REG_SPILLED) continue; /* already assigned in 3a */
@@ -615,7 +615,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 }
                 if (!assigned) {
                     core->flop_phys[s] = REG_SPILLED;
-                    core->flop_spill_idx[s] = (uint8_t)core->num_extra_flops++;
+                    core->flop_spill_idx[s] = core->num_extra_flops++;
                 }
             }
         }

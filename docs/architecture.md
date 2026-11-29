@@ -140,3 +140,39 @@ to run a real register allocator. The property-by-property comparison is in
   <https://arxiv.org/abs/2011.13127>
   — the technique whose niche CFabric occupies with a different mechanism; see
   [`copy-and-patch.md`](copy-and-patch.md).
+
+## 7. Capacity limits
+
+Each table is a static array in `g_cf` / `IPCore` — this is the "zero malloc" design — so
+each one is also a hard ceiling on the C a translation unit may contain. The
+per-function limits are consumed **cumulatively over the whole function**, not by peak
+nesting: every scalar local gets its own Flip-Flop slot for the function's lifetime,
+because PnR assigns physical registers per slot after all functions are synthesised.
+
+| Limit | Value | Notes |
+| :--- | ---: | :--- |
+| Preprocessed source | 1 MB | per translation unit |
+| Tokens | 131,072 | per translation unit |
+| Netlist nodes | 65,534 | per translation unit; wire indices are `uint16_t`, so this is not a tunable constant (see below) |
+| **Scalar variables per function** | **512** | cumulative across all blocks of the function, including one per `case` body that declares locals |
+| Cases per `switch` | 512 | exceeding it is diagnosed, never truncated |
+| Functions | 1,024 | per translation unit |
+| Globals / externs / typedefs | 1,024 each | per translation unit |
+| Structs | 256 | per translation unit |
+| Fields per struct | 64 | |
+| Enum constants | 2,048 | per translation unit |
+| Function-pointer signatures | 64 | |
+| Link symbols / relocations | 8,192 / 16,384 | whole program, `--link` mode |
+
+Two of these interact in a way worth knowing: a large `switch` where every `case`
+declares a couple of locals consumes two or three slots **per case**, so a 150-case
+dispatcher needs ~450 slots even though a handful are live at any moment. That is the
+shape of an interpreter's opcode loop, and it is why the per-function budget is 512 and
+not 128.
+
+The node ceiling is structural: `Node.in0/in1/in2` are `uint16_t` wires and `WIRE_NONE`
+is `0xFFFF`. Raising it means widening the wire type through the whole pipeline (~800
+references across `c_synth.c`, `opt.c`, `pnr.c` and all four backends), and moving
+`nodes[]` to a lazily-mapped arena the way `data_arena` already is. Nothing in the
+current benchmark set comes near it — a 175 KB translation unit reaches ~65 K nodes, and
+Doom's largest TU is a fraction of that.
