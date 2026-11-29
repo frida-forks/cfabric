@@ -1307,6 +1307,102 @@ static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
     return r;
 }
 
+static ExprVal synth_postfix(LVal *out_lv);
+
+/* Index of the ')' that closes the '(' at `lp`, or 0 if unbalanced. */
+static uint32_t paren_group_close(uint32_t lp) {
+    int depth = 0;
+    for (uint32_t q = lp; q < g_cf.tok_count; q++) {
+        uint16_t tk = g_cf.tokens[q].kind;
+        if (tk == TOK_LPAREN) depth++;
+        else if (tk == TOK_RPAREN && --depth == 0) return q;
+    }
+    return 0;
+}
+
+/* Is the parenthesised group at `lp` a lone lvalue chain -- `(*p)`, `(s.f)`,
+ * `(a[i])`?  C99 6.3.2.1: parentheses do not change an expression's value
+ * category, so `(*p)++` is legal even though CFabric only reports lvalue-ness
+ * for unparenthesised postfix forms.
+ *
+ * Deliberately narrow: casts (`(T)x`) and anything that is not a single postfix
+ * chain are rejected, which keeps them on the ordinary expression path they have
+ * always used.  Inside `[...]` any tokens are fine. */
+static bool paren_group_is_lvalue(uint32_t lp) {
+    /* `(T)x` is a cast: keep the ordinary expression reading. */
+    if (lp + 1 >= g_cf.tok_count) return false;
+    if (is_type_start(lp + 1)) return false;
+
+    /* Accept exactly one postfix chain: `*`s, a name, then `.`/`->`/`[...]`.
+     * An allow-list rather than a list of operators to reject -- the first
+     * attempt enumerated operators and promptly missed `<<`, which made
+     * `(1 << 10)` look like an lvalue.  Inside `[...]` anything goes. */
+    bool expect_operand = true;    /* at the start of the chain, or after '*' */
+    int  bracket = 0;
+    for (uint32_t q = lp + 1; q < g_cf.tok_count; q++) {
+        uint16_t tk = g_cf.tokens[q].kind;
+        if (bracket > 0) {
+            if (tk == TOK_LBRACK) bracket++;
+            else if (tk == TOK_RBRACK) bracket--;
+            else if (tk == TOK_LPAREN || tk == TOK_RPAREN) return false;
+            continue;
+        }
+        if (tk == TOK_RPAREN) return !expect_operand;
+        if (expect_operand) {
+            if (tk == TOK_STAR) continue;              /* dereference */
+            if (tk == TOK_IDENT) { expect_operand = false; continue; }
+            return false;
+        }
+        if (tk == TOK_DOT || tk == TOK_ARROW) { expect_operand = true; continue; }
+        if (tk == TOK_LBRACK) { bracket = 1; continue; }
+        return false;
+    }
+    return false;
+}
+
+/* Parse `( <postfix chain> )` and return its value, reporting the lvalue when
+ * the group really is one (out_lv->kind stays LV_NONE otherwise).  The caller
+ * checks paren_group_is_lvalue() first, so this never re-parses.
+ *
+ * The dereference case has to mirror what the ordinary `*` operator does rather
+ * than invent a memory lvalue: `(*fp)` on a function pointer is still a function
+ * designator (C99 6.3.2.3), and for struct/array operands `*p` yields the
+ * *address*, not a load.  Fabricating an LV_MEM there emitted a wild load
+ * (SIGBUS on tests/programs/13) and an extra address node elsewhere. */
+static ExprVal synth_paren_lvalue(LVal *out_lv) {
+    expect_tok(TOK_LPAREN, "'('");
+    out_lv->kind     = LV_NONE;
+    out_lv->idx_wire = WIRE_NONE;
+
+    ExprVal ev;
+    if (peek_kind() == TOK_STAR) {
+        s_pos++;
+        ExprVal p = synth_unary();
+        CType dt = deref_type(p.type);
+        if (p.type.fn_sig > 0 && !p.type.is_array) {
+            ev = p;                                  /* (*fp) == fp */
+        } else {
+            out_lv->kind      = LV_MEM;
+            out_lv->addr_wire = p.wire;
+            out_lv->idx_wire  = WIRE_NONE;
+            out_lv->offset    = 0;
+            out_lv->scale     = 0;
+            out_lv->type      = dt;
+            if (ty_is_struct(dt) || dt.is_array) {
+                ev.wire = p.wire;                    /* address, as `*` does */
+                ev.type = dt;
+            } else {
+                ev = lval_to_rval(*out_lv);
+            }
+        }
+    } else {
+        ev = synth_postfix(out_lv);
+    }
+
+    expect_tok(TOK_RPAREN, "')'");
+    return ev;
+}
+
 static ExprVal synth_postfix(LVal *out_lv) {
     if (out_lv) out_lv->kind = LV_NONE;
     Token *t = cur_tok();
@@ -1358,9 +1454,21 @@ static ExprVal synth_postfix(LVal *out_lv) {
         ev.wire = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)t->val);
         ev.type = ptr_to(make_type(TY_I8));
     } else if (t->kind == TOK_LPAREN) {
-        s_pos++;
-        ev = synth_expr();
-        expect_tok(TOK_RPAREN, "')'");
+        /* `(*p)++` / `(a[i])--`: C99 6.3.2.1 says parentheses do not change the
+         * value category, but only re-read the group as an lvalue when an
+         * increment follows it -- a general "keep the lvalue" reading changes the
+         * node stream for ordinary `(x) |= y` code (+64 B on the Doom link), and
+         * the operators that need an lvalue handle the other cases themselves. */
+        uint32_t close = paren_group_close(s_pos);
+        if (close && paren_group_is_lvalue(s_pos) &&
+            (g_cf.tokens[close + 1].kind == TOK_INC ||
+             g_cf.tokens[close + 1].kind == TOK_DEC)) {
+            ev = synth_paren_lvalue(&lv);
+        } else {
+            s_pos++;
+            ev = synth_expr();
+            expect_tok(TOK_RPAREN, "')'");
+        }
     } else if (t->kind == TOK_IDENT) {
         char name[64];
         tok_ident_str(t, name, sizeof(name));
@@ -1957,7 +2065,11 @@ static ExprVal synth_unary(void) {
         if (peek_kind() == TOK_IDENT) {
             char fname[64];
             tok_ident_str(cur_tok(), fname, sizeof(fname));
-            if (find_local(fname) < 0 && find_global(fname) < 0) {
+            /* `&name` is the function's address; `&name(...)` is not -- that is
+             * the address of a call result, e.g. Doom-style
+             * `&cur_tok()->val`, which is an ordinary member lvalue. */
+            bool followed_by_call = (g_cf.tokens[s_pos + 1].kind == TOK_LPAREN);
+            if (!followed_by_call && find_local(fname) < 0 && find_global(fname) < 0) {
                 int cid = find_core(fname);
                 if (cid >= 0) {
                     s_pos++;
@@ -1998,7 +2110,12 @@ static ExprVal synth_unary(void) {
     if (k == TOK_INC || k == TOK_DEC) {
         s_pos++;
         LVal lv;
-        synth_postfix(&lv);
+        /* `++(*p)` / `--(a[i])`: parentheses keep the value category. */
+        if (peek_kind() == TOK_LPAREN && paren_group_is_lvalue(s_pos)) {
+            (void)synth_paren_lvalue(&lv);
+        } else {
+            synth_postfix(&lv);
+        }
         if (lv.kind == LV_NONE) cf_die((int)cur_line(), "lvalue required for prefix ++/--");
         ExprVal old_v = lval_to_rval(lv);
         uint16_t next_w;
