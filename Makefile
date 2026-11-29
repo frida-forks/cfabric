@@ -173,17 +173,18 @@ demo-gameboy-web: all
 	@echo ""
 	@echo "Game Boy WebAssembly demo ready (build/gb_core.wasm)."
 	@echo "Serve the repo root, then open the page:"
-	@echo "  make demo-gameboy-web-serve          # or: python3 -m http.server 8000"
+	@echo "  make demo-gameboy-web-serve          # or: python3 examples/gameboy/web/serve.py"
 	@echo "  open http://localhost:8000/examples/gameboy/web/"
 
 # Builds the module, then serves the repo root so the page can fetch
 # build/gb_core.wasm and the vendored ROMs. Ctrl-C to stop.
-# Override the port with: make demo-gameboy-web-serve PORT=8080
+# Override the port with:      make demo-gameboy-web-serve PORT=8080
+# Expose to phone/LAN with:    make demo-gameboy-web-serve BIND=0.0.0.0
 PORT ?= 8000
+BIND ?= 127.0.0.1
 demo-gameboy-web-serve: demo-gameboy-web
 	@echo ""
-	@echo "Serving http://localhost:$(PORT)/examples/gameboy/web/  (Ctrl-C to stop)"
-	@python3 -m http.server $(PORT)
+	@python3 examples/gameboy/web/serve.py --port $(PORT) --bind $(BIND) --root .
 
 demo-gameboy-wasm: all
 	@echo "building the Game Boy core to WebAssembly and running Libbet for 600 frames..."

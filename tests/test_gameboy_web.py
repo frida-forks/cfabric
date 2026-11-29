@@ -13,22 +13,25 @@ Serves the repository, drives headless Chrome to
 Uses the `?frames=N` test hook (synchronous preload + draw, no compositor) and
 `?rom=` to pick a vendored ROM. Skips cleanly when Chrome or Node is missing.
 """
-import http.server
 import json
 import os
 import re
 import shutil
-import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
+import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GB = os.path.join(ROOT, "examples", "gameboy")
 CF = os.path.join(ROOT, "cfabric")
 WASM = os.path.join(ROOT, "build", "gb_core.wasm")
 PAGE = "/examples/gameboy/web/"
+WEB = os.path.join(GB, "web")
+
+sys.path.insert(0, WEB)
+import serve  # noqa: E402  (the demo's static server, tested through this file)
 
 CHROME_CANDIDATES = [
     os.environ.get("CHROME"),
@@ -47,21 +50,8 @@ def find_chrome():
     return None
 
 
-class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
-
-
-class QuietHandler(http.server.SimpleHTTPRequestHandler):
-    def __init__(self, *a, **kw):
-        super().__init__(*a, directory=ROOT, **kw)
-
-    def log_message(self, *a):
-        pass
-
-
 def start_server():
-    srv = Server(("127.0.0.1", 0), QuietHandler)
+    srv = serve.make_server("127.0.0.1", 0, ROOT, quiet=True)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, srv.server_address[1]
 
@@ -141,6 +131,18 @@ def main():
     fails = 0
     srv, port = start_server()
     try:
+        # The demo server answers probes instead of logging a 404 every time.
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health",
+                                        timeout=10) as r:
+                body = r.read()
+                ok = r.status == 200 and b'"ok"' in body
+        except Exception as err:                     # noqa: BLE001
+            body, ok = str(err).encode(), False
+        print(f"  [{'PASS' if ok else 'FAIL'}] /health: {body.decode(errors='replace').strip()}")
+        if not ok:
+            fails += 1
+
         with tempfile.TemporaryDirectory() as td:
             fails = check_case(chrome, port, td, "Libbet, 300 frames",
                                os.path.join(GB, "roms", "libbet.gb"),
