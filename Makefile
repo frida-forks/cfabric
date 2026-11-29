@@ -46,7 +46,7 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test bench bench-rv64 bench-examples bench-compile demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm demo-gameboy-web
+.PHONY: all lib x64 clean test bench bench-rv64 bench-examples bench-compile demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm demo-gameboy-web demo-gameboy-web-serve
 
 all: $(TARGET) $(LIB_TARGET)
 
@@ -173,8 +173,17 @@ demo-gameboy-web: all
 	@echo ""
 	@echo "Game Boy WebAssembly demo ready (build/gb_core.wasm)."
 	@echo "Serve the repo root, then open the page:"
-	@echo "  python3 -m http.server 8000"
+	@echo "  make demo-gameboy-web-serve          # or: python3 -m http.server 8000"
 	@echo "  open http://localhost:8000/examples/gameboy/web/"
+
+# Builds the module, then serves the repo root so the page can fetch
+# build/gb_core.wasm and the vendored ROMs. Ctrl-C to stop.
+# Override the port with: make demo-gameboy-web-serve PORT=8080
+PORT ?= 8000
+demo-gameboy-web-serve: demo-gameboy-web
+	@echo ""
+	@echo "Serving http://localhost:$(PORT)/examples/gameboy/web/  (Ctrl-C to stop)"
+	@python3 -m http.server $(PORT)
 
 demo-gameboy-wasm: all
 	@echo "building the Game Boy core to WebAssembly and running Libbet for 600 frames..."

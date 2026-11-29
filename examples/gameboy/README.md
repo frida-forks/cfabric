@@ -207,9 +207,12 @@ drag-and-drop ROM loading, pause/mute, and a live FPS + state-hash readout. It
 imports the same `web/gb_wasm_api.js` loader the Node harness uses.
 
 ```sh
-make demo-gameboy-web            # builds build/gb_core.wasm
-python3 -m http.server 8000      # from the repo root
+make demo-gameboy-web-serve          # builds build/gb_core.wasm, serves the repo
 open http://localhost:8000/examples/gameboy/web/
+
+# or separately, on another port:
+make demo-gameboy-web                # build only
+python3 -m http.server 8080          # serve from the repo root
 ```
 
 The page fetches `build/gb_core.wasm` and the vendored Libbet ROM, runs one

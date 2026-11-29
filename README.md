@@ -97,9 +97,10 @@ Because indirect calls work, the **Game Boy emulator now runs as Wasm**: its
 blargg ROMs report "Passed" with byte-identical state hashes and cycle counts,
 dmg-acid2's 23,040 framebuffer bytes match the native JIT, and 600 frames take
 ~0.34 s in V8 (~1.6× the CFabric-native JIT, ~29× realtime).
-`make demo-gameboy-wasm` builds and runs it in Node, and `make
-demo-gameboy-web` builds the browser demo (canvas, WebAudio, keyboard,
-drag-and-drop ROMs) under [`examples/gameboy/web/`](examples/gameboy/web/); see
+`make demo-gameboy-wasm` builds and runs it in Node; `make
+demo-gameboy-web-serve` builds the browser demo (canvas, WebAudio, keyboard,
+drag-and-drop ROMs) and serves it at
+`http://localhost:8000/examples/gameboy/web/`; see
 [`examples/gameboy/README.md`](examples/gameboy/README.md#webassembly).
 
 Reproduce with `make bench-wasm`, `make bench-wasm-cfabric` and
