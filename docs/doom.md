@@ -80,7 +80,7 @@ Measured on doomgeneric:
 | data | 460,000 B |
 | cross-TU relocations patched | **2,574** |
 | undefined symbols | **0** |
-| link+compile time | ~0.4 s for all 82 TUs (median of 3, idle machine) |
+| link+compile time | ~0.26 s for all 82 TUs (fastest of 5) |
 
 Running the linked engine without an IWAD prints the real startup sequence —
 banner, `Z_Init` with its 600,000-byte zone, defaults, `.default.cfg`, IWAD
@@ -378,6 +378,12 @@ and there are no FP-rounding hazards.
   to `/tmp/pp.txt`; compiler diagnostics report line numbers into that file.
   This is how the `E3TEXT` truncation and the line-spanning `DEH_String` call
   were found.
+- `CF_LINK_TRACE=1` reports, on stderr, every published symbol, the time and
+  emitted bytes of each TU, a `lex/synth/opt/pnr/emit` phase breakdown, and the
+  finalize pass. That is how the preprocessor's linear macro scan was found:
+  the 82-TU build was 398 ms, about half of it in preprocessing, and hashing the
+  macro table brought it to 256 ms (see `docs/performance.md` §6.4).
+- `CF_LINK_DUMP=path` writes the linked JIT image to `path` for disassembly.
 - `--emit-only` compiles and emits but does not run, which is what makes
   "compiles" observable without a `main` that works yet.
 - The triage tool must not use the wasm backend as its oracle: wasm cannot

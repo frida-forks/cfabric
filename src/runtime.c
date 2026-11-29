@@ -364,6 +364,7 @@ static void link_patch_mov64(uint32_t off, uint64_t addr) {
 /* Resolve every recorded reference and patch it.  Returns the number of
  * symbols that are still undefined (0 = the program is fully linked). */
 int cf_link_finalize(void) {
+    int64_t fin_t0 = cf_now_ns();
     int unresolved = 0;
     for (uint32_t i = 0; i < s_link.reloc_count; i++) {
         CfLinkReloc *r = &s_link.relocs[i];
@@ -375,6 +376,11 @@ int cf_link_finalize(void) {
             continue;
         }
         link_patch_mov64(r->patch_off, (uint64_t)(uintptr_t)addr);
+    }
+    if (getenv("CF_LINK_TRACE")) {
+        fprintf(stderr, "[link] finalize %.3f ms, %u symbols, %u relocs\n",
+                (double)(cf_now_ns() - fin_t0) / 1e6,
+                s_link.sym_count, s_link.reloc_count);
     }
     return unresolved;
 }
@@ -388,10 +394,14 @@ void cf_link_run_inits(void) {
 
 int cf_compile_pipeline(const char *src) {
     int64_t t0 = cf_now_ns();
+    int trace_phase = getenv("CF_LINK_TRACE") != NULL;
 
     cf_lex_and_preprocess(src);
+    int64_t t_lex = cf_now_ns();
     cf_synth_program();
+    int64_t t_synth = cf_now_ns();
     cf_opt_netlist();
+    int64_t t_opt = cf_now_ns();
 
     if (g_cf.target_arch == ARCH_WASM) {
         cf_fabric_write_enable();
@@ -403,6 +413,7 @@ int cf_compile_pipeline(const char *src) {
     }
 
     cf_pnr_allocate(g_cf.target_arch);
+    int64_t t_pnr = cf_now_ns();
 
     if (!(g_cf.cli_flags & CLI_VERILOG)) {
         cf_fabric_write_enable();
@@ -423,5 +434,11 @@ int cf_compile_pipeline(const char *src) {
 
     int64_t t1 = cf_now_ns();
     g_cf.compile_ns = t1 - t0;
+    if (trace_phase) {
+        fprintf(stderr, "[phase] lex %.2f synth %.2f opt %.2f pnr %.2f emit %.2f ms\n",
+                (double)(t_lex - t0) / 1e6, (double)(t_synth - t_lex) / 1e6,
+                (double)(t_opt - t_synth) / 1e6, (double)(t_pnr - t_opt) / 1e6,
+                (double)(t1 - t_pnr) / 1e6);
+    }
     return 0;
 }

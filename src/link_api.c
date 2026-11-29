@@ -12,6 +12,7 @@
 
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -114,7 +115,10 @@ int cf_link_files(const char *const *paths, int n,
     s_link_data   = 0;
     s_link_relocs = 0;
 
+    int trace_tu = getenv("CF_LINK_TRACE") != NULL;
+
     for (int i = 0; i < n; i++) {
+        int64_t tu_t0 = trace_tu ? cf_now_ns() : 0;
         if (link_read_tu(paths[i]) != 0) {
             g_cf.cli_flags = saved_cli_flags;
             return -1;
@@ -156,6 +160,12 @@ int cf_link_files(const char *const *paths, int n,
             memcpy(g_cf.data_arena + g_cf.data_base + str_off, g_cf.str_pool, g_cf.str_used);
         }
         cf_link_set_data_end(g_cf.data_base + ((tu_end + 15u) & ~15u));
+
+        if (trace_tu) {
+            fprintf(stderr, "[tu] %8.3f ms %8u B  %s\n",
+                    (double)(cf_now_ns() - tu_t0) / 1e6,
+                    (unsigned)(g_cf.jit_len - g_cf.jit_base_off), paths[i]);
+        }
     }
 
     if (cf_link_finalize() > 0) {
