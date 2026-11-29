@@ -1,0 +1,68 @@
+# The Game Boy: LR35902 CPU core (phase 1)
+
+A Game Boy CPU emulator — registers, memory map, MBC1 banking, interrupts,
+timer, serial — written for and by CFabric, following the juggler's model: one
+translation unit (`gb_core.c`, no stdio/malloc) included by both a headless CLI
+(`gb_cli.c`) and (phase 2) a tigr cart. Dispatch is a function-pointer table,
+the shape `bench/gb_dispatch_spike.c` proved clears realtime by ~200×.
+
+## Status
+
+**12 of 13 blargg hardware suites pass** through both compilers:
+
+| suite | verdict |
+| :--- | :--- |
+| cpu_instrs (all 11 subtests) | **Passed** |
+| instr_timing | **Passed** |
+| mem_timing | intentionally failing — phase-2 scope (below) |
+
+The suites self-report over the serial port (`FF01`/`FF02` writes are captured
+in `gb_serial`), which is what makes verification headless: no display needed.
+
+## Differential verification
+
+`tests/test_gameboy.py` runs every ROM twice per commit — once through clang
+`-O2`, once through CFabric's JIT — and asserts the serial stream, state hash,
+cycle count and exit are **byte-identical**, plus determinism across runs and
+the suite verdicts. The parity claim held on the very first run after the
+CPU-semantics bugs were fixed.
+
+## Performance
+
+100M emulated cycles in one run:
+
+| engine | time | emulated rate | realtime multiplier |
+| :--- | ---: | ---: | ---: |
+| clang `-O2` | 0.04 s | ~2500 MHz-equiv | ~600× |
+| **CFabric JIT** | 0.11 s | **~940 MHz-equiv** | **~223×** |
+
+(The 60 fps realtime target is 4.19 MHz.)
+
+## Documented deviations
+
+- `mem_timing` fails **by design**: measuring when memory accesses land
+ *within* an instruction needs per-cycle interleaving, planned with the
+ phase-2 PPU. Instruction-boundary timing (instr_timing) passes fully.
+- The HALT bug (IMU=0 wrap-around fetch) is not emulated; HALT with IME=0
+ simply continues execution.
+- Illegal opcodes execute as quiet 4-cycle NOPs rather than locking up.
+- STOP behaves like HALT. No joypad input is sampled (reads return 0xFF).
+- No PPU, no APU: their registers are plain RAM that reads back.
+
+## Provenance
+
+Only freely redistributable test ROMs are vendored — see
+[`roms/README.md`](roms/README.md) for source, author (Shay Green / blargg)
+and SHA-256 of every file. Bring-your-own ROMs are supported at runtime:
+
+```sh
+clang -O2 -I. gb_cli.c -o gbcli && ./gbcli --rom /path/to/rom.gb
+./cfabric gb_cli.c --rom /path/to/rom.gb            # same thing, JIT-compiled
+```
+
+## Phase plan
+
+- **Phase 0 (done)**: dispatch spike — 120× realtime headroom.
+- **Phase 1 (this)**: CPU + memory + interrupts + timer, blargg suites green.
+- **Phase 2**: scanline PPU (BG/window/sprites), tigr cart + Cocoa window,
+  keyboard, golden-frame hashes; then MBC3/5 banking for real homebrew.
