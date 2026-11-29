@@ -80,7 +80,7 @@ Measured on doomgeneric:
 | data | 460,000 B |
 | cross-TU relocations patched | **2,574** |
 | undefined symbols | **0** |
-| link+compile time | ~0.16 s for all 82 TUs (fastest of 5) |
+| link+compile time | ~0.12 s for all 82 TUs (fastest of 5) |
 
 Running the linked engine without an IWAD prints the real startup sequence —
 banner, `Z_Init` with its 600,000-byte zone, defaults, `.default.cfg`, IWAD
@@ -385,8 +385,10 @@ and there are no FP-rounding hazards.
   macro table brought it to 256 ms. The same breakdown then showed the
   synthesizer's six name tables being scanned linearly (`synth` was 101 ms) and the
   linker's 1,524-symbol table being walked once per relocation (`[link] finalize`
-  was 5.4 ms); hashing both brought the build to 164.2 ms
-  (see `docs/performance.md` §6.4).
+  was 5.4 ms); hashing both brought the build to 164.2 ms. Timing the two halves of
+  the lex phase then showed 90% of it in preprocessing and, inside that, 37 ms of
+  `open()`/`read()`/`close()` on the same ~40 headers — 3,608 times per run. Caching
+  the text brought the build to 125.5 ms (see `docs/performance.md` §6.4).
 - `CF_LINK_DUMP=path` writes the linked JIT image to `path` for disassembly.
 - `--emit-only` compiles and emits but does not run, which is what makes
   "compiles" observable without a `main` that works yet.

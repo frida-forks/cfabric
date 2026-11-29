@@ -207,6 +207,41 @@ WIDE_B = "\n".join(
 )
 
 
+# The preprocessor caches the text of included files and revalidates it with
+# stat(), because Doom's 82 TUs read the same ~40 headers 3,608 times.  A header
+# rewritten between two compiles in the *same process* must still be re-read;
+# if the cache served the old text the compiler would silently build stale code.
+CACHE_MAIN = r"""
+#include "cache_inc.h"
+#include <stdio.h>
+int main(void) { printf("%d\n", CACHE_VALUE); return 0; }
+"""
+
+CACHE_HOST = r"""
+#include <stdio.h>
+#include "cfabric.h"
+static int run_once(void) {
+    const char *paths[] = { "cache_main.c" };
+    if (cf_link_files(paths, 1, NULL, 0, NULL, 0, 0) != 0) {
+        fprintf(stderr, "link failed: %s\n", cf_last_error());
+        return 1;
+    }
+    int (*entry)(int, char **) = (int (*)(int, char **))cf_link_entry();
+    char *argv[] = { (char *)"prog", NULL };
+    return entry(1, argv);
+}
+int main(void) {
+    if (run_once() != 0) return 1;
+    /* Same byte length, different value: only the mtime can reveal the edit. */
+    FILE *f = fopen("cache_inc.h", "w");
+    if (!f) return 1;
+    fputs("#define CACHE_VALUE 2\n", f);
+    fclose(f);
+    return run_once();
+}
+"""
+
+
 def run(args, timeout=180, cwd=None):
     return subprocess.run(args, capture_output=True, text=True, timeout=timeout, cwd=cwd)
 
@@ -344,6 +379,30 @@ def main():
                     break
             else:
                 print("  [PASS] 160 symbols resolve across TUs in both link orders")
+
+        # A header rewritten between two compiles of the same process must be
+        # re-read: the include cache is keyed on (path, mtime, size).
+        cm = os.path.join(td, "cache_main.c")
+        ci = os.path.join(td, "cache_inc.h")
+        ch = os.path.join(td, "cache_host.c")
+        open(cm, "w").write(CACHE_MAIN)
+        open(ci, "w").write("#define CACHE_VALUE 1\n")
+        open(ch, "w").write(CACHE_HOST)
+        chbin = os.path.join(td, "cache_host")
+        r = run([clang, "-O1", "-I" + os.path.join(ROOT, "include"), "-o", chbin, ch,
+                 "-L" + ROOT, "-lcfabric", "-Wl,-rpath," + ROOT])
+        if r.returncode != 0:
+            print("  [FAIL] include-cache host build failed: %s"
+                  % (r.stderr or "").strip()[:200])
+            fails += 1
+        else:
+            r = run([chbin], timeout=180, cwd=td)
+            if r.returncode != 0 or r.stdout.split() != ["1", "2"]:
+                print("  [FAIL] rewritten header not re-read: rc=%d out=%r err=%r"
+                      % (r.returncode, r.stdout.strip(), (r.stderr or "").strip()[:200]))
+                fails += 1
+            else:
+                print("  [PASS] a header rewritten between compiles is re-read")
 
         # The library face of the linker: a clang-built host links two TUs at
         # run time with cf_link_files() and calls the resulting main().

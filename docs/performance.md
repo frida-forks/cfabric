@@ -319,17 +319,17 @@ normal executable, so their wall time includes assembling, object I/O and linkin
 
 | Metric | CFabric | GCC `-O2` | TinyCC | Clang `-O2` |
 | :--- | ---: | ---: | ---: | ---: |
-| Wall clock (ms) | **168.0** | 10,552.0 | 446.9 | 3,813.5 |
-| In-process pipeline (ms) | **164.2** | n/a | n/a | n/a |
+| Wall clock (ms) | **129.4** | 10,460.4 | 467.5 | 3,606.7 |
+| In-process pipeline (ms) | **125.5** | n/a | n/a | n/a |
 | Generated code (B) | 1,034,892 | **223,396** | 441,556 | 270,836 |
 | Executable (B) | n/a (JIT) | 583,400 | 790,336 | **567,048** |
 
 Two things change at this scale. First, CFabric's process overhead disappears into
-the work: pipeline and wall clock converge at ~164 ms, because the ~2.9 ms startup
-is noise against 82 compilations. It is **2.66× faster than TinyCC** end to end
-(TinyCC has no optimiser to amortise either) and **22.7× faster than Clang** and
-**62.8× faster than GCC** — the same ordering, but the margin over TinyCC shrinks
-from ~8× on 2 KB test programs to 2.7× once per-file overhead stops dominating.
+the work: pipeline and wall clock converge at ~125 ms, because the ~2.9 ms startup
+is noise against 82 compilations. It is **3.61× faster than TinyCC** end to end
+(TinyCC has no optimiser to amortise either) and **27.9× faster than Clang** and
+**80.8× faster than GCC** — the same ordering, but the margin over TinyCC shrinks
+from ~8× on 2 KB test programs to 3.6× once per-file overhead stops dominating.
 
 Second, the code-size ratio gets worse, not better: 1.03 MB of JIT image against
 271 KB of Clang `__text` (**3.8×**), 442 KB of TinyCC (2.3×) and 223 KB of GCC
@@ -375,9 +375,18 @@ emit-time extern resolution uses the same lookup, the 82-TU build went from
 **172.6 ms to 164.2 ms**; an interleaved A/B of the two binaries in one session
 gives 168.8 → 158.9 ms (5.8%).
 
-Lexing is now the largest phase, at 86.7 ms (53%). It is mostly headers: every one
-of the 82 TUs re-preprocesses the same chain, so the next lever is a header cache,
-not more synthesizer or linker work.
+Recording where the lex phase actually went showed that premise was wrong. It splits
+90/10 between *preprocessing* (83.4 ms) and tokenizing (9.1 ms), so fusing the two
+passes would have targeted the small half. Inside preprocessing the single largest
+item was reading files: **3,608 `open()`/`read()`/`close()` cycles for ~40 distinct
+headers** — the same small files read 82 times each — at 36.7 ms. Included text is
+now cached and revalidated against `(mtime, size)` from `stat()`, so a header edited
+between compiles is still re-read (there is a test for exactly that), and lexing
+fell from **86.7 ms to 53.1 ms**. The 82-TU build went from 164.2 ms to 125.5 ms.
+
+Lexing is still the largest phase at 53.1 ms (44%), and ~70% of what it processes is
+the same header text re-parsed 82 times. That is what a lexed-text or PCH-style
+cache would address; everything else is now proportional to the input.
 
 All timings are the **fastest of five runs** after a warm-up (the machine is
 shared; the minimum is the run least disturbed by other load, and reproduces an
@@ -403,8 +412,8 @@ Two adjustments were needed to make the native columns comparable:
 
 These compile times are the design argument. A tiered JIT — interpret until hot,
 then baseline-compile, then opt-compile, with deopt points — exists to amortise an
-expensive compilation. At 0.257 ms for the whole pipeline (0.164 s for 82 TUs of
-Doom, i.e. ~2.0 ms per TU), amortising it is unnecessary, so CFabric has no
+expensive compilation. At 0.257 ms for the whole pipeline (0.125 s for 82 TUs of
+Doom, i.e. ~1.5 ms per TU), amortising it is unnecessary, so CFabric has no
 interpreter, no profiler and no tiers: it compiles everything once and jumps in.
 The taxonomy this sits in, and the cost it buys (no speculation, so 95% of `-O3`
 rather than above it), is in

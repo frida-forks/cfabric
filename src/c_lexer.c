@@ -14,6 +14,7 @@
 #include <ctype.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #define MAX_MACRO_PARAMS 16
 
@@ -64,6 +65,36 @@ static uint8_t  s_vhdr_seen[16]; /* prevent duplicate virtual header injection *
 #define MAX_INC_DEPTH 12
 #define INC_BUF_SIZE  262144
 static char s_inc_bufs[MAX_INC_DEPTH][INC_BUF_SIZE];
+
+/* ---- Included-file text cache ---------------------------------------------
+ * Doom's 82 translation units include the same ~40 headers, so a link run reads
+ * the same small file 3,608 times: 37 ms of the 80 ms lex phase, all of it
+ * open()/read()/close().  The text is kept and revalidated against (mtime, size)
+ * from stat(), so editing a header between compiles is still picked up even in a
+ * long-lived process.  There is no eviction: once the arena is full, further
+ * files are just read the old way -- slower, never wrong. */
+#define INC_CACHE_FILES 192
+#define INC_CACHE_ARENA (2u * 1024u * 1024u)
+
+typedef struct {
+    char     path[512];
+    int64_t  mtime_ns;
+    int64_t  size;
+    uint32_t off;
+} IncCacheFile;
+
+static IncCacheFile s_inc_cache[INC_CACHE_FILES];
+static uint32_t     s_inc_cache_count;
+static char         s_inc_cache_arena[INC_CACHE_ARENA];
+static uint32_t     s_inc_cache_used;
+
+static int64_t inc_mtime_ns(const struct stat *st) {
+#if defined(__APPLE__)
+    return (int64_t)st->st_mtimespec.tv_sec * 1000000000 + st->st_mtimespec.tv_nsec;
+#else
+    return (int64_t)st->st_mtim.tv_sec * 1000000000 + st->st_mtim.tv_nsec;
+#endif
+}
 
 static void pp_emit_char(char c) {
     if (s_pp_out_pos + 1 >= SRC_BUF_SIZE) {
@@ -532,11 +563,17 @@ static void expand_to_buf(const char *p, const char *end, int exp_depth,
     out[*out_len] = '\0';
 }
 
+/* Expand straight into pp_buf.  pp_buf is not scratch: an identifier token's
+ * `val` is an offset into it, so the spelling has to live there anyway --
+ * assembling the line in a separate buffer first only added a copy of the whole
+ * stream plus one pp_emit_char() call per byte. */
 static void expand_line_with_macros(const char *p, const char *end, int exp_depth) {
-    char tmp[8192];
-    size_t tlen = 0;
-    expand_to_buf(p, end, exp_depth, tmp, &tlen, sizeof(tmp));
-    for (size_t i = 0; i < tlen; i++) pp_emit_char(tmp[i]);
+    size_t out_len = s_pp_out_pos;
+    expand_to_buf(p, end, exp_depth, g_cf.pp_buf, &out_len, SRC_BUF_SIZE);
+    if (out_len + 1 >= SRC_BUF_SIZE) {
+        cf_die(0, "preprocessed source exceeds %d bytes", SRC_BUF_SIZE);
+    }
+    s_pp_out_pos = (uint32_t)out_len;
 }
 
 /* Full ISO C99 #if / #elif constant-expression evaluator */
@@ -716,24 +753,50 @@ static void include_local_file(const char *fname, int depth, int line) {
         cf_die(line, "#include nesting depth exceeded (%d)", MAX_INC_DEPTH);
     }
     char path[512];
-    int fd = -1;
+    struct stat st;
+    bool found = false;
 
     if (g_cf.base_dir[0] != '\0') {
         snprintf(path, sizeof(path), "%s/%s", g_cf.base_dir, fname);
-        fd = open(path, O_RDONLY);
+        found = (stat(path, &st) == 0);
     }
-    if (fd < 0) {
-        fd = open(fname, O_RDONLY);
+    if (!found && stat(fname, &st) == 0) {
+        snprintf(path, sizeof(path), "%s", fname);
+        found = true;
     }
-    for (uint32_t i = 0; fd < 0 && i < g_cf.inc_dir_count; i++) {
+    for (uint32_t i = 0; !found && i < g_cf.inc_dir_count; i++) {
         snprintf(path, sizeof(path), "%s/%s", g_cf.inc_dirs[i], fname);
-        fd = open(path, O_RDONLY);
+        found = (stat(path, &st) == 0);
     }
+    if (!found) {
+        cf_die(line, "cannot open included file \"%s\"", fname);
+    }
+
+    /* A cached file is only trusted at the (mtime, size) it was read at. */
+    int64_t mt   = inc_mtime_ns(&st);
+    int64_t size = (int64_t)st.st_size;
+    for (uint32_t i = 0; i < s_inc_cache_count; i++) {
+        const IncCacheFile *e = &s_inc_cache[i];
+        if (e->mtime_ns == mt && e->size == size && strcmp(e->path, path) == 0) {
+            preprocess_text(s_inc_cache_arena + e->off, depth + 1);
+            return;
+        }
+    }
+
+    int fd = open(path, O_RDONLY);
     if (fd < 0) {
         cf_die(line, "cannot open included file \"%s\"", fname);
     }
-    ssize_t n = read(fd, s_inc_bufs[depth], INC_BUF_SIZE - 1);
-    if (n == INC_BUF_SIZE - 1) {
+    char *dst = s_inc_bufs[depth];
+    bool cached = size >= 0 && size < (int64_t)INC_BUF_SIZE &&
+                  s_inc_cache_count < INC_CACHE_FILES &&
+                  s_inc_cache_used + (uint32_t)size + 1u <= INC_CACHE_ARENA;
+    if (cached) dst = s_inc_cache_arena + s_inc_cache_used;
+
+    /* Never read more than the slot reserved for `size` bytes: if the file grew
+     * between stat() and read() that would spill into the next cache entry. */
+    ssize_t n = read(fd, dst, cached ? (size_t)size : INC_BUF_SIZE - 1);
+    if (!cached && n == INC_BUF_SIZE - 1) {
         char extra;
         if (read(fd, &extra, 1) > 0) {
             close(fd);
@@ -742,8 +805,18 @@ static void include_local_file(const char *fname, int depth, int line) {
     }
     close(fd);
     if (n < 0) n = 0;
-    s_inc_bufs[depth][n] = '\0';
-    preprocess_text(s_inc_bufs[depth], depth + 1);
+    dst[n] = '\0';
+    if (cached && n != (ssize_t)size) cached = false;   /* changed under us */
+
+    if (cached) {
+        IncCacheFile *e = &s_inc_cache[s_inc_cache_count++];
+        snprintf(e->path, sizeof(e->path), "%s", path);
+        e->mtime_ns = mt;
+        e->size     = size;
+        e->off      = s_inc_cache_used;
+        s_inc_cache_used += (uint32_t)n + 1u;
+    }
+    preprocess_text(dst, depth + 1);
 }
 
 static void preprocess_text(const char *src, int depth) {
