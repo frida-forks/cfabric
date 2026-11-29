@@ -272,7 +272,14 @@ file-local helpers require).
 ```sh
 make doom-progress DOOM_SRC=/path/to/doomgeneric   # 80/80 compile
 make doom-link     DOOM_SRC=/path/to/doomgeneric   # 82 TUs link, 0 undefined
+make doom-wad && make doom-run DOOM_SRC=...        # run against shareware doom1.wad
 ```
+
+With the shareware IWAD the linked engine runs the entire startup and WAD load
+(zone, palette, textures, sprites, status bar, video) and then dies on the
+first level load — a stack-corruption bug in the compiler that is localised in
+[`docs/doom.md`](docs/doom.md#known-miscompile-stack-corruption-at-the-first-level-load)
+but not yet fixed.
 
 See [`docs/doom.md`](docs/doom.md) for the measured table, the construct-by-construct
 list, and the M1/M2/M3 path (varargs → linker → port).

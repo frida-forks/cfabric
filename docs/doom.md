@@ -92,6 +92,64 @@ Still missing for a playable game: an IWAD (`doom1.wad`) and a real port. The
 port above is a 12-line headless stub for the six `DG_*` hooks; a windowed one
 can use TIGR, which is already in `examples/tigr`.
 
+## Running it: the shareware IWAD
+
+The freely redistributable shareware IWAD is not committed (4 MB binary); fetch
+it with:
+
+```sh
+make doom-wad      # wads/doom1.wad, 4,196,020 bytes, 1264 lumps, IWAD magic
+make doom-run DOOM_SRC=/path/to/doomgeneric
+```
+
+`examples/doom/port_headless.c` is a headless port: it writes the framebuffer
+to `doom_frame.ppm` at frame 90 and exits. The linked engine runs Doom's whole
+startup against the real WAD:
+
+```
+                           Doom Generic 0.1
+Z_Init: Init zone memory allocation daemon.
+zone memory: 0x..., 600000 allocated for zone
+Using . for configuration and saves
+V_Init: allocate screens.
+M_LoadDefaults: Load system defaults.
+saving config in .default.cfg
+IWAD found: wads/doom1.wad
+...
+I_Init: Setting up machine state.
+M_Init: Init miscellaneous info.
+R_Init: Init DOOM refresh daemon - ...................
+P_Init: Init Playloop state.
+S_Init: Setting up sound.
+HU_Init: Setting up heads up display.
+ST_Init: Init status bar.
+I_InitGraphics: framebuffer: 640x400, RGBA 8888
+```
+
+That is the whole WAD load, palette/texture/sprite/flat setup, status bar and
+video setup — then it **dies on the first level load** (SIGBUS).
+
+### Known miscompile: stack corruption at the first level load
+
+Localised, not yet fixed. With the engine instrumented, the last marker is
+`[P_SetupLevel end]`; the function's own epilogue and its call site check out
+(disassembled: `blr` to the right address, balanced `stp`/`ldp` of x29/x30).
+The saved link register is nevertheless overwritten with `0x0000000500000015`
+— two 32-bit values, 5 and 21 — and `ret` jumps there.
+
+Evidence that it is a frame/stack accounting bug rather than a bad call target:
+
+- the call to `P_SetupLevel` is `movz/movk x16` + `blr`, patched to exactly
+  `jit_buf + P_SetupLevel` (verified in the disassembly);
+- padding every frame by 32 bytes moves the failure (the level then loads and
+  the first tic runs, failing later), so the write is landing just past a
+  frame;
+- spill-slot bounds checks did not fire, so it is not an out-of-range spill
+  index.
+
+Everything up to that point — 80 TUs of 1993 C, the WAD reader, the BSP
+builder, sprite and texture setup — is byte-identical to clang's output.
+
 ## C99 varargs (ARM64)
 
 `va_start`, `va_arg`, `va_end` and `va_copy` are implemented for ARM64/Darwin,

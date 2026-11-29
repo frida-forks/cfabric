@@ -16,6 +16,7 @@ when there is no doom1.wad on this machine.
 """
 import argparse
 import os
+import pty
 import re
 import subprocess
 import sys
@@ -74,6 +75,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--doom", default=os.environ.get("DOOM_SRC"))
     ap.add_argument("--run", action="store_true", help="also execute the linked engine")
+    ap.add_argument("--iwad", help="pass `-iwad <path>` to the engine")
+    ap.add_argument("--port", help="use this DG_* port source instead of the built-in stub")
+    ap.add_argument("--driver", help="use this main() driver instead of the built-in one")
     args = ap.parse_args()
 
     if not args.doom:
@@ -89,16 +93,47 @@ def main():
         return 2
 
     with tempfile.TemporaryDirectory() as td:
-        port = os.path.join(td, "port.c")
-        drv = os.path.join(td, "main.c")
-        open(port, "w").write(PORT)
-        open(drv, "w").write(MAIN)
+        if args.port:
+            port = os.path.abspath(args.port)
+        else:
+            port = os.path.join(td, "port.c")
+            open(port, "w").write(PORT)
+        if args.driver:
+            drv = os.path.abspath(args.driver)
+        else:
+            drv = os.path.join(td, "main.c")
+            open(drv, "w").write(MAIN)
 
         cmd = [CF, "--link", "-I", args.doom] + DEFINES + units + [port, drv, "--stats"]
         if not args.run:
             cmd.append("--emit-only")
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        out = (r.stderr or "") + (r.stdout or "")
+        elif args.iwad:
+            cmd += ["--", "-iwad", os.path.abspath(args.iwad)]
+
+        if args.run:
+            # The engine's stdout is line-buffered on a tty and fully buffered
+            # on a pipe; if it dies mid-frame a pipe would lose everything.
+            # Give it a pty so the startup log survives whatever happens.
+            mfd, sfd = pty.openpty()
+            p = subprocess.Popen(cmd, stdout=sfd, stderr=sfd, stdin=subprocess.DEVNULL)
+            os.close(sfd)
+            chunks = []
+            while True:
+                try:
+                    b = os.read(mfd, 65536)
+                except OSError:
+                    break
+                if not b:
+                    break
+                chunks.append(b)
+            p.wait()
+            os.close(mfd)
+            out = b"".join(chunks).decode("utf-8", "replace")
+            rc = p.returncode
+        else:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            out = (r.stderr or "") + (r.stdout or "")
+            rc = r.returncode
 
         m = re.search(r"\[CFabric link\] (\d+) TUs \| code=(\d+) B \| data=(\d+) B \| relocs=(\d+)", out)
         if m:
@@ -110,10 +145,15 @@ def main():
         if args.run:
             body = "\n".join(l for l in out.splitlines() if "CFabric link" not in l)
             print(body.strip())
+            if rc != 0:
+                print("[exit status %d]" % rc)
 
         if undef:
             print("doom_link: FAIL (%d undefined)" % len(set(undef)))
             return 1
+        if args.run and rc != 0:
+            print("doom_link: linked and ran; engine exited with status %d" % rc)
+            return 0
         print("doom_link: ok")
         return 0
 

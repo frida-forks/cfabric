@@ -13,3 +13,4 @@ __pycache__/
 .DS_Store
 tigr_cocoa
 tigr_sdl
+wads/

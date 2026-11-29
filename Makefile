@@ -130,6 +130,24 @@ doom-link: all
 	@test -n "$(DOOM_SRC)" || { echo "set DOOM_SRC=/path/to/doomgeneric"; exit 1; }
 	python3 tools/doom_link.py --doom "$(DOOM_SRC)" $(if $(DOOM_LINK_RUN),--run,)
 
+# Run the linked engine against a WAD.  wads/doom1.wad is the freely
+# redistributable shareware IWAD, fetched with `make doom-wad`; it is ignored
+# by git.  The headless port captures one frame and exits.
+DOOM_WAD ?= wads/doom1.wad
+doom-run: all
+	@test -n "$(DOOM_SRC)" || { echo "set DOOM_SRC=/path/to/doomgeneric"; exit 1; }
+	@test -f "$(DOOM_WAD)" || { echo "no WAD at $(DOOM_WAD) (try: make doom-wad)"; exit 1; }
+	python3 tools/doom_link.py --doom "$(DOOM_SRC)" --run --iwad "$(DOOM_WAD)" \
+	    --port examples/doom/port_headless.c --driver examples/doom/driver.c
+
+# The shareware IWAD is redistributable; fetch it from a public mirror.
+doom-wad:
+	@mkdir -p wads
+	curl -sSL --fail -o wads/doom1.wad \
+	    https://raw.githubusercontent.com/Akbar30Bill/DOOM_wads/master/doom1.wad
+	@test "$$(head -c4 wads/doom1.wad)" = "IWAD" || { echo "not an IWAD"; rm -f wads/doom1.wad; exit 1; }
+	@ls -l wads/doom1.wad
+
 # CFabric --parallel vs gcc -fopenmp on the shared benchmark kernels.
 #   make bench-par            # 5 reps, all CPUs
 #   make bench-par REPS=10
