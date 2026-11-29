@@ -324,17 +324,17 @@ Methodology:
 
 | Benchmark | native `-O3` | wasm `-O3` | ratio | wasm `-O2` | wasm `-O3+SIMD` | module | compile |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Mandelbrot 240×160 | 1.90 ms | 1.81 ms | **0.95×** | 1.81 ms | 1.81 ms | 1.0 KB | 97 ms |
-| Collatz 1..100k | 17.64 ms | 22.43 ms | 1.27× | 22.44 ms | 22.42 ms | 0.9 KB | 95 ms |
-| Prime Sieve N=1M | 1.65 ms | 2.20 ms | 1.33× | 2.19 ms | **1.90 ms** | 1.3 KB | 151 ms |
-| fib(35) | 44.38 ms | 34.61 ms | **0.78×** | 34.89 ms | 34.63 ms | 0.5 KB | 252 ms |
-| Raytracer 320×200 (f64) | 4.04 ms | 4.47 ms | 1.11× | 4.47 ms | 4.47 ms | 3.3 KB | 137 ms |
-| Sudoku MRV (3 hard) | 4.07 ms | 4.40 ms | 1.08× | 4.60 ms | 4.39 ms | 8.3 KB | 161 ms |
-| Sudoku DLX+FC (4 hard) | 5.99 ms | 6.86 ms | 1.15× | 7.18 ms | 6.81 ms | 20.1 KB | 338 ms |
-| Merge Sort N=100k | 6.29 ms | 9.26 ms | 1.47× | 9.28 ms | 8.99 ms | 2.0 KB | 164 ms |
-| Quick Sort N=100k | 8.25 ms | 8.50 ms | 1.03× | 8.51 ms | 8.50 ms | 1.4 KB | 114 ms |
+| Mandelbrot 240×160 | 1.90 ms | 1.81 ms | **0.95×** | 1.81 ms | 1.81 ms | 1.0 KB | 138 ms |
+| Collatz 1..100k | 17.64 ms | 22.43 ms | 1.27× | 22.43 ms | 22.42 ms | 0.9 KB | 155 ms |
+| Prime Sieve N=1M | 1.65 ms | 2.20 ms | 1.33× | 2.20 ms | **1.91 ms** | 1.3 KB | 130 ms |
+| fib(35) | 44.36 ms | 34.61 ms | **0.78×** | 34.59 ms | 34.60 ms | 0.5 KB | 91 ms |
+| Raytracer 320×200 (f64) | 4.04 ms | 4.47 ms | 1.11× | 4.47 ms | 4.47 ms | 3.3 KB | 148 ms |
+| Sudoku MRV (3 hard) | 4.07 ms | 4.39 ms | 1.08× | 4.60 ms | 4.38 ms | 8.3 KB | 199 ms |
+| Sudoku DLX+FC (4 hard) | 5.99 ms | 6.87 ms | 1.15× | 7.17 ms | 6.82 ms | 20.1 KB | 336 ms |
+| Merge Sort N=100k | 6.27 ms | 9.27 ms | 1.48× | 9.33 ms | 9.00 ms | 2.0 KB | 114 ms |
+| Quick Sort N=100k | 8.25 ms | 8.51 ms | 1.03× | 8.51 ms | 8.49 ms | 1.4 KB | 147 ms |
 
-**Geometric mean: wasm `-O3` is 1.112× native `-O3` (111.2% of native time).**
+**Geometric mean: wasm `-O3` is 1.113× native `-O3` (111.3% of native time).**
 All checksums match.
 
 Observations:

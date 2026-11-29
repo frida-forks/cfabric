@@ -77,8 +77,8 @@ All five also produce byte-identical output when compiled for RV64 and booted un
 
 A clang-wasm32 baseline for a future CFabric Wasm backend is in
 [`docs/performance.md` §7](docs/performance.md#7-webassembly-baseline-clang-wasm32-vs-native-clang):
-the same nine kernels run in Node/V8 at **1.112× native clang `-O3`** on the
-geometric mean (0.78×–1.47× per kernel), with all checksums matching. Reproduce
+the same nine kernels run in Node/V8 at **1.113× native clang `-O3`** on the
+geometric mean (0.78×–1.48× per kernel), with all checksums matching. Reproduce
 with `make bench-wasm`.
 
 ### Compiler Overview
