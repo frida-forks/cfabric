@@ -17,19 +17,19 @@
 #define MAX_NODES         65534     /* 64K-2 netlist nodes (u16 before WIRE_NONE) */
 #define MAX_CONSTS        32768     /* 32K 64-bit constants (int64 / f64 / f32) */
 #define STR_POOL_SIZE     131072    /* 128 KB string literals */
-#define MAX_CORES         512       /* Up to 512 C functions (IP Cores) */
+#define MAX_CORES         1024       /* Up to 1024 C functions (IP Cores) */
 #define MAX_LABELS        16384     /* Control-flow labels */
 #define MAX_FIXUPS        16384     /* Forward branch/call patch entries */
 #define MAX_LOCALS        128       /* Up to 128 local variables per function */
-#define MAX_GLOBALS       256       /* Up to 256 global/static variables */
-#define MAX_EXTERNS       256       /* Up to 256 external libc/host functions */
+#define MAX_GLOBALS       1024       /* Up to 1024 global/static variables */
+#define MAX_EXTERNS       1024       /* Up to 1024 external libc/host functions */
 #define MAX_USER_SYMS     256       /* Up to 256 cf_add_symbol() host bindings */
-#define MAX_STRUCTS       128       /* Up to 128 struct/union definitions */
-#define MAX_STRUCT_FIELDS 32        /* Up to 32 fields per struct/union */
-#define MAX_TYPEDEFS      256       /* Up to 256 typedef aliases */
+#define MAX_STRUCTS       256       /* Up to 256 struct/union definitions */
+#define MAX_STRUCT_FIELDS 64        /* Up to 64 fields per struct/union */
+#define MAX_TYPEDEFS      1024       /* Up to 1024 typedef aliases */
 #define MAX_FN_SIGS       64        /* Up to 64 function pointer signatures */
-#define MAX_ENUMS         512       /* Up to 512 enum constants */
-#define MAX_MACROS        512       /* Up to 512 #define object-like macros */
+#define MAX_ENUMS         2048       /* Up to 2048 enum constants */
+#define MAX_MACROS        4096       /* Up to 4096 #define object-like macros */
 #define MAX_INC_DIRS      8         /* Up to 8 -I include search paths */
 /* RV64 bare-metal fixed layout (see src/bm_rv64.c) */
 #define BM_RV64_BASE        0x80000000ULL  /* 512-byte M-mode boot stub */
@@ -73,6 +73,7 @@
 #define CLI_VERILOG       (1u << 5)
 #define CLI_ZBB           (1u << 6)   /* RV64 only: use Zbb (cpop/ctz) instead of SWAR */
 #define CLI_WASM_NAMES    (1u << 7)   /* emit the wasm "name" custom section */
+#define CLI_EMIT_ONLY     (1u << 8)   /* native: emit but do not execute (tooling/triage) */
 
 /* ============================================================================
  * Token Struct (16 bytes)
@@ -113,6 +114,7 @@ enum TokKind {
     TOK_KW_INLINE,
     TOK_KW_RESTRICT,
     TOK_KW_VOLATILE,
+    TOK_KW_REGISTER,
     TOK_KW_IF,
     TOK_KW_ELSE,
     TOK_KW_WHILE,
@@ -465,11 +467,12 @@ typedef struct {
 
 typedef struct {
     char     name[64];
-    CType    ret_type;
+    CType    ret_type;          /* is_var: the variable's type */
     CType    param_types[16];
     uint8_t  num_params;
     uint8_t  is_variadic;
-    void    *resolved_addr;
+    uint8_t  is_var;            /* 1 = extern *variable*, 0 = function */
+    void    *resolved_addr;     /* dlsym(name); for a var, the object's address */
 } ExternFn;
 
 typedef struct {

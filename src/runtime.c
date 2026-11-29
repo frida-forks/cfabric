@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
+#include <errno.h>
 #include <sys/mman.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -233,6 +234,12 @@ void *cf_resolve_extern(const char *name) {
     if (strcmp(name, "memcmp")   == 0) return (void *)(uintptr_t)&memcmp;
     if (strcmp(name, "strlen")   == 0) return (void *)(uintptr_t)&strlen;
     if (strcmp(name, "strcmp")   == 0) return (void *)(uintptr_t)&strcmp;
+    /* Darwin redirects these to __stdoutp/__stderrp, so dlsym("stdout")
+     * misses; binding the address here is both faster and portable. */
+    if (strcmp(name, "stdout")   == 0) return (void *)(uintptr_t)&stdout;
+    /* errno is (*__error()) on Darwin, so &errno is not a linkable symbol. */
+    if (strcmp(name, "errno")    == 0) return (void *)(uintptr_t)__error();
+    if (strcmp(name, "stderr")   == 0) return (void *)(uintptr_t)&stderr;
     if (strcmp(name, "fopen")    == 0) return (void *)(uintptr_t)&fopen;
     if (strcmp(name, "fread")    == 0) return (void *)(uintptr_t)&fread;
     if (strcmp(name, "fwrite")   == 0) return (void *)(uintptr_t)&fwrite;

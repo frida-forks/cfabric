@@ -108,7 +108,7 @@ typedef struct {
     int16_t  sym_id;
     int64_t  val;
 } GlobInit;
-#define MAX_GLOB_INITS 4096
+#define MAX_GLOB_INITS 65536
 static GlobInit s_glob_inits[MAX_GLOB_INITS];
 static uint32_t s_glob_init_count;
 
@@ -602,10 +602,41 @@ static int64_t parse_const_primary(void) {
     }
     if (t->kind == TOK_KW_SIZEOF) {
         s_pos++;
-        expect_tok(TOK_LPAREN, "'(' after sizeof");
-        CType ty = parse_type_name();
-        expect_tok(TOK_RPAREN, "')' after sizeof");
-        return (int64_t)cf_type_size(ty);
+        bool paren = (peek_kind() == TOK_LPAREN);
+        if (paren) s_pos++;
+        int64_t sz;
+        if (is_type_start(s_pos)) {
+            CType ty = parse_type_name();
+            sz = (int64_t)cf_type_size(ty);
+        } else if (peek_kind() == TOK_STR) {
+            /* sizeof("literal") == bytes including the NUL */
+            Token *st = cur_tok();
+            s_pos++;
+            sz = (int64_t)st->len + 1;
+        } else if (peek_kind() == TOK_STAR) {
+            s_pos++;
+            if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected identifier after sizeof *");
+            char nm[48];
+            tok_ident_str(cur_tok(), nm, sizeof(nm));
+            s_pos++;
+            int gi = find_global(nm);
+            if (gi < 0) cf_die((int)cur_line(), "non-constant identifier '%s' in sizeof", nm);
+            sz = (int64_t)cf_type_size(deref_type(g_cf.globals[gi].type));
+        } else if (peek_kind() == TOK_IDENT) {
+            /* sizeof(global array) is the classic arrlen idiom in constant
+             * initializers, e.g. Doom's menu tables. */
+            char nm[48];
+            tok_ident_str(cur_tok(), nm, sizeof(nm));
+            s_pos++;
+            int gi = find_global(nm);
+            if (gi < 0) cf_die((int)cur_line(), "non-constant identifier '%s' in sizeof", nm);
+            sz = (int64_t)cf_type_size(g_cf.globals[gi].type);
+        } else {
+            cf_die((int)cur_line(), "expected expression after sizeof");
+            return 0;
+        }
+        if (paren) expect_tok(TOK_RPAREN, "')' after sizeof");
+        return sz;
     }
     if (t->kind == TOK_LPAREN) {
         s_pos++;
@@ -688,6 +719,7 @@ static bool is_type_start(uint32_t pos) {
     case TOK_KW_FLOAT: case TOK_KW_DOUBLE: case TOK_KW_STRUCT: case TOK_KW_UNION:
     case TOK_KW_ENUM: case TOK_KW_CONST: case TOK_KW_STATIC: case TOK_KW_EXTERN:
     case TOK_KW_INLINE: case TOK_KW_RESTRICT: case TOK_KW_VOLATILE:
+    case TOK_KW_REGISTER:
         return true;
     case TOK_IDENT: {
         char name[48];
@@ -892,7 +924,13 @@ static void parse_enum_body(void) {
     expect_tok(TOK_LBRACE, "'{' in enum");
     int64_t next_val = 0;
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-        if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected enum constant");
+        /* `true`, `false` and `NULL` are lexed as keywords, but C allows them
+         * as ordinary identifiers -- real code does `enum { false, true }`
+         * (Doom's doomtype.h does exactly that). Accept them as constant
+         * names; the keyword's val/len still point at the source text. */
+        uint16_t nk = peek_kind();
+        if (nk != TOK_IDENT && nk != TOK_KW_TRUE && nk != TOK_KW_FALSE && nk != TOK_KW_NULL)
+            cf_die((int)cur_line(), "expected enum constant");
         char ename[48];
         tok_ident_str(cur_tok(), ename, sizeof(ename));
         s_pos++;
@@ -923,7 +961,8 @@ static CType parse_type_spec(bool *out_is_extern, bool *out_is_static) {
 
     for (;;) {
         uint16_t k = peek_kind();
-        if (k == TOK_KW_CONST || k == TOK_KW_INLINE || k == TOK_KW_RESTRICT || k == TOK_KW_VOLATILE) {
+        if (k == TOK_KW_CONST || k == TOK_KW_INLINE || k == TOK_KW_RESTRICT || k == TOK_KW_VOLATILE ||
+            k == TOK_KW_REGISTER) {
             s_pos++;
             continue;
         }
@@ -1303,7 +1342,18 @@ static ExprVal synth_postfix(LVal *out_lv) {
                         ev.type = fn_ptr_type_for_core(cid);
                     } else {
                         int xid = find_extern(name);
-                        if (xid >= 0) {
+                        if (xid >= 0 && g_cf.externs[xid].is_var) {
+                            /* extern object: its address comes from dlsym, and
+                             * it is a real lvalue, so `x = 1` works too. */
+                            CType vt = g_cf.externs[xid].ret_type;
+                            lv.kind      = LV_MEM;
+                            lv.addr_wire = emit_node(OP_CORE_ADDR, FLAG_PURE, 1,
+                                                     WIRE_NONE, WIRE_NONE, WIRE_NONE, xid);
+                            lv.idx_wire  = WIRE_NONE;
+                            lv.offset    = 0;
+                            lv.scale     = 0;
+                            lv.type      = vt;
+                        } else if (xid >= 0) {
                             ev.wire = emit_node(OP_CORE_ADDR, FLAG_PURE, 1,
                                                 WIRE_NONE, WIRE_NONE, WIRE_NONE, xid);
                             ev.type = fn_ptr_type_for_extern(xid);
@@ -1666,6 +1716,11 @@ static ExprVal synth_unary(void) {
         CType target = parse_type_name();
         expect_tok(TOK_RPAREN, "')' after cast");
         ExprVal v = synth_unary();
+        if (target.base == TY_VOID && target.ptr_depth == 0 && target.fn_sig == 0) {
+            /* `(void)expr;` discards the value but keeps its side effects. */
+            ExprVal r = { emit_const_int(0), make_type(TY_I32) };
+            return r;
+        }
         ExprVal r = { coerce_wire(v.wire, v.type, target), target };
         return r;
     }
@@ -1683,10 +1738,19 @@ static ExprVal synth_unary(void) {
         bool has_lp = (peek_kind() == TOK_LPAREN);
         if (has_lp) s_pos++;
         uint32_t saved_nodes = g_cf.node_count;
-        LVal lv;
-        ExprVal ev = synth_postfix(&lv);
+        CType ty;
+        if (peek_kind() == TOK_STAR || peek_kind() == TOK_AMP) {
+            /* sizeof(*p) / sizeof(&x): the operand is a unary expression, and
+             * synth_postfix() cannot see a leading operator.  Doom's arrlen
+             * idiom is sizeof(*tbl). */
+            ExprVal ev = synth_unary();
+            ty = ev.type;
+        } else {
+            LVal lv;
+            ExprVal ev = synth_postfix(&lv);
+            ty = (lv.kind != LV_NONE) ? lv.type : ev.type;
+        }
         if (has_lp) expect_tok(TOK_RPAREN, "')'");
-        CType ty = (lv.kind != LV_NONE) ? lv.type : ev.type;
         g_cf.node_count = saved_nodes; /* discard speculative nodes */
         ExprVal r = { emit_const_int((int64_t)cf_type_size(ty)), make_type(TY_U64) };
         return r;
@@ -1748,7 +1812,7 @@ static ExprVal synth_unary(void) {
                     return r;
                 }
                 int xid = find_extern(fname);
-                if (xid >= 0) {
+                if (xid >= 0 && !g_cf.externs[xid].is_var) {
                     s_pos++;
                     ExprVal r = { emit_node(OP_CORE_ADDR, FLAG_PURE, 1, WIRE_NONE, WIRE_NONE, WIRE_NONE, xid),
                                   fn_ptr_type_for_extern(xid) };
@@ -2129,19 +2193,53 @@ static ExprVal synth_assign(void) {
             lv.scale     = 0;
             lv.type      = deref_type(p.type);
         }
-    } else if (peek_kind() == TOK_LPAREN && g_cf.tokens[s_pos + 1].kind == TOK_STAR) {
-        /* Parenthesised dereference as an assignment target: (*p) = v; / (*p) += v;
-         * Common in real code (e.g. hand-written UTF-8 decoders). */
-        s_pos += 2;
-        ExprVal p = synth_unary();
-        if (peek_kind() == TOK_RPAREN) s_pos++;
-        if (is_assign_op(peek_kind())) {
-            lv.kind      = LV_MEM;
-            lv.addr_wire = p.wire;
-            lv.idx_wire  = WIRE_NONE;
-            lv.offset    = 0;
-            lv.scale     = 0;
-            lv.type      = deref_type(p.type);
+    } else if (peek_kind() == TOK_LPAREN && !is_type_start(s_pos + 1)) {
+        /* Parenthesised postfix expression as an assignment target:
+         * (a).f = v; / (*pp)->f = v; / (p-1)->v = v;  The generic postfix
+         * parser already yields an lvalue for these, but a bare (*p) = v does
+         * not, so fall back to the dereference form when it does not. */
+        uint32_t p0 = s_pos, n0 = g_cf.node_count;
+        synth_postfix(&lv);
+        if (lv.kind == LV_NONE) {
+            s_pos = p0;
+            g_cf.node_count = n0;
+            if (g_cf.tokens[s_pos + 1].kind == TOK_STAR) {
+                s_pos += 2;
+                ExprVal p = synth_unary();
+                if (peek_kind() == TOK_RPAREN) s_pos++;
+                if (is_assign_op(peek_kind())) {
+                    lv.kind      = LV_MEM;
+                    lv.addr_wire = p.wire;
+                    lv.idx_wire  = WIRE_NONE;
+                    lv.offset    = 0;
+                    lv.scale     = 0;
+                    lv.type      = deref_type(p.type);
+                }
+            } else if (g_cf.tokens[s_pos + 1].kind == TOK_IDENT) {
+                /* (var) = v: keep the inner lvalue instead of its rvalue.
+                 * Only speculate when the parenthesised group is actually
+                 * followed by an assignment, so ordinary `(a + b) * c` never
+                 * enters the lvalue parser. */
+                int depth = 0;
+                uint32_t q = s_pos;
+                for (; q < g_cf.tok_count; q++) {
+                    if (g_cf.tokens[q].kind == TOK_LPAREN) depth++;
+                    else if (g_cf.tokens[q].kind == TOK_RPAREN && --depth == 0) break;
+                }
+                if (q < g_cf.tok_count && is_assign_op(g_cf.tokens[q + 1].kind)) {
+                    s_pos = p0 + 1;
+                    LVal il;
+                    il.kind = LV_NONE;
+                    synth_postfix(&il);
+                    if (peek_kind() == TOK_RPAREN) {
+                        s_pos++;
+                        lv = il;
+                    }
+                }
+            }
+        }
+        if (!is_assign_op(peek_kind())) {
+            lv.kind = LV_NONE;
         }
     } else if (peek_kind() == TOK_IDENT) {
         synth_postfix(&lv);
@@ -2271,6 +2369,20 @@ static void parse_local_arr_init(uint32_t stack_off, CType ty) {
             /* Row of rows / row of structs: zero the subrange and recurse. */
             emit_zero_stack_bytes(stack_off + idx * esz, cf_type_size(ety));
             parse_local_arr_init(stack_off + idx * esz, ety);
+        } else if (ety.is_array && (ety.base == TY_I8 || ety.base == TY_U8) &&
+                   peek_kind() == TOK_STR) {
+            /* Row of a char matrix given as a string: char n[3][8] = {"a","b"}; */
+            Token *st = cur_tok();
+            s_pos++;
+            const char *str = g_cf.str_pool + st->val;
+            uint32_t n = st->len + 1;
+            if (ety.array_len && n > ety.array_len) n = ety.array_len;
+            uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE,
+                                      WIRE_NONE, (int32_t)(stack_off + idx * esz));
+            for (uint32_t i2 = 0; i2 < n; i2++) {
+                LVal clv = { LV_MEM, 0, base, WIRE_NONE, (int32_t)i2, 0, make_type(TY_U8) };
+                emit_mem_store(clv, emit_const_int((unsigned char)str[i2]));
+            }
         } else if (ety.is_array) {
             cf_die((int)cur_line(),
                    "flat initializer for a multi-dimensional array; use nested braces");
@@ -2347,8 +2459,16 @@ static void add_local_var(const char *name, CType ty, bool has_init) {
                         fi = (uint16_t)found;
                     }
                     if (fi >= sd->num_fields) cf_die((int)cur_line(), "excess elements in struct initializer");
-                    ExprVal iv = synth_assign();
                     CType fty = sd->fields[fi].type;
+                    if ((fty.is_array || ty_is_struct(fty)) && peek_kind() == TOK_LBRACE) {
+                        uint32_t foff = v->stack_off + sd->fields[fi].offset;
+                        emit_zero_stack_bytes(foff, cf_type_size(fty));
+                        parse_local_arr_init(foff, fty);
+                        fi++;
+                        if (peek_kind() == TOK_COMMA) s_pos++;
+                        continue;
+                    }
+                    ExprVal iv = synth_assign();
                     if (ty_is_struct(fty)) {
                         uint16_t faddr = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
                                                    (int32_t)(v->stack_off + sd->fields[fi].offset));
@@ -2385,7 +2505,12 @@ static void add_local_var(const char *name, CType ty, bool has_init) {
 
 static void synth_local_decl(void) {
     bool is_stat = false;
-    CType base = parse_type_spec(NULL, &is_stat);
+    bool is_ext  = false;
+    CType base = parse_type_spec(&is_ext, &is_stat);
+    if (peek_kind() == TOK_SEMI) {
+        s_pos++;   /* enum { ... }; / struct S { ... }; declares no object */
+        return;
+    }
     for (;;) {
         CType ty = base;
         while (peek_kind() == TOK_STAR) {
@@ -2402,6 +2527,41 @@ static void synth_local_decl(void) {
             if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected variable name");
             tok_ident_str(cur_tok(), name, sizeof(name));
             s_pos++;
+            /* Block-scope function prototype: `extern void f(void);` or a
+             * plain `void f(void);`. A declaration, not an object -- register
+             * it in the extern table so calls resolve by name. */
+            if ((is_ext || peek_kind() == TOK_LPAREN) && peek_kind() == TOK_LPAREN) {
+                s_pos++;
+                CType ptys[16];
+                uint8_t np = 0;
+                bool va = false;
+                if (peek_kind() == TOK_KW_VOID && g_cf.tokens[s_pos + 1].kind == TOK_RPAREN) {
+                    s_pos++;
+                } else if (peek_kind() != TOK_RPAREN) {
+                    for (;;) {
+                        if (peek_kind() == TOK_ELLIPSIS) { va = true; s_pos++; break; }
+                        CType pt = parse_type_spec(NULL, NULL);
+                        while (peek_kind() == TOK_STAR) { s_pos++; pt.ptr_depth++; }
+                        if (np < 16) ptys[np++] = pt;
+                        if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
+                        break;
+                    }
+                }
+                expect_tok(TOK_RPAREN, "')' after parameter list");
+                expect_tok(TOK_SEMI, "';' after extern declaration");
+                int eid = find_extern(name);
+                if (eid < 0) {
+                    if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
+                    eid = (int)g_cf.extern_count++;
+                    memset(&g_cf.externs[eid], 0, sizeof(g_cf.externs[eid]));
+                    strncpy(g_cf.externs[eid].name, name, 63);
+                }
+                g_cf.externs[eid].ret_type   = ty;
+                g_cf.externs[eid].num_params = np;
+                g_cf.externs[eid].is_variadic = va ? 1 : 0;
+                for (uint8_t i = 0; i < np; i++) g_cf.externs[eid].param_types[i] = ptys[i];
+                return;
+            }
             if (peek_kind() == TOK_LBRACK) {
                 s_pos++;
                 uint32_t alen = (peek_kind() == TOK_RBRACK) ? 0 : (uint32_t)parse_const_expr();
@@ -5382,6 +5542,12 @@ static void register_builtin_typedefs(void) {
     add_typedef("uint64_t",  make_type(TY_U64));
     add_typedef("size_t",    make_type(TY_U64));
     add_typedef("ssize_t",   make_type(TY_I64));
+    /* Declaration-only placeholder: it exists so that prototypes taking a
+     * va_list (printf-family wrappers) parse.  Reading one (va_start/va_arg)
+     * is still unsupported and is diagnosed at the call site; see §M1 in
+     * docs/doom.md. */
+    add_typedef("va_list",   make_type(TY_I64));
+    add_typedef("__builtin_va_list", make_type(TY_I64));
     add_typedef("ptrdiff_t", make_type(TY_I64));
     add_typedef("intptr_t",  make_type(TY_I64));
     add_typedef("uintptr_t", make_type(TY_U64));
@@ -5411,15 +5577,59 @@ static void record_glob_sym_init(uint32_t off, uint8_t sym_kind, int16_t sym_id)
 static int64_t parse_const_val_for_type(CType ty);
 
 static void parse_glob_scalar_init(uint32_t off, CType ty) {
+    /* A char array (struct field or array row) initialized from a literal:
+     *   struct { char name[9]; } x = { "E1M1" };
+     * was previously only handled for whole top-level arrays. */
+    if (ty.is_array && (ty.base == TY_I8 || ty.base == TY_U8) && peek_kind() == TOK_STR) {
+        Token *st = cur_tok();
+        s_pos++;
+        const char *str = g_cf.str_pool + st->val;
+        uint32_t n = st->len + 1;
+        if (ty.array_len && n > ty.array_len) n = ty.array_len;
+        for (uint32_t i = 0; i < n; i++)
+            record_glob_init(off + i, MEM_U8, (unsigned char)str[i]);
+        return;
+    }
     if (ty.fn_sig > 0 || ty.ptr_depth > 0) {
+        /* A string literal in a pointer initializer: record the string-pool
+         * offset; the backends already materialise OP_STR_ADDR.  This is what
+         * every Doom name/message table is made of (`char *msg[] = {"..."}`). */
+        if (peek_kind() == TOK_STR) {
+            Token *st = cur_tok();
+            s_pos++;
+            record_glob_sym_init(off, 3, 0);
+            s_glob_inits[s_glob_init_count - 1].val = st->val;
+            return;
+        }
         if (peek_kind() == TOK_AMP) s_pos++;
         if (peek_kind() == TOK_IDENT) {
             char fn[64];
             tok_ident_str(cur_tok(), fn, sizeof(fn));
-            int cid = find_core(fn);
+            /* A definition in this TU wins over a header's `extern` decl:
+             * `extern int t[];` + `int t[] = {...};` must resolve locally. */
+            int gid = find_global(fn);
+            int cid = (gid < 0) ? find_core(fn) : -1;
             if (cid >= 0) { s_pos++; record_glob_sym_init(off, 1, (int16_t)cid); return; }
-            int xid = find_extern(fn);
+            int xid = (gid < 0) ? find_extern(fn) : -1;
             if (xid >= 0) { s_pos++; record_glob_sym_init(off, 2, (int16_t)xid); return; }
+            /* Address of another global/static object (`&cfg` or `array`).
+             * Recorded as a data-arena offset; globals may exceed 32 KB, so
+             * the offset travels in `val`, not in the int16 sym_id. */
+            if (gid >= 0) {
+                s_pos++;
+                int64_t extra = 0;
+                if (peek_kind() == TOK_LBRACK) {
+                    /* &array[i] / array + i: element size is known from the type. */
+                    s_pos++;
+                    int64_t idx = parse_const_expr();
+                    expect_tok(TOK_RBRACK, "']' in global address initializer");
+                    extra = idx * (int64_t)cf_type_size(deref_type(g_cf.globals[gid].type));
+                }
+                record_glob_sym_init(off, 4, 0);
+                s_glob_inits[s_glob_init_count - 1].val =
+                    (int64_t)g_cf.globals[gid].data_off + extra;
+                return;
+            }
         }
     }
     int64_t val = parse_const_val_for_type(ty);
@@ -5444,8 +5654,20 @@ static void parse_glob_init_into(uint32_t data_off, CType *ty) {
                 CType ety_copy = ety;
                 parse_glob_init_into(data_off + idx * esz, &ety_copy);
             } else if (ety.is_array) {
-                cf_die((int)cur_line(),
-                       "flat initializer for a multi-dimensional array; use nested braces");
+                if (peek_kind() == TOK_STR && (ety.base == TY_I8 || ety.base == TY_U8)) {
+                    /* C allows a row of a char matrix to be a string literal:
+                     *   char names[3][8] = { "e2m1", "e2m2", "e2m3" }; */
+                    Token *st = cur_tok();
+                    s_pos++;
+                    const char *str = g_cf.str_pool + st->val;
+                    uint32_t n = st->len + 1;
+                    if (ety.array_len && n > ety.array_len) n = ety.array_len;
+                    for (uint32_t i2 = 0; i2 < n; i2++)
+                        record_glob_init(data_off + idx * esz + i2, MEM_U8, (unsigned char)str[i2]);
+                } else {
+                    cf_die((int)cur_line(),
+                           "flat initializer for a multi-dimensional array; use nested braces");
+                }
             } else {
                 parse_glob_scalar_init(data_off + idx * esz, ety);
             }
@@ -5758,6 +5980,33 @@ void cf_synth_program(void) {
                 }
             }
             if (g_cf.global_count >= MAX_GLOBALS) cf_die((int)cur_line(), "too many global variables");
+
+            /* `extern int x;` with no initializer declares an object that lives
+             * in another translation unit (or libc, e.g. stdout/stderr).  Do
+             * not reserve arena space for it: register it as an extern and
+             * load the real object through dlsym at each use site. */
+            if (is_ext && peek_kind() != TOK_ASSIGN) {
+                int eid = find_extern(name);
+                if (eid < 0) {
+                    if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
+                    eid = (int)g_cf.extern_count++;
+                    memset(&g_cf.externs[eid], 0, sizeof(g_cf.externs[eid]));
+                    strncpy(g_cf.externs[eid].name, name, 63);
+                }
+                g_cf.externs[eid].is_var    = 1;
+                g_cf.externs[eid].ret_type  = ty;
+                if (peek_kind() == TOK_COMMA) {
+                    s_pos++;
+                    ty = base;
+                    while (peek_kind() == TOK_STAR) { s_pos++; ty.ptr_depth++; }
+                    if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected global name");
+                    tok_ident_str(cur_tok(), name, sizeof(name));
+                    s_pos++;
+                    continue;
+                }
+                break;
+            }
+
             GlobalVar *gv = &g_cf.globals[g_cf.global_count++];
             memset(gv, 0, sizeof(*gv));
             strncpy(gv->name, name, 47);
@@ -5767,6 +6016,9 @@ void cf_synth_program(void) {
             g_cf.data_used = (g_cf.data_used + al - 1) & ~(al - 1);
             gv->data_off = g_cf.data_used;
 
+            /* Publish the type before the initializer: an initializer may
+             * refer to the object being defined (`&S_sfx[i]` inside S_sfx[]). */
+            gv->type = ty;
             if (peek_kind() == TOK_ASSIGN) {
                 s_pos++;
                 parse_glob_init_into(gv->data_off, &ty);
@@ -5944,6 +6196,14 @@ void cf_synth_program(void) {
             } else if (s_glob_inits[i].sym_kind == 2) {
                 vw = emit_node(OP_CORE_ADDR, FLAG_PURE, 1, WIRE_NONE, WIRE_NONE, WIRE_NONE,
                                (int32_t)s_glob_inits[i].sym_id);
+            } else if (s_glob_inits[i].sym_kind == 3) {
+                /* string literal: OP_STR_ADDR takes a str_pool offset */
+                vw = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
+                               (int32_t)s_glob_inits[i].val);
+            } else if (s_glob_inits[i].sym_kind == 4) {
+                /* address of another global: data-arena offset */
+                vw = emit_node(OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
+                               (int32_t)s_glob_inits[i].val);
             } else if (mk == MEM_F64) {
                 vw = emit_const_f64(s_glob_inits[i].val);
             } else if (mk == MEM_F32) {

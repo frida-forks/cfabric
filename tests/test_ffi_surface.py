@@ -46,10 +46,12 @@ def declared_functions():
     names = {}
     lexer = os.path.join(ROOT, "src", "c_lexer.c")
     for lit in find_in(lexer, r'"extern[^"]*?"'):
-        decl = lit.strip('"').rstrip().rstrip(";")
-        if "(" not in decl:
-            continue
-        head = decl[: decl.index("(")].strip()
+        # the lexer's declarations are C string literals: drop the trailing \n
+        decl = lit.strip('"').replace("\\n", "").strip().rstrip(";")
+        # Function prototypes *and* extern variables (stdout, stderr, errno):
+        # both are part of the host surface and must be declared.
+        head = decl[: decl.index("(")] if "(" in decl else decl
+        head = head.strip()
         m = re.match(r"^extern\s+(.*)$", head)
         if not m:
             continue
@@ -95,8 +97,11 @@ def main():
     # 2. compile-time resolution probe (skip intrinsics: they are pure ops)
     probe_lines = ["#include <stdio.h>", "#include <stdlib.h>", "#include <string.h>",
                    "#include <math.h>", "#include <time.h>", "#include <stdint.h>",
+                   "#include <ctype.h>", "#include <errno.h>",
                    "int main(void) {"]
-    funcs = sorted(n for n in header if n not in INTRINSICS)
+    # extern *variables* (stdout, stderr, errno) are checked by rule 1; taking
+    # their value here would test the object's contents, not its address.
+    funcs = sorted(n for n in header if n not in INTRINSICS and "(" in header[n])
     for i, n in enumerate(funcs):
         probe_lines.append(f"    void *p{i} = (void *){n}; if (p{i} == 0) return {i + 1};")
     probe_lines.append("    return 0;\n}")

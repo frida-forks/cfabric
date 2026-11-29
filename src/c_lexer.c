@@ -18,19 +18,26 @@
 #define MAX_MACRO_PARAMS 16
 
 typedef struct {
-    char    name[64];
-    char    body[512];
-    char    params[MAX_MACRO_PARAMS][32];
-    int8_t  num_params; /* -1 = object-like, 0..16 = function-like */
+    char     name[64];
+    uint32_t body_off;  /* into s_macro_pool */
+    uint32_t body_len;
+    char     params[MAX_MACRO_PARAMS][32];
+    int8_t   num_params; /* -1 = object-like, 0..16 = function-like */
 } MacroDef;
 
+/* Macro bodies live in one pool instead of a fixed 512-byte slot each: real
+ * headers carry multi-line string tables (Doom's E3TEXT is ~650 bytes) and a
+ * truncated body is a silent miscompile, not an error. */
+#define MACRO_POOL_SIZE (512 * 1024)
+static char     s_macro_pool[MACRO_POOL_SIZE];
+static uint32_t s_macro_pool_used;
 static MacroDef s_macros[MAX_MACROS];
 static uint32_t s_macro_count;
 static uint32_t s_pp_out_pos;
 static uint8_t  s_vhdr_seen[16]; /* prevent duplicate virtual header injection */
 
-/* Temporary static include file buffers (max depth 4 * 256KB = 1MB) */
-#define MAX_INC_DEPTH 4
+/* Temporary static include file buffers (12 * 256KB = 3MB) */
+#define MAX_INC_DEPTH 12
 #define INC_BUF_SIZE  262144
 static char s_inc_bufs[MAX_INC_DEPTH][INC_BUF_SIZE];
 
@@ -69,9 +76,15 @@ static void define_macro_fn(const char *name, const char *body,
         memcpy(s_macros[idx].name, name, nlen + 1);
     }
     size_t blen = strlen(body);
-    if (blen >= sizeof(s_macros[0].body)) blen = sizeof(s_macros[0].body) - 1;
-    memcpy(s_macros[idx].body, body, blen);
-    s_macros[idx].body[blen] = '\0';
+    if (s_macro_pool_used + blen + 1 >= MACRO_POOL_SIZE) {
+        cf_die(0, "macro body pool overflow (%u bytes) while defining '%s'",
+               (unsigned)MACRO_POOL_SIZE, name);
+    }
+    s_macros[idx].body_off = s_macro_pool_used;
+    s_macros[idx].body_len = (uint32_t)blen;
+    memcpy(s_macro_pool + s_macro_pool_used, body, blen);
+    s_macro_pool[s_macro_pool_used + blen] = '\0';
+    s_macro_pool_used += (uint32_t)blen + 1;
     s_macros[idx].num_params = (int8_t)nparams;
     for (int i = 0; i < nparams && i < MAX_MACRO_PARAMS; i++) {
         strncpy(s_macros[idx].params[i], params[i], 31);
@@ -110,6 +123,18 @@ static void inject_virtual_header(const char *hdr) {
             define_macro("INT_MAX",    "2147483647");
             define_macro("INT_MIN",    "(-2147483647 - 1)");
             define_macro("CHAR_BIT",   "8");
+            define_macro("CHAR_MIN",   "(-128)");
+            define_macro("CHAR_MAX",   "127");
+            define_macro("SCHAR_MIN",  "(-128)");
+            define_macro("SCHAR_MAX",  "127");
+            define_macro("UCHAR_MAX",  "255");
+            define_macro("SHRT_MIN",   "(-32768)");
+            define_macro("SHRT_MAX",   "32767");
+            define_macro("USHRT_MAX",  "65535");
+            define_macro("LONG_MIN",   "(-9223372036854775807L - 1)");
+            define_macro("LONG_MAX",   "9223372036854775807L");
+            define_macro("ULONG_MAX",  "18446744073709551615UL");
+            define_macro("SIZE_MAX",   "18446744073709551615ULL");
         }
     } else if (strcmp(hdr, "math.h") == 0) {
         if (!s_vhdr_seen[1]) {
@@ -169,6 +194,14 @@ static void inject_virtual_header(const char *hdr) {
                 "extern int fflush(void *);\n"
                 "extern int fseek(void *, long, int);\n"
                 "extern long ftell(void *);\n"
+                "extern int remove(const char *);\n"
+                "extern int rename(const char *, const char *);\n"
+                "extern int sscanf(const char *, const char *, ...);\n"
+                "extern int vsnprintf(char *, size_t, const char *, va_list);\n"
+                /* Resolved through dlsym as *variables*: the value loaded is
+                 * the host's FILE*, which is what fprintf() wants. */
+                "extern void *stdout;\n"
+                "extern void *stderr;\n"
             );
         }
     } else if (strcmp(hdr, "stdlib.h") == 0) {
@@ -193,6 +226,8 @@ static void inject_virtual_header(const char *hdr) {
                 "extern int abs(int);\n"
                 "extern long long llabs(long long);\n"
                 "extern void qsort(void *, size_t, size_t, int (*)(const void *, const void *));\n"
+                "extern int system(const char *);\n"
+                "extern int mkdir(const char *, unsigned int);\n"
             );
         }
     } else if (strcmp(hdr, "string.h") == 0) {
@@ -208,6 +243,44 @@ static void inject_virtual_header(const char *hdr) {
                 "extern int strncmp(const char *, const char *, size_t);\n"
                 "extern char *strcpy(char *, const char *);\n"
                 "extern char *strncpy(char *, const char *, size_t);\n"
+                "extern char *strcat(char *, const char *);\n"
+                "extern char *strchr(const char *, int);\n"
+                "extern char *strrchr(const char *, int);\n"
+                "extern char *strstr(const char *, const char *);\n"
+                "extern char *strdup(const char *);\n"
+                "extern int strcasecmp(const char *, const char *);\n"
+                "extern int strncasecmp(const char *, const char *, size_t);\n"
+            );
+        }
+    } else if (strcmp(hdr, "errno.h") == 0) {
+        if (!s_vhdr_seen[7]) {
+            s_vhdr_seen[7] = 1;
+            define_macro("ENOENT", "2");
+            define_macro("EINTR",  "4");
+            define_macro("EACCES", "13");
+            define_macro("EEXIST", "17");
+            define_macro("ENOTDIR","20");
+            define_macro("EISDIR", "21");
+            define_macro("ENOSPC", "28");
+            pp_emit_str("extern int errno;\n");
+        }
+    } else if (strcmp(hdr, "ctype.h") == 0) {
+        if (!s_vhdr_seen[6]) {
+            s_vhdr_seen[6] = 1;
+            pp_emit_str(
+                "extern int isalnum(int);\n"
+                "extern int isalpha(int);\n"
+                "extern int iscntrl(int);\n"
+                "extern int isdigit(int);\n"
+                "extern int isgraph(int);\n"
+                "extern int islower(int);\n"
+                "extern int isprint(int);\n"
+                "extern int ispunct(int);\n"
+                "extern int isspace(int);\n"
+                "extern int isupper(int);\n"
+                "extern int isxdigit(int);\n"
+                "extern int tolower(int);\n"
+                "extern int toupper(int);\n"
             );
         }
     } else if (strcmp(hdr, "time.h") == 0) {
@@ -272,7 +345,9 @@ static void expand_to_buf(const char *p, const char *end, int exp_depth,
             if (midx >= 0) {
                 const MacroDef *m = &s_macros[midx];
                 if (m->num_params < 0) {
-                    expand_to_buf(m->body, m->body + strlen(m->body), exp_depth + 1, out, out_len, out_cap);
+                    expand_to_buf(s_macro_pool + m->body_off,
+                                  s_macro_pool + m->body_off + m->body_len,
+                                  exp_depth + 1, out, out_len, out_cap);
                     continue;
                 }
                 /* Function-like macro: must be followed by '(' */
@@ -330,20 +405,24 @@ static void expand_to_buf(const char *p, const char *end, int exp_depth,
                     }
                     p = q;
                     /* Substitute parameters into temporary buffer (supporting # and ##) */
-                    char sub[2048];
+                    char sub[4096];
                     size_t slen = 0;
-                    const char *b = m->body;
-                    while (*b) {
+                    const char *b = s_macro_pool + m->body_off;
+                    const char *b_end = b + m->body_len;
+                    while (b < b_end) {
                         if (*b == '"' || *b == '\'') {
                             char qc = *b;
-                            if (slen + 1 < sizeof(sub)) sub[slen++] = *b;
+                            if (slen + 1 >= sizeof(sub)) cf_die(0, "macro expansion too long");
+                    sub[slen++] = *b;
                             b++;
                             while (*b && *b != qc) {
                                 if (*b == '\\' && b[1]) {
-                                    if (slen + 1 < sizeof(sub)) sub[slen++] = *b;
+                                    if (slen + 1 >= sizeof(sub)) cf_die(0, "macro expansion too long");
+                    sub[slen++] = *b;
                                     b++;
                                 }
-                                if (slen + 1 < sizeof(sub)) sub[slen++] = *b;
+                                if (slen + 1 >= sizeof(sub)) cf_die(0, "macro expansion too long");
+                    sub[slen++] = *b;
                                 b++;
                             }
                             if (*b) { if (slen + 1 < sizeof(sub)) sub[slen++] = *b; b++; }
@@ -393,7 +472,8 @@ static void expand_to_buf(const char *p, const char *end, int exp_depth,
                             }
                             continue;
                         }
-                        if (slen + 1 < sizeof(sub)) sub[slen++] = *b;
+                        if (slen + 1 >= sizeof(sub)) cf_die(0, "macro expansion too long");
+                    sub[slen++] = *b;
                         b++;
                     }
                     sub[slen] = '\0';
@@ -636,8 +716,18 @@ static void preprocess_text(const char *src, int depth) {
         /* Collect one logical line, stripping comments & preserving newlines */
         char line_buf[4096];
         size_t llen = 0;
+        int paren_depth = 0;   /* a macro call may continue onto the next line */
 
-        while (*p && *p != '\n') {
+        while (*p && (*p != '\n' || paren_depth > 0)) {
+            if (*p == '\n' && paren_depth > 0) {
+                /* keep collecting: the invocation is not closed yet.  Emit a
+                 * space so tokens on either side stay separated. */
+                p++;
+                line++;
+                if (llen + 1 < sizeof(line_buf)) line_buf[llen++] = ' ';
+                if (paren_depth > 64) break;   /* runaway guard */
+                continue;
+            }
             if (in_block_comment) {
                 if (p[0] == '*' && p[1] == '/') {
                     in_block_comment = false;
@@ -682,6 +772,8 @@ static void preprocess_text(const char *src, int depth) {
                 if (llen + 1 < sizeof(line_buf)) line_buf[llen++] = ' ';
                 continue;
             }
+            if (*p == '(') paren_depth++;
+            else if (*p == ')' && paren_depth > 0) paren_depth--;
             if (llen + 1 < sizeof(line_buf)) line_buf[llen++] = *p;
             p++;
         }
@@ -771,10 +863,15 @@ static void preprocess_text(const char *src, int depth) {
                     if (*q == ')') q++;
                 }
                 while (*q == ' ' || *q == '\t') q++;
-                char mbody[512];
+                char mbody[4096];
                 size_t bl = strlen(q);
                 while (bl > 0 && (q[bl - 1] == ' ' || q[bl - 1] == '\t' || q[bl - 1] == '\r')) bl--;
-                if (bl >= sizeof(mbody)) bl = sizeof(mbody) - 1;
+                if (bl >= sizeof(mbody)) {
+                    /* Silent truncation here corrupts the macro body (a cut
+                     * string literal becomes an unterminated one). */
+                    cf_die(line, "#define body too long (%u bytes, max %u)",
+                           (unsigned)bl, (unsigned)sizeof(mbody) - 1);
+                }
                 memcpy(mbody, q, bl);
                 mbody[bl] = '\0';
                 define_macro_fn(mname, mbody, params, nparams);
@@ -887,6 +984,7 @@ static uint16_t lookup_keyword(const char *s, size_t len) {
         if (memcmp(s, "unsigned", 8) == 0) return TOK_KW_UNSIGNED;
         if (memcmp(s, "continue", 8) == 0) return TOK_KW_CONTINUE;
         if (memcmp(s, "restrict", 8) == 0) return TOK_KW_RESTRICT;
+        if (memcmp(s, "register", 8) == 0) return TOK_KW_REGISTER;
         if (memcmp(s, "volatile", 8) == 0) return TOK_KW_VOLATILE;
         break;
     }
@@ -935,6 +1033,7 @@ static int parse_escape(const char **pp, uint32_t line) {
 
 void cf_lex_and_preprocess(const char *src) {
     s_macro_count = 0;
+    s_macro_pool_used = 0;
     s_pp_out_pos  = 0;
     memset(s_vhdr_seen, 0, sizeof(s_vhdr_seen));
     g_cf.tok_count = 0;
@@ -959,6 +1058,11 @@ void cf_lex_and_preprocess(const char *src) {
     g_cf.pp_buf[s_pp_out_pos] = '\0';
     g_cf.pp_len = s_pp_out_pos;
 
+    if (getenv("CF_DUMP_PP")) {   /* debugging aid: text exactly as tokenized */
+        FILE *df = fopen("/tmp/pp.txt", "w");
+        if (df) { fputs(g_cf.pp_buf, df); fclose(df); }
+    }
+
     /* Tokenize g_cf.pp_buf */
     const char *base = g_cf.pp_buf;
     const char *p    = base;
@@ -980,6 +1084,20 @@ void cf_lex_and_preprocess(const char *src) {
             const char *st = p;
             while (is_ident_char(*p)) p++;
             size_t len = (size_t)(p - st);
+            /* C99 predefined identifiers.  __FILE__ is only ever used in
+             * diagnostics here, so a single '?' keeps it usable without
+             * threading a file name through the preprocessor. */
+            if (len == 8 && memcmp(st, "__FILE__", 8) == 0) {
+                uint32_t off = g_cf.str_used;
+                g_cf.str_pool[g_cf.str_used++] = '?';
+                g_cf.str_pool[g_cf.str_used++] = '\0';
+                emit_tok(TOK_STR, 1, line, (int64_t)off);
+                continue;
+            }
+            if (len == 8 && memcmp(st, "__LINE__", 8) == 0) {
+                emit_tok(TOK_INT, 0, line, (int64_t)line);
+                continue;
+            }
             uint16_t kw = lookup_keyword(st, len);
             emit_tok(kw, (uint16_t)len, line, (int64_t)(st - base));
             continue;
@@ -1067,6 +1185,9 @@ void cf_lex_and_preprocess(const char *src) {
                 while (*p && *p != '"') {
                     int ch;
                     if (*p == '\\') {
+                        /* A backslash-newline inside a literal is line splicing
+                         * (C99 5.1.1.2): it contributes no character. */
+                        if (p[1] == '\n') { p += 2; line++; continue; }
                         p++;
                         ch = parse_escape(&p, line);
                     } else {

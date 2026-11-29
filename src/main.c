@@ -147,6 +147,7 @@ static void print_usage(void) {
         "  --netlist              Print synthesized FPGA circuit netlist\n"
         "  --disasm               Dump emitted machine-code hex bitstream\n"
         "  --stats                Print compile/run telemetry\n"
+        "  --emit-only            Compile and emit, then stop before running (native)\n"
         "  --parallel[=N]         Split eligible loops across N threads (default: all CPUs)\n"
         "  --par-unroll[=N]       Force spatial unroll (N lanes, no threads; testing)\n"
         "  --verilog              Emit Verilator-clean Verilog-2001 RTL\n"
@@ -178,6 +179,7 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--netlist") == 0)    { g_cf.cli_flags |= CLI_DUMP_NETLIST; continue; }
         if (strcmp(a, "--disasm") == 0)     { g_cf.cli_flags |= CLI_DUMP_DISASM;  continue; }
         if (strcmp(a, "--stats") == 0)      { g_cf.cli_flags |= CLI_DUMP_STATS;   continue; }
+        if (strcmp(a, "--emit-only") == 0)  { g_cf.cli_flags |= CLI_EMIT_ONLY;    continue; }
         if (strcmp(a, "--verilog") == 0)    { g_cf.cli_flags |= CLI_VERILOG;      continue; }
         if (strcmp(a, "--bare-metal") == 0) { g_cf.cli_flags |= CLI_BARE_METAL;   continue; }
         if (strcmp(a, "--arch=arm64") == 0 || strcmp(a, "--arch=aarch64") == 0) {
@@ -363,6 +365,19 @@ int main(int argc, char **argv) {
                     arch_label(g_cf.target_arch),
                     (double)g_cf.compile_ns / 1000.0, g_cf.jit_len,
                     g_cf.stat_nodes_live, g_cf.stat_mux_gates, g_cf.stat_dsp_fusions);
+        }
+        return 0;
+    }
+
+    if (g_cf.cli_flags & CLI_EMIT_ONLY) {
+        /* Native emission succeeded (every extern resolved); stop before the
+         * entry point so tools can check "does this compile?" without running. */
+        if (g_cf.cli_flags & CLI_DUMP_STATS) {
+            fprintf(stderr,
+                    "[CFabric %s] compile=%.1f us | code=%u B | nodes=%u live=%u\n",
+                    arch_label(g_cf.target_arch),
+                    (double)g_cf.compile_ns / 1000.0, g_cf.jit_len,
+                    g_cf.node_count, g_cf.stat_nodes_live);
         }
         return 0;
     }

@@ -114,6 +114,13 @@ fuzz: all x64
 bench: all
 	python3 bench/benchmark_vs_clang.py
 
+# How much of a real legacy codebase the frontend accepts.  Needs a Doom
+# checkout; see docs/doom.md.  Not part of `make test` (external dependency).
+#   make doom-progress DOOM_SRC=/path/to/doomgeneric
+doom-progress: all
+	@test -n "$(DOOM_SRC)" || { echo "set DOOM_SRC=/path/to/doomgeneric"; exit 1; }
+	python3 tools/doom_triage.py --doom "$(DOOM_SRC)"
+
 # CFabric --parallel vs gcc -fopenmp on the shared benchmark kernels.
 #   make bench-par            # 5 reps, all CPUs
 #   make bench-par REPS=10
