@@ -121,7 +121,7 @@ Compatibility envelope, measured rather than assumed:
 | ROM-only (32 KB) | works (Libbet) |
 | MBC1 with banking + cart RAM | works (blargg's 64 KB suites) |
 | MBC5 (9-bit banks, 32 KB cart RAM) | works — pinned by a synthetic 128 KB conformance ROM with a ROM-only negative control |
-| MBC3 / RTC | **not emulated** |
+| MBC3 + RTC | works — 7-bit banking, 32 KB cart RAM, latched seconds/minutes/hours/days, halt and day carry; pinned by a synthetic conformance ROM with a ROM-only negative control |
 | CGB-only titles | won't run (DMG mode only; CGB-enhanced-but-DMG-compatible titles boot in DMG mode) |
 | Audio (APU) | four channels + sweep/wave/noise, 44.1 kHz stereo, AudioQueue host output |
 | Audio accuracy | 6/12 blargg dmg_sound tests pass; deviations listed below |
@@ -160,6 +160,9 @@ its custom lcc/Java toolchain to build, and would first require MBC5.
   edge cases.
 - The APU mixes signed channel levels (`+vol`/`-vol`) rather than modelling the
   DAC's DC offset and the amplifier's high-pass response.
+- The MBC3 RTC counts *emulated* time (4.19 MHz), not wall time, and is not
+  battery-persisted; this keeps runs deterministic and the core free of file
+  I/O. Halt, latching and the 9-bit day counter behave like hardware.
 
 ## Provenance (blargg suites)
 
@@ -181,5 +184,5 @@ clang -O2 -I. gb_cli.c -o gbcli && ./gbcli --rom /path/to/rom.gb
 - **Phase 3 (done)**: DMG APU (pulse+sweep, wave, noise, frame sequencer,
   stereo mix), 44.1 kHz AudioQueue output, WAV/audio-hash tooling, blargg
   dmg_sound regression set.
-- **Next**: MBC3/RTC, per-T-cycle memory/APU interleaving (unlocks mem_timing
-  and the wave-RAM conflict tests), CGB mode.
+- **Next**: per-T-cycle memory/APU interleaving (unlocks mem_timing and the
+  wave-RAM conflict tests), CGB mode.

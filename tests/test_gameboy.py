@@ -297,6 +297,31 @@ def main():
                   f"sizes={len(got)}/{len(got_cf)}/{len(ref)}")
             fails += 1
 
+        # MBC3+RTC conformance: synthetic 128 KB cart (tests/gen_mbc3_rom.py).
+        # Banks 1..7, bank-0 folding, RAM banks 0/1, and the latched/halted RTC
+        # (emulated 4.19 MHz clock). The ROM-only negative control must fail.
+        gen3 = os.path.join(ROOT, "tests", "gen_mbc3_rom.py")
+        mbc3 = os.path.join(td, "mbc3.gb")
+        subprocess.run([sys.executable, gen3, mbc3], check=True, capture_output=True)
+        neg3 = os.path.join(td, "mbc3_romonly.gb")
+        blob = bytearray(open(mbc3, "rb").read())
+        blob[0x147] = 0x00
+        with open(neg3, "wb") as f:
+            f.write(blob)
+        hc = run([cc_bin, "--rom", mbc3, "--cycles", "40000000"])
+        cf = run([cf_bin, "-I", GB, os.path.join(GB, "gb_cli.c"),
+                  "--rom", mbc3, "--cycles", "40000000"])
+        neg_r = run([cc_bin, "--rom", neg3, "--cycles", "5000000", "--quiet"])
+        ok = (hc.returncode == cf.returncode == 0 and hc.stdout == cf.stdout
+              and neg_r.returncode == 1)
+        tag = "PASS" if ok else "FAIL"
+        print(f"  [{tag}] MBC3+RTC conformance ROM: rc={hc.returncode}/{cf.returncode} "
+              f"(ROM-only control rc={neg_r.returncode}, want 1)")
+        if not ok:
+            print("         clang:", hc.stdout.strip()[:160])
+            print("         cfabric:", cf.stdout.strip()[:160])
+            fails += 1
+
         # determinism: the timing suite hashes identically twice, JIT-to-JIT
         once = run([cf_bin, "-I", GB, os.path.join(GB, "gb_cli.c"),
                     "--rom", os.path.join(GB, "roms", "instr_timing.gb"),

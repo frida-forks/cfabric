@@ -53,7 +53,15 @@ static uint8_t *gb_rom;                      /* cart bytes, borrowed */
 static uint32_t gb_rom_size;
 static uint8_t  cartType;                    /* 0 ROM-only, 1 MBC1, 5 MBC5 */
 static uint16_t romBank;                     /* bank mapped at 0x4000 (9-bit on MBC5) */
-static uint8_t  eramBank;                    /* cart RAM bank (MBC5, 4 banks = 32 KB) */
+static uint8_t  eramBank;                    /* cart RAM bank (4 banks = 32 KB) */
+/* MBC3 real-time clock. Time is emulated (4194304 T-cycles per second) so the
+ * core stays deterministic and has no file/battery dependency. Registers are
+ * latched: reads return the last latched copy, writes hit the live counters. */
+static uint8_t  mbc3_rtc_sel;                /* 0-3 RAM bank, 8-12 RTC register */
+static uint8_t  rtc_s, rtc_m, rtc_h, rtc_dl, rtc_dh;
+static uint8_t  rtc_ls, rtc_lm, rtc_lh, rtc_ldl, rtc_ldh;
+static uint32_t rtc_frac;                    /* T-cycles into the current second */
+static uint8_t  rtc_latch_prev;
 static uint8_t  vram[8192];
 static uint8_t  wram[8192];
 static uint8_t  oam[160];
@@ -670,6 +678,59 @@ static int gb_audio_render(int16_t *out, int frames) {
 
 
 /* window internal line resets when LY wraps */
+/* ---- MBC3 RTC (emulated time) ---- */
+static void rtc_latch(uint8_t v) {
+    if (!rtc_latch_prev && (v & 1u)) {           /* 0 -> 1 transition */
+        rtc_ls = rtc_s; rtc_lm = rtc_m; rtc_lh = rtc_h;
+        rtc_ldl = rtc_dl; rtc_ldh = (uint8_t)(rtc_dh & 0xC1u);
+    }
+    rtc_latch_prev = (uint8_t)(v & 1u);
+}
+
+static uint8_t rtc_read_reg(uint8_t r) {
+    if (r == 8u)  return rtc_ls;
+    if (r == 9u)  return rtc_lm;
+    if (r == 10u) return rtc_lh;
+    if (r == 11u) return rtc_ldl;
+    if (r == 12u) return (uint8_t)(rtc_ldh & 0xC1u);
+    return 0xFFu;
+}
+
+static void rtc_write_reg(uint8_t r, uint8_t v) {
+    if (r == 8u)       rtc_s = v;
+    else if (r == 9u)  rtc_m = v;
+    else if (r == 10u) rtc_h = v;
+    else if (r == 11u) { rtc_dl = v; rtc_dh = (uint8_t)(rtc_dh & 0x7Eu); }
+    else if (r == 12u) {
+        /* bit 0 = day bit 8, bit 6 = halt; carry (bit 7) is read-only and
+         * is cleared when the day counter is written. */
+        rtc_dh = (uint8_t)(v & 0x41u);
+    }
+}
+
+static void rtc_tick(uint32_t cycles) {
+    if (rtc_dh & 0x40u) return;                  /* halted */
+    rtc_frac += cycles;
+    while (rtc_frac >= 4194304u) {
+        rtc_frac -= 4194304u;
+        if (++rtc_s >= 60u) {
+            rtc_s = 0;
+            if (++rtc_m >= 60u) {
+                rtc_m = 0;
+                if (++rtc_h >= 24u) {
+                    uint16_t d;
+                    rtc_h = 0;
+                    d = (uint16_t)((rtc_dl | ((rtc_dh & 1u) << 8)) + 1u);
+                    d &= 0x1FFu;
+                    rtc_dl = (uint8_t)(d & 0xFFu);
+                    rtc_dh = (uint8_t)((rtc_dh & 0x7Eu) | ((d >> 8) & 1u));
+                    if (d == 0) rtc_dh |= 0x80u;      /* day counter carry */
+                }
+            }
+        }
+    }
+}
+
 /* ---- timer ---- */
 static uint16_t divCnt;                      /* ticks every T-cycle; DIV = high byte */
 static uint8_t  tima, tma;
@@ -1100,7 +1161,10 @@ static uint8_t gb_read8(uint16_t a) {
     if (a < 0x8000u) return rom_bank_base(romBank)[a - 0x4000u];
     if (a < 0xA000u) return vram[a - 0x8000u];
     if (a < 0xC000u) {
-        if (ramEnabled) return eram[(uint32_t)eramBank * 8192u + (a - 0xA000u)];
+        if (ramEnabled) {
+            if (cartType == 3 && mbc3_rtc_sel >= 8u) return rtc_read_reg(mbc3_rtc_sel);
+            return eram[(uint32_t)eramBank * 8192u + (a - 0xA000u)];
+        }
         return 0xFFu;
     }
     if (a < 0xFE00u) return wram[a - 0xC000u];      /* 0xC000-0xFDFF + echo region */
@@ -1140,12 +1204,26 @@ static void gb_write8(uint16_t a, uint8_t v) {
                 uint8_t b = (uint8_t)(v & 0x1Fu);
                 romBank = b ? b : 1;
             }
+        } else if (cartType == 3) {                 /* MBC3 */
+            if (a < 0x2000u) ramEnabled = (uint8_t)((v & 0x0Fu) == 0x0Au);
+            else if (a < 0x4000u) {
+                uint8_t b = (uint8_t)(v & 0x7Fu);
+                romBank = b ? b : 1;
+            } else if (a < 0x6000u) {
+                mbc3_rtc_sel = v;
+                if (v <= 3u) eramBank = v;
+            } else {
+                rtc_latch(v);                       /* 0x6000-0x7FFF */
+            }
         }
         return;
     }
     if (a < 0xA000u) { vram[a - 0x8000u] = v; return; }
     if (a < 0xC000u) {
-        if (ramEnabled) eram[(uint32_t)eramBank * 8192u + (a - 0xA000u)] = v;
+        if (ramEnabled) {
+            if (cartType == 3 && mbc3_rtc_sel >= 8u) { rtc_write_reg(mbc3_rtc_sel, v); return; }
+            eram[(uint32_t)eramBank * 8192u + (a - 0xA000u)] = v;
+        }
         return;
     }
     if (a < 0xFE00u) { wram[a - 0xC000u] = v; return; }
@@ -1185,6 +1263,7 @@ static void gb_write8(uint16_t a, uint8_t v) {
 static void gb_tick(uint32_t cycles) {
     uint32_t period, left = cycles;
     divCnt = (uint16_t)(divCnt + cycles);
+    if (cartType == 3) rtc_tick(cycles);
     apu_advance(cycles);
     while (left--) gb_ppu_cycle();
     if (serialTimer) {
@@ -1297,6 +1376,7 @@ static void gb_attach_rom(uint8_t *bytes, uint32_t size) {
     if (size > 0x0148u) {
         t = bytes[0x0147];
         if (t >= 0x01 && t <= 0x03) cartType = 1;            /* MBC1 */
+        else if (t >= 0x0F && t <= 0x13) cartType = 3;       /* MBC3+RTC */
         else if (t >= 0x19 && t <= 0x1E) cartType = 5;       /* MBC5 */
         /* MBC2 (0x05/0x06) and MBC3 (0x0F-0x13) are not emulated: the ROM
          * still boots with no banking (banks fold to the first 32 KB). */
@@ -1313,6 +1393,10 @@ static void gb_reset(void) {
     rSP = 0xFFFE; rPC = 0x0100;
     rIME = 0; rHalted = 0; imePend = 0;
     ramEnabled = 0;
+    mbc3_rtc_sel = 0; eramBank = 0;
+    rtc_s = rtc_m = rtc_h = rtc_dl = rtc_dh = 0;
+    rtc_ls = rtc_lm = rtc_lh = rtc_ldl = rtc_ldh = 0;
+    rtc_frac = 0; rtc_latch_prev = 0;
     divCnt = 0xAB00; tima = 0; tma = 0; tacAcc = 0; timaReload = 0;
     for (i = 0; i < 8192; i++) { vram[i] = 0; wram[i] = 0; }
     for (i = 0; i < 160; i++) oam[i] = 0;
