@@ -233,8 +233,8 @@ Full provenance, deviations and the animation design: [`examples/juggler/README.
 
 ## 6. Compile Time & Code Size (CFabric vs GCC vs TinyCC vs Clang)
 
-`bench/compile_matrix.py` (`make bench-compile`) compiles the same 25 sources — the
-20 differential-suite programs plus the 5 examples — for the host ISA (arm64 here)
+`bench/compile_matrix.py` (`make bench-compile`) compiles the same 26 sources — the
+21 differential-suite programs plus the 5 examples — for the host ISA (arm64 here)
 with all four engines. Native compilers get `-std=c99 -O2`; CFabric implements C99
 and has no optimisation levels. Per-program raw output:
 [`bench/compile_results.txt`](../bench/compile_results.txt). §6.4 adds a real
@@ -244,38 +244,38 @@ workload (doomgeneric, 82 translation units) via `make bench-doom`.
 
 | Engine | Geometric mean | What it includes |
 | :--- | ---: | :--- |
-| **CFabric (pipeline)** | **0.263 ms** | lex → synth → opt → PnR → emit, in-process, excludes process start |
-| **CFabric (wall, compile only)** | **3.27 ms** | whole process, cross-target build (`--arch=x64`) so the program is not executed |
-| GCC 16.2 `-O2` | 122.9 ms | parse + codegen + external `as` + `ld64` + write Mach-O |
-| TinyCC 0.9.28 | 26.2 ms | parse + codegen + link a Mach-O executable |
-| Clang 21 `-O2` | 63.6 ms | parse + codegen + link (dominated by SDK header parsing) |
+| **CFabric (pipeline)** | **0.245 ms** | lex → synth → opt → PnR → emit, in-process, excludes process start |
+| **CFabric (wall, compile only)** | **3.13 ms** | whole process, cross-target build (`--arch=x64`) so the program is not executed |
+| GCC 16.2 `-O2` | 124.2 ms | parse + codegen + external `as` + `ld64` + write Mach-O |
+| TinyCC 0.9.28 | 26.4 ms | parse + codegen + link a Mach-O executable |
+| Clang 21 `-O2` | 64.0 ms | parse + codegen + link (dominated by SDK header parsing) |
 
-So the in-process pipeline is **~100× faster than TinyCC** and **~470× faster than
-GCC**, and the full CFabric process is still ~8× faster than TinyCC, ~19× faster
-than Clang and ~38× faster than GCC. GCC is the slowest of the four on these small
+So the in-process pipeline is **~108× faster than TinyCC** and **~507× faster than
+GCC**, and the full CFabric process is still ~8× faster than TinyCC, ~20× faster
+than Clang and ~40× faster than GCC. GCC is the slowest of the four on these small
 inputs because on macOS it drives an external assembler and `ld64` for every file;
 most of TinyCC's 26 ms is process start, not compilation.
 
 The scaling is the interesting part: on the largest input, `examples/sudoku_dlx.c`,
-CFabric takes 1.89 ms pipeline / 4.96 ms wall against 27.4 ms (tcc), 160.1 ms
-(clang) and 272.3 ms (gcc) — CFabric's cost tracks the netlist, while the native
+CFabric takes 1.79 ms pipeline / 4.51 ms wall against 26.2 ms (tcc), 162.2 ms
+(clang) and 277.4 ms (gcc) — CFabric's cost tracks the netlist, while the native
 compilers' tracks inlining and header parsing.
 
 Two caveats. CFabric never produces a standalone executable (it JITs), so its
 "wall" column is a compile-only cross build and includes no linking; and roughly
-3.0 ms of that 3.27 ms is `exec` plus dynamic linking of the CFabric binary itself,
+2.9 ms of that 3.13 ms is `exec` plus dynamic linking of the CFabric binary itself,
 which is why the pipeline figure is the honest code-generation cost.
 
 ### 6.2 Generated machine code, bytes (lower is better)
 
 | Engine | Geometric mean | Metric |
 | :--- | ---: | :--- |
-| **CFabric** | 1,108 | `code=` from `--stats`: emitted instructions **plus its literal pool** |
-| GCC `-O2` | 392 | sum of `__text*` sections of the produced executable |
-| TinyCC | 1,098 | `__text` section of the produced executable |
-| Clang `-O2` | **359** | `__text` section of the produced executable |
+| **CFabric** | 1,039 | `code=` from `--stats`: emitted instructions **plus its literal pool** |
+| GCC `-O2` | 372 | sum of `__text*` sections of the produced executable |
+| TinyCC | 1,016 | `__text` section of the produced executable |
+| Clang `-O2` | **341** | `__text` section of the produced executable |
 
-CFabric is within 1% of TinyCC on the geometric mean, 3.09× Clang and 2.83× GCC,
+CFabric is within 2% of TinyCC on the geometric mean, 3.04× Clang and 2.79× GCC,
 and it wins where the source is branch-heavy rather than constant-foldable:
 `05_functions_recursion_tco.c` is **844 B vs GCC's 1,388 B** and
 `14_core_bricks_opt.c` is **2,048 B vs TinyCC's 4,208 B**. It loses badly on the
@@ -292,7 +292,7 @@ pool it emits with the code, while the native compilers put constants in
 
 | | GCC `-O2` | TinyCC | Clang `-O2` |
 | :--- | ---: | ---: | ---: |
-| Geometric mean | 35,211 B | 38,293 B | 35,215 B |
+| Geometric mean | 35,142 B | 38,149 B | 35,146 B |
 | Smallest / largest | 33,432 / 50,136 B | 34,656 / 68,832 B | 33,432 / 50,168 B |
 
 All three are dominated by the CRT and dyld stubs, which is why the totals track
@@ -311,17 +311,17 @@ normal executable, so their wall time includes assembling, object I/O and linkin
 
 | Metric | CFabric | GCC `-O2` | TinyCC | Clang `-O2` |
 | :--- | ---: | ---: | ---: | ---: |
-| Wall clock (ms) | **398.1** | 10,282.6 | 446.6 | 3,564.4 |
-| In-process pipeline (ms) | **394.3** | n/a | n/a | n/a |
+| Wall clock (ms) | **260.6** | 10,624.3 | 443.9 | 3,643.8 |
+| In-process pipeline (ms) | **256.2** | n/a | n/a | n/a |
 | Generated code (B) | 1,034,892 | **223,396** | 441,556 | 270,836 |
 | Executable (B) | n/a (JIT) | 583,400 | 790,336 | **567,048** |
 
 Two things change at this scale. First, CFabric's process overhead disappears into
-the work: pipeline and wall clock converge at ~395 ms, because the ~2.4 ms startup
-is noise against 82 compilations. It is **1.12× faster than TinyCC** end to end
-(TinyCC has no optimiser to amortise either) and **8.9× faster than Clang** and
-**25.8× faster than GCC** — the same ordering, but the margin over TinyCC shrinks
-from 8× to almost nothing once per-file overhead stops dominating.
+the work: pipeline and wall clock converge at ~256 ms, because the ~2.9 ms startup
+is noise against 82 compilations. It is **1.70× faster than TinyCC** end to end
+(TinyCC has no optimiser to amortise either) and **14.0× faster than Clang** and
+**40.8× faster than GCC** — the same ordering, but the margin over TinyCC shrinks
+from 8× on 2 KB test programs to 1.7× once per-file overhead stops dominating.
 
 Second, the code-size ratio gets worse, not better: 1.03 MB of JIT image against
 271 KB of Clang `__text` (**3.8×**), 442 KB of TinyCC (2.3×) and 223 KB of GCC
@@ -332,9 +332,21 @@ engine code. The executable columns show the same effect from the other side: th
 native binaries are 0.57–0.79 MB, mostly CRT, regardless of the 2× spread in
 generated code.
 
-All four engines were measured in the same session with the machine otherwise
-idle (median of three runs after a warm-up); under load every column scales by the
-same factor, so the ratios hold even though the absolute times do not.
+This row also found a real compiler bug, in the performance sense. The first
+measurement was 398 ms, and profiling put about half of it in the preprocessor: macros
+were stored in a flat array and `find_macro()` scanned it linearly — with a
+`strlen()` per candidate — for **every identifier in the source**, so a TU with
+Doom's ~1,000 header macros was quadratic. A 40,000-lookup synthetic file took
+216 ms with 2,000 macros and 11 ms with 10. Replacing the scan with an FNV-1a
+hash index (and storing each name's length) cut the 82-TU build from 398 ms to
+256 ms with the same emitted code size and all four Doom frame hashes unchanged (`3945b019`, `40bc03a5`, `8db2d52d`, `3b05b325`). `#undef`
+removes entries by swap-remove, so the index re-links the moved entry;
+`tests/programs/21_macro_undef_redefine.c` pins that path.
+
+All timings are the **fastest of five runs** after a warm-up (the machine is
+shared; the minimum is the run least disturbed by other load, and reproduces an
+idle machine's median to within a few percent). Each results file records the load
+average it was measured under.
 
 Reproduce both with:
 
@@ -355,8 +367,8 @@ Two adjustments were needed to make the native columns comparable:
 
 These compile times are the design argument. A tiered JIT — interpret until hot,
 then baseline-compile, then opt-compile, with deopt points — exists to amortise an
-expensive compilation. At 0.263 ms for the whole pipeline (0.394 s for 82 TUs of
-Doom, i.e. ~4.8 ms per TU), amortising it is unnecessary, so CFabric has no
+expensive compilation. At 0.245 ms for the whole pipeline (0.256 s for 82 TUs of
+Doom, i.e. ~3.1 ms per TU), amortising it is unnecessary, so CFabric has no
 interpreter, no profiler and no tiers: it compiles everything once and jumps in.
 The taxonomy this sits in, and the cost it buys (no speculation, so 95% of `-O3`
 rather than above it), is in

@@ -92,10 +92,10 @@ def run(cmd, timeout=900):
     return (time.perf_counter() - t0) * 1000.0, r
 
 
-def timed(cmd, runs=3):
+def timed(cmd, runs=5):
+    """Fastest run; see bench/compile_matrix.py best_clock()."""
     run(cmd)                     # warm-up
-    ts = [run(cmd)[0] for _ in range(runs)]
-    return statistics.median(ts)
+    return min(run(cmd)[0] for _ in range(runs))
 
 
 def text_bytes(path):
@@ -123,6 +123,7 @@ def main():
 
     files = units(args.doom)
     print("Doom matrix: %d translation units, %s" % (len(files), args.doom))
+    print("  timings: fastest of 5 runs; host load %.2f %.2f %.2f" % os.getloadavg())
     print("  engines: CFabric, %s, %s, %s\n" % (
         ("GCC " + GCC) if GCC else "GCC MISSING",
         ("TinyCC " + TCC) if TCC else "TinyCC MISSING", CLANG))
@@ -132,7 +133,7 @@ def main():
     # CFabric: compile+link only, never runs the program.
     cf_cmd = [CF, "--link", "--stats", "-I", args.doom] + DEFINES + files + ["--emit-only"]
     walls, pipes, cf_code = [], [], None
-    for i in range(4):                      # first run warms the page cache
+    for i in range(6):                      # first run warms the page cache
         t0 = time.perf_counter()
         r = subprocess.run(cf_cmd, capture_output=True, text=True, timeout=900)
         wall = (time.perf_counter() - t0) * 1000.0
@@ -144,8 +145,8 @@ def main():
         if i:
             walls.append(wall)
             pipes.append(float(t.group(1)) / 1000.0)
-    cf_wall = statistics.median(walls)
-    cf_pipeline = statistics.median(pipes)
+    cf_wall = min(walls)
+    cf_pipeline = min(pipes)
     rows["cfabric"] = dict(ms=cf_wall, pipe=cf_pipeline, code=cf_code,
                            exe=float("nan"), text=cf_code)
 

@@ -1,62 +1,65 @@
-Compile-time / code-size matrix (25 programs)
+Compile-time / code-size matrix (26 programs)
+  timings: fastest of 5 runs; host load 5.11 4.26 3.94
   engines: CFabric, GCC /opt/homebrew/bin/gcc-16, TinyCC /tmp/tinycc/tcc, /usr/bin/clang
 
-  tests/programs/01_arith_and_unsigned.c     cf  3.145 ms | gcc  104.8 ms | tcc   25.3 ms | clang   53.2 ms
-  tests/programs/02_mux_and_ternary.c        cf  3.036 ms | gcc  109.2 ms | tcc   25.4 ms | clang   55.2 ms
-  tests/programs/03_dsp_fusion.c             cf  3.181 ms | gcc  109.4 ms | tcc   25.2 ms | clang   55.2 ms
-  tests/programs/04_loops_and_flops.c        cf  2.868 ms | gcc  104.8 ms | tcc   25.2 ms | clang   54.0 ms
-  tests/programs/05_functions_recursion_tco.c cf  3.198 ms | gcc  142.8 ms | tcc   25.2 ms | clang   59.8 ms
-  tests/programs/06_pointers_and_addr_taken.c cf  2.997 ms | gcc  104.9 ms | tcc   25.5 ms | clang   54.7 ms
-  tests/programs/07_structs_enums_typedef.c  cf  3.074 ms | gcc  107.3 ms | tcc   26.2 ms | clang   53.3 ms
-  tests/programs/08_floats_f32_f64_fma.c     cf  2.974 ms | gcc  111.8 ms | tcc   25.8 ms | clang   55.2 ms
-  tests/programs/09_globals_and_preprocessor.c cf  2.965 ms | gcc  104.3 ms | tcc   25.5 ms | clang   53.6 ms
-  tests/programs/10_libc_ffi_printf_malloc.c cf  3.017 ms | gcc  115.0 ms | tcc   27.8 ms | clang   62.6 ms
-  tests/programs/11_mandelbrot_int.c         cf  2.946 ms | gcc  109.1 ms | tcc   25.4 ms | clang   56.6 ms
-  tests/programs/12_prime_sieve.c            cf  3.048 ms | gcc  115.8 ms | tcc   27.1 ms | clang   64.1 ms
-  tests/programs/13_c99_unions_goto_fnptr_macros.c cf  3.167 ms | gcc  120.3 ms | tcc   28.0 ms | clang   60.9 ms
-  tests/programs/14_core_bricks_opt.c        cf  3.796 ms | gcc  143.3 ms | tcc   25.9 ms | clang   68.4 ms
-  tests/programs/15_simd_autovec.c           cf  3.521 ms | gcc  138.9 ms | tcc   27.4 ms | clang   81.8 ms
-  tests/programs/16_stdlib_getenv_atoi.c     cf  2.980 ms | gcc  110.7 ms | tcc   27.2 ms | clang   56.5 ms
-  tests/programs/17_cast_addr_of.c           cf  3.152 ms | gcc  107.0 ms | tcc   25.6 ms | clang   55.2 ms
-  tests/programs/18_unsigned_branch_immediates.c cf  3.178 ms | gcc  109.8 ms | tcc   25.2 ms | clang   55.9 ms
-  tests/programs/19_legacy_c_patterns.c      cf  3.271 ms | gcc  110.8 ms | tcc   26.4 ms | clang   54.6 ms
-  tests/programs/20_unsized_local_arrays.c   cf  3.301 ms | gcc  109.9 ms | tcc   25.3 ms | clang   55.7 ms
-  examples/raytracer.c                       cf  3.745 ms | gcc  149.6 ms | tcc   27.6 ms | clang   69.4 ms
-  examples/sort_merge.c                      cf  3.458 ms | gcc  153.8 ms | tcc   27.2 ms | clang   85.4 ms
-  examples/sort_quick.c                      cf  3.277 ms | gcc  137.2 ms | tcc   27.4 ms | clang   71.4 ms
-  examples/sudoku.c                          cf  4.157 ms | gcc  147.2 ms | tcc   26.2 ms | clang   97.1 ms
-  examples/sudoku_dlx.c                      cf  4.963 ms | gcc  272.3 ms | tcc   27.4 ms | clang  160.1 ms
+  tests/programs/01_arith_and_unsigned.c     cf  2.777 ms | gcc  107.4 ms | tcc   27.2 ms | clang   58.5 ms
+  tests/programs/02_mux_and_ternary.c        cf  4.149 ms | gcc  111.2 ms | tcc   25.4 ms | clang   55.7 ms
+  tests/programs/03_dsp_fusion.c             cf  2.783 ms | gcc  109.5 ms | tcc   27.4 ms | clang   57.2 ms
+  tests/programs/04_loops_and_flops.c        cf  2.898 ms | gcc  104.3 ms | tcc   26.2 ms | clang   57.9 ms
+  tests/programs/05_functions_recursion_tco.c cf  3.212 ms | gcc  144.2 ms | tcc   25.5 ms | clang   59.4 ms
+  tests/programs/06_pointers_and_addr_taken.c cf  2.833 ms | gcc  108.8 ms | tcc   25.6 ms | clang   54.5 ms
+  tests/programs/07_structs_enums_typedef.c  cf  2.843 ms | gcc  106.6 ms | tcc   25.5 ms | clang   54.2 ms
+  tests/programs/08_floats_f32_f64_fma.c     cf  2.912 ms | gcc  113.4 ms | tcc   25.5 ms | clang   55.8 ms
+  tests/programs/09_globals_and_preprocessor.c cf  2.839 ms | gcc  104.6 ms | tcc   24.8 ms | clang   54.0 ms
+  tests/programs/10_libc_ffi_printf_malloc.c cf  2.809 ms | gcc  116.8 ms | tcc   27.5 ms | clang   65.4 ms
+  tests/programs/11_mandelbrot_int.c         cf  2.871 ms | gcc  110.4 ms | tcc   25.0 ms | clang   56.5 ms
+  tests/programs/12_prime_sieve.c            cf  2.855 ms | gcc  118.0 ms | tcc   27.0 ms | clang   64.6 ms
+  tests/programs/13_c99_unions_goto_fnptr_macros.c cf  3.020 ms | gcc  121.8 ms | tcc   28.3 ms | clang   61.4 ms
+  tests/programs/14_core_bricks_opt.c        cf  3.251 ms | gcc  144.6 ms | tcc   25.7 ms | clang   68.5 ms
+  tests/programs/15_simd_autovec.c           cf  3.688 ms | gcc  140.0 ms | tcc   27.1 ms | clang   81.1 ms
+  tests/programs/16_stdlib_getenv_atoi.c     cf  2.877 ms | gcc  112.2 ms | tcc   27.4 ms | clang   55.8 ms
+  tests/programs/17_cast_addr_of.c           cf  2.808 ms | gcc  104.2 ms | tcc   25.6 ms | clang   53.1 ms
+  tests/programs/18_unsigned_branch_immediates.c cf  2.960 ms | gcc  110.0 ms | tcc   26.5 ms | clang   55.4 ms
+  tests/programs/19_legacy_c_patterns.c      cf  3.181 ms | gcc  115.4 ms | tcc   26.9 ms | clang   54.6 ms
+  tests/programs/20_unsized_local_arrays.c   cf  3.055 ms | gcc  111.5 ms | tcc   25.5 ms | clang   58.0 ms
+  tests/programs/21_macro_undef_redefine.c   cf  3.006 ms | gcc  119.1 ms | tcc   27.1 ms | clang   52.1 ms
+  examples/raytracer.c                       cf  3.341 ms | gcc  151.8 ms | tcc   27.3 ms | clang   69.5 ms
+  examples/sort_merge.c                      cf  3.291 ms | gcc  154.1 ms | tcc   27.2 ms | clang   91.5 ms
+  examples/sort_quick.c                      cf  3.346 ms | gcc  141.8 ms | tcc   27.7 ms | clang   72.1 ms
+  examples/sudoku.c                          cf  3.968 ms | gcc  152.7 ms | tcc   25.7 ms | clang   98.1 ms
+  examples/sudoku_dlx.c                      cf  4.505 ms | gcc  277.4 ms | tcc   26.2 ms | clang  162.2 ms
 
 ## Compile time, milliseconds (lower is better)
 
 | Program | **CFabric (pipeline)** | **CFabric (wall)** | GCC `-O2` | TinyCC | Clang `-O2` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| tests/programs/01_arith_and_unsigned.c | **0.133** | **3.145** | 104.8 | 25.3 | 53.2 |
-| tests/programs/02_mux_and_ternary.c | **0.185** | **3.036** | 109.2 | 25.4 | 55.2 |
-| tests/programs/03_dsp_fusion.c | **0.169** | **3.181** | 109.4 | 25.2 | 55.2 |
-| tests/programs/04_loops_and_flops.c | **0.150** | **2.868** | 104.8 | 25.2 | 54.0 |
-| tests/programs/05_functions_recursion_tco.c | **0.185** | **3.198** | 142.8 | 25.2 | 59.8 |
-| tests/programs/06_pointers_and_addr_taken.c | **0.170** | **2.997** | 104.9 | 25.5 | 54.7 |
-| tests/programs/07_structs_enums_typedef.c | **0.194** | **3.074** | 107.3 | 26.2 | 53.3 |
-| tests/programs/08_floats_f32_f64_fma.c | **0.203** | **2.974** | 111.8 | 25.8 | 55.2 |
-| tests/programs/09_globals_and_preprocessor.c | **0.142** | **2.965** | 104.3 | 25.5 | 53.6 |
-| tests/programs/10_libc_ffi_printf_malloc.c | **0.188** | **3.017** | 115.0 | 27.8 | 62.6 |
-| tests/programs/11_mandelbrot_int.c | **0.174** | **2.946** | 109.1 | 25.4 | 56.6 |
-| tests/programs/12_prime_sieve.c | **0.209** | **3.048** | 115.8 | 27.1 | 64.1 |
-| tests/programs/13_c99_unions_goto_fnptr_macros.c | **0.324** | **3.167** | 120.3 | 28.0 | 60.9 |
-| tests/programs/14_core_bricks_opt.c | **0.445** | **3.796** | 143.3 | 25.9 | 68.4 |
-| tests/programs/15_simd_autovec.c | **0.599** | **3.521** | 138.9 | 27.4 | 81.8 |
-| tests/programs/16_stdlib_getenv_atoi.c | **0.111** | **2.980** | 110.7 | 27.2 | 56.5 |
-| tests/programs/17_cast_addr_of.c | **0.121** | **3.152** | 107.0 | 25.6 | 55.2 |
-| tests/programs/18_unsigned_branch_immediates.c | **0.243** | **3.178** | 109.8 | 25.2 | 55.9 |
-| tests/programs/19_legacy_c_patterns.c | **0.234** | **3.271** | 110.8 | 26.4 | 54.6 |
-| tests/programs/20_unsized_local_arrays.c | **0.200** | **3.301** | 109.9 | 25.3 | 55.7 |
-| examples/raytracer.c | **0.758** | **3.745** | 149.6 | 27.6 | 69.4 |
-| examples/sort_merge.c | **0.503** | **3.458** | 153.8 | 27.2 | 85.4 |
-| examples/sort_quick.c | **0.399** | **3.277** | 137.2 | 27.4 | 71.4 |
-| examples/sudoku.c | **1.067** | **4.157** | 147.2 | 26.2 | 97.1 |
-| examples/sudoku_dlx.c | **1.894** | **4.963** | 272.3 | 27.4 | 160.1 |
-| **Geometric mean** | **0.263** | **3.270** | **122.9** | **26.2** | **63.6** |
+| tests/programs/01_arith_and_unsigned.c | **0.124** | **2.777** | 107.4 | 27.2 | 58.5 |
+| tests/programs/02_mux_and_ternary.c | **0.191** | **4.149** | 111.2 | 25.4 | 55.7 |
+| tests/programs/03_dsp_fusion.c | **0.166** | **2.783** | 109.5 | 27.4 | 57.2 |
+| tests/programs/04_loops_and_flops.c | **0.157** | **2.898** | 104.3 | 26.2 | 57.9 |
+| tests/programs/05_functions_recursion_tco.c | **0.189** | **3.212** | 144.2 | 25.5 | 59.4 |
+| tests/programs/06_pointers_and_addr_taken.c | **0.166** | **2.833** | 108.8 | 25.6 | 54.5 |
+| tests/programs/07_structs_enums_typedef.c | **0.178** | **2.843** | 106.6 | 25.5 | 54.2 |
+| tests/programs/08_floats_f32_f64_fma.c | **0.197** | **2.912** | 113.4 | 25.5 | 55.8 |
+| tests/programs/09_globals_and_preprocessor.c | **0.143** | **2.839** | 104.6 | 24.8 | 54.0 |
+| tests/programs/10_libc_ffi_printf_malloc.c | **0.182** | **2.809** | 116.8 | 27.5 | 65.4 |
+| tests/programs/11_mandelbrot_int.c | **0.175** | **2.871** | 110.4 | 25.0 | 56.5 |
+| tests/programs/12_prime_sieve.c | **0.208** | **2.855** | 118.0 | 27.0 | 64.6 |
+| tests/programs/13_c99_unions_goto_fnptr_macros.c | **0.283** | **3.020** | 121.8 | 28.3 | 61.4 |
+| tests/programs/14_core_bricks_opt.c | **0.415** | **3.251** | 144.6 | 25.7 | 68.5 |
+| tests/programs/15_simd_autovec.c | **0.605** | **3.688** | 140.0 | 27.1 | 81.1 |
+| tests/programs/16_stdlib_getenv_atoi.c | **0.114** | **2.877** | 112.2 | 27.4 | 55.8 |
+| tests/programs/17_cast_addr_of.c | **0.121** | **2.808** | 104.2 | 25.6 | 53.1 |
+| tests/programs/18_unsigned_branch_immediates.c | **0.231** | **2.960** | 110.0 | 26.5 | 55.4 |
+| tests/programs/19_legacy_c_patterns.c | **0.229** | **3.181** | 115.4 | 26.9 | 54.6 |
+| tests/programs/20_unsized_local_arrays.c | **0.193** | **3.055** | 111.5 | 25.5 | 58.0 |
+| tests/programs/21_macro_undef_redefine.c | **0.106** | **3.006** | 119.1 | 27.1 | 52.1 |
+| examples/raytracer.c | **0.689** | **3.341** | 151.8 | 27.3 | 69.5 |
+| examples/sort_merge.c | **0.447** | **3.291** | 154.1 | 27.2 | 91.5 |
+| examples/sort_quick.c | **0.370** | **3.346** | 141.8 | 27.7 | 72.1 |
+| examples/sudoku.c | **1.002** | **3.968** | 152.7 | 25.7 | 98.1 |
+| examples/sudoku_dlx.c | **1.789** | **4.505** | 277.4 | 26.2 | 162.2 |
+| **Geometric mean** | **0.245** | **3.129** | **124.2** | **26.4** | **64.0** |
 
 ## Generated machine code, bytes (lower is better)
 
@@ -82,12 +85,13 @@ Compile-time / code-size matrix (25 programs)
 | tests/programs/18_unsigned_branch_immediates.c | **1360** | 264 | 948 | 276 | 5.15× |
 | tests/programs/19_legacy_c_patterns.c | **1972** | 300 | 868 | 276 | 7.14× |
 | tests/programs/20_unsized_local_arrays.c | **1148** | 224 | 1024 | 156 | 7.36× |
+| tests/programs/21_macro_undef_redefine.c | **208** | 100 | 144 | 96 | 2.17× |
 | examples/raytracer.c | **3888** | 1920 | 5020 | 2072 | 2.02× |
 | examples/sort_merge.c | **2300** | 1424 | 3656 | 2264 | 1.62× |
 | examples/sort_quick.c | **1516** | 980 | 2424 | 1132 | 1.55× |
 | examples/sudoku.c | **8552** | 1984 | 3840 | 2364 | 4.31× |
 | examples/sudoku_dlx.c | **12344** | 5764 | 12328 | 8340 | 2.14× |
-| **Geometric mean** | **1108** | **392** | **1098** | **359** | **3.09×** |
+| **Geometric mean** | **1039** | **372** | **1016** | **341** | **3.04×** |
 
 ## Total executable size, bytes (GCC/TinyCC/Clang; CFabric is a JIT)
 
@@ -113,9 +117,10 @@ Compile-time / code-size matrix (25 programs)
 | tests/programs/18_unsigned_branch_immediates.c | 33496 | 34880 | 33480 |
 | tests/programs/19_legacy_c_patterns.c | 50088 | 51600 | 50088 |
 | tests/programs/20_unsized_local_arrays.c | 33480 | 34896 | 33480 |
+| tests/programs/21_macro_undef_redefine.c | 33464 | 34720 | 33464 |
 | examples/raytracer.c | 33608 | 37104 | 33512 |
 | examples/sort_merge.c | 33576 | 34880 | 33576 |
 | examples/sort_quick.c | 33592 | 34848 | 33544 |
 | examples/sudoku.c | 33784 | 51456 | 33736 |
 | examples/sudoku_dlx.c | 34344 | 68832 | 34472 |
-| **Geometric mean** | **35211** | **38293** | **35215** |
+| **Geometric mean** | **35142** | **38149** | **35146** |

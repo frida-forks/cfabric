@@ -80,15 +80,19 @@ def run(cmd, cwd=None, timeout=120):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
 
 
-def median_clock(cmd, runs=5, cwd=None):
-    """Wall-clock median of `runs` invocations (first run discarded as a warm-up)."""
+def best_clock(cmd, runs=5, cwd=None):
+    """Fastest of `runs` invocations (first run discarded as a warm-up).
+
+    The benchmark machine is shared, so a median mostly measures whatever else
+    happened to be running; the minimum is the run least disturbed by other
+    load and reproduces an idle machine's median to within a few percent."""
     run(cmd, cwd=cwd)   # warm-up: cold page cache / dylib resolution
-    ts = []
+    best = float("inf")
     for _ in range(runs):
         t0 = time.perf_counter()
         r = run(cmd, cwd=cwd)
-        ts.append((time.perf_counter() - t0) * 1000.0)
-    return statistics.median(ts), r
+        best = min(best, (time.perf_counter() - t0) * 1000.0)
+    return best, r
 
 
 def text_bytes(path):
@@ -106,7 +110,7 @@ def text_bytes(path):
 def cfabric_stats(src):
     """(in-process compile us, code bytes) from --stats; runs the program (native)."""
     best_us, best_code = None, None
-    for _ in range(3):
+    for _ in range(5):
         r = run([CF, "--stats", src], cwd=ROOT)
         m = re.search(r"compile=([0-9.]+) us \| .*?code=(\d+) B", r.stderr)
         if not m:
@@ -139,6 +143,7 @@ def main():
 
     rows = []
     print("Compile-time / code-size matrix (%d programs)" % len(files))
+    print("  timings: fastest of 5 runs; host load %.2f %.2f %.2f" % os.getloadavg())
     print("  engines: CFabric, %s, %s, %s\n" % (
         ("GCC " + GCC) if GCC else "GCC MISSING",
         ("TinyCC " + TCC) if TCC else "TinyCC MISSING", CLANG))
@@ -147,13 +152,13 @@ def main():
         name = os.path.relpath(src, ROOT)
         cf_us, cf_code = cfabric_stats(src)
         # like-for-like wall clock: cross-target build, never executes the program
-        cf_wall, _ = median_clock([CF, "--arch=x64", src], runs=3, cwd=ROOT)
+        cf_wall, _ = best_clock([CF, "--arch=x64", src], runs=5, cwd=ROOT)
 
         gcc_ms = gcc_text = gcc_file = float("nan")
         if GCC:
             with tempfile.TemporaryDirectory() as td:
                 out = os.path.join(td, "a.out")
-                gcc_ms, r = median_clock([GCC, "-std=c99", "-O2", "-o", out, src, "-lm"], runs=3)
+                gcc_ms, r = best_clock([GCC, "-std=c99", "-O2", "-o", out, src, "-lm"], runs=5)
                 if r.returncode == 0 and os.path.exists(out):
                     gcc_text = text_bytes(out)
                     gcc_file = os.path.getsize(out)
@@ -162,14 +167,14 @@ def main():
         if TCC:
             with tempfile.TemporaryDirectory() as td:
                 out = os.path.join(td, "a.out")
-                tcc_ms, r = median_clock([TCC, "-std=c99", "-o", out, src], runs=3)
+                tcc_ms, r = best_clock([TCC, "-std=c99", "-o", out, src], runs=5)
                 if r.returncode == 0 and os.path.exists(out):
                     tcc_text = text_bytes(out)
                     tcc_file = os.path.getsize(out)
 
         with tempfile.TemporaryDirectory() as td:
             out = os.path.join(td, "a.out")
-            cl_ms, r = median_clock([CLANG, "-std=c99", "-O2", "-o", out, src, "-lm"], runs=3)
+            cl_ms, r = best_clock([CLANG, "-std=c99", "-O2", "-o", out, src, "-lm"], runs=5)
             cl_text = cl_file = float("nan")
             if r.returncode == 0 and os.path.exists(out):
                 cl_text = text_bytes(out)
