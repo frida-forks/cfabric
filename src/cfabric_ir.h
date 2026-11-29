@@ -41,6 +41,7 @@
 #define ARCH_ARM64        0
 #define ARCH_X64          1
 #define ARCH_RV64         2
+#define ARCH_WASM         3
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define HOST_ARCH         ARCH_ARM64
@@ -589,6 +590,7 @@ void     cf_pnr_allocate(int target_arch);
 void     cf_bitstream_emit_arm64(void);
 void     cf_bitstream_emit_x64(void);
 void     cf_bitstream_emit_rv64(void);
+void     cf_bitstream_emit_wasm(void);
 uint32_t cf_bm_arm64_emit_stub(uint8_t *buf, uint32_t *main_bl_off, uint32_t *str_off_patch);
 void     cf_bm_x64_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
                              uint32_t entry_off, const uint8_t *str_pool, uint32_t str_len);

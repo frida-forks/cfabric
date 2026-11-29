@@ -133,11 +133,11 @@ static void dump_disasm(void) {
 
 static void print_usage(void) {
     fprintf(stderr,
-        "CFabric — Tri-ISA (ARM64, x86-64 & RISC-V 64) FPGA-HLS C99 Compiler & Micro-JIT\n"
+        "CFabric — Quad-target (ARM64, x86-64, RISC-V 64 & wasm32) C99 Compiler & Micro-JIT\n"
         "Usage: cfabric [options] <file.c> [prog_args...]\n"
         "       cfabric [options] -e \"<c_code>\"\n"
         "Options:\n"
-        "  --arch=arm64|x64|rv64  Target ISA (default: %s)\n"
+        "  --arch=arm64|x64|rv64|wasm  Target ISA (default: %s)\n"
         "  --zbb                  RV64: use Zbb (cpop/ctz) instead of SWAR sequences\n"
         "  --netlist              Print synthesized FPGA circuit netlist\n"
         "  --disasm               Dump emitted machine-code hex bitstream\n"
@@ -181,6 +181,9 @@ int main(int argc, char **argv) {
         }
         if (strcmp(a, "--arch=rv64") == 0 || strcmp(a, "--arch=riscv64") == 0 || strcmp(a, "--arch=riscv") == 0) {
             g_cf.target_arch = ARCH_RV64; continue;
+        }
+        if (strcmp(a, "--arch=wasm") == 0 || strcmp(a, "--wasm") == 0) {
+            g_cf.target_arch = ARCH_WASM; continue;
         }
         if (strcmp(a, "--zbb") == 0 || strcmp(a, "--arch=rv64_zbb") == 0 ||
             strcmp(a, "--arch=rv64-zbb") == 0) {
@@ -262,7 +265,8 @@ int main(int argc, char **argv) {
     cf_compile_pipeline(g_cf.src_buf);
 
     if (g_cf.cli_flags & CLI_DUMP_NETLIST) dump_netlist();
-    if ((g_cf.cli_flags & CLI_DUMP_DISASM) && !(g_cf.cli_flags & CLI_VERILOG)) dump_disasm();
+    if ((g_cf.cli_flags & CLI_DUMP_DISASM) && !(g_cf.cli_flags & CLI_VERILOG) &&
+        g_cf.target_arch != ARCH_WASM) dump_disasm();
 
     /* Mode 1: Verilog-2001 HLS RTL emission */
     if (g_cf.cli_flags & CLI_VERILOG) {
@@ -277,6 +281,21 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[CFabric Verilog] compile=%.1f us | nodes=%u live=%u mux=%u dsp=%u\n",
                     (double)g_cf.compile_ns / 1000.0, g_cf.node_count, g_cf.stat_nodes_live,
                     g_cf.stat_mux_gates, g_cf.stat_dsp_fusions);
+        }
+        return 0;
+    }
+
+    /* Mode 2: WebAssembly module emission */
+    if (g_cf.target_arch == ARCH_WASM) {
+        if (!out_path) cf_die(0, "--wasm requires -o <output.wasm>");
+        FILE *fp = fopen(out_path, "wb");
+        if (!fp) cf_die(0, "cannot create '%s'", out_path);
+        if (g_cf.jit_len && fwrite(g_cf.jit_buf, 1, g_cf.jit_len, fp) != g_cf.jit_len)
+            cf_die(0, "short write to '%s'", out_path);
+        fclose(fp);
+        if (g_cf.cli_flags & CLI_DUMP_STATS) {
+            fprintf(stderr, "[CFabric WASM] compile=%.1f us | module=%u B | out=%s\n",
+                    (double)g_cf.compile_ns / 1000.0, g_cf.jit_len, out_path);
         }
         return 0;
     }

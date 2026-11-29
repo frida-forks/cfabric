@@ -170,6 +170,16 @@ int cf_compile_pipeline(const char *src) {
     cf_lex_and_preprocess(src);
     cf_synth_program();
     cf_opt_netlist();
+
+    if (g_cf.target_arch == ARCH_WASM) {
+        cf_fabric_write_enable();
+        cf_bitstream_emit_wasm();
+        cf_fabric_exec_enable();
+        int64_t tw = cf_now_ns();
+        g_cf.compile_ns = tw - t0;
+        return 0;
+    }
+
     cf_pnr_allocate(g_cf.target_arch);
 
     if (!(g_cf.cli_flags & CLI_VERILOG)) {

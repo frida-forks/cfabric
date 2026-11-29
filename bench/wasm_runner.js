@@ -27,12 +27,17 @@ const fs = require("fs");
     process.exit(1);
   }
 
-  run(warmup);                       // warm the engine / tier up
+  // clang maps C int to i32; CFabric's scalar backend uses i64 for all
+  // integers, so accept either ABI without knowing the export signature.
+  const invoke = (n) => {
+    try { return run(n); } catch (e) { return run(BigInt(n)); }
+  };
+  invoke(warmup);                    // warm the engine / tier up
   const samples = [];
   let chk = 0n;
   for (let i = 0; i < reps; i++) {
     const t0 = process.hrtime.bigint();
-    chk = run(timed);
+    chk = invoke(timed);
     const t1 = process.hrtime.bigint();
     samples.push(Number(t1 - t0) / 1e6 / timed);
   }

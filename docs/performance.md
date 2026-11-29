@@ -337,6 +337,44 @@ Methodology:
 **Geometric mean: wasm `-O3` is 1.113× native `-O3` (111.3% of native time).**
 All checksums match.
 
+### 7.1 CFabric-Wasm MVP (scalar backend)
+
+`./cfabric --wasm -o prog.wasm prog.c` emits a freestanding wasm32 module
+directly from the netlist (hand-written sections, no LLVM/Binaryen). The MVP
+lowers integers as i64, pointers as i64 wrapped at memory accesses, floats as
+f32/f64, and arbitrary C control flow as a **basic-block dispatcher**: a
+`loop`, one `block` per BB, and a `br_table` on a state local. That is the same
+FSM strategy as the Verilog backend; it handles `goto`/switch without a
+relooper, at a performance cost.
+
+| Benchmark | native `-O3` | clang-wasm | **CF-wasm** | CF/clang | CF compile | CF module | clang compile | clang module |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mandelbrot 240×160 | 1.90 ms | 1.81 ms | 3.56 ms | 1.96× | 5.2 ms | 1.4 KB | 101 ms | 1.0 KB |
+| Collatz 1..100k | 17.62 ms | 22.41 ms | 51.22 ms | 2.29× | 5.1 ms | 0.9 KB | 96 ms | 0.9 KB |
+| Prime Sieve N=1M | 1.65 ms | 2.20 ms | 2.59 ms | **1.18×** | 5.4 ms | 2.0 KB | 136 ms | 1.3 KB |
+| fib(35) | 44.32 ms | 34.59 ms | 175.05 ms | 5.06× | 5.1 ms | 0.8 KB | 93 ms | 0.5 KB |
+| Raytracer 320×200 (f64) | 4.04 ms | 4.46 ms | 10.20 ms | 2.29× | 5.8 ms | 9.0 KB | 103 ms | 3.3 KB |
+| Sudoku MRV (3 hard) | 4.08 ms | 4.39 ms | 11.61 ms | 2.64× | 6.4 ms | 29.2 KB | 145 ms | 8.3 KB |
+| Sudoku DLX+FC (4 hard) | 7.04 ms | 6.93 ms | 39.63 ms | 5.72× | 7.3 ms | 29.8 KB | 335 ms | 20.1 KB |
+| Merge Sort N=100k | 6.28 ms | 9.35 ms | 17.78 ms | 1.90× | 6.0 ms | 3.2 KB | 136 ms | 2.0 KB |
+| Quick Sort N=100k | 8.27 ms | 8.52 ms | 26.32 ms | 3.09× | 5.1 ms | 2.7 KB | 109 ms | 1.4 KB |
+
+**Geometric mean CF-wasm / clang-wasm: 2.60×.** All checksums match native and
+clang-Wasm.
+
+The trade-off is explicit: CFabric emits a correct module in **~5–7 ms**, 18–45×
+faster than clang-wasm32, with comparable module sizes. The runtime gap is the
+dispatcher (branch-heavy kernels such as `fib` and DLX suffer most; Prime and
+Merge are close). The next phase is a structured-control-flow stackifier to
+replace the `br_table` loop; expected to recover most of the gap.
+
+Limitations of the MVP: scalar only (SIMD is disabled for `ARCH_WASM`), no
+`OP_EXTERN_CALL`/`OP_CALL_IND` (no printf/WASI or function pointers yet), no
+tail-call optimisation, and FMA is lowered to mul+add (these kernels happen to
+checksum-match). The host ABI uses i64 for all C integers (BigInt from JS).
+
+Reproduce: `make bench-wasm-cfabric` (writes `bench/wasm_cfabric_results.txt`).
+
 Observations:
 
 - V8's Wasm tier-up is competitive with native clang here: it is *faster* on

@@ -15,6 +15,7 @@ CORE_SRCS := src/runtime.c \
              src/bitstream_arm64.c \
              src/bitstream_x64.c \
              src/bitstream_rv64.c \
+             src/bitstream_wasm.c \
              src/bm_arm64.c \
              src/bm_x64.c \
              src/bm_rv64.c \
@@ -90,6 +91,7 @@ test: all
 	python3 tests/test_juggler.py
 	python3 tests/test_2d_arrays.py
 	python3 tests/test_ffi_surface.py
+	python3 tests/test_wasm.py
 	python3 tests/test_gameboy.py
 
 bench: all
@@ -100,6 +102,9 @@ bench-rv64: all
 
 bench-wasm:
 	python3 bench/benchmark_wasm.py
+
+bench-wasm-cfabric:
+	python3 bench/benchmark_cfabric_wasm.py
 
 bench-examples: all
 	python3 bench/examples_matrix.py

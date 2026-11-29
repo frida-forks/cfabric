@@ -1,6 +1,6 @@
 # CFabric
 
-**A ~293 KB (stripped `-Os`), tri-ISA (ARM64, x86-64 & RV64), zero-dependency FPGA-HLS C99 compiler, embeddable micro-JIT, Verilog-2001 RTL emitter, and bare-metal kernel compiler.**
+**A ~293 KB (stripped `-Os`), quad-target (ARM64, x86-64, RV64 & wasm32), zero-dependency FPGA-HLS C99 compiler, embeddable micro-JIT, WebAssembly emitter, Verilog-2001 RTL emitter, and bare-metal kernel compiler.**
 
 Built as a sibling project to [PyFabric](../python), CFabric applies the exact same **zero-`malloc` flat 16-byte FPGA circuit netlist** architecture to **Synthesizable C99 + `libc` FFI** across **ARM64 (AArch64), x86-64 (SysV AMD64) and RISC-V 64 (RV64IMAFD / LP64D)** from a single zero-dependency C99 codebase.
 
@@ -75,17 +75,26 @@ All five also produce byte-identical output when compiled for RV64 and booted un
 
 ### WebAssembly baseline
 
-A clang-wasm32 baseline for a future CFabric Wasm backend is in
+CFabric now has an **AOT wasm32 backend** (`./cfabric --wasm -o prog.wasm
+prog.c`). It emits a freestanding module straight from the netlist, with no
+LLVM/emscripten dependency, and exports every defined C function. The scalar
+MVP covers integers, floats, memory, structs/address-taken locals, recursion
+and direct calls; SIMD, extern FFI and function pointers are not yet wired.
+
+The clang-wasm32 baseline and the CFabric-vs-clang comparison are in
 [`docs/performance.md` §7](docs/performance.md#7-webassembly-baseline-clang-wasm32-vs-native-clang):
-the same nine kernels run in Node/V8 at **1.113× native clang `-O3`** on the
-geometric mean (0.78×–1.48× per kernel), with all checksums matching. Reproduce
-with `make bench-wasm`.
+the same nine kernels run in Node/V8, all checksums matching. clang-Wasm is
+**1.113× native** on the geometric mean; the CFabric-Wasm MVP is **2.60×
+clang-Wasm**, but compiles in **~5 ms instead of 90–335 ms** (18–45× faster)
+and emits comparable modules (0.8–29.8 KB). The remaining gap is the
+basic-block `br_table` dispatcher; a stackifier is the next step.
+Reproduce with `make bench-wasm` and `make bench-wasm-cfabric`.
 
 ### Compiler Overview
 
 | Dimension | **CFabric** | **TinyCC (`mob`)** | **Clang 21 (`-O3`)** |
 | :--- | :--- | :--- | :--- |
-| **Stripped Binary Size** | **293 KB (`-Os`) / 374 KB (`-O2`)** *(all 6 targets in 1 bin)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
+| **Stripped Binary Size** | **293 KB (`-Os`) / 374 KB (`-O2`)** *(all 7 targets in 1 bin)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
 | **Compile Latency (20 programs)** | **0.29 ms pipeline / 3.6 ms wall** | 28.3 ms | 70.4 ms |
 | **Execution Model** | One-shot whole-program JIT into a W^X slab — no interpreter, no tiers | Compile-and-go to a file | AOT, static binary |
 | **Generated Code (`__text`) vs Clang** | 1,176 B (2.8×) | 1,284 B (3.1×) | **418 B** |
@@ -200,7 +209,7 @@ make bench-rv64  # CFabric vs GCC vs Clang on RV64, bare-metal under QEMU
 make bench-examples  # examples/ end-to-end: compile + execution on all three ISAs
 ```
 
-See [`docs/architecture.md`](docs/architecture.md) for the IR, tri-ISA register partition, and lowering specification, and [`docs/performance.md`](docs/performance.md) for full CFabric vs. TinyCC vs. Clang benchmarks.
+See [`docs/architecture.md`](docs/architecture.md) for the IR, native tri-ISA register partition, and lowering specification, and [`docs/performance.md`](docs/performance.md) for full CFabric vs. TinyCC vs. Clang benchmarks.
 
 ## License
 
