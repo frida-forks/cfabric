@@ -214,7 +214,16 @@ in `tests/test_juggler.py`.
 The 1987 comparison is the point of the exercise. The Amiga 1000 ran a 7.14 MHz
 68000; the original 24-frame loop is commonly reported at **45 minutes to an hour
 per frame**, i.e. roughly a day of rendering for one second of animation. The
-same scene, same shading model, now renders in 7.7 ms.
+same scene, same shading model, now renders in 8.2 ms.
+
+Post-2-D-support audit (best-of-N interleaved, on a loaded host; treat as upper
+bounds): the frame table above reproduces as-is (8.17 vs 6.56 ms/frame). Compiling
+the juggler cart with and without the 2-D array machinery is a wash — **7.22 s vs
+7.32 s** best-of-3 against the pre-2-D compiler — so the extra type machinery is
+free. And a 64×64 f32 matmul through the JIT runs the same through subscripted
+`a[i][k]` tables as through hand-flattened `a[i*N+k]` ones (**68 vs 66 ms**,
+within noise), at 1.10–1.13× of clang `-O2`: the flattening workaround the demo
+had to use was never a performance trick, and nobody needs it now.
 
 Full provenance, deviations and the animation design: [`examples/juggler/README.md`](../examples/juggler/README.md).
 
