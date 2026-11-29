@@ -142,8 +142,8 @@ int main(void) {
 """
 
 
-def run(args, timeout=180):
-    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+def run(args, timeout=180, cwd=None):
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, cwd=cwd)
 
 
 def main():
@@ -226,6 +226,45 @@ def main():
             fails += 1
         else:
             print("  [PASS] block-scope extern objects alias the real ones")
+
+        # The library face of the linker: a clang-built host links two TUs at
+        # run time with cf_link_files() and calls the resulting main().
+        la = os.path.join(td, "liba.c")
+        lb = os.path.join(td, "libb.c")
+        lh = os.path.join(td, "libhost.c")
+        open(la, "w").write("int twice(int x) { return x * 2; }\n")
+        open(lb, "w").write(
+            "#include <stdio.h>\n"
+            "int twice(int);\n"
+            "int main(void) { printf(\"%d\\n\", twice(21)); return 0; }\n")
+        open(lh, "w").write(
+            "#include <stdio.h>\n"
+            "#include \"cfabric.h\"\n"
+            "int main(void) {\n"
+            "    const char *paths[] = { \"liba.c\", \"libb.c\" };\n"
+            "    if (cf_link_files(paths, 2, NULL, 0, NULL, 0, 0) != 0) {\n"
+            "        fprintf(stderr, \"%s\\n\", cf_last_error()); return 1;\n"
+            "    }\n"
+            "    int (*entry)(int, char **) = (int (*)(int, char **))cf_link_entry();\n"
+            "    char *argv[] = { (char *)\"prog\", NULL };\n"
+            "    return entry(1, argv);\n"
+            "}\n")
+        hostbin = os.path.join(td, "libhost")
+        r = run([clang, "-O1", "-I" + os.path.join(ROOT, "include"),
+                 "-o", hostbin, lh,
+                 "-L" + ROOT, "-lcfabric", "-Wl,-rpath," + ROOT])
+        if r.returncode != 0:
+            print("  [FAIL] libcfabric link API: host build failed: %s"
+                  % (r.stderr or "").strip()[:200])
+            fails += 1
+        else:
+            r = run([hostbin], timeout=180, cwd=td)
+            if r.returncode != 0 or r.stdout.strip() != "42":
+                print("  [FAIL] libcfabric link API: rc=%d out=%r err=%r"
+                      % (r.returncode, r.stdout.strip(), (r.stderr or "").strip()[:200]))
+                fails += 1
+            else:
+                print("  [PASS] cf_link_files() links and runs at run time")
 
         # An undefined symbol must be diagnosed, not executed.
         u = os.path.join(td, "u.c")

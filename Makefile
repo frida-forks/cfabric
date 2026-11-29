@@ -8,6 +8,7 @@ CC      := cc
 CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Iinclude
 
 CORE_SRCS := src/runtime.c \
+             src/link_api.c \
              src/c_lexer.c \
              src/c_synth.c \
              src/opt.c \
@@ -46,7 +47,7 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test bench bench-rv64 bench-examples bench-compile demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm demo-gameboy-web demo-gameboy-web-serve fuzz
+.PHONY: all lib x64 clean test bench bench-rv64 bench-examples bench-compile demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm demo-gameboy-web demo-gameboy-web-serve doom-play fuzz
 
 all: $(TARGET) $(LIB_TARGET)
 
@@ -146,6 +147,18 @@ doom-run: all
 	    --frame "$(DOOM_FRAME)" \
 	    $(if $(DOOM_ARGS),--args "$(DOOM_ARGS)",) \
 	    --port examples/doom/port_headless.c --driver examples/doom/driver.c
+
+# Play it in a native Cocoa window: the engine is JIT-linked by libcfabric and
+# calls the six DG_* hooks as host functions -- no SDL, no third-party deps.
+#   make doom-play DOOM_SRC=/path
+#   make doom-play DOOM_SRC=/path DOOM_ARGS="-warp 1 1"
+doom-play: all
+	@test -n "$(DOOM_SRC)" || { echo "set DOOM_SRC=/path/to/doomgeneric"; exit 1; }
+	@test -f "$(DOOM_WAD)" || { echo "no WAD at $(DOOM_WAD) (try: make doom-wad)"; exit 1; }
+	$(CC) -O2 -fobjc-arc -Iinclude -I"$(DOOM_SRC)" \
+	      -o doom_mac examples/doom/doom_mac.m \
+	      -L$(CURDIR) -lcfabric -framework Cocoa -Wl,-rpath,$(CURDIR)
+	./doom_mac --doom "$(DOOM_SRC)" --iwad "$(DOOM_WAD)" $(DOOM_ARGS)
 
 # The shareware IWAD is redistributable; fetch it from a public mirror.
 doom-wad:
@@ -265,4 +278,4 @@ demo-juggler-ham: tigr_cocoa
 	./tigr_cocoa --define JUGGLER_HAM=1 $(JUGGLER_PARTS) --cart examples/juggler/juggler_cart.c
 
 clean:
-	rm -rf build build_x64 $(TARGET) $(LIB_TARGET) cfabric-x64 libcfabric-x64.dylib tigr_sdl tigr_cocoa tigr_demo.ppm juggler.ppm
+	rm -rf build build_x64 $(TARGET) $(LIB_TARGET) cfabric-x64 libcfabric-x64.dylib tigr_sdl tigr_cocoa tigr_demo.ppm juggler.ppm doom_mac

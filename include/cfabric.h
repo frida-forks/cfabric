@@ -38,6 +38,32 @@ const char *cf_last_error(void);
 /* Zero-reset the 16 MB static global/data arena between independent runs. */
 void cf_reset_globals(void);
 
+/* Compile `n` C files as separate translation units and link them in process
+ * -- the same machinery as the CLI's `cfabric --link`.  `inc_dirs` are
+ * searched for #include "..." after the including file's own directory;
+ * `defs` are preprocessor defines ("NAME" or "NAME=VALUE").  The linked
+ * program's initializer cores are run unless `emit_only` is nonzero.
+ * Returns 0 on success, -1 on error (cf_last_error()).  ARM64 hosts only. */
+int cf_link_files(const char *const *paths, int n,
+                  const char *const *inc_dirs, int n_include_dirs,
+                  const char *const *defs, int n_defines,
+                  int emit_only);
+
+/* Address of the linked program's main(), or NULL if no TU defined one. */
+void *cf_link_entry(void);
+
+/* Any linked symbol (function or object) by name, or NULL.  Object addresses
+ * point at the data arena (e.g. a global `uint32_t *DG_ScreenBuffer`). */
+void *cf_link_get_fn(const char *name);
+
+/* Re-run the linked program's global initializer cores. */
+void cf_link_run_initializers(void);
+
+/* Sizes of the most recent link. */
+uint32_t cf_link_code_size(void);
+uint32_t cf_link_data_size(void);
+uint32_t cf_link_relocation_count(void);
+
 #ifdef __cplusplus
 }
 #endif

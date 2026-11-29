@@ -217,6 +217,43 @@ The renderer path is exercised end to end: `R_DrawColumn` (walls),
 `R_DrawSpan` (flats), `R_DrawMaskedColumn` (sprites), the light-level
 `colormaps` tables, and `f_wipe.c`'s column-major melt.
 
+## Playing it: `make doom-play`
+
+`doom-run` is headless (it captures a PPM). To actually play, `doom-play`
+builds a native macOS host — the same shape as the Game Boy demo in
+`examples/gameboy`:
+
+- the host is ordinary Objective-C compiled by clang, linking `libcfabric`;
+  it owns an AppKit window and a CoreGraphics view. No SDL, no third-party
+  dependency.
+- the engine is compiled and linked at startup by `cf_link_files()` (the
+  library face of `--link`), so all 81 TUs live in JIT memory.
+- the six `DG_*` platform hooks are **host functions** registered with
+  `cf_add_symbol()` before linking. The JIT'd engine calls them directly; the
+  host reads the engine's `DG_ScreenBuffer` global through
+  `cf_link_get_fn("DG_ScreenBuffer")` and hands keys back through
+  `DG_GetKey()`.
+
+```sh
+make doom-play DOOM_SRC=/path/to/doomgeneric
+make doom-play DOOM_SRC=/path/to/doomgeneric DOOM_ARGS="-warp 1 1"
+make doom-play DOOM_SRC=/path/to/doomgeneric DOOM_ARGS="-iwad other.wad"
+```
+
+Controls: arrows move, Ctrl fires, Space opens doors, Shift runs, Alt strafes,
+Esc opens the menu, `[`/`]` (or -/+) change the screen size, F1 help, F2 save,
+F3 load, F4/F5 volume, F6 quicksave, F9 quickload, F10/F11 brightness/quake.
+
+Startup costs ~0.6 s to link 81 TUs, then the window opens at 640×400 scaled
+2×. `--frames N --shot out.ppm` on `doom_mac` runs a fixed number of ticks and
+writes the last frame, which is how the host is smoke-tested without a human:
+
+```sh
+./doom_mac --doom /path --iwad wads/doom1.wad --frames 60 --shot f.ppm -warp 1 1
+```
+
+`docs/doom.md` (this file) and `examples/doom/doom_mac.m` are the reference.
+
 ## C99 varargs (ARM64)
 
 `va_start`, `va_arg`, `va_end` and `va_copy` are implemented for ARM64/Darwin,

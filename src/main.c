@@ -194,58 +194,27 @@ static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog
         return 1;
     }
 
-    cf_link_begin();
-    g_cf.jit_len = 0;
-    int main_off = -1;
+    /* Hand the CLI's -I/-D state to the library entry point. */
+    const char *incp[MAX_INC_DIRS];
+    uint32_t n_inc = g_cf.inc_dir_count;
+    for (uint32_t i = 0; i < n_inc; i++) incp[i] = g_cf.inc_dirs[i];
 
-    for (int i = 0; i < n_inputs; i++) {
-        if (load_source(inputs[i]) != 0) return 1;
-
-        g_cf.jit_base_off = g_cf.jit_len;
-        g_cf.data_base    = cf_link_data_end();
-
-        cf_compile_pipeline(g_cf.src_buf);
-
-        /* Publish this TU's externally visible symbols.  `static` functions and
-         * objects are invisible to other TUs, so they must not enter the table
-         * (Doom has many file-local helpers with identical names). */
-        for (uint32_t c = 0; c < g_cf.core_count; c++) {
-            IPCore *co = &g_cf.cores[c];
-            if (co->is_defined && !co->is_static)
-                cf_link_add_sym(co->name, 1, co->jit_offset, co->body_offset);
-        }
-        for (uint32_t gi = 0; gi < g_cf.global_count; gi++) {
-            GlobalVar *gv = &g_cf.globals[gi];
-            if (gv->is_static || strncmp(gv->name, "__sl_", 5) == 0) continue;
-            cf_link_add_sym(gv->name, 0, g_cf.data_base + gv->data_off, 0);
-        }
-        if (g_cf.main_core_id >= 0) main_off = (int)g_cf.cores[g_cf.main_core_id].jit_offset;
-        if (g_cf.init_core_id >= 0) cf_link_note_init(g_cf.cores[g_cf.init_core_id].jit_offset);
-
-        /* Strings go into the arena after this TU's globals: the compiler's
-         * str_pool is reset for the next TU, so they cannot stay there. */
-        uint32_t str_off  = (g_cf.data_used + 15u) & ~15u;
-        uint32_t tu_end   = str_off + g_cf.str_used;
-        if ((uint64_t)g_cf.data_base + tu_end >= DATA_ARENA_SIZE) {
-            cf_die(0, "link: data arena overflow (%u TUs, %u bytes)",
-                   (unsigned)n_inputs, (unsigned)(g_cf.data_base + tu_end));
-        }
-        if (g_cf.str_used > 0) {
-            memcpy(g_cf.data_arena + g_cf.data_base + str_off, g_cf.str_pool, g_cf.str_used);
-        }
-        cf_link_set_data_end(g_cf.data_base + ((tu_end + 15u) & ~15u));
+    char defbuf[64][192];
+    const char *defp[64];
+    uint32_t n_def = g_cf.cli_def_count;
+    for (uint32_t i = 0; i < n_def; i++) {
+        snprintf(defbuf[i], sizeof(defbuf[i]), "%s=%s",
+                 g_cf.cli_defs_name[i], g_cf.cli_defs_val[i]);
+        defp[i] = defbuf[i];
     }
 
-    int unresolved = cf_link_finalize();
-    if (unresolved > 0) {
-        fprintf(stderr, "cfabric: %d undefined symbol%s across %d translation unit%s\n",
-                unresolved, unresolved == 1 ? "" : "s",
-                n_inputs, n_inputs == 1 ? "" : "s");
+    int emit_only = (g_cf.cli_flags & CLI_EMIT_ONLY) != 0;
+    if (cf_link_files((const char *const *)inputs, n_inputs,
+                      incp, (int)n_inc, defp, (int)n_def, emit_only) != 0) {
+        if (g_cf.last_err[0]) fprintf(stderr, "%s\n", g_cf.last_err);
         return 1;
     }
-
-    cf_fabric_exec_enable();
-    cf_fabric_flush_icache(g_cf.jit_buf, g_cf.jit_len);
+    g_cf.lib_mode = 0;
 
     if (getenv("CF_LINK_DUMP")) {
         FILE *df = fopen(getenv("CF_LINK_DUMP"), "wb");
@@ -260,17 +229,16 @@ static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog
     int64_t t1 = cf_now_ns();
     if (g_cf.cli_flags & CLI_DUMP_STATS) {
         fprintf(stderr, "[CFabric link] %d TUs | code=%u B | data=%u B | relocs=%u | compile=%.1f us\n",
-                n_inputs, g_cf.jit_len, cf_link_data_end(), cf_link_reloc_count(),
-                (double)(t1 - t0) / 1000.0);
+                n_inputs, cf_link_code_size(), cf_link_data_size(),
+                cf_link_relocation_count(), (double)(t1 - t0) / 1000.0);
     }
-    if (g_cf.cli_flags & CLI_EMIT_ONLY) return 0;
+    if (emit_only) return 0;
 
-    if (main_off < 0) {
+    void *entry = cf_link_entry();
+    if (!entry) {
         fprintf(stderr, "cfabric: linked program has no main()\n");
         return 1;
     }
-
-    cf_link_run_inits();
 
     int p_argc = 1 + (argc - prog_start);
     char *p_argv[64];
@@ -279,8 +247,8 @@ static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog
     for (int i = prog_start; i < argc && pi < 63; i++) p_argv[pi++] = argv[i];
     p_argv[pi] = NULL;
 
-    int (*entry)(int, char **) = (int (*)(int, char **))(void *)(g_cf.jit_buf + main_off);
-    return entry(p_argc, p_argv);
+    int (*entry_fn)(int, char **) = (int (*)(int, char **))entry;
+    return entry_fn(p_argc, p_argv);
 }
 
 int main(int argc, char **argv) {

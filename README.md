@@ -273,8 +273,14 @@ file-local helpers require).
 ```sh
 make doom-progress DOOM_SRC=/path/to/doomgeneric   # 80/80 compile
 make doom-link     DOOM_SRC=/path/to/doomgeneric   # 82 TUs link, 0 undefined
-make doom-wad && make doom-run DOOM_SRC=...        # run against shareware doom1.wad
+make doom-wad && make doom-run DOOM_SRC=...        # capture a frame (headless)
+make doom-play DOOM_SRC=...                        # play it in a native Cocoa window
 ```
+
+`make doom-play` is the same host pattern as the Game Boy demo: a clang-built
+AppKit/CoreGraphics window links the engine with `cf_link_files()` and provides
+the six `DG_*` hooks through `cf_add_symbol()` — no SDL, no third-party
+libraries.
 
 With the shareware IWAD the linked engine initialises, loads the WAD, builds
 the BSP and plays the game (the headless port writes the framebuffer to a PPM

@@ -611,6 +611,18 @@ uint32_t cf_link_data_end(void);
 uint32_t cf_link_reloc_count(void);
 void     cf_link_set_data_end(uint32_t end);
 void     cf_link_add_sym(const char *name, int is_code, uint32_t value, uint32_t body_value);
+
+/* Multi-TU link as a library call (src/link_api.c; public via cfabric.h). */
+int      cf_link_files(const char *const *paths, int n,
+                       const char *const *inc_dirs, int n_include_dirs,
+                       const char *const *defs, int n_defines,
+                       int emit_only);
+void    *cf_link_entry(void);
+void    *cf_link_get_fn(const char *name);
+void     cf_link_run_initializers(void);
+uint32_t cf_link_code_size(void);
+uint32_t cf_link_data_size(void);
+uint32_t cf_link_relocation_count(void);
 void    *cf_link_lookup(const char *name);
 void    *cf_link_lookup_body(const char *name);
 void     cf_link_record_reloc(uint32_t patch_off, const char *name);
