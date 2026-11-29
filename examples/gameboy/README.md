@@ -21,6 +21,8 @@ GB_ROM=/other/rom.gb make demo-gameboy
 Render cost measured from the window title: **~0.9-2.2 ms/frame** against the
 60 Hz cap. Keyboard: arrow keys are the D-pad, X = A, Z = B, Return = Start,
 Shift = Select; `GB_ROM` (via the getenv FFI) selects any other DMG ROM.
+On Libbet's instructions page, tap X (= A) to page through; the ROM decides
+what Start does there (v0.08 pages via A).
 Golden frames: 300/600-frame attract-loop runs hash identically through clang
 and CFabric, deterministically (pinned in tests/test_gameboy.py).
 

@@ -63,6 +63,8 @@ static void write_ppm(const char *path) {
 
 int main(int argc, char **argv) {
     const char *rom = NULL, *ppm = NULL;
+    int buttons = 0, dpad = 0;
+    long press_at = -1, press_len = 8, press_every = 0;
     long long cycles = 4000000000LL;
     long frames = -1;
     int quiet = 0, i, v = 2;
@@ -73,6 +75,11 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--cycles") == 0 && i + 1 < argc) cycles = atoll(argv[++i]);
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) frames = atol(argv[++i]);
         else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) ppm = argv[++i];
+        else if (strcmp(argv[i], "--buttons") == 0 && i + 1 < argc) buttons = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--dpad") == 0 && i + 1 < argc) dpad = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--press-at") == 0 && i + 1 < argc) press_at = atol(argv[++i]);
+        else if (strcmp(argv[i], "--press-len") == 0 && i + 1 < argc) press_len = atol(argv[++i]);
+        else if (strcmp(argv[i], "--press-every") == 0 && i + 1 < argc) press_every = atol(argv[++i]);
         else if (strcmp(argv[i], "--quiet") == 0) quiet = 1;
         else { printf("usage: gb_cli --rom x.gb [--cycles N | --frames N] [--ppm out.ppm] [--quiet]\n"); return 3; }
     }
@@ -88,9 +95,20 @@ int main(int argc, char **argv) {
     }
 
     gb_reset();
+    gb_keys_btn = (uint8_t)buttons;
+    gb_keys_dpad = (uint8_t)dpad;
     if (frames >= 0) {
         long fr;
-        for (fr = 0; fr < frames; fr++) gb_run_frame();
+        for (fr = 0; fr < frames; fr++) {
+            if (press_at >= 0 && press_every > 0)
+                press_at = (fr / press_every) * press_every;
+            if (press_at >= 0) {
+                int held = (fr >= press_at && fr < press_at + press_len);
+                gb_keys_btn  = (uint8_t)(held ? buttons : 0);
+                gb_keys_dpad = (uint8_t)(held ? dpad : 0);
+            }
+            gb_run_frame();
+        }
         v = 0;
     } else {
         v = gb_run((uint64_t)cycles);
@@ -101,6 +119,8 @@ int main(int argc, char **argv) {
         printf("%s", (const char *)gb_serial);
         printf("hash=0x%016llx cycles=%llu verdict=%d\n",
                gb_state_hash(), gb_cyc, v);
+        printf("lcdc=%02X stat=%02X ly=%d lyc=%02X scy=%02X ie=%02X keybtn=%02X keysel=%02X\n",
+               io[0x40], io[0x41], gb_ly, io[0x45], io[0x42], IE_REG, gb_keys_btn, io[0]);
         printf("final pc=0x%04X sp=0x%04X a=%02X f=%02X b=%02X c=%02X hl=%02X%02X if=%02X ie=%02X ime=%d halted=%d serial_len=%u\n",
                rPC, rSP, rA, rF, rB, rC, rH, rL, IF_REG, IE_REG, rIME, rHalted, gb_serial_len);
     }

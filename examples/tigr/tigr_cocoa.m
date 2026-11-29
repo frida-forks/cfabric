@@ -94,6 +94,8 @@ static void tigr_draw_image(CGContextRef ctx, CGRect rect, CGImageRef img) {
 void host_key_set(int key, int down);
 static int host_tigr_key_from_event(NSEvent *e);
 
+- (void)mouseDown:(NSEvent *)e { [self.window makeFirstResponder:self]; }
+
 - (void)keyDown:(NSEvent *)e {
     NSString *s = [e charactersIgnoringModifiers];
     if (s.length && ([s characterAtIndex:0] == 27 /* ESC */)) [NSApp terminate:nil];
@@ -112,8 +114,14 @@ static int host_tigr_key_from_event(NSEvent *e);
  * registered into the JIT with cf_add_symbol before compilation. 256 tigr
  * keys (ASCII for characters, TK_* enumerators for specials). */
 static int g_kdown[256], g_kprev[256];
+static int g_keytest;                     /* --keytest: inject synthetic keys */
 
 void host_key_set(int key, int down) {
+    static int debug = -1;
+    if (debug < 0) debug = getenv("GB_KEY_DEBUG") != NULL;
+    if (debug && key > 0)
+        fprintf(stderr, "key %d (%c) %s\n", key,
+                (key >= 32 && key < 127) ? key : '?', down ? "down" : "up");
     if (key > 0 && key < 256) g_kdown[key] = down != 0;
 }
 static void host_keys_frame(void) { memcpy(g_kprev, g_kdown, sizeof(g_kprev)); }
@@ -171,8 +179,34 @@ static int tigr_build_cart_register_keys(void) {
 
 @implementation TigrApp
 
+- (void)injectKey:(unsigned short)code down:(BOOL)down {
+    char ch = (code == 88) ? 'x' : (code == 90) ? 'z' : '\r';
+    NSString *chars = [NSString stringWithFormat:@"%c", ch];
+    NSEvent *e = [NSEvent keyEventWithType:(down ? NSEventTypeKeyDown : NSEventTypeKeyUp)
+                                  location:NSZeroPoint
+                             modifierFlags:0
+                                 timestamp:[NSDate timeIntervalSinceReferenceDate]
+                              windowNumber:[self.win windowNumber]
+                                   context:nil
+                                characters:chars
+               charactersIgnoringModifiers:chars
+                                 isARepeat:NO
+                                   keyCode:code];
+    [NSApp postEvent:e atStart:NO];
+}
+
 - (void)tick:(NSTimer *)t {
     if (!g_frame) return;
+    if (g_keytest) {
+        unsigned tick = (unsigned)self.tick;
+        /* A-button taps to page through the instructions, exactly like the
+         * headless proof (press every 120 frames, 4-frame edges). */
+        if (tick >= 700 && tick < 1300 && tick % 40 == 0) [self injectKey:88 down:YES];   /* X = A taps */
+        if (tick >= 700 && tick < 1300 && tick % 40 == 4) [self injectKey:88 down:NO];
+        /* then roll right for a while */
+        if (tick == 1400) [self injectKey:124 down:YES];                    /* Right */
+        if (tick == 1560) [self injectKey:124 down:NO];
+    }
     NSTimeInterval t0 = [NSDate timeIntervalSinceReferenceDate];
     Tigr *screen = g_frame((unsigned)(self.tick++));
     NSTimeInterval cost = [NSDate timeIntervalSinceReferenceDate] - t0;
@@ -298,6 +332,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--cart") == 0 && i + 1 < argc) {
             cart = argv[++i];
+        } else if (strcmp(argv[i], "--keytest") == 0) {
+            g_keytest = 1;
         } else if (strcmp(argv[i], "--include") == 0 && i + 1 < argc) {
             if (n_extra < TIGR_MAX_EXTRA) extra[n_extra++] = argv[++i];
         } else if (strcmp(argv[i], "--define") == 0 && i + 1 < argc) {

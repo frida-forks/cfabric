@@ -5140,4 +5140,21 @@ void cf_synth_program(void) {
         ic->end_node = g_cf.node_count;
         g_cf.init_core_id = icid;
     }
+
+    /* Forward-declared-but-undefined functions were converted to externs
+     * earlier; every call node now exists (Pass B is done), so remap the call
+     * sites to go through the extern resolver instead of branching to a core
+     * with no emitted body. */
+    for (uint32_t i = 0; i < g_cf.node_count; i++) {
+        Node *n = &g_cf.nodes[i];
+        int ei;
+        if (n->op != OP_CORE_CALL && n->op != OP_CORE_TAIL) continue;
+        if (n->imm < 0 || n->imm >= (int32_t)g_cf.core_count) continue;
+        if (g_cf.cores[n->imm].is_defined) continue;
+        ei = find_extern(g_cf.cores[n->imm].name);
+        if (ei >= 0) {
+            n->op = OP_EXTERN_CALL;   /* extern tail == plain call + epilogue */
+            n->imm = (int32_t)ei;
+        }
+    }
 }

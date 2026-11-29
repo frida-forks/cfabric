@@ -682,8 +682,8 @@ static uint8_t gb_read8(uint16_t a) {
             return (uint8_t)((io[0x41] & 0x78u) | (gb_stat_mode()));
         if (a == 0xFF00u) {                          /* joypad matrix */
             uint8_t sel = io[0], out = 0x0Fu;
-            if (!(sel & 0x10u)) out &= (uint8_t)~gb_keys_btn;
-            if (!(sel & 0x20u)) out &= (uint8_t)~gb_keys_dpad;
+            if (!(sel & 0x10u)) out &= (uint8_t)~gb_keys_dpad;   /* P14: directions */
+            if (!(sel & 0x20u)) out &= (uint8_t)~gb_keys_btn;    /* P15: buttons */
             return (uint8_t)(sel | 0xC0u | out);
         }
         return io[a - 0xFF00u];

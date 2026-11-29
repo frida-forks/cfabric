@@ -24,16 +24,34 @@ static int gb_cart_ready;
 
 static void gb_cart_keys(Tigr *bmp) {
     int held;
+    static int dbg = -1;
+    static uint8_t last_btn, last_dpad;
 
+    if (dbg < 0) dbg = getenv("GB_CART_DEBUG") != NULL;
     gb_keys_dpad = 0; gb_keys_btn = 0;
     if (tigrKeyHeld(bmp, TK_RIGHT)) gb_keys_dpad |= 0x01u;
     if (tigrKeyHeld(bmp, TK_LEFT))  gb_keys_dpad |= 0x02u;
     if (tigrKeyHeld(bmp, TK_UP))    gb_keys_dpad |= 0x04u;
     if (tigrKeyHeld(bmp, TK_DOWN))  gb_keys_dpad |= 0x08u;
-    held = tigrKeyHeld(bmp, 'X');    if (held) gb_keys_btn |= 0x01u;   /* A */
-    held = tigrKeyHeld(bmp, 'Z');    if (held) gb_keys_btn |= 0x02u;   /* B */
+    held = tigrKeyHeld(bmp, 'x') || tigrKeyHeld(bmp, 'X');
+    if (held) gb_keys_btn |= 0x01u;                                     /* A */
+    held = tigrKeyHeld(bmp, 'z') || tigrKeyHeld(bmp, 'Z');
+    if (held) gb_keys_btn |= 0x02u;                                     /* B */
     held = tigrKeyHeld(bmp, TK_SHIFT); if (held) gb_keys_btn |= 0x04u; /* Select */
     held = tigrKeyHeld(bmp, TK_RETURN); if (held) gb_keys_btn |= 0x08u; /* Start */
+    if (dbg) {
+        static unsigned fc;
+        fc++;
+        if (gb_keys_btn != last_btn || gb_keys_dpad != last_dpad ||
+            (fc % 60) == 0) {
+            printf("[cart] f=%u btn=%02X dpad=%02X x=%d ret=%d\n",
+                   fc, gb_keys_btn, gb_keys_dpad,
+                   tigrKeyHeld(bmp, 'x'), tigrKeyHeld(bmp, TK_RETURN));
+            fflush(0);
+            last_btn = gb_keys_btn;
+            last_dpad = gb_keys_dpad;
+        }
+    }
 }
 
 Tigr *frame(unsigned i) {
