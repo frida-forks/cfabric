@@ -160,6 +160,7 @@ void *cf_resolve_extern(const char *name) {
     if (sym != NULL) {
         return sym;
     }
+    fprintf(stderr, "cf_resolve: MISS '%s'\n", name);
     return NULL;
 }
 

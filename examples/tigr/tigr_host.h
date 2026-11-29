@@ -119,6 +119,10 @@ static char *tigr_build_source(const char *dir, const char *cart) {
     return tigr_build_source_opts(&o);
 }
 
+/* Hosts that implement keyboard state register these two functions with the
+ * JIT (cf_add_symbol) so carts can call tigrKeyHeld/KeyDown through the FFI.
+ * A host without keyboard support leaves them unresolved and the compile
+ * fails loudly instead of silently mis-branching. */
 static void *tigr_build_cart_opts(const struct tigr_build_opts *o) {
     char *src = tigr_build_source_opts(o);
     int rc;

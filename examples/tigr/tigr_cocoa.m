@@ -91,12 +91,74 @@ static void tigr_draw_image(CGContextRef ctx, CGRect rect, CGImageRef img) {
     tigr_draw_image(ctx, self.bounds, _img);
 }
 
+void host_key_set(int key, int down);
+static int host_tigr_key_from_event(NSEvent *e);
+
 - (void)keyDown:(NSEvent *)e {
     NSString *s = [e charactersIgnoringModifiers];
     if (s.length && ([s characterAtIndex:0] == 27 /* ESC */)) [NSApp terminate:nil];
+    host_key_set(host_tigr_key_from_event(e), 1);
+}
+
+- (void)keyUp:(NSEvent *)e {
+    host_key_set(host_tigr_key_from_event(e), 0);
 }
 
 @end
+
+/* ------------------------------------------------------------------ */
+/* Keyboard state, exposed to JIT'd carts via tigrKeyDown/tigrKeyHeld. These
+ * are host-side functions: the cart calls them through the FFI, and they are
+ * registered into the JIT with cf_add_symbol before compilation. 256 tigr
+ * keys (ASCII for characters, TK_* enumerators for specials). */
+static int g_kdown[256], g_kprev[256];
+
+void host_key_set(int key, int down) {
+    if (key > 0 && key < 256) g_kdown[key] = down != 0;
+}
+static void host_keys_frame(void) { memcpy(g_kprev, g_kdown, sizeof(g_kprev)); }
+
+/* Mac virtual-key codes -> tigr keys; characters fall through as ASCII. */
+static int host_tigr_key_from_event(NSEvent *e) {
+    NSString *s = [e charactersIgnoringModifiers];
+    switch ([e keyCode]) {
+    case 36: case 52: return  TK_RETURN;    /* Return / keypad Enter */
+    case 49:          return  TK_SPACE;
+    case 51:          return  TK_BACKSPACE;
+    case 48:          return  TK_TAB;
+    case 53:          return  TK_ESCAPE;
+    case 123:         return  TK_LEFT;
+    case 124:         return  TK_RIGHT;
+    case 125:         return  TK_UP;
+    case 126:         return  TK_DOWN;
+    case 54:          return  0;            /* compose/menu key: unmapped */
+    case 56: case 60: return  TK_SHIFT;
+    case 59: case 62: return  TK_CONTROL;
+    case 58: case 61: return  TK_ALT;
+    }
+    if (s.length) {
+        unichar c = [s characterAtIndex:0];
+        if (c > 0 && c < 256) return (int)c;   /* letters, digits, punctuation */
+    }
+    return 0;
+}
+
+int tigrKeyHeld(Tigr *bmp, int key) {
+    (void)bmp;
+    if (key <= 0 || key >= 256) return 0;
+    return g_kdown[key];
+}
+int tigrKeyDown(Tigr *bmp, int key) {
+    (void)bmp;
+    if (key <= 0 || key >= 256) return 0;
+    return g_kdown[key] && !g_kprev[key];
+}
+
+static int tigr_build_cart_register_keys(void) {
+    if (cf_add_symbol("tigrKeyHeld", (void *)tigrKeyHeld) != 0) return -1;
+    if (cf_add_symbol("tigrKeyDown", (void *)tigrKeyDown) != 0) return -1;
+    return 0;
+}
 
 /* ------------------------------------------------------------------ */
 
@@ -115,6 +177,7 @@ static void tigr_draw_image(CGContextRef ctx, CGRect rect, CGImageRef img) {
     Tigr *screen = g_frame((unsigned)(self.tick++));
     NSTimeInterval cost = [NSDate timeIntervalSinceReferenceDate] - t0;
     if (!screen) return;
+    host_keys_frame();
     [self.view setFramePixels:screen->pix width:screen->w height:screen->h];
 
     /* Live readout: fps is what the display achieves, "render" is what the
@@ -245,6 +308,10 @@ int main(int argc, char **argv) {
     opts.extra = extra; opts.n_extra = n_extra;
     opts.defines = defs; opts.n_defines = n_defs;
 
+    if (tigr_build_cart_register_keys() != 0) {
+        fprintf(stderr, "cannot register keyboard symbols\n");
+        return 1;
+    }
     g_frame = (frame_fn)tigr_build_cart_opts(&opts);
     if (!g_frame) return 1;
 

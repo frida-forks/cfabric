@@ -4980,16 +4980,34 @@ void cf_synth_program(void) {
         expect_tok(TOK_SEMI, "';' after global declaration");
     }
 
-    /* Convert any forward-declared but undefined cores into externs */
+    /* Convert any forward-declared but undefined cores into externs, and
+     * REMAP their call sites: a call node still referencing an undefined core
+     * has no emitted body to branch to -- it silently branched to garbage. */
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
-        if (!g_cf.cores[i].is_defined && find_extern(g_cf.cores[i].name) < 0) {
-            if (g_cf.extern_count < MAX_EXTERNS) {
-                ExternFn *ef = &g_cf.externs[g_cf.extern_count++];
-                memset(ef, 0, sizeof(*ef));
-                strncpy(ef->name, g_cf.cores[i].name, 63);
-                ef->ret_type   = g_cf.cores[i].ret_type;
-                ef->num_params = g_cf.cores[i].num_params;
-                for (uint8_t p = 0; p < ef->num_params; p++) ef->param_types[p] = g_cf.cores[i].param_types[p];
+        if (g_cf.cores[i].is_defined || find_extern(g_cf.cores[i].name) >= 0)
+            continue;
+        if (g_cf.extern_count >= MAX_EXTERNS) continue;
+        {
+            ExternFn *ef = &g_cf.externs[g_cf.extern_count++];
+            memset(ef, 0, sizeof(*ef));
+            strncpy(ef->name, g_cf.cores[i].name, 63);
+            ef->ret_type   = g_cf.cores[i].ret_type;
+            ef->num_params = g_cf.cores[i].num_params;
+            for (uint8_t p = 0; p < ef->num_params; p++) ef->param_types[p] = g_cf.cores[i].param_types[p];
+        }
+    }
+    if (g_cf.node_count > 0) {
+        for (uint32_t i = 0; i < g_cf.node_count; i++) {
+            Node *n = &g_cf.nodes[i];
+            if (n->op != OP_CORE_CALL && n->op != OP_CORE_TAIL) continue;
+            if (n->imm >= g_cf.core_count) continue;
+            if (g_cf.cores[n->imm].is_defined) continue;
+            {
+                int ei = find_extern(g_cf.cores[n->imm].name);
+                if (ei >= 0) {
+                    n->op = OP_EXTERN_CALL;   /* extern tail == plain call + epilogue */
+                    n->imm = (uint16_t)ei;
+                }
             }
         }
     }
