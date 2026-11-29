@@ -19,6 +19,7 @@
 
 typedef struct {
     char     name[64];
+    uint8_t  name_len;
     uint32_t body_off;  /* into s_macro_pool */
     uint32_t body_len;
     char     params[MAX_MACRO_PARAMS][32];
@@ -33,6 +34,29 @@ static char     s_macro_pool[MACRO_POOL_SIZE];
 static uint32_t s_macro_pool_used;
 static MacroDef s_macros[MAX_MACROS];
 static uint32_t s_macro_count;
+
+/* Open hash index over s_macros.  `find_macro` is called for every identifier
+ * in the source, so a linear scan is O(identifiers x macros): with Doom's ~1000
+ * headers macros that was most of the compile time.  Chains are index+1 (0 =
+ * empty) so the tables stay zero-initialised. */
+#define MACRO_HASH_SIZE 4096u
+static int32_t s_macro_head[MACRO_HASH_SIZE];
+static int32_t s_macro_next[MAX_MACROS];
+
+static uint32_t macro_hash(const char *name, size_t len) {
+    uint32_t h = 2166136261u;                 /* FNV-1a */
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint8_t)name[i];
+        h *= 16777619u;
+    }
+    return h & (MACRO_HASH_SIZE - 1u);
+}
+
+static void macro_index_insert(uint32_t idx) {
+    uint32_t b = macro_hash(s_macros[idx].name, s_macros[idx].name_len);
+    s_macro_next[idx] = s_macro_head[b];
+    s_macro_head[b] = (int32_t)idx + 1;
+}
 static uint32_t s_pp_out_pos;
 static uint8_t  s_vhdr_seen[16]; /* prevent duplicate virtual header injection */
 
@@ -55,10 +79,10 @@ static void pp_emit_str(const char *s) {
 }
 
 static int find_macro(const char *name, size_t len) {
-    for (uint32_t i = 0; i < s_macro_count; i++) {
-        if (strlen(s_macros[i].name) == len && memcmp(s_macros[i].name, name, len) == 0) {
-            return (int)i;
-        }
+    if (len == 0 || len >= sizeof(s_macros[0].name)) return -1;
+    for (int32_t e = s_macro_head[macro_hash(name, len)]; e; e = s_macro_next[e - 1]) {
+        const MacroDef *m = &s_macros[e - 1];
+        if (m->name_len == len && memcmp(m->name, name, len) == 0) return e - 1;
     }
     return -1;
 }
@@ -74,6 +98,8 @@ static void define_macro_fn(const char *name, const char *body,
         }
         idx = (int)s_macro_count++;
         memcpy(s_macros[idx].name, name, nlen + 1);
+        s_macros[idx].name_len = (uint8_t)nlen;
+        macro_index_insert((uint32_t)idx);
     }
     size_t blen = strlen(body);
     if (s_macro_pool_used + blen + 1 >= MACRO_POOL_SIZE) {
@@ -96,10 +122,23 @@ static void define_macro(const char *name, const char *body) {
     define_macro_fn(name, body, NULL, -1);
 }
 
+static void macro_index_unlink(uint32_t idx) {
+    uint32_t b = macro_hash(s_macros[idx].name, s_macros[idx].name_len);
+    int32_t *p = &s_macro_head[b];
+    while (*p && *p != (int32_t)idx + 1) p = &s_macro_next[*p - 1];
+    if (*p) *p = s_macro_next[idx];
+}
+
 static void undef_macro(const char *name) {
     int idx = find_macro(name, strlen(name));
-    if (idx >= 0) {
-        s_macros[idx] = s_macros[--s_macro_count];
+    if (idx < 0) return;
+    uint32_t last = --s_macro_count;
+    macro_index_unlink((uint32_t)idx);
+    if ((uint32_t)idx != last) {
+        /* swap-remove: move the last entry into the hole and re-index it */
+        s_macros[idx] = s_macros[last];
+        macro_index_unlink(last);
+        macro_index_insert((uint32_t)idx);
     }
 }
 
@@ -1037,6 +1076,7 @@ static int parse_escape(const char **pp, uint32_t line) {
 void cf_lex_and_preprocess(const char *src) {
     s_macro_count = 0;
     s_macro_pool_used = 0;
+    memset(s_macro_head, 0, sizeof(s_macro_head));
     s_pp_out_pos  = 0;
     memset(s_vhdr_seen, 0, sizeof(s_vhdr_seen));
     g_cf.tok_count = 0;
