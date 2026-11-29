@@ -6431,6 +6431,22 @@ void cf_synth_program(void) {
     for (uint32_t i = 0; i < g_cf.node_count; i++) {
         Node *n = &g_cf.nodes[i];
         int ei;
+        if (n->op == OP_CORE_ADDR && n->aux == 0) {
+            /* Address of a function that was declared but is not defined in
+             * this translation unit: in --link mode it lives in another TU
+             * (or libc), so treat it as an extern reference.  Emitting a
+             * fixup for it would patch the address of the *first* core in
+             * this TU instead -- which is why taking the address of an extern
+             * function used to yield that TU's code base. */
+            if (n->imm < 0 || n->imm >= (int32_t)g_cf.core_count) continue;
+            if (g_cf.cores[n->imm].is_defined) continue;
+            ei = find_extern(g_cf.cores[n->imm].name);
+            if (ei >= 0) {
+                n->aux = 1;
+                n->imm = (int32_t)ei;
+            }
+            continue;
+        }
         if (n->op != OP_CORE_CALL && n->op != OP_CORE_TAIL) continue;
         if (n->imm < 0 || n->imm >= (int32_t)g_cf.core_count) continue;
         if (g_cf.cores[n->imm].is_defined) continue;

@@ -95,6 +95,32 @@ extern int nobody_defines_this(int);
 int main(void) { return nobody_defines_this(1); }
 """
 
+# Taking the *address* of a function defined in another TU.  The frontend
+# emitted a fixup for the local declaration's core slot, so in link mode every
+# one of them patched to the code base of the defining TU (all calls ran the
+# first function).  Doom stores R_DrawColumn/R_DrawFuzzColumn in `colfunc`.
+FNADDR_A = r"""
+int f1(void) { return 1; }
+int f2(void) { return 2; }
+int f3(void) { return 3; }
+"""
+
+FNADDR_B = r"""
+#include <stdio.h>
+int f1(void);
+int f2(void);
+int f3(void);
+int (*g1)(void) = f1;              /* global init through the same path */
+int main(void) {
+    int (*p)(void) = f1;
+    int (*q)(void) = f2;
+    int (*r)(void) = &f3;
+    printf("%d%d%d %d%d%d %d %d\n", p(), q(), r(), g1(), q(), r(),
+           p != q, q != r);
+    return 0;
+}
+"""
+
 # Doom's renderer calls through `colfunc`, an extern *variable* of function
 # pointer type.  Emitting that as a direct call to the symbol `colfunc` used to
 # resolve to the variable's data address in link mode and jump into .data.
@@ -171,6 +197,22 @@ def main():
                 break
         else:
             print("  [PASS] call through an extern function-pointer variable")
+
+        # Address of an extern function: each pointer must keep its own
+        # identity and call the right TU's body (both link orders).
+        na = os.path.join(td, "na.c")
+        nb = os.path.join(td, "nb.c")
+        open(na, "w").write(FNADDR_A)
+        open(nb, "w").write(FNADDR_B)
+        for order in ((na, nb), (nb, na)):
+            r = run([CF, "--link"] + list(order))
+            if r.returncode != 0 or r.stdout.strip() != "123 123 1 1":
+                print("  [FAIL] address of an extern function: rc=%d out=%r err=%r"
+                      % (r.returncode, r.stdout.strip(), (r.stderr or "").strip()[:200]))
+                fails += 1
+                break
+        else:
+            print("  [PASS] addresses of extern functions are distinct and correct")
 
         # Block-scope extern objects (scalar and array) must alias the real ones.
         ea = os.path.join(td, "ea.c")

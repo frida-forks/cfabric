@@ -256,10 +256,11 @@ outlined-core lowering and the measured scaling.
 
 ### Real-code stress test: Doom
 
-**80 of 80** of doomgeneric's engine translation units compile on ARM64, and
-all 82 objects (engine + port) **link with 0 undefined symbols** — the linked
-engine runs Doom's real startup sequence and stops only when it asks for an
-IWAD. Getting there closed real C99 gaps found by running the frontend over 57k
+**80 of 80** of doomgeneric's engine translation units compile on ARM64, all
+82 objects (engine + port) **link with 0 undefined symbols**, and the linked
+engine **loads the shareware IWAD and plays** — title screen, attract demos,
+E1M1, textured walls/flats/sprites and the melt wipe, all drawn by the real
+renderer. Getting there closed real C99 gaps found by running the frontend over 57k
 lines of 1993-era code
 (block-scope enums, `register`, string literals in global initializers,
 `sizeof(*tbl)` in constants, nested local aggregate initializers,
@@ -276,13 +277,14 @@ make doom-wad && make doom-run DOOM_SRC=...        # run against shareware doom1
 ```
 
 With the shareware IWAD the linked engine initialises, loads the WAD, builds
-the BSP and **draws the title screen, ordering page and credits** (the headless
-port writes the framebuffer to a PPM). Running it also found and fixed three
-real miscompiles — unsized local arrays reserving no stack, calls through
-`extern` function-pointer variables jumping to the data symbol, and block-scope
-`extern` objects becoming uninitialised locals; see
-[`docs/doom.md`](docs/doom.md). The 3D view still renders black while the HUD,
-title screen and credits are pixel-correct — the last thing being chased.
+the BSP and plays the game (the headless port writes the framebuffer to a PPM
+at a chosen frame). Running it found and fixed four real miscompiles — unsized
+local arrays reserving no stack, calls through `extern` function-pointer
+variables jumping to the data symbol, block-scope `extern` objects becoming
+uninitialised locals, and the address of an `extern` function resolving to the
+defining TU's code base (which made every function-pointer constant in the
+renderer point at the first function of `r_draw.c`, hence a black 3D view);
+see [`docs/doom.md`](docs/doom.md).
 
 See [`docs/doom.md`](docs/doom.md) for the measured table, the construct-by-construct
 list, and the M1/M2/M3 path (varargs → linker → port).

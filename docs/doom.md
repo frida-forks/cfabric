@@ -1,9 +1,9 @@
 # Can CFabric compile Doom?
 
-Short answer: **Doom now compiles, links and runs its startup sequence.**
-All 80 engine translation units compile, all 82 objects (engine + port) link
-with 0 undefined symbols, and the linked engine executes until it asks for an
-IWAD — which this machine does not have. On ARM64/macOS:
+Short answer: **yes — Doom compiles, links, and plays.** All 80 engine
+translation units compile, all 82 objects (engine + port) link with 0 undefined
+symbols, and the linked engine loads the shareware IWAD, renders the title
+screen, runs the attract demos and plays E1M1. On ARM64/macOS:
 
 ```sh
 make doom-progress DOOM_SRC=/path/to/doomgeneric   # 80/80 compile
@@ -88,9 +88,9 @@ probing — and exits the way Doom does when no game data is found. That output
 is byte-identical to a clang build of the same 82 files, except the malloc'd
 zone address.
 
-Still missing for a playable game: an IWAD (`doom1.wad`) and a real port. The
-port above is a 12-line headless stub for the six `DG_*` hooks; a windowed one
-can use TIGR, which is already in `examples/tigr`.
+Without an IWAD that is as far as any Doom binary gets. With the shareware IWAD
+the headless port (`examples/doom/port_headless.c`) captures frames, so the
+next section is about what it actually draws.
 
 ## Running it: the shareware IWAD
 
@@ -102,9 +102,10 @@ make doom-wad      # wads/doom1.wad, 4,196,020 bytes, 1264 lumps, IWAD magic
 make doom-run DOOM_SRC=/path/to/doomgeneric
 ```
 
-`examples/doom/port_headless.c` is a headless port: it writes the framebuffer
-to `doom_frame.ppm` at frame 90 and exits. The linked engine runs Doom's whole
-startup against the real WAD:
+`examples/doom/port_headless.c` is a headless port: it pumps
+`doomgeneric_Tick()` and writes the framebuffer to `doom_frame.ppm` at a chosen
+frame (`-DDG_CAPTURE_FRAME=N`, default 90), then exits. The linked engine runs
+Doom's whole startup against the real WAD:
 
 ```
                            Doom Generic 0.1
@@ -127,11 +128,11 @@ I_InitGraphics: framebuffer: 640x400, RGBA 8888
 ```
 
 That is the whole WAD load, palette/texture/sprite/flat setup, status bar and
-video setup — then it **dies on the first level load** (SIGBUS).
+video setup; then the game starts and draws.
 
-### Three miscompiles found by running it (all fixed)
+### Four miscompiles found by running it (all fixed)
 
-Running the engine surfaced three real compiler bugs. None was a parse failure;
+Running the engine surfaced four real compiler bugs. None was a parse failure;
 all were silent miscompiles:
 
 **1. Unsized local arrays reserved no stack.** For `int a[] = { ... }` the
@@ -165,33 +166,49 @@ which is also what made the screen wipe look like it never completed. Block-
 scope `extern` objects (including arrays, e.g. `extern int forwardmove[2];`)
 are now registered as extern variables and alias the real object.
 
+**4. The address of an extern function resolved to the defining TU's base.**
+`r_main.c` stores renderers in function-pointer globals —
+`colfunc = basecolfunc = R_DrawColumn;` — and `r_things.c` assigns
+`fuzzcolfunc`/`transcolfunc` the same way. In link mode a file-scope
+declaration such as `void R_DrawFuzzColumn(void);` is a *core with no body*
+in this TU, so `OP_CORE_ADDR` emitted a fixup against that empty slot. The
+fixup patched `jit_buf + jit_offset`, and an undefined core's `jit_offset` is
+0 — every function-pointer constant in the engine became the address of the
+first function of the defining TU. Walls, planes and sprites all drew through
+whichever function sat at offset 0, so the 3D view came out black while the
+HUD (drawn by direct calls) was perfect. Nodes addressing an undefined core
+now remap to the link symbol by name (via the existing extern table), the same
+way undefined *call* nodes already did.
+
 Each is pinned by a test: `tests/programs/20_unsized_local_arrays.c` (all four
-backends, diffed against clang), and three cases in `tests/test_link.py`
-(extern function-pointer call in both link orders, block-scope extern
-scalar/array aliasing, undefined-symbol diagnostics).
+backends, diffed against clang), and four cases in `tests/test_link.py`
+(extern function-pointer call in both link orders, addresses of extern
+functions in both orders — including a global initializer — block-scope extern
+scalar/array aliasing, and undefined-symbol diagnostics).
 
 ### What it renders
 
 With the shareware IWAD the engine initialises, loads `doom1.wad`, builds the
-BSP (236 nodes on E1M1), starts a game and draws the title screen, the ordering
-page, the credits, and the full status bar (ammo, health, arms, face, armour,
-ammo counts). `examples/doom/port_headless.c` captures the framebuffer to a PPM
-so this is checkable rather than anecdotal:
+BSP (236 nodes on E1M1), runs the attract demos and plays the game. Everything
+is drawn by the real renderer: textured walls, floors and ceilings, sprites,
+the full status bar, and the melt screen wipe between pages.
+`examples/doom/port_headless.c` captures the framebuffer to a PPM so this is
+checkable rather than anecdotal:
 
-| run | screen | FNV-1a of the 640×400 RGB frame |
+| run (640×400 RGB capture) | screen | FNV-1a |
 |---|---|---|
-| `make doom-run` (frame 90) | title screen + status bar | `0860bf69` |
-| `-warp 1 1` (frame 150) | level view + status bar | `bf81a2b1` |
+| frame 30 | title screen (DOOM logo, marine, `id` logo) | `3945b019` |
+| frame 60 | melt wipe from the title into the attract demo | `13dc3051` |
+| frame 90 | attract demo in E1M1 | `40bc03a5` |
+| frame 200 | demo corridor, "YOU GOT THE SHOTGUN!" | `8db2d52d` |
+| frame 400 | "PICKED UP AN ARMOR BONUS", 200% armour | `3b05b325` |
+| `-warp 1 1`, frame 150 | E1M1 start room, nukage pit, corpse | `2add42b5` |
 
-**Open issue:** the 3D view renders black. Everything around it is correct —
-the BSP walk runs (arms are visible in the status bar, the face animates), the
-view parameters are right (`viewwidth=320`, `viewheight=168`, player at
-E1M1's start, `viewz=41`), and the HUD drawn from the same buffer is perfect —
-so this is inside the wall/plane drawing path (likely the lighting/colormap
-tables used by `R_DrawColumn`/`R_DrawSpan`, which are the only path that goes
-through `colormaps`). That is the next thing to chase.
+The renderer path is exercised end to end: `R_DrawColumn` (walls),
+`R_DrawSpan` (flats), `R_DrawMaskedColumn` (sprites), the light-level
+`colormaps` tables, and `f_wipe.c`'s column-major melt.
 
-## C99 varargs (ARM64)## C99 varargs (ARM64)## C99 varargs (ARM64)
+## C99 varargs (ARM64)
 
 `va_start`, `va_arg`, `va_end` and `va_copy` are implemented for ARM64/Darwin,
 in the callee. Two facts make it small:
