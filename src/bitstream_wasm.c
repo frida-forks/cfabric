@@ -269,6 +269,12 @@ static uint32_t s_bb_end[MAX_NODES];
 static uint32_t s_node_bb[MAX_NODES];
 static uint32_t s_lbl_bb[MAX_LABELS];
 static uint32_t s_nbb;
+static uint32_t s_br_depth;
+static int32_t  s_succ[MAX_NODES][2];
+static uint8_t  s_nsucc[MAX_NODES];
+static uint8_t  s_term[MAX_NODES];      /* 0 fall, 1 jmp, 2 cond, 3 ret/tail */
+static int32_t  s_term_node[MAX_NODES]; /* node index of the terminator, or -1 */
+static int32_t  s_cond_node[MAX_NODES]; /* branch node for a conditional BB */
 static uint16_t s_pargs[24];
 static int      s_npargs;
 static uint32_t s_cur_core_id;
@@ -365,6 +371,7 @@ static void emit_cond_zero(uint16_t w) {
 
 static void emit_branch(uint32_t bb, uint32_t target, uint32_t next, uint8_t cond_kind,
                         uint16_t a, uint16_t b, int32_t imm, uint8_t cc) {
+    (void)bb;
     /* state = cond ? target : next; br $dispatch */
     i32_const((int32_t)target);
     i32_const((int32_t)next);
@@ -380,12 +387,13 @@ static void emit_branch(uint32_t bb, uint32_t target, uint32_t next, uint8_t con
     }
     w8(W_SELECT);
     local_set(s_state_local);
-    w8(W_BR); wuleb(bb);
+    w8(W_BR); wuleb(s_br_depth);
 }
 static void emit_jump(uint32_t bb, uint32_t target) {
+    (void)bb;
     i32_const((int32_t)target);
     local_set(s_state_local);
-    w8(W_BR); wuleb(bb);
+    w8(W_BR); wuleb(s_br_depth);
 }
 static void restore_frame(void) {
     if (s_need_frame) { local_get(s_frame_local); global_set(0); }
@@ -763,10 +771,181 @@ static void emit_bb(uint32_t bb) {
     }
 }
 
+
+static void analyze_bbs(void) {
+    uint32_t b;
+    for (b = 0; b < s_nbb; b++) {
+        uint32_t i, last = 0xFFFFFFFFu;
+        Node *n = NULL;
+        int32_t next = (b + 1 < s_nbb) ? (int32_t)(b + 1) : -1;
+        s_nsucc[b] = 0; s_term[b] = 0; s_term_node[b] = -1; s_cond_node[b] = -1;
+        s_succ[b][0] = next; s_succ[b][1] = -1;
+        for (i = s_bb_start[b]; i < s_bb_end[b]; i++) {
+            if (g_cf.nodes[i].op == OP_LABEL) continue;
+            last = i;
+        }
+        if (last == 0xFFFFFFFFu) { s_nsucc[b] = 0; continue; }
+        n = &g_cf.nodes[last];
+        s_term_node[b] = (int32_t)last;
+        if (n->op == OP_JMP) {
+            s_term[b] = 1; s_nsucc[b] = 1;
+            s_succ[b][0] = (int32_t)s_lbl_bb[n->imm];
+        } else if (n->op == OP_RET || n->op == OP_CORE_TAIL) {
+            s_term[b] = 3; s_nsucc[b] = 0;
+        } else if (n->op == OP_BRZ || n->op == OP_BRNZ || n->op == OP_BR_CMP ||
+                   n->op == OP_BR_CMP_IMM || n->op == OP_BR_FCMP) {
+            s_term[b] = 2; s_nsucc[b] = 2;
+            s_succ[b][0] = (int32_t)s_lbl_bb[n->imm];
+            s_succ[b][1] = next;
+            s_cond_node[b] = (int32_t)last;
+        } else {
+            s_term[b] = 0; s_nsucc[b] = 1;
+            s_succ[b][0] = next;
+        }
+    }
+}
+
+static void emit_bb_body(uint32_t bb) {
+    uint32_t i;
+    int32_t stop = s_term_node[bb];
+    for (i = s_bb_start[bb]; i < s_bb_end[bb]; i++) {
+        if ((int32_t)i == stop) break;
+        if (g_cf.nodes[i].op == OP_LABEL) continue;
+        emit_value_node(&g_cf.nodes[i]);
+    }
+}
+
+static void emit_cond_i32(const Node *n) {
+    switch (n->op) {
+    case OP_BRZ:
+        get_wire(n->in0); w8(W_I64_EQZ); break;
+    case OP_BRNZ:
+        get_wire(n->in0); i64_const(0); w8(W_I64_NE); break;
+    case OP_BR_CMP:
+        get_wire(n->in0); get_wire(n->in1); w8(cc_cmp_op(n->aux)); break;
+    case OP_BR_CMP_IMM:
+        get_wire(n->in0); i64_const((int16_t)n->next); w8(cc_cmp_op(n->aux)); break;
+    case OP_BR_FCMP: {
+        int f32 = (g_cf.nodes[n->in0].flags & FLAG_F32) != 0;
+        get_wire(n->in0); get_wire(n->in1); w8(fcmp_op(n->aux, f32)); break;
+    }
+    default: w8(W_I32_CONST); wuleb(0); break;
+    }
+}
+
+static void emit_ret_node(const Node *n) {
+    if (n->in0 != WIRE_NONE) get_wire(n->in0);
+    restore_frame();
+    w8(W_RETURN);
+}
+
+/* Pattern: one natural loop whose header condition picks either a linear body
+ * chain that back-edges to the header, or a returning exit. Emits
+ *   loop
+ *     <header>; if (cond) { <body>; br 1 } else { <exit>; return }
+ *   end
+ * Returns 1 on success; otherwise the caller uses the generic dispatcher. */
+static int emit_simple_loop(void) {
+    uint32_t H;
+    if (s_nbb < 3) return 0;
+    for (H = 0; H < s_nbb; H++) {
+        int32_t s0, s1, body_entry, exit_bb, T = -1;
+        uint32_t chain[MAX_NODES], nchain = 0;
+        uint32_t k;
+        int32_t cur;
+        int swapped, body_first;
+        if (s_term[H] != 2) continue;
+        s0 = s_succ[H][0]; s1 = s_succ[H][1];
+        if (s0 < 0 || s1 < 0 || s0 == s1) continue;
+
+        for (swapped = 0; swapped < 2; swapped++) {
+            body_entry = swapped ? s1 : s0;
+            exit_bb    = swapped ? s0 : s1;
+            T = -1; nchain = 0; cur = body_entry;
+            while (cur >= 0) {
+                if ((uint32_t)cur == H) break;                 /* direct back edge */
+                if (cur == exit_bb) { nchain = 0; break; }     /* path hit the exit */
+                if ((uint32_t)cur >= s_nbb || nchain >= MAX_NODES) { nchain = 0; break; }
+                if (s_term[cur] == 3) { nchain = 0; break; }   /* body returns */
+                if (s_term[cur] == 2) { nchain = 0; break; }   /* nested branch */
+                chain[nchain++] = (uint32_t)cur;
+                if (s_succ[cur][0] == (int32_t)H) { T = cur; break; }
+                if (s_nsucc[cur] != 1) { nchain = 0; break; }
+                cur = s_succ[cur][0];
+            }
+            if (T < 0 || nchain == 0) continue;
+            if (s_term[(uint32_t)T] != 1) continue;            /* must jmp back */
+            body_first = (s0 == body_entry);
+            if (exit_bb < 0 || (uint32_t)exit_bb >= s_nbb) continue;
+            if (s_term[exit_bb] != 3) continue;                /* exit must return */
+            /* Prefix blocks must be a linear chain before H. */
+            {
+                int ok = 1;
+                for (k = 0; k < H; k++) {
+                    if ((int32_t)k == exit_bb) { ok = 0; break; }
+                    if ((int32_t)k == body_entry) { ok = 0; break; }
+                    if (s_term[k] == 2 || s_term[k] == 3) { ok = 0; break; }
+                    if (s_succ[k][0] != (int32_t)(k + 1)) { ok = 0; break; }
+                    { uint32_t j; for (j = 0; j < nchain; j++) if (chain[j] == k) { ok = 0; break; } }
+                    if (!ok) break;
+                }
+                /* Every block must be prefix, header, body, or exit. */
+                for (k = H + 1; k < s_nbb && ok; k++) {
+                    uint32_t j; int found = ((int32_t)k == exit_bb);
+                    for (j = 0; j < nchain; j++) if (chain[j] == k) found = 1;
+                    if (!found) ok = 0;
+                }
+                if (!ok) continue;
+            }
+
+            /* Emit. */
+            for (k = 0; k < H; k++) emit_bb_body(k);
+            w8(W_LOOP); w8(WT_EMPTY);
+            emit_bb_body(H);
+            emit_cond_i32(&g_cf.nodes[s_cond_node[H]]);
+            w8(W_IF); w8(WT_EMPTY);
+            if (body_first) {
+                for (k = 0; k < nchain; k++) emit_bb_body(chain[k]);
+                w8(W_BR); wuleb(1);                             /* loop */
+                w8(W_ELSE);
+                emit_bb_body((uint32_t)exit_bb);
+                emit_ret_node(&g_cf.nodes[s_term_node[exit_bb]]);
+            } else {
+                emit_bb_body((uint32_t)exit_bb);
+                emit_ret_node(&g_cf.nodes[s_term_node[exit_bb]]);
+                w8(W_ELSE);
+                for (k = 0; k < nchain; k++) emit_bb_body(chain[k]);
+                w8(W_BR); wuleb(1);                             /* loop */
+            }
+            w8(W_END);                                          /* if */
+            w8(W_END);                                          /* loop */
+            w8(W_UNREACHABLE);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Emit the block dispatcher and all BB bodies. */
 static void emit_dispatch(void) {
     uint32_t k;
     if (s_nbb == 0) { w8(W_UNREACHABLE); return; }
+    if (s_nbb >= 2 && s_nbb <= 6) {
+        /* Small state machines are cheaper with structured ifs than br_table;
+         * the BB code is one level inside the loop, so br $L has depth 1. */
+        i32_const(0); local_set(s_state_local);
+        w8(W_LOOP); w8(WT_EMPTY);
+        for (k = 0; k < s_nbb; k++) {
+            local_get(s_state_local); i32_const((int32_t)k); w8(W_I32_EQ);
+            w8(W_IF); w8(WT_EMPTY);
+            s_br_depth = 1;
+            emit_bb(k);
+            w8(W_END);
+        }
+        w8(W_END);
+        w8(W_UNREACHABLE);
+        return;
+    }
     if (s_nbb == 1) {
         /* Straight-line function: skip the FSM entirely (and let V8 inline). */
         uint32_t i;
@@ -795,6 +974,7 @@ static void emit_dispatch(void) {
      * ends first (innermost to outermost), then that BB's code, then loop. */
     for (k = s_nbb; k-- > 0; ) {
         w8(W_END);
+        s_br_depth = k;
         emit_bb(k);
     }
     w8(W_END);
@@ -933,7 +1113,8 @@ static void emit_function(const IPCore *core, int func_index) {
     }
 
     build_bbs(start, end);
-    emit_dispatch();
+    analyze_bbs();
+    if (!emit_simple_loop()) emit_dispatch();
     w8(W_END);
 }
 
