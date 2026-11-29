@@ -138,10 +138,22 @@ Compatibility envelope, measured rather than assumed:
 Compatibility was probed against freeware titles from GameBrew's GB homebrew
 list (run locally from /tmp, not vendored — licenses are mixed): Bomberman
 (T.M), Balloon Man (Johan MacLeod), Poke Da Mon (Mike Kasprzak), Q*bert
-(Paul Chinn) all boot to their title screens and respond to Start; Bomberman
-plays. Fixing **serial transfer timing** was what made these boot at all:
-they write 0xFF to SC during IO init, and completing the transfer instantly
-raised a serial interrupt at the wrong moment.
+(Paul Chinn) and BubbleFactory (Donald Hays) all boot to their title screens
+and respond to Start; Bomberman and BubbleFactory play. Three separate fixes
+were needed:
+
+- **serial transfer timing**: these 2000-era ROMs write 0xFF to SC during IO
+  init; completing the transfer instantly raised the interrupt at the wrong
+  moment.
+- **HALT wake ordering**: with IME set, waking from HALT must dispatch the
+  interrupt *before* executing the instruction after HALT. BubbleFactory's
+  main loop HALTs on a flag that its VBlank handler sets, so it never advanced.
+- **post-boot register file**: the documented DMG values at PC=0x0100
+  (LCDC=0x91, BGP=0xFC, OBP=0xFF, STAT bit 7). BubbleFactory only toggles LCDC
+  bits 7 and 1, so starting from LCDC=0 left the background permanently off.
+
+WanWan (Akino Hitoshi) is the remaining unresolved boot: it spins on the
+serial port.
 
 Vendored titles respect the license rule: Libbet (zlib) and blargg's suites
 (freely redistributable). Candidates without a clear license (µCity has no

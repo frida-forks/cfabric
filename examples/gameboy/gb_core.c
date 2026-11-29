@@ -1246,7 +1246,7 @@ static uint8_t mem_read8(uint16_t a) {
         if (a == 0xFF0Fu) return (uint8_t)(io[0x0Fu] | 0xE0u);
         if (a == 0xFF44u) return gb_ly;
         if (a == 0xFF41u)
-            return (uint8_t)((io[0x41] & 0x78u) | (gb_stat_mode()));
+            return (uint8_t)(0x80u | (io[0x41] & 0x78u) | (gb_stat_mode()));
         if (a == 0xFF00u) {                          /* joypad matrix */
             uint8_t sel = io[0], out = 0x0Fu;
             if (!(sel & 0x10u)) out &= (uint8_t)~gb_keys_dpad;   /* P14: directions */
@@ -1430,8 +1430,14 @@ static uint64_t gb_step(void) {
     uint32_t t;
     if (imePend) { rIME = 1; imePend = 0; }
     if (rHalted) {
-        if (IF_REG & IE_REG) rHalted = 0;           /* wake; executes the next instr */
-        else { cpu_tick(4); return gb_cyc; }
+        if (IF_REG & IE_REG) {
+            rHalted = 0;
+            /* With IME set, the wake dispatches the handler immediately; the
+             * pushed PC is the instruction after HALT. Executing that
+             * instruction first (as we used to) breaks games that HALT on a
+             * flag the VBlank handler updates. */
+            if (rIME) { gb_service(); return gb_cyc; }
+        } else { cpu_tick(4); return gb_cyc; }
     }
     s_cyc = 0;
     curOp = fetch8();
@@ -1488,6 +1494,19 @@ static void gb_reset(void) {
     for (i = 0; i < 0x80; i++) io[i] = 0;
     IF_REG = 0xE1; IE_REG = 0;
     apu_reset();
+    /* Documented DMG post-boot register file (Pan Docs, PC=0x0100). Games are
+     * allowed to rely on these; BubbleFactory, for example, only ever toggles
+     * LCDC bits 7 and 1 because it expects bit 0 (BG) to already be set. */
+    io[0x00] = 0x00;                     /* JOYP selects; reads add 0xC0 | 0x0F */
+    io[0x01] = 0x00;
+    io[0x02] = 0x7E;
+    io[0x40] = 0x91;                     /* LCDC: LCD+OBJ on, BG on, 0x9800/0x8000 */
+    io[0x42] = 0x00; io[0x43] = 0x00;    /* SCY, SCX */
+    io[0x45] = 0x00;                     /* LYC */
+    io[0x46] = 0xFF;                     /* DMA */
+    io[0x47] = 0xFC;                     /* BGP */
+    io[0x48] = 0xFF; io[0x49] = 0xFF;    /* OBP0, OBP1 */
+    io[0x4A] = 0x00; io[0x4B] = 0x00;    /* WY, WX */
     gb_cyc = 0;
     gb_ly = 0; gb_lline = 0; gb_vblank_fired = 0; gb_wly = 0;
     for (i = 0; i < 144; i++)

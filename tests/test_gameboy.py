@@ -126,8 +126,10 @@ def main():
         # golden frames: Libbet (freely licensed homebrew, roms/README.md)
         # boots, renders its copyright/title screens, and must hash identically
         # through both compilers, deterministically (CLI keys are all up).
-        for frames, want_hash in ((300, 0xc1b85b5d7fb20e92),
-                                  (600, 0x0d97c15248070ccc)):
+        # Re-pinned after the post-boot LCDC/BGP accuracy fix (the game relies
+        # on the documented DMG boot register file).
+        for frames, want_hash in ((300, 0x93e61d231f33e670),
+                                  (600, 0xa8ab17838d4268a0)):
             hc = run([cc_bin, "--rom", os.path.join(GB, "roms", "libbet.gb"),
                       "--frames", str(frames)])
             cf = run([cf_bin, "-I", GB, os.path.join(GB, "gb_cli.c"),
@@ -314,6 +316,26 @@ def main():
         tag = "PASS" if ok else "FAIL"
         print(f"  [{tag}] MBC3+RTC conformance ROM: rc={hc.returncode}/{cf.returncode} "
               f"(ROM-only control rc={neg_r.returncode}, want 1)")
+        if not ok:
+            print("         clang:", hc.stdout.strip()[:160])
+            print("         cfabric:", cf.stdout.strip()[:160])
+            fails += 1
+
+        # Boot/HALT regression (tests/gen_boot_rom.py): the documented DMG
+        # post-boot register file, and HALT wake ordering -- with IME set the
+        # VBlank handler must run before the instruction after HALT. The
+        # reverted HALT path makes this ROM print "Failed".
+        gen_boot = os.path.join(ROOT, "tests", "gen_boot_rom.py")
+        boot = os.path.join(td, "boottest.gb")
+        subprocess.run([sys.executable, gen_boot, boot], check=True,
+                       capture_output=True)
+        hc = run([cc_bin, "--rom", boot, "--cycles", "30000000"])
+        cf = run([cf_bin, "-I", GB, os.path.join(GB, "gb_cli.c"),
+                  "--rom", boot, "--cycles", "30000000"])
+        ok = (hc.returncode == cf.returncode == 0 and hc.stdout == cf.stdout)
+        tag = "PASS" if ok else "FAIL"
+        print(f"  [{tag}] boot registers + HALT wake ordering: "
+              f"rc={hc.returncode}/{cf.returncode}")
         if not ok:
             print("         clang:", hc.stdout.strip()[:160])
             print("         cfabric:", cf.stdout.strip()[:160])
