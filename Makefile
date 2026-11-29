@@ -47,7 +47,7 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test bench bench-rv64 bench-examples bench-compile demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm demo-gameboy-web demo-gameboy-web-serve doom-play fuzz
+.PHONY: all lib x64 clean test bench bench-rv64 bench-examples bench-compile demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm demo-gameboy-web demo-gameboy-web-serve doom-play bench-doom fuzz
 
 all: $(TARGET) $(LIB_TARGET)
 
@@ -190,6 +190,12 @@ bench-examples: all
 
 bench-compile: all
 	python3 bench/compile_matrix.py
+
+# Doom (82 TUs) compile-time / code-size row.  Needs a doomgeneric checkout.
+#   make bench-doom DOOM_SRC=/path/to/doomgeneric
+bench-doom: all
+	@test -n "$(DOOM_SRC)" || { echo "set DOOM_SRC=/path/to/doomgeneric"; exit 1; }
+	python3 bench/doom_matrix.py --doom "$(DOOM_SRC)"
 
 # --- TIGR demo (real 2D rasteriser, see examples/tigr/README.md) ---
 TIGR_DIR  := $(CURDIR)/examples/tigr
