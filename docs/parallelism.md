@@ -5,8 +5,11 @@ specifies how it exploits the other cores: **data-parallel `for` loops are
 automatically split across OS threads**, with no pragmas, no `-fopenmp`, no
 thread library in the source, and no new IR.
 
-Status: **phases 1–2 implemented** — `--parallel` parallelizes `raytracer.c`
-unmodified for a 4.61× speedup with byte-identical output; see §2.4 and §7.
+Status: **threads and RTL unroll shipped**, RV64 harts scaffolded but blocked.
+`--parallel` parallelizes `raytracer.c` unmodified for a 4.61× speedup with
+byte-identical output (§2.4, §7); the RTL target gets N datapath lanes from the
+same flag. The two backends' structural limits and the debugging notes for the
+RV64 livelock are in §8 and §9.
 
 ---
 
@@ -301,7 +304,7 @@ A parallel loop is a pure optimization, so the test is differential:
 | `--par-unroll=2,3,4,8` on a 37-trip loop | identical to serial (tail handled) |
 | `--verilog --parallel=1,2,4,8` | datapath grows 16→39→55→87 wires, Verilator-clean |
 | Bench kernels: the other 7 | not eligible (loop-carried deps), untouched |
-| `make test` | 245 PASS, 0 FAIL |
+| `make test` | 259 PASS, 0 FAIL |
 
 ### 7.3 Known limits (see §5)
 
@@ -363,7 +366,104 @@ is a one-line change once the livelock is found.
 
 ---
 
-## 8. References
+## 8. Open problems
+
+The two remaining axes are limited by the *backends*, not by the analysis. Both
+were built as single-FSM, single-memory-port targets, and neither can express
+concurrent work without a protocol change.
+
+**RTL (`--verilog`).** Each module exposes one external memory port
+(`mem_addr`/`mem_wdata`/`mem_we`/`mem_rdata`) and the FSM assumes `mem_rdata` is
+valid the cycle after the address is presented — there is no stall or ready
+handshake. Consequently:
+
+- N lanes cannot issue loads in the same cycle, which is why spatial unroll is
+  restricted to memory-free bodies;
+- N *module instances* would need an arbiter, and an arbiter is only correct if a
+  losing master can stall — which this FSM cannot;
+- the backend also has no cross-module call mechanism, so a body that calls
+  another function cannot be emitted at all.
+
+A general solution needs: a `mem_ready` input plus a stall state in the emitted
+FSM, a generated top-level that instantiates N replicas with a round-robin
+arbiter, and a call protocol between modules. That is a redesign of the module
+interface (and of the Verilator testbench), not a flag.
+
+**RV64 bare metal.** See §7.4: the stub and dispatcher are done and
+regression-tested, but a parallel region livelocks with no trap logged.
+
+**Coverage.** 2 of 9 benchmark kernels are eligible. The other seven (Collatz,
+the sieve, `fib`, both sudokus, both sorts) are loop-carried or recursion-bound:
+parallelising them is an algorithmic change, not a compiler one. More analysis
+will not move that number.
+
+---
+
+## 9. Hard-won details
+
+Notes for whoever picks this up. Every item below cost real time once.
+
+### 9.1 The RV64 bare-metal image is position-sensitive
+
+- Addresses in the `0x8000_xxxx` window **cannot** be built with `lui` alone:
+  `lui rd, 0x80000` sign-extends to `0xffffffff80000000`, so the access faults
+  on a `tval` of `0xffffffff80000200`. Build them as
+  `lui rd, 0x800` / `slli rd, rd, 8` / `addi rd, rd, low`
+  (`rv_emit_win_addr` in `src/bm_rv64.c`).
+- `add_fixup()` records the **current** emission offset, so it must be called
+  *before* the instruction pair it patches — not after.
+- A new PC-relative target needs its own `RFIX_*` kind. Do not smuggle it
+  through `RFIX_CORE_PCREL` with a fake core index: that indexes `g_cf.cores[]`
+  out of bounds and ASan reports a `BUS on unknown address`.
+- `put32` does not bound-check. When a size grows with `data_used`, an overflow
+  silently corrupts the compiler's own stack long before the post-hoc
+  `if (p > sizeof(stub))` runs. Use the checked writer.
+
+### 9.2 RISC-V encoding traps
+
+- `amoadd.w` is funct5 `00000`; funct5 `00001` is `amoswap.w`. They differ in
+  one bit and both run.
+- `llvm-objdump` needs `--mattr=+m,+a,+f,+d` to decode atomics; without it they
+  print as `<unknown>` and look like an encoding bug.
+- A `jal`/`bge`/`beqz` displacement is relative to *its own* instruction
+  address, and a "patch it later" site must remember the offset of the
+  instruction, not of the cursor after it — an off-by-4 there sends a woken hart
+  into a self-jump, which looks exactly like a hang.
+
+### 9.3 Debugging a JIT'd program that hangs
+
+- `qemu-system-riscv64 ... -d int -D log` distinguishes a spin (empty log) from
+  a fault loop (`fault_fetch`/`fault_store` with `epc`/`tval`). Both present as
+  "no output".
+- `-netlist` prints to **stderr**, and if the program is then *executed* natively
+  a bare-metal kernel dies on its first UART access — its stdout buffer is lost.
+  Use `--bare-metal` (which does not execute) when inspecting a bare-metal
+  netlist.
+- QEMU's RISC-V TCG is single-threaded: `-smp N` runs N harts, but never in
+  parallel. Timing cannot demonstrate a speedup; use an in-memory participation
+  record instead (§7.4).
+- Build with `cc -fsanitize=address -Isrc -Iinclude src/*.c` — it found the
+  out-of-bounds core-index read in seconds that `-d int` could not.
+
+### 9.4 Parallelization gotchas that already bit
+
+- Fold reductions with **their own operator**. Folding every partial with
+  `OP_ADD` silently corrupted the `xor_s` reduction in `sort_quick.c` (`ok=0`
+  with an identical hash).
+- Reject floating-point accumulators: regrouping FP addition changes the
+  rounding, so a "transparent" optimization would change printed output.
+- Outlined bodies need their own escaped-locals pre-scan. Relying on the stale
+  `s_escaped_names` from the previous function happened to work for one example
+  and crashed another with `cannot take address of non-lvalue`.
+- Recursive callees must be classified co-inductively (assume pure on a back
+  edge), or a self-recursive pure function like the raytracer's `shade()` is
+  mistaken for impure and silently disables the region.
+- The loop head must invalidate the wire cache; the cache describes one basic
+  block. Reusing it across a back edge produced code that never terminated.
+
+---
+
+## 10. References
 
 - Banerjee, U. *"Dependence Analysis for Supercomputing"*, Kluwer, 1988 —
   the affine index tests that R1 restricts to a constant-coefficient form.

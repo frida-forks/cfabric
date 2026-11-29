@@ -247,7 +247,10 @@ impure calls, FP reducers) are skipped silently rather than miscompiled.
 
 For the RTL target the same flag is **spatial** parallelism: `--verilog
 --parallel=N` emits N datapath lanes evaluated in one FSM state (HLS `UNROLL`),
-for straight-line memory-free loops.
+for straight-line memory-free loops. The RV64 bare-metal image has an
+SMP-capable boot stub and dispatcher, but the region path is not enabled yet —
+see [`docs/parallelism.md`](docs/parallelism.md) §7.4, §8 and §9 for what blocks
+it and what it cost to find out.
 See [`docs/parallelism.md`](docs/parallelism.md) for the dependence rules, the
 outlined-core lowering and the measured scaling.
 
