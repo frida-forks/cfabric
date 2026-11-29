@@ -97,7 +97,9 @@ Because indirect calls work, the **Game Boy emulator now runs as Wasm**: its
 blargg ROMs report "Passed" with byte-identical state hashes and cycle counts,
 dmg-acid2's 23,040 framebuffer bytes match the native JIT, and 600 frames take
 ~0.34 s in V8 (~1.6× the CFabric-native JIT, ~29× realtime).
-`make demo-gameboy-wasm` builds and runs it; see
+`make demo-gameboy-wasm` builds and runs it in Node, and `make
+demo-gameboy-web` builds the browser demo (canvas, WebAudio, keyboard,
+drag-and-drop ROMs) under [`examples/gameboy/web/`](examples/gameboy/web/); see
 [`examples/gameboy/README.md`](examples/gameboy/README.md#webassembly).
 
 Reproduce with `make bench-wasm`, `make bench-wasm-cfabric` and
@@ -222,7 +224,7 @@ make bench-rv64  # CFabric vs GCC vs Clang on RV64, bare-metal under QEMU
 make bench-examples  # examples/ end-to-end: compile + execution on all three ISAs
 ```
 
-See [`docs/architecture.md`](docs/architecture.md) for the IR, native tri-ISA register partition, and lowering specification, and [`docs/performance.md`](docs/performance.md) for full CFabric vs. TinyCC vs. Clang benchmarks.
+See [`docs/architecture.md`](docs/architecture.md) for the IR, native tri-ISA register partition, and lowering specification, [`docs/performance.md`](docs/performance.md) for full CFabric vs. TinyCC vs. Clang benchmarks, and [`docs/copy-and-patch.md`](docs/copy-and-patch.md) for how CFabric relates to copy-and-patch compilation.
 
 ## License
 

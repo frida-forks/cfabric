@@ -199,6 +199,32 @@ node gb_wasm.js build/gb_core.wasm roms/dmg-acid2.gb 120
 # hash=0x... fb=0x... frames=120 80.2ms
 ```
 
+### Browser demo
+
+`web/` is a complete front end for the Wasm module: canvas with the DMG palette,
+WebAudio (sample-accurate scheduling of the APU stream), keyboard input,
+drag-and-drop ROM loading, pause/mute, and a live FPS + state-hash readout. It
+imports the same `web/gb_wasm_api.js` loader the Node harness uses.
+
+```sh
+make demo-gameboy-web            # builds build/gb_core.wasm
+python3 -m http.server 8000      # from the repo root
+open http://localhost:8000/examples/gameboy/web/
+```
+
+The page fetches `build/gb_core.wasm` and the vendored Libbet ROM, runs one
+emulated frame per display frame (with a fixed-step accumulator so 120 Hz
+displays stay at 60 emulated fps), and schedules the ~738 stereo samples each
+frame ahead of `AudioContext.currentTime`. Frame budget is ~0.6 ms of emulation
+per 16.7 ms frame, so the page has ample headroom.
+
+The page has two query hooks: `?rom=<url>` picks another ROM and
+`?frames=N` runs N frames synchronously and draws (used by tests and for
+screenshots). `tests/test_gameboy_web.py` drives headless Chrome through
+`?frames=N` and asserts the browser reports the same state hash as the
+native CLI plus a byte-identical canvas `ImageData`; it skips cleanly when
+Chrome is unavailable.
+
 `gb_wasm.js` loads the ROM into the module's cart buffer (`gb_rom_store_addr`),
 runs N frames, and prints the same state hash the native CLI prints plus an
 FNV-1a over the framebuffer, so it can be diffed against `gb_cli --frames N`

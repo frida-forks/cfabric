@@ -46,7 +46,7 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test bench bench-rv64 bench-examples bench-compile demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm
+.PHONY: all lib x64 clean test bench bench-rv64 bench-examples bench-compile demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm demo-gameboy-web
 
 all: $(TARGET) $(LIB_TARGET)
 
@@ -95,6 +95,7 @@ test: all x64
 	python3 tests/test_ffi_surface.py
 	python3 tests/test_wasm.py
 	python3 tests/test_gameboy.py
+	python3 tests/test_gameboy_web.py
 
 bench: all
 	python3 bench/benchmark_vs_clang.py
@@ -165,6 +166,15 @@ tigr_cocoa: all examples/tigr/tigr_cocoa.m examples/tigr/tigr_host.h
 demo-juggler: tigr_cocoa
 	@echo "running the Juggler (ESC to quit)..."
 	./tigr_cocoa $(JUGGLER_PARTS) --cart examples/juggler/juggler_cart.c
+
+demo-gameboy-web: all
+	@mkdir -p build
+	./cfabric --wasm -o build/gb_core.wasm examples/gameboy/gb_core.c
+	@echo ""
+	@echo "Game Boy WebAssembly demo ready (build/gb_core.wasm)."
+	@echo "Serve the repo root, then open the page:"
+	@echo "  python3 -m http.server 8000"
+	@echo "  open http://localhost:8000/examples/gameboy/web/"
 
 demo-gameboy-wasm: all
 	@echo "building the Game Boy core to WebAssembly and running Libbet for 600 frames..."

@@ -1582,6 +1582,11 @@ uint64_t gb_state_hash(void) {
 /* A bounded cart buffer for hosts without malloc (the Wasm module). */
 static uint8_t gb_rom_store[1024 * 1024];
 
+/* Stereo scratch used by hosts that cannot pass a pointer of their own
+ * (the browser front end reads it straight out of Wasm linear memory). */
+#define GB_AUDIO_FRAMES 4096
+static int16_t gb_audio_buf[GB_AUDIO_FRAMES * 2];
+
 uint8_t *gb_rom_store_addr(void) { return gb_rom_store; }
 uint8_t *gb_vram_addr(void) { return vram; }
 uint8_t *gb_wram_addr(void) { return wram; }
@@ -1590,6 +1595,21 @@ uint8_t *gb_hram_addr(void) { return hram; }
 uint8_t *gb_io_addr(void) { return io; }
 uint8_t *gb_framebuffer_addr(void) { return &gb_fb[0][0]; }
 uint64_t gb_cycles(void) { return gb_cyc; }
+int16_t *gb_audio_buf_addr(void) { return gb_audio_buf; }
+
+/* Drain up to `frames` stereo samples into gb_audio_buf; returns the count. */
+int gb_audio_fill(int frames) {
+    if (frames > GB_AUDIO_FRAMES) frames = GB_AUDIO_FRAMES;
+    if (frames < 0) return 0;
+    return gb_audio_render(gb_audio_buf, frames);
+}
+
+/* Button bits: A=1, B=2, Select=4, Start=8.
+ * D-pad bits: Right=1, Left=2, Up=4, Down=8. */
+void gb_set_keys(uint32_t btn, uint32_t dpad) {
+    gb_keys_btn = (uint8_t)btn;
+    gb_keys_dpad = (uint8_t)dpad;
+}
 uint32_t gb_frame_bytes(void) { return 160u * 144u; }
 
 #endif /* GB_CORE_C */
