@@ -250,6 +250,7 @@ static const uint16_t tacPeriod[4] = { 1024, 16, 64, 256 };
 
 /* ---- serial capture ---- */
 static char     gb_serial[8192];
+static uint16_t serialTimer;                 /* T-cycles until transfer completes */
 static uint32_t gb_serial_len;
 
 /* ---- 8-bit register pointer table (index 6 = (HL), built at reset:
@@ -720,13 +721,14 @@ static void gb_write8(uint16_t a, uint8_t v) {
     if (a < 0xFF00u) { oam[a - 0xFE00u] = v; return; }
     if (a < 0xFF80u) {
         if (a == 0xFF02u) {
-            if (v & 0x80u) {                        /* serial transfer: capture */
-                if (gb_serial_len < sizeof(gb_serial) - 1)
-                    gb_serial[gb_serial_len++] = (char)io[1];
-                gb_serial[gb_serial_len] = 0;
-                IF_REG = (uint8_t)(IF_REG | 0x08u);
-                io[2] = (uint8_t)(v & 0x7Fu);
-            } else io[2] = v;
+            io[2] = v;
+            if (v & 0x80u) {
+                /* Internal clock: 8192 Hz, 8 bits -> ~4096 T-cycles. The byte
+                 * is captured and the serial IRQ raised when the transfer
+                 * completes, not on the write -- boot-time writes of 0xFF to
+                 * the IO area start a real transfer on hardware too. */
+                serialTimer = 4096;
+            }
             return;
         }
         if (a == 0xFF04u) { divCnt = 0; return; }   /* writing DIV resets it */
@@ -752,6 +754,16 @@ static void gb_tick(uint32_t cycles) {
     uint32_t period, left = cycles;
     divCnt = (uint16_t)(divCnt + cycles);
     while (left--) gb_ppu_cycle();
+    if (serialTimer) {
+        if (cycles >= serialTimer) {
+            serialTimer = 0;
+            if (gb_serial_len < sizeof(gb_serial) - 1)
+                gb_serial[gb_serial_len++] = (char)io[1];
+            gb_serial[gb_serial_len] = 0;
+            IF_REG = (uint8_t)(IF_REG | 0x08u);
+            io[2] = (uint8_t)(io[2] & 0x7Fu);
+        } else serialTimer = (uint16_t)(serialTimer - cycles);
+    }
     if (!(io[7] & 4u)) {
         if (timaReload) {
             if (cycles >= timaReload) { tima = tma; timaReload = 0; }
@@ -881,6 +893,7 @@ static void gb_reset(void) {
     gb_keys_btn = 0; gb_keys_dpad = 0;
     gb_serial_len = 0;
     gb_serial[0] = 0;
+    serialTimer = 0;
 }
 
 static uint8_t serial_has(const char *word) {

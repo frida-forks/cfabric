@@ -80,6 +80,15 @@ Compatibility envelope, measured rather than assumed:
 | CGB-only titles | won't run (DMG mode only; CGB-enhanced-but-DMG-compatible titles boot in DMG mode) |
 | Audio (APU) | stub: registers read back, no synthesis |
 | Mid-frame PPU register effects | scanline accuracy (documented) |
+| Serial transfers | timed (~4096 T-cycles, captured on completion) — required by 2000-era homebrew that writes 0xFF to the IO area at boot |
+
+Compatibility was probed against freeware titles from GameBrew's GB homebrew
+list (run locally from /tmp, not vendored — licenses are mixed): Bomberman
+(T.M), Balloon Man (Johan MacLeod), Poke Da Mon (Mike Kasprzak), Q*bert
+(Paul Chinn) all boot to their title screens and respond to Start; Bomberman
+plays. Fixing **serial transfer timing** was what made these boot at all:
+they write 0xFF to SC during IO init, and completing the transfer instantly
+raised a serial interrupt at the wrong moment.
 
 Vendored titles respect the license rule: Libbet (zlib) and blargg's suites
 (freely redistributable). Candidates without a clear license (µCity has no

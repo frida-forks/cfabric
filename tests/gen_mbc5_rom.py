@@ -19,6 +19,10 @@ def build():
     fixups = []
 
     def emit(b): code.extend(b)
+    def jp(label):
+        pos = len(code)
+        emit([0xC2, 0, 0])      # JP NZ -- these replace out-of-range JR NZ
+        fixups.append((pos + 1, label, -1))     # absolute 16-bit fixup
     def jr(cc, label):
         pos = len(code)
         emit([(0x18 if cc == 8 else 0x20 + cc * 8), 0])
@@ -26,6 +30,9 @@ def build():
     def send(text):
         for ch in text:
             emit([0x3E, ord(ch), 0xE0, 1, 0x3E, 0x81, 0xE0, 2])
+            # wait for the transfer to complete (SC bit7 clears on hardware
+            # after ~4096 cycles): ldh a,(2); and $80; jr nz,-5
+            emit([0xF0, 2, 0xE6, 0x80, 0x20, 0xFA])
 
     emit([0x06, 1])                                  # ld b,1
     labels['loop'] = len(code)
@@ -38,7 +45,7 @@ def build():
     emit([0x78])                                     # ld a,b
     emit([0xC6, 0xA0])                               # add 0xA0
     emit([0xB9])                                     # cp c
-    jr(0, 'bad')
+    jp('bad')
     emit([0x04])                                     # inc b
     emit([0x78])                                     # ld a,b
     emit([0xFE, 8])                                  # cp 8
@@ -48,7 +55,7 @@ def build():
     emit([0xEA, 0x00, 0x20])                         # ld [0x2000],a
     emit([0xFA, 0x00, 0x40])
     emit([0xFE, 0xA0])
-    jr(0, 'bad')
+    jp('bad')
 
     emit([0x3E, 0x0A])                               # RAM enable
     emit([0xEA, 0x00, 0x00])
@@ -62,12 +69,12 @@ def build():
     emit([0xEA, 0x00, 0xA0])                         # [A000] = 0x22
     emit([0xFA, 0x00, 0xA0])
     emit([0xFE, 0x22])
-    jr(0, 'bad')
+    jp('bad')
     emit([0xAF])                                     # back to RAM bank 0
     emit([0xEA, 0x00, 0x40])
     emit([0xFA, 0x00, 0xA0])
     emit([0xFE, 0x11])
-    jr(0, 'bad')
+    jp('bad')
 
     send("Passed\n")
     emit([0x18, 0xFE])                               # idle
@@ -79,6 +86,10 @@ def build():
     base = 0x200
     for operand, label, nxt in fixups:
         target = base + labels[label]
+        if nxt < 0:
+            code[operand] = target & 0xFF
+            code[operand + 1] = (target >> 8) & 0xFF
+            continue
         off = target - (base + nxt)
         assert -128 <= off <= 127, (label, off)
         code[operand] = off & 0xFF
