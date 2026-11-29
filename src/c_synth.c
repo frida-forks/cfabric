@@ -4487,6 +4487,43 @@ static void synth_stmt(void) {
 /* ============================================================================
  * Mini `addr_taken` Escape Prescan for Function Body
  * ============================================================================ */
+/* Tokens allowed inside a cast's parenthesized specifier, beyond the keyword
+ * set covered by is_type_start: pointers and array suffixes. Nested parens
+ * (function-pointer casts like `(void(*)(void))&f`) bail out to the old
+ * decision -- conservative either way. */
+static bool parens_are_cast(uint32_t close) {
+    /* Walk back to the matching '('. */
+    uint32_t open = close;
+    int depth = 0, steps = 0;
+    for (;;) {
+        if (open == 0 || steps++ > 64) return false;
+        uint16_t k = g_cf.tokens[open].kind;
+        if (k == TOK_RPAREN) depth++;
+        else if (k == TOK_LPAREN) {
+            depth--;
+            if (depth == 0) break;
+        }
+        open--;
+    }
+    if (open + 1 >= close) return false;
+    /* Everything between the parens must look like a type: specifiers via
+     * is_type_start (keywords or typedefs), pointers, array suffixes, and
+     * struct/union/enum tags. */
+    for (uint32_t i = open + 1; i < close; i++) {
+        uint16_t k = g_cf.tokens[i].kind;
+        if (k == TOK_LPAREN) return false;
+        if (is_type_start(i)) continue;
+        if (k == TOK_STAR || k == TOK_LBRACK || k == TOK_RBRACK ||
+            k == TOK_INT) continue;
+        if (k == TOK_IDENT && i > open + 1 &&
+            (g_cf.tokens[i - 1].kind == TOK_KW_STRUCT ||
+             g_cf.tokens[i - 1].kind == TOK_KW_UNION ||
+             g_cf.tokens[i - 1].kind == TOK_KW_ENUM)) continue;
+        return false;
+    }
+    return true;
+}
+
 static void prescan_escaped_locals(uint32_t body_tok) {
     s_escaped_count = 0;
     uint32_t p = body_tok;
@@ -4496,10 +4533,13 @@ static void prescan_escaped_locals(uint32_t body_tok) {
         if (k == TOK_LBRACE) depth++;
         else if (k == TOK_RBRACE) { depth--; if (depth == 0) break; }
         else if (k == TOK_AMP && g_cf.tokens[p + 1].kind == TOK_IDENT) {
-            /* Unary '&ident': check predecessor isn't an expression end (binary &) */
+            /* Unary '&ident': check predecessor isn't an expression end. A
+             * preceding ')' is *either* binary `(expr) & x` *or* a cast like
+             * `(void *)&x`; decide by whether the parens enclose a type. */
             uint16_t prev = (p > 0) ? g_cf.tokens[p - 1].kind : TOK_SEMI;
             bool is_unary = (prev != TOK_IDENT && prev != TOK_INT && prev != TOK_CHAR &&
-                             prev != TOK_RPAREN && prev != TOK_RBRACK);
+                             prev != TOK_FLOAT && prev != TOK_RBRACK);
+            if (prev == TOK_RPAREN) is_unary = parens_are_cast(p - 1);
             if (is_unary && s_escaped_count < 64) {
                 char name[48];
                 tok_ident_str(&g_cf.tokens[p + 1], name, sizeof(name));

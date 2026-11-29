@@ -89,6 +89,7 @@ test: all
 	python3 tests/test_tigr.py
 	python3 tests/test_juggler.py
 	python3 tests/test_2d_arrays.py
+	python3 tests/test_ffi_surface.py
 
 bench: all
 	python3 bench/benchmark_vs_clang.py

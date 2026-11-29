@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""FFI surface audit: the compiler's libc facade must stay consistent.
+
+CFabric has no stdlib implementation; it has two hand-maintained lists that
+must agree:
+
+  * the virtual headers emitted by src/c_lexer.c (extern declarations), and
+  * the pre-bound dlsym-avoiding table in src/runtime.c.
+
+The getenv bug was exactly this drift: a libc function absent from the headers
+compiled through an implicit zero-parameter signature and segfaulted at
+runtime. This audit makes that class of failure a test failure instead.
+
+Checks:
+  1. every pre-bound name is declared in the virtual headers (table ⊆ headers);
+  2. every declared non-intrinsic function actually resolves on this host --
+     a generated probe references each as a value, so an unresolvable symbol
+     fails at COMPILE time with CFabric's clear error, not at runtime;
+  3. advisory coverage report: declared functions never exercised anywhere in
+     tests/, so untested surface is visible at a glance.
+"""
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# Math functions c_synth.c turns into pure ops instead of extern calls; they
+# are intrinsics, not symbols, so the value-reference probe skips them.
+INTRINSICS = {"sqrt", "sqrtf", "fabs", "fabsf", "floor", "floorf", "abs"}
+
+
+def find_in(path, pattern):
+    with open(path) as f:
+        return re.findall(pattern, f.read())
+
+
+def declared_functions():
+    """extern declarations from the lexer's virtual-header strings."""
+    names = {}
+    lexer = os.path.join(ROOT, "src", "c_lexer.c")
+    for lit in find_in(lexer, r'"extern[^"]*?"'):
+        decl = lit.strip('"').rstrip().rstrip(";")
+        if "(" not in decl:
+            continue
+        head = decl[: decl.index("(")].strip()
+        m = re.match(r"^extern\s+(.*)$", head)
+        if not m:
+            continue
+        toks = re.split(r"[\s\*]+", m.group(1).strip())
+        name = toks[-1] if toks else None
+        if name and re.match(r"^[A-Za-z_]\w*$", name):
+            names[name] = decl.replace("\\n", "")
+    return names
+
+
+def prebound_names():
+    runtime = os.path.join(ROOT, "src", "runtime.c")
+    return set(find_in(runtime, r'strcmp\(name, "([A-Za-z_]\w*)"\)'))
+
+
+def exercised_names():
+    """names mentioned anywhere in tests/ or bench/ (rough call coverage)."""
+    blob = []
+    for base in ("tests", "bench"):
+        for r, _, files in os.walk(os.path.join(ROOT, base)):
+            for fn in files:
+                if fn.endswith((".c", ".py")):
+                    with open(os.path.join(r, fn), errors="ignore") as f:
+                        blob.append(f.read())
+    return "\n".join(blob)
+
+
+def main():
+    print("\n=== FFI surface audit ===")
+    header, table = declared_functions(), prebound_names()
+    print(f"  virtual-header externs: {len(header)}   pre-bound: {len(table)}   "
+          f"intrinsics: {len(INTRINSICS)}")
+    fails = 0
+
+    # 1. table ⊆ headers
+    drift = sorted(table - set(header))
+    if drift:
+        print(f"  [FAIL] pre-bound but never declared: {', '.join(drift)}")
+        fails += 1
+    else:
+        print("  [PASS] every pre-bound function is declared in the headers")
+
+    # 2. compile-time resolution probe (skip intrinsics: they are pure ops)
+    probe_lines = ["#include <stdio.h>", "#include <stdlib.h>", "#include <string.h>",
+                   "#include <math.h>", "#include <time.h>", "#include <stdint.h>",
+                   "int main(void) {"]
+    funcs = sorted(n for n in header if n not in INTRINSICS)
+    for i, n in enumerate(funcs):
+        probe_lines.append(f"    void *p{i} = (void *){n}; if (p{i} == 0) return {i + 1};")
+    probe_lines.append("    return 0;\n}")
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "probe.c")
+        with open(src, "w") as f:
+            f.write("\n".join(probe_lines))
+        r = subprocess.run([os.path.join(ROOT, "cfabric"), src],
+                           capture_output=True, text=True, cwd=ROOT)
+        if r.returncode != 0:
+            print(f"  [FAIL] unresolved or unreferenceable declaration: "
+                  f"{(r.stderr or r.stdout).strip()[:400]}")
+            fails += 1
+        else:
+            print(f"  [PASS] all {len(funcs)} non-intrinsic declarations resolve "
+                  "on this host (compile-time probe)")
+
+    # 3. coverage (advisory)
+    used = exercised_names()
+    quiet = sorted(n for n in header if not re.search(r"\b%s\b" % n, used))
+    if quiet:
+        print(f"  note: {len(quiet)} declared functions are not exercised by any "
+              f"test: {', '.join(quiet)}")
+    else:
+        print("  note: every declared function is exercised by at least one test")
+
+    if fails:
+        print(f"\nFFI audit: {fails} failure(s)")
+        return 1
+    print("  FFI surface consistent")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
