@@ -96,6 +96,29 @@ def main():
                       cf.stdout.strip()[:160])
                 fails += 1
 
+        # MBC5 conformance: synthetic 128 KB cart (tests/gen_mbc5_rom.py) --
+        # 9-bit bank write path, bank-0 selectability, 2 cart-RAM banks. The
+        # ROM-only negative control must FAIL, proving the test is live.
+        gen = os.path.join(ROOT, "tests", "gen_mbc5_rom.py")
+        mbc5 = os.path.join(td, "mbc5.gb")
+        subprocess.run([sys.executable, gen, mbc5], check=True, capture_output=True)
+        neg = os.path.join(td, "mbc5_romonly.gb")
+        blob = bytearray(open(mbc5, "rb").read())
+        blob[0x147] = 0x00
+        with open(neg, "wb") as f:
+            f.write(blob)
+        hc = run([cc_bin, "--rom", mbc5, "--cycles", "50000000", "--quiet"])
+        cf = run([cf_bin, "-I", GB, os.path.join(GB, "gb_cli.c"),
+                  "--rom", mbc5, "--cycles", "50000000", "--quiet"])
+        neg_r = run([cc_bin, "--rom", neg, "--cycles", "2000000", "--quiet"])
+        ok = (hc.returncode == cf.returncode == 0 and hc.stdout == cf.stdout
+              and neg_r.returncode == 1)
+        tag = "PASS" if ok else "FAIL"
+        print(f"  [{tag}] MBC5 conformance ROM: rc={hc.returncode}/{cf.returncode} "
+              f"(ROM-only control rc={neg_r.returncode}, want 1)")
+        if not ok:
+            fails += 1
+
         # determinism: the timing suite hashes identically twice, JIT-to-JIT
         once = run([cf_bin, "-I", GB, os.path.join(GB, "gb_cli.c"),
                     "--rom", os.path.join(GB, "roms", "instr_timing.gb"),

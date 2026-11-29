@@ -49,14 +49,16 @@ static uint16_t gb_trace_n;
 /* ---- memory ---- */
 static uint8_t *gb_rom;                      /* cart bytes, borrowed */
 static uint32_t gb_rom_size;
-static uint8_t  romBank;                     /* MBC1 bank for 0x4000-0x7FFF */
+static uint8_t  cartType;                    /* 0 ROM-only, 1 MBC1, 5 MBC5 */
+static uint16_t romBank;                     /* bank mapped at 0x4000 (9-bit on MBC5) */
+static uint8_t  eramBank;                    /* cart RAM bank (MBC5, 4 banks = 32 KB) */
 static uint8_t  vram[8192];
 static uint8_t  wram[8192];
 static uint8_t  oam[160];
 static uint8_t  hram[128];                   /* FF80-FFFF; hram[127] = IE */
 static uint8_t  io[0x80];                    /* FF00-FF7F */
-static uint8_t  eram[8192];                  /* cart RAM at A000-BFFF */
-static uint8_t  ramEnabled;                  /* MBC1 RAM gate */
+static uint8_t  eram[4 * 8192];              /* cart RAM at A000-BFFF, 4 banks */
+static uint8_t  ramEnabled;                  /* RAM enable gate (0x0A) */
 static uint64_t gb_cyc;                      /* total T-cycles executed */
 
 #define IF_REG  io[0x0F]
@@ -667,7 +669,7 @@ static uint8_t gb_read8(uint16_t a) {
     if (a < 0x8000u) return rom_bank_base(romBank)[a - 0x4000u];
     if (a < 0xA000u) return vram[a - 0x8000u];
     if (a < 0xC000u) {
-        if (ramEnabled) return eram[a - 0xA000u];
+        if (ramEnabled) return eram[(uint32_t)eramBank * 8192u + (a - 0xA000u)];
         return 0xFFu;
     }
     if (a < 0xFE00u) return wram[a - 0xC000u];      /* 0xC000-0xFDFF + echo region */
@@ -693,17 +695,25 @@ static uint8_t gb_read8(uint16_t a) {
 }
 
 static void gb_write8(uint16_t a, uint8_t v) {
-    if (a < 0x8000u) {                              /* MBC1 control */
-        if (a <= 0x1FFFu)      ramEnabled = (uint8_t)((v & 0x0Fu) == 0x0Au);
-        else if (a >= 0x2000u && a <= 0x3FFFu) {
-            uint8_t b = (uint8_t)(v & 0x1Fu);
-            romBank = b ? b : 1;
+    if (a < 0x8000u) {                              /* mapper control */
+        if (cartType == 5) {                        /* MBC5 */
+            if (a < 0x2000u) ramEnabled = (uint8_t)((v & 0x0Fu) == 0x0Au);
+            else if (a < 0x3000u) romBank = (uint16_t)((romBank & 0x100u) | v);
+            else if (a < 0x4000u) romBank = (uint16_t)((romBank & 0xFFu) | ((uint16_t)(v & 1u) << 8));
+            else if (a < 0x6000u) eramBank = (uint8_t)(v & 3u);
+            /* bank 0 is selectable on MBC5 (unlike MBC1) */
+        } else if (cartType == 1) {                 /* MBC1 */
+            if (a < 0x2000u) ramEnabled = (uint8_t)((v & 0x0Fu) == 0x0Au);
+            else if (a >= 0x2000u && a <= 0x3FFFu) {
+                uint8_t b = (uint8_t)(v & 0x1Fu);
+                romBank = b ? b : 1;
+            }
         }
         return;
     }
     if (a < 0xA000u) { vram[a - 0x8000u] = v; return; }
     if (a < 0xC000u) {
-        if (ramEnabled) eram[a - 0xA000u] = v;
+        if (ramEnabled) eram[(uint32_t)eramBank * 8192u + (a - 0xA000u)] = v;
         return;
     }
     if (a < 0xFE00u) { wram[a - 0xC000u] = v; return; }
@@ -834,9 +844,18 @@ static uint64_t gb_step(void) {
 
 /* ---- lifecycle ---- */
 static void gb_attach_rom(uint8_t *bytes, uint32_t size) {
+    uint8_t t;
     gb_rom = bytes;
     gb_rom_size = size;
     romBank = 1;
+    cartType = 0;
+    if (size > 0x0148u) {
+        t = bytes[0x0147];
+        if (t >= 0x01 && t <= 0x03) cartType = 1;            /* MBC1 */
+        else if (t >= 0x19 && t <= 0x1E) cartType = 5;       /* MBC5 */
+        /* MBC2 (0x05/0x06) and MBC3 (0x0F-0x13) are not emulated: the ROM
+         * still boots with no banking (banks fold to the first 32 KB). */
+    }
 }
 
 static void gb_reset(void) {

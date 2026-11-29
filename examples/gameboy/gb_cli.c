@@ -81,6 +81,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--press-len") == 0 && i + 1 < argc) press_len = atol(argv[++i]);
         else if (strcmp(argv[i], "--press-every") == 0 && i + 1 < argc) press_every = atol(argv[++i]);
         else if (strcmp(argv[i], "--quiet") == 0) quiet = 1;
+        else if (strcmp(argv[i], "--trace") == 0 && i + 1 < argc) gb_trace_left = (uint32_t)atol(argv[++i]);
         else { printf("usage: gb_cli --rom x.gb [--cycles N | --frames N] [--ppm out.ppm] [--quiet]\n"); return 3; }
     }
     if (!rom) { printf("usage: gb_cli --rom x.gb\n"); return 3; }
@@ -121,6 +122,15 @@ int main(int argc, char **argv) {
                gb_state_hash(), gb_cyc, v);
         printf("lcdc=%02X stat=%02X ly=%d lyc=%02X scy=%02X ie=%02X keybtn=%02X keysel=%02X\n",
                io[0x40], io[0x41], gb_ly, io[0x45], io[0x42], IE_REG, gb_keys_btn, io[0]);
+        if (gb_trace_n) {
+            uint32_t ti2, st3 = (gb_trace_n > 64) ? (gb_trace_n - 64) : 0;
+            printf("trace:");
+            for (ti2 = st3; ti2 < gb_trace_n; ti2++) {
+                if ((ti2 - st3) % 8 == 0) printf("\n");
+                printf("%04X/%02X ", gb_trace_pc[ti2 & 255], gb_trace_op[ti2 & 255]);
+            }
+            printf("\n");
+        }
         printf("final pc=0x%04X sp=0x%04X a=%02X f=%02X b=%02X c=%02X hl=%02X%02X if=%02X ie=%02X ime=%d halted=%d serial_len=%u\n",
                rPC, rSP, rA, rF, rB, rC, rH, rL, IF_REG, IE_REG, rIME, rHalted, gb_serial_len);
     }

@@ -75,7 +75,8 @@ Compatibility envelope, measured rather than assumed:
 | :--- | :--- |
 | ROM-only (32 KB) | works (Libbet) |
 | MBC1 with banking + cart RAM | works (blargg's 64 KB suites) |
-| MBC5 / MBC3 / RTC | **not emulated** |
+| MBC5 (9-bit banks, 32 KB cart RAM) | works — pinned by a synthetic 128 KB conformance ROM with a ROM-only negative control |
+| MBC3 / RTC | **not emulated** |
 | CGB-only titles | won't run (DMG mode only; CGB-enhanced-but-DMG-compatible titles boot in DMG mode) |
 | Audio (APU) | stub: registers read back, no synthesis |
 | Mid-frame PPU register effects | scanline accuracy (documented) |
