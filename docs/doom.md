@@ -129,10 +129,10 @@ I_InitGraphics: framebuffer: 640x400, RGBA 8888
 That is the whole WAD load, palette/texture/sprite/flat setup, status bar and
 video setup — then it **dies on the first level load** (SIGBUS).
 
-### Two miscompiles found by running it (both fixed)
+### Three miscompiles found by running it (all fixed)
 
-Running the engine surfaced two real compiler bugs. Neither was a parse
-failure; both were silent miscompiles:
+Running the engine surfaced three real compiler bugs. None was a parse failure;
+all were silent miscompiles:
 
 **1. Unsized local arrays reserved no stack.** For `int a[] = { ... }` the
 declarator has no length, so `cf_type_size()` returned 0 and the frame reserved
@@ -156,33 +156,42 @@ relocation resolved to the *data* symbol and the renderer jumped into `.data`
 at the address of `colfunc`. An `extern` variable of function-pointer type is
 now loaded and called indirectly; a direct call to a variable is a hard error.
 
-Both are pinned by tests: `tests/programs/20_unsized_local_arrays.c` (all four
-backends, diffed against clang) and a case in `tests/test_link.py` that calls
-through an extern function-pointer variable in both link orders.
+**3. Block-scope `extern` objects became uninitialised locals.**
+`void RunTic(void) { extern boolean advancedemo; ... if (advancedemo) ... }`
+(in `d_net.c`) created a *new local* named `advancedemo` instead of referring
+to the global, so the test read stack garbage. The demo loop then restarted
+every tick: `gamestate` flip-flopped between `GS_LEVEL` and `GS_DEMOSCREEN`,
+which is also what made the screen wipe look like it never completed. Block-
+scope `extern` objects (including arrays, e.g. `extern int forwardmove[2];`)
+are now registered as extern variables and alias the real object.
+
+Each is pinned by a test: `tests/programs/20_unsized_local_arrays.c` (all four
+backends, diffed against clang), and three cases in `tests/test_link.py`
+(extern function-pointer call in both link orders, block-scope extern
+scalar/array aliasing, undefined-symbol diagnostics).
 
 ### What it renders
 
 With the shareware IWAD the engine initialises, loads `doom1.wad`, builds the
-BSP, draws the title screen, the ordering page and the credits, and puts up
-the status bar — `examples/doom/port_headless.c` writes the framebuffer to a
-PPM so this is checkable rather than anecdotal:
+BSP (236 nodes on E1M1), starts a game and draws the title screen, the ordering
+page, the credits, and the full status bar (ammo, health, arms, face, armour,
+ammo counts). `examples/doom/port_headless.c` captures the framebuffer to a PPM
+so this is checkable rather than anecdotal:
 
-| frame | screen | FNV-1a of the 640×400 RGB frame |
+| run | screen | FNV-1a of the 640×400 RGB frame |
 |---|---|---|
-| 90 | title (DOOM logo, `PRESS ESC`) | `a436f2a9` |
-| 320 | title with the id logo | `b19d06d1` |
-| 1400 | ordering page | `f71cb50d` |
-| 3000 | credits | `e1d63869` |
+| `make doom-run` (frame 90) | title screen + status bar | `0860bf69` |
+| `-warp 1 1` (frame 150) | level view + status bar | `bf81a2b1` |
 
-**Remaining issue:** the *screen wipe* between pages never completes. Doom's
-`D_Display` runs a blocking melt loop (`f_wipe.c`) that advances one slice per
-iteration; the slice progresses but never satisfies the loop's `done`
-condition, so the engine stays in the wipe and the level is only visible
-through the partially-wiped screen. That is the next thing to chase — it is a
-transition effect, not the renderer (title, pages, status bar and level
-geometry all draw correctly).
+**Open issue:** the 3D view renders black. Everything around it is correct —
+the BSP walk runs (arms are visible in the status bar, the face animates), the
+view parameters are right (`viewwidth=320`, `viewheight=168`, player at
+E1M1's start, `viewz=41`), and the HUD drawn from the same buffer is perfect —
+so this is inside the wall/plane drawing path (likely the lighting/colormap
+tables used by `R_DrawColumn`/`R_DrawSpan`, which are the only path that goes
+through `colormaps`). That is the next thing to chase.
 
-## C99 varargs (ARM64)## C99 varargs (ARM64)
+## C99 varargs (ARM64)## C99 varargs (ARM64)## C99 varargs (ARM64)
 
 `va_start`, `va_arg`, `va_end` and `va_copy` are implemented for ARM64/Darwin,
 in the callee. Two facts make it small:

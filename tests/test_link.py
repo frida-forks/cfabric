@@ -69,6 +69,27 @@ int main(void) {
 }
 """
 
+# Block-scope `extern` declarations are references, not local definitions.
+# Doom's `RunTic` has `extern boolean advancedemo;` and an uninitialised local
+# there made the demo loop restart every tic.
+EXTERN_A = r"""
+int counter = 7;
+int forward[2] = { 10, 20 };
+int bump(void) {
+    extern int counter;
+    extern int forward[2];
+    counter += forward[1] + forward[0];
+    return counter;
+}
+"""
+
+EXTERN_B = r"""
+#include <stdio.h>
+extern int counter;
+int bump(void);
+int main(void) { printf("%d ", bump()); printf("%d\n", counter); return 0; }
+"""
+
 UNDEF = r"""
 extern int nobody_defines_this(int);
 int main(void) { return nobody_defines_this(1); }
@@ -150,6 +171,19 @@ def main():
                 break
         else:
             print("  [PASS] call through an extern function-pointer variable")
+
+        # Block-scope extern objects (scalar and array) must alias the real ones.
+        ea = os.path.join(td, "ea.c")
+        eb = os.path.join(td, "eb.c")
+        open(ea, "w").write(EXTERN_A)
+        open(eb, "w").write(EXTERN_B)
+        r = run([CF, "--link", ea, eb])
+        if r.returncode != 0 or r.stdout.strip() != "37 37":
+            print("  [FAIL] block-scope extern object: rc=%d out=%r err=%r"
+                  % (r.returncode, r.stdout.strip(), (r.stderr or "").strip()[:200]))
+            fails += 1
+        else:
+            print("  [PASS] block-scope extern objects alias the real ones")
 
         # An undefined symbol must be diagnosed, not executed.
         u = os.path.join(td, "u.c")

@@ -2657,6 +2657,22 @@ static void add_local_var(const char *name, CType ty, bool has_init) {
     }
 }
 
+
+/* Register (or refresh) an extern *object*: `extern int x;`.  Its address
+ * comes from dlsym at run time (or from the link symbol table), and uses of the
+ * name load/store at the object's real type. */
+static void register_extern_var(const char *name, CType ty) {
+    int eid = find_extern(name);
+    if (eid < 0) {
+        if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
+        eid = (int)g_cf.extern_count++;
+        memset(&g_cf.externs[eid], 0, sizeof(g_cf.externs[eid]));
+        strncpy(g_cf.externs[eid].name, name, 63);
+    }
+    g_cf.externs[eid].is_var   = 1;
+    g_cf.externs[eid].ret_type = ty;
+}
+
 static void synth_local_decl(void) {
     bool is_stat = false;
     bool is_ext  = false;
@@ -2681,6 +2697,38 @@ static void synth_local_decl(void) {
             if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected variable name");
             tok_ident_str(cur_tok(), name, sizeof(name));
             s_pos++;
+            if (is_ext && peek_kind() != TOK_LPAREN) {
+                /* `extern int x;` at block scope declares an object that lives
+                 * somewhere else.  It must NOT become a fresh local: Doom's
+                 * `RunTic` has `extern boolean advancedemo;` and an
+                 * uninitialised local there restarted the demo every tic.
+                 * Arrays are common here too (`extern int forwardmove[2];`). */
+                for (;;) {
+                    if (peek_kind() == TOK_LBRACK) {
+                        s_pos++;
+                        uint32_t alen = (peek_kind() == TOK_RBRACK)
+                                        ? 0 : (uint32_t)parse_const_expr();
+                        expect_tok(TOK_RBRACK, "']'");
+                        decl_apply_dims(&ty, alen);
+                        if (peek_kind() == TOK_LBRACK) {
+                            s_pos++;
+                            decl_apply_inner(&ty, (peek_kind() == TOK_RBRACK)
+                                                     ? 0 : (uint32_t)parse_const_expr());
+                            expect_tok(TOK_RBRACK, "']'");
+                        }
+                    }
+                    register_extern_var(name, ty);
+                    if (peek_kind() != TOK_COMMA) break;
+                    s_pos++;
+                    ty = base;
+                    while (peek_kind() == TOK_STAR) { s_pos++; ty.ptr_depth++; }
+                    if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected extern name");
+                    tok_ident_str(cur_tok(), name, sizeof(name));
+                    s_pos++;
+                }
+                expect_tok(TOK_SEMI, "';' after extern declaration");
+                return;
+            }
             /* Block-scope function prototype: `extern void f(void);` or a
              * plain `void f(void);`. A declaration, not an object -- register
              * it in the extern table so calls resolve by name. */
@@ -6149,15 +6197,7 @@ void cf_synth_program(void) {
              * not reserve arena space for it: register it as an extern and
              * load the real object through dlsym at each use site. */
             if (is_ext && peek_kind() != TOK_ASSIGN) {
-                int eid = find_extern(name);
-                if (eid < 0) {
-                    if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
-                    eid = (int)g_cf.extern_count++;
-                    memset(&g_cf.externs[eid], 0, sizeof(g_cf.externs[eid]));
-                    strncpy(g_cf.externs[eid].name, name, 63);
-                }
-                g_cf.externs[eid].is_var    = 1;
-                g_cf.externs[eid].ret_type  = ty;
+                register_extern_var(name, ty);
                 if (peek_kind() == TOK_COMMA) {
                     s_pos++;
                     ty = base;

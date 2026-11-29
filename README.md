@@ -277,11 +277,12 @@ make doom-wad && make doom-run DOOM_SRC=...        # run against shareware doom1
 
 With the shareware IWAD the linked engine initialises, loads the WAD, builds
 the BSP and **draws the title screen, ordering page and credits** (the headless
-port writes the framebuffer to a PPM). Running it also found and fixed two real
-miscompiles — unsized local arrays reserving no stack, and calls through
-`extern` function-pointer variables jumping to the data symbol; see
-[`docs/doom.md`](docs/doom.md). The remaining glitch is the screen wipe between
-pages, which never completes.
+port writes the framebuffer to a PPM). Running it also found and fixed three
+real miscompiles — unsized local arrays reserving no stack, calls through
+`extern` function-pointer variables jumping to the data symbol, and block-scope
+`extern` objects becoming uninitialised locals; see
+[`docs/doom.md`](docs/doom.md). The 3D view still renders black while the HUD,
+title screen and credits are pixel-correct — the last thing being chased.
 
 See [`docs/doom.md`](docs/doom.md) for the measured table, the construct-by-construct
 list, and the M1/M2/M3 path (varargs → linker → port).
