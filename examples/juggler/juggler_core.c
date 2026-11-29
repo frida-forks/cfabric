@@ -20,9 +20,9 @@
  * 240 Hz, and the release velocity is solved so the ball meets the receiving
  * hand at the scheduled arrival.
  *
- * Layout notes: CFabric now supports 2-D arrays (`m[i][j]`, row pointers,
- * `typedef int Row[4]` — see tests/test_2d_arrays.py), but these tables predate
- * that and stay flat: three floats per element, indexed by hand.
+ * Layout notes: the xyz tables are real 2-D arrays (`m[i][j]`, row pointers
+ * for handoff — see tests/test_2d_arrays.py). Only jug_arm_rest stays flat,
+ * because its natural shape [2][JUG_ARM_MAX][3] needs three dimensions.
  * ========================================================================== */
 #ifndef JUGGLER_CORE_C
 #define JUGGLER_CORE_C
@@ -71,11 +71,11 @@ static struct rt_observer jug_obs;
 
 static int    jug_balls;
 static int    jug_ball_index[4];
-static double jug_ball_home[12];
+static double jug_ball_home[4][3];          /* CFabric 2-D arrays */
 
 /* Rest pose of every sphere, so the bob and the arm swing are recomputed from
  * scratch each frame instead of accumulating. */
-static double jug_rest[JUG_MAX_SPHERES * 3];
+static double jug_rest[JUG_MAX_SPHERES][3];
 static int    jug_leg_first[4];
 static int    jug_leg_count[4];
 static int    jug_leg_n;
@@ -86,14 +86,15 @@ static int    jug_arm_first[2];
 static int    jug_arm_count[2];
 static int    jug_arm_hand[2];          /* hand (0 = right, 1 = left) of each arm */
 static int    jug_hand_arm[2];
-static double jug_arm_shoulder[6];
-static double jug_arm_rest[2 * JUG_ARM_MAX * 3];
+static double jug_arm_shoulder[2][3];
+static double jug_arm_rest[2 * JUG_ARM_MAX * 3];   /* flat: the natural shape
+                               * [2][JUG_ARM_MAX][3] needs three dimensions */
 static double jug_arm_sign[2];
-static double jug_hand_rest[6];
+static double jug_hand_rest[2][3];
 
 /* ---- ball state ---- */
-static double jug_bp[12];
-static double jug_bv[12];
+static double jug_bp[4][3];
+static double jug_bv[4][3];
 static int    jug_bhand[4];     /* hand the ball will next contact */
 static double jug_bevt[4];      /* time of the ball's next event */
 static double jug_t;
@@ -172,7 +173,7 @@ static void jug_hand_pos(int h, double t, double *out) {
     int a = jug_hand_arm[h];
     double tx, ty;
     jug_hand_angles(h, t, &tx, &ty);
-    jug_rotate_arm(&jug_arm_shoulder[a * 3], &jug_hand_rest[h * 3], tx, ty, out);
+    jug_rotate_arm(jug_arm_shoulder[a], jug_hand_rest[h], tx, ty, out);
     out[2] += JUG_BALL_LIFT + jug_body_z(t);
 }
 
@@ -181,14 +182,14 @@ static void jug_arm_pose(int a, double tx, double ty) {
     if (a < 0 || a >= jug_arm_n) return;
     for (i = 0; i < jug_arm_count[a]; i++) {
         int si = jug_arm_first[a] + i;
-        jug_rotate_arm(&jug_arm_shoulder[a * 3],
+        jug_rotate_arm(jug_arm_shoulder[a],
                        &jug_arm_rest[(a * JUG_ARM_MAX + i) * 3],
                        tx, ty, jug_world.sp[si].pos);
     }
 }
 
 static int jug_init(const char *dat) {
-    int i;
+    int i, k;
     if (!rt_scene_load(dat, &jug_world, &jug_obs, JUG_W, JUG_H,
                        jug_spheres, JUG_MAX_SPHERES,
                        jug_lamps, JUG_MAX_LAMPS))
@@ -200,16 +201,14 @@ static int jug_init(const char *dat) {
     for (i = 0; i < jug_world.numsp && jug_balls < 4; i++) {
         if (jug_world.sp[i].type == RT_MIRROR) {
             jug_ball_index[jug_balls] = i;
-            jug_ball_home[jug_balls * 3 + 0] = jug_world.sp[i].pos[0];
-            jug_ball_home[jug_balls * 3 + 1] = jug_world.sp[i].pos[1];
-            jug_ball_home[jug_balls * 3 + 2] = jug_world.sp[i].pos[2];
+            for (k = 0; k < 3; k++) jug_ball_home[jug_balls][k] = jug_world.sp[i].pos[k];
             jug_balls++;
         }
     }
 
     for (i = 0; i < jug_world.numsp; i++) {
         int k;
-        for (k = 0; k < 3; k++) jug_rest[i * 3 + k] = jug_world.sp[i].pos[k];
+        for (k = 0; k < 3; k++) jug_rest[i][k] = jug_world.sp[i].pos[k];
     }
 
     /* Legs: objects that start near the hips and reach the floor. */
@@ -245,7 +244,7 @@ static int jug_init(const char *dat) {
         jug_arm_count[b] = n;
         jug_arm_hand[b] = (sl->pos[1] < 0.0) ? 0 : 1;   /* screen right is -y */
         jug_hand_arm[jug_arm_hand[b]] = b;
-        for (k = 0; k < 3; k++) jug_arm_shoulder[b * 3 + k] = s0->pos[k];
+        for (k = 0; k < 3; k++) jug_arm_shoulder[b][k] = s0->pos[k];
         jug_arm_sign[b] = (sl->pos[1] > s0->pos[1]) ? 1.0 : -1.0;
         for (k = 0; k < n; k++) {
             int j;
@@ -260,7 +259,7 @@ static int jug_init(const char *dat) {
         int h = jug_arm_hand[i];
         int last = jug_arm_first[i] + jug_arm_count[i] - 1;
         int k;
-        for (k = 0; k < 3; k++) jug_hand_rest[h * 3 + k] = jug_world.sp[last].pos[k];
+        for (k = 0; k < 3; k++) jug_hand_rest[h][k] = jug_world.sp[last].pos[k];
         jug_arm_pose(i, 0.0, 0.0);
     }
 
@@ -270,8 +269,8 @@ static int jug_init(const char *dat) {
     for (i = 0; i < jug_balls; i++) {
         jug_bhand[i] = 0;
         jug_bevt[i] = (double)i * JUG_SLOT;
-        jug_hand_pos(0, jug_bevt[i], &jug_bp[i * 3]);
-        jug_bv[i * 3 + 0] = jug_bv[i * 3 + 1] = jug_bv[i * 3 + 2] = 0.0;
+        jug_hand_pos(0, jug_bevt[i], jug_bp[i]);      /* row decays to double* */
+        jug_bv[i][0] = jug_bv[i][1] = jug_bv[i][2] = 0.0;
     }
     for (i = 0; i < (int)(3.0 / JUG_DT); i++) jug_sim_step(JUG_DT);
     jug_update_camera();
@@ -283,7 +282,7 @@ static int jug_init(const char *dat) {
 static void jug_pose_reset(void) {
     int i, k;
     for (i = 0; i < jug_world.numsp; i++)
-        for (k = 0; k < 3; k++) jug_world.sp[i].pos[k] = jug_rest[i * 3 + k];
+        for (k = 0; k < 3; k++) jug_world.sp[i].pos[k] = jug_rest[i][k];
     jug_t = 0.0;
     jug_orbit_ready = 0;
     jug_update_camera();
@@ -309,18 +308,18 @@ static void jug_sim_step(double dt) {
         jug_hand_pos(from, jug_t, p0);
         jug_hand_pos(to, jug_t + T, pt);
         for (k = 0; k < 3; k++) {
-            jug_bp[b * 3 + k] = p0[k];
-            jug_bv[b * 3 + k] = (pt[k] - p0[k]) / T;
+            jug_bp[b][k] = p0[k];
+            jug_bv[b][k] = (pt[k] - p0[k]) / T;
         }
-        jug_bv[b * 3 + 2] += 0.5 * JUG_G * T;
+        jug_bv[b][2] += 0.5 * JUG_G * T;
         jug_bevt[b] = jug_t + T;
         jug_bhand[b] = to;
     }
 
     for (b = 0; b < jug_balls; b++) {
-        jug_bv[b * 3 + 2] -= JUG_G * dt;
+        jug_bv[b][2] -= JUG_G * dt;
         for (k = 0; k < 3; k++)
-            jug_bp[b * 3 + k] += jug_bv[b * 3 + k] * dt;
+            jug_bp[b][k] += jug_bv[b][k] * dt;
     }
 }
 
@@ -337,14 +336,14 @@ static void jug_animate(void) {
     /* Upper body: rest pose lifted by the bob. Legs stay put. */
     for (i = 0; i < jug_world.numsp; i++) {
         if (jug_world.sp[i].type == RT_MIRROR) continue;
-        for (k = 0; k < 3; k++) jug_world.sp[i].pos[k] = jug_rest[i * 3 + k];
+        for (k = 0; k < 3; k++) jug_world.sp[i].pos[k] = jug_rest[i][k];
         jug_world.sp[i].pos[2] += dz;
     }
     /* Legs: the hip rides the bob and the foot stays planted, so the knee rises
      * and falls by half of it. A linear taper down the chain is exactly that. */
     for (b = 0; b < jug_leg_n; b++) {
         for (i = jug_leg_first[b]; i < jug_leg_first[b] + jug_leg_count[b]; i++) {
-            double z = jug_rest[i * 3 + 2];
+            double z = jug_rest[i][2];
             double tpar;
             if (jug_leg_hip > 1e-6) tpar = (jug_leg_hip - z) / jug_leg_hip;
             else tpar = 1.0;
@@ -365,7 +364,7 @@ static void jug_animate(void) {
 
     for (b = 0; b < jug_balls; b++)
         for (k = 0; k < 3; k++)
-            jug_world.sp[jug_ball_index[b]].pos[k] = jug_bp[b * 3 + k];
+            jug_world.sp[jug_ball_index[b]].pos[k] = jug_bp[b][k];
 }
 
 /* Linear brightness -> 8-bit. */

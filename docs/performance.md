@@ -222,8 +222,10 @@ the juggler cart with and without the 2-D array machinery is a wash — **7.22 s
 7.32 s** best-of-3 against the pre-2-D compiler — so the extra type machinery is
 free. And a 64×64 f32 matmul through the JIT runs the same through subscripted
 `a[i][k]` tables as through hand-flattened `a[i*N+k]` ones (**68 vs 66 ms**,
-within noise), at 1.10–1.13× of clang `-O2`: the flattening workaround the demo
-had to use was never a performance trick, and nobody needs it now.
+within noise), at 1.10–1.13× of clang `-O2`. The flattening workaround the demo
+had to use was never a performance trick, and the demo no longer uses one:
+its xyz tables are 2-D now, with frames bit-identical to the flattened version
+(0x69197e81d91a3f6b through both CFabric and clang).
 
 Full provenance, deviations and the animation design: [`examples/juggler/README.md`](../examples/juggler/README.md).
 
