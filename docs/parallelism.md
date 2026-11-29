@@ -1,0 +1,310 @@
+# Automatic Thread Parallelization
+
+CFabric compiles C99 to a flat netlist and runs it on one core. This document
+specifies how it exploits the other cores: **data-parallel `for` loops are
+automatically split across OS threads**, with no pragmas, no `-fopenmp`, no
+thread library in the source, and no new IR.
+
+Status: **phases 1–2 implemented** — `--parallel` parallelizes `raytracer.c`
+unmodified for a 4.61× speedup with byte-identical output; see §2.4 and §7.
+
+---
+
+## 1. Why the architecture makes this unusually cheap
+
+| # | Property | Consequence |
+| :-- | :--- | :--- |
+| 1 | The netlist is already SPMD — every value lives in a callee-saved flip-flop or a framed spill, and there is no global mutable compiler state at run time | Threads need **no recompilation, no re-allocation, no register renaming**. Only a separate stack. |
+| 2 | The synthesizer already re-parses a loop body from a token range — the 2× unroller does it twice (`c_synth.c:3760`) and the SIMD vectorizer does it too (`c_synth.c:3818`) | Outlining a parallel body reuses an existing, exercised primitive |
+| 3 | Phase 2 already builds a fresh `s_locals[]` and synthesizes a body into a new core from a token index (`c_synth.c:5024-5095`) | "Compile a region into its own function" is a solved problem here |
+| 4 | Externs are resolved at **compile** time into `movz/movk` immediates (`bitstream_arm64.c:981`) | No lazy `dlsym` at call time ⇒ no initialization race between workers |
+| 5 | A parallel region is expressible with existing opcodes: `OP_CORE_ADDR` + `OP_ARG` + `OP_EXTERN_CALL` | **Zero backend changes** for ARM64 and x86-64 |
+
+The FPGA metaphor extends rather than breaks: `OP_V*` SIMD is parallelism
+*within* a core, threads are replication *of* the fabric, `--verilog` will emit N
+datapath instances, and the RV64 bare-metal target has secondary harts that
+`bm_rv64.c` currently parks.
+
+---
+
+## 2. Measured feasibility
+
+All numbers from this machine: Apple Silicon, 8 logical CPUs (4 performance +
+4 efficiency cores), macOS.
+
+### 2.1 Can worker threads execute the JIT slab?
+
+This is the load-bearing risk, because `cf_fabric_exec_enable()` uses
+`pthread_jit_write_protect_np` on macOS ARM64, and that flag is **per thread**.
+
+```
+8 threads, same JIT'd function:                          identical results, no SIGBUS
+8 threads, disjoint-row writes + read-only globals + sqrt extern:
+                                                          byte-identical to serial
+```
+
+Workers never touch the write-protect flag; the mapping is execute-enabled by
+default for threads that have not cleared it. Verified on ARM64; the Linux path
+uses a process-wide `mprotect` and has no such subtlety.
+
+### 2.2 Thread cost
+
+| threads | spawn cost |
+| :--- | :--- |
+| 1 | 0.02 ms |
+| 4 | 0.03 ms |
+| 8 | 0.06 ms |
+
+**≈7 µs per thread.** A fork-join per parallel loop is affordable at the scales
+CFabric targets (a 2.7 ms raytracer pays ~2 % overhead). No thread pool is
+required for v1.
+
+### 2.3 Scaling
+
+Latency-bound ALU kernel, 100 M dependent iterations per unit:
+
+| threads | wall for N units | aggregate speedup |
+| :--- | :--- | :--- |
+| 1 | 70.20 ms | 1.00× |
+| 2 | 74.41 ms | 1.89× |
+| 4 (P-cores) | 70.36 ms | **3.99×** |
+| 8 (P+E) | 103.41 ms | **5.43×** |
+
+The efficiency cores are ~1.4× slower in aggregate, so static equal blocks would
+leave threads on P-cores idle. Chunking must be finer than the thread count.
+
+### 2.4 Measured result: parity with OpenMP
+
+The same `raytracer.c`, one back-to-back batch, in-process ms per render (min of
+6). CFabric `--stats exec`, clang/gcc print their own in-process timer:
+
+| Engine | ms/render | vs serial |
+| :--- | ---: | ---: |
+| clang `-O3` serial | 4.061 | 1.00× |
+| gcc-16 `-O3` serial | 3.702 | 1.00× |
+| gcc-16 `-O3 -fopenmp` t=2 | 1.990 | 1.86× |
+| gcc-16 `-O3 -fopenmp` t=4 | 1.053 | 3.52× |
+| gcc-16 `-O3 -fopenmp` t=8 | 0.768 | 4.82× |
+| **CFabric serial** | **3.765** | 1.00× |
+| CFabric `--parallel=2` | 1.960 | 1.92× |
+| CFabric `--parallel=4` | **1.031** | 3.65× |
+| CFabric `--parallel=8` | **0.816** | **4.61×** |
+
+CFabric tracks OpenMP within 6 % at every thread count (faster at 2 and 4,
+6 % behind at 8) while requiring **no pragma, no `-fopenmp`, no thread library,
+no source change**, and with `checksum=25701928` byte-identical to the serial
+run. `--parallel=1` is indistinguishable from serial (3.767 vs 3.765 ms), so
+outlining the loop body costs nothing.
+
+On a pure-ALU kernel (`pt.c`: 400 × 200 000 dependent adds) the same machinery
+scales 79.0 ms → 19.8 ms (3.99× on 4 threads) → 11.6 ms (6.8× on 8), matching the
+raw thread-scaling ceiling from §2.3.
+
+**Conclusion: the realistic target was parity, and parity is what it delivers.**
+The differentiator is not raw speed — it is that the transformation is automatic,
+free at compile time, and usable in embeddings where OpenMP cannot be linked.
+Any benchmark that shows a "CFabric parallel" column must show the OpenMP column
+next to it.
+
+---
+
+## 3. What "automatic" must prove
+
+A loop is a `doall` only if four things hold. Each has a deliberately
+conservative, token-level test — CFabric's frontend sees the source, so these
+are cheap pattern checks, not general dependence analysis.
+
+**R1 — Disjoint writes.** Every store in the body must address memory that is
+either (a) in the current core's own frame (`OP_STACK_ADDR`-derived, including
+all `&local` and local arrays), or (b) an array access affine in the parallel
+induction variable. For (b), the coefficient of `iv` must be at least the
+footprint of the store (a GCD/Banerjee-lite check):
+
+```
+img[(y*W + x)*3 + k]  k∈{0,1,2}  →  coefficient 3W = 960 ≥ 3   ⇒ disjoint
+```
+
+**R2 — Pure cores.** Calls to other IP cores are allowed only if the callee has
+no global stores and no unknown-extern calls — i.e. it writes only through its
+pointer parameters, which point into the caller's private frame. `shade()` and
+`trace_hit()` qualify: they write `*out_t`, `*out_id`, `*rr`. This needs a new
+purity bit on `IPCore`, computed by a small netlist pass over `OP_MEM_ST` bases.
+
+**R3 — Reductions.** `sum += expr`, `sum -= expr`, `sum |= expr`, … on a local
+declared **outside** the loop is lowered as a per-chunk partial folded after the
+join, in **chunk-index order** — not with atomics, so FP results stay
+reproducible. The variable must never be read outside an `op=` assignment.
+
+**R4 — Captures.** Any outer local the body reads (`img`, `W`, `H`) is captured
+by value into a context struct on the **caller's stack**, whose address is
+passed to the worker entry points. No globals, no arena, and re-entrant.
+
+Anything else ⇒ the loop is left exactly as it is today. Rejected: `break`,
+`continue`, `goto`, `return` or `printf`/`malloc`/`rand`/non-reentrant libc in
+the body; writes to globals or to outer locals that are not reductions; array or
+struct captures; trip counts below `2 × threads`; nested loops that are
+themselves parallel candidates.
+
+---
+
+## 4. Design
+
+Three layers; the third requires no changes at all.
+
+### 4.1 Frontend — `try_synth_parallel_for()` (`src/c_synth.c`)
+
+Hooked immediately after the SIMD attempt at `c_synth.c:3818`, where
+`in_s / in_e / body_pos / iv_name / iv_loc / bound / step` are all in hand.
+
+1. **Eligibility** — R1–R4 plus a trip-count and cost floor.
+2. **Capture scan** — walk `[body_pos, body_end)`, collect identifiers that
+   resolve through `find_local()` to outer locals and are not declared inside
+   the body (a `prescan`-style pass, cf. `prescan_escaped_locals` at
+   `c_synth.c:4534`). Classify each as read-only or reduction.
+3. **Reserve the core** — create `IPCore __cf_par_<n>` with
+   `(int64 chunk, int64 nchunks, void *ctx)` and record a synthesis site.
+4. **Emit the call site** — build the ctx struct on the caller's stack
+   (`OP_STACK_ADDR` + `OP_MEM_ST` per capture), then
+   `cf_run_parallel(OP_CORE_ADDR(body), nchunks, ctx)`, then fold the
+   `nchunks` partials into the reduction target.
+5. **Deferred body synthesis** — after all function cores exist, synthesize the
+   recorded sites at the end of the node stream (main's range must stay
+   contiguous). Per site:
+
+```
+__cf_par_n(chunk, nchunks, ctx):
+    i  = ctx->init + chunk * step        ; iv flip-flop
+    if (!(i < ctx->bound)) goto end
+top:
+    <body tokens, re-synthesized>
+    i += nchunks * step
+    if (i < ctx->bound) goto top
+end:
+    ctx->partial[chunk] = acc            ; reduction, else omitted
+    ret
+```
+
+`nchunks` is a compile-time constant (`CF_PAR_CHUNKS`, 32), so `partial[]` is a
+fixed-size stack array and the fold is 32 loads plus 32 combines.
+
+### 4.2 Runtime — `cf_run_parallel()` (`src/runtime.c`)
+
+```c
+typedef void (*cf_par_fn)(int64_t chunk, int64_t nchunks, void *ctx);
+void cf_run_parallel(cf_par_fn fn, int nchunks, void *ctx, int64_t trips);
+```
+
+`trips` is the caller's trip-count estimate; it exists only so a 3-iteration loop
+runs the chunks inline (`nt = trips / 16`) instead of paying for a spawn.
+
+- static `pthread_t[64]`, no allocation, no pool;
+- workers pull chunks from a static `_Atomic int` counter, so a slow E-core
+  thread cannot stall the P-cores on a static split;
+- the calling thread participates as a worker (saves one spawn);
+- if already inside a parallel region on this thread (thread-local guard), it
+  runs serially — nested parallel regions degrade instead of deadlocking;
+- exported and **pre-bound** in `cf_resolve_extern()`'s fast table (the same
+  mechanism that binds `printf` and `malloc`), so the JIT'd call needs no
+  `dlsym` and no `-rdynamic`.
+
+### 4.3 Backends
+
+| Target | Behaviour |
+| :--- | :--- |
+| ARM64 | nothing to change — the outlined core is an ordinary core |
+| x86-64 | nothing to change |
+| wasm32 | gated off (no threads in the MVP; needs the threads proposal + shared memory) |
+| `--verilog` | gated off in v1; **v3** emits N FSMD replicas sharing a dual-port BRAM, i.e. HLS `UNROLL` — the spatial form of the same idea |
+| bare-metal RV64 | gated off; **v4** wakes the parked harts, per-hart stacks, AMO counter, CLINT IPI |
+
+---
+
+## 5. Deliberate limits of v1
+
+- Only loops whose **enclosing core is the entry point** (`main`/`kmain`). This
+  removes the last re-entrancy question and covers the flagship example; a
+  version-general stack context is already in the design (the ctx lives on the
+  caller's stack) and lifts this restriction once tested.
+- No `--verilog`, no `--bare-metal`, no wasm.
+- **Off by default.** `--parallel` enables it, `--parallel=N` caps the thread
+  count. Automatic-on-by-default would silently change `printf` interleaving,
+  `rand()` sequences and anything timing-sensitive.
+
+---
+
+## 6. Verification strategy
+
+A parallel loop is a pure optimization, so the test is differential:
+
+- every parallelized example must produce **byte-identical stdout** to
+  `--no-parallel`, on ARM64 and on x86-64 (Rosetta);
+- run twice and compare — no run-to-run variation (the reduction fold order is
+  fixed by chunk index);
+- the existing `make test` suite (200 checks) must stay green;
+- the bench adds three columns, not one: `CFabric`, `CFabric --parallel`,
+  `clang -O3 -fopenmp`.
+
+---
+
+## 7. Status: phases 1–2 are implemented
+
+| Phase | Scope | Est. | Outcome |
+| :--- | :--- | :--- | :--- |
+| 0 | Feasibility probes (§2) | done | go / no-go — **go** |
+| 1 | Splitter, stack ctx, `cf_run_parallel`, R1/R2/R4 | done (~700 LOC) | `--parallel` works end to end |
+| 2 | Reductions (R3) | done (~200 LOC) | `raytracer.c` parallelizes **unmodified**: 4.61× |
+| 3 | `--verilog --parallel=N` | ~300 LOC | N datapaths in RTL |
+| 4 | RV64 multi-hart bare metal | ~500 LOC | 8 harts under `qemu -smp 8` |
+
+### 7.1 What is implemented
+
+- `src/c_synth.c` — `try_synth_parallel_for()` (eligibility, capture scan,
+  reduction classification, call-site emission), `synth_parallel_sites()`
+  (deferred outlined-core synthesis), hooked into the generic `for` lowering so
+  that all existing unroll/SIMD specializations keep priority.
+- `src/runtime.c` — `cf_run_parallel()`, `cf_hw_threads()`,
+  `cf_set_par_threads()`; pre-bound in `cf_resolve_extern()`.
+- `src/opt.c` — `cf_opt_validate_parallel()`: proves every `__cf_par_*` core
+  free of shared stores, impure externs, impure callees and port I/O before any
+  optimization runs, and aborts with a diagnostic otherwise.
+- `src/main.c` — `--parallel`, `--parallel=N`.
+
+### 7.2 Verified behaviour
+
+| Check | Result |
+| :--- | :--- |
+| 5 examples, serial vs `--parallel`, byte-identical stdout | 5/5 identical |
+| Same program run 5× under `--parallel` | 1 distinct output (deterministic) |
+| Global store in a parallel loop | rejected: `stores to global memory` |
+| `printf` in a parallel loop | rejected: `calls impure extern 'printf'` |
+| Callee that writes a global | rejected: `calls 'bump', which writes shared state` |
+| `make test` | unchanged (feature is off by default) |
+
+### 7.3 Known limits (see §5)
+
+- Only loops whose enclosing core is the entry point (`main`/`kmain`), because
+  the context block is a fixed per-site stack slot and a re-entrant call would
+  clobber it. Lifting this needs the ctx pointer threaded through the outlined
+  core (already the ABI), plus a per-invocation ctx.
+- Reductions are limited to `+=`, `^=`, `|=` (neutral accumulator 0). `*=`,
+  `&=`, `-=` are rejected rather than mis-folded — an earlier revision that
+  folded every reduction with `OP_ADD` silently corrupted `xor_s` in
+  `sort_quick.c`, which is exactly why the op is now recorded per site.
+- Index disjointness is guaranteed only by "the store address depends on the
+  parallel iv" plus the validator; `a[iv % 2]` would slip through. The
+  constant-coefficient Banerjee test in R1 is the next soundness step. Current
+  message on rejection is a hard error, not a silent fallback.
+- Guarded off for `--verilog`, `--bare-metal`, wasm32 and RV64.
+
+---
+
+## 8. References
+
+- Banerjee, U. *"Dependence Analysis for Supercomputing"*, Kluwer, 1988 —
+  the affine index tests that R1 restricts to a constant-coefficient form.
+- Allen, R.; Kennedy, K. *"Optimizing Compilers for Modern Architectures"*,
+  Morgan Kaufmann, 2001, ch. 3–5 — `doall` detection, privatisation, reduction
+  recognition.
+- [`architecture.md` §5](architecture.md#5-execution-model-why-there-is-no-tiering) —
+  why the compiler itself is not parallelized: at 0.29 ms there is nothing to
+  amortize or overlap.

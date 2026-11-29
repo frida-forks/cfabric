@@ -9,10 +9,12 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <dlfcn.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <unistd.h>
 
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
-#include <pthread.h>
 #include <libkern/OSCacheControl.h>
 #ifndef MAP_JIT
 #define MAP_JIT 0x0800
@@ -100,6 +102,88 @@ int64_t cf_now_ns(void) {
 #endif
 }
 
+/* ============================================================================
+ * Fork-Join Parallel Loop Runtime (zero malloc, zero dependency)
+ *
+ * The frontend lowers an eligible `for` loop into an outlined core
+ *     void __cf_par_N(int64 chunk, int64 nchunks, void *ctx)
+ * and a call here. Workers pull chunk indices from a shared counter so that a
+ * slower efficiency core cannot stall the performance cores on a static split,
+ * and the calling thread participates as a worker to save one spawn.
+ * ============================================================================ */
+#define CF_PAR_MAX_THREADS  64
+#define CF_PAR_MIN_PER_THR  16   /* below this, run the region inline */
+
+static pthread_t      s_par_tids[CF_PAR_MAX_THREADS];
+static pthread_mutex_t s_par_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int s_par_depth;
+
+static struct {
+    cf_par_fn fn;
+    int64_t   nchunks;
+    void     *ctx;
+} s_par_job;
+
+static atomic_int s_par_next;
+static int        s_par_cap;     /* 0 = use all online CPUs */
+
+void cf_set_par_threads(int n) { s_par_cap = (n > 0) ? n : 0; }
+
+int cf_hw_threads(void) {
+    static int s_cached = 0;
+    if (s_par_cap > 0) return s_par_cap;
+    if (s_cached > 0) return s_cached;
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    s_cached = (n > 0) ? (int)n : 4;
+    if (s_cached > CF_PAR_MAX_THREADS) s_cached = CF_PAR_MAX_THREADS;
+    return s_cached;
+}
+
+static void *cf_par_worker(void *arg) {
+    (void)arg;
+    s_par_depth++;
+    for (;;) {
+        int c = atomic_fetch_add_explicit(&s_par_next, 1, memory_order_relaxed);
+        if ((int64_t)c >= s_par_job.nchunks) break;
+        s_par_job.fn((int64_t)c, s_par_job.nchunks, s_par_job.ctx);
+    }
+    s_par_depth--;
+    return NULL;
+}
+
+void cf_run_parallel(cf_par_fn fn, int nchunks, void *ctx, int64_t trips) {
+    if (!fn || nchunks <= 0) return;
+
+    /* Nested region, or too little work to pay for a spawn: run inline. */
+    int hw = cf_hw_threads();
+    int nt  = (int)(trips / CF_PAR_MIN_PER_THR);
+    if (nt > nchunks) nt = nchunks;
+    if (nt > hw)      nt = hw;
+    if (s_par_depth > 0 || nt <= 1) {
+        for (int c = 0; c < nchunks; c++) fn((int64_t)c, (int64_t)nchunks, ctx);
+        return;
+    }
+    /* Another host thread owns a region: degrade instead of deadlocking. */
+    if (pthread_mutex_trylock(&s_par_lock) != 0) {
+        for (int c = 0; c < nchunks; c++) fn((int64_t)c, (int64_t)nchunks, ctx);
+        return;
+    }
+
+    s_par_job.fn      = fn;
+    s_par_job.nchunks = nchunks;
+    s_par_job.ctx     = ctx;
+    atomic_store_explicit(&s_par_next, 0, memory_order_relaxed);
+
+    int spawned = 0;
+    for (int i = 0; i < nt - 1; i++) {
+        if (pthread_create(&s_par_tids[spawned], NULL, cf_par_worker, NULL) == 0) spawned++;
+    }
+    cf_par_worker(NULL);                     /* the calling thread works too */
+    for (int i = 0; i < spawned; i++) pthread_join(s_par_tids[i], NULL);
+
+    pthread_mutex_unlock(&s_par_lock);
+}
+
 void cf_die(int line, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -154,6 +238,7 @@ void *cf_resolve_extern(const char *name) {
     if (strcmp(name, "fwrite")   == 0) return (void *)(uintptr_t)&fwrite;
     if (strcmp(name, "fclose")   == 0) return (void *)(uintptr_t)&fclose;
     if (strcmp(name, "exit")     == 0) return (void *)(uintptr_t)&exit;
+    if (strcmp(name, "cf_run_parallel") == 0) return (void *)(uintptr_t)&cf_run_parallel;
 
     /* 3. Dynamic lookup in host libc/libSystem/libm via dlsym */
     void *sym = dlsym(RTLD_DEFAULT, name);

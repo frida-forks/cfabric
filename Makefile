@@ -98,6 +98,7 @@ test: all x64
 	python3 tests/test_gameboy_web.py
 	python3 tests/test_include_limits.py
 	python3 tests/test_tooling.py
+	python3 tests/test_parallel.py
 	python3 tests/fuzz_diff.py --cases 6 --seed 20261129 --targets native,wasm
 
 # Random differential fuzzing (UB-free generated C, clang as the oracle).

@@ -555,6 +555,7 @@ typedef struct {
     /* Compilation Config & Telemetry */
     uint32_t  cli_flags;
     int       target_arch;
+    int       par_threads;     /* >0: auto-parallelize loops (0 = off) */
     int64_t   compile_ns;
     int64_t   exec_ns;
     uint32_t  stat_const_fold;
@@ -580,6 +581,12 @@ void     cf_fabric_flush_icache(void *ptr, size_t len);
 int64_t  cf_now_ns(void);
 void     cf_die(int line, const char *fmt, ...);
 void    *cf_resolve_extern(const char *name);
+
+/* --- Fork-Join Parallel Loop Runtime (runtime.c) --- */
+typedef void (*cf_par_fn)(int64_t chunk, int64_t nchunks, void *ctx);
+void     cf_run_parallel(cf_par_fn fn, int nchunks, void *ctx, int64_t trips);
+void     cf_set_par_threads(int n);
+int      cf_hw_threads(void);
 
 void     cf_lex_and_preprocess(const char *src);
 void     cf_synth_program(void);

@@ -31,6 +31,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # are intrinsics, not symbols, so the value-reference probe skips them.
 INTRINSICS = {"sqrt", "sqrtf", "fabs", "fabsf", "floor", "floorf", "abs"}
 
+# Symbols the *compiler* itself calls (pre-bound in cf_resolve_extern), never
+# declared in a source header the user can include: the auto-parallel runtime.
+RUNTIME_INTRINSICS = {"cf_run_parallel"}
+
 
 def find_in(path, pattern):
     with open(path) as f:
@@ -81,7 +85,7 @@ def main():
     fails = 0
 
     # 1. table ⊆ headers
-    drift = sorted(table - set(header))
+    drift = sorted(table - set(header) - RUNTIME_INTRINSICS)
     if drift:
         print(f"  [FAIL] pre-bound but never declared: {', '.join(drift)}")
         fails += 1

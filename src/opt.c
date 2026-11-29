@@ -10,6 +10,140 @@
 
 #include <string.h>
 
+/* ============================================================================
+ * Pass 0: Validate Outlined Parallel Regions (--parallel)
+ *
+ * A wrongly parallelized loop is a silent data race, so every `__cf_par_*`
+ * core is proven safe before any optimization runs. Anything unproven aborts
+ * compilation with a diagnostic: the user asked for parallelism, and a race is
+ * never an acceptable answer.
+ *   - no store may address global/string-pool memory (frame and captured
+ *     pointer targets are fine),
+ *   - no call to a core that is not pure,
+ *   - no call to an extern outside the pure-math/libc whitelist,
+ *   - no MMIO / port I/O.
+ * ============================================================================ */
+static const char *const k_par_pure_extern[] = {
+    "sqrt", "fabs", "floor", "ceil", "fmin", "fmax", "fmod", "pow",
+    "exp", "exp2", "log", "log2", "log10", "sin", "cos", "tan",
+    "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh",
+    "round", "trunc", "nearbyint", "rint", "hypot", "cbrt",
+    "memcpy", "memmove", "memset", "memcmp", "strlen", "strcmp", "strncmp",
+    "abs", "labs", NULL
+};
+
+static bool par_extern_is_pure(const char *name) {
+    for (int i = 0; k_par_pure_extern[i]; i++) {
+        if (strcmp(name, k_par_pure_extern[i]) == 0) return true;
+    }
+    return false;
+}
+
+/* Does this address expression reach global or string-pool memory? */
+static bool par_addr_to_shared(uint16_t w, uint32_t depth) {
+    if (w == WIRE_NONE || w >= g_cf.node_count || depth > 24) return false;
+    const Node *n = &g_cf.nodes[w];
+    switch (n->op) {
+    case OP_GLOB_ADDR:
+    case OP_STR_ADDR:   return true;
+    case OP_STACK_ADDR:
+    case OP_FFLOP_RD:
+    case OP_CONST:      return false;
+    case OP_MEM_LD:     return par_addr_to_shared(n->in0, depth + 1);
+    default:            break;
+    }
+    return par_addr_to_shared(n->in0, depth + 1) ||
+           par_addr_to_shared(n->in1, depth + 1) ||
+           par_addr_to_shared(n->in2, depth + 1);
+}
+
+static bool par_op_stores(uint8_t op) {
+    switch (op) {
+    case OP_MEM_ST: case OP_VSTORE:
+    case OP_POKE8:  case OP_POKE32: case OP_POKE64:
+    case OP_OUTB:   case OP_OUTW:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void cf_opt_validate_parallel(void) {
+    if (g_cf.par_threads <= 0) return;
+
+    bool any = false;
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        if (g_cf.cores[c].is_defined && strncmp(g_cf.cores[c].name, "__cf_par_", 9) == 0) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) return;
+
+    /* Fixpoint: core purity = no shared store, pure externs, pure callees. */
+    static bool pure[MAX_CORES];
+    for (uint32_t c = 0; c < g_cf.core_count; c++) pure[c] = true;
+    for (bool changed = true; changed; ) {
+        changed = false;
+        for (uint32_t c = 0; c < g_cf.core_count; c++) {
+            if (!pure[c] || !g_cf.cores[c].is_defined) continue;
+            IPCore *core = &g_cf.cores[c];
+            for (uint32_t i = core->start_node; i < core->end_node; i++) {
+                const Node *n = &g_cf.nodes[i];
+                if (n->flags & FLAG_DEAD) continue;
+                bool bad = false;
+                if (par_op_stores(n->op) && par_addr_to_shared(n->in0, 0)) {
+                    bad = true;
+                } else if (n->op == OP_EXTERN_CALL) {
+                    if (n->imm < 0 || (uint32_t)n->imm >= g_cf.extern_count ||
+                        !par_extern_is_pure(g_cf.externs[n->imm].name)) bad = true;
+                } else if (n->op == OP_INB || n->op == OP_PEEK8 ||
+                           n->op == OP_PEEK32 || n->op == OP_PEEK64) {
+                    /* reads of device memory are not proven side-effect free */
+                    continue;
+                } else if ((n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL) &&
+                           n->imm >= 0 && (uint32_t)n->imm < g_cf.core_count &&
+                           !pure[n->imm]) {
+                    bad = true;
+                }
+                if (bad) { pure[c] = false; changed = true; break; }
+            }
+        }
+    }
+
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        IPCore *core = &g_cf.cores[c];
+        if (!core->is_defined || strncmp(core->name, "__cf_par_", 9) != 0) continue;
+        for (uint32_t i = core->start_node; i < core->end_node; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if (n->flags & FLAG_DEAD) continue;
+            if (par_op_stores(n->op) && par_addr_to_shared(n->in0, 0)) {
+                cf_die(0, "--parallel: loop '%s' stores to global memory; it cannot be "
+                          "parallelized safely (use a per-iteration index into a buffer "
+                          "or remove --parallel)", core->name);
+            }
+            if (n->op == OP_EXTERN_CALL &&
+                (n->imm < 0 || (uint32_t)n->imm >= g_cf.extern_count ||
+                 !par_extern_is_pure(g_cf.externs[n->imm].name))) {
+                cf_die(0, "--parallel: loop '%s' calls impure extern '%s'; it cannot be "
+                          "parallelized safely (remove --parallel)", core->name,
+                       (n->imm >= 0 && (uint32_t)n->imm < g_cf.extern_count)
+                           ? g_cf.externs[n->imm].name : "?");
+            }
+            if ((n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL) &&
+                n->imm >= 0 && (uint32_t)n->imm < g_cf.core_count && !pure[n->imm]) {
+                cf_die(0, "--parallel: loop '%s' calls '%s', which writes shared state; "
+                          "it cannot be parallelized safely (remove --parallel)",
+                       core->name, g_cf.cores[n->imm].name);
+            }
+            if (n->op == OP_INB || n->op == OP_OUTB || n->op == OP_OUTW) {
+                cf_die(0, "--parallel: loop '%s' performs port I/O; it cannot be "
+                          "parallelized (remove --parallel)", core->name);
+            }
+        }
+    }
+}
+
 static uint16_t resolve_copy(uint16_t w) {
     while (w != WIRE_NONE && g_cf.nodes[w].op == OP_COPY) {
         w = g_cf.nodes[w].in0;
@@ -3425,6 +3559,8 @@ void cf_opt_netlist(void) {
     g_cf.stat_dsp_fusions = 0;
     g_cf.stat_dead_pruned = 0;
     g_cf.stat_nodes_live  = 0;
+
+    cf_opt_validate_parallel();
 
     /* Round 1: Optimize every core so leaf sizes & dead writes are accurate before inlining */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {

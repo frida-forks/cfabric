@@ -147,6 +147,7 @@ static void print_usage(void) {
         "  --netlist              Print synthesized FPGA circuit netlist\n"
         "  --disasm               Dump emitted machine-code hex bitstream\n"
         "  --stats                Print compile/run telemetry\n"
+        "  --parallel[=N]         Split eligible loops across N threads (default: all CPUs)\n"
         "  --verilog              Emit Verilator-clean Verilog-2001 RTL\n"
         "  --bare-metal           Emit bootable bare-metal kernel (-o path)\n"
         "  -o <path>              Output file path\n"
@@ -193,6 +194,14 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--wasm-names") == 0) {
             g_cf.target_arch = ARCH_WASM;
             g_cf.cli_flags |= CLI_WASM_NAMES;
+            continue;
+        }
+        if (strcmp(a, "--parallel") == 0) {
+            g_cf.par_threads = cf_hw_threads(); continue;
+        }
+        if (strncmp(a, "--parallel=", 11) == 0) {
+            int n = atoi(a + 11);
+            g_cf.par_threads = (n > 0) ? n : 0;
             continue;
         }
         if (strcmp(a, "--zbb") == 0 || strcmp(a, "--arch=rv64_zbb") == 0 ||
@@ -273,6 +282,7 @@ int main(int argc, char **argv) {
     }
 
     cf_compile_pipeline(g_cf.src_buf);
+    cf_set_par_threads(g_cf.par_threads);
 
     if (g_cf.cli_flags & CLI_DUMP_NETLIST) dump_netlist();
     if ((g_cf.cli_flags & CLI_DUMP_DISASM) && !(g_cf.cli_flags & CLI_VERILOG) &&

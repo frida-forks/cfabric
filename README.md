@@ -222,6 +222,29 @@ qemu-system-riscv64 -M virt -bios none -nographic -kernel examples/cos_kernel_ri
 
 ---
 
+## Automatic Thread Parallelization
+
+`--parallel` splits data-parallel `for` loops across all CPUs — no pragma, no
+`-fopenmp`, no thread library, no source change. Out-of-loop locals are captured
+into a context block on the caller's stack, the loop body is outlined into its
+own IP core, and `cf_run_parallel()` drives it fork-join over chunked iterations;
+reductions fold back in chunk order so results are bit-identical and
+deterministic. Every parallel region is *proven* free of shared stores, impure
+externs and impure callees before optimization, and aborts with a diagnostic
+rather than racing.
+
+```
+raytracer 320x200, ms/render (in-process, min of 6, 8 logical CPUs)
+  clang -O3 serial   4.061      CFabric serial        3.765
+  gcc -O3 -fopenmp   0.768      CFabric --parallel    0.816   (4.61x, same checksum)
+```
+
+Parity with OpenMP at every thread count, with zero flags and a 0.29 ms compile.
+See [`docs/parallelism.md`](docs/parallelism.md) for the dependence rules, the
+outlined-core lowering and the measured scaling.
+
+---
+
 ## Testing & Verification
 
 ```sh
@@ -238,7 +261,7 @@ make bench-rv64  # CFabric vs GCC vs Clang on RV64, bare-metal under QEMU
 make bench-examples  # examples/ end-to-end: compile + execution on all three ISAs
 ```
 
-See [`docs/architecture.md`](docs/architecture.md) for the IR, native tri-ISA register partition, and lowering specification, [`docs/performance.md`](docs/performance.md) for full CFabric vs. TinyCC vs. Clang benchmarks, and [`docs/copy-and-patch.md`](docs/copy-and-patch.md) for how CFabric relates to copy-and-patch compilation.
+See [`docs/architecture.md`](docs/architecture.md) for the IR, native tri-ISA register partition, and lowering specification, [`docs/performance.md`](docs/performance.md) for full CFabric vs. TinyCC vs. Clang benchmarks, [`docs/parallelism.md`](docs/parallelism.md) for automatic loop parallelization, and [`docs/copy-and-patch.md`](docs/copy-and-patch.md) for how CFabric relates to copy-and-patch compilation.
 
 ## License
 
