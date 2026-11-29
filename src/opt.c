@@ -1342,9 +1342,7 @@ static bool inline_into_core(uint32_t caller_id) {
                     caller->flop_is_fp[ns]     = cal->flop_is_fp[s];
                     caller->flop_is_f32[ns]    = cal->flop_is_f32[s];
                     caller->flop_is_vec[ns]    = cal->flop_is_vec[s];
-                    caller->flop_bank_slot[ns] = (cal->flop_is_fp[s]
-                                               ? caller->num_fp_flops++
-                                               : caller->num_int_flops++);
+                    cf_flop_count(caller, cal->flop_is_fp[s]);
                     slot_map[s] = ns;
                 }
                 int ret_slot = -1;
@@ -1353,8 +1351,7 @@ static bool inline_into_core(uint32_t caller_id) {
                     bool rfp = ty_is_float(cal->ret_type);
                     caller->flop_is_fp[rs]     = rfp ? 1 : 0;
                     caller->flop_is_f32[rs]    = ty_is_f32(cal->ret_type) ? 1 : 0;
-                    caller->flop_bank_slot[rs] = (rfp ? caller->num_fp_flops++
-                                                               : caller->num_int_flops++);
+                    cf_flop_count(caller, rfp);
                     ret_slot = (int)rs;
                 }
 
@@ -2635,7 +2632,7 @@ static bool pass_licm(IPCore *core) {
                             hs->l1_op    = iop; hs->l1_fl = ifl; hs->l1_imm = iimm;
                             uint16_t sl  = core->num_locals++;
                             core->flop_is_fp[sl] = 0; core->flop_is_f32[sl] = 0;
-                            core->flop_bank_slot[sl] = core->num_int_flops++;
+                            cf_flop_count(core, 0);
                             hs->h_slot = sl;
                             for (int L = 0; L < n_loops; L++) {
                                 if (loops[L].hdr >= loops[target_L].hdr && loops[L].back <= loops[target_L].back) {
@@ -2690,7 +2687,7 @@ static bool pass_licm(IPCore *core) {
                     uint16_t sl  = core->num_locals++;
                     core->flop_is_fp[sl]  = is_fp ? 1 : 0;
                     core->flop_is_f32[sl] = (n->flags & FLAG_F32) ? 1 : 0;
-                    core->flop_bank_slot[sl] = (is_fp ? core->num_fp_flops++ : core->num_int_flops++);
+                    cf_flop_count(core, is_fp);
                     hs->h_slot = sl;
                     if (is_fp) loops[inner].live_fp++;
                     else       loops[inner].live_int++;
@@ -2752,7 +2749,7 @@ static bool pass_licm(IPCore *core) {
                     uint16_t sl  = core->num_locals++;
                     core->flop_is_fp[sl]  = is_fp ? 1 : 0;
                     core->flop_is_f32[sl] = (n->flags & FLAG_F32) ? 1 : 0;
-                    core->flop_bank_slot[sl] = (is_fp ? core->num_fp_flops++ : core->num_int_flops++);
+                    cf_flop_count(core, is_fp);
                     hs->h_slot = sl;
                     for (int L = 0; L < n_loops; L++) {
                         if (loops[L].hdr >= loops[target_L].hdr && loops[L].back <= loops[target_L].back) {
@@ -2924,7 +2921,7 @@ static void pass_hoist_global_addrs(IPCore *core) {
         uint16_t arena_slot = core->num_locals++;
         core->flop_is_fp[arena_slot]     = 0;
         core->flop_is_f32[arena_slot]    = 0;
-        core->flop_bank_slot[arena_slot] = core->num_int_flops++;
+        cf_flop_count(core, 0);
 
         uint32_t out_cnt = 0;
         uint16_t w_base = inl_emit(&out_cnt, OP_GLOB_ADDR, FLAG_PURE, 0,
@@ -3078,7 +3075,7 @@ static void pass_hoist_global_addrs(IPCore *core) {
         uint16_t sl = core->num_locals++;
         core->flop_is_fp[sl]     = 0;
         core->flop_is_f32[sl]    = 0;
-        core->flop_bank_slot[sl] = core->num_int_flops++;
+        cf_flop_count(core, 0);
         h_slots[g] = sl;
 
         uint32_t ins = start;
@@ -3454,7 +3451,7 @@ static bool pass_tail_accum_loop(uint32_t cid) {
     uint16_t acc_slot = core->num_locals++;
     core->flop_is_fp[acc_slot]     = 0;
     core->flop_is_f32[acc_slot]    = 0;
-    core->flop_bank_slot[acc_slot] = core->num_int_flops++;
+    cf_flop_count(core, 0);
     uint32_t loop_lbl = g_cf.label_count++;
 
     uint32_t out_cnt = 0;

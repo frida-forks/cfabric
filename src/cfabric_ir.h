@@ -508,7 +508,6 @@ typedef struct {
     uint8_t  flop_is_fp[MAX_LOCALS];
     uint8_t  flop_is_f32[MAX_LOCALS];
     uint8_t  flop_is_vec[MAX_LOCALS];    /* 1 if 128-bit SIMD vector Flip-Flop */
-    uint16_t flop_bank_slot[MAX_LOCALS]; /* 0..num_int_flops-1 or 0..num_fp_flops-1 */
     uint8_t  flop_phys[MAX_LOCALS];      /* Assigned physical reg (or REG_SPILLED) */
     uint16_t flop_spill_idx[MAX_LOCALS]; /* Overflow stack slot idx if flop_phys == REG_SPILLED */
     uint16_t num_extra_flops;            /* Count of spilled Flip-Flop slots */
@@ -518,6 +517,16 @@ typedef struct {
     uint32_t par_unroll_start;           /* Node range of the unrolled region */
     uint32_t par_unroll_end;
 } IPCore;
+
+/* Count a freshly allocated Flip-Flop.  `flop_bank_slot[]` used to record a bank
+ * index alongside these counters, but nothing ever read it back -- PnR colours
+ * slots by live interval, not by bank -- so the array was 2 KB of write-only
+ * state per core.  This helper keeps the increment at each allocation point
+ * explicit instead of hiding it in a dead store. */
+static inline void cf_flop_count(IPCore *core, int is_fp) {
+    if (is_fp) core->num_fp_flops++;
+    else       core->num_int_flops++;
+}
 
 /* ============================================================================
  * Master Static Compiler State (Zero Malloc!)

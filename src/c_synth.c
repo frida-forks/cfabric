@@ -2284,7 +2284,7 @@ static ExprVal synth_prec(int min_prec) {
             s_cur_core->num_locals++;
             s_cur_core->flop_is_fp[tmp_slot] = 0;
             s_cur_core->flop_is_f32[tmp_slot] = 0;
-            s_cur_core->flop_bank_slot[tmp_slot] = s_cur_core->num_int_flops++;
+            cf_flop_count(s_cur_core, 0);
 
             uint16_t lc = to_bool_wire(lhs);
             flush_dirty_flops();
@@ -2403,7 +2403,7 @@ static ExprVal synth_cond(void) {
     bool is_fp = ty_is_float(tv.type);
     s_cur_core->flop_is_fp[tmp_slot]  = is_fp ? 1 : 0;
     s_cur_core->flop_is_f32[tmp_slot] = ty_is_f32(tv.type) ? 1 : 0;
-    s_cur_core->flop_bank_slot[tmp_slot] = (is_fp ? s_cur_core->num_fp_flops++ : s_cur_core->num_int_flops++);
+    cf_flop_count(s_cur_core, is_fp);
 
     emit_node(OP_FFLOP_WR, type_wire_flags(tv.type), 0, tv.wire, WIRE_NONE, WIRE_NONE, tmp_slot);
     flush_and_invalidate_flops();
@@ -2796,8 +2796,7 @@ static void add_local_var(const char *name, CType ty, bool has_init) {
         bool is_fp = ty_is_float(ty);
         s_cur_core->flop_is_fp[slot]     = is_fp ? 1 : 0;
         s_cur_core->flop_is_f32[slot]    = ty_is_f32(ty) ? 1 : 0;
-        s_cur_core->flop_bank_slot[slot] = (is_fp ? s_cur_core->num_fp_flops++
-                                                           : s_cur_core->num_int_flops++);
+        cf_flop_count(s_cur_core, is_fp);
         v->on_stack = 0;
         v->slot     = slot;
         s_var_wire[slot]  = WIRE_NONE;
@@ -3121,7 +3120,7 @@ static int alloc_temp_int_slot(void) {
     s_cur_core->flop_is_fp[sl]     = 0;
     s_cur_core->flop_is_f32[sl]    = 0;
     s_cur_core->flop_is_vec[sl]    = 0;
-    s_cur_core->flop_bank_slot[sl] = s_cur_core->num_int_flops++;
+    cf_flop_count(s_cur_core, 0);
     return sl;
 }
 
@@ -3131,7 +3130,7 @@ static int alloc_temp_vec_slot(void) {
     s_cur_core->flop_is_fp[sl]     = 1;
     s_cur_core->flop_is_f32[sl]    = 0;
     s_cur_core->flop_is_vec[sl]    = 1;
-    s_cur_core->flop_bank_slot[sl] = s_cur_core->num_fp_flops++;
+    cf_flop_count(s_cur_core, 1);
     return sl;
 }
 
@@ -3886,8 +3885,7 @@ static LocalVar *par_new_local(const char *name, CType ty) {
     s_cur_core->flop_is_fp[slot]     = is_fp ? 1 : 0;
     s_cur_core->flop_is_f32[slot]    = ty_is_f32(ty) ? 1 : 0;
     s_cur_core->flop_is_vec[slot]    = 0;
-    s_cur_core->flop_bank_slot[slot] = (is_fp ? s_cur_core->num_fp_flops++
-                                                       : s_cur_core->num_int_flops++);
+    cf_flop_count(s_cur_core, is_fp);
     LocalVar *lv = &s_locals[s_local_count++];
     memset(lv, 0, sizeof(*lv));
     strncpy(lv->name, name, 47);
@@ -5772,7 +5770,7 @@ static void synth_stmt(void) {
         if (sw_slot >= MAX_LOCALS) cf_die((int)cur_line(), "too many locals for switch");
         s_cur_core->flop_is_fp[sw_slot]     = 0;
         s_cur_core->flop_is_f32[sw_slot]    = 0;
-        s_cur_core->flop_bank_slot[sw_slot] = s_cur_core->num_int_flops++;
+        cf_flop_count(s_cur_core, 0);
         emit_node(OP_FFLOP_WR, 0, 0, coerce_wire(sv.wire, sv.type, make_type(TY_I64)),
                   WIRE_NONE, WIRE_NONE, sw_slot);
         flush_and_invalidate_flops();
@@ -6545,8 +6543,7 @@ void cf_synth_program(void) {
             bool is_fp = ty_is_float(pty);
             s_cur_core->flop_is_fp[slot]     = is_fp ? 1 : 0;
             s_cur_core->flop_is_f32[slot]    = ty_is_f32(pty) ? 1 : 0;
-            s_cur_core->flop_bank_slot[slot] = (is_fp ? s_cur_core->num_fp_flops++
-                                                               : s_cur_core->num_int_flops++);
+            cf_flop_count(s_cur_core, is_fp);
 
             LocalVar *lv = &s_locals[s_local_count++];
             strncpy(lv->name, fb->param_names[p], 47);
