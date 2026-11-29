@@ -18,6 +18,7 @@ import argparse
 import os
 import pty
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -78,6 +79,10 @@ def main():
     ap.add_argument("--iwad", help="pass `-iwad <path>` to the engine")
     ap.add_argument("--port", help="use this DG_* port source instead of the built-in stub")
     ap.add_argument("--driver", help="use this main() driver instead of the built-in one")
+    ap.add_argument("--frame", type=int, metavar="N",
+                    help="capture the headless port's frame at N (defines DG_CAPTURE_FRAME)")
+    ap.add_argument("--args", default="",
+                    help="extra engine arguments, e.g. --args '-warp 1 1'")
     args = ap.parse_args()
 
     if not args.doom:
@@ -105,10 +110,18 @@ def main():
             open(drv, "w").write(MAIN)
 
         cmd = [CF, "--link", "-I", args.doom] + DEFINES + units + [port, drv, "--stats"]
+        if args.frame is not None:
+            cmd.append("-DDG_CAPTURE_FRAME=%d" % args.frame)
         if not args.run:
             cmd.append("--emit-only")
-        elif args.iwad:
-            cmd += ["--", "-iwad", os.path.abspath(args.iwad)]
+        else:
+            engine = []
+            if args.iwad:
+                engine += ["-iwad", os.path.abspath(args.iwad)]
+            if args.args:
+                engine += shlex.split(args.args)
+            if engine:
+                cmd += ["--"] + engine
 
         if args.run:
             # The engine's stdout is line-buffered on a tty and fully buffered

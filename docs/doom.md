@@ -100,7 +100,16 @@ it with:
 ```sh
 make doom-wad      # wads/doom1.wad, 4,196,020 bytes, 1264 lumps, IWAD magic
 make doom-run DOOM_SRC=/path/to/doomgeneric
+
+# capture a different frame, or pass engine flags:
+make doom-run DOOM_SRC=/path/to/doomgeneric DOOM_FRAME=200
+make doom-run DOOM_SRC=/path/to/doomgeneric DOOM_FRAME=150 DOOM_ARGS="-warp 1 1"
 ```
+
+`DOOM_WAD` overrides the IWAD path. `DOOM_FRAME` defines
+`DG_CAPTURE_FRAME` for the headless port (default 90); `DOOM_ARGS` is appended
+to the engine's command line verbatim. The frame is written to
+`doom_frame.ppm` in the current directory.
 
 `examples/doom/port_headless.c` is a headless port: it pumps
 `doomgeneric_Tick()` and writes the framebuffer to `doom_frame.ppm` at a chosen

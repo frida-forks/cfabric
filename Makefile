@@ -133,11 +133,18 @@ doom-link: all
 # Run the linked engine against a WAD.  wads/doom1.wad is the freely
 # redistributable shareware IWAD, fetched with `make doom-wad`; it is ignored
 # by git.  The headless port captures one frame and exits.
-DOOM_WAD ?= wads/doom1.wad
+#   make doom-run DOOM_SRC=/path                     # title/demo frame 90
+#   make doom-run DOOM_SRC=/path DOOM_FRAME=200      # capture a later frame
+#   make doom-run DOOM_SRC=/path DOOM_ARGS="-warp 1 1"   # start E1M1
+DOOM_WAD   ?= wads/doom1.wad
+DOOM_FRAME ?= 90
+DOOM_ARGS  ?=
 doom-run: all
 	@test -n "$(DOOM_SRC)" || { echo "set DOOM_SRC=/path/to/doomgeneric"; exit 1; }
 	@test -f "$(DOOM_WAD)" || { echo "no WAD at $(DOOM_WAD) (try: make doom-wad)"; exit 1; }
 	python3 tools/doom_link.py --doom "$(DOOM_SRC)" --run --iwad "$(DOOM_WAD)" \
+	    --frame "$(DOOM_FRAME)" \
+	    $(if $(DOOM_ARGS),--args "$(DOOM_ARGS)",) \
 	    --port examples/doom/port_headless.c --driver examples/doom/driver.c
 
 # The shareware IWAD is redistributable; fetch it from a public mirror.
