@@ -74,6 +74,26 @@ extern int nobody_defines_this(int);
 int main(void) { return nobody_defines_this(1); }
 """
 
+# Doom's renderer calls through `colfunc`, an extern *variable* of function
+# pointer type.  Emitting that as a direct call to the symbol `colfunc` used to
+# resolve to the variable's data address in link mode and jump into .data.
+FPTR_A = r"""
+#include <stdio.h>
+void (*colfunc)(void);
+static void impl(void) { printf("impl\n"); }
+void set_impl(void) { colfunc = impl; }
+"""
+
+FPTR_B = r"""
+extern void (*colfunc)(void);
+void set_impl(void);
+int main(void) {
+    set_impl();
+    colfunc();          /* indirect: must load the pointer, then call */
+    return 0;
+}
+"""
+
 
 def run(args, timeout=180):
     return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
@@ -115,6 +135,21 @@ def main():
                 fails += 1
             else:
                 print("  [PASS] %-7s refs: output matches clang" % label)
+
+        # Calling through an extern function-pointer variable (both link orders).
+        fa = os.path.join(td, "fa.c")
+        fb = os.path.join(td, "fb.c")
+        open(fa, "w").write(FPTR_A)
+        open(fb, "w").write(FPTR_B)
+        for order in ((fa, fb), (fb, fa)):
+            r = run([CF, "--link"] + list(order))
+            if r.returncode != 0 or r.stdout.strip() != "impl":
+                print("  [FAIL] extern function pointer: rc=%d out=%r err=%r"
+                      % (r.returncode, r.stdout.strip(), (r.stderr or "").strip()[:200]))
+                fails += 1
+                break
+        else:
+            print("  [PASS] call through an extern function-pointer variable")
 
         # An undefined symbol must be diagnosed, not executed.
         u = os.path.join(td, "u.c")

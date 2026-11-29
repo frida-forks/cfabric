@@ -212,12 +212,12 @@ static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog
         for (uint32_t c = 0; c < g_cf.core_count; c++) {
             IPCore *co = &g_cf.cores[c];
             if (co->is_defined && !co->is_static)
-                cf_link_add_sym(co->name, 1, co->jit_offset);
+                cf_link_add_sym(co->name, 1, co->jit_offset, co->body_offset);
         }
         for (uint32_t gi = 0; gi < g_cf.global_count; gi++) {
             GlobalVar *gv = &g_cf.globals[gi];
             if (gv->is_static || strncmp(gv->name, "__sl_", 5) == 0) continue;
-            cf_link_add_sym(gv->name, 0, g_cf.data_base + gv->data_off);
+            cf_link_add_sym(gv->name, 0, g_cf.data_base + gv->data_off, 0);
         }
         if (g_cf.main_core_id >= 0) main_off = (int)g_cf.cores[g_cf.main_core_id].jit_offset;
         if (g_cf.init_core_id >= 0) cf_link_note_init(g_cf.cores[g_cf.init_core_id].jit_offset);
@@ -246,6 +246,16 @@ static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog
 
     cf_fabric_exec_enable();
     cf_fabric_flush_icache(g_cf.jit_buf, g_cf.jit_len);
+
+    if (getenv("CF_LINK_DUMP")) {
+        FILE *df = fopen(getenv("CF_LINK_DUMP"), "wb");
+        if (df) { fwrite(g_cf.jit_buf, 1, g_cf.jit_len, df); fclose(df); }
+    }
+    if (getenv("CF_LINK_TRACE")) {
+        fprintf(stderr, "jit_buf=%p data_arena=%p len=%u data=%u\n",
+                (void *)g_cf.jit_buf, (void *)g_cf.data_arena,
+                g_cf.jit_len, cf_link_data_end());
+    }
 
     int64_t t1 = cf_now_ns();
     if (g_cf.cli_flags & CLI_DUMP_STATS) {

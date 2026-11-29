@@ -277,7 +277,7 @@ void *cf_resolve_extern_quiet(const char *name) { return cf_resolve_internal(nam
 #define CF_LINK_MAX_RELOCS 16384
 #define CF_LINK_MAX_INITS  1024
 
-typedef struct { char name[64]; uint32_t value; uint8_t is_code; } CfLinkSym;
+typedef struct { char name[64]; uint32_t value; uint32_t body_value; uint8_t is_code; } CfLinkSym;
 typedef struct { uint32_t patch_off; char name[64]; } CfLinkReloc;
 
 typedef struct {
@@ -304,13 +304,15 @@ uint32_t cf_link_data_end(void) { return s_link.data_end; }
 uint32_t cf_link_reloc_count(void) { return s_link.reloc_count; }
 void cf_link_set_data_end(uint32_t end) { s_link.data_end = end; }
 
-void cf_link_add_sym(const char *name, int is_code, uint32_t value) {
+void cf_link_add_sym(const char *name, int is_code, uint32_t value, uint32_t body_value) {
     if (s_link.sym_count >= CF_LINK_MAX_SYMS) return;
     CfLinkSym *sy = &s_link.syms[s_link.sym_count++];
     memset(sy, 0, sizeof(*sy));
     strncpy(sy->name, name, 63);
     sy->is_code = (uint8_t)(is_code ? 1 : 0);
     sy->value   = value;
+    sy->body_value = body_value;
+    if (getenv("CF_LINK_TRACE")) fprintf(stderr, "sym %u %s %d %u\n", value, name, is_code, body_value);
 }
 
 void *cf_link_lookup(const char *name) {
@@ -320,6 +322,16 @@ void *cf_link_lookup(const char *name) {
                  ? (void *)(g_cf.jit_buf + s_link.syms[i].value)
                  : (void *)(g_cf.data_arena + s_link.syms[i].value);
         }
+    }
+    return NULL;
+}
+
+/* Entry point *after* the prologue (the backend's tail-call target).  Used by
+ * the debugger hook to stop once the frame is laid out. */
+void *cf_link_lookup_body(const char *name) {
+    for (uint32_t i = 0; i < s_link.sym_count; i++) {
+        if (s_link.syms[i].is_code && strcmp(s_link.syms[i].name, name) == 0)
+            return (void *)(g_cf.jit_buf + s_link.syms[i].body_value);
     }
     return NULL;
 }

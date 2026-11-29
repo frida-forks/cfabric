@@ -275,11 +275,13 @@ make doom-link     DOOM_SRC=/path/to/doomgeneric   # 82 TUs link, 0 undefined
 make doom-wad && make doom-run DOOM_SRC=...        # run against shareware doom1.wad
 ```
 
-With the shareware IWAD the linked engine runs the entire startup and WAD load
-(zone, palette, textures, sprites, status bar, video) and then dies on the
-first level load — a stack-corruption bug in the compiler that is localised in
-[`docs/doom.md`](docs/doom.md#known-miscompile-stack-corruption-at-the-first-level-load)
-but not yet fixed.
+With the shareware IWAD the linked engine initialises, loads the WAD, builds
+the BSP and **draws the title screen, ordering page and credits** (the headless
+port writes the framebuffer to a PPM). Running it also found and fixed two real
+miscompiles — unsized local arrays reserving no stack, and calls through
+`extern` function-pointer variables jumping to the data symbol; see
+[`docs/doom.md`](docs/doom.md). The remaining glitch is the screen wipe between
+pages, which never completes.
 
 See [`docs/doom.md`](docs/doom.md) for the measured table, the construct-by-construct
 list, and the M1/M2/M3 path (varargs → linker → port).

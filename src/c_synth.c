@@ -1294,7 +1294,13 @@ static ExprVal synth_postfix(LVal *out_lv) {
 
         int li = find_local(name);
         int gi = (li < 0) ? find_global(name) : -1;
-        if (peek_kind() == TOK_LPAREN && li < 0 && gi < 0) {
+        /* An `extern` *variable* of function-pointer type is not a function:
+         * `colfunc()` must load the pointer and call through it (indirect),
+         * not emit a direct call to the symbol.  In link mode the symbol
+         * exists as a data symbol, so a direct call would jump into .data. */
+        int xe = (li < 0 && gi < 0) ? find_extern(name) : -1;
+        bool name_is_extern_var = (xe >= 0 && g_cf.externs[xe].is_var);
+        if (peek_kind() == TOK_LPAREN && li < 0 && gi < 0 && !name_is_extern_var) {
             ev = synth_call_by_name(name, line);
         } else {
             if (li >= 0) {
@@ -1747,6 +1753,7 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
                           "(add its header or a prototype)", name);
     }
     ExternFn *ef = &g_cf.externs[eid];
+    if (ef->is_var) cf_die((int)line, "'%s' is a variable, not a function", name);
     uint16_t coerced[16];
     CType    ptys[16];
     bool     is_vas[16];
@@ -2422,6 +2429,11 @@ static void emit_zero_stack_bytes(uint32_t stack_off, uint32_t sz) {
     }
 }
 
+
+/* Brace initializer for a struct living at `stack_off` (a local aggregate or a
+ * struct element of a local array).  The caller zeroes the object first. */
+static void parse_local_struct_init(uint32_t stack_off, CType ty);
+
 /* Nested-brace initializer for stack arrays (2-D arrays, arrays of structs).
  * `stack_off` is where this array lives; the caller zeroes the whole object
  * up front, so omitted elements (here and in subranges) stay zero. */
@@ -2437,8 +2449,12 @@ static void parse_local_arr_init(uint32_t stack_off, CType ty) {
             expect_tok(TOK_RBRACK, "']' in array designator");
             expect_tok(TOK_ASSIGN, "'=' after array designator");
         }
-        if ((ety.is_array || ty_is_struct(ety)) && peek_kind() == TOK_LBRACE) {
-            /* Row of rows / row of structs: zero the subrange and recurse. */
+        if (ty_is_struct(ety) && peek_kind() == TOK_LBRACE) {
+            /* Element is a struct: its own brace list. */
+            emit_zero_stack_bytes(stack_off + idx * esz, cf_type_size(ety));
+            parse_local_struct_init(stack_off + idx * esz, ety);
+        } else if (ety.is_array && peek_kind() == TOK_LBRACE) {
+            /* Row of rows: zero the subrange and recurse. */
             emit_zero_stack_bytes(stack_off + idx * esz, cf_type_size(ety));
             parse_local_arr_init(stack_off + idx * esz, ety);
         } else if (ety.is_array && (ety.base == TY_I8 || ety.base == TY_U8) &&
@@ -2459,6 +2475,9 @@ static void parse_local_arr_init(uint32_t stack_off, CType ty) {
             cf_die((int)cur_line(),
                    "flat initializer for a multi-dimensional array; use nested braces");
         } else {
+            if (ty.array_len && idx >= ty.array_len)
+                cf_die((int)cur_line(), "excess elements in array initializer (%u > %u)",
+                       (unsigned)(idx + 1), (unsigned)ty.array_len);
             ExprVal iv = synth_assign();
             uint16_t w = coerce_wire(iv.wire, iv.type, ety);
             uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE,
@@ -2472,8 +2491,98 @@ static void parse_local_arr_init(uint32_t stack_off, CType ty) {
     expect_tok(TOK_RBRACE, "'}'");
 }
 
+/* Number of elements an `int a[] = { ... }` initializer declares, without
+ * consuming tokens.  An unsized local array used to be sized before its
+ * initializer was seen, so cf_type_size() returned 0 and the frame reserved
+ * nothing: the initializer then wrote straight past the frame into the
+ * caller's saved registers (Doom's S_Start does exactly this with its
+ * `int spmus[] = { mus_e3m4, ... }`).  */
+static uint32_t count_brace_elements(void) {
+    if (peek_kind() != TOK_LBRACE) return 0;
+    uint32_t depth = 0, commas = 0;
+    bool any = false, last_comma = false;
+    for (uint32_t i = s_pos; i < g_cf.tok_count; i++) {
+        uint16_t k = g_cf.tokens[i].kind;
+        if (k == TOK_LBRACE) {
+            depth++;
+            if (depth > 1) { any = true; last_comma = false; }
+            continue;
+        }
+        if (k == TOK_RBRACE) {
+            if (depth == 1) break;
+            depth--;
+            continue;
+        }
+        if (depth != 1) continue;
+        if (k == TOK_COMMA) { commas++; last_comma = true; }
+        else { any = true; last_comma = false; }
+    }
+    if (!any && commas == 0) return 0;
+    return last_comma ? commas : commas + 1;
+}
+
+
+static void parse_local_struct_init(uint32_t stack_off, CType ty) {
+    StructDef *sd = &g_cf.structs[ty.base - TY_STRUCT_BASE];
+    uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
+                              WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)stack_off);
+    expect_tok(TOK_LBRACE, "'{' in struct initializer");
+    uint16_t fi = 0;
+    while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
+        if (peek_kind() == TOK_DOT) {
+            s_pos++;
+            if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected field name after '.'");
+            char fname[48];
+            tok_ident_str(cur_tok(), fname, sizeof(fname));
+            s_pos++;
+            expect_tok(TOK_ASSIGN, "'=' after field designator");
+            int found = -1;
+            for (uint16_t k = 0; k < sd->num_fields; k++) {
+                if (strcmp(sd->fields[k].name, fname) == 0) { found = k; break; }
+            }
+            if (found < 0) cf_die((int)cur_line(), "struct/union '%s' has no field '%s'", sd->name, fname);
+            fi = (uint16_t)found;
+        }
+        if (fi >= sd->num_fields) cf_die((int)cur_line(), "excess elements in struct initializer");
+        CType fty = sd->fields[fi].type;
+        if ((fty.is_array || ty_is_struct(fty)) && peek_kind() == TOK_LBRACE) {
+            uint32_t foff = stack_off + sd->fields[fi].offset;
+            emit_zero_stack_bytes(foff, cf_type_size(fty));
+            if (fty.is_array) parse_local_arr_init(foff, fty);
+            else              parse_local_struct_init(foff, fty);
+            fi++;
+            if (peek_kind() == TOK_COMMA) s_pos++;
+            continue;
+        }
+        ExprVal iv = synth_assign();
+        if (ty_is_struct(fty)) {
+            uint16_t faddr = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
+                                       (int32_t)(stack_off + sd->fields[fi].offset));
+            emit_struct_copy(faddr, iv.wire, cf_type_size(fty));
+        } else {
+            uint16_t w = coerce_wire(iv.wire, iv.type, fty);
+            LVal lv = { LV_MEM, 0, base, WIRE_NONE, (int32_t)sd->fields[fi].offset, 0, fty };
+            emit_mem_store(lv, w);
+        }
+        fi++;
+        if (peek_kind() == TOK_COMMA) s_pos++;
+    }
+    expect_tok(TOK_RBRACE, "'}'");
+}
+
 static void add_local_var(const char *name, CType ty, bool has_init) {
     if (s_local_count >= MAX_LOCALS) cf_die((int)cur_line(), "too many local variables");
+
+    /* `T a[] = {...}` / `char a[] = "..."`: the declarator has no length, so
+     * take it from the initializer before deciding how much stack to reserve. */
+    if (has_init && ty.is_array && ty.array_len == 0) {
+        if (peek_kind() == TOK_LBRACE) {
+            ty.array_len = count_brace_elements();
+        } else if (peek_kind() == TOK_STR) {
+            ty.array_len = (uint32_t)cur_tok()->len + 1u;
+        }
+    }
+
     LocalVar *v = &s_locals[s_local_count++];
     strncpy(v->name, name, 47);
     v->name[47] = '\0';
@@ -2507,53 +2616,26 @@ static void add_local_var(const char *name, CType ty, bool has_init) {
         if (peek_kind() == TOK_LBRACE && (ty.is_array || ty_is_struct(ty))) {
             /* Zero-initialize aggregate up front so designated/partial initializers leave omitted elements 0! */
             emit_zero_stack_bytes(v->stack_off, cf_type_size(ty));
-            uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
-                                      WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)v->stack_off);
             if (ty.is_array) {
                 parse_local_arr_init(v->stack_off, ty);   /* consumes '{' */
             } else {
-                StructDef *sd = &g_cf.structs[ty.base - TY_STRUCT_BASE];
-                expect_tok(TOK_LBRACE, "'{' in struct initializer");
-                uint16_t fi = 0;
-                while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-                    if (peek_kind() == TOK_DOT) {
-                        s_pos++;
-                        if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected field name after '.'");
-                        char fname[48];
-                        tok_ident_str(cur_tok(), fname, sizeof(fname));
-                        s_pos++;
-                        expect_tok(TOK_ASSIGN, "'=' after field designator");
-                        int found = -1;
-                        for (uint16_t k = 0; k < sd->num_fields; k++) {
-                            if (strcmp(sd->fields[k].name, fname) == 0) { found = k; break; }
-                        }
-                        if (found < 0) cf_die((int)cur_line(), "struct/union '%s' has no field '%s'", sd->name, fname);
-                        fi = (uint16_t)found;
-                    }
-                    if (fi >= sd->num_fields) cf_die((int)cur_line(), "excess elements in struct initializer");
-                    CType fty = sd->fields[fi].type;
-                    if ((fty.is_array || ty_is_struct(fty)) && peek_kind() == TOK_LBRACE) {
-                        uint32_t foff = v->stack_off + sd->fields[fi].offset;
-                        emit_zero_stack_bytes(foff, cf_type_size(fty));
-                        parse_local_arr_init(foff, fty);
-                        fi++;
-                        if (peek_kind() == TOK_COMMA) s_pos++;
-                        continue;
-                    }
-                    ExprVal iv = synth_assign();
-                    if (ty_is_struct(fty)) {
-                        uint16_t faddr = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
-                                                   (int32_t)(v->stack_off + sd->fields[fi].offset));
-                        emit_struct_copy(faddr, iv.wire, cf_type_size(fty));
-                    } else {
-                        uint16_t w = coerce_wire(iv.wire, iv.type, fty);
-                        LVal lv = { LV_MEM, 0, base, WIRE_NONE, (int32_t)sd->fields[fi].offset, 0, fty };
-                        emit_mem_store(lv, w);
-                    }
-                    fi++;
-                    if (peek_kind() == TOK_COMMA) s_pos++;
-                }
-                expect_tok(TOK_RBRACE, "'}'");
+                parse_local_struct_init(v->stack_off, ty);
+            }
+        } else if (ty.is_array && (ty.base == TY_I8 || ty.base == TY_U8) &&
+                   peek_kind() == TOK_STR) {
+            /* `char s[] = "..."` copies the bytes; it used to store the
+             * pointer value into the array. */
+            emit_zero_stack_bytes(v->stack_off, cf_type_size(ty));
+            Token *st = cur_tok();
+            s_pos++;
+            const char *str = g_cf.str_pool + st->val;
+            uint32_t n = (uint32_t)st->len + 1u;
+            if (ty.array_len && n > ty.array_len) n = ty.array_len;
+            uint16_t sbase = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
+                                       WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)v->stack_off);
+            for (uint32_t i2 = 0; i2 < n; i2++) {
+                LVal clv = { LV_MEM, 0, sbase, WIRE_NONE, (int32_t)i2, 0, make_type(TY_U8) };
+                emit_mem_store(clv, emit_const_int((unsigned char)str[i2]));
             }
         } else {
             ExprVal iv = synth_assign();

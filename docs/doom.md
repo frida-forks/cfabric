@@ -129,28 +129,60 @@ I_InitGraphics: framebuffer: 640x400, RGBA 8888
 That is the whole WAD load, palette/texture/sprite/flat setup, status bar and
 video setup — then it **dies on the first level load** (SIGBUS).
 
-### Known miscompile: stack corruption at the first level load
+### Two miscompiles found by running it (both fixed)
 
-Localised, not yet fixed. With the engine instrumented, the last marker is
-`[P_SetupLevel end]`; the function's own epilogue and its call site check out
-(disassembled: `blr` to the right address, balanced `stp`/`ldp` of x29/x30).
-The saved link register is nevertheless overwritten with `0x0000000500000015`
-— two 32-bit values, 5 and 21 — and `ret` jumps there.
+Running the engine surfaced two real compiler bugs. Neither was a parse
+failure; both were silent miscompiles:
 
-Evidence that it is a frame/stack accounting bug rather than a bad call target:
+**1. Unsized local arrays reserved no stack.** For `int a[] = { ... }` the
+declarator has no length, so `cf_type_size()` returned 0 and the frame reserved
+nothing — then the initializer wrote every element *past the frame*, into the
+caller's saved registers. Doom's `S_Start` does exactly this with its
+`int spmus[] = { mus_e3m4, ... }` table; the saved `x29`/`x30`/`x19`/`x20`
+came back as pairs of small integers (22/20, 21/5, 16/13 — the music lump
+numbers) and the `ret` jumped to `0x0000000500000015`.
 
-- the call to `P_SetupLevel` is `movz/movk x16` + `blr`, patched to exactly
-  `jit_buf + P_SetupLevel` (verified in the disassembly);
-- padding every frame by 32 bytes moves the failure (the level then loads and
-  the first tic runs, failing later), so the write is landing just past a
-  frame;
-- spill-slot bounds checks did not fire, so it is not an out-of-range spill
-  index.
+The frame is now sized from the initializer (brace elements, or a string
+literal for `char a[] = "..."`), an over-long initializer is a compile error
+instead of a stack smash, and local arrays of structs with brace initializers
+work too (they previously hit "cannot dereference non-pointer type").
 
-Everything up to that point — 80 TUs of 1993 C, the WAD reader, the BSP
-builder, sprite and texture setup — is byte-identical to clang's output.
+**2. `colfunc()` was emitted as a direct call to the symbol.** Doom calls
+through `void (*colfunc)(void);`, which is an *extern variable* in
+`r_segs.c`/`r_plane.c` but defined in `r_main.c`. The frontend sent any
+`name(...)` that was not a local or global to the direct-call path, found
+`colfunc` in the extern table, and emitted an extern call — so in link mode the
+relocation resolved to the *data* symbol and the renderer jumped into `.data`
+at the address of `colfunc`. An `extern` variable of function-pointer type is
+now loaded and called indirectly; a direct call to a variable is a hard error.
 
-## C99 varargs (ARM64)
+Both are pinned by tests: `tests/programs/20_unsized_local_arrays.c` (all four
+backends, diffed against clang) and a case in `tests/test_link.py` that calls
+through an extern function-pointer variable in both link orders.
+
+### What it renders
+
+With the shareware IWAD the engine initialises, loads `doom1.wad`, builds the
+BSP, draws the title screen, the ordering page and the credits, and puts up
+the status bar — `examples/doom/port_headless.c` writes the framebuffer to a
+PPM so this is checkable rather than anecdotal:
+
+| frame | screen | FNV-1a of the 640×400 RGB frame |
+|---|---|---|
+| 90 | title (DOOM logo, `PRESS ESC`) | `a436f2a9` |
+| 320 | title with the id logo | `b19d06d1` |
+| 1400 | ordering page | `f71cb50d` |
+| 3000 | credits | `e1d63869` |
+
+**Remaining issue:** the *screen wipe* between pages never completes. Doom's
+`D_Display` runs a blocking melt loop (`f_wipe.c`) that advances one slice per
+iteration; the slice progresses but never satisfies the loop's `done`
+condition, so the engine stays in the wipe and the level is only visible
+through the partially-wiped screen. That is the next thing to chase — it is a
+transition effect, not the renderer (title, pages, status bar and level
+geometry all draw correctly).
+
+## C99 varargs (ARM64)## C99 varargs (ARM64)
 
 `va_start`, `va_arg`, `va_end` and `va_copy` are implemented for ARM64/Darwin,
 in the callee. Two facts make it small:
