@@ -19,6 +19,7 @@ redistributable test suites, mirrored at retrio/gb-test-roms).
 import array
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -90,6 +91,73 @@ def png_2bit_shades(path):
 
 def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT, **kw)
+
+
+def gameboy_wasm(cf_bin, td):
+    """Game Boy core compiled to Wasm: exact parity with the native JIT.
+
+    The core is only usable in Wasm because it dispatches opcodes through
+    `void (*opf[256])(void)`, i.e. `call_indirect`. Compare the state hash,
+    cycle count and framebuffer FNV against the CFabric-native JIT run.
+    """
+    node = shutil.which("node")
+    if not node:
+        print("  [SKIP] Game Boy Wasm: node not found")
+        return 0
+    core = os.path.join(GB, "gb_core.c")
+    wasm = os.path.join(td, "gb_core.wasm")
+    r = run([cf_bin, "--wasm", "-o", wasm, core])
+    if r.returncode != 0:
+        print(f"  [FAIL] Game Boy Wasm: compile failed: {r.stderr.strip()[:200]}")
+        return 1
+    validate = shutil.which("wasm-validate")
+    if validate:
+        v = run([validate, wasm])
+        if v.returncode != 0:
+            print(f"  [FAIL] Game Boy Wasm: wasm-validate: {v.stderr.strip()[:200]}")
+            return 1
+    runner = os.path.join(GB, "gb_wasm.js")
+    fails = 0
+
+    # Frame route: hash + framebuffer bytes must match the native JIT exactly.
+    rom = os.path.join(GB, "roms", "dmg-acid2.gb")
+    if os.path.exists(rom):
+        shades = os.path.join(td, "acid_wasm.bin")
+        nat = run([cf_bin, "-I", GB, os.path.join(GB, "gb_cli.c"),
+                   "--rom", rom, "--frames", "120", "--shades", shades, "--quiet"])
+        wr = run([node, runner, wasm, rom, "120"])
+        m = re.search(r"hash=(0x[0-9a-f]+) fb=(0x[0-9a-f]+)", wr.stdout)
+        h = 0xcbf29ce484222325
+        data = open(shades, "rb").read() if os.path.exists(shades) else b""
+        for b in data:
+            h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+        ok = (m is not None and data and
+              int(m.group(2), 16) == h)
+        print(f"  [{'PASS' if ok else 'FAIL'}] Game Boy Wasm: dmg-acid2 frame + "
+              f"{len(data)} framebuffer bytes match native")
+        if not ok:
+            print(f"         native fb=0x{h:016x} wasm={wr.stdout.strip()[:120]}")
+            fails += 1
+
+    # Cycle route: blargg verdict, state hash and cycle count must match.
+    for rom_name in ("cpu_instrs_01_special.gb", "mem_timing.gb"):
+        path = os.path.join(GB, "roms", rom_name)
+        if not os.path.exists(path):
+            continue
+        wr = run([node, runner, wasm, path, "--cycles", "200000000"])
+        m = re.search(r"hash=(0x[0-9a-f]+) cycles=(\d+) verdict=(-?\d+)", wr.stdout)
+        nat = run([cf_bin, "-I", GB, os.path.join(GB, "gb_cli.c"),
+                   "--rom", path, "--cycles", "200000000"])
+        nm = re.search(r"hash=(0x[0-9a-f]+) cycles=(\d+) verdict=(-?\d+)", nat.stdout)
+        ok = (nm is not None and m is not None and
+              nm.groups() == m.groups() and m.group(3) == "1")
+        print(f"  [{'PASS' if ok else 'FAIL'}] Game Boy Wasm: {rom_name} "
+              f"verdict/hash/cycles match native")
+        if not ok:
+            print(f"         native={nm.groups() if nm else None} "
+                  f"wasm={m.groups() if m else None}")
+            fails += 1
+    return fails
 
 
 def main():
@@ -353,6 +421,8 @@ def main():
         print(f"  {d} determinism: instr_timing run twice through CFabric JIT")
         if d == "[FAIL]":
             fails += 1
+
+        fails += gameboy_wasm(cf_bin, td)
     if fails:
         if fails:
             print(f"\n{fails} gameboy test(s) FAILED")

@@ -78,19 +78,30 @@ All five also produce byte-identical output when compiled for RV64 and booted un
 CFabric now has an **AOT wasm32 backend** (`./cfabric --wasm -o prog.wasm
 prog.c`). It emits a freestanding module straight from the netlist, with no
 LLVM/emscripten dependency, and exports every defined C function. The scalar
-MVP covers integers, floats, memory, structs/address-taken locals, recursion
-and direct calls; SIMD, extern FFI and function pointers are not yet wired.
+MVP covers integers, floats, memory, structs/address-taken locals, recursion,
+direct calls and **function pointers** (a `funcref` table plus
+`call_indirect`, with pointer values kept off zero so `NULL` stays `NULL`).
+SIMD and extern FFI (WASI/printf) are not wired yet.
 
 The clang-wasm32 baseline and the CFabric-vs-clang comparison are in
 [`docs/performance.md` §7](docs/performance.md#7-webassembly-baseline-clang-wasm32-vs-native-clang):
 the same nine kernels run in Node/V8, all checksums matching. clang-Wasm is
 **1.113× native** on the geometric mean; the CFabric-Wasm MVP is **1.10×
 clang-Wasm** (parity, and faster on two kernels), but compiles in **~3–5 ms
-instead of 60–230 ms** (20–45× faster)
-and emits comparable modules (0.7–27.6 KB). Control flow is recovered with a
+instead of 63–202 ms** (19–37× faster)
+and emits comparable modules (0.7–29.8 KB). Control flow is recovered with a
 Stackifier-style structurer (dominators, natural loops, `loop`/`block`/`if`
 scopes) and falls back to a `br_table` dispatcher only for irreducible CFGs.
-Reproduce with `make bench-wasm` and `make bench-wasm-cfabric`.
+Because indirect calls work, the **Game Boy emulator now runs as Wasm**: its
+`void (*opf[256])(void)` opcode dispatch becomes `call_indirect`. All 13
+blargg ROMs report "Passed" with byte-identical state hashes and cycle counts,
+dmg-acid2's 23,040 framebuffer bytes match the native JIT, and 600 frames take
+~0.34 s in V8 (~1.6× the CFabric-native JIT, ~29× realtime).
+`make demo-gameboy-wasm` builds and runs it; see
+[`examples/gameboy/README.md`](examples/gameboy/README.md#webassembly).
+
+Reproduce with `make bench-wasm`, `make bench-wasm-cfabric` and
+`make demo-gameboy-wasm`.
 
 ### Compiler Overview
 

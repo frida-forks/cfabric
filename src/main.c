@@ -98,9 +98,13 @@ static void dump_netlist(void) {
                 fprintf(stderr, " val=%lld", (long long)g_cf.consts[n->imm]);
             } else if (n->op == OP_FFLOP_RD || n->op == OP_FFLOP_WR) {
                 fprintf(stderr, " slot=%d", n->imm);
+            } else if (n->op == OP_CMP_IMM || n->op == OP_MUX_CMP_IMM) {
+                fprintf(stderr, " k=%lld cc=%u", (long long)n->imm, n->aux);
             } else if (n->op == OP_LABEL || n->op == OP_JMP || n->op == OP_BRZ || n->op == OP_BRNZ ||
                        n->op == OP_BR_CMP || n->op == OP_BR_CMP_IMM || n->op == OP_BR_FCMP) {
                 fprintf(stderr, " L%d", n->imm);
+                if (n->op == OP_BR_CMP_IMM)
+                    fprintf(stderr, " k=%lld cc=%u", (long long)(uint16_t)n->next, n->aux);
             } else if (n->op == OP_EXTERN_CALL) {
                 fprintf(stderr, " extern=%s", g_cf.externs[n->imm].name);
             } else if (n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL) {

@@ -353,30 +353,47 @@ the same run as the CF-wasm numbers; absolute times are lower than §7's table
 
 | Benchmark | native `-O3` | clang-wasm | **CF-wasm** | CF/clang | CF compile | CF module | clang compile | clang module |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Mandelbrot 240×160 | 1.16 ms | 1.11 ms | 1.15 ms | 1.04× | 3.3 ms | 1.2 KB | 109 ms | 1.0 KB |
-| Collatz 1..100k | 10.82 ms | 13.73 ms | 13.92 ms | 1.01× | 3.4 ms | 0.8 KB | 77 ms | 0.9 KB |
-| Prime Sieve N=1M | 1.01 ms | 1.37 ms | 1.27 ms | **0.93×** | 4.1 ms | 1.8 KB | 71 ms | 1.3 KB |
-| fib(35) | 27.21 ms | 21.23 ms | 25.95 ms | 1.22× | 3.3 ms | 0.7 KB | 59 ms | 0.5 KB |
-| Raytracer 320×200 (f64) | 2.49 ms | 2.75 ms | 2.32 ms | **0.84×** | 3.8 ms | 8.4 KB | 66 ms | 3.3 KB |
-| Sudoku MRV (3 hard) | 2.50 ms | 2.69 ms | 3.37 ms | 1.25× | 4.2 ms | 27.6 KB | 145 ms | 8.3 KB |
-| Sudoku DLX+FC (4 hard) | 3.67 ms | 4.21 ms | 5.73 ms | 1.36× | 4.9 ms | 27.2 KB | 227 ms | 20.1 KB |
-| Merge Sort N=100k | 3.87 ms | 5.69 ms | 6.72 ms | 1.18× | 3.6 ms | 2.9 KB | 70 ms | 2.0 KB |
-| Quick Sort N=100k | 5.05 ms | 5.21 ms | 6.00 ms | 1.15× | 3.3 ms | 2.3 KB | 66 ms | 1.4 KB |
+| Mandelbrot 240×160 | 1.17 ms | 1.12 ms | 1.16 ms | 1.03× | 4.4 ms | 1.2 KB | 66 ms | 1.0 KB |
+| Collatz 1..100k | 10.98 ms | 13.77 ms | 13.92 ms | 1.01× | 3.4 ms | 0.9 KB | 63 ms | 0.9 KB |
+| Prime Sieve N=1M | 1.03 ms | 1.37 ms | 1.29 ms | **0.94×** | 3.5 ms | 1.8 KB | 79 ms | 1.3 KB |
+| fib(35) | 27.53 ms | 22.34 ms | 26.66 ms | 1.19× | 3.3 ms | 0.7 KB | 85 ms | 0.5 KB |
+| Raytracer 320×200 (f64) | 2.56 ms | 2.84 ms | 2.37 ms | **0.84×** | 3.9 ms | 8.4 KB | 93 ms | 3.3 KB |
+| Sudoku MRV (3 hard) | 2.54 ms | 2.73 ms | 3.42 ms | 1.25× | 4.3 ms | 29.8 KB | 92 ms | 8.3 KB |
+| Sudoku DLX+FC (4 hard) | 3.74 ms | 4.31 ms | 5.87 ms | 1.36× | 5.4 ms | 27.4 KB | 202 ms | 20.1 KB |
+| Merge Sort N=100k | 3.94 ms | 5.71 ms | 6.77 ms | 1.19× | 4.1 ms | 2.9 KB | 75 ms | 2.0 KB |
+| Quick Sort N=100k | 5.09 ms | 5.28 ms | 6.14 ms | 1.16× | 3.6 ms | 2.3 KB | 82 ms | 1.4 KB |
 
-**Geometric mean CF-wasm / clang-wasm: 1.099×** — effectively parity, and
+**Geometric mean CF-wasm / clang-wasm: 1.098×** — effectively parity, and
 faster than clang-Wasm on Prime Sieve and Raytracer. All checksums match native
 and clang-Wasm.
 
 The dispatcher was the entire gap: replacing it with the structurer took the
-geomean from **2.185× to 1.099×** (fib 42.0 → 26.0 ms, Quick Sort 26.1 → 6.0 ms,
-Mandelbrot 3.58 → 1.15 ms), while the module sizes stayed the same or shrank.
-The trade-off is explicit: CFabric emits a correct module in **~3–5 ms**, ~20–45×
-faster than clang-wasm32, with comparable module sizes.
+geomean from **2.185× to ~1.10×** (fib 42.0 → 26.7 ms, Quick Sort 26.1 → 6.1 ms,
+Mandelbrot 3.58 → 1.16 ms), while module sizes stayed in the same range.
+The trade-off is explicit: CFabric emits a correct module in **~3–5 ms**, ~19–37×
+faster than clang-wasm32.
+
+Function pointers are supported through a `funcref` table (`table[i] =
+function i`, pointer values hold `i + 1` so `0` stays `NULL`) and
+`call_indirect` with a type interned from the call site's `OP_ARG` types and
+the declared return kind. That is what lets the Game Boy core run: its
+`opf[256]` opcode dispatch is an indirect call.
+
+Game Boy core as Wasm (Node 26/V8, same run):
+
+| | native CFabric JIT | **CFabric-Wasm** | ratio |
+| :--- | ---: | ---: | ---: |
+| 600 frames, dmg-acid2 | 0.22 s | **0.34 s** | 1.55× |
+| per frame | 0.37 ms | 0.57 ms | — |
+
+Parity is exact: all 13 blargg ROMs report "Passed" with identical state
+hashes and cycle counts, dmg-acid2's 23,040 framebuffer bytes match, and
+Libbet's 600-frame hash matches the golden native hash.
 
 Limitations of the MVP: scalar only (SIMD is disabled for `ARCH_WASM`), no
-`OP_EXTERN_CALL`/`OP_CALL_IND` (no printf/WASI or function pointers yet), no
-tail-call optimisation, and FMA is lowered to mul+add (these kernels happen to
-checksum-match). The host ABI uses i64 for all C integers (BigInt from JS).
+`OP_EXTERN_CALL` (no printf/WASI yet), no tail-call optimisation, and FMA is
+lowered to mul+add (these kernels happen to checksum-match). The host ABI uses
+i64 for all C integers (BigInt from JS).
 
 Reproduce: `make bench-wasm-cfabric` (writes `bench/wasm_cfabric_results.txt`).
 
@@ -397,7 +414,7 @@ Observations:
   The module sizes exclude `wasm-opt`; native numbers are frequency-sensitive.
 - Context: on the same machine state, CFabric-native is **1.055× clang `-O3`**
   (94.8% of `-O3` speed, §1/`bench/benchmark_vs_clang.py`). CFabric-Wasm at
-  1.099× clang-Wasm is therefore within ~1.16× of CFabric-native on these
+  ~1.10× clang-Wasm is therefore within ~1.16× of CFabric-native on these
   kernels — while compiling in a few milliseconds and emitting a
   self-contained module.
 - Reproduce: `make bench-wasm` (writes `bench/wasm_results.txt`).

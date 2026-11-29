@@ -1388,7 +1388,7 @@ static void emit_one_core_rv64(IPCore *core) {
         }
         case OP_BR_CMP_IMM: {
             uint32_t r1 = load_int_op(n->in0, RV_T0);
-            int32_t imm = (int32_t)(int16_t)n->next;
+            int32_t imm = (int32_t)(uint16_t)n->next;
             if (imm == 0) {
                 rv_emit_cmp_branch(n->aux, r1, RV_ZERO, (uint32_t)n->imm);
             } else {

@@ -105,18 +105,36 @@ static uint64_t irr(void) {
     return h;
 }
 
-uint64_t cf_checksums(void) { return nested() ^ sw() ^ irr(); }
+/* BR_CMP_IMM with an immediate >= 0x8000 must stay unsigned. This is the
+ * Game Boy memory-map dispatch shape (a < 0x8000u, a < 0xA000u, ...). */
+static uint64_t thresholds(uint16_t base) {
+    uint64_t h = 0;
+    for (uint32_t i = 0; i < 8; i++) {
+        uint16_t a = (uint16_t)(base + i * 0x2000u);
+        if (a < 0x8000u) h = h * 3u + 1u;
+        else if (a < 0xA000u) h = h * 3u + 2u;
+        else if (a < 0xC000u) h = h * 3u + 3u;
+        else if (a < 0xFE00u) h = h * 3u + 4u;
+        else h = h * 3u + 5u;
+    }
+    return h;
+}
+uint64_t cf_thresholds(void) { return thresholds(0x1000u) * 1000u + thresholds(0xCFFFu); }
+
+uint64_t cf_checksums(void) { return nested() ^ sw() ^ irr() ^ cf_thresholds(); }
 uint64_t cf_nested(void) { return nested(); }
 uint64_t cf_sw(void) { return sw(); }
 uint64_t cf_irr(void) { return irr(); }
+uint64_t cf_thresh(void) { return cf_thresholds(); }
 """
 
 CF_MAIN = r"""
 #include <stdio.h>
 int main(void) {
-    printf("%llu %llu %llu %llu\n",
+    printf("%llu %llu %llu %llu %llu\n",
            (unsigned long long)cf_checksums(), (unsigned long long)cf_nested(),
-           (unsigned long long)cf_sw(), (unsigned long long)cf_irr());
+           (unsigned long long)cf_sw(), (unsigned long long)cf_irr(),
+           (unsigned long long)cf_thresh());
     return 0;
 }
 """
@@ -128,7 +146,8 @@ const fs = require("fs");
   const inst = await WebAssembly.instantiate(mod, {});
   const e = inst.exports;
   const u = (x) => BigInt.asUintN(64, x).toString();
-  console.log([u(e.cf_checksums()), u(e.cf_nested()), u(e.cf_sw()), u(e.cf_irr())].join(" "));
+  console.log([u(e.cf_checksums()), u(e.cf_nested()), u(e.cf_sw()), u(e.cf_irr()),
+               u(e.cf_thresh())].join(" "));
 })().catch((e) => { console.error(e.message); process.exit(1); });
 """
 

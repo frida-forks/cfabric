@@ -29,9 +29,9 @@ static uint32_t s_macro_count;
 static uint32_t s_pp_out_pos;
 static uint8_t  s_vhdr_seen[16]; /* prevent duplicate virtual header injection */
 
-/* Temporary static include file buffers (max depth 4 * 64KB = 256KB) */
+/* Temporary static include file buffers (max depth 4 * 256KB = 1MB) */
 #define MAX_INC_DEPTH 4
-#define INC_BUF_SIZE  65536
+#define INC_BUF_SIZE  262144
 static char s_inc_bufs[MAX_INC_DEPTH][INC_BUF_SIZE];
 
 static void pp_emit_char(char c) {
@@ -611,6 +611,13 @@ static void include_local_file(const char *fname, int depth, int line) {
         cf_die(line, "cannot open included file \"%s\"", fname);
     }
     ssize_t n = read(fd, s_inc_bufs[depth], INC_BUF_SIZE - 1);
+    if (n == INC_BUF_SIZE - 1) {
+        char extra;
+        if (read(fd, &extra, 1) > 0) {
+            close(fd);
+            cf_die(line, "included file \"%s\" exceeds %d bytes", fname, INC_BUF_SIZE - 1);
+        }
+    }
     close(fd);
     if (n < 0) n = 0;
     s_inc_bufs[depth][n] = '\0';

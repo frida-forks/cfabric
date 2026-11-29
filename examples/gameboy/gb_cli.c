@@ -59,29 +59,6 @@ static const uint8_t dmg_pal[4][3] = {
     {0xE0, 0xF8, 0xD0}, {0x88, 0xC0, 0x70}, {0x34, 0x68, 0x56}, {0x08, 0x18, 0x20}
 };
 
-static unsigned long long gb_state_hash(void) {
-    unsigned long long h = 0xcbf29ce484222325ULL;
-    int i;
-    uint32_t k;
-    for (k = 0; k < 8192; k++) {
-        h ^= vram[k];  h *= 0x100000001b3ULL;
-        h ^= wram[k];  h *= 0x100000001b3ULL;
-    }
-    for (k = 0; k < 160; k++) { h ^= oam[k];  h *= 0x100000001b3ULL; }
-    for (k = 0; k < 128; k++) { h ^= hram[k]; h *= 0x100000001b3ULL; }
-    for (k = 0; k < 0x80; k++) { h ^= io[k];  h *= 0x100000001b3ULL; }
-    { uint8_t regs[12];
-      regs[0] = rA; regs[1] = rF; regs[2] = rB; regs[3] = rC;
-      regs[4] = rD; regs[5] = rE; regs[6] = rH; regs[7] = rL;
-      regs[8] = (uint8_t)rSP; regs[9] = (uint8_t)(rSP >> 8);
-      regs[10] = (uint8_t)rPC; regs[11] = (uint8_t)(rPC >> 8);
-      for (i = 0; i < 12; i++) { h ^= regs[i]; h *= 0x100000001b3ULL; } }
-    { uint8_t t2[4];
-      t2[0] = tima; t2[1] = tma; t2[2] = io[7]; t2[3] = (uint8_t)(rIME | (rHalted << 1));
-      for (i = 0; i < 4; i++) { h ^= t2[i]; h *= 0x100000001b3ULL; } }
-    return h;
-}
-
 static void write_shades(const char *path) {
     FILE *f = fopen(path, "wb");
     int x, y;

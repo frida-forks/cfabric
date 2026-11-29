@@ -1528,7 +1528,7 @@ static bool pass_if_convert(IPCore *core) {
                             } else if (n.op == OP_BR_CMP_IMM) {
                                 cond_w = inl_emit(&out_cnt, OP_CMP_IMM, FLAG_PURE | FLAG_BOOL,
                                                   invert_cc(n.aux), s_caller_map[n.in0], WIRE_NONE,
-                                                  WIRE_NONE, (int32_t)(int16_t)n.next);
+                                                  WIRE_NONE, (int32_t)(uint16_t)n.next);
                             } else if (n.op == OP_BR_FCMP) {
                                 cond_w = inl_emit(&out_cnt, OP_FCMP, FLAG_PURE | FLAG_BOOL | (n.flags & FLAG_F32),
                                                   invert_cc(n.aux), s_caller_map[n.in0], s_caller_map[n.in1],
@@ -1693,7 +1693,7 @@ static bool pass_if_convert(IPCore *core) {
                             } else if (n.op == OP_BR_CMP_IMM) {
                                 cond_w = inl_emit(&out_cnt, OP_CMP_IMM, FLAG_PURE | FLAG_BOOL,
                                                   invert_cc(n.aux), s_caller_map[n.in0], WIRE_NONE,
-                                                  WIRE_NONE, (int32_t)(int16_t)n.next);
+                                                  WIRE_NONE, (int32_t)(uint16_t)n.next);
                             } else if (n.op == OP_BR_FCMP) {
                                 cond_w = inl_emit(&out_cnt, OP_FCMP, FLAG_PURE | FLAG_BOOL | (n.flags & FLAG_F32),
                                                   invert_cc(n.aux), s_caller_map[n.in0], s_caller_map[n.in1],

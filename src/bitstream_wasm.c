@@ -21,8 +21,9 @@
  *   - Data arena at WASM_DATA_BASE, strings after it, shadow stack at the top.
  *     Address-taken locals use the shadow stack (address-taken frames only).
  *
- * Scalar subset first: integer/FP ops, calls, memory. SIMD, indirect calls,
- * extern calls and bare-metal MMIO die with a clear message.
+ * Scalar subset: integer/FP ops, direct and indirect calls, memory, function
+ * pointers (funcref table + call_indirect). SIMD, extern calls and bare-metal
+ * MMIO die with a clear message.
  * ========================================================================== */
 #include "cfabric_ir.h"
 #include <stdio.h>
@@ -284,6 +285,16 @@ static uint16_t s_pargs[24];
 static int      s_npargs;
 static uint32_t s_cur_core_id;
 static int32_t  s_core_func[MAX_CORES];
+static int32_t  s_core_type[MAX_CORES];
+static int32_t  s_init_type;
+
+/* Function type table: one entry per defined core, the start trampoline, and
+ * every distinct indirect-call signature. call_indirect needs a type index. */
+#define MAX_WTYPE 1024
+typedef struct { uint8_t np; uint8_t params[16]; uint8_t ret; } WSig;
+static WSig     s_wtypes[MAX_WTYPE];
+static uint32_t s_nwtypes;
+static int32_t  s_ind_type[MAX_NODES];   /* OP_CALL_IND node -> type index */
 
 static uint32_t align16(uint32_t v) { return (v + 15u) & ~15u; }
 
@@ -412,20 +423,38 @@ static int32_t arg_of(uint16_t w) {
 static void emit_call(const Node *n) {
     int i;
     int callee = -1;
+    int32_t ind_type = -1;
     uint32_t ret_ty = WT_EMPTY;
     if (n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL) {
         callee = s_core_func[n->imm];
         if (callee < 0) wasm_die("call to undefined core");
         ret_ty = wasm_ctype(g_cf.cores[n->imm].ret_type);
+    } else if (n->op == OP_CALL_IND) {
+        if (n->next != 0)
+            wasm_die("variadic indirect calls are not supported in the Wasm backend yet");
+        if (n->in0 == WIRE_NONE) wasm_die("indirect call without a target");
+        ind_type = s_ind_type[n - g_cf.nodes];
+        if (ind_type < 0) wasm_die("unsupported indirect call signature");
+        ret_ty = (n->imm == 0) ? WT_EMPTY : (n->imm == 2) ? WT_F64
+               : (n->imm == 3) ? WT_F32 : WT_I64;
     } else {
-        wasm_die("extern/indirect calls are not implemented in the Wasm backend yet");
+        wasm_die("extern calls are not implemented in the Wasm backend yet");
     }
     if (s_npargs != (int)((n->aux & 0x0Fu) + ((n->aux >> 4) & 0x0Fu)))
         wasm_die("argument count mismatch at call");
     for (i = 0; i < s_npargs; i++) local_get(arg_of(s_pargs[i]));
-    w8(W_CALL); wuleb((uint32_t)callee);
+    if (n->op == OP_CALL_IND) {
+        /* Function pointer values are table slots + 1, so NULL stays 0. */
+        get_wire(n->in0);
+        i64_const(1); w8(W_I64_SUB);
+        w8(W_I32_WRAP_I64);
+        w8(W_CALL_IND); wuleb((uint32_t)ind_type); wuleb(0);
+    } else {
+        w8(W_CALL); wuleb((uint32_t)callee);
+    }
     s_npargs = 0;
-    if (ret_ty != WT_EMPTY && n->op == OP_CORE_CALL) set_node((uint16_t)(n - g_cf.nodes));
+    if (ret_ty != WT_EMPTY && n->op != OP_CORE_TAIL)
+        set_node((uint16_t)(n - g_cf.nodes));
 }
 
 
@@ -616,8 +645,17 @@ static void emit_value_node(const Node *n) {
         i64_const((int64_t)(align16(WASM_DATA_BASE + g_cf.data_used) + (uint32_t)n->imm));
         set_node(id);
         break;
-    case OP_CORE_ADDR:
-        wasm_die("function pointers are not implemented in the Wasm backend yet");
+    case OP_CORE_ADDR: {
+        int cid;
+        if (n->aux == 1)
+            wasm_die("function pointers to externs are not supported in the Wasm backend yet");
+        cid = n->imm;
+        if (cid < 0 || cid >= (int)g_cf.core_count) wasm_die("bad core address");
+        if (s_core_func[cid] < 0) wasm_die("address of an undefined core");
+        i64_const((int64_t)s_core_func[cid] + 1);   /* 0 stays NULL */
+        set_node(id);
+        break;
+    }
 
     /* Memory */
     case OP_MEM_LD: {
@@ -673,6 +711,7 @@ static void emit_value_node(const Node *n) {
         if (s_npargs < 24) s_pargs[s_npargs++] = n->in0;
         break;
     case OP_CORE_CALL: emit_call(n); break;
+    case OP_CALL_IND:  emit_call(n); break;
     case OP_CORE_TAIL: emit_call(n); restore_frame(); w8(W_RETURN); break;
     case OP_RET:
         if (n->in0 != WIRE_NONE) { get_wire(n->in0); restore_frame(); w8(W_RETURN); }
@@ -748,7 +787,7 @@ static void emit_branch_node(const Node *n, uint32_t bb) {
     else if (n->op == OP_BR_CMP)
         emit_branch(bb, s_lbl_bb[n->imm], next, 2, n->in0, n->in1, 0, n->aux);
     else if (n->op == OP_BR_CMP_IMM)
-        emit_branch(bb, s_lbl_bb[n->imm], next, 3, n->in0, 0, (int16_t)n->next, n->aux);
+        emit_branch(bb, s_lbl_bb[n->imm], next, 3, n->in0, 0, (int32_t)(uint16_t)n->next, n->aux);
     else
         emit_branch(bb, s_lbl_bb[n->imm], next, 4, n->in0, n->in1, 0, n->aux);
 }
@@ -834,7 +873,7 @@ static void emit_cond_i32(const Node *n) {
     case OP_BR_CMP:
         get_wire(n->in0); get_wire(n->in1); w8(cc_cmp_op(n->aux)); break;
     case OP_BR_CMP_IMM:
-        get_wire(n->in0); i64_const((int16_t)n->next); w8(cc_cmp_op(n->aux)); break;
+        get_wire(n->in0); i64_const((int64_t)(uint16_t)n->next); w8(cc_cmp_op(n->aux)); break;
     case OP_BR_FCMP: {
         int f32 = (g_cf.nodes[n->in0].flags & FLAG_F32) != 0;
         get_wire(n->in0); get_wire(n->in1); w8(fcmp_op(n->aux, f32)); break;
@@ -1424,6 +1463,48 @@ static void slot_free(uint8_t t, int slot, int *freel, int *nfree) {
     if (slot >= 0) freel[(*nfree)++] = slot;
 }
 
+static int32_t w_type_intern(uint8_t np, const uint8_t *params, uint8_t ret) {
+    uint32_t i;
+    for (i = 0; i < s_nwtypes; i++) {
+        WSig *t = &s_wtypes[i];
+        if (t->np != np || t->ret != ret) continue;
+        if (np && memcmp(t->params, params, np) != 0) continue;
+        return (int32_t)i;
+    }
+    if (s_nwtypes >= MAX_WTYPE) wasm_die("too many wasm function types");
+    s_wtypes[s_nwtypes].np = np;
+    s_wtypes[s_nwtypes].ret = ret;
+    if (np) memcpy(s_wtypes[s_nwtypes].params, params, np);
+    return (int32_t)s_nwtypes++;
+}
+
+/* Recover the declared signature of an indirect call from its OP_ARG nodes
+ * (emitted immediately before the call, in source order) and the return kind
+ * the frontend records in `imm`. */
+static int32_t w_call_sig(const IPCore *core, uint32_t idx) {
+    const Node *cn = &g_cf.nodes[idx];
+    int nargs = (int)((cn->aux & 0x0Fu) + ((cn->aux >> 4) & 0x0Fu));
+    uint8_t ps[16];
+    uint8_t ret;
+    int k;
+    if (nargs > 16) return -1;
+    if (idx < core->start_node + (uint32_t)nargs) return -1;
+    for (k = 0; k < nargs; k++) {
+        const Node *a = &g_cf.nodes[idx - (uint32_t)nargs + (uint32_t)k];
+        uint8_t f;
+        if (a->op != OP_ARG) return -1;
+        f = a->flags;
+        ps[k] = (f & FLAG_FLOAT) ? ((f & FLAG_F32) ? WT_F32 : WT_F64) : WT_I64;
+    }
+    switch (cn->imm) {
+    case 0:  ret = WT_EMPTY; break;
+    case 2:  ret = WT_F64;   break;
+    case 3:  ret = WT_F32;   break;
+    default: ret = WT_I64;   break;
+    }
+    return w_type_intern((uint8_t)nargs, ps, ret);
+}
+
 static void emit_function(const IPCore *core, int func_index) {
     uint32_t i;
     int idx;
@@ -1447,9 +1528,15 @@ static void emit_function(const IPCore *core, int func_index) {
         s_flop_local[i] = idx++;
     }
 
-    /* Linear last-use pool for SSA wires. Loop-carried values are flops, so a
-     * raw wire is never live across a back edge; intervals over the node list
-     * are enough. Reusing locals here is what lets V8 keep them in registers. */
+    build_bbs(start, end);
+    analyze_bbs();
+
+    /* Last-use pool for SSA wires. Loop-carried values are flops, so a raw wire
+     * is never live across a back edge. The structured emitter may place basic
+     * blocks in a different textual order than the node list, so a slot is only
+     * recycled when the definition and its last use are in the same block;
+     * otherwise it stays allocated for the whole function. Reusing locals here
+     * is what lets V8 keep them in registers. */
     for (i = 0; i < g_cf.node_count; i++) { s_last_use[i] = -1; s_freed_at[i] = -1; }
     for (i = start; i < end; i++) {
         Node *n = &g_cf.nodes[i];
@@ -1478,7 +1565,9 @@ static void emit_function(const IPCore *core, int func_index) {
             uint16_t w = in[k];
             if (w == WIRE_NONE || w >= g_cf.node_count) continue;
             if (s_last_use[w] == (int32_t)i && s_freed_at[w] != (int32_t)i) {
-                int slot = s_node_slot[w];
+                int slot;
+                if (s_node_bb[w] != s_node_bb[i]) continue;   /* live across blocks */
+                slot = s_node_slot[w];
                 if (slot >= 0) {
                     uint8_t t = s_node_stype[w];
                     if (t == WT_F32) slot_free(t, slot, s_free_f32, &s_nfree_f32);
@@ -1536,8 +1625,6 @@ static void emit_function(const IPCore *core, int func_index) {
         global_set(0);
     }
 
-    build_bbs(start, end);
-    analyze_bbs();
     {
         int path = 0;
         if (emit_simple_loop()) path = 1;
@@ -1553,9 +1640,8 @@ static void emit_function(const IPCore *core, int func_index) {
 
 /* ---- module assembly ---- */
 void cf_bitstream_emit_wasm(void) {
-    uint32_t i, ndef = 0;
+    uint32_t i, ndef = 0, nfunc;
     int32_t def_ids[MAX_CORES];
-    uint32_t type_count;
     uint32_t str_base, stack_top, pages;
     int has_init;
 
@@ -1566,7 +1652,7 @@ void cf_bitstream_emit_wasm(void) {
             def_ids[ndef++] = (int32_t)i;
         }
     }
-    has_init = (g_cf.init_core_id >= 0 && s_core_func[g_cf.init_core_id] >= 0);
+    nfunc = ndef + (has_init = (g_cf.init_core_id >= 0 && s_core_func[g_cf.init_core_id] >= 0) ? 1u : 0u);
     str_base = align16(WASM_DATA_BASE + g_cf.data_used);
     stack_top = align16(str_base + g_cf.str_used) + WASM_STACK_SIZE;
     pages = (stack_top + WASM_PAGE - 1u) / WASM_PAGE;
@@ -1580,28 +1666,59 @@ void cf_bitstream_emit_wasm(void) {
     o8(0x00); o8(0x61); o8(0x73); o8(0x6D);
     o8(0x01); o8(0x00); o8(0x00); o8(0x00);
 
-    /* type section */
-    type_count = ndef + (has_init ? 1u : 0u);
-    set_buf(s_sec, WASM_SEC_SIZE);
-    wuleb(type_count);
+    /* Function type table: seed with one signature per core and the start
+     * trampoline, then intern every indirect-call signature. */
+    s_nwtypes = 0;
     for (i = 0; i < ndef; i++) {
         const IPCore *c = &g_cf.cores[def_ids[i]];
+        uint8_t ps[16];
+        uint32_t p, np = c->num_params;
+        if (np > 16) np = 16;
+        for (p = 0; p < np; p++) ps[p] = wasm_ctype(c->param_types[p]);
+        s_core_type[i] = w_type_intern((uint8_t)np, ps, wasm_ctype(c->ret_type));
+    }
+    s_init_type = has_init ? w_type_intern(0, NULL, WT_EMPTY) : -1;
+    for (i = 0; i < g_cf.node_count; i++) s_ind_type[i] = -1;
+    for (i = 0; i < ndef; i++) {
+        const IPCore *c = &g_cf.cores[def_ids[i]];
+        uint32_t n;
+        for (n = c->start_node; n < c->end_node && n < g_cf.node_count; n++) {
+            if (g_cf.nodes[n].op != OP_CALL_IND) continue;
+            s_ind_type[n] = w_call_sig(c, n);
+            if (s_ind_type[n] < 0)
+                cf_die(0, "wasm: cannot recover the signature of an indirect call "
+                          "in core '%s' (line %u)", c->name, g_cf.nodes[n].imm);
+        }
+    }
+
+    /* type section */
+    set_buf(s_sec, WASM_SEC_SIZE);
+    wuleb(s_nwtypes);
+    for (i = 0; i < s_nwtypes; i++) {
         uint32_t p;
         w8(0x60);
-        wuleb(c->num_params);
-        for (p = 0; p < c->num_params; p++) w8(wasm_ctype(c->param_types[p]));
-        if (wasm_ctype(c->ret_type) == WT_EMPTY) wuleb(0);
-        else { wuleb(1); w8(wasm_ctype(c->ret_type)); }
+        wuleb(s_wtypes[i].np);
+        for (p = 0; p < s_wtypes[i].np; p++) w8(s_wtypes[i].params[p]);
+        if (s_wtypes[i].ret == WT_EMPTY) wuleb(0);
+        else { wuleb(1); w8(s_wtypes[i].ret); }
     }
-    if (has_init) { w8(0x60); wuleb(0); wuleb(0); }
     section(1, s_sec, s_cur_len);
 
     /* function section */
     set_buf(s_sec, WASM_SEC_SIZE);
-    wuleb(type_count);
-    for (i = 0; i < ndef; i++) wuleb(i);
-    if (has_init) wuleb(ndef);
+    wuleb(nfunc);
+    for (i = 0; i < ndef; i++) wuleb((uint32_t)s_core_type[i]);
+    if (has_init) wuleb((uint32_t)s_init_type);
     section(3, s_sec, s_cur_len);
+
+    /* table section: table[i] = function i; pointers hold i + 1 so 0 is NULL */
+    if (ndef > 0) {
+        set_buf(s_sec, WASM_SEC_SIZE);
+        wuleb(1);                    /* one table */
+        w8(0x70);                    /* funcref */
+        w8(0x00); wuleb(ndef);       /* limits: min */
+        section(4, s_sec, s_cur_len);
+    }
 
     /* memory section */
     set_buf(s_sec, WASM_SEC_SIZE);
@@ -1631,9 +1748,20 @@ void cf_bitstream_emit_wasm(void) {
         section(8, s_sec, s_cur_len);
     }
 
+    /* element section: table[i] = function i */
+    if (ndef > 0) {
+        set_buf(s_sec, WASM_SEC_SIZE);
+        wuleb(1);                    /* one active segment */
+        w8(0x00);                    /* table 0, offset below */
+        w8(W_I32_CONST); wsleb(0); w8(W_END);
+        wuleb(ndef);
+        for (i = 0; i < ndef; i++) wuleb(i);
+        section(9, s_sec, s_cur_len);
+    }
+
     /* code section */
     set_buf(s_sec, WASM_SEC_SIZE);
-    wuleb(type_count);
+    wuleb(nfunc);
     {
         uint32_t sec_len = s_cur_len;
         for (i = 0; i < ndef; i++) {

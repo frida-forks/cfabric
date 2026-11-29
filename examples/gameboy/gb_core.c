@@ -1552,4 +1552,44 @@ static void gb_run_frame(void) {
 
 /* total frames emulated is caller-visible via gb_vblank_fired / return */
 
+/* ---- host accessors (also used by the Wasm/browser front end) ---- */
+
+/* FNV-1a over VRAM/WRAM/OAM/HRAM/IO/registers/timers, so CFabric-native and
+ * CFabric-Wasm runs can be compared byte-for-byte after N frames. */
+uint64_t gb_state_hash(void) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    int i;
+    uint32_t k;
+    for (k = 0; k < 8192; k++) {
+        h ^= vram[k];  h *= 0x100000001b3ULL;
+        h ^= wram[k];  h *= 0x100000001b3ULL;
+    }
+    for (k = 0; k < 160; k++) { h ^= oam[k];  h *= 0x100000001b3ULL; }
+    for (k = 0; k < 128; k++) { h ^= hram[k]; h *= 0x100000001b3ULL; }
+    for (k = 0; k < 0x80; k++) { h ^= io[k];  h *= 0x100000001b3ULL; }
+    { uint8_t regs[12];
+      regs[0] = rA; regs[1] = rF; regs[2] = rB; regs[3] = rC;
+      regs[4] = rD; regs[5] = rE; regs[6] = rH; regs[7] = rL;
+      regs[8] = (uint8_t)rSP; regs[9] = (uint8_t)(rSP >> 8);
+      regs[10] = (uint8_t)rPC; regs[11] = (uint8_t)(rPC >> 8);
+      for (i = 0; i < 12; i++) { h ^= regs[i]; h *= 0x100000001b3ULL; } }
+    { uint8_t t2[4];
+      t2[0] = tima; t2[1] = tma; t2[2] = io[7]; t2[3] = (uint8_t)(rIME | (rHalted << 1));
+      for (i = 0; i < 4; i++) { h ^= t2[i]; h *= 0x100000001b3ULL; } }
+    return h;
+}
+
+/* A bounded cart buffer for hosts without malloc (the Wasm module). */
+static uint8_t gb_rom_store[1024 * 1024];
+
+uint8_t *gb_rom_store_addr(void) { return gb_rom_store; }
+uint8_t *gb_vram_addr(void) { return vram; }
+uint8_t *gb_wram_addr(void) { return wram; }
+uint8_t *gb_oam_addr(void) { return oam; }
+uint8_t *gb_hram_addr(void) { return hram; }
+uint8_t *gb_io_addr(void) { return io; }
+uint8_t *gb_framebuffer_addr(void) { return &gb_fb[0][0]; }
+uint64_t gb_cycles(void) { return gb_cyc; }
+uint32_t gb_frame_bytes(void) { return 160u * 144u; }
+
 #endif /* GB_CORE_C */

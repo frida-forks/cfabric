@@ -46,7 +46,7 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test bench bench-rv64 bench-examples bench-compile demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong demo-juggler demo-juggler-ham demo-gameboy
+.PHONY: all lib x64 clean test bench bench-rv64 bench-examples bench-compile demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm
 
 all: $(TARGET) $(LIB_TARGET)
 
@@ -82,7 +82,9 @@ else
 x64: all
 endif
 
-test: all
+# x64 is part of the test matrix on Apple Silicon; build it so the x86-64 slice
+# under Rosetta never runs stale code.
+test: all x64
 	python3 tests/run_tests.py
 	python3 tests/test_libcfabric.py
 	python3 tests/test_verilog_and_bm.py
@@ -163,6 +165,12 @@ tigr_cocoa: all examples/tigr/tigr_cocoa.m examples/tigr/tigr_host.h
 demo-juggler: tigr_cocoa
 	@echo "running the Juggler (ESC to quit)..."
 	./tigr_cocoa $(JUGGLER_PARTS) --cart examples/juggler/juggler_cart.c
+
+demo-gameboy-wasm: all
+	@echo "building the Game Boy core to WebAssembly and running Libbet for 600 frames..."
+	@mkdir -p build
+	./cfabric --wasm -o build/gb_core.wasm examples/gameboy/gb_core.c
+	node examples/gameboy/gb_wasm.js build/gb_core.wasm examples/gameboy/roms/libbet.gb 600
 
 demo-gameboy: tigr_cocoa
 	@echo "running the Game Boy -- Libbet (arrows/X/Z/Return/Shift, ESC to quit, sound on)..."

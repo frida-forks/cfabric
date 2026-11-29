@@ -186,6 +186,33 @@ clang -O2 -I. gb_cli.c -o gbcli && ./gbcli --rom /path/to/rom.gb
 ./cfabric gb_cli.c --rom /path/to/rom.gb            # same thing, JIT-compiled
 ```
 
+## WebAssembly
+
+The core also compiles to a freestanding wasm32 module. It is the first
+non-trivial CFabric-Wasm target because the CPU dispatches opcodes through
+`static void (*opf[256])(void)` — i.e. `call_indirect` through a function table
+that `gb_reset()` fills at run time.
+
+```sh
+./cfabric --wasm -o build/gb_core.wasm gb_core.c
+node gb_wasm.js build/gb_core.wasm roms/dmg-acid2.gb 120
+# hash=0x... fb=0x... frames=120 80.2ms
+```
+
+`gb_wasm.js` loads the ROM into the module's cart buffer (`gb_rom_store_addr`),
+runs N frames, and prints the same state hash the native CLI prints plus an
+FNV-1a over the framebuffer, so it can be diffed against `gb_cli --frames N`
+exactly. `--cycles N` mode prints the same verdict/hash/cycle line as
+`gb_cli --cycles N`.
+
+Parity and speed (Apple M-series, Node 26/V8):
+
+- all 13 blargg ROMs report "Passed" with byte-identical state hashes and cycle
+  counts; dmg-acid2's 23,040 framebuffer bytes match the native JIT exactly;
+- 600 frames of dmg-acid2 in ~0.34 s, versus ~0.22 s compiled natively by the
+  CFabric JIT (~1.6×) — about 29× realtime, comfortably inside a 60 Hz browser
+  frame budget.
+
 ## Phase plan
 
 - **Phase 0 (done)**: dispatch spike — 120× realtime headroom.
@@ -196,4 +223,7 @@ clang -O2 -I. gb_cli.c -o gbcli && ./gbcli --rom /path/to/rom.gb
   stereo mix), 44.1 kHz AudioQueue output, WAV/audio-hash tooling; M-cycle
   memory timing (mem_timing); DIV-driven frame sequencer and DMG wave-RAM
   conflicts (dmg_sound 12/12).
-- **Next**: CGB mode, `mem_timing-2`, MBC3 RTC battery persistence.
+- **Phase 4 (done)**: WebAssembly backend parity — function-pointer dispatch
+  via `call_indirect`, Node harness, blargg + golden-frame differential tests.
+- **Next**: browser demo (canvas/audio/keys), CGB mode, `mem_timing-2`, MBC3
+  RTC battery persistence.

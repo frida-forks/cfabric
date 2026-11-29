@@ -1182,6 +1182,12 @@ static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
     uint16_t call_w = emit_node(OP_CALL_IND, rfl, (uint8_t)((fp_idx << 4) | (int_idx & 0xF)),
                                 fn_ev.wire, WIRE_NONE, WIRE_NONE, 0);
     g_cf.nodes[call_w].next = vararg_cnt;
+    /* imm: declared return kind (0 void, 1 int/ptr, 2 f64, 3 f32). Backends
+     * that need an exact callee signature (Wasm call_indirect) use it; the
+     * fixed-register backends ignore it. */
+    g_cf.nodes[call_w].imm = (sig->ret_type.base == TY_VOID) ? 0
+                           : ty_is_f32(sig->ret_type) ? 3
+                           : ty_is_float(sig->ret_type) ? 2 : 1;
     ExprVal r = { call_w, sig->ret_type };
     return r;
 }
