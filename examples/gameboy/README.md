@@ -11,7 +11,10 @@ proved clears realtime by ~200×.
 
 The scanline PPU (background, window, 8x8/8x16 sprites with DMG priority and
 flip attributes, BGP/OBP palettes), STAT/LYC interrupt edges, OAM DMA and the
-joypad matrix are live, and the core boots **Libbet and the Magic Floor**
+joypad matrix are live. The renderer matches **dmg-acid2** pixel-for-pixel
+(23,040/23,040), which pins the tricky parts: the 10-sprite limit, signed BG
+tile indexes, window line counter, X-coordinate sprite priority and OBJ-to-BG
+priority against colour 0. The core boots **Libbet and the Magic Floor**
 (zlib-licensed homebrew) at a locked 60 fps in a Cocoa window:
 
 ```sh
@@ -78,6 +81,7 @@ deviations:
 | dmg_sound 01/02/03/06/08/11 | **Passed** (registers, length, trigger, overflow, power) |
 | dmg_sound 04/05/07 | pinned deviations — two sweep-timer edges |
 | dmg_sound 09/10/12 | pinned deviations — wave-RAM access while channel 3 plays |
+| dmg-acid2 (PPU) | **23040/23040 pixels**, exact match with the reference |
 
 The suites self-report over the serial port (`FF01`/`FF02` writes are captured
 in `gb_serial`), which is what makes verification headless: no display needed.
@@ -149,8 +153,11 @@ its custom lcc/Java toolchain to build, and would first require MBC5.
 - APU channels are clocked once per output sample (~95 T-cycles) instead of
  per T-cycle; periods are exact, sub-sample register-write phase is not.
 - DMG wave-RAM conflicts are not modelled: CPU reads and writes while channel
- 3 is playing hit the stored byte rather than racing the sample fetch. This is
-  why dmg_sound 09/10/12 fail; 04/05/07 are sweep-timer edge cases.
+ 3 is playing hit the stored byte rather than racing the sample fetch. The
+  hardware redirect applies only during the wave fetch cycle, so fixing it
+  needs per-T-cycle CPU/APU interleaving (the same infrastructure as
+  mem_timing). This is why dmg_sound 09/10/12 fail; 04/05/07 are sweep-timer
+  edge cases.
 - The APU mixes signed channel levels (`+vol`/`-vol`) rather than modelling the
   DAC's DC offset and the amplifier's high-pass response.
 
@@ -174,4 +181,5 @@ clang -O2 -I. gb_cli.c -o gbcli && ./gbcli --rom /path/to/rom.gb
 - **Phase 3 (done)**: DMG APU (pulse+sweep, wave, noise, frame sequencer,
   stereo mix), 44.1 kHz AudioQueue output, WAV/audio-hash tooling, blargg
   dmg_sound regression set.
-- **Next**: MBC3/RTC, dmg-acid2 PPU conformance, wave-RAM timing, CGB mode.
+- **Next**: MBC3/RTC, per-T-cycle memory/APU interleaving (unlocks mem_timing
+  and the wave-RAM conflict tests), CGB mode.

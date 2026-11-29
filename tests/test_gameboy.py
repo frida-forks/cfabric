@@ -20,10 +20,12 @@ redistributable test suites, mirrored at retrio/gb-test-roms).
 import array
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
 import wave
+import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GB = os.path.join(ROOT, "examples", "gameboy")
@@ -46,6 +48,46 @@ ROMS = [
     ("mem_timing.gb",              200_000_000, 1, False),  # phase-2 scope
 ]
 
+
+
+def png_2bit_shades(path):
+    """Decode dmg-acid2's 160x144, 2-bit greyscale reference to core shades.
+
+    PNG samples run 0 (black) .. 3 (white); the emulator's framebuffer uses
+    0 = lightest. Returns 160*144 bytes, row-major.
+    """
+    d = open(path, "rb").read()
+    w, h, bd, ct = struct.unpack(">IIBB", d[16:26])
+    assert (w, h, bd, ct) == (160, 144, 2, 0), "unexpected reference PNG"
+    i, idat = 8, b""
+    while i < len(d):
+        n = struct.unpack(">I", d[i:i + 4])[0]
+        if d[i + 4:i + 8] == b"IDAT":
+            idat += d[i + 8:i + 8 + n]
+        i += 12 + n
+    raw = zlib.decompress(idat)
+    stride = 40                                   # 160 pixels * 2 bits
+    rows, prev, p = [], bytearray(stride), 0
+    for _ in range(h):
+        f = raw[p]; p += 1
+        cur = bytearray(raw[p:p + stride]); p += stride
+        for x in range(stride):
+            a = cur[x - 1] if x else 0
+            b = prev[x]
+            c = prev[x - 1] if x else 0
+            if f == 1:   cur[x] = (cur[x] + a) & 255
+            elif f == 2: cur[x] = (cur[x] + b) & 255
+            elif f == 3: cur[x] = (cur[x] + ((a + b) >> 1)) & 255
+            elif f == 4:
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                cur[x] = (cur[x] + pr) & 255
+        rows.append(cur); prev = cur
+    out = bytearray()
+    for row in rows:
+        for x in range(w):
+            out.append(3 - ((row[x // 4] >> (6 - 2 * (x % 4))) & 3))
+    return bytes(out)
 
 def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT, **kw)
@@ -230,6 +272,29 @@ def main():
         for rom, want, got, why in bad:
             print(f"         {rom}: want status={want:02X} got {got:02X} {why}")
         if bad:
+            fails += 1
+
+        # dmg-acid2 (Matt Currie, MIT): the definitive DMG PPU conformance
+        # test. It rewrites PPU registers on specific lines via LY=LYC
+        # interrupts; the finished frame must equal the vendored reference
+        # bitmap exactly, through clang and the CFabric JIT.
+        acid = os.path.join(GB, "roms", "dmg-acid2.gb")
+        ref = png_2bit_shades(os.path.join(GB, "roms", "dmg-acid2-reference.png"))
+        sh_cc = os.path.join(td, "acid_cc.bin")
+        sh_cf = os.path.join(td, "acid_cf.bin")
+        hc = run([cc_bin, "--rom", acid, "--frames", "300", "--shades", sh_cc])
+        cf = run([cf_bin, "-I", GB, os.path.join(GB, "gb_cli.c"),
+                  "--rom", acid, "--frames", "300", "--shades", sh_cf, "--quiet"])
+        got = open(sh_cc, "rb").read() if os.path.exists(sh_cc) else b""
+        got_cf = open(sh_cf, "rb").read() if os.path.exists(sh_cf) else b""
+        diffs = sum(1 for a, b in zip(got, ref) if a != b) if len(got) == len(ref) else len(ref)
+        ok = (hc.returncode == 0 and got == ref and got_cf == ref)
+        tag = "PASS" if ok else "FAIL"
+        print(f"  [{tag}] dmg-acid2: {len(ref) - diffs}/{len(ref)} pixels match, "
+              f"JIT match={got_cf == ref}")
+        if not ok:
+            print(f"         rc={hc.returncode}/{cf.returncode} "
+                  f"sizes={len(got)}/{len(got_cf)}/{len(ref)}")
             fails += 1
 
         # determinism: the timing suite hashes identically twice, JIT-to-JIT

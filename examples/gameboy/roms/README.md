@@ -62,3 +62,18 @@ d27dab46e8b881028723f1975328572d38e25d295289b974cd698916a0be5dab  11-regs after 
 2efbecd2c6d40928d44f45da4f634626bcd2790165b3949aedfe377c73913774  12-wave write while on.gb
 731ee0cf7dc72634630f4d14b3bed84223dee2eac6f019e511c631b3526dc7b6  readme.txt
 ```
+
+## dmg-acid2 (PPU conformance)
+
+Matt Currie's definitive DMG PPU test, **MIT license** (`dmg-acid2-LICENSE.txt`).
+ROM from the v1.0 GitHub release
+(<https://github.com/mattcurrie/dmg-acid2/releases/tag/v1.0>); reference image
+from the repository (`img/reference-dmg.png`, a 160x144 2-bit greyscale PNG).
+`tests/test_gameboy.py` decodes the PNG and requires the rendered shade
+framebuffer to match it byte-for-byte through both compilers.
+
+```
+464e14b7d42e7feea0b7ede42be7071dc88913f75b9ffa444299424b63d1dff1  dmg-acid2.gb
+ca966d50895c7efef05838590d148c2cbfd7fba57dab986f25b35b4da71abb57  dmg-acid2-reference.png
+2b5ed6f8abbded3913a08ebe8f4eedb340735efc3b024570244d6efa73418044  dmg-acid2-LICENSE.txt
+```

@@ -167,6 +167,23 @@ static void gb_render_line(uint8_t ly) {
                 np++;
             }
         }
+        /* DMG sprite priority: lower X wins; equal X falls back to OAM order.
+         * Sort by X (stable, so equal-X entries keep OAM order), then draw from
+         * the far sprite to the near one so the winner is painted last. */
+        for (k = 1; k < np; k++) {
+            uint8_t t0 = picked[k][0], t1 = picked[k][1];
+            uint8_t t2 = picked[k][2], t3 = picked[k][3];
+            int j = k;
+            while (j > 0 && picked[j - 1][1] > t1) {
+                picked[j][0] = picked[j - 1][0];
+                picked[j][1] = picked[j - 1][1];
+                picked[j][2] = picked[j - 1][2];
+                picked[j][3] = picked[j - 1][3];
+                j--;
+            }
+            picked[j][0] = t0; picked[j][1] = t1;
+            picked[j][2] = t2; picked[j][3] = t3;
+        }
         for (k = np - 1; k >= 0; k--) {
             uint8_t oy = picked[k][0], ox = picked[k][1];
             uint8_t tile = picked[k][2], attr = picked[k][3];
@@ -189,7 +206,8 @@ static void gb_render_line(uint8_t ly) {
                 if (col == 0) continue;                      /* transparent */
                 if ((attr & 0x80u) && row[sx] != 0) continue; /* OBJ behind BG */
                 gb_fb[ly][sx] = (uint8_t)((pal >> (col * 2u)) & 3u);
-                row[sx] = 0;                                 /* sprite wins over other OBJs */
+                /* row[] keeps the BACKGROUND colour for the priority test;
+                 * inter-sprite priority is handled purely by draw order. */
             }
         }
     }

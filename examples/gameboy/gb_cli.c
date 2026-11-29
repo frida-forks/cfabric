@@ -8,6 +8,7 @@
  * --frames: run exactly N emulated frames (60.0988 Hz each), then stop — the
  *           frame route for golden-frame parity and screenshots.
  * --ppm:    write the final 160x144 framebuffer as a PPM (DMG palette).
+ * --shades: write the final framebuffer as raw 0..3 shade indices (160*144).
  * --audio-wav: write the APU stream as 44.1 kHz stereo 16-bit WAV.
  * --audio-hash: print FNV-1a over every emitted stereo sample (+ count, peak).
  * --cartram: decode blargg's result protocol from cart RAM ($A000).
@@ -81,6 +82,18 @@ static unsigned long long gb_state_hash(void) {
     return h;
 }
 
+static void write_shades(const char *path) {
+    FILE *f = fopen(path, "wb");
+    int x, y;
+    if (!f) { printf("gb_cli: cannot write %s\n", path); return; }
+    for (y = 0; y < 144; y++)
+        for (x = 0; x < 160; x++) {
+            uint8_t s = gb_fb[y][x] & 3u;
+            fwrite(&s, 1, 1, f);
+        }
+    fclose(f);
+}
+
 static void write_ppm(const char *path) {
     FILE *f = fopen(path, "wb");
     int x, y;
@@ -95,7 +108,7 @@ static void write_ppm(const char *path) {
 }
 
 int main(int argc, char **argv) {
-    const char *rom = NULL, *ppm = NULL, *wav = NULL;
+    const char *rom = NULL, *ppm = NULL, *wav = NULL, *shades = NULL;
     int buttons = 0, dpad = 0;
     long press_at = -1, press_len = 8, press_every = 0;
     long long cycles = 4000000000LL;
@@ -109,6 +122,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--cycles") == 0 && i + 1 < argc) cycles = atoll(argv[++i]);
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) frames = atol(argv[++i]);
         else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) ppm = argv[++i];
+        else if (strcmp(argv[i], "--shades") == 0 && i + 1 < argc) shades = argv[++i];
         else if (strcmp(argv[i], "--audio-wav") == 0 && i + 1 < argc) wav = argv[++i];
         else if (strcmp(argv[i], "--audio-hash") == 0) audio_hash = 1;
         else if (strcmp(argv[i], "--cartram") == 0) cartram_dump = 1;
@@ -119,8 +133,9 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--press-every") == 0 && i + 1 < argc) press_every = atol(argv[++i]);
         else if (strcmp(argv[i], "--quiet") == 0) quiet = 1;
         else if (strcmp(argv[i], "--trace") == 0 && i + 1 < argc) gb_trace_left = (uint32_t)atol(argv[++i]);
-        else { printf("usage: gb_cli --rom x.gb [--cycles N | --frames N] [--ppm out.ppm]\n"
-               "               [--audio-wav out.wav] [--audio-hash] [--cartram] [--quiet]\n"); return 3; }
+        else { printf("usage: gb_cli --rom x.gb [--cycles N | --frames N]\n"
+               "               [--ppm out.ppm] [--shades out.bin] [--audio-wav out.wav]\n"
+               "               [--audio-hash] [--cartram] [--quiet]\n"); return 3; }
     }
     if (!rom) { printf("usage: gb_cli --rom x.gb\n"); return 3; }
 
@@ -163,6 +178,7 @@ int main(int argc, char **argv) {
     if (wf) { wav_finish(wf, wav_frames); fclose(wf); }
 
     if (ppm) write_ppm(ppm);
+    if (shades) write_shades(shades);
     if (cartram_dump) {
         int k;
         printf("cartram status=%02X sig=%02X%02X%02X text=\"",
