@@ -243,6 +243,11 @@ gcc -O3 -fopenmp        3.702 ms   0.768 ms     4.82x   (reference: same source)
 Parity with OpenMP at every thread count, with zero flags and a 0.29 ms compile.
 Loops are eligible in any function, not just `main`; unsafe ones (global stores,
 impure calls, FP reducers) are skipped silently rather than miscompiled.
+`make bench-par` reproduces the table with `gcc -fopenmp` in the next column.
+
+For the RTL target the same flag is **spatial** parallelism: `--verilog
+--parallel=N` emits N datapath lanes evaluated in one FSM state (HLS `UNROLL`),
+for straight-line memory-free loops.
 See [`docs/parallelism.md`](docs/parallelism.md) for the dependence rules, the
 outlined-core lowering and the measured scaling.
 
@@ -262,6 +267,7 @@ make bench  # Runs CFabric vs TinyCC vs Clang (-O0/-O3) across both host ISAs
 make bench-compile   # compile time + generated code size: CFabric vs tcc vs clang
 make bench-rv64  # CFabric vs GCC vs Clang on RV64, bare-metal under QEMU
 make bench-examples  # examples/ end-to-end: compile + execution on all three ISAs
+make bench-par       # CFabric --parallel vs gcc -O3 -fopenmp, kernel by kernel
 ```
 
 See [`docs/architecture.md`](docs/architecture.md) for the IR, native tri-ISA register partition, and lowering specification, [`docs/performance.md`](docs/performance.md) for full CFabric vs. TinyCC vs. Clang benchmarks, [`docs/parallelism.md`](docs/parallelism.md) for automatic loop parallelization, and [`docs/copy-and-patch.md`](docs/copy-and-patch.md) for how CFabric relates to copy-and-patch compilation.

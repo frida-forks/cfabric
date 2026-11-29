@@ -114,6 +114,13 @@ fuzz: all x64
 bench: all
 	python3 bench/benchmark_vs_clang.py
 
+# CFabric --parallel vs gcc -fopenmp on the shared benchmark kernels.
+#   make bench-par            # 5 reps, all CPUs
+#   make bench-par REPS=10
+REPS ?= 5
+bench-par: all
+	python3 bench/benchmark_parallel.py --reps $(REPS)
+
 bench-rv64: all
 	python3 bench/rv64/benchmark_rv64.py
 
