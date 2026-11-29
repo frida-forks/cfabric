@@ -24,6 +24,17 @@
 
 #include "cfabric.h"
 #include "doomkeys.h"
+#include "doomdef.h"
+#include "d_player.h"
+#include "i_sound.h"
+
+/* Provided by doom_audio.m, linked into the host binary. */
+extern sound_module_t DG_sound_module;
+extern music_module_t DG_music_module;
+extern int   use_libsamplerate;
+extern float libsamplerate_scale;
+void doom_audio_bind(int (*getnum)(const char *), void *(*cache)(int, int), int (*len)(int));
+void doom_audio_stats(long long *frames, long long *nonzero, int *peak);
 
 #define RESX 640
 #define RESY 400
@@ -33,6 +44,7 @@
 /* Engine framebuffer: DG_ScreenBuffer is an engine global (uint32_t *).
  * The host reads it through the link symbol table, so no header coupling. */
 static uint32_t **g_screenbuf_sym;
+static player_t  *g_players;                 /* engine global, for --keytest */
 static uint32_t  *g_pixels;                 /* RGBA bytes, top-down */
 
 /* ------------------------------------------------------------------ */
@@ -142,6 +154,23 @@ static int doom_key_from_event(NSEvent *e) {
 - (void)keyDown:(NSEvent *)e   { key_push(1, doom_key_from_event(e)); }
 - (void)keyUp:(NSEvent *)e     { key_push(0, doom_key_from_event(e)); }
 - (void)mouseDown:(NSEvent *)e { [self.window makeFirstResponder:self]; }
+
+/* Modifier keys never produce keyDown:/keyUp: macOS reports them only as
+ * flagsChanged:.  Without this, Ctrl (fire), Shift (run) and Alt (strafe)
+ * did nothing -- the game saw no events at all. */
+- (void)flagsChanged:(NSEvent *)e {
+    static NSUInteger prev;
+    NSUInteger f = [e modifierFlags];
+    NSUInteger changed = f ^ prev;
+    if (changed & NSEventModifierFlagControl)
+        key_push((f & NSEventModifierFlagControl) != 0, KEY_FIRE);
+    if (changed & NSEventModifierFlagShift)
+        key_push((f & NSEventModifierFlagShift) != 0, KEY_RSHIFT);
+    if (changed & NSEventModifierFlagOption)
+        key_push((f & NSEventModifierFlagOption) != 0, KEY_LALT);
+    prev = f;
+    [super flagsChanged:e];
+}
 @end
 
 /* ------------------------------------------------------------------ */
@@ -212,6 +241,22 @@ int DG_GetKey(int *pressed, unsigned char *doomKey) {
 
 void DG_SetWindowTitle(const char *title) {
     if (g_win && title) [g_win setTitle:[NSString stringWithUTF8String:title]];
+}
+
+/* --keytest: post the same flagsChanged event macOS sends for Ctrl, so the
+ * whole path (NSApp -> view -> DG_GetKey -> engine) is exercised headlessly. */
+static void post_modifier(NSUInteger flags, unsigned short code) {
+    NSEvent *e = [NSEvent keyEventWithType:NSEventTypeFlagsChanged
+                                  location:NSZeroPoint
+                             modifierFlags:flags
+                                 timestamp:[NSDate timeIntervalSinceReferenceDate]
+                              windowNumber:[g_win windowNumber]
+                                   context:nil
+                                characters:@""
+               charactersIgnoringModifiers:@""
+                                 isARepeat:NO
+                                   keyCode:code];
+    [NSApp postEvent:e atStart:NO];
 }
 
 /* --shot: write the engine's last frame as a PPM, for automated checks. */
@@ -287,6 +332,7 @@ int main(int argc, char **argv) {
     const char *iwad = NULL;
     const char *shot = NULL;
     long frames = 0;
+    int keytest = 0;
     char *engine_args[64];
     int n_engine = 0;
 
@@ -299,6 +345,8 @@ int main(int argc, char **argv) {
             frames = atol(argv[++i]);
         } else if (strcmp(argv[i], "--shot") == 0 && i + 1 < argc) {
             shot = argv[++i];
+        } else if (strcmp(argv[i], "--keytest") == 0) {
+            keytest = 1;
         } else if (n_engine < 63) {
             engine_args[n_engine++] = argv[i];
         }
@@ -322,6 +370,7 @@ int main(int argc, char **argv) {
         [NSApp activateIgnoringOtherApps:YES];
 
         NSRect content = NSMakeRect(0, 0, RESX * WIN_SCALE, RESY * WIN_SCALE);
+        [NSApp finishLaunching];
         g_win = [[NSWindow alloc] initWithContentRect:content
                                            styleMask:(NSWindowStyleMaskTitled |
                                                       NSWindowStyleMaskClosable |
@@ -342,11 +391,15 @@ int main(int argc, char **argv) {
         cf_add_symbol("DG_GetTicksMs",     (void *)DG_GetTicksMs);
         cf_add_symbol("DG_GetKey",         (void *)DG_GetKey);
         cf_add_symbol("DG_SetWindowTitle", (void *)DG_SetWindowTitle);
+        cf_add_symbol("DG_sound_module",      (void *)&DG_sound_module);
+        cf_add_symbol("DG_music_module",      (void *)&DG_music_module);
+        cf_add_symbol("use_libsamplerate",    (void *)&use_libsamplerate);
+        cf_add_symbol("libsamplerate_scale",  (void *)&libsamplerate_scale);
 
         const char *inc[] = { doom_dir };
-        const char *defs[] = { "NORMALUNIX", "LINUX" };
+        const char *defs[] = { "NORMALUNIX", "LINUX", "FEATURE_SOUND" };
         fprintf(stderr, "doom_mac: linking %d translation units...\n", n_units);
-        if (cf_link_files(pathp, n_units, inc, 1, defs, 2, 0) != 0) {
+        if (cf_link_files(pathp, n_units, inc, 1, defs, 3, 0) != 0) {
             fprintf(stderr, "%s\n", cf_last_error());
             return 1;
         }
@@ -354,6 +407,10 @@ int main(int argc, char **argv) {
                 cf_link_code_size(), cf_link_data_size(), cf_link_relocation_count());
 
         g_screenbuf_sym = (uint32_t **)cf_link_get_fn("DG_ScreenBuffer");
+        g_players = (player_t *)cf_link_get_fn("players");
+        doom_audio_bind((int (*)(const char *))cf_link_get_fn("W_GetNumForName"),
+                        (void *(*)(int, int))cf_link_get_fn("W_CacheLumpNum"),
+                        (int (*)(int))cf_link_get_fn("W_LumpLength"));
         if (!g_screenbuf_sym) {
             fprintf(stderr, "doom_mac: DG_ScreenBuffer not found\n");
             return 1;
@@ -378,11 +435,37 @@ int main(int argc, char **argv) {
         create(eargc, eargv);          /* engine init, up to one tick */
 
         long n = 0;
+        int  ammo_before = -1, kt_ok = 0;
         while (!g_quit) {
             tick();
             pump_events();
+
+            if (keytest) {
+                if (n == 20 && g_players) {
+                    ammo_before = g_players[0].ammo[am_clip];
+                    post_modifier(NSEventModifierFlagControl, 59);   /* Ctrl down */
+                    fprintf(stderr, "doom_mac: keytest Ctrl down, ammo=%d\n", ammo_before);
+                } else if (n == 60 && g_players) {
+                    int after = g_players[0].ammo[am_clip];
+                    post_modifier(0, 59);                            /* Ctrl up */
+                    kt_ok = (ammo_before >= 0 && after < ammo_before);
+                    fprintf(stderr, "doom_mac: keytest Ctrl up, ammo=%d -> %d: %s\n",
+                            ammo_before, after, kt_ok ? "FIRED" : "NO FIRE");
+                    break;
+                }
+            }
+
             if (frames && ++n >= frames) break;
+            if (keytest) n++;
         }
+        {
+            long long af = 0, an = 0;
+            int ap = 0;
+            doom_audio_stats(&af, &an, &ap);
+            fprintf(stderr, "doom_audio: mixed %lld frames, %lld non-silent samples, peak=%d\n",
+                    af, an, ap);
+        }
+        if (keytest) return kt_ok ? 0 : 1;
         if (shot) {
             if (write_ppm(shot) == 0) fprintf(stderr, "doom_mac: wrote %s\n", shot);
             else fprintf(stderr, "doom_mac: could not write %s\n", shot);

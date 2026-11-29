@@ -233,6 +233,8 @@ builds a native macOS host — the same shape as the Game Boy demo in
   host reads the engine's `DG_ScreenBuffer` global through
   `cf_link_get_fn("DG_ScreenBuffer")` and hands keys back through
   `DG_GetKey()`.
+- `DG_sound_module`/`DG_music_module` are host **data** symbols registered the
+  same way; the engine calls their function pointers, which run host code.
 
 ```sh
 make doom-play DOOM_SRC=/path/to/doomgeneric
@@ -241,8 +243,38 @@ make doom-play DOOM_SRC=/path/to/doomgeneric DOOM_ARGS="-iwad other.wad"
 ```
 
 Controls: arrows move, Ctrl fires, Space opens doors, Shift runs, Alt strafes,
-Esc opens the menu, `[`/`]` (or -/+) change the screen size, F1 help, F2 save,
-F3 load, F4/F5 volume, F6 quicksave, F9 quickload, F10/F11 brightness/quake.
+Esc opens the menu, F1 help, F2 save, F3 load, F4/F5 volume, F6 quicksave,
+F9 quickload, F10/F11 brightness/quake.  Ctrl/Shift/Alt arrive as
+`flagsChanged:` events (macOS does not send keyDown for modifiers); the view
+translates them to `KEY_FIRE`/`KEY_RSHIFT`/`KEY_LALT`.
+
+### Sound
+
+doomgeneric's platform interface has no audio at all: the engine's sound layer
+expects a `sound_module_t` from the platform, and upstream supplies it in
+`i_sdlsound.c`/`i_allegrosound.c`.  Neither is in the engine TU set, so the
+native host defines `DG_sound_module` and `DG_music_module` itself
+(`examples/doom/doom_audio.m`) and registers them with `cf_add_symbol()`:
+
+- **SFX** are DMX 8-bit unsigned mono lumps, mixed on demand into an AudioQueue
+  at 44.1 kHz stereo with fractional resampling and panning.  Explosions,
+  shots, doors, monster sounds and pickups all play.
+- **Music** is a silent stub.  Doom's music is MUS/MIDI, which would need a
+  synthesiser; the module exists so the engine's music path is satisfied, but
+  no notes are produced.
+- Sound is enabled by compiling the engine with `-DFEATURE_SOUND` (the headless
+  `make doom-run` build stays silent).  If AudioQueue cannot start, the module
+  reports failure and the game runs silently rather than aborting.
+
+`--keytest` is a headless input check: it posts the real Ctrl `flagsChanged`
+event, verifies that ammo drops (the pistol fired) and prints the mixer stats:
+
+```
+doom_audio: CoreAudio 44100 Hz stereo, 16 channels
+doom_mac: keytest Ctrl down, ammo=50
+doom_mac: keytest Ctrl up, ammo=50 -> 48: FIRED
+doom_audio: mixed 92160 frames, 17667 non-silent samples, peak=128
+```
 
 Startup costs ~0.6 s to link 81 TUs, then the window opens at 640×400 scaled
 2×. `--frames N --shot out.ppm` on `doom_mac` runs a fixed number of ticks and

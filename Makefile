@@ -155,9 +155,10 @@ doom-run: all
 doom-play: all
 	@test -n "$(DOOM_SRC)" || { echo "set DOOM_SRC=/path/to/doomgeneric"; exit 1; }
 	@test -f "$(DOOM_WAD)" || { echo "no WAD at $(DOOM_WAD) (try: make doom-wad)"; exit 1; }
-	$(CC) -O2 -fobjc-arc -Iinclude -I"$(DOOM_SRC)" \
-	      -o doom_mac examples/doom/doom_mac.m \
-	      -L$(CURDIR) -lcfabric -framework Cocoa -Wl,-rpath,$(CURDIR)
+	$(CC) -O2 -fobjc-arc -DNORMALUNIX -DLINUX -Iinclude -I"$(DOOM_SRC)" \
+	      -o doom_mac examples/doom/doom_mac.m examples/doom/doom_audio.m \
+	      -L$(CURDIR) -lcfabric -framework Cocoa -framework AudioToolbox \
+	      -Wl,-rpath,$(CURDIR)
 	./doom_mac --doom "$(DOOM_SRC)" --iwad "$(DOOM_WAD)" $(DOOM_ARGS)
 
 # The shareware IWAD is redistributable; fetch it from a public mirror.
