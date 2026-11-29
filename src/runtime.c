@@ -276,6 +276,8 @@ void *cf_resolve_extern_quiet(const char *name) { return cf_resolve_internal(nam
 #define CF_LINK_MAX_SYMS   8192
 #define CF_LINK_MAX_RELOCS 16384
 #define CF_LINK_MAX_INITS  1024
+/* Bucket count for the symbol index; a power of two so the hash can be masked. */
+#define CF_LINK_HASH_BUCKETS CF_LINK_MAX_SYMS
 
 typedef struct { char name[64]; uint32_t value; uint32_t body_value; uint8_t is_code; } CfLinkSym;
 typedef struct { uint32_t patch_off; char name[64]; } CfLinkReloc;
@@ -283,6 +285,15 @@ typedef struct { uint32_t patch_off; char name[64]; } CfLinkReloc;
 typedef struct {
     CfLinkSym   syms[CF_LINK_MAX_SYMS];
     uint32_t    sym_count;
+    /* FNV-1a index over syms[]: sym_head[b] is entry index + 1 (0 = empty) and
+     * sym_next chains entries that share a bucket.  Chains are prepended, so a
+     * bucket lists indices in descending order and the *last* match is the
+     * lowest index -- exactly what the linear scans below returned.  The index
+     * lives in here on purpose: cf_link_begin()'s memset is its reset, so it
+     * cannot outlive the table it describes. */
+    uint32_t    sym_head[CF_LINK_HASH_BUCKETS];
+    uint32_t    sym_next[CF_LINK_MAX_SYMS];
+    uint32_t    sym_indexed;   /* entries already hashed */
     CfLinkReloc relocs[CF_LINK_MAX_RELOCS];
     uint32_t    reloc_count;
     uint32_t    inits[CF_LINK_MAX_INITS];
@@ -304,6 +315,14 @@ uint32_t cf_link_data_end(void) { return s_link.data_end; }
 uint32_t cf_link_reloc_count(void) { return s_link.reloc_count; }
 void cf_link_set_data_end(uint32_t end) { s_link.data_end = end; }
 
+/* CF_LINK_TRACE gates a per-symbol trace, so it must not cost a getenv() per
+ * symbol; read it once per process. */
+static int link_trace_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) cached = getenv("CF_LINK_TRACE") != NULL;
+    return cached;
+}
+
 void cf_link_add_sym(const char *name, int is_code, uint32_t value, uint32_t body_value) {
     if (s_link.sym_count >= CF_LINK_MAX_SYMS) return;
     CfLinkSym *sy = &s_link.syms[s_link.sym_count++];
@@ -312,28 +331,57 @@ void cf_link_add_sym(const char *name, int is_code, uint32_t value, uint32_t bod
     sy->is_code = (uint8_t)(is_code ? 1 : 0);
     sy->value   = value;
     sy->body_value = body_value;
-    if (getenv("CF_LINK_TRACE")) fprintf(stderr, "sym %u %s %d %u\n", value, name, is_code, body_value);
+    if (link_trace_enabled()) fprintf(stderr, "sym %u %s %d %u\n", value, name, is_code, body_value);
+}
+
+static uint32_t link_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    while (*s) {
+        h ^= (uint8_t)*s++;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* Hash any symbols published since the previous lookup.  Lookups run during
+ * emit, interleaved with the per-TU cf_link_add_sym() calls, so the index is
+ * built lazily rather than at insert time. */
+static void link_index_sync(void) {
+    for (uint32_t i = s_link.sym_indexed; i < s_link.sym_count; i++) {
+        uint32_t b = link_hash(s_link.syms[i].name) & (CF_LINK_HASH_BUCKETS - 1);
+        s_link.sym_next[i] = s_link.sym_head[b];
+        s_link.sym_head[b] = i + 1;
+    }
+    s_link.sym_indexed = s_link.sym_count;
+}
+
+/* Lowest index whose name matches; code_only skips data symbols.  Returns -1. */
+static int link_find(const char *name, int code_only) {
+    link_index_sync();
+    int found = -1;
+    for (uint32_t e = s_link.sym_head[link_hash(name) & (CF_LINK_HASH_BUCKETS - 1)];
+         e; e = s_link.sym_next[e - 1]) {
+        const CfLinkSym *sy = &s_link.syms[e - 1];
+        if (strcmp(sy->name, name) == 0 && (!code_only || sy->is_code))
+            found = (int)(e - 1);   /* keep scanning: last hit is the lowest index */
+    }
+    return found;
 }
 
 void *cf_link_lookup(const char *name) {
-    for (uint32_t i = 0; i < s_link.sym_count; i++) {
-        if (strcmp(s_link.syms[i].name, name) == 0) {
-            return s_link.syms[i].is_code
-                 ? (void *)(g_cf.jit_buf + s_link.syms[i].value)
-                 : (void *)(g_cf.data_arena + s_link.syms[i].value);
-        }
-    }
-    return NULL;
+    int i = link_find(name, 0);
+    if (i < 0) return NULL;
+    return s_link.syms[i].is_code
+         ? (void *)(g_cf.jit_buf + s_link.syms[i].value)
+         : (void *)(g_cf.data_arena + s_link.syms[i].value);
 }
 
 /* Entry point *after* the prologue (the backend's tail-call target).  Used by
  * the debugger hook to stop once the frame is laid out. */
 void *cf_link_lookup_body(const char *name) {
-    for (uint32_t i = 0; i < s_link.sym_count; i++) {
-        if (s_link.syms[i].is_code && strcmp(s_link.syms[i].name, name) == 0)
-            return (void *)(g_cf.jit_buf + s_link.syms[i].body_value);
-    }
-    return NULL;
+    int i = link_find(name, 1);
+    if (i < 0) return NULL;
+    return (void *)(g_cf.jit_buf + s_link.syms[i].body_value);
 }
 
 void cf_link_record_reloc(uint32_t patch_off, const char *name) {
@@ -377,7 +425,7 @@ int cf_link_finalize(void) {
         }
         link_patch_mov64(r->patch_off, (uint64_t)(uintptr_t)addr);
     }
-    if (getenv("CF_LINK_TRACE")) {
+    if (link_trace_enabled()) {
         fprintf(stderr, "[link] finalize %.3f ms, %u symbols, %u relocs\n",
                 (double)(cf_now_ns() - fin_t0) / 1e6,
                 s_link.sym_count, s_link.reloc_count);

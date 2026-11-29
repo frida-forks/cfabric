@@ -319,17 +319,17 @@ normal executable, so their wall time includes assembling, object I/O and linkin
 
 | Metric | CFabric | GCC `-O2` | TinyCC | Clang `-O2` |
 | :--- | ---: | ---: | ---: | ---: |
-| Wall clock (ms) | **176.5** | 10,393.9 | 448.8 | 3,700.8 |
-| In-process pipeline (ms) | **172.6** | n/a | n/a | n/a |
+| Wall clock (ms) | **168.0** | 10,552.0 | 446.9 | 3,813.5 |
+| In-process pipeline (ms) | **164.2** | n/a | n/a | n/a |
 | Generated code (B) | 1,034,892 | **223,396** | 441,556 | 270,836 |
 | Executable (B) | n/a (JIT) | 583,400 | 790,336 | **567,048** |
 
 Two things change at this scale. First, CFabric's process overhead disappears into
-the work: pipeline and wall clock converge at ~173 ms, because the ~2.9 ms startup
-is noise against 82 compilations. It is **2.54× faster than TinyCC** end to end
-(TinyCC has no optimiser to amortise either) and **21.0× faster than Clang** and
-**58.9× faster than GCC** — the same ordering, but the margin over TinyCC shrinks
-from ~8× on 2 KB test programs to 2.5× once per-file overhead stops dominating.
+the work: pipeline and wall clock converge at ~164 ms, because the ~2.9 ms startup
+is noise against 82 compilations. It is **2.66× faster than TinyCC** end to end
+(TinyCC has no optimiser to amortise either) and **22.7× faster than Clang** and
+**62.8× faster than GCC** — the same ordering, but the margin over TinyCC shrinks
+from ~8× on 2 KB test programs to 2.7× once per-file overhead stops dominating.
 
 Second, the code-size ratio gets worse, not better: 1.03 MB of JIT image against
 271 KB of Clang `__text` (**3.8×**), 442 KB of TinyCC (2.3×) and 223 KB of GCC
@@ -366,9 +366,18 @@ and costs 144 KB of static BSS; its per-TU reset has a regression test
 an earlier version inferred the reset from a shrunken count and miscompiled
 real Doom when a table grew back before its next lookup.
 
-Lexing is now the largest phase, at 86.7 ms (54%). It is mostly headers: every one
+A third scan of the same shape was in the linker. `cf_link_lookup()` walked the
+1,524-symbol table once per relocation, so the finalize pass alone cost 5.4 ms of
+the build; it now uses the same FNV-1a index, and the index lives *inside* the link
+state so `cf_link_begin()`'s existing `memset` is its reset — there is no second
+lifetime to keep in step. Finalize dropped from **5.40 ms to 0.10 ms**, and because
+emit-time extern resolution uses the same lookup, the 82-TU build went from
+**172.6 ms to 164.2 ms**; an interleaved A/B of the two binaries in one session
+gives 168.8 → 158.9 ms (5.8%).
+
+Lexing is now the largest phase, at 86.7 ms (53%). It is mostly headers: every one
 of the 82 TUs re-preprocesses the same chain, so the next lever is a header cache,
-not more synthesizer work.
+not more synthesizer or linker work.
 
 All timings are the **fastest of five runs** after a warm-up (the machine is
 shared; the minimum is the run least disturbed by other load, and reproduces an
@@ -394,8 +403,8 @@ Two adjustments were needed to make the native columns comparable:
 
 These compile times are the design argument. A tiered JIT — interpret until hot,
 then baseline-compile, then opt-compile, with deopt points — exists to amortise an
-expensive compilation. At 0.257 ms for the whole pipeline (0.173 s for 82 TUs of
-Doom, i.e. ~2.1 ms per TU), amortising it is unnecessary, so CFabric has no
+expensive compilation. At 0.257 ms for the whole pipeline (0.164 s for 82 TUs of
+Doom, i.e. ~2.0 ms per TU), amortising it is unnecessary, so CFabric has no
 interpreter, no profiler and no tiers: it compiles everything once and jumps in.
 The taxonomy this sits in, and the cost it buys (no speculation, so 95% of `-O3`
 rather than above it), is in

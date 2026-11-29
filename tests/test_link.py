@@ -183,6 +183,30 @@ int main(void) {
 """
 
 
+# The link symbol table is searched through a hash index that is built lazily as
+# each TU publishes its symbols, while references from earlier TUs are still being
+# emitted and patched.  This pair keeps 160 symbols live across TUs -- more than
+# one bucket chain -- and every one of them is defined *and* used, so a missed
+# entry is a wrong sum or a link error rather than a quietly slower run.
+WIDE_GLOBALS = 120
+WIDE_FUNCS = 40
+
+WIDE_A = "\n".join(
+    ["int wide_g%03d = %d;" % (i, i * 3 + 1) for i in range(WIDE_GLOBALS)]
+    + ["int wide_f%03d(void) { return %d; }" % (i, i * 7 + 2) for i in range(WIDE_FUNCS)]
+)
+
+WIDE_B = "\n".join(
+    ["#include <stdio.h>"]
+    + ["extern int wide_g%03d;" % i for i in range(WIDE_GLOBALS)]
+    + ["int wide_f%03d(void);" % i for i in range(WIDE_FUNCS)]
+    + ["int main(void) {", "    int sum = 0;"]
+    + ["    sum += wide_g%03d;" % i for i in range(WIDE_GLOBALS)]
+    + ["    sum += wide_f%03d();" % i for i in range(WIDE_FUNCS)]
+    + ['    printf("%d\\n", sum);', "    return 0;", "}"]
+)
+
+
 def run(args, timeout=180, cwd=None):
     return subprocess.run(args, capture_output=True, text=True, timeout=timeout, cwd=cwd)
 
@@ -294,6 +318,32 @@ def main():
                     break
             else:
                 print("  [PASS] symbol tables are reset between translation units")
+
+        # Many symbols resolved through the link index: 120 globals and 40
+        # functions, every one of them referenced from the other TU.
+        wa = os.path.join(td, "wide_a.c")
+        wb = os.path.join(td, "wide_b.c")
+        open(wa, "w").write(WIDE_A)
+        open(wb, "w").write(WIDE_B)
+        wref = os.path.join(td, "wideref")
+        wc = run([clang, "-w", "-o", wref, wa, wb])
+        if wc.returncode != 0:
+            print("  [FAIL] clang could not build the wide-symbol reference: %s"
+                  % (wc.stderr or "").strip()[:200])
+            fails += 1
+        else:
+            wwant = run([wref]).stdout
+            for order in ((wa, wb), (wb, wa)):
+                r = run([CF, "--link"] + list(order))
+                label = "A then B" if order[0] == wa else "B then A"
+                if r.returncode != 0 or r.stdout != wwant:
+                    print("  [FAIL] 160 cross-TU symbols (%s): rc=%d out=%r err=%r"
+                          % (label, r.returncode, r.stdout.strip(),
+                             (r.stderr or "").strip()[:200]))
+                    fails += 1
+                    break
+            else:
+                print("  [PASS] 160 symbols resolve across TUs in both link orders")
 
         # The library face of the linker: a clang-built host links two TUs at
         # run time with cf_link_files() and calls the resulting main().

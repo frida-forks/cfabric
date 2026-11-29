@@ -1,10 +1,10 @@
 Doom matrix: 82 translation units, /tmp/doomsrc2
-  timings: fastest of 5 runs; host load 3.14 2.93 2.80
+  timings: fastest of 5 runs; host load 3.86 3.21 2.99
   engines: CFabric, GCC /opt/homebrew/bin/gcc-16, TinyCC /tmp/tinycc/tcc, /usr/bin/clang
 ## Doom (82 TUs) build
 | Metric | CFabric | GCC `-O2` | TinyCC | Clang `-O2` |
 | :--- | ---: | ---: | ---: | ---: |
-| Wall clock (ms) | **176.5** | 10393.9 | 448.8 | 3700.8 |
-| In-process pipeline (ms) | **172.6** | n/a | n/a | n/a |
+| Wall clock (ms) | **168.0** | 10552.0 | 446.9 | 3813.5 |
+| In-process pipeline (ms) | **164.2** | n/a | n/a | n/a |
 | Generated code (B) | **1034892** | 223396 | 441556 | 270836 |
 | Executable (B) | n/a (JIT) | 583400 | 790336 | 567048 |
