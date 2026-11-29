@@ -342,37 +342,36 @@ All checksums match.
 `./cfabric --wasm -o prog.wasm prog.c` emits a freestanding wasm32 module
 directly from the netlist (hand-written sections, no LLVM/Binaryen). The MVP
 lowers integers as i64, pointers as i64 wrapped at memory accesses, floats as
-f32/f64, and arbitrary C control flow as a **basic-block dispatcher**: a
-`loop`, one `block` per BB, and a `br_table` on a state local. That is the same
-FSM strategy as the Verilog backend; it handles `goto`/switch without a
-relooper, at a performance cost.
+f32/f64, and recovers structured control flow from the flat CFG with a
+Stackifier-style emitter: dominators, natural loops, a loop body kept
+contiguous, `loop`/`block`/`if` scopes, and `br` to the right scope depth.
+Functions that are irreducible, too large, or otherwise unplaceable fall back
+to the original basic-block dispatcher (`loop` + `br_table`), so correctness
+never depends on the structurer succeeding. Native and clang columns come from
+the same run as the CF-wasm numbers; absolute times are lower than §7's table
+(different thermal state) — compare ratios within a table.
 
 | Benchmark | native `-O3` | clang-wasm | **CF-wasm** | CF/clang | CF compile | CF module | clang compile | clang module |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Mandelbrot 240×160 | 1.91 ms | 1.82 ms | 3.58 ms | 1.96× | 5.5 ms | 1.4 KB | 141 ms | 1.0 KB |
-| Collatz 1..100k | 17.73 ms | 22.56 ms | 45.35 ms | 2.01× | 5.2 ms | 1.0 KB | 97 ms | 0.9 KB |
-| Prime Sieve N=1M | 1.66 ms | 2.21 ms | 2.59 ms | **1.18×** | 5.3 ms | 2.0 KB | 143 ms | 1.3 KB |
-| fib(35) | 44.52 ms | 34.70 ms | 41.99 ms | **1.21×** | 4.8 ms | 0.8 KB | 93 ms | 0.5 KB |
-| Raytracer 320×200 (f64) | 4.05 ms | 4.48 ms | 10.24 ms | 2.28× | 5.4 ms | 9.0 KB | 102 ms | 3.3 KB |
-| Sudoku MRV (3 hard) | 4.08 ms | 4.41 ms | 11.64 ms | 2.64× | 6.1 ms | 29.3 KB | 143 ms | 8.3 KB |
-| Sudoku DLX+FC (4 hard) | 7.99 ms | 6.90 ms | 39.10 ms | 5.66× | 7.1 ms | 29.9 KB | 455 ms | 20.1 KB |
-| Merge Sort N=100k | 6.26 ms | 9.23 ms | 17.72 ms | 1.92× | 5.6 ms | 3.3 KB | 236 ms | 2.0 KB |
-| Quick Sort N=100k | 8.23 ms | 8.48 ms | 26.11 ms | 3.08× | 5.2 ms | 2.7 KB | 104 ms | 1.4 KB |
+| Mandelbrot 240×160 | 1.16 ms | 1.11 ms | 1.15 ms | 1.04× | 3.3 ms | 1.2 KB | 109 ms | 1.0 KB |
+| Collatz 1..100k | 10.82 ms | 13.73 ms | 13.92 ms | 1.01× | 3.4 ms | 0.8 KB | 77 ms | 0.9 KB |
+| Prime Sieve N=1M | 1.01 ms | 1.37 ms | 1.27 ms | **0.93×** | 4.1 ms | 1.8 KB | 71 ms | 1.3 KB |
+| fib(35) | 27.21 ms | 21.23 ms | 25.95 ms | 1.22× | 3.3 ms | 0.7 KB | 59 ms | 0.5 KB |
+| Raytracer 320×200 (f64) | 2.49 ms | 2.75 ms | 2.32 ms | **0.84×** | 3.8 ms | 8.4 KB | 66 ms | 3.3 KB |
+| Sudoku MRV (3 hard) | 2.50 ms | 2.69 ms | 3.37 ms | 1.25× | 4.2 ms | 27.6 KB | 145 ms | 8.3 KB |
+| Sudoku DLX+FC (4 hard) | 3.67 ms | 4.21 ms | 5.73 ms | 1.36× | 4.9 ms | 27.2 KB | 227 ms | 20.1 KB |
+| Merge Sort N=100k | 3.87 ms | 5.69 ms | 6.72 ms | 1.18× | 3.6 ms | 2.9 KB | 70 ms | 2.0 KB |
+| Quick Sort N=100k | 5.05 ms | 5.21 ms | 6.00 ms | 1.15× | 3.3 ms | 2.3 KB | 66 ms | 1.4 KB |
 
-**Geometric mean CF-wasm / clang-wasm: 2.185×.** All checksums match native and
-clang-Wasm.
+**Geometric mean CF-wasm / clang-wasm: 1.099×** — effectively parity, and
+faster than clang-Wasm on Prime Sieve and Raytracer. All checksums match native
+and clang-Wasm.
 
-Two structured fast paths are live: functions with ≤6 basic blocks use an `if`
-chain instead of `br_table`, and the hot `fib` shape (a loop whose header
-condition selects a linear body that back-edges or a returning exit) is emitted
-as a real Wasm `loop`/`if`. That took `fib` from 175 ms to 42 ms — faster than
-native CFabric (44.5 ms) and 1.21× clang-Wasm. Larger/nested CFGs still use the
-dispatcher; a general stackifier/relooper is the next phase.
-The trade-off is explicit: CFabric emits a correct module in **~5–7 ms**, ~15–60×
-faster than clang-wasm32, with comparable module sizes. The runtime gap is now
-concentrated in nested/branch-heavy functions (Sudoku DLX 5.66×, Quick Sort
-3.08×); Prime, fib and Merge are close. A general structured-control-flow
-stackifier is the next phase.
+The dispatcher was the entire gap: replacing it with the structurer took the
+geomean from **2.185× to 1.099×** (fib 42.0 → 26.0 ms, Quick Sort 26.1 → 6.0 ms,
+Mandelbrot 3.58 → 1.15 ms), while the module sizes stayed the same or shrank.
+The trade-off is explicit: CFabric emits a correct module in **~3–5 ms**, ~20–45×
+faster than clang-wasm32, with comparable module sizes.
 
 Limitations of the MVP: scalar only (SIMD is disabled for `ARCH_WASM`), no
 `OP_EXTERN_CALL`/`OP_CALL_IND` (no printf/WASI or function pointers yet), no
@@ -387,17 +386,19 @@ Observations:
   Mandelbrot and fib, and within 1.5× on all but Merge Sort. Wasm's fixed-width
   SIMD only helps Prime Sieve with this compiler (`1.33× → 1.16×`), because
   clang does not auto-vectorise the other kernels at `-O3`.
-- This is the ceiling a CFabric Wasm backend should be measured against, not a
-  CFabric result. A dispatch-loop MVP is expected to be slower; a stackifier
-  plus Wasm locals should approach this table. CFabric's differentiators remain
-  compile time (~0.5 ms vs ~100–340 ms here) and compiler/module size.
+- This was the ceiling for a CFabric Wasm backend. With the structurer, CFabric
+  lands at **1.099× clang-Wasm** — parity — while compiling in ~3–5 ms instead
+  of 60–230 ms. CFabric's differentiators remain compile time and a single
+  zero-dependency binary; runtime is now in the same band as clang. Module
+  sizes are still larger where clang benefits from `wasm-opt`-style layout and
+  from sharing one memory layout across functions.
 - Caveats: core Wasm has no scalar FMA, so any benchmark whose native result
   depends on fused multiply-add may differ; these kernels happened to agree.
   The module sizes exclude `wasm-opt`; native numbers are frequency-sensitive.
 - Context: on the same machine state, CFabric-native is **1.055× clang `-O3`**
-  (94.8% of `-O3` speed, §1/`bench/benchmark_vs_clang.py`). So a CFabric Wasm
-  backend landing within ~1.2× of clang-Wasm would be within ~1.3× of
-  CFabric-native — while compiling in under a millisecond and emitting a
+  (94.8% of `-O3` speed, §1/`bench/benchmark_vs_clang.py`). CFabric-Wasm at
+  1.099× clang-Wasm is therefore within ~1.16× of CFabric-native on these
+  kernels — while compiling in a few milliseconds and emitting a
   self-contained module.
 - Reproduce: `make bench-wasm` (writes `bench/wasm_results.txt`).
 

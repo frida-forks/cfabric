@@ -84,10 +84,12 @@ and direct calls; SIMD, extern FFI and function pointers are not yet wired.
 The clang-wasm32 baseline and the CFabric-vs-clang comparison are in
 [`docs/performance.md` §7](docs/performance.md#7-webassembly-baseline-clang-wasm32-vs-native-clang):
 the same nine kernels run in Node/V8, all checksums matching. clang-Wasm is
-**1.113× native** on the geometric mean; the CFabric-Wasm MVP is **2.18×
-clang-Wasm**, but compiles in **~5 ms instead of 95–455 ms** (15–60× faster)
-and emits comparable modules (0.8–29.8 KB). The remaining gap is the
-basic-block `br_table` dispatcher; a stackifier is the next step.
+**1.113× native** on the geometric mean; the CFabric-Wasm MVP is **1.10×
+clang-Wasm** (parity, and faster on two kernels), but compiles in **~3–5 ms
+instead of 60–230 ms** (20–45× faster)
+and emits comparable modules (0.7–27.6 KB). Control flow is recovered with a
+Stackifier-style structurer (dominators, natural loops, `loop`/`block`/`if`
+scopes) and falls back to a `br_table` dispatcher only for irreducible CFGs.
 Reproduce with `make bench-wasm` and `make bench-wasm-cfabric`.
 
 ### Compiler Overview

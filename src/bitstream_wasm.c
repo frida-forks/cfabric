@@ -8,11 +8,14 @@
  *   - All C integers/pointers are 64-bit wires, as in the native backends, so
  *     they map to Wasm i64. Addresses are wrapped to i32 at memory accesses.
  *     The ABI exposed to the host is therefore i64 for int params/returns.
- *   - The IR is an unstructured CFG (labels + arbitrary jumps). Each function
- *     is lowered to a Verilog-style basic-block dispatcher: a `loop` containing
- *     one `block` per BB, a `br_table` on a state local, and each BB sets the
- *     next state and branches back. This handles `goto`/switch without a
- *     relooper; a structured backend can replace it later.
+ *   - The IR is an unstructured CFG (labels + arbitrary jumps). Reducible
+ *     functions are rebuilt as structured Wasm control flow by a
+ *     Stackifier-style pass: reverse postorder, dominators, natural loops,
+ *     a contiguous topological block order that keeps loop bodies together,
+ *     `loop`/`block` scopes per loop / forward branch target, and `if` for
+ *     two-way branches. Irreducible or unplaceable functions fall back to the
+ *     Verilog-style dispatcher (a `loop`, one `block` per BB, `br_table` on a
+ *     state local), so correctness never depends on the structurer.
  *   - PnR is skipped: flops and node results become Wasm locals and the engine
  *     does register allocation.
  *   - Data arena at WASM_DATA_BASE, strings after it, shadow stack at the top.
@@ -22,6 +25,8 @@
  * extern calls and bare-metal MMIO die with a clear message.
  * ========================================================================== */
 #include "cfabric_ir.h"
+#include <stdio.h>
+#include <stdlib.h>
 
 #include <string.h>
 
@@ -801,6 +806,7 @@ static void analyze_bbs(void) {
         } else {
             s_term[b] = 0; s_nsucc[b] = 1;
             s_succ[b][0] = next;
+            s_term_node[b] = -1;                    /* fallthrough: emit all nodes */
         }
     }
 }
@@ -809,7 +815,11 @@ static void emit_bb_body(uint32_t bb) {
     uint32_t i;
     int32_t stop = s_term_node[bb];
     for (i = s_bb_start[bb]; i < s_bb_end[bb]; i++) {
-        if ((int32_t)i == stop) break;
+        if ((int32_t)i == stop) {
+            if (g_cf.nodes[i].op == OP_CORE_TAIL)
+                emit_value_node(&g_cf.nodes[i]);    /* call + return */
+            break;
+        }
         if (g_cf.nodes[i].op == OP_LABEL) continue;
         emit_value_node(&g_cf.nodes[i]);
     }
@@ -912,7 +922,8 @@ static int emit_simple_loop(void) {
                 emit_ret_node(&g_cf.nodes[s_term_node[exit_bb]]);
             } else {
                 emit_bb_body((uint32_t)exit_bb);
-                emit_ret_node(&g_cf.nodes[s_term_node[exit_bb]]);
+                if (g_cf.nodes[s_term_node[exit_bb]].op == OP_RET)
+                    emit_ret_node(&g_cf.nodes[s_term_node[exit_bb]]);
                 w8(W_ELSE);
                 for (k = 0; k < nchain; k++) emit_bb_body(chain[k]);
                 w8(W_BR); wuleb(1);                             /* loop */
@@ -924,6 +935,418 @@ static int emit_simple_loop(void) {
         }
     }
     return 0;
+}
+
+
+/* ============================================================================
+ * General structured-control-flow emitter (Stackifier-style)
+ *
+ * Reducible CFGs only: forward edges form a DAG, every back edge targets a
+ * dominator. Blocks are topologically ordered with loop bodies kept
+ * contiguous; each loop gets a `loop` scope, each non-fallthrough forward
+ * target gets a `block` scope ending at that block, and back edges branch to
+ * the loop. If anything is irreducible/unsupported we restore the output and
+ * let the generic dispatcher handle it.
+ * ========================================================================== */
+#define MAX_WBB     2048
+#define MAX_WLOOP   128
+#define MAX_WPRED   8
+
+static uint8_t  s_wreach[MAX_WBB];
+static int      s_wpost[MAX_WBB], s_wpost_n;
+static int      s_wrpo[MAX_WBB], s_wrpo_n, s_wrpo_idx[MAX_WBB];
+static int      s_widom[MAX_WBB];
+static int      s_wpred[MAX_WBB][MAX_WPRED], s_wnpred[MAX_WBB];
+static int      s_wloop_hdr[MAX_WLOOP], s_wloop_parent[MAX_WLOOP], s_wloop_depth[MAX_WLOOP];
+static uint64_t s_wloop_bits[MAX_WLOOP][MAX_WBB / 64];
+static int      s_wnloop;
+static int      s_worder[MAX_WBB], s_wpos[MAX_WBB];
+static int      s_wneed_block[MAX_WBB], s_wblock_start[MAX_WBB];
+static int      s_wloop_start[MAX_WLOOP], s_wloop_end[MAX_WLOOP];
+static int      s_windeg[MAX_WBB];
+static int      s_wordered;
+static int      s_wactive[MAX_WLOOP], s_wnactive;
+
+enum { WSC_LOOP = 1, WSC_BLOCK = 2, WSC_IF = 3 };
+typedef struct { uint8_t kind; int32_t id; int32_t end; } WScope;
+static WScope s_wscopes[MAX_WBB * 2];
+static int    s_wnscope;
+static uint8_t s_wloop_open[MAX_WLOOP];
+static uint8_t s_wscope_open[MAX_WBB];
+
+static int w_in_loop(int l, int b) {
+    return (s_wloop_bits[l][b >> 6] >> (b & 63)) & 1u;
+}
+static int w_loop_of_header(int h) {
+    int l;
+    for (l = 0; l < s_wnloop; l++) if (s_wloop_hdr[l] == h) return l;
+    return -1;
+}
+static int w_is_loop_header(int b) { return w_loop_of_header(b) >= 0; }
+
+static int w_dominates(int a, int b) {
+    int x = b, guard = 0;
+    while (x >= 0 && guard++ < MAX_WBB * 4) {
+        if (x == a) return 1;
+        if (s_widom[x] == x || s_widom[x] < 0) break;
+        x = s_widom[x];
+    }
+    return 0;
+}
+static int w_back_edge(int u, int v) {
+    return v >= 0 && v < (int)s_nbb && w_dominates(v, u);
+}
+static int w_intersect(int a, int b) {
+    int guard = 0;
+    while (a != b && guard++ < MAX_WBB * 4) {
+        while (s_wrpo_idx[a] > s_wrpo_idx[b]) a = s_widom[a];
+        while (s_wrpo_idx[b] > s_wrpo_idx[a]) b = s_widom[b];
+    }
+    return a;
+}
+
+static void w_rpo_dfs(int b) {
+    int k;
+    if (b < 0 || b >= (int)s_nbb || s_wreach[b]) return;
+    s_wreach[b] = 1;
+    for (k = 0; k < (int)s_nsucc[b]; k++) w_rpo_dfs(s_succ[b][k]);
+    s_wpost[s_wpost_n++] = b;
+}
+
+static int w_innermost_loop(int b) {
+    int l, best = -1, bd = -1;
+    for (l = 0; l < s_wnloop; l++) {
+        if (w_in_loop(l, b) && s_wloop_depth[l] > bd) { bd = s_wloop_depth[l]; best = l; }
+    }
+    return best;
+}
+
+static int w_emit_br_scope(uint8_t kind, int id) {
+    int i;
+    for (i = s_wnscope - 1; i >= 0; i--) {
+        if (s_wscopes[i].kind == kind && s_wscopes[i].id == id) {
+            w8(W_BR); wuleb((uint32_t)(s_wnscope - 1 - i));
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Emit a branch to target t, or nothing if t is the next block. */
+static int w_emit_target(int cur_bb, int cur_pos, int t) {
+    if (t < 0 || t >= (int)s_nbb) return 0;
+    if (s_wpos[t] == cur_pos + 1) return 1;              /* fall through */
+    if (w_back_edge(cur_bb, t) && w_is_loop_header(t))
+        return w_emit_br_scope(WSC_LOOP, t);
+    return w_emit_br_scope(WSC_BLOCK, t);
+}
+
+static const char *s_wfail = "";
+#define WFAIL(m) do { s_wfail = (m); goto done; } while (0)
+
+static int w_try_structured(void) {
+    uint32_t save = s_cur_len;
+    int i, k, l, b;
+    int nreach = 0;
+    int ok = 0;
+
+    if (s_nbb > MAX_WBB) return 0;
+    for (i = 0; i < (int)s_nbb; i++) { s_wreach[i] = 0; s_widom[i] = -1; s_wnpred[i] = 0; s_wpos[i] = -1; s_wneed_block[i] = 0; s_wblock_start[i] = -1; s_wloop_start[i] = -1; s_wloop_end[i] = -1; s_wscope_open[i] = 0; }
+    for (l = 0; l < MAX_WLOOP; l++) { s_wloop_hdr[l] = -1; s_wloop_parent[l] = -1; s_wloop_depth[l] = 0; memset(s_wloop_bits[l], 0, sizeof(s_wloop_bits[l])); }
+    s_wnloop = 0; s_wnscope = 0; s_wordered = 0;
+    for (l = 0; l < MAX_WLOOP; l++) s_wloop_open[l] = 0;
+
+    /* reachable set + reverse postorder */
+    s_wpost_n = 0;
+    w_rpo_dfs(0);
+    s_wrpo_n = 0;
+    for (i = s_wpost_n - 1; i >= 0; i--) {
+        s_wrpo[s_wrpo_n] = s_wpost[i];
+        s_wrpo_idx[s_wpost[i]] = s_wrpo_n;
+        s_wrpo_n++;
+    }
+    nreach = s_wrpo_n;
+    if (nreach == 0 || s_wrpo[0] != 0) WFAIL("entry not rpo0");
+
+    /* predecessors */
+    for (i = 0; i < (int)s_nbb; i++) {
+        if (!s_wreach[i]) continue;
+        for (k = 0; k < (int)s_nsucc[i]; k++) {
+            int t = s_succ[i][k];
+            if (t < 0 || t >= (int)s_nbb || !s_wreach[t]) continue;
+            if (s_wnpred[t] >= MAX_WPRED) WFAIL("too many preds");
+            s_wpred[t][s_wnpred[t]++] = i;
+        }
+    }
+
+    /* dominators (Cooper/Harvey/Kennedy) */
+    s_widom[0] = 0;
+    {
+        int changed = 1, guard = 0;
+        while (changed && guard++ < 1000) {
+            changed = 0;
+            for (i = 1; i < s_wrpo_n; i++) {
+                int bb = s_wrpo[i], new_idom = -1;
+                for (k = 0; k < s_wnpred[bb]; k++) {
+                    int p = s_wpred[bb][k];
+                    if (s_widom[p] < 0) continue;
+                    new_idom = (new_idom < 0) ? p : w_intersect(p, new_idom);
+                }
+                if (new_idom >= 0 && s_widom[bb] != new_idom) { s_widom[bb] = new_idom; changed = 1; }
+            }
+        }
+        for (i = 1; i < s_wrpo_n; i++) if (s_widom[s_wrpo[i]] < 0) WFAIL("no idom");
+    }
+
+    /* natural loops from back edges */
+    for (i = 0; i < s_wrpo_n; i++) {
+        int u = s_wrpo[i];
+        for (k = 0; k < (int)s_nsucc[u]; k++) {
+            int v = s_succ[u][k];
+            if (v < 0 || v >= (int)s_nbb || !s_wreach[v]) continue;
+            if (!w_dominates(v, u)) continue;           /* forward edge */
+            l = w_loop_of_header(v);
+            if (l < 0) {
+                if (s_wnloop >= MAX_WLOOP) WFAIL("too many loops");
+                l = s_wnloop++;
+                s_wloop_hdr[l] = v;
+                s_wloop_bits[l][v >> 6] |= 1ull << (v & 63);
+            }
+            s_wloop_bits[l][u >> 6] |= 1ull << (u & 63);
+        }
+    }
+    /* backward closure of each loop body */
+    for (l = 0; l < s_wnloop; l++) {
+        int changed = 1, guard = 0;
+        while (changed && guard++ < 1000) {
+            changed = 0;
+            for (b = 0; b < (int)s_nbb; b++) {
+                if (!w_in_loop(l, b)) continue;
+                if (b == s_wloop_hdr[l]) continue;      /* header entry is not loop-internal */
+                for (k = 0; k < s_wnpred[b]; k++) {
+                    int p = s_wpred[b][k];
+                    if (p == s_wloop_hdr[l] || w_in_loop(l, p)) continue;
+                    s_wloop_bits[l][p >> 6] |= 1ull << (p & 63);
+                    changed = 1;
+                }
+            }
+        }
+    }
+    /* Every loop member must be dominated by its header (reducible CFG),
+     * otherwise the natural-loop closure over-approximated and we bail out. */
+    for (l = 0; l < s_wnloop; l++) {
+        for (b = 0; b < (int)s_nbb; b++) {
+            if (!w_in_loop(l, b)) continue;
+            if (!w_dominates(s_wloop_hdr[l], b)) WFAIL("irreducible loop");
+        }
+    }
+    /* loop parent: innermost containing loop (smallest member count) */
+    {
+        int sz[MAX_WLOOP];
+        for (l = 0; l < s_wnloop; l++) {
+            int c2 = 0;
+            for (b = 0; b < (int)s_nbb; b++) if (w_in_loop(l, b)) c2++;
+            sz[l] = c2;
+        }
+        for (l = 0; l < s_wnloop; l++) {
+            int h = s_wloop_hdr[l], best = -1, m;
+            for (m = 0; m < s_wnloop; m++) {
+                if (m == l) continue;
+                if (!w_in_loop(m, h)) continue;
+                if (best < 0 || sz[m] < sz[best]) best = m;
+            }
+            s_wloop_parent[l] = best;
+        }
+    }
+    for (l = 0; l < s_wnloop; l++) {
+        int d = 0, p = s_wloop_parent[l], guard = 0;
+        while (p >= 0 && guard++ < MAX_WLOOP) { d++; p = s_wloop_parent[p]; }
+        s_wloop_depth[l] = d;
+    }
+
+    /* forward-edge indegrees; the forward graph must be acyclic */
+    for (i = 0; i < (int)s_nbb; i++) s_windeg[i] = 0;
+    for (i = 0; i < s_wrpo_n; i++) {
+        int u = s_wrpo[i];
+        for (k = 0; k < (int)s_nsucc[u]; k++) {
+            int v = s_succ[u][k];
+            if (v < 0 || v >= (int)s_nbb || !s_wreach[v]) continue;
+            if (w_back_edge(u, v)) continue;
+            s_windeg[v]++;
+        }
+    }
+    {
+        int guard = 0;
+        s_wnactive = 0;
+        while (s_wordered < nreach) {
+            int pick = -1, b2;
+            if (guard++ > (int)s_nbb * 4) WFAIL("order guard");
+            /* Pop any completed active loops. */
+            while (s_wnactive > 0) {
+                int l2 = s_wactive[s_wnactive - 1], done = 1;
+                for (b2 = 0; b2 < (int)s_nbb; b2++)
+                    if (w_in_loop(l2, b2) && s_wpos[b2] < 0) { done = 0; break; }
+                if (!done) break;
+                s_wnactive--;
+            }
+            for (b2 = 0; b2 < (int)s_nbb; b2++) {
+                if (!s_wreach[b2] || s_wpos[b2] >= 0 || s_windeg[b2] != 0) continue;
+                if (s_wnactive > 0 &&
+                    !w_in_loop(s_wactive[s_wnactive - 1], b2)) continue;
+                pick = b2;
+                break;
+            }
+            if (pick < 0) WFAIL("no pick");
+            {
+                int l2 = w_loop_of_header(pick);
+                if (l2 >= 0 && (s_wnactive == 0 || s_wactive[s_wnactive - 1] != l2)) {
+                    int a;
+                    for (a = 0; a < s_wnactive; a++) if (s_wactive[a] == l2) break;
+                    if (a < s_wnactive) WFAIL("loop already active");
+                    if (s_wnactive >= MAX_WLOOP) WFAIL("active stack full");
+                    s_wactive[s_wnactive++] = l2;
+                }
+            }
+            s_wpos[pick] = s_wordered;
+            s_worder[s_wordered++] = pick;
+            for (k = 0; k < (int)s_nsucc[pick]; k++) {
+                int t = s_succ[pick][k];
+                if (t < 0 || t >= (int)s_nbb || !s_wreach[t]) continue;
+                if (w_back_edge(pick, t)) continue;
+                if (s_windeg[t] > 0) s_windeg[t]--;
+            }
+        }
+        /* pop the rest */
+        while (s_wnactive > 0) s_wnactive--;
+    }
+    if (s_wordered != nreach) WFAIL("order incomplete");
+
+    /* loop ranges */
+    for (l = 0; l < s_wnloop; l++) {
+        int st = s_wpos[s_wloop_hdr[l]], en = st + 1;
+        if (st < 0) WFAIL("loop hdr unplaced");
+        for (b = 0; b < (int)s_nbb; b++) if (w_in_loop(l, b)) {
+            if (s_wpos[b] < 0) WFAIL("loop block unplaced");
+            if (s_wpos[b] < st) WFAIL("loop block before hdr");
+            if (s_wpos[b] + 1 > en) en = s_wpos[b] + 1;
+        }
+        for (i = st; i < en; i++) if (!w_in_loop(l, s_worder[i])) WFAIL("loop range not contiguous");
+        s_wloop_start[l] = st; s_wloop_end[l] = en;
+    }
+
+    /* block scopes for non-fallthrough forward targets */
+    for (i = 0; i < s_wordered; i++) {
+        int u = s_worder[i];
+        for (k = 0; k < (int)s_nsucc[u]; k++) {
+            int t = s_succ[u][k], st, li;
+            if (t < 0 || t >= (int)s_nbb || !s_wreach[t]) continue;
+            if (w_back_edge(u, t)) continue;
+            if (s_wpos[t] == i + 1) continue;
+            li = w_loop_of_header(t);
+            if (li >= 0) {
+                int par = s_wloop_parent[li];
+                st = par >= 0 ? s_wpos[s_wloop_hdr[par]] : 0;
+            } else {
+                int inner = w_innermost_loop(t);
+                st = inner >= 0 ? s_wpos[s_wloop_hdr[inner]] : 0;
+            }
+            if (st < 0 || st > i) WFAIL("block start bad");
+            if (s_wneed_block[t] && s_wblock_start[t] != st) WFAIL("block start conflict");
+            s_wneed_block[t] = 1; s_wblock_start[t] = st;
+        }
+    }
+
+    /* render */
+    s_wnscope = 0;
+    for (i = 0; i < s_wordered; i++) {
+        int u = s_worder[i];
+        int pos = i;
+        /* close scopes ending here */
+        while (s_wnscope > 0 && s_wscopes[s_wnscope - 1].end == pos) {
+            w8(W_END); s_wnscope--;
+        }
+        if (s_wnscope > 0 && s_wscopes[s_wnscope - 1].end < pos) goto render_fail;
+        /* open loops starting here, outermost (longest range) first */
+        for (;;) {
+            int best = -1, best_end = -1;
+            for (l = 0; l < s_wnloop; l++) {
+                if (s_wloop_start[l] != pos || s_wloop_open[l]) continue;
+                if (s_wloop_end[l] > best_end) { best_end = s_wloop_end[l]; best = l; }
+            }
+            if (best < 0) break;
+            if (best_end > s_wordered) goto render_fail;
+            w8(W_LOOP); w8(WT_EMPTY);
+            s_wscopes[s_wnscope].kind = WSC_LOOP;
+            s_wscopes[s_wnscope].id = s_wloop_hdr[best];
+            s_wscopes[s_wnscope].end = best_end;
+            s_wnscope++;
+            s_wloop_open[best] = 1;
+        }
+        /* open block scopes starting here (outermost end first) */
+        for (;;) {
+            int best = -1, best_end = -1;
+            for (b = 0; b < (int)s_nbb; b++) {
+                if (!s_wneed_block[b] || s_wblock_start[b] != pos) continue;
+                if (s_wpos[b] <= pos) continue;
+                if (s_wscope_open[b]) continue;
+                if (s_wpos[b] > best_end) { best_end = s_wpos[b]; best = b; }
+            }
+            if (best < 0) break;
+            w8(W_BLOCK); w8(WT_EMPTY);
+            s_wscopes[s_wnscope].kind = WSC_BLOCK;
+            s_wscopes[s_wnscope].id = best;
+            s_wscopes[s_wnscope].end = s_wpos[best];
+            s_wnscope++;
+            s_wscope_open[best] = 1;
+        }
+
+        emit_bb_body(u);
+        /* terminator */
+        {
+            int tn = s_term_node[u];
+            Node *t = (tn >= 0) ? &g_cf.nodes[tn] : NULL;
+            if (t == NULL) {
+                /* fallthrough */
+                if (s_nsucc[u] == 0) goto render_fail;
+                if (!w_emit_target(u, pos, s_succ[u][0])) goto render_fail;
+            } else if (t->op == OP_CORE_TAIL) {
+                /* emit_bb_body already emitted the call + return */
+            } else if (t->op == OP_RET) {
+                emit_ret_node(t);
+            } else if (t->op == OP_JMP) {
+                if (!w_emit_target(u, pos, s_succ[u][0])) goto render_fail;
+            } else if (t->op == OP_BRZ || t->op == OP_BRNZ || t->op == OP_BR_CMP ||
+                       t->op == OP_BR_CMP_IMM || t->op == OP_BR_FCMP) {
+                emit_cond_i32(t);
+                w8(W_IF); w8(WT_EMPTY);
+                s_wscopes[s_wnscope].kind = WSC_IF;
+                s_wscopes[s_wnscope].id = -1;
+                s_wscopes[s_wnscope].end = 0;
+                s_wnscope++;
+                if (!w_emit_target(u, pos, s_succ[u][0])) goto render_fail;
+                w8(W_ELSE);
+                if (!w_emit_target(u, pos, s_succ[u][1])) goto render_fail;
+                w8(W_END);
+                s_wnscope--;
+            } else {
+                if (s_nsucc[u] == 0) goto render_fail;
+                if (!w_emit_target(u, pos, s_succ[u][0])) goto render_fail;
+            }
+        }
+    }
+    while (s_wnscope > 0) {
+        if (s_wscopes[s_wnscope - 1].end > s_wordered) goto render_fail;
+        w8(W_END); s_wnscope--;
+    }
+    w8(W_UNREACHABLE);
+    ok = 1;
+    goto done;
+
+render_fail:
+    s_cur_len = save;
+    ok = 0;
+done:
+    return ok;
 }
 
 /* Emit the block dispatcher and all BB bodies. */
@@ -992,6 +1415,7 @@ static int wasm_value_op(uint8_t op) {
     }
 }
 static int slot_alloc(uint8_t t, int *freel, int *nfree, int *used) {
+    (void)t;
     if (*nfree) return freel[--(*nfree)];
     return (*used)++;
 }
@@ -1114,7 +1538,16 @@ static void emit_function(const IPCore *core, int func_index) {
 
     build_bbs(start, end);
     analyze_bbs();
-    if (!emit_simple_loop()) emit_dispatch();
+    {
+        int path = 0;
+        if (emit_simple_loop()) path = 1;
+        else if (w_try_structured()) path = 2;
+        else { emit_dispatch(); path = 3; }
+        if (getenv("CF_WASM_TRACE"))
+            fprintf(stderr, "wasm: %-24s bb=%u path=%s%s%s\n", core->name, s_nbb,
+                    path == 1 ? "loop" : path == 2 ? "structured" : "fsm",
+                    path == 3 ? ": " : "", path == 3 ? s_wfail : "");
+    }
     w8(W_END);
 }
 
