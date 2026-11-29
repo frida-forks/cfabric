@@ -3324,6 +3324,35 @@ static bool par_core_pure(int cid) {
 }
 
 /* Every core the body calls must already be provably pure. */
+/* A call in the loop body that hands a global object (array, its address, or a
+ * value read from one) to a callee may let that callee write shared memory.
+ * Doom-style helpers are the common case: `assign_in(CAND, i, bit)` is "pure"
+ * by par_core_pure because it only stores through its pointer parameter, yet
+ * every parallel iteration would race on the global CAND.  Without
+ * interprocedural alias analysis the safe rule is that no call in an outlined
+ * body receives a global. */
+static bool par_body_passes_shared(uint32_t s, uint32_t e) {
+    for (uint32_t p = s; p + 1 < e; p++) {
+        if (g_cf.tokens[p].kind != TOK_IDENT) continue;
+        if (g_cf.tokens[p + 1].kind != TOK_LPAREN) continue;
+        int depth = 0;
+        for (uint32_t q = p + 1; q < e; q++) {
+            uint16_t tk = g_cf.tokens[q].kind;
+            if (tk == TOK_LPAREN) { depth++; continue; }
+            if (tk == TOK_RPAREN) { if (--depth == 0) break; continue; }
+            if (tk != TOK_IDENT) continue;
+            if (q > p + 1) {
+                uint16_t prev = g_cf.tokens[q - 1].kind;
+                if (prev == TOK_DOT || prev == TOK_ARROW) continue;   /* field */
+            }
+            char nm[48];
+            tok_ident_str(&g_cf.tokens[q], nm, sizeof(nm));
+            if (find_global(nm) >= 0) return true;
+        }
+    }
+    return false;
+}
+
 static bool par_body_callees_pure(uint32_t s, uint32_t e) {
     for (uint32_t p = s; p + 1 < e; p++) {
         if (g_cf.tokens[p].kind != TOK_IDENT) continue;
@@ -3352,6 +3381,7 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     if (par_body_calls_impure(body_pos, body_end)) PAR_REJECT("impure call");
     if (par_body_writes_global(body_pos, body_end)) PAR_REJECT("global write");
     if (!par_body_callees_pure(body_pos, body_end)) PAR_REJECT("impure callee");
+    if (par_body_passes_shared(body_pos, body_end)) PAR_REJECT("shared arg");
     if (g_cf.node_count + 4096 >= MAX_NODES) return false;
     if (s_cur_core->local_mem_bytes > 8192) return false;
     if (par_body_has_escaping_flow(body_pos, body_end)) PAR_REJECT("escaping flow");

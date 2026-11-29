@@ -81,6 +81,9 @@ static void cf_opt_validate_parallel(void) {
                 bool bad = false;
                 if (cf_par_op_stores(n->op) && cf_par_addr_shared(n->in0, 0)) {
                     bad = true;
+                } else if (n->op == OP_ARG && cf_par_addr_shared(n->in0, 0)) {
+                    /* passing a global to a callee: it may write through it */
+                    bad = true;
                 } else if (n->op == OP_EXTERN_CALL) {
                     if (n->imm < 0 || (uint32_t)n->imm >= g_cf.extern_count ||
                         !cf_par_extern_pure(g_cf.externs[n->imm].name)) bad = true;
@@ -108,6 +111,11 @@ static void cf_opt_validate_parallel(void) {
                 cf_die(0, "--parallel: loop '%s' stores to global memory; it cannot be "
                           "parallelized safely (use a per-iteration index into a buffer "
                           "or remove --parallel)", core->name);
+            }
+            if (n->op == OP_ARG && cf_par_addr_shared(n->in0, 0)) {
+                cf_die(0, "--parallel: loop '%s' passes global memory to a function; "
+                          "the callee may write through it, so the iterations are not "
+                          "independent (remove --parallel)", core->name);
             }
             if (n->op == OP_EXTERN_CALL &&
                 (n->imm < 0 || (uint32_t)n->imm >= g_cf.extern_count ||

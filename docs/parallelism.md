@@ -127,11 +127,21 @@ footprint of the store (a GCD/Banerjee-lite check):
 img[(y*W + x)*3 + k]  k∈{0,1,2}  →  coefficient 3W = 960 ≥ 3   ⇒ disjoint
 ```
 
-**R2 — Pure cores.** Calls to other IP cores are allowed only if the callee has
-no global stores and no unknown-extern calls — i.e. it writes only through its
-pointer parameters, which point into the caller's private frame. `shade()` and
-`trace_hit()` qualify: they write `*out_t`, `*out_id`, `*rr`. This needs a new
-purity bit on `IPCore`, computed by a small netlist pass over `OP_MEM_ST` bases.
+**R2 — Pure cores, and no shared arguments.** Calls to other IP cores are
+allowed only if the callee has no global stores and no unknown-extern calls —
+i.e. it writes only through its pointer parameters. `shade()` and `trace_hit()`
+qualify: they write `*out_t`, `*out_id`, `*rr`, which point into the caller's
+private frame. That "private frame" assumption is checked at the call site: a
+loop that passes a **global object** (or its address, or a value loaded from
+one) as an argument is rejected, because the callee may write through it. This
+is not hypothetical — `analyze_with_forcing_chains()` in
+`examples/sudoku_dlx.c` calls `assign_in(CAND, i, bit)`, which only stores via
+its `grid` parameter and therefore looked pure, while every iteration raced on
+the global `CAND`. The same rule catches `memcpy`/`memset` on a global buffer,
+which are otherwise whitelisted as pure externs. This needs a purity bit on
+`IPCore` (netlist pass over `OP_MEM_ST` bases) plus the argument check at the
+call site and in the netlist backstop (`OP_ARG` whose operand is
+global-derived).
 
 **R3 — Reductions.** `sum += expr`, `sum ^= expr` or `sum |= expr` on a local
 declared **outside** the loop becomes a per-chunk partial folded after the join
@@ -147,8 +157,9 @@ passed to the worker entry points. No globals, no arena, and re-entrant.
 
 Anything else ⇒ the loop is left exactly as it is today, **silently**. Rejected:
 `break`/`continue`/`goto`/`return` in the body, calls to the impure libc set
-(`printf`, `malloc`, `rand`, `fopen`, …), writes to globals, calls to a core that
-is not provably pure, array/struct/f32 captures, and nested regions (a loop
+(`printf`, `malloc`, `rand`, `fopen`, …), writes to globals, calls that hand a
+global object to a callee (it may write through that pointer), calls to a core
+that is not provably pure, array/struct/f32 captures, and nested regions (a loop
 inside an already-outlined body). Being skipped is the correct outcome for an
 optimization: `--parallel` must never turn a working program into a compile
 error, and it must never change its results.
@@ -277,8 +288,9 @@ A parallel loop is a pure optimization, so the test is differential:
 - `src/runtime.c` — `cf_run_parallel()`, `cf_hw_threads()`,
   `cf_set_par_threads()`; pre-bound in `cf_resolve_extern()`.
 - `src/opt.c` — `cf_opt_validate_parallel()`: proves every `__cf_par_*` core
-  free of shared stores, impure externs, impure callees and port I/O before any
-  optimization runs, and aborts with a diagnostic otherwise.
+  free of shared stores, impure externs, impure callees, shared-address
+  arguments (`OP_ARG` fed by `OP_GLOB_ADDR`/`OP_STR_ADDR`) and port I/O before
+  any optimization runs, and aborts with a diagnostic otherwise.
 - `src/main.c` — `--parallel`, `--parallel=N`, `--par-unroll=N` (forces the
   spatial-unroll path on a native target so the transformation is testable by
   differential comparison).
@@ -297,6 +309,7 @@ A parallel loop is a pure optimization, so the test is differential:
 | Global store in a parallel loop | skipped (no region), output still correct |
 | `printf` in a parallel loop | skipped (no region), output still correct |
 | Callee that writes a global | skipped (no region), output still correct |
+| Callee that writes a global *through a pointer argument* (`assign_in(CAND,…)`) | skipped — 200/200 runs identical (was a race: ~1/150 runs differed) |
 | `double` accumulator in the loop | skipped — folding would change rounding |
 | Loop inside an ordinary (non-`main`) function | region created, output identical |
 | Loop calling a self-recursive pure function | region created, output identical |
@@ -304,7 +317,7 @@ A parallel loop is a pure optimization, so the test is differential:
 | `--par-unroll=2,3,4,8` on a 37-trip loop | identical to serial (tail handled) |
 | `--verilog --parallel=1,2,4,8` | datapath grows 16→39→55→87 wires, Verilator-clean |
 | Bench kernels: the other 7 | not eligible (loop-carried deps), untouched |
-| `make test` | 259 PASS, 0 FAIL |
+| `make test` | 278 PASS, 0 FAIL |
 
 ### 7.3 Known limits (see §5)
 
@@ -322,6 +335,10 @@ A parallel loop is a pure optimization, so the test is differential:
 - Index disjointness is guaranteed only by "the store address depends on the
   parallel iv" plus the validity check; `a[iv % 2]` would slip through. The
   constant-coefficient Banerjee test in R1 is the next soundness step.
+- The shared-argument rule is syntactic: a call that receives a *local pointer*
+  which happens to point into a global (e.g. `long *p = CAND; f(p);`) is not
+  detected. Callees receive at most the global's address directly in the
+  patterns that matter today; full points-to analysis is future work.
 - Spatial unroll (RTL) needs a straight-line body with no memory access and no
   call. The module exposes one external memory port, so two lanes could not
   issue a load in the same cycle; and the backend has no cross-module call

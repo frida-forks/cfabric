@@ -119,6 +119,37 @@ def main():
     finally:
         os.unlink(path)
 
+    # 5b. A call that receives a global may write through that pointer.  A
+    #     helper that only stores via its parameter looks pure, but every
+    #     iteration would race on the global (`assign_in(CAND, i, bit)` in the
+    #     sudoku example).  Such a loop must not be outlined, and the output
+    #     must never change.
+    alias_src = (
+        "#include <stdio.h>\n"
+        "static long TOTAL;\n"
+        "static void bump(long *p, long v) { *p += v; }\n"
+        "int main(void) {\n"
+        "    for (long i = 0; i < 200000; i++) bump(&TOTAL, 1);\n"
+        "    printf(\"%ld\\n\", TOTAL);\n"
+        "    return 0; }\n")
+    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
+        f.write(alias_src)
+        apath = f.name
+    try:
+        ref = run([apath])
+        nl = run(["--parallel", "--netlist", apath])
+        check("global passed to a callee: not parallelized",
+              nl.stderr.count("IP Core: __cf_par_") == 0)
+        bad = 0
+        for _ in range(20):
+            if run(["--parallel", apath]).stdout != ref.stdout:
+                bad += 1
+        check("global passed to a callee: output identical over 20 runs",
+              bad == 0 and ref.stdout.strip() == "200000",
+              f"{bad} of 20 differed")
+    finally:
+        os.unlink(apath)
+
     # 6. Spatial unroll (--par-unroll=N): N independent lanes in one pass, plus a
     #    serial tail for trip counts that are not a multiple of N.
     unroll_src = (
