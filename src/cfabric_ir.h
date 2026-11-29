@@ -495,6 +495,9 @@ typedef struct {
     uint16_t num_extra_flops;            /* Count of spilled Flip-Flop slots */
     uint16_t num_locals;
     uint32_t used_callee_mask;           /* Bitmask of callee-saved GPRs used by this core */
+    uint8_t  par_unrolled;               /* Spatial unroll factor applied (0 = none) */
+    uint32_t par_unroll_start;           /* Node range of the unrolled region */
+    uint32_t par_unroll_end;
 } IPCore;
 
 /* ============================================================================
@@ -557,6 +560,7 @@ typedef struct {
     uint32_t  cli_flags;
     int       target_arch;
     int       par_threads;     /* >0: auto-parallelize loops (0 = off) */
+    int       par_unroll;      /* 1: force spatial unroll on native targets (testing) */
     int64_t   compile_ns;
     int64_t   exec_ns;
     uint32_t  stat_const_fold;

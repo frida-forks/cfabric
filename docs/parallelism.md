@@ -219,7 +219,7 @@ runs the chunks inline (`nt = trips / 16`) instead of paying for a spawn.
 | ARM64 | nothing to change — the outlined core is an ordinary core |
 | x86-64 | nothing to change |
 | wasm32 | gated off (no threads in the MVP; needs the threads proposal + shared memory) |
-| `--verilog` | gated off in v1; **v3** emits N FSMD replicas sharing a dual-port BRAM, i.e. HLS `UNROLL` — the spatial form of the same idea |
+| `--verilog` | **spatial unroll**: N independent datapath lanes evaluated in one FSM state, i.e. HLS `UNROLL`. There are no threads in hardware, and the generated module has a single external memory port, so only straight-line, memory-free, call-free bodies qualify. Area grows ~N×, and the reduction chain (if any) lengthens by N — exactly the trade an HLS user makes with `UNROLL`. |
 | bare-metal RV64 | gated off; **v4** wakes the parked harts, per-hart stacks, AMO counter, CLINT IPI |
 
 ---
@@ -262,7 +262,7 @@ A parallel loop is a pure optimization, so the test is differential:
 | 0 | Feasibility probes (§2) | done | go / no-go — **go** |
 | 1 | Splitter, stack ctx, `cf_run_parallel`, R1/R2/R4 | done (~700 LOC) | `--parallel` works end to end |
 | 2 | Reductions (R3) | done (~200 LOC) | `raytracer.c` parallelizes **unmodified**: 4.61× |
-| 3 | `--verilog --parallel=N` | ~300 LOC | N datapaths in RTL |
+| 3 | `--verilog --parallel=N` | done (~150 LOC) | N datapath lanes, Verilator-clean |
 | 4 | RV64 multi-hart bare metal | ~500 LOC | 8 harts under `qemu -smp 8` |
 
 ### 7.1 What is implemented
@@ -276,7 +276,14 @@ A parallel loop is a pure optimization, so the test is differential:
 - `src/opt.c` — `cf_opt_validate_parallel()`: proves every `__cf_par_*` core
   free of shared stores, impure externs, impure callees and port I/O before any
   optimization runs, and aborts with a diagnostic otherwise.
-- `src/main.c` — `--parallel`, `--parallel=N`.
+- `src/main.c` — `--parallel`, `--parallel=N`, `--par-unroll=N` (forces the
+  spatial-unroll path on a native target so the transformation is testable by
+  differential comparison).
+- `src/c_synth.c` — `try_synth_unroll_for()`: N lanes plus a serial tail loop,
+  guarded by `par_body_unrollable()` (no memory subscript, no call, no control
+  flow).
+- `src/opt.c` — `cf_opt_validate_unrolled()`: the netlist-level backstop over
+  just the unrolled node range (no memory/call/I/O op inside it).
 
 ### 7.2 Verified behaviour
 
@@ -290,7 +297,9 @@ A parallel loop is a pure optimization, so the test is differential:
 | `double` accumulator in the loop | skipped — folding would change rounding |
 | Loop inside an ordinary (non-`main`) function | region created, output identical |
 | Loop calling a self-recursive pure function | region created, output identical |
-| Bench kernels: Mandelbrot / Raytracer | 4.76× / 4.76× on 8 threads, identical |
+| Bench kernels: Mandelbrot / Raytracer | 4.65× / 4.66× on 8 threads, identical |
+| `--par-unroll=2,3,4,8` on a 37-trip loop | identical to serial (tail handled) |
+| `--verilog --parallel=1,2,4,8` | datapath grows 16→39→55→87 wires, Verilator-clean |
 | Bench kernels: the other 7 | not eligible (loop-carried deps), untouched |
 | `make test` | 245 PASS, 0 FAIL |
 
@@ -310,6 +319,10 @@ A parallel loop is a pure optimization, so the test is differential:
 - Index disjointness is guaranteed only by "the store address depends on the
   parallel iv" plus the validity check; `a[iv % 2]` would slip through. The
   constant-coefficient Banerjee test in R1 is the next soundness step.
+- Spatial unroll (RTL) needs a straight-line body with no memory access and no
+  call. The module exposes one external memory port, so two lanes could not
+  issue a load in the same cycle; and the backend has no cross-module call
+  mechanism. This is a datapath-synthesis feature, not a general parallelizer.
 - Coverage is honest: 2 of 9 benchmark kernels are eligible. Collatz, the sieve,
   `fib`, both sudokus and both sorts are loop-carried or recursion-bound, and
   parallelizing them needs algorithmic changes, not a compiler flag.

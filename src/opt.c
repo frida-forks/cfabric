@@ -23,6 +23,38 @@
  *   - no call to an extern outside the pure-math/libc whitelist,
  *   - no MMIO / port I/O.
  * ============================================================================ */
+/* Spatial unroll duplicates a body into one FSM state. That is only sound when
+ * every lane is independent and touches no shared resource: no memory port (one
+ * address per cycle), no call (no second FSM wired in), no I/O. The frontend
+ * filters on tokens; this is the netlist-level backstop (macros, pointers). */
+static void cf_opt_validate_unrolled(void) {
+    if (g_cf.par_threads <= 1) return;
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        IPCore *core = &g_cf.cores[c];
+        if (!core->is_defined || core->par_unrolled < 2) continue;
+        uint32_t lo = core->par_unroll_start > core->start_node
+                        ? core->par_unroll_start : core->start_node;
+        uint32_t hi = core->par_unroll_end > lo ? core->par_unroll_end : core->end_node;
+        for (uint32_t i = lo; i < hi; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if (n->flags & FLAG_DEAD) continue;
+            uint8_t op = n->op;
+            bool bad = (op == OP_MEM_LD || op == OP_MEM_ST || op == OP_VLOAD ||
+                        op == OP_VSTORE || op == OP_CORE_CALL || op == OP_CORE_TAIL ||
+                        op == OP_EXTERN_CALL || op == OP_CALL_IND || op == OP_ARG ||
+                        op == OP_PEEK8 || op == OP_PEEK32 || op == OP_PEEK64 ||
+                        op == OP_POKE8 || op == OP_POKE32 || op == OP_POKE64 ||
+                        op == OP_INB || op == OP_OUTB || op == OP_OUTW);
+            if (bad) {
+                cf_die(0, "--parallel: cannot spatially unroll loop in '%s': the body "
+                          "reaches memory, a call or I/O, which the RTL has only one "
+                          "port for (remove --parallel or the unroll factor)",
+                       core->name);
+            }
+        }
+    }
+}
+
 static void cf_opt_validate_parallel(void) {
     if (g_cf.par_threads <= 0) return;
 
@@ -3516,6 +3548,7 @@ void cf_opt_netlist(void) {
     g_cf.stat_nodes_live  = 0;
 
     cf_opt_validate_parallel();
+    cf_opt_validate_unrolled();
 
     /* Round 1: Optimize every core so leaf sizes & dead writes are accurate before inlining */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {

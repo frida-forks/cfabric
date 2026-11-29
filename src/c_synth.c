@@ -3128,6 +3128,155 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     return true;
 }
 
+/* ============================================================================
+ * Spatial unrolling (--verilog --parallel=N, --par-unroll=N)
+ *
+ * For RTL there are no threads: the same idea becomes N independent copies of
+ * the body evaluated in one FSM state, i.e. N datapath lanes sharing a clock --
+ * HLS `UNROLL`. Only straight-line, memory-free, call-free bodies qualify: the
+ * module has a single external memory port, so two accesses cannot share a
+ * cycle, and a call would need a second FSM instance wired to this one.
+ *
+ * The transformation is target-independent, so the same code path backs
+ * --par-unroll=N on a native target, which is what makes it testable by
+ * differential comparison against the serial build.
+ * ============================================================================ */
+static bool par_body_unrollable(uint32_t s, uint32_t e) {
+    for (uint32_t p = s; p < e; p++) {
+        uint16_t tk = g_cf.tokens[p].kind;
+        if (tk == TOK_LBRACK) return false;                    /* memory access */
+        if (tk == TOK_KW_IF || tk == TOK_KW_FOR || tk == TOK_KW_WHILE ||
+            tk == TOK_KW_DO || tk == TOK_KW_SWITCH || tk == TOK_QUEST ||
+            tk == TOK_KW_BREAK || tk == TOK_KW_CONTINUE || tk == TOK_KW_GOTO ||
+            tk == TOK_KW_RETURN) return false;                 /* not straight-line */
+        if (tk == TOK_IDENT && p + 1 < e && g_cf.tokens[p + 1].kind == TOK_LPAREN) {
+            char nm[48];
+            tok_ident_str(&g_cf.tokens[p], nm, sizeof(nm));
+            /* only intrinsics that become pure ops, never a real call */
+            if (strcmp(nm, "sqrt") && strcmp(nm, "fabs") && strcmp(nm, "floor") &&
+                strcmp(nm, "abs")) return false;
+        }
+    }
+    return true;
+}
+
+/* Emit: group loop of N lanes, then a serial tail loop. */
+static bool try_synth_unroll_for(uint32_t body_pos, uint32_t body_end,
+                                 const LocalVar *iv_loc,
+                                 bool bound_is_const, int64_t bound_c,
+                                 const LocalVar *bound_loc, int64_t step_c,
+                                 int nlanes) {
+    if (nlanes < 2 || nlanes > 8) return false;
+    if (!par_body_unrollable(body_pos, body_end)) return false;
+    if (!bound_is_const && !bound_loc) return false;
+    if (g_cf.node_count + 2048 >= MAX_NODES) return false;
+
+    uint16_t iv_slot = iv_loc->slot;
+    int64_t  span    = (int64_t)(nlanes - 1) * step_c;
+    uint32_t node_lo = g_cf.node_count;
+
+    uint32_t lbl_top  = alloc_label();
+    uint32_t lbl_tail = alloc_label();
+    uint32_t lbl_end  = alloc_label();
+
+    /* helper: bound wire */
+    #define PAR_BOUND_W() (bound_is_const ? emit_const_int(bound_c) \
+                                          : read_flop(bound_loc->slot))
+
+    /* entry guard: if !(i + span < bound) -> tail */
+    {
+        uint16_t iv = read_flop(iv_slot);
+        uint16_t hi = emit_node(OP_ADD, FLAG_PURE, 0, iv, emit_const_int(span), WIRE_NONE, 0);
+        uint16_t bw = PAR_BOUND_W();
+        uint16_t c  = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, hi, bw, WIRE_NONE, 0);
+        flush_dirty_flops();
+        emit_node(OP_BRZ, 0, 0, c, WIRE_NONE, WIRE_NONE, (int32_t)lbl_tail);
+    }
+    /* The loop head must re-read its operands from the flip-flops: the wire
+     * cache describes this basic block only. */
+    flush_and_invalidate_flops();
+    emit_label(lbl_top);
+
+    /* N independent lanes: all see their own value of the induction variable */
+    for (int k = 0; k < nlanes; k++) {
+        uint16_t saved_nloc = s_cur_core->num_locals;
+        uint16_t saved_nif  = s_cur_core->num_int_flops;
+        uint16_t saved_nff  = s_cur_core->num_fp_flops;
+        uint32_t saved_lmem = s_cur_core->local_mem_bytes;
+
+        uint16_t base = read_flop(iv_slot);
+        uint16_t ivk  = (k == 0) ? base
+                                 : emit_node(OP_ADD, FLAG_PURE, 0, base,
+                                             emit_const_int((int64_t)k * step_c), WIRE_NONE, 0);
+        write_flop(iv_slot, coerce_wire(ivk, make_type(TY_I64), iv_loc->type));
+        s_pos = body_pos;
+        synth_stmt();
+
+        /* release per-lane block locals so the next lane starts clean */
+        if (s_cur_core->local_mem_bytes == saved_lmem) {
+            for (uint16_t q = saved_nloc; q < s_cur_core->num_locals; q++) {
+                s_var_wire[q]  = WIRE_NONE;
+                s_var_dirty[q] = 0;
+            }
+            s_cur_core->num_locals    = saved_nloc;
+            s_cur_core->num_int_flops = saved_nif;
+            s_cur_core->num_fp_flops  = saved_nff;
+        }
+        /* restore the lane's base so the next lane starts from the same i */
+        if (k + 1 < nlanes) write_flop(iv_slot, base);
+    }
+
+    /* i += step (last lane held i + span), then close the group */
+    {
+        uint16_t cur = read_flop(iv_slot);
+        uint16_t nxt = emit_node(OP_ADD, FLAG_PURE, 0, cur, emit_const_int(step_c), WIRE_NONE, 0);
+        write_flop(iv_slot, coerce_wire(nxt, make_type(TY_I64), iv_loc->type));
+
+        uint16_t hi = emit_node(OP_ADD, FLAG_PURE, 0, read_flop(iv_slot),
+                                emit_const_int(span), WIRE_NONE, 0);
+        uint16_t bw = PAR_BOUND_W();
+        uint16_t c  = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, hi, bw, WIRE_NONE, 0);
+        flush_dirty_flops();
+        emit_node(OP_BRNZ, 0, 0, c, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
+        flush_and_invalidate_flops();
+    }
+    #undef PAR_BOUND_W
+
+    /* serial tail: handles the remainder when the trip count is not a multiple */
+    emit_label(lbl_tail);
+    {
+        uint16_t iv = read_flop(iv_slot);
+        uint16_t bw = bound_is_const ? emit_const_int(bound_c) : read_flop(bound_loc->slot);
+        uint16_t c  = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, iv, bw, WIRE_NONE, 0);
+        flush_dirty_flops();
+        emit_node(OP_BRZ, 0, 0, c, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
+    }
+    {
+        uint16_t saved_nloc = s_cur_core->num_locals;
+        uint16_t saved_nif  = s_cur_core->num_int_flops;
+        uint16_t saved_nff  = s_cur_core->num_fp_flops;
+        uint32_t saved_lmem = s_cur_core->local_mem_bytes;
+        (void)saved_nloc; (void)saved_nif; (void)saved_nff; (void)saved_lmem;
+        s_pos = body_pos;
+        synth_stmt();
+    }
+    {
+        uint16_t cur = read_flop(iv_slot);
+        uint16_t nxt = emit_node(OP_ADD, FLAG_PURE, 0, cur, emit_const_int(step_c), WIRE_NONE, 0);
+        write_flop(iv_slot, coerce_wire(nxt, make_type(TY_I64), iv_loc->type));
+        flush_dirty_flops();
+        emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lbl_tail);
+    }
+    emit_label(lbl_end);
+    flush_and_invalidate_flops();
+
+    s_cur_core->par_unrolled    = (uint8_t)nlanes;
+    s_cur_core->par_unroll_start = node_lo;
+    s_cur_core->par_unroll_end   = g_cf.node_count;
+    s_pos = body_end;
+    return true;
+}
+
 /* Escaped-local prescan for an outlined body. Conservative: any `&ident` makes
  * that local stack-resident, which is always correct (only slower). Pass B's
  * prescan_escaped_locals() is bounded by the function braces, which do not exist
@@ -4137,6 +4286,7 @@ static void synth_stmt(void) {
     /* for (init; cond; step) body — loop-rotated + general counted-loop unrolling! */
     if (k == TOK_KW_FOR) {
         /* Parallelization facts stashed for the generic lowering path below. */
+        int par_unroll_lanes = g_cf.par_threads;
         LocalVar *par_iv_loc = NULL, *par_bound_loc = NULL;
         char      par_iv_name[48] = {0};
         int64_t   par_init_c = 0, par_step_c = 0, par_bound_c = 0;
@@ -4920,6 +5070,18 @@ static void synth_stmt(void) {
         uint32_t lbl_top  = alloc_label();
         uint32_t lbl_step = alloc_label();
         uint32_t lbl_end  = alloc_label();
+
+        /* RTL / explicit spatial unroll: N datapath lanes in one FSM state. */
+        if (par_eligible && g_cf.par_threads > 1 && par_unroll_lanes > 0 &&
+            !(g_cf.cli_flags & CLI_BARE_METAL) &&
+            ((g_cf.cli_flags & CLI_VERILOG) || g_cf.par_unroll) &&
+            try_synth_unroll_for(body_pos, body_end, par_iv_loc,
+                                 par_bound_const, par_bound_c, par_bound_loc,
+                                 par_step_c, par_unroll_lanes)) {
+            s_scope_depth--;
+            s_local_count = prev_locals;
+            return;
+        }
 
         /* Automatic thread parallelization (--parallel): split this loop across
          * cores when the body provably writes nothing shared. Must stay after the

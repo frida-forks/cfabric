@@ -41,6 +41,38 @@ def test_verilog():
         assert "module poly_mac" in vtxt and "module gcd_rtl" in vtxt
         print(f"  [PASS] emitted Verilog-2001 ({len(vtxt)} bytes)")
 
+        # --parallel=N is spatial unrolling on the RTL targets: N datapath lanes
+        # in one FSM state. The module must still lint, and the netlist must
+        # actually grow with the lane count (otherwise it silently did nothing).
+        lane_src = ("static int lanes(int n) {\n"
+                    "    long acc = 0;\n"
+                    "    for (int i = 0; i < n; i++) {\n"
+                    "        long a = (long)i * 3 + 7;\n"
+                    "        acc += (a * a) ^ (a >> 2);\n"
+                    "    }\n"
+                    "    return (int)acc;\n"
+                    "}\n")
+        lane_c = os.path.join(td, "lanes.c")
+        with open(lane_c, "w") as f:
+            f.write(lane_src)
+        widths = {}
+        for n in (1, 2, 4, 8):
+            out = os.path.join(td, f"lanes{n}.v")
+            flag = ["--verilog"] if n == 1 else ["--verilog", f"--parallel={n}"]
+            rr = run([CF] + flag + ["-o", out, lane_c])
+            assert rr.returncode == 0, f"verilog --parallel={n} failed: {rr.stderr}"
+            widths[n] = open(out).read().count("reg signed [63:0] w")
+            if verilator := shutil.which("verilator"):
+                vl = run([verilator, "--lint-only", "-Wno-WIDTH",
+                          "--top-module", "lanes", out])
+                assert vl.returncode == 0, f"lint failed at {n} lanes:\n{vl.stderr}"
+        assert widths[1] < widths[2] < widths[4] < widths[8], (
+            f"lanes did not replicate the datapath: {widths}")
+        print(f"  [PASS] --parallel=N unrolls RTL datapath: " +
+              ", ".join(f"x{n}={widths[n]}w" for n in widths))
+        if shutil.which("verilator"):
+            print("  [PASS] verilator --lint-only on x1/x2/x4/x8 lanes")
+
         verilator = shutil.which("verilator")
         if verilator:
             for top in ("poly_mac", "gcd_rtl"):

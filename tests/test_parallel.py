@@ -119,7 +119,39 @@ def main():
     finally:
         os.unlink(path)
 
-    # 6. Loops that cannot be parallelized are skipped silently (still correct),
+    # 6. Spatial unroll (--par-unroll=N): N independent lanes in one pass, plus a
+    #    serial tail for trip counts that are not a multiple of N.
+    unroll_src = (
+        "#include <stdio.h>\n"
+        "int main(void){ long acc = 0;\n"
+        "  for (int i = 0; i < 37; i++) { long a = (long)i * 3 + 7; acc += (a * a) ^ (a >> 2); }\n"
+        "  printf(\"%ld\\n\", acc); return 0; }\n")
+    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
+        f.write(unroll_src)
+        upath = f.name
+    try:
+        ref = run([upath]).stdout
+        for n in (2, 3, 4, 8):
+            got = run([f"--par-unroll={n}", upath]).stdout
+            check(f"spatial unroll x{n}: identical", got == ref)
+        # FP bodies too (no reduction reordering: lanes are still serialised
+        # through the accumulator flip-flop, exactly as in the source).
+        fpsrc = ("#include <stdio.h>\n"
+                 "int main(void){ double acc = 0;\n"
+                 "  for (int i = 0; i < 129; i++) { double a = (double)i * 0.5; acc += a*a - sqrt(a+1.0); }\n"
+                 "  printf(\"%.9f\\n\", acc); return 0; }\n")
+        with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
+            f.write(fpsrc)
+            fpath = f.name
+        try:
+            ref = run([fpath]).stdout
+            check("spatial unroll x4 fp: identical", run(["--par-unroll=4", fpath]).stdout == ref)
+        finally:
+            os.unlink(fpath)
+    finally:
+        os.unlink(upath)
+
+    # 7. Loops that cannot be parallelized are skipped silently (still correct),
     #    rather than turning --parallel into a compile error.
     cases = {
         "global store": (
