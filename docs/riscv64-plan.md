@@ -104,7 +104,7 @@ Both reproduce identically on ARM64 and x86-64, so the RV64 backend faithfully m
    ```
    `clang` → `0x12b`, CFabric (ARM64, x86-64 and RV64) → `0xb35`. Backward `goto` is fine. Looks like a block-ordering/CFG issue where the label lands on the loop latch.
 
-Also worth knowing (compiler limits, unrelated to RV64): at most 16 parameters/arguments, and `sizeof` of a string literal is wrong (item 1). 2-D array subscripting, row-pointer parameters (`int (*m)[N]`) and pointer-to-array decay are fully supported (`tests/test_2d_arrays.py`); arrays with more than two dimensions and arrays-of-row-pointers (`int (*a[N])[M]`) are not.
+Also worth knowing (compiler limits, unrelated to RV64): at most 16 parameters/arguments, and `sizeof` of a string literal is wrong (item 1). 2-D array subscripting, row-pointer parameters (`int (*m)[N]`) and pointer-to-array decay are fully supported (`tests/test_2d_arrays.py`); arrays with more than two dimensions and arrays-of-row-pointers (`int (*a[N])[M]`) are not. An un-declared libc call (no `#include`) still compiles with a C89-style implicit `int fname()` signature and can crash at runtime — always include the header; kernel 16 pins the `stdlib.h` FFI surface (`getenv` used to be missing there and segfaulted).
 
 ## 5. Head-to-head comparison (verified)
 

@@ -181,6 +181,7 @@ static void inject_virtual_header(const char *hdr) {
                 "extern void *calloc(size_t, size_t);\n"
                 "extern void *realloc(void *, size_t);\n"
                 "extern void free(void *);\n"
+                "extern char *getenv(const char *);\n"
                 "extern int atoi(const char *);\n"
                 "extern long atol(const char *);\n"
                 "extern long long atoll(const char *);\n"

@@ -142,6 +142,7 @@ void *cf_resolve_extern(const char *name) {
     if (strcmp(name, "calloc")   == 0) return (void *)(uintptr_t)&calloc;
     if (strcmp(name, "realloc")  == 0) return (void *)(uintptr_t)&realloc;
     if (strcmp(name, "free")     == 0) return (void *)(uintptr_t)&free;
+    if (strcmp(name, "getenv")   == 0) return (void *)(uintptr_t)&getenv;
     if (strcmp(name, "memcpy")   == 0) return (void *)(uintptr_t)&memcpy;
     if (strcmp(name, "memmove")  == 0) return (void *)(uintptr_t)&memmove;
     if (strcmp(name, "memset")   == 0) return (void *)(uintptr_t)&memset;
