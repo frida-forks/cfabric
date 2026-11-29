@@ -310,12 +310,13 @@ make fuzz   # Random UB-free C vs clang on native, x86-64 and Wasm
             # make fuzz FUZZ_CASES=200 FUZZ_SEED=7 FUZZ_TARGETS=native,wasm,x64
 make bench  # Runs CFabric vs TinyCC vs Clang (-O0/-O3) across both host ISAs
 make bench-compile   # compile time + code size: CFabric vs gcc, tcc and clang
+make bench-doom      # the same matrix on doomgeneric (82 TUs); needs DOOM_SRC=
 make bench-rv64  # CFabric vs GCC vs Clang on RV64, bare-metal under QEMU
 make bench-examples  # examples/ end-to-end: compile + execution on all three ISAs
 make bench-par       # CFabric --parallel vs gcc -O3 -fopenmp, kernel by kernel
 ```
 
-See [`docs/architecture.md`](docs/architecture.md) for the IR, native tri-ISA register partition, and lowering specification, [`docs/performance.md`](docs/performance.md) for full CFabric vs. TinyCC vs. Clang benchmarks, [`docs/parallelism.md`](docs/parallelism.md) for automatic loop parallelization, and [`docs/copy-and-patch.md`](docs/copy-and-patch.md) for how CFabric relates to copy-and-patch compilation.
+See [`docs/architecture.md`](docs/architecture.md) for the IR, native tri-ISA register partition, and lowering specification, [`docs/performance.md`](docs/performance.md) for full CFabric vs. GCC, TinyCC and Clang benchmarks, [`docs/parallelism.md`](docs/parallelism.md) for automatic loop parallelization, and [`docs/copy-and-patch.md`](docs/copy-and-patch.md) for how CFabric relates to copy-and-patch compilation.
 
 ## License
 

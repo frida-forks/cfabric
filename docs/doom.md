@@ -75,12 +75,12 @@ Measured on doomgeneric:
 
 | | |
 |---|---|
-| TUs linked | **82** (80 engine + stub port + driver) |
-| code | 1,034,080 B |
-| data | 459,904 B |
-| cross-TU relocations patched | **2,104** |
+| TUs linked | **82** (80 engine + headless port + driver) |
+| code | 1,034,892 B |
+| data | 460,000 B |
+| cross-TU relocations patched | **2,574** |
 | undefined symbols | **0** |
-| link+compile time | ~0.6 s for all 82 TUs |
+| link+compile time | ~0.4 s for all 82 TUs (median of 3, idle machine) |
 
 Running the linked engine without an IWAD prints the real startup sequence —
 banner, `Z_Init` with its 600,000-byte zone, defaults, `.default.cfg`, IWAD

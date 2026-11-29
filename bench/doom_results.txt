@@ -5,7 +5,7 @@ Doom matrix: 82 translation units, /tmp/doomsrc2
 
 | Metric | CFabric | GCC `-O2` | TinyCC | Clang `-O2` |
 | :--- | ---: | ---: | ---: | ---: |
-| Wall clock (ms) | **390.0** | 10093.7 | 433.5 | 3806.8 |
-| In-process pipeline (ms) | **414.3** | n/a | n/a | n/a |
+| Wall clock (ms) | **398.1** | 10282.6 | 446.6 | 3564.4 |
+| In-process pipeline (ms) | **394.3** | n/a | n/a | n/a |
 | Generated code (B) | **1034892** | 223396 | 441556 | 270836 |
 | Executable (B) | n/a (JIT) | 583400 | 790336 | 567048 |

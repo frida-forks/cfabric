@@ -131,17 +131,21 @@ def main():
 
     # CFabric: compile+link only, never runs the program.
     cf_cmd = [CF, "--link", "--stats", "-I", args.doom] + DEFINES + files + ["--emit-only"]
-    cf_pipeline = float("nan")
-    cf_code = None
-    for _ in range(3):
-        _, r = run(cf_cmd)
+    walls, pipes, cf_code = [], [], None
+    for i in range(4):                      # first run warms the page cache
+        t0 = time.perf_counter()
+        r = subprocess.run(cf_cmd, capture_output=True, text=True, timeout=900)
+        wall = (time.perf_counter() - t0) * 1000.0
         m = re.search(r"code=(\d+) B", r.stderr)
         t = re.search(r"compile=([0-9.]+) us", r.stderr)
         if not m or not t:
             sys.exit("no CFabric stats: " + r.stderr[:400])
-        cf_pipeline = float(t.group(1)) / 1000.0
         cf_code = int(m.group(1))
-    cf_wall = timed(cf_cmd)
+        if i:
+            walls.append(wall)
+            pipes.append(float(t.group(1)) / 1000.0)
+    cf_wall = statistics.median(walls)
+    cf_pipeline = statistics.median(pipes)
     rows["cfabric"] = dict(ms=cf_wall, pipe=cf_pipeline, code=cf_code,
                            exe=float("nan"), text=cf_code)
 

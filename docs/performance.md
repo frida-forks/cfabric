@@ -233,71 +233,129 @@ Full provenance, deviations and the animation design: [`examples/juggler/README.
 
 ## 6. Compile Time & Code Size (CFabric vs GCC vs TinyCC vs Clang)
 
-`bench/compile_matrix.py` (run it with `make bench-compile`) compiles the same 20
-sources — the 15 differential-suite programs plus the 5 examples — for the host
-ISA with all three compilers. Raw output: [`bench/compile_results.txt`](../bench/compile_results.txt).
+`bench/compile_matrix.py` (`make bench-compile`) compiles the same 25 sources — the
+20 differential-suite programs plus the 5 examples — for the host ISA (arm64 here)
+with all four engines. Native compilers get `-std=c99 -O2`; CFabric implements C99
+and has no optimisation levels. Per-program raw output:
+[`bench/compile_results.txt`](../bench/compile_results.txt). §6.4 adds a real
+workload (doomgeneric, 82 translation units) via `make bench-doom`.
 
 ### 6.1 Compile time, milliseconds (lower is better)
 
 | Engine | Geometric mean | What it includes |
 | :--- | ---: | :--- |
-| **CFabric (pipeline)** | **0.288 ms** | lex → synth → opt → PnR → emit, in-process, excludes the ~2.4 ms process start |
-| **CFabric (wall, compile only)** | **3.55 ms** | whole process, cross-target build (`--arch=x64`) so the program is not executed |
-| TinyCC `mob@79ba990` | 28.3 ms | parse + codegen + link a Mach-O executable |
-| Clang 21 `-O2` | 70.4 ms | parse + codegen + link (dominated by SDK header parsing) |
+| **CFabric (pipeline)** | **0.263 ms** | lex → synth → opt → PnR → emit, in-process, excludes process start |
+| **CFabric (wall, compile only)** | **3.27 ms** | whole process, cross-target build (`--arch=x64`) so the program is not executed |
+| GCC 16.2 `-O2` | 122.9 ms | parse + codegen + external `as` + `ld64` + write Mach-O |
+| TinyCC 0.9.28 | 26.2 ms | parse + codegen + link a Mach-O executable |
+| Clang 21 `-O2` | 63.6 ms | parse + codegen + link (dominated by SDK header parsing) |
 
-Smallest inputs: `01_arith_and_unsigned` 0.138 ms pipeline / 4.5 ms wall versus
-28.8 ms (tcc) and 55.9 ms (clang). Largest: `examples/sudoku_dlx.c` 1.82 ms / 4.8 ms
-versus 28.4 ms and 169.5 ms — **35× faster than Clang end to end** on the biggest
-input (93× on the pipeline figure alone), because CFabric's cost grows with the
-netlist while Clang's grows with inlining and header parsing.
+So the in-process pipeline is **~100× faster than TinyCC** and **~470× faster than
+GCC**, and the full CFabric process is still ~8× faster than TinyCC, ~19× faster
+than Clang and ~38× faster than GCC. GCC is the slowest of the four on these small
+inputs because on macOS it drives an external assembler and `ld64` for every file;
+most of TinyCC's 26 ms is process start, not compilation.
 
-Two caveats: CFabric never produces a standalone executable (it JITs), so its
-"wall" column is a compile-only cross build and does not include linking; and
-roughly 2.4 ms of that 3.55 ms is `exec` + dynamic linking of the CFabric binary
-itself, so the pipeline figure is the real code-generation cost.
+The scaling is the interesting part: on the largest input, `examples/sudoku_dlx.c`,
+CFabric takes 1.89 ms pipeline / 4.96 ms wall against 27.4 ms (tcc), 160.1 ms
+(clang) and 272.3 ms (gcc) — CFabric's cost tracks the netlist, while the native
+compilers' tracks inlining and header parsing.
+
+Two caveats. CFabric never produces a standalone executable (it JITs), so its
+"wall" column is a compile-only cross build and includes no linking; and roughly
+3.0 ms of that 3.27 ms is `exec` plus dynamic linking of the CFabric binary itself,
+which is why the pipeline figure is the honest code-generation cost.
 
 ### 6.2 Generated machine code, bytes (lower is better)
 
 | Engine | Geometric mean | Metric |
 | :--- | ---: | :--- |
-| **CFabric** | **1,176** | `code=` from `--stats`: emitted instructions **plus its literal pool** |
-| TinyCC | 1,284 | `__text` section of the produced executable |
-| Clang `-O2` | **418** | `__text` section of the produced executable |
+| **CFabric** | 1,108 | `code=` from `--stats`: emitted instructions **plus its literal pool** |
+| GCC `-O2` | 392 | sum of `__text*` sections of the produced executable |
+| TinyCC | 1,098 | `__text` section of the produced executable |
+| Clang `-O2` | **359** | `__text` section of the produced executable |
 
-CFabric emits **8% less code than TinyCC** on average and often much less on
-optimisation-heavy inputs (`14_core_bricks_opt.c`: 2,016 B vs 4,208 B; `07_structs`:
-592 B vs 700 B; `09_globals`: 456 B vs 292 B, a rare loss). Against Clang it is
-2.8× larger on the geometric mean, but that number is dominated by the tiny test
-programs, where `-O2` constant-folds the fixed checksums down to 64–208 bytes of
-`__text`. On the examples, which do real work on runtime values, the gap is much
-smaller: `sort_merge` 2,300 B vs 2,264 B (**1.02×**), `sudoku_dlx` 12,344 vs 8,340
-(1.48×), `raytracer` 3,888 vs 2,072 (1.88×).
+CFabric is within 1% of TinyCC on the geometric mean, 3.09× Clang and 2.83× GCC,
+and it wins where the source is branch-heavy rather than constant-foldable:
+`05_functions_recursion_tco.c` is **844 B vs GCC's 1,388 B** and
+`14_core_bricks_opt.c` is **2,048 B vs TinyCC's 4,208 B**. It loses badly on the
+tiny fixed-checksum tests, where `-O2` folds whole computations to 64–348 bytes of
+`__text` (`08_floats_f32_f64_fma`: 1,000 B vs 64 B). On the examples, which do real
+work on runtime values, the gap to Clang is much smaller: `sort_merge` 2,300 B vs
+2,264 B (**1.02×**), `sort_quick` 1.34×, `raytracer` 1.88×, `sudoku_dlx` 1.48×.
 
-Note the metric is not perfectly symmetric: CFabric's figure includes the 8-byte
-literal pool it emits with the code, while Clang and TinyCC put constants in
+Note the metric is not perfectly symmetric: CFabric's figure includes the literal
+pool it emits with the code, while the native compilers put constants in
 `__const`/`__cstring`, outside `__text`.
 
-### 6.3 Executable file size (TinyCC/Clang only)
+### 6.3 Executable file size (native compilers only)
 
-| | TinyCC | Clang `-O2` |
-| :--- | ---: | ---: |
-| Typical program | ~34.7 KB | ~33.4 KB |
-| Largest (`sudoku_dlx`) | 68.8 KB | 34.5 KB |
+| | GCC `-O2` | TinyCC | Clang `-O2` |
+| :--- | ---: | ---: | ---: |
+| Geometric mean | 35,211 B | 38,293 B | 35,215 B |
+| Smallest / largest | 33,432 / 50,136 B | 34,656 / 68,832 B | 33,432 / 50,168 B |
 
-Both are dominated by the CRT and dyld stubs, which is why the totals track each
-other within ~4% even when the generated code differs by 2–3×. CFabric has no
+All three are dominated by the CRT and dyld stubs, which is why the totals track
+each other within ~9% even when the generated code differs by 2–3×. CFabric has no
 counterpart here: its output is a JIT'd code buffer, and the only image it writes
 is the bare-metal kernel (4–17 KB ELF depending on the program).
 
-### 6.4 Why there is no tiering
+### 6.4 A real workload: doomgeneric (82 translation units)
+
+The programs above are 20–100 lines. `bench/doom_matrix.py` (`make bench-doom
+DOOM_SRC=…`) runs the same four-engine comparison on doomgeneric's 80 engine
+translation units plus the headless port and driver — exactly the TU set that
+`make doom-link` builds. CFabric is measured with `--link --emit-only`, so it
+compiles and links all 82 TUs but never runs them; the native compilers build a
+normal executable, so their wall time includes assembling, object I/O and linking.
+
+| Metric | CFabric | GCC `-O2` | TinyCC | Clang `-O2` |
+| :--- | ---: | ---: | ---: | ---: |
+| Wall clock (ms) | **398.1** | 10,282.6 | 446.6 | 3,564.4 |
+| In-process pipeline (ms) | **394.3** | n/a | n/a | n/a |
+| Generated code (B) | 1,034,892 | **223,396** | 441,556 | 270,836 |
+| Executable (B) | n/a (JIT) | 583,400 | 790,336 | **567,048** |
+
+Two things change at this scale. First, CFabric's process overhead disappears into
+the work: pipeline and wall clock converge at ~395 ms, because the ~2.4 ms startup
+is noise against 82 compilations. It is **1.12× faster than TinyCC** end to end
+(TinyCC has no optimiser to amortise either) and **8.9× faster than Clang** and
+**25.8× faster than GCC** — the same ordering, but the margin over TinyCC shrinks
+from 8× to almost nothing once per-file overhead stops dominating.
+
+Second, the code-size ratio gets worse, not better: 1.03 MB of JIT image against
+271 KB of Clang `__text` (**3.8×**), 442 KB of TinyCC (2.3×) and 223 KB of GCC
+(4.6×). Nothing here is a regression — it is what a non-optimising compiler that
+emits every function it is given looks like on a 30-year-old codebase full of
+large switch statements, and CFabric performs no link-time dead stripping of unused
+engine code. The executable columns show the same effect from the other side: the
+native binaries are 0.57–0.79 MB, mostly CRT, regardless of the 2× spread in
+generated code.
+
+Reproduce both with:
+
+```sh
+make bench-compile
+make bench-doom DOOM_SRC=/tmp/doomsrc2
+```
+
+Two adjustments were needed to make the native columns comparable:
+
+* GCC's `ld64` wrapper emits program code into `__text_startup`, not `__text`, so
+  the size probe sums every `__text*` section.
+* GCC 16 defaults to C23, where `false`/`true` are keywords and the suite's
+  `19_legacy_c_patterns.c` defines them as enum constants, so every compiler is
+  invoked with `-std=c99` — which is also the dialect CFabric implements.
+
+### 6.5 Why there is no tiering
 
 These compile times are the design argument. A tiered JIT — interpret until hot,
 then baseline-compile, then opt-compile, with deopt points — exists to amortise an
-expensive compilation. At 0.288 ms for the whole pipeline, amortising it is
-unnecessary, so CFabric has no interpreter, no profiler and no tiers: it compiles
-everything once and jumps in. The taxonomy this sits in, and the cost it buys (no
-speculation, so 95% of `-O3` rather than above it), is in
+expensive compilation. At 0.263 ms for the whole pipeline (0.394 s for 82 TUs of
+Doom, i.e. ~4.8 ms per TU), amortising it is unnecessary, so CFabric has no
+interpreter, no profiler and no tiers: it compiles everything once and jumps in.
+The taxonomy this sits in, and the cost it buys (no speculation, so 95% of `-O3`
+rather than above it), is in
 [`architecture.md` §5](architecture.md#5-execution-model-why-there-is-no-tiering).
 
 ---
