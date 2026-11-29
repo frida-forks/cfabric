@@ -73,20 +73,28 @@ int cf_link_files(const char *const *paths, int n,
                   int emit_only) {
     g_cf.last_err[0] = '\0';
     g_cf.lib_mode  = 1;
+    /* The pipeline must not inherit CLI modes (--bare-metal/--verilog); the
+     * caller's flags are restored on the way out so `--stats` etc. still work. */
+    uint32_t saved_cli_flags = g_cf.cli_flags;
     g_cf.cli_flags = 0;
     g_cf.target_arch = HOST_ARCH;
 
     if (HOST_ARCH != ARCH_ARM64) {
         snprintf(g_cf.last_err, sizeof(g_cf.last_err),
                  "cfabric: linking is implemented for ARM64 hosts only");
+        g_cf.cli_flags = saved_cli_flags;
         return -1;
     }
     if (cf_fabric_init() != 0) {
         snprintf(g_cf.last_err, sizeof(g_cf.last_err),
                  "cfabric: failed to initialize JIT fabric");
+        g_cf.cli_flags = saved_cli_flags;
         return -1;
     }
-    if (setjmp(g_cf.err_jmpbuf) != 0) return -1;
+    if (setjmp(g_cf.err_jmpbuf) != 0) {
+        g_cf.cli_flags = saved_cli_flags;
+        return -1;
+    }
 
     g_cf.inc_dir_count = 0;
     for (int i = 0; i < n_inc; i++) {
@@ -107,7 +115,10 @@ int cf_link_files(const char *const *paths, int n,
     s_link_relocs = 0;
 
     for (int i = 0; i < n; i++) {
-        if (link_read_tu(paths[i]) != 0) return -1;
+        if (link_read_tu(paths[i]) != 0) {
+            g_cf.cli_flags = saved_cli_flags;
+            return -1;
+        }
 
         g_cf.jit_base_off = g_cf.jit_len;
         g_cf.data_base    = cf_link_data_end();
@@ -138,6 +149,7 @@ int cf_link_files(const char *const *paths, int n,
             snprintf(g_cf.last_err, sizeof(g_cf.last_err),
                      "cfabric: link: data arena overflow (%d TUs, %u bytes)",
                      n, (unsigned)(g_cf.data_base + tu_end));
+            g_cf.cli_flags = saved_cli_flags;
             return -1;
         }
         if (g_cf.str_used > 0) {
@@ -149,6 +161,7 @@ int cf_link_files(const char *const *paths, int n,
     if (cf_link_finalize() > 0) {
         snprintf(g_cf.last_err, sizeof(g_cf.last_err),
                  "cfabric: link: unresolved symbols (see stderr)");
+        g_cf.cli_flags = saved_cli_flags;
         return -1;
     }
 
@@ -160,6 +173,7 @@ int cf_link_files(const char *const *paths, int n,
     s_link_relocs = cf_link_reloc_count();
 
     if (!emit_only) cf_link_run_inits();
+    g_cf.cli_flags = saved_cli_flags;
     return 0;
 }
 
