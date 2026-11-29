@@ -332,6 +332,10 @@ engine code. The executable columns show the same effect from the other side: th
 native binaries are 0.57–0.79 MB, mostly CRT, regardless of the 2× spread in
 generated code.
 
+All four engines were measured in the same session with the machine otherwise
+idle (median of three runs after a warm-up); under load every column scales by the
+same factor, so the ratios hold even though the absolute times do not.
+
 Reproduce both with:
 
 ```sh
