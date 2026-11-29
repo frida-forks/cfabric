@@ -98,6 +98,9 @@ bench: all
 bench-rv64: all
 	python3 bench/rv64/benchmark_rv64.py
 
+bench-wasm:
+	python3 bench/benchmark_wasm.py
+
 bench-examples: all
 	python3 bench/examples_matrix.py
 

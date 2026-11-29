@@ -302,6 +302,61 @@ speculation, so 95% of `-O3` rather than above it), is in
 
 ---
 
+## 7. WebAssembly Baseline (clang wasm32 vs native clang)
+
+This is the **LLVM ceiling** for a future CFabric Wasm backend: the identical
+benchmark kernels from §1, compiled to WebAssembly and run in Node/V8, versus
+the same source compiled natively with the same compiler.
+
+Methodology:
+
+- Same `bench/benchmark_vs_clang.py` kernels, same `volatile` anti-hoisting
+  guards, same checksums.
+- Native: `clang -O3` standalone binary, warmup + timed batch with an internal
+  `CLOCK_MONOTONIC` timer (same driver shape as §1).
+- Wasm: `clang --target=wasm32 -O2/-O3` (and `-O3 -msimd128`), freestanding
+  module (no WASI: bump allocator + `mem*` + `sqrt`/`floor` shims), executed in
+  **Node 26 / V8**; warmup and timed loop run *inside* Wasm.
+- 5 measured batches, median; checksums verified against native.
+- The native numbers below are from the same machine state as the Wasm runs.
+  They are ~1.5–1.9× slower than the historical §1 table (thermal/frequency
+  state), so compare rows **within this table**, not against §1.
+
+| Benchmark | native `-O3` | wasm `-O3` | ratio | wasm `-O2` | wasm `-O3+SIMD` | module | compile |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mandelbrot 240×160 | 1.90 ms | 1.81 ms | **0.95×** | 1.81 ms | 1.81 ms | 1.0 KB | 97 ms |
+| Collatz 1..100k | 17.64 ms | 22.43 ms | 1.27× | 22.44 ms | 22.42 ms | 0.9 KB | 95 ms |
+| Prime Sieve N=1M | 1.65 ms | 2.20 ms | 1.33× | 2.19 ms | **1.90 ms** | 1.3 KB | 151 ms |
+| fib(35) | 44.38 ms | 34.61 ms | **0.78×** | 34.89 ms | 34.63 ms | 0.5 KB | 252 ms |
+| Raytracer 320×200 (f64) | 4.04 ms | 4.47 ms | 1.11× | 4.47 ms | 4.47 ms | 3.3 KB | 137 ms |
+| Sudoku MRV (3 hard) | 4.07 ms | 4.40 ms | 1.08× | 4.60 ms | 4.39 ms | 8.3 KB | 161 ms |
+| Sudoku DLX+FC (4 hard) | 5.99 ms | 6.86 ms | 1.15× | 7.18 ms | 6.81 ms | 20.1 KB | 338 ms |
+| Merge Sort N=100k | 6.29 ms | 9.26 ms | 1.47× | 9.28 ms | 8.99 ms | 2.0 KB | 164 ms |
+| Quick Sort N=100k | 8.25 ms | 8.50 ms | 1.03× | 8.51 ms | 8.50 ms | 1.4 KB | 114 ms |
+
+**Geometric mean: wasm `-O3` is 1.112× native `-O3` (111.2% of native time).**
+All checksums match.
+
+Observations:
+
+- V8's Wasm tier-up is competitive with native clang here: it is *faster* on
+  Mandelbrot and fib, and within 1.5× on all but Merge Sort. Wasm's fixed-width
+  SIMD only helps Prime Sieve with this compiler (`1.33× → 1.16×`), because
+  clang does not auto-vectorise the other kernels at `-O3`.
+- This is the ceiling a CFabric Wasm backend should be measured against, not a
+  CFabric result. A dispatch-loop MVP is expected to be slower; a stackifier
+  plus Wasm locals should approach this table. CFabric's differentiators remain
+  compile time (~0.5 ms vs ~100–340 ms here) and compiler/module size.
+- Caveats: core Wasm has no scalar FMA, so any benchmark whose native result
+  depends on fused multiply-add may differ; these kernels happened to agree.
+  The module sizes exclude `wasm-opt`; native numbers are frequency-sensitive.
+- Context: on the same machine state, CFabric-native is **1.055× clang `-O3`**
+  (94.8% of `-O3` speed, §1/`bench/benchmark_vs_clang.py`). So a CFabric Wasm
+  backend landing within ~1.2× of clang-Wasm would be within ~1.3× of
+  CFabric-native — while compiling in under a millisecond and emitting a
+  self-contained module.
+- Reproduce: `make bench-wasm` (writes `bench/wasm_results.txt`).
+
 ## 8. Key Takeaways
 
 1. **95.0% of Clang `-O3` speed on ARM64 (91.7% on x86-64) at 145×–465× faster compile time**: Under hot-P-core batched benchmarking with identical C99 source and identical `CLOCK_MONOTONIC` timing, CFabric achieves a **1.052× geometric mean vs. Clang `-O3` on ARM64** (beating `-O3` on **Sudoku MRV `0.83×`**, **Raytracer `0.88×`**, **Quick Sort `0.98×`**, and **Mandelbrot `0.99×`**, and tying **Collatz `1.00×`**) and **1.090× vs. Clang `-O3` on x86-64** (beating `-O3` on **Sudoku MRV `0.89×`**, **Merge Sort `0.90×`**, **Prime Sieve `0.94×`**, and **Quick Sort `0.96×`**).
