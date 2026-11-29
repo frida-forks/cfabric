@@ -46,7 +46,7 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test bench bench-rv64 bench-examples bench-compile demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm demo-gameboy-web demo-gameboy-web-serve
+.PHONY: all lib x64 clean test bench bench-rv64 bench-examples bench-compile demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm demo-gameboy-web demo-gameboy-web-serve fuzz
 
 all: $(TARGET) $(LIB_TARGET)
 
@@ -85,7 +85,7 @@ endif
 # x64 is part of the test matrix on Apple Silicon; build it so the x86-64 slice
 # under Rosetta never runs stale code.
 test: all x64
-	python3 tests/run_tests.py
+	python3 tests/run_tests.py --wasm
 	python3 tests/test_libcfabric.py
 	python3 tests/test_verilog_and_bm.py
 	python3 tests/test_rv64_qemu.py
@@ -96,6 +96,19 @@ test: all x64
 	python3 tests/test_wasm.py
 	python3 tests/test_gameboy.py
 	python3 tests/test_gameboy_web.py
+	python3 tests/test_include_limits.py
+	python3 tests/test_tooling.py
+	python3 tests/fuzz_diff.py --cases 6 --seed 20261129 --targets native,wasm
+
+# Random differential fuzzing (UB-free generated C, clang as the oracle).
+#   make fuzz                                  # 16 cases, native + wasm
+#   make fuzz FUZZ_CASES=200 FUZZ_SEED=7 FUZZ_TARGETS=native,wasm,x64
+FUZZ_CASES   ?= 16
+FUZZ_SEED    ?= 1
+FUZZ_TARGETS ?= native,wasm
+fuzz: all x64
+	python3 tests/fuzz_diff.py --cases $(FUZZ_CASES) --seed $(FUZZ_SEED) \
+	                           --targets $(FUZZ_TARGETS)
 
 bench: all
 	python3 bench/benchmark_vs_clang.py

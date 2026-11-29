@@ -143,6 +143,7 @@ static void print_usage(void) {
         "Options:\n"
         "  --arch=arm64|x64|rv64|wasm  Target ISA (default: %s)\n"
         "  --zbb                  RV64: use Zbb (cpop/ctz) instead of SWAR sequences\n"
+        "  --wasm-names           wasm: emit the \"name\" section (debug symbols)\n"
         "  --netlist              Print synthesized FPGA circuit netlist\n"
         "  --disasm               Dump emitted machine-code hex bitstream\n"
         "  --stats                Print compile/run telemetry\n"
@@ -188,6 +189,11 @@ int main(int argc, char **argv) {
         }
         if (strcmp(a, "--arch=wasm") == 0 || strcmp(a, "--wasm") == 0) {
             g_cf.target_arch = ARCH_WASM; continue;
+        }
+        if (strcmp(a, "--wasm-names") == 0) {
+            g_cf.target_arch = ARCH_WASM;
+            g_cf.cli_flags |= CLI_WASM_NAMES;
+            continue;
         }
         if (strcmp(a, "--zbb") == 0 || strcmp(a, "--arch=rv64_zbb") == 0 ||
             strcmp(a, "--arch=rv64-zbb") == 0) {

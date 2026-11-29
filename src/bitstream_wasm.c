@@ -60,6 +60,7 @@
 #define W_RETURN      0x0Fu
 #define W_CALL        0x10u
 #define W_CALL_IND    0x11u
+#define W_RETURN_CALL 0x12u
 #define W_DROP        0x1Au
 #define W_SELECT      0x1Bu
 #define W_LOCAL_GET   0x20u
@@ -283,8 +284,10 @@ static int32_t  s_term_node[MAX_NODES]; /* node index of the terminator, or -1 *
 static int32_t  s_cond_node[MAX_NODES]; /* branch node for a conditional BB */
 static uint16_t s_pargs[24];
 static int      s_npargs;
+static uint8_t  s_caller_ret;
 static uint32_t s_cur_core_id;
-static int32_t  s_core_func[MAX_CORES];
+static int32_t  s_core_func[MAX_CORES];   /* function index (imports first) */
+static int32_t  s_core_slot[MAX_CORES];   /* funcref table slot (= i) */
 static int32_t  s_core_type[MAX_CORES];
 static int32_t  s_init_type;
 
@@ -295,6 +298,15 @@ typedef struct { uint8_t np; uint8_t params[16]; uint8_t ret; } WSig;
 static WSig     s_wtypes[MAX_WTYPE];
 static uint32_t s_nwtypes;
 static int32_t  s_ind_type[MAX_NODES];   /* OP_CALL_IND node -> type index */
+
+/* Host imports: one per distinct (extern name, signature). Variadic functions
+ * such as printf get several imports with the same name and different types;
+ * the host provides a single JS function per name. */
+#define MAX_WIMPORT 128
+typedef struct { char name[64]; int32_t type; } WImport;
+static WImport  s_wimports[MAX_WIMPORT];
+static int      s_nwimports;
+static int32_t  s_ext_import[MAX_NODES]; /* OP_EXTERN_CALL node -> import index */
 
 static uint32_t align16(uint32_t v) { return (v + 15u) & ~15u; }
 
@@ -437,23 +449,42 @@ static void emit_call(const Node *n) {
         if (ind_type < 0) wasm_die("unsupported indirect call signature");
         ret_ty = (n->imm == 0) ? WT_EMPTY : (n->imm == 2) ? WT_F64
                : (n->imm == 3) ? WT_F32 : WT_I64;
+    } else if (n->op == OP_EXTERN_CALL) {
+        ind_type = s_ext_import[n - g_cf.nodes];
+        if (ind_type < 0) wasm_die("unresolved extern call");
+        ret_ty = wasm_ctype(g_cf.externs[n->imm].ret_type);
     } else {
-        wasm_die("extern calls are not implemented in the Wasm backend yet");
+        wasm_die("internal: bad call op");
     }
     if (s_npargs != (int)((n->aux & 0x0Fu) + ((n->aux >> 4) & 0x0Fu)))
         wasm_die("argument count mismatch at call");
     for (i = 0; i < s_npargs; i++) local_get(arg_of(s_pargs[i]));
+    if (n->op == OP_CORE_TAIL) {
+        restore_frame();
+        if (ret_ty == s_caller_ret) {
+            w8(W_RETURN_CALL); wuleb((uint32_t)callee);
+        } else {
+            /* Signature mismatch (e.g. a C-level conversion around the call):
+             * fall back to a plain call + return. */
+            w8(W_CALL); wuleb((uint32_t)callee);
+            w8(W_RETURN);
+        }
+        s_npargs = 0;
+        return;
+    }
     if (n->op == OP_CALL_IND) {
         /* Function pointer values are table slots + 1, so NULL stays 0. */
         get_wire(n->in0);
         i64_const(1); w8(W_I64_SUB);
         w8(W_I32_WRAP_I64);
         w8(W_CALL_IND); wuleb((uint32_t)ind_type); wuleb(0);
+    } else if (n->op == OP_EXTERN_CALL) {
+        w8(W_CALL); wuleb((uint32_t)ind_type);
     } else {
         w8(W_CALL); wuleb((uint32_t)callee);
     }
     s_npargs = 0;
-    if (ret_ty != WT_EMPTY && n->op != OP_CORE_TAIL)
+    if (ret_ty != WT_EMPTY)
         set_node((uint16_t)(n - g_cf.nodes));
 }
 
@@ -651,8 +682,8 @@ static void emit_value_node(const Node *n) {
             wasm_die("function pointers to externs are not supported in the Wasm backend yet");
         cid = n->imm;
         if (cid < 0 || cid >= (int)g_cf.core_count) wasm_die("bad core address");
-        if (s_core_func[cid] < 0) wasm_die("address of an undefined core");
-        i64_const((int64_t)s_core_func[cid] + 1);   /* 0 stays NULL */
+        if (s_core_slot[cid] < 0) wasm_die("address of an undefined core");
+        i64_const((int64_t)s_core_slot[cid] + 1);   /* 0 stays NULL */
         set_node(id);
         break;
     }
@@ -710,9 +741,10 @@ static void emit_value_node(const Node *n) {
     case OP_ARG:
         if (s_npargs < 24) s_pargs[s_npargs++] = n->in0;
         break;
-    case OP_CORE_CALL: emit_call(n); break;
-    case OP_CALL_IND:  emit_call(n); break;
-    case OP_CORE_TAIL: emit_call(n); restore_frame(); w8(W_RETURN); break;
+    case OP_CORE_CALL:   emit_call(n); break;
+    case OP_CALL_IND:    emit_call(n); break;
+    case OP_EXTERN_CALL: emit_call(n); break;
+    case OP_CORE_TAIL: emit_call(n); break;   /* emit_call emits return_call */
     case OP_RET:
         if (n->in0 != WIRE_NONE) { get_wire(n->in0); restore_frame(); w8(W_RETURN); }
         else { restore_frame(); w8(W_RETURN); }
@@ -1478,14 +1510,13 @@ static int32_t w_type_intern(uint8_t np, const uint8_t *params, uint8_t ret) {
     return (int32_t)s_nwtypes++;
 }
 
-/* Recover the declared signature of an indirect call from its OP_ARG nodes
- * (emitted immediately before the call, in source order) and the return kind
- * the frontend records in `imm`. */
-static int32_t w_call_sig(const IPCore *core, uint32_t idx) {
+/* Recover a call signature from the OP_ARG nodes emitted immediately before
+ * it (source order) and a return type. Shared by call_indirect and host
+ * imports, which both need an exact wasm function type. */
+static int32_t w_call_sig_ret(const IPCore *core, uint32_t idx, uint8_t ret) {
     const Node *cn = &g_cf.nodes[idx];
     int nargs = (int)((cn->aux & 0x0Fu) + ((cn->aux >> 4) & 0x0Fu));
     uint8_t ps[16];
-    uint8_t ret;
     int k;
     if (nargs > 16) return -1;
     if (idx < core->start_node + (uint32_t)nargs) return -1;
@@ -1496,13 +1527,31 @@ static int32_t w_call_sig(const IPCore *core, uint32_t idx) {
         f = a->flags;
         ps[k] = (f & FLAG_FLOAT) ? ((f & FLAG_F32) ? WT_F32 : WT_F64) : WT_I64;
     }
-    switch (cn->imm) {
+    return w_type_intern((uint8_t)nargs, ps, ret);
+}
+
+/* Indirect calls: the declared return kind is recorded in `imm` by c_synth. */
+static int32_t w_call_sig(const IPCore *core, uint32_t idx) {
+    uint8_t ret;
+    switch (g_cf.nodes[idx].imm) {
     case 0:  ret = WT_EMPTY; break;
     case 2:  ret = WT_F64;   break;
     case 3:  ret = WT_F32;   break;
     default: ret = WT_I64;   break;
     }
-    return w_type_intern((uint8_t)nargs, ps, ret);
+    return w_call_sig_ret(core, idx, ret);
+}
+
+static int32_t w_import_intern(const char *name, int32_t type) {
+    int i;
+    for (i = 0; i < s_nwimports; i++)
+        if (s_wimports[i].type == type && strcmp(s_wimports[i].name, name) == 0)
+            return i;
+    if (s_nwimports >= MAX_WIMPORT) wasm_die("too many host imports");
+    strncpy(s_wimports[s_nwimports].name, name, sizeof(s_wimports[0].name) - 1);
+    s_wimports[s_nwimports].name[sizeof(s_wimports[0].name) - 1] = '\0';
+    s_wimports[s_nwimports].type = type;
+    return s_nwimports++;
 }
 
 static void emit_function(const IPCore *core, int func_index) {
@@ -1514,6 +1563,7 @@ static void emit_function(const IPCore *core, int func_index) {
 
     set_buf(s_func, WASM_FUNC_SIZE);
     s_cur_core_id = (uint32_t)(core - g_cf.cores);
+    s_caller_ret = wasm_ctype(core->ret_type);
     s_nparams = nparams;
     s_need_frame = core->local_mem_bytes > 0;
     s_frame_size = align16(core->local_mem_bytes);
@@ -1647,12 +1697,11 @@ void cf_bitstream_emit_wasm(void) {
 
     for (i = 0; i < g_cf.core_count; i++) {
         s_core_func[i] = -1;
-        if (g_cf.cores[i].is_defined) {
-            s_core_func[i] = (int32_t)ndef;
-            def_ids[ndef++] = (int32_t)i;
-        }
+        s_core_slot[i] = -1;
+        if (g_cf.cores[i].is_defined) def_ids[ndef++] = (int32_t)i;
     }
-    nfunc = ndef + (has_init = (g_cf.init_core_id >= 0 && s_core_func[g_cf.init_core_id] >= 0) ? 1u : 0u);
+    has_init = (g_cf.init_core_id >= 0 && g_cf.cores[g_cf.init_core_id].is_defined);
+
     str_base = align16(WASM_DATA_BASE + g_cf.data_used);
     stack_top = align16(str_base + g_cf.str_used) + WASM_STACK_SIZE;
     pages = (stack_top + WASM_PAGE - 1u) / WASM_PAGE;
@@ -1666,8 +1715,8 @@ void cf_bitstream_emit_wasm(void) {
     o8(0x00); o8(0x61); o8(0x73); o8(0x6D);
     o8(0x01); o8(0x00); o8(0x00); o8(0x00);
 
-    /* Function type table: seed with one signature per core and the start
-     * trampoline, then intern every indirect-call signature. */
+    /* Function type table: one entry per core, the start trampoline, every
+     * indirect-call signature, and every host-import signature. */
     s_nwtypes = 0;
     for (i = 0; i < ndef; i++) {
         const IPCore *c = &g_cf.cores[def_ids[i]];
@@ -1678,6 +1727,34 @@ void cf_bitstream_emit_wasm(void) {
         s_core_type[i] = w_type_intern((uint8_t)np, ps, wasm_ctype(c->ret_type));
     }
     s_init_type = has_init ? w_type_intern(0, NULL, WT_EMPTY) : -1;
+
+    /* Host imports: extern calls become "env" function imports. Their
+     * function indices occupy 0..nimports-1, so defined cores shift by that
+     * amount (see s_core_func below). */
+    s_nwimports = 0;
+    for (i = 0; i < g_cf.node_count; i++) s_ext_import[i] = -1;
+    for (i = 0; i < ndef; i++) {
+        const IPCore *c = &g_cf.cores[def_ids[i]];
+        uint32_t n;
+        for (n = c->start_node; n < c->end_node && n < g_cf.node_count; n++) {
+            const ExternFn *ef;
+            int32_t ti;
+            if (g_cf.nodes[n].op != OP_EXTERN_CALL) continue;
+            ef = &g_cf.externs[g_cf.nodes[n].imm];
+            ti = w_call_sig_ret(c, n, wasm_ctype(ef->ret_type));
+            if (ti < 0)
+                cf_die(0, "wasm: cannot recover the signature of the call to "
+                          "'%s' in core '%s'", ef->name, c->name);
+            s_ext_import[n] = w_import_intern(ef->name, ti);
+        }
+    }
+    for (i = 0; i < ndef; i++) {
+        s_core_func[def_ids[i]] = (int32_t)(s_nwimports + i);
+        s_core_slot[def_ids[i]] = (int32_t)i;
+    }
+    nfunc = ndef + (has_init ? 1u : 0u);
+
+    /* Indirect-call signatures (call_indirect needs an exact type index). */
     for (i = 0; i < g_cf.node_count; i++) s_ind_type[i] = -1;
     for (i = 0; i < ndef; i++) {
         const IPCore *c = &g_cf.cores[def_ids[i]];
@@ -1703,6 +1780,20 @@ void cf_bitstream_emit_wasm(void) {
         else { wuleb(1); w8(s_wtypes[i].ret); }
     }
     section(1, s_sec, s_cur_len);
+
+    /* import section: every referenced extern as an "env" function import */
+    if (s_nwimports > 0) {
+        int k;
+        set_buf(s_sec, WASM_SEC_SIZE);
+        wuleb((uint32_t)s_nwimports);
+        for (k = 0; k < s_nwimports; k++) {
+            wname("env");
+            wname(s_wimports[k].name);
+            w8(0x00);                       /* import kind: function */
+            wuleb((uint32_t)s_wimports[k].type);
+        }
+        section(2, s_sec, s_cur_len);
+    }
 
     /* function section */
     set_buf(s_sec, WASM_SEC_SIZE);
@@ -1730,21 +1821,23 @@ void cf_bitstream_emit_wasm(void) {
     wuleb(1); w8(WT_I32); w8(1); w8(W_I32_CONST); wsleb((int64_t)stack_top); w8(W_END);
     section(6, s_sec, s_cur_len);
 
-    /* export section */
+    /* export section: the table is exported so host callbacks (qsort) can
+     * invoke C comparators through call_indirect. */
     set_buf(s_sec, WASM_SEC_SIZE);
-    wuleb(ndef + 1u);
+    wuleb(ndef + 2u);
     for (i = 0; i < ndef; i++) {
         wname(g_cf.cores[def_ids[i]].name);
         w8(0x00);
-        wuleb(i);
+        wuleb((uint32_t)s_core_func[def_ids[i]]);
     }
     wname("memory"); w8(0x02); wuleb(0);
+    wname("table");  w8(0x01); wuleb(0);
     section(7, s_sec, s_cur_len);
 
     /* start section */
     if (has_init) {
         set_buf(s_sec, WASM_SEC_SIZE);
-        wuleb(ndef);
+        wuleb((uint32_t)s_core_func[g_cf.init_core_id]);
         section(8, s_sec, s_cur_len);
     }
 
@@ -1755,7 +1848,7 @@ void cf_bitstream_emit_wasm(void) {
         w8(0x00);                    /* table 0, offset below */
         w8(W_I32_CONST); wsleb(0); w8(W_END);
         wuleb(ndef);
-        for (i = 0; i < ndef; i++) wuleb(i);
+        for (i = 0; i < ndef; i++) wuleb((uint32_t)s_core_func[def_ids[i]]);
         section(9, s_sec, s_cur_len);
     }
 
@@ -1792,6 +1885,29 @@ void cf_bitstream_emit_wasm(void) {
         wuleb(g_cf.str_used);
         wbytes(g_cf.str_pool, g_cf.str_used);
         section(11, s_sec, s_cur_len);
+    }
+
+    /* Optional "name" custom section: function names for stack traces and
+     * DevTools. Off by default so release modules stay small. */
+    if (g_cf.cli_flags & CLI_WASM_NAMES) {
+        uint32_t sub_len;
+        set_buf(s_func, WASM_FUNC_SIZE);
+        wuleb((uint32_t)(s_nwimports + ndef));   /* init core is a defined core */
+        for (i = 0; i < (uint32_t)s_nwimports; i++) {
+            wuleb(i);
+            wname(s_wimports[i].name);
+        }
+        for (i = 0; i < ndef; i++) {
+            wuleb((uint32_t)s_core_func[def_ids[i]]);
+            wname(g_cf.cores[def_ids[i]].name);
+        }
+        sub_len = s_cur_len;
+        set_buf(s_sec, WASM_SEC_SIZE);
+        wname("name");
+        w8(1);                          /* subsection 1: function names */
+        wuleb(sub_len);
+        wbytes(s_func, sub_len);
+        section(0, s_sec, s_cur_len);
     }
 
     g_cf.jit_len = s_out_len;

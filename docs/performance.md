@@ -353,24 +353,24 @@ the same run as the CF-wasm numbers; absolute times are lower than §7's table
 
 | Benchmark | native `-O3` | clang-wasm | **CF-wasm** | CF/clang | CF compile | CF module | clang compile | clang module |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Mandelbrot 240×160 | 1.17 ms | 1.12 ms | 1.16 ms | 1.03× | 4.4 ms | 1.2 KB | 66 ms | 1.0 KB |
-| Collatz 1..100k | 10.98 ms | 13.77 ms | 13.92 ms | 1.01× | 3.4 ms | 0.9 KB | 63 ms | 0.9 KB |
-| Prime Sieve N=1M | 1.03 ms | 1.37 ms | 1.29 ms | **0.94×** | 3.5 ms | 1.8 KB | 79 ms | 1.3 KB |
-| fib(35) | 27.53 ms | 22.34 ms | 26.66 ms | 1.19× | 3.3 ms | 0.7 KB | 85 ms | 0.5 KB |
-| Raytracer 320×200 (f64) | 2.56 ms | 2.84 ms | 2.37 ms | **0.84×** | 3.9 ms | 8.4 KB | 93 ms | 3.3 KB |
-| Sudoku MRV (3 hard) | 2.54 ms | 2.73 ms | 3.42 ms | 1.25× | 4.3 ms | 29.8 KB | 92 ms | 8.3 KB |
-| Sudoku DLX+FC (4 hard) | 3.74 ms | 4.31 ms | 5.87 ms | 1.36× | 5.4 ms | 27.4 KB | 202 ms | 20.1 KB |
-| Merge Sort N=100k | 3.94 ms | 5.71 ms | 6.77 ms | 1.19× | 4.1 ms | 2.9 KB | 75 ms | 2.0 KB |
-| Quick Sort N=100k | 5.09 ms | 5.28 ms | 6.14 ms | 1.16× | 3.6 ms | 2.3 KB | 82 ms | 1.4 KB |
+| Mandelbrot 240×160 | 1.17 ms | 1.12 ms | 1.17 ms | 1.04× | 3.3 ms | 1.2 KB | 75 ms | 1.0 KB |
+| Collatz 1..100k | 10.85 ms | 13.96 ms | 13.99 ms | 1.00× | 3.4 ms | 0.9 KB | 71 ms | 0.9 KB |
+| Prime Sieve N=1M | 1.03 ms | 1.42 ms | 1.32 ms | **0.92×** | 3.6 ms | 1.8 KB | 78 ms | 1.3 KB |
+| fib(35) | 27.90 ms | 22.36 ms | 26.74 ms | 1.20× | 3.5 ms | 0.7 KB | 62 ms | 0.5 KB |
+| Raytracer 320×200 (f64) | 2.53 ms | 2.80 ms | 2.37 ms | **0.85×** | 3.9 ms | 8.4 KB | 67 ms | 3.3 KB |
+| Sudoku MRV (3 hard) | 2.55 ms | 2.75 ms | 3.43 ms | 1.25× | 4.3 ms | 29.8 KB | 98 ms | 8.3 KB |
+| Sudoku DLX+FC (4 hard) | 3.81 ms | 4.47 ms | 5.85 ms | 1.31× | 5.6 ms | 27.4 KB | 202 ms | 20.1 KB |
+| Merge Sort N=100k | 3.93 ms | 5.86 ms | 6.94 ms | 1.19× | 3.6 ms | 2.9 KB | 77 ms | 2.0 KB |
+| Quick Sort N=100k | 5.17 ms | 5.40 ms | 6.20 ms | 1.15× | 3.6 ms | 2.3 KB | 81 ms | 1.4 KB |
 
-**Geometric mean CF-wasm / clang-wasm: 1.098×** — effectively parity, and
+**Geometric mean CF-wasm / clang-wasm: 1.090×** — effectively parity, and
 faster than clang-Wasm on Prime Sieve and Raytracer. All checksums match native
 and clang-Wasm.
 
 The dispatcher was the entire gap: replacing it with the structurer took the
-geomean from **2.185× to ~1.10×** (fib 42.0 → 26.7 ms, Quick Sort 26.1 → 6.1 ms,
-Mandelbrot 3.58 → 1.16 ms), while module sizes stayed in the same range.
-The trade-off is explicit: CFabric emits a correct module in **~3–5 ms**, ~19–37×
+geomean from **2.185× to ~1.09×** (fib 42.0 → 26.7 ms, Quick Sort 26.1 → 6.2 ms,
+Mandelbrot 3.58 → 1.17 ms), while module sizes stayed in the same range.
+The trade-off is explicit: CFabric emits a correct module in **~3–6 ms**, ~19–37×
 faster than clang-wasm32.
 
 Function pointers are supported through a `funcref` table (`table[i] =
@@ -390,10 +390,22 @@ Parity is exact: all 13 blargg ROMs report "Passed" with identical state
 hashes and cycle counts, dmg-acid2's 23,040 framebuffer bytes match, and
 Libbet's 600-frame hash matches the golden native hash.
 
-Limitations of the MVP: scalar only (SIMD is disabled for `ARCH_WASM`), no
-`OP_EXTERN_CALL` (no printf/WASI yet), no tail-call optimisation, and FMA is
-lowered to mul+add (these kernels happen to checksum-match). The host ABI uses
-i64 for all C integers (BigInt from JS).
+Extern calls are supported through wasm imports: each referenced libc symbol
+becomes an `env` import whose type is recovered from the call site's `OP_ARG`
+types and the declared return type, with one import per distinct signature
+(printf's arities each get a type; the host provides one JS function per name).
+`bench/wasm_host.js` implements printf/snprintf, malloc/calloc/realloc/free
+(growing linear memory above the stack), mem*/str*, qsort with a C comparator
+via the exported table, getenv/atoi/atoll and libm. Structural tail calls use
+`return_call`, so `sum_tail(100000, 0)` runs in constant stack. The whole
+18-program differential suite runs under Wasm (`tests/run_tests.py --wasm`)
+with identical stdout to clang.
+
+Remaining limitations: SIMD is disabled for `ARCH_WASM` (Brick #5 is scalar
+only there), FMA is lowered to mul+add (these kernels happen to checksum-match),
+and the host ABI uses i64 for all C integers (BigInt from JS). Function
+pointers to externs are still rejected; `--wasm-names` emits the optional
+`name` section for debugging.
 
 Reproduce: `make bench-wasm-cfabric` (writes `bench/wasm_cfabric_results.txt`).
 

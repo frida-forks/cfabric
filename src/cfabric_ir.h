@@ -61,6 +61,7 @@
 #define CLI_BARE_METAL    (1u << 4)
 #define CLI_VERILOG       (1u << 5)
 #define CLI_ZBB           (1u << 6)   /* RV64 only: use Zbb (cpop/ctz) instead of SWAR */
+#define CLI_WASM_NAMES    (1u << 7)   /* emit the wasm "name" custom section */
 
 /* ============================================================================
  * Token Struct (16 bytes)

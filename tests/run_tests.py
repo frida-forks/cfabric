@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Dual-ISA Differential Test Suite: CFabric (ARM64 & x86-64) vs clang -O2."""
+"""Differential test suite: CFabric (ARM64, x86-64 and Wasm) vs clang -O2.
+
+    python3 tests/run_tests.py          # native targets only
+    python3 tests/run_tests.py --wasm   # also compile+run every program as wasm
+"""
 import glob
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -48,6 +53,63 @@ def test_arch(arch_label, cfabric_cmd, clang_arch_flags):
     return failed == 0
 
 
+def test_wasm():
+    """Compile every differential program to wasm and diff it against clang.
+
+    The reference is the native clang binary (same source, same C semantics);
+    CFabric's module runs in Node with bench/wasm_host.js providing printf,
+    malloc, qsort and friends.
+    """
+    programs = sorted(glob.glob(os.path.join(PROG_DIR, "*.c")))
+    assert programs, "No test programs found!"
+    node = shutil.which("node")
+    cf = os.path.join(ROOT, "cfabric")
+    if not node:
+        print("[WASM] SKIP: node not found")
+        return True
+    if not os.path.exists(cf):
+        print("[WASM] SKIP: cfabric not built")
+        return True
+    validate = shutil.which("wasm-validate")
+    runner = os.path.join(ROOT, "bench", "wasm_run_program.js")
+    passed = failed = 0
+    print(f"\n=== Differential Suite [Wasm] ({len(programs)} programs) ===")
+    with tempfile.TemporaryDirectory() as td:
+        for path in programs:
+            name = os.path.basename(path)
+            ref_bin = os.path.join(td, name + ".ref")
+            cc = run_cmd(["clang", "-O2", "-std=c99", path, "-lm", "-o", ref_bin])
+            if cc.returncode != 0:
+                print(f"  [SKIP] {name}: clang failed: {cc.stderr.strip()}")
+                failed += 1
+                continue
+            ref = run_cmd([ref_bin])
+
+            wasm = os.path.join(td, name + ".wasm")
+            build = run_cmd([cf, "--wasm", "-o", wasm, path])
+            if build.returncode != 0:
+                print(f"  [FAIL] {name}: wasm build: {build.stderr.strip()[:200]}")
+                failed += 1
+                continue
+            if validate:
+                v = run_cmd([validate, wasm])
+                if v.returncode != 0:
+                    print(f"  [FAIL] {name}: wasm-validate: {v.stderr.strip()[:200]}")
+                    failed += 1
+                    continue
+            got = run_cmd([node, runner, wasm])
+            if got.returncode == ref.returncode and got.stdout == ref.stdout:
+                print(f"  [PASS] {name}")
+                passed += 1
+            else:
+                print(f"  [FAIL] {name}")
+                print(f"    ref rc={ref.returncode} out={ref.stdout!r}")
+                print(f"    wasm rc={got.returncode} out={got.stdout!r} err={got.stderr!r}")
+                failed += 1
+    print(f"[Wasm] {passed}/{passed + failed} passed.")
+    return failed == 0
+
+
 def main():
     ok = True
     host_arch = platform.machine()
@@ -60,6 +122,9 @@ def main():
             ok &= test_arch("x86-64", ["arch", "-x86_64", cf_x64], ["-arch", "x86_64"])
     else:
         ok &= test_arch("x86-64", [cf_native], [])
+
+    if "--wasm" in sys.argv[1:]:
+        ok &= test_wasm()
 
     sys.exit(0 if ok else 1)
 

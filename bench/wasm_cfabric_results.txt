@@ -1,16 +1,16 @@
 CFabric-Wasm vs clang-Wasm vs native — Apple clang version 21.0.0 (clang-2100.4.1.1) / arm64 / Node v26.13.1
-generated 2026-11-29 15:41:50  reps=5
+generated 2026-11-29 16:39:08  reps=5
 
 benchmark                  | native O3 | clang-wasm | CF-wasm | CF/clang | CF comp |  CF KB | clang comp | clang KB | checksum
 ------------------------------------------------------------------------------------------------------------------------------
-Mandelbrot 240x160         |      1.17 |       1.12 |    1.16 |    1.03x |     4.4 |    1.2 |       66.3 |      1.0 | ok
-Collatz 1..100k            |     10.98 |      13.77 |   13.92 |    1.01x |     3.4 |    0.9 |       63.2 |      0.9 | ok
-Prime Sieve N=1M           |      1.03 |       1.37 |    1.29 |    0.94x |     3.5 |    1.8 |       79.0 |      1.3 | ok
-fib(35)                    |     27.53 |      22.34 |   26.66 |    1.19x |     3.3 |    0.7 |       84.9 |      0.5 | ok
-Raytracer 320x200 (f64)    |      2.56 |       2.84 |    2.37 |    0.84x |     3.9 |    8.4 |       93.2 |      3.3 | ok
-Sudoku MRV (3 hard)        |      2.54 |       2.73 |    3.42 |    1.25x |     4.3 |   29.8 |       91.5 |      8.3 | ok
-Sudoku DLX+FC (4 hard)     |      3.74 |       4.31 |    5.87 |    1.36x |     5.4 |   27.4 |      201.7 |     20.1 | ok
-Merge Sort N=100k          |      3.94 |       5.71 |    6.77 |    1.19x |     4.1 |    2.9 |       74.7 |      2.0 | ok
-Quick Sort N=100k          |      5.09 |       5.28 |    6.14 |    1.16x |     3.6 |    2.3 |       81.6 |      1.4 | ok
+Mandelbrot 240x160         |      1.17 |       1.12 |    1.17 |    1.04x |     3.3 |    1.2 |       75.1 |      1.0 | ok
+Collatz 1..100k            |     10.85 |      13.96 |   13.99 |    1.00x |     3.4 |    0.9 |       70.7 |      0.9 | ok
+Prime Sieve N=1M           |      1.03 |       1.42 |    1.32 |    0.92x |     3.6 |    1.8 |       77.9 |      1.3 | ok
+fib(35)                    |     27.90 |      22.36 |   26.74 |    1.20x |     3.5 |    0.7 |       62.3 |      0.5 | ok
+Raytracer 320x200 (f64)    |      2.53 |       2.80 |    2.37 |    0.85x |     3.9 |    8.4 |       66.8 |      3.3 | ok
+Sudoku MRV (3 hard)        |      2.55 |       2.75 |    3.43 |    1.25x |     4.3 |   29.8 |       97.8 |      8.3 | ok
+Sudoku DLX+FC (4 hard)     |      3.81 |       4.47 |    5.85 |    1.31x |     5.6 |   27.4 |      201.5 |     20.1 | ok
+Merge Sort N=100k          |      3.93 |       5.86 |    6.94 |    1.19x |     3.6 |    2.9 |       77.2 |      2.0 | ok
+Quick Sort N=100k          |      5.17 |       5.40 |    6.20 |    1.15x |     3.6 |    2.3 |       81.4 |      1.4 | ok
 
-Geometric mean CF-wasm / clang-wasm: 1.098x
+Geometric mean CF-wasm / clang-wasm: 1.090x

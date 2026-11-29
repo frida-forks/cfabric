@@ -79,16 +79,26 @@ CFabric now has an **AOT wasm32 backend** (`./cfabric --wasm -o prog.wasm
 prog.c`). It emits a freestanding module straight from the netlist, with no
 LLVM/emscripten dependency, and exports every defined C function. The scalar
 MVP covers integers, floats, memory, structs/address-taken locals, recursion,
-direct calls and **function pointers** (a `funcref` table plus
-`call_indirect`, with pointer values kept off zero so `NULL` stays `NULL`).
-SIMD and extern FFI (WASI/printf) are not wired yet.
+direct calls, **function pointers** (a `funcref` table plus `call_indirect`,
+with pointer values kept off zero so `NULL` stays `NULL`) and **host imports**:
+each `extern` call becomes a wasm import resolved against `bench/wasm_host.js`
+(printf/snprintf, malloc, mem*/str*, qsort with a C callback, getenv/atoi,
+libm). Structural tail calls lower to `return_call`, so deep tail recursion
+does not grow the stack. SIMD is still disabled for `ARCH_WASM`, and
+`--wasm-names` adds a `name` section for readable DevTools/stack traces.
+
+That makes the compiler's whole 18-program differential suite runnable as
+Wasm: `python3 tests/run_tests.py --wasm` (part of `make test`) compiles every
+`tests/programs/*.c` to a module, validates it and diffs its output against
+clang. `make fuzz` complements it with generated UB-free programs compared on
+native, x86-64 and Wasm: `make fuzz FUZZ_CASES=200 FUZZ_SEED=7`
 
 The clang-wasm32 baseline and the CFabric-vs-clang comparison are in
 [`docs/performance.md` §7](docs/performance.md#7-webassembly-baseline-clang-wasm32-vs-native-clang):
 the same nine kernels run in Node/V8, all checksums matching. clang-Wasm is
 **1.113× native** on the geometric mean; the CFabric-Wasm MVP is **1.10×
 clang-Wasm** (parity, and faster on two kernels), but compiles in **~3–5 ms
-instead of 63–202 ms** (19–37× faster)
+instead of 62–202 ms** (19–37× faster)
 and emits comparable modules (0.7–29.8 KB). Control flow is recovered with a
 Stackifier-style structurer (dominators, natural loops, `loop`/`block`/`if`
 scopes) and falls back to a `br_table` dispatcher only for irreducible CFGs.
@@ -216,9 +226,12 @@ qemu-system-riscv64 -M virt -bios none -nographic -kernel examples/cos_kernel_ri
 
 ```sh
 make && make x64
-make test   # Runs 15 ARM64 + 15 x86-64 differential tests vs clang -O2, libcfabric
-            # tests, Verilator RTL lint, QEMU ARM64 + x86-64 + RISC-V 64 boot tests,
-            # and a 24-kernel RV64 bare-metal differential suite vs clang -O2!
+make test   # ARM64 + x86-64 + Wasm differential suites vs clang -O2 (18 programs
+            # each), libcfabric, Verilator RTL lint, QEMU boot tests, the RV64
+            # bare-metal suite, Game Boy (blargg/acid2) + headless browser demo,
+            # include-limit and tooling smoke tests, and a short fuzz run.
+make fuzz   # Random UB-free C vs clang on native, x86-64 and Wasm
+            # make fuzz FUZZ_CASES=200 FUZZ_SEED=7 FUZZ_TARGETS=native,wasm,x64
 make bench  # Runs CFabric vs TinyCC vs Clang (-O0/-O3) across both host ISAs
 make bench-compile   # compile time + generated code size: CFabric vs tcc vs clang
 make bench-rv64  # CFabric vs GCC vs Clang on RV64, bare-metal under QEMU
