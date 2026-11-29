@@ -280,7 +280,8 @@ make doom-play DOOM_SRC=...                        # play it in a native Cocoa w
 `make doom-play` is the same host pattern as the Game Boy demo: a clang-built
 AppKit/CoreGraphics window links the engine with `cf_link_files()` and provides
 the six `DG_*` hooks through `cf_add_symbol()` — no SDL, no third-party
-libraries.
+libraries.  It also supplies a CoreAudio `DG_sound_module` (effects yes; Doom's
+MUS/MIDI music stays silent).
 
 With the shareware IWAD the linked engine initialises, loads the WAD, builds
 the BSP and plays the game (the headless port writes the framebuffer to a PPM
@@ -308,7 +309,7 @@ make test   # ARM64 + x86-64 + Wasm differential suites vs clang -O2 (18 program
 make fuzz   # Random UB-free C vs clang on native, x86-64 and Wasm
             # make fuzz FUZZ_CASES=200 FUZZ_SEED=7 FUZZ_TARGETS=native,wasm,x64
 make bench  # Runs CFabric vs TinyCC vs Clang (-O0/-O3) across both host ISAs
-make bench-compile   # compile time + generated code size: CFabric vs tcc vs clang
+make bench-compile   # compile time + code size: CFabric vs gcc, tcc and clang
 make bench-rv64  # CFabric vs GCC vs Clang on RV64, bare-metal under QEMU
 make bench-examples  # examples/ end-to-end: compile + execution on all three ISAs
 make bench-par       # CFabric --parallel vs gcc -O3 -fopenmp, kernel by kernel

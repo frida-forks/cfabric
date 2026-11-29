@@ -231,7 +231,7 @@ Full provenance, deviations and the animation design: [`examples/juggler/README.
 
 ---
 
-## 6. Compile Time & Code Size (CFabric vs TinyCC vs Clang)
+## 6. Compile Time & Code Size (CFabric vs GCC vs TinyCC vs Clang)
 
 `bench/compile_matrix.py` (run it with `make bench-compile`) compiles the same 20
 sources — the 15 differential-suite programs plus the 5 examples — for the host
