@@ -1457,7 +1457,12 @@ static void emit_one_core_x64(IPCore *core) {
             eb(0xFA); eb(0xF4); /* cli; hlt */
             break;
         default:
-            break;
+            /* See the equivalent arm in bitstream_arm64.c: an unhandled node silently
+             * produces no code and miscompiles its consumers. Currently no synthesized
+             * opcode reaches this (OP_DSP_ADD_ASR is ARM64-gated in opt.c), but a future
+             * optimizer pass must not be able to turn that into silent corruption. */
+            cf_die(0, "x86-64 backend: unsupported opcode %u in core '%s'",
+                   (unsigned)op, core->name);
         }
     }
 

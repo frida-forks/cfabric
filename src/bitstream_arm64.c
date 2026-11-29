@@ -1409,7 +1409,12 @@ static void emit_one_core_arm64(IPCore *core) {
             emit32(0xD4000002u);           /* hvc #0 */
             break;
         default:
-            break;
+            /* Every opcode the synthesizer can produce must have a case here. A silent
+             * no-op would drop the node's result wire and miscompile downstream uses
+             * without any diagnostic (e.g. io_inb()/io_outb() are x86-only). Fail loudly,
+             * matching the RV64 and Wasm backends. */
+            cf_die(0, "ARM64 backend: unsupported opcode %u in core '%s'",
+                   (unsigned)op, core->name);
         }
     }
 

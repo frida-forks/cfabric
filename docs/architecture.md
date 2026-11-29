@@ -120,6 +120,12 @@ hierarchy to track.
 In short: **JIT-delivered AOT.** The runtime jump-into-fresh-code mechanics of a
 JIT, with the profiling policy of an ahead-of-time compiler.
 
+CFabric covers the same speed/quality niche as copy-and-patch compilation, but
+reaches it by synthesising instructions from hand-written encoders rather than
+copying build-time stencils — and, because it is not a baseline tier, it is free
+to run a real register allocator. The property-by-property comparison is in
+[`copy-and-patch.md`](copy-and-patch.md).
+
 ## 6. References
 
 - Vaidehi Joshi, *"A Most Perfect Union: Just-In-Time Compilers"*, basecs
@@ -129,3 +135,8 @@ JIT, with the profiling policy of an ahead-of-time compiler.
   positions CFabric against. Note that the article's O(n)-vs-O(1) framing is
   pedagogical: baseline and opt-compiled code are both constant-time per call,
   and differ only in that constant.
+- Xu, H.; Kjolstad, F., *"Copy-and-patch compilation: a fast compilation
+  algorithm for high-level languages and bytecode"*, PACMPL 5 (OOPSLA), 2021,
+  <https://arxiv.org/abs/2011.13127>
+  — the technique whose niche CFabric occupies with a different mechanism; see
+  [`copy-and-patch.md`](copy-and-patch.md).
