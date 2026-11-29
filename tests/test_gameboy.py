@@ -4,9 +4,8 @@
 The core (examples/gameboy/gb_core.c) executes blargg'sLR35902 test suites,
 whose verdicts travel over the serial port. For every ROM we assert:
 
-  1. the suite's own verdict: 12 of the 13 ROMs must report "Passed"
-     (mem_timing is asserted to FAIL: it needs per-cycle memory-access
-     interleaving, which is phase-2 scope -- it must fail *consistently*);
+  1. the suite's own verdict: all 13 ROMs must report "Passed" (mem_timing
+     passes now that memory accesses are timed per M-cycle);
   2. CFabric JIT vs clang -O2: identical serial bytes, identical state hash,
      identical exit code, identical cycle count.
 
@@ -45,7 +44,7 @@ ROMS = [
     ("cpu_instrs_10_bit_ops.gb",   200_000_000, 0, True),
     ("cpu_instrs_11_op_a_hl.gb",   200_000_000, 0, True),
     ("instr_timing.gb",            200_000_000, 0, True),
-    ("mem_timing.gb",              200_000_000, 1, False),  # phase-2 scope
+    ("mem_timing.gb",              200_000_000, 0, True),
 ]
 
 
@@ -235,23 +234,22 @@ def main():
                 fails += 1
 
         # blargg's DMG sound hardware tests, verdict in cart RAM ($A000).
-        # Six pass outright; six are pinned known deviations (wave-RAM access
-        # while channel 3 plays, plus two sweep-timer edges). Pinning the
-        # failure codes makes any change -- improvement or regression --
-        # visible instead of silently ignored.
+        # All twelve must report status 0. This pins the frame-sequencer/DIV
+        # phase, sweep enable + negate quirks, and the DMG wave-RAM fetch
+        # conflict (reads 0xFF/ignored writes except on the fetch cycle).
         SOUND = [
             ("01-registers.gb",                0x00),
             ("02-len ctr.gb",                  0x00),
             ("03-trigger.gb",                  0x00),
-            ("04-sweep.gb",                    0x0A),
-            ("05-sweep details.gb",            0x04),
+            ("04-sweep.gb",                    0x00),
+            ("05-sweep details.gb",            0x00),
             ("06-overflow on trigger.gb",      0x00),
-            ("07-len sweep period sync.gb",    0x02),
+            ("07-len sweep period sync.gb",    0x00),
             ("08-len ctr during power.gb",     0x00),
-            ("09-wave read while on.gb",       0x01),
-            ("10-wave trigger while on.gb",    0x01),
+            ("09-wave read while on.gb",       0x00),
+            ("10-wave trigger while on.gb",    0x00),
             ("11-regs after power.gb",         0x00),
-            ("12-wave write while on.gb",      0x01),
+            ("12-wave write while on.gb",      0x00),
         ]
         passed = sum(1 for _, want in SOUND if want == 0)
         bad = []
@@ -267,8 +265,7 @@ def main():
                 bad.append((rom, want, got,
                             "JIT mismatch" if hc.stdout != cf.stdout else ""))
         tag = "PASS" if not bad else "FAIL"
-        print(f"  [{tag}] dmg_sound: {passed}/12 blargg sound tests pass, "
-              f"{12 - passed} pinned known deviations")
+        print(f"  [{tag}] dmg_sound: {passed}/12 blargg sound tests pass")
         for rom, want, got, why in bad:
             print(f"         {rom}: want status={want:02X} got {got:02X} {why}")
         if bad:

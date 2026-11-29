@@ -2,9 +2,11 @@
  * GB_CORE.C — LR35902 CPU, memory map, PPU, timer, interrupts, serial, APU.
  *
  * Scope (deliberately):
- *   - full opcode set (base 256 + CB 256), instruction-level timing with a
- *     canonical T-cycle table; conditional ops add their taken cost; CB ops
- *     add 4 (reg), 12 ((HL)), 8 (BIT n,(HL)) over the 4-cycle prefix;
+ *   - full opcode set (base 256 + CB 256); every memory access is one
+ *     M-cycle (tick 4, then sample), so reads/writes land on the correct side
+ *     of timer/DIV/APU edges, with a canonical T-cycle total per instruction;
+ *     conditional ops add their taken cost; CB ops add 4 (reg), 12 ((HL)),
+ *     8 (BIT n,(HL)) over the 4-cycle prefix;
  *   - DIV/TIMA/TMA/TAC, chunk-accumulated per instruction with the 4-cycle
  *     reload delay;
  *   - MBC1 banking (mode register stored, RAM banking absent: no cart RAM);
@@ -88,8 +90,9 @@ static uint8_t  gb_vblank_fired;    /* set on the 143->144 edge */
 static uint16_t gb_wly;             /* window internal line counter */
 static uint8_t  gb_fb[144][160];
 
-static uint8_t  gb_read8(uint16_t a);
-static void     gb_write8(uint16_t a, uint8_t v);
+static uint8_t  mem_read8(uint16_t a);
+static void     mem_write8(uint16_t a, uint8_t v);
+static void     gb_tick(uint32_t cycles);
 
 static uint8_t gb_stat_mode(void) {
     if (gb_ly >= 144) return 1;
@@ -265,15 +268,16 @@ static void gb_ppu_cycle(void) {
 static void gb_oam_dma(uint8_t page) {
     int i;
     uint16_t src = (uint16_t)(page << 8);
-    for (i = 0; i < 160; i++) oam[i] = gb_read8((uint16_t)(src + i));
+    for (i = 0; i < 160; i++) oam[i] = mem_read8((uint16_t)(src + i));
 }
 
 /* ---- APU (phase 3): four DMG channels, frame sequencer at 512 Hz ----
- * Channel timers are advanced in blocks bounded by the 44.1 kHz output
- * period (~95 T-cycles), which keeps each channel's real period exactly and
- * costs ~12% of the frame budget instead of ~85% for per-instruction
- * clocking. The mix goes into a small ring: the tigr cart drains it per frame
- * and hands the block to the host; the CLI hashes it. No heap.
+ * Channel timers are advanced every gb_tick chunk (one M-cycle during CPU
+ * accesses), so the wave fetch cycle can be compared exactly with a CPU
+ * wave-RAM access. The 512 Hz frame sequencer taps DIV bit 12 (including
+ * writes to DIV) and freezes while the APU is powered off. Samples are mixed
+ * at 44.1 kHz into a small ring: the tigr cart drains it per frame and hands
+ * the block to the host; the CLI hashes it. No heap.
  *
  * Register file: FF10-FF2F live in io[] exactly as last written (masked to
  * their writable bits), wave RAM in apu_wave[]. Channel state that is not a
@@ -282,10 +286,8 @@ static void gb_oam_dma(uint8_t page) {
 static int16_t  apu_ring[APU_RING_FRAMES * 2];
 static uint32_t apu_ring_w, apu_ring_r;      /* free-running frame counters */
 static uint8_t  apu_wave[16];
-static uint32_t apu_fs_acc;                  /* T-cycles into the 512 Hz step */
 static uint8_t  apu_fs_step;
 static uint32_t apu_smp_acc;                 /* 16.16 T-cycles into next sample */
-static uint32_t apu_pending;                 /* cycles not yet clocked (batched) */
 static uint32_t apu_smp_period;              /* 16.16 T-cycles per sample */
 static uint64_t apu_hash;                    /* FNV-1a over emitted samples */
 static uint32_t apu_nsamples;
@@ -299,7 +301,12 @@ static uint32_t apu_timer[4];                /* T-cycles until the next step */
 static uint8_t  apu_pos[4];                  /* duty step / wave sample index */
 static uint16_t apu_lfsr;                    /* noise shift register */
 static uint8_t  apu_sw_timer, apu_sw_period;
+static uint8_t  apu_sw_neg_used;             /* subtract calc since trigger */
+static uint8_t  apu_sw_enabled;              /* set only at trigger */
 static uint16_t apu_sw_shadow;
+static uint64_t apu_step_cycle;              /* absolute cycle of the step being made */
+static uint64_t wave_last_fetch;             /* absolute cycle of the last ch3 fetch */
+static uint8_t  wave_fetch_seen;
 
 /* ---- APU: channel clocks, frame sequencer, mixer ----
  * Register names below use their Pan Docs offsets from FF00. */
@@ -352,14 +359,17 @@ static void apu_len_clock(int ch) {
 /* Channel 1 frequency sweep (128 Hz, steps 2/6). */
 static uint16_t apu_sweep_next(void) {
     uint16_t delta = (uint16_t)(apu_sw_shadow >> (io[0x10] & 7u));
-    if (io[0x10] & 0x08u) return (uint16_t)(apu_sw_shadow - delta);
+    if (io[0x10] & 0x08u) {
+        apu_sw_neg_used = 1;                     /* subtract-mode calculation */
+        return (uint16_t)(apu_sw_shadow - delta);
+    }
     return (uint16_t)(apu_sw_shadow + delta);
 }
 
 static void apu_sweep_clock(void) {
     uint16_t nf;
     uint8_t period = (uint8_t)((io[0x10] >> 4) & 7u);
-    if (!((io[0x10] & 0x70u) || (io[0x10] & 7u))) return;   /* disabled */
+    if (!apu_sw_enabled) return;                 /* only a trigger enables it */
     if (apu_sw_timer) apu_sw_timer--;
     if (apu_sw_timer) return;
     apu_sw_timer = period ? period : 8u;         /* period 0 reloads with 8 */
@@ -391,15 +401,17 @@ static void apu_step(int ch) {
         if (io[0x22] & 0x08u) {
             apu_lfsr = (uint16_t)((apu_lfsr & ~(1u << 6)) | (bit << 6));
         }
-    } else if (ch == 2) apu_pos[2] = (uint8_t)((apu_pos[2] + 1u) & 31u);
-    else                apu_pos[ch] = (uint8_t)((apu_pos[ch] + 1u) & 7u);
+    } else if (ch == 2) {
+        apu_pos[2] = (uint8_t)((apu_pos[2] + 1u) & 31u);
+        wave_last_fetch = apu_step_cycle;    /* byte fetch cycle, for wave RAM */
+        wave_fetch_seen = 1;
+    } else                apu_pos[ch] = (uint8_t)((apu_pos[ch] + 1u) & 7u);
 }
 
 static void apu_clock(uint32_t cycles) {
     int ch;
     uint32_t rem;
-    apu_fs_acc += cycles;
-    while (apu_fs_acc >= 8192u) { apu_fs_acc -= 8192u; apu_fs_clock(); }
+    uint64_t base = gb_cyc - (uint64_t)cycles;
     for (ch = 0; ch < 4; ch++) {
         uint32_t per;
         if (!apu_on[ch] || !apu_dac[ch]) continue;
@@ -409,6 +421,7 @@ static void apu_clock(uint32_t cycles) {
         while (rem >= apu_timer[ch]) {
             rem -= apu_timer[ch];
             apu_timer[ch] = per;
+            apu_step_cycle = base + (uint64_t)(cycles - rem);
             apu_step(ch);
         }
         apu_timer[ch] -= rem;
@@ -472,12 +485,10 @@ static void apu_emit(void) {
 }
 
 static void apu_advance(uint32_t cycles) {
-    apu_pending += cycles;
+    apu_clock(cycles);
     apu_smp_acc += cycles << 16;
     while (apu_smp_acc >= apu_smp_period) {
         apu_smp_acc -= apu_smp_period;
-        apu_clock(apu_pending);                  /* one ~95-cycle block */
-        apu_pending = 0;
         apu_emit();
     }
 }
@@ -518,6 +529,8 @@ static void apu_trigger(int ch) {
         apu_dac[0] = (uint8_t)((io[0x12] & 0xF8u) != 0);
         if (!apu_dac[0]) apu_on[0] = 0;
         apu_sw_shadow = f;
+        apu_sw_neg_used = 0;
+        apu_sw_enabled = (uint8_t)(((io[0x10] & 0x70u) || (io[0x10] & 7u)) ? 1 : 0);
         apu_sw_period = (uint8_t)((io[0x10] >> 4) & 7u);
         apu_sw_timer = apu_sw_period ? apu_sw_period : 8u;
         if (io[0x10] & 7u) { if (apu_sweep_next() > 2047u) apu_on[0] = 0; }
@@ -535,11 +548,24 @@ static void apu_trigger(int ch) {
         if (!apu_dac[1]) apu_on[1] = 0;
     } else if (ch == 2) {
         uint16_t f = apu_freq(2);
+        /* DMG quirk: retriggering while a sample byte is being fetched
+         * corrupts the first wave RAM bytes (Pan Docs "Obscure Behavior").
+         * The fetch is two T-cycles away at the trigger write. */
+        if (apu_on[2] && apu_dac[2] && apu_timer[2] == 2u) {
+            uint8_t wp = (uint8_t)((apu_pos[2] + 1u) & 31u);
+            uint8_t byte = apu_wave[wp >> 1];
+            if ((wp >> 3) == 0u) apu_wave[0] = byte;
+            else {
+                uint8_t src = (uint8_t)((wp >> 1) & 12u);
+                uint8_t k;
+                for (k = 0; k < 4u; k++) apu_wave[k] = apu_wave[src + k];
+            }
+        }
         apu_on[2] = 1;
         if (apu_len[2] == 0)
             apu_len[2] = (uint16_t)(((apu_fs_step & 1u) && (io[0x1E] & 0x40u))
                                     ? apu_full_len(2) - 1u : apu_full_len(2));
-        apu_timer[2] = 2u * (2048u - f);
+        apu_timer[2] = 2u * (2048u - f) + 6u;   /* first fetch is delayed */
         apu_pos[2] = 0;
         apu_dac[2] = (uint8_t)((io[0x1A] & 0x80u) != 0);
         if (!apu_dac[2]) apu_on[2] = 0;
@@ -562,6 +588,17 @@ static void apu_trigger(int ch) {
     }
 }
 
+/* DMG wave-RAM conflict: while channel 3 is playing, a CPU access only
+ * reaches the array when it lands on the fetch cycle; otherwise reads return
+ * 0xFF and writes are ignored. When it does coincide the access is redirected
+ * to the byte the channel is currently playing. */
+static int wave_ram_conflict(void) {
+    if (!apu_on[2] || !apu_dac[2]) return 0;
+    /* Exact-cycle match: the DMG lets the CPU through only when its access
+     * lands on the cycle the wave channel fetches its sample. */
+    return wave_fetch_seen && gb_cyc == wave_last_fetch;
+}
+
 /* APU register access. io[] holds masked writer state; reads add the
  * read-only bits hardware forces. */
 static uint8_t apu_read_reg(uint16_t a) {
@@ -571,7 +608,13 @@ static uint8_t apu_read_reg(uint16_t a) {
         0x7F, 0xFF, 0x9F, 0xFF, 0xBF, 0xFF, 0xFF, 0x00, 0x00, 0xBF,
         0x00, 0x00
     };
-    if (i >= 0x30u && i <= 0x3Fu) return apu_wave[i - 0x30u];
+    if (i >= 0x30u && i <= 0x3Fu) {
+        if (apu_on[2] && apu_dac[2]) {
+            if (wave_ram_conflict()) return apu_wave[apu_pos[2] >> 1];
+            return 0xFFu;
+        }
+        return apu_wave[i - 0x30u];
+    }
     if (i == 0x26u) {
         uint8_t st = 0;
         if (apu_on[0]) st |= 1u;
@@ -588,15 +631,27 @@ static uint8_t apu_read_reg(uint16_t a) {
 
 static void apu_write_reg(uint16_t a, uint8_t v) {
     uint8_t i = (uint8_t)(a - 0xFF00u);
-    if (i >= 0x30u && i <= 0x3Fu) { apu_wave[i - 0x30u] = v; return; }
+    if (i >= 0x30u && i <= 0x3Fu) {
+        if (apu_on[2] && apu_dac[2]) {
+            if (wave_ram_conflict()) apu_wave[apu_pos[2] >> 1] = v;
+            return;                              /* else ignored on DMG */
+        }
+        apu_wave[i - 0x30u] = v;
+        return;
+    }
     if (i == 0x26u) {
-        if (v & 0x80u) { io[0x26] = 0x80u; return; }
+        if (v & 0x80u) {
+            if (!(io[0x26] & 0x80u)) apu_fs_step = 0;   /* power-up restarts FS */
+            io[0x26] = 0x80u;
+            return;
+        }
         io[0x26] = 0;                            /* power off clears the file */
         { int k; for (k = 0x10; k <= 0x25; k++) io[k] = 0; }
         { int k; for (k = 0; k < 4; k++) {
             apu_on[k] = 0; apu_dac[k] = 0;
             apu_vol[k] = 0; apu_envt[k] = 0; apu_pos[k] = 0; } }
         /* DMG: the length counters survive (blargg 08/11). */
+        apu_sw_enabled = 0;
         return;
     }
     if (i > 0x26u) return;                       /* FF27-FF2F unused */
@@ -608,7 +663,13 @@ static void apu_write_reg(uint16_t a, uint8_t v) {
         return;
     }
     switch (i) {
-    case 0x10: io[0x10] = (uint8_t)(v & 0x7Fu); return;
+    case 0x10:
+        /* Pan Docs: clearing the direction bit after at least one subtraction
+         * calculation since the last trigger disables CH1 immediately. */
+        if ((io[0x10] & 0x08u) && !(v & 0x08u) && apu_sw_neg_used)
+            apu_on[0] = 0;
+        io[0x10] = (uint8_t)(v & 0x7Fu);
+        return;
     case 0x11: io[0x11] = v;
                apu_len[0] = (uint8_t)(64u - (v & 0x3Fu)); return;
     case 0x12: io[0x12] = v; apu_dac[0] = (uint8_t)((v & 0xF8u) != 0);
@@ -650,16 +711,16 @@ static void apu_reset(void) {
         apu_vol[k] = 0; apu_envt[k] = 0; apu_pos[k] = 0; apu_timer[k] = 4;
     }
     io[0x26] = 0x80u;                            /* post-boot: powered */
-    apu_fs_acc = 0; apu_fs_step = 0;
+    apu_fs_step = 0;
     apu_smp_acc = 0;
-    apu_pending = 0;
     apu_smp_period = 6233059u;                   /* (4194304<<16)/44100 */
     apu_ring_w = apu_ring_r = 0;
     apu_hash = 0xcbf29ce484222325ULL;
     apu_nsamples = 0;
     apu_peak = 0;
     apu_lfsr = 0x7FFFu;
-    apu_sw_timer = apu_sw_period = 0;
+    apu_sw_timer = apu_sw_period = 0; apu_sw_neg_used = 0; apu_sw_enabled = 0;
+    wave_last_fetch = 0; wave_fetch_seen = 0; apu_step_cycle = 0;
     apu_sw_shadow = 0;
 }
 
@@ -749,9 +810,17 @@ static uint32_t gb_serial_len;
  * function-address tables are) ---- */
 static uint8_t *regp[8];
 
-static uint8_t gb_read8(uint16_t a);
-static void    gb_write8(uint16_t a, uint8_t v);
+static uint8_t mem_read8(uint16_t a);
+static void    mem_write8(uint16_t a, uint8_t v);
 static uint8_t gb_base_cycles(uint16_t op);
+
+/* T-cycles already consumed inside the current instruction. Every memory
+ * access is an M-cycle: tick four T-cycles, then sample. This is what makes
+ * blargg's mem_timing see reads/writes on the right side of a timer edge. */
+static uint32_t s_cyc;
+static void cpu_tick(uint32_t n) { s_cyc += n; gb_cyc += n; gb_tick(n); }
+static uint8_t gb_read8(uint16_t a) { cpu_tick(4); return mem_read8(a); }
+static void gb_write8(uint16_t a, uint8_t v) { cpu_tick(4); mem_write8(a, v); }
 
 static uint16_t pair_get(int i) {
     if (i == 0) return (uint16_t)((rB << 8) | rC);
@@ -1156,7 +1225,7 @@ static const uint8_t *rom_bank_base(int bank) {
     return gb_rom + off;
 }
 
-static uint8_t gb_read8(uint16_t a) {
+static uint8_t mem_read8(uint16_t a) {
     if (a < 0x4000u) return gb_rom[a];
     if (a < 0x8000u) return rom_bank_base(romBank)[a - 0x4000u];
     if (a < 0xA000u) return vram[a - 0x8000u];
@@ -1190,7 +1259,7 @@ static uint8_t gb_read8(uint16_t a) {
     return hram[a - 0xFF80u];
 }
 
-static void gb_write8(uint16_t a, uint8_t v) {
+static void mem_write8(uint16_t a, uint8_t v) {
     if (a < 0x8000u) {                              /* mapper control */
         if (cartType == 5) {                        /* MBC5 */
             if (a < 0x2000u) ramEnabled = (uint8_t)((v & 0x0Fu) == 0x0Au);
@@ -1241,7 +1310,12 @@ static void gb_write8(uint16_t a, uint8_t v) {
             }
             return;
         }
-        if (a == 0xFF04u) { divCnt = 0; return; }   /* writing DIV resets it */
+        if (a == 0xFF04u) {                         /* writing DIV resets it */
+            if ((divCnt & 0x1000u) && (io[0x26] & 0x80u))
+                apu_fs_clock();                     /* bit 12 1->0 edge */
+            divCnt = 0;
+            return;
+        }
         if (a == 0xFF05u) { tima = v; timaReload = 0; return; }
         if (a == 0xFF07u) { io[7] = (uint8_t)(v & 7u); return; }
         if (a == 0xFF41u) { io[0x41] = (uint8_t)(v & 0x78u); return; }
@@ -1262,9 +1336,17 @@ static void gb_write8(uint16_t a, uint8_t v) {
 /* ---- timer: chunk-accumulated, per-T-cycle threshold semantics ---- */
 static void gb_tick(uint32_t cycles) {
     uint32_t period, left = cycles;
+    uint16_t old_div = divCnt;
+    uint32_t fs_edges;
     divCnt = (uint16_t)(divCnt + cycles);
     if (cartType == 3) rtc_tick(cycles);
     apu_advance(cycles);
+    /* The frame sequencer taps internal DIV bit 12 (512 Hz). Counting edges
+     * rather than free-running keeps it aligned with DIV writes, which is
+     * what blargg's sync_apu/sync_sweep rely on. */
+    fs_edges = (((uint32_t)old_div + cycles) >> 13) - ((uint32_t)old_div >> 13);
+    if (io[0x26] & 0x80u)                        /* FS is frozen while off */
+        while (fs_edges--) apu_fs_clock();
     while (left--) gb_ppu_cycle();
     if (serialTimer) {
         if (cycles >= serialTimer) {
@@ -1308,7 +1390,8 @@ static void gb_service(void) {
             IF_REG = (uint8_t)(IF_REG & ~(1u << i));
             rIME = 0;
             rHalted = 0;
-            push16(rPC);
+            rSP--; mem_write8(rSP, (uint8_t)(rPC >> 8));
+            rSP--; mem_write8(rSP, (uint8_t)rPC);
             rPC = (uint16_t)(0x40u + i * 8u);
             gb_cyc += 20;
             gb_tick(20);
@@ -1348,8 +1431,9 @@ static uint64_t gb_step(void) {
     if (imePend) { rIME = 1; imePend = 0; }
     if (rHalted) {
         if (IF_REG & IE_REG) rHalted = 0;           /* wake; executes the next instr */
-        else { gb_tick(4); gb_cyc += 4; return gb_cyc; }
+        else { cpu_tick(4); return gb_cyc; }
     }
+    s_cyc = 0;
     curOp = fetch8();
     if (gb_trace_left) {
         gb_trace_pc[gb_trace_n & 255u] = rPC - 1;
@@ -1360,8 +1444,8 @@ static uint64_t gb_step(void) {
     t = gb_base_cycles(curOp);
     extraCyc = 0;
     opf[curOp]();
-    t += extraCyc;    gb_cyc += t;
-    gb_tick(t);
+    t += extraCyc;
+    if (s_cyc < t) cpu_tick(t - s_cyc);   /* internal cycles land at the end */
     if (rIME && (IF_REG & IE_REG)) gb_service();
     return gb_cyc;
 }

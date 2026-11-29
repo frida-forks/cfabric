@@ -34,11 +34,19 @@ and CFabric, deterministically (pinned in tests/test_gameboy.py).
 
 Four channels, mixed in software at 44.1 kHz: pulse 1 (with frequency sweep),
 pulse 2, the 4-bit wave channel, and the noise/LFSR channel. The frame
-sequencer runs at 512 Hz (length 256 Hz, sweep 128 Hz, envelope 64 Hz);
-NR10-NR52 read back with their hardware masks, wave RAM is separate, and the
-DMG power quirks are modelled (length counters survive power-off, length
-registers stay writable while off, a zero length loads the maximum, the NRx4
-enable edge clocks length in the first half of a period).
+sequencer taps internal DIV bit 12 (512 Hz, and advances on DIV writes), which
+drives length (256 Hz), sweep (128 Hz) and envelope (64 Hz); it freezes while
+the APU is off and restarts at step 0 on power-up. NR10-NR52 read back with
+their hardware masks, wave RAM is separate, and the DMG quirks are modelled:
+length counters survive power-off, length registers stay writable while off, a
+zero length loads the maximum, the NRx4 enable edge clocks length in the first
+half of a period, the sweep's enable flag is set only by a trigger, and
+clearing the sweep direction after a subtract calculation disables CH1.
+
+Wave RAM also behaves like a DMG: while channel 3 is playing, CPU reads return
+0xFF and writes are ignored unless the access lands exactly on the cycle the
+channel fetches its sample, in which case it is redirected to the byte being
+played. Retriggering during that fetch corrupts the first wave-RAM bytes.
 
 Samples go into a small ring in the core. In the window, the cart drains it
 once per frame and calls `host_audio_push`, a symbol registered with
@@ -69,18 +77,15 @@ carries the right samples.
 
 ## Status
 
-**12 of 13 blargg CPU/timing suites pass** through both compilers, and
-**6 of 12 blargg DMG sound hardware tests pass** with the rest pinned as known
-deviations:
+**All 13 blargg CPU/timing suites pass** through both compilers, and **all 12
+blargg DMG sound hardware tests pass**:
 
 | suite | verdict |
 | :--- | :--- |
 | cpu_instrs (all 11 subtests) | **Passed** |
 | instr_timing | **Passed** |
-| mem_timing | intentionally failing — needs per-cycle memory interleaving (below) |
-| dmg_sound 01/02/03/06/08/11 | **Passed** (registers, length, trigger, overflow, power) |
-| dmg_sound 04/05/07 | pinned deviations — two sweep-timer edges |
-| dmg_sound 09/10/12 | pinned deviations — wave-RAM access while channel 3 plays |
+| mem_timing | **Passed** — memory accesses are timed per M-cycle |
+| dmg_sound 01–12 | **Passed** (registers, length, trigger, sweep, power, wave-RAM conflicts) |
 | dmg-acid2 (PPU) | **23040/23040 pixels**, exact match with the reference |
 
 The suites self-report over the serial port (`FF01`/`FF02` writes are captured
@@ -103,7 +108,9 @@ CPU-semantics bugs were fixed.
 | clang `-O2` | 0.04 s | ~2500 MHz-equiv | ~600× |
 | **CFabric JIT** | 0.11 s | **~940 MHz-equiv** | **~223×** |
 
-(The 60 fps realtime target is 4.19 MHz.)
+(The 60 fps realtime target is 4.19 MHz.) With the PPU, APU and M-cycle
+interleaving all live, a full Libbet frame costs ~0.6 ms through clang and
+~1.2 ms through the JIT — still far inside the 16.7 ms frame budget.
 
 ## Running other cartridges
 
@@ -124,7 +131,7 @@ Compatibility envelope, measured rather than assumed:
 | MBC3 + RTC | works — 7-bit banking, 32 KB cart RAM, latched seconds/minutes/hours/days, halt and day carry; pinned by a synthetic conformance ROM with a ROM-only negative control |
 | CGB-only titles | won't run (DMG mode only; CGB-enhanced-but-DMG-compatible titles boot in DMG mode) |
 | Audio (APU) | four channels + sweep/wave/noise, 44.1 kHz stereo, AudioQueue host output |
-| Audio accuracy | 6/12 blargg dmg_sound tests pass; deviations listed below |
+| Audio accuracy | 12/12 blargg dmg_sound hardware tests pass |
 | Mid-frame PPU register effects | scanline accuracy (documented) |
 | Serial transfers | timed (~4096 T-cycles, captured on completion) — required by 2000-era homebrew that writes 0xFF to the IO area at boot |
 
@@ -143,23 +150,15 @@ its custom lcc/Java toolchain to build, and would first require MBC5.
 
 ## Documented deviations
 
-- `mem_timing` fails **by design**: measuring when memory accesses land
- *within* an instruction needs per-cycle interleaving, still open.
- Instruction-boundary timing (instr_timing) passes fully.
 - The HALT bug (IMU=0 wrap-around fetch) is not emulated; HALT with IME=0
  simply continues execution.
 - Illegal opcodes execute as quiet 4-cycle NOPs rather than locking up.
 - STOP behaves like HALT.
-- APU channels are clocked once per output sample (~95 T-cycles) instead of
- per T-cycle; periods are exact, sub-sample register-write phase is not.
-- DMG wave-RAM conflicts are not modelled: CPU reads and writes while channel
- 3 is playing hit the stored byte rather than racing the sample fetch. The
-  hardware redirect applies only during the wave fetch cycle, so fixing it
-  needs per-T-cycle CPU/APU interleaving (the same infrastructure as
-  mem_timing). This is why dmg_sound 09/10/12 fail; 04/05/07 are sweep-timer
-  edge cases.
 - The APU mixes signed channel levels (`+vol`/`-vol`) rather than modelling the
-  DAC's DC offset and the amplifier's high-pass response.
+  DAC's DC offset and the amplifier's high-pass response; output is 44.1 kHz
+  with no band-limiting.
+- CPU timing is M-cycle accurate (4 T-cycles), which is all the memory and
+  APU-divider tests require; it is not a full per-T-cycle bus model.
 - The MBC3 RTC counts *emulated* time (4.19 MHz), not wall time, and is not
   battery-persisted; this keeps runs deterministic and the core free of file
   I/O. Halt, latching and the 9-bit day counter behave like hardware.
@@ -182,7 +181,7 @@ clang -O2 -I. gb_cli.c -o gbcli && ./gbcli --rom /path/to/rom.gb
 - **Phase 2 (done)**: scanline PPU (BG/window/sprites), tigr cart + Cocoa
   window, keyboard, golden-frame hashes, MBC1/MBC5 banking.
 - **Phase 3 (done)**: DMG APU (pulse+sweep, wave, noise, frame sequencer,
-  stereo mix), 44.1 kHz AudioQueue output, WAV/audio-hash tooling, blargg
-  dmg_sound regression set.
-- **Next**: per-T-cycle memory/APU interleaving (unlocks mem_timing and the
-  wave-RAM conflict tests), CGB mode.
+  stereo mix), 44.1 kHz AudioQueue output, WAV/audio-hash tooling; M-cycle
+  memory timing (mem_timing); DIV-driven frame sequencer and DMG wave-RAM
+  conflicts (dmg_sound 12/12).
+- **Next**: CGB mode, `mem_timing-2`, MBC3 RTC battery persistence.
