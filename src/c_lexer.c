@@ -833,6 +833,35 @@ static void preprocess_text(const char *src, int depth) {
         size_t llen = 0;
         int paren_depth = 0;   /* a macro call may continue onto the next line */
 
+        /* Dead-region fast path.  While !active the only thing emitted is the
+         * newline that keeps line numbers stable, so a line that cannot start a
+         * directive, open or close a comment, splice the next line, or leave a
+         * parenthesis open (the line collector joins those, and emits a single
+         * newline for the pair -- even here, so that line numbers do not drift
+         * differently in dead code than in live code) can be skipped whole
+         * instead of being walked by the comment/string state machine. */
+        if (!active && !in_block_comment) {
+            const char *s = p;
+            while (*s == ' ' || *s == '\t' || *s == '\r') s++;
+            if (*s != '#') {
+                const char *q = p;
+                int depth = 0;
+                for (;;) {
+                    size_t n = strcspn(q, "\n/\\()");
+                    q += n;
+                    if (*q == '(') { depth++; q++; continue; }
+                    if (*q == ')') { if (depth > 0) depth--; q++; continue; }
+                    break;
+                }
+                if (depth == 0 && *q == '\n') {
+                    p = q + 1;
+                    line++;
+                    pp_emit_char('\n');
+                    continue;
+                }
+            }
+        }
+
         while (*p && (*p != '\n' || paren_depth > 0)) {
             if (*p == '\n' && paren_depth > 0) {
                 /* keep collecting: the invocation is not closed yet.  Emit a

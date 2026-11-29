@@ -319,17 +319,17 @@ normal executable, so their wall time includes assembling, object I/O and linkin
 
 | Metric | CFabric | GCC `-O2` | TinyCC | Clang `-O2` |
 | :--- | ---: | ---: | ---: | ---: |
-| Wall clock (ms) | **129.4** | 10,460.4 | 467.5 | 3,606.7 |
-| In-process pipeline (ms) | **125.5** | n/a | n/a | n/a |
+| Wall clock (ms) | **126.9** | 10,886.4 | 446.5 | 3,775.5 |
+| In-process pipeline (ms) | **122.8** | n/a | n/a | n/a |
 | Generated code (B) | 1,034,892 | **223,396** | 441,556 | 270,836 |
 | Executable (B) | n/a (JIT) | 583,400 | 790,336 | **567,048** |
 
 Two things change at this scale. First, CFabric's process overhead disappears into
-the work: pipeline and wall clock converge at ~125 ms, because the ~2.9 ms startup
-is noise against 82 compilations. It is **3.61× faster than TinyCC** end to end
-(TinyCC has no optimiser to amortise either) and **27.9× faster than Clang** and
-**80.8× faster than GCC** — the same ordering, but the margin over TinyCC shrinks
-from ~8× on 2 KB test programs to 3.6× once per-file overhead stops dominating.
+the work: pipeline and wall clock converge at ~123 ms, because the ~2.9 ms startup
+is noise against 82 compilations. It is **3.52× faster than TinyCC** end to end
+(TinyCC has no optimiser to amortise either) and **29.8× faster than Clang** and
+**85.8× faster than GCC** — the same ordering, but the margin over TinyCC shrinks
+from ~8× on 2 KB test programs to 3.5× once per-file overhead stops dominating.
 
 Second, the code-size ratio gets worse, not better: 1.03 MB of JIT image against
 271 KB of Clang `__text` (**3.8×**), 442 KB of TinyCC (2.3×) and 223 KB of GCC
@@ -381,10 +381,21 @@ passes would have targeted the small half. Inside preprocessing the single large
 item was reading files: **3,608 `open()`/`read()`/`close()` cycles for ~40 distinct
 headers** — the same small files read 82 times each — at 36.7 ms. Included text is
 now cached and revalidated against `(mtime, size)` from `stat()`, so a header edited
-between compiles is still re-read (there is a test for exactly that), and lexing
-fell from **86.7 ms to 53.1 ms**. The 82-TU build went from 164.2 ms to 125.5 ms.
+between compiles is still re-read (there is a test for exactly that). The second
+item was the comment/string state machine being run over lines that cannot produce a
+token because they sit in a dead `#if` branch: 38% of all lines are inactive, and a
+dead line that cannot start a directive, open a comment, splice the next line or
+leave a parenthesis open is now skipped whole. Together, lexing fell from **86.7 ms
+to 51.2 ms** and the 82-TU build from 164.2 ms to **122.8 ms**.
 
-Lexing is still the largest phase at 53.1 ms (44%), and ~70% of what it processes is
+That last part has a subtlety worth recording: a skipped dead line still has to
+account for lines exactly as the live path would, because diagnostics report line
+numbers into the preprocessed text. A declaration left with an open parenthesis
+spans two source lines and emits one, so the fast path tracks parentheses too;
+`tests/test_pp_lines.py` pins it by including one guarded header twice and requiring
+the dead pass to emit as many lines as the live one.
+
+Lexing is still the largest phase at 51.2 ms (42%), and ~70% of what it processes is
 the same header text re-parsed 82 times. That is what a lexed-text or PCH-style
 cache would address; everything else is now proportional to the input.
 
@@ -412,7 +423,7 @@ Two adjustments were needed to make the native columns comparable:
 
 These compile times are the design argument. A tiered JIT — interpret until hot,
 then baseline-compile, then opt-compile, with deopt points — exists to amortise an
-expensive compilation. At 0.257 ms for the whole pipeline (0.125 s for 82 TUs of
+expensive compilation. At 0.257 ms for the whole pipeline (0.123 s for 82 TUs of
 Doom, i.e. ~1.5 ms per TU), amortising it is unnecessary, so CFabric has no
 interpreter, no profiler and no tiers: it compiles everything once and jumps in.
 The taxonomy this sits in, and the cost it buys (no speculation, so 95% of `-O3`

@@ -98,6 +98,7 @@ test: all x64
 	python3 tests/test_gameboy.py
 	python3 tests/test_gameboy_web.py
 	python3 tests/test_include_limits.py
+	python3 tests/test_pp_lines.py
 	python3 tests/test_tooling.py
 	python3 tests/test_parallel.py
 	python3 tests/test_varargs.py

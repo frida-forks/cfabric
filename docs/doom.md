@@ -388,7 +388,7 @@ and there are no FP-rounding hazards.
   was 5.4 ms); hashing both brought the build to 164.2 ms. Timing the two halves of
   the lex phase then showed 90% of it in preprocessing and, inside that, 37 ms of
   `open()`/`read()`/`close()` on the same ~40 headers — 3,608 times per run. Caching
-  the text brought the build to 125.5 ms (see `docs/performance.md` §6.4).
+  the text brought the build to 122.8 ms (see `docs/performance.md` §6.4).
 - `CF_LINK_DUMP=path` writes the linked JIT image to `path` for disassembly.
 - `--emit-only` compiles and emits but does not run, which is what makes
   "compiles" observable without a `main` that works yet.
