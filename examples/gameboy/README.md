@@ -60,6 +60,31 @@ CPU-semantics bugs were fixed.
 
 (The 60 fps realtime target is 4.19 MHz.)
 
+## Running other cartridges
+
+`GB_ROM` (read via the getenv FFI) launches any DMG cartridge:
+
+```sh
+GB_ROM=/path/to/game.gb make demo-gameboy
+GB_ROM=examples/gameboy/roms/cpu_instrs.gb make demo-gameboy   # on-screen verdicts
+```
+
+Compatibility envelope, measured rather than assumed:
+
+| cartridge feature | status |
+| :--- | :--- |
+| ROM-only (32 KB) | works (Libbet) |
+| MBC1 with banking + cart RAM | works (blargg's 64 KB suites) |
+| MBC5 / MBC3 / RTC | **not emulated** |
+| CGB-only titles | won't run (DMG mode only; CGB-enhanced-but-DMG-compatible titles boot in DMG mode) |
+| Audio (APU) | stub: registers read back, no synthesis |
+| Mid-frame PPU register effects | scanline accuracy (documented) |
+
+Vendored titles respect the license rule: Libbet (zlib) and blargg's suites
+(freely redistributable). Candidates without a clear license (µCity has no
+license file) are not vendored; multi-bank C homebrew (Tobu Tobu Girl) needs
+its custom lcc/Java toolchain to build, and would first require MBC5.
+
 ## Documented deviations
 
 - `mem_timing` fails **by design**: measuring when memory accesses land
