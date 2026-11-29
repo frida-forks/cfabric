@@ -863,6 +863,22 @@ static void preprocess_text(const char *src, int depth) {
         }
 
         while (*p && (*p != '\n' || paren_depth > 0)) {
+            /* Bulk-copy the run of characters that the state machine below would
+             * copy verbatim: none of them can start a comment, string, splice or
+             * parenthesis.  A line of ordinary code is one memcpy instead of one
+             * branch chain per character. */
+            if (!in_block_comment) {
+                size_t run = strcspn(p, "\n\"'\\/()");
+                if (run > 0) {
+                    size_t room = (llen + 1 < sizeof(line_buf))
+                                ? sizeof(line_buf) - 1 - llen : 0;
+                    size_t n = (run < room) ? run : room;
+                    memcpy(line_buf + llen, p, n);
+                    llen += n;
+                    p += run;
+                    continue;
+                }
+            }
             if (*p == '\n' && paren_depth > 0) {
                 /* keep collecting: the invocation is not closed yet.  Emit a
                  * space so tokens on either side stay separated. */
