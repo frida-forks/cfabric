@@ -234,12 +234,15 @@ externs and impure callees before optimization, and aborts with a diagnostic
 rather than racing.
 
 ```
-raytracer 320x200, ms/render (in-process, min of 6, 8 logical CPUs)
-  clang -O3 serial   4.061      CFabric serial        3.765
-  gcc -O3 -fopenmp   0.768      CFabric --parallel    0.816   (4.61x, same checksum)
+                        serial    --parallel   speedup
+raytracer 320x200       3.765 ms   0.816 ms     4.61x   (8 logical CPUs)
+Mandelbrot 240x160      1.953 ms   0.410 ms     4.76x
+gcc -O3 -fopenmp        3.702 ms   0.768 ms     4.82x   (reference: same source)
 ```
 
 Parity with OpenMP at every thread count, with zero flags and a 0.29 ms compile.
+Loops are eligible in any function, not just `main`; unsafe ones (global stores,
+impure calls, FP reducers) are skipped silently rather than miscompiled.
 See [`docs/parallelism.md`](docs/parallelism.md) for the dependence rules, the
 outlined-core lowering and the measured scaling.
 

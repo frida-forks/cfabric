@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <string.h>
 #include <setjmp.h>
 
 /* --- Static Table Capacities --- */
@@ -581,6 +582,53 @@ void     cf_fabric_flush_icache(void *ptr, size_t len);
 int64_t  cf_now_ns(void);
 void     cf_die(int line, const char *fmt, ...);
 void    *cf_resolve_extern(const char *name);
+
+/* --- Parallel-region safety predicates (shared by c_synth.c and opt.c) ---
+ * c_synth.c uses them to skip a call site it would have to abort on later;
+ * opt.c re-checks the emitted netlist as the authority. */
+static inline bool cf_par_op_stores(uint8_t op) {
+    switch (op) {
+    case OP_MEM_ST: case OP_VSTORE:
+    case OP_POKE8:  case OP_POKE32: case OP_POKE64:
+    case OP_OUTB:   case OP_OUTW:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static inline bool cf_par_extern_pure(const char *name) {
+    static const char *const k_pure[] = {
+        "sqrt", "fabs", "floor", "ceil", "fmin", "fmax", "fmod", "pow",
+        "exp", "exp2", "log", "log2", "log10", "sin", "cos", "tan",
+        "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh",
+        "round", "trunc", "nearbyint", "rint", "hypot", "cbrt",
+        "memcpy", "memmove", "memset", "memcmp", "strlen", "strcmp", "strncmp",
+        "abs", "labs", NULL
+    };
+    for (int i = 0; k_pure[i]; i++) {
+        if (strcmp(name, k_pure[i]) == 0) return true;
+    }
+    return false;
+}
+
+/* Does this address expression reach global or string-pool memory? */
+static inline bool cf_par_addr_shared(uint16_t w, uint32_t depth) {
+    if (w == WIRE_NONE || w >= g_cf.node_count || depth > 24) return false;
+    const Node *n = &g_cf.nodes[w];
+    switch (n->op) {
+    case OP_GLOB_ADDR:
+    case OP_STR_ADDR:   return true;
+    case OP_STACK_ADDR:
+    case OP_FFLOP_RD:
+    case OP_CONST:      return false;
+    case OP_MEM_LD:     return cf_par_addr_shared(n->in0, depth + 1);
+    default:            break;
+    }
+    return cf_par_addr_shared(n->in0, depth + 1) ||
+           cf_par_addr_shared(n->in1, depth + 1) ||
+           cf_par_addr_shared(n->in2, depth + 1);
+}
 
 /* --- Fork-Join Parallel Loop Runtime (runtime.c) --- */
 typedef void (*cf_par_fn)(int64_t chunk, int64_t nchunks, void *ctx);

@@ -2745,6 +2745,70 @@ typedef struct {
 
 static ParSite  s_par_sites[CF_PAR_MAX_SITES];
 static uint32_t s_par_site_count;
+static bool     s_in_par_synth;      /* synthesizing an outlined body: no nesting */
+
+/* Calls that cannot appear in a parallel body: shared state, or a scheduler/
+ * allocator the runtime must not enter from several threads at once. */
+static const char *const k_par_impure_call[] = {
+    "printf", "fprintf", "sprintf", "snprintf", "puts", "putchar", "fputc",
+    "fputs", "fwrite", "fopen", "fclose", "fread", "fseek", "ftell", "fflush",
+    "exit", "abort", "malloc", "calloc", "realloc", "free", "rand", "srand",
+    "time", "clock", "getenv", "system", "strtok", "localtime", "scanf",
+    "fscanf", "sscanf", NULL
+};
+
+static bool par_body_calls_impure(uint32_t s, uint32_t e) {
+    for (uint32_t p = s; p + 1 < e; p++) {
+        if (g_cf.tokens[p].kind != TOK_IDENT) continue;
+        if (g_cf.tokens[p + 1].kind != TOK_LPAREN) continue;
+        char nm[48];
+        tok_ident_str(&g_cf.tokens[p], nm, sizeof(nm));
+        for (int i = 0; k_par_impure_call[i]; i++) {
+            if (strcmp(nm, k_par_impure_call[i]) == 0) return true;
+        }
+    }
+    return false;
+}
+
+/* Cheap pre-filter for "this body writes a global": skips a call site we would
+ * have to abort on later. The netlist validator is still the authority (it also
+ * catches writes through pointers); this only keeps the common case silent. */static bool par_body_writes_global(uint32_t s, uint32_t e) {
+    for (uint32_t g = 0; g < g_cf.global_count; g++) {
+        const char *gname = g_cf.globals[g].name;
+        for (uint32_t p = s; p < e; p++) {
+            if (!tok_is_ident_eq(&g_cf.tokens[p], gname)) continue;
+            if (p > s) {
+                uint16_t prev = g_cf.tokens[p - 1].kind;
+                if (prev == TOK_DOT || prev == TOK_ARROW) continue;   /* field access */
+            }
+            uint32_t q = p + 1;
+            for (;;) {                                  /* skip g[...] and g.f / g->f */
+                if (q < e && g_cf.tokens[q].kind == TOK_LBRACK) {
+                    int depth = 0;
+                    while (q < e) {
+                        if (g_cf.tokens[q].kind == TOK_LBRACK) depth++;
+                        else if (g_cf.tokens[q].kind == TOK_RBRACK && --depth == 0) { q++; break; }
+                        q++;
+                    }
+                } else if (q + 1 < e && (g_cf.tokens[q].kind == TOK_DOT ||
+                                         g_cf.tokens[q].kind == TOK_ARROW) &&
+                           g_cf.tokens[q + 1].kind == TOK_IDENT) {
+                    q += 2;
+                } else {
+                    break;
+                }
+            }
+            if (q >= e) continue;
+            uint16_t nx = g_cf.tokens[q].kind;
+            if (nx == TOK_ASSIGN || nx == TOK_INC || nx == TOK_DEC ||
+                nx == TOK_PLUSEQ || nx == TOK_MINUSEQ || nx == TOK_STAREQ ||
+                nx == TOK_SLASHEQ || nx == TOK_PERCENTEQ || nx == TOK_AMPEQ ||
+                nx == TOK_PIPEEQ || nx == TOK_CARETEQ ||
+                nx == TOK_LSHIFTEQ || nx == TOK_RSHIFTEQ) return true;
+        }
+    }
+    return false;
+}
 
 static bool par_decls_name(uint32_t s, uint32_t e, const char *name) {
     for (uint32_t p = s; p + 1 < e; p++) {
@@ -2868,20 +2932,73 @@ static void par_ctx_store(uint16_t ctxp, uint32_t off, CType ty, uint16_t val) {
     emit_node(OP_MEM_ST, fl, MEM_AUX(mk, 0), ctxp, WIRE_NONE, val, (int32_t)off);
 }
 
+/* Is this already-synthesized core safe to call from a parallel region?
+ * Forward-declared callees have no nodes yet: not provable, so rejected.
+ * Recursion is handled co-inductively (assume pure on a back edge), matching
+ * the greatest-fixpoint demotion in cf_opt_validate_parallel() -- otherwise a
+ * self-recursive pure function like the raytracer's shade() is misclassified. */
+static bool par_core_pure_rec(int cid, int depth, uint8_t *seen) {
+    if (cid < 0 || (uint32_t)cid >= g_cf.core_count || depth > 16) return false;
+    if (seen[cid]) return true;                          /* back edge: assume pure */
+    seen[cid] = 1;
+    IPCore *c = &g_cf.cores[cid];
+    if (!c->is_defined) return false;
+    if (strncmp(c->name, "__cf_par_", 9) == 0) return false;
+    if (c->end_node <= c->start_node) return false;      /* not synthesized yet */
+    for (uint32_t i = c->start_node; i < c->end_node; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (cf_par_op_stores(n->op) && cf_par_addr_shared(n->in0, 0)) return false;
+        if (n->op == OP_EXTERN_CALL &&
+            (n->imm < 0 || (uint32_t)n->imm >= g_cf.extern_count ||
+             !cf_par_extern_pure(g_cf.externs[n->imm].name))) return false;
+        if ((n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL) &&
+            !par_core_pure_rec(n->imm, depth + 1, seen)) return false;
+    }
+    return true;
+}
+
+static bool par_core_pure(int cid) {
+    static uint8_t seen[MAX_CORES];
+    memset(seen, 0, sizeof(seen));
+    return par_core_pure_rec(cid, 0, seen);
+}
+
+/* Every core the body calls must already be provably pure. */
+static bool par_body_callees_pure(uint32_t s, uint32_t e) {
+    for (uint32_t p = s; p + 1 < e; p++) {
+        if (g_cf.tokens[p].kind != TOK_IDENT) continue;
+        if (g_cf.tokens[p + 1].kind != TOK_LPAREN) continue;
+        char nm[48];
+        tok_ident_str(&g_cf.tokens[p], nm, sizeof(nm));
+        int cid = find_core(nm);
+        if (cid < 0) continue;                           /* extern: filtered earlier */
+        if (!par_core_pure(cid)) return false;
+    }
+    return true;
+}
+
+static const char *s_par_reject = "ok";
+#define PAR_REJECT(r) do { s_par_reject = (r); return false; } while (0)
+
 static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
                                    const char *iv_name, const LocalVar *iv_loc,
                                    bool bound_is_const, int64_t bound_c,
                                    const LocalVar *bound_loc,
                                    int64_t init_c, int64_t step_c) {
-    if (s_par_site_count >= CF_PAR_MAX_SITES) return false;
-    if (!par_cap_ok(iv_loc->type)) return false;
+    if (s_in_par_synth) PAR_REJECT("nested");                     /* no nested regions */
+    if (strncmp(s_cur_core->name, "__cf_par_", 9) == 0) PAR_REJECT("in par core");
+    if (s_par_site_count >= CF_PAR_MAX_SITES) PAR_REJECT("max sites");
+    if (!par_cap_ok(iv_loc->type)) PAR_REJECT("iv type");
+    if (par_body_calls_impure(body_pos, body_end)) PAR_REJECT("impure call");
+    if (par_body_writes_global(body_pos, body_end)) PAR_REJECT("global write");
+    if (!par_body_callees_pure(body_pos, body_end)) PAR_REJECT("impure callee");
     if (g_cf.node_count + 4096 >= MAX_NODES) return false;
     if (s_cur_core->local_mem_bytes > 8192) return false;
-    if (par_body_has_escaping_flow(body_pos, body_end)) return false;
+    if (par_body_has_escaping_flow(body_pos, body_end)) PAR_REJECT("escaping flow");
     /* Struct/union locals make the declaration scan unreliable: refuse. */
     for (uint32_t p = body_pos; p < body_end; p++) {
         uint16_t tk = g_cf.tokens[p].kind;
-        if (tk == TOK_KW_STRUCT || tk == TOK_KW_UNION) return false;
+        if (tk == TOK_KW_STRUCT || tk == TOK_KW_UNION) PAR_REJECT("struct in body");
     }
 
     ParSite *ps = &s_par_sites[s_par_site_count];
@@ -2914,7 +3031,7 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
         int li = find_local(nm);
         if (li < 0) continue;                                   /* global / function */
         LocalVar *lv = &s_locals[li];
-        if (lv->on_stack || !par_cap_ok(lv->type)) return false;
+        if (lv->on_stack || !par_cap_ok(lv->type)) PAR_REJECT("uncapturable local");
 
         bool seen = false;
         uint8_t rop = 0;
@@ -2925,6 +3042,10 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
             if (!par_add_capture(ps, nm, lv->type, false)) return false;
         } else {
             if (ps->red_cap >= 0) return false;                 /* one reduction in v1 */
+            /* Integer reductions are exactly associative, so folding per-chunk
+             * partials is bit-identical to the serial loop. FP addition is not,
+             * and changing a program's rounding is not an "optimization". */
+            if (ty_is_float(lv->type)) return false;
             if (!par_add_capture(ps, nm, lv->type, true)) return false;
             ps->red_cap = (int32_t)(ps->ncaps - 1);
             ps->red_op  = rop;
@@ -3009,6 +3130,22 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     return true;
 }
 
+/* Escaped-local prescan for an outlined body. Conservative: any `&ident` makes
+ * that local stack-resident, which is always correct (only slower). Pass B's
+ * prescan_escaped_locals() is bounded by the function braces, which do not exist
+ * around an arbitrary loop body, so the range is explicit here. */
+static void par_prescan_escaped(uint32_t s, uint32_t e) {
+    s_escaped_count = 0;
+    for (uint32_t p = s; p + 1 < e; p++) {
+        if (g_cf.tokens[p].kind != TOK_AMP) continue;
+        if (g_cf.tokens[p + 1].kind != TOK_IDENT) continue;
+        char name[48];
+        tok_ident_str(&g_cf.tokens[p + 1], name, sizeof(name));
+        if (is_escaped_name(name)) continue;
+        if (s_escaped_count < 64) strncpy(s_escaped_names[s_escaped_count++], name, 47);
+    }
+}
+
 /* Append one local to the outlined core (params and captures are locals here). */
 static LocalVar *par_new_local(const char *name, CType ty) {
     if (s_local_count >= MAX_LOCALS) cf_die(0, "parallel region: too many locals");
@@ -3054,6 +3191,8 @@ static void synth_parallel_sites(void) {
             s_var_wire[i]  = WIRE_NONE;
             s_var_dirty[i] = 0;
         }
+
+        par_prescan_escaped(ps->body_pos, ps->body_end);
 
         par_new_local("__cf_chunk",   make_type(TY_I64));
         par_new_local("__cf_nchunks", make_type(TY_I64));
@@ -3112,7 +3251,9 @@ static void synth_parallel_sites(void) {
         s_loop_sp++;
         s_scope_depth++;
         s_pos = ps->body_pos;
+        s_in_par_synth = true;
         synth_stmt();
+        s_in_par_synth = false;
         s_scope_depth = prev_scope;
         s_local_count = prev_locals;
         s_loop_sp--;
@@ -4785,11 +4926,12 @@ static void synth_stmt(void) {
         /* Automatic thread parallelization (--parallel): split this loop across
          * cores when the body provably writes nothing shared. Must stay after the
          * SIMD/unroll specialisations so those keep priority, and must consume the
-         * loop's tokens when it succeeds. */
+         * loop's tokens when it succeeds. Any core is eligible: the context block
+         * lives in the caller's frame, so regions are re-entrant, and a region
+         * entered from inside another one degrades to serial (runtime depth guard). */
         if (g_cf.par_threads > 0 && par_eligible &&
             !(g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL)) &&
             g_cf.target_arch != ARCH_WASM && g_cf.target_arch != ARCH_RV64 &&
-            (int)g_cf.main_core_id == s_cur_core_id &&
             try_synth_parallel_for(body_pos, body_end, par_iv_name, par_iv_loc,
                                    par_bound_const, par_bound_c, par_bound_loc,
                                    par_init_c, par_step_c)) {

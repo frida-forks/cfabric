@@ -58,9 +58,72 @@ def main():
     one = run(["--parallel=1", ray]).stdout
     check("raytracer: --parallel=1 == serial (outlining is transparent)", serial == one)
 
-    # 4. Unsafe loops are rejected loudly, never raced.
+    # 4. Any core is eligible, not just the entry point: a loop inside a plain
+    #    function must parallelize, and a self-recursive pure callee must not be
+    #    misclassified as impure (the raytracer's shade() is recursive).
+    nested = (
+        "#include <stdio.h>\n"
+        "static void work(int *out, int n, int base) {\n"
+        "    for (int y = 0; y < n; y++) {\n"
+        "        int acc = 0;\n"
+        "        for (int x = 0; x < 4000; x++) acc += (y * x + base) & 31;\n"
+        "        out[y] = acc;\n"
+        "    }\n"
+        "}\n"
+        "int main(void){ static int buf[4096]; work(buf, 2000, 7);\n"
+        "  long h = 0; for (int i = 0; i < 2000; i++) h = h * 31 + buf[i];\n"
+        "  printf(\"h=%ld\\n\", h); return 0; }\n")
+    recursive = (
+        "#include <stdio.h>\n"
+        "static double bounce(double v, int d) {\n"
+        "    if (d <= 0) return v * 0.5;\n"
+        "    return bounce(v * 0.75 + 0.25, d - 1);\n"
+        "}\n"
+        "int main(void){ int N = 4000; long acc = 0;\n"
+        "  for (int y = 0; y < N; y++) {\n"
+        "    for (int x = 0; x < 200; x++) acc += (long)(bounce((double)(y + x), 4) * 1024.0);\n"
+        "  }\n"
+        "  printf(\"acc=%ld\\n\", acc); return 0; }\n")
+    for name, src, want_region in (("loop in a function", nested, True),
+                                   ("recursive pure callee", recursive, True)):
+        with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
+            f.write(src)
+            path = f.name
+        try:
+            serial = run([path])
+            par = run(["--parallel", path])
+            nl = run(["--parallel", "--netlist", path])
+            regions = nl.stderr.count("IP Core: __cf_par_")
+            check(f"{name}: output identical", serial.stdout == par.stdout and
+                  serial.returncode == par.returncode == 0,
+                  f"serial_rc={serial.returncode} par_rc={par.returncode}")
+            if want_region:
+                check(f"{name}: region created", regions >= 1, f"{regions} regions")
+        finally:
+            os.unlink(path)
+
+    # 5. An FP reduction is NOT parallelized: folding partials would change the
+    #    rounding, and the feature must never alter a program's results.
+    fpsrc = ("#include <stdio.h>\n"
+             "int main(void){ int N = 3000; double acc = 0;\n"
+             "  for (int y = 0; y < N; y++) { for (int x = 0; x < 500; x++) acc += 1.0/(double)(x+1)+0.1*(double)y; }\n"
+             "  printf(\"acc=%.17g\\n\", acc); return 0; }\n")
+    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
+        f.write(fpsrc)
+        path = f.name
+    try:
+        a, b = run([path]), run(["--parallel", path])
+        nl = run(["--parallel", "--netlist", path])
+        check("fp reduction: output bit-identical", a.stdout == b.stdout)
+        check("fp reduction: not parallelized", nl.stderr.count("IP Core: __cf_par_") == 0)
+    finally:
+        os.unlink(path)
+
+    # 6. Loops that cannot be parallelized are skipped silently (still correct),
+    #    rather than turning --parallel into a compile error.
     cases = {
         "global store": (
+            "#include <stdio.h>\n"
             "static long g;\n"
             "int main(void){ int N=2000; for(int y=0;y<N;y++){ for(int x=0;x<100;x++) g += (y+x)&7; }"
             " printf(\"%ld\\n\", g); return 0; }\n",
@@ -78,15 +141,18 @@ def main():
             " printf(\"%ld %d\\n\", acc, g_hits); return 0; }\n",
             "writes shared state"),
     }
-    for name, (src, needle) in cases.items():
+    for name, (src, _needle) in cases.items():
         with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
             f.write(src)
             path = f.name
         try:
-            r = run(["--parallel", path])
-            got = (r.stderr + r.stdout)
-            check(f"rejects {name}", r.returncode != 0 and needle in got,
-                  got.strip().splitlines()[-1] if got.strip() else "no diagnostic")
+            serial = run([path])
+            par = run(["--parallel", path])
+            nl = run(["--parallel", "--netlist", path])
+            skipped = nl.stderr.count("IP Core: __cf_par_") == 0
+            check(f"{name}: skipped, not raced",
+                  par.returncode == 0 and serial.stdout == par.stdout and skipped,
+                  f"rc={par.returncode} regions={nl.stderr.count('IP Core: __cf_par_')}")
         finally:
             os.unlink(path)
 

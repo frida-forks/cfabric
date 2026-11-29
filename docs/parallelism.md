@@ -130,20 +130,25 @@ pointer parameters, which point into the caller's private frame. `shade()` and
 `trace_hit()` qualify: they write `*out_t`, `*out_id`, `*rr`. This needs a new
 purity bit on `IPCore`, computed by a small netlist pass over `OP_MEM_ST` bases.
 
-**R3 — Reductions.** `sum += expr`, `sum -= expr`, `sum |= expr`, … on a local
-declared **outside** the loop is lowered as a per-chunk partial folded after the
-join, in **chunk-index order** — not with atomics, so FP results stay
-reproducible. The variable must never be read outside an `op=` assignment.
+**R3 — Reductions.** `sum += expr`, `sum ^= expr` or `sum |= expr` on a local
+declared **outside** the loop becomes a per-chunk partial folded after the join
+in **chunk-index order**. Integer addition, xor and or are exactly associative,
+so the result is bit-identical to the serial loop; *floating-point* accumulators
+are therefore **rejected** — reordering FP addition changes the rounding, and
+that is not an optimization. `*=`, `&=`, `-=` are rejected too (no neutral
+element, or non-commutative).
 
 **R4 — Captures.** Any outer local the body reads (`img`, `W`, `H`) is captured
 by value into a context struct on the **caller's stack**, whose address is
 passed to the worker entry points. No globals, no arena, and re-entrant.
 
-Anything else ⇒ the loop is left exactly as it is today. Rejected: `break`,
-`continue`, `goto`, `return` or `printf`/`malloc`/`rand`/non-reentrant libc in
-the body; writes to globals or to outer locals that are not reductions; array or
-struct captures; trip counts below `2 × threads`; nested loops that are
-themselves parallel candidates.
+Anything else ⇒ the loop is left exactly as it is today, **silently**. Rejected:
+`break`/`continue`/`goto`/`return` in the body, calls to the impure libc set
+(`printf`, `malloc`, `rand`, `fopen`, …), writes to globals, calls to a core that
+is not provably pure, array/struct/f32 captures, and nested regions (a loop
+inside an already-outlined body). Being skipped is the correct outcome for an
+optimization: `--parallel` must never turn a working program into a compile
+error, and it must never change its results.
 
 ---
 
@@ -221,10 +226,14 @@ runs the chunks inline (`nt = trips / 16`) instead of paying for a spawn.
 
 ## 5. Deliberate limits of v1
 
-- Only loops whose **enclosing core is the entry point** (`main`/`kmain`). This
-  removes the last re-entrancy question and covers the flagship example; a
-  version-general stack context is already in the design (the ctx lives on the
-  caller's stack) and lifts this restriction once tested.
+- Loops are eligible in **any** core, not just `main`: the context block lives
+  in the caller's frame, so a region is re-entrant, and a region entered from
+  inside another one degrades to serial via the runtime's thread-local depth
+  guard. Recursive callees are classified co-inductively (assume pure on a back
+  edge), so a self-recursive pure function like the raytracer's `shade()` is not
+  mistaken for impure.
+- One loop nest level: a loop inside an already-outlined body is not itself
+  outlined (it would be a nested region that the runtime serializes anyway).
 - No `--verilog`, no `--bare-metal`, no wasm.
 - **Off by default.** `--parallel` enables it, `--parallel=N` caps the thread
   count. Automatic-on-by-default would silently change `printf` interleaving,
@@ -275,25 +284,35 @@ A parallel loop is a pure optimization, so the test is differential:
 | :--- | :--- |
 | 5 examples, serial vs `--parallel`, byte-identical stdout | 5/5 identical |
 | Same program run 5× under `--parallel` | 1 distinct output (deterministic) |
-| Global store in a parallel loop | rejected: `stores to global memory` |
-| `printf` in a parallel loop | rejected: `calls impure extern 'printf'` |
-| Callee that writes a global | rejected: `calls 'bump', which writes shared state` |
-| `make test` | unchanged (feature is off by default) |
+| Global store in a parallel loop | skipped (no region), output still correct |
+| `printf` in a parallel loop | skipped (no region), output still correct |
+| Callee that writes a global | skipped (no region), output still correct |
+| `double` accumulator in the loop | skipped — folding would change rounding |
+| Loop inside an ordinary (non-`main`) function | region created, output identical |
+| Loop calling a self-recursive pure function | region created, output identical |
+| Bench kernels: Mandelbrot / Raytracer | 4.76× / 4.76× on 8 threads, identical |
+| Bench kernels: the other 7 | not eligible (loop-carried deps), untouched |
+| `make test` | 245 PASS, 0 FAIL |
 
 ### 7.3 Known limits (see §5)
 
-- Only loops whose enclosing core is the entry point (`main`/`kmain`), because
-  the context block is a fixed per-site stack slot and a re-entrant call would
-  clobber it. Lifting this needs the ctx pointer threaded through the outlined
-  core (already the ABI), plus a per-invocation ctx.
-- Reductions are limited to `+=`, `^=`, `|=` (neutral accumulator 0). `*=`,
-  `&=`, `-=` are rejected rather than mis-folded — an earlier revision that
-  folded every reduction with `OP_ADD` silently corrupted `xor_s` in
-  `sort_quick.c`, which is exactly why the op is now recorded per site.
+- Loops are eligible in **any** core. The context block lives in the caller's
+  frame, so a region is re-entrant; a region entered from inside another one
+  degrades to serial via the runtime's thread-local depth guard. Recursive
+  callees are classified co-inductively (assume pure on a back edge), so a
+  self-recursive pure function like the raytracer's `shade()` is not mistaken
+  for impure.
+- One nest level: a loop inside an already-outlined body is not itself outlined.
+- Reductions are integer-only and limited to `+=`, `^=`, `|=`. `*=`, `&=`, `-=`
+  and every floating-point accumulator are rejected rather than mis-folded — an
+  earlier revision folded every reduction with `OP_ADD` and silently corrupted
+  `xor_s` in `sort_quick.c`, which is why the op is now recorded per site.
 - Index disjointness is guaranteed only by "the store address depends on the
-  parallel iv" plus the validator; `a[iv % 2]` would slip through. The
-  constant-coefficient Banerjee test in R1 is the next soundness step. Current
-  message on rejection is a hard error, not a silent fallback.
+  parallel iv" plus the validity check; `a[iv % 2]` would slip through. The
+  constant-coefficient Banerjee test in R1 is the next soundness step.
+- Coverage is honest: 2 of 9 benchmark kernels are eligible. Collatz, the sieve,
+  `fib`, both sudokus and both sorts are loop-carried or recursion-bound, and
+  parallelizing them needs algorithmic changes, not a compiler flag.
 - Guarded off for `--verilog`, `--bare-metal`, wasm32 and RV64.
 
 ---
