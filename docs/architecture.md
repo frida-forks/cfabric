@@ -260,6 +260,16 @@ and a nested instance takes a private anonymous mapping switched by `mprotect`
 instead. `mprotect` cannot make a `MAP_JIT` region executable afterwards, hence
 the two strategies rather than one. `CF_JIT_TRACE=1` prints which was chosen.
 
+### The host libraries must actually be loaded
+
+Most of the libc/libm surface is reached through `dlsym(RTLD_DEFAULT, …)`, not
+through direct linker references. GNU ld's default `--as-needed` therefore
+dropped `libm` from the Linux binary: the compiler never names a libm symbol, so
+the dependency looked unused, and a gcc-built `cfabric` failed at JIT time with
+`cf_resolve: MISS 'sin'`. The Linux `LDFLAGS`/`LIB_LDFLAGS` in the `Makefile`
+pass `-Wl,--no-as-needed` so `libm` (and `libdl`) stay `NEEDED`; macOS does not
+use `--as-needed` and is unaffected.
+
 ### It runs
 
 A self-hosted CFabric compiles, links and runs: one command builds the compiler

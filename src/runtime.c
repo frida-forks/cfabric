@@ -33,8 +33,11 @@ CFState g_cf;
 /* How this process's own JIT slab is mapped:
  *   1 = MAP_JIT (Apple silicon: W^X is switched per thread by the platform
  *       toggle), 0 = plain anonymous mapping switched by mprotect.
- * The second form is what a *nested* JIT needs -- see cf_fabric_init(). */
+ * The second form is what a *nested* JIT needs -- see cf_fabric_init().
+ * Only the Darwin toggle path reads it; Linux always uses mprotect. */
+#if CF_ABI_DARWIN
 static int s_slab_is_mapjit = 1;
+#endif
 
 int cf_fabric_init(void) {
     if (g_cf.jit_slab_base != NULL) {

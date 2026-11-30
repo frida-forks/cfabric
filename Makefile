@@ -43,8 +43,11 @@ ifeq ($(UNAME_S),Darwin)
 else
     LIB_TARGET     := libcfabric.so
     CFLAGS         += -fPIC -D_GNU_SOURCE
-    LDFLAGS        := -ldl -lm
-    LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -ldl -lm
+    # Keep libm/libdl as NEEDED even though the compiler itself only reaches
+    # them through dlsym: with GNU ld's default --as-needed they were dropped,
+    # so a gcc-built cfabric could not resolve sin/cos/... at JIT time.
+    LDFLAGS        := -Wl,--no-as-needed -ldl -lm
+    LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -Wl,--no-as-needed -ldl -lm
 endif
 
 .PHONY: all lib x64 clean test check asan size fuzz bench bench-rv64 bench-wasm bench-wasm-cfabric \

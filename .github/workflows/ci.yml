@@ -24,9 +24,11 @@ jobs:
       - name: Full test suite
         run: make test
 
-  # Portability gate.  The Linux paths in src/ are written but were never
-  # exercised by any automation, so this job exists to keep them compiling and
-  # to run the portable subset of the differential suite.
+  # Portability gate.  The Linux paths in src/ are exercised here: the warning
+  # gate uses clang (the same compiler as the macOS job), and a second build
+  # with the default Linux toolchain (gcc) keeps that path -- including libm
+  # resolution through dlsym -- honest.  Both binaries run the differential
+  # suite, and the curated portable subset runs against the gcc build.
   #
   # It deliberately runs a curated list rather than `make test`: several suites
   # are macOS-only by design (TIGR/Juggler Cocoa hosts, `--link`, `va_list`,
@@ -45,7 +47,7 @@ jobs:
           clang --version
 
       - name: Build with warnings as errors
-        run: make check
+        run: make CC=clang check
 
       - name: Differential suite (native)
         run: python3 tests/run_tests.py
@@ -54,6 +56,15 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends nodejs
           python3 tests/run_tests.py --wasm
+
+      # gcc is the default toolchain on Linux and does not share clang's
+      # warning set, but its binary still has to link libm for dlsym to find
+      # sin/cos/... at JIT time (see -Wl,--no-as-needed in the Makefile).
+      - name: Default toolchain (gcc) smoke build
+        run: |
+          make clean
+          make CC=gcc
+          python3 tests/run_tests.py
 
       - name: Portable test subset
         run: |

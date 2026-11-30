@@ -52,7 +52,7 @@ def main():
 
         # --stats: the telemetry line the benchmarks/README quote.
         r = run([CF, "--stats", src])
-        m = re.search(r"\[CFabric ARM64\] compile=([\d.]+) us .*?nodes=(\d+) "
+        m = re.search(r"\[CFabric (?:ARM64|x86-64)\] compile=([\d.]+) us .*?nodes=(\d+) "
                       r"live=(\d+) dead=(\d+) fold=(\d+)", r.stderr)
         ok = m is not None and int(m.group(2)) >= int(m.group(3))
         print(f"  [{'PASS' if ok else 'FAIL'}] --stats: "

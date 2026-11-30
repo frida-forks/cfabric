@@ -301,7 +301,8 @@ list, and the M1/M2/M3 path (varargs → linker → port).
 ## Testing & Verification
 
 ```sh
-make && make x64
+make && make x64   # macOS: native ARM64 plus the x86-64/Rosetta slice
+make check         # rebuild warning-clean under -Wall -Wextra -Werror
 make test   # ARM64 + x86-64 + Wasm differential suites vs clang -O2 (26 programs
             # each), libcfabric, Verilator RTL lint, QEMU boot tests, the RV64
             # bare-metal suite, Game Boy (blargg/acid2) + headless browser demo,
@@ -314,6 +315,28 @@ make bench-doom      # the same matrix on doomgeneric (82 TUs); needs DOOM_SRC=
 make bench-rv64  # CFabric vs GCC vs Clang on RV64, bare-metal under QEMU
 make bench-examples  # examples/ end-to-end: compile + execution on all three ISAs
 make bench-par       # CFabric --parallel vs gcc -O3 -fopenmp, kernel by kernel
+```
+
+CI (`.github/workflows/ci.yml`) runs two gates: the full macOS matrix above, and
+a Linux portability gate on `ubuntu-latest`. The Linux job builds with clang
+under `-Werror`, runs the native and Wasm differential suites, then rebuilds
+with the default Linux toolchain (`gcc`) and re-runs the differential suite,
+followed by a curated portable subset (`test_boundaries`,
+`test_correctness_fixes`, `test_2d_arrays`, `test_ffi_surface`,
+`test_include_limits`, `test_pp_lines`, `test_many_locals`, `test_tooling`).
+Suites that are macOS-only by design (TIGR/Juggler Cocoa hosts, `--link`,
+`va_list`, the Rosetta x86-64 slice) and those needing optional tools (QEMU,
+Verilator, Chromium, SDL2) are deliberately excluded, so a missing tool is never
+mistaken for a pass.
+
+On a Linux box the same sequence is:
+
+```sh
+make CC=clang check            # the Makefile defaults CC to cc; override it
+python3 tests/run_tests.py
+python3 tests/run_tests.py --wasm
+make clean && make CC=gcc      # default Linux toolchain smoke build
+python3 tests/run_tests.py
 ```
 
 See [`docs/architecture.md`](docs/architecture.md) for the IR, native tri-ISA register partition, and lowering specification, [`docs/performance.md`](docs/performance.md) for full CFabric vs. GCC, TinyCC and Clang benchmarks, [`docs/parallelism.md`](docs/parallelism.md) for automatic loop parallelization, and [`docs/copy-and-patch.md`](docs/copy-and-patch.md) for how CFabric relates to copy-and-patch compilation.
