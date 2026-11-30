@@ -1,6 +1,0 @@
-{
-  "name": "cfabric-gameboy-web",
-  "private": true,
-  "type": "module",
-  "description": "Browser front end for the CFabric-compiled Game Boy core"
-}
