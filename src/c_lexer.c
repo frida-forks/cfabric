@@ -431,6 +431,12 @@ static void inject_virtual_header(const char *hdr) {
                 "extern int usleep(unsigned int);\n"
                 "extern int getpid(void);\n"
             );
+#ifdef __APPLE__
+            /* Reached by a CFabric-compiled runtime.c, which has no <__APPLE__>
+             * and so cannot include <libkern/OSCacheControl.h> itself.  Darwin's
+             * symbol, declared only when CFabric was built there. */
+            pp_emit_str("extern void sys_icache_invalidate(void *, size_t);\n");
+#endif
         }
     } else if (strcmp(hdr, "fcntl.h") == 0) {
         if (!s_vhdr_seen[9]) {
@@ -531,10 +537,17 @@ static void inject_virtual_header(const char *hdr) {
 #endif
             define_macro("RTLD_NEXT", "((void *)-1)");
             pp_emit_str(
+                "typedef struct {\n"
+                "    const char *dli_fname;\n"
+                "    void       *dli_fbase;\n"
+                "    const char *dli_sname;\n"
+                "    void       *dli_saddr;\n"
+                "} Dl_info;\n"
                 "extern void *dlopen(const char *, int);\n"
                 "extern void *dlsym(void *, const char *);\n"
                 "extern char *dlerror(void);\n"
                 "extern int dlclose(void *);\n"
+                "extern int dladdr(const void *, Dl_info *);\n"
             );
         }
     } else if (strcmp(hdr, "pthread.h") == 0) {

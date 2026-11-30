@@ -48,7 +48,13 @@
 #define BM_RV64_MAX_HARTS   8
 
 #define JIT_BUF_SIZE      4194304   /* 4 MB executable JIT fabric slab */
-#define DATA_ARENA_SIZE   16777216  /* 16 MB lazy-paged global/static data arena */
+#define DATA_ARENA_SIZE   67108864  /* 64 MB lazy-paged global/static data arena
+                                     * (address space only: untouched pages are
+                                     * never faulted in, and it is zero-filled by
+                                     * mmap).  A Doom link uses ~460 KB; 16 MB was
+                                     * too small for a program that is itself a
+                                     * compiler -- CFabric's own 16 TUs need 19.2 MB,
+                                     * most of it g_cf. */
 
 #define WIRE_NONE         0xFFFFu
 #define REG_NONE          0xFFu
@@ -622,6 +628,9 @@ void     cf_fabric_flush_icache(void *ptr, size_t len);
 /* --- Separate compilation / link mode (CLI_LINK) --- */
 void     cf_link_begin(void);
 int      cf_link_active(void);
+/* 1 while cf_link_finalize() is patching: emit-time resolution defers to a
+ * relocation, but the finalizer must still be able to bind host libc. */
+int      cf_link_resolving(void);
 uint32_t cf_link_data_end(void);
 uint32_t cf_link_reloc_count(void);
 void     cf_link_set_data_end(uint32_t end);

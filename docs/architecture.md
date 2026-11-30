@@ -219,3 +219,50 @@ On a target with no host libc -- wasm, `--bare-metal`, Verilog -- these function
 resolve to nothing, and the emit stage reports
 `unresolved external symbol 'X' (not available for this target)` rather than
 emitting a call to address 0.
+
+## 9. Linking, the nested JIT, and self-hosting
+
+CFabric can compile its own sources: **16 of 16 translation units** compile with
+no shim against the virtual headers alone, and they *link* in a single process
+(611 KB of code, ~2.5 K relocations, 0 undefined symbols). Running that result
+still fails — see the last paragraph.
+
+Two rules came out of it, both fixing defects that were invisible while the
+only multi-TU program was Doom.
+
+### Emit-time resolution defers; the finalizer binds
+
+While a link is in progress, an extern reference is **never** bound to the host
+at emission time. It becomes a relocation, and `cf_link_finalize()` resolves it
+from the link table first and from the host second. The old behaviour — bind from
+the host during emit — is wrong for a multi-TU program: a reference to a symbol a
+*later* translation unit defines binds to the host's copy of that name, silently
+mixing two programs. Self-hosting exposed it starkly: every `cf_*` internal of
+the JIT'd compiler bound to the compiler that was running it, so the inner
+instance shared the host's `g_cf` and emitted over the host's own code (SIGBUS on
+the first real link).
+
+The visible cost on Doom is +1,920 B of code (1,034,892 → 1,036,812) and 2,574 →
+3,034 relocations, because library calls now go through the patch sequence; all
+six frame hashes are unchanged. `cf_link_resolving()` lets the finalizer bypass
+the deferral so libc can still bind.
+
+### A nested JIT must not use the platform write-protect toggle
+
+On Apple silicon the W^X toggle (`pthread_jit_write_protect_np`) is per-thread but
+applies to *every* `MAP_JIT` region in the process, so it cannot nest: when a
+JIT-compiled compiler enables writing, the region containing the code that is
+executing loses execute permission. `cf_fabric_init()` therefore asks `dladdr()`
+whether its own code belongs to a loaded image — it does not, for emitted code —
+and a nested instance takes a private anonymous mapping switched by `mprotect`
+instead. `mprotect` cannot make a `MAP_JIT` region executable afterwards, hence
+the two strategies rather than one. `CF_JIT_TRACE=1` prints which was chosen.
+
+### Still failing
+
+The JIT'd compiler starts, initialises its own fabric (own slab, own 64 MB data
+arena), and dies on its first real compilation by branching into the stack. That
+is a defect in the nested call graph, not in capacity or in the frontend, and it
+needs its own investigation. The reproduction is one command:
+
+    ./cfabric --link -Isrc -Iinclude src/*.c -- /tmp/prog.c

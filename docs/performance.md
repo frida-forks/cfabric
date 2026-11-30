@@ -321,7 +321,7 @@ normal executable, so their wall time includes assembling, object I/O and linkin
 | :--- | ---: | ---: | ---: | ---: |
 | Wall clock (ms) | **126.9** | 10,886.4 | 446.5 | 3,775.5 |
 | In-process pipeline (ms) | **122.8** | n/a | n/a | n/a |
-| Generated code (B) | 1,034,892 | **223,396** | 441,556 | 270,836 |
+| Generated code (B) | 1,036,812 | **223,396** | 441,556 | 270,836 |
 | Executable (B) | n/a (JIT) | 583,400 | 790,336 | **567,048** |
 
 Two things change at this scale. First, CFabric's process overhead disappears into

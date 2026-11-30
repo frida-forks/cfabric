@@ -76,9 +76,9 @@ Measured on doomgeneric:
 | | |
 |---|---|
 | TUs linked | **82** (80 engine + headless port + driver) |
-| code | 1,034,892 B |
+| code | 1,036,812 B |
 | data | 460,000 B |
-| cross-TU relocations patched | **2,574** |
+| cross-TU relocations patched | **3,034** |
 | undefined symbols | **0** |
 | link+compile time | ~0.12 s for all 82 TUs (fastest of 5) |
 

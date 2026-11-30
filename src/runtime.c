@@ -11,8 +11,23 @@
 #include <sys/mman.h>
 #include <dlfcn.h>
 #include <pthread.h>
-#include <stdatomic.h>
 #include <unistd.h>
+
+/* Is the *target* Darwin?
+ *
+ * CFabric emits code for the host it was built on, but it deliberately does not
+ * predefine __APPLE__: third-party code would then take its Apple paths and want
+ * SDK headers CFabric cannot virtualise (TIGR asks for TargetConditionals.h).
+ * It does predefine __CFABRIC__, which is what a self-compiled copy of this file
+ * sees -- and since the JIT paths below are compiled into CFabric when CFabric
+ * itself is built on Darwin, taking them is correct there too.  A CFabric built
+ * on another host would need its own branch (and would fail to compile here
+ * rather than silently emit a call that does not exist). */
+#if defined(__APPLE__) || defined(__CFABRIC__)
+#define CF_TARGET_DARWIN 1
+#else
+#define CF_TARGET_DARWIN 0
+#endif
 
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
@@ -28,16 +43,37 @@ static mach_timebase_info_data_t g_timebase;
 /* Master static compiler state in .bss (zero malloc in pipeline) */
 CFState g_cf;
 
+/* How this process's own JIT slab is mapped:
+ *   1 = MAP_JIT (Apple silicon: W^X is switched per thread by the platform
+ *       toggle), 0 = plain anonymous mapping switched by mprotect.
+ * The second form is what a *nested* JIT needs -- see cf_fabric_init(). */
+static int s_slab_is_mapjit = 1;
+
 int cf_fabric_init(void) {
     if (g_cf.jit_slab_base != NULL) {
         return 0;
     }
 
+#if CF_TARGET_DARWIN
+    /* Are we ourselves JIT-compiled (a self-hosted CFabric)?
+     *
+     * dladdr() answers this: emitted code is not part of any loaded image, so it
+     * returns 0 for it.  That matters because the platform's write-protect
+     * toggle is process-wide per thread: an inner write-enable would revoke
+     * execute permission from the very code that is running, which is an
+     * immediate SIGBUS.  mprotect has no such global state, so a nested JIT
+     * takes a private mapping instead. */
+    Dl_info self_info;
+    int have_self = dladdr((void *)(uintptr_t)&cf_fabric_init, &self_info);
+    s_slab_is_mapjit = (have_self != 0);
+#endif
+
     /* 1. Allocate 4 MB executable JIT fabric slab */
-#if defined(__APPLE__) && defined(__aarch64__)
+#if CF_TARGET_DARWIN
     void *jit = mmap(NULL, JIT_BUF_SIZE,
-                     PROT_READ | PROT_WRITE | PROT_EXEC,
-                     MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+                     s_slab_is_mapjit ? (PROT_READ | PROT_WRITE | PROT_EXEC)
+                                      : (PROT_READ | PROT_WRITE),
+                     MAP_PRIVATE | MAP_ANON | (s_slab_is_mapjit ? MAP_JIT : 0), -1, 0);
 #else
     void *jit = mmap(NULL, JIT_BUF_SIZE,
                      PROT_READ | PROT_WRITE,
@@ -59,6 +95,17 @@ int cf_fabric_init(void) {
     }
     g_cf.data_arena = (uint8_t *)data;
 
+    if (getenv("CF_JIT_TRACE")) {
+#if CF_TARGET_DARWIN
+        fprintf(stderr, "[jit] slab=%p data_arena=%p (%s; own code %s)\n",
+                (void *)g_cf.jit_slab_base, (void *)g_cf.data_arena,
+                s_slab_is_mapjit ? "MAP_JIT + toggle" : "private + mprotect",
+                have_self ? "in a loaded image" : "JIT-compiled");
+#else
+        fprintf(stderr, "[jit] slab=%p data_arena=%p (mprotect)\n",
+                (void *)g_cf.jit_slab_base, (void *)g_cf.data_arena);
+#endif
+    }
 #if defined(__APPLE__)
     mach_timebase_info(&g_timebase);
 #endif
@@ -66,23 +113,35 @@ int cf_fabric_init(void) {
 }
 
 void cf_fabric_write_enable(void) {
-#if defined(__APPLE__) && defined(__aarch64__)
-    pthread_jit_write_protect_np(0);
-#else
-    mprotect(g_cf.jit_slab_base, JIT_BUF_SIZE, PROT_READ | PROT_WRITE);
+#if CF_TARGET_DARWIN
+    /* A MAP_JIT slab is switched by the platform toggle -- mprotect cannot make
+     * it executable afterwards (empirically: the code then faults on entry).  A
+     * private slab (nested JIT) must not use the toggle at all, because it is
+     * process-wide per thread. */
+    if (s_slab_is_mapjit) {
+        pthread_jit_write_protect_np(0);
+        return;
+    }
 #endif
+    mprotect(g_cf.jit_slab_base, JIT_BUF_SIZE, PROT_READ | PROT_WRITE);
 }
 
 void cf_fabric_exec_enable(void) {
-#if defined(__APPLE__) && defined(__aarch64__)
-    pthread_jit_write_protect_np(1);
-#else
-    mprotect(g_cf.jit_slab_base, JIT_BUF_SIZE, PROT_READ | PROT_EXEC);
+#if CF_TARGET_DARWIN
+    if (s_slab_is_mapjit) {
+        pthread_jit_write_protect_np(1);
+        return;
+    }
 #endif
+    mprotect(g_cf.jit_slab_base, JIT_BUF_SIZE, PROT_READ | PROT_EXEC);
 }
 
 void cf_fabric_flush_icache(void *ptr, size_t len) {
-#if defined(__APPLE__) && defined(__aarch64__)
+#if CF_TARGET_DARWIN && (defined(__aarch64__) || defined(__riscv))
+    /* Split I/D caches: the written range has to be invalidated, and Darwin's
+     * call is the platform one.  It is declared by <libkern/OSCacheControl.h>
+     * above for a native build and by the virtual <unistd.h> for a
+     * CFabric-compiled one. */
     sys_icache_invalidate(ptr, len);
 #elif defined(__aarch64__) || defined(__riscv)
     __builtin___clear_cache((char *)ptr, (char *)ptr + len);
@@ -116,8 +175,8 @@ int64_t cf_now_ns(void) {
 #define CF_PAR_MIN_PER_THR  16   /* below this, run the region inline */
 
 static pthread_t      s_par_tids[CF_PAR_MAX_THREADS];
-static pthread_mutex_t s_par_lock = PTHREAD_MUTEX_INITIALIZER;
-static _Thread_local int s_par_depth;
+static pthread_mutex_t s_par_lock = PTHREAD_MUTEX_INITIALIZER;      /* region owner */
+static pthread_mutex_t s_par_next_lock = PTHREAD_MUTEX_INITIALIZER; /* chunk ticket */
 
 static struct {
     cf_par_fn fn;
@@ -125,8 +184,14 @@ static struct {
     void     *ctx;
 } s_par_job;
 
-static atomic_int s_par_next;
-static int        s_par_cap;     /* 0 = use all online CPUs */
+/* The ticket counter and the nesting state used to be `atomic_int` and
+ * `_Thread_local`.  Both are C11, and a mutex is all this needs: the counter is a
+ * single int incremented between chunks (never held across user code), and the
+ * nesting check is already answered by s_par_lock -- a thread that is inside a
+ * region either owns the lock or watches someone else own it, so its trylock
+ * fails either way and the nested region runs inline. */
+static int s_par_next;
+static int s_par_cap;     /* 0 = use all online CPUs */
 
 void cf_set_par_threads(int n) { s_par_cap = (n > 0) ? n : 0; }
 
@@ -140,31 +205,38 @@ int cf_hw_threads(void) {
     return s_cached;
 }
 
+static int cf_par_take_chunk(void) {
+    pthread_mutex_lock(&s_par_next_lock);
+    int c = s_par_next++;
+    pthread_mutex_unlock(&s_par_next_lock);
+    return c;
+}
+
 static void *cf_par_worker(void *arg) {
     (void)arg;
-    s_par_depth++;
     for (;;) {
-        int c = atomic_fetch_add_explicit(&s_par_next, 1, memory_order_relaxed);
+        int c = cf_par_take_chunk();
         if ((int64_t)c >= s_par_job.nchunks) break;
         s_par_job.fn((int64_t)c, s_par_job.nchunks, s_par_job.ctx);
     }
-    s_par_depth--;
     return NULL;
 }
 
 void cf_run_parallel(cf_par_fn fn, int nchunks, void *ctx, int64_t trips) {
     if (!fn || nchunks <= 0) return;
 
-    /* Nested region, or too little work to pay for a spawn: run inline. */
+    /* Too little work to pay for a spawn: run inline. */
     int hw = cf_hw_threads();
     int nt  = (int)(trips / CF_PAR_MIN_PER_THR);
     if (nt > nchunks) nt = nchunks;
     if (nt > hw)      nt = hw;
-    if (s_par_depth > 0 || nt <= 1) {
+    if (nt <= 1) {
         for (int c = 0; c < nchunks; c++) fn((int64_t)c, (int64_t)nchunks, ctx);
         return;
     }
-    /* Another host thread owns a region: degrade instead of deadlocking. */
+    /* A region is already running -- this thread is inside it (owner), or
+     * another host thread is (nested region from a caller).  Degrade to inline
+     * rather than deadlock or spawn a second wave. */
     if (pthread_mutex_trylock(&s_par_lock) != 0) {
         for (int c = 0; c < nchunks; c++) fn((int64_t)c, (int64_t)nchunks, ctx);
         return;
@@ -173,7 +245,7 @@ void cf_run_parallel(cf_par_fn fn, int nchunks, void *ctx, int64_t trips) {
     s_par_job.fn      = fn;
     s_par_job.nchunks = nchunks;
     s_par_job.ctx     = ctx;
-    atomic_store_explicit(&s_par_next, 0, memory_order_relaxed);
+    s_par_next        = 0;   /* no worker from the previous region is alive */
 
     int spawned = 0;
     for (int i = 0; i < nt - 1; i++) {
@@ -211,6 +283,22 @@ void cf_die(int line, const char *fmt, ...) {
 }
 
 static void *cf_resolve_internal(const char *name, int loud) {
+    /* 0. Link mode: only the program's *own* symbols may bind at emit time.
+     *
+     * Binding to the host here is wrong for a multi-translation-unit program: a
+     * reference to a symbol that a *later* translation unit defines would bind
+     * to the host's copy of that name instead, and the link would silently mix
+     * two programs.  Self-hosting CFabric is what exposed it -- every cf_*
+     * internal resolved to the running compiler's own copy, so the JIT'd
+     * compiler shared the host's g_cf and overwrote the host's code.
+     *
+     * Everything not yet published becomes a relocation, and cf_link_finalize()
+     * resolves it from the link table, falling back to the host for libc.  A
+     * miss here is therefore normal, not an error, so nothing is printed. */
+    if (cf_link_active() && !cf_link_resolving()) {
+        return cf_link_lookup(name);
+    }
+
     /* 1. Check host-registered symbols from cf_add_symbol() */
     for (uint32_t i = 0; i < g_cf.user_sym_count; i++) {
         if (strcmp(g_cf.user_syms[i].name, name) == 0) {
@@ -409,11 +497,17 @@ static void link_patch_mov64(uint32_t off, uint64_t addr) {
     }
 }
 
+/* Set while cf_link_finalize() is patching: the host fallback must be available
+ * then, even though the link is still active. */
+static int s_link_resolving;
+int cf_link_resolving(void) { return s_link_resolving; }
+
 /* Resolve every recorded reference and patch it.  Returns the number of
  * symbols that are still undefined (0 = the program is fully linked). */
 int cf_link_finalize(void) {
     int64_t fin_t0 = cf_now_ns();
     int unresolved = 0;
+    s_link_resolving = 1;   /* allow the host fallback for libc symbols */
     for (uint32_t i = 0; i < s_link.reloc_count; i++) {
         CfLinkReloc *r = &s_link.relocs[i];
         void *addr = cf_link_lookup(r->name);
@@ -425,6 +519,7 @@ int cf_link_finalize(void) {
         }
         link_patch_mov64(r->patch_off, (uint64_t)(uintptr_t)addr);
     }
+    s_link_resolving = 0;
     if (link_trace_enabled()) {
         fprintf(stderr, "[link] finalize %.3f ms, %u symbols, %u relocs\n",
                 (double)(cf_now_ns() - fin_t0) / 1e6,

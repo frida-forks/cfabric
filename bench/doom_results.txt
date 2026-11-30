@@ -6,5 +6,5 @@ Doom matrix: 82 translation units, /tmp/doomsrc2
 | :--- | ---: | ---: | ---: | ---: |
 | Wall clock (ms) | **126.9** | 10886.4 | 446.5 | 3775.5 |
 | In-process pipeline (ms) | **122.8** | n/a | n/a | n/a |
-| Generated code (B) | **1034892** | 223396 | 441556 | 270836 |
+| Generated code (B) | **1036812** | 223396 | 441556 | 270836 |
 | Executable (B) | n/a (JIT) | 583400 | 790336 | 567048 |
