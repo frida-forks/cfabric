@@ -320,6 +320,13 @@ leaving only a call behind -- had the same effect, so something about that
 function's shape is fragile in the emitted code.  The change was reverted rather
 than shipped half-verified; the construct stays a crash until that is understood.
 
+One measured property narrows it further: under lldb the same run *succeeds*
+(exit 0, correct output).  A crash that depends on the debugger's memory layout
+is not deterministic bad codegen -- it is an uninitialised or out-of-bounds
+access whose outcome depends on addresses, which is a second reason the change
+could not ship, and it points the next investigation at the emitted code's
+address arithmetic rather than at the ternary logic itself.
+
 ### Pointer arithmetic crashes the JIT'd compiler
 
 `p = arr + 2;` (pointer plus integer, `arr` an array) makes a *self-hosted*
