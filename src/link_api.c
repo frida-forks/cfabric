@@ -100,9 +100,15 @@ int cf_link_files(const char *const *paths, int n,
     g_cf.inc_dir_count = 0;
     for (int i = 0; i < n_inc; i++) {
         if (g_cf.inc_dir_count >= MAX_INC_DIRS || !inc_dirs[i]) break;
-        strncpy(g_cf.inc_dirs[g_cf.inc_dir_count], inc_dirs[i],
-                sizeof(g_cf.inc_dirs[0]) - 1);
-        g_cf.inc_dirs[g_cf.inc_dir_count][sizeof(g_cf.inc_dirs[0]) - 1] = '\0';
+        /* The CLI passes CFabric's own g_cf.inc_dirs back in here, so the
+         * source may be the destination: strncpy with identical pointers is
+         * overlapping-copy UB (AddressSanitizer aborts on it).  Same pointer
+         * means the slot already holds the string. */
+        if (inc_dirs[i] != g_cf.inc_dirs[g_cf.inc_dir_count]) {
+            strncpy(g_cf.inc_dirs[g_cf.inc_dir_count], inc_dirs[i],
+                    sizeof(g_cf.inc_dirs[0]) - 1);
+            g_cf.inc_dirs[g_cf.inc_dir_count][sizeof(g_cf.inc_dirs[0]) - 1] = '\0';
+        }
         g_cf.inc_dir_count++;
     }
     g_cf.cli_def_count = 0;
