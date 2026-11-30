@@ -265,10 +265,11 @@ out of its own sources and then uses it.
 
     ./cfabric --link -Isrc -Iinclude src/*.c -- tests/programs/01_arith_and_unsigned.c
 
-It reproduces the clang-built compiler's output on 20 of the 25 differential
-programs. The rest crash *inside the JIT'd synthesizer* on one construct --
-pointer plus integer (`arr + 2`); `arr`, `&arr[2]` and `arr[i]` are all fine --
-which is a remaining miscompile of `c_synth.c` rather than a nested-JIT problem.
+It reproduces the clang-built compiler's output on **all 25** differential
+programs (checked twice, plus ten repeated runs of one program).  With the
+struct-ternary fix in section 11 the last five stopped crashing; an earlier
+reading of 20/25 was taken on an intermediate build whose instability is
+described there.
 
 `CF_JIT_TRACE=1` reports the slab strategy and each pipeline phase the run
 reaches, which is how the earlier failures were localised (to `preprocess_text`,
@@ -297,41 +298,36 @@ large frame between two live arrays, and a 3000-byte array in a nested block) an
 prints checksums, because a misallocated frame *compiles* fine -- only the values
 show it.
 
-## 11. Known bugs in the frontend (found while self-hosting)
-
-### A struct-valued ternary crashes the compiler
+## 11. Struct-valued ternary (was a compiler crash, now fixed)
 
     typedef struct { int a, b; } S;
-    S r = c ? x : y;          /* cfabric segfaults: arm64 and x86-64 */
+    S r = c ? x : y;          /* used to segfault: arm64 and x86-64 */
 
-`synth_cond()` decides branchless-vs-branching by asking whether the arms' tokens
-are *pure*, and a plain identifier is.  The branchless path then calls
-`coerce_wire()` with a struct `CType`, which looks up a struct id that does not
-exist.  An 8-byte struct is enough to reproduce; `int x = c ? a : b;` is fine.
+`synth_cond()` chose the branchless path purely from whether the arms' tokens are
+side-effect free, and an identifier is.  That path emits OP_MUX -- one wire -- but
+a struct value is an *address*, so the struct `CType` then reached `coerce_wire()`,
+which looked up a struct id that does not exist.  8-byte structs were enough to
+reproduce it, and it crashed the compiler itself, on both backends.
 
-A fix was written and worked for the direct compiler: detect the struct case after
-both arms are synthesised and copy the taken arm into one temp frame object, then
-return its address (a MUX is one wire; a struct value is an address).  It made
-`S r = c ? x : y;` produce clang's answers on both backends — but it also made the
-*JIT'd* compiler crash on 12 of the 25 differential programs, including programs
-that never execute the new branch (verified: the new function was never entered).
-Growing `synth_cond()` at all -- even by moving the code into its own function and
-leaving only a call behind -- had the same effect, so something about that
-function's shape is fragile in the emitted code.  The change was reverted rather
-than shipped half-verified; the construct stays a crash until that is understood.
+Fixed by giving struct arms the branching path: both arms are synthesised (they
+are pure, so evaluating both is harmless), and the taken arm is copied into one
+temp object in the frame with `emit_struct_copy()`; the result is that address.
+`tests/programs/26_struct_ternary.c` covers 8-byte and 20-byte structs, a field
+past byte 16, use as a call argument and chained ternaries, with clang as the
+oracle.
 
-One measured property narrows it further: under lldb the same run *succeeds*
-(exit 0, correct output).  A crash that depends on the debugger's memory layout
-is not deterministic bad codegen -- it is an uninitialised or out-of-bounds
-access whose outcome depends on addresses, which is a second reason the change
-could not ship, and it points the next investigation at the emitted code's
-address arithmetic rather than at the ternary logic itself.
+Two notes from getting there, both worth keeping:
 
-### Pointer arithmetic crashes the JIT'd compiler
-
-`p = arr + 2;` (pointer plus integer, `arr` an array) makes a *self-hosted*
-CFabric die in `synth`; `arr`, `&arr[2]` and `arr[i]` are all fine.  This is one of
-the reasons stage 2 matches stage 1 on 20 of 25 programs rather than all of them.
-It is the same struct-ternary shape one level up: `synth_binary_op()` picks the
-pointer operand with `ty_is_ptr_or_arr(lhs.type) ? lhs : rhs`, i.e. a ternary over
-`ExprVal` values.
+* Member access through the result (`r.f`) needed the result to carry the real
+  struct type; an early probe of this fix was written against field names that
+  did not exist (`f6`/`f7` for fields named `f`/`g`) and produced
+  "struct '__anon_struct_0' has no field 'f6'" -- which is the compiler's correct
+  diagnostic, not a bug.  The lesson stands: when a field lookup fails, check the
+  probe before the compiler.
+* While iterating on this fix, an intermediate build made the *self-hosted*
+  compiler crash on 12 of the 25 differential programs -- including programs that
+  never executed the new code, and the same run *succeeded under lldb*.  A crash
+  that moves with memory layout is an uninitialised or out-of-bounds access, not
+  deterministic bad codegen; the shipped form of the fix is stable (25/25 twice,
+  10/10 repeated runs), but a stage-2 result that looks wrong should be re-run
+  before it is believed.

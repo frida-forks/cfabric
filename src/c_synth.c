@@ -1624,7 +1624,18 @@ static ExprVal synth_postfix(LVal *out_lv) {
             for (uint16_t i = 0; i < sd->num_fields; i++) {
                 if (strcmp(sd->fields[i].name, fname) == 0) { fi = i; break; }
             }
-            if (fi < 0) cf_die((int)cur_line(), "struct '%s' has no field '%s'", sd->name, fname);
+            if (fi < 0) {
+                if (getenv("CF_JIT_TRACE")) {
+                    fprintf(stderr, "[field] sid=%u name=%s num_fields=%u:",
+                            (unsigned)(st_ty.base - TY_STRUCT_BASE), sd->name,
+                            (unsigned)sd->num_fields);
+                    for (uint16_t i = 0; i < sd->num_fields; i++)
+                        fprintf(stderr, " %s@%u", sd->fields[i].name,
+                                (unsigned)sd->fields[i].offset);
+                    fprintf(stderr, "\n");
+                }
+                cf_die((int)cur_line(), "struct '%s' has no field '%s'", sd->name, fname);
+            }
 
             lv.kind      = LV_MEM;
             lv.addr_wire = base_addr;
@@ -2379,6 +2390,33 @@ static ExprVal synth_cond(void) {
         ExprVal tv = synth_expr();
         expect_tok(TOK_COLON, "':' in ternary");
         ExprVal fv = synth_cond();
+        /* A struct value is an address, and OP_MUX produces one wire, so a
+         * struct ternary cannot be branchless: copy whichever arm was taken
+         * into one temp object in the frame.  Both arms are already
+         * synthesised here (they are pure, so evaluating both is harmless).
+         * Without this a struct CType reached coerce_wire(), which looked up a
+         * bogus struct id and crashed the compiler on `S r = c ? x : y;`. */
+        if (ty_is_struct(tv.type) || ty_is_struct(fv.type)) {
+            CType    st    = ty_is_struct(tv.type) ? tv.type : fv.type;
+            uint32_t al    = cf_type_align(st);
+            uint32_t bytes = cf_type_size(st);
+            s_cur_core->local_mem_bytes = (s_cur_core->local_mem_bytes + al - 1) & ~(al - 1);
+            uint16_t tmp = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE,
+                                     WIRE_NONE, (int32_t)s_cur_core->local_mem_bytes);
+            s_cur_core->local_mem_bytes += bytes;
+
+            uint32_t lbl_else = alloc_label();
+            uint32_t lbl_end  = alloc_label();
+            emit_node(OP_BRZ, 0, 0, cw, WIRE_NONE, WIRE_NONE, (int32_t)lbl_else);
+            emit_struct_copy(tmp, tv.wire, bytes);
+            emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
+            emit_label(lbl_else);
+            emit_struct_copy(tmp, fv.wire, bytes);
+            emit_label(lbl_end);
+
+            ExprVal rs = { tmp, st };
+            return rs;
+        }
         CType rt = (ty_is_ptr_or_arr(tv.type)) ? tv.type : usual_arith_type(tv.type, fv.type);
         uint16_t tw = coerce_wire(tv.wire, tv.type, rt);
         uint16_t fw = coerce_wire(fv.wire, fv.type, rt);
