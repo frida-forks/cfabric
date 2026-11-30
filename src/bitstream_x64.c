@@ -38,6 +38,8 @@ typedef struct {
 
 #define X64_FP_POOL_MAX 2048
 static uint32_t s_off;
+/* Bytes available from g_cf.jit_buf; see the note in bitstream_arm64.c. */
+static uint32_t s_end = JIT_BUF_SIZE;
 static X64Fixup s_fixups[MAX_FIXUPS];
 static uint32_t s_fix_cnt;
 static uint32_t s_lbl_off[MAX_LABELS];
@@ -71,18 +73,18 @@ static uint32_t s_epi_lbl;
 
 /* --- Low-Level Byte Emitters --- */
 static inline void eb(uint8_t b) {
-    if (s_off + 1 > JIT_BUF_SIZE) cf_die(0, "x86-64 JIT buffer overflow");
+    if (s_off + 1 > s_end) cf_die(0, "x86-64 JIT buffer overflow");
     g_cf.jit_buf[s_off++] = b;
 }
 
 static inline void e32(uint32_t v) {
-    if (s_off + 4 > JIT_BUF_SIZE) cf_die(0, "x86-64 JIT buffer overflow");
+    if (s_off + 4 > s_end) cf_die(0, "x86-64 JIT buffer overflow");
     memcpy(g_cf.jit_buf + s_off, &v, 4);
     s_off += 4;
 }
 
 static inline void e64(uint64_t v) {
-    if (s_off + 8 > JIT_BUF_SIZE) cf_die(0, "x86-64 JIT buffer overflow");
+    if (s_off + 8 > s_end) cf_die(0, "x86-64 JIT buffer overflow");
     memcpy(g_cf.jit_buf + s_off, &v, 8);
     s_off += 8;
 }
@@ -1517,6 +1519,7 @@ static void emit_one_core_x64(IPCore *core) {
 
 void cf_bitstream_emit_x64(void) {
     s_off         = 0;
+    s_end         = cf_jit_capacity();
     s_fix_cnt     = 0;
     s_fp_pool_cnt = 0;
 

@@ -52,6 +52,8 @@ typedef struct {
 
 #define RV_POOL_MAX 4096
 static uint32_t s_off;
+/* Bytes available from g_cf.jit_buf; see the note in bitstream_arm64.c. */
+static uint32_t s_end = JIT_BUF_SIZE;
 static RvFixup  s_fixups[MAX_FIXUPS];
 static uint32_t s_fix_cnt;
 static uint32_t s_lbl_off[MAX_LABELS];
@@ -92,7 +94,7 @@ static uint32_t rv_add_pool(uint64_t val) {
 }
 
 static inline void emit32(uint32_t insn) {
-    if (s_off + 4 > JIT_BUF_SIZE) cf_die(0, "RV64 JIT buffer overflow");
+    if (s_off + 4 > s_end) cf_die(0, "RV64 JIT buffer overflow");
     memcpy(g_cf.jit_buf + s_off, &insn, 4);
     s_off += 4;
 }
@@ -1590,6 +1592,7 @@ static void emit_one_core_rv64(IPCore *core) {
 
 void cf_bitstream_emit_rv64(void) {
     s_off      = 0;
+    s_end      = cf_jit_capacity();
     s_fix_cnt  = 0;
     s_pool_cnt = 0;
     memset(s_lbl_off, 0xFF, sizeof(s_lbl_off));
@@ -1604,7 +1607,7 @@ void cf_bitstream_emit_rv64(void) {
     if (s_pool_cnt > 0) {
         if (s_off & 4u) emit32(0x00000013u); /* nop (addi x0, x0, 0) */
         pool_base = s_off;
-        if (s_off + s_pool_cnt * 8u > JIT_BUF_SIZE) cf_die(0, "RV64 literal pool buffer overflow");
+        if (s_off + s_pool_cnt * 8u > s_end) cf_die(0, "RV64 literal pool buffer overflow");
         memcpy(g_cf.jit_buf + s_off, s_pool, (size_t)s_pool_cnt * 8u);
         s_off += s_pool_cnt * 8u;
     }

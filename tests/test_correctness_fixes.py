@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Regression tests for the correctness fixes (silent-miscompile class).
+
+Two shapes of test:
+
+  * differential -- the program is legal C, clang is the oracle, and both
+    compilers must produce byte-identical output.  These guard against the
+    fixes having broken something that used to work.
+  * negative     -- the program is invalid or over a hard compiler limit, and
+    CFabric must REJECT it with a specific diagnostic instead of compiling it
+    into something that corrupts memory or miscompiles at run time.
+
+Covered here:
+  C1  128-bit liveness bitsets vs MAX_LOCALS=512  (>=128 flip-flops)
+  C2  argument-count validation on direct / extern / indirect calls
+  C3  global array & designator initializer bounds
+  C4  local 2-D / struct-row initializer bounds
+  C5  sizeof(expr) rollback of s_var_wire / consts / labels / locals
+  C6  cf_type_size() uint32 wrap, and the data-arena add that used to wrap
+  C7  self-tail-call indexing param_types[16] with nargs up to 64
+  C8  pnames[16] written before the "too many parameters" guard
+  C9  32-deep break/continue stack with no bounds check
+  C10 #error / unknown directives silently ignored, #if stack overflow
+  LN  diagnostic line numbers after #include
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CF = os.path.join(ROOT, "cfabric")
+CF_X64 = os.path.join(ROOT, "cfabric-x64")
+
+
+def run(cmd, cwd=None, timeout=300):
+    return subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, timeout=timeout)
+
+
+def oracle(path, td, tag):
+    """Compile+run with clang; return stdout, or None if clang rejects it."""
+    ref = os.path.join(td, "ref_" + tag)
+    r = run(["clang", "-O1", "-std=c99", path, "-o", ref])
+    if r.returncode != 0:
+        return None
+    return run([ref], td).stdout
+
+
+# --------------------------------------------------------------------------
+# Legal programs: must match clang exactly.
+# --------------------------------------------------------------------------
+def differential_cases():
+    out = {}
+
+    # C1: >128 simultaneously-live flip-flops in a loop.  The liveness bitsets
+    # were only 128 bits wide while MAX_LOCALS is 512, so slot >=128 indexed
+    # one word past the end and corrupted the neighbouring basic block.
+    n = 200
+    lines = ["#include <stdio.h>", "int main(void) {", "  volatile int sink = 0;"]
+    for i in range(n):
+        lines.append("  int v%d = %d;" % (i, i))
+    lines.append("  for (int r = 0; r < 5; r++) {")
+    for i in range(n):
+        lines.append("    v%d = v%d * 2 + r;" % (i, i))
+    lines.append("  }")
+    for i in range(n):
+        lines.append("    sink += v%d;" % i)
+    lines.append('  printf("%d\\n", sink); return 0; }')
+    out["flipflops_200"] = "\n".join(lines)
+
+    # C5: sizeof's operand used to be rolled back only at node_count, leaving
+    # s_var_wire[] pointing at a node id the next emit_node() reused.
+    out["sizeof_side_effect"] = (
+        "#include <stdio.h>\n"
+        "int main(void){ int a[4]; int i = 0;\n"
+        '  printf("%u %d\\n", (unsigned)sizeof(a[i++]), i);\n'
+        "  char c[8]; int j = 0;\n"
+        '  printf("%u %d\\n", (unsigned)sizeof(c[j++]), j);\n'
+        "  int k = 5;\n"
+        '  printf("%u %d\\n", (unsigned)sizeof(*&k), k);\n'
+        "  return 0; }")
+
+    # C7: a variadic self-tail-call passes more than 16 arguments.
+    out["vartail_24"] = (
+        "#include <stdio.h>\n"
+        "static int depth;\n"
+        "int walk(const char *fmt, ...) {\n"
+        "    depth++;\n"
+        "    if (depth > 3) { printf(fmt, 1,2,3,4,5,6,7,8,9,10,11,12,"
+        "13,14,15,16,17,18,19,20,21,22,23,24); return depth; }\n"
+        "    return walk(fmt, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,"
+        "17,18,19,20,21,22,23,24);\n"
+        "}\n"
+        'int main(void){ depth = 0; printf("r=%d\\n", walk("x")); return 0; }')
+
+    # C7: a self-tail-call whose arguments spill past the register file used to
+    # crash (SIGBUS) on every backend, because OP_CORE_TAIL lowers to a bare `b`
+    # and never releases the outgoing stack area OP_ARG reserved.  The tail
+    # optimization now declines these, so this must simply produce clang's answer.
+    out["tail_12_args"] = (
+        "#include <stdio.h>\n"
+        "static int d;\n"
+        "int f(int a,int b,int c,int e,int g,int h,int i,int j,int k,int l,int m,int n) {\n"
+        "    d++;\n"
+        "    if (d > 3) return a+b+c+e+g+h+i+j+k+l+m+n;\n"
+        "    return f(a,b,c,e,g,h,i,j,k,l,m,n);\n"
+        "}\n"
+        'int main(void){ d=0; printf("%d\\n", f(1,2,3,4,5,6,7,8,9,10,11,12)); return 0; }')
+
+    # ...and the same shape without the tail optimization (control case).
+    out["rec_12_args"] = (
+        "#include <stdio.h>\n"
+        "static int d;\n"
+        "int f(int a,int b,int c,int e,int g,int h,int i,int j,int k,int l,int m,int n) {\n"
+        "    d++;\n"
+        "    if (d > 3) return a+b+c+e+g+h+i+j+k+l+m+n;\n"
+        "    return f(a,b,c,e,g,h,i,j,k,l,m,n) + 0;\n"
+        "}\n"
+        'int main(void){ d=0; printf("%d\\n", f(1,2,3,4,5,6,7,8,9,10,11,12)); return 0; }')
+
+    # C9: deep-but-legal nesting must still compile and run.
+    for d in (8, 20, 30):
+        s = ["#include <stdio.h>", "int main(void){ volatile int x=0;"]
+        for i in range(d):
+            s.append("  " * i + "for (int i%d=0;i%d<1;i%d++) {" % (i, i, i))
+        s.append("  " * d + "x++;")
+        for i in range(d - 1, -1, -1):
+            s.append("  " * i + "}")
+        s.append('  printf("%d\\n", x); return 0;}')
+        out["nest_%d" % d] = "\n".join(s)
+
+    # Legal array initializers must keep working after C3/C4.
+    out["legal_inits"] = (
+        "#include <stdio.h>\n"
+        "int g[3] = {1,2,3};\n"
+        "int m[2][3] = {{1,2,3},{4,5,6}};\n"
+        "int u[] = {7,8,9,10};\n"
+        "int d[4] = {[0]=11,[3]=14};\n"
+        "struct P { int a, b; } sp = {5,6};\n"
+        "int main(void){\n"
+        '  printf("%d %d %d %d\\n", g[2], m[1][0], u[3], d[3]);\n'
+        '  int lm[2][3] = {{1,2,3},{4,5,6}};\n'
+        '  int ld[4] = {[0]=11,[3]=14};\n'
+        '  printf("%d %d %d %d\\n", lm[1][0], lm[0][2], ld[0], ld[3]);\n'
+        '  printf("%d %d\\n", sp.a, sp.b);\n'
+        "  return 0; }")
+
+    # C2: a legal unspecified-parameter list (`int f()`) must still accept args.
+    out["empty_param_list"] = (
+        "#include <stdio.h>\n"
+        "int add();\n"
+        "int main(void){ printf(\"%d\\n\", add(1,2)); return 0; }\n"
+        "int add(int a, int b){ return a + b; }")
+
+    # C2: variadic callees take any number of args at or above the fixed count.
+    out["legal_variadic"] = (
+        "#include <stdio.h>\n"
+        "int main(void){ printf(\"%d %d %d\\n\", 1, 2, 3); return 0; }")
+    return out
+
+
+# --------------------------------------------------------------------------
+# Invalid programs: must be rejected with the right diagnostic.
+# --------------------------------------------------------------------------
+def negative_cases():
+    """name -> (source, substring the diagnostic must contain)"""
+    out = {}
+
+    # C2: too few / too many arguments against a real prototype.
+    out["arity_too_few"] = (
+        "int add(int a, int b){ return a+b; }\n"
+        "int main(void){ return add(1); }\n",
+        "expects 2 argument(s), got 1")
+    out["arity_too_many"] = (
+        "int add(int a, int b){ return a+b; }\n"
+        "int main(void){ return add(1,2,3); }\n",
+        "expects 2 argument(s), got 3")
+    out["arity_extern"] = (
+        "void *memset(void *, int, unsigned long);\n"
+        "int main(void){ memset(0, 1); return 0; }\n",
+        "expects 3 argument(s), got 2")
+    out["arity_indirect"] = (
+        "int f(int a, int b){ return a+b; }\n"
+        "int main(void){ int (*fp)(int,int) = f; return fp(1); }\n",
+        "indirect call")
+    out["arity_variadic_low"] = (
+        "int printf(const char *, ...);\n"
+        "int main(void){ printf(); return 0; }\n",
+        "at least 1 argument")
+
+    # C3: global array / designator initializers that run past the object.
+    out["glob_excess"] = ("int g[2] = {1,2,3};\nint main(void){return 0;}\n",
+                          "excess elements in array initializer")
+    out["glob_designator"] = ("int g[2] = {[100] = 1};\nint main(void){return 0;}\n",
+                              "excess elements in array initializer")
+    out["glob_neg_designator"] = ("int g[2] = {[-1] = 1};\nint main(void){return 0;}\n",
+                                  "negative array designator")
+
+    # C4: local 2-D row initializers that run past the outer array.
+    out["local_row_excess"] = (
+        "int main(void){ int a[2][3] = {{1},{2},{3}}; return a[1][0]; }\n",
+        "excess elements in array initializer")
+    out["local_struct_row_excess"] = (
+        "typedef struct { int a, b; } P;\n"
+        "int main(void){ P p[2] = {{1,2},{3,4},{5,6}}; return p[0].a; }\n",
+        "excess elements in array initializer")
+
+    # C6: an array whose byte size wraps uint32_t.
+    out["type_too_large"] = ("int big[0x40000000];\nint main(void){return 0;}\n",
+                             "type is too large")
+
+    # C8: 17 named parameters.  The guard used to run AFTER pnames[16] was
+    # written, so this was a 48-byte stack overrun that then reported an error.
+    p17 = ", ".join("int p%d" % i for i in range(17))
+    out["too_many_params"] = (
+        "int f(%s){ return p0; }\nint main(void){ return 0; }\n" % p17,
+        "too many parameters")
+
+    # C9: a 33rd nested loop overruns the break/continue stack.
+    def nest(d):
+        s = ["int main(void){ volatile int x=0;"]
+        for i in range(d):
+            s.append("  " * i + "for (int i%d=0;i%d<1;i%d++) {" % (i, i, i))
+        s.append("  " * d + "x++;")
+        for i in range(d - 1, -1, -1):
+            s.append("  " * i + "}")
+        s.append("return x;}")
+        return "\n".join(s) + "\n"
+    out["nest_33"] = (nest(33), "nested loops/switches exceed 32")
+    out["nest_40"] = (nest(40), "nested loops/switches exceed 32")
+
+    # C10: directives that used to be silently swallowed.
+    out["hash_error"] = (
+        "#include <stdio.h>\n#error this build must fail\nint main(void){return 0;}\n",
+        "#error this build must fail")
+    out["hash_error_dead"] = (
+        "#if 0\n#error should not fire\n#endif\nint main(void){return 0;}\n",
+        None)  # must COMPILE: a #error in a dead branch stays dead
+    out["unknown_directive"] = (
+        "#frobnicate 1\nint main(void){return 0;}\n",
+        "unknown preprocessing directive '#frobnicate'")
+    out["include_no_form"] = (
+        '#include SOMETHING\nint main(void){return 0;}\n',
+        "#include expects")
+    deep_if = "#if 1\n" * 40 + "#endif\n" * 40 + "int main(void){return 0;}\n"
+    out["deep_if"] = (deep_if, "nested #if exceeds")
+
+    # ...but the directives we deliberately ignore must keep working.
+    out["pragma_once_ok"] = (
+        "#pragma once\n#line 5\n#warning whatever\n"
+        "int main(void){return 0;}\n",
+        None)
+    out["null_directive_ok"] = ("#\nint main(void){return 0;}\n", None)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Diagnostic line numbers (LN)
+# --------------------------------------------------------------------------
+def line_number_cases():
+    """(name, source, expected 1-based line of the BADTOKEN)"""
+    open("/tmp/cf_hdr.h", "w").write("int a;\nint b;\n")
+    open("/tmp/cf_hdr2.h", "w").write("int c;\n#include \"/tmp/cf_hdr.h\"\nint d;\n")
+    return [
+        ("plain", ["int main(void){ return BADTOKEN; }"]),
+        ("stdio", ["#include <stdio.h>", "int main(void){ return BADTOKEN; }"]),
+        ("blank", ["#include <stdio.h>", "",
+                   "int main(void){ return BADTOKEN; }"]),
+        ("local_hdr", ['#include "/tmp/cf_hdr.h"',
+                       "int main(void){ return BADTOKEN; }"]),
+        ("two_hdrs", ['#include "/tmp/cf_hdr.h"', '#include "/tmp/cf_hdr.h"',
+                      "int main(void){ return BADTOKEN; }"]),
+        ("nested_hdr", ['#include "/tmp/cf_hdr2.h"',
+                        "int main(void){ return BADTOKEN; }"]),
+        ("multiline_macro", ["#define F(a,b) \\", "  ((a)+(b))",
+                             "int main(void){ return F(1,BADTOKEN); }"]),
+        ("dead_region", ["#include <stdio.h>", "#if 0", "int d1;", "#endif",
+                         "int main(void){ return BADTOKEN; }"]),
+        ("block_comment", ["#include <stdio.h>", "/* a", "b", "c */",
+                           "int main(void){ return BADTOKEN; }"]),
+        ("defines", ["#include <stdio.h>", "#define A 1", "#define B 2", "",
+                     "int main(void){ return BADTOKEN; }"]),
+    ]
+
+
+def main():
+    print("\n=== Correctness-fix regressions ===")
+    if not os.path.exists(CF):
+        print("  [SKIP] cfabric not built")
+        return 0
+    have_clang = shutil.which("clang") is not None
+    fails = 0
+    checked = 0
+    with tempfile.TemporaryDirectory() as td:
+        # --- differential ---
+        for name, src in sorted(differential_cases().items()):
+            path = os.path.join(td, name + ".c")
+            open(path, "w").write(src)
+            if have_clang:
+                want = oracle(path, td, name)
+                if want is None:
+                    print("  [SKIP] %s: oracle rejected the source" % name)
+                    continue
+            else:
+                want = None
+            for label, argv in (("arm64", [CF, path]),
+                                ("x64", [CF_X64, path])):
+                if not os.path.exists(argv[0]):
+                    continue
+                got = run(argv, cwd=td)
+                checked += 1
+                if got.returncode != 0:
+                    print("  [FAIL] %s [%s]: rc=%d err=%r"
+                          % (name, label, got.returncode,
+                             (got.stderr or got.stdout).strip()[:160]))
+                    fails += 1
+                elif want is not None and got.stdout != want:
+                    print("  [FAIL] %s [%s]: got=%r want=%r"
+                          % (name, label, got.stdout[:80], want[:80]))
+                    fails += 1
+
+        # --- negative ---
+        for name, (src, expect) in sorted(negative_cases().items()):
+            path = os.path.join(td, name + ".c")
+            open(path, "w").write(src)
+            got = run([CF, path], cwd=td)
+            checked += 1
+            out = (got.stdout + got.stderr)
+            if expect is None:
+                # must compile cleanly
+                if got.returncode != 0:
+                    print("  [FAIL] %s: expected success, got rc=%d %r"
+                          % (name, got.returncode, out.strip()[:160]))
+                    fails += 1
+            else:
+                if got.returncode == 0:
+                    print("  [FAIL] %s: expected rejection, but it compiled"
+                          % name)
+                    fails += 1
+                elif expect not in out:
+                    print("  [FAIL] %s: diagnostic %r does not contain %r"
+                          % (name, out.strip()[:160], expect))
+                    fails += 1
+
+        # --- diagnostic line numbers ---
+        for name, lines in line_number_cases():
+            src = "\n".join(lines) + "\n"
+            path = os.path.join(td, "ln_" + name + ".c")
+            open(path, "w").write(src)
+            want = next(i + 1 for i, l in enumerate(lines) if "BADTOKEN" in l)
+            got = run([CF, path], cwd=td)
+            checked += 1
+            m = re.search(r"line (\d+)", got.stdout + got.stderr)
+            if not m:
+                print("  [FAIL] ln_%s: no line number in %r"
+                      % (name, (got.stdout + got.stderr).strip()[:160]))
+                fails += 1
+            elif int(m.group(1)) != want:
+                print("  [FAIL] ln_%s: reported line %s, expected %d"
+                      % (name, m.group(1), want))
+                fails += 1
+
+    if fails:
+        print("  %d correctness-fix failure(s) (%d checks)" % (fails, checked))
+        return 1
+    print("  [PASS] all correctness-fix regressions (%d checks)" % checked)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

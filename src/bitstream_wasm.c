@@ -1713,7 +1713,8 @@ void cf_bitstream_emit_wasm(void) {
 
     s_out = g_cf.jit_buf;
     s_out_len = 0;
-    s_out_cap = JIT_BUF_SIZE;
+    s_out_cap = cf_jit_capacity();   /* not JIT_BUF_SIZE: in library mode
+                                      * jit_buf is an advanced cursor */
 
     /* header */
     o8(0x00); o8(0x61); o8(0x73); o8(0x6D);

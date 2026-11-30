@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  # Full gate.  macOS is where the project is developed and where the whole
+  # `make test` matrix (TIGR, Juggler, Cocoa hosts, Rosetta x86-64 slice,
+  # QEMU RV64, link mode, varargs) is actually exercisable.
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      # The codebase is warning-clean under -Wall -Wextra -Werror; `make check`
+      # rebuilds from scratch with -Werror so a new warning fails the build.
+      - name: Build with warnings as errors
+        run: make check
+
+      - name: Build the x86-64 slice
+        run: make x64
+
+      - name: Full test suite
+        run: make test
+
+  # Portability gate.  The Linux paths in src/ are written but were never
+  # exercised by any automation, so this job exists to keep them compiling and
+  # to run the portable subset of the differential suite.
+  #
+  # It deliberately runs a curated list rather than `make test`: several suites
+  # are macOS-only by design (TIGR/Juggler Cocoa hosts, `--link`, `va_list`,
+  # the Rosetta x86-64 slice) and others need optional tools (QEMU, Verilator,
+  # Chromium, SDL2) whose absence must not be mistaken for a pass.  Extending
+  # this list as each suite learns to skip cleanly on Linux is the follow-up.
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang make
+          clang --version
+
+      - name: Build with warnings as errors
+        run: make check
+
+      - name: Differential suite (native)
+        run: python3 tests/run_tests.py
+
+      - name: Differential suite (Wasm)
+        run: |
+          sudo apt-get install -y --no-install-recommends nodejs
+          python3 tests/run_tests.py --wasm
+
+      - name: Portable test subset
+        run: |
+          set -e
+          python3 tests/test_boundaries.py
+          python3 tests/test_correctness_fixes.py
+          python3 tests/test_2d_arrays.py
+          python3 tests/test_ffi_surface.py
+          python3 tests/test_include_limits.py
+          python3 tests/test_pp_lines.py
+          python3 tests/test_many_locals.py
+          python3 tests/test_tooling.py

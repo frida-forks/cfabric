@@ -16,3 +16,11 @@ tigr_sdl
 wads/
 doom_frame.ppm
 doom_mac
+# Root-level outputs written by `make demo-tigr`, the README's wasm example and
+# tests/test_hosted.py -- none of these are source, but none were ignored either,
+# so a normal `make test` left the tree dirty.
+tigr_demo.ppm
+juggler.ppm
+prog.wasm
+cf_hosted_surface.tmp
+.savegame/

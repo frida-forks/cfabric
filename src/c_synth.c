@@ -258,7 +258,13 @@ uint32_t cf_type_size(CType t) {
     if (t.is_array && t.ptr_to_arr) return 8;   /* T(*)[N] is a pointer */
     if (t.is_array) {
         CType elem = deref_type(t);
-        return t.array_len * cf_type_size(elem);
+        /* 64-bit intermediate: `int big[0x40000000]` used to wrap to 0 in
+         * uint32_t arithmetic, which then passed the data-arena check and the
+         * stack-frame sizing, and the JIT'd program wrote straight past both. */
+        uint64_t total = (uint64_t)t.array_len * (uint64_t)cf_type_size(elem);
+        if (total > 0xFFFFFFFFu)
+            cf_die(0, "type is too large (%llu bytes)", (unsigned long long)total);
+        return (uint32_t)total;
     }
     if (t.ptr_depth > 0) return 8;
     switch (t.base) {
@@ -1252,6 +1258,45 @@ static CType fn_ptr_type_for_extern(int eid) {
     return ft;
 }
 
+/* C99 requires an argument count that exactly matches the prototype.  A
+ * mismatch used to pass silently: the missing register kept whatever the caller
+ * last left there, so `f(1)` for `int f(int, int)` read a garbage second
+ * argument, and an extra argument was simply dropped.
+ *
+ * `num_params == 0` is deliberately left alone: `int f()` is an *unspecified*
+ * parameter list in C99 (not a zero-argument one) and calling it with arguments
+ * is legal, so we cannot tell a prototype from an old-style declaration.
+ * Variadic callees only get the lower-bound check. */
+static void check_call_arity(int line, const char *name, unsigned nargs,
+                             uint8_t num_params, bool variadic) {
+    if (num_params == 0) return;
+    if (variadic) {
+        if (nargs < (unsigned)num_params)
+            cf_die(line, "'%s' expects at least %u argument(s), got %u",
+                   name, (unsigned)num_params, nargs);
+        return;
+    }
+    if (nargs != (unsigned)num_params)
+        cf_die(line, "'%s' expects %u argument(s), got %u",
+               name, (unsigned)num_params, nargs);
+}
+
+/* An extern or indirect call's result is only defined in the low bits of x0 for
+ * types narrower than 64 bits -- the AAPCS64/SysV upper bits are unspecified,
+ * and real callees genuinely differ: Darwin's strcmp returns -1 as a full
+ * 64-bit -1 while ASan's interceptor zero-extends it, so `strcmp("abc","abd")
+ * < 0` used to answer differently depending only on which strcmp got bound.
+ * CFabric compared the raw wire, so normalise it to the declared width.
+ * 64-bit integers, pointers, floats, void and struct returns are left alone. */
+static uint16_t normalize_call_result(uint16_t w, CType t) {
+    if (t.base == TY_VOID && t.ptr_depth == 0) return w;
+    if (ty_is_float(t) || ty_is_struct(t)) return w;
+    if (t.ptr_depth > 0 || t.is_array) return w;
+    if (cf_type_size(t) >= 8) return w;
+    return emit_node(ty_is_unsigned(t) ? OP_UXTW : OP_SXTW,
+                     FLAG_PURE, 0, w, WIRE_NONE, WIRE_NONE, 0);
+}
+
 static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
     expect_tok(TOK_LPAREN, "'('");
     if (fn_ev.type.fn_sig == 0) {
@@ -1269,6 +1314,8 @@ static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
         }
     }
     expect_tok(TOK_RPAREN, "')'");
+    check_call_arity((int)line, "indirect call", (unsigned)nargs,
+                     sig->num_params, sig->is_variadic != 0);
     uint16_t coerced[MAX_CALL_ARGS];
     CType    ptys[MAX_CALL_ARGS];
     bool     is_vas[MAX_CALL_ARGS];
@@ -1303,7 +1350,7 @@ static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
     g_cf.nodes[call_w].imm = (sig->ret_type.base == TY_VOID) ? 0
                            : ty_is_f32(sig->ret_type) ? 3
                            : ty_is_float(sig->ret_type) ? 2 : 1;
-    ExprVal r = { call_w, sig->ret_type };
+    ExprVal r = { normalize_call_result(call_w, sig->ret_type), sig->ret_type };
     return r;
 }
 
@@ -1899,6 +1946,8 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
     int cid = find_core(name);
     if (cid >= 0) {
         IPCore *cal = &g_cf.cores[cid];
+        check_call_arity((int)line, name, (unsigned)nargs,
+                         cal->num_params, cal->is_variadic != 0);
         uint16_t coerced[MAX_CALL_ARGS];
         CType    ptys[MAX_CALL_ARGS];
         for (uint8_t i = 0; i < nargs; i++) {
@@ -1948,6 +1997,8 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
     }
     ExternFn *ef = &g_cf.externs[eid];
     if (ef->is_var) cf_die((int)line, "'%s' is a variable, not a function", name);
+    check_call_arity((int)line, name, (unsigned)nargs,
+                     ef->num_params, ef->is_variadic != 0);
     uint16_t coerced[MAX_CALL_ARGS];
     CType    ptys[MAX_CALL_ARGS];
     bool     is_vas[MAX_CALL_ARGS];
@@ -1976,7 +2027,7 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
     uint16_t call_w = emit_node(OP_EXTERN_CALL, rfl, (uint8_t)((fp_idx << 4) | (int_idx & 0xF)),
                                 WIRE_NONE, WIRE_NONE, WIRE_NONE, eid);
     g_cf.nodes[call_w].next = vararg_cnt;
-    ExprVal r = { call_w, ef->ret_type };
+    ExprVal r = { normalize_call_result(call_w, ef->ret_type), ef->ret_type };
     return r;
 }
 
@@ -2010,7 +2061,20 @@ static ExprVal synth_unary(void) {
         /* sizeof(expr): evaluate type without side effects by parsing or matching ident */
         bool has_lp = (peek_kind() == TOK_LPAREN);
         if (has_lp) s_pos++;
-        uint32_t saved_nodes = g_cf.node_count;
+        /* The operand is parsed speculatively and then discarded, so EVERYTHING
+         * it allocated has to be rolled back -- not just the nodes.  Restoring
+         * only node_count left s_var_wire[] pointing at a node id that the next
+         * emit_node() reused, so `sizeof(a[i++])` made a later read of `i`
+         * silently yield an unrelated value (the sizeof constant itself).
+         * Same snapshot/restore shape as synth_assign(). */
+        uint32_t saved_nodes   = g_cf.node_count;
+        uint32_t saved_consts  = g_cf.const_count;
+        uint32_t saved_labels  = g_cf.label_count;
+        uint16_t saved_locals  = s_cur_core ? s_cur_core->num_locals : 0;
+        uint16_t save_vw[MAX_LOCALS];
+        uint8_t  save_vd[MAX_LOCALS];
+        memcpy(save_vw, s_var_wire, sizeof(save_vw));
+        memcpy(save_vd, s_var_dirty, sizeof(save_vd));
         CType ty;
         if (peek_kind() == TOK_STAR || peek_kind() == TOK_AMP) {
             /* sizeof(*p) / sizeof(&x): the operand is a unary expression, and
@@ -2024,7 +2088,12 @@ static ExprVal synth_unary(void) {
             ty = (lv.kind != LV_NONE) ? lv.type : ev.type;
         }
         if (has_lp) expect_tok(TOK_RPAREN, "')'");
-        g_cf.node_count = saved_nodes; /* discard speculative nodes */
+        g_cf.node_count  = saved_nodes;   /* discard speculative nodes */
+        g_cf.const_count = saved_consts;
+        g_cf.label_count = saved_labels;
+        if (s_cur_core) s_cur_core->num_locals = saved_locals;
+        memcpy(s_var_wire, save_vw, sizeof(save_vw));
+        memcpy(s_var_dirty, save_vd, sizeof(save_vd));
         ExprVal r = { emit_const_int((int64_t)cf_type_size(ty)), make_type(TY_U64) };
         return r;
     }
@@ -2675,10 +2744,20 @@ static void parse_local_arr_init(uint32_t stack_off, CType ty) {
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
         if (peek_kind() == TOK_LBRACK) {
             s_pos++;
-            idx = (uint32_t)parse_const_expr();
+            int64_t des = parse_const_expr();
             expect_tok(TOK_RBRACK, "']' in array designator");
             expect_tok(TOK_ASSIGN, "'=' after array designator");
+            if (des < 0)
+                cf_die((int)cur_line(), "negative array designator [%lld]", (long long)des);
+            idx = (uint32_t)des;
         }
+        /* Bound EVERY element write, not just the scalar one: the struct-row and
+         * array-row branches below used `idx` unguarded, so
+         * `int a[2][3] = {{1},{2},{3}}` wrote the third row past the array and
+         * into the neighbouring stack object. */
+        if (ty.array_len && idx >= ty.array_len)
+            cf_die((int)cur_line(), "excess elements in array initializer (%u > %u)",
+                   (unsigned)(idx + 1), (unsigned)ty.array_len);
         if (ty_is_struct(ety) && peek_kind() == TOK_LBRACE) {
             /* Element is a struct: its own brace list. */
             emit_zero_stack_bytes(stack_off + idx * esz, cf_type_size(ety));
@@ -2705,9 +2784,6 @@ static void parse_local_arr_init(uint32_t stack_off, CType ty) {
             cf_die((int)cur_line(),
                    "flat initializer for a multi-dimensional array; use nested braces");
         } else {
-            if (ty.array_len && idx >= ty.array_len)
-                cf_die((int)cur_line(), "excess elements in array initializer (%u > %u)",
-                       (unsigned)(idx + 1), (unsigned)ty.array_len);
             ExprVal iv = synth_assign();
             uint16_t w = coerce_wire(iv.wire, iv.type, ety);
             uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE,
@@ -3022,8 +3098,9 @@ static void synth_local_decl(void) {
             if (has_init) parse_glob_init_into(gv->data_off, &ty);
             gv->type      = ty;
             gv->byte_size = cf_type_size(ty);
+            if (gv->byte_size > DATA_ARENA_SIZE - g_cf.data_used)
+                cf_die((int)cur_line(), "global data arena overflow");
             g_cf.data_used += gv->byte_size;
-            if (g_cf.data_used >= DATA_ARENA_SIZE) cf_die((int)cur_line(), "global data arena overflow");
             if (s_local_count >= MAX_LOCALS) cf_die((int)cur_line(), "too many local variables");
             LocalVar *lv = &s_locals[s_local_count++];
             memset(lv, 0, sizeof(*lv));
@@ -4611,6 +4688,16 @@ static uint32_t get_or_alloc_user_label(const char *name, bool mark_def) {
 static void synth_stmt(void) {
     uint16_t k = peek_kind();
 
+    /* The break/continue stacks are fixed at 32 entries and none of the eight
+     * push sites checked the depth, so a 33rd nested loop or switch wrote past
+     * s_break_lbl[]/s_cont_lbl[]/s_loop_is_switch[] into adjacent .bss.  Every
+     * push is reached from one of these four statement keywords, and
+     * synth_parallel_sites() re-seeds s_loop_sp to 0 before its own push, so
+     * checking here covers all eight. */
+    if (s_loop_sp >= 32 &&
+        (k == TOK_KW_FOR || k == TOK_KW_WHILE || k == TOK_KW_DO || k == TOK_KW_SWITCH))
+        cf_die((int)cur_line(), "nested loops/switches exceed %d", 32);
+
     if (k == TOK_SEMI) { s_pos++; return; }
     if (k == TOK_LBRACE) { synth_block(); return; }
 
@@ -4665,6 +4752,21 @@ static void synth_stmt(void) {
                 p++;
             }
             if (g_cf.tokens[p].kind == TOK_SEMI) {
+                uint32_t tail_pos = s_pos;  /* the function name: bail-out point */
+                /* The whole tail-call attempt is speculative: the arguments are
+                 * parsed (and may emit calls with real side effects) before we
+                 * discover whether the call can actually be a tail call.  If it
+                 * cannot, everything it emitted has to come back out, or the
+                 * ordinary `return expr;` path would emit the argument
+                 * evaluation a second time.  Same snapshot shape as sizeof(). */
+                uint32_t saved_nodes   = g_cf.node_count;
+                uint32_t saved_consts  = g_cf.const_count;
+                uint32_t saved_labels  = g_cf.label_count;
+                uint16_t saved_locals  = s_cur_core ? s_cur_core->num_locals : 0;
+                uint16_t save_vw[MAX_LOCALS];
+                uint8_t  save_vd[MAX_LOCALS];
+                memcpy(save_vw, s_var_wire, sizeof(save_vw));
+                memcpy(save_vd, s_var_dirty, sizeof(save_vd));
                 s_pos += 2; /* skip name and '(' */
                 ExprVal args[MAX_CALL_ARGS];
                 uint16_t nargs = 0;
@@ -4678,23 +4780,66 @@ static void synth_stmt(void) {
                 }
                 expect_tok(TOK_RPAREN, "')'");
                 expect_tok(TOK_SEMI, "';'");
+                check_call_arity((int)cur_line(), s_cur_core->name, (unsigned)nargs,
+                                 s_cur_core->num_params, s_cur_core->is_variadic != 0);
+                /* Index with `i < num_params`, not `i < nargs`: param_types has
+                 * 16 slots while nargs reaches MAX_CALL_ARGS(64), so a variadic
+                 * self-tail-call read past the end of the array. */
                 uint16_t coerced[MAX_CALL_ARGS];
-                for (uint8_t i = 0; i < nargs; i++) {
-                    coerced[i] = coerce_wire(args[i].wire, args[i].type, s_cur_core->param_types[i]);
+                for (uint16_t i = 0; i < nargs; i++) {
+                    CType pty = (i < s_cur_core->num_params)
+                                ? s_cur_core->param_types[i] : args[i].type;
+                    coerced[i] = coerce_wire(args[i].wire, args[i].type, pty);
                 }
-                uint8_t int_idx = 0, fp_idx = 0;
-                for (uint8_t i = 0; i < nargs; i++) {
-                    CType pty = s_cur_core->param_types[i];
-                    uint8_t fl = type_wire_flags(pty);
-                    uint8_t ridx = (fl & FLAG_FLOAT) ? fp_idx++ : int_idx++;
-                    uint16_t an = emit_node(OP_ARG, fl, ridx, coerced[i], WIRE_NONE, WIRE_NONE, 0);
-                    g_cf.nodes[an].next = 0xFFFFu;
+                /* Does any argument miss the register file?  A self-tail-call
+                 * lowers to a bare `b` to the callee's body, but OP_ARG has
+                 * already subtracted an outgoing stack area from sp for the
+                 * arguments past x0-x7/d0-d7 -- and OP_CORE_TAIL, unlike
+                 * OP_CORE_CALL and OP_EXTERN_CALL, neither releases it nor
+                 * places the arguments where the callee will look for them.
+                 * `return f(12 int args)` therefore crashed with SIGBUS on
+                 * every backend, while the identical call written as
+                 * `int r = f(...); return r;` was correct.  Rather than try to
+                 * build a real stack-argument tail call, fall back to the
+                 * normal call+return path.  x86-64 has only 6 integer regs. */
+                int int_regs = (g_cf.target_arch == ARCH_X64) ? 6 : 8;
+                int n_int = 0, n_fp = 0;
+                bool stack_args = false;
+                for (uint16_t i = 0; i < nargs; i++) {
+                    CType pty = (i < s_cur_core->num_params)
+                                ? s_cur_core->param_types[i] : args[i].type;
+                    if (type_wire_flags(pty) & FLAG_FLOAT) {
+                        if (n_fp++ >= 8) stack_args = true;
+                    } else {
+                        if (n_int++ >= int_regs) stack_args = true;
+                    }
                 }
-                emit_node(OP_CORE_TAIL, 0, (uint8_t)((fp_idx << 4) | (int_idx & 0xF)),
-                          WIRE_NONE, WIRE_NONE, WIRE_NONE, s_cur_core_id);
-                g_cf.stat_tail_calls++;
-                flush_and_invalidate_flops();
-                return;
+                if (!stack_args) {
+                    uint8_t int_idx = 0, fp_idx = 0;
+                    for (uint16_t i = 0; i < nargs; i++) {
+                        CType pty = (i < s_cur_core->num_params)
+                                    ? s_cur_core->param_types[i] : args[i].type;
+                        uint8_t fl = type_wire_flags(pty);
+                        uint8_t ridx = (fl & FLAG_FLOAT) ? fp_idx++ : int_idx++;
+                        uint16_t an = emit_node(OP_ARG, fl, ridx, coerced[i], WIRE_NONE, WIRE_NONE, 0);
+                        g_cf.nodes[an].next = 0xFFFFu;
+                    }
+                    emit_node(OP_CORE_TAIL, 0, (uint8_t)((fp_idx << 4) | int_idx),
+                              WIRE_NONE, WIRE_NONE, WIRE_NONE, s_cur_core_id);
+                    g_cf.stat_tail_calls++;
+                    flush_and_invalidate_flops();
+                    return;
+                }
+                /* Rewind so the ordinary `return expr;` path re-parses the
+                 * statement, and discard everything the speculative attempt
+                 * emitted. */
+                g_cf.node_count  = saved_nodes;
+                g_cf.const_count = saved_consts;
+                g_cf.label_count = saved_labels;
+                if (s_cur_core) s_cur_core->num_locals = saved_locals;
+                memcpy(s_var_wire, save_vw, sizeof(save_vw));
+                memcpy(s_var_dirty, save_vd, sizeof(save_vd));
+                s_pos = tail_pos;
             }
         }
         ExprVal rv = synth_expr();
@@ -6120,10 +6265,22 @@ static void parse_glob_init_into(uint32_t data_off, CType *ty) {
         while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
             if (peek_kind() == TOK_LBRACK) {
                 s_pos++;
-                idx = (uint32_t)parse_const_expr();
+                int64_t des = parse_const_expr();
                 expect_tok(TOK_RBRACK, "']' in array designator");
                 expect_tok(TOK_ASSIGN, "'=' after array designator");
+                if (des < 0)
+                    cf_die((int)cur_line(), "negative array designator [%lld]",
+                           (long long)des);
+                idx = (uint32_t)des;
             }
+            /* Bound every element write: without this, `int a[2] = {1,2,3}` and
+             * `int a[2] = {[0x40000000] = 1}` both recorded writes at
+             * data_off + idx*esz and clobbered the next global (or wrapped to
+             * offset 0) at run time.  array_len == 0 means an incomplete type
+             * (`int a[] = {...}`), which is sized from max_idx below. */
+            if (ty->array_len && idx >= ty->array_len)
+                cf_die((int)cur_line(), "excess elements in array initializer (%u > %u)",
+                       (unsigned)(idx + 1), (unsigned)ty->array_len);
             if ((ty_is_struct(ety) || ety.is_array) && peek_kind() == TOK_LBRACE) {
                 /* Nested braces: aggregates of aggregates (2-D arrays, structs). */
                 CType ety_copy = ety;
@@ -6334,6 +6491,10 @@ void cf_synth_program(void) {
                         pt.ptr_depth++;
                         while (peek_kind() == TOK_KW_CONST || peek_kind() == TOK_KW_RESTRICT) s_pos++;
                     }
+                    /* Bound before the first pnames[]/ptypes[] write: the check
+                     * used to sit after them, so the 17th parameter wrote 48
+                     * bytes past pnames[16] and only then reported the error. */
+                    if (nparams >= 16) cf_die((int)cur_line(), "too many parameters (max 16)");
                     pnames[nparams][0] = '\0';
                     if (is_fn_ptr_declarator()) {
                         CType fpt;
@@ -6367,7 +6528,6 @@ void cf_synth_program(void) {
                             pt.ptr_depth++;
                         }
                     }
-                    if (nparams >= 16) cf_die((int)cur_line(), "too many parameters (max 16)");
                     ptypes[nparams++] = pt;
                     if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
                     break;
@@ -6498,8 +6658,9 @@ void cf_synth_program(void) {
             }
             gv->type      = ty;
             gv->byte_size = cf_type_size(ty);
+            if (gv->byte_size > DATA_ARENA_SIZE - g_cf.data_used)
+                cf_die((int)cur_line(), "global data arena overflow");
             g_cf.data_used += gv->byte_size;
-            if (g_cf.data_used >= DATA_ARENA_SIZE) cf_die((int)cur_line(), "global data arena overflow");
 
             if (peek_kind() == TOK_COMMA) {
                 s_pos++;
@@ -6541,7 +6702,7 @@ void cf_synth_program(void) {
         for (uint32_t i = 0; i < g_cf.node_count; i++) {
             Node *n = &g_cf.nodes[i];
             if (n->op != OP_CORE_CALL && n->op != OP_CORE_TAIL) continue;
-            if (n->imm >= g_cf.core_count) continue;
+            if (n->imm < 0 || (uint32_t)n->imm >= g_cf.core_count) continue;
             if (g_cf.cores[n->imm].is_defined) continue;
             {
                 int ei = find_extern(g_cf.cores[n->imm].name);

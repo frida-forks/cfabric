@@ -61,6 +61,25 @@ static void macro_index_insert(uint32_t idx) {
 static uint32_t s_pp_out_pos;
 static uint8_t  s_vhdr_seen[24]; /* prevent duplicate virtual header injection */
 
+/* ---- pp_buf line -> original source line ----------------------------------
+ * The preprocessor inlines #include bodies and virtual <stdio.h>-style headers
+ * straight into pp_buf, so counting newlines in pp_buf -- which is all the
+ * tokenizer did -- drifts from the real source line by the length of everything
+ * inlined ahead of it: an error on line 2 of a file that includes <stdio.h>
+ * reported "line 31", and one after a 40-line local header reported "line 43".
+ *
+ * The mapping is piecewise slope-1 (inside one file both counters advance
+ * together) with jumps only at include boundaries and directives that swallow
+ * source lines without emitting matching newlines.  So a checkpoint is recorded
+ * whenever `src_line - pp_line` changes, and the tokenizer -- which walks
+ * pp_buf strictly forward -- advances an index through them in O(1).
+ * If the table fills we stop recording and diagnostics fall back to the old
+ * pp-relative number rather than truncating the map. */
+#define LINE_MAP_MAX 65536
+static struct { uint32_t pp_line; int32_t delta; } s_line_map[LINE_MAP_MAX];
+static uint32_t s_line_map_n;
+static uint32_t s_pp_line;   /* newlines written into pp_buf so far */
+
 /* Temporary static include file buffers (12 * 256KB = 3MB) */
 #define MAX_INC_DEPTH 12
 #define INC_BUF_SIZE  262144
@@ -101,6 +120,7 @@ static void pp_emit_char(char c) {
         cf_die(0, "preprocessed source exceeds %d bytes", SRC_BUF_SIZE);
     }
     g_cf.pp_buf[s_pp_out_pos++] = c;
+    if (c == '\n') s_pp_line++;
 }
 
 static void pp_emit_str(const char *s) {
@@ -121,7 +141,13 @@ static int find_macro(const char *name, size_t len) {
 static void define_macro_fn(const char *name, const char *body,
                             const char params[][32], int nparams) {
     size_t nlen = strlen(name);
-    if (nlen == 0 || nlen >= sizeof(s_macros[0].name)) return;
+    if (nlen == 0) return;
+    /* A name too long for the table used to make define_macro_fn() return
+     * silently: the macro was simply never defined and every later use of it
+     * surfaced as "undeclared identifier" far from the #define. */
+    if (nlen >= sizeof(s_macros[0].name))
+        cf_die(0, "macro name too long (%u bytes, max %u)",
+               (unsigned)nlen, (unsigned)sizeof(s_macros[0].name) - 1);
     int idx = find_macro(name, nlen);
     if (idx < 0) {
         if (s_macro_count >= MAX_MACROS) {
@@ -688,13 +714,17 @@ static void expand_to_buf(const char *p, const char *end, int exp_depth,
                                 while (arg_s < ae && (*arg_s == ' ' || *arg_s == '\t')) arg_s++;
                                 while (ae > arg_s && (ae[-1] == ' ' || ae[-1] == '\t')) ae--;
                                 if (nargs > 0 || ae > arg_s || m->num_params > 0) {
-                                    if (nargs < MAX_MACRO_PARAMS) {
-                                        size_t al = (size_t)(ae - arg_s);
-                                        if (al >= sizeof(args[0])) al = sizeof(args[0]) - 1;
-                                        memcpy(args[nargs], arg_s, al);
-                                        args[nargs][al] = '\0';
-                                        nargs++;
-                                    }
+                                    if (nargs >= MAX_MACRO_PARAMS)
+                                        cf_die(0, "too many macro arguments (max %d)",
+                                               MAX_MACRO_PARAMS);
+                                    size_t al = (size_t)(ae - arg_s);
+                                    if (al >= sizeof(args[0]))
+                                        cf_die(0, "macro argument too long (%u bytes, max %u)",
+                                               (unsigned)al,
+                                               (unsigned)sizeof(args[0]) - 1);
+                                    memcpy(args[nargs], arg_s, al);
+                                    args[nargs][al] = '\0';
+                                    nargs++;
                                 }
                                 q++;
                                 break;
@@ -705,13 +735,16 @@ static void expand_to_buf(const char *p, const char *end, int exp_depth,
                             const char *ae = q;
                             while (arg_s < ae && (*arg_s == ' ' || *arg_s == '\t')) arg_s++;
                             while (ae > arg_s && (ae[-1] == ' ' || ae[-1] == '\t')) ae--;
-                            if (nargs < MAX_MACRO_PARAMS) {
-                                size_t al = (size_t)(ae - arg_s);
-                                if (al >= sizeof(args[0])) al = sizeof(args[0]) - 1;
-                                memcpy(args[nargs], arg_s, al);
-                                args[nargs][al] = '\0';
-                                nargs++;
-                            }
+                            if (nargs >= MAX_MACRO_PARAMS)
+                                cf_die(0, "too many macro arguments (max %d)",
+                                       MAX_MACRO_PARAMS);
+                            size_t al = (size_t)(ae - arg_s);
+                            if (al >= sizeof(args[0]))
+                                cf_die(0, "macro argument too long (%u bytes, max %u)",
+                                       (unsigned)al, (unsigned)sizeof(args[0]) - 1);
+                            memcpy(args[nargs], arg_s, al);
+                            args[nargs][al] = '\0';
+                            nargs++;
                             q++;
                             arg_s = q;
                             continue;
@@ -811,10 +844,16 @@ static void expand_to_buf(const char *p, const char *end, int exp_depth,
  * stream plus one pp_emit_char() call per byte. */
 static void expand_line_with_macros(const char *p, const char *end, int exp_depth) {
     size_t out_len = s_pp_out_pos;
+    size_t before  = out_len;
     expand_to_buf(p, end, exp_depth, g_cf.pp_buf, &out_len, SRC_BUF_SIZE);
     if (out_len + 1 >= SRC_BUF_SIZE) {
         cf_die(0, "preprocessed source exceeds %d bytes", SRC_BUF_SIZE);
     }
+    /* This path writes pp_buf without going through pp_emit_char, so the
+     * newline counter (and therefore the source-line map) has to be kept in
+     * step over exactly the bytes it appended. */
+    for (size_t i = before; i < out_len; i++)
+        if (g_cf.pp_buf[i] == '\n') s_pp_line++;
     s_pp_out_pos = (uint32_t)out_len;
 }
 
@@ -961,7 +1000,7 @@ static int64_t pe_expr(void) {
     return c;
 }
 
-static bool eval_pp_if_cond(const char *p) {
+static bool eval_pp_if_cond(const char *p, int line) {
     /* Step 1: resolve defined(X) / defined X before macro expansion */
     char pre[2048];
     size_t plen = 0;
@@ -981,10 +1020,19 @@ static bool eval_pp_if_cond(const char *p) {
         }
     }
     pre[plen] = '\0';
+    /* The copy above is clamped by sizeof(pre): without this check the tail of
+     * the condition silently vanished and `#if A && <long B>` was evaluated as
+     * `#if A`, toggling whole regions of the file the wrong way. */
+    if (*p)
+        cf_die(line, "#if condition exceeds %u characters",
+               (unsigned)sizeof(pre) - 1);
     /* Step 2: expand macros */
     char exp[4096];
     size_t elen = 0;
     expand_to_buf(pre, pre + plen, 0, exp, &elen, sizeof(exp));
+    if (elen >= sizeof(exp) - 1)
+        cf_die(line, "#if condition expands past %u bytes",
+               (unsigned)sizeof(exp) - 1);
     /* Step 3: evaluate constant integer expression */
     s_pe = exp;
     return pe_expr() != 0;
@@ -1070,6 +1118,21 @@ static void preprocess_text(const char *src, int depth) {
     bool in_block_comment = false;
 
     while (*p) {
+        /* Anchor the pp-line -> source-line map.  At this point every source
+         * line consumed so far has already had all of its pp output emitted, so
+         * (s_pp_line, line) is an exact correspondence point.  Recording only
+         * on a delta change is sound because the mapping between anchors is
+         * linear: src = pp_line + delta. */
+        {
+            int32_t d = (int32_t)line - (int32_t)s_pp_line;
+            if (s_line_map_n == 0 || s_line_map[s_line_map_n - 1].delta != d) {
+                if (s_line_map_n < LINE_MAP_MAX) {
+                    s_line_map[s_line_map_n].pp_line = s_pp_line;
+                    s_line_map[s_line_map_n].delta   = d;
+                    s_line_map_n++;
+                }
+            }
+        }
         /* Collect one logical line, stripping comments & preserving newlines */
         char line_buf[4096];
         size_t llen = 0;
@@ -1115,6 +1178,13 @@ static void preprocess_text(const char *src, int depth) {
                     size_t room = (llen + 1 < sizeof(line_buf))
                                 ? sizeof(line_buf) - 1 - llen : 0;
                     size_t n = (run < room) ? run : room;
+                    if (n < run)
+                        /* The copy is clamped but p still advanced by the full
+                         * run, so the tail of the line used to vanish and the
+                         * line was compiled as if it ended there -- a silent
+                         * truncation of whatever came after. */
+                        cf_die(line, "logical line exceeds %u characters",
+                               (unsigned)sizeof(line_buf) - 1);
                     memcpy(line_buf + llen, p, n);
                     llen += n;
                     p += run;
@@ -1201,24 +1271,30 @@ static void preprocess_text(const char *src, int depth) {
                 const char *id = q;
                 while (is_ident_char(*q)) q++;
                 bool ok = active && (find_macro(id, (size_t)(q - id)) >= 0);
-                if (cond_sp < 32) cond_stack[cond_sp++] = (active ? 2 : 0) | (ok ? 1 : 0);
+                if (cond_sp >= 32)
+                    cf_die(line, "nested #if exceeds %d (conditional stack full)", 32);
+                cond_stack[cond_sp++] = (active ? 2 : 0) | (ok ? 1 : 0);
                 active = ok;
             } else if (klen == 6 && memcmp(kw, "ifndef", 6) == 0) {
                 const char *id = q;
                 while (is_ident_char(*q)) q++;
                 bool ok = active && (find_macro(id, (size_t)(q - id)) < 0);
-                if (cond_sp < 32) cond_stack[cond_sp++] = (active ? 2 : 0) | (ok ? 1 : 0);
+                if (cond_sp >= 32)
+                    cf_die(line, "nested #if exceeds %d (conditional stack full)", 32);
+                cond_stack[cond_sp++] = (active ? 2 : 0) | (ok ? 1 : 0);
                 active = ok;
             } else if (klen == 2 && memcmp(kw, "if", 2) == 0) {
-                bool ok = active && eval_pp_if_cond(q);
-                if (cond_sp < 32) cond_stack[cond_sp++] = (active ? 2 : 0) | (ok ? 1 : 0);
+                bool ok = active && eval_pp_if_cond(q, line);
+                if (cond_sp >= 32)
+                    cf_die(line, "nested #if exceeds %d (conditional stack full)", 32);
+                cond_stack[cond_sp++] = (active ? 2 : 0) | (ok ? 1 : 0);
                 active = ok;
             } else if (klen == 4 && memcmp(kw, "elif", 4) == 0) {
                 if (cond_sp > 0) {
                     int prev = cond_stack[cond_sp - 1];
                     bool parent_active = (prev & 2) != 0;
                     bool was_taken = (prev & 1) != 0;
-                    bool ok = parent_active && !was_taken && eval_pp_if_cond(q);
+                    bool ok = parent_active && !was_taken && eval_pp_if_cond(q, line);
                     active = ok;
                     if (ok) cond_stack[cond_sp - 1] |= 1;
                 }
@@ -1307,8 +1383,31 @@ static void preprocess_text(const char *src, int depth) {
                     memcpy(fname, st, fl);
                     fname[fl] = '\0';
                     include_local_file(fname, depth, line - 1);
+                } else {
+                    cf_die(line, "#include expects \"file\" or <file> "
+                                 "(computed includes are not supported)");
                 }
+            } else if (active && klen == 5 && memcmp(kw, "error", 5) == 0) {
+                /* C99 6.10.1 requires #error to issue a diagnostic.  It used to
+                 * fall through to the blank-line emit below, so a translation
+                 * unit that was *required* to fail compiled cleanly.  Guarded by
+                 * `active` so a #error in a dead #if branch stays dead. */
+                while (*q == ' ' || *q == '\t') q++;
+                cf_die(line, "#error %s", *q ? q : "(no message)");
+            } else if (active && klen == 4 && memcmp(kw, "line", 4) == 0) {
+                /* accepted and ignored: we have no #line support */
+            } else if (active && klen == 6 && memcmp(kw, "pragma", 6) == 0) {
+                /* accepted and ignored (tigr.h uses #pragma once) */
+            } else if (active && klen == 7 && memcmp(kw, "warning", 7) == 0) {
+                /* accepted and ignored (no warning infrastructure) */
+            } else if (active && klen > 0) {
+                char dname[32];
+                size_t dl = (klen < sizeof(dname) - 1) ? klen : sizeof(dname) - 1;
+                memcpy(dname, kw, dl);
+                dname[dl] = '\0';
+                cf_die(line, "unknown preprocessing directive '#%s'", dname);
             }
+            /* klen == 0 is the legal null directive: a bare '#'. */
             /* Emit blank line to preserve line numbers */
             pp_emit_char('\n');
             continue;
@@ -1438,6 +1537,8 @@ void cf_lex_and_preprocess(const char *src) {
     s_macro_pool_used = 0;
     memset(s_macro_head, 0, sizeof(s_macro_head));
     s_pp_out_pos  = 0;
+    s_pp_line     = 0;
+    s_line_map_n  = 0;
     memset(s_vhdr_seen, 0, sizeof(s_vhdr_seen));
     g_cf.tok_count = 0;
     g_cf.str_used  = 0;
@@ -1482,7 +1583,13 @@ void cf_lex_and_preprocess(const char *src) {
     /* Tokenize g_cf.pp_buf */
     const char *base = g_cf.pp_buf;
     const char *p    = base;
-    uint32_t line    = 1;
+    /* `nl` counts newlines consumed from pp_buf; `line` is the ORIGINAL source
+     * line the token sits on, recovered from the map the preprocessor built.
+     * Without it every diagnostic in a file that uses #include is off by the
+     * length of everything inlined before it. */
+    uint32_t nl   = 0;
+    uint32_t mi   = 0;
+    uint32_t line = (s_line_map_n > 0) ? s_line_map[0].delta : 1u;
 
     while (*p) {
         if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\v' || *p == '\f') {
@@ -1490,7 +1597,10 @@ void cf_lex_and_preprocess(const char *src) {
             continue;
         }
         if (*p == '\n') {
-            line++;
+            nl++;
+            while (mi + 1 < s_line_map_n && s_line_map[mi + 1].pp_line <= nl) mi++;
+            line = (s_line_map_n > 0) ? (uint32_t)((int32_t)nl + s_line_map[mi].delta)
+                                      : nl + 1u;
             p++;
             continue;
         }

@@ -78,6 +78,14 @@ int cf_fabric_init(void) {
                       PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANON, -1, 0);
     if (data == MAP_FAILED) {
+        /* Roll the slab back out.  jit_slab_base is cf_fabric_init()'s
+         * idempotency guard, so leaving it set here made every later call
+         * return 0 with data_arena still NULL -- and OP_GLOB_ADDR then
+         * computed NULL + offset, so the JIT'd program wrote to low memory. */
+        munmap(jit, JIT_BUF_SIZE);
+        g_cf.jit_slab_base = NULL;
+        g_cf.jit_slab_cur  = NULL;
+        g_cf.jit_buf       = NULL;
         return -1;
     }
     g_cf.data_arena = (uint8_t *)data;
@@ -99,7 +107,14 @@ int cf_fabric_init(void) {
     return 0;
 }
 
+/* Is the slab currently writable?  cf_die() uses this to put W^X back before
+ * unwinding: an error raised mid-emit longjmps straight out of cf_compile(),
+ * skipping the cf_fabric_exec_enable() that the normal path pairs with the
+ * cf_fabric_write_enable() above the emitter. */
+static int s_write_on;
+
 void cf_fabric_write_enable(void) {
+    s_write_on = 1;
 #if CF_ABI_DARWIN
     /* A MAP_JIT slab is switched by the platform toggle -- mprotect cannot make
      * it executable afterwards (empirically: the code then faults on entry).  A
@@ -114,6 +129,7 @@ void cf_fabric_write_enable(void) {
 }
 
 void cf_fabric_exec_enable(void) {
+    s_write_on = 0;
 #if CF_ABI_DARWIN
     if (s_slab_is_mapjit) {
         pthread_jit_write_protect_np(1);
@@ -136,6 +152,17 @@ void cf_fabric_flush_icache(void *ptr, size_t len) {
     (void)ptr;
     (void)len;
 #endif
+}
+
+uint32_t cf_jit_capacity(void) {
+    /* jit_buf is the slab base for the CLI and for link mode, but an advanced
+     * cursor in library mode (cf_compile keeps earlier functions live by moving
+     * the cursor forward).  The emitters index from jit_buf, so what they may
+     * write is whatever is left to the end of the slab. */
+    if (!g_cf.jit_slab_base || !g_cf.jit_buf) return JIT_BUF_SIZE;
+    size_t off = (size_t)(g_cf.jit_buf - g_cf.jit_slab_base);
+    if (off >= (size_t)JIT_BUF_SIZE) return 0;
+    return (uint32_t)((size_t)JIT_BUF_SIZE - off);
 }
 
 int64_t cf_now_ns(void) {
@@ -263,6 +290,12 @@ void cf_die(int line, const char *fmt, ...) {
     va_end(ap);
 
     if (g_cf.lib_mode) {
+        /* An error raised while the emitter holds the slab writable would
+         * otherwise unwind past cf_fabric_exec_enable(), leaving the whole
+         * mapping write-only (Linux: no PROT_EXEC, so the next call into any
+         * already-compiled function faults; Darwin: the MAP_JIT toggle left
+         * off, i.e. a W^X violation).  Put it back before unwinding. */
+        if (s_write_on) cf_fabric_exec_enable();
         longjmp(g_cf.err_jmpbuf, 1);
     }
     fprintf(stderr, "%s\n", g_cf.last_err);
@@ -312,8 +345,17 @@ static void *cf_resolve_internal(const char *name, int loud) {
     /* Darwin redirects these to __stdoutp/__stderrp, so dlsym("stdout")
      * misses; binding the address here is both faster and portable. */
     if (strcmp(name, "stdout")   == 0) return (void *)(uintptr_t)&stdout;
-    /* errno is (*__error()) on Darwin, so &errno is not a linkable symbol. */
-    if (strcmp(name, "errno")    == 0) return (void *)(uintptr_t)__error();
+    /* errno is (*__error()) on Darwin, so &errno is not a linkable symbol.
+     * glibc has no __error() at all -- there errno expands to
+     * (*__errno_location()) -- so this branch has to be per-ABI or the whole
+     * file fails to compile on Linux. */
+    if (strcmp(name, "errno") == 0) {
+#if CF_ABI_DARWIN
+        return (void *)(uintptr_t)__error();
+#else
+        return (void *)(uintptr_t)&errno;
+#endif
+    }
     if (strcmp(name, "stderr")   == 0) return (void *)(uintptr_t)&stderr;
     if (strcmp(name, "fopen")    == 0) return (void *)(uintptr_t)&fopen;
     if (strcmp(name, "fread")    == 0) return (void *)(uintptr_t)&fread;
@@ -384,6 +426,17 @@ void cf_link_begin(void) {
     s_link.active = 1;
 }
 
+/* Leave link mode.  The symbol/reloc tables are deliberately kept (cf_link_get_fn
+ * and friends read them after cf_link_files returns); only the mode bit is
+ * cleared.  This must run on EVERY exit from cf_link_files -- including the
+ * cf_die longjmp -- because cf_compile() keys four things off cf_link_active():
+ * whether to restore W^X and flush the icache, which jit_base_off to start at,
+ * whether an unresolved extern becomes a relocation or a direct dlsym, and
+ * where OP_STR_ADDR resolves.  Leaving it set made a cf_compile() *after* a
+ * link skip the W^X transition entirely, emit `blr` to address 0 for any
+ * extern it could not resolve, and read string literals from the wrong place. */
+void cf_link_end(void) { s_link.active = 0; }
+
 int cf_link_active(void) { return s_link.active; }
 
 uint32_t cf_link_data_end(void) { return s_link.data_end; }
@@ -399,7 +452,12 @@ static int link_trace_enabled(void) {
 }
 
 void cf_link_add_sym(const char *name, int is_code, uint32_t value, uint32_t body_value) {
-    if (s_link.sym_count >= CF_LINK_MAX_SYMS) return;
+    /* Dropping the symbol here used to be silent: the program's own definition
+     * never entered the table, so a later reference fell through to the host
+     * dlsym() and bound to whatever same-named libc/Host symbol existed -- or
+     * was reported as undefined. */
+    if (s_link.sym_count >= CF_LINK_MAX_SYMS)
+        cf_die(0, "too many link symbols (max %d)", CF_LINK_MAX_SYMS);
     CfLinkSym *sy = &s_link.syms[s_link.sym_count++];
     memset(sy, 0, sizeof(*sy));
     strncpy(sy->name, name, 63);
@@ -470,7 +528,12 @@ void cf_link_record_reloc(uint32_t patch_off, const char *name) {
 }
 
 void cf_link_note_init(uint32_t jit_off) {
-    if (s_link.init_count < CF_LINK_MAX_INITS) s_link.inits[s_link.init_count++] = jit_off;
+    /* One entry per TU that has a global-initializer core.  Skipping one left
+     * that TU's globals zero-initialised with no diagnostic. */
+    if (s_link.init_count >= CF_LINK_MAX_INITS)
+        cf_die(0, "too many translation units with global initializers (max %d)",
+               CF_LINK_MAX_INITS);
+    s_link.inits[s_link.init_count++] = jit_off;
 }
 
 /* Patch the 4-insn movz/movk sequence that a_mov_imm64 emitted with a zero

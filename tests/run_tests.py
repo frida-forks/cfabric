@@ -25,6 +25,7 @@ def test_arch(arch_label, cfabric_cmd, clang_arch_flags):
     assert programs, "No test programs found!"
     passed = 0
     failed = 0
+    skipped = 0
     print(f"\n=== Differential Suite [{arch_label}] ({len(programs)} programs) ===")
     with tempfile.TemporaryDirectory() as td:
         for path in programs:
@@ -33,8 +34,10 @@ def test_arch(arch_label, cfabric_cmd, clang_arch_flags):
             cc_cmd = ["clang", "-O2", "-std=c99"] + clang_arch_flags + [path, "-lm", "-o", ref_bin]
             cc = run_cmd(cc_cmd)
             if cc.returncode != 0:
+                # The oracle rejected the source: not a CFabric result either way,
+                # so it must not be counted as a failure (it used to be).
                 print(f"  [SKIP] {name}: clang failed: {cc.stderr.strip()}")
-                failed += 1
+                skipped += 1
                 continue
 
             ref_run = run_cmd((["arch", "-x86_64", ref_bin] if arch_label == "x86-64" and platform.machine() == "arm64" else [ref_bin]))
@@ -49,7 +52,8 @@ def test_arch(arch_label, cfabric_cmd, clang_arch_flags):
                 print(f"    cf  rc={cf_run.returncode} out={cf_run.stdout!r} err={cf_run.stderr!r}")
                 failed += 1
 
-    print(f"[{arch_label}] {passed}/{passed + failed} passed.")
+    tail = f", {skipped} skipped" if skipped else ""
+    print(f"[{arch_label}] {passed}/{passed + failed} passed{tail}.")
     return failed == 0
 
 
@@ -72,7 +76,7 @@ def test_wasm():
         return True
     validate = shutil.which("wasm-validate")
     runner = os.path.join(ROOT, "bench", "wasm_run_program.js")
-    passed = failed = 0
+    passed = failed = skipped = 0
     print(f"\n=== Differential Suite [Wasm] ({len(programs)} programs) ===")
     with tempfile.TemporaryDirectory() as td:
         for path in programs:
@@ -81,7 +85,7 @@ def test_wasm():
             cc = run_cmd(["clang", "-O2", "-std=c99", path, "-lm", "-o", ref_bin])
             if cc.returncode != 0:
                 print(f"  [SKIP] {name}: clang failed: {cc.stderr.strip()}")
-                failed += 1
+                skipped += 1
                 continue
             ref = run_cmd([ref_bin])
 
@@ -106,7 +110,8 @@ def test_wasm():
                 print(f"    ref rc={ref.returncode} out={ref.stdout!r}")
                 print(f"    wasm rc={got.returncode} out={got.stdout!r} err={got.stderr!r}")
                 failed += 1
-    print(f"[Wasm] {passed}/{passed + failed} passed.")
+    tail = f", {skipped} skipped" if skipped else ""
+    print(f"[Wasm] {passed}/{passed + failed} passed{tail}.")
     return failed == 0
 
 
@@ -114,6 +119,14 @@ def main():
     ok = True
     host_arch = platform.machine()
     cf_native = os.path.join(ROOT, "cfabric")
+
+    # Without an oracle there is no differential test to run.  Calling clang
+    # unguarded raised FileNotFoundError and aborted the whole suite; a missing
+    # toolchain is a skip, not a crash.
+    if not shutil.which("clang"):
+        print("[SKIP] clang not found on PATH; the differential suite needs it "
+              "as the oracle.")
+        sys.exit(0)
 
     if host_arch in ("arm64", "aarch64"):
         ok &= test_arch("ARM64", [cf_native], [])

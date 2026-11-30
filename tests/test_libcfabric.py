@@ -105,6 +105,103 @@ def run_lib_tests(lib_path, label):
     assert "cfabric:" in err
     print(f"  [PASS] error trapping: {err}")
 
+    # 4. Slab exhaustion must be a clean diagnostic, never a write past the
+    #    mmap.  In library mode jit_buf is an *advanced* cursor into the 4 MB
+    #    slab, so every emitter has to bound against cf_jit_capacity() -- the
+    #    space actually left -- and not against JIT_BUF_SIZE.
+    #
+    #    Triggering it deterministically needs the cursor parked within one big
+    #    compile of the end: cf_compile() wraps the cursor back to the slab base
+    #    once it is within 64 KB of the top, so we walk up to just short of that
+    #    line with medium-sized compiles and then emit one that no longer fits.
+    SLAB = 4 * 1024 * 1024
+    RESET_LINE = SLAB - 65536          # cf_compile() resets the cursor at/above this
+
+    def mk_bulk(tag, n=8000):
+        body = "\n".join("  s = s * 3 + %d;" % j for j in range(n))
+        return ("int bulk_%s(unsigned a) { unsigned s = a;\n%s\n return (int)s; }"
+                % (tag, body)).encode()
+
+    def mk_pad(k, n=250):
+        body = "\n".join("  s = s + %d;" % (k * 1000 + j) for j in range(n))
+        return ("int pad_%d(unsigned a) { unsigned s = a;\n%s\n return (int)s; }"
+                % (k, body)).encode()
+
+    def adv():
+        return (lib.cf_code_bytes() + 15) & ~15
+
+    # One big compile at a fresh cursor, to learn how much room it needs.
+    assert lib.cf_compile(mk_bulk("m")) == 0, lib.cf_last_error().decode()
+    big = adv()
+    assert big < RESET_LINE, "big compile is %d B, larger than the slab headroom" % big
+    target = SLAB - big + 4096         # leave less room than one more big compile
+    assert target < RESET_LINE, "cursor would reset before the target"
+
+    used, k = big, 0
+    while used < target:
+        assert lib.cf_compile(mk_pad(k)) == 0, lib.cf_last_error().decode()
+        used += adv()
+        k += 1
+        assert used < RESET_LINE, "cursor reset after %d pads (used=%d)" % (k, used)
+
+    # Now one more big compile cannot fit: it must be diagnosed, not overrun.
+    rc = lib.cf_compile(mk_bulk("x"))
+    assert rc != 0, "big compile fit unexpectedly (used=%d, big=%d)" % (used, big)
+    err = lib.cf_last_error().decode("utf-8", errors="replace")
+    assert any(t in err for t in ("overflow", "exceed", "limit")), err
+    print("  [PASS] slab exhaustion diagnosed cleanly after %d pads: %s"
+          % (k, err))
+
+    # ...and the library must still be healthy and its slab still executable
+    # (a botched W^X transition would fault on the very next call).
+    assert lib.cf_compile(b"int slab_probe(int v) { return v * 5; }") == 0, \
+        lib.cf_last_error().decode()
+    probe = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)(lib.cf_get_fn(b"slab_probe"))
+    assert probe(8) == 40, "library unusable after slab exhaustion"
+    print("  [PASS] library still compiles and executes after slab exhaustion")
+
+    # 5. Link mode must actually be exited.  cf_link_active() used to stay set
+    #    for the life of the process, so a cf_compile() *after* a link skipped
+    #    the W^X restore and the icache flush, started at a stale jit_base_off,
+    #    and turned any extern it could not resolve into `blr` to address 0.
+    if platform.machine() == "arm64":
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            a = os.path.join(td, "tu_a.c")
+            b = os.path.join(td, "tu_b.c")
+            open(a, "w").write("int helper(int x) { return x * 2 + 1; }\n")
+            # main() returns the value rather than printing it: printf writes to
+            # the C-level stdout, which Python's redirect_stdout cannot see.
+            open(b, "w").write(
+                "int helper(int x);\n"
+                "int main(void) { return helper(20); }\n")
+            paths = (ctypes.c_char_p * 2)(a.encode(), b.encode())
+            nul = (ctypes.c_char_p * 1)(b"\0")
+            lib.cf_link_files.argtypes = [ctypes.POINTER(ctypes.c_char_p), ctypes.c_int,
+                                          ctypes.POINTER(ctypes.c_char_p), ctypes.c_int,
+                                          ctypes.POINTER(ctypes.c_char_p), ctypes.c_int,
+                                          ctypes.c_int]
+            lib.cf_link_files.restype = ctypes.c_int
+            lib.cf_link_entry.restype = ctypes.c_void_p
+            lib.cf_link_get_fn.argtypes = [ctypes.c_char_p]
+            lib.cf_link_get_fn.restype = ctypes.c_void_p
+            lrc = lib.cf_link_files(paths, 2, nul, 0, nul, 0, 0)
+            assert lrc == 0, "cf_link_files failed: %s" % lib.cf_last_error().decode()
+            entry = lib.cf_link_entry()
+            assert entry, "no linked entry point"
+            mrc = ctypes.CFUNCTYPE(ctypes.c_int)(entry)()
+            assert mrc == 41, "linked main returned %r, expected 41" % mrc
+            hp = lib.cf_link_get_fn(b"helper")
+            assert hp, "linked symbol 'helper' not found"
+            assert ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)(hp)(20) == 41
+            # A plain cf_compile() now must work: this is what used to break.
+            assert lib.cf_compile(b"int after_link(int v) { return v + 6; }") == 0, \
+                lib.cf_last_error().decode()
+            after = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)(
+                lib.cf_get_fn(b"after_link"))
+            assert after(36) == 42, "cf_compile() after cf_link_files() broke"
+            print("  [PASS] cf_link_files() then cf_compile() both work")
+
 
 def main():
     ext = "dylib" if platform.system() == "Darwin" else "so"

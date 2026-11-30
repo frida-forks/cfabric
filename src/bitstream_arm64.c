@@ -28,6 +28,11 @@ typedef struct {
 
 #define ARM_FP_POOL_MAX 2048
 static uint32_t s_off;
+/* Bytes available from g_cf.jit_buf.  Defaults to the whole slab for paths
+ * that emit without going through cf_bitstream_emit_arm64(); the emit entry
+ * point refreshes it so library mode (where jit_buf is an advanced cursor)
+ * cannot write past the end of the mmap. */
+static uint32_t s_end = JIT_BUF_SIZE;
 static ArmFixup s_fixups[MAX_FIXUPS];
 static uint32_t s_fix_cnt;
 static uint32_t s_lbl_off[MAX_LABELS];
@@ -85,7 +90,7 @@ static const uint8_t ARM_INT_PIN[10] = { 19,20,21,22,23,24,25,26,27,28 };
 static const uint8_t ARM_FP_PIN[8]   = { 8,9,10,11,12,13,14,15 };
 
 static inline void emit32(uint32_t insn) {
-    if (s_off + 4 > JIT_BUF_SIZE) cf_die(0, "ARM64 JIT buffer overflow");
+    if (s_off + 4 > s_end) cf_die(0, "ARM64 JIT buffer overflow");
     memcpy(g_cf.jit_buf + s_off, &insn, 4);
     s_off += 4;
 }
@@ -1531,6 +1536,7 @@ static void emit_one_core_arm64(IPCore *core) {
 
 void cf_bitstream_emit_arm64(void) {
     s_off         = cf_link_active() ? g_cf.jit_base_off : 0;
+    s_end         = cf_jit_capacity();
     s_fix_cnt     = 0;
     s_fp_pool_cnt = 0;
 
@@ -1556,7 +1562,7 @@ void cf_bitstream_emit_arm64(void) {
     if (s_fp_pool_cnt > 0) {
         if (s_off & 4u) emit32(0xD503201Fu); /* nop to 8-byte align */
         fp_pool_base = s_off;
-        if (s_off + s_fp_pool_cnt * 8u > JIT_BUF_SIZE) cf_die(0, "ARM64 JIT FP pool overflow");
+        if (s_off + s_fp_pool_cnt * 8u > s_end) cf_die(0, "ARM64 JIT FP pool overflow");
         memcpy(g_cf.jit_buf + s_off, s_fp_pool, (size_t)s_fp_pool_cnt * 8u);
         s_off += s_fp_pool_cnt * 8u;
     }
@@ -1599,6 +1605,8 @@ void cf_bitstream_emit_arm64(void) {
         uint32_t str_off = s_off;
         memcpy(g_cf.jit_buf + bm_str_patch, &str_off, 4);
         if (g_cf.str_used > 0) {
+            if (s_off + g_cf.str_used > s_end)
+                cf_die(0, "ARM64 JIT buffer overflow (string pool)");
             memcpy(g_cf.jit_buf + s_off, g_cf.str_pool, g_cf.str_used);
             s_off = (s_off + g_cf.str_used + 7u) & ~7u;
         }

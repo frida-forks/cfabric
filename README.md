@@ -1,6 +1,6 @@
 # CFabric
 
-**A ~293 KB (stripped `-Os`), quad-target (ARM64, x86-64, RV64 & wasm32), zero-dependency FPGA-HLS C99 compiler, embeddable micro-JIT, WebAssembly emitter, Verilog-2001 RTL emitter, and bare-metal kernel compiler.**
+**A ~391 KB (stripped `-Os`, see `make size`), quad-target (ARM64, x86-64, RV64 & wasm32), zero-dependency FPGA-HLS C99 compiler, embeddable micro-JIT, WebAssembly emitter, Verilog-2001 RTL emitter, and bare-metal kernel compiler.**
 
 Built as a sibling project to [PyFabric](../python), CFabric applies the exact same **zero-`malloc` flat 16-byte FPGA circuit netlist** architecture to **Synthesizable C99 + `libc` FFI** across **ARM64 (AArch64), x86-64 (SysV AMD64) and RISC-V 64 (RV64IMAFD / LP64D)** from a single zero-dependency C99 codebase.
 
@@ -87,7 +87,7 @@ libm). Structural tail calls lower to `return_call`, so deep tail recursion
 does not grow the stack. SIMD is still disabled for `ARCH_WASM`, and
 `--wasm-names` adds a `name` section for readable DevTools/stack traces.
 
-That makes the compiler's whole 22-program differential suite runnable as
+That makes the compiler's whole 26-program differential suite runnable as
 Wasm: `python3 tests/run_tests.py --wasm` (part of `make test`) compiles every
 `tests/programs/*.c` to a module, validates it and diffs its output against
 clang. `make fuzz` complements it with generated UB-free programs compared on
@@ -120,20 +120,20 @@ Reproduce with `make bench-wasm`, `make bench-wasm-cfabric` and
 
 | Dimension | **CFabric** | **TinyCC (`mob`)** | **Clang 21 (`-O3`)** |
 | :--- | :--- | :--- | :--- |
-| **Stripped Binary Size** | **293 KB (`-Os`) / 374 KB (`-O2`)** *(all 7 targets in 1 bin)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
-| **Compile Latency (20 programs)** | **0.29 ms pipeline / 3.6 ms wall** | 28.3 ms | 70.4 ms |
+| **Stripped Binary Size** | **391 KB (`-Os`) / 488 KB (`-O2`)** *(every target in 1 bin; reproduce with `make size`)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
+| **Compile Latency (31 sources)** | **0.29 ms pipeline / 3.6 ms wall** | 28.3 ms | 70.4 ms |
 | **Execution Model** | One-shot whole-program JIT into a W^X slab — no interpreter, no tiers | Compile-and-go to a file | AOT, static binary |
 | **Generated Code (`__text`) vs Clang** | 1,176 B (2.8×) | 1,284 B (3.1×) | **418 B** |
 | **C Standard Coverage** | Synthesizable C99 + virtual headers + `dlsym` `libc` | Full C99 / partial C11 + real SDK headers | Full C89/C99/C11/C17/C23 |
 | **Optimization Passes** | Const fold, magic-div `SMULH` SR, LVN & dominating Load-CSE + Store-to-Load Forwarding, LICM, DSP FMA/LEA fusion, hardware `fmin`/`fmax`/`popcnt`/`ctz` & FP literal pools, branchless MUX & netlist if-conversion, direct `&&`/`\|\|` short-circuit, selective loop-aware inlining, associative TRE accumulator loopify, counted-loop unrolling, 128-bit NEON/SSE SIMD auto-vectorizer, global-addr hoisting, cold-exit outlining, DCE, Exact-CFG Interval-Coloring PnR | Single-pass naive register/stack codegen | Full LLVM SSA, LICM, inlining, auto-vectorization |
 | **Targets in Single Binary** | ARM64 + x86-64 + RV64 + Verilog-2001 + Bare-Metal (ARM64 EL1, x86-64 Long Mode & RV64 M-Mode) | Single configured CPU | Multi-ISA (with external linker) |
-| **Embeddable In-Process JIT** | `libcfabric` (**~290 KB `-Os` / ~370 KB `-O2`**) | `libtcc` | LLVM OrcJIT (~tens of MB) |
+| **Embeddable In-Process JIT** | `libcfabric` (**~407 KB `-Os` / ~503 KB `-O2`**) | `libtcc` | LLVM OrcJIT (~tens of MB) |
 
 ---
 
 ## Four Ways to Use CFabric
 
-### 1. Standalone Tri-ISA C99 JIT Runner
+### 1. Standalone Quad-Target C99 JIT Runner
 ```sh
 make          # builds native cfabric + libcfabric.dylib/.so
 make x64      # on Apple Silicon macOS, also builds cfabric-x64 + libcfabric-x64.dylib
@@ -218,7 +218,7 @@ qemu-system-riscv64 -M virt -bios none -nographic -kernel examples/cos_kernel_ri
 - **Types**: `void`, `bool`/`_Bool`, `char`, `short`, `int`, `long`, `long long`, `int8/16/32/64_t`, `uint8/16/32/64_t`, `size_t`, `float`, `double`, pointers (`T*`, `void*`, multi-level), fixed arrays (`T a[N]`, 2-D arrays with full `m[i][j]` subscripting, `int m[][N]`/`int (*m)[N]` parameters, pointer-to-array arithmetic with row stride, `typedef int Row[4]`, nested-brace initializers, local `typedef`) — all differentially tested against `cc -O2` (`tests/test_2d_arrays.py`); `struct` & `union` (natural alignment, nesting, by-value assignment **and by-value parameters/returns**), designated initializers (`.field = v`, `[i] = v`), `enum`, `typedef`, function pointers (`int (*fp)(int, int)`, typedefs, tables, indirect calls & `libc` `qsort()` callbacks), `static` function-local variables, `goto` & labeled statements, `const`/`static`/`extern`/`inline`/`restrict`/`volatile`.
 - **Automatic `addr_taken` Escape Analysis**: Scalar locals never having `&x` taken live purely in pinned Flip-Flop registers (`x19`–`x28` / `d8`–`d15` on ARM64; `rbx`/`r12`–`r15` / `r8`–`r10` / leaf `xmm4`–`xmm11` on x86-64; `s1`, `s2`–`s11` / `fs0`–`fs11` on RV64); `&local`, local arrays, and structs/unions live in aligned stack-frame memory.
 - **Preprocessor & Virtual Std Headers**: Object-like & function-like `#define F(a, b)` macros (with `#` stringification and `##` token pasting), `#undef`, `#ifdef`/`#ifndef`/`#if` (full constant integer expressions & `defined(...)`)/`#elif`/`#else`/`#endif`, `#include "local.h"`, and instant virtualized `<stdint.h>`, `<stdbool.h>`, `<stddef.h>`, `<limits.h>`, `<inttypes.h>`, `<math.h>`, `<stdio.h>`, `<stdlib.h>` (incl. `qsort`), `<string.h>`, `<time.h>`, `<cfabric/mmio.h>` backed by `dlsym` host `libc` FFI (supporting both Darwin ARM64 stack-varargs and SysV AMD64 `al = #xmm` varargs for `printf`/`snprintf`).
-- **Out of Scope (v1)**: Host `/usr/include` header parsing, variadic `#define` (`__VA_ARGS__`), bitfields, VLAs, compound literals, `setjmp`/`longjmp`, and inline `asm` (struct parameters and returns **by value** are supported).
+- **Out of Scope (v1)**: Host `/usr/include` header parsing, variadic `#define` (`__VA_ARGS__`), bitfields, VLAs, compound literals, and inline `asm` (struct parameters and returns **by value** are supported). `setjmp`/`longjmp` is *not* out of scope: `<setjmp.h>` is virtualised and round-tripping through nested frames is covered by `tests/test_hosted.py`.
 
 ---
 
@@ -302,7 +302,7 @@ list, and the M1/M2/M3 path (varargs → linker → port).
 
 ```sh
 make && make x64
-make test   # ARM64 + x86-64 + Wasm differential suites vs clang -O2 (18 programs
+make test   # ARM64 + x86-64 + Wasm differential suites vs clang -O2 (26 programs
             # each), libcfabric, Verilator RTL lint, QEMU boot tests, the RV64
             # bare-metal suite, Game Boy (blargg/acid2) + headless browser demo,
             # include-limit and tooling smoke tests, and a short fuzz run.

@@ -21,6 +21,13 @@
 #define MAX_LABELS        16384     /* Control-flow labels */
 #define MAX_FIXUPS        16384     /* Forward branch/call patch entries */
 #define MAX_LOCALS        512       /* Up to 512 scalar variables per function */
+#define PNR_WORDS         ((MAX_LOCALS + 63) / 64)  /* 64-bit words per Flip-Flop
+                                     * liveness/def bitset.  These used to be a
+                                     * hard-coded [2] (128 slots) while
+                                     * MAX_LOCALS was 512, so any function with
+                                     * >=128 live flip-flops indexed one word
+                                     * past the end and corrupted the adjacent
+                                     * basic block's row. */
 #define MAX_GLOBALS       1024       /* Up to 1024 global/static variables */
 #define MAX_EXTERNS       1024       /* Up to 1024 external libc/host functions */
 #define MAX_USER_SYMS     256       /* Up to 256 cf_add_symbol() host bindings */
@@ -649,9 +656,15 @@ int      cf_fabric_init(void);
 void     cf_fabric_write_enable(void);
 void     cf_fabric_exec_enable(void);
 void     cf_fabric_flush_icache(void *ptr, size_t len);
+/* Bytes still available at g_cf.jit_buf.  The emitters bound against this
+ * rather than JIT_BUF_SIZE because in library mode jit_buf is an *advanced*
+ * cursor into the slab, not its base: checking against the full slab size let
+ * a second cf_compile() write up to 4 MB past the end of the mmap. */
+uint32_t cf_jit_capacity(void);
 
 /* --- Separate compilation / link mode (CLI_LINK) --- */
 void     cf_link_begin(void);
+void     cf_link_end(void);
 int      cf_link_active(void);
 /* 1 while cf_link_finalize() is patching: emit-time resolution defers to a
  * relocation, but the finalizer must still be able to bind host libc. */

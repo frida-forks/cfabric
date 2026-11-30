@@ -39,8 +39,19 @@ static int link_read_tu(const char *path) {
         return -1;
     }
     ssize_t n = read(fd, g_cf.src_buf, SRC_BUF_SIZE - 1);
-    close(fd);
     if (n < 0) n = 0;
+    int too_big = 0;
+    if (n >= SRC_BUF_SIZE - 1) {
+        char extra;
+        too_big = (read(fd, &extra, 1) == 1);
+    }
+    close(fd);
+    if (too_big) {
+        snprintf(g_cf.last_err, sizeof(g_cf.last_err),
+                 "cfabric: '%s' exceeds the %d-byte source limit",
+                 path, SRC_BUF_SIZE);
+        return -1;
+    }
     g_cf.src_buf[n] = '\0';
     return 0;
 }
@@ -93,6 +104,7 @@ int cf_link_files(const char *const *paths, int n,
         return -1;
     }
     if (setjmp(g_cf.err_jmpbuf) != 0) {
+        cf_link_end();   /* cf_die unwinds here from anywhere below */
         g_cf.cli_flags = saved_cli_flags;
         return -1;
     }
@@ -126,6 +138,7 @@ int cf_link_files(const char *const *paths, int n,
     for (int i = 0; i < n; i++) {
         int64_t tu_t0 = trace_tu ? cf_now_ns() : 0;
         if (link_read_tu(paths[i]) != 0) {
+            cf_link_end();
             g_cf.cli_flags = saved_cli_flags;
             return -1;
         }
@@ -159,6 +172,7 @@ int cf_link_files(const char *const *paths, int n,
             snprintf(g_cf.last_err, sizeof(g_cf.last_err),
                      "cfabric: link: data arena overflow (%d TUs, %u bytes)",
                      n, (unsigned)(g_cf.data_base + tu_end));
+            cf_link_end();
             g_cf.cli_flags = saved_cli_flags;
             return -1;
         }
@@ -177,6 +191,7 @@ int cf_link_files(const char *const *paths, int n,
     if (cf_link_finalize() > 0) {
         snprintf(g_cf.last_err, sizeof(g_cf.last_err),
                  "cfabric: link: unresolved symbols (see stderr)");
+        cf_link_end();
         g_cf.cli_flags = saved_cli_flags;
         return -1;
     }
@@ -189,6 +204,7 @@ int cf_link_files(const char *const *paths, int n,
     s_link_relocs = cf_link_reloc_count();
 
     if (!emit_only) cf_link_run_inits();
+    cf_link_end();
     g_cf.cli_flags = saved_cli_flags;
     return 0;
 }

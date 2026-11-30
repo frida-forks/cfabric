@@ -1,11 +1,11 @@
-# CFabric — Tri-ISA (ARM64, x86-64 & RV64) FPGA-HLS C99 Compiler & Micro-JIT
+# CFabric — quad-target (ARM64, x86-64, RV64 & wasm32) FPGA-HLS C99 Compiler & Micro-JIT
 # Zero external dependencies. Supports macOS (ARM64 & x86-64/Rosetta) & Linux (ARM64, x86-64 & RV64).
 
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
 CC      := cc
-CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Iinclude
+CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Iinclude -MMD -MP
 
 CORE_SRCS := src/runtime.c \
              src/link_api.c \
@@ -47,7 +47,12 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test bench bench-rv64 bench-examples bench-compile demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm demo-gameboy-web demo-gameboy-web-serve doom-play bench-doom fuzz
+.PHONY: all lib x64 clean test check asan size fuzz bench bench-rv64 bench-wasm bench-wasm-cfabric \
+        bench-examples bench-compile bench-par bench-doom \
+        demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
+        demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm \
+        demo-gameboy-web demo-gameboy-web-serve \
+        doom-progress doom-link doom-run doom-play doom-wad
 
 all: $(TARGET) $(LIB_TARGET)
 
@@ -56,8 +61,25 @@ lib: $(LIB_TARGET)
 build:
 	mkdir -p build
 
-build/%.o: src/%.c src/cfabric_ir.h include/cfabric.h | build
+# Rebuild objects when the compile flags change.  `make check`, `make asan` and
+# `make size` each rebuild with a different CFLAGS; without this stamp the next
+# plain `make` would happily link those objects with the default flags -- an
+# ASan object linked without -fsanitize fails at link time.  The stamp is only
+# rewritten when its contents actually change, so an ordinary build stays a
+# no-op.
+.PHONY: FORCE
+FORCE:
+build/.cflags: FORCE | build
+	@printf '%s\n' '$(CFLAGS)' > $@.tmp
+	@if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi
+
+build/%.o: src/%.c src/cfabric_ir.h include/cfabric.h build/.cflags | build
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+# -MMD -MP (see CFLAGS) keeps a .d beside every .o, so a header edit rebuilds
+# whatever includes it -- including headers added later, which the previous
+# hand-written two-header prerequisite list would have silently missed.
+-include $(CLI_OBJS:.o=.d) $(LIB_OBJS:.o=.d) $(X64_CLI_OBJS:.o=.d) $(X64_LIB_OBJS:.o=.d)
 
 $(TARGET): $(CLI_OBJS)
 	$(CC) $(CFLAGS) -o $@ $(CLI_OBJS) $(LDFLAGS)
@@ -69,11 +91,15 @@ ifeq ($(UNAME_S),Darwin)
 build_x64:
 	mkdir -p build_x64
 
-build_x64/%.o: src/%.c src/cfabric_ir.h include/cfabric.h | build_x64
+build_x64/.cflags: FORCE | build_x64
+	@printf '%s\n' '$(X64_CFLAGS)' > $@.tmp
+	@if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi
+
+build_x64/%.o: src/%.c src/cfabric_ir.h include/cfabric.h build_x64/.cflags | build_x64
 	$(CC) $(X64_CFLAGS) -c -o $@ $<
 
 $(X64_TARGET): $(X64_CLI_OBJS)
-	$(CC) $(X64_CFLAGS) -o $@ $(X64_CLI_OBJS)
+	$(CC) $(X64_CFLAGS) -o $@ $(X64_CLI_OBJS) $(LDFLAGS)
 
 $(X64_LIB_TARGET): $(X64_LIB_OBJS)
 	$(CC) $(X64_CFLAGS) -dynamiclib -install_name @rpath/$(X64_LIB_TARGET) -o $@ $(X64_LIB_OBJS)
@@ -102,6 +128,7 @@ test: all x64
 	python3 tests/test_many_locals.py
 	python3 tests/test_hosted.py
 	python3 tests/test_boundaries.py
+	python3 tests/test_correctness_fixes.py
 	python3 tests/test_tooling.py
 	python3 tests/test_parallel.py
 	python3 tests/test_varargs.py
@@ -206,7 +233,7 @@ TIGR_DIR  := $(CURDIR)/examples/tigr
 SDL2_DIR  := $(shell brew --prefix sdl2 2>/dev/null || echo /opt/homebrew)
 
 demo-tigr: all
-	$(TIGR_DEMO_PRE) ./cfabric examples/tigr/tigr_demo.c
+	./cfabric examples/tigr/tigr_demo.c
 	@echo "wrote tigr_demo.ppm  (open tigr_demo.ppm)"
 
 demo-tigr-window: all
@@ -243,7 +270,10 @@ JUGGLER_PARTS := --include examples/juggler/graham_rt1.c \
                  --include examples/juggler/scene.c \
                  --include examples/juggler/juggler_core.c
 
-tigr_cocoa: all examples/tigr/tigr_cocoa.m examples/tigr/tigr_host.h
+# Depends on $(LIB_TARGET): the host links -lcfabric, so a rebuilt library has
+# to relink this binary or it keeps running stale code (an rpath baked in by an
+# older build is what made `make test` fail on a moved checkout).
+tigr_cocoa: $(LIB_TARGET) examples/tigr/tigr_cocoa.m examples/tigr/tigr_host.h
 	$(CC) -O2 -fobjc-arc -Iinclude -Iexamples/tigr \
 	      -DTIGR_DIR='"$(TIGR_DIR)"' -o tigr_cocoa examples/tigr/tigr_cocoa.m \
 	      -L$(CURDIR) -lcfabric -framework Cocoa -framework ImageIO -framework AudioToolbox \
@@ -289,4 +319,36 @@ demo-juggler-ham: tigr_cocoa
 	./tigr_cocoa --define JUGGLER_HAM=1 $(JUGGLER_PARTS) --cart examples/juggler/juggler_cart.c
 
 clean:
-	rm -rf build build_x64 $(TARGET) $(LIB_TARGET) cfabric-x64 libcfabric-x64.dylib tigr_sdl tigr_cocoa tigr_demo.ppm juggler.ppm doom_mac
+	rm -rf build build_x64 $(TARGET) $(LIB_TARGET) cfabric-x64 libcfabric-x64.dylib \
+	       tigr_sdl tigr_cocoa doom_mac \
+	       tigr_demo.ppm juggler.ppm prog.wasm doom_frame.ppm cf_hosted_surface.tmp
+
+# Rebuild everything with warnings as errors.  The default build uses -Wall
+# -Wextra but does not fail on them, so this is the gate that makes a new
+# warning visible.
+check:
+	$(MAKE) clean
+	$(MAKE) CFLAGS="$(CFLAGS) -Werror" all
+
+# Sanitizer build (opt-in: `make asan`, then `make test`).
+#   make asan                       # AddressSanitizer + UBSan
+#   make asan SAN=undefined         # UBSan alone
+# Note the JIT slab is mmap'd and mprotect'd by design, so ASan reports about
+# that region are expected; see docs/architecture.md.
+SAN ?= address,undefined
+asan:
+	$(MAKE) clean
+	$(MAKE) CFLAGS="$(CFLAGS) -fsanitize=$(SAN) -fno-omit-frame-pointer -g" \
+	           LDFLAGS="$(LDFLAGS) -fsanitize=$(SAN)" \
+	           LIB_LDFLAGS="$(LIB_LDFLAGS) -fsanitize=$(SAN)" all
+
+# Reproduce the headline binary-size claim in README.md ("~293 KB, stripped
+# -Os").  Rebuilds with -Os first, because the default build is -O2.
+size:
+	$(MAKE) clean
+	$(MAKE) CFLAGS="$(subst -O2,-Os,$(CFLAGS))" all
+	@cp $(TARGET) /tmp/cfabric-size && strip /tmp/cfabric-size && \
+	  printf 'stripped -Os: %s bytes (%s KB)\n' \
+	  "$$(wc -c < /tmp/cfabric-size | tr -d ' ')" \
+	  "$$(( $$(wc -c < /tmp/cfabric-size) / 1024 ))"; \
+	  rm -f /tmp/cfabric-size

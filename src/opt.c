@@ -1145,20 +1145,37 @@ static uint16_t s_caller_map[MAX_NODES];
 static uint16_t s_cal_map[MAX_NODES];
 static int32_t  s_lbl_remap[MAX_LABELS];
 
-static uint32_t count_core_callsites(uint32_t cid) {
-    uint32_t sites = 0;
+/* Call-site counts per core.  These used to be recomputed by scanning every
+ * node of every core on each query, and core_is_inlinable() asks once per
+ * OP_CORE_CALL in the caller -- so Round 2 was O(call-sites x whole-program)
+ * and dominated compile time on multi-function translation units.  One pass
+ * per rebuild, invalidated only when inlining actually rewrites the netlist,
+ * which is exactly when the answer can change. */
+static uint32_t s_callsite_cnt[MAX_CORES];
+static bool     s_callsite_ready;
+
+static void invalidate_callsite_counts(void) { s_callsite_ready = false; }
+
+static void rebuild_callsite_counts(void) {
+    memset(s_callsite_cnt, 0, sizeof(s_callsite_cnt));
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         const IPCore *cr = &g_cf.cores[c];
         if (!cr->is_defined) continue;
         for (uint32_t i = cr->start_node; i < cr->end_node; i++) {
             const Node *n = &g_cf.nodes[i];
-            if (!(n->flags & FLAG_DEAD) && (n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL) &&
-                (uint32_t)n->imm == cid) {
-                sites++;
+            if (!(n->flags & FLAG_DEAD) &&
+                (n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL) &&
+                (uint32_t)n->imm < MAX_CORES) {
+                s_callsite_cnt[n->imm]++;
             }
         }
     }
-    return sites;
+    s_callsite_ready = true;
+}
+
+static uint32_t count_core_callsites(uint32_t cid) {
+    if (!s_callsite_ready) rebuild_callsite_counts();
+    return (cid < MAX_CORES) ? s_callsite_cnt[cid] : 0;
 }
 
 static uint32_t count_core_loops(const IPCore *c) {
@@ -1326,6 +1343,9 @@ static bool inline_into_core(uint32_t caller_id) {
                 out_cnt + cal_span + 32 < INLINE_BUF_CAP &&
                 g_cf.node_count + out_cnt + cal_span + 64 < MAX_NODES) {
                 did_inline = true;
+                /* The netlist is about to change, so cached call-site counts
+                 * are no longer trustworthy; the next query rebuilds them. */
+                invalidate_callsite_counts();
 
                 /* 1. Map callee locals (reusing caller slots & substituting const params!) */
                 uint16_t slot_map[MAX_LOCALS];
@@ -2370,7 +2390,7 @@ static bool pass_expand_const_div(IPCore *core) {
 typedef struct {
     uint32_t hdr, back;
     uint32_t first_br;
-    uint64_t wr_mask[2];
+    uint64_t wr_mask[PNR_WORDS];
     bool     has_call;
     bool     has_mem_st;
     uint16_t live_int;
@@ -2394,7 +2414,7 @@ typedef struct {
 static int8_t   s_licm_node_h[MAX_NODES];   /* hoist index for rewritten node, or -1 */
 static uint16_t s_licm_var_idx[MAX_NODES];  /* variant index wire for kind==1 */
 
-static inline bool licm_mask_has(const uint64_t m[2], int slot) {
+static inline bool licm_mask_has(const uint64_t *m, int slot) {
     if (slot < 0 || slot >= MAX_LOCALS) return true;
     return (m[slot >> 6] & (1ULL << (slot & 63))) != 0;
 }
@@ -2594,19 +2614,34 @@ static bool pass_licm(IPCore *core) {
                                 hit = h; break;
                             }
                         }
-                        /* Check if inv_sl is ONLY used in base+inv MEM_LD/ST inside target_L (0 net reg cost!) */
+                        /* Check if inv_sl is ONLY used in base+inv MEM_LD/ST inside target_L (0 net reg cost!)
+                         *
+                         * This is a triple nest over the loop body -- O(loop^3)
+                         * when the slot is read often and each read feeds an ADD
+                         * that many later nodes consume -- and it runs for every
+                         * candidate hoist.  The budget bounds it: once spent we
+                         * simply stop proving "zero register cost" and fall back
+                         * to licm_budget_ok(), which is conservative.  Losing a
+                         * possible hoist costs performance; running unbounded
+                         * costs compile time on exactly the large loops that
+                         * matter. */
                         bool zero_reg_cost = true;
+                        uint32_t zrc_budget = 250000;
                         for (uint32_t u = loops[target_L].hdr; u <= loops[target_L].back && zero_reg_cost; u++) {
                             const Node *un = &g_cf.nodes[u];
                             if ((un->flags & FLAG_DEAD) || un->op != OP_FFLOP_RD || un->imm != iimm) continue;
                             /* Every user of this FFLOP_RD(inv_sl) must be an ADD feeding MEM_LD/ST(base, ADD) */
                             for (uint32_t v = u + 1; v <= loops[target_L].back && zero_reg_cost; v++) {
+                                if (zrc_budget == 0) { zero_reg_cost = false; break; }
+                                zrc_budget--;
                                 const Node *vn = &g_cf.nodes[v];
                                 if (vn->flags & FLAG_DEAD) continue;
                                 if (vn->in0 == u || vn->in1 == u || vn->in2 == u) {
                                     if (vn->op != OP_ADD) { zero_reg_cost = false; break; }
                                     bool only_mem = false;
                                     for (uint32_t m = v + 1; m <= loops[target_L].back; m++) {
+                                        if (zrc_budget == 0) { zero_reg_cost = false; break; }
+                                        zrc_budget--;
                                         const Node *mn = &g_cf.nodes[m];
                                         if (mn->flags & FLAG_DEAD) continue;
                                         if (mn->in0 == v || mn->in2 == v) { zero_reg_cost = false; break; }
@@ -2619,6 +2654,7 @@ static bool pass_licm(IPCore *core) {
                                 }
                             }
                         }
+                        if (zrc_budget == 0) zero_reg_cost = false;
                         if (hit < 0 && n_hoists < 16 && core->num_locals < MAX_LOCALS &&
                             (zero_reg_cost || licm_budget_ok(&loops[target_L], false))) {
                             hit = n_hoists++;
@@ -3579,6 +3615,7 @@ void cf_opt_netlist(void) {
     }
 
     /* Round 2: Inline small pure-leaf IP Cores & re-optimize expanded callers */
+    invalidate_callsite_counts();   /* Round 1's DCE removed call sites */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
         if (!core->is_defined) continue;

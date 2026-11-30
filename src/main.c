@@ -173,8 +173,20 @@ static int load_source(const char *path) {
         return -1;
     }
     ssize_t n = read(fd, g_cf.src_buf, SRC_BUF_SIZE - 1);
-    close(fd);
     if (n < 0) n = 0;
+    /* A file larger than the buffer used to be cut mid-token and then compiled
+     * as if that were the whole translation unit. */
+    int too_big = 0;
+    if (n >= SRC_BUF_SIZE - 1) {
+        char extra;
+        too_big = (read(fd, &extra, 1) == 1);
+    }
+    close(fd);
+    if (too_big) {
+        fprintf(stderr, "cfabric: '%s' exceeds the %d-byte source limit\n",
+                path, SRC_BUF_SIZE);
+        return -1;
+    }
     g_cf.src_buf[n] = '\0';
     return 0;
 }
@@ -270,7 +282,11 @@ int main(int argc, char **argv) {
         const char *a = argv[i];
         if (link_mode && strcmp(a, "--") == 0) { prog_arg_start = i + 1; break; }
         if (link_mode && a[0] != '-') {
-            if (link_count < 256) link_inputs[link_count++] = argv[i];
+            if (link_count >= 256) {
+                fprintf(stderr, "cfabric: too many input files (max 256)\n");
+                return 1;
+            }
+            link_inputs[link_count++] = argv[i];
             continue;
         }
         if (input_arg != NULL) {
