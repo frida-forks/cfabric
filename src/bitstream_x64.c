@@ -434,8 +434,12 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
         ExternFn *ef = &g_cf.externs[cn->imm];
         if (is_bm) cf_die(0, "extern call '%s' not available in --bare-metal mode", ef->name);
         if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
-        if (!ef->resolved_addr && g_cf.target_arch == HOST_ARCH) {
-            cf_die(0, "unresolved external symbol '%s'", ef->name);
+        if (!ef->resolved_addr) {
+            /* Never emit a call through address 0: an extern that dlsym
+             * cannot resolve is a hard error on every target, not just the
+             * host -- a cross build used to call address 0. */
+            cf_die(0, "unresolved external symbol '%s' (not available for this target)",
+                   ef->name);
         }
         x_mov_ri64(X_RAX, (uint64_t)n_fp);
         /* Use r11 for call target (safe: all args loaded, r11 is caller-saved) */
@@ -1122,8 +1126,12 @@ static void emit_one_core_x64(IPCore *core) {
             if (n->aux == 1) {
                 ExternFn *ef = &g_cf.externs[n->imm];
                 if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
-                if (!ef->resolved_addr && g_cf.target_arch == HOST_ARCH) {
-                    cf_die(0, "unresolved external symbol '%s'", ef->name);
+                if (!ef->resolved_addr) {
+                    /* Never emit a call through address 0: an extern that
+                     * dlsym cannot resolve is a hard error on every target, not
+                     * just the host -- a cross build used to call address 0. */
+                    cf_die(0, "unresolved external symbol '%s' (not available for this target)",
+                           ef->name);
                 }
                 x_mov_ri64(rd, (uint64_t)(uintptr_t)ef->resolved_addr);
             } else {

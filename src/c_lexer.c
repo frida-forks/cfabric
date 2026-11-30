@@ -189,6 +189,7 @@ static void inject_virtual_header(const char *hdr) {
             define_macro("INT32_MAX",  "2147483647");
             define_macro("UINT32_MAX", "4294967295U");
             define_macro("INT64_MAX",  "9223372036854775807LL");
+            define_macro("INT64_MIN",  "(-9223372036854775807LL - 1)");
             define_macro("UINT64_MAX", "18446744073709551615ULL");
             define_macro("INT_MAX",    "2147483647");
             define_macro("INT_MIN",    "(-2147483647 - 1)");
@@ -251,6 +252,7 @@ static void inject_virtual_header(const char *hdr) {
                 "extern int snprintf(char *, size_t, const char *, ...);\n"
                 "extern int sprintf(char *, const char *, ...);\n"
                 "extern int puts(const char *);\n"
+                "extern int fputs(const char *, void *);\n"
                 "extern int putchar(int);\n"
                 "extern int getchar(void);\n"
                 "extern int fputc(int, void *);\n"
@@ -292,6 +294,12 @@ static void inject_virtual_header(const char *hdr) {
                 "extern long atol(const char *);\n"
                 "extern long long atoll(const char *);\n"
                 "extern double atof(const char *);\n"
+                /* The strto* family: same job as ato*, but they report where the
+                   number ended and (for strtol/strtoull) take a base. */
+                "extern long strtol(const char *, char **, int);\n"
+                "extern long long strtoll(const char *, char **, int);\n"
+                "extern unsigned long long strtoull(const char *, char **, int);\n"
+                "extern double strtod(const char *, char **);\n"
                 "extern void exit(int);\n"
                 "extern void abort(void);\n"
                 "extern int rand(void);\n"
@@ -311,6 +319,7 @@ static void inject_virtual_header(const char *hdr) {
                 "extern void *memmove(void *, const void *, size_t);\n"
                 "extern void *memset(void *, int, size_t);\n"
                 "extern int memcmp(const void *, const void *, size_t);\n"
+                "extern void *memchr(const void *, int, size_t);\n"
                 "extern size_t strlen(const char *);\n"
                 "extern int strcmp(const char *, const char *);\n"
                 "extern int strncmp(const char *, const char *, size_t);\n"
@@ -320,6 +329,10 @@ static void inject_virtual_header(const char *hdr) {
                 "extern char *strchr(const char *, int);\n"
                 "extern char *strrchr(const char *, int);\n"
                 "extern char *strstr(const char *, const char *);\n"
+                "extern size_t strcspn(const char *, const char *);\n"
+                "extern size_t strspn(const char *, const char *);\n"
+                "extern char *strpbrk(const char *, const char *);\n"
+                "extern char *strncat(char *, const char *, size_t);\n"
                 "extern char *strdup(const char *);\n"
                 "extern int strcasecmp(const char *, const char *);\n"
                 "extern int strncasecmp(const char *, const char *, size_t);\n"

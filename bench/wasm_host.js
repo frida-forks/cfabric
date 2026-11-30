@@ -42,6 +42,13 @@ function createHost(options = {}) {
     return decoder.decode(mem.subarray(p, e));
   }
 
+  /* Write a 64-bit pointer/integer, for `char **endp` out-parameters.
+   * Needs `state`, so it lives inside the factory with the other helpers. */
+  function storePtr(addr, val) {
+    new DataView(state.memory.buffer)
+      .setBigInt64(Number(BigInt.asUintN(32, addr)), BigInt(val), true);
+  }
+
   function alloc(size) {
     size = Math.max(1, Number(size));
     if (!heap.next) heap.next = state.memory.buffer.byteLength;
@@ -239,6 +246,37 @@ function createHost(options = {}) {
       return 0n;
     },
     strlen: (p) => BigInt(cstr(p).length),
+    memchr: (p, c, n) => {
+      const mem = new Uint8Array(state.memory.buffer, Number(p), Number(n));
+      const i = mem.indexOf(Number(BigInt.asUintN(8, c)));
+      return i < 0 ? 0n : BigInt(Number(p) + i);
+    },
+    strcspn: (s, reject) => {
+      const x = cstr(s), r = cstr(reject);
+      let i = 0;
+      while (i < x.length && !r.includes(x[i])) i++;
+      return BigInt(i);
+    },
+    strspn: (s, accept) => {
+      const x = cstr(s), a = cstr(accept);
+      let i = 0;
+      while (i < x.length && a.includes(x[i])) i++;
+      return BigInt(i);
+    },
+    strpbrk: (s, accept) => {
+      const x = cstr(s), a = cstr(accept);
+      for (let i = 0; i < x.length; i++) if (a.includes(x[i])) return BigInt(Number(s) + i);
+      return 0n;
+    },
+    strncat: (dst, src, n) => {
+      const mem = bytes(), d = Number(dst);
+      let len = 0;
+      while (mem[d + len] !== 0) len++;
+      const enc = encoder.encode(cstr(src)).subarray(0, Number(n));
+      mem.set(enc, d + len);
+      mem[d + len + enc.length] = 0;
+      return dst;
+    },
     strcmp: (a, b) => {
       const x = cstr(a), y = cstr(b);
       return BigInt(x < y ? -1 : x > y ? 1 : 0);
@@ -266,7 +304,27 @@ function createHost(options = {}) {
     atoi: (p) => parseCInt(cstr(p)),
     atol: (p) => parseCInt(cstr(p)),
     atoll: (p) => parseCInt(cstr(p)),
-    strtol: (p) => parseCInt(cstr(p)),
+    strtol: (p, endp, base) => {
+      const r = parseIntBase(cstr(p), Number(base));
+      if (endp) storePtr(endp, Number(p) + r.end);
+      return r.value;
+    },
+    strtoll: (p, endp, base) => {
+      const r = parseIntBase(cstr(p), Number(base));
+      if (endp) storePtr(endp, Number(p) + r.end);
+      return r.value;
+    },
+    strtoull: (p, endp, base) => {
+      const r = parseIntBase(cstr(p), Number(base));
+      if (endp) storePtr(endp, Number(p) + r.end);
+      return r.value;
+    },
+    strtod: (p, endp) => {
+      const s = cstr(p);
+      const m = /^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?/.exec(s);
+      if (endp) storePtr(endp, Number(p) + (m ? m[0].length : 0));
+      return m ? parseFloat(m[0]) : 0;
+    },
     getenv: (name) => {
       const key = cstr(name);
       if (envCache.has(key)) return envCache.get(key);
@@ -327,6 +385,31 @@ function createHost(options = {}) {
 
 /* C strtol-ish: leading whitespace, optional sign, decimal digits, as BigInt
  * so 64-bit values (atoll) do not round-trip through a double. */
+/* strtol/strtoll/strtoull: base-aware, with C's base-0 prefix rules.
+ * Returns the value and the index just past the last converted digit. */
+function parseIntBase(s, base) {
+  let i = 0;
+  while (i < s.length && /\s/.test(s[i])) i++;
+  let neg = false;
+  if (s[i] === "+" || s[i] === "-") { neg = s[i] === "-"; i++; }
+  if ((base === 0 || base === 16) && s[i] === "0" && (s[i + 1] === "x" || s[i + 1] === "X")) {
+    base = 16; i += 2;
+  } else if (base === 0) {
+    base = (s[i] === "0") ? 8 : 10;
+  }
+  const start = i;
+  let v = 0n;
+  for (; i < s.length; i++) {
+    const d = parseInt(s[i], base);
+    if (Number.isNaN(d)) break;
+    v = v * BigInt(base) + BigInt(d);
+  }
+  if (i === start) return { value: 0n, end: 0 };
+  return { value: neg ? -v : v, end: i };
+}
+
+/* Store a 64-bit pointer/integer, for the `char **endp` out-parameter. */
+
 function parseCInt(s) {
   const m = /^\s*([+-]?\d+)/.exec(s);
   return m ? BigInt(m[1]) : 0n;
