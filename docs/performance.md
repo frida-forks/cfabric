@@ -27,6 +27,19 @@ All measurements were collected on **Apple Silicon (`arm64-apple-darwin`)** and 
 | **Quick Sort N=100k** | **0.37 ms** | **4.92 ms** | 10.0 ms | 9.17 ms | 94.8 ms | 8.40 ms | 108.1 ms | 5.03 ms | **1.87× faster** | **0.98× (beats `-O3`!)** |
 | **Geometric Mean (9 benches)** | **0.46 ms** | — | 10.5 ms | — | 95.2 ms | — | 119.3 ms | — | **2.40× faster** | **1.052× (`95.0%` of `-O3`)** |
 
+> **Re-validated 2026-11-30** after the compiler-internals work (name-table hashes,
+> include-text cache, 512-local/512-case budgets, frame and struct-ternary fixes):
+> the full matrix was re-run on the same machine under ~2× higher background load.
+> Every engine's absolute time was inflated ~1.5–1.6× (Clang `-O3`'s own Mandelbrot
+> run went 1.16 → 1.90 ms), so the per-row absolutes are not comparable across days —
+> but the *ratios*, which are what this table claims, reproduced: **vs TCC 2.40× (was
+> 2.40×)** and **vs Clang `-O3` 1.057× / 94.6% (was 1.052× / 95.0%)** on ARM64, and
+> **1.094× / 91.4% (was 1.090× / 91.7%)** on x86-64; all four "beats `-O3`" rows still
+> beat it. An interleaved same-minute A/B against the pre-change binary on the
+> generated Mandelbrot source showed compile parity (385 vs 392 µs, min of 7) with
+> identical 776-byte code — the compile-time wins from the internals work are
+> scale-dependent (see §6.1) and do not show on these small single-TU programs.
+
 ---
 
 ## 2. x86-64 Matrix (SysV AMD64 via Rosetta 2)
