@@ -13,21 +13,8 @@
 #include <pthread.h>
 #include <unistd.h>
 
-/* Is the *target* Darwin?
- *
- * CFabric emits code for the host it was built on, but it deliberately does not
- * predefine __APPLE__: third-party code would then take its Apple paths and want
- * SDK headers CFabric cannot virtualise (TIGR asks for TargetConditionals.h).
- * It does predefine __CFABRIC__, which is what a self-compiled copy of this file
- * sees -- and since the JIT paths below are compiled into CFabric when CFabric
- * itself is built on Darwin, taking them is correct there too.  A CFabric built
- * on another host would need its own branch (and would fail to compile here
- * rather than silently emit a call that does not exist). */
-#if defined(__APPLE__) || defined(__CFABRIC__)
-#define CF_TARGET_DARWIN 1
-#else
-#define CF_TARGET_DARWIN 0
-#endif
+/* CF_ABI_DARWIN (cfabric_ir.h) answers "is the host ABI Darwin?" -- the
+ * same question the emitters ask, so there is one definition, not two. */
 
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
@@ -54,7 +41,7 @@ int cf_fabric_init(void) {
         return 0;
     }
 
-#if CF_TARGET_DARWIN
+#if CF_ABI_DARWIN
     /* Are we ourselves JIT-compiled (a self-hosted CFabric)?
      *
      * dladdr() answers this: emitted code is not part of any loaded image, so it
@@ -69,7 +56,7 @@ int cf_fabric_init(void) {
 #endif
 
     /* 1. Allocate 4 MB executable JIT fabric slab */
-#if CF_TARGET_DARWIN
+#if CF_ABI_DARWIN
     void *jit = mmap(NULL, JIT_BUF_SIZE,
                      s_slab_is_mapjit ? (PROT_READ | PROT_WRITE | PROT_EXEC)
                                       : (PROT_READ | PROT_WRITE),
@@ -96,7 +83,7 @@ int cf_fabric_init(void) {
     g_cf.data_arena = (uint8_t *)data;
 
     if (getenv("CF_JIT_TRACE")) {
-#if CF_TARGET_DARWIN
+#if CF_ABI_DARWIN
         fprintf(stderr, "[jit] slab=%p data_arena=%p (%s; own code %s)\n",
                 (void *)g_cf.jit_slab_base, (void *)g_cf.data_arena,
                 s_slab_is_mapjit ? "MAP_JIT + toggle" : "private + mprotect",
@@ -113,7 +100,7 @@ int cf_fabric_init(void) {
 }
 
 void cf_fabric_write_enable(void) {
-#if CF_TARGET_DARWIN
+#if CF_ABI_DARWIN
     /* A MAP_JIT slab is switched by the platform toggle -- mprotect cannot make
      * it executable afterwards (empirically: the code then faults on entry).  A
      * private slab (nested JIT) must not use the toggle at all, because it is
@@ -127,7 +114,7 @@ void cf_fabric_write_enable(void) {
 }
 
 void cf_fabric_exec_enable(void) {
-#if CF_TARGET_DARWIN
+#if CF_ABI_DARWIN
     if (s_slab_is_mapjit) {
         pthread_jit_write_protect_np(1);
         return;
@@ -137,7 +124,7 @@ void cf_fabric_exec_enable(void) {
 }
 
 void cf_fabric_flush_icache(void *ptr, size_t len) {
-#if CF_TARGET_DARWIN && (defined(__aarch64__) || defined(__riscv))
+#if CF_ABI_DARWIN && (defined(__aarch64__) || defined(__riscv))
     /* Split I/D caches: the written range has to be invalidated, and Darwin's
      * call is the platform one.  It is declared by <libkern/OSCacheControl.h>
      * above for a native build and by the virtual <unistd.h> for a

@@ -258,14 +258,21 @@ and a nested instance takes a private anonymous mapping switched by `mprotect`
 instead. `mprotect` cannot make a `MAP_JIT` region executable afterwards, hence
 the two strategies rather than one. `CF_JIT_TRACE=1` prints which was chosen.
 
-### Still failing
+### It runs
 
-The JIT'd compiler starts, initialises its own fabric (own slab, own 64 MB data
-arena), and dies on its first real compilation by branching into the stack. That
-is a defect in the nested call graph, not in capacity or in the frontend, and it
-needs its own investigation. The reproduction is one command:
+A self-hosted CFabric compiles, links and runs: one command builds the compiler
+out of its own sources and then uses it.
 
-    ./cfabric --link -Isrc -Iinclude src/*.c -- /tmp/prog.c
+    ./cfabric --link -Isrc -Iinclude src/*.c -- tests/programs/01_arith_and_unsigned.c
+
+It reproduces the clang-built compiler's output on 20 of the 25 differential
+programs. The rest crash *inside the JIT'd synthesizer* on one construct --
+pointer plus integer (`arr + 2`); `arr`, `&arr[2]` and `arr[i]` are all fine --
+which is a remaining miscompile of `c_synth.c` rather than a nested-JIT problem.
+
+`CF_JIT_TRACE=1` reports the slab strategy and each pipeline phase the run
+reaches, which is how the earlier failures were localised (to `preprocess_text`,
+and then to the frame bug in section 10).
 
 ## 10. Stack frames above 4095 bytes
 

@@ -1154,7 +1154,7 @@ static void emit_one_core_arm64(IPCore *core) {
         case OP_ARG: {
             /* Check if this is the first arg of an upcoming variadic call on Darwin ARM64 */
             bool is_va = (n->next != 0xFFFFu);
-#if defined(__APPLE__)
+#if CF_ABI_DARWIN
             if (is_va) {
                 if (vararg_stack == 0) {
                     /* Look ahead to count total varargs in this call bundle */

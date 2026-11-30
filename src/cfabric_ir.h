@@ -37,6 +37,25 @@
 #define MAX_SWITCH_CASES  512        /* Cases per switch statement (per nesting level) */
 #define MAX_MACROS        4096       /* Up to 4096 #define object-like macros */
 #define MAX_INC_DIRS      8         /* Up to 8 -I include search paths */
+
+/* Is the *host ABI* Darwin?  Emitted code follows the host it will run on, and
+ * CFabric only ever emits for the machine it was built on, so this is a
+ * build-time decision.  It cannot key on __APPLE__ alone: a self-hosted CFabric
+ * (compiled BY CFabric) does not get __APPLE__ defined, because CFabric
+ * deliberately does not define it -- third-party code would then take its Apple
+ * paths and want SDK headers CFabric cannot virtualise (TIGR asks for
+ * TargetConditionals.h).  __CFABRIC__ implies the host ABI, and a CFabric built
+ * on another OS needs its own branch here.
+ *
+ * This is load-bearing, not cosmetic: the arm64 varargs convention differs.
+ * Darwin passes them on the stack, Linux in registers -- keyed wrongly, a
+ * variadic call silently passes its arguments in the wrong place (the JIT'd
+ * compiler printed "hi 1868884960" for "hi %d" with 42). */
+#if defined(__APPLE__) || defined(__CFABRIC__)
+#define CF_ABI_DARWIN 1
+#else
+#define CF_ABI_DARWIN 0
+#endif
 /* RV64 bare-metal fixed layout (see src/bm_rv64.c) */
 #define BM_RV64_BASE        0x80000000ULL  /* 512-byte M-mode boot stub */
 #define BM_RV64_DISPATCH    0x80000200ULL  /* SMP dispatcher window (512 B) */
