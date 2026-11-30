@@ -47,8 +47,9 @@ This is the load-bearing risk, because `cf_fabric_exec_enable()` uses
 ```
 
 Workers never touch the write-protect flag; the mapping is execute-enabled by
-default for threads that have not cleared it. Verified on ARM64; the Linux path
-uses a process-wide `mprotect` and has no such subtlety.
+default for threads that have not cleared it. Verified on ARM64; Linux (x86-64)
+is covered by the portability gate and uses a process-wide `mprotect` with no
+such subtlety.
 
 ### 2.2 Thread cost
 
@@ -260,7 +261,8 @@ runs the chunks inline (`nt = trips / 16`) instead of paying for a spawn.
 A parallel loop is a pure optimization, so the test is differential:
 
 - every parallelized example must produce **byte-identical stdout** to
-  `--no-parallel`, on ARM64 and on x86-64 (Rosetta);
+  `--no-parallel`, on ARM64 and on x86-64 (Rosetta), and on the Linux x86-64
+  portability gate;
 - run twice and compare — no run-to-run variation (the reduction fold order is
   fixed by chunk index);
 - the existing `make test` suite (200 checks) must stay green;
@@ -317,6 +319,7 @@ A parallel loop is a pure optimization, so the test is differential:
 | `--par-unroll=2,3,4,8` on a 37-trip loop | identical to serial (tail handled) |
 | `--verilog --parallel=1,2,4,8` | datapath grows 16→39→55→87 wires, Verilator-clean |
 | Bench kernels: the other 7 | not eligible (loop-carried deps), untouched |
+| Linux x86-64 portability gate (clang and gcc builds) | `tests/test_parallel.py` 24/24, byte-identical |
 | `make test` | 278 PASS, 0 FAIL |
 
 ### 7.3 Known limits (see §5)

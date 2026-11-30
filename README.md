@@ -323,7 +323,8 @@ under `-Werror`, runs the native and Wasm differential suites, then rebuilds
 with the default Linux toolchain (`gcc`) and re-runs the differential suite,
 followed by a curated portable subset (`test_boundaries`,
 `test_correctness_fixes`, `test_2d_arrays`, `test_ffi_surface`,
-`test_include_limits`, `test_pp_lines`, `test_many_locals`, `test_tooling`).
+`test_include_limits`, `test_pp_lines`, `test_many_locals`, `test_parallel`,
+`test_tooling`).
 Suites that are macOS-only by design (TIGR/Juggler Cocoa hosts, `--link`,
 `va_list`, the Rosetta x86-64 slice) and those needing optional tools (QEMU,
 Verilator, Chromium, SDL2) are deliberately excluded, so a missing tool is never
