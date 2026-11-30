@@ -76,7 +76,7 @@ Measured on doomgeneric:
 | | |
 |---|---|
 | TUs linked | **82** (80 engine + headless port + driver) |
-| code | 1,036,812 B |
+| code | 1,036,084 B |
 | data | 460,000 B |
 | cross-TU relocations patched | **3,034** |
 | undefined symbols | **0** |

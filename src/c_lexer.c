@@ -1466,7 +1466,11 @@ void cf_lex_and_preprocess(const char *src) {
         define_macro(g_cf.cli_defs_name[i], g_cf.cli_defs_val[i]);
     }
 
+    if (getenv("CF_JIT_TRACE")) fprintf(stderr, "[step] pp start\n");
     preprocess_text(src, 0);
+    if (getenv("CF_JIT_TRACE")) {
+        fprintf(stderr, "[step] pp done, pp_len=%u\n", (unsigned)s_pp_out_pos);
+    }
     g_cf.pp_buf[s_pp_out_pos] = '\0';
     g_cf.pp_len = s_pp_out_pos;
 

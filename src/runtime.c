@@ -538,11 +538,15 @@ void cf_link_run_inits(void) {
 int cf_compile_pipeline(const char *src) {
     int64_t t0 = cf_now_ns();
     int trace_phase = getenv("CF_LINK_TRACE") != NULL;
+    int trace_step  = getenv("CF_JIT_TRACE") != NULL;
 
+    if (trace_step) fprintf(stderr, "[step] lex\n");
     cf_lex_and_preprocess(src);
     int64_t t_lex = cf_now_ns();
+    if (trace_step) fprintf(stderr, "[step] synth\n");
     cf_synth_program();
     int64_t t_synth = cf_now_ns();
+    if (trace_step) fprintf(stderr, "[step] opt\n");
     cf_opt_netlist();
     int64_t t_opt = cf_now_ns();
 
@@ -555,10 +559,12 @@ int cf_compile_pipeline(const char *src) {
         return 0;
     }
 
+    if (trace_step) fprintf(stderr, "[step] pnr\n");
     cf_pnr_allocate(g_cf.target_arch);
     int64_t t_pnr = cf_now_ns();
 
     if (!(g_cf.cli_flags & CLI_VERILOG)) {
+        if (trace_step) fprintf(stderr, "[step] emit\n");
         cf_fabric_write_enable();
         if (g_cf.target_arch == ARCH_ARM64) {
             cf_bitstream_emit_arm64();

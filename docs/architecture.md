@@ -266,3 +266,26 @@ is a defect in the nested call graph, not in capacity or in the frontend, and it
 needs its own investigation. The reproduction is one command:
 
     ./cfabric --link -Isrc -Iinclude src/*.c -- /tmp/prog.c
+
+## 10. Stack frames above 4095 bytes
+
+ADD/SUB (immediate) encodes register 31 as **SP**; ADD/SUB (shifted register)
+encodes it as **XZR**. The emitter's fallback for an immediate that does not fit
+a 12-bit field used the shifted form, so a frame larger than 4095 bytes compiled
+to `neg xzr, x16` in the prologue and `add xzr, xzr, x16` in the epilogue: SP was
+never moved. The failure is symmetric, so such a function still *returned* -- it
+ran with no frame at all and wrote its locals over its caller's stack. Doom had
+functions like that (its code shrank by 728 B when this was fixed) and they
+happened to survive.
+
+Frames are now decomposed into at most two immediate-form instructions
+(`sub sp, sp, #hi, lsl #12` then `sub sp, sp, #lo`), which covers every frame up
+to 16 MB. When the destination is not SP the second half accumulates into the
+destination -- reusing the original source would drop the high part, which is the
+flaw the first version of this fix had (`add x11, sp, #0x1000` followed by
+`add x11, sp, #0x178`, losing the 0x1000).
+
+`tests/programs/25_large_stack_frame.c` covers three shapes (a 5000-byte frame, a
+large frame between two live arrays, and a 3000-byte array in a nested block) and
+prints checksums, because a misallocated frame *compiles* fine -- only the values
+show it.

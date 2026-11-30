@@ -167,12 +167,28 @@ static void a_mov64_placeholder(uint32_t rd) {
     emit32(0xF2E00000u | rd);   /* movk rd, #0, lsl 48 */
 }
 
+/* Add/subtract an arbitrary immediate.
+ *
+ * ADD/SUB (immediate) encodes 31 as SP; ADD/SUB (shifted register) encodes 31 as
+ * XZR.  So the register fallback must not be used when either operand is SP --
+ * that is how a stack frame larger than 4095 bytes used to compile to
+ * `neg xzr, x16` / `add xzr, xzr, x16`, leaving SP untouched: the function then
+ * ran with no frame and wrote its locals over the caller's stack.  Anything
+ * expressible in one or two immediate-form instructions is decomposed instead,
+ * which covers every frame size up to 16 MB. */
 static void a_add_imm(uint32_t rd, uint32_t rn, uint32_t imm) {
     if (imm == 0 && rd == rn) return;
     if (imm <= 4095) {
         emit32(0x91000000u | (imm << 10) | (rn << 5) | rd);
     } else if ((imm & 0xFFFu) == 0 && (imm >> 12) <= 4095) {
         emit32(0x91400000u | ((imm >> 12) << 10) | (rn << 5) | rd);
+    } else if (rd == 31 || rn == 31) {
+        uint32_t hi = imm >> 12, lo = imm & 0xFFFu;
+        if (hi > 4095) hi = 4095;               /* >16 MB: best effort */
+        if (hi) emit32(0x91400000u | (hi << 10) | (rn << 5) | rd);
+        /* Accumulate into rd: rn may be SP, and a second use of it would drop
+         * the high half. */
+        if (lo) emit32(0x91000000u | (lo << 10) | (rd << 5) | rd);
     } else {
         a_mov_imm64(16, imm);
         emit32(0x8B000000u | (16u << 16) | (rn << 5) | rd);
@@ -185,6 +201,12 @@ static void a_sub_imm(uint32_t rd, uint32_t rn, uint32_t imm) {
         emit32(0xD1000000u | (imm << 10) | (rn << 5) | rd);
     } else if ((imm & 0xFFFu) == 0 && (imm >> 12) <= 4095) {
         emit32(0xD1400000u | ((imm >> 12) << 10) | (rn << 5) | rd);
+    } else if (rd == 31 || rn == 31) {
+        uint32_t hi = imm >> 12, lo = imm & 0xFFFu;
+        if (hi > 4095) hi = 4095;               /* >16 MB: best effort */
+        if (hi) emit32(0xD1400000u | (hi << 10) | (rn << 5) | rd);
+        /* Accumulate into rd; see a_add_imm. */
+        if (lo) emit32(0xD1000000u | (lo << 10) | (rd << 5) | rd);
     } else {
         a_mov_imm64(16, imm);
         emit32(0xCB000000u | (16u << 16) | (rn << 5) | rd);
