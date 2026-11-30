@@ -296,3 +296,35 @@ flaw the first version of this fix had (`add x11, sp, #0x1000` followed by
 large frame between two live arrays, and a 3000-byte array in a nested block) and
 prints checksums, because a misallocated frame *compiles* fine -- only the values
 show it.
+
+## 11. Known bugs in the frontend (found while self-hosting)
+
+### A struct-valued ternary crashes the compiler
+
+    typedef struct { int a, b; } S;
+    S r = c ? x : y;          /* cfabric segfaults: arm64 and x86-64 */
+
+`synth_cond()` decides branchless-vs-branching by asking whether the arms' tokens
+are *pure*, and a plain identifier is.  The branchless path then calls
+`coerce_wire()` with a struct `CType`, which looks up a struct id that does not
+exist.  An 8-byte struct is enough to reproduce; `int x = c ? a : b;` is fine.
+
+A fix was written and worked for the direct compiler: detect the struct case after
+both arms are synthesised and copy the taken arm into one temp frame object, then
+return its address (a MUX is one wire; a struct value is an address).  It made
+`S r = c ? x : y;` produce clang's answers on both backends — but it also made the
+*JIT'd* compiler crash on 12 of the 25 differential programs, including programs
+that never execute the new branch (verified: the new function was never entered).
+Growing `synth_cond()` at all -- even by moving the code into its own function and
+leaving only a call behind -- had the same effect, so something about that
+function's shape is fragile in the emitted code.  The change was reverted rather
+than shipped half-verified; the construct stays a crash until that is understood.
+
+### Pointer arithmetic crashes the JIT'd compiler
+
+`p = arr + 2;` (pointer plus integer, `arr` an array) makes a *self-hosted*
+CFabric die in `synth`; `arr`, `&arr[2]` and `arr[i]` are all fine.  This is one of
+the reasons stage 2 matches stage 1 on 20 of 25 programs rather than all of them.
+It is the same struct-ternary shape one level up: `synth_binary_op()` picks the
+pointer operand with `ty_is_ptr_or_arr(lhs.type) ? lhs : rhs`, i.e. a ternary over
+`ExprVal` values.
