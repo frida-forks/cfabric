@@ -59,6 +59,7 @@ static uint32_t x64_add_fp_pool(uint64_t val) {
 static int32_t  s_extra_flop_off;  /* spilled Flip-Flops (int or FP) */
 static int32_t  s_spill_off;       /* spilled combinational wires */
 static int32_t  s_local_mem_off;   /* &local, local arrays, structs */
+static int32_t  s_param_off;       /* incoming int-arg staging (6 slots) */
 static uint32_t s_sub_rsp;         /* total bytes subtracted from rsp after pushes */
 static uint32_t s_stage_base;      /* outgoing stack-arg extent (16-aligned): the staging
                                     * area sits above it so the two can never overlap */
@@ -483,6 +484,13 @@ static void emit_one_core_x64(IPCore *core) {
     cur = (cur + 15) & ~15;
     s_local_mem_off = cur + (int32_t)core->local_mem_bytes;
     cur += (int32_t)core->local_mem_bytes;
+    /* Sixteen slots to stage incoming integer parameters before moving them to
+     * their PnR destinations.  The destinations are allocatable registers
+     * (r8/r9/rsi/rdi/...) that are also incoming argument registers, so a
+     * straight sequential copy can overwrite a parameter that has not been
+     * read yet (e.g. path in rdi clobbering ny in r8). */
+    s_param_off = cur + 8;
+    cur += 16 * 8;
 
     /* Size the outgoing-call area from the arguments this core actually passes.
      * The old fixed 160 bytes assumed at most 4 stack arguments: a call with 10
@@ -517,7 +525,7 @@ static void emit_one_core_x64(IPCore *core) {
     }
     bool frameless = (!core->has_calls && g_cf.stat_tail_calls == 0 &&
                       core->local_mem_bytes == 0 && core->num_spills == 0 &&
-                      core->num_extra_flops == 0 && n_int_params <= 6);
+                      core->num_extra_flops == 0 && n_int_params == 0);
 
     /* ---- Prologue ---- */
     if (!frameless) {
@@ -535,30 +543,43 @@ static void emit_one_core_x64(IPCore *core) {
     /* Tail-call re-entry lands right here (before parameter moves!) */
     core->body_offset = s_off;
 
-    /* Move incoming SysV AMD64 parameters into their PnR-assigned Flip-Flop locations.
-     * Copy FP params in REVERSE order because destinations xmm4..xmm11 > sources xmm0..xmm7! */
+    /* Move incoming SysV AMD64 parameters into their PnR-assigned Flip-Flop
+     * locations.  Integer parameters are staged on the stack first: their
+     * destinations are allocatable registers that overlap the incoming
+     * argument registers, so a direct sequential copy can clobber a parameter
+     * that has not been read yet (observed as `ny` in r8 being overwritten by
+     * `path` in rdi).  Copy FP params in REVERSE order because destinations
+     * xmm4..xmm11 > sources xmm0..xmm7. */
     int int_arg = 0, fp_total = 0;
     uint8_t fp_param_idx[16];
+
     for (uint8_t p = 0; p < core->num_params; p++) {
         if (core->flop_is_fp[p]) {
             fp_param_idx[fp_total++] = p;
-        } else {
-            int src_r;
-            if (int_arg < 6) {
-                src_r = X64_ARG_GPR[int_arg];
-            } else {
-                rex(true, X_RAX, 0, X_RBP); eb(0x8B);
-                modrm_mem(X_RAX, X_RBP, -1, 0, 16 + (int_arg - 6) * 8);
-                src_r = X_RAX;
-            }
-            uint8_t phys = core->flop_phys[p];
-            if (phys != REG_SPILLED && phys != REG_NONE) {
-                x_mov_rr(phys, src_r);
-            } else {
-                x_str_rbp(src_r, s_extra_flop_off + (int32_t)core->flop_spill_idx[p] * 8);
-            }
-            int_arg++;
+            continue;
         }
+        if (int_arg < 6) {
+            x_str_rbp(X64_ARG_GPR[int_arg], s_param_off + int_arg * 8);
+        } else {
+            rex(true, X_RAX, 0, X_RBP); eb(0x8B);
+            modrm_mem(X_RAX, X_RBP, -1, 0, 16 + (int_arg - 6) * 8);
+            x_str_rbp(X_RAX, s_param_off + int_arg * 8);
+        }
+        int_arg++;
+    }
+
+    int_arg = 0;
+    for (uint8_t p = 0; p < core->num_params; p++) {
+        uint8_t phys;
+        if (core->flop_is_fp[p]) continue;
+        phys = core->flop_phys[p];
+        if (phys != REG_SPILLED && phys != REG_NONE) {
+            x_ldr_rbp(phys, s_param_off + int_arg * 8);
+        } else {
+            x_ldr_rbp(X_RAX, s_param_off + int_arg * 8);
+            x_str_rbp(X_RAX, s_extra_flop_off + (int32_t)core->flop_spill_idx[p] * 8);
+        }
+        int_arg++;
     }
     for (int fi = fp_total - 1; fi >= 0; fi--) {
         uint8_t p = fp_param_idx[fi];
@@ -939,11 +960,22 @@ static void emit_one_core_x64(IPCore *core) {
             int rf = load_xint(n->in1, X_RDX);
             int rc = load_xint(n->in2, X_RCX);
             int rd = dst_xint(n, X_RAX);
-            if (rd == rt && rd != rf) { x_mov_rr(X_RAX, rt); rt = X_RAX; }
+            uint8_t cc = x64_int_cc(n->aux);
             if (rd == rc) { x_mov_rr(X_RCX, rc); rc = X_RCX; }
-            x_mov_rr(rd, rf);
             rex(true, 0, 0, rc); eb(0x81); modrm_rr(7, rc); e32((uint32_t)n->imm);
-            rex(true, rd, 0, rt); eb(0x0F); eb((uint8_t)(0x40 + x64_int_cc(n->aux))); modrm_rr(rd, rt);
+            if (rd == rt) {
+                /* The true value already lives in the destination.  Keep it
+                 * and select the false value on the opposite condition.  The
+                 * old sequence moved rf into rd first, which clobbered rt when
+                 * rt == rd == RAX (a spilled true value): the cmov then moved
+                 * RAX onto itself and the result was always rf. */
+                rex(true, rd, 0, rf); eb(0x0F);
+                eb((uint8_t)(0x40 + (cc ^ 1))); modrm_rr(rd, rf);
+            } else {
+                x_mov_rr(rd, rf);
+                rex(true, rd, 0, rt); eb(0x0F); eb((uint8_t)(0x40 + cc));
+                modrm_rr(rd, rt);
+            }
             store_xint(n, rd);
             break;
         }
