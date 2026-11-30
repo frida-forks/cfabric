@@ -98,7 +98,15 @@ def main():
     probe_lines = ["#include <stdio.h>", "#include <stdlib.h>", "#include <string.h>",
                    "#include <math.h>", "#include <time.h>", "#include <stdint.h>",
                    "#include <ctype.h>", "#include <errno.h>",
-                   "int main(void) {"]
+                   "#include <unistd.h>", "#include <fcntl.h>", "#include <sys/stat.h>",
+                   "#include <sys/mman.h>", "#include <dlfcn.h>", "#include <pthread.h>",
+                   "#include <setjmp.h>"]
+    if sys.platform == "darwin":
+        # Declared only on Darwin (the compiler picks platform values when it is
+        # built), so including them elsewhere would make the probe fail.
+        probe_lines += ["#include <mach/mach_time.h>",
+                        "#include <libkern/OSCacheControl.h>"]
+    probe_lines.append("int main(void) {")
     # extern *variables* (stdout, stderr, errno) are checked by rule 1; taking
     # their value here would test the object's contents, not its address.
     funcs = sorted(n for n in header if n not in INTRINSICS and "(" in header[n])

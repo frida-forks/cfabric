@@ -59,7 +59,7 @@ static void macro_index_insert(uint32_t idx) {
     s_macro_head[b] = (int32_t)idx + 1;
 }
 static uint32_t s_pp_out_pos;
-static uint8_t  s_vhdr_seen[16]; /* prevent duplicate virtual header injection */
+static uint8_t  s_vhdr_seen[24]; /* prevent duplicate virtual header injection */
 
 /* Temporary static include file buffers (12 * 256KB = 3MB) */
 #define MAX_INC_DEPTH 12
@@ -348,7 +348,16 @@ static void inject_virtual_header(const char *hdr) {
             define_macro("ENOTDIR","20");
             define_macro("EISDIR", "21");
             define_macro("ENOSPC", "28");
+#ifdef __APPLE__
+            /* errno is (*__error()) on Darwin: the accessor is the portable
+             * thing to declare, and the symbol itself is not linkable there. */
+            pp_emit_str(
+                "extern int errno;\n"
+                "extern int *__error(void);\n"
+            );
+#else
             pp_emit_str("extern int errno;\n");
+#endif
         }
     } else if (strcmp(hdr, "ctype.h") == 0) {
         if (!s_vhdr_seen[6]) {
@@ -388,6 +397,213 @@ static void inject_virtual_header(const char *hdr) {
         }
     } else if (strcmp(hdr, "cfabric/mmio.h") == 0 || strcmp(hdr, "mmio.h") == 0) {
         /* Intrinsics recognized natively by c_synth.c */
+
+    /* ---- Hosted / POSIX surface ------------------------------------------
+     * Only real host symbols are declared, and every constant is taken from the
+     * platform headers rather than remembered: these files describe an ABI, and
+     * a wrong `struct stat` layout or mutex initialiser is silent corruption,
+     * not a compile error.  Measured on macOS/ARM64: sizeof(jmp_buf)=192,
+     * sizeof(pthread_mutex_t)=64, sizeof(struct stat)=144, st_size at 96.
+     *
+     * On a target with no host libc (wasm, --bare-metal, Verilog) these resolve
+     * to nothing, and the emit stage reports
+     * `unresolved external symbol 'X' (not available for this target)`. */
+    } else if (strcmp(hdr, "unistd.h") == 0) {
+        if (!s_vhdr_seen[8]) {
+            s_vhdr_seen[8] = 1;
+            define_macro("STDIN_FILENO",  "0");
+            define_macro("STDOUT_FILENO", "1");
+            define_macro("STDERR_FILENO", "2");
+#ifdef __APPLE__
+            define_macro("_SC_NPROCESSORS_ONLN", "58");
+#else
+            define_macro("_SC_NPROCESSORS_ONLN", "84");
+#endif
+            pp_emit_str(
+                "typedef long ssize_t;\n"
+                "typedef long off_t;\n"
+                "extern ssize_t read(int, void *, size_t);\n"
+                "extern ssize_t write(int, const void *, size_t);\n"
+                "extern int close(int);\n"
+                "extern long sysconf(int);\n"
+                "extern int isatty(int);\n"
+                "extern int unlink(const char *);\n"
+                "extern int usleep(unsigned int);\n"
+                "extern int getpid(void);\n"
+            );
+        }
+    } else if (strcmp(hdr, "fcntl.h") == 0) {
+        if (!s_vhdr_seen[9]) {
+            s_vhdr_seen[9] = 1;
+            define_macro("O_RDONLY", "0");
+            define_macro("O_WRONLY", "1");
+            define_macro("O_RDWR",   "2");
+#ifdef __APPLE__
+            define_macro("O_CREAT",  "512");
+            define_macro("O_TRUNC",  "1024");
+            define_macro("O_APPEND", "8");
+            define_macro("O_EXCL",   "2048");
+#else
+            define_macro("O_CREAT",  "64");
+            define_macro("O_TRUNC",  "512");
+            define_macro("O_APPEND", "1024");
+            define_macro("O_EXCL",   "128");
+#endif
+            pp_emit_str("extern int open(const char *, int, ...);\n");
+        }
+    } else if (strcmp(hdr, "sys/stat.h") == 0) {
+        if (!s_vhdr_seen[10]) {
+            s_vhdr_seen[10] = 1;
+#ifdef __APPLE__
+            /* Darwin's layout field for field: st_size must land on byte 96.
+             * timespec is declared here because <sys/stat.h> uses it and a file
+             * may include this header without <time.h> first (an undeclared tag
+             * is auto-created empty, which then has no tv_sec). */
+            pp_emit_str(
+                "struct timespec { long tv_sec; long tv_nsec; };\n"
+                "struct stat {\n"
+                "    int            st_dev;\n"
+                "    unsigned short st_mode;\n"
+                "    unsigned short st_nlink;\n"
+                "    unsigned long long st_ino;\n"
+                "    unsigned int   st_uid;\n"
+                "    unsigned int   st_gid;\n"
+                "    int            st_rdev;\n"
+                "    struct timespec st_atimespec;\n"
+                "    struct timespec st_mtimespec;\n"
+                "    struct timespec st_ctimespec;\n"
+                "    struct timespec st_birthtimespec;\n"
+                "    long long      st_size;\n"
+                "    long long      st_blocks;\n"
+                "    int            st_blksize;\n"
+                "    unsigned int   st_flags;\n"
+                "    unsigned int   st_gen;\n"
+                "    int            st_lspare;\n"
+                "    long long      st_qspare[2];\n"
+                "};\n"
+            );
+            /* Darwin spells these st_*timespec; accept the POSIX.1-2008 names
+             * too.  This has to be define_macro(): pp_emit_str() writes raw text
+             * into the preprocessed stream, where a '#' is not a directive but a
+             * tokenisation error.  It is also what a self-hosted CFabric needs,
+             * since it has no __APPLE__ to pick the other branch of the ifdef. */
+            define_macro("st_atim", "st_atimespec");
+            define_macro("st_mtim", "st_mtimespec");
+            define_macro("st_ctim", "st_ctimespec");
+#endif
+            pp_emit_str(
+                "extern int stat(const char *, struct stat *);\n"
+                "extern int fstat(int, struct stat *);\n"
+                "extern int mkdir(const char *, unsigned short);\n"
+            );
+        }
+    } else if (strcmp(hdr, "sys/mman.h") == 0) {
+        if (!s_vhdr_seen[11]) {
+            s_vhdr_seen[11] = 1;
+            define_macro("PROT_NONE",   "0");
+            define_macro("PROT_READ",   "1");
+            define_macro("PROT_WRITE",  "2");
+            define_macro("PROT_EXEC",   "4");
+            define_macro("MAP_SHARED",  "1");
+            define_macro("MAP_PRIVATE", "2");
+            define_macro("MAP_FAILED",  "((void *)-1)");
+#ifdef __APPLE__
+            define_macro("MAP_ANON", "4096");   /* 0x1000 */
+            define_macro("MAP_JIT",  "2048");   /* 0x800 */
+#else
+            define_macro("MAP_ANON", "32");     /* 0x20 */
+#endif
+            pp_emit_str(
+                "extern void *mmap(void *, size_t, int, int, int, long);\n"
+                "extern int munmap(void *, size_t);\n"
+                "extern int mprotect(void *, size_t, int);\n"
+            );
+        }
+    } else if (strcmp(hdr, "dlfcn.h") == 0) {
+        if (!s_vhdr_seen[12]) {
+            s_vhdr_seen[12] = 1;
+            define_macro("RTLD_LAZY", "1");
+            define_macro("RTLD_NOW",  "2");
+#ifdef __APPLE__
+            define_macro("RTLD_DEFAULT", "((void *)-2)");
+#else
+            define_macro("RTLD_DEFAULT", "((void *)0)");
+#endif
+            define_macro("RTLD_NEXT", "((void *)-1)");
+            pp_emit_str(
+                "extern void *dlopen(const char *, int);\n"
+                "extern void *dlsym(void *, const char *);\n"
+                "extern char *dlerror(void);\n"
+                "extern int dlclose(void *);\n"
+            );
+        }
+    } else if (strcmp(hdr, "pthread.h") == 0) {
+        if (!s_vhdr_seen[13]) {
+            s_vhdr_seen[13] = 1;
+            pp_emit_str("typedef unsigned long pthread_t;\n");
+            /* Opaque, but size and initialiser signature are the ABI: Darwin's
+             * mutex is 64 bytes and must start with 0x32AAABA7, or
+             * pthread_mutex_lock() rejects it at run time. */
+#ifdef __APPLE__
+            pp_emit_str(
+                "typedef struct { long __sig; char __opaque[56]; } pthread_mutex_t;\n"
+                "typedef struct { long __sig; char __opaque[56]; } pthread_cond_t;\n"
+            );
+            define_macro("PTHREAD_MUTEX_INITIALIZER", "{ 0x32AAABA7, { 0 } }");
+#else
+            pp_emit_str(
+                "typedef struct { char __opaque[40]; } pthread_mutex_t;\n"
+                "typedef struct { char __opaque[48]; } pthread_cond_t;\n"
+            );
+            define_macro("PTHREAD_MUTEX_INITIALIZER", "{ { 0 } }");
+#endif
+            pp_emit_str(
+                "extern int pthread_create(pthread_t *, void *, void *(*)(void *), void *);\n"
+                "extern int pthread_join(pthread_t, void **);\n"
+                "extern int pthread_mutex_init(pthread_mutex_t *, void *);\n"
+                "extern int pthread_mutex_destroy(pthread_mutex_t *);\n"
+                "extern int pthread_mutex_lock(pthread_mutex_t *);\n"
+                "extern int pthread_mutex_unlock(pthread_mutex_t *);\n"
+                "extern int pthread_mutex_trylock(pthread_mutex_t *);\n"
+            );
+#ifdef __APPLE__
+            /* The JIT write-protect toggle is part of the platform.  Declared in
+             * its own call: a #ifdef inside a parenthesised argument list is
+             * swallowed by the line-joining rule (the '#' then reaches the
+             * tokenizer). */
+            pp_emit_str("extern int pthread_jit_write_protect_np(int);\n");
+#endif
+        }
+    } else if (strcmp(hdr, "setjmp.h") == 0) {
+        if (!s_vhdr_seen[14]) {
+            s_vhdr_seen[14] = 1;
+            /* sizeof(jmp_buf) is 192 on Darwin/ARM64; oversized is safe on other
+             * hosts because setjmp writes and longjmp reads the same bytes. */
+#ifdef __APPLE__
+            pp_emit_str("typedef struct { long long __d[24]; } jmp_buf;\n");
+#else
+            pp_emit_str("typedef struct { long long __d[32]; } jmp_buf;\n");
+#endif
+            pp_emit_str(
+                "extern int setjmp(jmp_buf);\n"
+                "extern void longjmp(jmp_buf, int);\n"
+            );
+        }
+    } else if (strcmp(hdr, "mach/mach_time.h") == 0) {
+        if (!s_vhdr_seen[15]) {
+            s_vhdr_seen[15] = 1;
+            pp_emit_str(
+                "struct mach_timebase_info { unsigned int numer; unsigned int denom; };\n"
+                "typedef struct mach_timebase_info mach_timebase_info_data_t;\n"
+                "extern unsigned long long mach_absolute_time(void);\n"
+                "extern int mach_timebase_info(mach_timebase_info_data_t *);\n"
+            );
+        }
+    } else if (strcmp(hdr, "libkern/OSCacheControl.h") == 0) {
+        if (!s_vhdr_seen[16]) {
+            s_vhdr_seen[16] = 1;
+            pp_emit_str("extern void sys_icache_invalidate(void *, size_t);\n");
+        }
     }
 }
 
@@ -1224,6 +1440,15 @@ void cf_lex_and_preprocess(const char *src) {
     } else {
         define_macro("__x86_64__", "1");
     }
+
+    /* Host OS macros are deliberately NOT defined: doing so makes third-party
+     * code take its Apple/Windows paths and then fail on headers CFabric does
+     * not virtualise (TIGR wants "TargetConditionals.h").  Nothing here needs
+     * them -- the virtual headers pick their platform values at CFabric build
+     * time, from the compiler's own __APPLE__.  The remaining consequence is
+     * that a *self-hosted* CFabric would take the non-Darwin branches of its own
+     * #ifdefs; the virtual <sys/stat.h> therefore aliases the Linux field names
+     * onto Darwin's (see st_mtim below). */
     for (uint32_t i = 0; i < g_cf.cli_def_count; i++) {
         define_macro(g_cf.cli_defs_name[i], g_cf.cli_defs_val[i]);
     }

@@ -161,7 +161,7 @@ because PnR assigns physical registers per slot after all functions are synthesi
 | Structs | 256 | per translation unit |
 | Fields per struct | 64 | |
 | Enum constants | 2,048 | per translation unit |
-| Function-pointer signatures | 64 | |
+| Function-pointer signatures | 128 | per translation unit; `fn_sig` is a `uint8_t`, so 254 is the ceiling |
 | Link symbols / relocations | 8,192 / 16,384 | whole program, `--link` mode |
 
 Two of these interact in a way worth knowing: a large `switch` where every `case`
@@ -176,3 +176,46 @@ references across `c_synth.c`, `opt.c`, `pnr.c` and all four backends), and movi
 `nodes[]` to a lazily-mapped arena the way `data_arena` already is. Nothing in the
 current benchmark set comes near it — a 175 KB translation unit reaches ~65 K nodes, and
 Doom's largest TU is a fraction of that.
+
+## 8. Virtual headers
+
+`<...>` includes are resolved by `inject_virtual_header()` in `c_lexer.c`, not by
+opening a file: an include that is not recognised is **ignored**, and the compiler
+then fails only when the code uses something it would have declared (`undeclared
+identifier`, or `implicit declaration … add its header or a prototype`). That is
+deliberate -- there is no implicit-`int` fallback, because an implicit return type
+is silently wrong on LP64 -- but it means a missing declaration is a hard wall.
+
+Declared today:
+
+* **ISO C**: `stdint.h`, `stddef.h`, `stdbool.h`, `limits.h`, `inttypes.h` (the
+  `INT*_`/`UINT*_` limits, including `INT64_MIN`), `math.h`, `stdio.h` (including
+  `fputs`, `vprintf` and the `vsnprintf` family), `stdlib.h` (including the
+  `strto*` family), `string.h` (including `memchr`, `strcspn`, `strspn`,
+  `strpbrk`), `ctype.h`, `time.h`, `errno.h`.
+* **Hosted/POSIX**: `unistd.h`, `fcntl.h`, `sys/stat.h`, `sys/mman.h`, `dlfcn.h`,
+  `pthread.h`, `setjmp.h`, and on Darwin `mach/mach_time.h` and
+  `libkern/OSCacheControl.h`. `setjmp`/`longjmp` lower to the host's, which works
+  because emitted frames are ordinary ABI frames and every live value is spilled
+  to the frame (`tests/test_hosted.py` throws through nested frames).
+
+Two rules keep this honest, both learned the hard way:
+
+1. **Platform values are taken from the compiler's own build-time platform**, not
+   from the target ISA, and they are *measured* rather than remembered -- the
+   ABI-sensitive ones are `sizeof(jmp_buf)` = 192, `sizeof(pthread_mutex_t)` =
+   64 with `PTHREAD_MUTEX_INITIALIZER` starting `0x32AAABA7`, and
+   `sizeof(struct stat)` = 144 with `st_size` at byte 96. A wrong struct layout
+   or mutex signature does not fail to compile; it reads the wrong bytes.
+   `tests/test_hosted.py` runs `stat`, `mmap`, a pthread mutex and
+   `setjmp`/`longjmp` against clang to keep them honest, and
+   `tests/test_ffi_surface.py` resolves the address of every declared function.
+2. **`pp_emit_str()` writes raw text into the preprocessed stream**, so a
+   directive belongs in `define_macro()`, never in the emitted string -- a `#`
+   there reaches the tokenizer. (Relatedly, a `#ifdef` inside a parenthesised
+   multi-line call is swallowed by the line-joining rule.)
+
+On a target with no host libc -- wasm, `--bare-metal`, Verilog -- these functions
+resolve to nothing, and the emit stage reports
+`unresolved external symbol 'X' (not available for this target)` rather than
+emitting a call to address 0.

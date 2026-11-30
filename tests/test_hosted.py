@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""The hosted surface: POSIX declarations that must match the platform ABI.
+
+`<unistd.h>`, `<fcntl.h>`, `<sys/stat.h>`, `<sys/mman.h>`, `<dlfcn.h>`,
+`<pthread.h>` and `<setjmp.h>` are declared by the compiler itself, because
+unknown system headers are ignored -- nothing would tell you a prototype is
+missing until the code failed.
+
+Declarations describe an ABI, so this test *runs* them and compares against
+clang:
+
+  * open/write/close/read round-trip, and `struct stat.st_size` (a wrong
+    struct layout reads the wrong bytes: this is the one that would silently
+    corrupt rather than fail to compile);
+  * mmap/mprotect/munmap over a page of anonymous memory;
+  * a pthread mutex around a shared counter from two threads;
+  * setjmp/longjmp thrown through nested frames and caught.
+
+Native only: wasm has no host libc, and bare-metal/Verilog reject extern calls.
+"""
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CF = os.path.join(ROOT, "cfabric")
+
+SOURCE = r"""
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <setjmp.h>
+
+static long g_counter;
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static jmp_buf g_jb;
+
+static void *bump(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 1000; i++) {
+        pthread_mutex_lock(&g_lock);
+        g_counter++;
+        pthread_mutex_unlock(&g_lock);
+    }
+    return 0;
+}
+
+static void deep(int n) { if (n == 0) longjmp(g_jb, 77); deep(n - 1); }
+
+int main(void) {
+    const char *path = "cf_hosted_surface.tmp";
+    const char *msg = "hello,host";
+    size_t len = strlen(msg);
+    long total = 0;
+
+    /* write, then check the size the kernel reports */
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    if (fd < 0) { printf("open-w failed\n"); return 1; }
+    if (write(fd, msg, len) != (long)len) { printf("write failed\n"); return 1; }
+    close(fd);
+
+    struct stat st;
+    if (stat(path, &st) != 0) { printf("stat failed\n"); return 1; }
+    total += st.st_size;                       /* must be len, via the layout */
+
+    /* read it back */
+    char buf[32];
+    fd = open(path, O_RDONLY);
+    long n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n != (long)len) { printf("read failed\n"); return 1; }
+    buf[n] = 0;
+    total += n;
+    total += (strcmp(buf, msg) == 0) ? 1 : 0;
+    unlink(path);
+
+    /* anonymous mapping, then make it executable and drop it */
+    void *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m == MAP_FAILED) { printf("mmap failed\n"); return 1; }
+    memset(m, 0x5a, 4096);
+    total += ((unsigned char *)m)[4095] == 0x5a ? 1 : 0;
+    if (mprotect(m, 4096, PROT_READ) != 0) { printf("mprotect failed\n"); return 1; }
+    total += munmap(m, 4096) == 0 ? 1 : 0;
+
+    /* a mutex from PTHREAD_MUTEX_INITIALIZER, used from two threads */
+    pthread_t a, b;
+    pthread_create(&a, 0, bump, 0);
+    pthread_create(&b, 0, bump, 0);
+    pthread_join(a, 0);
+    pthread_join(b, 0);
+    total += g_counter == 2000 ? 1 : 0;
+
+    /* throw through 50 frames and catch */
+    int r = setjmp(g_jb);
+    if (r == 0) deep(50);
+    total += r == 77 ? 1 : 0;
+
+    printf("surface=%ld\n", total);
+    return 0;
+}
+"""
+
+
+def run(cmd, cwd=None):
+    return subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, timeout=300)
+
+
+def main():
+    print("\n=== Hosted surface (POSIX declarations against the real ABI) ===")
+    if not os.path.exists(CF):
+        print("  [SKIP] cfabric not built")
+        return 0
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "hosted.c")
+        open(src, "w").write(SOURCE)
+
+        ref = os.path.join(td, "ref")
+        r = run(["clang", "-O1", "-o", ref, src])
+        if r.returncode != 0:
+            print("  [FAIL] clang rejected the test source: %s"
+                  % (r.stderr or "").strip()[:300])
+            return 1
+        want = run([ref], td).stdout.strip()
+
+        r = run([CF, src], td)
+        got = r.stdout.strip()
+        if r.returncode != 0 or got != want:
+            print("  [FAIL] cfabric: rc=%d got=%r want=%r err=%r"
+                  % (r.returncode, got, want, (r.stderr or "").strip()[:300]))
+            return 1
+        print("  [PASS] %s (matches clang)" % got)
+
+        # A symbol that exists nowhere must be reported, not called through 0.
+        bad = os.path.join(td, "missing.c")
+        open(bad, "w").write("extern int not_a_real_symbol_xyz(int);\n"
+                             "int main(void) { return not_a_real_symbol_xyz(1); }\n")
+        r = run([CF, bad], td)
+        if r.returncode == 0 or "not_a_real_symbol_xyz" not in (r.stderr + r.stdout):
+            print("  [FAIL] an unresolvable extern was not diagnosed: rc=%d %r"
+                  % (r.returncode, (r.stderr or "").strip()[:200]))
+            return 1
+        print("  [PASS] an unresolvable extern is diagnosed, not called through 0")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

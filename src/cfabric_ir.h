@@ -27,7 +27,12 @@
 #define MAX_STRUCTS       256       /* Up to 256 struct/union definitions */
 #define MAX_STRUCT_FIELDS 64        /* Up to 64 fields per struct/union */
 #define MAX_TYPEDEFS      1024       /* Up to 1024 typedef aliases */
-#define MAX_FN_SIGS       64        /* Up to 64 function pointer signatures */
+#define MAX_FN_SIGS       128       /* Up to 128 function pointer signatures
+                                     * (fn_sig is a uint8_t, so 254 is the ceiling;
+                                     * a program with many distinct fn-pointer
+                                     * types hit 64 surprisingly easily, and the
+                                     * FFI audit -- which takes the address of
+                                     * every declared function -- found it). */
 #define MAX_ENUMS         2048       /* Up to 2048 enum constants */
 #define MAX_SWITCH_CASES  512        /* Cases per switch statement (per nesting level) */
 #define MAX_MACROS        4096       /* Up to 4096 #define object-like macros */
