@@ -1,14 +1,51 @@
 # CFabric
 
-**A ~391 KB (stripped `-Os`, see `make size`), quad-target (ARM64, x86-64, RV64 & wasm32), zero-dependency FPGA-HLS C99 compiler, embeddable micro-JIT, WebAssembly emitter, Verilog-2001 RTL emitter, and bare-metal kernel compiler.**
+**A ~302 KB (Linux ELF) / ~391 KB (macOS Mach-O) stripped `-Os` binary (see `make size`), quad-target (ARM64, x86-64, RV64 & wasm32), zero-dependency FPGA-HLS C99 compiler, embeddable micro-JIT, WebAssembly emitter, Verilog-2001 RTL emitter, and bare-metal kernel compiler.**
 
-Built as a sibling project to [PyFabric](../python), CFabric applies the exact same **zero-`malloc` flat 16-byte FPGA circuit netlist** architecture to **Synthesizable C99 + `libc` FFI** across **ARM64 (AArch64), x86-64 (SysV AMD64) and RISC-V 64 (RV64IMAFD / LP64D)** from a single zero-dependency C99 codebase.
+Built as a sibling project to **PyFabric**, CFabric applies the exact same **zero-`malloc` flat 16-byte FPGA circuit netlist** architecture to **Synthesizable C99 + `libc` FFI** across **ARM64 (AArch64), x86-64 (SysV AMD64) and RISC-V 64 (RV64IMAFD / LP64D)** from a single zero-dependency C99 codebase.
+
+![CFabric running the Game Boy emulator, the 1987 Juggler raytracer, and the TIGR rasteriser](docs/images/hero.png)
+
+*Three of the demos, all compiled and JIT-executed by CFabric: Libbet on the Game Boy core, Eric Graham's 1987 Juggler, and the TIGR rasteriser.*
+
+---
+
+## Quick start
+
+Requires a C99 compiler and `make`. The test oracle and the differential
+suites additionally use `clang`; the harness scripts use Python 3.
+
+```sh
+make                          # builds cfabric + libcfabric.so/.dylib
+./cfabric examples/raytracer.c
+./cfabric --stats examples/sudoku.c
+./cfabric --version
+sudo make install             # optional: PREFIX=$HOME/.local, DESTDIR=...
+
+make CC=clang check           # -Wall -Wextra -Werror (the Makefile defaults CC to cc)
+make test-portable            # Linux/CI subset; full `make test` is macOS-only
+```
+
+| Host | Builds | `make test` | `make test-portable` |
+| :--- | :---: | :---: | :---: |
+| macOS 14+ (Apple silicon) | ✅ | ✅ full matrix | ✅ |
+| macOS x86-64 (Rosetta slice) | ✅ | ✅ | ✅ |
+| Linux x86-64 | ✅ | — (macOS suites) | ✅ + gcc smoke build |
+| Linux ARM64 | ✅ | — (macOS suites) | ✅ |
+| Linux RV64 | ✅ (expected) | — | not yet exercised |
+
+**Targets vs hosts:** every build can emit ARM64, x86-64, RV64, wasm32, Verilog
+and bare-metal images, but the in-process JIT only *executes* code for the host
+ISA. `--parallel` likewise requires `target_arch == HOST_ARCH`, so it is
+unavailable for wasm32, `--verilog`, `--bare-metal` and cross-target emission.
 
 ---
 
 ## Performance: CFabric vs. TinyCC (`tcc`) vs. Clang
 
 Measured via [`bench/benchmark_vs_clang.py`](bench/benchmark_vs_clang.py) using **100% identical C99 source** and in-process `clock_gettime(CLOCK_MONOTONIC)` across all 4 engines: each process runs an in-process warmup (~25–50 ms for hot P-core promotion) followed by a ~130–200 ms timed batch (median of 5 batched runs, `volatile` anti-hoisting guards, verified identical checksums, separate compile-latency timing; see [`docs/performance.md`](docs/performance.md) for full breakdown):
+
+![Compile latency and runtime normalized to clang -O3](docs/images/benchmark.svg)
 
 ### ARM64 Native (Apple Silicon)
 
@@ -87,7 +124,7 @@ libm). Structural tail calls lower to `return_call`, so deep tail recursion
 does not grow the stack. SIMD is still disabled for `ARCH_WASM`, and
 `--wasm-names` adds a `name` section for readable DevTools/stack traces.
 
-That makes the compiler's whole 26-program differential suite runnable as
+That makes the compiler's whole 27-program differential suite runnable as
 Wasm: `python3 tests/run_tests.py --wasm` (part of `make test`) compiles every
 `tests/programs/*.c` to a module, validates it and diffs its output against
 clang. `make fuzz` complements it with generated UB-free programs compared on
@@ -107,6 +144,8 @@ Because indirect calls work, the **Game Boy emulator now runs as Wasm**: its
 blargg ROMs report "Passed" with byte-identical state hashes and cycle counts,
 dmg-acid2's 23,040 framebuffer bytes match the native JIT, and 600 frames take
 ~0.34 s in V8 (~1.6× the CFabric-native JIT, ~29× realtime).
+
+![dmg-acid2 rendered by the CFabric Game Boy core](docs/images/acid2.png)
 `make demo-gameboy-wasm` builds and runs it in Node; `make
 demo-gameboy-web-serve` builds the browser demo (canvas, WebAudio, keyboard,
 drag-and-drop ROMs) and serves it at
@@ -120,7 +159,7 @@ Reproduce with `make bench-wasm`, `make bench-wasm-cfabric` and
 
 | Dimension | **CFabric** | **TinyCC (`mob`)** | **Clang 21 (`-O3`)** |
 | :--- | :--- | :--- | :--- |
-| **Stripped Binary Size** | **391 KB (`-Os`) / 488 KB (`-O2`)** *(every target in 1 bin; reproduce with `make size`)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
+| **Stripped Binary Size** | **391 KB macOS / 302 KB Linux (`-Os`); 488 KB macOS / 514 KB Linux (`-O2`)** *(every target in 1 bin; reproduce with `make size`)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
 | **Compile Latency (31 sources)** | **0.29 ms pipeline / 3.6 ms wall** | 28.3 ms | 70.4 ms |
 | **Execution Model** | One-shot whole-program JIT into a W^X slab — no interpreter, no tiers | Compile-and-go to a file | AOT, static binary |
 | **Generated Code (`__text`) vs Clang** | 1,176 B (2.8×) | 1,284 B (3.1×) | **418 B** |
@@ -165,6 +204,8 @@ Compiling it required five real compiler fixes (struct parameters and returns by
 value, `(*p) = v` lvalues, the AAPCS64 9th-argument ABI, and missing virtual
 `<stdio.h>` declarations) — see [`examples/tigr/README.md`](examples/tigr/README.md).
 
+![TIGR rasteriser output](docs/images/tigr.png)
+
 ### 1c. The Juggler: Eric Graham's 1987 raytracer, live (`examples/juggler`)
 ```sh
 make demo-juggler       # Graham's own rt1.c + robot.dat (79 spheres), 8.2 ms/frame
@@ -177,6 +218,8 @@ are **bit-identical**; a new BVH makes it 4.3× faster than testing all 79 spher
 per ray, with `--brute` asserted to produce the same image. The original took
 reportedly 45 minutes per frame on a 7.14 MHz Amiga. See
 [`examples/juggler/README.md`](examples/juggler/README.md).
+
+![The Juggler, rendered by CFabric](docs/images/juggler.png)
 
 ### 2. Embeddable Micro-JIT (`libcfabric`)
 ```c
@@ -303,12 +346,13 @@ list, and the M1/M2/M3 path (varargs → linker → port).
 ```sh
 make && make x64   # macOS: native ARM64 plus the x86-64/Rosetta slice
 make check         # rebuild warning-clean under -Wall -Wextra -Werror
-make test   # ARM64 + x86-64 + Wasm differential suites vs clang -O2 (26 programs
+make test   # ARM64 + x86-64 + Wasm differential suites vs clang -O2 (27 programs
             # each), libcfabric, Verilator RTL lint, QEMU boot tests, the RV64
             # bare-metal suite, Game Boy (blargg/acid2) + headless browser demo,
             # include-limit and tooling smoke tests, and a short fuzz run.
 make fuzz   # Random UB-free C vs clang on native, x86-64 and Wasm
             # make fuzz FUZZ_CASES=200 FUZZ_SEED=7 FUZZ_TARGETS=native,wasm,x64
+make test-portable   # native differential + the Linux/CI subset (no macOS tools)
 make bench  # Runs CFabric vs TinyCC vs Clang (-O0/-O3) across both host ISAs
 make bench-compile   # compile time + code size: CFabric vs gcc, tcc and clang
 make bench-doom      # the same matrix on doomgeneric (82 TUs); needs DOOM_SRC=
@@ -320,11 +364,11 @@ make bench-par       # CFabric --parallel vs gcc -O3 -fopenmp, kernel by kernel
 CI (`.github/workflows/ci.yml`) runs two gates: the full macOS matrix above, and
 a Linux portability gate on `ubuntu-latest`. The Linux job builds with clang
 under `-Werror`, runs the native and Wasm differential suites, then rebuilds
-with the default Linux toolchain (`gcc`) and re-runs the differential suite,
-followed by a curated portable subset (`test_boundaries`,
-`test_correctness_fixes`, `test_2d_arrays`, `test_ffi_surface`,
-`test_include_limits`, `test_pp_lines`, `test_many_locals`, `test_parallel`,
-`test_tooling`).
+with the default Linux toolchain (`gcc`) and runs `make test-portable` — the
+native differential suite plus `test_boundaries`, `test_correctness_fixes`,
+`test_2d_arrays`, `test_ffi_surface`, `test_include_limits`, `test_pp_lines`,
+`test_many_locals`, `test_parallel`, `test_gameboy`, `test_juggler` and
+`test_tooling`.
 Suites that are macOS-only by design (TIGR/Juggler Cocoa hosts, `--link`,
 `va_list`, the Rosetta x86-64 slice) and those needing optional tools (QEMU,
 Verilator, Chromium, SDL2) are deliberately excluded, so a missing tool is never
@@ -336,8 +380,7 @@ On a Linux box the same sequence is:
 make CC=clang check            # the Makefile defaults CC to cc; override it
 python3 tests/run_tests.py
 python3 tests/run_tests.py --wasm
-make clean && make CC=gcc      # default Linux toolchain smoke build
-python3 tests/run_tests.py
+make clean && make CC=gcc && make test-portable   # default Linux toolchain
 ```
 
 See [`docs/architecture.md`](docs/architecture.md) for the IR, native tri-ISA register partition, and lowering specification, [`docs/performance.md`](docs/performance.md) for full CFabric vs. GCC, TinyCC and Clang benchmarks, [`docs/parallelism.md`](docs/parallelism.md) for automatic loop parallelization, and [`docs/copy-and-patch.md`](docs/copy-and-patch.md) for how CFabric relates to copy-and-patch compilation.

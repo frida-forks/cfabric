@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest a language feature, target, optimization, or tooling change
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: The C construct, workload, or workflow that is currently awkward or unsupported.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behaviour
+      description: What should CFabric do? A small example is ideal.
+      render: c
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing workarounds, if any.
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Host/target, links, or benchmarks that motivate the request.

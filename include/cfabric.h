@@ -1,11 +1,15 @@
 /* ============================================================================
- * CFabric — Embeddable Dual-ISA (ARM64 & x86-64) C99 Micro-JIT Header
+ * CFabric — Quad-target (ARM64, x86-64, RV64 & wasm32) C99 Micro-JIT Header
  * Link with: -L. -lcfabric  (macOS: libcfabric.dylib, Linux: libcfabric.so)
  * ============================================================================ */
 #ifndef CFABRIC_H
 #define CFABRIC_H
 
 #include <stdint.h>
+
+/* Compiler/library version. Keep in sync with the VERSION file; the release
+ * workflow asserts that the built binary matches the tag. */
+#define CFABRIC_VERSION "1.0.0"
 
 #ifdef __cplusplus
 extern "C" {

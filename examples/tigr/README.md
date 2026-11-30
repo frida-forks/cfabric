@@ -56,17 +56,25 @@ Both hosts build with clang and then **compile `tigr_cart.c` with CFabric at
 startup** — the window shows JIT-compiled tigr rasterisation, not a pre-baked
 image — and both produce the same framebuffer hash, so the presentation layer is
 interchangeable. `make demo-tigr-cocoa` is the zero-dependency option (Cocoa
-only); `make demo-tigr-window` needs SDL2 (`brew install sdl2`).
+only); `make demo-tigr-window` needs SDL2 (`brew install sdl2` on macOS,
+`sudo apt install libsdl2-dev` on Debian/Ubuntu).
 
 Manual equivalents (same thing without make):
 
 ```sh
-./cfabric examples/tigr/tigr_demo.c
+./cfabric examples/tigr/tigr_demo.c       # headless: writes tigr_demo.ppm
 
+# macOS (Homebrew SDL2 path):
 clang -O2 -Iinclude -Iexamples/tigr -I/opt/homebrew/include/SDL2 \
       -DTIGR_DIR="\"$PWD/examples/tigr\"" -o tigr_sdl examples/tigr/tigr_sdl.c \
       -L$PWD -lcfabric -L/opt/homebrew/lib -lSDL2 \
       -Wl,-rpath,$PWD -Wl,-rpath,/opt/homebrew/lib
+
+# Linux (SDL2 via the system package, no Homebrew):
+clang -O2 -Iinclude -Iexamples/tigr $(sdl2-config --cflags) \
+      -DTIGR_DIR="\"$PWD/examples/tigr\"" -o tigr_sdl examples/tigr/tigr_sdl.c \
+      -L$PWD -lcfabric $(sdl2-config --libs) -Wl,-rpath,$PWD
+
 ./tigr_sdl              # window, ESC to quit
 ./tigr_sdl 3            # headless: 3 frames + framebuffer hash, no window
 ```

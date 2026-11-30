@@ -15,6 +15,7 @@
  *   -D NAME[=VAL]     Define preprocessor macro
  * ============================================================================ */
 #include "cfabric_ir.h"
+#include "cfabric.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -142,6 +143,7 @@ static void print_usage(void) {
         "       cfabric [options] -e \"<c_code>\"\n"
         "Options:\n"
         "  --arch=arm64|x64|rv64|wasm  Target ISA (default: %s)\n"
+        "  --version              Print the CFabric version and host ISA\n"
         "  --zbb                  RV64: use Zbb (cpop/ctz) instead of SWAR sequences\n"
         "  --wasm-names           wasm: emit the \"name\" section (debug symbols)\n"
         "  --netlist              Print synthesized FPGA circuit netlist\n"
@@ -280,6 +282,10 @@ int main(int argc, char **argv) {
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
+        if (strcmp(a, "--version") == 0) {
+            printf("cfabric %s (%s)\n", CFABRIC_VERSION, arch_label(HOST_ARCH));
+            return 0;
+        }
         if (link_mode && strcmp(a, "--") == 0) { prog_arg_start = i + 1; break; }
         if (link_mode && a[0] != '-') {
             if (link_count >= 256) {

@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Package ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux-x86_64
+          - os: macos-14
+            name: macos-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          make
+          ./cfabric --version
+          test "$(./cfabric --version | awk '{print $2}')" = "${TAG#v}" || {
+            echo "VERSION / include/cfabric.h disagree with tag $TAG" >&2
+            exit 1
+          }
+
+      - name: Package
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          pkg="cfabric-${TAG}-${{ matrix.name }}"
+          mkdir -p "dist/$pkg"
+          cp cfabric VERSION LICENSE README.md "dist/$pkg/"
+          cp include/cfabric.h "dist/$pkg/"
+          if [ -f libcfabric.dylib ]; then
+            cp libcfabric.dylib "dist/$pkg/"
+          else
+            cp libcfabric.so "dist/$pkg/"
+          fi
+          tar -C dist -czf "$pkg.tar.gz" "$pkg"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$pkg.tar.gz" > "$pkg.tar.gz.sha256"
+          else
+            shasum -a 256 "$pkg.tar.gz" > "$pkg.tar.gz.sha256"
+          fi
+          ls -l "$pkg.tar.gz" "$pkg.tar.gz.sha256"
+
+      - name: Upload to the GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            cfabric-*.tar.gz
+            cfabric-*.tar.gz.sha256
+          generate_release_notes: true

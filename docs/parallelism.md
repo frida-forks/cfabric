@@ -265,7 +265,7 @@ A parallel loop is a pure optimization, so the test is differential:
   portability gate;
 - run twice and compare — no run-to-run variation (the reduction fold order is
   fixed by chunk index);
-- the existing `make test` suite (200 checks) must stay green;
+- the existing `make test` suite must stay green;
 - the bench adds three columns, not one: `CFabric`, `CFabric --parallel`,
   `clang -O3 -fopenmp`.
 

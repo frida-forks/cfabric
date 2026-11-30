@@ -183,8 +183,8 @@ runtime. **Procedural stencils instead of byte stencils.**
    structurally a relocation pass over freshly written bytes — the *patch* half
    of copy-and-patch, minus the *copy*.
 4. **Both are cheap to retarget.** A hand-written encoder is far cheaper to
-   duplicate than a template generator, which is why one 391 KB binary covers
-   ARM64, x86-64, RV64 and wasm32 plus a Verilog-2001 RTL emitter.
+   duplicate than a template generator, which is why one ~300–391 KB binary
+   covers ARM64, x86-64, RV64 and wasm32 plus a Verilog-2001 RTL emitter.
 
 ---
 

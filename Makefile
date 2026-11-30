@@ -5,6 +5,7 @@ UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
 CC      := cc
+CFABRIC_VERSION := $(shell cat VERSION 2>/dev/null || echo unknown)
 CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Iinclude -MMD -MP
 
 CORE_SRCS := src/runtime.c \
@@ -50,7 +51,8 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -Wl,--no-as-needed -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test check asan size fuzz bench bench-rv64 bench-wasm bench-wasm-cfabric \
+.PHONY: all lib x64 clean test test-portable check asan size fuzz install uninstall \
+        bench bench-rv64 bench-wasm bench-wasm-cfabric \
         bench-examples bench-compile bench-par bench-doom \
         demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
         demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm \
@@ -137,6 +139,23 @@ test: all x64
 	python3 tests/test_varargs.py
 	python3 tests/test_link.py
 	python3 tests/fuzz_diff.py --cases 6 --seed 20261129 --targets native,wasm
+
+# Portable subset: the native differential suite plus every script that runs
+# without macOS-only hosts or optional tools (QEMU, Verilator, Chromium, SDL2).
+# This is the Linux CI gate; `make test` is the full macOS matrix.
+test-portable: all
+	python3 tests/run_tests.py
+	python3 tests/test_boundaries.py
+	python3 tests/test_correctness_fixes.py
+	python3 tests/test_2d_arrays.py
+	python3 tests/test_ffi_surface.py
+	python3 tests/test_include_limits.py
+	python3 tests/test_pp_lines.py
+	python3 tests/test_many_locals.py
+	python3 tests/test_parallel.py
+	python3 tests/test_gameboy.py
+	python3 tests/test_juggler.py
+	python3 tests/test_tooling.py
 
 # Random differential fuzzing (UB-free generated C, clang as the oracle).
 #   make fuzz                                  # 16 cases, native + wasm
@@ -345,8 +364,9 @@ asan:
 	           LDFLAGS="$(LDFLAGS) -fsanitize=$(SAN)" \
 	           LIB_LDFLAGS="$(LIB_LDFLAGS) -fsanitize=$(SAN)" all
 
-# Reproduce the headline binary-size claim in README.md ("~293 KB, stripped
-# -Os").  Rebuilds with -Os first, because the default build is -O2.
+# Reproduce the binary-size claim in README.md (302 KB Linux ELF / 391 KB
+# macOS Mach-O, stripped -Os).  Rebuilds with -Os first, because the default
+# build is -O2.
 size:
 	$(MAKE) clean
 	$(MAKE) CFLAGS="$(subst -O2,-Os,$(CFLAGS))" all
@@ -355,3 +375,26 @@ size:
 	  "$$(wc -c < /tmp/cfabric-size | tr -d ' ')" \
 	  "$$(( $$(wc -c < /tmp/cfabric-size) / 1024 ))"; \
 	  rm -f /tmp/cfabric-size
+
+PREFIX  ?= /usr/local
+DESTDIR ?=
+INSTALL ?= install
+
+# Install the CLI, the public header, the library and a pkg-config file.
+#   sudo make install                 # /usr/local
+#   make install PREFIX=$HOME/.local  # per-user
+install: all
+	$(INSTALL) -d $(DESTDIR)$(PREFIX)/bin
+	$(INSTALL) -d $(DESTDIR)$(PREFIX)/include
+	$(INSTALL) -d $(DESTDIR)$(PREFIX)/lib/pkgconfig
+	$(INSTALL) -m 755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/$(TARGET)
+	$(INSTALL) -m 644 include/cfabric.h $(DESTDIR)$(PREFIX)/include/cfabric.h
+	$(INSTALL) -m 644 $(LIB_TARGET) $(DESTDIR)$(PREFIX)/lib/$(LIB_TARGET)
+	@printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: cfabric\nDescription: CFabric C99 compiler and embeddable micro-JIT\nVersion: %s\nLibs: -L$${libdir} -lcfabric\nCflags: -I$${includedir}\n' \
+	  '$(PREFIX)' '$(CFABRIC_VERSION)' > $(DESTDIR)$(PREFIX)/lib/pkgconfig/cfabric.pc
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/$(TARGET) \
+	      $(DESTDIR)$(PREFIX)/include/cfabric.h \
+	      $(DESTDIR)$(PREFIX)/lib/$(LIB_TARGET) \
+	      $(DESTDIR)$(PREFIX)/lib/pkgconfig/cfabric.pc

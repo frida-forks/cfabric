@@ -60,21 +60,9 @@ jobs:
       # gcc is the default toolchain on Linux and does not share clang's
       # warning set, but its binary still has to link libm for dlsym to find
       # sin/cos/... at JIT time (see -Wl,--no-as-needed in the Makefile).
-      - name: Default toolchain (gcc) smoke build
+      # `test-portable` is the same target a Linux user runs locally.
+      - name: Default toolchain (gcc) + portable subset
         run: |
           make clean
           make CC=gcc
-          python3 tests/run_tests.py
-
-      - name: Portable test subset
-        run: |
-          set -e
-          python3 tests/test_boundaries.py
-          python3 tests/test_correctness_fixes.py
-          python3 tests/test_2d_arrays.py
-          python3 tests/test_ffi_surface.py
-          python3 tests/test_include_limits.py
-          python3 tests/test_pp_lines.py
-          python3 tests/test_many_locals.py
-          python3 tests/test_parallel.py
-          python3 tests/test_tooling.py
+          make test-portable

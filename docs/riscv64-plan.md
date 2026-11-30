@@ -140,17 +140,20 @@ Stripped `cfabric` (all targets in one binary, `cc -std=c99 -Wall -Wextra`, then
 
 The +16…+33 KB is the third backend (`bitstream_rv64.c`, 1.6 KLOC) plus the RV64 ELF writer, and is reflected in `README.md`, `docs/architecture.md` and `docs/performance.md`.
 
-## 8. How to resume
+## 8. Reproducing the RV64 work
+
+From the repository root:
 
 ```sh
-cd /Users/lasarux/ai/projects/cfabric
-make clean && make all x64            # zero warnings
-make test                             # regression gate + RV64 suite
-python3 tests/test_rv64_qemu.py       # just the 15-program smoke + 24-kernel differential
+make clean && make all                # zero warnings
+make test                             # macOS gate (includes the RV64 suite)
+make test-portable                    # Linux gate
+python3 tests/test_rv64_qemu.py       # 27-program smoke + 24-kernel differential
 make bench-rv64                       # CFabric vs GCC vs Clang, bare-metal under QEMU
 ./cfabric --arch=rv64 --netlist --disasm -e 'int add(int a,int b){return a+b;}'
 ./cfabric --bare-metal --arch=rv64 -o /tmp/k.elf examples/cos_kernel_riscv64.c
 qemu-system-riscv64 -M virt -bios none -nographic -kernel /tmp/k.elf
 ```
 
-Related: the approved design is in the implementation plan artifact `riscv64_implementation_plan.md`. This file is the live tracker.
+Related: the register partition and lowering choices are in
+[`architecture.md`](architecture.md) §4.

@@ -1,0 +1,69 @@
+name: Bug report
+description: A miscompile, crash, incorrect output, or build failure
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. A reduced C input and the exact command are the
+        fastest route to a fix. For security-sensitive issues, use SECURITY.md
+        instead of this form.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Expected vs actual behaviour, and any output or error text.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: The command you ran and the smallest C source that shows the problem.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: CFabric version
+      description: Output of `cfabric --version`.
+      placeholder: cfabric 1.0.0 (x86-64)
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host
+      description: OS and architecture (`uname -a`).
+      placeholder: Linux 6.x x86_64 / macOS 14 arm64
+    validations:
+      required: true
+  - type: dropdown
+    id: target
+    attributes:
+      label: Target
+      options:
+        - host (native JIT)
+        - --arch=arm64
+        - --arch=x64
+        - --arch=rv64
+        - --wasm
+        - --verilog
+        - --bare-metal
+        - other / not sure
+    validations:
+      required: true
+  - type: textarea
+    id: flags
+    attributes:
+      label: Relevant flags
+      description: e.g. --parallel, --link, --zbb, input size, or "none".
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: This is reproducible on a clean checkout.
+        - label: I searched existing issues for the same problem.
