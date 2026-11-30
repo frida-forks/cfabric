@@ -1258,20 +1258,20 @@ static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
         cf_die((int)line, "called object is not a function or function pointer");
     }
     const FnSig *sig = &g_cf.fn_sigs[fn_ev.type.fn_sig - 1];
-    ExprVal args[16];
-    uint8_t nargs = 0;
+    ExprVal args[MAX_CALL_ARGS];
+    uint16_t nargs = 0;
     if (peek_kind() != TOK_RPAREN) {
         for (;;) {
-            if (nargs >= 16) cf_die((int)line, "too many call arguments (max 16)");
+            if (nargs >= MAX_CALL_ARGS) cf_die((int)line, "too many call arguments (max %d)", MAX_CALL_ARGS);
             args[nargs++] = synth_assign();
             if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
             break;
         }
     }
     expect_tok(TOK_RPAREN, "')'");
-    uint16_t coerced[16];
-    CType    ptys[16];
-    bool     is_vas[16];
+    uint16_t coerced[MAX_CALL_ARGS];
+    CType    ptys[MAX_CALL_ARGS];
+    bool     is_vas[MAX_CALL_ARGS];
     for (uint8_t i = 0; i < nargs; i++) {
         is_vas[i] = sig->is_variadic && (i >= sig->num_params);
         if (!is_vas[i] && i < sig->num_params) {
@@ -1883,11 +1883,11 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
     }
 
     /* Evaluate argument expressions first (so all OP_ARG nodes are contiguous!) */
-    ExprVal args[16];
+    ExprVal args[MAX_CALL_ARGS];
     uint8_t nargs = 0;
     if (peek_kind() != TOK_RPAREN) {
         for (;;) {
-            if (nargs >= 16) cf_die((int)line, "too many call arguments (max 16)");
+            if (nargs >= MAX_CALL_ARGS) cf_die((int)line, "too many call arguments (max %d)", MAX_CALL_ARGS);
             args[nargs++] = synth_assign();
             if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
             break;
@@ -1899,8 +1899,8 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
     int cid = find_core(name);
     if (cid >= 0) {
         IPCore *cal = &g_cf.cores[cid];
-        uint16_t coerced[16];
-        CType    ptys[16];
+        uint16_t coerced[MAX_CALL_ARGS];
+        CType    ptys[MAX_CALL_ARGS];
         for (uint8_t i = 0; i < nargs; i++) {
             ptys[i]    = (i < cal->num_params) ? cal->param_types[i] : args[i].type;
             coerced[i] = coerce_wire(args[i].wire, args[i].type, ptys[i]);
@@ -1948,9 +1948,9 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
     }
     ExternFn *ef = &g_cf.externs[eid];
     if (ef->is_var) cf_die((int)line, "'%s' is a variable, not a function", name);
-    uint16_t coerced[16];
-    CType    ptys[16];
-    bool     is_vas[16];
+    uint16_t coerced[MAX_CALL_ARGS];
+    CType    ptys[MAX_CALL_ARGS];
+    bool     is_vas[MAX_CALL_ARGS];
     for (uint8_t i = 0; i < nargs; i++) {
         is_vas[i] = ef->is_variadic && (i >= ef->num_params);
         if (!is_vas[i] && i < ef->num_params) {
@@ -4666,10 +4666,11 @@ static void synth_stmt(void) {
             }
             if (g_cf.tokens[p].kind == TOK_SEMI) {
                 s_pos += 2; /* skip name and '(' */
-                ExprVal args[16];
-                uint8_t nargs = 0;
+                ExprVal args[MAX_CALL_ARGS];
+                uint16_t nargs = 0;
                 if (peek_kind() != TOK_RPAREN) {
                     for (;;) {
+                        if (nargs >= MAX_CALL_ARGS) cf_die((int)cur_line(), "too many call arguments (max %d)", MAX_CALL_ARGS);
                         args[nargs++] = synth_assign();
                         if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
                         break;
@@ -4677,7 +4678,7 @@ static void synth_stmt(void) {
                 }
                 expect_tok(TOK_RPAREN, "')'");
                 expect_tok(TOK_SEMI, "';'");
-                uint16_t coerced[16];
+                uint16_t coerced[MAX_CALL_ARGS];
                 for (uint8_t i = 0; i < nargs; i++) {
                     coerced[i] = coerce_wire(args[i].wire, args[i].type, s_cur_core->param_types[i]);
                 }

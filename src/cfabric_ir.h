@@ -27,6 +27,12 @@
 #define MAX_STRUCTS       256       /* Up to 256 struct/union definitions */
 #define MAX_STRUCT_FIELDS 64        /* Up to 64 fields per struct/union */
 #define MAX_TYPEDEFS      1024       /* Up to 1024 typedef aliases */
+#define MAX_CALL_ARGS     64        /* Arguments per call.  The emitters place
+                                     * args past the 8th in the caller's outgoing
+                                     * stack area, so the ceiling is the synth-side
+                                     * scratch arrays, not the ABI.  (C99's minimum
+                                     * translation limit is 127; function *parameter*
+                                     * lists remain capped at 16 -- see below.) */
 #define MAX_FN_SIGS       128       /* Up to 128 function pointer signatures
                                      * (fn_sig is a uint8_t, so 254 is the ceiling;
                                      * a program with many distinct fn-pointer

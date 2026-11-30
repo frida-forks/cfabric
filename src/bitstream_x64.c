@@ -58,6 +58,9 @@ static int32_t  s_extra_flop_off;  /* spilled Flip-Flops (int or FP) */
 static int32_t  s_spill_off;       /* spilled combinational wires */
 static int32_t  s_local_mem_off;   /* &local, local arrays, structs */
 static uint32_t s_sub_rsp;         /* total bytes subtracted from rsp after pushes */
+static uint32_t s_stage_base;      /* outgoing stack-arg extent (16-aligned): the staging
+                                    * area sits above it so the two can never overlap */
+static uint32_t s_indirect_off;    /* slot for the indirect-call target, above staging */
 static uint8_t  s_saved_gprs[5];
 static int      s_n_int_saved;
 static uint32_t s_epi_lbl;
@@ -326,7 +329,7 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
     /* For indirect calls, save target fn ptr into [rsp + 144] before moving arguments */
     if (cn->op == OP_CALL_IND) {
         int fpr = load_xint(cn->in0, X_RAX);
-        rex(true, fpr, 0, X_RSP); eb(0x89); modrm_mem(fpr, X_RSP, -1, 0, 144);
+        rex(true, fpr, 0, X_RSP); eb(0x89); modrm_mem(fpr, X_RSP, -1, 0, (int32_t)s_indirect_off);
     }
 
     /* Stage all register-bound arguments into [rsp + 0..127] first to eliminate
@@ -343,7 +346,7 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
         Node *an  = &g_cf.nodes[arg_nodes[k]];
         Node *src = &g_cf.nodes[an->in0];
         bool afp  = (an->flags & FLAG_FLOAT) != 0;
-        int  ridx = an->aux & 0x0F;
+        int  ridx = an->aux; /* full index: args past the 8th live in the outgoing area */
         if (afp) {
             if (ridx >= 8) { direct_ok = false; break; }
             if (src->reg != REG_SPILLED) {
@@ -365,7 +368,7 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
             Node *an  = &g_cf.nodes[arg_nodes[k]];
             bool afp  = (an->flags & FLAG_FLOAT) != 0;
             bool af32 = (an->flags & FLAG_F32) != 0;
-            int  ridx = an->aux & 0x0F;
+            int  ridx = an->aux; /* full index: args past the 8th live in the outgoing area */
             if (afp) {
                 int xm = load_xfp(an->in0, ridx);
                 x_movsd_rr(ridx, xm, af32);
@@ -385,16 +388,16 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
             Node *an = &g_cf.nodes[arg_nodes[k]];
             bool afp  = (an->flags & FLAG_FLOAT) != 0;
             bool af32 = (an->flags & FLAG_F32) != 0;
-            int  ridx = an->aux & 0x0F;
+            int  ridx = an->aux; /* full index: args past the 8th live in the outgoing area */
             if (afp) {
                 int xm = load_xfp(an->in0, 0);
-                int32_t soff = 32 + 48 + ridx * 8;
+                int32_t soff = (int32_t)(s_stage_base + 48u + (uint32_t)ridx * 8u);
                 eb(0xF2); rex(false, xm, 0, X_RSP); eb(0x0F); eb(0x11); modrm_mem(xm, X_RSP, -1, 0, soff);
                 if (ridx < 8) { stage_fp[ridx] = soff; stage_f32[ridx] = af32; if (ridx + 1 > n_fp) n_fp = ridx + 1; }
             } else {
                 int r = load_xint(an->in0, X_RAX);
                 if (ridx < 6) {
-                    int32_t soff = 32 + ridx * 8;
+                    int32_t soff = (int32_t)(s_stage_base + (uint32_t)ridx * 8u);
                     rex(true, r, 0, X_RSP); eb(0x89); modrm_mem(r, X_RSP, -1, 0, soff);
                     stage_int[ridx] = soff;
                     if (ridx + 1 > n_int) n_int = ridx + 1;
@@ -427,7 +430,7 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
         add_xfix(XFIX_CORE_REL32, (uint32_t)cn->imm);
     } else if (cn->op == OP_CALL_IND) {
         x_mov_ri64(X_RAX, (uint64_t)n_fp);
-        rex(true, X_R11, 0, X_RSP); eb(0x8B); modrm_mem(X_R11, X_RSP, -1, 0, 144);
+        rex(true, X_R11, 0, X_RSP); eb(0x8B); modrm_mem(X_R11, X_RSP, -1, 0, (int32_t)s_indirect_off);
         rex(false, 0, 0, X_R11); eb(0xFF); modrm_rr(2, X_R11); /* call r11 */
     } else {
         /* OP_EXTERN_CALL: SysV AMD64 variadic convention requires al = #xmm args */
@@ -479,8 +482,28 @@ static void emit_one_core_x64(IPCore *core) {
     s_local_mem_off = cur + (int32_t)core->local_mem_bytes;
     cur += (int32_t)core->local_mem_bytes;
 
-    /* Reserve 160 bytes at bottom of stack if core makes calls or tail calls */
-    uint32_t call_stage = (core->has_calls || g_cf.stat_tail_calls > 0) ? 160u : 0u;
+    /* Size the outgoing-call area from the arguments this core actually passes.
+     * The old fixed 160 bytes assumed at most 4 stack arguments: a call with 10
+     * or more integer arguments overwrote its own staging area and crashed.
+     * Layout, bottom of stack upwards: stack args [0, S), int staging [S, S+48),
+     * fp staging [S+48, S+48+F), indirect-target slot, all 16-aligned. */
+    uint32_t max_stack_ext = 0, max_fp_ridx = 0;
+    for (uint32_t ni = core->start_node; ni < core->end_node; ni++) {
+        const Node *an = &g_cf.nodes[ni];
+        if (an->op != OP_ARG) continue;
+        if (an->flags & FLAG_FLOAT) {
+            if (an->aux > max_fp_ridx) max_fp_ridx = an->aux;
+        } else if (an->aux >= 6u) {
+            uint32_t ext = (an->aux - 6u + 1u) * 8u;
+            if (ext > max_stack_ext) max_stack_ext = ext;
+        }
+    }
+    uint32_t fp_extent = ((max_fp_ridx + 1u) * 8u + 7u) & ~7u;   /* covers staged xmm args */
+    if (fp_extent < 64u) fp_extent = 64u;
+    s_stage_base   = (max_stack_ext + 15u) & ~15u;
+    s_indirect_off = s_stage_base + 48u + fp_extent;
+    uint32_t call_stage = (core->has_calls || g_cf.stat_tail_calls > 0)
+                        ? ((s_indirect_off + 8u + 15u) & ~15u) : 0u;
     uint32_t total_below_rbp = (uint32_t)cur + call_stage;
     total_below_rbp = (total_below_rbp + 15u) & ~15u;
     s_sub_rsp = total_below_rbp - (uint32_t)(s_n_int_saved * 8);
@@ -548,7 +571,7 @@ static void emit_one_core_x64(IPCore *core) {
     s_epi_lbl = g_cf.label_count++;
     bool is_bm = (g_cf.cli_flags & CLI_BARE_METAL) != 0;
 
-    uint32_t pending_args[16];
+    uint32_t pending_args[MAX_CALL_ARGS];
     uint32_t n_pending_args = 0;
 
     for (uint32_t i = core->start_node; i < core->end_node; i++) {
@@ -560,7 +583,9 @@ static void emit_one_core_x64(IPCore *core) {
 
         /* Collect OP_ARG nodes and flush cleanly when call/tail arrives */
         if (op == OP_ARG) {
-            if (n_pending_args < 16) pending_args[n_pending_args++] = i;
+            if (n_pending_args >= MAX_CALL_ARGS)
+                cf_die(0, "call bundle overflow (%d arguments)", (int)n_pending_args);
+            pending_args[n_pending_args++] = i;
             continue;
         }
         if (op == OP_CORE_CALL || op == OP_EXTERN_CALL || op == OP_CORE_TAIL || op == OP_CALL_IND) {
