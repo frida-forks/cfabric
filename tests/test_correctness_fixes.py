@@ -256,6 +256,22 @@ def differential_cases():
         }
     """
 
+    out["function_typedefs"] = """
+        #include <stdio.h>
+        typedef int (Binary)(int, int);
+        typedef int Other(int, int);
+        static Binary plus;
+        static int plus(int a, int b) { return a + b; }
+        static int apply(Binary first, Other *second) {
+            return first(2, 3) + second(5, 7);
+        }
+        int main(void) {
+            Binary *fn = plus;
+            printf("%d\\n", apply(fn, plus));
+            return 0;
+        }
+    """
+
     # C1: >128 simultaneously-live flip-flops in a loop.  The liveness bitsets
     # were only 128 bits wide while MAX_LOCALS is 512, so slot >=128 indexed
     # one word past the end and corrupted the neighbouring basic block.

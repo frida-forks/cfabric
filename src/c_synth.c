@@ -866,6 +866,71 @@ static bool is_fn_ptr_declarator(void) {
     return peek_kind() == TOK_LPAREN && g_cf.tokens[s_pos + 1].kind == TOK_STAR;
 }
 
+static bool try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, size_t max_len, CType *out_ty);
+
+static bool is_function_type(CType type) {
+    return type.fn_sig && !type.ptr_depth;
+}
+
+static FnSig parse_fn_parameters(CType ret_ty, CfStr *names) {
+    if (is_function_type(ret_ty)) {
+        if (peek_kind() != TOK_SEMI)
+            cf_die((int)cur_line(), "function type alias is only allowed in a function declaration");
+        return g_cf.fn_sigs[ret_ty.fn_sig - 1];
+    }
+    expect_tok(TOK_LPAREN, "'(' before parameters");
+    FnSig sig;
+    memset(&sig, 0, sizeof(sig));
+    sig.ret_type = ret_ty;
+    if (peek_kind() == TOK_KW_VOID && g_cf.tokens[s_pos + 1].kind == TOK_RPAREN) {
+        s_pos++;
+    } else if (peek_kind() != TOK_RPAREN) {
+        for (;;) {
+            if (peek_kind() == TOK_ELLIPSIS) { sig.is_variadic = 1; s_pos++; break; }
+            if (sig.num_params == 16) cf_die((int)cur_line(), "too many parameters (max 16)");
+            CType pt = parse_type_spec(NULL, NULL);
+            parse_pointer_stars(&pt);
+            CfStr name = {0};
+            CType fnptr;
+            if (try_parse_fn_ptr_decl(pt, &name, SHORT_NAME_MAX, &fnptr)) {
+                pt = fnptr;
+            } else {
+                if (peek_kind() == TOK_IDENT) {
+                    name = tok_name(cur_tok());
+                    s_pos++;
+                }
+                if (peek_kind() == TOK_LBRACK) {
+                    s_pos++;
+                    if (peek_kind() != TOK_RBRACK) (void)parse_const_expr();
+                    expect_tok(TOK_RBRACK, "']'");
+                    if (peek_kind() == TOK_LBRACK) {
+                        s_pos++;
+                        uint32_t n2 = (peek_kind() == TOK_RBRACK)
+                                      ? 0 : (uint32_t)parse_const_expr();
+                        expect_tok(TOK_RBRACK, "']'");
+                        if (n2 == 0)
+                            cf_die((int)cur_line(), "array parameter needs an inner size: int m[][4]");
+                        pt.is_array   = 1;
+                        pt.ptr_to_arr = 1;
+                        pt.array_len  = n2;
+                        pt.inner_len  = 0;
+                    }
+                    pt.ptr_depth++;
+                } else if (is_function_type(pt)) {
+                    pt.ptr_depth++;
+                }
+            }
+            parse_attributes(NULL);
+            if (names) names[sig.num_params] = name;
+            sig.param_types[sig.num_params++] = pt;
+            if (peek_kind() != TOK_COMMA) break;
+            s_pos++;
+        }
+    }
+    expect_tok(TOK_RPAREN, "')' after parameter list");
+    return sig;
+}
+
 /* Parses `(*[name][ [N] ])(param_types...)` after return type specifier + return stars */
 static bool try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, size_t max_len, CType *out_ty) {
     if (!is_fn_ptr_declarator()) return false;
@@ -910,50 +975,7 @@ static bool try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, size_t max_len,
         *out_ty = at;
         return true;
     }
-    expect_tok(TOK_LPAREN, "'(' for function pointer parameters");
-
-    FnSig sig;
-    memset(&sig, 0, sizeof(sig));
-    sig.ret_type = ret_ty;
-    if (peek_kind() == TOK_KW_VOID && g_cf.tokens[s_pos + 1].kind == TOK_RPAREN) {
-        s_pos++;
-    } else if (peek_kind() != TOK_RPAREN) {
-        for (;;) {
-            if (peek_kind() == TOK_ELLIPSIS) { sig.is_variadic = 1; s_pos++; break; }
-            CType pt = parse_type_spec(NULL, NULL);
-            parse_pointer_stars(&pt);
-            if (is_fn_ptr_declarator()) {
-                CType fpt;
-                try_parse_fn_ptr_decl(pt, NULL, 0, &fpt);
-                pt = fpt;
-            } else {
-                if (peek_kind() == TOK_IDENT) s_pos++;
-                if (peek_kind() == TOK_LBRACK) {
-                    s_pos++;
-                    if (peek_kind() != TOK_RBRACK) (void)parse_const_expr();
-                    expect_tok(TOK_RBRACK, "']'");
-                    if (peek_kind() == TOK_LBRACK) {
-                        s_pos++;
-                        uint32_t n2 = (peek_kind() == TOK_RBRACK)
-                                      ? 0 : (uint32_t)parse_const_expr();
-                        expect_tok(TOK_RBRACK, "']'");
-                        if (n2 == 0)
-                            cf_die((int)cur_line(),
-                                   "array parameter needs an inner size: int m[][4]");
-                        pt.is_array  = 1;
-                        pt.array_len = n2;
-                        pt.inner_len = 0;
-                    }
-                    pt.ptr_depth++;
-                }
-            }
-            if (sig.num_params < 16) sig.param_types[sig.num_params++] = pt;
-            if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
-            break;
-        }
-    }
-    expect_tok(TOK_RPAREN, "')' after function pointer parameters");
-
+    FnSig sig = parse_fn_parameters(ret_ty, NULL);
     CType ft;
     memset(&ft, 0, sizeof(ft));
     ft.base      = TY_VOID;
@@ -3448,7 +3470,7 @@ static void synth_local_decl(void) {
             name = tok_name(cur_tok());
             s_pos++;
             parse_attributes(&attrs);
-            if (is_ext && peek_kind() != TOK_LPAREN) {
+            if (is_ext && peek_kind() != TOK_LPAREN && !is_function_type(ty)) {
                 /* `extern int x;` at block scope declares an object that lives
                  * somewhere else.  It must NOT become a fresh local: Doom's
                  * `RunTic` has `extern boolean advancedemo;` and an
@@ -3484,24 +3506,8 @@ static void synth_local_decl(void) {
             /* Block-scope function prototype: `extern void f(void);` or a
              * plain `void f(void);`. A declaration, not an object -- register
              * it in the extern table so calls resolve by name. */
-            if ((is_ext || peek_kind() == TOK_LPAREN) && peek_kind() == TOK_LPAREN) {
-                s_pos++;
-                CType ptys[16];
-                uint8_t np = 0;
-                bool va = false;
-                if (peek_kind() == TOK_KW_VOID && g_cf.tokens[s_pos + 1].kind == TOK_RPAREN) {
-                    s_pos++;
-                } else if (peek_kind() != TOK_RPAREN) {
-                    for (;;) {
-                        if (peek_kind() == TOK_ELLIPSIS) { va = true; s_pos++; break; }
-                        CType pt = parse_type_spec(NULL, NULL);
-                        parse_pointer_stars(&pt);
-                        if (np < 16) ptys[np++] = pt;
-                        if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
-                        break;
-                    }
-                }
-                expect_tok(TOK_RPAREN, "')' after parameter list");
+            if (peek_kind() == TOK_LPAREN || is_function_type(ty)) {
+                FnSig sig = parse_fn_parameters(ty, NULL);
                 parse_attributes(NULL);
                 expect_tok(TOK_SEMI, "';' after extern declaration");
                 int eid = find_symbol(SYM_EXTERN, name);
@@ -3512,10 +3518,11 @@ static void synth_local_decl(void) {
                     cf_str_terminate(g_cf.externs[eid].name, name);
                     sym_index_add(SYM_EXTERN, eid, name);
                 }
-                g_cf.externs[eid].ret_type   = ty;
-                g_cf.externs[eid].num_params = np;
-                g_cf.externs[eid].is_variadic = va ? 1 : 0;
-                for (uint8_t i = 0; i < np; i++) g_cf.externs[eid].param_types[i] = ptys[i];
+                g_cf.externs[eid].ret_type   = sig.ret_type;
+                g_cf.externs[eid].num_params = sig.num_params;
+                g_cf.externs[eid].is_variadic = sig.is_variadic;
+                memcpy(g_cf.externs[eid].param_types, sig.param_types,
+                       sig.num_params * sizeof(sig.param_types[0]));
                 return;
             }
             if (peek_kind() == TOK_LBRACK) {
@@ -6917,9 +6924,17 @@ static void parse_typedef_decl(void) {
         try_parse_fn_ptr_decl(base, &alias, SHORT_NAME_MAX, &fpt);
         base = fpt;
     } else {
+        unsigned groups = 0;
+        while (peek_kind() == TOK_LPAREN) { groups++; s_pos++; }
         if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected typedef alias name");
         alias = tok_name(cur_tok());
         s_pos++;
+        for (unsigned i = 0; i < groups; i++) expect_tok(TOK_RPAREN, "')' in typedef");
+        if (peek_kind() == TOK_LPAREN) {
+            FnSig sig = parse_fn_parameters(base, NULL);
+            base = make_type(TY_VOID);
+            base.fn_sig = register_fn_sig(sig);
+        }
         /* typedef int Row[4]; typedef int Grid[3][4]; */
         if (peek_kind() == TOK_LBRACK) {
             s_pos++;
@@ -7011,64 +7026,15 @@ void cf_synth_program(void) {
         DeclAttributes attrs = common;
         parse_attributes(&attrs);
 
-        if (!is_fn_ptr_var && peek_kind() == TOK_LPAREN) {
+        if (!is_fn_ptr_var && (peek_kind() == TOK_LPAREN || is_function_type(ty))) {
             if (attrs.alignment || attrs.packed)
                 cf_die((int)cur_line(), "object alignment attributes require an object declaration");
-            /* Function prototype or definition */
-            s_pos++;
-            CType ptypes[16];
             CfStr pnames[16];
-            uint8_t nparams = 0;
-            bool is_va = false;
-
-            if (peek_kind() == TOK_KW_VOID && g_cf.tokens[s_pos + 1].kind == TOK_RPAREN) {
-                s_pos++;
-            } else if (peek_kind() != TOK_RPAREN) {
-                for (;;) {
-                    if (peek_kind() == TOK_ELLIPSIS) { is_va = true; s_pos++; break; }
-                    CType pt = parse_type_spec(NULL, NULL);
-                    parse_pointer_stars(&pt);
-                    if (nparams >= 16) cf_die((int)cur_line(), "too many parameters (max 16)");
-                    pnames[nparams] = (CfStr){0};
-                    if (is_fn_ptr_declarator()) {
-                        CType fpt;
-                        try_parse_fn_ptr_decl(pt, &pnames[nparams], SHORT_NAME_MAX, &fpt);
-                        pt = fpt;
-                    } else {
-                        if (peek_kind() == TOK_IDENT) {
-                            pnames[nparams] = tok_name(cur_tok());
-                            s_pos++;
-                        }
-                        if (peek_kind() == TOK_LBRACK) {
-                            /* Array parameter decays to pointer; a second dim
-                             * makes it a row pointer: int m[3][4] and int m[][4]
-                             * both decay to int(*)[4]. */
-                            s_pos++;
-                            if (peek_kind() != TOK_RBRACK) (void)parse_const_expr();
-                            expect_tok(TOK_RBRACK, "']'");
-                            if (peek_kind() == TOK_LBRACK) {
-                                s_pos++;
-                                uint32_t n2 = (peek_kind() == TOK_RBRACK)
-                                              ? 0 : (uint32_t)parse_const_expr();
-                                expect_tok(TOK_RBRACK, "']'");
-                                if (n2 == 0)
-                                    cf_die((int)cur_line(),
-                                           "array parameter needs an inner size: int m[][4]");
-                                pt.is_array   = 1;
-                                pt.ptr_to_arr = 1;
-                                pt.array_len  = n2;
-                                pt.inner_len  = 0;
-                            }
-                            pt.ptr_depth++;
-                        }
-                    }
-                    parse_attributes(NULL);
-                    ptypes[nparams++] = pt;
-                    if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
-                    break;
-                }
-            }
-            expect_tok(TOK_RPAREN, "')' after parameter list");
+            FnSig sig = parse_fn_parameters(ty, pnames);
+            ty = sig.ret_type;
+            const CType *ptypes = sig.param_types;
+            uint8_t nparams = sig.num_params;
+            bool is_va = sig.is_variadic;
             parse_attributes(NULL);
 
             if (peek_kind() == TOK_SEMI) {
