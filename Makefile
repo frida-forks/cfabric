@@ -21,7 +21,8 @@ CORE_SRCS := src/runtime.c \
              src/bm_arm64.c \
              src/bm_x64.c \
              src/bm_rv64.c \
-             src/verilog.c
+             src/verilog.c \
+             src/netlist_dump.c
 
 CLI_SRCS := src/main.c $(CORE_SRCS)
 LIB_SRCS := src/api.c  $(CORE_SRCS)
@@ -56,8 +57,8 @@ endif
         bench-examples bench-compile bench-par bench-doom \
         demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
         demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm \
-        demo-gameboy-web demo-gameboy-web-serve \
-        doom-progress doom-link doom-run doom-play doom-wad
+        demo-gameboy-web demo-gameboy-web-serve fpga-mosaic netlist-graph \
+        doom-progress doom-link doom-graph doom-run doom-play doom-wad
 
 all: $(TARGET) $(LIB_TARGET)
 
@@ -183,6 +184,13 @@ doom-progress: all
 doom-link: all
 	@test -n "$(DOOM_SRC)" || { echo "set DOOM_SRC=/path/to/doomgeneric"; exit 1; }
 	python3 tools/doom_link.py --doom "$(DOOM_SRC)" $(if $(DOOM_LINK_RUN),--run,)
+
+# The linked program as a graph: every node, every wire.  Needs the linker's
+# per-TU netlist hook (CF_LINK_NETLIST) and a temp copy of the tree for the two
+# constructs the frontend does not accept; see tools/doom_graph.py.
+doom-graph: all
+	@test -n "$(DOOM_SRC)" || { echo "set DOOM_SRC=/path/to/doomgeneric"; exit 1; }
+	python3 tools/doom_graph.py --doom "$(DOOM_SRC)"
 
 # Run the linked engine against a WAD.  wads/doom1.wad is the freely
 # redistributable shareware IWAD, fetched with `make doom-wad`; it is ignored
@@ -333,6 +341,20 @@ demo-gameboy-wasm: all
 demo-gameboy: tigr_cocoa
 	@echo "running the Game Boy -- Libbet (arrows/X/Z/Return/Shift, ESC to quit, sound on)..."
 	./tigr_cocoa --include examples/gameboy/gb_core.c --cart examples/gameboy/gb_cart.c
+
+# The generated code, drawn: the Game Boy core's netlist tiled by node kind,
+# aggregated by RTL role, and attributed to the biggest IP cores. Regenerate
+# after codegen changes; the figure is derived, never hand-edited.
+fpga-mosaic: all
+	@python3 tools/netlist_svg.py examples/gameboy/gb_core.c -o docs/img/gb_netlist.svg
+
+# The wiring, not just the composition: every node and every edge of the core,
+# as a poster plus a self-contained pan/zoom viewer, plus one labelled core.
+netlist-graph: all
+	@python3 tools/netlist_graph.py examples/gameboy/gb_core.c \
+		--poster docs/img/gb_netlist_graph.svg \
+		--viewer docs/netlist/gb_netlist.html \
+		--core gb_render_line --core-svg docs/img/gb_netlist_core.svg
 
 # The same render, quantised to 15 levels per channel with a 2x2 ordered dither,
 # i.e. roughly what a 4-bit-per-channel HAM-6 display could show.

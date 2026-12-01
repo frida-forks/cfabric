@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <setjmp.h>
+#include <stdio.h>   /* FILE: cf_netlist_dump() */
 
 /* --- Static Table Capacities --- */
 #define SRC_BUF_SIZE      1048576   /* 1 MB source / preprocessed buffer */
@@ -767,6 +768,12 @@ void     cf_bm_rv64_write_elf(const char *out_path, const uint8_t *code, uint32_
                               uint32_t entry_off, uint32_t init_off, bool has_init,
                               const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
 void     cf_verilog_emit(int out_fd);
+
+/* Debug netlist dump (netlist_dump.c).  Shared by `--netlist` and by the
+ * linker's per-TU hook (CF_LINK_NETLIST). */
+const char *cf_op_name(uint8_t op);
+void     cf_fmt_reg(uint8_t reg, int arch, char *buf);
+void     cf_netlist_dump(FILE *f, const char *tu_label);
 
 int      cf_compile_pipeline(const char *src);
 

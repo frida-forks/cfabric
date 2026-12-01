@@ -23,97 +23,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-static const char *op_name(uint8_t op) {
-    static const char *names[OP_COUNT] = {
-        "NOP","CONST","COPY","ADD","SUB","MUL","SDIV","SMOD","UDIV","UMOD",
-        "AND","OR","XOR","SHL","ASR","LSR","NEG","BITNOT","LNOT","ABS","POPCNT","CTZ","CMP",
-        "SXTB","SXTH","SXTW","UXTB","UXTH","UXTW",
-        "MUX","MUX_CMP_IMM","MUX_TST1","DSP_MADD","DSP_MSUB","DSP_ADD_SHL","DSP_ADD_ASR","SMULH",
-        "SHL_IMM","ASR_IMM","LSR_IMM","AND_IMM","ADD_IMM","SUB_IMM","CMP_IMM",
-        "FADD","FSUB","FMUL","FDIV","FNEG","FABS","FSQRT","FFLOOR","FMIN","FMAX","FCMP",
-        "DSP_FMADD","DSP_FMSUB","ITOF","UTOF","FTOI","FTOU","F32_TO_F64","F64_TO_F32",
-        "FFLOP_RD","FFLOP_WR","STACK_ADDR","GLOB_ADDR","STR_ADDR","CORE_ADDR","MEM_LD","MEM_ST",
-        "LABEL","JMP","BRZ","BRNZ","BR_CMP","BR_CMP_IMM","BR_FCMP",
-        "ARG","CORE_CALL","CORE_TAIL","EXTERN_CALL","CALL_IND","RET","VA_BASE",
-        "VLOAD","VSTORE","VSPLAT","VADD","VSUB","VMUL","VFMA","VBIT","VHSUM",
-        "PEEK8","PEEK32","PEEK64","POKE8","POKE32","POKE64",
-        "INB","OUTB","OUTW","TIMER_TICKS","TIMER_FREQ","WFI","POWEROFF"
-    };
-    return (op < OP_COUNT && names[op]) ? names[op] : "?";
-}
-
 static const char *arch_label(int arch) {
     if (arch == ARCH_ARM64) return "ARM64";
     if (arch == ARCH_RV64)  return "RV64";
     return "x86-64";
-}
-
-static void fmt_reg(uint8_t reg, int arch, char *buf) {
-    static const char *x64_gpr[16] = {
-        "rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi",
-        "r8","r9","r10","r11","r12","r13","r14","r15"
-    };
-    static const char *rv_gpr[32] = {
-        "zero","ra","sp","gp","tp","t0","t1","t2",
-        "s0","s1","a0","a1","a2","a3","a4","a5",
-        "a6","a7","s2","s3","s4","s5","s6","s7",
-        "s8","s9","s10","s11","t3","t4","t5","t6"
-    };
-    static const char *rv_fpr[32] = {
-        "ft0","ft1","ft2","ft3","ft4","ft5","ft6","ft7",
-        "fs0","fs1","fa0","fa1","fa2","fa3","fa4","fa5",
-        "fa6","fa7","fs2","fs3","fs4","fs5","fs6","fs7",
-        "fs8","fs9","fs10","fs11","ft8","ft9","ft10","ft11"
-    };
-    if (reg == REG_NONE)    { strcpy(buf, "-"); return; }
-    if (reg == REG_SPILLED) { strcpy(buf, "SPILL"); return; }
-    if (REG_IS_FP(reg)) {
-        unsigned fn = (unsigned)REG_FP_NUM(reg);
-        if (arch == ARCH_ARM64)     sprintf(buf, "d%u", fn);
-        else if (arch == ARCH_RV64) strcpy(buf, (fn < 32) ? rv_fpr[fn] : "?");
-        else                        sprintf(buf, "xmm%u", fn);
-        return;
-    }
-    if (arch == ARCH_ARM64)     sprintf(buf, "x%u", (unsigned)reg);
-    else if (arch == ARCH_RV64) strcpy(buf, (reg < 32) ? rv_gpr[reg] : "?");
-    else                        strcpy(buf, (reg < 16) ? x64_gpr[reg] : "?");
-}
-
-static void dump_netlist(void) {
-    for (uint32_t c = 0; c < g_cf.core_count; c++) {
-        const IPCore *core = &g_cf.cores[c];
-        if (!core->is_defined) continue;
-        fprintf(stderr, "=== IP Core: %s (int_flops=%u fp_flops=%u spills=%u stack=%uB) ===\n",
-                core->name, core->num_int_flops, core->num_fp_flops, core->num_spills, core->local_mem_bytes);
-        for (uint32_t i = core->start_node; i < core->end_node; i++) {
-            const Node *n = &g_cf.nodes[i];
-            if (n->flags & FLAG_DEAD) continue;
-            char rbuf[16];
-            fmt_reg(n->reg, g_cf.target_arch, rbuf);
-            fprintf(stderr, "  w%-4u %-13s in=(", i, op_name(n->op));
-            if (n->in0 == WIRE_NONE) fprintf(stderr, "-,"); else fprintf(stderr, "%u,", n->in0);
-            if (n->in1 == WIRE_NONE) fprintf(stderr, "-,"); else fprintf(stderr, "%u,", n->in1);
-            if (n->in2 == WIRE_NONE) fprintf(stderr, "-)"); else fprintf(stderr, "%u)", n->in2);
-            fprintf(stderr, " reg=%-5s", rbuf);
-            if (n->op == OP_CONST && !(n->flags & FLAG_FLOAT)) {
-                fprintf(stderr, " val=%lld", (long long)g_cf.consts[n->imm]);
-            } else if (n->op == OP_FFLOP_RD || n->op == OP_FFLOP_WR) {
-                fprintf(stderr, " slot=%d", n->imm);
-            } else if (n->op == OP_CMP_IMM || n->op == OP_MUX_CMP_IMM) {
-                fprintf(stderr, " k=%lld cc=%u", (long long)n->imm, n->aux);
-            } else if (n->op == OP_LABEL || n->op == OP_JMP || n->op == OP_BRZ || n->op == OP_BRNZ ||
-                       n->op == OP_BR_CMP || n->op == OP_BR_CMP_IMM || n->op == OP_BR_FCMP) {
-                fprintf(stderr, " L%d", n->imm);
-                if (n->op == OP_BR_CMP_IMM)
-                    fprintf(stderr, " k=%lld cc=%u", (long long)(uint16_t)n->next, n->aux);
-            } else if (n->op == OP_EXTERN_CALL) {
-                fprintf(stderr, " extern=%s", g_cf.externs[n->imm].name);
-            } else if (n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL) {
-                fprintf(stderr, " core=%s", g_cf.cores[n->imm].name);
-            }
-            fprintf(stderr, "\n");
-        }
-    }
 }
 
 static void dump_disasm(void) {
@@ -409,7 +322,7 @@ int main(int argc, char **argv) {
     cf_compile_pipeline(g_cf.src_buf);
     cf_set_par_threads(g_cf.par_threads);
 
-    if (g_cf.cli_flags & CLI_DUMP_NETLIST) dump_netlist();
+    if (g_cf.cli_flags & CLI_DUMP_NETLIST) cf_netlist_dump(stderr, NULL);
     if ((g_cf.cli_flags & CLI_DUMP_DISASM) && !(g_cf.cli_flags & CLI_VERILOG) &&
         g_cf.target_arch != ARCH_WASM) dump_disasm();
 

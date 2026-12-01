@@ -151,6 +151,112 @@ def main():
         if not ok:
             fails += 1
 
+        # netlist_svg.py: the docs figure must be well-formed and describe the
+        # exact dump it was given -- one mosaic cell per kind, counts summing
+        # to the live-node total.
+        svg = os.path.join(td, "n.svg")
+        tool = os.path.join(ROOT, "tools", "netlist_svg.py")
+        r = run([sys.executable, tool, src, "-o", svg, "--cfabric", CF])
+        ok = r.returncode == 0 and os.path.exists(svg)
+        if not ok:
+            print(f"  [FAIL] netlist_svg: generator failed: {r.stderr[:160]}")
+            fails += 1
+        else:
+            import xml.etree.ElementTree as ET
+            NS = "{http://www.w3.org/2000/svg}"
+            try:
+                root = ET.parse(svg).getroot()
+                meta = root.find(f"{NS}metadata")
+                data = json.loads(meta.text)
+                cells = root.findall(f".//{NS}g[@data-kind]")
+                total = sum(int(c.get("data-n")) for c in cells)
+                box = root.get("viewBox").split()
+                ok = (len(cells) == len(data["kinds"]) and
+                      total == data["live_nodes"] and
+                      int(box[2]) > 0 and int(box[3]) > 0 and
+                      not re.search(r"(nan|inf)", open(svg).read()))
+                detail = (f"{len(cells)} cells, {total} nodes, "
+                          f"viewBox {box[2]}x{box[3]}")
+            except Exception as e:  # noqa: BLE001 - report, don't crash the suite
+                ok, detail = False, repr(e)
+            print(f"  [{'PASS' if ok else 'FAIL'}] netlist_svg: {detail}")
+            if not ok:
+                fails += 1
+
+        # netlist_graph.py: poster + viewer + single-core detail. The viewer's
+        # embedded JSON must describe exactly the dump, both SVGs must parse,
+        # and there must be real edges (the whole point of the graph).
+        poster = os.path.join(td, "p.svg")
+        viewer = os.path.join(td, "v.html")
+        coresvg = os.path.join(td, "c.svg")
+        tool = os.path.join(ROOT, "tools", "netlist_graph.py")
+        r = run([sys.executable, tool, src, "--poster", poster,
+                 "--viewer", viewer, "--core", "add", "--core-svg", coresvg,
+                 "--cfabric", CF])
+        if r.returncode != 0:
+            print(f"  [FAIL] netlist_graph: generator failed: {r.stderr[:160]}")
+            fails += 1
+        else:
+            import xml.etree.ElementTree as ET
+            NS = "{http://www.w3.org/2000/svg}"
+            try:
+                dump = run([CF, "--netlist", src]).stderr
+                n_dump = len(re.findall(r"^\s+w\d+\s+\S+\s+in=\(", dump, re.M))
+                html = open(viewer).read()
+                m = re.search(r'<script type="application/json" id="data">(.*?)'
+                              r"</script>", html, re.S)
+                data = json.loads(m.group(1))
+                proot = ET.parse(poster).getroot()
+                croot = ET.parse(coresvg).getroot()
+                ok = (len(data["nodes"]) == n_dump and len(data["edges"]) > 0 and
+                      proot.tag == NS + "svg" and croot.tag == NS + "svg" and
+                      int(float(proot.get("viewBox").split()[2])) > 0 and
+                      not re.search(r"(nan|inf)", open(poster).read()))
+                detail = (f"{len(data['nodes'])} nodes, {len(data['edges'])} edges, "
+                          f"poster {proot.get('width')}x{proot.get('height')}, "
+                          f"core {croot.get('width')}x{croot.get('height')}")
+            except Exception as e:  # noqa: BLE001 - report, don't crash the suite
+                ok, detail = False, repr(e)
+            print(f"  [{'PASS' if ok else 'FAIL'}] netlist_graph: {detail}")
+            if not ok:
+                fails += 1
+
+        # Multi-TU dumps: netlist wire ids restart at 0 in every TU, so the
+        # graph must key nodes by (TU, wire).  The linker's hook writes one
+        # dump per TU; check both appear and nothing is merged.
+        a = os.path.join(td, "a.c")
+        b = os.path.join(td, "b.c")
+        open(a, "w").write("int f(int x){return x*3;}\n")
+        open(b, "w").write("int f(int);\nint g(void){return f(4);}\n")
+        dump = os.path.join(td, "link.txt")
+        env = dict(os.environ, CF_LINK_NETLIST=dump)
+        if os.path.exists(dump):
+            os.unlink(dump)
+        lr = subprocess.run([CF, "--link", a, b, "--emit-only"], cwd=ROOT,
+                            capture_output=True, text=True, env=env)
+        if lr.returncode != 0 or not os.path.exists(dump):
+            print(f"  [FAIL] CF_LINK_NETLIST: {lr.stderr[:160]}")
+            fails += 1
+        else:
+            n_dump = len(re.findall(r"^\s+w\d+\s+\S+\s+in=\(",
+                                    open(dump).read(), re.M))
+            v2 = os.path.join(td, "v2.html")
+            r = run([sys.executable, tool, "--dump", dump, "--label", "link",
+                     "--poster", os.path.join(td, "p2.svg"), "--viewer", v2,
+                     "--no-core-svg"])
+            try:
+                data = json.loads(re.search(r'id="data">(.*?)</script>',
+                                            open(v2).read(), re.S).group(1))
+                ok = (r.returncode == 0 and len(data["nodes"]) == n_dump and
+                      len(data["cores"]) == 2 and len(data["edges"]) >= 2)
+                detail = (f"{len(data['nodes'])} nodes, {len(data['cores'])} "
+                          f"cores (dump {n_dump})")
+            except Exception as e:  # noqa: BLE001
+                ok, detail = False, repr(e)
+            print(f"  [{'PASS' if ok else 'FAIL'}] multi-TU netlist: {detail}")
+            if not ok:
+                fails += 1
+
     if fails:
         print(f"\n{fails} tooling test(s) FAILED")
         return 1

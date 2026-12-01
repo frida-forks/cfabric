@@ -148,6 +148,20 @@ int cf_link_files(const char *const *paths, int n,
 
         cf_compile_pipeline(g_cf.src_buf);
 
+        /* Optional per-TU netlist dump for tools/netlist_graph.py.  Append, so
+         * one file accumulates every TU behind a banner that names it; the
+         * caller is responsible for starting from an empty file. */
+        {
+            const char *nl = getenv("CF_LINK_NETLIST");
+            if (nl && nl[0]) {
+                FILE *nf = fopen(nl, "a");
+                if (nf) {
+                    cf_netlist_dump(nf, paths[i]);
+                    fclose(nf);
+                }
+            }
+        }
+
         /* Publish this TU's externally visible symbols.  `static` functions and
          * objects are invisible to other TUs, so they must not enter the table
          * (Doom has many file-local helpers with identical names). */

@@ -1,0 +1,485 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 1775" width="900" height="1775" role="img" aria-labelledby="ttl dsc">
+<title id="ttl">Game Boy core: 49 live FPGA node kinds in 125 IP cores</title>
+<desc id="dsc">Equal-area mosaic of the 11618 live netlist nodes of examples/gameboy/gb_core.c, grouped by node kind, followed by the RTL role totals and the largest IP cores.</desc>
+<rect width="900" height="1775" fill="#F6FAF0"/>
+<defs><style>
+  text{font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;fill:#12261c}
+  .t{font-size:22px;font-weight:700}
+  .s{font-size:13px}
+  .h{font-size:14px;font-weight:700;letter-spacing:.06em;text-transform:uppercase}
+  .cell{font-size:11px;text-anchor:middle}
+  .celln{font-size:11px;font-weight:700;text-anchor:middle}
+  .cellv{font-size:10px;text-anchor:middle;opacity:.85}
+  .tag{font-size:9px;font-weight:700;text-anchor:middle}
+  .lab{font-size:11px}
+  .num{font-size:11px;text-anchor:end}
+  .meta{font-size:11px;fill:#4e6357}
+  rect{shape-rendering:crispEdges}
+  .bar{stroke:none}
+  .on-dark{fill:#E0F8D0}
+  .on-light{fill:#081820}
+</style></defs>
+<text class="t" x="86" y="52">Game Boy core — FPGA netlist</text>
+<text class="s" x="86" y="78">examples/gameboy/gb_core.c · 125 IP cores · 11,618 live nodes · 49 node kinds</text>
+<text class="meta" x="86" y="100">cfabric --netlist --emit-only examples/gameboy/gb_core.c</text>
+<rect x="86" y="129" width="10" height="10" fill="#0072B2"/>
+<text class="meta" x="101" y="138">A · address / const</text>
+<rect x="240.89999999999998" y="129" width="10" height="10" fill="#009E73"/>
+<text class="meta" x="255.89999999999998" y="138">L · integer LUT</text>
+<rect x="371.4" y="129" width="10" height="10" fill="#E69F00"/>
+<text class="meta" x="386.4" y="138">X · sign / zero extend</text>
+<rect x="544.5999999999999" y="129" width="10" height="10" fill="#CC79A7"/>
+<text class="meta" x="559.5999999999999" y="138">M · mux / immediate / DSP</text>
+<rect x="86" y="148" width="10" height="10" fill="#D55E00"/>
+<text class="meta" x="101" y="157">F · flip-flop</text>
+<rect x="204.3" y="148" width="10" height="10" fill="#56B4E9"/>
+<text class="meta" x="219.3" y="157">R · memory port</text>
+<rect x="334.8" y="148" width="10" height="10" fill="#6A3D9A"/>
+<text class="meta" x="349.8" y="157">C · control flow / call</text>
+<text class="h" x="86" y="185">A · node kinds (area = one kind, shade = log count)</text>
+<g data-kind="GLOB_ADDR" data-n="1364" data-role="LUT / carry"><title>GLOB_ADDR — 1,364 live nodes · address / const · RTL: LUT / carry</title>
+<rect x="86" y="203" width="104" height="104" fill="#E0F8D0" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="86" y="203" width="5" height="104" fill="#0072B2"/>
+<text class="celln on-light" x="140" y="249">GLOB_ADDR</text>
+<text class="cellv on-light" x="140" y="269">1364</text>
+<text class="tag on-light" x="176" y="221">A</text>
+</g>
+<g data-kind="CONST" data-n="1065" data-role="literals"><title>CONST — 1,065 live nodes · address / const · RTL: literals</title>
+<rect x="190" y="203" width="104" height="104" fill="#E0F8D0" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="190" y="203" width="5" height="104" fill="#0072B2"/>
+<text class="celln on-light" x="244" y="249">CONST</text>
+<text class="cellv on-light" x="244" y="269">1065</text>
+<text class="tag on-light" x="280" y="221">A</text>
+</g>
+<g data-kind="STACK_ADDR" data-n="23" data-role="LUT / carry"><title>STACK_ADDR — 23 live nodes · address / const · RTL: LUT / carry</title>
+<rect x="294" y="203" width="104" height="104" fill="#346856" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="294" y="203" width="5" height="104" fill="#0072B2"/>
+<text class="celln on-dark" x="348" y="249">STACK_ADDR</text>
+<text class="cellv on-dark" x="348" y="269">23</text>
+<text class="tag on-dark" x="384" y="221">A</text>
+</g>
+<g data-kind="STR_ADDR" data-n="2" data-role="LUT / carry"><title>STR_ADDR — 2 live nodes · address / const · RTL: LUT / carry</title>
+<rect x="398" y="203" width="104" height="104" fill="#081820" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="398" y="203" width="5" height="104" fill="#0072B2"/>
+<text class="celln on-dark" x="452" y="249">STR_ADDR</text>
+<text class="cellv on-dark" x="452" y="269">2</text>
+<text class="tag on-dark" x="488" y="221">A</text>
+</g>
+<g data-kind="OR" data-n="153" data-role="LUT / carry"><title>OR — 153 live nodes · integer LUT · RTL: LUT / carry</title>
+<rect x="502" y="203" width="104" height="104" fill="#88C070" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="502" y="203" width="5" height="104" fill="#009E73"/>
+<text class="celln on-light" x="556" y="249">OR</text>
+<text class="cellv on-light" x="556" y="269">153</text>
+<text class="tag on-light" x="592" y="221">L</text>
+</g>
+<g data-kind="AND" data-n="150" data-role="LUT / carry"><title>AND — 150 live nodes · integer LUT · RTL: LUT / carry</title>
+<rect x="606" y="203" width="104" height="104" fill="#88C070" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="606" y="203" width="5" height="104" fill="#009E73"/>
+<text class="celln on-light" x="660" y="249">AND</text>
+<text class="cellv on-light" x="660" y="269">150</text>
+<text class="tag on-light" x="696" y="221">L</text>
+</g>
+<g data-kind="ADD" data-n="79" data-role="LUT / carry"><title>ADD — 79 live nodes · integer LUT · RTL: LUT / carry</title>
+<rect x="710" y="203" width="104" height="104" fill="#88C070" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="710" y="203" width="5" height="104" fill="#009E73"/>
+<text class="celln on-light" x="764" y="249">ADD</text>
+<text class="cellv on-light" x="764" y="269">79</text>
+<text class="tag on-light" x="800" y="221">L</text>
+</g>
+<g data-kind="SUB" data-n="74" data-role="LUT / carry"><title>SUB — 74 live nodes · integer LUT · RTL: LUT / carry</title>
+<rect x="86" y="307" width="104" height="104" fill="#88C070" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="86" y="307" width="5" height="104" fill="#009E73"/>
+<text class="celln on-light" x="140" y="353">SUB</text>
+<text class="cellv on-light" x="140" y="373">74</text>
+<text class="tag on-light" x="176" y="325">L</text>
+</g>
+<g data-kind="LNOT" data-n="67" data-role="LUT / carry"><title>LNOT — 67 live nodes · integer LUT · RTL: LUT / carry</title>
+<rect x="190" y="307" width="104" height="104" fill="#88C070" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="190" y="307" width="5" height="104" fill="#009E73"/>
+<text class="celln on-light" x="244" y="353">LNOT</text>
+<text class="cellv on-light" x="244" y="373">67</text>
+<text class="tag on-light" x="280" y="325">L</text>
+</g>
+<g data-kind="ASR" data-n="21" data-role="LUT / carry"><title>ASR — 21 live nodes · integer LUT · RTL: LUT / carry</title>
+<rect x="294" y="307" width="104" height="104" fill="#346856" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="294" y="307" width="5" height="104" fill="#009E73"/>
+<text class="celln on-dark" x="348" y="353">ASR</text>
+<text class="cellv on-dark" x="348" y="373">21</text>
+<text class="tag on-dark" x="384" y="325">L</text>
+</g>
+<g data-kind="SHL" data-n="18" data-role="LUT / carry"><title>SHL — 18 live nodes · integer LUT · RTL: LUT / carry</title>
+<rect x="398" y="307" width="104" height="104" fill="#346856" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="398" y="307" width="5" height="104" fill="#009E73"/>
+<text class="celln on-dark" x="452" y="353">SHL</text>
+<text class="cellv on-dark" x="452" y="373">18</text>
+<text class="tag on-dark" x="488" y="325">L</text>
+</g>
+<g data-kind="MUL" data-n="17" data-role="DSP slice"><title>MUL — 17 live nodes · integer LUT · RTL: DSP slice</title>
+<rect x="502" y="307" width="104" height="104" fill="#346856" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="502" y="307" width="5" height="104" fill="#009E73"/>
+<text class="celln on-dark" x="556" y="353">MUL</text>
+<text class="cellv on-dark" x="556" y="373">17</text>
+<text class="tag on-dark" x="592" y="325">L</text>
+</g>
+<g data-kind="XOR" data-n="16" data-role="LUT / carry"><title>XOR — 16 live nodes · integer LUT · RTL: LUT / carry</title>
+<rect x="606" y="307" width="104" height="104" fill="#346856" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="606" y="307" width="5" height="104" fill="#009E73"/>
+<text class="celln on-dark" x="660" y="353">XOR</text>
+<text class="cellv on-dark" x="660" y="373">16</text>
+<text class="tag on-dark" x="696" y="325">L</text>
+</g>
+<g data-kind="NEG" data-n="12" data-role="LUT / carry"><title>NEG — 12 live nodes · integer LUT · RTL: LUT / carry</title>
+<rect x="710" y="307" width="104" height="104" fill="#346856" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="710" y="307" width="5" height="104" fill="#009E73"/>
+<text class="celln on-dark" x="764" y="353">NEG</text>
+<text class="cellv on-dark" x="764" y="373">12</text>
+<text class="tag on-dark" x="800" y="325">L</text>
+</g>
+<g data-kind="BITNOT" data-n="8" data-role="LUT / carry"><title>BITNOT — 8 live nodes · integer LUT · RTL: LUT / carry</title>
+<rect x="86" y="411" width="104" height="104" fill="#346856" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="86" y="411" width="5" height="104" fill="#009E73"/>
+<text class="celln on-dark" x="140" y="457">BITNOT</text>
+<text class="cellv on-dark" x="140" y="477">8</text>
+<text class="tag on-dark" x="176" y="429">L</text>
+</g>
+<g data-kind="LSR" data-n="8" data-role="LUT / carry"><title>LSR — 8 live nodes · integer LUT · RTL: LUT / carry</title>
+<rect x="190" y="411" width="104" height="104" fill="#346856" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="190" y="411" width="5" height="104" fill="#009E73"/>
+<text class="celln on-dark" x="244" y="457">LSR</text>
+<text class="cellv on-dark" x="244" y="477">8</text>
+<text class="tag on-dark" x="280" y="429">L</text>
+</g>
+<g data-kind="CMP" data-n="3" data-role="LUT / carry"><title>CMP — 3 live nodes · integer LUT · RTL: LUT / carry</title>
+<rect x="294" y="411" width="104" height="104" fill="#081820" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="294" y="411" width="5" height="104" fill="#009E73"/>
+<text class="celln on-dark" x="348" y="457">CMP</text>
+<text class="cellv on-dark" x="348" y="477">3</text>
+<text class="tag on-dark" x="384" y="429">L</text>
+</g>
+<g data-kind="UXTW" data-n="787" data-role="LUT / carry"><title>UXTW — 787 live nodes · sign / zero extend · RTL: LUT / carry</title>
+<rect x="398" y="411" width="104" height="104" fill="#E0F8D0" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="398" y="411" width="5" height="104" fill="#E69F00"/>
+<text class="celln on-light" x="452" y="457">UXTW</text>
+<text class="cellv on-light" x="452" y="477">787</text>
+<text class="tag on-light" x="488" y="429">X</text>
+</g>
+<g data-kind="SXTW" data-n="591" data-role="LUT / carry"><title>SXTW — 591 live nodes · sign / zero extend · RTL: LUT / carry</title>
+<rect x="502" y="411" width="104" height="104" fill="#E0F8D0" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="502" y="411" width="5" height="104" fill="#E69F00"/>
+<text class="celln on-light" x="556" y="457">SXTW</text>
+<text class="cellv on-light" x="556" y="477">591</text>
+<text class="tag on-light" x="592" y="429">X</text>
+</g>
+<g data-kind="UXTB" data-n="441" data-role="LUT / carry"><title>UXTB — 441 live nodes · sign / zero extend · RTL: LUT / carry</title>
+<rect x="606" y="411" width="104" height="104" fill="#E0F8D0" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="606" y="411" width="5" height="104" fill="#E69F00"/>
+<text class="celln on-light" x="660" y="457">UXTB</text>
+<text class="cellv on-light" x="660" y="477">441</text>
+<text class="tag on-light" x="696" y="429">X</text>
+</g>
+<g data-kind="UXTH" data-n="205" data-role="LUT / carry"><title>UXTH — 205 live nodes · sign / zero extend · RTL: LUT / carry</title>
+<rect x="710" y="411" width="104" height="104" fill="#88C070" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="710" y="411" width="5" height="104" fill="#E69F00"/>
+<text class="celln on-light" x="764" y="457">UXTH</text>
+<text class="cellv on-light" x="764" y="477">205</text>
+<text class="tag on-light" x="800" y="429">X</text>
+</g>
+<g data-kind="SXTB" data-n="7" data-role="LUT / carry"><title>SXTB — 7 live nodes · sign / zero extend · RTL: LUT / carry</title>
+<rect x="86" y="515" width="104" height="104" fill="#346856" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="86" y="515" width="5" height="104" fill="#E69F00"/>
+<text class="celln on-dark" x="140" y="561">SXTB</text>
+<text class="cellv on-dark" x="140" y="581">7</text>
+<text class="tag on-dark" x="176" y="533">X</text>
+</g>
+<g data-kind="SXTH" data-n="4" data-role="LUT / carry"><title>SXTH — 4 live nodes · sign / zero extend · RTL: LUT / carry</title>
+<rect x="190" y="515" width="104" height="104" fill="#081820" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="190" y="515" width="5" height="104" fill="#E69F00"/>
+<text class="celln on-dark" x="244" y="561">SXTH</text>
+<text class="cellv on-dark" x="244" y="581">4</text>
+<text class="tag on-dark" x="280" y="533">X</text>
+</g>
+<g data-kind="AND_IMM" data-n="242" data-role="LUT / carry"><title>AND_IMM — 242 live nodes · mux / immediate / DSP · RTL: LUT / carry</title>
+<rect x="294" y="515" width="104" height="104" fill="#E0F8D0" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="294" y="515" width="5" height="104" fill="#CC79A7"/>
+<text class="celln on-light" x="348" y="561">AND_IMM</text>
+<text class="cellv on-light" x="348" y="581">242</text>
+<text class="tag on-light" x="384" y="533">M</text>
+</g>
+<g data-kind="ASR_IMM" data-n="134" data-role="LUT / carry"><title>ASR_IMM — 134 live nodes · mux / immediate / DSP · RTL: LUT / carry</title>
+<rect x="398" y="515" width="104" height="104" fill="#88C070" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="398" y="515" width="5" height="104" fill="#CC79A7"/>
+<text class="celln on-light" x="452" y="561">ASR_IMM</text>
+<text class="cellv on-light" x="452" y="581">134</text>
+<text class="tag on-light" x="488" y="533">M</text>
+</g>
+<g data-kind="ADD_IMM" data-n="131" data-role="LUT / carry"><title>ADD_IMM — 131 live nodes · mux / immediate / DSP · RTL: LUT / carry</title>
+<rect x="502" y="515" width="104" height="104" fill="#88C070" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="502" y="515" width="5" height="104" fill="#CC79A7"/>
+<text class="celln on-light" x="556" y="561">ADD_IMM</text>
+<text class="cellv on-light" x="556" y="581">131</text>
+<text class="tag on-light" x="592" y="533">M</text>
+</g>
+<g data-kind="SHL_IMM" data-n="123" data-role="LUT / carry"><title>SHL_IMM — 123 live nodes · mux / immediate / DSP · RTL: LUT / carry</title>
+<rect x="606" y="515" width="104" height="104" fill="#88C070" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="606" y="515" width="5" height="104" fill="#CC79A7"/>
+<text class="celln on-light" x="660" y="561">SHL_IMM</text>
+<text class="cellv on-light" x="660" y="581">123</text>
+<text class="tag on-light" x="696" y="533">M</text>
+</g>
+<g data-kind="SUB_IMM" data-n="71" data-role="LUT / carry"><title>SUB_IMM — 71 live nodes · mux / immediate / DSP · RTL: LUT / carry</title>
+<rect x="710" y="515" width="104" height="104" fill="#88C070" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="710" y="515" width="5" height="104" fill="#CC79A7"/>
+<text class="celln on-light" x="764" y="561">SUB_IMM</text>
+<text class="cellv on-light" x="764" y="581">71</text>
+<text class="tag on-light" x="800" y="533">M</text>
+</g>
+<g data-kind="MUX_CMP_IMM" data-n="42" data-role="LUT / carry"><title>MUX_CMP_IMM — 42 live nodes · mux / immediate / DSP · RTL: LUT / carry</title>
+<rect x="86" y="619" width="104" height="104" fill="#88C070" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="86" y="619" width="5" height="104" fill="#CC79A7"/>
+<text class="celln on-light" x="140" y="665">MUX_CMP_IMM</text>
+<text class="cellv on-light" x="140" y="685">42</text>
+<text class="tag on-light" x="176" y="637">M</text>
+</g>
+<g data-kind="MUX" data-n="39" data-role="LUT / carry"><title>MUX — 39 live nodes · mux / immediate / DSP · RTL: LUT / carry</title>
+<rect x="190" y="619" width="104" height="104" fill="#88C070" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="190" y="619" width="5" height="104" fill="#CC79A7"/>
+<text class="celln on-light" x="244" y="665">MUX</text>
+<text class="cellv on-light" x="244" y="685">39</text>
+<text class="tag on-light" x="280" y="637">M</text>
+</g>
+<g data-kind="CMP_IMM" data-n="29" data-role="LUT / carry"><title>CMP_IMM — 29 live nodes · mux / immediate / DSP · RTL: LUT / carry</title>
+<rect x="294" y="619" width="104" height="104" fill="#346856" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="294" y="619" width="5" height="104" fill="#CC79A7"/>
+<text class="celln on-dark" x="348" y="665">CMP_IMM</text>
+<text class="cellv on-dark" x="348" y="685">29</text>
+<text class="tag on-dark" x="384" y="637">M</text>
+</g>
+<g data-kind="LSR_IMM" data-n="6" data-role="LUT / carry"><title>LSR_IMM — 6 live nodes · mux / immediate / DSP · RTL: LUT / carry</title>
+<rect x="398" y="619" width="104" height="104" fill="#081820" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="398" y="619" width="5" height="104" fill="#CC79A7"/>
+<text class="celln on-dark" x="452" y="665">LSR_IMM</text>
+<text class="cellv on-dark" x="452" y="685">6</text>
+<text class="tag on-dark" x="488" y="637">M</text>
+</g>
+<g data-kind="DSP_MADD" data-n="5" data-role="DSP slice"><title>DSP_MADD — 5 live nodes · mux / immediate / DSP · RTL: DSP slice</title>
+<rect x="502" y="619" width="104" height="104" fill="#081820" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="502" y="619" width="5" height="104" fill="#CC79A7"/>
+<text class="celln on-dark" x="556" y="665">DSP_MADD</text>
+<text class="cellv on-dark" x="556" y="685">5</text>
+<text class="tag on-dark" x="592" y="637">M</text>
+</g>
+<g data-kind="DSP_ADD_SHL" data-n="2" data-role="DSP slice"><title>DSP_ADD_SHL — 2 live nodes · mux / immediate / DSP · RTL: DSP slice</title>
+<rect x="606" y="619" width="104" height="104" fill="#081820" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="606" y="619" width="5" height="104" fill="#CC79A7"/>
+<text class="celln on-dark" x="660" y="665">DSP_ADD_SHL</text>
+<text class="cellv on-dark" x="660" y="685">2</text>
+<text class="tag on-dark" x="696" y="637">M</text>
+</g>
+<g data-kind="FFLOP_RD" data-n="862" data-role="flip-flop"><title>FFLOP_RD — 862 live nodes · flip-flop · RTL: flip-flop</title>
+<rect x="710" y="619" width="104" height="104" fill="#E0F8D0" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="710" y="619" width="5" height="104" fill="#D55E00"/>
+<text class="celln on-light" x="764" y="665">FFLOP_RD</text>
+<text class="cellv on-light" x="764" y="685">862</text>
+<text class="tag on-light" x="800" y="637">F</text>
+</g>
+<g data-kind="FFLOP_WR" data-n="608" data-role="flip-flop"><title>FFLOP_WR — 608 live nodes · flip-flop · RTL: flip-flop</title>
+<rect x="86" y="723" width="104" height="104" fill="#E0F8D0" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="86" y="723" width="5" height="104" fill="#D55E00"/>
+<text class="celln on-light" x="140" y="769">FFLOP_WR</text>
+<text class="cellv on-light" x="140" y="789">608</text>
+<text class="tag on-light" x="176" y="741">F</text>
+</g>
+<g data-kind="MEM_ST" data-n="1070" data-role="memory port"><title>MEM_ST — 1,070 live nodes · memory port · RTL: memory port</title>
+<rect x="190" y="723" width="104" height="104" fill="#E0F8D0" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="190" y="723" width="5" height="104" fill="#56B4E9"/>
+<text class="celln on-light" x="244" y="769">MEM_ST</text>
+<text class="cellv on-light" x="244" y="789">1070</text>
+<text class="tag on-light" x="280" y="741">R</text>
+</g>
+<g data-kind="MEM_LD" data-n="844" data-role="memory port"><title>MEM_LD — 844 live nodes · memory port · RTL: memory port</title>
+<rect x="294" y="723" width="104" height="104" fill="#E0F8D0" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="294" y="723" width="5" height="104" fill="#56B4E9"/>
+<text class="celln on-light" x="348" y="769">MEM_LD</text>
+<text class="cellv on-light" x="348" y="789">844</text>
+<text class="tag on-light" x="384" y="741">R</text>
+</g>
+<g data-kind="LABEL" data-n="868" data-role="FSM / branch"><title>LABEL — 868 live nodes · control flow / call · RTL: FSM / branch</title>
+<rect x="398" y="723" width="104" height="104" fill="#E0F8D0" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="398" y="723" width="5" height="104" fill="#6A3D9A"/>
+<text class="celln on-light" x="452" y="769">LABEL</text>
+<text class="cellv on-light" x="452" y="789">868</text>
+<text class="tag on-light" x="488" y="741">C</text>
+</g>
+<g data-kind="BR_CMP_IMM" data-n="309" data-role="FSM / branch"><title>BR_CMP_IMM — 309 live nodes · control flow / call · RTL: FSM / branch</title>
+<rect x="502" y="723" width="104" height="104" fill="#E0F8D0" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="502" y="723" width="5" height="104" fill="#6A3D9A"/>
+<text class="celln on-light" x="556" y="769">BR_CMP_IMM</text>
+<text class="cellv on-light" x="556" y="789">309</text>
+<text class="tag on-light" x="592" y="741">C</text>
+</g>
+<g data-kind="RET" data-n="239" data-role="FSM / branch"><title>RET — 239 live nodes · control flow / call · RTL: FSM / branch</title>
+<rect x="606" y="723" width="104" height="104" fill="#E0F8D0" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="606" y="723" width="5" height="104" fill="#6A3D9A"/>
+<text class="celln on-light" x="660" y="769">RET</text>
+<text class="cellv on-light" x="660" y="789">239</text>
+<text class="tag on-light" x="696" y="741">C</text>
+</g>
+<g data-kind="JMP" data-n="237" data-role="FSM / branch"><title>JMP — 237 live nodes · control flow / call · RTL: FSM / branch</title>
+<rect x="710" y="723" width="104" height="104" fill="#E0F8D0" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="710" y="723" width="5" height="104" fill="#6A3D9A"/>
+<text class="celln on-light" x="764" y="769">JMP</text>
+<text class="cellv on-light" x="764" y="789">237</text>
+<text class="tag on-light" x="800" y="741">C</text>
+</g>
+<g data-kind="BRZ" data-n="177" data-role="FSM / branch"><title>BRZ — 177 live nodes · control flow / call · RTL: FSM / branch</title>
+<rect x="86" y="827" width="104" height="104" fill="#88C070" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="86" y="827" width="5" height="104" fill="#6A3D9A"/>
+<text class="celln on-light" x="140" y="873">BRZ</text>
+<text class="cellv on-light" x="140" y="893">177</text>
+<text class="tag on-light" x="176" y="845">C</text>
+</g>
+<g data-kind="ARG" data-n="127" data-role="IP-core call"><title>ARG — 127 live nodes · control flow / call · RTL: IP-core call</title>
+<rect x="190" y="827" width="104" height="104" fill="#88C070" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="190" y="827" width="5" height="104" fill="#6A3D9A"/>
+<text class="celln on-light" x="244" y="873">ARG</text>
+<text class="cellv on-light" x="244" y="893">127</text>
+<text class="tag on-light" x="280" y="845">C</text>
+</g>
+<g data-kind="CORE_ADDR" data-n="116" data-role="IP-core call"><title>CORE_ADDR — 116 live nodes · control flow / call · RTL: IP-core call</title>
+<rect x="294" y="827" width="104" height="104" fill="#88C070" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="294" y="827" width="5" height="104" fill="#6A3D9A"/>
+<text class="celln on-light" x="348" y="873">CORE_ADDR</text>
+<text class="cellv on-light" x="348" y="893">116</text>
+<text class="tag on-light" x="384" y="845">C</text>
+</g>
+<g data-kind="CORE_CALL" data-n="115" data-role="IP-core call"><title>CORE_CALL — 115 live nodes · control flow / call · RTL: IP-core call</title>
+<rect x="398" y="827" width="104" height="104" fill="#88C070" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="398" y="827" width="5" height="104" fill="#6A3D9A"/>
+<text class="celln on-light" x="452" y="873">CORE_CALL</text>
+<text class="cellv on-light" x="452" y="893">115</text>
+<text class="tag on-light" x="488" y="845">C</text>
+</g>
+<g data-kind="BR_CMP" data-n="79" data-role="FSM / branch"><title>BR_CMP — 79 live nodes · control flow / call · RTL: FSM / branch</title>
+<rect x="502" y="827" width="104" height="104" fill="#88C070" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="502" y="827" width="5" height="104" fill="#6A3D9A"/>
+<text class="celln on-light" x="556" y="873">BR_CMP</text>
+<text class="cellv on-light" x="556" y="893">79</text>
+<text class="tag on-light" x="592" y="845">C</text>
+</g>
+<g data-kind="BRNZ" data-n="27" data-role="FSM / branch"><title>BRNZ — 27 live nodes · control flow / call · RTL: FSM / branch</title>
+<rect x="606" y="827" width="104" height="104" fill="#346856" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="606" y="827" width="5" height="104" fill="#6A3D9A"/>
+<text class="celln on-dark" x="660" y="873">BRNZ</text>
+<text class="cellv on-dark" x="660" y="893">27</text>
+<text class="tag on-dark" x="696" y="845">C</text>
+</g>
+<g data-kind="CALL_IND" data-n="1" data-role="IP-core call"><title>CALL_IND — 1 live nodes · control flow / call · RTL: IP-core call</title>
+<rect x="710" y="827" width="104" height="104" fill="#081820" stroke="#F6FAF0" stroke-width="2"/>
+<rect x="710" y="827" width="5" height="104" fill="#6A3D9A"/>
+<text class="celln on-dark" x="764" y="873">CALL_IND</text>
+<text class="cellv on-dark" x="764" y="893">1</text>
+<text class="tag on-dark" x="800" y="845">C</text>
+</g>
+<text class="h" x="86" y="993">B · what the kinds become in RTL</text>
+<text class="meta" x="814" y="993" text-anchor="end">no floating point · no SIMD · no divider</text>
+<g><title>LUT / carry: 4,850 nodes — GLOB_ADDR, UXTW, SXTW, UXTB, AND_IMM, UXTH, OR, AND, ASR_IMM, ADD_IMM, SHL_IMM, ADD, SUB, SUB_IMM, +16 more</title>
+<text class="lab" x="228" y="1033" text-anchor="end">LUT / carry</text>
+<rect class="bar" x="238" y="1019" width="512" height="19" fill="#0072B2"/>
+<text class="num" x="814" y="1033">4,850</text>
+</g>
+<g><title>FSM / branch: 1,936 nodes — LABEL, BR_CMP_IMM, RET, JMP, BRZ, BR_CMP, BRNZ</title>
+<text class="lab" x="228" y="1075" text-anchor="end">FSM / branch</text>
+<rect class="bar" x="238" y="1061" width="204" height="19" fill="#6A3D9A"/>
+<text class="num" x="814" y="1075">1,936</text>
+</g>
+<g><title>memory port: 1,914 nodes — MEM_ST, MEM_LD</title>
+<text class="lab" x="228" y="1117" text-anchor="end">memory port</text>
+<rect class="bar" x="238" y="1103" width="202" height="19" fill="#56B4E9"/>
+<text class="num" x="814" y="1117">1,914</text>
+</g>
+<g><title>flip-flop: 1,470 nodes — FFLOP_RD, FFLOP_WR</title>
+<text class="lab" x="228" y="1159" text-anchor="end">flip-flop</text>
+<rect class="bar" x="238" y="1145" width="155" height="19" fill="#D55E00"/>
+<text class="num" x="814" y="1159">1,470</text>
+</g>
+<g><title>literals: 1,065 nodes — CONST</title>
+<text class="lab" x="228" y="1201" text-anchor="end">literals</text>
+<rect class="bar" x="238" y="1187" width="112" height="19" fill="#7f8c8d"/>
+<text class="num" x="814" y="1201">1,065</text>
+</g>
+<g><title>IP-core call: 359 nodes — ARG, CORE_ADDR, CORE_CALL, CALL_IND</title>
+<text class="lab" x="228" y="1243" text-anchor="end">IP-core call</text>
+<rect class="bar" x="238" y="1229" width="38" height="19" fill="#009E73"/>
+<text class="num" x="814" y="1243">359</text>
+</g>
+<g><title>DSP slice: 24 nodes — MUL, DSP_MADD, DSP_ADD_SHL</title>
+<text class="lab" x="228" y="1285" text-anchor="end">DSP slice</text>
+<rect class="bar" x="238" y="1271" width="3" height="19" fill="#E69F00"/>
+<text class="num" x="814" y="1285">24</text>
+</g>
+<text class="h" x="86" y="1369">C · biggest IP cores (125 total, top 12)</text>
+<g><title>apu_emit — 907 live nodes</title>
+<text class="lab" x="266" y="1405" text-anchor="end" font-size="11px">apu_emit</text>
+<rect class="bar" x="276" y="1396" width="474" height="11" fill="#88C070"/>
+<text class="num" x="814" y="1406">907</text>
+</g>
+<g><title>__cf_init_globals — 901 live nodes</title>
+<text class="lab" x="266" y="1429" text-anchor="end" font-size="11px">__cf_init_globals</text>
+<rect class="bar" x="276" y="1420" width="471" height="11" fill="#88C070"/>
+<text class="num" x="814" y="1430">901</text>
+</g>
+<g><title>apu_fs_clock — 687 live nodes</title>
+<text class="lab" x="266" y="1453" text-anchor="end" font-size="11px">apu_fs_clock</text>
+<rect class="bar" x="276" y="1444" width="359" height="11" fill="#88C070"/>
+<text class="num" x="814" y="1454">687</text>
+</g>
+<g><title>apu_trigger — 683 live nodes</title>
+<text class="lab" x="266" y="1477" text-anchor="end" font-size="11px">apu_trigger</text>
+<rect class="bar" x="276" y="1468" width="357" height="11" fill="#88C070"/>
+<text class="num" x="814" y="1478">683</text>
+</g>
+<g><title>gb_render_line — 668 live nodes</title>
+<text class="lab" x="266" y="1501" text-anchor="end" font-size="11px">gb_render_line</text>
+<rect class="bar" x="276" y="1492" width="349" height="11" fill="#88C070"/>
+<text class="num" x="814" y="1502">668</text>
+</g>
+<g><title>apu_write_reg — 491 live nodes</title>
+<text class="lab" x="266" y="1525" text-anchor="end" font-size="11px">apu_write_reg</text>
+<rect class="bar" x="276" y="1516" width="257" height="11" fill="#88C070"/>
+<text class="num" x="814" y="1526">491</text>
+</g>
+<g><title>mem_write8 — 474 live nodes</title>
+<text class="lab" x="266" y="1549" text-anchor="end" font-size="11px">mem_write8</text>
+<rect class="bar" x="276" y="1540" width="248" height="11" fill="#88C070"/>
+<text class="num" x="814" y="1550">474</text>
+</g>
+<g><title>alu — 371 live nodes</title>
+<text class="lab" x="266" y="1573" text-anchor="end" font-size="11px">alu</text>
+<rect class="bar" x="276" y="1564" width="194" height="11" fill="#88C070"/>
+<text class="num" x="814" y="1574">371</text>
+</g>
+<g><title>gb_tick — 344 live nodes</title>
+<text class="lab" x="266" y="1597" text-anchor="end" font-size="11px">gb_tick</text>
+<rect class="bar" x="276" y="1588" width="180" height="11" fill="#88C070"/>
+<text class="num" x="814" y="1598">344</text>
+</g>
+<g><title>op_cb — 337 live nodes</title>
+<text class="lab" x="266" y="1621" text-anchor="end" font-size="11px">op_cb</text>
+<rect class="bar" x="276" y="1612" width="176" height="11" fill="#88C070"/>
+<text class="num" x="814" y="1622">337</text>
+</g>
+<g><title>mem_read8 — 322 live nodes</title>
+<text class="lab" x="266" y="1645" text-anchor="end" font-size="11px">mem_read8</text>
+<rect class="bar" x="276" y="1636" width="168" height="11" fill="#88C070"/>
+<text class="num" x="814" y="1646">322</text>
+</g>
+<g><title>gb_build_tables — 299 live nodes</title>
+<text class="lab" x="266" y="1669" text-anchor="end" font-size="11px">gb_build_tables</text>
+<rect class="bar" x="276" y="1660" width="156" height="11" fill="#88C070"/>
+<text class="num" x="814" y="1670">299</text>
+</g>
+<text class="meta" x="86" y="1725">Shades are log10 scaled; counts are post-DCE live nodes.</text>
+<text class="meta" x="86" y="1743">Roles follow src/verilog.c: one FSM, one memory port and one start/done handshake per module.</text>
+<text class="meta" x="86" y="1761">Generated — do not edit. Re-run make fpga-mosaic.</text>
+<metadata id="data">{&quot;biggest_cores&quot;: [[&quot;apu_emit&quot;, 907], [&quot;__cf_init_globals&quot;, 901], [&quot;apu_fs_clock&quot;, 687], [&quot;apu_trigger&quot;, 683], [&quot;gb_render_line&quot;, 668], [&quot;apu_write_reg&quot;, 491], [&quot;mem_write8&quot;, 474], [&quot;alu&quot;, 371], [&quot;gb_tick&quot;, 344], [&quot;op_cb&quot;, 337], [&quot;mem_read8&quot;, 322], [&quot;gb_build_tables&quot;, 299], [&quot;gb_service&quot;, 287], [&quot;gb_reset&quot;, 278], [&quot;gb_state_hash&quot;, 225], [&quot;apu_clock&quot;, 224], [&quot;apu_reset&quot;, 206], [&quot;gb_ppu_cycle&quot;, 181], [&quot;gb_step&quot;, 160], [&quot;apu_read_reg&quot;, 157], [&quot;apu_sweep_clock&quot;, 145], [&quot;rtc_tick&quot;, 115], [&quot;op_add_hl_rp&quot;, 110], [&quot;op_inc_rp&quot;, 104], [&quot;op_dec_rp&quot;, 104], [&quot;op_push&quot;, 95], [&quot;op_pop&quot;, 93], [&quot;op_daa&quot;, 91], [&quot;apu_period&quot;, 82], [&quot;serial_has&quot;, 79], [&quot;apu_env_clock&quot;, 73], [&quot;op_call_cc&quot;, 72], [&quot;apu_step&quot;, 70], [&quot;apu_nr4_write&quot;, 70], [&quot;op_ret_cc&quot;, 70], [&quot;gb_audio_fill&quot;, 64], [&quot;apu_len_clock&quot;, 63], [&quot;apu_wave_out&quot;, 60], [&quot;op_ld_hl_sp_e8&quot;, 57], [&quot;apu_square_out&quot;, 53], [&quot;op_ld_rp_imm&quot;, 53], [&quot;op_add_sp_e8&quot;, 53], [&quot;gb_audio_render&quot;, 51], [&quot;op_dec_r&quot;, 51], [&quot;op_jr_cc&quot;, 51], [&quot;rtc_write_reg&quot;, 49], [&quot;op_inc_r&quot;, 49], [&quot;gb_attach_rom&quot;, 46], [&quot;op_jp_cc&quot;, 45], [&quot;pair_set&quot;, 44], [&quot;apu_freq&quot;, 43], [&quot;pair_get&quot;, 43], [&quot;rtc_latch&quot;, 40], [&quot;op_rst&quot;, 36], [&quot;apu_advance&quot;, 35], [&quot;op_reti&quot;, 34], [&quot;apu_sweep_next&quot;, 33], [&quot;rtc_read_reg&quot;, 33], [&quot;op_call&quot;, 31], [&quot;op_ret&quot;, 31], [&quot;gb_run&quot;, 30], [&quot;wave_ram_conflict&quot;, 29], [&quot;apu_noise_out&quot;, 28], [&quot;op_rla&quot;, 28], [&quot;gb_oam_dma&quot;, 27], [&quot;pop16&quot;, 26], [&quot;op_rra&quot;, 26], [&quot;op_ld_hli_a&quot;, 26], [&quot;op_ld_hld_a&quot;, 26], [&quot;gb_run_frame&quot;, 26], [&quot;reg8_set&quot;, 25], [&quot;op_ld_a_hli&quot;, 25], [&quot;op_ld_a_hld&quot;, 25], [&quot;push16&quot;, 24], [&quot;cond&quot;, 23], [&quot;op_rrca&quot;, 22], [&quot;reg8&quot;, 21], [&quot;op_rlca&quot;, 20], [&quot;op_ld_a16_sp&quot;, 20], [&quot;gb_write8&quot;, 19], [&quot;gb_read8&quot;, 17], [&quot;rom_bank_base&quot;, 17], [&quot;gb_stat_mode&quot;, 16], [&quot;op_cpl&quot;, 16], [&quot;op_ld_bc_a&quot;, 16], [&quot;op_ld_de_a&quot;, 16], [&quot;op_ccf&quot;, 15], [&quot;op_ld_a_bc&quot;, 15], [&quot;op_ld_a_de&quot;, 15], [&quot;cpu_tick&quot;, 14], [&quot;op_jp_hl&quot;, 13], [&quot;op_ldh_c_a&quot;, 13], [&quot;op_ld_sp_hl&quot;, 13], [&quot;op_ld_rr&quot;, 12], [&quot;op_alu_r&quot;, 12], [&quot;op_ldh_n_a&quot;, 12], [&quot;op_ldh_a_c&quot;, 12], [&quot;fetch16&quot;, 11], [&quot;op_ldh_a_n&quot;, 11], [&quot;gb_base_cycles&quot;, 10], [&quot;fetch8&quot;, 10], [&quot;op_ld_r_imm&quot;, 10], [&quot;op_alu_imm&quot;, 10], [&quot;op_scf&quot;, 10], [&quot;op_jr&quot;, 10], [&quot;gb_set_keys&quot;, 9], [&quot;op_di&quot;, 7], [&quot;op_ld_a16_a&quot;, 7], [&quot;apu_full_len&quot;, 6], [&quot;op_ld_a_a16&quot;, 6], [&quot;op_halt&quot;, 4], [&quot;op_stop&quot;, 4], [&quot;op_jp&quot;, 4], [&quot;op_ei&quot;, 4], [&quot;gb_cycles&quot;, 3], [&quot;gb_rom_store_addr&quot;, 2], [&quot;gb_vram_addr&quot;, 2], [&quot;gb_wram_addr&quot;, 2], [&quot;gb_oam_addr&quot;, 2], [&quot;gb_hram_addr&quot;, 2], [&quot;gb_io_addr&quot;, 2], [&quot;gb_framebuffer_addr&quot;, 2], [&quot;gb_audio_buf_addr&quot;, 2], [&quot;gb_frame_bytes&quot;, 2], [&quot;op_nop&quot;, 1]], &quot;ip_cores&quot;: 125, &quot;kinds&quot;: {&quot;ADD&quot;: 79, &quot;ADD_IMM&quot;: 131, &quot;AND&quot;: 150, &quot;AND_IMM&quot;: 242, &quot;ARG&quot;: 127, &quot;ASR&quot;: 21, &quot;ASR_IMM&quot;: 134, &quot;BITNOT&quot;: 8, &quot;BRNZ&quot;: 27, &quot;BRZ&quot;: 177, &quot;BR_CMP&quot;: 79, &quot;BR_CMP_IMM&quot;: 309, &quot;CALL_IND&quot;: 1, &quot;CMP&quot;: 3, &quot;CMP_IMM&quot;: 29, &quot;CONST&quot;: 1065, &quot;CORE_ADDR&quot;: 116, &quot;CORE_CALL&quot;: 115, &quot;DSP_ADD_SHL&quot;: 2, &quot;DSP_MADD&quot;: 5, &quot;FFLOP_RD&quot;: 862, &quot;FFLOP_WR&quot;: 608, &quot;GLOB_ADDR&quot;: 1364, &quot;JMP&quot;: 237, &quot;LABEL&quot;: 868, &quot;LNOT&quot;: 67, &quot;LSR&quot;: 8, &quot;LSR_IMM&quot;: 6, &quot;MEM_LD&quot;: 844, &quot;MEM_ST&quot;: 1070, &quot;MUL&quot;: 17, &quot;MUX&quot;: 39, &quot;MUX_CMP_IMM&quot;: 42, &quot;NEG&quot;: 12, &quot;OR&quot;: 153, &quot;RET&quot;: 239, &quot;SHL&quot;: 18, &quot;SHL_IMM&quot;: 123, &quot;STACK_ADDR&quot;: 23, &quot;STR_ADDR&quot;: 2, &quot;SUB&quot;: 74, &quot;SUB_IMM&quot;: 71, &quot;SXTB&quot;: 7, &quot;SXTH&quot;: 4, &quot;SXTW&quot;: 591, &quot;UXTB&quot;: 441, &quot;UXTH&quot;: 205, &quot;UXTW&quot;: 787, &quot;XOR&quot;: 16}, &quot;live_nodes&quot;: 11618, &quot;roles&quot;: {&quot;DSP slice&quot;: 24, &quot;FSM / branch&quot;: 1936, &quot;IP-core call&quot;: 359, &quot;LUT / carry&quot;: 4850, &quot;flip-flop&quot;: 1470, &quot;literals&quot;: 1065, &quot;memory port&quot;: 1914}, &quot;source&quot;: &quot;examples/gameboy/gb_core.c&quot;}</metadata>
+</svg>

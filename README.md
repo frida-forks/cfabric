@@ -316,9 +316,16 @@ file-local helpers require).
 ```sh
 make doom-progress DOOM_SRC=/path/to/doomgeneric   # 80/80 compile
 make doom-link     DOOM_SRC=/path/to/doomgeneric   # 82 TUs link, 0 undefined
+make doom-graph    DOOM_SRC=/path/to/doomgeneric   # draw all 167,846 nodes
 make doom-wad && make doom-run DOOM_SRC=...        # capture a frame (headless)
 make doom-play DOOM_SRC=...                        # play it in a native Cocoa window
 ```
+
+`make doom-graph` dumps every node as the linker compiles each TU and renders
+the linked program as a graph: **167,846 live nodes, 116,856 operand wires,
+1,016 IP cores**. Half of them are `__cf_init_globals` static tables, which is
+itself the finding; the engine-only figure and the pan/zoom viewer are in
+[`docs/doom.md`](docs/doom.md#the-netlist-drawn).
 
 `make doom-play` is the same host pattern as the Game Boy demo: a clang-built
 AppKit/CoreGraphics window links the engine with `cf_link_files()` and provides
@@ -340,6 +347,29 @@ See [`docs/doom.md`](docs/doom.md) for the measured table, the construct-by-cons
 list, and the M1/M2/M3 path (varargs → linker → port).
 
 ---
+
+## The generated code, drawn
+
+CFabric is a compiler, so its output can be looked at. `make fpga-mosaic` and
+`make netlist-graph` dump the synthesized netlist and render it — first what it
+is made of, then how it is wired.
+
+| composition | wiring |
+| :---: | :---: |
+| ![Game Boy netlist by node kind](docs/img/gb_netlist.svg) | ![Game Boy netlist graph](docs/img/gb_netlist_graph.svg) |
+| **Game Boy core, 11,618 live nodes:** 49 node kinds, shaded by count. Address arithmetic and loads/stores are 28% of the fabric; 2,049 nodes are just 8/16-bit → 64-bit sign/zero extension. | **The same nodes, every operand wire:** 8,853 data edges, 649 flip-flop edges, 115 IP-core calls, 125 clusters. No floating point, no SIMD, no divider anywhere. |
+
+The figures are generated from the compiler's own `--netlist` output — never
+hand-drawn — and the tool scales to a real program: Doom's linked **82 TUs,
+167,846 nodes, 1,016 IP cores** are in
+[`docs/doom.md`](docs/doom.md#the-netlist-drawn). Two self-contained viewers
+(no server, no dependencies) let you pan, zoom, search and click a node to see
+its fan-in and fan-out:
+
+```sh
+make netlist-graph && open docs/netlist/gb_netlist.html
+make doom-graph DOOM_SRC=/path/to/doomgeneric && open docs/netlist/doom.html
+```
 
 ## Testing & Verification
 

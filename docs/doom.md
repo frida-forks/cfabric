@@ -92,6 +92,64 @@ Without an IWAD that is as far as any Doom binary gets. With the shareware IWAD
 the headless port (`examples/doom/port_headless.c`) captures frames, so the
 next section is about what it actually draws.
 
+## The netlist, drawn
+
+`make doom-graph DOOM_SRC=/path/to/doomgeneric` links the engine with
+`CF_LINK_NETLIST` set, so the linker dumps each TU as it compiles, then renders
+the whole program with `tools/netlist_graph.py`:
+
+![Doom netlist without the table initialisers](img/doom_logic_graph.svg)
+
+**82 TUs · 167,846 live nodes · 116,856 operand wires · 5,946 flip-flop edges ·
+1,100 IP-core calls · 1,016 IP cores.** Every square is a node, every line an
+operand wire, one cluster per IP core, area proportional to nodes.
+
+The first finding is the shape itself: **84,216 nodes — half the netlist — are
+`__cf_init_globals`**, the static-table initialisers in `tables.c` (53.0k:
+finesine, finetangent, gammatable) and `info.c` (16.5k: the state table). They
+are wide and shallow, with almost no logic, and they crowd out the engine in a
+strictly area-proportional picture. The figure above therefore excludes them;
+the complete graph is in `docs/img/doom_graph.svg`.
+
+The engine's own 83,630 nodes then look like this:
+
+- broad, deep cores are the real work: `Transform` (3,374, sha1), `WI_updateNetgameStats`
+  (1,722), `M_Responder` (1,576), `R_StoreWallRange` (1,109);
+- the deepest is `I_Stretch4x` (958 nodes, 27 dataflow layers) — the 4x scaler,
+  as expected for a column loop;
+- control and memory dominate the colours: `GLOB_ADDR` + `MEM_LD` + `MEM_ST`
+  are 20,713 nodes — a quarter of the engine's netlist — and the biggest single
+  opcode is `MEM_LD` at 13.8%.
+
+One core in detail, `R_StoreWallRange` — the wall-range clipper, 1,109 nodes and
+876 wires:
+
+![R_StoreWallRange](img/doom_core.svg)
+
+The interactive viewer is `docs/netlist/doom.html` (6.5 MB, self-contained):
+pan/zoom, search by opcode/core/wire, click for fan-in/fan-out, and a 1,016-core
+index. Open it straight from disk after `make doom-graph`:
+
+```sh
+open docs/netlist/doom.html
+```
+
+### What the adapter has to fix
+
+Current doomgeneric HEAD needs two mechanical source fixes before CFabric's
+frontend accepts it, and `tools/doom_graph.py` applies them to a **throwaway
+copy** (your `DOOM_SRC` is never modified, and the copy is deleted):
+
+| upstream construct | why | fix |
+| :--- | :--- | :--- |
+| `struct color { uint32_t b:8; ... }` (i_video.h) | bitfields are outside the C subset | four `uint8_t` fields — identical 4-byte layout |
+| `#include "stdlib.h"` (m_fixed.c) | quoted system header is looked up on disk, not in the virtual headers | `#include <stdlib.h>` |
+
+Neither changes the generated structure; they are what makes the 82-TU link
+above possible on today's tree. This is also why `make doom-progress` can print
+an ERROR on a fresh clone while the historical 80/80 run in the table above
+still holds for the tree it was measured on.
+
 ## Running it: the shareware IWAD
 
 The freely redistributable shareware IWAD is not committed (4 MB binary); fetch

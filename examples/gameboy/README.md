@@ -112,6 +112,92 @@ CPU-semantics bugs were fixed.
 interleaving all live, a full Libbet frame costs ~0.6 ms through clang and
 ~1.2 ms through the JIT — still far inside the 16.7 ms frame budget.
 
+## The generated code, drawn
+
+The core is also a hardware design, so the compiler's output can be looked at
+directly. `make fpga-mosaic` runs `cfabric --netlist --emit-only` and renders
+the result with `tools/netlist_svg.py`:
+
+![Game Boy core netlist](../../docs/img/gb_netlist.svg)
+
+1,615 lines (66 KB) of C become **125 IP cores and 11,618 live netlist nodes**
+of **49 distinct kinds**. The figure has three panels:
+
+- **A — node kinds.** One equal-area square per kind, shade = log10 count,
+  stripe = category. Address arithmetic and memory traffic dominate: `GLOB_ADDR`
+  (1,364) + `MEM_ST` (1,070) + `MEM_LD` (844) is 28% of the netlist. The
+  8/16-bit machine pays 2,049 nodes for sign/zero extension into 64-bit
+  registers.
+- **B — what the kinds become in RTL.** The same nodes grouped by the role they
+  play in the emitted Verilog-2001: LUT/carry fabric (4,850), the per-module
+  FSM (1,936), the single memory port (1,914), flip-flops (1,470), literals
+  (1,065), the IP-core call handshake (359) and DSP slices (24). There is **no
+  floating point, no SIMD and no divider** anywhere in the core — 58 of the
+  IR's 107 kinds are never touched, which is what makes it fit a small fabric.
+- **C — biggest IP cores.** `apu_emit` (907 nodes), `__cf_init_globals` (901),
+  `apu_fs_clock` (687) and `gb_render_line` (668) are the hot spots; the APU's
+  per-sample mixing and the scanline renderer own the design.
+
+Note the two hardware consequences the picture makes obvious: every module is
+its own FSM with **one** memory port and a `start`/`done` handshake, so 125
+cores serialise on both. That is the shape to attack if this ever targets real
+silicon.
+
+### The wiring
+
+The composition chart says *what* the netlist is made of. This one says *how it
+is connected* — every node and every edge:
+
+![Game Boy core netlist graph](../../docs/img/gb_netlist_graph.svg)
+
+`make netlist-graph` produces it from the same `--netlist` dump. **11,618 live
+nodes, 8,853 operand wires, 649 flip-flop-slot edges and 115 IP-core calls**,
+grouped into 125 clusters. One cluster is one IP core, sized by node count;
+inside it, left→right is dataflow order (layers are packed to fit) and
+top→bottom is the barycentre-ordered lane. Grey lines are operand wires, orange
+lines are flip-flop slot edges (the only cycles), dashed purple curves are
+IP-core calls. Colours are node categories, as in the mosaic.
+
+Two details the graph makes obvious:
+
+- `__cf_init_globals` is a physically huge, uniform blue grid — it is a table
+  initialiser, not logic. It is the second-largest core by node count but has
+  almost no depth.
+- `apu_emit`, `apu_fs_clock` and `gb_render_line` are dense *tall* webs: their
+  depth is real work. `gb_render_line` is the deepest at 41 dataflow layers.
+
+Memory aliasing is deliberately **not** drawn: `MEM_ST` and `MEM_LD` share one
+port, they do not have a dataflow edge. Inventing one would be a lie about the
+hardware.
+
+The static poster is a map; to actually interrogate the wiring, open the
+generated viewer (self-contained, no server, works from `file://`):
+
+```sh
+make netlist-graph
+open docs/netlist/gb_netlist.html      # drag = pan, wheel = zoom
+open 'docs/netlist/gb_netlist.html#w=21554'   # deep-link a wire
+```
+
+It has pan/zoom on a canvas, hover tooltips (op, wire, core, fan-in/out),
+click-to-highlight fan-in (orange) and fan-out (green), search by opcode, core
+or wire id, category filters, and a 125-core index that zooms to a cluster.
+
+One core in detail — `gb_render_line`, 668 nodes and 589 wires across 41
+dataflow layers:
+
+![gb_render_line netlist](../../docs/img/gb_netlist_core.svg)
+
+Reading it left to right: the first columns are address arithmetic, constants
+and `FFLOP_RD` frame loads; the middle is the tile fetch and palette work; the
+last columns resolve priority, write `MEM_ST`, and return. Every box is one
+netlist node labelled with its opcode, coloured by category; hover gives its
+inputs and RTL role.
+
+The same tool draws a linked program, not just one TU: Doom's 82-TU build is
+**167,846 nodes and 1,016 IP cores**, rendered in
+[`docs/doom.md`](../../docs/doom.md#the-netlist-drawn).
+
 ## Running other cartridges
 
 `GB_ROM` (read via the getenv FFI) launches any DMG cartridge:
