@@ -59,6 +59,7 @@ static void *bump(void *arg) {
 static void deep(int n) { if (n == 0) longjmp(g_jb, 77); deep(n - 1); }
 
 int main(void) {
+    if (!stdin) return 1;
     const char *path = "cf_hosted_surface.tmp";
     const char *msg = "hello,host";
     size_t len = strlen(msg);

@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <signal.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -565,6 +566,7 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern int snprintf(char *, size_t, const char *, ...);\n"
                 "extern int sprintf(char *, const char *, ...);\n"
                 "extern int puts(const char *);\n"
+                "extern void perror(const char *);\n"
                 "extern int fputs(const char *, void *);\n"
                 "extern int putchar(int);\n"
                 "extern int getchar(void);\n"
@@ -588,8 +590,7 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern int vsprintf(char *, const char *, va_list);\n"
                 "extern int vfprintf(void *, const char *, va_list);\n"
                 "extern int vprintf(const char *, va_list);\n"
-                /* Resolved through dlsym as *variables*: the value loaded is
-                 * the host's FILE*, which is what fprintf() wants. */
+                "extern void *stdin;\n"
                 "extern void *stdout;\n"
                 "extern void *stderr;\n"
             );
@@ -769,6 +770,16 @@ static void inject_virtual_header(CfStr hdr) {
         if (!s_vhdr_seen[22]) {
             s_vhdr_seen[22] = 1;
             inject_dirent();
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("signal.h"))) {
+        if (!s_vhdr_seen[23]) {
+            s_vhdr_seen[23] = 1;
+            DEFINE_UINT_MACRO(SIGHUP);
+            DEFINE_UINT_MACRO(SIGINT);
+            pp_emit_str(
+                "typedef void (*__cf_sighandler)(int);\n"
+                "extern __cf_sighandler signal(int, __cf_sighandler);\n"
+            );
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/wait.h"))) {
         if (!s_vhdr_seen[17]) {

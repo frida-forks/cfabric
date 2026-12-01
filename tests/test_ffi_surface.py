@@ -105,7 +105,7 @@ def main():
                    "#include <ctype.h>", "#include <errno.h>",
                    "#include <unistd.h>", "#include <fcntl.h>", "#include <sys/stat.h>", "#include <dirent.h>",
                    "#include <sys/time.h>", "#include <sys/mman.h>", "#include <dlfcn.h>", "#include <pthread.h>",
-                   "#include <sys/wait.h>", "#include <setjmp.h>"]
+                   "#include <sys/wait.h>", "#include <setjmp.h>", "#include <signal.h>"]
     if sys.platform == "darwin":
         # Declared only on Darwin (the compiler picks platform values when it is
         # built), so including them elsewhere would make the probe fail.

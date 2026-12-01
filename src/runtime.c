@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <signal.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -492,8 +493,8 @@ static void *cf_resolve_internal(const char *name, int loud) {
     if (strcmp(name, "memcmp")   == 0) return (void *)(uintptr_t)&memcmp;
     if (strcmp(name, "strlen")   == 0) return (void *)(uintptr_t)&strlen;
     if (strcmp(name, "strcmp")   == 0) return (void *)(uintptr_t)&strcmp;
-    /* Darwin redirects these to __stdoutp/__stderrp, so dlsym("stdout")
-     * misses; binding the address here is both faster and portable. */
+    /* Darwin binds the standard streams under their libc-specific names. */
+    if (strcmp(name, "stdin")    == 0) return (void *)(uintptr_t)&stdin;
     if (strcmp(name, "stdout")   == 0) return (void *)(uintptr_t)&stdout;
     /* errno is (*__error()) on Darwin, so &errno is not a linkable symbol.
      * glibc has no __error() at all -- there errno expands to
@@ -515,6 +516,7 @@ static void *cf_resolve_internal(const char *name, int loud) {
     if (strcmp(name, "stat")     == 0) return (void *)(uintptr_t)&stat;
     if (strcmp(name, "fstat")    == 0) return (void *)(uintptr_t)&fstat;
     if (strcmp(name, "readdir")  == 0) return (void *)(uintptr_t)&readdir;
+    if (strcmp(name, "signal")   == 0) return (void *)(uintptr_t)&signal;
     if (strcmp(name, "exit")     == 0) return (void *)(uintptr_t)&exit;
     if (strcmp(name, "cf_run_parallel") == 0) return (void *)(uintptr_t)&cf_run_parallel;
 
