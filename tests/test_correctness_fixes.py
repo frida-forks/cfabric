@@ -78,6 +78,9 @@ def differential_cases():
         #define OPTIONAL(fmt, ...) printf(fmt, ## __VA_ARGS__)
         #define STRINGIFY(...) #__VA_ARGS__
         #define SELECT(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,...) r
+        #define ALIAS OPTIONAL
+        #define PICK(first, ...) first
+        #define INDIRECT() PICK(ALIAS, PRINT)
         int main(void) {
             FORWARD("%d %d %d\\n", VALUE, (1, 2), 3);
             OPTIONAL("empty\\n");
@@ -85,6 +88,8 @@ def differential_cases():
             PRINT("%s\\n", STRINGIFY(a, b));
             PRINT("%s\\n", STRINGIFY());
             PRINT("%d\\n", SELECT(0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,17,0));
+            ALIAS("alias\\n");
+            INDIRECT()("%d\\n", VALUE);
             return 0;
         }
     """

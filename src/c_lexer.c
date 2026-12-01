@@ -1114,7 +1114,12 @@ static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args,
     return out->len ? cf_str(out->data, out->len) : CF_STR_LIT("");
 }
 
-static void expand_to_buf(CfStr input, int exp_depth, PpBuffer *out) {
+typedef struct MacroTail {
+    const char *pos, *end;
+    struct MacroTail *outer;
+} MacroTail;
+
+static void expand_to_buf(CfStr input, int exp_depth, PpBuffer *out, MacroTail *tail) {
     if (exp_depth == MAX_MACRO_EXP_DEPTH) {
         pp_append(out, input);
         return;
@@ -1131,26 +1136,32 @@ static void expand_to_buf(CfStr input, int exp_depth, PpBuffer *out) {
             int idx = find_macro(cf_str_between(start, p));
             if (idx >= 0) {
                 const MacroDef *m = &s_macros[idx];
-                CfStr body = m->body;
-                if (!body.ptr) body.ptr = s_macro_text.data + m->body_off;
-                if (m->num_params < 0) {
-                    pp_append(out, cf_str_between(segment, start));
-                    expand_to_buf(body, exp_depth + 1, out);
-                    segment = p;
-                    continue;
-                }
-
-                const char *q = p;
-                while (q < end && is_pp_space(*q)) q++;
-                if (q < end && *q == '(') {
+                CfStr text = m->body;
+                if (!text.ptr) text.ptr = s_macro_text.data + m->body_off;
+                if (m->num_params >= 0) {
+                    const char *q = p;
+                    const char *args_end = end;
+                    MacroTail *caller = NULL;
+                    for (;;) {
+                        while (q < args_end && is_pp_space(*q)) q++;
+                        if (q < args_end) break;
+                        caller = caller ? caller->outer : tail;
+                        if (!caller) break;
+                        q = caller->pos;
+                        args_end = caller->end;
+                    }
+                    if (q == args_end || *q != '(') continue;
                     CfStr args[MAX_MACRO_PARAMS + 1];
                     int nargs = 0;
-                    p = macro_args(q + 1, end, m, args, &nargs);
-                    CfStr text = substitute_macro(m, body, args, nargs, &s_substitutions[exp_depth]);
-                    pp_append(out, cf_str_between(segment, start));
-                    expand_to_buf(text, exp_depth + 1, out);
-                    segment = p;
+                    q = macro_args(q + 1, args_end, m, args, &nargs);
+                    if (caller) caller->pos = q;
+                    else p = q;
+                    text = substitute_macro(m, text, args, nargs, &s_substitutions[exp_depth]);
                 }
+                pp_append(out, cf_str_between(segment, start));
+                MacroTail next = {p, end, tail};
+                expand_to_buf(text, exp_depth + 1, out, &next);
+                segment = p = next.pos;
             }
         } else {
             p++;
@@ -1162,7 +1173,7 @@ static void expand_to_buf(CfStr input, int exp_depth, PpBuffer *out) {
 /* Expand straight into pp_buf, which backs identifier tokens. */
 static void expand_line_with_macros(CfStr line) {
     size_t start = s_pp_output.len;
-    expand_to_buf(line, 0, &s_pp_output);
+    expand_to_buf(line, 0, &s_pp_output, NULL);
     for (size_t i = start; i < s_pp_output.len; i++)
         if (s_pp_output.data[i] == '\n') s_pp_line++;
 }
@@ -1339,7 +1350,7 @@ static bool eval_pp_if_cond(CfStr condition) {
         condition = cf_str(pre->data, pre->len);
     }
     exp->len = 0;
-    expand_to_buf(condition, 0, exp);
+    expand_to_buf(condition, 0, exp, NULL);
     pp_reserve(exp, 1);
     exp->data[exp->len] = '\0';
     s_pe = exp->data;
