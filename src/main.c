@@ -101,38 +101,6 @@ static void print_usage(void) {
         HOST_ARCH == ARCH_ARM64 ? "arm64" : (HOST_ARCH == ARCH_RV64 ? "rv64" : "x64"));
 }
 
-static int load_source(const char *path) {
-    const char *slash = strrchr(path, '/');
-    if (slash) {
-        size_t dl = (size_t)(slash - path);
-        if (dl >= sizeof(g_cf.base_dir)) dl = sizeof(g_cf.base_dir) - 1;
-        memcpy(g_cf.base_dir, path, dl);
-        g_cf.base_dir[dl] = '\0';
-    }
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        fprintf(stderr, "cfabric: cannot open '%s'\n", path);
-        return -1;
-    }
-    ssize_t n = read(fd, g_cf.src_buf, SRC_BUF_SIZE - 1);
-    if (n < 0) n = 0;
-    /* A file larger than the buffer used to be cut mid-token and then compiled
-     * as if that were the whole translation unit. */
-    int too_big = 0;
-    if (n >= SRC_BUF_SIZE - 1) {
-        char extra;
-        too_big = (read(fd, &extra, 1) == 1);
-    }
-    close(fd);
-    if (too_big) {
-        fprintf(stderr, "cfabric: '%s' exceeds the %d-byte source limit\n",
-                path, SRC_BUF_SIZE);
-        return -1;
-    }
-    g_cf.src_buf[n] = '\0';
-    return 0;
-}
-
 static bool link_option_has_arg(const char *arg) {
     return strcmp(arg, "-L") == 0 || strcmp(arg, "-l") == 0 || strcmp(arg, "-Xlinker") == 0;
 }
@@ -250,8 +218,12 @@ static int compile_shared_input(const char *source, char *assembly, char *object
 
     g_cf.cli_flags |= CLI_HOSTED_OBJ;
     if (cf_fabric_init() != 0) cf_die(0, "failed to initialize JIT fabric");
-    if (load_source(source) != 0) _exit(1);
-    cf_compile_pipeline(g_cf.src_buf);
+    const char *text = cf_load_source(source);
+    if (!text) {
+        fprintf(stderr, "%s\n", g_cf.last_err);
+        _exit(1);
+    }
+    cf_compile_pipeline(text);
     _exit(write_hosted_assembly(assembly) ? assemble_hosted(assembly, object, true) : 1);
 }
 
@@ -641,14 +613,16 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (g_cf.cli_flags & CLI_INLINE_CODE) {
-        strncpy(g_cf.src_buf, input_arg, SRC_BUF_SIZE - 1);
-        g_cf.src_buf[SRC_BUF_SIZE - 1] = '\0';
-    } else {
-        if (load_source(input_arg) != 0) return 1;
+    const char *source = input_arg;
+    if (!(g_cf.cli_flags & CLI_INLINE_CODE)) {
+        source = cf_load_source(input_arg);
+        if (!source) {
+            fprintf(stderr, "%s\n", g_cf.last_err);
+            return 1;
+        }
     }
 
-    cf_compile_pipeline(g_cf.src_buf);
+    cf_compile_pipeline(source);
     cf_set_par_threads(g_cf.par_threads);
 
     if (g_cf.cli_flags & CLI_DUMP_NETLIST) cf_netlist_dump(stderr, NULL);

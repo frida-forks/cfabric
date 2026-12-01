@@ -8,6 +8,7 @@
 #include <stdarg.h>
 #include <string.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -27,8 +28,74 @@ static mach_timebase_info_data_t g_timebase;
 #include <time.h>
 #endif
 
-/* Master static compiler state in .bss (zero malloc in pipeline) */
+/* Master static compiler state in .bss */
 CFState g_cf;
+
+/* The input and preprocessor each start in a static buffer. Only buffers
+ * that have moved to the heap can be passed to realloc. */
+char *cf_grow_source_buffer(char *buf, const char *initial, size_t *capacity) {
+    if (*capacity > SIZE_MAX / 2) return NULL;
+    size_t next = *capacity * 2;
+    char *grown;
+    if (buf == initial) {
+        grown = malloc(next);
+        if (grown) memcpy(grown, buf, *capacity);
+    } else {
+        grown = realloc(buf, next);
+    }
+    if (grown) *capacity = next;
+    return grown;
+}
+
+/* The returned text is valid until the next file is loaded. */
+const char *cf_load_source(const char *path) {
+    static char initial[SRC_BUF_INITIAL_SIZE];
+    static char *buf;
+    static size_t capacity = sizeof(initial);
+    if (!buf) buf = initial;
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: cannot open '%s'", path);
+        return NULL;
+    }
+
+    size_t len = 0;
+    const char *error = NULL;
+    for (;;) {
+        size_t room = capacity - len;
+        ssize_t n = read(fd, buf + len, room < sizeof(initial) ? room : sizeof(initial));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            error = "cannot read";
+            break;
+        }
+        if (n == 0) break;
+        len += (size_t)n;
+        if (len == capacity) {
+            char *grown = cf_grow_source_buffer(buf, initial, &capacity);
+            if (!grown) {
+                error = "cannot grow source buffer while reading";
+                break;
+            }
+            buf = grown;
+        }
+    }
+    close(fd);
+    if (error) {
+        snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: %s '%s'", error, path);
+        return NULL;
+    }
+    buf[len] = '\0';
+
+    /* Resolve quoted includes relative to the translation unit first. */
+    const char *slash = strrchr(path, '/');
+    size_t dir_len = slash ? (size_t)(slash - path) : 0;
+    if (dir_len >= sizeof(g_cf.base_dir)) dir_len = sizeof(g_cf.base_dir) - 1;
+    memcpy(g_cf.base_dir, path, dir_len);
+    g_cf.base_dir[dir_len] = '\0';
+    return buf;
+}
 
 /* How this process's own JIT slab is mapped:
  *   1 = MAP_JIT (Apple silicon: W^X is switched per thread by the platform

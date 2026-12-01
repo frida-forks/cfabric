@@ -1,5 +1,5 @@
 /* ============================================================================
- * CFabric — Zero-Malloc C99 Preprocessor & Lexer
+ * CFabric — C99 Preprocessor & Lexer
  * Handles:
  *   - Line and block comments, line continuations
  *   - #define (object-like macros), #undef, #ifdef/#ifndef/#if/#else/#endif
@@ -65,7 +65,9 @@ static void macro_index_insert(uint32_t idx) {
     s_macro_next[idx] = s_macro_head[b];
     s_macro_head[b] = (int32_t)idx + 1;
 }
-static uint32_t s_pp_out_pos;
+static char     s_pp_initial[SRC_BUF_INITIAL_SIZE];
+static size_t   s_pp_capacity = sizeof(s_pp_initial);
+static size_t   s_pp_out_pos;
 static uint8_t  s_vhdr_seen[24]; /* prevent duplicate virtual header injection */
 
 /* ---- pp_buf line -> original source line ----------------------------------
@@ -123,10 +125,14 @@ static int64_t inc_mtime_ns(const struct stat *st) {
 #endif
 }
 
+static void pp_grow(void) {
+    char *grown = cf_grow_source_buffer(g_cf.pp_buf, s_pp_initial, &s_pp_capacity);
+    if (!grown) cf_die(0, "cannot grow preprocessed source buffer");
+    g_cf.pp_buf = grown;
+}
+
 static void pp_emit_char(char c) {
-    if (s_pp_out_pos + 1 >= SRC_BUF_SIZE) {
-        cf_die(0, "preprocessed source exceeds %d bytes", SRC_BUF_SIZE);
-    }
+    if (s_pp_out_pos == s_pp_capacity - 1) pp_grow();
     g_cf.pp_buf[s_pp_out_pos++] = c;
     if (c == '\n') s_pp_line++;
 }
@@ -820,14 +826,18 @@ static size_t expand_to_buf(CfStr input, int exp_depth,
 
 /* Expand straight into pp_buf, which backs identifier tokens. */
 static void expand_line_with_macros(CfStr line) {
-    size_t out_len = expand_to_buf(line, 0, g_cf.pp_buf, s_pp_out_pos, SRC_BUF_SIZE - 1);
-    if (out_len == SRC_BUF_SIZE - 1) {
-        cf_die(0, "preprocessed source exceeds %d bytes", SRC_BUF_SIZE);
+    size_t out_len;
+    for (;;) {
+        out_len = expand_to_buf(line, 0, g_cf.pp_buf, s_pp_out_pos, s_pp_capacity - 1);
+        if (out_len < s_pp_capacity - 1) break;
+        /* Retry this line after growing so recursive expansion never holds
+         * an output pointer across a move. Earlier lines are already complete. */
+        pp_grow();
     }
     /* Track newlines added outside pp_emit_char for the source line map. */
     for (size_t i = s_pp_out_pos; i < out_len; i++)
         if (g_cf.pp_buf[i] == '\n') s_pp_line++;
-    s_pp_out_pos = (uint32_t)out_len;
+    s_pp_out_pos = out_len;
 }
 
 /* Full ISO C99 #if / #elif constant-expression evaluator */
@@ -1481,6 +1491,7 @@ void cf_lex_and_preprocess(const char *src) {
     s_macro_count = 0;
     s_macro_pool_used = 0;
     memset(s_macro_head, 0, sizeof(s_macro_head));
+    if (!g_cf.pp_buf) g_cf.pp_buf = s_pp_initial;
     s_pp_out_pos  = 0;
     s_pp_line     = 0;
     s_line_map_n  = 0;
@@ -1520,10 +1531,9 @@ void cf_lex_and_preprocess(const char *src) {
     if (getenv("CF_JIT_TRACE")) fprintf(stderr, "[step] pp start\n");
     preprocess_text(src, 0, cf_str_cstr(g_cf.base_dir));
     if (getenv("CF_JIT_TRACE")) {
-        fprintf(stderr, "[step] pp done, pp_len=%u\n", (unsigned)s_pp_out_pos);
+        fprintf(stderr, "[step] pp done, pp_len=%zu\n", s_pp_out_pos);
     }
     g_cf.pp_buf[s_pp_out_pos] = '\0';
-    g_cf.pp_len = s_pp_out_pos;
 
     if (getenv("CF_DUMP_PP")) {   /* debugging aid: text exactly as tokenized */
         FILE *df = fopen("/tmp/pp.txt", "w");

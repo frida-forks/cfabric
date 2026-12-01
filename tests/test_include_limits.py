@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""#include lookup and size limits.
+"""#include lookup, header size limits, and source buffer growth.
 
 CFabric reads included files into a fixed buffer (256 KB as of the 64 KB
 truncation fix). A header larger than the buffer must be rejected with a clear
@@ -18,7 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CF = os.path.join(ROOT, "cfabric")
 
 
-def write_header(path, target_bytes, tail_line):
+def write_padded_source(path, target_bytes, tail):
     lines = []
     size = 0
     i = 0
@@ -27,7 +27,7 @@ def write_header(path, target_bytes, tail_line):
         lines.append(line)
         size += len(line)
         i += 1
-    lines.append(tail_line + "\n")
+    lines.append(tail + "\n")
     with open(path, "w") as f:
         f.write("".join(lines))
     return os.path.getsize(path)
@@ -49,7 +49,7 @@ def main():
 
         # 1. A header larger than the old 64 KB buffer must be read in full.
         big = os.path.join(inc, "big.h")
-        size = write_header(big, 70 * 1024, "#define TAIL_MAGIC 4242")
+        size = write_padded_source(big, 70 * 1024, "#define TAIL_MAGIC 4242")
         src = os.path.join(td, "main.c")
         with open(src, "w") as f:
             f.write('#include "big.h"\n'
@@ -65,7 +65,7 @@ def main():
 
         # 2. A header beyond the buffer must error, not truncate.
         huge = os.path.join(inc, "huge.h")
-        hsize = write_header(huge, 300 * 1024, "#define TAIL_MAGIC 7")
+        hsize = write_padded_source(huge, 300 * 1024, "#define TAIL_MAGIC 7")
         src2 = os.path.join(td, "main2.c")
         with open(src2, "w") as f:
             f.write('#include "huge.h"\n'
@@ -96,6 +96,29 @@ def main():
         r = run([CF, "-I", inc, src3])
         ok = r.returncode == 0 and r.stdout.strip() == "42"
         print(f"  [{'PASS' if ok else 'FAIL'}] angled include resolves its quoted sibling")
+        if not ok:
+            print(f"         rc={r.returncode} stderr={r.stderr.strip()[:200]}")
+            fails += 1
+
+        # 4. The file loader must reach code past the first two buffer sizes.
+        large_src = os.path.join(td, "large.c")
+        size = write_padded_source(large_src, 2 * 1024 * 1024,
+                                   '#include <stdio.h>\nint main(void) { puts("42"); return 0; }')
+        r = run([CF, large_src])
+        ok = r.returncode == 0 and r.stdout.strip() == "42"
+        print(f"  [{'PASS' if ok else 'FAIL'}] {size}-byte source is read completely")
+        if not ok:
+            print(f"         rc={r.returncode} stderr={r.stderr.strip()[:200]}")
+            fails += 1
+
+        # 5. A small input can expand past 2 MiB without filling the token table.
+        expansion = ('#include <stdio.h>\n#define PAD_END() ;' + ' ' * 3000 + ';\n'
+                     '#define PAD() PAD_END()\nint answer(void) { return 42; }\n'
+                     'int main(void) {\n' + 'PAD()\n' * 750
+                     + 'printf("%d\\n", answer()); return 0; }\n')
+        r = run([CF, "-e", expansion])
+        ok = r.returncode == 0 and r.stdout.strip() == "42"
+        print(f"  [{'PASS' if ok else 'FAIL'}] macro expansion grows past 2 MiB")
         if not ok:
             print(f"         rc={r.returncode} stderr={r.stderr.strip()[:200]}")
             fails += 1

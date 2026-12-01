@@ -1,6 +1,6 @@
 /* ============================================================================
  * CFabric — Shared Constants, 16-Byte FPGA Circuit Netlist IR & Static State
- * Zero heap allocation inside the entire compiler pipeline.
+ * Static compiler tables and growable source buffers.
  * ============================================================================ */
 #ifndef CFABRIC_IR_H
 #define CFABRIC_IR_H
@@ -14,8 +14,9 @@
 
 #include "cf_str.h"
 
+#define SRC_BUF_INITIAL_SIZE (1024u * 1024u)
+
 /* --- Static Table Capacities --- */
-#define SRC_BUF_SIZE      1048576   /* 1 MB source / preprocessed buffer */
 #define MAX_TOKENS        131072    /* 128K tokens * 16B = 2 MB */
 #define MAX_NODES         65534     /* 64K-2 netlist nodes (u16 before WIRE_NONE) */
 #define MAX_CONSTS        32768     /* 32K 64-bit constants (int64 / f64 / f32) */
@@ -135,7 +136,7 @@ typedef struct {
     uint16_t kind;
     uint16_t len;
     uint32_t line;
-    int64_t  val;     /* int64 / f64 bit-pattern / ptr-offset into src_buf or str_pool */
+    int64_t  val;     /* int64 / f64 bit-pattern / offset into pp_buf or str_pool */
 } Token;
 
 enum TokKind {
@@ -596,13 +597,10 @@ static inline void cf_flop_count(IPCore *core, int is_fp) {
 }
 
 /* ============================================================================
- * Master Static Compiler State (Zero Malloc!)
+ * Master Static Compiler State
  * ============================================================================ */
 typedef struct {
-    /* Source & Preprocessed Buffer */
-    char     src_buf[SRC_BUF_SIZE];
-    char     pp_buf[SRC_BUF_SIZE];
-    uint32_t pp_len;
+    char    *pp_buf; /* Stable while tokens and the parser borrow its text. */
 
     /* Tokens */
     Token    tokens[MAX_TOKENS];
@@ -687,6 +685,8 @@ static inline bool cf_preemptible_function(const IPCore *core) {
 }
 
 /* --- Cross-Module Pipeline Entry Points --- */
+const char *cf_load_source(const char *path);
+char     *cf_grow_source_buffer(char *buf, const char *initial, size_t *capacity);
 int      cf_fabric_init(void);
 void     cf_fabric_write_enable(void);
 void     cf_fabric_exec_enable(void);

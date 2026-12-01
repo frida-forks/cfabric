@@ -34,41 +34,6 @@ typedef struct {
     int32_t  init_off;   /* absolute offset of the global-init core, or -1 */
 } TuLanded;
 
-/* Read one TU.  The including file's directory becomes base_dir, which is
- * searched before the caller's include dirs for #include "...". */
-static int link_read_tu(const char *path) {
-    const char *slash = strrchr(path, '/');
-    g_cf.base_dir[0] = '\0';
-    if (slash) {
-        size_t dl = (size_t)(slash - path);
-        if (dl >= sizeof(g_cf.base_dir)) dl = sizeof(g_cf.base_dir) - 1;
-        memcpy(g_cf.base_dir, path, dl);
-        g_cf.base_dir[dl] = '\0';
-    }
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        snprintf(g_cf.last_err, sizeof(g_cf.last_err),
-                 "cfabric: cannot open '%s'", path);
-        return -1;
-    }
-    ssize_t n = read(fd, g_cf.src_buf, SRC_BUF_SIZE - 1);
-    if (n < 0) n = 0;
-    int too_big = 0;
-    if (n >= SRC_BUF_SIZE - 1) {
-        char extra;
-        too_big = (read(fd, &extra, 1) == 1);
-    }
-    close(fd);
-    if (too_big) {
-        snprintf(g_cf.last_err, sizeof(g_cf.last_err),
-                 "cfabric: '%s' exceeds the %d-byte source limit",
-                 path, SRC_BUF_SIZE);
-        return -1;
-    }
-    g_cf.src_buf[n] = '\0';
-    return 0;
-}
-
 static void link_add_define(const char *def) {
     if (g_cf.cli_def_count >= 64 || !def) return;
     uint32_t idx = g_cf.cli_def_count++;
@@ -97,12 +62,13 @@ static int link_compile_tu(const char *path, uint32_t code_base, uint32_t data_b
     out->main_off = -1;
     out->init_off = -1;
 
-    if (link_read_tu(path) != 0) return -1;
+    const char *source = cf_load_source(path);
+    if (!source) return -1;
 
     g_cf.jit_base_off = code_base;
     g_cf.data_base    = data_base;
 
-    cf_compile_pipeline(g_cf.src_buf);
+    cf_compile_pipeline(source);
 
     /* Optional per-TU netlist dump for tools/netlist_graph.py.  Append, so one
      * file accumulates every TU behind a banner that names it; the caller is

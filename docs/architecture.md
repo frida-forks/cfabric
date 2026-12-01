@@ -6,7 +6,7 @@ CFabric models C99 compilation as a 6-stage FPGA High-Level Synthesis (HLS) tool
 
 ```mermaid
 flowchart LR
-    Src["C99 Source (1 MB)"] --> Lex["1. Preprocessor & Lexer (c_lexer.c)"]
+    Src["C99 Source"] --> Lex["1. Preprocessor & Lexer (c_lexer.c)"]
     Lex --> Synth["2. C99 Type & HLS Synthesizer (c_synth.c)"]
     Synth --> Opt["3. Logic Optimizer (opt.c)"]
     Opt --> PnR["4. Dual-Bank PnR (pnr.c)"]
@@ -143,15 +143,16 @@ to run a real register allocator. The property-by-property comparison is in
 
 ## 7. Capacity limits
 
-Each table is a static array in `g_cf` / `IPCore` — this is the "zero malloc" design — so
-each one is also a hard ceiling on the C a translation unit may contain. The
-per-function limits are consumed **cumulatively over the whole function**, not by peak
+The source and preprocessed text buffers each start with 1 MiB of static
+storage and grow on demand. The preprocessed buffer keeps a stable address
+once tokenization begins. The tables below are static arrays and set hard
+ceilings on what a translation unit may contain. The per-function limits are
+consumed **cumulatively over the whole function**, not by peak
 nesting: every scalar local gets its own Flip-Flop slot for the function's lifetime,
 because PnR assigns physical registers per slot after all functions are synthesised.
 
 | Limit | Value | Notes |
 | :--- | ---: | :--- |
-| Preprocessed source | 1 MB | per translation unit |
 | Tokens | 131,072 | per translation unit |
 | Netlist nodes | 65,534 | per translation unit; wire indices are `uint16_t`, so this is not a tunable constant (see below) |
 | **Scalar variables per function** | **512** | cumulative across all blocks of the function, including one per `case` body that declares locals |
