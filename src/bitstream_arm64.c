@@ -1763,7 +1763,7 @@ static bool write_object_globals(FILE *out) {
         fputs(next < count && ordered[next]->data_off < end ? "\t.data\n" : "\t.bss\n", out);
         if (!var->is_static) fprintf(out, "\t.globl %s\n", name);
         fprintf(out, "\t.balign %u\n\t.type %s, %%object\n%s:\n",
-                (unsigned)cf_type_align(var->type), name, name);
+                var->alignment ? (unsigned)var->alignment : cf_type_align(var->type), name, name);
 
         while (next < count && ordered[next]->data_off < end) {
             uint32_t word = ordered[next]->data_off & ~7u;

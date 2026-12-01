@@ -536,6 +536,7 @@ typedef struct {
     uint8_t  has_init;
     uint8_t  is_static;    /* file-scope `static`: not a link-visible symbol */
     uint16_t replacement; /* object mode: canonical definition index + 1 */
+    uint8_t  alignment;   /* zero uses the natural type alignment */
 } GlobalVar;
 
 enum GlobalInitKind {

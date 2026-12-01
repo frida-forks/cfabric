@@ -1205,7 +1205,7 @@ static ExprVal synth_assign(void);
 static ExprVal synth_cond(void);
 static ExprVal synth_unary(void);
 static void    synth_stmt(void);
-static uint32_t reserve_local_storage(CType type);
+static uint32_t reserve_local_storage(CType type, uint8_t requested);
 static uint32_t parse_label_address(void);
 
 typedef struct {
@@ -1465,7 +1465,7 @@ static uint16_t external_arg(ExprVal arg, CType type) {
     uint16_t wire = coerce_wire(arg.wire, arg.type, type);
     if (uses_arm_va_record() && is_va_list(type)) {
         uint16_t copy = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
-                                  (int32_t)reserve_local_storage(type));
+                                  (int32_t)reserve_local_storage(type, 0));
         emit_struct_copy(copy, wire, (uint32_t)sizeof(ArmVaList));
         return copy;
     }
@@ -3153,8 +3153,13 @@ static void parse_local_struct_init(uint32_t stack_off, CType ty) {
     expect_tok(TOK_RBRACE, "'}'");
 }
 
-static uint32_t reserve_local_storage(CType type) {
+static uint32_t object_alignment(CType type, uint8_t requested) {
     uint32_t align = cf_type_align(type);
+    return align > requested ? align : requested;
+}
+
+static uint32_t reserve_local_storage(CType type, uint8_t requested) {
+    uint32_t align = object_alignment(type, requested);
     uint32_t off = (s_cur_core->local_mem_bytes + align - 1) & ~(align - 1);
     s_cur_core->local_mem_bytes = off + cf_type_size(type);
     return off;
@@ -3168,7 +3173,7 @@ static void init_local_aggregate(uint32_t off, CType type) {
 
 static LVal synth_compound_literal(CType type) {
     if (type.is_array && !type.array_len) type.array_len = count_brace_elements();
-    uint32_t off = reserve_local_storage(type);
+    uint32_t off = reserve_local_storage(type, 0);
     uint16_t addr = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
                               WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)off);
     LVal lv = { LV_MEM, 0, addr, WIRE_NONE, 0, 0, type };
@@ -3184,7 +3189,7 @@ static LVal synth_compound_literal(CType type) {
     return lv;
 }
 
-static void add_local_var(CfStr name, CType ty, bool has_init) {
+static void add_local_var(CfStr name, CType ty, bool has_init, uint8_t alignment) {
     if (s_local_count >= MAX_LOCALS) cf_die((int)cur_line(), "too many local variables");
 
     /* `T a[] = {...}` / `char a[] = "..."`: the declarator has no length, so
@@ -3203,10 +3208,10 @@ static void add_local_var(CfStr name, CType ty, bool has_init) {
     v->scope_depth = s_scope_depth;
     v->global_idx  = -1;
 
-    bool stack_needed = ty.is_array || ty_is_struct(ty) || is_escaped_name(name);
+    bool stack_needed = alignment || ty.is_array || ty_is_struct(ty) || is_escaped_name(name);
     if (stack_needed) {
         v->on_stack  = 1;
-        v->stack_off = reserve_local_storage(ty);
+        v->stack_off = reserve_local_storage(ty, alignment);
     } else {
         uint16_t slot = s_cur_core->num_locals++;
         if (slot >= MAX_LOCALS) cf_die((int)cur_line(), "Flip-Flop slot overflow");
@@ -3279,12 +3284,14 @@ static void register_extern_var(CfStr name, CType ty) {
 static void synth_local_decl(void) {
     bool is_stat = false;
     bool is_ext  = false;
-    CType base = parse_type_spec(&is_ext, &is_stat);
+    DeclAttributes common = {0};
+    CType base = parse_type_spec_attrs(&is_ext, &is_stat, &common);
     if (peek_kind() == TOK_SEMI) {
         s_pos++;   /* enum { ... }; / struct S { ... }; declares no object */
         return;
     }
     for (;;) {
+        DeclAttributes attrs = common;
         CType ty = base;
         parse_pointer_stars(&ty);
         CfStr name;
@@ -3296,7 +3303,7 @@ static void synth_local_decl(void) {
             if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected variable name");
             name = tok_name(cur_tok());
             s_pos++;
-            parse_attributes(NULL);
+            parse_attributes(&attrs);
             if (is_ext && peek_kind() != TOK_LPAREN) {
                 /* `extern int x;` at block scope declares an object that lives
                  * somewhere else.  It must NOT become a fresh local: Doom's
@@ -3317,7 +3324,7 @@ static void synth_local_decl(void) {
                             expect_tok(TOK_RBRACK, "']'");
                         }
                     }
-                    parse_attributes(NULL);
+                    parse_attributes(&attrs);
                     register_extern_var(name, ty);
                     if (peek_kind() != TOK_COMMA) break;
                     s_pos++;
@@ -3379,7 +3386,9 @@ static void synth_local_decl(void) {
                 }
             }
         }
-        parse_attributes(NULL);
+        parse_attributes(&attrs);
+        if (attrs.packed)
+            cf_die((int)cur_line(), "packed attribute must be applied to a struct, union or field");
         bool has_init = false;
         if (peek_kind() == TOK_ASSIGN) {
             s_pos++;
@@ -3391,10 +3400,12 @@ static void synth_local_decl(void) {
             GlobalVar *gv = &g_cf.globals[gi];
             memset(gv, 0, sizeof(*gv));
             gv->is_static = 1;
+            gv->has_init = has_init;
             snprintf(gv->name, sizeof(gv->name), "__sl_%u_%.*s",
                      s_static_local_seq++, CF_STR_FMT(name));
             sym_index_add(SYM_GLOBAL, gi, cf_str_cstr(gv->name));
-            uint32_t al = cf_type_align(ty);
+            uint32_t al = object_alignment(ty, attrs.alignment);
+            gv->alignment = (uint8_t)al;
             g_cf.data_used = (g_cf.data_used + al - 1) & ~(al - 1);
             gv->data_off = g_cf.data_used;
             if (has_init) parse_glob_init_into(gv->data_off, &ty);
@@ -3411,7 +3422,7 @@ static void synth_local_decl(void) {
             lv->scope_depth = s_scope_depth;
             lv->global_idx  = (int16_t)gi;
         } else {
-            add_local_var(name, ty, has_init);
+            add_local_var(name, ty, has_init, attrs.alignment);
         }
         if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
         break;
@@ -6830,7 +6841,8 @@ void cf_synth_program(void) {
         }
 
         bool is_ext = false, is_stat = false;
-        CType base = parse_type_spec(&is_ext, &is_stat);
+        DeclAttributes common = {0};
+        CType base = parse_type_spec_attrs(&is_ext, &is_stat, &common);
         if (peek_kind() == TOK_SEMI) {
             /* Standalone `struct S { ... };`, `union U { ... };`, or `enum E { ... };` */
             s_pos++;
@@ -6851,9 +6863,12 @@ void cf_synth_program(void) {
             name = tok_link_name(cur_tok());
             s_pos++;
         }
-        parse_attributes(NULL);
+        DeclAttributes attrs = common;
+        parse_attributes(&attrs);
 
         if (!is_fn_ptr_var && peek_kind() == TOK_LPAREN) {
+            if (attrs.alignment || attrs.packed)
+                cf_die((int)cur_line(), "object alignment attributes require an object declaration");
             /* Function prototype or definition */
             s_pos++;
             CType ptypes[16];
@@ -6998,7 +7013,9 @@ void cf_synth_program(void) {
                     expect_tok(TOK_RBRACK, "']'");
                 }
             }
-            parse_attributes(NULL);
+            parse_attributes(&attrs);
+            if (attrs.packed)
+                cf_die((int)cur_line(), "packed attribute must be applied to a struct, union or field");
             if (g_cf.global_count >= MAX_GLOBALS) cf_die((int)cur_line(), "too many global variables");
 
             /* `extern int x;` with no initializer declares an object that lives
@@ -7010,6 +7027,7 @@ void cf_synth_program(void) {
                 if (peek_kind() == TOK_COMMA) {
                     s_pos++;
                     ty = base;
+                    attrs = common;
                     parse_pointer_stars(&ty);
                     if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected global name");
                     name = tok_link_name(cur_tok());
@@ -7032,7 +7050,10 @@ void cf_synth_program(void) {
             if (object && !gv->has_init && ty.is_array && !ty.array_len) ty.array_len = 1;
 
             /* Parse optional initializer first if unsized array `int a[] = {1,2,3};` */
-            uint32_t al = cf_type_align(ty);
+            uint32_t al = object_alignment(ty, attrs.alignment);
+            if (prior >= 0 && g_cf.globals[prior].alignment > al)
+                al = g_cf.globals[prior].alignment;
+            gv->alignment = (uint8_t)al;
             g_cf.data_used = (g_cf.data_used + al - 1) & ~(al - 1);
             gv->data_off = g_cf.data_used;
 
@@ -7055,12 +7076,16 @@ void cf_synth_program(void) {
                     cf_die((int)cur_line(), "multiple definitions of '%s'", gv->name);
                 if (gv->has_init || (!prev->has_init && gv->byte_size > prev->byte_size))
                     prev->replacement = (uint16_t)(gi + 1);
-                else gv->replacement = (uint16_t)(prior + 1);
+                else {
+                    gv->replacement = (uint16_t)(prior + 1);
+                    prev->alignment = gv->alignment;
+                }
             }
 
             if (peek_kind() == TOK_COMMA) {
                 s_pos++;
                 ty = base;
+                attrs = common;
                 parse_pointer_stars(&ty);
                 if (is_fn_ptr_declarator()) {
                     CType fpt;

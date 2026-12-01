@@ -138,6 +138,8 @@ def differential_cases():
         struct __attribute__((aligned(16))) Aligned { char tag; int value; };
         struct Field { char tag; int value __attribute__((packed)); };
         typedef __attribute__((aligned(1))) unsigned int U32;
+        static char global_pad[3];
+        static char global __attribute__((aligned(16))) = 17;
         static int f(int n, int spare __attribute__((unused))) __attribute__((unused));
         static inline __attribute__((unused)) int f(int n, int spare) { return n + 1; }
         int main(void) {
@@ -145,10 +147,17 @@ def differential_cases():
             struct Aligned a = { 'y', 3 };
             struct Field field = { 'z', 11 };
             U32 spare[3] __attribute__((__unused__));
+            char lead[3] = { 't' };
+            __attribute__((aligned(16))) char aligned[3] = { 'x' };
+            __attribute__((aligned(16))) static const char group[3] = { 's' };
+            global_pad[2] = lead[0];
             printf("%zu/%td %zu/%zu %zu/%td %zu %lu %d %d\\n",
                    sizeof(r), (char *)&r.value - (char *)&r, sizeof(a), (size_t)((uintptr_t)&a % 16),
                    sizeof(field), (char *)&field.value - (char *)&field, _Alignof(U32),
                    r.value, a.value, f(field.value, 0));
+            printf("%zu %zu %zu %d\\n", (size_t)((uintptr_t)&global % 16),
+                   (size_t)((uintptr_t)aligned % 16), (size_t)((uintptr_t)group % 16),
+                   global_pad[2] + aligned[0] + group[0] + global);
             return 0;
         }
     """
