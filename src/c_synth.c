@@ -591,11 +591,24 @@ static void parse_typedef_decl(void);
 static CType parse_type_name(void);
 static int64_t parse_const_expr(void);
 
+static uint32_t parse_alignof(void) {
+    s_pos++;
+    expect_tok(TOK_LPAREN, "'(' after alignof");
+    CType type = parse_type_name();
+    expect_tok(TOK_RPAREN, "')' after alignof type name");
+    if ((type.is_array && !type.ptr_to_arr && !type.array_len) ||
+        (!type.ptr_depth && (type.base == TY_VOID ||
+         (type.base >= TY_STRUCT_BASE && !g_cf.structs[type.base - TY_STRUCT_BASE].defined))))
+        cf_die((int)cur_line(), "alignof requires a complete object type");
+    return cf_type_align(type);
+}
+
 static int64_t parse_const_primary(void) {
     Token *t = cur_tok();
     if (t->kind == TOK_INT || t->kind == TOK_CHAR) { s_pos++; return t->val; }
     if (t->kind == TOK_KW_TRUE)  { s_pos++; return 1; }
     if (t->kind == TOK_KW_FALSE || t->kind == TOK_KW_NULL) { s_pos++; return 0; }
+    if (t->kind == TOK_KW_ALIGNOF) return parse_alignof();
     if (t->kind == TOK_FLOAT) {
         s_pos++;
         double dv = 0.0;
@@ -1949,6 +1962,11 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
 
 static ExprVal synth_unary(void) {
     uint16_t k = peek_kind();
+
+    if (k == TOK_KW_ALIGNOF) {
+        ExprVal r = { emit_const_int(parse_alignof()), make_type(TY_U64) };
+        return r;
+    }
 
     /* Cast: (Type)expr */
     if (k == TOK_LPAREN && is_type_start(s_pos + 1)) {

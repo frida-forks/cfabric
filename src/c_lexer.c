@@ -259,6 +259,12 @@ static void inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("ULONG_MAX",  "18446744073709551615UL");
             DEFINE_MACRO("SIZE_MAX",   "18446744073709551615ULL");
         }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("stdalign.h"))) {
+        if (!s_vhdr_seen[18]) {
+            s_vhdr_seen[18] = 1;
+            DEFINE_MACRO("alignof", "_Alignof");
+            DEFINE_MACRO("__alignof_is_defined", "1");
+        }
     } else if (cf_str_eq(hdr, CF_STR_LIT("math.h"))) {
         if (!s_vhdr_seen[1]) {
             s_vhdr_seen[1] = 1;
@@ -477,6 +483,7 @@ static void inject_virtual_header(CfStr hdr) {
                 "typedef int pid_t;\n"
                 "extern ssize_t read(int, void *, size_t);\n"
                 "extern ssize_t write(int, const void *, size_t);\n"
+                "extern off_t lseek(int, off_t, int);\n"
                 "extern int close(int);\n"
                 "extern long sysconf(int);\n"
                 "extern int isatty(int);\n"
@@ -1479,11 +1486,18 @@ static uint16_t lookup_keyword(const char *s, size_t len) {
         if (memcmp(s, "default", 7) == 0) return TOK_KW_DEFAULT;
         break;
     case 8:
+        if (memcmp(s, "_Alignof", 8) == 0) return TOK_KW_ALIGNOF;
         if (memcmp(s, "unsigned", 8) == 0) return TOK_KW_UNSIGNED;
         if (memcmp(s, "continue", 8) == 0) return TOK_KW_CONTINUE;
         if (memcmp(s, "restrict", 8) == 0) return TOK_KW_RESTRICT;
         if (memcmp(s, "register", 8) == 0) return TOK_KW_REGISTER;
         if (memcmp(s, "volatile", 8) == 0) return TOK_KW_VOLATILE;
+        break;
+    case 9:
+        if (memcmp(s, "__alignof", 9) == 0) return TOK_KW_ALIGNOF;
+        break;
+    case 11:
+        if (memcmp(s, "__alignof__", 11) == 0) return TOK_KW_ALIGNOF;
         break;
     }
     return TOK_IDENT;

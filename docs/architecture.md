@@ -193,7 +193,7 @@ Declared today:
   `INT*_`/`UINT*_` limits, including `INT64_MIN`), `math.h`, `stdio.h` (including
   `fputs`, `vprintf` and the `vsnprintf` family), `stdlib.h` (including the
   `strto*` family), `string.h` (including `memchr`, `strcspn`, `strspn`,
-  `strpbrk`), `ctype.h`, `time.h`, `errno.h`.
+  `strpbrk`), `ctype.h`, `time.h`, `errno.h`, and `stdalign.h` (`alignof`).
 * **Hosted/POSIX**: `unistd.h`, `fcntl.h`, `sys/stat.h`, `sys/mman.h`, `dlfcn.h`,
   `pthread.h`, `setjmp.h`, and on Darwin `mach/mach_time.h` and
   `libkern/OSCacheControl.h`. `setjmp`/`longjmp` lower to the host's, which works

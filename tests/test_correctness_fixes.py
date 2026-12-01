@@ -147,6 +147,37 @@ def differential_cases():
         '  printf("%d %d\\n", sp.a, sp.b);\n'
         "  return 0; }")
 
+    out["lseek_wide_offset"] = """
+        #include <fcntl.h>
+        #include <stdio.h>
+        #include <unistd.h>
+        int main(void) {
+            int fd = open("lseek.tmp", O_CREAT | O_TRUNC | O_RDWR, 0600);
+            if (fd < 0) return 1;
+            off_t offset = 0x100000007LL;
+            off_t position = lseek(fd, offset, SEEK_SET);
+            off_t current = lseek(fd, 0, SEEK_CUR);
+            close(fd);
+            unlink("lseek.tmp");
+            return position != offset || current != offset;
+        }
+    """
+
+    out["alignof_types"] = """
+        #include <stdalign.h>
+        #include <stdio.h>
+        typedef __attribute__((aligned(1))) unsigned short Unaligned;
+        struct Slot { char tag; long data; };
+        enum { SlotAlign = __alignof(struct Slot), SmallAlign = _Alignof(Unaligned) };
+        int slots[alignof(void *)];
+        static int value = __alignof__(int);
+        int main(void) {
+            printf("%d %d %zu %d %zu\\n", SlotAlign, SmallAlign, sizeof(slots),
+                   value, alignof(struct Slot));
+            return 0;
+        }
+    """
+
     out["aligned_typedef"] = """
         #include <stdint.h>
         #include <stdio.h>
