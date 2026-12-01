@@ -120,6 +120,7 @@
 #define CLI_WASM_NAMES    (1u << 7)   /* emit the wasm "name" custom section */
 #define CLI_EMIT_ONLY     (1u << 8)   /* native: emit but do not execute (tooling/triage) */
 #define CLI_LINK          (1u << 9)   /* multiple sources: separate compilation + link */
+#define CLI_HOSTED_EXE    (1u << 10)  /* write a native user-space executable */
 
 /* ============================================================================
  * Token Struct (16 bytes)
@@ -758,6 +759,7 @@ void     cf_opt_netlist(void);
 void     cf_pnr_allocate(int target_arch);
 
 void     cf_bitstream_emit_arm64(void);
+void     cf_arm64_write_exe_asm(FILE *out);
 void     cf_bitstream_emit_x64(void);
 void     cf_bitstream_emit_rv64(void);
 void     cf_bitstream_emit_wasm(void);

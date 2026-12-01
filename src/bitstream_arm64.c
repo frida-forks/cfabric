@@ -39,6 +39,19 @@ static uint32_t s_lbl_off[MAX_LABELS];
 static uint64_t s_fp_pool[ARM_FP_POOL_MAX];
 static uint32_t s_fp_pool_cnt;
 
+enum ArmExeAddrKind { EXE_DATA, EXE_STRING, EXE_CORE, EXE_EXTERN, EXE_ERRNO };
+
+typedef struct {
+    uint32_t offset;
+    uint32_t target;
+    uint8_t reg;
+    uint8_t kind;
+} ArmExeAddr;
+
+/* At most one relocatable address per IR node, recorded in code order. */
+static ArmExeAddr s_exe_addrs[MAX_NODES];
+static uint32_t s_exe_addr_count;
+
 static uint32_t arm64_add_fp_pool(uint64_t val) {
     for (uint32_t i = 0; i < s_fp_pool_cnt; i++) {
         if (s_fp_pool[i] == val) return i;
@@ -170,6 +183,23 @@ static void a_mov64_placeholder(uint32_t rd) {
     emit32(0xF2A00000u | rd);   /* movk rd, #0, lsl 16 */
     emit32(0xF2C00000u | rd);   /* movk rd, #0, lsl 32 */
     emit32(0xF2E00000u | rd);   /* movk rd, #0, lsl 48 */
+}
+
+static void a_exe_addr(uint32_t rd, enum ArmExeAddrKind kind, uint32_t target) {
+    if (kind == EXE_EXTERN && g_cf.externs[target].is_var &&
+        strcmp(g_cf.externs[target].name, "errno") == 0) kind = EXE_ERRNO;
+    ArmExeAddr addr = {s_off, target, (uint8_t)rd, (uint8_t)kind};
+    s_exe_addrs[s_exe_addr_count++] = addr;
+
+    /* Reserve the same instruction widths as the linker expressions below.
+     * Internal branch and literal-pool displacements stay valid as written. */
+    emit32(0x90000000u | rd);       /* adrp */
+    emit32((kind == EXE_EXTERN || kind == EXE_ERRNO ? 0xF9400000u : 0x91000000u) |
+           (rd << 5) | rd);        /* ldr or add */
+    if (kind == EXE_ERRNO) {
+        emit32(0xD53BD051u);       /* mrs x17, tpidr_el0 */
+        emit32(0x8B110000u | (rd << 5) | rd); /* add rd, rd, x17 */
+    }
 }
 
 /* Add/subtract an arbitrary immediate.
@@ -999,10 +1029,13 @@ static void emit_one_core_arm64(IPCore *core) {
         }
         case OP_GLOB_ADDR: {
             uint32_t rd = dst_int_reg(n, 8);
-            uint64_t addr = is_bm ? (0x41000000ULL + (uint64_t)(uint32_t)n->imm)
-                                  : ((uint64_t)(uintptr_t)g_cf.data_arena +
-                                     (uint64_t)g_cf.data_base + (uint64_t)(uint32_t)n->imm);
-            a_mov_imm64(rd, addr);
+            if (g_cf.cli_flags & CLI_HOSTED_EXE) {
+                a_exe_addr(rd, EXE_DATA, (uint32_t)n->imm);
+            } else {
+                uint64_t base = is_bm ? 0x41000000ULL
+                                      : (uint64_t)(uintptr_t)g_cf.data_arena + g_cf.data_base;
+                a_mov_imm64(rd, base + (uint32_t)n->imm);
+            }
             store_int_dst(n, rd);
             break;
         }
@@ -1014,6 +1047,8 @@ static void emit_one_core_arm64(IPCore *core) {
                 a_mov_imm64(16, 0x41001008ULL);
                 emit32(0xF9400000u | (16u << 5) | rd); /* ldr rd, [x16] */
                 a_add_imm(rd, rd, (uint32_t)n->imm);
+            } else if (g_cf.cli_flags & CLI_HOSTED_EXE) {
+                a_exe_addr(rd, EXE_STRING, (uint32_t)n->imm);
             } else if (cf_link_active()) {
                 uint64_t addr = (uint64_t)(uintptr_t)g_cf.data_arena +
                                 (uint64_t)g_cf.data_base +
@@ -1029,7 +1064,9 @@ static void emit_one_core_arm64(IPCore *core) {
         }
         case OP_CORE_ADDR: {
             uint32_t rd = dst_int_reg(n, 8);
-            if (n->aux == 1) {
+            if (g_cf.cli_flags & CLI_HOSTED_EXE) {
+                a_exe_addr(rd, n->aux == 1 ? EXE_EXTERN : EXE_CORE, (uint32_t)n->imm);
+            } else if (n->aux == 1) {
                 ExternFn *ef = &g_cf.externs[n->imm];
                 bool link = cf_link_active();
                 if (!ef->resolved_addr && link) {
@@ -1053,10 +1090,7 @@ static void emit_one_core_arm64(IPCore *core) {
                 a_mov_imm64(rd, (uint64_t)(uintptr_t)ef->resolved_addr);
             } else {
                 add_fixup(AFIX_CORE_MOV64, (uint32_t)n->imm);
-                emit32(0xD2800000u | rd); /* movz rd, #0, lsl #0  */
-                emit32(0xF2A00000u | rd); /* movk rd, #0, lsl #16 */
-                emit32(0xF2C00000u | rd); /* movk rd, #0, lsl #32 */
-                emit32(0xF2E00000u | rd); /* movk rd, #0, lsl #48 */
+                a_mov64_placeholder(rd);
             }
             store_int_dst(n, rd);
             break;
@@ -1303,15 +1337,16 @@ static void emit_one_core_arm64(IPCore *core) {
                 else if (n->reg != REG_NONE) { uint32_t rd = dst_int_reg(n, 8); a_mov_reg(rd, 0); store_int_dst(n, rd); }
                 break;
             }
-            if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
-            if (!ef->resolved_addr) {
-                /* Never emit a call through address 0: an extern that
-                 * dlsym cannot resolve is a hard error on every target, not
-                 * just the host -- a cross build used to call address 0. */
-                cf_die(0, "unresolved external symbol '%s' (not available for this target)",
-                       ef->name);
+            if (g_cf.cli_flags & CLI_HOSTED_EXE) {
+                a_exe_addr(16, EXE_EXTERN, (uint32_t)n->imm);
+            } else {
+                if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
+                if (!ef->resolved_addr) {
+                    cf_die(0, "unresolved external symbol '%s' (not available for this target)",
+                           ef->name);
+                }
+                a_mov_imm64(16, (uint64_t)(uintptr_t)ef->resolved_addr);
             }
-            a_mov_imm64(16, (uint64_t)(uintptr_t)ef->resolved_addr);
             emit32(0xD63F0200u); /* blr x16 */
             if (vararg_stack > 0) { a_add_imm(31, 31, vararg_stack); vararg_stack = 0; }
             if (is_fp) {
@@ -1539,6 +1574,7 @@ void cf_bitstream_emit_arm64(void) {
     s_end         = cf_jit_capacity();
     s_fix_cnt     = 0;
     s_fp_pool_cnt = 0;
+    s_exe_addr_count = 0;
 
     bool is_bm = (g_cf.cli_flags & CLI_BARE_METAL) != 0;
     uint32_t bm_main_bl = 0, bm_str_patch = 0;
@@ -1613,4 +1649,61 @@ void cf_bitstream_emit_arm64(void) {
     }
 
     g_cf.jit_len = s_off;
+}
+
+static uint32_t write_exe_addr(FILE *out, const ArmExeAddr *addr) {
+    unsigned rd = addr->reg;
+    if (addr->kind == EXE_EXTERN) {
+        const char *name = g_cf.externs[addr->target].name;
+        fprintf(out, "\tadrp x%u, :got:%s\n\tldr x%u, [x%u, :got_lo12:%s]\n",
+                rd, name, rd, rd, name);
+    } else if (addr->kind == EXE_ERRNO) {
+        fprintf(out, "\tadrp x%u, :gottprel:errno\n"
+                     "\tldr x%u, [x%u, :gottprel_lo12:errno]\n"
+                     "\tmrs x17, tpidr_el0\n\tadd x%u, x%u, x17\n",
+                rd, rd, rd, rd, rd);
+        return 16;
+    } else {
+        const char *label = addr->kind == EXE_DATA ? ".Lcf_data" :
+                            addr->kind == EXE_STRING ? ".Lcf_strings" : ".Lcf_code";
+        uint32_t offset = addr->kind == EXE_CORE ? g_cf.cores[addr->target].jit_offset
+                                                 : addr->target;
+        fprintf(out, "\tadrp x%u, %s+%u\n\tadd x%u, x%u, :lo12:%s+%u\n",
+                rd, label, offset, rd, rd, label, offset);
+    }
+    return 8;
+}
+
+void cf_arm64_write_exe_asm(FILE *out) {
+    fprintf(out, "\t.text\n\t.p2align 3\n.Lcf_code:\n"
+                 "\t.globl main\n\t.type main, %%function\n"
+                 "\t.set main, .Lcf_code+%u\n",
+            g_cf.cores[g_cf.main_core_id].jit_offset);
+
+    uint32_t next_addr = 0;
+    for (uint32_t off = 0; off < g_cf.jit_len;) {
+        if (next_addr < s_exe_addr_count && s_exe_addrs[next_addr].offset == off) {
+            off += write_exe_addr(out, &s_exe_addrs[next_addr++]);
+        } else {
+            uint32_t word;
+            memcpy(&word, g_cf.jit_buf + off, sizeof(word));
+            fprintf(out, "\t.inst 0x%08x\n", word);
+            off += sizeof(word);
+        }
+    }
+
+    fputs("\t.section .rodata\n\t.p2align 4\n.Lcf_strings:\n", out);
+    for (uint32_t i = 0; i < g_cf.str_used; i++) {
+        fputs(i % 16 == 0 ? "\t.byte " : ",", out);
+        fprintf(out, "%u", (unsigned)(unsigned char)g_cf.str_pool[i]);
+        if (i % 16 == 15 || i + 1 == g_cf.str_used) fputc('\n', out);
+    }
+    fputs("\t.bss\n\t.p2align 4\n.Lcf_data:\n", out);
+    if (g_cf.data_used) fprintf(out, "\t.zero %u\n", g_cf.data_used);
+
+    if (g_cf.init_core_id >= 0) {
+        fprintf(out, "\t.section .init_array,\"aw\",%%init_array\n\t.p2align 3\n"
+                     "\t.xword .Lcf_code+%u\n", g_cf.cores[g_cf.init_core_id].jit_offset);
+    }
+    fputs("\t.section .note.GNU-stack,\"\",%progbits\n", out);
 }
