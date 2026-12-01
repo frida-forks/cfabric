@@ -1,8 +1,7 @@
 #include <stdio.h>
 
 /* The synthesizer resolves typedefs, enum constants, struct tags and globals
- * through name tables that are searched by a hash index built lazily on the
- * first lookup after each append.  These tables are wide enough that names
+ * through hash-indexed name tables. These tables are wide enough that names
  * share buckets, and every lookup below feeds a printed total, so a missed or
  * mis-indexed entry changes the output instead of only the speed.  (The
  * macro-table index has its own test: 21_macro_undef_redefine.c.) */

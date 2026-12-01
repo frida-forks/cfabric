@@ -20,17 +20,7 @@
  * Synthesizer Static Tables (Zero Malloc)
  * ============================================================================ */
 typedef struct {
-    char  name[48];
-    CType type;
-} TypedefEntry;
-
-typedef struct {
-    char    name[48];
-    int64_t val;
-} EnumEntry;
-
-typedef struct {
-    char     name[48];
+    CfStr    name;
     CType    type;
     uint16_t slot;         /* Flip-Flop slot (if !on_stack && global_idx < 0) */
     uint32_t stack_off;    /* Stack offset in local_mem (if on_stack) */
@@ -40,7 +30,7 @@ typedef struct {
 } LocalVar;
 
 typedef struct {
-    char     name[48];
+    CfStr    name;
     uint32_t lbl_id;
     uint8_t  defined;
 } UserLabel;
@@ -48,7 +38,7 @@ typedef struct {
 typedef struct {
     int      core_id;
     uint32_t body_tok;     /* Token index of '{' */
-    char     param_names[16][48];
+    CfStr    param_names[16];
 } FuncBodyInfo;
 
 typedef struct {
@@ -68,9 +58,9 @@ typedef struct {
     CType    type;
 } LVal;
 
-static TypedefEntry s_typedefs[MAX_TYPEDEFS];
+static CType       s_typedefs[MAX_TYPEDEFS];
 static uint32_t     s_typedef_count;
-static EnumEntry    s_enums[MAX_ENUMS];
+static int64_t     s_enums[MAX_ENUMS];
 static uint32_t     s_enum_count;
 static FuncBodyInfo s_func_bodies[MAX_CORES];
 static uint32_t     s_func_body_count;
@@ -82,7 +72,7 @@ static IPCore  *s_cur_core;
 static LocalVar s_locals[MAX_LOCALS];
 static uint32_t s_local_count;
 static uint8_t  s_scope_depth;
-static char     s_escaped_names[64][48];
+static CfStr    s_escaped_names[64];
 static uint32_t s_escaped_count;
 
 /* Straight-line SSA wire cache for Flip-Flops */
@@ -119,17 +109,26 @@ static inline Token *cur_tok(void) { return &g_cf.tokens[s_pos]; }
 static inline uint16_t peek_kind(void) { return g_cf.tokens[s_pos].kind; }
 static inline uint32_t cur_line(void) { return g_cf.tokens[s_pos].line; }
 
-static void tok_ident_str(const Token *t, char *buf, size_t cap) {
-    size_t n = t->len;
-    if (n >= cap) n = cap - 1;
-    memcpy(buf, g_cf.pp_buf + t->val, n);
-    buf[n] = '\0';
+/* Preserve the name widths used by parser lookups and exported symbols. */
+enum {
+    SHORT_NAME_MAX = sizeof(g_cf.globals[0].name) - 1,
+    LINK_NAME_MAX = sizeof(g_cf.cores[0].name) - 1
+};
+
+static inline CfStr tok_text(const Token *t) {
+    return cf_str(g_cf.pp_buf + t->val, t->len);
 }
 
-static bool tok_is_ident_eq(const Token *t, const char *s) {
-    if (t->kind != TOK_IDENT) return false;
-    size_t slen = strlen(s);
-    return t->len == slen && memcmp(g_cf.pp_buf + t->val, s, slen) == 0;
+static inline CfStr tok_name(const Token *t) {
+    return cf_str_clip(tok_text(t), SHORT_NAME_MAX);
+}
+
+static inline CfStr tok_link_name(const Token *t) {
+    return cf_str_clip(tok_text(t), LINK_NAME_MAX);
+}
+
+static bool tok_is_ident_eq(const Token *t, CfStr name) {
+    return t->kind == TOK_IDENT && cf_str_eq(tok_text(t), name);
 }
 
 static void expect_tok(uint16_t kind, const char *what) {
@@ -312,149 +311,80 @@ static uint8_t size_to_scale(uint32_t sz) {
     return 0xFF;
 }
 
-/* ============================================================================
- * Symbol Lookups
- *
- * Every table here is append-only within a translation unit -- entries are only
- * removed by cf_synth_program() zeroing the whole table -- and every table
- * starts with a fixed-size `name` field, so one FNV-1a index serves all of them.
- * A linear scan was quadratic in the number of declarations: every header's
- * enum constants accumulate in the same table, so a lookup late in a
- * translation unit compared against almost all of them on every identifier.
- *
- * The index is built lazily by sym_index_sync(), which hashes any entries
- * appended since the previous lookup.  That keeps the dozens of `count++` sites
- * from having to touch the index, at the cost of requiring an *explicit* reset
- * in cf_synth_program(): inferring the reset from a shrunken count is unsound,
- * because a table that grows back past its previous size before its next lookup
- * would keep a stale chain and resolve names to the wrong slot.
- *
- * Chains are prepended, so a bucket lists indices in descending order and the
- * *last* match is the lowest index: exactly what the old linear scan returned
- * when a name is declared twice (Doom does this with `enum { false, true }`).
- * ============================================================================ */
+/* Names live in pp_buf, static literals, or stable metadata for this TU.
+ * Buckets list entries newest first. The last match preserves the first
+ * declaration when a name occurs twice (as with some enum constants).
+ */
 #define SYM_HASH_BUCKETS 4096
-#define SYM_HASH_MAX     2048   /* >= MAX_ENUMS, the largest table */
+#define SYM_HASH_MAX     MAX_ENUMS
 
 typedef struct {
-    uint32_t head[SYM_HASH_BUCKETS];  /* entry index + 1; 0 = empty bucket */
-    uint32_t next[SYM_HASH_MAX];      /* next entry index + 1; 0 = end of chain */
-    uint32_t indexed;                 /* entries already hashed */
+    uint16_t head[SYM_HASH_BUCKETS]; /* entry index + 1, or zero */
+    uint16_t next[SYM_HASH_MAX];
+    CfStr    names[SYM_HASH_MAX];
 } SymIndex;
 
-static SymIndex s_ix_typedef, s_ix_struct, s_ix_enum;
-static SymIndex s_ix_global,  s_ix_core,   s_ix_extern;
+typedef enum {
+    SYM_TYPEDEF, SYM_STRUCT, SYM_ENUM, SYM_GLOBAL, SYM_CORE, SYM_EXTERN, SYM_COUNT
+} SymKind;
 
-static uint32_t sym_hash(const char *s) {
-    uint32_t h = 2166136261u;
-    while (*s) {
-        h ^= (uint8_t)*s++;
-        h *= 16777619u;
-    }
-    return h;
-}
-
-/* Forget everything indexed so far.  cf_synth_program() calls this for every
- * table it zeroes, so the index can never outlive the table it describes. */
-static void sym_index_clear(SymIndex *ix) {
-    memset(ix->head, 0, sizeof(ix->head));
-    ix->indexed = 0;
-}
+static SymIndex s_symbols[SYM_COUNT];
 
 static void sym_index_clear_all(void) {
-    sym_index_clear(&s_ix_typedef);
-    sym_index_clear(&s_ix_struct);
-    sym_index_clear(&s_ix_enum);
-    sym_index_clear(&s_ix_global);
-    sym_index_clear(&s_ix_core);
-    sym_index_clear(&s_ix_extern);
+    for (int i = 0; i < SYM_COUNT; i++)
+        memset(s_symbols[i].head, 0, sizeof(s_symbols[i].head));
 }
 
-/* Index any entries appended since the last call. */
-static void sym_index_sync(SymIndex *ix, const void *base, size_t stride,
-                           uint32_t count) {
-    if (count > SYM_HASH_MAX) cf_die(0, "symbol index overflow");
-    for (uint32_t i = ix->indexed; i < count; i++) {
-        const char *name = (const char *)base + (size_t)i * stride;
-        uint32_t b = sym_hash(name) & (SYM_HASH_BUCKETS - 1);
-        ix->next[i] = ix->head[b];
-        ix->head[b] = i + 1;
-    }
-    ix->indexed = count;
+static void sym_index_add(SymKind kind, uint32_t id, CfStr name) {
+    if (id >= SYM_HASH_MAX) cf_die(0, "symbol index overflow");
+    SymIndex *ix = &s_symbols[kind];
+    uint32_t b = cf_str_hash(name) & (SYM_HASH_BUCKETS - 1);
+    ix->names[id] = name;
+    ix->next[id] = ix->head[b];
+    ix->head[b] = (uint16_t)(id + 1);
 }
 
-static int sym_index_find(const SymIndex *ix, const void *base, size_t stride,
-                          const char *name) {
+static int find_symbol(SymKind kind, CfStr name) {
+    const SymIndex *ix = &s_symbols[kind];
     int found = -1;
-    for (uint32_t e = ix->head[sym_hash(name) & (SYM_HASH_BUCKETS - 1)];
+    for (uint16_t e = ix->head[cf_str_hash(name) & (SYM_HASH_BUCKETS - 1)];
          e; e = ix->next[e - 1]) {
-        if (strcmp((const char *)base + (size_t)(e - 1) * stride, name) == 0)
-            found = (int)(e - 1);   /* keep scanning: last hit is the lowest index */
+        if (cf_str_eq(ix->names[e - 1], name)) found = e - 1;
     }
     return found;
 }
 
-static int find_typedef(const char *name) {
-    sym_index_sync(&s_ix_typedef, s_typedefs, sizeof(s_typedefs[0]),
-                   s_typedef_count);
-    return sym_index_find(&s_ix_typedef, s_typedefs, sizeof(s_typedefs[0]), name);
+static CfStr symbol_name(SymKind kind, uint32_t id) {
+    return s_symbols[kind].names[id];
 }
 
-static void add_typedef(const char *name, CType t) {
-    int idx = find_typedef(name);
-    if (idx >= 0) {
-        s_typedefs[idx].type = t;
-        return;
+static void add_typedef(CfStr name, CType t) {
+    int idx = find_symbol(SYM_TYPEDEF, name);
+    if (idx < 0) {
+        if (s_typedef_count >= MAX_TYPEDEFS) cf_die((int)cur_line(), "too many typedefs");
+        idx = (int)s_typedef_count++;
+        sym_index_add(SYM_TYPEDEF, idx, name);
     }
-    if (s_typedef_count >= MAX_TYPEDEFS) cf_die((int)cur_line(), "too many typedefs");
-    strncpy(s_typedefs[s_typedef_count].name, name, 47);
-    s_typedefs[s_typedef_count].name[47] = '\0';
-    s_typedefs[s_typedef_count].type = t;
-    s_typedef_count++;
+    s_typedefs[idx] = t;
 }
 
-static int find_struct(const char *name) {
-    sym_index_sync(&s_ix_struct, g_cf.structs, sizeof(g_cf.structs[0]),
-                   g_cf.struct_count);
-    return sym_index_find(&s_ix_struct, g_cf.structs, sizeof(g_cf.structs[0]),
-                          name);
-}
-
-static int find_enum(const char *name) {
-    sym_index_sync(&s_ix_enum, s_enums, sizeof(s_enums[0]), s_enum_count);
-    return sym_index_find(&s_ix_enum, s_enums, sizeof(s_enums[0]), name);
-}
-
-static int find_global(const char *name) {
-    sym_index_sync(&s_ix_global, g_cf.globals, sizeof(g_cf.globals[0]),
-                   g_cf.global_count);
-    return sym_index_find(&s_ix_global, g_cf.globals, sizeof(g_cf.globals[0]),
-                          name);
-}
-
-static int find_core(const char *name) {
-    sym_index_sync(&s_ix_core, g_cf.cores, sizeof(g_cf.cores[0]),
-                   g_cf.core_count);
-    return sym_index_find(&s_ix_core, g_cf.cores, sizeof(g_cf.cores[0]), name);
-}
-
-static int find_extern(const char *name) {
-    sym_index_sync(&s_ix_extern, g_cf.externs, sizeof(g_cf.externs[0]),
-                   g_cf.extern_count);
-    return sym_index_find(&s_ix_extern, g_cf.externs, sizeof(g_cf.externs[0]),
-                          name);
-}
-
-static int find_local(const char *name) {
-    for (int i = (int)s_local_count - 1; i >= 0; i--) {
-        if (strcmp(s_locals[i].name, name) == 0) return i;
+static int find_field(const StructDef *sd, CfStr name) {
+    for (uint16_t i = 0; i < sd->num_fields; i++) {
+        if (cf_str_eq(sd->fields[i].name, name)) return i;
     }
     return -1;
 }
 
-static bool is_escaped_name(const char *name) {
+static int find_local(CfStr name) {
+    for (int i = (int)s_local_count - 1; i >= 0; i--) {
+        if (cf_str_eq(s_locals[i].name, name)) return i;
+    }
+    return -1;
+}
+
+static bool is_escaped_name(CfStr name) {
     for (uint32_t i = 0; i < s_escaped_count; i++) {
-        if (strcmp(s_escaped_names[i], name) == 0) return true;
+        if (cf_str_eq(s_escaped_names[i], name)) return true;
     }
     return false;
 }
@@ -675,11 +605,10 @@ static int64_t parse_const_primary(void) {
         return (int64_t)dv;
     }
     if (t->kind == TOK_IDENT) {
-        char name[48];
-        tok_ident_str(t, name, sizeof(name));
-        int e = find_enum(name);
-        if (e >= 0) { s_pos++; return s_enums[e].val; }
-        cf_die((int)t->line, "non-constant identifier '%s' in constant expression", name);
+        CfStr name = tok_name(t);
+        int e = find_symbol(SYM_ENUM, name);
+        if (e >= 0) { s_pos++; return s_enums[e]; }
+        cf_die((int)t->line, "non-constant identifier '%.*s' in constant expression", CF_STR_FMT(name));
     }
     if (t->kind == TOK_KW_SIZEOF) {
         s_pos++;
@@ -697,20 +626,18 @@ static int64_t parse_const_primary(void) {
         } else if (peek_kind() == TOK_STAR) {
             s_pos++;
             if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected identifier after sizeof *");
-            char nm[48];
-            tok_ident_str(cur_tok(), nm, sizeof(nm));
+            CfStr nm = tok_name(cur_tok());
             s_pos++;
-            int gi = find_global(nm);
-            if (gi < 0) cf_die((int)cur_line(), "non-constant identifier '%s' in sizeof", nm);
+            int gi = find_symbol(SYM_GLOBAL, nm);
+            if (gi < 0) cf_die((int)cur_line(), "non-constant identifier '%.*s' in sizeof", CF_STR_FMT(nm));
             sz = (int64_t)cf_type_size(deref_type(g_cf.globals[gi].type));
         } else if (peek_kind() == TOK_IDENT) {
             /* sizeof(global array) is the classic arrlen idiom in constant
              * initializers, e.g. Doom's menu tables. */
-            char nm[48];
-            tok_ident_str(cur_tok(), nm, sizeof(nm));
+            CfStr nm = tok_name(cur_tok());
             s_pos++;
-            int gi = find_global(nm);
-            if (gi < 0) cf_die((int)cur_line(), "non-constant identifier '%s' in sizeof", nm);
+            int gi = find_symbol(SYM_GLOBAL, nm);
+            if (gi < 0) cf_die((int)cur_line(), "non-constant identifier '%.*s' in sizeof", CF_STR_FMT(nm));
             sz = (int64_t)cf_type_size(g_cf.globals[gi].type);
         } else {
             cf_die((int)cur_line(), "expected expression after sizeof");
@@ -803,9 +730,8 @@ static bool is_type_start(uint32_t pos) {
     case TOK_KW_REGISTER:
         return true;
     case TOK_IDENT: {
-        char name[48];
-        tok_ident_str(&g_cf.tokens[pos], name, sizeof(name));
-        return find_typedef(name) >= 0;
+        CfStr name = tok_name(&g_cf.tokens[pos]);
+        return find_symbol(SYM_TYPEDEF, name) >= 0;
     }
     default:
         return false;
@@ -831,15 +757,15 @@ static bool is_fn_ptr_declarator(void) {
 }
 
 /* Parses `(*[name][ [N] ])(param_types...)` after return type specifier + return stars */
-static bool try_parse_fn_ptr_decl(CType ret_ty, char *out_name, size_t name_cap, CType *out_ty) {
+static bool try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, size_t max_len, CType *out_ty) {
     if (!is_fn_ptr_declarator()) return false;
     s_pos += 2; /* skip '(' '*' */
     while (peek_kind() == TOK_KW_CONST || peek_kind() == TOK_KW_RESTRICT || peek_kind() == TOK_STAR) {
         s_pos++;
     }
-    if (out_name && name_cap > 0) out_name[0] = '\0';
+    if (out_name) *out_name = (CfStr){0};
     if (peek_kind() == TOK_IDENT) {
-        if (out_name && name_cap > 0) tok_ident_str(cur_tok(), out_name, name_cap);
+        if (out_name) *out_name = cf_str_clip(tok_text(cur_tok()), max_len);
         s_pos++;
     }
     uint8_t  is_arr = 0;
@@ -951,14 +877,14 @@ static void parse_struct_body(int sid, bool is_union) {
                 ft.ptr_depth++;
                 while (peek_kind() == TOK_KW_CONST || peek_kind() == TOK_KW_RESTRICT) s_pos++;
             }
-            char fname[48];
+            CfStr fname;
             if (is_fn_ptr_declarator()) {
                 CType fpt;
-                try_parse_fn_ptr_decl(ft, fname, sizeof(fname), &fpt);
+                try_parse_fn_ptr_decl(ft, &fname, SHORT_NAME_MAX, &fpt);
                 ft = fpt;
             } else {
                 if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected struct/union field name");
-                tok_ident_str(cur_tok(), fname, sizeof(fname));
+                fname = tok_name(cur_tok());
                 s_pos++;
                 if (peek_kind() == TOK_LBRACK) {
                     s_pos++;
@@ -977,8 +903,7 @@ static void parse_struct_body(int sid, bool is_union) {
             uint32_t fs = cf_type_size(ft);
             if (fa > sd->align) sd->align = fa;
             StructField *sf = &sd->fields[sd->num_fields++];
-            strncpy(sf->name, fname, 47);
-            sf->name[47] = '\0';
+            sf->name = fname;
             sf->type = ft;
             if (is_union) {
                 sf->offset = 0;
@@ -1012,18 +937,15 @@ static void parse_enum_body(void) {
         uint16_t nk = peek_kind();
         if (nk != TOK_IDENT && nk != TOK_KW_TRUE && nk != TOK_KW_FALSE && nk != TOK_KW_NULL)
             cf_die((int)cur_line(), "expected enum constant");
-        char ename[48];
-        tok_ident_str(cur_tok(), ename, sizeof(ename));
+        CfStr ename = tok_name(cur_tok());
         s_pos++;
         if (peek_kind() == TOK_ASSIGN) {
             s_pos++;
             next_val = parse_const_expr();
         }
         if (s_enum_count >= MAX_ENUMS) cf_die((int)cur_line(), "too many enum constants");
-        strncpy(s_enums[s_enum_count].name, ename, 47);
-        s_enums[s_enum_count].name[47] = '\0';
-        s_enums[s_enum_count].val = next_val++;
-        s_enum_count++;
+        sym_index_add(SYM_ENUM, s_enum_count, ename);
+        s_enums[s_enum_count++] = next_val++;
         if (peek_kind() == TOK_COMMA) s_pos++;
     }
     expect_tok(TOK_RBRACE, "'}' after enum");
@@ -1063,20 +985,22 @@ static CType parse_type_spec(bool *out_is_extern, bool *out_is_static) {
         if ((k == TOK_KW_STRUCT || k == TOK_KW_UNION) && !got_base) {
             bool is_union = (k == TOK_KW_UNION);
             s_pos++;
-            char sname[48];
-            sname[0] = '\0';
+            char anon_name[48];
+            CfStr sname;
             if (peek_kind() == TOK_IDENT) {
-                tok_ident_str(cur_tok(), sname, sizeof(sname));
+                sname = tok_name(cur_tok());
                 s_pos++;
             } else {
-                snprintf(sname, sizeof(sname), is_union ? "__anon_union_%u" : "__anon_struct_%u", g_cf.struct_count);
+                int len = snprintf(anon_name, sizeof(anon_name),
+                                   is_union ? "__anon_union_%u" : "__anon_struct_%u", g_cf.struct_count);
+                sname = cf_str(anon_name, (size_t)len);
             }
-            int sid = find_struct(sname);
+            int sid = find_symbol(SYM_STRUCT, sname);
             if (sid < 0) {
                 if (g_cf.struct_count >= MAX_STRUCTS) cf_die((int)cur_line(), "too many structs/unions");
                 sid = (int)g_cf.struct_count++;
                 memset(&g_cf.structs[sid], 0, sizeof(StructDef));
-                strncpy(g_cf.structs[sid].name, sname, 47);
+                sym_index_add(SYM_STRUCT, sid, cf_str_terminate(g_cf.structs[sid].name, sname));
             }
             if (peek_kind() == TOK_LBRACE) {
                 parse_struct_body(sid, is_union);
@@ -1092,12 +1016,11 @@ static CType parse_type_spec(bool *out_is_extern, bool *out_is_static) {
         }
 
         if (k == TOK_IDENT && !got_base) {
-            char name[48];
-            tok_ident_str(cur_tok(), name, sizeof(name));
-            int td = find_typedef(name);
+            CfStr name = tok_name(cur_tok());
+            int td = find_symbol(SYM_TYPEDEF, name);
             if (td >= 0) {
                 s_pos++;
-                return s_typedefs[td].type;
+                return s_typedefs[td];
             }
         }
         break;
@@ -1223,7 +1146,7 @@ static ExprVal lval_to_rval(LVal lv) {
     return ev;
 }
 
-static ExprVal synth_call_by_name(const char *name, uint32_t line);
+static ExprVal synth_call_by_name(CfStr name, uint32_t line);
 
 /* Parse postfix / primary returning either LVal (if out_lv != NULL and lvalue) or ExprVal */
 static CType fn_ptr_type_for_core(int cid) {
@@ -1267,18 +1190,18 @@ static CType fn_ptr_type_for_extern(int eid) {
  * parameter list in C99 (not a zero-argument one) and calling it with arguments
  * is legal, so we cannot tell a prototype from an old-style declaration.
  * Variadic callees only get the lower-bound check. */
-static void check_call_arity(int line, const char *name, unsigned nargs,
+static void check_call_arity(int line, CfStr name, unsigned nargs,
                              uint8_t num_params, bool variadic) {
     if (num_params == 0) return;
     if (variadic) {
         if (nargs < (unsigned)num_params)
-            cf_die(line, "'%s' expects at least %u argument(s), got %u",
-                   name, (unsigned)num_params, nargs);
+            cf_die(line, "'%.*s' expects at least %u argument(s), got %u",
+                   CF_STR_FMT(name), (unsigned)num_params, nargs);
         return;
     }
     if (nargs != (unsigned)num_params)
-        cf_die(line, "'%s' expects %u argument(s), got %u",
-               name, (unsigned)num_params, nargs);
+        cf_die(line, "'%.*s' expects %u argument(s), got %u",
+               CF_STR_FMT(name), (unsigned)num_params, nargs);
 }
 
 /* An extern or indirect call's result is only defined in the low bits of x0 for
@@ -1314,7 +1237,7 @@ static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
         }
     }
     expect_tok(TOK_RPAREN, "')'");
-    check_call_arity((int)line, "indirect call", (unsigned)nargs,
+    check_call_arity((int)line, CF_STR_LIT("indirect call"), (unsigned)nargs,
                      sig->num_params, sig->is_variadic != 0);
     uint16_t coerced[MAX_CALL_ARGS];
     CType    ptys[MAX_CALL_ARGS];
@@ -1517,18 +1440,17 @@ static ExprVal synth_postfix(LVal *out_lv) {
             expect_tok(TOK_RPAREN, "')'");
         }
     } else if (t->kind == TOK_IDENT) {
-        char name[64];
-        tok_ident_str(t, name, sizeof(name));
+        CfStr name = tok_link_name(t);
         uint32_t line = t->line;
         s_pos++;
 
         int li = find_local(name);
-        int gi = (li < 0) ? find_global(name) : -1;
+        int gi = (li < 0) ? find_symbol(SYM_GLOBAL, name) : -1;
         /* An `extern` *variable* of function-pointer type is not a function:
          * `colfunc()` must load the pointer and call through it (indirect),
          * not emit a direct call to the symbol.  In link mode the symbol
          * exists as a data symbol, so a direct call would jump into .data. */
-        int xe = (li < 0 && gi < 0) ? find_extern(name) : -1;
+        int xe = (li < 0 && gi < 0) ? find_symbol(SYM_EXTERN, name) : -1;
         bool name_is_extern_var = (xe >= 0 && g_cf.externs[xe].is_var);
         if (peek_kind() == TOK_LPAREN && li < 0 && gi < 0 && !name_is_extern_var) {
             ev = synth_call_by_name(name, line);
@@ -1567,18 +1489,18 @@ static ExprVal synth_postfix(LVal *out_lv) {
                 lv.scale     = 0;
                 lv.type      = g->type;
             } else {
-                int ei = find_enum(name);
+                int ei = find_symbol(SYM_ENUM, name);
                 if (ei >= 0) {
-                    ev.wire = emit_const_int(s_enums[ei].val);
+                    ev.wire = emit_const_int(s_enums[ei]);
                     ev.type = make_type(TY_I32);
                 } else {
-                    int cid = find_core(name);
+                    int cid = find_symbol(SYM_CORE, name);
                     if (cid >= 0) {
                         ev.wire = emit_node(OP_CORE_ADDR, FLAG_PURE, 0,
                                             WIRE_NONE, WIRE_NONE, WIRE_NONE, cid);
                         ev.type = fn_ptr_type_for_core(cid);
                     } else {
-                        int xid = find_extern(name);
+                        int xid = find_symbol(SYM_EXTERN, name);
                         if (xid >= 0 && g_cf.externs[xid].is_var) {
                             /* extern object: its address comes from dlsym, and
                              * it is a real lvalue, so `x = 1` works too. */
@@ -1595,7 +1517,7 @@ static ExprVal synth_postfix(LVal *out_lv) {
                                                 WIRE_NONE, WIRE_NONE, WIRE_NONE, xid);
                             ev.type = fn_ptr_type_for_extern(xid);
                         } else {
-                            cf_die((int)line, "undeclared identifier '%s'", name);
+                            cf_die((int)line, "undeclared identifier '%.*s'", CF_STR_FMT(name));
                         }
                     }
                 }
@@ -1662,26 +1584,22 @@ static ExprVal synth_postfix(LVal *out_lv) {
                 cf_die((int)cur_line(), "member access on non-struct type");
             }
             if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected field name");
-            char fname[48];
-            tok_ident_str(cur_tok(), fname, sizeof(fname));
+            CfStr fname = tok_name(cur_tok());
             s_pos++;
 
             StructDef *sd = &g_cf.structs[st_ty.base - TY_STRUCT_BASE];
-            int fi = -1;
-            for (uint16_t i = 0; i < sd->num_fields; i++) {
-                if (strcmp(sd->fields[i].name, fname) == 0) { fi = i; break; }
-            }
+            int fi = find_field(sd, fname);
             if (fi < 0) {
                 if (getenv("CF_JIT_TRACE")) {
                     fprintf(stderr, "[field] sid=%u name=%s num_fields=%u:",
                             (unsigned)(st_ty.base - TY_STRUCT_BASE), sd->name,
                             (unsigned)sd->num_fields);
                     for (uint16_t i = 0; i < sd->num_fields; i++)
-                        fprintf(stderr, " %s@%u", sd->fields[i].name,
+                        fprintf(stderr, " %.*s@%u", CF_STR_FMT(sd->fields[i].name),
                                 (unsigned)sd->fields[i].offset);
                     fprintf(stderr, "\n");
                 }
-                cf_die((int)cur_line(), "struct '%s' has no field '%s'", sd->name, fname);
+                cf_die((int)cur_line(), "struct '%s' has no field '%.*s'", sd->name, CF_STR_FMT(fname));
             }
 
             lv.kind      = LV_MEM;
@@ -1736,24 +1654,24 @@ static ExprVal synth_postfix(LVal *out_lv) {
     return ev;
 }
 
-static ExprVal synth_call_by_name(const char *name, uint32_t line) {
+static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
     expect_tok(TOK_LPAREN, "'('");
 
     /* ---- C99 varargs (ARM64/Darwin: variadic args live contiguously on the
      * caller's stack, and va_list is a pointer that walks them) ---- */
-    if (strcmp(name, "va_start") == 0 || strcmp(name, "va_arg") == 0 ||
-        strcmp(name, "va_end") == 0 || strcmp(name, "va_copy") == 0) {
+    if (cf_str_eq(name, CF_STR_LIT("va_start")) || cf_str_eq(name, CF_STR_LIT("va_arg")) ||
+        cf_str_eq(name, CF_STR_LIT("va_end")) || cf_str_eq(name, CF_STR_LIT("va_copy"))) {
         if (!s_cur_core || !s_cur_core->is_variadic) {
-            cf_die((int)line, "'%s' used in a non-variadic function", name);
+            cf_die((int)line, "'%.*s' used in a non-variadic function", CF_STR_FMT(name));
         }
         LVal ap_lv;
         ap_lv.kind = LV_NONE;
         synth_postfix(&ap_lv);
         if (ap_lv.kind == LV_NONE || !ty_is_ptr_or_arr(ap_lv.type)) {
-            cf_die((int)line, "%s: first argument must be a va_list", name);
+            cf_die((int)line, "%.*s: first argument must be a va_list", CF_STR_FMT(name));
         }
 
-        if (strcmp(name, "va_start") == 0) {
+        if (cf_str_eq(name, CF_STR_LIT("va_start"))) {
             /* Skip the last named parameter; the ABI base is what matters. */
             if (peek_kind() == TOK_COMMA) {
                 s_pos++;
@@ -1772,12 +1690,12 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
             ExprVal r = { emit_const_int(0), make_type(TY_VOID) };
             return r;
         }
-        if (strcmp(name, "va_end") == 0) {
+        if (cf_str_eq(name, CF_STR_LIT("va_end"))) {
             expect_tok(TOK_RPAREN, "')' after va_end");
             ExprVal r = { emit_const_int(0), make_type(TY_VOID) };
             return r;
         }
-        if (strcmp(name, "va_copy") == 0) {
+        if (cf_str_eq(name, CF_STR_LIT("va_copy"))) {
             /* va_copy(dest, src): the first argument is the destination. */
             expect_tok(TOK_COMMA, "','");
             LVal src_lv;
@@ -1808,8 +1726,8 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
     }
 
     /* Hardware Math & Bare-Metal Built-in Intrinsics */
-    if (strcmp(name, "sqrt") == 0 || strcmp(name, "sqrtf") == 0) {
-        bool f32 = (name[4] == 'f');
+    if (cf_str_eq(name, CF_STR_LIT("sqrt")) || cf_str_eq(name, CF_STR_LIT("sqrtf"))) {
+        bool f32 = name.len == sizeof("sqrtf") - 1;
         CType ty = make_type(f32 ? TY_F32 : TY_F64);
         ExprVal a = synth_assign();
         expect_tok(TOK_RPAREN, "')'");
@@ -1817,8 +1735,8 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
         ExprVal r = { emit_node(OP_FSQRT, FLAG_PURE | type_wire_flags(ty), 0, w, WIRE_NONE, WIRE_NONE, 0), ty };
         return r;
     }
-    if (strcmp(name, "fabs") == 0 || strcmp(name, "fabsf") == 0) {
-        bool f32 = (name[4] == 'f');
+    if (cf_str_eq(name, CF_STR_LIT("fabs")) || cf_str_eq(name, CF_STR_LIT("fabsf"))) {
+        bool f32 = name.len == sizeof("fabsf") - 1;
         CType ty = make_type(f32 ? TY_F32 : TY_F64);
         ExprVal a = synth_assign();
         expect_tok(TOK_RPAREN, "')'");
@@ -1826,8 +1744,8 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
         ExprVal r = { emit_node(OP_FABS, FLAG_PURE | type_wire_flags(ty), 0, w, WIRE_NONE, WIRE_NONE, 0), ty };
         return r;
     }
-    if (strcmp(name, "floor") == 0 || strcmp(name, "floorf") == 0) {
-        bool f32 = (name[5] == 'f');
+    if (cf_str_eq(name, CF_STR_LIT("floor")) || cf_str_eq(name, CF_STR_LIT("floorf"))) {
+        bool f32 = name.len == sizeof("floorf") - 1;
         CType ty = make_type(f32 ? TY_F32 : TY_F64);
         ExprVal a = synth_assign();
         expect_tok(TOK_RPAREN, "')'");
@@ -1835,10 +1753,10 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
         ExprVal r = { emit_node(OP_FFLOOR, FLAG_PURE | type_wire_flags(ty), 0, w, WIRE_NONE, WIRE_NONE, 0), ty };
         return r;
     }
-    if (strcmp(name, "fmin") == 0 || strcmp(name, "fminf") == 0 ||
-        strcmp(name, "fmax") == 0 || strcmp(name, "fmaxf") == 0) {
-        bool f32 = (name[4] == 'f');
-        bool is_max = (name[2] == 'a');
+    if (cf_str_eq(name, CF_STR_LIT("fmin")) || cf_str_eq(name, CF_STR_LIT("fminf")) ||
+        cf_str_eq(name, CF_STR_LIT("fmax")) || cf_str_eq(name, CF_STR_LIT("fmaxf"))) {
+        bool f32 = name.len == sizeof("fminf") - 1;
+        bool is_max = (name.ptr[2] == 'a');
         CType ty = make_type(f32 ? TY_F32 : TY_F64);
         ExprVal a = synth_assign(); expect_tok(TOK_COMMA, "','");
         ExprVal b = synth_assign(); expect_tok(TOK_RPAREN, "')'");
@@ -1848,9 +1766,9 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
                                 wa, wb, WIRE_NONE, 0), ty };
         return r;
     }
-    if (strcmp(name, "__builtin_popcount") == 0 || strcmp(name, "__builtin_popcountl") == 0 ||
-        strcmp(name, "__builtin_popcountll") == 0) {
-        bool is32 = (name[18] == '\0');
+    if (cf_str_eq(name, CF_STR_LIT("__builtin_popcount")) || cf_str_eq(name, CF_STR_LIT("__builtin_popcountl")) ||
+        cf_str_eq(name, CF_STR_LIT("__builtin_popcountll"))) {
+        bool is32 = (name.len == sizeof("__builtin_popcount") - 1);
         ExprVal a = synth_assign();
         expect_tok(TOK_RPAREN, "')'");
         uint16_t w = coerce_wire(a.wire, a.type, make_type(is32 ? TY_U32 : TY_U64));
@@ -1859,9 +1777,9 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
                       make_type(TY_I32) };
         return r;
     }
-    if (strcmp(name, "__builtin_ctz") == 0 || strcmp(name, "__builtin_ctzl") == 0 ||
-        strcmp(name, "__builtin_ctzll") == 0) {
-        bool is32 = (name[13] == '\0');
+    if (cf_str_eq(name, CF_STR_LIT("__builtin_ctz")) || cf_str_eq(name, CF_STR_LIT("__builtin_ctzl")) ||
+        cf_str_eq(name, CF_STR_LIT("__builtin_ctzll"))) {
+        bool is32 = (name.len == sizeof("__builtin_ctz") - 1);
         ExprVal a = synth_assign();
         expect_tok(TOK_RPAREN, "')'");
         uint16_t w = coerce_wire(a.wire, a.type, make_type(is32 ? TY_U32 : TY_U64));
@@ -1870,59 +1788,59 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
                       make_type(TY_I32) };
         return r;
     }
-    if (strcmp(name, "abs") == 0 || strcmp(name, "llabs") == 0) {
-        CType ty = make_type(name[0] == 'l' ? TY_I64 : TY_I32);
+    if (cf_str_eq(name, CF_STR_LIT("abs")) || cf_str_eq(name, CF_STR_LIT("llabs"))) {
+        CType ty = make_type(name.ptr[0] == 'l' ? TY_I64 : TY_I32);
         ExprVal a = synth_assign();
         expect_tok(TOK_RPAREN, "')'");
         uint16_t w = coerce_wire(a.wire, a.type, ty);
         ExprVal r = { emit_node(OP_ABS, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0), ty };
         return r;
     }
-    if (strcmp(name, "mmio_read8") == 0 || strcmp(name, "mmio_read32") == 0 || strcmp(name, "mmio_read64") == 0) {
+    if (cf_str_eq(name, CF_STR_LIT("mmio_read8")) || cf_str_eq(name, CF_STR_LIT("mmio_read32")) || cf_str_eq(name, CF_STR_LIT("mmio_read64"))) {
         ExprVal a = synth_assign();
         expect_tok(TOK_RPAREN, "')'");
-        uint8_t op = (name[9] == '8') ? OP_PEEK8 : (name[9] == '3' ? OP_PEEK32 : OP_PEEK64);
-        CType ty   = make_type((name[9] == '8') ? TY_U8 : (name[9] == '3' ? TY_U32 : TY_U64));
+        uint8_t op = (name.ptr[9] == '8') ? OP_PEEK8 : (name.ptr[9] == '3' ? OP_PEEK32 : OP_PEEK64);
+        CType ty   = make_type((name.ptr[9] == '8') ? TY_U8 : (name.ptr[9] == '3' ? TY_U32 : TY_U64));
         ExprVal r  = { emit_node(op, FLAG_NONNEG, 0, a.wire, WIRE_NONE, WIRE_NONE, 0), ty };
         return r;
     }
-    if (strcmp(name, "mmio_write8") == 0 || strcmp(name, "mmio_write32") == 0 || strcmp(name, "mmio_write64") == 0) {
+    if (cf_str_eq(name, CF_STR_LIT("mmio_write8")) || cf_str_eq(name, CF_STR_LIT("mmio_write32")) || cf_str_eq(name, CF_STR_LIT("mmio_write64"))) {
         ExprVal a = synth_assign(); expect_tok(TOK_COMMA, "','");
         ExprVal v = synth_assign(); expect_tok(TOK_RPAREN, "')'");
-        uint8_t op = (name[10] == '8') ? OP_POKE8 : (name[10] == '3' ? OP_POKE32 : OP_POKE64);
+        uint8_t op = (name.ptr[10] == '8') ? OP_POKE8 : (name.ptr[10] == '3' ? OP_POKE32 : OP_POKE64);
         emit_node(op, 0, 0, a.wire, v.wire, WIRE_NONE, 0);
         ExprVal r = { emit_const_int(0), make_type(TY_VOID) };
         return r;
     }
-    if (strcmp(name, "io_inb") == 0) {
+    if (cf_str_eq(name, CF_STR_LIT("io_inb"))) {
         ExprVal p = synth_assign(); expect_tok(TOK_RPAREN, "')'");
         ExprVal r = { emit_node(OP_INB, FLAG_NONNEG, 0, p.wire, WIRE_NONE, WIRE_NONE, 0), make_type(TY_U8) };
         return r;
     }
-    if (strcmp(name, "io_outb") == 0 || strcmp(name, "io_outw") == 0) {
+    if (cf_str_eq(name, CF_STR_LIT("io_outb")) || cf_str_eq(name, CF_STR_LIT("io_outw"))) {
         ExprVal p = synth_assign(); expect_tok(TOK_COMMA, "','");
         ExprVal v = synth_assign(); expect_tok(TOK_RPAREN, "')'");
-        emit_node(name[6] == 'b' ? OP_OUTB : OP_OUTW, 0, 0, p.wire, v.wire, WIRE_NONE, 0);
+        emit_node(name.ptr[6] == 'b' ? OP_OUTB : OP_OUTW, 0, 0, p.wire, v.wire, WIRE_NONE, 0);
         ExprVal r = { emit_const_int(0), make_type(TY_VOID) };
         return r;
     }
-    if (strcmp(name, "timer_ticks") == 0) {
+    if (cf_str_eq(name, CF_STR_LIT("timer_ticks"))) {
         expect_tok(TOK_RPAREN, "')'");
         ExprVal r = { emit_node(OP_TIMER_TICKS, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0), make_type(TY_U64) };
         return r;
     }
-    if (strcmp(name, "timer_freq") == 0) {
+    if (cf_str_eq(name, CF_STR_LIT("timer_freq"))) {
         expect_tok(TOK_RPAREN, "')'");
         ExprVal r = { emit_node(OP_TIMER_FREQ, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0), make_type(TY_U64) };
         return r;
     }
-    if (strcmp(name, "cpu_wfi") == 0) {
+    if (cf_str_eq(name, CF_STR_LIT("cpu_wfi"))) {
         expect_tok(TOK_RPAREN, "')'");
         emit_node(OP_WFI, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
         ExprVal r = { emit_const_int(0), make_type(TY_VOID) };
         return r;
     }
-    if (strcmp(name, "cpu_poweroff") == 0) {
+    if (cf_str_eq(name, CF_STR_LIT("cpu_poweroff"))) {
         expect_tok(TOK_RPAREN, "')'");
         emit_node(OP_POWEROFF, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
         ExprVal r = { emit_const_int(0), make_type(TY_VOID) };
@@ -1943,7 +1861,7 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
     expect_tok(TOK_RPAREN, "')'");
 
     /* Check internal IP Core first, then Extern C FFI */
-    int cid = find_core(name);
+    int cid = find_symbol(SYM_CORE, name);
     if (cid >= 0) {
         IPCore *cal = &g_cf.cores[cid];
         check_call_arity((int)line, name, (unsigned)nargs,
@@ -1986,17 +1904,17 @@ static ExprVal synth_call_by_name(const char *name, uint32_t line) {
         return r;
     }
 
-    int eid = find_extern(name);
+    int eid = find_symbol(SYM_EXTERN, name);
     if (eid < 0) {
         /* Implicit declarations are invalid in C99 and cannot be lowered
          * correctly: the ABI needs the fixed/variadic split to know which
          * arguments go in registers and which on the stack. Guessing produced
          * a call whose callee read a garbage register and segfaulted. */
-        cf_die((int)line, "implicit declaration of function '%s' "
-                          "(add its header or a prototype)", name);
+        cf_die((int)line, "implicit declaration of function '%.*s' "
+                          "(add its header or a prototype)", CF_STR_FMT(name));
     }
     ExternFn *ef = &g_cf.externs[eid];
-    if (ef->is_var) cf_die((int)line, "'%s' is a variable, not a function", name);
+    if (ef->is_var) cf_die((int)line, "'%.*s' is a variable, not a function", CF_STR_FMT(name));
     check_call_arity((int)line, name, (unsigned)nargs,
                      ef->num_params, ef->is_variadic != 0);
     uint16_t coerced[MAX_CALL_ARGS];
@@ -2143,21 +2061,20 @@ static ExprVal synth_unary(void) {
     if (k == TOK_AMP) {
         s_pos++;
         if (peek_kind() == TOK_IDENT) {
-            char fname[64];
-            tok_ident_str(cur_tok(), fname, sizeof(fname));
+            CfStr fname = tok_link_name(cur_tok());
             /* `&name` is the function's address; `&name(...)` is not -- that is
              * the address of a call result, e.g. Doom-style
              * `&cur_tok()->val`, which is an ordinary member lvalue. */
             bool followed_by_call = (g_cf.tokens[s_pos + 1].kind == TOK_LPAREN);
-            if (!followed_by_call && find_local(fname) < 0 && find_global(fname) < 0) {
-                int cid = find_core(fname);
+            if (!followed_by_call && find_local(fname) < 0 && find_symbol(SYM_GLOBAL, fname) < 0) {
+                int cid = find_symbol(SYM_CORE, fname);
                 if (cid >= 0) {
                     s_pos++;
                     ExprVal r = { emit_node(OP_CORE_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cid),
                                   fn_ptr_type_for_core(cid) };
                     return r;
                 }
-                int xid = find_extern(fname);
+                int xid = find_symbol(SYM_EXTERN, fname);
                 if (xid >= 0 && !g_cf.externs[xid].is_var) {
                     s_pos++;
                     ExprVal r = { emit_node(OP_CORE_ADDR, FLAG_PURE, 1, WIRE_NONE, WIRE_NONE, WIRE_NONE, xid),
@@ -2681,8 +2598,7 @@ static bool can_mux_branch(uint32_t *ppos) {
         if (stmts >= 4) return false;
         /* Must be simple `local = pure_expr;` or `local op= pure_expr;` */
         if (g_cf.tokens[p].kind != TOK_IDENT) return false;
-        char name[48];
-        tok_ident_str(&g_cf.tokens[p], name, sizeof(name));
+        CfStr name = tok_name(&g_cf.tokens[p]);
         int li = find_local(name);
         if (li < 0 || s_locals[li].on_stack) return false;
         p++;
@@ -2838,15 +2754,11 @@ static void parse_local_struct_init(uint32_t stack_off, CType ty) {
         if (peek_kind() == TOK_DOT) {
             s_pos++;
             if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected field name after '.'");
-            char fname[48];
-            tok_ident_str(cur_tok(), fname, sizeof(fname));
+            CfStr fname = tok_name(cur_tok());
             s_pos++;
             expect_tok(TOK_ASSIGN, "'=' after field designator");
-            int found = -1;
-            for (uint16_t k = 0; k < sd->num_fields; k++) {
-                if (strcmp(sd->fields[k].name, fname) == 0) { found = k; break; }
-            }
-            if (found < 0) cf_die((int)cur_line(), "struct/union '%s' has no field '%s'", sd->name, fname);
+            int found = find_field(sd, fname);
+            if (found < 0) cf_die((int)cur_line(), "struct/union '%s' has no field '%.*s'", sd->name, CF_STR_FMT(fname));
             fi = (uint16_t)found;
         }
         if (fi >= sd->num_fields) cf_die((int)cur_line(), "excess elements in struct initializer");
@@ -2876,7 +2788,7 @@ static void parse_local_struct_init(uint32_t stack_off, CType ty) {
     expect_tok(TOK_RBRACE, "'}'");
 }
 
-static void add_local_var(const char *name, CType ty, bool has_init) {
+static void add_local_var(CfStr name, CType ty, bool has_init) {
     if (s_local_count >= MAX_LOCALS) cf_die((int)cur_line(), "too many local variables");
 
     /* `T a[] = {...}` / `char a[] = "..."`: the declarator has no length, so
@@ -2890,8 +2802,7 @@ static void add_local_var(const char *name, CType ty, bool has_init) {
     }
 
     LocalVar *v = &s_locals[s_local_count++];
-    strncpy(v->name, name, 47);
-    v->name[47] = '\0';
+    v->name = name;
     v->type        = ty;
     v->scope_depth = s_scope_depth;
     v->global_idx  = -1;
@@ -2966,13 +2877,14 @@ static void add_local_var(const char *name, CType ty, bool has_init) {
 /* Register (or refresh) an extern *object*: `extern int x;`.  Its address
  * comes from dlsym at run time (or from the link symbol table), and uses of the
  * name load/store at the object's real type. */
-static void register_extern_var(const char *name, CType ty) {
-    int eid = find_extern(name);
+static void register_extern_var(CfStr name, CType ty) {
+    int eid = find_symbol(SYM_EXTERN, name);
     if (eid < 0) {
         if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
         eid = (int)g_cf.extern_count++;
         memset(&g_cf.externs[eid], 0, sizeof(g_cf.externs[eid]));
-        strncpy(g_cf.externs[eid].name, name, 63);
+        cf_str_terminate(g_cf.externs[eid].name, name);
+        sym_index_add(SYM_EXTERN, eid, name);
     }
     g_cf.externs[eid].is_var   = 1;
     g_cf.externs[eid].ret_type = ty;
@@ -2993,14 +2905,14 @@ static void synth_local_decl(void) {
             ty.ptr_depth++;
             while (peek_kind() == TOK_KW_CONST || peek_kind() == TOK_KW_RESTRICT) s_pos++;
         }
-        char name[48];
+        CfStr name;
         if (is_fn_ptr_declarator()) {
             CType fpt;
-            try_parse_fn_ptr_decl(ty, name, sizeof(name), &fpt);
+            try_parse_fn_ptr_decl(ty, &name, SHORT_NAME_MAX, &fpt);
             ty = fpt;
         } else {
             if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected variable name");
-            tok_ident_str(cur_tok(), name, sizeof(name));
+            name = tok_name(cur_tok());
             s_pos++;
             if (is_ext && peek_kind() != TOK_LPAREN) {
                 /* `extern int x;` at block scope declares an object that lives
@@ -3028,7 +2940,7 @@ static void synth_local_decl(void) {
                     ty = base;
                     while (peek_kind() == TOK_STAR) { s_pos++; ty.ptr_depth++; }
                     if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected extern name");
-                    tok_ident_str(cur_tok(), name, sizeof(name));
+                    name = tok_name(cur_tok());
                     s_pos++;
                 }
                 expect_tok(TOK_SEMI, "';' after extern declaration");
@@ -3056,12 +2968,13 @@ static void synth_local_decl(void) {
                 }
                 expect_tok(TOK_RPAREN, "')' after parameter list");
                 expect_tok(TOK_SEMI, "';' after extern declaration");
-                int eid = find_extern(name);
+                int eid = find_symbol(SYM_EXTERN, name);
                 if (eid < 0) {
                     if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
                     eid = (int)g_cf.extern_count++;
                     memset(&g_cf.externs[eid], 0, sizeof(g_cf.externs[eid]));
-                    strncpy(g_cf.externs[eid].name, name, 63);
+                    cf_str_terminate(g_cf.externs[eid].name, name);
+                    sym_index_add(SYM_EXTERN, eid, name);
                 }
                 g_cf.externs[eid].ret_type   = ty;
                 g_cf.externs[eid].num_params = np;
@@ -3091,7 +3004,9 @@ static void synth_local_decl(void) {
             int gi = (int)g_cf.global_count++;
             GlobalVar *gv = &g_cf.globals[gi];
             memset(gv, 0, sizeof(*gv));
-            snprintf(gv->name, sizeof(gv->name), "__sl_%u_%s", s_static_local_seq++, name);
+            snprintf(gv->name, sizeof(gv->name), "__sl_%u_%.*s",
+                     s_static_local_seq++, CF_STR_FMT(name));
+            sym_index_add(SYM_GLOBAL, gi, cf_str_cstr(gv->name));
             uint32_t al = cf_type_align(ty);
             g_cf.data_used = (g_cf.data_used + al - 1) & ~(al - 1);
             gv->data_off = g_cf.data_used;
@@ -3104,7 +3019,7 @@ static void synth_local_decl(void) {
             if (s_local_count >= MAX_LOCALS) cf_die((int)cur_line(), "too many local variables");
             LocalVar *lv = &s_locals[s_local_count++];
             memset(lv, 0, sizeof(*lv));
-            strncpy(lv->name, name, 47);
+            lv->name = name;
             lv->type        = ty;
             lv->scope_depth = s_scope_depth;
             lv->global_idx  = (int16_t)gi;
@@ -3175,7 +3090,7 @@ static uint32_t skip_for_body_stmt(uint32_t pos) {
     return 0;
 }
 
-static bool ident_modified_in_tokens(uint32_t start, uint32_t end, const char *name) {
+static bool ident_modified_in_tokens(uint32_t start, uint32_t end, CfStr name) {
     for (uint32_t p = start; p < end; p++) {
         if (!tok_is_ident_eq(&g_cf.tokens[p], name)) continue;
         if (p > start) {
@@ -3209,13 +3124,13 @@ static void scan_for_body_features(uint32_t start, uint32_t end,
             *has_branch = true;
         } else if (tk == TOK_IDENT && p + 1 < end && g_cf.tokens[p + 1].kind == TOK_LPAREN) {
             /* Hardware math builtins (sqrt/fabs/floor/abs) are 1-insn pure ops, not calls */
-            if (!tok_is_ident_eq(&g_cf.tokens[p], "sqrt") &&
-                !tok_is_ident_eq(&g_cf.tokens[p], "sqrtf") &&
-                !tok_is_ident_eq(&g_cf.tokens[p], "fabs") &&
-                !tok_is_ident_eq(&g_cf.tokens[p], "fabsf") &&
-                !tok_is_ident_eq(&g_cf.tokens[p], "floor") &&
-                !tok_is_ident_eq(&g_cf.tokens[p], "floorf") &&
-                !tok_is_ident_eq(&g_cf.tokens[p], "abs")) {
+            if (!tok_is_ident_eq(&g_cf.tokens[p], CF_STR_LIT("sqrt")) &&
+                !tok_is_ident_eq(&g_cf.tokens[p], CF_STR_LIT("sqrtf")) &&
+                !tok_is_ident_eq(&g_cf.tokens[p], CF_STR_LIT("fabs")) &&
+                !tok_is_ident_eq(&g_cf.tokens[p], CF_STR_LIT("fabsf")) &&
+                !tok_is_ident_eq(&g_cf.tokens[p], CF_STR_LIT("floor")) &&
+                !tok_is_ident_eq(&g_cf.tokens[p], CF_STR_LIT("floorf")) &&
+                !tok_is_ident_eq(&g_cf.tokens[p], CF_STR_LIT("abs"))) {
                 *has_call = true;
             }
         } else if (is_type_start(p)) {
@@ -3270,7 +3185,7 @@ typedef struct {
     uint8_t lanes;
 } SimdArr;
 
-static bool resolve_simd_arr(const char *name, const LocalVar *iv_loc,
+static bool resolve_simd_arr(CfStr name, const LocalVar *iv_loc,
                              const LocalVar *bound_loc, SimdArr *out) {
     CType ty;
     int li = find_local(name);
@@ -3286,7 +3201,7 @@ static bool resolve_simd_arr(const char *name, const LocalVar *iv_loc,
             return false;
         }
     } else {
-        int gi = find_global(name);
+        int gi = find_symbol(SYM_GLOBAL, name);
         if (gi < 0) return false;
         ty = g_cf.globals[gi].type;
         if (!ty.is_array || ty.ptr_depth != 0 || ty.inner_len != 0) return false;
@@ -3356,12 +3271,12 @@ static void emit_simd_tail_loop(uint32_t body_pos, LocalVar *iv_loc,
     emit_label(lbl_end);
 }
 
-static bool tok_is_arr_iv(uint32_t pos, const char *iv_name, char *out_name, size_t cap) {
+static bool tok_is_arr_iv(uint32_t pos, CfStr iv_name, CfStr *out_name) {
     if (g_cf.tokens[pos].kind != TOK_IDENT ||
         g_cf.tokens[pos + 1].kind != TOK_LBRACK ||
         !tok_is_ident_eq(&g_cf.tokens[pos + 2], iv_name) ||
         g_cf.tokens[pos + 3].kind != TOK_RBRACK) return false;
-    tok_ident_str(&g_cf.tokens[pos], out_name, cap);
+    *out_name = tok_name(&g_cf.tokens[pos]);
     return true;
 }
 
@@ -3386,7 +3301,7 @@ static bool tok_is_arr_iv(uint32_t pos, const char *iv_name, char *out_name, siz
 #define CF_PAR_CHUNKS    32
 
 typedef struct {
-    char     name[48];
+    CfStr    name;
     CType    type;
     uint32_t ctx_off;
     uint8_t  is_red;
@@ -3396,12 +3311,12 @@ typedef struct {
     int      used;
     int      core_id;
     uint32_t body_pos, body_end;
-    char     iv_name[48];
+    CfStr    iv_name;
     CType    iv_type;
     int64_t  init_c, step_c;
     uint8_t  bound_is_const;
     int64_t  bound_c;
-    char     bound_name[48];
+    CfStr    bound_name;
     uint32_t ncaps;
     ParCap   caps[CF_PAR_MAX_CAPS];
     uint32_t ctx_size;
@@ -3415,22 +3330,24 @@ static bool     s_in_par_synth;      /* synthesizing an outlined body: no nestin
 
 /* Calls that cannot appear in a parallel body: shared state, or a scheduler/
  * allocator the runtime must not enter from several threads at once. */
-static const char *const k_par_impure_call[] = {
-    "printf", "fprintf", "sprintf", "snprintf", "puts", "putchar", "fputc",
-    "fputs", "fwrite", "fopen", "fclose", "fread", "fseek", "ftell", "fflush",
-    "exit", "abort", "malloc", "calloc", "realloc", "free", "rand", "srand",
-    "time", "clock", "getenv", "system", "strtok", "localtime", "scanf",
-    "fscanf", "sscanf", NULL
+static const CfStr k_par_impure_call[] = {
+    CF_STR_INIT("printf"), CF_STR_INIT("fprintf"), CF_STR_INIT("sprintf"), CF_STR_INIT("snprintf"),
+    CF_STR_INIT("puts"), CF_STR_INIT("putchar"), CF_STR_INIT("fputc"), CF_STR_INIT("fputs"),
+    CF_STR_INIT("fwrite"), CF_STR_INIT("fopen"), CF_STR_INIT("fclose"), CF_STR_INIT("fread"),
+    CF_STR_INIT("fseek"), CF_STR_INIT("ftell"), CF_STR_INIT("fflush"), CF_STR_INIT("exit"),
+    CF_STR_INIT("abort"), CF_STR_INIT("malloc"), CF_STR_INIT("calloc"), CF_STR_INIT("realloc"),
+    CF_STR_INIT("free"), CF_STR_INIT("rand"), CF_STR_INIT("srand"), CF_STR_INIT("time"),
+    CF_STR_INIT("clock"), CF_STR_INIT("getenv"), CF_STR_INIT("system"), CF_STR_INIT("strtok"),
+    CF_STR_INIT("localtime"), CF_STR_INIT("scanf"), CF_STR_INIT("fscanf"), CF_STR_INIT("sscanf"),
 };
 
 static bool par_body_calls_impure(uint32_t s, uint32_t e) {
     for (uint32_t p = s; p + 1 < e; p++) {
         if (g_cf.tokens[p].kind != TOK_IDENT) continue;
         if (g_cf.tokens[p + 1].kind != TOK_LPAREN) continue;
-        char nm[48];
-        tok_ident_str(&g_cf.tokens[p], nm, sizeof(nm));
-        for (int i = 0; k_par_impure_call[i]; i++) {
-            if (strcmp(nm, k_par_impure_call[i]) == 0) return true;
+        CfStr nm = tok_name(&g_cf.tokens[p]);
+        for (size_t i = 0; i < sizeof(k_par_impure_call) / sizeof(k_par_impure_call[0]); i++) {
+            if (cf_str_eq(nm, k_par_impure_call[i])) return true;
         }
     }
     return false;
@@ -3440,7 +3357,7 @@ static bool par_body_calls_impure(uint32_t s, uint32_t e) {
  * have to abort on later. The netlist validator is still the authority (it also
  * catches writes through pointers); this only keeps the common case silent. */static bool par_body_writes_global(uint32_t s, uint32_t e) {
     for (uint32_t g = 0; g < g_cf.global_count; g++) {
-        const char *gname = g_cf.globals[g].name;
+        CfStr gname = symbol_name(SYM_GLOBAL, g);
         for (uint32_t p = s; p < e; p++) {
             if (!tok_is_ident_eq(&g_cf.tokens[p], gname)) continue;
             if (p > s) {
@@ -3476,7 +3393,7 @@ static bool par_body_calls_impure(uint32_t s, uint32_t e) {
     return false;
 }
 
-static bool par_decls_name(uint32_t s, uint32_t e, const char *name) {
+static bool par_decls_name(uint32_t s, uint32_t e, CfStr name) {
     for (uint32_t p = s; p + 1 < e; p++) {
         uint16_t tk = g_cf.tokens[p].kind;
         bool is_ty = (tk == TOK_IDENT) || (tk >= TOK_KW_VOID && tk <= TOK_KW_VOLATILE);
@@ -3494,7 +3411,7 @@ static bool par_decls_name(uint32_t s, uint32_t e, const char *name) {
 
 /* Every occurrence of `name` must be the target of the same compound
  * assignment, and only order-independent ops are supported. */
-static bool par_reduction_only(uint32_t s, uint32_t e, const char *name,
+static bool par_reduction_only(uint32_t s, uint32_t e, CfStr name,
                                bool *seen, uint8_t *op_out) {
     *seen = false;
     uint16_t first = 0;
@@ -3534,13 +3451,15 @@ static bool par_body_has_escaping_flow(uint32_t s, uint32_t e) {
 }
 
 static int par_get_extern_id(void) {
-    int eid = find_extern("cf_run_parallel");
+    CfStr name = CF_STR_LIT("cf_run_parallel");
+    int eid = find_symbol(SYM_EXTERN, name);
     if (eid >= 0) return eid;
     if (g_cf.extern_count >= MAX_EXTERNS) cf_die(0, "too many externs for parallel runtime");
     eid = (int)g_cf.extern_count++;
     ExternFn *ef = &g_cf.externs[eid];
     memset(ef, 0, sizeof(*ef));
-    strcpy(ef->name, "cf_run_parallel");
+    cf_str_terminate(ef->name, name);
+    sym_index_add(SYM_EXTERN, eid, name);
     ef->ret_type    = make_type(TY_VOID);
     ef->num_params  = 4;
     ef->is_variadic = 0;
@@ -3576,14 +3495,14 @@ static bool par_cap_ok(CType t) {
            t.base == TY_F64;
 }
 
-static bool par_add_capture(ParSite *ps, const char *name, CType ty, bool is_red) {
+static bool par_add_capture(ParSite *ps, CfStr name, CType ty, bool is_red) {
     for (uint32_t i = 0; i < ps->ncaps; i++) {
-        if (strcmp(ps->caps[i].name, name) == 0) return true;
+        if (cf_str_eq(ps->caps[i].name, name)) return true;
     }
     if (ps->ncaps >= CF_PAR_MAX_CAPS) return false;
     ParCap *c = &ps->caps[ps->ncaps];
     memset(c, 0, sizeof(*c));
-    strncpy(c->name, name, 47);
+    c->name = name;
     c->type    = ty;
     c->ctx_off = ps->ncaps * 8u;
     c->is_red  = is_red ? 1 : 0;
@@ -3651,9 +3570,8 @@ static bool par_body_passes_shared(uint32_t s, uint32_t e) {
                 uint16_t prev = g_cf.tokens[q - 1].kind;
                 if (prev == TOK_DOT || prev == TOK_ARROW) continue;   /* field */
             }
-            char nm[48];
-            tok_ident_str(&g_cf.tokens[q], nm, sizeof(nm));
-            if (find_global(nm) >= 0) return true;
+            CfStr nm = tok_name(&g_cf.tokens[q]);
+            if (find_symbol(SYM_GLOBAL, nm) >= 0) return true;
         }
     }
     return false;
@@ -3663,9 +3581,8 @@ static bool par_body_callees_pure(uint32_t s, uint32_t e) {
     for (uint32_t p = s; p + 1 < e; p++) {
         if (g_cf.tokens[p].kind != TOK_IDENT) continue;
         if (g_cf.tokens[p + 1].kind != TOK_LPAREN) continue;
-        char nm[48];
-        tok_ident_str(&g_cf.tokens[p], nm, sizeof(nm));
-        int cid = find_core(nm);
+        CfStr nm = tok_name(&g_cf.tokens[p]);
+        int cid = find_symbol(SYM_CORE, nm);
         if (cid < 0) continue;                           /* extern: filtered earlier */
         if (!par_core_pure(cid)) return false;
     }
@@ -3676,7 +3593,7 @@ static const char *s_par_reject = "ok";
 #define PAR_REJECT(r) do { s_par_reject = (r); return false; } while (0)
 
 static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
-                                   const char *iv_name, const LocalVar *iv_loc,
+                                   CfStr iv_name, const LocalVar *iv_loc,
                                    bool bound_is_const, int64_t bound_c,
                                    const LocalVar *bound_loc,
                                    int64_t init_c, int64_t step_c) {
@@ -3701,7 +3618,7 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     memset(ps, 0, sizeof(*ps));
     ps->body_pos = body_pos;
     ps->body_end = body_end;
-    strncpy(ps->iv_name, iv_name, 47);
+    ps->iv_name = iv_name;
     ps->iv_type        = iv_loc->type;
     ps->init_c         = init_c;
     ps->step_c         = step_c;
@@ -3712,7 +3629,7 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     /* The bound is evaluated in the outlined core, so capture it if dynamic. */
     if (!bound_is_const) {
         if (!bound_loc || !par_cap_ok(bound_loc->type)) return false;
-        strncpy(ps->bound_name, bound_loc->name, 47);
+        ps->bound_name = bound_loc->name;
         if (!par_add_capture(ps, bound_loc->name, bound_loc->type, false)) return false;
     }
 
@@ -3720,9 +3637,8 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
      *      read-only, or be a pure reduction target. ---- */
     for (uint32_t p = body_pos; p < body_end; p++) {
         if (g_cf.tokens[p].kind != TOK_IDENT) continue;
-        char nm[48];
-        tok_ident_str(&g_cf.tokens[p], nm, sizeof(nm));
-        if (strcmp(nm, iv_name) == 0) continue;
+        CfStr nm = tok_name(&g_cf.tokens[p]);
+        if (cf_str_eq(nm, iv_name)) continue;
         if (par_decls_name(body_pos, body_end, nm)) continue;   /* body-local */
         int li = find_local(nm);
         if (li < 0) continue;                                   /* global / function */
@@ -3753,7 +3669,8 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     int cid = (int)g_cf.core_count++;
     IPCore *pc = &g_cf.cores[cid];
     memset(pc, 0, sizeof(*pc));
-    snprintf(pc->name, 63, "__cf_par_%u", s_par_site_count);
+    snprintf(pc->name, sizeof(pc->name), "__cf_par_%u", s_par_site_count);
+    sym_index_add(SYM_CORE, cid, cf_str_cstr(pc->name));
     pc->ret_type   = make_type(TY_I64);
     pc->num_params = 3;
     pc->param_types[0] = make_type(TY_I64);
@@ -3848,11 +3765,10 @@ static bool par_body_unrollable(uint32_t s, uint32_t e) {
             tk == TOK_KW_BREAK || tk == TOK_KW_CONTINUE || tk == TOK_KW_GOTO ||
             tk == TOK_KW_RETURN) return false;                 /* not straight-line */
         if (tk == TOK_IDENT && p + 1 < e && g_cf.tokens[p + 1].kind == TOK_LPAREN) {
-            char nm[48];
-            tok_ident_str(&g_cf.tokens[p], nm, sizeof(nm));
+            CfStr nm = tok_name(&g_cf.tokens[p]);
             /* only intrinsics that become pure ops, never a real call */
-            if (strcmp(nm, "sqrt") && strcmp(nm, "fabs") && strcmp(nm, "floor") &&
-                strcmp(nm, "abs")) return false;
+            if (!cf_str_eq(nm, CF_STR_LIT("sqrt")) && !cf_str_eq(nm, CF_STR_LIT("fabs")) && !cf_str_eq(nm, CF_STR_LIT("floor")) &&
+                !cf_str_eq(nm, CF_STR_LIT("abs"))) return false;
         }
     }
     return true;
@@ -3984,15 +3900,14 @@ static void par_prescan_escaped(uint32_t s, uint32_t e) {
     for (uint32_t p = s; p + 1 < e; p++) {
         if (g_cf.tokens[p].kind != TOK_AMP) continue;
         if (g_cf.tokens[p + 1].kind != TOK_IDENT) continue;
-        char name[48];
-        tok_ident_str(&g_cf.tokens[p + 1], name, sizeof(name));
+        CfStr name = tok_name(&g_cf.tokens[p + 1]);
         if (is_escaped_name(name)) continue;
-        if (s_escaped_count < 64) strncpy(s_escaped_names[s_escaped_count++], name, 47);
+        if (s_escaped_count < 64) s_escaped_names[s_escaped_count++] = name;
     }
 }
 
 /* Append one local to the outlined core (params and captures are locals here). */
-static LocalVar *par_new_local(const char *name, CType ty) {
+static LocalVar *par_new_local(CfStr name, CType ty) {
     if (s_local_count >= MAX_LOCALS) cf_die(0, "parallel region: too many locals");
     if (s_cur_core->num_locals >= MAX_LOCALS) cf_die(0, "parallel region: too many flip-flops");
     uint16_t slot = s_cur_core->num_locals++;
@@ -4003,7 +3918,7 @@ static LocalVar *par_new_local(const char *name, CType ty) {
     cf_flop_count(s_cur_core, is_fp);
     LocalVar *lv = &s_locals[s_local_count++];
     memset(lv, 0, sizeof(*lv));
-    strncpy(lv->name, name, 47);
+    lv->name = name;
     lv->type       = ty;
     lv->slot       = slot;
     lv->on_stack   = 0;
@@ -4038,9 +3953,9 @@ static void synth_parallel_sites(void) {
 
         par_prescan_escaped(ps->body_pos, ps->body_end);
 
-        par_new_local("__cf_chunk",   make_type(TY_I64));
-        par_new_local("__cf_nchunks", make_type(TY_I64));
-        LocalVar *lv_ctx = par_new_local("__cf_ctx", make_type(TY_VOID));
+        par_new_local(CF_STR_LIT("__cf_chunk"),   make_type(TY_I64));
+        par_new_local(CF_STR_LIT("__cf_nchunks"), make_type(TY_I64));
+        LocalVar *lv_ctx = par_new_local(CF_STR_LIT("__cf_ctx"), make_type(TY_VOID));
         lv_ctx->type.ptr_depth = 1;
         uint16_t ctx_slot = lv_ctx->slot;
 
@@ -4152,7 +4067,7 @@ static void synth_parallel_sites(void) {
 }
 
 static bool try_synth_simd_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
-                               const char *iv_name, LocalVar *iv_loc,
+                               CfStr iv_name, LocalVar *iv_loc,
                                bool bound_is_const, int64_t bound_c, LocalVar *bound_loc) {
     if (g_cf.cli_flags & CLI_VERILOG) return false;
     if (g_cf.target_arch == ARCH_RV64) return false; /* RV64IMAFD baseline: scalar/unrolled path */
@@ -4162,11 +4077,11 @@ static bool try_synth_simd_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
     uint32_t in_len = (in_e > in_s) ? (in_e - in_s) : 0;
     if (in_len < 6 || g_cf.tokens[in_e - 1].kind != TOK_SEMI) return false;
 
-    char n0[48], n1[48], n2[48];
+    CfStr n0, n1, n2;
 
     /* --- V1: 64B/iter SIMD Fill: dst[iv] = const_or_var; --- */
     if ((in_len == 6 || in_len == 7) &&
-        tok_is_arr_iv(in_s, iv_name, n0, sizeof(n0)) &&
+        tok_is_arr_iv(in_s, iv_name, &n0) &&
         g_cf.tokens[in_s + 4].kind == TOK_ASSIGN) {
         SimdArr dst;
         if (resolve_simd_arr(n0, iv_loc, bound_loc, &dst)) {
@@ -4183,7 +4098,7 @@ static bool try_synth_simd_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
             } else if (in_len == 6 && g_cf.tokens[in_s + 5].kind == TOK_FLOAT && is_fp_arr) {
                 memcpy(&fp_c, &g_cf.tokens[in_s + 5].val, 8); ok_val = true;
             } else if (in_len == 6 && g_cf.tokens[in_s + 5].kind == TOK_IDENT) {
-                tok_ident_str(&g_cf.tokens[in_s + 5], n1, sizeof(n1));
+                n1 = tok_name(&g_cf.tokens[in_s + 5]);
                 int vi = find_local(n1);
                 if (vi >= 0 && !s_locals[vi].on_stack && s_locals[vi].type.ptr_depth == 0 &&
                     !s_locals[vi].type.is_array && &s_locals[vi] != iv_loc && &s_locals[vi] != bound_loc) {
@@ -4260,8 +4175,8 @@ static bool try_synth_simd_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
 
     /* --- V2 & V3: 64B/iter SIMD Copy (`dst[iv] = src[iv]`) or In-Place Op (`dst[iv] op= src[iv]`) --- */
     if (in_len == 10 &&
-        tok_is_arr_iv(in_s, iv_name, n0, sizeof(n0)) &&
-        tok_is_arr_iv(in_s + 5, iv_name, n1, sizeof(n1))) {
+        tok_is_arr_iv(in_s, iv_name, &n0) &&
+        tok_is_arr_iv(in_s + 5, iv_name, &n1)) {
         uint16_t aop = g_cf.tokens[in_s + 4].kind;
         SimdArr dst, src;
         if (resolve_simd_arr(n0, iv_loc, bound_loc, &dst) &&
@@ -4348,12 +4263,12 @@ static bool try_synth_simd_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
 
     /* --- V4a: 32B/iter SIMD SAXPY: y[iv] += a * x[iv]; --- */
     if (in_len == 12 &&
-        tok_is_arr_iv(in_s, iv_name, n0, sizeof(n0)) &&
+        tok_is_arr_iv(in_s, iv_name, &n0) &&
         g_cf.tokens[in_s + 4].kind == TOK_PLUSEQ &&
         g_cf.tokens[in_s + 5].kind == TOK_IDENT &&
         g_cf.tokens[in_s + 6].kind == TOK_STAR &&
-        tok_is_arr_iv(in_s + 7, iv_name, n1, sizeof(n1))) {
-        tok_ident_str(&g_cf.tokens[in_s + 5], n2, sizeof(n2));
+        tok_is_arr_iv(in_s + 7, iv_name, &n1)) {
+        n2 = tok_name(&g_cf.tokens[in_s + 5]);
         SimdArr y_arr, x_arr;
         int ai = find_local(n2);
         if (ai >= 0 && !s_locals[ai].on_stack && ty_is_float(s_locals[ai].type) &&
@@ -4430,11 +4345,11 @@ static bool try_synth_simd_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
     if ((in_len == 7 || in_len == 12) &&
         g_cf.tokens[in_s].kind == TOK_IDENT &&
         g_cf.tokens[in_s + 1].kind == TOK_PLUSEQ &&
-        tok_is_arr_iv(in_s + 2, iv_name, n0, sizeof(n0))) {
+        tok_is_arr_iv(in_s + 2, iv_name, &n0)) {
         bool is_dot = (in_len == 12 && g_cf.tokens[in_s + 6].kind == TOK_STAR &&
-                       tok_is_arr_iv(in_s + 7, iv_name, n1, sizeof(n1)));
+                       tok_is_arr_iv(in_s + 7, iv_name, &n1));
         if (in_len == 7 || is_dot) {
-            tok_ident_str(&g_cf.tokens[in_s], n2, sizeof(n2));
+            n2 = tok_name(&g_cf.tokens[in_s]);
             int ai = find_local(n2);
             SimdArr a_arr, b_arr;
             if (ai >= 0 && !s_locals[ai].on_stack && s_locals[ai].type.ptr_depth == 0 &&
@@ -4669,17 +4584,16 @@ static void synth_branch_true_or(uint32_t true_lbl) {
     }
 }
 
-static uint32_t get_or_alloc_user_label(const char *name, bool mark_def) {
+static uint32_t get_or_alloc_user_label(CfStr name, bool mark_def) {
     for (uint32_t i = 0; i < s_user_lbl_count; i++) {
-        if (strcmp(s_user_lbls[i].name, name) == 0) {
+        if (cf_str_eq(s_user_lbls[i].name, name)) {
             if (mark_def) s_user_lbls[i].defined = 1;
             return s_user_lbls[i].lbl_id;
         }
     }
     if (s_user_lbl_count >= 64) cf_die((int)cur_line(), "too many goto labels in function");
     UserLabel *ul = &s_user_lbls[s_user_lbl_count++];
-    strncpy(ul->name, name, 47);
-    ul->name[47] = '\0';
+    ul->name = name;
     ul->lbl_id   = alloc_label();
     ul->defined  = mark_def ? 1 : 0;
     return ul->lbl_id;
@@ -4703,8 +4617,7 @@ static void synth_stmt(void) {
 
     /* User label: `ident: stmt` */
     if (k == TOK_IDENT && g_cf.tokens[s_pos + 1].kind == TOK_COLON) {
-        char lname[48];
-        tok_ident_str(cur_tok(), lname, sizeof(lname));
+        CfStr lname = tok_name(cur_tok());
         s_pos += 2;
         flush_and_invalidate_flops();
         emit_label(get_or_alloc_user_label(lname, true));
@@ -4718,8 +4631,7 @@ static void synth_stmt(void) {
     if (k == TOK_KW_GOTO) {
         s_pos++;
         if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected label name after goto");
-        char lname[48];
-        tok_ident_str(cur_tok(), lname, sizeof(lname));
+        CfStr lname = tok_name(cur_tok());
         s_pos++;
         expect_tok(TOK_SEMI, "';' after goto");
         uint32_t lid = get_or_alloc_user_label(lname, false);
@@ -4740,7 +4652,7 @@ static void synth_stmt(void) {
         }
         /* Check for direct self-tail-call: return <cur_core_name>(args); */
         if (peek_kind() == TOK_IDENT &&
-            tok_is_ident_eq(cur_tok(), s_cur_core->name) &&
+            tok_is_ident_eq(cur_tok(), symbol_name(SYM_CORE, s_cur_core_id)) &&
             g_cf.tokens[s_pos + 1].kind == TOK_LPAREN &&
             s_cur_core->local_mem_bytes == 0 &&
             !ty_is_struct(s_cur_core->ret_type)) {
@@ -4780,7 +4692,7 @@ static void synth_stmt(void) {
                 }
                 expect_tok(TOK_RPAREN, "')'");
                 expect_tok(TOK_SEMI, "';'");
-                check_call_arity((int)cur_line(), s_cur_core->name, (unsigned)nargs,
+                check_call_arity((int)cur_line(), symbol_name(SYM_CORE, s_cur_core_id), (unsigned)nargs,
                                  s_cur_core->num_params, s_cur_core->is_variadic != 0);
                 /* Index with `i < num_params`, not `i < nargs`: param_types has
                  * 16 slots while nargs reaches MAX_CALL_ARGS(64), so a variadic
@@ -5054,7 +4966,7 @@ static void synth_stmt(void) {
         /* Parallelization facts stashed for the generic lowering path below. */
         int par_unroll_lanes = g_cf.par_threads;
         LocalVar *par_iv_loc = NULL, *par_bound_loc = NULL;
-        char      par_iv_name[48] = {0};
+        CfStr     par_iv_name = {0};
         int64_t   par_init_c = 0, par_step_c = 0, par_bound_c = 0;
         bool      par_bound_const = false, par_eligible = false;
 
@@ -5077,15 +4989,14 @@ static void synth_stmt(void) {
         /* Check if init was a simple constant assignment to iv: [type] iv = [-]INT ; */
         bool has_const_init = false;
         int64_t init_c0 = 0;
-        char init_iv_name[48];
-        init_iv_name[0] = '\0';
+        CfStr init_iv_name = {0};
         if (init_end >= init_start + 4 && g_cf.tokens[init_end - 1].kind == TOK_SEMI) {
             uint32_t eq_p = init_end - 1;
             if (init_end >= init_start + 4 &&
                 g_cf.tokens[init_end - 2].kind == TOK_INT &&
                 g_cf.tokens[init_end - 3].kind == TOK_ASSIGN &&
                 g_cf.tokens[init_end - 4].kind == TOK_IDENT) {
-                tok_ident_str(&g_cf.tokens[init_end - 4], init_iv_name, sizeof(init_iv_name));
+                init_iv_name = tok_name(&g_cf.tokens[init_end - 4]);
                 init_c0 = g_cf.tokens[init_end - 2].val;
                 has_const_init = true;
             } else if (init_end >= init_start + 5 &&
@@ -5093,7 +5004,7 @@ static void synth_stmt(void) {
                        g_cf.tokens[init_end - 3].kind == TOK_MINUS &&
                        g_cf.tokens[init_end - 4].kind == TOK_ASSIGN &&
                        g_cf.tokens[init_end - 5].kind == TOK_IDENT) {
-                tok_ident_str(&g_cf.tokens[init_end - 5], init_iv_name, sizeof(init_iv_name));
+                init_iv_name = tok_name(&g_cf.tokens[init_end - 5]);
                 init_c0 = -g_cf.tokens[init_end - 2].val;
                 has_const_init = true;
             }
@@ -5133,20 +5044,19 @@ static void synth_stmt(void) {
             g_cf.tokens[cond_pos + 1].kind == TOK_LT &&
             s_cur_core->num_locals + 4 < MAX_LOCALS &&
             g_cf.node_count + 1024 < MAX_NODES) {
-            char iv_name[48];
-            tok_ident_str(&g_cf.tokens[cond_pos], iv_name, sizeof(iv_name));
+            CfStr iv_name = tok_name(&g_cf.tokens[cond_pos]);
             int iv_idx = find_local(iv_name);
             LocalVar *iv_loc = (iv_idx >= 0) ? &s_locals[iv_idx] : NULL;
 
             bool bound_is_const = false, bound_is_var = false;
             int64_t bound_c = 0;
-            char bound_name[48]; bound_name[0] = '\0';
+            CfStr bound_name = {0};
             LocalVar *bound_loc = NULL;
             if (g_cf.tokens[cond_pos + 2].kind == TOK_INT) {
                 bound_is_const = true;
                 bound_c = g_cf.tokens[cond_pos + 2].val;
             } else if (g_cf.tokens[cond_pos + 2].kind == TOK_IDENT) {
-                tok_ident_str(&g_cf.tokens[cond_pos + 2], bound_name, sizeof(bound_name));
+                bound_name = tok_name(&g_cf.tokens[cond_pos + 2]);
                 int b_idx = find_local(bound_name);
                 bound_loc = (b_idx >= 0) ? &s_locals[b_idx] : NULL;
                 if (is_unroll_int_var(bound_loc) && bound_loc != iv_loc) bound_is_var = true;
@@ -5154,7 +5064,7 @@ static void synth_stmt(void) {
 
             bool step_is_const = false, step_is_var = false;
             int64_t step_c = 0;
-            char step_name[48]; step_name[0] = '\0';
+            CfStr step_name = {0};
             LocalVar *step_loc = NULL;
             uint32_t step_len = step_end - step_pos;
             if (step_len == 2 &&
@@ -5169,7 +5079,7 @@ static void synth_stmt(void) {
                     step_is_const = true;
                     step_c = g_cf.tokens[step_pos + 2].val;
                 } else if (g_cf.tokens[step_pos + 2].kind == TOK_IDENT) {
-                    tok_ident_str(&g_cf.tokens[step_pos + 2], step_name, sizeof(step_name));
+                    step_name = tok_name(&g_cf.tokens[step_pos + 2]);
                     int s_idx = find_local(step_name);
                     step_loc = (s_idx >= 0) ? &s_locals[s_idx] : NULL;
                     if (is_unroll_int_var(step_loc) && step_loc != iv_loc) step_is_var = true;
@@ -5186,7 +5096,7 @@ static void synth_stmt(void) {
                          !ident_modified_in_tokens(body_pos, body_end, iv_name) &&
                          (!bound_is_var || !ident_modified_in_tokens(body_pos, body_end, bound_name)) &&
                          (!step_is_var  || !ident_modified_in_tokens(body_pos, body_end, step_name));
-            bool const_init_match = has_const_init && strcmp(init_iv_name, iv_name) == 0;
+            bool const_init_match = has_const_init && cf_str_eq(init_iv_name, iv_name);
             uint32_t body_len = body_end - body_pos;
 
             /* Record parallelizability for the generic path (after the fast paths). */
@@ -5201,7 +5111,7 @@ static void synth_stmt(void) {
                 par_step_c      = step_c;
                 par_bound_c     = bound_c;
                 par_bound_const = bound_is_const;
-                strncpy(par_iv_name, iv_name, 47);
+                par_iv_name = iv_name;
             }
 
             /* Case A: Full unroll tiny constant-trip loops (1..4 trips, e.g. 3D/4D vectors/spheres) */
@@ -5375,8 +5285,7 @@ static void synth_stmt(void) {
                     g_cf.tokens[in_s + 3].kind == TOK_RBRACK &&
                     g_cf.tokens[in_s + 4].kind == TOK_ASSIGN &&
                     g_cf.tokens[in_e - 1].kind == TOK_SEMI) {
-                    char p_name[48];
-                    tok_ident_str(&g_cf.tokens[in_s], p_name, sizeof(p_name));
+                    CfStr p_name = tok_name(&g_cf.tokens[in_s]);
                     int p_idx = find_local(p_name);
                     LocalVar *ptr_loc = (p_idx >= 0) ? &s_locals[p_idx] : NULL;
                     bool val_is_c = false, val_is_v = false;
@@ -5390,8 +5299,7 @@ static void synth_stmt(void) {
                         val_is_c = true;
                         val_c = -g_cf.tokens[in_s + 6].val;
                     } else if (in_len == 6 && g_cf.tokens[in_s + 5].kind == TOK_IDENT) {
-                        char v_name[48];
-                        tok_ident_str(&g_cf.tokens[in_s + 5], v_name, sizeof(v_name));
+                        CfStr v_name = tok_name(&g_cf.tokens[in_s + 5]);
                         int v_idx = find_local(v_name);
                         val_loc = (v_idx >= 0) ? &s_locals[v_idx] : NULL;
                         if (is_unroll_int_var(val_loc) && val_loc != iv_loc) val_is_v = true;
@@ -5611,9 +5519,8 @@ static void synth_stmt(void) {
                     tok_is_ident_eq(&g_cf.tokens[in_s + 4], iv_name) &&
                     g_cf.tokens[in_s + 5].kind == TOK_RBRACK &&
                     g_cf.tokens[in_s + 6].kind == TOK_SEMI) {
-                    char a_name[48], p_name[48];
-                    tok_ident_str(&g_cf.tokens[in_s], a_name, sizeof(a_name));
-                    tok_ident_str(&g_cf.tokens[in_s + 2], p_name, sizeof(p_name));
+                    CfStr a_name = tok_name(&g_cf.tokens[in_s]);
+                    CfStr p_name = tok_name(&g_cf.tokens[in_s + 2]);
                     int a_idx = find_local(a_name);
                     int p_idx = find_local(p_name);
                     LocalVar *acc_loc = (a_idx >= 0) ? &s_locals[a_idx] : NULL;
@@ -6130,10 +6037,9 @@ static void prescan_escaped_locals(uint32_t body_tok) {
                              prev != TOK_FLOAT && prev != TOK_RBRACK);
             if (prev == TOK_RPAREN) is_unary = parens_are_cast(p - 1);
             if (is_unary && s_escaped_count < 64) {
-                char name[48];
-                tok_ident_str(&g_cf.tokens[p + 1], name, sizeof(name));
+                CfStr name = tok_name(&g_cf.tokens[p + 1]);
                 if (!is_escaped_name(name)) {
-                    strncpy(s_escaped_names[s_escaped_count++], name, 47);
+                    s_escaped_names[s_escaped_count++] = name;
                 }
             }
         }
@@ -6145,16 +6051,16 @@ static void prescan_escaped_locals(uint32_t body_tok) {
  * Two-Pass Top-Level Translation Unit Synthesizer
  * ============================================================================ */
 static void register_builtin_typedefs(void) {
-    add_typedef("int8_t",    make_type(TY_I8));
-    add_typedef("uint8_t",   make_type(TY_U8));
-    add_typedef("int16_t",   make_type(TY_I16));
-    add_typedef("uint16_t",  make_type(TY_U16));
-    add_typedef("int32_t",   make_type(TY_I32));
-    add_typedef("uint32_t",  make_type(TY_U32));
-    add_typedef("int64_t",   make_type(TY_I64));
-    add_typedef("uint64_t",  make_type(TY_U64));
-    add_typedef("size_t",    make_type(TY_U64));
-    add_typedef("ssize_t",   make_type(TY_I64));
+    add_typedef(CF_STR_LIT("int8_t"),    make_type(TY_I8));
+    add_typedef(CF_STR_LIT("uint8_t"),   make_type(TY_U8));
+    add_typedef(CF_STR_LIT("int16_t"),   make_type(TY_I16));
+    add_typedef(CF_STR_LIT("uint16_t"),  make_type(TY_U16));
+    add_typedef(CF_STR_LIT("int32_t"),   make_type(TY_I32));
+    add_typedef(CF_STR_LIT("uint32_t"),  make_type(TY_U32));
+    add_typedef(CF_STR_LIT("int64_t"),   make_type(TY_I64));
+    add_typedef(CF_STR_LIT("uint64_t"),  make_type(TY_U64));
+    add_typedef(CF_STR_LIT("size_t"),    make_type(TY_U64));
+    add_typedef(CF_STR_LIT("ssize_t"),   make_type(TY_I64));
     /* Declaration-only placeholder: it exists so that prototypes taking a
      * va_list (printf-family wrappers) parse.  Reading one (va_start/va_arg)
      * is still unsupported and is diagnosed at the call site; see §M1 in
@@ -6165,12 +6071,12 @@ static void register_builtin_typedefs(void) {
     {
         CType vaptr = make_type(TY_I8);
         vaptr.ptr_depth = 1;
-        add_typedef("va_list", vaptr);
-        add_typedef("__builtin_va_list", vaptr);
+        add_typedef(CF_STR_LIT("va_list"), vaptr);
+        add_typedef(CF_STR_LIT("__builtin_va_list"), vaptr);
     }
-    add_typedef("ptrdiff_t", make_type(TY_I64));
-    add_typedef("intptr_t",  make_type(TY_I64));
-    add_typedef("uintptr_t", make_type(TY_U64));
+    add_typedef(CF_STR_LIT("ptrdiff_t"), make_type(TY_I64));
+    add_typedef(CF_STR_LIT("intptr_t"),  make_type(TY_I64));
+    add_typedef(CF_STR_LIT("uintptr_t"), make_type(TY_U64));
 }
 
 static void record_glob_init(uint32_t off, uint8_t mk, int64_t val) {
@@ -6223,14 +6129,13 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
         }
         if (peek_kind() == TOK_AMP) s_pos++;
         if (peek_kind() == TOK_IDENT) {
-            char fn[64];
-            tok_ident_str(cur_tok(), fn, sizeof(fn));
+            CfStr fn = tok_link_name(cur_tok());
             /* A definition in this TU wins over a header's `extern` decl:
              * `extern int t[];` + `int t[] = {...};` must resolve locally. */
-            int gid = find_global(fn);
-            int cid = (gid < 0) ? find_core(fn) : -1;
+            int gid = find_symbol(SYM_GLOBAL, fn);
+            int cid = (gid < 0) ? find_symbol(SYM_CORE, fn) : -1;
             if (cid >= 0) { s_pos++; record_glob_sym_init(off, 1, (int16_t)cid); return; }
-            int xid = (gid < 0) ? find_extern(fn) : -1;
+            int xid = (gid < 0) ? find_symbol(SYM_EXTERN, fn) : -1;
             if (xid >= 0) { s_pos++; record_glob_sym_init(off, 2, (int16_t)xid); return; }
             /* Address of another global/static object (`&cfg` or `array`).
              * Recorded as a data-arena offset; globals may exceed 32 KB, so
@@ -6317,15 +6222,11 @@ static void parse_glob_init_into(uint32_t data_off, CType *ty) {
             if (peek_kind() == TOK_DOT) {
                 s_pos++;
                 if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected field name after '.'");
-                char fname[48];
-                tok_ident_str(cur_tok(), fname, sizeof(fname));
+                CfStr fname = tok_name(cur_tok());
                 s_pos++;
                 expect_tok(TOK_ASSIGN, "'=' after field designator");
-                int found = -1;
-                for (uint16_t k = 0; k < sd->num_fields; k++) {
-                    if (strcmp(sd->fields[k].name, fname) == 0) { found = k; break; }
-                }
-                if (found < 0) cf_die((int)cur_line(), "struct/union '%s' has no field '%s'", sd->name, fname);
+                int found = find_field(sd, fname);
+                if (found < 0) cf_die((int)cur_line(), "struct/union '%s' has no field '%.*s'", sd->name, CF_STR_FMT(fname));
                 fi = (uint16_t)found;
             }
             if (fi >= sd->num_fields) cf_die((int)cur_line(), "excess elements in struct initializer");
@@ -6383,14 +6284,14 @@ static void parse_typedef_decl(void) {
     s_pos++; /* 'typedef' */
     CType base = parse_type_spec(NULL, NULL);
     while (peek_kind() == TOK_STAR) { s_pos++; base.ptr_depth++; }
-    char alias[48];
+    CfStr alias;
     if (is_fn_ptr_declarator()) {
         CType fpt;
-        try_parse_fn_ptr_decl(base, alias, sizeof(alias), &fpt);
+        try_parse_fn_ptr_decl(base, &alias, SHORT_NAME_MAX, &fpt);
         base = fpt;
     } else {
         if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected typedef alias name");
-        tok_ident_str(cur_tok(), alias, sizeof(alias));
+        alias = tok_name(cur_tok());
         s_pos++;
         /* typedef int Row[4]; typedef int Grid[3][4]; */
         if (peek_kind() == TOK_LBRACK) {
@@ -6459,16 +6360,16 @@ void cf_synth_program(void) {
             ty.ptr_depth++;
             while (peek_kind() == TOK_KW_CONST || peek_kind() == TOK_KW_RESTRICT) s_pos++;
         }
-        char name[64];
+        CfStr name;
         bool is_fn_ptr_var = false;
         if (is_fn_ptr_declarator()) {
             CType fpt;
-            try_parse_fn_ptr_decl(ty, name, sizeof(name), &fpt);
+            try_parse_fn_ptr_decl(ty, &name, LINK_NAME_MAX, &fpt);
             ty = fpt;
             is_fn_ptr_var = true;
         } else {
             if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected declaration identifier");
-            tok_ident_str(cur_tok(), name, sizeof(name));
+            name = tok_link_name(cur_tok());
             s_pos++;
         }
 
@@ -6476,7 +6377,7 @@ void cf_synth_program(void) {
             /* Function prototype or definition */
             s_pos++;
             CType ptypes[16];
-            char  pnames[16][48];
+            CfStr pnames[16];
             uint8_t nparams = 0;
             bool is_va = false;
 
@@ -6491,18 +6392,15 @@ void cf_synth_program(void) {
                         pt.ptr_depth++;
                         while (peek_kind() == TOK_KW_CONST || peek_kind() == TOK_KW_RESTRICT) s_pos++;
                     }
-                    /* Bound before the first pnames[]/ptypes[] write: the check
-                     * used to sit after them, so the 17th parameter wrote 48
-                     * bytes past pnames[16] and only then reported the error. */
                     if (nparams >= 16) cf_die((int)cur_line(), "too many parameters (max 16)");
-                    pnames[nparams][0] = '\0';
+                    pnames[nparams] = (CfStr){0};
                     if (is_fn_ptr_declarator()) {
                         CType fpt;
-                        try_parse_fn_ptr_decl(pt, pnames[nparams], 48, &fpt);
+                        try_parse_fn_ptr_decl(pt, &pnames[nparams], SHORT_NAME_MAX, &fpt);
                         pt = fpt;
                     } else {
                         if (peek_kind() == TOK_IDENT) {
-                            tok_ident_str(cur_tok(), pnames[nparams], 48);
+                            pnames[nparams] = tok_name(cur_tok());
                             s_pos++;
                         }
                         if (peek_kind() == TOK_LBRACK) {
@@ -6539,27 +6437,29 @@ void cf_synth_program(void) {
                 s_pos++;
                 /* Prototype: register as extern if marked extern (or until defined) */
                 if (is_ext || is_va) {
-                    int eid = find_extern(name);
+                    int eid = find_symbol(SYM_EXTERN, name);
                     if (eid < 0) {
                         if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
                         eid = (int)g_cf.extern_count++;
+                        sym_index_add(SYM_EXTERN, eid, name);
                     }
                     ExternFn *ef = &g_cf.externs[eid];
                     memset(ef, 0, sizeof(*ef));
-                    strncpy(ef->name, name, 63);
+                    cf_str_terminate(ef->name, name);
                     ef->ret_type    = ty;
                     ef->num_params  = nparams;
                     ef->is_variadic = is_va ? 1 : 0;
                     for (uint8_t i = 0; i < nparams; i++) ef->param_types[i] = ptypes[i];
                 } else {
                     /* Forward declaration of internal function */
-                    int cid = find_core(name);
+                    int cid = find_symbol(SYM_CORE, name);
                     if (cid < 0) {
                         if (g_cf.core_count >= MAX_CORES) cf_die((int)cur_line(), "too many functions");
                         cid = (int)g_cf.core_count++;
                         IPCore *c = &g_cf.cores[cid];
                         memset(c, 0, sizeof(*c));
-                        strncpy(c->name, name, 63);
+                        cf_str_terminate(c->name, name);
+                        sym_index_add(SYM_CORE, cid, name);
                         c->ret_type    = ty;
                         c->num_params  = nparams;
                         c->is_variadic = is_va ? 1 : 0;
@@ -6568,14 +6468,15 @@ void cf_synth_program(void) {
                     }
                 }
             } else if (peek_kind() == TOK_LBRACE) {
-                int cid = find_core(name);
+                int cid = find_symbol(SYM_CORE, name);
                 if (cid < 0) {
                     if (g_cf.core_count >= MAX_CORES) cf_die((int)cur_line(), "too many functions");
                     cid = (int)g_cf.core_count++;
+                    sym_index_add(SYM_CORE, cid, name);
                 }
                 IPCore *c = &g_cf.cores[cid];
                 memset(c, 0, sizeof(*c));
-                strncpy(c->name, name, 63);
+                cf_str_terminate(c->name, name);
                 c->ret_type    = ty;
                 c->num_params  = nparams;
                 c->is_variadic = is_va ? 1 : 0;
@@ -6583,14 +6484,14 @@ void cf_synth_program(void) {
                 c->is_static  = is_stat ? 1 : 0;
                 for (uint8_t i = 0; i < nparams; i++) c->param_types[i] = ptypes[i];
 
-                if (strcmp(name, "main") == 0 || strcmp(name, "kmain") == 0) {
+                if (cf_str_eq(name, CF_STR_LIT("main")) || cf_str_eq(name, CF_STR_LIT("kmain"))) {
                     g_cf.main_core_id = cid;
                 }
 
                 FuncBodyInfo *fb = &s_func_bodies[s_func_body_count++];
                 fb->core_id  = cid;
                 fb->body_tok = s_pos;
-                for (uint8_t i = 0; i < nparams; i++) strncpy(fb->param_names[i], pnames[i], 47);
+                memcpy(fb->param_names, pnames, nparams * sizeof(pnames[0]));
 
                 /* Skip balanced { ... } body */
                 int depth = 0;
@@ -6632,16 +6533,19 @@ void cf_synth_program(void) {
                     ty = base;
                     while (peek_kind() == TOK_STAR) { s_pos++; ty.ptr_depth++; }
                     if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected global name");
-                    tok_ident_str(cur_tok(), name, sizeof(name));
+                    name = tok_link_name(cur_tok());
                     s_pos++;
                     continue;
                 }
                 break;
             }
 
-            GlobalVar *gv = &g_cf.globals[g_cf.global_count++];
+            uint32_t gi = g_cf.global_count++;
+            GlobalVar *gv = &g_cf.globals[gi];
             memset(gv, 0, sizeof(*gv));
-            strncpy(gv->name, name, 47);
+            CfStr global_name = cf_str_clip(name, SHORT_NAME_MAX);
+            cf_str_terminate(gv->name, global_name);
+            sym_index_add(SYM_GLOBAL, gi, global_name);
             gv->is_static = is_stat ? 1 : 0;
 
             /* Parse optional initializer first if unsized array `int a[] = {1,2,3};` */
@@ -6668,11 +6572,11 @@ void cf_synth_program(void) {
                 while (peek_kind() == TOK_STAR) { s_pos++; ty.ptr_depth++; }
                 if (is_fn_ptr_declarator()) {
                     CType fpt;
-                    try_parse_fn_ptr_decl(ty, name, sizeof(name), &fpt);
+                    try_parse_fn_ptr_decl(ty, &name, LINK_NAME_MAX, &fpt);
                     ty = fpt;
                 } else {
                     if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected global name");
-                    tok_ident_str(cur_tok(), name, sizeof(name));
+                    name = tok_link_name(cur_tok());
                     s_pos++;
                 }
                 continue;
@@ -6686,13 +6590,15 @@ void cf_synth_program(void) {
      * REMAP their call sites: a call node still referencing an undefined core
      * has no emitted body to branch to -- it silently branched to garbage. */
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
-        if (g_cf.cores[i].is_defined || find_extern(g_cf.cores[i].name) >= 0)
+        if (g_cf.cores[i].is_defined || find_symbol(SYM_EXTERN, symbol_name(SYM_CORE, i)) >= 0)
             continue;
         if (g_cf.extern_count >= MAX_EXTERNS) continue;
         {
-            ExternFn *ef = &g_cf.externs[g_cf.extern_count++];
+            uint32_t eid = g_cf.extern_count++;
+            ExternFn *ef = &g_cf.externs[eid];
             memset(ef, 0, sizeof(*ef));
-            strncpy(ef->name, g_cf.cores[i].name, 63);
+            cf_str_terminate(ef->name, symbol_name(SYM_CORE, i));
+            sym_index_add(SYM_EXTERN, eid, symbol_name(SYM_CORE, i));
             ef->ret_type   = g_cf.cores[i].ret_type;
             ef->num_params = g_cf.cores[i].num_params;
             for (uint8_t p = 0; p < ef->num_params; p++) ef->param_types[p] = g_cf.cores[i].param_types[p];
@@ -6705,7 +6611,7 @@ void cf_synth_program(void) {
             if (n->imm < 0 || (uint32_t)n->imm >= g_cf.core_count) continue;
             if (g_cf.cores[n->imm].is_defined) continue;
             {
-                int ei = find_extern(g_cf.cores[n->imm].name);
+                int ei = find_symbol(SYM_EXTERN, symbol_name(SYM_CORE, n->imm));
                 if (ei >= 0) {
                     n->op = OP_EXTERN_CALL;   /* extern tail == plain call + epilogue */
                     n->imm = (uint16_t)ei;
@@ -6746,8 +6652,7 @@ void cf_synth_program(void) {
             cf_flop_count(s_cur_core, is_fp);
 
             LocalVar *lv = &s_locals[s_local_count++];
-            strncpy(lv->name, fb->param_names[p], 47);
-            lv->name[47]    = '\0';
+            lv->name = fb->param_names[p];
             lv->type        = pty;
             lv->scope_depth = 0;
             lv->global_idx  = -1;
@@ -6784,8 +6689,8 @@ void cf_synth_program(void) {
 
         for (uint32_t ul = 0; ul < s_user_lbl_count; ul++) {
             if (!s_user_lbls[ul].defined) {
-                cf_die(0, "undefined goto label '%s' in function '%s'",
-                       s_user_lbls[ul].name, s_cur_core->name);
+                cf_die(0, "undefined goto label '%.*s' in function '%s'",
+                       CF_STR_FMT(s_user_lbls[ul].name), s_cur_core->name);
             }
         }
 
@@ -6811,10 +6716,13 @@ void cf_synth_program(void) {
 
     /* ---- Emit __cf_init_globals core (covers globals + static function locals!) ---- */
     if (s_glob_init_count > 0) {
+        if (g_cf.core_count >= MAX_CORES) cf_die(0, "too many functions for global initializer");
         int icid = (int)g_cf.core_count++;
         IPCore *ic = &g_cf.cores[icid];
         memset(ic, 0, sizeof(*ic));
-        strcpy(ic->name, "__cf_init_globals");
+        CfStr name = CF_STR_LIT("__cf_init_globals");
+        cf_str_terminate(ic->name, name);
+        sym_index_add(SYM_CORE, icid, name);
         ic->ret_type   = make_type(TY_VOID);
         ic->is_defined = 1;
         ic->start_node = g_cf.node_count;
@@ -6869,7 +6777,7 @@ void cf_synth_program(void) {
              * function used to yield that TU's code base. */
             if (n->imm < 0 || n->imm >= (int32_t)g_cf.core_count) continue;
             if (g_cf.cores[n->imm].is_defined) continue;
-            ei = find_extern(g_cf.cores[n->imm].name);
+            ei = find_symbol(SYM_EXTERN, symbol_name(SYM_CORE, n->imm));
             if (ei >= 0) {
                 n->aux = 1;
                 n->imm = (int32_t)ei;
@@ -6879,7 +6787,7 @@ void cf_synth_program(void) {
         if (n->op != OP_CORE_CALL && n->op != OP_CORE_TAIL) continue;
         if (n->imm < 0 || n->imm >= (int32_t)g_cf.core_count) continue;
         if (g_cf.cores[n->imm].is_defined) continue;
-        ei = find_extern(g_cf.cores[n->imm].name);
+        ei = find_symbol(SYM_EXTERN, symbol_name(SYM_CORE, n->imm));
         if (ei >= 0) {
             n->op = OP_EXTERN_CALL;   /* extern tail == plain call + epilogue */
             n->imm = (int32_t)ei;

@@ -12,6 +12,8 @@
 #include <setjmp.h>
 #include <stdio.h>   /* FILE: cf_netlist_dump() */
 
+#include "cf_str.h"
+
 /* --- Static Table Capacities --- */
 #define SRC_BUF_SIZE      1048576   /* 1 MB source / preprocessed buffer */
 #define MAX_TOKENS        131072    /* 128K tokens * 16B = 2 MB */
@@ -490,7 +492,7 @@ static inline bool ty_is_struct(CType t) {
  * Metadata Structs (Struct, Global, Extern, IP Core)
  * ============================================================================ */
 typedef struct {
-    char     name[48];
+    CfStr    name;       /* borrows the current translation unit's pp_buf */
     CType    type;
     uint32_t offset;
 } StructField;

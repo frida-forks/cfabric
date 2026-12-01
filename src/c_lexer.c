@@ -17,13 +17,21 @@
 #include <sys/stat.h>
 
 #define MAX_MACRO_PARAMS 16
+#define MAX_MACRO_ARG_LEN 255
+#define PP_TEXT_CAP 4096
+#define MAX_MACRO_EXP_DEPTH 12
 
 typedef struct {
-    char     name[64];
+    char    text[31];
+    uint8_t len;
+} MacroParam;
+
+typedef struct {
+    char     name[63];
     uint8_t  name_len;
     uint32_t body_off;  /* into s_macro_pool */
     uint32_t body_len;
-    char     params[MAX_MACRO_PARAMS][32];
+    MacroParam params[MAX_MACRO_PARAMS];
     int8_t   num_params; /* -1 = object-like, 0..16 = function-like */
 } MacroDef;
 
@@ -44,17 +52,16 @@ static uint32_t s_macro_count;
 static int32_t s_macro_head[MACRO_HASH_SIZE];
 static int32_t s_macro_next[MAX_MACROS];
 
-static uint32_t macro_hash(const char *name, size_t len) {
-    uint32_t h = 2166136261u;                 /* FNV-1a */
-    for (size_t i = 0; i < len; i++) {
-        h ^= (uint8_t)name[i];
-        h *= 16777619u;
-    }
-    return h & (MACRO_HASH_SIZE - 1u);
+static uint32_t macro_bucket(CfStr name) {
+    return cf_str_hash(name) & (MACRO_HASH_SIZE - 1u);
+}
+
+static uint32_t macro_def_bucket(const MacroDef *m) {
+    return macro_bucket(cf_str(m->name, m->name_len));
 }
 
 static void macro_index_insert(uint32_t idx) {
-    uint32_t b = macro_hash(s_macros[idx].name, s_macros[idx].name_len);
+    uint32_t b = macro_def_bucket(&s_macros[idx]);
     s_macro_next[idx] = s_macro_head[b];
     s_macro_head[b] = (int32_t)idx + 1;
 }
@@ -129,65 +136,56 @@ static void pp_emit_str(const char *s) {
     }
 }
 
-static int find_macro(const char *name, size_t len) {
-    if (len == 0 || len >= sizeof(s_macros[0].name)) return -1;
-    for (int32_t e = s_macro_head[macro_hash(name, len)]; e; e = s_macro_next[e - 1]) {
+static int find_macro(CfStr name) {
+    if (!name.len || name.len > sizeof(s_macros[0].name)) return -1;
+    for (int32_t e = s_macro_head[macro_bucket(name)]; e; e = s_macro_next[e - 1]) {
         const MacroDef *m = &s_macros[e - 1];
-        if (m->name_len == len && memcmp(m->name, name, len) == 0) return e - 1;
+        if (cf_str_eq(cf_str(m->name, m->name_len), name)) return e - 1;
     }
     return -1;
 }
 
-static void define_macro_fn(const char *name, const char *body,
-                            const char params[][32], int nparams) {
-    size_t nlen = strlen(name);
-    if (nlen == 0) return;
-    /* A name too long for the table used to make define_macro_fn() return
-     * silently: the macro was simply never defined and every later use of it
-     * surfaced as "undeclared identifier" far from the #define. */
-    if (nlen >= sizeof(s_macros[0].name))
-        cf_die(0, "macro name too long (%u bytes, max %u)",
-               (unsigned)nlen, (unsigned)sizeof(s_macros[0].name) - 1);
-    int idx = find_macro(name, nlen);
+static void define_macro(CfStr name, CfStr body, const CfStr *params, int nparams) {
+    if (!name.len) return;
+    if (name.len > sizeof(s_macros[0].name))
+        cf_die(0, "macro name too long (%zu bytes, max %zu)", name.len, sizeof(s_macros[0].name));
+    int idx = find_macro(name);
     if (idx < 0) {
         if (s_macro_count >= MAX_MACROS) {
             cf_die(0, "too many #define macros (max %d)", MAX_MACROS);
         }
         idx = (int)s_macro_count++;
-        memcpy(s_macros[idx].name, name, nlen + 1);
-        s_macros[idx].name_len = (uint8_t)nlen;
+        memcpy(s_macros[idx].name, name.ptr, name.len);
+        s_macros[idx].name_len = (uint8_t)name.len;
         macro_index_insert((uint32_t)idx);
     }
-    size_t blen = strlen(body);
-    if (s_macro_pool_used + blen + 1 >= MACRO_POOL_SIZE) {
-        cf_die(0, "macro body pool overflow (%u bytes) while defining '%s'",
-               (unsigned)MACRO_POOL_SIZE, name);
+    if (body.len > MACRO_POOL_SIZE - s_macro_pool_used) {
+        cf_die(0, "macro body pool overflow (%u bytes) while defining '%.*s'",
+               (unsigned)MACRO_POOL_SIZE, CF_STR_FMT(name));
     }
-    s_macros[idx].body_off = s_macro_pool_used;
-    s_macros[idx].body_len = (uint32_t)blen;
-    memcpy(s_macro_pool + s_macro_pool_used, body, blen);
-    s_macro_pool[s_macro_pool_used + blen] = '\0';
-    s_macro_pool_used += (uint32_t)blen + 1;
-    s_macros[idx].num_params = (int8_t)nparams;
-    for (int i = 0; i < nparams && i < MAX_MACRO_PARAMS; i++) {
-        strncpy(s_macros[idx].params[i], params[i], 31);
-        s_macros[idx].params[i][31] = '\0';
+    MacroDef *m = &s_macros[idx];
+    m->body_off = s_macro_pool_used;
+    m->body_len = (uint32_t)body.len;
+    memcpy(s_macro_pool + s_macro_pool_used, body.ptr, body.len);
+    s_macro_pool_used += (uint32_t)body.len;
+    m->num_params = (int8_t)nparams;
+    for (int i = 0; i < nparams; i++) {
+        memcpy(m->params[i].text, params[i].ptr, params[i].len);
+        m->params[i].len = (uint8_t)params[i].len;
     }
 }
 
-static void define_macro(const char *name, const char *body) {
-    define_macro_fn(name, body, NULL, -1);
-}
+#define DEFINE_MACRO(name, body) define_macro(CF_STR_LIT(name), CF_STR_LIT(body), NULL, -1)
 
 static void macro_index_unlink(uint32_t idx) {
-    uint32_t b = macro_hash(s_macros[idx].name, s_macros[idx].name_len);
+    uint32_t b = macro_def_bucket(&s_macros[idx]);
     int32_t *p = &s_macro_head[b];
     while (*p && *p != (int32_t)idx + 1) p = &s_macro_next[*p - 1];
     if (*p) *p = s_macro_next[idx];
 }
 
-static void undef_macro(const char *name) {
-    int idx = find_macro(name, strlen(name));
+static void undef_macro(CfStr name) {
+    int idx = find_macro(name);
     if (idx < 0) return;
     uint32_t last = --s_macro_count;
     macro_index_unlink((uint32_t)idx);
@@ -199,45 +197,45 @@ static void undef_macro(const char *name) {
     }
 }
 
-static void inject_virtual_header(const char *hdr) {
-    if (strcmp(hdr, "stdint.h") == 0 || strcmp(hdr, "stddef.h") == 0 ||
-        strcmp(hdr, "stdbool.h") == 0 || strcmp(hdr, "limits.h") == 0 ||
-        strcmp(hdr, "inttypes.h") == 0) {
+static void inject_virtual_header(CfStr hdr) {
+    if (cf_str_eq(hdr, CF_STR_LIT("stdint.h")) || cf_str_eq(hdr, CF_STR_LIT("stddef.h")) ||
+        cf_str_eq(hdr, CF_STR_LIT("stdbool.h")) || cf_str_eq(hdr, CF_STR_LIT("limits.h")) ||
+        cf_str_eq(hdr, CF_STR_LIT("inttypes.h"))) {
         if (!s_vhdr_seen[0]) {
             s_vhdr_seen[0] = 1;
-            define_macro("INT8_MIN",   "(-128)");
-            define_macro("INT8_MAX",   "127");
-            define_macro("UINT8_MAX",  "255");
-            define_macro("INT16_MIN",  "(-32768)");
-            define_macro("INT16_MAX",  "32767");
-            define_macro("UINT16_MAX", "65535");
-            define_macro("INT32_MIN",  "(-2147483647 - 1)");
-            define_macro("INT32_MAX",  "2147483647");
-            define_macro("UINT32_MAX", "4294967295U");
-            define_macro("INT64_MAX",  "9223372036854775807LL");
-            define_macro("INT64_MIN",  "(-9223372036854775807LL - 1)");
-            define_macro("UINT64_MAX", "18446744073709551615ULL");
-            define_macro("INT_MAX",    "2147483647");
-            define_macro("INT_MIN",    "(-2147483647 - 1)");
-            define_macro("CHAR_BIT",   "8");
-            define_macro("CHAR_MIN",   "(-128)");
-            define_macro("CHAR_MAX",   "127");
-            define_macro("SCHAR_MIN",  "(-128)");
-            define_macro("SCHAR_MAX",  "127");
-            define_macro("UCHAR_MAX",  "255");
-            define_macro("SHRT_MIN",   "(-32768)");
-            define_macro("SHRT_MAX",   "32767");
-            define_macro("USHRT_MAX",  "65535");
-            define_macro("LONG_MIN",   "(-9223372036854775807L - 1)");
-            define_macro("LONG_MAX",   "9223372036854775807L");
-            define_macro("ULONG_MAX",  "18446744073709551615UL");
-            define_macro("SIZE_MAX",   "18446744073709551615ULL");
+            DEFINE_MACRO("INT8_MIN",   "(-128)");
+            DEFINE_MACRO("INT8_MAX",   "127");
+            DEFINE_MACRO("UINT8_MAX",  "255");
+            DEFINE_MACRO("INT16_MIN",  "(-32768)");
+            DEFINE_MACRO("INT16_MAX",  "32767");
+            DEFINE_MACRO("UINT16_MAX", "65535");
+            DEFINE_MACRO("INT32_MIN",  "(-2147483647 - 1)");
+            DEFINE_MACRO("INT32_MAX",  "2147483647");
+            DEFINE_MACRO("UINT32_MAX", "4294967295U");
+            DEFINE_MACRO("INT64_MAX",  "9223372036854775807LL");
+            DEFINE_MACRO("INT64_MIN",  "(-9223372036854775807LL - 1)");
+            DEFINE_MACRO("UINT64_MAX", "18446744073709551615ULL");
+            DEFINE_MACRO("INT_MAX",    "2147483647");
+            DEFINE_MACRO("INT_MIN",    "(-2147483647 - 1)");
+            DEFINE_MACRO("CHAR_BIT",   "8");
+            DEFINE_MACRO("CHAR_MIN",   "(-128)");
+            DEFINE_MACRO("CHAR_MAX",   "127");
+            DEFINE_MACRO("SCHAR_MIN",  "(-128)");
+            DEFINE_MACRO("SCHAR_MAX",  "127");
+            DEFINE_MACRO("UCHAR_MAX",  "255");
+            DEFINE_MACRO("SHRT_MIN",   "(-32768)");
+            DEFINE_MACRO("SHRT_MAX",   "32767");
+            DEFINE_MACRO("USHRT_MAX",  "65535");
+            DEFINE_MACRO("LONG_MIN",   "(-9223372036854775807L - 1)");
+            DEFINE_MACRO("LONG_MAX",   "9223372036854775807L");
+            DEFINE_MACRO("ULONG_MAX",  "18446744073709551615UL");
+            DEFINE_MACRO("SIZE_MAX",   "18446744073709551615ULL");
         }
-    } else if (strcmp(hdr, "math.h") == 0) {
+    } else if (cf_str_eq(hdr, CF_STR_LIT("math.h"))) {
         if (!s_vhdr_seen[1]) {
             s_vhdr_seen[1] = 1;
-            define_macro("M_PI", "3.14159265358979323846");
-            define_macro("M_E",  "2.71828182845904523536");
+            DEFINE_MACRO("M_PI", "3.14159265358979323846");
+            DEFINE_MACRO("M_E",  "2.71828182845904523536");
             pp_emit_str(
                 "extern double sqrt(double);\n"
                 "extern double fabs(double);\n"
@@ -264,13 +262,13 @@ static void inject_virtual_header(const char *hdr) {
                 "extern float powf(float, float);\n"
             );
         }
-    } else if (strcmp(hdr, "stdio.h") == 0) {
+    } else if (cf_str_eq(hdr, CF_STR_LIT("stdio.h"))) {
         if (!s_vhdr_seen[2]) {
             s_vhdr_seen[2] = 1;
-            define_macro("EOF", "(-1)");
-            define_macro("SEEK_SET", "0");
-            define_macro("SEEK_CUR", "1");
-            define_macro("SEEK_END", "2");
+            DEFINE_MACRO("EOF", "(-1)");
+            DEFINE_MACRO("SEEK_SET", "0");
+            DEFINE_MACRO("SEEK_CUR", "1");
+            DEFINE_MACRO("SEEK_END", "2");
             pp_emit_str(
                 "typedef void FILE;\n"
                 "extern int printf(const char *, ...);\n"
@@ -305,11 +303,11 @@ static void inject_virtual_header(const char *hdr) {
                 "extern void *stderr;\n"
             );
         }
-    } else if (strcmp(hdr, "stdlib.h") == 0) {
+    } else if (cf_str_eq(hdr, CF_STR_LIT("stdlib.h"))) {
         if (!s_vhdr_seen[3]) {
             s_vhdr_seen[3] = 1;
-            define_macro("EXIT_SUCCESS", "0");
-            define_macro("EXIT_FAILURE", "1");
+            DEFINE_MACRO("EXIT_SUCCESS", "0");
+            DEFINE_MACRO("EXIT_FAILURE", "1");
             pp_emit_str(
                 "extern void *malloc(size_t);\n"
                 "extern void *calloc(size_t, size_t);\n"
@@ -337,7 +335,7 @@ static void inject_virtual_header(const char *hdr) {
                 "extern int mkdir(const char *, unsigned int);\n"
             );
         }
-    } else if (strcmp(hdr, "string.h") == 0) {
+    } else if (cf_str_eq(hdr, CF_STR_LIT("string.h"))) {
         if (!s_vhdr_seen[4]) {
             s_vhdr_seen[4] = 1;
             pp_emit_str(
@@ -364,16 +362,16 @@ static void inject_virtual_header(const char *hdr) {
                 "extern int strncasecmp(const char *, const char *, size_t);\n"
             );
         }
-    } else if (strcmp(hdr, "errno.h") == 0) {
+    } else if (cf_str_eq(hdr, CF_STR_LIT("errno.h"))) {
         if (!s_vhdr_seen[7]) {
             s_vhdr_seen[7] = 1;
-            define_macro("ENOENT", "2");
-            define_macro("EINTR",  "4");
-            define_macro("EACCES", "13");
-            define_macro("EEXIST", "17");
-            define_macro("ENOTDIR","20");
-            define_macro("EISDIR", "21");
-            define_macro("ENOSPC", "28");
+            DEFINE_MACRO("ENOENT", "2");
+            DEFINE_MACRO("EINTR",  "4");
+            DEFINE_MACRO("EACCES", "13");
+            DEFINE_MACRO("EEXIST", "17");
+            DEFINE_MACRO("ENOTDIR","20");
+            DEFINE_MACRO("EISDIR", "21");
+            DEFINE_MACRO("ENOSPC", "28");
 #ifdef __APPLE__
             /* errno is (*__error()) on Darwin: the accessor is the portable
              * thing to declare, and the symbol itself is not linkable there. */
@@ -385,7 +383,7 @@ static void inject_virtual_header(const char *hdr) {
             pp_emit_str("extern int errno;\n");
 #endif
         }
-    } else if (strcmp(hdr, "ctype.h") == 0) {
+    } else if (cf_str_eq(hdr, CF_STR_LIT("ctype.h"))) {
         if (!s_vhdr_seen[6]) {
             s_vhdr_seen[6] = 1;
             pp_emit_str(
@@ -404,15 +402,15 @@ static void inject_virtual_header(const char *hdr) {
                 "extern int toupper(int);\n"
             );
         }
-    } else if (strcmp(hdr, "time.h") == 0) {
+    } else if (cf_str_eq(hdr, CF_STR_LIT("time.h"))) {
         if (!s_vhdr_seen[5]) {
             s_vhdr_seen[5] = 1;
 #ifdef __APPLE__
-            define_macro("CLOCK_REALTIME",  "0");
-            define_macro("CLOCK_MONOTONIC", "6");
+            DEFINE_MACRO("CLOCK_REALTIME",  "0");
+            DEFINE_MACRO("CLOCK_MONOTONIC", "6");
 #else
-            define_macro("CLOCK_REALTIME",  "0");
-            define_macro("CLOCK_MONOTONIC", "1");
+            DEFINE_MACRO("CLOCK_REALTIME",  "0");
+            DEFINE_MACRO("CLOCK_MONOTONIC", "1");
 #endif
             pp_emit_str(
                 "typedef long time_t;\n"
@@ -421,7 +419,7 @@ static void inject_virtual_header(const char *hdr) {
                 "extern time_t time(time_t *);\n"
             );
         }
-    } else if (strcmp(hdr, "cfabric/mmio.h") == 0 || strcmp(hdr, "mmio.h") == 0) {
+    } else if (cf_str_eq(hdr, CF_STR_LIT("cfabric/mmio.h")) || cf_str_eq(hdr, CF_STR_LIT("mmio.h"))) {
         /* Intrinsics recognized natively by c_synth.c */
 
     /* ---- Hosted / POSIX surface ------------------------------------------
@@ -434,16 +432,16 @@ static void inject_virtual_header(const char *hdr) {
      * On a target with no host libc (wasm, --bare-metal, Verilog) these resolve
      * to nothing, and the emit stage reports
      * `unresolved external symbol 'X' (not available for this target)`. */
-    } else if (strcmp(hdr, "unistd.h") == 0) {
+    } else if (cf_str_eq(hdr, CF_STR_LIT("unistd.h"))) {
         if (!s_vhdr_seen[8]) {
             s_vhdr_seen[8] = 1;
-            define_macro("STDIN_FILENO",  "0");
-            define_macro("STDOUT_FILENO", "1");
-            define_macro("STDERR_FILENO", "2");
+            DEFINE_MACRO("STDIN_FILENO",  "0");
+            DEFINE_MACRO("STDOUT_FILENO", "1");
+            DEFINE_MACRO("STDERR_FILENO", "2");
 #ifdef __APPLE__
-            define_macro("_SC_NPROCESSORS_ONLN", "58");
+            DEFINE_MACRO("_SC_NPROCESSORS_ONLN", "58");
 #else
-            define_macro("_SC_NPROCESSORS_ONLN", "84");
+            DEFINE_MACRO("_SC_NPROCESSORS_ONLN", "84");
 #endif
             pp_emit_str(
                 "typedef long ssize_t;\n"
@@ -464,26 +462,26 @@ static void inject_virtual_header(const char *hdr) {
             pp_emit_str("extern void sys_icache_invalidate(void *, size_t);\n");
 #endif
         }
-    } else if (strcmp(hdr, "fcntl.h") == 0) {
+    } else if (cf_str_eq(hdr, CF_STR_LIT("fcntl.h"))) {
         if (!s_vhdr_seen[9]) {
             s_vhdr_seen[9] = 1;
-            define_macro("O_RDONLY", "0");
-            define_macro("O_WRONLY", "1");
-            define_macro("O_RDWR",   "2");
+            DEFINE_MACRO("O_RDONLY", "0");
+            DEFINE_MACRO("O_WRONLY", "1");
+            DEFINE_MACRO("O_RDWR",   "2");
 #ifdef __APPLE__
-            define_macro("O_CREAT",  "512");
-            define_macro("O_TRUNC",  "1024");
-            define_macro("O_APPEND", "8");
-            define_macro("O_EXCL",   "2048");
+            DEFINE_MACRO("O_CREAT",  "512");
+            DEFINE_MACRO("O_TRUNC",  "1024");
+            DEFINE_MACRO("O_APPEND", "8");
+            DEFINE_MACRO("O_EXCL",   "2048");
 #else
-            define_macro("O_CREAT",  "64");
-            define_macro("O_TRUNC",  "512");
-            define_macro("O_APPEND", "1024");
-            define_macro("O_EXCL",   "128");
+            DEFINE_MACRO("O_CREAT",  "64");
+            DEFINE_MACRO("O_TRUNC",  "512");
+            DEFINE_MACRO("O_APPEND", "1024");
+            DEFINE_MACRO("O_EXCL",   "128");
 #endif
             pp_emit_str("extern int open(const char *, int, ...);\n");
         }
-    } else if (strcmp(hdr, "sys/stat.h") == 0) {
+    } else if (cf_str_eq(hdr, CF_STR_LIT("sys/stat.h"))) {
         if (!s_vhdr_seen[10]) {
             s_vhdr_seen[10] = 1;
 #ifdef __APPLE__
@@ -519,9 +517,9 @@ static void inject_virtual_header(const char *hdr) {
              * into the preprocessed stream, where a '#' is not a directive but a
              * tokenisation error.  It is also what a self-hosted CFabric needs,
              * since it has no __APPLE__ to pick the other branch of the ifdef. */
-            define_macro("st_atim", "st_atimespec");
-            define_macro("st_mtim", "st_mtimespec");
-            define_macro("st_ctim", "st_ctimespec");
+            DEFINE_MACRO("st_atim", "st_atimespec");
+            DEFINE_MACRO("st_mtim", "st_mtimespec");
+            DEFINE_MACRO("st_ctim", "st_ctimespec");
 #endif
             pp_emit_str(
                 "extern int stat(const char *, struct stat *);\n"
@@ -529,21 +527,21 @@ static void inject_virtual_header(const char *hdr) {
                 "extern int mkdir(const char *, unsigned short);\n"
             );
         }
-    } else if (strcmp(hdr, "sys/mman.h") == 0) {
+    } else if (cf_str_eq(hdr, CF_STR_LIT("sys/mman.h"))) {
         if (!s_vhdr_seen[11]) {
             s_vhdr_seen[11] = 1;
-            define_macro("PROT_NONE",   "0");
-            define_macro("PROT_READ",   "1");
-            define_macro("PROT_WRITE",  "2");
-            define_macro("PROT_EXEC",   "4");
-            define_macro("MAP_SHARED",  "1");
-            define_macro("MAP_PRIVATE", "2");
-            define_macro("MAP_FAILED",  "((void *)-1)");
+            DEFINE_MACRO("PROT_NONE",   "0");
+            DEFINE_MACRO("PROT_READ",   "1");
+            DEFINE_MACRO("PROT_WRITE",  "2");
+            DEFINE_MACRO("PROT_EXEC",   "4");
+            DEFINE_MACRO("MAP_SHARED",  "1");
+            DEFINE_MACRO("MAP_PRIVATE", "2");
+            DEFINE_MACRO("MAP_FAILED",  "((void *)-1)");
 #ifdef __APPLE__
-            define_macro("MAP_ANON", "4096");   /* 0x1000 */
-            define_macro("MAP_JIT",  "2048");   /* 0x800 */
+            DEFINE_MACRO("MAP_ANON", "4096");   /* 0x1000 */
+            DEFINE_MACRO("MAP_JIT",  "2048");   /* 0x800 */
 #else
-            define_macro("MAP_ANON", "32");     /* 0x20 */
+            DEFINE_MACRO("MAP_ANON", "32");     /* 0x20 */
 #endif
             pp_emit_str(
                 "extern void *mmap(void *, size_t, int, int, int, long);\n"
@@ -551,17 +549,17 @@ static void inject_virtual_header(const char *hdr) {
                 "extern int mprotect(void *, size_t, int);\n"
             );
         }
-    } else if (strcmp(hdr, "dlfcn.h") == 0) {
+    } else if (cf_str_eq(hdr, CF_STR_LIT("dlfcn.h"))) {
         if (!s_vhdr_seen[12]) {
             s_vhdr_seen[12] = 1;
-            define_macro("RTLD_LAZY", "1");
-            define_macro("RTLD_NOW",  "2");
+            DEFINE_MACRO("RTLD_LAZY", "1");
+            DEFINE_MACRO("RTLD_NOW",  "2");
 #ifdef __APPLE__
-            define_macro("RTLD_DEFAULT", "((void *)-2)");
+            DEFINE_MACRO("RTLD_DEFAULT", "((void *)-2)");
 #else
-            define_macro("RTLD_DEFAULT", "((void *)0)");
+            DEFINE_MACRO("RTLD_DEFAULT", "((void *)0)");
 #endif
-            define_macro("RTLD_NEXT", "((void *)-1)");
+            DEFINE_MACRO("RTLD_NEXT", "((void *)-1)");
             pp_emit_str(
                 "typedef struct {\n"
                 "    const char *dli_fname;\n"
@@ -576,7 +574,7 @@ static void inject_virtual_header(const char *hdr) {
                 "extern int dladdr(const void *, Dl_info *);\n"
             );
         }
-    } else if (strcmp(hdr, "pthread.h") == 0) {
+    } else if (cf_str_eq(hdr, CF_STR_LIT("pthread.h"))) {
         if (!s_vhdr_seen[13]) {
             s_vhdr_seen[13] = 1;
             pp_emit_str("typedef unsigned long pthread_t;\n");
@@ -588,13 +586,13 @@ static void inject_virtual_header(const char *hdr) {
                 "typedef struct { long __sig; char __opaque[56]; } pthread_mutex_t;\n"
                 "typedef struct { long __sig; char __opaque[56]; } pthread_cond_t;\n"
             );
-            define_macro("PTHREAD_MUTEX_INITIALIZER", "{ 0x32AAABA7, { 0 } }");
+            DEFINE_MACRO("PTHREAD_MUTEX_INITIALIZER", "{ 0x32AAABA7, { 0 } }");
 #else
             pp_emit_str(
                 "typedef struct { char __opaque[40]; } pthread_mutex_t;\n"
                 "typedef struct { char __opaque[48]; } pthread_cond_t;\n"
             );
-            define_macro("PTHREAD_MUTEX_INITIALIZER", "{ { 0 } }");
+            DEFINE_MACRO("PTHREAD_MUTEX_INITIALIZER", "{ { 0 } }");
 #endif
             pp_emit_str(
                 "extern int pthread_create(pthread_t *, void *, void *(*)(void *), void *);\n"
@@ -613,7 +611,7 @@ static void inject_virtual_header(const char *hdr) {
             pp_emit_str("extern int pthread_jit_write_protect_np(int);\n");
 #endif
         }
-    } else if (strcmp(hdr, "setjmp.h") == 0) {
+    } else if (cf_str_eq(hdr, CF_STR_LIT("setjmp.h"))) {
         if (!s_vhdr_seen[14]) {
             s_vhdr_seen[14] = 1;
             /* sizeof(jmp_buf) is 192 on Darwin/ARM64; oversized is safe on other
@@ -628,7 +626,7 @@ static void inject_virtual_header(const char *hdr) {
                 "extern void longjmp(jmp_buf, int);\n"
             );
         }
-    } else if (strcmp(hdr, "mach/mach_time.h") == 0) {
+    } else if (cf_str_eq(hdr, CF_STR_LIT("mach/mach_time.h"))) {
         if (!s_vhdr_seen[15]) {
             s_vhdr_seen[15] = 1;
             pp_emit_str(
@@ -638,7 +636,7 @@ static void inject_virtual_header(const char *hdr) {
                 "extern int mach_timebase_info(mach_timebase_info_data_t *);\n"
             );
         }
-    } else if (strcmp(hdr, "libkern/OSCacheControl.h") == 0) {
+    } else if (cf_str_eq(hdr, CF_STR_LIT("libkern/OSCacheControl.h"))) {
         if (!s_vhdr_seen[16]) {
             s_vhdr_seen[16] = 1;
             pp_emit_str("extern void sys_icache_invalidate(void *, size_t);\n");
@@ -657,202 +655,167 @@ static bool is_ident_char(char c) {
 /* Forward declaration for recursive #include "file.h" */
 static void preprocess_text(const char *src, int depth);
 
-static void expand_to_buf(const char *p, const char *end, int exp_depth,
-                          char *out, size_t *out_len, size_t out_cap) {
-    while (p < end) {
-        if (*p == '"' || *p == '\'') {
-            char q = *p;
-            if (*out_len + 1 < out_cap) out[(*out_len)++] = *p;
-            p++;
-            while (p < end && *p != q) {
-                if (*p == '\\' && p + 1 < end) {
-                    if (*out_len + 1 < out_cap) out[(*out_len)++] = *p;
-                    p++;
-                }
-                if (*out_len + 1 < out_cap) out[(*out_len)++] = *p;
-                p++;
-            }
-            if (p < end) {
-                if (*out_len + 1 < out_cap) out[(*out_len)++] = *p;
-                p++;
-            }
-            continue;
-        }
-        if (is_ident_start(*p)) {
-            const char *st = p;
-            while (p < end && is_ident_char(*p)) p++;
-            size_t len = (size_t)(p - st);
-            int midx = (exp_depth < 12) ? find_macro(st, len) : -1;
-            if (midx >= 0) {
-                const MacroDef *m = &s_macros[midx];
-                if (m->num_params < 0) {
-                    expand_to_buf(s_macro_pool + m->body_off,
-                                  s_macro_pool + m->body_off + m->body_len,
-                                  exp_depth + 1, out, out_len, out_cap);
-                    continue;
-                }
-                /* Function-like macro: must be followed by '(' */
-                const char *q = p;
-                while (q < end && (*q == ' ' || *q == '\t')) q++;
-                if (q < end && *q == '(') {
-                    q++;
-                    char args[MAX_MACRO_PARAMS][256];
-                    int nargs = 0;
-                    int paren = 0;
-                    const char *arg_s = q;
-                    while (q < end) {
-                        if (*q == '"' || *q == '\'') {
-                            char qc = *q++;
-                            while (q < end && *q != qc) { if (*q == '\\' && q + 1 < end) q++; q++; }
-                            if (q < end) q++;
-                            continue;
-                        }
-                        if (*q == '(') { paren++; q++; continue; }
-                        if (*q == ')') {
-                            if (paren == 0) {
-                                const char *ae = q;
-                                while (arg_s < ae && (*arg_s == ' ' || *arg_s == '\t')) arg_s++;
-                                while (ae > arg_s && (ae[-1] == ' ' || ae[-1] == '\t')) ae--;
-                                if (nargs > 0 || ae > arg_s || m->num_params > 0) {
-                                    if (nargs >= MAX_MACRO_PARAMS)
-                                        cf_die(0, "too many macro arguments (max %d)",
-                                               MAX_MACRO_PARAMS);
-                                    size_t al = (size_t)(ae - arg_s);
-                                    if (al >= sizeof(args[0]))
-                                        cf_die(0, "macro argument too long (%u bytes, max %u)",
-                                               (unsigned)al,
-                                               (unsigned)sizeof(args[0]) - 1);
-                                    memcpy(args[nargs], arg_s, al);
-                                    args[nargs][al] = '\0';
-                                    nargs++;
-                                }
-                                q++;
-                                break;
-                            }
-                            paren--; q++; continue;
-                        }
-                        if (*q == ',' && paren == 0) {
-                            const char *ae = q;
-                            while (arg_s < ae && (*arg_s == ' ' || *arg_s == '\t')) arg_s++;
-                            while (ae > arg_s && (ae[-1] == ' ' || ae[-1] == '\t')) ae--;
-                            if (nargs >= MAX_MACRO_PARAMS)
-                                cf_die(0, "too many macro arguments (max %d)",
-                                       MAX_MACRO_PARAMS);
-                            size_t al = (size_t)(ae - arg_s);
-                            if (al >= sizeof(args[0]))
-                                cf_die(0, "macro argument too long (%u bytes, max %u)",
-                                       (unsigned)al, (unsigned)sizeof(args[0]) - 1);
-                            memcpy(args[nargs], arg_s, al);
-                            args[nargs][al] = '\0';
-                            nargs++;
-                            q++;
-                            arg_s = q;
-                            continue;
-                        }
-                        q++;
-                    }
-                    p = q;
-                    /* Substitute parameters into temporary buffer (supporting # and ##) */
-                    char sub[4096];
-                    size_t slen = 0;
-                    const char *b = s_macro_pool + m->body_off;
-                    const char *b_end = b + m->body_len;
-                    while (b < b_end) {
-                        if (*b == '"' || *b == '\'') {
-                            char qc = *b;
-                            if (slen + 1 >= sizeof(sub)) cf_die(0, "macro expansion too long");
-                    sub[slen++] = *b;
-                            b++;
-                            while (*b && *b != qc) {
-                                if (*b == '\\' && b[1]) {
-                                    if (slen + 1 >= sizeof(sub)) cf_die(0, "macro expansion too long");
-                    sub[slen++] = *b;
-                                    b++;
-                                }
-                                if (slen + 1 >= sizeof(sub)) cf_die(0, "macro expansion too long");
-                    sub[slen++] = *b;
-                                b++;
-                            }
-                            if (*b) { if (slen + 1 < sizeof(sub)) sub[slen++] = *b; b++; }
-                            continue;
-                        }
-                        if (b[0] == '#' && b[1] == '#') {
-                            while (slen > 0 && (sub[slen - 1] == ' ' || sub[slen - 1] == '\t')) slen--;
-                            b += 2;
-                            while (*b == ' ' || *b == '\t') b++;
-                            continue;
-                        }
-                        if (b[0] == '#') {
-                            b++;
-                            while (*b == ' ' || *b == '\t') b++;
-                            const char *ps = b;
-                            while (is_ident_char(*b)) b++;
-                            int pidx = -1;
-                            for (int pi = 0; pi < m->num_params; pi++) {
-                                if (strlen(m->params[pi]) == (size_t)(b - ps) &&
-                                    memcmp(m->params[pi], ps, (size_t)(b - ps)) == 0) { pidx = pi; break; }
-                            }
-                            if (pidx >= 0 && pidx < nargs) {
-                                if (slen + 1 < sizeof(sub)) sub[slen++] = '"';
-                                for (const char *ap = args[pidx]; *ap; ap++) {
-                                    if ((*ap == '"' || *ap == '\\') && slen + 1 < sizeof(sub)) sub[slen++] = '\\';
-                                    if (slen + 1 < sizeof(sub)) sub[slen++] = *ap;
-                                }
-                                if (slen + 1 < sizeof(sub)) sub[slen++] = '"';
-                            }
-                            continue;
-                        }
-                        if (is_ident_start(*b)) {
-                            const char *ps = b;
-                            while (is_ident_char(*b)) b++;
-                            size_t pl = (size_t)(b - ps);
-                            int pidx = -1;
-                            for (int pi = 0; pi < m->num_params; pi++) {
-                                if (strlen(m->params[pi]) == pl && memcmp(m->params[pi], ps, pl) == 0) {
-                                    pidx = pi; break;
-                                }
-                            }
-                            if (pidx >= 0 && pidx < nargs) {
-                                const char *ap = args[pidx];
-                                while (*ap && slen + 1 < sizeof(sub)) sub[slen++] = *ap++;
-                            } else {
-                                for (size_t k = 0; k < pl && slen + 1 < sizeof(sub); k++) sub[slen++] = ps[k];
-                            }
-                            continue;
-                        }
-                        if (slen + 1 >= sizeof(sub)) cf_die(0, "macro expansion too long");
-                    sub[slen++] = *b;
-                        b++;
-                    }
-                    sub[slen] = '\0';
-                    expand_to_buf(sub, sub + slen, exp_depth + 1, out, out_len, out_cap);
-                    continue;
-                }
-            }
-            for (size_t k = 0; k < len && *out_len + 1 < out_cap; k++) out[(*out_len)++] = st[k];
-            continue;
-        }
-        if (*out_len + 1 < out_cap) out[(*out_len)++] = *p;
+static const char *skip_quoted(const char *p, const char *end) {
+    char quote = *p++;
+    while (p < end && *p != quote) {
+        if (*p == '\\' && p + 1 < end) p++;
         p++;
     }
-    out[*out_len] = '\0';
+    return p < end ? p + 1 : p;
 }
 
-/* Expand straight into pp_buf.  pp_buf is not scratch: an identifier token's
- * `val` is an offset into it, so the spelling has to live there anyway --
- * assembling the line in a separate buffer first only added a copy of the whole
- * stream plus one pp_emit_char() call per byte. */
-static void expand_line_with_macros(const char *p, const char *end, int exp_depth) {
-    size_t out_len = s_pp_out_pos;
-    size_t before  = out_len;
-    expand_to_buf(p, end, exp_depth, g_cf.pp_buf, &out_len, SRC_BUF_SIZE);
-    if (out_len + 1 >= SRC_BUF_SIZE) {
+static bool is_pp_space(char c) {
+    return c == ' ' || c == '\t';
+}
+
+static int macro_param_index(const MacroDef *m, CfStr name) {
+    for (int i = 0; i < m->num_params; i++) {
+        const MacroParam *p = &m->params[i];
+        if (cf_str_eq(cf_str(p->text, p->len), name)) return i;
+    }
+    return -1;
+}
+
+static const char *macro_args(const char *p, const char *end, const MacroDef *m,
+                              CfStr *args, int *nargs) {
+    const char *start = p;
+    int depth = 0;
+    while (p < end) {
+        if (*p == '"' || *p == '\'') {
+            p = skip_quoted(p, end);
+            continue;
+        }
+        if (depth == 0 && (*p == ',' || *p == ')')) {
+            const char *tail = p;
+            while (start < tail && is_pp_space(*start)) start++;
+            while (tail > start && is_pp_space(tail[-1])) tail--;
+            CfStr arg = cf_str_between(start, tail);
+            if (*p == ',' || *nargs || arg.len || m->num_params > 0) {
+                if (*nargs >= MAX_MACRO_PARAMS)
+                    cf_die(0, "too many macro arguments (max %d)", MAX_MACRO_PARAMS);
+                if (arg.len > MAX_MACRO_ARG_LEN)
+                    cf_die(0, "macro argument too long (%u bytes, max %u)",
+                           (unsigned)arg.len, (unsigned)MAX_MACRO_ARG_LEN);
+                args[(*nargs)++] = arg;
+            }
+            if (*p == ')') return p + 1;
+            start = p + 1;
+        } else if (*p == '(') {
+            depth++;
+        } else if (*p == ')') {
+            depth--;
+        }
+        p++;
+    }
+    return p;
+}
+
+static void append_substitution(char *buf, size_t *len, CfStr text) {
+    if (text.len > PP_TEXT_CAP - 1 - *len) cf_die(0, "macro expansion too long");
+    if (text.len) memcpy(buf + *len, text.ptr, text.len);
+    *len += text.len;
+}
+
+static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args,
+                              int nargs, char *out) {
+    const char *p = body.ptr;
+    const char *end = p + body.len;
+    size_t len = 0;
+    while (p < end) {
+        const char *start = p;
+        if (*p == '"' || *p == '\'') {
+            p = skip_quoted(p, end);
+        } else if (*p == '#' && p + 1 < end && p[1] == '#') {
+            while (len && is_pp_space(out[len - 1])) len--;
+            p += 2;
+            while (p < end && is_pp_space(*p)) p++;
+            continue;
+        } else if (*p == '#' || is_ident_start(*p)) {
+            bool stringify = *p == '#';
+            if (stringify) {
+                p++;
+                while (p < end && is_pp_space(*p)) p++;
+                start = p;
+            }
+            while (p < end && is_ident_char(*p)) p++;
+            int idx = macro_param_index(m, cf_str_between(start, p));
+            if (idx >= 0 && idx < nargs) {
+                CfStr arg = args[idx];
+                if (stringify) {
+                    append_substitution(out, &len, CF_STR_LIT("\""));
+                    for (size_t i = 0; i < arg.len; i++) {
+                        if (arg.ptr[i] == '"' || arg.ptr[i] == '\\')
+                            append_substitution(out, &len, CF_STR_LIT("\\"));
+                        append_substitution(out, &len, cf_str(arg.ptr + i, 1));
+                    }
+                    append_substitution(out, &len, CF_STR_LIT("\""));
+                } else {
+                    append_substitution(out, &len, arg);
+                }
+                continue;
+            }
+            if (stringify) continue;
+        } else {
+            p++;
+        }
+        append_substitution(out, &len, cf_str_between(start, p));
+    }
+    return cf_str(out, len);
+}
+
+static size_t expand_to_buf(CfStr input, int exp_depth,
+                            char *out, size_t used, size_t cap) {
+    const char *p = input.ptr;
+    const char *end = p + input.len;
+    while (p < end && used < cap) {
+        const char *start = p;
+        if (*p == '"' || *p == '\'') {
+            p = skip_quoted(p, end);
+        } else if (is_ident_start(*p)) {
+            do { p++; } while (p < end && is_ident_char(*p));
+            int idx = exp_depth < MAX_MACRO_EXP_DEPTH ? find_macro(cf_str_between(start, p)) : -1;
+            if (idx >= 0) {
+                const MacroDef *m = &s_macros[idx];
+                CfStr body = cf_str(s_macro_pool + m->body_off, m->body_len);
+                if (m->num_params < 0) {
+                    used = expand_to_buf(body, exp_depth + 1, out, used, cap);
+                    continue;
+                }
+
+                const char *q = p;
+                while (q < end && is_pp_space(*q)) q++;
+                if (q < end && *q == '(') {
+                    CfStr args[MAX_MACRO_PARAMS];
+                    int nargs = 0;
+                    p = macro_args(q + 1, end, m, args, &nargs);
+                    char sub[PP_TEXT_CAP];
+                    CfStr text = substitute_macro(m, body, args, nargs, sub);
+                    used = expand_to_buf(text, exp_depth + 1, out, used, cap);
+                    continue;
+                }
+            }
+        } else {
+            out[used++] = *p++;
+            continue;
+        }
+        size_t len = (size_t)(p - start);
+        size_t room = cap - used;
+        if (len > room) len = room;
+        if (len == 1) out[used] = *start;
+        else memcpy(out + used, start, len);
+        used += len;
+    }
+    return used;
+}
+
+/* Expand straight into pp_buf, which backs identifier tokens. */
+static void expand_line_with_macros(CfStr line) {
+    size_t out_len = expand_to_buf(line, 0, g_cf.pp_buf, s_pp_out_pos, SRC_BUF_SIZE - 1);
+    if (out_len == SRC_BUF_SIZE - 1) {
         cf_die(0, "preprocessed source exceeds %d bytes", SRC_BUF_SIZE);
     }
-    /* This path writes pp_buf without going through pp_emit_char, so the
-     * newline counter (and therefore the source-line map) has to be kept in
-     * step over exactly the bytes it appended. */
-    for (size_t i = before; i < out_len; i++)
+    /* Track newlines added outside pp_emit_char for the source line map. */
+    for (size_t i = s_pp_out_pos; i < out_len; i++)
         if (g_cf.pp_buf[i] == '\n') s_pp_line++;
     s_pp_out_pos = (uint32_t)out_len;
 }
@@ -1000,40 +963,42 @@ static int64_t pe_expr(void) {
     return c;
 }
 
-static bool eval_pp_if_cond(const char *p, int line) {
+static bool eval_pp_if_cond(CfStr condition, int line) {
+    const char *p = condition.ptr;
+    const char *end = p + condition.len;
     /* Step 1: resolve defined(X) / defined X before macro expansion */
     char pre[2048];
     size_t plen = 0;
-    while (*p && plen + 2 < sizeof(pre)) {
-        if (strncmp(p, "defined", 7) == 0 && !is_ident_char(p[7])) {
+    while (p < end && plen + 2 < sizeof(pre)) {
+        if (end - p >= 7 && memcmp(p, "defined", 7) == 0 &&
+            (end - p == 7 || !is_ident_char(p[7]))) {
             p += 7;
-            while (*p == ' ' || *p == '\t') p++;
-            bool has_p = (*p == '(');
-            if (has_p) { p++; while (*p == ' ' || *p == '\t') p++; }
+            while (p < end && is_pp_space(*p)) p++;
+            bool has_p = p < end && *p == '(';
+            if (has_p) { p++; while (p < end && is_pp_space(*p)) p++; }
             const char *st = p;
-            while (is_ident_char(*p)) p++;
-            bool is_def = (find_macro(st, (size_t)(p - st)) >= 0);
-            if (has_p) { while (*p == ' ' || *p == '\t') p++; if (*p == ')') p++; }
+            while (p < end && is_ident_char(*p)) p++;
+            bool is_def = (find_macro(cf_str_between(st, p)) >= 0);
+            if (has_p) { while (p < end && is_pp_space(*p)) p++; if (p < end && *p == ')') p++; }
             pre[plen++] = is_def ? '1' : '0';
         } else {
             pre[plen++] = *p++;
         }
     }
-    pre[plen] = '\0';
     /* The copy above is clamped by sizeof(pre): without this check the tail of
      * the condition silently vanished and `#if A && <long B>` was evaluated as
      * `#if A`, toggling whole regions of the file the wrong way. */
-    if (*p)
+    if (p < end)
         cf_die(line, "#if condition exceeds %u characters",
                (unsigned)sizeof(pre) - 1);
     /* Step 2: expand macros */
     char exp[4096];
-    size_t elen = 0;
-    expand_to_buf(pre, pre + plen, 0, exp, &elen, sizeof(exp));
+    size_t elen = expand_to_buf(cf_str(pre, plen), 0, exp, 0, sizeof(exp) - 1);
     if (elen >= sizeof(exp) - 1)
         cf_die(line, "#if condition expands past %u bytes",
                (unsigned)sizeof(exp) - 1);
     /* Step 3: evaluate constant integer expression */
+    exp[elen] = '\0';
     s_pe = exp;
     return pe_expr() != 0;
 }
@@ -1109,6 +1074,98 @@ static void include_local_file(const char *fname, int depth, int line) {
     preprocess_text(dst, depth + 1);
 }
 
+static void append_line_text(char *buf, size_t *len, CfStr text, int line) {
+    if (text.len > PP_TEXT_CAP - 1 - *len)
+        cf_die(line, "logical line exceeds %u characters", (unsigned)PP_TEXT_CAP - 1);
+    if (text.len) memcpy(buf + *len, text.ptr, text.len);
+    *len += text.len;
+}
+
+/* Borrow unchanged lines. Copy only when comments or splices split the text. */
+static CfStr collect_line(const char **src, int *line, bool *in_comment, char *buf) {
+    const char *p = *src;
+    const char *segment = p;
+    const char *comment = NULL;
+    size_t len = 0;
+    int depth = 0;
+    while (*p && (*p != '\n' || depth > 0)) {
+        if (!*in_comment) {
+            size_t run = strcspn(p, "\n\"'\\/()");
+            if (run) {
+                p += run;
+                continue;
+            }
+        }
+
+        if (*p == '\n') {
+            append_line_text(buf, &len, cf_str_between(segment, p), *line);
+            append_line_text(buf, &len, CF_STR_LIT(" "), *line);
+            segment = ++p;
+            (*line)++;
+            if (depth > 64) break;
+            continue;
+        }
+        if (*in_comment) {
+            if (p[0] == '*' && p[1] == '/') {
+                append_line_text(buf, &len, CF_STR_LIT(" "), *line);
+                *in_comment = false;
+                p += 2;
+            } else {
+                p++;
+            }
+            segment = p;
+            continue;
+        }
+        if (*p == '\\' && (p[1] == '\n' || (p[1] == '\r' && p[2] == '\n'))) {
+            append_line_text(buf, &len, cf_str_between(segment, p), *line);
+            p += p[1] == '\r' ? 3 : 2;
+            segment = p;
+            (*line)++;
+            continue;
+        }
+        if (*p == '"' || *p == '\'') {
+            char quote = *p++;
+            while (*p && *p != '\n' && *p != quote) {
+                if (*p == '\\' && p[1] && p[1] != '\n') p++;
+                p++;
+            }
+            if (*p == quote) p++;
+            continue;
+        }
+        if (p[0] == '/' && p[1] == '/') {
+            comment = p;
+            p += strcspn(p, "\n");
+            break;
+        }
+        if (p[0] == '/' && p[1] == '*') {
+            append_line_text(buf, &len, cf_str_between(segment, p), *line);
+            append_line_text(buf, &len, CF_STR_LIT(" "), *line);
+            *in_comment = true;
+            p += 2;
+            segment = p;
+            continue;
+        }
+        if (*p == '(') depth++;
+        else if (*p == ')' && depth > 0) depth--;
+        p++;
+    }
+
+    CfStr text = cf_str_between(segment, comment ? comment : p);
+    if (len) {
+        append_line_text(buf, &len, text, *line);
+        text = cf_str(buf, len);
+    } else if (text.len >= PP_TEXT_CAP) {
+        cf_die(*line, "logical line exceeds %u characters", (unsigned)PP_TEXT_CAP - 1);
+    }
+
+    if (*p == '\n') {
+        p++;
+        (*line)++;
+    }
+    *src = p;
+    return text;
+}
+
 static void preprocess_text(const char *src, int depth) {
     const char *p = src;
     int line = 1;
@@ -1133,11 +1190,6 @@ static void preprocess_text(const char *src, int depth) {
                 }
             }
         }
-        /* Collect one logical line, stripping comments & preserving newlines */
-        char line_buf[4096];
-        size_t llen = 0;
-        int paren_depth = 0;   /* a macro call may continue onto the next line */
-
         /* Dead-region fast path.  While !active the only thing emitted is the
          * newline that keeps line numbers stable, so a line that cannot start a
          * directive, open or close a comment, splice the next line, or leave a
@@ -1167,138 +1219,52 @@ static void preprocess_text(const char *src, int depth) {
             }
         }
 
-        while (*p && (*p != '\n' || paren_depth > 0)) {
-            /* Bulk-copy the run of characters that the state machine below would
-             * copy verbatim: none of them can start a comment, string, splice or
-             * parenthesis.  A line of ordinary code is one memcpy instead of one
-             * branch chain per character. */
-            if (!in_block_comment) {
-                size_t run = strcspn(p, "\n\"'\\/()");
-                if (run > 0) {
-                    size_t room = (llen + 1 < sizeof(line_buf))
-                                ? sizeof(line_buf) - 1 - llen : 0;
-                    size_t n = (run < room) ? run : room;
-                    if (n < run)
-                        /* The copy is clamped but p still advanced by the full
-                         * run, so the tail of the line used to vanish and the
-                         * line was compiled as if it ended there -- a silent
-                         * truncation of whatever came after. */
-                        cf_die(line, "logical line exceeds %u characters",
-                               (unsigned)sizeof(line_buf) - 1);
-                    memcpy(line_buf + llen, p, n);
-                    llen += n;
-                    p += run;
-                    continue;
-                }
-            }
-            if (*p == '\n' && paren_depth > 0) {
-                /* keep collecting: the invocation is not closed yet.  Emit a
-                 * space so tokens on either side stay separated. */
-                p++;
-                line++;
-                if (llen + 1 < sizeof(line_buf)) line_buf[llen++] = ' ';
-                if (paren_depth > 64) break;   /* runaway guard */
-                continue;
-            }
-            if (in_block_comment) {
-                if (p[0] == '*' && p[1] == '/') {
-                    in_block_comment = false;
-                    p += 2;
-                    if (llen + 1 < sizeof(line_buf)) line_buf[llen++] = ' ';
-                } else {
-                    p++;
-                }
-                continue;
-            }
-            if (p[0] == '\\' && p[1] == '\n') {
-                p += 2;
-                line++;
-                continue;
-            }
-            if (p[0] == '\\' && p[1] == '\r' && p[2] == '\n') {
-                p += 3;
-                line++;
-                continue;
-            }
-            if (p[0] == '"' || p[0] == '\'') {
-                char q = *p;
-                if (llen + 1 < sizeof(line_buf)) line_buf[llen++] = *p++;
-                while (*p && *p != '\n' && *p != q) {
-                    if (*p == '\\' && p[1] && p[1] != '\n') {
-                        if (llen + 1 < sizeof(line_buf)) line_buf[llen++] = *p++;
-                    }
-                    if (llen + 1 < sizeof(line_buf)) line_buf[llen++] = *p++;
-                }
-                if (*p == q) {
-                    if (llen + 1 < sizeof(line_buf)) line_buf[llen++] = *p++;
-                }
-                continue;
-            }
-            if (p[0] == '/' && p[1] == '/') {
-                while (*p && *p != '\n') p++;
-                break;
-            }
-            if (p[0] == '/' && p[1] == '*') {
-                in_block_comment = true;
-                p += 2;
-                if (llen + 1 < sizeof(line_buf)) line_buf[llen++] = ' ';
-                continue;
-            }
-            if (*p == '(') paren_depth++;
-            else if (*p == ')' && paren_depth > 0) paren_depth--;
-            if (llen + 1 < sizeof(line_buf)) line_buf[llen++] = *p;
-            p++;
-        }
-        if (*p == '\n') {
-            p++;
-            line++;
-        }
-        line_buf[llen] = '\0';
+        char line_buf[PP_TEXT_CAP];
+        CfStr text = collect_line(&p, &line, &in_block_comment, line_buf);
+        const char *q = text.ptr;
+        const char *end = q + text.len;
+        while (q < end && (is_pp_space(*q) || *q == '\r')) q++;
 
-        /* Trim leading whitespace to check for '#' directive */
-        const char *q = line_buf;
-        while (*q == ' ' || *q == '\t' || *q == '\r') q++;
-
-        if (*q == '#') {
+        if (q < end && *q == '#') {
             q++;
-            while (*q == ' ' || *q == '\t') q++;
+            while (q < end && is_pp_space(*q)) q++;
             const char *kw = q;
-            while (is_ident_char(*q)) q++;
-            size_t klen = (size_t)(q - kw);
-            while (*q == ' ' || *q == '\t') q++;
+            while (q < end && is_ident_char(*q)) q++;
+            CfStr directive = cf_str_between(kw, q);
+            while (q < end && is_pp_space(*q)) q++;
 
-            if (klen == 5 && memcmp(kw, "ifdef", 5) == 0) {
+            if (cf_str_eq(directive, CF_STR_LIT("ifdef"))) {
                 const char *id = q;
-                while (is_ident_char(*q)) q++;
-                bool ok = active && (find_macro(id, (size_t)(q - id)) >= 0);
+                while (q < end && is_ident_char(*q)) q++;
+                bool ok = active && (find_macro(cf_str_between(id, q)) >= 0);
                 if (cond_sp >= 32)
                     cf_die(line, "nested #if exceeds %d (conditional stack full)", 32);
                 cond_stack[cond_sp++] = (active ? 2 : 0) | (ok ? 1 : 0);
                 active = ok;
-            } else if (klen == 6 && memcmp(kw, "ifndef", 6) == 0) {
+            } else if (cf_str_eq(directive, CF_STR_LIT("ifndef"))) {
                 const char *id = q;
-                while (is_ident_char(*q)) q++;
-                bool ok = active && (find_macro(id, (size_t)(q - id)) < 0);
+                while (q < end && is_ident_char(*q)) q++;
+                bool ok = active && (find_macro(cf_str_between(id, q)) < 0);
                 if (cond_sp >= 32)
                     cf_die(line, "nested #if exceeds %d (conditional stack full)", 32);
                 cond_stack[cond_sp++] = (active ? 2 : 0) | (ok ? 1 : 0);
                 active = ok;
-            } else if (klen == 2 && memcmp(kw, "if", 2) == 0) {
-                bool ok = active && eval_pp_if_cond(q, line);
+            } else if (cf_str_eq(directive, CF_STR_LIT("if"))) {
+                bool ok = active && eval_pp_if_cond(cf_str_between(q, end), line);
                 if (cond_sp >= 32)
                     cf_die(line, "nested #if exceeds %d (conditional stack full)", 32);
                 cond_stack[cond_sp++] = (active ? 2 : 0) | (ok ? 1 : 0);
                 active = ok;
-            } else if (klen == 4 && memcmp(kw, "elif", 4) == 0) {
+            } else if (cf_str_eq(directive, CF_STR_LIT("elif"))) {
                 if (cond_sp > 0) {
                     int prev = cond_stack[cond_sp - 1];
                     bool parent_active = (prev & 2) != 0;
                     bool was_taken = (prev & 1) != 0;
-                    bool ok = parent_active && !was_taken && eval_pp_if_cond(q, line);
+                    bool ok = parent_active && !was_taken && eval_pp_if_cond(cf_str_between(q, end), line);
                     active = ok;
                     if (ok) cond_stack[cond_sp - 1] |= 1;
                 }
-            } else if (klen == 4 && memcmp(kw, "else", 4) == 0) {
+            } else if (cf_str_eq(directive, CF_STR_LIT("else"))) {
                 if (cond_sp > 0) {
                     int prev = cond_stack[cond_sp - 1];
                     bool parent_active = (prev & 2) != 0;
@@ -1306,115 +1272,83 @@ static void preprocess_text(const char *src, int depth) {
                     active = parent_active && !was_taken;
                     cond_stack[cond_sp - 1] = (prev & 2) | 1;
                 }
-            } else if (klen == 5 && memcmp(kw, "endif", 5) == 0) {
+            } else if (cf_str_eq(directive, CF_STR_LIT("endif"))) {
                 if (cond_sp > 0) {
                     int prev = cond_stack[--cond_sp];
                     active = (prev & 2) != 0;
                 }
-            } else if (active && klen == 6 && memcmp(kw, "define", 6) == 0) {
+            } else if (active && cf_str_eq(directive, CF_STR_LIT("define"))) {
                 const char *id = q;
-                while (is_ident_char(*q)) q++;
-                char mname[64];
-                size_t ml = (size_t)(q - id);
-                if (ml >= sizeof(mname)) ml = sizeof(mname) - 1;
-                memcpy(mname, id, ml);
-                mname[ml] = '\0';
-                char params[MAX_MACRO_PARAMS][32];
+                while (q < end && is_ident_char(*q)) q++;
+                CfStr name = cf_str_clip(cf_str_between(id, q), sizeof(s_macros[0].name));
+                CfStr params[MAX_MACRO_PARAMS];
                 int nparams = -1;
-                if (*q == '(') {
+                if (q < end && *q == '(') {
                     nparams = 0;
                     q++;
-                    while (*q && *q != ')') {
-                        while (*q == ' ' || *q == '\t' || *q == ',') q++;
-                        if (*q == ')') break;
+                    while (q < end && *q != ')') {
+                        while (q < end && (is_pp_space(*q) || *q == ',')) q++;
+                        if (q == end || *q == ')') break;
                         const char *ps = q;
-                        while (is_ident_char(*q)) q++;
-                        size_t pl = (size_t)(q - ps);
-                        if (pl > 0 && nparams < MAX_MACRO_PARAMS) {
-                            if (pl >= 32) pl = 31;
-                            memcpy(params[nparams], ps, pl);
-                            params[nparams][pl] = '\0';
-                            nparams++;
+                        while (q < end && is_ident_char(*q)) q++;
+                        if (q > ps && nparams < MAX_MACRO_PARAMS) {
+                            params[nparams++] = cf_str_clip(cf_str_between(ps, q),
+                                                            sizeof(s_macros[0].params[0].text));
                         }
-                        while (*q && *q != ',' && *q != ')') q++;
+                        while (q < end && *q != ',' && *q != ')') q++;
                     }
-                    if (*q == ')') q++;
+                    if (q < end && *q == ')') q++;
                 }
-                while (*q == ' ' || *q == '\t') q++;
-                char mbody[4096];
-                size_t bl = strlen(q);
-                while (bl > 0 && (q[bl - 1] == ' ' || q[bl - 1] == '\t' || q[bl - 1] == '\r')) bl--;
-                if (bl >= sizeof(mbody)) {
-                    /* Silent truncation here corrupts the macro body (a cut
-                     * string literal becomes an unterminated one). */
-                    cf_die(line, "#define body too long (%u bytes, max %u)",
-                           (unsigned)bl, (unsigned)sizeof(mbody) - 1);
-                }
-                memcpy(mbody, q, bl);
-                mbody[bl] = '\0';
-                define_macro_fn(mname, mbody, params, nparams);
-            } else if (active && klen == 5 && memcmp(kw, "undef", 5) == 0) {
+                while (q < end && is_pp_space(*q)) q++;
+                const char *tail = end;
+                while (tail > q && (is_pp_space(tail[-1]) || tail[-1] == '\r')) tail--;
+                define_macro(name, cf_str_between(q, tail), params, nparams);
+            } else if (active && cf_str_eq(directive, CF_STR_LIT("undef"))) {
                 const char *id = q;
-                while (is_ident_char(*q)) q++;
-                char mname[64];
-                size_t ml = (size_t)(q - id);
-                if (ml >= sizeof(mname)) ml = sizeof(mname) - 1;
-                memcpy(mname, id, ml);
-                mname[ml] = '\0';
-                undef_macro(mname);
-            } else if (active && klen == 7 && memcmp(kw, "include", 7) == 0) {
-                if (*q == '<') {
+                while (q < end && is_ident_char(*q)) q++;
+                undef_macro(cf_str_clip(cf_str_between(id, q), sizeof(s_macros[0].name)));
+            } else if (active && cf_str_eq(directive, CF_STR_LIT("include"))) {
+                if (q < end && *q == '<') {
                     q++;
                     const char *st = q;
-                    while (*q && *q != '>') q++;
-                    char hdr[128];
-                    size_t hl = (size_t)(q - st);
-                    if (hl >= sizeof(hdr)) hl = sizeof(hdr) - 1;
-                    memcpy(hdr, st, hl);
-                    hdr[hl] = '\0';
-                    inject_virtual_header(hdr);
-                } else if (*q == '"') {
+                    while (q < end && *q != '>') q++;
+                    inject_virtual_header(cf_str_between(st, q));
+                } else if (q < end && *q == '"') {
                     q++;
                     const char *st = q;
-                    while (*q && *q != '"') q++;
+                    while (q < end && *q != '"') q++;
                     char fname[256];
-                    size_t fl = (size_t)(q - st);
-                    if (fl >= sizeof(fname)) fl = sizeof(fname) - 1;
-                    memcpy(fname, st, fl);
-                    fname[fl] = '\0';
+                    cf_str_terminate(fname, cf_str_clip(cf_str_between(st, q), sizeof(fname) - 1));
                     include_local_file(fname, depth, line - 1);
                 } else {
                     cf_die(line, "#include expects \"file\" or <file> "
                                  "(computed includes are not supported)");
                 }
-            } else if (active && klen == 5 && memcmp(kw, "error", 5) == 0) {
+            } else if (active && cf_str_eq(directive, CF_STR_LIT("error"))) {
                 /* C99 6.10.1 requires #error to issue a diagnostic.  It used to
                  * fall through to the blank-line emit below, so a translation
                  * unit that was *required* to fail compiled cleanly.  Guarded by
                  * `active` so a #error in a dead #if branch stays dead. */
-                while (*q == ' ' || *q == '\t') q++;
-                cf_die(line, "#error %s", *q ? q : "(no message)");
-            } else if (active && klen == 4 && memcmp(kw, "line", 4) == 0) {
+                CfStr message = q < end ? cf_str_between(q, end) : CF_STR_LIT("(no message)");
+                cf_die(line, "#error %.*s", CF_STR_FMT(message));
+            } else if (active && cf_str_eq(directive, CF_STR_LIT("line"))) {
                 /* accepted and ignored: we have no #line support */
-            } else if (active && klen == 6 && memcmp(kw, "pragma", 6) == 0) {
+            } else if (active && cf_str_eq(directive, CF_STR_LIT("pragma"))) {
                 /* accepted and ignored (tigr.h uses #pragma once) */
-            } else if (active && klen == 7 && memcmp(kw, "warning", 7) == 0) {
+            } else if (active && cf_str_eq(directive, CF_STR_LIT("warning"))) {
                 /* accepted and ignored (no warning infrastructure) */
-            } else if (active && klen > 0) {
-                char dname[32];
-                size_t dl = (klen < sizeof(dname) - 1) ? klen : sizeof(dname) - 1;
-                memcpy(dname, kw, dl);
-                dname[dl] = '\0';
-                cf_die(line, "unknown preprocessing directive '#%s'", dname);
+            } else if (active && directive.len) {
+                directive = cf_str_clip(directive, 31);
+                cf_die(line, "unknown preprocessing directive '#%.*s'", CF_STR_FMT(directive));
             }
-            /* klen == 0 is the legal null directive: a bare '#'. */
+            /* A bare '#' is a legal null directive. */
             /* Emit blank line to preserve line numbers */
             pp_emit_char('\n');
             continue;
         }
 
         if (active) {
-            expand_line_with_macros(line_buf, line_buf + llen, 0);
+            expand_line_with_macros(text);
         }
         pp_emit_char('\n');
     }
@@ -1544,15 +1478,15 @@ void cf_lex_and_preprocess(const char *src) {
     g_cf.str_used  = 0;
 
     /* Built-in target identification macros */
-    define_macro("__CFABRIC__", "1");
+    DEFINE_MACRO("__CFABRIC__", "1");
     if (g_cf.target_arch == ARCH_ARM64) {
-        define_macro("__aarch64__", "1");
+        DEFINE_MACRO("__aarch64__", "1");
     } else if (g_cf.target_arch == ARCH_RV64) {
-        define_macro("__riscv", "1");
-        define_macro("__riscv_xlen", "64");
-        if (g_cf.cli_flags & CLI_ZBB) define_macro("__riscv_zbb", "1");
+        DEFINE_MACRO("__riscv", "1");
+        DEFINE_MACRO("__riscv_xlen", "64");
+        if (g_cf.cli_flags & CLI_ZBB) DEFINE_MACRO("__riscv_zbb", "1");
     } else {
-        define_macro("__x86_64__", "1");
+        DEFINE_MACRO("__x86_64__", "1");
     }
 
     /* Host OS macros are deliberately NOT defined: doing so makes third-party
@@ -1564,7 +1498,8 @@ void cf_lex_and_preprocess(const char *src) {
      * #ifdefs; the virtual <sys/stat.h> therefore aliases the Linux field names
      * onto Darwin's (see st_mtim below). */
     for (uint32_t i = 0; i < g_cf.cli_def_count; i++) {
-        define_macro(g_cf.cli_defs_name[i], g_cf.cli_defs_val[i]);
+        define_macro(cf_str_cstr(g_cf.cli_defs_name[i]),
+                     cf_str_cstr(g_cf.cli_defs_val[i]), NULL, -1);
     }
 
     if (getenv("CF_JIT_TRACE")) fprintf(stderr, "[step] pp start\n");
