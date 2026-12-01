@@ -23,7 +23,9 @@ make                          # builds cfabric + libcfabric.so/.dylib
 sudo make install             # optional: PREFIX=$HOME/.local, DESTDIR=...
 
 make CC=clang check           # -Wall -Wextra -Werror (the Makefile defaults CC to cc)
+make test-par                 # the `make test` suites, run concurrently
 make test-portable            # Linux/CI subset; full `make test` is macOS-only
+make golden-check             # generated code unchanged across the corpus
 ```
 
 | Host | Builds | `make test` | `make test-portable` |
@@ -38,6 +40,10 @@ make test-portable            # Linux/CI subset; full `make test` is macOS-only
 and bare-metal images, but the in-process JIT only *executes* code for the host
 ISA. `--parallel` likewise requires `target_arch == HOST_ARCH`, so it is
 unavailable for wasm32, `--verilog`, `--bare-metal` and cross-target emission.
+
+`--parallel` is about the **program** being compiled. `--link --jobs N` is about
+the **compiler**: it compiles a multi-TU program's translation units in forked
+workers. See [`docs/compile-parallelism.md`](docs/compile-parallelism.md).
 
 ---
 
@@ -330,7 +336,10 @@ parenthesised lvalues, multi-line macro calls, `\`-spliced strings, extern
 variables such as `stderr`, and C99 varargs), then added `--link`: per-TU code
 and data placement, a symbol table, and relocations patched after every TU is
 compiled (`static` symbols stay TU-local, which Doom's identically named
-file-local helpers require).
+file-local helpers require). `--jobs N` compiles those 82 TUs in forked workers
+that share the slab and data arena: 158 ms → 71 ms at 4 workers, 67 ms at 8.
+The default picks a small pool automatically for a link this size, and
+`--jobs 1` is the sequential path.
 
 ```sh
 make doom-progress DOOM_SRC=/path/to/doomgeneric   # 80/80 compile
@@ -401,6 +410,9 @@ make test   # ARM64 + x86-64 + Wasm differential suites vs clang -O2 (27 program
             # include-limit and tooling smoke tests, and a short fuzz run.
 make fuzz   # Random UB-free C vs clang on native, x86-64 and Wasm
             # make fuzz FUZZ_CASES=200 FUZZ_SEED=7 FUZZ_TARGETS=native,wasm,x64
+make test-par        # every `make test` suite concurrently (3-4x faster wall clock)
+make golden          # freeze netlist/stats/Verilog/wasm for the corpus
+make golden-check    # after a compiler change: must report "identical"
 make test-portable   # native differential + the Linux/CI subset (no macOS tools)
 make bench  # Runs CFabric vs TinyCC vs Clang (-O0/-O3) across both host ISAs
 make bench-compile   # compile time + code size: CFabric vs gcc, tcc and clang
@@ -432,7 +444,7 @@ python3 tests/run_tests.py --wasm
 make clean && make CC=gcc && make test-portable   # default Linux toolchain
 ```
 
-See [`docs/architecture.md`](docs/architecture.md) for the IR, native tri-ISA register partition, and lowering specification, [`docs/performance.md`](docs/performance.md) for full CFabric vs. GCC, TinyCC and Clang benchmarks, [`docs/parallelism.md`](docs/parallelism.md) for automatic loop parallelization, and [`docs/copy-and-patch.md`](docs/copy-and-patch.md) for how CFabric relates to copy-and-patch compilation.
+See [`docs/architecture.md`](docs/architecture.md) for the IR, native tri-ISA register partition, and lowering specification, [`docs/performance.md`](docs/performance.md) for full CFabric vs. GCC, TinyCC and Clang benchmarks, [`docs/parallelism.md`](docs/parallelism.md) for automatic loop parallelization, [`docs/compile-parallelism.md`](docs/compile-parallelism.md) for parallel linking and compiler-internals timing, and [`docs/copy-and-patch.md`](docs/copy-and-patch.md) for how CFabric relates to copy-and-patch compilation.
 
 ## License
 

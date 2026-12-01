@@ -80,7 +80,11 @@ Measured on doomgeneric:
 | data | 460,000 B |
 | cross-TU relocations patched | **3,034** |
 | undefined symbols | **0** |
-| link+compile time | ~0.12 s for all 82 TUs (fastest of 5) |
+| link+compile time | ~0.12 s sequential for all 82 TUs on the host this table was collected on; `--jobs 4` links the same 82 TUs in **2.2×** less time (`--jobs 1` is the sequential path) |
+
+With `--jobs 4` the same 82 TUs link in 71 ms instead of 158 ms, and the linked
+engine renders a **byte-identical** frame 90 with the shareware IWAD (see
+[`compile-parallelism.md`](compile-parallelism.md) §3).
 
 Running the linked engine without an IWAD prints the real startup sequence —
 banner, `Z_Init` with its 600,000-byte zone, defaults, `.default.cfg`, IWAD
@@ -137,8 +141,9 @@ open docs/netlist/doom.html
 ### What the adapter has to fix
 
 Current doomgeneric HEAD needs two mechanical source fixes before CFabric's
-frontend accepts it, and `tools/doom_graph.py` applies them to a **throwaway
-copy** (your `DOOM_SRC` is never modified, and the copy is deleted):
+frontend accepts it. `tools/doom_link.py` (and therefore `make doom-link`) and
+`tools/doom_graph.py` apply them to a **throwaway copy** — your `DOOM_SRC` is
+never modified and the copy is deleted. `--no-shim` compiles the tree as-is:
 
 | upstream construct | why | fix |
 | :--- | :--- | :--- |
@@ -146,9 +151,9 @@ copy** (your `DOOM_SRC` is never modified, and the copy is deleted):
 | `#include "stdlib.h"` (m_fixed.c) | quoted system header is looked up on disk, not in the virtual headers | `#include <stdlib.h>` |
 
 Neither changes the generated structure; they are what makes the 82-TU link
-above possible on today's tree. This is also why `make doom-progress` can print
-an ERROR on a fresh clone while the historical 80/80 run in the table above
-still holds for the tree it was measured on.
+above possible on today's tree. `make doom-progress` (the per-TU triage) uses
+the raw tree and can still print an ERROR on a fresh clone, which is expected:
+those TUs are the ones the link shim rewrites.
 
 ## Running it: the shareware IWAD
 

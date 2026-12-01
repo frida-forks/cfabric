@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROG_DIR = os.path.join(ROOT, "tests", "programs")
@@ -20,44 +21,83 @@ def run_cmd(cmd, cwd=ROOT):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=30)
 
 
-def test_arch(arch_label, cfabric_cmd, clang_arch_flags):
+def parse_jobs(argv):
+    """--jobs N / --jobs=N / CF_TEST_JOBS, capped at 8.
+
+    Each program is an independent clang build plus two process runs, so the
+    pool is I/O and CPU mixed; more than 8 workers only adds contention to the
+    oracle builds without shortening the wall clock.
+    """
+    jobs = None
+    for i, a in enumerate(argv):
+        if a == "--jobs" and i + 1 < len(argv):
+            jobs = int(argv[i + 1])
+        elif a.startswith("--jobs="):
+            jobs = int(a.split("=", 1)[1])
+    if jobs is None and os.environ.get("CF_TEST_JOBS"):
+        jobs = int(os.environ["CF_TEST_JOBS"])
+    if jobs is None:
+        jobs = min(8, os.cpu_count() or 4)
+    return max(1, jobs)
+
+
+def run_pool(fn, items, workers):
+    if workers <= 1:
+        return [fn(x) for x in items]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(fn, items))
+
+
+def test_arch(arch_label, cfabric_cmd, clang_arch_flags, jobs):
     programs = sorted(glob.glob(os.path.join(PROG_DIR, "*.c")))
     assert programs, "No test programs found!"
-    passed = 0
-    failed = 0
-    skipped = 0
     print(f"\n=== Differential Suite [{arch_label}] ({len(programs)} programs) ===")
-    with tempfile.TemporaryDirectory() as td:
-        for path in programs:
-            name = os.path.basename(path)
-            ref_bin = os.path.join(td, name + ".ref")
-            cc_cmd = ["clang", "-O2", "-std=c99"] + clang_arch_flags + [path, "-lm", "-o", ref_bin]
-            cc = run_cmd(cc_cmd)
-            if cc.returncode != 0:
-                # The oracle rejected the source: not a CFabric result either way,
-                # so it must not be counted as a failure (it used to be).
-                print(f"  [SKIP] {name}: clang failed: {cc.stderr.strip()}")
-                skipped += 1
-                continue
 
-            ref_run = run_cmd((["arch", "-x86_64", ref_bin] if arch_label == "x86-64" and platform.machine() == "arm64" else [ref_bin]))
-            cf_run = run_cmd(cfabric_cmd + [path])
+    td = tempfile.mkdtemp()
 
-            if cf_run.returncode == ref_run.returncode and cf_run.stdout == ref_run.stdout:
-                print(f"  [PASS] {name}")
-                passed += 1
-            else:
-                print(f"  [FAIL] {name}")
-                print(f"    ref rc={ref_run.returncode} out={ref_run.stdout!r}")
-                print(f"    cf  rc={cf_run.returncode} out={cf_run.stdout!r} err={cf_run.stderr!r}")
-                failed += 1
+    def one(path):
+        name = os.path.basename(path)
+        ref_bin = os.path.join(td, name + ".ref")
+        cc_cmd = ["clang", "-O2", "-std=c99"] + clang_arch_flags + [path, "-lm", "-o", ref_bin]
+        cc = run_cmd(cc_cmd)
+        if cc.returncode != 0:
+            # The oracle rejected the source: not a CFabric result either way,
+            # so it must not be counted as a failure (it used to be).
+            return ("SKIP", name, cc.stderr.strip())
+        ref_cmd = (["arch", "-x86_64", ref_bin]
+                   if arch_label == "x86-64" and platform.machine() == "arm64" else [ref_bin])
+        ref_run = run_cmd(ref_cmd)
+        cf_run = run_cmd(cfabric_cmd + [path])
+        if cf_run.returncode == ref_run.returncode and cf_run.stdout == ref_run.stdout:
+            return ("PASS", name, "")
+        return ("FAIL", name,
+                f"    ref rc={ref_run.returncode} out={ref_run.stdout!r}\n"
+                f"    cf  rc={cf_run.returncode} out={cf_run.stdout!r} err={cf_run.stderr!r}")
+
+    try:
+        results = run_pool(one, programs, jobs)
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+    passed = failed = skipped = 0
+    for status, name, detail in results:
+        if status == "PASS":
+            print(f"  [PASS] {name}")
+            passed += 1
+        elif status == "SKIP":
+            print(f"  [SKIP] {name}: clang failed: {detail}")
+            skipped += 1
+        else:
+            print(f"  [FAIL] {name}")
+            print(detail)
+            failed += 1
 
     tail = f", {skipped} skipped" if skipped else ""
     print(f"[{arch_label}] {passed}/{passed + failed} passed{tail}.")
     return failed == 0
 
 
-def test_wasm():
+def test_wasm(jobs):
     """Compile every differential program to wasm and diff it against clang.
 
     The reference is the native clang binary (same source, same C semantics);
@@ -76,40 +116,50 @@ def test_wasm():
         return True
     validate = shutil.which("wasm-validate")
     runner = os.path.join(ROOT, "bench", "wasm_run_program.js")
-    passed = failed = skipped = 0
     print(f"\n=== Differential Suite [Wasm] ({len(programs)} programs) ===")
-    with tempfile.TemporaryDirectory() as td:
-        for path in programs:
-            name = os.path.basename(path)
-            ref_bin = os.path.join(td, name + ".ref")
-            cc = run_cmd(["clang", "-O2", "-std=c99", path, "-lm", "-o", ref_bin])
-            if cc.returncode != 0:
-                print(f"  [SKIP] {name}: clang failed: {cc.stderr.strip()}")
-                skipped += 1
-                continue
-            ref = run_cmd([ref_bin])
 
-            wasm = os.path.join(td, name + ".wasm")
-            build = run_cmd([cf, "--wasm", "-o", wasm, path])
-            if build.returncode != 0:
-                print(f"  [FAIL] {name}: wasm build: {build.stderr.strip()[:200]}")
-                failed += 1
-                continue
-            if validate:
-                v = run_cmd([validate, wasm])
-                if v.returncode != 0:
-                    print(f"  [FAIL] {name}: wasm-validate: {v.stderr.strip()[:200]}")
-                    failed += 1
-                    continue
-            got = run_cmd([node, runner, wasm])
-            if got.returncode == ref.returncode and got.stdout == ref.stdout:
-                print(f"  [PASS] {name}")
-                passed += 1
-            else:
-                print(f"  [FAIL] {name}")
-                print(f"    ref rc={ref.returncode} out={ref.stdout!r}")
-                print(f"    wasm rc={got.returncode} out={got.stdout!r} err={got.stderr!r}")
-                failed += 1
+    td = tempfile.mkdtemp()
+
+    def one(path):
+        name = os.path.basename(path)
+        ref_bin = os.path.join(td, name + ".ref")
+        cc = run_cmd(["clang", "-O2", "-std=c99", path, "-lm", "-o", ref_bin])
+        if cc.returncode != 0:
+            return ("SKIP", name, cc.stderr.strip())
+        ref = run_cmd([ref_bin])
+
+        wasm = os.path.join(td, name + ".wasm")
+        build = run_cmd([cf, "--wasm", "-o", wasm, path])
+        if build.returncode != 0:
+            return ("FAIL", name, f"wasm build: {build.stderr.strip()[:200]}")
+        if validate:
+            v = run_cmd([validate, wasm])
+            if v.returncode != 0:
+                return ("FAIL", name, f"wasm-validate: {v.stderr.strip()[:200]}")
+        got = run_cmd([node, runner, wasm])
+        if got.returncode == ref.returncode and got.stdout == ref.stdout:
+            return ("PASS", name, "")
+        return ("FAIL", name,
+                f"    ref rc={ref.returncode} out={ref.stdout!r}\n"
+                f"    wasm rc={got.returncode} out={got.stdout!r} err={got.stderr!r}")
+
+    try:
+        results = run_pool(one, programs, jobs)
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+    passed = failed = skipped = 0
+    for status, name, detail in results:
+        if status == "PASS":
+            print(f"  [PASS] {name}")
+            passed += 1
+        elif status == "SKIP":
+            print(f"  [SKIP] {name}: clang failed: {detail}")
+            skipped += 1
+        else:
+            print(f"  [FAIL] {name}")
+            print(detail)
+            failed += 1
     tail = f", {skipped} skipped" if skipped else ""
     print(f"[Wasm] {passed}/{passed + failed} passed{tail}.")
     return failed == 0
@@ -119,6 +169,7 @@ def main():
     ok = True
     host_arch = platform.machine()
     cf_native = os.path.join(ROOT, "cfabric")
+    jobs = parse_jobs(sys.argv[1:])
 
     # Without an oracle there is no differential test to run.  Calling clang
     # unguarded raised FileNotFoundError and aborted the whole suite; a missing
@@ -129,15 +180,15 @@ def main():
         sys.exit(0)
 
     if host_arch in ("arm64", "aarch64"):
-        ok &= test_arch("ARM64", [cf_native], [])
+        ok &= test_arch("ARM64", [cf_native], [], jobs)
         cf_x64 = os.path.join(ROOT, "cfabric-x64")
         if os.path.exists(cf_x64):
-            ok &= test_arch("x86-64", ["arch", "-x86_64", cf_x64], ["-arch", "x86_64"])
+            ok &= test_arch("x86-64", ["arch", "-x86_64", cf_x64], ["-arch", "x86_64"], jobs)
     else:
-        ok &= test_arch("x86-64", [cf_native], [])
+        ok &= test_arch("x86-64", [cf_native], [], jobs)
 
     if "--wasm" in sys.argv[1:]:
-        ok &= test_wasm()
+        ok &= test_wasm(jobs)
 
     sys.exit(0 if ok else 1)
 

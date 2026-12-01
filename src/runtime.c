@@ -39,10 +39,45 @@ CFState g_cf;
 static int s_slab_is_mapjit = 1;
 #endif
 
+/* --- Parallel --link planning ---------------------------------------------
+ * A parallel link runs one forked worker per batch of TUs.  fork() shares the
+ * parent's mappings, but only MAP_SHARED writes are visible after the child
+ * exits: the slab and the data arena are therefore MAP_SHARED when (and only
+ * when) the CLI planned a parallel link before cf_fabric_init().  A slab that
+ * is already mapped is left alone, so libcfabric callers keep the sequential
+ * mapping. */
+static int s_plan_tus;
+static int s_plan_jobs;
+static int s_slab_shared;
+
+void cf_link_plan_set(int tus, int jobs) {
+    s_plan_tus  = tus  > 0 ? tus  : 0;
+    s_plan_jobs = jobs > 1 ? jobs : 1;
+}
+
+int cf_link_plan_jobs(void) { return s_plan_jobs; }
+int cf_link_plan_tus(void)  { return s_plan_tus; }
+int cf_link_slab_shared(void) { return s_slab_shared; }
+
+static size_t cf_planned_slab_size(int *out_shared) {
+    *out_shared = 0;
+    if (s_plan_jobs <= 1 || s_plan_tus < 2) return JIT_BUF_SIZE;
+    size_t need = (size_t)s_plan_tus * CF_LINK_CODE_SLICE + (1u << 20);
+    if (need > CF_LINK_SLAB_MAX) return JIT_BUF_SIZE;/* fall back to serial */
+    /* Any explicit parallel plan gets the shared mapping, even when the
+     * ordinary 4 MB slab is big enough: --jobs N must mean the same thing on a
+     * four-TU program as on Doom. */
+    *out_shared = 1;
+    return need < JIT_BUF_SIZE ? JIT_BUF_SIZE : need;
+}
+
 int cf_fabric_init(void) {
     if (g_cf.jit_slab_base != NULL) {
         return 0;
     }
+
+    int slab_shared = 0;
+    size_t slab_size = cf_planned_slab_size(&slab_shared);
 
 #if CF_ABI_DARWIN
     /* Are we ourselves JIT-compiled (a self-hosted CFabric)?
@@ -52,22 +87,27 @@ int cf_fabric_init(void) {
      * toggle is process-wide per thread: an inner write-enable would revoke
      * execute permission from the very code that is running, which is an
      * immediate SIGBUS.  mprotect has no such global state, so a nested JIT
-     * takes a private mapping instead. */
+     * takes a private mapping instead.
+     *
+     * A parallel-link slab is MAP_SHARED, which MAP_JIT rejects (EINVAL), so it
+     * also takes the mprotect path and must not use the toggle. */
     Dl_info self_info;
     int have_self = dladdr((void *)(uintptr_t)&cf_fabric_init, &self_info);
-    s_slab_is_mapjit = (have_self != 0);
+    s_slab_is_mapjit = (have_self != 0) && !slab_shared;
 #endif
 
-    /* 1. Allocate 4 MB executable JIT fabric slab */
+    /* 1. Allocate the executable JIT fabric slab.  A parallel link reserves one
+     * fixed code slice per TU; every other mode keeps the 4 MB slab. */
 #if CF_ABI_DARWIN
-    void *jit = mmap(NULL, JIT_BUF_SIZE,
+    void *jit = mmap(NULL, slab_size,
                      s_slab_is_mapjit ? (PROT_READ | PROT_WRITE | PROT_EXEC)
                                       : (PROT_READ | PROT_WRITE),
-                     MAP_PRIVATE | MAP_ANON | (s_slab_is_mapjit ? MAP_JIT : 0), -1, 0);
+                     (slab_shared ? MAP_SHARED : MAP_PRIVATE) | MAP_ANON |
+                         (s_slab_is_mapjit ? MAP_JIT : 0), -1, 0);
 #else
-    void *jit = mmap(NULL, JIT_BUF_SIZE,
+    void *jit = mmap(NULL, slab_size,
                      PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANON, -1, 0);
+                     (slab_shared ? MAP_SHARED : MAP_PRIVATE) | MAP_ANON, -1, 0);
 #endif
     if (jit == MAP_FAILED) {
         return -1;
@@ -75,20 +115,25 @@ int cf_fabric_init(void) {
     g_cf.jit_slab_base = (uint8_t *)jit;
     g_cf.jit_slab_cur  = (uint8_t *)jit;
     g_cf.jit_buf       = (uint8_t *)jit;
+    g_cf.jit_slab_size = (uint32_t)slab_size;
+    s_slab_shared      = slab_shared;
 
-    /* 2. Allocate 16 MB lazy-paged global/static data arena */
+    /* 2. Allocate the lazy-paged global/static data arena.  Fork workers copy
+     * string literals into it, so a parallel link needs MAP_SHARED here too. */
     void *data = mmap(NULL, DATA_ARENA_SIZE,
                       PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANON, -1, 0);
+                      (slab_shared ? MAP_SHARED : MAP_PRIVATE) | MAP_ANON, -1, 0);
     if (data == MAP_FAILED) {
         /* Roll the slab back out.  jit_slab_base is cf_fabric_init()'s
          * idempotency guard, so leaving it set here made every later call
          * return 0 with data_arena still NULL -- and OP_GLOB_ADDR then
          * computed NULL + offset, so the JIT'd program wrote to low memory. */
-        munmap(jit, JIT_BUF_SIZE);
+        munmap(jit, slab_size);
         g_cf.jit_slab_base = NULL;
         g_cf.jit_slab_cur  = NULL;
         g_cf.jit_buf       = NULL;
+        g_cf.jit_slab_size = 0;
+        s_slab_shared      = 0;
         return -1;
     }
     g_cf.data_arena = (uint8_t *)data;
@@ -116,6 +161,12 @@ int cf_fabric_init(void) {
  * cf_fabric_write_enable() above the emitter. */
 static int s_write_on;
 
+/* Shared (parallel --link) slab protection, so the per-TU write-enable does not
+ * pay an mprotect: 0 = RW, 1 = RX.  The mapping is RW when the workers start
+ * and RX after the parent links; a later compile in the same process flips it
+ * back. */
+static int s_slab_rx;
+
 void cf_fabric_write_enable(void) {
     s_write_on = 1;
 #if CF_ABI_DARWIN
@@ -128,7 +179,18 @@ void cf_fabric_write_enable(void) {
         return;
     }
 #endif
-    mprotect(g_cf.jit_slab_base, JIT_BUF_SIZE, PROT_READ | PROT_WRITE);
+    if (s_slab_shared) {
+        if (s_slab_rx) {
+            mprotect(g_cf.jit_slab_base,
+                     g_cf.jit_slab_size ? g_cf.jit_slab_size : JIT_BUF_SIZE,
+                     PROT_READ | PROT_WRITE);
+            s_slab_rx = 0;
+        }
+        return;
+    }
+    mprotect(g_cf.jit_slab_base,
+             g_cf.jit_slab_size ? g_cf.jit_slab_size : JIT_BUF_SIZE,
+             PROT_READ | PROT_WRITE);
 }
 
 void cf_fabric_exec_enable(void) {
@@ -139,7 +201,18 @@ void cf_fabric_exec_enable(void) {
         return;
     }
 #endif
-    mprotect(g_cf.jit_slab_base, JIT_BUF_SIZE, PROT_READ | PROT_EXEC);
+    if (s_slab_shared) {
+        if (!s_slab_rx) {
+            mprotect(g_cf.jit_slab_base,
+                     g_cf.jit_slab_size ? g_cf.jit_slab_size : JIT_BUF_SIZE,
+                     PROT_READ | PROT_EXEC);
+            s_slab_rx = 1;
+        }
+        return;
+    }
+    mprotect(g_cf.jit_slab_base,
+             g_cf.jit_slab_size ? g_cf.jit_slab_size : JIT_BUF_SIZE,
+             PROT_READ | PROT_EXEC);
 }
 
 void cf_fabric_flush_icache(void *ptr, size_t len) {
@@ -163,9 +236,10 @@ uint32_t cf_jit_capacity(void) {
      * the cursor forward).  The emitters index from jit_buf, so what they may
      * write is whatever is left to the end of the slab. */
     if (!g_cf.jit_slab_base || !g_cf.jit_buf) return JIT_BUF_SIZE;
+    uint32_t slab_size = g_cf.jit_slab_size ? g_cf.jit_slab_size : JIT_BUF_SIZE;
     size_t off = (size_t)(g_cf.jit_buf - g_cf.jit_slab_base);
-    if (off >= (size_t)JIT_BUF_SIZE) return 0;
-    return (uint32_t)((size_t)JIT_BUF_SIZE - off);
+    if (off >= (size_t)slab_size) return 0;
+    return (uint32_t)((size_t)slab_size - off);
 }
 
 int64_t cf_now_ns(void) {
@@ -528,6 +602,34 @@ void cf_link_record_reloc(uint32_t patch_off, const char *name) {
     r->patch_off = patch_off;
     strncpy(r->name, name, 63);
     r->name[63] = '\0';
+}
+
+/* Read-only views of the link tables, used by the parallel linker to import a
+ * forked worker's symbols and relocations.  The structs themselves stay private
+ * to this file. */
+uint32_t cf_link_sym_count(void) { return s_link.sym_count; }
+
+void cf_link_sym_get(uint32_t i, char *name, size_t cap,
+                     int *is_code, uint32_t *value, uint32_t *body_value) {
+    if (i >= s_link.sym_count) { name[0] = '\0'; return; }
+    const CfLinkSym *sy = &s_link.syms[i];
+    size_t n = strlen(sy->name);
+    if (n >= cap) n = cap - 1;
+    memcpy(name, sy->name, n);
+    name[n] = '\0';
+    if (is_code) *is_code = sy->is_code;
+    if (value) *value = sy->value;
+    if (body_value) *body_value = sy->body_value;
+}
+
+void cf_link_reloc_get(uint32_t i, uint32_t *patch_off, char *name, size_t cap) {
+    if (i >= s_link.reloc_count) { name[0] = '\0'; if (patch_off) *patch_off = 0; return; }
+    const CfLinkReloc *r = &s_link.relocs[i];
+    size_t n = strlen(r->name);
+    if (n >= cap) n = cap - 1;
+    memcpy(name, r->name, n);
+    name[n] = '\0';
+    if (patch_off) *patch_off = r->patch_off;
 }
 
 void cf_link_note_init(uint32_t jit_off) {

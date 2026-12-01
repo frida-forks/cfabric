@@ -19,12 +19,12 @@
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #if defined(__linux__) && defined(__aarch64__)
 #include <errno.h>
 #include <limits.h>
 #include <spawn.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 
 extern char **environ;
@@ -71,6 +71,7 @@ static void print_usage(void) {
         "  --stats                Print compile/run telemetry\n"
         "  --emit-only            Compile and emit, then stop before running (native)\n"
         "  --link a.c b.c ...     Compile each file separately and link them (ARM64)\n"
+        "  --jobs[=N]             --link: compile TUs in N forked workers (auto)\n"
         "  --parallel[=N]         Split eligible loops across N threads (default: all CPUs)\n"
         "  --par-unroll[=N]       Force spatial unroll (N lanes, no threads; testing)\n"
         "  --verilog              Emit Verilator-clean Verilog-2001 RTL\n"
@@ -286,6 +287,7 @@ int main(int argc, char **argv) {
     int prog_arg_start    = argc;
     char *link_inputs[256];
     int   link_count = 0;
+    int   link_jobs  = 0;   /* 0 = pick a default at link time */
     bool  link_mode = false;
 
     for (int i = 1; i < argc; i++) {
@@ -308,6 +310,15 @@ int main(int argc, char **argv) {
             break;
         }
         if (strcmp(a, "--link") == 0) { link_mode = true; continue; }
+        if (strcmp(a, "--jobs") == 0) {
+            if (i + 1 >= argc) cf_die(0, "--jobs requires a worker count");
+            link_jobs = atoi(argv[++i]);
+            continue;
+        }
+        if (strncmp(a, "--jobs=", 7) == 0) {
+            link_jobs = atoi(a + 7);
+            continue;
+        }
         if (strcmp(a, "--netlist") == 0)    { g_cf.cli_flags |= CLI_DUMP_NETLIST; continue; }
         if (strcmp(a, "--disasm") == 0)     { g_cf.cli_flags |= CLI_DUMP_DISASM;  continue; }
         if (strcmp(a, "--stats") == 0)      { g_cf.cli_flags |= CLI_DUMP_STATS;   continue; }
@@ -440,7 +451,32 @@ int main(int argc, char **argv) {
 #endif
     }
 
+    if (link_jobs != 0 && !link_mode) {
+        /* --jobs means "compile these TUs concurrently"; without --link there
+         * is exactly one TU, so accepting it would silently do nothing. */
+        cf_die(0, "--jobs requires --link");
+    }
     if (link_mode && link_count > 0) {
+        /* The parallel linker needs MAP_SHARED slab/arena mappings, which can
+         * only be chosen before the fabric is initialised.  Default to a small
+         * worker pool only when there is enough work to pay for the forks. */
+        int jobs = link_jobs;
+        if (jobs <= 0) {
+            const char *env = getenv("CF_LINK_JOBS");
+            jobs = env ? atoi(env) : 0;
+        }
+        if (jobs <= 0) {
+            /* Default to parallel only when the link is big enough for the
+             * forks to disappear in the compile work.  An explicit --jobs is
+             * honoured as given. */
+            struct stat st;
+            long long src_bytes = 0;
+            for (int i = 0; i < link_count; i++)
+                if (stat(link_inputs[i], &st) == 0) src_bytes += st.st_size;
+            jobs = (link_count >= 8 && src_bytes >= 512 * 1024) ? 4 : 1;
+        }
+        if (jobs > 32) jobs = 32;
+        cf_link_plan_set(link_count, jobs);
         if (cf_fabric_init() != 0) {
             fprintf(stderr, "cfabric: failed to initialize JIT fabric\n");
             return 1;

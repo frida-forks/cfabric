@@ -8,6 +8,8 @@
  * ============================================================================ */
 #include "cfabric_ir.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ============================================================================
@@ -1073,49 +1075,64 @@ static bool is_side_effect_root(uint8_t op) {
     }
 }
 
+/* Worklist state for pass_dce().  The old implementation recomputed the whole
+ * core (two full scans) once per fixed-point round: a loop back-edge can carry
+ * a value from a later node to an earlier one, so a single backward sweep is
+ * not enough, and the number of rounds is unbounded.  The worklist computes
+ * the identical least fixed point in O(nodes + edges): when a node becomes
+ * live its inputs are pushed, and when a Flip-Flop slot becomes live every
+ * OP_FFLOP_WR writing it is pushed.  `wr_next` links the writes of one slot,
+ * built in the same pass that clears the flags. */
+static uint32_t s_dce_wr_head[MAX_LOCALS];
+static uint32_t s_dce_wr_next[MAX_NODES];
+static uint32_t s_dce_stack[MAX_NODES];
+
 static void pass_dce(uint32_t start, uint32_t end) {
     /* Exact fixed-point DCE including dead Flip-Flop store elimination:
      * OP_FFLOP_WR(slot) is only live if at least one live OP_FFLOP_RD(slot) exists! */
     uint8_t flop_live[MAX_LOCALS];
     memset(flop_live, 0, sizeof(flop_live));
+    for (int k = 0; k < MAX_LOCALS; k++) s_dce_wr_head[k] = WIRE_NONE;
 
+    uint32_t sp = 0;
     for (uint32_t i = start; i < end; i++) {
-        g_cf.nodes[i].flags &= (uint8_t)~(FLAG_LIVE | FLAG_DEAD);
-        if (is_side_effect_root(g_cf.nodes[i].op)) {
-            g_cf.nodes[i].flags |= FLAG_LIVE;
+        Node *n = &g_cf.nodes[i];
+        n->flags &= (uint8_t)~(FLAG_LIVE | FLAG_DEAD);
+        s_dce_wr_next[i] = WIRE_NONE;
+        if (n->op == OP_FFLOP_WR && n->imm >= 0 && n->imm < MAX_LOCALS) {
+            s_dce_wr_next[i]  = s_dce_wr_head[n->imm];
+            s_dce_wr_head[n->imm] = i;
+        }
+        if (is_side_effect_root(n->op)) {
+            n->flags |= FLAG_LIVE;
+            s_dce_stack[sp++] = i;
         }
     }
 
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (int64_t i = (int64_t)end - 1; i >= (int64_t)start; i--) {
-            Node *n = &g_cf.nodes[i];
-            if (!(n->flags & FLAG_LIVE)) continue;
-            if (n->op == OP_FFLOP_RD && n->imm >= 0 && n->imm < MAX_LOCALS && !flop_live[n->imm]) {
-                flop_live[n->imm] = 1;
-                changed = true;
-            }
-            if (n->in0 != WIRE_NONE && !(g_cf.nodes[n->in0].flags & FLAG_LIVE)) {
-                g_cf.nodes[n->in0].flags |= FLAG_LIVE;
-                changed = true;
-            }
-            if (n->in1 != WIRE_NONE && !(g_cf.nodes[n->in1].flags & FLAG_LIVE)) {
-                g_cf.nodes[n->in1].flags |= FLAG_LIVE;
-                changed = true;
-            }
-            if (n->in2 != WIRE_NONE && !(g_cf.nodes[n->in2].flags & FLAG_LIVE)) {
-                g_cf.nodes[n->in2].flags |= FLAG_LIVE;
-                changed = true;
+    while (sp > 0) {
+        uint32_t i = s_dce_stack[--sp];
+        Node *n = &g_cf.nodes[i];
+
+        if (n->op == OP_FFLOP_RD && n->imm >= 0 && n->imm < MAX_LOCALS && !flop_live[n->imm]) {
+            flop_live[n->imm] = 1;
+            for (uint32_t w = s_dce_wr_head[n->imm]; w != WIRE_NONE; w = s_dce_wr_next[w]) {
+                if (!(g_cf.nodes[w].flags & FLAG_LIVE)) {
+                    g_cf.nodes[w].flags |= FLAG_LIVE;
+                    s_dce_stack[sp++] = w;
+                }
             }
         }
-        for (uint32_t i = start; i < end; i++) {
-            Node *n = &g_cf.nodes[i];
-            if (n->op == OP_FFLOP_WR && !(n->flags & FLAG_LIVE) &&
-                n->imm >= 0 && n->imm < MAX_LOCALS && flop_live[n->imm]) {
-                n->flags |= FLAG_LIVE;
-                changed = true;
-            }
+        if (n->in0 != WIRE_NONE && !(g_cf.nodes[n->in0].flags & FLAG_LIVE)) {
+            g_cf.nodes[n->in0].flags |= FLAG_LIVE;
+            s_dce_stack[sp++] = n->in0;
+        }
+        if (n->in1 != WIRE_NONE && !(g_cf.nodes[n->in1].flags & FLAG_LIVE)) {
+            g_cf.nodes[n->in1].flags |= FLAG_LIVE;
+            s_dce_stack[sp++] = n->in1;
+        }
+        if (n->in2 != WIRE_NONE && !(g_cf.nodes[n->in2].flags & FLAG_LIVE)) {
+            g_cf.nodes[n->in2].flags |= FLAG_LIVE;
+            s_dce_stack[sp++] = n->in2;
         }
     }
 
@@ -1246,6 +1263,22 @@ static bool inline_into_core(uint32_t caller_id) {
     }
     if (!any_cand) return false;
 
+    /* Live integer Flip-Flops of the caller: the register-pressure gate below
+     * asks for this on every candidate call site, but it depends only on the
+     * caller's node range, which does not change until the rewrite at the end
+     * of this function.  Count it once instead of once per call. */
+    uint8_t caller_live_int[MAX_LOCALS];
+    memset(caller_live_int, 0, sizeof(caller_live_int));
+    uint32_t caller_int_cnt = 0;
+    for (uint32_t ci = start; ci < end; ci++) {
+        const Node *cn = &g_cf.nodes[ci];
+        if (!(cn->flags & FLAG_DEAD) && (cn->op == OP_FFLOP_RD || cn->op == OP_FFLOP_WR) &&
+            !caller->flop_is_fp[cn->imm] && !caller_live_int[cn->imm]) {
+            caller_live_int[cn->imm] = 1;
+            caller_int_cnt++;
+        }
+    }
+
     uint32_t out_cnt = 0;
     bool did_inline  = false;
     uint32_t pending_args[16];
@@ -1314,18 +1347,6 @@ static bool inline_into_core(uint32_t caller_id) {
             }
             if (has_ret) new_slots_total++;
 
-            /* Count caller live int flops accurately for ARM64 register budget */
-            uint8_t caller_live_int[MAX_LOCALS];
-            memset(caller_live_int, 0, sizeof(caller_live_int));
-            uint32_t caller_int_cnt = 0;
-            for (uint32_t ci = start; ci < end; ci++) {
-                const Node *cn = &g_cf.nodes[ci];
-                if (!(cn->flags & FLAG_DEAD) && (cn->op == OP_FFLOP_RD || cn->op == OP_FFLOP_WR) &&
-                    !caller->flop_is_fp[cn->imm] && !caller_live_int[cn->imm]) {
-                    caller_live_int[cn->imm] = 1;
-                    caller_int_cnt++;
-                }
-            }
             /* Gate looping callees against register-pressure thrashing in already-saturated callers */
             uint32_t cal_loops = count_core_loops(cal);
             bool reg_ok = true;
@@ -3590,6 +3611,31 @@ void cf_opt_netlist(void) {
     g_cf.stat_dead_pruned = 0;
     g_cf.stat_nodes_live  = 0;
 
+    /* Per-pass timing, off unless CF_OPT_TRACE is set.  Kept in the compiler
+     * because compile time is a first-class metric here: when a pass is made
+     * faster the next one simply becomes the hot spot, and guessing which one
+     * wastes more time than these four counters cost. */
+    static int64_t pass_ns[12];
+    static const char *pass_names[12];
+    static int trace = -1;
+    if (trace < 0) trace = getenv("CF_OPT_TRACE") != NULL;
+    memset(pass_ns, 0, sizeof(pass_ns));
+
+#define OPT_PASS(slot, call) do {                                   \
+        int64_t _t0 = trace ? cf_now_ns() : 0;                        \
+        call;                                                         \
+        if (trace) pass_ns[slot] += cf_now_ns() - _t0;                \
+    } while (0)
+#define OPT_NAME(slot, text) do { pass_names[slot] = (text); } while (0)
+    enum { P_CAS, P_TAIL, P_IFC, P_IDIOM, P_DIV, P_DSP, P_DCE,
+           P_INLINE, P_LICM, P_HOIST, P_OUTLINE };
+    OPT_NAME(P_CAS, "const_and_sr"); OPT_NAME(P_TAIL, "tail_accum");
+    OPT_NAME(P_IFC, "if_convert");   OPT_NAME(P_IDIOM, "bit_idioms");
+    OPT_NAME(P_DIV, "const_div");    OPT_NAME(P_DSP, "dsp_fusion");
+    OPT_NAME(P_DCE, "dce");          OPT_NAME(P_INLINE, "inline");
+    OPT_NAME(P_LICM, "licm");        OPT_NAME(P_HOIST, "hoist_globals");
+    OPT_NAME(P_OUTLINE, "outline_cold");
+
     cf_opt_validate_parallel();
     cf_opt_validate_unrolled();
 
@@ -3597,21 +3643,26 @@ void cf_opt_netlist(void) {
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
         if (!core->is_defined) continue;
-        pass_const_and_sr(core->start_node, core->end_node);
-        if (pass_tail_accum_loop(c)) {
-            pass_const_and_sr(core->start_node, core->end_node);
+        OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
+        bool tailed = false;
+        OPT_PASS(P_TAIL, tailed = pass_tail_accum_loop(c));
+        if (tailed) {
+            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
         }
-        for (int it = 0; it < 4 && pass_if_convert(core); it++) {
-            pass_const_and_sr(core->start_node, core->end_node);
+        for (int it = 0; it < 4; it++) {
+            bool conv = false;
+            OPT_PASS(P_IFC, conv = pass_if_convert(core));
+            if (!conv) break;
+            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
         }
         if (pass_recognize_bit_idioms(core)) {
-            pass_const_and_sr(core->start_node, core->end_node);
+            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
         }
         if (pass_expand_const_div(core)) {
-            pass_const_and_sr(core->start_node, core->end_node);
+            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
         }
-        pass_dsp_fusion(core->start_node, core->end_node);
-        pass_dce(core->start_node, core->end_node);
+        OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
+        OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
     }
 
     /* Round 2: Inline small pure-leaf IP Cores & re-optimize expanded callers */
@@ -3619,19 +3670,24 @@ void cf_opt_netlist(void) {
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
         if (!core->is_defined) continue;
-        if (inline_into_core(c)) {
-            pass_const_and_sr(core->start_node, core->end_node);
-            for (int it = 0; it < 4 && pass_if_convert(core); it++) {
-                pass_const_and_sr(core->start_node, core->end_node);
+        bool inlined = false;
+        OPT_PASS(P_INLINE, inlined = inline_into_core(c));
+        if (inlined) {
+            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
+            for (int it = 0; it < 4; it++) {
+                bool conv = false;
+                OPT_PASS(P_IFC, conv = pass_if_convert(core));
+                if (!conv) break;
+                OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
             }
             if (pass_recognize_bit_idioms(core)) {
-                pass_const_and_sr(core->start_node, core->end_node);
+                OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
             }
             if (pass_expand_const_div(core)) {
-                pass_const_and_sr(core->start_node, core->end_node);
+                OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
             }
-            pass_dsp_fusion(core->start_node, core->end_node);
-            pass_dce(core->start_node, core->end_node);
+            OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
+            OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }
     }
 
@@ -3639,12 +3695,25 @@ void cf_opt_netlist(void) {
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
         if (!core->is_defined) continue;
-        if (pass_licm(core)) {
-            pass_const_and_sr(core->start_node, core->end_node);
-            pass_dsp_fusion(core->start_node, core->end_node);
-            pass_dce(core->start_node, core->end_node);
+        bool licm = false;
+        OPT_PASS(P_LICM, licm = pass_licm(core));
+        if (licm) {
+            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
+            OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
+            OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }
-        pass_hoist_global_addrs(core);
-        pass_outline_cold_exits(core);
+        OPT_PASS(P_HOIST, pass_hoist_global_addrs(core));
+        OPT_PASS(P_OUTLINE, pass_outline_cold_exits(core));
     }
+
+    if (trace) {
+        fprintf(stderr, "[opt]");
+        for (int i = 0; i <= P_OUTLINE; i++) {
+            if (pass_names[i] && pass_ns[i] > 0)
+                fprintf(stderr, " %s=%.3f", pass_names[i], (double)pass_ns[i] / 1e6);
+        }
+        fprintf(stderr, " ms\n");
+    }
+#undef OPT_PASS
+#undef OPT_NAME
 }

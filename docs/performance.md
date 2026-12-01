@@ -277,6 +277,13 @@ than Clang and ~39× faster than GCC. GCC is the slowest of the four on these sm
 inputs because on macOS it drives an external assembler and `ld64` for every file;
 most of TinyCC's 27 ms is process start, not compilation.
 
+Compiler-internals timing (`CF_LINK_TRACE=1` for pipeline stages,
+`CF_OPT_TRACE=1` for per-pass optimizer time) is documented in
+[`compile-parallelism.md`](compile-parallelism.md). The two recent changes there
+are an exact worklist for fixed-point DCE (netlist-identical, ~10% off opt on
+the largest single TU) and fork-based parallel `--link`, which is opt-in by
+size and falls back to this sequential pipeline on any surprise.
+
 The scaling is the interesting part: on the largest input, `examples/sudoku_dlx.c`,
 CFabric takes 1.77 ms pipeline / 5.46 ms wall against 28.5 ms (tcc), 180.9 ms
 (clang) and 281.1 ms (gcc) — CFabric's cost tracks the netlist, while the native
@@ -336,6 +343,13 @@ normal executable, so their wall time includes assembling, object I/O and linkin
 | In-process pipeline (ms) | **122.8** | n/a | n/a | n/a |
 | Generated code (B) | 1,036,084 | **223,396** | 441,556 | 270,836 |
 | Executable (B) | n/a (JIT) | 583,400 | 790,336 | **567,048** |
+
+At this size the parallel linker applies automatically. On the same host, the
+same 82-TU link measured 157.7 ms at `--jobs 1`, 104.2 ms at 2, 71.0 ms at 4 and
+66.8 ms at 8 workers (2.2-2.4×), with identical linked-engine startup output.
+The absolute 122.8 ms below is the sequential pipeline on the original,
+quieter host; the ratio is the portable number. See
+[`compile-parallelism.md`](compile-parallelism.md) §3.
 
 Two things change at this scale. First, CFabric's process overhead disappears into
 the work: pipeline and wall clock converge at ~123 ms, because the ~2.9 ms startup

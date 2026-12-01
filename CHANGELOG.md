@@ -4,6 +4,44 @@ All notable changes to CFabric are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `--jobs N` / `CF_LINK_JOBS` for `--link`: translation units are compiled in
+  forked workers writing into fixed slices of a MAP_SHARED JIT slab and data
+  arena; the parent imports symbols and relocations in command-line order, so
+  linked programs behave exactly like the sequential linker. Any slice, table or
+  worker failure falls back to the sequential path. Chosen automatically for
+  links of 8+ TUs and 512 KB+ of source; `--jobs 1` is the old path.
+  Doom's 82 TUs link in 71 ms at 4 workers vs 158 ms sequentially on this host.
+  Design and measurements: `docs/compile-parallelism.md`.
+- `make test-par` / `tools/run_suites.py`: run the independent test suites
+  concurrently (3-4x faster wall clock; `tests/run_tests.py --jobs N` alone took
+  the ARM64+x86-64 differential matrix from 12.4 s to 2.4 s).
+- `tools/golden.py` (`make golden`, `make golden-check`): freeze and diff
+  netlist, `--stats`, Verilog and wasm output for the whole corpus, so compiler
+  changes can prove they did not alter generated code.
+- `bench/compile_stages.py`, `CF_OPT_TRACE` per-pass timing (alongside the
+  existing `CF_LINK_TRACE`) and `tools/doom_triage.py --jobs` for compile-time
+  work.
+- `tests/test_link_parallel.py`: serial/parallel output equality, repeatability,
+  and the data-slice, relocation-table and broken-TU fallbacks.
+- `tools/doom_link.py` now applies the two throwaway source fixes that current
+  doomgeneric HEAD needs (bitfields in `i_video.h`, a quoted system include), so
+  `make doom-link` works on a fresh clone; `--no-shim` keeps the raw tree. The
+  shim logic is shared with `tools/doom_graph.py`.
+
+### Changed
+
+- `pass_dce()` is an exact worklist over the same least fixed point instead of
+  rescanning each core once per fixed-point round. Netlist, code and Verilog are
+  unchanged; opt time on the largest single TU fell ~10-13%.
+- `inline_into_core()` counts the caller's live integer Flip-Flops once per
+  caller instead of once per candidate call site.
+- Virtual `<unistd.h>`/`<sys/wait.h>` now declare `fork`, `dup2`, `_exit`,
+  `waitpid` and `pid_t` for a self-hosted compiler.
+
 ## [1.0.0] - 2026-11-30
 
 First public release.

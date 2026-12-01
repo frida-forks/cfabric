@@ -29,11 +29,9 @@ Outputs (defaults):
 """
 import argparse
 import os
-import re
 import shutil
 import subprocess
 import sys
-import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -41,72 +39,6 @@ import doom_link as dl  # noqa: E402  (same-directory tool module)
 
 ROOT = os.path.dirname(HERE)
 TOOL = os.path.join(HERE, "netlist_graph.py")
-
-BITFIELD = re.compile(r"uint32_t\s+(\w+)\s*:\s*8\s*;")
-SYS_INCLUDE = re.compile(
-    r'#include\s+"(stdlib|stdio|string|math|stdint|stddef|stdbool|ctype|time|'
-    r'errno|limits|inttypes)\.h"')
-
-PLATFORM_RE = re.compile(r"^(doomgeneric_\w+|i_(sdl|allegro|win|xlib)\w*)\.c$")
-
-
-def base_dir(path):
-    """The directory that holds the Doom sources (and Makefile.linuxvt)."""
-    if os.path.exists(os.path.join(path, "Makefile.linuxvt")):
-        return path
-    inner = os.path.join(path, "doomgeneric")
-    if os.path.exists(os.path.join(inner, "Makefile.linuxvt")):
-        return inner
-    return path
-
-
-def discover(base):
-    units = dl.find_units(base)
-    if units:
-        return units
-    # No Makefile.linuxvt: same rule as doom_link, applied to every .c file.
-    out = []
-    for name in sorted(os.listdir(base)):
-        if not name.endswith(".c") or PLATFORM_RE.match(name):
-            continue
-        text = open(os.path.join(base, name), errors="ignore").read()
-        if re.search(r"^\s*int\s+main\s*\(", text, re.M):
-            continue
-        out.append(os.path.join(base, name))
-    return out
-
-
-def shim(src):
-    """Copy the tree and apply the two layout-preserving source fixes."""
-    tmp = tempfile.mkdtemp(prefix="cf_doom_shim_")
-    dst = os.path.join(tmp, "doom")
-    shutil.copytree(src, dst)
-    fixes = []
-
-    iv = os.path.join(dst, "i_video.h")
-    if os.path.exists(iv):
-        text = open(iv, errors="ignore").read()
-        new = BITFIELD.sub(r"uint8_t \1;", text)
-        if new != text:
-            open(iv, "w").write(new)
-            fixes.append(f"{len(BITFIELD.findall(text))} bitfield declarations "
-                         "in i_video.h")
-
-    quoted = 0
-    for dirpath, _dirs, files in os.walk(dst):
-        for name in files:
-            if not name.endswith((".c", ".h")):
-                continue
-            path = os.path.join(dirpath, name)
-            text = open(path, errors="ignore").read()
-            new = SYS_INCLUDE.sub(lambda m: "#include <%s.h>" % m.group(1), text)
-            if new != text:
-                open(path, "w").write(new)
-                quoted += 1
-    if quoted:
-        fixes.append(f"{quoted} quoted system include(s)")
-    return tmp, dst, fixes
-
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -126,13 +58,13 @@ def main():
     if not os.path.isdir(args.doom):
         print("doom_graph: no such directory: %s" % args.doom, file=sys.stderr)
         return 2
-    base = base_dir(args.doom)
-    units = discover(base)
+    base = dl.base_dir(args.doom)
+    units = dl.find_units(base)
     if not units:
         print("doom_graph: no translation units found", file=sys.stderr)
         return 2
 
-    tmp, shadow, fixes = shim(base)
+    tmp, shadow, fixes = dl.shim(base)
     try:
         if fixes:
             print("doom_graph: shimmed a throwaway copy (%s); your tree is untouched"

@@ -25,6 +25,9 @@ make test-portable
 # Full macOS matrix (TIGR/Juggler Cocoa hosts, --link, va_list, Rosetta x64,
 # QEMU, Verilator, Game Boy, Wasm, fuzz):
 make test
+
+# The same suites, run concurrently (independent processes, own temp dirs):
+make test-par
 ```
 
 A change is ready when `make CC=clang check` is clean and the relevant suite
@@ -34,6 +37,31 @@ passes. If you touched code generation, also run the differential suite:
 python3 tests/run_tests.py
 python3 tests/run_tests.py --wasm
 ```
+
+### Proving that generated code did not change
+
+`make golden` freezes the netlist, `--stats`, Verilog and wasm output of the
+whole corpus in `.golden.txt` (outside `build/`, because `make check` wipes
+that directory). After a change that should be behaviour-preserving:
+
+```sh
+make golden-check          # must print "identical"
+python3 tests/test_link_parallel.py   # serial vs parallel --link, and fallbacks
+```
+
+The baseline is a local artefact and is git-ignored. `--disasm` is not part of
+it: emitted bytes embed the randomised JIT slab address.
+
+### Measuring the compiler itself
+
+```sh
+CF_LINK_TRACE=1 ./cfabric --emit-only examples/gameboy/gb_cli.c   # stages
+CF_OPT_TRACE=1  ./cfabric --emit-only examples/gameboy/gb_cli.c   # optimizer passes
+python3 bench/compile_stages.py examples/gameboy/gb_cli.c --reps 20
+```
+
+See [`docs/compile-parallelism.md`](docs/compile-parallelism.md) for what the
+numbers mean and for the parallel `--link` design.
 
 ## What makes a good change
 

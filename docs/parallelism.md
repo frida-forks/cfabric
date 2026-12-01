@@ -1,5 +1,10 @@
 # Automatic Thread Parallelization
 
+> This document is about parallelising the **program CFabric compiles**
+> (`--parallel`). For making the **compiler itself** faster — parallel `--link`,
+> harness parallelism, and per-pass timings — see
+> [`compile-parallelism.md`](compile-parallelism.md).
+
 CFabric compiles C99 to a flat netlist and runs it on one core. This document
 specifies how it exploits the other cores: **data-parallel `for` loops are
 automatically split across OS threads**, with no pragmas, no `-fopenmp`, no

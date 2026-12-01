@@ -156,13 +156,26 @@ def classify(stderr):
     return "ERROR", "unknown failure"
 
 
-def compile_unit(doom_dir, unit, tmpdir):
-    tu = os.path.join(tmpdir, "tu.c")
+def compile_unit(doom_dir, unit, tu):
     with open(tu, "w") as f:
         f.write('#include <stdio.h>\n#include "%s"\nint main(void){return 0;}\n' % unit)
     cmd = [CFABRIC, "--emit-only", "-I", doom_dir] + DEFINES + [tu]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     return p.returncode, (p.stderr or "") + (p.stdout or "")
+
+
+def parse_jobs(argv):
+    jobs = None
+    for i, a in enumerate(argv):
+        if a == "--jobs" and i + 1 < len(argv):
+            jobs = int(argv[i + 1])
+        elif a.startswith("--jobs="):
+            jobs = int(a.split("=", 1)[1])
+    if jobs is None and os.environ.get("CF_TEST_JOBS"):
+        jobs = int(os.environ["CF_TEST_JOBS"])
+    if jobs is None:
+        jobs = min(8, os.cpu_count() or 4)
+    return max(1, jobs)
 
 
 def main():
@@ -171,6 +184,8 @@ def main():
                     help="doomgeneric source tree (or set DOOM_SRC)")
     ap.add_argument("--json", help="write the full result as JSON")
     ap.add_argument("--verbose", action="store_true", help="list passing TUs too")
+    ap.add_argument("--jobs", type=int, default=0,
+                    help="parallel compile workers (default: min(8, CPUs))")
     args = ap.parse_args()
 
     if not args.doom:
@@ -191,18 +206,27 @@ def main():
         return 2
 
     results = []
+    jobs = args.jobs if args.jobs > 0 else parse_jobs([])
     with tempfile.TemporaryDirectory() as tmp:
-        for unit in units:
+        def one(idx_unit):
+            idx, unit = idx_unit
+            tu = os.path.join(tmp, "tu%03d.c" % idx)
             try:
-                rc, log = compile_unit(args.doom, unit, tmp)
+                rc, log = compile_unit(args.doom, unit, tu)
             except subprocess.TimeoutExpired:
-                results.append({"unit": unit, "status": "ERROR", "reason": "timeout"})
-                continue
+                return {"unit": unit, "status": "ERROR", "reason": "timeout"}
             if rc != 0:
                 status, reason = classify(log)
             else:
                 status, reason = "PASS", ""
-            results.append({"unit": unit, "status": status, "reason": reason})
+            return {"unit": unit, "status": status, "reason": reason}
+
+        if jobs > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                results = list(pool.map(one, enumerate(units)))
+        else:
+            results = [one(x) for x in enumerate(units)]
 
     buckets = {"PASS": 0, "LINK": 0, "ERROR": 0}
     for r in results:

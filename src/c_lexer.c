@@ -446,6 +446,7 @@ static void inject_virtual_header(CfStr hdr) {
             pp_emit_str(
                 "typedef long ssize_t;\n"
                 "typedef long off_t;\n"
+                "typedef int pid_t;\n"
                 "extern ssize_t read(int, void *, size_t);\n"
                 "extern ssize_t write(int, const void *, size_t);\n"
                 "extern int close(int);\n"
@@ -454,6 +455,10 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern int unlink(const char *);\n"
                 "extern int usleep(unsigned int);\n"
                 "extern int getpid(void);\n"
+                /* Used by the parallel --link workers. */
+                "extern int fork(void);\n"
+                "extern int dup2(int, int);\n"
+                "extern void _exit(int);\n"
             );
 #ifdef __APPLE__
             /* Reached by a CFabric-compiled runtime.c, which has no <__APPLE__>
@@ -461,6 +466,11 @@ static void inject_virtual_header(CfStr hdr) {
              * symbol, declared only when CFabric was built there. */
             pp_emit_str("extern void sys_icache_invalidate(void *, size_t);\n");
 #endif
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("sys/wait.h"))) {
+        if (!s_vhdr_seen[17]) {
+            s_vhdr_seen[17] = 1;
+            pp_emit_str("extern int waitpid(int, int *, int);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("fcntl.h"))) {
         if (!s_vhdr_seen[9]) {

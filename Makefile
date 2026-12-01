@@ -52,8 +52,8 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -Wl,--no-as-needed -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test test-portable check asan size fuzz install uninstall \
-        bench bench-rv64 bench-wasm bench-wasm-cfabric \
+.PHONY: all lib x64 clean test test-par test-portable check asan size fuzz install uninstall \
+        golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
         bench-examples bench-compile bench-par bench-doom \
         demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
         demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm \
@@ -139,7 +139,22 @@ test: all x64
 	python3 tests/test_parallel.py
 	python3 tests/test_varargs.py
 	python3 tests/test_link.py
+	python3 tests/test_link_parallel.py
 	python3 tests/fuzz_diff.py --cases 6 --seed 20261129 --targets native,wasm
+
+# Same suites as `test`, but independent ones run concurrently.  Every suite
+# uses its own temp directory; this is the fast local gate.
+test-par: all x64
+	python3 tools/run_suites.py
+
+# Golden-output regression: freeze generated code for the whole corpus, then
+# check it after a compiler change.  `--disasm` is deliberately not included
+# (it embeds the randomised JIT slab address).
+golden:
+	python3 tools/golden.py --write .golden.txt
+
+golden-check:
+	python3 tools/golden.py --check .golden.txt
 
 # Portable subset: the native differential suite plus every script that runs
 # without macOS-only hosts or optional tools (QEMU, Verilator, Chromium, SDL2).
@@ -157,6 +172,7 @@ test-portable: all
 	python3 tests/test_gameboy.py
 	python3 tests/test_juggler.py
 	python3 tests/test_tooling.py
+	python3 tests/test_link_parallel.py
 
 # Random differential fuzzing (UB-free generated C, clang as the oracle).
 #   make fuzz                                  # 16 cases, native + wasm

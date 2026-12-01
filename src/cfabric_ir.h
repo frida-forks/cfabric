@@ -643,6 +643,8 @@ typedef struct {
     uint8_t  *jit_slab_cur;
     uint8_t  *jit_buf;
     uint32_t  jit_len;
+    uint32_t  jit_slab_size;   /* mapped size of the slab (JIT_BUF_SIZE unless
+                                * a larger shared slab was planned for --link) */
     uint32_t  jit_base_off;    /* link mode: where this TU's code starts in jit_buf */
     uint32_t  data_base;       /* link mode: where this TU's data starts in data_arena */
     uint8_t  *data_arena;
@@ -718,6 +720,25 @@ void     cf_link_record_reloc(uint32_t patch_off, const char *name);
 void     cf_link_note_init(uint32_t jit_off);
 int      cf_link_finalize(void);
 void     cf_link_run_inits(void);
+/* Parallel multi-TU link (POSIX fork + shared slab).  The plan must be set
+ * before cf_fabric_init() so the slab and data arena are mapped MAP_SHARED;
+ * cf_link_files() falls back to the sequential path whenever the plan cannot
+ * be honoured or a worker fails. */
+/* Doom sets the floor for both: tables.c emits ~378 KB of code and r_plane.c
+ * declares ~134 KB of globals, so a smaller slice would reject the very
+ * program parallel linking exists for.  The slab is virtual memory, lazily
+ * touched, so the larger reserve costs no RSS. */
+#define CF_LINK_CODE_SLICE  (1u << 19)   /* 512 KB of code per TU */
+#define CF_LINK_DATA_SLICE  (1u << 18)   /* 256 KB of data per TU */
+#define CF_LINK_SLAB_MAX    (256u << 20) /* refuse to plan a bigger slab */
+void     cf_link_plan_set(int tus, int jobs);
+int      cf_link_plan_jobs(void);
+int      cf_link_plan_tus(void);
+int      cf_link_slab_shared(void);
+uint32_t cf_link_sym_count(void);
+void     cf_link_sym_get(uint32_t i, char *name, size_t cap,
+                         int *is_code, uint32_t *value, uint32_t *body_value);
+void     cf_link_reloc_get(uint32_t i, uint32_t *patch_off, char *name, size_t cap);
 void    *cf_resolve_extern_quiet(const char *name);
 int64_t  cf_now_ns(void);
 void     cf_die(int line, const char *fmt, ...);

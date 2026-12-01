@@ -15,9 +15,11 @@ when there is no doom1.wad on this machine.
     python3 tools/doom_link.py --doom /path --run
 """
 import argparse
+import glob
 import os
 import pty
 import re
+import shutil
 import shlex
 import subprocess
 import sys
@@ -49,6 +51,65 @@ int main(int argc, char **argv) {
 """
 
 
+# Current doomgeneric HEAD needs two mechanical source fixes before CFabric's
+# frontend accepts it.  They are applied to a throwaway copy (the caller's tree
+# is never modified) and both preserve the 4-byte struct layout, so the linked
+# netlist is the upstream program:
+#   - `struct color { uint32_t b:8; ... }` in i_video.h -- bitfields are outside
+#     the C subset; four uint8_t fields have the same layout.
+#   - `#include "stdlib.h"` in m_fixed.c -- a quoted system header is looked up
+#     on disk, not in the virtual headers.
+BITFIELD = re.compile(r"uint32_t\s+(\w+)\s*:\s*8\s*;")
+SYS_INCLUDE = re.compile(
+    r'#include\s+"(stdlib|stdio|string|math|stdint|stddef|stdbool|ctype|time|'
+    r'errno|limits|inttypes)\.h"')
+PLATFORM_RE = re.compile(r"^(doomgeneric_\w+|i_(sdl|allegro|win|xlib)\w*)\.c$")
+
+
+def base_dir(path):
+    """The directory that holds the Doom sources (and Makefile.linuxvt)."""
+    if os.path.exists(os.path.join(path, "Makefile.linuxvt")):
+        return path
+    inner = os.path.join(path, "doomgeneric")
+    if os.path.exists(os.path.join(inner, "Makefile.linuxvt")):
+        return inner
+    return path
+
+
+def shim(src):
+    """Copy the tree and apply the two layout-preserving source fixes.
+
+    Returns (temp_root, shim_dir, fixes).  The caller removes temp_root."""
+    tmp = tempfile.mkdtemp(prefix="cf_doom_shim_")
+    dst = os.path.join(tmp, "doom")
+    shutil.copytree(src, dst)
+    fixes = []
+
+    iv = os.path.join(dst, "i_video.h")
+    if os.path.exists(iv):
+        text = open(iv, errors="ignore").read()
+        new = BITFIELD.sub(r"uint8_t \1;", text)
+        if new != text:
+            open(iv, "w").write(new)
+            fixes.append("%d bitfield declaration(s) in i_video.h"
+                         % len(BITFIELD.findall(text)))
+
+    quoted = 0
+    for dirpath, _dirs, files in os.walk(dst):
+        for name in files:
+            if not name.endswith((".c", ".h")):
+                continue
+            path = os.path.join(dirpath, name)
+            text = open(path, errors="ignore").read()
+            new = SYS_INCLUDE.sub(lambda m: "#include <%s.h>" % m.group(1), text)
+            if new != text:
+                open(path, "w").write(new)
+                quoted += 1
+    if quoted:
+        fixes.append("%d quoted system include(s)" % quoted)
+    return tmp, dst, fixes
+
+
 def find_units(doom_dir):
     """Engine TUs: no `main`, no platform backends (same rule as doom_triage)."""
     mk = os.path.join(doom_dir, "Makefile.linuxvt")
@@ -58,6 +119,12 @@ def find_units(doom_dir):
             m = re.search(r"^SRC_DOOM\s*=\s*(.+)$", f.read(), re.M)
         if m:
             units = [s[:-2] + ".c" for s in m.group(1).split() if s.endswith(".o")]
+    if not units:
+        # Not every doomgeneric checkout ships the linuxvt makefile (a BeOS or
+        # SDL port, for example).  The engine units are the same set; take every
+        # .c and let the filters below drop the drivers and platform backends.
+        units = sorted(os.path.basename(p) for p in
+                       glob.glob(os.path.join(doom_dir, "*.c")))
     keep = []
     for u in units:
         path = os.path.join(doom_dir, u)
@@ -76,6 +143,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--doom", default=os.environ.get("DOOM_SRC"))
     ap.add_argument("--run", action="store_true", help="also execute the linked engine")
+    ap.add_argument("--jobs", type=int, default=0,
+                    help="parallel link workers (default: auto for a large link)")
+    ap.add_argument("--no-shim", action="store_true",
+                    help="compile the tree as-is (no bitfield/quoted-include fixes)")
     ap.add_argument("--iwad", help="pass `-iwad <path>` to the engine")
     ap.add_argument("--port", help="use this DG_* port source instead of the built-in stub")
     ap.add_argument("--driver", help="use this main() driver instead of the built-in one")
@@ -92,8 +163,23 @@ def main():
         print("doom_link: no such directory: %s" % args.doom, file=sys.stderr)
         return 2
 
-    units = find_units(args.doom)
+    base = base_dir(args.doom)
+    shim_root = None
+    src_dir = base
+    if not args.no_shim:
+        shim_root, src_dir, fixes = shim(base)
+        if fixes:
+            print("doom_link: shimmed a throwaway copy (%s); your tree is untouched"
+                  % ", ".join(fixes))
+    try:
+        units = find_units(src_dir)
+    except Exception:
+        if shim_root:
+            shutil.rmtree(shim_root, ignore_errors=True)
+        raise
     if not units:
+        if shim_root:
+            shutil.rmtree(shim_root, ignore_errors=True)
         print("doom_link: no translation units found", file=sys.stderr)
         return 2
 
@@ -109,7 +195,9 @@ def main():
             drv = os.path.join(td, "main.c")
             open(drv, "w").write(MAIN)
 
-        cmd = [CF, "--link", "-I", args.doom] + DEFINES + units + [port, drv, "--stats"]
+        cmd = [CF, "--link", "-I", src_dir] + DEFINES + units + [port, drv, "--stats"]
+        if getattr(args, "jobs", 0):
+            cmd += ["--jobs", str(args.jobs)]
         if args.frame is not None:
             cmd.append("-DDG_CAPTURE_FRAME=%d" % args.frame)
         if not args.run:
@@ -148,10 +236,13 @@ def main():
             out = (r.stderr or "") + (r.stdout or "")
             rc = r.returncode
 
-        m = re.search(r"\[CFabric link\] (\d+) TUs \| code=(\d+) B \| data=(\d+) B \| relocs=(\d+)", out)
+        m = re.search(r"\[CFabric link\] (\d+) TUs \| code=(\d+) B \| data=(\d+) B \| relocs=(\d+)"
+                      r"(?: \| compile=([\d.]+) us)?", out)
         if m:
-            print("%s TUs linked: code=%s B, data=%s B, %s cross-TU relocations, 0 undefined symbols"
-                  % (m.group(1), m.group(2), m.group(3), m.group(4)))
+            timing = (" | %.1f ms" % (float(m.group(5)) / 1000.0)) if m.group(5) else ""
+            print("%s TUs linked: code=%s B, data=%s B, %s cross-TU relocations, "
+                  "0 undefined symbols%s"
+                  % (m.group(1), m.group(2), m.group(3), m.group(4), timing))
         undef = re.findall(r"undefined symbol '([^']+)'", out)
         if undef:
             print("undefined: %s" % ", ".join(sorted(set(undef))))
@@ -163,11 +254,25 @@ def main():
 
         if undef:
             print("doom_link: FAIL (%d undefined)" % len(set(undef)))
+            if shim_root:
+                shutil.rmtree(shim_root, ignore_errors=True)
+            return 1
+        if not args.run and rc != 0:
+            # Diagnostics are in `out`; print the tail rather than a bare "ok"
+            # (this used to report success for a frontend parse failure).
+            tail = "\n".join(out.strip().splitlines()[-4:])
+            print("doom_link: FAIL (exit %d)%s" % (rc, ("\n" + tail) if tail else ""))
+            if shim_root:
+                shutil.rmtree(shim_root, ignore_errors=True)
             return 1
         if args.run and rc != 0:
             print("doom_link: linked and ran; engine exited with status %d" % rc)
+            if shim_root:
+                shutil.rmtree(shim_root, ignore_errors=True)
             return 0
         print("doom_link: ok")
+        if shim_root:
+            shutil.rmtree(shim_root, ignore_errors=True)
         return 0
 
 
