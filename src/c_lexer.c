@@ -20,7 +20,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 
-#define MAX_MACRO_PARAMS 16
+#define MAX_MACRO_PARAMS 127
 #define MAX_MACRO_EXP_DEPTH 12
 #define MAX_INC_DEPTH 12
 
@@ -30,9 +30,10 @@
 #define PP_STATIC_SLICE      (16u * 1024u)
 #define PP_STATIC_OUTPUT     (4u * 1024u * 1024u)
 #define PP_STATIC_MACRO_TEXT (256u * 1024u)
+#define PP_STATIC_MACRO_PARAMS (256u * 1024u)
 #define PP_STATIC_BUF_COUNT  (2u + MAX_INC_DEPTH + 2u * (MAX_INC_DEPTH + 1u) + \
                               MAX_MACRO_EXP_DEPTH + 2u)
-#define PP_STATIC_ARENA_SIZE (PP_STATIC_OUTPUT + PP_STATIC_MACRO_TEXT + \
+#define PP_STATIC_ARENA_SIZE (PP_STATIC_OUTPUT + PP_STATIC_MACRO_TEXT + PP_STATIC_MACRO_PARAMS + \
                               PP_STATIC_BUF_COUNT * PP_STATIC_SLICE)
 static char   s_pp_arena[PP_STATIC_ARENA_SIZE];
 static size_t s_pp_arena_used;
@@ -46,6 +47,7 @@ typedef struct {
 } PpBuffer;
 
 static PpBuffer s_macro_text = { .static_size = PP_STATIC_MACRO_TEXT };
+static PpBuffer s_macro_params = { .static_size = PP_STATIC_MACRO_PARAMS };
 static PpBuffer s_pp_output  = { .static_size = PP_STATIC_OUTPUT };
 static PpBuffer s_inc_text[MAX_INC_DEPTH];
 static PpBuffer s_inc_paths[MAX_INC_DEPTH + 1];
@@ -72,6 +74,7 @@ static void pp_detach_heap(PpBuffer *buf) {
  * static mode really drops any buffers grown by an earlier compile. */
 static void pp_apply_static_policy(void) {
     pp_detach_heap(&s_macro_text);
+    pp_detach_heap(&s_macro_params);
     pp_detach_heap(&s_pp_output);
     pp_detach_heap(&s_if_pre);
     pp_detach_heap(&s_if_exp);
@@ -141,8 +144,8 @@ typedef struct {
     uint8_t  name_len;
     CfStr    body;
     size_t   body_off;  /* into s_macro_text when body.ptr is NULL */
-    MacroParam params[MAX_MACRO_PARAMS];
-    int8_t   num_params; /* -1 = object-like, 0..16 = function-like */
+    size_t   params_off;
+    int8_t   num_params; /* -1 = object-like */
     bool     variadic;
 } MacroDef;
 
@@ -270,9 +273,13 @@ static void define_macro(CfStr name, CfStr body, const CfStr *params, int nparam
     }
     m->num_params = (int8_t)nparams;
     m->variadic = variadic;
+    m->params_off = s_macro_params.len;
+    if (nparams > 0) pp_reserve(&s_macro_params, (size_t)nparams * sizeof(MacroParam));
     for (int i = 0; i < nparams; i++) {
-        memcpy(m->params[i].text, params[i].ptr, params[i].len);
-        m->params[i].len = (uint8_t)params[i].len;
+        MacroParam *p = (MacroParam *)(s_macro_params.data + s_macro_params.len);
+        memcpy(p->text, params[i].ptr, params[i].len);
+        p->len = (uint8_t)params[i].len;
+        s_macro_params.len += sizeof(*p);
     }
 }
 
@@ -869,7 +876,7 @@ static bool is_pp_space(char c) {
 static int macro_param_index(const MacroDef *m, CfStr name) {
     if (m->variadic && cf_str_eq(name, CF_STR_LIT("__VA_ARGS__"))) return m->num_params;
     for (int i = 0; i < m->num_params; i++) {
-        const MacroParam *p = &m->params[i];
+        const MacroParam *p = (const MacroParam *)(s_macro_params.data + m->params_off) + i;
         if (cf_str_eq(cf_str(p->text, p->len), name)) return i;
     }
     return -1;
@@ -1539,7 +1546,7 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
                         if (q == ps || nparams == MAX_MACRO_PARAMS)
                             cf_die(line, "invalid or too many macro parameters (max %d)", MAX_MACRO_PARAMS);
                         params[nparams++] = cf_str_clip(cf_str_between(ps, q),
-                                                        sizeof(s_macros[0].params[0].text));
+                                                        sizeof(((MacroParam *)0)->text));
                         while (q < end && *q != ',' && *q != ')') q++;
                     }
                     if (q < end && *q == ')') q++;
@@ -1719,6 +1726,7 @@ void cf_lex_and_preprocess(const char *src) {
     if (!g_cf.allow_buffer_growth) pp_apply_static_policy();
     s_macro_count = 0;
     s_macro_text.len = 0;
+    s_macro_params.len = 0;
     memset(s_macro_head, 0, sizeof(s_macro_head));
     g_cf.pp_buf = NULL;
     s_pp_output.len = 0;

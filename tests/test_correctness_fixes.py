@@ -77,12 +77,14 @@ def differential_cases():
         #define FORWARD(fmt, ...) PRINT(fmt, __VA_ARGS__)
         #define OPTIONAL(fmt, ...) printf(fmt, ## __VA_ARGS__)
         #define STRINGIFY(...) #__VA_ARGS__
+        #define SELECT(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,...) r
         int main(void) {
             FORWARD("%d %d %d\\n", VALUE, (1, 2), 3);
             OPTIONAL("empty\\n");
             OPTIONAL("%d\\n", VALUE);
             PRINT("%s\\n", STRINGIFY(a, b));
             PRINT("%s\\n", STRINGIFY());
+            PRINT("%d\\n", SELECT(0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,17,0));
             return 0;
         }
     """
