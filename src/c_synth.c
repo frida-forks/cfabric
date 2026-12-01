@@ -32,7 +32,8 @@ typedef struct {
 typedef struct {
     CfStr    name;
     uint32_t lbl_id;
-    uint8_t  defined;
+    uint32_t def_node;  /* definition node index + 1 */
+    bool     address_taken;
 } UserLabel;
 
 typedef struct {
@@ -87,8 +88,9 @@ static uint8_t  s_loop_is_switch[32];
 static int      s_loop_sp;
 
 /* Per-function user goto labels */
-static UserLabel s_user_lbls[64];
+static UserLabel s_user_lbls[MAX_USER_LABELS];
 static uint32_t  s_user_lbl_count;
+static uint32_t  s_user_lbl_highwater;
 static uint32_t  s_static_local_seq;
 
 static GlobalInit s_glob_inits[MAX_GLOB_INITS];
@@ -1204,6 +1206,7 @@ static ExprVal synth_cond(void);
 static ExprVal synth_unary(void);
 static void    synth_stmt(void);
 static uint32_t reserve_local_storage(CType type);
+static uint32_t parse_label_address(void);
 
 typedef struct {
     uint64_t stack, gr_top, vr_top;
@@ -2254,6 +2257,12 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
 static ExprVal synth_unary(void) {
     uint16_t k = peek_kind();
 
+    if (k == TOK_LAND) {
+        uint32_t label = parse_label_address();
+        return (ExprVal){emit_node(OP_LABEL_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE,
+                                  WIRE_NONE, (int32_t)label), ptr_to(make_type(TY_VOID))};
+    }
+
     if (k == TOK_KW_ALIGNOF) {
         ExprVal r = { emit_const_int(parse_alignof()), make_type(TY_U64) };
         return r;
@@ -2305,7 +2314,7 @@ static ExprVal synth_unary(void) {
         memcpy(save_vw, s_var_wire, sizeof(save_vw));
         memcpy(save_vd, s_var_dirty, sizeof(save_vd));
         CType ty;
-        if (peek_kind() == TOK_STAR || peek_kind() == TOK_AMP) {
+        if (peek_kind() == TOK_STAR || peek_kind() == TOK_AMP || peek_kind() == TOK_LAND) {
             /* sizeof(*p) / sizeof(&x): the operand is a unary expression, and
              * synth_postfix() cannot see a leading operator.  Doom's arrlen
              * idiom is sizeof(*tbl). */
@@ -2320,7 +2329,7 @@ static ExprVal synth_unary(void) {
         if (has_lp) expect_tok(TOK_RPAREN, "')'");
         g_cf.node_count  = saved_nodes;   /* discard speculative nodes */
         g_cf.const_count = saved_consts;
-        g_cf.label_count = saved_labels;
+        g_cf.label_count = saved_labels > s_user_lbl_highwater ? saved_labels : s_user_lbl_highwater;
         if (s_cur_core) {
             s_cur_core->num_locals = saved_locals;
             s_cur_core->local_mem_bytes = saved_storage;
@@ -2969,6 +2978,24 @@ static void emit_zero_stack_bytes(uint32_t stack_off, uint32_t sz) {
  * struct element of a local array).  The caller zeroes the object first. */
 static void parse_local_struct_init(uint32_t stack_off, CType ty);
 
+static uint32_t parse_array_designator(uint32_t *first) {
+    if (peek_kind() != TOK_LBRACK) return *first;
+    s_pos++;
+    int64_t lo = parse_const_expr(), hi = lo;
+    if (peek_kind() == TOK_ELLIPSIS) {
+        s_pos++;
+        hi = parse_const_expr();
+    }
+    expect_tok(TOK_RBRACK, "']' in array designator");
+    expect_tok(TOK_ASSIGN, "'=' after array designator");
+    if (lo < 0) cf_die((int)cur_line(), "negative array designator [%lld]", (long long)lo);
+    if (hi < lo || hi >= UINT32_MAX)
+        cf_die((int)cur_line(), "invalid array designator range [%lld ... %lld]",
+               (long long)lo, (long long)hi);
+    *first = (uint32_t)lo;
+    return (uint32_t)hi;
+}
+
 /* Nested-brace initializer for stack arrays (2-D arrays, arrays of structs).
  * `stack_off` is where this array lives; the caller zeroes the whole object
  * up front, so omitted elements (here and in subranges) stay zero. */
@@ -2978,22 +3005,14 @@ static void parse_local_arr_init(uint32_t stack_off, CType ty) {
     uint32_t idx = 0;
     expect_tok(TOK_LBRACE, "'{' in array initializer");
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-        if (peek_kind() == TOK_LBRACK) {
-            s_pos++;
-            int64_t des = parse_const_expr();
-            expect_tok(TOK_RBRACK, "']' in array designator");
-            expect_tok(TOK_ASSIGN, "'=' after array designator");
-            if (des < 0)
-                cf_die((int)cur_line(), "negative array designator [%lld]", (long long)des);
-            idx = (uint32_t)des;
-        }
+        uint32_t last = parse_array_designator(&idx);
         /* Bound EVERY element write, not just the scalar one: the struct-row and
          * array-row branches below used `idx` unguarded, so
          * `int a[2][3] = {{1},{2},{3}}` wrote the third row past the array and
          * into the neighbouring stack object. */
-        if (ty.array_len && idx >= ty.array_len)
+        if (last >= ty.array_len)
             cf_die((int)cur_line(), "excess elements in array initializer (%u > %u)",
-                   (unsigned)(idx + 1), (unsigned)ty.array_len);
+                   (unsigned)(last + 1), (unsigned)ty.array_len);
         if (ty_is_struct(ety) && peek_kind() == TOK_LBRACE) {
             /* Element is a struct: its own brace list. */
             emit_zero_stack_bytes(stack_off + idx * esz, cf_type_size(ety));
@@ -3023,11 +3042,23 @@ static void parse_local_arr_init(uint32_t stack_off, CType ty) {
             ExprVal iv = synth_assign();
             uint16_t w = coerce_wire(iv.wire, iv.type, ety);
             uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE,
-                                      WIRE_NONE, (int32_t)(stack_off + idx * esz));
-            LVal lv2 = { LV_MEM, 0, base, WIRE_NONE, 0, 0, ety };
-            emit_mem_store(lv2, w);
+                                      WIRE_NONE, (int32_t)stack_off);
+            for (; idx <= last; idx++) {
+                LVal lv = {LV_MEM, 0, base, WIRE_NONE, (int32_t)(idx * esz), 0, ety};
+                if (ty_is_struct(ety)) emit_struct_copy(lval_address(lv), w, esz);
+                else emit_mem_store(lv, w);
+            }
         }
-        idx++;
+        if (idx < last) {
+            uint16_t src = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
+                                     (int32_t)(stack_off + idx * esz));
+            for (uint32_t j = idx + 1; j <= last; j++) {
+                uint16_t dst = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
+                                         (int32_t)(stack_off + j * esz));
+                emit_struct_copy(dst, src, esz);
+            }
+        }
+        idx = last + 1;
         if (peek_kind() == TOK_COMMA) s_pos++;
     }
     expect_tok(TOK_RBRACE, "'}'");
@@ -3044,15 +3075,7 @@ static uint32_t count_brace_elements(void) {
     uint32_t index = 0, count = 0;
     s_pos++;
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-        if (peek_kind() == TOK_LBRACK) {
-            s_pos++;
-            int64_t designated = parse_const_expr();
-            if (designated < 0 || designated >= UINT32_MAX)
-                cf_die((int)cur_line(), "invalid array designator [%lld]", (long long)designated);
-            index = (uint32_t)designated;
-            expect_tok(TOK_RBRACK, "']' in array designator");
-            expect_tok(TOK_ASSIGN, "'=' after array designator");
-        }
+        index = parse_array_designator(&index);
         if (index == UINT32_MAX) cf_die((int)cur_line(), "too many array elements");
         if (++index > count) count = index;
         uint32_t depth = 0;
@@ -4298,7 +4321,7 @@ static void synth_parallel_sites(void) {
         s_local_count    = 0;
         s_scope_depth    = 0;
         s_loop_sp        = 0;
-        s_user_lbl_count = 0;
+        s_user_lbl_count = s_user_lbl_highwater = 0;
         for (uint32_t i = 0; i < MAX_LOCALS; i++) {
             s_var_wire[i]  = WIRE_NONE;
             s_var_dirty[i] = 0;
@@ -4937,18 +4960,33 @@ static void synth_branch_true_or(uint32_t true_lbl) {
     }
 }
 
-static uint32_t get_or_alloc_user_label(CfStr name, bool mark_def) {
+static UserLabel *get_or_alloc_user_label(CfStr name) {
     for (uint32_t i = 0; i < s_user_lbl_count; i++) {
-        if (cf_str_eq(s_user_lbls[i].name, name)) {
-            if (mark_def) s_user_lbls[i].defined = 1;
-            return s_user_lbls[i].lbl_id;
-        }
+        if (cf_str_eq(s_user_lbls[i].name, name)) return &s_user_lbls[i];
     }
-    if (s_user_lbl_count >= 64) cf_die((int)cur_line(), "too many goto labels in function");
+    if (s_user_lbl_count >= sizeof(s_user_lbls) / sizeof(s_user_lbls[0]))
+        cf_die((int)cur_line(), "too many goto labels in function");
     UserLabel *ul = &s_user_lbls[s_user_lbl_count++];
-    ul->name = name;
-    ul->lbl_id   = alloc_label();
-    ul->defined  = mark_def ? 1 : 0;
+    *ul = (UserLabel){.name = name, .lbl_id = alloc_label()};
+    s_user_lbl_highwater = g_cf.label_count;
+    return ul;
+}
+
+static void check_computed_goto_target(void) {
+    if ((g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL)) ||
+        (g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64))
+        cf_die((int)cur_line(), "computed goto requires a hosted ARM64 or x86-64 target");
+}
+
+static uint32_t parse_label_address(void) {
+    check_computed_goto_target();
+    if (!s_cur_core) cf_die((int)cur_line(), "label address used outside a function");
+    s_pos++;
+    if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected label name after &&");
+    UserLabel *ul = get_or_alloc_user_label(tok_name(cur_tok()));
+    s_pos++;
+    ul->address_taken = true;
+    s_cur_core->label_addresses = 1;
     return ul->lbl_id;
 }
 
@@ -4973,21 +5011,34 @@ static void synth_stmt(void) {
         CfStr lname = tok_name(cur_tok());
         s_pos += 2;
         flush_and_invalidate_flops();
-        emit_label(get_or_alloc_user_label(lname, true));
+        UserLabel *ul = get_or_alloc_user_label(lname);
+        if (ul->def_node) cf_die((int)cur_line(), "duplicate label '%.*s'", CF_STR_FMT(lname));
+        ul->def_node = g_cf.node_count + 1;
+        emit_label(ul->lbl_id);
         if (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
             synth_stmt();
         }
         return;
     }
 
-    /* goto label; */
     if (k == TOK_KW_GOTO) {
         s_pos++;
+        if (peek_kind() == TOK_STAR) {
+            check_computed_goto_target();
+            s_pos++;
+            ExprVal address = synth_expr();
+            if (!ty_is_ptr_or_arr(address.type)) cf_die((int)cur_line(), "computed goto requires a pointer");
+            expect_tok(TOK_SEMI, "';' after computed goto");
+            flush_and_invalidate_flops();
+            emit_node(OP_JMP_IND, 0, 0, address.wire, WIRE_NONE, WIRE_NONE, 0);
+            s_cur_core->label_addresses = 1;
+            return;
+        }
         if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected label name after goto");
         CfStr lname = tok_name(cur_tok());
         s_pos++;
         expect_tok(TOK_SEMI, "';' after goto");
-        uint32_t lid = get_or_alloc_user_label(lname, false);
+        uint32_t lid = get_or_alloc_user_label(lname)->lbl_id;
         flush_and_invalidate_flops();
         emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lid);
         return;
@@ -5100,7 +5151,7 @@ static void synth_stmt(void) {
                  * emitted. */
                 g_cf.node_count  = saved_nodes;
                 g_cf.const_count = saved_consts;
-                g_cf.label_count = saved_labels;
+                g_cf.label_count = saved_labels > s_user_lbl_highwater ? saved_labels : s_user_lbl_highwater;
                 s_cur_core->local_mem_bytes = 0;
                 if (s_cur_core) s_cur_core->num_locals = saved_locals;
                 memcpy(s_var_wire, save_vw, sizeof(save_vw));
@@ -6439,7 +6490,6 @@ static void record_global_initializer(GlobalInit init) {
 
 static void record_glob_init(uint32_t off, uint8_t mk, int64_t val) {
     bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
-    if (!object && !val) return;
     uint32_t width = cf_mem_width(mk);
     /* The object writer groups initializers by aligned 8-byte words. */
     if (object && (off & 7u) + width > 8) {
@@ -6511,6 +6561,11 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
         return;
     }
     if (ty.fn_sig > 0 || ty.ptr_depth > 0) {
+        if (peek_kind() == TOK_LAND) {
+            uint32_t label = parse_label_address();
+            record_global_initializer((GlobalInit){off, MEM_I64, INIT_LABEL, (uint16_t)label, 0});
+            return;
+        }
         /* A string literal in a pointer initializer: record the string-pool
          * offset; the backends already materialise OP_STR_ADDR.  This is what
          * every Doom name/message table is made of (`char *msg[] = {"..."}`). */
@@ -6561,24 +6616,18 @@ static void parse_glob_init_into(uint32_t data_off, CType *ty) {
         uint32_t esz = cf_type_size(ety);
         uint32_t idx = 0, max_idx = 0;
         while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-            if (peek_kind() == TOK_LBRACK) {
-                s_pos++;
-                int64_t des = parse_const_expr();
-                expect_tok(TOK_RBRACK, "']' in array designator");
-                expect_tok(TOK_ASSIGN, "'=' after array designator");
-                if (des < 0)
-                    cf_die((int)cur_line(), "negative array designator [%lld]",
-                           (long long)des);
-                idx = (uint32_t)des;
-            }
+            uint32_t last = parse_array_designator(&idx);
             /* Bound every element write: without this, `int a[2] = {1,2,3}` and
              * `int a[2] = {[0x40000000] = 1}` both recorded writes at
              * data_off + idx*esz and clobbered the next global (or wrapped to
              * offset 0) at run time.  array_len == 0 means an incomplete type
              * (`int a[] = {...}`), which is sized from max_idx below. */
-            if (ty->array_len && idx >= ty->array_len)
+            if (ty->array_len && last >= ty->array_len)
                 cf_die((int)cur_line(), "excess elements in array initializer (%u > %u)",
-                       (unsigned)(idx + 1), (unsigned)ty->array_len);
+                       (unsigned)(last + 1), (unsigned)ty->array_len);
+            if (((uint64_t)last + 1) * esz > DATA_ARENA_SIZE - data_off)
+                cf_die((int)cur_line(), "global data arena overflow");
+            uint32_t init_start = s_glob_init_count;
             if ((ty_is_struct(ety) || ety.is_array) && peek_kind() == TOK_LBRACE) {
                 /* Nested braces: aggregates of aggregates (2-D arrays, structs). */
                 CType ety_copy = ety;
@@ -6601,7 +6650,16 @@ static void parse_glob_init_into(uint32_t data_off, CType *ty) {
             } else {
                 parse_glob_scalar_init(data_off + idx * esz, ety);
             }
-            idx++;
+            uint32_t init_end = s_glob_init_count;
+            for (uint32_t j = idx + 1; j <= last; j++) {
+                for (uint32_t k = init_start; k < init_end; k++) {
+                    GlobalInit init = s_glob_inits[k];
+                    init.data_off += (j - idx) * esz;
+                    if (init.sym_kind == INIT_VALUE) record_glob_init(init.data_off, init.mem_kind, init.val);
+                    else record_global_initializer(init);
+                }
+            }
+            idx = last + 1;
             if (idx > max_idx) max_idx = idx;
             if (peek_kind() == TOK_COMMA) s_pos++;
         }
@@ -7051,7 +7109,7 @@ void cf_synth_program(void) {
         s_local_count    = 0;
         s_scope_depth    = 0;
         s_loop_sp        = 0;
-        s_user_lbl_count = 0;
+        s_user_lbl_count = s_user_lbl_highwater = 0;
         for (uint32_t i = 0; i < MAX_LOCALS; i++) {
             s_var_wire[i]  = WIRE_NONE;
             s_var_dirty[i] = 0;
@@ -7105,10 +7163,12 @@ void cf_synth_program(void) {
         flush_dirty_flops();
 
         for (uint32_t ul = 0; ul < s_user_lbl_count; ul++) {
-            if (!s_user_lbls[ul].defined) {
+            UserLabel *label = &s_user_lbls[ul];
+            if (!label->def_node) {
                 cf_die(0, "undefined goto label '%.*s' in function '%s'",
-                       CF_STR_FMT(s_user_lbls[ul].name), s_cur_core->name);
+                       CF_STR_FMT(label->name), s_cur_core->name);
             }
+            g_cf.nodes[label->def_node - 1].aux = label->address_taken;
         }
 
         /* Ensure implicit return at end of function */
@@ -7158,6 +7218,8 @@ void cf_synth_program(void) {
             } else if (init->sym_kind == INIT_GLOBAL) {
                 vw = emit_node(OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
                                (int32_t)(g_cf.globals[init->sym_id].data_off + init->val));
+            } else if (init->sym_kind == INIT_LABEL) {
+                vw = emit_node(OP_LABEL_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, init->sym_id);
             } else if (init->sym_kind == INIT_MASKED_BYTE) {
                 uint16_t old = emit_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(MEM_U8, 0),
                                          ga, WIRE_NONE, WIRE_NONE, 0);

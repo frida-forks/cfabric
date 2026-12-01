@@ -18,7 +18,8 @@ enum ArmFixKind {
     AFIX_CORE_BL26,
     AFIX_CORE_TAIL26,
     AFIX_CORE_MOV64,
-    AFIX_FP_POOL19
+    AFIX_FP_POOL19,
+    AFIX_LBL_MOV64
 };
 
 typedef struct {
@@ -42,7 +43,7 @@ static uint32_t s_fp_pool_cnt;
 
 enum ArmRelocKind {
     RELOC_DATA, RELOC_STRING, RELOC_CORE, RELOC_EXTERN, RELOC_ERRNO,
-    RELOC_GLOBAL, RELOC_PUBLIC_CORE, RELOC_CALL
+    RELOC_GLOBAL, RELOC_PUBLIC_CORE, RELOC_CALL, RELOC_LABEL
 };
 
 typedef struct {
@@ -573,7 +574,7 @@ static void emit_one_core_arm64(IPCore *core) {
         bool is_f32 = (n->flags & FLAG_F32) != 0;
 
         /* Invalidate cached NZCV condition flags on control flow or flag-clobbering ops */
-        if (op == OP_LABEL || op == OP_JMP || op == OP_BRZ || op == OP_BRNZ ||
+        if (op == OP_LABEL || op == OP_JMP || op == OP_JMP_IND || op == OP_BRZ || op == OP_BRNZ ||
             op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP ||
             op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_EXTERN_CALL || op == OP_CALL_IND || op == OP_RET ||
             op == OP_CMP || op == OP_CMP_IMM || op == OP_FCMP || op == OP_LNOT || op == OP_ABS ||
@@ -1049,6 +1050,17 @@ static void emit_one_core_arm64(IPCore *core) {
         }
 
         /* --- Addresses & Typed Memory --- */
+        case OP_LABEL_ADDR: {
+            uint32_t rd = dst_int_reg(n, 8);
+            if (g_cf.cli_flags & CLI_HOSTED) {
+                a_reloc(rd, RELOC_LABEL, (uint32_t)n->imm);
+            } else {
+                add_fixup(AFIX_LBL_MOV64, (uint32_t)n->imm);
+                a_mov64_placeholder(rd);
+            }
+            store_int_dst(n, rd);
+            break;
+        }
         case OP_STACK_ADDR: {
             uint32_t rd = dst_int_reg(n, 8);
             a_add_imm(rd, 31, s_local_mem_base + (uint32_t)n->imm);
@@ -1197,6 +1209,11 @@ static void emit_one_core_arm64(IPCore *core) {
             add_fixup(AFIX_LBL_B26, (uint32_t)n->imm);
             emit32(0x14000000u); /* b #0 */
             break;
+        case OP_JMP_IND: {
+            uint32_t rn = load_int_op(n->in0, 8);
+            emit32(0xD61F0000u | (rn << 5)); /* br xn */
+            break;
+        }
         case OP_BRZ: case OP_BRNZ: {
             uint32_t rn = load_int_op(n->in0, 8);
             add_fixup(AFIX_LBL_COND19, (uint32_t)n->imm);
@@ -1583,9 +1600,10 @@ void cf_bitstream_emit_arm64(void) {
     /* Patch all forward branches, calls & FP literal pool loads */
     for (uint32_t i = 0; i < s_fix_cnt; i++) {
         uint32_t poff = s_fixups[i].patch_off;
-        if (s_fixups[i].kind == AFIX_CORE_MOV64) {
-            uint64_t addr = (is_bm ? 0x40080000ULL : (uint64_t)(uintptr_t)g_cf.jit_buf) +
-                            (uint64_t)g_cf.cores[s_fixups[i].target_id].jit_offset;
+        if (s_fixups[i].kind == AFIX_CORE_MOV64 || s_fixups[i].kind == AFIX_LBL_MOV64) {
+            uint32_t id = s_fixups[i].target_id;
+            uint32_t off = s_fixups[i].kind == AFIX_LBL_MOV64 ? s_lbl_off[id] : g_cf.cores[id].jit_offset;
+            uint64_t addr = (is_bm ? 0x40080000ULL : (uint64_t)(uintptr_t)g_cf.jit_buf) + off;
             for (int k = 0; k < 4; k++) {
                 uint32_t insn = 0;
                 memcpy(&insn, g_cf.jit_buf + poff + (uint32_t)k * 4u, 4);
@@ -1656,6 +1674,11 @@ static uint32_t write_reloc(FILE *out, const ArmReloc *addr) {
     switch (addr->kind) {
     case RELOC_EXTERN: label = g_cf.externs[id].name; break;
     case RELOC_PUBLIC_CORE: label = g_cf.cores[id].name; break;
+    case RELOC_LABEL:
+        label = ".Lcf_code";
+        offset = s_lbl_off[id];
+        got = false;
+        break;
     case RELOC_GLOBAL:
         label = object_global_name(id, local);
         got = !g_cf.globals[id].is_static;
@@ -1692,6 +1715,7 @@ static void write_pointer_init(FILE *out, const GlobalInit *init) {
         break;
     case INIT_GLOBAL: label = object_global_name(cf_global_definition(id), local); break;
     case INIT_EXTERN: label = g_cf.externs[id].name; break;
+    case INIT_LABEL: label = ".Lcf_code"; addend = s_lbl_off[id]; break;
     default: label = ".Lcf_strings"; break;
     }
     fprintf(out, "\t.xword %s%+lld\n", label, (long long)addend);

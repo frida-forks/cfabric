@@ -23,6 +23,7 @@
 #define STR_POOL_SIZE     131072    /* 128 KB string literals */
 #define MAX_CORES         1024       /* Up to 1024 C functions (IP Cores) */
 #define MAX_LABELS        16384     /* Control-flow labels */
+#define MAX_USER_LABELS   64        /* Named labels in one function */
 #define MAX_FIXUPS        16384     /* Forward branch/call patch entries */
 #define MAX_LOCALS        512       /* Up to 512 scalar variables per function */
 #define PNR_WORDS         ((MAX_LOCALS + 63) / 64)  /* 64-bit words per Flip-Flop
@@ -443,6 +444,8 @@ enum NetOp {
     OP_WFI,
     OP_POWEROFF,
 
+    OP_LABEL_ADDR,    /* void * address of label imm */
+    OP_JMP_IND,       /* jump to the address in in0 */
     OP_COUNT
 };
 
@@ -535,7 +538,9 @@ typedef struct {
     uint16_t replacement; /* object mode: canonical definition index + 1 */
 } GlobalVar;
 
-enum GlobalInitKind { INIT_VALUE, INIT_CORE, INIT_EXTERN, INIT_STRING, INIT_GLOBAL, INIT_MASKED_BYTE };
+enum GlobalInitKind {
+    INIT_VALUE, INIT_CORE, INIT_EXTERN, INIT_STRING, INIT_GLOBAL, INIT_MASKED_BYTE, INIT_LABEL,
+};
 
 typedef struct {
     uint32_t data_off;
@@ -578,7 +583,8 @@ typedef struct {
     uint16_t num_spills;       /* Spilled combinational wires */
     uint8_t  is_variadic;      /* 1 if defined with `...` (va_start is legal) */
     uint8_t  uses_va_start;
-    uint16_t pad;
+    uint8_t  label_addresses;
+    uint8_t  pad;
     uint32_t local_mem_bytes;  /* Stack bytes for &local, local arrays & structs */
     uint32_t jit_offset;       /* Byte offset of prologue in jit_buf */
     uint32_t body_offset;      /* Byte offset right after prologue for tail-call */

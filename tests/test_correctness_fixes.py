@@ -177,6 +177,38 @@ def differential_cases():
         }
     """
 
+    out["gnu_dispatch"] = """
+        #include <stdio.h>
+        static int run(int n) {
+            static const void *const targets[] = {
+                [0 ... 7] = &&common, [2 ... 4] = &&twice, [3] = &&thrice
+            };
+            const int bias = n + 4;
+            int total = 0;
+            void *entry = &&dispatch;
+            goto *entry;
+        common:
+            total += bias;
+            goto dispatch;
+        twice:
+            total += 2 * bias;
+            goto dispatch;
+        thrice:
+            total += 3 * bias;
+        dispatch:
+            if (n >= 0) goto *targets[n--];
+            return total + sizeof &&dispatch;
+        }
+        static int table[] = { [1 ... 5] = 9, [3] = 0, [6] = 17 };
+        int main(void) {
+            int a[] = { [2 ... 5] = 7, 11 };
+            int rows[3][2] = { [1 ... 2] = {13, 17} };
+            printf("%d %d %d %d %d %d %d\\n", run(7), a[0], a[2] + a[5], a[6],
+                   rows[1][0] + rows[2][1], table[3], table[6]);
+            return 0;
+        }
+    """
+
     # C1: >128 simultaneously-live flip-flops in a loop.  The liveness bitsets
     # were only 128 bits wide while MAX_LOCALS is 512, so slot >=128 indexed
     # one word past the end and corrupted the neighbouring basic block.

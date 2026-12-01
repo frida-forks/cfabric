@@ -1171,6 +1171,13 @@ static void emit_one_core_x64(IPCore *core) {
         }
 
         /* --- Addresses & Typed Memory --- */
+        case OP_LABEL_ADDR: {
+            int rd = dst_xint(n, X_RAX);
+            rex(true, rd, 0, 0); eb(0x8D); eb(0x05u | ((rd & 7) << 3)); /* lea rd, [rip + rel32] */
+            add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
+            store_xint(n, rd);
+            break;
+        }
         case OP_VA_BASE:
             cf_die(0, "variadic function definitions are not implemented for x86-64 yet");
             break;
@@ -1284,6 +1291,11 @@ static void emit_one_core_x64(IPCore *core) {
             eb(0xE9);
             add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
             break;
+        case OP_JMP_IND: {
+            int rn = load_xint(n->in0, X_RAX);
+            rex(false, 0, 0, rn); eb(0xFF); modrm_rr(4, rn); /* jmp rn */
+            break;
+        }
         case OP_BRZ: case OP_BRNZ: {
             int rn = load_xint(n->in0, X_RAX);
             rex(true, rn, 0, rn); eb(0x85); modrm_rr(rn, rn); /* test rn, rn */

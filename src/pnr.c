@@ -24,6 +24,7 @@ static uint32_t s_lbl_node[MAX_LABELS];
 
 /* Exact CFG Backwards Dataflow Liveness tables (zero malloc, PNR_WORDS*64 Flip-Flops) */
 #define MAX_PNR_BBS 2048
+enum { PNR_INDIRECT = -2 };
 static uint32_t s_bb_start[MAX_PNR_BBS];
 static uint32_t s_bb_end[MAX_PNR_BBS];
 static int32_t  s_bb_succ0[MAX_PNR_BBS];
@@ -93,6 +94,7 @@ static bool op_produces_value(uint8_t op) {
     case OP_VSTORE:
     case OP_LABEL:
     case OP_JMP:
+    case OP_JMP_IND:
     case OP_BRZ:
     case OP_BRNZ:
     case OP_BR_CMP:
@@ -228,6 +230,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
 
     /* Partition [start..main_end) into Basic Blocks for exact backwards Flip-Flop liveness */
     int32_t n_bbs = 0;
+    int32_t indirect_targets[MAX_USER_LABELS];
+    unsigned n_indirect_targets = 0;
     bool cfg_ok = (main_end > start);
     bool in_bb  = false;
     for (uint32_t i = start; i < main_end && cfg_ok; i++) {
@@ -251,7 +255,10 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             in_bb = true;
         }
         s_node_bb[i] = n_bbs - 1;
-        if (live && (is_branch_op(n->op) || n->op == OP_RET || n->op == OP_CORE_TAIL)) {
+        if (live && n->op == OP_LABEL && n->aux)
+            indirect_targets[n_indirect_targets++] = n_bbs - 1;
+        if (live && (is_branch_op(n->op) || n->op == OP_JMP_IND ||
+                     n->op == OP_RET || n->op == OP_CORE_TAIL)) {
             s_bb_end[n_bbs - 1] = i + 1;
             in_bb = false;
         }
@@ -281,6 +288,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 const Node *ln = &g_cf.nodes[last_live];
                 if (ln->op == OP_RET || ln->op == OP_CORE_TAIL) {
                     /* exit block */
+                } else if (ln->op == OP_JMP_IND) {
+                    s_bb_succ0[b] = PNR_INDIRECT;
                 } else if (ln->op == OP_JMP) {
                     uint32_t t = s_lbl_node[ln->imm];
                     if (t >= start && t < main_end) s_bb_succ0[b] = s_node_bb[t];
@@ -312,12 +321,18 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         bool ch = true;
         while (ch) {
             ch = false;
+            uint64_t indirect_in[PNR_WORDS] = {0};
+            for (unsigned i = 0; i < n_indirect_targets; i++) {
+                for (int w = 0; w < PNR_WORDS; w++)
+                    indirect_in[w] |= s_bb_in[indirect_targets[i]][w];
+            }
             for (int32_t b = n_bbs - 1; b >= 0; b--) {
                 int32_t s0 = s_bb_succ0[b], s1 = s_bb_succ1[b];
                 bool changed_bb = false;
                 for (int w = 0; w < PNR_WORDS; w++) {
                     uint64_t o = s_bb_cold[b][w];
                     if (s0 >= 0) o |= s_bb_in[s0][w];
+                    else if (s0 == PNR_INDIRECT) o |= indirect_in[w];
                     if (s1 >= 0) o |= s_bb_in[s1][w];
                     uint64_t in = s_bb_use[b][w] | (o & ~s_bb_def[b][w]);
                     if (o != s_bb_out[b][w] || in != s_bb_in[b][w]) {
@@ -378,6 +393,13 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             if (kn->op == OP_FFLOP_RD || kn->op == OP_FFLOP_WR) {
                 pnr_ext_iv(slot_first, slot_last, has_iv, (uint16_t)kn->imm, s_cold_origin[k]);
             }
+        }
+    } else if (core->label_addresses) {
+        for (uint16_t s = 0; s < core->num_locals; s++) {
+            if (!slot_used[s]) continue;
+            slot_first[s] = start;
+            slot_last[s] = end - 1;
+            slot_cross_call[s] = core->has_calls;
         }
     } else {
         /* Fallback conservative loop-closure for oversized functions (>2048 BBs) */
@@ -754,7 +776,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                             safe = false;
                         } else if (kn->op == OP_FFLOP_RD && core->flop_phys[kn->imm] == preg && k < coal_wr_idx) {
                             safe = false;
-                        } else if (k < coal_end && (kn->op == OP_LABEL || is_branch_op(kn->op))) {
+                        } else if (k < coal_end && (kn->op == OP_LABEL || kn->op == OP_JMP_IND ||
+                                                   is_branch_op(kn->op))) {
                             safe = false;
                         }
                     }

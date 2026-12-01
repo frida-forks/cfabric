@@ -248,7 +248,7 @@ static bool same_fp_val(uint16_t u, uint16_t v, uint32_t bb_start) {
 }
 
 static bool is_barrier_op(uint8_t op) {
-    return op == OP_LABEL || op == OP_JMP || op == OP_BRZ || op == OP_BRNZ ||
+    return op == OP_LABEL || op == OP_JMP || op == OP_JMP_IND || op == OP_BRZ || op == OP_BRNZ ||
            op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP ||
            op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_EXTERN_CALL ||
            op == OP_CALL_IND || op == OP_RET;
@@ -257,7 +257,7 @@ static bool is_barrier_op(uint8_t op) {
 static bool is_vn_eligible(uint8_t op, uint8_t flags) {
     switch (op) {
     case OP_FFLOP_RD:
-    case OP_GLOB_ADDR: case OP_STACK_ADDR: case OP_STR_ADDR: case OP_VA_BASE:
+    case OP_GLOB_ADDR: case OP_STACK_ADDR: case OP_STR_ADDR: case OP_VA_BASE: case OP_LABEL_ADDR:
     case OP_ADD: case OP_SUB: case OP_MUL: case OP_AND: case OP_OR: case OP_XOR:
     case OP_SHL: case OP_ASR: case OP_LSR: case OP_NEG: case OP_BITNOT: case OP_LNOT: case OP_ABS:
     case OP_POPCNT: case OP_CTZ:
@@ -318,7 +318,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
         if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) {
-            s_opt_lbl_uses[n->imm] = 0;
+            s_opt_lbl_uses[n->imm] = n->aux ? 2 : 0;
         }
     }
     for (uint32_t i = start; i < end; i++) {
@@ -394,7 +394,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
             prev_uncond_term = (op == OP_CORE_TAIL);
             continue;
         }
-        if (op == OP_JMP || op == OP_RET) {
+        if (op == OP_JMP || op == OP_JMP_IND || op == OP_RET) {
             if (op == OP_JMP && s_opt_lbl_uses[n->imm] == 1 && (lc_cnt > 0 || vn_cnt > 0) && n_snaps < DOM_SNAP_MAX) {
                 DomSnap *ds = &snaps[n_snaps++];
                 ds->lbl_id = n->imm; ds->br_pos = i;
@@ -1052,6 +1052,7 @@ static bool is_side_effect_root(uint8_t op) {
     case OP_VSTORE:
     case OP_LABEL:
     case OP_JMP:
+    case OP_JMP_IND:
     case OP_BRZ:
     case OP_BRNZ:
     case OP_BR_CMP:
@@ -1215,7 +1216,8 @@ static uint32_t count_core_loops(const IPCore *c) {
 static bool core_is_inlinable(uint32_t cid, uint32_t caller_id) {
     if (cid == caller_id) return false;
     const IPCore *cal = &g_cf.cores[cid];
-    if (!cal->is_defined || cal->local_mem_bytes > 0 || cf_preemptible_function(cal)) return false;
+    if (!cal->is_defined || cal->label_addresses || cal->local_mem_bytes > 0 ||
+        cf_preemptible_function(cal)) return false;
     if (strcmp(cal->name, "__cf_init_globals") == 0 || strcmp(cal->name, "main") == 0) return false;
     uint32_t live = 0;
     bool has_call = false;
@@ -3643,6 +3645,13 @@ void cf_opt_netlist(void) {
         IPCore *core = &g_cf.cores[c];
         if (!core->is_defined) continue;
         OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
+        if (core->label_addresses) {
+            /* Address-taken labels keep their identity and can have indirect
+             * predecessors. Restrict these functions to local rewrites. */
+            OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
+            OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
+            continue;
+        }
         bool tailed = false;
         OPT_PASS(P_TAIL, tailed = pass_tail_accum_loop(c));
         if (tailed) {
@@ -3668,7 +3677,7 @@ void cf_opt_netlist(void) {
     invalidate_callsite_counts();   /* Round 1's DCE removed call sites */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
-        if (!core->is_defined) continue;
+        if (!core->is_defined || core->label_addresses) continue;
         bool inlined = false;
         OPT_PASS(P_INLINE, inlined = inline_into_core(c));
         if (inlined) {
@@ -3693,7 +3702,7 @@ void cf_opt_netlist(void) {
     /* Round 3: General LICM, global base hoisting & cold loop-exit outlining */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
-        if (!core->is_defined) continue;
+        if (!core->is_defined || core->label_addresses) continue;
         bool licm = false;
         OPT_PASS(P_LICM, licm = pass_licm(core));
         if (licm) {
