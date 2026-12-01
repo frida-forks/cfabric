@@ -62,6 +62,7 @@ typedef struct {
 static CType       s_typedefs[MAX_TYPEDEFS];
 static uint32_t     s_typedef_count;
 static CType        s_va_list_type;
+static uint32_t     s_func_name_literal[MAX_CORES];
 static int64_t     s_enums[MAX_ENUMS];
 static uint32_t     s_enum_count;
 static FuncBodyInfo s_func_bodies[MAX_CORES];
@@ -1600,6 +1601,22 @@ static ExprVal synth_postfix(LVal *out_lv);
 static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev);
 static LVal synth_compound_literal(CType type);
 
+static LVal function_name_literal(void) {
+    uint32_t len = (uint32_t)strlen(s_cur_core->name) + 1;
+    uint32_t *saved = &s_func_name_literal[s_cur_core_id];
+    if (!*saved) {
+        if (len > STR_POOL_SIZE - g_cf.str_used) cf_die((int)cur_line(), "string pool overflow");
+        *saved = g_cf.str_used + 1;
+        memcpy(g_cf.str_pool + g_cf.str_used, s_cur_core->name, len);
+        g_cf.str_used += len;
+    }
+    uint16_t addr = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
+                              (int32_t)(*saved - 1));
+    CType array = make_type(TY_I8);
+    decl_apply_dims(&array, len);
+    return (LVal){LV_MEM, 0, addr, WIRE_NONE, 0, 0, array};
+}
+
 /* Index of the ')' that closes the '(' at `lp`, or 0 if unbalanced. */
 static uint32_t paren_group_close(uint32_t lp) {
     int depth = 0;
@@ -1780,7 +1797,9 @@ static ExprVal synth_postfix(LVal *out_lv) {
          * exists as a data symbol, so a direct call would jump into .data. */
         int xe = (li < 0 && gi < 0) ? find_symbol(SYM_EXTERN, name) : -1;
         bool name_is_extern_var = (xe >= 0 && g_cf.externs[xe].is_var);
-        if (peek_kind() == TOK_LPAREN && li < 0 && gi < 0 && !name_is_extern_var) {
+        if (li < 0 && gi < 0 && xe < 0 && s_cur_core && cf_str_eq(name, CF_STR_LIT("__func__"))) {
+            lv = function_name_literal();
+        } else if (peek_kind() == TOK_LPAREN && li < 0 && gi < 0 && !name_is_extern_var) {
             ev = synth_call_by_name(name, line);
         } else {
             if (li >= 0) {
@@ -6943,6 +6962,7 @@ void cf_synth_program(void) {
     g_cf.stat_tail_calls = 0;
 
     s_typedef_count    = 0;
+    memset(s_func_name_literal, 0, sizeof(s_func_name_literal));
     s_enum_count       = 0;
     s_func_body_count  = 0;
     s_glob_init_count  = 0;

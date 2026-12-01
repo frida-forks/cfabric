@@ -237,6 +237,25 @@ def differential_cases():
         }
     """
 
+    out["assert_and_function_name"] = """
+        #include <assert.h>
+        #include <stdio.h>
+        static int checked(void) {
+            int n = 0;
+            assert(++n == 1);
+            printf("%s %zu %d\\n", __func__, sizeof(__func__), n);
+            return n;
+        }
+        #define NDEBUG
+        #include <assert.h>
+        int main(void) {
+            int n = checked();
+            assert(++n == 2);
+            printf("%s %d\\n", __func__, n);
+            return 0;
+        }
+    """
+
     # C1: >128 simultaneously-live flip-flops in a loop.  The liveness bitsets
     # were only 128 bits wide while MAX_LOCALS is 512, so slot >=128 indexed
     # one word past the end and corrupted the neighbouring basic block.

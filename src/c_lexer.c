@@ -489,7 +489,20 @@ static void inject_integer_literals(void) {
 }
 
 static void inject_virtual_header(CfStr hdr) {
-    if (cf_str_eq(hdr, CF_STR_LIT("stdint.h")) || cf_str_eq(hdr, CF_STR_LIT("stddef.h")) ||
+    if (cf_str_eq(hdr, CF_STR_LIT("assert.h"))) {
+        const CfStr expr = CF_STR_LIT("condition");
+        if (find_macro(CF_STR_LIT("NDEBUG")) >= 0) {
+            define_macro(CF_STR_LIT("assert"), CF_STR_LIT("((void)0)"), &expr, 1, false, true);
+        } else {
+            inject_virtual_header(CF_STR_LIT("stdio.h"));
+            inject_virtual_header(CF_STR_LIT("stdlib.h"));
+            define_macro(CF_STR_LIT("assert"),
+                CF_STR_LIT("((void)((condition) || (fprintf(stderr, "
+                           "\"%s:%d: %s: Assertion '%s' failed.\\n\", "
+                           "__FILE__, __LINE__, __func__, #condition), abort(), 0)))"),
+                &expr, 1, false, true);
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("stdint.h")) || cf_str_eq(hdr, CF_STR_LIT("stddef.h")) ||
         cf_str_eq(hdr, CF_STR_LIT("stdbool.h")) || cf_str_eq(hdr, CF_STR_LIT("limits.h"))) {
         if (!s_vhdr_seen[0]) {
             s_vhdr_seen[0] = 1;
