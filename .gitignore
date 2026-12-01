@@ -22,5 +22,6 @@ doom_mac
 tigr_demo.ppm
 juggler.ppm
 prog.wasm
+/a.out
 cf_hosted_surface.tmp
 .savegame/

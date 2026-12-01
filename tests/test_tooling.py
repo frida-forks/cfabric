@@ -22,8 +22,59 @@ int main(void) { return add(muladd(2, 3, 4), g); }
 """
 
 
-def run(args, timeout=120):
-    return subprocess.run(args, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+def run(args, timeout=120, cwd=ROOT):
+    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+
+
+def test_native_executable(td):
+    if sys.platform != "linux" or os.uname().machine != "aarch64":
+        print("  [SKIP] native executable emission requires Linux ARM64")
+        return True
+
+    src = os.path.join(td, "hosted.c")
+    with open(src, "w") as f:
+        f.write(
+            '#include <stdio.h>\n#include <errno.h>\n'
+            'static int bias = 7;\n'
+            'static int add(int n) { return n + bias; }\n'
+            'static int (*fn)(int) = add;\n'
+            'int main(int argc, char **argv) {\n'
+            '    errno = EACCES;\n'
+            '    fprintf(stdout, "%s:%d:%d\\n", argv[1], fn(argc), errno);\n'
+            '    return bias;\n'
+            '}\n'
+        )
+
+    existing = os.path.join(td, "hosted app")
+    with open(existing, "w") as f:
+        f.write("keep this file\n")
+    for arg in ("-o", "--"):
+        r = run([CF, src, arg, "hosted app"], cwd=td)
+        if (r.returncode, r.stdout) != (7, f"{arg}:10:13\n"):
+            print(f"  [FAIL] JIT argument forwarding: {r.returncode} {r.stdout!r} {r.stderr!r}")
+            return False
+    with open(existing, "rb") as f:
+        if f.read() != b"keep this file\n":
+            print("  [FAIL] JIT argument forwarding replaced an existing file")
+            return False
+    print("  [PASS] JIT receives trailing -o and -- arguments")
+
+    for args, output in [(["-o", "leading", src], "leading"),
+                         (["--exe", src, "-o", "hosted app"], "hosted app"),
+                         (["--exe", src], "a.out")]:
+        r = run([CF, *args], cwd=td)
+        if r.returncode != 0 or r.stdout or not os.access(os.path.join(td, output), os.X_OK):
+            print(f"  [FAIL] native executable build: {r.returncode} {r.stdout!r} {r.stderr!r}")
+            return False
+
+    os.unlink(src)
+    for output in ("leading", "hosted app", "a.out"):
+        r = run(["./" + output, "hello"], cwd=td)
+        if (r.returncode, r.stdout) != (7, "hello:9:13\n"):
+            print(f"  [FAIL] native executable run: {r.returncode} {r.stdout!r} {r.stderr!r}")
+            return False
+    print("  [PASS] native executables run with arguments after source removal")
+    return True
 
 
 def main():
@@ -33,6 +84,9 @@ def main():
         return 0
     fails = 0
     with tempfile.TemporaryDirectory() as td:
+        if not test_native_executable(td):
+            fails += 1
+
         src = os.path.join(td, "t.c")
         with open(src, "w") as f:
             f.write(SRC)

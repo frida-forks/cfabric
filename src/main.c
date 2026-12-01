@@ -10,7 +10,8 @@
  *   --stats           Print synthesis, optimization, compile & execution telemetry
  *   --verilog         Emit synthesizable Verilog-2001 HLS RTL (-o out.v or stdout)
  *   --bare-metal      Emit bootable bare-metal kernel (-o kernel.bin / kernel.elf)
- *   -o <path>         Output file path for --verilog or --bare-metal
+ *   --exe             Emit a hosted executable (Linux ARM64)
+ *   -o <path>         Output file path
  *   -I <dir>          Add local #include search directory
  *   -D NAME[=VAL]     Define preprocessor macro
  * ============================================================================ */
@@ -22,6 +23,16 @@
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
+
+#if defined(__linux__) && defined(__aarch64__)
+#include <errno.h>
+#include <limits.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+
+extern char **environ;
+#endif
 
 static const char *arch_label(int arch) {
     if (arch == ARCH_ARM64) return "ARM64";
@@ -68,7 +79,8 @@ static void print_usage(void) {
         "  --par-unroll[=N]       Force spatial unroll (N lanes, no threads; testing)\n"
         "  --verilog              Emit Verilator-clean Verilog-2001 RTL\n"
         "  --bare-metal           Emit bootable bare-metal kernel (-o path)\n"
-        "  -o <path>              Output file path\n"
+        "  --exe                  Emit a Linux ARM64 executable (default: a.out)\n"
+        "  -o <path>              Output path (before source, or after it in an output mode)\n"
         "  -I <dir>               Add #include search directory\n"
         "  -D NAME[=VAL]          Define macro\n",
         HOST_ARCH == ARCH_ARM64 ? "arm64" : (HOST_ARCH == ARCH_RV64 ? "rv64" : "x64"));
@@ -105,6 +117,91 @@ static int load_source(const char *path) {
     g_cf.src_buf[n] = '\0';
     return 0;
 }
+
+#if defined(__linux__) && defined(__aarch64__)
+static int link_hosted_exe(char *assembly, char *output) {
+    char *args[] = {"cc", "-pie", "-x", "assembler", assembly, "-o", output,
+                    "-lm", "-ldl", NULL};
+    pid_t pid;
+    int err = posix_spawnp(&pid, args[0], NULL, NULL, args, environ);
+    if (err) {
+        fprintf(stderr, "cfabric: cannot run cc to link executable: %s\n", strerror(err));
+        return 1;
+    }
+
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "cfabric: native executable link failed\n");
+        return 1;
+    }
+    return 0;
+}
+
+static int write_hosted_exe(const char *input, const char *output) {
+    if (g_cf.main_core_id < 0 || strcmp(g_cf.cores[g_cf.main_core_id].name, "main") != 0) {
+        g_cf.main_core_id = -1;
+        for (uint32_t i = 0; i < g_cf.core_count; i++) {
+            if (g_cf.cores[i].is_defined && strcmp(g_cf.cores[i].name, "main") == 0) {
+                g_cf.main_core_id = (int32_t)i;
+                break;
+            }
+        }
+        if (g_cf.main_core_id < 0) cf_die(0, "--exe requires main()");
+    }
+
+    struct stat src_stat, out_stat;
+    if (!(g_cf.cli_flags & CLI_INLINE_CODE) &&
+        stat(input, &src_stat) == 0 && stat(output, &out_stat) == 0 &&
+        src_stat.st_dev == out_stat.st_dev && src_stat.st_ino == out_stat.st_ino) {
+        cf_die(0, "output '%s' is the input source file", output);
+    }
+
+    /* Publish only after linking succeeds. Keep the staging directory on
+     * the output filesystem so the final rename is atomic. */
+    const char *slash = strrchr(output, '/');
+    size_t dir_len = slash ? (size_t)(slash - output) + 1 : 0;
+    char temp_dir[PATH_MAX];
+    if (!output[0] || (slash && !slash[1])) cf_die(0, "expected an output filename");
+    if (dir_len >= sizeof(temp_dir) ||
+        snprintf(temp_dir, sizeof(temp_dir), "%s%.*s.cfabric-XXXXXX",
+                 output[0] == '/' ? "" : "./", (int)dir_len, output) >= (int)sizeof(temp_dir)) {
+        cf_die(0, "output path is too long");
+    }
+    if (!mkdtemp(temp_dir)) cf_die(0, "cannot stage '%s': %s", output, strerror(errno));
+
+    char assembly[PATH_MAX + sizeof("/program.s")];
+    char binary[PATH_MAX + sizeof("/program")];
+    snprintf(assembly, sizeof(assembly), "%s/program.s", temp_dir);
+    snprintf(binary, sizeof(binary), "%s/program", temp_dir);
+
+    int rc = 1;
+    FILE *out = fopen(assembly, "w");
+    if (out) {
+        cf_arm64_write_exe_asm(out);
+        int write_error = ferror(out);
+        if (fclose(out) != 0) write_error = 1;
+        if (!write_error) {
+            rc = link_hosted_exe(assembly, binary);
+            if (rc == 0 && rename(binary, output) != 0) {
+                fprintf(stderr, "cfabric: cannot write '%s': %s\n", output, strerror(errno));
+                rc = 1;
+            }
+        } else {
+            fprintf(stderr, "cfabric: cannot write temporary assembly\n");
+        }
+    } else {
+        fprintf(stderr, "cfabric: cannot create temporary assembly: %s\n", strerror(errno));
+    }
+    unlink(assembly);
+    unlink(binary);
+    rmdir(temp_dir);
+    return rc;
+}
+#endif
 
 /* Separate compilation: every input is compiled on its own and appended to
  * the JIT slab / data arena, then the recorded cross-TU references are
@@ -219,6 +316,7 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--emit-only") == 0)  { g_cf.cli_flags |= CLI_EMIT_ONLY;    continue; }
         if (strcmp(a, "--verilog") == 0)    { g_cf.cli_flags |= CLI_VERILOG;      continue; }
         if (strcmp(a, "--bare-metal") == 0) { g_cf.cli_flags |= CLI_BARE_METAL;   continue; }
+        if (strcmp(a, "--exe") == 0)        { g_cf.cli_flags |= CLI_HOSTED_EXE;  continue; }
         if (strcmp(a, "--arch=arm64") == 0 || strcmp(a, "--arch=aarch64") == 0) {
             g_cf.target_arch = ARCH_ARM64; continue;
         }
@@ -256,7 +354,11 @@ int main(int argc, char **argv) {
             g_cf.cli_flags |= CLI_ZBB;
             continue;
         }
-        if (strcmp(a, "-o") == 0 && i + 1 < argc) { out_path = argv[++i]; continue; }
+        if (strcmp(a, "-o") == 0) {
+            if (i + 1 >= argc) cf_die(0, "-o requires an output path");
+            out_path = argv[++i];
+            continue;
+        }
         if (strcmp(a, "-e") == 0 && i + 1 < argc) {
             g_cf.cli_flags |= CLI_INLINE_CODE;
             input_arg = argv[++i];
@@ -294,6 +396,30 @@ int main(int argc, char **argv) {
         input_arg = a;
     }
 
+    bool special_output = g_cf.target_arch == ARCH_WASM ||
+                          (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
+    /* A trailing -o belongs to the program unless an output mode was selected. */
+    if (input_arg && !out_path && (special_output || (g_cf.cli_flags & CLI_HOSTED_EXE)) &&
+        prog_arg_start == argc - 2 && strcmp(argv[prog_arg_start], "-o") == 0) {
+        out_path = argv[prog_arg_start + 1];
+        prog_arg_start = argc;
+    }
+    if (link_mode && (out_path || (g_cf.cli_flags & CLI_HOSTED_EXE))) {
+        cf_die(0, "--link does not write an output file");
+    }
+    if (out_path && !special_output) g_cf.cli_flags |= CLI_HOSTED_EXE;
+    if (g_cf.cli_flags & CLI_HOSTED_EXE) {
+        if (special_output) cf_die(0, "--exe cannot be combined with --wasm, --verilog or --bare-metal");
+#if defined(__linux__) && defined(__aarch64__)
+        if (g_cf.target_arch != HOST_ARCH) cf_die(0, "--exe requires the native ARM64 target");
+        if (g_cf.par_threads > 0 && !g_cf.par_unroll) cf_die(0, "--exe does not support --parallel");
+        if (prog_arg_start < argc) cf_die(0, "pass program arguments to the generated executable");
+        if (!out_path) out_path = "a.out";
+#else
+        cf_die(0, "--exe is available on Linux ARM64 hosts");
+#endif
+    }
+
     if (link_mode && link_count > 0) {
         if (cf_fabric_init() != 0) {
             fprintf(stderr, "cfabric: failed to initialize JIT fabric\n");
@@ -325,6 +451,17 @@ int main(int argc, char **argv) {
     if (g_cf.cli_flags & CLI_DUMP_NETLIST) cf_netlist_dump(stderr, NULL);
     if ((g_cf.cli_flags & CLI_DUMP_DISASM) && !(g_cf.cli_flags & CLI_VERILOG) &&
         g_cf.target_arch != ARCH_WASM) dump_disasm();
+
+#if defined(__linux__) && defined(__aarch64__)
+    if (g_cf.cli_flags & CLI_HOSTED_EXE) {
+        int rc = write_hosted_exe(input_arg, out_path);
+        if (rc == 0 && (g_cf.cli_flags & CLI_DUMP_STATS)) {
+            fprintf(stderr, "[CFabric executable] compile=%.1f us | code=%u B | out=%s\n",
+                    (double)g_cf.compile_ns / 1000.0, g_cf.jit_len, out_path);
+        }
+        return rc;
+    }
+#endif
 
     /* Mode 1: Verilog-2001 HLS RTL emission */
     if (g_cf.cli_flags & CLI_VERILOG) {

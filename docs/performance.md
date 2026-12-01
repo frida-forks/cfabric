@@ -282,10 +282,10 @@ CFabric takes 1.77 ms pipeline / 5.46 ms wall against 28.5 ms (tcc), 180.9 ms
 (clang) and 281.1 ms (gcc) — CFabric's cost tracks the netlist, while the native
 compilers' tracks inlining and header parsing.
 
-Two caveats. CFabric never produces a standalone executable (it JITs), so its
-"wall" column is a compile-only cross build and includes no linking; and roughly
-2.9 ms of that 3.20 ms is `exec` plus dynamic linking of the CFabric binary itself,
-which is why the pipeline figure is the honest code-generation cost.
+The CFabric "wall" column measures a compile-only cross build and excludes
+executable linking. Roughly 2.9 ms of that 3.20 ms comes from starting and
+dynamically linking the CFabric process itself. The pipeline figure measures
+code generation.
 
 ### 6.2 Generated machine code, bytes (lower is better)
 
