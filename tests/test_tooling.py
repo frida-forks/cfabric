@@ -45,7 +45,22 @@ def test_native_executable(td):
             '}\n'
         )
 
-    for args, output in [([src, "-o", "hosted app"], "hosted app"),
+    existing = os.path.join(td, "hosted app")
+    with open(existing, "w") as f:
+        f.write("keep this file\n")
+    for arg in ("-o", "--"):
+        r = run([CF, src, arg, "hosted app"], cwd=td)
+        if (r.returncode, r.stdout) != (7, f"{arg}:10:13\n"):
+            print(f"  [FAIL] JIT argument forwarding: {r.returncode} {r.stdout!r} {r.stderr!r}")
+            return False
+    with open(existing, "rb") as f:
+        if f.read() != b"keep this file\n":
+            print("  [FAIL] JIT argument forwarding replaced an existing file")
+            return False
+    print("  [PASS] JIT receives trailing -o and -- arguments")
+
+    for args, output in [(["-o", "leading", src], "leading"),
+                         (["--exe", src, "-o", "hosted app"], "hosted app"),
                          (["--exe", src], "a.out")]:
         r = run([CF, *args], cwd=td)
         if r.returncode != 0 or r.stdout or not os.access(os.path.join(td, output), os.X_OK):
@@ -53,7 +68,7 @@ def test_native_executable(td):
             return False
 
     os.unlink(src)
-    for output in ("hosted app", "a.out"):
+    for output in ("leading", "hosted app", "a.out"):
         r = run(["./" + output, "hello"], cwd=td)
         if (r.returncode, r.stdout) != (7, "hello:9:13\n"):
             print(f"  [FAIL] native executable run: {r.returncode} {r.stdout!r} {r.stderr!r}")

@@ -80,8 +80,7 @@ static void print_usage(void) {
         "  --verilog              Emit Verilator-clean Verilog-2001 RTL\n"
         "  --bare-metal           Emit bootable bare-metal kernel (-o path)\n"
         "  --exe                  Emit a Linux ARM64 executable (default: a.out)\n"
-        "  -o <path>              Output file path (implies --exe in native mode)\n"
-        "  --                     Pass the remaining arguments to the program\n"
+        "  -o <path>              Output path (before source, or after it in an output mode)\n"
         "  -I <dir>               Add #include search directory\n"
         "  -D NAME[=VAL]          Define macro\n",
         HOST_ARCH == ARCH_ARM64 ? "arm64" : (HOST_ARCH == ARCH_RV64 ? "rv64" : "x64"));
@@ -307,11 +306,6 @@ int main(int argc, char **argv) {
             continue;
         }
         if (input_arg != NULL) {
-            if (strcmp(a, "--") == 0) { prog_arg_start = i + 1; break; }
-            if (!out_path && i == argc - 2 && strcmp(a, "-o") == 0) {
-                out_path = argv[i + 1];
-                break;
-            }
             prog_arg_start = i;
             break;
         }
@@ -404,6 +398,12 @@ int main(int argc, char **argv) {
 
     bool special_output = g_cf.target_arch == ARCH_WASM ||
                           (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
+    /* A trailing -o belongs to the program unless an output mode was selected. */
+    if (input_arg && !out_path && (special_output || (g_cf.cli_flags & CLI_HOSTED_EXE)) &&
+        prog_arg_start == argc - 2 && strcmp(argv[prog_arg_start], "-o") == 0) {
+        out_path = argv[prog_arg_start + 1];
+        prog_arg_start = argc;
+    }
     if (link_mode && (out_path || (g_cf.cli_flags & CLI_HOSTED_EXE))) {
         cf_die(0, "--link does not write an output file");
     }

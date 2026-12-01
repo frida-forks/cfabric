@@ -191,12 +191,12 @@ arch -x86_64 ./cfabric-x64 --stats examples/sudoku_dlx.c
 ./cfabric --arch=rv64 --zbb --stats tests/programs/14_core_bricks_opt.c   # RV64GC + Zbb
 ```
 
-On Linux ARM64, use `-o` to save a native executable from a single C file.
+On Linux ARM64, put `-o` before the C file to save a native executable.
 CFabric generates the machine code and invokes `cc` to assemble and link it.
-Use `--exe` without `-o` to write `a.out`.
+With `--exe`, `-o` can also follow the source, and the output defaults to `a.out`.
 
 ```sh
-./cfabric a.c -o a.out
+./cfabric -o a.out a.c
 ./a.out
 ```
 
