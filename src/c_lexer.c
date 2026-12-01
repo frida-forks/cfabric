@@ -470,11 +470,29 @@ static void inject_dirent(void) {
     );
 }
 
+static void inject_integer_literals(void) {
+    const CfStr value = CF_STR_LIT("n");
+#define DEFINE_LITERAL(name, suffix) \
+    define_macro(CF_STR_LIT(name), CF_STR_LIT("n" suffix), &value, 1, false, true)
+    DEFINE_LITERAL("INT8_C", "");
+    DEFINE_LITERAL("UINT8_C", "");
+    DEFINE_LITERAL("INT16_C", "");
+    DEFINE_LITERAL("UINT16_C", "");
+    DEFINE_LITERAL("INT32_C", "");
+    DEFINE_LITERAL("UINT32_C", " ## U");
+    DEFINE_LITERAL("INT64_C", " ## L");
+    DEFINE_LITERAL("UINT64_C", " ## UL");
+    DEFINE_LITERAL("INTMAX_C", " ## L");
+    DEFINE_LITERAL("UINTMAX_C", " ## UL");
+#undef DEFINE_LITERAL
+}
+
 static void inject_virtual_header(CfStr hdr) {
     if (cf_str_eq(hdr, CF_STR_LIT("stdint.h")) || cf_str_eq(hdr, CF_STR_LIT("stddef.h")) ||
         cf_str_eq(hdr, CF_STR_LIT("stdbool.h")) || cf_str_eq(hdr, CF_STR_LIT("limits.h"))) {
         if (!s_vhdr_seen[0]) {
             s_vhdr_seen[0] = 1;
+            inject_integer_literals();
             DEFINE_MACRO("INT8_MIN",   "(-128)");
             DEFINE_MACRO("INT8_MAX",   "127");
             DEFINE_MACRO("UINT8_MAX",  "255");

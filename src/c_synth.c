@@ -1642,11 +1642,8 @@ static ExprVal synth_postfix(LVal *out_lv) {
         ev.wire = emit_const_int(t->val);
         bool u = (t->len & 1) != 0;
         bool l = (t->len & 2) != 0;
-        if (l || t->val > 2147483647LL || t->val < -2147483648LL) {
-            ev.type = make_type(u ? TY_U64 : TY_I64);
-        } else {
-            ev.type = make_type(u ? TY_U32 : TY_I32);
-        }
+        bool wide = l || (u ? (uint64_t)t->val > UINT32_MAX : t->val > INT32_MAX || t->val < INT32_MIN);
+        ev.type = make_type(wide ? (u ? TY_U64 : TY_I64) : (u ? TY_U32 : TY_I32));
     } else if (t->kind == TOK_CHAR) {
         s_pos++;
         ev.wire = emit_const_int(t->val);

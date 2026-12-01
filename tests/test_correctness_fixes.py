@@ -218,6 +218,20 @@ def differential_cases():
         }
     """
 
+    out["stdint_constants"] = """
+        #include <stdint.h>
+        #include <stdio.h>
+        #if UINT32_C(0x80000000) != 2147483648
+        #error fixed-width literal failed preprocessing
+        #endif
+        static int8_t c[] = { INT8_C(-1), INT8_C(127) };
+        int main(void) {
+            printf("%zu %zu %zu %lx %d\\n", sizeof(INT8_C(1)), sizeof(UINT32_C(0xffffffff)),
+                   sizeof(INT64_C(1)), (unsigned long)UINT64_C(0xfedcba9876543210), c[0] + c[1]);
+            return 0;
+        }
+    """
+
     # C1: >128 simultaneously-live flip-flops in a loop.  The liveness bitsets
     # were only 128 bits wide while MAX_LOCALS is 512, so slot >=128 indexed
     # one word past the end and corrupted the neighbouring basic block.
