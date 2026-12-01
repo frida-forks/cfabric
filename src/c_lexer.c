@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
@@ -176,7 +177,7 @@ static void macro_index_insert(uint32_t idx) {
     s_macro_next[idx] = s_macro_head[b];
     s_macro_head[b] = (int32_t)idx + 1;
 }
-static uint8_t  s_vhdr_seen[24]; /* prevent duplicate virtual header injection */
+static uint8_t  s_vhdr_seen[25]; /* prevent duplicate virtual header injection */
 
 /* ---- pp_buf line -> original source line ----------------------------------
  * The preprocessor inlines #include bodies and virtual <stdio.h>-style headers
@@ -788,6 +789,27 @@ static void inject_virtual_header(CfStr hdr) {
         if (!s_vhdr_seen[22]) {
             s_vhdr_seen[22] = 1;
             inject_dirent();
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("semaphore.h"))) {
+        if (!s_vhdr_seen[24]) {
+            s_vhdr_seen[24] = 1;
+            char type[128], failed[48];
+            snprintf(type, sizeof(type),
+                     "typedef struct __attribute__((aligned(%zu))) { unsigned char __data[%zu]; } sem_t;\n",
+                     HOST_ALIGN(sem_t), sizeof(sem_t));
+            snprintf(failed, sizeof(failed), "((sem_t *)0x%" PRIxPTR "ULL)", (uintptr_t)SEM_FAILED);
+            define_macro(CF_STR_LIT("SEM_FAILED"), cf_str_cstr(failed), NULL, -1, false, false);
+            pp_emit_str(type);
+            pp_emit_str(
+                "extern sem_t *sem_open(const char *, int, ...);\n"
+                "extern int sem_close(sem_t *);\n"
+                "extern int sem_unlink(const char *);\n"
+                "extern int sem_init(sem_t *, int, unsigned int);\n"
+                "extern int sem_destroy(sem_t *);\n"
+                "extern int sem_post(sem_t *);\n"
+                "extern int sem_wait(sem_t *);\n"
+                "extern int sem_trywait(sem_t *);\n"
+            );
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("signal.h"))) {
         if (!s_vhdr_seen[23]) {

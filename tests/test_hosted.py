@@ -40,6 +40,7 @@ SOURCE = r"""
 #include <sys/mman.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <setjmp.h>
 
 static long g_counter;
@@ -121,6 +122,7 @@ int main(void) {
     mode_t active_mask = umask(original_mask);
     if (temp < 0 || close(temp) || unlink(scratch) || active_mask != 077) return 1;
     printf("mode_t=%zu\n", sizeof(mode_t));
+    printf("sem_t=%zu/%zu %d\n", sizeof(sem_t), _Alignof(sem_t), SEM_FAILED == NULL);
 
     struct timeval now;
     if (gettimeofday(&now, 0) || now.tv_sec <= 0 || now.tv_usec < 0 ||
@@ -192,6 +194,23 @@ def main():
                   % (r.returncode, got, want, (r.stderr or "").strip()[:300]))
             return 1
         print("  [PASS] %s (matches clang)" % got)
+
+        if sys.platform == "linux":
+            with open(src, "w") as f:
+                f.write("""
+                    #include <semaphore.h>
+                    int main(void) {
+                        struct { sem_t sem; unsigned long guard; } state;
+                        state.guard = 1234;
+                        if (sem_init(&state.sem, 0, 0) || sem_post(&state.sem) ||
+                            sem_wait(&state.sem) || sem_destroy(&state.sem)) return 1;
+                        return state.guard != 1234;
+                    }
+                """)
+            r = run([CF, src], td)
+            if r.returncode != 0:
+                print(f"  [FAIL] semaphore lifecycle: {r.stderr.strip()[:300]}")
+                return 1
 
         # A symbol that exists nowhere must be reported, not called through 0.
         bad = os.path.join(td, "missing.c")
