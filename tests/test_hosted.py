@@ -29,6 +29,7 @@ SOURCE = r"""
 #include <stdio.h>
 #include <string.h>
 #include <inttypes.h>
+#include <dirent.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -96,6 +97,17 @@ int main(void) {
         stream_stat.st_size != st.st_size || stream_stat.st_mtime != st.st_mtime ||
         fgets(buf, sizeof(buf), stream) != buf || strcmp(buf, msg)) return 1;
     fclose(stream);
+
+    char cwd[1024];
+    if (!getcwd(cwd, sizeof(cwd)) || chdir(cwd)) return 1;
+    DIR *dir = opendir(".");
+    if (!dir) return 1;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL && strcmp(entry->d_name, path)) {}
+    if (!entry || !entry->d_ino) return 1;
+    printf("dirent=%zu/%zu %zu %td\n", sizeof(*entry), _Alignof(struct dirent),
+           sizeof(entry->d_name), entry->d_name - (char *)entry);
+    if (closedir(dir)) return 1;
     unlink(path);
 
     struct timeval now;

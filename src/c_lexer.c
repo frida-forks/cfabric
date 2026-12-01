@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -310,16 +311,20 @@ typedef struct {
     size_t off, size, align;
     const char *type;
     bool is_unsigned;
+    size_t count;
 } HostField;
 
 #define HOST_ALIGN(type) offsetof(struct { char prefix; type value; }, value)
 #define HOST_FIELD_SIZE(tag, member) sizeof(((struct tag *)0)->member)
 #define HOST_FIELD(tag, member) \
     {#member, offsetof(struct tag, member), HOST_FIELD_SIZE(tag, member), \
-     HOST_FIELD_SIZE(tag, member), NULL, ((struct tag){.member = -1}).member > 0}
+     HOST_FIELD_SIZE(tag, member), NULL, ((struct tag){.member = -1}).member > 0, 0}
 #define HOST_NESTED(tag, member, type) \
     {#member, offsetof(struct tag, member), HOST_FIELD_SIZE(tag, member), \
-     HOST_ALIGN(struct type), "struct " #type, false}
+     HOST_ALIGN(struct type), "struct " #type, false, 0}
+#define HOST_ARRAY(tag, member, type) \
+    {#member, offsetof(struct tag, member), HOST_FIELD_SIZE(tag, member), \
+     HOST_ALIGN(type), #type, false, HOST_FIELD_SIZE(tag, member) / sizeof(type)}
 #define EMIT_HOST_STRUCT(tag, fields) \
     emit_host_struct(#tag, fields, sizeof(fields) / sizeof((fields)[0]), \
                      sizeof(struct tag), HOST_ALIGN(struct tag))
@@ -348,7 +353,8 @@ static void emit_host_struct(const char *tag, HostField *fields, size_t count,
             pp_emit_str(text);
         }
         if (!f) break;
-        if (f->type) snprintf(text, sizeof(text), "%s %s;\n", f->type, f->name);
+        if (f->count) snprintf(text, sizeof(text), "%s %s[%zu];\n", f->type, f->name, f->count);
+        else if (f->type) snprintf(text, sizeof(text), "%s %s;\n", f->type, f->name);
         else snprintf(text, sizeof(text), "%sint%zu_t %s;\n",
                       f->is_unsigned ? "u" : "", f->size * 8, f->name);
         pp_emit_str(text);
@@ -378,8 +384,7 @@ static void inject_stat(void) {
         HOST_NESTED(stat, st_atimespec, timespec), HOST_NESTED(stat, st_mtimespec, timespec),
         HOST_NESTED(stat, st_ctimespec, timespec), HOST_NESTED(stat, st_birthtimespec, timespec),
         HOST_FIELD(stat, st_flags), HOST_FIELD(stat, st_gen), HOST_FIELD(stat, st_lspare),
-        {"st_qspare[2]", offsetof(struct stat, st_qspare), HOST_FIELD_SIZE(stat, st_qspare),
-         HOST_FIELD_SIZE(stat, st_qspare[0]), "int64_t", false},
+        HOST_ARRAY(stat, st_qspare, int64_t),
 #else
         HOST_NESTED(stat, st_atim, timespec), HOST_NESTED(stat, st_mtim, timespec),
         HOST_NESTED(stat, st_ctim, timespec),
@@ -394,6 +399,33 @@ static void inject_stat(void) {
     DEFINE_MACRO("st_atime", "st_atim.tv_sec");
     DEFINE_MACRO("st_mtime", "st_mtim.tv_sec");
     DEFINE_MACRO("st_ctime", "st_ctim.tv_sec");
+}
+
+static void inject_dirent(void) {
+    HostField fields[] = {
+        HOST_FIELD(dirent, d_ino), HOST_ARRAY(dirent, d_name, char),
+#if defined(__APPLE__)
+        HOST_FIELD(dirent, d_namlen),
+#if __DARWIN_64_BIT_INO_T
+        HOST_FIELD(dirent, d_seekoff),
+#endif
+#elif defined(_DIRENT_HAVE_D_OFF)
+        HOST_FIELD(dirent, d_off),
+#endif
+#if defined(__APPLE__) || defined(_DIRENT_HAVE_D_RECLEN)
+        HOST_FIELD(dirent, d_reclen),
+#endif
+#if defined(__APPLE__) || defined(_DIRENT_HAVE_D_TYPE)
+        HOST_FIELD(dirent, d_type),
+#endif
+    };
+    EMIT_HOST_STRUCT(dirent, fields);
+    pp_emit_str(
+        "typedef struct __cf_dir DIR;\n"
+        "extern DIR *opendir(const char *);\n"
+        "extern struct dirent *readdir(DIR *);\n"
+        "extern int closedir(DIR *);\n"
+    );
 }
 
 static void inject_virtual_header(CfStr hdr) {
@@ -670,6 +702,8 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern int close(int);\n"
                 "extern long sysconf(int);\n"
                 "extern int isatty(int);\n"
+                "extern int chdir(const char *);\n"
+                "extern char *getcwd(char *, size_t);\n"
                 "extern int unlink(const char *);\n"
                 "extern unsigned int sleep(unsigned int);\n"
                 "extern int usleep(unsigned int);\n"
@@ -685,6 +719,11 @@ static void inject_virtual_header(CfStr hdr) {
              * symbol, declared only when CFabric was built there. */
             pp_emit_str("extern void sys_icache_invalidate(void *, size_t);\n");
 #endif
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("dirent.h"))) {
+        if (!s_vhdr_seen[22]) {
+            s_vhdr_seen[22] = 1;
+            inject_dirent();
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/wait.h"))) {
         if (!s_vhdr_seen[17]) {

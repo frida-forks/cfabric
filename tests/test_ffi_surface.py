@@ -103,7 +103,7 @@ def main():
     probe_lines = ["#include <stdio.h>", "#include <stdlib.h>", "#include <string.h>",
                    "#include <math.h>", "#include <time.h>", "#include <stdint.h>",
                    "#include <ctype.h>", "#include <errno.h>",
-                   "#include <unistd.h>", "#include <fcntl.h>", "#include <sys/stat.h>",
+                   "#include <unistd.h>", "#include <fcntl.h>", "#include <sys/stat.h>", "#include <dirent.h>",
                    "#include <sys/time.h>", "#include <sys/mman.h>", "#include <dlfcn.h>", "#include <pthread.h>",
                    "#include <sys/wait.h>", "#include <setjmp.h>"]
     if sys.platform == "darwin":
