@@ -30,6 +30,7 @@ SOURCE = r"""
 #include <string.h>
 #include <inttypes.h>
 #include <dirent.h>
+#include <limits.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -71,6 +72,8 @@ int main(void) {
 
     struct stat st;
     if (stat(path, &st) != 0) { printf("stat failed\n"); return 1; }
+    if (!S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode) ||
+        (st.st_mode & S_IFMT) != S_IFREG || (unsigned long)UINT_MAX != 4294967295UL) return 1;
     total += st.st_size;                       /* must be len, via the layout */
 #ifdef __APPLE__
 #define MTIME st_mtimespec

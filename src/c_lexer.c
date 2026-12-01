@@ -286,6 +286,14 @@ static void define_macro(CfStr name, CfStr body, const CfStr *params, int nparam
 
 #define DEFINE_MACRO(name, body) define_macro(CF_STR_LIT(name), CF_STR_LIT(body), NULL, -1, false, true)
 
+static void define_uint_macro(CfStr name, unsigned value) {
+    char body[16];
+    snprintf(body, sizeof(body), "%u", value);
+    define_macro(name, cf_str_cstr(body), NULL, -1, false, false);
+}
+
+#define DEFINE_UINT_MACRO(name) define_uint_macro(CF_STR_LIT(#name), name)
+
 static void macro_index_unlink(uint32_t idx) {
     uint32_t b = macro_def_bucket(&s_macros[idx]);
     int32_t *p = &s_macro_head[b];
@@ -410,6 +418,28 @@ static void inject_stat(void) {
     DEFINE_MACRO("st_atime", "st_atim.tv_sec");
     DEFINE_MACRO("st_mtime", "st_mtim.tv_sec");
     DEFINE_MACRO("st_ctime", "st_ctim.tv_sec");
+    DEFINE_UINT_MACRO(S_IFMT);
+    DEFINE_UINT_MACRO(S_IFREG);
+    DEFINE_UINT_MACRO(S_IFDIR);
+    DEFINE_UINT_MACRO(S_IFCHR);
+    DEFINE_UINT_MACRO(S_IFBLK);
+    DEFINE_UINT_MACRO(S_IFIFO);
+    DEFINE_UINT_MACRO(S_IFLNK);
+    DEFINE_UINT_MACRO(S_IFSOCK);
+    DEFINE_UINT_MACRO(S_ISUID);
+    DEFINE_UINT_MACRO(S_ISGID);
+    DEFINE_UINT_MACRO(S_ISVTX);
+    const CfStr mode = CF_STR_LIT("m");
+#define DEFINE_MODE_TEST(name, kind) \
+    define_macro(CF_STR_LIT(#name), CF_STR_LIT("(((m) & S_IFMT) == " #kind ")"), &mode, 1, false, true)
+    DEFINE_MODE_TEST(S_ISREG, S_IFREG);
+    DEFINE_MODE_TEST(S_ISDIR, S_IFDIR);
+    DEFINE_MODE_TEST(S_ISCHR, S_IFCHR);
+    DEFINE_MODE_TEST(S_ISBLK, S_IFBLK);
+    DEFINE_MODE_TEST(S_ISFIFO, S_IFIFO);
+    DEFINE_MODE_TEST(S_ISLNK, S_IFLNK);
+    DEFINE_MODE_TEST(S_ISSOCK, S_IFSOCK);
+#undef DEFINE_MODE_TEST
 }
 
 static void inject_dirent(void) {
@@ -458,6 +488,7 @@ static void inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("UINT64_MAX", "18446744073709551615ULL");
             DEFINE_MACRO("INT_MAX",    "2147483647");
             DEFINE_MACRO("INT_MIN",    "(-2147483647 - 1)");
+            DEFINE_MACRO("UINT_MAX",   "4294967295U");
             DEFINE_MACRO("CHAR_BIT",   "8");
             DEFINE_MACRO("CHAR_MIN",   "(-128)");
             DEFINE_MACRO("CHAR_MAX",   "127");
