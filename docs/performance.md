@@ -1,6 +1,6 @@
 # Performance Analysis: CFabric vs. TinyCC (`tcc`) vs. Clang
 
-All measurements were collected on **Apple Silicon (`arm64-apple-darwin`)** and **x86-64 (SysV AMD64 via Rosetta 2)** using [`bench/benchmark_vs_clang.py`](../bench/benchmark_vs_clang.py):
+The native matrices in sections 1 and 2 were collected on **Apple Silicon (`arm64-apple-darwin`)** and **x86-64 (SysV AMD64 via Rosetta 2)** using [`bench/benchmark_vs_clang.py`](../bench/benchmark_vs_clang.py):
 - **Methodology (Hot-P-Core Batched Benchmarking)**:
   - **100% identical C99 source** across all 4 engines (`CFabric`, `TinyCC`, `Clang -O0`, `Clang -O3`), using the exact same in-process `clock_gettime(CLOCK_MONOTONIC)` timer (via CFabric's virtual `<time.h>` + `libc` FFI).
   - Each process executes an **in-process warmup loop (~25–50 ms)** so macOS XNU promotes every process onto a full-clock Apple Silicon Performance Core (P-core) with warm caches and branch predictors, eliminating short-process E-core / cold-start bias.
@@ -442,6 +442,42 @@ interpreter, no profiler and no tiers: it compiles everything once and jumps in.
 The taxonomy this sits in, and the cost it buys (no speculation, so 95% of `-O3`
 rather than above it), is in
 [`architecture.md` §5](architecture.md#5-execution-model-why-there-is-no-tiering).
+
+### 6.6 Parser string views
+
+On a Jetson AGX Thor running Linux ARM64, string views reduced frontend time
+by 8–14% compared with `main` at `a255a29`. Both versions used Clang 18.1.3
+at `-O2`. Each number is the median of seven alternating batches on the
+same core. Each batch warmed up once and processed the same input in memory.
+Lex time includes preprocessing. Synth time ends when netlist construction
+finishes, before optimization and emission.
+
+| Input | Iterations per batch | Lex (µs), main → nonull | Synth (µs), main → nonull | Total time saved |
+|---|---:|---:|---:|---:|
+| Game Boy core | 500 | 590.9 → 571.0 | 935.9 → 833.1 | 7.9% |
+| TIGR demo | 1,000 | 223.1 → 209.6 | 315.4 → 267.3 | 11.6% |
+| Raytracer | 2,000 | 62.3 → 55.9 | 106.6 → 90.6 | 13.1% |
+| Sudoku DLX | 1,000 | 147.6 → 130.2 | 296.1 → 252.7 | 13.9% |
+| C99 macros and function pointers | 3,000 | 36.3 → 32.9 | 59.4 → 53.5 | 9.5% |
+| Macro undefinition and redefinition | 8,000 | 14.6 → 13.8 | 9.7 → 8.3 | 8.7% |
+
+Build the benchmark driver against each checkout from the `nonull` workspace.
+It prints lexer, synth and total time per iteration, along with token and node
+counts. [Benchmark source](../bench/benchmark_parser.c)
+
+```sh
+bench_dir=$(mktemp -d)
+git worktree add --detach "$bench_dir/main" a255a29
+for variant in main nonull; do
+    tree=$PWD
+    if [ "$variant" = main ]; then tree=$bench_dir/main; fi
+    make -C "$tree" CC=clang lib
+    clang -std=c99 -O2 -I"$tree/src" bench/benchmark_parser.c \
+        -L"$tree" -lcfabric -Wl,-rpath,"$tree" -o "$bench_dir/bench-$variant"
+    "$bench_dir/bench-$variant" 500 examples/gameboy/gb_core.c
+done
+git worktree remove "$bench_dir/main"
+```
 
 ---
 

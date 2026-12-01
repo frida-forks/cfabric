@@ -79,6 +79,7 @@ static int g_arr[6] = { [4] = 44, [1] = 11, 22 };
 int main(void) {
     int CAT(val_, 1) = ADD_MUL(3, 4, 5);
     printf("macro=%d max=%d cfg=%d str=%s\n", val_1, MAX2(17, 42), CFG_TAG, STR(cfabric_c99));
+    printf("quoted=%s empty=[%s]\n", STR(call("a,b", '\\')), STR());
 
     /* Union type punning (IEEE-754 1.5f == 0x3FC00000) */
     FloatBits fb;
