@@ -93,6 +93,7 @@ static void print_usage(void) {
         "  --bare-metal           Emit bootable bare-metal kernel (-o path)\n"
         "  --exe                  Emit a Linux ARM64 executable (default: a.out)\n"
         "  -c                     Emit a Linux ARM64 ELF object (default: <source>.o)\n"
+        "  -shared                Link a Linux ARM64 shared library (default: a.out)\n"
         "  -fPIC                  Enable the PIC macros for hosted output\n"
         "  -o <path>              Output path (before source, or after it in an output mode)\n"
         "  -I <dir>               Add #include search directory\n"
@@ -132,18 +133,12 @@ static int load_source(const char *path) {
     return 0;
 }
 
-#if defined(__linux__) && defined(__aarch64__)
-static int assemble_hosted(char *assembly, char *output, bool object) {
-    char *args[] = {"cc", object ? "-c" : "-pie", "-x", "assembler", assembly,
-                    "-o", output, object ? NULL : "-lm", object ? NULL : "-ldl", NULL};
-    const char *action = object ? "assemble object" : "link executable";
-    pid_t pid;
-    int err = posix_spawnp(&pid, args[0], NULL, NULL, args, environ);
-    if (err) {
-        fprintf(stderr, "cfabric: cannot run cc to %s: %s\n", action, strerror(err));
-        return 1;
-    }
+static bool link_option_has_arg(const char *arg) {
+    return strcmp(arg, "-L") == 0 || strcmp(arg, "-l") == 0 || strcmp(arg, "-Xlinker") == 0;
+}
 
+#if defined(__linux__) && defined(__aarch64__)
+static int wait_for_tool(pid_t pid, const char *action) {
     int status;
     pid_t waited;
     do {
@@ -154,6 +149,61 @@ static int assemble_hosted(char *assembly, char *output, bool object) {
         return 1;
     }
     return 0;
+}
+
+static int run_cc(char *const args[], const char *action) {
+    pid_t pid;
+    int err = posix_spawnp(&pid, args[0], NULL, NULL, args, environ);
+    if (err) {
+        fprintf(stderr, "cfabric: cannot run cc to %s: %s\n", action, strerror(err));
+        return 1;
+    }
+    return wait_for_tool(pid, action);
+}
+
+static int assemble_hosted(char *assembly, char *output, bool object) {
+    char *args[] = {"cc", object ? "-c" : "-pie", "-x", "assembler", assembly,
+                    "-o", output, object ? NULL : "-lm", object ? NULL : "-ldl", NULL};
+    return run_cc(args, object ? "assemble object" : "link executable");
+}
+
+static bool same_file(const char *input, const char *output) {
+    struct stat src, dst;
+    return stat(input, &src) == 0 && stat(output, &dst) == 0 &&
+           src.st_dev == dst.st_dev && src.st_ino == dst.st_ino;
+}
+
+/* Stage beside the output so the final rename is atomic. */
+static void stage_output(const char *output, char temp_dir[PATH_MAX]) {
+    const char *slash = strrchr(output, '/');
+    size_t dir_len = slash ? (size_t)(slash - output) + 1 : 0;
+    if (!output[0] || (slash && !slash[1])) cf_die(0, "expected an output filename");
+    if (dir_len >= PATH_MAX ||
+        snprintf(temp_dir, PATH_MAX, "%s%.*s.cfabric-XXXXXX",
+                 output[0] == '/' ? "" : "./", (int)dir_len, output) >= PATH_MAX) {
+        cf_die(0, "output path is too long");
+    }
+    if (!mkdtemp(temp_dir)) cf_die(0, "cannot stage '%s': %s", output, strerror(errno));
+}
+
+static int publish_output(int rc, const char *staged, const char *output) {
+    if (rc == 0 && rename(staged, output) != 0) {
+        fprintf(stderr, "cfabric: cannot write '%s': %s\n", output, strerror(errno));
+        return 1;
+    }
+    return rc;
+}
+
+static bool write_hosted_assembly(const char *path) {
+    FILE *out = fopen(path, "w");
+    if (!out) {
+        fprintf(stderr, "cfabric: cannot create temporary assembly: %s\n", strerror(errno));
+        return false;
+    }
+    bool ok = cf_arm64_write_hosted_asm(out) && !ferror(out);
+    if (fclose(out) != 0) ok = false;
+    if (!ok) fprintf(stderr, "cfabric: cannot write temporary assembly\n");
+    return ok;
 }
 
 static int write_hosted(const char *input, const char *output, bool object) {
@@ -168,51 +218,96 @@ static int write_hosted(const char *input, const char *output, bool object) {
         if (g_cf.main_core_id < 0) cf_die(0, "--exe requires main()");
     }
 
-    struct stat src_stat, out_stat;
-    if (!(g_cf.cli_flags & CLI_INLINE_CODE) &&
-        stat(input, &src_stat) == 0 && stat(output, &out_stat) == 0 &&
-        src_stat.st_dev == out_stat.st_dev && src_stat.st_ino == out_stat.st_ino) {
+    if (!(g_cf.cli_flags & CLI_INLINE_CODE) && same_file(input, output)) {
         cf_die(0, "output '%s' is the input source file", output);
     }
 
-    /* Publish only after linking succeeds. Keep the staging directory on
-     * the output filesystem so the final rename is atomic. */
-    const char *slash = strrchr(output, '/');
-    size_t dir_len = slash ? (size_t)(slash - output) + 1 : 0;
     char temp_dir[PATH_MAX];
-    if (!output[0] || (slash && !slash[1])) cf_die(0, "expected an output filename");
-    if (dir_len >= sizeof(temp_dir) ||
-        snprintf(temp_dir, sizeof(temp_dir), "%s%.*s.cfabric-XXXXXX",
-                 output[0] == '/' ? "" : "./", (int)dir_len, output) >= (int)sizeof(temp_dir)) {
-        cf_die(0, "output path is too long");
-    }
-    if (!mkdtemp(temp_dir)) cf_die(0, "cannot stage '%s': %s", output, strerror(errno));
+    stage_output(output, temp_dir);
 
     char assembly[PATH_MAX + sizeof("/program.s")];
     char binary[PATH_MAX + sizeof("/program")];
     snprintf(assembly, sizeof(assembly), "%s/program.s", temp_dir);
     snprintf(binary, sizeof(binary), "%s/program", temp_dir);
 
-    int rc = 1;
-    FILE *out = fopen(assembly, "w");
-    if (out) {
-        bool write_error = !cf_arm64_write_hosted_asm(out) || ferror(out);
-        if (fclose(out) != 0) write_error = 1;
-        if (!write_error) {
-            rc = assemble_hosted(assembly, binary, object);
-            if (rc == 0 && rename(binary, output) != 0) {
-                fprintf(stderr, "cfabric: cannot write '%s': %s\n", output, strerror(errno));
-                rc = 1;
-            }
-        } else {
-            fprintf(stderr, "cfabric: cannot write temporary assembly\n");
+    int rc = write_hosted_assembly(assembly) ? assemble_hosted(assembly, binary, object) : 1;
+    rc = publish_output(rc, binary, output);
+    unlink(assembly);
+    unlink(binary);
+    rmdir(temp_dir);
+    return rc;
+}
+
+static int compile_shared_input(const char *source, char *assembly, char *object) {
+    /* A failed translation unit exits in cf_die. Keep it in a child so the
+     * driver can still remove all the staged files. */
+    pid_t worker = fork();
+    if (worker < 0) {
+        fprintf(stderr, "cfabric: cannot start compiler: %s\n", strerror(errno));
+        return 1;
+    }
+    if (worker) return wait_for_tool(worker, "compile shared library input");
+
+    g_cf.cli_flags |= CLI_HOSTED_OBJ;
+    if (cf_fabric_init() != 0) cf_die(0, "failed to initialize JIT fabric");
+    if (load_source(source) != 0) _exit(1);
+    cf_compile_pipeline(g_cf.src_buf);
+    _exit(write_hosted_assembly(assembly) ? assemble_hosted(assembly, object, true) : 1);
+}
+
+static int link_shared(char *const inputs[], int count, const char *output) {
+    bool has_input = false;
+    for (int i = 0; i < count; i++) {
+        if (strncmp(inputs[i], "-l", 2) == 0) has_input = true;
+        if (link_option_has_arg(inputs[i])) i++;
+        else if (inputs[i][0] != '-') {
+            has_input = true;
+            if (same_file(inputs[i], output)) cf_die(0, "output '%s' is an input file", output);
         }
-    } else {
-        fprintf(stderr, "cfabric: cannot create temporary assembly: %s\n", strerror(errno));
+    }
+    if (!has_input) cf_die(0, "-shared requires an input file");
+
+    char **args = calloc((size_t)count + 5, sizeof(*args));
+    if (!args) cf_die(0, "cannot allocate linker arguments");
+    char temp_dir[PATH_MAX], assembly[PATH_MAX + 16], binary[PATH_MAX + 16];
+    stage_output(output, temp_dir);
+    snprintf(assembly, sizeof(assembly), "%s/input.s", temp_dir);
+    snprintf(binary, sizeof(binary), "%s/library.so", temp_dir);
+
+    args[0] = "cc";
+    args[1] = "-shared";
+    memcpy(args + 2, inputs, (size_t)count * sizeof(*args));
+    args[count + 2] = "-o";
+    args[count + 3] = binary;
+
+    int rc = 0;
+    for (int i = 0; i < count && rc == 0; i++) {
+        if (link_option_has_arg(inputs[i])) { i++; continue; }
+        if (inputs[i][0] == '-') continue;
+        const char *suffix = strrchr(inputs[i], '.');
+        if (!suffix || (strcmp(suffix, ".c") != 0 && strcmp(suffix, ".i") != 0)) continue;
+        char path[PATH_MAX + 32];
+        snprintf(path, sizeof(path), "%s/input-%d.o", temp_dir, i);
+        char *object = strdup(path);
+        if (!object) {
+            fprintf(stderr, "cfabric: cannot allocate a temporary object path\n");
+            rc = 1;
+            break;
+        }
+        args[i + 2] = object;
+        rc = compile_shared_input(inputs[i], assembly, object);
+    }
+    if (rc == 0) rc = run_cc(args, "link shared library");
+    rc = publish_output(rc, binary, output);
+    for (int i = 0; i < count; i++) {
+        if (args[i + 2] == inputs[i]) continue;
+        unlink(args[i + 2]);
+        free(args[i + 2]);
     }
     unlink(assembly);
     unlink(binary);
     rmdir(temp_dir);
+    free(args);
     return rc;
 }
 #endif
@@ -301,6 +396,8 @@ int main(int argc, char **argv) {
     const char *out_path  = NULL;
     int prog_arg_start    = argc;
     char *link_inputs[256];
+    char **shared_inputs = NULL;
+    int   shared_count = 0;
     int   link_count = 0;
     int   link_jobs  = 0;   /* 0 = pick a default at link time */
     bool  link_mode = false;
@@ -344,6 +441,11 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--exe") == 0)        { g_cf.cli_flags |= CLI_HOSTED_EXE;  continue; }
         if (strcmp(a, "-c") == 0)           { g_cf.cli_flags |= CLI_HOSTED_OBJ;  continue; }
         if (strcmp(a, "-fPIC") == 0)        { g_cf.cli_flags |= CLI_PIC;         continue; }
+        if (strcmp(a, "-shared") == 0) {
+            if (!shared_inputs) shared_inputs = malloc((size_t)argc * sizeof(*shared_inputs));
+            if (!shared_inputs) cf_die(0, "cannot allocate linker inputs");
+            continue;
+        }
         if (strcmp(a, "--arch=arm64") == 0 || strcmp(a, "--arch=aarch64") == 0) {
             g_cf.target_arch = ARCH_ARM64; continue;
         }
@@ -419,7 +521,21 @@ int main(int argc, char **argv) {
         }
         if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             print_usage();
+            free(shared_inputs);
             return 0;
+        }
+        if (shared_inputs) {
+            if (a[0] == '-' && strncmp(a, "-l", 2) != 0 && strncmp(a, "-L", 2) != 0 &&
+                strncmp(a, "-Wl,", 4) != 0 && strcmp(a, "-Xlinker") != 0 &&
+                strcmp(a, "-pthread") != 0 && strcmp(a, "-rdynamic") != 0 &&
+                strcmp(a, "-nostdlib") != 0 && strcmp(a, "-nodefaultlibs") != 0)
+                cf_die(0, "unsupported link option '%s'", a);
+            shared_inputs[shared_count++] = argv[i];
+            if (link_option_has_arg(a)) {
+                if (i + 1 >= argc) cf_die(0, "%s requires an argument", a);
+                shared_inputs[shared_count++] = argv[++i];
+            }
+            continue;
         }
         if ((g_cf.cli_flags & CLI_HOSTED_OBJ) && a[0] == '-') cf_die(0, "unsupported option '%s'", a);
         if (input_arg) cf_die(0, "-c expects a single input");
@@ -428,6 +544,20 @@ int main(int argc, char **argv) {
 
     bool special_output = g_cf.target_arch == ARCH_WASM ||
                           (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
+    if (shared_inputs) {
+        if (link_mode || special_output || (g_cf.cli_flags & (CLI_HOSTED | CLI_INLINE_CODE | CLI_EMIT_ONLY)))
+            cf_die(0, "-shared cannot be combined with another output mode");
+#if defined(__linux__) && defined(__aarch64__)
+        if (g_cf.target_arch != HOST_ARCH) cf_die(0, "-shared requires the native ARM64 target");
+        if (g_cf.par_threads > 0) cf_die(0, "-shared does not support --parallel");
+        if (link_jobs != 0) cf_die(0, "--jobs requires --link");
+        int rc = link_shared(shared_inputs, shared_count, out_path ? out_path : "a.out");
+        free(shared_inputs);
+        return rc;
+#else
+        cf_die(0, "-shared is available on Linux ARM64 hosts");
+#endif
+    }
     /* A trailing -o belongs to the program unless an output mode was selected. */
     if (input_arg && !out_path && (special_output || (g_cf.cli_flags & CLI_HOSTED_EXE)) &&
         prog_arg_start == argc - 2 && strcmp(argv[prog_arg_start], "-o") == 0) {

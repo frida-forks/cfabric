@@ -129,11 +129,13 @@ def test_native_object(td):
         [CF, "-c", "-std=gnu99", "-Wall", "-Wsign-compare", "-g", "-O2", "-MMD",
          "library.c", "-fvisibility=hidden", "-fPIC", "-o", "library part.o"],
         [CF, "-c", "data.c"],
-        ["cc", "-shared", "-Wl,-z,defs,-z,text", "-o", "libcfobject.so", "library part.o", "data.o"],
+        [CF, "-shared", "-Wl,-z,defs,-z,text", "-o", "libcfobject.so", "library part.o", "data.o"],
         ["cc", "-o", "shared-host", "host.c", *shared],
         ["./shared-host"],
         ["cc", "-DOVERRIDE", "-o", "override-host", "host.c", *shared],
         ["./override-host"],
+        [CF, "-shared", "-fPIC", "library.c", "data.o", "-o", "libcfobject.so"],
+        ["./shared-host"],
         ["ar", "rcs", "libcfobject.a", "library part.o", "data.o"],
         ["cc", "-o", "archive-host", "host.c", "libcfobject.a"],
         ["./archive-host"],
@@ -142,7 +144,11 @@ def test_native_object(td):
         if r.returncode:
             print(f"  [FAIL] object output {cmd}: {r.returncode} {r.stderr}")
             return False
-    print("  [PASS] -c and -fPIC objects link and run in archives and shared libraries")
+    r = run([CF, "-shared", "-Wl,-z,defs", "library part.o", "-o", "libcfobject.so"], cwd=td)
+    if r.returncode == 0 or run(["./shared-host"], cwd=td).returncode != 0:
+        print("  [FAIL] failed -shared link did not preserve the published library")
+        return False
+    print("  [PASS] -c and -shared produce working archives and shared libraries")
     return True
 
 
