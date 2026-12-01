@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""#include lookup, header size limits, and source buffer growth.
-
-CFabric reads included files into a fixed buffer (256 KB as of the 64 KB
-truncation fix). A header larger than the buffer must be rejected with a clear
-error, and a header just over the old 64 KB limit must be read completely.
+"""#include lookup and growth of source and preprocessor buffers.
 
 The padding is made of block comments: they consume buffer space, create no
 macros or IR, and a truncated comment is still parseable, so the only thing a
@@ -63,26 +59,26 @@ def main():
             print(f"         rc={r.returncode} stderr={r.stderr.strip()[:200]}")
             fails += 1
 
-        # 2. A header beyond the buffer must error, not truncate.
+        # 2. Uncached headers reuse a buffer at the same nesting depth.
         huge = os.path.join(inc, "huge.h")
-        hsize = write_padded_source(huge, 300 * 1024, "#define TAIL_MAGIC 7")
+        hsize = write_padded_source(huge, 300 * 1024, "#define FIRST_MAGIC 40")
+        write_padded_source(os.path.join(inc, "other.h"), 300 * 1024, "#define NEXT_MAGIC 2")
         src2 = os.path.join(td, "main2.c")
         with open(src2, "w") as f:
-            f.write('#include "huge.h"\n'
+            f.write('#include "huge.h"\n#include "other.h"\n'
                     "#include <stdio.h>\n"
-                    "int main(void) { printf(\"%d\\n\", TAIL_MAGIC); return 0; }\n")
+                    "int main(void) { printf(\"%d\\n\", FIRST_MAGIC + NEXT_MAGIC); return 0; }\n")
         r = run([CF, "-I", inc, src2])
-        low = r.stderr.lower()
-        ok = r.returncode != 0 and "exceeds" in low
-        print(f"  [{'PASS' if ok else 'FAIL'}] {hsize}-byte include is rejected, "
-              f"not truncated")
+        ok = r.returncode == 0 and r.stdout.strip() == "42"
+        print(f"  [{'PASS' if ok else 'FAIL'}] {hsize}-byte include is read and its macro survives buffer reuse")
         if not ok:
             print(f"         rc={r.returncode} stderr={r.stderr.strip()[:200]}")
             fails += 1
 
         # 3. An angled project header finds its quoted sibling on both passes.
-        sub = os.path.join(inc, "sub")
-        os.mkdir(sub)
+        subpath = "/".join(["a" * 180, "b" * 180, "c" * 180])
+        sub = os.path.join(inc, subpath)
+        os.makedirs(sub)
         for directory, value in ((td, 1), (inc, 2), (sub, 41)):
             with open(os.path.join(directory, "b.h"), "w") as f:
                 f.write(f"#define B_VAL {value}\n")
@@ -90,12 +86,12 @@ def main():
             f.write('#include "b.h"\n#define A_VAL (B_VAL + 1)\n')
         src3 = os.path.join(td, "main3.c")
         with open(src3, "w") as f:
-            f.write("#include <sub/a.h>\n#undef B_VAL\n#include <sub/a.h>\n"
+            f.write(f"#include <{subpath}/a.h>\n#undef B_VAL\n#include <{subpath}/a.h>\n"
                     "#include <stdio.h>\n"
                     'int main(void) { printf("%d\\n", A_VAL); return 0; }\n')
         r = run([CF, "-I", inc, src3])
         ok = r.returncode == 0 and r.stdout.strip() == "42"
-        print(f"  [{'PASS' if ok else 'FAIL'}] angled include resolves its quoted sibling")
+        print(f"  [{'PASS' if ok else 'FAIL'}] include path over 512 bytes resolves its quoted sibling")
         if not ok:
             print(f"         rc={r.returncode} stderr={r.stderr.strip()[:200]}")
             fails += 1
@@ -112,13 +108,29 @@ def main():
             fails += 1
 
         # 5. A small input can expand past 2 MiB without filling the token table.
-        expansion = ('#include <stdio.h>\n#define PAD_END() ;' + ' ' * 3000 + ';\n'
+        expansion = ('#include <stdio.h>\n#define PAD_END() ;' + ' ' * 5000 + ';\n'
                      '#define PAD() PAD_END()\nint answer(void) { return 42; }\n'
-                     'int main(void) {\n' + 'PAD()\n' * 750
+                     'int main(void) {\n' + 'PAD()\n' * 450
                      + 'printf("%d\\n", answer()); return 0; }\n')
         r = run([CF, "-e", expansion])
         ok = r.returncode == 0 and r.stdout.strip() == "42"
         print(f"  [{'PASS' if ok else 'FAIL'}] macro expansion grows past 2 MiB")
+        if not ok:
+            print(f"         rc={r.returncode} stderr={r.stderr.strip()[:200]}")
+            fails += 1
+
+        # 6. Exercise both borrowed arguments and text rebuilt across slices.
+        padding = " " * 5000
+        text = ('#include <stdio.h>\n#include <string.h>\n'
+                '#define FORWARD(x) x\n#define REPEAT(x) ' + 'x ' * 17 + '\n'
+                '#define JOINED 40' + padding + '+ \\\n2\n'
+                '#if defined(JOINED) && JOINED == 42 &&' + padding + '1\n'
+                'int main(void) { printf("%d %d\\n", JOINED, (int)strlen(FORWARD(REPEAT("'
+                + 'a' * 300 + '")))); return 0; }\n'
+                '#endif\n')
+        r = run([CF, "-e", text])
+        ok = r.returncode == 0 and r.stdout.strip() == "42 5100"
+        print(f"  [{'PASS' if ok else 'FAIL'}] long spliced macro, #if and nested argument expansion")
         if not ok:
             print(f"         rc={r.returncode} stderr={r.stderr.strip()[:200]}")
             fails += 1

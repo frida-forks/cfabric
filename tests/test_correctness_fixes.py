@@ -269,10 +269,6 @@ def negative_cases():
         "int main(void){return 0;}\n",
         None)
     out["null_directive_ok"] = ("#\nint main(void){return 0;}\n", None)
-    out["macro_expansion_overflow"] = (
-        "#define REPEAT(x) " + "x " * 17 + "\n"
-        'const char *s = REPEAT("' + "a" * 250 + '");\n',
-        "macro expansion too long")
     return out
 
 

@@ -12,14 +12,46 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
 
 #define MAX_MACRO_PARAMS 16
-#define MAX_MACRO_ARG_LEN 255
-#define PP_TEXT_CAP 4096
 #define MAX_MACRO_EXP_DEPTH 12
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+} PpBuffer;
+
+static bool pp_try_reserve(PpBuffer *buf, size_t extra) {
+    if (extra > SIZE_MAX - buf->len) return false;
+    size_t need = buf->len + extra;
+    size_t cap = buf->cap ? buf->cap : 256;
+    while (cap < need && cap <= SIZE_MAX / 2) cap *= 2;
+    if (cap < need) cap = need;
+    char *data = realloc(buf->data, cap);
+    if (!data) return false;
+    buf->data = data;
+    buf->cap = cap;
+    return true;
+}
+
+static inline void pp_reserve(PpBuffer *buf, size_t extra) {
+    if (extra > buf->cap - buf->len && !pp_try_reserve(buf, extra))
+        cf_die(0, "cannot grow preprocessor buffer");
+}
+
+static inline void pp_append(PpBuffer *buf, CfStr text) {
+    if (!text.len) return;
+    pp_reserve(buf, text.len);
+    char *dst = buf->data + buf->len;
+    if (text.len == 1) *dst = *text.ptr;
+    else memcpy(dst, text.ptr, text.len);
+    buf->len += text.len;
+}
 
 typedef struct {
     char    text[31];
@@ -29,18 +61,14 @@ typedef struct {
 typedef struct {
     char     name[63];
     uint8_t  name_len;
-    uint32_t body_off;  /* into s_macro_pool */
-    uint32_t body_len;
+    CfStr    body;
+    size_t   body_off;  /* into s_macro_text when body.ptr is NULL */
     MacroParam params[MAX_MACRO_PARAMS];
     int8_t   num_params; /* -1 = object-like, 0..16 = function-like */
 } MacroDef;
 
-/* Macro bodies live in one pool instead of a fixed 512-byte slot each: real
- * headers carry multi-line string tables (Doom's E3TEXT is ~650 bytes) and a
- * truncated body is a silent miscompile, not an error. */
-#define MACRO_POOL_SIZE (512 * 1024)
-static char     s_macro_pool[MACRO_POOL_SIZE];
-static uint32_t s_macro_pool_used;
+/* Bodies from rewritten lines and uncached headers outlive their scratch buffers. */
+static PpBuffer s_macro_text;
 static MacroDef s_macros[MAX_MACROS];
 static uint32_t s_macro_count;
 
@@ -65,9 +93,7 @@ static void macro_index_insert(uint32_t idx) {
     s_macro_next[idx] = s_macro_head[b];
     s_macro_head[b] = (int32_t)idx + 1;
 }
-static char     s_pp_initial[SRC_BUF_INITIAL_SIZE];
-static size_t   s_pp_capacity = sizeof(s_pp_initial);
-static size_t   s_pp_out_pos;
+static PpBuffer s_pp_output;
 static uint8_t  s_vhdr_seen[24]; /* prevent duplicate virtual header injection */
 
 /* ---- pp_buf line -> original source line ----------------------------------
@@ -89,10 +115,11 @@ static struct { uint32_t pp_line; int32_t delta; } s_line_map[LINE_MAP_MAX];
 static uint32_t s_line_map_n;
 static uint32_t s_pp_line;   /* newlines written into pp_buf so far */
 
-/* Temporary static include file buffers (12 * 256KB = 3MB) */
 #define MAX_INC_DEPTH 12
-#define INC_BUF_SIZE  262144
-static char s_inc_bufs[MAX_INC_DEPTH][INC_BUF_SIZE];
+static PpBuffer s_inc_text[MAX_INC_DEPTH];
+static PpBuffer s_inc_paths[MAX_INC_DEPTH + 1];
+static PpBuffer s_logical_lines[MAX_INC_DEPTH + 1];
+static PpBuffer s_substitutions[MAX_MACRO_EXP_DEPTH];
 
 /* ---- Included-file text cache ---------------------------------------------
  * Doom's 82 translation units include the same ~40 headers, so a link run reads
@@ -103,10 +130,10 @@ static char s_inc_bufs[MAX_INC_DEPTH][INC_BUF_SIZE];
  * files are just read the old way -- slower, never wrong. */
 #define INC_CACHE_FILES 192
 #define INC_CACHE_ARENA (2u * 1024u * 1024u)
-#define INC_PATH_CAP 512
+#define INC_CACHE_MAX_FILE (256u * 1024u)
 
 typedef struct {
-    char     path[INC_PATH_CAP];
+    CfStr    path;
     int64_t  mtime_ns;
     int64_t  size;
     uint32_t off;
@@ -125,22 +152,18 @@ static int64_t inc_mtime_ns(const struct stat *st) {
 #endif
 }
 
-static void pp_grow(void) {
-    char *grown = cf_grow_source_buffer(g_cf.pp_buf, s_pp_initial, &s_pp_capacity);
-    if (!grown) cf_die(0, "cannot grow preprocessed source buffer");
-    g_cf.pp_buf = grown;
-}
-
 static void pp_emit_char(char c) {
-    if (s_pp_out_pos == s_pp_capacity - 1) pp_grow();
-    g_cf.pp_buf[s_pp_out_pos++] = c;
+    pp_reserve(&s_pp_output, 1);
+    s_pp_output.data[s_pp_output.len++] = c;
     if (c == '\n') s_pp_line++;
 }
 
 static void pp_emit_str(const char *s) {
-    while (*s) {
-        pp_emit_char(*s++);
+    const char *end = s;
+    while (*end) {
+        if (*end++ == '\n') s_pp_line++;
     }
+    pp_append(&s_pp_output, cf_str_between(s, end));
 }
 
 static int find_macro(CfStr name) {
@@ -152,7 +175,7 @@ static int find_macro(CfStr name) {
     return -1;
 }
 
-static void define_macro(CfStr name, CfStr body, const CfStr *params, int nparams) {
+static void define_macro(CfStr name, CfStr body, const CfStr *params, int nparams, bool stable) {
     if (!name.len) return;
     if (name.len > sizeof(s_macros[0].name))
         cf_die(0, "macro name too long (%zu bytes, max %zu)", name.len, sizeof(s_macros[0].name));
@@ -166,15 +189,13 @@ static void define_macro(CfStr name, CfStr body, const CfStr *params, int nparam
         s_macros[idx].name_len = (uint8_t)name.len;
         macro_index_insert((uint32_t)idx);
     }
-    if (body.len > MACRO_POOL_SIZE - s_macro_pool_used) {
-        cf_die(0, "macro body pool overflow (%u bytes) while defining '%.*s'",
-               (unsigned)MACRO_POOL_SIZE, CF_STR_FMT(name));
-    }
     MacroDef *m = &s_macros[idx];
-    m->body_off = s_macro_pool_used;
-    m->body_len = (uint32_t)body.len;
-    memcpy(s_macro_pool + s_macro_pool_used, body.ptr, body.len);
-    s_macro_pool_used += (uint32_t)body.len;
+    m->body = body.len ? body : CF_STR_LIT("");
+    if (!stable && body.len) {
+        m->body_off = s_macro_text.len;
+        pp_append(&s_macro_text, body);
+        m->body.ptr = NULL;
+    }
     m->num_params = (int8_t)nparams;
     for (int i = 0; i < nparams; i++) {
         memcpy(m->params[i].text, params[i].ptr, params[i].len);
@@ -182,7 +203,7 @@ static void define_macro(CfStr name, CfStr body, const CfStr *params, int nparam
     }
 }
 
-#define DEFINE_MACRO(name, body) define_macro(CF_STR_LIT(name), CF_STR_LIT(body), NULL, -1)
+#define DEFINE_MACRO(name, body) define_macro(CF_STR_LIT(name), CF_STR_LIT(body), NULL, -1, true)
 
 static void macro_index_unlink(uint32_t idx) {
     uint32_t b = macro_def_bucket(&s_macros[idx]);
@@ -669,7 +690,7 @@ static bool is_ident_char(char c) {
     return is_ident_start(c) || (c >= '0' && c <= '9');
 }
 
-static void preprocess_text(const char *src, int depth, CfStr dir);
+static void preprocess_text(const char *src, int depth, CfStr dir, bool stable);
 
 static const char *skip_quoted(const char *p, const char *end) {
     char quote = *p++;
@@ -709,9 +730,6 @@ static const char *macro_args(const char *p, const char *end, const MacroDef *m,
             if (*p == ',' || *nargs || arg.len || m->num_params > 0) {
                 if (*nargs >= MAX_MACRO_PARAMS)
                     cf_die(0, "too many macro arguments (max %d)", MAX_MACRO_PARAMS);
-                if (arg.len > MAX_MACRO_ARG_LEN)
-                    cf_die(0, "macro argument too long (%u bytes, max %u)",
-                           (unsigned)arg.len, (unsigned)MAX_MACRO_ARG_LEN);
                 args[(*nargs)++] = arg;
             }
             if (*p == ')') return p + 1;
@@ -726,75 +744,89 @@ static const char *macro_args(const char *p, const char *end, const MacroDef *m,
     return p;
 }
 
-static void append_substitution(char *buf, size_t *len, CfStr text) {
-    if (text.len > PP_TEXT_CAP - 1 - *len) cf_die(0, "macro expansion too long");
-    if (text.len) memcpy(buf + *len, text.ptr, text.len);
-    *len += text.len;
+static void stringify_arg(PpBuffer *out, CfStr arg) {
+    pp_append(out, CF_STR_LIT("\""));
+    const char *segment = arg.ptr;
+    const char *end = arg.ptr + arg.len;
+    for (const char *p = segment; p < end; p++) {
+        if (*p == '"' || *p == '\\') {
+            pp_append(out, cf_str_between(segment, p));
+            pp_append(out, CF_STR_LIT("\\"));
+            segment = p;
+        }
+    }
+    pp_append(out, cf_str_between(segment, end));
+    pp_append(out, CF_STR_LIT("\""));
 }
 
 static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args,
-                              int nargs, char *out) {
+                              int nargs, PpBuffer *out) {
     const char *p = body.ptr;
     const char *end = p + body.len;
-    size_t len = 0;
+    const char *segment = p;
+    out->len = 0;
     while (p < end) {
         const char *start = p;
         if (*p == '"' || *p == '\'') {
             p = skip_quoted(p, end);
         } else if (*p == '#' && p + 1 < end && p[1] == '#') {
-            while (len && is_pp_space(out[len - 1])) len--;
+            pp_append(out, cf_str_between(segment, start));
+            while (out->len && is_pp_space(out->data[out->len - 1])) out->len--;
             p += 2;
             while (p < end && is_pp_space(*p)) p++;
-            continue;
+            segment = p;
         } else if (*p == '#' || is_ident_start(*p)) {
             bool stringify = *p == '#';
             if (stringify) {
                 p++;
                 while (p < end && is_pp_space(*p)) p++;
-                start = p;
             }
+            const char *id = p;
             while (p < end && is_ident_char(*p)) p++;
-            int idx = macro_param_index(m, cf_str_between(start, p));
+            int idx = macro_param_index(m, cf_str_between(id, p));
             if (idx >= 0 && idx < nargs) {
                 CfStr arg = args[idx];
-                if (stringify) {
-                    append_substitution(out, &len, CF_STR_LIT("\""));
-                    for (size_t i = 0; i < arg.len; i++) {
-                        if (arg.ptr[i] == '"' || arg.ptr[i] == '\\')
-                            append_substitution(out, &len, CF_STR_LIT("\\"));
-                        append_substitution(out, &len, cf_str(arg.ptr + i, 1));
-                    }
-                    append_substitution(out, &len, CF_STR_LIT("\""));
-                } else {
-                    append_substitution(out, &len, arg);
-                }
-                continue;
+                if (!stringify && start == body.ptr && p == end) return arg;
+                pp_append(out, cf_str_between(segment, start));
+                if (stringify) stringify_arg(out, arg);
+                else pp_append(out, arg);
+                segment = p;
+            } else if (stringify) {
+                pp_append(out, cf_str_between(segment, start));
+                segment = p;
             }
-            if (stringify) continue;
         } else {
             p++;
         }
-        append_substitution(out, &len, cf_str_between(start, p));
     }
-    return cf_str(out, len);
+    if (segment == body.ptr) return body;
+    pp_append(out, cf_str_between(segment, end));
+    return out->len ? cf_str(out->data, out->len) : CF_STR_LIT("");
 }
 
-static size_t expand_to_buf(CfStr input, int exp_depth,
-                            char *out, size_t used, size_t cap) {
+static void expand_to_buf(CfStr input, int exp_depth, PpBuffer *out) {
+    if (exp_depth == MAX_MACRO_EXP_DEPTH) {
+        pp_append(out, input);
+        return;
+    }
     const char *p = input.ptr;
     const char *end = p + input.len;
-    while (p < end && used < cap) {
+    const char *segment = p;
+    while (p < end) {
         const char *start = p;
         if (*p == '"' || *p == '\'') {
             p = skip_quoted(p, end);
         } else if (is_ident_start(*p)) {
             do { p++; } while (p < end && is_ident_char(*p));
-            int idx = exp_depth < MAX_MACRO_EXP_DEPTH ? find_macro(cf_str_between(start, p)) : -1;
+            int idx = find_macro(cf_str_between(start, p));
             if (idx >= 0) {
                 const MacroDef *m = &s_macros[idx];
-                CfStr body = cf_str(s_macro_pool + m->body_off, m->body_len);
+                CfStr body = m->body;
+                if (!body.ptr) body.ptr = s_macro_text.data + m->body_off;
                 if (m->num_params < 0) {
-                    used = expand_to_buf(body, exp_depth + 1, out, used, cap);
+                    pp_append(out, cf_str_between(segment, start));
+                    expand_to_buf(body, exp_depth + 1, out);
+                    segment = p;
                     continue;
                 }
 
@@ -804,40 +836,25 @@ static size_t expand_to_buf(CfStr input, int exp_depth,
                     CfStr args[MAX_MACRO_PARAMS];
                     int nargs = 0;
                     p = macro_args(q + 1, end, m, args, &nargs);
-                    char sub[PP_TEXT_CAP];
-                    CfStr text = substitute_macro(m, body, args, nargs, sub);
-                    used = expand_to_buf(text, exp_depth + 1, out, used, cap);
-                    continue;
+                    CfStr text = substitute_macro(m, body, args, nargs, &s_substitutions[exp_depth]);
+                    pp_append(out, cf_str_between(segment, start));
+                    expand_to_buf(text, exp_depth + 1, out);
+                    segment = p;
                 }
             }
         } else {
-            out[used++] = *p++;
-            continue;
+            p++;
         }
-        size_t len = (size_t)(p - start);
-        size_t room = cap - used;
-        if (len > room) len = room;
-        if (len == 1) out[used] = *start;
-        else memcpy(out + used, start, len);
-        used += len;
     }
-    return used;
+    pp_append(out, cf_str_between(segment, end));
 }
 
 /* Expand straight into pp_buf, which backs identifier tokens. */
 static void expand_line_with_macros(CfStr line) {
-    size_t out_len;
-    for (;;) {
-        out_len = expand_to_buf(line, 0, g_cf.pp_buf, s_pp_out_pos, s_pp_capacity - 1);
-        if (out_len < s_pp_capacity - 1) break;
-        /* Retry this line after growing so recursive expansion never holds
-         * an output pointer across a move. Earlier lines are already complete. */
-        pp_grow();
-    }
-    /* Track newlines added outside pp_emit_char for the source line map. */
-    for (size_t i = s_pp_out_pos; i < out_len; i++)
-        if (g_cf.pp_buf[i] == '\n') s_pp_line++;
-    s_pp_out_pos = out_len;
+    size_t start = s_pp_output.len;
+    expand_to_buf(line, 0, &s_pp_output);
+    for (size_t i = start; i < s_pp_output.len; i++)
+        if (s_pp_output.data[i] == '\n') s_pp_line++;
 }
 
 /* Full ISO C99 #if / #elif constant-expression evaluator */
@@ -983,15 +1000,16 @@ static int64_t pe_expr(void) {
     return c;
 }
 
-static bool eval_pp_if_cond(CfStr condition, int line) {
+static bool eval_pp_if_cond(CfStr condition) {
     const char *p = condition.ptr;
     const char *end = p + condition.len;
-    /* Step 1: resolve defined(X) / defined X before macro expansion */
-    char pre[2048];
-    size_t plen = 0;
-    while (p < end && plen + 2 < sizeof(pre)) {
+    const char *segment = p;
+    static PpBuffer pre, exp;
+    pre.len = 0;
+    while (p < end) {
         if (end - p >= 7 && memcmp(p, "defined", 7) == 0 &&
             (end - p == 7 || !is_ident_char(p[7]))) {
+            pp_append(&pre, cf_str_between(segment, p));
             p += 7;
             while (p < end && is_pp_space(*p)) p++;
             bool has_p = p < end && *p == '(';
@@ -1000,53 +1018,84 @@ static bool eval_pp_if_cond(CfStr condition, int line) {
             while (p < end && is_ident_char(*p)) p++;
             bool is_def = (find_macro(cf_str_between(st, p)) >= 0);
             if (has_p) { while (p < end && is_pp_space(*p)) p++; if (p < end && *p == ')') p++; }
-            pre[plen++] = is_def ? '1' : '0';
+            pp_append(&pre, is_def ? CF_STR_LIT("1") : CF_STR_LIT("0"));
+            segment = p;
         } else {
-            pre[plen++] = *p++;
+            p++;
         }
     }
-    /* The copy above is clamped by sizeof(pre): without this check the tail of
-     * the condition silently vanished and `#if A && <long B>` was evaluated as
-     * `#if A`, toggling whole regions of the file the wrong way. */
-    if (p < end)
-        cf_die(line, "#if condition exceeds %u characters",
-               (unsigned)sizeof(pre) - 1);
-    /* Step 2: expand macros */
-    char exp[4096];
-    size_t elen = expand_to_buf(cf_str(pre, plen), 0, exp, 0, sizeof(exp) - 1);
-    if (elen >= sizeof(exp) - 1)
-        cf_die(line, "#if condition expands past %u bytes",
-               (unsigned)sizeof(exp) - 1);
-    /* Step 3: evaluate constant integer expression */
-    exp[elen] = '\0';
-    s_pe = exp;
+    if (segment != condition.ptr) {
+        pp_append(&pre, cf_str_between(segment, end));
+        condition = cf_str(pre.data, pre.len);
+    }
+    exp.len = 0;
+    expand_to_buf(condition, 0, &exp);
+    pp_reserve(&exp, 1);
+    exp.data[exp.len] = '\0';
+    s_pe = exp.data;
     return pe_expr() != 0;
 }
 
-static bool include_candidate(char path[INC_PATH_CAP], CfStr dir, CfStr name, struct stat *st) {
-    const char *sep = dir.len && dir.ptr[dir.len - 1] != '/' ? "/" : "";
-    int len = snprintf(path, INC_PATH_CAP, "%.*s%s%.*s", CF_STR_FMT(dir), sep, CF_STR_FMT(name));
-    return len >= 0 && len < INC_PATH_CAP && stat(path, st) == 0 && S_ISREG(st->st_mode);
+static bool include_candidate(PpBuffer *path, CfStr dir, CfStr name, struct stat *st) {
+    path->len = 0;
+    pp_append(path, dir);
+    if (dir.len && dir.ptr[dir.len - 1] != '/') pp_append(path, CF_STR_LIT("/"));
+    pp_append(path, name);
+    pp_reserve(path, 1);
+    path->data[path->len] = '\0';
+    return stat(path->data, st) == 0 && S_ISREG(st->st_mode);
+}
+
+static ssize_t read_include_bytes(int fd, char *dst, size_t size) {
+    size_t len = 0;
+    while (len < size) {
+        ssize_t n = read(fd, dst + len, size - len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return -1;
+        if (!n) break;
+        len += (size_t)n;
+    }
+    return (ssize_t)len;
+}
+
+static bool read_include_text(int fd, PpBuffer *buf, CfStr prefix) {
+    buf->len = 0;
+    if (buf->cap <= prefix.len && !pp_try_reserve(buf, prefix.len + 1)) return false;
+    pp_append(buf, prefix);
+    for (;;) {
+        if (buf->len == buf->cap && !pp_try_reserve(buf, 1)) return false;
+        size_t room = buf->cap - buf->len;
+        size_t chunk = room < 65536 ? room : 65536;
+        ssize_t n = read_include_bytes(fd, buf->data + buf->len, chunk);
+        if (n < 0) return false;
+        buf->len += (size_t)n;
+        if ((size_t)n < chunk) {
+            buf->data[buf->len] = '\0';
+            return true;
+        }
+    }
 }
 
 static bool include_file(CfStr name, CfStr dir, bool quoted, int depth, int line) {
-    char path[INC_PATH_CAP];
+    PpBuffer *path_buf = &s_inc_paths[depth];
     struct stat st;
     bool absolute = name.ptr[0] == '/';
     bool found = false;
     if (quoted && !absolute) {
         CfStr root = cf_str_cstr(g_cf.base_dir);
-        found = dir.len && include_candidate(path, dir, name, &st);
+        found = dir.len && include_candidate(path_buf, dir, name, &st);
         if (!found && root.len && !cf_str_eq(dir, root))
-            found = include_candidate(path, root, name, &st);
+            found = include_candidate(path_buf, root, name, &st);
     }
     if (!found && (quoted || absolute))
-        found = include_candidate(path, CF_STR_LIT(""), name, &st);
+        found = include_candidate(path_buf, CF_STR_LIT(""), name, &st);
     for (uint32_t i = 0; !absolute && !found && i < g_cf.inc_dir_count; i++)
-        found = include_candidate(path, cf_str_cstr(g_cf.inc_dirs[i]), name, &st);
+        found = include_candidate(path_buf, cf_str_cstr(g_cf.inc_dirs[i]), name, &st);
     if (!found) return false;
     if (depth >= MAX_INC_DEPTH)
         cf_die(line, "#include nesting depth exceeded (%d)", MAX_INC_DEPTH);
+    const char *path = path_buf->data;
+    CfStr path_text = cf_str(path, path_buf->len);
     const char *slash = strrchr(path, '/');
     CfStr child_dir = slash ? cf_str_between(path, slash == path ? slash + 1 : slash) : CF_STR_LIT("");
 
@@ -1055,8 +1104,8 @@ static bool include_file(CfStr name, CfStr dir, bool quoted, int depth, int line
     int64_t size = (int64_t)st.st_size;
     for (uint32_t i = 0; i < s_inc_cache_count; i++) {
         const IncCacheFile *e = &s_inc_cache[i];
-        if (e->mtime_ns == mt && e->size == size && strcmp(e->path, path) == 0) {
-            preprocess_text(s_inc_cache_arena + e->off, depth + 1, child_dir);
+        if (e->mtime_ns == mt && e->size == size && cf_str_eq(e->path, path_text)) {
+            preprocess_text(s_inc_cache_arena + e->off, depth + 1, child_dir, true);
             return true;
         }
     }
@@ -1065,52 +1114,47 @@ static bool include_file(CfStr name, CfStr dir, bool quoted, int depth, int line
     if (fd < 0) {
         cf_die(line, "cannot open included file \"%.*s\"", CF_STR_FMT(name));
     }
-    char *dst = s_inc_bufs[depth];
-    bool cached = size >= 0 && size < (int64_t)INC_BUF_SIZE &&
-                  s_inc_cache_count < INC_CACHE_FILES &&
-                  s_inc_cache_used + (uint32_t)size + 1u <= INC_CACHE_ARENA;
-    if (cached) dst = s_inc_cache_arena + s_inc_cache_used;
-
-    /* Never read more than the slot reserved for `size` bytes: if the file grew
-     * between stat() and read() that would spill into the next cache entry. */
-    ssize_t n = read(fd, dst, cached ? (size_t)size : INC_BUF_SIZE - 1);
-    if (!cached && n == INC_BUF_SIZE - 1) {
-        char extra;
-        if (read(fd, &extra, 1) > 0) {
+    size_t cache_room = INC_CACHE_ARENA - s_inc_cache_used;
+    CfStr prefix = CF_STR_LIT("");
+    if (size >= 0 && (uint64_t)size < INC_CACHE_MAX_FILE && s_inc_cache_count < INC_CACHE_FILES &&
+        path_text.len < cache_room && (uint64_t)size < cache_room - path_text.len) {
+        char *dst = s_inc_cache_arena + s_inc_cache_used;
+        ssize_t n = read_include_bytes(fd, dst, (size_t)size + 1);
+        if (n < 0) {
             close(fd);
-            cf_die(line, "included file \"%.*s\" exceeds %d bytes", CF_STR_FMT(name), INC_BUF_SIZE - 1);
+            cf_die(line, "cannot read included file \"%.*s\"", CF_STR_FMT(name));
         }
+        if (n == size) {
+            close(fd);
+            dst[n] = '\0';
+            IncCacheFile *e = &s_inc_cache[s_inc_cache_count++];
+            e->mtime_ns = mt;
+            e->size = size;
+            e->off = s_inc_cache_used;
+            s_inc_cache_used += (uint32_t)n + 1u;
+            char *key = s_inc_cache_arena + s_inc_cache_used;
+            memcpy(key, path, path_text.len);
+            e->path = cf_str(key, path_text.len);
+            s_inc_cache_used += (uint32_t)path_text.len;
+            preprocess_text(dst, depth + 1, child_dir, true);
+            return true;
+        }
+        prefix = cf_str(dst, (size_t)n);
     }
+    PpBuffer *input = &s_inc_text[depth];
+    bool ok = read_include_text(fd, input, prefix);
     close(fd);
-    if (n < 0) n = 0;
-    dst[n] = '\0';
-    if (cached && n != (ssize_t)size) cached = false;   /* changed under us */
-
-    if (cached) {
-        IncCacheFile *e = &s_inc_cache[s_inc_cache_count++];
-        snprintf(e->path, sizeof(e->path), "%s", path);
-        e->mtime_ns = mt;
-        e->size     = size;
-        e->off      = s_inc_cache_used;
-        s_inc_cache_used += (uint32_t)n + 1u;
-    }
-    preprocess_text(dst, depth + 1, child_dir);
+    if (!ok) cf_die(line, "cannot read included file \"%.*s\"", CF_STR_FMT(name));
+    preprocess_text(input->data, depth + 1, child_dir, false);
     return true;
 }
 
-static void append_line_text(char *buf, size_t *len, CfStr text, int line) {
-    if (text.len > PP_TEXT_CAP - 1 - *len)
-        cf_die(line, "logical line exceeds %u characters", (unsigned)PP_TEXT_CAP - 1);
-    if (text.len) memcpy(buf + *len, text.ptr, text.len);
-    *len += text.len;
-}
-
 /* Borrow unchanged lines. Copy only when comments or splices split the text. */
-static CfStr collect_line(const char **src, int *line, bool *in_comment, char *buf) {
+static CfStr collect_line(const char **src, int *line, bool *in_comment, PpBuffer *buf) {
     const char *p = *src;
     const char *segment = p;
     const char *comment = NULL;
-    size_t len = 0;
+    buf->len = 0;
     int depth = 0;
     while (*p && (*p != '\n' || depth > 0)) {
         if (!*in_comment) {
@@ -1122,8 +1166,8 @@ static CfStr collect_line(const char **src, int *line, bool *in_comment, char *b
         }
 
         if (*p == '\n') {
-            append_line_text(buf, &len, cf_str_between(segment, p), *line);
-            append_line_text(buf, &len, CF_STR_LIT(" "), *line);
+            pp_append(buf, cf_str_between(segment, p));
+            pp_append(buf, CF_STR_LIT(" "));
             segment = ++p;
             (*line)++;
             if (depth > 64) break;
@@ -1131,7 +1175,7 @@ static CfStr collect_line(const char **src, int *line, bool *in_comment, char *b
         }
         if (*in_comment) {
             if (p[0] == '*' && p[1] == '/') {
-                append_line_text(buf, &len, CF_STR_LIT(" "), *line);
+                pp_append(buf, CF_STR_LIT(" "));
                 *in_comment = false;
                 p += 2;
             } else {
@@ -1141,7 +1185,7 @@ static CfStr collect_line(const char **src, int *line, bool *in_comment, char *b
             continue;
         }
         if (*p == '\\' && (p[1] == '\n' || (p[1] == '\r' && p[2] == '\n'))) {
-            append_line_text(buf, &len, cf_str_between(segment, p), *line);
+            pp_append(buf, cf_str_between(segment, p));
             p += p[1] == '\r' ? 3 : 2;
             segment = p;
             (*line)++;
@@ -1162,8 +1206,8 @@ static CfStr collect_line(const char **src, int *line, bool *in_comment, char *b
             break;
         }
         if (p[0] == '/' && p[1] == '*') {
-            append_line_text(buf, &len, cf_str_between(segment, p), *line);
-            append_line_text(buf, &len, CF_STR_LIT(" "), *line);
+            pp_append(buf, cf_str_between(segment, p));
+            pp_append(buf, CF_STR_LIT(" "));
             *in_comment = true;
             p += 2;
             segment = p;
@@ -1175,11 +1219,9 @@ static CfStr collect_line(const char **src, int *line, bool *in_comment, char *b
     }
 
     CfStr text = cf_str_between(segment, comment ? comment : p);
-    if (len) {
-        append_line_text(buf, &len, text, *line);
-        text = cf_str(buf, len);
-    } else if (text.len >= PP_TEXT_CAP) {
-        cf_die(*line, "logical line exceeds %u characters", (unsigned)PP_TEXT_CAP - 1);
+    if (buf->len) {
+        pp_append(buf, text);
+        text = cf_str(buf->data, buf->len);
     }
 
     if (*p == '\n') {
@@ -1190,7 +1232,7 @@ static CfStr collect_line(const char **src, int *line, bool *in_comment, char *b
     return text;
 }
 
-static void preprocess_text(const char *src, int depth, CfStr dir) {
+static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) {
     const char *p = src;
     int line = 1;
     int cond_stack[32];
@@ -1243,8 +1285,8 @@ static void preprocess_text(const char *src, int depth, CfStr dir) {
             }
         }
 
-        char line_buf[PP_TEXT_CAP];
-        CfStr text = collect_line(&p, &line, &in_block_comment, line_buf);
+        PpBuffer *scratch = &s_logical_lines[depth];
+        CfStr text = collect_line(&p, &line, &in_block_comment, scratch);
         const char *q = text.ptr;
         const char *end = q + text.len;
         while (q < end && (is_pp_space(*q) || *q == '\r')) q++;
@@ -1274,7 +1316,7 @@ static void preprocess_text(const char *src, int depth, CfStr dir) {
                 cond_stack[cond_sp++] = (active ? 2 : 0) | (ok ? 1 : 0);
                 active = ok;
             } else if (cf_str_eq(directive, CF_STR_LIT("if"))) {
-                bool ok = active && eval_pp_if_cond(cf_str_between(q, end), line);
+                bool ok = active && eval_pp_if_cond(cf_str_between(q, end));
                 if (cond_sp >= 32)
                     cf_die(line, "nested #if exceeds %d (conditional stack full)", 32);
                 cond_stack[cond_sp++] = (active ? 2 : 0) | (ok ? 1 : 0);
@@ -1284,7 +1326,7 @@ static void preprocess_text(const char *src, int depth, CfStr dir) {
                     int prev = cond_stack[cond_sp - 1];
                     bool parent_active = (prev & 2) != 0;
                     bool was_taken = (prev & 1) != 0;
-                    bool ok = parent_active && !was_taken && eval_pp_if_cond(cf_str_between(q, end), line);
+                    bool ok = parent_active && !was_taken && eval_pp_if_cond(cf_str_between(q, end));
                     active = ok;
                     if (ok) cond_stack[cond_sp - 1] |= 1;
                 }
@@ -1326,7 +1368,7 @@ static void preprocess_text(const char *src, int depth, CfStr dir) {
                 while (q < end && is_pp_space(*q)) q++;
                 const char *tail = end;
                 while (tail > q && (is_pp_space(tail[-1]) || tail[-1] == '\r')) tail--;
-                define_macro(name, cf_str_between(q, tail), params, nparams);
+                define_macro(name, cf_str_between(q, tail), params, nparams, stable && !scratch->len);
             } else if (active && cf_str_eq(directive, CF_STR_LIT("undef"))) {
                 const char *id = q;
                 while (q < end && is_ident_char(*q)) q++;
@@ -1489,10 +1531,10 @@ static int parse_escape(const char **pp, uint32_t line) {
 
 void cf_lex_and_preprocess(const char *src) {
     s_macro_count = 0;
-    s_macro_pool_used = 0;
+    s_macro_text.len = 0;
     memset(s_macro_head, 0, sizeof(s_macro_head));
-    if (!g_cf.pp_buf) g_cf.pp_buf = s_pp_initial;
-    s_pp_out_pos  = 0;
+    g_cf.pp_buf = NULL;
+    s_pp_output.len = 0;
     s_pp_line     = 0;
     s_line_map_n  = 0;
     memset(s_vhdr_seen, 0, sizeof(s_vhdr_seen));
@@ -1525,15 +1567,17 @@ void cf_lex_and_preprocess(const char *src) {
      * onto Darwin's (see st_mtim below). */
     for (uint32_t i = 0; i < g_cf.cli_def_count; i++) {
         define_macro(cf_str_cstr(g_cf.cli_defs_name[i]),
-                     cf_str_cstr(g_cf.cli_defs_val[i]), NULL, -1);
+                     cf_str_cstr(g_cf.cli_defs_val[i]), NULL, -1, true);
     }
 
     if (getenv("CF_JIT_TRACE")) fprintf(stderr, "[step] pp start\n");
-    preprocess_text(src, 0, cf_str_cstr(g_cf.base_dir));
+    preprocess_text(src, 0, cf_str_cstr(g_cf.base_dir), true);
     if (getenv("CF_JIT_TRACE")) {
-        fprintf(stderr, "[step] pp done, pp_len=%zu\n", s_pp_out_pos);
+        fprintf(stderr, "[step] pp done, pp_len=%zu\n", s_pp_output.len);
     }
-    g_cf.pp_buf[s_pp_out_pos] = '\0';
+    pp_reserve(&s_pp_output, 1);
+    s_pp_output.data[s_pp_output.len] = '\0';
+    g_cf.pp_buf = s_pp_output.data;
 
     if (getenv("CF_DUMP_PP")) {   /* debugging aid: text exactly as tokenized */
         FILE *df = fopen("/tmp/pp.txt", "w");
@@ -1570,6 +1614,7 @@ void cf_lex_and_preprocess(const char *src) {
             const char *st = p;
             while (is_ident_char(*p)) p++;
             size_t len = (size_t)(p - st);
+            if (len > UINT16_MAX) cf_die((int)line, "identifier exceeds %u bytes", (unsigned)UINT16_MAX);
             /* C99 predefined identifiers.  __FILE__ is only ever used in
              * diagnostics here, so a single '?' keeps it usable without
              * threading a file name through the preprocessor. */
@@ -1702,6 +1747,7 @@ void cf_lex_and_preprocess(const char *src) {
                 }
             }
             uint32_t slen = g_cf.str_used - off;
+            if (slen > UINT16_MAX) cf_die((int)line, "string literal exceeds %u bytes", (unsigned)UINT16_MAX);
             g_cf.str_pool[g_cf.str_used++] = '\0';
             emit_tok(TOK_STR, (uint16_t)slen, line, (int64_t)off);
             continue;
