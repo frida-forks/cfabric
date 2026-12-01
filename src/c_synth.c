@@ -60,6 +60,7 @@ typedef struct {
 
 static CType       s_typedefs[MAX_TYPEDEFS];
 static uint32_t     s_typedef_count;
+static CType        s_va_list_type;
 static int64_t     s_enums[MAX_ENUMS];
 static uint32_t     s_enum_count;
 static FuncBodyInfo s_func_bodies[MAX_CORES];
@@ -1202,6 +1203,21 @@ static ExprVal synth_assign(void);
 static ExprVal synth_cond(void);
 static ExprVal synth_unary(void);
 static void    synth_stmt(void);
+static uint32_t reserve_local_storage(CType type);
+
+typedef struct {
+    uint64_t stack, gr_top, vr_top;
+    int32_t gr_offs, vr_offs;
+} ArmVaList;
+
+static bool uses_arm_va_record(void) {
+    return g_cf.target_arch == ARCH_ARM64 && !CF_ABI_DARWIN;
+}
+
+static bool is_va_list(CType type) {
+    return type.base == s_va_list_type.base && type.ptr_depth == s_va_list_type.ptr_depth &&
+           !type.is_array;
+}
 
 static uint64_t bit_mask(unsigned bits) {
     return UINT64_MAX >> (64 - bits);
@@ -1435,6 +1451,24 @@ static uint16_t normalize_call_result(uint16_t w, CType t) {
                      FLAG_PURE, 0, w, WIRE_NONE, WIRE_NONE, 0);
 }
 
+static CType promote_vararg(CType type) {
+    if (ty_is_f32(type)) return make_type(TY_F64);
+    if (!ty_is_ptr_or_arr(type) && !ty_is_struct(type) && cf_type_size(type) < 4)
+        return make_type(TY_I32);
+    return type;
+}
+
+static uint16_t external_arg(ExprVal arg, CType type) {
+    uint16_t wire = coerce_wire(arg.wire, arg.type, type);
+    if (uses_arm_va_record() && is_va_list(type)) {
+        uint16_t copy = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
+                                  (int32_t)reserve_local_storage(type));
+        emit_struct_copy(copy, wire, (uint32_t)sizeof(ArmVaList));
+        return copy;
+    }
+    return wire;
+}
+
 static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
     expect_tok(TOK_LPAREN, "'('");
     if (fn_ev.type.fn_sig == 0) {
@@ -1462,13 +1496,9 @@ static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
         if (!is_vas[i] && i < sig->num_params) {
             ptys[i] = sig->param_types[i];
         } else {
-            ptys[i] = args[i].type;
-            if (ty_is_f32(ptys[i])) ptys[i] = make_type(TY_F64);
-            else if (!ty_is_float(ptys[i]) && !ty_is_ptr_or_arr(ptys[i]) && cf_type_size(ptys[i]) < 4) {
-                ptys[i] = make_type(TY_I32);
-            }
+            ptys[i] = promote_vararg(args[i].type);
         }
-        coerced[i] = coerce_wire(args[i].wire, args[i].type, ptys[i]);
+        coerced[i] = external_arg(args[i], ptys[i]);
     }
     uint8_t int_idx = 0, fp_idx = 0;
     uint16_t vararg_cnt = 0;
@@ -1880,75 +1910,126 @@ static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
     return ev;
 }
 
+static uint16_t va_base(enum VaArea area, uint32_t offset) {
+    return emit_node(OP_VA_BASE, FLAG_PURE, area, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)offset);
+}
+
+static LVal va_member(uint16_t list, uint32_t off, uint8_t type) {
+    return (LVal){LV_MEM, 0, list, WIRE_NONE, (int32_t)off, 0, make_type(type)};
+}
+
+static void start_va_list(LVal lv) {
+    unsigned gp = 0, fp = 0;
+    for (uint8_t i = 0; i < s_cur_core->num_params; i++) {
+        if (ty_is_float(s_cur_core->param_types[i])) fp++;
+        else gp++;
+    }
+    unsigned on_stack = (gp > 8 ? gp - 8 : 0) + (fp > 8 ? fp - 8 : 0);
+    uint16_t stack = va_base(VA_STACK, 8 * on_stack);
+    if (!uses_arm_va_record()) {
+        if (lv.kind == LV_FLOP) write_flop((uint16_t)lv.slot, stack);
+        else emit_mem_store(lv, stack);
+        return;
+    }
+    s_cur_core->uses_va_start = 1;
+    uint16_t list = lval_address(lv);
+    emit_mem_store(va_member(list, offsetof(ArmVaList, stack), TY_U64), stack);
+    emit_mem_store(va_member(list, offsetof(ArmVaList, gr_top), TY_U64), va_base(VA_GR_TOP, 0));
+    emit_mem_store(va_member(list, offsetof(ArmVaList, vr_top), TY_U64), va_base(VA_VR_TOP, 0));
+    emit_mem_store(va_member(list, offsetof(ArmVaList, gr_offs), TY_I32),
+                   emit_const_int(gp < 8 ? ((int)gp - 8) * 8 : 0));
+    emit_mem_store(va_member(list, offsetof(ArmVaList, vr_offs), TY_I32),
+                   emit_const_int(fp < 8 ? ((int)fp - 8) * 16 : 0));
+}
+
+static uint16_t arm_va_arg_address(LVal lv, CType type) {
+    bool fp = ty_is_float(type);
+    uint16_t list = lval_address(lv);
+    LVal sp = va_member(list, offsetof(ArmVaList, stack), TY_U64);
+    LVal top = va_member(list, fp ? offsetof(ArmVaList, vr_top) : offsetof(ArmVaList, gr_top), TY_U64);
+    LVal off = va_member(list, fp ? offsetof(ArmVaList, vr_offs) : offsetof(ArmVaList, gr_offs), TY_I32);
+    uint16_t addr = emit_mem_load(sp);
+    uint16_t offset = emit_mem_load(off);
+    uint16_t next = emit_node(OP_ADD, FLAG_PURE, 0, offset, emit_const_int(fp ? 16 : 8), WIRE_NONE, 0);
+    uint16_t zero = emit_const_int(0);
+    uint16_t from_reg = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LE, next, zero, WIRE_NONE, 0);
+    uint16_t updated_offset = emit_node(OP_MUX, FLAG_PURE, 0, next, offset, from_reg, 0);
+    uint16_t next_stack = emit_node(OP_ADD, FLAG_PURE, 0, addr, emit_const_int(8), WIRE_NONE, 0);
+    uint16_t updated_stack = emit_node(OP_MUX, FLAG_PURE, 0, addr, next_stack, from_reg, 0);
+    emit_mem_store(off, updated_offset);
+    emit_mem_store(sp, updated_stack);
+    uint16_t reg_addr = emit_node(OP_ADD, FLAG_PURE, 0, emit_mem_load(top), offset, WIRE_NONE, 0);
+    return emit_node(OP_MUX, FLAG_PURE, 0, reg_addr, addr, from_reg, 0);
+}
+
+static LVal parse_va_list_lvalue(void) {
+    LVal lv;
+    if (peek_kind() == TOK_STAR) {
+        s_pos++;
+        ExprVal pointer = synth_unary();
+        return (LVal){LV_MEM, 0, pointer.wire, WIRE_NONE, 0, 0, deref_type(pointer.type)};
+    }
+    if (peek_kind() == TOK_LPAREN && paren_group_is_lvalue(s_pos))
+        synth_paren_lvalue(&lv);
+    else
+        synth_postfix(&lv);
+    return lv;
+}
+
+static ExprVal synth_va_call(CfStr name, uint32_t line) {
+    bool start = cf_str_eq(name, CF_STR_LIT("va_start"));
+    if (start && (!s_cur_core || !s_cur_core->is_variadic))
+        cf_die((int)line, "va_start used in a non-variadic function");
+    if (g_cf.target_arch != ARCH_ARM64)
+        cf_die((int)line, "variadic definitions and va_list operations require ARM64");
+
+    LVal list = parse_va_list_lvalue();
+    if (list.kind == LV_NONE || !is_va_list(list.type))
+        cf_die((int)line, "%.*s: first argument must be a va_list", CF_STR_FMT(name));
+    if (start) {
+        expect_tok(TOK_COMMA, "',' before last named parameter");
+        expect_tok(TOK_IDENT, "last named parameter");
+        start_va_list(list);
+    } else if (cf_str_eq(name, CF_STR_LIT("va_copy"))) {
+        expect_tok(TOK_COMMA, "',' before source va_list");
+        LVal src = parse_va_list_lvalue();
+        if (src.kind == LV_NONE || !is_va_list(src.type))
+            cf_die((int)line, "va_copy: second argument must be a va_list");
+        uint16_t value = lval_to_rval(src).wire;
+        if (uses_arm_va_record())
+            emit_struct_copy(lval_address(list), value, (uint32_t)sizeof(ArmVaList));
+        else if (list.kind == LV_FLOP)
+            write_flop((uint16_t)list.slot, value);
+        else
+            emit_mem_store(list, value);
+    } else if (cf_str_eq(name, CF_STR_LIT("va_arg"))) {
+        expect_tok(TOK_COMMA, "',' before the va_arg type");
+        CType type = parse_type_name();
+        expect_tok(TOK_RPAREN, "')' after va_arg");
+        if (type.is_array || ty_is_struct(type) || (!type.ptr_depth && type.base == TY_VOID))
+            cf_die((int)line, "va_arg requires a scalar type");
+        uint16_t addr;
+        if (uses_arm_va_record()) {
+            addr = arm_va_arg_address(list, type);
+        } else {
+            addr = lval_to_rval(list).wire;
+            uint16_t next = emit_node(OP_ADD, FLAG_PURE, 0, addr, emit_const_int(8), WIRE_NONE, 0);
+            if (list.kind == LV_FLOP) write_flop((uint16_t)list.slot, next);
+            else emit_mem_store(list, next);
+        }
+        LVal value = {LV_MEM, 0, addr, WIRE_NONE, 0, 0, type};
+        return (ExprVal){emit_mem_load(value), type};
+    }
+    expect_tok(TOK_RPAREN, "')' after va_list operation");
+    return (ExprVal){emit_const_int(0), make_type(TY_VOID)};
+}
+
 static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
     expect_tok(TOK_LPAREN, "'('");
 
-    /* ---- C99 varargs (ARM64/Darwin: variadic args live contiguously on the
-     * caller's stack, and va_list is a pointer that walks them) ---- */
     if (cf_str_eq(name, CF_STR_LIT("va_start")) || cf_str_eq(name, CF_STR_LIT("va_arg")) ||
-        cf_str_eq(name, CF_STR_LIT("va_end")) || cf_str_eq(name, CF_STR_LIT("va_copy"))) {
-        if (!s_cur_core || !s_cur_core->is_variadic) {
-            cf_die((int)line, "'%.*s' used in a non-variadic function", CF_STR_FMT(name));
-        }
-        LVal ap_lv;
-        ap_lv.kind = LV_NONE;
-        synth_postfix(&ap_lv);
-        if (ap_lv.kind == LV_NONE || !ty_is_ptr_or_arr(ap_lv.type)) {
-            cf_die((int)line, "%.*s: first argument must be a va_list", CF_STR_FMT(name));
-        }
-
-        if (cf_str_eq(name, CF_STR_LIT("va_start"))) {
-            /* Skip the last named parameter; the ABI base is what matters. */
-            if (peek_kind() == TOK_COMMA) {
-                s_pos++;
-                (void)synth_assign();
-            }
-            expect_tok(TOK_RPAREN, "')' after va_start");
-            uint32_t named_gp = 0;
-            for (uint8_t i = 0; i < s_cur_core->num_params; i++) {
-                if (!ty_is_float(s_cur_core->param_types[i])) named_gp++;
-            }
-            int32_t named_stack = (named_gp > 8) ? (int32_t)((named_gp - 8) * 8) : 0;
-            uint16_t base = emit_node(OP_VA_BASE, FLAG_PURE, 0,
-                                      WIRE_NONE, WIRE_NONE, WIRE_NONE, named_stack);
-            if (ap_lv.kind == LV_FLOP) write_flop((uint16_t)ap_lv.slot, base);
-            else emit_mem_store(ap_lv, base);
-            ExprVal r = { emit_const_int(0), make_type(TY_VOID) };
-            return r;
-        }
-        if (cf_str_eq(name, CF_STR_LIT("va_end"))) {
-            expect_tok(TOK_RPAREN, "')' after va_end");
-            ExprVal r = { emit_const_int(0), make_type(TY_VOID) };
-            return r;
-        }
-        if (cf_str_eq(name, CF_STR_LIT("va_copy"))) {
-            /* va_copy(dest, src): the first argument is the destination. */
-            expect_tok(TOK_COMMA, "','");
-            LVal src_lv;
-            src_lv.kind = LV_NONE;
-            synth_postfix(&src_lv);
-            if (src_lv.kind == LV_NONE) cf_die((int)line, "va_copy: second argument must be a va_list");
-            ExprVal src = lval_to_rval(src_lv);
-            if (ap_lv.kind == LV_FLOP) write_flop((uint16_t)ap_lv.slot, src.wire);
-            else emit_mem_store(ap_lv, src.wire);
-            expect_tok(TOK_RPAREN, "')' after va_copy");
-            ExprVal r = { emit_const_int(0), make_type(TY_VOID) };
-            return r;
-        }
-        /* va_arg(ap, T): load T at ap, then advance by one 8-byte slot. */
-        expect_tok(TOK_COMMA, "',' before the va_arg type");
-        CType ty = parse_type_name();
-        expect_tok(TOK_RPAREN, "')' after va_arg");
-        ExprVal cur = lval_to_rval(ap_lv);
-        LVal val_lv = { LV_MEM, 0, cur.wire, WIRE_NONE, 0, 0, ty };
-        uint16_t val = emit_mem_load(val_lv);
-        uint16_t eight = emit_const_int(8);
-        uint16_t next = emit_node(OP_ADD, FLAG_PURE, 0, cur.wire, eight, WIRE_NONE, 0);
-        if (ap_lv.kind == LV_FLOP) write_flop((uint16_t)ap_lv.slot, next);
-        else emit_mem_store(ap_lv, next);
-        ExprVal r = { val, ty };
-        return r;
-    }
+        cf_str_eq(name, CF_STR_LIT("va_end")) || cf_str_eq(name, CF_STR_LIT("va_copy")))
+        return synth_va_call(name, line);
 
     /* Hardware Math & Bare-Metal Built-in Intrinsics */
     if (cf_str_eq(name, CF_STR_LIT("sqrt")) || cf_str_eq(name, CF_STR_LIT("sqrtf"))) {
@@ -2094,7 +2175,7 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
         uint16_t coerced[MAX_CALL_ARGS];
         CType    ptys[MAX_CALL_ARGS];
         for (uint8_t i = 0; i < nargs; i++) {
-            ptys[i]    = (i < cal->num_params) ? cal->param_types[i] : args[i].type;
+            ptys[i]    = i < cal->num_params ? cal->param_types[i] : promote_vararg(args[i].type);
             coerced[i] = coerce_wire(args[i].wire, args[i].type, ptys[i]);
         }
         uint8_t int_idx = 0, fp_idx = 0;
@@ -2150,13 +2231,9 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
         if (!is_vas[i] && i < ef->num_params) {
             ptys[i] = ef->param_types[i];
         } else {
-            ptys[i] = args[i].type;
-            if (ty_is_f32(ptys[i])) ptys[i] = make_type(TY_F64);
-            else if (!ty_is_float(ptys[i]) && !ty_is_ptr_or_arr(ptys[i]) && cf_type_size(ptys[i]) < 4) {
-                ptys[i] = make_type(TY_I32);
-            }
+            ptys[i] = promote_vararg(args[i].type);
         }
-        coerced[i] = coerce_wire(args[i].wire, args[i].type, ptys[i]);
+        coerced[i] = external_arg(args[i], ptys[i]);
     }
     uint8_t int_idx = 0, fp_idx = 0;
     uint16_t vararg_cnt = 0;
@@ -4931,6 +5008,7 @@ static void synth_stmt(void) {
             tok_is_ident_eq(cur_tok(), symbol_name(SYM_CORE, s_cur_core_id)) &&
             g_cf.tokens[s_pos + 1].kind == TOK_LPAREN &&
             s_cur_core->local_mem_bytes == 0 &&
+            !(CF_ABI_DARWIN && g_cf.target_arch == ARCH_ARM64 && s_cur_core->is_variadic) &&
             !cf_preemptible_function(s_cur_core) &&
             !ty_is_struct(s_cur_core->ret_type)) {
             uint32_t p = s_pos + 2;
@@ -4975,9 +5053,11 @@ static void synth_stmt(void) {
                  * 16 slots while nargs reaches MAX_CALL_ARGS(64), so a variadic
                  * self-tail-call read past the end of the array. */
                 uint16_t coerced[MAX_CALL_ARGS];
+                CType ptypes[MAX_CALL_ARGS];
                 for (uint16_t i = 0; i < nargs; i++) {
                     CType pty = (i < s_cur_core->num_params)
-                                ? s_cur_core->param_types[i] : args[i].type;
+                                ? s_cur_core->param_types[i] : promote_vararg(args[i].type);
+                    ptypes[i] = pty;
                     coerced[i] = coerce_wire(args[i].wire, args[i].type, pty);
                 }
                 /* Does any argument miss the register file?  A self-tail-call
@@ -4993,11 +5073,9 @@ static void synth_stmt(void) {
                  * normal call+return path.  x86-64 has only 6 integer regs. */
                 int int_regs = (g_cf.target_arch == ARCH_X64) ? 6 : 8;
                 int n_int = 0, n_fp = 0;
-                bool stack_args = false;
+                bool stack_args = s_cur_core->local_mem_bytes != 0;
                 for (uint16_t i = 0; i < nargs; i++) {
-                    CType pty = (i < s_cur_core->num_params)
-                                ? s_cur_core->param_types[i] : args[i].type;
-                    if (type_wire_flags(pty) & FLAG_FLOAT) {
+                    if (ty_is_float(ptypes[i])) {
                         if (n_fp++ >= 8) stack_args = true;
                     } else {
                         if (n_int++ >= int_regs) stack_args = true;
@@ -5006,9 +5084,7 @@ static void synth_stmt(void) {
                 if (!stack_args) {
                     uint8_t int_idx = 0, fp_idx = 0;
                     for (uint16_t i = 0; i < nargs; i++) {
-                        CType pty = (i < s_cur_core->num_params)
-                                    ? s_cur_core->param_types[i] : args[i].type;
-                        uint8_t fl = type_wire_flags(pty);
+                        uint8_t fl = type_wire_flags(ptypes[i]);
                         uint8_t ridx = (fl & FLAG_FLOAT) ? fp_idx++ : int_idx++;
                         uint16_t an = emit_node(OP_ARG, fl, ridx, coerced[i], WIRE_NONE, WIRE_NONE, 0);
                         g_cf.nodes[an].next = 0xFFFFu;
@@ -5025,6 +5101,7 @@ static void synth_stmt(void) {
                 g_cf.node_count  = saved_nodes;
                 g_cf.const_count = saved_consts;
                 g_cf.label_count = saved_labels;
+                s_cur_core->local_mem_bytes = 0;
                 if (s_cur_core) s_cur_core->num_locals = saved_locals;
                 memcpy(s_var_wire, save_vw, sizeof(save_vw));
                 memcpy(s_var_dirty, save_vd, sizeof(save_vd));
@@ -6338,19 +6415,18 @@ static void register_builtin_typedefs(void) {
     add_typedef(CF_STR_LIT("uint64_t"),  make_type(TY_U64));
     add_typedef(CF_STR_LIT("size_t"),    make_type(TY_U64));
     add_typedef(CF_STR_LIT("ssize_t"),   make_type(TY_I64));
-    /* Declaration-only placeholder: it exists so that prototypes taking a
-     * va_list (printf-family wrappers) parse.  Reading one (va_start/va_arg)
-     * is still unsupported and is diagnosed at the call site; see §M1 in
-     * docs/doom.md. */
-    /* Darwin/ARM64's va_list is a plain pointer that walks a contiguous
-     * argument area (variadic arguments are passed on the stack there), so a
-     * char* is the exact ABI type -- sizeof(va_list) == 8, same as clang. */
-    {
-        CType vaptr = make_type(TY_I8);
-        vaptr.ptr_depth = 1;
-        add_typedef(CF_STR_LIT("va_list"), vaptr);
-        add_typedef(CF_STR_LIT("__builtin_va_list"), vaptr);
+    s_va_list_type = ptr_to(make_type(TY_I8));
+    if (uses_arm_va_record()) {
+        uint32_t id = g_cf.struct_count++;
+        StructDef *record = &g_cf.structs[id];
+        memset(record, 0, sizeof(*record));
+        record->size = (uint32_t)sizeof(ArmVaList);
+        record->align = 8;
+        record->defined = 1;
+        s_va_list_type = make_type((uint8_t)(TY_STRUCT_BASE + id));
     }
+    add_typedef(CF_STR_LIT("va_list"), s_va_list_type);
+    add_typedef(CF_STR_LIT("__builtin_va_list"), s_va_list_type);
     add_typedef(CF_STR_LIT("ptrdiff_t"), make_type(TY_I64));
     add_typedef(CF_STR_LIT("intptr_t"),  make_type(TY_I64));
     add_typedef(CF_STR_LIT("uintptr_t"), make_type(TY_U64));

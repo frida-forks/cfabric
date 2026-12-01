@@ -1,21 +1,11 @@
 #!/usr/bin/env python3
 """C99 varargs: user-defined variadic functions and forwarding a va_list.
 
-Darwin/ARM64 passes variadic arguments on the stack in a contiguous area, so
-`va_list` there is a plain pointer (sizeof == 8, as clang reports) and the
-callee can walk it.  That is implemented: va_start/va_arg/va_end/va_copy plus
-OP_VA_BASE, which materialises the first variadic argument.
-
-The strongest check is not `va_arg` of a scalar but handing the va_list to the
-host's own `vsnprintf` -- that only works if the representation is exactly the
-platform's, so it is compared against a clang build of identical source.
-
-Other targets deliberately reject variadic *definitions* with a clear message
-(they are different ABIs: SysV va_list is a struct, RV64 is LP64D); the test
-asserts they fail loudly rather than miscompiling.
+Darwin/ARM64 uses a pointer to stack arguments. Linux/ARM64 uses the AAPCS64
+record with general and SIMD register save areas and a stack overflow cursor.
+Check both list traversal and forwarding to the host's vsnprintf.
 """
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -68,7 +58,12 @@ static int describe(char *out, int cap, int n, ...) {
 /* Doom's shape exactly: a variadic wrapper forwards its va_list to a
  * non-variadic helper that takes one, which forwards to the host. */
 static int my_vsnprintf(char *buf, int cap, const char *f, va_list args) {
-    return vsnprintf(buf, (size_t)cap, f, args);
+    va_list copy;
+    va_copy(copy, args);
+    int (*format)(char *, size_t, const char *, va_list) = vsnprintf;
+    int len = format(buf, (size_t)cap, f, copy);
+    va_end(copy);
+    return len;
 }
 
 static int vfmt(char *buf, int cap, const char *f, ...) {
@@ -77,6 +72,31 @@ static int vfmt(char *buf, int cap, const char *f, ...) {
     int r = my_vsnprintf(buf, cap, f, ap);
     va_end(ap);
     return r;
+}
+
+static int next_int(va_list *ap) { return va_arg(*ap, int); }
+
+double spill(int n, double initial, ...) {
+    va_list ap;
+    va_start(ap, initial);
+    double result = initial;
+    for (int i = 0; i < n; i++) {
+        int x = next_int(&ap);
+        double d = va_arg(ap, double);
+        result += x * (i + 1) + d;
+    }
+    va_end(ap);
+    return result;
+}
+
+int after_named(int a, int b, int c, int d, int e, int f, int g, int h, int ninth, ...) {
+    va_list ap;
+    char large[560];
+    large[559] = ninth;
+    va_start(ap, ninth);
+    int result = large[559] + va_arg(ap, int);
+    va_end(ap);
+    return result;
 }
 
 int main(void) {
@@ -88,6 +108,9 @@ int main(void) {
     printf("%s\n", line);
     vfmt(fmt, sizeof(fmt), "<%s:%d:%c>", "id", 99, 'z');
     printf("%s\n", fmt);
+    printf("%zu %.2f\n", sizeof(va_list),
+           spill(11, 0.25, 1, 0.5f, 2, 1.0, 3, 1.5, 4, 2.0, 5, 2.5, 6, 3.0,
+                 7, 3.5, 8, 4.0, 9, 4.5, 10, 5.0, 11, 5.5));
     return 0;
 }
 """
@@ -99,8 +122,8 @@ def run(cmd, timeout=120):
 
 def main():
     print("\n=== C99 varargs (va_list ABI) ===")
-    if sys.platform != "darwin" or os.uname().machine != "arm64":
-        print("  skipped: the va_list implementation is Darwin/ARM64 only")
+    if sys.platform not in ("darwin", "linux") or os.uname().machine not in ("arm64", "aarch64"):
+        print("  skipped: native ARM64 is required")
         return 0
 
     clang = shutil.which("clang") or shutil.which("cc")
@@ -127,6 +150,32 @@ def main():
             print("    clang:   %r" % want.stdout)
             return 1
         print("  [PASS] variadic functions match clang byte for byte")
+
+        if sys.platform == "linux":
+            obj, exe = os.path.join(td, "va.o"), os.path.join(td, "va")
+            driver = os.path.join(td, "driver.c")
+            with open(driver, "w") as f:
+                f.write("""
+                    int cf_varargs_main(void);
+                    double spill(int, double, ...);
+                    int after_named(int, int, int, int, int, int, int, int, int, ...);
+                    int main(void) {
+                        if (spill(2, 0.25, 4, 0.5, 6, 1.25) != 18.0 ||
+                            after_named(1,2,3,4,5,6,7,8,35,7) != 42) return 1;
+                        return cf_varargs_main();
+                    }
+                """)
+            for cmd in ([CF, "-c", "-fPIC", "-Dmain=cf_varargs_main", src, "-o", obj],
+                        [clang, driver, obj, "-o", exe]):
+                r = run(cmd)
+                if r.returncode != 0:
+                    print(f"  [FAIL] object build: {r.stderr.strip()[:300]}")
+                    return 1
+            linked = run([exe])
+            if linked.returncode != 0 or linked.stdout != want.stdout:
+                print(f"  [FAIL] linked object output: {linked.stdout!r} vs {want.stdout!r}")
+                return 1
+            print("  [PASS] linked object forwards the native va_list")
 
         # Other targets must reject the construct loudly, never miscompile it.
         for arch in ("x64", "rv64"):

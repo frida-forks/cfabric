@@ -290,7 +290,6 @@ static bool mem_bases_disjoint(uint16_t b1, int32_t off1, uint16_t b2, int32_t o
     const Node *n1 = &g_cf.nodes[b1], *n2 = &g_cf.nodes[b2];
     if (n1->op == OP_STACK_ADDR && n2->op == OP_GLOB_ADDR) return true;
     if (n1->op == OP_GLOB_ADDR  && n2->op == OP_STACK_ADDR) return true;
-    if (n1->op == OP_VA_BASE && n2->op == OP_VA_BASE) return n1->imm == n2->imm;
     if (n1->op == OP_STACK_ADDR && n2->op == OP_STACK_ADDR) {
         int64_t a1 = (int64_t)n1->imm + (int64_t)off1;
         int64_t a2 = (int64_t)n2->imm + (int64_t)off2;
@@ -2453,7 +2452,7 @@ static bool licm_is_inv_leaf(uint16_t w, const LicmLoop *lp, const IPCore *core,
         *out_op = OP_FFLOP_RD; *out_fl = n->flags; *out_imm = s;
         return true;
     }
-    if (n->op == OP_GLOB_ADDR || n->op == OP_STACK_ADDR || n->op == OP_VA_BASE || n->op == OP_CONST) {
+    if (n->op == OP_GLOB_ADDR || n->op == OP_STACK_ADDR || n->op == OP_CONST) {
         *out_op = n->op; *out_fl = n->flags; *out_imm = n->imm;
         return true;
     }
