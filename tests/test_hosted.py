@@ -27,6 +27,7 @@ CF = os.path.join(ROOT, "cfabric")
 
 SOURCE = r"""
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
 #include <dirent.h>
@@ -112,6 +113,13 @@ int main(void) {
            sizeof(entry->d_name), entry->d_name - (char *)entry);
     if (closedir(dir)) return 1;
     unlink(path);
+
+    char scratch[] = "cf_hosted_XXXXXX";
+    mode_t original_mask = umask(077);
+    int temp = mkstemp(scratch);
+    mode_t active_mask = umask(original_mask);
+    if (temp < 0 || close(temp) || unlink(scratch) || active_mask != 077) return 1;
+    printf("mode_t=%zu\n", sizeof(mode_t));
 
     struct timeval now;
     if (gettimeofday(&now, 0) || now.tv_sec <= 0 || now.tv_usec < 0 ||

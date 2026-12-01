@@ -605,6 +605,7 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern void *realloc(void *, size_t);\n"
                 "extern void free(void *);\n"
                 "extern char *getenv(const char *);\n"
+                "extern int mkstemp(char *);\n"
                 "extern int atoi(const char *);\n"
                 "extern long atol(const char *);\n"
                 "extern long long atoll(const char *);\n"
@@ -797,17 +798,15 @@ static void inject_virtual_header(CfStr hdr) {
         if (!s_vhdr_seen[10]) {
             s_vhdr_seen[10] = 1;
             inject_stat();
+            char mode_type[48];
+            snprintf(mode_type, sizeof(mode_type), "typedef uint%zu_t mode_t;\n", sizeof(mode_t) * 8);
+            pp_emit_str(mode_type);
             pp_emit_str(
                 "extern int stat(const char *, struct stat *);\n"
                 "extern int fstat(int, struct stat *);\n"
+                "extern int mkdir(const char *, mode_t);\n"
+                "extern mode_t umask(mode_t);\n"
             );
-#ifdef __APPLE__
-            pp_emit_str(
-                "extern int mkdir(const char *, unsigned short);\n"
-            );
-#else
-            pp_emit_str("extern int mkdir(const char *, unsigned int);\n");
-#endif
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/time.h"))) {
         if (!s_vhdr_seen[20]) {
