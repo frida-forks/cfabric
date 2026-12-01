@@ -1570,7 +1570,6 @@ static bool paren_group_is_lvalue(uint32_t lp) {
         if (bracket > 0) {
             if (tk == TOK_LBRACK) bracket++;
             else if (tk == TOK_RBRACK) bracket--;
-            else if (tk == TOK_LPAREN || tk == TOK_RPAREN) return false;
             continue;
         }
         if (tk == TOK_RPAREN) return !expect_operand;
@@ -2296,8 +2295,18 @@ static ExprVal synth_unary(void) {
             return r;
         }
         /* sizeof(expr): evaluate type without side effects by parsing or matching ident */
-        bool has_lp = peek_kind() == TOK_LPAREN && !compound;
-        if (has_lp) s_pos++;
+        unsigned parens = 0;
+        if (peek_kind() == TOK_LPAREN && !compound) {
+            uint32_t close = paren_group_close(s_pos);
+            s_pos++;
+            parens++;
+            while (close && peek_kind() == TOK_LPAREN && !is_type_start(s_pos + 1) &&
+                   paren_group_close(s_pos) == close - 1) {
+                s_pos++;
+                parens++;
+                close--;
+            }
+        }
         /* The operand is parsed speculatively and then discarded, so EVERYTHING
          * it allocated has to be rolled back -- not just the nodes.  Restoring
          * only node_count left s_var_wire[] pointing at a node id that the next
@@ -2314,19 +2323,21 @@ static ExprVal synth_unary(void) {
         memcpy(save_vw, s_var_wire, sizeof(save_vw));
         memcpy(save_vd, s_var_dirty, sizeof(save_vd));
         CType ty;
-        if (peek_kind() == TOK_STAR || peek_kind() == TOK_AMP || peek_kind() == TOK_LAND) {
-            /* sizeof(*p) / sizeof(&x): the operand is a unary expression, and
-             * synth_postfix() cannot see a leading operator.  Doom's arrlen
-             * idiom is sizeof(*tbl). */
-            ExprVal ev = synth_unary();
-            ty = ev.type;
+        uint16_t operand = peek_kind();
+        if (parens && !paren_group_is_lvalue(s_pos - 1) && !is_compound_literal(s_pos)) {
+            ty = synth_expr().type;
+        } else if (operand == TOK_STAR || operand == TOK_AMP || operand == TOK_LAND ||
+                   operand == TOK_PLUS || operand == TOK_MINUS || operand == TOK_BANG ||
+                   operand == TOK_TILDE || operand == TOK_INC || operand == TOK_DEC ||
+                   operand == TOK_KW_SIZEOF || operand == TOK_KW_ALIGNOF) {
+            ty = synth_unary().type;
         } else {
             LVal lv;
             ExprVal ev = synth_postfix(&lv);
             if (lv.kind == LV_BITFIELD) cf_die((int)cur_line(), "sizeof applied to a bit-field");
             ty = (lv.kind != LV_NONE) ? lv.type : ev.type;
         }
-        if (has_lp) expect_tok(TOK_RPAREN, "')'");
+        while (parens--) expect_tok(TOK_RPAREN, "')'");
         g_cf.node_count  = saved_nodes;   /* discard speculative nodes */
         g_cf.const_count = saved_consts;
         g_cf.label_count = saved_labels > s_user_lbl_highwater ? saved_labels : s_user_lbl_highwater;

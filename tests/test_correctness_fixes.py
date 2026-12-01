@@ -235,6 +235,7 @@ def differential_cases():
         '  printf("%u %d\\n", (unsigned)sizeof(c[j++]), j);\n'
         "  int k = 5;\n"
         '  printf("%u %d\\n", (unsigned)sizeof(*&k), k);\n'
+        '  printf("%u %u %d\\n", (unsigned)sizeof(k++ << (2 + 3)), (unsigned)sizeof((a)), k);\n'
         "  return 0; }")
 
     # C7: a variadic self-tail-call passes more than 16 arguments.
