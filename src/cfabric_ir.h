@@ -510,6 +510,8 @@ typedef struct {
     CfStr    name;       /* borrows the current translation unit's pp_buf */
     CType    type;
     uint32_t offset;
+    uint8_t  alignment;
+    bool     packed;
 } StructField;
 
 typedef struct {

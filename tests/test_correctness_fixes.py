@@ -130,6 +130,29 @@ def differential_cases():
         }
     """
 
+    out["declaration_attributes"] = """
+        #include <stdio.h>
+        #include <stdint.h>
+        #define PACKED(decl) decl __attribute__((__packed__))
+        PACKED(typedef struct { char tag; unsigned long value; }) Record;
+        struct __attribute__((aligned(16))) Aligned { char tag; int value; };
+        struct Field { char tag; int value __attribute__((packed)); };
+        typedef __attribute__((aligned(1))) unsigned int U32;
+        static int f(int n, int spare __attribute__((unused))) __attribute__((unused));
+        static inline __attribute__((unused)) int f(int n, int spare) { return n + 1; }
+        int main(void) {
+            Record r = { .tag = 'x', .value = 0x1234 };
+            struct Aligned a = { 'y', 3 };
+            struct Field field = { 'z', 11 };
+            U32 spare[3] __attribute__((__unused__));
+            printf("%zu/%td %zu/%zu %zu/%td %zu %lu %d %d\\n",
+                   sizeof(r), (char *)&r.value - (char *)&r, sizeof(a), (size_t)((uintptr_t)&a % 16),
+                   sizeof(field), (char *)&field.value - (char *)&field, _Alignof(U32),
+                   r.value, a.value, f(field.value, 0));
+            return 0;
+        }
+    """
+
     # C1: >128 simultaneously-live flip-flops in a loop.  The liveness bitsets
     # were only 128 bits wide while MAX_LOCALS is 512, so slot >=128 indexed
     # one word past the end and corrupted the neighbouring basic block.

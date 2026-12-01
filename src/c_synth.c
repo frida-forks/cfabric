@@ -732,6 +732,65 @@ static int64_t parse_const_expr(void) {
 /* ============================================================================
  * Type Specifier & Declarator Parsing
  * ============================================================================ */
+typedef struct {
+    uint8_t alignment;
+    bool packed;
+} DeclAttributes;
+
+static bool is_attribute(const Token *tok) {
+    return tok_is_ident_eq(tok, CF_STR_LIT("__attribute__")) ||
+           tok_is_ident_eq(tok, CF_STR_LIT("__attribute"));
+}
+
+static void parse_attributes(DeclAttributes *attrs) {
+    while (is_attribute(cur_tok())) {
+        s_pos++;
+        expect_tok(TOK_LPAREN, "'(' after __attribute__");
+        expect_tok(TOK_LPAREN, "'(' before attribute list");
+        while (peek_kind() != TOK_RPAREN) {
+            if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected attribute name");
+            CfStr name = tok_name(cur_tok());
+            if (name.len > 4 && !memcmp(name.ptr, "__", 2) &&
+                !memcmp(name.ptr + name.len - 2, "__", 2))
+                name = cf_str(name.ptr + 2, name.len - 4);
+            s_pos++;
+            if (cf_str_eq(name, CF_STR_LIT("aligned")) && attrs) {
+                expect_tok(TOK_LPAREN, "'(' after aligned");
+                int64_t value = parse_const_expr();
+                expect_tok(TOK_RPAREN, "')' after alignment");
+                if (value < 1 || value > 16 || (value & (value - 1)))
+                    cf_die((int)cur_line(), "alignment must be a power of two from 1 to 16");
+                if (value > attrs->alignment) attrs->alignment = (uint8_t)value;
+            } else if (cf_str_eq(name, CF_STR_LIT("packed")) && attrs) {
+                attrs->packed = true;
+            } else if (cf_str_eq(name, CF_STR_LIT("unused")) ||
+                       cf_str_eq(name, CF_STR_LIT("deprecated")) ||
+                       cf_str_eq(name, CF_STR_LIT("warn_unused_result")) ||
+                       cf_str_eq(name, CF_STR_LIT("format")) ||
+                       cf_str_eq(name, CF_STR_LIT("nonnull"))) {
+                /* Diagnostic annotations have no effect on generated code. */
+                if (peek_kind() == TOK_LPAREN) {
+                    unsigned depth = 1;
+                    s_pos++;
+                    while (depth) {
+                        uint16_t k = peek_kind();
+                        if (k == TOK_EOF) cf_die((int)cur_line(), "unterminated attribute arguments");
+                        if (k == TOK_LPAREN) depth++;
+                        else if (k == TOK_RPAREN) depth--;
+                        s_pos++;
+                    }
+                }
+            } else {
+                cf_die((int)cur_line(), "unsupported declaration attribute '%.*s'", CF_STR_FMT(name));
+            }
+            if (peek_kind() != TOK_COMMA) break;
+            s_pos++;
+        }
+        expect_tok(TOK_RPAREN, "')' after attribute list");
+        expect_tok(TOK_RPAREN, "')' after __attribute__");
+    }
+}
+
 static bool is_type_start(uint32_t pos) {
     uint16_t k = g_cf.tokens[pos].kind;
     switch (k) {
@@ -744,14 +803,18 @@ static bool is_type_start(uint32_t pos) {
         return true;
     case TOK_IDENT: {
         CfStr name = tok_name(&g_cf.tokens[pos]);
-        return find_symbol(SYM_TYPEDEF, name) >= 0;
+        return is_attribute(&g_cf.tokens[pos]) || find_symbol(SYM_TYPEDEF, name) >= 0;
     }
     default:
         return false;
     }
 }
 
-static CType parse_type_spec(bool *out_is_extern, bool *out_is_static);
+static CType parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAttributes *attrs);
+
+static CType parse_type_spec(bool *out_is_extern, bool *out_is_static) {
+    return parse_type_spec_attrs(out_is_extern, out_is_static, NULL);
+}
 
 static bool is_type_qualifier(uint16_t kind) {
     return kind == TOK_KW_CONST || kind == TOK_KW_RESTRICT || kind == TOK_KW_VOLATILE;
@@ -762,6 +825,7 @@ static void parse_pointer_stars(CType *type) {
         s_pos++;
         type->ptr_depth++;
         while (is_type_qualifier(peek_kind())) s_pos++;
+        if (is_attribute(cur_tok())) parse_attributes(NULL);
     }
 }
 
@@ -880,13 +944,10 @@ static bool try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, size_t max_len,
     return true;
 }
 
-static void parse_struct_body(int sid, bool is_union) {
+static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
     StructDef *sd = &g_cf.structs[sid];
     sd->num_fields = 0;
     sd->size  = 0;
-    sd->align = 1;
-    uint32_t off = 0;
-    uint32_t max_sz = 0;
 
     expect_tok(TOK_LBRACE, "'{' in struct/union");
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
@@ -895,6 +956,7 @@ static void parse_struct_body(int sid, bool is_union) {
             CType ft = fbase;
             parse_pointer_stars(&ft);
             CfStr fname;
+            bool flexible = false;
             if (is_fn_ptr_declarator()) {
                 CType fpt;
                 try_parse_fn_ptr_decl(ft, &fname, SHORT_NAME_MAX, &fpt);
@@ -905,7 +967,7 @@ static void parse_struct_body(int sid, bool is_union) {
                 s_pos++;
                 if (peek_kind() == TOK_LBRACK) {
                     s_pos++;
-                    bool flexible = peek_kind() == TOK_RBRACK;
+                    flexible = peek_kind() == TOK_RBRACK;
                     uint32_t alen = flexible ? 0 : (uint32_t)parse_const_expr();
                     expect_tok(TOK_RBRACK, "']'");
                     decl_apply_dims(&ft, alen);
@@ -914,26 +976,17 @@ static void parse_struct_body(int sid, bool is_union) {
                         decl_apply_inner(&ft, (uint32_t)parse_const_expr());
                         expect_tok(TOK_RBRACK, "']'");
                     }
-                    if (flexible && (is_union || !sd->num_fields || peek_kind() != TOK_SEMI ||
-                                     g_cf.tokens[s_pos + 1].kind != TOK_RBRACE))
-                        cf_die((int)cur_line(), "flexible array must be the last member of a struct with another named member");
                 }
             }
+            DeclAttributes field = {0};
+            parse_attributes(&field);
+            if (flexible && (is_union || !sd->num_fields || peek_kind() != TOK_SEMI ||
+                             g_cf.tokens[s_pos + 1].kind != TOK_RBRACE))
+                cf_die((int)cur_line(), "flexible array must be the last member of a struct with another named member");
             if (sd->num_fields >= MAX_STRUCT_FIELDS) cf_die((int)cur_line(), "too many struct/union fields");
-            uint32_t fa = cf_type_align(ft);
-            uint32_t fs = cf_type_size(ft);
-            if (fa > sd->align) sd->align = fa;
-            StructField *sf = &sd->fields[sd->num_fields++];
-            sf->name = fname;
-            sf->type = ft;
-            if (is_union) {
-                sf->offset = 0;
-                if (fs > max_sz) max_sz = fs;
-            } else {
-                off = (off + fa - 1) & ~(fa - 1);
-                sf->offset = off;
-                off += fs;
-            }
+            sd->fields[sd->num_fields++] = (StructField){
+                .name = fname, .type = ft, .alignment = field.alignment, .packed = field.packed,
+            };
 
             if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
             break;
@@ -941,8 +994,24 @@ static void parse_struct_body(int sid, bool is_union) {
         expect_tok(TOK_SEMI, "';' after struct/union field");
     }
     expect_tok(TOK_RBRACE, "'}' after struct/union body");
-    uint32_t raw_sz = is_union ? max_sz : off;
-    sd->size = (raw_sz + sd->align - 1) & ~(sd->align - 1);
+    parse_attributes(&attrs);
+
+    uint32_t size = 0;
+    sd->align = attrs.alignment ? attrs.alignment : 1;
+    for (uint16_t i = 0; i < sd->num_fields; i++) {
+        StructField *field = &sd->fields[i];
+        uint32_t align = attrs.packed || field->packed ? 1 : cf_type_align(field->type);
+        if (field->alignment > align) align = field->alignment;
+        uint32_t bytes = cf_type_size(field->type);
+        if (align > sd->align) sd->align = align;
+        if (is_union) {
+            if (bytes > size) size = bytes;
+        } else {
+            field->offset = (size + align - 1) & ~(align - 1);
+            size = field->offset + bytes;
+        }
+    }
+    sd->size = (size + sd->align - 1) & ~(sd->align - 1);
     if (sd->size == 0) sd->size = 1;
     sd->defined = 1;
 }
@@ -972,7 +1041,7 @@ static void parse_enum_body(void) {
     expect_tok(TOK_RBRACE, "'}' after enum");
 }
 
-static CType parse_type_spec(bool *out_is_extern, bool *out_is_static) {
+static CType parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAttributes *attrs) {
     if (out_is_extern) *out_is_extern = false;
     if (out_is_static) *out_is_static = false;
 
@@ -984,6 +1053,7 @@ static CType parse_type_spec(bool *out_is_extern, bool *out_is_static) {
     CType res;
 
     for (;;) {
+        parse_attributes(attrs);
         uint16_t k = peek_kind();
         if (is_type_qualifier(k) || k == TOK_KW_INLINE || k == TOK_KW_REGISTER) {
             s_pos++;
@@ -1005,6 +1075,8 @@ static CType parse_type_spec(bool *out_is_extern, bool *out_is_static) {
         if ((k == TOK_KW_STRUCT || k == TOK_KW_UNION) && !got_base) {
             bool is_union = (k == TOK_KW_UNION);
             s_pos++;
+            DeclAttributes record = {0};
+            parse_attributes(&record);
             char anon_name[48];
             CfStr sname;
             if (peek_kind() == TOK_IDENT) {
@@ -1023,7 +1095,7 @@ static CType parse_type_spec(bool *out_is_extern, bool *out_is_static) {
                 sym_index_add(SYM_STRUCT, sid, cf_str_terminate(g_cf.structs[sid].name, sname));
             }
             if (peek_kind() == TOK_LBRACE) {
-                parse_struct_body(sid, is_union);
+                parse_struct_body(sid, is_union, record);
             }
             res = make_type((uint8_t)(TY_STRUCT_BASE + sid));
             named_type = true;
@@ -3004,6 +3076,7 @@ static void synth_local_decl(void) {
             if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected variable name");
             name = tok_name(cur_tok());
             s_pos++;
+            parse_attributes(NULL);
             if (is_ext && peek_kind() != TOK_LPAREN) {
                 /* `extern int x;` at block scope declares an object that lives
                  * somewhere else.  It must NOT become a fresh local: Doom's
@@ -3024,6 +3097,7 @@ static void synth_local_decl(void) {
                             expect_tok(TOK_RBRACK, "']'");
                         }
                     }
+                    parse_attributes(NULL);
                     register_extern_var(name, ty);
                     if (peek_kind() != TOK_COMMA) break;
                     s_pos++;
@@ -3057,6 +3131,7 @@ static void synth_local_decl(void) {
                     }
                 }
                 expect_tok(TOK_RPAREN, "')' after parameter list");
+                parse_attributes(NULL);
                 expect_tok(TOK_SEMI, "';' after extern declaration");
                 int eid = find_symbol(SYM_EXTERN, name);
                 if (eid < 0) {
@@ -3084,6 +3159,7 @@ static void synth_local_decl(void) {
                 }
             }
         }
+        parse_attributes(NULL);
         bool has_init = false;
         if (peek_kind() == TOK_ASSIGN) {
             s_pos++;
@@ -6401,33 +6477,10 @@ static int64_t parse_const_val_for_type(CType ty) {
     return parse_const_expr();
 }
 
-static uint8_t parse_typedef_alignment(uint8_t alignment) {
-    while (tok_is_ident_eq(cur_tok(), CF_STR_LIT("__attribute__")) ||
-           tok_is_ident_eq(cur_tok(), CF_STR_LIT("__attribute"))) {
-        s_pos++;
-        expect_tok(TOK_LPAREN, "'(' after __attribute__");
-        expect_tok(TOK_LPAREN, "'(' in typedef attribute");
-        if (!tok_is_ident_eq(cur_tok(), CF_STR_LIT("aligned")) &&
-            !tok_is_ident_eq(cur_tok(), CF_STR_LIT("__aligned__")))
-            cf_die((int)cur_line(), "expected aligned attribute on typedef");
-        s_pos++;
-        expect_tok(TOK_LPAREN, "'(' after aligned");
-        int64_t value = parse_const_expr();
-        if (value < 1 || value > 8 || (value & (value - 1)) != 0)
-            cf_die((int)cur_line(), "typedef alignment must be a power of two from 1 to 8");
-        alignment = (uint8_t)value;
-        expect_tok(TOK_RPAREN, "')' after alignment");
-        expect_tok(TOK_RPAREN, "')' in typedef attribute");
-        expect_tok(TOK_RPAREN, "')' after typedef attribute");
-    }
-    return alignment;
-}
-
 static void parse_typedef_decl(void) {
     s_pos++; /* 'typedef' */
-    uint8_t alignment = parse_typedef_alignment(0);
-    CType base = parse_type_spec(NULL, NULL);
-    alignment = parse_typedef_alignment(alignment);
+    DeclAttributes attrs = {0};
+    CType base = parse_type_spec_attrs(NULL, NULL, &attrs);
     parse_pointer_stars(&base);
     CfStr alias;
     if (is_fn_ptr_declarator()) {
@@ -6451,12 +6504,14 @@ static void parse_typedef_decl(void) {
             }
         }
     }
-    alignment = parse_typedef_alignment(alignment);
-    if (alignment) {
+    parse_attributes(&attrs);
+    if (attrs.packed)
+        cf_die((int)cur_line(), "packed attribute must be applied to a struct, union or field");
+    if (attrs.alignment) {
         base.alignment = 0;
-        if (base.ptr_depth || base.is_array || ty_is_struct(base) || alignment > cf_type_align(base))
+        if (base.ptr_depth || base.is_array || ty_is_struct(base) || attrs.alignment > cf_type_align(base))
             cf_die((int)cur_line(), "aligned typedef requires a scalar and alignment no greater than its natural alignment");
-        base.alignment = alignment;
+        base.alignment = attrs.alignment;
     }
     expect_tok(TOK_SEMI, "';' after typedef");
     add_typedef(alias, base);
@@ -6522,6 +6577,7 @@ void cf_synth_program(void) {
             name = tok_link_name(cur_tok());
             s_pos++;
         }
+        parse_attributes(NULL);
 
         if (!is_fn_ptr_var && peek_kind() == TOK_LPAREN) {
             /* Function prototype or definition */
@@ -6572,12 +6628,14 @@ void cf_synth_program(void) {
                             pt.ptr_depth++;
                         }
                     }
+                    parse_attributes(NULL);
                     ptypes[nparams++] = pt;
                     if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
                     break;
                 }
             }
             expect_tok(TOK_RPAREN, "')' after parameter list");
+            parse_attributes(NULL);
 
             if (peek_kind() == TOK_SEMI) {
                 s_pos++;
@@ -6666,6 +6724,7 @@ void cf_synth_program(void) {
                     expect_tok(TOK_RBRACK, "']'");
                 }
             }
+            parse_attributes(NULL);
             if (g_cf.global_count >= MAX_GLOBALS) cf_die((int)cur_line(), "too many global variables");
 
             /* `extern int x;` with no initializer declares an object that lives
