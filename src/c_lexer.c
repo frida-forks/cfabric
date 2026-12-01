@@ -319,9 +319,10 @@ typedef struct {
 #define HOST_FIELD(tag, member) \
     {#member, offsetof(struct tag, member), HOST_FIELD_SIZE(tag, member), \
      HOST_FIELD_SIZE(tag, member), NULL, ((struct tag){.member = -1}).member > 0, 0}
-#define HOST_NESTED(tag, member, type) \
+#define HOST_TYPED(tag, member, type) \
     {#member, offsetof(struct tag, member), HOST_FIELD_SIZE(tag, member), \
-     HOST_ALIGN(struct type), "struct " #type, false, 0}
+     HOST_ALIGN(type), #type, false, 0}
+#define HOST_NESTED(tag, member, type) HOST_TYPED(tag, member, struct type)
 #define HOST_ARRAY(tag, member, type) \
     {#member, offsetof(struct tag, member), HOST_FIELD_SIZE(tag, member), \
      HOST_ALIGN(type), #type, false, HOST_FIELD_SIZE(tag, member) / sizeof(type)}
@@ -371,6 +372,16 @@ static void inject_timespec(void) {
     s_vhdr_seen[19] = 1;
     HostField fields[] = { HOST_FIELD(timespec, tv_sec), HOST_FIELD(timespec, tv_nsec) };
     EMIT_HOST_STRUCT(timespec, fields);
+}
+
+static void inject_tm(void) {
+    HostField fields[] = {
+        HOST_FIELD(tm, tm_sec), HOST_FIELD(tm, tm_min), HOST_FIELD(tm, tm_hour),
+        HOST_FIELD(tm, tm_mday), HOST_FIELD(tm, tm_mon), HOST_FIELD(tm, tm_year),
+        HOST_FIELD(tm, tm_wday), HOST_FIELD(tm, tm_yday), HOST_FIELD(tm, tm_isdst),
+        HOST_FIELD(tm, tm_gmtoff), HOST_TYPED(tm, tm_zone, const char *),
+    };
+    EMIT_HOST_STRUCT(tm, fields);
 }
 
 static void inject_stat(void) {
@@ -662,10 +673,12 @@ static void inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("CLOCK_MONOTONIC", "1");
 #endif
             inject_timespec();
+            inject_tm();
             pp_emit_str(
                 "typedef long time_t;\n"
                 "extern int clock_gettime(int, struct timespec *);\n"
                 "extern time_t time(time_t *);\n"
+                "extern struct tm *localtime_r(const time_t *, struct tm *);\n"
             );
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("cfabric/mmio.h")) || cf_str_eq(hdr, CF_STR_LIT("mmio.h"))) {

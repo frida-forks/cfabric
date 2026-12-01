@@ -115,6 +115,13 @@ int main(void) {
         now.tv_usec >= 1000000 || sleep(0)) return 1;
     printf("timeval=%zu/%zu %zu %zu\n", sizeof(now), _Alignof(struct timeval),
            sizeof(now.tv_sec), sizeof(now.tv_usec));
+    time_t instant = 1700000000;
+    struct { struct tm value; long guard; } local;
+    local.guard = 1234;
+    if (localtime_r(&instant, &local.value) != &local.value || local.guard != 1234) return 1;
+    printf("tm=%zu/%zu %d-%d-%d %d:%d:%d %ld\n", sizeof(local.value), _Alignof(struct tm),
+           local.value.tm_year, local.value.tm_mon, local.value.tm_mday, local.value.tm_hour,
+           local.value.tm_min, local.value.tm_sec, local.value.tm_gmtoff);
     printf("format=%" PRIx64 " %" PRIu64 " %" PRId64 "\n",
            (uint64_t)0x123456789abULL, (uint64_t)st.st_size, (int64_t)-42);
 
