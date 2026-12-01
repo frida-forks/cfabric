@@ -111,6 +111,25 @@ def differential_cases():
         }
     """
 
+    out["compound_literals"] = """
+        #include <stdio.h>
+        typedef struct Point { long x, y; } Point;
+        static Point *origin = &(Point){ .y = 7 };
+        static int *file_arrays[] = { (int[]){3, 5}, (int[2]){11, 13} };
+        static Point make_point(long n) { return (Point){ n, n + 1 }; }
+        int main(void) {
+            Point p = make_point(20);
+            int *a = (int[]){ [2] = 9, (1, 4) };
+            int *i = &(int){ 12 };
+            int k = 1;
+            size_t n = sizeof (int[]){ k++, k + 1 };
+            printf("%ld %ld %ld %d %d %d %d %d %zu\\n",
+                   p.x, (Point){ p.y, 0 }.x, origin->y, file_arrays[0][1] + file_arrays[1][0],
+                   a[0], a[2], a[3], *i + k, n);
+            return 0;
+        }
+    """
+
     # C1: >128 simultaneously-live flip-flops in a loop.  The liveness bitsets
     # were only 128 bits wide while MAX_LOCALS is 512, so slot >=128 indexed
     # one word past the end and corrupted the neighbouring basic block.

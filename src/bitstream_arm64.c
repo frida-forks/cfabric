@@ -1752,6 +1752,13 @@ static int compare_init_word(const void *ap, const void *bp) {
     return (a > b) - (a < b);
 }
 
+static int compare_object_offset(const void *ap, const void *bp) {
+    const GlobalVar *a = *(const GlobalVar *const *)ap;
+    const GlobalVar *b = *(const GlobalVar *const *)bp;
+    if (a->data_off != b->data_off) return a->data_off < b->data_off ? -1 : 1;
+    return (a > b) - (a < b);
+}
+
 static bool write_object_globals(FILE *out) {
     static const GlobalInit *ordered[MAX_GLOB_INITS];
     uint32_t count, next = 0;
@@ -1759,12 +1766,21 @@ static bool write_object_globals(FILE *out) {
     for (uint32_t i = 0; i < count; i++) ordered[i] = &inits[i];
     qsort(ordered, count, sizeof(ordered[0]), compare_init_word);
 
+    const GlobalVar *objects[MAX_GLOBALS];
+    uint32_t object_count = 0;
+    bool by_offset = true;
     for (uint32_t i = 0; i < g_cf.global_count; i++) {
         const GlobalVar *var = &g_cf.globals[i];
         if (var->replacement) continue;
+        if (object_count && objects[object_count - 1]->data_off > var->data_off) by_offset = false;
+        objects[object_count++] = var;
+    }
+    if (!by_offset) qsort(objects, object_count, sizeof(objects[0]), compare_object_offset);
+    for (uint32_t i = 0; i < object_count; i++) {
+        const GlobalVar *var = objects[i];
         uint32_t off = var->data_off, end = off + var->byte_size;
         char local[32];
-        const char *name = object_global_name(i, local);
+        const char *name = object_global_name((uint32_t)(var - g_cf.globals), local);
         fputs(next < count && ordered[next]->data_off < end ? "\t.data\n" : "\t.bss\n", out);
         if (!var->is_static) fprintf(out, "\t.globl %s\n", name);
         fprintf(out, "\t.balign %u\n\t.type %s, %%object\n%s:\n",

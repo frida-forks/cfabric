@@ -92,6 +92,8 @@ static uint32_t  s_static_local_seq;
 
 static GlobalInit s_glob_inits[MAX_GLOB_INITS];
 static uint32_t s_glob_init_count;
+static uint16_t s_static_literals[MAX_GLOBALS];
+static uint32_t s_static_literal_count;
 
 const GlobalInit *cf_global_initializers(uint32_t *count) {
     *count = s_glob_init_count;
@@ -1073,6 +1075,16 @@ static CType parse_type_name(void) {
         try_parse_fn_ptr_decl(t, NULL, 0, &fpt);
         return fpt;
     }
+    if (peek_kind() == TOK_LBRACK) {
+        s_pos++;
+        decl_apply_dims(&t, peek_kind() == TOK_RBRACK ? 0 : (uint32_t)parse_const_expr());
+        expect_tok(TOK_RBRACK, "']' in type name");
+        if (peek_kind() == TOK_LBRACK) {
+            s_pos++;
+            decl_apply_inner(&t, (uint32_t)parse_const_expr());
+            expect_tok(TOK_RBRACK, "']' in type name");
+        }
+    }
     return t;
 }
 
@@ -1298,6 +1310,8 @@ static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
 }
 
 static ExprVal synth_postfix(LVal *out_lv);
+static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev);
+static LVal synth_compound_literal(CType type);
 
 /* Index of the ')' that closes the '(' at `lp`, or 0 if unbalanced. */
 static uint32_t paren_group_close(uint32_t lp) {
@@ -1308,6 +1322,12 @@ static uint32_t paren_group_close(uint32_t lp) {
         else if (tk == TOK_RPAREN && --depth == 0) return q;
     }
     return 0;
+}
+
+static bool is_compound_literal(uint32_t pos) {
+    if (g_cf.tokens[pos].kind != TOK_LPAREN || !is_type_start(pos + 1)) return false;
+    uint32_t close = paren_group_close(pos);
+    return close && g_cf.tokens[close + 1].kind == TOK_LBRACE;
 }
 
 /* Is the parenthesised group at `lp` a lone lvalue chain -- `(*p)`, `(s.f)`,
@@ -1450,7 +1470,12 @@ static ExprVal synth_postfix(LVal *out_lv) {
          * node stream for ordinary `(x) |= y` code (+64 B on the Doom link), and
          * the operators that need an lvalue handle the other cases themselves. */
         uint32_t close = paren_group_close(s_pos);
-        if (close && paren_group_is_lvalue(s_pos) &&
+        if (close && g_cf.tokens[close + 1].kind == TOK_LBRACE && is_type_start(s_pos + 1)) {
+            s_pos++;
+            CType type = parse_type_name();
+            expect_tok(TOK_RPAREN, "')' before compound literal initializer");
+            lv = synth_compound_literal(type);
+        } else if (close && paren_group_is_lvalue(s_pos) &&
             (g_cf.tokens[close + 1].kind == TOK_INC ||
              g_cf.tokens[close + 1].kind == TOK_DEC)) {
             ev = synth_paren_lvalue(&lv);
@@ -1547,7 +1572,10 @@ static ExprVal synth_postfix(LVal *out_lv) {
         cf_die((int)t->line, "unexpected token in expression");
     }
 
-    /* Postfix suffixes: [idx], .field, ->field, ++, -- */
+    return synth_postfix_tail(out_lv, lv, ev);
+}
+
+static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
     for (;;) {
         uint16_t k = peek_kind();
         if (k == TOK_LBRACK) {
@@ -1981,6 +2009,8 @@ static ExprVal synth_unary(void) {
         s_pos++;
         CType target = parse_type_name();
         expect_tok(TOK_RPAREN, "')' after cast");
+        if (peek_kind() == TOK_LBRACE)
+            return synth_postfix_tail(NULL, synth_compound_literal(target), (ExprVal){0});
         ExprVal v = synth_unary();
         if (target.base == TY_VOID && target.ptr_depth == 0 && target.fn_sig == 0) {
             /* `(void)expr;` discards the value but keeps its side effects. */
@@ -1993,7 +2023,8 @@ static ExprVal synth_unary(void) {
 
     if (k == TOK_KW_SIZEOF) {
         s_pos++;
-        if (peek_kind() == TOK_LPAREN && is_type_start(s_pos + 1)) {
+        bool compound = is_compound_literal(s_pos);
+        if (!compound && peek_kind() == TOK_LPAREN && is_type_start(s_pos + 1)) {
             s_pos++;
             CType ty = parse_type_name();
             expect_tok(TOK_RPAREN, "')' after sizeof");
@@ -2001,7 +2032,7 @@ static ExprVal synth_unary(void) {
             return r;
         }
         /* sizeof(expr): evaluate type without side effects by parsing or matching ident */
-        bool has_lp = (peek_kind() == TOK_LPAREN);
+        bool has_lp = peek_kind() == TOK_LPAREN && !compound;
         if (has_lp) s_pos++;
         /* The operand is parsed speculatively and then discarded, so EVERYTHING
          * it allocated has to be rolled back -- not just the nodes.  Restoring
@@ -2013,6 +2044,7 @@ static ExprVal synth_unary(void) {
         uint32_t saved_consts  = g_cf.const_count;
         uint32_t saved_labels  = g_cf.label_count;
         uint16_t saved_locals  = s_cur_core ? s_cur_core->num_locals : 0;
+        uint32_t saved_storage = s_cur_core ? s_cur_core->local_mem_bytes : 0;
         uint16_t save_vw[MAX_LOCALS];
         uint8_t  save_vd[MAX_LOCALS];
         memcpy(save_vw, s_var_wire, sizeof(save_vw));
@@ -2033,7 +2065,10 @@ static ExprVal synth_unary(void) {
         g_cf.node_count  = saved_nodes;   /* discard speculative nodes */
         g_cf.const_count = saved_consts;
         g_cf.label_count = saved_labels;
-        if (s_cur_core) s_cur_core->num_locals = saved_locals;
+        if (s_cur_core) {
+            s_cur_core->num_locals = saved_locals;
+            s_cur_core->local_mem_bytes = saved_storage;
+        }
         memcpy(s_var_wire, save_vw, sizeof(save_vw));
         memcpy(s_var_dirty, save_vd, sizeof(save_vd));
         ExprVal r = { emit_const_int((int64_t)cf_type_size(ty)), make_type(TY_U64) };
@@ -2494,6 +2529,7 @@ static ExprVal synth_assign(void) {
     uint32_t save_pos   = s_pos;
     uint32_t save_nodes = g_cf.node_count;
     uint32_t save_consts = g_cf.const_count;
+    uint32_t save_storage = s_cur_core->local_mem_bytes;
     uint16_t save_vw[MAX_LOCALS];
     uint8_t  save_vd[MAX_LOCALS];
     memcpy(save_vw, s_var_wire, sizeof(save_vw));
@@ -2512,7 +2548,8 @@ static ExprVal synth_assign(void) {
             lv.scale     = 0;
             lv.type      = deref_type(p.type);
         }
-    } else if (peek_kind() == TOK_LPAREN && !is_type_start(s_pos + 1)) {
+    } else if (peek_kind() == TOK_LPAREN &&
+               (!is_type_start(s_pos + 1) || is_compound_literal(s_pos))) {
         /* Parenthesised postfix expression as an assignment target:
          * (a).f = v; / (*pp)->f = v; / (p-1)->v = v;  The generic postfix
          * parser already yields an lvalue for these, but a bare (*p) = v does
@@ -2594,6 +2631,7 @@ static ExprVal synth_assign(void) {
     s_pos            = save_pos;
     g_cf.node_count  = save_nodes;
     g_cf.const_count = save_consts;
+    s_cur_core->local_mem_bytes = save_storage;
     memcpy(s_var_wire, save_vw, sizeof(save_vw));
     memcpy(s_var_dirty, save_vd, sizeof(save_vd));
     return synth_cond();
@@ -2744,27 +2782,36 @@ static void parse_local_arr_init(uint32_t stack_off, CType ty) {
  * caller's saved registers (Doom's S_Start does exactly this with its
  * `int spmus[] = { mus_e3m4, ... }`).  */
 static uint32_t count_brace_elements(void) {
-    if (peek_kind() != TOK_LBRACE) return 0;
-    uint32_t depth = 0, commas = 0;
-    bool any = false, last_comma = false;
-    for (uint32_t i = s_pos; i < g_cf.tok_count; i++) {
-        uint16_t k = g_cf.tokens[i].kind;
-        if (k == TOK_LBRACE) {
-            depth++;
-            if (depth > 1) { any = true; last_comma = false; }
-            continue;
+    uint32_t saved = s_pos;
+    uint32_t index = 0, count = 0;
+    s_pos++;
+    while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
+        if (peek_kind() == TOK_LBRACK) {
+            s_pos++;
+            int64_t designated = parse_const_expr();
+            if (designated < 0 || designated >= UINT32_MAX)
+                cf_die((int)cur_line(), "invalid array designator [%lld]", (long long)designated);
+            index = (uint32_t)designated;
+            expect_tok(TOK_RBRACK, "']' in array designator");
+            expect_tok(TOK_ASSIGN, "'=' after array designator");
         }
-        if (k == TOK_RBRACE) {
-            if (depth == 1) break;
-            depth--;
-            continue;
+        if (index == UINT32_MAX) cf_die((int)cur_line(), "too many array elements");
+        if (++index > count) count = index;
+        uint32_t depth = 0;
+        while (peek_kind() != TOK_EOF) {
+            uint16_t k = peek_kind();
+            if (!depth && (k == TOK_COMMA || k == TOK_RBRACE)) break;
+            if (k == TOK_LPAREN || k == TOK_LBRACK || k == TOK_LBRACE) depth++;
+            else if (k == TOK_RPAREN || k == TOK_RBRACK || k == TOK_RBRACE) {
+                if (!depth) cf_die((int)cur_line(), "unbalanced array initializer");
+                depth--;
+            }
+            s_pos++;
         }
-        if (depth != 1) continue;
-        if (k == TOK_COMMA) { commas++; last_comma = true; }
-        else { any = true; last_comma = false; }
+        if (peek_kind() == TOK_COMMA) s_pos++;
     }
-    if (!any && commas == 0) return 0;
-    return last_comma ? commas : commas + 1;
+    s_pos = saved;
+    return count;
 }
 
 
@@ -2814,6 +2861,37 @@ static void parse_local_struct_init(uint32_t stack_off, CType ty) {
     expect_tok(TOK_RBRACE, "'}'");
 }
 
+static uint32_t reserve_local_storage(CType type) {
+    uint32_t align = cf_type_align(type);
+    uint32_t off = (s_cur_core->local_mem_bytes + align - 1) & ~(align - 1);
+    s_cur_core->local_mem_bytes = off + cf_type_size(type);
+    return off;
+}
+
+static void init_local_aggregate(uint32_t off, CType type) {
+    emit_zero_stack_bytes(off, cf_type_size(type));
+    if (type.is_array) parse_local_arr_init(off, type);
+    else parse_local_struct_init(off, type);
+}
+
+static LVal synth_compound_literal(CType type) {
+    if (type.is_array && !type.array_len) type.array_len = count_brace_elements();
+    uint32_t off = reserve_local_storage(type);
+    uint16_t addr = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
+                              WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)off);
+    LVal lv = { LV_MEM, 0, addr, WIRE_NONE, 0, 0, type };
+    if (type.is_array || ty_is_struct(type)) {
+        init_local_aggregate(off, type);
+    } else {
+        expect_tok(TOK_LBRACE, "'{' in compound literal initializer");
+        ExprVal value = synth_assign();
+        if (peek_kind() == TOK_COMMA) s_pos++;
+        expect_tok(TOK_RBRACE, "'}' after compound literal initializer");
+        emit_mem_store(lv, coerce_wire(value.wire, value.type, type));
+    }
+    return lv;
+}
+
 static void add_local_var(CfStr name, CType ty, bool has_init) {
     if (s_local_count >= MAX_LOCALS) cf_die((int)cur_line(), "too many local variables");
 
@@ -2835,12 +2913,8 @@ static void add_local_var(CfStr name, CType ty, bool has_init) {
 
     bool stack_needed = ty.is_array || ty_is_struct(ty) || is_escaped_name(name);
     if (stack_needed) {
-        uint32_t al = cf_type_align(ty);
-        uint32_t sz = cf_type_size(ty);
-        s_cur_core->local_mem_bytes = (s_cur_core->local_mem_bytes + al - 1) & ~(al - 1);
         v->on_stack  = 1;
-        v->stack_off = s_cur_core->local_mem_bytes;
-        s_cur_core->local_mem_bytes += sz;
+        v->stack_off = reserve_local_storage(ty);
     } else {
         uint16_t slot = s_cur_core->num_locals++;
         if (slot >= MAX_LOCALS) cf_die((int)cur_line(), "Flip-Flop slot overflow");
@@ -2856,13 +2930,7 @@ static void add_local_var(CfStr name, CType ty, bool has_init) {
 
     if (has_init) {
         if (peek_kind() == TOK_LBRACE && (ty.is_array || ty_is_struct(ty))) {
-            /* Zero-initialize aggregate up front so designated/partial initializers leave omitted elements 0! */
-            emit_zero_stack_bytes(v->stack_off, cf_type_size(ty));
-            if (ty.is_array) {
-                parse_local_arr_init(v->stack_off, ty);   /* consumes '{' */
-            } else {
-                parse_local_struct_init(v->stack_off, ty);
-            }
+            init_local_aggregate(v->stack_off, ty);
         } else if (ty.is_array && (ty.base == TY_I8 || ty.base == TY_U8) &&
                    peek_kind() == TOK_STR) {
             /* `char s[] = "..."` copies the bytes; it used to store the
@@ -6125,6 +6193,31 @@ static void record_glob_init(uint32_t off, uint8_t mk, int64_t val) {
 
 static int64_t parse_const_val_for_type(CType ty);
 
+/* Assign storage after the enclosing initializer has established its size. */
+static uint16_t defer_static_literal(void) {
+    if (s_cur_core) cf_die((int)cur_line(), "block-scope compound literal is not a static initializer");
+    if (g_cf.global_count >= MAX_GLOBALS) cf_die((int)cur_line(), "too many global variables");
+    s_pos++;
+    CType type = parse_type_name();
+    expect_tok(TOK_RPAREN, "')' before compound literal initializer");
+    uint16_t id = (uint16_t)g_cf.global_count++;
+    GlobalVar *var = &g_cf.globals[id];
+    memset(var, 0, sizeof(*var));
+    var->is_static = var->has_init = 1;
+    var->type = type;
+    var->data_off = s_pos;
+    s_static_literals[s_static_literal_count++] = id;
+    uint32_t depth = 0;
+    do {
+        uint16_t k = peek_kind();
+        if (k == TOK_EOF) cf_die((int)cur_line(), "unterminated compound literal initializer");
+        if (k == TOK_LBRACE) depth++;
+        if (k == TOK_RBRACE) depth--;
+        s_pos++;
+    } while (depth);
+    return id;
+}
+
 static void parse_glob_scalar_init(uint32_t off, CType ty) {
     /* A char array (struct field or array row) initialized from a literal:
      *   struct { char name[9]; } x = { "E1M1" };
@@ -6150,6 +6243,11 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
             return;
         }
         if (peek_kind() == TOK_AMP) s_pos++;
+        if (is_compound_literal(s_pos)) {
+            uint16_t id = defer_static_literal();
+            record_global_initializer((GlobalInit){off, MEM_I64, INIT_GLOBAL, id, 0});
+            return;
+        }
         if (peek_kind() == TOK_IDENT) {
             CfStr fn = tok_link_name(cur_tok());
             /* A definition in this TU wins over a header's `extern` decl:
@@ -6267,6 +6365,11 @@ static void parse_glob_init_into(uint32_t data_off, CType *ty) {
         for (uint32_t i = 0; i < slen && i < ty->array_len; i++) {
             record_glob_init(data_off + i, MEM_U8, (unsigned char)str[i]);
         }
+    } else if (peek_kind() == TOK_LBRACE) {
+        s_pos++;
+        parse_glob_scalar_init(data_off, *ty);
+        if (peek_kind() == TOK_COMMA) s_pos++;
+        expect_tok(TOK_RBRACE, "'}' after scalar initializer");
     } else {
         parse_glob_scalar_init(data_off, *ty);
     }
@@ -6378,6 +6481,8 @@ void cf_synth_program(void) {
     s_enum_count       = 0;
     s_func_body_count  = 0;
     s_glob_init_count  = 0;
+    s_static_literal_count = 0;
+    s_cur_core = NULL;
     s_static_local_seq = 0;
     s_pos              = 0;
 
@@ -6638,6 +6743,18 @@ void cf_synth_program(void) {
             break;
         }
         expect_tok(TOK_SEMI, "';' after global declaration");
+    }
+
+    for (uint32_t i = 0; i < s_static_literal_count; i++) {
+        GlobalVar *var = &g_cf.globals[s_static_literals[i]];
+        s_pos = var->data_off;
+        uint32_t align = cf_type_align(var->type);
+        var->data_off = (g_cf.data_used + align - 1) & ~(align - 1);
+        parse_glob_init_into(var->data_off, &var->type);
+        var->byte_size = cf_type_size(var->type);
+        if (var->byte_size > DATA_ARENA_SIZE - var->data_off)
+            cf_die((int)cur_line(), "global data arena overflow");
+        g_cf.data_used = var->data_off + var->byte_size;
     }
 
     /* Register undefined function declarations as externs before Pass B. */
