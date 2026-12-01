@@ -47,6 +47,32 @@ static long g_counter;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static jmp_buf g_jb;
 
+#if defined(__CFABRIC__) && defined(__aarch64__)
+static volatile _Atomic(unsigned long) attempts;
+
+static void *count_atomic(void *arg) {
+    for (int i = 0; i < 10000; i++) __atomic_fetch_add(&(attempts), 1, __ATOMIC_RELAXED);
+    return arg;
+}
+
+static int check_atomics(void) {
+    _Atomic signed char narrow;
+    narrow = -3;
+    if (narrow++ != -3 || ++narrow != -1 || (narrow += 2) != 1) return 1;
+    int data[3] = {0, 7, 9};
+    int * _Atomic cursor = data;
+    if (cursor++ != data || *cursor != 7) return 1;
+    unsigned short s;
+    __atomic_store_n(&s, 11, __ATOMIC_RELEASE);
+    if (__atomic_fetch_sub(&s, 2, __ATOMIC_ACQ_REL) != 11 ||
+        __atomic_load_n(&s, __ATOMIC_ACQUIRE) != 9) return 1;
+    pthread_t a, b;
+    if (pthread_create(&a, 0, count_atomic, 0) || pthread_create(&b, 0, count_atomic, 0) ||
+        pthread_join(a, 0) || pthread_join(b, 0)) return 1;
+    return attempts != 20000;
+}
+#endif
+
 static void *bump(void *arg) {
     (void)arg;
     for (int i = 0; i < 1000; i++) {
@@ -61,6 +87,9 @@ static void deep(int n) { if (n == 0) longjmp(g_jb, 77); deep(n - 1); }
 
 int main(void) {
     if (!stdin) return 1;
+#if defined(__CFABRIC__) && defined(__aarch64__)
+    if (check_atomics()) return 1;
+#endif
     const char *path = "cf_hosted_surface.tmp";
     const char *msg = "hello,host";
     size_t len = strlen(msg);

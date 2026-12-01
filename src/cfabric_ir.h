@@ -239,7 +239,8 @@ enum TokKind {
     TOK_CARETEQ,      /* ^= */
     TOK_LSHIFTEQ,     /* <<= */
     TOK_RSHIFTEQ,     /* >>= */
-    TOK_ELLIPSIS      /* ... */
+    TOK_ELLIPSIS,     /* ... */
+    TOK_KW_ATOMIC
 };
 
 /* ============================================================================
@@ -446,8 +447,15 @@ enum NetOp {
 
     OP_LABEL_ADDR,    /* void * address of label imm */
     OP_JMP_IND,       /* jump to the address in in0 */
+    OP_ATOMIC_LD,     /* aux = MemKind, imm = memory order */
+    OP_ATOMIC_ST,
+    OP_ATOMIC_ADD,    /* return the old value */
     OP_COUNT
 };
+
+static inline bool cf_op_is_atomic(uint8_t op) {
+    return op >= OP_ATOMIC_LD && op <= OP_ATOMIC_ADD;
+}
 
 /* ============================================================================
  * Compact C99 Type System Representation
@@ -477,9 +485,15 @@ typedef struct {
                            * `int *p[4]`, both `{pd=1,is_array=1,array_len=4}`) */
     uint8_t  fn_sig;      /* 0 = normal type, 1..MAX_FN_SIGS = fn-ptr sig id + 1 */
     uint8_t  alignment;   /* scalar typedef override, or 0 for natural alignment */
+    uint8_t  atomic_level; /* atomic qualifier at pointer depth + 1, or zero */
     uint32_t array_len;   /* element count when is_array == 1 (supports multi-dim via elem_stride) */
     uint32_t inner_len;   /* 2nd dim length for 2D arrays T[M][N] (0 for 1D) */
 } CType;
+
+enum AtomicOrder {
+    ATOMIC_RELAXED, ATOMIC_CONSUME, ATOMIC_ACQUIRE,
+    ATOMIC_RELEASE, ATOMIC_ACQ_REL, ATOMIC_SEQ_CST,
+};
 
 typedef struct {
     CType   ret_type;

@@ -146,6 +146,19 @@ static CType make_type(uint8_t base) {
     return t;
 }
 
+static bool atomic_object(CType type) {
+    return (!type.is_array || type.ptr_to_arr) && type.atomic_level == type.ptr_depth + 1;
+}
+
+static void qualify_atomic(CType *type) {
+    if (type->atomic_level || type->is_array ||
+        (!type->ptr_depth && (type->base == TY_VOID || type->base >= TY_F32)))
+        cf_die((int)cur_line(), "_Atomic requires a single qualifier on an integer or pointer type");
+    if (g_cf.target_arch != ARCH_ARM64 || (g_cf.cli_flags & CLI_VERILOG))
+        cf_die((int)cur_line(), "atomic objects currently require ARM64");
+    type->atomic_level = type->ptr_depth + 1;
+}
+
 static CType ptr_to(CType t) {
     if (t.is_array) {
         if (t.ptr_to_arr) {
@@ -191,6 +204,7 @@ static CType deref_type(CType t) {
         return t;
     }
     if (t.ptr_depth > 0) {
+        if (atomic_object(t)) t.atomic_level = 0;
         t.ptr_depth--;
         return t;
     }
@@ -802,7 +816,7 @@ static bool is_type_start(uint32_t pos) {
     case TOK_KW_FLOAT: case TOK_KW_DOUBLE: case TOK_KW_STRUCT: case TOK_KW_UNION:
     case TOK_KW_ENUM: case TOK_KW_CONST: case TOK_KW_STATIC: case TOK_KW_EXTERN:
     case TOK_KW_INLINE: case TOK_KW_RESTRICT: case TOK_KW_VOLATILE:
-    case TOK_KW_REGISTER:
+    case TOK_KW_REGISTER: case TOK_KW_ATOMIC:
         return true;
     case TOK_IDENT: {
         CfStr name = tok_name(&g_cf.tokens[pos]);
@@ -827,7 +841,10 @@ static void parse_pointer_stars(CType *type) {
     while (peek_kind() == TOK_STAR) {
         s_pos++;
         type->ptr_depth++;
-        while (is_type_qualifier(peek_kind())) s_pos++;
+        while (is_type_qualifier(peek_kind()) || peek_kind() == TOK_KW_ATOMIC) {
+            if (peek_kind() == TOK_KW_ATOMIC) qualify_atomic(type);
+            s_pos++;
+        }
         if (is_attribute(cur_tok())) parse_attributes(NULL);
     }
 }
@@ -984,7 +1001,8 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
             uint8_t bit_size = 0;
             if (peek_kind() == TOK_COLON) {
                 s_pos++;
-                if (ty_is_ptr_or_arr(ft) || ty_is_struct(ft) || ty_is_float(ft) || ft.base == TY_VOID)
+                if (atomic_object(ft) || ty_is_ptr_or_arr(ft) || ty_is_struct(ft) ||
+                    ty_is_float(ft) || ft.base == TY_VOID)
                     cf_die((int)cur_line(), "bit-field requires an integer type");
                 int64_t width = parse_const_expr();
                 if (width < 0 || width > (ft.base == TY_BOOL ? 1 : (int64_t)cf_type_size(ft) * 8) ||
@@ -1022,6 +1040,8 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
         bool packed = attrs.packed || field->packed;
         uint32_t align = packed ? 1 : cf_type_align(field->type);
         if (field->alignment > align) align = field->alignment;
+        if (atomic_object(field->type) && align < cf_type_align(field->type))
+            cf_die((int)cur_line(), "atomic field requires natural alignment");
         uint64_t field_bits = (uint64_t)cf_type_size(field->type) * 8;
         uint64_t start = is_union ? 0 : bits;
         uint32_t align_bits = align * 8;
@@ -1086,7 +1106,7 @@ static CType parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, Dec
     int  long_cnt = 0;
     bool is_short = false, is_char = false;
     bool is_void = false, is_bool = false, is_float = false, is_double = false;
-    bool got_base = false, named_type = false;
+    bool got_base = false, named_type = false, atomic = false;
     CType res;
 
     for (;;) {
@@ -1098,6 +1118,17 @@ static CType parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, Dec
         }
         if (k == TOK_KW_EXTERN) { if (out_is_extern) *out_is_extern = true; s_pos++; continue; }
         if (k == TOK_KW_STATIC) { if (out_is_static) *out_is_static = true; s_pos++; continue; }
+        if (k == TOK_KW_ATOMIC) {
+            s_pos++;
+            if (peek_kind() == TOK_LPAREN && !got_base && !named_type) {
+                s_pos++;
+                res = parse_type_name();
+                expect_tok(TOK_RPAREN, "')' after _Atomic type");
+                named_type = true;
+            }
+            atomic = true;
+            continue;
+        }
         if (named_type) break;
         if (k == TOK_KW_UNSIGNED) { is_unsigned = true; got_base = true; s_pos++; continue; }
         if (k == TOK_KW_SIGNED || k == TOK_KW_INT) { got_base = true; s_pos++; continue; }
@@ -1161,7 +1192,10 @@ static CType parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, Dec
         break;
     }
 
-    if (named_type) return res;
+    if (named_type) {
+        if (atomic) qualify_atomic(&res);
+        return res;
+    }
     if (!got_base) {
         cf_die((int)cur_line(), "expected type specifier");
     }
@@ -1173,6 +1207,7 @@ static CType parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, Dec
     else if (is_short)  res = make_type(is_unsigned ? TY_U16 : TY_I16);
     else if (long_cnt >= 1) res = make_type(is_unsigned ? TY_U64 : TY_I64);
     else                res = make_type(is_unsigned ? TY_U32 : TY_I32);
+    if (atomic) qualify_atomic(&res);
     return res;
 }
 
@@ -1207,6 +1242,7 @@ static ExprVal synth_unary(void);
 static void    synth_stmt(void);
 static uint32_t reserve_local_storage(CType type, uint8_t requested);
 static uint32_t parse_label_address(void);
+static uint16_t lval_address(LVal lv);
 
 typedef struct {
     uint64_t stack, gr_top, vr_top;
@@ -1282,8 +1318,38 @@ static uint16_t access_bitfield(LVal lv, uint16_t value) {
     return value != WIRE_NONE || ty_is_unsigned(lv.type) ? result : narrow_bitfield(lv, result);
 }
 
+static uint16_t emit_atomic(uint8_t op, CType type, uint16_t addr, uint16_t value, int order) {
+    uint8_t mk = type_to_mem_kind(type);
+    uint16_t wire = emit_node(op, 0, mk, addr, value, WIRE_NONE, order);
+    if (op != OP_ATOMIC_ST && !ty_is_unsigned(type))
+        wire = coerce_wire(wire, make_type(TY_U64), type);
+    return wire;
+}
+
+static ExprVal atomic_update(LVal lv, ExprVal delta, bool subtract, bool return_new) {
+    CType type = lv.type;
+    type.atomic_level = 0;
+    if (!type.ptr_depth && type.base == TY_BOOL)
+        cf_die((int)cur_line(), "atomic arithmetic requires an integer other than _Bool or a pointer");
+    uint16_t step = coerce_wire(delta.wire, delta.type, type.ptr_depth ? make_type(TY_I64) : type);
+    if (type.ptr_depth) {
+        uint32_t stride = cf_type_size(deref_type(type));
+        if (stride != 1)
+            step = emit_node(OP_MUL, FLAG_PURE, 0, step, emit_const_int(stride), WIRE_NONE, 0);
+    }
+    if (subtract) step = emit_node(OP_NEG, FLAG_PURE, 0, step, WIRE_NONE, WIRE_NONE, 0);
+    uint16_t value = emit_atomic(OP_ATOMIC_ADD, type, lval_address(lv), step, ATOMIC_SEQ_CST);
+    if (return_new) {
+        value = emit_node(OP_ADD, FLAG_PURE, 0, value, step, WIRE_NONE, 0);
+        value = coerce_wire(value, make_type(TY_I64), type);
+    }
+    return (ExprVal){value, type};
+}
+
 static uint16_t emit_mem_load(LVal lv) {
     if (lv.kind == LV_BITFIELD) return access_bitfield(lv, WIRE_NONE);
+    if (atomic_object(lv.type))
+        return emit_atomic(OP_ATOMIC_LD, lv.type, lval_address(lv), WIRE_NONE, ATOMIC_SEQ_CST);
     uint8_t mk = type_to_mem_kind(lv.type);
     uint8_t fl = FLAG_PURE | type_wire_flags(lv.type);
     if (mk == MEM_U8 || mk == MEM_U16 || mk == MEM_U32) fl |= FLAG_NONNEG;
@@ -1294,6 +1360,10 @@ static uint16_t emit_mem_load(LVal lv) {
 static void emit_mem_store(LVal lv, uint16_t val_wire) {
     if (lv.kind == LV_BITFIELD) {
         access_bitfield(lv, val_wire);
+        return;
+    }
+    if (atomic_object(lv.type)) {
+        emit_atomic(OP_ATOMIC_ST, lv.type, lval_address(lv), val_wire, ATOMIC_SEQ_CST);
         return;
     }
     uint8_t mk = type_to_mem_kind(lv.type);
@@ -1375,6 +1445,7 @@ static ExprVal lval_to_rval(LVal lv) {
         return ev;
     }
     ev.wire = emit_mem_load(lv);
+    if (atomic_object(ev.type)) ev.type.atomic_level = 0;
     if (lv.kind == LV_BITFIELD && (lv.slot >> 3) < 32 && cf_type_size(lv.type) <= 4)
         ev.type = make_type(TY_I32);
     return ev;
@@ -1869,6 +1940,11 @@ static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
         if (k == TOK_INC || k == TOK_DEC) {
             s_pos++;
             if (lv.kind == LV_NONE) cf_die((int)cur_line(), "lvalue required for postfix ++/--");
+            if (atomic_object(lv.type)) {
+                ev = atomic_update(lv, (ExprVal){emit_const_int(1), make_type(TY_I32)}, k == TOK_DEC, false);
+                lv.kind = LV_NONE;
+                continue;
+            }
             ExprVal old_v = lval_to_rval(lv);
             uint16_t next_w;
             if (ty_is_float(lv.type)) {
@@ -2023,12 +2099,54 @@ static ExprVal synth_va_call(CfStr name, uint32_t line) {
     return (ExprVal){emit_const_int(0), make_type(TY_VOID)};
 }
 
+static ExprVal synth_atomic_builtin(uint8_t op, bool subtract, uint32_t line) {
+    ExprVal pointer = synth_assign();
+    CType type = deref_type(pointer.type);
+    if (g_cf.target_arch != ARCH_ARM64 || (g_cf.cli_flags & CLI_VERILOG) || type.is_array ||
+        (op == OP_ATOMIC_ADD && !type.ptr_depth && type.base == TY_BOOL) ||
+        (!type.ptr_depth && (type.base == TY_VOID || type.base >= TY_F32)))
+        cf_die((int)line, "atomic builtins require an ARM64 integer or pointer object");
+    type.atomic_level = 0;
+    uint16_t value = WIRE_NONE;
+    if (op != OP_ATOMIC_LD) {
+        expect_tok(TOK_COMMA, "',' before atomic value");
+        ExprVal operand = synth_assign();
+        value = coerce_wire(operand.wire, operand.type, type);
+        if (subtract) value = emit_node(OP_NEG, FLAG_PURE, 0, value, WIRE_NONE, WIRE_NONE, 0);
+    }
+    expect_tok(TOK_COMMA, "',' before atomic memory order");
+    ExprVal ordering = synth_assign();
+    expect_tok(TOK_RPAREN, "')' after atomic operation");
+    int order = ATOMIC_SEQ_CST;
+    const Node *n = &g_cf.nodes[ordering.wire];
+    if (n->op == OP_CONST && !(n->flags & FLAG_FLOAT)) {
+        int64_t constant = g_cf.consts[n->imm];
+        if (constant < ATOMIC_RELAXED || constant > ATOMIC_SEQ_CST ||
+            (op == OP_ATOMIC_LD && (constant == ATOMIC_RELEASE || constant == ATOMIC_ACQ_REL)) ||
+            (op == OP_ATOMIC_ST && constant != ATOMIC_RELAXED && constant != ATOMIC_RELEASE &&
+             constant != ATOMIC_SEQ_CST))
+            cf_die((int)line, "invalid atomic memory order");
+        order = (int)constant;
+    }
+    uint16_t wire = emit_atomic(op, type, pointer.wire, value, order);
+    return (ExprVal){wire, op == OP_ATOMIC_ST ? make_type(TY_VOID) : type};
+}
+
 static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
     expect_tok(TOK_LPAREN, "'('");
 
     if (cf_str_eq(name, CF_STR_LIT("va_start")) || cf_str_eq(name, CF_STR_LIT("va_arg")) ||
         cf_str_eq(name, CF_STR_LIT("va_end")) || cf_str_eq(name, CF_STR_LIT("va_copy")))
         return synth_va_call(name, line);
+
+    if (cf_str_eq(name, CF_STR_LIT("__atomic_fetch_add")))
+        return synth_atomic_builtin(OP_ATOMIC_ADD, false, line);
+    if (cf_str_eq(name, CF_STR_LIT("__atomic_fetch_sub")))
+        return synth_atomic_builtin(OP_ATOMIC_ADD, true, line);
+    if (cf_str_eq(name, CF_STR_LIT("__atomic_load_n")))
+        return synth_atomic_builtin(OP_ATOMIC_LD, false, line);
+    if (cf_str_eq(name, CF_STR_LIT("__atomic_store_n")))
+        return synth_atomic_builtin(OP_ATOMIC_ST, false, line);
 
     /* Hardware Math & Bare-Metal Built-in Intrinsics */
     if (cf_str_eq(name, CF_STR_LIT("sqrt")) || cf_str_eq(name, CF_STR_LIT("sqrtf"))) {
@@ -2436,8 +2554,7 @@ static ExprVal synth_unary(void) {
             return r;
         }
         LVal lv = { LV_MEM, 0, p.wire, WIRE_NONE, 0, 0, dt };
-        ExprVal r = { emit_mem_load(lv), dt };
-        return r;
+        return lval_to_rval(lv);
     }
     if (k == TOK_INC || k == TOK_DEC) {
         s_pos++;
@@ -2449,6 +2566,8 @@ static ExprVal synth_unary(void) {
             synth_postfix(&lv);
         }
         if (lv.kind == LV_NONE) cf_die((int)cur_line(), "lvalue required for prefix ++/--");
+        if (atomic_object(lv.type))
+            return atomic_update(lv, (ExprVal){emit_const_int(1), make_type(TY_I32)}, k == TOK_DEC, true);
         ExprVal old_v = lval_to_rval(lv);
         uint16_t next_w;
         if (ty_is_float(lv.type)) {
@@ -2885,6 +3004,11 @@ static ExprVal synth_assign(void) {
         uint16_t aop = peek_kind();
         s_pos++;
         ExprVal rhs = synth_assign();
+        if (atomic_object(lv.type) && aop != TOK_ASSIGN) {
+            if (aop == TOK_PLUSEQ || aop == TOK_MINUSEQ)
+                return atomic_update(lv, rhs, aop == TOK_MINUSEQ, true);
+            cf_die((int)cur_line(), "unsupported atomic compound assignment");
+        }
         if (aop == TOK_ASSIGN && ty_is_struct(lv.type)) {
             emit_struct_copy(lval_address(lv), rhs.wire, cf_type_size(lv.type));
             ExprVal r = { lval_address(lv), lv.type };
@@ -3208,7 +3332,8 @@ static void add_local_var(CfStr name, CType ty, bool has_init, uint8_t alignment
     v->scope_depth = s_scope_depth;
     v->global_idx  = -1;
 
-    bool stack_needed = alignment || ty.is_array || ty_is_struct(ty) || is_escaped_name(name);
+    bool stack_needed = alignment || ty.is_array || ty_is_struct(ty) ||
+                        atomic_object(ty) || is_escaped_name(name);
     if (stack_needed) {
         v->on_stack  = 1;
         v->stack_off = reserve_local_storage(ty, alignment);
@@ -7168,7 +7293,7 @@ void cf_synth_program(void) {
             lv->scope_depth = 0;
             lv->global_idx  = -1;
 
-            if (is_escaped_name(lv->name) || ty_is_struct(pty)) {
+            if (atomic_object(pty) || is_escaped_name(lv->name) || ty_is_struct(pty)) {
                 /* Struct params are passed as the address of the caller's object;
                  * give the callee its own memory copy so field access and writes
                  * are safe and identical to pass-by-value semantics. */

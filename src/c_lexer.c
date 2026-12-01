@@ -1794,6 +1794,7 @@ static uint16_t lookup_keyword(const char *s, size_t len) {
         if (memcmp(s, "sizeof", 6) == 0) return TOK_KW_SIZEOF;
         break;
     case 7:
+        if (memcmp(s, "_Atomic", 7) == 0) return TOK_KW_ATOMIC;
         if (memcmp(s, "typedef", 7) == 0) return TOK_KW_TYPEDEF;
         if (memcmp(s, "default", 7) == 0) return TOK_KW_DEFAULT;
         break;
@@ -1877,6 +1878,12 @@ void cf_lex_and_preprocess(const char *src) {
     }
     if (g_cf.target_arch == ARCH_ARM64) {
         DEFINE_MACRO("__aarch64__", "1");
+        DEFINE_MACRO("__ATOMIC_RELAXED", "0");
+        DEFINE_MACRO("__ATOMIC_CONSUME", "1");
+        DEFINE_MACRO("__ATOMIC_ACQUIRE", "2");
+        DEFINE_MACRO("__ATOMIC_RELEASE", "3");
+        DEFINE_MACRO("__ATOMIC_ACQ_REL", "4");
+        DEFINE_MACRO("__ATOMIC_SEQ_CST", "5");
     } else if (g_cf.target_arch == ARCH_RV64) {
         DEFINE_MACRO("__riscv", "1");
         DEFINE_MACRO("__riscv_xlen", "64");

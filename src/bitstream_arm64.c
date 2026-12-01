@@ -454,6 +454,35 @@ static void emit_arm_mem_op(bool is_store, uint8_t mk, uint32_t val_reg,
     emit32(opc | (uimm12 << 10) | (addr << 5) | val_reg);
 }
 
+static void emit_arm_atomic(const Node *n) {
+    uint32_t base = load_int_op(n->in0, 17);
+    uint32_t bytes = cf_mem_width(n->aux);
+    uint32_t size = (bytes == 8 ? 3u : bytes == 4 ? 2u : bytes == 2 ? 1u : 0u) << 30;
+    bool acquire = n->imm != ATOMIC_RELAXED && n->imm != ATOMIC_RELEASE;
+    bool release = n->imm >= ATOMIC_RELEASE;
+    if (n->op == OP_ATOMIC_LD) {
+        uint32_t dest = dst_int_reg(n, 8);
+        if (acquire) emit32(size | 0x08dffc00u | (base << 5) | dest); /* ldar */
+        else emit_arm_mem_op(false, n->aux, dest, base, WIRE_NONE, 0, 0);
+        store_int_dst(n, dest);
+        return;
+    }
+    uint32_t value = load_int_op(n->in1, 7);
+    if (n->op == OP_ATOMIC_ST) {
+        if (release) emit32(size | 0x089ffc00u | (base << 5) | value); /* stlr */
+        else emit_arm_mem_op(true, n->aux, value, base, WIRE_NONE, 0, 0);
+        return;
+    }
+    /* Keep the retry loop free of spills and preserve operands across retries. */
+    emit32(size | 0x085f7c00u | (acquire ? 0x8000u : 0) | (base << 5) | 8u); /* ldxr/ldaxr */
+    emit32((bytes == 8 ? 0x8b000000u : 0x0b000000u) | (value << 16) | (8u << 5) | 16u);
+    emit32(size | 0x08007c00u | (release ? 0x8000u : 0) | (base << 5) | 16u); /* stxr/stlxr w0 */
+    emit32(0x35ffffa0u); /* cbnz w0, back 12 bytes */
+    uint32_t dest = dst_int_reg(n, 8);
+    a_mov_reg(dest, 8);
+    store_int_dst(n, dest);
+}
+
 static void emit_one_core_arm64(IPCore *core) {
     core->jit_offset = s_off;
 
@@ -1050,6 +1079,9 @@ static void emit_one_core_arm64(IPCore *core) {
         }
 
         /* --- Addresses & Typed Memory --- */
+        case OP_ATOMIC_LD: case OP_ATOMIC_ST: case OP_ATOMIC_ADD:
+            emit_arm_atomic(n);
+            break;
         case OP_LABEL_ADDR: {
             uint32_t rd = dst_int_reg(n, 8);
             if (g_cf.cli_flags & CLI_HOSTED) {

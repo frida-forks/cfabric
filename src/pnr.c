@@ -91,6 +91,7 @@ static bool op_produces_value(uint8_t op) {
     case OP_NOP:
     case OP_FFLOP_WR:
     case OP_MEM_ST:
+    case OP_ATOMIC_ST:
     case OP_VSTORE:
     case OP_LABEL:
     case OP_JMP:

@@ -251,7 +251,7 @@ static bool is_barrier_op(uint8_t op) {
     return op == OP_LABEL || op == OP_JMP || op == OP_JMP_IND || op == OP_BRZ || op == OP_BRNZ ||
            op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP ||
            op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_EXTERN_CALL ||
-           op == OP_CALL_IND || op == OP_RET;
+           op == OP_CALL_IND || op == OP_RET || cf_op_is_atomic(op);
 }
 
 static bool is_vn_eligible(uint8_t op, uint8_t flags) {
@@ -415,7 +415,8 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
         }
         prev_uncond_term = false;
 
-        if (op == OP_POKE8 || op == OP_POKE32 || op == OP_POKE64 || op == OP_VSTORE) {
+        if (op == OP_POKE8 || op == OP_POKE32 || op == OP_POKE64 || op == OP_VSTORE ||
+            cf_op_is_atomic(op)) {
             lc_cnt = 0;
         } else if (op == OP_MEM_ST) {
             /* Only evict load-cache entries that might alias this store! */
@@ -1049,6 +1050,7 @@ static void pass_dsp_fusion(uint32_t start, uint32_t end) {
 static bool is_side_effect_root(uint8_t op) {
     switch (op) {
     case OP_MEM_ST:
+    case OP_ATOMIC_LD: case OP_ATOMIC_ST: case OP_ATOMIC_ADD:
     case OP_VSTORE:
     case OP_LABEL:
     case OP_JMP:
@@ -2562,7 +2564,8 @@ static bool pass_licm(IPCore *core) {
                 lp->has_call = true;
                 lp->has_mem_st = true;
             }
-            if (kn->op == OP_MEM_ST || kn->op == OP_VSTORE || kn->op == OP_POKE8 || kn->op == OP_POKE32 || kn->op == OP_POKE64) {
+            if (kn->op == OP_MEM_ST || kn->op == OP_VSTORE || cf_op_is_atomic(kn->op) ||
+                kn->op == OP_POKE8 || kn->op == OP_POKE32 || kn->op == OP_POKE64) {
                 lp->has_mem_st = true;
             }
         }
