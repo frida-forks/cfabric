@@ -70,6 +70,23 @@ def differential_cases():
         }
     """
 
+    out["variadic_macros"] = """
+        #include <stdio.h>
+        #define VALUE 13
+        #define PRINT(...) printf(__VA_ARGS__)
+        #define FORWARD(fmt, ...) PRINT(fmt, __VA_ARGS__)
+        #define OPTIONAL(fmt, ...) printf(fmt, ## __VA_ARGS__)
+        #define STRINGIFY(...) #__VA_ARGS__
+        int main(void) {
+            FORWARD("%d %d %d\\n", VALUE, (1, 2), 3);
+            OPTIONAL("empty\\n");
+            OPTIONAL("%d\\n", VALUE);
+            PRINT("%s\\n", STRINGIFY(a, b));
+            PRINT("%s\\n", STRINGIFY());
+            return 0;
+        }
+    """
+
     # C1: >128 simultaneously-live flip-flops in a loop.  The liveness bitsets
     # were only 128 bits wide while MAX_LOCALS is 512, so slot >=128 indexed
     # one word past the end and corrupted the neighbouring basic block.

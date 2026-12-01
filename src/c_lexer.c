@@ -143,6 +143,7 @@ typedef struct {
     size_t   body_off;  /* into s_macro_text when body.ptr is NULL */
     MacroParam params[MAX_MACRO_PARAMS];
     int8_t   num_params; /* -1 = object-like, 0..16 = function-like */
+    bool     variadic;
 } MacroDef;
 
 /* Bodies from rewritten lines and uncached headers outlive their scratch buffers. */
@@ -245,7 +246,8 @@ static int find_macro(CfStr name) {
     return -1;
 }
 
-static void define_macro(CfStr name, CfStr body, const CfStr *params, int nparams, bool stable) {
+static void define_macro(CfStr name, CfStr body, const CfStr *params, int nparams,
+                         bool variadic, bool stable) {
     if (!name.len) return;
     if (name.len > sizeof(s_macros[0].name))
         cf_die(0, "macro name too long (%zu bytes, max %zu)", name.len, sizeof(s_macros[0].name));
@@ -267,13 +269,14 @@ static void define_macro(CfStr name, CfStr body, const CfStr *params, int nparam
         m->body.ptr = NULL;
     }
     m->num_params = (int8_t)nparams;
+    m->variadic = variadic;
     for (int i = 0; i < nparams; i++) {
         memcpy(m->params[i].text, params[i].ptr, params[i].len);
         m->params[i].len = (uint8_t)params[i].len;
     }
 }
 
-#define DEFINE_MACRO(name, body) define_macro(CF_STR_LIT(name), CF_STR_LIT(body), NULL, -1, true)
+#define DEFINE_MACRO(name, body) define_macro(CF_STR_LIT(name), CF_STR_LIT(body), NULL, -1, false, true)
 
 static void macro_index_unlink(uint32_t idx) {
     uint32_t b = macro_def_bucket(&s_macros[idx]);
@@ -864,6 +867,7 @@ static bool is_pp_space(char c) {
 }
 
 static int macro_param_index(const MacroDef *m, CfStr name) {
+    if (m->variadic && cf_str_eq(name, CF_STR_LIT("__VA_ARGS__"))) return m->num_params;
     for (int i = 0; i < m->num_params; i++) {
         const MacroParam *p = &m->params[i];
         if (cf_str_eq(cf_str(p->text, p->len), name)) return i;
@@ -880,13 +884,13 @@ static const char *macro_args(const char *p, const char *end, const MacroDef *m,
             p = skip_quoted(p, end);
             continue;
         }
-        if (depth == 0 && (*p == ',' || *p == ')')) {
+        if (depth == 0 && (*p == ')' || (*p == ',' && (!m->variadic || *nargs < m->num_params)))) {
             const char *tail = p;
             while (start < tail && is_pp_space(*start)) start++;
             while (tail > start && is_pp_space(tail[-1])) tail--;
             CfStr arg = cf_str_between(start, tail);
             if (*p == ',' || *nargs || arg.len || m->num_params > 0) {
-                if (*nargs >= MAX_MACRO_PARAMS)
+                if (*nargs >= MAX_MACRO_PARAMS + m->variadic)
                     cf_die(0, "too many macro arguments (max %d)", MAX_MACRO_PARAMS);
                 args[(*nargs)++] = arg;
             }
@@ -932,6 +936,14 @@ static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args,
             while (out->len && is_pp_space(out->data[out->len - 1])) out->len--;
             p += 2;
             while (p < end && is_pp_space(*p)) p++;
+            /* GNU , ## __VA_ARGS__ elides the comma only for an omitted pack. */
+            CfStr pack = CF_STR_LIT("__VA_ARGS__");
+            if (m->variadic && out->len && out->data[out->len - 1] == ',' &&
+                (size_t)(end - p) >= pack.len && !memcmp(p, pack.ptr, pack.len) &&
+                (p + pack.len == end || !is_ident_char(p[pack.len]))) {
+                if (nargs == m->num_params) out->len--;
+                else pp_append(out, CF_STR_LIT(" "));
+            }
             segment = p;
         } else if (*p == '#' || is_ident_start(*p)) {
             bool stringify = *p == '#';
@@ -942,8 +954,8 @@ static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args,
             const char *id = p;
             while (p < end && is_ident_char(*p)) p++;
             int idx = macro_param_index(m, cf_str_between(id, p));
-            if (idx >= 0 && idx < nargs) {
-                CfStr arg = args[idx];
+            if (idx >= 0 && (idx < nargs || (m->variadic && idx == m->num_params))) {
+                CfStr arg = idx < nargs ? args[idx] : CF_STR_LIT("");
                 if (!stringify && start == body.ptr && p == end) return arg;
                 pp_append(out, cf_str_between(segment, start));
                 if (stringify) stringify_arg(out, arg);
@@ -991,7 +1003,7 @@ static void expand_to_buf(CfStr input, int exp_depth, PpBuffer *out) {
                 const char *q = p;
                 while (q < end && is_pp_space(*q)) q++;
                 if (q < end && *q == '(') {
-                    CfStr args[MAX_MACRO_PARAMS];
+                    CfStr args[MAX_MACRO_PARAMS + 1];
                     int nargs = 0;
                     p = macro_args(q + 1, end, m, args, &nargs);
                     CfStr text = substitute_macro(m, body, args, nargs, &s_substitutions[exp_depth]);
@@ -1507,18 +1519,27 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
                 CfStr name = cf_str_clip(cf_str_between(id, q), sizeof(s_macros[0].name));
                 CfStr params[MAX_MACRO_PARAMS];
                 int nparams = -1;
+                bool variadic = false;
                 if (q < end && *q == '(') {
                     nparams = 0;
                     q++;
                     while (q < end && *q != ')') {
                         while (q < end && (is_pp_space(*q) || *q == ',')) q++;
                         if (q == end || *q == ')') break;
+                        if (end - q >= 3 && !memcmp(q, "...", 3)) {
+                            q += 3;
+                            while (q < end && is_pp_space(*q)) q++;
+                            if (q == end || *q != ')')
+                                cf_die(line, "expected ')' after variadic macro parameter");
+                            variadic = true;
+                            break;
+                        }
                         const char *ps = q;
                         while (q < end && is_ident_char(*q)) q++;
-                        if (q > ps && nparams < MAX_MACRO_PARAMS) {
-                            params[nparams++] = cf_str_clip(cf_str_between(ps, q),
-                                                            sizeof(s_macros[0].params[0].text));
-                        }
+                        if (q == ps || nparams == MAX_MACRO_PARAMS)
+                            cf_die(line, "invalid or too many macro parameters (max %d)", MAX_MACRO_PARAMS);
+                        params[nparams++] = cf_str_clip(cf_str_between(ps, q),
+                                                        sizeof(s_macros[0].params[0].text));
                         while (q < end && *q != ',' && *q != ')') q++;
                     }
                     if (q < end && *q == ')') q++;
@@ -1526,7 +1547,7 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
                 while (q < end && is_pp_space(*q)) q++;
                 const char *tail = end;
                 while (tail > q && (is_pp_space(tail[-1]) || tail[-1] == '\r')) tail--;
-                define_macro(name, cf_str_between(q, tail), params, nparams, stable && !scratch->len);
+                define_macro(name, cf_str_between(q, tail), params, nparams, variadic, stable && !scratch->len);
             } else if (active && cf_str_eq(directive, CF_STR_LIT("undef"))) {
                 const char *id = q;
                 while (q < end && is_ident_char(*q)) q++;
@@ -1733,7 +1754,7 @@ void cf_lex_and_preprocess(const char *src) {
      * onto Darwin's (see st_mtim below). */
     for (uint32_t i = 0; i < g_cf.cli_def_count; i++) {
         define_macro(cf_str_cstr(g_cf.cli_defs_name[i]),
-                     cf_str_cstr(g_cf.cli_defs_val[i]), NULL, -1, true);
+                     cf_str_cstr(g_cf.cli_defs_val[i]), NULL, -1, false, true);
     }
 
     if (getenv("CF_JIT_TRACE")) fprintf(stderr, "[step] pp start\n");
