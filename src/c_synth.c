@@ -751,6 +751,18 @@ static bool is_type_start(uint32_t pos) {
 
 static CType parse_type_spec(bool *out_is_extern, bool *out_is_static);
 
+static bool is_type_qualifier(uint16_t kind) {
+    return kind == TOK_KW_CONST || kind == TOK_KW_RESTRICT || kind == TOK_KW_VOLATILE;
+}
+
+static void parse_pointer_stars(CType *type) {
+    while (peek_kind() == TOK_STAR) {
+        s_pos++;
+        type->ptr_depth++;
+        while (is_type_qualifier(peek_kind())) s_pos++;
+    }
+}
+
 static uint8_t register_fn_sig(FnSig sig) {
     for (uint32_t i = 0; i < g_cf.fn_sig_count; i++) {
         if (memcmp(&g_cf.fn_sigs[i], &sig, sizeof(FnSig)) == 0) {
@@ -771,7 +783,7 @@ static bool is_fn_ptr_declarator(void) {
 static bool try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, size_t max_len, CType *out_ty) {
     if (!is_fn_ptr_declarator()) return false;
     s_pos += 2; /* skip '(' '*' */
-    while (peek_kind() == TOK_KW_CONST || peek_kind() == TOK_KW_RESTRICT || peek_kind() == TOK_STAR) {
+    while (is_type_qualifier(peek_kind()) || peek_kind() == TOK_STAR) {
         s_pos++;
     }
     if (out_name) *out_name = (CfStr){0};
@@ -822,11 +834,7 @@ static bool try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, size_t max_len,
         for (;;) {
             if (peek_kind() == TOK_ELLIPSIS) { sig.is_variadic = 1; s_pos++; break; }
             CType pt = parse_type_spec(NULL, NULL);
-            while (peek_kind() == TOK_STAR) {
-                s_pos++;
-                pt.ptr_depth++;
-                while (peek_kind() == TOK_KW_CONST || peek_kind() == TOK_KW_RESTRICT) s_pos++;
-            }
+            parse_pointer_stars(&pt);
             if (is_fn_ptr_declarator()) {
                 CType fpt;
                 try_parse_fn_ptr_decl(pt, NULL, 0, &fpt);
@@ -883,11 +891,7 @@ static void parse_struct_body(int sid, bool is_union) {
         CType fbase = parse_type_spec(NULL, NULL);
         for (;;) {
             CType ft = fbase;
-            while (peek_kind() == TOK_STAR) {
-                s_pos++;
-                ft.ptr_depth++;
-                while (peek_kind() == TOK_KW_CONST || peek_kind() == TOK_KW_RESTRICT) s_pos++;
-            }
+            parse_pointer_stars(&ft);
             CfStr fname;
             if (is_fn_ptr_declarator()) {
                 CType fpt;
@@ -966,28 +970,27 @@ static CType parse_type_spec(bool *out_is_extern, bool *out_is_static) {
     if (out_is_extern) *out_is_extern = false;
     if (out_is_static) *out_is_static = false;
 
-    bool is_unsigned = false, is_signed = false;
+    bool is_unsigned = false;
     int  long_cnt = 0;
-    bool is_short = false, is_char = false, is_int = false;
+    bool is_short = false, is_char = false;
     bool is_void = false, is_bool = false, is_float = false, is_double = false;
-    bool got_base = false;
-    CType res = make_type(TY_I32);
+    bool got_base = false, named_type = false;
+    CType res;
 
     for (;;) {
         uint16_t k = peek_kind();
-        if (k == TOK_KW_CONST || k == TOK_KW_INLINE || k == TOK_KW_RESTRICT || k == TOK_KW_VOLATILE ||
-            k == TOK_KW_REGISTER) {
+        if (is_type_qualifier(k) || k == TOK_KW_INLINE || k == TOK_KW_REGISTER) {
             s_pos++;
             continue;
         }
         if (k == TOK_KW_EXTERN) { if (out_is_extern) *out_is_extern = true; s_pos++; continue; }
         if (k == TOK_KW_STATIC) { if (out_is_static) *out_is_static = true; s_pos++; continue; }
+        if (named_type) break;
         if (k == TOK_KW_UNSIGNED) { is_unsigned = true; got_base = true; s_pos++; continue; }
-        if (k == TOK_KW_SIGNED)   { is_signed   = true; got_base = true; s_pos++; continue; }
+        if (k == TOK_KW_SIGNED || k == TOK_KW_INT) { got_base = true; s_pos++; continue; }
         if (k == TOK_KW_SHORT)    { is_short    = true; got_base = true; s_pos++; continue; }
         if (k == TOK_KW_LONG)     { long_cnt++;         got_base = true; s_pos++; continue; }
         if (k == TOK_KW_CHAR)     { is_char     = true; got_base = true; s_pos++; continue; }
-        if (k == TOK_KW_INT)      { is_int      = true; got_base = true; s_pos++; continue; }
         if (k == TOK_KW_VOID)     { is_void     = true; got_base = true; s_pos++; continue; }
         if (k == TOK_KW_BOOL)     { is_bool     = true; got_base = true; s_pos++; continue; }
         if (k == TOK_KW_FLOAT)    { is_float    = true; got_base = true; s_pos++; continue; }
@@ -1016,14 +1019,18 @@ static CType parse_type_spec(bool *out_is_extern, bool *out_is_static) {
             if (peek_kind() == TOK_LBRACE) {
                 parse_struct_body(sid, is_union);
             }
-            return make_type((uint8_t)(TY_STRUCT_BASE + sid));
+            res = make_type((uint8_t)(TY_STRUCT_BASE + sid));
+            named_type = true;
+            continue;
         }
 
         if (k == TOK_KW_ENUM && !got_base) {
             s_pos++;
             if (peek_kind() == TOK_IDENT) s_pos++;
             if (peek_kind() == TOK_LBRACE) parse_enum_body();
-            return make_type(TY_I32);
+            res = make_type(TY_I32);
+            named_type = true;
+            continue;
         }
 
         if (k == TOK_IDENT && !got_base) {
@@ -1031,13 +1038,15 @@ static CType parse_type_spec(bool *out_is_extern, bool *out_is_static) {
             int td = find_symbol(SYM_TYPEDEF, name);
             if (td >= 0) {
                 s_pos++;
-                return s_typedefs[td];
+                res = s_typedefs[td];
+                named_type = true;
+                continue;
             }
         }
         break;
     }
 
-    (void)is_signed; (void)is_int;
+    if (named_type) return res;
     if (!got_base) {
         cf_die((int)cur_line(), "expected type specifier");
     }
@@ -1054,11 +1063,7 @@ static CType parse_type_spec(bool *out_is_extern, bool *out_is_static) {
 
 static CType parse_type_name(void) {
     CType t = parse_type_spec(NULL, NULL);
-    while (peek_kind() == TOK_STAR) {
-        s_pos++;
-        t.ptr_depth++;
-        while (peek_kind() == TOK_KW_CONST || peek_kind() == TOK_KW_RESTRICT) s_pos++;
-    }
+    parse_pointer_stars(&t);
     if (is_fn_ptr_declarator()) {
         CType fpt;
         try_parse_fn_ptr_decl(t, NULL, 0, &fpt);
@@ -1723,7 +1728,6 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
         /* va_arg(ap, T): load T at ap, then advance by one 8-byte slot. */
         expect_tok(TOK_COMMA, "',' before the va_arg type");
         CType ty = parse_type_name();
-        while (peek_kind() == TOK_STAR) { s_pos++; ty.ptr_depth++; }
         expect_tok(TOK_RPAREN, "')' after va_arg");
         ExprVal cur = lval_to_rval(ap_lv);
         LVal val_lv = { LV_MEM, 0, cur.wire, WIRE_NONE, 0, 0, ty };
@@ -2916,11 +2920,7 @@ static void synth_local_decl(void) {
     }
     for (;;) {
         CType ty = base;
-        while (peek_kind() == TOK_STAR) {
-            s_pos++;
-            ty.ptr_depth++;
-            while (peek_kind() == TOK_KW_CONST || peek_kind() == TOK_KW_RESTRICT) s_pos++;
-        }
+        parse_pointer_stars(&ty);
         CfStr name;
         if (is_fn_ptr_declarator()) {
             CType fpt;
@@ -2954,7 +2954,7 @@ static void synth_local_decl(void) {
                     if (peek_kind() != TOK_COMMA) break;
                     s_pos++;
                     ty = base;
-                    while (peek_kind() == TOK_STAR) { s_pos++; ty.ptr_depth++; }
+                    parse_pointer_stars(&ty);
                     if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected extern name");
                     name = tok_name(cur_tok());
                     s_pos++;
@@ -2976,7 +2976,7 @@ static void synth_local_decl(void) {
                     for (;;) {
                         if (peek_kind() == TOK_ELLIPSIS) { va = true; s_pos++; break; }
                         CType pt = parse_type_spec(NULL, NULL);
-                        while (peek_kind() == TOK_STAR) { s_pos++; pt.ptr_depth++; }
+                        parse_pointer_stars(&pt);
                         if (np < 16) ptys[np++] = pt;
                         if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
                         break;
@@ -6317,7 +6317,7 @@ static void parse_typedef_decl(void) {
     uint8_t alignment = parse_typedef_alignment(0);
     CType base = parse_type_spec(NULL, NULL);
     alignment = parse_typedef_alignment(alignment);
-    while (peek_kind() == TOK_STAR) { s_pos++; base.ptr_depth++; }
+    parse_pointer_stars(&base);
     CfStr alias;
     if (is_fn_ptr_declarator()) {
         CType fpt;
@@ -6396,11 +6396,7 @@ void cf_synth_program(void) {
         }
 
         CType ty = base;
-        while (peek_kind() == TOK_STAR) {
-            s_pos++;
-            ty.ptr_depth++;
-            while (peek_kind() == TOK_KW_CONST || peek_kind() == TOK_KW_RESTRICT) s_pos++;
-        }
+        parse_pointer_stars(&ty);
         CfStr name;
         bool is_fn_ptr_var = false;
         if (is_fn_ptr_declarator()) {
@@ -6428,11 +6424,7 @@ void cf_synth_program(void) {
                 for (;;) {
                     if (peek_kind() == TOK_ELLIPSIS) { is_va = true; s_pos++; break; }
                     CType pt = parse_type_spec(NULL, NULL);
-                    while (peek_kind() == TOK_STAR) {
-                        s_pos++;
-                        pt.ptr_depth++;
-                        while (peek_kind() == TOK_KW_CONST || peek_kind() == TOK_KW_RESTRICT) s_pos++;
-                    }
+                    parse_pointer_stars(&pt);
                     if (nparams >= 16) cf_die((int)cur_line(), "too many parameters (max 16)");
                     pnames[nparams] = (CfStr){0};
                     if (is_fn_ptr_declarator()) {
@@ -6572,7 +6564,7 @@ void cf_synth_program(void) {
                 if (peek_kind() == TOK_COMMA) {
                     s_pos++;
                     ty = base;
-                    while (peek_kind() == TOK_STAR) { s_pos++; ty.ptr_depth++; }
+                    parse_pointer_stars(&ty);
                     if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected global name");
                     name = tok_link_name(cur_tok());
                     s_pos++;
@@ -6623,7 +6615,7 @@ void cf_synth_program(void) {
             if (peek_kind() == TOK_COMMA) {
                 s_pos++;
                 ty = base;
-                while (peek_kind() == TOK_STAR) { s_pos++; ty.ptr_depth++; }
+                parse_pointer_stars(&ty);
                 if (is_fn_ptr_declarator()) {
                     CType fpt;
                     try_parse_fn_ptr_decl(ty, &name, LINK_NAME_MAX, &fpt);

@@ -54,6 +54,22 @@ def oracle(path, td, tag):
 def differential_cases():
     out = {}
 
+    out["postfix_qualifiers"] = """
+        #include <stdio.h>
+        typedef struct Value { int n; } Value;
+        typedef Value const *volatile ValuePtr;
+        enum Count { COUNT = 7 };
+        int read_value(struct Value const *v) { return v->n; }
+        int main(void) {
+            Value value = { COUNT };
+            ValuePtr p = &value;
+            enum Count const count = COUNT;
+            int (*volatile read)(Value const *) = read_value;
+            printf("%d %d\\n", read(p), count);
+            return 0;
+        }
+    """
+
     # C1: >128 simultaneously-live flip-flops in a loop.  The liveness bitsets
     # were only 128 bits wide while MAX_LOCALS is 512, so slot >=128 indexed
     # one word past the end and corrupted the neighbouring basic block.
