@@ -153,6 +153,30 @@ def differential_cases():
         }
     """
 
+    out["bit_fields"] = """
+        #include <stdio.h>
+        struct Bits { char pre; unsigned : 3; _Bool yes : 1; signed n : 5;
+                      unsigned : 0; unsigned u : 6; char post; };
+        struct __attribute__((packed)) Wide { unsigned a : 3; unsigned long b : 64; char c; };
+        union Word { unsigned bit : 3; unsigned raw; };
+        static struct Bits g = { .pre = 'g', .yes = 7, .n = -13, .u = 22, .post = 'h' };
+        static struct Wide large = { 7, 0xabcdef0123456789UL, 'A' };
+        int main(void) {
+            struct Bits x = { 'x', 1, -3, 10, 'y' };
+            int n = ++x.n;
+            x.u += 7;
+            x.yes = 4;
+            large.b ^= 0x1000000000000001UL;
+            union Word w = { .raw = 0xff };
+            int changed = (w.bit = x.u);
+            printf("%zu/%zu %td %d %d %d %c %d\\n", sizeof(x), _Alignof(struct Bits),
+                   (char *)&x.post - (char *)&x, x.yes, n, x.u, x.post, changed);
+            printf("%d %d %u %u %zu %u %lx %c\\n",
+                   g.yes, g.n, g.u, w.raw, sizeof(large), large.a, large.b, large.c);
+            return 0;
+        }
+    """
+
     # C1: >128 simultaneously-live flip-flops in a loop.  The liveness bitsets
     # were only 128 bits wide while MAX_LOCALS is 512, so slot >=128 indexed
     # one word past the end and corrupted the neighbouring basic block.

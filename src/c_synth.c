@@ -46,11 +46,11 @@ typedef struct {
     CType    type;
 } ExprVal;
 
-enum LValKind { LV_NONE = 0, LV_FLOP, LV_MEM };
+enum LValKind { LV_NONE = 0, LV_FLOP, LV_MEM, LV_BITFIELD };
 
 typedef struct {
     int      kind;
-    int      slot;         /* LV_FLOP: local Flip-Flop slot */
+    int      slot;         /* LV_FLOP: local slot; LV_BITFIELD: width << 3 | shift */
     uint16_t addr_wire;    /* LV_MEM: base address wire */
     uint16_t idx_wire;     /* LV_MEM: optional index wire or WIRE_NONE */
     int32_t  offset;       /* LV_MEM: constant byte offset */
@@ -948,6 +948,7 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
     StructDef *sd = &g_cf.structs[sid];
     sd->num_fields = 0;
     sd->size  = 0;
+    bool have_named = false;
 
     expect_tok(TOK_LBRACE, "'{' in struct/union");
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
@@ -955,14 +956,13 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
         for (;;) {
             CType ft = fbase;
             parse_pointer_stars(&ft);
-            CfStr fname;
+            CfStr fname = {0};
             bool flexible = false;
             if (is_fn_ptr_declarator()) {
                 CType fpt;
                 try_parse_fn_ptr_decl(ft, &fname, SHORT_NAME_MAX, &fpt);
                 ft = fpt;
-            } else {
-                if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected struct/union field name");
+            } else if (peek_kind() == TOK_IDENT) {
                 fname = tok_name(cur_tok());
                 s_pos++;
                 if (peek_kind() == TOK_LBRACK) {
@@ -978,14 +978,29 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
                     }
                 }
             }
+            uint8_t bit_size = 0;
+            if (peek_kind() == TOK_COLON) {
+                s_pos++;
+                if (ty_is_ptr_or_arr(ft) || ty_is_struct(ft) || ty_is_float(ft) || ft.base == TY_VOID)
+                    cf_die((int)cur_line(), "bit-field requires an integer type");
+                int64_t width = parse_const_expr();
+                if (width < 0 || width > (ft.base == TY_BOOL ? 1 : (int64_t)cf_type_size(ft) * 8) ||
+                    (!width && fname.len))
+                    cf_die((int)cur_line(), "invalid bit-field width %lld", (long long)width);
+                bit_size = (uint8_t)(width + 1);
+            } else if (!fname.len) {
+                cf_die((int)cur_line(), "expected struct/union field name");
+            }
             DeclAttributes field = {0};
             parse_attributes(&field);
-            if (flexible && (is_union || !sd->num_fields || peek_kind() != TOK_SEMI ||
+            if (flexible && (is_union || !have_named || peek_kind() != TOK_SEMI ||
                              g_cf.tokens[s_pos + 1].kind != TOK_RBRACE))
                 cf_die((int)cur_line(), "flexible array must be the last member of a struct with another named member");
+            if (fname.len) have_named = true;
             if (sd->num_fields >= MAX_STRUCT_FIELDS) cf_die((int)cur_line(), "too many struct/union fields");
             sd->fields[sd->num_fields++] = (StructField){
                 .name = fname, .type = ft, .alignment = field.alignment, .packed = field.packed,
+                .bit_size = bit_size,
             };
 
             if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
@@ -996,22 +1011,41 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
     expect_tok(TOK_RBRACE, "'}' after struct/union body");
     parse_attributes(&attrs);
 
-    uint32_t size = 0;
+    uint64_t bits = 0;
+    bool align_unnamed = g_cf.target_arch == ARCH_ARM64 && !CF_ABI_DARWIN;
     sd->align = attrs.alignment ? attrs.alignment : 1;
     for (uint16_t i = 0; i < sd->num_fields; i++) {
         StructField *field = &sd->fields[i];
-        uint32_t align = attrs.packed || field->packed ? 1 : cf_type_align(field->type);
+        bool packed = attrs.packed || field->packed;
+        uint32_t align = packed ? 1 : cf_type_align(field->type);
         if (field->alignment > align) align = field->alignment;
-        uint32_t bytes = cf_type_size(field->type);
-        if (align > sd->align) sd->align = align;
-        if (is_union) {
-            if (bytes > size) size = bytes;
+        uint64_t field_bits = (uint64_t)cf_type_size(field->type) * 8;
+        uint64_t start = is_union ? 0 : bits;
+        uint32_t align_bits = align * 8;
+        if (field->name.len || align_unnamed) {
+            if (align > sd->align) sd->align = align;
+        }
+        if (field->bit_size) {
+            unsigned width = field->bit_size - 1;
+            if (!width) align_bits = cf_type_align(field->type) * 8;
+            if (!width || field->alignment || (!packed && (start % align_bits) + width > field_bits))
+                start = (start + align_bits - 1) & ~((uint64_t)align_bits - 1);
+            if (!is_union || packed || !width) field_bits = width;
         } else {
-            field->offset = (size + align - 1) & ~(align - 1);
-            size = field->offset + bytes;
+            start = (start + align_bits - 1) & ~((uint64_t)align_bits - 1);
+        }
+        field->offset = (uint32_t)(start / 8);
+        field->bit_shift = (uint8_t)(start % 8);
+        uint64_t end = start + field_bits;
+        if (is_union) {
+            if (end > bits) bits = end;
+        } else {
+            bits = end;
         }
     }
-    sd->size = (size + sd->align - 1) & ~(sd->align - 1);
+    uint64_t size = ((bits + 7) / 8 + sd->align - 1) & ~((uint64_t)sd->align - 1);
+    if (size > UINT32_MAX) cf_die((int)cur_line(), "record type is too large");
+    sd->size = (uint32_t)size;
     if (sd->size == 0) sd->size = 1;
     sd->defined = 1;
 }
@@ -1169,7 +1203,68 @@ static ExprVal synth_cond(void);
 static ExprVal synth_unary(void);
 static void    synth_stmt(void);
 
+static uint64_t bit_mask(unsigned bits) {
+    return UINT64_MAX >> (64 - bits);
+}
+
+static uint16_t mask_wire(uint16_t wire, uint64_t mask) {
+    if (mask == UINT64_MAX) return wire;
+    return emit_node(OP_AND, FLAG_PURE, 0, wire, emit_const_int((int64_t)mask), WIRE_NONE, 0);
+}
+
+static uint16_t narrow_bitfield(LVal lv, uint16_t wire) {
+    unsigned width = (unsigned)lv.slot >> 3;
+    if (ty_is_unsigned(lv.type)) return mask_wire(wire, bit_mask(width));
+    if (width == 64) return wire;
+    wire = emit_node(OP_SHL_IMM, FLAG_PURE, 64 - width, wire, WIRE_NONE, WIRE_NONE, 0);
+    return emit_node(OP_ASR_IMM, FLAG_PURE, 64 - width, wire, WIRE_NONE, WIRE_NONE, 0);
+}
+
+/* Access only the bytes the field occupies, even at the end of a packed type. */
+static uint16_t access_bitfield(LVal lv, uint16_t value) {
+    unsigned width = (unsigned)lv.slot >> 3;
+    unsigned shift = (unsigned)lv.slot & 7;
+    uint16_t result = WIRE_NONE;
+    for (unsigned done = 0; done < width; shift = 0) {
+        unsigned bytes = (width - done + shift + 7) / 8;
+        unsigned size = bytes >= 8 ? 8 : bytes >= 4 ? 4 : bytes >= 2 ? 2 : 1;
+        unsigned count = size * 8 - shift;
+        if (count > width - done) count = width - done;
+        uint8_t mk = size == 8 ? MEM_I64 : size == 4 ? MEM_U32 : size == 2 ? MEM_U16 : MEM_U8;
+        uint64_t mask = bit_mask(count);
+        bool store = value != WIRE_NONE;
+        uint16_t old = WIRE_NONE;
+        if (!store || count != size * 8)
+            old = emit_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(mk, lv.scale),
+                            lv.addr_wire, lv.idx_wire, WIRE_NONE, lv.offset);
+        if (store) {
+            uint16_t piece = value;
+            if (done) piece = emit_node(OP_LSR_IMM, FLAG_PURE, done, piece, WIRE_NONE, WIRE_NONE, 0);
+            if (old != WIRE_NONE) {
+                piece = mask_wire(piece, mask);
+                if (shift) piece = emit_node(OP_SHL_IMM, FLAG_PURE, shift, piece, WIRE_NONE, WIRE_NONE, 0);
+                old = mask_wire(old, ~(mask << shift));
+                piece = emit_node(OP_OR, FLAG_PURE, 0, old, piece, WIRE_NONE, 0);
+            }
+            emit_node(OP_MEM_ST, 0, MEM_AUX(mk, lv.scale), lv.addr_wire, lv.idx_wire, piece, lv.offset);
+        } else {
+            if (shift) old = emit_node(OP_LSR_IMM, FLAG_PURE, shift, old, WIRE_NONE, WIRE_NONE, 0);
+            if (count + shift < size * 8) old = mask_wire(old, mask);
+            if (done) {
+                old = emit_node(OP_SHL_IMM, FLAG_PURE, done, old, WIRE_NONE, WIRE_NONE, 0);
+                result = emit_node(OP_OR, FLAG_PURE, 0, result, old, WIRE_NONE, 0);
+            } else {
+                result = old;
+            }
+        }
+        lv.offset += size;
+        done += count;
+    }
+    return value != WIRE_NONE || ty_is_unsigned(lv.type) ? result : narrow_bitfield(lv, result);
+}
+
 static uint16_t emit_mem_load(LVal lv) {
+    if (lv.kind == LV_BITFIELD) return access_bitfield(lv, WIRE_NONE);
     uint8_t mk = type_to_mem_kind(lv.type);
     uint8_t fl = FLAG_PURE | type_wire_flags(lv.type);
     if (mk == MEM_U8 || mk == MEM_U16 || mk == MEM_U32) fl |= FLAG_NONNEG;
@@ -1178,6 +1273,10 @@ static uint16_t emit_mem_load(LVal lv) {
 }
 
 static void emit_mem_store(LVal lv, uint16_t val_wire) {
+    if (lv.kind == LV_BITFIELD) {
+        access_bitfield(lv, val_wire);
+        return;
+    }
     uint8_t mk = type_to_mem_kind(lv.type);
     uint8_t fl = type_wire_flags(lv.type);
     emit_node(OP_MEM_ST, fl, MEM_AUX(mk, lv.scale),
@@ -1185,6 +1284,7 @@ static void emit_mem_store(LVal lv, uint16_t val_wire) {
 }
 
 static uint16_t lval_address(LVal lv) {
+    if (lv.kind == LV_BITFIELD) cf_die((int)cur_line(), "cannot take the address of a bit-field");
     if (lv.kind != LV_MEM) {
         cf_die((int)cur_line(), "cannot take address of non-memory expression");
     }
@@ -1201,6 +1301,15 @@ static uint16_t lval_address(LVal lv) {
         addr = emit_node(OP_ADD, FLAG_PURE, 0, addr, c, WIRE_NONE, 0);
     }
     return addr;
+}
+
+static LVal member_lval(const StructField *field, uint16_t base) {
+    LVal lv = {LV_MEM, 0, base, WIRE_NONE, (int32_t)field->offset, 0, field->type};
+    if (field->bit_size) {
+        lv.kind = LV_BITFIELD;
+        lv.slot = ((field->bit_size - 1) << 3) | field->bit_shift;
+    }
+    return lv;
 }
 
 static void emit_struct_copy(uint16_t dst_addr, uint16_t src_addr, uint32_t bytes) {
@@ -1247,6 +1356,8 @@ static ExprVal lval_to_rval(LVal lv) {
         return ev;
     }
     ev.wire = emit_mem_load(lv);
+    if (lv.kind == LV_BITFIELD && (lv.slot >> 3) < 32 && cf_type_size(lv.type) <= 4)
+        ev.type = make_type(TY_I32);
     return ev;
 }
 
@@ -1722,12 +1833,7 @@ static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
                 cf_die((int)cur_line(), "struct '%s' has no field '%.*s'", sd->name, CF_STR_FMT(fname));
             }
 
-            lv.kind      = LV_MEM;
-            lv.addr_wire = base_addr;
-            lv.idx_wire  = WIRE_NONE;
-            lv.offset    = (int32_t)sd->fields[fi].offset;
-            lv.scale     = 0;
-            lv.type      = sd->fields[fi].type;
+            lv = member_lval(&sd->fields[fi], base_addr);
             ev.wire      = WIRE_NONE;
             continue;
         }
@@ -2131,6 +2237,7 @@ static ExprVal synth_unary(void) {
         } else {
             LVal lv;
             ExprVal ev = synth_postfix(&lv);
+            if (lv.kind == LV_BITFIELD) cf_die((int)cur_line(), "sizeof applied to a bit-field");
             ty = (lv.kind != LV_NONE) ? lv.type : ev.type;
         }
         if (has_lp) expect_tok(TOK_RPAREN, "')'");
@@ -2216,7 +2323,7 @@ static ExprVal synth_unary(void) {
         }
         LVal lv;
         synth_postfix(&lv);
-        if (lv.kind != LV_MEM) cf_die((int)cur_line(), "cannot take address of non-lvalue");
+        if (lv.kind == LV_NONE) cf_die((int)cur_line(), "cannot take address of non-lvalue");
         ExprVal r = { lval_address(lv), addr_of_type(lv.type) };
         return r;
     }
@@ -2261,6 +2368,7 @@ static ExprVal synth_unary(void) {
         }
         if (lv.kind == LV_FLOP) write_flop((uint16_t)lv.slot, next_w);
         else emit_mem_store(lv, next_w);
+        if (lv.kind == LV_BITFIELD) next_w = narrow_bitfield(lv, next_w);
         ExprVal r = { next_w, lv.type };
         return r;
     }
@@ -2695,6 +2803,7 @@ static ExprVal synth_assign(void) {
         }
         if (lv.kind == LV_FLOP) write_flop((uint16_t)lv.slot, val_w);
         else emit_mem_store(lv, val_w);
+        if (lv.kind == LV_BITFIELD) val_w = narrow_bitfield(lv, val_w);
         ExprVal r = { val_w, lv.type };
         return r;
     }
@@ -2894,6 +3003,7 @@ static void parse_local_struct_init(uint32_t stack_off, CType ty) {
     expect_tok(TOK_LBRACE, "'{' in struct initializer");
     uint16_t fi = 0;
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
+        while (fi < sd->num_fields && !sd->fields[fi].name.len) fi++;
         if (peek_kind() == TOK_DOT) {
             s_pos++;
             if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected field name after '.'");
@@ -2924,8 +3034,7 @@ static void parse_local_struct_init(uint32_t stack_off, CType ty) {
             emit_struct_copy(faddr, iv.wire, cf_type_size(fty));
         } else {
             uint16_t w = coerce_wire(iv.wire, iv.type, fty);
-            LVal lv = { LV_MEM, 0, base, WIRE_NONE, (int32_t)sd->fields[fi].offset, 0, fty };
-            emit_mem_store(lv, w);
+            emit_mem_store(member_lval(&sd->fields[fi], base), w);
         }
         fi++;
         if (peek_kind() == TOK_COMMA) s_pos++;
@@ -6269,6 +6378,23 @@ static void record_glob_init(uint32_t off, uint8_t mk, int64_t val) {
 
 static int64_t parse_const_val_for_type(CType ty);
 
+static void parse_global_bitfield(uint32_t off, const StructField *field) {
+    uint64_t val = (uint64_t)parse_const_expr();
+    if (field->type.base == TY_BOOL) val = val != 0;
+    unsigned width = field->bit_size - 1, shift = field->bit_shift;
+    off += field->offset;
+    while (width) {
+        unsigned count = 8 - shift;
+        if (count > width) count = width;
+        uint8_t mask = (uint8_t)(bit_mask(count) << shift);
+        uint8_t bits = (uint8_t)((val << shift) & mask);
+        record_global_initializer((GlobalInit){off++, MEM_U8, INIT_MASKED_BYTE, mask, bits});
+        val >>= count;
+        width -= count;
+        shift = 0;
+    }
+}
+
 /* Assign storage after the enclosing initializer has established its size. */
 static uint16_t defer_static_literal(void) {
     if (s_cur_core) cf_die((int)cur_line(), "block-scope compound literal is not a static initializer");
@@ -6410,6 +6536,7 @@ static void parse_glob_init_into(uint32_t data_off, CType *ty) {
         StructDef *sd = &g_cf.structs[ty->base - TY_STRUCT_BASE];
         uint16_t fi = 0;
         while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
+            while (fi < sd->num_fields && !sd->fields[fi].name.len) fi++;
             if (peek_kind() == TOK_DOT) {
                 s_pos++;
                 if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected field name after '.'");
@@ -6424,7 +6551,9 @@ static void parse_glob_init_into(uint32_t data_off, CType *ty) {
             CType fty = sd->fields[fi].type;
             if (fty.is_array && !fty.ptr_to_arr && !fty.array_len)
                 cf_die((int)cur_line(), "cannot initialize a flexible array member");
-            if (peek_kind() == TOK_LBRACE && (fty.is_array || ty_is_struct(fty))) {
+            if (sd->fields[fi].bit_size) {
+                parse_global_bitfield(data_off, &sd->fields[fi]);
+            } else if (peek_kind() == TOK_LBRACE && (fty.is_array || ty_is_struct(fty))) {
                 parse_glob_init_into(data_off + sd->fields[fi].offset, &fty);
             } else {
                 parse_glob_scalar_init(data_off + sd->fields[fi].offset, fty);
@@ -6953,6 +7082,11 @@ void cf_synth_program(void) {
             } else if (init->sym_kind == INIT_GLOBAL) {
                 vw = emit_node(OP_GLOB_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
                                (int32_t)(g_cf.globals[init->sym_id].data_off + init->val));
+            } else if (init->sym_kind == INIT_MASKED_BYTE) {
+                uint16_t old = emit_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(MEM_U8, 0),
+                                         ga, WIRE_NONE, WIRE_NONE, 0);
+                uint16_t keep = mask_wire(old, (uint8_t)~init->sym_id);
+                vw = emit_node(OP_OR, FLAG_PURE, 0, keep, emit_const_int(init->val), WIRE_NONE, 0);
             } else if (mk == MEM_F64) {
                 vw = emit_const_f64(init->val);
             } else if (mk == MEM_F32) {

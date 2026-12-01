@@ -512,6 +512,8 @@ typedef struct {
     uint32_t offset;
     uint8_t  alignment;
     bool     packed;
+    uint8_t  bit_size;   /* zero for ordinary fields, bit-field width + 1 otherwise */
+    uint8_t  bit_shift;  /* bit offset within the first byte */
 } StructField;
 
 typedef struct {
@@ -533,7 +535,7 @@ typedef struct {
     uint16_t replacement; /* object mode: canonical definition index + 1 */
 } GlobalVar;
 
-enum GlobalInitKind { INIT_VALUE, INIT_CORE, INIT_EXTERN, INIT_STRING, INIT_GLOBAL };
+enum GlobalInitKind { INIT_VALUE, INIT_CORE, INIT_EXTERN, INIT_STRING, INIT_GLOBAL, INIT_MASKED_BYTE };
 
 typedef struct {
     uint32_t data_off;

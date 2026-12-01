@@ -1806,6 +1806,10 @@ static bool write_object_globals(FILE *out) {
                     for (uint32_t b = 0; b < width; b++)
                         bytes[init->data_off - off + b] = (uint8_t)((uint64_t)init->val >> (b * 8));
                     pointer = NULL;
+                } else if (init->sym_kind == INIT_MASKED_BYTE) {
+                    uint8_t *byte = &bytes[init->data_off - off];
+                    *byte = (uint8_t)((*byte & ~init->sym_id) | init->val);
+                    pointer = NULL;
                 } else {
                     memset(bytes, 0, sizeof(bytes));
                     pointer = init;
