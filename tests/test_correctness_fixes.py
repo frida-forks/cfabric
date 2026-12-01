@@ -87,6 +87,28 @@ def differential_cases():
         }
     """
 
+    out["flexible_array"] = """
+        #include <stdio.h>
+        #include <stdlib.h>
+        typedef struct Entry {
+            char tag;
+            struct Entry *forward[];
+        } Entry;
+        struct Matrix { char tag; int values[][2]; };
+        int main(void) {
+            Entry a = { 'x' };
+            Entry *b = malloc(sizeof(Entry) + 2 * sizeof(Entry *));
+            b->forward[1] = &a;
+            struct Matrix *m = malloc(sizeof(struct Matrix) + 2 * sizeof(int));
+            m->values[0][1] = 123;
+            printf("%lu %lu %c %d\\n", (unsigned long)sizeof(*b),
+                   (unsigned long)sizeof(*m), b->forward[1]->tag, m->values[0][1]);
+            free(m);
+            free(b);
+            return 0;
+        }
+    """
+
     # C1: >128 simultaneously-live flip-flops in a loop.  The liveness bitsets
     # were only 128 bits wide while MAX_LOCALS is 512, so slot >=128 indexed
     # one word past the end and corrupted the neighbouring basic block.

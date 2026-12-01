@@ -903,7 +903,8 @@ static void parse_struct_body(int sid, bool is_union) {
                 s_pos++;
                 if (peek_kind() == TOK_LBRACK) {
                     s_pos++;
-                    uint32_t alen = (uint32_t)parse_const_expr();
+                    bool flexible = peek_kind() == TOK_RBRACK;
+                    uint32_t alen = flexible ? 0 : (uint32_t)parse_const_expr();
                     expect_tok(TOK_RBRACK, "']'");
                     decl_apply_dims(&ft, alen);
                     if (peek_kind() == TOK_LBRACK) {
@@ -911,6 +912,9 @@ static void parse_struct_body(int sid, bool is_union) {
                         decl_apply_inner(&ft, (uint32_t)parse_const_expr());
                         expect_tok(TOK_RBRACK, "']'");
                     }
+                    if (flexible && (is_union || !sd->num_fields || peek_kind() != TOK_SEMI ||
+                                     g_cf.tokens[s_pos + 1].kind != TOK_RBRACE))
+                        cf_die((int)cur_line(), "flexible array must be the last member of a struct with another named member");
                 }
             }
             if (sd->num_fields >= MAX_STRUCT_FIELDS) cf_die((int)cur_line(), "too many struct/union fields");
@@ -2783,6 +2787,8 @@ static void parse_local_struct_init(uint32_t stack_off, CType ty) {
         }
         if (fi >= sd->num_fields) cf_die((int)cur_line(), "excess elements in struct initializer");
         CType fty = sd->fields[fi].type;
+        if (fty.is_array && !fty.ptr_to_arr && !fty.array_len)
+            cf_die((int)cur_line(), "cannot initialize a flexible array member");
         if ((fty.is_array || ty_is_struct(fty)) && peek_kind() == TOK_LBRACE) {
             uint32_t foff = stack_off + sd->fields[fi].offset;
             emit_zero_stack_bytes(foff, cf_type_size(fty));
@@ -6242,6 +6248,8 @@ static void parse_glob_init_into(uint32_t data_off, CType *ty) {
             }
             if (fi >= sd->num_fields) cf_die((int)cur_line(), "excess elements in struct initializer");
             CType fty = sd->fields[fi].type;
+            if (fty.is_array && !fty.ptr_to_arr && !fty.array_len)
+                cf_die((int)cur_line(), "cannot initialize a flexible array member");
             if (peek_kind() == TOK_LBRACE && (fty.is_array || ty_is_struct(fty))) {
                 parse_glob_init_into(data_off + sd->fields[fi].offset, &fty);
             } else {
