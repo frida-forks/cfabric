@@ -14,8 +14,11 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 
 #define MAX_MACRO_PARAMS 16
 #define MAX_MACRO_EXP_DEPTH 12
@@ -292,10 +295,100 @@ static void undef_macro(CfStr name) {
     }
 }
 
+typedef struct {
+    const char *name;
+    size_t off, size, align;
+    const char *type;
+    bool is_unsigned;
+} HostField;
+
+#define HOST_ALIGN(type) offsetof(struct { char prefix; type value; }, value)
+#define HOST_FIELD_SIZE(tag, member) sizeof(((struct tag *)0)->member)
+#define HOST_FIELD(tag, member) \
+    {#member, offsetof(struct tag, member), HOST_FIELD_SIZE(tag, member), \
+     HOST_FIELD_SIZE(tag, member), NULL, ((struct tag){.member = -1}).member > 0}
+#define HOST_NESTED(tag, member, type) \
+    {#member, offsetof(struct tag, member), HOST_FIELD_SIZE(tag, member), \
+     HOST_ALIGN(struct type), "struct " #type, false}
+#define EMIT_HOST_STRUCT(tag, fields) \
+    emit_host_struct(#tag, fields, sizeof(fields) / sizeof((fields)[0]), \
+                     sizeof(struct tag), HOST_ALIGN(struct tag))
+
+static int compare_host_fields(const void *p, const void *q) {
+    size_t a = ((const HostField *)p)->off, b = ((const HostField *)q)->off;
+    return (a > b) - (a < b);
+}
+
+/* The libc headers select the ABI of the calls we make. Reconstruct that
+ * layout with named fields and explicit gaps, including libc's reserved space. */
+static void emit_host_struct(const char *tag, HostField *fields, size_t count,
+                             size_t size, size_t alignment) {
+    qsort(fields, count, sizeof(*fields), compare_host_fields);
+    char text[96];
+    snprintf(text, sizeof(text), "struct %s {\n", tag);
+    pp_emit_str(text);
+    size_t end = 0, emitted_align = 1;
+    for (size_t i = 0; i <= count; i++) {
+        const HostField *f = i < count ? &fields[i] : NULL;
+        size_t off = f ? f->off : size;
+        if (off < end || (f && (off % f->align || (!f->type && f->size > 8))))
+            cf_die(0, "cannot represent host struct %s layout", tag);
+        if (off > end) {
+            snprintf(text, sizeof(text), "unsigned char __cf_pad%zu[%zu];\n", i, off - end);
+            pp_emit_str(text);
+        }
+        if (!f) break;
+        if (f->type) snprintf(text, sizeof(text), "%s %s;\n", f->type, f->name);
+        else snprintf(text, sizeof(text), "%sint%zu_t %s;\n",
+                      f->is_unsigned ? "u" : "", f->size * 8, f->name);
+        pp_emit_str(text);
+        if (f->align > emitted_align) emitted_align = f->align;
+        end = off + f->size;
+    }
+    if (emitted_align != alignment || size % alignment)
+        cf_die(0, "cannot represent host struct %s alignment", tag);
+    pp_emit_str("};\n");
+}
+
+static void inject_timespec(void) {
+    if (s_vhdr_seen[19]) return;
+    s_vhdr_seen[19] = 1;
+    HostField fields[] = { HOST_FIELD(timespec, tv_sec), HOST_FIELD(timespec, tv_nsec) };
+    EMIT_HOST_STRUCT(timespec, fields);
+}
+
+static void inject_stat(void) {
+    inject_timespec();
+    HostField fields[] = {
+        HOST_FIELD(stat, st_dev), HOST_FIELD(stat, st_ino), HOST_FIELD(stat, st_mode),
+        HOST_FIELD(stat, st_nlink), HOST_FIELD(stat, st_uid), HOST_FIELD(stat, st_gid),
+        HOST_FIELD(stat, st_rdev), HOST_FIELD(stat, st_size), HOST_FIELD(stat, st_blocks),
+        HOST_FIELD(stat, st_blksize),
+#ifdef __APPLE__
+        HOST_NESTED(stat, st_atimespec, timespec), HOST_NESTED(stat, st_mtimespec, timespec),
+        HOST_NESTED(stat, st_ctimespec, timespec), HOST_NESTED(stat, st_birthtimespec, timespec),
+        HOST_FIELD(stat, st_flags), HOST_FIELD(stat, st_gen), HOST_FIELD(stat, st_lspare),
+        {"st_qspare[2]", offsetof(struct stat, st_qspare), HOST_FIELD_SIZE(stat, st_qspare),
+         HOST_FIELD_SIZE(stat, st_qspare[0]), "int64_t", false},
+#else
+        HOST_NESTED(stat, st_atim, timespec), HOST_NESTED(stat, st_mtim, timespec),
+        HOST_NESTED(stat, st_ctim, timespec),
+#endif
+    };
+    EMIT_HOST_STRUCT(stat, fields);
+#ifdef __APPLE__
+    DEFINE_MACRO("st_atim", "st_atimespec");
+    DEFINE_MACRO("st_mtim", "st_mtimespec");
+    DEFINE_MACRO("st_ctim", "st_ctimespec");
+#endif
+    DEFINE_MACRO("st_atime", "st_atim.tv_sec");
+    DEFINE_MACRO("st_mtime", "st_mtim.tv_sec");
+    DEFINE_MACRO("st_ctime", "st_ctim.tv_sec");
+}
+
 static void inject_virtual_header(CfStr hdr) {
     if (cf_str_eq(hdr, CF_STR_LIT("stdint.h")) || cf_str_eq(hdr, CF_STR_LIT("stddef.h")) ||
-        cf_str_eq(hdr, CF_STR_LIT("stdbool.h")) || cf_str_eq(hdr, CF_STR_LIT("limits.h")) ||
-        cf_str_eq(hdr, CF_STR_LIT("inttypes.h"))) {
+        cf_str_eq(hdr, CF_STR_LIT("stdbool.h")) || cf_str_eq(hdr, CF_STR_LIT("limits.h"))) {
         if (!s_vhdr_seen[0]) {
             s_vhdr_seen[0] = 1;
             DEFINE_MACRO("INT8_MIN",   "(-128)");
@@ -325,6 +418,17 @@ static void inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("LONG_MAX",   "9223372036854775807L");
             DEFINE_MACRO("ULONG_MAX",  "18446744073709551615UL");
             DEFINE_MACRO("SIZE_MAX",   "18446744073709551615ULL");
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("inttypes.h"))) {
+        if (!s_vhdr_seen[21]) {
+            s_vhdr_seen[21] = 1;
+            inject_virtual_header(CF_STR_LIT("stdint.h"));
+            DEFINE_MACRO("PRId64", "\"" PRId64 "\"");
+            DEFINE_MACRO("PRIi64", "\"" PRIi64 "\"");
+            DEFINE_MACRO("PRIo64", "\"" PRIo64 "\"");
+            DEFINE_MACRO("PRIu64", "\"" PRIu64 "\"");
+            DEFINE_MACRO("PRIx64", "\"" PRIx64 "\"");
+            DEFINE_MACRO("PRIX64", "\"" PRIX64 "\"");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("stdalign.h"))) {
         if (!s_vhdr_seen[18]) {
@@ -382,6 +486,8 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern int getchar(void);\n"
                 "extern int fputc(int, void *);\n"
                 "extern int fgetc(void *);\n"
+                "extern char *fgets(char *, int, void *);\n"
+                "extern int fileno(void *);\n"
                 "extern int feof(void *);\n"
                 "extern int ungetc(int, void *);\n"
                 "extern void *fopen(const char *, const char *);\n"
@@ -513,9 +619,9 @@ static void inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("CLOCK_REALTIME",  "0");
             DEFINE_MACRO("CLOCK_MONOTONIC", "1");
 #endif
+            inject_timespec();
             pp_emit_str(
                 "typedef long time_t;\n"
-                "struct timespec { long tv_sec; long tv_nsec; };\n"
                 "extern int clock_gettime(int, struct timespec *);\n"
                 "extern time_t time(time_t *);\n"
             );
@@ -526,9 +632,7 @@ static void inject_virtual_header(CfStr hdr) {
     /* ---- Hosted / POSIX surface ------------------------------------------
      * Only real host symbols are declared, and every constant is taken from the
      * platform headers rather than remembered: these files describe an ABI, and
-     * a wrong `struct stat` layout or mutex initialiser is silent corruption,
-     * not a compile error.  Measured on macOS/ARM64: sizeof(jmp_buf)=192,
-     * sizeof(pthread_mutex_t)=64, sizeof(struct stat)=144, st_size at 96.
+     * a wrong layout or mutex initialiser can corrupt memory at run time.
      *
      * On a target with no host libc (wasm, --bare-metal, Verilog) these resolve
      * to nothing, and the emit stage reports
@@ -551,10 +655,13 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern ssize_t read(int, void *, size_t);\n"
                 "extern ssize_t write(int, const void *, size_t);\n"
                 "extern off_t lseek(int, off_t, int);\n"
+                "extern int ftruncate(int, off_t);\n"
+                "extern int fsync(int);\n"
                 "extern int close(int);\n"
                 "extern long sysconf(int);\n"
                 "extern int isatty(int);\n"
                 "extern int unlink(const char *);\n"
+                "extern unsigned int sleep(unsigned int);\n"
                 "extern int usleep(unsigned int);\n"
                 "extern int getpid(void);\n"
                 /* Used by the parallel --link workers. */
@@ -596,48 +703,25 @@ static void inject_virtual_header(CfStr hdr) {
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/stat.h"))) {
         if (!s_vhdr_seen[10]) {
             s_vhdr_seen[10] = 1;
-#ifdef __APPLE__
-            /* Darwin's layout field for field: st_size must land on byte 96.
-             * timespec is declared here because <sys/stat.h> uses it and a file
-             * may include this header without <time.h> first (an undeclared tag
-             * is auto-created empty, which then has no tv_sec). */
-            pp_emit_str(
-                "struct timespec { long tv_sec; long tv_nsec; };\n"
-                "struct stat {\n"
-                "    int            st_dev;\n"
-                "    unsigned short st_mode;\n"
-                "    unsigned short st_nlink;\n"
-                "    unsigned long long st_ino;\n"
-                "    unsigned int   st_uid;\n"
-                "    unsigned int   st_gid;\n"
-                "    int            st_rdev;\n"
-                "    struct timespec st_atimespec;\n"
-                "    struct timespec st_mtimespec;\n"
-                "    struct timespec st_ctimespec;\n"
-                "    struct timespec st_birthtimespec;\n"
-                "    long long      st_size;\n"
-                "    long long      st_blocks;\n"
-                "    int            st_blksize;\n"
-                "    unsigned int   st_flags;\n"
-                "    unsigned int   st_gen;\n"
-                "    int            st_lspare;\n"
-                "    long long      st_qspare[2];\n"
-                "};\n"
-            );
-            /* Darwin spells these st_*timespec; accept the POSIX.1-2008 names
-             * too.  This has to be define_macro(): pp_emit_str() writes raw text
-             * into the preprocessed stream, where a '#' is not a directive but a
-             * tokenisation error.  It is also what a self-hosted CFabric needs,
-             * since it has no __APPLE__ to pick the other branch of the ifdef. */
-            DEFINE_MACRO("st_atim", "st_atimespec");
-            DEFINE_MACRO("st_mtim", "st_mtimespec");
-            DEFINE_MACRO("st_ctim", "st_ctimespec");
-#endif
+            inject_stat();
             pp_emit_str(
                 "extern int stat(const char *, struct stat *);\n"
                 "extern int fstat(int, struct stat *);\n"
+            );
+#ifdef __APPLE__
+            pp_emit_str(
                 "extern int mkdir(const char *, unsigned short);\n"
             );
+#else
+            pp_emit_str("extern int mkdir(const char *, unsigned int);\n");
+#endif
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("sys/time.h"))) {
+        if (!s_vhdr_seen[20]) {
+            s_vhdr_seen[20] = 1;
+            HostField fields[] = { HOST_FIELD(timeval, tv_sec), HOST_FIELD(timeval, tv_usec) };
+            EMIT_HOST_STRUCT(timeval, fields);
+            pp_emit_str("extern int gettimeofday(struct timeval *, void *);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/mman.h"))) {
         if (!s_vhdr_seen[11]) {

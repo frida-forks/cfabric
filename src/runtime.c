@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -509,6 +510,9 @@ static void *cf_resolve_internal(const char *name, int loud) {
     if (strcmp(name, "fread")    == 0) return (void *)(uintptr_t)&fread;
     if (strcmp(name, "fwrite")   == 0) return (void *)(uintptr_t)&fwrite;
     if (strcmp(name, "fclose")   == 0) return (void *)(uintptr_t)&fclose;
+    /* Bind the libc entry points selected by the same headers as the layout. */
+    if (strcmp(name, "stat")     == 0) return (void *)(uintptr_t)&stat;
+    if (strcmp(name, "fstat")    == 0) return (void *)(uintptr_t)&fstat;
     if (strcmp(name, "exit")     == 0) return (void *)(uintptr_t)&exit;
     if (strcmp(name, "cf_run_parallel") == 0) return (void *)(uintptr_t)&cf_run_parallel;
 

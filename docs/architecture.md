@@ -200,11 +200,11 @@ the `-I` directories.
 Declared today:
 
 * **ISO C**: `stdint.h`, `stddef.h`, `stdbool.h`, `limits.h`, `inttypes.h` (the
-  `INT*_`/`UINT*_` limits, including `INT64_MIN`), `math.h`, `stdio.h` (including
+  `INT*_`/`UINT*_` limits and `PRI*64` format macros), `math.h`, `stdio.h` (including
   `fputs`, `vprintf` and the `vsnprintf` family), `stdlib.h` (including the
   `strto*` family), `string.h` (including `memchr`, `strcspn`, `strspn`,
   `strpbrk`), `ctype.h`, `time.h`, `errno.h`, and `stdalign.h` (`alignof`).
-* **Hosted/POSIX**: `unistd.h`, `fcntl.h`, `sys/stat.h`, `sys/mman.h`, `dlfcn.h`,
+* **Hosted/POSIX**: `unistd.h`, `fcntl.h`, `sys/stat.h`, `sys/time.h`, `sys/mman.h`, `dlfcn.h`,
   `pthread.h`, `setjmp.h`, and on Darwin `mach/mach_time.h` and
   `libkern/OSCacheControl.h`. `setjmp`/`longjmp` lower to the host's, which works
   because emitted frames are ordinary ABI frames and every live value is spilled
@@ -212,15 +212,12 @@ Declared today:
 
 Two rules keep this honest, both learned the hard way:
 
-1. **Platform values are taken from the compiler's own build-time platform**, not
-   from the target ISA, and they are *measured* rather than remembered -- the
-   ABI-sensitive ones are `sizeof(jmp_buf)` = 192, `sizeof(pthread_mutex_t)` =
-   64 with `PTHREAD_MUTEX_INITIALIZER` starting `0x32AAABA7`, and
-   `sizeof(struct stat)` = 144 with `st_size` at byte 96. A wrong struct layout
-   or mutex signature does not fail to compile; it reads the wrong bytes.
-   `tests/test_hosted.py` runs `stat`, `mmap`, a pthread mutex and
-   `setjmp`/`longjmp` against clang to keep them honest, and
-   `tests/test_ffi_surface.py` resolves the address of every declared function.
+1. **Hosted declarations follow the build host ABI.** The compiler derives
+   `struct stat`, `timespec` and `timeval` from the libc headers used to build it,
+   including field offsets, widths, padding and alignment. The generated code
+   expects the same libc ABI. `tests/test_hosted.py` checks the structure layouts
+   and calls against a native compiler. `tests/test_ffi_surface.py` resolves the
+   address of every declared function.
 2. **`pp_emit_str()` writes raw text into the preprocessed stream**, so a
    directive belongs in `define_macro()`, never in the emitted string -- a `#`
    there reaches the tokenizer. (Relatedly, a `#ifdef` inside a parenthesised

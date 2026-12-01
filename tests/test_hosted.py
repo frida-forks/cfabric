@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The hosted surface: POSIX declarations that must match the platform ABI.
 
-`<unistd.h>`, `<fcntl.h>`, `<sys/stat.h>`, `<sys/mman.h>`, `<dlfcn.h>`,
+`<unistd.h>`, `<fcntl.h>`, `<sys/stat.h>`, `<sys/time.h>`, `<sys/mman.h>`, `<dlfcn.h>`,
 `<pthread.h>` and `<setjmp.h>` are declared by the compiler itself, because
 unknown system headers are ignored -- nothing would tell you a prototype is
 missing until the code failed.
@@ -9,9 +9,7 @@ missing until the code failed.
 Declarations describe an ABI, so this test *runs* them and compares against
 clang:
 
-  * open/write/close/read round-trip, and `struct stat.st_size` (a wrong
-    struct layout reads the wrong bytes: this is the one that would silently
-    corrupt rather than fail to compile);
+  * file I/O, stat field offsets and timestamps, and the timeval layout;
   * mmap/mprotect/munmap over a page of anonymous memory;
   * a pthread mutex around a shared counter from two threads;
   * setjmp/longjmp thrown through nested frames and caught.
@@ -30,9 +28,12 @@ CF = os.path.join(ROOT, "cfabric")
 SOURCE = r"""
 #include <stdio.h>
 #include <string.h>
+#include <inttypes.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
 #include <sys/mman.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -64,11 +65,21 @@ int main(void) {
     int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
     if (fd < 0) { printf("open-w failed\n"); return 1; }
     if (write(fd, msg, len) != (long)len) { printf("write failed\n"); return 1; }
+    if (ftruncate(fd, (off_t)len) || fsync(fd)) return 1;
     close(fd);
 
     struct stat st;
     if (stat(path, &st) != 0) { printf("stat failed\n"); return 1; }
     total += st.st_size;                       /* must be len, via the layout */
+#ifdef __APPLE__
+#define MTIME st_mtimespec
+#else
+#define MTIME st_mtim
+#endif
+#define STAT_OFFSET(f) ((const char *)&st.f - (const char *)&st)
+    printf("stat=%zu/%zu %td %td %td %td\n", sizeof(st), _Alignof(struct stat),
+           STAT_OFFSET(st_ino), STAT_OFFSET(st_mode), STAT_OFFSET(st_size), STAT_OFFSET(MTIME));
+    if (st.st_mtime <= 0 || st.st_mtime != st.MTIME.tv_sec) return 1;
 
     /* read it back */
     char buf[32];
@@ -79,7 +90,21 @@ int main(void) {
     buf[n] = 0;
     total += n;
     total += (strcmp(buf, msg) == 0) ? 1 : 0;
+    FILE *stream = fopen(path, "r");
+    struct stat stream_stat;
+    if (!stream || fstat(fileno(stream), &stream_stat) ||
+        stream_stat.st_size != st.st_size || stream_stat.st_mtime != st.st_mtime ||
+        fgets(buf, sizeof(buf), stream) != buf || strcmp(buf, msg)) return 1;
+    fclose(stream);
     unlink(path);
+
+    struct timeval now;
+    if (gettimeofday(&now, 0) || now.tv_sec <= 0 || now.tv_usec < 0 ||
+        now.tv_usec >= 1000000 || sleep(0)) return 1;
+    printf("timeval=%zu/%zu %zu %zu\n", sizeof(now), _Alignof(struct timeval),
+           sizeof(now.tv_sec), sizeof(now.tv_usec));
+    printf("format=%" PRIx64 " %" PRIu64 " %" PRId64 "\n",
+           (uint64_t)0x123456789abULL, (uint64_t)st.st_size, (int64_t)-42);
 
     /* anonymous mapping, then make it executable and drop it */
     void *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
