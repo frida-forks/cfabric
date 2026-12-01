@@ -2416,7 +2416,10 @@ static ExprVal synth_unary(void) {
             }
         }
         LVal lv;
-        synth_postfix(&lv);
+        if (peek_kind() == TOK_LPAREN && paren_group_is_lvalue(s_pos))
+            synth_paren_lvalue(&lv);
+        else
+            synth_postfix(&lv);
         if (lv.kind == LV_NONE) cf_die((int)cur_line(), "cannot take address of non-lvalue");
         ExprVal r = { lval_address(lv), addr_of_type(lv.type) };
         return r;
