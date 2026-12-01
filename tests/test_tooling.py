@@ -126,7 +126,8 @@ def test_native_object(td):
 
     shared = ["-L.", "-lcfobject", "-Wl,-rpath,$ORIGIN"]
     for cmd in (
-        [CF, "-c", "library.c", "-fPIC", "-o", "library part.o"],
+        [CF, "-c", "-std=gnu99", "-Wall", "-Wsign-compare", "-g", "-O2", "-MMD",
+         "library.c", "-fvisibility=hidden", "-fPIC", "-o", "library part.o"],
         [CF, "-c", "data.c"],
         ["cc", "-shared", "-Wl,-z,defs,-z,text", "-o", "libcfobject.so", "library part.o", "data.o"],
         ["cc", "-o", "shared-host", "host.c", *shared],

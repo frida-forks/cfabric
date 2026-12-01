@@ -36,6 +36,21 @@ static const char *arch_label(int arch) {
     return "x86-64";
 }
 
+static bool is_ignored_option(const char *arg) {
+    /* Accept these build-system flags as intentional no-ops. In particular,
+     * dependency flags do not write depfiles and codegen uses its normal settings. */
+    static const char *const ignored[] = {
+        "-std=c99", "-std=gnu99", "-MD", "-MMD", "-MP",
+        "-g", "-O0", "-O1", "-O2", "-O3", "-Og", "-Os",
+        "-Wall", "-Wextra", "-Werror", "-Wsign-compare",
+        "-fno-common", "-fvisibility=hidden",
+    };
+    for (size_t i = 0; i < sizeof(ignored) / sizeof(ignored[0]); i++) {
+        if (strcmp(arg, ignored[i]) == 0) return true;
+    }
+    return false;
+}
+
 static void dump_disasm(void) {
     fprintf(stderr, "=== Emitted %s Bitstream (%u bytes) ===\n",
             arch_label(g_cf.target_arch), g_cf.jit_len);
@@ -309,6 +324,7 @@ int main(int argc, char **argv) {
             prog_arg_start = i;
             break;
         }
+        if (is_ignored_option(a)) continue;
         if (strcmp(a, "--link") == 0) { link_mode = true; continue; }
         if (strcmp(a, "--jobs") == 0) {
             if (i + 1 >= argc) cf_die(0, "--jobs requires a worker count");
