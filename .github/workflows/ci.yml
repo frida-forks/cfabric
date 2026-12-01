@@ -31,7 +31,7 @@ jobs:
   # suite, and the curated portable subset runs against the gcc build.
   #
   # It deliberately runs a curated list rather than `make test`: several suites
-  # are macOS-only by design (TIGR/Juggler Cocoa hosts, `--link`, `va_list`,
+  # are macOS-only by design (TIGR/Juggler Cocoa hosts, `va_list`,
   # the Rosetta x86-64 slice) and others need optional tools (QEMU, Verilator,
   # Chromium, SDL2) whose absence must not be mistaken for a pass.  Extending
   # this list as each suite learns to skip cleanly on Linux is the follow-up.

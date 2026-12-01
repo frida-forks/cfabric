@@ -531,7 +531,7 @@ void *cf_resolve_extern_quiet(const char *name) { return cf_resolve_internal(nam
  * Each input is compiled on its own: its code is appended to the JIT slab at
  * g_cf.jit_base_off, its data to the arena at g_cf.data_base.  A reference to a
  * symbol that this TU neither defines nor finds in libc becomes a relocation
- * (a `movz/movk` address sequence left at zero) and is patched once every TU
+ * (an address immediate left at zero) and is patched once every TU
  * has published its symbols.
  * ========================================================================== */
 #define CF_LINK_MAX_SYMS   8192
@@ -739,7 +739,12 @@ int cf_link_finalize(void) {
             unresolved++;
             continue;
         }
-        link_patch_mov64(r->patch_off, (uint64_t)(uintptr_t)addr);
+        uint64_t value = (uint64_t)(uintptr_t)addr;
+        if (g_cf.target_arch == ARCH_X64) {
+            memcpy(g_cf.jit_buf + r->patch_off, &value, sizeof(value));
+        } else {
+            link_patch_mov64(r->patch_off, value);
+        }
     }
     s_link_resolving = 0;
     if (link_trace_enabled()) {

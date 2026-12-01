@@ -47,7 +47,7 @@ void cf_reset_globals(void);
  * searched for #include "..." after the including file's own directory;
  * `defs` are preprocessor defines ("NAME" or "NAME=VALUE").  The linked
  * program's initializer cores are run unless `emit_only` is nonzero.
- * Returns 0 on success, -1 on error (cf_last_error()).  ARM64 hosts only. */
+ * Returns 0 on success, -1 on error (cf_last_error()).  ARM64 and x86-64 hosts. */
 int cf_link_files(const char *const *paths, int n,
                   const char *const *inc_dirs, int n_include_dirs,
                   const char *const *defs, int n_defines,

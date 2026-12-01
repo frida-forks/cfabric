@@ -247,9 +247,10 @@ def run(args, timeout=180, cwd=None):
 
 
 def main():
-    print("\n=== Separate compilation / link (ARM64) ===")
-    if sys.platform != "darwin" or os.uname().machine != "arm64":
-        print("  skipped: link mode is implemented for ARM64/Darwin")
+    machine = os.uname().machine
+    print(f"\n=== Separate compilation / link ({machine}) ===")
+    if machine not in ("arm64", "aarch64", "x86_64", "amd64"):
+        print("  skipped: link mode requires an ARM64 or x86-64 host")
         return 0
     clang = shutil.which("clang") or shutil.which("cc")
     fails = 0

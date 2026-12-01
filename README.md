@@ -206,6 +206,13 @@ With `--exe`, `-o` can also follow the source, and the output defaults to `a.out
 ./a.out
 ```
 
+On ARM64 and x86-64 hosts, `--link` compiles multiple C files as separate
+translation units and runs the linked program in the JIT.
+
+```sh
+./cfabric --link main.c helpers.c
+```
+
 On Linux ARM64, `-c` before the source writes a position-independent ELF
 object. `-fPIC` defines `__PIC__` and `__pic__`. `-shared` accepts C sources,
 objects, and archives and uses the system linker to produce a shared library.

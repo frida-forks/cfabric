@@ -365,9 +365,9 @@ int cf_link_files(const char *const *paths, int n,
     g_cf.cli_flags = 0;
     g_cf.target_arch = HOST_ARCH;
 
-    if (HOST_ARCH != ARCH_ARM64) {
+    if (HOST_ARCH != ARCH_ARM64 && HOST_ARCH != ARCH_X64) {
         snprintf(g_cf.last_err, sizeof(g_cf.last_err),
-                 "cfabric: linking is implemented for ARM64 hosts only");
+                 "cfabric: linking requires an ARM64 or x86-64 host");
         g_cf.cli_flags = saved_cli_flags;
         return -1;
     }

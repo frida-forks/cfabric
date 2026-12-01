@@ -170,6 +170,11 @@ static void x_mov_rr(int dst, int src) {
     modrm_rr(src, dst);
 }
 
+static void x_movabs_opcode(int dst) {
+    rex(true, 0, 0, dst);
+    eb((uint8_t)(0xB8 + (dst & 7)));
+}
+
 static void x_mov_ri64(int dst, uint64_t val) {
     if (val == 0) {
         /* xor r32, r32 (clears upper 32 bits too!) */
@@ -189,10 +194,30 @@ static void x_mov_ri64(int dst, uint64_t val) {
         e32((uint32_t)(int32_t)val);
     } else {
         /* movabs r64, imm64 */
-        rex(true, 0, 0, dst);
-        eb((uint8_t)(0xB8 + (dst & 7)));
+        x_movabs_opcode(dst);
         e64(val);
     }
+}
+
+static void x_mov_extern(int dst, ExternFn *ef) {
+    if (!ef->resolved_addr) {
+        if (cf_link_active()) {
+            ef->resolved_addr = cf_resolve_extern_quiet(ef->name);
+            if (!ef->resolved_addr) {
+                x_movabs_opcode(dst);
+                cf_link_record_reloc(s_off, ef->name);
+                e64(0);
+                return;
+            }
+        } else {
+            ef->resolved_addr = cf_resolve_extern(ef->name);
+            if (!ef->resolved_addr) {
+                cf_die(0, "unresolved external symbol '%s' (not available for this target)",
+                       ef->name);
+            }
+        }
+    }
+    x_mov_ri64(dst, (uint64_t)(uintptr_t)ef->resolved_addr);
 }
 
 static void x_ldr_rbp(int dst, int32_t neg_off) {
@@ -439,17 +464,9 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
         /* OP_EXTERN_CALL: SysV AMD64 variadic convention requires al = #xmm args */
         ExternFn *ef = &g_cf.externs[cn->imm];
         if (is_bm) cf_die(0, "extern call '%s' not available in --bare-metal mode", ef->name);
-        if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
-        if (!ef->resolved_addr) {
-            /* Never emit a call through address 0: an extern that dlsym
-             * cannot resolve is a hard error on every target, not just the
-             * host -- a cross build used to call address 0. */
-            cf_die(0, "unresolved external symbol '%s' (not available for this target)",
-                   ef->name);
-        }
         x_mov_ri64(X_RAX, (uint64_t)n_fp);
         /* Use r11 for call target (safe: all args loaded, r11 is caller-saved) */
-        x_mov_ri64(X_R11, (uint64_t)(uintptr_t)ef->resolved_addr);
+        x_mov_extern(X_R11, ef);
         rex(false, 0, 0, X_R11); eb(0xFF); modrm_rr(2, X_R11); /* call r11 */
     }
 
@@ -1166,36 +1183,29 @@ static void emit_one_core_x64(IPCore *core) {
         }
         case OP_GLOB_ADDR: {
             int rd = dst_xint(n, X_RAX);
-            uint64_t addr = is_bm ? (BM_X64_GLOBALS_ADDR + (uint64_t)(uint32_t)n->imm)
-                                  : ((uint64_t)(uintptr_t)g_cf.data_arena + (uint64_t)(uint32_t)n->imm);
-            x_mov_ri64(rd, addr);
+            uint64_t base = is_bm ? BM_X64_GLOBALS_ADDR : (uint64_t)(uintptr_t)g_cf.data_arena;
+            if (cf_link_active()) base += g_cf.data_base;
+            x_mov_ri64(rd, base + (uint32_t)n->imm);
             store_xint(n, rd);
             break;
         }
         case OP_STR_ADDR: {
             int rd = dst_xint(n, X_RAX);
-            uint64_t addr = is_bm ? (BM_X64_STR_BASE + (uint64_t)(uint32_t)n->imm)
-                                  : ((uint64_t)(uintptr_t)g_cf.str_pool + (uint64_t)(uint32_t)n->imm);
-            x_mov_ri64(rd, addr);
+            uint64_t base = is_bm ? BM_X64_STR_BASE : (uint64_t)(uintptr_t)g_cf.str_pool;
+            if (cf_link_active()) {
+                base = (uint64_t)(uintptr_t)g_cf.data_arena + g_cf.data_base +
+                       ((g_cf.data_used + 15u) & ~15u);
+            }
+            x_mov_ri64(rd, base + (uint32_t)n->imm);
             store_xint(n, rd);
             break;
         }
         case OP_CORE_ADDR: {
             int rd = dst_xint(n, X_RAX);
             if (n->aux == 1) {
-                ExternFn *ef = &g_cf.externs[n->imm];
-                if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
-                if (!ef->resolved_addr) {
-                    /* Never emit a call through address 0: an extern that
-                     * dlsym cannot resolve is a hard error on every target, not
-                     * just the host -- a cross build used to call address 0. */
-                    cf_die(0, "unresolved external symbol '%s' (not available for this target)",
-                           ef->name);
-                }
-                x_mov_ri64(rd, (uint64_t)(uintptr_t)ef->resolved_addr);
+                x_mov_extern(rd, &g_cf.externs[n->imm]);
             } else {
-                rex_force(true, 0, 0, rd);
-                eb((uint8_t)(0xB8 + (rd & 7))); /* movabs rd, imm64 */
+                x_movabs_opcode(rd);
                 if (s_fix_cnt >= MAX_FIXUPS) cf_die(0, "x86-64 fixup overflow");
                 s_fixups[s_fix_cnt].patch_off = s_off;
                 s_fixups[s_fix_cnt].kind      = XFIX_CORE_ABS64;
@@ -1550,7 +1560,7 @@ static void emit_one_core_x64(IPCore *core) {
 }
 
 void cf_bitstream_emit_x64(void) {
-    s_off         = 0;
+    s_off         = cf_link_active() ? g_cf.jit_base_off : 0;
     s_end         = cf_jit_capacity();
     s_fix_cnt     = 0;
     s_fp_pool_cnt = 0;

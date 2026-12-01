@@ -172,6 +172,7 @@ test-portable: all
 	python3 tests/test_gameboy.py
 	python3 tests/test_juggler.py
 	python3 tests/test_tooling.py
+	python3 tests/test_link.py
 	python3 tests/test_link_parallel.py
 
 # Random differential fuzzing (UB-free generated C, clang as the oracle).

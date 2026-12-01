@@ -70,8 +70,8 @@ def stats_code(stderr):
 
 
 def main():
-    if platform.machine() not in ("arm64", "aarch64"):
-        print("link_parallel: SKIP (--link is ARM64-host only)")
+    if platform.machine() not in ("arm64", "aarch64", "x86_64", "amd64"):
+        print("link_parallel: SKIP (--link requires an ARM64 or x86-64 host)")
         return 0
     if not os.path.exists(CF):
         print("link_parallel: build the compiler first (make)")
