@@ -97,8 +97,11 @@ def test_native_object(td):
             int values[] = {[2] = 5, [0] = 4, [2] = 0};
             int public_fn(int x) { return x + hidden; }
             int (*callback)(int) = public_fn;
+            typedef __attribute__((aligned(1))) unsigned short Unaligned;
+            static struct { char tag; Unaligned words[4]; } record = {0, {1, 2, 3, 0x3456}};
             int drive(int n) {
                 static int visits = 2;
+                if (sizeof(record) != 9 || record.words[3] != 0x3456) return -1;
                 return public_fn(n) + callback(n) + exported + *cell +
                        *remote + extra() + values[0] + values[2] + visits++;
             }

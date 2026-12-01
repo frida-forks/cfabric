@@ -301,6 +301,11 @@ enum MemKind {
     MEM_F64 = 8
 };
 
+static inline uint8_t cf_mem_width(uint8_t kind) {
+    static const uint8_t widths[] = {1, 1, 2, 2, 4, 4, 8, 4, 8};
+    return widths[kind];
+}
+
 #define MEM_AUX(kind, scale)  ((uint8_t)(((kind) & 0x0F) | (((scale) & 0x03) << 4)))
 #define MEM_AUX_KIND(aux)     ((aux) & 0x0F)
 #define MEM_AUX_SCALE(aux)    (((aux) >> 4) & 0x03)
@@ -463,6 +468,7 @@ typedef struct {
                            * of the array (disambiguates `int (*p)[4]` from
                            * `int *p[4]`, both `{pd=1,is_array=1,array_len=4}`) */
     uint8_t  fn_sig;      /* 0 = normal type, 1..MAX_FN_SIGS = fn-ptr sig id + 1 */
+    uint8_t  alignment;   /* scalar typedef override, or 0 for natural alignment */
     uint32_t array_len;   /* element count when is_array == 1 (supports multi-dim via elem_stride) */
     uint32_t inner_len;   /* 2nd dim length for 2D arrays T[M][N] (0 for 1D) */
 } CType;

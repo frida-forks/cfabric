@@ -147,6 +147,22 @@ def differential_cases():
         '  printf("%d %d\\n", sp.a, sp.b);\n'
         "  return 0; }")
 
+    out["aligned_typedef"] = """
+        #include <stdint.h>
+        #include <stdio.h>
+        #define R_ALIGNED(x) __attribute__((aligned(x)))
+        typedef R_ALIGNED(1) uint16_t uut16;
+        typedef uint32_t uut32 R_ALIGNED(1);
+        struct Record { char tag; uut16 words[4]; uut32 tail; };
+        struct Pointer { char tag; uut16 *ptr; };
+        static struct Record record = {0, {1, 2, 3, 0x3456}, 0x789abcde};
+        int main(void) {
+            printf("%zu %zu %u %u\\n", sizeof(record), sizeof(struct Pointer),
+                   (unsigned)record.words[3], (unsigned)record.tail);
+            return 0;
+        }
+    """
+
     # C2: a legal unspecified-parameter list (`int f()`) must still accept args.
     out["empty_param_list"] = (
         "#include <stdio.h>\n"

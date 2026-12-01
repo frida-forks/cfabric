@@ -233,6 +233,7 @@ uint32_t cf_type_align(CType t) {
         return cf_type_align(elem);
     }
     if (t.ptr_depth > 0) return 8;
+    if (t.alignment) return t.alignment;
     switch (t.base) {
     case TY_VOID: case TY_BOOL: case TY_I8: case TY_U8: return 1;
     case TY_I16:  case TY_U16: return 2;
@@ -6084,8 +6085,18 @@ static void record_global_initializer(GlobalInit init) {
 }
 
 static void record_glob_init(uint32_t off, uint8_t mk, int64_t val) {
-    if (val || (g_cf.cli_flags & CLI_HOSTED_OBJ))
-        record_global_initializer((GlobalInit){off, mk, INIT_VALUE, 0, val});
+    bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
+    if (!object && !val) return;
+    uint32_t width = cf_mem_width(mk);
+    /* The object writer groups initializers by aligned 8-byte words. */
+    if (object && (off & 7u) + width > 8) {
+        for (uint32_t i = 0; i < width; i++) {
+            uint8_t byte = (uint8_t)((uint64_t)val >> (8 * i));
+            record_global_initializer((GlobalInit){off + i, MEM_U8, INIT_VALUE, 0, byte});
+        }
+        return;
+    }
+    record_global_initializer((GlobalInit){off, mk, INIT_VALUE, 0, val});
 }
 
 static int64_t parse_const_val_for_type(CType ty);
@@ -6261,10 +6272,33 @@ static int64_t parse_const_val_for_type(CType ty) {
     return parse_const_expr();
 }
 
-/* `typedef int Row[4];` — legal at file and block scope in C. */
+static uint8_t parse_typedef_alignment(uint8_t alignment) {
+    while (tok_is_ident_eq(cur_tok(), CF_STR_LIT("__attribute__")) ||
+           tok_is_ident_eq(cur_tok(), CF_STR_LIT("__attribute"))) {
+        s_pos++;
+        expect_tok(TOK_LPAREN, "'(' after __attribute__");
+        expect_tok(TOK_LPAREN, "'(' in typedef attribute");
+        if (!tok_is_ident_eq(cur_tok(), CF_STR_LIT("aligned")) &&
+            !tok_is_ident_eq(cur_tok(), CF_STR_LIT("__aligned__")))
+            cf_die((int)cur_line(), "expected aligned attribute on typedef");
+        s_pos++;
+        expect_tok(TOK_LPAREN, "'(' after aligned");
+        int64_t value = parse_const_expr();
+        if (value < 1 || value > 8 || (value & (value - 1)) != 0)
+            cf_die((int)cur_line(), "typedef alignment must be a power of two from 1 to 8");
+        alignment = (uint8_t)value;
+        expect_tok(TOK_RPAREN, "')' after alignment");
+        expect_tok(TOK_RPAREN, "')' in typedef attribute");
+        expect_tok(TOK_RPAREN, "')' after typedef attribute");
+    }
+    return alignment;
+}
+
 static void parse_typedef_decl(void) {
     s_pos++; /* 'typedef' */
+    uint8_t alignment = parse_typedef_alignment(0);
     CType base = parse_type_spec(NULL, NULL);
+    alignment = parse_typedef_alignment(alignment);
     while (peek_kind() == TOK_STAR) { s_pos++; base.ptr_depth++; }
     CfStr alias;
     if (is_fn_ptr_declarator()) {
@@ -6287,6 +6321,13 @@ static void parse_typedef_decl(void) {
                 expect_tok(TOK_RBRACK, "']' in typedef");
             }
         }
+    }
+    alignment = parse_typedef_alignment(alignment);
+    if (alignment) {
+        base.alignment = 0;
+        if (base.ptr_depth || base.is_array || ty_is_struct(base) || alignment > cf_type_align(base))
+            cf_die((int)cur_line(), "aligned typedef requires a scalar and alignment no greater than its natural alignment");
+        base.alignment = alignment;
     }
     expect_tok(TOK_SEMI, "';' after typedef");
     add_typedef(alias, base);

@@ -1754,7 +1754,6 @@ static int compare_init_word(const void *ap, const void *bp) {
 
 static bool write_object_globals(FILE *out) {
     static const GlobalInit *ordered[MAX_GLOB_INITS];
-    static const uint8_t sizes[] = {1, 1, 2, 2, 4, 4, 8, 4, 8};
     uint32_t count, next = 0;
     const GlobalInit *inits = cf_global_initializers(&count);
     for (uint32_t i = 0; i < count; i++) ordered[i] = &inits[i];
@@ -1782,7 +1781,7 @@ static bool write_object_globals(FILE *out) {
             const GlobalInit *pointer = NULL;
             do {
                 const GlobalInit *init = ordered[next++];
-                uint32_t width = sizes[init->mem_kind];
+                uint32_t width = cf_mem_width(init->mem_kind);
                 if (init->data_off < off || width > stop - init->data_off) {
                     fprintf(stderr, "cfabric: invalid initializer layout for '%s'\n", var->name);
                     return false;
