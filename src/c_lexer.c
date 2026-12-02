@@ -17,6 +17,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <pwd.h>
@@ -194,7 +195,7 @@ static void macro_index_insert(uint32_t idx) {
     s_macro_head[b] = (int32_t)idx + 1;
 }
 enum {
-    VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_IOCTL, VH_COUNT
+    VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_IOCTL, VH_GRP, VH_COUNT
 };
 static uint8_t  s_vhdr_seen[VH_COUNT]; /* prevent duplicate virtual header injection */
 
@@ -1179,6 +1180,16 @@ static void inject_virtual_header(CfStr hdr) {
             EMIT_HOST_STRUCT(passwd, fields);
             pp_emit_str("extern struct passwd *getpwuid(uid_t);\n"
                         "extern struct passwd *getpwnam(const char *);\n");
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("grp.h"))) {
+        if (!s_vhdr_seen[VH_GRP]) {
+            s_vhdr_seen[VH_GRP] = 1;
+            inject_sys_types();
+#ifdef __linux__
+            pp_emit_str("extern int setgroups(size_t, const gid_t *);\n");
+#else
+            pp_emit_str("extern int setgroups(int, const gid_t *);\n");
+#endif
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("dirent.h"))) {
         if (!s_vhdr_seen[22]) {
