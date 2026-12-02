@@ -1720,8 +1720,21 @@ static bool inject_virtual_header(CfStr hdr) {
             inject_sys_types();
             EMIT_HOST_OPAQUE(posix_spawn_file_actions_t);
             EMIT_HOST_OPAQUE(posix_spawnattr_t);
-            pp_emit_str("extern int posix_spawn(pid_t *, const char *, const posix_spawn_file_actions_t *, "
-                        "const posix_spawnattr_t *, char *const *, char *const *);\n");
+            DEFINE_HOST_INT(POSIX_SPAWN_SETPGROUP);
+            pp_emit_str(
+                "extern int posix_spawn(pid_t *, const char *, const posix_spawn_file_actions_t *, "
+                "const posix_spawnattr_t *, char *const *, char *const *);\n"
+                "extern int posix_spawnp(pid_t *, const char *, const posix_spawn_file_actions_t *, "
+                "const posix_spawnattr_t *, char *const *, char *const *);\n"
+                "extern int posix_spawn_file_actions_init(posix_spawn_file_actions_t *);\n"
+                "extern int posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *);\n"
+                "extern int posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *, int, int);\n"
+                "extern int posix_spawn_file_actions_addclose(posix_spawn_file_actions_t *, int);\n"
+                "extern int posix_spawnattr_init(posix_spawnattr_t *);\n"
+                "extern int posix_spawnattr_destroy(posix_spawnattr_t *);\n"
+                "extern int posix_spawnattr_setpgroup(posix_spawnattr_t *, pid_t);\n"
+                "extern int posix_spawnattr_setflags(posix_spawnattr_t *, short);\n"
+            );
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("fcntl.h"))) {
         if (!s_vhdr_seen[9]) {
