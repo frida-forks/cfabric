@@ -45,6 +45,12 @@
 #ifdef __linux__
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
+#if defined(__aarch64__) && defined(__has_include)
+#if __has_include(<asm/ptrace.h>)
+#include <asm/ptrace.h>
+#define CF_HAS_ARM64_PTRACE 1
+#endif
+#endif
 #endif
 
 #define MAX_MACRO_PARAMS 127
@@ -208,7 +214,7 @@ static void macro_index_insert(uint32_t idx) {
 enum {
     VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_IOCTL, VH_GRP,
     VH_NETDB, VH_NET_IF, VH_SIGSET, VH_POLL, VH_PTRACE, VH_UIO, VH_SHM, VH_XATTR, VH_MALLOC,
-    VH_ATOMICS, VH_COUNT
+    VH_ATOMICS, VH_ARM64_PTRACE, VH_COUNT
 };
 static uint8_t  s_vhdr_seen[VH_COUNT]; /* prevent duplicate virtual header injection */
 
@@ -659,6 +665,51 @@ static void inject_stdatomic(void) {
 #undef ATOMIC_BINARY
 #undef ATOMIC_FUNCTION
 }
+
+#ifdef CF_HAS_ARM64_PTRACE
+static void inject_arm64_ptrace(void) {
+    if (s_vhdr_seen[VH_ARM64_PTRACE]) return;
+    s_vhdr_seen[VH_ARM64_PTRACE] = 1;
+    HostField regs[] = {
+        HOST_ARRAY(user_pt_regs, regs, uint64_t), HOST_FIELD(user_pt_regs, sp),
+        HOST_FIELD(user_pt_regs, pc), HOST_FIELD(user_pt_regs, pstate),
+    };
+    EMIT_HOST_STRUCT(user_pt_regs, regs);
+
+    pp_emit_str("struct __cf_hwdebug_reg { uint64_t addr; uint32_t ctrl; uint32_t pad; };\n");
+    HostField hwdebug[] = {
+        HOST_FIELD(user_hwdebug_state, dbg_info), HOST_FIELD(user_hwdebug_state, pad),
+        {"dbg_regs", offsetof(struct user_hwdebug_state, dbg_regs),
+         HOST_FIELD_SIZE(user_hwdebug_state, dbg_regs), HOST_ALIGN(uint64_t), "struct __cf_hwdebug_reg", false,
+         HOST_FIELD_SIZE(user_hwdebug_state, dbg_regs) / HOST_FIELD_SIZE(user_hwdebug_state, dbg_regs[0])},
+    };
+    EMIT_HOST_STRUCT(user_hwdebug_state, hwdebug);
+
+#ifdef SVE_PT_SIZE
+    emit_host_opaque("__cf_fpsimd_reg", sizeof(__uint128_t), HOST_ALIGN(__uint128_t));
+    HostField fpsimd[] = {
+        {"vregs", offsetof(struct user_fpsimd_state, vregs), HOST_FIELD_SIZE(user_fpsimd_state, vregs),
+         HOST_ALIGN(__uint128_t), "__cf_fpsimd_reg", false, HOST_FIELD_SIZE(user_fpsimd_state, vregs) / sizeof(__uint128_t)},
+        HOST_FIELD(user_fpsimd_state, fpsr), HOST_FIELD(user_fpsimd_state, fpcr),
+        HOST_ARRAY(user_fpsimd_state, __reserved, uint32_t),
+    };
+    EMIT_HOST_STRUCT(user_fpsimd_state, fpsimd);
+    HostField sve[] = {
+        HOST_FIELD(user_sve_header, size), HOST_FIELD(user_sve_header, max_size),
+        HOST_FIELD(user_sve_header, vl), HOST_FIELD(user_sve_header, max_vl),
+        HOST_FIELD(user_sve_header, flags), HOST_FIELD(user_sve_header, __reserved),
+    };
+    EMIT_HOST_STRUCT(user_sve_header, sve);
+    pp_emit_str("typedef uint32_t __u32;\n");
+    DEFINE_HOST_INT(SVE_PT_REGS_MASK);
+    DEFINE_HOST_INT(SVE_PT_REGS_FPSIMD);
+    DEFINE_HOST_INT(SVE_PT_REGS_SVE);
+    DEFINE_HOST_INT(SVE_PT_FPSIMD_OFFSET);
+    define_macro(CF_STR_LIT("SVE_PT_SIZE"), CF_STR_LIT(STRINGIFY_HOST(SVE_PT_SIZE(vq, flags))),
+                 (CfStr[]){CF_STR_LIT("vq"), CF_STR_LIT("flags")}, 2, false, true);
+#endif
+}
+#endif
 
 static void inject_select(void) {
     if (s_vhdr_seen[27]) return;
@@ -1616,6 +1667,10 @@ static bool inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(PTRACE_EVENT_EXIT);
             pp_emit_str("extern long ptrace(int, ...);\n");
         }
+#ifdef CF_HAS_ARM64_PTRACE
+    } else if (cf_str_eq(hdr, CF_STR_LIT("asm/ptrace.h"))) {
+        if (g_cf.target_arch == ARCH_ARM64) inject_arm64_ptrace();
+#endif
 #endif
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/wait.h"))) {
         if (!s_vhdr_seen[17]) {
