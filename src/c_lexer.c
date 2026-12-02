@@ -2206,7 +2206,11 @@ static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args, 
     PpBuffer *out = &s_substitutions[depth];
     out->len = 0;
     bool separate = false;
+    bool empty_operand = false;
+    enum { NO_PASTE, PASTE_TOKEN, PASTE_EMPTY } pending = NO_PASTE;
     while (p < end) {
+        if (is_pp_space(*p)) { p++; continue; }
+        bool placemarker = false;
         const char *start = p;
         const char *number_end = pp_number_end(p, end);
         if (*p == '"' || *p == '\'') {
@@ -2215,19 +2219,23 @@ static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args, 
             p = number_end;
         } else if (*p == '#' && p + 1 < end && p[1] == '#') {
             append_macro_chunk(out, cf_str_between(segment, start), separate);
-            while (out->len && is_pp_space(out->data[out->len - 1])) out->len--;
+            /* An empty left operand never pastes with an earlier source token. */
+            if (!empty_operand)
+                while (out->len && is_pp_space(out->data[out->len - 1])) out->len--;
             p += 2;
             while (p < end && is_pp_space(*p)) p++;
             /* GNU , ## __VA_ARGS__ elides the comma only for an omitted pack. */
             CfStr pack = CF_STR_LIT("__VA_ARGS__");
-            if (m->variadic && out->len && out->data[out->len - 1] == ',' &&
+            if (!empty_operand && m->variadic && out->len && out->data[out->len - 1] == ',' &&
                 (size_t)(end - p) >= pack.len && !memcmp(p, pack.ptr, pack.len) &&
                 (p + pack.len == end || !is_ident_char(p[pack.len]))) {
                 if (nargs == m->num_params) out->len--;
                 else pp_append(out, CF_STR_LIT(" "));
             }
             segment = p;
-            separate = false;
+            separate = empty_operand;
+            pending = empty_operand ? PASTE_EMPTY : PASTE_TOKEN;
+            continue;
         } else if (*p == '#' || is_ident_start(*p)) {
             bool stringify = *p == '#';
             if (stringify) {
@@ -2242,8 +2250,10 @@ static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args, 
                 append_macro_chunk(out, cf_str_between(segment, start), separate);
                 bool paste = next_to_paste(body.ptr, end, start, p);
                 if (stringify) stringify_arg(out, arg);
-                else if (paste) pp_append(out, arg);
-                else expand_to_buf(arg, depth + 1, out, NULL, active, true);
+                else if (paste) {
+                    append_macro_chunk(out, arg, pending == PASTE_EMPTY);
+                    placemarker = !arg.len && pending != PASTE_TOKEN;
+                } else expand_to_buf(arg, depth + 1, out, NULL, active, true);
                 segment = p;
                 separate = !paste;
             } else if (stringify) {
@@ -2253,6 +2263,8 @@ static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args, 
         } else {
             p++;
         }
+        empty_operand = placemarker;
+        pending = NO_PASTE;
     }
     if (segment == body.ptr) return body;
     append_macro_chunk(out, cf_str_between(segment, end), separate);

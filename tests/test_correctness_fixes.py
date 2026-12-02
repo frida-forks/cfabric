@@ -239,6 +239,16 @@ def differential_cases():
         }
     """
 
+    out["empty_token_paste_operands"] = """
+        #define DECL(a) int a ## run(void);
+        #define TRIPLE(a, b, c) a ## b ## c
+        #define SEPARATE(a, b) +a ## b
+        DECL()
+        static int any_name(void) { return 4; }
+        int run(void) { return TRIPLE(any, , _name)() + TRIPLE(, , any_name)(); }
+        int main(void) { return run() != 8 || SEPARATE(, +) 5 != 5; }
+    """
+
     out["multiline_macro_comments"] = """
         #include <stdio.h>
         #define PACK(declaration) declaration __attribute__((packed))
