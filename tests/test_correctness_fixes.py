@@ -145,6 +145,23 @@ def differential_cases():
         }
     """
 
+    out["macro_token_boundaries"] = """
+        #include <stdio.h>
+        #define ERR_UND -1
+        #define NEGATE(x) -x
+        #define PLUS() +
+        #define ID() a
+        #define PASTE(l, r) l ## r
+        static int table[2] = {[-ERR_UND] = 4};
+        int main(void) {
+            int a = 2, b = 3;
+            int sum = ID()PLUS()+b;
+            PASTE(-, -)a;
+            printf("%d %d %d %d\\n", table[1], NEGATE(-5), sum, a);
+            return 0;
+        }
+    """
+
     out["multiline_macro_comments"] = """
         #include <stdio.h>
         #define PACK(declaration) declaration __attribute__((packed))

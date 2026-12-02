@@ -1898,6 +1898,22 @@ static bool is_pp_space(char c) {
     return c == ' ' || c == '\t';
 }
 
+static void append_macro_chunk(PpBuffer *out, CfStr text, bool separate) {
+    if (separate && out->len && text.len) {
+        char left = out->data[out->len - 1], right = text.ptr[0];
+        if ((is_ident_char(left) && is_ident_char(right)) ||
+            (left == '.' && (right == '.' || (right >= '0' && right <= '9'))) ||
+            (right == '.' && left >= '0' && left <= '9') ||
+            (right == '=' && strchr("+-*/%&|^!=<>", left)) ||
+            (left == right && strchr("+-&|<>#", left)) ||
+            (left == '-' && right == '>') || (left == '/' && (right == '/' || right == '*')) ||
+            (left == '<' && (right == ':' || right == '%')) ||
+            (left == '%' && (right == ':' || right == '>')) || (left == ':' && right == '>'))
+            pp_append(out, CF_STR_LIT(" "));
+    }
+    pp_append(out, text);
+}
+
 static int macro_param_index(const MacroDef *m, CfStr name) {
     if (m->variadic && cf_str_eq(name, CF_STR_LIT("__VA_ARGS__"))) return m->num_params;
     for (int i = 0; i < m->num_params; i++) {
@@ -1964,7 +1980,7 @@ typedef struct MacroExpansion {
 } MacroExpansion;
 
 static void expand_to_buf(CfStr input, int depth, PpBuffer *out, MacroTail *tail,
-                          const MacroExpansion *active);
+                          const MacroExpansion *active, bool separate);
 
 static bool next_to_paste(const char *start, const char *end, const char *left, const char *right) {
     while (left > start && is_pp_space(left[-1])) left--;
@@ -1980,6 +1996,7 @@ static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args, 
     const char *segment = p;
     PpBuffer *out = &s_substitutions[depth];
     out->len = 0;
+    bool separate = false;
     while (p < end) {
         const char *start = p;
         const char *number_end = pp_number_end(p, end);
@@ -1988,7 +2005,7 @@ static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args, 
         } else if (number_end != p) {
             p = number_end;
         } else if (*p == '#' && p + 1 < end && p[1] == '#') {
-            pp_append(out, cf_str_between(segment, start));
+            append_macro_chunk(out, cf_str_between(segment, start), separate);
             while (out->len && is_pp_space(out->data[out->len - 1])) out->len--;
             p += 2;
             while (p < end && is_pp_space(*p)) p++;
@@ -2001,6 +2018,7 @@ static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args, 
                 else pp_append(out, CF_STR_LIT(" "));
             }
             segment = p;
+            separate = false;
         } else if (*p == '#' || is_ident_start(*p)) {
             bool stringify = *p == '#';
             if (stringify) {
@@ -2012,13 +2030,15 @@ static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args, 
             int idx = macro_param_index(m, cf_str_between(id, p));
             if (idx >= 0 && (idx < nargs || (m->variadic && idx == m->num_params))) {
                 CfStr arg = idx < nargs ? args[idx] : CF_STR_LIT("");
-                pp_append(out, cf_str_between(segment, start));
+                append_macro_chunk(out, cf_str_between(segment, start), separate);
+                bool paste = next_to_paste(body.ptr, end, start, p);
                 if (stringify) stringify_arg(out, arg);
-                else if (next_to_paste(body.ptr, end, start, p)) pp_append(out, arg);
-                else expand_to_buf(arg, depth + 1, out, NULL, active);
+                else if (paste) pp_append(out, arg);
+                else expand_to_buf(arg, depth + 1, out, NULL, active, true);
                 segment = p;
+                separate = !paste;
             } else if (stringify) {
-                pp_append(out, cf_str_between(segment, start));
+                append_macro_chunk(out, cf_str_between(segment, start), separate);
                 segment = p;
             }
         } else {
@@ -2026,7 +2046,7 @@ static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args, 
         }
     }
     if (segment == body.ptr) return body;
-    pp_append(out, cf_str_between(segment, end));
+    append_macro_chunk(out, cf_str_between(segment, end), separate);
     return out->len ? cf_str(out->data, out->len) : CF_STR_LIT("");
 }
 
@@ -2038,7 +2058,7 @@ static bool macro_is_active(int index, const MacroExpansion *active) {
 }
 
 static void expand_to_buf(CfStr input, int exp_depth, PpBuffer *out, MacroTail *tail,
-                          const MacroExpansion *active) {
+                          const MacroExpansion *active, bool separate) {
     if (exp_depth == MAX_MACRO_EXP_DEPTH) cf_die(0, "macro expansion is too deep");
     const char *p = input.ptr;
     const char *end = p + input.len;
@@ -2058,9 +2078,10 @@ static void expand_to_buf(CfStr input, int exp_depth, PpBuffer *out, MacroTail *
                 if (cf_str_eq(name, CF_STR_LIT("__LINE__"))) {
                     char number[16];
                     snprintf(number, sizeof(number), "%d", s_source_line);
-                    pp_append(out, cf_str_between(segment, start));
-                    pp_append(out, cf_str_cstr(number));
+                    append_macro_chunk(out, cf_str_between(segment, start), separate);
+                    append_macro_chunk(out, cf_str_cstr(number), true);
                     segment = p;
+                    separate = true;
                     continue;
                 }
                 const MacroDef *m = &s_macros[idx];
@@ -2086,23 +2107,24 @@ static void expand_to_buf(CfStr input, int exp_depth, PpBuffer *out, MacroTail *
                     else p = q;
                     text = substitute_macro(m, text, args, nargs, exp_depth, active);
                 }
-                pp_append(out, cf_str_between(segment, start));
+                append_macro_chunk(out, cf_str_between(segment, start), separate);
                 MacroTail next = {p, end, tail};
                 MacroExpansion expansion = {idx, active};
-                expand_to_buf(text, exp_depth + 1, out, &next, &expansion);
+                expand_to_buf(text, exp_depth + 1, out, &next, &expansion, true);
                 segment = p = next.pos;
+                separate = true;
             }
         } else {
             p++;
         }
     }
-    pp_append(out, cf_str_between(segment, end));
+    append_macro_chunk(out, cf_str_between(segment, end), separate);
 }
 
 /* Expand straight into pp_buf, which backs identifier tokens. */
 static void expand_line_with_macros(CfStr line) {
     size_t start = s_pp_output.len;
-    expand_to_buf(line, 0, &s_pp_output, NULL, NULL);
+    expand_to_buf(line, 0, &s_pp_output, NULL, NULL, false);
     for (size_t i = start; i < s_pp_output.len; i++)
         if (s_pp_output.data[i] == '\n') s_pp_line++;
 }
@@ -2279,7 +2301,7 @@ static bool eval_pp_if_cond(CfStr condition) {
         condition = cf_str(pre->data, pre->len);
     }
     exp->len = 0;
-    expand_to_buf(condition, 0, exp, NULL, NULL);
+    expand_to_buf(condition, 0, exp, NULL, NULL, false);
     pp_reserve(exp, 1);
     exp->data[exp->len] = '\0';
     s_pe = exp->data;
