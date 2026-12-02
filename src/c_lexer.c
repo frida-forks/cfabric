@@ -1392,6 +1392,7 @@ static bool inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("O_RDWR",   "2");
             DEFINE_HOST_INT(O_SYNC);
             DEFINE_HOST_INT(O_NONBLOCK);
+            DEFINE_HOST_INT(O_NOCTTY);
 #ifdef O_CLOEXEC
             DEFINE_HOST_INT(O_CLOEXEC);
 #endif
