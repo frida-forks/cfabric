@@ -486,11 +486,11 @@ typedef struct {
     uint16_t fn_sig;      /* 0 = ordinary type, otherwise function signature index + 1 */
     uint8_t  ptr_depth;   /* 0 = value, 1 = T*, 2 = T**, ... */
     uint8_t  is_array:4;  /* 1 if array type (decays to pointer in rvalue) */
-    uint8_t  ptr_to_arr:4;/* 1 for T(*)[N], 0 for T*[N] at pointer depth 1 */
+    uint8_t  ptr_to_arr:4;/* Pointer layers outside the array shape */
     uint8_t  alignment;   /* scalar typedef override, or 0 for natural alignment */
     uint8_t  atomic_level; /* atomic qualifier at pointer depth + 1, or zero */
-    uint32_t array_len;   /* element count when is_array == 1 (supports multi-dim via elem_stride) */
-    uint32_t inner_len;   /* 2nd dim length for 2D arrays T[M][N] (0 for 1D) */
+    uint32_t array_len;   /* Element count of the outermost array dimension */
+    uint32_t inner_shape; /* Index + 1 of the remaining dimensions, or zero */
 } CType;
 
 enum AtomicOrder {

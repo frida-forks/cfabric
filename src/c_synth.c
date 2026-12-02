@@ -171,90 +171,73 @@ static void qualify_atomic(CType *type) {
     type->atomic_level = type->ptr_depth + 1;
 }
 
-static CType ptr_to(CType t) {
-    if (t.is_array) {
-        if (t.ptr_to_arr) {
-            /* T(**)[N]: one more pointer over the same shape */
-            t.ptr_depth++;
-            return t;
-        }
+typedef struct {
+    uint32_t length, next;
+} ArrayDimension;
+
+static ArrayDimension *s_array_shape;
+static uint32_t s_array_shapes;
+static size_t s_array_capacity;
+
+static uint32_t array_dimension(uint32_t length, uint32_t next) {
+    for (uint32_t i = 0; i < s_array_shapes; i++) {
+        if (s_array_shape[i].length == length && s_array_shape[i].next == next) return i + 1;
+    }
+    if (s_array_shapes == s_array_capacity) {
+        size_t capacity = s_array_capacity ? 2 * s_array_capacity : 32;
+        if (capacity > UINT32_MAX || capacity > SIZE_MAX / sizeof(*s_array_shape))
+            cf_die((int)cur_line(), "array shape table overflow");
+        ArrayDimension *shape = realloc(s_array_shape, capacity * sizeof(*shape));
+        if (!shape) cf_die((int)cur_line(), "cannot grow array shape table");
+        s_array_shape = shape;
+        s_array_capacity = capacity;
+    }
+    s_array_shape[s_array_shapes++] = (ArrayDimension){length, next};
+    return s_array_shapes;
+}
+
+static CType array_element(CType t) {
+    if (t.inner_shape) {
+        ArrayDimension dim = s_array_shape[t.inner_shape - 1];
+        t.array_len = dim.length;
+        t.inner_shape = dim.next;
+    } else {
         t.is_array = 0;
         t.array_len = 0;
-        t.ptr_to_arr = 0;
-        if (t.inner_len > 0) {
-            /* Decaying T[M][N] yields the row pointer T(*)[N], not T*: the
-             * row shape survives so a second subscript can chain through it. */
-            t.is_array = 1;
-            t.array_len = t.inner_len;
-            t.inner_len = 0;
-            t.ptr_to_arr = 1;
-        }
     }
-    t.ptr_depth++;
     return t;
 }
 
+static CType addr_of_type(CType t) {
+    if (t.ptr_depth == UINT8_MAX || (t.is_array && t.ptr_to_arr == 15))
+        cf_die((int)cur_line(), "pointer nesting is too deep");
+    t.ptr_depth++;
+    if (t.is_array) t.ptr_to_arr++;
+    return t;
+}
+
+/* Array decay yields a pointer to the element, which may itself be an array. */
+static CType ptr_to(CType t) {
+    return addr_of_type(t.is_array && !t.ptr_to_arr ? array_element(t) : t);
+}
+
 static CType deref_type(CType t) {
-    if (t.is_array) {
-        /* Pointer-to-array T(*)[M][N]: the pointer level peels off and the
-         * array shape survives (deref(int(*)[4]) == int[4]). */
-        if (t.ptr_to_arr && t.ptr_depth > 0) {
-            t.ptr_depth--;
-            t.ptr_to_arr = 0;
-            return t;
-        }
-        /* Plain array object T[M][N] -> element T[N]; T[M] -> T. The pointer
-         * depth belongs to the element (array of fn ptrs, array of T*). */
-        t.is_array = 0;
-        t.array_len = 0;
-        t.ptr_to_arr = 0;
-        if (t.inner_len > 0) {
-            t.is_array = 1;
-            t.array_len = t.inner_len;
-            t.inner_len = 0;
-        }
-        return t;
-    }
-    if (t.ptr_depth > 0) {
+    if (t.is_array && !t.ptr_to_arr) return array_element(t);
+    if (t.ptr_depth) {
         if (atomic_object(t)) t.atomic_level = 0;
         t.ptr_depth--;
+        if (t.ptr_to_arr) t.ptr_to_arr--;
         return t;
     }
     cf_die((int)cur_line(), "cannot dereference non-pointer type");
     return t;
 }
 
-/* &arr yields pointer-to-array (T(*)[N]), &scalar is T*. */
-static CType addr_of_type(CType t) {
-    if (t.is_array && t.ptr_depth == 0) {
-        t.ptr_depth++;
-        t.ptr_to_arr = 1;
-        return t;
-    }
-    if (t.is_array) {          /* &rowptr: one more pointer over the shape */
-        t.ptr_depth++;
-        return t;
-    }
-    return ptr_to(t);
-}
-
-/* Apply `name[len][inner]` to a declared type. For a plain base the first dim
- * is array_len and the second becomes inner_len (T[M][N]); for a typedef'd
- * array base (Row m[3], Row == int[4]) the new dim wraps the existing shape. */
-static void decl_apply_dims(CType *ty, uint32_t alen) {
-    if (ty->is_array && ty->array_len > 0) {
-        if (ty->inner_len > 0) cf_die((int)cur_line(), "more than two array dimensions");
-        ty->inner_len = ty->array_len;
-        ty->array_len = alen;
-        return;
-    }
+static void decl_apply_dims(CType *ty, uint32_t length) {
+    if (ty->ptr_to_arr) cf_die((int)cur_line(), "array of pointers to arrays is unsupported");
+    if (ty->is_array) ty->inner_shape = array_dimension(ty->array_len, ty->inner_shape);
     ty->is_array = 1;
-    ty->array_len = alen;
-}
-
-static void decl_apply_inner(CType *ty, uint32_t ilen) {
-    if (ty->inner_len > 0) cf_die((int)cur_line(), "more than two array dimensions");
-    ty->inner_len = ilen;
+    ty->array_len = length;
 }
 
 uint32_t cf_type_align(CType t) {
@@ -671,6 +654,21 @@ static bool is_type_start(uint32_t pos);
 static void parse_typedef_decl(void);
 static CType parse_type_name(void);
 static int64_t parse_const_expr(void);
+
+static void parse_array_dimensions(CType *type) {
+    uint32_t lengths[64];
+    size_t count = 0;
+    while (peek_kind() == TOK_LBRACK) {
+        if (count == sizeof(lengths) / sizeof(*lengths))
+            cf_die((int)cur_line(), "too many array dimensions");
+        s_pos++;
+        if (count && peek_kind() == TOK_RBRACK)
+            cf_die((int)cur_line(), "only the outer array dimension can omit its size");
+        lengths[count++] = peek_kind() == TOK_RBRACK ? 0 : (uint32_t)parse_const_expr();
+        expect_tok(TOK_RBRACK, "']'");
+    }
+    while (count) decl_apply_dims(type, lengths[--count]);
+}
 static uint32_t parse_sizeof(void);
 static int binop_prec(uint16_t kind);
 
@@ -997,7 +995,7 @@ static bool is_type_qualifier(uint16_t kind) {
 static void parse_pointer_stars(CType *type) {
     while (peek_kind() == TOK_STAR) {
         s_pos++;
-        type->ptr_depth++;
+        *type = addr_of_type(*type);
         while (is_type_qualifier(peek_kind()) || peek_kind() == TOK_KW_ATOMIC) {
             if (peek_kind() == TOK_KW_ATOMIC) qualify_atomic(type);
             s_pos++;
@@ -1078,23 +1076,9 @@ static FnSig parse_fn_parameters(CType ret_ty, CfStr *names) {
                 pt = fnptr;
             } else {
                 name = parse_declarator_name();
-                if (peek_kind() == TOK_LBRACK) {
-                    s_pos++;
-                    if (peek_kind() != TOK_RBRACK) (void)parse_const_expr();
-                    expect_tok(TOK_RBRACK, "']'");
-                    if (peek_kind() == TOK_LBRACK) {
-                        s_pos++;
-                        uint32_t n2 = (peek_kind() == TOK_RBRACK)
-                                      ? 0 : (uint32_t)parse_const_expr();
-                        expect_tok(TOK_RBRACK, "']'");
-                        if (n2 == 0)
-                            cf_die((int)cur_line(), "array parameter needs an inner size: int m[][4]");
-                        pt.is_array   = 1;
-                        pt.ptr_to_arr = 1;
-                        pt.array_len  = n2;
-                        pt.inner_len  = 0;
-                    }
-                    pt.ptr_depth++;
+                parse_array_dimensions(&pt);
+                if (pt.is_array && !pt.ptr_to_arr) {
+                    pt = ptr_to(pt);
                 } else if (is_function_type(pt)) {
                     pt.ptr_depth++;
                 }
@@ -1113,8 +1097,10 @@ static FnSig parse_fn_parameters(CType ret_ty, CfStr *names) {
 /* Parses `(*[name][ [N] ])(param_types...)` after return type specifier + return stars */
 static bool try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, CType *out_ty) {
     if (!is_fn_ptr_declarator()) return false;
-    s_pos += 2; /* skip '(' '*' */
+    s_pos += 2;
+    unsigned pointers = 1;
     while (is_type_qualifier(peek_kind()) || peek_kind() == TOK_STAR) {
+        if (peek_kind() == TOK_STAR) pointers++;
         s_pos++;
     }
     if (out_name) *out_name = (CfStr){0};
@@ -1122,46 +1108,20 @@ static bool try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, CType *out_ty) 
         if (out_name) *out_name = tok_name(cur_tok());
         s_pos++;
     }
-    uint8_t  is_arr = 0;
-    uint32_t arr_len = 0;
-    if (peek_kind() == TOK_LBRACK) {
-        s_pos++;
-        arr_len = (peek_kind() == TOK_RBRACK) ? 0 : (uint32_t)parse_const_expr();
-        expect_tok(TOK_RBRACK, "']' in function pointer array");
-        is_arr = 1;
-    }
+    CType ft = make_type(TY_VOID);
+    parse_array_dimensions(&ft);
     expect_tok(TOK_RPAREN, "')' in function pointer declarator");
-    if (!is_arr && peek_kind() == TOK_LBRACK) {
-        /* int (*p)[4]  or  int (*p)[3][4]: pointer-to-array declarator. */
-        s_pos++;
-        uint32_t n1 = (peek_kind() == TOK_RBRACK) ? 0 : (uint32_t)parse_const_expr();
-        expect_tok(TOK_RBRACK, "']' in pointer-to-array declarator");
-        uint32_t n2 = 0;
-        if (peek_kind() == TOK_LBRACK) {
-            s_pos++;
-            n2 = (peek_kind() == TOK_RBRACK) ? 0 : (uint32_t)parse_const_expr();
-            expect_tok(TOK_RBRACK, "']' in pointer-to-array declarator");
-        }
-        if (n1 == 0)
-            cf_die((int)cur_line(), "pointer to array needs a size: int (*p)[4]");
+    if (!ft.is_array && peek_kind() == TOK_LBRACK) {
         CType at = ret_ty;
-        at.is_array   = 1;
-        at.ptr_to_arr = 1;
-        at.array_len  = n1;
-        at.inner_len  = n2;
-        at.ptr_depth  = (uint8_t)(ret_ty.ptr_depth + 1);
-        at.fn_sig     = 0;
+        parse_array_dimensions(&at);
+        while (pointers--) at = addr_of_type(at);
         *out_ty = at;
         return true;
     }
     FnSig sig = parse_fn_parameters(ret_ty, NULL);
-    CType ft;
-    memset(&ft, 0, sizeof(ft));
-    ft.base      = TY_VOID;
-    ft.ptr_depth = 1;
-    ft.is_array  = is_arr;
-    ft.array_len = arr_len;
-    ft.fn_sig    = register_fn_sig(sig);
+    if (pointers > UINT8_MAX) cf_die((int)cur_line(), "pointer nesting is too deep");
+    ft.ptr_depth = (uint8_t)pointers;
+    ft.fn_sig = register_fn_sig(sig);
     *out_ty = ft;
     return true;
 }
@@ -1210,18 +1170,8 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
             } else if (peek_kind() == TOK_IDENT) {
                 fname = tok_name(cur_tok());
                 s_pos++;
-                if (peek_kind() == TOK_LBRACK) {
-                    s_pos++;
-                    flexible = peek_kind() == TOK_RBRACK;
-                    uint32_t alen = flexible ? 0 : (uint32_t)parse_const_expr();
-                    expect_tok(TOK_RBRACK, "']'");
-                    decl_apply_dims(&ft, alen);
-                    if (peek_kind() == TOK_LBRACK) {
-                        s_pos++;
-                        decl_apply_inner(&ft, (uint32_t)parse_const_expr());
-                        expect_tok(TOK_RBRACK, "']'");
-                    }
-                }
+                flexible = peek_kind() == TOK_LBRACK && g_cf.tokens[s_pos + 1].kind == TOK_RBRACK;
+                parse_array_dimensions(&ft);
             }
             uint8_t bit_size = 0;
             if (peek_kind() == TOK_COLON) {
@@ -1442,16 +1392,7 @@ static CType parse_type_name(void) {
         try_parse_fn_ptr_decl(t, NULL, &fpt);
         return fpt;
     }
-    if (peek_kind() == TOK_LBRACK) {
-        s_pos++;
-        decl_apply_dims(&t, peek_kind() == TOK_RBRACK ? 0 : (uint32_t)parse_const_expr());
-        expect_tok(TOK_RBRACK, "']' in type name");
-        if (peek_kind() == TOK_LBRACK) {
-            s_pos++;
-            decl_apply_inner(&t, (uint32_t)parse_const_expr());
-            expect_tok(TOK_RBRACK, "']' in type name");
-        }
-    }
+    parse_array_dimensions(&t);
     return t;
 }
 
@@ -2062,7 +2003,7 @@ static ExprVal synth_paren_lvalue(LVal *out_lv) {
             out_lv->offset    = 0;
             out_lv->scale     = 0;
             out_lv->type      = dt;
-            if (ty_is_struct(dt) || dt.is_array) {
+            if (ty_is_struct(dt) || (dt.is_array && !dt.ptr_to_arr)) {
                 ev.wire = p.wire;                    /* address, as `*` does */
                 ev.type = dt;
             } else {
@@ -2974,7 +2915,7 @@ static ExprVal synth_unary(void) {
             return p; /* C99: *fp yields same function pointer */
         }
         CType dt = deref_type(p.type);
-        if (ty_is_struct(dt) || dt.is_array) {
+        if (ty_is_struct(dt) || (dt.is_array && !dt.ptr_to_arr)) {
             ExprVal r = { p.wire, dt };
             return r;
         }
@@ -3600,7 +3541,7 @@ static InitSlot init_next_slot(InitCursor *cursor) {
 
 static const Token *array_init_string(CType type) {
     const Token *string = cur_tok() + (peek_kind() == TOK_LBRACE);
-    return is_init_array(type) && !type.ptr_depth && !type.inner_len &&
+    return is_init_array(type) && !type.ptr_depth && !type.inner_shape &&
            (type.base == TY_I8 || type.base == TY_U8) && string->kind == TOK_STR ? string : NULL;
 }
 
@@ -3873,19 +3814,7 @@ static void synth_local_decl(void) {
                  * uninitialised local there restarted the demo every tic.
                  * Arrays are common here too (`extern int forwardmove[2];`). */
                 for (;;) {
-                    if (peek_kind() == TOK_LBRACK) {
-                        s_pos++;
-                        uint32_t alen = (peek_kind() == TOK_RBRACK)
-                                        ? 0 : (uint32_t)parse_const_expr();
-                        expect_tok(TOK_RBRACK, "']'");
-                        decl_apply_dims(&ty, alen);
-                        if (peek_kind() == TOK_LBRACK) {
-                            s_pos++;
-                            decl_apply_inner(&ty, (peek_kind() == TOK_RBRACK)
-                                                     ? 0 : (uint32_t)parse_const_expr());
-                            expect_tok(TOK_RBRACK, "']'");
-                        }
-                    }
+                    parse_array_dimensions(&ty);
                     parse_attributes(&attrs);
                     register_extern_var(name, ty, attrs.visibility);
                     if (peek_kind() != TOK_COMMA) break;
@@ -3923,17 +3852,7 @@ static void synth_local_decl(void) {
                        sig.num_params * sizeof(sig.param_types[0]));
                 return;
             }
-            if (peek_kind() == TOK_LBRACK) {
-                s_pos++;
-                uint32_t alen = (peek_kind() == TOK_RBRACK) ? 0 : (uint32_t)parse_const_expr();
-                expect_tok(TOK_RBRACK, "']'");
-                decl_apply_dims(&ty, alen);
-                if (peek_kind() == TOK_LBRACK) {
-                    s_pos++;
-                    decl_apply_inner(&ty, (uint32_t)parse_const_expr());
-                    expect_tok(TOK_RBRACK, "']'");
-                }
-            }
+            parse_array_dimensions(&ty);
         }
         parse_attributes(&attrs);
         if (attrs.packed)
@@ -4142,7 +4061,7 @@ static bool resolve_simd_arr(CfStr name, const LocalVar *iv_loc,
         ty = lv->type;
         if (!lv->on_stack && ty.ptr_depth == 1 && !ty.is_array) {
             out->is_glob = false; out->on_stack = false; out->id = lv->slot;
-        } else if (lv->on_stack && ty.is_array && ty.ptr_depth == 0 && ty.inner_len == 0) {
+        } else if (lv->on_stack && ty.is_array && ty.ptr_depth == 0 && ty.inner_shape == 0) {
             out->is_glob = false; out->on_stack = true; out->id = (int)lv->stack_off;
         } else {
             return false;
@@ -4151,7 +4070,7 @@ static bool resolve_simd_arr(CfStr name, const LocalVar *iv_loc,
         int gi = find_symbol(SYM_GLOBAL, name);
         if (gi < 0) return false;
         ty = g_cf.globals[gi].type;
-        if (!ty.is_array || ty.ptr_depth != 0 || ty.inner_len != 0) return false;
+        if (!ty.is_array || ty.ptr_depth != 0 || ty.inner_shape != 0) return false;
         out->is_glob = true; out->on_stack = false; out->id = gi;
     }
     out->base_ty = ty.base;
@@ -7370,18 +7289,7 @@ static void parse_typedef_decl(void) {
                 base = make_type(TY_VOID);
                 base.fn_sig = register_fn_sig(sig);
             }
-            /* typedef int Row[4]; typedef int Grid[3][4]; */
-            if (peek_kind() == TOK_LBRACK) {
-                s_pos++;
-                uint32_t alen = (peek_kind() == TOK_RBRACK) ? 0 : (uint32_t)parse_const_expr();
-                expect_tok(TOK_RBRACK, "']' in typedef");
-                decl_apply_dims(&base, alen);
-                if (peek_kind() == TOK_LBRACK) {
-                    s_pos++;
-                    decl_apply_inner(&base, (uint32_t)parse_const_expr());
-                    expect_tok(TOK_RBRACK, "']' in typedef");
-                }
-            }
+            parse_array_dimensions(&base);
         }
         parse_attributes(&attrs);
         if (attrs.packed)
@@ -7509,6 +7417,7 @@ void cf_synth_program(void) {
     g_cf.stat_tail_calls = 0;
 
     s_typedef_count    = 0;
+    s_array_shapes     = 0;
     memset(s_func_name_literal, 0, sizeof(s_func_name_literal));
     s_enum_count       = 0;
     s_func_body_count  = 0;
@@ -7657,18 +7566,7 @@ void cf_synth_program(void) {
 
         /* Global variable declaration(s) */
         for (;;) {
-            if (peek_kind() == TOK_LBRACK) {
-                s_pos++;
-                uint32_t alen = (peek_kind() == TOK_RBRACK) ? 0 : (uint32_t)parse_const_expr();
-                expect_tok(TOK_RBRACK, "']'");
-                decl_apply_dims(&ty, alen);
-                if (peek_kind() == TOK_LBRACK) {
-                    s_pos++;
-                    decl_apply_inner(&ty, (peek_kind() == TOK_RBRACK)
-                                          ? 0 : (uint32_t)parse_const_expr());
-                    expect_tok(TOK_RBRACK, "']'");
-                }
-            }
+            parse_array_dimensions(&ty);
             parse_attributes(&attrs);
             if (attrs.packed)
                 cf_die((int)cur_line(), "packed attribute must be applied to a struct, union or field");

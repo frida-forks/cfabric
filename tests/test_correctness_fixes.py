@@ -192,6 +192,23 @@ def differential_cases():
         }
     """
 
+    out["nested_array_dimensions"] = """
+        #include <stdio.h>
+        typedef int Row[4];
+        typedef Row Plane[3];
+        static Plane global[2] = { [1][2][3] = 57 };
+        struct Cube { int data[2][3][4]; };
+        static int get(int data[][3][4]) { return data[1][2][3]; }
+        int main(void) {
+            struct Cube cube = { .data[1][2][3] = 91 };
+            int (*ptr)[2][3][4] = &cube.data;
+            int (**indirect)[2][3][4] = &ptr;
+            printf("%zu %zu %d %d %d\\n", sizeof(global), sizeof(**indirect), get(global),
+                   get(cube.data), (**indirect)[1][2][3]);
+            return 0;
+        }
+    """
+
     out["flexible_array"] = """
         #include <stdio.h>
         #include <stdlib.h>
