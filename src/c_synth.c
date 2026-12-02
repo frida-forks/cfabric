@@ -1944,7 +1944,9 @@ static bool paren_group_is_lvalue(uint32_t lp) {
     } else if (g_cf.tokens[p].kind == TOK_LPAREN) {
         uint32_t close = paren_group_close(p);
         if (!close) return false;
-        lvalue = !is_type_start(p + 1) && (dereference || paren_group_is_lvalue(p));
+        bool cast = is_type_start(p + 1) && g_cf.tokens[close + 1].kind != TOK_LBRACE;
+        if (cast && !dereference) return false;
+        lvalue = !cast && (dereference || paren_group_is_lvalue(p));
         p = close + 1;
     } else {
         return false;

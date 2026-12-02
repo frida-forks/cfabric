@@ -225,6 +225,20 @@ def differential_cases():
         }
     """
 
+    out["grouped_cast_with_postfix_operand"] = """
+        typedef struct { int size; } Item;
+        typedef struct { void *data; } Handle;
+        #define ITEM(handle) ((Item *) (handle)->data)
+        int main(void) {
+            Item item = { 19 };
+            Handle handle = { &item };
+            Handle *p = &handle;
+            if ((ITEM(p)->size) != 19) return 1;
+            (ITEM(p)->size) = 37;
+            return item.size != 37;
+        }
+    """
+
     out["flexible_array"] = """
         #include <stdio.h>
         #include <stdlib.h>
