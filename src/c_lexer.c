@@ -1797,6 +1797,8 @@ static bool inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(PTHREAD_ONCE_INIT);
 #endif
             DEFINE_HOST_INT(PTHREAD_MUTEX_RECURSIVE);
+            DEFINE_HOST_INT(PTHREAD_CREATE_DETACHED);
+            DEFINE_HOST_INT(PTHREAD_CREATE_JOINABLE);
             static const pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
             static const pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
             define_pthread_initializer(CF_STR_LIT("PTHREAD_MUTEX_INITIALIZER"), &lock, sizeof(lock));
@@ -1806,6 +1808,8 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern int pthread_attr_init(pthread_attr_t *);\n"
                 "extern int pthread_attr_destroy(pthread_attr_t *);\n"
                 "extern int pthread_attr_setstacksize(pthread_attr_t *, size_t);\n"
+                "extern int pthread_attr_getdetachstate(const pthread_attr_t *, int *);\n"
+                "extern int pthread_attr_setdetachstate(pthread_attr_t *, int);\n"
                 "extern int pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);\n"
                 "extern pthread_t pthread_self(void);\n"
                 "extern int pthread_equal(pthread_t, pthread_t);\n"
