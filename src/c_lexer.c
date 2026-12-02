@@ -2391,7 +2391,7 @@ static CfStr collect_line(const char **src, int *line, bool *in_comment, PpBuffe
     buf->len = 0;
     bool directive = !*in_comment && starts_pp_directive(p);
     int depth = 0;
-    while (*p && (*p != '\n' || depth > 0)) {
+    while (*p && (*p != '\n' || depth > 0 || *in_comment)) {
         if (!*in_comment) {
             size_t run = strcspn(p, "\n\"'\\/()");
             if (run) {
@@ -2401,7 +2401,12 @@ static CfStr collect_line(const char **src, int *line, bool *in_comment, PpBuffe
         }
 
         if (*p == '\n') {
-            if (!*in_comment && starts_pp_directive(p + 1)) break;
+            if (*in_comment) {
+                segment = ++p;
+                (*line)++;
+                continue;
+            }
+            if (starts_pp_directive(p + 1)) break;
             pp_append(buf, cf_str_between(segment, p));
             pp_append(buf, CF_STR_LIT(" "));
             segment = ++p;

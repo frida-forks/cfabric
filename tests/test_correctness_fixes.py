@@ -271,6 +271,13 @@ suffix %s %c\n", TEXT, symbol);
         }
     '''
 
+    out["multiline_comment_in_definition"] = r'''
+        #define BELOW(x) ((x) /* Continue the directive after
+                                   this block comment. */ \
+                          < (12 + 5))
+        int main(void) { return !BELOW(16) || BELOW(17); }
+    '''
+
     out["source_line_macro"] = """
         #include <stdio.h>
         #define LOCATION() __LINE__
