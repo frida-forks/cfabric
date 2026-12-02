@@ -1070,6 +1070,7 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern long sysconf(int);\n"
                 "extern int getpagesize(void);\n"
                 "extern int isatty(int);\n"
+                "extern char *ttyname(int);\n"
                 "extern int chdir(const char *);\n"
                 "extern char *getcwd(char *, size_t);\n"
                 "extern int access(const char *, int);\n"
