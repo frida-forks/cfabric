@@ -296,6 +296,12 @@ def differential_cases():
         }
     """
 
+    out["large_header_prototypes"] = "\n".join(
+        [f"int slot{i}(int);" for i in range(1400)] +
+        ["int (*dispatch)(int) = slot1399;",
+         "int slot1399(int n) { return n + 4; }",
+         "int main(void) { return dispatch(38) != 42; }"])
+
     # C1: >128 simultaneously-live flip-flops in a loop.  The liveness bitsets
     # were only 128 bits wide while MAX_LOCALS is 512, so slot >=128 indexed
     # one word past the end and corrupted the neighbouring basic block.

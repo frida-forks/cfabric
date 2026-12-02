@@ -333,7 +333,7 @@ static uint8_t size_to_scale(uint32_t sz) {
  * declaration when a name occurs twice (as with some enum constants).
  */
 #define SYM_HASH_BUCKETS 4096
-#define SYM_HASH_MAX     MAX_ENUMS
+#define SYM_HASH_MAX     MAX_EXTERNS
 
 typedef struct {
     uint16_t head[SYM_HASH_BUCKETS]; /* entry index + 1, or zero */
@@ -7038,8 +7038,8 @@ void cf_synth_program(void) {
 
             if (peek_kind() == TOK_SEMI) {
                 s_pos++;
-                /* Prototype: register as extern if marked extern (or until defined) */
-                if (is_ext || is_va) {
+                /* Reserve core storage for definitions and internal declarations. */
+                if (!is_stat || is_ext) {
                     int eid = find_symbol(SYM_EXTERN, name);
                     if (eid < 0) {
                         if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
@@ -7066,12 +7066,13 @@ void cf_synth_program(void) {
                         c->ret_type    = ty;
                         c->num_params  = nparams;
                         c->is_variadic = is_va ? 1 : 0;
-                        c->is_static   = is_stat ? 1 : 0;
+                        c->is_static   = 1;
                         for (uint8_t i = 0; i < nparams; i++) c->param_types[i] = ptypes[i];
                     }
                 }
             } else if (peek_kind() == TOK_LBRACE) {
                 int cid = find_symbol(SYM_CORE, name);
+                bool internal = is_stat || (cid >= 0 && g_cf.cores[cid].is_static);
                 if (cid < 0) {
                     if (g_cf.core_count >= MAX_CORES) cf_die((int)cur_line(), "too many functions");
                     cid = (int)g_cf.core_count++;
@@ -7084,7 +7085,7 @@ void cf_synth_program(void) {
                 c->num_params  = nparams;
                 c->is_variadic = is_va ? 1 : 0;
                 c->is_defined  = 1;
-                c->is_static  = is_stat ? 1 : 0;
+                c->is_static  = internal;
                 for (uint8_t i = 0; i < nparams; i++) c->param_types[i] = ptypes[i];
 
                 if (cf_str_eq(name, CF_STR_LIT("main")) || cf_str_eq(name, CF_STR_LIT("kmain"))) {
@@ -7336,6 +7337,17 @@ void cf_synth_program(void) {
 
     /* ---- Synthesize any outlined parallel loop bodies ---- */
     if (s_par_site_count > 0) synth_parallel_sites();
+
+    /* A function address in a file-scope initializer may precede its definition. */
+    for (uint32_t i = 0; i < s_glob_init_count; i++) {
+        GlobalInit *init = &s_glob_inits[i];
+        if (init->sym_kind != INIT_EXTERN || g_cf.externs[init->sym_id].is_var) continue;
+        int cid = find_symbol(SYM_CORE, symbol_name(SYM_EXTERN, init->sym_id));
+        if (cid >= 0 && g_cf.cores[cid].is_defined) {
+            init->sym_kind = INIT_CORE;
+            init->sym_id = (uint16_t)cid;
+        }
+    }
 
     /* ---- Emit __cf_init_globals core (covers globals + static function locals!) ---- */
     if (s_glob_init_count > 0 && !(g_cf.cli_flags & CLI_HOSTED_OBJ)) {

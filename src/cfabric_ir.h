@@ -35,7 +35,7 @@
                                      * basic block's row. */
 #define MAX_GLOBALS       1024       /* Up to 1024 global/static variables */
 #define MAX_GLOB_INITS    65536
-#define MAX_EXTERNS       1024       /* Up to 1024 external libc/host functions */
+#define MAX_EXTERNS       8192       /* Public declarations, including unused header declarations */
 #define MAX_USER_SYMS     256       /* Up to 256 cf_add_symbol() host bindings */
 #define MAX_STRUCTS       256       /* Up to 256 struct/union definitions */
 #define MAX_STRUCT_FIELDS 64        /* Up to 64 fields per struct/union */
