@@ -36,6 +36,16 @@ static struct {
     void    *pipeline;
 } s_pipeline_cache;
 
+/* Command queue and device buffers are reused across launches of the same
+ * shape; allocating them each time cost ~0.7 ms per kernel call. */
+static struct {
+    void  *queue;
+    void  *args_buf;
+    size_t args_bytes;
+    void  *globals_buf;
+    size_t globals_bytes;
+} s_res_cache;
+
 static uint64_t metal_hash(const char *s) {
     uint64_t h = 1469598103934665603ULL;
     while (*s) { h ^= (unsigned char)*s++; h *= 1099511628211ULL; }
@@ -179,16 +189,29 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
     }
 
     size_t arg_bytes = (size_t)(nargs ? nargs : 256u) * 8u;
-    args_buf = OBJC(void *(*)(void *, void *, unsigned long long, unsigned long long))(
-        s_metal.device, s_metal.get_sel("newBufferWithLength:options:"),
-        (unsigned long long)arg_bytes, 0ULL);
+    if (!s_res_cache.args_buf || s_res_cache.args_bytes != arg_bytes) {
+        if (s_res_cache.args_buf)
+            OBJC(void (*)(void *, void *))(s_res_cache.args_buf, s_metal.get_sel("release"));
+        s_res_cache.args_buf = OBJC(void *(*)(void *, void *, unsigned long long, unsigned long long))(
+            s_metal.device, s_metal.get_sel("newBufferWithLength:options:"),
+            (unsigned long long)arg_bytes, 0ULL);
+        s_res_cache.args_bytes = arg_bytes;
+    }
+    args_buf = s_res_cache.args_buf;
     if (!args_buf) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
                               "GPU/Metal: argument buffer allocation failed"); goto done; }
     /* Bind a buffer for every kernel argument, even when the program has no
      * globals: Metal requires all device arguments to be bound at encode time. */
-    globals_buf = OBJC(void *(*)(void *, void *, unsigned long long, unsigned long long))(
-        s_metal.device, s_metal.get_sel("newBufferWithLength:options:"),
-        (unsigned long long)(globals_bytes ? globals_bytes : 1u), 0ULL);
+    size_t gbytes = globals_bytes ? globals_bytes : 1u;
+    if (!s_res_cache.globals_buf || s_res_cache.globals_bytes != gbytes) {
+        if (s_res_cache.globals_buf)
+            OBJC(void (*)(void *, void *))(s_res_cache.globals_buf, s_metal.get_sel("release"));
+        s_res_cache.globals_buf = OBJC(void *(*)(void *, void *, unsigned long long, unsigned long long))(
+            s_metal.device, s_metal.get_sel("newBufferWithLength:options:"),
+            (unsigned long long)gbytes, 0ULL);
+        s_res_cache.globals_bytes = gbytes;
+    }
+    globals_buf = s_res_cache.globals_buf;
     if (!globals_buf) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
                                  "GPU/Metal: globals buffer allocation failed"); goto done; }
 
@@ -199,7 +222,12 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
         memcpy(gp, globals, globals_bytes);
     }
 
-    queue = OBJC(void *(*)(void *, void *))(s_metal.device, s_metal.get_sel("newCommandQueue"));
+    if (!s_res_cache.queue)
+        s_res_cache.queue = OBJC(void *(*)(void *, void *))(
+            s_metal.device, s_metal.get_sel("newCommandQueue"));
+    queue = s_res_cache.queue;
+    if (!queue) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
+                           "GPU/Metal: command queue creation failed"); goto done; }
     void *cb = OBJC(void *(*)(void *, void *))(queue, s_metal.get_sel("commandBuffer"));
     void *enc = OBJC(void *(*)(void *, void *))(cb, s_metal.get_sel("computeCommandEncoder"));
     OBJC(void (*)(void *, void *, void *))(enc, s_metal.get_sel("setComputePipelineState:"), pipeline);
@@ -210,8 +238,10 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
 
     /* Scalar [[thread_position_in_grid]] reads the X dimension only, so put
      * all workers there; a Y/Z grid would make every thread see tid == 0. */
-    MTLSize group = metal_size(1, 1, 1);
-    MTLSize count = metal_size(blocks * threads ? blocks * threads : 1u, 1, 1);
+    unsigned total = blocks * threads ? blocks * threads : 1u;
+    unsigned tg = (total % 256u == 0) ? 256u : 1u;
+    MTLSize group = metal_size(tg, 1, 1);
+    MTLSize count = metal_size(total, 1, 1);
     OBJC(msg_dispatch_fn)(enc, s_metal.get_sel("dispatchThreads:threadsPerThreadgroup:"),
                            count, group);
     OBJC(void (*)(void *, void *))(enc, s_metal.get_sel("endEncoding"));
@@ -226,9 +256,7 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
     rc = 0;
 
 done:
-    if (queue)     OBJC(void (*)(void *, void *))(queue, s_metal.get_sel("release"));
-    if (globals_buf) OBJC(void (*)(void *, void *))(globals_buf, s_metal.get_sel("release"));
-    if (args_buf)  OBJC(void (*)(void *, void *))(args_buf, s_metal.get_sel("release"));
+    /* queue and buffers are owned by s_res_cache and reused across launches. */
     if (!keep_pipeline) {
         if (pipeline) OBJC(void (*)(void *, void *))(pipeline, s_metal.get_sel("release"));
         if (function) OBJC(void (*)(void *, void *))(function, s_metal.get_sel("release"));
