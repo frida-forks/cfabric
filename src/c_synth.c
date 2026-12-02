@@ -632,6 +632,7 @@ static bool is_type_start(uint32_t pos);
 static void parse_typedef_decl(void);
 static CType parse_type_name(void);
 static int64_t parse_const_expr(void);
+static uint32_t parse_sizeof(void);
 
 static uint32_t parse_offsetof_args(void) {
     CType type = parse_type_name();
@@ -701,42 +702,7 @@ static int64_t parse_const_primary(void) {
         if (e >= 0) { s_pos++; return s_enums[e]; }
         cf_die((int)t->line, "non-constant identifier '%.*s' in constant expression", CF_STR_FMT(name));
     }
-    if (t->kind == TOK_KW_SIZEOF) {
-        s_pos++;
-        bool paren = (peek_kind() == TOK_LPAREN);
-        if (paren) s_pos++;
-        int64_t sz;
-        if (is_type_start(s_pos)) {
-            CType ty = parse_type_name();
-            sz = (int64_t)cf_type_size(ty);
-        } else if (peek_kind() == TOK_STR) {
-            /* sizeof("literal") == bytes including the NUL */
-            Token *st = cur_tok();
-            s_pos++;
-            sz = (int64_t)st->len + 1;
-        } else if (peek_kind() == TOK_STAR) {
-            s_pos++;
-            if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected identifier after sizeof *");
-            CfStr nm = tok_name(cur_tok());
-            s_pos++;
-            int gi = find_symbol(SYM_GLOBAL, nm);
-            if (gi < 0) cf_die((int)cur_line(), "non-constant identifier '%.*s' in sizeof", CF_STR_FMT(nm));
-            sz = (int64_t)cf_type_size(deref_type(g_cf.globals[gi].type));
-        } else if (peek_kind() == TOK_IDENT) {
-            /* sizeof(global array) is the classic arrlen idiom in constant
-             * initializers, e.g. Doom's menu tables. */
-            CfStr nm = tok_name(cur_tok());
-            s_pos++;
-            int gi = find_symbol(SYM_GLOBAL, nm);
-            if (gi < 0) cf_die((int)cur_line(), "non-constant identifier '%.*s' in sizeof", CF_STR_FMT(nm));
-            sz = (int64_t)cf_type_size(g_cf.globals[gi].type);
-        } else {
-            cf_die((int)cur_line(), "expected expression after sizeof");
-            return 0;
-        }
-        if (paren) expect_tok(TOK_RPAREN, "')' after sizeof");
-        return sz;
-    }
+    if (t->kind == TOK_KW_SIZEOF) return parse_sizeof();
     if (t->kind == TOK_LPAREN) {
         s_pos++;
         if (is_type_start(s_pos)) {
@@ -1785,7 +1751,7 @@ static bool paren_group_is_lvalue(uint32_t lp) {
         p = close + 1;
     }
     bool lvalue;
-    if (g_cf.tokens[p].kind == TOK_IDENT) {
+    if (g_cf.tokens[p].kind == TOK_IDENT || g_cf.tokens[p].kind == TOK_STR) {
         lvalue = true;
         p++;
     } else if (g_cf.tokens[p].kind == TOK_LPAREN) {
@@ -1905,8 +1871,10 @@ static ExprVal synth_postfix(LVal *out_lv) {
         }
     } else if (t->kind == TOK_STR) {
         s_pos++;
-        ev.wire = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)t->val);
-        ev.type = ptr_to(make_type(TY_I8));
+        uint16_t wire = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)t->val);
+        CType type = make_type(TY_I8);
+        decl_apply_dims(&type, (uint32_t)t->len + 1);
+        lv = (LVal){LV_MEM, 0, wire, WIRE_NONE, 0, 0, type};
     } else if (t->kind == TOK_LPAREN) {
         /* Keep the lvalue when a grouped operand is used by a mutating
          * postfix operator or when the caller requests it. */
@@ -1938,7 +1906,7 @@ static ExprVal synth_postfix(LVal *out_lv) {
          * exists as a data symbol, so a direct call would jump into .data. */
         int xe = (li < 0 && gi < 0) ? find_symbol(SYM_EXTERN, name) : -1;
         bool name_is_extern_var = (xe >= 0 && g_cf.externs[xe].is_var);
-        if (li < 0 && gi < 0 && xe < 0 && s_cur_core &&
+        if (li < 0 && gi < 0 && xe < 0 && s_cur_core_id >= 0 &&
             (cf_str_eq(name, CF_STR_LIT("__func__")) || cf_str_eq(name, CF_STR_LIT("__FUNCTION__")))) {
             lv = function_name_literal();
         } else if (peek_kind() == TOK_LPAREN && li < 0 && gi < 0 && !name_is_extern_var) {
@@ -2520,6 +2488,77 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
     return r;
 }
 
+static uint32_t parse_sizeof(void) {
+    s_pos++;
+    bool compound = is_compound_literal(s_pos);
+    if (!compound && peek_kind() == TOK_LPAREN && is_type_start(s_pos + 1)) {
+        s_pos++;
+        CType ty = parse_type_name();
+        expect_tok(TOK_RPAREN, "')' after sizeof");
+        return cf_type_size(ty);
+    }
+    /* File-scope operands use the same expression parser, with scratch storage
+     * for the frame bookkeeping of the discarded expression. */
+    IPCore *core = s_cur_core;
+    if (!core) {
+        static IPCore scratch;
+        memset(&scratch, 0, sizeof(scratch));
+        s_cur_core = &scratch;
+    }
+    unsigned parens = 0;
+    if (peek_kind() == TOK_LPAREN && !compound) {
+        uint32_t close = paren_group_close(s_pos);
+        s_pos++;
+        parens++;
+        while (close && peek_kind() == TOK_LPAREN && !is_type_start(s_pos + 1) &&
+               paren_group_close(s_pos) == close - 1) {
+            s_pos++;
+            parens++;
+            close--;
+        }
+    }
+    /* The operand is parsed speculatively and then discarded, so EVERYTHING
+     * it allocated has to be rolled back -- not just the nodes.  Restoring
+     * only node_count left s_var_wire[] pointing at a node id that the next
+     * emit_node() reused, so `sizeof(a[i++])` made a later read of `i`
+     * silently yield an unrelated value (the sizeof constant itself).
+     * Same snapshot/restore shape as synth_assign(). */
+    uint32_t saved_nodes   = g_cf.node_count;
+    uint32_t saved_consts  = g_cf.const_count;
+    uint32_t saved_labels  = g_cf.label_count;
+    uint16_t saved_locals  = s_cur_core->num_locals;
+    uint32_t saved_storage = s_cur_core->local_mem_bytes;
+    uint16_t save_vw[MAX_LOCALS];
+    uint8_t  save_vd[MAX_LOCALS];
+    memcpy(save_vw, s_var_wire, sizeof(save_vw));
+    memcpy(save_vd, s_var_dirty, sizeof(save_vd));
+    CType ty;
+    uint16_t operand = peek_kind();
+    if (parens && !paren_group_is_lvalue(s_pos - 1) && !is_compound_literal(s_pos)) {
+        ty = synth_expr().type;
+    } else if (operand == TOK_STAR || operand == TOK_AMP || operand == TOK_LAND ||
+               operand == TOK_PLUS || operand == TOK_MINUS || operand == TOK_BANG ||
+               operand == TOK_TILDE || operand == TOK_INC || operand == TOK_DEC ||
+               operand == TOK_KW_SIZEOF || operand == TOK_KW_ALIGNOF) {
+        ty = synth_unary().type;
+    } else {
+        LVal lv;
+        ExprVal ev = synth_postfix(&lv);
+        if (lv.kind == LV_BITFIELD) cf_die((int)cur_line(), "sizeof applied to a bit-field");
+        ty = (lv.kind != LV_NONE) ? lv.type : ev.type;
+    }
+    while (parens--) expect_tok(TOK_RPAREN, "')'");
+    g_cf.node_count  = saved_nodes;   /* discard speculative nodes */
+    g_cf.const_count = saved_consts;
+    g_cf.label_count = saved_labels > s_user_lbl_highwater ? saved_labels : s_user_lbl_highwater;
+    s_cur_core->num_locals = saved_locals;
+    s_cur_core->local_mem_bytes = saved_storage;
+    s_cur_core = core;
+    memcpy(s_var_wire, save_vw, sizeof(save_vw));
+    memcpy(s_var_dirty, save_vd, sizeof(save_vd));
+    return cf_type_size(ty);
+}
+
 static ExprVal synth_unary(void) {
     uint16_t k = peek_kind();
 
@@ -2552,69 +2591,7 @@ static ExprVal synth_unary(void) {
     }
 
     if (k == TOK_KW_SIZEOF) {
-        s_pos++;
-        bool compound = is_compound_literal(s_pos);
-        if (!compound && peek_kind() == TOK_LPAREN && is_type_start(s_pos + 1)) {
-            s_pos++;
-            CType ty = parse_type_name();
-            expect_tok(TOK_RPAREN, "')' after sizeof");
-            ExprVal r = { emit_const_int((int64_t)cf_type_size(ty)), make_type(TY_U64) };
-            return r;
-        }
-        /* sizeof(expr): evaluate type without side effects by parsing or matching ident */
-        unsigned parens = 0;
-        if (peek_kind() == TOK_LPAREN && !compound) {
-            uint32_t close = paren_group_close(s_pos);
-            s_pos++;
-            parens++;
-            while (close && peek_kind() == TOK_LPAREN && !is_type_start(s_pos + 1) &&
-                   paren_group_close(s_pos) == close - 1) {
-                s_pos++;
-                parens++;
-                close--;
-            }
-        }
-        /* The operand is parsed speculatively and then discarded, so EVERYTHING
-         * it allocated has to be rolled back -- not just the nodes.  Restoring
-         * only node_count left s_var_wire[] pointing at a node id that the next
-         * emit_node() reused, so `sizeof(a[i++])` made a later read of `i`
-         * silently yield an unrelated value (the sizeof constant itself).
-         * Same snapshot/restore shape as synth_assign(). */
-        uint32_t saved_nodes   = g_cf.node_count;
-        uint32_t saved_consts  = g_cf.const_count;
-        uint32_t saved_labels  = g_cf.label_count;
-        uint16_t saved_locals  = s_cur_core ? s_cur_core->num_locals : 0;
-        uint32_t saved_storage = s_cur_core ? s_cur_core->local_mem_bytes : 0;
-        uint16_t save_vw[MAX_LOCALS];
-        uint8_t  save_vd[MAX_LOCALS];
-        memcpy(save_vw, s_var_wire, sizeof(save_vw));
-        memcpy(save_vd, s_var_dirty, sizeof(save_vd));
-        CType ty;
-        uint16_t operand = peek_kind();
-        if (parens && !paren_group_is_lvalue(s_pos - 1) && !is_compound_literal(s_pos)) {
-            ty = synth_expr().type;
-        } else if (operand == TOK_STAR || operand == TOK_AMP || operand == TOK_LAND ||
-                   operand == TOK_PLUS || operand == TOK_MINUS || operand == TOK_BANG ||
-                   operand == TOK_TILDE || operand == TOK_INC || operand == TOK_DEC ||
-                   operand == TOK_KW_SIZEOF || operand == TOK_KW_ALIGNOF) {
-            ty = synth_unary().type;
-        } else {
-            LVal lv;
-            ExprVal ev = synth_postfix(&lv);
-            if (lv.kind == LV_BITFIELD) cf_die((int)cur_line(), "sizeof applied to a bit-field");
-            ty = (lv.kind != LV_NONE) ? lv.type : ev.type;
-        }
-        while (parens--) expect_tok(TOK_RPAREN, "')'");
-        g_cf.node_count  = saved_nodes;   /* discard speculative nodes */
-        g_cf.const_count = saved_consts;
-        g_cf.label_count = saved_labels > s_user_lbl_highwater ? saved_labels : s_user_lbl_highwater;
-        if (s_cur_core) {
-            s_cur_core->num_locals = saved_locals;
-            s_cur_core->local_mem_bytes = saved_storage;
-        }
-        memcpy(s_var_wire, save_vw, sizeof(save_vw));
-        memcpy(s_var_dirty, save_vd, sizeof(save_vd));
-        ExprVal r = { emit_const_int((int64_t)cf_type_size(ty)), make_type(TY_U64) };
+        ExprVal r = { emit_const_int(parse_sizeof()), make_type(TY_U64) };
         return r;
     }
 
@@ -7086,6 +7063,8 @@ void cf_synth_program(void) {
     s_glob_init_count  = 0;
     s_static_literal_count = 0;
     s_cur_core = NULL;
+    s_cur_core_id = -1;
+    s_local_count = s_user_lbl_count = s_user_lbl_highwater = 0;
     s_static_local_seq = 0;
     s_pos              = 0;
 

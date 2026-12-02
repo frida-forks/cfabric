@@ -358,6 +358,18 @@ def differential_cases():
         }
     """
 
+    out["sizeof_constant_operands"] = r"""
+        #include <stdio.h>
+        static unsigned short numbers[] = {7, 8, 9};
+        extern long returns_long(void);
+        enum { count = sizeof numbers / sizeof((numbers)[0]) };
+        static int packed_bytes = sizeof(returns_long()) + sizeof("a" "bc");
+        int main(void) {
+            printf("%d %d %zu %zu\n", count, packed_bytes, sizeof(("abc")), sizeof "abc"[0]);
+            return 0;
+        }
+    """
+
     out["nested_lvalues"] = """
         #include <stdio.h>
         int main(void) {
