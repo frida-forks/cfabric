@@ -322,6 +322,19 @@ def differential_cases():
         }
     """
 
+    out["offsetof_designators"] = """
+        #include <stddef.h>
+        #include <stdio.h>
+        struct Entry { char lead; unsigned short n; };
+        struct Table { int tag; union { struct Entry entry[2]; char raw[8]; }; };
+        enum { Offset = offsetof(struct Table, entry[1].n) };
+        static size_t stored = offsetof(struct Table, raw[3]);
+        int main(void) {
+            printf("%d %zu %zu\\n", Offset, stored, offsetof(struct Table, entry));
+            return 0;
+        }
+    """
+
     # C1: >128 simultaneously-live flip-flops in a loop.  The liveness bitsets
     # were only 128 bits wide while MAX_LOCALS is 512, so slot >=128 indexed
     # one word past the end and corrupted the neighbouring basic block.

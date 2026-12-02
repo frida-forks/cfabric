@@ -633,6 +633,39 @@ static void parse_typedef_decl(void);
 static CType parse_type_name(void);
 static int64_t parse_const_expr(void);
 
+static uint32_t parse_offsetof_args(void) {
+    CType type = parse_type_name();
+    expect_tok(TOK_COMMA, "',' before offsetof member designator");
+    uint64_t offset = 0;
+    for (;;) {
+        if (!ty_is_struct(type) || !g_cf.structs[type.base - TY_STRUCT_BASE].defined)
+            cf_die((int)cur_line(), "offsetof requires a complete struct or union type");
+        if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected offsetof member name");
+        RecordMember member = require_field(&g_cf.structs[type.base - TY_STRUCT_BASE], tok_name(cur_tok()));
+        s_pos++;
+        if (member.field->bit_size) cf_die((int)cur_line(), "offsetof applied to a bit-field");
+        offset += member.offset;
+        type = member.field->type;
+        while (peek_kind() == TOK_LBRACK) {
+            if (!type.is_array || type.ptr_to_arr)
+                cf_die((int)cur_line(), "offsetof subscript requires an array member");
+            s_pos++;
+            int64_t index = parse_const_expr();
+            expect_tok(TOK_RBRACK, "']' after offsetof subscript");
+            if (index < 0 || index > UINT32_MAX)
+                cf_die((int)cur_line(), "offsetof subscript out of range");
+            type = deref_type(type);
+            offset += (uint64_t)index * cf_type_size(type);
+            if (offset > UINT32_MAX) cf_die((int)cur_line(), "offsetof result out of range");
+        }
+        if (peek_kind() != TOK_DOT) break;
+        s_pos++;
+    }
+    expect_tok(TOK_RPAREN, "')' after offsetof");
+    if (offset > UINT32_MAX) cf_die((int)cur_line(), "offsetof result out of range");
+    return (uint32_t)offset;
+}
+
 static uint32_t parse_alignof(void) {
     s_pos++;
     expect_tok(TOK_LPAREN, "'(' after alignof");
@@ -659,6 +692,11 @@ static int64_t parse_const_primary(void) {
     }
     if (t->kind == TOK_IDENT) {
         CfStr name = tok_name(t);
+        if (cf_str_eq(name, CF_STR_LIT("__builtin_offsetof"))) {
+            s_pos++;
+            expect_tok(TOK_LPAREN, "'(' after offsetof");
+            return parse_offsetof_args();
+        }
         int e = find_symbol(SYM_ENUM, name);
         if (e >= 0) { s_pos++; return s_enums[e]; }
         cf_die((int)t->line, "non-constant identifier '%.*s' in constant expression", CF_STR_FMT(name));
@@ -2229,6 +2267,9 @@ static ExprVal synth_atomic_builtin(uint8_t op, bool subtract, uint32_t line) {
 
 static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
     expect_tok(TOK_LPAREN, "'('");
+
+    if (cf_str_eq(name, CF_STR_LIT("__builtin_offsetof")))
+        return (ExprVal){emit_const_int(parse_offsetof_args()), make_type(TY_U64)};
 
     if (cf_str_eq(name, CF_STR_LIT("va_start")) || cf_str_eq(name, CF_STR_LIT("va_arg")) ||
         cf_str_eq(name, CF_STR_LIT("va_end")) || cf_str_eq(name, CF_STR_LIT("va_copy")))

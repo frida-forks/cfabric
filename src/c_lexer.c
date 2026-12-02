@@ -507,6 +507,7 @@ static void inject_virtual_header(CfStr hdr) {
         if (!s_vhdr_seen[0]) {
             s_vhdr_seen[0] = 1;
             inject_integer_literals();
+            DEFINE_MACRO("offsetof", "__builtin_offsetof");
             DEFINE_MACRO("INT8_MIN",   "(-128)");
             DEFINE_MACRO("INT8_MAX",   "127");
             DEFINE_MACRO("UINT8_MAX",  "255");
