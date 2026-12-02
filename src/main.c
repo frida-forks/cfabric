@@ -44,9 +44,10 @@ static bool is_ignored_option(const char *arg) {
     static const char *const ignored[] = {
         "-std=c99", "-std=gnu99", "-MD", "-MMD", "-MP",
         "-g", "-O0", "-O1", "-O2", "-O3", "-Og", "-Os",
-        "-Wall", "-Wextra", "-Werror", "-Wsign-compare",
         "-fno-common", "-fvisibility=hidden",
     };
+    /* Leave -Wl,..., -Wa,..., and -Wp,... to their respective drivers. */
+    if (!strncmp(arg, "-W", 2) && (!arg[2] || arg[3] != ',')) return true;
     for (size_t i = 0; i < sizeof(ignored) / sizeof(ignored[0]); i++) {
         if (strcmp(arg, ignored[i]) == 0) return true;
     }
@@ -426,6 +427,7 @@ int main(int argc, char **argv) {
         native_inputs = malloc((size_t)argc * sizeof(*native_inputs));
         if (!native_inputs) cf_die(0, "cannot allocate linker inputs");
     }
+    if (compile_only) g_cf.cli_flags |= CLI_HOSTED_OBJ;
     int   link_count = 0;
     int   link_jobs  = 0;   /* 0 = pick a default at link time */
     bool  link_mode = false;
