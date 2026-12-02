@@ -297,6 +297,33 @@ described there.
 reaches, which is how the earlier failures were localised (to `preprocess_text`,
 and then to the frame bug in section 10).
 
+### The library is single-instance, not reentrant
+
+`libcfabric` is embeddable, but the whole compiler is one process-wide state:
+`CFState g_cf` (`src/runtime.c`) plus static tables for link state, parallel
+workers, the JIT slab, the preprocessor arena and, on the GPU targets, the
+lazily loaded CUDA/HIP API and kernel text (`src/gpu_runtime.c`,
+`src/gpu_emitter.c`). `cf_reset_globals()` only zeroes the data arena; it does
+not create a fresh compiler instance, and `cf_compile()`/`cf_link_files()` take
+no instance handle and hold no lock.
+
+Consequences for embedders:
+
+- **One compiler instance per process.** Two independent instances cannot
+  coexist: they would share `g_cf` and overwrite each other's programs.
+- **Not thread-safe.** Concurrent `cf_compile()` calls from different threads
+  race on the static tables. Serialize calls with your own mutex, or give each
+  compiler its own process.
+- **Reloading a program requires care.** Compiled function pointers stay live
+  only while the JIT slab cursor advances; `cf_reset_globals()` is not a
+  substitute for a fresh instance.
+
+The GPU launcher follows the same model: driver libraries are loaded lazily
+into statics and the generated kernel text lives in one static buffer, so
+`cf_gpu_launch()` is likewise single-instance and should be serialized with
+the rest of the compiler API. This is a documented limitation of the current
+architecture, not a bug in the GPU backend.
+
 ## 10. Stack frames above 4095 bytes
 
 ADD/SUB (immediate) encodes register 31 as **SP**; ADD/SUB (shifted register)
