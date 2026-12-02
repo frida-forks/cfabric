@@ -199,7 +199,7 @@ static void macro_index_insert(uint32_t idx) {
 }
 enum {
     VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_IOCTL, VH_GRP,
-    VH_NETDB, VH_NET_IF, VH_COUNT
+    VH_NETDB, VH_NET_IF, VH_SIGSET, VH_COUNT
 };
 static uint8_t  s_vhdr_seen[VH_COUNT]; /* prevent duplicate virtual header injection */
 
@@ -530,6 +530,16 @@ static void inject_termios(void) {
     );
 }
 
+static void inject_sigset(void) {
+    if (s_vhdr_seen[VH_SIGSET]) return;
+    s_vhdr_seen[VH_SIGSET] = 1;
+#ifdef __APPLE__
+    pp_emit_str("typedef uint32_t sigset_t;\n");
+#else
+    EMIT_HOST_OPAQUE(sigset_t);
+#endif
+}
+
 static void inject_select(void) {
     if (s_vhdr_seen[27]) return;
     s_vhdr_seen[27] = 1;
@@ -545,6 +555,8 @@ static void inject_select(void) {
     EMIT_HOST_OPAQUE(fd_set);
     HostField fields[] = { HOST_FIELD(timeval, tv_sec), HOST_FIELD(timeval, tv_usec) };
     EMIT_HOST_STRUCT(timeval, fields);
+    inject_timespec();
+    inject_sigset();
     DEFINE_HOST_INT(FD_SETSIZE);
     CfStr args[] = {CF_STR_LIT("fd"), CF_STR_LIT("set")};
     define_macro(CF_STR_LIT("FD_SET"),
@@ -561,6 +573,7 @@ static void inject_select(void) {
     pp_emit_str(
         "extern void *memset(void *, int, size_t);\n"
         "extern int select(int, fd_set *, fd_set *, fd_set *, struct timeval *);\n"
+        "extern int pselect(int, fd_set *, fd_set *, fd_set *, const struct timespec *, const sigset_t *);\n"
     );
 }
 
@@ -1349,11 +1362,7 @@ static bool inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(SIG_BLOCK);
             DEFINE_HOST_INT(SIG_SETMASK);
             DEFINE_HOST_INT(SIG_UNBLOCK);
-#ifdef __APPLE__
-            pp_emit_str("typedef uint32_t sigset_t;\n");
-#else
-            EMIT_HOST_OPAQUE(sigset_t);
-#endif
+            inject_sigset();
             pp_emit_str(
                 "typedef void (*__cf_sighandler)(int);\n"
                 "extern __cf_sighandler signal(int, __cf_sighandler);\n"
