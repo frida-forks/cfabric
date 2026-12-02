@@ -1088,6 +1088,7 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern void *memset(void *, int, size_t);\n"
                 "extern int memcmp(const void *, const void *, size_t);\n"
                 "extern void *memchr(const void *, int, size_t);\n"
+                "extern void *memmem(const void *, size_t, const void *, size_t);\n"
                 "extern size_t strlen(const char *);\n"
                 "extern int strcmp(const char *, const char *);\n"
                 "extern int strncmp(const char *, const char *, size_t);\n"
