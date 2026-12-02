@@ -3562,14 +3562,24 @@ static InitSlot init_next_slot(InitCursor *cursor) {
     }
 }
 
-static bool is_init_string(CType type) {
+static const Token *array_init_string(CType type) {
+    const Token *string = cur_tok() + (peek_kind() == TOK_LBRACE);
     return is_init_array(type) && !type.ptr_depth && !type.inner_len &&
-           (type.base == TY_I8 || type.base == TY_U8) && peek_kind() == TOK_STR;
+           (type.base == TY_I8 || type.base == TY_U8) && string->kind == TOK_STR ? string : NULL;
+}
+
+static void consume_array_init_string(const Token *string) {
+    bool braced = string != cur_tok();
+    s_pos += braced ? 2 : 1;
+    if (braced) {
+        if (peek_kind() == TOK_COMMA) s_pos++;
+        expect_tok(TOK_RBRACE, "'}' after string initializer");
+    }
 }
 
 static InitSlot init_elide_braces(InitCursor *cursor, InitSlot slot, CType value) {
     while (is_init_array(slot.type) || ty_is_struct(slot.type)) {
-        if (is_init_string(slot.type) || (ty_is_struct(value) && value.base == slot.type.base &&
+        if (array_init_string(slot.type) || (ty_is_struct(value) && value.base == slot.type.base &&
                                         ty_is_struct(slot.type)))
             break;
         if (slot.repeat) cf_die((int)cur_line(), "an aggregate range initializer requires braces");
@@ -3580,8 +3590,18 @@ static InitSlot init_elide_braces(InitCursor *cursor, InitSlot slot, CType value
 }
 
 static void parse_local_aggregate(uint32_t off, CType type) {
-    InitCursor cursor = {.frames = {{type, off, 0}}, .depth = 1};
     uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)off);
+    const Token *string = array_init_string(type);
+    if (string) {
+        consume_array_init_string(string);
+        const char *bytes = g_cf.str_pool + string->val;
+        uint32_t count = string->len + 1u, size = cf_type_size(type);
+        LVal byte = {LV_MEM, 0, base, WIRE_NONE, 0, 0, make_type(TY_U8)};
+        for (uint32_t i = 0; i < count && i < size; i++, byte.offset++)
+            emit_mem_store(byte, emit_const_int((unsigned char)bytes[i]));
+        return;
+    }
+    InitCursor cursor = {.frames = {{type, off, 0}}, .depth = 1};
     expect_tok(TOK_LBRACE, "'{' in aggregate initializer");
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
         InitSlot slot = init_next_slot(&cursor);
@@ -3589,7 +3609,7 @@ static void parse_local_aggregate(uint32_t off, CType type) {
         bool aggregate = is_init_array(slot.type) || ty_is_struct(slot.type);
         ExprVal value = {0};
         if (!braces && peek_kind() == TOK_STR) slot = init_elide_braces(&cursor, slot, make_type(TY_VOID));
-        if (!is_init_string(slot.type) && !(braces && aggregate)) {
+        if (!array_init_string(slot.type) && !(braces && aggregate)) {
             if (braces) s_pos++;
             value = synth_assign();
             if (braces) {
@@ -3603,20 +3623,9 @@ static void parse_local_aggregate(uint32_t off, CType type) {
         LVal lv = slot.field ? member_lval(slot.field, base)
                              : (LVal){LV_MEM, 0, base, WIRE_NONE, 0, 0, slot.type};
         lv.offset = (int32_t)(slot.offset - off);
-        if (braces && aggregate) {
+        if ((braces && aggregate) || array_init_string(slot.type)) {
             emit_zero_stack_bytes(slot.offset, size);
             parse_local_aggregate(slot.offset, slot.type);
-        } else if (is_init_string(slot.type)) {
-            const Token *string = cur_tok();
-            s_pos++;
-            const char *bytes = g_cf.str_pool + string->val;
-            uint32_t count = string->len + 1u;
-            emit_zero_stack_bytes(slot.offset, size);
-            lv.type = make_type(TY_U8);
-            for (uint32_t i = 0; i < count && i < size; i++, lv.offset++) {
-                emit_mem_store(lv, emit_const_int((unsigned char)bytes[i]));
-            }
-            lv.offset = (int32_t)(slot.offset - off);
         } else {
             if (ty_is_struct(slot.type)) emit_struct_copy(lval_address(lv), value.wire, size);
             else emit_mem_store(lv, coerce_wire(value.wire, value.type, slot.type));
@@ -3702,7 +3711,10 @@ static void init_local_aggregate(uint32_t off, CType type) {
 }
 
 static LVal synth_compound_literal(CType type) {
-    if (is_init_array(type) && !type.array_len) type.array_len = count_brace_elements(type);
+    if (is_init_array(type) && !type.array_len) {
+        const Token *string = array_init_string(type);
+        type.array_len = string ? (uint32_t)string->len + 1u : count_brace_elements(type);
+    }
     uint32_t off = reserve_local_storage(type, 0);
     uint16_t addr = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
                               WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)off);
@@ -3725,11 +3737,9 @@ static void add_local_var(CfStr name, CType ty, bool has_init, uint8_t alignment
     /* `T a[] = {...}` / `char a[] = "..."`: the declarator has no length, so
      * take it from the initializer before deciding how much stack to reserve. */
     if (has_init && ty.is_array && ty.array_len == 0) {
-        if (peek_kind() == TOK_LBRACE) {
-            ty.array_len = count_brace_elements(ty);
-        } else if (peek_kind() == TOK_STR) {
-            ty.array_len = (uint32_t)cur_tok()->len + 1u;
-        }
+        const Token *string = array_init_string(ty);
+        if (string) ty.array_len = (uint32_t)string->len + 1u;
+        else if (peek_kind() == TOK_LBRACE) ty.array_len = count_brace_elements(ty);
     }
 
     LocalVar *v = &s_locals[s_local_count++];
@@ -3757,24 +3767,8 @@ static void add_local_var(CfStr name, CType ty, bool has_init, uint8_t alignment
     }
 
     if (has_init) {
-        if (peek_kind() == TOK_LBRACE && (ty.is_array || ty_is_struct(ty))) {
+        if ((peek_kind() == TOK_LBRACE && (ty.is_array || ty_is_struct(ty))) || array_init_string(ty)) {
             init_local_aggregate(v->stack_off, ty);
-        } else if (ty.is_array && (ty.base == TY_I8 || ty.base == TY_U8) &&
-                   peek_kind() == TOK_STR) {
-            /* `char s[] = "..."` copies the bytes; it used to store the
-             * pointer value into the array. */
-            emit_zero_stack_bytes(v->stack_off, cf_type_size(ty));
-            Token *st = cur_tok();
-            s_pos++;
-            const char *str = g_cf.str_pool + st->val;
-            uint32_t n = (uint32_t)st->len + 1u;
-            if (ty.array_len && n > ty.array_len) n = ty.array_len;
-            uint16_t sbase = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
-                                       WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)v->stack_off);
-            for (uint32_t i2 = 0; i2 < n; i2++) {
-                LVal clv = { LV_MEM, 0, sbase, WIRE_NONE, (int32_t)i2, 0, make_type(TY_U8) };
-                emit_mem_store(clv, emit_const_int((unsigned char)str[i2]));
-            }
         } else {
             ExprVal iv = synth_assign();
             if (v->on_stack) {
@@ -7263,7 +7257,15 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
 }
 
 static void parse_glob_init_into(uint32_t data_off, CType *ty) {
-    if (peek_kind() == TOK_LBRACE && (is_init_array(*ty) || ty_is_struct(*ty))) {
+    const Token *string = array_init_string(*ty);
+    if (string) {
+        consume_array_init_string(string);
+        const char *bytes = g_cf.str_pool + string->val;
+        uint32_t count = string->len + 1u;
+        if (!ty->array_len) ty->array_len = count;
+        for (uint32_t i = 0; i < count && i < ty->array_len; i++)
+            record_glob_init(data_off + i, MEM_U8, (unsigned char)bytes[i]);
+    } else if (peek_kind() == TOK_LBRACE && (is_init_array(*ty) || ty_is_struct(*ty))) {
         InitCursor cursor = {.frames = {{*ty, data_off, 0}}, .depth = 1};
         s_pos++;
         while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
@@ -7291,14 +7293,6 @@ static void parse_glob_init_into(uint32_t data_off, CType *ty) {
         }
         expect_tok(TOK_RBRACE, "'}'");
         if (is_init_array(*ty) && !ty->array_len) ty->array_len = cursor.count;
-    } else if (is_init_string(*ty)) {
-        Token *st = cur_tok(); s_pos++;
-        const char *str = g_cf.str_pool + st->val;
-        uint32_t slen = st->len + 1;
-        if (ty->array_len == 0) ty->array_len = slen;
-        for (uint32_t i = 0; i < slen && i < ty->array_len; i++) {
-            record_glob_init(data_off + i, MEM_U8, (unsigned char)str[i]);
-        }
     } else if (peek_kind() == TOK_LBRACE) {
         s_pos++;
         parse_glob_scalar_init(data_off, *ty);

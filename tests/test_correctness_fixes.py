@@ -152,6 +152,20 @@ def differential_cases():
         }
     """
 
+    out["braced_string_initializers"] = """
+        #include <stdio.h>
+        static char global[] = { "one" "two", };
+        struct Name { char text[8]; };
+        static struct Name name = { .text = { "three" } };
+        int main(void) {
+            char local[] = { "four" };
+            struct Name nested = { { "five" } };
+            printf("%zu %zu %s %s %s %s %s\\n", sizeof(global), sizeof(local), global,
+                   name.text, local, nested.text, (char[]){"six"});
+            return 0;
+        }
+    """
+
     out["flexible_array"] = """
         #include <stdio.h>
         #include <stdlib.h>
