@@ -271,6 +271,19 @@ suffix %s %c\n", TEXT, symbol);
         }
     '''
 
+    out["source_line_macro"] = """
+        #include <stdio.h>
+        #define LOCATION() __LINE__
+        #if !defined(__LINE__) || __LINE__ < 2
+        #error missing source line
+        #endif
+        int main(void) {
+            int first = LOCATION();
+            printf("%d %d %d\\n", first, LOCATION(), __LINE__);
+            return 0;
+        }
+    """
+
     out["flexible_array"] = """
         #include <stdio.h>
         #include <stdlib.h>

@@ -227,6 +227,7 @@ static uint8_t  s_vhdr_seen[VH_COUNT]; /* prevent duplicate virtual header injec
 static struct { uint32_t pp_line; int32_t delta; } s_line_map[LINE_MAP_MAX];
 static uint32_t s_line_map_n;
 static uint32_t s_pp_line;   /* newlines written into pp_buf so far */
+static int s_source_line;
 
 /* ---- Included-file text cache ---------------------------------------------
  * Doom's 82 translation units include the same ~40 headers, so a link run reads
@@ -2021,8 +2022,17 @@ static void expand_to_buf(CfStr input, int exp_depth, PpBuffer *out, MacroTail *
             p = skip_quoted(p, end);
         } else if (is_ident_start(*p)) {
             do { p++; } while (p < end && is_ident_char(*p));
-            int idx = find_macro(cf_str_between(start, p));
+            CfStr name = cf_str_between(start, p);
+            int idx = find_macro(name);
             if (idx >= 0 && !macro_is_active(idx, active)) {
+                if (cf_str_eq(name, CF_STR_LIT("__LINE__"))) {
+                    char number[16];
+                    snprintf(number, sizeof(number), "%d", s_source_line);
+                    pp_append(out, cf_str_between(segment, start));
+                    pp_append(out, cf_str_cstr(number));
+                    segment = p;
+                    continue;
+                }
                 const MacroDef *m = &s_macros[idx];
                 CfStr text = m->body;
                 if (!text.ptr) text.ptr = s_macro_text.data + m->body_off;
@@ -2513,6 +2523,7 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
         }
 
         PpBuffer *scratch = &s_logical_lines[depth];
+        s_source_line = line;
         CfStr text = collect_line(&p, &line, &in_block_comment, scratch);
         const char *q = text.ptr;
         const char *end = q + text.len;
@@ -2829,6 +2840,7 @@ void cf_lex_and_preprocess(const char *src) {
 
     /* Built-in target identification macros */
     DEFINE_MACRO("__CFABRIC__", "1");
+    DEFINE_MACRO("__LINE__", "__LINE__");
     if (g_cf.cli_flags & CLI_PIC) {
         DEFINE_MACRO("__PIC__", "2");
         DEFINE_MACRO("__pic__", "2");
