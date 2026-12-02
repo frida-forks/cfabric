@@ -1205,6 +1205,10 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern char *asctime_r(const struct tm *, char *);\n"
                 "extern char *ctime_r(const time_t *, char *);\n"
             );
+#ifdef __linux__
+            DEFINE_HOST_INT(TIMER_ABSTIME);
+            pp_emit_str("extern int clock_nanosleep(int, int, const struct timespec *, struct timespec *);\n");
+#endif
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("cfabric/mmio.h")) || cf_str_eq(hdr, CF_STR_LIT("mmio.h"))) {
         /* Intrinsics recognized natively by c_synth.c */
