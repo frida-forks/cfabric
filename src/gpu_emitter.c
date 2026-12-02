@@ -19,7 +19,8 @@
 #include <stdio.h>
 
 #define GPU_SRC_CAPACITY (4u * 1024u * 1024u)
-#define CF_GPU_RET_SLOT  255u   /* args[255] receives the return value */
+#define CF_GPU_RET_SLOT  255u
+#define CF_GPU_FRAME_STRIDE 8192u  /* per-thread private frame */   /* args[255] receives the return value */
 
 static char   s_gpu_src[GPU_SRC_CAPACITY];
 static size_t s_gpu_len;
@@ -430,6 +431,14 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         reject(n->op, idx, core, n);
         return;
     }
+    case OP_STACK_ADDR: {
+        if (s_ptx) reject(n->op, idx, core, n);
+        uint32_t base = ((g_cf.data_used + 7u) & ~7u) + 8u + (1024u * 1024u);
+        reg(d, sizeof(d), (uint16_t)idx);
+        gpu_printf("  r%u = (uint64_t)(cf_globals + %u + (uint64_t)cf_tid * %u + %d);\n",
+                   idx, base, CF_GPU_FRAME_STRIDE, n->imm);
+        return;
+    }
     case OP_ARG:
         reg(d, sizeof(d), (uint16_t)idx);
         if (s_ptx) gpu_printf("  ld.u64 %s, [%%cf_args + %u];\n", d, (unsigned)n->aux * 8u);
@@ -705,4 +714,10 @@ void cf_gpu_emit_persistent(void) {
         emit_core(&g_cf.cores[i]);
     }
     s_gpu_src[s_gpu_len] = '\0';
+}
+
+uint32_t cf_gpu_device_extra_bytes(unsigned threads) {
+    uint32_t base = ((g_cf.data_used + 7u) & ~7u) + 8u + (1024u * 1024u);
+    uint32_t t = threads ? threads : 1u;
+    return base + t * CF_GPU_FRAME_STRIDE;
 }
