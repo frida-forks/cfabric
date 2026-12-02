@@ -159,9 +159,10 @@ and `i += K` (stride), with either a braced or single-statement body; anything
 else is left untouched. Multiple independent loops in one kernel are rewritten
 individually, but loops with cross-iteration dependencies (reductions) are not
 safe and are not transformed.
-`main()` and libc I/O are still not device-callable, so auto-loop programs
-should expose a kernel function (as `examples/gpu/` does) rather than relying
-on the host `main` being emitted.
+`main()` and libc I/O are still not device-callable. Use
+`--gpu-kernel=<name>` to emit only one kernel function from an ordinary C file
+that also defines `main()`; the filtered-out host cores are never compiled for
+the device.
 
 ### Persistent kernel (experimental, opt-in)
 

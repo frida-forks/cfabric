@@ -281,6 +281,34 @@ def main():
             else:
                 print("  [SKIP] 2D auto-loop probe could not be compiled")
 
+    # 5j. Kernel filter: emit one kernel from a source with a host main()
+    if shutil.which("xcrun"):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "withmain.c")
+            msl = os.path.join(td, "k.metal")
+            with open(src, "w") as f:
+                f.write("#include <stdio.h>\nstatic int a[8];\n"
+                        "int k(void){ for(int i=0;i<8;i++) a[i]=i*2+3; return a[7]; }\n"
+                        "int main(void){ printf(\"%d\\n\", k()); return 0; }\n")
+            e = run([CF, "--gpu=metal", "--gpu-auto-loop", "--gpu-kernel=k",
+                     src, "-o", msl])
+            exe = os.path.join(td, "probe")
+            cc = subprocess.run(["cc", "-std=c99", "-I" + os.path.join(ROOT, "include"),
+                                 os.path.join(ROOT, "tests", "gpu_autoloop_probe.c"),
+                                 "-L" + ROOT, "-lcfabric", "-o", exe],
+                                cwd=ROOT, capture_output=True, text=True)
+            if e.returncode == 0 and cc.returncode == 0:
+                env = dict(os.environ); env["DYLD_LIBRARY_PATH"] = ROOT
+                got = subprocess.run([exe, msl], cwd=ROOT, capture_output=True,
+                                     text=True, env=env, timeout=120)
+                ok = got.returncode == 0 and got.stdout.startswith("0 17 ")
+                print(f"  [{'PASS' if ok else 'FAIL'}] --gpu-kernel selects one kernel from a host program")
+                if not ok:
+                    print(f"         out={got.stdout[:200]!r} err={got.stderr[:200]!r}")
+                    fails += 1
+            else:
+                print("  [SKIP] kernel-filter probe could not be compiled")
+
     # 6. Launcher fails cleanly without vendor drivers
     fixture = os.path.join(ROOT, "tests", "gpu_launch_probe.c")
     if os.path.exists(fixture):

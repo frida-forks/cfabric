@@ -88,6 +88,7 @@ static void print_usage(void) {
         "  --gpu-threads=<N>       Threads per kernel launch (default: 1)\n"
         "  --gpu-persistent-dump   Emit the persistent kernel form (testing)\n"
         "  --gpu-auto-loop         Rewrite simple counted loops as per-thread GPU work\n"
+        "  --gpu-kernel=<name>     Emit only that kernel function (skip host main)\n"
         "  --version              Print the CFabric version and host ISA\n"
         "  --zbb                  RV64: use Zbb (cpop/ctz) instead of SWAR sequences\n"
         "  --wasm-names           wasm: emit the \"name\" section (debug symbols)\n"
@@ -465,6 +466,11 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--gpu-run") == 0) { g_cf.cli_flags |= CLI_GPU_RUN; continue; }
         if (strcmp(a, "--gpu-persistent-dump") == 0) { g_cf.cli_flags |= CLI_GPU_PERSIST; continue; }
         if (strcmp(a, "--gpu-auto-loop") == 0) { g_cf.cli_flags |= CLI_GPU_AUTOLOOP; continue; }
+        if (strncmp(a, "--gpu-kernel=", 13) == 0) {
+            g_cf.cli_flags |= CLI_GPU_KERNEL;
+            cf_gpu_set_kernel_filter(a + 13);
+            continue;
+        }
         if (strncmp(a, "--gpu-threads=", 14) == 0) {
             gpu_threads = (unsigned)strtoul(a + 14, NULL, 0);
             if (!gpu_threads) gpu_threads = 1;

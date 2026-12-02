@@ -27,6 +27,7 @@ static bool   s_ptx;
 static bool   s_msl;
 static bool   s_persistent;
 static uint32_t s_pers_end;
+static char s_kernel_filter[64];
 static bool   s_used[MAX_NODES];
 static bool   s_local_slot[MAX_LOCALS];
 static int32_t s_label_node[MAX_LABELS];  /* label id -> node index, for MSL pc */
@@ -636,9 +637,16 @@ void cf_gpu_emit_source(void) {
                    "    union { double f; uint64_t u; } x; x.u = u; return x.f; }\n\n");
     }
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
-        if (g_cf.cores[i].is_defined) emit_core(&g_cf.cores[i]);
+        if (!g_cf.cores[i].is_defined) continue;
+        if (s_kernel_filter[0] && strcmp(s_kernel_filter, g_cf.cores[i].name) != 0) continue;
+        emit_core(&g_cf.cores[i]);
     }
     s_gpu_src[s_gpu_len] = '\0';
+}
+
+void cf_gpu_set_kernel_filter(const char *name) {
+    s_kernel_filter[0] = '\0';
+    if (name) snprintf(s_kernel_filter, sizeof(s_kernel_filter), "%s", name);
 }
 
 void cf_gpu_emit_persistent(void) {
@@ -652,7 +660,10 @@ void cf_gpu_emit_persistent(void) {
                "    union { float f; uint u; } x; x.f = f; return x.u; }\n"
                "static inline float cf_bits_f32(uint u) {\n"
                "    union { float f; uint u; } x; x.u = u; return x.f; }\n\n");
-    for (uint32_t i = 0; i < g_cf.core_count; i++)
-        if (g_cf.cores[i].is_defined) emit_core(&g_cf.cores[i]);
+    for (uint32_t i = 0; i < g_cf.core_count; i++) {
+        if (!g_cf.cores[i].is_defined) continue;
+        if (s_kernel_filter[0] && strcmp(s_kernel_filter, g_cf.cores[i].name) != 0) continue;
+        emit_core(&g_cf.cores[i]);
+    }
     s_gpu_src[s_gpu_len] = '\0';
 }

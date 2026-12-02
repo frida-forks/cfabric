@@ -105,6 +105,10 @@ int cf_gpu_launch_batch(const char *source, const void *calls, int ncalls,
 void *cf_gpu_args_ptr(void);
 void *cf_gpu_globals_ptr(void);
 
+/* Emit only the named kernel function from a source that also defines host
+ * code (e.g. main); the filtered-out cores are not compiled to the device. */
+void cf_gpu_set_kernel_filter(const char *name);
+
 /* Persistent kernel: one dispatch, many jobs. The device spins on an atomic
  * generation counter; submit/wait use matching atomic operations on host. */
 int cf_gpu_persistent_start(const char *source, int njobs, unsigned threads_per_job,
