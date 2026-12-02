@@ -6,6 +6,7 @@
 #define CFABRIC_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 /* Compiler/library version. Keep in sync with the VERSION file; the release
  * workflow asserts that the built binary matches the tag. */
@@ -65,6 +66,15 @@ void *cf_link_entry(void);
 /* Any linked symbol (function or object) by name, or NULL.  Object addresses
  * point at the data arena (e.g. a global `uint32_t *DG_ScreenBuffer`). */
 void *cf_link_get_fn(const char *name);
+
+/* Launch a generated GPU kernel in-process. `source` is PTX (--gpu=cuda) or
+ * HIP C (--gpu=hip) produced by the compiler; `args` is a uint64_t array whose
+ * [255] slot receives the return value; `globals` maps the data arena. Driver
+ * libraries are loaded lazily with dlopen; returns -1 with cf_last_error() if
+ * the vendor runtime/device is unavailable. */
+int cf_gpu_launch(const char *source, uint64_t *args, unsigned nargs,
+                  unsigned char *globals, size_t globals_bytes,
+                  unsigned blocks, unsigned threads);
 
 /* Re-run the linked program's global initializer cores. */
 void cf_link_run_initializers(void);

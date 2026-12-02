@@ -8,6 +8,10 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Added
 
+- **Experimental** `--gpu=cuda|hip` targets: emit PTX or HIP C from the netlist
+  and launch it in-process via lazily `dlopen`ed CUDA/HIP libraries
+  (`cf_gpu_launch()`). First-stage op subset, no hardware validation yet;
+  see `docs/gpu-targets.md`.
 - `--grow-buffers` / `CF_GROW_BUFFERS=1` / `cf_set_buffer_growth(1)`: opt-in
   heap growth for source and preprocessor text. The compiler remains
   zero-`malloc` by default; oversized sources and headers are rejected with a

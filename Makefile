@@ -18,6 +18,8 @@ CORE_SRCS := src/runtime.c \
              src/bitstream_x64.c \
              src/bitstream_rv64.c \
              src/bitstream_wasm.c \
+             src/gpu_emitter.c \
+             src/gpu_runtime.c \
              src/bm_arm64.c \
              src/bm_x64.c \
              src/bm_rv64.c \
@@ -52,7 +54,7 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -Wl,--no-as-needed -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test test-par test-portable check asan size fuzz install uninstall \
+.PHONY: all lib x64 clean test test-gpu test-par test-portable check asan size fuzz install uninstall \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
         bench-examples bench-compile bench-par bench-doom \
         demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
@@ -118,6 +120,7 @@ endif
 # x64 is part of the test matrix on Apple Silicon; build it so the x86-64 slice
 # under Rosetta never runs stale code.
 test: all x64
+	python3 tests/test_gpu_targets.py
 	python3 tests/run_tests.py --wasm
 	python3 tests/test_libcfabric.py
 	python3 tests/test_verilog_and_bm.py
@@ -156,10 +159,14 @@ golden:
 golden-check:
 	python3 tools/golden.py --check .golden.txt
 
+test-gpu: all
+	python3 tests/test_gpu_targets.py
+
 # Portable subset: the native differential suite plus every script that runs
 # without macOS-only hosts or optional tools (QEMU, Verilator, Chromium, SDL2).
 # This is the Linux CI gate; `make test` is the full macOS matrix.
 test-portable: all
+	python3 tests/test_gpu_targets.py
 	python3 tests/run_tests.py
 	python3 tests/test_boundaries.py
 	python3 tests/test_correctness_fixes.py

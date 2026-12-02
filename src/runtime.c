@@ -781,6 +781,15 @@ int cf_compile_pipeline(const char *src) {
     cf_opt_netlist();
     int64_t t_opt = cf_now_ns();
 
+    /* GPU targets produce kernel source text, not machine code in the JIT slab. */
+    if (g_cf.target_arch == ARCH_CUDA || g_cf.target_arch == ARCH_HIP) {
+        cf_gpu_emit_source();
+        g_cf.jit_len = 0;
+        int64_t tg = cf_now_ns();
+        g_cf.compile_ns = tg - t0;
+        return 0;
+    }
+
     if (g_cf.target_arch == ARCH_WASM) {
         cf_fabric_write_enable();
         cf_bitstream_emit_wasm();

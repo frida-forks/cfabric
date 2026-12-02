@@ -33,6 +33,8 @@ extern char **environ;
 static const char *arch_label(int arch) {
     if (arch == ARCH_ARM64) return "ARM64";
     if (arch == ARCH_RV64)  return "RV64";
+    if (arch == ARCH_CUDA)  return "CUDA/PTX";
+    if (arch == ARCH_HIP)   return "HIP/ROCm";
     return "x86-64";
 }
 
@@ -78,6 +80,8 @@ static void print_usage(void) {
         "       cfabric [options] -e \"<c_code>\"\n"
         "Options:\n"
         "  --arch=arm64|x64|rv64|wasm  Target ISA (default: %s)\n"
+        "  --gpu=cuda|hip          Emit PTX or HIP C kernel source (in-process launch)\n"
+        "  --gpu-dump=<path>       Write GPU source to a file (default: stdout or -o)\n"
         "  --version              Print the CFabric version and host ISA\n"
         "  --zbb                  RV64: use Zbb (cpop/ctz) instead of SWAR sequences\n"
         "  --wasm-names           wasm: emit the \"name\" section (debug symbols)\n"
@@ -435,6 +439,17 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--arch=wasm") == 0 || strcmp(a, "--wasm") == 0) {
             g_cf.target_arch = ARCH_WASM; continue;
         }
+        if (strcmp(a, "--gpu=cuda") == 0 || strcmp(a, "--arch=cuda") == 0) {
+            g_cf.target_arch = ARCH_CUDA; continue;
+        }
+        if (strcmp(a, "--gpu=hip") == 0 || strcmp(a, "--arch=hip") == 0) {
+            g_cf.target_arch = ARCH_HIP; continue;
+        }
+        if (strncmp(a, "--gpu-dump=", 11) == 0) {
+            out_path = a + 11;
+            g_cf.cli_flags |= CLI_GPU_DUMP;
+            continue;
+        }
         if (strcmp(a, "--wasm-names") == 0) {
             g_cf.target_arch = ARCH_WASM;
             g_cf.cli_flags |= CLI_WASM_NAMES;
@@ -519,7 +534,18 @@ int main(int argc, char **argv) {
         input_arg = a;
     }
 
-    bool special_output = g_cf.target_arch == ARCH_WASM ||
+    bool gpu_mode = (g_cf.target_arch == ARCH_CUDA || g_cf.target_arch == ARCH_HIP);
+    if (gpu_mode) {
+        if (link_mode || shared_inputs)
+            cf_die(0, "GPU targets cannot be combined with --link or -shared");
+        if (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL | CLI_HOSTED))
+            cf_die(0, "GPU targets cannot be combined with --verilog, --bare-metal, -c or --exe");
+        if (g_cf.par_threads > 0)
+            cf_die(0, "GPU targets replace --parallel; remove it");
+        if (out_path) g_cf.cli_flags |= CLI_GPU_DUMP;
+    }
+
+    bool special_output = gpu_mode || g_cf.target_arch == ARCH_WASM ||
                           (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
     if (shared_inputs) {
         if (link_mode || special_output || (g_cf.cli_flags & (CLI_HOSTED | CLI_INLINE_CODE | CLI_EMIT_ONLY)))
@@ -643,6 +669,20 @@ int main(int argc, char **argv) {
         return rc;
     }
 #endif
+
+    /* GPU source emission (PTX or HIP C): no in-process JIT slab is used. */
+    if (gpu_mode) {
+        const char *text = cf_gpu_source();
+        size_t len = cf_gpu_source_len();
+        FILE *fp = stdout;
+        if (out_path) {
+            fp = fopen(out_path, "w");
+            if (!fp) cf_die(0, "cannot create GPU source file '%s'", out_path);
+        }
+        if (len && fwrite(text, 1, len, fp) != len) cf_die(0, "short write of GPU source");
+        if (out_path) fclose(fp);
+        return 0;
+    }
 
     /* Mode 1: Verilog-2001 HLS RTL emission */
     if (g_cf.cli_flags & CLI_VERILOG) {

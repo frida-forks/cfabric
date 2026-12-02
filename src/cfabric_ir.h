@@ -102,6 +102,8 @@
 #define ARCH_X64          1
 #define ARCH_RV64         2
 #define ARCH_WASM         3
+#define ARCH_CUDA         4   /* NVIDIA: PTX loaded in-process via the CUDA driver */
+#define ARCH_HIP          5   /* AMD: HIP C compiled in-process via hiprtc */
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define HOST_ARCH         ARCH_ARM64
@@ -128,6 +130,7 @@
 #define CLI_HOSTED_OBJ    (1u << 11)  /* write a native relocatable object */
 #define CLI_PIC           (1u << 12)  /* expose -fPIC preprocessor macros */
 #define CLI_HOSTED        (CLI_HOSTED_EXE | CLI_HOSTED_OBJ)
+#define CLI_GPU_DUMP      (1u << 13)  /* write GPU source instead of launching */
 
 /* ============================================================================
  * Token Struct (16 bytes)
@@ -820,6 +823,13 @@ const GlobalInit *cf_global_initializers(uint32_t *count);
 void     cf_bitstream_emit_x64(void);
 void     cf_bitstream_emit_rv64(void);
 void     cf_bitstream_emit_wasm(void);
+/* GPU targets: emit PTX (ARCH_CUDA) or HIP C (ARCH_HIP) from the netlist. */
+void     cf_gpu_emit_source(void);
+const char *cf_gpu_source(void);
+uint32_t cf_gpu_source_len(void);
+int      cf_gpu_launch(const char *source, uint64_t *args, unsigned nargs,
+                       unsigned char *globals, size_t globals_bytes,
+                       unsigned blocks, unsigned threads);
 uint32_t cf_bm_arm64_emit_stub(uint8_t *buf, uint32_t *main_bl_off, uint32_t *str_off_patch);
 void     cf_bm_x64_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
                              uint32_t entry_off, const uint8_t *str_pool, uint32_t str_len);
