@@ -230,15 +230,22 @@ translation units and runs the linked program in the JIT.
 ./cfabric --link main.c helpers.c
 ```
 
-On Linux ARM64, `-c` before the source writes a position-independent ELF
-object. `-fPIC` defines `__PIC__` and `__pic__`. `-shared` accepts C sources,
-objects, and archives and uses the system linker to produce a shared library.
+On ARM64, `-c` writes a position-independent object, in Mach-O format on macOS
+and ELF format on Linux. `-fPIC` defines `__PIC__` and `__pic__`.
 
 ```sh
 ./cfabric -c -fPIC library.c -o library.o
-./cfabric -shared -o libexample.so library.o
 ar rcs libexample.a library.o
+
+# macOS
+cc -dynamiclib -o libexample.dylib library.o
+
+# Linux
+./cfabric -shared -o libexample.so library.o
 ```
+
+On Linux, `-shared` accepts C sources, objects, and archives and uses the
+system linker to produce a shared library.
 
 ### 1b. Real libraries: the TIGR rasteriser (`examples/tigr`)
 ```sh

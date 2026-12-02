@@ -1497,12 +1497,14 @@ void cf_lex_and_preprocess(const char *src) {
         DEFINE_MACRO("__x86_64__", "1");
     }
 
-#ifdef __linux__
-    /* Native ELF builds use Linux headers and libc. Cross targets and the
-     * standalone JIT keep their existing platform selection. */
-    if ((g_cf.cli_flags & CLI_HOSTED) && g_cf.target_arch == HOST_ARCH)
+    if ((g_cf.cli_flags & CLI_HOSTED) && g_cf.target_arch == HOST_ARCH) {
+#if defined(__linux__)
         DEFINE_MACRO("__linux__", "1");
+#elif defined(__APPLE__)
+        DEFINE_MACRO("__APPLE__", "1");
+        DEFINE_MACRO("__MACH__", "1");
 #endif
+    }
     for (uint32_t i = 0; i < g_cf.cli_def_count; i++) {
         cf_pp_define_macro(cf_str_cstr(g_cf.cli_defs_name[i]),
                      cf_str_cstr(g_cf.cli_defs_val[i]), NULL, -1, false, true);

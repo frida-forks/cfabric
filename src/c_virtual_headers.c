@@ -1011,6 +1011,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                 "extern int errno;\n"
                 "extern int *__error(void);\n"
             );
+            if (g_cf.cli_flags & CLI_HOSTED_OBJ) DEFINE_MACRO("errno", "(*__error())");
 #else
             EMIT_DECLS(vdecl_errno_types, "extern int errno;\n");
 #endif

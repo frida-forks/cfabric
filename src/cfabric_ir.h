@@ -39,10 +39,8 @@
 
 /* Is the *host ABI* Darwin?  Emitted code follows the host it will run on, and
  * CFabric only ever emits for the machine it was built on, so this is a
- * build-time decision.  It cannot key on __APPLE__ alone: a self-hosted CFabric
- * (compiled BY CFabric) does not get __APPLE__ defined, because CFabric
- * deliberately does not define it -- third-party code would then take its Apple
- * paths and want SDK headers CFabric cannot virtualise (TIGR asks for
+ * build-time decision. It cannot key on __APPLE__ alone: JIT builds omit
+ * that macro so third-party code skips paths that need SDK headers (TIGR asks for
  * TargetConditionals.h).  __CFABRIC__ implies the host ABI, and a CFabric built
  * on another OS needs its own branch here.
  *

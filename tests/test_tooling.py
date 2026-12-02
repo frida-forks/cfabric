@@ -101,7 +101,7 @@ def test_native_executable(td):
 
 def test_native_object(td):
     if sys.platform != "linux" or os.uname().machine != "aarch64":
-        print("  [SKIP] native object emission requires Linux ARM64")
+        print("  [SKIP] ELF object and linker tests require Linux ARM64")
         return True
 
     sources = {
@@ -225,6 +225,65 @@ def test_native_object(td):
     return True
 
 
+def test_macho_object(td):
+    if sys.platform != "darwin" or os.uname().machine != "arm64":
+        return True
+
+    sources = {
+        "guest.c": r"""
+            #include <errno.h>
+            #include <stdio.h>
+            #include <unistd.h>
+            #if !defined(__APPLE__) || !defined(__MACH__) || __PIC__ != 2
+            #error missing Darwin object macros
+            #endif
+            extern int bias __attribute__((visibility("hidden")));
+            int calls;
+            static int counts[2] = {2, 4};
+            static int *count = &counts[1];
+            static const char *label = "value";
+            static double scale(double x) { return x * 1.25; }
+            static double (*callback)(double) = scale;
+            int add(int x) { return x + bias; }
+            int guest(void) {
+                errno = 0;
+                if (close(-1) != -1 || errno != EBADF || !stdin || !stderr) return 1;
+                fprintf(stdout, "%s:%d:%.2f\n", label, add((*count)++), callback(2.0));
+                calls++;
+                return 0;
+            }
+        """,
+        "bias.c": 'int bias __attribute__((visibility("hidden"))) = 3;\n',
+        "driver.c": """
+            int guest(void);
+            extern int calls;
+            int main(void) { return guest() || guest() || calls != 2; }
+        """,
+    }
+    for path, source in sources.items():
+        with open(os.path.join(td, path), "w") as f:
+            f.write(source)
+
+    for cmd in (
+        [CF, "-c", "-std=gnu99", "-D_XOPEN_SOURCE=700", "-D_POSIX_C_SOURCE=200809L",
+         "-Wall", "-fPIC", "-Wsign-compare", "-MMD", "-o", "guest part.o", "guest.c"],
+        [CF, "-c", "bias.c"],
+        ["cc", "-dynamiclib", "-Wl,-dead_strip", "-Wl,-install_name,@rpath/libguest.dylib",
+         "-o", "libguest.dylib", "guest part.o", "bias.o"],
+        ["cc", "-o", "macho-driver", "driver.c", "./libguest.dylib", "-Wl,-rpath,@loader_path"],
+    ):
+        r = run(cmd, cwd=td)
+        if r.returncode:
+            print(f"  [FAIL] Mach-O object build {cmd}: {r.returncode} {r.stderr}")
+            return False
+    r = run(["./macho-driver"], cwd=td)
+    if (r.returncode, r.stdout) != (0, "value:7:2.50\nvalue:8:2.50\n"):
+        print(f"  [FAIL] Mach-O object run: {r.returncode} {r.stdout!r} {r.stderr!r}")
+        return False
+    print("  [PASS] ARM64 Mach-O objects link and run through a macOS dylib")
+    return True
+
+
 def test_native_long_double(td):
     if sys.platform != "linux" or os.uname().machine != "aarch64":
         return True
@@ -331,6 +390,8 @@ def main():
         if not test_native_executable(td):
             fails += 1
         if not test_native_object(td):
+            fails += 1
+        if not test_macho_object(td):
             fails += 1
         if not test_native_long_double(td):
             fails += 1

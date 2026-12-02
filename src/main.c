@@ -21,7 +21,8 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
-#if defined(__linux__) && defined(__aarch64__)
+#if defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__))
+#define CF_HOSTED_ARM64 1
 #include <errno.h>
 #include <limits.h>
 #include <spawn.h>
@@ -97,7 +98,7 @@ static void print_usage(void) {
         "  --verilog              Emit Verilator-clean Verilog-2001 RTL\n"
         "  --bare-metal           Emit bootable bare-metal kernel (-o path)\n"
         "  --exe                  Emit a Linux ARM64 executable (default: a.out)\n"
-        "  -c                     Emit a Linux ARM64 ELF object (default: <source>.o)\n"
+        "  -c                     Emit a native ARM64 object on Linux or macOS (default: <source>.o)\n"
         "  -shared                Link a Linux ARM64 shared library (default: a.out)\n"
         "  <object> ...           Link Linux ARM64 objects and libraries into an executable\n"
         "  -fPIC                  Enable the PIC macros for hosted output\n"
@@ -153,7 +154,7 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
     return first_artifact || link_flag || (output && artifact);
 }
 
-#if defined(__linux__) && defined(__aarch64__)
+#ifdef CF_HOSTED_ARM64
 static int wait_for_tool(pid_t pid, const char *action) {
     int status;
     pid_t waited;
@@ -254,6 +255,7 @@ static int write_hosted(const char *input, const char *output, bool object) {
     return rc;
 }
 
+#if defined(__linux__)
 static int compile_link_input(const char *source, char *assembly, char *object) {
     /* A failed translation unit exits in cf_die. Keep it in a child so the
      * driver can still remove all the staged files. */
@@ -331,6 +333,7 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     free(args);
     return rc;
 }
+#endif
 #endif
 
 /* Separate compilation: every input is compiled on its own and appended to
@@ -627,13 +630,16 @@ int main(int argc, char **argv) {
     if ((g_cf.cli_flags & CLI_PIC) && !(g_cf.cli_flags & CLI_HOSTED)) cf_die(0, "-fPIC requires -c or executable output");
     bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
     const char *hosted_mode = object ? "-c" : "--exe";
-#if defined(__linux__) && defined(__aarch64__)
+#ifdef CF_HOSTED_ARM64
     char default_object[PATH_MAX];
 #endif
     if (g_cf.cli_flags & CLI_HOSTED) {
         if ((g_cf.cli_flags & CLI_HOSTED) == CLI_HOSTED) cf_die(0, "-c and --exe are mutually exclusive");
         if (special_output) cf_die(0, "%s cannot be combined with --wasm, --verilog or --bare-metal", hosted_mode);
-#if defined(__linux__) && defined(__aarch64__)
+#ifdef CF_HOSTED_ARM64
+#if defined(__APPLE__)
+        if (!object) cf_die(0, "--exe is available on Linux ARM64 hosts");
+#endif
         if (g_cf.target_arch != HOST_ARCH) cf_die(0, "%s requires the native ARM64 target", hosted_mode);
         if (g_cf.par_threads > 0 && !g_cf.par_unroll) cf_die(0, "%s does not support --parallel", hosted_mode);
         if (prog_arg_start < argc) cf_die(0, "pass program arguments to the generated executable");
@@ -649,7 +655,8 @@ int main(int argc, char **argv) {
         }
         if (!out_path && !object) out_path = "a.out";
 #else
-        cf_die(0, "%s is available on Linux ARM64 hosts", hosted_mode);
+        if (object) cf_die(0, "-c is available on Linux and macOS ARM64 hosts");
+        cf_die(0, "--exe is available on Linux ARM64 hosts");
 #endif
     }
 
@@ -713,7 +720,7 @@ int main(int argc, char **argv) {
     if ((g_cf.cli_flags & CLI_DUMP_DISASM) && !(g_cf.cli_flags & CLI_VERILOG) &&
         g_cf.target_arch != ARCH_WASM) dump_disasm();
 
-#if defined(__linux__) && defined(__aarch64__)
+#ifdef CF_HOSTED_ARM64
     if (g_cf.cli_flags & CLI_HOSTED) {
         int rc = write_hosted(input_arg, out_path, object);
         if (rc == 0 && (g_cf.cli_flags & CLI_DUMP_STATS))
