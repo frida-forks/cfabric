@@ -829,6 +829,7 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern int unsetenv(const char *);\n"
                 "extern char *realpath(const char *, char *);\n"
                 "extern int mkstemp(char *);\n"
+                "extern char *mkdtemp(char *);\n"
                 "extern size_t mbstowcs(wchar_t *, const char *, size_t);\n"
                 "extern size_t wcstombs(char *, const wchar_t *, size_t);\n"
                 "extern int atoi(const char *);\n"
