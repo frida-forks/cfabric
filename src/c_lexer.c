@@ -2374,6 +2374,17 @@ static bool starts_pp_directive(const char *p) {
     return *p == '#';
 }
 
+static bool macro_continues_on_next_line(const char *begin, const char *newline) {
+    const char *next = newline + 1;
+    while (isspace((unsigned char)*next)) next++;
+    if (*next != '(') return false;
+    const char *end = newline;
+    while (end > begin && isspace((unsigned char)end[-1])) end--;
+    const char *start = end;
+    while (start > begin && is_ident_char(start[-1])) start--;
+    return find_macro(cf_str_between(start, end)) >= 0;
+}
+
 static bool consume_splice(const char **cursor, const char **segment, int *line, PpBuffer *buf) {
     const char *p = *cursor;
     if (*p != '\\' || (p[1] != '\n' && (p[1] != '\r' || p[2] != '\n'))) return false;
@@ -2391,7 +2402,7 @@ static CfStr collect_line(const char **src, int *line, bool *in_comment, PpBuffe
     buf->len = 0;
     bool directive = !*in_comment && starts_pp_directive(p);
     int depth = 0;
-    while (*p && (*p != '\n' || depth > 0 || *in_comment)) {
+    while (*p) {
         if (!*in_comment) {
             size_t run = strcspn(p, "\n\"'\\/()");
             if (run) {
@@ -2406,7 +2417,8 @@ static CfStr collect_line(const char **src, int *line, bool *in_comment, PpBuffe
                 (*line)++;
                 continue;
             }
-            if (starts_pp_directive(p + 1)) break;
+            if (starts_pp_directive(p + 1) ||
+                (!depth && (directive || !macro_continues_on_next_line(*src, p)))) break;
             pp_append(buf, cf_str_between(segment, p));
             pp_append(buf, CF_STR_LIT(" "));
             segment = ++p;

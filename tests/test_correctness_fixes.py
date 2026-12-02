@@ -278,6 +278,16 @@ suffix %s %c\n", TEXT, symbol);
         int main(void) { return !BELOW(16) || BELOW(17); }
     '''
 
+    out["macro_call_after_newline"] = """
+        #define ADD(x, y) ((x) + (y))
+        #define SELECT ADD
+        int main(void) {
+            return SELECT
+
+                   (22, 7) != 29;
+        }
+    """
+
     out["source_line_macro"] = """
         #include <stdio.h>
         #define LOCATION() __LINE__
