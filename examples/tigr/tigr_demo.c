@@ -12,6 +12,7 @@
 #include "tigr_bitmaps.c"
 #include "tigr_utils.c"
 
+#include <stdint.h>
 #include <stdio.h>
 
 static uint64_t fnv(uint64_t h, const unsigned char *p, int n) {
