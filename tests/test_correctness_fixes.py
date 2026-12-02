@@ -295,6 +295,24 @@ def differential_cases():
         }
     """
 
+    out["aggregate_brace_elision"] = r"""
+        #include <stdio.h>
+        struct Entry { char name[4]; int id; };
+        static struct Entry items[] = { "ab", 7, "cd", 9 };
+        static int grid[][2] = { 1, 2, 3 };
+        int main(void) {
+            int local[][2] = { 4, 5, 6 };
+            struct Entry original = { "hi", 11 };
+            struct Entry copied[] = { original, "lo", 13 };
+            struct { long reference[3]; int extra; } empty = { 0 };
+            printf("%zu %s %d %d %d %zu %d %zu %s %d %ld\n",
+                   sizeof(items), items[1].name, items[1].id, grid[1][0], grid[1][1],
+                   sizeof(local), local[1][0], sizeof(copied), copied[0].name, copied[1].id,
+                   empty.reference[2]);
+            return 0;
+        }
+    """
+
     out["nested_initializer_designators"] = r"""
         #include <stdio.h>
         struct Cell { int first, second; };

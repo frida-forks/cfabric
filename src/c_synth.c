@@ -3563,17 +3563,43 @@ static bool is_init_string(CType type) {
            (type.base == TY_I8 || type.base == TY_U8) && peek_kind() == TOK_STR;
 }
 
+static InitSlot init_elide_braces(InitCursor *cursor, InitSlot slot, CType value) {
+    while (is_init_array(slot.type) || ty_is_struct(slot.type)) {
+        if (is_init_string(slot.type) || (ty_is_struct(value) && value.base == slot.type.base &&
+                                        ty_is_struct(slot.type)))
+            break;
+        if (slot.repeat) cf_die((int)cur_line(), "an aggregate range initializer requires braces");
+        init_enter(cursor, slot);
+        slot = init_next_slot(cursor);
+    }
+    return slot;
+}
+
 static void parse_local_aggregate(uint32_t off, CType type) {
     InitCursor cursor = {.frames = {{type, off, 0}}, .depth = 1};
     uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)off);
     expect_tok(TOK_LBRACE, "'{' in aggregate initializer");
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
         InitSlot slot = init_next_slot(&cursor);
+        bool braces = peek_kind() == TOK_LBRACE;
+        bool aggregate = is_init_array(slot.type) || ty_is_struct(slot.type);
+        ExprVal value = {0};
+        if (!braces && peek_kind() == TOK_STR) slot = init_elide_braces(&cursor, slot, make_type(TY_VOID));
+        if (!is_init_string(slot.type) && !(braces && aggregate)) {
+            if (braces) s_pos++;
+            value = synth_assign();
+            if (braces) {
+                if (peek_kind() == TOK_COMMA) s_pos++;
+                expect_tok(TOK_RBRACE, "'}' after scalar initializer");
+            } else {
+                slot = init_elide_braces(&cursor, slot, value.type);
+            }
+        }
         uint32_t size = cf_type_size(slot.type);
         LVal lv = slot.field ? member_lval(slot.field, base)
                              : (LVal){LV_MEM, 0, base, WIRE_NONE, 0, 0, slot.type};
         lv.offset = (int32_t)(slot.offset - off);
-        if ((is_init_array(slot.type) || ty_is_struct(slot.type)) && peek_kind() == TOK_LBRACE) {
+        if (braces && aggregate) {
             emit_zero_stack_bytes(slot.offset, size);
             parse_local_aggregate(slot.offset, slot.type);
         } else if (is_init_string(slot.type)) {
@@ -3588,9 +3614,6 @@ static void parse_local_aggregate(uint32_t off, CType type) {
             }
             lv.offset = (int32_t)(slot.offset - off);
         } else {
-            if (is_init_array(slot.type))
-                cf_die((int)cur_line(), "flat initializer for a multi-dimensional array; use nested braces");
-            ExprVal value = synth_assign();
             if (ty_is_struct(slot.type)) emit_struct_copy(lval_address(lv), value.wire, size);
             else emit_mem_store(lv, coerce_wire(value.wire, value.type, slot.type));
         }
@@ -3607,13 +3630,38 @@ static void parse_local_aggregate(uint32_t off, CType type) {
     expect_tok(TOK_RBRACE, "'}'");
 }
 
+/* During array sizing, an unbraced expression may initialize a whole record
+ * or its first scalar member. Parse its type and discard the generated IR. */
+static CType initializer_value_type(void) {
+    IPCore saved_core = *s_cur_core;
+    uint32_t nodes = g_cf.node_count, constants = g_cf.const_count, labels = g_cf.label_count;
+    uint16_t wires[MAX_LOCALS];
+    uint8_t dirty[MAX_LOCALS];
+    memcpy(wires, s_var_wire, sizeof(wires));
+    memcpy(dirty, s_var_dirty, sizeof(dirty));
+    CType result = synth_assign().type;
+    *s_cur_core = saved_core;
+    g_cf.node_count = nodes;
+    g_cf.const_count = constants;
+    g_cf.label_count = labels > s_user_lbl_highwater ? labels : s_user_lbl_highwater;
+    memcpy(s_var_wire, wires, sizeof(wires));
+    memcpy(s_var_dirty, dirty, sizeof(dirty));
+    return result;
+}
+
 /* Size an unsized array before reserving storage. The cursor accounts for
  * explicit indices and continuation within a designated nested subobject. */
 static uint32_t count_brace_elements(CType type) {
     InitCursor cursor = {.frames = {{type, 0, 0}}, .depth = 1};
     uint32_t saved = s_pos++;
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-        init_next_slot(&cursor);
+        InitSlot slot = init_next_slot(&cursor);
+        if (peek_kind() == TOK_STR) {
+            init_elide_braces(&cursor, slot, make_type(TY_VOID));
+        } else if (peek_kind() != TOK_LBRACE && (is_init_array(slot.type) || ty_is_struct(slot.type))) {
+            CType value = initializer_value_type();
+            init_elide_braces(&cursor, slot, value);
+        }
         uint32_t depth = 0;
         while (peek_kind() != TOK_EOF) {
             uint16_t k = peek_kind();
@@ -7208,6 +7256,7 @@ static void parse_glob_init_into(uint32_t data_off, CType *ty) {
         s_pos++;
         while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
             InitSlot slot = init_next_slot(&cursor);
+            if (peek_kind() != TOK_LBRACE) slot = init_elide_braces(&cursor, slot, make_type(TY_VOID));
             bool bitfield = slot.field && slot.field->bit_size;
             uint32_t size = bitfield ? (slot.field->bit_shift + slot.field->bit_size + 6u) / 8u
                                      : cf_type_size(slot.type);
@@ -7215,8 +7264,6 @@ static void parse_glob_init_into(uint32_t data_off, CType *ty) {
                 cf_die((int)cur_line(), "global data arena overflow");
             uint32_t start = s_glob_init_count;
             if (bitfield) parse_global_bitfield(slot.offset, slot.field);
-            else if (is_init_array(slot.type) && !is_init_string(slot.type) && peek_kind() != TOK_LBRACE)
-                cf_die((int)cur_line(), "flat initializer for a multi-dimensional array; use nested braces");
             else parse_glob_init_into(slot.offset, &slot.type);
             uint32_t end = s_glob_init_count;
             for (uint32_t i = 1; i <= slot.repeat; i++) {
