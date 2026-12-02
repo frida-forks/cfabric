@@ -210,6 +210,111 @@ static bool same_file(const char *input, const char *output) {
            src.st_dev == dst.st_dev && src.st_ino == dst.st_ino;
 }
 
+#ifdef __APPLE__
+typedef struct {
+    pid_t pid;
+    int filelist;
+    FILE *diagnostics;
+} NativeLink;
+
+static bool uses_system_cc(void) {
+    const char *entry = getenv("PATH");
+    if (!entry) return false;
+    do {
+        const char *end = strchr(entry, ':');
+        size_t len = end ? (size_t)(end - entry) : strlen(entry);
+        char path[PATH_MAX];
+        if (len <= sizeof(path) - sizeof("/cc")) {
+            if (len) {
+                memcpy(path, entry, len);
+                memcpy(path + len, "/cc", sizeof("/cc"));
+            } else {
+                memcpy(path, "./cc", sizeof("./cc"));
+            }
+            if (access(path, X_OK) == 0) {
+                struct stat st;
+                if (stat(path, &st) == 0 && S_ISREG(st.st_mode))
+                    return same_file(path, "/usr/bin/cc");
+            }
+        }
+        if (!end) break;
+        entry = end + 1;
+    } while (true);
+    return false;
+}
+
+static NativeLink start_native_link(char **args, char **object) {
+    if (!uses_system_cc() || strpbrk(*object, "\r\n")) return (NativeLink){0};
+    FILE *log = tmpfile();
+    if (!log) return (NativeLink){0};
+    int fd[2];
+    if (pipe(fd) != 0) {
+        fclose(log);
+        return (NativeLink){0};
+    }
+
+    /* ld reads this file list at the original position of the object in
+     * the link. cc can resolve its SDK and launch ld while we compile. */
+    pid_t pid = 0;
+    posix_spawn_file_actions_t actions;
+    if (fd[0] > STDERR_FILENO && fd[1] > STDERR_FILENO &&
+        fileno(log) > STDERR_FILENO && fcntl(fd[1], F_SETNOSIGPIPE, 1) == 0 &&
+        posix_spawn_file_actions_init(&actions) == 0) {
+        if (posix_spawn_file_actions_addclose(&actions, fd[1]) == 0 &&
+            posix_spawn_file_actions_adddup2(&actions, fileno(log), STDERR_FILENO) == 0 &&
+            posix_spawn_file_actions_addclose(&actions, fileno(log)) == 0) {
+            char filelist[64];
+            snprintf(filelist, sizeof(filelist), "-Wl,-filelist,/dev/fd/%d", fd[0]);
+            char *path = *object;
+            *object = filelist;
+            if (posix_spawn(&pid, "/usr/bin/cc", &actions, NULL, args, environ) != 0)
+                pid = 0;
+            *object = path;
+        }
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(fd[0]);
+    if (pid) return (NativeLink){pid, fd[1], log};
+    close(fd[1]);
+    fclose(log);
+    return (NativeLink){0};
+}
+
+static bool wait_native_link(NativeLink link, const char *object, bool compiled) {
+    bool sent = false;
+    if (compiled) {
+        char line[PATH_MAX + 32];
+        int n = snprintf(line, sizeof(line), "%s\n", object);
+        if (n > 0 && (size_t)n < sizeof(line)) {
+            size_t pos = 0;
+            while (pos < (size_t)n) {
+                ssize_t wrote = write(link.filelist, line + pos, (size_t)n - pos);
+                if (wrote < 0 && errno == EINTR) continue;
+                if (wrote <= 0) break;
+                pos += (size_t)wrote;
+            }
+            sent = pos == (size_t)n;
+        }
+    }
+    close(link.filelist);
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(link.pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    bool ok = sent && waited == link.pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    if (ok) {
+        rewind(link.diagnostics);
+        char buf[1024];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), link.diagnostics)) != 0)
+            fwrite(buf, 1, n, stderr);
+    }
+    fclose(link.diagnostics);
+    return ok;
+}
+#endif
+
 /* Stage beside the output so the final rename is atomic. */
 static void stage_output(const char *output, char temp_dir[PATH_MAX]) {
     const char *slash = strrchr(output, '/');
@@ -353,7 +458,22 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     args[count + first + 1] = binary;
 
     int rc = 0;
+#ifdef __APPLE__
+    int c_count = 0, c_index = 0;
+    bool can_overlap = true;
+#endif
     for (int i = 0; i < count && rc == 0; i++) {
+#ifdef __APPLE__
+        /* Arbitrary pass-through flags can write separate outputs during
+         * linking. Leave them to the normal serial path. */
+        const char *arg = inputs[i];
+        const char stack_flag[] = "-Wl,-stack_size,";
+        if (!strcmp(arg, "-Xlinker") ||
+            (!strncmp(arg, "-Wl,", 4) &&
+             (strncmp(arg, stack_flag, sizeof(stack_flag) - 1) ||
+              strchr(arg + sizeof(stack_flag) - 1, ','))))
+            can_overlap = false;
+#endif
         if (link_option_has_arg(inputs[i])) { i++; continue; }
         if (inputs[i][0] == '-') continue;
         const char *suffix = strrchr(inputs[i], '.');
@@ -367,9 +487,24 @@ static int link_native(char *const inputs[], int count, const char *output, bool
             break;
         }
         args[i + first] = object;
-        rc = compile_link_input(inputs[i], assembly, object);
+#ifdef __APPLE__
+        c_count++;
+        c_index = i + first;
+#endif
     }
-    if (rc == 0) rc = run_cc(args, shared ? "link shared library" : "link executable");
+#ifdef __APPLE__
+    NativeLink link = {0};
+    if (rc == 0 && can_overlap && c_count == 1) link = start_native_link(args, &args[c_index]);
+#endif
+    for (int i = 0; i < count && rc == 0; i++) {
+        if (args[i + first] != inputs[i])
+            rc = compile_link_input(inputs[i], assembly, args[i + first]);
+    }
+    bool linked = false;
+#ifdef __APPLE__
+    if (link.pid) linked = wait_native_link(link, args[c_index], rc == 0);
+#endif
+    if (rc == 0 && !linked) rc = run_cc(args, shared ? "link shared library" : "link executable");
     rc = publish_output(rc, binary, output);
     for (int i = 0; i < count; i++) {
         if (args[i + first] == inputs[i]) continue;

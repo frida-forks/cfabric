@@ -330,6 +330,34 @@ def test_macho_object(td):
         if (r.returncode, r.stdout) != (0, "value:7:2.50\nvalue:8:2.50\n"):
             print(f"  [FAIL] Mach-O run {path}: {r.returncode} {r.stdout!r} {r.stderr!r}")
             return False
+    directory = "link, with spaces"
+    os.mkdir(os.path.join(td, directory))
+    output = f"{directory}/driver"
+    build = [CF, "-Wl,-stack_size,0x4000000", "-o", output, "driver.c", "guest part.o", "bias.o"]
+    r = run(build, cwd=td)
+    if r.returncode or run([f"./{output}"], cwd=td).returncode:
+        print(f"  [FAIL] single-source Mach-O link: {r.stderr}")
+        return False
+    r = run(build[:-1], cwd=td)
+    if not r.returncode or "_bias" not in r.stderr or run([f"./{output}"], cwd=td).returncode:
+        print(f"  [FAIL] failed Mach-O link diagnostics or output preservation: {r.stderr}")
+        return False
+    with open(os.path.join(td, "bad-link.c"), "w") as f:
+        f.write("#error expected compiler diagnostic\n")
+    r = run([CF, "-o", output, "bad-link.c", "-lcfabric_missing_library"], cwd=td)
+    if (not r.returncode or "expected compiler diagnostic" not in r.stderr or
+            "library not found" in r.stderr or os.listdir(os.path.join(td, directory)) != ["driver"]):
+        print(f"  [FAIL] compilation failure during Mach-O link: {r.stderr}")
+        return False
+    wrapper = os.path.join(td, "cc")
+    with open(wrapper, "w") as f:
+        f.write('#!/bin/sh\ncase "$*" in *-filelist*) exit 7;; esac\ntouch wrapped-cc\nexec /usr/bin/cc "$@"\n')
+    os.chmod(wrapper, 0o755)
+    r = subprocess.run(build, cwd=td, capture_output=True, text=True, timeout=120,
+                       env={**os.environ, "PATH": td + os.pathsep + os.environ.get("PATH", "")})
+    if r.returncode or not os.path.isfile(os.path.join(td, "wrapped-cc")):
+        print(f"  [FAIL] custom cc wrapper was bypassed: {r.stderr}")
+        return False
     print("  [PASS] macOS -dynamic, -dynamiclib and -shared produce runnable Mach-O binaries")
     return True
 
