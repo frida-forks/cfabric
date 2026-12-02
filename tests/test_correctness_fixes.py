@@ -442,10 +442,11 @@ suffix %s %c\n", TEXT, symbol);
         #include <stdio.h>
         #define COMPUTE(x) ({ int temporary = (x); if (temporary > 2) temporary += 9; temporary * 2; })
         int main(void) {
-            int temporary = 3;
-            int result = COMPUTE(temporary++) + COMPUTE(2);
+            int temporary = 7;
+            int input = 3;
+            int result = COMPUTE(input++) + COMPUTE(2);
             (void)({ int unused = ++temporary; });
-            printf("%d %d\\n", result, temporary);
+            printf("%d %d %d\\n", result, temporary, input);
             return 0;
         }
     """

@@ -41,8 +41,8 @@ static int frame_vs_locals(int seed) {
 static int nested_block(int n) {
     int total = 0;
     for (int i = 0; i < n; i++) {
-        char buf[3000];
-        for (int j = 0; j < 3000; j++) buf[j] = (char)(i + j);
+        unsigned char buf[3000];
+        for (int j = 0; j < 3000; j++) buf[j] = (unsigned char)(i + j);
         total += buf[0] + buf[2999] + buf[11] + buf[22];
     }
     return total;
