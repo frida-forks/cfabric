@@ -348,10 +348,6 @@ static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog
     }
 
     /* Hand the CLI's -I/-D state to the library entry point. */
-    const char *incp[MAX_INC_DIRS];
-    uint32_t n_inc = g_cf.inc_dir_count;
-    for (uint32_t i = 0; i < n_inc; i++) incp[i] = g_cf.inc_dirs[i];
-
     char defbuf[64][192];
     const char *defp[64];
     uint32_t n_def = g_cf.cli_def_count;
@@ -363,7 +359,8 @@ static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog
 
     int emit_only = (g_cf.cli_flags & CLI_EMIT_ONLY) != 0;
     if (cf_link_files((const char *const *)inputs, n_inputs,
-                      incp, (int)n_inc, defp, (int)n_def, emit_only) != 0) {
+                      (const char *const *)g_cf.inc_dirs, (int)g_cf.inc_dir_count,
+                      defp, (int)n_def, emit_only) != 0) {
         if (g_cf.last_err[0]) fprintf(stderr, "%s\n", g_cf.last_err);
         return 1;
     }
@@ -408,7 +405,6 @@ int main(int argc, char **argv) {
     g_cf.lib_mode    = 0;
     g_cf.cli_flags   = 0;
     g_cf.target_arch = HOST_ARCH;
-    g_cf.inc_dir_count = 0;
     g_cf.cli_def_count = 0;
     g_cf.base_dir[0]   = '\0';
     const char *grow_env = getenv("CF_GROW_BUFFERS");
@@ -543,9 +539,7 @@ int main(int argc, char **argv) {
         }
         if (strncmp(a, "-I", 2) == 0) {
             const char *dir = (a[2] != '\0') ? (a + 2) : ((i + 1 < argc) ? argv[++i] : NULL);
-            if (dir && g_cf.inc_dir_count < MAX_INC_DIRS) {
-                strncpy(g_cf.inc_dirs[g_cf.inc_dir_count++], dir, 255);
-            }
+            if (dir) cf_add_include_dir(dir);
             continue;
         }
         if (strncmp(a, "-D", 2) == 0) {

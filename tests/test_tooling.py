@@ -477,13 +477,17 @@ def main():
         # dump per TU; check both appear and nothing is merged.
         a = os.path.join(td, "a.c")
         b = os.path.join(td, "b.c")
-        open(a, "w").write("int f(int x){return x*3;}\n")
+        late_include = os.path.join(td, "headers" * 20, "nested" * 20)
+        os.makedirs(late_include)
+        open(os.path.join(late_include, "factor.h"), "w").write("#define FACTOR 3\n")
+        open(a, "w").write("#include <factor.h>\nint f(int x){return x*FACTOR;}\n")
         open(b, "w").write("int f(int);\nint g(void){return f(4);}\n")
         dump = os.path.join(td, "link.txt")
         env = dict(os.environ, CF_LINK_NETLIST=dump)
         if os.path.exists(dump):
             os.unlink(dump)
-        lr = subprocess.run([CF, "--link", a, b, "--emit-only"], cwd=ROOT,
+        includes = [f"-I{td}/missing{i}" for i in range(12)] + ["-I", late_include]
+        lr = subprocess.run([CF, *includes, "--link", a, b, "--emit-only"], cwd=ROOT,
                             capture_output=True, text=True, env=env)
         if lr.returncode != 0 or not os.path.exists(dump):
             print(f"  [FAIL] CF_LINK_NETLIST: {lr.stderr[:160]}")

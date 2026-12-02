@@ -453,6 +453,22 @@ void cf_die(int line, const char *fmt, ...) {
     exit(1);
 }
 
+void cf_add_include_dir(const char *dir) {
+    static size_t capacity;
+    if (g_cf.inc_dir_count == capacity) {
+        size_t next = capacity ? capacity * 2 : 8;
+        if (next > INT32_MAX || next > SIZE_MAX / sizeof(*g_cf.inc_dirs))
+            cf_die(0, "too many include search paths");
+        char **dirs = realloc(g_cf.inc_dirs, next * sizeof(*dirs));
+        if (!dirs) cf_die(0, "cannot grow include search paths");
+        g_cf.inc_dirs = dirs;
+        capacity = next;
+    }
+    char *copy = strdup(dir);
+    if (!copy) cf_die(0, "cannot save include search path");
+    g_cf.inc_dirs[g_cf.inc_dir_count++] = copy;
+}
+
 static void *cf_resolve_internal(const char *name, int loud) {
     /* 0. Link mode: only the program's *own* symbols may bind at emit time.
      *

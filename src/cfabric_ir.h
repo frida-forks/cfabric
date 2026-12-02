@@ -44,7 +44,6 @@
                                      * translation limit is 127; function *parameter*
                                      * lists remain capped at 16 -- see below.) */
 #define MAX_MACROS        4096       /* Up to 4096 #define object-like macros */
-#define MAX_INC_DIRS      8         /* Up to 8 -I include search paths */
 
 /* Is the *host ABI* Darwin?  Emitted code follows the host it will run on, and
  * CFabric only ever emits for the machine it was built on, so this is a
@@ -683,7 +682,7 @@ typedef struct {
     uint32_t  user_sym_count;
 
     /* Include search paths & CLI -D macros */
-    char      inc_dirs[MAX_INC_DIRS][256];
+    char      **inc_dirs;
     uint32_t  inc_dir_count;
     char      base_dir[256];
     char      cli_defs_name[64][64];
@@ -816,6 +815,7 @@ void     cf_link_reloc_get(uint32_t i, uint32_t *patch_off, char *name, size_t c
 void    *cf_resolve_extern_quiet(const char *name);
 int64_t  cf_now_ns(void);
 void     cf_die(int line, const char *fmt, ...);
+void     cf_add_include_dir(const char *dir);
 uint32_t cf_add_const(int64_t value);
 void    *cf_resolve_extern(const char *name);
 
