@@ -994,7 +994,7 @@ static bool is_function_type(CType type) {
     return type.fn_sig && !type.ptr_depth;
 }
 
-static CfStr parse_declarator_name(void) {
+static CfStr parse_declarator_name(size_t max_len) {
     uint32_t first = s_pos;
     while (peek_kind() == TOK_LPAREN) s_pos++;
     uint32_t parens = s_pos - first;
@@ -1002,7 +1002,7 @@ static CfStr parse_declarator_name(void) {
         s_pos = first;
         return (CfStr){0};
     }
-    CfStr name = tok_name(cur_tok());
+    CfStr name = cf_str_clip(tok_text(cur_tok()), max_len);
     s_pos++;
     while (parens--) expect_tok(TOK_RPAREN, "')' after declarator name");
     return name;
@@ -1031,7 +1031,7 @@ static FnSig parse_fn_parameters(CType ret_ty, CfStr *names) {
             if (try_parse_fn_ptr_decl(pt, &name, SHORT_NAME_MAX, &fnptr)) {
                 pt = fnptr;
             } else {
-                name = parse_declarator_name();
+                name = parse_declarator_name(SHORT_NAME_MAX);
                 if (peek_kind() == TOK_LBRACK) {
                     s_pos++;
                     if (peek_kind() != TOK_RBRACK) (void)parse_const_expr();
@@ -7060,7 +7060,7 @@ static void parse_typedef_decl(void) {
             try_parse_fn_ptr_decl(base, &alias, SHORT_NAME_MAX, &fpt);
             base = fpt;
         } else {
-            alias = parse_declarator_name();
+            alias = parse_declarator_name(SHORT_NAME_MAX);
             if (!alias.len) cf_die((int)cur_line(), "expected typedef alias name");
             if (peek_kind() == TOK_LPAREN) {
                 FnSig sig = parse_fn_parameters(base, NULL);
@@ -7200,9 +7200,8 @@ void cf_synth_program(void) {
             ty = fpt;
             is_fn_ptr_var = true;
         } else {
-            if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected declaration identifier");
-            name = tok_link_name(cur_tok());
-            s_pos++;
+            name = parse_declarator_name(LINK_NAME_MAX);
+            if (!name.len) cf_die((int)cur_line(), "expected declaration identifier");
         }
         DeclAttributes attrs = common;
         parse_attributes(&attrs);
@@ -7399,9 +7398,8 @@ void cf_synth_program(void) {
                     try_parse_fn_ptr_decl(ty, &name, LINK_NAME_MAX, &fpt);
                     ty = fpt;
                 } else {
-                    if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected global name");
-                    name = tok_link_name(cur_tok());
-                    s_pos++;
+                    name = parse_declarator_name(LINK_NAME_MAX);
+                    if (!name.len) cf_die((int)cur_line(), "expected global name");
                 }
                 continue;
             }
