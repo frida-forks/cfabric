@@ -7135,9 +7135,39 @@ static uint16_t defer_static_literal(void) {
     return id;
 }
 
+static bool has_static_conditional(void) {
+    unsigned depth = 0;
+    for (uint32_t p = s_pos; p < g_cf.tok_count; p++) {
+        uint16_t k = g_cf.tokens[p].kind;
+        if (!depth) {
+            if (k == TOK_QUEST) return true;
+            if (k == TOK_COMMA || k == TOK_SEMI || k == TOK_COLON || k == TOK_EOF) break;
+        }
+        if (k == TOK_LPAREN || k == TOK_LBRACK || k == TOK_LBRACE) depth++;
+        else if (k == TOK_RPAREN || k == TOK_RBRACK || k == TOK_RBRACE) {
+            if (!depth) break;
+            depth--;
+        }
+    }
+    return false;
+}
+
 static bool parse_static_address(GlobalInit *init, CType *type, bool addressed, bool unary) {
     uint32_t start = s_pos;
-    if (peek_kind() == TOK_LPAREN && !is_compound_literal(s_pos)) {
+    if (!unary && !addressed && has_static_conditional()) {
+        bool take_yes = parse_const_prec(1, true).bits != 0;
+        expect_tok(TOK_QUEST, "'?' in constant conditional expression");
+        GlobalInit yes = *init, no = *init;
+        CType yes_type = {0}, no_type = {0};
+        if (!parse_static_address(&yes, &yes_type, false, false))
+            yes.val = (int64_t)parse_const_cond(take_yes).bits;
+        expect_tok(TOK_COLON, "':' in constant conditional expression");
+        if (!parse_static_address(&no, &no_type, false, false))
+            no.val = (int64_t)parse_const_cond(!take_yes).bits;
+        *init = take_yes ? yes : no;
+        *type = take_yes ? yes_type : no_type;
+        return true;
+    } else if (peek_kind() == TOK_LPAREN && !is_compound_literal(s_pos)) {
         s_pos++;
         if (is_type_start(s_pos)) {
             CType cast = parse_type_name();

@@ -380,9 +380,12 @@ suffix %s %c\n", TEXT, symbol);
         static int *last = (rows[1].values + 4) - 1;
         static char *field = ((char *) &rows[1]) + offsetof(Row, values[3]);
         static const char *suffix = "filled" + 1;
+        static const char *choice = (sizeof(int) == 4 ? "correct" + 1 : "wrong");
+        static const char *empty = 1 ? (const char *)0 : "wrong";
         int main(void) {
             return element != &rows[1].values[3] || *element != 67 || name[0] != 'f' ||
                    end - rows != 2 || last != element || field != (char *)element || suffix[0] != 'i' ||
+                   choice[0] != 'o' || empty != 0 ||
                    (char *)element - (char *)rows != sizeof(Row) + offsetof(Row, values[3]);
         }
     """
