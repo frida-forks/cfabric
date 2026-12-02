@@ -106,6 +106,8 @@ const char *cf_gpu_autoloop(const char *src) {
         while (cond < close && isspace((unsigned char)*cond)) cond++;
         if (cond >= close || *cond != '<') { s_autoloop[out++] = src[pos++]; continue; }
         cond++;
+        bool inclusive = false;
+        if (cond < close && *cond == '=') { inclusive = true; cond++; }
         const char *bound = cond;
         while (bound < close && isspace((unsigned char)*bound)) bound++;
         const char *semi2 = bound;
@@ -114,10 +116,32 @@ const char *cf_gpu_autoloop(const char *src) {
         size_t blen = (size_t)(semi2 - bound);
         while (blen && isspace((unsigned char)bound[blen - 1])) blen--;
 
+        /* Recognise i++ (stride 1) and i += K. */
+        const char *inc = semi2 + 1;
+        while (inc < close && isspace((unsigned char)*inc)) inc++;
+        unsigned stride = 1u;
+        if ((size_t)(close - inc) < nlen || strncmp(inc, name, nlen) != 0) {
+            s_autoloop[out++] = src[pos++]; continue;
+        }
+        inc += nlen;
+        while (inc < close && isspace((unsigned char)*inc)) inc++;
+        if (close - inc >= 2 && inc[0] == '+' && inc[1] == '+') inc += 2;
+        else if (close - inc >= 2 && inc[0] == '+' && inc[1] == '=') {
+            inc += 2;
+            while (inc < close && isspace((unsigned char)*inc)) inc++;
+            const char *endnum = inc;
+            while (endnum < close && isdigit((unsigned char)*endnum)) endnum++;
+            if (endnum == inc || endnum != close) { s_autoloop[out++] = src[pos++]; continue; }
+            stride = 0u;
+            for (const char *d = inc; d < endnum; d++) stride = stride * 10u + (unsigned)(*d - '0');
+            if (!stride) { s_autoloop[out++] = src[pos++]; continue; }
+        } else { s_autoloop[out++] = src[pos++]; continue; }
+
         /* Emit the rewritten header and copy the original body verbatim. */
         int n = snprintf(s_autoloop + out, AUTOLOOP_CAPACITY - out,
-                         "int %.*s = (int)__cf_tid(); if (%.*s < %.*s) ",
-                         (int)nlen, name, (int)nlen, name, (int)blen, bound);
+                         "int %.*s = (int)__cf_tid() * %u; if (%.*s %s %.*s) ",
+                         (int)nlen, name, stride, (int)nlen, name,
+                         inclusive ? "<=" : "<", (int)blen, bound);
         if (n < 0 || (size_t)n >= AUTOLOOP_CAPACITY - out) return src;
         out += (size_t)n;
         size_t body_len = (size_t)(body_end - body);

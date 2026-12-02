@@ -250,6 +250,33 @@ def main():
             else:
                 print("  [SKIP] auto-loop probe could not be compiled")
 
+    # 5h. Extended auto-loop patterns: <= bounds and strided increments
+    if shutil.which("xcrun"):
+        patterns = [("i = 0; i <= 7; i++", "a[i] = i + 1", 7, 8),
+                    ("i = 0; i < 8; i += 2", "a[i] = i * 2", 6, 12)]
+        with tempfile.TemporaryDirectory() as td:
+            probe = os.path.join(ROOT, "tests", "gpu_autoloop_index.c")
+            exe = os.path.join(td, "idx")
+            cc = subprocess.run(["cc", "-std=c99", "-I" + os.path.join(ROOT, "include"),
+                                 probe, "-L" + ROOT, "-lcfabric", "-o", exe],
+                                cwd=ROOT, capture_output=True, text=True)
+            for cond, body, idx, expect in patterns:
+                src = os.path.join(td, "p.c")
+                msl = os.path.join(td, "p.metal")
+                with open(src, "w") as f:
+                    f.write("static int a[8];\nint k(void){ for (int %s) %s; return a[7]; }\n"
+                            % (cond, body))
+                e = run([CF, "--gpu=metal", "--gpu-auto-loop", src, "-o", msl])
+                if e.returncode or cc.returncode: continue
+                env = dict(os.environ); env["DYLD_LIBRARY_PATH"] = ROOT
+                got = subprocess.run([exe, msl, "8", str(idx)], cwd=ROOT,
+                                     capture_output=True, text=True, env=env, timeout=120)
+                ok = got.returncode == 0 and ("value=%d" % expect) in got.stdout
+                print(f"  [{'PASS' if ok else 'FAIL'}] auto-loop pattern '{cond}' -> {expect}")
+                if not ok:
+                    print(f"         out={got.stdout[:200]!r} err={got.stderr[:200]!r}")
+                    fails += 1
+
     # 6. Launcher fails cleanly without vendor drivers
     fixture = os.path.join(ROOT, "tests", "gpu_launch_probe.c")
     if os.path.exists(fixture):

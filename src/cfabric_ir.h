@@ -134,7 +134,7 @@
 #define CLI_GPU_DUMP      (1u << 13)  /* write GPU source instead of launching */
 #define CLI_GPU_RUN       (1u << 14)
 #define CLI_GPU_PERSIST   (1u << 15)
-#define CLI_GPU_AUTOLOOP  (1u << 16)  /* launch the emitted kernel in-process */
+#define CLI_GPU_AUTOLOOP  (1u << 16)  /* rewrite counted loops as GPU threads */
 
 /* ============================================================================
  * Token Struct (16 bytes)

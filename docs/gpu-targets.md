@@ -154,8 +154,11 @@ int i = (int)__cf_tid(); if (i < N) { a[i] = a[i] * 2 + 1; }
 ```
 
 This lets a plain C kernel run data-parallel on the GPU without spelling out
-the thread index. It handles one induction variable, a `<` bound and `i++`,
-with either a braced or single-statement body; anything else is left untouched.
+the thread index. It handles one induction variable, `<` or `<=` bounds, `i++`
+and `i += K` (stride), with either a braced or single-statement body; anything
+else is left untouched. Multiple independent loops in one kernel are rewritten
+individually, but loops with cross-iteration dependencies (reductions) are not
+safe and are not transformed.
 `main()` and libc I/O are still not device-callable, so auto-loop programs
 should expose a kernel function (as `examples/gpu/` does) rather than relying
 on the host `main` being emitted.
