@@ -3526,7 +3526,7 @@ static bool can_mux_branch(uint32_t *ppos) {
 /* ============================================================================
  * Statement & Local Declaration Synthesis
  * ============================================================================ */
-static void parse_glob_init_into(uint32_t data_off, CType *ty);
+static uint32_t parse_glob_init_into(uint32_t data_off, CType *ty, bool standalone);
 
 static void emit_zero_stack_bytes(uint32_t stack_off, uint32_t sz) {
     uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
@@ -3562,6 +3562,7 @@ typedef struct {
     InitFrame frames[64];
     unsigned depth;
     uint32_t count;
+    bool allow_flexible;
 } InitCursor;
 
 typedef struct {
@@ -3586,10 +3587,12 @@ static InitSlot init_array_slot(InitCursor *cursor, uint32_t lo, uint32_t hi) {
     return (InitSlot){type, frame->offset + lo * size, hi - lo, size, NULL};
 }
 
-static InitSlot init_field_slot(InitFrame *frame, const StructDef *record, uint32_t index) {
+static InitSlot init_field_slot(InitCursor *cursor, const StructDef *record, uint32_t index) {
+    InitFrame *frame = &cursor->frames[cursor->depth - 1];
     const StructField *field = &record->fields[index];
     frame->next = record->is_union ? record->num_fields : index + 1;
-    if (is_init_array(field->type) && !field->type.array_len)
+    if (is_init_array(field->type) && !field->type.array_len &&
+        (!cursor->allow_flexible || cursor->depth != 1))
         cf_die((int)cur_line(), "cannot initialize a flexible array member");
     return (InitSlot){field->type, frame->offset + field->offset, 0, 0, field};
 }
@@ -3606,7 +3609,7 @@ static InitSlot init_field_designator(InitCursor *cursor, CfStr name) {
         if (!ty_is_struct(frame->type)) cf_die((int)cur_line(), "field designator requires a struct or union");
         const StructDef *record = &g_cf.structs[frame->type.base - TY_STRUCT_BASE];
         RecordMember member = require_field(record, name);
-        InitSlot slot = init_field_slot(frame, record, member.index);
+        InitSlot slot = init_field_slot(cursor, record, member.index);
         if (slot.field == member.field) return slot;
         init_enter(cursor, slot);
     }
@@ -3657,7 +3660,7 @@ static InitSlot init_next_slot(InitCursor *cursor) {
             uint32_t index = frame->next;
             while (index < record->num_fields && record->fields[index].bit_size &&
                    !record->fields[index].name.len) index++;
-            if (index < record->num_fields) return init_field_slot(frame, record, index);
+            if (index < record->num_fields) return init_field_slot(cursor, record, index);
             if (cursor->depth == 1) cf_die((int)cur_line(), "excess elements in struct initializer");
         }
         cursor->depth--;
@@ -4007,9 +4010,8 @@ static void synth_local_decl(void) {
             gv->alignment = (uint8_t)al;
             g_cf.data_used = (g_cf.data_used + al - 1) & ~(al - 1);
             gv->data_off = g_cf.data_used;
-            if (has_init) parse_glob_init_into(gv->data_off, &ty);
+            gv->byte_size = has_init ? parse_glob_init_into(gv->data_off, &ty, true) : cf_type_size(ty);
             gv->type      = ty;
-            gv->byte_size = cf_type_size(ty);
             if (gv->byte_size > DATA_ARENA_SIZE - g_cf.data_used)
                 cf_die((int)cur_line(), "global data arena overflow");
             g_cf.data_used += gv->byte_size;
@@ -7380,13 +7382,16 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
     record_glob_init(off, type_to_mem_kind(ty), val);
 }
 
-static void parse_glob_init_into(uint32_t data_off, CType *ty) {
+static uint32_t parse_glob_init_into(uint32_t data_off, CType *ty, bool standalone) {
+    bool flexible = standalone && ty_is_struct(*ty);
+    uint32_t extent = 0;
     if (ty_is_struct(*ty) && is_compound_literal(s_pos)) {
         s_pos++;
         CType literal = parse_type_name();
         expect_tok(TOK_RPAREN, "')' before record literal initializer");
         if (!ty_is_struct(literal) || literal.base != ty->base)
             cf_die((int)cur_line(), "record initializer has a different type from its object");
+        flexible = false;
     }
     const Token *string = array_init_string(*ty);
     if (string) {
@@ -7397,7 +7402,7 @@ static void parse_glob_init_into(uint32_t data_off, CType *ty) {
         for (uint32_t i = 0; i < count && i < ty->array_len; i++)
             record_glob_init(data_off + i, MEM_U8, (unsigned char)bytes[i]);
     } else if (peek_kind() == TOK_LBRACE && (is_init_array(*ty) || ty_is_struct(*ty))) {
-        InitCursor cursor = {.frames = {{*ty, data_off, 0}}, .depth = 1};
+        InitCursor cursor = {.frames = {{*ty, data_off, 0}}, .depth = 1, .allow_flexible = flexible};
         s_pos++;
         while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
             InitSlot slot = init_next_slot(&cursor);
@@ -7413,11 +7418,16 @@ static void parse_glob_init_into(uint32_t data_off, CType *ty) {
             bool bitfield = slot.field && slot.field->bit_size;
             uint32_t size = bitfield ? (slot.field->bit_shift + slot.field->bit_size + 6u) / 8u
                                      : cf_type_size(slot.type);
-            if ((uint64_t)slot.offset + (uint64_t)slot.repeat * slot.stride + size > DATA_ARENA_SIZE)
+            uint64_t last = (uint64_t)slot.offset + (uint64_t)slot.repeat * slot.stride;
+            if (last + size > DATA_ARENA_SIZE)
                 cf_die((int)cur_line(), "global data arena overflow");
             uint32_t start = s_glob_init_count;
             if (bitfield) parse_global_bitfield(slot.offset, slot.field);
-            else parse_glob_init_into(slot.offset, &slot.type);
+            else size = parse_glob_init_into(slot.offset, &slot.type, false);
+            if (last + size > DATA_ARENA_SIZE)
+                cf_die((int)cur_line(), "global data arena overflow");
+            if (flexible && last + size - data_off > extent)
+                extent = (uint32_t)(last + size - data_off);
             uint32_t end = s_glob_init_count;
             for (uint32_t i = 1; i <= slot.repeat; i++) {
                 for (uint32_t j = start; j < end; j++) {
@@ -7440,6 +7450,8 @@ static void parse_glob_init_into(uint32_t data_off, CType *ty) {
     } else {
         parse_glob_scalar_init(data_off, *ty);
     }
+    uint32_t nominal = cf_type_size(*ty);
+    return extent > nominal ? extent : nominal;
 }
 
 static int64_t parse_const_val_for_type(CType ty) {
@@ -7830,10 +7842,11 @@ void cf_synth_program(void) {
             gv->type = ty;
             if (gv->has_init) {
                 s_pos++;
-                parse_glob_init_into(gv->data_off, &ty);
+                gv->byte_size = parse_glob_init_into(gv->data_off, &ty, true);
+            } else {
+                gv->byte_size = cf_type_size(ty);
             }
             gv->type      = ty;
-            gv->byte_size = cf_type_size(ty);
             if (gv->byte_size > DATA_ARENA_SIZE - g_cf.data_used)
                 cf_die((int)cur_line(), "global data arena overflow");
             g_cf.data_used += gv->byte_size;
@@ -7876,8 +7889,7 @@ void cf_synth_program(void) {
         s_pos = var->data_off;
         uint32_t align = cf_type_align(var->type);
         var->data_off = (g_cf.data_used + align - 1) & ~(align - 1);
-        parse_glob_init_into(var->data_off, &var->type);
-        var->byte_size = cf_type_size(var->type);
+        var->byte_size = parse_glob_init_into(var->data_off, &var->type, false);
         if (var->byte_size > DATA_ARENA_SIZE - var->data_off)
             cf_die((int)cur_line(), "global data arena overflow");
         g_cf.data_used = var->data_off + var->byte_size;
