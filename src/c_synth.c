@@ -66,7 +66,6 @@ typedef struct {
 static CType       s_typedefs[MAX_TYPEDEFS];
 static uint32_t     s_typedef_count;
 static CType        s_va_list_type;
-static uint32_t     s_func_name_literal[MAX_CORES];
 static uint32_t     s_enum_count;
 static FuncBodyInfo s_func_bodies[MAX_CORES];
 static uint32_t     s_func_body_count;
@@ -340,6 +339,8 @@ typedef struct {
 
 typedef struct {
     uint32_t head[SYM_HASH_BUCKETS]; /* entry index + 1, or zero */
+    uint16_t occupied[SYM_HASH_BUCKETS];
+    uint16_t occupied_count;
     SymEntry *entries;
     size_t capacity;
 } SymIndex;
@@ -351,8 +352,12 @@ typedef enum {
 static SymIndex s_symbols[SYM_COUNT];
 
 static void sym_index_clear_all(void) {
-    for (int i = 0; i < SYM_COUNT; i++)
-        memset(s_symbols[i].head, 0, sizeof(s_symbols[i].head));
+    for (int i = 0; i < SYM_COUNT; i++) {
+        SymIndex *ix = &s_symbols[i];
+        for (uint16_t j = 0; j < ix->occupied_count; j++)
+            ix->head[ix->occupied[j]] = 0;
+        ix->occupied_count = 0;
+    }
 }
 
 static SymEntry *sym_index_add(SymKind kind, uint32_t id, CfStr name) {
@@ -368,6 +373,7 @@ static SymEntry *sym_index_add(SymKind kind, uint32_t id, CfStr name) {
         ix->capacity = capacity;
     }
     uint32_t b = cf_str_hash(name) & (SYM_HASH_BUCKETS - 1);
+    if (!ix->head[b]) ix->occupied[ix->occupied_count++] = (uint16_t)b;
     SymEntry *entry = &ix->entries[id];
     *entry = (SymEntry){.name = name, .next = ix->head[b]};
     ix->head[b] = id + 1;
@@ -1977,7 +1983,7 @@ static LVal synth_compound_literal(CType type);
 
 static LVal function_name_literal(void) {
     uint32_t len = (uint32_t)strlen(s_cur_core->name) + 1;
-    uint32_t *saved = &s_func_name_literal[s_cur_core_id];
+    uint32_t *saved = &s_cur_core->name_literal;
     if (!*saved) *saved = cf_store_literal(s_cur_core->name, len) + 1;
     uint16_t addr = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
                               (int32_t)(*saved - 1));
@@ -7676,7 +7682,6 @@ void cf_synth_program(void) {
 
     s_typedef_count    = 0;
     s_array_shapes     = 0;
-    memset(s_func_name_literal, 0, sizeof(s_func_name_literal));
     s_enum_count       = 0;
     s_func_body_count  = 0;
     s_param_type_count = 0;

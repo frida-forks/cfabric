@@ -606,6 +606,7 @@ typedef struct {
     CType    ret_type;
     uint32_t param_offset;
     uint32_t body_param_offset;
+    uint32_t name_literal;    /* String pool offset plus one for __func__. */
     uint8_t  num_params;
     uint8_t  is_defined;
     uint8_t  has_calls;
