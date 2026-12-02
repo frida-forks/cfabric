@@ -994,6 +994,20 @@ static bool is_function_type(CType type) {
     return type.fn_sig && !type.ptr_depth;
 }
 
+static CfStr parse_parameter_name(void) {
+    uint32_t first = s_pos;
+    while (peek_kind() == TOK_LPAREN) s_pos++;
+    uint32_t parens = s_pos - first;
+    if (peek_kind() != TOK_IDENT) {
+        s_pos = first;
+        return (CfStr){0};
+    }
+    CfStr name = tok_name(cur_tok());
+    s_pos++;
+    while (parens--) expect_tok(TOK_RPAREN, "')' after parameter name");
+    return name;
+}
+
 static FnSig parse_fn_parameters(CType ret_ty, CfStr *names) {
     if (is_function_type(ret_ty)) {
         if (peek_kind() != TOK_SEMI)
@@ -1017,10 +1031,7 @@ static FnSig parse_fn_parameters(CType ret_ty, CfStr *names) {
             if (try_parse_fn_ptr_decl(pt, &name, SHORT_NAME_MAX, &fnptr)) {
                 pt = fnptr;
             } else {
-                if (peek_kind() == TOK_IDENT) {
-                    name = tok_name(cur_tok());
-                    s_pos++;
-                }
+                name = parse_parameter_name();
                 if (peek_kind() == TOK_LBRACK) {
                     s_pos++;
                     if (peek_kind() != TOK_RBRACK) (void)parse_const_expr();

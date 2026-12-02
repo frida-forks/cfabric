@@ -266,7 +266,7 @@ def differential_cases():
         typedef int Other(int, int);
         static Binary plus;
         static int plus(int a, int b) { return a + b; }
-        static int apply(Binary first, Other *second) {
+        static int apply(Binary (first), Other *((second))) {
             return first(2, 3) + second(5, 7);
         }
         int main(void) {
