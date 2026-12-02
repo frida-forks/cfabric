@@ -20,6 +20,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__BYTE_ORDER__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define PP_ARM_NEON 1
+#include <arm_neon.h>
+#endif
+
 #define MAX_MACRO_PARAMS 127
 #define MAX_MACRO_EXP_DEPTH 512
 #define MAX_INC_DEPTH 128
@@ -973,8 +979,32 @@ static bool consume_splice(const char **cursor, const char **segment, int *line,
     return true;
 }
 
+static const char *line_special(const char *p, const char *end) {
+#ifdef PP_ARM_NEON
+    /* Skip up to 16 ordinary source bytes per step. Pack the comparison
+     * result into one nibble per byte to locate the first special byte. */
+    while (end - p >= 16) {
+        uint8x16_t bytes = vld1q_u8((const uint8_t *)p);
+        uint8x16_t split = vceqq_u8(bytes, vdupq_n_u8('\n'));
+        split = vorrq_u8(split, vceqq_u8(bytes, vdupq_n_u8('"')));
+        split = vorrq_u8(split, vceqq_u8(bytes, vdupq_n_u8('\'')));
+        split = vorrq_u8(split, vceqq_u8(bytes, vdupq_n_u8('\\')));
+        split = vorrq_u8(split, vceqq_u8(bytes, vdupq_n_u8('/')));
+        split = vorrq_u8(split, vceqq_u8(bytes, vdupq_n_u8('(')));
+        split = vorrq_u8(split, vceqq_u8(bytes, vdupq_n_u8(')')));
+        uint8x8_t positions = vshrn_n_u16(vreinterpretq_u16_u8(split), 4);
+        uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(positions), 0);
+        if (mask) return p + __builtin_ctzll(mask) / 4;
+        p += 16;
+    }
+#else
+    (void)end;
+#endif
+    return p + strcspn(p, "\n\"'\\/()");
+}
+
 /* Borrow unchanged lines. Copy only when comments or splices split the text. */
-static CfStr collect_line(const char **src, int *line, bool *in_comment, PpBuffer *buf) {
+static CfStr collect_line(const char **src, const char *end, int *line, bool *in_comment, PpBuffer *buf) {
     const char *p = *src;
     const char *segment = p;
     const char *comment = NULL;
@@ -983,9 +1013,9 @@ static CfStr collect_line(const char **src, int *line, bool *in_comment, PpBuffe
     int depth = 0;
     while (*p) {
         if (!*in_comment) {
-            size_t run = strcspn(p, "\n\"'\\/()");
-            if (run) {
-                p += run;
+            const char *special = line_special(p, end);
+            if (special != p) {
+                p = special;
                 continue;
             }
         }
@@ -1067,6 +1097,7 @@ static CfStr collect_line(const char **src, int *line, bool *in_comment, PpBuffe
 
 static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) {
     const char *p = src;
+    const char *src_end = src + strlen(src);
     int line = 1;
     int cond_stack[32];
     int cond_sp = 0;
@@ -1120,7 +1151,7 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
 
         PpBuffer *scratch = &s_logical_lines[depth];
         s_source_line = line;
-        CfStr text = collect_line(&p, &line, &in_block_comment, scratch);
+        CfStr text = collect_line(&p, src_end, &line, &in_block_comment, scratch);
         const char *q = text.ptr;
         const char *end = q + text.len;
         while (q < end && (is_pp_space(*q) || *q == '\r')) q++;

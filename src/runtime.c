@@ -804,14 +804,24 @@ int cf_compile_pipeline(const char *src) {
     cf_lex_and_preprocess(src);
     int64_t t_lex = cf_now_ns();
 #if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
-    if (cf_batches_object_ir()) cf_arm64_object_pipeline_begin(trace_phase);
+    uint32_t lex_strings = g_cf.str_used;
+    if (cf_batches_object_ir()) cf_arm64_object_pipeline_begin(trace_phase, true);
 #endif
     if (trace_step) fprintf(stderr, "[step] synth\n");
     cf_synth_program();
     int64_t t_synth = cf_now_ns();
     if (cf_batches_object_ir()) {
 #if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
-        if (cf_arm64_object_pipeline_finish()) {
+        bool from_source = cf_arm64_object_source_active();
+        bool emitted = cf_arm64_object_pipeline_finish();
+        if (!emitted && from_source) {
+            g_cf.str_used = lex_strings;
+            cf_arm64_object_pipeline_begin(trace_phase, false);
+            cf_synth_program();
+            t_synth = cf_now_ns();
+            emitted = cf_arm64_object_pipeline_finish();
+        }
+        if (emitted) {
             g_cf.compile_ns = cf_now_ns() - t0;
             if (trace_phase)
                 fprintf(stderr, "[phase] lex %.2f synth %.2f backend wait and merge %.2f ms\n",

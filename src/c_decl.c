@@ -7,6 +7,7 @@
 
 static CType       s_typedefs[MAX_TYPEDEFS];
 static uint32_t     s_typedef_count;
+static bool         s_warned_about_attributes;
 static uint32_t     s_param_type_count, s_body_param_count;
 static size_t       s_param_type_capacity, s_body_param_capacity;
 
@@ -69,10 +70,15 @@ static size_t s_array_capacity;
 
 void cf_decl_reset(void) {
     s_typedef_count = 0;
+    s_warned_about_attributes = false;
     s_array_shapes = 0;
     s_param_type_count = 0;
     s_body_param_count = 0;
     g_cf.fn_sig_count = 0;
+}
+
+bool cf_decl_warned_about_attributes(void) {
+    return s_warned_about_attributes;
 }
 
 static uint32_t array_dimension(uint32_t length, uint32_t next) {
@@ -290,9 +296,11 @@ void cf_parse_gnu_attributes(DeclAttributes *attrs) {
                       cf_str_eq(name, CF_STR_LIT("nothrow")) ||
                       cf_str_eq(name, CF_STR_LIT("malloc")) ||
                       cf_str_eq(name, CF_STR_LIT("alloc_size")) ||
-                      cf_str_eq(name, CF_STR_LIT("pure"))))
+                      cf_str_eq(name, CF_STR_LIT("pure")))) {
+                    s_warned_about_attributes = true;
                     fprintf(stderr, "cfabric: line %u: warning: ignoring unsupported declaration attribute '%.*s'\n",
                             attribute->line, CF_STR_FMT(name));
+                }
                 if (peek_kind() == TOK_LPAREN) {
                     unsigned depth = 1;
                     cf_token_pos++;

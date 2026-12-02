@@ -466,9 +466,17 @@ def test_pipelined_object(td):
             one: return 13;
             }
             static int late(int n) { return late_label(n) - early_label(n); }
+            static char worker_label(int mode) {
+                const char *name = __func__;
+                void *address = mode ? &&one : &&zero;
+                goto *address;
+            zero: return name[0];
+            one: return name[1];
+            }
             static int (*volatile entry)(int) = early;
             int main(void) {
-                return entry(0) != 11 || entry(2) != 13 || late(1) != 6;
+                return entry(0) != 11 || entry(2) != 13 || late(1) != 6 ||
+                       worker_label(0) != 'w' || worker_label(1) != 'o';
             }
         """)
 
@@ -479,7 +487,8 @@ def test_pipelined_object(td):
         compile_argv = [CF, "--grow-buffers", "-c", "-o", obj, source]
         r = subprocess.run(compile_argv, cwd=td, capture_output=True, text=True, timeout=120, env=env)
         pipeline = re.search(r"\[object\] pipelined (\d+) batches", r.stderr)
-        if r.returncode or (jobs == "3" and not (pipeline and int(pipeline[1]) >= 3)):
+        if r.returncode or (jobs == "3" and not (
+                pipeline and int(pipeline[1]) >= 3 and "including body parsing" in r.stderr)):
             print(f"  [FAIL] object batches with jobs={jobs}: {r.returncode} {r.stderr!r}")
             return False
         for command in (["cc", obj, "-o", binary], [binary]):
@@ -488,9 +497,18 @@ def test_pipelined_object(td):
                 print(f"  [FAIL] cross-batch calls and labels with jobs={jobs}: {r.returncode} {r.stderr!r}")
                 return False
 
+    with open(source, "a+") as f:
+        end = f.tell()
+        f.write("void diagnostic(void) { __attribute__((unknown_test_attr)) int local = 1; }\n")
+    r = subprocess.run(compile_argv, cwd=td, capture_output=True, text=True, timeout=120, env=env)
+    if r.returncode or "serial fallback" not in r.stderr or r.stderr.count("unknown_test_attr") != 1:
+        print(f"  [FAIL] warning from a parser worker: {r.returncode} {r.stderr!r}")
+        return False
     with open(obj, "rb") as f:
         before = f.read()
-    with open(source, "a") as f:
+    with open(source, "r+") as f:
+        f.seek(end)
+        f.truncate()
         f.write("int invalid_last_body(void) { return undeclared_name; }\n")
     r = subprocess.run(compile_argv, cwd=td, capture_output=True, text=True, timeout=120, env=env)
     with open(obj, "rb") as f:

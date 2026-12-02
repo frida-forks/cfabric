@@ -235,9 +235,9 @@ and ELF format on Linux. On macOS, CFabric writes the object directly and
 uses the system linker for executable and shared library output. When linking
 a single C source with the system compiler driver, CFabric can start linker
 setup while compiling the source. `-fPIC`
-defines `__PIC__` and `__pic__`. For large native sources, code generation can
-overlap parsing in up to four worker processes. Set `CF_OBJECT_JOBS=1` for
-serial compilation or choose a worker limit from 2 to 4.
+defines `__PIC__` and `__pic__`. For large native sources, up to eight workers
+can parse independent function bodies and generate machine code in parallel.
+Set `CF_OBJECT_JOBS=1` for serial compilation or choose a limit from 2 to 8.
 
 ```sh
 ./cfabric -c -fPIC library.c -o library.o

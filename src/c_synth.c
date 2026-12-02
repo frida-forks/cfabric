@@ -36,11 +36,14 @@ typedef struct {
     bool     address_taken;
 } UserLabel;
 
+enum ObjectBodyKind { OBJECT_BODY_WORKER, OBJECT_BODY_STATIC, OBJECT_BODY_BARRIER, OBJECT_BODY_UNSAFE };
+
 typedef struct {
     int      core_id;
     uint32_t body_tok;     /* Token index of '{' */
     uint32_t body_end;
     bool     reachable;
+    uint8_t  object_kind;
     size_t   ir_offset;
     uint32_t ir_count;
 } FuncBodyInfo;
@@ -67,7 +70,8 @@ static FuncBodyInfo s_func_bodies[MAX_CORES];
 static uint32_t     s_func_body_count;
 static Node        *s_object_ir;
 static size_t       s_object_ir_used, s_object_ir_capacity;
-static uint32_t     s_object_ir_next;
+static uint32_t     s_object_ir_next, s_object_ir_limit;
+static bool         s_object_span_worker, s_object_span_mutates_decls;
 
 /* Per-function synthesis state */
 uint32_t cf_token_pos;
@@ -3426,6 +3430,7 @@ static void synth_local_decl(void) {
              * plain `void f(void);`. A declaration, not an object -- register
              * it in the extern table so calls resolve by name. */
             if (peek_kind() == TOK_LPAREN || is_function_type(ty)) {
+                if (s_object_span_worker) s_object_span_mutates_decls = true;
                 FnSig sig = cf_parse_fn_parameters(ty, NULL);
                 parse_attributes(&attrs);
                 expect_tok(TOK_SEMI, "';' after extern declaration");
@@ -7038,6 +7043,7 @@ static void retain_body(uint16_t index, uint16_t *queue, uint32_t *count) {
 static void find_object_bodies(void) {
     uint16_t by_core[MAX_CORES];
     uint16_t queue[MAX_CORES];
+    uint64_t static_names[256] = {0};
     uint32_t count = 0;
     memset(by_core, 0xff, sizeof(by_core));
     for (uint32_t i = 0; i < s_func_body_count; i++) {
@@ -7055,6 +7061,10 @@ static void find_object_bodies(void) {
                 break;
             }
         }
+        if (!body->reachable) {
+            CfStr name = symbol_name(SYM_CORE, body->core_id);
+            static_names[(uint8_t)name.ptr[0]] |= UINT64_C(1) << (name.len % 64);
+        }
     }
     for (uint32_t i = 0; i < s_glob_init_count; i++) {
         const GlobalInit *init = &s_glob_inits[i];
@@ -7062,12 +7072,15 @@ static void find_object_bodies(void) {
     }
     /* A matching identifier is enough to retain an internal definition. This
      * includes taking its address as well as a direct call. */
-    for (uint32_t i = 0; i < count; i++) {
+    for (uint32_t i = 0; i < count && count < s_func_body_count; i++) {
         const FuncBodyInfo *body = &s_func_bodies[queue[i]];
         for (uint32_t j = body->body_tok; j < body->body_end; j++) {
             const Token *token = &g_cf.tokens[j];
             if (token->kind != TOK_IDENT) continue;
-            int cid = cf_synth_find_symbol(SYM_CORE, tok_name(token));
+            CfStr name = tok_name(token);
+            /* Most names cannot refer to an unvisited static definition. */
+            if (!(static_names[(uint8_t)name.ptr[0]] & (UINT64_C(1) << (name.len % 64)))) continue;
+            int cid = cf_synth_find_symbol(SYM_CORE, name);
             if (cid >= 0) retain_body(by_core[cid], queue, &count);
         }
     }
@@ -7100,18 +7113,20 @@ static void save_object_ir(FuncBodyInfo *body) {
 #if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
 void cf_seek_object_batch(uint32_t start) {
     s_object_ir_next = start;
+    s_object_ir_limit = 0;
 }
 #endif
 
 bool cf_load_object_batch(void) {
-    while (s_object_ir_next < s_func_body_count && !s_func_bodies[s_object_ir_next].ir_count)
+    uint32_t limit = s_object_ir_limit ? s_object_ir_limit : s_func_body_count;
+    while (s_object_ir_next < limit && !s_func_bodies[s_object_ir_next].ir_count)
         s_object_ir_next++;
-    if (s_object_ir_next == s_func_body_count) return false;
+    if (s_object_ir_next == limit) return false;
 
     for (uint32_t c = 0; c < g_cf.core_count; c++)
         g_cf.cores[c].start_node = g_cf.cores[c].end_node = 0;
     g_cf.node_count = 0;
-    for (; s_object_ir_next < s_func_body_count; s_object_ir_next++) {
+    for (; s_object_ir_next < limit; s_object_ir_next++) {
         const FuncBodyInfo *body = &s_func_bodies[s_object_ir_next];
         if (!body->ir_count) continue;
         uint32_t start = g_cf.node_count, end = start + body->ir_count;
@@ -7149,6 +7164,7 @@ static void reset_synthesis(void) {
     s_func_body_count  = 0;
     s_object_ir_used   = 0;
     s_object_ir_next   = 0;
+    s_object_ir_limit  = 0;
     s_glob_init_count  = 0;
     s_static_literal_count = 0;
     s_cur_core = NULL;
@@ -7214,6 +7230,226 @@ static void register_function_prototype(CfStr name, FnSig sig, DeclAttributes at
         g_cf.cores[cid].weak |= weak;
     }
 }
+
+static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, bool batch_object) {
+    for (uint32_t f = first; f < end; f++) {
+        FuncBodyInfo *fb = &s_func_bodies[f];
+        uint32_t saved_consts = g_cf.const_count;
+        uint32_t saved_labels = g_cf.label_count;
+        uint32_t saved_strings = g_cf.str_used;
+        s_cur_core_id = fb->core_id;
+        s_cur_core    = &g_cf.cores[fb->core_id];
+        s_cur_core->start_node      = g_cf.node_count;
+        s_cur_core->num_locals      = 0;
+        s_cur_core->num_int_flops   = 0;
+        s_cur_core->num_fp_flops    = 0;
+        s_cur_core->local_mem_bytes = 0;
+
+        s_local_count    = 0;
+        s_loop_sp        = 0;
+        s_user_lbl_count = s_user_lbl_highwater = 0;
+        for (uint32_t i = 0; i < MAX_LOCALS; i++) {
+            s_var_wire[i]  = WIRE_NONE;
+            s_var_dirty[i] = 0;
+        }
+
+        prescan_escaped_locals(fb->body_tok);
+
+        /* Allocate Flip-Flops for parameters (and spill to stack if &param taken) */
+        for (uint8_t p = 0; p < s_cur_core->num_params; p++) {
+            CType pty = g_cf.param_types[s_cur_core->param_offset + p];
+            FunctionParam *param = &g_cf.body_params[s_cur_core->body_param_offset + p];
+            bool is_fp = ty_is_float(pty);
+            uint16_t slot = cf_add_core_slot(s_cur_core, (FlopSlot){
+                .is_fp = is_fp, .is_f32 = ty_is_f32(pty),
+            });
+            if (!ty_is_quad(pty)) cf_flop_count(s_cur_core, is_fp);
+
+            LocalVar *lv = push_local(param->name);
+            lv->type        = pty;
+            lv->global_idx  = -1;
+
+            if (ty_is_quad(pty)) {
+                lv->on_stack = 1;
+                lv->stack_off = reserve_local_storage(pty, 0);
+                param->quad_offset = lv->stack_off;
+            } else if (atomic_object(pty) || is_escaped_name(param->name) || ty_is_struct(pty)) {
+                /* Struct params are passed as the address of the caller's object;
+                 * give the callee its own memory copy so field access and writes
+                 * are safe and identical to pass-by-value semantics. */
+                uint32_t al = cf_type_align(pty);
+                uint32_t sz = cf_type_size(pty);
+                s_cur_core->local_mem_bytes = (s_cur_core->local_mem_bytes + al - 1) & ~(al - 1);
+                lv->on_stack  = 1;
+                lv->stack_off = s_cur_core->local_mem_bytes;
+                s_cur_core->local_mem_bytes += sz;
+                uint16_t pw = emit_node(OP_FFLOP_RD, FLAG_PURE | type_wire_flags(pty),
+                                        0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)slot);
+                uint16_t sa = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
+                                        WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lv->stack_off);
+                if (ty_is_struct(pty)) {
+                    emit_struct_copy(sa, pw, sz);
+                } else {
+                    LVal slv = { LV_MEM, 0, sa, WIRE_NONE, 0, 0, pty };
+                    emit_mem_store(slv, pw);
+                }
+            } else {
+                lv->on_stack = 0;
+                lv->slot     = slot;
+            }
+        }
+
+        cf_token_pos = fb->body_tok;
+        synth_block(NULL);
+        flush_dirty_flops();
+
+        for (uint32_t ul = 0; ul < s_user_lbl_count; ul++) {
+            UserLabel *label = &s_user_lbls[ul];
+            if (!label->def_node) {
+                cf_die(0, "undefined goto label '%.*s' in function '%s'",
+                       CF_STR_FMT(label->name), s_cur_core->name);
+            }
+            g_cf.nodes[label->def_node - 1].aux = label->address_taken;
+        }
+
+        /* Ensure implicit return at end of function */
+        if (g_cf.node_count == s_cur_core->start_node ||
+            g_cf.nodes[g_cf.node_count - 1].op != OP_RET) {
+            if (s_cur_core->ret_type.base == TY_VOID && s_cur_core->ret_type.ptr_depth == 0) {
+                emit_node(OP_RET, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+            } else if (ty_is_quad(s_cur_core->ret_type)) {
+                CType type = s_cur_core->ret_type;
+                uint16_t zero = quad_result_slot(type);
+                emit_zero_stack_bytes((uint32_t)g_cf.nodes[zero].imm, 16);
+                emit_node(OP_RET, 0, ARG_QUAD, zero, WIRE_NONE, WIRE_NONE, 0);
+            } else {
+                uint16_t z = ty_is_f32(s_cur_core->ret_type) ? emit_const_f32(0.0f)
+                           : (ty_is_float(s_cur_core->ret_type) ? emit_const_f64(0) : emit_const_int(0));
+                emit_node(OP_RET, type_wire_flags(s_cur_core->ret_type), 0, z, WIRE_NONE, WIRE_NONE, 0);
+            }
+        }
+
+        /* 16-byte align local_mem_bytes */
+        s_cur_core->local_mem_bytes = (s_cur_core->local_mem_bytes + 15u) & ~15u;
+        s_cur_core->end_node = g_cf.node_count;
+        if (compact_object && !fb->reachable) {
+            /* Keep validation of unused definitions without retaining their IR. */
+            g_cf.node_count = s_cur_core->start_node;
+            g_cf.const_count = saved_consts;
+            g_cf.label_count = saved_labels;
+            g_cf.str_used = saved_strings;
+            s_cur_core->is_defined = 0;
+        } else if (batch_object) {
+            save_object_ir(fb);
+        }
+    }
+}
+
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+static enum ObjectBodyKind object_body_kind(const FuncBodyInfo *body) {
+    enum ObjectBodyKind result = OBJECT_BODY_WORKER;
+    for (uint32_t i = body->body_tok; i < body->body_end; i++) {
+        uint16_t kind = g_cf.tokens[i].kind;
+        if (kind == TOK_IDENT && g_cf.tokens[i].len >= 5 &&
+            !memcmp(tok_name(&g_cf.tokens[i]).ptr, "__sl_", 5)) return OBJECT_BODY_UNSAFE;
+        if (kind == TOK_KW_STATIC) result = OBJECT_BODY_STATIC;
+        if (kind == TOK_KW_EXTERN || kind == TOK_KW_TYPEDEF) return OBJECT_BODY_BARRIER;
+        if (kind != TOK_KW_STRUCT && kind != TOK_KW_UNION && kind != TOK_KW_ENUM) continue;
+
+        /* Bare references to a record known at the start of the region do
+         * not change type lookup. Parse all definitions in source order. */
+        const Token *tag = &g_cf.tokens[i + 1];
+        const Token *after = tag + 1;
+        if (tag->kind != TOK_IDENT || is_attribute(tag) || is_attribute(after) ||
+            after->kind == TOK_LBRACE ||
+            (kind != TOK_KW_ENUM && cf_synth_find_symbol(SYM_STRUCT, tok_name(tag)) < 0))
+            return OBJECT_BODY_BARRIER;
+    }
+    return result;
+}
+
+bool cf_synth_object_body_span(uint32_t first, uint32_t end) {
+    uint32_t externs = g_cf.extern_count, globals = g_cf.global_count;
+    uint32_t records = g_cf.struct_count, enums = s_enum_count;
+    s_object_span_worker = true;
+    for (uint32_t i = first; i < end; i++) {
+        FuncBodyInfo *body = &s_func_bodies[i];
+        body->ir_count = 0;
+        if (body->object_kind == OBJECT_BODY_WORKER)
+            synth_body_range(i, i + 1, true, true);
+    }
+    s_object_ir_next = first;
+    s_object_ir_limit = end;
+    return !s_object_span_mutates_decls && externs == g_cf.extern_count &&
+           globals == g_cf.global_count && records == g_cf.struct_count &&
+           enums == s_enum_count && !cf_decl_warned_about_attributes();
+}
+
+static bool synth_object_source_spans(void) {
+    unsigned jobs = cf_arm64_object_source_jobs();
+    if (!jobs || cf_decl_warned_about_attributes()) return false;
+    for (uint32_t i = 0; i < g_cf.global_count; i++)
+        if (!g_cf.globals[i].byte_size) return false;
+    uint32_t worker_tokens = 0;
+    unsigned barriers = 0;
+    for (uint32_t i = 0; i < s_func_body_count; i++) {
+        FuncBodyInfo *body = &s_func_bodies[i];
+        enum ObjectBodyKind kind = object_body_kind(body);
+        if (kind == OBJECT_BODY_UNSAFE) return false;
+        body->object_kind = kind;
+        if (kind == OBJECT_BODY_BARRIER) barriers++;
+        if (kind == OBJECT_BODY_WORKER) {
+            worker_tokens += body->body_end - body->body_tok;
+        } else {
+            /* Leave diagnostics from serial declarations in source order. */
+            for (uint32_t j = body->body_tok; j < body->body_end; j++)
+                if (is_attribute(&g_cf.tokens[j])) return false;
+        }
+    }
+    if (barriers > 8 || worker_tokens < 50000) return false;
+    uint32_t target = worker_tokens / (jobs + 2);
+    uint32_t start = 0, pending = 0;
+    bool have_parent_ir = false;
+    /* A declaration can change how a later body is parsed. Fork the
+     * preceding span before applying the declaration in the parent. */
+    cf_arm64_object_source_begin();
+    for (uint32_t i = 0; i < s_func_body_count; i++) {
+        FuncBodyInfo *body = &s_func_bodies[i];
+        if (body->object_kind == OBJECT_BODY_WORKER) {
+            pending += body->body_end - body->body_tok;
+            if (pending >= target) {
+                cf_arm64_object_source_span(start, i + 1, false);
+                start = i + 1;
+                pending = 0;
+            }
+        } else {
+            if (body->object_kind == OBJECT_BODY_BARRIER) {
+                if (pending) cf_arm64_object_source_span(start, i, false);
+                start = i + 1;
+                pending = 0;
+            }
+            uint32_t globals = g_cf.global_count;
+            synth_body_range(i, i + 1, true, true);
+            for (uint32_t g = globals; g < g_cf.global_count; g++) {
+                if (!g_cf.globals[g].byte_size) {
+                    /* Zero-sized objects can share an arena offset. Preserve
+                     * the normal backend's handling of these relocations. */
+                    cf_arm64_object_source_cancel();
+                    return true;
+                }
+            }
+            have_parent_ir |= body->ir_count != 0;
+        }
+    }
+    if (pending) cf_arm64_object_source_span(start, s_func_body_count, false);
+    if (have_parent_ir) cf_arm64_object_source_span(0, s_func_body_count, true);
+    for (uint32_t i = 0; i < s_func_body_count; i++) {
+        const FuncBodyInfo *body = &s_func_bodies[i];
+        if (!body->reachable) g_cf.cores[body->core_id].is_defined = 0;
+    }
+    return true;
+}
+#endif
 
 void cf_synth_program(void) {
     /* Static storage is already zero for the first unit. Mark it as used
@@ -7501,117 +7737,12 @@ void cf_synth_program(void) {
     bool compact_object = (g_cf.cli_flags & CLI_HOSTED_OBJ) && !g_cf.par_threads;
     bool batch_object = cf_batches_object_ir();
     if (compact_object) find_object_bodies();
-    for (uint32_t f = 0; f < s_func_body_count; f++) {
-        FuncBodyInfo *fb = &s_func_bodies[f];
-        uint32_t saved_consts = g_cf.const_count;
-        uint32_t saved_labels = g_cf.label_count;
-        uint32_t saved_strings = g_cf.str_used;
-        s_cur_core_id = fb->core_id;
-        s_cur_core    = &g_cf.cores[fb->core_id];
-        s_cur_core->start_node      = g_cf.node_count;
-        s_cur_core->num_locals      = 0;
-        s_cur_core->num_int_flops   = 0;
-        s_cur_core->num_fp_flops    = 0;
-        s_cur_core->local_mem_bytes = 0;
-
-        s_local_count    = 0;
-        s_loop_sp        = 0;
-        s_user_lbl_count = s_user_lbl_highwater = 0;
-        for (uint32_t i = 0; i < MAX_LOCALS; i++) {
-            s_var_wire[i]  = WIRE_NONE;
-            s_var_dirty[i] = 0;
-        }
-
-        prescan_escaped_locals(fb->body_tok);
-
-        /* Allocate Flip-Flops for parameters (and spill to stack if &param taken) */
-        for (uint8_t p = 0; p < s_cur_core->num_params; p++) {
-            CType pty = g_cf.param_types[s_cur_core->param_offset + p];
-            FunctionParam *param = &g_cf.body_params[s_cur_core->body_param_offset + p];
-            bool is_fp = ty_is_float(pty);
-            uint16_t slot = cf_add_core_slot(s_cur_core, (FlopSlot){
-                .is_fp = is_fp, .is_f32 = ty_is_f32(pty),
-            });
-            if (!ty_is_quad(pty)) cf_flop_count(s_cur_core, is_fp);
-
-            LocalVar *lv = push_local(param->name);
-            lv->type        = pty;
-            lv->global_idx  = -1;
-
-            if (ty_is_quad(pty)) {
-                lv->on_stack = 1;
-                lv->stack_off = reserve_local_storage(pty, 0);
-                param->quad_offset = lv->stack_off;
-            } else if (atomic_object(pty) || is_escaped_name(param->name) || ty_is_struct(pty)) {
-                /* Struct params are passed as the address of the caller's object;
-                 * give the callee its own memory copy so field access and writes
-                 * are safe and identical to pass-by-value semantics. */
-                uint32_t al = cf_type_align(pty);
-                uint32_t sz = cf_type_size(pty);
-                s_cur_core->local_mem_bytes = (s_cur_core->local_mem_bytes + al - 1) & ~(al - 1);
-                lv->on_stack  = 1;
-                lv->stack_off = s_cur_core->local_mem_bytes;
-                s_cur_core->local_mem_bytes += sz;
-                uint16_t pw = emit_node(OP_FFLOP_RD, FLAG_PURE | type_wire_flags(pty),
-                                        0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)slot);
-                uint16_t sa = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
-                                        WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lv->stack_off);
-                if (ty_is_struct(pty)) {
-                    emit_struct_copy(sa, pw, sz);
-                } else {
-                    LVal slv = { LV_MEM, 0, sa, WIRE_NONE, 0, 0, pty };
-                    emit_mem_store(slv, pw);
-                }
-            } else {
-                lv->on_stack = 0;
-                lv->slot     = slot;
-            }
-        }
-
-        cf_token_pos = fb->body_tok;
-        synth_block(NULL);
-        flush_dirty_flops();
-
-        for (uint32_t ul = 0; ul < s_user_lbl_count; ul++) {
-            UserLabel *label = &s_user_lbls[ul];
-            if (!label->def_node) {
-                cf_die(0, "undefined goto label '%.*s' in function '%s'",
-                       CF_STR_FMT(label->name), s_cur_core->name);
-            }
-            g_cf.nodes[label->def_node - 1].aux = label->address_taken;
-        }
-
-        /* Ensure implicit return at end of function */
-        if (g_cf.node_count == s_cur_core->start_node ||
-            g_cf.nodes[g_cf.node_count - 1].op != OP_RET) {
-            if (s_cur_core->ret_type.base == TY_VOID && s_cur_core->ret_type.ptr_depth == 0) {
-                emit_node(OP_RET, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
-            } else if (ty_is_quad(s_cur_core->ret_type)) {
-                CType type = s_cur_core->ret_type;
-                uint16_t zero = quad_result_slot(type);
-                emit_zero_stack_bytes((uint32_t)g_cf.nodes[zero].imm, 16);
-                emit_node(OP_RET, 0, ARG_QUAD, zero, WIRE_NONE, WIRE_NONE, 0);
-            } else {
-                uint16_t z = ty_is_f32(s_cur_core->ret_type) ? emit_const_f32(0.0f)
-                           : (ty_is_float(s_cur_core->ret_type) ? emit_const_f64(0) : emit_const_int(0));
-                emit_node(OP_RET, type_wire_flags(s_cur_core->ret_type), 0, z, WIRE_NONE, WIRE_NONE, 0);
-            }
-        }
-
-        /* 16-byte align local_mem_bytes */
-        s_cur_core->local_mem_bytes = (s_cur_core->local_mem_bytes + 15u) & ~15u;
-        s_cur_core->end_node = g_cf.node_count;
-        if (compact_object && !fb->reachable) {
-            /* Keep validation of unused definitions without retaining their IR. */
-            g_cf.node_count = s_cur_core->start_node;
-            g_cf.const_count = saved_consts;
-            g_cf.label_count = saved_labels;
-            g_cf.str_used = saved_strings;
-            s_cur_core->is_defined = 0;
-        } else if (batch_object) {
-            save_object_ir(fb);
-        }
-    }
+    bool parallel_source = false;
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+    if (batch_object) parallel_source = synth_object_source_spans();
+#endif
+    if (!parallel_source)
+        synth_body_range(0, s_func_body_count, compact_object, batch_object);
 
     /* ---- Synthesize any outlined parallel loop bodies ---- */
     if (s_par_site_count > 0) synth_parallel_sites();

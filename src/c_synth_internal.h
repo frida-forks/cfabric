@@ -47,6 +47,7 @@ static inline bool is_anonymous_member(const StructField *field) {
 }
 
 void cf_decl_reset(void);
+bool cf_decl_warned_about_attributes(void);
 void cf_synth_add_symbol(SymKind kind, uint32_t id, CfStr name);
 void cf_synth_add_enum(CfStr name, int64_t value);
 int cf_synth_find_symbol(SymKind kind, CfStr name);

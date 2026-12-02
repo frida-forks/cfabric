@@ -935,9 +935,15 @@ void     cf_arm64_emit_batch(void);
 void     cf_arm64_emit_finish(void);
 #if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
 void     cf_seek_object_batch(uint32_t start);
-void     cf_arm64_object_pipeline_begin(bool trace);
+void     cf_arm64_object_pipeline_begin(bool trace, bool try_source);
 void     cf_arm64_object_pipeline_body(uint32_t index, uint32_t nodes);
 bool     cf_arm64_object_pipeline_finish(void);
+unsigned cf_arm64_object_source_jobs(void);
+bool     cf_arm64_object_source_active(void);
+void     cf_arm64_object_source_begin(void);
+void     cf_arm64_object_source_cancel(void);
+void     cf_arm64_object_source_span(uint32_t first, uint32_t end, bool parent_ir);
+bool     cf_synth_object_body_span(uint32_t first, uint32_t end);
 #endif
 bool     cf_load_object_batch(void);
 bool     cf_arm64_write_hosted_asm(FILE *out);
