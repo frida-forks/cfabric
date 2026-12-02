@@ -3055,6 +3055,7 @@ static int parse_escape(const char **pp, uint32_t line) {
     case '\\': val = '\\'; break;
     case '\'': val = '\''; break;
     case '"':  val = '"';  break;
+    case '?':  val = '?';  break;
     case 'a':  val = '\a'; break;
     case 'b':  val = '\b'; break;
     case 'f':  val = '\f'; break;
