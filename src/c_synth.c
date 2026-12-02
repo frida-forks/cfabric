@@ -374,15 +374,18 @@ static SymEntry *sym_index_add(SymKind kind, uint32_t id, CfStr name) {
     return entry;
 }
 
-static int find_symbol(SymKind kind, CfStr name) {
+static int find_symbol_in_bucket(SymKind kind, CfStr name, uint32_t bucket) {
     const SymIndex *ix = &s_symbols[kind];
     int found = -1;
-    for (uint32_t e = ix->head[cf_str_hash(name) & (SYM_HASH_BUCKETS - 1)];
-         e; e = ix->entries[e - 1].next) {
+    for (uint32_t e = ix->head[bucket]; e; e = ix->entries[e - 1].next) {
         if (cf_str_eq(ix->entries[e - 1].name, name)) found = (int)(e - 1);
     }
     if (kind == SYM_GLOBAL && found >= 0) return (int)cf_global_definition((uint32_t)found);
     return found;
+}
+
+static int find_symbol(SymKind kind, CfStr name) {
+    return find_symbol_in_bucket(kind, name, cf_str_hash(name) & (SYM_HASH_BUCKETS - 1));
 }
 
 static CfStr symbol_name(SymKind kind, uint32_t id) {
@@ -925,9 +928,16 @@ static uint8_t parse_visibility(void) {
     return VIS_UNSET;
 }
 
-static bool is_attribute(const Token *tok) {
-    return tok_is_ident_eq(tok, CF_STR_LIT("__attribute__")) ||
-           tok_is_ident_eq(tok, CF_STR_LIT("__attribute"));
+static inline bool is_attribute(const Token *tok) {
+    if (tok->kind != TOK_IDENT) return false;
+    switch (tok->len) {
+    case sizeof("__attribute__") - 1:
+        return memcmp(tok_text(tok).ptr, "__attribute__", sizeof("__attribute__") - 1) == 0;
+    case sizeof("__attribute") - 1:
+        return memcmp(tok_text(tok).ptr, "__attribute", sizeof("__attribute") - 1) == 0;
+    default:
+        return false;
+    }
 }
 
 static void parse_alignment_spec(DeclAttributes *attrs, bool standard) {
@@ -941,8 +951,8 @@ static void parse_alignment_spec(DeclAttributes *attrs, bool standard) {
     if (value > attrs->alignment) attrs->alignment = (uint8_t)value;
 }
 
-static void parse_attributes(DeclAttributes *attrs) {
-    while (is_attribute(cur_tok())) {
+static void parse_gnu_attributes(DeclAttributes *attrs) {
+    do {
         s_pos++;
         expect_tok(TOK_LPAREN, "'(' after __attribute__");
         expect_tok(TOK_LPAREN, "'(' before attribute list");
@@ -990,7 +1000,11 @@ static void parse_attributes(DeclAttributes *attrs) {
         }
         expect_tok(TOK_RPAREN, "')' after attribute list");
         expect_tok(TOK_RPAREN, "')' after __attribute__");
-    }
+    } while (is_attribute(cur_tok()));
+}
+
+static inline void parse_attributes(DeclAttributes *attrs) {
+    if (is_attribute(cur_tok())) parse_gnu_attributes(attrs);
 }
 
 static bool is_type_start(uint32_t pos) {
@@ -1031,7 +1045,7 @@ static void parse_pointer_stars(CType *type) {
             if (peek_kind() == TOK_KW_ATOMIC) qualify_atomic(type);
             s_pos++;
         }
-        if (is_attribute(cur_tok())) parse_attributes(NULL);
+        parse_attributes(NULL);
     }
 }
 
@@ -1707,7 +1721,7 @@ static ExprVal lval_to_rval(LVal lv) {
     return ev;
 }
 
-static ExprVal synth_call_by_name(CfStr name, uint32_t line);
+static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket);
 
 /* Parse postfix / primary returning either LVal (if out_lv != NULL and lvalue) or ExprVal */
 static CType fn_ptr_type_for_core(int cid) {
@@ -2162,18 +2176,19 @@ static ExprVal synth_postfix(LVal *out_lv) {
         s_pos++;
 
         int li = find_local(name);
-        int gi = (li < 0) ? find_symbol(SYM_GLOBAL, name) : -1;
+        uint32_t bucket = li < 0 ? cf_str_hash(name) & (SYM_HASH_BUCKETS - 1) : 0;
+        int gi = li < 0 ? find_symbol_in_bucket(SYM_GLOBAL, name, bucket) : -1;
         /* An `extern` *variable* of function-pointer type is not a function:
          * `colfunc()` must load the pointer and call through it (indirect),
          * not emit a direct call to the symbol.  In link mode the symbol
          * exists as a data symbol, so a direct call would jump into .data. */
-        int xe = (li < 0 && gi < 0) ? find_symbol(SYM_EXTERN, name) : -1;
+        int xe = li < 0 && gi < 0 ? find_symbol_in_bucket(SYM_EXTERN, name, bucket) : -1;
         bool name_is_extern_var = (xe >= 0 && g_cf.externs[xe].is_var);
         if (li < 0 && gi < 0 && xe < 0 && s_cur_core_id >= 0 &&
             (cf_str_eq(name, CF_STR_LIT("__func__")) || cf_str_eq(name, CF_STR_LIT("__FUNCTION__")))) {
             lv = function_name_literal();
         } else if (peek_kind() == TOK_LPAREN && li < 0 && gi < 0 && !name_is_extern_var) {
-            ev = synth_call_by_name(name, line);
+            ev = synth_call_by_name(name, line, bucket);
         } else {
             if (li >= 0) {
                 LocalVar *v = &s_locals[li];
@@ -2209,18 +2224,18 @@ static ExprVal synth_postfix(LVal *out_lv) {
                 lv.scale     = 0;
                 lv.type      = g->type;
             } else {
-                int ei = find_symbol(SYM_ENUM, name);
+                int ei = find_symbol_in_bucket(SYM_ENUM, name, bucket);
                 if (ei >= 0) {
                     ev.wire = emit_const_int(s_symbols[SYM_ENUM].entries[ei].enum_value);
                     ev.type = make_type(TY_I32);
                 } else {
-                    int cid = find_symbol(SYM_CORE, name);
+                    int cid = find_symbol_in_bucket(SYM_CORE, name, bucket);
                     if (cid >= 0) {
                         ev.wire = emit_node(OP_CORE_ADDR, FLAG_PURE, 0,
                                             WIRE_NONE, WIRE_NONE, WIRE_NONE, cid);
                         ev.type = fn_ptr_type_for_core(cid);
                     } else {
-                        int xid = find_symbol(SYM_EXTERN, name);
+                        int xid = xe;
                         if (xid >= 0 && g_cf.externs[xid].is_var) {
                             /* extern object: its address comes from dlsym, and
                              * it is a real lvalue, so `x = 1` works too. */
@@ -2587,7 +2602,7 @@ static ExprVal synth_float_classification(enum FloatClassification kind) {
     return (ExprVal){result, make_type(TY_I32)};
 }
 
-static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
+static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
     expect_tok(TOK_LPAREN, "'('");
 
     if (cf_str_eq(name, CF_STR_LIT("__builtin_offsetof")))
@@ -2783,7 +2798,7 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
     expect_tok(TOK_RPAREN, "')'");
 
     /* Check internal IP Core first, then Extern C FFI */
-    int cid = find_symbol(SYM_CORE, name);
+    int cid = find_symbol_in_bucket(SYM_CORE, name, bucket);
     if (cid >= 0) {
         IPCore *cal = &g_cf.cores[cid];
         check_call_arity((int)line, name, (unsigned)nargs,
@@ -2825,7 +2840,7 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
         return r;
     }
 
-    int eid = find_symbol(SYM_EXTERN, name);
+    int eid = find_symbol_in_bucket(SYM_EXTERN, name, bucket);
     if (eid < 0) {
         /* Implicit declarations are invalid in C99 and cannot be lowered
          * correctly: the ABI needs the fixed/variadic split to know which
