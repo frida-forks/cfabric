@@ -1308,6 +1308,7 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern int stat(const char *, struct stat *);\n"
                 "extern int lstat(const char *, struct stat *);\n"
                 "extern int fstat(int, struct stat *);\n"
+                "extern int chmod(const char *, mode_t);\n"
                 "extern int fchmod(int, mode_t);\n"
                 "extern int mkdir(const char *, mode_t);\n"
                 "extern mode_t umask(mode_t);\n"
