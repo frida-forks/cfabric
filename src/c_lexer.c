@@ -1042,8 +1042,13 @@ static void inject_virtual_header(CfStr hdr) {
     } else if (cf_str_eq(hdr, CF_STR_LIT("dlfcn.h"))) {
         if (!s_vhdr_seen[12]) {
             s_vhdr_seen[12] = 1;
-            DEFINE_MACRO("RTLD_LAZY", "1");
-            DEFINE_MACRO("RTLD_NOW",  "2");
+            DEFINE_HOST_INT(RTLD_LAZY);
+            DEFINE_HOST_INT(RTLD_NOW);
+            DEFINE_HOST_INT(RTLD_LOCAL);
+            DEFINE_HOST_INT(RTLD_GLOBAL);
+#ifdef RTLD_NOLOAD
+            DEFINE_HOST_INT(RTLD_NOLOAD);
+#endif
 #ifdef __APPLE__
             DEFINE_MACRO("RTLD_DEFAULT", "((void *)-2)");
 #else
