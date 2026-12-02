@@ -107,6 +107,24 @@ later 1024-thread launch costs ~0.3 ms (down from ~1 ms). That is still far
 slower than the CPU kernel (~0.9 µs); dispatch/synchronization dominate, so
 these are not speedup numbers.
 
+## Avoiding a launch per call
+
+The compiled program, command queue and device buffers are cached. Three
+invocation strategies are available:
+
+1. `cf_metal_launch()` with host `args`/`globals` copies (the default).
+2. **Resident buffers:** write directly into `cf_gpu_args_ptr()` /
+   `cf_gpu_globals_ptr()` once, then call `cf_metal_launch()` with `NULL`
+   arguments and globals — no host/device copies and the cached pipeline is
+   reused. Each call still submits one command buffer.
+3. **Batched submission:** `cf_gpu_launch_batch()` encodes up to 64 dispatches
+   into one command buffer and waits once. `make bench-gpu-batch` measures all
+   three; typical per-call costs on this machine are ~1.3 ms (copies),
+   ~0.3–0.5 ms (resident) and ~0.03–0.04 ms (batched).
+
+Batching is the practical way to amortize dispatch/synchronization. A true
+single-launch persistent kernel (device-side job queue) is not implemented.
+
 ## Verification boundary
 
 **Metal is validated end-to-end** (`make test-gpu` on Apple Silicon with the

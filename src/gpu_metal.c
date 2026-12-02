@@ -10,6 +10,7 @@
  *
  * Missing frameworks or a missing device produce a clear cf_last_error().
  * ============================================================================ */
+#include "cfabric.h"
 #include "cfabric_ir.h"
 
 #include <dlfcn.h>
@@ -128,8 +129,8 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
                     unsigned char *globals, size_t globals_bytes,
                     unsigned blocks, unsigned threads) {
     if (metal_init() != 0) return -1;
-    if (!source || !args) {
-        snprintf(g_cf.last_err, sizeof(g_cf.last_err), "GPU/Metal: null kernel or arguments");
+    if (!source) {
+        snprintf(g_cf.last_err, sizeof(g_cf.last_err), "GPU/Metal: null kernel source");
         return -1;
     }
     void *pool = s_metal.pool_push();
@@ -216,7 +217,7 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
                                  "GPU/Metal: globals buffer allocation failed"); goto done; }
 
     void *ap = OBJC(void *(*)(void *, void *))(args_buf, s_metal.get_sel("contents"));
-    memcpy(ap, args, arg_bytes);
+    if (args) memcpy(ap, args, arg_bytes);  /* NULL args: use resident device buffer */
     if (globals_buf && globals) {
         void *gp = OBJC(void *(*)(void *, void *))(globals_buf, s_metal.get_sel("contents"));
         memcpy(gp, globals, globals_bytes);
@@ -248,7 +249,7 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
     OBJC(void (*)(void *, void *))(cb, s_metal.get_sel("commit"));
     OBJC(void (*)(void *, void *))(cb, s_metal.get_sel("waitUntilCompleted"));
 
-    memcpy(args, ap, arg_bytes);
+    if (args) memcpy(args, ap, arg_bytes);
     if (globals_buf && globals) {
         void *gp = OBJC(void *(*)(void *, void *))(globals_buf, s_metal.get_sel("contents"));
         memcpy(globals, gp, globals_bytes);
@@ -264,4 +265,142 @@ done:
     }
     s_metal.pool_pop(pool);
     return rc;
+}
+
+void *cf_gpu_args_ptr(void) {
+    if (!s_res_cache.args_buf) return NULL;
+    return OBJC(void *(*)(void *, void *))(
+        s_res_cache.args_buf, s_metal.get_sel("contents"));
+}
+
+void *cf_gpu_globals_ptr(void) {
+    if (!s_res_cache.globals_buf) return NULL;
+    return OBJC(void *(*)(void *, void *))(
+        s_res_cache.globals_buf, s_metal.get_sel("contents"));
+}
+
+/* Batched submission: one command buffer, one wait, up to 64 kernels.
+ * Buffers are created per call (static array, no allocator) and released after
+ * the copy-back; the compiled pipeline and queue remain cached. */
+int cf_gpu_launch_batch(const char *source, const void *calls_v, int ncalls,
+                        unsigned blocks, unsigned threads) {
+    const CfGpuCall *calls = (const CfGpuCall *)calls_v;
+#define CF_METAL_MAX_BATCH 64
+    if (metal_init() != 0) return -1;
+    if (!source || !calls || ncalls < 1 || ncalls > CF_METAL_MAX_BATCH) {
+        snprintf(g_cf.last_err, sizeof(g_cf.last_err),
+                 "GPU/Metal: invalid batch (max %d calls)", CF_METAL_MAX_BATCH);
+        return -1;
+    }
+    void *pool = s_metal.pool_push();
+    int rc = -1;
+    void *library = NULL, *function = NULL, *pipeline = NULL;
+    bool keep_pipeline = false;
+    void *args_buf[CF_METAL_MAX_BATCH] = {0};
+    void *globals_buf[CF_METAL_MAX_BATCH] = {0};
+
+    uint64_t hash = metal_hash(source);
+    size_t slen = strlen(source);
+    if (s_pipeline_cache.pipeline && s_pipeline_cache.hash == hash &&
+        s_pipeline_cache.len == slen) {
+        library = s_pipeline_cache.library;
+        function = s_pipeline_cache.function;
+        pipeline = s_pipeline_cache.pipeline;
+        keep_pipeline = true;
+    } else {
+        void *nsstring = s_metal.get_class("NSString");
+        void *src_str = nsstring ? OBJC(void *(*)(void *, void *, const char *))(
+            nsstring, s_metal.get_sel("stringWithUTF8String:"), source) : NULL;
+        void *name_str = nsstring ? OBJC(void *(*)(void *, void *, const char *))(
+            nsstring, s_metal.get_sel("stringWithUTF8String:"), "cf_k_0") : NULL;
+        void *err = NULL;
+        if (src_str) library = OBJC(void *(*)(void *, void *, void *, void *, void **))(
+            s_metal.device, s_metal.get_sel("newLibraryWithSource:options:error:"),
+            src_str, NULL, &err);
+        if (library) function = OBJC(void *(*)(void *, void *, void *))(
+            library, s_metal.get_sel("newFunctionWithName:"), name_str);
+        if (function) {
+            err = NULL;
+            pipeline = OBJC(void *(*)(void *, void *, void *, void **))(
+                s_metal.device, s_metal.get_sel("newComputePipelineStateWithFunction:error:"),
+                function, &err);
+        }
+        if (!pipeline) { metal_error(err, "batched MSL compilation failed"); goto done; }
+        if (s_pipeline_cache.pipeline) {
+            OBJC(void (*)(void *, void *))(s_pipeline_cache.pipeline, s_metal.get_sel("release"));
+            OBJC(void (*)(void *, void *))(s_pipeline_cache.function, s_metal.get_sel("release"));
+            OBJC(void (*)(void *, void *))(s_pipeline_cache.library, s_metal.get_sel("release"));
+        }
+        s_pipeline_cache.hash = hash; s_pipeline_cache.len = slen;
+        s_pipeline_cache.library = library;
+        s_pipeline_cache.function = function;
+        s_pipeline_cache.pipeline = pipeline;
+        keep_pipeline = true;
+    }
+
+    if (!s_res_cache.queue)
+        s_res_cache.queue = OBJC(void *(*)(void *, void *))(
+            s_metal.device, s_metal.get_sel("newCommandQueue"));
+    void *cb = OBJC(void *(*)(void *, void *))(s_res_cache.queue,
+                                               s_metal.get_sel("commandBuffer"));
+    void *enc = OBJC(void *(*)(void *, void *))(cb, s_metal.get_sel("computeCommandEncoder"));
+    OBJC(void (*)(void *, void *, void *))(enc, s_metal.get_sel("setComputePipelineState:"), pipeline);
+
+    unsigned total = blocks * threads ? blocks * threads : 1u;
+    unsigned tg = (total % 256u == 0) ? 256u : 1u;
+    MTLSize group = metal_size(tg, 1, 1);
+    MTLSize count = metal_size(total, 1, 1);
+
+    for (int i = 0; i < ncalls; i++) {
+        size_t abytes = (size_t)(calls[i].nargs ? calls[i].nargs : 256u) * 8u;
+        args_buf[i] = OBJC(void *(*)(void *, void *, unsigned long long, unsigned long long))(
+            s_metal.device, s_metal.get_sel("newBufferWithLength:options:"),
+            (unsigned long long)abytes, 0ULL);
+        if (!args_buf[i]) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
+                                     "GPU/Metal: batch argument buffer failed"); goto done; }
+        size_t gbytes = calls[i].globals_bytes ? calls[i].globals_bytes : 1u;
+        globals_buf[i] = OBJC(void *(*)(void *, void *, unsigned long long, unsigned long long))(
+            s_metal.device, s_metal.get_sel("newBufferWithLength:options:"),
+            (unsigned long long)gbytes, 0ULL);
+        if (!globals_buf[i]) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
+                                        "GPU/Metal: batch globals buffer failed"); goto done; }
+        void *ap = OBJC(void *(*)(void *, void *))(args_buf[i], s_metal.get_sel("contents"));
+        memcpy(ap, calls[i].args, abytes);
+        if (calls[i].globals) {
+            void *gp = OBJC(void *(*)(void *, void *))(globals_buf[i], s_metal.get_sel("contents"));
+            memcpy(gp, calls[i].globals, calls[i].globals_bytes);
+        }
+        OBJC(void (*)(void *, void *, void *, unsigned long long, unsigned long long))(
+            enc, s_metal.get_sel("setBuffer:offset:atIndex:"), args_buf[i], 0ULL, 0ULL);
+        OBJC(void (*)(void *, void *, void *, unsigned long long, unsigned long long))(
+            enc, s_metal.get_sel("setBuffer:offset:atIndex:"), globals_buf[i], 0ULL, 1ULL);
+        OBJC(msg_dispatch_fn)(enc, s_metal.get_sel("dispatchThreads:threadsPerThreadgroup:"),
+                              count, group);
+    }
+    OBJC(void (*)(void *, void *))(enc, s_metal.get_sel("endEncoding"));
+    OBJC(void (*)(void *, void *))(cb, s_metal.get_sel("commit"));
+    OBJC(void (*)(void *, void *))(cb, s_metal.get_sel("waitUntilCompleted"));
+    for (int i = 0; i < ncalls; i++) {
+        void *ap = OBJC(void *(*)(void *, void *))(args_buf[i], s_metal.get_sel("contents"));
+        memcpy(calls[i].args, ap, (size_t)(calls[i].nargs ? calls[i].nargs : 256u) * 8u);
+        if (calls[i].globals) {
+            void *gp = OBJC(void *(*)(void *, void *))(globals_buf[i], s_metal.get_sel("contents"));
+            memcpy(calls[i].globals, gp, calls[i].globals_bytes);
+        }
+    }
+    rc = 0;
+
+done:
+    for (int i = 0; i < ncalls; i++) {
+        if (globals_buf[i]) OBJC(void (*)(void *, void *))(globals_buf[i], s_metal.get_sel("release"));
+        if (args_buf[i]) OBJC(void (*)(void *, void *))(args_buf[i], s_metal.get_sel("release"));
+    }
+    if (!keep_pipeline) {
+        if (pipeline) OBJC(void (*)(void *, void *))(pipeline, s_metal.get_sel("release"));
+        if (function) OBJC(void (*)(void *, void *))(function, s_metal.get_sel("release"));
+        if (library) OBJC(void (*)(void *, void *))(library, s_metal.get_sel("release"));
+    }
+    s_metal.pool_pop(pool);
+    return rc;
+#undef CF_METAL_MAX_BATCH
 }

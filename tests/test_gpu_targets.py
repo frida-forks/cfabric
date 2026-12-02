@@ -177,6 +177,30 @@ def main():
             else:
                 print("  [SKIP] PPM harness could not be compiled")
 
+    # 5e. Resident buffers and batched submission
+    batchsrc = os.path.join(ROOT, "bench", "gpu_batch.c")
+    if shutil.which("xcrun") and os.path.exists(batchsrc):
+        with tempfile.TemporaryDirectory() as td:
+            msl = os.path.join(td, "k.metal")
+            e = run([CF, "--gpu=metal", os.path.join(ROOT, "examples", "gpu", "vector_update.c"),
+                     "-o", msl])
+            exe = os.path.join(td, "batch")
+            cc = subprocess.run(["cc", "-std=c99", "-I" + os.path.join(ROOT, "include"),
+                                 batchsrc, "-L" + ROOT, "-lcfabric", "-o", exe],
+                                cwd=ROOT, capture_output=True, text=True)
+            if e.returncode == 0 and cc.returncode == 0:
+                env = dict(os.environ)
+                env["DYLD_LIBRARY_PATH"] = ROOT
+                got = subprocess.run([exe, msl], cwd=ROOT, capture_output=True,
+                                     text=True, env=env, timeout=300)
+                ok = got.returncode == 0 and "rc=0" in got.stdout
+                print(f"  [{'PASS' if ok else 'FAIL'}] resident buffers and batch launch succeed")
+                if not ok:
+                    print(f"         out={got.stdout[:200]!r} err={got.stderr[:200]!r}")
+                    fails += 1
+            else:
+                print("  [SKIP] batch harness could not be compiled")
+
     # 6. Launcher fails cleanly without vendor drivers
     fixture = os.path.join(ROOT, "tests", "gpu_launch_probe.c")
     if os.path.exists(fixture):

@@ -835,6 +835,8 @@ int      cf_gpu_launch(const char *source, uint64_t *args, unsigned nargs,
 int      cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
                          unsigned char *globals, size_t globals_bytes,
                          unsigned blocks, unsigned threads);
+int      cf_gpu_launch_batch(const char *source, const void *calls, int ncalls,
+                             unsigned blocks, unsigned threads);
 uint32_t cf_bm_arm64_emit_stub(uint8_t *buf, uint32_t *main_bl_off, uint32_t *str_off_patch);
 void     cf_bm_x64_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
                              uint32_t entry_off, const uint8_t *str_pool, uint32_t str_len);

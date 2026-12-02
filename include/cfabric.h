@@ -83,6 +83,24 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
                     unsigned char *globals, size_t globals_bytes,
                     unsigned blocks, unsigned threads);
 
+/* One call in a batched Metal submission. */
+typedef struct {
+    uint64_t      *args;         /* uint64_t[256] slot array; [255] is the result */
+    unsigned       nargs;
+    unsigned char *globals;      /* NULL: use the resident device buffer as-is */
+    size_t         globals_bytes;
+} CfGpuCall;
+
+/* Encode up to 64 launches into one command buffer and synchronize once.
+ * The program (MSL source) is compiled once and reused, as with cf_metal_launch. */
+int cf_gpu_launch_batch(const char *source, const void *calls, int ncalls,
+                        unsigned blocks, unsigned threads);  /* calls: CfGpuCall[] */
+
+/* Direct pointers into the cached device buffers. Write data there once and
+ * pass NULL for globals in a launch to avoid per-call host/device copies. */
+void *cf_gpu_args_ptr(void);
+void *cf_gpu_globals_ptr(void);
+
 /* Re-run the linked program's global initializer cores. */
 void cf_link_run_initializers(void);
 
