@@ -355,6 +355,29 @@ def main():
             else:
                 print("  [SKIP] generic probe could not be compiled")
 
+    # 5m. Device malloc/free via a static heap in the globals buffer
+    real = os.path.join(ROOT, "tests", "programs", "12_prime_sieve.c")
+    probe = os.path.join(ROOT, "tests", "gpu_heap_probe.c")
+    if shutil.which("xcrun") and os.path.exists(real) and os.path.exists(probe):
+        with tempfile.TemporaryDirectory() as td:
+            msl = os.path.join(td, "ps.metal")
+            e = run([CF, "--gpu=metal", "--gpu-kernel=prime_sieve", real, "-o", msl])
+            exe = os.path.join(td, "probe")
+            cc = subprocess.run(["cc", "-std=c99", "-I" + os.path.join(ROOT, "include"),
+                                 probe, "-L" + ROOT, "-lcfabric", "-o", exe],
+                                cwd=ROOT, capture_output=True, text=True)
+            if e.returncode == 0 and cc.returncode == 0:
+                env = dict(os.environ); env["DYLD_LIBRARY_PATH"] = ROOT
+                got = subprocess.run([exe, msl, "100"], cwd=ROOT, capture_output=True,
+                                     text=True, env=env, timeout=120)
+                ok = got.returncode == 0 and got.stdout.startswith("0 25 ")
+                print(f"  [{'PASS' if ok else 'FAIL'}] device malloc: prime_sieve(100) -> 25")
+                if not ok:
+                    print(f"         out={got.stdout[:200]!r} err={got.stderr[:200]!r}")
+                    fails += 1
+            else:
+                print("  [SKIP] device-heap probe could not be compiled")
+
     # 6. Launcher fails cleanly without vendor drivers
     fixture = os.path.join(ROOT, "tests", "gpu_launch_probe.c")
     if os.path.exists(fixture):

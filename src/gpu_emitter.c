@@ -27,6 +27,7 @@ static bool   s_ptx;
 static bool   s_msl;
 static bool   s_persistent;
 static uint32_t s_pers_end;
+static uint32_t s_begin_node;
 static char s_kernel_filter[64];
 static bool   s_used[MAX_NODES];
 static bool   s_local_slot[MAX_LOCALS];
@@ -398,13 +399,35 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         return;
     }
     case OP_EXTERN_CALL: {
-        /* Only the thread-index intrinsic lowers to a GPU expression; other
-         * externs (printf, malloc, ...) have no device equivalent yet. */
         const ExternFn *ef = &g_cf.externs[n->imm];
-        if (strcmp(ef->name, "__cf_tid") != 0) reject(n->op, idx, core, n);
-        reg(d, sizeof(d), (uint16_t)idx);
-        if (s_ptx) gpu_printf("  mov.u64 %s, %%ctaid.x;\n", d);
-        else       gpu_printf("  r%u = (uint64_t)cf_tid;\n", idx);
+        if (strcmp(ef->name, "__cf_tid") == 0) {
+            reg(d, sizeof(d), (uint16_t)idx);
+            if (s_ptx) gpu_printf("  mov.u64 %s, %%ctaid.x;\n", d);
+            else       gpu_printf("  r%u = (uint64_t)cf_tid;\n", idx);
+            return;
+        }
+        if (s_ptx) reject(n->op, idx, core, n);
+        if (strcmp(ef->name, "free") == 0) return;  /* static heap: no reclaim */
+        if (strcmp(ef->name, "malloc") == 0) {
+            /* Size reaches the call through the nearest preceding ARG node. */
+            uint16_t size_wire = WIRE_NONE;
+            for (uint32_t j = idx; j > s_begin_node; j--) {
+                if (g_cf.nodes[j - 1].op == OP_ARG) {
+                    size_wire = g_cf.nodes[j - 1].in0;
+                    break;
+                }
+            }
+            if (size_wire == WIRE_NONE) reject(n->op, idx, core, n);
+            char sz[32]; reg(sz, sizeof(sz), size_wire);
+            uint32_t counter = (g_cf.data_used + 7u) & ~7u;
+            uint32_t heap = counter + 8u;
+            gpu_printf("  r%u = (uint64_t)(cf_globals + %u + "
+                       "atomic_fetch_add_explicit((device atomic_uint *)(cf_globals + %u), "
+                       "(uint)%s, memory_order_relaxed));\n",
+                       idx, heap, counter, sz);
+            return;
+        }
+        reject(n->op, idx, core, n);
         return;
     }
     case OP_ARG:
@@ -495,6 +518,7 @@ static void emit_core(const IPCore *core) {
     uint32_t begin = core->start_node, end = core->end_node;
     if (end <= begin || end > g_cf.node_count) return;
     s_pers_end = end;
+    s_begin_node = begin;
     const char *name = core->name;
 
     for (uint32_t i = 0; i < g_cf.node_count; i++) s_used[i] = false;

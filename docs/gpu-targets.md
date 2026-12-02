@@ -208,6 +208,12 @@ and division ops, device math intrinsics for externs, reductions/atomics, and
 grow the launch API beyond a single kernel. Only after hardware validation
 should any of this be considered production-ready.
 
+`malloc`/`free` in device code are lowered to a static bump allocator in the
+device globals buffer (atomic offset counter; `free` is a no-op). The compiler
+itself stays zero-malloc — this is device memory, and the CLI reserves a 1 MiB
+heap region next to the program's data arena. `prime_sieve(100)` returns 25 on
+both CPU and GPU.
+
 Known gap: MSL does not support `double`, so FP64 kernels (e.g. `fp_mac` in the
 same file) cannot be emitted to Metal. FP32 is supported. A missing
 `--gpu-kernel` name is now a diagnostic rather than an empty module.

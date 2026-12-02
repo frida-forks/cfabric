@@ -18,6 +18,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
+
+#define GPU_DEVICE_HEAP_BYTES (1024u * 1024u)
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -718,7 +720,8 @@ int main(int argc, char **argv) {
         if (out_path) fclose(fp);
         if (g_cf.cli_flags & CLI_GPU_RUN) {
             if (cf_gpu_launch(text, gpu_args, 256,
-                              g_cf.data_used ? g_cf.data_arena : NULL, g_cf.data_used,
+                              g_cf.data_used ? g_cf.data_arena : NULL,
+                              g_cf.data_used + GPU_DEVICE_HEAP_BYTES,
                               1, gpu_threads) != 0)
                 cf_die(0, "%s", g_cf.last_err);
             printf("result=%llu\n", (unsigned long long)gpu_args[255]);
