@@ -1138,6 +1138,7 @@ static bool inject_virtual_header(CfStr hdr) {
             pp_emit_str(
                 "extern int isalnum(int);\n"
                 "extern int isalpha(int);\n"
+                "extern int isascii(int);\n"
                 "extern int iscntrl(int);\n"
                 "extern int isdigit(int);\n"
                 "extern int isgraph(int);\n"
