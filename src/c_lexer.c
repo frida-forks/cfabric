@@ -1475,6 +1475,7 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern ssize_t readlink(const char *, char *, size_t);\n"
                 "extern int unlink(const char *);\n"
                 "extern unsigned int sleep(unsigned int);\n"
+                "extern unsigned int alarm(unsigned int);\n"
                 "extern int usleep(unsigned int);\n"
                 "extern int pause(void);\n"
                 "extern int nice(int);\n"
