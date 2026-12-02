@@ -34,7 +34,7 @@ def test_native_executable(td):
     src = os.path.join(td, "hosted.c")
     with open(src, "w") as f:
         f.write(
-            '#include <stdio.h>\n#include <errno.h>\n'
+            '#include <stdio.h>\n#include "errno.h"\n'
             'static int bias = 7;\n'
             'static int add(int n) { return n + bias; }\n'
             'static int (*fn)(int) = add;\n'

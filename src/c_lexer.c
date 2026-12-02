@@ -761,7 +761,7 @@ static void inject_integer_literals(void) {
 #undef DEFINE_LITERAL
 }
 
-static void inject_virtual_header(CfStr hdr) {
+static bool inject_virtual_header(CfStr hdr) {
     if (cf_str_eq(hdr, CF_STR_LIT("assert.h"))) {
         const CfStr expr = CF_STR_LIT("condition");
         if (find_macro(CF_STR_LIT("NDEBUG")) >= 0) {
@@ -1624,7 +1624,10 @@ static void inject_virtual_header(CfStr hdr) {
             s_vhdr_seen[16] = 1;
             pp_emit_str("extern void sys_icache_invalidate(void *, size_t);\n");
         }
+    } else {
+        return false;
     }
+    return true;
 }
 
 static bool is_ident_start(char c) {
@@ -2361,10 +2364,9 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
                 while (q < end && *q != delimiter) q++;
                 if (q == start || q == end) cf_die(line - 1, "invalid #include header name");
                 CfStr name = cf_str_between(start, q);
-                if (!include_file(name, dir, quoted, depth, line - 1)) {
-                    if (quoted) cf_die(line - 1, "cannot open included file \"%.*s\"", CF_STR_FMT(name));
-                    inject_virtual_header(name);
-                }
+                if (!include_file(name, dir, quoted, depth, line - 1) &&
+                    !inject_virtual_header(name) && quoted)
+                    cf_die(line - 1, "cannot open included file \"%.*s\"", CF_STR_FMT(name));
             } else if (active && cf_str_eq(directive, CF_STR_LIT("error"))) {
                 /* C99 6.10.1 requires #error to issue a diagnostic.  It used to
                  * fall through to the blank-line emit below, so a translation
