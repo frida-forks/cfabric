@@ -573,6 +573,8 @@ typedef struct {
     uint16_t replacement; /* object mode: canonical definition index + 1 */
     uint8_t  alignment;   /* zero uses the natural type alignment */
     uint8_t  visibility;
+    bool     weak;
+    bool     thread_local;
 } GlobalVar;
 
 enum GlobalInitKind {
@@ -598,6 +600,9 @@ typedef struct {
     uint8_t  is_var;            /* 1 = extern *variable*, 0 = function */
     uint8_t  visibility;
     bool     no_inline;
+    bool     weak;
+    bool     thread_local;
+    uint32_t asm_label;         /* offset plus one into the string pool */
     void    *resolved_addr;     /* dlsym(name); for a var, the object's address */
 } ExternFn;
 
@@ -636,6 +641,7 @@ typedef struct {
     uint8_t  label_addresses;
     uint8_t  visibility;
     bool     no_inline;
+    bool     weak;
     uint32_t local_mem_bytes;  /* Stack bytes for &local, local arrays & structs */
     bool     dynamic_stack;
     uint32_t jit_offset;       /* Byte offset of prologue in jit_buf */

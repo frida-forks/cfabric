@@ -277,6 +277,8 @@ void cf_parse_gnu_attributes(DeclAttributes *attrs) {
                 attrs->packed = true;
             } else if (cf_str_eq(name, CF_STR_LIT("visibility")) && attrs) {
                 attrs->visibility = cf_merge_visibility(attrs->visibility, parse_visibility());
+            } else if (cf_str_eq(name, CF_STR_LIT("weak")) && (g_cf.cli_flags & CLI_HOSTED_OBJ)) {
+                if (attrs) attrs->weak = true;
             } else if (cf_str_eq(name, CF_STR_LIT("noinline"))) {
                 if (attrs) attrs->no_inline = true;
             } else {
@@ -324,7 +326,7 @@ bool cf_is_type_start(uint32_t pos) {
     case TOK_IDENT: {
         CfStr name = tok_name(&g_cf.tokens[pos]);
         CType type;
-        return is_attribute(&g_cf.tokens[pos]) ||
+        return is_attribute(&g_cf.tokens[pos]) || cf_str_eq(name, CF_STR_LIT("_Thread_local")) ||
                (cf_synth_find_local(name) < 0 && lookup_typedef(name, &type));
     }
     default:
@@ -714,6 +716,14 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
             continue;
         }
         if (k == TOK_KW_STATIC) { if (out_is_static) *out_is_static = true; cf_token_pos++; continue; }
+        if (tok_is_ident_eq(cur_tok(), CF_STR_LIT("_Thread_local"))) {
+            if (!attrs || !CF_ABI_DARWIN || !(g_cf.cli_flags & CLI_HOSTED_OBJ) ||
+                g_cf.target_arch != ARCH_ARM64)
+                cf_die((int)cur_line(), "_Thread_local requires macOS ARM64 object output");
+            attrs->thread_local = true;
+            cf_token_pos++;
+            continue;
+        }
         if (k == TOK_KW_ALIGNAS) {
             if (!attrs) cf_die((int)cur_line(), "_Alignas requires an object declaration");
             cf_token_pos++;

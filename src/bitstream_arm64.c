@@ -7,7 +7,7 @@
  *   - Darwin ARM64 stack-varargs & Linux AAPCS64 register-varargs FFI
  *   - Bare-metal EL1 kernel mode (--bare-metal --arch=arm64)
  * ============================================================================ */
-#include "cfabric_ir.h"
+#include "c_synth_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -714,12 +714,13 @@ static void emit_one_core_arm64(IPCore *core) {
                     /* 1-insn immediate: fmov dd/sd, #imm8 (covers 0.5, 1.0, 2.0, etc.) */
                     uint32_t ft = is_f32 ? 0u : 1u;
                     emit32(0x1E201000u | (ft << 22) | (imm8 << 13) | dd);
-                } else if (s_fp_pool_cnt < ARM_FP_POOL_MAX) {
+                } else if (!(g_cf.cli_flags & CLI_HOSTED_OBJ) && s_fp_pool_cnt < ARM_FP_POOL_MAX) {
                     /* 1-insn PC-relative literal pool load: ldr dd/sd, [pc, #off] */
                     uint32_t pidx = arm64_add_fp_pool(val);
                     add_fixup(AFIX_FP_POOL19, pidx);
                     emit32((is_f32 ? 0x1C000000u : 0x5C000000u) | dd);
                 } else {
+                    /* The pooled literal may be more than 1 MiB away in large objects. */
                     a_mov_imm64(8, val);
                     if (is_f32) emit32(0x1E270000u | (8u << 5) | dd); /* fmov sd, w8 */
                     else        emit32(0x9E670000u | (8u << 5) | dd); /* fmov dd, x8 */
@@ -1463,7 +1464,13 @@ static void emit_one_core_arm64(IPCore *core) {
         }
 
         case OP_CORE_CALL: {
-            if (cf_preemptible_function(&g_cf.cores[n->imm])) {
+            const IPCore *callee = &g_cf.cores[n->imm];
+            if (cf_preemptible_function(callee) && callee->weak) {
+                /* A same-object branch to a weak definition can be resolved
+                 * by the assembler before the linker chooses its definition. */
+                a_reloc(16, RELOC_PUBLIC_CORE, (uint32_t)n->imm);
+                emit32(0xD63F0200u); /* blr x16 */
+            } else if (cf_preemptible_function(callee)) {
                 a_reloc(0, RELOC_CALL, (uint32_t)n->imm);
             } else {
                 add_fixup(AFIX_CORE_BL26, (uint32_t)n->imm);
@@ -1836,7 +1843,12 @@ static const char *object_global_name(uint32_t id, char local[32], const char **
     return local;
 }
 
-static const char *object_extern_name(const ExternFn *symbol) {
+static const char *object_extern_name(const ExternFn *symbol, const char **prefix) {
+    *prefix = ARM_ASM_PREFIX;
+    if (symbol->asm_label) {
+        *prefix = "";
+        return g_cf.str_pool + symbol->asm_label - 1;
+    }
 #ifdef __APPLE__
     if (symbol->is_var) {
         if (strcmp(symbol->name, "stdin") == 0) return "__stdinp";
@@ -1847,17 +1859,33 @@ static const char *object_extern_name(const ExternFn *symbol) {
     return symbol->name;
 }
 
-static void write_visibility(FILE *out, const char *name, uint8_t visibility) {
+static void write_visibility(FILE *out, const char *prefix, const char *name, uint8_t visibility) {
 #ifdef __APPLE__
     if (visibility == VIS_HIDDEN || visibility == VIS_INTERNAL)
-        fprintf(out, "\t.private_extern _%s\n", name);
+        fprintf(out, "\t.private_extern %s%s\n", prefix, name);
 #else
     static const char *const directive[] = {
         [VIS_HIDDEN] = "hidden", [VIS_PROTECTED] = "protected", [VIS_INTERNAL] = "internal",
     };
     if (visibility > VIS_DEFAULT)
-        fprintf(out, "\t.%s %s\n", directive[visibility], name);
+        fprintf(out, "\t.%s %s%s\n", directive[visibility], prefix, name);
 #endif
+}
+
+static void write_weak(FILE *out, const char *prefix, const char *name, bool definition) {
+#ifdef __APPLE__
+    fprintf(out, "\t.%s %s%s\n", definition ? "weak_definition" : "weak_reference", prefix, name);
+#else
+    (void)definition;
+    fprintf(out, "\t.weak %s%s\n", prefix, name);
+#endif
+}
+
+static void write_extern_attributes(FILE *out, const ExternFn *symbol, const char *prefix, const char *name) {
+    write_visibility(out, prefix, name, symbol->visibility);
+    if (symbol->weak && cf_synth_find_symbol(SYM_CORE, cf_str_cstr(symbol->name)) < 0 &&
+        cf_synth_find_symbol(SYM_GLOBAL, cf_str_cstr(symbol->name)) < 0)
+        write_weak(out, prefix, name, false);
 }
 
 static uint32_t write_reloc(FILE *out, const ArmReloc *addr) {
@@ -1874,10 +1902,16 @@ static uint32_t write_reloc(FILE *out, const ArmReloc *addr) {
     bool got = true;
     switch (addr->kind) {
     case RELOC_EXTERN:
-        label = object_extern_name(&g_cf.externs[id]);
-        prefix = ARM_ASM_PREFIX;
-        write_visibility(out, label, g_cf.externs[id].visibility);
+        label = object_extern_name(&g_cf.externs[id], &prefix);
+        write_extern_attributes(out, &g_cf.externs[id], prefix, label);
         got = g_cf.externs[id].visibility <= VIS_DEFAULT;
+        break;
+    case RELOC_EXTERN_TLS:
+        label = object_extern_name(&g_cf.externs[id], &prefix);
+        write_extern_attributes(out, &g_cf.externs[id], prefix, label);
+        break;
+    case RELOC_TLS:
+        label = object_global_name(id, local, &prefix);
         break;
     case RELOC_PUBLIC_CORE:
         label = g_cf.cores[id].name;
@@ -1910,6 +1944,13 @@ static uint32_t write_reloc(FILE *out, const ArmReloc *addr) {
         got = false;
         break;
     }
+#ifdef __APPLE__
+    if (addr->kind == RELOC_TLS || addr->kind == RELOC_EXTERN_TLS) {
+        fprintf(out, "\tadrp x0, %s%s@TLVPPAGE\n\tldr x0, [x0, %s%s@TLVPPAGEOFF]\n",
+                prefix, label, prefix, label);
+        return 8;
+    }
+#endif
     if (got) {
 #ifdef __APPLE__
         fprintf(out, "\tadrp x%u, %s%s@GOTPAGE\n\tldr x%u, [x%u, %s%s@GOTPAGEOFF]\n",
@@ -1943,9 +1984,8 @@ static void write_pointer_init(FILE *out, const GlobalInit *init) {
         break;
     case INIT_GLOBAL: label = object_global_name(cf_global_definition(id), local, &prefix); break;
     case INIT_EXTERN:
-        label = object_extern_name(&g_cf.externs[id]);
-        prefix = ARM_ASM_PREFIX;
-        write_visibility(out, label, g_cf.externs[id].visibility);
+        label = object_extern_name(&g_cf.externs[id], &prefix);
+        write_extern_attributes(out, &g_cf.externs[id], prefix, label);
         break;
     case INIT_LABEL: label = ARM_ASM_CODE; addend = s_lbl_off[id]; break;
     default: label = ARM_ASM_STRINGS; break;
@@ -1998,10 +2038,29 @@ static bool write_object_globals(FILE *out) {
         char local[32];
         const char *prefix;
         const char *name = object_global_name((uint32_t)(var - g_cf.globals), local, &prefix);
-        fputs(next < count && ordered[next]->data_off < end ? "\t.data\n" : ARM_ASM_BSS, out);
-        if (!var->is_static) {
-            fprintf(out, "\t.globl %s%s\n", prefix, name);
-            write_visibility(out, name, var->visibility);
+#ifdef __APPLE__
+        unsigned id = (unsigned)(var - g_cf.globals);
+        if (var->thread_local) {
+            fputs("\t.section __DATA,__thread_vars,thread_local_variables\n\t.p2align 3\n", out);
+            if (!var->is_static) {
+                fprintf(out, "\t.globl %s%s\n", prefix, name);
+                write_visibility(out, prefix, name, var->visibility);
+                if (var->weak) write_weak(out, prefix, name, true);
+            }
+            fprintf(out, "%s%s:\n\t.quad __tlv_bootstrap, 0, lcf_tls_init_%u\n", prefix, name, id);
+            fputs("\t.section __DATA,__thread_data,thread_local_regular\n", out);
+            snprintf(local, sizeof(local), "lcf_tls_init_%u", id);
+            name = local;
+            prefix = "";
+        } else
+#endif
+        {
+            fputs(next < count && ordered[next]->data_off < end ? "\t.data\n" : ARM_ASM_BSS, out);
+            if (!var->is_static) {
+                fprintf(out, "\t.globl %s%s\n", prefix, name);
+                write_visibility(out, prefix, name, var->visibility);
+                if (var->weak) write_weak(out, prefix, name, true);
+            }
         }
         fprintf(out, "\t.balign %u\n", var->alignment ? (unsigned)var->alignment : cf_type_align(var->type));
 #ifndef __APPLE__
@@ -2061,8 +2120,9 @@ bool cf_arm64_write_hosted_asm(FILE *out) {
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
         const IPCore *core = &g_cf.cores[i];
         if (object ? (!core->is_defined || core->is_static) : (i != (uint32_t)g_cf.main_core_id)) continue;
-        write_visibility(out, core->name, core->visibility);
+        write_visibility(out, ARM_ASM_PREFIX, core->name, core->visibility);
         fprintf(out, "\t.globl " ARM_ASM_PREFIX "%s\n", core->name);
+        if (core->weak) write_weak(out, ARM_ASM_PREFIX, core->name, true);
 #ifndef __APPLE__
         fprintf(out, "\t.type %s, %%function\n", core->name);
 #endif

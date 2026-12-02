@@ -1470,8 +1470,10 @@ static ExprVal synth_postfix(LVal *out_lv) {
             } else if (gi >= 0) {
                 GlobalVar *g = &g_cf.globals[gi];
                 lv.kind      = LV_MEM;
-                lv.addr_wire = emit_node(OP_GLOB_ADDR, FLAG_PURE, 0,
-                                         WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)g->data_off);
+                lv.addr_wire = g->thread_local
+                    ? emit_node(OP_TLS_ADDR, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, gi)
+                    : emit_node(OP_GLOB_ADDR, FLAG_PURE, 0,
+                                WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)g->data_off);
                 lv.idx_wire  = WIRE_NONE;
                 lv.offset    = 0;
                 lv.scale     = 0;
@@ -1494,8 +1496,10 @@ static ExprVal synth_postfix(LVal *out_lv) {
                              * it is a real lvalue, so `x = 1` works too. */
                             CType vt = g_cf.externs[xid].ret_type;
                             lv.kind      = LV_MEM;
-                            lv.addr_wire = emit_node(OP_CORE_ADDR, FLAG_PURE, 1,
-                                                     WIRE_NONE, WIRE_NONE, WIRE_NONE, xid);
+                            lv.addr_wire = g_cf.externs[xid].thread_local
+                                ? emit_node(OP_TLS_ADDR, 0, 1, WIRE_NONE, WIRE_NONE, WIRE_NONE, xid)
+                                : emit_node(OP_CORE_ADDR, FLAG_PURE, 1,
+                                            WIRE_NONE, WIRE_NONE, WIRE_NONE, xid);
                             lv.idx_wire  = WIRE_NONE;
                             lv.offset    = 0;
                             lv.scale     = 0;
@@ -3270,7 +3274,7 @@ static void add_local_var(CfStr name, CType ty, bool has_init, uint8_t alignment
 /* Register (or refresh) an extern *object*: `extern int x;`.  Its address
  * comes from dlsym at run time (or from the link symbol table), and uses of the
  * name load/store at the object's real type. */
-static void register_extern_var(CfStr name, CType ty, uint8_t visibility) {
+static void register_extern_var(CfStr name, CType ty, DeclAttributes attrs) {
     int eid = cf_synth_find_symbol(SYM_EXTERN, name);
     if (eid < 0) {
         if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
@@ -3279,9 +3283,17 @@ static void register_extern_var(CfStr name, CType ty, uint8_t visibility) {
         cf_str_terminate(g_cf.externs[eid].name, name);
         sym_index_add(SYM_EXTERN, eid, name);
     }
-    g_cf.externs[eid].is_var   = 1;
-    g_cf.externs[eid].ret_type = ty;
-    g_cf.externs[eid].visibility = cf_merge_visibility(g_cf.externs[eid].visibility, visibility);
+    ExternFn *symbol = &g_cf.externs[eid];
+    int gid = cf_synth_find_symbol(SYM_GLOBAL, name);
+    if ((symbol->is_var && symbol->thread_local != attrs.thread_local) ||
+        (gid >= 0 && g_cf.globals[gid].thread_local != attrs.thread_local))
+        cf_die((int)cur_line(), "conflicting thread storage for '%.*s'", CF_STR_FMT(name));
+    symbol->is_var = 1;
+    symbol->ret_type = ty;
+    symbol->weak |= attrs.weak;
+    symbol->thread_local = attrs.thread_local;
+    symbol->visibility = cf_merge_visibility(symbol->visibility, attrs.visibility);
+    if (gid >= 0) g_cf.globals[gid].weak |= attrs.weak;
 }
 
 static void synth_local_decl(void) {
@@ -3289,6 +3301,8 @@ static void synth_local_decl(void) {
     bool is_ext  = false;
     DeclAttributes common = {0};
     CType base = cf_parse_type_spec_attrs(&is_ext, &is_stat, &common);
+    if (common.thread_local && !is_ext)
+        cf_die((int)cur_line(), "local thread-local definitions are unsupported");
     if (peek_kind() == TOK_SEMI) {
         cf_token_pos++;   /* enum { ... }; / struct S { ... }; declares no object */
         return;
@@ -3316,7 +3330,7 @@ static void synth_local_decl(void) {
                 for (;;) {
                     cf_parse_array_dimensions(&ty, false);
                     parse_attributes(&attrs);
-                    register_extern_var(name, ty, attrs.visibility);
+                    register_extern_var(name, ty, attrs);
                     if (peek_kind() != TOK_COMMA) break;
                     cf_token_pos++;
                     ty = base;
@@ -3344,6 +3358,9 @@ static void synth_local_decl(void) {
                     cf_str_terminate(g_cf.externs[eid].name, name);
                     sym_index_add(SYM_EXTERN, eid, name);
                 }
+                if (attrs.thread_local)
+                    cf_die((int)cur_line(), "_Thread_local requires an object declaration");
+                g_cf.externs[eid].weak |= attrs.weak;
                 g_cf.externs[eid].ret_type   = sig.ret_type;
                 g_cf.externs[eid].param_offset = sig.param_offset;
                 g_cf.externs[eid].num_params = sig.num_params;
@@ -5009,14 +5026,153 @@ static int32_t asm_breakpoint(CfStr text) {
     return 0;
 }
 
+typedef struct {
+    CfStr name;
+    LVal target;
+    uint16_t wire;
+} AsmRegister;
+
+static void asm_skip_space(CfStr *text, bool newlines) {
+    while (text->len && (newlines ? isspace((unsigned char)*text->ptr)
+                                  : (*text->ptr == ' ' || *text->ptr == '\t'))) {
+        text->ptr++;
+        text->len--;
+    }
+}
+
+static bool asm_take(CfStr *text, CfStr prefix) {
+    if (text->len < prefix.len || memcmp(text->ptr, prefix.ptr, prefix.len)) return false;
+    text->ptr += prefix.len;
+    text->len -= prefix.len;
+    return true;
+}
+
+static AsmRegister *asm_register(CfStr *text, AsmRegister *regs, unsigned count) {
+    asm_skip_space(text, false);
+    if (!asm_take(text, CF_STR_LIT("%[")))
+        cf_die((int)cur_line(), "expected a named assembly register");
+    const char *end = memchr(text->ptr, ']', text->len);
+    if (!end) cf_die((int)cur_line(), "unterminated assembly register name");
+    CfStr name = cf_str(text->ptr, (size_t)(end - text->ptr));
+    text->ptr += name.len + 1;
+    text->len -= name.len + 1;
+    for (unsigned i = 0; i < count; i++) {
+        if (cf_str_eq(name, regs[i].name)) return &regs[i];
+    }
+    cf_die((int)cur_line(), "unknown assembly register '%.*s'", CF_STR_FMT(name));
+    return NULL;
+}
+
+static void asm_comma(CfStr *text) {
+    asm_skip_space(text, false);
+    if (!asm_take(text, CF_STR_LIT(","))) cf_die((int)cur_line(), "expected ',' in assembly template");
+}
+
+static void synth_arm64_multiply_asm(CfStr text, bool is_volatile) {
+    size_t text_offset = (size_t)(text.ptr - g_cf.str_pool);
+    AsmRegister regs[16];
+    unsigned count = 0;
+    for (unsigned group = 0; group < 2; group++) {
+        bool output = group == 0;
+        expect_tok(TOK_COLON, output ? "':' before assembly outputs" : "':' before assembly inputs");
+        do {
+            if (count == sizeof(regs) / sizeof(*regs))
+                cf_die((int)cur_line(), "too many inline assembly registers");
+            expect_tok(TOK_LBRACK, "'[' before assembly register name");
+            if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected assembly register name");
+            CfStr name = tok_name(cur_tok());
+            cf_token_pos++;
+            for (unsigned i = 0; i < count; i++) {
+                if (cf_str_eq(regs[i].name, name))
+                    cf_die((int)cur_line(), "duplicate assembly register '%.*s'", CF_STR_FMT(name));
+            }
+            expect_tok(TOK_RBRACK, "']' after assembly register name");
+            CfStr constraint = asm_string();
+            bool valid = output ? cf_str_eq(constraint, CF_STR_LIT("=r")) ||
+                                  cf_str_eq(constraint, CF_STR_LIT("=&r"))
+                                : cf_str_eq(constraint, CF_STR_LIT("r"));
+            if (!valid) cf_die((int)cur_line(), "unsupported multiply assembly operand constraint");
+            expect_tok(TOK_LPAREN, "'(' before assembly operand");
+            AsmRegister *reg = &regs[count++];
+            *reg = (AsmRegister){.name = name, .wire = WIRE_NONE};
+            CType type;
+            if (output) {
+                reg->target = synth_operand_lvalue();
+                if (reg->target.kind == LV_NONE || reg->target.kind == LV_BITFIELD)
+                    cf_die((int)cur_line(), "assembly output requires a writable lvalue");
+                type = reg->target.type;
+            } else {
+                ExprVal input = synth_expr();
+                reg->wire = input.wire;
+                type = input.type;
+            }
+            if (type.ptr_depth || type.is_array || (type.base != TY_I64 && type.base != TY_U64))
+                cf_die((int)cur_line(), "multiply assembly register requires a 64-bit integer operand");
+            expect_tok(TOK_RPAREN, "')' after assembly operand");
+            if (peek_kind() != TOK_COMMA) break;
+            cf_token_pos++;
+        } while (true);
+    }
+    bool memory_clobber = false;
+    if (peek_kind() == TOK_COLON) {
+        do {
+            cf_token_pos++;
+            CfStr clobber = asm_string();
+            if (cf_str_eq(clobber, CF_STR_LIT("memory"))) memory_clobber = true;
+            else if (!cf_str_eq(clobber, CF_STR_LIT("cc")))
+                cf_die((int)cur_line(), "unsupported multiply assembly clobber");
+        } while (peek_kind() == TOK_COMMA);
+    }
+    expect_tok(TOK_RPAREN, "')' after multiply assembly");
+
+    text.ptr = g_cf.str_pool + text_offset;
+    asm_skip_space(&text, true);
+    while (text.len) {
+        uint8_t op = OP_NOP;
+        if (asm_take(&text, CF_STR_LIT("mul "))) op = OP_MUL;
+        else if (asm_take(&text, CF_STR_LIT("umulh "))) op = OP_UMULH;
+        else cf_die((int)cur_line(), "unsupported multiply assembly instruction");
+        AsmRegister *dest = asm_register(&text, regs, count);
+        asm_comma(&text);
+        AsmRegister *lhs = asm_register(&text, regs, count);
+        asm_comma(&text);
+        AsmRegister *rhs = asm_register(&text, regs, count);
+        if (!dest->target.kind || lhs->wire == WIRE_NONE || rhs->wire == WIRE_NONE)
+            cf_die((int)cur_line(), "invalid multiply assembly register use");
+        dest->wire = emit_node(op, FLAG_PURE, 0, lhs->wire, rhs->wire, WIRE_NONE, 0);
+        asm_skip_space(&text, false);
+        if (text.len && *text.ptr != '\n')
+            cf_die((int)cur_line(), "expected newline after multiply assembly instruction");
+        asm_skip_space(&text, true);
+    }
+    for (unsigned i = 0; i < count; i++) {
+        AsmRegister *reg = &regs[i];
+        if (!reg->target.kind) continue;
+        if (reg->wire == WIRE_NONE) cf_die((int)cur_line(), "assembly output was not assigned");
+        if (reg->target.kind == LV_FLOP) write_flop((uint16_t)reg->target.slot, reg->wire);
+        else emit_mem_store(reg->target, reg->wire);
+        if (is_volatile)
+            emit_node(OP_COMPILER_BARRIER, 0, 0, reg->wire, WIRE_NONE, WIRE_NONE, 0);
+    }
+    if (memory_clobber)
+        emit_node(OP_COMPILER_BARRIER, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+}
+
 static void synth_inline_asm(void) {
     if (g_cf.cli_flags & CLI_VERILOG) cf_die((int)cur_line(), "inline assembly requires a software target");
     cf_token_pos++;
-    if (peek_kind() == TOK_KW_VOLATILE || tok_is_ident_eq(cur_tok(), CF_STR_LIT("__volatile__")) ||
-        tok_is_ident_eq(cur_tok(), CF_STR_LIT("__volatile"))) cf_token_pos++;
+    bool is_volatile = peek_kind() == TOK_KW_VOLATILE ||
+        tok_is_ident_eq(cur_tok(), CF_STR_LIT("__volatile__")) ||
+        tok_is_ident_eq(cur_tok(), CF_STR_LIT("__volatile"));
+    if (is_volatile) cf_token_pos++;
     expect_tok(TOK_LPAREN, "'(' before inline assembly");
     CfStr text = asm_string();
-    if (text.len) {
+    CfStr instruction = text;
+    asm_skip_space(&instruction, true);
+    if (g_cf.target_arch == ARCH_ARM64 &&
+        (asm_take(&instruction, CF_STR_LIT("mul ")) || asm_take(&instruction, CF_STR_LIT("umulh ")))) {
+        synth_arm64_multiply_asm(text, is_volatile);
+    } else if (text.len) {
         int32_t breakpoint = asm_breakpoint(text);
         expect_tok(TOK_RPAREN, "')' after breakpoint");
         emit_node(OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, breakpoint);
@@ -6626,6 +6782,8 @@ static bool parse_static_address(GlobalInit *init, CType *type, bool addressed, 
             if (local >= 0 && id < 0) goto no_address;
             if (id >= 0) {
                 cf_token_pos++;
+                if (g_cf.globals[id].thread_local)
+                    cf_die((int)cur_line(), "thread-local address is not a constant initializer");
                 init->sym_kind = INIT_GLOBAL;
                 init->sym_id = (uint16_t)id;
                 object = g_cf.globals[id].type;
@@ -6636,6 +6794,8 @@ static bool parse_static_address(GlobalInit *init, CType *type, bool addressed, 
                 init->sym_id = (uint16_t)id;
             } else if ((id = cf_synth_find_symbol(SYM_EXTERN, name)) >= 0) {
                 cf_token_pos++;
+                if (g_cf.externs[id].thread_local)
+                    cf_die((int)cur_line(), "thread-local address is not a constant initializer");
                 init->sym_kind = INIT_EXTERN;
                 init->sym_id = (uint16_t)id;
                 if (g_cf.externs[id].is_var) {
@@ -6912,7 +7072,28 @@ static void reset_synthesis(void) {
     cf_decl_reset();
 }
 
-static void register_function_prototype(CfStr name, FnSig sig, DeclAttributes attrs) {
+static uint32_t parse_function_asm_label(void) {
+    if (!tok_is_ident_eq(cur_tok(), CF_STR_LIT("__asm__")) &&
+        !tok_is_ident_eq(cur_tok(), CF_STR_LIT("__asm")) &&
+        !tok_is_ident_eq(cur_tok(), CF_STR_LIT("asm"))) return 0;
+    if (!(g_cf.cli_flags & CLI_HOSTED_OBJ))
+        cf_die((int)cur_line(), "function assembler labels require native object output");
+    cf_token_pos++;
+    expect_tok(TOK_LPAREN, "'(' before function assembler label");
+    uint32_t label = (uint32_t)cur_tok()->val + 1;
+    CfStr text = asm_string();
+    if (!text.len || isdigit((unsigned char)text.ptr[0]))
+        cf_die((int)cur_line(), "invalid function assembler label");
+    for (size_t i = 0; i < text.len; i++) {
+        unsigned char c = (unsigned char)text.ptr[i];
+        if (!isalnum(c) && c != '_' && c != '.' && c != '$')
+            cf_die((int)cur_line(), "invalid function assembler label");
+    }
+    expect_tok(TOK_RPAREN, "')' after function assembler label");
+    return label;
+}
+
+static void register_function_prototype(CfStr name, FnSig sig, DeclAttributes attrs, uint32_t label) {
     int eid = cf_synth_find_symbol(SYM_EXTERN, name);
     if (eid < 0) {
         if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
@@ -6922,7 +7103,14 @@ static void register_function_prototype(CfStr name, FnSig sig, DeclAttributes at
     ExternFn *ef = &g_cf.externs[eid];
     uint8_t visibility = cf_merge_visibility(ef->visibility, attrs.visibility);
     bool no_inline = ef->no_inline || attrs.no_inline;
+    bool weak = ef->weak || attrs.weak;
+    if (ef->asm_label) {
+        if (label && strcmp(g_cf.str_pool + label - 1, g_cf.str_pool + ef->asm_label - 1))
+            cf_die((int)cur_line(), "conflicting assembler labels for '%.*s'", CF_STR_FMT(name));
+        label = ef->asm_label;
+    }
     memset(ef, 0, sizeof(*ef));
+    ef->asm_label = label;
     cf_str_terminate(ef->name, name);
     ef->ret_type = sig.ret_type;
     ef->param_offset = sig.param_offset;
@@ -6930,9 +7118,11 @@ static void register_function_prototype(CfStr name, FnSig sig, DeclAttributes at
     ef->is_variadic = sig.is_variadic;
     ef->visibility = visibility;
     ef->no_inline = no_inline;
-    if (no_inline) {
-        int cid = cf_synth_find_symbol(SYM_CORE, name);
-        if (cid >= 0) g_cf.cores[cid].no_inline = true;
+    ef->weak = weak;
+    int cid = cf_synth_find_symbol(SYM_CORE, name);
+    if (cid >= 0) {
+        g_cf.cores[cid].no_inline |= no_inline;
+        g_cf.cores[cid].weak |= weak;
     }
 }
 
@@ -6956,7 +7146,7 @@ void cf_synth_program(void) {
             if (cf_virtual_signature(proto, &sig)) {
                 CfStr name = tok_name(cur_tok() + proto->name_token);
                 cf_token_pos += proto->token_count;
-                register_function_prototype(name, sig, (DeclAttributes){0});
+                register_function_prototype(name, sig, (DeclAttributes){0}, 0);
                 continue;
             }
         }
@@ -6992,6 +7182,8 @@ void cf_synth_program(void) {
         parse_attributes(&attrs);
 
         if (!is_fn_ptr_var && (peek_kind() == TOK_LPAREN || is_function_type(ty))) {
+            if (attrs.thread_local)
+                cf_die((int)cur_line(), "_Thread_local requires an object declaration");
             if (attrs.alignment || attrs.packed)
                 cf_die((int)cur_line(), "object alignment attributes require an object declaration");
             CfStr pnames[MAX_CALL_ARGS];
@@ -6999,13 +7191,18 @@ void cf_synth_program(void) {
             ty = sig.ret_type;
             uint8_t nparams = sig.num_params;
             bool is_va = sig.is_variadic;
+            uint32_t asm_label = parse_function_asm_label();
             parse_attributes(&attrs);
+            if (asm_label && (is_stat || peek_kind() != TOK_SEMI || cf_synth_find_symbol(SYM_CORE, name) >= 0))
+                cf_die((int)cur_line(), "assembler labels are supported on external function declarations");
 
+            if (is_stat && attrs.weak)
+                cf_die((int)cur_line(), "weak function requires external linkage");
             if (peek_kind() == TOK_SEMI) {
                 cf_token_pos++;
                 /* Reserve core storage for definitions and internal declarations. */
                 if (!is_stat || is_ext) {
-                    register_function_prototype(name, sig, attrs);
+                    register_function_prototype(name, sig, attrs, asm_label);
                 } else {
                     /* Forward declaration of internal function */
                     int cid = cf_synth_find_symbol(SYM_CORE, name);
@@ -7028,6 +7225,8 @@ void cf_synth_program(void) {
                 int cid = cf_synth_find_symbol(SYM_CORE, name);
                 bool internal = is_stat || (cid >= 0 && g_cf.cores[cid].is_static);
                 int eid = cf_synth_find_symbol(SYM_EXTERN, name);
+                if (eid >= 0 && g_cf.externs[eid].asm_label)
+                    cf_die((int)cur_line(), "assembler label on a function definition is unsupported");
                 uint8_t visibility = cf_merge_visibility(eid >= 0 ? g_cf.externs[eid].visibility : 0,
                                                       attrs.visibility);
                 bool no_inline = attrs.no_inline || (cid >= 0 && g_cf.cores[cid].no_inline) ||
@@ -7049,6 +7248,7 @@ void cf_synth_program(void) {
                 c->is_static  = internal;
                 c->visibility = visibility;
                 c->no_inline = no_inline;
+                c->weak = attrs.weak || (eid >= 0 && g_cf.externs[eid].weak);
 
                 if (cf_str_eq(name, CF_STR_LIT("main")) || cf_str_eq(name, CF_STR_LIT("kmain"))) {
                     g_cf.main_core_id = cid;
@@ -7087,7 +7287,7 @@ void cf_synth_program(void) {
              * not reserve arena space for it: register it as an extern and
              * load the real object through dlsym at each use site. */
             if (is_ext && peek_kind() != TOK_ASSIGN) {
-                register_extern_var(name, ty, attrs.visibility);
+                register_extern_var(name, ty, attrs);
                 if (peek_kind() == TOK_COMMA) {
                     cf_token_pos++;
                     ty = base;
@@ -7107,6 +7307,14 @@ void cf_synth_program(void) {
             bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
             int prior = object ? cf_synth_find_symbol(SYM_GLOBAL, name) : -1;
             int decl = cf_synth_find_symbol(SYM_EXTERN, name);
+            if ((decl >= 0 && g_cf.externs[decl].thread_local != attrs.thread_local) ||
+                (prior >= 0 && g_cf.globals[prior].thread_local != attrs.thread_local))
+                cf_die((int)cur_line(), "conflicting thread storage for '%.*s'", CF_STR_FMT(name));
+            gv->thread_local = attrs.thread_local;
+            gv->weak = attrs.weak || (decl >= 0 && g_cf.externs[decl].weak) ||
+                       (prior >= 0 && g_cf.globals[prior].weak);
+            if (is_stat && gv->weak)
+                cf_die((int)cur_line(), "weak object requires external linkage");
             gv->visibility = cf_merge_visibility(decl >= 0 ? g_cf.externs[decl].visibility : 0,
                                                attrs.visibility);
             if (prior >= 0)
@@ -7149,6 +7357,7 @@ void cf_synth_program(void) {
                     gv->replacement = (uint16_t)(prior + 1);
                     prev->alignment = gv->alignment;
                     prev->visibility = gv->visibility;
+                    prev->weak = gv->weak;
                 }
             }
 

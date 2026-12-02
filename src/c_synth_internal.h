@@ -14,6 +14,8 @@ typedef struct {
     uint8_t visibility;
     bool packed;
     bool no_inline;
+    bool weak;
+    bool thread_local;
 } DeclAttributes;
 
 /* Interfaces shared by the declaration parser and expression/body lowering. */

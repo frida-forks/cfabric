@@ -289,6 +289,80 @@ def test_macho_object(td):
     return True
 
 
+def test_macho_generated_c(td):
+    if sys.platform != "darwin" or os.uname().machine != "arm64":
+        return True
+
+    source = r"""
+        #include <pthread.h>
+        typedef unsigned long Word;
+        typedef struct { int kind, value; } Entry;
+        enum { KIND = 3 };
+        _Thread_local int shared = 7;
+        static _Thread_local int local;
+        __attribute__((weak)) int fallback(void) { return 1; }
+        int alias(int) __asm__("_actual");
+        int alias(int);
+        int (*volatile callback)(int) = alias;
+
+        static void *change(void *arg) {
+            (void)arg;
+            if (shared != 7 || local != 0) return &shared;
+            shared = 8;
+            local = 9;
+            return 0;
+        }
+
+        static int wide_multiply(Word a, Word b) {
+            Word lo, hi;
+            __asm__("mul %[lo], %[a], %[b]\n\t"
+                    "umulh %[hi], %[a], %[b]"
+                    : [lo] "=&r"(lo), [hi] "=&r"(hi)
+                    : [a] "r"(a), [b] "r"(b) : "cc");
+            return lo == (Word)-2 && hi == 1;
+        }
+
+        static void bump(int *n) { *n += 2; }
+        int main(void) {
+            pthread_t thread;
+            void *result;
+            shared = 20;
+            local = 21;
+            if (pthread_create(&thread, 0, change, 0) || pthread_join(thread, &result) ||
+                result || shared != 20 || local != 21) return 1;
+            unsigned char counter = 250;
+            if (__atomic_add_fetch(&counter, 8, 5) != 2 || counter != 2) return 2;
+            __atomic_thread_fence(3);
+            if (!wide_multiply((Word)-1, 2)) return 3;
+            if (alias(8) != 9 || callback(11) != 12 || fallback() != 13) return 4;
+            Entry entries[160] = {ENTRY_LIST};
+            if (entries[159].kind != KIND || entries[159].value != 159) return 5;
+            LOCAL_BINDINGS
+            return local_599 != 601;
+        }
+    """.replace(
+        "ENTRY_LIST", ", ".join(f"(Entry){{.kind = KIND, .value = {i}}}" for i in range(160))
+    ).replace(
+        "LOCAL_BINDINGS", "\n".join(f"int local_{i} = {i}; bump(&local_{i});" for i in range(600))
+    )
+    for path, body in (
+        ("generated.c", source),
+        ("strong.c", "int actual(int n) { return n + 1; } int fallback(void) { return 13; }\n"),
+    ):
+        with open(os.path.join(td, path), "w") as f:
+            f.write(body)
+    for cmd in (
+        [CF, "--grow-buffers", "-o", "generated", "generated.c", "strong.c", "-lpthread"],
+        ["./generated"],
+    ):
+        r = run(cmd, cwd=td)
+        if r.returncode:
+            print(f"  [FAIL] generated C {cmd}: {r.returncode} {r.stderr}")
+            return False
+    print("  [PASS] native assembler labels, weak symbols, TLS and large generated C initializers")
+    return True
+
+
 def test_native_long_double(td):
     if sys.platform != "linux" or os.uname().machine != "aarch64":
         return True
@@ -397,6 +471,8 @@ def main():
         if not test_native_object(td):
             fails += 1
         if not test_macho_object(td):
+            fails += 1
+        if not test_macho_generated_c(td):
             fails += 1
         if not test_native_long_double(td):
             fails += 1
