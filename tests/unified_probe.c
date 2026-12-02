@@ -17,19 +17,28 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <time.h>
 
-#define DEV_BYTES (4u * 1024u * 1024u)
 #define SCEN_BYTES 65536u
 #define OFF_A 0x1000u
 #define OFF_B 0x2000u
 #define OFF_C 0x3000u
 #define OFF_OUT 0x4000u
 
-static unsigned char g_dev[DEV_BYTES];
+static unsigned char *g_dev;
+static size_t g_dev_bytes;
+static unsigned g_threads = 1;
+static unsigned g_iters = 1;
 static unsigned char g_host[SCEN_BYTES];
 static char g_csrc[1 << 20];
 static char g_msl[1 << 20];
 static uint64_t g_args[256];
+
+static long long now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
 static char g_out[512];
 
 static const char *k_base_kernel =
@@ -43,7 +52,7 @@ static const char *k_base_kernel =
  * device address kernels see. Ask the device for its own base address. */
 static uintptr_t device_base(void) {
     uint64_t saved = g_args[254];
-    if (cf_metal_launch(k_base_kernel, g_args, 256, g_dev, DEV_BYTES, 1, 1) != 0)
+    if (cf_metal_launch(k_base_kernel, g_args, 256, g_dev, g_dev_bytes, 1, g_threads) != 0)
         return 0;
     uintptr_t b = (uintptr_t)g_args[254];
     g_args[254] = saved;
@@ -84,7 +93,7 @@ static void fill_data(void) {
     /* A: 4-byte words + doubles/floats; B: second array; C: third array.
      * Every scenario overwrites only the region it needs. */
     memset(g_host, 0, sizeof(g_host));
-    memset(g_dev, 0, DEV_BYTES);
+    memset(g_dev, 0, g_dev_bytes);
 }
 
 static void setup_scenario(int sc, int argc, char **argv, bool gpu,
@@ -288,11 +297,22 @@ int main(int argc, char **argv) {
         fclose(f);
     }
     if (cf_compile(g_csrc) != 0) { printf("ERR %s\n", cf_last_error()); return 1; }
+    {
+        const char *mb = getenv("CF_PROBE_GLOBALS_MB");
+        const char *th = getenv("CF_PROBE_THREADS");
+        const char *it = getenv("CF_PROBE_ITERS");
+        size_t bytes = mb ? (size_t)atoi(mb) * 1024u * 1024u : 4u * 1024u * 1024u;
+        if (th && atoi(th) > 0) g_threads = (unsigned)atoi(th);
+        if (it && atoi(it) > 0) g_iters = (unsigned)atoi(it);
+        g_dev = (unsigned char *)malloc(bytes);
+        if (!g_dev) { printf("ERR probe allocation\n"); return 1; }
+        g_dev_bytes = bytes;
+    }
     fill_data();
     {
         unsigned char *arena = (unsigned char *)cf_data_arena_ptr();
         uint32_t asz = cf_data_size();
-        if (arena && asz > 0 && asz <= DEV_BYTES)
+        if (arena && asz > 0 && asz <= g_dev_bytes)
             memcpy(g_dev, arena, asz);
     }
     /* Fill scenario bytes first, then upload them with the globals image. */
@@ -312,16 +332,27 @@ int main(int argc, char **argv) {
     }
 
     if (gpu) {
-        int rc = cf_metal_launch(g_msl, g_args, 256, NULL, DEV_BYTES, 1, 1);
+        long long t0;
+        /* Warm up: first launch compiles the MSL and copies globals in. */
+        int rc = cf_metal_launch(g_msl, g_args, 256, NULL, g_dev_bytes, 1, g_threads);
         if (rc != 0) { printf("ERR %s\n", cf_last_error()); return 1; }
         raw = g_args[255];
+        t0 = now_ns();
+        for (unsigned i = 1; i < g_iters; i++) {
+            rc = cf_metal_launch(g_msl, g_args, 256, NULL, g_dev_bytes, 1, g_threads);
+            if (rc != 0) { printf("ERR %s\n", cf_last_error()); return 1; }
+        }
+        fprintf(stderr, "TIME_NS %lld\n", now_ns() - t0);
         {   /* Host mapping sees device writes on unified-memory Metal. */
             const unsigned char *dp = (const unsigned char *)cf_gpu_globals_ptr();
-            if (dp) memcpy(g_dev, dp, DEV_BYTES);
+            if (dp) memcpy(g_dev, dp, g_dev_bytes);
         }
     } else {
         void *p = cf_get_fn(fn);
+        long long t0;
         if (!p) { printf("NOFN\n"); return 1; }
+        t0 = now_ns();
+        for (unsigned it = 0; it < g_iters; it++)
         switch (sc) {
         case 1:  ((void (*)(int *, int *))p)((int *)(uintptr_t)g_args[0],
                                              (int *)(uintptr_t)g_args[1]); break;
@@ -395,6 +426,7 @@ int main(int argc, char **argv) {
                      (long long)g_args[2], (long long)g_args[3]);
                  break;
         }
+        fprintf(stderr, "TIME_NS %lld\n", now_ns() - t0);
     }
     emit_result(sc, gpu, base, raw);
     printf("%s\n", g_out);

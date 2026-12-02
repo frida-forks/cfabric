@@ -236,3 +236,15 @@ state. On this machine **all 53 kernels are fully verified**, including
 recursion (`fib`, `gcd_tail`, `sum_tail`), indirect calls (`apply_op`), SIMD
 dot/saxpy kernels, FP64 memory (`dot3`, `dot_f64`, `out_helper`) and local-array
 kernels (`nested`, `checksum_chain`).
+
+## Runtime comparison matrix
+
+`make bench-cpu-gpu-matrix` (set `MATRIX_ITERS=N` to change the sample count)
+emits MSL once, then times repeated executions of each workload on the CPU JIT
+and on Metal through `tests/unified_probe.c`. Compilation and buffer setup are
+outside the timed loops; the GPU path uses resident buffers with no per-launch
+host copies. Cases include a 128x96 raytracer, 256^2 Mandelbrot, prime sieve,
+recursive `fib`, a SIMD dot product and `poly_mac`. Each row also compares the
+returned value so a timing run doubles as a correctness check. The GPU column
+includes per-launch command-buffer creation, so one-shot launches are slower
+than the batched path measured by `make bench-gpu-batch`.

@@ -58,7 +58,7 @@ endif
 
 .PHONY: all lib x64 clean test test-gpu test-par test-portable check asan size fuzz install uninstall \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
-        bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-cpu-gpu-parallel bench-gpu-kernels bench-gpu-all-kernels \
+        bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-cpu-gpu-parallel bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix \
         demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
         demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm \
         demo-gameboy-web demo-gameboy-web-serve fpga-mosaic netlist-graph \
@@ -166,6 +166,9 @@ test-gpu: all
 
 bench-gpu: all
 	python3 bench/gpu_vs_cpu.py
+
+bench-cpu-gpu-matrix: all
+	python3 bench/cpu_gpu_matrix.py
 
 bench-gpu-examples: all
 	python3 bench/gpu_examples.py
