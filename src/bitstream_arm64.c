@@ -1844,7 +1844,11 @@ static bool write_object_globals(FILE *out) {
     for (uint32_t i = 0; i < count; i++) ordered[i] = &inits[i];
     qsort(ordered, count, sizeof(ordered[0]), compare_init_word);
 
-    const GlobalVar *objects[MAX_GLOBALS];
+    const GlobalVar **objects = malloc((g_cf.global_count ? g_cf.global_count : 1) * sizeof(*objects));
+    if (!objects) {
+        free(ordered);
+        cf_die(0, "cannot sort global objects");
+    }
     uint32_t object_count = 0;
     bool by_offset = true;
     for (uint32_t i = 0; i < g_cf.global_count; i++) {
@@ -1881,6 +1885,7 @@ static bool write_object_globals(FILE *out) {
                 uint32_t width = cf_mem_width(init->mem_kind);
                 if (init->data_off < off || width > stop - init->data_off) {
                     fprintf(stderr, "cfabric: invalid initializer layout for '%s'\n", var->name);
+                    free(objects);
                     free(ordered);
                     return false;
                 }
@@ -1904,6 +1909,7 @@ static bool write_object_globals(FILE *out) {
         if (off < end) fprintf(out, "\t.zero %u\n", end - off);
         fprintf(out, "\t.size %s, %u\n", name, var->byte_size);
     }
+    free(objects);
     free(ordered);
     return true;
 }

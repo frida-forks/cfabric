@@ -147,16 +147,17 @@ def test_native_object(td):
     sources["library.c"] += "".join(
         f"static inline int unused_{i}(int x) {{ {unused_body} return x; }}\n"
         for i in range(1100))
+    sources["batches.c"] = "".join(f"static int table_{i} = {i};\n" for i in range(1400))
     batch_names = ["first", "second", "third", "fourth"]
     batch_body = "    *value = increment(*value);\n" * 4800
-    sources["batches.c"] = (
+    sources["batches.c"] += (
         "static int increment(int n) { return n + 1; }\n" +
         "".join(f"static int {name}(int *value);\n" for name in batch_names) +
         "".join(f"static int {name}(int *value) {{\n{batch_body}    return {following};\n}}\n"
                 for name, following in zip(batch_names, ["second(value)", "third(value)",
                                                          "fourth(value)", "increment(*value)"])) +
         "static int (*entry)(int *) = first;\n"
-        "int main(void) { int value = 5; return entry(&value) != 19206 || value != 19205; }\n"
+        "int main(void) { int value = 5; return entry(&value) != 19206 || value != 19205 || table_1399 != 1399; }\n"
     )
     for path, source in sources.items():
         with open(os.path.join(td, path), "w") as f:
