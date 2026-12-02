@@ -1316,7 +1316,6 @@ static uint16_t lookup_keyword(const char *s, size_t len) {
         if (memcmp(s, "void", 4) == 0) return TOK_KW_VOID;
         if (memcmp(s, "char", 4) == 0) return TOK_KW_CHAR;
         if (memcmp(s, "long", 4) == 0) return TOK_KW_LONG;
-        if (memcmp(s, "bool", 4) == 0) return TOK_KW_BOOL;
         if (memcmp(s, "else", 4) == 0) return TOK_KW_ELSE;
         if (memcmp(s, "case", 4) == 0) return TOK_KW_CASE;
         if (memcmp(s, "enum", 4) == 0) return TOK_KW_ENUM;
@@ -1389,6 +1388,7 @@ static int parse_escape(const char **pp, uint32_t line) {
     case '\'': val = '\''; break;
     case '"':  val = '"';  break;
     case '?':  val = '?';  break;
+    case '`':  val = '`';  break;  /* V-generated C escapes backticks. */
     case 'a':  val = '\a'; break;
     case 'b':  val = '\b'; break;
     case 'f':  val = '\f'; break;
@@ -1473,6 +1473,12 @@ void cf_lex_and_preprocess(const char *src) {
     g_cf.str_used  = 0;
 
     DEFINE_MACRO("__STDC__", "1");
+    /* CFabric uses 64-bit long and pointer types on every target. */
+    DEFINE_MACRO("__SIZE_TYPE__", "unsigned long");
+    DEFINE_MACRO("__PTRDIFF_TYPE__", "long");
+    DEFINE_MACRO("__UINTPTR_TYPE__", "unsigned long");
+    DEFINE_MACRO("__INTPTR_TYPE__", "long");
+    DEFINE_MACRO("__LP64__", "1");
     DEFINE_MACRO("__LINE__", "__LINE__");
 
     /* Built-in target identification macros */

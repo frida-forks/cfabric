@@ -820,6 +820,30 @@ suffix %s %c\n", TEXT, symbol);
         }
     """
 
+    out["compiler_type_macros_and_bool_typedef"] = r"""
+        #include <stdio.h>
+        typedef __SIZE_TYPE__ Size;
+        typedef __PTRDIFF_TYPE__ Difference;
+        typedef __UINTPTR_TYPE__ Address;
+        typedef __INTPTR_TYPE__ SignedAddress;
+        typedef _Bool bool;
+        struct Flags { ; bool on; ; };
+        int main(void) {
+            struct Flags flags = {23};
+            printf("%zu %zu %d %d %d\n", sizeof(Size), sizeof(Address),
+                   (Difference)-1 < 0, (SignedAddress)-1 < 0, flags.on);
+            return 0;
+        }
+    """
+
+    out["escaped_backtick"] = r"""
+        #include <stdio.h>
+        int main(void) {
+            printf("%d %d\n", '\`', "\`"[0]);
+            return 0;
+        }
+    """
+
     out["universal_string_escapes"] = r"""
         #include <stdio.h>
         #define GLYPH "\u25EF"

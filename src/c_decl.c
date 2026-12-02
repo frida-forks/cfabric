@@ -38,6 +38,10 @@ static bool lookup_typedef(CfStr name, CType *type) {
             return true;
         }
     }
+    if (cf_str_eq(name, CF_STR_LIT("bool"))) {
+        *type = make_type(TY_BOOL);
+        return true;
+    }
     if (cf_str_eq(name, CF_STR_LIT("va_list")) ||
         cf_str_eq(name, CF_STR_LIT("__builtin_va_list"))) {
         *type = builtin_va_list_type();
@@ -565,6 +569,10 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
 
     expect_tok(TOK_LBRACE, "'{' in struct/union");
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
+        if (peek_kind() == TOK_SEMI) {
+            cf_token_pos++;
+            continue;
+        }
         DeclAttributes declaration = {0};
         CType fbase = cf_parse_type_spec_attrs(NULL, NULL, &declaration);
         for (;;) {
