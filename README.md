@@ -233,7 +233,8 @@ translation units and runs the linked program in the JIT.
 On ARM64, `-c` writes a position-independent object directly, in Mach-O format
 on macOS and ELF format on Linux. Executables and shared libraries use the
 system linker. On macOS, CFabric can start linker setup while compiling a
-single C source with the system compiler driver. `-fPIC`
+single C source with the system compiler driver. For large inputs, it can also
+combine library requests that resolve to the same system SDK stub. `-fPIC`
 defines `__PIC__` and `__pic__`. For large native sources, up to eight workers
 can parse independent function bodies and generate machine code in parallel.
 Tokenization can start while preprocessing is still running.

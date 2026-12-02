@@ -362,6 +362,62 @@ def test_macho_object(td):
     return True
 
 
+def test_macho_sdk_aliases(td):
+    if sys.platform != "darwin" or os.uname().machine != "arm64":
+        return True
+
+    env = {**os.environ, "PATH": "/usr/bin:/bin", "CF_LINK_TRACE": "1"}
+    for key in ("LIBRARY_PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "CCC_OVERRIDE_OPTIONS"):
+        env.pop(key, None)
+    directory = 'link with "quotes" \\ and spaces'
+    os.mkdir(os.path.join(td, directory))
+    output = os.path.join(directory, "sdk-aliases")
+    source = os.path.join(td, "sdk-aliases.c")
+    large = (" " * 2048 + ";\n") * 540
+
+    def compile_source(tail, flags=()):
+        with open(source, "w") as f:
+            f.write(large + tail)
+        return subprocess.run([CF, "--grow-buffers", "-o", output, source,
+                               *flags, "-ldl", "-lm", "-lpthread"],
+                              cwd=td, env=env, text=True, capture_output=True, timeout=120)
+
+    result = compile_source("int main(void) { return 0; }\n")
+    if result.returncode or run([f"./{output}"], cwd=td).returncode:
+        print(f"  [FAIL] link with SDK aliases and a quoted output path: {result.stderr!r}")
+        return False
+    with open(os.path.join(td, output), "rb") as f:
+        before = f.read()
+
+    result = compile_source("int missing_link_probe(void);\n"
+                            "int main(void) { return missing_link_probe(); }\n")
+    with open(os.path.join(td, output), "rb") as f:
+        intact = f.read() == before
+    if not result.returncode or "missing_link_probe" not in result.stderr or not intact:
+        print(f"  [FAIL] link alias error diagnostics or output preservation: {result.stderr!r}")
+        return False
+
+    custom = os.path.join(td, "local libraries")
+    os.mkdir(custom)
+    with open(os.path.join(td, "custom-math.c"), "w") as f:
+        f.write("int custom_library_probe(void) { return 17; }\n")
+    for cmd in (["cc", "-c", "custom-math.c", "-o", "custom-math.o"],
+                ["ar", "rcs", os.path.join(custom, "libm.a"), "custom-math.o"]):
+        result = run(cmd, cwd=td)
+        if result.returncode:
+            print(f"  [FAIL] create custom library fixture: {result.stderr!r}")
+            return False
+    result = compile_source("int custom_library_probe(void);\n"
+                            "int main(void) { return custom_library_probe() != 17; }\n",
+                            ("-L", custom))
+    if (result.returncode or "[link] coalesced" in result.stderr or
+            run([f"./{output}"], cwd=td).returncode):
+        print(f"  [FAIL] custom -L changed by SDK alias optimization: {result.stderr!r}")
+        return False
+    print("  [PASS] macOS links preserve SDK aliases, custom libraries and errors")
+    return True
+
+
 def test_macho_generated_c(td):
     if sys.platform != "darwin" or os.uname().machine != "arm64":
         return True
@@ -745,6 +801,8 @@ def main():
         if not test_native_object(td):
             fails += 1
         if not test_macho_object(td):
+            fails += 1
+        if not test_macho_sdk_aliases(td):
             fails += 1
         if not test_macho_generated_c(td):
             fails += 1

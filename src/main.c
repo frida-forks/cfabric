@@ -235,7 +235,9 @@ static bool uses_system_cc(void) {
     return false;
 }
 
-static NativeLink start_native_link(char **args, char **object) {
+#include "macos_link_plan.inc"
+
+static NativeLink start_native_link(char **args, char **object, const char *source) {
     if (!uses_system_cc() || strpbrk(*object, "\r\n")) return (NativeLink){0};
     FILE *log = tmpfile();
     if (!log) return (NativeLink){0};
@@ -248,23 +250,35 @@ static NativeLink start_native_link(char **args, char **object) {
     /* ld reads this file list at the original position of the object in
      * the link. cc can resolve its SDK and launch ld while we compile. */
     pid_t pid = 0;
+    bool usable_pipe = fd[0] > STDERR_FILENO && fd[1] > STDERR_FILENO &&
+                       fileno(log) > STDERR_FILENO && fcntl(fd[1], F_SETNOSIGPIPE, 1) == 0;
+    char filelist[64];
+    snprintf(filelist, sizeof(filelist), "-Wl,-filelist,/dev/fd/%d", fd[0]);
+    bool plan = usable_pipe && plan_sdk_aliases(args, source);
+    char *path = *object;
+    *object = filelist;
+    if (plan) {
+        pid = fork();
+        if (pid == 0) {
+            close(fd[1]);
+            if (dup2(fileno(log), STDERR_FILENO) < 0) _exit(1);
+            close(fileno(log));
+            run_planned_link(args, filelist + sizeof("-Wl,-filelist,") - 1);
+        }
+        if (pid < 0) pid = 0;
+    }
+
     posix_spawn_file_actions_t actions;
-    if (fd[0] > STDERR_FILENO && fd[1] > STDERR_FILENO &&
-        fileno(log) > STDERR_FILENO && fcntl(fd[1], F_SETNOSIGPIPE, 1) == 0 &&
-        posix_spawn_file_actions_init(&actions) == 0) {
+    if (!pid && usable_pipe && posix_spawn_file_actions_init(&actions) == 0) {
         if (posix_spawn_file_actions_addclose(&actions, fd[1]) == 0 &&
             posix_spawn_file_actions_adddup2(&actions, fileno(log), STDERR_FILENO) == 0 &&
             posix_spawn_file_actions_addclose(&actions, fileno(log)) == 0) {
-            char filelist[64];
-            snprintf(filelist, sizeof(filelist), "-Wl,-filelist,/dev/fd/%d", fd[0]);
-            char *path = *object;
-            *object = filelist;
             if (posix_spawn(&pid, "/usr/bin/cc", &actions, NULL, args, environ) != 0)
                 pid = 0;
-            *object = path;
         }
         posix_spawn_file_actions_destroy(&actions);
     }
+    *object = path;
     close(fd[0]);
     if (pid) return (NativeLink){pid, fd[1], log};
     close(fd[1]);
@@ -483,7 +497,8 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     }
 #ifdef __APPLE__
     NativeLink link = {0};
-    if (rc == 0 && can_overlap && c_count == 1) link = start_native_link(args, &args[c_index]);
+    if (rc == 0 && can_overlap && c_count == 1)
+        link = start_native_link(args, &args[c_index], inputs[c_index - first]);
 #endif
     for (int i = 0; i < count && rc == 0; i++) {
         if (args[i + first] != inputs[i])
