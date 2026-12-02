@@ -885,12 +885,14 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern double log2(double);\n"
                 "extern double log10(double);\n"
                 "extern double fmod(double, double);\n"
+                "extern double fma(double, double, double);\n"
                 "extern float sqrtf(float);\n"
                 "extern float fabsf(float);\n"
                 "extern float floorf(float);\n"
                 "extern float sinf(float);\n"
                 "extern float cosf(float);\n"
                 "extern float powf(float, float);\n"
+                "extern float fmaf(float, float, float);\n"
             );
             if (cf_uses_arm_quad() || (CF_ABI_DARWIN && g_cf.target_arch == ARCH_ARM64)) {
                 pp_emit_str(
