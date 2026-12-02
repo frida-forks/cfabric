@@ -712,6 +712,7 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern char *strpbrk(const char *, const char *);\n"
                 "extern char *strncat(char *, const char *, size_t);\n"
                 "extern char *strdup(const char *);\n"
+                "extern size_t strnlen(const char *, size_t);\n"
                 "extern char *strerror(int);\n"
                 "extern int strcasecmp(const char *, const char *);\n"
                 "extern int strncasecmp(const char *, const char *, size_t);\n"
@@ -778,6 +779,7 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern int clock_gettime(int, struct timespec *);\n"
                 "extern time_t time(time_t *);\n"
                 "extern struct tm *localtime_r(const time_t *, struct tm *);\n"
+                "extern struct tm *gmtime_r(const time_t *, struct tm *);\n"
             );
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("cfabric/mmio.h")) || cf_str_eq(hdr, CF_STR_LIT("mmio.h"))) {
