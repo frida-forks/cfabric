@@ -20,7 +20,9 @@
 
 #define GPU_SRC_CAPACITY (4u * 1024u * 1024u)
 #define CF_GPU_RET_SLOT  255u
-#define CF_GPU_FRAME_STRIDE 8192u  /* per-thread private frame */   /* args[255] receives the return value */
+#define CF_GPU_FRAME_STRIDE 65536u /* per-thread private frame + call stack */
+#define CF_GPU_CALL_STACK_OFF 32768u /* call frames within the private frame */
+#define CF_GPU_MAX_DEPTH 64u   /* args[255] receives the return value */
 
 static char   s_gpu_src[GPU_SRC_CAPACITY];
 static size_t s_gpu_len;
@@ -34,6 +36,15 @@ static char s_kernel_filter[64];
 static bool   s_used[MAX_NODES];
 static bool   s_local_slot[MAX_LOCALS];
 static bool   s_vec_slot[MAX_LOCALS];    /* flip-flop holds a 128-bit vector */
+static bool   s_emit_core[MAX_CORES];    /* entry core + transitive callees */
+static uint16_t s_vec_slots[MAX_LOCALS]; /* slots holding vectors, in order */
+static uint16_t s_vec_count;
+static uint32_t s_frame_size;
+static uint32_t s_max_slot;
+static uint16_t s_call_wires[MAX_NODES];
+static uint16_t s_call_wire_count;
+static uint16_t s_used_wires[MAX_NODES];
+static uint16_t s_used_count;
 static int32_t s_label_node[MAX_LABELS];  /* label id -> node index, for MSL pc */
 static bool   s_case_target[MAX_NODES];   /* node indices a branch can jump to */
 
@@ -185,6 +196,83 @@ static void emit_cmp(uint32_t idx, const Node *n) {
     } else {
         gpu_printf("  r%u = (uint64_t)(%s %s %s);\n", idx, a, cc_c(n->aux), b);
     }
+}
+
+/* Device calls use an explicit frame stack in the per-thread private region:
+ * [0] saved pc, [8] return wire, then scalar locals, vector locals, call args. */
+static void emit_frame_push(uint32_t ret_pc, uint32_t ret_wire) {
+    uint32_t voff = 16u + (s_max_slot + 1u) * 8u;
+    uint32_t aoff = voff + s_vec_count * 16u;
+    gpu_printf("  if (cf_sp >= %uu) { pc = 0xFFFFFFFFu; break; }\n", CF_GPU_MAX_DEPTH);
+    gpu_printf("  { device uchar *fr = cf_frame(cf_globals, cf_tid, cf_sp, %u);\n",
+               s_frame_size);
+    gpu_printf("    *(device uint64_t *)(fr + 0) = %uu;\n", ret_pc);
+    gpu_printf("    *(device uint64_t *)(fr + 8) = %uu;\n", ret_wire);
+    for (uint32_t i = 0; i <= s_max_slot; i++)
+        gpu_printf("    *(device uint64_t *)(fr + %u) = cf_locals[%u];\n",
+                   16u + i * 8u, i);
+    for (uint32_t v = 0; v < s_vec_count; v++) {
+        uint32_t slot = s_vec_slots[v];
+        gpu_printf("    *(device uint64_t *)(fr + %u) = cf_vec_locals[%u].u[0];\n",
+                   voff + v * 16u, slot);
+        gpu_printf("    *(device uint64_t *)(fr + %u) = cf_vec_locals[%u].u[1];\n",
+                   voff + v * 16u + 8u, slot);
+    }
+    for (uint32_t i = 0; i < 16u; i++)
+        gpu_printf("    *(device uint64_t *)(fr + %u) = cf_call_args[%u];\n",
+                   aoff + i * 8u, i);
+    for (uint32_t k = 0; k < s_used_count; k++) {
+        uint32_t w = s_used_wires[k];
+        uint32_t off = aoff + 16u * 8u + k * 8u;
+        if (s_msl && is_vec_wire((uint16_t)w)) {
+            gpu_printf("    *(device uint64_t *)(fr + %u) = r%u.u[0];\n", off, w);
+            gpu_printf("    *(device uint64_t *)(fr + %u) = r%u.u[1];\n", off + 8u, w);
+        } else if (s_msl && is_fp((uint16_t)w))
+            gpu_printf("    *(device uint64_t *)(fr + %u) = (uint64_t)cf_bits_u32(r%u);\n", off, w);
+        else
+            gpu_printf("    *(device uint64_t *)(fr + %u) = r%u;\n", off, w);
+    }
+    gpu_printf("    cf_sp++;\n  }\n");
+}
+
+static void emit_frame_restore(void) {
+    uint32_t voff = 16u + (s_max_slot + 1u) * 8u;
+    uint32_t aoff = voff + s_vec_count * 16u;
+    gpu_printf("  cf_sp--;\n");
+    gpu_printf("  { device uchar *fr = cf_frame(cf_globals, cf_tid, cf_sp, %u);\n",
+               s_frame_size);
+    for (uint32_t i = 0; i <= s_max_slot; i++)
+        gpu_printf("    cf_locals[%u] = *(device uint64_t *)(fr + %u);\n",
+                   i, 16u + i * 8u);
+    for (uint32_t v = 0; v < s_vec_count; v++) {
+        uint32_t slot = s_vec_slots[v];
+        gpu_printf("    cf_vec_locals[%u].u[0] = *(device uint64_t *)(fr + %u);\n",
+                   slot, voff + v * 16u);
+        gpu_printf("    cf_vec_locals[%u].u[1] = *(device uint64_t *)(fr + %u);\n",
+                   slot, voff + v * 16u + 8u);
+    }
+    for (uint32_t i = 0; i < 16u; i++)
+        gpu_printf("    cf_call_args[%u] = *(device uint64_t *)(fr + %u);\n",
+                   i, aoff + i * 8u);
+    for (uint32_t k = 0; k < s_used_count; k++) {
+        uint32_t w = s_used_wires[k];
+        uint32_t off = aoff + 16u * 8u + k * 8u;
+        if (s_msl && is_vec_wire((uint16_t)w)) {
+            gpu_printf("    r%u.u[0] = *(device uint64_t *)(fr + %u);\n", w, off);
+            gpu_printf("    r%u.u[1] = *(device uint64_t *)(fr + %u);\n", w, off + 8u);
+        } else if (s_msl && is_fp((uint16_t)w))
+            gpu_printf("    r%u = cf_bits_f32((uint32_t)*(device uint64_t *)(fr + %u));\n", w, off);
+        else
+            gpu_printf("    r%u = *(device uint64_t *)(fr + %u);\n", w, off);
+    }
+    gpu_printf("    pc = (uint)*(device uint64_t *)(fr + 0);\n  }\n");
+}
+
+static void emit_call_args(uint32_t callee) {
+    uint32_t np = g_cf.cores[callee].num_params;
+    if (np > 16u) np = 16u;
+    for (uint32_t i = 0; i < np; i++)
+        gpu_printf("  cf_locals[%u] = cf_call_args[%u];\n", i, i);
 }
 
 static void emit_node(uint32_t idx, const Node *n, const char *core) {
@@ -555,11 +643,20 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
                    idx, base, CF_GPU_FRAME_STRIDE, n->imm);
         return;
     }
-    case OP_ARG:
+    case OP_ARG: {
+        if (s_msl) {
+            char aa[32]; reg(aa, sizeof(aa), n->in0);
+            if (is_fp(n->in0))
+                gpu_printf("  cf_call_args[%u] = (uint64_t)cf_bits_u32((float)%s);\n",
+                           (unsigned)n->aux, aa);
+            else gpu_printf("  cf_call_args[%u] = %s;\n", (unsigned)n->aux, aa);
+            return;
+        }
         reg(d, sizeof(d), (uint16_t)idx);
         if (s_ptx) gpu_printf("  ld.u64 %s, [%%cf_args + %u];\n", d, (unsigned)n->aux * 8u);
         else       gpu_printf("  r%u = cf_args[%u];\n", idx, (unsigned)n->aux);
         return;
+    }
     case OP_LABEL: {
         if (s_msl) return;  /* the switch case itself is the label */
         char l[32]; label(l, sizeof(l), n->imm);
@@ -626,7 +723,74 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         }
         return;
     }
-    case OP_RET:
+    case OP_CORE_CALL: {
+        if (s_ptx) reject(n->op, idx, core, n);
+        if (n->imm < 0 || n->imm >= (int32_t)g_cf.core_count ||
+            !g_cf.cores[n->imm].is_defined || !s_emit_core[n->imm])
+            reject(n->op, idx, core, n);
+        emit_frame_push(idx + 1u, idx);
+        emit_call_args((uint32_t)n->imm);
+        gpu_printf("  pc = %u;\n", g_cf.cores[n->imm].start_node);
+        return;
+    }
+    case OP_CORE_TAIL: {
+        if (s_ptx) reject(n->op, idx, core, n);
+        if (n->imm < 0 || n->imm >= (int32_t)g_cf.core_count ||
+            !g_cf.cores[n->imm].is_defined || !s_emit_core[n->imm])
+            reject(n->op, idx, core, n);
+        emit_call_args((uint32_t)n->imm);
+        gpu_printf("  pc = %u;\n", g_cf.cores[n->imm].start_node);
+        return;
+    }
+    case OP_CALL_IND: {
+        if (s_ptx) reject(n->op, idx, core, n);
+        char pw[32]; reg(pw, sizeof(pw), n->in0);
+        bool first = true;
+        for (uint32_t c = 0; c < g_cf.core_count; c++) {
+            if (!s_emit_core[c]) continue;
+            gpu_printf("  %s ((uint)%s == %uu) {\n", first ? "if" : "else if",
+                       pw, c + 1u);
+            first = false;
+            emit_frame_push(idx + 1u, idx);
+            emit_call_args(c);
+            gpu_printf("    pc = %u;\n  }\n", g_cf.cores[c].start_node);
+        }
+        if (first) gpu_printf("  r%u = 0;\n", idx);
+        else gpu_printf("  else r%u = 0;\n", idx);
+        return;
+    }
+    case OP_CORE_ADDR:
+        if (s_ptx) reject(n->op, idx, core, n);
+        gpu_printf("  r%u = 0x%llxULL;\n", idx,
+                   (unsigned long long)((uint32_t)n->imm + 1u));
+        return;
+    case OP_RET: {
+        char rv[32];
+        if (s_msl && s_call_wire_count) {
+            gpu_printf("  if (cf_sp > 0) {\n");
+            if (n->in0 != WIRE_NONE) {
+                reg(rv, sizeof(rv), n->in0);
+                if (is_fp((uint16_t)n->in0))
+                    gpu_printf("    uint cf_retbits = cf_bits_u32((float)%s);\n", rv);
+                else
+                    gpu_printf("    uint64_t cf_ret = %s;\n", rv);
+            }
+            emit_frame_restore();
+            if (n->in0 != WIRE_NONE) {
+                gpu_printf("    { uint rw = (uint)*(device uint64_t *)(cf_frame(cf_globals, "
+                           "cf_tid, cf_sp, %u) + 8);\n", s_frame_size);
+                for (uint32_t k = 0; k < s_call_wire_count; k++) {
+                    if (is_fp((uint16_t)n->in0))
+                        gpu_printf("      if (rw == %uu) r%u = cf_bits_f32(cf_retbits);\n",
+                                   s_call_wires[k], s_call_wires[k]);
+                    else
+                        gpu_printf("      if (rw == %uu) r%u = (uint64_t)cf_ret;\n",
+                                   s_call_wires[k], s_call_wires[k]);
+                }
+                gpu_printf("    }\n");
+            }
+            gpu_printf("    break;\n  }\n");
+        }
         if (n->in0 != WIRE_NONE) {
             reg(a, sizeof(a), n->in0);
             if (s_ptx) gpu_printf("  st.u64 [%%cf_args + %u], %s;\n", CF_GPU_RET_SLOT * 8u, a);
@@ -635,7 +799,44 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         if (s_persistent) gpu_printf("  pc = %u;\n  break;\n", s_pers_end);
         else gpu_printf(s_ptx ? "  ret;\n" : "  return;\n");
         return;
+    }
     default: reject(n->op, idx, core, n);
+    }
+}
+
+/* A device-side call needs the callee's nodes in the same pc dispatcher.
+ * Mark the entry core and everything it can reach, directly or indirectly. */
+static void mark_core(uint32_t id) {
+    if (id >= MAX_CORES || s_emit_core[id]) return;
+    const IPCore *c = &g_cf.cores[id];
+    if (!c->is_defined) return;
+    s_emit_core[id] = true;
+    for (uint32_t i = c->start_node; i < c->end_node && i < g_cf.node_count; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL) &&
+            n->imm >= 0 && n->imm < (int32_t)g_cf.core_count)
+            mark_core((uint32_t)n->imm);
+        if (n->op == OP_CALL_IND) {
+            /* The function pointer can come from OP_CORE_ADDR or a global
+             * initialized with a function address; mark every such target. */
+            for (uint32_t k = 0; k < g_cf.core_count; k++) {
+                if (!g_cf.cores[k].is_defined) continue;
+                for (uint32_t a = g_cf.cores[k].start_node;
+                     a < g_cf.cores[k].end_node && a < g_cf.node_count; a++)
+                    if (g_cf.nodes[a].op == OP_CORE_ADDR &&
+                        g_cf.nodes[a].imm >= 0 &&
+                        g_cf.nodes[a].imm < (int32_t)g_cf.core_count)
+                        mark_core((uint32_t)g_cf.nodes[a].imm);
+            }
+            {
+                uint32_t nic = 0;
+                const GlobalInit *inits = cf_global_initializers(&nic);
+                for (uint32_t k = 0; k < nic; k++)
+                    if (inits[k].sym_kind == INIT_CORE &&
+                        inits[k].sym_id < g_cf.core_count)
+                        mark_core(inits[k].sym_id);
+            }
+        }
     }
 }
 
@@ -653,26 +854,68 @@ static void emit_core(const IPCore *core) {
     for (uint32_t i = 0; i < MAX_LABELS; i++) s_label_node[i] = -1;
     for (uint32_t i = 0; i < g_cf.node_count; i++) s_case_target[i] = false;
     unsigned max_slot = 0;
-    for (uint32_t i = begin; i < end; i++) {
-        const Node *n = &g_cf.nodes[i];
-        if (n->op == OP_LABEL && n->imm >= 0 && n->imm < MAX_LABELS) {
-            s_label_node[n->imm] = (int32_t)i;
-            s_case_target[i] = true;
-        }
-        if (n->op == OP_FFLOP_WR && n->imm < MAX_LOCALS) {
-            s_local_slot[n->imm] = true;
-            if (n->in0 != WIRE_NONE && is_vec_producer(g_cf.nodes[n->in0].op))
-                s_vec_slot[n->imm] = true;
-            if ((unsigned)n->imm > max_slot) max_slot = (unsigned)n->imm;
+    s_vec_count = 0;
+    /* The dispatcher covers the entry core and every core it can call. */
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        if (!s_emit_core[c]) continue;
+        const IPCore *cc = &g_cf.cores[c];
+        for (uint32_t i = cc->start_node; i < cc->end_node && i < g_cf.node_count; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if (n->op == OP_LABEL && n->imm >= 0 && n->imm < MAX_LABELS) {
+                s_label_node[n->imm] = (int32_t)i;
+                s_case_target[i] = true;
+            }
+            if (n->op == OP_FFLOP_WR && n->imm < MAX_LOCALS) {
+                s_local_slot[n->imm] = true;
+                if ((unsigned)n->imm > max_slot) max_slot = (unsigned)n->imm;
+            }
         }
     }
-    for (uint32_t i = begin; i < end; i++) {
-        const Node *n = &g_cf.nodes[i];
-        s_used[i] = true;
-        if (n->in0 != WIRE_NONE) s_used[n->in0] = true;
-        if (n->in1 != WIRE_NONE) s_used[n->in1] = true;
-        if (n->in2 != WIRE_NONE) s_used[n->in2] = true;
+    /* Vector slots are discovered after all cores are scanned: a vector can
+     * also arrive via an FFLOP_RD that copies another vector flip-flop. */
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        if (!s_emit_core[c]) continue;
+        const IPCore *cc = &g_cf.cores[c];
+        for (uint32_t i = cc->start_node; i < cc->end_node && i < g_cf.node_count; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if (n->op == OP_FFLOP_WR && n->imm < MAX_LOCALS &&
+                n->in0 != WIRE_NONE && is_vec_wire(n->in0)) {
+                if (!s_vec_slot[n->imm]) {
+                    s_vec_slot[n->imm] = true;
+                    if (s_vec_count < MAX_LOCALS) s_vec_slots[s_vec_count++] = (uint16_t)n->imm;
+                }
+            }
+        }
     }
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        if (!s_emit_core[c]) continue;
+        const IPCore *cc = &g_cf.cores[c];
+        for (uint32_t i = cc->start_node; i < cc->end_node && i < g_cf.node_count; i++) {
+            const Node *n = &g_cf.nodes[i];
+            s_used[i] = true;
+            if (n->in0 != WIRE_NONE) s_used[n->in0] = true;
+            if (n->in1 != WIRE_NONE) s_used[n->in1] = true;
+            if (n->in2 != WIRE_NONE) s_used[n->in2] = true;
+        }
+    }
+    if (max_slot >= 256u) max_slot = 255u;  /* cf_args has 256 slots */
+    s_max_slot = max_slot;
+    s_used_count = 0;
+    for (uint32_t i = 0; i < g_cf.node_count; i++)
+        if (s_used[i] && s_used_count < MAX_NODES)
+            s_used_wires[s_used_count++] = (uint16_t)i;
+    s_call_wire_count = 0;
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        if (!s_emit_core[c]) continue;
+        const IPCore *cc = &g_cf.cores[c];
+        for (uint32_t i = cc->start_node; i < cc->end_node && i < g_cf.node_count; i++)
+            if ((g_cf.nodes[i].op == OP_CORE_CALL ||
+                 g_cf.nodes[i].op == OP_CALL_IND) &&
+                s_call_wire_count < MAX_NODES)
+                s_call_wires[s_call_wire_count++] = (uint16_t)i;
+    }
+    s_frame_size = 16u + (max_slot + 1u) * 8u + s_vec_count * 16u +
+                   16u * 8u + s_used_count * 8u;
 
     unsigned cid = s_kernel_filter[0] ? 0u : (unsigned)(core - g_cf.cores);
     if (s_persistent && s_msl) {
@@ -693,6 +936,9 @@ static void emit_core(const IPCore *core) {
                 else gpu_printf("  %s r%u = 0;\n", c_type((uint16_t)i), i);
             }
         gpu_printf("  uint64_t cf_locals[512] = {0};\n");
+        gpu_printf("  CfVec cf_vec_locals[512] = {};\n");
+        gpu_printf("  uint64_t cf_call_args[16] = {0};\n");
+        gpu_printf("  uint cf_sp = 0;\n");
         gpu_printf("  uint pc = %u;\n  uint prev_gen = 0u;\n", begin);
         gpu_printf("  for (uint cf_i = 0; cf_i < 256u; cf_i++) cf_locals[cf_i] = cf_args[cf_i];\n");
         gpu_printf("  for (;;) {\n"
@@ -700,7 +946,7 @@ static void emit_core(const IPCore *core) {
                    "    if (gen == 0u) break;\n"
                    "    if ((uint)cf_gid >= atomic_load_explicit(&job_count[0], memory_order_relaxed)) {\n"
                    "      threadgroup_barrier(mem_flags::mem_threadgroup); continue; }\n"
-                   "    if (gen != prev_gen) { prev_gen = gen; pc = %u; "
+                   "    if (gen != prev_gen) { prev_gen = gen; pc = %u; cf_sp = 0; "
                    "for (uint cf_i = 0; cf_i < 256u; cf_i++) cf_locals[cf_i] = cf_args[cf_i]; }\n"
                    "    switch (pc) {\n", begin);
     } else if (s_ptx) {
@@ -728,49 +974,59 @@ static void emit_core(const IPCore *core) {
         gpu_printf("  uint64_t cf_locals[512] = {0};\n");
         if (s_msl)
             gpu_printf("  CfVec cf_vec_locals[512] = {};\n");
-        if (s_msl)
+        if (s_msl) {
+            gpu_printf("  uint64_t cf_call_args[16] = {0};\n");
+            gpu_printf("  uint cf_sp = 0;\n");
             gpu_printf("  for (uint cf_i = 0; cf_i < 256u; cf_i++) cf_locals[cf_i] = cf_args[cf_i];\n");
+        }
         /* MSL has no goto or labeled statements: lower the netlist to a pc
          * switch, with each node as a case. Branches assign pc instead. */
         if (s_msl) gpu_printf("  uint pc = %u;\n  for (;;) {\n    switch (pc) {\n", begin);
     }
     if (s_msl) {
         /* Group straight-line nodes into one switch case per basic block.
-         * A per-node case made every pixel iterate a 163-entry dispatcher;
-         * blocks reduce that to roughly the number of branches in the kernel. */
-        uint32_t i = begin;
-        while (i < end) {
-            uint8_t op = g_cf.nodes[i].op;
-            bool is_control = op == OP_LABEL || op == OP_JMP || op == OP_BRZ ||
-                              op == OP_BRNZ || op == OP_BR_CMP || op == OP_BR_CMP_IMM ||
-                              op == OP_BR_FCMP || op == OP_RET;
-            if (!is_control) {
-                uint32_t j = i;
-                while (j < end) {
-                    uint8_t o = g_cf.nodes[j].op;
-                    if (j > i && s_case_target[j]) break;  /* branch target starts a case */
-                    if (o == OP_LABEL || o == OP_JMP || o == OP_BRZ || o == OP_BRNZ ||
-                        o == OP_BR_CMP || o == OP_BR_CMP_IMM || o == OP_BR_FCMP || o == OP_RET)
-                        break;
-                    j++;
+         * Calls and returns are control nodes: they overwrite pc themselves. */
+        for (uint32_t c = 0; c < g_cf.core_count; c++) {
+            if (!s_emit_core[c]) continue;
+            const IPCore *cc = &g_cf.cores[c];
+            uint32_t i = cc->start_node;
+            while (i < cc->end_node && i < g_cf.node_count) {
+                uint8_t op = g_cf.nodes[i].op;
+                bool is_control = op == OP_LABEL || op == OP_JMP || op == OP_BRZ ||
+                                  op == OP_BRNZ || op == OP_BR_CMP || op == OP_BR_CMP_IMM ||
+                                  op == OP_BR_FCMP || op == OP_RET || op == OP_CORE_CALL ||
+                                  op == OP_CORE_TAIL || op == OP_CALL_IND;
+                if (!is_control) {
+                    uint32_t j = i;
+                    while (j < cc->end_node && j < g_cf.node_count) {
+                        uint8_t o = g_cf.nodes[j].op;
+                        if (j > i && s_case_target[j]) break;
+                        if (o == OP_LABEL || o == OP_JMP || o == OP_BRZ || o == OP_BRNZ ||
+                            o == OP_BR_CMP || o == OP_BR_CMP_IMM || o == OP_BR_FCMP ||
+                            o == OP_RET || o == OP_CORE_CALL || o == OP_CORE_TAIL ||
+                            o == OP_CALL_IND)
+                            break;
+                        j++;
+                    }
+                    gpu_printf("    case %u:\n", i);
+                    for (uint32_t k = i; k < j; k++) emit_node(k, &g_cf.nodes[k], name);
+                    gpu_printf("      pc = %u;\n      break;\n", j);
+                    i = j;
+                } else {
+                    gpu_printf("    case %u:\n", i);
+                    if (op != OP_RET && op != OP_CORE_TAIL)
+                        gpu_printf("      pc = %u;\n", i + 1u);
+                    emit_node(i, &g_cf.nodes[i], name);
+                    if (op != OP_RET) gpu_printf("      break;\n");
+                    i++;
                 }
-                gpu_printf("    case %u:\n", i);
-                for (uint32_t k = i; k < j; k++) emit_node(k, &g_cf.nodes[k], name);
-                gpu_printf("      pc = %u;\n      break;\n", j);
-                i = j;
-            } else {
-                gpu_printf("    case %u:\n", i);
-                if (op != OP_RET) gpu_printf("      pc = %u;\n", i + 1u);
-                emit_node(i, &g_cf.nodes[i], name);
-                if (op != OP_RET) gpu_printf("      break;\n");
-                i++;
             }
         }
     } else {
         for (uint32_t i = begin; i < end; i++) emit_node(i, &g_cf.nodes[i], name);
     }
     if (s_persistent && s_msl) {
-        gpu_printf("      default: pc = %u; break;\n", end);
+        gpu_printf("      default: pc = 0xFFFFFFFFu; break;\n");
         gpu_printf("    }\n"
                    "    if (pc >= %u) {\n"
                    "      threadgroup_barrier(mem_flags::mem_device);\n"
@@ -779,8 +1035,8 @@ static void emit_core(const IPCore *core) {
                    "      threadgroup_barrier(mem_flags::mem_device);\n"
                    "    }\n  }\n", end);
     } else if (s_msl) {
-        gpu_printf("      default: pc = %u; break;\n", end);
-        gpu_printf("    }\n    if (pc >= %u) break;\n  }\n", end);
+        gpu_printf("      default: pc = 0xFFFFFFFFu; break;\n");
+        gpu_printf("    }\n    if (pc == 0xFFFFFFFFu) break;\n  }\n");
     }
     gpu_printf("}\n\n");
 }
@@ -825,6 +1081,10 @@ void cf_gpu_emit_source(void) {
         /* 128-bit SIMD lanes. A wire holding a vector is a CfVec (two 64-bit
          * halves); lane arithmetic is done explicitly so MSL needs no native
          * vector ABI and the 8-byte device heap layout stays unchanged. */
+        gpu_printf("static inline device uchar *cf_frame(device uchar *g, uint tid,\n"
+                   "                                     uint sp, uint fsize) {\n"
+                   "  return g + %uu + (uint64_t)tid * %uu + (uint64_t)sp * fsize;\n"
+                   "}\n\n", CF_GPU_CALL_STACK_OFF, CF_GPU_FRAME_STRIDE);
         gpu_printf("struct CfVec { uint64_t u[2]; };\n"
                    "static inline CfVec cf_vspl_i32(int32_t x) {\n"
                    "  CfVec v; uint64_t b = (uint64_t)(uint32_t)x;\n"
@@ -937,15 +1197,18 @@ void cf_gpu_emit_source(void) {
                    "static inline double cf_bits_f64(uint64_t u) {\n"
                    "    union { double f; uint64_t u; } x; x.u = u; return x.f; }\n\n");
     }
-    unsigned emitted = 0;
+    for (uint32_t i = 0; i < g_cf.core_count; i++) s_emit_core[i] = false;
+    int entry = -1;
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
         if (!g_cf.cores[i].is_defined) continue;
-        if (s_kernel_filter[0] && strcmp(s_kernel_filter, g_cf.cores[i].name) != 0) continue;
-        emit_core(&g_cf.cores[i]);
-        emitted++;
+        if (s_kernel_filter[0]) {
+            if (strcmp(s_kernel_filter, g_cf.cores[i].name) == 0) { entry = (int)i; break; }
+        } else { entry = (int)i; break; }
     }
-    if (s_kernel_filter[0] && !emitted)
+    if (entry < 0)
         cf_die(0, "GPU kernel '%s' not found (check --gpu-kernel)", s_kernel_filter);
+    mark_core((uint32_t)entry);
+    emit_core(&g_cf.cores[entry]);
     s_gpu_src[s_gpu_len] = '\0';
 }
 
@@ -965,10 +1228,13 @@ void cf_gpu_emit_persistent(void) {
                "    union { float f; uint u; } x; x.f = f; return x.u; }\n"
                "static inline float cf_bits_f32(uint u) {\n"
                "    union { float f; uint u; } x; x.u = u; return x.f; }\n\n");
+    for (uint32_t i = 0; i < g_cf.core_count; i++) s_emit_core[i] = false;
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
         if (!g_cf.cores[i].is_defined) continue;
         if (s_kernel_filter[0] && strcmp(s_kernel_filter, g_cf.cores[i].name) != 0) continue;
+        mark_core(i);
         emit_core(&g_cf.cores[i]);
+        break;
     }
     s_gpu_src[s_gpu_len] = '\0';
 }

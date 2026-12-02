@@ -424,6 +424,43 @@ def main():
             else:
                 print("  [SKIP] FP probe could not be compiled")
 
+    # 5p. Unified CPU/GPU scenarios: recursion, indirect calls, SIMD, FP64 memory
+    up = os.path.join(ROOT, "tests", "unified_probe.c")
+    cases = [
+        ("05_functions_recursion_tco.c", "gcd_tail", 0, ["48", "18"], "6"),
+        ("14_core_bricks_opt.c", "fib", 0, ["15"], "610"),
+        ("13_c99_unions_goto_fnptr_macros.c", "apply_op", 16, [], "12"),
+        ("15_simd_autovec.c", "dot_i32", 17, [], "69"),
+        ("08_floats_f32_f64_fma.c", "dot_f64", 8, [], "15"),
+        ("26_struct_ternary.c", "use20", 5, [], "5315"),
+    ]
+    if shutil.which("xcrun") and os.path.exists(up):
+        exe = os.path.join(tempfile.gettempdir(), "cf_unified_probe")
+        cc = subprocess.run(["cc", "-std=c99", "-I" + os.path.join(ROOT, "include"),
+                             up, "-L" + ROOT, "-lcfabric", "-o", exe],
+                            cwd=ROOT, capture_output=True, text=True)
+        if cc.returncode == 0:
+            env = dict(os.environ); env["DYLD_LIBRARY_PATH"] = ROOT
+            for src, kern, sc, extra, expected in cases:
+                real = os.path.join(ROOT, "tests", "programs", src)
+                with tempfile.TemporaryDirectory() as td:
+                    msl = os.path.join(td, "k.metal")
+                    e = run([CF, "--gpu=metal", "--gpu-kernel=" + kern, real, "-o", msl])
+                    if e.returncode != 0:
+                        print(f"  [FAIL] {kern}: MSL emission failed")
+                        fails += 1
+                        continue
+                    got = subprocess.run([exe, real, msl, kern, "gpu", str(sc)] + extra,
+                                         cwd=ROOT, capture_output=True, text=True,
+                                         env=env, timeout=120)
+                    ok = got.returncode == 0 and got.stdout.strip() == expected
+                    print(f"  [{'PASS' if ok else 'FAIL'}] {kern} -> {expected}")
+                    if not ok:
+                        print(f"         out={got.stdout[:200]!r} err={got.stderr[:200]!r}")
+                        fails += 1
+        else:
+            print("  [SKIP] unified probe could not be compiled")
+
     # 6. Launcher fails cleanly without vendor drivers
     fixture = os.path.join(ROOT, "tests", "gpu_launch_probe.c")
     if os.path.exists(fixture):

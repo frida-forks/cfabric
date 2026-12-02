@@ -66,9 +66,12 @@ backends), `ARG`, `LABEL/JMP/BRZ/BRNZ/BR_CMP/BR_CMP_IMM`, `FFLOP_RD/WR`,
 `DSP_*` fused ops (C-like backends only). PTX still accepts only 64-bit loads
 and integer ops; FP and narrow loads are diagnosed there.
 
-Everything else — calls, externs, string addresses, SIMD, bare-metal
-intrinsics — is rejected with a diagnostic naming the op, node and core. This
-is deliberate: a silent miscompile would be worse than a rejected program.
+Metal additionally lowers device-side calls and recursion (an explicit frame
+stack in the per-thread region), indirect calls (function pointers encoded as
+core id + 1), 128-bit SIMD lanes, `POPCNT`/`CTZ`, and FP64 memory (raw IEEE
+bits converted to/from the FP32 lanes that Metal can compute). PTX/HIP still
+reject calls, SIMD and FP memory with a diagnostic naming the op, node and
+core. String addresses and bare-metal intrinsics remain unsupported everywhere.
 
 ### Running a kernel from the CLI
 
@@ -211,25 +214,25 @@ should any of this be considered production-ready.
 `malloc`/`free` in device code are lowered to a static bump allocator in the
 device globals buffer (atomic offset counter; `free` is a no-op). The compiler
 itself stays zero-malloc — this is device memory, and the CLI reserves a 1 MiB
-heap region next to the program's data arena. `prime_sieve(100)` returns 25 on both CPU and GPU. `STACK_ADDR` is lowered to
-a per-thread private frame carved from the same buffer (8 KiB stride per
-thread, sized by `cf_gpu_device_extra_bytes()`), so kernels with local arrays
-work: `checksum_chain(16)` returns 1222 on both CPU and GPU.
+heap region next to the program's data arena. `prime_sieve(100)` returns 25 on
+both CPU and GPU. `STACK_ADDR` is lowered to a per-thread private frame carved
+from the same buffer (64 KiB stride per thread, sized by
+`cf_gpu_device_extra_bytes()`); the upper half holds call frames, so local
+arrays and recursion work in the same kernel. `checksum_chain(16)` returns 1222
+and `fib(15)` returns 610 on both CPU and GPU.
 
-Known gap: MSL does not support `double`, so FP64 kernels (e.g. `fp_mac` in the
-same file) cannot be emitted to Metal. FP32 is supported. A missing
-`--gpu-kernel` name is now a diagnostic rather than an empty module.
+MSL has no `double`, so scalar FP64 values and FP64 memory are lowered to FP32
+with a documented precision loss. `fp_mac(2,3,4,5)` and `dot_f64` match the CPU
+on the exercise values. A missing `--gpu-kernel` name is a diagnostic rather
+than an empty module.
 
 ## Corpus survey
 
 `make bench-gpu-all-kernels` attempts every function in `tests/programs/`:
-emit MSL, compile it offline, then compare a CPU call with a GPU launch using
-zeroed arguments. On this machine **16 of 53 kernels are fully verified**
-(including `poly_mac`, `classify`, `mandel_iter`, `ternary`, `chain`, `fact`,
-`sum_rec` and `licm_sum`). A mismatch often reflects host/device global state
-or pointer values rather than a bad kernel; timeouts are loop-carried kernels
-called with zero arguments.
-
-The remaining blockers, by frequency: extern calls with no device equivalent
-(`malloc`), `double` (MSL has no FP64), SIMD vector ops, stack-frame addresses
-for local arrays, and device-side function calls.
+emit MSL, compile it offline, then compare a CPU call with a GPU launch. The
+`tests/unified_probe.c` scenario table passes pointer/struct arguments and
+copies initialized globals into the device buffer so both sides see identical
+state. On this machine **all 53 kernels are fully verified**, including
+recursion (`fib`, `gcd_tail`, `sum_tail`), indirect calls (`apply_op`), SIMD
+dot/saxpy kernels, FP64 memory (`dot3`, `dot_f64`, `out_helper`) and local-array
+kernels (`nested`, `checksum_chain`).

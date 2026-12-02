@@ -16,6 +16,11 @@ CF = os.path.join(ROOT, "cfabric")
 # kernel -> (scenario id, extra integer arguments). See tests/unified_probe.c.
 SCENARIOS = {
     "02_mux_and_ternary.c:collatz_steps": (0, ["27"]),
+    "05_functions_recursion_tco.c:is_even": (0, ["10"]),
+    "05_functions_recursion_tco.c:is_odd": (0, ["7"]),
+    "05_functions_recursion_tco.c:gcd_tail": (0, ["48", "18"]),
+    "05_functions_recursion_tco.c:sum_tail": (0, ["10", "0"]),
+    "14_core_bricks_opt.c:fib": (0, ["15"]),
     "06_pointers_and_addr_taken.c:swap_i32": (1, []),
     "06_pointers_and_addr_taken.c:inc_param": (2, ["7"]),
     "07_structs_enums_typedef.c:dot3": (7, []),

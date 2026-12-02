@@ -169,7 +169,8 @@ static void setup_scenario(int sc, int argc, char **argv, bool gpu,
         }
         break;
     case 16: /* apply_op(fnptr, x, y): core id + 1 on device */
-        if (gpu) g_args[0] = 1;  /* op_add is core 0 */
+        g_args[0] = 1;  /* op_add is core 0; CPU call uses the real fn ptr */
+        g_args[1] = 7; g_args[2] = 5;
         break;
     case 19: /* saxpy_f32(float a, const float *x, float *y, int n) */
         for (i = 0; i < 8; i++) {
