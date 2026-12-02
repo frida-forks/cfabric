@@ -352,6 +352,16 @@ def differential_cases():
         + [f"static inline int value{i}(void) {{ return {i}; }}" for i in range(1100)]
         + ['int main(void) { printf("%d\\n", value0() + value1099()); return 0; }'])
 
+    out["zero_prefixed_octal_escape"] = r"""
+        #include <stdio.h>
+        int main(void) {
+            unsigned char bytes[] = "\0012\000\0377";
+            printf("%d %d %d %d %d %d %zu\n", '\0', '\001', '\077', bytes[0],
+                   bytes[2], bytes[3], sizeof(bytes));
+            return 0;
+        }
+    """
+
     out["universal_string_escapes"] = r"""
         #include <stdio.h>
         #define GLYPH "\u25EF"

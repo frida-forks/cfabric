@@ -1992,7 +1992,6 @@ static int parse_escape(const char **pp, uint32_t line) {
     case 'n':  val = '\n'; break;
     case 'r':  val = '\r'; break;
     case 't':  val = '\t'; break;
-    case '0':  val = '\0'; break;
     case '\\': val = '\\'; break;
     case '\'': val = '\''; break;
     case '"':  val = '"';  break;
