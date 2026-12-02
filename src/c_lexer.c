@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/tcp.h>
@@ -977,6 +978,9 @@ static bool inject_virtual_header(CfStr hdr) {
         if (!s_vhdr_seen[0]) {
             s_vhdr_seen[0] = 1;
             inject_integer_literals();
+#ifdef PATH_MAX
+            DEFINE_HOST_INT(PATH_MAX);
+#endif
             DEFINE_MACRO("offsetof", "__builtin_offsetof");
             DEFINE_MACRO("INT8_MIN",   "(-128)");
             DEFINE_MACRO("INT8_MAX",   "127");
