@@ -20,7 +20,7 @@
 #define MAX_NODES         65534     /* 64K-2 netlist nodes (u16 before WIRE_NONE) */
 #define MAX_CONSTS        32768     /* 32K 64-bit constants (int64 / f64 / f32) */
 #define STR_POOL_SIZE     131072    /* 128 KB string literals */
-#define MAX_CORES         1024       /* Up to 1024 C functions (IP Cores) */
+#define MAX_CORES         4096       /* Up to 4096 C functions (IP Cores) */
 #define MAX_LABELS        16384     /* Control-flow labels */
 #define MAX_USER_LABELS   64        /* Named labels in one function */
 #define MAX_FIXUPS        16384     /* Forward branch/call patch entries */
