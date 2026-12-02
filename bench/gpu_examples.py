@@ -26,7 +26,11 @@ def run(args, env=None):
 
 
 def main():
-    examples = sorted(glob.glob(os.path.join(ROOT, "examples", "gpu", "*.c")))
+    # gpu_ppm.c is a host harness, and mandelbrot uses a globals buffer much
+    # larger than the fixed harness buffer (it is checked via PPM comparison).
+    skip = {"gpu_ppm.c", "mandelbrot.c"}
+    examples = sorted(p for p in glob.glob(os.path.join(ROOT, "examples", "gpu", "*.c"))
+                      if os.path.basename(p) not in skip)
     if not os.path.exists(CF) or not shutil.which("xcrun") or not examples:
         print("SKIP: cfabric, xcrun or examples/gpu unavailable")
         return 0

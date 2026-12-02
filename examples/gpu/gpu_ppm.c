@@ -1,4 +1,4 @@
-/* Harness for examples/gpu/*.c: launch the generated kernel on Apple Metal and
+/* Host harness: launch the generated kernel on Apple Metal and
  * write the device globals buffer out as a PPM image.
  * Usage: gpu_ppm <kernel.metal> <W> <H> <out.ppm> */
 #include "cfabric.h"
