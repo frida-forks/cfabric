@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <inttypes.h>
+#include <netdb.h>
 #include <pthread.h>
 #include <pwd.h>
 #include <semaphore.h>
@@ -195,7 +196,8 @@ static void macro_index_insert(uint32_t idx) {
     s_macro_head[b] = (int32_t)idx + 1;
 }
 enum {
-    VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_IOCTL, VH_GRP, VH_COUNT
+    VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_IOCTL, VH_GRP,
+    VH_NETDB, VH_COUNT
 };
 static uint8_t  s_vhdr_seen[VH_COUNT]; /* prevent duplicate virtual header injection */
 
@@ -1101,6 +1103,34 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern in_addr_t inet_addr(const char *);\n"
                 "extern int inet_pton(int, const char *, void *);\n"
                 "extern const char *inet_ntop(int, const void *, char *, socklen_t);\n"
+            );
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("netdb.h"))) {
+        if (!s_vhdr_seen[VH_NETDB]) {
+            s_vhdr_seen[VH_NETDB] = 1;
+            inject_inet();
+            HostField addresses[] = {
+                HOST_FIELD(addrinfo, ai_flags), HOST_FIELD(addrinfo, ai_family),
+                HOST_FIELD(addrinfo, ai_socktype), HOST_FIELD(addrinfo, ai_protocol),
+                HOST_TYPED(addrinfo, ai_addrlen, socklen_t), HOST_TYPED(addrinfo, ai_addr, struct sockaddr *),
+                HOST_TYPED(addrinfo, ai_canonname, char *), HOST_TYPED(addrinfo, ai_next, struct addrinfo *),
+            };
+            EMIT_HOST_STRUCT(addrinfo, addresses);
+            HostField services[] = {
+                HOST_TYPED(servent, s_name, char *), HOST_TYPED(servent, s_aliases, char **),
+                HOST_FIELD(servent, s_port), HOST_TYPED(servent, s_proto, char *),
+            };
+            EMIT_HOST_STRUCT(servent, services);
+            DEFINE_HOST_INT(AI_PASSIVE);
+            DEFINE_HOST_INT(AI_CANONNAME);
+            DEFINE_HOST_INT(AI_NUMERICHOST);
+            DEFINE_HOST_INT(AI_NUMERICSERV);
+            pp_emit_str(
+                "extern int getaddrinfo(const char *, const char *, const struct addrinfo *, struct addrinfo **);\n"
+                "extern void freeaddrinfo(struct addrinfo *);\n"
+                "extern const char *gai_strerror(int);\n"
+                "extern struct servent *getservbyname(const char *, const char *);\n"
+                "extern struct servent *getservbyport(int, const char *);\n"
             );
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("unistd.h"))) {
