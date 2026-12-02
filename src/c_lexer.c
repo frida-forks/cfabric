@@ -1078,6 +1078,9 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern int system(const char *);\n"
                 "extern int mkdir(const char *, unsigned int);\n"
             );
+#if defined(__APPLE__) || __GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 36)
+            pp_emit_str("extern uint32_t arc4random_uniform(uint32_t);\n");
+#endif
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("string.h"))) {
         if (!s_vhdr_seen[4]) {
