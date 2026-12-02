@@ -1897,12 +1897,7 @@ static LVal synth_compound_literal(CType type);
 static LVal function_name_literal(void) {
     uint32_t len = (uint32_t)strlen(s_cur_core->name) + 1;
     uint32_t *saved = &s_func_name_literal[s_cur_core_id];
-    if (!*saved) {
-        if (len > STR_POOL_SIZE - g_cf.str_used) cf_die((int)cur_line(), "string pool overflow");
-        *saved = g_cf.str_used + 1;
-        memcpy(g_cf.str_pool + g_cf.str_used, s_cur_core->name, len);
-        g_cf.str_used += len;
-    }
+    if (!*saved) *saved = cf_store_literal(s_cur_core->name, len) + 1;
     uint16_t addr = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
                               (int32_t)(*saved - 1));
     CType array = make_type(TY_I8);

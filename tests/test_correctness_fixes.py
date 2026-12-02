@@ -296,6 +296,13 @@ suffix %s %c\n", TEXT, symbol);
         }
     """
 
+    strings = ",\n".join(f'"{i:02d}{"x" * 4000}"' for i in range(40))
+    out["large_string_pool"] = (
+        "static const char *table[] = {\n" + strings + "\n};\n"
+        "int main(void) { return table[0][0] != '0' || table[39][0] != '3' ||\n"
+        "    table[39][1] != '9' || table[39][4001] != 'x' || table[39][4002] != 0; }\n"
+    )
+
     out["flexible_array"] = """
         #include <stdio.h>
         #include <stdlib.h>

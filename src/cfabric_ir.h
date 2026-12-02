@@ -18,7 +18,6 @@
 
 /* --- Static Table Capacities --- */
 #define MAX_NODES         65534     /* 64K-2 netlist nodes (u16 before WIRE_NONE) */
-#define STR_POOL_SIZE     131072    /* 128 KB string literals */
 #define MAX_CORES         4096       /* Up to 4096 C functions (IP Cores) */
 #define MAX_LABELS        16384     /* Control-flow labels */
 #define MAX_USER_LABELS   64        /* Named labels in one function */
@@ -658,7 +657,7 @@ typedef struct {
     uint32_t node_count;
     int64_t  *consts;
     uint32_t const_count;
-    char     str_pool[STR_POOL_SIZE];
+    char     *str_pool;
     uint32_t str_used;
     uint32_t label_count;
 
@@ -817,6 +816,7 @@ int64_t  cf_now_ns(void);
 void     cf_die(int line, const char *fmt, ...);
 void     cf_add_include_dir(const char *dir);
 uint32_t cf_add_const(int64_t value);
+uint32_t cf_store_literal(const void *data, size_t length);
 void    *cf_resolve_extern(const char *name);
 
 /* --- Parallel-region safety predicates (shared by c_synth.c and opt.c) ---

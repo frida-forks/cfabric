@@ -2666,6 +2666,24 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
 /* ============================================================================
  * C99 Tokenizer
  * ============================================================================ */
+uint32_t cf_store_literal(const void *data, size_t length) {
+    static size_t capacity;
+    uint32_t offset = g_cf.str_used;
+    if (length > INT32_MAX - offset) cf_die(0, "literal pool overflow");
+    size_t required = offset + length;
+    if (required > capacity) {
+        size_t next = capacity ? capacity * 2 : 4096;
+        if (next < required || next > INT32_MAX) next = required;
+        char *pool = realloc(g_cf.str_pool, next);
+        if (!pool) cf_die(0, "cannot grow literal pool");
+        g_cf.str_pool = pool;
+        capacity = next;
+    }
+    memcpy(g_cf.str_pool + offset, data, length);
+    g_cf.str_used = (uint32_t)required;
+    return offset;
+}
+
 static void emit_tok(uint16_t kind, uint16_t len, uint32_t line, int64_t val) {
     static size_t capacity;
     if (g_cf.tok_count == capacity) {
@@ -2921,9 +2939,7 @@ void cf_lex_and_preprocess(const char *src) {
              * diagnostics here, so a single '?' keeps it usable without
              * threading a file name through the preprocessor. */
             if (len == 8 && memcmp(st, "__FILE__", 8) == 0) {
-                uint32_t off = g_cf.str_used;
-                g_cf.str_pool[g_cf.str_used++] = '?';
-                g_cf.str_pool[g_cf.str_used++] = '\0';
+                uint32_t off = cf_store_literal("?", 2);
                 emit_tok(TOK_STR, 1, line, (int64_t)off);
                 continue;
             }
@@ -2970,12 +2986,8 @@ void cf_lex_and_preprocess(const char *src) {
             }
             if (is_float) {
                 if ((*p == 'l' || *p == 'L') && cf_uses_arm_quad()) {
-                    if (g_cf.str_used + sizeof(long double) > STR_POOL_SIZE)
-                        cf_die((int)line, "floating literal pool overflow");
                     long double value = strtold(st, NULL);
-                    uint32_t offset = g_cf.str_used;
-                    memcpy(g_cf.str_pool + offset, &value, sizeof(value));
-                    g_cf.str_used += sizeof(value);
+                    uint32_t offset = cf_store_literal(&value, sizeof(value));
                     emit_tok(TOK_FLOAT, TOKEN_FLOAT128, line, offset);
                     p++;
                     continue;
@@ -3047,11 +3059,7 @@ void cf_lex_and_preprocess(const char *src) {
                         if (*p == '\n') line++;
                         bytes[0] = *p++;
                     }
-                    if (g_cf.str_used + len >= STR_POOL_SIZE) {
-                        cf_die((int)line, "string literal pool overflow");
-                    }
-                    memcpy(g_cf.str_pool + g_cf.str_used, bytes, len);
-                    g_cf.str_used += len;
+                    cf_store_literal(bytes, len);
                 }
                 if (*p != '"') {
                     cf_die((int)line, "unterminated string literal");
@@ -3071,8 +3079,7 @@ void cf_lex_and_preprocess(const char *src) {
             }
             uint32_t slen = g_cf.str_used - off;
             if (slen > UINT16_MAX) cf_die((int)line, "string literal exceeds %u bytes", (unsigned)UINT16_MAX);
-            if (g_cf.str_used == STR_POOL_SIZE) cf_die((int)line, "string literal pool overflow");
-            g_cf.str_pool[g_cf.str_used++] = '\0';
+            cf_store_literal("", 1);
             emit_tok(TOK_STR, (uint16_t)slen, line, (int64_t)off);
             continue;
         }
