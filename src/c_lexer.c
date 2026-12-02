@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -190,7 +191,8 @@ static void macro_index_insert(uint32_t idx) {
     s_macro_next[idx] = s_macro_head[b];
     s_macro_head[b] = (int32_t)idx + 1;
 }
-static uint8_t  s_vhdr_seen[34]; /* prevent duplicate virtual header injection */
+enum { VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_COUNT };
+static uint8_t  s_vhdr_seen[VH_COUNT]; /* prevent duplicate virtual header injection */
 
 /* ---- pp_buf line -> original source line ----------------------------------
  * The preprocessor inlines #include bodies and virtual <stdio.h>-style headers
@@ -452,8 +454,8 @@ static void inject_sys_types(void) {
 }
 
 static void inject_termios(void) {
-    if (s_vhdr_seen[31]) return;
-    s_vhdr_seen[31] = 1;
+    if (s_vhdr_seen[VH_TERMIOS]) return;
+    s_vhdr_seen[VH_TERMIOS] = 1;
     char text[128];
     snprintf(text, sizeof(text),
              "typedef uint%zu_t cc_t;\ntypedef uint%zu_t speed_t;\ntypedef uint%zu_t tcflag_t;\n",
@@ -532,8 +534,8 @@ static void inject_select(void) {
 }
 
 static void inject_socket(void) {
-    if (s_vhdr_seen[33]) return;
-    s_vhdr_seen[33] = 1;
+    if (s_vhdr_seen[VH_SOCKET]) return;
+    s_vhdr_seen[VH_SOCKET] = 1;
     inject_sys_types();
     char text[96];
     snprintf(text, sizeof(text), "typedef %sint%zu_t socklen_t;\ntypedef uint%zu_t sa_family_t;\n",
@@ -591,6 +593,37 @@ static void inject_socket(void) {
         "extern ssize_t recv(int, void *, size_t, int);\n"
         "extern ssize_t sendto(int, const void *, size_t, int, const struct sockaddr *, socklen_t);\n"
         "extern ssize_t recvfrom(int, void *, size_t, int, struct sockaddr *, socklen_t *);\n"
+    );
+}
+
+static void inject_inet(void) {
+    if (s_vhdr_seen[VH_INET]) return;
+    s_vhdr_seen[VH_INET] = 1;
+    inject_socket();
+    pp_emit_str("typedef uint16_t in_port_t;\ntypedef uint32_t in_addr_t;\n");
+    HostField address[] = { HOST_TYPED(in_addr, s_addr, in_addr_t) };
+    EMIT_HOST_STRUCT(in_addr, address);
+    HostField endpoint[] = {
+#ifdef __APPLE__
+        HOST_FIELD(sockaddr_in, sin_len),
+#endif
+        HOST_TYPED(sockaddr_in, sin_family, sa_family_t),
+        HOST_TYPED(sockaddr_in, sin_port, in_port_t), HOST_NESTED(sockaddr_in, sin_addr, in_addr),
+    };
+    EMIT_HOST_STRUCT(sockaddr_in, endpoint);
+    DEFINE_HOST_INT(IPPROTO_IP);
+    DEFINE_HOST_INT(IPPROTO_TCP);
+    DEFINE_HOST_INT(IPPROTO_UDP);
+    DEFINE_HOST_INT(IPPROTO_IPV6);
+    DEFINE_MACRO("INADDR_ANY", STRINGIFY_HOST(INADDR_ANY));
+    DEFINE_MACRO("INADDR_LOOPBACK", STRINGIFY_HOST(INADDR_LOOPBACK));
+    DEFINE_MACRO("INADDR_BROADCAST", STRINGIFY_HOST(INADDR_BROADCAST));
+    DEFINE_MACRO("INADDR_NONE", STRINGIFY_HOST(INADDR_NONE));
+    pp_emit_str(
+        "extern uint32_t htonl(uint32_t);\n"
+        "extern uint16_t htons(uint16_t);\n"
+        "extern uint32_t ntohl(uint32_t);\n"
+        "extern uint16_t ntohs(uint16_t);\n"
     );
 }
 
@@ -1041,6 +1074,18 @@ static void inject_virtual_header(CfStr hdr) {
         inject_termios();
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/socket.h"))) {
         inject_socket();
+    } else if (cf_str_eq(hdr, CF_STR_LIT("netinet/in.h"))) {
+        inject_inet();
+    } else if (cf_str_eq(hdr, CF_STR_LIT("arpa/inet.h"))) {
+        if (!s_vhdr_seen[VH_ARPA_INET]) {
+            s_vhdr_seen[VH_ARPA_INET] = 1;
+            inject_inet();
+            pp_emit_str(
+                "extern in_addr_t inet_addr(const char *);\n"
+                "extern int inet_pton(int, const char *, void *);\n"
+                "extern const char *inet_ntop(int, const void *, char *, socklen_t);\n"
+            );
+        }
     } else if (cf_str_eq(hdr, CF_STR_LIT("unistd.h"))) {
         if (!s_vhdr_seen[8]) {
             s_vhdr_seen[8] = 1;
@@ -1263,8 +1308,8 @@ static void inject_virtual_header(CfStr hdr) {
             pp_emit_str("extern int gettimeofday(struct timeval *, void *);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/resource.h"))) {
-        if (!s_vhdr_seen[32]) {
-            s_vhdr_seen[32] = 1;
+        if (!s_vhdr_seen[VH_RESOURCE]) {
+            s_vhdr_seen[VH_RESOURCE] = 1;
             char text[64];
             snprintf(text, sizeof(text), "typedef uint%zu_t rlim_t;\n", 8 * sizeof(rlim_t));
             pp_emit_str(text);
