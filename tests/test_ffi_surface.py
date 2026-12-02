@@ -106,7 +106,7 @@ def main():
                    "#include <unistd.h>", "#include <pwd.h>", "#include <fcntl.h>",
                    "#include <sys/stat.h>", "#include <dirent.h>",
                    "#include <sys/time.h>", "#include <sys/mman.h>", "#include <sys/file.h>",
-                   "#include <sys/utsname.h>",
+                   "#include <sys/utsname.h>", "#include <sys/resource.h>",
                    "#include <dlfcn.h>", "#include <pthread.h>",
                    "#include <sys/wait.h>", "#include <setjmp.h>", "#include <signal.h>",
                    "#include <semaphore.h>", "#include <termios.h>", "#include <wchar.h>"]

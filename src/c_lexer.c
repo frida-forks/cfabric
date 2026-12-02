@@ -26,6 +26,7 @@
 #include <unistd.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -188,7 +189,7 @@ static void macro_index_insert(uint32_t idx) {
     s_macro_next[idx] = s_macro_head[b];
     s_macro_head[b] = (int32_t)idx + 1;
 }
-static uint8_t  s_vhdr_seen[32]; /* prevent duplicate virtual header injection */
+static uint8_t  s_vhdr_seen[33]; /* prevent duplicate virtual header injection */
 
 /* ---- pp_buf line -> original source line ----------------------------------
  * The preprocessor inlines #include bodies and virtual <stdio.h>-style headers
@@ -1192,6 +1193,27 @@ static void inject_virtual_header(CfStr hdr) {
             HostField zone[] = { HOST_FIELD(timezone, tz_minuteswest), HOST_FIELD(timezone, tz_dsttime) };
             EMIT_HOST_STRUCT(timezone, zone);
             pp_emit_str("extern int gettimeofday(struct timeval *, void *);\n");
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("sys/resource.h"))) {
+        if (!s_vhdr_seen[32]) {
+            s_vhdr_seen[32] = 1;
+            char text[64];
+            snprintf(text, sizeof(text), "typedef uint%zu_t rlim_t;\n", 8 * sizeof(rlim_t));
+            pp_emit_str(text);
+            HostField fields[] = {
+                HOST_TYPED(rlimit, rlim_cur, rlim_t), HOST_TYPED(rlimit, rlim_max, rlim_t),
+            };
+            EMIT_HOST_STRUCT(rlimit, fields);
+            DEFINE_HOST_INT(RLIMIT_CORE);
+            DEFINE_HOST_INT(RLIMIT_NOFILE);
+            DEFINE_HOST_INT(RLIMIT_STACK);
+#ifdef RLIMIT_NPROC
+            DEFINE_HOST_INT(RLIMIT_NPROC);
+#endif
+            snprintf(text, sizeof(text), "((rlim_t)%" PRIuMAX "ULL)", (uintmax_t)RLIM_INFINITY);
+            define_macro(CF_STR_LIT("RLIM_INFINITY"), cf_str_cstr(text), NULL, -1, false, false);
+            pp_emit_str("extern int getrlimit(int, struct rlimit *);\n"
+                        "extern int setrlimit(int, const struct rlimit *);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/file.h"))) {
         if (!s_vhdr_seen[26]) {
