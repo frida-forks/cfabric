@@ -1,0 +1,386 @@
+/* Native ARM64 Mach-O serialization. The section contents and fixups are
+ * already available from the emitter, so only the system linker is needed. */
+#include <mach-o/arm64/reloc.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <mach-o/reloc.h>
+#include <mach/vm_prot.h>
+
+enum {
+    M_TEXT, M_CONST, M_DATA, M_TLV, M_TLS, M_BSS, M_SECTION_COUNT
+};
+
+typedef struct {
+    struct section_64 header;
+    uint8_t *contents;
+    size_t contents_cap;
+    struct relocation_info *relocs;
+    size_t reloc_cap;
+} MachSection;
+
+typedef struct {
+    MachSection sections[M_SECTION_COUNT];
+    MachSection *current;
+    struct nlist_64 *symbols;
+    uint32_t *symbol_index;
+    uint32_t symbol_count;
+    uint32_t index_cap;
+    char *strings;
+    size_t strings_cap;
+    uint32_t strings_size;
+} MachObject;
+
+static void *macho_reserve(void *old, size_t *capacity, size_t count, size_t item_size) {
+    if (count <= *capacity) return old;
+    if (count > SIZE_MAX / item_size) cf_die(0, "native object buffer overflow");
+    size_t next = *capacity ? *capacity : 256;
+    while (next < count && next <= (SIZE_MAX / item_size) / 2) next *= 2;
+    if (next < count) next = count;
+    void *result = realloc(old, next * item_size);
+    if (!result) cf_die(0, "cannot allocate native object buffer");
+    *capacity = next;
+    return result;
+}
+
+static uint32_t macho_symbol(MachObject *obj, const char *prefix, const char *name) {
+    size_t prefix_len = strlen(prefix), name_len = strlen(name);
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < prefix_len; i++) hash = (hash ^ (uint8_t)prefix[i]) * 16777619u;
+    for (size_t i = 0; i < name_len; i++) hash = (hash ^ (uint8_t)name[i]) * 16777619u;
+    uint32_t slot = hash & (obj->index_cap - 1);
+    while (obj->symbol_index[slot]) {
+        uint32_t id = obj->symbol_index[slot] - 1;
+        const char *key = obj->strings + obj->symbols[id].n_un.n_strx;
+        if (!strncmp(key, prefix, prefix_len) && !strcmp(key + prefix_len, name)) return id;
+        slot = (slot + 1) & (obj->index_cap - 1);
+    }
+    uint32_t offset = obj->strings_size;
+    obj->strings_size += prefix_len + name_len + 1;
+    obj->strings = macho_reserve(obj->strings, &obj->strings_cap, obj->strings_size, 1);
+    memcpy(obj->strings + offset, prefix, prefix_len);
+    memcpy(obj->strings + offset + prefix_len, name, name_len + 1);
+    uint32_t id = obj->symbol_count++;
+    obj->symbol_index[slot] = id + 1;
+    obj->symbols[id] = (struct nlist_64){ .n_un.n_strx = offset, .n_type = N_UNDF | N_EXT };
+    return id;
+}
+
+static void macho_define(MachObject *obj, const char *prefix, const char *name, unsigned section,
+                         uint32_t offset, bool external, bool weak, uint8_t visibility) {
+    struct nlist_64 *sym = &obj->symbols[macho_symbol(obj, prefix, name)];
+    /* A raw assembler label can collide with a definition. Keep the same
+     * type bits when an undefined reference later names this symbol. */
+    sym->n_type = N_SECT | (external ? N_EXT : 0);
+    if (external && (visibility == VIS_HIDDEN || visibility == VIS_INTERNAL)) sym->n_type |= N_PEXT;
+    sym->n_sect = section + 1;
+    sym->n_desc = external && weak ? N_WEAK_DEF : 0;
+    sym->n_value = offset;
+}
+
+static uint32_t macho_reference(MachObject *obj, ArmSymbolRef target) {
+    uint32_t id = macho_symbol(obj, target.prefix, target.name);
+    struct nlist_64 *sym = &obj->symbols[id];
+    if (target.external) {
+        const ExternFn *external = target.external;
+        if (external->visibility == VIS_HIDDEN || external->visibility == VIS_INTERNAL)
+            sym->n_type |= N_PEXT | N_EXT;
+        if (!sym->n_sect && external->weak &&
+            cf_synth_find_symbol(SYM_CORE, cf_str_cstr(external->name)) < 0 &&
+            cf_synth_find_symbol(SYM_GLOBAL, cf_str_cstr(external->name)) < 0)
+            sym->n_desc |= N_WEAK_REF;
+    }
+    return id;
+}
+
+static void macho_reloc(MachSection *section, uint32_t offset, uint32_t symbol,
+                       unsigned type, unsigned length, bool pcrel) {
+    uint32_t i = section->header.nreloc++;
+    section->relocs = macho_reserve(section->relocs, &section->reloc_cap, i + 1, sizeof(*section->relocs));
+    section->relocs[i] = (struct relocation_info){
+        .r_address = offset, .r_symbolnum = symbol, .r_pcrel = pcrel, .r_length = length,
+        .r_extern = type != ARM64_RELOC_ADDEND, .r_type = type,
+    };
+}
+
+static void macho_address_reloc(MachSection *section, uint32_t offset, uint32_t symbol,
+                               uint32_t addend, unsigned type, bool pcrel) {
+    macho_reloc(section, offset, symbol, type, 2, pcrel);
+    /* Relocs are written in reverse order; each ADDEND precedes its fixup. */
+    if (addend) macho_reloc(section, offset, addend, ARM64_RELOC_ADDEND, 2, false);
+}
+
+static void macho_code_relocs(MachObject *obj) {
+    MachSection *text = &obj->sections[M_TEXT];
+    for (uint32_t i = 0; i < s_reloc_count; i++) {
+        const ArmReloc *reloc = &s_relocs[i];
+        char local[32];
+        bool got;
+        ArmSymbolRef target = arm_reloc_symbol(reloc, local, &got);
+        uint32_t symbol = macho_reference(obj, target), off = reloc->offset;
+        bool tls = reloc->kind == RELOC_TLS || reloc->kind == RELOC_EXTERN_TLS;
+        if (got || tls) {
+            uint32_t rd = reloc->reg;
+            uint32_t load = 0xF9400000u | (rd << 5) | rd;
+            memcpy(text->contents + off + 4, &load, sizeof(load));
+        }
+        macho_address_reloc(text, off, symbol, (uint32_t)target.addend,
+                            tls ? ARM64_RELOC_TLVP_LOAD_PAGE21 :
+                            got ? ARM64_RELOC_GOT_LOAD_PAGE21 : ARM64_RELOC_PAGE21, true);
+        macho_address_reloc(text, off + 4, symbol, (uint32_t)target.addend,
+                            tls ? ARM64_RELOC_TLVP_LOAD_PAGEOFF12 :
+                            got ? ARM64_RELOC_GOT_LOAD_PAGEOFF12 : ARM64_RELOC_PAGEOFF12, false);
+    }
+}
+
+static void macho_append(MachSection *section, const void *bytes, uint32_t count) {
+    uint32_t offset = (uint32_t)section->header.size;
+    section->header.size += count;
+    if (section->header.flags == S_ZEROFILL || count == 0) return;
+    section->contents = macho_reserve(section->contents, &section->contents_cap, section->header.size, 1);
+    uint8_t *dst = section->contents + offset;
+    if (bytes) memcpy(dst, bytes, count);
+    else memset(dst, 0, count);
+}
+
+static void macho_align(MachSection *section, uint32_t alignment) {
+    uint32_t power = 0;
+    while ((1u << power) < alignment) power++;
+    if (power > section->header.align) section->header.align = power;
+    macho_append(section, NULL, (0u - (uint32_t)section->header.size) & (alignment - 1));
+}
+
+static void macho_pointer(MachSection *section, uint32_t symbol, uint64_t addend) {
+    macho_reloc(section, (uint32_t)section->header.size, symbol, ARM64_RELOC_UNSIGNED, 3, false);
+    macho_append(section, &addend, sizeof(addend));
+}
+
+static void macho_global_begin(void *ctx, const GlobalVar *var, bool initialized) {
+    MachObject *obj = ctx;
+    unsigned id = (unsigned)(var - g_cf.globals);
+    char local[32];
+    const char *prefix;
+    const char *name = object_global_name(id, local, &prefix);
+    unsigned section = initialized ? M_DATA : M_BSS;
+    if (var->thread_local) {
+        MachSection *tlv = &obj->sections[M_TLV];
+        macho_align(tlv, 8);
+        macho_define(obj, prefix, name, M_TLV, (uint32_t)tlv->header.size,
+                     !var->is_static, var->weak, var->visibility);
+        macho_pointer(tlv, macho_symbol(obj, "", "__tlv_bootstrap"), 0);
+        macho_append(tlv, NULL, 8);
+        snprintf(local, sizeof(local), "lcf_tls_init_%u", id);
+        macho_pointer(tlv, macho_symbol(obj, "", local), 0);
+        section = M_TLS;
+        name = local;
+        prefix = "";
+    }
+    obj->current = &obj->sections[section];
+    macho_align(obj->current, var->alignment ? (unsigned)var->alignment : cf_type_align(var->type));
+    bool external = !var->thread_local && !var->is_static;
+    macho_define(obj, prefix, name, section, (uint32_t)obj->current->header.size,
+                 external, external && var->weak, external ? var->visibility : VIS_DEFAULT);
+}
+
+static void macho_global_zeros(void *ctx, uint32_t count) {
+    MachObject *obj = ctx;
+    macho_append(obj->current, NULL, count);
+}
+
+static void macho_global_bytes(void *ctx, const uint8_t *bytes, uint32_t count) {
+    MachObject *obj = ctx;
+    macho_append(obj->current, bytes, count);
+}
+
+static void macho_global_pointer(void *ctx, const GlobalInit *init) {
+    MachObject *obj = ctx;
+    char local[32];
+    ArmSymbolRef symbol = pointer_init_symbol(init, local);
+    macho_pointer(obj->current, macho_reference(obj, symbol), (uint64_t)symbol.addend);
+}
+
+static const ArmGlobalWriter macho_global_writer = {
+    macho_global_begin, macho_global_zeros, macho_global_bytes, macho_global_pointer, NULL,
+};
+
+static uint32_t macho_min_version(void) {
+    unsigned major = 0, minor = 0, patch = 0;
+    const char *target = getenv("MACOSX_DEPLOYMENT_TARGET");
+    if (target && sscanf(target, "%u.%u.%u", &major, &minor, &patch) > 0 &&
+        major <= 65535 && minor <= 255 && patch <= 255)
+        return major < 11 ? 11u << 16 : (major << 16) | (minor << 8) | patch;
+    unsigned version = __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__;
+    return (version / 10000u << 16) | (version / 100u % 100u << 8) | (version % 100u);
+}
+
+static void macho_pad(FILE *out, uint32_t count) {
+    static const char zero[256];
+    while (count) {
+        uint32_t chunk = count < sizeof(zero) ? count : sizeof(zero);
+        fwrite(zero, 1, chunk, out);
+        count -= chunk;
+    }
+}
+
+typedef struct {
+    uint32_t id;
+    const char *name;
+} MachSymbolOrder;
+
+static int macho_compare_symbol(const void *ap, const void *bp) {
+    const MachSymbolOrder *a = ap, *b = bp;
+    return strcmp(a->name, b->name);
+}
+
+static bool macho_write(FILE *out, MachObject *obj) {
+    struct mach_header_64 header = {
+        MH_MAGIC_64, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL, MH_OBJECT, 4,
+        sizeof(struct segment_command_64) + M_SECTION_COUNT * sizeof(struct section_64) +
+            sizeof(struct build_version_command) + sizeof(struct symtab_command) +
+            sizeof(struct dysymtab_command), 0, 0,
+    };
+    uint32_t first = sizeof(header) + header.sizeofcmds;
+    struct segment_command_64 segment = {
+        .cmd = LC_SEGMENT_64, .cmdsize = sizeof(segment) + M_SECTION_COUNT * sizeof(struct section_64),
+        .fileoff = first, .maxprot = VM_PROT_ALL, .initprot = VM_PROT_ALL, .nsects = M_SECTION_COUNT,
+    };
+    struct build_version_command build = {
+        .cmd = LC_BUILD_VERSION, .cmdsize = sizeof(build), .platform = PLATFORM_MACOS,
+        .minos = macho_min_version(),
+    };
+    uint32_t address = 0, last = first;
+    for (unsigned i = 0; i < M_SECTION_COUNT; i++) {
+        struct section_64 *section = &obj->sections[i].header;
+        uint32_t mask = (1u << section->align) - 1;
+        address = (address + mask) & ~mask;
+        section->addr = address;
+        address += (uint32_t)section->size;
+        if (section->flags != S_ZEROFILL) {
+            section->offset = first + (uint32_t)section->addr;
+            last = section->offset + (uint32_t)section->size;
+        }
+    }
+    segment.vmsize = address;
+    segment.filesize = last - first;
+    uint32_t reloc_start = (last + 7) & ~7u, offset = reloc_start;
+    for (unsigned i = 0; i < M_SECTION_COUNT; i++) {
+        struct section_64 *section = &obj->sections[i].header;
+        if (section->nreloc) {
+            section->reloff = offset;
+            offset += section->nreloc * sizeof(struct relocation_info);
+        }
+    }
+    uint32_t stroff = offset + obj->symbol_count * sizeof(struct nlist_64);
+    struct symtab_command symtab = {
+        LC_SYMTAB, sizeof(symtab), offset, obj->symbol_count, stroff, obj->strings_size,
+    };
+    struct dysymtab_command dynamic = { .cmd = LC_DYSYMTAB, .cmdsize = sizeof(dynamic) };
+    for (uint32_t i = 0; i < obj->symbol_count; i++) {
+        struct nlist_64 *sym = &obj->symbols[i];
+        if (!sym->n_sect) dynamic.nundefsym++;
+        else if (sym->n_type & N_EXT) dynamic.nextdefsym++;
+        else dynamic.nlocalsym++;
+        if (sym->n_sect) sym->n_value += obj->sections[sym->n_sect - 1].header.addr;
+    }
+    dynamic.iextdefsym = dynamic.nlocalsym;
+    dynamic.iundefsym = dynamic.iextdefsym + dynamic.nextdefsym;
+    uint32_t *remap = obj->symbol_index;
+    MachSymbolOrder *order = malloc(obj->symbol_count * sizeof(*order));
+    if (!order) cf_die(0, "cannot allocate Mach-O symbol order");
+    uint32_t local = 0, external = dynamic.iextdefsym, undefined = dynamic.iundefsym;
+    for (uint32_t i = 0; i < obj->symbol_count; i++) {
+        const struct nlist_64 *sym = &obj->symbols[i];
+        uint32_t index = !sym->n_sect ? undefined++ : (sym->n_type & N_EXT) ? external++ : local++;
+        order[index] = (MachSymbolOrder){i, obj->strings + sym->n_un.n_strx};
+    }
+    qsort(order + dynamic.iextdefsym, dynamic.nextdefsym, sizeof(*order), macho_compare_symbol);
+    qsort(order + dynamic.iundefsym, dynamic.nundefsym, sizeof(*order), macho_compare_symbol);
+    for (uint32_t i = 0; i < obj->symbol_count; i++) remap[order[i].id] = i;
+
+    fwrite(&header, sizeof(header), 1, out);
+    fwrite(&segment, sizeof(segment), 1, out);
+    for (unsigned i = 0; i < M_SECTION_COUNT; i++)
+        fwrite(&obj->sections[i].header, sizeof(struct section_64), 1, out);
+    fwrite(&build, sizeof(build), 1, out);
+    fwrite(&symtab, sizeof(symtab), 1, out);
+    fwrite(&dynamic, sizeof(dynamic), 1, out);
+    offset = first;
+    for (unsigned i = 0; i < M_SECTION_COUNT; i++) {
+        MachSection *section = &obj->sections[i];
+        if (section->header.flags == S_ZEROFILL) continue;
+        macho_pad(out, section->header.offset - offset);
+        if (section->header.size) fwrite(section->contents, 1, section->header.size, out);
+        offset = section->header.offset + (uint32_t)section->header.size;
+    }
+    macho_pad(out, reloc_start - offset);
+    for (unsigned i = 0; i < M_SECTION_COUNT; i++) {
+        MachSection *section = &obj->sections[i];
+        for (uint32_t j = section->header.nreloc; j > 0; j--) {
+            struct relocation_info reloc = section->relocs[j - 1];
+            if (reloc.r_extern) reloc.r_symbolnum = remap[reloc.r_symbolnum];
+            fwrite(&reloc, sizeof(reloc), 1, out);
+        }
+    }
+    for (uint32_t i = 0; i < obj->symbol_count; i++)
+        fwrite(&obj->symbols[order[i].id], sizeof(*obj->symbols), 1, out);
+    fwrite(obj->strings, 1, obj->strings_size, out);
+    free(order);
+    return !ferror(out);
+}
+
+bool cf_arm64_write_macho(FILE *out) {
+    MachObject obj = {
+        .sections = {
+            [M_TEXT] = { .header = { .sectname = "__text", .segname = "__TEXT", .align = 3,
+                                    .flags = S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS } },
+            [M_CONST] = { .header = { .sectname = "__const", .segname = "__TEXT", .align = 4 } },
+            [M_DATA] = { .header = { .sectname = "__data", .segname = "__DATA" } },
+            [M_TLV] = { .header = { .sectname = "__thread_vars", .segname = "__DATA", .flags = S_THREAD_LOCAL_VARIABLES } },
+            [M_TLS] = { .header = { .sectname = "__thread_data", .segname = "__DATA", .flags = S_THREAD_LOCAL_REGULAR } },
+            [M_BSS] = { .header = { .sectname = "__bss", .segname = "__DATA", .flags = S_ZEROFILL } },
+        },
+    };
+    size_t sym_limit = (size_t)g_cf.core_count + g_cf.extern_count + 2 * g_cf.global_count +
+                       g_cf.str_used / ARM_ASM_STRING_SPAN + 16;
+    obj.index_cap = 16;
+    while (obj.index_cap < 2 * sym_limit) obj.index_cap *= 2;
+    obj.symbol_index = calloc(obj.index_cap, sizeof(*obj.symbol_index));
+    obj.symbols = malloc(sym_limit * sizeof(*obj.symbols));
+    if (!obj.symbol_index || !obj.symbols) cf_die(0, "cannot allocate Mach-O symbols");
+    obj.strings = macho_reserve(NULL, &obj.strings_cap, 1, 1);
+    obj.strings[0] = 0;
+    obj.strings_size = 1;
+
+    obj.sections[M_TEXT].contents = g_cf.jit_buf;
+    obj.sections[M_TEXT].header.size = g_cf.jit_len;
+    obj.sections[M_CONST].contents = (uint8_t *)g_cf.str_pool;
+    obj.sections[M_CONST].header.size = g_cf.str_used;
+    macho_define(&obj, "", ARM_ASM_CODE, M_TEXT, 0, false, false, VIS_DEFAULT);
+    macho_define(&obj, "", ARM_ASM_STRINGS, M_CONST, 0, false, false, VIS_DEFAULT);
+    for (uint32_t i = ARM_ASM_STRING_SPAN; i < g_cf.str_used; i += ARM_ASM_STRING_SPAN) {
+        char local[32];
+        snprintf(local, sizeof(local), ARM_ASM_STRINGS "_%u", i / ARM_ASM_STRING_SPAN);
+        macho_define(&obj, "", local, M_CONST, i, false, false, VIS_DEFAULT);
+    }
+    for (uint32_t i = 0; i < g_cf.core_count; i++) {
+        const IPCore *core = &g_cf.cores[i];
+        if (core->is_defined && !core->is_static)
+            macho_define(&obj, ARM_ASM_PREFIX, core->name, M_TEXT, core->jit_offset,
+                         true, core->weak, core->visibility);
+    }
+    bool ok = write_object_globals(&obj, &macho_global_writer);
+    if (ok) {
+        /* Emission may leave the MAP_JIT mapping read/execute only. */
+        cf_fabric_write_enable();
+        macho_code_relocs(&obj);
+        cf_fabric_exec_enable();
+        ok = macho_write(out, &obj);
+    }
+    for (unsigned i = 0; i < M_SECTION_COUNT; i++) {
+        if (i != M_TEXT && i != M_CONST) free(obj.sections[i].contents);
+        free(obj.sections[i].relocs);
+    }
+    free(obj.symbols);
+    free(obj.symbol_index);
+    free(obj.strings);
+    return ok;
+}

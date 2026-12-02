@@ -26,6 +26,45 @@ def run(args, timeout=120, cwd=ROOT):
     return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
 
 
+def test_make_dependencies(td):
+    project = os.path.join(td, "dependency input")
+    headers = os.path.join(project, "headers")
+    os.makedirs(headers)
+    files = {
+        "translation unit.c": """
+            #ifdef ENABLE_HEADER
+            #include "nested.h"
+            #else
+            #include "unused.h"
+            #endif
+            #include <stdio.h>
+            int value(void) { return 7; }
+        """,
+        "nested.h": '#include <pic config.h>\n',
+        "headers/pic config.h": """
+            #if __PIC__ == 2
+            #include "leaf.h"
+            #endif
+        """,
+        "headers/leaf.h": "",
+    }
+    for name, body in files.items():
+        with open(os.path.join(project, name), "w") as f:
+            f.write(body)
+    result = run([CF, "-M", "-MT", "v3cache", "-fPIC", "-DENABLE_HEADER",
+                  "-I", "headers", "translation unit.c"], cwd=project)
+    expected = r"v3cache: translation\ unit.c nested.h headers/pic\ config.h headers/leaf.h"
+    if result.returncode or result.stdout.strip() != expected:
+        print(f"  [FAIL] Make dependencies: {result.returncode} {result.stdout!r} {result.stderr!r}")
+        return False
+    result = run([CF, "-M", "translation unit.c"], cwd=project)
+    if result.returncode == 0 or "unused.h" not in result.stderr:
+        print(f"  [FAIL] Make dependencies accepted a missing quoted header: {result.stderr!r}")
+        return False
+    print("  [PASS] -M resolves conditional, nested and escaped dependencies")
+    return True
+
+
 def test_native_executable(td):
     if sys.platform != "linux" or os.uname().machine != "aarch64":
         print("  [SKIP] native executable emission requires Linux ARM64")
@@ -264,9 +303,15 @@ def test_macho_object(td):
         with open(os.path.join(td, path), "w") as f:
             f.write(source)
 
+    compile_object = [CF, "-x", "c", "-dynamic", "-c", "-std=gnu11", "-D_XOPEN_SOURCE=700",
+                      "-D_POSIX_C_SOURCE=200809L", "-Wall", "-fPIC", "-fwrapv", "-w",
+                      "-Wsign-compare", "-MMD", "-o", "guest part.o", "guest.c"]
+    r = subprocess.run(compile_object, cwd=td, capture_output=True, text=True, timeout=120,
+                       env={**os.environ, "PATH": ""})
+    if r.returncode:
+        print(f"  [FAIL] Mach-O object emission without an assembler: {r.returncode} {r.stderr}")
+        return False
     for cmd in (
-        [CF, "-x", "c", "-dynamic", "-c", "-std=gnu11", "-D_XOPEN_SOURCE=700", "-D_POSIX_C_SOURCE=200809L",
-         "-Wall", "-fPIC", "-fwrapv", "-w", "-Wsign-compare", "-MMD", "-o", "guest part.o", "guest.c"],
         [CF, "-c", "bias.c"],
         [CF, "-xc", "-c", "driver.c"],
         [CF, "-dynamic", "-dynamiclib", "-Wl,-dead_strip", "-install_name", "@rpath/libguest.dylib",
@@ -466,6 +511,8 @@ def main():
         return 0
     fails = 0
     with tempfile.TemporaryDirectory() as td:
+        if not test_make_dependencies(td):
+            fails += 1
         if not test_native_executable(td):
             fails += 1
         if not test_native_object(td):

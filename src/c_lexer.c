@@ -805,6 +805,35 @@ static bool eval_pp_if_cond(CfStr condition) {
     return pe_expr() != 0;
 }
 
+/* The dependency scan uses the same include lookup and conditional state as
+ * compilation. Virtual headers live in the compiler and have no file path. */
+static FILE *s_dependency_output;
+
+static void write_make_word(FILE *out, CfStr word, bool target) {
+    size_t backslashes = 0;
+    for (size_t i = 0; i < word.len; i++) {
+        char c = word.ptr[i];
+        if (c == '\\') {
+            backslashes++;
+        } else {
+            if (c == '\n' || c == '\r' || c == ':' || c == ';' || c == '|')
+                cf_die(0, "cannot write path '%.*s' in a make dependency rule", CF_STR_FMT(word));
+            if (c == '$') fputc('$', out);
+            if (c == ' ' || c == '\t' || c == '#' || (target && c == '%')) {
+                for (size_t j = 0; j <= backslashes; j++) fputc('\\', out);
+            }
+            backslashes = 0;
+        }
+        fputc(c, out);
+    }
+    for (size_t i = 0; i < backslashes; i++) fputc('\\', out);
+}
+
+static void write_make_dependency(FILE *out, const char *path) {
+    fputc(' ', out);
+    write_make_word(out, cf_str_cstr(path), false);
+}
+
 static bool include_candidate(PpBuffer *path, CfStr dir, CfStr name, struct stat *st) {
     path->len = 0;
     pp_append(path, dir);
@@ -864,6 +893,7 @@ static bool include_file(CfStr name, CfStr dir, bool quoted, int depth, int line
     if (depth >= MAX_INC_DEPTH)
         cf_die(line, "#include nesting depth exceeded (%d)", MAX_INC_DEPTH);
     const char *path = path_buf->data;
+    if (s_dependency_output) write_make_dependency(s_dependency_output, path);
     CfStr path_text = cf_str(path, path_buf->len);
     const char *slash = strrchr(path, '/');
     CfStr child_dir = slash ? cf_str_between(path, slash == path ? slash + 1 : slash) : CF_STR_LIT("");
@@ -1222,7 +1252,7 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
             continue;
         }
 
-        if (active) {
+        if (active && !s_dependency_output) {
             expand_line_with_macros(text);
         }
         pp_emit_char('\n');
@@ -1444,7 +1474,7 @@ static size_t string_escape(const char **pp, uint32_t line, char bytes[4]) {
     return len;
 }
 
-void cf_lex_and_preprocess(const char *src) {
+static void preprocess_source(const char *src) {
     if (g_cf.allow_buffer_growth) {
         if (s_macros == s_static_macros) {
             s_macros = NULL;
@@ -1529,6 +1559,29 @@ void cf_lex_and_preprocess(const char *src) {
         FILE *df = fopen("/tmp/pp.txt", "w");
         if (df) { fputs(g_cf.pp_buf, df); fclose(df); }
     }
+}
+
+bool cf_write_dependencies(FILE *out, const char *src, const char *path, const char *target) {
+    if (target) {
+        fputs(target, out);
+    } else {
+        const char *base = strrchr(path, '/');
+        base = base ? base + 1 : path;
+        const char *suffix = strrchr(base, '.');
+        write_make_word(out, suffix ? cf_str_between(base, suffix) : cf_str_cstr(base), true);
+        fputs(".o", out);
+    }
+    fputc(':', out);
+    write_make_dependency(out, path);
+    s_dependency_output = out;
+    preprocess_source(src);
+    s_dependency_output = NULL;
+    fputc('\n', out);
+    return fflush(out) == 0 && !ferror(out);
+}
+
+void cf_lex_and_preprocess(const char *src) {
+    preprocess_source(src);
 
     /* Tokenize g_cf.pp_buf */
     /* Estimate from the text already in memory. The cap bounds over-reservation

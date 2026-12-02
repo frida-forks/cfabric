@@ -231,7 +231,9 @@ translation units and runs the linked program in the JIT.
 ```
 
 On ARM64, `-c` writes a position-independent object, in Mach-O format on macOS
-and ELF format on Linux. `-fPIC` defines `__PIC__` and `__pic__`.
+and ELF format on Linux. On macOS, CFabric writes the object directly and
+uses the system linker for executable and shared library output. `-fPIC`
+defines `__PIC__` and `__pic__`.
 
 ```sh
 ./cfabric -c -fPIC library.c -o library.o
@@ -248,6 +250,14 @@ ar rcs libexample.a library.o
 to produce a shared library. On macOS, `-dynamiclib` is an alias for `-shared`.
 Use `-dynamic` to request dynamic linking for either an executable or a shared
 library.
+
+For build systems, `-M` prints a make rule containing the C source and the
+headers read from disk. Run it with the same `-D`, `-I`, and `-fPIC` flags as
+the object build. Use `-MT` to set the rule's target.
+
+```sh
+./cfabric -M -MT library.o -fPIC library.c
+```
 
 ### 1b. Real libraries: the TIGR rasteriser (`examples/tigr`)
 ```sh

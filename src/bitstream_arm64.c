@@ -1470,9 +1470,13 @@ static void emit_one_core_arm64(IPCore *core) {
                  * by the assembler before the linker chooses its definition. */
                 a_reloc(16, RELOC_PUBLIC_CORE, (uint32_t)n->imm);
                 emit32(0xD63F0200u); /* blr x16 */
+#ifndef __APPLE__
             } else if (cf_preemptible_function(callee)) {
                 a_reloc(0, RELOC_CALL, (uint32_t)n->imm);
+#endif
             } else {
+                /* Mach-O emits one text atom, so the assembler would resolve
+                 * same-object strong calls to this displacement anyway. */
                 add_fixup(AFIX_CORE_BL26, (uint32_t)n->imm);
                 emit32(0x94000000u); /* bl #0 */
             }
@@ -1814,12 +1818,11 @@ void cf_bitstream_emit_arm64(void) {
     cf_arm64_emit_finish();
 }
 
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
 #ifdef __APPLE__
 #define ARM_ASM_PREFIX "_"
 /* Retain named local symbols as relocation targets in large sections. */
 #define ARM_ASM_LOCAL "l"
-#define ARM_ASM_CONST "\t.const\n"
-#define ARM_ASM_BSS "\t.section __DATA,__bss,zerofill\n"
 /* Mach-O PAGE relocations carry a signed 24-bit addend. */
 #define ARM_ASM_STRING_SPAN (1u << 23)
 #else
@@ -1859,138 +1862,132 @@ static const char *object_extern_name(const ExternFn *symbol, const char **prefi
     return symbol->name;
 }
 
+#ifndef __APPLE__
 static void write_visibility(FILE *out, const char *prefix, const char *name, uint8_t visibility) {
-#ifdef __APPLE__
-    if (visibility == VIS_HIDDEN || visibility == VIS_INTERNAL)
-        fprintf(out, "\t.private_extern %s%s\n", prefix, name);
-#else
     static const char *const directive[] = {
         [VIS_HIDDEN] = "hidden", [VIS_PROTECTED] = "protected", [VIS_INTERNAL] = "internal",
     };
     if (visibility > VIS_DEFAULT)
         fprintf(out, "\t.%s %s%s\n", directive[visibility], prefix, name);
-#endif
 }
 
-static void write_weak(FILE *out, const char *prefix, const char *name, bool definition) {
-#ifdef __APPLE__
-    fprintf(out, "\t.%s %s%s\n", definition ? "weak_definition" : "weak_reference", prefix, name);
-#else
-    (void)definition;
+static void write_weak(FILE *out, const char *prefix, const char *name) {
     fprintf(out, "\t.weak %s%s\n", prefix, name);
-#endif
 }
 
 static void write_extern_attributes(FILE *out, const ExternFn *symbol, const char *prefix, const char *name) {
     write_visibility(out, prefix, name, symbol->visibility);
     if (symbol->weak && cf_synth_find_symbol(SYM_CORE, cf_str_cstr(symbol->name)) < 0 &&
         cf_synth_find_symbol(SYM_GLOBAL, cf_str_cstr(symbol->name)) < 0)
-        write_weak(out, prefix, name, false);
+        write_weak(out, prefix, name);
 }
 
-static uint32_t write_reloc(FILE *out, const ArmReloc *addr) {
-    unsigned rd = addr->reg;
-    unsigned id = addr->target;
-    if (addr->kind == RELOC_CALL) {
-        fprintf(out, "\tbl " ARM_ASM_PREFIX "%s\n", g_cf.cores[id].name);
-        return 4;
-    }
+#endif
 
-    char local[32];
-    const char *label, *prefix = "";
-    uint32_t offset = 0;
-    bool got = true;
+typedef struct {
+    const char *name;
+    const char *prefix;
+    const ExternFn *external;
+    int64_t addend;
+} ArmSymbolRef;
+
+static ArmSymbolRef arm_reloc_symbol(const ArmReloc *addr, char local[32], bool *got) {
+    unsigned id = addr->target;
+    ArmSymbolRef target = { .prefix = "" };
+    *got = true;
     switch (addr->kind) {
-    case RELOC_EXTERN:
-        label = object_extern_name(&g_cf.externs[id], &prefix);
-        write_extern_attributes(out, &g_cf.externs[id], prefix, label);
-        got = g_cf.externs[id].visibility <= VIS_DEFAULT;
+    case RELOC_CALL:
+    case RELOC_PUBLIC_CORE:
+        target.name = g_cf.cores[id].name;
+        target.prefix = ARM_ASM_PREFIX;
         break;
+    case RELOC_EXTERN:
     case RELOC_EXTERN_TLS:
-        label = object_extern_name(&g_cf.externs[id], &prefix);
-        write_extern_attributes(out, &g_cf.externs[id], prefix, label);
+        target.external = &g_cf.externs[id];
+        target.name = object_extern_name(target.external, &target.prefix);
+        *got = target.external->visibility <= VIS_DEFAULT;
         break;
     case RELOC_TLS:
-        label = object_global_name(id, local, &prefix);
-        break;
-    case RELOC_PUBLIC_CORE:
-        label = g_cf.cores[id].name;
-        prefix = ARM_ASM_PREFIX;
+        target.name = object_global_name(id, local, &target.prefix);
         break;
     case RELOC_LABEL:
-        label = ARM_ASM_CODE;
-        offset = s_lbl_off[id];
-        got = false;
+        target.name = ARM_ASM_CODE;
+        target.addend = s_lbl_off[id];
+        *got = false;
         break;
     case RELOC_GLOBAL:
-        label = object_global_name(id, local, &prefix);
-        got = !g_cf.globals[id].is_static && g_cf.globals[id].visibility <= VIS_DEFAULT;
+        target.name = object_global_name(id, local, &target.prefix);
+        *got = !g_cf.globals[id].is_static && g_cf.globals[id].visibility <= VIS_DEFAULT;
         break;
     case RELOC_STRING:
-        label = ARM_ASM_STRINGS;
-        offset = id;
+        target.name = ARM_ASM_STRINGS;
+        target.addend = id;
 #ifdef __APPLE__
         if (id >= ARM_ASM_STRING_SPAN) {
-            snprintf(local, sizeof(local), ARM_ASM_STRINGS "_%u", id / ARM_ASM_STRING_SPAN);
-            label = local;
-            offset = id % ARM_ASM_STRING_SPAN;
+            snprintf(local, 32, ARM_ASM_STRINGS "_%u", id / ARM_ASM_STRING_SPAN);
+            target.name = local;
+            target.addend = id % ARM_ASM_STRING_SPAN;
         }
 #endif
-        got = false;
+        *got = false;
         break;
     default:
-        label = addr->kind == RELOC_DATA ? ARM_ASM_DATA : ARM_ASM_CODE;
-        offset = addr->kind == RELOC_CORE ? g_cf.cores[id].jit_offset : id;
-        got = false;
+        target.name = addr->kind == RELOC_DATA ? ARM_ASM_DATA : ARM_ASM_CODE;
+        target.addend = addr->kind == RELOC_CORE ? g_cf.cores[id].jit_offset : id;
+        *got = false;
         break;
     }
-#ifdef __APPLE__
-    if (addr->kind == RELOC_TLS || addr->kind == RELOC_EXTERN_TLS) {
-        fprintf(out, "\tadrp x0, %s%s@TLVPPAGE\n\tldr x0, [x0, %s%s@TLVPPAGEOFF]\n",
-                prefix, label, prefix, label);
-        return 8;
+    return target;
+}
+
+#ifndef __APPLE__
+static uint32_t write_reloc(FILE *out, const ArmReloc *addr) {
+    unsigned rd = addr->reg;
+    char local[32];
+    bool got;
+    ArmSymbolRef target = arm_reloc_symbol(addr, local, &got);
+    if (target.external) write_extern_attributes(out, target.external, target.prefix, target.name);
+    if (addr->kind == RELOC_CALL) {
+        fprintf(out, "\tbl %s%s\n", target.prefix, target.name);
+        return 4;
     }
-#endif
     if (got) {
-#ifdef __APPLE__
-        fprintf(out, "\tadrp x%u, %s%s@GOTPAGE\n\tldr x%u, [x%u, %s%s@GOTPAGEOFF]\n",
-#else
         fprintf(out, "\tadrp x%u, :got:%s%s\n\tldr x%u, [x%u, :got_lo12:%s%s]\n",
-#endif
-                rd, prefix, label, rd, rd, prefix, label);
+                rd, target.prefix, target.name, rd, rd, target.prefix, target.name);
     } else {
-#ifdef __APPLE__
-        fprintf(out, "\tadrp x%u, %s%s@PAGE+%u\n\tadd x%u, x%u, %s%s@PAGEOFF+%u\n",
-#else
         fprintf(out, "\tadrp x%u, %s%s+%u\n\tadd x%u, x%u, :lo12:%s%s+%u\n",
-#endif
-                rd, prefix, label, offset, rd, rd, prefix, label, offset);
+                rd, target.prefix, target.name, (unsigned)target.addend,
+                rd, rd, target.prefix, target.name, (unsigned)target.addend);
     }
     return 8;
 }
+#endif
 
-static void write_pointer_init(FILE *out, const GlobalInit *init) {
-    char local[32];
+static ArmSymbolRef pointer_init_symbol(const GlobalInit *init, char local[32]) {
     unsigned id = init->sym_id;
-    const char *label, *prefix = "";
-    int64_t addend = init->val;
+    ArmSymbolRef target = { .prefix = "", .addend = init->val };
     switch (init->sym_kind) {
     case INIT_CORE:
-        label = g_cf.cores[id].name;
+        target.name = g_cf.cores[id].name;
         if (g_cf.cores[id].is_static && g_cf.cores[id].is_defined) {
-            label = ARM_ASM_CODE;
-            addend = g_cf.cores[id].jit_offset;
-        } else prefix = ARM_ASM_PREFIX;
+            target.name = ARM_ASM_CODE;
+            target.addend = g_cf.cores[id].jit_offset;
+        } else target.prefix = ARM_ASM_PREFIX;
         break;
-    case INIT_GLOBAL: label = object_global_name(cf_global_definition(id), local, &prefix); break;
+    case INIT_GLOBAL:
+        target.name = object_global_name(cf_global_definition(id), local, &target.prefix);
+        break;
     case INIT_EXTERN:
-        label = object_extern_name(&g_cf.externs[id], &prefix);
-        write_extern_attributes(out, &g_cf.externs[id], prefix, label);
+        target.external = &g_cf.externs[id];
+        target.name = object_extern_name(target.external, &target.prefix);
         break;
-    case INIT_LABEL: label = ARM_ASM_CODE; addend = s_lbl_off[id]; break;
-    default: label = ARM_ASM_STRINGS; break;
+    case INIT_LABEL:
+        target.name = ARM_ASM_CODE;
+        target.addend = s_lbl_off[id];
+        break;
+    default: target.name = ARM_ASM_STRINGS; break;
     }
-    fprintf(out, "\t.quad %s%s%+lld\n", prefix, label, (long long)addend);
+    return target;
 }
 
 /* Preserve source order for writes to the same aligned word, including
@@ -2010,7 +2007,58 @@ static int compare_object_offset(const void *ap, const void *bp) {
     return (a > b) - (a < b);
 }
 
-static bool write_object_globals(FILE *out) {
+typedef struct {
+    void (*begin)(void *ctx, const GlobalVar *var, bool initialized);
+    void (*zeros)(void *ctx, uint32_t count);
+    void (*bytes)(void *ctx, const uint8_t *bytes, uint32_t count);
+    void (*pointer)(void *ctx, const GlobalInit *init);
+    void (*end)(void *ctx, const GlobalVar *var);
+} ArmGlobalWriter;
+
+#ifndef __APPLE__
+static void asm_global_begin(void *ctx, const GlobalVar *var, bool initialized) {
+    FILE *out = ctx;
+    char local[32];
+    const char *prefix;
+    const char *name = object_global_name((uint32_t)(var - g_cf.globals), local, &prefix);
+    fputs(initialized ? "\t.data\n" : ARM_ASM_BSS, out);
+    if (!var->is_static) {
+        fprintf(out, "\t.globl %s%s\n", prefix, name);
+        write_visibility(out, prefix, name, var->visibility);
+        if (var->weak) write_weak(out, prefix, name);
+    }
+    fprintf(out, "\t.balign %u\n", var->alignment ? (unsigned)var->alignment : cf_type_align(var->type));
+    fprintf(out, "\t.type %s, %%object\n%s%s:\n", name, prefix, name);
+}
+
+static void asm_global_zeros(void *ctx, uint32_t count) {
+    fprintf(ctx, "\t.zero %u\n", count);
+}
+
+static void asm_global_bytes(void *ctx, const uint8_t *bytes, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) fprintf(ctx, "\t.byte %u\n", bytes[i]);
+}
+
+static void asm_global_pointer(void *ctx, const GlobalInit *init) {
+    char local[32];
+    ArmSymbolRef target = pointer_init_symbol(init, local);
+    if (target.external) write_extern_attributes(ctx, target.external, target.prefix, target.name);
+    fprintf(ctx, "\t.quad %s%s%+lld\n", target.prefix, target.name, (long long)target.addend);
+}
+
+static void asm_global_end(void *ctx, const GlobalVar *var) {
+    char local[32];
+    const char *prefix;
+    const char *name = object_global_name((uint32_t)(var - g_cf.globals), local, &prefix);
+    fprintf(ctx, "\t.size %s, %u\n", name, var->byte_size);
+}
+
+static const ArmGlobalWriter asm_global_writer = {
+    asm_global_begin, asm_global_zeros, asm_global_bytes, asm_global_pointer, asm_global_end,
+};
+#endif
+
+static bool write_object_globals(void *ctx, const ArmGlobalWriter *writer) {
     uint32_t count, next = 0;
     const GlobalInit *inits = cf_global_initializers(&count);
     const GlobalInit **ordered = malloc((count ? count : 1) * sizeof(*ordered));
@@ -2035,44 +2083,13 @@ static bool write_object_globals(FILE *out) {
     for (uint32_t i = 0; i < object_count; i++) {
         const GlobalVar *var = objects[i];
         uint32_t off = var->data_off, end = off + var->byte_size;
-        char local[32];
-        const char *prefix;
-        const char *name = object_global_name((uint32_t)(var - g_cf.globals), local, &prefix);
-#ifdef __APPLE__
-        unsigned id = (unsigned)(var - g_cf.globals);
-        if (var->thread_local) {
-            fputs("\t.section __DATA,__thread_vars,thread_local_variables\n\t.p2align 3\n", out);
-            if (!var->is_static) {
-                fprintf(out, "\t.globl %s%s\n", prefix, name);
-                write_visibility(out, prefix, name, var->visibility);
-                if (var->weak) write_weak(out, prefix, name, true);
-            }
-            fprintf(out, "%s%s:\n\t.quad __tlv_bootstrap, 0, lcf_tls_init_%u\n", prefix, name, id);
-            fputs("\t.section __DATA,__thread_data,thread_local_regular\n", out);
-            snprintf(local, sizeof(local), "lcf_tls_init_%u", id);
-            name = local;
-            prefix = "";
-        } else
-#endif
-        {
-            fputs(next < count && ordered[next]->data_off < end ? "\t.data\n" : ARM_ASM_BSS, out);
-            if (!var->is_static) {
-                fprintf(out, "\t.globl %s%s\n", prefix, name);
-                write_visibility(out, prefix, name, var->visibility);
-                if (var->weak) write_weak(out, prefix, name, true);
-            }
-        }
-        fprintf(out, "\t.balign %u\n", var->alignment ? (unsigned)var->alignment : cf_type_align(var->type));
-#ifndef __APPLE__
-        fprintf(out, "\t.type %s, %%object\n", name);
-#endif
-        fprintf(out, "%s%s:\n", prefix, name);
+        writer->begin(ctx, var, next < count && ordered[next]->data_off < end);
 
         while (next < count && ordered[next]->data_off < end) {
             uint32_t word = ordered[next]->data_off & ~7u;
             uint32_t stop = word + 8 < end ? word + 8 : end;
             if (off < word) {
-                fprintf(out, "\t.zero %u\n", word - off);
+                writer->zeros(ctx, word - off);
                 off = word;
             }
             uint8_t bytes[8] = {0};
@@ -2099,20 +2116,19 @@ static bool write_object_globals(FILE *out) {
                     pointer = init;
                 }
             } while (next < count && ordered[next]->data_off < stop);
-            if (pointer) write_pointer_init(out, pointer);
-            else for (uint32_t b = 0; b < stop - off; b++) fprintf(out, "\t.byte %u\n", bytes[b]);
+            if (pointer) writer->pointer(ctx, pointer);
+            else writer->bytes(ctx, bytes, stop - off);
             off = stop;
         }
-        if (off < end) fprintf(out, "\t.zero %u\n", end - off);
-#ifndef __APPLE__
-        fprintf(out, "\t.size %s, %u\n", name, var->byte_size);
-#endif
+        if (off < end) writer->zeros(ctx, end - off);
+        if (writer->end) writer->end(ctx, var);
     }
     free(objects);
     free(ordered);
     return true;
 }
 
+#ifndef __APPLE__
 bool cf_arm64_write_hosted_asm(FILE *out) {
     bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
     /* Keep text as one unit: encoded branches and literal loads span functions. */
@@ -2122,10 +2138,8 @@ bool cf_arm64_write_hosted_asm(FILE *out) {
         if (object ? (!core->is_defined || core->is_static) : (i != (uint32_t)g_cf.main_core_id)) continue;
         write_visibility(out, ARM_ASM_PREFIX, core->name, core->visibility);
         fprintf(out, "\t.globl " ARM_ASM_PREFIX "%s\n", core->name);
-        if (core->weak) write_weak(out, ARM_ASM_PREFIX, core->name, true);
-#ifndef __APPLE__
+        if (core->weak) write_weak(out, ARM_ASM_PREFIX, core->name);
         fprintf(out, "\t.type %s, %%function\n", core->name);
-#endif
         fprintf(out, "\t.set " ARM_ASM_PREFIX "%s, " ARM_ASM_CODE "+%u\n", core->name, core->jit_offset);
     }
 
@@ -2143,16 +2157,11 @@ bool cf_arm64_write_hosted_asm(FILE *out) {
 
     fputs(ARM_ASM_CONST "\t.p2align 4\n" ARM_ASM_STRINGS ":\n", out);
     for (uint32_t i = 0; i < g_cf.str_used; i++) {
-#ifdef __APPLE__
-        if (i && i % ARM_ASM_STRING_SPAN == 0)
-            fprintf(out, ARM_ASM_STRINGS "_%u:\n", i / ARM_ASM_STRING_SPAN);
-#endif
         fputs(i % 16 == 0 ? "\t.byte " : ",", out);
         fprintf(out, "%u", (unsigned)(unsigned char)g_cf.str_pool[i]);
         if (i % 16 == 15 || i + 1 == g_cf.str_used) fputc('\n', out);
     }
-    if (object && !write_object_globals(out)) return false;
-#ifndef __APPLE__
+    if (object && !write_object_globals(out, &asm_global_writer)) return false;
     if (!object) {
         fputs(ARM_ASM_BSS "\t.p2align 4\n" ARM_ASM_DATA ":\n", out);
         if (g_cf.data_used) fprintf(out, "\t.zero %u\n", g_cf.data_used);
@@ -2162,6 +2171,9 @@ bool cf_arm64_write_hosted_asm(FILE *out) {
         }
     }
     fputs("\t.section .note.GNU-stack,\"\",%progbits\n", out);
-#endif
     return true;
 }
+#elif defined(__aarch64__)
+#include "bitstream_arm64_macho.inc"
+#endif
+#endif

@@ -920,6 +920,7 @@ void     cf_set_par_threads(int n);
 int      cf_hw_threads(void);
 
 void     cf_lex_and_preprocess(const char *src);
+bool     cf_write_dependencies(FILE *out, const char *src, const char *path, const char *target);
 void     cf_synth_program(void);
 uint32_t cf_type_size(CType t);
 uint32_t cf_type_align(CType t);
@@ -932,6 +933,7 @@ void     cf_arm64_emit_batch(void);
 void     cf_arm64_emit_finish(void);
 bool     cf_load_object_batch(void);
 bool     cf_arm64_write_hosted_asm(FILE *out);
+bool     cf_arm64_write_macho(FILE *out);
 const GlobalInit *cf_global_initializers(uint32_t *count);
 void     cf_bitstream_emit_x64(void);
 void     cf_bitstream_emit_rv64(void);

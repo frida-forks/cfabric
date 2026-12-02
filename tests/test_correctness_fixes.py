@@ -88,6 +88,23 @@ def differential_cases():
         }
     """
 
+    out["call_and_subscript_assignment"] = r"""
+        #include <stdio.h>
+        typedef struct { int value; } Entry;
+        static Entry table[2];
+        static Entry *entries(int *calls) { ++*calls; return table; }
+        static int add_one(int n) { return n + 1; }
+        int main(void) {
+            int calls = 0, index = 0;
+            entries(&calls)[index = 1].value += add_one(add_one(3));
+            int numbers[2] = {4, 5};
+            int *cursor = numbers;
+            cursor++[0] += 2;
+            int result = entries(&calls)[index].value;
+            printf("%d %d %d %d %d\n", result, index, numbers[0], cursor[0], add_one(calls));
+            return 0;
+        }
+    """
     out["variadic_macros"] = """
         #include <stdio.h>
         #define VALUE 13

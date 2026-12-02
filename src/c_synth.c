@@ -1239,15 +1239,19 @@ static LVal function_name_literal(void) {
     return (LVal){LV_MEM, 0, addr, WIRE_NONE, 0, 0, array};
 }
 
-/* Index of the ')' that closes the '(' at `lp`, or 0 if unbalanced. */
-static uint32_t paren_group_close(uint32_t lp) {
-    int depth = 0;
-    for (uint32_t q = lp; q < g_cf.tok_count; q++) {
-        uint16_t tk = g_cf.tokens[q].kind;
-        if (tk == TOK_LPAREN) depth++;
-        else if (tk == TOK_RPAREN && --depth == 0) return q;
+/* Index of the closing token, or zero for an unbalanced group. */
+static uint32_t token_group_close(uint32_t start, uint16_t open, uint16_t close) {
+    unsigned depth = 1;
+    for (uint32_t i = start + 1; i < g_cf.tok_count; i++) {
+        uint16_t kind = g_cf.tokens[i].kind;
+        if (kind == open) depth++;
+        else if (kind == close && --depth == 0) return i;
     }
     return 0;
+}
+
+static uint32_t paren_group_close(uint32_t start) {
+    return token_group_close(start, TOK_LPAREN, TOK_RPAREN);
 }
 
 static bool is_compound_literal(uint32_t pos) {
@@ -2716,6 +2720,38 @@ static uint16_t compound_to_binop(uint16_t k) {
     }
 }
 
+/* An identifier can introduce a read or a call as well as an assignment.
+ * Look past its postfix operators before taking the snapshot needed to parse
+ * an lvalue. Nested call arguments and subscripts may contain assignments
+ * of their own, which are handled by the ordinary expression parser. */
+static bool identifier_starts_assignment(uint32_t position) {
+    while (position < g_cf.tok_count) {
+        uint16_t kind = g_cf.tokens[position].kind;
+        switch (kind) {
+        case TOK_DOT:
+        case TOK_ARROW:
+            if (g_cf.tokens[position + 1].kind != TOK_IDENT) return false;
+            position += 2;
+            break;
+        case TOK_LPAREN:
+        case TOK_LBRACK: {
+            uint16_t close = kind == TOK_LPAREN ? TOK_RPAREN : TOK_RBRACK;
+            uint32_t end = token_group_close(position, kind, close);
+            if (!end) return false;
+            position = end + 1;
+            break;
+        }
+        case TOK_INC:
+        case TOK_DEC:
+            position++;
+            break;
+        default:
+            return is_assign_op(kind);
+        }
+    }
+    return false;
+}
+
 static ExprVal synth_assign(void) {
     uint16_t token = peek_kind();
     if (token == TOK_LPAREN) {
@@ -2726,7 +2762,9 @@ static ExprVal synth_assign(void) {
             !is_assign_op(next) && next != TOK_LBRACK && next != TOK_DOT &&
             next != TOK_ARROW && next != TOK_LPAREN)
             return synth_cond();
-    } else if (token != TOK_IDENT && token != TOK_STAR) {
+    } else if (token == TOK_IDENT) {
+        if (!identifier_starts_assignment(cf_token_pos + 1)) return synth_cond();
+    } else if (token != TOK_STAR) {
         return synth_cond();
     }
     /* Speculatively try parsing an lvalue if followed by assignment op */

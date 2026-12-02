@@ -103,6 +103,7 @@ static void print_usage(void) {
         "  -dynamiclib            macOS: Alias for -shared\n"
         "  -dynamic               macOS: Use dynamic linking\n"
         "  <object> ...           Link native ARM64 objects and libraries into an executable\n"
+        "  -M [-MT target]       Print C source and header dependencies as a make rule\n"
         "  -fPIC                  Enable the PIC macros for hosted output\n"
         "  --grow-buffers         Allow heap growth for large sources/headers (default: static)\n"
         "  -o <path>              Output path (before source, or after it in an output mode)\n"
@@ -149,6 +150,8 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (!strcmp(arg, "--")) break;
+        if (!files && !strcmp(arg, "-M")) return false;
+        if (!strcmp(arg, "-MT")) { i++; continue; }
         if (!strcmp(arg, "-c")) { *compile_only = true; return false; }
         if (!strcmp(arg, "-e") || !strcmp(arg, "--link")) return false;
         if (is_shared_option(arg) && (!files || output || artifact)) return true;
@@ -193,11 +196,13 @@ static int run_cc(char *const args[], const char *action) {
     return wait_for_tool(pid, action);
 }
 
+#ifndef __APPLE__
 static int assemble_hosted(char *assembly, char *output, bool object) {
     char *args[] = {"cc", object ? "-c" : "-pie", "-x", "assembler", assembly,
                     "-o", output, object ? NULL : "-lm", object ? NULL : "-ldl", NULL};
     return run_cc(args, object ? "assemble object" : "link executable");
 }
+#endif
 
 static bool same_file(const char *input, const char *output) {
     struct stat src, dst;
@@ -226,16 +231,33 @@ static int publish_output(int rc, const char *staged, const char *output) {
     return rc;
 }
 
-static bool write_hosted_assembly(const char *path) {
-    FILE *out = fopen(path, "w");
+static int write_hosted_output(char *assembly, char *binary, bool object) {
+#ifdef __APPLE__
+    (void)assembly;
+    (void)object;
+    FILE *out = fopen(binary, "wb");
+    if (!out) {
+        fprintf(stderr, "cfabric: cannot create temporary object: %s\n", strerror(errno));
+        return 1;
+    }
+    bool ok = cf_arm64_write_macho(out) && !ferror(out);
+    if (fclose(out) != 0) ok = false;
+    if (!ok) fprintf(stderr, "cfabric: cannot write temporary object\n");
+    return ok ? 0 : 1;
+#else
+    FILE *out = fopen(assembly, "w");
     if (!out) {
         fprintf(stderr, "cfabric: cannot create temporary assembly: %s\n", strerror(errno));
-        return false;
+        return 1;
     }
     bool ok = cf_arm64_write_hosted_asm(out) && !ferror(out);
     if (fclose(out) != 0) ok = false;
-    if (!ok) fprintf(stderr, "cfabric: cannot write temporary assembly\n");
-    return ok;
+    if (!ok) {
+        fprintf(stderr, "cfabric: cannot write temporary assembly\n");
+        return 1;
+    }
+    return assemble_hosted(assembly, binary, object);
+#endif
 }
 
 static int write_hosted(const char *input, const char *output, bool object) {
@@ -262,9 +284,11 @@ static int write_hosted(const char *input, const char *output, bool object) {
     snprintf(assembly, sizeof(assembly), "%s/program.s", temp_dir);
     snprintf(binary, sizeof(binary), "%s/program", temp_dir);
 
-    int rc = write_hosted_assembly(assembly) ? assemble_hosted(assembly, binary, object) : 1;
+    int rc = write_hosted_output(assembly, binary, object);
     rc = publish_output(rc, binary, output);
+#ifndef __APPLE__
     unlink(assembly);
+#endif
     unlink(binary);
     rmdir(temp_dir);
     return rc;
@@ -288,7 +312,7 @@ static int compile_link_input(const char *source, char *assembly, char *object) 
         _exit(1);
     }
     cf_compile_pipeline(text);
-    _exit(write_hosted_assembly(assembly) ? assemble_hosted(assembly, object, true) : 1);
+    _exit(write_hosted_output(assembly, object, true));
 }
 
 static int link_native(char *const inputs[], int count, const char *output, bool shared) {
@@ -352,7 +376,9 @@ static int link_native(char *const inputs[], int count, const char *output, bool
         unlink(args[i + first]);
         free(args[i + first]);
     }
+#ifndef __APPLE__
     unlink(assembly);
+#endif
     unlink(binary);
     rmdir(temp_dir);
     free(args);
@@ -445,6 +471,8 @@ int main(int argc, char **argv) {
     char *link_inputs[256];
     char **native_inputs = NULL;
     int   native_count = 0;
+    const char *dependency_target = NULL;
+    bool  dependency_scan = false;
     bool  shared = false;
     bool  compile_only = false;
     if (needs_native_link(argc, argv, &compile_only)) {
@@ -476,6 +504,16 @@ int main(int argc, char **argv) {
             break;
         }
         if (is_ignored_option(a)) continue;
+        if (strcmp(a, "-M") == 0) {
+            dependency_scan = true;
+            g_cf.cli_flags |= CLI_HOSTED_OBJ;
+            continue;
+        }
+        if (strcmp(a, "-MT") == 0) {
+            if (i + 1 >= argc) cf_die(0, "-MT requires a dependency target");
+            dependency_target = argv[++i];
+            continue;
+        }
         if (strcmp(a, "--grow-buffers") == 0) { g_cf.allow_buffer_growth = true; continue; }
         if (strncmp(a, "-x", 2) == 0) {
             if (!a[2]) {
@@ -485,7 +523,7 @@ int main(int argc, char **argv) {
             /* Consume the language switch and keep the usual input detection. */
             continue;
         }
-        if (compile_only && !native_inputs && is_link_option(a)) {
+        if ((compile_only || dependency_scan) && !native_inputs && is_link_option(a)) {
             if (link_option_has_arg(a) && ++i >= argc) cf_die(0, "%s requires an argument", a);
             continue;
         }
@@ -628,6 +666,20 @@ int main(int argc, char **argv) {
 
     bool special_output = gpu_mode || g_cf.target_arch == ARCH_WASM ||
                           (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
+    if (dependency_target && !dependency_scan) cf_die(0, "-MT requires -M");
+    if (dependency_scan) {
+        if (!input_arg || native_inputs || link_mode || special_output || out_path ||
+            (g_cf.cli_flags & (CLI_HOSTED_EXE | CLI_INLINE_CODE | CLI_EMIT_ONLY)))
+            cf_die(0, "-M expects a C source and writes dependencies to standard output");
+        const char *source = cf_load_source(input_arg);
+        if (!source) {
+            fprintf(stderr, "%s\n", g_cf.last_err);
+            return 1;
+        }
+        if (!cf_write_dependencies(stdout, source, input_arg, dependency_target))
+            cf_die(0, "cannot write dependencies");
+        return 0;
+    }
     if (native_inputs) {
         if (link_mode || special_output || (g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_INLINE_CODE | CLI_EMIT_ONLY)) ||
             (shared && (g_cf.cli_flags & CLI_HOSTED_EXE)))
