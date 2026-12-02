@@ -21,6 +21,7 @@
 #include <inttypes.h>
 #include <net/if.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <pwd.h>
 #include <semaphore.h>
@@ -1115,6 +1116,9 @@ static void inject_virtual_header(CfStr hdr) {
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("netinet/in.h"))) {
         inject_inet();
+    } else if (cf_str_eq(hdr, CF_STR_LIT("netinet/tcp.h"))) {
+        inject_inet();
+        DEFINE_HOST_INT(TCP_NODELAY);
     } else if (cf_str_eq(hdr, CF_STR_LIT("arpa/inet.h"))) {
         if (!s_vhdr_seen[VH_ARPA_INET]) {
             s_vhdr_seen[VH_ARPA_INET] = 1;
