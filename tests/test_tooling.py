@@ -74,6 +74,20 @@ def test_native_executable(td):
             print(f"  [FAIL] native executable run: {r.returncode} {r.stdout!r} {r.stderr!r}")
             return False
     print("  [PASS] native executables run with arguments after source removal")
+
+    with open(src, "w") as f:
+        f.write('#include <stdlib.h>\n#include <stdio.h>\n'
+                'static void done(void) { puts("done"); }\n'
+                'int main(void) { return atexit(done); }\n')
+    r = run([CF, "-o", "onexit", src], cwd=td)
+    if r.returncode != 0:
+        print(f"  [FAIL] native atexit link: {r.stderr}")
+        return False
+    r = run(["./onexit"], cwd=td)
+    if (r.returncode, r.stdout) != (0, "done\n"):
+        print(f"  [FAIL] native atexit callback: {r.returncode} {r.stdout!r} {r.stderr!r}")
+        return False
+    print("  [PASS] native atexit callbacks run after main returns")
     return True
 
 

@@ -39,7 +39,11 @@ RUNTIME_INTRINSICS = {"cf_run_parallel"}
 # Darwin virtual headers, which a Linux build does not emit.
 DARWIN_ONLY = {"__error", "mach_absolute_time", "mach_timebase_info",
                "pthread_jit_write_protect_np", "sys_icache_invalidate"}
-LINUX_ONLY = {"ptrace", "syscall"}
+LINUX_ONLY = {"clock_nanosleep", "explicit_bzero", "malloc_usable_size", "ptrace",
+              "pthread_condattr_setclock", "syscall"}
+
+# glibc supplies atexit at link time. Probe sigsetjmp through its public name.
+JIT_PROBE_SKIP = {"atexit", "__sigsetjmp"}
 
 
 def find_in(path, pattern):
@@ -113,18 +117,23 @@ def main():
                    "#include <sys/xattr.h>",
                    "#include <dlfcn.h>", "#include <pthread.h>",
                    "#include <sys/wait.h>", "#include <setjmp.h>", "#include <signal.h>",
-                   "#include <semaphore.h>", "#include <termios.h>", "#include <wchar.h>"]
+                   "#include <semaphore.h>", "#include <spawn.h>", "#include <termios.h>",
+                   "#include <wchar.h>"]
     if sys.platform == "darwin":
         # Declared only on Darwin (the compiler picks platform values when it is
         # built), so including them elsewhere would make the probe fail.
         probe_lines += ["#include <mach/mach_time.h>",
                         "#include <libkern/OSCacheControl.h>"]
     if sys.platform == "linux":
-        probe_lines.append("#include <sys/ptrace.h>")
+        probe_lines += ["#include <malloc.h>", "#include <sys/ptrace.h>"]
     probe_lines.append("int main(void) {")
     # extern *variables* (stdout, stderr, errno) are checked by rule 1; taking
     # their value here would test the object's contents, not its address.
-    funcs = sorted(n for n in header if n not in INTRINSICS and "(" in header[n])
+    funcs = sorted(n for n in header if n not in INTRINSICS | JIT_PROBE_SKIP and "(" in header[n])
+    if sys.platform != "darwin":
+        glibc = os.confstr("CS_GNU_LIBC_VERSION") if "CS_GNU_LIBC_VERSION" in os.confstr_names else None
+        if not glibc or tuple(map(int, glibc.split()[-1].split("."))) < (2, 36):
+            funcs.remove("arc4random_uniform")
     if os.uname().machine not in ("aarch64", "arm64"):
         funcs = [n for n in funcs if n not in {"ldexpl", "frexpl", "fabsl"}]
     if sys.platform != "darwin":
@@ -147,8 +156,7 @@ def main():
                   f"{(r.stderr or r.stdout).strip()[:400]}")
             fails += 1
         else:
-            print(f"  [PASS] all {len(funcs)} non-intrinsic declarations resolve "
-                  "on this host (compile-time probe)")
+            print(f"  [PASS] all {len(funcs)} JIT declarations resolve on this host")
 
     # 3. coverage (advisory)
     used = exercised_names()
