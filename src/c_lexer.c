@@ -28,6 +28,7 @@
 #include <pwd.h>
 #include <semaphore.h>
 #include <signal.h>
+#include <spawn.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -215,7 +216,7 @@ static void macro_index_insert(uint32_t idx) {
 enum {
     VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_IOCTL, VH_GRP,
     VH_NETDB, VH_NET_IF, VH_SIGSET, VH_POLL, VH_PTRACE, VH_UIO, VH_SHM, VH_XATTR, VH_MALLOC,
-    VH_ATOMICS, VH_ARM64_PTRACE, VH_COUNT
+    VH_ATOMICS, VH_ARM64_PTRACE, VH_SPAWN, VH_COUNT
 };
 static uint8_t  s_vhdr_seen[VH_COUNT]; /* prevent duplicate virtual header injection */
 
@@ -1711,6 +1712,15 @@ static bool inject_virtual_header(CfStr hdr) {
             DEFINE_WAIT_MACRO(WSTOPSIG);
             pp_emit_str("extern pid_t wait(int *);\n"
                         "extern pid_t waitpid(pid_t, int *, int);\n");
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("spawn.h"))) {
+        if (!s_vhdr_seen[VH_SPAWN]) {
+            s_vhdr_seen[VH_SPAWN] = 1;
+            inject_sys_types();
+            EMIT_HOST_OPAQUE(posix_spawn_file_actions_t);
+            EMIT_HOST_OPAQUE(posix_spawnattr_t);
+            pp_emit_str("extern int posix_spawn(pid_t *, const char *, const posix_spawn_file_actions_t *, "
+                        "const posix_spawnattr_t *, char *const *, char *const *);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("fcntl.h"))) {
         if (!s_vhdr_seen[9]) {
