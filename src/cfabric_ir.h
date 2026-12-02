@@ -578,6 +578,7 @@ typedef struct {
     uint8_t  is_variadic;
     uint8_t  is_var;            /* 1 = extern *variable*, 0 = function */
     uint8_t  visibility;
+    bool     no_inline;
     void    *resolved_addr;     /* dlsym(name); for a var, the object's address */
 } ExternFn;
 
@@ -604,6 +605,7 @@ typedef struct {
     uint8_t  uses_va_start;
     uint8_t  label_addresses;
     uint8_t  visibility;
+    bool     no_inline;
     uint32_t local_mem_bytes;  /* Stack bytes for &local, local arrays & structs */
     uint32_t quad_param_off[MAX_CALL_ARGS];
     uint32_t jit_offset;       /* Byte offset of prologue in jit_buf */

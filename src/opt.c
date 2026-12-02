@@ -1213,7 +1213,7 @@ static bool core_is_inlinable(uint32_t cid, uint32_t caller_id) {
     if (cid == caller_id) return false;
     const IPCore *cal = &g_cf.cores[cid];
     if (cf_core_has_quad_abi(cal)) return false;
-    if (!cal->is_defined || cal->label_addresses || cal->local_mem_bytes > 0 ||
+    if (!cal->is_defined || cal->no_inline || cal->label_addresses || cal->local_mem_bytes > 0 ||
         cf_preemptible_function(cal)) return false;
     if (strcmp(cal->name, "__cf_init_globals") == 0 || strcmp(cal->name, "main") == 0) return false;
     uint32_t live = 0;

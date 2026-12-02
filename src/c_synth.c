@@ -900,6 +900,7 @@ typedef struct {
     uint8_t alignment;
     uint8_t visibility;
     bool packed;
+    bool no_inline;
 } DeclAttributes;
 
 static uint8_t merge_visibility(uint8_t old, uint8_t next) {
@@ -949,6 +950,8 @@ static void parse_attributes(DeclAttributes *attrs) {
                 attrs->packed = true;
             } else if (cf_str_eq(name, CF_STR_LIT("visibility")) && attrs) {
                 attrs->visibility = merge_visibility(attrs->visibility, parse_visibility());
+            } else if (cf_str_eq(name, CF_STR_LIT("noinline"))) {
+                if (attrs) attrs->no_inline = true;
             } else if (cf_str_eq(name, CF_STR_LIT("unused")) ||
                        cf_str_eq(name, CF_STR_LIT("deprecated")) ||
                        cf_str_eq(name, CF_STR_LIT("warn_unused_result")) ||
@@ -3878,6 +3881,10 @@ static void synth_local_decl(void) {
                 g_cf.externs[eid].num_params = sig.num_params;
                 g_cf.externs[eid].is_variadic = sig.is_variadic;
                 g_cf.externs[eid].visibility = merge_visibility(g_cf.externs[eid].visibility, attrs.visibility);
+                if (attrs.no_inline) {
+                    int cid = find_symbol(SYM_CORE, name);
+                    if (cid >= 0) g_cf.cores[cid].no_inline = true;
+                }
                 memcpy(g_cf.externs[eid].param_types, sig.param_types,
                        sig.num_params * sizeof(sig.param_types[0]));
                 return;
@@ -7581,12 +7588,18 @@ void cf_synth_program(void) {
                     }
                     ExternFn *ef = &g_cf.externs[eid];
                     uint8_t visibility = merge_visibility(ef->visibility, attrs.visibility);
+                    bool no_inline = ef->no_inline || attrs.no_inline;
                     memset(ef, 0, sizeof(*ef));
                     cf_str_terminate(ef->name, name);
                     ef->ret_type    = ty;
                     ef->num_params  = nparams;
                     ef->is_variadic = is_va ? 1 : 0;
                     ef->visibility = visibility;
+                    ef->no_inline = no_inline;
+                    if (no_inline) {
+                        int cid = find_symbol(SYM_CORE, name);
+                        if (cid >= 0) g_cf.cores[cid].no_inline = true;
+                    }
                     for (uint8_t i = 0; i < nparams; i++) ef->param_types[i] = ptypes[i];
                 } else {
                     /* Forward declaration of internal function */
@@ -7604,6 +7617,7 @@ void cf_synth_program(void) {
                         c->is_static   = 1;
                         for (uint8_t i = 0; i < nparams; i++) c->param_types[i] = ptypes[i];
                     }
+                    g_cf.cores[cid].no_inline |= attrs.no_inline;
                 }
             } else if (peek_kind() == TOK_LBRACE) {
                 int cid = find_symbol(SYM_CORE, name);
@@ -7611,6 +7625,8 @@ void cf_synth_program(void) {
                 int eid = find_symbol(SYM_EXTERN, name);
                 uint8_t visibility = merge_visibility(eid >= 0 ? g_cf.externs[eid].visibility : 0,
                                                       attrs.visibility);
+                bool no_inline = attrs.no_inline || (cid >= 0 && g_cf.cores[cid].no_inline) ||
+                                 (eid >= 0 && g_cf.externs[eid].no_inline);
                 if (cid < 0) {
                     if (g_cf.core_count >= MAX_CORES) cf_die((int)cur_line(), "too many functions");
                     cid = (int)g_cf.core_count++;
@@ -7625,6 +7641,7 @@ void cf_synth_program(void) {
                 c->is_defined  = 1;
                 c->is_static  = internal;
                 c->visibility = visibility;
+                c->no_inline = no_inline;
                 for (uint8_t i = 0; i < nparams; i++) c->param_types[i] = ptypes[i];
 
                 if (cf_str_eq(name, CF_STR_LIT("main")) || cf_str_eq(name, CF_STR_LIT("kmain"))) {
