@@ -22,6 +22,7 @@
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <pwd.h>
 #include <semaphore.h>
@@ -199,7 +200,7 @@ static void macro_index_insert(uint32_t idx) {
 }
 enum {
     VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_IOCTL, VH_GRP,
-    VH_NETDB, VH_NET_IF, VH_SIGSET, VH_COUNT
+    VH_NETDB, VH_NET_IF, VH_SIGSET, VH_POLL, VH_COUNT
 };
 static uint8_t  s_vhdr_seen[VH_COUNT]; /* prevent duplicate virtual header injection */
 
@@ -1441,6 +1442,24 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern int mkdir(const char *, mode_t);\n"
                 "extern mode_t umask(mode_t);\n"
             );
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("poll.h")) || cf_str_eq(hdr, CF_STR_LIT("sys/poll.h"))) {
+        if (!s_vhdr_seen[VH_POLL]) {
+            s_vhdr_seen[VH_POLL] = 1;
+            char text[64];
+            snprintf(text, sizeof(text), "typedef uint%zu_t nfds_t;\n", sizeof(nfds_t) * 8);
+            pp_emit_str(text);
+            HostField fields[] = {
+                HOST_FIELD(pollfd, fd), HOST_FIELD(pollfd, events), HOST_FIELD(pollfd, revents),
+            };
+            EMIT_HOST_STRUCT(pollfd, fields);
+            DEFINE_HOST_INT(POLLIN);
+            DEFINE_HOST_INT(POLLPRI);
+            DEFINE_HOST_INT(POLLOUT);
+            DEFINE_HOST_INT(POLLERR);
+            DEFINE_HOST_INT(POLLHUP);
+            DEFINE_HOST_INT(POLLNVAL);
+            pp_emit_str("extern int poll(struct pollfd *, nfds_t, int);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/select.h"))) {
         inject_select();
