@@ -58,6 +58,17 @@ int probe(int x) {{
         assert probe_fn(lib.cf_get_fn(b"probe"))(4) == 114
     print("  [PASS] speculative array sizing preserves a grown slot buffer")
 
+    # A leading comment makes the preprocessor copy the logical line into scratch.
+    oversize_line = b"/* comment */" + b" " * 20000 + b"int grown(void) { return 1; }\n"
+    for growth in (0, 1, 0):
+        lib.cf_set_buffer_growth(growth)
+        if growth:
+            assert lib.cf_compile(oversize_line) == 0, lib.cf_last_error().decode()
+        else:
+            assert lib.cf_compile(oversize_line) == -1
+            assert b"static capacity" in lib.cf_last_error()
+    print("  [PASS] static preprocessor limits are restored after growth")
+
     if sys.platform in ("linux", "android"):
         src = b"#include <errno.h>\nint *errno_address(void) { return &errno; }"
         assert lib.cf_compile(src) == 0, lib.cf_last_error()

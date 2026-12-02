@@ -70,8 +70,7 @@ static void pp_detach_heap(PpBuffer *buf) {
     buf->on_heap = false;
 }
 
-/* Called at the start of each translation unit so a policy change back to
- * static mode really drops any buffers grown by an earlier compile. */
+/* Drop buffers grown by a previous translation unit when returning to static mode. */
 static void pp_apply_static_policy(void) {
     pp_detach_heap(&s_macro_text);
     pp_detach_heap(&s_macro_params);
@@ -1403,19 +1402,24 @@ static size_t string_escape(const char **pp, uint32_t line, char bytes[4]) {
 }
 
 void cf_lex_and_preprocess(const char *src) {
-    if (!g_cf.allow_buffer_growth) {
+    if (g_cf.allow_buffer_growth) {
+        if (s_macros == s_static_macros) {
+            s_macros = NULL;
+            s_macro_capacity = 0;
+        }
+    } else if (s_macros != s_static_macros) {
         pp_apply_static_policy();
-        if (s_macros != s_static_macros) free(s_macros);
+        free(s_macros);
         s_macros = s_static_macros;
         s_macro_capacity = PP_STATIC_MACROS;
-    } else if (s_macros == s_static_macros) {
-        s_macros = NULL;
-        s_macro_capacity = 0;
     }
     s_macro_count = 0;
     s_macro_text.len = 0;
     s_macro_params.len = 0;
-    memset(s_macro_head, 0, sizeof(s_macro_head));
+    /* The first unit starts with a zeroed index. Mark it used before parsing. */
+    static bool has_previous_unit;
+    if (has_previous_unit) memset(s_macro_head, 0, sizeof(s_macro_head));
+    has_previous_unit = true;
     g_cf.pp_buf = NULL;
     s_pp_output.len = 0;
     s_pp_line     = 0;
