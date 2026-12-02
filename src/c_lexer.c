@@ -535,6 +535,7 @@ static void inject_termios(void) {
         "extern int tcgetattr(int, struct termios *);\n"
         "extern int tcsetattr(int, int, const struct termios *);\n"
         "extern int tcflush(int, int);\n"
+        "extern int tcdrain(int);\n"
         "extern speed_t cfgetispeed(const struct termios *);\n"
         "extern speed_t cfgetospeed(const struct termios *);\n"
         "extern int cfsetispeed(struct termios *, speed_t);\n"
