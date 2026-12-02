@@ -13,6 +13,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -21,6 +22,7 @@
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 
@@ -647,6 +649,7 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern int fputc(int, void *);\n"
                 "extern int fgetc(void *);\n"
                 "extern int getc(void *);\n"
+                "extern void rewind(void *);\n"
                 "extern char *fgets(char *, int, void *);\n"
                 "extern int fileno(void *);\n"
                 "extern int feof(void *);\n"
@@ -848,6 +851,7 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern ssize_t read(int, void *, size_t);\n"
                 "extern ssize_t write(int, const void *, size_t);\n"
                 "extern off_t lseek(int, off_t, int);\n"
+                "extern int truncate(const char *, off_t);\n"
                 "extern int ftruncate(int, off_t);\n"
                 "extern int fsync(int);\n"
                 "extern int close(int);\n"
@@ -968,6 +972,7 @@ static void inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("O_RDONLY", "0");
             DEFINE_MACRO("O_WRONLY", "1");
             DEFINE_MACRO("O_RDWR",   "2");
+            DEFINE_HOST_INT(O_SYNC);
 #ifdef __APPLE__
             DEFINE_MACRO("O_CREAT",  "512");
             DEFINE_MACRO("O_TRUNC",  "1024");
@@ -990,7 +995,9 @@ static void inject_virtual_header(CfStr hdr) {
             pp_emit_str(mode_type);
             pp_emit_str(
                 "extern int stat(const char *, struct stat *);\n"
+                "extern int lstat(const char *, struct stat *);\n"
                 "extern int fstat(int, struct stat *);\n"
+                "extern int fchmod(int, mode_t);\n"
                 "extern int mkdir(const char *, mode_t);\n"
                 "extern mode_t umask(mode_t);\n"
             );
@@ -1012,6 +1019,9 @@ static void inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("MAP_SHARED",  "1");
             DEFINE_MACRO("MAP_PRIVATE", "2");
             DEFINE_MACRO("MAP_FAILED",  "((void *)-1)");
+            DEFINE_HOST_INT(MS_SYNC);
+            DEFINE_HOST_INT(MS_ASYNC);
+            DEFINE_HOST_INT(MS_INVALIDATE);
 #ifdef __APPLE__
             DEFINE_MACRO("MAP_ANON", "4096");   /* 0x1000 */
             DEFINE_MACRO("MAP_JIT",  "2048");   /* 0x800 */
@@ -1022,6 +1032,7 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern void *mmap(void *, size_t, int, int, int, long);\n"
                 "extern int munmap(void *, size_t);\n"
                 "extern int mprotect(void *, size_t, int);\n"
+                "extern int msync(void *, size_t, int);\n"
             );
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("dlfcn.h"))) {
