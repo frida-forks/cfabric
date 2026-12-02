@@ -126,6 +126,25 @@ def differential_cases():
         }
     """
 
+    out["switch_case_ranges"] = """
+        #include <stdio.h>
+        static int signed_range(int x) {
+            switch (x) { case -4 ... 6: return 1; case 7: return 2; default: return 0; }
+        }
+        static int unsigned_range(unsigned long x) {
+            switch (x) {
+            case 0x7fffffffffffffffUL ... 0x8000000000000001UL: return 3;
+            default: return 0;
+            }
+        }
+        int main(void) {
+            for (int i = -5; i <= 8; ++i) printf("%d", signed_range(i));
+            for (unsigned long i = 0x7ffffffffffffffeUL; i < 0x8000000000000003UL; ++i)
+                printf("%d", unsigned_range(i));
+            return 0;
+        }
+    """
+
     out["multiline_macro_comments"] = """
         #include <stdio.h>
         #define PACK(declaration) declaration __attribute__((packed))

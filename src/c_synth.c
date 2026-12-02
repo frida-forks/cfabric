@@ -6886,7 +6886,18 @@ static void synth_stmt_value(ExprVal *value) {
                 if (tk == TOK_KW_CASE) {
                     uint16_t constant = emit_const_int(parse_const_expr());
                     constant = coerce_wire(constant, make_type(TY_I64), type);
-                    uint16_t cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, value, constant, WIRE_NONE, 0);
+                    bool range = peek_kind() == TOK_ELLIPSIS;
+                    bool is_unsigned = ty_is_unsigned(type);
+                    uint8_t cc = range ? (is_unsigned ? CC_HS : CC_GE) : CC_EQ;
+                    uint16_t cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, cc, value, constant, WIRE_NONE, 0);
+                    if (range) {
+                        s_pos++;
+                        uint16_t end = emit_const_int(parse_const_expr());
+                        end = coerce_wire(end, make_type(TY_I64), type);
+                        uint8_t upper_cc = is_unsigned ? CC_LS : CC_LE;
+                        uint16_t upper = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, upper_cc, value, end, WIRE_NONE, 0);
+                        cmp = emit_node(OP_AND, FLAG_PURE | FLAG_BOOL, 0, cmp, upper, WIRE_NONE, 0);
+                    }
                     emit_node(OP_BRNZ, 0, 0, cmp, WIRE_NONE, WIRE_NONE, (int32_t)label);
                 } else {
                     if (default_label != end_label) cf_die((int)cur_line(), "duplicate default label");
