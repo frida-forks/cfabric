@@ -959,6 +959,7 @@ static bool inject_virtual_header(CfStr hdr) {
         if (!s_vhdr_seen[2]) {
             s_vhdr_seen[2] = 1;
             DEFINE_MACRO("EOF", "(-1)");
+            DEFINE_HOST_INT(BUFSIZ);
             DEFINE_MACRO("SEEK_SET", "0");
             DEFINE_MACRO("SEEK_CUR", "1");
             DEFINE_MACRO("SEEK_END", "2");
