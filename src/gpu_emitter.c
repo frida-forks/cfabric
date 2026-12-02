@@ -243,7 +243,9 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         if (n->op == OP_FFLOP_RD) {
             if (s_local_slot[slot]) {
                 if (s_ptx) gpu_printf("  ld.local.u64 %s, [cf_locals + %u];\n", d, slot * 8u);
-                else       gpu_printf("  r%u = cf_locals[%u];\n", idx, slot);
+                else if (is_fp((uint16_t)idx))
+                    gpu_printf("  r%u = cf_bits_f32((uint32_t)cf_locals[%u]);\n", idx, slot);
+                else gpu_printf("  r%u = cf_locals[%u];\n", idx, slot);
             } else {
                 if (s_ptx) gpu_printf("  ld.u64 %s, [%%cf_args + %u];\n", d, slot * 8u);
                 else       gpu_printf("  r%u = cf_args[%u];\n", idx, slot);
@@ -251,7 +253,9 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         } else {
             reg(aa, sizeof(aa), n->in0);
             if (s_ptx) gpu_printf("  st.local.u64 [cf_locals + %u], %s;\n", slot * 8u, aa);
-            else       gpu_printf("  cf_locals[%u] = %s;\n", slot, aa);
+            else if (is_fp(n->in0))
+                gpu_printf("  cf_locals[%u] = (uint64_t)cf_bits_u32((float)%s);\n", slot, aa);
+            else gpu_printf("  cf_locals[%u] = %s;\n", slot, aa);
         }
         return;
     }

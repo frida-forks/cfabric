@@ -144,6 +144,39 @@ def main():
                 print(f"         rc={r.returncode} out={r.stdout[:200]!r} err={r.stderr[:200]!r}")
                 fails += 1
 
+    # 5d. FP correctness: the Mandelbrot PPM must be byte-identical on GPU
+    example = os.path.join(ROOT, "examples", "gpu", "mandelbrot.c")
+    ppmsrc = os.path.join(ROOT, "examples", "gpu", "gpu_ppm.c")
+    if shutil.which("xcrun") and os.path.exists(example) and os.path.exists(ppmsrc):
+        with tempfile.TemporaryDirectory() as td:
+            cpu_ppm = os.path.join(td, "cpu.ppm")
+            gpu_ppm = os.path.join(td, "gpu.ppm")
+            msl = os.path.join(td, "m.metal")
+            # CPU run writes mandelbrot.ppm in cwd; copy it out of the way.
+            cpu_run = run([CF, example], cwd=td)
+            produced = os.path.join(td, "mandelbrot.ppm")
+            if cpu_run.returncode == 0 and os.path.exists(produced):
+                os.replace(produced, cpu_ppm)
+            emit = run([CF, "--gpu=metal", example, "-o", msl])
+            exe = os.path.join(td, "gpu_ppm")
+            cc = subprocess.run(["cc", "-std=c99", "-I" + os.path.join(ROOT, "include"),
+                                 ppmsrc, "-L" + ROOT, "-lcfabric", "-o", exe],
+                                cwd=ROOT, capture_output=True, text=True)
+            if cc.returncode == 0:
+                env = dict(os.environ)
+                env["DYLD_LIBRARY_PATH"] = ROOT
+                got = subprocess.run([exe, msl, "256", "256", gpu_ppm], cwd=ROOT,
+                                     capture_output=True, text=True, env=env, timeout=120)
+                ok = (emit.returncode == 0 and got.returncode == 0 and
+                      os.path.exists(cpu_ppm) and os.path.exists(gpu_ppm) and
+                      open(cpu_ppm, "rb").read() == open(gpu_ppm, "rb").read())
+                print(f"  [{'PASS' if ok else 'FAIL'}] GPU Mandelbrot PPM is byte-identical to CPU")
+                if not ok:
+                    print(f"         emit={emit.stderr[:100]!r} gpu={got.stderr[:100]!r}")
+                    fails += 1
+            else:
+                print("  [SKIP] PPM harness could not be compiled")
+
     # 6. Launcher fails cleanly without vendor drivers
     fixture = os.path.join(ROOT, "tests", "gpu_launch_probe.c")
     if os.path.exists(fixture):
