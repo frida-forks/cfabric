@@ -248,3 +248,14 @@ recursive `fib`, a SIMD dot product and `poly_mac`. Each row also compares the
 returned value so a timing run doubles as a correctness check. The GPU column
 includes per-launch command-buffer creation, so one-shot launches are slower
 than the batched path measured by `make bench-gpu-batch`.
+
+## Pi-digit benchmark
+
+`make bench-pi-digits` computes hexadecimal π digits with an integer-only BBP
+kernel (`bench/pi_kernel.c`) for 1 s, 10 s and 60 s on four engines: CPU JIT,
+CPU with 8 pthreads, one Metal thread, and 256 Metal threads. It prints digits
+produced, hex digits/s, the decimal-equivalent count and a human-readable
+decimal prefix (`3.14159...`) converted from the computed hex digits. Set
+`PI_DURATIONS=0.1` for a quick smoke test. Batched Metal submission is not
+included: the batch launcher stalls on the large per-call globals buffers this
+kernel needs.

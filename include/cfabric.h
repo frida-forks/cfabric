@@ -53,6 +53,10 @@ void cf_reset_globals(void);
 void *cf_data_arena_ptr(void);
 uint32_t cf_data_size(void);
 
+/* Byte offset of a global/static variable inside the data arena, or
+ * 0xFFFFFFFFu when not found. Offsets are stable across CPU and GPU runs. */
+uint32_t cf_global_offset(const char *name);
+
 /* Source and preprocessor text use static buffers by default (zero malloc in
  * the compiler). Call with 1 to let them grow on the heap when compiling
  * oversized sources or headers; 0 restores the static policy. The setting

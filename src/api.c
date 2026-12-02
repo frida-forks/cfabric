@@ -94,3 +94,11 @@ void cf_reset_globals(void) {
 
 void *cf_data_arena_ptr(void) { return g_cf.data_arena; }
 uint32_t cf_data_size(void) { return g_cf.data_used; }
+
+uint32_t cf_global_offset(const char *name) {
+    if (!name) return 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < g_cf.global_count; i++)
+        if (strcmp(g_cf.globals[i].name, name) == 0)
+            return g_cf.globals[i].data_off;
+    return 0xFFFFFFFFu;
+}
