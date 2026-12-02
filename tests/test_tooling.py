@@ -265,22 +265,27 @@ def test_macho_object(td):
             f.write(source)
 
     for cmd in (
-        [CF, "-c", "-std=gnu99", "-D_XOPEN_SOURCE=700", "-D_POSIX_C_SOURCE=200809L",
+        [CF, "-dynamic", "-c", "-std=gnu99", "-D_XOPEN_SOURCE=700", "-D_POSIX_C_SOURCE=200809L",
          "-Wall", "-fPIC", "-Wsign-compare", "-MMD", "-o", "guest part.o", "guest.c"],
         [CF, "-c", "bias.c"],
-        ["cc", "-dynamiclib", "-Wl,-dead_strip", "-Wl,-install_name,@rpath/libguest.dylib",
+        [CF, "-c", "driver.c"],
+        [CF, "-dynamic", "-dynamiclib", "-Wl,-dead_strip", "-install_name", "@rpath/libguest.dylib",
          "-o", "libguest.dylib", "guest part.o", "bias.o"],
-        ["cc", "-o", "macho-driver", "driver.c", "./libguest.dylib", "-Wl,-rpath,@loader_path"],
+        [CF, "-x", "none", "-dynamic", "-o", "macho-driver", "driver.o", "./libguest.dylib",
+         "-Wl,-rpath,@loader_path"],
+        [CF, "-shared", "-o", "./libdefault.dylib", "guest part.o", "bias.c"],
+        [CF, "-o", "macho-default", "driver.o", "./libdefault.dylib"],
     ):
         r = run(cmd, cwd=td)
         if r.returncode:
             print(f"  [FAIL] Mach-O object build {cmd}: {r.returncode} {r.stderr}")
             return False
-    r = run(["./macho-driver"], cwd=td)
-    if (r.returncode, r.stdout) != (0, "value:7:2.50\nvalue:8:2.50\n"):
-        print(f"  [FAIL] Mach-O object run: {r.returncode} {r.stdout!r} {r.stderr!r}")
-        return False
-    print("  [PASS] ARM64 Mach-O objects link and run through a macOS dylib")
+    for path in ("./macho-driver", "./macho-default"):
+        r = run([path], cwd=td)
+        if (r.returncode, r.stdout) != (0, "value:7:2.50\nvalue:8:2.50\n"):
+            print(f"  [FAIL] Mach-O run {path}: {r.returncode} {r.stdout!r} {r.stderr!r}")
+            return False
+    print("  [PASS] macOS -dynamic, -dynamiclib and -shared produce runnable Mach-O binaries")
     return True
 
 

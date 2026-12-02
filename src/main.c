@@ -99,8 +99,10 @@ static void print_usage(void) {
         "  --bare-metal           Emit bootable bare-metal kernel (-o path)\n"
         "  --exe                  Emit a Linux ARM64 executable (default: a.out)\n"
         "  -c                     Emit a native ARM64 object on Linux or macOS (default: <source>.o)\n"
-        "  -shared                Link a Linux ARM64 shared library (default: a.out)\n"
-        "  <object> ...           Link Linux ARM64 objects and libraries into an executable\n"
+        "  -shared                Link a native ARM64 shared library (default: a.out)\n"
+        "  -dynamiclib            macOS: Alias for -shared\n"
+        "  -dynamic               macOS: Use dynamic linking\n"
+        "  <object> ...           Link native ARM64 objects and libraries into an executable\n"
         "  -fPIC                  Enable the PIC macros for hosted output\n"
         "  --grow-buffers         Allow heap growth for large sources/headers (default: static)\n"
         "  -o <path>              Output path (before source, or after it in an output mode)\n"
@@ -110,22 +112,35 @@ static void print_usage(void) {
 }
 
 static bool link_option_has_arg(const char *arg) {
+#ifdef __APPLE__
+    if (strcmp(arg, "-install_name") == 0) return true;
+#endif
     return strcmp(arg, "-L") == 0 || strcmp(arg, "-l") == 0 || strcmp(arg, "-Xlinker") == 0;
 }
 
 static bool is_link_option(const char *arg) {
+#ifdef __APPLE__
+    if (!strcmp(arg, "-dynamic") || !strcmp(arg, "-install_name")) return true;
+#endif
     return !strncmp(arg, "-l", 2) || !strncmp(arg, "-L", 2) || !strncmp(arg, "-Wl,", 4) ||
            !strcmp(arg, "-Xlinker") || !strcmp(arg, "-pthread") || !strcmp(arg, "-rdynamic") ||
            !strcmp(arg, "-nostdlib") || !strcmp(arg, "-nodefaultlibs") || !strcmp(arg, "-pie") ||
            !strcmp(arg, "-no-pie") || !strcmp(arg, "-static") || !strcmp(arg, "-s");
 }
 
+static bool is_shared_option(const char *arg) {
+#ifdef __APPLE__
+    if (strcmp(arg, "-dynamiclib") == 0) return true;
+#endif
+    return strcmp(arg, "-shared") == 0;
+}
+
 static bool is_link_artifact(const char *arg) {
     const char *name = strrchr(arg, '/');
     name = name ? name + 1 : arg;
     const char *suffix = strrchr(name, '.');
-    return suffix && (!strcmp(suffix, ".o") || !strcmp(suffix, ".a") || !strcmp(suffix, ".so") ||
-                      strstr(name, ".so."));
+    return suffix && (!strcmp(suffix, ".o") || !strcmp(suffix, ".a") || !strcmp(suffix, ".dylib") ||
+                      !strcmp(suffix, ".so") || strstr(name, ".so."));
 }
 
 static bool needs_native_link(int argc, char **argv, bool *compile_only) {
@@ -136,7 +151,7 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
         if (!strcmp(arg, "--")) break;
         if (!strcmp(arg, "-c")) { *compile_only = true; return false; }
         if (!strcmp(arg, "-e") || !strcmp(arg, "--link")) return false;
-        if (!strcmp(arg, "-shared") && (!files || output || artifact)) return true;
+        if (is_shared_option(arg) && (!files || output || artifact)) return true;
         if (!strcmp(arg, "--exe")) output = true;
         if (!strcmp(arg, "-o")) { output = true; i++; continue; }
         if (!strcmp(arg, "-I") || !strcmp(arg, "-D") || !strcmp(arg, "-x") ||
@@ -255,7 +270,6 @@ static int write_hosted(const char *input, const char *output, bool object) {
     return rc;
 }
 
-#if defined(__linux__)
 static int compile_link_input(const char *source, char *assembly, char *object) {
     /* A failed translation unit exits in cf_die. Keep it in a child so the
      * driver can still remove all the staged files. */
@@ -264,7 +278,7 @@ static int compile_link_input(const char *source, char *assembly, char *object) 
         fprintf(stderr, "cfabric: cannot start compiler: %s\n", strerror(errno));
         return 1;
     }
-    if (worker) return wait_for_tool(worker, "compile shared library input");
+    if (worker) return wait_for_tool(worker, "compile native link input");
 
     g_cf.cli_flags |= CLI_HOSTED_OBJ;
     if (cf_fabric_init() != 0) cf_die(0, "failed to initialize JIT fabric");
@@ -289,7 +303,7 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     }
     if (!has_input) cf_die(0, "native linking requires an input file");
 
-    char **args = calloc((size_t)count + 5, sizeof(*args));
+    char **args = calloc((size_t)count + 9, sizeof(*args));
     if (!args) cf_die(0, "cannot allocate linker arguments");
     char temp_dir[PATH_MAX], assembly[PATH_MAX + 16], binary[PATH_MAX + 16];
     stage_output(output, temp_dir);
@@ -298,7 +312,18 @@ static int link_native(char *const inputs[], int count, const char *output, bool
 
     int first = 0;
     args[first++] = "cc";
-    if (shared) args[first++] = "-shared";
+    if (shared) {
+#ifdef __APPLE__
+        args[first++] = "-dynamiclib";
+        /* Use the published path for the default dylib install name. */
+        args[first++] = "-Xlinker";
+        args[first++] = "-final_output";
+        args[first++] = "-Xlinker";
+        args[first++] = (char *)output;
+#else
+        args[first++] = "-shared";
+#endif
+    }
     memcpy(args + first, inputs, (size_t)count * sizeof(*args));
     args[count + first] = "-o";
     args[count + first + 1] = binary;
@@ -333,7 +358,6 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     free(args);
     return rc;
 }
-#endif
 #endif
 
 /* Separate compilation: every input is compiled on its own and appended to
@@ -482,7 +506,7 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--exe") == 0)        { g_cf.cli_flags |= CLI_HOSTED_EXE;  continue; }
         if (strcmp(a, "-c") == 0)           { g_cf.cli_flags |= CLI_HOSTED_OBJ;  continue; }
         if (strcmp(a, "-fPIC") == 0)        { g_cf.cli_flags |= CLI_PIC;         continue; }
-        if (strcmp(a, "-shared") == 0) {
+        if (is_shared_option(a)) {
             shared = true;
             if (!native_inputs) native_inputs = malloc((size_t)argc * sizeof(*native_inputs));
             if (!native_inputs) cf_die(0, "cannot allocate linker inputs");
@@ -606,7 +630,7 @@ int main(int argc, char **argv) {
         if (link_mode || special_output || (g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_INLINE_CODE | CLI_EMIT_ONLY)) ||
             (shared && (g_cf.cli_flags & CLI_HOSTED_EXE)))
             cf_die(0, "native linking cannot be combined with another output mode");
-#if defined(__linux__) && defined(__aarch64__)
+#ifdef CF_HOSTED_ARM64
         if (g_cf.target_arch != HOST_ARCH) cf_die(0, "native linking requires the ARM64 target");
         if (g_cf.par_threads > 0) cf_die(0, "native linking does not support --parallel");
         if (link_jobs != 0) cf_die(0, "--jobs requires --link");
@@ -614,7 +638,7 @@ int main(int argc, char **argv) {
         free(native_inputs);
         return rc;
 #else
-        cf_die(0, "native linking is available on Linux ARM64 hosts");
+        cf_die(0, "native linking is available on Linux and macOS ARM64 hosts");
 #endif
     }
     /* A trailing -o belongs to the program unless an output mode was selected. */

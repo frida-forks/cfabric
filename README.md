@@ -238,14 +238,16 @@ and ELF format on Linux. `-fPIC` defines `__PIC__` and `__pic__`.
 ar rcs libexample.a library.o
 
 # macOS
-cc -dynamiclib -o libexample.dylib library.o
+./cfabric -dynamiclib -o libexample.dylib library.o
 
 # Linux
 ./cfabric -shared -o libexample.so library.o
 ```
 
-On Linux, `-shared` accepts C sources, objects, and archives and uses the
-system linker to produce a shared library.
+`-shared` accepts C sources, objects, and archives and uses the system linker
+to produce a shared library. On macOS, `-dynamiclib` is an alias for `-shared`.
+Use `-dynamic` to request dynamic linking for either an executable or a shared
+library.
 
 ### 1b. Real libraries: the TIGR rasteriser (`examples/tigr`)
 ```sh
