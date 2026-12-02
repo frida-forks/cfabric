@@ -140,7 +140,7 @@ static void expect_tok(uint16_t kind, const char *what) {
     s_pos++;
 }
 
-static CType make_type(uint8_t base) {
+static CType make_type(uint16_t base) {
     CType t;
     memset(&t, 0, sizeof(t));
     t.base = base;
@@ -1009,6 +1009,28 @@ static bool try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, size_t max_len,
     return true;
 }
 
+static uint32_t alloc_record(void) {
+    if (g_cf.struct_count >= MAX_STRUCTS) cf_die((int)cur_line(), "too many structs/unions");
+    uint32_t id = g_cf.struct_count++;
+    StructDef *record = &g_cf.structs[id];
+    /* Reuse the backing storage when compiling the next translation unit. */
+    *record = (StructDef){.fields = record->fields, .field_capacity = record->field_capacity};
+    return id;
+}
+
+static void add_record_field(StructDef *record, StructField field) {
+    if (record->num_fields == record->field_capacity) {
+        if (record->num_fields == UINT16_MAX) cf_die((int)cur_line(), "too many struct/union fields");
+        uint32_t capacity = record->field_capacity ? 2u * record->field_capacity : 8u;
+        if (capacity > UINT16_MAX) capacity = UINT16_MAX;
+        StructField *fields = realloc(record->fields, capacity * sizeof(*fields));
+        if (!fields) cf_die((int)cur_line(), "cannot grow struct/union fields");
+        record->fields = fields;
+        record->field_capacity = (uint16_t)capacity;
+    }
+    record->fields[record->num_fields++] = field;
+}
+
 static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
     StructDef *sd = &g_cf.structs[sid];
     sd->num_fields = 0;
@@ -1065,11 +1087,10 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
                              g_cf.tokens[s_pos + 1].kind != TOK_RBRACE))
                 cf_die((int)cur_line(), "flexible array must be the last member of a struct with another named member");
             if (fname.len || ty_is_struct(ft)) have_named = true;
-            if (sd->num_fields >= MAX_STRUCT_FIELDS) cf_die((int)cur_line(), "too many struct/union fields");
-            sd->fields[sd->num_fields++] = (StructField){
+            add_record_field(sd, (StructField){
                 .name = fname, .type = ft, .alignment = field.alignment, .packed = field.packed,
                 .bit_size = bit_size,
-            };
+            });
 
             if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
             break;
@@ -1204,15 +1225,13 @@ static CType parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, Dec
             }
             int sid = find_symbol(SYM_STRUCT, sname);
             if (sid < 0) {
-                if (g_cf.struct_count >= MAX_STRUCTS) cf_die((int)cur_line(), "too many structs/unions");
-                sid = (int)g_cf.struct_count++;
-                memset(&g_cf.structs[sid], 0, sizeof(StructDef));
+                sid = (int)alloc_record();
                 sym_index_add(SYM_STRUCT, sid, cf_str_terminate(g_cf.structs[sid].name, sname));
             }
             if (peek_kind() == TOK_LBRACE) {
                 parse_struct_body(sid, is_union, record);
             }
-            res = make_type((uint8_t)(TY_STRUCT_BASE + sid));
+            res = make_type((uint16_t)(TY_STRUCT_BASE + sid));
             named_type = true;
             continue;
         }
@@ -3740,7 +3759,7 @@ typedef struct {
     bool    is_glob;
     bool    on_stack;
     int     id;       /* local slot, stack offset, or global idx */
-    uint8_t base_ty;
+    uint16_t base_ty;
     uint8_t elem_sz;
     uint8_t elem_sh;
     uint8_t vec_kind;
@@ -6656,13 +6675,12 @@ static void register_builtin_typedefs(void) {
         ? (WCHAR_MIN < 0 ? TY_I16 : TY_U16) : (WCHAR_MIN < 0 ? TY_I32 : TY_U32)));
     s_va_list_type = ptr_to(make_type(TY_I8));
     if (uses_arm_va_record()) {
-        uint32_t id = g_cf.struct_count++;
+        uint32_t id = alloc_record();
         StructDef *record = &g_cf.structs[id];
-        memset(record, 0, sizeof(*record));
         record->size = (uint32_t)sizeof(ArmVaList);
         record->align = 8;
         record->defined = 1;
-        s_va_list_type = make_type((uint8_t)(TY_STRUCT_BASE + id));
+        s_va_list_type = make_type((uint16_t)(TY_STRUCT_BASE + id));
     }
     add_typedef(CF_STR_LIT("va_list"), s_va_list_type);
     add_typedef(CF_STR_LIT("__builtin_va_list"), s_va_list_type);

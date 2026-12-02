@@ -302,6 +302,13 @@ def differential_cases():
          "int slot1399(int n) { return n + 4; }",
          "int main(void) { return dispatch(38) != 42; }"])
 
+    out["large_records"] = "\n".join(
+        [f"struct Type{i} {{ int field; }};" for i in range(300)] +
+        ["struct Wide {", *(f"  int member{i};" for i in range(150)), "};",
+         "struct Wide data = { .member149 = 9 };",
+         "int main(void) { struct Type299 last = {33};",
+         "return last.field + data.member149 != 42 || sizeof(data) != 600; }"])
+
     # C1: >128 simultaneously-live flip-flops in a loop.  The liveness bitsets
     # were only 128 bits wide while MAX_LOCALS is 512, so slot >=128 indexed
     # one word past the end and corrupted the neighbouring basic block.

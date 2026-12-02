@@ -37,8 +37,7 @@
 #define MAX_GLOB_INITS    65536
 #define MAX_EXTERNS       8192       /* Public declarations, including unused header declarations */
 #define MAX_USER_SYMS     256       /* Up to 256 cf_add_symbol() host bindings */
-#define MAX_STRUCTS       256       /* Up to 256 struct/union definitions */
-#define MAX_STRUCT_FIELDS 64        /* Up to 64 fields per struct/union */
+#define MAX_STRUCTS       2048      /* Up to 2048 struct/union definitions */
 #define MAX_TYPEDEFS      1024       /* Up to 1024 typedef aliases */
 #define MAX_CALL_ARGS     64        /* Arguments per call.  The emitters place
                                      * args past the 8th in the caller's outgoing
@@ -477,7 +476,7 @@ enum BaseType {
 };
 
 typedef struct {
-    uint8_t  base;        /* enum BaseType or TY_STRUCT_BASE + struct_id */
+    uint16_t base;        /* enum BaseType or TY_STRUCT_BASE + struct_id */
     uint8_t  ptr_depth;   /* 0 = value, 1 = T*, 2 = T**, ... */
     uint8_t  is_array;    /* 1 if array type (decays to pointer in rvalue) */
     uint8_t  ptr_to_arr;  /* 1 for T(*)[N]: deref peels the pointer, not a level
@@ -539,7 +538,8 @@ typedef struct {
     uint32_t    align;
     uint16_t    num_fields;
     uint16_t    defined;
-    StructField fields[MAX_STRUCT_FIELDS];
+    uint16_t    field_capacity;
+    StructField *fields;
 } StructDef;
 
 typedef struct {
