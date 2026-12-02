@@ -1310,10 +1310,18 @@ static void inject_virtual_header(CfStr hdr) {
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/wait.h"))) {
         if (!s_vhdr_seen[17]) {
             s_vhdr_seen[17] = 1;
+            DEFINE_HOST_INT(WNOHANG);
+            DEFINE_HOST_INT(WUNTRACED);
+#ifdef WCONTINUED
+            DEFINE_HOST_INT(WCONTINUED);
+            DEFINE_WAIT_MACRO(WIFCONTINUED);
+#endif
             DEFINE_WAIT_MACRO(WIFEXITED);
             DEFINE_WAIT_MACRO(WEXITSTATUS);
             DEFINE_WAIT_MACRO(WIFSIGNALED);
             DEFINE_WAIT_MACRO(WTERMSIG);
+            DEFINE_WAIT_MACRO(WIFSTOPPED);
+            DEFINE_WAIT_MACRO(WSTOPSIG);
             pp_emit_str("extern int waitpid(int, int *, int);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("fcntl.h"))) {
