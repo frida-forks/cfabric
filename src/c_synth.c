@@ -1884,7 +1884,8 @@ static ExprVal synth_postfix(LVal *out_lv) {
          * exists as a data symbol, so a direct call would jump into .data. */
         int xe = (li < 0 && gi < 0) ? find_symbol(SYM_EXTERN, name) : -1;
         bool name_is_extern_var = (xe >= 0 && g_cf.externs[xe].is_var);
-        if (li < 0 && gi < 0 && xe < 0 && s_cur_core && cf_str_eq(name, CF_STR_LIT("__func__"))) {
+        if (li < 0 && gi < 0 && xe < 0 && s_cur_core &&
+            (cf_str_eq(name, CF_STR_LIT("__func__")) || cf_str_eq(name, CF_STR_LIT("__FUNCTION__")))) {
             lv = function_name_literal();
         } else if (peek_kind() == TOK_LPAREN && li < 0 && gi < 0 && !name_is_extern_var) {
             ev = synth_call_by_name(name, line);

@@ -243,7 +243,7 @@ def differential_cases():
         static int checked(void) {
             int n = 0;
             assert(++n == 1);
-            printf("%s %zu %d\\n", __func__, sizeof(__func__), n);
+            printf("%s %zu %d\\n", __FUNCTION__, sizeof(__func__), n);
             return n;
         }
         #define NDEBUG
