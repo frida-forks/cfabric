@@ -335,6 +335,17 @@ def differential_cases():
         }
     """
 
+    out["universal_string_escapes"] = r"""
+        #include <stdio.h>
+        #define GLYPH "\u25EF"
+        int main(void) {
+            char bytes[] = GLYPH "\u00A2" "\U0001F600";
+            puts(bytes);
+            printf("%zu\n", sizeof(bytes));
+            return 0;
+        }
+    """
+
     out["nested_lvalues"] = """
         #include <stdio.h>
         int main(void) {

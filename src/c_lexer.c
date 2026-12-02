@@ -1866,6 +1866,10 @@ static uint16_t lookup_keyword(const char *s, size_t len) {
     return TOK_IDENT;
 }
 
+static unsigned hex_digit(unsigned char c) {
+    return c <= '9' ? c - '0' : (c | 32) - 'a' + 10;
+}
+
 static int parse_escape(const char **pp, uint32_t line) {
     const char *p = *pp;
     char c = *p++;
@@ -1884,9 +1888,7 @@ static int parse_escape(const char **pp, uint32_t line) {
     case 'v':  val = '\v'; break;
     case 'x': {
         while (isxdigit((unsigned char)*p)) {
-            int d = (*p >= '0' && *p <= '9') ? (*p - '0') :
-                    (*p >= 'a' && *p <= 'f') ? (*p - 'a' + 10) : (*p - 'A' + 10);
-            val = (val << 4) | d;
+            val = ((unsigned)val << 4) | hex_digit(*p);
             p++;
         }
         break;
@@ -1904,6 +1906,35 @@ static int parse_escape(const char **pp, uint32_t line) {
     }
     *pp = p;
     return val;
+}
+
+static size_t string_escape(const char **pp, uint32_t line, char bytes[4]) {
+    const char *p = *pp;
+    if (*p != 'u' && *p != 'U') {
+        bytes[0] = (char)parse_escape(pp, line);
+        return 1;
+    }
+
+    unsigned digits = *p++ == 'u' ? 4 : 8;
+    uint32_t code = 0;
+    for (unsigned i = 0; i < digits; i++, p++) {
+        if (!isxdigit((unsigned char)*p))
+            cf_die((int)line, "incomplete universal character escape");
+        code = (code << 4) | hex_digit(*p);
+    }
+    if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ||
+        (code < 0xa0 && code != '$' && code != '@' && code != 0x60))
+        cf_die((int)line, "invalid universal character U+%04X", code);
+    *pp = p;
+
+    size_t len = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    static const unsigned lead[] = { 0, 0, 0xc0, 0xe0, 0xf0 };
+    for (size_t i = len - 1; i > 0; i--) {
+        bytes[i] = (char)(0x80 | (code & 0x3f));
+        code >>= 6;
+    }
+    bytes[0] = (char)(lead[len] | code);
+    return len;
 }
 
 void cf_lex_and_preprocess(const char *src) {
@@ -2099,21 +2130,23 @@ void cf_lex_and_preprocess(const char *src) {
             while (*p == '"') {
                 p++;
                 while (*p && *p != '"') {
-                    int ch;
+                    char bytes[4];
+                    size_t len = 1;
                     if (*p == '\\') {
                         /* A backslash-newline inside a literal is line splicing
                          * (C99 5.1.1.2): it contributes no character. */
                         if (p[1] == '\n') { p += 2; line++; continue; }
                         p++;
-                        ch = parse_escape(&p, line);
+                        len = string_escape(&p, line, bytes);
                     } else {
                         if (*p == '\n') line++;
-                        ch = (unsigned char)*p++;
+                        bytes[0] = *p++;
                     }
-                    if (g_cf.str_used + 2 >= STR_POOL_SIZE) {
+                    if (g_cf.str_used + len >= STR_POOL_SIZE) {
                         cf_die((int)line, "string literal pool overflow");
                     }
-                    g_cf.str_pool[g_cf.str_used++] = (char)ch;
+                    memcpy(g_cf.str_pool + g_cf.str_used, bytes, len);
+                    g_cf.str_used += len;
                 }
                 if (*p != '"') {
                     cf_die((int)line, "unterminated string literal");
@@ -2133,6 +2166,7 @@ void cf_lex_and_preprocess(const char *src) {
             }
             uint32_t slen = g_cf.str_used - off;
             if (slen > UINT16_MAX) cf_die((int)line, "string literal exceeds %u bytes", (unsigned)UINT16_MAX);
+            if (g_cf.str_used == STR_POOL_SIZE) cf_die((int)line, "string literal pool overflow");
             g_cf.str_pool[g_cf.str_used++] = '\0';
             emit_tok(TOK_STR, (uint16_t)slen, line, (int64_t)off);
             continue;
