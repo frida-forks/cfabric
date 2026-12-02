@@ -1165,6 +1165,7 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern int clock_gettime(int, struct timespec *);\n"
                 "extern time_t time(time_t *);\n"
                 "extern time_t mktime(struct tm *);\n"
+                "extern struct tm *gmtime(const time_t *);\n"
                 "extern struct tm *localtime_r(const time_t *, struct tm *);\n"
                 "extern struct tm *gmtime_r(const time_t *, struct tm *);\n"
                 "extern char *asctime_r(const struct tm *, char *);\n"
