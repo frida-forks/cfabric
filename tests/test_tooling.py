@@ -211,6 +211,8 @@ def test_native_long_double(td):
     exact = "1.0000000000000000000000000000000002L"
     sources = {
         "quad.c": f"""
+            #include <math.h>
+            #include <stdint.h>
             static long double exact = {exact};
             extern long double native_pass(long double);
             extern long double native_many({signature});
@@ -230,6 +232,13 @@ def test_native_long_double(td):
                        nan == nan || nan < exact || nan >= exact || !nan || -zero ||
                        (int)(-3.5L) != -3 || count++ != 2.0L || --count != 2.0L;
             }}
+            int classify(void) {{
+                union {{ long double value; uint64_t bits[2]; }} nonzero_low =
+                    {{ .bits = {{1, UINT64_C(0x7fff000000000000)}} }};
+                return !isnan(nonzero_low.value) || isinf(nonzero_low.value) ||
+                       !isinf((long double)INFINITY) || isnan(exact) || isinf(exact) ||
+                       !signbit(-0.0L) || signbit(0.0L);
+            }}
         """,
         "quad_host.c": f"""
             extern long double roundtrip(long double);
@@ -237,13 +246,14 @@ def test_native_long_double(td):
             extern long double receive_many({signature});
             extern long double send_many(void);
             extern int arithmetic(void);
+            extern int classify(void);
             long double native_pass(long double x) {{ return x; }}
             long double native_many({signature}) {{ return a+b+c+d+e+f+g+h+i == 45.0L ? j : -1.0L; }}
             int main(void) {{
                 long double exact = {exact};
                 return roundtrip(exact) != exact || through_pointer(native_pass, exact) != exact ||
                        receive_many(1,2,3,4,5,6,7,8,9,exact) != exact || send_many() != exact ||
-                       arithmetic();
+                       arithmetic() || classify();
             }}
         """,
     }

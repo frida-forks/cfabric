@@ -2510,20 +2510,32 @@ enum FloatClassification { FLOAT_INFINITY, FLOAT_NAN, FLOAT_SIGN };
 static ExprVal synth_float_classification(enum FloatClassification kind) {
     ExprVal value = synth_assign();
     expect_tok(TOK_RPAREN, "')' after classification operand");
-    if (!ty_is_float(value.type))
+    bool quad = ty_is_quad(value.type);
+    if (!quad && !ty_is_float(value.type))
         cf_die((int)cur_line(), "floating classification requires a floating operand");
     bool f32 = ty_is_f32(value.type);
-    uint32_t offset = reserve_local_storage(value.type, 0);
-    uint16_t address = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE,
-                                 WIRE_NONE, (int32_t)offset);
-    LVal object = {LV_MEM, 0, address, WIRE_NONE, 0, 0, value.type};
-    emit_mem_store(object, value.wire);
+    LVal object = {LV_MEM, 0, value.wire, WIRE_NONE, quad ? 8 : 0, 0, value.type};
+    if (!quad) {
+        uint32_t offset = reserve_local_storage(value.type, 0);
+        object.addr_wire = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE,
+                                    WIRE_NONE, (int32_t)offset);
+        emit_mem_store(object, value.wire);
+    }
     object.type = make_type(f32 ? TY_U32 : TY_U64);
     uint16_t bits = emit_mem_load(object);
     uint16_t limit = emit_const_int(f32 ? INT32_MAX : INT64_MAX);
     if (kind != FLOAT_SIGN) {
         bits = emit_node(OP_AND, FLAG_PURE, 0, bits, limit, WIRE_NONE, 0);
-        limit = emit_const_int(f32 ? 0x7f800000 : INT64_C(0x7ff0000000000000));
+        limit = emit_const_int(quad ? INT64_C(0x7fff000000000000) :
+                              f32 ? 0x7f800000 : INT64_C(0x7ff0000000000000));
+        if (quad) {
+            /* A binary128 NaN may have nonzero fraction bits only in its low word. */
+            object.offset = 0;
+            uint16_t low = emit_mem_load(object);
+            uint16_t nonzero = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE,
+                                        low, emit_const_int(0), WIRE_NONE, 0);
+            bits = emit_node(OP_OR, FLAG_PURE, 0, bits, nonzero, WIRE_NONE, 0);
+        }
     }
     uint16_t result = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, kind == FLOAT_INFINITY ? CC_EQ : CC_HI,
                                 bits, limit, WIRE_NONE, 0);
