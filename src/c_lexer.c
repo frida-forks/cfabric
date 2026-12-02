@@ -1090,6 +1090,15 @@ static void inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("O_WRONLY", "1");
             DEFINE_MACRO("O_RDWR",   "2");
             DEFINE_HOST_INT(O_SYNC);
+            DEFINE_HOST_INT(O_NONBLOCK);
+#ifdef O_CLOEXEC
+            DEFINE_HOST_INT(O_CLOEXEC);
+#endif
+            DEFINE_HOST_INT(F_GETFL);
+            DEFINE_HOST_INT(F_SETFL);
+            DEFINE_HOST_INT(F_GETFD);
+            DEFINE_HOST_INT(F_SETFD);
+            DEFINE_HOST_INT(FD_CLOEXEC);
 #ifdef __APPLE__
             DEFINE_MACRO("O_CREAT",  "512");
             DEFINE_MACRO("O_TRUNC",  "1024");
@@ -1101,7 +1110,8 @@ static void inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("O_APPEND", "1024");
             DEFINE_MACRO("O_EXCL",   "128");
 #endif
-            pp_emit_str("extern int open(const char *, int, ...);\n");
+            pp_emit_str("extern int open(const char *, int, ...);\n"
+                        "extern int fcntl(int, int, ...);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/stat.h"))) {
         if (!s_vhdr_seen[10]) {
