@@ -288,6 +288,14 @@ static void define_macro(CfStr name, CfStr body, const CfStr *params, int nparam
 
 #define DEFINE_MACRO(name, body) define_macro(CF_STR_LIT(name), CF_STR_LIT(body), NULL, -1, false, true)
 
+static void define_host_int(CfStr name, int value) {
+    char text[24];
+    snprintf(text, sizeof(text), "%d", value);
+    define_macro(name, cf_str_cstr(text), NULL, -1, false, false);
+}
+
+#define DEFINE_HOST_INT(name) define_host_int(CF_STR_LIT(#name), name)
+
 static void define_uint_macro(CfStr name, unsigned value) {
     char body[16];
     snprintf(body, sizeof(body), "%u", value);
@@ -709,13 +717,17 @@ static void inject_virtual_header(CfStr hdr) {
     } else if (cf_str_eq(hdr, CF_STR_LIT("errno.h"))) {
         if (!s_vhdr_seen[7]) {
             s_vhdr_seen[7] = 1;
-            DEFINE_MACRO("ENOENT", "2");
-            DEFINE_MACRO("EINTR",  "4");
-            DEFINE_MACRO("EACCES", "13");
-            DEFINE_MACRO("EEXIST", "17");
-            DEFINE_MACRO("ENOTDIR","20");
-            DEFINE_MACRO("EISDIR", "21");
-            DEFINE_MACRO("ENOSPC", "28");
+            DEFINE_HOST_INT(ENOENT);
+            DEFINE_HOST_INT(EINTR);
+            DEFINE_HOST_INT(EACCES);
+            DEFINE_HOST_INT(EEXIST);
+            DEFINE_HOST_INT(ENOTDIR);
+            DEFINE_HOST_INT(EISDIR);
+            DEFINE_HOST_INT(EINVAL);
+            DEFINE_HOST_INT(ENOSPC);
+            DEFINE_HOST_INT(EDOM);
+            DEFINE_HOST_INT(EILSEQ);
+            DEFINE_HOST_INT(ERANGE);
 #ifdef __APPLE__
             /* errno is (*__error()) on Darwin: the accessor is the portable
              * thing to declare, and the symbol itself is not linkable there. */
