@@ -430,14 +430,19 @@ FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names) {
             if (sig.num_params == MAX_CALL_ARGS)
                 cf_die((int)cur_line(), "too many parameters (max %d)", MAX_CALL_ARGS);
             CType pt = parse_type_spec(NULL, NULL);
-            cf_parse_pointer_stars(&pt);
+            if (peek_kind() == TOK_STAR) cf_parse_pointer_stars(&pt);
             CfStr name = {0};
             CType fnptr;
-            if (cf_try_parse_fn_ptr_decl(pt, &name, &fnptr)) {
+            if (peek_kind() == TOK_LPAREN && cf_try_parse_fn_ptr_decl(pt, &name, &fnptr)) {
                 pt = fnptr;
             } else {
-                name = cf_parse_declarator_name();
-                cf_parse_array_dimensions(&pt, true);
+                if (peek_kind() == TOK_IDENT) {
+                    name = tok_name(cur_tok());
+                    cf_token_pos++;
+                } else if (peek_kind() == TOK_LPAREN) {
+                    name = cf_parse_declarator_name();
+                }
+                if (peek_kind() == TOK_LBRACK) cf_parse_array_dimensions(&pt, true);
                 if (pt.is_array && !pt.ptr_to_arr) {
                     pt = cf_ptr_to(pt);
                 } else if (is_function_type(pt)) {
