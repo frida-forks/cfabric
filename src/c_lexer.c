@@ -32,6 +32,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 
@@ -191,7 +192,7 @@ static void macro_index_insert(uint32_t idx) {
     s_macro_next[idx] = s_macro_head[b];
     s_macro_head[b] = (int32_t)idx + 1;
 }
-enum { VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_COUNT };
+enum { VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_COUNT };
 static uint8_t  s_vhdr_seen[VH_COUNT]; /* prevent duplicate virtual header injection */
 
 /* ---- pp_buf line -> original source line ----------------------------------
@@ -1074,6 +1075,18 @@ static void inject_virtual_header(CfStr hdr) {
         inject_termios();
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/socket.h"))) {
         inject_socket();
+    } else if (cf_str_eq(hdr, CF_STR_LIT("sys/un.h"))) {
+        if (!s_vhdr_seen[VH_UNIX]) {
+            s_vhdr_seen[VH_UNIX] = 1;
+            inject_socket();
+            HostField fields[] = {
+#ifdef __APPLE__
+                HOST_FIELD(sockaddr_un, sun_len),
+#endif
+                HOST_TYPED(sockaddr_un, sun_family, sa_family_t), HOST_ARRAY(sockaddr_un, sun_path, char),
+            };
+            EMIT_HOST_STRUCT(sockaddr_un, fields);
+        }
     } else if (cf_str_eq(hdr, CF_STR_LIT("netinet/in.h"))) {
         inject_inet();
     } else if (cf_str_eq(hdr, CF_STR_LIT("arpa/inet.h"))) {
