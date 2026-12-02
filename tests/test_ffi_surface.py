@@ -119,6 +119,8 @@ def main():
     # extern *variables* (stdout, stderr, errno) are checked by rule 1; taking
     # their value here would test the object's contents, not its address.
     funcs = sorted(n for n in header if n not in INTRINSICS and "(" in header[n])
+    if os.uname().machine not in ("aarch64", "arm64"):
+        funcs = [n for n in funcs if n not in {"ldexpl", "frexpl", "fabsl"}]
     if sys.platform != "darwin":
         # The declaration scan is textual, so it also sees names inside the
         # lexer's #ifdef __APPLE__ blocks that this build never emits.

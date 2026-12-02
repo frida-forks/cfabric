@@ -700,6 +700,13 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern float cosf(float);\n"
                 "extern float powf(float, float);\n"
             );
+            if (cf_uses_arm_quad() || (CF_ABI_DARWIN && g_cf.target_arch == ARCH_ARM64)) {
+                pp_emit_str(
+                    "extern long double ldexpl(long double, int);\n"
+                    "extern long double frexpl(long double, int *);\n"
+                    "extern long double fabsl(long double);\n"
+                );
+            }
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("stdio.h"))) {
         if (!s_vhdr_seen[2]) {
