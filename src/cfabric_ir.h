@@ -656,6 +656,9 @@ typedef struct {
 
     /* Compilation Config & Telemetry */
     uint32_t  cli_flags;
+    /* Zero-malloc (static text buffers) is the default. Set --grow-buffers,
+     * CF_GROW_BUFFERS=1 or cf_set_buffer_growth(1) to allow heap growth. */
+    bool      allow_buffer_growth;
     int       target_arch;
     int       par_threads;     /* >0: auto-parallelize loops (0 = off) */
     int       par_unroll;      /* 1: force spatial unroll on native targets (testing) */

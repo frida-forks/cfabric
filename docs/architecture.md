@@ -2,7 +2,7 @@
 
 ## 1. Pipeline Overview
 
-CFabric models C99 compilation as a 6-stage FPGA High-Level Synthesis (HLS) toolchain running in linear passes over static `.bss` tables (**zero `malloc`** in the compiler):
+CFabric models C99 compilation as a 6-stage FPGA High-Level Synthesis (HLS) toolchain running in linear passes over static `.bss` tables (**zero `malloc` in the compiler by default**; `--grow-buffers` opts into heap-grown text buffers for oversized input):
 
 ```mermaid
 flowchart LR
@@ -25,7 +25,7 @@ flowchart LR
 | :--- | :--- |
 | `src/cfabric_ir.h` | Packed 16-byte `Node` IR, `Token`, `CType`, `IPCore`, and static `CFState g_cf` capacities. |
 | `src/runtime.c` | W^X executable slab (`MAP_JIT` on macOS ARM64; `mprotect` on Linux ARM64, x86-64 & RV64), 16 MB data arena, monotonic timer, `longjmp` error trapping, and `dlsym` + `cf_add_symbol()` resolver. |
-| `src/c_lexer.c` | Zero-`malloc` preprocessor (`#define`, `#ifdef`, `#include "local.h"`, virtualized std headers) and C99 tokenizer (`tokens[131072]`). |
+| `src/c_lexer.c` | Static-buffer preprocessor by default (`#define`, `#ifdef`, `#include "local.h"`, virtualized std headers), with opt-in heap growth, and C99 tokenizer (`tokens[131072]`). |
 | `src/c_synth.c` | Two-pass C99 frontend: `struct` layout/alignment, `typedef`/`enum` tables, mini `addr_taken` escape analysis, SSA Flip-Flop tracking, branchless `OP_MUX` synthesis, pointer scaling, and O(1) tail-call optimization. |
 | `src/opt.c` | 3-pass optimizer: copy bypass, constant folding, unsigned pow2 & odd-multiplier (`*3/*5/*9`) strength reduction, immediate ALU, fused compare-branch/MUX, memory base+offset folding, int+FP DSP slice fusion, and backwards DCE. |
 | `src/pnr.c` | ISA-parameterized Dual-Bank Linear-Scan allocator: pins integer & FP Flip-Flops with swap safety, coalesces single-use ALU destinations into Flip-Flops, and spills cross-call wires. |
@@ -143,16 +143,23 @@ to run a real register allocator. The property-by-property comparison is in
 
 ## 7. Capacity limits
 
-The source and preprocessed text buffers each start with 1 MiB of static
-storage and grow on demand. The preprocessed buffer keeps a stable address
-once tokenization begins. The tables below are static arrays and set hard
-ceilings on what a translation unit may contain. The per-function limits are
+Source text uses a 1 MiB static buffer and preprocessed text a 4 MiB static
+slice, with 16 KiB slices for macro/include scratch work. Oversized input is
+diagnosed, never silently truncated or allocated. `--grow-buffers` (or
+`CF_GROW_BUFFERS=1`, or `cf_set_buffer_growth(1)` in the library) switches these
+text buffers to on-demand `realloc` growth; generated code is identical either
+way. Under either policy the preprocessed buffer keeps a stable address once
+tokenization begins. The tables below are static arrays and set hard ceilings
+on what a translation unit may contain. The per-function limits are
 consumed **cumulatively over the whole function**, not by peak
 nesting: every scalar local gets its own Flip-Flop slot for the function's lifetime,
 because PnR assigns physical registers per slot after all functions are synthesised.
 
 | Limit | Value | Notes |
 | :--- | ---: | :--- |
+| Source text | 1 MiB | static buffer; `--grow-buffers` lifts this |
+| Preprocessed text | 4 MiB | static buffer; stable once tokenization starts |
+| Preprocessor scratch | 16 KiB | per macro/include nesting slice |
 | Tokens | 131,072 | per translation unit |
 | Netlist nodes | 65,534 | per translation unit; wire indices are `uint16_t`, so this is not a tunable constant (see below) |
 | **Scalar variables per function** | **512** | cumulative across all blocks of the function, including one per `case` body that declares locals |

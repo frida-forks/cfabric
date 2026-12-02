@@ -42,6 +42,12 @@ const char *cf_last_error(void);
 /* Zero-reset the 16 MB static global/data arena between independent runs. */
 void cf_reset_globals(void);
 
+/* Source and preprocessor text use static buffers by default (zero malloc in
+ * the compiler). Call with 1 to let them grow on the heap when compiling
+ * oversized sources or headers; 0 restores the static policy. The setting
+ * persists across cf_compile()/cf_reset_globals() calls. */
+void cf_set_buffer_growth(int enabled);
+
 /* Compile `n` C files as separate translation units and link them in process
  * -- the same machinery as the CLI's `cfabric --link`.  `inc_dirs` are
  * searched for #include "..." after the including file's own directory;

@@ -95,6 +95,7 @@ static void print_usage(void) {
         "  -c                     Emit a Linux ARM64 ELF object (default: <source>.o)\n"
         "  -shared                Link a Linux ARM64 shared library (default: a.out)\n"
         "  -fPIC                  Enable the PIC macros for hosted output\n"
+        "  --grow-buffers         Allow heap growth for large sources/headers (default: static)\n"
         "  -o <path>              Output path (before source, or after it in an output mode)\n"
         "  -I <dir>               Add #include search directory\n"
         "  -D NAME[=VAL]          Define macro\n",
@@ -363,6 +364,9 @@ int main(int argc, char **argv) {
     g_cf.inc_dir_count = 0;
     g_cf.cli_def_count = 0;
     g_cf.base_dir[0]   = '\0';
+    const char *grow_env = getenv("CF_GROW_BUFFERS");
+    if (grow_env && grow_env[0] && strcmp(grow_env, "0") != 0)
+        g_cf.allow_buffer_growth = true;
 
     const char *input_arg = NULL;
     const char *out_path  = NULL;
@@ -394,6 +398,7 @@ int main(int argc, char **argv) {
             break;
         }
         if (is_ignored_option(a)) continue;
+        if (strcmp(a, "--grow-buffers") == 0) { g_cf.allow_buffer_growth = true; continue; }
         if (strcmp(a, "--link") == 0) { link_mode = true; continue; }
         if (strcmp(a, "--jobs") == 0) {
             if (i + 1 >= argc) cf_die(0, "--jobs requires a worker count");

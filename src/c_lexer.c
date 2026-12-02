@@ -19,16 +19,88 @@
 
 #define MAX_MACRO_PARAMS 16
 #define MAX_MACRO_EXP_DEPTH 12
+#define MAX_INC_DEPTH 12
+
+/* Zero-malloc mode (the default): preprocessor text lives in one static arena
+ * and each buffer gets a fixed slice on first use. Exhausting a slice is a
+ * diagnostic, never an allocation. --grow-buffers keeps the realloc path. */
+#define PP_STATIC_SLICE      (16u * 1024u)
+#define PP_STATIC_OUTPUT     (4u * 1024u * 1024u)
+#define PP_STATIC_MACRO_TEXT (256u * 1024u)
+#define PP_STATIC_BUF_COUNT  (2u + MAX_INC_DEPTH + 2u * (MAX_INC_DEPTH + 1u) + \
+                              MAX_MACRO_EXP_DEPTH + 2u)
+#define PP_STATIC_ARENA_SIZE (PP_STATIC_OUTPUT + PP_STATIC_MACRO_TEXT + \
+                              PP_STATIC_BUF_COUNT * PP_STATIC_SLICE)
+static char   s_pp_arena[PP_STATIC_ARENA_SIZE];
+static size_t s_pp_arena_used;
 
 typedef struct {
     char *data;
     size_t len;
     size_t cap;
+    size_t static_size;  /* slice size in zero-malloc mode; 0 = PP_STATIC_SLICE */
+    bool   on_heap;      /* data came from realloc; free when returning to static */
 } PpBuffer;
+
+static PpBuffer s_macro_text = { .static_size = PP_STATIC_MACRO_TEXT };
+static PpBuffer s_pp_output  = { .static_size = PP_STATIC_OUTPUT };
+static PpBuffer s_inc_text[MAX_INC_DEPTH];
+static PpBuffer s_inc_paths[MAX_INC_DEPTH + 1];
+static PpBuffer s_logical_lines[MAX_INC_DEPTH + 1];
+static PpBuffer s_substitutions[MAX_MACRO_EXP_DEPTH];
+static PpBuffer s_if_pre, s_if_exp;   /* #if condition rewriting / expansion */
+
+static bool pp_is_static(const char *p) {
+    uintptr_t v = (uintptr_t)p;
+    uintptr_t lo = (uintptr_t)s_pp_arena;
+    return v >= lo && v < lo + sizeof(s_pp_arena);
+}
+
+static void pp_detach_heap(PpBuffer *buf) {
+    if (!buf->on_heap) return;
+    free(buf->data);
+    buf->data = NULL;
+    buf->len = 0;
+    buf->cap = 0;
+    buf->on_heap = false;
+}
+
+/* Called at the start of each translation unit so a policy change back to
+ * static mode really drops any buffers grown by an earlier compile. */
+static void pp_apply_static_policy(void) {
+    pp_detach_heap(&s_macro_text);
+    pp_detach_heap(&s_pp_output);
+    pp_detach_heap(&s_if_pre);
+    pp_detach_heap(&s_if_exp);
+    for (int i = 0; i < MAX_INC_DEPTH; i++) pp_detach_heap(&s_inc_text[i]);
+    for (int i = 0; i <= MAX_INC_DEPTH; i++) {
+        pp_detach_heap(&s_inc_paths[i]);
+        pp_detach_heap(&s_logical_lines[i]);
+    }
+    for (int i = 0; i < MAX_MACRO_EXP_DEPTH; i++) pp_detach_heap(&s_substitutions[i]);
+}
 
 static bool pp_try_reserve(PpBuffer *buf, size_t extra) {
     if (extra > SIZE_MAX - buf->len) return false;
     size_t need = buf->len + extra;
+    if (!g_cf.allow_buffer_growth) {
+        pp_detach_heap(buf);
+        if (!buf->data) {
+            size_t slice = buf->static_size ? buf->static_size : PP_STATIC_SLICE;
+            if (slice > sizeof(s_pp_arena) - s_pp_arena_used) return false;
+            buf->data = s_pp_arena + s_pp_arena_used;
+            buf->cap = slice;
+            s_pp_arena_used += slice;
+        }
+        return need <= buf->cap;
+    }
+    /* Switching to growth mode must not realloc a pointer into the arena. */
+    if (buf->data && pp_is_static(buf->data)) {
+        buf->data = NULL;
+        buf->len = 0;
+        buf->cap = 0;
+        buf->on_heap = false;
+    }
     size_t cap = buf->cap ? buf->cap : 256;
     while (cap < need && cap <= SIZE_MAX / 2) cap *= 2;
     if (cap < need) cap = need;
@@ -36,12 +108,15 @@ static bool pp_try_reserve(PpBuffer *buf, size_t extra) {
     if (!data) return false;
     buf->data = data;
     buf->cap = cap;
+    buf->on_heap = true;
     return true;
 }
 
 static inline void pp_reserve(PpBuffer *buf, size_t extra) {
     if (extra > buf->cap - buf->len && !pp_try_reserve(buf, extra))
-        cf_die(0, "cannot grow preprocessor buffer");
+        cf_die(0, g_cf.allow_buffer_growth
+                  ? "cannot grow preprocessor buffer"
+                  : "preprocessor buffer exceeds the static capacity (use --grow-buffers)");
 }
 
 static inline void pp_append(PpBuffer *buf, CfStr text) {
@@ -68,7 +143,6 @@ typedef struct {
 } MacroDef;
 
 /* Bodies from rewritten lines and uncached headers outlive their scratch buffers. */
-static PpBuffer s_macro_text;
 static MacroDef s_macros[MAX_MACROS];
 static uint32_t s_macro_count;
 
@@ -93,7 +167,6 @@ static void macro_index_insert(uint32_t idx) {
     s_macro_next[idx] = s_macro_head[b];
     s_macro_head[b] = (int32_t)idx + 1;
 }
-static PpBuffer s_pp_output;
 static uint8_t  s_vhdr_seen[24]; /* prevent duplicate virtual header injection */
 
 /* ---- pp_buf line -> original source line ----------------------------------
@@ -114,12 +187,6 @@ static uint8_t  s_vhdr_seen[24]; /* prevent duplicate virtual header injection *
 static struct { uint32_t pp_line; int32_t delta; } s_line_map[LINE_MAP_MAX];
 static uint32_t s_line_map_n;
 static uint32_t s_pp_line;   /* newlines written into pp_buf so far */
-
-#define MAX_INC_DEPTH 12
-static PpBuffer s_inc_text[MAX_INC_DEPTH];
-static PpBuffer s_inc_paths[MAX_INC_DEPTH + 1];
-static PpBuffer s_logical_lines[MAX_INC_DEPTH + 1];
-static PpBuffer s_substitutions[MAX_MACRO_EXP_DEPTH];
 
 /* ---- Included-file text cache ---------------------------------------------
  * Doom's 82 translation units include the same ~40 headers, so a link run reads
@@ -1011,12 +1078,12 @@ static bool eval_pp_if_cond(CfStr condition) {
     const char *p = condition.ptr;
     const char *end = p + condition.len;
     const char *segment = p;
-    static PpBuffer pre, exp;
-    pre.len = 0;
+    PpBuffer *pre = &s_if_pre, *exp = &s_if_exp;
+    pre->len = 0;
     while (p < end) {
         if (end - p >= 7 && memcmp(p, "defined", 7) == 0 &&
             (end - p == 7 || !is_ident_char(p[7]))) {
-            pp_append(&pre, cf_str_between(segment, p));
+            pp_append(pre, cf_str_between(segment, p));
             p += 7;
             while (p < end && is_pp_space(*p)) p++;
             bool has_p = p < end && *p == '(';
@@ -1025,21 +1092,21 @@ static bool eval_pp_if_cond(CfStr condition) {
             while (p < end && is_ident_char(*p)) p++;
             bool is_def = (find_macro(cf_str_between(st, p)) >= 0);
             if (has_p) { while (p < end && is_pp_space(*p)) p++; if (p < end && *p == ')') p++; }
-            pp_append(&pre, is_def ? CF_STR_LIT("1") : CF_STR_LIT("0"));
+            pp_append(pre, is_def ? CF_STR_LIT("1") : CF_STR_LIT("0"));
             segment = p;
         } else {
             p++;
         }
     }
     if (segment != condition.ptr) {
-        pp_append(&pre, cf_str_between(segment, end));
-        condition = cf_str(pre.data, pre.len);
+        pp_append(pre, cf_str_between(segment, end));
+        condition = cf_str(pre->data, pre->len);
     }
-    exp.len = 0;
-    expand_to_buf(condition, 0, &exp);
-    pp_reserve(&exp, 1);
-    exp.data[exp.len] = '\0';
-    s_pe = exp.data;
+    exp->len = 0;
+    expand_to_buf(condition, 0, exp);
+    pp_reserve(exp, 1);
+    exp->data[exp->len] = '\0';
+    s_pe = exp->data;
     return pe_expr() != 0;
 }
 
@@ -1067,10 +1134,10 @@ static ssize_t read_include_bytes(int fd, char *dst, size_t size) {
 
 static bool read_include_text(int fd, PpBuffer *buf, CfStr prefix) {
     buf->len = 0;
-    if (buf->cap <= prefix.len && !pp_try_reserve(buf, prefix.len + 1)) return false;
+    if (buf->cap <= prefix.len) pp_reserve(buf, prefix.len + 1);
     pp_append(buf, prefix);
     for (;;) {
-        if (buf->len == buf->cap && !pp_try_reserve(buf, 1)) return false;
+        if (buf->len == buf->cap) pp_reserve(buf, 1);
         size_t room = buf->cap - buf->len;
         size_t chunk = room < 65536 ? room : 65536;
         ssize_t n = read_include_bytes(fd, buf->data + buf->len, chunk);
@@ -1544,6 +1611,7 @@ static int parse_escape(const char **pp, uint32_t line) {
 }
 
 void cf_lex_and_preprocess(const char *src) {
+    if (!g_cf.allow_buffer_growth) pp_apply_static_policy();
     s_macro_count = 0;
     s_macro_text.len = 0;
     memset(s_macro_head, 0, sizeof(s_macro_head));

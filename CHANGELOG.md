@@ -8,6 +8,10 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Added
 
+- `--grow-buffers` / `CF_GROW_BUFFERS=1` / `cf_set_buffer_growth(1)`: opt-in
+  heap growth for source and preprocessor text. The compiler remains
+  zero-`malloc` by default; oversized sources and headers are rejected with a
+  diagnostic naming the opt-in flag instead of allocating.
 - `--jobs N` / `CF_LINK_JOBS` for `--link`: translation units are compiled in
   forked workers writing into fixed slices of a MAP_SHARED JIT slab and data
   arena; the parent imports symbols and relocations in command-line order, so
@@ -34,6 +38,11 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Changed
 
+- Source and preprocessor text live in static buffers again (1 MiB source,
+  4 MiB preprocessed, 16 KiB scratch slices); the heap-growth path from the
+  buffer-borrowing work is now behind `--grow-buffers`. Generated code is
+  unchanged in either mode, and the default restores the zero-`malloc`
+  architecture promised in 1.0.0.
 - `pass_dce()` is an exact worklist over the same least fixed point instead of
   rescanning each core once per fixed-point round. Netlist, code and Verilog are
   unchanged; opt time on the largest single TU fell ~10-13%.

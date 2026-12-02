@@ -32,8 +32,10 @@ static mach_timebase_info_data_t g_timebase;
 CFState g_cf;
 
 /* The input and preprocessor each start in a static buffer. Only buffers
- * that have moved to the heap can be passed to realloc. */
+ * that have moved to the heap can be passed to realloc.  Growth is opt-in:
+ * by default an oversized source is rejected instead of allocating. */
 char *cf_grow_source_buffer(char *buf, const char *initial, size_t *capacity) {
+    if (!g_cf.allow_buffer_growth) return NULL;
     if (*capacity > SIZE_MAX / 2) return NULL;
     size_t next = *capacity * 2;
     char *grown;
@@ -75,7 +77,9 @@ const char *cf_load_source(const char *path) {
         if (len == capacity) {
             char *grown = cf_grow_source_buffer(buf, initial, &capacity);
             if (!grown) {
-                error = "cannot grow source buffer while reading";
+                error = g_cf.allow_buffer_growth
+                      ? "cannot grow source buffer while reading"
+                      : "source exceeds the 1 MiB static buffer (use --grow-buffers)";
                 break;
             }
             buf = grown;

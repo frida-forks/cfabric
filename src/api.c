@@ -74,6 +74,12 @@ int cf_add_symbol(const char *name, void *addr) {
     return 0;
 }
 
+/* Text buffers are static by default. Opt into heap growth before the first
+ * cf_compile()/cf_link_files() call for sources or headers beyond those limits. */
+void cf_set_buffer_growth(int enabled) {
+    g_cf.allow_buffer_growth = enabled ? true : false;
+}
+
 int64_t cf_compile_ns(void) { return g_cf.compile_ns; }
 int64_t cf_code_bytes(void) { return (int64_t)g_cf.jit_len; }
 const char *cf_last_error(void) { return g_cf.last_err; }

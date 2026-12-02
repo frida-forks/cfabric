@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""#include lookup and growth of source and preprocessor buffers.
+"""#include lookup and the two text-buffer policies.
 
-The padding is made of block comments: they consume buffer space, create no
-macros or IR, and a truncated comment is still parseable, so the only thing a
-truncation can break is the payload at the end of the header.
+Default mode uses static buffers and rejects oversized input with a diagnostic;
+the oversized cases below opt in with --grow-buffers. The padding is made of
+block comments: they consume buffer space, create no macros or IR, and a
+truncated comment is still parseable, so the only thing a truncation can break
+is the payload at the end of the header.
 """
 import os
 import subprocess
@@ -12,6 +14,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CF = os.path.join(ROOT, "cfabric")
+GROW = ["--grow-buffers"]  # opt in to heap growth for the oversized cases
 
 
 def write_padded_source(path, target_bytes, tail):
@@ -51,7 +54,7 @@ def main():
             f.write('#include "big.h"\n'
                     "#include <stdio.h>\n"
                     "int main(void) { printf(\"%d\\n\", TAIL_MAGIC); return 0; }\n")
-        r = run([CF, "-I", inc, src])
+        r = run([CF, *GROW, "-I", inc, src])
         ok = r.returncode == 0 and r.stdout.strip() == "4242"
         print(f"  [{'PASS' if ok else 'FAIL'}] {size}-byte include is read completely"
               f" (got {r.stdout.strip()!r})")
@@ -68,7 +71,7 @@ def main():
             f.write('#include "huge.h"\n#include "other.h"\n'
                     "#include <stdio.h>\n"
                     "int main(void) { printf(\"%d\\n\", FIRST_MAGIC + NEXT_MAGIC); return 0; }\n")
-        r = run([CF, "-I", inc, src2])
+        r = run([CF, *GROW, "-I", inc, src2])
         ok = r.returncode == 0 and r.stdout.strip() == "42"
         print(f"  [{'PASS' if ok else 'FAIL'}] {hsize}-byte include is read and its macro survives buffer reuse")
         if not ok:
@@ -100,9 +103,25 @@ def main():
         large_src = os.path.join(td, "large.c")
         size = write_padded_source(large_src, 2 * 1024 * 1024,
                                    '#include <stdio.h>\nint main(void) { puts("42"); return 0; }')
-        r = run([CF, large_src])
+        r = run([CF, *GROW, large_src])
         ok = r.returncode == 0 and r.stdout.strip() == "42"
         print(f"  [{'PASS' if ok else 'FAIL'}] {size}-byte source is read completely")
+        if not ok:
+            print(f"         rc={r.returncode} stderr={r.stderr.strip()[:200]}")
+            fails += 1
+
+        # 4b. The same source is rejected in the default zero-malloc mode.
+        r = run([CF, large_src])
+        ok = r.returncode != 0 and "static buffer" in r.stderr
+        print(f"  [{'PASS' if ok else 'FAIL'}] {size}-byte source is rejected without --grow-buffers")
+        if not ok:
+            print(f"         rc={r.returncode} stderr={r.stderr.strip()[:200]}")
+            fails += 1
+
+        # 4c. An oversized header is rejected with a actionable diagnostic.
+        r = run([CF, "-I", inc, src2])
+        ok = r.returncode != 0 and "--grow-buffers" in r.stderr
+        print(f"  [{'PASS' if ok else 'FAIL'}] oversized header names the opt-in flag")
         if not ok:
             print(f"         rc={r.returncode} stderr={r.stderr.strip()[:200]}")
             fails += 1
@@ -112,7 +131,7 @@ def main():
                      '#define PAD() PAD_END()\nint answer(void) { return 42; }\n'
                      'int main(void) {\n' + 'PAD()\n' * 450
                      + 'printf("%d\\n", answer()); return 0; }\n')
-        r = run([CF, "-e", expansion])
+        r = run([CF, *GROW, "-e", expansion])
         ok = r.returncode == 0 and r.stdout.strip() == "42"
         print(f"  [{'PASS' if ok else 'FAIL'}] macro expansion grows past 2 MiB")
         if not ok:
@@ -128,7 +147,7 @@ def main():
                 'int main(void) { printf("%d %d\\n", JOINED, (int)strlen(FORWARD(REPEAT("'
                 + 'a' * 300 + '")))); return 0; }\n'
                 '#endif\n')
-        r = run([CF, "-e", text])
+        r = run([CF, *GROW, "-e", text])
         ok = r.returncode == 0 and r.stdout.strip() == "42 5100"
         print(f"  [{'PASS' if ok else 'FAIL'}] long spliced macro, #if and nested argument expansion")
         if not ok:

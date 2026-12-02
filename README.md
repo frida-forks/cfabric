@@ -2,7 +2,7 @@
 
 **A ~302 KB (Linux ELF) / ~391 KB (macOS Mach-O) stripped `-Os` binary (see `make size`), quad-target (ARM64, x86-64, RV64 & wasm32), zero-dependency FPGA-HLS C99 compiler, embeddable micro-JIT, WebAssembly emitter, Verilog-2001 RTL emitter, and bare-metal kernel compiler.**
 
-Built as a sibling project to **PyFabric**, CFabric applies the exact same **zero-`malloc` flat 16-byte FPGA circuit netlist** architecture to **Synthesizable C99 + `libc` FFI** across **ARM64 (AArch64), x86-64 (SysV AMD64) and RISC-V 64 (RV64IMAFD / LP64D)** from a single zero-dependency C99 codebase.
+Built as a sibling project to **PyFabric**, CFabric applies the exact same **zero-`malloc` flat 16-byte FPGA circuit netlist** architecture to **Synthesizable C99 + `libc` FFI** across **ARM64 (AArch64), x86-64 (SysV AMD64) and RISC-V 64 (RV64IMAFD / LP64D)** from a single zero-dependency C99 codebase. Source and preprocessor text use static buffers by default; `--grow-buffers` (or `CF_GROW_BUFFERS=1`, or `cf_set_buffer_growth(1)`) opts into heap growth for oversized sources and headers.
 
 ![CFabric running the Game Boy emulator, the 1987 Juggler raytracer, and the TIGR rasteriser](docs/images/hero.png)
 
@@ -205,6 +205,18 @@ With `--exe`, `-o` can also follow the source, and the output defaults to `a.out
 ./cfabric -o a.out a.c
 ./a.out
 ```
+
+Source and preprocessor text stay in static buffers (1 MiB source, 4 MiB
+preprocessed text, 16 KiB scratch slices); oversized input is rejected with a
+diagnostic instead of allocating. Pass `--grow-buffers` for large generated C or
+big headers:
+
+```sh
+./cfabric -I huge-headers main.c --grow-buffers
+```
+
+In the library, the same opt-in is `cf_set_buffer_growth(1)` (persists across
+`cf_compile()` calls), and in scripts `CF_GROW_BUFFERS=1`.
 
 On ARM64 and x86-64 hosts, `--link` compiles multiple C files as separate
 translation units and runs the linked program in the JIT.

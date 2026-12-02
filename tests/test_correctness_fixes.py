@@ -300,6 +300,14 @@ def negative_cases():
         "int main(void){return 0;}\n",
         None)
     out["null_directive_ok"] = ("#\nint main(void){return 0;}\n", None)
+
+    # Zero-malloc mode: an expansion beyond the static scratch slice is a clear
+    # diagnostic, not a heap allocation. --grow-buffers accepts the same input.
+    out["macro_expansion_overflow"] = (
+        "#define REPEAT(x) " + "x " * 17 + "\n"
+        'const char *s = REPEAT("' + "a" * 3000 + '");\n'
+        "int main(void){return 0;}\n",
+        "static capacity")
     return out
 
 
