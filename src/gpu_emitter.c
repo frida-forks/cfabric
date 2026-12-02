@@ -25,6 +25,8 @@ static char   s_gpu_src[GPU_SRC_CAPACITY];
 static size_t s_gpu_len;
 static bool   s_ptx;
 static bool   s_msl;
+static bool   s_persistent;
+static uint32_t s_pers_end;
 static bool   s_used[MAX_NODES];
 static bool   s_local_slot[MAX_LOCALS];
 static int32_t s_label_node[MAX_LABELS];  /* label id -> node index, for MSL pc */
@@ -470,7 +472,8 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
             if (s_ptx) gpu_printf("  st.u64 [%%cf_args + %u], %s;\n", CF_GPU_RET_SLOT * 8u, a);
             else       gpu_printf("  cf_args[%u] = %s;\n", CF_GPU_RET_SLOT, a);
         }
-        gpu_printf(s_ptx ? "  ret;\n" : "  return;\n");
+        if (s_persistent) gpu_printf("  pc = %u;\n  break;\n", s_pers_end);
+        else gpu_printf(s_ptx ? "  ret;\n" : "  return;\n");
         return;
     default: reject(n->op, idx, core);
     }
@@ -479,6 +482,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
 static void emit_core(const IPCore *core) {
     uint32_t begin = core->start_node, end = core->end_node;
     if (end <= begin || end > g_cf.node_count) return;
+    s_pers_end = end;
     const char *name = core->name;
 
     for (uint32_t i = 0; i < g_cf.node_count; i++) s_used[i] = false;
@@ -506,7 +510,29 @@ static void emit_core(const IPCore *core) {
     }
 
     unsigned cid = (unsigned)(core - g_cf.cores);
-    if (s_ptx) {
+    if (s_persistent && s_msl) {
+        gpu_printf("kernel void cf_k_%u(device uint64_t *cf_args_pool,\n"
+                   "                    device uchar *cf_globals_pool,\n"
+                   "                    device coherent atomic_uint *job_count,\n"
+                   "                    device coherent atomic_uint *jobs_done,\n"
+                   "                    device coherent atomic_uint *control,\n"
+                   "                    ushort cf_tid [[thread_position_in_threadgroup]],\n"
+                   "                    ushort cf_gid [[threadgroup_position_in_grid]]) {\n", cid);
+        gpu_printf("  uint cf_gbytes = atomic_load_explicit(&control[1], memory_order_relaxed);\n"
+                   "  device uint64_t *cf_args = cf_args_pool + (uint)cf_gid * 256u;\n"
+                   "  device uchar *cf_globals = cf_globals_pool + (uint)cf_gid * cf_gbytes;\n");
+        for (uint32_t i = 0; i < g_cf.node_count; i++)
+            if (s_used[i]) gpu_printf("  %s r%u = 0;\n", c_type((uint16_t)i), i);
+        gpu_printf("  uint64_t cf_locals[%u] = {0};\n", max_slot + 1u);
+        gpu_printf("  uint pc = %u;\n  uint prev_gen = 0u;\n", begin);
+        gpu_printf("  for (;;) {\n"
+                   "    uint gen = atomic_load_explicit(&control[0], memory_order_relaxed);\n"
+                   "    if (gen == 0u) break;\n"
+                   "    if ((uint)cf_gid >= atomic_load_explicit(&job_count[0], memory_order_relaxed)) {\n"
+                   "      threadgroup_barrier(mem_flags::mem_threadgroup); continue; }\n"
+                   "    if (gen != prev_gen) { prev_gen = gen; pc = %u; }\n"
+                   "    switch (pc) {\n", begin);
+    } else if (s_ptx) {
         gpu_printf(".entry cf_k_%u (.param .u64 cf_args, .param .u64 cf_globals) {\n", cid);
         gpu_printf("  .reg .b64 ");
         bool any = false;
@@ -564,7 +590,16 @@ static void emit_core(const IPCore *core) {
     } else {
         for (uint32_t i = begin; i < end; i++) emit_node(i, &g_cf.nodes[i], name);
     }
-    if (s_msl) {
+    if (s_persistent && s_msl) {
+        gpu_printf("      default: pc = %u; break;\n", end);
+        gpu_printf("    }\n"
+                   "    if (pc >= %u) {\n"
+                   "      threadgroup_barrier(mem_flags::mem_device);\n"
+                   "      if (cf_tid == 0u)\n"
+                   "        atomic_store_explicit(&jobs_done[cf_gid], gen, memory_order_relaxed);\n"
+                   "      threadgroup_barrier(mem_flags::mem_device);\n"
+                   "    }\n  }\n", end);
+    } else if (s_msl) {
         gpu_printf("      default: pc = %u; break;\n", end);
         gpu_printf("    }\n    if (pc >= %u) break;\n  }\n", end);
     }
@@ -573,6 +608,7 @@ static void emit_core(const IPCore *core) {
 
 void cf_gpu_emit_source(void) {
     s_gpu_len = 0;
+    s_persistent = false;
     s_ptx = (g_cf.target_arch == ARCH_CUDA);
     s_msl = (g_cf.target_arch == ARCH_METAL);
     if (s_ptx) {
@@ -602,5 +638,21 @@ void cf_gpu_emit_source(void) {
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
         if (g_cf.cores[i].is_defined) emit_core(&g_cf.cores[i]);
     }
+    s_gpu_src[s_gpu_len] = '\0';
+}
+
+void cf_gpu_emit_persistent(void) {
+    s_gpu_len = 0;
+    s_ptx = false;
+    s_msl = true;
+    s_persistent = true;
+    gpu_printf("// CFabric persistent MSL — generated, do not edit\n");
+    gpu_printf("#include <metal_stdlib>\nusing namespace metal;\n\n");
+    gpu_printf("static inline uint cf_bits_u32(float f) {\n"
+               "    union { float f; uint u; } x; x.f = f; return x.u; }\n"
+               "static inline float cf_bits_f32(uint u) {\n"
+               "    union { float f; uint u; } x; x.u = u; return x.f; }\n\n");
+    for (uint32_t i = 0; i < g_cf.core_count; i++)
+        if (g_cf.cores[i].is_defined) emit_core(&g_cf.cores[i]);
     s_gpu_src[s_gpu_len] = '\0';
 }

@@ -16,6 +16,8 @@
 #include <dlfcn.h>
 #include <stdio.h>
 #include <string.h>
+#include <sched.h>
+#include <time.h>
 
 typedef void  *(*objc_get_class_fn)(const char *);
 typedef void  *(*objc_get_sel_fn)(const char *);
@@ -420,3 +422,170 @@ done:
     return rc;
 #undef CF_METAL_MAX_BATCH
 }
+
+
+/* --- Persistent kernel: one dispatch, many jobs ---------------------------
+ * Host and device use atomic acquire/release on the generation/flag buffers. */
+static struct {
+    void *library, *function, *pipeline, *command_buffer;
+    void *args_pool, *globals_pool, *job_count, *jobs_done, *control;
+    uint64_t *h_args;
+    uint8_t  *h_globals;
+    volatile uint32_t *h_job_count, *h_jobs_done, *h_control;
+    int njobs;
+    size_t gbytes;
+    uint32_t gen;
+    bool active;
+} s_pers;
+
+static void *pers_buffer(size_t bytes) {
+    return OBJC(void *(*)(void *, void *, unsigned long long, unsigned long long))(
+        s_metal.device, s_metal.get_sel("newBufferWithLength:options:"),
+        (unsigned long long)bytes, 0ULL);
+}
+
+int cf_gpu_persistent_start(const char *source, int njobs, unsigned threads_per_job,
+                            size_t globals_bytes) {
+    if (metal_init() != 0) return -1;
+    if (s_pers.active || !source || njobs < 1 || njobs > 64 || !globals_bytes) {
+        snprintf(g_cf.last_err, sizeof(g_cf.last_err), "GPU/Metal: invalid persistent start");
+        return -1;
+    }
+    void *pool = s_metal.pool_push();
+    void *nsstring = s_metal.get_class("NSString");
+    void *src_str = OBJC(void *(*)(void *, void *, const char *))(
+        nsstring, s_metal.get_sel("stringWithUTF8String:"), source);
+    void *name_str = OBJC(void *(*)(void *, void *, const char *))(
+        nsstring, s_metal.get_sel("stringWithUTF8String:"), "cf_k_0");
+    void *opts_cls = s_metal.get_class("MTLCompileOptions");
+    void *opts = OBJC(void *(*)(void *, void *))(opts_cls, s_metal.get_sel("alloc"));
+    if (opts) {
+        opts = OBJC(void *(*)(void *, void *))(opts, s_metal.get_sel("init"));
+        OBJC(void (*)(void *, void *, bool))(opts, s_metal.get_sel("setFastMathEnabled:"), false);
+    }
+    void *err = NULL;
+    s_pers.library = OBJC(void *(*)(void *, void *, void *, void *, void **))(
+        s_metal.device, s_metal.get_sel("newLibraryWithSource:options:error:"),
+        src_str, opts, &err);
+    if (opts) OBJC(void (*)(void *, void *))(opts, s_metal.get_sel("release"));
+    if (!s_pers.library || err) { metal_error(err, "persistent MSL compilation failed"); goto fail; }
+    s_pers.function = OBJC(void *(*)(void *, void *, void *))(
+        s_pers.library, s_metal.get_sel("newFunctionWithName:"), name_str);
+    if (!s_pers.function) goto fail;
+    err = NULL;
+    s_pers.pipeline = OBJC(void *(*)(void *, void *, void *, void **))(
+        s_metal.device, s_metal.get_sel("newComputePipelineStateWithFunction:error:"),
+        s_pers.function, &err);
+    if (!s_pers.pipeline || err) { metal_error(err, "persistent pipeline failed"); goto fail; }
+
+    s_pers.args_pool = pers_buffer((size_t)njobs * 256u * 8u);
+    s_pers.globals_pool = pers_buffer((size_t)njobs * globals_bytes);
+    s_pers.job_count = pers_buffer(sizeof(uint32_t));
+    s_pers.jobs_done = pers_buffer((size_t)njobs * sizeof(uint32_t));
+    s_pers.control = pers_buffer(2u * sizeof(uint32_t));
+    if (!s_pers.args_pool || !s_pers.globals_pool || !s_pers.job_count ||
+        !s_pers.jobs_done || !s_pers.control) {
+        snprintf(g_cf.last_err, sizeof(g_cf.last_err), "GPU/Metal: persistent buffers failed");
+        goto fail;
+    }
+    s_pers.h_args = (uint64_t *)OBJC(void *(*)(void *, void *))(
+        s_pers.args_pool, s_metal.get_sel("contents"));
+    s_pers.h_globals = (uint8_t *)OBJC(void *(*)(void *, void *))(
+        s_pers.globals_pool, s_metal.get_sel("contents"));
+    s_pers.h_job_count = (volatile uint32_t *)OBJC(void *(*)(void *, void *))(
+        s_pers.job_count, s_metal.get_sel("contents"));
+    s_pers.h_jobs_done = (volatile uint32_t *)OBJC(void *(*)(void *, void *))(
+        s_pers.jobs_done, s_metal.get_sel("contents"));
+    s_pers.h_control = (volatile uint32_t *)OBJC(void *(*)(void *, void *))(
+        s_pers.control, s_metal.get_sel("contents"));
+    memset((void *)s_pers.h_args, 0, (size_t)njobs * 256u * 8u);
+    memset((void *)s_pers.h_globals, 0, (size_t)njobs * globals_bytes);
+    memset((void *)s_pers.h_jobs_done, 0, (size_t)njobs * sizeof(uint32_t));
+    __atomic_store_n(&s_pers.h_control[1], (uint32_t)globals_bytes, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_pers.h_job_count[0], (uint32_t)njobs, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_pers.h_control[0], 1u, __ATOMIC_RELEASE);
+
+    if (!s_res_cache.queue)
+        s_res_cache.queue = OBJC(void *(*)(void *, void *))(
+            s_metal.device, s_metal.get_sel("newCommandQueue"));
+    void *cb = OBJC(void *(*)(void *, void *))(s_res_cache.queue,
+                                               s_metal.get_sel("commandBuffer"));
+    void *enc = OBJC(void *(*)(void *, void *))(cb, s_metal.get_sel("computeCommandEncoder"));
+    OBJC(void (*)(void *, void *, void *))(enc, s_metal.get_sel("setComputePipelineState:"),
+                                           s_pers.pipeline);
+    void *bufs[5] = {s_pers.args_pool, s_pers.globals_pool, s_pers.job_count,
+                     s_pers.jobs_done, s_pers.control};
+    for (unsigned i = 0; i < 5; i++)
+        OBJC(void (*)(void *, void *, void *, unsigned long long, unsigned long long))(
+            enc, s_metal.get_sel("setBuffer:offset:atIndex:"), bufs[i], 0ULL, i);
+    MTLSize group = metal_size(threads_per_job, 1, 1);
+    MTLSize grid = metal_size((unsigned)njobs, 1, 1);
+    OBJC(msg_dispatch_fn)(enc, s_metal.get_sel("dispatchThreads:threadsPerThreadgroup:"),
+                          grid, group);
+    OBJC(void (*)(void *, void *))(enc, s_metal.get_sel("endEncoding"));
+    OBJC(void (*)(void *, void *))(cb, s_metal.get_sel("commit"));
+    s_pers.command_buffer = cb;
+    OBJC(void (*)(void *, void *))(cb, s_metal.get_sel("retain"));
+    s_pers.njobs = njobs;
+    s_pers.gbytes = globals_bytes;
+    s_pers.gen = 1u;
+    s_pers.active = true;
+    s_metal.pool_pop(pool);
+    return 0;
+fail:
+    s_metal.pool_pop(pool);
+    return -1;
+}
+
+int cf_gpu_persistent_submit(int job, const uint64_t *args,
+                             const unsigned char *globals, size_t globals_bytes) {
+    if (!s_pers.active || job < 0 || job >= s_pers.njobs) {
+        snprintf(g_cf.last_err, sizeof(g_cf.last_err), "GPU/Metal: invalid persistent job");
+        return -1;
+    }
+    if (args) memcpy(s_pers.h_args + (size_t)job * 256u, args, 256u * 8u);
+    if (globals && globals_bytes)
+        memcpy(s_pers.h_globals + (size_t)job * s_pers.gbytes, globals,
+               globals_bytes > s_pers.gbytes ? s_pers.gbytes : globals_bytes);
+    s_pers.gen++;
+    __atomic_store_n(&s_pers.h_control[0], s_pers.gen, __ATOMIC_RELEASE);
+    return 0;
+}
+
+int cf_gpu_persistent_wait(int job, uint64_t *args,
+                           unsigned char *globals, size_t globals_bytes) {
+    if (!s_pers.active || job < 0 || job >= s_pers.njobs) return -1;
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        if (__atomic_load_n(&s_pers.h_jobs_done[job], __ATOMIC_ACQUIRE) >= s_pers.gen) break;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if ((now.tv_sec - t0.tv_sec) * 1000000000LL + now.tv_nsec - t0.tv_nsec > 5000000000LL) {
+            snprintf(g_cf.last_err, sizeof(g_cf.last_err),
+                     "GPU/Metal: persistent job timed out (done=%u gen=%u)",
+                     __atomic_load_n(&s_pers.h_jobs_done[job], __ATOMIC_RELAXED), s_pers.gen);
+            return -1;
+        }
+        /* tight poll: GPU writes are visible within a few iterations */
+    }
+    if (args) memcpy(args, s_pers.h_args + (size_t)job * 256u, 256u * 8u);
+    if (globals && globals_bytes)
+        memcpy(globals, s_pers.h_globals + (size_t)job * s_pers.gbytes,
+               globals_bytes > s_pers.gbytes ? s_pers.gbytes : globals_bytes);
+    return 0;
+}
+
+void cf_gpu_persistent_stop(void) {
+    if (!s_pers.active) return;
+    __atomic_store_n(&s_pers.h_control[0], 0u, __ATOMIC_RELEASE);
+    OBJC(void (*)(void *, void *))(s_pers.command_buffer, s_metal.get_sel("waitUntilCompleted"));
+    OBJC(void (*)(void *, void *))(s_pers.command_buffer, s_metal.get_sel("release"));
+    void *objs[7] = {s_pers.globals_pool, s_pers.args_pool, s_pers.jobs_done,
+                     s_pers.job_count, s_pers.control, s_pers.pipeline, s_pers.function};
+    for (unsigned i = 0; i < 7; i++)
+        OBJC(void (*)(void *, void *))(objs[i], s_metal.get_sel("release"));
+    OBJC(void (*)(void *, void *))(s_pers.library, s_metal.get_sel("release"));
+    memset(&s_pers, 0, sizeof(s_pers));
+}
+

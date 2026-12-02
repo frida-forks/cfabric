@@ -139,8 +139,21 @@ invocation strategies are available:
    three; typical per-call costs on this machine are ~1.3 ms (copies),
    ~0.3–0.5 ms (resident) and ~0.03–0.04 ms (batched).
 
-Batching is the practical way to amortize dispatch/synchronization. A true
-single-launch persistent kernel (device-side job queue) is not implemented.
+Batching is the practical way to amortize dispatch/synchronization.
+
+### Persistent kernel (experimental, opt-in)
+
+`--gpu-persistent-dump` emits a worker kernel that spins on an atomic generation
+counter; `cf_gpu_persistent_start/submit/wait/stop` load it once and submit jobs
+without a command submission per call. Device uses `device coherent atomic_uint`
+and explicit `mem_device` barriers; host uses matching `__atomic` operations.
+`make test-gpu` verifies one submit/wait cycle.
+
+It is **not a performance win on this machine**: the host/device handoff costs
+roughly 66–100 ms per job, far worse than batching (~0.03 ms). It is kept as a
+demonstration of the load-once model; use batching for throughput. The
+generation counter must change on every submit — the worker resets its program
+counter only when a new generation is observed.
 
 ## Verification boundary
 

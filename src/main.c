@@ -86,6 +86,7 @@ static void print_usage(void) {
         "  --gpu-run               Launch the emitted kernel in-process and print args[255]\n"
         "  --gpu-arg=<int>         Kernel argument (repeatable, up to 16)\n"
         "  --gpu-threads=<N>       Threads per kernel launch (default: 1)\n"
+        "  --gpu-persistent-dump   Emit the persistent kernel form (testing)\n"
         "  --version              Print the CFabric version and host ISA\n"
         "  --zbb                  RV64: use Zbb (cpop/ctz) instead of SWAR sequences\n"
         "  --wasm-names           wasm: emit the \"name\" section (debug symbols)\n"
@@ -461,6 +462,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (strcmp(a, "--gpu-run") == 0) { g_cf.cli_flags |= CLI_GPU_RUN; continue; }
+        if (strcmp(a, "--gpu-persistent-dump") == 0) { g_cf.cli_flags |= CLI_GPU_PERSIST; continue; }
         if (strncmp(a, "--gpu-threads=", 14) == 0) {
             gpu_threads = (unsigned)strtoul(a + 14, NULL, 0);
             if (!gpu_threads) gpu_threads = 1;
@@ -694,6 +696,7 @@ int main(int argc, char **argv) {
 
     /* GPU source emission (PTX or HIP C): no in-process JIT slab is used. */
     if (gpu_mode) {
+        if (g_cf.cli_flags & CLI_GPU_PERSIST) cf_gpu_emit_persistent();
         const char *text = cf_gpu_source();
         size_t len = cf_gpu_source_len();
         FILE *fp = stdout;

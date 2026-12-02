@@ -105,6 +105,16 @@ int cf_gpu_launch_batch(const char *source, const void *calls, int ncalls,
 void *cf_gpu_args_ptr(void);
 void *cf_gpu_globals_ptr(void);
 
+/* Persistent kernel: one dispatch, many jobs. The device spins on an atomic
+ * generation counter; submit/wait use matching atomic operations on host. */
+int cf_gpu_persistent_start(const char *source, int njobs, unsigned threads_per_job,
+                            size_t globals_bytes);
+int cf_gpu_persistent_submit(int job, const uint64_t *args,
+                             const unsigned char *globals, size_t globals_bytes);
+int cf_gpu_persistent_wait(int job, uint64_t *args,
+                           unsigned char *globals, size_t globals_bytes);
+void cf_gpu_persistent_stop(void);
+
 /* Re-run the linked program's global initializer cores. */
 void cf_link_run_initializers(void);
 
