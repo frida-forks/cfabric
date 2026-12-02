@@ -166,6 +166,18 @@ def differential_cases():
         }
     """
 
+    cases = "\n".join(f"case {i}: return {i + 1};" for i in range(750))
+    out["large_nested_switch_labels"] = (
+        "int large(int n) { switch (n) {\n" + cases +
+        "\ndefault: return -1; } }\n"
+        "int nested(unsigned n) { switch (n) {\n"
+        "case 1: switch (n) { case 1: return 5; default: return 6; }\n"
+        "case 2: if (n > 4) { case 3: return 7; } else { default: return 9; }\n"
+        "case -1: return 11; } }\n"
+        "int main(void) { return large(749) != 750 || large(750) != -1 || nested(1) != 5 ||\n"
+        "    nested(2) != 9 || nested(3) != 7 || nested(100) != 9 || nested(~0u) != 11; }\n"
+    )
+
     out["flexible_array"] = """
         #include <stdio.h>
         #include <stdlib.h>

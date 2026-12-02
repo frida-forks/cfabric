@@ -44,7 +44,6 @@
                                      * scratch arrays, not the ABI.  (C99's minimum
                                      * translation limit is 127; function *parameter*
                                      * lists remain capped at 16 -- see below.) */
-#define MAX_SWITCH_CASES  512        /* Cases per switch statement (per nesting level) */
 #define MAX_MACROS        4096       /* Up to 4096 #define object-like macros */
 #define MAX_INC_DIRS      8         /* Up to 8 -I include search paths */
 

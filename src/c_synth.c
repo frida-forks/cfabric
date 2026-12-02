@@ -90,6 +90,18 @@ static uint32_t s_cont_lbl[32];
 static uint8_t  s_loop_is_switch[32];
 static int      s_loop_sp;
 
+typedef struct {
+    uint32_t token, statement, label;
+} SwitchLabel;
+
+typedef struct {
+    uint32_t next, end;
+} SwitchBody;
+
+static SwitchLabel s_switch_labels[MAX_LABELS];
+static uint32_t s_switch_label_count;
+static SwitchBody *s_switch_body;
+
 /* Per-function user goto labels */
 static UserLabel s_user_lbls[MAX_USER_LABELS];
 static uint32_t  s_user_lbl_count;
@@ -4025,7 +4037,7 @@ static void scan_for_body_features(uint32_t start, uint32_t end,
         uint16_t tk = g_cf.tokens[p].kind;
         if (tk == TOK_KW_FOR || tk == TOK_KW_WHILE || tk == TOK_KW_DO || tk == TOK_KW_SWITCH) {
             *has_nested = true;
-        } else if (tk == TOK_KW_BREAK || tk == TOK_KW_RETURN) {
+        } else if (tk == TOK_KW_BREAK || tk == TOK_KW_RETURN || tk == TOK_KW_CASE || tk == TOK_KW_DEFAULT) {
             *has_ctrl = true;
         } else if (tk == TOK_KW_CONTINUE) {
             *has_ctrl = true;
@@ -5597,6 +5609,20 @@ static void synth_inline_asm(void) {
 
 static void synth_stmt(void) {
     uint16_t k = peek_kind();
+    if (k == TOK_KW_CASE || k == TOK_KW_DEFAULT) {
+        do {
+            if (!s_switch_body || s_switch_body->next == s_switch_body->end ||
+                s_switch_labels[s_switch_body->next].token != s_pos)
+                cf_die((int)cur_line(), "case or default label outside switch body");
+            const SwitchLabel *label = &s_switch_labels[s_switch_body->next++];
+            flush_and_invalidate_flops();
+            emit_label(label->label);
+            s_pos = label->statement;
+            k = peek_kind();
+        } while (k == TOK_KW_CASE || k == TOK_KW_DEFAULT);
+        if (k == TOK_RBRACE) return;
+        if (is_type_start(s_pos)) { synth_local_decl(); return; }
+    }
 
     /* The break/continue stacks are fixed at 32 entries and none of the eight
      * push sites checked the depth, so a 33rd nested loop or switch wrote past
@@ -6864,111 +6890,66 @@ static void synth_stmt(void) {
         return;
     }
 
-    /* switch (expr) { case C: ... default: ... } */
     if (k == TOK_KW_SWITCH) {
         s_pos++;
         expect_tok(TOK_LPAREN, "'(' after switch");
-        ExprVal sv = synth_expr();
+        ExprVal test = synth_expr();
         expect_tok(TOK_RPAREN, "')'");
+        uint32_t body = s_pos;
         expect_tok(TOK_LBRACE, "'{' after switch");
 
-        /* Save switch value in a temp Flip-Flop */
-        int sw_slot = s_cur_core->num_locals++;
-        if (sw_slot >= MAX_LOCALS) cf_die((int)cur_line(), "too many locals for switch");
-        s_cur_core->flop_is_fp[sw_slot]     = 0;
-        s_cur_core->flop_is_f32[sw_slot]    = 0;
-        cf_flop_count(s_cur_core, 0);
-        emit_node(OP_FFLOP_WR, 0, 0, coerce_wire(sv.wire, sv.type, make_type(TY_I64)),
-                  WIRE_NONE, WIRE_NONE, sw_slot);
+        CType type = promote_vararg(test.type);
+        uint16_t value = coerce_wire(test.wire, test.type, type);
         flush_and_invalidate_flops();
+        uint32_t end_label = alloc_label(), default_label = end_label;
+        uint32_t first = s_switch_label_count;
 
-        /* Pre-scan cases at this brace depth.  This table used to hold 128
-         * entries and *silently dropped* the rest, so a switch with more than
-         * 128 cases compiled to a dispatch chain that never reached those cases
-         * (their bodies fell through to whatever followed).  Bound it properly
-         * and refuse to truncate: a missing case label is a miscompile, not a
-         * capacity warning. */
-        int64_t  case_vals[MAX_SWITCH_CASES];
-        uint32_t case_lbls[MAX_SWITCH_CASES];
-        uint32_t case_toks[MAX_SWITCH_CASES];
-        uint32_t ncases = 0;
-        uint32_t def_lbl = 0;
-        bool     has_def = false;
-        uint32_t lbl_end = alloc_label();
-
-        uint32_t body_start = s_pos;
-        int depth = 0;
-        uint32_t p = s_pos;
-        while (g_cf.tokens[p].kind != TOK_EOF) {
+        /* Case labels belong to this switch even inside blocks or if arms.
+         * Skip the bodies of nested switches. Emit dispatch before the body. */
+        int depth = 1;
+        for (uint32_t p = s_pos; depth && g_cf.tokens[p].kind != TOK_EOF;) {
             uint16_t tk = g_cf.tokens[p].kind;
-            if (tk == TOK_LBRACE) depth++;
-            else if (tk == TOK_RBRACE) { if (depth == 0) break; depth--; }
-            else if (depth == 0 && tk == TOK_KW_CASE) {
-                uint32_t save = s_pos;
+            if (tk == TOK_KW_SWITCH) {
+                uint32_t close = paren_group_close(p + 1);
+                if (!close || g_cf.tokens[close + 1].kind != TOK_LBRACE)
+                    cf_die((int)g_cf.tokens[p].line, "expected compound body for nested switch");
+                p = skip_for_body_stmt(close + 1);
+                if (!p) cf_die((int)cur_line(), "unterminated nested switch");
+            } else if (tk == TOK_KW_CASE || tk == TOK_KW_DEFAULT) {
+                uint32_t label = alloc_label();
                 s_pos = p + 1;
-                int64_t cv = parse_const_expr();
-                expect_tok(TOK_COLON, "':' after case");
-                if (ncases >= MAX_SWITCH_CASES) {
-                    cf_die((int)cur_line(), "switch has more than %d cases",
-                           MAX_SWITCH_CASES);
+                if (tk == TOK_KW_CASE) {
+                    uint16_t constant = emit_const_int(parse_const_expr());
+                    constant = coerce_wire(constant, make_type(TY_I64), type);
+                    uint16_t cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, value, constant, WIRE_NONE, 0);
+                    emit_node(OP_BRNZ, 0, 0, cmp, WIRE_NONE, WIRE_NONE, (int32_t)label);
+                } else {
+                    if (default_label != end_label) cf_die((int)cur_line(), "duplicate default label");
+                    default_label = label;
                 }
-                case_vals[ncases] = cv;
-                case_lbls[ncases] = alloc_label();
-                case_toks[ncases] = p;
-                ncases++;
+                expect_tok(TOK_COLON, "':' after switch label");
+                s_switch_labels[s_switch_label_count++] = (SwitchLabel){p, s_pos, label};
                 p = s_pos;
-                s_pos = save;
-                continue;
-            } else if (depth == 0 && tk == TOK_KW_DEFAULT) {
-                def_lbl = alloc_label();
-                has_def = true;
+            } else {
+                if (tk == TOK_LBRACE) depth++;
+                if (tk == TOK_RBRACE) depth--;
+                p++;
             }
-            p++;
         }
+        emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)default_label);
 
-        /* Emit dispatch chain */
-        uint16_t sw_w = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, sw_slot);
-        for (uint32_t i = 0; i < ncases; i++) {
-            uint16_t cv_w = emit_const_int(case_vals[i]);
-            uint16_t cmp  = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, sw_w, cv_w, WIRE_NONE, 0);
-            emit_node(OP_BRNZ, 0, 0, cmp, WIRE_NONE, WIRE_NONE, (int32_t)case_lbls[i]);
-        }
-        emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)(has_def ? def_lbl : lbl_end));
-        flush_and_invalidate_flops();
-
-        /* Synthesize switch body */
-        s_pos = body_start;
-        s_break_lbl[s_loop_sp]      = lbl_end;
-        s_cont_lbl[s_loop_sp]       = (s_loop_sp > 0) ? s_cont_lbl[s_loop_sp - 1] : 0;
-        s_loop_is_switch[s_loop_sp] = 1;
-        s_loop_sp++;
-
-        uint32_t next_case = 0;
-        while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-            if (peek_kind() == TOK_KW_CASE) {
-                flush_and_invalidate_flops();
-                if (next_case < ncases && case_toks[next_case] == s_pos) {
-                    emit_label(case_lbls[next_case++]);
-                }
-                s_pos++;
-                (void)parse_const_expr();
-                expect_tok(TOK_COLON, "':'");
-                continue;
-            }
-            if (peek_kind() == TOK_KW_DEFAULT) {
-                flush_and_invalidate_flops();
-                emit_label(def_lbl);
-                s_pos++;
-                expect_tok(TOK_COLON, "':'");
-                continue;
-            }
-            if (is_type_start(s_pos)) synth_local_decl();
-            else synth_stmt();
-        }
-        expect_tok(TOK_RBRACE, "'}'");
+        SwitchBody labels = {first, s_switch_label_count};
+        SwitchBody *outer = s_switch_body;
+        s_switch_body = &labels;
+        s_break_lbl[s_loop_sp] = end_label;
+        s_loop_is_switch[s_loop_sp++] = 1;
+        s_pos = body;
+        synth_block();
         s_loop_sp--;
+        s_switch_body = outer;
+        s_switch_label_count = first;
         flush_and_invalidate_flops();
-        emit_label(lbl_end);
+        emit_label(end_label);
         return;
     }
 
@@ -7424,6 +7405,8 @@ static void find_object_bodies(void) {
 }
 
 void cf_synth_program(void) {
+    s_switch_body      = NULL;
+    s_switch_label_count = 0;
     g_cf.node_count    = 0;
     g_cf.const_count   = 0;
     g_cf.label_count   = 0;
