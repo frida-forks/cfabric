@@ -182,7 +182,7 @@ def test_native_object(td):
         [CF, "-pie", "-o", "archive-host", "host.c", "libcfobject.a"],
         ["./archive-host"],
         [CF, "-pie", "-c", "host.c"],
-        [CF, "host.o", "libcfobject.a", "-o", "object-host"],
+        [CF, "-x", "none", "host.o", "libcfobject.a", "-o", "object-host"],
         ["./object-host"],
         [CF, "-o", "native-shared-host", "host.o", *shared],
         ["./native-shared-host"],

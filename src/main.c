@@ -138,7 +138,8 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
         if (!strcmp(arg, "-shared") && (!files || output || artifact)) return true;
         if (!strcmp(arg, "--exe")) output = true;
         if (!strcmp(arg, "-o")) { output = true; i++; continue; }
-        if (!strcmp(arg, "-I") || !strcmp(arg, "-D") || !strcmp(arg, "--jobs")) { i++; continue; }
+        if (!strcmp(arg, "-I") || !strcmp(arg, "-D") || !strcmp(arg, "-x") ||
+            !strcmp(arg, "--jobs")) { i++; continue; }
         if (is_link_option(arg)) {
             if (!files || output) link_flag = true;
             if (link_option_has_arg(arg)) i++;
@@ -449,6 +450,12 @@ int main(int argc, char **argv) {
         }
         if (is_ignored_option(a)) continue;
         if (strcmp(a, "--grow-buffers") == 0) { g_cf.allow_buffer_growth = true; continue; }
+        if (strcmp(a, "-x") == 0) {
+            if (i + 1 >= argc) cf_die(0, "-x requires a language");
+            if (strcmp(argv[++i], "none") != 0) cf_die(0, "unsupported input language '%s'", argv[i]);
+            /* Input types already follow the file suffix, as requested by -x none. */
+            continue;
+        }
         if (compile_only && !native_inputs && is_link_option(a)) {
             if (link_option_has_arg(a) && ++i >= argc) cf_die(0, "%s requires an argument", a);
             continue;
