@@ -3360,9 +3360,11 @@ static void scan_for_body_features(uint32_t start, uint32_t end,
         uint16_t tk = g_cf.tokens[p].kind;
         if (tk == TOK_KW_FOR || tk == TOK_KW_WHILE || tk == TOK_KW_DO || tk == TOK_KW_SWITCH) {
             *has_nested = true;
-        } else if (tk == TOK_KW_GOTO || (tk == TOK_IDENT && g_cf.tokens[p + 1].kind == TOK_COLON)) {
+        } else if (tk == TOK_KW_GOTO || tk == TOK_KW_CASE || tk == TOK_KW_DEFAULT ||
+                   (tk == TOK_IDENT && g_cf.tokens[p + 1].kind == TOK_COLON)) {
+            /* An enclosing switch can jump directly to a label in the loop. */
             *has_jump = true;
-        } else if (tk == TOK_KW_BREAK || tk == TOK_KW_RETURN || tk == TOK_KW_CASE || tk == TOK_KW_DEFAULT) {
+        } else if (tk == TOK_KW_BREAK || tk == TOK_KW_RETURN) {
             *has_ctrl = true;
         } else if (tk == TOK_KW_CONTINUE) {
             *has_ctrl = true;

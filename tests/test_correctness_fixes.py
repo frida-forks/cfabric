@@ -203,6 +203,37 @@ def differential_cases():
         }
     """
 
+    out["switch_labels_inside_counted_loops"] = """
+        static int case_entry(int selector) {
+            int sum = 0, i = 1;
+            switch (selector) {
+            case 0:
+                for (i = 0; i < 4; i++) {
+                    sum++;
+                case 1:
+                    sum += 2;
+                }
+            }
+            return sum;
+        }
+        static int default_entry(int selector) {
+            int sum = 0, i = 1;
+            switch (selector) {
+            case 0:
+                for (i = 0; i < 8; i++) {
+                    sum++;
+                default:
+                    sum += 2;
+                }
+            }
+            return sum;
+        }
+        int main(void) {
+            return case_entry(0) != 12 || case_entry(1) != 8 ||
+                   default_entry(0) != 24 || default_entry(1) != 20;
+        }
+    """
+
     out["switch_case_ranges"] = """
         #include <stdio.h>
         static int signed_range(int x) {
