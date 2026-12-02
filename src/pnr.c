@@ -232,7 +232,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
 
     /* Partition [start..main_end) into Basic Blocks for exact backwards Flip-Flop liveness */
     int32_t n_bbs = 0;
-    int32_t indirect_targets[MAX_USER_LABELS];
+    uint16_t indirect_targets[MAX_PNR_BBS];
     unsigned n_indirect_targets = 0;
     bool cfg_ok = (main_end > start);
     bool in_bb  = false;

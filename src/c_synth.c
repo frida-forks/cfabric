@@ -108,7 +108,8 @@ static uint32_t s_switch_label_count;
 static SwitchBody *s_switch_body;
 
 /* Per-function user goto labels */
-static UserLabel s_user_lbls[MAX_USER_LABELS];
+static UserLabel *s_user_lbls;
+static uint32_t  s_user_lbl_capacity;
 static uint32_t  s_user_lbl_count;
 static uint32_t  s_user_lbl_highwater;
 static uint32_t  s_static_local_seq;
@@ -5533,10 +5534,16 @@ static UserLabel *get_or_alloc_user_label(CfStr name) {
     for (uint32_t i = 0; i < s_user_lbl_count; i++) {
         if (cf_str_eq(s_user_lbls[i].name, name)) return &s_user_lbls[i];
     }
-    if (s_user_lbl_count >= sizeof(s_user_lbls) / sizeof(s_user_lbls[0]))
-        cf_die((int)cur_line(), "too many goto labels in function");
+    uint32_t label = alloc_label();
+    if (s_user_lbl_count == s_user_lbl_capacity) {
+        uint32_t capacity = s_user_lbl_capacity ? s_user_lbl_capacity * 2 : 32;
+        UserLabel *labels = realloc(s_user_lbls, (size_t)capacity * sizeof(*labels));
+        if (!labels) cf_die((int)cur_line(), "cannot grow goto label table");
+        s_user_lbls = labels;
+        s_user_lbl_capacity = capacity;
+    }
     UserLabel *ul = &s_user_lbls[s_user_lbl_count++];
-    *ul = (UserLabel){.name = name, .lbl_id = alloc_label()};
+    *ul = (UserLabel){.name = name, .lbl_id = label};
     s_user_lbl_highwater = g_cf.label_count;
     return ul;
 }

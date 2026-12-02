@@ -20,7 +20,6 @@
 #define MAX_NODES         65534     /* 64K-2 netlist nodes (u16 before WIRE_NONE) */
 #define MAX_CORES         4096       /* Up to 4096 C functions (IP Cores) */
 #define MAX_LABELS        16384     /* Control-flow labels */
-#define MAX_USER_LABELS   64        /* Named labels in one function */
 #define MAX_FIXUPS        16384     /* Forward branch/call patch entries */
 #define MAX_LOCALS        512       /* Up to 512 scalar variables per function */
 #define PNR_WORDS         ((MAX_LOCALS + 63) / 64)  /* 64-bit words per Flip-Flop
