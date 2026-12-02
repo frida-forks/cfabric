@@ -3594,6 +3594,17 @@ static InitSlot init_elide_braces(InitCursor *cursor, InitSlot slot, CType value
     return slot;
 }
 
+static ExprVal synth_scalar_initializer(void) {
+    bool braced = peek_kind() == TOK_LBRACE;
+    if (braced) s_pos++;
+    ExprVal value = synth_assign();
+    if (braced) {
+        if (peek_kind() == TOK_COMMA) s_pos++;
+        expect_tok(TOK_RBRACE, "'}' after scalar initializer");
+    }
+    return value;
+}
+
 static void parse_local_aggregate(uint32_t off, CType type) {
     uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)off);
     const Token *string = array_init_string(type);
@@ -3615,14 +3626,8 @@ static void parse_local_aggregate(uint32_t off, CType type) {
         ExprVal value = {0};
         if (!braces && peek_kind() == TOK_STR) slot = init_elide_braces(&cursor, slot, make_type(TY_VOID));
         if (!array_init_string(slot.type) && !(braces && aggregate)) {
-            if (braces) s_pos++;
-            value = synth_assign();
-            if (braces) {
-                if (peek_kind() == TOK_COMMA) s_pos++;
-                expect_tok(TOK_RBRACE, "'}' after scalar initializer");
-            } else {
-                slot = init_elide_braces(&cursor, slot, value.type);
-            }
+            value = synth_scalar_initializer();
+            if (!braces) slot = init_elide_braces(&cursor, slot, value.type);
         }
         uint32_t size = cf_type_size(slot.type);
         LVal lv = slot.field ? member_lval(slot.field, base)
@@ -3727,10 +3732,7 @@ static LVal synth_compound_literal(CType type) {
     if (type.is_array || ty_is_struct(type)) {
         init_local_aggregate(off, type);
     } else {
-        expect_tok(TOK_LBRACE, "'{' in compound literal initializer");
-        ExprVal value = synth_assign();
-        if (peek_kind() == TOK_COMMA) s_pos++;
-        expect_tok(TOK_RBRACE, "'}' after compound literal initializer");
+        ExprVal value = synth_scalar_initializer();
         emit_mem_store(lv, coerce_wire(value.wire, value.type, type));
     }
     return lv;
@@ -3775,7 +3777,7 @@ static void add_local_var(CfStr name, CType ty, bool has_init, uint8_t alignment
         if ((peek_kind() == TOK_LBRACE && (ty.is_array || ty_is_struct(ty))) || array_init_string(ty)) {
             init_local_aggregate(v->stack_off, ty);
         } else {
-            ExprVal iv = synth_assign();
+            ExprVal iv = synth_scalar_initializer();
             if (v->on_stack) {
                 uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
                                           WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)v->stack_off);
