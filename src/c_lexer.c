@@ -1123,6 +1123,7 @@ static bool inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(EWOULDBLOCK);
             DEFINE_HOST_INT(EBADF);
             DEFINE_HOST_INT(EINPROGRESS);
+            DEFINE_HOST_INT(ETIMEDOUT);
             DEFINE_HOST_INT(EADDRINUSE);
             DEFINE_HOST_INT(EACCES);
             DEFINE_HOST_INT(EEXIST);
