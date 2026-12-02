@@ -239,6 +239,24 @@ def differential_cases():
         }
     """
 
+    chain = "".join(f"#define VALUE_{i} (VALUE_{i - 1} + 1)\n" for i in range(1, 50))
+    out["macro_argument_prescan"] = "#define VALUE_0 3\n" + chain + """
+        #include <stdio.h>
+        #define TARGET ARM
+        #define TARGET_ARM 45
+        #define CAT(a, b) a ## b
+        #define NAME(arch) CAT(TARGET_, arch)
+        #define PLUS_ONE(x) ((x) + 1)
+        #define STRING(x) #x
+        #define SELF SELF
+        int main(void) {
+            int SELF = 13;
+            printf("%d %d %d %d %s\\n", NAME(TARGET), VALUE_49,
+                   PLUS_ONE(PLUS_ONE(1)), SELF, STRING(TARGET));
+            return 0;
+        }
+    """
+
     out["flexible_array"] = """
         #include <stdio.h>
         #include <stdlib.h>
