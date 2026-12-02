@@ -1026,6 +1026,7 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern double log2(double);\n"
                 "extern double log10(double);\n"
                 "extern double fmod(double, double);\n"
+                "extern double modf(double, double *);\n"
                 "extern double fma(double, double, double);\n"
                 "extern double scalbn(double, int);\n"
                 "extern double ldexp(double, int);\n"
