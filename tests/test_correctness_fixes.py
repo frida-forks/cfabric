@@ -181,7 +181,7 @@ def differential_cases():
     out["static_record_literals"] = """
         #include <stdio.h>
         typedef struct { int value; const char *name; } Record;
-        #define RECORD(n, s) (Record){.value = (n), .name = s}
+        #define RECORD(n, s) (Record){.value = (n), .name = (s)}
         static Record file[] = { RECORD(1, "one"), RECORD(2, "two") };
         static struct { Record nested[2]; } grouped = { { RECORD(3, "three"), RECORD(4, "four") } };
         int main(void) {
@@ -302,6 +302,18 @@ suffix %s %c\n", TEXT, symbol);
         "int main(void) { return table[0][0] != '0' || table[39][0] != '3' ||\n"
         "    table[39][1] != '9' || table[39][4001] != 'x' || table[39][4002] != 0; }\n"
     )
+
+    out["static_subobject_addresses"] = """
+        #include <stddef.h>
+        typedef struct { char pad; int values[4]; } Row;
+        static Row rows[2] = { [1].values[3] = 67 };
+        static int *element = (int *)&(rows[1].values[3]);
+        static const char *name = ("filled");
+        int main(void) {
+            return element != &rows[1].values[3] || *element != 67 || name[0] != 'f' ||
+                   (char *)element - (char *)rows != sizeof(Row) + offsetof(Row, values[3]);
+        }
+    """
 
     out["flexible_array"] = """
         #include <stdio.h>

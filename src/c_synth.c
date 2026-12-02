@@ -683,37 +683,42 @@ static long double token_float_value(const Token *token) {
     return value;
 }
 
+static uint32_t parse_subobject_offset(CType type, bool first_member) {
+    uint64_t offset = 0;
+    for (;;) {
+        if (first_member || peek_kind() == TOK_DOT) {
+            if (!first_member) s_pos++;
+            if (!ty_is_struct(type) || !g_cf.structs[type.base - TY_STRUCT_BASE].defined)
+                cf_die((int)cur_line(), "member designator requires a complete struct or union");
+            if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected member name");
+            RecordMember member = require_field(&g_cf.structs[type.base - TY_STRUCT_BASE], tok_name(cur_tok()));
+            s_pos++;
+            if (member.field->bit_size) cf_die((int)cur_line(), "bit-field has no addressable offset");
+            offset += member.offset;
+            type = member.field->type;
+            first_member = false;
+        } else if (peek_kind() == TOK_LBRACK) {
+            if (!type.is_array || type.ptr_to_arr)
+                cf_die((int)cur_line(), "constant subscript requires an array object");
+            s_pos++;
+            int64_t index = parse_const_expr();
+            expect_tok(TOK_RBRACK, "']' after constant subscript");
+            if (index < 0 || index > UINT32_MAX) cf_die((int)cur_line(), "constant subscript out of range");
+            type = deref_type(type);
+            offset += (uint64_t)index * cf_type_size(type);
+        } else {
+            return (uint32_t)offset;
+        }
+        if (offset > UINT32_MAX) cf_die((int)cur_line(), "subobject offset out of range");
+    }
+}
+
 static uint32_t parse_offsetof_args(void) {
     CType type = parse_type_name();
     expect_tok(TOK_COMMA, "',' before offsetof member designator");
-    uint64_t offset = 0;
-    for (;;) {
-        if (!ty_is_struct(type) || !g_cf.structs[type.base - TY_STRUCT_BASE].defined)
-            cf_die((int)cur_line(), "offsetof requires a complete struct or union type");
-        if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected offsetof member name");
-        RecordMember member = require_field(&g_cf.structs[type.base - TY_STRUCT_BASE], tok_name(cur_tok()));
-        s_pos++;
-        if (member.field->bit_size) cf_die((int)cur_line(), "offsetof applied to a bit-field");
-        offset += member.offset;
-        type = member.field->type;
-        while (peek_kind() == TOK_LBRACK) {
-            if (!type.is_array || type.ptr_to_arr)
-                cf_die((int)cur_line(), "offsetof subscript requires an array member");
-            s_pos++;
-            int64_t index = parse_const_expr();
-            expect_tok(TOK_RBRACK, "']' after offsetof subscript");
-            if (index < 0 || index > UINT32_MAX)
-                cf_die((int)cur_line(), "offsetof subscript out of range");
-            type = deref_type(type);
-            offset += (uint64_t)index * cf_type_size(type);
-            if (offset > UINT32_MAX) cf_die((int)cur_line(), "offsetof result out of range");
-        }
-        if (peek_kind() != TOK_DOT) break;
-        s_pos++;
-    }
+    uint32_t offset = parse_subobject_offset(type, true);
     expect_tok(TOK_RPAREN, "')' after offsetof");
-    if (offset > UINT32_MAX) cf_die((int)cur_line(), "offsetof result out of range");
-    return (uint32_t)offset;
+    return offset;
 }
 
 static uint32_t parse_alignof(void) {
@@ -7109,76 +7114,71 @@ static uint16_t defer_static_literal(void) {
     return id;
 }
 
-static void parse_glob_scalar_init(uint32_t off, CType ty) {
-    /* A char array (struct field or array row) initialized from a literal:
-     *   struct { char name[9]; } x = { "E1M1" };
-     * was previously only handled for whole top-level arrays. */
-    if (ty.is_array && (ty.base == TY_I8 || ty.base == TY_U8) && peek_kind() == TOK_STR) {
-        Token *st = cur_tok();
-        s_pos++;
-        const char *str = g_cf.str_pool + st->val;
-        uint32_t n = st->len + 1;
-        if (ty.array_len && n > ty.array_len) n = ty.array_len;
-        for (uint32_t i = 0; i < n; i++)
-            record_glob_init(off + i, MEM_U8, (unsigned char)str[i]);
-        return;
-    }
+static bool parse_static_address(GlobalInit *init) {
     uint32_t start = s_pos;
-    if (ty.fn_sig > 0 || ty.ptr_depth > 0) {
-        while (peek_kind() == TOK_LPAREN && is_type_start(s_pos + 1) && !is_compound_literal(s_pos)) {
+    unsigned groups = 0;
+    bool addressed = false;
+    for (;;) {
+        if (peek_kind() == TOK_LPAREN && !is_compound_literal(s_pos)) {
             s_pos++;
-            CType cast = parse_type_name();
-            expect_tok(TOK_RPAREN, "')' after constant pointer cast");
-            if (!cast.ptr_depth) {
-                s_pos = start;
-                break;
+            if (is_type_start(s_pos)) {
+                CType cast = parse_type_name();
+                expect_tok(TOK_RPAREN, "')' after constant pointer cast");
+                if (!cast.ptr_depth) break;
+            } else {
+                groups++;
             }
+            continue;
+        }
+        if (peek_kind() == TOK_AMP && !addressed) {
+            s_pos++;
+            addressed = true;
+            continue;
         }
         if (peek_kind() == TOK_LAND) {
-            uint32_t label = parse_label_address();
-            record_global_initializer((GlobalInit){off, MEM_I64, INIT_LABEL, (uint16_t)label, 0});
-            return;
-        }
-        /* A string literal in a pointer initializer: record the string-pool
-         * offset; the backends already materialise OP_STR_ADDR.  This is what
-         * every Doom name/message table is made of (`char *msg[] = {"..."}`). */
-        if (peek_kind() == TOK_STR) {
-            Token *st = cur_tok();
+            init->sym_kind = INIT_LABEL;
+            init->sym_id = (uint16_t)parse_label_address();
+        } else if (peek_kind() == TOK_STR) {
+            init->sym_kind = INIT_STRING;
+            init->val = cur_tok()->val;
             s_pos++;
-            record_global_initializer((GlobalInit){off, MEM_I64, INIT_STRING, 0, st->val});
-            return;
-        }
-        if (peek_kind() == TOK_AMP) s_pos++;
-        if (is_compound_literal(s_pos)) {
-            uint16_t id = defer_static_literal();
-            record_global_initializer((GlobalInit){off, MEM_I64, INIT_GLOBAL, id, 0});
-            return;
-        }
-        if (peek_kind() == TOK_IDENT) {
-            CfStr fn = tok_name(cur_tok());
-            /* A definition in this TU wins over a header's `extern` decl:
-             * `extern int t[];` + `int t[] = {...};` must resolve locally. */
-            int gid = find_symbol(SYM_GLOBAL, fn);
-            int cid = (gid < 0) ? find_symbol(SYM_CORE, fn) : -1;
-            if (cid >= 0) { s_pos++; record_global_initializer((GlobalInit){off, MEM_I64, INIT_CORE, (uint16_t)cid, 0}); return; }
-            int xid = (gid < 0) ? find_symbol(SYM_EXTERN, fn) : -1;
-            if (xid >= 0) { s_pos++; record_global_initializer((GlobalInit){off, MEM_I64, INIT_EXTERN, (uint16_t)xid, 0}); return; }
-            if (gid >= 0) {
+        } else if (is_compound_literal(s_pos)) {
+            init->sym_kind = INIT_GLOBAL;
+            init->sym_id = defer_static_literal();
+        } else if (peek_kind() == TOK_IDENT) {
+            CfStr name = tok_name(cur_tok());
+            int id = find_symbol(SYM_GLOBAL, name);
+            if (id >= 0) {
                 s_pos++;
-                int64_t extra = 0;
-                if (peek_kind() == TOK_LBRACK) {
-                    /* &array[i] / array + i: element size is known from the type. */
-                    s_pos++;
-                    int64_t idx = parse_const_expr();
-                    expect_tok(TOK_RBRACK, "']' in global address initializer");
-                    extra = idx * (int64_t)cf_type_size(deref_type(g_cf.globals[gid].type));
-                }
-                record_global_initializer((GlobalInit){off, MEM_I64, INIT_GLOBAL, (uint16_t)gid, extra});
-                return;
+                init->sym_kind = INIT_GLOBAL;
+                init->sym_id = (uint16_t)id;
+                init->val = parse_subobject_offset(g_cf.globals[id].type, false);
+            } else if ((id = find_symbol(SYM_CORE, name)) >= 0) {
+                s_pos++;
+                init->sym_kind = INIT_CORE;
+                init->sym_id = (uint16_t)id;
+            } else if ((id = find_symbol(SYM_EXTERN, name)) >= 0) {
+                s_pos++;
+                init->sym_kind = INIT_EXTERN;
+                init->sym_id = (uint16_t)id;
+                if (g_cf.externs[id].is_var)
+                    init->val = parse_subobject_offset(g_cf.externs[id].ret_type, false);
             }
         }
+        if (!init->sym_kind) break;
+        while (groups--) expect_tok(TOK_RPAREN, "')' after constant address");
+        return true;
     }
     s_pos = start;
+    return false;
+}
+
+static void parse_glob_scalar_init(uint32_t off, CType ty) {
+    GlobalInit init = {.data_off = off, .mem_kind = MEM_I64};
+    if ((ty.fn_sig || ty.ptr_depth) && parse_static_address(&init)) {
+        record_global_initializer(init);
+        return;
+    }
     if (ty_is_quad(ty)) {
         bool negative = peek_kind() == TOK_MINUS;
         if (negative || peek_kind() == TOK_PLUS) s_pos++;
@@ -7862,6 +7862,8 @@ void cf_synth_program(void) {
             if (init->sym_kind == INIT_CORE || init->sym_kind == INIT_EXTERN) {
                 vw = emit_node(OP_CORE_ADDR, FLAG_PURE, init->sym_kind == INIT_EXTERN,
                                WIRE_NONE, WIRE_NONE, WIRE_NONE, init->sym_id);
+                if (init->val)
+                    vw = emit_node(OP_ADD, FLAG_PURE, 0, vw, emit_const_int(init->val), WIRE_NONE, 0);
             } else if (init->sym_kind == INIT_STRING) {
                 vw = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
                                (int32_t)init->val);
