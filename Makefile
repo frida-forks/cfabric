@@ -58,7 +58,7 @@ endif
 
 .PHONY: all lib x64 clean test test-gpu test-par test-portable check asan size fuzz install uninstall \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
-        bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-cpu-gpu-parallel \
+        bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-cpu-gpu-parallel bench-gpu-kernels \
         demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
         demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm \
         demo-gameboy-web demo-gameboy-web-serve fpga-mosaic netlist-graph \
@@ -175,6 +175,9 @@ bench-gpu-batch: all
 
 bench-cpu-gpu-parallel: all
 	python3 bench/cpu_gpu_parallel.py
+
+bench-gpu-kernels: all
+	python3 bench/gpu_kernels.py
 
 # Portable subset: the native differential suite plus every script that runs
 # without macOS-only hosts or optional tools (QEMU, Verilator, Chromium, SDL2).

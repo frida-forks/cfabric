@@ -86,7 +86,10 @@ static const char *op_name(uint8_t op) {
     default: snprintf(unknown, sizeof(unknown), "op_%u", (unsigned)op); return unknown;
     }
 }
-static void reject(uint8_t op, uint32_t node, const char *core) {
+static void reject(uint8_t op, uint32_t node, const char *core, const Node *n) {
+    if (op == OP_EXTERN_CALL && n && n->imm >= 0 && n->imm < (int32_t)g_cf.extern_count)
+        cf_die(0, "GPU backend: extern call '%s' (node %u) in core '%s' has no device equivalent",
+               g_cf.externs[n->imm].name, node, core);
     cf_die(0, "GPU backend: op %s (node %u) in core '%s' is not supported yet",
            op_name(op), node, core);
 }
@@ -171,11 +174,19 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         return;
     case OP_ADD: case OP_SUB: case OP_MUL: case OP_AND: case OP_OR: case OP_XOR: case OP_SHL:
         emit_alu(idx, n); return;
+    case OP_NEG: case OP_BITNOT: case OP_LNOT: {
+        if (s_ptx) reject(n->op, idx, core, n);
+        char dd[32], aa[32];
+        reg(dd, sizeof(dd), (uint16_t)idx); reg(aa, sizeof(aa), n->in0);
+        const char *op = n->op == OP_NEG ? "-" : n->op == OP_BITNOT ? "~" : "!";
+        gpu_printf("  r%u = %s%s;\n", idx, op, aa);
+        return;
+    }
     case OP_FADD: case OP_FSUB: case OP_FMUL: case OP_FDIV:
-        if (s_ptx) reject(n->op, idx, core);
+        if (s_ptx) reject(n->op, idx, core, n);
         emit_alu(idx, n); return;
     case OP_SDIV: case OP_UDIV: case OP_SMOD: case OP_UMOD: {
-        if (s_ptx) reject(n->op, idx, core);
+        if (s_ptx) reject(n->op, idx, core, n);
         char dd[32], aa[32], bb[32];
         reg(dd, sizeof(dd), (uint16_t)idx); reg(aa, sizeof(aa), n->in0); reg(bb, sizeof(bb), n->in1);
         gpu_printf("  r%u = %s %s %s;\n", idx, aa,
@@ -183,7 +194,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         return;
     }
     case OP_FNEG: case OP_FABS: case OP_FSQRT: case OP_FFLOOR: {
-        if (s_ptx) reject(n->op, idx, core);
+        if (s_ptx) reject(n->op, idx, core, n);
         char dd[32], aa[32];
         reg(dd, sizeof(dd), (uint16_t)idx); reg(aa, sizeof(aa), n->in0);
         const char *fn = n->op == OP_FNEG ? "-" : n->op == OP_FABS ? "fabs" :
@@ -193,13 +204,13 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         return;
     }
     case OP_FCMP: {
-        if (s_ptx) reject(n->op, idx, core);
+        if (s_ptx) reject(n->op, idx, core, n);
         emit_cmp(idx, n);
         return;
     }
     case OP_DSP_ADD_SHL: case OP_DSP_ADD_ASR:
     case OP_DSP_MADD: case OP_DSP_MSUB: {
-        if (s_ptx) reject(n->op, idx, core);
+        if (s_ptx) reject(n->op, idx, core, n);
         char dd[32], aa[32], bb[32], cc[32];
         reg(dd, sizeof(dd), (uint16_t)idx); reg(aa, sizeof(aa), n->in0);
         reg(bb, sizeof(bb), n->in1); reg(cc, sizeof(cc), n->in2);
@@ -243,7 +254,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         char d[32], aa[32];
         reg(d, sizeof(d), (uint16_t)idx);
         unsigned slot = (unsigned)n->imm;
-        if (slot >= MAX_LOCALS) reject(n->op, idx, core);
+        if (slot >= MAX_LOCALS) reject(n->op, idx, core, n);
         if (n->op == OP_FFLOP_RD) {
             if (s_local_slot[slot]) {
                 if (s_ptx) gpu_printf("  ld.local.u64 %s, [cf_locals + %u];\n", d, slot * 8u);
@@ -276,7 +287,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         return;
     case OP_SXTB: case OP_SXTH: case OP_SXTW:
     case OP_UXTB: case OP_UXTH: case OP_UXTW: {
-        if (s_ptx) reject(n->op, idx, core);
+        if (s_ptx) reject(n->op, idx, core, n);
         char dd[32], aa[32];
         reg(dd, sizeof(dd), (uint16_t)idx); reg(aa, sizeof(aa), n->in0);
         const char *t = n->op == OP_SXTB ? "int64_t)(int8_t" :
@@ -288,7 +299,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         return;
     }
     case OP_MUX_CMP_IMM: case OP_MUX_TST1: {
-        if (s_ptx) reject(n->op, idx, core);
+        if (s_ptx) reject(n->op, idx, core, n);
         char t[32], f[32], c[32];
         reg(t, sizeof(t), (uint16_t)idx);
         reg(f, sizeof(f), n->in0);
@@ -306,7 +317,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         return;
     }
     case OP_FMIN: case OP_FMAX: {
-        if (s_ptx) reject(n->op, idx, core);
+        if (s_ptx) reject(n->op, idx, core, n);
         char aa[32], bb[32];
         reg(aa, sizeof(aa), n->in0); reg(bb, sizeof(bb), n->in1);
         gpu_printf("  r%u = %s(%s, %s);\n", idx,
@@ -314,7 +325,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         return;
     }
     case OP_DSP_FMADD: case OP_DSP_FMSUB: {
-        if (s_ptx) reject(n->op, idx, core);
+        if (s_ptx) reject(n->op, idx, core, n);
         char aa[32], bb[32], cc[32];
         reg(aa, sizeof(aa), n->in0); reg(bb, sizeof(bb), n->in1); reg(cc, sizeof(cc), n->in2);
         if (n->op == OP_DSP_FMADD) gpu_printf("  r%u = %s * %s + %s;\n", idx, aa, bb, cc);
@@ -323,7 +334,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
     }
     case OP_ITOF: case OP_UTOF: case OP_FTOI: case OP_FTOU:
     case OP_F32_TO_F64: case OP_F64_TO_F32: {
-        if (s_ptx) reject(n->op, idx, core);
+        if (s_ptx) reject(n->op, idx, core, n);
         char aa[32]; reg(aa, sizeof(aa), n->in0);
         const char *t = c_type((uint16_t)idx);
         gpu_printf("  r%u = (%s)%s;\n", idx, t, aa);
@@ -349,7 +360,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         return;
     case OP_MEM_LD: {
         uint8_t mk = MEM_AUX_KIND(n->aux);
-        if (s_ptx && mk != MEM_I64) reject(n->op, idx, core);
+        if (s_ptx && mk != MEM_I64) reject(n->op, idx, core, n);
         reg(d, sizeof(d), (uint16_t)idx); reg(a, sizeof(a), n->in0);
         if (s_ptx) gpu_printf("  ld.global.u64 %s, [%s + %d];\n", d, a, n->imm);
         else {
@@ -369,7 +380,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
     }
     case OP_MEM_ST: {
         uint8_t mk = MEM_AUX_KIND(n->aux);
-        if (s_ptx && mk != MEM_I64) reject(n->op, idx, core);
+        if (s_ptx && mk != MEM_I64) reject(n->op, idx, core, n);
         char v[32], idxr[32]; reg(v, sizeof(v), n->in2); reg(a, sizeof(a), n->in0);
         if (s_ptx) gpu_printf("  st.global.u64 [%s + %d], %s;\n", a, n->imm, v);
         else {
@@ -390,7 +401,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         /* Only the thread-index intrinsic lowers to a GPU expression; other
          * externs (printf, malloc, ...) have no device equivalent yet. */
         const ExternFn *ef = &g_cf.externs[n->imm];
-        if (strcmp(ef->name, "__cf_tid") != 0) reject(n->op, idx, core);
+        if (strcmp(ef->name, "__cf_tid") != 0) reject(n->op, idx, core, n);
         reg(d, sizeof(d), (uint16_t)idx);
         if (s_ptx) gpu_printf("  mov.u64 %s, %%ctaid.x;\n", d);
         else       gpu_printf("  r%u = (uint64_t)cf_tid;\n", idx);
@@ -431,7 +442,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         return;
     }
     case OP_BR_FCMP: {
-        if (s_ptx) reject(n->op, idx, core);
+        if (s_ptx) reject(n->op, idx, core, n);
         char l[32], b[32]; label(l, sizeof(l), n->imm);
         reg(a, sizeof(a), n->in0); reg(b, sizeof(b), n->in1);
         if (s_msl)
@@ -443,7 +454,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
     }
     case OP_BR_CMP_IMM: {
         char l[32]; label(l, sizeof(l), n->imm); reg(a, sizeof(a), n->in0);
-        if (s_ptx) reject(n->op, idx, core);
+        if (s_ptx) reject(n->op, idx, core, n);
         int32_t imm = (int16_t)n->next;
         if (s_msl)
             gpu_printf("    if (%s %s %d) pc = %d;\n", a, cc_c(n->aux), imm,
@@ -476,7 +487,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         if (s_persistent) gpu_printf("  pc = %u;\n  break;\n", s_pers_end);
         else gpu_printf(s_ptx ? "  ret;\n" : "  return;\n");
         return;
-    default: reject(n->op, idx, core);
+    default: reject(n->op, idx, core, n);
     }
 }
 
@@ -510,7 +521,7 @@ static void emit_core(const IPCore *core) {
         if (n->in2 != WIRE_NONE) s_used[n->in2] = true;
     }
 
-    unsigned cid = (unsigned)(core - g_cf.cores);
+    unsigned cid = s_kernel_filter[0] ? 0u : (unsigned)(core - g_cf.cores);
     if (s_persistent && s_msl) {
         gpu_printf("kernel void cf_k_%u(device uint64_t *cf_args_pool,\n"
                    "                    device uchar *cf_globals_pool,\n"
