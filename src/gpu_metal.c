@@ -25,6 +25,23 @@ typedef void  *(*mtl_create_device_fn)(void);
 typedef struct { unsigned long long width, height, depth; } MTLSize;
 typedef void *(*msg_dispatch_fn)(void *, void *, MTLSize, MTLSize);
 
+/* Compiling MSL costs ~ms; reuse the library/function/pipeline across launches
+ * when the source text is unchanged. Keyed by length + FNV-1a (collisions are
+ * harmless here: a wrong hit would only compile a stale kernel once). */
+static struct {
+    uint64_t hash;
+    size_t   len;
+    void    *library;
+    void    *function;
+    void    *pipeline;
+} s_pipeline_cache;
+
+static uint64_t metal_hash(const char *s) {
+    uint64_t h = 1469598103934665603ULL;
+    while (*s) { h ^= (unsigned char)*s++; h *= 1099511628211ULL; }
+    return h;
+}
+
 static struct {
     void *objc_lib;
     void *metal_lib;
@@ -109,31 +126,57 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
     int rc = -1;
     void *library = NULL, *function = NULL, *pipeline = NULL;
     void *args_buf = NULL, *globals_buf = NULL, *queue = NULL;
+    bool keep_pipeline = false;
 
-    void *nsstring = s_metal.get_class("NSString");
-    if (!nsstring) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
-                              "GPU/Metal: NSString class missing"); goto done; }
-    void *src_str = OBJC(void *(*)(void *, void *, const char *))(
-        nsstring, s_metal.get_sel("stringWithUTF8String:"), source);
-    void *name_str = OBJC(void *(*)(void *, void *, const char *))(
-        nsstring, s_metal.get_sel("stringWithUTF8String:"), "cf_k_0");
-    if (!src_str || !name_str) goto done;
+    uint64_t hash = metal_hash(source);
+    size_t slen = strlen(source);
+    if (s_pipeline_cache.pipeline && s_pipeline_cache.hash == hash &&
+        s_pipeline_cache.len == slen) {
+        library  = s_pipeline_cache.library;
+        function = s_pipeline_cache.function;
+        pipeline = s_pipeline_cache.pipeline;
+        keep_pipeline = true;
+    } else {
+        void *nsstring = s_metal.get_class("NSString");
+        if (!nsstring) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
+                                  "GPU/Metal: NSString class missing"); goto done; }
+        void *src_str = OBJC(void *(*)(void *, void *, const char *))(
+            nsstring, s_metal.get_sel("stringWithUTF8String:"), source);
+        void *name_str = OBJC(void *(*)(void *, void *, const char *))(
+            nsstring, s_metal.get_sel("stringWithUTF8String:"), "cf_k_0");
+        if (!src_str || !name_str) goto done;
 
-    void *err = NULL;
-    library = OBJC(void *(*)(void *, void *, void *, void *, void **))(
-        s_metal.device, s_metal.get_sel("newLibraryWithSource:options:error:"),
-        src_str, NULL, &err);
-    if (!library || err) { metal_error(err, "MSL compilation failed"); goto done; }
+        void *err = NULL;
+        library = OBJC(void *(*)(void *, void *, void *, void *, void **))(
+            s_metal.device, s_metal.get_sel("newLibraryWithSource:options:error:"),
+            src_str, NULL, &err);
+        if (!library || err) { metal_error(err, "MSL compilation failed"); goto done; }
 
-    function = OBJC(void *(*)(void *, void *, void *))(
-        library, s_metal.get_sel("newFunctionWithName:"), name_str);
-    if (!function) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
-                              "GPU/Metal: kernel cf_k_0 not found"); goto done; }
-    err = NULL;
-    pipeline = OBJC(void *(*)(void *, void *, void *, void **))(
-        s_metal.device, s_metal.get_sel("newComputePipelineStateWithFunction:error:"),
-        function, &err);
-    if (!pipeline || err) { metal_error(err, "pipeline creation failed"); goto done; }
+        function = OBJC(void *(*)(void *, void *, void *))(
+            library, s_metal.get_sel("newFunctionWithName:"), name_str);
+        if (!function) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
+                                  "GPU/Metal: kernel cf_k_0 not found"); goto done; }
+        err = NULL;
+        pipeline = OBJC(void *(*)(void *, void *, void *, void **))(
+            s_metal.device, s_metal.get_sel("newComputePipelineStateWithFunction:error:"),
+            function, &err);
+        if (!pipeline || err) { metal_error(err, "pipeline creation failed"); goto done; }
+
+        if (s_pipeline_cache.pipeline) {
+            OBJC(void (*)(void *, void *))(s_pipeline_cache.pipeline,
+                                           s_metal.get_sel("release"));
+            OBJC(void (*)(void *, void *))(s_pipeline_cache.function,
+                                           s_metal.get_sel("release"));
+            OBJC(void (*)(void *, void *))(s_pipeline_cache.library,
+                                           s_metal.get_sel("release"));
+        }
+        s_pipeline_cache.hash = hash;
+        s_pipeline_cache.len = slen;
+        s_pipeline_cache.library = library;
+        s_pipeline_cache.function = function;
+        s_pipeline_cache.pipeline = pipeline;
+        keep_pipeline = true;
+    }
 
     size_t arg_bytes = (size_t)(nargs ? nargs : 256u) * 8u;
     args_buf = OBJC(void *(*)(void *, void *, unsigned long long, unsigned long long))(
@@ -186,9 +229,11 @@ done:
     if (queue)     OBJC(void (*)(void *, void *))(queue, s_metal.get_sel("release"));
     if (globals_buf) OBJC(void (*)(void *, void *))(globals_buf, s_metal.get_sel("release"));
     if (args_buf)  OBJC(void (*)(void *, void *))(args_buf, s_metal.get_sel("release"));
-    if (pipeline)  OBJC(void (*)(void *, void *))(pipeline, s_metal.get_sel("release"));
-    if (function)  OBJC(void (*)(void *, void *))(function, s_metal.get_sel("release"));
-    if (library)   OBJC(void (*)(void *, void *))(library, s_metal.get_sel("release"));
+    if (!keep_pipeline) {
+        if (pipeline) OBJC(void (*)(void *, void *))(pipeline, s_metal.get_sel("release"));
+        if (function) OBJC(void (*)(void *, void *))(function, s_metal.get_sel("release"));
+        if (library)  OBJC(void (*)(void *, void *))(library, s_metal.get_sel("release"));
+    }
     s_metal.pool_pop(pool);
     return rc;
 }

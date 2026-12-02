@@ -96,10 +96,11 @@ The program's data arena is passed as the kernel's device globals buffer. The
 examples in `examples/` still need extern calls, MMIO and multi-TU linking, so
 they cannot be emitted yet. `make bench-gpu` compares CPU JIT and Metal compile
 and execution times for a 1024-element array kernel: the CPU uses a serial
-loop, the GPU uses one thread per element via `__cf_tid()`. The launcher
-recompiles MSL on every call, so the measured GPU launch time (~0.87 ms) is
-still much slower than the CPU kernel (~1 µs); a compiled-pipeline cache is
-needed before these numbers can show a speedup.
+loop, the GPU uses one thread per element via `__cf_tid()`. The launcher caches
+the compiled Metal library/function/pipeline by source hash, so MSL is compiled
+only on the first launch (~60 ms); later launches cost ~0.8 ms each, still much
+slower than the CPU kernel (~1 µs). Dispatch overhead and the lack of automatic
+loop-to-thread mapping dominate, so these are not speedup numbers.
 
 ## Verification boundary
 
