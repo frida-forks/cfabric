@@ -6,6 +6,7 @@ No GPU or vendor toolchain is required: these tests only check the generated
 text and that the in-process launcher fails cleanly when the driver libraries
 are absent. End-to-end kernel correctness needs hardware -- see docs/gpu-targets.md.
 """
+import glob
 import os
 import shutil
 import subprocess
@@ -15,6 +16,24 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CF = os.path.join(ROOT, "cfabric")
 SRC = "int f(int a, int b){ return (a + b) * 2; } int main(void){ return f(3,4); }"
+
+
+def rocm_libdir():
+    """Directory containing libamdhip64, or None when ROCm is not installed."""
+    cands = []
+    env = os.environ.get("CF_ROCM_LIB_DIR")
+    if env:
+        cands.append(env)
+    cands += ["/usr/lib/x86_64-linux-gnu", "/usr/lib64",
+              "/opt/rocm/lib", "/opt/rocm/lib64"]
+    for d in cands:
+        if d and glob.glob(os.path.join(d, "libamdhip64.so*")):
+            return d
+    return None
+
+
+def hip_live():
+    return os.path.exists("/dev/kfd") and rocm_libdir() is not None
 
 
 def run(args, cwd=ROOT):
@@ -122,6 +141,195 @@ def main():
                 print(f"         {cc.stderr.strip()[:200]}")
     else:
         print("  [SKIP] Metal toolchain (xcrun) not available")
+
+    # 5b-hip. HIP source shape, offline hiprtc compilation, live launches
+    r = run([CF, "--gpu=hip", "-e", SRC])
+    heap_emit = run([CF, "--gpu=hip", "--gpu-kernel=prime_sieve",
+                     os.path.join(ROOT, "tests", "programs", "12_prime_sieve.c")])
+    ok = (r.returncode == 0 and
+          "__global__ void cf_k_0" in r.stdout and
+          "cf_tid = (uint64_t)(blockIdx.x * blockDim.x + threadIdx.x)" in r.stdout and
+          "#include <stdint.h>" not in r.stdout and
+          "typedef unsigned long long uint64_t" in r.stdout and
+          heap_emit.returncode == 0 and "atomicAdd" in heap_emit.stdout)
+    print(f"  [{'PASS' if ok else 'FAIL'}] HIP: emits structured-C kernels with cf_tid/atomics")
+    if not ok:
+        print(f"         rc={r.returncode} out={r.stdout[:200]!r} err={r.stderr[:200]!r}")
+        fails += 1
+
+    libdir = rocm_libdir()
+    if libdir and shutil.which("cc"):
+        with tempfile.TemporaryDirectory() as td:
+            cexe = os.path.join(td, "hiprtc_compile")
+            cc = subprocess.run(["cc", "-O2", os.path.join(ROOT, "tests", "hiprtc_compile.c"),
+                                 "-ldl", "-o", cexe], capture_output=True, text=True)
+            kernels = [
+                (["-e", SRC], "scalar"),
+                (["--gpu-kernel=gcd_tail", os.path.join(ROOT, "tests", "programs",
+                                                       "05_functions_recursion_tco.c")], "calls"),
+                (["--gpu-kernel=dot_i32", os.path.join(ROOT, "tests", "programs",
+                                                      "15_simd_autovec.c")], "simd"),
+                (["--gpu-kernel=dot_f64", os.path.join(ROOT, "tests", "programs",
+                                                      "08_floats_f32_f64_fma.c")], "fp64"),
+                (["--gpu-kernel=prime_sieve", os.path.join(ROOT, "tests", "programs",
+                                                          "12_prime_sieve.c")], "heap"),
+            ]
+            env = dict(os.environ)
+            env["CF_ROCM_LIB_DIR"] = libdir
+            allok = cc.returncode == 0
+            detail = cc.stderr[:200]
+            for extra, name in kernels:
+                path = os.path.join(td, name + ".hip")
+                e = run([CF, "--gpu=hip", "-o", path, *extra])
+                if e.returncode != 0:
+                    allok = False
+                    detail = f"{name}: emit {e.stderr[:120]}"
+                    break
+                got = subprocess.run([cexe, path], capture_output=True, text=True,
+                                     env=env, timeout=300)
+                if got.returncode != 0 or not got.stdout.startswith("OK code="):
+                    allok = False
+                    detail = f"{name}: {got.stderr[-300:]}"
+                    break
+            print(f"  [{'PASS' if allok else 'FAIL'}] emitted HIP compiles with real hiprtc")
+            if not allok:
+                print(f"         {detail}")
+                fails += 1
+
+    if hip_live():
+        with tempfile.TemporaryDirectory() as td:
+            hip = os.path.join(td, "kernel.hip")
+            e = run([CF, "--gpu=hip", "-o", hip, "-e", SRC])
+            exe = os.path.join(td, "probe")
+            cc = subprocess.run(["cc", "-std=c99", "-I" + os.path.join(ROOT, "include"),
+                                 os.path.join(ROOT, "tests", "hip_launch_probe.c"),
+                                 "-L" + ROOT, "-lcfabric", "-o", exe],
+                                cwd=ROOT, capture_output=True, text=True)
+            env = dict(os.environ)
+            env["LD_LIBRARY_PATH"] = ROOT
+            if e.returncode == 0 and cc.returncode == 0:
+                got = subprocess.run([exe, hip], cwd=ROOT, capture_output=True,
+                                     text=True, env=env, timeout=300)
+                ok = got.returncode == 0 and got.stdout.startswith("0 14 ")
+                print(f"  [{'PASS' if ok else 'FAIL'}] live HIP kernel returns 14 (3+4)*2")
+                if not ok:
+                    print(f"         rc={got.returncode} out={got.stdout[:200]!r} err={got.stderr[:200]!r}")
+                    fails += 1
+            else:
+                print("  [SKIP] HIP launcher probe could not be compiled")
+                print(f"         {cc.stderr.strip()[:200]}")
+
+        # Extended parity on real hardware: auto-loop, recursion/SIMD/FP64,
+        # device heap, per-thread stack frames, batch and persistent kernels.
+        with tempfile.TemporaryDirectory() as td:
+            env = dict(os.environ)
+            env["LD_LIBRARY_PATH"] = ROOT
+            env["CF_GPU_TARGET"] = "hip"
+
+            def build(probe, name, extra=()):
+                exe = os.path.join(td, name)
+                c = subprocess.run(["cc", "-std=c99", "-I" + os.path.join(ROOT, "include"),
+                                    *extra, probe, "-L" + ROOT, "-lcfabric", "-o", exe],
+                                   cwd=ROOT, capture_output=True, text=True)
+                return exe if c.returncode == 0 else None
+
+            auto = build(os.path.join(ROOT, "tests", "gpu_autoloop_probe.c"), "auto")
+            heap = build(os.path.join(ROOT, "tests", "gpu_heap_probe.c"), "heap")
+            unified = build(os.path.join(ROOT, "tests", "unified_probe.c"), "unified",
+                            ("-D_POSIX_C_SOURCE=200809L",))
+            batch = build(os.path.join(ROOT, "bench", "gpu_batch.c"), "batch",
+                          ("-D_POSIX_C_SOURCE=200809L",))
+            pers = build(os.path.join(ROOT, "bench", "gpu_persistent_probe.c"), "pers")
+
+            def emit(extra, name):
+                path = os.path.join(td, name + ".hip")
+                r = run([CF, "--gpu=hip", "-o", path, *extra])
+                return path if r.returncode == 0 else None
+
+            loop_src = os.path.join(td, "loop.c")
+            with open(loop_src, "w") as f:
+                f.write("static int a[8]; int k(void){ for(int i=0;i<8;i++) "
+                        "a[i]=i*2+3; return a[7]; }\n")
+            loop_hip = emit(["--gpu-auto-loop", loop_src], "loop")
+            if auto and loop_hip:
+                got = subprocess.run([auto, loop_hip], cwd=ROOT, capture_output=True,
+                                     text=True, env=env, timeout=300)
+                ok = got.returncode == 0 and got.stdout.startswith("0 17 ")
+                print(f"  [{'PASS' if ok else 'FAIL'}] HIP auto-loop maps a for loop to threads")
+                if not ok:
+                    print(f"         out={got.stdout[:160]!r} err={got.stderr[:160]!r}")
+                    fails += 1
+            else:
+                print("  [SKIP] HIP auto-loop probe could not be built")
+
+            if unified:
+                cases = [
+                    ("05_functions_recursion_tco.c", "gcd_tail", 0, ["48", "18"], "6"),
+                    ("14_core_bricks_opt.c", "fib", 0, ["15"], "610"),
+                    ("13_c99_unions_goto_fnptr_macros.c", "apply_op", 16, [], "12"),
+                    ("15_simd_autovec.c", "dot_i32", 17, [], "69"),
+                    ("08_floats_f32_f64_fma.c", "dot_f64", 8, [], "15"),
+                    ("26_struct_ternary.c", "use20", 5, [], "5315"),
+                ]
+                for srcname, kern, sc, extra, expected in cases:
+                    real = os.path.join(ROOT, "tests", "programs", srcname)
+                    path = emit(["--gpu-kernel=" + kern, real], kern)
+                    if not path:
+                        print(f"  [FAIL] HIP {kern}: emission failed")
+                        fails += 1
+                        continue
+                    got = subprocess.run([unified, real, path, kern, "gpu", str(sc), *extra],
+                                         cwd=ROOT, capture_output=True, text=True,
+                                         env=env, timeout=300)
+                    ok = got.returncode == 0 and got.stdout.strip() == expected
+                    print(f"  [{'PASS' if ok else 'FAIL'}] HIP {kern} -> {expected}")
+                    if not ok:
+                        print(f"         out={got.stdout[:160]!r} err={got.stderr[:160]!r}")
+                        fails += 1
+            else:
+                print("  [SKIP] HIP unified probe could not be built")
+
+            if heap:
+                for kern, arg, expected in (("prime_sieve", "100", "0 25"),
+                                            ("checksum_chain", "16", "0 1222")):
+                    srcname = ("12_prime_sieve.c" if kern == "prime_sieve"
+                               else "25_large_stack_frame.c")
+                    real = os.path.join(ROOT, "tests", "programs", srcname)
+                    path = emit(["--gpu-kernel=" + kern, real], kern)
+                    if not path:
+                        continue
+                    got = subprocess.run([heap, path, arg], cwd=ROOT, capture_output=True,
+                                         text=True, env=env, timeout=300)
+                    ok = got.returncode == 0 and got.stdout.startswith(expected + " ")
+                    print(f"  [{'PASS' if ok else 'FAIL'}] HIP {kern}({arg}) -> {expected.split()[1]}")
+                    if not ok:
+                        print(f"         out={got.stdout[:160]!r} err={got.stderr[:160]!r}")
+                        fails += 1
+
+            if batch:
+                vec = emit(["--gpu-kernel=k",
+                            os.path.join(ROOT, "examples", "gpu", "vector_update.c")], "vec")
+                if vec:
+                    got = subprocess.run([batch, vec], cwd=ROOT, capture_output=True,
+                                         text=True, env=env, timeout=300)
+                    ok = got.returncode == 0 and "rc=0" in got.stdout
+                    print(f"  [{'PASS' if ok else 'FAIL'}] HIP resident buffers and batch launch succeed")
+                    if not ok:
+                        print(f"         out={got.stdout[:160]!r} err={got.stderr[:160]!r}")
+                        fails += 1
+
+            if pers:
+                path = emit(["--gpu-persistent-dump", "-e", SRC], "pers")
+                if path:
+                    got = subprocess.run([pers, path], cwd=ROOT, capture_output=True,
+                                         text=True, env=env, timeout=300)
+                    ok = got.returncode == 0 and "result=14" in got.stdout
+                    print(f"  [{'PASS' if ok else 'FAIL'}] HIP persistent kernel returns 14")
+                    if not ok:
+                        print(f"         out={got.stdout[:160]!r} err={got.stderr[:160]!r}")
+                        fails += 1
+    else:
+        print("  [SKIP] HIP live launch (no /dev/kfd or ROCm library)")
 
     # 5c. A supported array loop emits, compiles offline and runs from the CLI
     loop = ("static int a[8];\n"

@@ -17,16 +17,41 @@ invoked and no build-time GPU SDK is required — the vendor libraries are
 resolved with `dlopen` at run time, the same way CFabric resolves libm/libdl
 functions.
 
-### Metal is actually validated here
+### Metal and HIP are validated end-to-end
 
-Unlike CUDA/HIP, the Metal backend has an end-to-end test on this machine
-(Apple Silicon, macOS with the Metal Toolchain installed):
+The Metal backend has an end-to-end test on Apple Silicon (macOS with the Metal
+Toolchain installed):
 
 - emitted MSL is compiled offline with `xcrun metal` + `xcrun metallib`;
 - `tests/metal_launch_probe.c` launches the generated `cf_k_0` kernel through
   `cf_metal_launch()` with arguments `{3, 4}` and checks the result is `14`.
 
-`make test-gpu` skips those checks when `xcrun` is unavailable (e.g. Linux CI).
+The HIP backend is validated on AMD hardware (Raphael iGPU, `gfx1036`, Debian
+Trixie ROCm 5.7.1):
+
+- emitted HIP C is compiled offline through the real `hiprtc` API by
+  `tests/hiprtc_compile.c` (no `hipcc` or ROCm headers required);
+- `tests/hip_launch_probe.c` launches the generated `cf_k_0` kernel through
+  `cf_hip_launch()` with arguments `{3, 4}` and checks the result is `14`;
+- recursion, indirect calls, 128-bit SIMD, native FP64, device `malloc`, stack
+  frames, auto-loop mapping, batch/resident buffers and persistent kernels all
+  run on the device (see `tests/test_gpu_targets.py`).
+
+`make test-gpu` skips the offline compile checks when no ROCm library is found
+and the live checks when `/dev/kfd` is absent. Set `CF_ROCM_LIB_DIR` when the
+libraries are not in a standard directory, and `CF_HIP_ARCH` to override the
+compiler's native `gfx` target (for example `gfx1036`).
+
+On Debian Trixie the user-space stack is packaged directly by the distribution:
+
+```sh
+sudo apt install hipcc rocminfo libamdhip64-dev libhiprtc-builtins5
+sudo usermod -aG video,render "$USER"   # then log in again
+rocminfo | grep gfx                     # Raphael reports gfx1036
+```
+
+The in-process launcher needs only `libamdhip64` (which exports `hiprtc*` on
+Debian) and the `amdgpu` kernel driver; `hipcc` is not invoked at run time.
 
 ## What is implemented
 
@@ -42,20 +67,27 @@ Unlike CUDA/HIP, the Metal backend has an end-to-end test on this machine
   a writer in the core) or argument reads (parameter slots). The compiler's
   text buffer is static: zero `malloc` still holds.
 - `src/gpu_runtime.c`: `cf_gpu_launch()` (public in `cfabric.h`) loads the
-  vendor libraries lazily, allocates/copies arguments and globals, launches one
-  block of threads, synchronizes, copies results back. Missing libraries or
-  devices produce a clear `cf_last_error()` instead of a crash.
+  vendor libraries lazily, allocates/copies arguments and globals, launches a
+  grid of `blocks × threads`, synchronizes, copies results back. Missing libraries or
+  devices produce a clear `cf_last_error()` instead of a crash. The HIP path
+  mirrors the Metal launcher: modules/functions and host-mapped argument and
+  globals buffers are cached, compile logs are reported, and batch/resident and
+  persistent APIs dispatch through the same entry points.
 - `src/gpu_metal.c`: pure-C Metal launcher. `dlopen`s `libobjc` and
   `Metal.framework` and calls Objective-C through typed `objc_msgSend` casts —
   there is no Objective-C source and no `-framework` link flag. An autorelease
   pool brackets each launch; every device buffer argument is bound, including
   the globals buffer for programs without globals.
-- MSL lowers branches to a `switch (pc)` state machine because Metal rejects
-  `goto` and labeled statements; PTX/HIP keep their native branch forms.
+- Both MSL and HIP C lower branches to a `switch (pc)` state machine (Metal
+  rejects `goto`/labels; the same structured-C lowering also gives HIP device
+  calls and recursion for free). PTX keeps its native branch forms.
+- HIP resolves `hiprtc`/`hipModule*` symbols from `libamdhip64.so` or a separate
+  `libhiprtc.so`, including versioned sonames; the code object is heap-sized
+  from `hiprtcGetCodeSize()` (there is no fixed 4 KiB cap).
 - `tests/test_gpu_targets.py` (`make test-gpu`, also in `make test` and
   `make test-portable`): checks emitted PTX/HIP/MSL text, dump flags, conflicts,
-  unsupported-op diagnostics, offline MSL compilation, a live Metal kernel run,
-  and the no-driver failure path.
+  unsupported-op diagnostics, offline MSL and `hiprtc` compilation, live Metal
+  and HIP kernel runs, and the no-driver failure path.
 
 ## Supported netlist subset
 
@@ -66,18 +98,20 @@ backends), `ARG`, `LABEL/JMP/BRZ/BRNZ/BR_CMP/BR_CMP_IMM`, `FFLOP_RD/WR`,
 `DSP_*` fused ops (C-like backends only). PTX still accepts only 64-bit loads
 and integer ops; FP and narrow loads are diagnosed there.
 
-Metal additionally lowers device-side calls and recursion (an explicit frame
-stack in the per-thread region), indirect calls (function pointers encoded as
-core id + 1), 128-bit SIMD lanes, `POPCNT`/`CTZ`, and FP64 memory (raw IEEE
-bits converted to/from the FP32 lanes that Metal can compute). PTX/HIP still
-reject calls, SIMD and FP memory with a diagnostic naming the op, node and
-core. String addresses and bare-metal intrinsics remain unsupported everywhere.
+Metal and HIP additionally lower device-side calls and recursion (an explicit
+frame stack in the per-thread region), indirect calls (function pointers encoded
+as core id + 1), 128-bit SIMD lanes, `POPCNT`/`CTZ`, and FP64 memory. Metal has
+no double, so FP64 is stored as raw IEEE bits and computed through FP32 lanes;
+HIP keeps native `double`. PTX still rejects calls, SIMD and FP memory with a
+diagnostic naming the op, node and core. String addresses and bare-metal
+intrinsics remain unsupported everywhere.
 
 ### Running a kernel from the CLI
 
 `__cf_tid()` (declared in the virtual `<stdlib.h>`) returns the GPU thread
-index. The GPU emitter lowers it to `thread_position_in_grid` (MSL) or
-`ctaid.x` (PTX); it has no host symbol and is skipped by the FFI audit.
+index. The GPU emitter lowers it to `thread_position_in_grid` (MSL),
+`blockIdx.x * blockDim.x + threadIdx.x` (HIP) or `ctaid.x` (PTX); it has no host
+symbol and is skipped by the FFI audit.
 `--gpu-threads=<N>` selects the launch width, so a kernel can do real
 data-parallel work:
 
@@ -122,10 +156,28 @@ MSL compilation explicitly sets `fastMathEnabled = NO` via `MTLCompileOptions`;
 without it, FMA contraction changes a few escape-time boundary pixels and the
 GPU PPM is not byte-identical to the CPU one.
 
-`make bench-cpu-gpu-parallel` compares CPU serial, CPU `--parallel` and GPU on
-the dual-path examples. On the 256×256 Mandelbrot kernel the GPU is now about
-**1.7× faster than the CPU JIT** (1.95 ms vs 3.28 ms); small kernels remain
-overhead-bound and much slower on the device.
+`make bench-cpu-gpu-parallel` compares CPU serial, CPU `--parallel`, GPU serial
+(one thread running the serial kernel body) and GPU parallel (one thread per
+element) on the dual-path examples. On Apple Silicon the 256×256 Mandelbrot
+kernel is about **1.7× faster on the GPU than the CPU JIT** (1.95 ms vs
+3.28 ms); small kernels remain overhead-bound.
+
+`make bench-cpu-gpu-parallel-hip` runs the same four-way matrix on AMD. On a
+Raphael `gfx1036` iGPU (2 CUs, Debian Trixie, ROCm 5.7.1):
+
+| Example | CPU serial | CPU par (8) | GPU, 1 thread | GPU parallel |
+|---|---:|---:|---:|---:|
+| `vector_update` (1,024 elems) | 0.34 µs | 0.34 µs | 544 µs | **356 µs** (1,024 threads) |
+| `branchy_update` (1,024 elems) | 0.47 µs | 0.46 µs | 1.49 ms | **356 µs** (1,024 threads) |
+| `mandelbrot` (256×256) | 1.28 ms | 1.28 ms | 1.21 s | **15.5 ms** (65,536 threads) |
+
+Times are per kernel call after warm-up; the first-call `hiprtc` compile
+(~0.3 s) is excluded. `mandelbrot` is spread over 64 blocks of 1,024 threads.
+On this 2-CU integrated GPU launch/synchronization (~0.35 ms) dominates the
+small kernels, so the CPU wins there by three orders of magnitude; the
+compute-heavy Mandelbrot kernel is **78× faster in parallel than on one GPU
+thread**, but still ~12× slower than the CPU JIT. CPU `--parallel` shows no gain
+for these tiny kernels.
 
 ## Avoiding a launch per call
 

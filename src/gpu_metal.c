@@ -278,13 +278,13 @@ done:
     return rc;
 }
 
-void *cf_gpu_args_ptr(void) {
+void *cf_metal_args_ptr(void) {
     if (!s_res_cache.args_buf) return NULL;
     return OBJC(void *(*)(void *, void *))(
         s_res_cache.args_buf, s_metal.get_sel("contents"));
 }
 
-void *cf_gpu_globals_ptr(void) {
+void *cf_metal_globals_ptr(void) {
     if (!s_res_cache.globals_buf) return NULL;
     return OBJC(void *(*)(void *, void *))(
         s_res_cache.globals_buf, s_metal.get_sel("contents"));
@@ -293,7 +293,7 @@ void *cf_gpu_globals_ptr(void) {
 /* Batched submission: one command buffer, one wait, up to 64 kernels.
  * Buffers are created per call (static array, no allocator) and released after
  * the copy-back; the compiled pipeline and queue remain cached. */
-int cf_gpu_launch_batch(const char *source, const void *calls_v, int ncalls,
+int cf_metal_launch_batch(const char *source, const void *calls_v, int ncalls,
                         unsigned blocks, unsigned threads) {
     const CfGpuCall *calls = (const CfGpuCall *)calls_v;
 #define CF_METAL_MAX_BATCH 64
@@ -444,7 +444,7 @@ static void *pers_buffer(size_t bytes) {
         (unsigned long long)bytes, 0ULL);
 }
 
-int cf_gpu_persistent_start(const char *source, int njobs, unsigned threads_per_job,
+int cf_metal_persistent_start(const char *source, int njobs, unsigned threads_per_job,
                             size_t globals_bytes) {
     if (metal_init() != 0) return -1;
     if (s_pers.active || !source || njobs < 1 || njobs > 64 || !globals_bytes) {
@@ -537,7 +537,7 @@ fail:
     return -1;
 }
 
-int cf_gpu_persistent_submit(int job, const uint64_t *args,
+int cf_metal_persistent_submit(int job, const uint64_t *args,
                              const unsigned char *globals, size_t globals_bytes) {
     if (!s_pers.active || job < 0 || job >= s_pers.njobs) {
         snprintf(g_cf.last_err, sizeof(g_cf.last_err), "GPU/Metal: invalid persistent job");
@@ -552,7 +552,7 @@ int cf_gpu_persistent_submit(int job, const uint64_t *args,
     return 0;
 }
 
-int cf_gpu_persistent_wait(int job, uint64_t *args,
+int cf_metal_persistent_wait(int job, uint64_t *args,
                            unsigned char *globals, size_t globals_bytes) {
     if (!s_pers.active || job < 0 || job >= s_pers.njobs) return -1;
     struct timespec t0;
@@ -583,7 +583,7 @@ int cf_gpu_persistent_wait(int job, uint64_t *args,
     return 0;
 }
 
-void cf_gpu_persistent_stop(void) {
+void cf_metal_persistent_stop(void) {
     if (!s_pers.active) return;
     __atomic_store_n(&s_pers.h_control[0], 0u, __ATOMIC_RELEASE);
     OBJC(void (*)(void *, void *))(s_pers.command_buffer, s_metal.get_sel("waitUntilCompleted"));

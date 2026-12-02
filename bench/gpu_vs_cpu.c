@@ -1,6 +1,7 @@
 /* Paired CPU/GPU timing harness for bench/gpu_vs_cpu.py.
  * argv[1] = C source with int k(void), argv[2] = MSL file emitted from it. */
 #include "cfabric.h"
+#include "cf_gpu_probe.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -50,13 +51,13 @@ int main(int argc, char **argv) {
 
     for (int i = 0; i < 256; i++) args[i] = 0;
     long long t0 = now_ns();
-    int rc = cf_metal_launch(msl, args, 256, globals, 4096, 1, threads);
+    int rc = gpu_probe_launch(msl, args, 256, globals, 4096, 1, threads);
     gpu_first = now_ns() - t0;
     gpu_sum = *(int *)(globals + 4092);  /* a[1023], written by its own thread */
     if (rc == 0) {
         long long t1 = now_ns();
         for (int i = 0; i < gpu_iters; i++) {
-            if (cf_metal_launch(msl, args, 256, globals, 4096, 1, threads) != 0) break;
+            if (gpu_probe_launch(msl, args, 256, globals, 4096, 1, threads) != 0) break;
             gpu_sum += *(int *)(globals + 4092);
         }
         gpu_call = (now_ns() - t1) / gpu_iters;

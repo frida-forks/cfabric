@@ -2,6 +2,7 @@
  * write the device globals buffer out as a PPM image.
  * Usage: gpu_ppm <kernel.metal> <W> <H> <out.ppm> */
 #include "cfabric.h"
+#include "cf_gpu_probe.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +23,7 @@ int main(int argc, char **argv) {
 
     unsigned char *globals = calloc(bytes, 1);
     uint64_t args[256] = {0};
-    int rc = cf_metal_launch(src, args, 256, globals, bytes, 1, (unsigned)(w * h));
+    int rc = gpu_probe_launch(src, args, 256, globals, bytes, 1, (unsigned)(w * h));
     if (rc != 0) { fprintf(stderr, "%s\n", cf_last_error()); return 1; }
 
     FILE *out = fopen(argv[4], "wb");

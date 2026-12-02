@@ -1,5 +1,6 @@
 /* Generic kernel probe: argv[1]=MSL, argv[2..5]=int64 args, prints args[255]. */
 #include "cfabric.h"
+#include "cf_gpu_probe.h"
 #include <stdio.h>
 #include <stdlib.h>
 int main(int argc, char **argv) {
@@ -13,7 +14,7 @@ int main(int argc, char **argv) {
     src[n] = '\0';
     for (int i = 2; i < argc && i <= 5; i++)
         args[i - 2] = (uint64_t)strtoll(argv[i], NULL, 0);
-    int rc = cf_metal_launch(src, args, 256, NULL, 0, 1, 1);
+    int rc = gpu_probe_launch(src, args, 256, NULL, 0, 1, 1);
     printf("%d %lld %s\n", rc, (long long)args[255], cf_last_error());
     return rc;
 }

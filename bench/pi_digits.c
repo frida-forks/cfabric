@@ -9,6 +9,7 @@
  * human-readable decimal prefix converted from the computed hex digits.
  */
 #include "cfabric.h"
+#include "cf_gpu_probe.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -173,10 +174,10 @@ int main(int argc, char **argv) {
     if (is_gpu_mode(mode)) {
         uint64_t args[256] = {0};
         if (!batched) {
-            if (cf_metal_launch(msl, args, 256, host, gbytes, 1, threads) != 0) {
+            if (gpu_probe_launch(msl, args, 256, host, gbytes, 1, threads) != 0) {
                 fprintf(stderr, "warm-up launch: %s\n", cf_last_error()); return 1;
             }
-            unsigned char *dev = (unsigned char *)cf_gpu_globals_ptr();
+            unsigned char *dev = (unsigned char *)gpu_probe_globals_ptr();
             if (!dev) return 1;
             if (memcmp(dev + oh, prefix, VERIFY_N) != 0) {
                 fprintf(stderr, "GPU prefix mismatch: cpu=%X%X%X%X gpu=%X%X%X%X "
@@ -200,7 +201,7 @@ int main(int argc, char **argv) {
                 calls[i].args = bargs[i]; calls[i].nargs = 256;
                 calls[i].globals = bg[i]; calls[i].globals_bytes = gbytes;
             }
-            if (cf_gpu_launch_batch(msl, calls, batch_calls, 1, threads) != 0) {
+            if (gpu_probe_launch_batch(msl, calls, batch_calls, 1, threads) != 0) {
                 fprintf(stderr, "warm-up batch: %s\n", cf_last_error()); return 1;
             }
             if (memcmp(bg[0] + oh, prefix, VERIFY_N) != 0) {
@@ -241,10 +242,10 @@ int main(int argc, char **argv) {
     } else if (!batched) {
         uint64_t args[256] = {0};
         while (now_ns() < deadline && next + chunk <= 65536u) {
-            unsigned char *dev = (unsigned char *)cf_gpu_globals_ptr();
+            unsigned char *dev = (unsigned char *)gpu_probe_globals_ptr();
             *(uint32_t *)(dev + os) = next;
             *(uint32_t *)(dev + oc) = chunk;
-            if (cf_metal_launch(msl, args, 256, NULL, gbytes, 1, threads) != 0) {
+            if (gpu_probe_launch(msl, args, 256, NULL, gbytes, 1, threads) != 0) {
                 fprintf(stderr, "launch failed: %s\n", cf_last_error()); return 1;
             }
             batches++;
@@ -267,7 +268,7 @@ int main(int argc, char **argv) {
                 *(uint32_t *)(bg[i] + os) = next + i * chunk;
                 *(uint32_t *)(bg[i] + oc) = chunk;
             }
-            if (cf_gpu_launch_batch(msl, calls, batch_calls, 1, threads) != 0) {
+            if (gpu_probe_launch_batch(msl, calls, batch_calls, 1, threads) != 0) {
                 fprintf(stderr, "batch failed: %s\n", cf_last_error()); return 1;
             }
             batches += batch_calls;

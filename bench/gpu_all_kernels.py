@@ -23,6 +23,9 @@ SCENARIOS = {
     "14_core_bricks_opt.c:fib": (0, ["15"]),
     "06_pointers_and_addr_taken.c:swap_i32": (1, []),
     "06_pointers_and_addr_taken.c:inc_param": (2, ["7"]),
+    "12_prime_sieve.c:prime_sieve": (0, ["100"]),
+    "25_large_stack_frame.c:checksum_chain": (0, ["16"]),
+    "25_large_stack_frame.c:frame_vs_locals": (0, ["11"]),
     "07_structs_enums_typedef.c:dot3": (7, []),
     "08_floats_f32_f64_fma.c:dot_f64": (8, []),
     "08_floats_f32_f64_fma.c:dot_f32": (9, []),
@@ -69,49 +72,80 @@ def functions(path):
     return out
 
 
+def rocm_libdir():
+    for d in ([os.environ.get("CF_ROCM_LIB_DIR")] +
+              ["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/opt/rocm/lib"]):
+        if d and glob.glob(os.path.join(d, "libamdhip64.so*")):
+            return d
+    return None
+
+
 def main():
-    if not os.path.exists(CF) or not shutil.which("xcrun"):
-        print("SKIP: cfabric or xcrun unavailable")
+    target = "hip" if "--target" in sys.argv and "hip" in sys.argv else "metal"
+    if not os.path.exists(CF):
+        print("SKIP: cfabric unavailable")
         return 0
+    if target == "metal" and not shutil.which("xcrun"):
+        print("SKIP: xcrun unavailable")
+        return 0
+    if target == "hip" and not (os.path.exists("/dev/kfd") and rocm_libdir()):
+        print("SKIP: /dev/kfd or ROCm library unavailable")
+        return 0
+    suffix = "hip" if target == "hip" else "metal"
     with tempfile.TemporaryDirectory() as td:
         probes = {}
         for tag, src in (("gp", "gpu_generic_probe.c"),
                          ("cp", "cpu_generic_probe.c"),
                          ("up", "unified_probe.c")):
             out = os.path.join(td, tag)
-            c = run(["cc", "-std=c99", "-I" + os.path.join(ROOT, "include"),
+            extra = ["-D_POSIX_C_SOURCE=200809L"] if target == "hip" else []
+            c = run(["cc", "-std=c99", *extra, "-I" + os.path.join(ROOT, "include"),
                      os.path.join(ROOT, "tests", src), "-L" + ROOT, "-lcfabric", "-o", out])
             if c.returncode:
                 print("FAIL: probe build", src, c.stderr[:200]); return 1
             probes[tag] = out
-        env = {"DYLD_LIBRARY_PATH": ROOT}
-        print(f"{'program:kernel':34} {'emit':6} {'metal':6} {'CPU':>10} {'GPU':>10} {'ok':4}")
+        compiler = None
+        if target == "hip":
+            compiler = os.path.join(td, "hiprtc_compile")
+            c = run(["cc", "-O2", os.path.join(ROOT, "tests", "hiprtc_compile.c"),
+                     "-ldl", "-o", compiler])
+            if c.returncode:
+                print("FAIL: hiprtc compiler build", c.stderr[:200]); return 1
+        env = {"DYLD_LIBRARY_PATH": ROOT, "LD_LIBRARY_PATH": ROOT}
+        if target == "hip":
+            env["CF_GPU_TARGET"] = "hip"
+        print(f"{'program:kernel':34} {'emit':6} {target:6} {'CPU':>10} {'GPU':>10} {'ok':4}")
         bad = 0
         total = 0
         for path in sorted(glob.glob(os.path.join(ROOT, "tests", "programs", "*.c"))):
             for name in functions(path):
                 total += 1
                 label = os.path.basename(path) + ":" + name
-                msl = os.path.join(td, "k.metal")
-                e = run([CF, "--gpu=metal", "--gpu-kernel=" + name, path, "-o", msl])
+                src = os.path.join(td, "k." + suffix)
+                e = run([CF, "--gpu=" + target, "--gpu-kernel=" + name, path, "-o", src])
                 if e.returncode:
                     print(f"{label:34} {'FAIL':6} {'-':6} {'-':>10} {'-':>10} no")
                     bad += 1
                     continue
-                m = run(["xcrun", "metal", "-c", msl, "-o", os.path.join(td, "k.air")])
-                if m.returncode:
+                if target == "hip":
+                    m = run([compiler, src], env)
+                    compiled = m.returncode == 0 and m.stdout.startswith("OK code=")
+                else:
+                    m = run(["xcrun", "metal", "-c", src, "-o", os.path.join(td, "k.air")])
+                    compiled = m.returncode == 0
+                if not compiled:
                     print(f"{label:34} {'ok':6} {'FAIL':6} {'-':10} {'-':10} no")
                     bad += 1
                     continue
                 if label in SCENARIOS:
                     sc, extra = SCENARIOS[label]
                     c = run([probes["up"], path, "-", name, "cpu", str(sc)] + extra, env)
-                    g = run([probes["up"], path, msl, name, "gpu", str(sc)] + extra, env)
+                    g = run([probes["up"], path, src, name, "gpu", str(sc)] + extra, env)
                     cv = c.stdout.strip()
                     gv = g.stdout.strip()
                 else:
                     c = run([probes["cp"], path, name], env)
-                    g = run([probes["gp"], msl], env)
+                    g = run([probes["gp"], src], env)
                     cv = c.stdout.split()[-1] if c.stdout.strip() else "-"
                     gv = g.stdout.split()[1] if len(g.stdout.split()) > 1 else "-"
                 ok = (cv == gv and cv not in ("-", "ERR", "NOFN", "TIMEOUT"))

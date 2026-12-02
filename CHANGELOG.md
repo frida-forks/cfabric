@@ -10,10 +10,19 @@ All notable changes to CFabric are recorded here. The format follows
 
 - **Experimental** `--gpu=cuda|hip|metal` targets: emit PTX, HIP C or MSL from
   the netlist and launch it in-process via lazily `dlopen`ed vendor libraries
-  (`cf_gpu_launch()`, `cf_metal_launch()`). Pure-C Objective-C bridge for Metal;
-  MSL branches lower to a `switch (pc)` state machine. Metal has offline MSL
-  compilation and a live GPU kernel test; CUDA/HIP remain unverified without
-  hardware. See `docs/gpu-targets.md`.
+  (`cf_gpu_launch()`, `cf_hip_launch()`, `cf_metal_launch()`). Pure-C
+  Objective-C bridge for Metal; MSL and HIP branches lower to a `switch (pc)`
+  state machine. The HIP backend now supports device calls/recursion, indirect
+  calls, SIMD, native FP64, device `malloc`, per-thread stack frames, batch and
+  resident buffers, and persistent kernels; `hiprtc` compilation and live
+  launches are validated on an AMD Raphael `gfx1036` iGPU. CUDA remains
+  unverified without hardware. See `docs/gpu-targets.md`.
+- HIP launcher: `dlopen` fallback across versioned `libamdhip64`/`libhiprtc`
+  sonames, compile-log reporting, heap-sized code objects (no 4 KiB cap),
+  source-hash module caching, correct `grid/block` launch geometry, and
+  `CF_ROCM_LIB_DIR` / `CF_HIP_ARCH` overrides.
+- `make bench-cpu-gpu-parallel-hip` and a four-way CPU / CPU-parallel / GPU /
+  GPU-parallel matrix in `docs/gpu-targets.md`.
 - `--grow-buffers` / `CF_GROW_BUFFERS=1` / `cf_set_buffer_growth(1)`: opt-in
   heap growth for source and preprocessor text. The compiler remains
   zero-`malloc` by default; oversized sources and headers are rejected with a

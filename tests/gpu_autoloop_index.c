@@ -1,6 +1,7 @@
 /* Probe: launch an auto-loop kernel and print one globals element.
  * argv[1]=MSL, argv[2]=threads, argv[3]=element index */
 #include "cfabric.h"
+#include "cf_gpu_probe.h"
 #include <stdio.h>
 #include <stdlib.h>
 int main(int argc, char **argv) {
@@ -13,7 +14,7 @@ int main(int argc, char **argv) {
     n = fread(src, 1, sizeof(src) - 1, fp);
     fclose(fp);
     src[n] = '\0';
-    int rc = cf_metal_launch(src, args, 256, globals, sizeof(globals),
+    int rc = gpu_probe_launch(src, args, 256, globals, sizeof(globals),
                              1, (unsigned)atoi(argv[2]));
     printf("rc=%d value=%d\n", rc, ((int *)globals)[atoi(argv[3])]);
     return rc;

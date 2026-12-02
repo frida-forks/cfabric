@@ -2,6 +2,7 @@
  * 1) host copies + launch per call, 2) resident device buffers + launch,
  * 3) one batched command buffer with all dispatches. */
 #include "cfabric.h"
+#include "cf_gpu_probe.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,19 +40,19 @@ int main(int argc, char **argv) {
     for (int i = 0; i < N; i++) {
         for (int j = 0; j < 256; j++) args[j] = 0;
         args[0] = (uint64_t)i; args[1] = (uint64_t)(i + 1);
-        if (cf_metal_launch(msl, args, 256, globals, 4096, 1, 1024) != 0) return 1;
+        if (gpu_probe_launch(msl, args, 256, globals, 4096, 1, 1024) != 0) return 1;
     }
     long long per_call = (now_ns() - t0) / N;
 
-    uint64_t *resident_args = (uint64_t *)cf_gpu_args_ptr();
-    unsigned char *resident_globals = (unsigned char *)cf_gpu_globals_ptr();
+    uint64_t *resident_args = (uint64_t *)gpu_probe_args_ptr();
+    unsigned char *resident_globals = (unsigned char *)gpu_probe_globals_ptr();
     if (!resident_args || !resident_globals) return 1;
     memset(resident_args, 0, 256 * sizeof(uint64_t));
     resident_args[0] = 3; resident_args[1] = 4;
     t0 = now_ns();
     for (int i = 0; i < N; i++) {
         /* NULL args + NULL globals: no host/device copies at all. */
-        if (cf_metal_launch(msl, NULL, 0, NULL, 0, 1, 1024) != 0) return 1;
+        if (gpu_probe_launch(msl, NULL, 0, NULL, 0, 1, 1024) != 0) return 1;
     }
     long long resident = (now_ns() - t0) / N;
 
@@ -69,7 +70,7 @@ int main(int argc, char **argv) {
         calls[i].globals_bytes = 4096;
     }
     t0 = now_ns();
-    int rc = cf_gpu_launch_batch(msl, calls, N, 1, 1024);
+    int rc = gpu_probe_launch_batch(msl, calls, N, 1, 1024);
     long long batched = (now_ns() - t0) / N;
 
     printf("copy_launch_ns=%lld resident_launch_ns=%lld batched_ns=%lld rc=%d\n",

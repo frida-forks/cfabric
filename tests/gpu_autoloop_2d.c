@@ -1,5 +1,6 @@
 /* Probe: launch a flattened 2D auto-loop kernel, print img[31]. */
 #include "cfabric.h"
+#include "cf_gpu_probe.h"
 #include <stdio.h>
 #include <stdlib.h>
 int main(int argc, char **argv) {
@@ -12,7 +13,7 @@ int main(int argc, char **argv) {
     n = fread(src, 1, sizeof(src) - 1, fp);
     fclose(fp);
     src[n] = '\0';
-    int rc = cf_metal_launch(src, args, 256, globals, sizeof(globals), 1, 32);
+    int rc = gpu_probe_launch(src, args, 256, globals, sizeof(globals), 1, 32);
     printf("rc=%d value=%d\n", rc, ((int *)globals)[31]);
     return rc;
 }

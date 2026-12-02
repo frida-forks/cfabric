@@ -963,12 +963,24 @@ void     cf_bitstream_emit_wasm(void);
 void     cf_gpu_emit_source(void);
 const char *cf_gpu_source(void);
 uint32_t cf_gpu_source_len(void);
+uint32_t cf_gpu_entry_core(void);  /* id of the emitted cf_k_N kernel */
 int      cf_gpu_launch(const char *source, uint64_t *args, unsigned nargs,
                        unsigned char *globals, size_t globals_bytes,
                        unsigned blocks, unsigned threads);
 int      cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
                          unsigned char *globals, size_t globals_bytes,
                          unsigned blocks, unsigned threads);
+void    *cf_metal_args_ptr(void);
+void    *cf_metal_globals_ptr(void);
+int      cf_metal_launch_batch(const char *source, const void *calls, int ncalls,
+                               unsigned blocks, unsigned threads);
+int      cf_hip_launch(const char *source, uint64_t *args, unsigned nargs,
+                       unsigned char *globals, size_t globals_bytes,
+                       unsigned blocks, unsigned threads);
+void    *cf_hip_args_ptr(void);
+void    *cf_hip_globals_ptr(void);
+int      cf_hip_launch_batch(const char *source, const void *calls, int ncalls,
+                             unsigned blocks, unsigned threads);
 int      cf_gpu_launch_batch(const char *source, const void *calls, int ncalls,
                              unsigned blocks, unsigned threads);
 void     cf_gpu_emit_persistent(void);
@@ -982,6 +994,20 @@ int      cf_gpu_persistent_submit(int job, const uint64_t *args,
 int      cf_gpu_persistent_wait(int job, uint64_t *args,
                                 unsigned char *globals, size_t globals_bytes);
 void     cf_gpu_persistent_stop(void);
+int      cf_hip_persistent_start(const char *source, int njobs, unsigned threads_per_job,
+                                 size_t globals_bytes);
+int      cf_hip_persistent_submit(int job, const uint64_t *args,
+                                  const unsigned char *globals, size_t globals_bytes);
+int      cf_hip_persistent_wait(int job, uint64_t *args,
+                                unsigned char *globals, size_t globals_bytes);
+void     cf_hip_persistent_stop(void);
+int      cf_metal_persistent_start(const char *source, int njobs, unsigned threads_per_job,
+                                   size_t globals_bytes);
+int      cf_metal_persistent_submit(int job, const uint64_t *args,
+                                    const unsigned char *globals, size_t globals_bytes);
+int      cf_metal_persistent_wait(int job, uint64_t *args,
+                                  unsigned char *globals, size_t globals_bytes);
+void     cf_metal_persistent_stop(void);
 uint32_t cf_bm_arm64_emit_stub(uint8_t *buf, uint32_t *main_bl_off, uint32_t *str_off_patch);
 void     cf_bm_x64_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
                              uint32_t entry_off, const uint8_t *str_pool, uint32_t str_len);

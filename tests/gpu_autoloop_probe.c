@@ -1,5 +1,6 @@
 /* Probe for --gpu-auto-loop: launch generated MSL and print args[255]. */
 #include "cfabric.h"
+#include "cf_gpu_probe.h"
 #include <stdio.h>
 #include <stdlib.h>
 int main(int argc, char **argv) {
@@ -11,7 +12,7 @@ int main(int argc, char **argv) {
     n = fread(src, 1, sizeof(src) - 1, fp);
     fclose(fp);
     src[n] = '\0';
-    int rc = cf_metal_launch(src, args, 256, NULL, 0, 1, 8);
+    int rc = gpu_probe_launch(src, args, 256, NULL, 0, 1, 8);
     printf("%d %llu %s\n", rc, (unsigned long long)args[255], cf_last_error());
     return 0;
 }

@@ -90,6 +90,25 @@ int cf_gpu_launch(const char *source, uint64_t *args, unsigned nargs,
                   unsigned char *globals, size_t globals_bytes,
                   unsigned blocks, unsigned threads);
 
+/* Explicit AMD HIP launcher: compiles the --gpu=hip C source in-process with
+ * hiprtc and launches it. The vendor libraries are loaded lazily with dlopen;
+ * returns -1 with cf_last_error() on failure. CF_HIP_ARCH can override the
+ * compiler's native gfx target, CF_ROCM_LIB_DIR the library search path. */
+int cf_hip_launch(const char *source, uint64_t *args, unsigned nargs,
+                  unsigned char *globals, size_t globals_bytes,
+                  unsigned blocks, unsigned threads);
+void *cf_hip_args_ptr(void);
+void *cf_hip_globals_ptr(void);
+int cf_hip_launch_batch(const char *source, const void *calls, int ncalls,
+                        unsigned blocks, unsigned threads);
+int cf_hip_persistent_start(const char *source, int njobs, unsigned threads_per_job,
+                            size_t globals_bytes);
+int cf_hip_persistent_submit(int job, const uint64_t *args,
+                             const unsigned char *globals, size_t globals_bytes);
+int cf_hip_persistent_wait(int job, uint64_t *args,
+                           unsigned char *globals, size_t globals_bytes);
+void cf_hip_persistent_stop(void);
+
 /* Explicit Apple Metal launcher (pure C: the Objective-C runtime and
  * Metal.framework are loaded with dlopen). Sources the compiler emits with
  * --gpu=metal are accepted; returns -1 with cf_last_error() on failure. */
@@ -105,8 +124,8 @@ typedef struct {
     size_t         globals_bytes;
 } CfGpuCall;
 
-/* Encode up to 64 launches into one command buffer and synchronize once.
- * The program (MSL source) is compiled once and reused, as with cf_metal_launch. */
+/* Submit up to 64 launches and synchronize. The program (MSL source on Metal,
+ * HIP C on AMD) is compiled once and reused, as with the single-launch APIs. */
 int cf_gpu_launch_batch(const char *source, const void *calls, int ncalls,
                         unsigned blocks, unsigned threads);  /* calls: CfGpuCall[] */
 

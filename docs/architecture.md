@@ -35,8 +35,8 @@ flowchart LR
 | `src/bitstream_arm64.c` | Direct 32-bit AArch64 encoder with native `d8..d31`/`s8..s31` FP ops, exact-width loads/stores, `madd`/`fmadd`/`csel`/`fcsel`, and Darwin stack-varargs / Linux AAPCS64 FFI. |
 | `src/bitstream_x64.c` | Direct SysV AMD64 encoder with `rbx, r12..r15` int Flip-Flops, leaf-core `xmm4..xmm11` FP Flip-Flops, `movapd` full-reg FP moves, `lea` shifted-adds, `cmovcc` MUX, conflict-free call staging, and `al = #xmm` varargs. |
 | `src/bitstream_rv64.c` | Direct RV64IMAFD (LP64D) encoder: R/I/S/B/U/J/R4 formats, `s1`/`s2..s11` + `fs0`/`fs2..fs11` Flip-Flops, `auipc`-relative literal & FP pools, SWAR `popcnt`/`ctz` (or single `cpop`/`ctz` under `--zbb`), and a fixed 3-region bare-metal memory map. |
-| `src/gpu_emitter.c` | Experimental GPU backend: PTX / HIP C kernel source for a documented netlist subset; static 4 MiB text buffer. |
-| `src/gpu_runtime.c` | Experimental in-process GPU launcher: lazily `dlopen`ed CUDA driver / HIP runtime compilation, device buffers, kernel launch. |
+| `src/gpu_emitter.c` | Experimental GPU backend: PTX / HIP C kernel source for a documented netlist subset; structured-C lowering (switch dispatcher, frames, SIMD) shared by HIP and MSL; static 4 MiB text buffer. |
+| `src/gpu_runtime.c` | Experimental in-process GPU launcher: lazily `dlopen`ed CUDA driver / HIP runtime compilation, cached modules and host-mapped buffers, batch/resident and persistent dispatch, kernel launch. |
 | `src/gpu_metal.c` | Experimental Apple Metal launcher in pure C: `dlopen`s libobjc + Metal.framework, typed `objc_msgSend` calls, in-process MSL compilation and compute dispatch. |
 | `src/bm_arm64.c` | Bare-metal ARM64 EL1 boot header (`"ARM\x64"`, EL1 FP/SIMD enable, PL011 UART0, PSCI shutdown). |
 | `src/bm_x64.c` | Bare-metal x86-64 Multiboot1 ELF32 container with 32-bit → 64-bit Long Mode trampoline (1 GB 2 MB identity page tables, SSE enable, COM1 `0x3F8` serial, QEMU ACPI poweroff). |

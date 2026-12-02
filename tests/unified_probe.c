@@ -1,7 +1,9 @@
 /* ============================================================================
  * Unified CPU/GPU verification probe.
  *
- *   unified_probe <c-source> <msl-file|-> <function> <cpu|gpu> <scenario> [args]
+ *   unified_probe <c-source> <gpu-file|-> <function> <cpu|gpu> <scenario> [args]
+ *
+ * Set CF_GPU_TARGET=hip to run GPU scenarios on AMD instead of Apple Metal.
  *
  * Both modes compile the C source first, so global initializers have run and
  * the data arena is copied into the device globals buffer byte-for-byte.
@@ -27,6 +29,7 @@
 
 static unsigned char *g_dev;
 static size_t g_dev_bytes;
+static bool s_hip;   /* CF_GPU_TARGET=hip selects AMD instead of Metal */
 static unsigned g_threads = 1;
 static unsigned g_iters = 1;
 static unsigned char g_host[SCEN_BYTES];
@@ -48,9 +51,30 @@ static const char *k_base_kernel =
     "  args[254] = (uint64_t)globals;\n"
     "}\n";
 
-/* The MTLBuffer's `contents` pointer is a host mapping, not necessarily the
- * device address kernels see. Ask the device for its own base address. */
+/* Same probe kernel for HIP: report the globals pointer the device sees. */
+static const char *k_hip_base_kernel =
+    "typedef unsigned long long uint64_t;\n"
+    "extern \"C\" __global__ void cf_k_0(uint64_t *args, unsigned char *globals) {\n"
+    "  args[254] = (uint64_t)globals;\n"
+    "}\n";
+
+static int launch_gpu(void) {
+    if (s_hip)
+        return cf_hip_launch(g_msl, g_args, 256, NULL, g_dev_bytes, 1, g_threads);
+    return cf_metal_launch(g_msl, g_args, 256, NULL, g_dev_bytes, 1, g_threads);
+}
+
+/* Metal's MTLBuffer `contents` pointer need not match the device address; ask
+ * the device for its own base. HIP uses host-mapped buffers, so the mapped
+ * globals pointer is the address the device sees on an APU. */
 static uintptr_t device_base(void) {
+    if (s_hip) {
+        if (cf_hip_launch(k_hip_base_kernel, g_args, 256, g_dev, g_dev_bytes, 1, g_threads) != 0) {
+            printf("ERR %s\n", cf_last_error());
+            return 0;
+        }
+        return (uintptr_t)cf_hip_globals_ptr();
+    }
     uint64_t saved = g_args[254];
     if (cf_metal_launch(k_base_kernel, g_args, 256, g_dev, g_dev_bytes, 1, g_threads) != 0)
         return 0;
@@ -280,6 +304,10 @@ int main(int argc, char **argv) {
     uintptr_t base = 0;
     uint64_t raw = 0;
     if (argc < 6) return 2;
+    {
+        const char *target = getenv("CF_GPU_TARGET");
+        s_hip = target && strcmp(target, "hip") == 0;
+    }
     fn = argv[3]; mode = argv[4];
     gpu = strcmp(mode, "gpu") == 0;
     sc = (int)num(argv[5]);
@@ -334,17 +362,19 @@ int main(int argc, char **argv) {
     if (gpu) {
         long long t0;
         /* Warm up: first launch compiles the MSL and copies globals in. */
-        int rc = cf_metal_launch(g_msl, g_args, 256, NULL, g_dev_bytes, 1, g_threads);
+        int rc = launch_gpu();
         if (rc != 0) { printf("ERR %s\n", cf_last_error()); return 1; }
         raw = g_args[255];
         t0 = now_ns();
         for (unsigned i = 1; i < g_iters; i++) {
-            rc = cf_metal_launch(g_msl, g_args, 256, NULL, g_dev_bytes, 1, g_threads);
+            rc = launch_gpu();
             if (rc != 0) { printf("ERR %s\n", cf_last_error()); return 1; }
         }
         fprintf(stderr, "TIME_NS %lld\n", now_ns() - t0);
         {   /* Host mapping sees device writes on unified-memory Metal. */
-            const unsigned char *dp = (const unsigned char *)cf_gpu_globals_ptr();
+            const unsigned char *dp = s_hip
+                ? (const unsigned char *)cf_hip_globals_ptr()
+                : (const unsigned char *)cf_gpu_globals_ptr();
             if (dp) memcpy(g_dev, dp, g_dev_bytes);
         }
     } else {
