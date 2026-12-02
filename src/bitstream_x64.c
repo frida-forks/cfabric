@@ -1539,6 +1539,10 @@ static void emit_one_core_x64(IPCore *core) {
             store_xint(n, rd);
             break;
         }
+        case OP_ASM_FIXED:
+            for (unsigned byte = 0; byte < n->aux; byte++)
+                eb((uint8_t)((uint32_t)n->imm >> (byte * 8)));
+            break;
         case OP_COMPILER_BARRIER:
             break;
         case OP_BREAKPOINT:

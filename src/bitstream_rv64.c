@@ -1488,6 +1488,9 @@ static void emit_one_core_rv64(IPCore *core) {
             store_int_dst(n, rd);
             break;
         }
+        case OP_ASM_FIXED:
+            emit32((uint32_t)n->imm);
+            break;
         case OP_COMPILER_BARRIER:
             break;
         case OP_BREAKPOINT:

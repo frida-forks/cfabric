@@ -1067,7 +1067,7 @@ static bool is_side_effect_root(uint8_t op) {
     case OP_INB:   case OP_OUTB:   case OP_OUTW:
     case OP_TIMER_TICKS: case OP_TIMER_FREQ:
     case OP_WFI: case OP_POWEROFF:
-    case OP_TLS_ADDR: case OP_COMPILER_BARRIER: case OP_BREAKPOINT:
+    case OP_TLS_ADDR: case OP_COMPILER_BARRIER: case OP_BREAKPOINT: case OP_ASM_FIXED:
         return true;
     default:
         return false;

@@ -196,14 +196,6 @@ static int run_cc(char *const args[], const char *action) {
     return wait_for_tool(pid, action);
 }
 
-#ifndef __APPLE__
-static int assemble_hosted(char *assembly, char *output, bool object) {
-    char *args[] = {"cc", object ? "-c" : "-pie", "-x", "assembler", assembly,
-                    "-o", output, object ? NULL : "-lm", object ? NULL : "-ldl", NULL};
-    return run_cc(args, object ? "assemble object" : "link executable");
-}
-#endif
-
 static bool same_file(const char *input, const char *output) {
     struct stat src, dst;
     return stat(input, &src) == 0 && stat(output, &dst) == 0 &&
@@ -336,33 +328,20 @@ static int publish_output(int rc, const char *staged, const char *output) {
     return rc;
 }
 
-static int write_hosted_output(char *assembly, char *binary, bool object) {
-#ifdef __APPLE__
-    (void)assembly;
-    (void)object;
-    FILE *out = fopen(binary, "wb");
+static int write_hosted_object(const char *path) {
+    FILE *out = fopen(path, "wb");
     if (!out) {
         fprintf(stderr, "cfabric: cannot create temporary object: %s\n", strerror(errno));
         return 1;
     }
+#ifdef __APPLE__
     bool ok = cf_arm64_write_macho(out) && !ferror(out);
+#else
+    bool ok = cf_arm64_write_elf(out) && !ferror(out);
+#endif
     if (fclose(out) != 0) ok = false;
     if (!ok) fprintf(stderr, "cfabric: cannot write temporary object\n");
     return ok ? 0 : 1;
-#else
-    FILE *out = fopen(assembly, "w");
-    if (!out) {
-        fprintf(stderr, "cfabric: cannot create temporary assembly: %s\n", strerror(errno));
-        return 1;
-    }
-    bool ok = cf_arm64_write_hosted_asm(out) && !ferror(out);
-    if (fclose(out) != 0) ok = false;
-    if (!ok) {
-        fprintf(stderr, "cfabric: cannot write temporary assembly\n");
-        return 1;
-    }
-    return assemble_hosted(assembly, binary, object);
-#endif
 }
 
 static int write_hosted(const char *input, const char *output, bool object) {
@@ -384,22 +363,33 @@ static int write_hosted(const char *input, const char *output, bool object) {
     char temp_dir[PATH_MAX];
     stage_output(output, temp_dir);
 
-    char assembly[PATH_MAX + sizeof("/program.s")];
     char binary[PATH_MAX + sizeof("/program")];
-    snprintf(assembly, sizeof(assembly), "%s/program.s", temp_dir);
     snprintf(binary, sizeof(binary), "%s/program", temp_dir);
 
-    int rc = write_hosted_output(assembly, binary, object);
-    rc = publish_output(rc, binary, output);
-#ifndef __APPLE__
-    unlink(assembly);
+    int rc;
+#ifdef __APPLE__
+    rc = write_hosted_object(binary);
+#else
+    if (object) {
+        rc = write_hosted_object(binary);
+    } else {
+        char object_path[PATH_MAX + sizeof("/program.o")];
+        snprintf(object_path, sizeof(object_path), "%s/program.o", temp_dir);
+        rc = write_hosted_object(object_path);
+        if (rc == 0) {
+            char *args[] = {"cc", "-pie", object_path, "-o", binary, "-lm", "-ldl", NULL};
+            rc = run_cc(args, "link executable");
+        }
+        unlink(object_path);
+    }
 #endif
+    rc = publish_output(rc, binary, output);
     unlink(binary);
     rmdir(temp_dir);
     return rc;
 }
 
-static int compile_link_input(const char *source, char *assembly, char *object) {
+static int compile_link_input(const char *source, const char *object) {
     /* A failed translation unit exits in cf_die. Keep it in a child so the
      * driver can still remove all the staged files. */
     pid_t worker = fork();
@@ -417,7 +407,7 @@ static int compile_link_input(const char *source, char *assembly, char *object) 
         _exit(1);
     }
     cf_compile_pipeline(text);
-    _exit(write_hosted_output(assembly, object, true));
+    _exit(write_hosted_object(object));
 }
 
 static int link_native(char *const inputs[], int count, const char *output, bool shared) {
@@ -434,9 +424,8 @@ static int link_native(char *const inputs[], int count, const char *output, bool
 
     char **args = calloc((size_t)count + 9, sizeof(*args));
     if (!args) cf_die(0, "cannot allocate linker arguments");
-    char temp_dir[PATH_MAX], assembly[PATH_MAX + 16], binary[PATH_MAX + 16];
+    char temp_dir[PATH_MAX], binary[PATH_MAX + 16];
     stage_output(output, temp_dir);
-    snprintf(assembly, sizeof(assembly), "%s/input.s", temp_dir);
     snprintf(binary, sizeof(binary), "%s/output", temp_dir);
 
     int first = 0;
@@ -498,7 +487,7 @@ static int link_native(char *const inputs[], int count, const char *output, bool
 #endif
     for (int i = 0; i < count && rc == 0; i++) {
         if (args[i + first] != inputs[i])
-            rc = compile_link_input(inputs[i], assembly, args[i + first]);
+            rc = compile_link_input(inputs[i], args[i + first]);
     }
     bool linked = false;
 #ifdef __APPLE__
@@ -511,9 +500,6 @@ static int link_native(char *const inputs[], int count, const char *output, bool
         unlink(args[i + first]);
         free(args[i + first]);
     }
-#ifndef __APPLE__
-    unlink(assembly);
-#endif
     unlink(binary);
     rmdir(temp_dir);
     free(args);

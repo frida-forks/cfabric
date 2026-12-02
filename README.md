@@ -198,7 +198,7 @@ arch -x86_64 ./cfabric-x64 --stats examples/sudoku_dlx.c
 ```
 
 On Linux ARM64, put `-o` before the C file to save a native executable.
-CFabric generates the machine code and invokes `cc` to assemble and link it.
+CFabric writes the native object and invokes `cc` to link it.
 With `--exe`, `-o` can also follow the source, and the output defaults to `a.out`.
 
 ```sh
@@ -230,14 +230,21 @@ translation units and runs the linked program in the JIT.
 ./cfabric --link main.c helpers.c
 ```
 
-On ARM64, `-c` writes a position-independent object, in Mach-O format on macOS
-and ELF format on Linux. On macOS, CFabric writes the object directly and
-uses the system linker for executable and shared library output. When linking
-a single C source with the system compiler driver, CFabric can start linker
-setup while compiling the source. `-fPIC`
+On ARM64, `-c` writes a position-independent object directly, in Mach-O format
+on macOS and ELF format on Linux. Executables and shared libraries use the
+system linker. On macOS, CFabric can start linker setup while compiling a
+single C source with the system compiler driver. `-fPIC`
 defines `__PIC__` and `__pic__`. For large native sources, up to eight workers
 can parse independent function bodies and generate machine code in parallel.
 Set `CF_OBJECT_JOBS=1` for serial compilation or choose a limit from 2 to 8.
+
+CFabric assembles `asm`, `__asm`, and `__asm__` templates in-process. ARM64
+supports 64-bit register templates with named or numbered operands and the
+`r`, `=r`, and `=&r` constraints. The register instructions include
+`mov`, `mvn`, `neg`, `add`, `sub`, `mul`, `smulh`, `umulh`, `and`,
+`orr`, `eor`, `lsl`, `lsr`, `asr`, `udiv`, and `sdiv`. The built-in
+assembler also supports empty compiler barriers, `nop`, breakpoints,
+and common fence and hint instructions on the native instruction sets.
 
 ```sh
 ./cfabric -c -fPIC library.c -o library.o
@@ -333,7 +340,7 @@ qemu-system-riscv64 -M virt -bios none -nographic -kernel examples/cos_kernel_ri
 - **Types**: `void`, `bool`/`_Bool`, `char`, `short`, `int`, `long`, `long long`, `int8/16/32/64_t`, `uint8/16/32/64_t`, `size_t`, `float`, `double`, pointers (`T*`, `void*`, multi-level), fixed arrays (`T a[N]`, 2-D arrays with full `m[i][j]` subscripting, `int m[][N]`/`int (*m)[N]` parameters, pointer-to-array arithmetic with row stride, `typedef int Row[4]`, nested-brace initializers, local `typedef`) — all differentially tested against `cc -O2` (`tests/test_2d_arrays.py`); `struct` & `union` (natural alignment, nesting, by-value assignment **and by-value parameters/returns**), designated initializers (`.field = v`, `[i] = v`), `enum`, `typedef`, function pointers (`int (*fp)(int, int)`, typedefs, tables, indirect calls & `libc` `qsort()` callbacks), `static` function-local variables, `goto` & labeled statements, `const`/`static`/`extern`/`inline`/`restrict`/`volatile`.
 - **Automatic `addr_taken` Escape Analysis**: Scalar locals never having `&x` taken live purely in pinned Flip-Flop registers (`x19`–`x28` / `d8`–`d15` on ARM64; `rbx`/`r12`–`r15` / `r8`–`r10` / leaf `xmm4`–`xmm11` on x86-64; `s1`, `s2`–`s11` / `fs0`–`fs11` on RV64); `&local`, local arrays, and structs/unions live in aligned stack-frame memory.
 - **Preprocessor & Virtual Std Headers**: Object-like & function-like `#define F(a, b)` macros (with `#` stringification and `##` token pasting), `#undef`, `#ifdef`/`#ifndef`/`#if` (full constant integer expressions & `defined(...)`)/`#elif`/`#else`/`#endif`, `#include "local.h"`, and instant virtualized `<stdint.h>`, `<stdbool.h>`, `<stddef.h>`, `<limits.h>`, `<inttypes.h>`, `<math.h>`, `<stdio.h>`, `<stdlib.h>` (incl. `qsort`), `<string.h>`, `<time.h>`, `<cfabric/mmio.h>` backed by `dlsym` host `libc` FFI (supporting both Darwin ARM64 stack-varargs and SysV AMD64 `al = #xmm` varargs for `printf`/`snprintf`).
-- **Out of Scope (v1)**: Host `/usr/include` header parsing, variadic `#define` (`__VA_ARGS__`), bitfields, VLAs, compound literals, and inline `asm` (struct parameters and returns **by value** are supported). `setjmp`/`longjmp` is *not* out of scope: `<setjmp.h>` is virtualised and round-tripping through nested frames is covered by `tests/test_hosted.py`.
+- **Out of Scope (v1)**: Host `/usr/include` header parsing, variadic `#define` (`__VA_ARGS__`), bitfields, VLAs, and compound literals (struct parameters and returns **by value** are supported). `setjmp`/`longjmp` is *not* out of scope: `<setjmp.h>` is virtualised and round-tripping through nested frames is covered by `tests/test_hosted.py`.
 
 ---
 

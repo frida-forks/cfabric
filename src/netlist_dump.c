@@ -31,7 +31,7 @@ const char *cf_op_name(uint8_t op) {
         "PEEK8","PEEK32","PEEK64","POKE8","POKE32","POKE64",
         "INB","OUTB","OUTW","TIMER_TICKS","TIMER_FREQ","WFI","POWEROFF",
         "LABEL_ADDR","JMP_IND","ATOMIC_LD","ATOMIC_ST","ATOMIC_ADD","COMPILER_BARRIER","BREAKPOINT","CLZ","ALLOCA",
-        "ATOMIC_RMW","ATOMIC_CAS","ATOMIC_FENCE","TLS_ADDR","MEM_BLOCK","UMULH"
+        "ATOMIC_RMW","ATOMIC_CAS","ATOMIC_FENCE","TLS_ADDR","MEM_BLOCK","ASM_FIXED","ARM64_ASM_REG"
     };
     return (op < OP_COUNT && names[op]) ? names[op] : "?";
 }

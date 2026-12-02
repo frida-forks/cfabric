@@ -617,6 +617,57 @@ def test_native_wide_calls(td):
     return True
 
 
+def test_inline_assembler(td):
+    probes = [
+        ("arm64", "nop; yield; dmb ish; isb", ["d503201f", "d503203f", "d5033bbf", "d5033fdf"]),
+        ("x64", "nop; pause; lfence", ["90 f3 90 0f ae e8"]),
+        ("rv64", "nop; fence", ["00000013", "0ff0000f"]),
+    ]
+    for machine, assembly, encodings in probes:
+        result = run([CF, f"--arch={machine}", "--emit-only", "--disasm", "-e",
+                      f'int main(void) {{ __asm__ volatile ("{assembly}" ::: "memory"); return 0; }}'])
+        bitstream = " ".join(re.findall(r"^  [0-9a-f]+: (.+)$", result.stderr, re.MULTILINE))
+        if result.returncode or any(bits not in bitstream for bits in encodings):
+            print(f"  [FAIL] built-in assembler for {machine}: {result.stderr!r}")
+            return False
+
+    if os.uname().machine in ("aarch64", "arm64") and sys.platform in ("darwin", "linux"):
+        source = os.path.join(td, "inline-assembler.c")
+        object_file = os.path.join(td, "inline-assembler.o")
+        executable = os.path.join(td, "inline-assembler")
+        with open(source, "w") as f:
+            f.write(r"""
+                typedef unsigned long Word;
+                static int calculate(Word a, Word b, Word zero) {
+                    Word sum, value, quotient;
+                    asm volatile ("nop; add %x[sum], %x3, %4\n\t"
+                                  "eor %1, %x[sum], %3; udiv %2, %4, %5"
+                                  : [sum] "=&r"(sum), "=&r"(value), "=&r"(quotient)
+                                  : "r"(a), "r"(b), "r"(zero) : "cc");
+                    return sum != 17 || value != 28 || quotient != 0;
+                }
+                int main(void) { return calculate(13, 4, 0); }
+            """)
+        result = subprocess.run([CF, "-c", "-o", object_file, source], cwd=td,
+                                capture_output=True, text=True, timeout=120,
+                                env={**os.environ, "PATH": ""})
+        if result.returncode:
+            print(f"  [FAIL] inline assembly object with empty PATH: {result.stderr}")
+            return False
+        magic = b"\xcf\xfa\xed\xfe" if sys.platform == "darwin" else b"\x7fELF"
+        with open(object_file, "rb") as f:
+            if f.read(4) != magic:
+                print("  [FAIL] inline assembly object has the wrong native format")
+                return False
+        for command in ([CF, object_file, "-o", executable], [executable]):
+            result = run(command, cwd=td)
+            if result.returncode:
+                print(f"  [FAIL] inline assembly object link or run: {result.returncode} {result.stderr}")
+                return False
+    print("  [PASS] built-in assembly encodes native instructions and writes objects with empty PATH")
+    return True
+
+
 def main():
     print("\n=== Debug tooling (netlist / stats / wasm names) ===")
     if not os.path.exists(CF):
@@ -639,6 +690,8 @@ def main():
         if not test_native_long_double(td):
             fails += 1
         if not test_native_wide_calls(td):
+            fails += 1
+        if not test_inline_assembler(td):
             fails += 1
 
         src = os.path.join(td, "t.c")

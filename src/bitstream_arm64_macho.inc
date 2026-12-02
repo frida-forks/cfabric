@@ -30,18 +30,6 @@ typedef struct {
     uint32_t strings_size;
 } MachObject;
 
-static void *macho_reserve(void *old, size_t *capacity, size_t count, size_t item_size) {
-    if (count <= *capacity) return old;
-    if (count > SIZE_MAX / item_size) cf_die(0, "native object buffer overflow");
-    size_t next = *capacity ? *capacity : 256;
-    while (next < count && next <= (SIZE_MAX / item_size) / 2) next *= 2;
-    if (next < count) next = count;
-    void *result = realloc(old, next * item_size);
-    if (!result) cf_die(0, "cannot allocate native object buffer");
-    *capacity = next;
-    return result;
-}
-
 static uint32_t macho_symbol(MachObject *obj, const char *prefix, const char *name) {
     size_t prefix_len = strlen(prefix), name_len = strlen(name);
     uint32_t hash = 2166136261u;
@@ -56,7 +44,7 @@ static uint32_t macho_symbol(MachObject *obj, const char *prefix, const char *na
     }
     uint32_t offset = obj->strings_size;
     obj->strings_size += prefix_len + name_len + 1;
-    obj->strings = macho_reserve(obj->strings, &obj->strings_cap, obj->strings_size, 1);
+    obj->strings = object_reserve(obj->strings, &obj->strings_cap, obj->strings_size, 1);
     memcpy(obj->strings + offset, prefix, prefix_len);
     memcpy(obj->strings + offset + prefix_len, name, name_len + 1);
     uint32_t id = obj->symbol_count++;
@@ -95,7 +83,7 @@ static uint32_t macho_reference(MachObject *obj, ArmSymbolRef target) {
 static void macho_reloc(MachSection *section, uint32_t offset, uint32_t symbol,
                        unsigned type, unsigned length, bool pcrel) {
     uint32_t i = section->header.nreloc++;
-    section->relocs = macho_reserve(section->relocs, &section->reloc_cap, i + 1, sizeof(*section->relocs));
+    section->relocs = object_reserve(section->relocs, &section->reloc_cap, i + 1, sizeof(*section->relocs));
     section->relocs[i] = (struct relocation_info){
         .r_address = offset, .r_symbolnum = symbol, .r_pcrel = pcrel, .r_length = length,
         .r_extern = type != ARM64_RELOC_ADDEND, .r_type = type,
@@ -136,7 +124,7 @@ static void macho_append(MachSection *section, const void *bytes, uint32_t count
     uint32_t offset = (uint32_t)section->header.size;
     section->header.size += count;
     if (section->header.flags == S_ZEROFILL || count == 0) return;
-    section->contents = macho_reserve(section->contents, &section->contents_cap, section->header.size, 1);
+    section->contents = object_reserve(section->contents, &section->contents_cap, section->header.size, 1);
     uint8_t *dst = section->contents + offset;
     if (bytes) memcpy(dst, bytes, count);
     else memset(dst, 0, count);
@@ -346,7 +334,7 @@ bool cf_arm64_write_macho(FILE *out) {
     obj.symbol_index = calloc(obj.index_cap, sizeof(*obj.symbol_index));
     obj.symbols = malloc(sym_limit * sizeof(*obj.symbols));
     if (!obj.symbol_index || !obj.symbols) cf_die(0, "cannot allocate Mach-O symbols");
-    obj.strings = macho_reserve(NULL, &obj.strings_cap, 1, 1);
+    obj.strings = object_reserve(NULL, &obj.strings_cap, 1, 1);
     obj.strings[0] = 0;
     obj.strings_size = 1;
 

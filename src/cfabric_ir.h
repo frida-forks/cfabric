@@ -448,7 +448,8 @@ enum NetOp {
     OP_ATOMIC_FENCE,  /* imm = memory order */
     OP_TLS_ADDR,      /* imm = thread-local symbol ID, aux = extern */
     OP_MEM_BLOCK,     /* in0 = destination, in1 = source or WIRE_NONE for zero, imm = byte count */
-    OP_UMULH,         /* high 64 bits of a 64 by 64 unsigned multiply (ARM64) */
+    OP_ASM_FIXED,     /* imm = instruction bits, aux = encoded byte count */
+    OP_ARM64_ASM_REG, /* imm = instruction bits with registers supplied by PnR */
     OP_COUNT
 };
 
@@ -463,7 +464,8 @@ enum AtomicRmw { ATOMIC_RMW_ADD, ATOMIC_RMW_SUB, ATOMIC_RMW_AND,
 #define ATOMIC_ORDER_BITS 3
 
 static inline bool cf_op_is_inline_asm(uint8_t op) {
-    return op == OP_COMPILER_BARRIER || op == OP_BREAKPOINT;
+    return op == OP_COMPILER_BARRIER || op == OP_BREAKPOINT ||
+           op == OP_ASM_FIXED || op == OP_ARM64_ASM_REG;
 }
 
 /* ============================================================================
@@ -946,7 +948,7 @@ void     cf_arm64_object_source_span(uint32_t first, uint32_t end, bool parent_i
 bool     cf_synth_object_body_span(uint32_t first, uint32_t end);
 #endif
 bool     cf_load_object_batch(void);
-bool     cf_arm64_write_hosted_asm(FILE *out);
+bool     cf_arm64_write_elf(FILE *out);
 bool     cf_arm64_write_macho(FILE *out);
 const GlobalInit *cf_global_initializers(uint32_t *count);
 void     cf_bitstream_emit_x64(void);
