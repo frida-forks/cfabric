@@ -2479,6 +2479,7 @@ static uint16_t lookup_keyword(const char *s, size_t len) {
         if (memcmp(s, "default", 7) == 0) return TOK_KW_DEFAULT;
         break;
     case 8:
+        if (memcmp(s, "__inline", 8) == 0) return TOK_KW_INLINE;
         if (memcmp(s, "_Alignof", 8) == 0) return TOK_KW_ALIGNOF;
         if (memcmp(s, "unsigned", 8) == 0) return TOK_KW_UNSIGNED;
         if (memcmp(s, "continue", 8) == 0) return TOK_KW_CONTINUE;
@@ -2488,6 +2489,9 @@ static uint16_t lookup_keyword(const char *s, size_t len) {
         break;
     case 9:
         if (memcmp(s, "__alignof", 9) == 0) return TOK_KW_ALIGNOF;
+        break;
+    case 10:
+        if (memcmp(s, "__inline__", 10) == 0) return TOK_KW_INLINE;
         break;
     case 11:
         if (memcmp(s, "__alignof__", 11) == 0) return TOK_KW_ALIGNOF;
