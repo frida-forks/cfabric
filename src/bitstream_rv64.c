@@ -80,7 +80,7 @@ typedef struct {
     uint16_t next;
 } RvPendingArg;
 
-static RvPendingArg s_pargs[16];
+static RvPendingArg s_pargs[MAX_CALL_ARGS];
 static int          s_parg_cnt;
 
 static uint32_t rv_add_pool(uint64_t val) {
@@ -465,16 +465,6 @@ static void rv_emit_fcmp_val(uint8_t cc, uint32_t rd, uint32_t f1, uint32_t f2, 
 static uint32_t flush_pending_args(uint32_t call_fn_reg_preserve) {
     if (s_parg_cnt == 0) return 0;
 
-    /* Count fixed integer args to assign LP64D variadic slots (varargs go to int regs a_k / stack!) */
-    uint32_t fixed_int = 0;
-    for (int k = 0; k < s_parg_cnt; k++) {
-        if (s_pargs[k].next == 0xFFFFu && !(s_pargs[k].flags & FLAG_FLOAT)) {
-            if ((uint32_t)s_pargs[k].aux + 1u > fixed_int) {
-                fixed_int = (uint32_t)s_pargs[k].aux + 1u;
-            }
-        }
-    }
-
     typedef struct {
         uint16_t wire;
         uint8_t  flags;
@@ -485,9 +475,9 @@ static uint32_t flush_pending_args(uint32_t call_fn_reg_preserve) {
         bool     done;
     } MoveItem;
 
-    MoveItem mv[16];
-    uint32_t max_stk_slots = 0;
-    uint32_t next_int_slot = fixed_int;
+    MoveItem mv[MAX_CALL_ARGS];
+    uint32_t stack_slots = 0;
+    uint32_t int_slot = 0;
 
     for (int k = 0; k < s_parg_cnt; k++) {
         mv[k].wire     = s_pargs[k].wire;
@@ -499,47 +489,20 @@ static uint32_t flush_pending_args(uint32_t call_fn_reg_preserve) {
         bool is_va = (s_pargs[k].next != 0xFFFFu);
         bool is_fp = (s_pargs[k].flags & FLAG_FLOAT) != 0;
 
-        if (is_va) {
-            /* LP64D: ALL variadic args (int & double) go to next int arg reg a0..a7, then stack */
-            uint32_t slot = next_int_slot++;
-            mv[k].to_fp = false;
-            if (slot < 8u) {
-                mv[k].dst_reg = (uint8_t)(RV_A0 + slot);
-            } else {
-                mv[k].to_stack = true;
-                mv[k].stk_off  = (slot - 8u) * 8u;
-                if (slot - 8u + 1u > max_stk_slots) max_stk_slots = slot - 8u + 1u;
-            }
-        } else if (is_fp) {
-            uint32_t fslot = s_pargs[k].aux;
-            if (fslot < 8u) {
-                mv[k].to_fp   = true;
-                mv[k].dst_reg = (uint8_t)(RV_FA0 + fslot);
-            } else {
-                uint32_t slot = next_int_slot++;
-                mv[k].to_fp = false;
-                if (slot < 8u) {
-                    mv[k].dst_reg = (uint8_t)(RV_A0 + slot);
-                } else {
-                    mv[k].to_stack = true;
-                    mv[k].stk_off  = (slot - 8u) * 8u;
-                    if (slot - 8u + 1u > max_stk_slots) max_stk_slots = slot - 8u + 1u;
-                }
-            }
+        /* Named FP arguments use fa0..fa7 first. All other arguments use the
+         * next integer register or stack slot in source order. */
+        mv[k].to_fp = is_fp && !is_va && s_pargs[k].aux < 8u;
+        if (mv[k].to_fp) {
+            mv[k].dst_reg = (uint8_t)(RV_FA0 + s_pargs[k].aux);
+        } else if (int_slot < 8u) {
+            mv[k].dst_reg = (uint8_t)(RV_A0 + int_slot++);
         } else {
-            uint32_t islot = s_pargs[k].aux;
-            mv[k].to_fp = false;
-            if (islot < 8u) {
-                mv[k].dst_reg = (uint8_t)(RV_A0 + islot);
-            } else {
-                mv[k].to_stack = true;
-                mv[k].stk_off  = (islot - 8u) * 8u;
-                if (islot - 8u + 1u > max_stk_slots) max_stk_slots = islot - 8u + 1u;
-            }
+            mv[k].to_stack = true;
+            mv[k].stk_off = stack_slots++ * 8u;
         }
     }
 
-    uint32_t arg_stk = (max_stk_slots > 0) ? ((max_stk_slots * 8u + 15u) & ~15u) : 0u;
+    uint32_t arg_stk = (stack_slots * 8u + 15u) & ~15u;
     if (arg_stk > 0) rv_add_imm(RV_SP, RV_SP, -(int32_t)arg_stk, RV_T0);
     (void)call_fn_reg_preserve;
 
@@ -585,7 +548,7 @@ static uint32_t flush_pending_args(uint32_t call_fn_reg_preserve) {
     }
 
     /* 3. Emit GPR moves (resolving any a4..a7 parallel-move dependencies via topological order + RV_T1 cycle break) */
-    uint8_t cur_src[16];
+    uint8_t cur_src[MAX_CALL_ARGS];
     for (int k = 0; k < s_parg_cnt; k++) {
         if (mv[k].done) { cur_src[k] = REG_NONE; continue; }
         const Node *src = &g_cf.nodes[mv[k].wire];
@@ -1414,16 +1377,10 @@ static void emit_one_core_rv64(IPCore *core) {
         }
 
         /* --- Function Calls & LP64D ABI --- */
-        case OP_ARG: {
-            if (s_parg_cnt < 16) {
-                s_pargs[s_parg_cnt].wire  = n->in0;
-                s_pargs[s_parg_cnt].flags = n->flags;
-                s_pargs[s_parg_cnt].aux   = n->aux;
-                s_pargs[s_parg_cnt].next  = n->next;
-                s_parg_cnt++;
-            }
+        case OP_ARG:
+            if (s_parg_cnt >= MAX_CALL_ARGS) cf_die(0, "too many arguments");
+            s_pargs[s_parg_cnt++] = (RvPendingArg){n->in0, n->flags, n->aux, n->next};
             break;
-        }
         case OP_CORE_CALL: {
             uint32_t arg_stk = flush_pending_args(REG_NONE);
             add_fixup(RFIX_CORE_JAL, (uint32_t)n->imm);

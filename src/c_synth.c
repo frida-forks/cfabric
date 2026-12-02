@@ -42,7 +42,7 @@ typedef struct {
     uint32_t body_tok;     /* Token index of '{' */
     uint32_t body_end;
     bool     reachable;
-    CfStr    param_names[16];
+    CfStr    param_names[MAX_CALL_ARGS];
     size_t   ir_offset;
     uint32_t ir_count;
 } FuncBodyInfo;
@@ -1072,7 +1072,8 @@ static FnSig parse_fn_parameters(CType ret_ty, CfStr *names) {
     } else if (peek_kind() != TOK_RPAREN) {
         for (;;) {
             if (peek_kind() == TOK_ELLIPSIS) { sig.is_variadic = 1; s_pos++; break; }
-            if (sig.num_params == 16) cf_die((int)cur_line(), "too many parameters (max 16)");
+            if (sig.num_params == MAX_CALL_ARGS)
+                cf_die((int)cur_line(), "too many parameters (max %d)", MAX_CALL_ARGS);
             CType pt = parse_type_spec(NULL, NULL);
             parse_pointer_stars(&pt);
             CfStr name = {0};
@@ -1752,7 +1753,7 @@ static uint16_t quad_libcall(const char *symbol, CType result, const ExprVal *ar
         uint16_t arg = emit_typed_arg(args[i].type, args[i].wire, &gp, &fp);
         g_cf.nodes[arg].next = UINT16_MAX;
     }
-    uint16_t call = emit_node(OP_EXTERN_CALL, type_wire_flags(result), (uint8_t)((fp << 4) | gp),
+    uint16_t call = emit_node(OP_EXTERN_CALL, type_wire_flags(result), count,
                               WIRE_NONE, WIRE_NONE, quad, id);
     g_cf.nodes[call].next = 0;
     return quad != WIRE_NONE ? quad : normalize_call_result(call, result);
@@ -1882,7 +1883,7 @@ static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
         g_cf.nodes[an].next = is_vas[i] ? vararg_cnt++ : 0xFFFFu;
     }
     uint8_t rfl = type_wire_flags(sig->ret_type);
-    uint16_t call_w = emit_node(OP_CALL_IND, rfl, (uint8_t)((fp_idx << 4) | (int_idx & 0xF)),
+    uint16_t call_w = emit_node(OP_CALL_IND, rfl, (uint8_t)nargs,
                                 fn_ev.wire, WIRE_NONE, quad, 0);
     g_cf.nodes[call_w].next = vararg_cnt;
     /* imm: declared return kind (0 void, 1 int/ptr, 2 f64, 3 f32). Backends
@@ -2668,7 +2669,7 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
             g_cf.nodes[an].next = is_va ? vararg_cnt++ : 0xFFFFu;
         }
         uint8_t rfl = type_wire_flags(cal->ret_type);
-        uint16_t call_w = emit_node(OP_CORE_CALL, rfl, (uint8_t)((fp_idx << 4) | (int_idx & 0xF)),
+        uint16_t call_w = emit_node(OP_CORE_CALL, rfl, (uint8_t)nargs,
                                     WIRE_NONE, WIRE_NONE, quad, cid);
         g_cf.nodes[call_w].next = vararg_cnt;   /* nvarargs, not an operand */
         ExprVal r = { quad != WIRE_NONE ? quad : call_w, cal->ret_type };
@@ -2723,7 +2724,7 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
         g_cf.nodes[an].next = is_vas[i] ? vararg_cnt++ : 0xFFFFu;
     }
     uint8_t rfl = type_wire_flags(ef->ret_type);
-    uint16_t call_w = emit_node(OP_EXTERN_CALL, rfl, (uint8_t)((fp_idx << 4) | (int_idx & 0xF)),
+    uint16_t call_w = emit_node(OP_EXTERN_CALL, rfl, (uint8_t)nargs,
                                 WIRE_NONE, WIRE_NONE, quad, eid);
     g_cf.nodes[call_w].next = vararg_cnt;
     ExprVal r = { quad != WIRE_NONE ? quad : normalize_call_result(call_w, ef->ret_type), ef->ret_type };
@@ -4603,7 +4604,7 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     }
     int eid = par_get_extern_id();
     flush_dirty_flops();
-    emit_node(OP_EXTERN_CALL, 0, 0x04, WIRE_NONE, WIRE_NONE, WIRE_NONE, eid);
+    emit_node(OP_EXTERN_CALL, 0, 4, WIRE_NONE, WIRE_NONE, WIRE_NONE, eid);
 
     /* ---- Fold the per-chunk partials back into the reduction ---- */
     if (ps->red_cap >= 0) {
@@ -5703,9 +5704,6 @@ static void synth_stmt_value(ExprVal *value) {
                 expect_tok(TOK_SEMI, "';'");
                 check_call_arity((int)cur_line(), symbol_name(SYM_CORE, s_cur_core_id), (unsigned)nargs,
                                  s_cur_core->num_params, s_cur_core->is_variadic != 0);
-                /* Index with `i < num_params`, not `i < nargs`: param_types has
-                 * 16 slots while nargs reaches MAX_CALL_ARGS(64), so a variadic
-                 * self-tail-call read past the end of the array. */
                 uint16_t coerced[MAX_CALL_ARGS];
                 CType ptypes[MAX_CALL_ARGS];
                 for (uint16_t i = 0; i < nargs; i++) {
@@ -5743,7 +5741,7 @@ static void synth_stmt_value(ExprVal *value) {
                         uint16_t an = emit_node(OP_ARG, fl, ridx, coerced[i], WIRE_NONE, WIRE_NONE, 0);
                         g_cf.nodes[an].next = 0xFFFFu;
                     }
-                    emit_node(OP_CORE_TAIL, 0, (uint8_t)((fp_idx << 4) | int_idx),
+                    emit_node(OP_CORE_TAIL, 0, (uint8_t)nargs,
                               WIRE_NONE, WIRE_NONE, WIRE_NONE, s_cur_core_id);
                     g_cf.stat_tail_calls++;
                     flush_and_invalidate_flops();
@@ -7493,7 +7491,7 @@ void cf_synth_program(void) {
         if (!is_fn_ptr_var && (peek_kind() == TOK_LPAREN || is_function_type(ty))) {
             if (attrs.alignment || attrs.packed)
                 cf_die((int)cur_line(), "object alignment attributes require an object declaration");
-            CfStr pnames[16];
+            CfStr pnames[MAX_CALL_ARGS];
             FnSig sig = parse_fn_parameters(ty, pnames);
             ty = sig.ret_type;
             const CType *ptypes = sig.param_types;

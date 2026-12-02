@@ -282,7 +282,7 @@ static uint8_t  s_nsucc[MAX_NODES];
 static uint8_t  s_term[MAX_NODES];      /* 0 fall, 1 jmp, 2 cond, 3 ret/tail */
 static int32_t  s_term_node[MAX_NODES]; /* node index of the terminator, or -1 */
 static int32_t  s_cond_node[MAX_NODES]; /* branch node for a conditional BB */
-static uint16_t s_pargs[24];
+static uint16_t s_pargs[MAX_CALL_ARGS];
 static int      s_npargs;
 static uint8_t  s_caller_ret;
 static uint32_t s_cur_core_id;
@@ -294,7 +294,7 @@ static int32_t  s_init_type;
 /* Function type table: one entry per defined core, the start trampoline, and
  * every distinct indirect-call signature. call_indirect needs a type index. */
 #define MAX_WTYPE 1024
-typedef struct { uint8_t np; uint8_t params[16]; uint8_t ret; } WSig;
+typedef struct { uint8_t np; uint8_t params[MAX_CALL_ARGS]; uint8_t ret; } WSig;
 static WSig     s_wtypes[MAX_WTYPE];
 static uint32_t s_nwtypes;
 static int32_t  s_ind_type[MAX_NODES];   /* OP_CALL_IND node -> type index */
@@ -456,7 +456,7 @@ static void emit_call(const Node *n) {
     } else {
         wasm_die("internal: bad call op");
     }
-    if (s_npargs != (int)((n->aux & 0x0Fu) + ((n->aux >> 4) & 0x0Fu)))
+    if (s_npargs != n->aux)
         wasm_die("argument count mismatch at call");
     for (i = 0; i < s_npargs; i++) local_get(arg_of(s_pargs[i]));
     if (n->op == OP_CORE_TAIL) {
@@ -743,7 +743,8 @@ static void emit_value_node(const Node *n) {
         break;
 
     case OP_ARG:
-        if (s_npargs < 24) s_pargs[s_npargs++] = n->in0;
+        if (s_npargs >= MAX_CALL_ARGS) wasm_die("too many arguments");
+        s_pargs[s_npargs++] = n->in0;
         break;
     case OP_CORE_CALL:   emit_call(n); break;
     case OP_CALL_IND:    emit_call(n); break;
@@ -1519,10 +1520,9 @@ static int32_t w_type_intern(uint8_t np, const uint8_t *params, uint8_t ret) {
  * imports, which both need an exact wasm function type. */
 static int32_t w_call_sig_ret(const IPCore *core, uint32_t idx, uint8_t ret) {
     const Node *cn = &g_cf.nodes[idx];
-    int nargs = (int)((cn->aux & 0x0Fu) + ((cn->aux >> 4) & 0x0Fu));
-    uint8_t ps[16];
+    int nargs = cn->aux;
+    uint8_t ps[MAX_CALL_ARGS];
     int k;
-    if (nargs > 16) return -1;
     if (idx < core->start_node + (uint32_t)nargs) return -1;
     for (k = 0; k < nargs; k++) {
         const Node *a = &g_cf.nodes[idx - (uint32_t)nargs + (uint32_t)k];
@@ -1725,9 +1725,8 @@ void cf_bitstream_emit_wasm(void) {
     s_nwtypes = 0;
     for (i = 0; i < ndef; i++) {
         const IPCore *c = &g_cf.cores[def_ids[i]];
-        uint8_t ps[16];
+        uint8_t ps[MAX_CALL_ARGS];
         uint32_t p, np = c->num_params;
-        if (np > 16) np = 16;
         for (p = 0; p < np; p++) ps[p] = wasm_ctype(c->param_types[p]);
         s_core_type[i] = w_type_intern((uint8_t)np, ps, wasm_ctype(c->ret_type));
     }

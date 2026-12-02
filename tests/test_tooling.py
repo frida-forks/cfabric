@@ -272,6 +272,33 @@ def test_native_long_double(td):
     return True
 
 
+def test_native_wide_calls(td):
+    if sys.platform != "linux" or os.uname().machine != "aarch64":
+        return True
+    cc = shutil.which(os.environ.get("CC", "cc"))
+    if not cc:
+        return True
+    values = [f"{i}.25" if i % 2 else str(i) for i in range(127)]
+    params = ", ".join(f"{'double' if i % 2 else 'long'} p{i}" for i in range(len(values)))
+    args = ", ".join(values)
+    check = " && ".join(f"p{i} == {v}" for i, v in enumerate(values))
+    with open(os.path.join(td, "wide-guest.c"), "w") as f:
+        f.write(f"int guest({params}) {{ return {check}; }}\nint host({params});\n"
+                f"int call_wide(void) {{ int (*volatile fp)({params}) = guest;"
+                f" return fp({args}) && host({args}); }}\n")
+    with open(os.path.join(td, "wide-host.c"), "w") as f:
+        f.write(f"int host({params}) {{ return {check}; }}\nint guest({params});\n"
+                f"int call_wide(void);\nint main(void) {{ return !(guest({args}) && call_wide()); }}\n")
+    for cmd in ([CF, "-c", "wide-guest.c"], [cc, "wide-host.c", "wide-guest.o", "-o", "wide-interop"],
+                ["./wide-interop"]):
+        r = run(cmd, cwd=td)
+        if r.returncode:
+            print(f"  [FAIL] native wide calls: {r.returncode} {r.stderr}")
+            return False
+    print("  [PASS] direct, indirect and external calls with 127 mixed arguments")
+    return True
+
+
 def main():
     print("\n=== Debug tooling (netlist / stats / wasm names) ===")
     if not os.path.exists(CF):
@@ -284,6 +311,8 @@ def main():
         if not test_native_object(td):
             fails += 1
         if not test_native_long_double(td):
+            fails += 1
+        if not test_native_wide_calls(td):
             fails += 1
 
         src = os.path.join(td, "t.c")

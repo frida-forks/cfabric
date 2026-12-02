@@ -950,11 +950,10 @@ def negative_cases():
     out["type_too_large"] = ("int big[0x40000000];\nint main(void){return 0;}\n",
                              "type is too large")
 
-    # C8: 17 named parameters.  The guard used to run AFTER pnames[16] was
-    # written, so this was a 48-byte stack overrun that then reported an error.
-    p17 = ", ".join("int p%d" % i for i in range(17))
+    # C8: reject a parameter list that exceeds the argument index range.
+    params = ", ".join("int p%d" % i for i in range(128))
     out["too_many_params"] = (
-        "int f(%s){ return p0; }\nint main(void){ return 0; }\n" % p17,
+        "int f(%s){ return p0; }\nint main(void){ return 0; }\n" % params,
         "too many parameters")
 
     # C9: a 33rd nested loop overruns the break/continue stack.

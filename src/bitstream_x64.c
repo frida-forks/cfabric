@@ -360,9 +360,8 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
         rex(true, fpr, 0, X_RSP); eb(0x89); modrm_mem(fpr, X_RSP, -1, 0, (int32_t)s_indirect_off);
     }
 
-    /* Stage all register-bound arguments into [rsp + 0..127] first to eliminate
-     * any register clobbering between combinational wires (rsi, rdi, r8, r9) and ABI arg regs!
-     * Stack overflow int args (>= 6) go right at [rsp + (idx-6)*8], and staging starts at [rsp + 32]. */
+    /* Stage register-bound arguments if the direct moves would clobber a source.
+     * Overflow arguments occupy the bottom of the frame in source order. */
     int n_int = 0, n_fp = 0;
 
     /* Check if direct register moves are conflict-free (no later arg reads a reg
@@ -412,6 +411,7 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
         int stage_int[6];
         int stage_fp[8];
         bool stage_f32[8];
+        int32_t stack_off = 0;
         for (uint32_t k = 0; k < n_args; k++) {
             Node *an = &g_cf.nodes[arg_nodes[k]];
             bool afp  = (an->flags & FLAG_FLOAT) != 0;
@@ -419,21 +419,29 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
             int  ridx = an->aux; /* full index: args past the 8th live in the outgoing area */
             if (afp) {
                 int xm = load_xfp(an->in0, 0);
-                int32_t soff = (int32_t)(s_stage_base + 48u + (uint32_t)ridx * 8u);
+                int32_t soff;
+                if (ridx < 8) {
+                    soff = (int32_t)(s_stage_base + 48u) + ridx * 8;
+                    stage_fp[ridx] = soff;
+                    stage_f32[ridx] = af32;
+                    if (ridx + 1 > n_fp) n_fp = ridx + 1;
+                } else {
+                    soff = stack_off;
+                    stack_off += 8;
+                }
                 eb(0xF2); rex(false, xm, 0, X_RSP); eb(0x0F); eb(0x11); modrm_mem(xm, X_RSP, -1, 0, soff);
-                if (ridx < 8) { stage_fp[ridx] = soff; stage_f32[ridx] = af32; if (ridx + 1 > n_fp) n_fp = ridx + 1; }
             } else {
                 int r = load_xint(an->in0, X_RAX);
+                int32_t soff;
                 if (ridx < 6) {
-                    int32_t soff = (int32_t)(s_stage_base + (uint32_t)ridx * 8u);
-                    rex(true, r, 0, X_RSP); eb(0x89); modrm_mem(r, X_RSP, -1, 0, soff);
+                    soff = (int32_t)s_stage_base + ridx * 8;
                     stage_int[ridx] = soff;
                     if (ridx + 1 > n_int) n_int = ridx + 1;
                 } else {
-                    /* SysV AMD64 stack argument 6+ lives at [rsp + (ridx-6)*8] */
-                    int32_t soff = (ridx - 6) * 8;
-                    rex(true, r, 0, X_RSP); eb(0x89); modrm_mem(r, X_RSP, -1, 0, soff);
+                    soff = stack_off;
+                    stack_off += 8;
                 }
+                rex(true, r, 0, X_RSP); eb(0x89); modrm_mem(r, X_RSP, -1, 0, soff);
             }
         }
         /* Load staged args cleanly into ABI registers */
@@ -501,48 +509,42 @@ static void emit_one_core_x64(IPCore *core) {
     cur = (cur + 15) & ~15;
     s_local_mem_off = cur + (int32_t)core->local_mem_bytes;
     cur += (int32_t)core->local_mem_bytes;
-    /* Sixteen slots to stage incoming integer parameters before moving them to
-     * their PnR destinations.  The destinations are allocatable registers
-     * (r8/r9/rsi/rdi/...) that are also incoming argument registers, so a
-     * straight sequential copy can overwrite a parameter that has not been
-     * read yet (e.g. path in rdi clobbering ny in r8). */
+    /* Incoming GPRs can overlap PnR destinations, so stage the integer parameters. */
+    int n_int_params = 0;
+    for (uint8_t p = 0; p < core->num_params; p++) {
+        if (!core->flop_is_fp[p]) n_int_params++;
+    }
     s_param_off = cur + 8;
-    cur += 16 * 8;
+    cur += n_int_params * 8;
 
     /* Size the outgoing-call area from the arguments this core actually passes.
      * The old fixed 160 bytes assumed at most 4 stack arguments: a call with 10
      * or more integer arguments overwrote its own staging area and crashed.
      * Layout, bottom of stack upwards: stack args [0, S), int staging [S, S+48),
      * fp staging [S+48, S+48+F), indirect-target slot, all 16-aligned. */
-    uint32_t max_stack_ext = 0, max_fp_ridx = 0;
+    uint32_t max_stack_ext = 0, stack_ext = 0;
     for (uint32_t ni = core->start_node; ni < core->end_node; ni++) {
         const Node *an = &g_cf.nodes[ni];
-        if (an->op != OP_ARG) continue;
-        if (an->flags & FLAG_FLOAT) {
-            if (an->aux > max_fp_ridx) max_fp_ridx = an->aux;
-        } else if (an->aux >= 6u) {
-            uint32_t ext = (an->aux - 6u + 1u) * 8u;
-            if (ext > max_stack_ext) max_stack_ext = ext;
+        if (an->flags & FLAG_DEAD) continue;
+        if (an->op == OP_ARG) {
+            if (an->aux >= ((an->flags & FLAG_FLOAT) ? 8u : 6u)) stack_ext += 8;
+        } else if (an->op == OP_CORE_CALL || an->op == OP_EXTERN_CALL ||
+                   an->op == OP_CORE_TAIL || an->op == OP_CALL_IND) {
+            if (stack_ext > max_stack_ext) max_stack_ext = stack_ext;
+            stack_ext = 0;
         }
     }
-    uint32_t fp_extent = ((max_fp_ridx + 1u) * 8u + 7u) & ~7u;   /* covers staged xmm args */
-    if (fp_extent < 64u) fp_extent = 64u;
     s_stage_base   = (max_stack_ext + 15u) & ~15u;
-    s_indirect_off = s_stage_base + 48u + fp_extent;
+    s_indirect_off = s_stage_base + 48u + 64u;
     uint32_t call_stage = (core->has_calls || g_cf.stat_tail_calls > 0)
                         ? ((s_indirect_off + 8u + 15u) & ~15u) : 0u;
     uint32_t total_below_rbp = (uint32_t)cur + call_stage;
     total_below_rbp = (total_below_rbp + 15u) & ~15u;
     s_sub_rsp = total_below_rbp - (uint32_t)(s_n_int_saved * 8);
 
-    /* Frameless leaf fast path when no calls, no stack memory, no spills, no extra flops, and <=6 int params */
-    int n_int_params = 0;
-    for (uint8_t p = 0; p < core->num_params; p++) {
-        if (!core->flop_is_fp[p]) n_int_params++;
-    }
     bool frameless = (!core->has_calls && g_cf.stat_tail_calls == 0 &&
                       core->local_mem_bytes == 0 && core->num_spills == 0 &&
-                      core->num_extra_flops == 0 && n_int_params == 0);
+                      core->num_extra_flops == 0 && n_int_params == 0 && core->num_params <= 8);
 
     /* ---- Prologue ---- */
     if (!frameless) {
@@ -567,11 +569,16 @@ static void emit_one_core_x64(IPCore *core) {
      * that has not been read yet (observed as `ny` in r8 being overwritten by
      * `path` in rdi).  Copy FP params in REVERSE order because destinations
      * xmm4..xmm11 > sources xmm0..xmm7. */
-    int int_arg = 0, fp_total = 0;
-    uint8_t fp_param_idx[16];
+    int int_arg = 0, fp_total = 0, stack_arg = 16;
+    uint8_t fp_param_idx[MAX_CALL_ARGS];
+    int32_t fp_stack_off[MAX_CALL_ARGS];
 
     for (uint8_t p = 0; p < core->num_params; p++) {
         if (core->flop_is_fp[p]) {
+            if (fp_total >= 8) {
+                fp_stack_off[fp_total] = stack_arg;
+                stack_arg += 8;
+            }
             fp_param_idx[fp_total++] = p;
             continue;
         }
@@ -579,7 +586,8 @@ static void emit_one_core_x64(IPCore *core) {
             x_str_rbp(X64_ARG_GPR[int_arg], s_param_off + int_arg * 8);
         } else {
             rex(true, X_RAX, 0, X_RBP); eb(0x8B);
-            modrm_mem(X_RAX, X_RBP, -1, 0, 16 + (int_arg - 6) * 8);
+            modrm_mem(X_RAX, X_RBP, -1, 0, stack_arg);
+            stack_arg += 8;
             x_str_rbp(X_RAX, s_param_off + int_arg * 8);
         }
         int_arg++;
@@ -598,14 +606,17 @@ static void emit_one_core_x64(IPCore *core) {
         }
         int_arg++;
     }
-    for (int fi = fp_total - 1; fi >= 0; fi--) {
+    int fp_regs = fp_total < 8 ? fp_total : 8;
+    for (int i = 0; i < fp_total; i++) {
+        int fi = i < fp_regs ? fp_regs - i - 1 : i;
         uint8_t p = fp_param_idx[fi];
         uint8_t phys = core->flop_phys[p];
-        if (phys != REG_SPILLED && phys != REG_NONE) {
-            x_movsd_rr(REG_FP_NUM(phys), fi, core->flop_is_f32[p] != 0);
-        } else {
-            x_str_xmm_rbp(fi, s_extra_flop_off + (int32_t)core->flop_spill_idx[p] * 8);
-        }
+        bool spill = phys == REG_SPILLED || phys == REG_NONE;
+        int dst = spill ? 0 : REG_FP_NUM(phys);
+        if (fi >= 8) x_ldr_xmm_rbp(dst, -fp_stack_off[fi]);
+        else if (!spill) x_movsd_rr(dst, fi, core->flop_is_f32[p] != 0);
+        if (spill)
+            x_str_xmm_rbp(fi < 8 ? fi : dst, s_extra_flop_off + (int32_t)core->flop_spill_idx[p] * 8);
     }
 
     s_epi_lbl = g_cf.label_count++;

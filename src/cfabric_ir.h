@@ -36,12 +36,7 @@
 #define MAX_STRUCTS       2048      /* Up to 2048 struct/union definitions */
 #define MAX_TYPEDEFS      4096       /* Up to 4096 typedef aliases */
 #define CF_IDENT_SIZE     256        /* Identifier bytes, including the terminator */
-#define MAX_CALL_ARGS     64        /* Arguments per call.  The emitters place
-                                     * args past the 8th in the caller's outgoing
-                                     * stack area, so the ceiling is the synth-side
-                                     * scratch arrays, not the ABI.  (C99's minimum
-                                     * translation limit is 127; function *parameter*
-                                     * lists remain capped at 16 -- see below.) */
+#define MAX_CALL_ARGS     127       /* C99 minimum for arguments and parameters */
 #define MAX_MACROS        4096       /* Up to 4096 #define object-like macros */
 
 /* Is the *host ABI* Darwin?  Emitted code follows the host it will run on, and
@@ -408,10 +403,10 @@ enum NetOp {
     OP_BR_CMP_IMM,    /* if (in0 <aux:CC> (int16_t)next) goto label[imm] */
     OP_BR_FCMP,       /* if (fp in0 <aux:CC> in1) goto label[imm] */
     OP_ARG,           /* in0 = val, aux = reg_idx, next = vararg_slot(0xFFFF if fixed), flags = FLOAT/F32 */
-    OP_CORE_CALL,     /* imm = core_id, aux = (nfp<<4)|nint, next = nvarargs */
-    OP_CORE_TAIL,     /* imm = core_id, aux = (nfp<<4)|nint */
-    OP_EXTERN_CALL,   /* imm = extern_id, aux = (nfp<<4)|nint, next = nvarargs */
-    OP_CALL_IND,      /* in0 = fn ptr wire, aux = (nfp<<4)|nint, next = nvarargs */
+    OP_CORE_CALL,     /* imm = core_id, aux = nargs, next = nvarargs */
+    OP_CORE_TAIL,     /* imm = core_id, aux = nargs */
+    OP_EXTERN_CALL,   /* imm = extern_id, aux = nargs, next = nvarargs */
+    OP_CALL_IND,      /* in0 = fn ptr wire, aux = nargs, next = nvarargs */
     OP_RET,           /* in0 = return wire or WIRE_NONE */
     OP_VA_BASE,       /* aux = enum VaArea; imm = bytes past the start of that area */
 
@@ -498,7 +493,7 @@ enum AtomicOrder {
 
 typedef struct {
     CType   ret_type;
-    CType   param_types[16];
+    CType   param_types[MAX_CALL_ARGS];
     uint8_t num_params;
     uint8_t is_variadic;
 } FnSig;
@@ -579,7 +574,7 @@ enum VaArea { VA_STACK, VA_GR_TOP, VA_VR_TOP };
 typedef struct {
     char     name[CF_IDENT_SIZE];
     CType    ret_type;          /* is_var: the variable's type */
-    CType    param_types[16];
+    CType    param_types[MAX_CALL_ARGS];
     uint8_t  num_params;
     uint8_t  is_variadic;
     uint8_t  is_var;            /* 1 = extern *variable*, 0 = function */
@@ -595,7 +590,7 @@ typedef struct {
 typedef struct {
     char     name[CF_IDENT_SIZE];
     CType    ret_type;
-    CType    param_types[16];
+    CType    param_types[MAX_CALL_ARGS];
     uint8_t  num_params;
     uint8_t  is_defined;
     uint8_t  has_calls;
@@ -611,7 +606,7 @@ typedef struct {
     uint8_t  label_addresses;
     uint8_t  visibility;
     uint32_t local_mem_bytes;  /* Stack bytes for &local, local arrays & structs */
-    uint32_t quad_param_off[16];
+    uint32_t quad_param_off[MAX_CALL_ARGS];
     uint32_t jit_offset;       /* Byte offset of prologue in jit_buf */
     uint32_t body_offset;      /* Byte offset right after prologue for tail-call */
     /* Per-slot FP/F32 metadata & PnR-assigned Flip-Flop physical locations */

@@ -173,8 +173,7 @@ because PnR assigns physical registers per slot after all functions are synthesi
 | Fields per struct | 64 | |
 | Enum constants | 2,048 | per translation unit |
 | Function-pointer signatures | 128 | per translation unit; `fn_sig` is a `uint8_t`, so 254 is the ceiling |
-| **Arguments per call** | **64** | arm64/x86-64: args past the 8th (integer) live in the caller's outgoing stack area, sized per function. The old limit was 16, and the x86-64 emitter silently dropped arguments past 16 and crashed past 10 (fixed). wasm: capped by the host import arity (diagnosed cleanly). |
-| Parameters per function | 16 | a declared parameter list beyond 16 is rejected with a diagnostic (C99's minimum is 127) |
+| Arguments per call and parameters per function | 127 | Native emitters pass overflow arguments on the caller's stack. |
 | Link symbols / relocations | 8,192 / 16,384 | whole program, `--link` mode |
 
 Two of these interact in a way worth knowing: a large `switch` where every `case`

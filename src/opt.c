@@ -1313,8 +1313,8 @@ static bool inline_into_core(uint32_t caller_id) {
             }
 
             /* Check if caller arguments for read-only params are direct FFLOP_RD or OP_CONST wires! */
-            int reuse_caller_slot[16];
-            int reuse_const_node[16];
+            int reuse_caller_slot[MAX_CALL_ARGS];
+            int reuse_const_node[MAX_CALL_ARGS];
             uint32_t new_int_slots = 0, new_slots_total = 0;
             uint8_t pi = 0, pf = 0;
             for (uint8_t p = 0; p < cal->num_params; p++) {
@@ -1326,7 +1326,7 @@ static bool inline_into_core(uint32_t caller_id) {
                     for (uint32_t a = 0; a < n_pending; a++) {
                         const Node *an = &g_cf.nodes[pending_args[a]];
                         bool afp = (an->flags & FLAG_FLOAT) != 0;
-                        if (afp == pfp && (an->aux & 0x0F) == want_ridx) {
+                        if (afp == pfp && (an->aux & ~ARG_QUAD) == want_ridx) {
                             const Node *src = &g_cf.nodes[an->in0];
                             if (src->op == OP_FFLOP_RD) {
                                 reuse_caller_slot[p] = src->imm;
@@ -1407,7 +1407,7 @@ static bool inline_into_core(uint32_t caller_id) {
                     for (uint32_t a = 0; a < n_pending; a++) {
                         const Node *an = &g_cf.nodes[pending_args[a]];
                         bool afp = (an->flags & FLAG_FLOAT) != 0;
-                        if (afp == pfp && (an->aux & 0x0F) == want_ridx) {
+                        if (afp == pfp && (an->aux & ~ARG_QUAD) == want_ridx) {
                             arg_wire = s_caller_map[an->in0];
                             break;
                         }
@@ -3540,7 +3540,7 @@ static bool pass_tail_accum_loop(uint32_t cid) {
             for (uint32_t k = sites[hit].arg_start; k < sites[hit].call_pos; k++) {
                 const Node *an = &g_cf.nodes[k];
                 if (!(an->flags & FLAG_DEAD) && an->op == OP_ARG) {
-                    uint8_t ridx = an->aux & 0x0F;
+                    uint8_t ridx = an->aux & ~ARG_QUAD;
                     /* Find param slot corresponding to integer/fp ridx */
                     uint8_t pi = 0, pf = 0;
                     bool afp = (an->flags & FLAG_FLOAT) != 0;
