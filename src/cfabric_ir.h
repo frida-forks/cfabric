@@ -542,6 +542,8 @@ typedef struct {
     StructField *fields;
 } StructDef;
 
+enum SymbolVisibility { VIS_UNSET, VIS_DEFAULT, VIS_HIDDEN, VIS_PROTECTED, VIS_INTERNAL };
+
 typedef struct {
     char     name[48];
     CType    type;
@@ -551,6 +553,7 @@ typedef struct {
     uint8_t  is_static;    /* file-scope `static`: not a link-visible symbol */
     uint16_t replacement; /* object mode: canonical definition index + 1 */
     uint8_t  alignment;   /* zero uses the natural type alignment */
+    uint8_t  visibility;
 } GlobalVar;
 
 enum GlobalInitKind {
@@ -574,6 +577,7 @@ typedef struct {
     uint8_t  num_params;
     uint8_t  is_variadic;
     uint8_t  is_var;            /* 1 = extern *variable*, 0 = function */
+    uint8_t  visibility;
     void    *resolved_addr;     /* dlsym(name); for a var, the object's address */
 } ExternFn;
 
@@ -599,7 +603,7 @@ typedef struct {
     uint8_t  is_variadic;      /* 1 if defined with `...` (va_start is legal) */
     uint8_t  uses_va_start;
     uint8_t  label_addresses;
-    uint8_t  pad;
+    uint8_t  visibility;
     uint32_t local_mem_bytes;  /* Stack bytes for &local, local arrays & structs */
     uint32_t jit_offset;       /* Byte offset of prologue in jit_buf */
     uint32_t body_offset;      /* Byte offset right after prologue for tail-call */
@@ -715,7 +719,7 @@ static inline uint32_t cf_global_definition(uint32_t id) {
 }
 
 static inline bool cf_preemptible_function(const IPCore *core) {
-    return (g_cf.cli_flags & CLI_HOSTED_OBJ) && !core->is_static;
+    return (g_cf.cli_flags & CLI_HOSTED_OBJ) && !core->is_static && core->visibility <= VIS_DEFAULT;
 }
 
 /* --- Cross-Module Pipeline Entry Points --- */

@@ -774,8 +774,28 @@ static int64_t parse_const_expr(void) {
  * ============================================================================ */
 typedef struct {
     uint8_t alignment;
+    uint8_t visibility;
     bool packed;
 } DeclAttributes;
+
+static uint8_t merge_visibility(uint8_t old, uint8_t next) {
+    if (old && next && old != next) cf_die((int)cur_line(), "conflicting visibility attributes");
+    return next ? next : old;
+}
+
+static uint8_t parse_visibility(void) {
+    expect_tok(TOK_LPAREN, "'(' after visibility");
+    if (peek_kind() != TOK_STR) cf_die((int)cur_line(), "visibility expects a string");
+    CfStr name = cf_str(g_cf.str_pool + cur_tok()->val, cur_tok()->len);
+    s_pos++;
+    expect_tok(TOK_RPAREN, "')' after visibility");
+    if (cf_str_eq(name, CF_STR_LIT("default"))) return VIS_DEFAULT;
+    if (cf_str_eq(name, CF_STR_LIT("hidden"))) return VIS_HIDDEN;
+    if (cf_str_eq(name, CF_STR_LIT("protected"))) return VIS_PROTECTED;
+    if (cf_str_eq(name, CF_STR_LIT("internal"))) return VIS_INTERNAL;
+    cf_die((int)cur_line(), "unknown visibility '%.*s'", CF_STR_FMT(name));
+    return VIS_UNSET;
+}
 
 static bool is_attribute(const Token *tok) {
     return tok_is_ident_eq(tok, CF_STR_LIT("__attribute__")) ||
@@ -803,6 +823,8 @@ static void parse_attributes(DeclAttributes *attrs) {
                 if (value > attrs->alignment) attrs->alignment = (uint8_t)value;
             } else if (cf_str_eq(name, CF_STR_LIT("packed")) && attrs) {
                 attrs->packed = true;
+            } else if (cf_str_eq(name, CF_STR_LIT("visibility")) && attrs) {
+                attrs->visibility = merge_visibility(attrs->visibility, parse_visibility());
             } else if (cf_str_eq(name, CF_STR_LIT("unused")) ||
                        cf_str_eq(name, CF_STR_LIT("deprecated")) ||
                        cf_str_eq(name, CF_STR_LIT("warn_unused_result")) ||
@@ -3466,7 +3488,7 @@ static void add_local_var(CfStr name, CType ty, bool has_init, uint8_t alignment
 /* Register (or refresh) an extern *object*: `extern int x;`.  Its address
  * comes from dlsym at run time (or from the link symbol table), and uses of the
  * name load/store at the object's real type. */
-static void register_extern_var(CfStr name, CType ty) {
+static void register_extern_var(CfStr name, CType ty, uint8_t visibility) {
     int eid = find_symbol(SYM_EXTERN, name);
     if (eid < 0) {
         if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
@@ -3477,6 +3499,7 @@ static void register_extern_var(CfStr name, CType ty) {
     }
     g_cf.externs[eid].is_var   = 1;
     g_cf.externs[eid].ret_type = ty;
+    g_cf.externs[eid].visibility = merge_visibility(g_cf.externs[eid].visibility, visibility);
 }
 
 static void synth_local_decl(void) {
@@ -3523,10 +3546,11 @@ static void synth_local_decl(void) {
                         }
                     }
                     parse_attributes(&attrs);
-                    register_extern_var(name, ty);
+                    register_extern_var(name, ty, attrs.visibility);
                     if (peek_kind() != TOK_COMMA) break;
                     s_pos++;
                     ty = base;
+                    attrs = common;
                     parse_pointer_stars(&ty);
                     if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected extern name");
                     name = tok_name(cur_tok());
@@ -3540,7 +3564,7 @@ static void synth_local_decl(void) {
              * it in the extern table so calls resolve by name. */
             if (peek_kind() == TOK_LPAREN || is_function_type(ty)) {
                 FnSig sig = parse_fn_parameters(ty, NULL);
-                parse_attributes(NULL);
+                parse_attributes(&attrs);
                 expect_tok(TOK_SEMI, "';' after extern declaration");
                 int eid = find_symbol(SYM_EXTERN, name);
                 if (eid < 0) {
@@ -3553,6 +3577,7 @@ static void synth_local_decl(void) {
                 g_cf.externs[eid].ret_type   = sig.ret_type;
                 g_cf.externs[eid].num_params = sig.num_params;
                 g_cf.externs[eid].is_variadic = sig.is_variadic;
+                g_cf.externs[eid].visibility = merge_visibility(g_cf.externs[eid].visibility, attrs.visibility);
                 memcpy(g_cf.externs[eid].param_types, sig.param_types,
                        sig.num_params * sizeof(sig.param_types[0]));
                 return;
@@ -7054,7 +7079,7 @@ void cf_synth_program(void) {
             const CType *ptypes = sig.param_types;
             uint8_t nparams = sig.num_params;
             bool is_va = sig.is_variadic;
-            parse_attributes(NULL);
+            parse_attributes(&attrs);
 
             if (peek_kind() == TOK_SEMI) {
                 s_pos++;
@@ -7067,11 +7092,13 @@ void cf_synth_program(void) {
                         sym_index_add(SYM_EXTERN, eid, name);
                     }
                     ExternFn *ef = &g_cf.externs[eid];
+                    uint8_t visibility = merge_visibility(ef->visibility, attrs.visibility);
                     memset(ef, 0, sizeof(*ef));
                     cf_str_terminate(ef->name, name);
                     ef->ret_type    = ty;
                     ef->num_params  = nparams;
                     ef->is_variadic = is_va ? 1 : 0;
+                    ef->visibility = visibility;
                     for (uint8_t i = 0; i < nparams; i++) ef->param_types[i] = ptypes[i];
                 } else {
                     /* Forward declaration of internal function */
@@ -7093,6 +7120,9 @@ void cf_synth_program(void) {
             } else if (peek_kind() == TOK_LBRACE) {
                 int cid = find_symbol(SYM_CORE, name);
                 bool internal = is_stat || (cid >= 0 && g_cf.cores[cid].is_static);
+                int eid = find_symbol(SYM_EXTERN, name);
+                uint8_t visibility = merge_visibility(eid >= 0 ? g_cf.externs[eid].visibility : 0,
+                                                      attrs.visibility);
                 if (cid < 0) {
                     if (g_cf.core_count >= MAX_CORES) cf_die((int)cur_line(), "too many functions");
                     cid = (int)g_cf.core_count++;
@@ -7106,6 +7136,7 @@ void cf_synth_program(void) {
                 c->is_variadic = is_va ? 1 : 0;
                 c->is_defined  = 1;
                 c->is_static  = internal;
+                c->visibility = visibility;
                 for (uint8_t i = 0; i < nparams; i++) c->param_types[i] = ptypes[i];
 
                 if (cf_str_eq(name, CF_STR_LIT("main")) || cf_str_eq(name, CF_STR_LIT("kmain"))) {
@@ -7154,7 +7185,7 @@ void cf_synth_program(void) {
              * not reserve arena space for it: register it as an extern and
              * load the real object through dlsym at each use site. */
             if (is_ext && peek_kind() != TOK_ASSIGN) {
-                register_extern_var(name, ty);
+                register_extern_var(name, ty, attrs.visibility);
                 if (peek_kind() == TOK_COMMA) {
                     s_pos++;
                     ty = base;
@@ -7174,6 +7205,11 @@ void cf_synth_program(void) {
             CfStr global_name = cf_str_clip(name, SHORT_NAME_MAX);
             bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
             int prior = object ? find_symbol(SYM_GLOBAL, global_name) : -1;
+            int decl = find_symbol(SYM_EXTERN, global_name);
+            gv->visibility = merge_visibility(decl >= 0 ? g_cf.externs[decl].visibility : 0,
+                                               attrs.visibility);
+            if (prior >= 0)
+                gv->visibility = merge_visibility(g_cf.globals[prior].visibility, gv->visibility);
             cf_str_terminate(gv->name, global_name);
             sym_index_add(SYM_GLOBAL, gi, global_name);
             gv->is_static = is_stat ? 1 : 0;
@@ -7210,6 +7246,7 @@ void cf_synth_program(void) {
                 else {
                     gv->replacement = (uint16_t)(prior + 1);
                     prev->alignment = gv->alignment;
+                    prev->visibility = gv->visibility;
                 }
             }
 

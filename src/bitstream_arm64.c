@@ -1684,6 +1684,14 @@ static const char *object_global_name(uint32_t id, char local[32]) {
     return local;
 }
 
+static void write_visibility(FILE *out, const char *name, uint8_t visibility) {
+    static const char *const directive[] = {
+        [VIS_HIDDEN] = "hidden", [VIS_PROTECTED] = "protected", [VIS_INTERNAL] = "internal",
+    };
+    if (visibility > VIS_DEFAULT)
+        fprintf(out, "\t.%s %s\n", directive[visibility], name);
+}
+
 static uint32_t write_reloc(FILE *out, const ArmReloc *addr) {
     unsigned rd = addr->reg;
     unsigned id = addr->target;
@@ -1704,7 +1712,11 @@ static uint32_t write_reloc(FILE *out, const ArmReloc *addr) {
     uint32_t offset = 0;
     bool got = true;
     switch (addr->kind) {
-    case RELOC_EXTERN: label = g_cf.externs[id].name; break;
+    case RELOC_EXTERN:
+        label = g_cf.externs[id].name;
+        write_visibility(out, label, g_cf.externs[id].visibility);
+        got = g_cf.externs[id].visibility <= VIS_DEFAULT;
+        break;
     case RELOC_PUBLIC_CORE: label = g_cf.cores[id].name; break;
     case RELOC_LABEL:
         label = ".Lcf_code";
@@ -1713,7 +1725,7 @@ static uint32_t write_reloc(FILE *out, const ArmReloc *addr) {
         break;
     case RELOC_GLOBAL:
         label = object_global_name(id, local);
-        got = !g_cf.globals[id].is_static;
+        got = !g_cf.globals[id].is_static && g_cf.globals[id].visibility <= VIS_DEFAULT;
         break;
     default:
         label = addr->kind == RELOC_DATA ? ".Lcf_data" :
@@ -1746,7 +1758,10 @@ static void write_pointer_init(FILE *out, const GlobalInit *init) {
         }
         break;
     case INIT_GLOBAL: label = object_global_name(cf_global_definition(id), local); break;
-    case INIT_EXTERN: label = g_cf.externs[id].name; break;
+    case INIT_EXTERN:
+        label = g_cf.externs[id].name;
+        write_visibility(out, label, g_cf.externs[id].visibility);
+        break;
     case INIT_LABEL: label = ".Lcf_code"; addend = s_lbl_off[id]; break;
     default: label = ".Lcf_strings"; break;
     }
@@ -1793,7 +1808,10 @@ static bool write_object_globals(FILE *out) {
         char local[32];
         const char *name = object_global_name((uint32_t)(var - g_cf.globals), local);
         fputs(next < count && ordered[next]->data_off < end ? "\t.data\n" : "\t.bss\n", out);
-        if (!var->is_static) fprintf(out, "\t.globl %s\n", name);
+        if (!var->is_static) {
+            fprintf(out, "\t.globl %s\n", name);
+            write_visibility(out, name, var->visibility);
+        }
         fprintf(out, "\t.balign %u\n\t.type %s, %%object\n%s:\n",
                 var->alignment ? (unsigned)var->alignment : cf_type_align(var->type), name, name);
 
@@ -1842,6 +1860,7 @@ bool cf_arm64_write_hosted_asm(FILE *out) {
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
         const IPCore *core = &g_cf.cores[i];
         if (object ? (!core->is_defined || core->is_static) : (i != (uint32_t)g_cf.main_core_id)) continue;
+        write_visibility(out, core->name, core->visibility);
         fprintf(out, "\t.globl %s\n\t.type %s, %%function\n\t.set %s, .Lcf_code+%u\n",
                 core->name, core->name, core->name, core->jit_offset);
     }

@@ -88,8 +88,8 @@ def test_native_object(td):
             int exported = 9;
             #endif
             int exported;
-            extern int external;
-            int extra(void);
+            extern int external __attribute__((visibility("hidden")));
+            int extra(void) __attribute__((visibility("protected")));
             static int hidden = 4;
             static int table[] = {6, 7};
             static int *cell = &table[1];
@@ -106,7 +106,11 @@ def test_native_object(td):
                        *remote + extra() + values[0] + values[2] + visits++;
             }
         """,
-        "data.c": "int external = 5;\nint extra(void) { return external; }\n",
+        "data.c": """
+            __attribute__((visibility("hidden"))) int external = 5;
+            int extra(void) __attribute__((visibility("protected")));
+            int extra(void) { return external; }
+        """,
         "host.c": """
             int drive(int);
             extern int exported;
@@ -150,6 +154,10 @@ def test_native_object(td):
     r = run([CF, "-shared", "-Wl,-z,defs", "library part.o", "-o", "libcfobject.so"], cwd=td)
     if r.returncode == 0 or run(["./shared-host"], cwd=td).returncode != 0:
         print("  [FAIL] failed -shared link did not preserve the published library")
+        return False
+    r = run(["nm", "-D", "--defined-only", "libcfobject.so"], cwd=td)
+    if r.returncode or not r.stdout.split() or "external" in r.stdout.split() or "extra" not in r.stdout.split():
+        print(f"  [FAIL] shared symbol visibility: {r.stdout!r} {r.stderr!r}")
         return False
     print("  [PASS] -c and -shared produce working archives and shared libraries")
     return True
