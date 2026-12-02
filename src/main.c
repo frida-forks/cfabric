@@ -708,7 +708,7 @@ int main(int argc, char **argv) {
     cf_compile_pipeline(source);
     cf_set_par_threads(g_cf.par_threads);
 
-    if (g_cf.cli_flags & CLI_DUMP_NETLIST) cf_netlist_dump(stderr, NULL);
+    if ((g_cf.cli_flags & CLI_DUMP_NETLIST) && !cf_batches_object_ir()) cf_netlist_dump(stderr, NULL);
     if ((g_cf.cli_flags & CLI_DUMP_DISASM) && !(g_cf.cli_flags & CLI_VERILOG) &&
         g_cf.target_arch != ARCH_WASM) dump_disasm();
 

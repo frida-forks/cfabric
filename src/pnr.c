@@ -855,7 +855,6 @@ static void pnr_one_core(IPCore *core, int target_arch) {
 void cf_pnr_allocate(int target_arch) {
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
-        if (!core->is_defined) continue;
-        pnr_one_core(core, target_arch);
+        if (cf_core_has_body(core)) pnr_one_core(core, target_arch);
     }
 }

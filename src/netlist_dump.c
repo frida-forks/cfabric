@@ -72,7 +72,7 @@ void cf_netlist_dump(FILE *f, const char *tu_label) {
         fprintf(f, "=== TU: %s ===\n", tu_label);
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         const IPCore *core = &g_cf.cores[c];
-        if (!core->is_defined) continue;
+        if (!cf_core_has_body(core)) continue;
         fprintf(f, "=== IP Core: %s (int_flops=%u fp_flops=%u spills=%u stack=%uB) ===\n",
                 core->name, core->num_int_flops, core->num_fp_flops, core->num_spills,
                 core->local_mem_bytes);

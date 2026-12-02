@@ -789,6 +789,20 @@ int cf_compile_pipeline(const char *src) {
     if (trace_step) fprintf(stderr, "[step] synth\n");
     cf_synth_program();
     int64_t t_synth = cf_now_ns();
+    if (cf_batches_object_ir()) {
+        cf_fabric_write_enable();
+        cf_arm64_emit_start();
+        while (cf_load_object_batch()) {
+            cf_opt_netlist();
+            cf_pnr_allocate(ARCH_ARM64);
+            if (g_cf.cli_flags & CLI_DUMP_NETLIST) cf_netlist_dump(stderr, NULL);
+            cf_arm64_emit_batch();
+        }
+        cf_arm64_emit_finish();
+        cf_fabric_exec_enable();
+        g_cf.compile_ns = cf_now_ns() - t0;
+        return 0;
+    }
     if (trace_step) fprintf(stderr, "[step] opt\n");
     cf_opt_netlist();
     int64_t t_opt = cf_now_ns();

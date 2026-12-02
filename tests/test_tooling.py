@@ -147,6 +147,17 @@ def test_native_object(td):
     sources["library.c"] += "".join(
         f"static inline int unused_{i}(int x) {{ {unused_body} return x; }}\n"
         for i in range(1100))
+    batch_names = ["first", "second", "third", "fourth"]
+    batch_body = "    *value = increment(*value);\n" * 4800
+    sources["batches.c"] = (
+        "static int increment(int n) { return n + 1; }\n" +
+        "".join(f"static int {name}(int *value);\n" for name in batch_names) +
+        "".join(f"static int {name}(int *value) {{\n{batch_body}    return {following};\n}}\n"
+                for name, following in zip(batch_names, ["second(value)", "third(value)",
+                                                         "fourth(value)", "increment(*value)"])) +
+        "static int (*entry)(int *) = first;\n"
+        "int main(void) { int value = 5; return entry(&value) != 19206 || value != 19205; }\n"
+    )
     for path, source in sources.items():
         with open(os.path.join(td, path), "w") as f:
             f.write(source)
@@ -156,6 +167,9 @@ def test_native_object(td):
         [CF, "-std=gnu99", "-Wall", "-Wwrite-strings", "-Wmissing-prototypes", "-g", "-O2", "-MMD",
          "library.c", "-fvisibility=hidden", "-fPIC", "-c", "-o", "library part.o"],
         [CF, "-c", "data.c"],
+        [CF, "-c", "batches.c"],
+        [CF, "batches.o", "-o", "large-hosted"],
+        ["./large-hosted"],
         [CF, "-shared", "-Wl,-z,defs,-z,text", "-o", "libcfobject.so", "library part.o", "data.o"],
         ["cc", "-o", "shared-host", "host.c", *shared],
         ["./shared-host"],

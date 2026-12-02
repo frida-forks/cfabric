@@ -35,7 +35,8 @@ static uint32_t s_off;
  * point refreshes it so library mode (where jit_buf is an advanced cursor)
  * cannot write past the end of the mmap. */
 static uint32_t s_end = JIT_BUF_SIZE;
-static ArmFixup s_fixups[MAX_FIXUPS];
+static ArmFixup *s_fixups;
+static size_t s_fix_capacity;
 static uint32_t s_fix_cnt;
 static uint32_t s_lbl_off[MAX_LABELS];
 static uint64_t s_fp_pool[ARM_FP_POOL_MAX];
@@ -113,12 +114,19 @@ static inline void emit32(uint32_t insn) {
     s_off += 4;
 }
 
+static void record_fixup(uint32_t offset, uint32_t kind, uint32_t target_id) {
+    if (s_fix_cnt == s_fix_capacity) {
+        size_t capacity = s_fix_capacity ? 2 * s_fix_capacity : 1024;
+        ArmFixup *fixups = realloc(s_fixups, capacity * sizeof(*fixups));
+        if (!fixups) cf_die(0, "cannot grow ARM64 fixup table");
+        s_fixups = fixups;
+        s_fix_capacity = capacity;
+    }
+    s_fixups[s_fix_cnt++] = (ArmFixup){offset, kind, target_id};
+}
+
 static void add_fixup(uint32_t kind, uint32_t target_id) {
-    if (s_fix_cnt >= MAX_FIXUPS) cf_die(0, "ARM64 fixup table overflow");
-    s_fixups[s_fix_cnt].patch_off = s_off;
-    s_fixups[s_fix_cnt].kind      = kind;
-    s_fixups[s_fix_cnt].target_id = target_id;
-    s_fix_cnt++;
+    record_fixup(s_off, kind, target_id);
 }
 
 static uint32_t arm64_int_cc(uint8_t cc) {
@@ -1630,30 +1638,32 @@ static void emit_one_core_arm64(IPCore *core) {
     emit32(0xD65F03C0u); /* ret */
 }
 
-void cf_bitstream_emit_arm64(void) {
+static uint32_t s_bm_str_patch;
+
+void cf_arm64_emit_start(void) {
     s_off         = cf_link_active() ? g_cf.jit_base_off : 0;
     s_end         = cf_jit_capacity();
     s_fix_cnt     = 0;
     s_fp_pool_cnt = 0;
     s_reloc_count = 0;
 
-    bool is_bm = (g_cf.cli_flags & CLI_BARE_METAL) != 0;
-    uint32_t bm_main_bl = 0, bm_str_patch = 0;
-
-    if (is_bm) {
-        s_off = cf_bm_arm64_emit_stub(g_cf.jit_buf, &bm_main_bl, &bm_str_patch);
+    if (g_cf.cli_flags & CLI_BARE_METAL) {
+        uint32_t bm_main_bl;
+        s_off = cf_bm_arm64_emit_stub(g_cf.jit_buf, &bm_main_bl, &s_bm_str_patch);
         if (g_cf.main_core_id < 0) cf_die(0, "--bare-metal requires main() or kmain()");
-        s_fixups[s_fix_cnt].patch_off = bm_main_bl;
-        s_fixups[s_fix_cnt].kind      = AFIX_CORE_BL26;
-        s_fixups[s_fix_cnt].target_id = (uint32_t)g_cf.main_core_id;
-        s_fix_cnt++;
+        record_fixup(bm_main_bl, AFIX_CORE_BL26, (uint32_t)g_cf.main_core_id);
     }
+}
 
+void cf_arm64_emit_batch(void) {
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
-        if (!g_cf.cores[c].is_defined) continue;
-        emit_one_core_arm64(&g_cf.cores[c]);
+        IPCore *core = &g_cf.cores[c];
+        if (cf_core_has_body(core)) emit_one_core_arm64(core);
     }
+}
 
+void cf_arm64_emit_finish(void) {
+    bool is_bm = (g_cf.cli_flags & CLI_BARE_METAL) != 0;
     /* Emit 8-byte aligned read-only FP constant pool right after executable code */
     uint32_t fp_pool_base = 0;
     if (s_fp_pool_cnt > 0) {
@@ -1701,7 +1711,7 @@ void cf_bitstream_emit_arm64(void) {
     /* In bare-metal mode, append g_cf.str_pool and patch str_off */
     if (is_bm) {
         uint32_t str_off = s_off;
-        memcpy(g_cf.jit_buf + bm_str_patch, &str_off, 4);
+        memcpy(g_cf.jit_buf + s_bm_str_patch, &str_off, 4);
         if (g_cf.str_used > 0) {
             if (s_off + g_cf.str_used > s_end)
                 cf_die(0, "ARM64 JIT buffer overflow (string pool)");
@@ -1711,6 +1721,12 @@ void cf_bitstream_emit_arm64(void) {
     }
 
     g_cf.jit_len = s_off;
+}
+
+void cf_bitstream_emit_arm64(void) {
+    cf_arm64_emit_start();
+    cf_arm64_emit_batch();
+    cf_arm64_emit_finish();
 }
 
 static const char *object_global_name(uint32_t id, char local[32]) {

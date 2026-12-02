@@ -43,6 +43,8 @@ typedef struct {
     uint32_t body_end;
     bool     reachable;
     CfStr    param_names[16];
+    size_t   ir_offset;
+    uint32_t ir_count;
 } FuncBodyInfo;
 
 typedef struct {
@@ -69,6 +71,9 @@ static uint32_t     s_func_name_literal[MAX_CORES];
 static uint32_t     s_enum_count;
 static FuncBodyInfo s_func_bodies[MAX_CORES];
 static uint32_t     s_func_body_count;
+static Node        *s_object_ir;
+static size_t       s_object_ir_used, s_object_ir_capacity;
+static uint32_t     s_object_ir_next;
 
 /* Per-function synthesis state */
 static uint32_t s_pos;
@@ -7411,6 +7416,54 @@ static void find_object_bodies(void) {
     }
 }
 
+/* Keep 16-bit wire indexes local to each function until it is loaded into a
+ * batch. Calls, labels and native relocations keep their translation-unit IDs. */
+static void save_object_ir(FuncBodyInfo *body) {
+    size_t required = s_object_ir_used + g_cf.node_count;
+    if (required > s_object_ir_capacity) {
+        size_t capacity = s_object_ir_capacity ? s_object_ir_capacity * 2 : 4096;
+        while (capacity < required) capacity *= 2;
+        if (capacity > SIZE_MAX / sizeof(*s_object_ir)) cf_die(0, "object netlist overflow");
+        Node *nodes = realloc(s_object_ir, capacity * sizeof(*nodes));
+        if (!nodes) cf_die(0, "cannot save object netlist");
+        s_object_ir = nodes;
+        s_object_ir_capacity = capacity;
+    }
+    body->ir_offset = s_object_ir_used;
+    body->ir_count = g_cf.node_count;
+    memcpy(s_object_ir + s_object_ir_used, g_cf.nodes, g_cf.node_count * sizeof(*g_cf.nodes));
+    s_object_ir_used = required;
+    g_cf.node_count = 0;
+}
+
+bool cf_load_object_batch(void) {
+    while (s_object_ir_next < s_func_body_count && !s_func_bodies[s_object_ir_next].ir_count)
+        s_object_ir_next++;
+    if (s_object_ir_next == s_func_body_count) return false;
+
+    for (uint32_t c = 0; c < g_cf.core_count; c++)
+        g_cf.cores[c].start_node = g_cf.cores[c].end_node = 0;
+    g_cf.node_count = 0;
+    for (; s_object_ir_next < s_func_body_count; s_object_ir_next++) {
+        const FuncBodyInfo *body = &s_func_bodies[s_object_ir_next];
+        if (!body->ir_count) continue;
+        uint32_t start = g_cf.node_count, end = start + body->ir_count;
+        if (end > MAX_NODES) break;
+        IPCore *core = &g_cf.cores[body->core_id];
+        core->start_node = start;
+        core->end_node = end;
+        for (uint32_t i = 0; i < body->ir_count; i++) {
+            Node node = s_object_ir[body->ir_offset + i];
+            if (node.in0 != WIRE_NONE) node.in0 += (uint16_t)start;
+            if (node.in1 != WIRE_NONE) node.in1 += (uint16_t)start;
+            if (node.in2 != WIRE_NONE) node.in2 += (uint16_t)start;
+            g_cf.nodes[start + i] = node;
+        }
+        g_cf.node_count = end;
+    }
+    return true;
+}
+
 void cf_synth_program(void) {
     s_switch_body      = NULL;
     s_switch_label_count = 0;
@@ -7432,6 +7485,8 @@ void cf_synth_program(void) {
     memset(s_func_name_literal, 0, sizeof(s_func_name_literal));
     s_enum_count       = 0;
     s_func_body_count  = 0;
+    s_object_ir_used   = 0;
+    s_object_ir_next   = 0;
     s_glob_init_count  = 0;
     s_static_literal_count = 0;
     s_cur_core = NULL;
@@ -7556,6 +7611,7 @@ void cf_synth_program(void) {
                 fb->core_id  = cid;
                 fb->body_tok = s_pos;
                 fb->reachable = false;
+                fb->ir_count = 0;
                 memcpy(fb->param_names, pnames, nparams * sizeof(pnames[0]));
 
                 /* Skip balanced { ... } body */
@@ -7710,6 +7766,7 @@ void cf_synth_program(void) {
     }
     /* ---- Pass B: Synthesize every defined IP Core ---- */
     bool compact_object = (g_cf.cli_flags & CLI_HOSTED_OBJ) && !g_cf.par_threads;
+    bool batch_object = cf_batches_object_ir();
     if (compact_object) find_object_bodies();
     for (uint32_t f = 0; f < s_func_body_count; f++) {
         FuncBodyInfo *fb = &s_func_bodies[f];
@@ -7820,6 +7877,8 @@ void cf_synth_program(void) {
             g_cf.label_count = saved_labels;
             g_cf.str_used = saved_strings;
             s_cur_core->is_defined = 0;
+        } else if (batch_object) {
+            save_object_ir(fb);
         }
     }
 

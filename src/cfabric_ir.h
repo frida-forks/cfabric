@@ -630,6 +630,10 @@ typedef struct {
     uint32_t par_unroll_end;
 } IPCore;
 
+static inline bool cf_core_has_body(const IPCore *core) {
+    return core->is_defined && core->start_node < core->end_node;
+}
+
 /* Count a freshly allocated Flip-Flop.  `flop_bank_slot[]` used to record a bank
  * index alongside these counters, but nothing ever read it back -- PnR colours
  * slots by live interval, not by bank -- so the array was 2 KB of write-only
@@ -721,6 +725,10 @@ typedef struct {
 } CFState;
 
 extern CFState g_cf;
+
+static inline bool cf_batches_object_ir(void) {
+    return (g_cf.cli_flags & CLI_HOSTED_OBJ) && g_cf.target_arch == ARCH_ARM64 && !g_cf.par_threads;
+}
 
 static inline uint32_t cf_global_definition(uint32_t id) {
     while (g_cf.globals[id].replacement) id = g_cf.globals[id].replacement - 1;
@@ -872,6 +880,10 @@ void     cf_opt_netlist(void);
 void     cf_pnr_allocate(int target_arch);
 
 void     cf_bitstream_emit_arm64(void);
+void     cf_arm64_emit_start(void);
+void     cf_arm64_emit_batch(void);
+void     cf_arm64_emit_finish(void);
+bool     cf_load_object_batch(void);
 bool     cf_arm64_write_hosted_asm(FILE *out);
 const GlobalInit *cf_global_initializers(uint32_t *count);
 void     cf_bitstream_emit_x64(void);

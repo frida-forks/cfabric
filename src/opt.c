@@ -3649,7 +3649,7 @@ void cf_opt_netlist(void) {
     /* Round 1: Optimize every core so leaf sizes & dead writes are accurate before inlining */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
-        if (!core->is_defined) continue;
+        if (!cf_core_has_body(core)) continue;
         OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
         if (core->label_addresses) {
             /* Address-taken labels keep their identity and can have indirect
@@ -3683,7 +3683,7 @@ void cf_opt_netlist(void) {
     invalidate_callsite_counts();   /* Round 1's DCE removed call sites */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
-        if (!core->is_defined || core->label_addresses) continue;
+        if (!cf_core_has_body(core) || core->label_addresses) continue;
         bool inlined = false;
         OPT_PASS(P_INLINE, inlined = inline_into_core(c));
         if (inlined) {
@@ -3708,7 +3708,7 @@ void cf_opt_netlist(void) {
     /* Round 3: General LICM, global base hoisting & cold loop-exit outlining */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
-        if (!core->is_defined || core->label_addresses) continue;
+        if (!cf_core_has_body(core) || core->label_addresses) continue;
         bool licm = false;
         OPT_PASS(P_LICM, licm = pass_licm(core));
         if (licm) {
