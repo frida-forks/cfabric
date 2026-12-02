@@ -941,6 +941,8 @@ static bool inject_virtual_header(CfStr hdr) {
                          (CfStr[]){CF_STR_LIT("x")}, 1, false, true);
             pp_emit_str(
                 "extern double sqrt(double);\n"
+                "extern double cbrt(double);\n"
+                "extern double hypot(double, double);\n"
                 "extern double fabs(double);\n"
                 "extern double copysign(double, double);\n"
                 "extern double floor(double);\n"
