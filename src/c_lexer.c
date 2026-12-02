@@ -48,7 +48,7 @@
 #endif
 
 #define MAX_MACRO_PARAMS 127
-#define MAX_MACRO_EXP_DEPTH 128
+#define MAX_MACRO_EXP_DEPTH 512
 #define MAX_INC_DEPTH 128
 
 /* Zero-malloc mode (the default): preprocessor text lives in one static arena
