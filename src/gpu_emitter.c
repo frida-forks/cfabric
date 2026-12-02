@@ -261,6 +261,48 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         gpu_printf("  r%u = (%s)%s;\n", idx, t, aa);
         return;
     }
+    case OP_MUX_CMP_IMM: case OP_MUX_TST1: {
+        if (s_ptx) reject(n->op, idx, core);
+        char t[32], f[32], c[32];
+        reg(t, sizeof(t), (uint16_t)idx);
+        reg(f, sizeof(f), n->in0);
+        reg(c, sizeof(c), n->in2);
+        char b[32];
+        if (n->op == OP_MUX_CMP_IMM) {
+            reg(b, sizeof(b), n->in1);
+            gpu_printf("  r%u = (%s %s %d) ? %s : %s;\n", idx, c, cc_c(n->aux),
+                       n->imm, f, b);
+        } else {
+            reg(b, sizeof(b), n->in1);
+            gpu_printf("  r%u = ((%s & 1) == 0) ? %s : (%s + %u);\n",
+                       idx, c, f, b, (unsigned)n->aux);
+        }
+        return;
+    }
+    case OP_FMIN: case OP_FMAX: {
+        if (s_ptx) reject(n->op, idx, core);
+        char aa[32], bb[32];
+        reg(aa, sizeof(aa), n->in0); reg(bb, sizeof(bb), n->in1);
+        gpu_printf("  r%u = %s(%s, %s);\n", idx,
+                   n->op == OP_FMIN ? "fmin" : "fmax", aa, bb);
+        return;
+    }
+    case OP_DSP_FMADD: case OP_DSP_FMSUB: {
+        if (s_ptx) reject(n->op, idx, core);
+        char aa[32], bb[32], cc[32];
+        reg(aa, sizeof(aa), n->in0); reg(bb, sizeof(bb), n->in1); reg(cc, sizeof(cc), n->in2);
+        if (n->op == OP_DSP_FMADD) gpu_printf("  r%u = %s * %s + %s;\n", idx, aa, bb, cc);
+        else gpu_printf("  r%u = %s - %s * %s;\n", idx, cc, aa, bb);
+        return;
+    }
+    case OP_ITOF: case OP_UTOF: case OP_FTOI: case OP_FTOU:
+    case OP_F32_TO_F64: case OP_F64_TO_F32: {
+        if (s_ptx) reject(n->op, idx, core);
+        char aa[32]; reg(aa, sizeof(aa), n->in0);
+        const char *t = c_type((uint16_t)idx);
+        gpu_printf("  r%u = (%s)%s;\n", idx, t, aa);
+        return;
+    }
     case OP_MUX: {
         char t[32], f[32], c[32], p[32];
         reg(d, sizeof(d), (uint16_t)idx); reg(t, sizeof(t), n->in0);
