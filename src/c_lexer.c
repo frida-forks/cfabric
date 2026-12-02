@@ -667,6 +667,8 @@ static void inject_virtual_header(CfStr hdr) {
             s_vhdr_seen[1] = 1;
             DEFINE_MACRO("M_PI", "3.14159265358979323846");
             DEFINE_MACRO("M_E",  "2.71828182845904523536");
+            DEFINE_MACRO("INFINITY", "__cf_float_infinity");
+            DEFINE_MACRO("NAN", "__cf_float_nan");
             define_macro(CF_STR_LIT("isinf"), CF_STR_LIT("__builtin_isinf(x)"),
                          (CfStr[]){CF_STR_LIT("x")}, 1, false, true);
             define_macro(CF_STR_LIT("isnan"), CF_STR_LIT("__builtin_isnan(x)"),
@@ -2319,6 +2321,14 @@ void cf_lex_and_preprocess(const char *src) {
             }
             if (len == 8 && memcmp(st, "__LINE__", 8) == 0) {
                 emit_tok(TOK_INT, 0, line, (int64_t)line);
+                continue;
+            }
+            CfStr name = cf_str(st, len);
+            if (cf_str_eq(name, CF_STR_LIT("__cf_float_infinity")) ||
+                cf_str_eq(name, CF_STR_LIT("__cf_float_nan"))) {
+                int64_t bits = cf_str_eq(name, CF_STR_LIT("__cf_float_nan"))
+                             ? INT64_C(0x7ff8000000000000) : INT64_C(0x7ff0000000000000);
+                emit_tok(TOK_FLOAT, 1, line, bits);
                 continue;
             }
             uint16_t kw = lookup_keyword(st, len);
