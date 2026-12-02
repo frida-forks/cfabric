@@ -842,6 +842,8 @@ static void inject_virtual_header(CfStr hdr) {
             s_vhdr_seen[7] = 1;
             DEFINE_HOST_INT(ENOENT);
             DEFINE_HOST_INT(EINTR);
+            DEFINE_HOST_INT(EAGAIN);
+            DEFINE_HOST_INT(EWOULDBLOCK);
             DEFINE_HOST_INT(EACCES);
             DEFINE_HOST_INT(EEXIST);
             DEFINE_HOST_INT(ENOTDIR);
