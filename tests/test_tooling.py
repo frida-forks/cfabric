@@ -196,18 +196,30 @@ def test_native_long_double(td):
             long double send_many(void) {{
                 return native_many(1.0L, 2.0L, 3.0L, 4.0L, 5.0L, 6.0L, 7.0L, 8.0L, 9.0, exact);
             }}
+            int arithmetic(void) {{
+                long double epsilon = exact - 1.0;
+                long double value = epsilon * 3 / 2.0f;
+                long double zero = 0.0L;
+                long double nan = zero / zero;
+                long double count = 2.0L;
+                return !(epsilon > 0) || -epsilon >= 0.0L || !(value > epsilon) ||
+                       nan == nan || nan < exact || nan >= exact || !nan || -zero ||
+                       (int)(-3.5L) != -3 || count++ != 2.0L || --count != 2.0L;
+            }}
         """,
         "quad_host.c": f"""
             extern long double roundtrip(long double);
             extern long double through_pointer(long double (*)(long double), long double);
             extern long double receive_many({signature});
             extern long double send_many(void);
+            extern int arithmetic(void);
             long double native_pass(long double x) {{ return x; }}
             long double native_many({signature}) {{ return a+b+c+d+e+f+g+h+i == 45.0L ? j : -1.0L; }}
             int main(void) {{
                 long double exact = {exact};
                 return roundtrip(exact) != exact || through_pointer(native_pass, exact) != exact ||
-                       receive_many(1,2,3,4,5,6,7,8,9,exact) != exact || send_many() != exact;
+                       receive_many(1,2,3,4,5,6,7,8,9,exact) != exact || send_many() != exact ||
+                       arithmetic();
             }}
         """,
     }

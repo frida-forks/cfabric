@@ -525,6 +525,11 @@ static void *cf_resolve_internal(const char *name, int loud) {
     if (sym != NULL) {
         return sym;
     }
+    if (cf_uses_arm_quad() && name[0] == '_' && name[1] == '_' && strstr(name, "tf")) {
+        static void *libgcc;
+        if (!libgcc) libgcc = dlopen("libgcc_s.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (libgcc && (sym = dlsym(libgcc, name))) return sym;
+    }
     if (loud) fprintf(stderr, "cf_resolve: MISS '%s'\n", name);
     return NULL;
 }

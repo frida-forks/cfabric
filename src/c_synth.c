@@ -541,11 +541,10 @@ static void write_flop(uint16_t slot, uint16_t wire) {
 /* ============================================================================
  * Type Conversion / Coercion Helpers
  * ============================================================================ */
+static uint16_t convert_quad(uint16_t wire, CType from, CType to);
+
 static uint16_t coerce_wire(uint16_t w, CType from, CType to) {
-    if (ty_is_quad(from) || ty_is_quad(to)) {
-        if (ty_is_quad(from) && ty_is_quad(to)) return w;
-        cf_die((int)cur_line(), "unsupported long double conversion");
-    }
+    if (ty_is_quad(from) || ty_is_quad(to)) return convert_quad(w, from, to);
     if (from.ptr_depth > 0 || from.is_array) {
         if (to.ptr_depth > 0 || to.is_array) return w;
         if (to.base == TY_BOOL) {
@@ -1758,6 +1757,116 @@ static uint16_t quad_result_slot(CType type) {
                      (int32_t)reserve_local_storage(type, 0));
 }
 
+static uint16_t quad_libcall(const char *symbol, CType result, const ExprVal *args, uint8_t count) {
+    CfStr name = cf_str_cstr(symbol);
+    int id = find_symbol(SYM_EXTERN, name);
+    if (id < 0) {
+        if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
+        id = (int)g_cf.extern_count++;
+        ExternFn *fn = &g_cf.externs[id];
+        memset(fn, 0, sizeof(*fn));
+        sym_index_add(SYM_EXTERN, id, cf_str_terminate(fn->name, name));
+        fn->ret_type = result;
+        fn->num_params = count;
+        for (uint8_t i = 0; i < count; i++) fn->param_types[i] = args[i].type;
+    }
+    uint16_t quad = quad_result_slot(result);
+    uint8_t gp = 0, fp = 0;
+    for (uint8_t i = 0; i < count; i++) {
+        uint16_t arg = emit_typed_arg(args[i].type, args[i].wire, &gp, &fp);
+        g_cf.nodes[arg].next = UINT16_MAX;
+    }
+    uint16_t call = emit_node(OP_EXTERN_CALL, type_wire_flags(result), (uint8_t)((fp << 4) | gp),
+                              WIRE_NONE, WIRE_NONE, quad, id);
+    g_cf.nodes[call].next = 0;
+    return quad != WIRE_NONE ? quad : normalize_call_result(call, result);
+}
+
+static uint16_t quad_half(uint16_t address, int32_t offset) {
+    return emit_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(MEM_I64, 0), address, WIRE_NONE, WIRE_NONE, offset);
+}
+
+static uint16_t quad_magnitude_high(uint16_t address) {
+    return emit_node(OP_AND, FLAG_PURE, 0, quad_half(address, 8), emit_const_int(INT64_MAX), WIRE_NONE, 0);
+}
+
+static uint16_t quad_truth(uint16_t address) {
+    uint16_t bits = emit_node(OP_OR, FLAG_PURE, 0, quad_half(address, 0),
+                              quad_magnitude_high(address), WIRE_NONE, 0);
+    return emit_node(OP_CMP_IMM, FLAG_PURE | FLAG_BOOL, CC_NE, bits, WIRE_NONE, WIRE_NONE, 0);
+}
+
+static uint16_t convert_quad(uint16_t wire, CType from, CType to) {
+    if (ty_is_quad(from) && ty_is_quad(to)) return wire;
+    if (ty_is_ptr_or_arr(from) || ty_is_ptr_or_arr(to) || ty_is_struct(from) || ty_is_struct(to))
+        cf_die((int)cur_line(), "invalid long double conversion");
+    const char *symbol;
+    CType result = to;
+    if (ty_is_quad(to)) {
+        if (ty_is_float(from)) {
+            symbol = ty_is_f32(from) ? "__extendsftf2" : "__extenddftf2";
+        } else {
+            CType integer = make_type(ty_is_unsigned(from) ? TY_U64 : TY_I64);
+            symbol = ty_is_unsigned(from) ? "__floatunditf" : "__floatditf";
+            wire = coerce_wire(wire, from, integer);
+            from = integer;
+        }
+    } else if (to.base == TY_BOOL) {
+        return quad_truth(wire);
+    } else if (ty_is_float(to)) {
+        symbol = ty_is_f32(to) ? "__trunctfsf2" : "__trunctfdf2";
+    } else {
+        result = make_type(ty_is_unsigned(to) ? TY_U64 : TY_I64);
+        symbol = ty_is_unsigned(to) ? "__fixunstfdi" : "__fixtfdi";
+    }
+    ExprVal arg = {wire, from};
+    wire = quad_libcall(symbol, result, &arg, 1);
+    return result.base == to.base ? wire : coerce_wire(wire, result, to);
+}
+
+static ExprVal quad_binary(uint16_t op, ExprVal lhs, ExprVal rhs) {
+    CType type = make_type(TY_F128);
+    const char *symbol;
+    uint8_t comparison = 0;
+    switch (op) {
+    case TOK_PLUS: symbol = "__addtf3"; break;
+    case TOK_MINUS: symbol = "__subtf3"; break;
+    case TOK_STAR: symbol = "__multf3"; break;
+    case TOK_SLASH: symbol = "__divtf3"; break;
+    case TOK_EQ: symbol = "__eqtf2"; comparison = CC_EQ; break;
+    case TOK_NE: symbol = "__netf2"; comparison = CC_NE; break;
+    case TOK_LT: symbol = "__letf2"; comparison = CC_LT; break;
+    case TOK_LE: symbol = "__letf2"; comparison = CC_LE; break;
+    case TOK_GT: symbol = "__getf2"; comparison = CC_GT; break;
+    case TOK_GE: symbol = "__getf2"; comparison = CC_GE; break;
+    default:
+        cf_die((int)cur_line(), "invalid long double operator");
+        return (ExprVal){WIRE_NONE, type};
+    }
+    ExprVal args[] = {{coerce_wire(lhs.wire, lhs.type, type), type},
+                      {coerce_wire(rhs.wire, rhs.type, type), type}};
+    if (op >= TOK_PLUS && op <= TOK_SLASH) {
+        return (ExprVal){quad_libcall(symbol, type, args, 2), type};
+    }
+    CType integer = make_type(TY_I32);
+    uint16_t difference = quad_libcall(symbol, integer, args, 2);
+    return (ExprVal){emit_node(OP_CMP_IMM, FLAG_PURE | FLAG_BOOL, comparison,
+                               difference, WIRE_NONE, WIRE_NONE, 0), integer};
+}
+
+static ExprVal quad_increment(LVal lv, bool subtract, bool updated) {
+    ExprVal old = lval_to_rval(lv);
+    if (!updated) {
+        uint16_t copy = quad_result_slot(old.type);
+        emit_struct_copy(copy, old.wire, 16);
+        old.wire = copy;
+    }
+    ExprVal one = {emit_const_int(1), make_type(TY_I32)};
+    ExprVal value = quad_binary(subtract ? TOK_MINUS : TOK_PLUS, old, one);
+    emit_mem_store(lv, value.wire);
+    return updated ? value : old;
+}
+
 static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
     expect_tok(TOK_LPAREN, "'('");
     if (fn_ev.type.fn_sig == 0) {
@@ -2173,6 +2282,11 @@ static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
             if (lv.kind == LV_NONE) cf_die((int)cur_line(), "lvalue required for postfix ++/--");
             if (atomic_object(lv.type)) {
                 ev = atomic_update(lv, (ExprVal){emit_const_int(1), make_type(TY_I32)}, k == TOK_DEC, false);
+                lv.kind = LV_NONE;
+                continue;
+            }
+            if (ty_is_quad(lv.type)) {
+                ev = quad_increment(lv, k == TOK_DEC, false);
                 lv.kind = LV_NONE;
                 continue;
             }
@@ -2742,6 +2856,10 @@ static ExprVal synth_unary(void) {
     if (k == TOK_MINUS) {
         s_pos++;
         ExprVal v = synth_unary();
+        if (ty_is_quad(v.type)) {
+            v.wire = quad_libcall("__negtf2", v.type, &v, 1);
+            return v;
+        }
         if (ty_is_float(v.type)) {
             ExprVal r = { emit_node(OP_FNEG, FLAG_PURE | type_wire_flags(v.type), 0,
                                     v.wire, WIRE_NONE, WIRE_NONE, 0), v.type };
@@ -2757,6 +2875,7 @@ static ExprVal synth_unary(void) {
     if (k == TOK_TILDE) {
         s_pos++;
         ExprVal v = synth_unary();
+        if (ty_is_quad(v.type)) cf_die((int)cur_line(), "invalid long double operator");
         CType rt = (cf_type_size(v.type) < 4) ? make_type(TY_I32) : v.type;
         uint16_t w = emit_node(OP_BITNOT, FLAG_PURE, 0, v.wire, WIRE_NONE, WIRE_NONE, 0);
         if (rt.base == TY_U32) w = emit_node(OP_UXTW, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
@@ -2767,6 +2886,7 @@ static ExprVal synth_unary(void) {
     if (k == TOK_BANG) {
         s_pos++;
         ExprVal v = synth_unary();
+        if (ty_is_quad(v.type)) v.wire = quad_truth(v.wire);
         if (ty_is_float(v.type)) {
             uint16_t z = ty_is_f32(v.type) ? emit_const_f32(0.0f) : emit_const_f64(0);
             ExprVal r = { emit_node(OP_FCMP, FLAG_PURE | FLAG_BOOL | (ty_is_f32(v.type) ? FLAG_F32 : 0),
@@ -2827,6 +2947,7 @@ static ExprVal synth_unary(void) {
         if (lv.kind == LV_NONE) cf_die((int)cur_line(), "lvalue required for prefix ++/--");
         if (atomic_object(lv.type))
             return atomic_update(lv, (ExprVal){emit_const_int(1), make_type(TY_I32)}, k == TOK_DEC, true);
+        if (ty_is_quad(lv.type)) return quad_increment(lv, k == TOK_DEC, true);
         ExprVal old_v = lval_to_rval(lv);
         uint16_t next_w;
         if (ty_is_float(lv.type)) {
@@ -2853,7 +2974,7 @@ static ExprVal synth_unary(void) {
 
 static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
     if (ty_is_quad(lhs.type) || ty_is_quad(rhs.type))
-        cf_die((int)cur_line(), "unsupported long double operation");
+        return quad_binary(op, lhs, rhs);
     /* Pointer arithmetic */
     if ((op == TOK_PLUS || op == TOK_MINUS) && (ty_is_ptr_or_arr(lhs.type) || ty_is_ptr_or_arr(rhs.type))) {
         if (op == TOK_MINUS && ty_is_ptr_or_arr(lhs.type) && ty_is_ptr_or_arr(rhs.type)) {
@@ -2971,7 +3092,7 @@ static int binop_prec(uint16_t k) {
 }
 
 static uint16_t to_bool_wire(ExprVal v) {
-    if (ty_is_quad(v.type)) cf_die((int)cur_line(), "unsupported long double condition");
+    if (ty_is_quad(v.type)) return quad_truth(v.wire);
     if (ty_is_float(v.type)) {
         uint16_t z = ty_is_f32(v.type) ? emit_const_f32(0.0f) : emit_const_f64(0);
         return emit_node(OP_FCMP, FLAG_PURE | FLAG_BOOL | (ty_is_f32(v.type) ? FLAG_F32 : 0),
