@@ -1617,6 +1617,10 @@ static bool inject_virtual_header(CfStr hdr) {
         }
 #ifdef __linux__
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/syscall.h"))) {
+#ifdef SYS_tkill
+        DEFINE_HOST_INT(SYS_tkill);
+        DEFINE_HOST_INT(__NR_tkill);
+#endif
 #ifdef SYS_process_vm_readv
         DEFINE_HOST_INT(SYS_process_vm_readv);
         DEFINE_HOST_INT(SYS_process_vm_writev);
