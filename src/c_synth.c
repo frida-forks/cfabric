@@ -2325,8 +2325,8 @@ static ExprVal synth_unary(void) {
     if (k == TOK_STAR) {
         cf_token_pos++;
         ExprVal p = synth_unary();
-        if (p.type.fn_sig > 0 && !p.type.is_array) {
-            return p; /* C99: *fp yields same function pointer */
+        if (p.type.fn_sig > 0 && p.type.ptr_depth == 1 && !p.type.is_array) {
+            return p; /* A function designator decays back to the same pointer. */
         }
         CType dt = cf_deref_type(p.type);
         if (ty_is_struct(dt) || (dt.is_array && !dt.ptr_to_arr)) {
@@ -2715,6 +2715,9 @@ static ExprVal synth_assign(void) {
     uint32_t save_nodes = g_cf.node_count;
     uint32_t save_consts = g_cf.const_count;
     uint32_t save_storage = s_cur_core->local_mem_bytes;
+    uint16_t save_locals = s_cur_core->num_locals;
+    uint16_t save_int_flops = s_cur_core->num_int_flops;
+    uint16_t save_fp_flops = s_cur_core->num_fp_flops;
     uint16_t save_vw[MAX_LOCALS];
     uint8_t  save_vd[MAX_LOCALS];
     memcpy(save_vw, s_var_wire, sizeof(save_vw));
@@ -2771,6 +2774,9 @@ static ExprVal synth_assign(void) {
     g_cf.node_count  = save_nodes;
     g_cf.const_count = save_consts;
     s_cur_core->local_mem_bytes = save_storage;
+    s_cur_core->num_locals = save_locals;
+    s_cur_core->num_int_flops = save_int_flops;
+    s_cur_core->num_fp_flops = save_fp_flops;
     memcpy(s_var_wire, save_vw, sizeof(save_vw));
     memcpy(s_var_dirty, save_vd, sizeof(save_vd));
     return synth_cond();

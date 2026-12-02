@@ -820,6 +820,19 @@ suffix %s %c\n", TEXT, symbol);
         }
     """
 
+    out["pointer_to_function_pointer"] = r"""
+        #include <stdio.h>
+        typedef int (*Callback)(int);
+        int inc(int n) { return n + 1; }
+        int main(void) {
+            Callback callback = inc;
+            Callback *slot = &callback;
+            Callback loaded = *slot;
+            printf("%d %d\n", loaded(41), (*slot)(8));
+            return 0;
+        }
+    """
+
     out["compiler_type_macros_and_bool_typedef"] = r"""
         #include <stdio.h>
         typedef __SIZE_TYPE__ Size;
