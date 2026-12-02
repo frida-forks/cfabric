@@ -1058,6 +1058,18 @@ static void inject_virtual_header(CfStr hdr) {
             EMIT_HOST_OPAQUE(pthread_mutexattr_t);
             EMIT_HOST_OPAQUE(pthread_cond_t);
             EMIT_HOST_OPAQUE(pthread_condattr_t);
+            char key_type[64];
+            snprintf(key_type, sizeof(key_type), "typedef %sint%zu_t pthread_key_t;\n",
+                     (pthread_key_t)-1 > 0 ? "u" : "", 8 * sizeof(pthread_key_t));
+            pp_emit_str(key_type);
+#ifdef __APPLE__
+            EMIT_HOST_OPAQUE(pthread_once_t);
+            static const pthread_once_t once = PTHREAD_ONCE_INIT;
+            define_pthread_initializer(CF_STR_LIT("PTHREAD_ONCE_INIT"), &once, sizeof(once));
+#else
+            pp_emit_str("typedef int pthread_once_t;\n");
+            DEFINE_HOST_INT(PTHREAD_ONCE_INIT);
+#endif
             DEFINE_HOST_INT(PTHREAD_MUTEX_RECURSIVE);
             static const pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
             static const pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
@@ -1072,7 +1084,13 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern pthread_t pthread_self(void);\n"
                 "extern int pthread_equal(pthread_t, pthread_t);\n"
                 "extern void pthread_exit(void *);\n"
+                "extern int pthread_cancel(pthread_t);\n"
                 "extern int pthread_join(pthread_t, void **);\n"
+                "extern int pthread_once(pthread_once_t *, void (*)(void));\n"
+                "extern int pthread_key_create(pthread_key_t *, void (*)(void *));\n"
+                "extern int pthread_key_delete(pthread_key_t);\n"
+                "extern void *pthread_getspecific(pthread_key_t);\n"
+                "extern int pthread_setspecific(pthread_key_t, const void *);\n"
                 "extern int pthread_mutexattr_init(pthread_mutexattr_t *);\n"
                 "extern int pthread_mutexattr_destroy(pthread_mutexattr_t *);\n"
                 "extern int pthread_mutexattr_settype(pthread_mutexattr_t *, int);\n"

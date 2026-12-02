@@ -48,7 +48,11 @@ SOURCE = r"""
 static long g_counter;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
+static pthread_once_t g_once = PTHREAD_ONCE_INIT;
+static int g_once_calls;
 static jmp_buf g_jb;
+
+static void call_once(void) { g_once_calls++; }
 
 #if defined(__CFABRIC__) && defined(__aarch64__)
 static volatile _Atomic(unsigned long) attempts;
@@ -90,6 +94,11 @@ static void deep(int n) { if (n == 0) longjmp(g_jb, 77); deep(n - 1); }
 
 int main(void) {
     if (!stdin) return 1;
+    pthread_key_t key;
+    if (pthread_once(&g_once, call_once) || pthread_once(&g_once, call_once) ||
+        g_once_calls != 1 || pthread_key_create(&key, 0) ||
+        pthread_setspecific(key, &g_once_calls) ||
+        pthread_getspecific(key) != &g_once_calls || pthread_key_delete(key)) return 1;
     pthread_mutexattr_t lock_attrs;
     pthread_mutex_t recursive;
     if (pthread_mutexattr_init(&lock_attrs) ||
