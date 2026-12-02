@@ -1624,6 +1624,8 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern int sigaddset(sigset_t *, int);\n"
                 "extern int sigdelset(sigset_t *, int);\n"
                 "extern int sigismember(const sigset_t *, int);\n"
+                "extern int sigpending(sigset_t *);\n"
+                "extern int sigwait(const sigset_t *, int *);\n"
                 "extern int sigprocmask(int, const sigset_t *, sigset_t *);\n"
                 "extern int pthread_sigmask(int, const sigset_t *, sigset_t *);\n"
             );
