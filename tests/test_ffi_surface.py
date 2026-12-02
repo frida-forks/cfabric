@@ -38,7 +38,7 @@ RUNTIME_INTRINSICS = {"cf_run_parallel"}
 # Present only in the Darwin virtual headers.
 DARWIN_ONLY = {"__error", "mach_absolute_time", "mach_timebase_info",
                "pthread_jit_write_protect_np", "sys_icache_invalidate"}
-LINUX_ONLY = {"clock_nanosleep", "explicit_bzero", "malloc_usable_size", "ptrace",
+LINUX_ONLY = {"__errno_location", "clock_nanosleep", "explicit_bzero", "malloc_usable_size", "ptrace",
               "pthread_condattr_setclock", "syscall"}
 
 # glibc supplies atexit at link time. Probe sigsetjmp through its public name.
@@ -130,7 +130,10 @@ def main():
     # their value here would test the object's contents, not its address.
     funcs = sorted(n for n in header if n not in INTRINSICS | JIT_PROBE_SKIP and "(" in header[n])
     if sys.platform != "darwin":
-        glibc = os.confstr("CS_GNU_LIBC_VERSION") if "CS_GNU_LIBC_VERSION" in os.confstr_names else None
+        try:
+            glibc = os.confstr("CS_GNU_LIBC_VERSION")
+        except (ValueError, OSError):
+            glibc = None
         if not glibc or tuple(map(int, glibc.split()[-1].split("."))) < (2, 36):
             funcs.remove("arc4random_uniform")
     if os.uname().machine not in ("aarch64", "arm64"):
@@ -141,6 +144,8 @@ def main():
         funcs = [n for n in funcs if n not in DARWIN_ONLY]
     if sys.platform != "linux":
         funcs = [n for n in funcs if n not in LINUX_ONLY]
+    other_errno_accessor = "__errno_location" if hasattr(sys, "getandroidapilevel") else "__errno"
+    funcs = [n for n in funcs if n != other_errno_accessor]
     for i, n in enumerate(funcs):
         probe_lines.append(f"    void *p{i} = (void *){n}; if (p{i} == 0) return {i + 1};")
     probe_lines.append("    return 0;\n}")

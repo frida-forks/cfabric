@@ -994,7 +994,13 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(ELIBMAX);
             DEFINE_HOST_INT(ELIBEXEC);
 #endif
-#ifdef __APPLE__
+#if defined(__ANDROID__)
+            cf_pp_emit_str("extern int *__errno(void);\n");
+            DEFINE_MACRO("errno", "(*__errno())");
+#elif defined(__linux__)
+            cf_pp_emit_str("extern int *__errno_location(void);\n");
+            DEFINE_MACRO("errno", "(*__errno_location())");
+#elif defined(__APPLE__)
             /* errno is (*__error()) on Darwin: the accessor is the portable
              * thing to declare, and the symbol itself is not linkable there. */
             cf_pp_emit_str(
@@ -1360,7 +1366,8 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(PTRACE_GETREGS);
             DEFINE_HOST_INT(PTRACE_SETREGS);
 #endif
-#ifdef PT_GETFPREGS
+/* Bionic can define the PT aliases without the underlying PTRACE constants. */
+#if defined(PTRACE_GETFPREGS) || (defined(__GLIBC__) && defined(PT_GETFPREGS))
             DEFINE_HOST_INT(PTRACE_GETFPREGS);
             DEFINE_HOST_INT(PTRACE_SETFPREGS);
 #endif

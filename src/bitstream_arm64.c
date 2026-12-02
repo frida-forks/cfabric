@@ -43,7 +43,7 @@ static uint64_t s_fp_pool[ARM_FP_POOL_MAX];
 static uint32_t s_fp_pool_cnt;
 
 enum ArmRelocKind {
-    RELOC_DATA, RELOC_STRING, RELOC_CORE, RELOC_EXTERN, RELOC_ERRNO,
+    RELOC_DATA, RELOC_STRING, RELOC_CORE, RELOC_EXTERN,
     RELOC_GLOBAL, RELOC_PUBLIC_CORE, RELOC_CALL, RELOC_LABEL
 };
 
@@ -200,8 +200,6 @@ static void a_mov64_placeholder(uint32_t rd) {
 }
 
 static void a_reloc(uint32_t rd, enum ArmRelocKind kind, uint32_t target) {
-    if (kind == RELOC_EXTERN && g_cf.externs[target].is_var &&
-        strcmp(g_cf.externs[target].name, "errno") == 0) kind = RELOC_ERRNO;
     s_relocs[s_reloc_count++] = (ArmReloc){s_off, target, (uint8_t)rd, (uint8_t)kind};
 
     /* Reserve the same instruction widths as the linker expressions below.
@@ -212,10 +210,6 @@ static void a_reloc(uint32_t rd, enum ArmRelocKind kind, uint32_t target) {
     }
     emit32(0x90000000u | rd);       /* adrp */
     emit32(0x91000000u | (rd << 5) | rd); /* replaced by add or ldr */
-    if (kind == RELOC_ERRNO) {
-        emit32(0xD53BD051u);       /* mrs x17, tpidr_el0 */
-        emit32(0x8B110000u | (rd << 5) | rd); /* add rd, rd, x17 */
-    }
 }
 
 static uint32_t global_id_at_offset(uint32_t offset) {
@@ -1808,13 +1802,6 @@ static uint32_t write_reloc(FILE *out, const ArmReloc *addr) {
     if (addr->kind == RELOC_CALL) {
         fprintf(out, "\tbl %s\n", g_cf.cores[id].name);
         return 4;
-    }
-    if (addr->kind == RELOC_ERRNO) {
-        fprintf(out, "\tadrp x%u, :gottprel:errno\n"
-                     "\tldr x%u, [x%u, :gottprel_lo12:errno]\n"
-                     "\tmrs x17, tpidr_el0\n\tadd x%u, x%u, x17\n",
-                rd, rd, rd, rd, rd);
-        return 16;
     }
 
     char local[32];

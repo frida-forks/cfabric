@@ -512,17 +512,8 @@ static void *cf_resolve_internal(const char *name, int loud) {
     /* Darwin binds the standard streams under their libc-specific names. */
     if (strcmp(name, "stdin")    == 0) return (void *)(uintptr_t)&stdin;
     if (strcmp(name, "stdout")   == 0) return (void *)(uintptr_t)&stdout;
-    /* errno is (*__error()) on Darwin, so &errno is not a linkable symbol.
-     * glibc has no __error() at all -- there errno expands to
-     * (*__errno_location()) -- so this branch has to be per-ABI or the whole
-     * file fails to compile on Linux. */
-    if (strcmp(name, "errno") == 0) {
-#if CF_ABI_DARWIN
-        return (void *)(uintptr_t)__error();
-#else
-        return (void *)(uintptr_t)&errno;
-#endif
-    }
+    /* Support JIT sources that declare errno as an extern variable. */
+    if (strcmp(name, "errno") == 0) return (void *)(uintptr_t)&errno;
     if (strcmp(name, "stderr")   == 0) return (void *)(uintptr_t)&stderr;
     if (strcmp(name, "fopen")    == 0) return (void *)(uintptr_t)&fopen;
     if (strcmp(name, "fread")    == 0) return (void *)(uintptr_t)&fread;

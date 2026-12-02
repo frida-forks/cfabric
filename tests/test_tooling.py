@@ -34,13 +34,15 @@ def test_native_executable(td):
     src = os.path.join(td, "hosted.c")
     with open(src, "w") as f:
         f.write(
-            '#include <stdio.h>\n#include "errno.h"\n'
+            '#include <stdio.h>\n#include <unistd.h>\n#include "errno.h"\n'
             'static int bias = 7;\n'
             'static int add(int n) { return n + bias; }\n'
             'static int (*fn)(int) = add;\n'
             'int main(int argc, char **argv) {\n'
             '    errno = EACCES;\n'
+            '    int *error = &errno;\n'
             '    fprintf(stdout, "%s:%d:%d\\n", argv[1], fn(argc), errno);\n'
+            '    if (close(-1) != -1 || *error != EBADF || errno != EBADF) return 1;\n'
             '    return bias;\n'
             '}\n'
         )
@@ -67,8 +69,14 @@ def test_native_executable(td):
             print(f"  [FAIL] native executable build: {r.returncode} {r.stdout!r} {r.stderr!r}")
             return False
 
+    for cmd in ([CF, "-c", src], [CF, "hosted.o", "-o", "from-object"]):
+        r = run(cmd, cwd=td)
+        if r.returncode:
+            print(f"  [FAIL] native errno object build: {r.returncode} {r.stderr!r}")
+            return False
+
     os.unlink(src)
-    for output in ("leading", "hosted app", "a.out"):
+    for output in ("leading", "hosted app", "a.out", "from-object"):
         r = run(["./" + output, "hello"], cwd=td)
         if (r.returncode, r.stdout) != (7, "hello:9:13\n"):
             print(f"  [FAIL] native executable run: {r.returncode} {r.stdout!r} {r.stderr!r}")

@@ -5,6 +5,7 @@ import os
 import platform
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -39,6 +40,16 @@ def run_lib_tests(lib_path, label):
     assert lib.cf_compile(builtin_width) == 0
     assert get_width(lib.cf_get_fn(b"width"))() == 8
     print("  [PASS] built-in typedef overrides reset after the first failed unit and successful compilations")
+
+    if sys.platform in ("linux", "android"):
+        src = b"#include <errno.h>\nint *errno_address(void) { return &errno; }"
+        assert lib.cf_compile(src) == 0, lib.cf_last_error()
+        errno_address = ctypes.CFUNCTYPE(ctypes.c_void_p)(lib.cf_get_fn(b"errno_address"))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            main_address = errno_address()
+            worker_address = pool.submit(errno_address).result()
+        assert main_address and worker_address and main_address != worker_address
+        print("  [PASS] JIT code resolves errno on the calling thread")
 
     # 1. Zero-copy f64 SAXPY + dot product (direct C-ABI pointers!)
     src = b"""
