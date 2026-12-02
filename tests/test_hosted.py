@@ -36,6 +36,7 @@ SOURCE = r"""
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/select.h>
 #include <sys/time.h>
 #include <time.h>
 #include <sys/mman.h>
@@ -94,6 +95,20 @@ static void deep(int n) { if (n == 0) longjmp(g_jb, 77); deep(n - 1); }
 
 int main(void) {
     if (!stdin) return 1;
+    int channel[2];
+    if (pipe(channel) || write(channel[1], "x", 1) != 1) return 1;
+    fd_set readers;
+    FD_ZERO(&readers);
+    FD_SET(channel[0], &readers);
+    FD_SET(FD_SETSIZE - 1, &readers);
+    if (!FD_ISSET(FD_SETSIZE - 1, &readers)) return 1;
+    FD_CLR(FD_SETSIZE - 1, &readers);
+    struct timeval no_wait = {0, 0};
+    if (select(channel[0] + 1, &readers, 0, 0, &no_wait) != 1 ||
+        !FD_ISSET(channel[0], &readers)) return 1;
+    close(channel[0]);
+    close(channel[1]);
+    printf("fd_set=%zu/%zu\n", sizeof(readers), _Alignof(fd_set));
     pthread_key_t key;
     if (pthread_once(&g_once, call_once) || pthread_once(&g_once, call_once) ||
         g_once_calls != 1 || pthread_key_create(&key, 0) ||

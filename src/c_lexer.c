@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -184,7 +185,7 @@ static void macro_index_insert(uint32_t idx) {
     s_macro_next[idx] = s_macro_head[b];
     s_macro_head[b] = (int32_t)idx + 1;
 }
-static uint8_t  s_vhdr_seen[27]; /* prevent duplicate virtual header injection */
+static uint8_t  s_vhdr_seen[28]; /* prevent duplicate virtual header injection */
 
 /* ---- pp_buf line -> original source line ----------------------------------
  * The preprocessor inlines #include bodies and virtual <stdio.h>-style headers
@@ -432,6 +433,40 @@ static void inject_timespec(void) {
     s_vhdr_seen[19] = 1;
     HostField fields[] = { HOST_FIELD(timespec, tv_sec), HOST_FIELD(timespec, tv_nsec) };
     EMIT_HOST_STRUCT(timespec, fields);
+}
+
+static void inject_select(void) {
+    if (s_vhdr_seen[27]) return;
+    s_vhdr_seen[27] = 1;
+    fd_set probe;
+    FD_ZERO(&probe);
+    FD_SET(0, &probe);
+    FD_SET(FD_SETSIZE - 1, &probe);
+    const unsigned char *bytes = (const unsigned char *)&probe;
+    if (FD_SETSIZE % 8 || FD_SETSIZE / 8 > sizeof(probe) ||
+        bytes[0] != 1 || bytes[FD_SETSIZE / 8 - 1] != 128)
+        cf_die(0, "cannot represent host fd_set bit order");
+
+    EMIT_HOST_OPAQUE(fd_set);
+    HostField fields[] = { HOST_FIELD(timeval, tv_sec), HOST_FIELD(timeval, tv_usec) };
+    EMIT_HOST_STRUCT(timeval, fields);
+    DEFINE_HOST_INT(FD_SETSIZE);
+    CfStr args[] = {CF_STR_LIT("fd"), CF_STR_LIT("set")};
+    define_macro(CF_STR_LIT("FD_SET"),
+                 CF_STR_LIT("((void)((set)->__data[(fd) >> 3] |= 1U << ((fd) & 7)))"),
+                 args, 2, false, true);
+    define_macro(CF_STR_LIT("FD_CLR"),
+                 CF_STR_LIT("((void)((set)->__data[(fd) >> 3] &= ~(1U << ((fd) & 7))))"),
+                 args, 2, false, true);
+    define_macro(CF_STR_LIT("FD_ISSET"),
+                 CF_STR_LIT("(((set)->__data[(fd) >> 3] & (1U << ((fd) & 7))) != 0)"),
+                 args, 2, false, true);
+    define_macro(CF_STR_LIT("FD_ZERO"), CF_STR_LIT("((void)memset((set), 0, sizeof(fd_set)))"),
+                 args + 1, 1, false, true);
+    pp_emit_str(
+        "extern void *memset(void *, int, size_t);\n"
+        "extern int select(int, fd_set *, fd_set *, fd_set *, struct timeval *);\n"
+    );
 }
 
 static void inject_tm(void) {
@@ -1041,11 +1076,12 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern mode_t umask(mode_t);\n"
             );
         }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("sys/select.h"))) {
+        inject_select();
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/time.h"))) {
         if (!s_vhdr_seen[20]) {
             s_vhdr_seen[20] = 1;
-            HostField fields[] = { HOST_FIELD(timeval, tv_sec), HOST_FIELD(timeval, tv_usec) };
-            EMIT_HOST_STRUCT(timeval, fields);
+            inject_select();
             HostField zone[] = { HOST_FIELD(timezone, tz_minuteswest), HOST_FIELD(timezone, tz_dsttime) };
             EMIT_HOST_STRUCT(timezone, zone);
             pp_emit_str("extern int gettimeofday(struct timeval *, void *);\n");
