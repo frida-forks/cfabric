@@ -1007,6 +1007,11 @@ static bool inject_virtual_header(CfStr hdr) {
         if (!s_vhdr_seen[7]) {
             s_vhdr_seen[7] = 1;
             DEFINE_HOST_INT(ENOENT);
+            DEFINE_HOST_INT(ENOEXEC);
+            DEFINE_HOST_INT(ENOSYS);
+            DEFINE_HOST_INT(ENAMETOOLONG);
+            DEFINE_HOST_INT(EPERM);
+            DEFINE_HOST_INT(ESRCH);
             DEFINE_HOST_INT(EINTR);
             DEFINE_HOST_INT(EAGAIN);
             DEFINE_HOST_INT(EWOULDBLOCK);
@@ -1023,6 +1028,13 @@ static bool inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(EDOM);
             DEFINE_HOST_INT(EILSEQ);
             DEFINE_HOST_INT(ERANGE);
+#ifdef ELIBACC
+            DEFINE_HOST_INT(ELIBACC);
+            DEFINE_HOST_INT(ELIBBAD);
+            DEFINE_HOST_INT(ELIBSCN);
+            DEFINE_HOST_INT(ELIBMAX);
+            DEFINE_HOST_INT(ELIBEXEC);
+#endif
 #ifdef __APPLE__
             /* errno is (*__error()) on Darwin: the accessor is the portable
              * thing to declare, and the symbol itself is not linkable there. */
