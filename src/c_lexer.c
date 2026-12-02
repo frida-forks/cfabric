@@ -28,6 +28,7 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 
 #define MAX_MACRO_PARAMS 127
@@ -186,7 +187,7 @@ static void macro_index_insert(uint32_t idx) {
     s_macro_next[idx] = s_macro_head[b];
     s_macro_head[b] = (int32_t)idx + 1;
 }
-static uint8_t  s_vhdr_seen[30]; /* prevent duplicate virtual header injection */
+static uint8_t  s_vhdr_seen[31]; /* prevent duplicate virtual header injection */
 
 /* ---- pp_buf line -> original source line ----------------------------------
  * The preprocessor inlines #include bodies and virtual <stdio.h>-style headers
@@ -1127,6 +1128,17 @@ static void inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(LOCK_NB);
             DEFINE_HOST_INT(LOCK_UN);
             pp_emit_str("extern int flock(int, int);\n");
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("sys/utsname.h"))) {
+        if (!s_vhdr_seen[30]) {
+            s_vhdr_seen[30] = 1;
+            HostField fields[] = {
+                HOST_ARRAY(utsname, sysname, char), HOST_ARRAY(utsname, nodename, char),
+                HOST_ARRAY(utsname, release, char), HOST_ARRAY(utsname, version, char),
+                HOST_ARRAY(utsname, machine, char),
+            };
+            EMIT_HOST_STRUCT(utsname, fields);
+            pp_emit_str("extern int uname(struct utsname *);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/mman.h"))) {
         if (!s_vhdr_seen[11]) {
