@@ -1137,6 +1137,7 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern void clearerr(void *);\n"
                 "extern int ungetc(int, void *);\n"
                 "extern void *fopen(const char *, const char *);\n"
+                "extern FILE *freopen(const char *, const char *, FILE *);\n"
                 "extern void *popen(const char *, const char *);\n"
                 "extern int pclose(void *);\n"
                 "extern size_t fread(void *, size_t, size_t, void *);\n"
