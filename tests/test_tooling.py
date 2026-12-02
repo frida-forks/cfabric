@@ -95,7 +95,10 @@ def test_native_object(td):
             static int *cell = &table[1];
             int *remote = &external;
             int values[] = {[2] = 5, [0] = 4, [2] = 0};
-            int public_fn(int x) { return x + hidden; }
+            static int hidden_bias(void) { return hidden; }
+            static int add_bias(int x) { return x + hidden_bias(); }
+            static int (*bias_fn)(int) = add_bias;
+            int public_fn(int x) { return bias_fn(x); }
             int (*callback)(int) = public_fn;
             typedef __attribute__((aligned(1))) unsigned short Unaligned;
             static struct { char tag; Unaligned words[4]; } record = {0, {1, 2, 3, 0x3456}};
@@ -127,6 +130,10 @@ def test_native_object(td):
             }
         """,
     }
+    unused_body = "x = (x + 1) ^ 3;\n" * 24
+    sources["library.c"] += "".join(
+        f"static inline int unused_{i}(int x) {{ {unused_body} return x; }}\n"
+        for i in range(1100))
     for path, source in sources.items():
         with open(os.path.join(td, path), "w") as f:
             f.write(source)

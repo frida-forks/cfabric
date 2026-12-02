@@ -39,6 +39,8 @@ typedef struct {
 typedef struct {
     int      core_id;
     uint32_t body_tok;     /* Token index of '{' */
+    uint32_t body_end;
+    bool     reachable;
     CfStr    param_names[16];
 } FuncBodyInfo;
 
@@ -7052,6 +7054,50 @@ static void parse_typedef_decl(void) {
     add_typedef(alias, base);
 }
 
+static void retain_body(uint16_t index, uint16_t *queue, uint32_t *count) {
+    if (index == UINT16_MAX || s_func_bodies[index].reachable) return;
+    s_func_bodies[index].reachable = true;
+    queue[(*count)++] = index;
+}
+
+static void find_object_bodies(void) {
+    uint16_t by_core[MAX_CORES];
+    uint16_t queue[MAX_CORES];
+    uint32_t count = 0;
+    memset(by_core, 0xff, sizeof(by_core));
+    for (uint32_t i = 0; i < s_func_body_count; i++) {
+        FuncBodyInfo *body = &s_func_bodies[i];
+        by_core[body->core_id] = (uint16_t)i;
+        if (!g_cf.cores[body->core_id].is_static || body->core_id == g_cf.main_core_id) {
+            retain_body((uint16_t)i, queue, &count);
+            continue;
+        }
+        /* Retain definitions with static locals as their initialization also
+         * emits data and may refer to other internal symbols. */
+        for (uint32_t j = body->body_tok; j < body->body_end; j++) {
+            if (g_cf.tokens[j].kind == TOK_KW_STATIC) {
+                retain_body((uint16_t)i, queue, &count);
+                break;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < s_glob_init_count; i++) {
+        const GlobalInit *init = &s_glob_inits[i];
+        if (init->sym_kind == INIT_CORE) retain_body(by_core[init->sym_id], queue, &count);
+    }
+    /* A matching identifier is enough to retain an internal definition. This
+     * includes taking its address as well as a direct call. */
+    for (uint32_t i = 0; i < count; i++) {
+        const FuncBodyInfo *body = &s_func_bodies[queue[i]];
+        for (uint32_t j = body->body_tok; j < body->body_end; j++) {
+            const Token *token = &g_cf.tokens[j];
+            if (token->kind != TOK_IDENT) continue;
+            int cid = find_symbol(SYM_CORE, tok_link_name(token));
+            if (cid >= 0) retain_body(by_core[cid], queue, &count);
+        }
+    }
+}
+
 void cf_synth_program(void) {
     g_cf.node_count    = 0;
     g_cf.const_count   = 0;
@@ -7195,6 +7241,7 @@ void cf_synth_program(void) {
                 FuncBodyInfo *fb = &s_func_bodies[s_func_body_count++];
                 fb->core_id  = cid;
                 fb->body_tok = s_pos;
+                fb->reachable = false;
                 memcpy(fb->param_names, pnames, nparams * sizeof(pnames[0]));
 
                 /* Skip balanced { ... } body */
@@ -7204,6 +7251,7 @@ void cf_synth_program(void) {
                     else if (peek_kind() == TOK_RBRACE) { depth--; s_pos++; if (depth == 0) break; continue; }
                     s_pos++;
                 }
+                fb->body_end = s_pos;
             } else {
                 cf_die((int)cur_line(), "expected ';' or '{' after function header");
             }
@@ -7349,8 +7397,13 @@ void cf_synth_program(void) {
         }
     }
     /* ---- Pass B: Synthesize every defined IP Core ---- */
+    bool compact_object = (g_cf.cli_flags & CLI_HOSTED_OBJ) && !g_cf.par_threads;
+    if (compact_object) find_object_bodies();
     for (uint32_t f = 0; f < s_func_body_count; f++) {
         FuncBodyInfo *fb = &s_func_bodies[f];
+        uint32_t saved_consts = g_cf.const_count;
+        uint32_t saved_labels = g_cf.label_count;
+        uint32_t saved_strings = g_cf.str_used;
         s_cur_core_id = fb->core_id;
         s_cur_core    = &g_cf.cores[fb->core_id];
         s_cur_core->start_node      = g_cf.node_count;
@@ -7439,6 +7492,14 @@ void cf_synth_program(void) {
         /* 16-byte align local_mem_bytes */
         s_cur_core->local_mem_bytes = (s_cur_core->local_mem_bytes + 15u) & ~15u;
         s_cur_core->end_node = g_cf.node_count;
+        if (compact_object && !fb->reachable) {
+            /* Keep validation of unused definitions without retaining their IR. */
+            g_cf.node_count = s_cur_core->start_node;
+            g_cf.const_count = saved_consts;
+            g_cf.label_count = saved_labels;
+            g_cf.str_used = saved_strings;
+            s_cur_core->is_defined = 0;
+        }
     }
 
     /* ---- Synthesize any outlined parallel loop bodies ---- */
