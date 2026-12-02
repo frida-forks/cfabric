@@ -47,6 +47,7 @@ SOURCE = r"""
 
 static long g_counter;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
 static jmp_buf g_jb;
 
 #if defined(__CFABRIC__) && defined(__aarch64__)
@@ -89,6 +90,19 @@ static void deep(int n) { if (n == 0) longjmp(g_jb, 77); deep(n - 1); }
 
 int main(void) {
     if (!stdin) return 1;
+    pthread_mutexattr_t lock_attrs;
+    pthread_mutex_t recursive;
+    if (pthread_mutexattr_init(&lock_attrs) ||
+        pthread_mutexattr_settype(&lock_attrs, PTHREAD_MUTEX_RECURSIVE) ||
+        pthread_mutex_init(&recursive, &lock_attrs) || pthread_mutexattr_destroy(&lock_attrs) ||
+        pthread_mutex_lock(&recursive) || pthread_mutex_trylock(&recursive) ||
+        pthread_mutex_unlock(&recursive) || pthread_mutex_unlock(&recursive) ||
+        pthread_mutex_destroy(&recursive) || pthread_cond_signal(&g_cond) ||
+        pthread_cond_destroy(&g_cond)) return 1;
+    printf("pthread=%zu/%zu %zu/%zu %zu/%zu\n",
+           sizeof(pthread_mutex_t), _Alignof(pthread_mutex_t),
+           sizeof(pthread_cond_t), _Alignof(pthread_cond_t),
+           sizeof(pthread_mutexattr_t), _Alignof(pthread_mutexattr_t));
     sigset_t signal_set;
     if (sigemptyset(&signal_set) || sigaddset(&signal_set, SIGUSR1) ||
         sigismember(&signal_set, SIGUSR1) != 1) return 1;

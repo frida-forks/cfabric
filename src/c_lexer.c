@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <semaphore.h>
 #include <signal.h>
 #include <time.h>
@@ -35,7 +36,7 @@
 #define PP_STATIC_MACRO_TEXT (256u * 1024u)
 #define PP_STATIC_MACRO_PARAMS (256u * 1024u)
 #define PP_STATIC_BUF_COUNT  (2u + MAX_INC_DEPTH + 2u * (MAX_INC_DEPTH + 1u) + \
-                              MAX_MACRO_EXP_DEPTH + 2u)
+                              MAX_MACRO_EXP_DEPTH + 3u)
 #define PP_STATIC_ARENA_SIZE (PP_STATIC_OUTPUT + PP_STATIC_MACRO_TEXT + PP_STATIC_MACRO_PARAMS + \
                               PP_STATIC_BUF_COUNT * PP_STATIC_SLICE)
 static char   s_pp_arena[PP_STATIC_ARENA_SIZE];
@@ -57,6 +58,7 @@ static PpBuffer s_inc_paths[MAX_INC_DEPTH + 1];
 static PpBuffer s_logical_lines[MAX_INC_DEPTH + 1];
 static PpBuffer s_substitutions[MAX_MACRO_EXP_DEPTH];
 static PpBuffer s_if_pre, s_if_exp;   /* #if condition rewriting / expansion */
+static PpBuffer s_pthread_initializer;
 
 static bool pp_is_static(const char *p) {
     uintptr_t v = (uintptr_t)p;
@@ -81,6 +83,7 @@ static void pp_apply_static_policy(void) {
     pp_detach_heap(&s_pp_output);
     pp_detach_heap(&s_if_pre);
     pp_detach_heap(&s_if_exp);
+    pp_detach_heap(&s_pthread_initializer);
     for (int i = 0; i < MAX_INC_DEPTH; i++) pp_detach_heap(&s_inc_text[i]);
     for (int i = 0; i <= MAX_INC_DEPTH; i++) {
         pp_detach_heap(&s_inc_paths[i]);
@@ -347,6 +350,21 @@ static void emit_host_opaque(const char *name, size_t size, size_t alignment) {
              "typedef struct __attribute__((aligned(%zu))) { unsigned char __data[%zu]; } %s;\n",
              alignment, size, name);
     pp_emit_str(text);
+}
+
+static void define_pthread_initializer(CfStr name, const void *value, size_t size) {
+    const unsigned char *bytes = value;
+    while (size > 1 && bytes[size - 1] == 0) size--;
+    PpBuffer *body = &s_pthread_initializer;
+    body->len = 0;
+    pp_append(body, CF_STR_LIT("{{"));
+    for (size_t i = 0; i < size; i++) {
+        char number[8];
+        snprintf(number, sizeof(number), "%u,", bytes[i]);
+        pp_append(body, cf_str_cstr(number));
+    }
+    pp_append(body, CF_STR_LIT("}}"));
+    define_macro(name, cf_str(body->data, body->len), NULL, -1, false, false);
 }
 #define HOST_FIELD_SIZE(tag, member) sizeof(((struct tag *)0)->member)
 #define HOST_FIELD(tag, member) \
@@ -1035,30 +1053,40 @@ static void inject_virtual_header(CfStr hdr) {
         if (!s_vhdr_seen[13]) {
             s_vhdr_seen[13] = 1;
             pp_emit_str("typedef unsigned long pthread_t;\n");
-            /* Opaque, but size and initialiser signature are the ABI: Darwin's
-             * mutex is 64 bytes and must start with 0x32AAABA7, or
-             * pthread_mutex_lock() rejects it at run time. */
-#ifdef __APPLE__
+            EMIT_HOST_OPAQUE(pthread_attr_t);
+            EMIT_HOST_OPAQUE(pthread_mutex_t);
+            EMIT_HOST_OPAQUE(pthread_mutexattr_t);
+            EMIT_HOST_OPAQUE(pthread_cond_t);
+            EMIT_HOST_OPAQUE(pthread_condattr_t);
+            DEFINE_HOST_INT(PTHREAD_MUTEX_RECURSIVE);
+            static const pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+            static const pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+            define_pthread_initializer(CF_STR_LIT("PTHREAD_MUTEX_INITIALIZER"), &lock, sizeof(lock));
+            define_pthread_initializer(CF_STR_LIT("PTHREAD_COND_INITIALIZER"), &cond, sizeof(cond));
+            inject_timespec();
             pp_emit_str(
-                "typedef struct { long __sig; char __opaque[56]; } pthread_mutex_t;\n"
-                "typedef struct { long __sig; char __opaque[56]; } pthread_cond_t;\n"
-            );
-            DEFINE_MACRO("PTHREAD_MUTEX_INITIALIZER", "{ 0x32AAABA7, { 0 } }");
-#else
-            pp_emit_str(
-                "typedef struct { char __opaque[40]; } pthread_mutex_t;\n"
-                "typedef struct { char __opaque[48]; } pthread_cond_t;\n"
-            );
-            DEFINE_MACRO("PTHREAD_MUTEX_INITIALIZER", "{ { 0 } }");
-#endif
-            pp_emit_str(
-                "extern int pthread_create(pthread_t *, void *, void *(*)(void *), void *);\n"
+                "extern int pthread_attr_init(pthread_attr_t *);\n"
+                "extern int pthread_attr_destroy(pthread_attr_t *);\n"
+                "extern int pthread_attr_setstacksize(pthread_attr_t *, size_t);\n"
+                "extern int pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);\n"
+                "extern pthread_t pthread_self(void);\n"
+                "extern int pthread_equal(pthread_t, pthread_t);\n"
+                "extern void pthread_exit(void *);\n"
                 "extern int pthread_join(pthread_t, void **);\n"
-                "extern int pthread_mutex_init(pthread_mutex_t *, void *);\n"
+                "extern int pthread_mutexattr_init(pthread_mutexattr_t *);\n"
+                "extern int pthread_mutexattr_destroy(pthread_mutexattr_t *);\n"
+                "extern int pthread_mutexattr_settype(pthread_mutexattr_t *, int);\n"
+                "extern int pthread_mutex_init(pthread_mutex_t *, const pthread_mutexattr_t *);\n"
                 "extern int pthread_mutex_destroy(pthread_mutex_t *);\n"
                 "extern int pthread_mutex_lock(pthread_mutex_t *);\n"
                 "extern int pthread_mutex_unlock(pthread_mutex_t *);\n"
                 "extern int pthread_mutex_trylock(pthread_mutex_t *);\n"
+                "extern int pthread_cond_init(pthread_cond_t *, const pthread_condattr_t *);\n"
+                "extern int pthread_cond_destroy(pthread_cond_t *);\n"
+                "extern int pthread_cond_signal(pthread_cond_t *);\n"
+                "extern int pthread_cond_broadcast(pthread_cond_t *);\n"
+                "extern int pthread_cond_wait(pthread_cond_t *, pthread_mutex_t *);\n"
+                "extern int pthread_cond_timedwait(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);\n"
             );
 #ifdef __APPLE__
             /* The JIT write-protect toggle is part of the platform.  Declared in
