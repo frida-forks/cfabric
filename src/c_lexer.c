@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <inttypes.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <pthread.h>
 #include <pwd.h>
@@ -197,7 +198,7 @@ static void macro_index_insert(uint32_t idx) {
 }
 enum {
     VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_IOCTL, VH_GRP,
-    VH_NETDB, VH_COUNT
+    VH_NETDB, VH_NET_IF, VH_COUNT
 };
 static uint8_t  s_vhdr_seen[VH_COUNT]; /* prevent duplicate virtual header injection */
 
@@ -437,9 +438,14 @@ static void emit_host_struct(const char *tag, HostField *fields, size_t count,
         if (f->align > emitted_align) emitted_align = f->align;
         end = off + f->size;
     }
-    if (emitted_align != alignment || size % alignment)
+    if (emitted_align > alignment || size % alignment)
         cf_die(0, "cannot represent host struct %s alignment", tag);
-    pp_emit_str("};\n");
+    if (emitted_align < alignment) {
+        snprintf(text, sizeof(text), "} __attribute__((aligned(%zu)));\n", alignment);
+        pp_emit_str(text);
+    } else {
+        pp_emit_str("};\n");
+    }
 }
 
 static void inject_timespec(void) {
@@ -1081,6 +1087,20 @@ static void inject_virtual_header(CfStr hdr) {
         inject_termios();
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/socket.h"))) {
         inject_socket();
+    } else if (cf_str_eq(hdr, CF_STR_LIT("net/if.h"))) {
+        if (!s_vhdr_seen[VH_NET_IF]) {
+            s_vhdr_seen[VH_NET_IF] = 1;
+            DEFINE_HOST_INT(IF_NAMESIZE);
+#ifdef IFNAMSIZ
+            DEFINE_HOST_INT(IFNAMSIZ);
+#endif
+#ifdef __linux__
+            HostField fields[] = { HOST_ARRAY(ifreq, ifr_name, char), HOST_FIELD(ifreq, ifr_ifindex) };
+            EMIT_HOST_STRUCT(ifreq, fields);
+#endif
+            pp_emit_str("extern unsigned int if_nametoindex(const char *);\n"
+                        "extern char *if_indextoname(unsigned int, char *);\n");
+        }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/un.h"))) {
         if (!s_vhdr_seen[VH_UNIX]) {
             s_vhdr_seen[VH_UNIX] = 1;
