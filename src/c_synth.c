@@ -73,11 +73,14 @@ static uint32_t     s_object_ir_next;
 uint32_t cf_token_pos;
 static int      s_cur_core_id;
 static IPCore  *s_cur_core;
-static uint16_t s_local_keys[MAX_LOCALS];
-static CfStr    s_local_names[MAX_LOCALS];
-static LocalVar s_locals[MAX_LOCALS];
+/* Stack-resident bindings do not consume Flip-Flop slots. Keep stable
+ * addresses for the local table while nested initializer expressions parse. */
+#define MAX_LOCAL_BINDINGS 8192u
+static uint16_t s_local_keys[MAX_LOCAL_BINDINGS];
+static CfStr    s_local_names[MAX_LOCAL_BINDINGS];
+static LocalVar s_locals[MAX_LOCAL_BINDINGS];
 static uint32_t s_local_count;
-static CfStr    s_escaped_names[64];
+static CfStr    s_escaped_names[MAX_LOCAL_BINDINGS];
 static uint32_t s_escaped_count;
 
 /* Straight-line SSA wire cache for Flip-Flops */
@@ -276,6 +279,8 @@ static inline uint16_t local_name_key(CfStr name) {
 }
 
 static LocalVar *push_local(CfStr name) {
+    unsigned limit = g_cf.allow_buffer_growth ? MAX_LOCAL_BINDINGS : MAX_LOCALS;
+    if (s_local_count >= limit) cf_die((int)cur_line(), "too many local variables");
     uint32_t id = s_local_count++;
     s_local_keys[id] = local_name_key(name);
     s_local_names[id] = name;
@@ -309,10 +314,16 @@ int cf_synth_find_local(CfStr name) {
 }
 
 static bool is_escaped_name(CfStr name) {
+    /* Conservatively keep locals on the stack if the prescan fills its table. */
+    if (s_escaped_count == MAX_LOCAL_BINDINGS) return true;
     for (uint32_t i = 0; i < s_escaped_count; i++) {
         if (cf_str_eq(s_escaped_names[i], name)) return true;
     }
     return false;
+}
+
+static void record_escaped_name(CfStr name) {
+    if (!is_escaped_name(name)) s_escaped_names[s_escaped_count++] = name;
 }
 
 /* ============================================================================
@@ -321,7 +332,7 @@ static bool is_escaped_name(CfStr name) {
 static uint16_t emit_node(uint8_t op, uint8_t flags, uint8_t aux,
                           uint16_t in0, uint16_t in1, uint16_t in2, int32_t imm) {
     if (g_cf.node_count >= MAX_NODES) {
-        cf_die((int)cur_line(), "netlist node overflow (max %d)", MAX_NODES);
+        cf_die((int)cur_line(), "netlist node overflow (max %d) in %s", MAX_NODES, s_cur_core ? s_cur_core->name : "unknown");
     }
     uint16_t id = (uint16_t)g_cf.node_count++;
     Node *n = &g_cf.nodes[id];
@@ -910,6 +921,10 @@ static LVal member_lval(const StructField *field, uint16_t base) {
 }
 
 static void emit_struct_copy(uint16_t dst_addr, uint16_t src_addr, uint32_t bytes) {
+    if (cf_batches_object_ir() && bytes > 4) {
+        emit_node(OP_MEM_BLOCK, 0, 0, dst_addr, src_addr, WIRE_NONE, (int32_t)bytes);
+        return;
+    }
     uint32_t off = 0;
     while (off + 8 <= bytes) {
         uint16_t v = emit_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(MEM_I64, 0),
@@ -2810,6 +2825,10 @@ static uint32_t parse_glob_init_into(uint32_t data_off, CType *ty, bool standalo
 static void emit_zero_stack_bytes(uint32_t stack_off, uint32_t sz) {
     uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
                               WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)stack_off);
+    if (cf_batches_object_ir() && sz > 4) {
+        emit_node(OP_MEM_BLOCK, 0, 0, base, WIRE_NONE, WIRE_NONE, (int32_t)sz);
+        return;
+    }
     uint16_t z = emit_const_int(0);
     uint32_t off = 0;
     while (off + 8 <= sz) {
@@ -3097,8 +3116,81 @@ static uint32_t reserve_local_storage(CType type, uint8_t requested) {
     return off;
 }
 
+/* Large arrays of constant scalars or flat records can be copied from one
+ * literal. Keep the scan conservative so dynamic or nested initializers
+ * retain the normal run-time evaluation and sequencing. */
+static bool can_pack_array_initializer(void) {
+    unsigned depth = 1;
+    for (uint32_t i = cf_token_pos + 1; i < g_cf.tok_count; i++) {
+        const Token *t = &g_cf.tokens[i];
+        switch (t->kind) {
+        case TOK_LBRACE:
+            if (++depth > 2) return false;
+            break;
+        case TOK_RBRACE:
+            if (!--depth) return true;
+            break;
+        case TOK_INT: case TOK_CHAR: case TOK_KW_TRUE: case TOK_KW_FALSE:
+        case TOK_KW_INT: case TOK_KW_LONG: case TOK_KW_SHORT: case TOK_KW_CHAR:
+        case TOK_KW_UNSIGNED: case TOK_KW_SIGNED:
+        case TOK_PLUS: case TOK_MINUS: case TOK_COMMA: case TOK_LPAREN: case TOK_RPAREN:
+            break;
+        case TOK_DOT:
+        case TOK_ASSIGN:
+            if (depth != 2) return false;
+            break;
+        case TOK_IDENT: {
+            if (g_cf.tokens[i - 1].kind == TOK_DOT) break;
+            if (g_cf.tokens[i - 1].kind == TOK_LPAREN &&
+                g_cf.tokens[i + 1].kind == TOK_RPAREN && cf_is_type_start(i)) break;
+            CfStr name = tok_name(t);
+            if (cf_synth_find_local(name) >= 0 || cf_synth_find_symbol(SYM_ENUM, name) < 0 ||
+                g_cf.tokens[i + 1].kind == TOK_LPAREN) return false;
+            break;
+        }
+        default:
+            return false;
+        }
+    }
+    return false;
+}
+
 static void init_local_aggregate(uint32_t off, CType type) {
-    emit_zero_stack_bytes(off, cf_type_size(type));
+    uint32_t size = cf_type_size(type);
+    if (cf_batches_object_ir() && g_cf.allow_buffer_growth && is_init_array(type) &&
+        size >= 512 && size <= DATA_ARENA_SIZE && peek_kind() == TOK_LBRACE &&
+        can_pack_array_initializer()) {
+        uint32_t first = s_glob_init_count;
+        parse_glob_init_into(0, &type, false);
+        unsigned char *data = calloc(size, 1);
+        if (!data) cf_die((int)cur_line(), "cannot pack constant array initializer");
+        for (uint32_t i = first; i < s_glob_init_count; i++) {
+            const GlobalInit *init = &s_glob_inits[i];
+            uint32_t width = cf_mem_width(init->mem_kind);
+            if (init->data_off > size || width > size - init->data_off ||
+                (init->sym_kind != INIT_VALUE && init->sym_kind != INIT_MASKED_BYTE)) {
+                free(data);
+                cf_die((int)cur_line(), "invalid constant array initializer");
+            }
+            unsigned char *bytes = data + init->data_off;
+            if (init->sym_kind == INIT_MASKED_BYTE) {
+                *bytes = (uint8_t)((*bytes & ~init->sym_id) | init->val);
+            } else {
+                for (uint32_t b = 0; b < width; b++)
+                    bytes[b] = (uint8_t)((uint64_t)init->val >> (b * 8));
+            }
+        }
+        s_glob_init_count = first;
+        uint32_t offset = cf_store_literal(data, size);
+        free(data);
+        uint16_t dest = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
+                                  WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)off);
+        uint16_t src = emit_node(OP_STR_ADDR, FLAG_PURE, 0,
+                                 WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)offset);
+        emit_struct_copy(dest, src, size);
+        return;
+    }
+    emit_zero_stack_bytes(off, size);
     parse_local_aggregate(off, type);
 }
 
@@ -3121,8 +3213,6 @@ static LVal synth_compound_literal(CType type) {
 }
 
 static void add_local_var(CfStr name, CType ty, bool has_init, uint8_t alignment) {
-    if (s_local_count >= MAX_LOCALS) cf_die((int)cur_line(), "too many local variables");
-
     /* `T a[] = {...}` / `char a[] = "..."`: the declarator has no length, so
      * take it from the initializer before deciding how much stack to reserve. */
     if (has_init && ty.is_array && ty.array_len == 0) {
@@ -3289,7 +3379,6 @@ static void synth_local_decl(void) {
             gv->alignment = (uint8_t)al;
             g_cf.data_used = (g_cf.data_used + al - 1) & ~(al - 1);
             gv->data_off = g_cf.data_used;
-            if (s_local_count >= MAX_LOCALS) cf_die((int)cur_line(), "too many local variables");
             LocalVar *lv = push_local(name);
             memset(lv, 0, sizeof(*lv));
             lv->type        = ty;
@@ -4179,15 +4268,12 @@ static void par_prescan_escaped(uint32_t s, uint32_t e) {
     for (uint32_t p = s; p + 1 < e; p++) {
         if (g_cf.tokens[p].kind != TOK_AMP) continue;
         if (g_cf.tokens[p + 1].kind != TOK_IDENT) continue;
-        CfStr name = tok_name(&g_cf.tokens[p + 1]);
-        if (is_escaped_name(name)) continue;
-        if (s_escaped_count < 64) s_escaped_names[s_escaped_count++] = name;
+        record_escaped_name(tok_name(&g_cf.tokens[p + 1]));
     }
 }
 
 /* Append one local to the outlined core (params and captures are locals here). */
 static LocalVar *par_new_local(CfStr name, CType ty) {
-    if (s_local_count >= MAX_LOCALS) cf_die(0, "parallel region: too many locals");
     if (s_cur_core->num_locals >= MAX_LOCALS) cf_die(0, "parallel region: too many flip-flops");
     bool is_fp = ty_is_float(ty);
     uint16_t slot = cf_add_core_slot(s_cur_core, (FlopSlot){
@@ -6392,12 +6478,7 @@ static void prescan_escaped_locals(uint32_t body_tok) {
             bool is_unary = (prev != TOK_IDENT && prev != TOK_INT && prev != TOK_CHAR &&
                              prev != TOK_FLOAT && prev != TOK_RBRACK);
             if (prev == TOK_RPAREN) is_unary = parens_are_cast(p - 1);
-            if (is_unary && s_escaped_count < 64) {
-                CfStr name = tok_name(&g_cf.tokens[p + 1]);
-                if (!is_escaped_name(name)) {
-                    s_escaped_names[s_escaped_count++] = name;
-                }
-            }
+            if (is_unary) record_escaped_name(tok_name(&g_cf.tokens[p + 1]));
         }
         p++;
     }
