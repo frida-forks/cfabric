@@ -2324,11 +2324,34 @@ static ExprVal synth_atomic_builtin(uint8_t op, bool subtract, uint32_t line) {
     return (ExprVal){wire, op == OP_ATOMIC_ST ? make_type(TY_VOID) : type};
 }
 
+static ExprVal synth_float_classification(bool nan) {
+    ExprVal value = synth_assign();
+    expect_tok(TOK_RPAREN, "')' after classification operand");
+    if (!ty_is_float(value.type))
+        cf_die((int)cur_line(), "floating classification requires a floating operand");
+    bool f32 = ty_is_f32(value.type);
+    uint32_t offset = reserve_local_storage(value.type, 0);
+    uint16_t address = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE,
+                                 WIRE_NONE, (int32_t)offset);
+    LVal object = {LV_MEM, 0, address, WIRE_NONE, 0, 0, value.type};
+    emit_mem_store(object, value.wire);
+    object.type = make_type(f32 ? TY_U32 : TY_U64);
+    uint16_t bits = emit_mem_load(object);
+    uint16_t mask = emit_const_int(f32 ? INT32_MAX : INT64_MAX);
+    uint16_t magnitude = emit_node(OP_AND, FLAG_PURE, 0, bits, mask, WIRE_NONE, 0);
+    uint16_t infinity = emit_const_int(f32 ? 0x7f800000 : INT64_C(0x7ff0000000000000));
+    uint16_t result = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, nan ? CC_HI : CC_EQ,
+                                magnitude, infinity, WIRE_NONE, 0);
+    return (ExprVal){result, make_type(TY_I32)};
+}
+
 static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
     expect_tok(TOK_LPAREN, "'('");
 
     if (cf_str_eq(name, CF_STR_LIT("__builtin_offsetof")))
         return (ExprVal){emit_const_int(parse_offsetof_args()), make_type(TY_U64)};
+    if (cf_str_eq(name, CF_STR_LIT("__builtin_isinf"))) return synth_float_classification(false);
+    if (cf_str_eq(name, CF_STR_LIT("__builtin_isnan"))) return synth_float_classification(true);
 
     if (cf_str_eq(name, CF_STR_LIT("va_start")) || cf_str_eq(name, CF_STR_LIT("va_arg")) ||
         cf_str_eq(name, CF_STR_LIT("va_end")) || cf_str_eq(name, CF_STR_LIT("va_copy")))

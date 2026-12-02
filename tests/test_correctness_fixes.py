@@ -402,6 +402,20 @@ def differential_cases():
         }
     """
 
+    out["classify_floating_values"] = r"""
+        #include <math.h>
+        #include <stdio.h>
+        int main(void) {
+            volatile double zero = 0.0;
+            double values[] = { -1.0 / zero, zero / zero, 3.0 };
+            int i = 0;
+            int inf = !!isinf(values[i++]);
+            printf("%d %d %d %d %d %d\n", inf, !!isnan(values[1]),
+                   !!isnan(values[0]), !!isinf(values[1]), !!isinf((float)values[2]), i);
+            return 0;
+        }
+    """
+
     out["parameter_hides_typedef"] = r"""
         #include <stdio.h>
         typedef char buffer[32];

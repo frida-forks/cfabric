@@ -602,6 +602,10 @@ static void inject_virtual_header(CfStr hdr) {
             s_vhdr_seen[1] = 1;
             DEFINE_MACRO("M_PI", "3.14159265358979323846");
             DEFINE_MACRO("M_E",  "2.71828182845904523536");
+            define_macro(CF_STR_LIT("isinf"), CF_STR_LIT("__builtin_isinf(x)"),
+                         (CfStr[]){CF_STR_LIT("x")}, 1, false, true);
+            define_macro(CF_STR_LIT("isnan"), CF_STR_LIT("__builtin_isnan(x)"),
+                         (CfStr[]){CF_STR_LIT("x")}, 1, false, true);
             pp_emit_str(
                 "extern double sqrt(double);\n"
                 "extern double fabs(double);\n"
