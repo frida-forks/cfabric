@@ -26,6 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/select.h>
@@ -192,7 +193,9 @@ static void macro_index_insert(uint32_t idx) {
     s_macro_next[idx] = s_macro_head[b];
     s_macro_head[b] = (int32_t)idx + 1;
 }
-enum { VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_COUNT };
+enum {
+    VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_IOCTL, VH_COUNT
+};
 static uint8_t  s_vhdr_seen[VH_COUNT]; /* prevent duplicate virtual header injection */
 
 /* ---- pp_buf line -> original source line ----------------------------------
@@ -1319,6 +1322,27 @@ static void inject_virtual_header(CfStr hdr) {
             HostField zone[] = { HOST_FIELD(timezone, tz_minuteswest), HOST_FIELD(timezone, tz_dsttime) };
             EMIT_HOST_STRUCT(timezone, zone);
             pp_emit_str("extern int gettimeofday(struct timeval *, void *);\n");
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("sys/ioctl.h"))) {
+        if (!s_vhdr_seen[VH_IOCTL]) {
+            s_vhdr_seen[VH_IOCTL] = 1;
+            HostField fields[] = {
+                HOST_FIELD(winsize, ws_row), HOST_FIELD(winsize, ws_col),
+                HOST_FIELD(winsize, ws_xpixel), HOST_FIELD(winsize, ws_ypixel),
+            };
+            EMIT_HOST_STRUCT(winsize, fields);
+            DEFINE_MACRO("FIONREAD", STRINGIFY_HOST(FIONREAD));
+            DEFINE_MACRO("FIONBIO", STRINGIFY_HOST(FIONBIO));
+            DEFINE_MACRO("TIOCGWINSZ", STRINGIFY_HOST(TIOCGWINSZ));
+            DEFINE_MACRO("TIOCSWINSZ", STRINGIFY_HOST(TIOCSWINSZ));
+#ifdef SIOCGIFINDEX
+            DEFINE_HOST_INT(SIOCGIFINDEX);
+#endif
+#if defined(__linux__) && !defined(__GLIBC__)
+            pp_emit_str("extern int ioctl(int, int, ...);\n");
+#else
+            pp_emit_str("extern int ioctl(int, unsigned long, ...);\n");
+#endif
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/resource.h"))) {
         if (!s_vhdr_seen[VH_RESOURCE]) {
