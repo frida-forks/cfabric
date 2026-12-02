@@ -178,6 +178,20 @@ def differential_cases():
         "    nested(2) != 9 || nested(3) != 7 || nested(100) != 9 || nested(~0u) != 11; }\n"
     )
 
+    out["static_record_literals"] = """
+        #include <stdio.h>
+        typedef struct { int value; const char *name; } Record;
+        #define RECORD(n, s) (Record){.value = (n), .name = s}
+        static Record file[] = { RECORD(1, "one"), RECORD(2, "two") };
+        static struct { Record nested[2]; } grouped = { { RECORD(3, "three"), RECORD(4, "four") } };
+        int main(void) {
+            static const Record local = RECORD(5, "five");
+            printf("%d %s %d %s %d %s\\n", file[1].value, file[1].name,
+                   grouped.nested[1].value, grouped.nested[1].name, local.value, local.name);
+            return 0;
+        }
+    """
+
     out["flexible_array"] = """
         #include <stdio.h>
         #include <stdlib.h>

@@ -7262,6 +7262,13 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
 }
 
 static void parse_glob_init_into(uint32_t data_off, CType *ty) {
+    if (ty_is_struct(*ty) && is_compound_literal(s_pos)) {
+        s_pos++;
+        CType literal = parse_type_name();
+        expect_tok(TOK_RPAREN, "')' before record literal initializer");
+        if (!ty_is_struct(literal) || literal.base != ty->base)
+            cf_die((int)cur_line(), "record initializer has a different type from its object");
+    }
     const Token *string = array_init_string(*ty);
     if (string) {
         consume_array_init_string(string);
@@ -7275,7 +7282,15 @@ static void parse_glob_init_into(uint32_t data_off, CType *ty) {
         s_pos++;
         while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
             InitSlot slot = init_next_slot(&cursor);
-            if (peek_kind() != TOK_LBRACE) slot = init_elide_braces(&cursor, slot, make_type(TY_VOID));
+            if (peek_kind() != TOK_LBRACE) {
+                CType value = make_type(TY_VOID);
+                if ((is_init_array(slot.type) || ty_is_struct(slot.type)) && is_compound_literal(s_pos)) {
+                    uint32_t saved = s_pos++;
+                    value = parse_type_name();
+                    s_pos = saved;
+                }
+                slot = init_elide_braces(&cursor, slot, value);
+            }
             bool bitfield = slot.field && slot.field->bit_size;
             uint32_t size = bitfield ? (slot.field->bit_shift + slot.field->bit_size + 6u) / 8u
                                      : cf_type_size(slot.type);
