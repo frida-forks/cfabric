@@ -1679,6 +1679,9 @@ static bool inject_virtual_header(CfStr hdr) {
             s_vhdr_seen[17] = 1;
             DEFINE_HOST_INT(WNOHANG);
             DEFINE_HOST_INT(WUNTRACED);
+#ifdef __WALL
+            DEFINE_HOST_INT(__WALL);
+#endif
 #ifdef WCONTINUED
             DEFINE_HOST_INT(WCONTINUED);
             DEFINE_WAIT_MACRO(WIFCONTINUED);
