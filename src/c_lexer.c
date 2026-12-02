@@ -608,6 +608,8 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern char *fgets(char *, int, void *);\n"
                 "extern int fileno(void *);\n"
                 "extern int feof(void *);\n"
+                "extern int ferror(void *);\n"
+                "extern void clearerr(void *);\n"
                 "extern int ungetc(int, void *);\n"
                 "extern void *fopen(const char *, const char *);\n"
                 "extern void *popen(const char *, const char *);\n"
