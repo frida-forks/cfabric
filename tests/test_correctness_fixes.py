@@ -142,6 +142,7 @@ def differential_cases():
         PACKED(typedef struct { char tag; unsigned long value; }) Record;
         struct __attribute__((aligned(16))) Aligned { char tag; int value; };
         struct Field { char tag; int value __attribute__((packed)); };
+        struct AlignedMembers { char tag; char __attribute__((aligned(8))) left[2], right; };
         typedef __attribute__((aligned(1))) unsigned int U32;
         static char global_pad[3];
         static char global __attribute__((aligned(16))) = 17;
@@ -151,6 +152,7 @@ def differential_cases():
             Record r = { .tag = 'x', .value = 0x1234 };
             struct Aligned a = { 'y', 3 };
             struct Field field = { 'z', 11 };
+            struct AlignedMembers members;
             U32 spare[3] __attribute__((__unused__));
             char lead[3] = { 't' };
             __attribute__((aligned(16))) char aligned[3] = { 'x' };
@@ -163,6 +165,8 @@ def differential_cases():
             printf("%zu %zu %zu %d\\n", (size_t)((uintptr_t)&global % 16),
                    (size_t)((uintptr_t)aligned % 16), (size_t)((uintptr_t)group % 16),
                    global_pad[2] + aligned[0] + group[0] + global);
+            printf("%zu %td %td\\n", sizeof(members), members.left - (char *)&members,
+                   &members.right - (char *)&members);
             return 0;
         }
     """

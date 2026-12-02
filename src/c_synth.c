@@ -1111,7 +1111,8 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
 
     expect_tok(TOK_LBRACE, "'{' in struct/union");
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-        CType fbase = parse_type_spec(NULL, NULL);
+        DeclAttributes declaration = {0};
+        CType fbase = parse_type_spec_attrs(NULL, NULL, &declaration);
         for (;;) {
             CType ft = fbase;
             parse_pointer_stars(&ft);
@@ -1153,7 +1154,7 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
                     strncmp(g_cf.structs[ft.base - TY_STRUCT_BASE].name, "__anon_", 7))
                     cf_die((int)cur_line(), "expected struct/union field name");
             }
-            DeclAttributes field = {0};
+            DeclAttributes field = declaration;
             parse_attributes(&field);
             if (flexible && (is_union || !have_named || peek_kind() != TOK_SEMI ||
                              g_cf.tokens[s_pos + 1].kind != TOK_RBRACE))
