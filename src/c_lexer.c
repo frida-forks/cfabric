@@ -28,6 +28,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/utsname.h>
@@ -189,7 +190,7 @@ static void macro_index_insert(uint32_t idx) {
     s_macro_next[idx] = s_macro_head[b];
     s_macro_head[b] = (int32_t)idx + 1;
 }
-static uint8_t  s_vhdr_seen[33]; /* prevent duplicate virtual header injection */
+static uint8_t  s_vhdr_seen[34]; /* prevent duplicate virtual header injection */
 
 /* ---- pp_buf line -> original source line ----------------------------------
  * The preprocessor inlines #include bodies and virtual <stdio.h>-style headers
@@ -439,7 +440,7 @@ static void inject_timespec(void) {
     EMIT_HOST_STRUCT(timespec, fields);
 }
 
-static void inject_user_ids(void) {
+static void inject_sys_types(void) {
     if (s_vhdr_seen[28]) return;
     s_vhdr_seen[28] = 1;
     char text[128];
@@ -447,6 +448,7 @@ static void inject_user_ids(void) {
              "typedef uint%zu_t uid_t;\ntypedef uint%zu_t gid_t;\ntypedef %sint%zu_t id_t;\n",
              8 * sizeof(uid_t), 8 * sizeof(gid_t), (id_t)-1 > 0 ? "u" : "", 8 * sizeof(id_t));
     pp_emit_str(text);
+    pp_emit_str("typedef long ssize_t;\ntypedef long off_t;\ntypedef int pid_t;\n");
 }
 
 static void inject_termios(void) {
@@ -526,6 +528,69 @@ static void inject_select(void) {
     pp_emit_str(
         "extern void *memset(void *, int, size_t);\n"
         "extern int select(int, fd_set *, fd_set *, fd_set *, struct timeval *);\n"
+    );
+}
+
+static void inject_socket(void) {
+    if (s_vhdr_seen[33]) return;
+    s_vhdr_seen[33] = 1;
+    inject_sys_types();
+    char text[96];
+    snprintf(text, sizeof(text), "typedef %sint%zu_t socklen_t;\ntypedef uint%zu_t sa_family_t;\n",
+             (socklen_t)-1 > 0 ? "u" : "", 8 * sizeof(socklen_t), 8 * sizeof(sa_family_t));
+    pp_emit_str(text);
+    HostField address[] = {
+#ifdef __APPLE__
+        HOST_FIELD(sockaddr, sa_len),
+#endif
+        HOST_TYPED(sockaddr, sa_family, sa_family_t), HOST_ARRAY(sockaddr, sa_data, char),
+    };
+    EMIT_HOST_STRUCT(sockaddr, address);
+    HostField linger[] = { HOST_FIELD(linger, l_onoff), HOST_FIELD(linger, l_linger) };
+    EMIT_HOST_STRUCT(linger, linger);
+    DEFINE_HOST_INT(AF_UNSPEC);
+    DEFINE_HOST_INT(AF_UNIX);
+    DEFINE_HOST_INT(AF_INET);
+    DEFINE_HOST_INT(AF_INET6);
+    DEFINE_HOST_INT(PF_UNIX);
+#ifdef AF_CAN
+    DEFINE_HOST_INT(AF_CAN);
+    DEFINE_HOST_INT(PF_CAN);
+#endif
+    DEFINE_HOST_INT(SOCK_STREAM);
+    DEFINE_HOST_INT(SOCK_DGRAM);
+    DEFINE_HOST_INT(SOCK_RAW);
+    DEFINE_HOST_INT(SOCK_SEQPACKET);
+    DEFINE_HOST_INT(SOL_SOCKET);
+    DEFINE_HOST_INT(SO_ERROR);
+    DEFINE_HOST_INT(SO_LINGER);
+    DEFINE_HOST_INT(SO_RCVTIMEO);
+    DEFINE_HOST_INT(SO_REUSEADDR);
+    DEFINE_HOST_INT(SO_SNDBUF);
+    DEFINE_HOST_INT(SHUT_RD);
+    DEFINE_HOST_INT(SHUT_WR);
+    DEFINE_HOST_INT(SHUT_RDWR);
+    DEFINE_HOST_INT(MSG_PEEK);
+    DEFINE_HOST_INT(MSG_DONTWAIT);
+#ifdef MSG_NOSIGNAL
+    DEFINE_HOST_INT(MSG_NOSIGNAL);
+#endif
+    pp_emit_str(
+        "extern int socket(int, int, int);\n"
+        "extern int socketpair(int, int, int, int *);\n"
+        "extern int bind(int, const struct sockaddr *, socklen_t);\n"
+        "extern int connect(int, const struct sockaddr *, socklen_t);\n"
+        "extern int listen(int, int);\n"
+        "extern int accept(int, struct sockaddr *, socklen_t *);\n"
+        "extern int getsockname(int, struct sockaddr *, socklen_t *);\n"
+        "extern int getpeername(int, struct sockaddr *, socklen_t *);\n"
+        "extern int getsockopt(int, int, int, void *, socklen_t *);\n"
+        "extern int setsockopt(int, int, int, const void *, socklen_t);\n"
+        "extern int shutdown(int, int);\n"
+        "extern ssize_t send(int, const void *, size_t, int);\n"
+        "extern ssize_t recv(int, void *, size_t, int);\n"
+        "extern ssize_t sendto(int, const void *, size_t, int, const struct sockaddr *, socklen_t);\n"
+        "extern ssize_t recvfrom(int, void *, size_t, int, struct sockaddr *, socklen_t *);\n"
     );
 }
 
@@ -968,13 +1033,15 @@ static void inject_virtual_header(CfStr hdr) {
      * to nothing, and the emit stage reports
      * `unresolved external symbol 'X' (not available for this target)`. */
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/types.h"))) {
-        inject_user_ids();
+        inject_sys_types();
     } else if (cf_str_eq(hdr, CF_STR_LIT("termios.h"))) {
         inject_termios();
+    } else if (cf_str_eq(hdr, CF_STR_LIT("sys/socket.h"))) {
+        inject_socket();
     } else if (cf_str_eq(hdr, CF_STR_LIT("unistd.h"))) {
         if (!s_vhdr_seen[8]) {
             s_vhdr_seen[8] = 1;
-            inject_user_ids();
+            inject_sys_types();
             DEFINE_MACRO("STDIN_FILENO",  "0");
             DEFINE_MACRO("STDOUT_FILENO", "1");
             DEFINE_MACRO("STDERR_FILENO", "2");
@@ -988,9 +1055,6 @@ static void inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("_SC_NPROCESSORS_ONLN", "84");
 #endif
             pp_emit_str(
-                "typedef long ssize_t;\n"
-                "typedef long off_t;\n"
-                "typedef int pid_t;\n"
                 "extern ssize_t read(int, void *, size_t);\n"
                 "extern ssize_t write(int, const void *, size_t);\n"
                 "extern off_t lseek(int, off_t, int);\n"
@@ -1033,7 +1097,7 @@ static void inject_virtual_header(CfStr hdr) {
     } else if (cf_str_eq(hdr, CF_STR_LIT("pwd.h"))) {
         if (!s_vhdr_seen[29]) {
             s_vhdr_seen[29] = 1;
-            inject_user_ids();
+            inject_sys_types();
             HostField fields[] = {
                 HOST_TYPED(passwd, pw_name, char *), HOST_TYPED(passwd, pw_passwd, char *),
                 HOST_FIELD(passwd, pw_uid), HOST_FIELD(passwd, pw_gid),
