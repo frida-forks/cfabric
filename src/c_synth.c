@@ -964,8 +964,12 @@ static void parse_attributes(DeclAttributes *attrs) {
                        cf_str_eq(name, CF_STR_LIT("deprecated")) ||
                        cf_str_eq(name, CF_STR_LIT("warn_unused_result")) ||
                        cf_str_eq(name, CF_STR_LIT("format")) ||
-                       cf_str_eq(name, CF_STR_LIT("nonnull"))) {
-                /* Diagnostic annotations have no effect on generated code. */
+                       cf_str_eq(name, CF_STR_LIT("nonnull")) ||
+                       cf_str_eq(name, CF_STR_LIT("nothrow")) ||
+                       cf_str_eq(name, CF_STR_LIT("malloc")) ||
+                       cf_str_eq(name, CF_STR_LIT("alloc_size")) ||
+                       cf_str_eq(name, CF_STR_LIT("pure"))) {
+                /* CFabric does not use these diagnostic and optimization annotations. */
                 if (peek_kind() == TOK_LPAREN) {
                     unsigned depth = 1;
                     s_pos++;
