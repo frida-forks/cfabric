@@ -112,6 +112,22 @@ def differential_cases():
         }
     """
 
+    out["multiline_macro_comments"] = """
+        #include <stdio.h>
+        #define PACK(declaration) declaration __attribute__((packed))
+        PACK(
+        struct Record {
+            char byte; // Keep collecting the outer invocation.
+            PACK(struct { char tag; // This comment is in a nested invocation.
+                          int value; }) fields;
+        });
+        int main(void) {
+            struct Record record = {0, {0, 17}};
+            printf("%zu %d\\n", sizeof(record), record.fields.value);
+            return 0;
+        }
+    """
+
     out["flexible_array"] = """
         #include <stdio.h>
         #include <stdlib.h>

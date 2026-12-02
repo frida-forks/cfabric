@@ -2164,7 +2164,11 @@ static CfStr collect_line(const char **src, int *line, bool *in_comment, PpBuffe
         if (p[0] == '/' && p[1] == '/') {
             comment = p;
             p += strcspn(p, "\n");
-            break;
+            if (!depth) break;
+            pp_append(buf, cf_str_between(segment, comment));
+            segment = p;
+            comment = NULL;
+            continue;
         }
         if (p[0] == '/' && p[1] == '*') {
             pp_append(buf, cf_str_between(segment, p));
