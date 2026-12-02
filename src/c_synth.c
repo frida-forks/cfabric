@@ -1404,6 +1404,8 @@ static ExprVal synth_assign(void);
 static ExprVal synth_cond(void);
 static ExprVal synth_unary(void);
 static void    synth_stmt(void);
+static void    synth_stmt_value(ExprVal *value);
+static void    synth_block(ExprVal *value);
 static uint32_t reserve_local_storage(CType type, uint8_t requested);
 static uint32_t parse_label_address(void);
 static uint16_t lval_address(LVal lv);
@@ -2073,7 +2075,12 @@ static ExprVal synth_postfix(LVal *out_lv) {
         /* Keep the lvalue when a grouped operand is used by a mutating
          * postfix operator or when the caller requests it. */
         uint32_t close = paren_group_close(s_pos);
-        if (close && g_cf.tokens[close + 1].kind == TOK_LBRACE && is_type_start(s_pos + 1)) {
+        if (g_cf.tokens[s_pos + 1].kind == TOK_LBRACE) {
+            s_pos++;
+            synth_block(&ev);
+            expect_tok(TOK_RPAREN, "')' after statement expression");
+            if (ev.wire == WIRE_NONE) ev.wire = emit_const_int(0);
+        } else if (close && g_cf.tokens[close + 1].kind == TOK_LBRACE && is_type_start(s_pos + 1)) {
             s_pos++;
             CType type = parse_type_name();
             expect_tok(TOK_RPAREN, "')' before compound literal initializer");
@@ -3908,17 +3915,20 @@ static void synth_local_decl(void) {
     expect_tok(TOK_SEMI, "';' after declaration");
 }
 
-static void synth_block(void) {
+static void synth_block(ExprVal *value) {
     expect_tok(TOK_LBRACE, "'{'");
     uint32_t prev_locals = s_local_count;
     s_scope_depth++;
+    ExprVal empty = {WIRE_NONE, make_type(TY_VOID)};
+    if (value) *value = empty;
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
+        if (value) *value = empty;
         if (peek_kind() == TOK_KW_TYPEDEF) {
             parse_typedef_decl();
         } else if (is_type_start(s_pos)) {
             synth_local_decl();
         } else {
-            synth_stmt();
+            synth_stmt_value(value);
         }
     }
     expect_tok(TOK_RBRACE, "'}'");
@@ -5561,6 +5571,10 @@ static void synth_inline_asm(void) {
 }
 
 static void synth_stmt(void) {
+    synth_stmt_value(NULL);
+}
+
+static void synth_stmt_value(ExprVal *value) {
     uint16_t k = peek_kind();
     if (k == TOK_KW_CASE || k == TOK_KW_DEFAULT) {
         do {
@@ -5588,7 +5602,7 @@ static void synth_stmt(void) {
         cf_die((int)cur_line(), "nested loops/switches exceed %d", 32);
 
     if (k == TOK_SEMI) { s_pos++; return; }
-    if (k == TOK_LBRACE) { synth_block(); return; }
+    if (k == TOK_LBRACE) { synth_block(NULL); return; }
     if (tok_is_ident_eq(cur_tok(), CF_STR_LIT("__asm__")) ||
         tok_is_ident_eq(cur_tok(), CF_STR_LIT("__asm"))) {
         synth_inline_asm();
@@ -6897,7 +6911,7 @@ static void synth_stmt(void) {
         s_break_lbl[s_loop_sp] = end_label;
         s_loop_is_switch[s_loop_sp++] = 1;
         s_pos = body;
-        synth_block();
+        synth_block(NULL);
         s_loop_sp--;
         s_switch_body = outer;
         s_switch_label_count = first;
@@ -6926,8 +6940,9 @@ static void synth_stmt(void) {
     }
 
     /* Expression statement */
-    synth_expr();
+    ExprVal expression = synth_expr();
     expect_tok(TOK_SEMI, "';'");
+    if (value) *value = expression;
 }
 
 /* ============================================================================
@@ -7773,7 +7788,7 @@ void cf_synth_program(void) {
         }
 
         s_pos = fb->body_tok;
-        synth_block();
+        synth_block(NULL);
         flush_dirty_flops();
 
         for (uint32_t ul = 0; ul < s_user_lbl_count; ul++) {

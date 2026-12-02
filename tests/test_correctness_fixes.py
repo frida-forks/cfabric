@@ -284,6 +284,18 @@ suffix %s %c\n", TEXT, symbol);
         }
     """
 
+    out["gnu_statement_expression"] = """
+        #include <stdio.h>
+        #define COMPUTE(x) ({ int temporary = (x); if (temporary > 2) temporary += 9; temporary * 2; })
+        int main(void) {
+            int temporary = 3;
+            int result = COMPUTE(temporary++) + COMPUTE(2);
+            (void)({ int unused = ++temporary; });
+            printf("%d %d\\n", result, temporary);
+            return 0;
+        }
+    """
+
     out["flexible_array"] = """
         #include <stdio.h>
         #include <stdlib.h>
