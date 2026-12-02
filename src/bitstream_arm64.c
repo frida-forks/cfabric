@@ -468,13 +468,40 @@ static void emit_arm_mem_op(bool is_store, uint8_t mk, uint32_t val_reg,
     emit32(opc | (uimm12 << 10) | (addr << 5) | val_reg);
 }
 
+static void emit_arm_compare_exchange(const Node *n, uint32_t base, uint32_t size,
+                                      bool acquire, bool release) {
+    uint32_t expected = load_int_op(n->in1, 6);
+    uint32_t desired = load_int_op(n->in2, 7);
+    uint32_t dest = dst_int_reg(n, 8);
+    unsigned bytes = cf_mem_width(n->aux);
+    uint8_t kind = bytes == 8 ? MEM_I64 : bytes == 4 ? MEM_U32 : bytes == 2 ? MEM_U16 : MEM_U8;
+    emit_arm_mem_op(false, kind, 16, expected, WIRE_NONE, 0, 0);
+
+    emit32(size | 0x085F7C00u | (acquire ? 0x8000u : 0) | (base << 5) | 8u); /* ldxr/ldaxr */
+    emit32(0xEB10011Fu); /* cmp x8, x16 */
+    emit32(0x540000A1u); /* b.ne failure */
+    emit32(size | 0x08007C00u | (release ? 0x8000u : 0) | (base << 5) | desired); /* stxr/stlxr w0 */
+    emit32(0x35FFFF80u); /* cbnz w0, retry */
+    emit32(0x52800020u | dest); /* mov wD, #1 */
+    emit32(0x14000004u); /* b done */
+    emit32(0xD5033F5Fu); /* failure: clrex */
+    emit_arm_mem_op(true, kind, 8, expected, WIRE_NONE, 0, 0);
+    emit32(0x52800000u | dest); /* mov wD, #0 */
+    store_int_dst(n, dest);
+}
+
 static void emit_arm_atomic(const Node *n) {
     uint32_t base = load_int_op(n->in0, 17);
     uint32_t bytes = cf_mem_width(n->aux);
     uint32_t size = (bytes == 8 ? 3u : bytes == 4 ? 2u : bytes == 2 ? 1u : 0u) << 30;
-    int order = n->imm & ((1 << ATOMIC_RMW_SHIFT) - 1);
+    int order = n->imm & ((1 << ATOMIC_ORDER_BITS) - 1);
     bool acquire = order != ATOMIC_RELAXED && order != ATOMIC_RELEASE;
     bool release = order >= ATOMIC_RELEASE;
+    if (n->op == OP_ATOMIC_CAS) {
+        bool acquire_failure = (n->imm >> ATOMIC_ORDER_BITS) != ATOMIC_RELAXED;
+        emit_arm_compare_exchange(n, base, size, acquire || acquire_failure, release);
+        return;
+    }
     if (n->op == OP_ATOMIC_LD) {
         uint32_t dest = dst_int_reg(n, 8);
         if (acquire) emit32(size | 0x08dffc00u | (base << 5) | dest); /* ldar */
@@ -493,7 +520,7 @@ static void emit_arm_atomic(const Node *n) {
         [ATOMIC_RMW_ADD] = 0x0B000000u, [ATOMIC_RMW_AND] = 0x0A000000u,
         [ATOMIC_RMW_OR] = 0x2A000000u, [ATOMIC_RMW_XOR] = 0x4A000000u,
     };
-    unsigned operation = (unsigned)n->imm >> ATOMIC_RMW_SHIFT;
+    unsigned operation = (unsigned)n->imm >> ATOMIC_ORDER_BITS;
     bool exchange = operation == ATOMIC_RMW_EXCHANGE;
     emit32(size | 0x085f7c00u | (acquire ? 0x8000u : 0) | (base << 5) | 8u); /* ldxr/ldaxr */
     if (!exchange)
@@ -670,6 +697,7 @@ static void emit_one_core_arm64(IPCore *core) {
         if (op == OP_LABEL || op == OP_JMP || op == OP_JMP_IND || op == OP_BRZ || op == OP_BRNZ ||
             op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP ||
             op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_EXTERN_CALL || op == OP_CALL_IND || op == OP_RET ||
+            op == OP_ATOMIC_CAS ||
             op == OP_CMP || op == OP_CMP_IMM || op == OP_FCMP || op == OP_LNOT || op == OP_ABS ||
             op == OP_MUX_CMP_IMM || op == OP_MUX_TST1) {
             s_flag_wire = -1;
@@ -1146,7 +1174,7 @@ static void emit_one_core_arm64(IPCore *core) {
         }
 
         /* --- Addresses & Typed Memory --- */
-        case OP_ATOMIC_LD: case OP_ATOMIC_ST: case OP_ATOMIC_ADD: case OP_ATOMIC_RMW:
+        case OP_ATOMIC_LD: case OP_ATOMIC_ST: case OP_ATOMIC_ADD: case OP_ATOMIC_RMW: case OP_ATOMIC_CAS:
             emit_arm_atomic(n);
             break;
         case OP_LABEL_ADDR: {

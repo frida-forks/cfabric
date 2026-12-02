@@ -2460,15 +2460,21 @@ static int parse_atomic_order(uint8_t op, uint32_t line) {
     return (int)order;
 }
 
-static ExprVal synth_atomic_builtin(uint8_t op, enum AtomicRmw rmw, uint32_t line) {
-    ExprVal pointer = synth_assign();
-    CType type = deref_type(pointer.type);
+static CType atomic_builtin_type(CType pointer, uint32_t line) {
+    CType type = deref_type(pointer);
     if (g_cf.target_arch != ARCH_ARM64 || (g_cf.cli_flags & CLI_VERILOG) || type.is_array ||
-        ((op == OP_ATOMIC_ADD || (op == OP_ATOMIC_RMW && rmw != ATOMIC_RMW_EXCHANGE)) &&
-         !type.ptr_depth && type.base == TY_BOOL) ||
         (!type.ptr_depth && (type.base == TY_VOID || type.base >= TY_F32)))
         cf_die((int)line, "atomic builtins require an ARM64 integer or pointer object");
     type.atomic_level = 0;
+    return type;
+}
+
+static ExprVal synth_atomic_builtin(uint8_t op, enum AtomicRmw rmw, uint32_t line) {
+    ExprVal pointer = synth_assign();
+    CType type = atomic_builtin_type(pointer.type, line);
+    if ((op == OP_ATOMIC_ADD || (op == OP_ATOMIC_RMW && rmw != ATOMIC_RMW_EXCHANGE)) &&
+         !type.ptr_depth && type.base == TY_BOOL)
+        cf_die((int)line, "atomic fetch requires an integer other than _Bool or a pointer");
     uint16_t value = WIRE_NONE;
     if (op != OP_ATOMIC_LD) {
         expect_tok(TOK_COMMA, "',' before atomic value");
@@ -2478,9 +2484,31 @@ static ExprVal synth_atomic_builtin(uint8_t op, enum AtomicRmw rmw, uint32_t lin
     }
     int order = parse_atomic_order(op, line);
     expect_tok(TOK_RPAREN, "')' after atomic operation");
-    if (op == OP_ATOMIC_RMW) order |= (int)rmw << ATOMIC_RMW_SHIFT;
+    if (op == OP_ATOMIC_RMW) order |= (int)rmw << ATOMIC_ORDER_BITS;
     uint16_t wire = emit_atomic(op, type, pointer.wire, value, order);
     return (ExprVal){wire, op == OP_ATOMIC_ST ? make_type(TY_VOID) : type};
+}
+
+static ExprVal synth_atomic_compare_exchange(uint32_t line) {
+    ExprVal pointer = synth_assign();
+    CType type = atomic_builtin_type(pointer.type, line);
+    expect_tok(TOK_COMMA, "',' before expected value pointer");
+    ExprVal expected = synth_assign();
+    CType expected_type = deref_type(expected.type);
+    if (expected_type.base != type.base || expected_type.ptr_depth != type.ptr_depth || expected_type.is_array)
+        cf_die((int)line, "expected value must point to the atomic object's value type");
+    expect_tok(TOK_COMMA, "',' before desired value");
+    ExprVal desired = synth_assign();
+    uint16_t value = coerce_wire(desired.wire, desired.type, type);
+    expect_tok(TOK_COMMA, "',' before weak argument");
+    (void)synth_assign(); /* A strong exchange also satisfies the weak operation. */
+    int success = parse_atomic_order(OP_ATOMIC_CAS, line);
+    int failure = parse_atomic_order(OP_ATOMIC_LD, line);
+    expect_tok(TOK_RPAREN, "')' after compare exchange");
+    int orders = success | (failure << ATOMIC_ORDER_BITS);
+    uint16_t wire = emit_node(OP_ATOMIC_CAS, FLAG_BOOL, type_to_mem_kind(type),
+                              pointer.wire, expected.wire, value, orders);
+    return (ExprVal){wire, make_type(TY_BOOL)};
 }
 
 enum FloatClassification { FLOAT_INFINITY, FLOAT_NAN, FLOAT_FINITE, FLOAT_SIGN };
@@ -2565,6 +2593,8 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
         return synth_atomic_builtin(OP_ATOMIC_RMW, ATOMIC_RMW_XOR, line);
     if (cf_str_eq(name, CF_STR_LIT("__atomic_exchange_n")))
         return synth_atomic_builtin(OP_ATOMIC_RMW, ATOMIC_RMW_EXCHANGE, line);
+    if (cf_str_eq(name, CF_STR_LIT("__atomic_compare_exchange_n")))
+        return synth_atomic_compare_exchange(line);
     if (cf_str_eq(name, CF_STR_LIT("__atomic_load_n")))
         return synth_atomic_builtin(OP_ATOMIC_LD, ATOMIC_RMW_ADD, line);
     if (cf_str_eq(name, CF_STR_LIT("__atomic_store_n")))
