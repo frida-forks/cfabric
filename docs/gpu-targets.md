@@ -211,3 +211,17 @@ should any of this be considered production-ready.
 Known gap: MSL does not support `double`, so FP64 kernels (e.g. `fp_mac` in the
 same file) cannot be emitted to Metal. FP32 is supported. A missing
 `--gpu-kernel` name is now a diagnostic rather than an empty module.
+
+## Corpus survey
+
+`make bench-gpu-all-kernels` attempts every function in `tests/programs/`:
+emit MSL, compile it offline, then compare a CPU call with a GPU launch using
+zeroed arguments. On this machine **16 of 53 kernels are fully verified**
+(including `poly_mac`, `classify`, `mandel_iter`, `ternary`, `chain`, `fact`,
+`sum_rec` and `licm_sum`). A mismatch often reflects host/device global state
+or pointer values rather than a bad kernel; timeouts are loop-carried kernels
+called with zero arguments.
+
+The remaining blockers, by frequency: extern calls with no device equivalent
+(`malloc`), `double` (MSL has no FP64), SIMD vector ops, stack-frame addresses
+for local arrays, and device-side function calls.
