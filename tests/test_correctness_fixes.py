@@ -295,6 +295,27 @@ def differential_cases():
         }
     """
 
+    out["nested_initializer_designators"] = r"""
+        #include <stdio.h>
+        struct Cell { int first, second; };
+        struct Grid {
+            union { struct Cell cells[3]; int raw[6]; } data;
+            int tail;
+        };
+        static struct Grid global = { .data.cells[2].first = 11, 12, 13 };
+        int main(void) {
+            struct Grid stack[] = {
+                [1].data.cells[2].first = 21, 22, 23,
+                { .data.cells[1].second = 31, .tail = 33 }
+            };
+            printf("%d %d %d %d %d %d %zu %d %d\n", global.data.cells[2].first,
+                   global.data.cells[2].second, global.tail,
+                   stack[1].data.cells[2].first, stack[1].data.cells[2].second, stack[1].tail,
+                   sizeof(stack) / sizeof(stack[0]), stack[2].data.cells[1].second, stack[2].tail);
+            return 0;
+        }
+    """
+
     out["anonymous_members"] = """
         #include <stdio.h>
         typedef struct Entry {
@@ -671,6 +692,9 @@ def negative_cases():
                               "excess elements in array initializer")
     out["glob_neg_designator"] = ("int g[2] = {[-1] = 1};\nint main(void){return 0;}\n",
                                   "negative array designator")
+    out["nested_out_of_bounds_designator"] = (
+        "struct { int a[2]; } g = { .a[2] = 5 }; int main(void) { return 0; }",
+        "excess elements in array initializer")
 
     # C4: local 2-D row initializers that run past the outer array.
     out["local_row_excess"] = (

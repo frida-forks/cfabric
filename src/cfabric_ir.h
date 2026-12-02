@@ -536,6 +536,7 @@ typedef struct {
     uint16_t    num_fields;
     uint16_t    defined;
     uint16_t    field_capacity;
+    bool        is_union;
     StructField *fields;
 } StructDef;
 

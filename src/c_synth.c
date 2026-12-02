@@ -1251,6 +1251,7 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
     if (size > UINT32_MAX) cf_die((int)cur_line(), "record type is too large");
     sd->size = (uint32_t)size;
     if (sd->size == 0) sd->size = 1;
+    sd->is_union = is_union;
     sd->defined = 1;
 }
 
@@ -3282,110 +3283,178 @@ static void emit_zero_stack_bytes(uint32_t stack_off, uint32_t sz) {
 }
 
 
-/* Brace initializer for a struct living at `stack_off` (a local aggregate or a
- * struct element of a local array).  The caller zeroes the object first. */
-static void parse_local_struct_init(uint32_t stack_off, CType ty);
-
-static uint32_t parse_array_designator(uint32_t *first) {
-    if (peek_kind() != TOK_LBRACK) return *first;
-    s_pos++;
-    int64_t lo = parse_const_expr(), hi = lo;
-    if (peek_kind() == TOK_ELLIPSIS) {
-        s_pos++;
-        hi = parse_const_expr();
-    }
-    expect_tok(TOK_RBRACK, "']' in array designator");
-    expect_tok(TOK_ASSIGN, "'=' after array designator");
-    if (lo < 0) cf_die((int)cur_line(), "negative array designator [%lld]", (long long)lo);
-    if (hi < lo || hi >= UINT32_MAX)
-        cf_die((int)cur_line(), "invalid array designator range [%lld ... %lld]",
-               (long long)lo, (long long)hi);
-    *first = (uint32_t)lo;
-    return (uint32_t)hi;
+static bool is_init_array(CType type) {
+    return type.is_array && !type.ptr_to_arr;
 }
 
-/* Nested-brace initializer for stack arrays (2-D arrays, arrays of structs).
- * `stack_off` is where this array lives; the caller zeroes the whole object
- * up front, so omitted elements (here and in subranges) stay zero. */
-static void parse_local_arr_init(uint32_t stack_off, CType ty) {
-    CType ety = deref_type(ty);
-    uint32_t esz = cf_type_size(ety);
-    uint32_t idx = 0;
-    expect_tok(TOK_LBRACE, "'{' in array initializer");
-    while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-        uint32_t last = parse_array_designator(&idx);
-        /* Bound EVERY element write, not just the scalar one: the struct-row and
-         * array-row branches below used `idx` unguarded, so
-         * `int a[2][3] = {{1},{2},{3}}` wrote the third row past the array and
-         * into the neighbouring stack object. */
-        if (last >= ty.array_len)
-            cf_die((int)cur_line(), "excess elements in array initializer (%u > %u)",
-                   (unsigned)(last + 1), (unsigned)ty.array_len);
-        if (ty_is_struct(ety) && peek_kind() == TOK_LBRACE) {
-            /* Element is a struct: its own brace list. */
-            emit_zero_stack_bytes(stack_off + idx * esz, cf_type_size(ety));
-            parse_local_struct_init(stack_off + idx * esz, ety);
-        } else if (ety.is_array && peek_kind() == TOK_LBRACE) {
-            /* Row of rows: zero the subrange and recurse. */
-            emit_zero_stack_bytes(stack_off + idx * esz, cf_type_size(ety));
-            parse_local_arr_init(stack_off + idx * esz, ety);
-        } else if (ety.is_array && (ety.base == TY_I8 || ety.base == TY_U8) &&
-                   peek_kind() == TOK_STR) {
-            /* Row of a char matrix given as a string: char n[3][8] = {"a","b"}; */
-            Token *st = cur_tok();
+typedef struct {
+    CType type;
+    uint32_t offset;
+    uint32_t next;
+} InitFrame;
+
+typedef struct {
+    InitFrame frames[64];
+    unsigned depth;
+    uint32_t count;
+} InitCursor;
+
+typedef struct {
+    CType type;
+    uint32_t offset;
+    uint32_t repeat;
+    uint32_t stride;
+    const StructField *field;
+} InitSlot;
+
+static InitSlot init_array_slot(InitCursor *cursor, uint32_t lo, uint32_t hi) {
+    InitFrame *frame = &cursor->frames[cursor->depth - 1];
+    if (!is_init_array(frame->type)) cf_die((int)cur_line(), "index designator requires an array");
+    if (hi == UINT32_MAX || (frame->type.array_len && hi >= frame->type.array_len))
+        cf_die((int)cur_line(), "excess elements in array initializer");
+    CType type = deref_type(frame->type);
+    uint32_t size = cf_type_size(type);
+    if ((uint64_t)(hi + 1) * size + frame->offset > UINT32_MAX)
+        cf_die((int)cur_line(), "array initializer offset is too large");
+    frame->next = hi + 1;
+    if (cursor->depth == 1 && frame->next > cursor->count) cursor->count = frame->next;
+    return (InitSlot){type, frame->offset + lo * size, hi - lo, size, NULL};
+}
+
+static InitSlot init_field_slot(InitFrame *frame, const StructDef *record, uint32_t index) {
+    const StructField *field = &record->fields[index];
+    frame->next = record->is_union ? record->num_fields : index + 1;
+    if (is_init_array(field->type) && !field->type.array_len)
+        cf_die((int)cur_line(), "cannot initialize a flexible array member");
+    return (InitSlot){field->type, frame->offset + field->offset, 0, 0, field};
+}
+
+static void init_enter(InitCursor *cursor, InitSlot slot) {
+    if (cursor->depth == sizeof(cursor->frames) / sizeof(cursor->frames[0]))
+        cf_die((int)cur_line(), "too many nested initializer designators");
+    cursor->frames[cursor->depth++] = (InitFrame){slot.type, slot.offset, 0};
+}
+
+static InitSlot init_field_designator(InitCursor *cursor, CfStr name) {
+    for (;;) {
+        InitFrame *frame = &cursor->frames[cursor->depth - 1];
+        if (!ty_is_struct(frame->type)) cf_die((int)cur_line(), "field designator requires a struct or union");
+        const StructDef *record = &g_cf.structs[frame->type.base - TY_STRUCT_BASE];
+        RecordMember member = require_field(record, name);
+        InitSlot slot = init_field_slot(frame, record, member.index);
+        if (slot.field == member.field) return slot;
+        init_enter(cursor, slot);
+    }
+}
+
+static InitSlot init_designated_slot(InitCursor *cursor) {
+    cursor->depth = 1;
+    for (;;) {
+        InitSlot slot;
+        if (peek_kind() == TOK_DOT) {
             s_pos++;
-            const char *str = g_cf.str_pool + st->val;
-            uint32_t n = st->len + 1;
-            if (ety.array_len && n > ety.array_len) n = ety.array_len;
-            uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE,
-                                      WIRE_NONE, (int32_t)(stack_off + idx * esz));
-            for (uint32_t i2 = 0; i2 < n; i2++) {
-                LVal clv = { LV_MEM, 0, base, WIRE_NONE, (int32_t)i2, 0, make_type(TY_U8) };
-                emit_mem_store(clv, emit_const_int((unsigned char)str[i2]));
-            }
-        } else if (ety.is_array) {
-            cf_die((int)cur_line(),
-                   "flat initializer for a multi-dimensional array; use nested braces");
+            if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected field name after '.'");
+            slot = init_field_designator(cursor, tok_name(cur_tok()));
+            s_pos++;
         } else {
-            ExprVal iv = synth_assign();
-            uint16_t w = coerce_wire(iv.wire, iv.type, ety);
-            uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE,
-                                      WIRE_NONE, (int32_t)stack_off);
-            for (; idx <= last; idx++) {
-                LVal lv = {LV_MEM, 0, base, WIRE_NONE, (int32_t)(idx * esz), 0, ety};
-                if (ty_is_struct(ety)) emit_struct_copy(lval_address(lv), w, esz);
-                else emit_mem_store(lv, w);
+            s_pos++;
+            int64_t lo = parse_const_expr(), hi = lo;
+            if (peek_kind() == TOK_ELLIPSIS) {
+                s_pos++;
+                hi = parse_const_expr();
+            }
+            expect_tok(TOK_RBRACK, "']' in array designator");
+            if (lo < 0) cf_die((int)cur_line(), "negative array designator [%lld]", (long long)lo);
+            if (hi < lo || hi >= UINT32_MAX)
+                cf_die((int)cur_line(), "invalid array designator range [%lld ... %lld]",
+                       (long long)lo, (long long)hi);
+            slot = init_array_slot(cursor, (uint32_t)lo, (uint32_t)hi);
+        }
+        if (peek_kind() != TOK_DOT && peek_kind() != TOK_LBRACK) {
+            expect_tok(TOK_ASSIGN, "'=' after initializer designator");
+            return slot;
+        }
+        if (slot.repeat) cf_die((int)cur_line(), "an array range must end the initializer designator");
+        init_enter(cursor, slot);
+    }
+}
+
+static InitSlot init_next_slot(InitCursor *cursor) {
+    if (peek_kind() == TOK_DOT || peek_kind() == TOK_LBRACK) return init_designated_slot(cursor);
+    for (;;) {
+        InitFrame *frame = &cursor->frames[cursor->depth - 1];
+        if (is_init_array(frame->type)) {
+            uint32_t len = frame->type.array_len;
+            if (!len || frame->next < len) return init_array_slot(cursor, frame->next, frame->next);
+            if (cursor->depth == 1) cf_die((int)cur_line(), "excess elements in array initializer");
+        } else {
+            const StructDef *record = &g_cf.structs[frame->type.base - TY_STRUCT_BASE];
+            uint32_t index = frame->next;
+            while (index < record->num_fields && record->fields[index].bit_size &&
+                   !record->fields[index].name.len) index++;
+            if (index < record->num_fields) return init_field_slot(frame, record, index);
+            if (cursor->depth == 1) cf_die((int)cur_line(), "excess elements in struct initializer");
+        }
+        cursor->depth--;
+    }
+}
+
+static bool is_init_string(CType type) {
+    return is_init_array(type) && !type.ptr_depth && !type.inner_len &&
+           (type.base == TY_I8 || type.base == TY_U8) && peek_kind() == TOK_STR;
+}
+
+static void parse_local_aggregate(uint32_t off, CType type) {
+    InitCursor cursor = {.frames = {{type, off, 0}}, .depth = 1};
+    uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)off);
+    expect_tok(TOK_LBRACE, "'{' in aggregate initializer");
+    while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
+        InitSlot slot = init_next_slot(&cursor);
+        uint32_t size = cf_type_size(slot.type);
+        LVal lv = slot.field ? member_lval(slot.field, base)
+                             : (LVal){LV_MEM, 0, base, WIRE_NONE, 0, 0, slot.type};
+        lv.offset = (int32_t)(slot.offset - off);
+        if ((is_init_array(slot.type) || ty_is_struct(slot.type)) && peek_kind() == TOK_LBRACE) {
+            emit_zero_stack_bytes(slot.offset, size);
+            parse_local_aggregate(slot.offset, slot.type);
+        } else if (is_init_string(slot.type)) {
+            const Token *string = cur_tok();
+            s_pos++;
+            const char *bytes = g_cf.str_pool + string->val;
+            uint32_t count = string->len + 1u;
+            emit_zero_stack_bytes(slot.offset, size);
+            lv.type = make_type(TY_U8);
+            for (uint32_t i = 0; i < count && i < size; i++, lv.offset++) {
+                emit_mem_store(lv, emit_const_int((unsigned char)bytes[i]));
+            }
+            lv.offset = (int32_t)(slot.offset - off);
+        } else {
+            if (is_init_array(slot.type))
+                cf_die((int)cur_line(), "flat initializer for a multi-dimensional array; use nested braces");
+            ExprVal value = synth_assign();
+            if (ty_is_struct(slot.type)) emit_struct_copy(lval_address(lv), value.wire, size);
+            else emit_mem_store(lv, coerce_wire(value.wire, value.type, slot.type));
+        }
+        if (slot.repeat) {
+            uint16_t source = lval_address(lv);
+            for (uint32_t i = 0; i < slot.repeat; i++) {
+                lv.offset += (int32_t)slot.stride;
+                emit_struct_copy(lval_address(lv), source, size);
             }
         }
-        if (idx < last) {
-            uint16_t src = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
-                                     (int32_t)(stack_off + idx * esz));
-            for (uint32_t j = idx + 1; j <= last; j++) {
-                uint16_t dst = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
-                                         (int32_t)(stack_off + j * esz));
-                emit_struct_copy(dst, src, esz);
-            }
-        }
-        idx = last + 1;
-        if (peek_kind() == TOK_COMMA) s_pos++;
+        if (peek_kind() != TOK_COMMA) break;
+        s_pos++;
     }
     expect_tok(TOK_RBRACE, "'}'");
 }
 
-/* Number of elements an `int a[] = { ... }` initializer declares, without
- * consuming tokens.  An unsized local array used to be sized before its
- * initializer was seen, so cf_type_size() returned 0 and the frame reserved
- * nothing: the initializer then wrote straight past the frame into the
- * caller's saved registers (Doom's S_Start does exactly this with its
- * `int spmus[] = { mus_e3m4, ... }`).  */
-static uint32_t count_brace_elements(void) {
-    uint32_t saved = s_pos;
-    uint32_t index = 0, count = 0;
-    s_pos++;
+/* Size an unsized array before reserving storage. The cursor accounts for
+ * explicit indices and continuation within a designated nested subobject. */
+static uint32_t count_brace_elements(CType type) {
+    InitCursor cursor = {.frames = {{type, 0, 0}}, .depth = 1};
+    uint32_t saved = s_pos++;
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-        index = parse_array_designator(&index);
-        if (index == UINT32_MAX) cf_die((int)cur_line(), "too many array elements");
-        if (++index > count) count = index;
+        init_next_slot(&cursor);
         uint32_t depth = 0;
         while (peek_kind() != TOK_EOF) {
             uint16_t k = peek_kind();
@@ -3397,58 +3466,11 @@ static uint32_t count_brace_elements(void) {
             }
             s_pos++;
         }
-        if (peek_kind() == TOK_COMMA) s_pos++;
+        if (peek_kind() != TOK_COMMA) break;
+        s_pos++;
     }
     s_pos = saved;
-    return count;
-}
-
-
-static RecordMember next_init_member(const StructDef *sd, uint16_t *index) {
-    RecordMember member;
-    if (peek_kind() == TOK_DOT) {
-        s_pos++;
-        if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected field name after '.'");
-        CfStr name = tok_name(cur_tok());
-        s_pos++;
-        expect_tok(TOK_ASSIGN, "'=' after field designator");
-        member = require_field(sd, name);
-    } else {
-        uint16_t i = *index;
-        while (i < sd->num_fields && sd->fields[i].bit_size && !sd->fields[i].name.len) i++;
-        if (i >= sd->num_fields) cf_die((int)cur_line(), "excess elements in struct initializer");
-        member = (RecordMember){&sd->fields[i], sd->fields[i].offset, i};
-    }
-    *index = member.index + 1;
-    if (member.field->type.is_array && !member.field->type.ptr_to_arr && !member.field->type.array_len)
-        cf_die((int)cur_line(), "cannot initialize a flexible array member");
-    return member;
-}
-
-static void parse_local_struct_init(uint32_t stack_off, CType ty) {
-    StructDef *sd = &g_cf.structs[ty.base - TY_STRUCT_BASE];
-    uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
-                              WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)stack_off);
-    expect_tok(TOK_LBRACE, "'{' in struct initializer");
-    uint16_t fi = 0;
-    while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-        RecordMember member = next_init_member(sd, &fi);
-        CType fty = member.field->type;
-        uint32_t foff = stack_off + member.offset;
-        if ((fty.is_array || ty_is_struct(fty)) && peek_kind() == TOK_LBRACE) {
-            emit_zero_stack_bytes(foff, cf_type_size(fty));
-            if (fty.is_array) parse_local_arr_init(foff, fty);
-            else              parse_local_struct_init(foff, fty);
-        } else {
-            ExprVal iv = synth_assign();
-            LVal lv = member_lval(member.field, base);
-            lv.offset = (int32_t)member.offset;
-            if (ty_is_struct(fty)) emit_struct_copy(lval_address(lv), iv.wire, cf_type_size(fty));
-            else emit_mem_store(lv, coerce_wire(iv.wire, iv.type, fty));
-        }
-        if (peek_kind() == TOK_COMMA) s_pos++;
-    }
-    expect_tok(TOK_RBRACE, "'}'");
+    return cursor.count;
 }
 
 static uint32_t object_alignment(CType type, uint8_t requested) {
@@ -3465,12 +3487,11 @@ static uint32_t reserve_local_storage(CType type, uint8_t requested) {
 
 static void init_local_aggregate(uint32_t off, CType type) {
     emit_zero_stack_bytes(off, cf_type_size(type));
-    if (type.is_array) parse_local_arr_init(off, type);
-    else parse_local_struct_init(off, type);
+    parse_local_aggregate(off, type);
 }
 
 static LVal synth_compound_literal(CType type) {
-    if (type.is_array && !type.array_len) type.array_len = count_brace_elements();
+    if (is_init_array(type) && !type.array_len) type.array_len = count_brace_elements(type);
     uint32_t off = reserve_local_storage(type, 0);
     uint16_t addr = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
                               WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)off);
@@ -3494,7 +3515,7 @@ static void add_local_var(CfStr name, CType ty, bool has_init, uint8_t alignment
      * take it from the initializer before deciding how much stack to reserve. */
     if (has_init && ty.is_array && ty.array_len == 0) {
         if (peek_kind() == TOK_LBRACE) {
-            ty.array_len = count_brace_elements();
+            ty.array_len = count_brace_elements(ty);
         } else if (peek_kind() == TOK_STR) {
             ty.array_len = (uint32_t)cur_tok()->len + 1u;
         }
@@ -7005,80 +7026,36 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
 }
 
 static void parse_glob_init_into(uint32_t data_off, CType *ty) {
-    if (peek_kind() == TOK_LBRACE && ty->is_array) {
+    if (peek_kind() == TOK_LBRACE && (is_init_array(*ty) || ty_is_struct(*ty))) {
+        InitCursor cursor = {.frames = {{*ty, data_off, 0}}, .depth = 1};
         s_pos++;
-        CType ety = deref_type(*ty);
-        uint32_t esz = cf_type_size(ety);
-        uint32_t idx = 0, max_idx = 0;
         while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-            uint32_t last = parse_array_designator(&idx);
-            /* Bound every element write: without this, `int a[2] = {1,2,3}` and
-             * `int a[2] = {[0x40000000] = 1}` both recorded writes at
-             * data_off + idx*esz and clobbered the next global (or wrapped to
-             * offset 0) at run time.  array_len == 0 means an incomplete type
-             * (`int a[] = {...}`), which is sized from max_idx below. */
-            if (ty->array_len && last >= ty->array_len)
-                cf_die((int)cur_line(), "excess elements in array initializer (%u > %u)",
-                       (unsigned)(last + 1), (unsigned)ty->array_len);
-            if (((uint64_t)last + 1) * esz > DATA_ARENA_SIZE - data_off)
+            InitSlot slot = init_next_slot(&cursor);
+            bool bitfield = slot.field && slot.field->bit_size;
+            uint32_t size = bitfield ? (slot.field->bit_shift + slot.field->bit_size + 6u) / 8u
+                                     : cf_type_size(slot.type);
+            if ((uint64_t)slot.offset + (uint64_t)slot.repeat * slot.stride + size > DATA_ARENA_SIZE)
                 cf_die((int)cur_line(), "global data arena overflow");
-            uint32_t init_start = s_glob_init_count;
-            if ((ty_is_struct(ety) || ety.is_array) && peek_kind() == TOK_LBRACE) {
-                /* Nested braces: aggregates of aggregates (2-D arrays, structs). */
-                CType ety_copy = ety;
-                parse_glob_init_into(data_off + idx * esz, &ety_copy);
-            } else if (ety.is_array) {
-                if (peek_kind() == TOK_STR && (ety.base == TY_I8 || ety.base == TY_U8)) {
-                    /* C allows a row of a char matrix to be a string literal:
-                     *   char names[3][8] = { "e2m1", "e2m2", "e2m3" }; */
-                    Token *st = cur_tok();
-                    s_pos++;
-                    const char *str = g_cf.str_pool + st->val;
-                    uint32_t n = st->len + 1;
-                    if (ety.array_len && n > ety.array_len) n = ety.array_len;
-                    for (uint32_t i2 = 0; i2 < n; i2++)
-                        record_glob_init(data_off + idx * esz + i2, MEM_U8, (unsigned char)str[i2]);
-                } else {
-                    cf_die((int)cur_line(),
-                           "flat initializer for a multi-dimensional array; use nested braces");
-                }
-            } else {
-                parse_glob_scalar_init(data_off + idx * esz, ety);
-            }
-            uint32_t init_end = s_glob_init_count;
-            for (uint32_t j = idx + 1; j <= last; j++) {
-                for (uint32_t k = init_start; k < init_end; k++) {
-                    GlobalInit init = s_glob_inits[k];
-                    init.data_off += (j - idx) * esz;
+            uint32_t start = s_glob_init_count;
+            if (bitfield) parse_global_bitfield(slot.offset, slot.field);
+            else if (is_init_array(slot.type) && !is_init_string(slot.type) && peek_kind() != TOK_LBRACE)
+                cf_die((int)cur_line(), "flat initializer for a multi-dimensional array; use nested braces");
+            else parse_glob_init_into(slot.offset, &slot.type);
+            uint32_t end = s_glob_init_count;
+            for (uint32_t i = 1; i <= slot.repeat; i++) {
+                for (uint32_t j = start; j < end; j++) {
+                    GlobalInit init = s_glob_inits[j];
+                    init.data_off += i * slot.stride;
                     if (init.sym_kind == INIT_VALUE) record_glob_init(init.data_off, init.mem_kind, init.val);
                     else record_global_initializer(init);
                 }
             }
-            idx = last + 1;
-            if (idx > max_idx) max_idx = idx;
-            if (peek_kind() == TOK_COMMA) s_pos++;
+            if (peek_kind() != TOK_COMMA) break;
+            s_pos++;
         }
         expect_tok(TOK_RBRACE, "'}'");
-        if (ty->array_len == 0) ty->array_len = max_idx;
-    } else if (peek_kind() == TOK_LBRACE && ty_is_struct(*ty)) {
-        s_pos++;
-        StructDef *sd = &g_cf.structs[ty->base - TY_STRUCT_BASE];
-        uint16_t fi = 0;
-        while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-            RecordMember member = next_init_member(sd, &fi);
-            CType fty = member.field->type;
-            uint32_t off = data_off + member.offset;
-            if (member.field->bit_size) {
-                parse_global_bitfield(off, member.field);
-            } else if (peek_kind() == TOK_LBRACE && (fty.is_array || ty_is_struct(fty))) {
-                parse_glob_init_into(off, &fty);
-            } else {
-                parse_glob_scalar_init(off, fty);
-            }
-            if (peek_kind() == TOK_COMMA) s_pos++;
-        }
-        expect_tok(TOK_RBRACE, "'}'");
-    } else if (peek_kind() == TOK_STR && ty->is_array && (ty->base == TY_I8 || ty->base == TY_U8)) {
+        if (is_init_array(*ty) && !ty->array_len) ty->array_len = cursor.count;
+    } else if (is_init_string(*ty)) {
         Token *st = cur_tok(); s_pos++;
         const char *str = g_cf.str_pool + st->val;
         uint32_t slen = st->len + 1;
