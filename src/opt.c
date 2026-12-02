@@ -2475,6 +2475,37 @@ static bool licm_budget_ok(const LicmLoop *lp, bool is_fp) {
     }
 }
 
+/* A replacement consumes no extra register when every in-loop read of the
+ * slot feeds only ADDs that in turn feed memory indexes. Bound the work on
+ * large loops and fall back to the normal register budget. */
+static bool licm_zero_reg_cost(const LicmLoop *loop, int32_t slot) {
+    uint32_t budget = 250000;
+    for (uint32_t u = loop->hdr; u <= loop->back; u++) {
+        const Node *read = &g_cf.nodes[u];
+        if ((read->flags & FLAG_DEAD) || read->op != OP_FFLOP_RD || read->imm != slot) continue;
+        for (uint32_t v = u + 1; v <= loop->back; v++) {
+            if (!budget) return false;
+            budget--;
+            const Node *use = &g_cf.nodes[v];
+            if ((use->flags & FLAG_DEAD) || (use->in0 != u && use->in1 != u && use->in2 != u)) continue;
+            if (use->op != OP_ADD) return false;
+            bool only_mem = false;
+            for (uint32_t m = v + 1; m <= loop->back; m++) {
+                if (!budget) return false;
+                budget--;
+                const Node *mem = &g_cf.nodes[m];
+                if (mem->flags & FLAG_DEAD) continue;
+                if (mem->in0 == v || mem->in2 == v) return false;
+                if (mem->in1 != v) continue;
+                if (mem->op != OP_MEM_LD && mem->op != OP_MEM_ST) return false;
+                only_mem = true;
+            }
+            if (!only_mem) return false;
+        }
+    }
+    return budget != 0;
+}
+
 static bool pass_licm(IPCore *core) {
     if (g_cf.cli_flags & CLI_VERILOG) return false;
     uint32_t start = core->start_node;
@@ -2482,39 +2513,22 @@ static bool pass_licm(IPCore *core) {
     if (end <= start) return false;
 
     for (uint32_t i = start; i < end; i++) {
-        s_licm_node_h[i]  = -1;
-        s_licm_var_idx[i] = WIRE_NONE;
         const Node *n = &g_cf.nodes[i];
         if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) {
             s_opt_lbl_pos[n->imm]  = i;
             s_opt_lbl_uses[n->imm] = 0;
         }
     }
+    bool has_backedge = false;
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
         if (!(n->flags & FLAG_DEAD) && is_opt_branch(n->op)) {
             s_opt_lbl_uses[n->imm]++;
+            uint32_t target = s_opt_lbl_pos[n->imm];
+            if (target >= start && target < i) has_backedge = true;
         }
     }
-
-    /* Compute per-slot first/last access & first write */
-    uint32_t s_first[MAX_LOCALS], s_last[MAX_LOCALS], first_wr[MAX_LOCALS];
-    uint8_t  s_seen[MAX_LOCALS];
-    memset(s_seen, 0, sizeof(s_seen));
-    for (uint16_t s = 0; s < core->num_locals; s++) first_wr[s] = UINT32_MAX;
-    for (uint8_t p = 0; p < core->num_params; p++) {
-        s_seen[p] = 1; s_first[p] = start; s_last[p] = start; first_wr[p] = start;
-    }
-    for (uint32_t i = start; i < end; i++) {
-        const Node *n = &g_cf.nodes[i];
-        if (n->flags & FLAG_DEAD) continue;
-        if (n->op == OP_FFLOP_RD || n->op == OP_FFLOP_WR) {
-            int s = n->imm;
-            if (!s_seen[s]) { s_seen[s] = 1; s_first[s] = i; s_last[s] = i; }
-            else { if (i < s_first[s]) s_first[s] = i; if (i > s_last[s]) s_last[s] = i; }
-            if (n->op == OP_FFLOP_WR && i < first_wr[s]) first_wr[s] = i;
-        }
-    }
+    if (!has_backedge) return false;
 
     /* Collect single-entry natural loops */
     LicmLoop loops[64];
@@ -2571,17 +2585,38 @@ static bool pass_licm(IPCore *core) {
                 lp->has_mem_st = true;
             }
         }
-        for (uint16_t s = 0; s < core->num_locals; s++) {
-            if (!s_seen[s]) continue;
-            if (s_first[s] <= i && s_last[s] >= t) {
-                if (core->flop_is_fp[s]) lp->live_fp++;
-                else                     lp->live_int++;
-            }
-        }
     }
     if (n_loops == 0) return false;
 
+    /* Compute per-slot first/last access & first write once a loop qualifies. */
+    uint32_t s_first[MAX_LOCALS], s_last[MAX_LOCALS], first_wr[MAX_LOCALS];
+    uint8_t s_seen[MAX_LOCALS] = {0};
+    for (uint16_t s = 0; s < core->num_locals; s++) first_wr[s] = UINT32_MAX;
+    for (uint8_t p = 0; p < core->num_params; p++) {
+        s_seen[p] = 1; s_first[p] = start; s_last[p] = start; first_wr[p] = start;
+    }
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || (n->op != OP_FFLOP_RD && n->op != OP_FFLOP_WR)) continue;
+        int s = n->imm;
+        if (!s_seen[s]) {
+            s_seen[s] = 1;
+            s_first[s] = i;
+        }
+        s_last[s] = i;
+        if (n->op == OP_FFLOP_WR && first_wr[s] == UINT32_MAX) first_wr[s] = i;
+    }
+    for (int L = 0; L < n_loops; L++) {
+        LicmLoop *lp = &loops[L];
+        for (uint16_t s = 0; s < core->num_locals; s++) {
+            if (!s_seen[s] || s_first[s] > lp->back || s_last[s] < lp->hdr) continue;
+            if (core->flop_is_fp[s]) lp->live_fp++;
+            else                     lp->live_int++;
+        }
+    }
+
     /* Plan hoists */
+    memset(s_licm_node_h + start, -1, end - start);
     LicmHoist hoists[16];
     int n_hoists = 0;
 
@@ -2641,49 +2676,9 @@ static bool pass_licm(IPCore *core) {
                                 hit = h; break;
                             }
                         }
-                        /* Check if inv_sl is ONLY used in base+inv MEM_LD/ST inside target_L (0 net reg cost!)
-                         *
-                         * This is a triple nest over the loop body -- O(loop^3)
-                         * when the slot is read often and each read feeds an ADD
-                         * that many later nodes consume -- and it runs for every
-                         * candidate hoist.  The budget bounds it: once spent we
-                         * simply stop proving "zero register cost" and fall back
-                         * to licm_budget_ok(), which is conservative.  Losing a
-                         * possible hoist costs performance; running unbounded
-                         * costs compile time on exactly the large loops that
-                         * matter. */
-                        bool zero_reg_cost = true;
-                        uint32_t zrc_budget = 250000;
-                        for (uint32_t u = loops[target_L].hdr; u <= loops[target_L].back && zero_reg_cost; u++) {
-                            const Node *un = &g_cf.nodes[u];
-                            if ((un->flags & FLAG_DEAD) || un->op != OP_FFLOP_RD || un->imm != iimm) continue;
-                            /* Every user of this FFLOP_RD(inv_sl) must be an ADD feeding MEM_LD/ST(base, ADD) */
-                            for (uint32_t v = u + 1; v <= loops[target_L].back && zero_reg_cost; v++) {
-                                if (zrc_budget == 0) { zero_reg_cost = false; break; }
-                                zrc_budget--;
-                                const Node *vn = &g_cf.nodes[v];
-                                if (vn->flags & FLAG_DEAD) continue;
-                                if (vn->in0 == u || vn->in1 == u || vn->in2 == u) {
-                                    if (vn->op != OP_ADD) { zero_reg_cost = false; break; }
-                                    bool only_mem = false;
-                                    for (uint32_t m = v + 1; m <= loops[target_L].back; m++) {
-                                        if (zrc_budget == 0) { zero_reg_cost = false; break; }
-                                        zrc_budget--;
-                                        const Node *mn = &g_cf.nodes[m];
-                                        if (mn->flags & FLAG_DEAD) continue;
-                                        if (mn->in0 == v || mn->in2 == v) { zero_reg_cost = false; break; }
-                                        if (mn->in1 == v) {
-                                            if (mn->op == OP_MEM_LD || mn->op == OP_MEM_ST) only_mem = true;
-                                            else { zero_reg_cost = false; break; }
-                                        }
-                                    }
-                                    if (!only_mem) zero_reg_cost = false;
-                                }
-                            }
-                        }
-                        if (zrc_budget == 0) zero_reg_cost = false;
                         if (hit < 0 && n_hoists < 16 && core->num_locals < MAX_LOCALS &&
-                            (zero_reg_cost || licm_budget_ok(&loops[target_L], false))) {
+                            (licm_budget_ok(&loops[target_L], false) ||
+                             licm_zero_reg_cost(&loops[target_L], iimm))) {
                             hit = n_hoists++;
                             LicmHoist *hs = &hoists[hit];
                             memset(hs, 0, sizeof(*hs));
@@ -2932,13 +2927,15 @@ static void pass_hoist_global_addrs(IPCore *core) {
     if (end <= start) return;
 
     /* Compute label positions & loop depth for each node */
+    bool has_global_addr = false;
+    memset(s_glob_ldepth + start, 0, end - start);
     for (uint32_t i = start; i < end; i++) {
-        s_glob_ldepth[i] = 0;
         const Node *n = &g_cf.nodes[i];
-        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) {
-            s_opt_lbl_pos[n->imm] = i;
-        }
+        if (n->flags & FLAG_DEAD) continue;
+        if (n->op == OP_LABEL) s_opt_lbl_pos[n->imm] = i;
+        else if (n->op == OP_GLOB_ADDR) has_global_addr = true;
     }
+    if (!has_global_addr) return;
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
         if ((n->flags & FLAG_DEAD) || !is_opt_branch(n->op)) continue;
@@ -3252,10 +3249,8 @@ static void pass_outline_cold_exits(IPCore *core) {
     if (last_op != OP_RET && last_op != OP_JMP && last_op != OP_CORE_TAIL) return;
 
     /* Count label references and locate innermost enclosing loop end for each node */
-    for (uint32_t i = start; i < end; i++) {
-        s_opt_loop_end[i]  = 0;
-        s_opt_skip_node[i] = 0;
-    }
+    memset(s_opt_loop_end + start, 0, (end - start) * sizeof(*s_opt_loop_end));
+    bool has_loop = false;
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
         if (n->flags & FLAG_DEAD) continue;
@@ -3263,6 +3258,7 @@ static void pass_outline_cold_exits(IPCore *core) {
             s_opt_lbl_uses[n->imm]++;
             uint32_t target = s_opt_lbl_pos[n->imm];
             if (target >= start && target < i) {
+                has_loop = true;
                 for (uint32_t k = target; k <= i; k++) {
                     if (s_opt_loop_end[k] == 0 || i < s_opt_loop_end[k]) {
                         s_opt_loop_end[k] = i;
@@ -3271,6 +3267,8 @@ static void pass_outline_cold_exits(IPCore *core) {
             }
         }
     }
+    if (!has_loop) return;
+    memset(s_opt_skip_node + start, 0, end - start);
 
     /* Identify self-contained short exit blocks guarded by a conditional branch inside a loop */
     uint32_t c_br[32], c_bstart[32], c_bend[32], c_lbl[32];

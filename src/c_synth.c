@@ -21,13 +21,11 @@
  * Synthesizer Static Tables (Zero Malloc)
  * ============================================================================ */
 typedef struct {
-    CfStr    name;
     CType    type;
-    uint16_t slot;         /* Flip-Flop slot (if !on_stack && global_idx < 0) */
     uint32_t stack_off;    /* Stack offset in local_mem (if on_stack) */
-    uint8_t  on_stack;     /* 1 if &local taken, local array, or struct */
-    uint8_t  scope_depth;
+    uint16_t slot;         /* Flip-Flop slot (if !on_stack && global_idx < 0) */
     int16_t  global_idx;   /* >= 0 if static local lowered to GlobalVar, else -1 */
+    uint8_t  on_stack;     /* 1 if &local taken, local array, or struct */
 } LocalVar;
 
 typedef struct {
@@ -75,9 +73,10 @@ static uint32_t     s_object_ir_next;
 uint32_t cf_token_pos;
 static int      s_cur_core_id;
 static IPCore  *s_cur_core;
+static uint16_t s_local_keys[MAX_LOCALS];
+static CfStr    s_local_names[MAX_LOCALS];
 static LocalVar s_locals[MAX_LOCALS];
 static uint32_t s_local_count;
-static uint8_t  s_scope_depth;
 static CfStr    s_escaped_names[64];
 static uint32_t s_escaped_count;
 
@@ -163,7 +162,6 @@ static uint8_t size_to_scale(uint32_t sz) {
 typedef struct {
     CfStr name;
     uint32_t next;
-    int64_t enum_value;
 } SymEntry;
 
 typedef struct {
@@ -175,6 +173,7 @@ typedef struct {
 } SymIndex;
 
 static SymIndex s_symbols[SYM_COUNT];
+static int64_t *s_enum_values;
 
 static void sym_index_clear_all(void) {
     for (int i = 0; i < SYM_COUNT; i++) {
@@ -185,7 +184,7 @@ static void sym_index_clear_all(void) {
     }
 }
 
-static SymEntry *sym_index_add(SymKind kind, uint32_t id, CfStr name) {
+static void sym_index_add(SymKind kind, uint32_t id, CfStr name) {
     SymIndex *ix = &s_symbols[kind];
     if (id >= ix->capacity) {
         if (id >= INT32_MAX) cf_die(0, "symbol index overflow");
@@ -195,6 +194,11 @@ static SymEntry *sym_index_add(SymKind kind, uint32_t id, CfStr name) {
         SymEntry *entries = realloc(ix->entries, capacity * sizeof(*entries));
         if (!entries) cf_die(0, "cannot grow symbol index");
         ix->entries = entries;
+        if (kind == SYM_ENUM) {
+            int64_t *values = realloc(s_enum_values, capacity * sizeof(*values));
+            if (!values) cf_die(0, "cannot save enum values");
+            s_enum_values = values;
+        }
         ix->capacity = capacity;
     }
     uint32_t b = cf_str_hash(name) & (SYM_HASH_BUCKETS - 1);
@@ -202,7 +206,6 @@ static SymEntry *sym_index_add(SymKind kind, uint32_t id, CfStr name) {
     SymEntry *entry = &ix->entries[id];
     *entry = (SymEntry){.name = name, .next = ix->head[b]};
     ix->head[b] = id + 1;
-    return entry;
 }
 
 void cf_synth_add_symbol(SymKind kind, uint32_t id, CfStr name) {
@@ -210,7 +213,8 @@ void cf_synth_add_symbol(SymKind kind, uint32_t id, CfStr name) {
 }
 
 void cf_synth_add_enum(CfStr name, int64_t value) {
-    sym_index_add(SYM_ENUM, s_enum_count++, name)->enum_value = value;
+    sym_index_add(SYM_ENUM, s_enum_count, name);
+    s_enum_values[s_enum_count++] = value;
 }
 
 static int find_symbol_in_bucket(SymKind kind, CfStr name, uint32_t bucket) {
@@ -256,9 +260,46 @@ static RecordMember require_field(const StructDef *sd, CfStr name) {
     return member;
 }
 
+static inline uint16_t local_name_key(CfStr name) {
+    uint32_t tail = 0;
+    if (name.len >= sizeof(tail)) {
+        memcpy(&tail, name.ptr + name.len - sizeof(tail), sizeof(tail));
+    } else if (name.len) {
+        tail = ((uint32_t)(uint8_t)name.ptr[0] << 16) |
+               ((uint32_t)(uint8_t)name.ptr[name.len / 2] << 8) | (uint8_t)name.ptr[name.len - 1];
+    }
+    return (uint16_t)(tail ^ (tail >> 16) ^ (name.len * 257u));
+}
+
+static LocalVar *push_local(CfStr name) {
+    uint32_t id = s_local_count++;
+    s_local_keys[id] = local_name_key(name);
+    s_local_names[id] = name;
+    return &s_locals[id];
+}
+
 int cf_synth_find_local(CfStr name) {
-    for (int i = (int)s_local_count - 1; i >= 0; i--) {
-        if (cf_str_eq(s_locals[i].name, name)) return i;
+    int i = (int)s_local_count;
+    if (i >= 8) {
+        const uint64_t ones = UINT64_C(0x0001000100010001);
+        const uint64_t high = UINT64_C(0x8000800080008000);
+        uint16_t key = local_name_key(name);
+        uint64_t pattern = key * ones;
+        do {
+            i -= 4;
+            uint64_t keys;
+            memcpy(&keys, s_local_keys + i, sizeof(keys));
+            keys ^= pattern;
+            /* Test four packed keys at once, then check names in scope order. */
+            if ((keys - ones) & ~keys & high) {
+                for (int slot = i + 3; slot >= i; slot--) {
+                    if (s_local_keys[slot] == key && cf_str_eq(s_local_names[slot], name)) return slot;
+                }
+            }
+        } while (i >= 4);
+    }
+    while (i-- > 0) {
+        if (cf_str_eq(s_local_names[i], name)) return i;
     }
     return -1;
 }
@@ -592,7 +633,7 @@ static ConstInt parse_const_primary(bool evaluate) {
         int e = cf_synth_find_symbol(SYM_ENUM, name);
         if (e >= 0) {
             cf_token_pos++;
-            return (ConstInt){(uint64_t)s_symbols[SYM_ENUM].entries[e].enum_value, int_type};
+            return (ConstInt){(uint64_t)s_enum_values[e], int_type};
         }
         cf_die((int)t->line, "non-constant identifier '%.*s' in constant expression", CF_STR_FMT(name));
         break;
@@ -1427,7 +1468,7 @@ static ExprVal synth_postfix(LVal *out_lv) {
             } else {
                 int ei = find_symbol_in_bucket(SYM_ENUM, name, bucket);
                 if (ei >= 0) {
-                    ev.wire = emit_const_int(s_symbols[SYM_ENUM].entries[ei].enum_value);
+                    ev.wire = emit_const_int(s_enum_values[ei]);
                     ev.type = make_type(TY_I32);
                 } else {
                     int cid = find_symbol_in_bucket(SYM_CORE, name, bucket);
@@ -3092,10 +3133,8 @@ static void add_local_var(CfStr name, CType ty, bool has_init, uint8_t alignment
         else if (peek_kind() == TOK_LBRACE) ty.array_len = count_brace_elements(ty);
     }
 
-    LocalVar *v = &s_locals[s_local_count++];
-    v->name = name;
+    LocalVar *v = push_local(name);
     v->type        = ty;
-    v->scope_depth = s_scope_depth;
     v->global_idx  = -1;
 
     bool stack_needed = alignment || ty.is_array || ty_is_struct(ty) ||
@@ -3253,11 +3292,9 @@ static void synth_local_decl(void) {
             g_cf.data_used = (g_cf.data_used + al - 1) & ~(al - 1);
             gv->data_off = g_cf.data_used;
             if (s_local_count >= MAX_LOCALS) cf_die((int)cur_line(), "too many local variables");
-            LocalVar *lv = &s_locals[s_local_count++];
+            LocalVar *lv = push_local(name);
             memset(lv, 0, sizeof(*lv));
-            lv->name = name;
             lv->type        = ty;
-            lv->scope_depth = s_scope_depth;
             lv->global_idx  = (int16_t)gi;
             gv->type = ty;
             gv->byte_size = has_init ? parse_glob_init_into(gv->data_off, &ty, true) : cf_type_size(ty);
@@ -3277,7 +3314,6 @@ static void synth_local_decl(void) {
 static void synth_block(ExprVal *value) {
     expect_tok(TOK_LBRACE, "'{'");
     uint32_t prev_locals = s_local_count;
-    s_scope_depth++;
     ExprVal empty = {WIRE_NONE, make_type(TY_VOID)};
     if (value) *value = empty;
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
@@ -3292,7 +3328,6 @@ static void synth_block(ExprVal *value) {
     }
     expect_tok(TOK_RBRACE, "'}'");
     flush_dirty_flops();
-    s_scope_depth--;
     s_local_count = prev_locals;
 }
 
@@ -3880,8 +3915,8 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     /* The bound is evaluated in the outlined core, so capture it if dynamic. */
     if (!bound_is_const) {
         if (!bound_loc || !par_cap_ok(bound_loc->type)) return false;
-        ps->bound_name = bound_loc->name;
-        if (!par_add_capture(ps, bound_loc->name, bound_loc->type, false)) return false;
+        ps->bound_name = s_local_names[bound_loc - s_locals];
+        if (!par_add_capture(ps, ps->bound_name, bound_loc->type, false)) return false;
     }
 
     /* ---- Capture scan: every outer local the body touches must be captured
@@ -4168,13 +4203,11 @@ static LocalVar *par_new_local(CfStr name, CType ty) {
     s_cur_core->flop_is_f32[slot]    = ty_is_f32(ty) ? 1 : 0;
     s_cur_core->flop_is_vec[slot]    = 0;
     cf_flop_count(s_cur_core, is_fp);
-    LocalVar *lv = &s_locals[s_local_count++];
+    LocalVar *lv = push_local(name);
     memset(lv, 0, sizeof(*lv));
-    lv->name = name;
     lv->type       = ty;
     lv->slot       = slot;
     lv->on_stack   = 0;
-    lv->scope_depth = 0;
     lv->global_idx = -1;
     s_var_wire[slot]  = WIRE_NONE;
     s_var_dirty[slot] = 0;
@@ -4195,7 +4228,6 @@ static void synth_parallel_sites(void) {
         core->num_fp_flops    = 0;
         core->local_mem_bytes = 0;
         s_local_count    = 0;
-        s_scope_depth    = 0;
         s_loop_sp        = 0;
         s_user_lbl_count = s_user_lbl_highwater = 0;
         for (uint32_t i = 0; i < MAX_LOCALS; i++) {
@@ -4255,17 +4287,14 @@ static void synth_parallel_sites(void) {
         emit_label(lbl_top);
 
         uint32_t prev_locals = s_local_count;
-        uint8_t  prev_scope  = s_scope_depth;
         s_break_lbl[s_loop_sp]      = lbl_end;
         s_cont_lbl[s_loop_sp]       = lbl_step;
         s_loop_is_switch[s_loop_sp] = 0;
         s_loop_sp++;
-        s_scope_depth++;
         cf_token_pos = ps->body_pos;
         s_in_par_synth = true;
         synth_stmt();
         s_in_par_synth = false;
-        s_scope_depth = prev_scope;
         s_local_count = prev_locals;
         s_loop_sp--;
 
@@ -5350,7 +5379,6 @@ static void synth_stmt_value(ExprVal *value) {
 
         cf_token_pos++;
         uint32_t prev_locals = s_local_count;
-        s_scope_depth++;
         expect_tok(TOK_LPAREN, "'(' after for");
         /* Record init token range and synthesize init */
         uint32_t init_start = cf_token_pos;
@@ -5534,7 +5562,6 @@ static void synth_stmt_value(ExprVal *value) {
                     flush_and_invalidate_flops();
 
                     cf_token_pos = body_end;
-                    s_scope_depth--;
                     s_local_count = prev_locals;
                     return;
                 }
@@ -5617,7 +5644,6 @@ static void synth_stmt_value(ExprVal *value) {
                     emit_label(lbl_end);
 
                     cf_token_pos = body_end;
-                    s_scope_depth--;
                     s_local_count = prev_locals;
                     return;
                 }
@@ -5648,7 +5674,6 @@ static void synth_stmt_value(ExprVal *value) {
                     try_synth_simd_for(in_s, in_e, body_pos, iv_name, iv_loc,
                                        bound_is_const, bound_c, bound_loc)) {
                     cf_token_pos = body_end;
-                    s_scope_depth--;
                     s_local_count = prev_locals;
                     return;
                 }
@@ -5777,7 +5802,6 @@ static void synth_stmt_value(ExprVal *value) {
                         emit_label(lbl_end);
 
                         cf_token_pos = body_end;
-                        s_scope_depth--;
                         s_local_count = prev_locals;
                         return;
                     }
@@ -5879,7 +5903,6 @@ static void synth_stmt_value(ExprVal *value) {
                         emit_label(lbl_end);
 
                         cf_token_pos = body_end;
-                        s_scope_depth--;
                         s_local_count = prev_locals;
                         return;
                     }
@@ -6007,7 +6030,6 @@ static void synth_stmt_value(ExprVal *value) {
                         emit_label(lbl_end);
 
                         cf_token_pos = body_end;
-                        s_scope_depth--;
                         s_local_count = prev_locals;
                         return;
                     }
@@ -6112,7 +6134,6 @@ static void synth_stmt_value(ExprVal *value) {
                 emit_label(lbl_end);
 
                 cf_token_pos = body_end;
-                s_scope_depth--;
                 s_local_count = prev_locals;
                 return;
             }
@@ -6129,7 +6150,6 @@ static void synth_stmt_value(ExprVal *value) {
             try_synth_unroll_for(body_pos, body_end, par_iv_loc,
                                  par_bound_const, par_bound_c, par_bound_loc,
                                  par_step_c, par_unroll_lanes)) {
-            s_scope_depth--;
             s_local_count = prev_locals;
             return;
         }
@@ -6150,7 +6170,6 @@ static void synth_stmt_value(ExprVal *value) {
                                    par_bound_const, par_bound_c, par_bound_loc,
                                    par_init_c, par_step_c)) {
             cf_token_pos = body_end;
-            s_scope_depth--;
             s_local_count = prev_locals;
             return;
         }
@@ -6221,7 +6240,6 @@ static void synth_stmt_value(ExprVal *value) {
         cf_token_pos = after_body;
         emit_label(lbl_end);
 
-        s_scope_depth--;
         s_local_count = prev_locals;
         return;
     }
@@ -7135,7 +7153,6 @@ void cf_synth_program(void) {
         s_cur_core->local_mem_bytes = 0;
 
         s_local_count    = 0;
-        s_scope_depth    = 0;
         s_loop_sp        = 0;
         s_user_lbl_count = s_user_lbl_highwater = 0;
         for (uint32_t i = 0; i < MAX_LOCALS; i++) {
@@ -7155,17 +7172,15 @@ void cf_synth_program(void) {
             s_cur_core->flop_is_f32[slot]    = ty_is_f32(pty) ? 1 : 0;
             if (!ty_is_quad(pty)) cf_flop_count(s_cur_core, is_fp);
 
-            LocalVar *lv = &s_locals[s_local_count++];
-            lv->name = param->name;
+            LocalVar *lv = push_local(param->name);
             lv->type        = pty;
-            lv->scope_depth = 0;
             lv->global_idx  = -1;
 
             if (ty_is_quad(pty)) {
                 lv->on_stack = 1;
                 lv->stack_off = reserve_local_storage(pty, 0);
                 param->quad_offset = lv->stack_off;
-            } else if (atomic_object(pty) || is_escaped_name(lv->name) || ty_is_struct(pty)) {
+            } else if (atomic_object(pty) || is_escaped_name(param->name) || ty_is_struct(pty)) {
                 /* Struct params are passed as the address of the caller's object;
                  * give the callee its own memory copy so field access and writes
                  * are safe and identical to pass-by-value semantics. */

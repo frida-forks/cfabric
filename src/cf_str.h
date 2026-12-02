@@ -36,13 +36,42 @@ static inline bool cf_str_eq(CfStr a, CfStr b) {
     return a.len == b.len && (!a.len || memcmp(a.ptr, b.ptr, a.len) == 0);
 }
 
+static inline uint64_t cf_str_hash_mix(uint64_t a, uint64_t b) {
+    uint64_t product = (a ^ ((b << 40) | (b >> 24))) * (b ^ ((a << 39) | (a >> 25)));
+    return product ^ (product >> 11);
+}
+
+/* Like SDB's short-string hash, mix the first and last words of the tail.
+ * memcpy permits unaligned loads and never reads past a borrowed slice. */
 static inline uint32_t cf_str_hash(CfStr s) {
-    uint32_t h = 2166136261u; /* FNV-1a */
-    for (size_t i = 0; i < s.len; i++) {
-        h ^= (uint8_t)s.ptr[i];
-        h *= 16777619u;
+    const uint64_t salt = UINT64_C(0x9e3779b97f4a7c15);
+    uint64_t state = UINT64_C(0xc2b2ae3d27d4eb4f) ^ s.len;
+    const char *ptr = s.ptr;
+    size_t len = s.len;
+    while (len > 16) {
+        uint64_t first, second;
+        memcpy(&first, ptr, sizeof(first));
+        memcpy(&second, ptr + 8, sizeof(second));
+        state = cf_str_hash_mix(first ^ salt, second ^ state);
+        ptr += 16;
+        len -= 16;
     }
-    return h;
+    uint64_t a = 0, b = 0;
+    if (len >= 8) {
+        memcpy(&a, ptr, sizeof(a));
+        memcpy(&b, ptr + len - 8, sizeof(b));
+    } else if (len >= 4) {
+        uint32_t first, last;
+        memcpy(&first, ptr, sizeof(first));
+        memcpy(&last, ptr + len - 4, sizeof(last));
+        a = first;
+        b = last;
+    } else if (len) {
+        a = ((uint32_t)(uint8_t)ptr[0] << 16) |
+            ((uint32_t)(uint8_t)ptr[len / 2] << 8) | (uint8_t)ptr[len - 1];
+    }
+    uint64_t hash = cf_str_hash_mix(a ^ salt, b ^ state);
+    return (uint32_t)(hash ^ (hash >> 32));
 }
 
 /* Copy to a C-string boundary. The caller provides room for len + 1 bytes. */
