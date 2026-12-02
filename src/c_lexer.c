@@ -339,6 +339,15 @@ typedef struct {
 } HostField;
 
 #define HOST_ALIGN(type) offsetof(struct { char prefix; type value; }, value)
+#define EMIT_HOST_OPAQUE(type) emit_host_opaque(#type, sizeof(type), HOST_ALIGN(type))
+
+static void emit_host_opaque(const char *name, size_t size, size_t alignment) {
+    char text[128];
+    snprintf(text, sizeof(text),
+             "typedef struct __attribute__((aligned(%zu))) { unsigned char __data[%zu]; } %s;\n",
+             alignment, size, name);
+    pp_emit_str(text);
+}
 #define HOST_FIELD_SIZE(tag, member) sizeof(((struct tag *)0)->member)
 #define HOST_FIELD(tag, member) \
     {#member, offsetof(struct tag, member), HOST_FIELD_SIZE(tag, member), \
@@ -854,13 +863,10 @@ static void inject_virtual_header(CfStr hdr) {
     } else if (cf_str_eq(hdr, CF_STR_LIT("semaphore.h"))) {
         if (!s_vhdr_seen[24]) {
             s_vhdr_seen[24] = 1;
-            char type[128], failed[48];
-            snprintf(type, sizeof(type),
-                     "typedef struct __attribute__((aligned(%zu))) { unsigned char __data[%zu]; } sem_t;\n",
-                     HOST_ALIGN(sem_t), sizeof(sem_t));
+            char failed[48];
             snprintf(failed, sizeof(failed), "((sem_t *)0x%" PRIxPTR "ULL)", (uintptr_t)SEM_FAILED);
             define_macro(CF_STR_LIT("SEM_FAILED"), cf_str_cstr(failed), NULL, -1, false, false);
-            pp_emit_str(type);
+            EMIT_HOST_OPAQUE(sem_t);
             pp_emit_str(
                 "extern sem_t *sem_open(const char *, int, ...);\n"
                 "extern int sem_close(sem_t *);\n"
@@ -913,9 +919,24 @@ static void inject_virtual_header(CfStr hdr) {
             define_signal_handler(CF_STR_LIT("SIG_DFL"), (uintptr_t)SIG_DFL);
             define_signal_handler(CF_STR_LIT("SIG_IGN"), (uintptr_t)SIG_IGN);
             define_signal_handler(CF_STR_LIT("SIG_ERR"), (uintptr_t)SIG_ERR);
+            DEFINE_HOST_INT(SIG_BLOCK);
+            DEFINE_HOST_INT(SIG_SETMASK);
+            DEFINE_HOST_INT(SIG_UNBLOCK);
+#ifdef __APPLE__
+            pp_emit_str("typedef uint32_t sigset_t;\n");
+#else
+            EMIT_HOST_OPAQUE(sigset_t);
+#endif
             pp_emit_str(
                 "typedef void (*__cf_sighandler)(int);\n"
                 "extern __cf_sighandler signal(int, __cf_sighandler);\n"
+                "extern int sigemptyset(sigset_t *);\n"
+                "extern int sigfillset(sigset_t *);\n"
+                "extern int sigaddset(sigset_t *, int);\n"
+                "extern int sigdelset(sigset_t *, int);\n"
+                "extern int sigismember(const sigset_t *, int);\n"
+                "extern int sigprocmask(int, const sigset_t *, sigset_t *);\n"
+                "extern int pthread_sigmask(int, const sigset_t *, sigset_t *);\n"
             );
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/wait.h"))) {

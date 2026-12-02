@@ -42,6 +42,7 @@ SOURCE = r"""
 #include <dlfcn.h>
 #include <pthread.h>
 #include <semaphore.h>
+#include <signal.h>
 #include <setjmp.h>
 
 static long g_counter;
@@ -88,6 +89,10 @@ static void deep(int n) { if (n == 0) longjmp(g_jb, 77); deep(n - 1); }
 
 int main(void) {
     if (!stdin) return 1;
+    sigset_t signal_set;
+    if (sigemptyset(&signal_set) || sigaddset(&signal_set, SIGUSR1) ||
+        sigismember(&signal_set, SIGUSR1) != 1) return 1;
+    printf("sigset_t=%zu/%zu\n", sizeof(signal_set), _Alignof(sigset_t));
     wchar_t wide[5];
     char narrow[5];
     if (mbstowcs(wide, "abcd", 5) != 4 || wcslen(wide) != 4 ||
