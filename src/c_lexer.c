@@ -2356,12 +2356,21 @@ static bool include_file(CfStr name, CfStr dir, bool quoted, int depth, int line
     return true;
 }
 
-/* Borrow unchanged lines. Copy only when comments or splices split the text. */
 static bool starts_pp_directive(const char *p) {
     while (is_pp_space(*p) || *p == '\r') p++;
     return *p == '#';
 }
 
+static bool consume_splice(const char **cursor, const char **segment, int *line, PpBuffer *buf) {
+    const char *p = *cursor;
+    if (*p != '\\' || (p[1] != '\n' && (p[1] != '\r' || p[2] != '\n'))) return false;
+    pp_append(buf, cf_str_between(*segment, p));
+    *cursor = *segment = p + (p[1] == '\r' ? 3 : 2);
+    (*line)++;
+    return true;
+}
+
+/* Borrow unchanged lines. Copy only when comments or splices split the text. */
 static CfStr collect_line(const char **src, int *line, bool *in_comment, PpBuffer *buf) {
     const char *p = *src;
     const char *segment = p;
@@ -2398,17 +2407,14 @@ static CfStr collect_line(const char **src, int *line, bool *in_comment, PpBuffe
             segment = p;
             continue;
         }
-        if (*p == '\\' && (p[1] == '\n' || (p[1] == '\r' && p[2] == '\n'))) {
-            pp_append(buf, cf_str_between(segment, p));
-            p += p[1] == '\r' ? 3 : 2;
-            segment = p;
-            (*line)++;
-            continue;
-        }
+        if (consume_splice(&p, &segment, line, buf)) continue;
         if (*p == '"' || *p == '\'') {
             char quote = *p++;
             while (*p && *p != '\n' && *p != quote) {
-                if (*p == '\\' && p[1] && p[1] != '\n') p++;
+                if (*p == '\\') {
+                    if (consume_splice(&p, &segment, line, buf)) continue;
+                    if (p[1]) p++;
+                }
                 p++;
             }
             if (*p == quote) p++;

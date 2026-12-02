@@ -258,6 +258,19 @@ def differential_cases():
         }
     """
 
+    out["quoted_line_splices"] = r'''
+        #include <stdio.h>
+        #define TEXT "alpha\
+beta"
+        int main(void) {
+            int symbol = '\
+Z';
+            printf("prefix\
+suffix %s %c\n", TEXT, symbol);
+            return 0;
+        }
+    '''
+
     out["flexible_array"] = """
         #include <stdio.h>
         #include <stdlib.h>
