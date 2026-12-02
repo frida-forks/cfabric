@@ -25,6 +25,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 
 #define MAX_MACRO_PARAMS 127
 #define MAX_MACRO_EXP_DEPTH 12
@@ -300,6 +301,11 @@ static void define_host_int(CfStr name, int value) {
 }
 
 #define DEFINE_HOST_INT(name) define_host_int(CF_STR_LIT(#name), name)
+#define STRINGIFY_HOST_BODY(...) #__VA_ARGS__
+#define STRINGIFY_HOST(...) STRINGIFY_HOST_BODY(__VA_ARGS__)
+#define DEFINE_WAIT_MACRO(name) \
+    define_macro(CF_STR_LIT(#name), CF_STR_LIT(STRINGIFY_HOST(name(status))), \
+                 (CfStr[]){CF_STR_LIT("status")}, 1, false, true)
 
 static void define_signal_handler(CfStr name, uintptr_t address) {
     char text[64];
@@ -990,6 +996,10 @@ static void inject_virtual_header(CfStr hdr) {
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/wait.h"))) {
         if (!s_vhdr_seen[17]) {
             s_vhdr_seen[17] = 1;
+            DEFINE_WAIT_MACRO(WIFEXITED);
+            DEFINE_WAIT_MACRO(WEXITSTATUS);
+            DEFINE_WAIT_MACRO(WIFSIGNALED);
+            DEFINE_WAIT_MACRO(WTERMSIG);
             pp_emit_str("extern int waitpid(int, int *, int);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("fcntl.h"))) {
