@@ -156,14 +156,17 @@ static void setup_scenario(int sc, int argc, char **argv, bool gpu,
         g_args[1] = ptrarg(OFF_B, gpu, devbase);
         g_args[2] = 8;
         break;
-    case 10: case 17:  /* sum / dot_i32(const int *, int) */
+    case 10: case 17:  /* sum(const int *, int) / dot_i32(a, b, n) */
         for (i = 0; i < 8; i++) {
             put_i32(OFF_A + i * 4, i + 1);
             put_i32(OFF_B + i * 4, (i % 3) + 1);
         }
         g_args[0] = ptrarg(OFF_A, gpu, devbase);
-        g_args[1] = ptrarg(OFF_B, gpu, devbase);
-        g_args[2] = 8;
+        if (sc == 10) g_args[1] = 8;
+        else {
+            g_args[1] = ptrarg(OFF_B, gpu, devbase);
+            g_args[2] = 8;
+        }
         break;
     case 16: /* apply_op(fnptr, x, y): core id + 1 on device */
         if (gpu) g_args[0] = 1;  /* op_add is core 0 */
@@ -185,6 +188,16 @@ static void setup_scenario(int sc, int argc, char **argv, bool gpu,
         g_args[1] = ptrarg(OFF_A, gpu, devbase);
         g_args[2] = ptrarg(OFF_B, gpu, devbase);
         g_args[3] = 8;
+        break;
+    case 23: /* sum_array(const long *v, int n) */
+        for (i = 0; i < 8; i++) put_i64(OFF_A + i * 8, i + 1);
+        g_args[0] = ptrarg(OFF_A, gpu, devbase);
+        g_args[1] = 8;
+        break;
+    case 22: /* out_helper(double x, double y, double *out_sum, int *out_flag) */
+        g_args[0] = 2; g_args[1] = 3;
+        g_args[2] = ptrarg(OFF_A, gpu, devbase);
+        g_args[3] = ptrarg(OFF_B, gpu, devbase);
         break;
     case 21: /* copy_overlap_test(int32_t *buf, int n) */
         for (i = 0; i < 12; i++) put_i32(OFF_A + i * 4, i + 1);
@@ -231,6 +244,16 @@ static void emit_result(int sc, bool gpu, uintptr_t base, uint64_t raw) {
         for (a = 0, i = 0; i < 12; i++) a += get_i32(OFF_A + i * 4, gpu);
         snprintf(g_out, sizeof(g_out), "%d", a);
         break;
+    case 22: {
+        const unsigned char *p = gpu ? g_dev : g_host;
+        double sum = 0;
+        int flag = 0;
+        memcpy(&sum, p + OFF_A, 8);
+        memcpy(&flag, p + OFF_B, 4);
+        snprintf(g_out, sizeof(g_out), "%lld,%lld,%d", (long long)(int64_t)raw,
+                 (long long)(int64_t)sum, flag);
+        break;
+    }
     default:
         (void)b;
         snprintf(g_out, sizeof(g_out), "%lld", (long long)(int64_t)raw);
@@ -360,6 +383,11 @@ int main(int argc, char **argv) {
                 }
         case 21: ((void (*)(int *, int))p)((int *)(uintptr_t)g_args[0],
                                            (int)g_args[1]); break;
+        case 23: raw = (uint64_t)((int64_t (*)(const int64_t *, int))p)(
+                     (const int64_t *)(uintptr_t)g_args[0], (int)g_args[1]); break;
+        case 22: raw = (uint64_t)(int64_t)((int (*)(double, double, double *, int *))p)(
+                     2.0, 3.0, (double *)(uintptr_t)g_args[2],
+                     (int *)(uintptr_t)g_args[3]); break;
         default: raw = (uint64_t)(int64_t)((long long (*)(long long, long long,
                                                         long long, long long))p)(
                      (long long)g_args[0], (long long)g_args[1],
