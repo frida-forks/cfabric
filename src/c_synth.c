@@ -2537,6 +2537,16 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
         CType type = make_type(TY_I64);
         return (ExprVal){coerce_wire(value.wire, value.type, type), type};
     }
+    if (cf_str_eq(name, CF_STR_LIT("__builtin_alloca"))) {
+        if (g_cf.target_arch != ARCH_ARM64 || (g_cf.cli_flags & CLI_VERILOG))
+            cf_die((int)line, "alloca requires the native ARM64 emitter");
+        ExprVal count = synth_assign();
+        expect_tok(TOK_RPAREN, "')'");
+        uint16_t size = coerce_wire(count.wire, count.type, make_type(TY_U64));
+        s_cur_core->dynamic_stack = true;
+        uint16_t address = emit_node(OP_ALLOCA, 0, 0, size, WIRE_NONE, WIRE_NONE, 0);
+        return (ExprVal){address, addr_of_type(make_type(TY_VOID))};
+    }
 
     if (cf_str_eq(name, CF_STR_LIT("va_start")) || cf_str_eq(name, CF_STR_LIT("va_arg")) ||
         cf_str_eq(name, CF_STR_LIT("va_end")) || cf_str_eq(name, CF_STR_LIT("va_copy")))
@@ -5773,7 +5783,7 @@ static void synth_stmt_value(ExprVal *value) {
                  * normal call+return path.  x86-64 has only 6 integer regs. */
                 int int_regs = (g_cf.target_arch == ARCH_X64) ? 6 : 8;
                 int n_int = 0, n_fp = 0;
-                bool stack_args = s_cur_core->local_mem_bytes != 0;
+                bool stack_args = s_cur_core->local_mem_bytes || s_cur_core->dynamic_stack;
                 for (uint16_t i = 0; i < nargs; i++) {
                     if (ty_is_float(ptypes[i])) {
                         if (n_fp++ >= 8) stack_args = true;
@@ -7050,6 +7060,8 @@ static void prescan_escaped_locals(uint32_t body_tok) {
         uint16_t k = g_cf.tokens[p].kind;
         if (k == TOK_LBRACE) depth++;
         else if (k == TOK_RBRACE) { depth--; if (depth == 0) break; }
+        else if (tok_is_ident_eq(&g_cf.tokens[p], CF_STR_LIT("__builtin_alloca")) &&
+                 g_cf.tokens[p + 1].kind == TOK_LPAREN) s_cur_core->dynamic_stack = true;
         else if (k == TOK_AMP && g_cf.tokens[p + 1].kind == TOK_IDENT) {
             /* Unary '&ident': check predecessor isn't an expression end. A
              * preceding ')' is *either* binary `(expr) & x` *or* a cast like

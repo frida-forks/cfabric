@@ -444,6 +444,7 @@ enum NetOp {
     OP_COMPILER_BARRIER,
     OP_BREAKPOINT,    /* imm = ARM64 breakpoint immediate */
     OP_CLZ,           /* 64-bit count leading zeros (64 if 0) */
+    OP_ALLOCA,        /* in0 = size, returns a pointer into this function's stack */
     OP_COUNT
 };
 
@@ -609,6 +610,7 @@ typedef struct {
     uint8_t  visibility;
     bool     no_inline;
     uint32_t local_mem_bytes;  /* Stack bytes for &local, local arrays & structs */
+    bool     dynamic_stack;
     uint32_t quad_param_off[MAX_CALL_ARGS];
     uint32_t jit_offset;       /* Byte offset of prologue in jit_buf */
     uint32_t body_offset;      /* Byte offset right after prologue for tail-call */

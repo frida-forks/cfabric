@@ -100,6 +100,7 @@ static uint32_t s_extra_fp_base;
 static uint32_t s_spill_base;
 static uint32_t s_local_mem_base;
 static uint32_t s_frame_size;
+static bool     s_dynamic_stack;
 static int      s_gpr_pairs;
 static int      s_fp_pairs;
 static uint32_t s_epi_lbl;
@@ -275,48 +276,53 @@ static void a_sub_imm(uint32_t rd, uint32_t rn, uint32_t imm) {
     }
 }
 
-/* Load/Store 64-bit integer or FP at [SP + byte_off] (handles arbitrary offsets) */
-static void a_ldr_sp_x(uint32_t rd, uint32_t off) {
-    if ((off & 7u) == 0 && (off >> 3) <= 4095) {
-        emit32(0xF94003E0u | ((off >> 3) << 10) | rd);
-    } else {
-        a_add_imm(16, 31, off);
-        emit32(0xF9400000u | (16u << 5) | rd);
-    }
+/* Fixed slots use x29 in functions where alloca moves SP. Outgoing arguments
+ * still start at the actual SP. */
+#define A_LDR_X 0xF9400000u
+#define A_STR_X 0xF9000000u
+#define A_LDR_D 0xFD400000u
+#define A_STR_D 0xFD000000u
+
+static uint32_t a_frame_base(void) {
+    return s_dynamic_stack ? 29u : 31u;
 }
 
-static void a_str_sp_x(uint32_t rs, uint32_t off) {
-    if ((off & 7u) == 0 && (off >> 3) <= 4095) {
-        emit32(0xF90003E0u | ((off >> 3) << 10) | rs);
-    } else {
-        a_add_imm(16, 31, off);
-        emit32(0xF9000000u | (16u << 5) | rs);
-    }
+static int32_t a_frame_offset(uint32_t offset, uint32_t outgoing) {
+    return s_dynamic_stack ? (int32_t)offset - (int32_t)s_frame_size : (int32_t)(offset + outgoing);
 }
 
-static void a_ldr_sp_d(uint32_t dd, uint32_t off) {
-    if ((off & 7u) == 0 && (off >> 3) <= 4095) {
-        emit32(0xFD4003E0u | ((off >> 3) << 10) | dd);
+static void a_stack_mem(uint32_t op, uint32_t reg, uint32_t base, int32_t off) {
+    if (off >= 0 && !(off & 7) && (off >> 3) <= 4095) {
+        op |= (uint32_t)(off >> 3) << 10;
+    } else if (base == 29 && off >= -256 && off <= 255) {
+        op = (op & ~0x01000000u) | (((uint32_t)off & 0x1FFu) << 12);
+    } else if (base == 29) {
+        /* LR is saved in this frame. Keep the emitter's x16/x17 temporaries live. */
+        a_mov_imm64(30, (uint64_t)(int64_t)off);
+        emit32(0x8B000000u | (30u << 16) | (base << 5) | 30u);
+        base = 30;
     } else {
-        a_add_imm(16, 31, off);
-        emit32(0xFD400000u | (16u << 5) | dd);
+        a_add_imm(16, base, (uint32_t)off);
+        base = 16;
     }
+    emit32(op | (base << 5) | reg);
 }
 
-static void a_str_sp_d(uint32_t ds, uint32_t off) {
-    if ((off & 7u) == 0 && (off >> 3) <= 4095) {
-        emit32(0xFD0003E0u | ((off >> 3) << 10) | ds);
-    } else {
-        a_add_imm(16, 31, off);
-        emit32(0xFD000000u | (16u << 5) | ds);
-    }
+static void a_frame_mem(uint32_t op, uint32_t reg, uint32_t off, uint32_t outgoing) {
+    a_stack_mem(op, reg, a_frame_base(), a_frame_offset(off, outgoing));
+}
+
+static void a_frame_addr(uint32_t reg, uint32_t off, uint32_t outgoing) {
+    int32_t offset = a_frame_offset(off, outgoing);
+    if (offset < 0) a_sub_imm(reg, a_frame_base(), (uint32_t)-offset);
+    else a_add_imm(reg, a_frame_base(), (uint32_t)offset);
 }
 
 /* Load operand wire into GPR (returns register id; uses scratch if spilled) */
 static uint32_t load_int_op(uint16_t w, uint32_t scratch) {
     Node *n = &g_cf.nodes[w];
     if (n->reg == REG_SPILLED) {
-        a_ldr_sp_x(scratch, s_spill_base + (uint32_t)n->next * 8u);
+        a_frame_mem(A_LDR_X, scratch, s_spill_base + (uint32_t)n->next * 8u, 0);
         return scratch;
     }
     return n->reg;
@@ -326,7 +332,7 @@ static uint32_t load_int_op(uint16_t w, uint32_t scratch) {
 static uint32_t load_fp_op(uint16_t w, uint32_t scratch_d) {
     Node *n = &g_cf.nodes[w];
     if (n->reg == REG_SPILLED) {
-        a_ldr_sp_d(scratch_d, s_spill_base + (uint32_t)n->next * 8u);
+        a_frame_mem(A_LDR_D, scratch_d, s_spill_base + (uint32_t)n->next * 8u, 0);
         return scratch_d;
     }
     return REG_FP_NUM(n->reg);
@@ -338,7 +344,7 @@ static uint32_t dst_int_reg(const Node *n, uint32_t scratch) {
 
 static void store_int_dst(const Node *n, uint32_t r) {
     if (n->reg == REG_SPILLED) {
-        a_str_sp_x(r, s_spill_base + (uint32_t)n->next * 8u);
+        a_frame_mem(A_STR_X, r, s_spill_base + (uint32_t)n->next * 8u, 0);
     }
 }
 
@@ -348,7 +354,7 @@ static uint32_t dst_fp_reg(const Node *n, uint32_t scratch_d) {
 
 static void store_fp_dst(const Node *n, uint32_t d) {
     if (n->reg == REG_SPILLED) {
-        a_str_sp_d(d, s_spill_base + (uint32_t)n->next * 8u);
+        a_frame_mem(A_STR_D, d, s_spill_base + (uint32_t)n->next * 8u, 0);
     }
 }
 
@@ -502,7 +508,7 @@ static uint32_t a_arg_stack_align(const Node *arg, uint32_t offset) {
 static uint32_t a_arg_address(const Node *arg, uint32_t argument_area) {
     const Node *source = &g_cf.nodes[arg->in0];
     if (source->reg != REG_SPILLED) return source->reg;
-    a_ldr_sp_x(8, argument_area + s_spill_base + (uint32_t)source->next * 8u);
+    a_frame_mem(A_LDR_X, 8, s_spill_base + (uint32_t)source->next * 8u, argument_area);
     return 8;
 }
 
@@ -510,7 +516,8 @@ static void a_store_call_result(const Node *call) {
     if (call->in2 != WIRE_NONE) {
         const Node *slot = &g_cf.nodes[call->in2];
         if (slot->op != OP_STACK_ADDR) cf_die(0, "invalid long double result slot");
-        a_vmem_op(true, 0, 31, WIRE_NONE, (int32_t)s_local_mem_base + slot->imm);
+        a_vmem_op(true, 0, a_frame_base(), WIRE_NONE,
+                  a_frame_offset(s_local_mem_base + (uint32_t)slot->imm, 0));
     } else if (call->flags & FLAG_FLOAT) {
         uint32_t dest = dst_fp_reg(call, 0);
         a_fmov_reg(dest, 0, (call->flags & FLAG_F32) != 0);
@@ -524,6 +531,7 @@ static void a_store_call_result(const Node *call) {
 
 static void emit_one_core_arm64(IPCore *core) {
     core->jit_offset = s_off;
+    s_dynamic_stack = core->dynamic_stack;
 
     uint32_t va_gprs = 0, va_fprs = 0;
     if (core->uses_va_start) {
@@ -548,8 +556,8 @@ static void emit_one_core_arm64(IPCore *core) {
     body_frame += ((va_gprs * 8 + 15u) & ~15u) + va_fprs * 16;
 
     /* Frameless leaf fast-path when no calls, no callee saves, no spills, no local stack memory */
-    bool arm_frameless = (!core->has_calls && g_cf.stat_tail_calls == 0 && body_frame == 0);
-    bool arm_merged    = (!arm_frameless && body_frame + 16u <= 496u);
+    bool arm_frameless = !s_dynamic_stack && !core->has_calls && g_cf.stat_tail_calls == 0 && !body_frame;
+    bool arm_merged    = !s_dynamic_stack && !arm_frameless && body_frame + 16u <= 496u;
 
     s_gpr_save_base  = arm_merged ? 16u : 0u;
     s_fp_save_base   = s_gpr_save_base + (uint32_t)s_gpr_pairs * 16u;
@@ -588,7 +596,7 @@ static void emit_one_core_arm64(IPCore *core) {
     core->body_offset = s_off;
     uint32_t va_vr_top = s_frame_size, va_gr_top = va_vr_top - va_fprs * 16;
     for (uint32_t i = 0; i < va_gprs; i++)
-        a_str_sp_x(8 - va_gprs + i, va_gr_top - (va_gprs - i) * 8);
+        a_stack_mem(A_STR_X, 8 - va_gprs + i, 31, (int32_t)(va_gr_top - (va_gprs - i) * 8));
     for (uint32_t i = 0; i < va_fprs; i++)
         a_vmem_op(true, 8 - va_fprs + i, 31, WIRE_NONE,
                   (int32_t)(va_vr_top - (va_fprs - i) * 16));
@@ -612,21 +620,21 @@ static void emit_one_core_arm64(IPCore *core) {
         } else if (core->flop_is_fp[p]) {
             uint32_t sreg = (fp_arg < 8u) ? fp_arg : 0u;
             bool on_stk = (fp_arg >= 8u);
-            if (on_stk) { a_ldr_sp_d(0, stack_param); stack_param += 8; sreg = 0; }
+            if (on_stk) { a_stack_mem(A_LDR_D, 0, 31, (int32_t)stack_param); stack_param += 8; }
             if (phys != REG_SPILLED && phys != REG_NONE) {
                 a_fmov_reg(REG_FP_NUM(phys), sreg, core->flop_is_f32[p] != 0);
             } else {
-                a_str_sp_d(sreg, s_extra_int_base + (uint32_t)core->flop_spill_idx[p] * 8u);
+                a_stack_mem(A_STR_D, sreg, 31, (int32_t)(s_extra_int_base + (uint32_t)core->flop_spill_idx[p] * 8u));
             }
             fp_arg++;
         } else {
             uint32_t sreg = (int_arg < 8u) ? int_arg : 9u;
             bool on_stk = (int_arg >= 8u);
-            if (on_stk) { a_ldr_sp_x(sreg, stack_param); stack_param += 8; }
+            if (on_stk) { a_stack_mem(A_LDR_X, sreg, 31, (int32_t)stack_param); stack_param += 8; }
             if (phys != REG_SPILLED && phys != REG_NONE) {
                 a_mov_reg(phys, sreg);
             } else {
-                a_str_sp_x(sreg, s_extra_int_base + (uint32_t)core->flop_spill_idx[p] * 8u);
+                a_stack_mem(A_STR_X, sreg, 31, (int32_t)(s_extra_int_base + (uint32_t)core->flop_spill_idx[p] * 8u));
             }
             int_arg++;
         }
@@ -1101,12 +1109,12 @@ static void emit_one_core_arm64(IPCore *core) {
             } else if (core->flop_is_fp[slot]) {
                 uint32_t dd = dst_fp_reg(n, 0);
                 if (phys != REG_SPILLED && phys != REG_NONE) a_fmov_reg(dd, REG_FP_NUM(phys), is_f32);
-                else a_ldr_sp_d(dd, s_extra_int_base + (uint32_t)core->flop_spill_idx[slot] * 8u);
+                else a_frame_mem(A_LDR_D, dd, s_extra_int_base + (uint32_t)core->flop_spill_idx[slot] * 8u, 0);
                 store_fp_dst(n, dd);
             } else {
                 uint32_t rd = dst_int_reg(n, 8);
                 if (phys != REG_SPILLED && phys != REG_NONE) a_mov_reg(rd, phys);
-                else a_ldr_sp_x(rd, s_extra_int_base + (uint32_t)core->flop_spill_idx[slot] * 8u);
+                else a_frame_mem(A_LDR_X, rd, s_extra_int_base + (uint32_t)core->flop_spill_idx[slot] * 8u, 0);
                 store_int_dst(n, rd);
             }
             break;
@@ -1120,11 +1128,11 @@ static void emit_one_core_arm64(IPCore *core) {
             } else if (core->flop_is_fp[slot]) {
                 uint32_t dn = load_fp_op(n->in0, 0);
                 if (phys != REG_SPILLED && phys != REG_NONE) a_fmov_reg(REG_FP_NUM(phys), dn, is_f32);
-                else a_str_sp_d(dn, s_extra_int_base + (uint32_t)core->flop_spill_idx[slot] * 8u);
+                else a_frame_mem(A_STR_D, dn, s_extra_int_base + (uint32_t)core->flop_spill_idx[slot] * 8u, 0);
             } else {
                 uint32_t rn = load_int_op(n->in0, 8);
                 if (phys != REG_SPILLED && phys != REG_NONE) a_mov_reg(phys, rn);
-                else a_str_sp_x(rn, s_extra_int_base + (uint32_t)core->flop_spill_idx[slot] * 8u);
+                else a_frame_mem(A_STR_X, rn, s_extra_int_base + (uint32_t)core->flop_spill_idx[slot] * 8u, 0);
             }
             break;
         }
@@ -1146,7 +1154,17 @@ static void emit_one_core_arm64(IPCore *core) {
         }
         case OP_STACK_ADDR: {
             uint32_t rd = dst_int_reg(n, 8);
-            a_add_imm(rd, 31, s_local_mem_base + (uint32_t)n->imm);
+            a_frame_addr(rd, s_local_mem_base + (uint32_t)n->imm, 0);
+            store_int_dst(n, rd);
+            break;
+        }
+        case OP_ALLOCA: {
+            uint32_t count = load_int_op(n->in0, 8);
+            uint32_t rd = dst_int_reg(n, 8);
+            a_add_imm(8, count, 15);
+            emit32(0x927CED08u); /* and x8, x8, #-16 */
+            emit32(0xCB2863FFu); /* sub sp, sp, x8 */
+            a_add_imm(rd, 31, 0);
             store_int_dst(n, rd);
             break;
         }
@@ -1154,7 +1172,7 @@ static void emit_one_core_arm64(IPCore *core) {
             uint32_t base = n->aux == VA_GR_TOP ? va_gr_top :
                             n->aux == VA_VR_TOP ? va_vr_top : args_off;
             uint32_t rd = dst_int_reg(n, 8);
-            a_add_imm(rd, 31, base + (uint32_t)n->imm + vararg_stack);
+            a_frame_addr(rd, base + (uint32_t)n->imm, vararg_stack);
             store_int_dst(n, rd);
             break;
         }
@@ -1351,19 +1369,19 @@ static void emit_one_core_arm64(IPCore *core) {
                     stack_arg_offset = a_arg_stack_align(n, stack_arg_offset);
                     for (uint32_t offset = 0; offset < 16; offset += 8) {
                         emit_arm_mem_op(false, MEM_I64, 16, address, WIRE_NONE, 0, (int32_t)offset);
-                        a_str_sp_x(16, stack_arg_offset + offset);
+                        a_stack_mem(A_STR_X, 16, 31, (int32_t)(stack_arg_offset + offset));
                     }
                     stack_arg_offset += 16;
                     break;
                 }
                 const Node *src = &g_cf.nodes[n->in0];
                 if (src->reg == REG_SPILLED) {
-                    a_ldr_sp_x(8, vararg_stack + s_spill_base + (uint32_t)src->next * 8u);
-                    a_str_sp_x(8, stack_arg_offset);
+                    a_frame_mem(A_LDR_X, 8, s_spill_base + (uint32_t)src->next * 8u, vararg_stack);
+                    a_stack_mem(A_STR_X, 8, 31, (int32_t)stack_arg_offset);
                 } else if (is_fp) {
-                    a_str_sp_d(REG_FP_NUM(src->reg), stack_arg_offset);
+                    a_stack_mem(A_STR_D, REG_FP_NUM(src->reg), 31, (int32_t)stack_arg_offset);
                 } else {
-                    a_str_sp_x(src->reg, stack_arg_offset);
+                    a_stack_mem(A_STR_X, src->reg, 31, (int32_t)stack_arg_offset);
                 }
                 stack_arg_offset += 8;
                 break;
@@ -1373,14 +1391,14 @@ static void emit_one_core_arm64(IPCore *core) {
             } else if (is_fp) {
                 const Node *src = &g_cf.nodes[n->in0];
                 if (src->reg == REG_SPILLED) {
-                    a_ldr_sp_d(ridx, vararg_stack + s_spill_base + (uint32_t)src->next * 8u);
+                    a_frame_mem(A_LDR_D, ridx, s_spill_base + (uint32_t)src->next * 8u, vararg_stack);
                 } else {
                     a_fmov_reg(ridx, REG_FP_NUM(src->reg), is_f32);
                 }
             } else {
                 Node *src = &g_cf.nodes[n->in0];
                 if (src->reg == REG_SPILLED) {
-                    a_ldr_sp_x(ridx, vararg_stack + s_spill_base + (uint32_t)src->next * 8u);
+                    a_frame_mem(A_LDR_X, ridx, s_spill_base + (uint32_t)src->next * 8u, vararg_stack);
                 } else {
                     a_mov_reg(ridx, src->reg);
                 }
@@ -1436,7 +1454,7 @@ static void emit_one_core_arm64(IPCore *core) {
         case OP_CALL_IND: {
             const Node *src = &g_cf.nodes[n->in0];
             if (src->reg == REG_SPILLED) {
-                a_ldr_sp_x(17, vararg_stack + s_spill_base + (uint32_t)src->next * 8u);
+                a_frame_mem(A_LDR_X, 17, s_spill_base + (uint32_t)src->next * 8u, vararg_stack);
             } else {
                 a_mov_reg(17, src->reg);
             }
@@ -1618,6 +1636,7 @@ static void emit_one_core_arm64(IPCore *core) {
     s_lbl_off[s_epi_lbl] = s_off;
 
     if (!arm_frameless) {
+        if (s_dynamic_stack) a_sub_imm(31, 29, s_frame_size);
         for (int p = 0; p < s_fp_pairs; p++) {
             uint32_t d1 = ARM_FP_PIN[p * 2];
             uint32_t d2 = ARM_FP_PIN[p * 2 + 1];

@@ -1042,6 +1042,8 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern int wcscmp(const wchar_t *, const wchar_t *);\n"
             );
         }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("alloca.h"))) {
+        DEFINE_MACRO("alloca", "__builtin_alloca");
 #ifdef __linux__
     } else if (cf_str_eq(hdr, CF_STR_LIT("malloc.h"))) {
         if (!s_vhdr_seen[VH_MALLOC]) {
@@ -1053,6 +1055,9 @@ static bool inject_virtual_header(CfStr hdr) {
     } else if (cf_str_eq(hdr, CF_STR_LIT("stdlib.h"))) {
         if (!s_vhdr_seen[3]) {
             s_vhdr_seen[3] = 1;
+#ifdef __linux__
+            inject_virtual_header(CF_STR_LIT("alloca.h"));
+#endif
             DEFINE_MACRO("EXIT_SUCCESS", "0");
             DEFINE_MACRO("EXIT_FAILURE", "1");
             pp_emit_str(

@@ -141,6 +141,44 @@ def differential_cases():
         }
     """
 
+    out["dynamic_stack_allocations"] = """
+        #if defined(__aarch64__)
+        #include <alloca.h>
+        #include <stdarg.h>
+        #include <stdint.h>
+        static long sum(long a, long b, long c, long d, long e, long f, long g,
+                        long h, long i, long j, long k, long l) {
+            return a + b + c + d + e + f + g + h + i + j + k + l;
+        }
+        static long probe(size_t n, ...) {
+            char fixed[1024];
+            volatile unsigned char *p = alloca(n);
+            volatile unsigned char *q = alloca(n + 11);
+            if (p == q || (((uintptr_t)p | (uintptr_t)q) & 15)) return -1;
+            fixed[1023] = p[0] = 4;
+            p[n - 1] = 5;
+            q[0] = 6;
+            q[n + 10] = 7;
+            va_list ap;
+            va_start(ap, n);
+            long value = va_arg(ap, long);
+            va_end(ap);
+            long (*volatile call)(long, long, long, long, long, long, long, long, long, long, long, long) = sum;
+            return call(1,2,3,4,5,6,7,8,9,10,11,value) + fixed[1023] + p[0] + p[n-1] + q[0] + q[n+10];
+        }
+        static int recurse(int n, int *previous) {
+            if (previous && *previous != n + 1) return 1;
+            int *local = alloca(sizeof(*local) + n);
+            *local = n;
+            if (n) return recurse(n - 1, local);
+            return local == previous;
+        }
+        int main(void) { return probe(511, 12L) != 104 || probe(8191, 13L) != 105 || recurse(6, 0); }
+        #else
+        int main(void) { return 0; }
+        #endif
+    """
+
     out["switch_case_ranges"] = """
         #include <stdio.h>
         static int signed_range(int x) {

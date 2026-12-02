@@ -43,7 +43,7 @@ static void cf_opt_validate_unrolled(void) {
             uint8_t op = n->op;
             bool bad = (op == OP_MEM_LD || op == OP_MEM_ST || op == OP_VLOAD || cf_op_is_inline_asm(op) ||
                         op == OP_VSTORE || op == OP_CORE_CALL || op == OP_CORE_TAIL ||
-                        op == OP_EXTERN_CALL || op == OP_CALL_IND || op == OP_ARG ||
+                        op == OP_EXTERN_CALL || op == OP_CALL_IND || op == OP_ARG || op == OP_ALLOCA ||
                         op == OP_PEEK8 || op == OP_PEEK32 || op == OP_PEEK64 ||
                         op == OP_POKE8 || op == OP_POKE32 || op == OP_POKE64 ||
                         op == OP_INB || op == OP_OUTB || op == OP_OUTW);
@@ -244,7 +244,7 @@ static bool is_barrier_op(uint8_t op) {
     return op == OP_LABEL || op == OP_JMP || op == OP_JMP_IND || op == OP_BRZ || op == OP_BRNZ ||
            op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP ||
            op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_EXTERN_CALL ||
-           op == OP_CALL_IND || op == OP_RET || cf_op_is_atomic(op) || cf_op_is_inline_asm(op);
+           op == OP_CALL_IND || op == OP_RET || op == OP_ALLOCA || cf_op_is_atomic(op) || cf_op_is_inline_asm(op);
 }
 
 static bool is_vn_eligible(uint8_t op, uint8_t flags) {
@@ -1213,7 +1213,7 @@ static bool core_is_inlinable(uint32_t cid, uint32_t caller_id) {
     if (cid == caller_id) return false;
     const IPCore *cal = &g_cf.cores[cid];
     if (cf_core_has_quad_abi(cal)) return false;
-    if (!cal->is_defined || cal->no_inline || cal->label_addresses || cal->local_mem_bytes > 0 ||
+    if (!cal->is_defined || cal->no_inline || cal->label_addresses || cal->local_mem_bytes > 0 || cal->dynamic_stack ||
         cf_preemptible_function(cal)) return false;
     if (strcmp(cal->name, "__cf_init_globals") == 0 || strcmp(cal->name, "main") == 0) return false;
     uint32_t live = 0;
