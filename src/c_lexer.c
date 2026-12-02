@@ -1113,6 +1113,9 @@ static bool inject_virtual_header(CfStr hdr) {
             s_vhdr_seen[2] = 1;
             DEFINE_MACRO("EOF", "(-1)");
             DEFINE_HOST_INT(BUFSIZ);
+            DEFINE_HOST_INT(_IOFBF);
+            DEFINE_HOST_INT(_IOLBF);
+            DEFINE_HOST_INT(_IONBF);
             DEFINE_MACRO("SEEK_SET", "0");
             DEFINE_MACRO("SEEK_CUR", "1");
             DEFINE_MACRO("SEEK_END", "2");
@@ -1145,6 +1148,7 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern size_t fwrite(const void *, size_t, size_t, void *);\n"
                 "extern int fclose(void *);\n"
                 "extern int fflush(void *);\n"
+                "extern int setvbuf(FILE *, char *, int, size_t);\n"
                 "extern int fseek(void *, long, int);\n"
                 "extern long ftell(void *);\n"
                 "extern int remove(const char *);\n"
