@@ -265,10 +265,10 @@ def test_macho_object(td):
             f.write(source)
 
     for cmd in (
-        [CF, "-dynamic", "-c", "-std=gnu99", "-D_XOPEN_SOURCE=700", "-D_POSIX_C_SOURCE=200809L",
-         "-Wall", "-fPIC", "-Wsign-compare", "-MMD", "-o", "guest part.o", "guest.c"],
+        [CF, "-x", "c", "-dynamic", "-c", "-std=gnu11", "-D_XOPEN_SOURCE=700", "-D_POSIX_C_SOURCE=200809L",
+         "-Wall", "-fPIC", "-fwrapv", "-w", "-Wsign-compare", "-MMD", "-o", "guest part.o", "guest.c"],
         [CF, "-c", "bias.c"],
-        [CF, "-c", "driver.c"],
+        [CF, "-xc", "-c", "driver.c"],
         [CF, "-dynamic", "-dynamiclib", "-Wl,-dead_strip", "-install_name", "@rpath/libguest.dylib",
          "-o", "libguest.dylib", "guest part.o", "bias.o"],
         [CF, "-x", "none", "-dynamic", "-o", "macho-driver", "driver.o", "./libguest.dylib",
@@ -513,6 +513,17 @@ def main():
         finally:
             os.unlink(imp)
             os.unlink(decl)
+
+        r = run([CF, "-e", """__attribute__((weak, future_attribute((1 + 2), 3), const, unused))
+                              int probe(void) { return 7; }
+                              int main(void) { return probe() != 7; }"""])
+        ok = (r.returncode == 0 and
+              all(f"warning: ignoring unsupported declaration attribute '{name}'" in r.stderr
+                  for name in ("weak", "future_attribute", "const")) and "'unused'" not in r.stderr)
+        print(f"  [{'PASS' if ok else 'FAIL'}] unsupported declaration attributes warn and are ignored")
+        if not ok:
+            print(f"         stderr: {r.stderr.strip()[:300]}")
+            fails += 1
 
         # --disasm prints a hex bitstream.
         r = run([CF, "--disasm", src])

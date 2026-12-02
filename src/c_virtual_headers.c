@@ -1470,6 +1470,9 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(F_GETFD);
             DEFINE_HOST_INT(F_SETFD);
             DEFINE_HOST_INT(FD_CLOEXEC);
+#ifdef F_SETNOSIGPIPE
+            DEFINE_HOST_INT(F_SETNOSIGPIPE);
+#endif
 #ifdef __APPLE__
             DEFINE_MACRO("O_CREAT",  "512");
             DEFINE_MACRO("O_TRUNC",  "1024");

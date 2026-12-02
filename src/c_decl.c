@@ -258,8 +258,11 @@ void cf_parse_gnu_attributes(DeclAttributes *attrs) {
         expect_tok(TOK_LPAREN, "'(' after __attribute__");
         expect_tok(TOK_LPAREN, "'(' before attribute list");
         while (peek_kind() != TOK_RPAREN) {
-            if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected attribute name");
-            CfStr name = tok_name(cur_tok());
+            const Token *attribute = cur_tok();
+            if (attribute->kind != TOK_IDENT &&
+                (attribute->kind < TOK_KW_VOID || attribute->kind > TOK_KW_NULL))
+                cf_die((int)attribute->line, "expected attribute name");
+            CfStr name = tok_name(attribute);
             if (name.len > 4 && !memcmp(name.ptr, "__", 2) &&
                 !memcmp(name.ptr + name.len - 2, "__", 2))
                 name = cf_str(name.ptr + 2, name.len - 4);
@@ -272,16 +275,18 @@ void cf_parse_gnu_attributes(DeclAttributes *attrs) {
                 attrs->visibility = cf_merge_visibility(attrs->visibility, parse_visibility());
             } else if (cf_str_eq(name, CF_STR_LIT("noinline"))) {
                 if (attrs) attrs->no_inline = true;
-            } else if (cf_str_eq(name, CF_STR_LIT("unused")) ||
-                       cf_str_eq(name, CF_STR_LIT("deprecated")) ||
-                       cf_str_eq(name, CF_STR_LIT("warn_unused_result")) ||
-                       cf_str_eq(name, CF_STR_LIT("format")) ||
-                       cf_str_eq(name, CF_STR_LIT("nonnull")) ||
-                       cf_str_eq(name, CF_STR_LIT("nothrow")) ||
-                       cf_str_eq(name, CF_STR_LIT("malloc")) ||
-                       cf_str_eq(name, CF_STR_LIT("alloc_size")) ||
-                       cf_str_eq(name, CF_STR_LIT("pure"))) {
-                /* CFabric does not use these diagnostic and optimization annotations. */
+            } else {
+                if (!(cf_str_eq(name, CF_STR_LIT("unused")) ||
+                      cf_str_eq(name, CF_STR_LIT("deprecated")) ||
+                      cf_str_eq(name, CF_STR_LIT("warn_unused_result")) ||
+                      cf_str_eq(name, CF_STR_LIT("format")) ||
+                      cf_str_eq(name, CF_STR_LIT("nonnull")) ||
+                      cf_str_eq(name, CF_STR_LIT("nothrow")) ||
+                      cf_str_eq(name, CF_STR_LIT("malloc")) ||
+                      cf_str_eq(name, CF_STR_LIT("alloc_size")) ||
+                      cf_str_eq(name, CF_STR_LIT("pure"))))
+                    fprintf(stderr, "cfabric: line %u: warning: ignoring unsupported declaration attribute '%.*s'\n",
+                            attribute->line, CF_STR_FMT(name));
                 if (peek_kind() == TOK_LPAREN) {
                     unsigned depth = 1;
                     cf_token_pos++;
@@ -293,8 +298,6 @@ void cf_parse_gnu_attributes(DeclAttributes *attrs) {
                         cf_token_pos++;
                     }
                 }
-            } else {
-                cf_die((int)cur_line(), "unsupported declaration attribute '%.*s'", CF_STR_FMT(name));
             }
             if (peek_kind() != TOK_COMMA) break;
             cf_token_pos++;

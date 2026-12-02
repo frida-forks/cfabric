@@ -43,9 +43,9 @@ static bool is_ignored_option(const char *arg) {
     /* Accept these build-system flags as intentional no-ops. In particular,
      * dependency flags do not write depfiles and codegen uses its normal settings. */
     static const char *const ignored[] = {
-        "-std=c99", "-std=gnu99", "-MD", "-MMD", "-MP",
-        "-g", "-O0", "-O1", "-O2", "-O3", "-Og", "-Os",
-        "-fno-common", "-fvisibility=hidden",
+        "-std=c99", "-std=gnu99", "-std=gnu11", "-MD", "-MMD", "-MP",
+        "-g", "-w", "-O0", "-O1", "-O2", "-O3", "-Og", "-Os",
+        "-fno-common", "-fvisibility=hidden", "-fwrapv",
     };
     /* Leave -Wl,..., -Wa,..., and -Wp,... to their respective drivers. */
     if (!strncmp(arg, "-W", 2) && (!arg[2] || arg[3] != ',')) return true;
@@ -477,10 +477,12 @@ int main(int argc, char **argv) {
         }
         if (is_ignored_option(a)) continue;
         if (strcmp(a, "--grow-buffers") == 0) { g_cf.allow_buffer_growth = true; continue; }
-        if (strcmp(a, "-x") == 0) {
-            if (i + 1 >= argc) cf_die(0, "-x requires a language");
-            if (strcmp(argv[++i], "none") != 0) cf_die(0, "unsupported input language '%s'", argv[i]);
-            /* Input types already follow the file suffix, as requested by -x none. */
+        if (strncmp(a, "-x", 2) == 0) {
+            if (!a[2]) {
+                if (i + 1 >= argc || argv[i + 1][0] == '-') cf_die(0, "-x requires a language");
+                i++;
+            }
+            /* Consume the language switch and keep the usual input detection. */
             continue;
         }
         if (compile_only && !native_inputs && is_link_option(a)) {

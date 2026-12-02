@@ -97,6 +97,9 @@ int main(void) {
     if (!stdin) return 1;
     int channel[2];
     if (pipe(channel) || write(channel[1], "x", 1) != 1) return 1;
+#ifdef F_SETNOSIGPIPE
+    printf("F_SETNOSIGPIPE=%d\n", F_SETNOSIGPIPE);
+#endif
     fd_set readers;
     FD_ZERO(&readers);
     FD_SET(channel[0], &readers);
