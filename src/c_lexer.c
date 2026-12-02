@@ -594,6 +594,21 @@ static void inject_siginfo(void) {
 #endif
 }
 
+static void inject_sigaction(void) {
+    pp_emit_str("typedef void (*__cf_sigaction_handler)(int, siginfo_t *, void *);\n");
+    HostField fields[] = {
+        {"", offsetof(struct sigaction, sa_handler), sizeof(void (*)(int)), HOST_ALIGN(void *),
+         "union { __cf_sighandler sa_handler; __cf_sigaction_handler sa_sigaction; }", false, 0},
+        HOST_TYPED(sigaction, sa_mask, sigset_t), HOST_FIELD(sigaction, sa_flags),
+    };
+    if (offsetof(struct sigaction, sa_sigaction) != offsetof(struct sigaction, sa_handler))
+        cf_die(0, "cannot represent host sigaction handlers");
+    EMIT_HOST_STRUCT(sigaction, fields);
+    DEFINE_HOST_INT(SA_RESTART);
+    DEFINE_HOST_INT(SA_SIGINFO);
+    pp_emit_str("extern int sigaction(int, const struct sigaction *, struct sigaction *);\n");
+}
+
 static void inject_select(void) {
     if (s_vhdr_seen[27]) return;
     s_vhdr_seen[27] = 1;
@@ -1475,6 +1490,7 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern int sigprocmask(int, const sigset_t *, sigset_t *);\n"
                 "extern int pthread_sigmask(int, const sigset_t *, sigset_t *);\n"
             );
+            inject_sigaction();
         }
 #ifdef __linux__
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/syscall.h"))) {
