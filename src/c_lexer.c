@@ -692,6 +692,7 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern int remove(const char *);\n"
                 "extern int rename(const char *, const char *);\n"
                 "extern int sscanf(const char *, const char *, ...);\n"
+                "extern int fscanf(void *, const char *, ...);\n"
                 "extern int vsnprintf(char *, size_t, const char *, va_list);\n"
                 "extern int vsprintf(char *, const char *, va_list);\n"
                 "extern int vfprintf(void *, const char *, va_list);\n"
@@ -900,6 +901,7 @@ static void inject_virtual_header(CfStr hdr) {
                 /* Used by the parallel --link workers. */
                 "extern int fork(void);\n"
                 "extern int dup2(int, int);\n"
+                "extern int execlp(const char *, const char *, ...);\n"
                 "extern void _exit(int);\n"
             );
 #ifdef __APPLE__
