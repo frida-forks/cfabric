@@ -98,6 +98,7 @@ static void print_usage(void) {
         "  --exe                  Emit a Linux ARM64 executable (default: a.out)\n"
         "  -c                     Emit a Linux ARM64 ELF object (default: <source>.o)\n"
         "  -shared                Link a Linux ARM64 shared library (default: a.out)\n"
+        "  <object> ...           Link Linux ARM64 objects and libraries into an executable\n"
         "  -fPIC                  Enable the PIC macros for hosted output\n"
         "  --grow-buffers         Allow heap growth for large sources/headers (default: static)\n"
         "  -o <path>              Output path (before source, or after it in an output mode)\n"
@@ -108,6 +109,46 @@ static void print_usage(void) {
 
 static bool link_option_has_arg(const char *arg) {
     return strcmp(arg, "-L") == 0 || strcmp(arg, "-l") == 0 || strcmp(arg, "-Xlinker") == 0;
+}
+
+static bool is_link_option(const char *arg) {
+    return !strncmp(arg, "-l", 2) || !strncmp(arg, "-L", 2) || !strncmp(arg, "-Wl,", 4) ||
+           !strcmp(arg, "-Xlinker") || !strcmp(arg, "-pthread") || !strcmp(arg, "-rdynamic") ||
+           !strcmp(arg, "-nostdlib") || !strcmp(arg, "-nodefaultlibs") || !strcmp(arg, "-pie") ||
+           !strcmp(arg, "-no-pie") || !strcmp(arg, "-static") || !strcmp(arg, "-s");
+}
+
+static bool is_link_artifact(const char *arg) {
+    const char *name = strrchr(arg, '/');
+    name = name ? name + 1 : arg;
+    const char *suffix = strrchr(name, '.');
+    return suffix && (!strcmp(suffix, ".o") || !strcmp(suffix, ".a") || !strcmp(suffix, ".so") ||
+                      strstr(name, ".so."));
+}
+
+static bool needs_native_link(int argc, char **argv, bool *compile_only) {
+    bool output = false, first_artifact = false, artifact = false, link_flag = false;
+    int files = 0;
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!strcmp(arg, "--")) break;
+        if (!strcmp(arg, "-c")) { *compile_only = true; return false; }
+        if (!strcmp(arg, "-e") || !strcmp(arg, "--link")) return false;
+        if (!strcmp(arg, "-shared") && (!files || output || artifact)) return true;
+        if (!strcmp(arg, "--exe")) output = true;
+        if (!strcmp(arg, "-o")) { output = true; i++; continue; }
+        if (!strcmp(arg, "-I") || !strcmp(arg, "-D") || !strcmp(arg, "--jobs")) { i++; continue; }
+        if (is_link_option(arg)) {
+            if (!files || output) link_flag = true;
+            if (link_option_has_arg(arg)) i++;
+        } else if (arg[0] != '-') {
+            bool binary = is_link_artifact(arg);
+            if (!files) first_artifact = binary;
+            artifact |= binary;
+            files++;
+        }
+    }
+    return first_artifact || link_flag || (output && artifact);
 }
 
 #if defined(__linux__) && defined(__aarch64__)
@@ -211,7 +252,7 @@ static int write_hosted(const char *input, const char *output, bool object) {
     return rc;
 }
 
-static int compile_shared_input(const char *source, char *assembly, char *object) {
+static int compile_link_input(const char *source, char *assembly, char *object) {
     /* A failed translation unit exits in cf_die. Keep it in a child so the
      * driver can still remove all the staged files. */
     pid_t worker = fork();
@@ -232,7 +273,7 @@ static int compile_shared_input(const char *source, char *assembly, char *object
     _exit(write_hosted_assembly(assembly) ? assemble_hosted(assembly, object, true) : 1);
 }
 
-static int link_shared(char *const inputs[], int count, const char *output) {
+static int link_native(char *const inputs[], int count, const char *output, bool shared) {
     bool has_input = false;
     for (int i = 0; i < count; i++) {
         if (strncmp(inputs[i], "-l", 2) == 0) has_input = true;
@@ -242,20 +283,21 @@ static int link_shared(char *const inputs[], int count, const char *output) {
             if (same_file(inputs[i], output)) cf_die(0, "output '%s' is an input file", output);
         }
     }
-    if (!has_input) cf_die(0, "-shared requires an input file");
+    if (!has_input) cf_die(0, "native linking requires an input file");
 
     char **args = calloc((size_t)count + 5, sizeof(*args));
     if (!args) cf_die(0, "cannot allocate linker arguments");
     char temp_dir[PATH_MAX], assembly[PATH_MAX + 16], binary[PATH_MAX + 16];
     stage_output(output, temp_dir);
     snprintf(assembly, sizeof(assembly), "%s/input.s", temp_dir);
-    snprintf(binary, sizeof(binary), "%s/library.so", temp_dir);
+    snprintf(binary, sizeof(binary), "%s/output", temp_dir);
 
-    args[0] = "cc";
-    args[1] = "-shared";
-    memcpy(args + 2, inputs, (size_t)count * sizeof(*args));
-    args[count + 2] = "-o";
-    args[count + 3] = binary;
+    int first = 0;
+    args[first++] = "cc";
+    if (shared) args[first++] = "-shared";
+    memcpy(args + first, inputs, (size_t)count * sizeof(*args));
+    args[count + first] = "-o";
+    args[count + first + 1] = binary;
 
     int rc = 0;
     for (int i = 0; i < count && rc == 0; i++) {
@@ -271,15 +313,15 @@ static int link_shared(char *const inputs[], int count, const char *output) {
             rc = 1;
             break;
         }
-        args[i + 2] = object;
-        rc = compile_shared_input(inputs[i], assembly, object);
+        args[i + first] = object;
+        rc = compile_link_input(inputs[i], assembly, object);
     }
-    if (rc == 0) rc = run_cc(args, "link shared library");
+    if (rc == 0) rc = run_cc(args, shared ? "link shared library" : "link executable");
     rc = publish_output(rc, binary, output);
     for (int i = 0; i < count; i++) {
-        if (args[i + 2] == inputs[i]) continue;
-        unlink(args[i + 2]);
-        free(args[i + 2]);
+        if (args[i + first] == inputs[i]) continue;
+        unlink(args[i + first]);
+        free(args[i + first]);
     }
     unlink(assembly);
     unlink(binary);
@@ -376,8 +418,14 @@ int main(int argc, char **argv) {
     const char *out_path  = NULL;
     int prog_arg_start    = argc;
     char *link_inputs[256];
-    char **shared_inputs = NULL;
-    int   shared_count = 0;
+    char **native_inputs = NULL;
+    int   native_count = 0;
+    bool  shared = false;
+    bool  compile_only = false;
+    if (needs_native_link(argc, argv, &compile_only)) {
+        native_inputs = malloc((size_t)argc * sizeof(*native_inputs));
+        if (!native_inputs) cf_die(0, "cannot allocate linker inputs");
+    }
     int   link_count = 0;
     int   link_jobs  = 0;   /* 0 = pick a default at link time */
     bool  link_mode = false;
@@ -403,6 +451,10 @@ int main(int argc, char **argv) {
         }
         if (is_ignored_option(a)) continue;
         if (strcmp(a, "--grow-buffers") == 0) { g_cf.allow_buffer_growth = true; continue; }
+        if (compile_only && !native_inputs && is_link_option(a)) {
+            if (link_option_has_arg(a) && ++i >= argc) cf_die(0, "%s requires an argument", a);
+            continue;
+        }
         if (strcmp(a, "--link") == 0) { link_mode = true; continue; }
         if (strcmp(a, "--jobs") == 0) {
             if (i + 1 >= argc) cf_die(0, "--jobs requires a worker count");
@@ -423,8 +475,9 @@ int main(int argc, char **argv) {
         if (strcmp(a, "-c") == 0)           { g_cf.cli_flags |= CLI_HOSTED_OBJ;  continue; }
         if (strcmp(a, "-fPIC") == 0)        { g_cf.cli_flags |= CLI_PIC;         continue; }
         if (strcmp(a, "-shared") == 0) {
-            if (!shared_inputs) shared_inputs = malloc((size_t)argc * sizeof(*shared_inputs));
-            if (!shared_inputs) cf_die(0, "cannot allocate linker inputs");
+            shared = true;
+            if (!native_inputs) native_inputs = malloc((size_t)argc * sizeof(*native_inputs));
+            if (!native_inputs) cf_die(0, "cannot allocate linker inputs");
             continue;
         }
         if (strcmp(a, "--arch=arm64") == 0 || strcmp(a, "--arch=aarch64") == 0) {
@@ -513,19 +566,15 @@ int main(int argc, char **argv) {
         }
         if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             print_usage();
-            free(shared_inputs);
+            free(native_inputs);
             return 0;
         }
-        if (shared_inputs) {
-            if (a[0] == '-' && strncmp(a, "-l", 2) != 0 && strncmp(a, "-L", 2) != 0 &&
-                strncmp(a, "-Wl,", 4) != 0 && strcmp(a, "-Xlinker") != 0 &&
-                strcmp(a, "-pthread") != 0 && strcmp(a, "-rdynamic") != 0 &&
-                strcmp(a, "-nostdlib") != 0 && strcmp(a, "-nodefaultlibs") != 0)
-                cf_die(0, "unsupported link option '%s'", a);
-            shared_inputs[shared_count++] = argv[i];
+        if (native_inputs) {
+            if (a[0] == '-' && !is_link_option(a)) cf_die(0, "unsupported link option '%s'", a);
+            native_inputs[native_count++] = argv[i];
             if (link_option_has_arg(a)) {
                 if (i + 1 >= argc) cf_die(0, "%s requires an argument", a);
-                shared_inputs[shared_count++] = argv[++i];
+                native_inputs[native_count++] = argv[++i];
             }
             continue;
         }
@@ -536,8 +585,8 @@ int main(int argc, char **argv) {
 
     bool gpu_mode = (g_cf.target_arch == ARCH_CUDA || g_cf.target_arch == ARCH_HIP);
     if (gpu_mode) {
-        if (link_mode || shared_inputs)
-            cf_die(0, "GPU targets cannot be combined with --link or -shared");
+        if (link_mode || native_inputs)
+            cf_die(0, "GPU targets cannot be combined with native linking or --link");
         if (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL | CLI_HOSTED))
             cf_die(0, "GPU targets cannot be combined with --verilog, --bare-metal, -c or --exe");
         if (g_cf.par_threads > 0)
@@ -547,18 +596,19 @@ int main(int argc, char **argv) {
 
     bool special_output = gpu_mode || g_cf.target_arch == ARCH_WASM ||
                           (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
-    if (shared_inputs) {
-        if (link_mode || special_output || (g_cf.cli_flags & (CLI_HOSTED | CLI_INLINE_CODE | CLI_EMIT_ONLY)))
-            cf_die(0, "-shared cannot be combined with another output mode");
+    if (native_inputs) {
+        if (link_mode || special_output || (g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_INLINE_CODE | CLI_EMIT_ONLY)) ||
+            (shared && (g_cf.cli_flags & CLI_HOSTED_EXE)))
+            cf_die(0, "native linking cannot be combined with another output mode");
 #if defined(__linux__) && defined(__aarch64__)
-        if (g_cf.target_arch != HOST_ARCH) cf_die(0, "-shared requires the native ARM64 target");
-        if (g_cf.par_threads > 0) cf_die(0, "-shared does not support --parallel");
+        if (g_cf.target_arch != HOST_ARCH) cf_die(0, "native linking requires the ARM64 target");
+        if (g_cf.par_threads > 0) cf_die(0, "native linking does not support --parallel");
         if (link_jobs != 0) cf_die(0, "--jobs requires --link");
-        int rc = link_shared(shared_inputs, shared_count, out_path ? out_path : "a.out");
-        free(shared_inputs);
+        int rc = link_native(native_inputs, native_count, out_path ? out_path : "a.out", shared);
+        free(native_inputs);
         return rc;
 #else
-        cf_die(0, "-shared is available on Linux ARM64 hosts");
+        cf_die(0, "native linking is available on Linux ARM64 hosts");
 #endif
     }
     /* A trailing -o belongs to the program unless an output mode was selected. */

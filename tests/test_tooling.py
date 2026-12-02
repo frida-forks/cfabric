@@ -154,8 +154,13 @@ def test_native_object(td):
         [CF, "-shared", "-fPIC", "library.c", "data.o", "-o", "libcfobject.so"],
         ["./shared-host"],
         ["ar", "rcs", "libcfobject.a", "library part.o", "data.o"],
-        ["cc", "-o", "archive-host", "host.c", "libcfobject.a"],
+        [CF, "-pie", "-o", "archive-host", "host.c", "libcfobject.a"],
         ["./archive-host"],
+        [CF, "-pie", "-c", "host.c"],
+        [CF, "host.o", "libcfobject.a", "-o", "object-host"],
+        ["./object-host"],
+        [CF, "-o", "native-shared-host", "host.o", *shared],
+        ["./native-shared-host"],
     ):
         r = run(cmd, cwd=td)
         if r.returncode:
@@ -169,7 +174,7 @@ def test_native_object(td):
     if r.returncode or not r.stdout.split() or "external" in r.stdout.split() or "extra" not in r.stdout.split():
         print(f"  [FAIL] shared symbol visibility: {r.stdout!r} {r.stderr!r}")
         return False
-    print("  [PASS] -c and -shared produce working archives and shared libraries")
+    print("  [PASS] native objects, archives, shared libraries and executable links work")
     return True
 
 
