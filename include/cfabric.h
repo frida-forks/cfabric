@@ -31,6 +31,10 @@ void *cf_get_fn(const char *name);
  * Returns 0 on success, -1 if table is full. */
 int cf_add_symbol(const char *name, void *addr);
 
+/* Enable CFabric's automatic --parallel loop partitioning for subsequent
+ * cf_compile() calls (0 disables it). */
+void cf_set_parallel_threads(int n);
+
 /* Nanoseconds spent compiling the last cf_compile() call. */
 int64_t cf_compile_ns(void);
 

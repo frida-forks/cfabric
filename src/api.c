@@ -80,6 +80,8 @@ void cf_set_buffer_growth(int enabled) {
     g_cf.allow_buffer_growth = enabled ? true : false;
 }
 
+void cf_set_parallel_threads(int n) { cf_set_par_threads(n); }
+
 int64_t cf_compile_ns(void) { return g_cf.compile_ns; }
 int64_t cf_code_bytes(void) { return (int64_t)g_cf.jit_len; }
 const char *cf_last_error(void) { return g_cf.last_err; }
