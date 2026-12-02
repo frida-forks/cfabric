@@ -296,6 +296,12 @@ static void define_host_int(CfStr name, int value) {
 
 #define DEFINE_HOST_INT(name) define_host_int(CF_STR_LIT(#name), name)
 
+static void define_signal_handler(CfStr name, uintptr_t address) {
+    char text[64];
+    snprintf(text, sizeof(text), "((__cf_sighandler)0x%" PRIxPTR "ULL)", address);
+    define_macro(name, cf_str_cstr(text), NULL, -1, false, false);
+}
+
 static void define_uint_macro(CfStr name, unsigned value) {
     char body[16];
     snprintf(body, sizeof(body), "%u", value);
@@ -869,8 +875,44 @@ static void inject_virtual_header(CfStr hdr) {
     } else if (cf_str_eq(hdr, CF_STR_LIT("signal.h"))) {
         if (!s_vhdr_seen[23]) {
             s_vhdr_seen[23] = 1;
-            DEFINE_UINT_MACRO(SIGHUP);
-            DEFINE_UINT_MACRO(SIGINT);
+            DEFINE_HOST_INT(SIGHUP);
+            DEFINE_HOST_INT(SIGINT);
+            DEFINE_HOST_INT(SIGILL);
+            DEFINE_HOST_INT(SIGABRT);
+            DEFINE_HOST_INT(SIGFPE);
+            DEFINE_HOST_INT(SIGSEGV);
+            DEFINE_HOST_INT(SIGTERM);
+            DEFINE_HOST_INT(SIGQUIT);
+            DEFINE_HOST_INT(SIGTRAP);
+            DEFINE_HOST_INT(SIGBUS);
+            DEFINE_HOST_INT(SIGKILL);
+            DEFINE_HOST_INT(SIGUSR1);
+            DEFINE_HOST_INT(SIGUSR2);
+            DEFINE_HOST_INT(SIGPIPE);
+            DEFINE_HOST_INT(SIGALRM);
+            DEFINE_HOST_INT(SIGCHLD);
+            DEFINE_HOST_INT(SIGCONT);
+            DEFINE_HOST_INT(SIGSTOP);
+            DEFINE_HOST_INT(SIGTSTP);
+            DEFINE_HOST_INT(SIGTTIN);
+            DEFINE_HOST_INT(SIGTTOU);
+            DEFINE_HOST_INT(SIGURG);
+            DEFINE_HOST_INT(SIGXCPU);
+            DEFINE_HOST_INT(SIGXFSZ);
+            DEFINE_HOST_INT(SIGVTALRM);
+            DEFINE_HOST_INT(SIGPROF);
+            DEFINE_HOST_INT(SIGSYS);
+            DEFINE_HOST_INT(SIGWINCH);
+            DEFINE_HOST_INT(SIGIO);
+#ifdef SIGPWR
+            DEFINE_HOST_INT(SIGPWR);
+#endif
+#ifdef SIGPOLL
+            DEFINE_HOST_INT(SIGPOLL);
+#endif
+            define_signal_handler(CF_STR_LIT("SIG_DFL"), (uintptr_t)SIG_DFL);
+            define_signal_handler(CF_STR_LIT("SIG_IGN"), (uintptr_t)SIG_IGN);
+            define_signal_handler(CF_STR_LIT("SIG_ERR"), (uintptr_t)SIG_ERR);
             pp_emit_str(
                 "typedef void (*__cf_sighandler)(int);\n"
                 "extern __cf_sighandler signal(int, __cf_sighandler);\n"
