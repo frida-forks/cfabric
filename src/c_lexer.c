@@ -332,6 +332,9 @@ static void define_host_int(CfStr name, int value) {
 #define DEFINE_WAIT_MACRO(name) \
     define_macro(CF_STR_LIT(#name), CF_STR_LIT(STRINGIFY_HOST(name(status))), \
                  (CfStr[]){CF_STR_LIT("status")}, 1, false, true)
+#define DEFINE_TYPED_IOCTL(name, args) \
+    define_macro(CF_STR_LIT(#name), CF_STR_LIT(STRINGIFY_HOST(name(type, number, payload))), \
+                 args, 3, false, true)
 
 static void define_signal_handler(CfStr name, uintptr_t address) {
     char text[64];
@@ -1544,6 +1547,12 @@ static bool inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("FIONBIO", STRINGIFY_HOST(FIONBIO));
             DEFINE_MACRO("TIOCGWINSZ", STRINGIFY_HOST(TIOCGWINSZ));
             DEFINE_MACRO("TIOCSWINSZ", STRINGIFY_HOST(TIOCSWINSZ));
+            CfStr args[] = {CF_STR_LIT("type"), CF_STR_LIT("number"), CF_STR_LIT("payload")};
+            define_macro(CF_STR_LIT("_IO"), CF_STR_LIT(STRINGIFY_HOST(_IO(type, number))),
+                         args, 2, false, true);
+            DEFINE_TYPED_IOCTL(_IOR, args);
+            DEFINE_TYPED_IOCTL(_IOW, args);
+            DEFINE_TYPED_IOCTL(_IOWR, args);
 #ifdef SIOCGIFINDEX
             DEFINE_HOST_INT(SIOCGIFINDEX);
 #endif
