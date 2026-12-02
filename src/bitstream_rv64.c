@@ -1552,6 +1552,11 @@ static void emit_one_core_rv64(IPCore *core) {
             store_int_dst(n, rd);
             break;
         }
+        case OP_COMPILER_BARRIER:
+            break;
+        case OP_BREAKPOINT:
+            emit32(0x00100073u);
+            break;
         case OP_WFI:
             emit32(0x10500073u); /* wfi */
             break;

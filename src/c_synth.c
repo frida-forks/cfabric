@@ -12,6 +12,7 @@
  * ============================================================================ */
 #include "cfabric_ir.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -5298,6 +5299,76 @@ static uint32_t parse_label_address(void) {
     return ul->lbl_id;
 }
 
+static CfStr asm_string(void) {
+    if (peek_kind() != TOK_STR) cf_die((int)cur_line(), "expected assembly string");
+    const Token *t = cur_tok();
+    s_pos++;
+    return cf_str(g_cf.str_pool + t->val, t->len);
+}
+
+static int32_t asm_breakpoint(CfStr text) {
+    while (text.len && isspace((unsigned char)*text.ptr)) {
+        text.ptr++;
+        text.len--;
+    }
+    while (text.len && isspace((unsigned char)text.ptr[text.len - 1])) text.len--;
+    if ((g_cf.target_arch == ARCH_X64 && cf_str_eq(text, CF_STR_LIT("int3"))) ||
+        (g_cf.target_arch == ARCH_RV64 && cf_str_eq(text, CF_STR_LIT("ebreak"))))
+        return 0;
+    if (g_cf.target_arch == ARCH_ARM64 && text.len > 4 &&
+        !memcmp(text.ptr, "brk", 3) && isspace((unsigned char)text.ptr[3])) {
+        const char *number = text.ptr + 4;
+        const char *end = text.ptr + text.len;
+        while (number < end && isspace((unsigned char)*number)) number++;
+        if (number < end && *number == '#') number++;
+        char *after;
+        unsigned long value = strtoul(number, &after, 0);
+        if (after > number && after == end && value <= UINT16_MAX && *number != '-')
+            return (int32_t)value;
+    }
+    cf_die((int)cur_line(), "unsupported inline assembly '%.*s'", CF_STR_FMT(text));
+    return 0;
+}
+
+static void synth_inline_asm(void) {
+    if (g_cf.cli_flags & CLI_VERILOG) cf_die((int)cur_line(), "inline assembly requires a software target");
+    s_pos++;
+    if (peek_kind() == TOK_KW_VOLATILE || tok_is_ident_eq(cur_tok(), CF_STR_LIT("__volatile__")) ||
+        tok_is_ident_eq(cur_tok(), CF_STR_LIT("__volatile"))) s_pos++;
+    expect_tok(TOK_LPAREN, "'(' before inline assembly");
+    CfStr text = asm_string();
+    if (text.len) {
+        int32_t breakpoint = asm_breakpoint(text);
+        expect_tok(TOK_RPAREN, "')' after breakpoint");
+        emit_node(OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, breakpoint);
+    } else {
+        if (peek_kind() == TOK_COLON) {
+            s_pos++;
+            expect_tok(TOK_COLON, "':' after empty assembly outputs");
+            if (peek_kind() == TOK_STR) {
+                for (;;) {
+                    if (!cf_str_eq(asm_string(), CF_STR_LIT("r")))
+                        cf_die((int)cur_line(), "only register inputs are supported in an assembly barrier");
+                    expect_tok(TOK_LPAREN, "'(' before assembly input");
+                    ExprVal value = synth_expr();
+                    expect_tok(TOK_RPAREN, "')' after assembly input");
+                    emit_node(OP_COMPILER_BARRIER, 0, 0, value.wire, WIRE_NONE, WIRE_NONE, 0);
+                    if (peek_kind() != TOK_COMMA) break;
+                    s_pos++;
+                }
+            }
+            if (peek_kind() == TOK_COLON) {
+                s_pos++;
+                if (!cf_str_eq(asm_string(), CF_STR_LIT("memory")))
+                    cf_die((int)cur_line(), "only the memory clobber is supported in an assembly barrier");
+            }
+        }
+        expect_tok(TOK_RPAREN, "')' after assembly barrier");
+        emit_node(OP_COMPILER_BARRIER, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+    }
+    expect_tok(TOK_SEMI, "';' after inline assembly");
+}
+
 static void synth_stmt(void) {
     uint16_t k = peek_kind();
 
@@ -5313,6 +5384,11 @@ static void synth_stmt(void) {
 
     if (k == TOK_SEMI) { s_pos++; return; }
     if (k == TOK_LBRACE) { synth_block(); return; }
+    if (tok_is_ident_eq(cur_tok(), CF_STR_LIT("__asm__")) ||
+        tok_is_ident_eq(cur_tok(), CF_STR_LIT("__asm"))) {
+        synth_inline_asm();
+        return;
+    }
 
     /* User label: `ident: stmt` */
     if (k == TOK_IDENT && g_cf.tokens[s_pos + 1].kind == TOK_COLON) {

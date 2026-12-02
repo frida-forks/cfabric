@@ -1536,6 +1536,11 @@ static void emit_one_core_x64(IPCore *core) {
             store_xint(n, rd);
             break;
         }
+        case OP_COMPILER_BARRIER:
+            break;
+        case OP_BREAKPOINT:
+            eb(0xCC);
+            break;
         case OP_WFI:
             eb(0xF4); /* hlt */
             break;

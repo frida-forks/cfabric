@@ -54,6 +54,24 @@ def oracle(path, td, tag):
 def differential_cases():
     out = {}
 
+    out["inline_assembly_barrier"] = r"""
+        #include <stdio.h>
+        static int input(int *n) { return (*n)++; }
+        int main(int argc, char **argv) {
+            int n = 3;
+            __asm__ volatile ("" :: "r"(input(&n)), "r"(argv) : "memory");
+            if (argc > 2) {
+        #ifdef __aarch64__
+                __asm__ __volatile__ ("brk #45");
+        #elif defined(__x86_64__)
+                __asm__ ("int3");
+        #endif
+            }
+            printf("%d\n", n);
+            return 0;
+        }
+    """
+
     out["postfix_qualifiers"] = """
         #include <stdio.h>
         typedef struct Value { int n; } Value;
@@ -620,6 +638,9 @@ def differential_cases():
 def negative_cases():
     """name -> (source, substring the diagnostic must contain)"""
     out = {}
+    out["unsupported_inline_assembly"] = (
+        'int main(void) { __asm__("arbitrary instruction"); return 0; }',
+        "unsupported inline assembly")
 
     # C2: too few / too many arguments against a real prototype.
     out["arity_too_few"] = (

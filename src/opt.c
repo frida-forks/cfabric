@@ -41,7 +41,7 @@ static void cf_opt_validate_unrolled(void) {
             const Node *n = &g_cf.nodes[i];
             if (n->flags & FLAG_DEAD) continue;
             uint8_t op = n->op;
-            bool bad = (op == OP_MEM_LD || op == OP_MEM_ST || op == OP_VLOAD ||
+            bool bad = (op == OP_MEM_LD || op == OP_MEM_ST || op == OP_VLOAD || cf_op_is_inline_asm(op) ||
                         op == OP_VSTORE || op == OP_CORE_CALL || op == OP_CORE_TAIL ||
                         op == OP_EXTERN_CALL || op == OP_CALL_IND || op == OP_ARG ||
                         op == OP_PEEK8 || op == OP_PEEK32 || op == OP_PEEK64 ||
@@ -80,7 +80,7 @@ static void cf_opt_validate_parallel(void) {
             for (uint32_t i = core->start_node; i < core->end_node; i++) {
                 const Node *n = &g_cf.nodes[i];
                 if (n->flags & FLAG_DEAD) continue;
-                bool bad = false;
+                bool bad = cf_op_is_inline_asm(n->op);
                 if (cf_par_op_stores(n->op) && cf_par_addr_shared(n->in0, 0)) {
                     bad = true;
                 } else if (n->op == OP_ARG && cf_par_addr_shared(n->in0, 0)) {
@@ -109,6 +109,8 @@ static void cf_opt_validate_parallel(void) {
         for (uint32_t i = core->start_node; i < core->end_node; i++) {
             const Node *n = &g_cf.nodes[i];
             if (n->flags & FLAG_DEAD) continue;
+            if (cf_op_is_inline_asm(n->op))
+                cf_die(0, "--parallel: loop '%s' contains inline assembly", core->name);
             if (cf_par_op_stores(n->op) && cf_par_addr_shared(n->in0, 0)) {
                 cf_die(0, "--parallel: loop '%s' stores to global memory; it cannot be "
                           "parallelized safely (use a per-iteration index into a buffer "
@@ -251,7 +253,7 @@ static bool is_barrier_op(uint8_t op) {
     return op == OP_LABEL || op == OP_JMP || op == OP_JMP_IND || op == OP_BRZ || op == OP_BRNZ ||
            op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP ||
            op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_EXTERN_CALL ||
-           op == OP_CALL_IND || op == OP_RET || cf_op_is_atomic(op);
+           op == OP_CALL_IND || op == OP_RET || cf_op_is_atomic(op) || cf_op_is_inline_asm(op);
 }
 
 static bool is_vn_eligible(uint8_t op, uint8_t flags) {
@@ -1071,6 +1073,7 @@ static bool is_side_effect_root(uint8_t op) {
     case OP_INB:   case OP_OUTB:   case OP_OUTW:
     case OP_TIMER_TICKS: case OP_TIMER_FREQ:
     case OP_WFI: case OP_POWEROFF:
+    case OP_COMPILER_BARRIER: case OP_BREAKPOINT:
         return true;
     default:
         return false;
@@ -1658,7 +1661,8 @@ static bool pass_if_convert(IPCore *core) {
                             kop == OP_CORE_CALL || kop == OP_CORE_TAIL || kop == OP_EXTERN_CALL || kop == OP_CALL_IND ||
                             kop == OP_SDIV || kop == OP_SMOD || kop == OP_UDIV || kop == OP_UMOD || kop == OP_FDIV ||
                             kop == OP_POKE8 || kop == OP_POKE32 || kop == OP_POKE64 ||
-                            kop == OP_OUTB || kop == OP_OUTW || kop == OP_WFI || kop == OP_POWEROFF) {
+                            kop == OP_OUTB || kop == OP_OUTW || kop == OP_WFI || kop == OP_POWEROFF ||
+                            cf_op_is_inline_asm(kop)) {
                             ok_ret = false;
                         }
                     }
@@ -1673,7 +1677,8 @@ static bool pass_if_convert(IPCore *core) {
                             kop == OP_CORE_CALL || kop == OP_CORE_TAIL || kop == OP_EXTERN_CALL || kop == OP_CALL_IND ||
                             kop == OP_SDIV || kop == OP_SMOD || kop == OP_UDIV || kop == OP_UMOD || kop == OP_FDIV ||
                             kop == OP_POKE8 || kop == OP_POKE32 || kop == OP_POKE64 ||
-                            kop == OP_OUTB || kop == OP_OUTW || kop == OP_WFI || kop == OP_POWEROFF) {
+                            kop == OP_OUTB || kop == OP_OUTW || kop == OP_WFI || kop == OP_POWEROFF ||
+                            cf_op_is_inline_asm(kop)) {
                             ok_ret = false;
                         }
                     }
@@ -1783,7 +1788,8 @@ static bool pass_if_convert(IPCore *core) {
                                     kop == OP_SDIV || kop == OP_SMOD || kop == OP_UDIV ||
                                     kop == OP_UMOD || kop == OP_FDIV ||
                                     kop == OP_POKE8 || kop == OP_POKE32 || kop == OP_POKE64 ||
-                                    kop == OP_OUTB || kop == OP_OUTW || kop == OP_WFI || kop == OP_POWEROFF) {
+                                    kop == OP_OUTB || kop == OP_OUTW || kop == OP_WFI || kop == OP_POWEROFF ||
+                                    cf_op_is_inline_asm(kop)) {
                                     ok = false; break;
                                 }
                                 s_ifc_subst[k] = WIRE_NONE;
@@ -2145,7 +2151,7 @@ static bool pass_recognize_bit_idioms(IPCore *core) {
                             if (s_opt_lbl_uses[kn->imm] != 0) { ok = false; break; }
                             continue;
                         }
-                        if (is_opt_branch(kop) || kop == OP_MEM_LD || kop == OP_MEM_ST ||
+                        if (is_opt_branch(kop) || kop == OP_MEM_LD || kop == OP_MEM_ST || cf_op_is_inline_asm(kop) ||
                             kop == OP_CORE_CALL || kop == OP_CORE_TAIL || kop == OP_EXTERN_CALL ||
                             kop == OP_CALL_IND || kop == OP_RET || kop == OP_ARG) {
                             ok = false; break;
@@ -2565,6 +2571,7 @@ static bool pass_licm(IPCore *core) {
                 lp->has_mem_st = true;
             }
             if (kn->op == OP_MEM_ST || kn->op == OP_VSTORE || cf_op_is_atomic(kn->op) ||
+                cf_op_is_inline_asm(kn->op) ||
                 kn->op == OP_POKE8 || kn->op == OP_POKE32 || kn->op == OP_POKE64) {
                 lp->has_mem_st = true;
             }

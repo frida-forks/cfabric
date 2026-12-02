@@ -539,7 +539,7 @@ static void emit_value_node(const Node *n) {
     if ((op == OP_FTOI || op == OP_FTOU || op == OP_FCMP) && n->in0 != WIRE_NONE)
         f32 = (g_cf.nodes[n->in0].flags & FLAG_F32) != 0;
     switch (op) {
-    case OP_NOP: break;
+    case OP_NOP: case OP_COMPILER_BARRIER: break;
     case OP_CONST: {
         uint64_t v = (uint64_t)g_cf.consts[n->imm];
         if (n->flags & FLAG_FLOAT) {
@@ -1483,7 +1483,7 @@ static int wasm_value_op(uint8_t op) {
     switch (op) {
     case OP_LABEL: case OP_JMP: case OP_BRZ: case OP_BRNZ: case OP_BR_CMP:
     case OP_BR_CMP_IMM: case OP_BR_FCMP: case OP_RET: case OP_CORE_TAIL:
-    case OP_ARG: case OP_FFLOP_WR: case OP_MEM_ST: case OP_NOP:
+    case OP_ARG: case OP_FFLOP_WR: case OP_MEM_ST: case OP_NOP: case OP_COMPILER_BARRIER:
         return 0;
     default:
         return 1;

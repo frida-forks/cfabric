@@ -442,11 +442,17 @@ enum NetOp {
     OP_ATOMIC_LD,     /* aux = MemKind, imm = memory order */
     OP_ATOMIC_ST,
     OP_ATOMIC_ADD,    /* return the old value */
+    OP_COMPILER_BARRIER,
+    OP_BREAKPOINT,    /* imm = ARM64 breakpoint immediate */
     OP_COUNT
 };
 
 static inline bool cf_op_is_atomic(uint8_t op) {
     return op >= OP_ATOMIC_LD && op <= OP_ATOMIC_ADD;
+}
+
+static inline bool cf_op_is_inline_asm(uint8_t op) {
+    return op == OP_COMPILER_BARRIER || op == OP_BREAKPOINT;
 }
 
 /* ============================================================================

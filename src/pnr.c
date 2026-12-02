@@ -107,6 +107,7 @@ static bool op_produces_value(uint8_t op) {
     case OP_POKE8: case OP_POKE32: case OP_POKE64:
     case OP_OUTB:  case OP_OUTW:
     case OP_WFI:   case OP_POWEROFF:
+    case OP_COMPILER_BARRIER: case OP_BREAKPOINT:
         return false;
     default:
         return true;
