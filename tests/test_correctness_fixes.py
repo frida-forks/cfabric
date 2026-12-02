@@ -272,6 +272,30 @@ def differential_cases():
         }
     """
 
+    out["anonymous_members"] = """
+        #include <stdio.h>
+        typedef struct Entry {
+            char lead;
+            union {
+                unsigned long number;
+                struct { unsigned bits : 5; unsigned short high; };
+            };
+            char tail;
+        } Entry;
+        static Entry saved = { .lead = 'g', .bits = 5, .high = 310, .tail = 'h' };
+        int main(void) {
+            Entry a = { 'x', { 42 }, 'y' };
+            Entry b = { .bits = 7, .high = 200, .tail = 'z' };
+            Entry *p = &a;
+            p->number += 1;
+            ++b.high;
+            printf("%zu/%zu %td %lu %u %u %u %u %c\\n",
+                   sizeof(a), _Alignof(Entry), (char *)&a.high - (char *)&a,
+                   p->number, b.bits, b.high, saved.bits, saved.high, saved.tail);
+            return 0;
+        }
+    """
+
     # C1: >128 simultaneously-live flip-flops in a loop.  The liveness bitsets
     # were only 128 bits wide while MAX_LOCALS is 512, so slot >=128 indexed
     # one word past the end and corrupted the neighbouring basic block.

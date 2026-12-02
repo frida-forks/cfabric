@@ -386,11 +386,33 @@ static void add_typedef(CfStr name, CType t) {
     s_typedefs[idx] = t;
 }
 
-static int find_field(const StructDef *sd, CfStr name) {
+typedef struct {
+    const StructField *field;
+    uint32_t offset;
+    uint16_t index;
+} RecordMember;
+
+static bool is_anonymous_member(const StructField *field) {
+    return !field->name.len && ty_is_struct(field->type);
+}
+
+static RecordMember find_field(const StructDef *sd, CfStr name) {
     for (uint16_t i = 0; i < sd->num_fields; i++) {
-        if (cf_str_eq(sd->fields[i].name, name)) return i;
+        const StructField *field = &sd->fields[i];
+        if (cf_str_eq(field->name, name)) return (RecordMember){field, field->offset, i};
+        if (is_anonymous_member(field)) {
+            RecordMember child = find_field(&g_cf.structs[field->type.base - TY_STRUCT_BASE], name);
+            if (child.field) return (RecordMember){child.field, field->offset + child.offset, i};
+        }
     }
-    return -1;
+    return (RecordMember){0};
+}
+
+static RecordMember require_field(const StructDef *sd, CfStr name) {
+    RecordMember member = find_field(sd, name);
+    if (!member.field)
+        cf_die((int)cur_line(), "struct/union '%s' has no field '%.*s'", sd->name, CF_STR_FMT(name));
+    return member;
 }
 
 static int find_local(CfStr name) {
@@ -1033,14 +1055,16 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
                     cf_die((int)cur_line(), "invalid bit-field width %lld", (long long)width);
                 bit_size = (uint8_t)(width + 1);
             } else if (!fname.len) {
-                cf_die((int)cur_line(), "expected struct/union field name");
+                if (!ty_is_struct(ft) || !g_cf.structs[ft.base - TY_STRUCT_BASE].defined ||
+                    strncmp(g_cf.structs[ft.base - TY_STRUCT_BASE].name, "__anon_", 7))
+                    cf_die((int)cur_line(), "expected struct/union field name");
             }
             DeclAttributes field = {0};
             parse_attributes(&field);
             if (flexible && (is_union || !have_named || peek_kind() != TOK_SEMI ||
                              g_cf.tokens[s_pos + 1].kind != TOK_RBRACE))
                 cf_die((int)cur_line(), "flexible array must be the last member of a struct with another named member");
-            if (fname.len) have_named = true;
+            if (fname.len || ty_is_struct(ft)) have_named = true;
             if (sd->num_fields >= MAX_STRUCT_FIELDS) cf_die((int)cur_line(), "too many struct/union fields");
             sd->fields[sd->num_fields++] = (StructField){
                 .name = fname, .type = ft, .alignment = field.alignment, .packed = field.packed,
@@ -1068,7 +1092,7 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
         uint64_t field_bits = (uint64_t)cf_type_size(field->type) * 8;
         uint64_t start = is_union ? 0 : bits;
         uint32_t align_bits = align * 8;
-        if (field->name.len || align_unnamed) {
+        if (field->name.len || is_anonymous_member(field) || align_unnamed) {
             if (align > sd->align) sd->align = align;
         }
         if (field->bit_size) {
@@ -1960,21 +1984,9 @@ static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
             s_pos++;
 
             StructDef *sd = &g_cf.structs[st_ty.base - TY_STRUCT_BASE];
-            int fi = find_field(sd, fname);
-            if (fi < 0) {
-                if (getenv("CF_JIT_TRACE")) {
-                    fprintf(stderr, "[field] sid=%u name=%s num_fields=%u:",
-                            (unsigned)(st_ty.base - TY_STRUCT_BASE), sd->name,
-                            (unsigned)sd->num_fields);
-                    for (uint16_t i = 0; i < sd->num_fields; i++)
-                        fprintf(stderr, " %.*s@%u", CF_STR_FMT(sd->fields[i].name),
-                                (unsigned)sd->fields[i].offset);
-                    fprintf(stderr, "\n");
-                }
-                cf_die((int)cur_line(), "struct '%s' has no field '%.*s'", sd->name, CF_STR_FMT(fname));
-            }
-
-            lv = member_lval(&sd->fields[fi], base_addr);
+            RecordMember member = require_field(sd, fname);
+            lv = member_lval(member.field, base_addr);
+            lv.offset = (int32_t)member.offset;
             ev.wire      = WIRE_NONE;
             continue;
         }
@@ -3272,6 +3284,27 @@ static uint32_t count_brace_elements(void) {
 }
 
 
+static RecordMember next_init_member(const StructDef *sd, uint16_t *index) {
+    RecordMember member;
+    if (peek_kind() == TOK_DOT) {
+        s_pos++;
+        if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected field name after '.'");
+        CfStr name = tok_name(cur_tok());
+        s_pos++;
+        expect_tok(TOK_ASSIGN, "'=' after field designator");
+        member = require_field(sd, name);
+    } else {
+        uint16_t i = *index;
+        while (i < sd->num_fields && sd->fields[i].bit_size && !sd->fields[i].name.len) i++;
+        if (i >= sd->num_fields) cf_die((int)cur_line(), "excess elements in struct initializer");
+        member = (RecordMember){&sd->fields[i], sd->fields[i].offset, i};
+    }
+    *index = member.index + 1;
+    if (member.field->type.is_array && !member.field->type.ptr_to_arr && !member.field->type.array_len)
+        cf_die((int)cur_line(), "cannot initialize a flexible array member");
+    return member;
+}
+
 static void parse_local_struct_init(uint32_t stack_off, CType ty) {
     StructDef *sd = &g_cf.structs[ty.base - TY_STRUCT_BASE];
     uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
@@ -3279,40 +3312,20 @@ static void parse_local_struct_init(uint32_t stack_off, CType ty) {
     expect_tok(TOK_LBRACE, "'{' in struct initializer");
     uint16_t fi = 0;
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-        while (fi < sd->num_fields && !sd->fields[fi].name.len) fi++;
-        if (peek_kind() == TOK_DOT) {
-            s_pos++;
-            if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected field name after '.'");
-            CfStr fname = tok_name(cur_tok());
-            s_pos++;
-            expect_tok(TOK_ASSIGN, "'=' after field designator");
-            int found = find_field(sd, fname);
-            if (found < 0) cf_die((int)cur_line(), "struct/union '%s' has no field '%.*s'", sd->name, CF_STR_FMT(fname));
-            fi = (uint16_t)found;
-        }
-        if (fi >= sd->num_fields) cf_die((int)cur_line(), "excess elements in struct initializer");
-        CType fty = sd->fields[fi].type;
-        if (fty.is_array && !fty.ptr_to_arr && !fty.array_len)
-            cf_die((int)cur_line(), "cannot initialize a flexible array member");
+        RecordMember member = next_init_member(sd, &fi);
+        CType fty = member.field->type;
+        uint32_t foff = stack_off + member.offset;
         if ((fty.is_array || ty_is_struct(fty)) && peek_kind() == TOK_LBRACE) {
-            uint32_t foff = stack_off + sd->fields[fi].offset;
             emit_zero_stack_bytes(foff, cf_type_size(fty));
             if (fty.is_array) parse_local_arr_init(foff, fty);
             else              parse_local_struct_init(foff, fty);
-            fi++;
-            if (peek_kind() == TOK_COMMA) s_pos++;
-            continue;
-        }
-        ExprVal iv = synth_assign();
-        if (ty_is_struct(fty)) {
-            uint16_t faddr = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
-                                       (int32_t)(stack_off + sd->fields[fi].offset));
-            emit_struct_copy(faddr, iv.wire, cf_type_size(fty));
         } else {
-            uint16_t w = coerce_wire(iv.wire, iv.type, fty);
-            emit_mem_store(member_lval(&sd->fields[fi], base), w);
+            ExprVal iv = synth_assign();
+            LVal lv = member_lval(member.field, base);
+            lv.offset = (int32_t)member.offset;
+            if (ty_is_struct(fty)) emit_struct_copy(lval_address(lv), iv.wire, cf_type_size(fty));
+            else emit_mem_store(lv, coerce_wire(iv.wire, iv.type, fty));
         }
-        fi++;
         if (peek_kind() == TOK_COMMA) s_pos++;
     }
     expect_tok(TOK_RBRACE, "'}'");
@@ -6681,7 +6694,6 @@ static void parse_global_bitfield(uint32_t off, const StructField *field) {
     uint64_t val = (uint64_t)parse_const_expr();
     if (field->type.base == TY_BOOL) val = val != 0;
     unsigned width = field->bit_size - 1, shift = field->bit_shift;
-    off += field->offset;
     while (width) {
         unsigned count = 8 - shift;
         if (count > width) count = width;
@@ -6843,29 +6855,16 @@ static void parse_glob_init_into(uint32_t data_off, CType *ty) {
         StructDef *sd = &g_cf.structs[ty->base - TY_STRUCT_BASE];
         uint16_t fi = 0;
         while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-            while (fi < sd->num_fields && !sd->fields[fi].name.len) fi++;
-            if (peek_kind() == TOK_DOT) {
-                s_pos++;
-                if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected field name after '.'");
-                CfStr fname = tok_name(cur_tok());
-                s_pos++;
-                expect_tok(TOK_ASSIGN, "'=' after field designator");
-                int found = find_field(sd, fname);
-                if (found < 0) cf_die((int)cur_line(), "struct/union '%s' has no field '%.*s'", sd->name, CF_STR_FMT(fname));
-                fi = (uint16_t)found;
-            }
-            if (fi >= sd->num_fields) cf_die((int)cur_line(), "excess elements in struct initializer");
-            CType fty = sd->fields[fi].type;
-            if (fty.is_array && !fty.ptr_to_arr && !fty.array_len)
-                cf_die((int)cur_line(), "cannot initialize a flexible array member");
-            if (sd->fields[fi].bit_size) {
-                parse_global_bitfield(data_off, &sd->fields[fi]);
+            RecordMember member = next_init_member(sd, &fi);
+            CType fty = member.field->type;
+            uint32_t off = data_off + member.offset;
+            if (member.field->bit_size) {
+                parse_global_bitfield(off, member.field);
             } else if (peek_kind() == TOK_LBRACE && (fty.is_array || ty_is_struct(fty))) {
-                parse_glob_init_into(data_off + sd->fields[fi].offset, &fty);
+                parse_glob_init_into(off, &fty);
             } else {
-                parse_glob_scalar_init(data_off + sd->fields[fi].offset, fty);
+                parse_glob_scalar_init(off, fty);
             }
-            fi++;
             if (peek_kind() == TOK_COMMA) s_pos++;
         }
         expect_tok(TOK_RBRACE, "'}'");
