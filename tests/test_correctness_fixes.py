@@ -376,8 +376,13 @@ suffix %s %c\n", TEXT, symbol);
         static Row rows[2] = { [1].values[3] = 67 };
         static int *element = (int *)&(rows[1].values[3]);
         static const char *name = ("filled");
+        static Row *end = rows + sizeof(rows) / sizeof(rows[0]);
+        static int *last = (rows[1].values + 4) - 1;
+        static char *field = ((char *) &rows[1]) + offsetof(Row, values[3]);
+        static const char *suffix = "filled" + 1;
         int main(void) {
             return element != &rows[1].values[3] || *element != 67 || name[0] != 'f' ||
+                   end - rows != 2 || last != element || field != (char *)element || suffix[0] != 'i' ||
                    (char *)element - (char *)rows != sizeof(Row) + offsetof(Row, values[3]);
         }
     """

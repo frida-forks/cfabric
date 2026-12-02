@@ -683,29 +683,29 @@ static long double token_float_value(const Token *token) {
     return value;
 }
 
-static uint32_t parse_subobject_offset(CType type, bool first_member) {
+static uint32_t parse_subobject_offset(CType *type, bool first_member) {
     uint64_t offset = 0;
     for (;;) {
         if (first_member || peek_kind() == TOK_DOT) {
             if (!first_member) s_pos++;
-            if (!ty_is_struct(type) || !g_cf.structs[type.base - TY_STRUCT_BASE].defined)
+            if (!ty_is_struct(*type) || !g_cf.structs[type->base - TY_STRUCT_BASE].defined)
                 cf_die((int)cur_line(), "member designator requires a complete struct or union");
             if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected member name");
-            RecordMember member = require_field(&g_cf.structs[type.base - TY_STRUCT_BASE], tok_name(cur_tok()));
+            RecordMember member = require_field(&g_cf.structs[type->base - TY_STRUCT_BASE], tok_name(cur_tok()));
             s_pos++;
             if (member.field->bit_size) cf_die((int)cur_line(), "bit-field has no addressable offset");
             offset += member.offset;
-            type = member.field->type;
+            *type = member.field->type;
             first_member = false;
         } else if (peek_kind() == TOK_LBRACK) {
-            if (!type.is_array || type.ptr_to_arr)
+            if (!type->is_array || type->ptr_to_arr)
                 cf_die((int)cur_line(), "constant subscript requires an array object");
             s_pos++;
             int64_t index = parse_const_expr();
             expect_tok(TOK_RBRACK, "']' after constant subscript");
             if (index < 0 || index > UINT32_MAX) cf_die((int)cur_line(), "constant subscript out of range");
-            type = deref_type(type);
-            offset += (uint64_t)index * cf_type_size(type);
+            *type = deref_type(*type);
+            offset += (uint64_t)index * cf_type_size(*type);
         } else {
             return (uint32_t)offset;
         }
@@ -716,7 +716,7 @@ static uint32_t parse_subobject_offset(CType type, bool first_member) {
 static uint32_t parse_offsetof_args(void) {
     CType type = parse_type_name();
     expect_tok(TOK_COMMA, "',' before offsetof member designator");
-    uint32_t offset = parse_subobject_offset(type, true);
+    uint32_t offset = parse_subobject_offset(&type, true);
     expect_tok(TOK_RPAREN, "')' after offsetof");
     return offset;
 }
@@ -7123,37 +7123,38 @@ static uint16_t defer_static_literal(void) {
     return id;
 }
 
-static bool parse_static_address(GlobalInit *init) {
+static bool parse_static_address(GlobalInit *init, CType *type, bool addressed, bool unary) {
     uint32_t start = s_pos;
-    unsigned groups = 0;
-    bool addressed = false;
-    for (;;) {
-        if (peek_kind() == TOK_LPAREN && !is_compound_literal(s_pos)) {
-            s_pos++;
-            if (is_type_start(s_pos)) {
-                CType cast = parse_type_name();
-                expect_tok(TOK_RPAREN, "')' after constant pointer cast");
-                if (!cast.ptr_depth) break;
-            } else {
-                groups++;
-            }
-            continue;
+    if (peek_kind() == TOK_LPAREN && !is_compound_literal(s_pos)) {
+        s_pos++;
+        if (is_type_start(s_pos)) {
+            CType cast = parse_type_name();
+            expect_tok(TOK_RPAREN, "')' after constant pointer cast");
+            if (!cast.ptr_depth || !parse_static_address(init, type, false, true)) goto no_address;
+            *type = cast;
+        } else {
+            if (!parse_static_address(init, type, addressed, false)) goto no_address;
+            expect_tok(TOK_RPAREN, "')' after constant address");
         }
-        if (peek_kind() == TOK_AMP && !addressed) {
-            s_pos++;
-            addressed = true;
-            continue;
-        }
+    } else if (peek_kind() == TOK_AMP && !addressed) {
+        s_pos++;
+        if (!parse_static_address(init, type, true, true)) goto no_address;
+    } else {
+        CType object = {0};
         if (peek_kind() == TOK_LAND) {
             init->sym_kind = INIT_LABEL;
             init->sym_id = (uint16_t)parse_label_address();
+            *type = addr_of_type(make_type(TY_VOID));
         } else if (peek_kind() == TOK_STR) {
             init->sym_kind = INIT_STRING;
             init->val = cur_tok()->val;
+            object = make_type(TY_I8);
+            decl_apply_dims(&object, cur_tok()->len + 1u);
             s_pos++;
         } else if (is_compound_literal(s_pos)) {
             init->sym_kind = INIT_GLOBAL;
             init->sym_id = defer_static_literal();
+            object = g_cf.globals[init->sym_id].type;
         } else if (peek_kind() == TOK_IDENT) {
             CfStr name = tok_name(cur_tok());
             int id = find_symbol(SYM_GLOBAL, name);
@@ -7161,7 +7162,8 @@ static bool parse_static_address(GlobalInit *init) {
                 s_pos++;
                 init->sym_kind = INIT_GLOBAL;
                 init->sym_id = (uint16_t)id;
-                init->val = parse_subobject_offset(g_cf.globals[id].type, false);
+                object = g_cf.globals[id].type;
+                init->val = parse_subobject_offset(&object, false);
             } else if ((id = find_symbol(SYM_CORE, name)) >= 0) {
                 s_pos++;
                 init->sym_kind = INIT_CORE;
@@ -7170,21 +7172,36 @@ static bool parse_static_address(GlobalInit *init) {
                 s_pos++;
                 init->sym_kind = INIT_EXTERN;
                 init->sym_id = (uint16_t)id;
-                if (g_cf.externs[id].is_var)
-                    init->val = parse_subobject_offset(g_cf.externs[id].ret_type, false);
+                if (g_cf.externs[id].is_var) {
+                    object = g_cf.externs[id].ret_type;
+                    init->val = parse_subobject_offset(&object, false);
+                }
             }
         }
-        if (!init->sym_kind) break;
-        while (groups--) expect_tok(TOK_RPAREN, "')' after constant address");
-        return true;
+        if (!init->sym_kind) goto no_address;
+        if (addressed && object.base) *type = addr_of_type(object);
+        else if (object.is_array && !object.ptr_to_arr) *type = ptr_to(object);
     }
+    while (!unary && (peek_kind() == TOK_PLUS || peek_kind() == TOK_MINUS)) {
+        uint16_t op = peek_kind();
+        if (addressed || !type->ptr_depth)
+            cf_die((int)cur_line(), "constant pointer arithmetic requires an object pointer");
+        s_pos++;
+        uint64_t delta = parse_const_prec(binop_prec(op) + 1, true).bits;
+        delta *= cf_type_size(deref_type(*type));
+        init->val = (int64_t)((uint64_t)init->val + (op == TOK_MINUS ? -delta : delta));
+    }
+    return true;
+
+no_address:
     s_pos = start;
     return false;
 }
 
 static void parse_glob_scalar_init(uint32_t off, CType ty) {
     GlobalInit init = {.data_off = off, .mem_kind = MEM_I64};
-    if ((ty.fn_sig || ty.ptr_depth) && parse_static_address(&init)) {
+    CType address_type = {0};
+    if ((ty.fn_sig || ty.ptr_depth) && parse_static_address(&init, &address_type, false, false)) {
         record_global_initializer(init);
         return;
     }
