@@ -21,6 +21,7 @@ CORE_SRCS := src/runtime.c \
              src/gpu_emitter.c \
              src/gpu_runtime.c \
              src/gpu_metal.c \
+             src/gpu_autoloop.c \
              src/bm_arm64.c \
              src/bm_x64.c \
              src/bm_rv64.c \

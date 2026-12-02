@@ -224,6 +224,32 @@ def main():
             else:
                 print("  [SKIP] persistent probe could not be compiled")
 
+    # 5g. Automatic counted-loop -> per-thread mapping
+    if shutil.which("xcrun"):
+        with tempfile.TemporaryDirectory() as td:
+            plain = os.path.join(td, "loop.c")
+            msl = os.path.join(td, "loop.metal")
+            with open(plain, "w") as f:
+                f.write("static int a[8];\n"
+                        "int k(void){ for (int i = 0; i < 8; i++) a[i] = i * 2 + 3; "
+                        "return a[7]; }\n")
+            e = run([CF, "--gpu=metal", "--gpu-auto-loop", plain, "-o", msl])
+            cc = subprocess.run(["cc", "-std=c99", "-I" + os.path.join(ROOT, "include"),
+                                 os.path.join(ROOT, "tests", "gpu_autoloop_probe.c"),
+                                 "-L" + ROOT, "-lcfabric", "-o", os.path.join(td, "probe")],
+                                cwd=ROOT, capture_output=True, text=True)
+            if e.returncode == 0 and cc.returncode == 0:
+                env = dict(os.environ); env["DYLD_LIBRARY_PATH"] = ROOT
+                got = subprocess.run([os.path.join(td, "probe"), msl], cwd=ROOT,
+                                     capture_output=True, text=True, env=env, timeout=120)
+                ok = got.returncode == 0 and got.stdout.startswith("0 17 ")
+                print(f"  [{'PASS' if ok else 'FAIL'}] --gpu-auto-loop maps a plain for loop to threads")
+                if not ok:
+                    print(f"         rc={got.returncode} out={got.stdout[:200]!r} err={got.stderr[:200]!r}")
+                    fails += 1
+            else:
+                print("  [SKIP] auto-loop probe could not be compiled")
+
     # 6. Launcher fails cleanly without vendor drivers
     fixture = os.path.join(ROOT, "tests", "gpu_launch_probe.c")
     if os.path.exists(fixture):

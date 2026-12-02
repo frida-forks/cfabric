@@ -133,7 +133,8 @@
 #define CLI_HOSTED        (CLI_HOSTED_EXE | CLI_HOSTED_OBJ)
 #define CLI_GPU_DUMP      (1u << 13)  /* write GPU source instead of launching */
 #define CLI_GPU_RUN       (1u << 14)
-#define CLI_GPU_PERSIST   (1u << 15)  /* launch the emitted kernel in-process */
+#define CLI_GPU_PERSIST   (1u << 15)
+#define CLI_GPU_AUTOLOOP  (1u << 16)  /* launch the emitted kernel in-process */
 
 /* ============================================================================
  * Token Struct (16 bytes)
@@ -839,6 +840,7 @@ int      cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
 int      cf_gpu_launch_batch(const char *source, const void *calls, int ncalls,
                              unsigned blocks, unsigned threads);
 void     cf_gpu_emit_persistent(void);
+const char *cf_gpu_autoloop(const char *src);
 int      cf_gpu_persistent_start(const char *source, int njobs, unsigned threads_per_job,
                                  size_t globals_bytes);
 int      cf_gpu_persistent_submit(int job, const uint64_t *args,

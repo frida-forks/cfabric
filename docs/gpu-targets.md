@@ -141,6 +141,25 @@ invocation strategies are available:
 
 Batching is the practical way to amortize dispatch/synchronization.
 
+### Automatic loop → thread mapping (first stage)
+
+`--gpu-auto-loop` rewrites simple counted loops in the source before synthesis:
+
+```c
+for (int i = 0; i < N; i++) a[i] = a[i] * 2 + 1;
+```
+becomes
+```c
+int i = (int)__cf_tid(); if (i < N) { a[i] = a[i] * 2 + 1; }
+```
+
+This lets a plain C kernel run data-parallel on the GPU without spelling out
+the thread index. It handles one induction variable, a `<` bound and `i++`,
+with either a braced or single-statement body; anything else is left untouched.
+`main()` and libc I/O are still not device-callable, so auto-loop programs
+should expose a kernel function (as `examples/gpu/` does) rather than relying
+on the host `main` being emitted.
+
 ### Persistent kernel (experimental, opt-in)
 
 `--gpu-persistent-dump` emits a worker kernel that spins on an atomic generation
