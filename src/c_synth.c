@@ -4051,12 +4051,15 @@ static bool ident_modified_in_tokens(uint32_t start, uint32_t end, CfStr name) {
 
 static void scan_for_body_features(uint32_t start, uint32_t end,
                                    bool *has_nested, bool *has_ctrl, bool *has_cont,
-                                   bool *has_branch, bool *has_call, bool *has_decl) {
+                                   bool *has_branch, bool *has_call, bool *has_decl, bool *has_jump) {
     *has_nested = *has_ctrl = *has_cont = *has_branch = *has_call = *has_decl = false;
+    *has_jump = false;
     for (uint32_t p = start; p < end; p++) {
         uint16_t tk = g_cf.tokens[p].kind;
         if (tk == TOK_KW_FOR || tk == TOK_KW_WHILE || tk == TOK_KW_DO || tk == TOK_KW_SWITCH) {
             *has_nested = true;
+        } else if (tk == TOK_KW_GOTO || (tk == TOK_IDENT && g_cf.tokens[p + 1].kind == TOK_COLON)) {
+            *has_jump = true;
         } else if (tk == TOK_KW_BREAK || tk == TOK_KW_RETURN || tk == TOK_KW_CASE || tk == TOK_KW_DEFAULT) {
             *has_ctrl = true;
         } else if (tk == TOK_KW_CONTINUE) {
@@ -6155,13 +6158,13 @@ static void synth_stmt_value(ExprVal *value) {
                 }
             }
 
-            bool has_nested, has_ctrl, has_cont, has_branch, has_call, has_decl;
+            bool has_nested, has_ctrl, has_cont, has_branch, has_call, has_decl, has_jump;
             scan_for_body_features(body_pos, body_end,
                                    &has_nested, &has_ctrl, &has_cont,
-                                   &has_branch, &has_call, &has_decl);
+                                   &has_branch, &has_call, &has_decl, &has_jump);
 
             bool iv_ok = is_unroll_int_var(iv_loc) &&
-                         !has_nested &&
+                         !has_nested && !has_jump &&
                          !ident_modified_in_tokens(body_pos, body_end, iv_name) &&
                          (!bound_is_var || !ident_modified_in_tokens(body_pos, body_end, bound_name)) &&
                          (!step_is_var  || !ident_modified_in_tokens(body_pos, body_end, step_name));
@@ -6169,7 +6172,7 @@ static void synth_stmt_value(ExprVal *value) {
             uint32_t body_len = body_end - body_pos;
 
             /* Record parallelizability for the generic path (after the fast paths). */
-            par_eligible = is_unroll_int_var(iv_loc) && const_init_match &&
+            par_eligible = !has_jump && is_unroll_int_var(iv_loc) && const_init_match &&
                            step_is_const && step_c > 0 &&
                            (bound_is_const || bound_is_var) &&
                            !ident_modified_in_tokens(body_pos, body_end, iv_name);

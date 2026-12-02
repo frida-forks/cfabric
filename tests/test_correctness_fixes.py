@@ -190,6 +190,19 @@ def differential_cases():
         #endif
     """
 
+    out["goto_inside_counted_loop"] = """
+        int main(void) {
+            int sum = 0, i = 1;
+            goto entry;
+            for (i = 0; i < 3; i++) {
+                sum += 10;
+            entry:
+                sum += i;
+            }
+            return sum != 13;
+        }
+    """
+
     out["switch_case_ranges"] = """
         #include <stdio.h>
         static int signed_range(int x) {
