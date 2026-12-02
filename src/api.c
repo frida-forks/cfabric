@@ -91,3 +91,6 @@ void cf_reset_globals(void) {
         memset(g_cf.data_arena, 0, g_cf.data_used);
     }
 }
+
+void *cf_data_arena_ptr(void) { return g_cf.data_arena; }
+uint32_t cf_data_size(void) { return g_cf.data_used; }

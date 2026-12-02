@@ -47,6 +47,12 @@ const char *cf_last_error(void);
 /* Zero-reset the 16 MB static global/data arena between independent runs. */
 void cf_reset_globals(void);
 
+/* Read-only view of the data arena after the most recent cf_compile()/link,
+ * including values written by global initializer cores.  Used by GPU probes to
+ * give the device the same initial global state as the host. */
+void *cf_data_arena_ptr(void);
+uint32_t cf_data_size(void);
+
 /* Source and preprocessor text use static buffers by default (zero malloc in
  * the compiler). Call with 1 to let them grow on the heap when compiling
  * oversized sources or headers; 0 restores the static policy. The setting
