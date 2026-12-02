@@ -667,6 +667,8 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern void abort(void);\n"
                 "extern int rand(void);\n"
                 "extern void srand(unsigned int);\n"
+                "extern long random(void);\n"
+                "extern void srandom(unsigned int);\n"
                 "extern int abs(int);\n"
                 "extern long long llabs(long long);\n"
                 "extern void qsort(void *, size_t, size_t, int (*)(const void *, const void *));\n"
