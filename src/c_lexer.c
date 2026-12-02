@@ -174,12 +174,15 @@ typedef struct {
     CfStr    body;
     size_t   body_off;  /* into s_macro_text when body.ptr is NULL */
     size_t   params_off;
+    int32_t  next;      /* hash chain index plus one */
     int8_t   num_params; /* -1 = object-like */
     bool     variadic;
 } MacroDef;
 
-/* Bodies from rewritten lines and uncached headers outlive their scratch buffers. */
-static MacroDef s_macros[MAX_MACROS];
+#define PP_STATIC_MACROS 4096
+static MacroDef s_static_macros[PP_STATIC_MACROS];
+static MacroDef *s_macros = s_static_macros;
+static size_t s_macro_capacity = PP_STATIC_MACROS;
 static uint32_t s_macro_count;
 
 /* Open hash index over s_macros.  `find_macro` is called for every identifier
@@ -188,7 +191,6 @@ static uint32_t s_macro_count;
  * empty) so the tables stay zero-initialised. */
 #define MACRO_HASH_SIZE 4096u
 static int32_t s_macro_head[MACRO_HASH_SIZE];
-static int32_t s_macro_next[MAX_MACROS];
 
 static uint32_t macro_bucket(CfStr name) {
     return cf_str_hash(name) & (MACRO_HASH_SIZE - 1u);
@@ -200,7 +202,7 @@ static uint32_t macro_def_bucket(const MacroDef *m) {
 
 static void macro_index_insert(uint32_t idx) {
     uint32_t b = macro_def_bucket(&s_macros[idx]);
-    s_macro_next[idx] = s_macro_head[b];
+    s_macros[idx].next = s_macro_head[b];
     s_macro_head[b] = (int32_t)idx + 1;
 }
 enum {
@@ -276,7 +278,7 @@ static void pp_emit_str(const char *s) {
 
 static int find_macro(CfStr name) {
     if (!name.len || name.len > sizeof(s_macros[0].name)) return -1;
-    for (int32_t e = s_macro_head[macro_bucket(name)]; e; e = s_macro_next[e - 1]) {
+    for (int32_t e = s_macro_head[macro_bucket(name)]; e; e = s_macros[e - 1].next) {
         const MacroDef *m = &s_macros[e - 1];
         if (cf_str_eq(cf_str(m->name, m->name_len), name)) return e - 1;
     }
@@ -290,8 +292,16 @@ static void define_macro(CfStr name, CfStr body, const CfStr *params, int nparam
         cf_die(0, "macro name too long (%zu bytes, max %zu)", name.len, sizeof(s_macros[0].name));
     int idx = find_macro(name);
     if (idx < 0) {
-        if (s_macro_count >= MAX_MACROS) {
-            cf_die(0, "too many #define macros (max %d)", MAX_MACROS);
+        if (s_macro_count == s_macro_capacity) {
+            if (!g_cf.allow_buffer_growth)
+                cf_die(0, "too many #define macros (max %d, use --grow-buffers)", PP_STATIC_MACROS);
+            size_t capacity = s_macro_capacity ? 2 * s_macro_capacity : 256;
+            if (capacity > INT32_MAX || capacity > SIZE_MAX / sizeof(*s_macros))
+                cf_die(0, "macro table overflow");
+            MacroDef *macros = realloc(s_macros, capacity * sizeof(*macros));
+            if (!macros) cf_die(0, "cannot grow macro table");
+            s_macros = macros;
+            s_macro_capacity = capacity;
         }
         idx = (int)s_macro_count++;
         memcpy(s_macros[idx].name, name.ptr, name.len);
@@ -356,8 +366,8 @@ static void define_uint_macro(CfStr name, unsigned value) {
 static void macro_index_unlink(uint32_t idx) {
     uint32_t b = macro_def_bucket(&s_macros[idx]);
     int32_t *p = &s_macro_head[b];
-    while (*p && *p != (int32_t)idx + 1) p = &s_macro_next[*p - 1];
-    if (*p) *p = s_macro_next[idx];
+    while (*p && *p != (int32_t)idx + 1) p = &s_macros[*p - 1].next;
+    if (*p) *p = s_macros[idx].next;
 }
 
 static void undef_macro(CfStr name) {
@@ -2914,7 +2924,15 @@ static size_t string_escape(const char **pp, uint32_t line, char bytes[4]) {
 }
 
 void cf_lex_and_preprocess(const char *src) {
-    if (!g_cf.allow_buffer_growth) pp_apply_static_policy();
+    if (!g_cf.allow_buffer_growth) {
+        pp_apply_static_policy();
+        if (s_macros != s_static_macros) free(s_macros);
+        s_macros = s_static_macros;
+        s_macro_capacity = PP_STATIC_MACROS;
+    } else if (s_macros == s_static_macros) {
+        s_macros = NULL;
+        s_macro_capacity = 0;
+    }
     s_macro_count = 0;
     s_macro_text.len = 0;
     s_macro_params.len = 0;

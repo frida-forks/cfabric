@@ -37,7 +37,6 @@
 #define MAX_TYPEDEFS      4096       /* Up to 4096 typedef aliases */
 #define CF_IDENT_SIZE     256        /* Identifier bytes, including the terminator */
 #define MAX_CALL_ARGS     127       /* C99 minimum for arguments and parameters */
-#define MAX_MACROS        4096       /* Up to 4096 #define object-like macros */
 
 /* Is the *host ABI* Darwin?  Emitted code follows the host it will run on, and
  * CFabric only ever emits for the machine it was built on, so this is a
