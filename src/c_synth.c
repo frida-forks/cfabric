@@ -1759,41 +1759,47 @@ static bool is_compound_literal(uint32_t pos) {
     return close && g_cf.tokens[close + 1].kind == TOK_LBRACE;
 }
 
-/* Is the parenthesised group at `lp` a lone lvalue chain -- `(*p)`, `(s.f)`,
- * `(a[i])`?  C99 6.3.2.1: parentheses do not change an expression's value
- * category, so `(*p)++` is legal even though CFabric only reports lvalue-ness
- * for unparenthesised postfix forms.
- *
- * Deliberately narrow: casts (`(T)x`) and anything that is not a single postfix
- * chain are rejected, which keeps them on the ordinary expression path they have
- * always used.  Inside `[...]` any tokens are fine. */
+/* Recognize the grouped postfix chains for which the caller needs an lvalue.
+ * Subscripts and grouped bases can contain arbitrary expressions. */
 static bool paren_group_is_lvalue(uint32_t lp) {
-    /* `(T)x` is a cast: keep the ordinary expression reading. */
-    if (lp + 1 >= g_cf.tok_count) return false;
-    if (is_type_start(lp + 1)) return false;
-
-    /* Accept exactly one postfix chain: `*`s, a name, then `.`/`->`/`[...]`.
-     * An allow-list rather than a list of operators to reject -- the first
-     * attempt enumerated operators and promptly missed `<<`, which made
-     * `(1 << 10)` look like an lvalue.  Inside `[...]` anything goes. */
-    bool expect_operand = true;    /* at the start of the chain, or after '*' */
-    int  bracket = 0;
-    for (uint32_t q = lp + 1; q < g_cf.tok_count; q++) {
-        uint16_t tk = g_cf.tokens[q].kind;
-        if (bracket > 0) {
-            if (tk == TOK_LBRACK) bracket++;
-            else if (tk == TOK_RBRACK) bracket--;
-            continue;
-        }
-        if (tk == TOK_RPAREN) return !expect_operand;
-        if (expect_operand) {
-            if (tk == TOK_STAR) continue;              /* dereference */
-            if (tk == TOK_IDENT) { expect_operand = false; continue; }
+    uint32_t p = lp + 1;
+    if (p >= g_cf.tok_count || is_type_start(p)) return false;
+    bool dereference = g_cf.tokens[p].kind == TOK_STAR;
+    while (g_cf.tokens[p].kind == TOK_STAR) p++;
+    while (dereference && g_cf.tokens[p].kind == TOK_LPAREN && is_type_start(p + 1)) {
+        uint32_t close = paren_group_close(p);
+        if (!close) return false;
+        p = close + 1;
+    }
+    bool lvalue;
+    if (g_cf.tokens[p].kind == TOK_IDENT) {
+        lvalue = true;
+        p++;
+    } else if (g_cf.tokens[p].kind == TOK_LPAREN) {
+        uint32_t close = paren_group_close(p);
+        if (!close) return false;
+        lvalue = !is_type_start(p + 1) && (dereference || paren_group_is_lvalue(p));
+        p = close + 1;
+    } else {
+        return false;
+    }
+    while (p < g_cf.tok_count) {
+        uint16_t k = g_cf.tokens[p++].kind;
+        if (k == TOK_RPAREN) return lvalue || dereference;
+        if (k == TOK_DOT || k == TOK_ARROW) {
+            if (g_cf.tokens[p++].kind != TOK_IDENT) return false;
+            lvalue = true;
+        } else if (k == TOK_LBRACK) {
+            unsigned depth = 1;
+            while (p < g_cf.tok_count && depth) {
+                k = g_cf.tokens[p++].kind;
+                if (k == TOK_LBRACK) depth++;
+                else if (k == TOK_RBRACK) depth--;
+            }
+            lvalue = true;
+        } else {
             return false;
         }
-        if (tk == TOK_DOT || tk == TOK_ARROW) { expect_operand = true; continue; }
-        if (tk == TOK_LBRACK) { bracket = 1; continue; }
-        return false;
     }
     return false;
 }
@@ -1889,11 +1895,8 @@ static ExprVal synth_postfix(LVal *out_lv) {
         ev.wire = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)t->val);
         ev.type = ptr_to(make_type(TY_I8));
     } else if (t->kind == TOK_LPAREN) {
-        /* `(*p)++` / `(a[i])--`: C99 6.3.2.1 says parentheses do not change the
-         * value category, but only re-read the group as an lvalue when an
-         * increment follows it -- a general "keep the lvalue" reading changes the
-         * node stream for ordinary `(x) |= y` code (+64 B on the Doom link), and
-         * the operators that need an lvalue handle the other cases themselves. */
+        /* Keep the lvalue when a grouped operand is used by a mutating
+         * postfix operator or when the caller requests it. */
         uint32_t close = paren_group_close(s_pos);
         if (close && g_cf.tokens[close + 1].kind == TOK_LBRACE && is_type_start(s_pos + 1)) {
             s_pos++;
@@ -1901,7 +1904,7 @@ static ExprVal synth_postfix(LVal *out_lv) {
             expect_tok(TOK_RPAREN, "')' before compound literal initializer");
             lv = synth_compound_literal(type);
         } else if (close && paren_group_is_lvalue(s_pos) &&
-            (g_cf.tokens[close + 1].kind == TOK_INC ||
+            (out_lv || g_cf.tokens[close + 1].kind == TOK_INC ||
              g_cf.tokens[close + 1].kind == TOK_DEC)) {
             ev = synth_paren_lvalue(&lv);
         } else {
@@ -2170,7 +2173,7 @@ static uint16_t arm_va_arg_address(LVal lv, CType type) {
     return emit_node(OP_MUX, FLAG_PURE, 0, reg_addr, addr, from_reg, 0);
 }
 
-static LVal parse_va_list_lvalue(void) {
+static LVal synth_operand_lvalue(void) {
     LVal lv;
     if (peek_kind() == TOK_STAR) {
         s_pos++;
@@ -2191,7 +2194,7 @@ static ExprVal synth_va_call(CfStr name, uint32_t line) {
     if (g_cf.target_arch != ARCH_ARM64)
         cf_die((int)line, "variadic definitions and va_list operations require ARM64");
 
-    LVal list = parse_va_list_lvalue();
+    LVal list = synth_operand_lvalue();
     if (list.kind == LV_NONE || !is_va_list(list.type))
         cf_die((int)line, "%.*s: first argument must be a va_list", CF_STR_FMT(name));
     if (start) {
@@ -2200,7 +2203,7 @@ static ExprVal synth_va_call(CfStr name, uint32_t line) {
         start_va_list(list);
     } else if (cf_str_eq(name, CF_STR_LIT("va_copy"))) {
         expect_tok(TOK_COMMA, "',' before source va_list");
-        LVal src = parse_va_list_lvalue();
+        LVal src = synth_operand_lvalue();
         if (src.kind == LV_NONE || !is_va_list(src.type))
             cf_die((int)line, "va_copy: second argument must be a va_list");
         uint16_t value = lval_to_rval(src).wire;
@@ -2669,11 +2672,7 @@ static ExprVal synth_unary(void) {
                 }
             }
         }
-        LVal lv;
-        if (peek_kind() == TOK_LPAREN && paren_group_is_lvalue(s_pos))
-            synth_paren_lvalue(&lv);
-        else
-            synth_postfix(&lv);
+        LVal lv = synth_operand_lvalue();
         if (lv.kind == LV_NONE) cf_die((int)cur_line(), "cannot take address of non-lvalue");
         ExprVal r = { lval_address(lv), addr_of_type(lv.type) };
         return r;
@@ -2694,13 +2693,7 @@ static ExprVal synth_unary(void) {
     }
     if (k == TOK_INC || k == TOK_DEC) {
         s_pos++;
-        LVal lv;
-        /* `++(*p)` / `--(a[i])`: parentheses keep the value category. */
-        if (peek_kind() == TOK_LPAREN && paren_group_is_lvalue(s_pos)) {
-            (void)synth_paren_lvalue(&lv);
-        } else {
-            synth_postfix(&lv);
-        }
+        LVal lv = synth_operand_lvalue();
         if (lv.kind == LV_NONE) cf_die((int)cur_line(), "lvalue required for prefix ++/--");
         if (atomic_object(lv.type))
             return atomic_update(lv, (ExprVal){emit_const_int(1), make_type(TY_I32)}, k == TOK_DEC, true);

@@ -335,6 +335,21 @@ def differential_cases():
         }
     """
 
+    out["nested_lvalues"] = """
+        #include <stdio.h>
+        int main(void) {
+            int a[] = {4, 7};
+            int *p = a;
+            int first = (*(p))++;
+            int second = (((*p)))++;
+            int *q = &((a[1]));
+            (*(int *)((void *)q))++;
+            --*(q);
+            printf("%d %d %d %d %zu\\n", first, second, *p, *q, sizeof((*p + 1)));
+            return 0;
+        }
+    """
+
     # C1: >128 simultaneously-live flip-flops in a loop.  The liveness bitsets
     # were only 128 bits wide while MAX_LOCALS is 512, so slot >=128 indexed
     # one word past the end and corrupted the neighbouring basic block.
