@@ -41,6 +41,9 @@
 #include <sys/un.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#ifdef __linux__
+#include <sys/ptrace.h>
+#endif
 
 #define MAX_MACRO_PARAMS 127
 #define MAX_MACRO_EXP_DEPTH 12
@@ -200,7 +203,7 @@ static void macro_index_insert(uint32_t idx) {
 }
 enum {
     VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_IOCTL, VH_GRP,
-    VH_NETDB, VH_NET_IF, VH_SIGSET, VH_POLL, VH_COUNT
+    VH_NETDB, VH_NET_IF, VH_SIGSET, VH_POLL, VH_PTRACE, VH_COUNT
 };
 static uint8_t  s_vhdr_seen[VH_COUNT]; /* prevent duplicate virtual header injection */
 
@@ -1388,6 +1391,54 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern int pthread_sigmask(int, const sigset_t *, sigset_t *);\n"
             );
         }
+#ifdef __linux__
+    } else if (cf_str_eq(hdr, CF_STR_LIT("sys/ptrace.h"))) {
+        if (!s_vhdr_seen[VH_PTRACE]) {
+            s_vhdr_seen[VH_PTRACE] = 1;
+            inject_sys_types();
+            DEFINE_HOST_INT(PTRACE_TRACEME);
+            DEFINE_HOST_INT(PTRACE_PEEKTEXT);
+            DEFINE_HOST_INT(PTRACE_PEEKDATA);
+            DEFINE_HOST_INT(PTRACE_PEEKUSER);
+            DEFINE_HOST_INT(PTRACE_POKETEXT);
+            DEFINE_HOST_INT(PTRACE_POKEDATA);
+            DEFINE_HOST_INT(PTRACE_POKEUSER);
+            DEFINE_HOST_INT(PTRACE_CONT);
+            DEFINE_HOST_INT(PTRACE_KILL);
+            DEFINE_HOST_INT(PTRACE_SINGLESTEP);
+            DEFINE_HOST_INT(PTRACE_ATTACH);
+            DEFINE_HOST_INT(PTRACE_DETACH);
+            DEFINE_HOST_INT(PTRACE_SYSCALL);
+#ifdef PT_GETREGS
+            DEFINE_HOST_INT(PTRACE_GETREGS);
+            DEFINE_HOST_INT(PTRACE_SETREGS);
+#endif
+#ifdef PT_GETFPREGS
+            DEFINE_HOST_INT(PTRACE_GETFPREGS);
+            DEFINE_HOST_INT(PTRACE_SETFPREGS);
+#endif
+            DEFINE_HOST_INT(PTRACE_GETREGSET);
+            DEFINE_HOST_INT(PTRACE_SETREGSET);
+            DEFINE_HOST_INT(PTRACE_SETOPTIONS);
+            DEFINE_HOST_INT(PTRACE_GETEVENTMSG);
+            DEFINE_HOST_INT(PTRACE_GETSIGINFO);
+            DEFINE_HOST_INT(PTRACE_SETSIGINFO);
+            DEFINE_HOST_INT(PTRACE_O_TRACESYSGOOD);
+            DEFINE_HOST_INT(PTRACE_O_TRACEFORK);
+            DEFINE_HOST_INT(PTRACE_O_TRACEVFORK);
+            DEFINE_HOST_INT(PTRACE_O_TRACECLONE);
+            DEFINE_HOST_INT(PTRACE_O_TRACEEXEC);
+            DEFINE_HOST_INT(PTRACE_O_TRACEVFORKDONE);
+            DEFINE_HOST_INT(PTRACE_O_TRACEEXIT);
+            DEFINE_HOST_INT(PTRACE_EVENT_FORK);
+            DEFINE_HOST_INT(PTRACE_EVENT_VFORK);
+            DEFINE_HOST_INT(PTRACE_EVENT_CLONE);
+            DEFINE_HOST_INT(PTRACE_EVENT_EXEC);
+            DEFINE_HOST_INT(PTRACE_EVENT_VFORK_DONE);
+            DEFINE_HOST_INT(PTRACE_EVENT_EXIT);
+            pp_emit_str("extern long ptrace(int, ...);\n");
+        }
+#endif
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/wait.h"))) {
         if (!s_vhdr_seen[17]) {
             s_vhdr_seen[17] = 1;

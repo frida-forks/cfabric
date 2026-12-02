@@ -39,6 +39,7 @@ RUNTIME_INTRINSICS = {"cf_run_parallel"}
 # Darwin virtual headers, which a Linux build does not emit.
 DARWIN_ONLY = {"__error", "mach_absolute_time", "mach_timebase_info",
                "pthread_jit_write_protect_np", "sys_icache_invalidate"}
+LINUX_ONLY = {"ptrace"}
 
 
 def find_in(path, pattern):
@@ -117,6 +118,8 @@ def main():
         # built), so including them elsewhere would make the probe fail.
         probe_lines += ["#include <mach/mach_time.h>",
                         "#include <libkern/OSCacheControl.h>"]
+    if sys.platform == "linux":
+        probe_lines.append("#include <sys/ptrace.h>")
     probe_lines.append("int main(void) {")
     # extern *variables* (stdout, stderr, errno) are checked by rule 1; taking
     # their value here would test the object's contents, not its address.
@@ -127,6 +130,8 @@ def main():
         # The declaration scan is textual, so it also sees names inside the
         # lexer's #ifdef __APPLE__ blocks that this build never emits.
         funcs = [n for n in funcs if n not in DARWIN_ONLY]
+    if sys.platform != "linux":
+        funcs = [n for n in funcs if n not in LINUX_ONLY]
     for i, n in enumerate(funcs):
         probe_lines.append(f"    void *p{i} = (void *){n}; if (p{i} == 0) return {i + 1};")
     probe_lines.append("    return 0;\n}")
