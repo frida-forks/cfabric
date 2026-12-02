@@ -799,6 +799,10 @@ static void inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("STDIN_FILENO",  "0");
             DEFINE_MACRO("STDOUT_FILENO", "1");
             DEFINE_MACRO("STDERR_FILENO", "2");
+            DEFINE_HOST_INT(F_OK);
+            DEFINE_HOST_INT(R_OK);
+            DEFINE_HOST_INT(W_OK);
+            DEFINE_HOST_INT(X_OK);
 #ifdef __APPLE__
             DEFINE_MACRO("_SC_NPROCESSORS_ONLN", "58");
 #else
@@ -818,6 +822,8 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern int isatty(int);\n"
                 "extern int chdir(const char *);\n"
                 "extern char *getcwd(char *, size_t);\n"
+                "extern int access(const char *, int);\n"
+                "extern int rmdir(const char *);\n"
                 "extern int unlink(const char *);\n"
                 "extern unsigned int sleep(unsigned int);\n"
                 "extern int usleep(unsigned int);\n"
