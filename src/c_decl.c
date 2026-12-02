@@ -9,6 +9,51 @@ static uint32_t     s_typedef_count;
 static uint32_t     s_param_type_count, s_body_param_count;
 static size_t       s_param_type_capacity, s_body_param_capacity;
 
+const StructDef cf_arm_va_list_record = {
+    .size = sizeof(ArmVaList), .align = 8, .defined = 1,
+};
+
+typedef struct {
+    char name[10];
+    uint8_t base;
+} BuiltinTypedef;
+
+/* Group by spelling length from six to nine bytes. */
+static const BuiltinTypedef s_builtin_typedefs[][6] = {
+    {{"int8_t", TY_I8}, {"size_t", TY_U64}},
+    {{"uint8_t", TY_U8}, {"int16_t", TY_I16}, {"int32_t", TY_I32}, {"int64_t", TY_I64},
+     {"ssize_t", TY_I64}, {"wchar_t", sizeof(wchar_t) == 2
+        ? (WCHAR_MIN < 0 ? TY_I16 : TY_U16) : (WCHAR_MIN < 0 ? TY_I32 : TY_U32)}},
+    {{"uint16_t", TY_U16}, {"uint32_t", TY_U32}, {"uint64_t", TY_U64}, {"intptr_t", TY_I64}},
+    {{"uintptr_t", TY_U64}, {"ptrdiff_t", TY_I64}},
+};
+
+static bool lookup_typedef(CfStr name, CType *type) {
+    /* A declaration in this unit can override a built-in alias. */
+    if (s_typedef_count) {
+        int idx = cf_synth_find_symbol(SYM_TYPEDEF, name);
+        if (idx >= 0) {
+            *type = s_typedefs[idx];
+            return true;
+        }
+    }
+    if (cf_str_eq(name, CF_STR_LIT("va_list")) ||
+        cf_str_eq(name, CF_STR_LIT("__builtin_va_list"))) {
+        *type = builtin_va_list_type();
+        return true;
+    }
+    if (name.len < 6 || name.len > 9 || name.ptr[name.len - 2] != '_' || name.ptr[name.len - 1] != 't')
+        return false;
+    const BuiltinTypedef *aliases = s_builtin_typedefs[name.len - 6];
+    for (size_t i = 0; i < sizeof(s_builtin_typedefs[0]) / sizeof(*aliases) && aliases[i].base; i++) {
+        if (memcmp(name.ptr, aliases[i].name, name.len) == 0) {
+            *type = make_type(aliases[i].base);
+            return true;
+        }
+    }
+    return false;
+}
+
 typedef struct {
     uint32_t length, next;
 } ArrayDimension;
@@ -95,8 +140,9 @@ uint32_t cf_type_align(CType t) {
     default:
         if (t.base >= TY_STRUCT_BASE) {
             uint32_t sid = (uint32_t)(t.base - TY_STRUCT_BASE);
-            if (sid < g_cf.struct_count && g_cf.structs[sid].align > 0) {
-                return g_cf.structs[sid].align;
+            if (sid < g_cf.struct_count || t.base == TY_ARM_VA_LIST) {
+                uint32_t align = type_record(t)->align;
+                if (align) return align;
             }
         }
         return 8;
@@ -126,14 +172,15 @@ uint32_t cf_type_size(CType t) {
     default:
         if (t.base >= TY_STRUCT_BASE) {
             uint32_t sid = (uint32_t)(t.base - TY_STRUCT_BASE);
-            if (sid < g_cf.struct_count) return g_cf.structs[sid].size;
+            if (sid < g_cf.struct_count || t.base == TY_ARM_VA_LIST)
+                return type_record(t)->size;
         }
         return 8;
     }
 }
 
-void cf_decl_add_typedef(CfStr name, CType t) {
-    int idx = cf_synth_find_symbol(SYM_TYPEDEF, name);
+static void add_typedef(CfStr name, CType t) {
+    int idx = s_typedef_count ? cf_synth_find_symbol(SYM_TYPEDEF, name) : -1;
     if (idx < 0) {
         if (s_typedef_count >= MAX_TYPEDEFS) cf_die((int)cur_line(), "too many typedefs");
         idx = (int)s_typedef_count++;
@@ -169,7 +216,7 @@ void cf_parse_array_dimensions(CType *type, bool parameter) {
 uint32_t cf_required_alignment(CType type) {
     if ((type.is_array && !type.ptr_to_arr && !type.array_len) ||
         (!type.ptr_depth && (type.base == TY_VOID ||
-         (type.base >= TY_STRUCT_BASE && !g_cf.structs[type.base - TY_STRUCT_BASE].defined))))
+         (type.base >= TY_STRUCT_BASE && !type_record(type)->defined))))
         cf_die((int)cur_line(), "alignof requires a complete object type");
     return cf_type_align(type);
 }
@@ -268,8 +315,9 @@ bool cf_is_type_start(uint32_t pos) {
         return true;
     case TOK_IDENT: {
         CfStr name = tok_name(&g_cf.tokens[pos]);
+        CType type;
         return is_attribute(&g_cf.tokens[pos]) ||
-               (cf_synth_find_local(name) < 0 && cf_synth_find_symbol(SYM_TYPEDEF, name) >= 0);
+               (cf_synth_find_local(name) < 0 && lookup_typedef(name, &type));
     }
     default:
         return false;
@@ -443,7 +491,7 @@ bool cf_try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, CType *out_ty) {
     return true;
 }
 
-uint32_t cf_decl_alloc_record(void) {
+static uint32_t alloc_record(void) {
     if (g_cf.struct_count >= MAX_STRUCTS) cf_die((int)cur_line(), "too many structs/unions");
     uint32_t id = g_cf.struct_count++;
     StructDef *record = &g_cf.structs[id];
@@ -502,8 +550,8 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
                     cf_die((int)cur_line(), "invalid bit-field width %lld", (long long)width);
                 bit_size = (uint8_t)(width + 1);
             } else if (!fname.len) {
-                if (!ty_is_struct(ft) || !g_cf.structs[ft.base - TY_STRUCT_BASE].defined ||
-                    strncmp(g_cf.structs[ft.base - TY_STRUCT_BASE].name, "__anon_", 7))
+                const StructDef *record = ty_is_struct(ft) ? type_record(ft) : NULL;
+                if (!record || !record->defined || strncmp(record->name, "__anon_", 7))
                     cf_die((int)cur_line(), "expected struct/union field name");
             }
             DeclAttributes field = declaration;
@@ -655,7 +703,7 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
             }
             int sid = cf_synth_find_symbol(SYM_STRUCT, sname);
             if (sid < 0) {
-                sid = (int)cf_decl_alloc_record();
+                sid = (int)alloc_record();
                 cf_synth_add_symbol(SYM_STRUCT, sid, cf_str_terminate(g_cf.structs[sid].name, sname));
             }
             if (peek_kind() == TOK_LBRACE) {
@@ -677,10 +725,8 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
 
         if (k == TOK_IDENT && !got_base) {
             CfStr name = tok_name(cur_tok());
-            int td = cf_synth_find_symbol(SYM_TYPEDEF, name);
-            if (td >= 0) {
+            if (lookup_typedef(name, &res)) {
                 cf_token_pos++;
-                res = s_typedefs[td];
                 named_type = true;
                 continue;
             }
@@ -751,7 +797,7 @@ void cf_parse_typedef_decl(void) {
                 cf_die((int)cur_line(), "aligned typedef requires a scalar and alignment no greater than its natural alignment");
             base.alignment = attrs.alignment;
         }
-        cf_decl_add_typedef(alias, base);
+        add_typedef(alias, base);
         if (peek_kind() != TOK_COMMA) break;
         cf_token_pos++;
     }

@@ -19,6 +19,27 @@ typedef struct {
 /* Interfaces shared by the declaration parser and expression/body lowering. */
 extern uint32_t cf_token_pos;
 
+typedef struct {
+    uint64_t stack, gr_top, vr_top;
+    int32_t gr_offs, vr_offs;
+} ArmVaList;
+
+extern const StructDef cf_arm_va_list_record;
+
+static inline bool uses_arm_va_record(void) {
+    return g_cf.target_arch == ARCH_ARM64 && !CF_ABI_DARWIN;
+}
+
+static inline CType builtin_va_list_type(void) {
+    return uses_arm_va_record() ? (CType){.base = TY_ARM_VA_LIST}
+                                : (CType){.base = TY_I8, .ptr_depth = 1};
+}
+
+static inline const StructDef *type_record(CType type) {
+    return type.base == TY_ARM_VA_LIST ? &cf_arm_va_list_record
+                                      : &g_cf.structs[type.base - TY_STRUCT_BASE];
+}
+
 static inline bool is_anonymous_member(const StructField *field) {
     return !field->name.len && ty_is_struct(field->type);
 }
@@ -33,7 +54,6 @@ int64_t cf_parse_const_expr(void);
 CType cf_ptr_to(CType type);
 CType cf_deref_type(CType type);
 void cf_decl_apply_dims(CType *type, uint32_t length);
-void cf_decl_add_typedef(CfStr name, CType type);
 uint32_t cf_required_alignment(CType type);
 uint8_t cf_merge_visibility(uint8_t old, uint8_t next);
 void cf_parse_gnu_attributes(DeclAttributes *attrs);
@@ -46,7 +66,6 @@ void cf_parse_array_dimensions(CType *type, bool parameter);
 FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names);
 bool cf_try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, CType *out_ty);
 void cf_parse_typedef_decl(void);
-uint32_t cf_decl_alloc_record(void);
 
 uint32_t cf_reserve_param_types(uint8_t count);
 uint32_t cf_save_body_params(const CfStr *names, uint8_t count);

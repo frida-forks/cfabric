@@ -479,7 +479,8 @@ enum BaseType {
     TY_F32,
     TY_F64,
     TY_F128,
-    TY_STRUCT_BASE = 16   /* 16 .. 16 + MAX_STRUCTS - 1 */
+    TY_STRUCT_BASE = 16,  /* Translation-unit records start here. */
+    TY_ARM_VA_LIST = TY_STRUCT_BASE + MAX_STRUCTS
 };
 
 typedef struct {
@@ -664,8 +665,8 @@ typedef struct {
     Token   *tokens;
     uint32_t tok_count;
 
-    /* Flat 16-Byte Circuit Netlist */
-    Node     nodes[MAX_NODES];
+    /* Keep translation-unit cursors together so resetting them does not
+     * touch the pages at the ends of the bulk tables. */
     uint32_t node_count;
     int64_t  *consts;
     uint32_t const_count;
@@ -673,34 +674,27 @@ typedef struct {
     uint32_t str_used;
     uint32_t label_count;
 
-    /* Program Symbol & Type Tables */
-    StructDef structs[MAX_STRUCTS];
+    /* Symbol and type table cursors */
     uint32_t  struct_count;
     FnSig    *fn_sigs;
     uint32_t  fn_sig_count;
     /* Translation-unit pools. Offsets survive growth while parsing. */
     CType         *param_types;
     FunctionParam *body_params;
-    GlobalVar globals[MAX_GLOBALS];
     uint32_t  global_count;
     uint32_t  data_used;
-    ExternFn  externs[MAX_EXTERNS];
     uint32_t  extern_count;
-    IPCore    cores[MAX_CORES];
     uint32_t  core_count;
     int32_t   init_core_id;    /* Core initializing non-zero globals, or -1 */
     int32_t   main_core_id;    /* Entry core (`main` or `kmain`), or -1 */
 
     /* Persistent Host Bindings (survive across cf_compile calls) */
-    UserSym   user_syms[MAX_USER_SYMS];
     uint32_t  user_sym_count;
 
     /* Include search paths & CLI -D macros */
     char      **inc_dirs;
     uint32_t  inc_dir_count;
     char      base_dir[256];
-    char      cli_defs_name[64][64];
-    char      cli_defs_val[64][128];
     uint32_t  cli_def_count;
 
     /* JIT & Data Fabric Arenas */
@@ -735,6 +729,16 @@ typedef struct {
     int       lib_mode;
     jmp_buf   err_jmpbuf;
     char      last_err[512];
+
+    /* Bulk storage, touched as entries are used. */
+    Node      nodes[MAX_NODES];
+    StructDef structs[MAX_STRUCTS];
+    GlobalVar globals[MAX_GLOBALS];
+    ExternFn  externs[MAX_EXTERNS];
+    IPCore    cores[MAX_CORES];
+    UserSym   user_syms[MAX_USER_SYMS];
+    char      cli_defs_name[64][64];
+    char      cli_defs_val[64][128];
 } CFState;
 
 extern CFState g_cf;

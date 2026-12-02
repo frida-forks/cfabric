@@ -28,6 +28,18 @@ def run_lib_tests(lib_path, label):
     print(f"\n=== libcfabric Tests [{label}] ({os.path.basename(lib_path)}) ===")
     lib = load_lib(lib_path)
 
+    # A failed first unit and a successful unit can both override built-in typedefs.
+    get_width = ctypes.CFUNCTYPE(ctypes.c_int)
+    builtin_width = b"int width(void) { return sizeof(size_t); }"
+    assert lib.cf_compile(b"typedef unsigned short size_t; int broken( { return 0; }") == -1
+    assert lib.cf_compile(builtin_width) == 0
+    assert get_width(lib.cf_get_fn(b"width"))() == 8
+    assert lib.cf_compile(b"typedef unsigned char size_t; int width(void) { return sizeof(size_t); }") == 0
+    assert get_width(lib.cf_get_fn(b"width"))() == 1
+    assert lib.cf_compile(builtin_width) == 0
+    assert get_width(lib.cf_get_fn(b"width"))() == 8
+    print("  [PASS] built-in typedef overrides reset after the first failed unit and successful compilations")
+
     # 1. Zero-copy f64 SAXPY + dot product (direct C-ABI pointers!)
     src = b"""
     #include <stdint.h>

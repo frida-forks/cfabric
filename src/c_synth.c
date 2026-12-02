@@ -61,7 +61,6 @@ typedef struct {
     CType    type;
 } LVal;
 
-static CType        s_va_list_type;
 static uint32_t     s_enum_count;
 static FuncBodyInfo s_func_bodies[MAX_CORES];
 static uint32_t     s_func_body_count;
@@ -167,20 +166,20 @@ typedef struct {
 typedef struct {
     uint32_t head[SYM_HASH_BUCKETS]; /* entry index + 1, or zero */
     uint16_t occupied[SYM_HASH_BUCKETS];
-    uint16_t occupied_count;
     SymEntry *entries;
     size_t capacity;
 } SymIndex;
 
 static SymIndex s_symbols[SYM_COUNT];
+static uint16_t s_symbol_occupied_counts[SYM_COUNT];
 static int64_t *s_enum_values;
 
 static void sym_index_clear_all(void) {
     for (int i = 0; i < SYM_COUNT; i++) {
         SymIndex *ix = &s_symbols[i];
-        for (uint16_t j = 0; j < ix->occupied_count; j++)
+        for (uint16_t j = 0; j < s_symbol_occupied_counts[i]; j++)
             ix->head[ix->occupied[j]] = 0;
-        ix->occupied_count = 0;
+        s_symbol_occupied_counts[i] = 0;
     }
 }
 
@@ -202,7 +201,7 @@ static void sym_index_add(SymKind kind, uint32_t id, CfStr name) {
         ix->capacity = capacity;
     }
     uint32_t b = cf_str_hash(name) & (SYM_HASH_BUCKETS - 1);
-    if (!ix->head[b]) ix->occupied[ix->occupied_count++] = (uint16_t)b;
+    if (!ix->head[b]) ix->occupied[s_symbol_occupied_counts[kind]++] = (uint16_t)b;
     SymEntry *entry = &ix->entries[id];
     *entry = (SymEntry){.name = name, .next = ix->head[b]};
     ix->head[b] = id + 1;
@@ -246,7 +245,7 @@ static RecordMember find_field(const StructDef *sd, CfStr name) {
         const StructField *field = &sd->fields[i];
         if (cf_str_eq(field->name, name)) return (RecordMember){field, field->offset, i};
         if (is_anonymous_member(field)) {
-            RecordMember child = find_field(&g_cf.structs[field->type.base - TY_STRUCT_BASE], name);
+            RecordMember child = find_field(type_record(field->type), name);
             if (child.field) return (RecordMember){child.field, field->offset + child.offset, i};
         }
     }
@@ -538,10 +537,10 @@ static uint32_t parse_subobject_offset(CType *type, bool first_member) {
     for (;;) {
         if (first_member || peek_kind() == TOK_DOT) {
             if (!first_member) cf_token_pos++;
-            if (!ty_is_struct(*type) || !g_cf.structs[type->base - TY_STRUCT_BASE].defined)
+            if (!ty_is_struct(*type) || !type_record(*type)->defined)
                 cf_die((int)cur_line(), "member designator requires a complete struct or union");
             if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected member name");
-            RecordMember member = require_field(&g_cf.structs[type->base - TY_STRUCT_BASE], tok_name(cur_tok()));
+            RecordMember member = require_field(type_record(*type), tok_name(cur_tok()));
             cf_token_pos++;
             if (member.field->bit_size) cf_die((int)cur_line(), "bit-field has no addressable offset");
             offset += member.offset;
@@ -747,17 +746,9 @@ static uint32_t parse_label_address(void);
 static uint16_t lval_address(LVal lv);
 static void emit_struct_copy(uint16_t dst_addr, uint16_t src_addr, uint32_t bytes);
 
-typedef struct {
-    uint64_t stack, gr_top, vr_top;
-    int32_t gr_offs, vr_offs;
-} ArmVaList;
-
-static bool uses_arm_va_record(void) {
-    return g_cf.target_arch == ARCH_ARM64 && !CF_ABI_DARWIN;
-}
-
 static bool is_va_list(CType type) {
-    return type.base == s_va_list_type.base && type.ptr_depth == s_va_list_type.ptr_depth &&
+    CType builtin = builtin_va_list_type();
+    return type.base == builtin.base && type.ptr_depth == builtin.ptr_depth &&
            !type.is_array;
 }
 
@@ -1567,7 +1558,7 @@ static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
             CfStr fname = tok_name(cur_tok());
             cf_token_pos++;
 
-            StructDef *sd = &g_cf.structs[st_ty.base - TY_STRUCT_BASE];
+            const StructDef *sd = type_record(st_ty);
             RecordMember member = require_field(sd, fname);
             lv = member_lval(member.field, base_addr);
             lv.offset = (int32_t)member.offset;
@@ -2891,7 +2882,7 @@ static InitSlot init_field_designator(InitCursor *cursor, CfStr name) {
     for (;;) {
         InitFrame *frame = &cursor->frames[cursor->depth - 1];
         if (!ty_is_struct(frame->type)) cf_die((int)cur_line(), "field designator requires a struct or union");
-        const StructDef *record = &g_cf.structs[frame->type.base - TY_STRUCT_BASE];
+        const StructDef *record = type_record(frame->type);
         RecordMember member = require_field(record, name);
         InitSlot slot = init_field_slot(cursor, record, member.index);
         if (slot.field == member.field) return slot;
@@ -2940,7 +2931,7 @@ static InitSlot init_next_slot(InitCursor *cursor) {
             if (!len || frame->next < len) return init_array_slot(cursor, frame->next, frame->next);
             if (cursor->depth == 1) cf_die((int)cur_line(), "excess elements in array initializer");
         } else {
-            const StructDef *record = &g_cf.structs[frame->type.base - TY_STRUCT_BASE];
+            const StructDef *record = type_record(frame->type);
             uint32_t index = frame->next;
             while (index < record->num_fields && record->fields[index].bit_size &&
                    !record->fields[index].name.len) index++;
@@ -6415,35 +6406,6 @@ static void prescan_escaped_locals(uint32_t body_tok) {
 /* ============================================================================
  * Two-Pass Top-Level Translation Unit Synthesizer
  * ============================================================================ */
-static void register_builtin_typedefs(void) {
-    cf_decl_add_typedef(CF_STR_LIT("int8_t"),    make_type(TY_I8));
-    cf_decl_add_typedef(CF_STR_LIT("uint8_t"),   make_type(TY_U8));
-    cf_decl_add_typedef(CF_STR_LIT("int16_t"),   make_type(TY_I16));
-    cf_decl_add_typedef(CF_STR_LIT("uint16_t"),  make_type(TY_U16));
-    cf_decl_add_typedef(CF_STR_LIT("int32_t"),   make_type(TY_I32));
-    cf_decl_add_typedef(CF_STR_LIT("uint32_t"),  make_type(TY_U32));
-    cf_decl_add_typedef(CF_STR_LIT("int64_t"),   make_type(TY_I64));
-    cf_decl_add_typedef(CF_STR_LIT("uint64_t"),  make_type(TY_U64));
-    cf_decl_add_typedef(CF_STR_LIT("size_t"),    make_type(TY_U64));
-    cf_decl_add_typedef(CF_STR_LIT("ssize_t"),   make_type(TY_I64));
-    cf_decl_add_typedef(CF_STR_LIT("wchar_t"), make_type(sizeof(wchar_t) == 2
-        ? (WCHAR_MIN < 0 ? TY_I16 : TY_U16) : (WCHAR_MIN < 0 ? TY_I32 : TY_U32)));
-    s_va_list_type = cf_ptr_to(make_type(TY_I8));
-    if (uses_arm_va_record()) {
-        uint32_t id = cf_decl_alloc_record();
-        StructDef *record = &g_cf.structs[id];
-        record->size = (uint32_t)sizeof(ArmVaList);
-        record->align = 8;
-        record->defined = 1;
-        s_va_list_type = make_type((uint16_t)(TY_STRUCT_BASE + id));
-    }
-    cf_decl_add_typedef(CF_STR_LIT("va_list"), s_va_list_type);
-    cf_decl_add_typedef(CF_STR_LIT("__builtin_va_list"), s_va_list_type);
-    cf_decl_add_typedef(CF_STR_LIT("ptrdiff_t"), make_type(TY_I64));
-    cf_decl_add_typedef(CF_STR_LIT("intptr_t"),  make_type(TY_I64));
-    cf_decl_add_typedef(CF_STR_LIT("uintptr_t"), make_type(TY_U64));
-}
-
 static void record_global_initializer(GlobalInit init) {
     if (s_glob_init_count == s_glob_init_capacity) {
         size_t capacity = s_glob_init_capacity ? 2 * s_glob_init_capacity : 1024;
@@ -6839,7 +6801,7 @@ bool cf_load_object_batch(void) {
     return true;
 }
 
-void cf_synth_program(void) {
+static void reset_synthesis(void) {
     s_switch_body      = NULL;
     s_switch_label_count = 0;
     g_cf.node_count    = 0;
@@ -6850,8 +6812,6 @@ void cf_synth_program(void) {
     g_cf.data_used     = 0;
     g_cf.extern_count  = 0;
     g_cf.core_count    = 0;
-    g_cf.init_core_id  = -1;
-    g_cf.main_core_id  = -1;
     g_cf.stat_mux_gates  = 0;
     g_cf.stat_tail_calls = 0;
 
@@ -6862,7 +6822,6 @@ void cf_synth_program(void) {
     s_glob_init_count  = 0;
     s_static_literal_count = 0;
     s_cur_core = NULL;
-    s_cur_core_id = -1;
     s_local_count = s_user_lbl_count = s_user_lbl_highwater = 0;
     s_static_local_seq = 0;
     cf_token_pos              = 0;
@@ -6870,8 +6829,17 @@ void cf_synth_program(void) {
     /* The name indexes must be cleared with the tables they describe. */
     sym_index_clear_all();
     cf_decl_reset();
+}
 
-    register_builtin_typedefs();
+void cf_synth_program(void) {
+    /* Static storage is already zero for the first unit. Mark it as used
+     * before parsing so a failed unit is reset on the next attempt. */
+    static bool has_previous_unit;
+    if (has_previous_unit) reset_synthesis();
+    has_previous_unit = true;
+    g_cf.init_core_id = -1;
+    g_cf.main_core_id = -1;
+    s_cur_core_id = -1;
 
     /* ---- Pass A: Top-level declarations (types, globals, externs, func headers) ---- */
     while (peek_kind() != TOK_EOF) {
