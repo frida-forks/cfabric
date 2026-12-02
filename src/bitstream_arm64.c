@@ -572,7 +572,7 @@ static void emit_one_core_arm64(IPCore *core) {
     if (core->uses_va_start) {
         uint32_t gp = 0, fp = 0;
         for (uint8_t p = 0; p < core->num_params; p++) {
-            if (core->flop_is_fp[p] || ty_is_quad(core->param_types[p])) fp++;
+            if (core->flop_is_fp[p] || ty_is_quad(g_cf.param_types[core->param_offset + p])) fp++;
             else gp++;
         }
         va_gprs = gp < 8 ? 8 - gp : 0;
@@ -643,7 +643,7 @@ static void emit_one_core_arm64(IPCore *core) {
     uint32_t int_arg = 0, fp_arg = 0, stack_param = args_off;
     for (uint8_t p = 0; p < core->num_params; p++) {
         uint8_t phys = core->flop_phys[p];
-        if (ty_is_quad(core->param_types[p])) {
+        if (ty_is_quad(g_cf.param_types[core->param_offset + p])) {
             uint32_t source = fp_arg++;
             if (source >= 8u) {
                 source = 0;
@@ -651,7 +651,8 @@ static void emit_one_core_arm64(IPCore *core) {
                 a_vmem_op(false, source, 31, WIRE_NONE, (int32_t)stack_param);
                 stack_param += 16;
             }
-            a_vmem_op(true, source, 31, WIRE_NONE, (int32_t)(s_local_mem_base + core->quad_param_off[p]));
+            uint32_t offset = g_cf.body_params[core->body_param_offset + p].quad_offset;
+            a_vmem_op(true, source, 31, WIRE_NONE, (int32_t)(s_local_mem_base + offset));
         } else if (core->flop_is_fp[p]) {
             uint32_t sreg = (fp_arg < 8u) ? fp_arg : 0u;
             bool on_stk = (fp_arg >= 8u);

@@ -1728,7 +1728,7 @@ void cf_bitstream_emit_wasm(void) {
         const IPCore *c = &g_cf.cores[def_ids[i]];
         uint8_t ps[MAX_CALL_ARGS];
         uint32_t p, np = c->num_params;
-        for (p = 0; p < np; p++) ps[p] = wasm_ctype(c->param_types[p]);
+        for (p = 0; p < np; p++) ps[p] = wasm_ctype(g_cf.param_types[c->param_offset + p]);
         s_core_type[i] = w_type_intern((uint8_t)np, ps, wasm_ctype(c->ret_type));
     }
     s_init_type = has_init ? w_type_intern(0, NULL, WT_EMPTY) : -1;

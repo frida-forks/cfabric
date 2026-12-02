@@ -42,7 +42,6 @@ typedef struct {
     uint32_t body_tok;     /* Token index of '{' */
     uint32_t body_end;
     bool     reachable;
-    CfStr    param_names[MAX_CALL_ARGS];
     size_t   ir_offset;
     uint32_t ir_count;
 } FuncBodyInfo;
@@ -71,6 +70,8 @@ static uint32_t     s_func_name_literal[MAX_CORES];
 static uint32_t     s_enum_count;
 static FuncBodyInfo s_func_bodies[MAX_CORES];
 static uint32_t     s_func_body_count;
+static uint32_t     s_param_type_count, s_body_param_count;
+static size_t       s_param_type_capacity, s_body_param_capacity;
 static Node        *s_object_ir;
 static size_t       s_object_ir_used, s_object_ir_capacity;
 static uint32_t     s_object_ir_next;
@@ -1034,12 +1035,51 @@ static void parse_pointer_stars(CType *type) {
     }
 }
 
+static void *grow_param_pool(void *entries, size_t *capacity, size_t needed, size_t entry_size) {
+    size_t next = *capacity ? *capacity * 2 : 256;
+    if (next < needed) next = needed;
+    if (next > SIZE_MAX / entry_size) cf_die((int)cur_line(), "function parameter table overflow");
+    void *grown = realloc(entries, next * entry_size);
+    if (!grown) cf_die((int)cur_line(), "cannot grow function parameter table");
+    *capacity = next;
+    return grown;
+}
+
+static uint32_t reserve_param_types(uint8_t count) {
+    uint32_t offset = s_param_type_count;
+    if (count > UINT32_MAX - offset) cf_die((int)cur_line(), "function parameter table overflow");
+    uint32_t needed = offset + count;
+    if (needed > s_param_type_capacity) {
+        g_cf.param_types = grow_param_pool(g_cf.param_types, &s_param_type_capacity,
+                                         needed, sizeof(*g_cf.param_types));
+    }
+    s_param_type_count = needed;
+    return offset;
+}
+
+static uint32_t save_body_params(const CfStr *names, uint8_t count) {
+    uint32_t offset = s_body_param_count;
+    /* At most MAX_CORES functions with MAX_CALL_ARGS parameters per unit. */
+    uint32_t needed = offset + count;
+    if (needed > s_body_param_capacity) {
+        g_cf.body_params = grow_param_pool(g_cf.body_params, &s_body_param_capacity,
+                                         needed, sizeof(*g_cf.body_params));
+    }
+    for (uint8_t i = 0; i < count; i++) {
+        g_cf.body_params[offset + i] = (FunctionParam){.name = names[i]};
+    }
+    s_body_param_count = needed;
+    return offset;
+}
+
 static uint16_t register_fn_sig(FnSig sig) {
     for (uint32_t i = 0; i < g_cf.fn_sig_count; i++) {
         const FnSig *entry = &g_cf.fn_sigs[i];
         if (entry->num_params == sig.num_params && entry->is_variadic == sig.is_variadic &&
             memcmp(&entry->ret_type, &sig.ret_type, sizeof(CType)) == 0 &&
-            memcmp(entry->param_types, sig.param_types, sig.num_params * sizeof(CType)) == 0) {
+            (!sig.num_params || entry->param_offset == sig.param_offset ||
+             memcmp(g_cf.param_types + entry->param_offset, g_cf.param_types + sig.param_offset,
+                    sig.num_params * sizeof(CType)) == 0)) {
             return (uint16_t)(i + 1);
         }
     }
@@ -1089,9 +1129,8 @@ static FnSig parse_fn_parameters(CType ret_ty, CfStr *names) {
         return g_cf.fn_sigs[ret_ty.fn_sig - 1];
     }
     expect_tok(TOK_LPAREN, "'(' before parameters");
-    FnSig sig;
-    memset(&sig, 0, sizeof(sig));
-    sig.ret_type = ret_ty;
+    FnSig sig = {.ret_type = ret_ty};
+    CType params[MAX_CALL_ARGS];
     if (peek_kind() == TOK_KW_VOID && g_cf.tokens[s_pos + 1].kind == TOK_RPAREN) {
         s_pos++;
     } else if (peek_kind() != TOK_RPAREN) {
@@ -1116,12 +1155,16 @@ static FnSig parse_fn_parameters(CType ret_ty, CfStr *names) {
             }
             parse_attributes(NULL);
             if (names) names[sig.num_params] = name;
-            sig.param_types[sig.num_params++] = pt;
+            params[sig.num_params++] = pt;
             if (peek_kind() != TOK_COMMA) break;
             s_pos++;
         }
     }
     expect_tok(TOK_RPAREN, "')' after parameter list");
+    if (sig.num_params) {
+        sig.param_offset = reserve_param_types(sig.num_params);
+        memcpy(g_cf.param_types + sig.param_offset, params, sig.num_params * sizeof(params[0]));
+    }
     return sig;
 }
 
@@ -1669,34 +1712,16 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line);
 /* Parse postfix / primary returning either LVal (if out_lv != NULL and lvalue) or ExprVal */
 static CType fn_ptr_type_for_core(int cid) {
     const IPCore *c = &g_cf.cores[cid];
-    FnSig sig;
-    memset(&sig, 0, sizeof(sig));
-    sig.ret_type    = c->ret_type;
-    sig.num_params  = c->num_params;
-    sig.is_variadic = c->is_variadic;
-    for (uint8_t i = 0; i < c->num_params; i++) sig.param_types[i] = c->param_types[i];
-    CType ft;
-    memset(&ft, 0, sizeof(ft));
-    ft.base      = TY_VOID;
-    ft.ptr_depth = 1;
-    ft.fn_sig    = register_fn_sig(sig);
-    return ft;
+    FnSig sig = {.ret_type = c->ret_type, .param_offset = c->param_offset,
+                 .num_params = c->num_params, .is_variadic = c->is_variadic};
+    return (CType){.base = TY_VOID, .ptr_depth = 1, .fn_sig = register_fn_sig(sig)};
 }
 
 static CType fn_ptr_type_for_extern(int eid) {
     const ExternFn *ef = &g_cf.externs[eid];
-    FnSig sig;
-    memset(&sig, 0, sizeof(sig));
-    sig.ret_type    = ef->ret_type;
-    sig.num_params  = ef->num_params;
-    sig.is_variadic = ef->is_variadic;
-    for (uint8_t i = 0; i < ef->num_params; i++) sig.param_types[i] = ef->param_types[i];
-    CType ft;
-    memset(&ft, 0, sizeof(ft));
-    ft.base      = TY_VOID;
-    ft.ptr_depth = 1;
-    ft.fn_sig    = register_fn_sig(sig);
-    return ft;
+    FnSig sig = {.ret_type = ef->ret_type, .param_offset = ef->param_offset,
+                 .num_params = ef->num_params, .is_variadic = ef->is_variadic};
+    return (CType){.base = TY_VOID, .ptr_depth = 1, .fn_sig = register_fn_sig(sig)};
 }
 
 /* C99 requires an argument count that exactly matches the prototype.  A
@@ -1780,7 +1805,8 @@ static uint16_t quad_libcall(const char *symbol, CType result, const ExprVal *ar
         sym_index_add(SYM_EXTERN, id, cf_str_terminate(fn->name, name));
         fn->ret_type = result;
         fn->num_params = count;
-        for (uint8_t i = 0; i < count; i++) fn->param_types[i] = args[i].type;
+        fn->param_offset = reserve_param_types(count);
+        for (uint8_t i = 0; i < count; i++) g_cf.param_types[fn->param_offset + i] = args[i].type;
     }
     uint16_t quad = quad_result_slot(result);
     uint8_t gp = 0, fp = 0;
@@ -1904,7 +1930,7 @@ static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
     for (uint8_t i = 0; i < nargs; i++) {
         is_vas[i] = sig->is_variadic && (i >= sig->num_params);
         if (!is_vas[i] && i < sig->num_params) {
-            ptys[i] = sig->param_types[i];
+            ptys[i] = g_cf.param_types[sig->param_offset + i];
         } else {
             ptys[i] = promote_vararg(args[i].type);
         }
@@ -2355,7 +2381,8 @@ static LVal va_member(uint16_t list, uint32_t off, uint8_t type) {
 static void start_va_list(LVal lv) {
     unsigned gp = 0, fp = 0;
     for (uint8_t i = 0; i < s_cur_core->num_params; i++) {
-        if (ty_is_float(s_cur_core->param_types[i]) || ty_is_quad(s_cur_core->param_types[i])) fp++;
+        CType type = g_cf.param_types[s_cur_core->param_offset + i];
+        if (ty_is_float(type) || ty_is_quad(type)) fp++;
         else gp++;
     }
     unsigned on_stack = (gp > 8 ? gp - 8 : 0) + (fp > 8 ? fp - 8 : 0);
@@ -2764,7 +2791,7 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
         uint16_t coerced[MAX_CALL_ARGS];
         CType    ptys[MAX_CALL_ARGS];
         for (uint8_t i = 0; i < nargs; i++) {
-            ptys[i]    = i < cal->num_params ? cal->param_types[i] : promote_vararg(args[i].type);
+            ptys[i] = i < cal->num_params ? g_cf.param_types[cal->param_offset + i] : promote_vararg(args[i].type);
             coerced[i] = coerce_wire(args[i].wire, args[i].type, ptys[i]);
         }
         uint16_t quad = quad_result_slot(cal->ret_type);
@@ -2817,7 +2844,7 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
     for (uint8_t i = 0; i < nargs; i++) {
         is_vas[i] = ef->is_variadic && (i >= ef->num_params);
         if (!is_vas[i] && i < ef->num_params) {
-            ptys[i] = ef->param_types[i];
+            ptys[i] = g_cf.param_types[ef->param_offset + i];
         } else {
             ptys[i] = promote_vararg(args[i].type);
         }
@@ -3975,6 +4002,7 @@ static void synth_local_decl(void) {
                     sym_index_add(SYM_EXTERN, eid, name);
                 }
                 g_cf.externs[eid].ret_type   = sig.ret_type;
+                g_cf.externs[eid].param_offset = sig.param_offset;
                 g_cf.externs[eid].num_params = sig.num_params;
                 g_cf.externs[eid].is_variadic = sig.is_variadic;
                 g_cf.externs[eid].visibility = merge_visibility(g_cf.externs[eid].visibility, attrs.visibility);
@@ -3982,8 +4010,6 @@ static void synth_local_decl(void) {
                     int cid = find_symbol(SYM_CORE, name);
                     if (cid >= 0) g_cf.cores[cid].no_inline = true;
                 }
-                memcpy(g_cf.externs[eid].param_types, sig.param_types,
-                       sig.num_params * sizeof(sig.param_types[0]));
                 return;
             }
             parse_array_dimensions(&ty, false);
@@ -4469,11 +4495,12 @@ static int par_get_extern_id(void) {
     ef->ret_type    = make_type(TY_VOID);
     ef->num_params  = 4;
     ef->is_variadic = 0;
-    ef->param_types[0] = make_type(TY_I64);            /* body code pointer */
-    ef->param_types[1] = make_type(TY_I32);            /* nchunks */
-    ef->param_types[2] = make_type(TY_VOID);           /* ctx pointer */
-    ef->param_types[2].ptr_depth = 1;
-    ef->param_types[3] = make_type(TY_I64);            /* trip estimate */
+    ef->param_offset = reserve_param_types(ef->num_params);
+    CType *params = g_cf.param_types + ef->param_offset;
+    params[0] = make_type(TY_I64);            /* body code pointer */
+    params[1] = make_type(TY_I32);            /* nchunks */
+    params[2] = ptr_to(make_type(TY_VOID));  /* ctx pointer */
+    params[3] = make_type(TY_I64);            /* trip estimate */
     ef->resolved_addr  = NULL;
     return eid;
 }
@@ -4679,10 +4706,11 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     sym_index_add(SYM_CORE, cid, cf_str_cstr(pc->name));
     pc->ret_type   = make_type(TY_I64);
     pc->num_params = 3;
-    pc->param_types[0] = make_type(TY_I64);
-    pc->param_types[1] = make_type(TY_I64);
-    pc->param_types[2] = make_type(TY_VOID);
-    pc->param_types[2].ptr_depth = 1;
+    pc->param_offset = reserve_param_types(pc->num_params);
+    CType *params = g_cf.param_types + pc->param_offset;
+    params[0] = make_type(TY_I64);
+    params[1] = make_type(TY_I64);
+    params[2] = ptr_to(make_type(TY_VOID));
     pc->is_defined = 1;
     pc->is_static  = 1;
 
@@ -5833,7 +5861,7 @@ static void synth_stmt_value(ExprVal *value) {
                 CType ptypes[MAX_CALL_ARGS];
                 for (uint16_t i = 0; i < nargs; i++) {
                     CType pty = (i < s_cur_core->num_params)
-                                ? s_cur_core->param_types[i] : promote_vararg(args[i].type);
+                                ? g_cf.param_types[s_cur_core->param_offset + i] : promote_vararg(args[i].type);
                     ptypes[i] = pty;
                     coerced[i] = coerce_wire(args[i].wire, args[i].type, pty);
                 }
@@ -7636,6 +7664,8 @@ void cf_synth_program(void) {
     memset(s_func_name_literal, 0, sizeof(s_func_name_literal));
     s_enum_count       = 0;
     s_func_body_count  = 0;
+    s_param_type_count = 0;
+    s_body_param_count = 0;
     s_object_ir_used   = 0;
     s_object_ir_next   = 0;
     s_glob_init_count  = 0;
@@ -7691,7 +7721,6 @@ void cf_synth_program(void) {
             CfStr pnames[MAX_CALL_ARGS];
             FnSig sig = parse_fn_parameters(ty, pnames);
             ty = sig.ret_type;
-            const CType *ptypes = sig.param_types;
             uint8_t nparams = sig.num_params;
             bool is_va = sig.is_variadic;
             parse_attributes(&attrs);
@@ -7712,6 +7741,7 @@ void cf_synth_program(void) {
                     memset(ef, 0, sizeof(*ef));
                     cf_str_terminate(ef->name, name);
                     ef->ret_type    = ty;
+                    ef->param_offset = sig.param_offset;
                     ef->num_params  = nparams;
                     ef->is_variadic = is_va ? 1 : 0;
                     ef->visibility = visibility;
@@ -7720,7 +7750,6 @@ void cf_synth_program(void) {
                         int cid = find_symbol(SYM_CORE, name);
                         if (cid >= 0) g_cf.cores[cid].no_inline = true;
                     }
-                    for (uint8_t i = 0; i < nparams; i++) ef->param_types[i] = ptypes[i];
                 } else {
                     /* Forward declaration of internal function */
                     int cid = find_symbol(SYM_CORE, name);
@@ -7732,10 +7761,10 @@ void cf_synth_program(void) {
                         cf_str_terminate(c->name, name);
                         sym_index_add(SYM_CORE, cid, name);
                         c->ret_type    = ty;
+                        c->param_offset = sig.param_offset;
                         c->num_params  = nparams;
                         c->is_variadic = is_va ? 1 : 0;
                         c->is_static   = 1;
-                        for (uint8_t i = 0; i < nparams; i++) c->param_types[i] = ptypes[i];
                     }
                     g_cf.cores[cid].no_inline |= attrs.no_inline;
                 }
@@ -7756,13 +7785,14 @@ void cf_synth_program(void) {
                 memset(c, 0, sizeof(*c));
                 cf_str_terminate(c->name, name);
                 c->ret_type    = ty;
+                c->param_offset = sig.param_offset;
+                c->body_param_offset = save_body_params(pnames, nparams);
                 c->num_params  = nparams;
                 c->is_variadic = is_va ? 1 : 0;
                 c->is_defined  = 1;
                 c->is_static  = internal;
                 c->visibility = visibility;
                 c->no_inline = no_inline;
-                for (uint8_t i = 0; i < nparams; i++) c->param_types[i] = ptypes[i];
 
                 if (cf_str_eq(name, CF_STR_LIT("main")) || cf_str_eq(name, CF_STR_LIT("kmain"))) {
                     g_cf.main_core_id = cid;
@@ -7773,7 +7803,6 @@ void cf_synth_program(void) {
                 fb->body_tok = s_pos;
                 fb->reachable = false;
                 fb->ir_count = 0;
-                memcpy(fb->param_names, pnames, nparams * sizeof(pnames[0]));
 
                 /* Skip balanced { ... } body */
                 int depth = 0;
@@ -7910,8 +7939,8 @@ void cf_synth_program(void) {
             cf_str_terminate(ef->name, symbol_name(SYM_CORE, i));
             sym_index_add(SYM_EXTERN, eid, symbol_name(SYM_CORE, i));
             ef->ret_type   = g_cf.cores[i].ret_type;
+            ef->param_offset = g_cf.cores[i].param_offset;
             ef->num_params = g_cf.cores[i].num_params;
-            for (uint8_t p = 0; p < ef->num_params; p++) ef->param_types[p] = g_cf.cores[i].param_types[p];
         }
     }
     /* ---- Pass B: Synthesize every defined IP Core ---- */
@@ -7944,7 +7973,8 @@ void cf_synth_program(void) {
 
         /* Allocate Flip-Flops for parameters (and spill to stack if &param taken) */
         for (uint8_t p = 0; p < s_cur_core->num_params; p++) {
-            CType pty = s_cur_core->param_types[p];
+            CType pty = g_cf.param_types[s_cur_core->param_offset + p];
+            FunctionParam *param = &g_cf.body_params[s_cur_core->body_param_offset + p];
             uint16_t slot = s_cur_core->num_locals++;
             bool is_fp = ty_is_float(pty);
             s_cur_core->flop_is_fp[slot]     = is_fp ? 1 : 0;
@@ -7952,7 +7982,7 @@ void cf_synth_program(void) {
             if (!ty_is_quad(pty)) cf_flop_count(s_cur_core, is_fp);
 
             LocalVar *lv = &s_locals[s_local_count++];
-            lv->name = fb->param_names[p];
+            lv->name = param->name;
             lv->type        = pty;
             lv->scope_depth = 0;
             lv->global_idx  = -1;
@@ -7960,7 +7990,7 @@ void cf_synth_program(void) {
             if (ty_is_quad(pty)) {
                 lv->on_stack = 1;
                 lv->stack_off = reserve_local_storage(pty, 0);
-                s_cur_core->quad_param_off[p] = lv->stack_off;
+                param->quad_offset = lv->stack_off;
             } else if (atomic_object(pty) || is_escaped_name(lv->name) || ty_is_struct(pty)) {
                 /* Struct params are passed as the address of the caller's object;
                  * give the callee its own memory copy so field access and writes

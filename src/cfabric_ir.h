@@ -501,10 +501,15 @@ enum AtomicOrder {
 
 typedef struct {
     CType   ret_type;
-    CType   param_types[MAX_CALL_ARGS];
+    uint32_t param_offset;
     uint8_t num_params;
     uint8_t is_variadic;
 } FnSig;
+
+typedef struct {
+    CfStr    name;
+    uint32_t quad_offset; /* Stack offset for a binary128 parameter. */
+} FunctionParam;
 
 static inline bool ty_is_float(CType t) {
     return t.ptr_depth == 0 && !t.is_array && (t.base == TY_F32 || t.base == TY_F64);
@@ -582,7 +587,7 @@ enum VaArea { VA_STACK, VA_GR_TOP, VA_VR_TOP };
 typedef struct {
     char     name[CF_IDENT_SIZE];
     CType    ret_type;          /* is_var: the variable's type */
-    CType    param_types[MAX_CALL_ARGS];
+    uint32_t param_offset;
     uint8_t  num_params;
     uint8_t  is_variadic;
     uint8_t  is_var;            /* 1 = extern *variable*, 0 = function */
@@ -599,7 +604,8 @@ typedef struct {
 typedef struct {
     char     name[CF_IDENT_SIZE];
     CType    ret_type;
-    CType    param_types[MAX_CALL_ARGS];
+    uint32_t param_offset;
+    uint32_t body_param_offset;
     uint8_t  num_params;
     uint8_t  is_defined;
     uint8_t  has_calls;
@@ -617,7 +623,6 @@ typedef struct {
     bool     no_inline;
     uint32_t local_mem_bytes;  /* Stack bytes for &local, local arrays & structs */
     bool     dynamic_stack;
-    uint32_t quad_param_off[MAX_CALL_ARGS];
     uint32_t jit_offset;       /* Byte offset of prologue in jit_buf */
     uint32_t body_offset;      /* Byte offset right after prologue for tail-call */
     /* Per-slot FP/F32 metadata & PnR-assigned Flip-Flop physical locations */
@@ -672,6 +677,9 @@ typedef struct {
     uint32_t  struct_count;
     FnSig    *fn_sigs;
     uint32_t  fn_sig_count;
+    /* Translation-unit pools. Offsets survive growth while parsing. */
+    CType         *param_types;
+    FunctionParam *body_params;
     GlobalVar globals[MAX_GLOBALS];
     uint32_t  global_count;
     uint32_t  data_used;
@@ -751,7 +759,7 @@ static inline bool cf_uses_arm_quad(void) {
 static inline bool cf_core_has_quad_abi(const IPCore *core) {
     if (ty_is_quad(core->ret_type)) return true;
     for (uint8_t p = 0; p < core->num_params; p++) {
-        if (ty_is_quad(core->param_types[p])) return true;
+        if (ty_is_quad(g_cf.param_types[core->param_offset + p])) return true;
     }
     return false;
 }
