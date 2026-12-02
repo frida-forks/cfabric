@@ -141,6 +141,17 @@ def differential_cases():
         }
     """
 
+    out["hexadecimal_floating_literals"] = """
+        #define p63 9
+        static double high = 0x1p63;
+        static float fraction = 0X.Ap-3F;
+        static long double wide = 0x1.8P+1L;
+        int main(void) {
+            return high != 9223372036854775808.0 || fraction != 0.078125f ||
+                   wide != 3.0L || 0x20e5 != 8421 || 0x1.ep+2 != 7.5;
+        }
+    """
+
     out["dynamic_stack_allocations"] = """
         #if defined(__aarch64__)
         #include <alloca.h>

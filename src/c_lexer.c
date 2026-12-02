@@ -3111,24 +3111,26 @@ void cf_lex_and_preprocess(const char *src) {
         if (isdigit((unsigned char)*p) || (*p == '.' && isdigit((unsigned char)p[1]))) {
             const char *st = p;
             bool is_float = false;
-            if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
-                p += 2;
-                while (isxdigit((unsigned char)*p)) p++;
-            } else if (p[0] == '0' && (p[1] == 'b' || p[1] == 'B')) {
+            bool hex = p[0] == '0' && (p[1] == 'x' || p[1] == 'X');
+            if (p[0] == '0' && (p[1] == 'b' || p[1] == 'B')) {
                 p += 2;
                 while (*p == '0' || *p == '1') p++;
             } else {
-                while (isdigit((unsigned char)*p)) p++;
+                if (hex) p += 2;
+                while (hex ? isxdigit((unsigned char)*p) : isdigit((unsigned char)*p)) p++;
                 if (*p == '.') {
                     is_float = true;
                     p++;
-                    while (isdigit((unsigned char)*p)) p++;
+                    while (hex ? isxdigit((unsigned char)*p) : isdigit((unsigned char)*p)) p++;
                 }
-                if (*p == 'e' || *p == 'E') {
+                if (hex ? (*p == 'p' || *p == 'P') : (*p == 'e' || *p == 'E')) {
                     is_float = true;
                     p++;
                     if (*p == '+' || *p == '-') p++;
+                    if (!isdigit((unsigned char)*p)) cf_die((int)line, "expected digits in floating exponent");
                     while (isdigit((unsigned char)*p)) p++;
+                } else if (hex && is_float) {
+                    cf_die((int)line, "hexadecimal floating literal requires a binary exponent");
                 }
             }
             if (is_float) {
@@ -3139,14 +3141,9 @@ void cf_lex_and_preprocess(const char *src) {
                     p++;
                     continue;
                 }
-                uint16_t is_f32 = 0;
-                double dv = strtod(st, NULL);
-                if (*p == 'f' || *p == 'F') {
-                    is_f32 = 1;
-                    p++;
-                } else if (*p == 'l' || *p == 'L') {
-                    p++;
-                }
+                uint16_t is_f32 = *p == 'f' || *p == 'F';
+                double dv = is_f32 ? (double)strtof(st, NULL) : strtod(st, NULL);
+                if (is_f32 || *p == 'l' || *p == 'L') p++;
                 int64_t bits = 0;
                 memcpy(&bits, &dv, sizeof(double));
                 emit_tok(TOK_FLOAT, is_f32, line, bits);
