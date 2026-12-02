@@ -38,6 +38,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -203,7 +204,7 @@ static void macro_index_insert(uint32_t idx) {
 }
 enum {
     VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_IOCTL, VH_GRP,
-    VH_NETDB, VH_NET_IF, VH_SIGSET, VH_POLL, VH_PTRACE, VH_COUNT
+    VH_NETDB, VH_NET_IF, VH_SIGSET, VH_POLL, VH_PTRACE, VH_UIO, VH_COUNT
 };
 static uint8_t  s_vhdr_seen[VH_COUNT]; /* prevent duplicate virtual header injection */
 
@@ -1534,6 +1535,15 @@ static bool inject_virtual_header(CfStr hdr) {
             HostField zone[] = { HOST_FIELD(timezone, tz_minuteswest), HOST_FIELD(timezone, tz_dsttime) };
             EMIT_HOST_STRUCT(timezone, zone);
             pp_emit_str("extern int gettimeofday(struct timeval *, void *);\n");
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("sys/uio.h"))) {
+        if (!s_vhdr_seen[VH_UIO]) {
+            s_vhdr_seen[VH_UIO] = 1;
+            inject_sys_types();
+            HostField fields[] = { HOST_TYPED(iovec, iov_base, void *), HOST_TYPED(iovec, iov_len, size_t) };
+            EMIT_HOST_STRUCT(iovec, fields);
+            pp_emit_str("extern ssize_t readv(int, const struct iovec *, int);\n"
+                        "extern ssize_t writev(int, const struct iovec *, int);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/ioctl.h"))) {
         if (!s_vhdr_seen[VH_IOCTL]) {
