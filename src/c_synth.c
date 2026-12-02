@@ -1754,8 +1754,7 @@ static ExprVal synth_va_call(CfStr name, uint32_t line) {
     return (ExprVal){emit_const_int(0), make_type(TY_VOID)};
 }
 
-static int parse_atomic_order(uint8_t op, uint32_t line) {
-    expect_tok(TOK_COMMA, "',' before atomic memory order");
+static int synth_atomic_order(uint8_t op, uint32_t line) {
     ExprVal ordering = synth_assign();
     const Node *n = &g_cf.nodes[ordering.wire];
     if (n->op != OP_CONST || (n->flags & FLAG_FLOAT)) return ATOMIC_SEQ_CST;
@@ -1765,6 +1764,11 @@ static int parse_atomic_order(uint8_t op, uint32_t line) {
         (op == OP_ATOMIC_ST && order != ATOMIC_RELAXED && order != ATOMIC_RELEASE && order != ATOMIC_SEQ_CST))
         cf_die((int)line, "invalid atomic memory order");
     return (int)order;
+}
+
+static int parse_atomic_order(uint8_t op, uint32_t line) {
+    expect_tok(TOK_COMMA, "',' before atomic memory order");
+    return synth_atomic_order(op, line);
 }
 
 static CType atomic_builtin_type(CType pointer, uint32_t line) {
@@ -1797,6 +1801,10 @@ static ExprVal synth_atomic_builtin(uint8_t op, enum AtomicRmw rmw, uint32_t lin
     expect_tok(TOK_RPAREN, "')' after atomic operation");
     if (op == OP_ATOMIC_RMW) order |= (int)rmw << ATOMIC_ORDER_BITS;
     uint16_t wire = emit_atomic(op, type, pointer.wire, value, order);
+    if (rmw == ATOMIC_RMW_ADD_FETCH) {
+        wire = emit_node(OP_ADD, FLAG_PURE, 0, wire, value, WIRE_NONE, 0);
+        wire = coerce_wire(wire, make_type(TY_I64), type);
+    }
     return (ExprVal){wire, op == OP_ATOMIC_ST ? make_type(TY_VOID) : type};
 }
 
@@ -1892,6 +1900,17 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
         cf_str_eq(name, CF_STR_LIT("va_end")) || cf_str_eq(name, CF_STR_LIT("va_copy")))
         return synth_va_call(name, line);
 
+    if (cf_str_eq(name, CF_STR_LIT("__atomic_add_fetch")))
+        return synth_atomic_builtin(OP_ATOMIC_ADD, ATOMIC_RMW_ADD_FETCH, line);
+    if (cf_str_eq(name, CF_STR_LIT("__atomic_thread_fence"))) {
+        if (g_cf.target_arch != ARCH_ARM64 || (g_cf.cli_flags & CLI_VERILOG))
+            cf_die((int)line, "atomic thread fence requires ARM64");
+        int order = synth_atomic_order(OP_ATOMIC_FENCE, line);
+        expect_tok(TOK_RPAREN, "')' after atomic thread fence");
+        if (order != ATOMIC_RELAXED)
+            emit_node(OP_ATOMIC_FENCE, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, order);
+        return (ExprVal){WIRE_NONE, make_type(TY_VOID)};
+    }
     if (cf_str_eq(name, CF_STR_LIT("__atomic_fetch_add")))
         return synth_atomic_builtin(OP_ATOMIC_ADD, ATOMIC_RMW_ADD, line);
     if (cf_str_eq(name, CF_STR_LIT("__atomic_fetch_sub")))
