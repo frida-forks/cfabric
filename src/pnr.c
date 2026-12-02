@@ -16,6 +16,11 @@
 #include <string.h>
 
 static uint32_t s_last_use[MAX_NODES];
+static uint32_t s_first_use[MAX_NODES];
+static uint32_t s_first_flop_write[MAX_NODES];
+static uint8_t  s_arm_other_use[MAX_NODES];
+static uint32_t s_last_hot_branch[MAX_LABELS];
+
 static uint32_t s_call_pref[MAX_NODES];
 static uint8_t  s_in_call_loop[MAX_NODES];
 static uint8_t  s_loop_depth[MAX_NODES];
@@ -131,13 +136,19 @@ static bool pnr_reg_free_for_slot(const IPCore *core, uint8_t reg,
     return true;
 }
 
+static inline void pnr_note_use(uint16_t wire, uint32_t user) {
+    if (s_first_use[wire] == wire) s_first_use[wire] = user;
+    s_last_use[wire] = user;
+}
+
 static void pnr_one_core(IPCore *core, int target_arch) {
     uint32_t start    = core->start_node;
     uint32_t end      = core->end_node;
     uint32_t main_end = (core->cold_start > start && core->cold_start < end)
                         ? core->cold_start : end;
 
-    /* Step 1: Compute last_use[], call_prefix[], loop_depth[], and label positions */
+    /* Step 1: Compute last use, call prefixes, and label positions. */
+    bool arm = target_arch == ARCH_ARM64;
     uint32_t call_cnt = 0;
     core->has_calls        = 0;
     core->num_extra_flops  = 0;
@@ -145,15 +156,34 @@ static void pnr_one_core(IPCore *core, int target_arch) {
 
     for (uint32_t i = start; i < end; i++) {
         s_last_use[i]     = i;
+        s_first_use[i]    = i;
+        s_first_flop_write[i] = 0;
+        if (arm) s_arm_other_use[i] = 0;
         s_in_call_loop[i] = 0;
         s_loop_depth[i]   = 0;
         s_cold_origin[i]  = i;
         Node *n = &g_cf.nodes[i];
         if (!(n->flags & FLAG_DEAD)) {
-            if (n->in0 != WIRE_NONE) s_last_use[n->in0] = i;
-            if (n->in1 != WIRE_NONE) s_last_use[n->in1] = i;
-            if (n->in2 != WIRE_NONE) s_last_use[n->in2] = i;
-            if (n->op == OP_LABEL) s_lbl_node[n->imm] = i;
+            if (n->in0 != WIRE_NONE) {
+                pnr_note_use(n->in0, i);
+                if (arm) s_arm_other_use[n->in0] = 1;
+            }
+            if (n->in1 != WIRE_NONE) {
+                pnr_note_use(n->in1, i);
+                if (arm) s_arm_other_use[n->in1] = 1;
+            }
+            if (n->in2 != WIRE_NONE) {
+                pnr_note_use(n->in2, i);
+                if (arm && (n->op != OP_MEM_ST || MEM_AUX_KIND(n->aux) == MEM_F32 ||
+                                               MEM_AUX_KIND(n->aux) == MEM_F64))
+                    s_arm_other_use[n->in2] = 1;
+            }
+            if (n->op == OP_FFLOP_WR && n->in0 < i && !s_first_flop_write[n->in0])
+                s_first_flop_write[n->in0] = i;
+            if (n->op == OP_LABEL) {
+                s_lbl_node[n->imm] = i;
+                s_last_hot_branch[n->imm] = 0;
+            }
             if (n->op == OP_CORE_CALL || n->op == OP_EXTERN_CALL || n->op == OP_CALL_IND || n->op == OP_TLS_ADDR) {
                 call_cnt++;
                 core->has_calls = 1;
@@ -167,6 +197,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         Node *n = &g_cf.nodes[i];
         if (!(n->flags & FLAG_DEAD) && is_branch_op(n->op)) {
             uint32_t target = s_lbl_node[n->imm];
+            s_last_hot_branch[n->imm] = i;
             if (target >= start && target < i) {
                 bool loop_has_call = (s_call_pref[i] > s_call_pref[target]);
                 for (uint32_t k = target; k <= i; k++) {
@@ -676,8 +707,16 @@ static void pnr_one_core(IPCore *core, int target_arch) {
 
     uint16_t num_spills = 0;
 
-    /* Step 4: Linear-scan register allocation & Flip-Flop pinning/coalescing */
+    /* Step 4: Linear-scan register allocation and coalescing. The latest
+     * end of a previously assigned wire answers register conflicts in O(1). */
+    uint32_t live_until[64] = {0};
     for (uint32_t i = start; i < end; i++) {
+        if (i > start) {
+            const Node *previous = &g_cf.nodes[i - 1];
+            uint8_t reg = previous->reg;
+            if (!(previous->flags & FLAG_DEAD) && reg < 64 && s_last_use[i - 1] > live_until[reg])
+                live_until[reg] = s_last_use[i - 1];
+        }
         Node *n = &g_cf.nodes[i];
         if ((n->flags & FLAG_DEAD) || !op_produces_value(n->op)) continue;
 
@@ -710,65 +749,32 @@ static void pnr_one_core(IPCore *core, int target_arch) {
          * Handles single-use FFLOP_WR, multi-use rotated loops (i+1 -> FFLOP_WR + BR_CMP_IMM),
          * AND 2-address unary-chain coalescing on x86-64 (e.g. MUL -> ASR_IMM -> FFLOP_WR)! */
         if (end_use > i) {
-            int coal_slot = -1;
-            uint32_t coal_wr_idx = 0;
+            uint32_t coal_wr_idx = s_first_flop_write[i];
             uint32_t coal_end = end_use;
-            for (uint32_t k = i + 1; k <= end_use; k++) {
-                Node *kn = &g_cf.nodes[k];
-                if (!(kn->flags & FLAG_DEAD) && kn->op == OP_FFLOP_WR && kn->in0 == i) {
-                    coal_slot = kn->imm;
-                    coal_wr_idx = k;
-                    break;
-                }
-            }
-            if (coal_slot < 0 && target_arch == ARCH_X64 && !is_fp) {
-                /* 2-address x86-64: if i's sole user is a unary/imm op (e.g. ASR_IMM/ADD_IMM)
-                 * that feeds FFLOP_WR(slot), coalesce i directly into slot's register! */
+            int coal_slot = coal_wr_idx ? g_cf.nodes[coal_wr_idx].imm : -1;
+            if (coal_slot < 0 && target_arch == ARCH_X64 && !is_fp && s_first_use[i] == end_use) {
+                /* Coalesce through a sole unary/imm user on 2-address x86-64. */
                 const Node *un = &g_cf.nodes[end_use];
-                if (!(un->flags & FLAG_DEAD) && un->in0 == i && un->in1 == WIRE_NONE &&
+                uint32_t write = s_first_flop_write[end_use];
+                if (write && un->in0 == i && un->in1 == WIRE_NONE &&
                     (un->op == OP_ASR_IMM || un->op == OP_LSR_IMM || un->op == OP_SHL_IMM ||
                      un->op == OP_ADD_IMM || un->op == OP_SUB_IMM || un->op == OP_AND_IMM ||
                      un->op == OP_SXTW)) {
-                    bool single = true;
-                    for (uint32_t k = i + 1; k < end_use; k++) {
-                        const Node *kn = &g_cf.nodes[k];
-                        if (!(kn->flags & FLAG_DEAD) &&
-                            (kn->in0 == i || kn->in1 == i || kn->in2 == i)) {
-                            single = false; break;
-                        }
-                    }
-                    if (single && s_last_use[end_use] > end_use) {
-                        for (uint32_t k = end_use + 1; k <= s_last_use[end_use]; k++) {
-                            const Node *kn = &g_cf.nodes[k];
-                            if (!(kn->flags & FLAG_DEAD) && kn->op == OP_FFLOP_WR && kn->in0 == end_use) {
-                                coal_slot   = kn->imm;
-                                coal_wr_idx = k;
-                                coal_end    = s_last_use[end_use];
-                                break;
-                            }
-                        }
-                    }
+                    coal_slot = g_cf.nodes[write].imm;
+                    coal_wr_idx = write;
+                    coal_end = s_last_use[end_use];
                 }
             }
             if (coal_slot >= 0 && (core->slots[coal_slot].is_fp != 0) == is_fp) {
                 uint8_t preg = core->slots[coal_slot].phys;
                 if (preg != REG_SPILLED && preg != REG_NONE) {
-                    bool safe = true;
+                    bool safe = live_until[preg] <= i;
                     /* Never coalesce across a call into a caller-saved register! */
                     if (s_call_pref[coal_end] > s_call_pref[i] &&
                         !(target_arch == ARCH_ARM64 || target_arch == ARCH_RV64 ||
                           (!REG_IS_FP(preg) && (core->used_callee_mask & (1u << preg))))) {
                         safe = false;
                     }
-                    for (uint32_t k = start; safe && k < i; k++) {
-                        Node *kn = &g_cf.nodes[k];
-                        if (!(kn->flags & FLAG_DEAD) && kn->reg == preg && s_last_use[k] > i) {
-                            safe = false;
-                            break;
-                        }
-                    }
-                    /* Also ensure preg is not an input of i if coal_end > end_use? Wait:
-                     * i reading preg and writing preg is safe for unary/binary ops (in0/in1 read before write). */
                     /* Between i+1..coal_end: allow only the single FFLOP_WR at coal_wr_idx,
                      * and no other read/write of coal_slot or control flow before coal_end. */
                     for (uint32_t k = i + 1; safe && k <= coal_end; k++) {
@@ -858,4 +864,13 @@ void cf_pnr_allocate(int target_arch) {
         IPCore *core = &g_cf.cores[c];
         if (cf_core_has_body(core)) pnr_one_core(core, target_arch);
     }
+}
+
+/* The emitters use the same live operands and back-edges as PnR. */
+bool cf_pnr_is_loop_header(uint32_t label, uint32_t position) {
+    return s_last_hot_branch[label] > position;
+}
+
+bool cf_pnr_arm_int_store_only(uint32_t wire) {
+    return s_last_use[wire] > wire && !s_arm_other_use[wire];
 }

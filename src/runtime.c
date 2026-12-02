@@ -803,10 +803,23 @@ int cf_compile_pipeline(const char *src) {
     if (trace_step) fprintf(stderr, "[step] lex\n");
     cf_lex_and_preprocess(src);
     int64_t t_lex = cf_now_ns();
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+    if (cf_batches_object_ir()) cf_arm64_object_pipeline_begin(trace_phase);
+#endif
     if (trace_step) fprintf(stderr, "[step] synth\n");
     cf_synth_program();
     int64_t t_synth = cf_now_ns();
     if (cf_batches_object_ir()) {
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+        if (cf_arm64_object_pipeline_finish()) {
+            g_cf.compile_ns = cf_now_ns() - t0;
+            if (trace_phase)
+                fprintf(stderr, "[phase] lex %.2f synth %.2f backend wait and merge %.2f ms\n",
+                        (double)(t_lex - t0) / 1e6, (double)(t_synth - t_lex) / 1e6,
+                        (double)(g_cf.compile_ns - (t_synth - t0)) / 1e6);
+            return 0;
+        }
+#endif
         cf_fabric_write_enable();
         cf_arm64_emit_start();
         int64_t opt_ns = 0, pnr_ns = 0, emit_ns = 0;

@@ -233,7 +233,9 @@ translation units and runs the linked program in the JIT.
 On ARM64, `-c` writes a position-independent object, in Mach-O format on macOS
 and ELF format on Linux. On macOS, CFabric writes the object directly and
 uses the system linker for executable and shared library output. `-fPIC`
-defines `__PIC__` and `__pic__`.
+defines `__PIC__` and `__pic__`. For large native sources, code generation can
+overlap parsing in up to four worker processes. Set `CF_OBJECT_JOBS=1` for
+serial compilation or choose a worker limit from 2 to 4.
 
 ```sh
 ./cfabric -c -fPIC library.c -o library.o

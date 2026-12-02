@@ -926,11 +926,19 @@ uint32_t cf_type_size(CType t);
 uint32_t cf_type_align(CType t);
 void     cf_opt_netlist(void);
 void     cf_pnr_allocate(int target_arch);
+bool     cf_pnr_is_loop_header(uint32_t label, uint32_t position);
+bool     cf_pnr_arm_int_store_only(uint32_t wire);
 
 void     cf_bitstream_emit_arm64(void);
 void     cf_arm64_emit_start(void);
 void     cf_arm64_emit_batch(void);
 void     cf_arm64_emit_finish(void);
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+void     cf_seek_object_batch(uint32_t start);
+void     cf_arm64_object_pipeline_begin(bool trace);
+void     cf_arm64_object_pipeline_body(uint32_t index, uint32_t nodes);
+bool     cf_arm64_object_pipeline_finish(void);
+#endif
 bool     cf_load_object_batch(void);
 bool     cf_arm64_write_hosted_asm(FILE *out);
 bool     cf_arm64_write_macho(FILE *out);

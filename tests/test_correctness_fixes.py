@@ -88,6 +88,31 @@ def differential_cases():
         }
     """
 
+    nlocals = 24
+    locals_decl = "; ".join(f"int n{i} = {i}" for i in range(nlocals))
+    locals_sum = " + ".join(f"n{i}" for i in range(nlocals))
+    out["indexed_local_shadowing"] = f"""
+        #include <stdio.h>
+        int main(void) {{
+            {locals_decl};
+            int value = 5, result = 0;
+            {{
+                int value = 11;
+                {{
+                    int value = 13;
+                    result += value;
+                }}
+                result += value;
+            }}
+            {{
+                int value = 17;
+                result += value;
+            }}
+            printf("%d %d %d\\n", result, value, {locals_sum});
+            return 0;
+        }}
+    """
+
     out["call_and_subscript_assignment"] = r"""
         #include <stdio.h>
         typedef struct { int value; } Entry;

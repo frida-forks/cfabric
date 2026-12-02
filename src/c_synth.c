@@ -76,11 +76,19 @@ static IPCore  *s_cur_core;
 /* Stack-resident bindings do not consume Flip-Flop slots. Keep stable
  * addresses for the local table while nested initializer expressions parse. */
 #define MAX_LOCAL_BINDINGS 8192u
-static uint16_t s_local_keys[MAX_LOCAL_BINDINGS];
+#define LOCAL_BUCKETS (2u * MAX_LOCAL_BINDINGS)
+static uint16_t s_local_heads[LOCAL_BUCKETS]; /* binding index plus one */
+static uint16_t s_local_chain[MAX_LOCAL_BINDINGS];
+static uint16_t s_local_buckets[MAX_LOCAL_BINDINGS];
+static uint32_t s_indexed_locals;
 static CfStr    s_local_names[MAX_LOCAL_BINDINGS];
 static LocalVar s_locals[MAX_LOCAL_BINDINGS];
 static uint32_t s_local_count;
 static CfStr    s_escaped_names[MAX_LOCAL_BINDINGS];
+/* Reuse the table between bodies without clearing every bucket on small C. */
+#define ESCAPED_BUCKETS (2u * MAX_LOCAL_BINDINGS)
+static uint16_t s_escaped_index[ESCAPED_BUCKETS];
+static uint16_t s_escaped_buckets[MAX_LOCAL_BINDINGS];
 static uint32_t s_escaped_count;
 
 /* Straight-line SSA wire cache for Flip-Flops */
@@ -267,63 +275,71 @@ static RecordMember require_field(const StructDef *sd, CfStr name) {
     return member;
 }
 
-static inline uint16_t local_name_key(CfStr name) {
-    uint32_t tail = 0;
-    if (name.len >= sizeof(tail)) {
-        memcpy(&tail, name.ptr + name.len - sizeof(tail), sizeof(tail));
-    } else if (name.len) {
-        tail = ((uint32_t)(uint8_t)name.ptr[0] << 16) |
-               ((uint32_t)(uint8_t)name.ptr[name.len / 2] << 8) | (uint8_t)name.ptr[name.len - 1];
+/* Block exit and speculative parsing can rewind s_local_count. Synchronize
+ * the index before a lookup or before reusing a rewound binding slot. */
+static void sync_local_index(uint32_t count) {
+    while (s_indexed_locals > count) {
+        uint32_t index = --s_indexed_locals;
+        s_local_heads[s_local_buckets[index]] = s_local_chain[index];
     }
-    return (uint16_t)(tail ^ (tail >> 16) ^ (name.len * 257u));
+    while (s_indexed_locals < count) {
+        uint32_t index = s_indexed_locals++;
+        uint32_t bucket = cf_str_hash(s_local_names[index]) & (LOCAL_BUCKETS - 1);
+        s_local_buckets[index] = (uint16_t)bucket;
+        s_local_chain[index] = s_local_heads[bucket];
+        s_local_heads[bucket] = (uint16_t)(index + 1);
+    }
 }
 
 static LocalVar *push_local(CfStr name) {
     unsigned limit = g_cf.allow_buffer_growth ? MAX_LOCAL_BINDINGS : MAX_LOCALS;
     if (s_local_count >= limit) cf_die((int)cur_line(), "too many local variables");
+    if (s_indexed_locals > s_local_count) sync_local_index(s_local_count);
     uint32_t id = s_local_count++;
-    s_local_keys[id] = local_name_key(name);
     s_local_names[id] = name;
     return &s_locals[id];
 }
 
 int cf_synth_find_local(CfStr name) {
-    int i = (int)s_local_count;
-    if (i >= 8) {
-        const uint64_t ones = UINT64_C(0x0001000100010001);
-        const uint64_t high = UINT64_C(0x8000800080008000);
-        uint16_t key = local_name_key(name);
-        uint64_t pattern = key * ones;
-        do {
-            i -= 4;
-            uint64_t keys;
-            memcpy(&keys, s_local_keys + i, sizeof(keys));
-            keys ^= pattern;
-            /* Test four packed keys at once, then check names in scope order. */
-            if ((keys - ones) & ~keys & high) {
-                for (int slot = i + 3; slot >= i; slot--) {
-                    if (s_local_keys[slot] == key && cf_str_eq(s_local_names[slot], name)) return slot;
-                }
-            }
-        } while (i >= 4);
-    }
-    while (i-- > 0) {
-        if (cf_str_eq(s_local_names[i], name)) return i;
+    if (s_local_count >= 16) {
+        if (s_indexed_locals != s_local_count) sync_local_index(s_local_count);
+        uint32_t bucket = cf_str_hash(name) & (LOCAL_BUCKETS - 1);
+        for (uint16_t entry = s_local_heads[bucket]; entry; entry = s_local_chain[entry - 1])
+            if (cf_str_eq(s_local_names[entry - 1], name)) return entry - 1;
+    } else {
+        for (uint32_t i = s_local_count; i; i--)
+            if (cf_str_eq(s_local_names[i - 1], name)) return (int)i - 1;
     }
     return -1;
 }
 
+static uint32_t escaped_name_bucket(CfStr name) {
+    uint32_t bucket = cf_str_hash(name) & (ESCAPED_BUCKETS - 1);
+    while (s_escaped_index[bucket] &&
+           !cf_str_eq(s_escaped_names[s_escaped_index[bucket] - 1], name))
+        bucket = (bucket + 1) & (ESCAPED_BUCKETS - 1);
+    return bucket;
+}
+
 static bool is_escaped_name(CfStr name) {
     /* Conservatively keep locals on the stack if the prescan fills its table. */
-    if (s_escaped_count == MAX_LOCAL_BINDINGS) return true;
-    for (uint32_t i = 0; i < s_escaped_count; i++) {
-        if (cf_str_eq(s_escaped_names[i], name)) return true;
-    }
-    return false;
+    return s_escaped_count == MAX_LOCAL_BINDINGS ||
+           (s_escaped_count && s_escaped_index[escaped_name_bucket(name)] != 0);
 }
 
 static void record_escaped_name(CfStr name) {
-    if (!is_escaped_name(name)) s_escaped_names[s_escaped_count++] = name;
+    if (s_escaped_count == MAX_LOCAL_BINDINGS) return;
+    uint32_t bucket = escaped_name_bucket(name);
+    if (s_escaped_index[bucket]) return;
+    s_escaped_names[s_escaped_count] = name;
+    s_escaped_buckets[s_escaped_count] = (uint16_t)bucket;
+    s_escaped_index[bucket] = (uint16_t)(++s_escaped_count);
+}
+
+static void reset_escaped_names(void) {
+    for (uint32_t i = 0; i < s_escaped_count; i++)
+        s_escaped_index[s_escaped_buckets[i]] = 0;
+    s_escaped_count = 0;
 }
 
 /* ============================================================================
@@ -4344,7 +4360,7 @@ static bool try_synth_unroll_for(uint32_t body_pos, uint32_t body_end,
  * prescan_escaped_locals() is bounded by the function braces, which do not exist
  * around an arbitrary loop body, so the range is explicit here. */
 static void par_prescan_escaped(uint32_t s, uint32_t e) {
-    s_escaped_count = 0;
+    reset_escaped_names();
     for (uint32_t p = s; p + 1 < e; p++) {
         if (g_cf.tokens[p].kind != TOK_AMP) continue;
         if (g_cf.tokens[p + 1].kind != TOK_IDENT) continue;
@@ -6680,7 +6696,7 @@ static bool parens_are_cast(uint32_t close) {
 }
 
 static void prescan_escaped_locals(uint32_t body_tok) {
-    s_escaped_count = 0;
+    reset_escaped_names();
     uint32_t p = body_tok;
     int depth = 0;
     while (g_cf.tokens[p].kind != TOK_EOF) {
@@ -7060,6 +7076,10 @@ static void find_object_bodies(void) {
 /* Keep 16-bit wire indexes local to each function until it is loaded into a
  * batch. Calls, labels and native relocations keep their translation-unit IDs. */
 static void save_object_ir(FuncBodyInfo *body) {
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+    uint32_t body_index = (uint32_t)(body - s_func_bodies);
+    cf_arm64_object_pipeline_body(body_index, g_cf.node_count);
+#endif
     size_t required = s_object_ir_used + g_cf.node_count;
     if (required > s_object_ir_capacity) {
         size_t capacity = s_object_ir_capacity ? s_object_ir_capacity * 2 : 4096;
@@ -7076,6 +7096,12 @@ static void save_object_ir(FuncBodyInfo *body) {
     s_object_ir_used = required;
     g_cf.node_count = 0;
 }
+
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+void cf_seek_object_batch(uint32_t start) {
+    s_object_ir_next = start;
+}
+#endif
 
 bool cf_load_object_batch(void) {
     while (s_object_ir_next < s_func_body_count && !s_func_bodies[s_object_ir_next].ir_count)

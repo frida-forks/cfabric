@@ -12,6 +12,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 enum ArmFixKind {
     AFIX_LBL_B26 = 0,
     AFIX_LBL_COND19,
@@ -200,6 +208,7 @@ static void a_mov64_placeholder(uint32_t rd) {
 }
 
 static void a_reloc(uint32_t rd, enum ArmRelocKind kind, uint32_t target) {
+    if (s_reloc_count == MAX_NODES) cf_die(0, "too many ARM64 relocations");
     s_relocs[s_reloc_count++] = (ArmReloc){s_off, target, (uint8_t)rd, (uint8_t)kind};
 
     /* Reserve the same instruction widths as the linker expressions below.
@@ -727,23 +736,8 @@ static void emit_one_core_arm64(IPCore *core) {
                 }
                 store_fp_dst(n, dd);
             } else {
-                /* Skip materializing integer 0 if exclusively stored via OP_MEM_ST (uses wzr/xzr!) */
-                if (val == 0 && i + 1 < core->end_node) {
-                    bool only_zero_st = true;
-                    bool any_use = false;
-                    for (uint32_t u = i + 1; u < core->end_node; u++) {
-                        const Node *un = &g_cf.nodes[u];
-                        if (un->flags & FLAG_DEAD) continue;
-                        if (un->in0 == i || un->in1 == i) { only_zero_st = false; break; }
-                        if (un->in2 == i) {
-                            any_use = true;
-                            if (un->op != OP_MEM_ST) { only_zero_st = false; break; }
-                            uint8_t mk = MEM_AUX_KIND(un->aux);
-                            if (mk == MEM_F32 || mk == MEM_F64) { only_zero_st = false; break; }
-                        }
-                    }
-                    if (any_use && only_zero_st) break;
-                }
+                /* An integer store can read zero directly from wzr/xzr. */
+                if (val == 0 && cf_pnr_arm_int_store_only(i)) break;
                 uint32_t rd = dst_int_reg(n, 8);
                 a_mov_imm64(rd, val);
                 store_int_dst(n, rd);
@@ -1344,22 +1338,9 @@ static void emit_one_core_arm64(IPCore *core) {
         /* --- Control Flow --- */
         case OP_LABEL:
             /* 16-byte align loop-header labels for optimal Apple Silicon / ARM64 fetch */
-            if (i < (core->cold_start ? core->cold_start : core->end_node)) {
-                bool is_loop_hdr = false;
-                uint32_t scan_end = core->cold_start ? core->cold_start : core->end_node;
-                for (uint32_t b = i + 1; b < scan_end; b++) {
-                    const Node *bn = &g_cf.nodes[b];
-                    if (!(bn->flags & FLAG_DEAD) &&
-                        (bn->op == OP_JMP || bn->op == OP_BRZ || bn->op == OP_BRNZ ||
-                         bn->op == OP_BR_CMP || bn->op == OP_BR_CMP_IMM || bn->op == OP_BR_FCMP) &&
-                        bn->imm == n->imm) {
-                        is_loop_hdr = true;
-                        break;
-                    }
-                }
-                if (is_loop_hdr) {
-                    while ((s_off & 15u) != 0) emit32(0xD503201Fu); /* nop */
-                }
+            if (i < (core->cold_start ? core->cold_start : core->end_node) &&
+                cf_pnr_is_loop_header((uint32_t)n->imm, i)) {
+                while ((s_off & 15u) != 0) emit32(0xD503201Fu); /* nop */
             }
             s_lbl_off[n->imm] = s_off;
             break;
@@ -1751,6 +1732,18 @@ void cf_arm64_emit_batch(void) {
     }
 }
 
+static void patch_arm_branch(const ArmFixup *fixup, uint32_t target) {
+    int32_t delta = ((int32_t)target - (int32_t)fixup->patch_off) >> 2;
+    uint32_t insn;
+    memcpy(&insn, g_cf.jit_buf + fixup->patch_off, 4);
+    if (fixup->kind == AFIX_LBL_COND19 || fixup->kind == AFIX_FP_POOL19) {
+        insn |= ((uint32_t)delta & 0x7FFFFu) << 5;
+    } else {
+        insn |= ((uint32_t)delta & 0x03FFFFFFu);
+    }
+    memcpy(g_cf.jit_buf + fixup->patch_off, &insn, 4);
+}
+
 void cf_arm64_emit_finish(void) {
     bool is_bm = (g_cf.cli_flags & CLI_BARE_METAL) != 0;
     /* Emit 8-byte aligned read-only FP constant pool right after executable code */
@@ -1786,15 +1779,7 @@ void cf_arm64_emit_finish(void) {
         case AFIX_CORE_TAIL26: target = g_cf.cores[s_fixups[i].target_id].body_offset; break;
         case AFIX_FP_POOL19:   target = fp_pool_base + s_fixups[i].target_id * 8u; break;
         }
-        int32_t delta = ((int32_t)target - (int32_t)poff) >> 2;
-        uint32_t insn = 0;
-        memcpy(&insn, g_cf.jit_buf + poff, 4);
-        if (s_fixups[i].kind == AFIX_LBL_COND19 || s_fixups[i].kind == AFIX_FP_POOL19) {
-            insn |= ((uint32_t)delta & 0x7FFFFu) << 5;
-        } else {
-            insn |= ((uint32_t)delta & 0x03FFFFFFu);
-        }
-        memcpy(g_cf.jit_buf + poff, &insn, 4);
+        patch_arm_branch(&s_fixups[i], target);
     }
 
     /* In bare-metal mode, append g_cf.str_pool and patch str_off */
@@ -1817,6 +1802,10 @@ void cf_bitstream_emit_arm64(void) {
     cf_arm64_emit_batch();
     cf_arm64_emit_finish();
 }
+
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+#include "bitstream_arm64_parallel.inc"
+#endif
 
 #if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
 #ifdef __APPLE__

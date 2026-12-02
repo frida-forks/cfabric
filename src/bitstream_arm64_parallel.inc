@@ -1,0 +1,234 @@
+/* Native object batches already have disjoint IR. Keep optimizer and register
+ * allocator scratch private to each worker. The parent joins the text in
+ * source batch order and resolves branches between workers. */
+#define MAX_OBJECT_WORKERS 4
+#define MAX_OBJECT_BATCHES 32
+
+typedef struct {
+    uint32_t offset;
+    uint32_t body;
+} ArmCorePlacement;
+
+typedef struct {
+    uint32_t core_count;
+    uint32_t label_count;
+    uint32_t code_bytes;
+    uint32_t reloc_count;
+    uint32_t call_count;
+    ArmCorePlacement cores[MAX_CORES];
+    uint32_t labels[MAX_LABELS]; /* only frontend label IDs are exported */
+    ArmReloc relocs[MAX_NODES];
+    ArmFixup calls[MAX_NODES];
+    uint8_t code[JIT_BUF_SIZE];
+} ArmObjectShard;
+
+static void arm_object_worker(ArmObjectShard *shard, uint32_t first, bool trace) {
+    if (!trace) {
+        int fd = open("/dev/null", O_WRONLY);
+        if (fd >= 0) {
+            dup2(fd, STDERR_FILENO);
+            close(fd);
+        }
+    }
+
+    /* Native object bytes are never executed in a worker. */
+    g_cf.jit_buf = g_cf.jit_slab_base = shard->code;
+    g_cf.jit_slab_size = sizeof(shard->code);
+    for (uint32_t i = 0; i < g_cf.core_count; i++) g_cf.cores[i].jit_offset = UINT32_MAX;
+    memset(s_lbl_off, 0xff, sizeof(s_lbl_off));
+
+    uint32_t frontend_labels = g_cf.label_count;
+    cf_seek_object_batch(first);
+    cf_arm64_emit_start();
+    if (!cf_load_object_batch()) _exit(1);
+    cf_opt_netlist();
+    cf_pnr_allocate(ARCH_ARM64);
+    cf_arm64_emit_batch();
+    shard->label_count = frontend_labels;
+
+    /* Labels introduced by optimization or by epilogues are worker-local.
+     * Calls reference TU-wide core IDs and are resolved after concatenating. */
+    uint32_t calls = 0;
+    for (uint32_t i = 0; i < s_fix_cnt; i++) {
+        const ArmFixup *fixup = &s_fixups[i];
+        if (fixup->kind == AFIX_CORE_BL26 || fixup->kind == AFIX_CORE_TAIL26) {
+            if (calls == MAX_NODES) _exit(1);
+            shard->calls[calls++] = *fixup;
+        } else if (fixup->kind == AFIX_LBL_B26 || fixup->kind == AFIX_LBL_COND19) {
+            uint32_t offset = s_lbl_off[fixup->target_id];
+            if (offset >= s_off) _exit(1);
+            patch_arm_branch(fixup, offset);
+        } else {
+            _exit(1);
+        }
+    }
+    shard->core_count = g_cf.core_count;
+    for (uint32_t i = 0; i < shard->core_count; i++) {
+        const IPCore *core = &g_cf.cores[i];
+        shard->cores[i] = (ArmCorePlacement){core->jit_offset, core->body_offset};
+    }
+    memcpy(shard->labels, s_lbl_off, frontend_labels * sizeof(*s_lbl_off));
+    memcpy(shard->relocs, s_relocs, s_reloc_count * sizeof(*s_relocs));
+    shard->reloc_count = s_reloc_count;
+    shard->call_count = calls;
+    shard->code_bytes = s_off;
+    _exit(0);
+}
+
+static bool arm_join_shards(ArmObjectShard *const *shards, unsigned count) {
+    uint32_t offsets[MAX_OBJECT_BATCHES];
+    bool placed[MAX_CORES] = {0};
+    uint32_t bytes = 0, relocs = 0;
+    for (unsigned w = 0; w < count; w++) {
+        const ArmObjectShard *shard = shards[w];
+        bytes = (bytes + 15u) & ~15u; /* preserve alignment inside each batch */
+        offsets[w] = bytes;
+        bytes += shard->code_bytes;
+        relocs += shard->reloc_count;
+        for (uint32_t i = 0; i < shard->core_count; i++)
+            placed[i] |= shard->cores[i].offset != UINT32_MAX;
+    }
+    if (bytes > cf_jit_capacity() || relocs > MAX_NODES) return false;
+    for (unsigned w = 0; w < count; w++) {
+        const ArmObjectShard *shard = shards[w];
+        for (uint32_t i = 0; i < shard->call_count; i++)
+            if (!placed[shard->calls[i].target_id]) return false;
+    }
+
+    cf_fabric_write_enable();
+    cf_arm64_emit_start();
+    for (unsigned w = 0; w < count; w++) {
+        const ArmObjectShard *shard = shards[w];
+        uint32_t base = offsets[w];
+        while (s_off < base) emit32(0xD503201Fu);
+        memcpy(g_cf.jit_buf + base, shard->code, shard->code_bytes);
+        s_off += shard->code_bytes;
+        for (uint32_t i = 0; i < shard->core_count; i++) {
+            ArmCorePlacement core = shard->cores[i];
+            if (core.offset == UINT32_MAX) continue;
+            g_cf.cores[i].jit_offset = base + core.offset;
+            g_cf.cores[i].body_offset = base + core.body;
+        }
+        for (uint32_t i = 0; i < shard->label_count; i++)
+            if (shard->labels[i] != UINT32_MAX) s_lbl_off[i] = base + shard->labels[i];
+        for (uint32_t i = 0; i < shard->reloc_count; i++) {
+            ArmReloc reloc = shard->relocs[i];
+            reloc.offset += base;
+            s_relocs[s_reloc_count++] = reloc;
+        }
+    }
+    for (unsigned w = 0; w < count; w++) {
+        const ArmObjectShard *shard = shards[w];
+        for (uint32_t i = 0; i < shard->call_count; i++) {
+            ArmFixup fixup = shard->calls[i];
+            fixup.patch_off += offsets[w];
+            const IPCore *target = &g_cf.cores[fixup.target_id];
+            patch_arm_branch(&fixup, fixup.kind == AFIX_CORE_TAIL26 ? target->body_offset
+                                                                   : target->jit_offset);
+        }
+    }
+    g_cf.jit_len = s_off;
+    cf_fabric_exec_enable();
+    return true;
+}
+
+/* Only the native CLI enters this pipeline, with no other compiler threads.
+ * All worker mappings are discarded on fallback. */
+static struct {
+    ArmObjectShard *shards[MAX_OBJECT_BATCHES];
+    pid_t pids[MAX_OBJECT_BATCHES];
+    pid_t owner;
+    uint32_t first, nodes;
+    unsigned submitted, reaped, jobs;
+    bool trace, failed;
+} s_object_pipeline;
+
+static void arm_wait_object_batch(void) {
+    int status;
+    pid_t pid;
+    do {
+        pid = waitpid(s_object_pipeline.pids[s_object_pipeline.reaped], &status, 0);
+    } while (pid < 0 && errno == EINTR);
+    s_object_pipeline.reaped++;
+    if (pid < 0 || status != 0) s_object_pipeline.failed = true;
+}
+
+static void arm_release_object_batches(void) {
+    if (s_object_pipeline.owner != getpid()) return;
+    while (s_object_pipeline.reaped < s_object_pipeline.submitted) arm_wait_object_batch();
+    for (unsigned i = 0; i < s_object_pipeline.submitted; i++)
+        munmap(s_object_pipeline.shards[i], sizeof(ArmObjectShard));
+    memset(&s_object_pipeline, 0, sizeof(s_object_pipeline));
+}
+
+void cf_arm64_object_pipeline_begin(bool trace) {
+    if (g_cf.lib_mode || (g_cf.cli_flags & CLI_DUMP_NETLIST) || getenv("CF_OPT_TRACE")) return;
+    const char *jobs = getenv("CF_OBJECT_JOBS");
+    if (!jobs && g_cf.tok_count < 150000) return;
+    int workers = jobs ? atoi(jobs) : cf_hw_threads();
+    if (workers < 2) return;
+    if (workers > MAX_OBJECT_WORKERS) workers = MAX_OBJECT_WORKERS;
+
+    static bool registered;
+    if (!registered) {
+        if (atexit(arm_release_object_batches) != 0) return;
+        registered = true;
+    }
+    s_object_pipeline.owner = getpid();
+    s_object_pipeline.jobs = (unsigned)workers;
+    s_object_pipeline.trace = trace;
+}
+
+static void arm_launch_object_batch(void) {
+    if (s_object_pipeline.failed) return;
+    unsigned index = s_object_pipeline.submitted;
+    if (index - s_object_pipeline.reaped == s_object_pipeline.jobs) arm_wait_object_batch();
+    if (index == MAX_OBJECT_BATCHES || s_object_pipeline.failed) {
+        s_object_pipeline.failed = true;
+        return;
+    }
+    ArmObjectShard *shard = mmap(NULL, sizeof(*shard), PROT_READ | PROT_WRITE,
+                                  MAP_SHARED | MAP_ANON, -1, 0);
+    if (shard == MAP_FAILED) {
+        s_object_pipeline.failed = true;
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) arm_object_worker(shard, s_object_pipeline.first, s_object_pipeline.trace);
+    if (pid < 0) {
+        munmap(shard, sizeof(*shard));
+        s_object_pipeline.failed = true;
+        return;
+    }
+    s_object_pipeline.shards[index] = shard;
+    s_object_pipeline.pids[index] = pid;
+    s_object_pipeline.submitted++;
+}
+
+void cf_arm64_object_pipeline_body(uint32_t index, uint32_t nodes) {
+    if (!s_object_pipeline.jobs || s_object_pipeline.failed) return;
+    if (!s_object_pipeline.nodes) s_object_pipeline.first = index;
+    if (s_object_pipeline.nodes + nodes > MAX_NODES) {
+        arm_launch_object_batch();
+        s_object_pipeline.first = index;
+        s_object_pipeline.nodes = 0;
+    }
+    s_object_pipeline.nodes += nodes;
+}
+
+bool cf_arm64_object_pipeline_finish(void) {
+    if (!s_object_pipeline.jobs) return false;
+    bool ok = false;
+    if (s_object_pipeline.submitted && !s_object_pipeline.failed) {
+        arm_launch_object_batch();
+        while (s_object_pipeline.reaped < s_object_pipeline.submitted) arm_wait_object_batch();
+        if (!s_object_pipeline.failed)
+            ok = arm_join_shards(s_object_pipeline.shards, s_object_pipeline.submitted);
+    }
+    if (s_object_pipeline.trace && s_object_pipeline.submitted)
+        fprintf(stderr, "[object] %s %u batches (up to %u concurrent)\n",
+                ok ? "pipelined" : "serial fallback after", s_object_pipeline.submitted,
+                s_object_pipeline.jobs);
+    arm_release_object_batches();
+    return ok;
+}

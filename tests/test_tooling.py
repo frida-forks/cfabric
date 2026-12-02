@@ -408,6 +408,73 @@ def test_macho_generated_c(td):
     return True
 
 
+def test_pipelined_object(td):
+    if sys.platform not in ("darwin", "linux") or os.uname().machine not in ("arm64", "aarch64"):
+        return True
+
+    source = os.path.join(td, "object-batches.c")
+    with open(source, "w") as f:
+        f.write("""
+            static int late(int);
+            static int early_label(int mode) {
+                static void *choices[] = { &&zero, &&one };
+                goto *choices[mode != 0];
+            zero: return 5;
+            one: return 7;
+            }
+            int early(int n) { return late(n) + early_label(n); }
+        """)
+        # Give the calls on either side distinct IR batches.
+        for i in range(800):
+            f.write(f"unsigned filler_{i}(unsigned n) {{\n")
+            for value in range(i + 1, i + 37):
+                f.write(f"    n += {value}u; n ^= n >> 3;\n")
+            f.write("    return n;\n}\n")
+        f.write("""
+            static int late_label(int mode) {
+                static void *choices[] = { &&zero, &&one };
+                goto *choices[mode != 0];
+            zero: return 11;
+            one: return 13;
+            }
+            static int late(int n) { return late_label(n) - early_label(n); }
+            static int (*volatile entry)(int) = early;
+            int main(void) {
+                return entry(0) != 11 || entry(2) != 13 || late(1) != 6;
+            }
+        """)
+
+    for jobs in ("1", "3"):
+        obj = os.path.join(td, f"object-batches-{jobs}.o")
+        binary = os.path.join(td, f"object-batches-{jobs}")
+        env = {**os.environ, "CF_OBJECT_JOBS": jobs, "CF_LINK_TRACE": "1"}
+        compile_argv = [CF, "--grow-buffers", "-c", "-o", obj, source]
+        r = subprocess.run(compile_argv, cwd=td, capture_output=True, text=True, timeout=120, env=env)
+        pipeline = re.search(r"\[object\] pipelined (\d+) batches", r.stderr)
+        if r.returncode or (jobs == "3" and not (pipeline and int(pipeline[1]) >= 3)):
+            print(f"  [FAIL] object batches with jobs={jobs}: {r.returncode} {r.stderr!r}")
+            return False
+        for command in (["cc", obj, "-o", binary], [binary]):
+            r = run(command, cwd=td)
+            if r.returncode:
+                print(f"  [FAIL] cross-batch calls and labels with jobs={jobs}: {r.returncode} {r.stderr!r}")
+                return False
+
+    with open(obj, "rb") as f:
+        before = f.read()
+    with open(source, "a") as f:
+        f.write("int invalid_last_body(void) { return undeclared_name; }\n")
+    r = subprocess.run(compile_argv, cwd=td, capture_output=True, text=True, timeout=120, env=env)
+    with open(obj, "rb") as f:
+        intact = f.read() == before
+    if r.returncode == 0 or "undeclared_name" not in r.stderr or not intact:
+        print(f"  [FAIL] an invalid late function replaced the output: {r.returncode} {r.stderr!r}")
+        return False
+
+    print("  [PASS] parallel native batches preserve calls, computed gotos and output on error")
+    return True
+
+
 def test_native_long_double(td):
     if sys.platform != "linux" or os.uname().machine != "aarch64":
         return True
@@ -520,6 +587,8 @@ def main():
         if not test_macho_object(td):
             fails += 1
         if not test_macho_generated_c(td):
+            fails += 1
+        if not test_pipelined_object(td):
             fails += 1
         if not test_native_long_double(td):
             fails += 1

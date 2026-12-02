@@ -327,7 +327,7 @@ bool cf_is_type_start(uint32_t pos) {
         CfStr name = tok_name(&g_cf.tokens[pos]);
         CType type;
         return is_attribute(&g_cf.tokens[pos]) || cf_str_eq(name, CF_STR_LIT("_Thread_local")) ||
-               (cf_synth_find_local(name) < 0 && lookup_typedef(name, &type));
+               (lookup_typedef(name, &type) && cf_synth_find_local(name) < 0);
     }
     default:
         return false;
