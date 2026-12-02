@@ -1197,6 +1197,7 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern unsigned int sleep(unsigned int);\n"
                 "extern int usleep(unsigned int);\n"
                 "extern int pause(void);\n"
+                "extern int nice(int);\n"
                 "extern int getpid(void);\n"
                 "extern uid_t getuid(void);\n"
                 "extern uid_t geteuid(void);\n"
