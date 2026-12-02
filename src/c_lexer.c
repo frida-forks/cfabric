@@ -1830,6 +1830,17 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern int setjmp(jmp_buf);\n"
                 "extern void longjmp(jmp_buf, int);\n"
             );
+            emit_host_opaque("__cf_sigjmp_storage", sizeof(sigjmp_buf), HOST_ALIGN(sigjmp_buf));
+#ifdef __GLIBC__
+            DEFINE_MACRO("sigsetjmp", "__sigsetjmp");
+            pp_emit_str("extern int __sigsetjmp(__cf_sigjmp_storage *, int);\n");
+#else
+            pp_emit_str("extern int sigsetjmp(__cf_sigjmp_storage *, int);\n");
+#endif
+            pp_emit_str(
+                "typedef __cf_sigjmp_storage sigjmp_buf[1];\n"
+                "extern void siglongjmp(sigjmp_buf, int);\n"
+            );
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("mach/mach_time.h"))) {
         if (!s_vhdr_seen[15]) {
