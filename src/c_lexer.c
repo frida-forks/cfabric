@@ -4,7 +4,7 @@
  *   - Line and block comments, line continuations
  *   - #define (object-like macros), #undef, #ifdef/#ifndef/#if/#else/#endif
  *   - #include "local.h" and virtualized <stdint.h>/<math.h>/<stdio.h>/...
- *   - Full C99 tokenization into g_cf.tokens[MAX_TOKENS] with line tracking
+ *   - Tokenization with line tracking
  * ============================================================================ */
 #include "cfabric_ir.h"
 
@@ -1783,8 +1783,15 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
  * C99 Tokenizer
  * ============================================================================ */
 static void emit_tok(uint16_t kind, uint16_t len, uint32_t line, int64_t val) {
-    if (g_cf.tok_count >= MAX_TOKENS) {
-        cf_die((int)line, "token table overflow (max %d)", MAX_TOKENS);
+    static size_t capacity;
+    if (g_cf.tok_count == capacity) {
+        size_t next = capacity ? capacity * 2 : 4096;
+        if (next < capacity || next > UINT32_MAX || next > SIZE_MAX / sizeof(Token))
+            cf_die((int)line, "token table overflow");
+        Token *tokens = realloc(g_cf.tokens, next * sizeof(*tokens));
+        if (!tokens) cf_die((int)line, "cannot grow token table");
+        g_cf.tokens = tokens;
+        capacity = next;
     }
     Token *t = &g_cf.tokens[g_cf.tok_count++];
     t->kind = kind;

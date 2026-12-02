@@ -153,6 +153,17 @@ def main():
         if not ok:
             print(f"         rc={r.returncode} stderr={r.stderr.strip()[:200]}")
             fails += 1
+
+        token_src = os.path.join(td, "many_tokens.c")
+        with open(token_src, "w") as f:
+            f.write('#include <stdio.h>\nint main(void) {\n' + ';' * 140000
+                    + '\nputs("42"); return 0; }\n')
+        r = run([CF, token_src])
+        ok = r.returncode == 0 and r.stdout.strip() == "42"
+        print(f"  [{'PASS' if ok else 'FAIL'}] token table grows beyond 131072 entries")
+        if not ok:
+            print(f"         rc={r.returncode} stderr={r.stderr.strip()[:200]}")
+            fails += 1
     if fails:
         print(f"\n{fails} include-limit test(s) FAILED")
         return 1

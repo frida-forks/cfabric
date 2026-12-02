@@ -17,7 +17,6 @@
 #define SRC_BUF_INITIAL_SIZE (1024u * 1024u)
 
 /* --- Static Table Capacities --- */
-#define MAX_TOKENS        131072    /* 128K tokens * 16B = 2 MB */
 #define MAX_NODES         65534     /* 64K-2 netlist nodes (u16 before WIRE_NONE) */
 #define MAX_CONSTS        32768     /* 32K 64-bit constants (int64 / f64 / f32) */
 #define STR_POOL_SIZE     131072    /* 128 KB string literals */
@@ -638,7 +637,7 @@ typedef struct {
     char    *pp_buf; /* Stable while tokens and the parser borrow its text. */
 
     /* Tokens */
-    Token    tokens[MAX_TOKENS];
+    Token   *tokens;
     uint32_t tok_count;
 
     /* Flat 16-Byte Circuit Netlist */
