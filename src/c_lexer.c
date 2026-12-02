@@ -1824,6 +1824,8 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern int pthread_mutex_lock(pthread_mutex_t *);\n"
                 "extern int pthread_mutex_unlock(pthread_mutex_t *);\n"
                 "extern int pthread_mutex_trylock(pthread_mutex_t *);\n"
+                "extern int pthread_condattr_init(pthread_condattr_t *);\n"
+                "extern int pthread_condattr_destroy(pthread_condattr_t *);\n"
                 "extern int pthread_cond_init(pthread_cond_t *, const pthread_condattr_t *);\n"
                 "extern int pthread_cond_destroy(pthread_cond_t *);\n"
                 "extern int pthread_cond_signal(pthread_cond_t *);\n"
@@ -1831,6 +1833,9 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern int pthread_cond_wait(pthread_cond_t *, pthread_mutex_t *);\n"
                 "extern int pthread_cond_timedwait(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);\n"
             );
+#ifdef __linux__
+            pp_emit_str("extern int pthread_condattr_setclock(pthread_condattr_t *, int);\n");
+#endif
 #ifdef __APPLE__
             /* The JIT write-protect toggle is part of the platform.  Declared in
              * its own call: a #ifdef inside a parenthesised argument list is
