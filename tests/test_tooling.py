@@ -115,7 +115,11 @@ def test_native_object(td):
         "data.c": """
             __attribute__((visibility("hidden"))) int external = 5;
             int extra(void) __attribute__((visibility("protected")));
-            int extra(void) { return external; }
+            static unsigned char large[65537] = {[0 ... 65536] = 4, [32768] = 5};
+            int extra(void) {
+                if (large[0] != 4 || large[32768] != 5 || large[65536] != 4) return -1;
+                return external;
+            }
         """,
         "host.c": """
             int drive(int);

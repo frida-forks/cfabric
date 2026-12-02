@@ -1821,9 +1821,10 @@ static int compare_object_offset(const void *ap, const void *bp) {
 }
 
 static bool write_object_globals(FILE *out) {
-    static const GlobalInit *ordered[MAX_GLOB_INITS];
     uint32_t count, next = 0;
     const GlobalInit *inits = cf_global_initializers(&count);
+    const GlobalInit **ordered = malloc((count ? count : 1) * sizeof(*ordered));
+    if (!ordered) cf_die(0, "cannot sort global initializers");
     for (uint32_t i = 0; i < count; i++) ordered[i] = &inits[i];
     qsort(ordered, count, sizeof(ordered[0]), compare_init_word);
 
@@ -1864,6 +1865,7 @@ static bool write_object_globals(FILE *out) {
                 uint32_t width = cf_mem_width(init->mem_kind);
                 if (init->data_off < off || width > stop - init->data_off) {
                     fprintf(stderr, "cfabric: invalid initializer layout for '%s'\n", var->name);
+                    free(ordered);
                     return false;
                 }
                 if (init->sym_kind == INIT_VALUE) {
@@ -1886,6 +1888,7 @@ static bool write_object_globals(FILE *out) {
         if (off < end) fprintf(out, "\t.zero %u\n", end - off);
         fprintf(out, "\t.size %s, %u\n", name, var->byte_size);
     }
+    free(ordered);
     return true;
 }
 

@@ -96,7 +96,8 @@ static uint32_t  s_user_lbl_count;
 static uint32_t  s_user_lbl_highwater;
 static uint32_t  s_static_local_seq;
 
-static GlobalInit s_glob_inits[MAX_GLOB_INITS];
+static GlobalInit *s_glob_inits;
+static size_t s_glob_init_capacity;
 static uint32_t s_glob_init_count;
 static uint16_t s_static_literals[MAX_GLOBALS];
 static uint32_t s_static_literal_count;
@@ -7110,7 +7111,15 @@ static void register_builtin_typedefs(void) {
 }
 
 static void record_global_initializer(GlobalInit init) {
-    if (s_glob_init_count >= MAX_GLOB_INITS) cf_die((int)cur_line(), "too many global initializers");
+    if (s_glob_init_count == s_glob_init_capacity) {
+        size_t capacity = s_glob_init_capacity ? 2 * s_glob_init_capacity : 1024;
+        if (capacity > UINT32_MAX || capacity > SIZE_MAX / sizeof(*s_glob_inits))
+            cf_die((int)cur_line(), "global initializer table overflow");
+        GlobalInit *inits = realloc(s_glob_inits, capacity * sizeof(*inits));
+        if (!inits) cf_die((int)cur_line(), "cannot grow global initializer table");
+        s_glob_inits = inits;
+        s_glob_init_capacity = capacity;
+    }
     s_glob_inits[s_glob_init_count++] = init;
 }
 
