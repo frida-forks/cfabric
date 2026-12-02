@@ -2360,10 +2360,7 @@ static LVal synth_operand_lvalue(void) {
         ExprVal pointer = synth_unary();
         return (LVal){LV_MEM, 0, pointer.wire, WIRE_NONE, 0, 0, deref_type(pointer.type)};
     }
-    if (peek_kind() == TOK_LPAREN && paren_group_is_lvalue(s_pos))
-        synth_paren_lvalue(&lv);
-    else
-        synth_postfix(&lv);
+    synth_postfix(&lv);
     return lv;
 }
 

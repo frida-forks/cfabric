@@ -235,7 +235,8 @@ def differential_cases():
             Handle *p = &handle;
             if ((ITEM(p)->size) != 19) return 1;
             (ITEM(p)->size) = 37;
-            return item.size != 37;
+            int *field = &(*(&p))->data == &p->data ? &((Item *)p->data)->size : 0;
+            return !field || *field != 37;
         }
     """
 
