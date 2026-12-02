@@ -18,7 +18,6 @@
 
 /* --- Static Table Capacities --- */
 #define MAX_NODES         65534     /* 64K-2 netlist nodes (u16 before WIRE_NONE) */
-#define MAX_CONSTS        32768     /* 32K 64-bit constants (int64 / f64 / f32) */
 #define STR_POOL_SIZE     131072    /* 128 KB string literals */
 #define MAX_CORES         4096       /* Up to 4096 C functions (IP Cores) */
 #define MAX_LABELS        16384     /* Control-flow labels */
@@ -654,7 +653,7 @@ typedef struct {
     /* Flat 16-Byte Circuit Netlist */
     Node     nodes[MAX_NODES];
     uint32_t node_count;
-    int64_t  consts[MAX_CONSTS];
+    int64_t  *consts;
     uint32_t const_count;
     char     str_pool[STR_POOL_SIZE];
     uint32_t str_used;
@@ -809,6 +808,7 @@ void     cf_link_reloc_get(uint32_t i, uint32_t *patch_off, char *name, size_t c
 void    *cf_resolve_extern_quiet(const char *name);
 int64_t  cf_now_ns(void);
 void     cf_die(int line, const char *fmt, ...);
+uint32_t cf_add_const(int64_t value);
 void    *cf_resolve_extern(const char *name);
 
 /* --- Parallel-region safety predicates (shared by c_synth.c and opt.c) ---

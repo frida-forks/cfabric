@@ -150,15 +150,6 @@ static uint16_t resolve_copy(uint16_t w) {
     return w;
 }
 
-static uint32_t opt_add_const(int64_t val) {
-    if (g_cf.const_count >= MAX_CONSTS) {
-        cf_die(0, "optimizer constant pool overflow");
-    }
-    uint32_t idx = g_cf.const_count++;
-    g_cf.consts[idx] = val;
-    return idx;
-}
-
 static int is_pow2(int64_t v) {
     if (v <= 0 || (v & (v - 1)) != 0) return -1;
     int k = 0;
@@ -478,7 +469,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
             bits = (op == OP_FNEG) ? (bits ^ sbit) : (bits & ~sbit);
             n->op  = OP_CONST;
             n->in0 = WIRE_NONE;
-            n->imm = (int32_t)opt_add_const((int64_t)bits);
+            n->imm = (int32_t)cf_add_const((int64_t)bits);
             g_cf.stat_const_fold++;
             /* fall through so FP literal enters VN */
             op = OP_CONST;
@@ -504,7 +495,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
             n->op    = OP_CONST;
             n->flags = FLAG_PURE | (r >= 0 ? FLAG_NONNEG : 0);
             n->in0   = WIRE_NONE;
-            n->imm   = (int32_t)opt_add_const(r);
+            n->imm   = (int32_t)cf_add_const(r);
             g_cf.stat_const_fold++;
             continue;
         }
@@ -557,7 +548,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                 n->flags = FLAG_PURE | (r >= 0 ? FLAG_NONNEG : 0);
                 n->in0   = WIRE_NONE;
                 n->in1   = WIRE_NONE;
-                n->imm   = (int32_t)opt_add_const(r);
+                n->imm   = (int32_t)cf_add_const(r);
                 g_cf.stat_const_fold++;
                 continue;
             }
@@ -600,7 +591,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
             if (k1) {
                 if (c1 == 0) {
                     n->op = OP_CONST; n->in0 = n->in1 = WIRE_NONE;
-                    n->imm = (int32_t)opt_add_const(0); n->flags = FLAG_PURE | FLAG_NONNEG;
+                    n->imm = (int32_t)cf_add_const(0); n->flags = FLAG_PURE | FLAG_NONNEG;
                     g_cf.stat_const_fold++; continue;
                 }
                 if (c1 == 1) { n->op = OP_COPY; n->in1 = WIRE_NONE; continue; }
@@ -625,7 +616,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
             int p2 = is_pow2(c1);
             if (p2 >= 0) {
                 n->op = OP_AND_IMM; n->in1 = WIRE_NONE;
-                n->imm = (int32_t)opt_add_const(c1 - 1);
+                n->imm = (int32_t)cf_add_const(c1 - 1);
                 n->flags |= FLAG_NONNEG;
                 continue;
             }
@@ -639,7 +630,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
             if ((c1 & 63) == 0) { n->op = OP_COPY; n->in1 = WIRE_NONE; continue; }
             n->op = OP_LSR_IMM; n->aux = (uint8_t)(c1 & 63); n->in1 = WIRE_NONE; continue;
         } else if (op == OP_AND && k1 && is_pow2(c1 + 1) >= 1) {
-            n->op = OP_AND_IMM; n->in1 = WIRE_NONE; n->imm = (int32_t)opt_add_const(c1);
+            n->op = OP_AND_IMM; n->in1 = WIRE_NONE; n->imm = (int32_t)cf_add_const(c1);
             n->flags |= FLAG_NONNEG; continue;
         } else if (op == OP_CMP && k1 &&
                    (c1 >= 0 && (c1 <= 4095 || ((c1 & 4095) == 0 && c1 <= 61440)))) {
@@ -1982,7 +1973,7 @@ static bool pass_if_convert(IPCore *core) {
                                     uint16_t rd = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE, 0,
                                                            WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)sl);
                                     uint16_t one = inl_emit(&out_cnt, OP_CONST, FLAG_PURE | FLAG_NONNEG, 0,
-                                                            WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)opt_add_const(1));
+                                                            WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)cf_add_const(1));
                                     uint16_t nc = inl_emit(&out_cnt, OP_XOR, FLAG_PURE | FLAG_BOOL, 0,
                                                            cond_w, one, WIRE_NONE, 0);
                                     res_w = inl_emit(&out_cnt, OP_ADD, FLAG_PURE, 0, rd, nc, WIRE_NONE, 0);
@@ -2231,7 +2222,7 @@ static bool pass_recognize_bit_idioms(IPCore *core) {
                                                  wc, wpc, WIRE_NONE, 0);
                         inl_emit(&out_cnt, OP_FFLOP_WR, 0, 0, wadd, WIRE_NONE, WIRE_NONE, (int32_t)sc);
                         uint16_t wz = inl_emit(&out_cnt, OP_CONST, FLAG_PURE | FLAG_NONNEG, 0,
-                                               WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)opt_add_const(0));
+                                               WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)cf_add_const(0));
                         inl_emit(&out_cnt, OP_FFLOP_WR, 0, 0, wz, WIRE_NONE, WIRE_NONE, (int32_t)sm);
                         g_cf.stat_const_fold++;
                         i = (uint32_t)back_pos;
@@ -2360,7 +2351,7 @@ static bool pass_expand_const_div(IPCore *core) {
             if (q_wire == WIRE_NONE) {
                 DivMagic64 mg = compute_sdiv_magic64(d);
                 uint16_t w_m = inl_emit(&out_cnt, OP_CONST, FLAG_PURE, 0,
-                                        WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)opt_add_const(mg.M));
+                                        WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)cf_add_const(mg.M));
                 uint16_t w_q = inl_emit(&out_cnt, OP_SMULH, FLAG_PURE, 0,
                                         mx, w_m, WIRE_NONE, 0);
                 if (mg.add_n) {
@@ -2382,7 +2373,7 @@ static bool pass_expand_const_div(IPCore *core) {
                 s_caller_map[i] = q_wire;
             } else {
                 uint16_t w_d  = inl_emit(&out_cnt, OP_CONST, FLAG_PURE | FLAG_NONNEG, 0,
-                                         WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)opt_add_const(d));
+                                         WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)cf_add_const(d));
                 uint16_t w_qd = inl_emit(&out_cnt, OP_MUL, FLAG_PURE, 0, q_wire, w_d, WIRE_NONE, 0);
                 uint16_t w_rm = inl_emit(&out_cnt, OP_SUB, FLAG_PURE, 0, mx, w_qd, WIRE_NONE, 0);
                 s_caller_map[i] = w_rm;
@@ -3530,7 +3521,7 @@ static bool pass_tail_accum_loop(uint32_t cid) {
     uint32_t out_cnt = 0;
     uint16_t w_id = inl_emit(&out_cnt, OP_CONST, FLAG_PURE | FLAG_NONNEG, 0,
                              WIRE_NONE, WIRE_NONE, WIRE_NONE,
-                             (int32_t)opt_add_const(acc_op == OP_MUL ? 1 : 0));
+                             (int32_t)cf_add_const(acc_op == OP_MUL ? 1 : 0));
     inl_emit(&out_cnt, OP_FFLOP_WR, 0, 0, w_id, WIRE_NONE, WIRE_NONE, (int32_t)acc_slot);
     inl_emit(&out_cnt, OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)loop_lbl);
 

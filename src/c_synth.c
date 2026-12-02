@@ -474,30 +474,37 @@ static uint16_t emit_node(uint8_t op, uint8_t flags, uint8_t aux,
     return id;
 }
 
-static uint32_t add_const_val(int64_t val) {
-    if (g_cf.const_count >= MAX_CONSTS) {
-        cf_die((int)cur_line(), "constant pool overflow (max %d)", MAX_CONSTS);
+uint32_t cf_add_const(int64_t value) {
+    static size_t capacity;
+    if (g_cf.const_count == capacity) {
+        size_t next = capacity ? capacity * 2 : 1024;
+        if (next > INT32_MAX || next > SIZE_MAX / sizeof(*g_cf.consts))
+            cf_die(0, "constant pool overflow");
+        int64_t *consts = realloc(g_cf.consts, next * sizeof(*consts));
+        if (!consts) cf_die(0, "cannot grow constant pool");
+        g_cf.consts = consts;
+        capacity = next;
     }
-    uint32_t idx = g_cf.const_count++;
-    g_cf.consts[idx] = val;
-    return idx;
+    uint32_t id = g_cf.const_count++;
+    g_cf.consts[id] = value;
+    return id;
 }
 
 static uint16_t emit_const_int(int64_t val) {
     uint8_t fl = FLAG_PURE | (val >= 0 ? FLAG_NONNEG : 0);
-    return emit_node(OP_CONST, fl, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)add_const_val(val));
+    return emit_node(OP_CONST, fl, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)cf_add_const(val));
 }
 
 static uint16_t emit_const_f64(int64_t bits) {
     return emit_node(OP_CONST, FLAG_PURE | FLAG_FLOAT, 0,
-                     WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)add_const_val(bits));
+                     WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)cf_add_const(bits));
 }
 
 static uint16_t emit_const_f32(float f) {
     uint32_t bits = 0;
     memcpy(&bits, &f, 4);
     return emit_node(OP_CONST, FLAG_PURE | FLAG_FLOAT | FLAG_F32, 0,
-                     WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)add_const_val((int64_t)(uint64_t)bits));
+                     WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)cf_add_const((int64_t)(uint64_t)bits));
 }
 
 static uint32_t alloc_label(void) {
@@ -7868,7 +7875,7 @@ void cf_synth_program(void) {
                 vw = emit_const_f64(init->val);
             } else if (mk == MEM_F32) {
                 vw = emit_node(OP_CONST, FLAG_PURE | FLAG_FLOAT | FLAG_F32, 0,
-                               WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)add_const_val(init->val));
+                               WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)cf_add_const(init->val));
             } else {
                 vw = emit_const_int(init->val);
             }
