@@ -237,6 +237,7 @@ def test_native_long_double(td):
                     {{ .bits = {{1, UINT64_C(0x7fff000000000000)}} }};
                 return !isnan(nonzero_low.value) || isinf(nonzero_low.value) ||
                        !isinf((long double)INFINITY) || isnan(exact) || isinf(exact) ||
+                       !isfinite(exact) || isfinite(nonzero_low.value) || isfinite((long double)INFINITY) ||
                        !signbit(-0.0L) || signbit(0.0L);
             }}
         """,
