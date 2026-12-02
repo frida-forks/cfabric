@@ -613,6 +613,7 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern int getchar(void);\n"
                 "extern int fputc(int, void *);\n"
                 "extern int fgetc(void *);\n"
+                "extern int getc(void *);\n"
                 "extern char *fgets(char *, int, void *);\n"
                 "extern int fileno(void *);\n"
                 "extern int feof(void *);\n"
