@@ -497,10 +497,7 @@ static uint16_t emit_const_f32(float f) {
 }
 
 static uint32_t alloc_label(void) {
-    if (g_cf.label_count >= MAX_LABELS) {
-        cf_die((int)cur_line(), "label table overflow");
-    }
-    return g_cf.label_count++;
+    return cf_new_label((int)cur_line());
 }
 
 static void emit_label(uint32_t lbl) {

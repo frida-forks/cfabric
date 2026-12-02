@@ -1428,12 +1428,11 @@ static bool inline_into_core(uint32_t caller_id) {
                 n_pending = 0;
 
                 /* 3. Pre-allocate fresh labels for all labels in callee + end_lbl */
-                uint32_t end_lbl = g_cf.label_count++;
+                uint32_t end_lbl = cf_new_label(0);
                 for (uint32_t j = cal->start_node; j < cal->end_node; j++) {
                     const Node *cn = &g_cf.nodes[j];
                     if (!(cn->flags & FLAG_DEAD) && cn->op == OP_LABEL) {
-                        if (g_cf.label_count >= MAX_LABELS) cf_die(0, "label overflow during inlining");
-                        s_lbl_remap[cn->imm] = (int32_t)(g_cf.label_count++);
+                        s_lbl_remap[cn->imm] = (int32_t)cf_new_label(0);
                     }
                 }
 
@@ -3329,7 +3328,7 @@ static void pass_outline_cold_exits(IPCore *core) {
         if (!ok) continue;
         if (g_cf.label_count >= MAX_LABELS) break;
 
-        uint32_t cold_lbl = g_cf.label_count++;
+        uint32_t cold_lbl = cf_new_label(0);
         c_br[n_cands]     = i;
         c_bstart[n_cands] = bstart;
         c_bend[n_cands]   = bend;
@@ -3516,7 +3515,7 @@ static bool pass_tail_accum_loop(uint32_t cid) {
     core->flop_is_fp[acc_slot]     = 0;
     core->flop_is_f32[acc_slot]    = 0;
     cf_flop_count(core, 0);
-    uint32_t loop_lbl = g_cf.label_count++;
+    uint32_t loop_lbl = cf_new_label(0);
 
     uint32_t out_cnt = 0;
     uint16_t w_id = inl_emit(&out_cnt, OP_CONST, FLAG_PURE | FLAG_NONNEG, 0,

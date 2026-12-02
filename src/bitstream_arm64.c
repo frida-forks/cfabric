@@ -641,7 +641,7 @@ static void emit_one_core_arm64(IPCore *core) {
     }
 
     /* Reserve an epilogue label for OP_RET */
-    s_epi_lbl = g_cf.label_count++;
+    s_epi_lbl = cf_new_label(0);
     bool is_bm = (g_cf.cli_flags & CLI_BARE_METAL) != 0;
     bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
 

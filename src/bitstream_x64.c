@@ -619,7 +619,7 @@ static void emit_one_core_x64(IPCore *core) {
             x_str_xmm_rbp(fi < 8 ? fi : dst, s_extra_flop_off + (int32_t)core->flop_spill_idx[p] * 8);
     }
 
-    s_epi_lbl = g_cf.label_count++;
+    s_epi_lbl = cf_new_label(0);
     bool is_bm = (g_cf.cli_flags & CLI_BARE_METAL) != 0;
 
     uint32_t pending_args[MAX_CALL_ARGS];

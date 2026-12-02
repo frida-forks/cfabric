@@ -756,8 +756,7 @@ static void emit_one_core_rv64(IPCore *core) {
         }
     }
 
-    s_epi_lbl = g_cf.label_count++;
-    if (s_epi_lbl >= MAX_LABELS) cf_die(0, "label table overflow in RV64 epilogue");
+    s_epi_lbl = cf_new_label(0);
     s_lbl_off[s_epi_lbl] = 0xFFFFFFFFu;
 
     bool is_bm = (g_cf.cli_flags & CLI_BARE_METAL) != 0;

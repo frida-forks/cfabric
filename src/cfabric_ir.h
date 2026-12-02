@@ -19,7 +19,7 @@
 /* --- Static Table Capacities --- */
 #define MAX_NODES         65534     /* 64K-2 netlist nodes (u16 before WIRE_NONE) */
 #define MAX_CORES         4096       /* Up to 4096 C functions (IP Cores) */
-#define MAX_LABELS        16384     /* Control-flow labels */
+#define MAX_LABELS        ((int)UINT16_MAX + 1) /* Label IDs fit GlobalInit.sym_id */
 #define MAX_FIXUPS        16384     /* Forward branch/call patch entries */
 #define MAX_LOCALS        512       /* Up to 512 scalar variables per function */
 #define PNR_WORDS         ((MAX_LOCALS + 63) / 64)  /* 64-bit words per Flip-Flop
@@ -813,6 +813,10 @@ void     cf_link_reloc_get(uint32_t i, uint32_t *patch_off, char *name, size_t c
 void    *cf_resolve_extern_quiet(const char *name);
 int64_t  cf_now_ns(void);
 void     cf_die(int line, const char *fmt, ...);
+static inline uint32_t cf_new_label(int line) {
+    if (g_cf.label_count >= MAX_LABELS) cf_die(line, "label table overflow");
+    return g_cf.label_count++;
+}
 void     cf_add_include_dir(const char *dir);
 uint32_t cf_add_const(int64_t value);
 uint32_t cf_store_literal(const void *data, size_t length);

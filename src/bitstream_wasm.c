@@ -776,7 +776,7 @@ static void build_bbs(uint32_t start, uint32_t end) {
     int open = 0, has_code = 0;
     uint32_t cur = 0;
     s_nbb = 0;
-    for (i = 0; i < MAX_LABELS; i++) s_lbl_bb[i] = 0;
+    memset(s_lbl_bb, 0, g_cf.label_count * sizeof(*s_lbl_bb));
     for (i = start; i < end; i++) {
         Node *n = &g_cf.nodes[i];
         if (n->op == OP_LABEL) {
