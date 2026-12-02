@@ -1223,6 +1223,8 @@ static bool inject_virtual_header(CfStr hdr) {
             pp_emit_str(
                 "extern ssize_t read(int, void *, size_t);\n"
                 "extern ssize_t write(int, const void *, size_t);\n"
+                "extern ssize_t pread(int, void *, size_t, off_t);\n"
+                "extern ssize_t pwrite(int, const void *, size_t, off_t);\n"
                 "extern off_t lseek(int, off_t, int);\n"
                 "extern int truncate(const char *, off_t);\n"
                 "extern int ftruncate(int, off_t);\n"
