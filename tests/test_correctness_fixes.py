@@ -112,6 +112,20 @@ def differential_cases():
         }
     """
 
+    out["macro_numeric_tokens"] = """
+        #include <stdio.h>
+        #define L (100 + 1)
+        #define e2 23
+        #define HEX(abc, f) (0xabc + .5f + abc + f)
+        #if 4L != 4
+        #error a numeric suffix was expanded in a directive
+        #endif
+        int main(void) {
+            printf("%ld %d %d\\n", 1L << 31, (int)1e2, (int)HEX(1, 2));
+            return 0;
+        }
+    """
+
     out["multiline_macro_comments"] = """
         #include <stdio.h>
         #define PACK(declaration) declaration __attribute__((packed))

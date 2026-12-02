@@ -1871,6 +1871,18 @@ static const char *skip_quoted(const char *p, const char *end) {
     return p < end ? p + 1 : p;
 }
 
+static const char *pp_number_end(const char *p, const char *end) {
+    const char *digit = p + (*p == '.');
+    if (digit == end || *digit < '0' || *digit > '9') return p;
+    p = digit + 1;
+    while (p < end) {
+        if (is_ident_char(*p) || *p == '.') p++;
+        else if ((*p == '+' || *p == '-') && strchr("eEpP", p[-1])) p++;
+        else break;
+    }
+    return p;
+}
+
 static bool is_pp_space(char c) {
     return c == ' ' || c == '\t';
 }
@@ -1959,8 +1971,11 @@ static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args, 
     out->len = 0;
     while (p < end) {
         const char *start = p;
+        const char *number_end = pp_number_end(p, end);
         if (*p == '"' || *p == '\'') {
             p = skip_quoted(p, end);
+        } else if (number_end != p) {
+            p = number_end;
         } else if (*p == '#' && p + 1 < end && p[1] == '#') {
             pp_append(out, cf_str_between(segment, start));
             while (out->len && is_pp_space(out->data[out->len - 1])) out->len--;
@@ -2019,8 +2034,11 @@ static void expand_to_buf(CfStr input, int exp_depth, PpBuffer *out, MacroTail *
     const char *segment = p;
     while (p < end) {
         const char *start = p;
+        const char *number_end = pp_number_end(p, end);
         if (*p == '"' || *p == '\'') {
             p = skip_quoted(p, end);
+        } else if (number_end != p) {
+            p = number_end;
         } else if (is_ident_start(*p)) {
             do { p++; } while (p < end && is_ident_char(*p));
             CfStr name = cf_str_between(start, p);
