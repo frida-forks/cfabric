@@ -994,7 +994,7 @@ static bool is_function_type(CType type) {
     return type.fn_sig && !type.ptr_depth;
 }
 
-static CfStr parse_parameter_name(void) {
+static CfStr parse_declarator_name(void) {
     uint32_t first = s_pos;
     while (peek_kind() == TOK_LPAREN) s_pos++;
     uint32_t parens = s_pos - first;
@@ -1004,7 +1004,7 @@ static CfStr parse_parameter_name(void) {
     }
     CfStr name = tok_name(cur_tok());
     s_pos++;
-    while (parens--) expect_tok(TOK_RPAREN, "')' after parameter name");
+    while (parens--) expect_tok(TOK_RPAREN, "')' after declarator name");
     return name;
 }
 
@@ -1031,7 +1031,7 @@ static FnSig parse_fn_parameters(CType ret_ty, CfStr *names) {
             if (try_parse_fn_ptr_decl(pt, &name, SHORT_NAME_MAX, &fnptr)) {
                 pt = fnptr;
             } else {
-                name = parse_parameter_name();
+                name = parse_declarator_name();
                 if (peek_kind() == TOK_LBRACK) {
                     s_pos++;
                     if (peek_kind() != TOK_RBRACK) (void)parse_const_expr();
@@ -7020,50 +7020,52 @@ static int64_t parse_const_val_for_type(CType ty) {
 
 static void parse_typedef_decl(void) {
     s_pos++; /* 'typedef' */
-    DeclAttributes attrs = {0};
-    CType base = parse_type_spec_attrs(NULL, NULL, &attrs);
-    parse_pointer_stars(&base);
-    CfStr alias;
-    if (is_fn_ptr_declarator()) {
-        CType fpt;
-        try_parse_fn_ptr_decl(base, &alias, SHORT_NAME_MAX, &fpt);
-        base = fpt;
-    } else {
-        unsigned groups = 0;
-        while (peek_kind() == TOK_LPAREN) { groups++; s_pos++; }
-        if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected typedef alias name");
-        alias = tok_name(cur_tok());
-        s_pos++;
-        for (unsigned i = 0; i < groups; i++) expect_tok(TOK_RPAREN, "')' in typedef");
-        if (peek_kind() == TOK_LPAREN) {
-            FnSig sig = parse_fn_parameters(base, NULL);
-            base = make_type(TY_VOID);
-            base.fn_sig = register_fn_sig(sig);
-        }
-        /* typedef int Row[4]; typedef int Grid[3][4]; */
-        if (peek_kind() == TOK_LBRACK) {
-            s_pos++;
-            uint32_t alen = (peek_kind() == TOK_RBRACK) ? 0 : (uint32_t)parse_const_expr();
-            expect_tok(TOK_RBRACK, "']' in typedef");
-            decl_apply_dims(&base, alen);
+    DeclAttributes common = {0};
+    CType type = parse_type_spec_attrs(NULL, NULL, &common);
+    for (;;) {
+        CType base = type;
+        DeclAttributes attrs = common;
+        parse_pointer_stars(&base);
+        CfStr alias;
+        if (is_fn_ptr_declarator()) {
+            CType fpt;
+            try_parse_fn_ptr_decl(base, &alias, SHORT_NAME_MAX, &fpt);
+            base = fpt;
+        } else {
+            alias = parse_declarator_name();
+            if (!alias.len) cf_die((int)cur_line(), "expected typedef alias name");
+            if (peek_kind() == TOK_LPAREN) {
+                FnSig sig = parse_fn_parameters(base, NULL);
+                base = make_type(TY_VOID);
+                base.fn_sig = register_fn_sig(sig);
+            }
+            /* typedef int Row[4]; typedef int Grid[3][4]; */
             if (peek_kind() == TOK_LBRACK) {
                 s_pos++;
-                decl_apply_inner(&base, (uint32_t)parse_const_expr());
+                uint32_t alen = (peek_kind() == TOK_RBRACK) ? 0 : (uint32_t)parse_const_expr();
                 expect_tok(TOK_RBRACK, "']' in typedef");
+                decl_apply_dims(&base, alen);
+                if (peek_kind() == TOK_LBRACK) {
+                    s_pos++;
+                    decl_apply_inner(&base, (uint32_t)parse_const_expr());
+                    expect_tok(TOK_RBRACK, "']' in typedef");
+                }
             }
         }
-    }
-    parse_attributes(&attrs);
-    if (attrs.packed)
-        cf_die((int)cur_line(), "packed attribute must be applied to a struct, union or field");
-    if (attrs.alignment) {
-        base.alignment = 0;
-        if (base.ptr_depth || base.is_array || ty_is_struct(base) || attrs.alignment > cf_type_align(base))
-            cf_die((int)cur_line(), "aligned typedef requires a scalar and alignment no greater than its natural alignment");
-        base.alignment = attrs.alignment;
+        parse_attributes(&attrs);
+        if (attrs.packed)
+            cf_die((int)cur_line(), "packed attribute must be applied to a struct, union or field");
+        if (attrs.alignment) {
+            base.alignment = 0;
+            if (base.ptr_depth || base.is_array || ty_is_struct(base) || attrs.alignment > cf_type_align(base))
+                cf_die((int)cur_line(), "aligned typedef requires a scalar and alignment no greater than its natural alignment");
+            base.alignment = attrs.alignment;
+        }
+        add_typedef(alias, base);
+        if (peek_kind() != TOK_COMMA) break;
+        s_pos++;
     }
     expect_tok(TOK_SEMI, "';' after typedef");
-    add_typedef(alias, base);
 }
 
 static void retain_body(uint16_t index, uint16_t *queue, uint32_t *count) {

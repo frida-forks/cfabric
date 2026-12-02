@@ -262,8 +262,7 @@ def differential_cases():
 
     out["function_typedefs"] = """
         #include <stdio.h>
-        typedef int (Binary)(int, int);
-        typedef int Other(int, int);
+        typedef int (Binary)(int, int), Other(int, int), Pair[2];
         static Binary plus;
         static int plus(int a, int b) { return a + b; }
         static int apply(Binary (first), Other *((second))) {
@@ -271,7 +270,8 @@ def differential_cases():
         }
         int main(void) {
             Binary *fn = plus;
-            printf("%d\\n", apply(fn, plus));
+            Pair data = { 10, 15 };
+            printf("%d %d\\n", apply(fn, plus), plus(data[0], data[1]));
             return 0;
         }
     """
