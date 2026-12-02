@@ -244,7 +244,9 @@ static bool is_barrier_op(uint8_t op) {
     return op == OP_LABEL || op == OP_JMP || op == OP_JMP_IND || op == OP_BRZ || op == OP_BRNZ ||
            op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP ||
            op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_EXTERN_CALL ||
-           op == OP_CALL_IND || op == OP_RET || op == OP_ALLOCA || cf_op_is_atomic(op) || cf_op_is_inline_asm(op);
+           op == OP_CALL_IND || op == OP_RET || op == OP_ALLOCA ||
+           op == OP_TLS_ADDR || op == OP_MEM_BLOCK ||
+           cf_op_is_atomic(op) || cf_op_is_inline_asm(op);
 }
 
 static bool is_vn_eligible(uint8_t op, uint8_t flags) {
@@ -409,7 +411,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
         prev_uncond_term = false;
 
         if (op == OP_POKE8 || op == OP_POKE32 || op == OP_POKE64 || op == OP_VSTORE ||
-            cf_op_is_atomic(op)) {
+            cf_op_is_atomic(op) || op == OP_TLS_ADDR || op == OP_MEM_BLOCK) {
             lc_cnt = 0;
         } else if (op == OP_MEM_ST) {
             /* Only evict load-cache entries that might alias this store! */
@@ -1044,6 +1046,7 @@ static bool is_side_effect_root(uint8_t op) {
     if (cf_op_is_atomic(op)) return true;
     switch (op) {
     case OP_MEM_ST:
+    case OP_MEM_BLOCK:
     case OP_VSTORE:
     case OP_LABEL:
     case OP_JMP:
@@ -1064,7 +1067,7 @@ static bool is_side_effect_root(uint8_t op) {
     case OP_INB:   case OP_OUTB:   case OP_OUTW:
     case OP_TIMER_TICKS: case OP_TIMER_FREQ:
     case OP_WFI: case OP_POWEROFF:
-    case OP_COMPILER_BARRIER: case OP_BREAKPOINT:
+    case OP_TLS_ADDR: case OP_COMPILER_BARRIER: case OP_BREAKPOINT:
         return true;
     default:
         return false;
@@ -1657,6 +1660,7 @@ static bool pass_if_convert(IPCore *core) {
                             kop == OP_SDIV || kop == OP_SMOD || kop == OP_UDIV || kop == OP_UMOD || kop == OP_FDIV ||
                             kop == OP_POKE8 || kop == OP_POKE32 || kop == OP_POKE64 ||
                             kop == OP_OUTB || kop == OP_OUTW || kop == OP_WFI || kop == OP_POWEROFF ||
+                            kop == OP_MEM_BLOCK || kop == OP_TLS_ADDR || cf_op_is_atomic(kop) ||
                             cf_op_is_inline_asm(kop)) {
                             ok_ret = false;
                         }
@@ -1673,6 +1677,7 @@ static bool pass_if_convert(IPCore *core) {
                             kop == OP_SDIV || kop == OP_SMOD || kop == OP_UDIV || kop == OP_UMOD || kop == OP_FDIV ||
                             kop == OP_POKE8 || kop == OP_POKE32 || kop == OP_POKE64 ||
                             kop == OP_OUTB || kop == OP_OUTW || kop == OP_WFI || kop == OP_POWEROFF ||
+                            kop == OP_MEM_BLOCK || kop == OP_TLS_ADDR || cf_op_is_atomic(kop) ||
                             cf_op_is_inline_asm(kop)) {
                             ok_ret = false;
                         }
@@ -1784,6 +1789,7 @@ static bool pass_if_convert(IPCore *core) {
                                     kop == OP_UMOD || kop == OP_FDIV ||
                                     kop == OP_POKE8 || kop == OP_POKE32 || kop == OP_POKE64 ||
                                     kop == OP_OUTB || kop == OP_OUTW || kop == OP_WFI || kop == OP_POWEROFF ||
+                                    kop == OP_MEM_BLOCK || kop == OP_TLS_ADDR || cf_op_is_atomic(kop) ||
                                     cf_op_is_inline_asm(kop)) {
                                     ok = false; break;
                                 }
@@ -2146,7 +2152,8 @@ static bool pass_recognize_bit_idioms(IPCore *core) {
                             if (s_opt_lbl_uses[kn->imm] != 0) { ok = false; break; }
                             continue;
                         }
-                        if (is_opt_branch(kop) || kop == OP_MEM_LD || kop == OP_MEM_ST || cf_op_is_inline_asm(kop) ||
+                        if (is_opt_branch(kop) || kop == OP_MEM_LD || kop == OP_MEM_ST || kop == OP_MEM_BLOCK ||
+                            kop == OP_TLS_ADDR || cf_op_is_atomic(kop) || cf_op_is_inline_asm(kop) ||
                             kop == OP_CORE_CALL || kop == OP_CORE_TAIL || kop == OP_EXTERN_CALL ||
                             kop == OP_CALL_IND || kop == OP_RET || kop == OP_ARG) {
                             ok = false; break;
@@ -2575,11 +2582,13 @@ static bool pass_licm(IPCore *core) {
             if (kn->op == OP_FFLOP_WR && kn->imm >= 0 && kn->imm < MAX_LOCALS) {
                 lp->wr_mask[kn->imm >> 6] |= (1ULL << (kn->imm & 63));
             }
-            if (kn->op == OP_CORE_CALL || kn->op == OP_EXTERN_CALL || kn->op == OP_CALL_IND) {
+            if (kn->op == OP_CORE_CALL || kn->op == OP_EXTERN_CALL ||
+                kn->op == OP_CALL_IND || kn->op == OP_TLS_ADDR) {
                 lp->has_call = true;
                 lp->has_mem_st = true;
             }
-            if (kn->op == OP_MEM_ST || kn->op == OP_VSTORE || cf_op_is_atomic(kn->op) ||
+            if (kn->op == OP_MEM_ST || kn->op == OP_MEM_BLOCK || kn->op == OP_VSTORE ||
+                cf_op_is_atomic(kn->op) ||
                 cf_op_is_inline_asm(kn->op) ||
                 kn->op == OP_POKE8 || kn->op == OP_POKE32 || kn->op == OP_POKE64) {
                 lp->has_mem_st = true;

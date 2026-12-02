@@ -44,7 +44,7 @@ static uint32_t s_fp_pool_cnt;
 
 enum ArmRelocKind {
     RELOC_DATA, RELOC_STRING, RELOC_CORE, RELOC_EXTERN,
-    RELOC_GLOBAL, RELOC_PUBLIC_CORE, RELOC_CALL, RELOC_LABEL
+    RELOC_GLOBAL, RELOC_PUBLIC_CORE, RELOC_CALL, RELOC_LABEL, RELOC_TLS, RELOC_EXTERN_TLS
 };
 
 typedef struct {
@@ -692,7 +692,7 @@ static void emit_one_core_arm64(IPCore *core) {
         if (op == OP_LABEL || op == OP_JMP || op == OP_JMP_IND || op == OP_BRZ || op == OP_BRNZ ||
             op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP ||
             op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_EXTERN_CALL || op == OP_CALL_IND || op == OP_RET ||
-            op == OP_ATOMIC_CAS ||
+            op == OP_ATOMIC_CAS || op == OP_TLS_ADDR ||
             op == OP_CMP || op == OP_CMP_IMM || op == OP_FCMP || op == OP_LNOT || op == OP_ABS ||
             op == OP_MUX_CMP_IMM || op == OP_MUX_TST1) {
             s_flag_wire = -1;
@@ -981,12 +981,12 @@ static void emit_one_core_arm64(IPCore *core) {
             store_int_dst(n, rd);
             break;
         }
-        case OP_SMULH: {
+        case OP_SMULH: case OP_UMULH: {
             uint32_t rn = load_int_op(n->in0, 8);
             uint32_t rm = load_int_op(n->in1, 16);
             uint32_t rd = dst_int_reg(n, 8);
-            /* SMULH Xd, Xn, Xm */
-            emit32(0x9B407C00u | (rm << 16) | (rn << 5) | rd);
+            uint32_t opcode = op == OP_SMULH ? 0x9B407C00u : 0x9BC07C00u;
+            emit32(opcode | (rm << 16) | (rn << 5) | rd);
             store_int_dst(n, rd);
             break;
         }
@@ -1169,6 +1169,10 @@ static void emit_one_core_arm64(IPCore *core) {
         }
 
         /* --- Addresses & Typed Memory --- */
+        case OP_ATOMIC_FENCE:
+            /* dmb ishld for acquire/consume, dmb ish for release or stronger. */
+            emit32(n->imm <= ATOMIC_ACQUIRE ? 0xD50339BFu : 0xD5033BBFu);
+            break;
         case OP_ATOMIC_LD: case OP_ATOMIC_ST: case OP_ATOMIC_ADD: case OP_ATOMIC_RMW: case OP_ATOMIC_CAS:
             emit_arm_atomic(n);
             break;
@@ -1183,6 +1187,12 @@ static void emit_one_core_arm64(IPCore *core) {
             store_int_dst(n, rd);
             break;
         }
+        case OP_TLS_ADDR:
+            a_reloc(0, n->aux ? RELOC_EXTERN_TLS : RELOC_TLS, (uint32_t)n->imm);
+            emit32(0xF9400010u); /* ldr x16, [x0] */
+            emit32(0xD63F0200u); /* blr x16 */
+            a_store_call_result(n);
+            break;
         case OP_STACK_ADDR: {
             uint32_t rd = dst_int_reg(n, 8);
             a_frame_addr(rd, s_local_mem_base + (uint32_t)n->imm, 0);
@@ -1278,6 +1288,21 @@ static void emit_one_core_arm64(IPCore *core) {
                 a_mov64_placeholder(rd);
             }
             store_int_dst(n, rd);
+            break;
+        }
+        case OP_MEM_BLOCK: {
+            uint32_t dest = load_int_op(n->in0, 8);
+            bool copy = n->in1 != WIRE_NONE;
+            uint32_t source = copy ? load_int_op(n->in1, 17) : 0;
+            uint32_t size = (uint32_t)n->imm;
+            for (uint32_t off = 0; off < size;) {
+                uint32_t left = size - off;
+                unsigned width = left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
+                uint8_t kind = width == 8 ? MEM_I64 : width == 4 ? MEM_U32 : width == 2 ? MEM_U16 : MEM_U8;
+                if (copy) emit_arm_mem_op(false, kind, 0, source, WIRE_NONE, 0, (int32_t)off);
+                emit_arm_mem_op(true, kind, copy ? 0 : 31, dest, WIRE_NONE, 0, (int32_t)off);
+                off += width;
+            }
             break;
         }
         case OP_MEM_LD: {

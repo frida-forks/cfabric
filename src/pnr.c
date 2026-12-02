@@ -91,6 +91,7 @@ static bool op_produces_value(uint8_t op) {
     case OP_NOP:
     case OP_FFLOP_WR:
     case OP_MEM_ST:
+    case OP_MEM_BLOCK:
     case OP_ATOMIC_ST:
     case OP_VSTORE:
     case OP_LABEL:
@@ -107,7 +108,7 @@ static bool op_produces_value(uint8_t op) {
     case OP_POKE8: case OP_POKE32: case OP_POKE64:
     case OP_OUTB:  case OP_OUTW:
     case OP_WFI:   case OP_POWEROFF:
-    case OP_COMPILER_BARRIER: case OP_BREAKPOINT:
+    case OP_ATOMIC_FENCE: case OP_COMPILER_BARRIER: case OP_BREAKPOINT:
         return false;
     default:
         return true;
@@ -153,7 +154,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             if (n->in1 != WIRE_NONE) s_last_use[n->in1] = i;
             if (n->in2 != WIRE_NONE) s_last_use[n->in2] = i;
             if (n->op == OP_LABEL) s_lbl_node[n->imm] = i;
-            if (n->op == OP_CORE_CALL || n->op == OP_EXTERN_CALL || n->op == OP_CALL_IND) {
+            if (n->op == OP_CORE_CALL || n->op == OP_EXTERN_CALL || n->op == OP_CALL_IND || n->op == OP_TLS_ADDR) {
                 call_cnt++;
                 core->has_calls = 1;
             }
@@ -360,7 +361,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             for (int32_t i = (int32_t)be - 1; i >= (int32_t)bs; i--) {
                 const Node *n = &g_cf.nodes[i];
                 if (n->flags & FLAG_DEAD) continue;
-                if (n->op == OP_CORE_CALL || n->op == OP_EXTERN_CALL || n->op == OP_CALL_IND) {
+                if (n->op == OP_CORE_CALL || n->op == OP_EXTERN_CALL || n->op == OP_CALL_IND || n->op == OP_TLS_ADDR) {
                     for (int w = 0; w < PNR_WORDS; w++) {
                         uint64_t bits = cur[w];
                         while (bits) {

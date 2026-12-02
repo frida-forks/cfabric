@@ -445,16 +445,21 @@ enum NetOp {
     OP_ALLOCA,        /* in0 = size, returns a pointer into this function's stack */
     OP_ATOMIC_RMW,    /* aux = MemKind, imm = memory order and AtomicRmw */
     OP_ATOMIC_CAS,    /* in0 = object, in1 = expected pointer, in2 = desired */
+    OP_ATOMIC_FENCE,  /* imm = memory order */
+    OP_TLS_ADDR,      /* imm = thread-local symbol ID, aux = extern */
+    OP_MEM_BLOCK,     /* in0 = destination, in1 = source or WIRE_NONE for zero, imm = byte count */
+    OP_UMULH,         /* high 64 bits of a 64 by 64 unsigned multiply (ARM64) */
     OP_COUNT
 };
 
 static inline bool cf_op_is_atomic(uint8_t op) {
-    return (op >= OP_ATOMIC_LD && op <= OP_ATOMIC_ADD) || op == OP_ATOMIC_RMW || op == OP_ATOMIC_CAS;
+    return (op >= OP_ATOMIC_LD && op <= OP_ATOMIC_ADD) ||
+           (op >= OP_ATOMIC_RMW && op <= OP_ATOMIC_FENCE);
 }
 
 enum AtomicRmw { ATOMIC_RMW_ADD, ATOMIC_RMW_SUB, ATOMIC_RMW_AND,
                  ATOMIC_RMW_OR, ATOMIC_RMW_XOR, ATOMIC_RMW_EXCHANGE,
-                 ATOMIC_RMW_C11_ADD, ATOMIC_RMW_C11_SUB };
+                 ATOMIC_RMW_C11_ADD, ATOMIC_RMW_C11_SUB, ATOMIC_RMW_ADD_FETCH };
 #define ATOMIC_ORDER_BITS 3
 
 static inline bool cf_op_is_inline_asm(uint8_t op) {
