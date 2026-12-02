@@ -47,10 +47,91 @@ static const char *match_brace(const char *p, const char *end) {
     return NULL;
 }
 
+/* Flatten `for (int y...; y < H; y++) { for (int x...; x < W; x++) { B } }`
+ * into one thread index: p = tid, y = p / W, x = p % W. */
+static bool flatten_nested(const char *src, size_t len, size_t *out, char *buf, size_t cap) {
+    for (size_t pos = 0; pos < len; pos++) {
+        const char *p = src + pos;
+        if (strncmp(p, "for", 3) != 0) continue;
+        const char *q;
+        if (!skip_ws(p + 3, src + len, &q) || *q != '(') continue;
+        const char *close1 = match_paren(q, src + len);
+        if (!close1) continue;
+        const char *body1 = close1;
+        if (!skip_ws(body1, src + len, &body1) || *body1 != '{') continue;
+        const char *end1 = match_brace(body1, src + len);
+        if (!end1) continue;
+        const char *inner = body1 + 1;
+        while (inner < end1 && isspace((unsigned char)*inner)) inner++;
+        if (inner + 3 > end1 || strncmp(inner, "for", 3) != 0) continue;
+        const char *q2;
+        if (!skip_ws(inner + 3, end1, &q2) || *q2 != '(') continue;
+        const char *close2 = match_paren(q2, end1);
+        if (!close2) continue;
+        const char *body2 = close2;
+        if (!skip_ws(body2, end1, &body2) || *body2 != '{') continue;
+        const char *end2 = match_brace(body2, end1);
+        if (!end2) continue;
+
+        /* Extract name and bound from `int n = 0; n < E; n++`. */
+        const char *na = q + 1, *nb = q2 + 1;
+        while (na < close1 && isspace((unsigned char)*na)) na++;
+        while (nb < close2 && isspace((unsigned char)*nb)) nb++;
+        if (na + 4 > close1 || strncmp(na, "int ", 4) != 0 ||
+            nb + 4 > close2 || strncmp(nb, "int ", 4) != 0) continue;
+        na += 4; nb += 4;
+        while (na < close1 && isspace((unsigned char)*na)) na++;
+        while (nb < close2 && isspace((unsigned char)*nb)) nb++;
+        const char *na0 = na, *nb0 = nb;
+        while (na < close1 && (isalnum((unsigned char)*na) || *na == '_')) na++;
+        while (nb < close2 && (isalnum((unsigned char)*nb) || *nb == '_')) nb++;
+        size_t lena = (size_t)(na - na0), lenb = (size_t)(nb - nb0);
+        const char *ca = na, *cb = nb;
+        while (ca < close1 && *ca != '<') ca++;
+        while (cb < close2 && *cb != '<') cb++;
+        if (ca >= close1 || cb >= close2) continue;
+        ca++; cb++;
+        while (ca < close1 && isspace((unsigned char)*ca)) ca++;
+        while (cb < close2 && isspace((unsigned char)*cb)) cb++;
+        const char *ea = ca, *eb = cb;
+        while (ea < close1 && *ea != ';') ea++;
+        while (eb < close2 && *eb != ';') eb++;
+        size_t la = (size_t)(ea - ca), lb = (size_t)(eb - cb);
+        while (la && isspace((unsigned char)ca[la - 1])) la--;
+        while (lb && isspace((unsigned char)cb[lb - 1])) lb--;
+
+        size_t o = *out;
+        memcpy(buf + o, src, pos); o += pos;
+        int n = snprintf(buf + o, cap - o,
+                         "int cf_p = (int)__cf_tid(); "
+                         "int %.*s = cf_p / (%.*s); int %.*s = cf_p %% (%.*s); "
+                         "if (%.*s < %.*s && %.*s < %.*s) ",
+                         (int)lena, na0, (int)lb, cb, (int)lenb, nb0, (int)lb, cb,
+                         (int)lena, na0, (int)la, ca, (int)lenb, nb0, (int)lb, cb);
+        if (n < 0 || (size_t)n >= cap - o) return false;
+        o += (size_t)n;
+        size_t body_len = (size_t)(end2 - body2);
+        memcpy(buf + o, body2, body_len); o += body_len;
+        size_t tail = len - (size_t)(end1 - src);
+        memcpy(buf + o, end1, tail); o += tail;
+        buf[o] = '\0';
+        *out = o;
+        return true;
+    }
+    return false;
+}
+
 const char *cf_gpu_autoloop(const char *src) {
     size_t len = strlen(src);
     if (len > AUTOLOOP_CAPACITY - 256u) return src;
 
+    size_t flat_out = 0;
+    if (flatten_nested(src, len, &flat_out, s_autoloop, AUTOLOOP_CAPACITY)) {
+        if (!strstr(s_autoloop, "#include <stdlib.h>"))
+            memmove(s_autoloop + 20, s_autoloop, flat_out + 1u),
+            memcpy(s_autoloop, "#include <stdlib.h>\n", 20u), flat_out += 20u;
+        return s_autoloop;
+    }
     size_t out = 0, pos = 0;
     int rewritten = 0;
     while (pos < len) {

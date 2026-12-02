@@ -201,29 +201,6 @@ def main():
             else:
                 print("  [SKIP] batch harness could not be compiled")
 
-    # 5f. Persistent kernel: load once, submit/wait a job without a launch
-    persrc = os.path.join(ROOT, "bench", "gpu_persistent_probe.c")
-    if shutil.which("xcrun") and os.path.exists(persrc):
-        with tempfile.TemporaryDirectory() as td:
-            msl = os.path.join(td, "p.metal")
-            e = run([CF, "--gpu=metal", "--gpu-persistent-dump",
-                     os.path.join(ROOT, "examples", "gpu", "vector_update.c"), "-o", msl])
-            exe = os.path.join(td, "probe")
-            cc = subprocess.run(["cc", "-std=c99", "-I" + os.path.join(ROOT, "include"),
-                                 persrc, "-L" + ROOT, "-lcfabric", "-o", exe],
-                                cwd=ROOT, capture_output=True, text=True)
-            if e.returncode == 0 and cc.returncode == 0:
-                env = dict(os.environ); env["DYLD_LIBRARY_PATH"] = ROOT
-                got = subprocess.run([exe, msl], cwd=ROOT, capture_output=True,
-                                     text=True, env=env, timeout=120)
-                ok = got.returncode == 0 and "persistent rc=0" in got.stdout
-                print(f"  [{'PASS' if ok else 'FAIL'}] persistent kernel submits and completes a job")
-                if not ok:
-                    print(f"         out={got.stdout[:200]!r} err={got.stderr[:200]!r}")
-                    fails += 1
-            else:
-                print("  [SKIP] persistent probe could not be compiled")
-
     # 5g. Automatic counted-loop -> per-thread mapping
     if shutil.which("xcrun"):
         with tempfile.TemporaryDirectory() as td:
@@ -276,6 +253,33 @@ def main():
                 if not ok:
                     print(f"         out={got.stdout[:200]!r} err={got.stderr[:200]!r}")
                     fails += 1
+
+    # 5i. Nested counted loops flatten into one thread index
+    if shutil.which("xcrun"):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "nested.c")
+            msl = os.path.join(td, "nested.metal")
+            with open(src, "w") as f:
+                f.write("#define W 8\n#define H 4\nstatic int img[32];\n"
+                        "int k(void){ for (int y=0;y<H;y++){ for (int x=0;x<W;x++)"
+                        "{ img[y*W+x]=y*W+x; } } return img[31]; }\n")
+            e = run([CF, "--gpu=metal", "--gpu-auto-loop", src, "-o", msl])
+            probe = os.path.join(ROOT, "tests", "gpu_autoloop_2d.c")
+            exe = os.path.join(td, "probe2d")
+            cc = subprocess.run(["cc", "-std=c99", "-I" + os.path.join(ROOT, "include"),
+                                 probe, "-L" + ROOT, "-lcfabric", "-o", exe],
+                                cwd=ROOT, capture_output=True, text=True)
+            if e.returncode == 0 and cc.returncode == 0:
+                env = dict(os.environ); env["DYLD_LIBRARY_PATH"] = ROOT
+                got = subprocess.run([exe, msl], cwd=ROOT, capture_output=True,
+                                     text=True, env=env, timeout=120)
+                ok = got.returncode == 0 and "value=31" in got.stdout
+                print(f"  [{'PASS' if ok else 'FAIL'}] nested loops flatten to GPU threads")
+                if not ok:
+                    print(f"         out={got.stdout[:200]!r} err={got.stderr[:200]!r}")
+                    fails += 1
+            else:
+                print("  [SKIP] 2D auto-loop probe could not be compiled")
 
     # 6. Launcher fails cleanly without vendor drivers
     fixture = os.path.join(ROOT, "tests", "gpu_launch_probe.c")

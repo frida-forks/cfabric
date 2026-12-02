@@ -169,7 +169,8 @@ on the host `main` being emitted.
 counter; `cf_gpu_persistent_start/submit/wait/stop` load it once and submit jobs
 without a command submission per call. Device uses `device coherent atomic_uint`
 and explicit `mem_device` barriers; host uses matching `__atomic` operations.
-`make test-gpu` verifies one submit/wait cycle.
+The generation handshake is still timing-sensitive on this GPU and the
+path is not part of the regression suite; treat it as experimental.
 
 It is **not a performance win on this machine**: the host/device handoff costs
 roughly 66–100 ms per job, far worse than batching (~0.03 ms). It is kept as a

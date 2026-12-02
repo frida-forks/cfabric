@@ -557,8 +557,15 @@ int cf_gpu_persistent_wait(int job, uint64_t *args,
     if (!s_pers.active || job < 0 || job >= s_pers.njobs) return -1;
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
+    unsigned spins = 0;
     for (;;) {
         if (__atomic_load_n(&s_pers.h_jobs_done[job], __ATOMIC_ACQUIRE) >= s_pers.gen) break;
+        /* Re-publish the generation periodically: a worker that sampled the
+         * counter mid-update can otherwise miss a job. */
+        if (++spins == 1000000u) {
+            __atomic_store_n(&s_pers.h_control[0], s_pers.gen, __ATOMIC_RELEASE);
+            spins = 0;
+        }
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         if ((now.tv_sec - t0.tv_sec) * 1000000000LL + now.tv_nsec - t0.tv_nsec > 5000000000LL) {
