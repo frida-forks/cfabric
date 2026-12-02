@@ -1232,11 +1232,8 @@ static bool inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(R_OK);
             DEFINE_HOST_INT(W_OK);
             DEFINE_HOST_INT(X_OK);
-#ifdef __APPLE__
-            DEFINE_MACRO("_SC_NPROCESSORS_ONLN", "58");
-#else
-            DEFINE_MACRO("_SC_NPROCESSORS_ONLN", "84");
-#endif
+            DEFINE_HOST_INT(_SC_NPROCESSORS_ONLN);
+            DEFINE_HOST_INT(_SC_PAGESIZE);
             pp_emit_str(
                 "extern ssize_t read(int, void *, size_t);\n"
                 "extern ssize_t write(int, const void *, size_t);\n"
