@@ -937,6 +937,7 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern double fma(double, double, double);\n"
                 "extern double scalbn(double, int);\n"
                 "extern double ldexp(double, int);\n"
+                "extern double frexp(double, int *);\n"
                 "extern float sqrtf(float);\n"
                 "extern float fabsf(float);\n"
                 "extern float floorf(float);\n"
