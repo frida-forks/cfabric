@@ -554,6 +554,35 @@ static void inject_sigset(void) {
 #endif
 }
 
+static void inject_siginfo(void) {
+    inject_sys_types();
+    pp_emit_str("typedef struct __cf_siginfo siginfo_t;\n");
+#define SIGINFO_FIELD(name, type) \
+    {#name, offsetof(siginfo_t, name), sizeof(((siginfo_t *)0)->name), HOST_ALIGN(type), #type, false, 0}
+    HostField fields[] = {
+        SIGINFO_FIELD(si_signo, int), SIGINFO_FIELD(si_errno, int), SIGINFO_FIELD(si_code, int),
+#ifdef __linux__
+        {"", offsetof(siginfo_t, si_addr), sizeof(void *), HOST_ALIGN(void *),
+         "union { void *si_addr; pid_t si_pid; }", false, 0},
+#else
+        SIGINFO_FIELD(si_addr, void *), SIGINFO_FIELD(si_pid, pid_t),
+#endif
+    };
+#undef SIGINFO_FIELD
+#ifdef __linux__
+    if (offsetof(siginfo_t, si_addr) != offsetof(siginfo_t, si_pid))
+        cf_die(0, "cannot represent host siginfo_t layout");
+#endif
+    emit_host_struct("__cf_siginfo", fields, sizeof(fields) / sizeof(fields[0]),
+                     sizeof(siginfo_t), HOST_ALIGN(siginfo_t));
+#ifdef TRAP_TRACE
+    DEFINE_HOST_INT(TRAP_TRACE);
+#endif
+#ifdef TRAP_BRKPT
+    DEFINE_HOST_INT(TRAP_BRKPT);
+#endif
+}
+
 static void inject_select(void) {
     if (s_vhdr_seen[27]) return;
     s_vhdr_seen[27] = 1;
@@ -1386,6 +1415,7 @@ static bool inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(SIG_SETMASK);
             DEFINE_HOST_INT(SIG_UNBLOCK);
             inject_sigset();
+            inject_siginfo();
             pp_emit_str(
                 "typedef void (*__cf_sighandler)(int);\n"
                 "extern __cf_sighandler signal(int, __cf_sighandler);\n"
