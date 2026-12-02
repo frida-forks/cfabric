@@ -651,17 +651,27 @@ static CType usual_arith_type(CType a, CType b) {
  * Constant Expression Parser (Array Sizes, Enum Values, Case Labels, Globals)
  * ============================================================================ */
 static bool is_type_start(uint32_t pos);
+static bool is_type_qualifier(uint16_t kind);
 static void parse_typedef_decl(void);
 static CType parse_type_name(void);
 static int64_t parse_const_expr(void);
 
-static void parse_array_dimensions(CType *type) {
+static void parse_array_dimensions(CType *type, bool parameter) {
     uint32_t lengths[64];
     size_t count = 0;
     while (peek_kind() == TOK_LBRACK) {
         if (count == sizeof(lengths) / sizeof(*lengths))
             cf_die((int)cur_line(), "too many array dimensions");
         s_pos++;
+        bool minimum = false;
+        if (parameter && !count) {
+            while (is_type_qualifier(peek_kind()) || (!minimum && peek_kind() == TOK_KW_STATIC)) {
+                if (peek_kind() == TOK_KW_STATIC) minimum = true;
+                s_pos++;
+            }
+        }
+        if (minimum && peek_kind() == TOK_RBRACK)
+            cf_die((int)cur_line(), "static array parameter requires a bound");
         if (count && peek_kind() == TOK_RBRACK)
             cf_die((int)cur_line(), "only the outer array dimension can omit its size");
         lengths[count++] = peek_kind() == TOK_RBRACK ? 0 : (uint32_t)parse_const_expr();
@@ -1082,7 +1092,7 @@ static FnSig parse_fn_parameters(CType ret_ty, CfStr *names) {
                 pt = fnptr;
             } else {
                 name = parse_declarator_name();
-                parse_array_dimensions(&pt);
+                parse_array_dimensions(&pt, true);
                 if (pt.is_array && !pt.ptr_to_arr) {
                     pt = ptr_to(pt);
                 } else if (is_function_type(pt)) {
@@ -1115,11 +1125,11 @@ static bool try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, CType *out_ty) 
         s_pos++;
     }
     CType ft = make_type(TY_VOID);
-    parse_array_dimensions(&ft);
+    parse_array_dimensions(&ft, false);
     expect_tok(TOK_RPAREN, "')' in function pointer declarator");
     if (!ft.is_array && peek_kind() == TOK_LBRACK) {
         CType at = ret_ty;
-        parse_array_dimensions(&at);
+        parse_array_dimensions(&at, false);
         while (pointers--) at = addr_of_type(at);
         *out_ty = at;
         return true;
@@ -1177,7 +1187,7 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
                 fname = tok_name(cur_tok());
                 s_pos++;
                 flexible = peek_kind() == TOK_LBRACK && g_cf.tokens[s_pos + 1].kind == TOK_RBRACK;
-                parse_array_dimensions(&ft);
+                parse_array_dimensions(&ft, false);
             }
             uint8_t bit_size = 0;
             if (peek_kind() == TOK_COLON) {
@@ -1398,7 +1408,7 @@ static CType parse_type_name(void) {
         try_parse_fn_ptr_decl(t, NULL, &fpt);
         return fpt;
     }
-    parse_array_dimensions(&t);
+    parse_array_dimensions(&t, false);
     return t;
 }
 
@@ -3832,7 +3842,7 @@ static void synth_local_decl(void) {
                  * uninitialised local there restarted the demo every tic.
                  * Arrays are common here too (`extern int forwardmove[2];`). */
                 for (;;) {
-                    parse_array_dimensions(&ty);
+                    parse_array_dimensions(&ty, false);
                     parse_attributes(&attrs);
                     register_extern_var(name, ty, attrs.visibility);
                     if (peek_kind() != TOK_COMMA) break;
@@ -3870,7 +3880,7 @@ static void synth_local_decl(void) {
                        sig.num_params * sizeof(sig.param_types[0]));
                 return;
             }
-            parse_array_dimensions(&ty);
+            parse_array_dimensions(&ty, false);
         }
         parse_attributes(&attrs);
         if (attrs.packed)
@@ -7335,7 +7345,7 @@ static void parse_typedef_decl(void) {
                 base = make_type(TY_VOID);
                 base.fn_sig = register_fn_sig(sig);
             }
-            parse_array_dimensions(&base);
+            parse_array_dimensions(&base, false);
         }
         parse_attributes(&attrs);
         if (attrs.packed)
@@ -7612,7 +7622,7 @@ void cf_synth_program(void) {
 
         /* Global variable declaration(s) */
         for (;;) {
-            parse_array_dimensions(&ty);
+            parse_array_dimensions(&ty, false);
             parse_attributes(&attrs);
             if (attrs.packed)
                 cf_die((int)cur_line(), "packed attribute must be applied to a struct, union or field");
