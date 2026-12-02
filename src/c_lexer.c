@@ -1546,7 +1546,16 @@ static bool inject_virtual_header(CfStr hdr) {
             inject_select();
             HostField zone[] = { HOST_FIELD(timezone, tz_minuteswest), HOST_FIELD(timezone, tz_dsttime) };
             EMIT_HOST_STRUCT(timezone, zone);
-            pp_emit_str("extern int gettimeofday(struct timeval *, void *);\n");
+            HostField timer[] = {
+                HOST_NESTED(itimerval, it_interval, timeval), HOST_NESTED(itimerval, it_value, timeval),
+            };
+            EMIT_HOST_STRUCT(itimerval, timer);
+            DEFINE_HOST_INT(ITIMER_REAL);
+            DEFINE_HOST_INT(ITIMER_VIRTUAL);
+            DEFINE_HOST_INT(ITIMER_PROF);
+            pp_emit_str("extern int gettimeofday(struct timeval *, void *);\n"
+                        "extern int getitimer(int, struct itimerval *);\n"
+                        "extern int setitimer(int, const struct itimerval *, struct itimerval *);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/uio.h"))) {
         if (!s_vhdr_seen[VH_UIO]) {
