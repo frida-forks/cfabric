@@ -946,6 +946,8 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern double floor(double);\n"
                 "extern double ceil(double);\n"
                 "extern double round(double);\n"
+                "extern double trunc(double);\n"
+                "extern long lrint(double);\n"
                 "extern double sin(double);\n"
                 "extern double cos(double);\n"
                 "extern double tan(double);\n"
