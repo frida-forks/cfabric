@@ -1475,6 +1475,7 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern int pause(void);\n"
                 "extern int nice(int);\n"
                 "extern int getpid(void);\n"
+                "extern pid_t getpgid(pid_t);\n"
                 "extern uid_t getuid(void);\n"
                 "extern uid_t geteuid(void);\n"
                 "extern gid_t getgid(void);\n"
