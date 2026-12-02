@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <semaphore.h>
 #include <signal.h>
 #include <time.h>
@@ -185,7 +186,7 @@ static void macro_index_insert(uint32_t idx) {
     s_macro_next[idx] = s_macro_head[b];
     s_macro_head[b] = (int32_t)idx + 1;
 }
-static uint8_t  s_vhdr_seen[28]; /* prevent duplicate virtual header injection */
+static uint8_t  s_vhdr_seen[30]; /* prevent duplicate virtual header injection */
 
 /* ---- pp_buf line -> original source line ----------------------------------
  * The preprocessor inlines #include bodies and virtual <stdio.h>-style headers
@@ -433,6 +434,15 @@ static void inject_timespec(void) {
     s_vhdr_seen[19] = 1;
     HostField fields[] = { HOST_FIELD(timespec, tv_sec), HOST_FIELD(timespec, tv_nsec) };
     EMIT_HOST_STRUCT(timespec, fields);
+}
+
+static void inject_user_ids(void) {
+    if (s_vhdr_seen[28]) return;
+    s_vhdr_seen[28] = 1;
+    char text[96];
+    snprintf(text, sizeof(text), "typedef uint%zu_t uid_t;\ntypedef uint%zu_t gid_t;\n",
+             8 * sizeof(uid_t), 8 * sizeof(gid_t));
+    pp_emit_str(text);
 }
 
 static void inject_select(void) {
@@ -895,9 +905,12 @@ static void inject_virtual_header(CfStr hdr) {
      * On a target with no host libc (wasm, --bare-metal, Verilog) these resolve
      * to nothing, and the emit stage reports
      * `unresolved external symbol 'X' (not available for this target)`. */
+    } else if (cf_str_eq(hdr, CF_STR_LIT("sys/types.h"))) {
+        inject_user_ids();
     } else if (cf_str_eq(hdr, CF_STR_LIT("unistd.h"))) {
         if (!s_vhdr_seen[8]) {
             s_vhdr_seen[8] = 1;
+            inject_user_ids();
             DEFINE_MACRO("STDIN_FILENO",  "0");
             DEFINE_MACRO("STDOUT_FILENO", "1");
             DEFINE_MACRO("STDERR_FILENO", "2");
@@ -935,6 +948,10 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern unsigned int sleep(unsigned int);\n"
                 "extern int usleep(unsigned int);\n"
                 "extern int getpid(void);\n"
+                "extern uid_t getuid(void);\n"
+                "extern uid_t geteuid(void);\n"
+                "extern gid_t getgid(void);\n"
+                "extern gid_t getegid(void);\n"
                 /* Used by the parallel --link workers. */
                 "extern int fork(void);\n"
                 "extern int dup2(int, int);\n"
@@ -947,6 +964,20 @@ static void inject_virtual_header(CfStr hdr) {
              * symbol, declared only when CFabric was built there. */
             pp_emit_str("extern void sys_icache_invalidate(void *, size_t);\n");
 #endif
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("pwd.h"))) {
+        if (!s_vhdr_seen[29]) {
+            s_vhdr_seen[29] = 1;
+            inject_user_ids();
+            HostField fields[] = {
+                HOST_TYPED(passwd, pw_name, char *), HOST_TYPED(passwd, pw_passwd, char *),
+                HOST_FIELD(passwd, pw_uid), HOST_FIELD(passwd, pw_gid),
+                HOST_TYPED(passwd, pw_gecos, char *), HOST_TYPED(passwd, pw_dir, char *),
+                HOST_TYPED(passwd, pw_shell, char *),
+            };
+            EMIT_HOST_STRUCT(passwd, fields);
+            pp_emit_str("extern struct passwd *getpwuid(uid_t);\n"
+                        "extern struct passwd *getpwnam(const char *);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("dirent.h"))) {
         if (!s_vhdr_seen[22]) {
