@@ -636,11 +636,15 @@ void cf_gpu_emit_source(void) {
                    "static inline double cf_bits_f64(uint64_t u) {\n"
                    "    union { double f; uint64_t u; } x; x.u = u; return x.f; }\n\n");
     }
+    unsigned emitted = 0;
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
         if (!g_cf.cores[i].is_defined) continue;
         if (s_kernel_filter[0] && strcmp(s_kernel_filter, g_cf.cores[i].name) != 0) continue;
         emit_core(&g_cf.cores[i]);
+        emitted++;
     }
+    if (s_kernel_filter[0] && !emitted)
+        cf_die(0, "GPU kernel '%s' not found (check --gpu-kernel)", s_kernel_filter);
     s_gpu_src[s_gpu_len] = '\0';
 }
 

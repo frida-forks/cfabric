@@ -161,6 +161,7 @@ individually, but loops with cross-iteration dependencies (reductions) are not
 safe and are not transformed.
 `main()` and libc I/O are still not device-callable. Use
 `--gpu-kernel=<name>` to emit only one kernel function from an ordinary C file
+(such as `tests/programs/03_dsp_fusion.c`: `poly_mac` returns 52 on the GPU)
 that also defines `main()`; the filtered-out host cores are never compiled for
 the device.
 
@@ -206,3 +207,7 @@ Map outlined `--parallel` cores (`src/opt.c:16-140`) to thread blocks (Metal
 and division ops, device math intrinsics for externs, reductions/atomics, and
 grow the launch API beyond a single kernel. Only after hardware validation
 should any of this be considered production-ready.
+
+Known gap: MSL does not support `double`, so FP64 kernels (e.g. `fp_mac` in the
+same file) cannot be emitted to Metal. FP32 is supported. A missing
+`--gpu-kernel` name is now a diagnostic rather than an empty module.
