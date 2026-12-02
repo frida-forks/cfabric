@@ -4010,11 +4010,6 @@ static void synth_local_decl(void) {
             gv->alignment = (uint8_t)al;
             g_cf.data_used = (g_cf.data_used + al - 1) & ~(al - 1);
             gv->data_off = g_cf.data_used;
-            gv->byte_size = has_init ? parse_glob_init_into(gv->data_off, &ty, true) : cf_type_size(ty);
-            gv->type      = ty;
-            if (gv->byte_size > DATA_ARENA_SIZE - g_cf.data_used)
-                cf_die((int)cur_line(), "global data arena overflow");
-            g_cf.data_used += gv->byte_size;
             if (s_local_count >= MAX_LOCALS) cf_die((int)cur_line(), "too many local variables");
             LocalVar *lv = &s_locals[s_local_count++];
             memset(lv, 0, sizeof(*lv));
@@ -4022,6 +4017,12 @@ static void synth_local_decl(void) {
             lv->type        = ty;
             lv->scope_depth = s_scope_depth;
             lv->global_idx  = (int16_t)gi;
+            gv->type = ty;
+            gv->byte_size = has_init ? parse_glob_init_into(gv->data_off, &ty, true) : cf_type_size(ty);
+            lv->type = gv->type = ty;
+            if (gv->byte_size > DATA_ARENA_SIZE - g_cf.data_used)
+                cf_die((int)cur_line(), "global data arena overflow");
+            g_cf.data_used += gv->byte_size;
         } else {
             add_local_var(name, ty, has_init, attrs.alignment);
         }
@@ -7313,7 +7314,9 @@ static bool parse_static_address(GlobalInit *init, CType *type, bool addressed, 
             object = g_cf.globals[init->sym_id].type;
         } else if (peek_kind() == TOK_IDENT) {
             CfStr name = tok_name(cur_tok());
-            int id = find_symbol(SYM_GLOBAL, name);
+            int local = find_local(name);
+            int id = local >= 0 ? s_locals[local].global_idx : find_symbol(SYM_GLOBAL, name);
+            if (local >= 0 && id < 0) goto no_address;
             if (id >= 0) {
                 s_pos++;
                 init->sym_kind = INIT_GLOBAL;
