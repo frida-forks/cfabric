@@ -616,6 +616,9 @@ suffix %s %c\n", TEXT, symbol);
         #if UINT32_C(0x80000000) != 2147483648
         #error fixed-width literal failed preprocessing
         #endif
+        #if !defined(UINTPTR_MAX) || INTPTR_MAX < INT64_MAX || INTPTR_MIN > INT64_MIN
+        #error incorrect pointer-width limits on this target
+        #endif
         static int8_t c[] = { INT8_C(-1), INT8_C(127) };
         int main(void) {
             printf("%zu %zu %zu %lx %d\\n", sizeof(INT8_C(1)), sizeof(UINT32_C(0xffffffff)),
