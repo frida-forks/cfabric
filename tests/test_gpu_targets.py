@@ -401,6 +401,29 @@ def main():
             else:
                 print("  [SKIP] stack-frame probe could not be compiled")
 
+    # 5o. Scalar FP64 lowered to FP32 for Metal
+    real = os.path.join(ROOT, "tests", "programs", "03_dsp_fusion.c")
+    probe = os.path.join(ROOT, "tests", "gpu_generic_probe.c")
+    if shutil.which("xcrun") and os.path.exists(real) and os.path.exists(probe):
+        with tempfile.TemporaryDirectory() as td:
+            msl = os.path.join(td, "fp.metal")
+            e = run([CF, "--gpu=metal", "--gpu-kernel=fp_mac", real, "-o", msl])
+            exe = os.path.join(td, "probe")
+            cc = subprocess.run(["cc", "-std=c99", "-I" + os.path.join(ROOT, "include"),
+                                 probe, "-L" + ROOT, "-lcfabric", "-o", exe],
+                                cwd=ROOT, capture_output=True, text=True)
+            if e.returncode == 0 and cc.returncode == 0:
+                env = dict(os.environ); env["DYLD_LIBRARY_PATH"] = ROOT
+                got = subprocess.run([exe, msl, "2", "3", "4", "5"], cwd=ROOT,
+                                     capture_output=True, text=True, env=env, timeout=120)
+                ok = got.returncode == 0 and got.stdout.startswith("0 22 ")
+                print(f"  [{'PASS' if ok else 'FAIL'}] scalar f64 lowered to f32: fp_mac -> 22")
+                if not ok:
+                    print(f"         out={got.stdout[:200]!r} err={got.stderr[:200]!r}")
+                    fails += 1
+            else:
+                print("  [SKIP] FP probe could not be compiled")
+
     # 6. Launcher fails cleanly without vendor drivers
     fixture = os.path.join(ROOT, "tests", "gpu_launch_probe.c")
     if os.path.exists(fixture):

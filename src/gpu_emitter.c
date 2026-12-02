@@ -55,7 +55,9 @@ static const char *ptx_type(uint16_t wire) {
     return is_fp(wire) ? (is_f32(wire) ? "f32" : "f64") : "u64";
 }
 static const char *c_type(uint16_t wire) {
-    return is_fp(wire) ? (is_f32(wire) ? "float" : "double") : "uint64_t";
+    /* MSL has no double: lower f64 to float (documented precision loss). */
+    if (is_fp(wire) && !is_f32(wire) && !s_msl) return "double";
+    return is_fp(wire) ? "float" : "uint64_t";
 }
 
 static void reg(char *out, size_t cap, uint16_t wire) {
@@ -118,11 +120,20 @@ static void emit_const(uint32_t idx, const Node *n) {
     else if (is_fp((uint16_t)idx)) {
         /* FP constants live in the pool as bit patterns; convert them back to
          * float/double rather than assigning the integer value. */
-        if (is_f32((uint16_t)idx))
-            gpu_printf("  r%u = cf_bits_f32(0x%08xU);\n", idx, (unsigned)(uint32_t)v);
-        else
+        if (is_f32((uint16_t)idx) || s_msl) {
+            uint32_t bits;
+            if (is_f32((uint16_t)idx)) bits = (uint32_t)v;
+            else {
+                double d; float f;
+                memcpy(&d, &v, sizeof(d));
+                f = (float)d;
+                memcpy(&bits, &f, sizeof(bits));
+            }
+            gpu_printf("  r%u = cf_bits_f32(0x%08xU);\n", idx, bits);
+        } else {
             gpu_printf("  r%u = cf_bits_f64(0x%016llxULL);\n", idx,
                        (unsigned long long)v);
+        }
     } else gpu_printf("  r%u = 0x%llxULL;\n", idx, (unsigned long long)v);
 }
 
@@ -363,6 +374,8 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
     case OP_MEM_LD: {
         uint8_t mk = MEM_AUX_KIND(n->aux);
         if (s_ptx && mk != MEM_I64) reject(n->op, idx, core, n);
+        if (s_msl && mk == MEM_F64)
+            cf_die(0, "GPU backend: FP64 memory access is not supported on Metal");
         reg(d, sizeof(d), (uint16_t)idx); reg(a, sizeof(a), n->in0);
         if (s_ptx) gpu_printf("  ld.global.u64 %s, [%s + %d];\n", d, a, n->imm);
         else {
@@ -383,6 +396,8 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
     case OP_MEM_ST: {
         uint8_t mk = MEM_AUX_KIND(n->aux);
         if (s_ptx && mk != MEM_I64) reject(n->op, idx, core, n);
+        if (s_msl && mk == MEM_F64)
+            cf_die(0, "GPU backend: FP64 memory access is not supported on Metal");
         char v[32], idxr[32]; reg(v, sizeof(v), n->in2); reg(a, sizeof(a), n->in0);
         if (s_ptx) gpu_printf("  st.global.u64 [%s + %d], %s;\n", a, n->imm, v);
         else {
