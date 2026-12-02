@@ -22,6 +22,7 @@
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -183,7 +184,7 @@ static void macro_index_insert(uint32_t idx) {
     s_macro_next[idx] = s_macro_head[b];
     s_macro_head[b] = (int32_t)idx + 1;
 }
-static uint8_t  s_vhdr_seen[26]; /* prevent duplicate virtual header injection */
+static uint8_t  s_vhdr_seen[27]; /* prevent duplicate virtual header injection */
 
 /* ---- pp_buf line -> original source line ----------------------------------
  * The preprocessor inlines #include bodies and virtual <stdio.h>-style headers
@@ -1048,6 +1049,15 @@ static void inject_virtual_header(CfStr hdr) {
             HostField zone[] = { HOST_FIELD(timezone, tz_minuteswest), HOST_FIELD(timezone, tz_dsttime) };
             EMIT_HOST_STRUCT(timezone, zone);
             pp_emit_str("extern int gettimeofday(struct timeval *, void *);\n");
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("sys/file.h"))) {
+        if (!s_vhdr_seen[26]) {
+            s_vhdr_seen[26] = 1;
+            DEFINE_HOST_INT(LOCK_SH);
+            DEFINE_HOST_INT(LOCK_EX);
+            DEFINE_HOST_INT(LOCK_NB);
+            DEFINE_HOST_INT(LOCK_UN);
+            pp_emit_str("extern int flock(int, int);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/mman.h"))) {
         if (!s_vhdr_seen[11]) {
