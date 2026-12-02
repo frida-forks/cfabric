@@ -1526,18 +1526,22 @@ static uint16_t emit_atomic(uint8_t op, CType type, uint16_t addr, uint16_t valu
     return wire;
 }
 
-static ExprVal atomic_update(LVal lv, ExprVal delta, bool subtract, bool return_new) {
-    CType type = lv.type;
-    type.atomic_level = 0;
-    if (!type.ptr_depth && type.base == TY_BOOL)
-        cf_die((int)cur_line(), "atomic arithmetic requires an integer other than _Bool or a pointer");
+static uint16_t atomic_addend(CType type, ExprVal delta, bool subtract) {
     uint16_t step = coerce_wire(delta.wire, delta.type, type.ptr_depth ? make_type(TY_I64) : type);
     if (type.ptr_depth) {
         uint32_t stride = cf_type_size(deref_type(type));
         if (stride != 1)
             step = emit_node(OP_MUL, FLAG_PURE, 0, step, emit_const_int(stride), WIRE_NONE, 0);
     }
-    if (subtract) step = emit_node(OP_NEG, FLAG_PURE, 0, step, WIRE_NONE, WIRE_NONE, 0);
+    return subtract ? emit_node(OP_NEG, FLAG_PURE, 0, step, WIRE_NONE, WIRE_NONE, 0) : step;
+}
+
+static ExprVal atomic_update(LVal lv, ExprVal delta, bool subtract, bool return_new) {
+    CType type = lv.type;
+    type.atomic_level = 0;
+    if (!type.ptr_depth && type.base == TY_BOOL)
+        cf_die((int)cur_line(), "atomic arithmetic requires an integer other than _Bool or a pointer");
+    uint16_t step = atomic_addend(type, delta, subtract);
     uint16_t value = emit_atomic(OP_ATOMIC_ADD, type, lval_address(lv), step, ATOMIC_SEQ_CST);
     if (return_new) {
         value = emit_node(OP_ADD, FLAG_PURE, 0, value, step, WIRE_NONE, 0);
@@ -2479,8 +2483,12 @@ static ExprVal synth_atomic_builtin(uint8_t op, enum AtomicRmw rmw, uint32_t lin
     if (op != OP_ATOMIC_LD) {
         expect_tok(TOK_COMMA, "',' before atomic value");
         ExprVal operand = synth_assign();
-        value = coerce_wire(operand.wire, operand.type, type);
-        if (rmw == ATOMIC_RMW_SUB) value = emit_node(OP_NEG, FLAG_PURE, 0, value, WIRE_NONE, WIRE_NONE, 0);
+        if (rmw == ATOMIC_RMW_C11_ADD || rmw == ATOMIC_RMW_C11_SUB) {
+            value = atomic_addend(type, operand, rmw == ATOMIC_RMW_C11_SUB);
+        } else {
+            value = coerce_wire(operand.wire, operand.type, type);
+            if (rmw == ATOMIC_RMW_SUB) value = emit_node(OP_NEG, FLAG_PURE, 0, value, WIRE_NONE, WIRE_NONE, 0);
+        }
     }
     int order = parse_atomic_order(op, line);
     expect_tok(TOK_RPAREN, "')' after atomic operation");
@@ -2585,6 +2593,10 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
         return synth_atomic_builtin(OP_ATOMIC_ADD, ATOMIC_RMW_ADD, line);
     if (cf_str_eq(name, CF_STR_LIT("__atomic_fetch_sub")))
         return synth_atomic_builtin(OP_ATOMIC_ADD, ATOMIC_RMW_SUB, line);
+    if (cf_str_eq(name, CF_STR_LIT("__cf_atomic_fetch_add")))
+        return synth_atomic_builtin(OP_ATOMIC_ADD, ATOMIC_RMW_C11_ADD, line);
+    if (cf_str_eq(name, CF_STR_LIT("__cf_atomic_fetch_sub")))
+        return synth_atomic_builtin(OP_ATOMIC_ADD, ATOMIC_RMW_C11_SUB, line);
     if (cf_str_eq(name, CF_STR_LIT("__atomic_fetch_and")))
         return synth_atomic_builtin(OP_ATOMIC_RMW, ATOMIC_RMW_AND, line);
     if (cf_str_eq(name, CF_STR_LIT("__atomic_fetch_or")))

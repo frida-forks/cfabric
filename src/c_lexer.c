@@ -207,7 +207,8 @@ static void macro_index_insert(uint32_t idx) {
 }
 enum {
     VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_IOCTL, VH_GRP,
-    VH_NETDB, VH_NET_IF, VH_SIGSET, VH_POLL, VH_PTRACE, VH_UIO, VH_SHM, VH_XATTR, VH_MALLOC, VH_COUNT
+    VH_NETDB, VH_NET_IF, VH_SIGSET, VH_POLL, VH_PTRACE, VH_UIO, VH_SHM, VH_XATTR, VH_MALLOC,
+    VH_ATOMICS, VH_COUNT
 };
 static uint8_t  s_vhdr_seen[VH_COUNT]; /* prevent duplicate virtual header injection */
 
@@ -609,6 +610,56 @@ static void inject_sigaction(void) {
     pp_emit_str("extern int sigaction(int, const struct sigaction *, struct sigaction *);\n");
 }
 
+static void inject_stdatomic(void) {
+    if (s_vhdr_seen[VH_ATOMICS]) return;
+    s_vhdr_seen[VH_ATOMICS] = 1;
+    pp_emit_str(
+        "typedef enum { memory_order_relaxed = 0, memory_order_consume = 1,\n"
+        "    memory_order_acquire = 2, memory_order_release = 3,\n"
+        "    memory_order_acq_rel = 4, memory_order_seq_cst = 5 } memory_order;\n"
+        "typedef _Atomic(_Bool) atomic_bool;\n"
+        "typedef _Atomic(char) atomic_char;\n"
+        "typedef _Atomic(signed char) atomic_schar;\n"
+        "typedef _Atomic(unsigned char) atomic_uchar;\n"
+        "typedef _Atomic(short) atomic_short;\n"
+        "typedef _Atomic(unsigned short) atomic_ushort;\n"
+        "typedef _Atomic(int) atomic_int;\n"
+        "typedef _Atomic(unsigned int) atomic_uint;\n"
+        "typedef _Atomic(long) atomic_long;\n"
+        "typedef _Atomic(unsigned long) atomic_ulong;\n"
+        "typedef _Atomic(long long) atomic_llong;\n"
+        "typedef _Atomic(unsigned long long) atomic_ullong;\n"
+        "typedef _Atomic(size_t) atomic_size_t;\n"
+    );
+#define ATOMIC_FUNCTION(name, body, ...) \
+    define_macro(CF_STR_LIT(name), CF_STR_LIT(body), (CfStr[]){__VA_ARGS__}, \
+                 sizeof((CfStr[]){__VA_ARGS__}) / sizeof(CfStr), false, true)
+#define ATOMIC_BINARY(name, builtin) \
+    ATOMIC_FUNCTION(#name "_explicit", #builtin "(o, v, m)", CF_STR_LIT("o"), CF_STR_LIT("v"), CF_STR_LIT("m")); \
+    ATOMIC_FUNCTION(#name, #builtin "(o, v, memory_order_seq_cst)", CF_STR_LIT("o"), CF_STR_LIT("v"))
+#define ATOMIC_COMPARE(name, weak) \
+    ATOMIC_FUNCTION(#name "_explicit", "__atomic_compare_exchange_n(o, e, v, " #weak ", s, f)", \
+                    CF_STR_LIT("o"), CF_STR_LIT("e"), CF_STR_LIT("v"), CF_STR_LIT("s"), CF_STR_LIT("f")); \
+    ATOMIC_FUNCTION(#name, #name "_explicit(o, e, v, memory_order_seq_cst, memory_order_seq_cst)", \
+                    CF_STR_LIT("o"), CF_STR_LIT("e"), CF_STR_LIT("v"))
+    ATOMIC_FUNCTION("atomic_load_explicit", "__atomic_load_n(o, m)", CF_STR_LIT("o"), CF_STR_LIT("m"));
+    ATOMIC_FUNCTION("atomic_load", "__atomic_load_n(o, memory_order_seq_cst)", CF_STR_LIT("o"));
+    ATOMIC_FUNCTION("atomic_init", "__atomic_store_n(o, v, memory_order_relaxed)", CF_STR_LIT("o"), CF_STR_LIT("v"));
+    ATOMIC_FUNCTION("ATOMIC_VAR_INIT", "(v)", CF_STR_LIT("v"));
+    ATOMIC_BINARY(atomic_store, __atomic_store_n);
+    ATOMIC_BINARY(atomic_exchange, __atomic_exchange_n);
+    ATOMIC_BINARY(atomic_fetch_add, __cf_atomic_fetch_add);
+    ATOMIC_BINARY(atomic_fetch_sub, __cf_atomic_fetch_sub);
+    ATOMIC_BINARY(atomic_fetch_and, __atomic_fetch_and);
+    ATOMIC_BINARY(atomic_fetch_or, __atomic_fetch_or);
+    ATOMIC_BINARY(atomic_fetch_xor, __atomic_fetch_xor);
+    ATOMIC_COMPARE(atomic_compare_exchange_strong, 0);
+    ATOMIC_COMPARE(atomic_compare_exchange_weak, 1);
+#undef ATOMIC_COMPARE
+#undef ATOMIC_BINARY
+#undef ATOMIC_FUNCTION
+}
+
 static void inject_select(void) {
     if (s_vhdr_seen[27]) return;
     s_vhdr_seen[27] = 1;
@@ -916,6 +967,9 @@ static bool inject_virtual_header(CfStr hdr) {
             DEFINE_PRI_WIDTH(MAX);
             DEFINE_PRI_WIDTH(PTR);
         }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("stdatomic.h"))) {
+        if (g_cf.target_arch == ARCH_ARM64 && !(g_cf.cli_flags & CLI_VERILOG))
+            inject_stdatomic();
     } else if (cf_str_eq(hdr, CF_STR_LIT("stdalign.h"))) {
         if (!s_vhdr_seen[18]) {
             s_vhdr_seen[18] = 1;
