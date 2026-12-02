@@ -816,6 +816,8 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern time_t time(time_t *);\n"
                 "extern struct tm *localtime_r(const time_t *, struct tm *);\n"
                 "extern struct tm *gmtime_r(const time_t *, struct tm *);\n"
+                "extern char *asctime_r(const struct tm *, char *);\n"
+                "extern char *ctime_r(const time_t *, char *);\n"
             );
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("cfabric/mmio.h")) || cf_str_eq(hdr, CF_STR_LIT("mmio.h"))) {
@@ -1007,6 +1009,8 @@ static void inject_virtual_header(CfStr hdr) {
             s_vhdr_seen[20] = 1;
             HostField fields[] = { HOST_FIELD(timeval, tv_sec), HOST_FIELD(timeval, tv_usec) };
             EMIT_HOST_STRUCT(timeval, fields);
+            HostField zone[] = { HOST_FIELD(timezone, tz_minuteswest), HOST_FIELD(timezone, tz_dsttime) };
+            EMIT_HOST_STRUCT(timezone, zone);
             pp_emit_str("extern int gettimeofday(struct timeval *, void *);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/mman.h"))) {
