@@ -6790,7 +6790,17 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
             record_glob_init(off + i, MEM_U8, (unsigned char)str[i]);
         return;
     }
+    uint32_t start = s_pos;
     if (ty.fn_sig > 0 || ty.ptr_depth > 0) {
+        while (peek_kind() == TOK_LPAREN && is_type_start(s_pos + 1) && !is_compound_literal(s_pos)) {
+            s_pos++;
+            CType cast = parse_type_name();
+            expect_tok(TOK_RPAREN, "')' after constant pointer cast");
+            if (!cast.ptr_depth) {
+                s_pos = start;
+                break;
+            }
+        }
         if (peek_kind() == TOK_LAND) {
             uint32_t label = parse_label_address();
             record_global_initializer((GlobalInit){off, MEM_I64, INIT_LABEL, (uint16_t)label, 0});
@@ -6835,6 +6845,7 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
             }
         }
     }
+    s_pos = start;
     int64_t val = parse_const_val_for_type(ty);
     record_glob_init(off, type_to_mem_kind(ty), val);
 }

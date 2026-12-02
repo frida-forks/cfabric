@@ -309,6 +309,19 @@ def differential_cases():
          "int main(void) { struct Type299 last = {33};",
          "return last.field + data.member149 != 42 || sizeof(data) != 600; }"])
 
+    out["cast_addresses_in_initializers"] = """
+        #include <stdio.h>
+        static int values[] = {7, 8, 9};
+        static void *middle = (void *)&values[1];
+        static const int *const first = (const int *)(void *)values;
+        static const char *text = (const char *)"abc";
+        static int *zero = (int *)0;
+        int main(void) {
+            printf("%d %d %c %d\\n", *(int *)middle, *first, text[1], zero == 0);
+            return 0;
+        }
+    """
+
     # C1: >128 simultaneously-live flip-flops in a loop.  The liveness bitsets
     # were only 128 bits wide while MAX_LOCALS is 512, so slot >=128 indexed
     # one word past the end and corrupted the neighbouring basic block.
