@@ -440,9 +440,10 @@ static void inject_timespec(void) {
 static void inject_user_ids(void) {
     if (s_vhdr_seen[28]) return;
     s_vhdr_seen[28] = 1;
-    char text[96];
-    snprintf(text, sizeof(text), "typedef uint%zu_t uid_t;\ntypedef uint%zu_t gid_t;\n",
-             8 * sizeof(uid_t), 8 * sizeof(gid_t));
+    char text[128];
+    snprintf(text, sizeof(text),
+             "typedef uint%zu_t uid_t;\ntypedef uint%zu_t gid_t;\ntypedef %sint%zu_t id_t;\n",
+             8 * sizeof(uid_t), 8 * sizeof(gid_t), (id_t)-1 > 0 ? "u" : "", 8 * sizeof(id_t));
     pp_emit_str(text);
 }
 
