@@ -206,10 +206,11 @@ With `--exe`, `-o` can also follow the source, and the output defaults to `a.out
 ./a.out
 ```
 
-Experimental GPU targets: `--gpu=cuda` emits PTX and `--gpu=hip` emits HIP C,
-both launched in-process through lazily `dlopen`ed vendor libraries. This is a
-first-stage backend with a documented subset and **no hardware validation yet**
-— see [`docs/gpu-targets.md`](docs/gpu-targets.md).
+Experimental GPU targets: `--gpu=cuda` emits PTX, `--gpu=hip` emits HIP C and
+`--gpu=metal` emits MSL, all launched in-process through lazily `dlopen`ed
+vendor libraries. The Metal backend is validated end-to-end on Apple Silicon
+(offline MSL compilation plus a live kernel run); CUDA/HIP remain text-only
+here. See [`docs/gpu-targets.md`](docs/gpu-targets.md).
 
 Source and preprocessor text stay in static buffers (1 MiB source, 4 MiB
 preprocessed text, 16 KiB scratch slices); oversized input is rejected with a

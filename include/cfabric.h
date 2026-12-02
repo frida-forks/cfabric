@@ -31,6 +31,10 @@ void *cf_get_fn(const char *name);
  * Returns 0 on success, -1 if table is full. */
 int cf_add_symbol(const char *name, void *addr);
 
+/* Enable CFabric's automatic --parallel loop partitioning for subsequent
+ * cf_compile() calls (0 disables it). */
+void cf_set_parallel_threads(int n);
+
 /* Nanoseconds spent compiling the last cf_compile() call. */
 int64_t cf_compile_ns(void);
 
@@ -42,6 +46,16 @@ const char *cf_last_error(void);
 
 /* Zero-reset the 16 MB static global/data arena between independent runs. */
 void cf_reset_globals(void);
+
+/* Read-only view of the data arena after the most recent cf_compile()/link,
+ * including values written by global initializer cores.  Used by GPU probes to
+ * give the device the same initial global state as the host. */
+void *cf_data_arena_ptr(void);
+uint32_t cf_data_size(void);
+
+/* Byte offset of a global/static variable inside the data arena, or
+ * 0xFFFFFFFFu when not found. Offsets are stable across CPU and GPU runs. */
+uint32_t cf_global_offset(const char *name);
 
 /* Source and preprocessor text use static buffers by default (zero malloc in
  * the compiler). Call with 1 to let them grow on the heap when compiling
@@ -75,6 +89,45 @@ void *cf_link_get_fn(const char *name);
 int cf_gpu_launch(const char *source, uint64_t *args, unsigned nargs,
                   unsigned char *globals, size_t globals_bytes,
                   unsigned blocks, unsigned threads);
+
+/* Explicit Apple Metal launcher (pure C: the Objective-C runtime and
+ * Metal.framework are loaded with dlopen). Sources the compiler emits with
+ * --gpu=metal are accepted; returns -1 with cf_last_error() on failure. */
+int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
+                    unsigned char *globals, size_t globals_bytes,
+                    unsigned blocks, unsigned threads);
+
+/* One call in a batched Metal submission. */
+typedef struct {
+    uint64_t      *args;         /* uint64_t[256] slot array; [255] is the result */
+    unsigned       nargs;
+    unsigned char *globals;      /* NULL: use the resident device buffer as-is */
+    size_t         globals_bytes;
+} CfGpuCall;
+
+/* Encode up to 64 launches into one command buffer and synchronize once.
+ * The program (MSL source) is compiled once and reused, as with cf_metal_launch. */
+int cf_gpu_launch_batch(const char *source, const void *calls, int ncalls,
+                        unsigned blocks, unsigned threads);  /* calls: CfGpuCall[] */
+
+/* Direct pointers into the cached device buffers. Write data there once and
+ * pass NULL for globals in a launch to avoid per-call host/device copies. */
+void *cf_gpu_args_ptr(void);
+void *cf_gpu_globals_ptr(void);
+
+/* Emit only the named kernel function from a source that also defines host
+ * code (e.g. main); the filtered-out cores are not compiled to the device. */
+void cf_gpu_set_kernel_filter(const char *name);
+
+/* Persistent kernel: one dispatch, many jobs. The device spins on an atomic
+ * generation counter; submit/wait use matching atomic operations on host. */
+int cf_gpu_persistent_start(const char *source, int njobs, unsigned threads_per_job,
+                            size_t globals_bytes);
+int cf_gpu_persistent_submit(int job, const uint64_t *args,
+                             const unsigned char *globals, size_t globals_bytes);
+int cf_gpu_persistent_wait(int job, uint64_t *args,
+                           unsigned char *globals, size_t globals_bytes);
+void cf_gpu_persistent_stop(void);
 
 /* Re-run the linked program's global initializer cores. */
 void cf_link_run_initializers(void);

@@ -79,6 +79,8 @@ void cf_set_buffer_growth(int enabled) {
     g_cf.allow_buffer_growth = enabled ? true : false;
 }
 
+void cf_set_parallel_threads(int n) { cf_set_par_threads(n); }
+
 int64_t cf_compile_ns(void) { return g_cf.compile_ns; }
 int64_t cf_code_bytes(void) { return (int64_t)g_cf.jit_len; }
 const char *cf_last_error(void) { return g_cf.last_err; }
@@ -87,4 +89,15 @@ void cf_reset_globals(void) {
     if (g_cf.data_arena && g_cf.data_used > 0) {
         memset(g_cf.data_arena, 0, g_cf.data_used);
     }
+}
+
+void *cf_data_arena_ptr(void) { return g_cf.data_arena; }
+uint32_t cf_data_size(void) { return g_cf.data_used; }
+
+uint32_t cf_global_offset(const char *name) {
+    if (!name) return 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < g_cf.global_count; i++)
+        if (strcmp(g_cf.globals[i].name, name) == 0)
+            return g_cf.globals[i].data_off;
+    return 0xFFFFFFFFu;
 }

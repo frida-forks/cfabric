@@ -18,6 +18,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
+
+#define GPU_DEVICE_HEAP_BYTES (1024u * 1024u)
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -36,6 +38,7 @@ static const char *arch_label(int arch) {
     if (arch == ARCH_RV64)  return "RV64";
     if (arch == ARCH_CUDA)  return "CUDA/PTX";
     if (arch == ARCH_HIP)   return "HIP/ROCm";
+    if (arch == ARCH_METAL) return "Metal/MSL";
     return "x86-64";
 }
 
@@ -82,8 +85,14 @@ static void print_usage(void) {
         "       cfabric [options] -e \"<c_code>\"\n"
         "Options:\n"
         "  --arch=arm64|x64|rv64|wasm  Target ISA (default: %s)\n"
-        "  --gpu=cuda|hip          Emit PTX or HIP C kernel source (in-process launch)\n"
+        "  --gpu=cuda|hip|metal    Emit PTX, HIP C or MSL kernel source (in-process)\n"
         "  --gpu-dump=<path>       Write GPU source to a file (default: stdout or -o)\n"
+        "  --gpu-run               Launch the emitted kernel in-process and print args[255]\n"
+        "  --gpu-arg=<int>         Kernel argument (repeatable, up to 16)\n"
+        "  --gpu-threads=<N>       Threads per kernel launch (default: 1)\n"
+        "  --gpu-persistent-dump   Emit the persistent kernel form (testing)\n"
+        "  --gpu-auto-loop         Rewrite simple counted loops as per-thread GPU work\n"
+        "  --gpu-kernel=<name>     Emit only that kernel function (skip host main)\n"
         "  --version              Print the CFabric version and host ISA\n"
         "  --zbb                  RV64: use Zbb (cpop/ctz) instead of SWAR sequences\n"
         "  --wasm-names           wasm: emit the \"name\" section (debug symbols)\n"
@@ -601,6 +610,9 @@ int main(int argc, char **argv) {
     if (grow_env && grow_env[0] && strcmp(grow_env, "0") != 0)
         g_cf.allow_buffer_growth = true;
 
+    uint64_t gpu_args[256] = {0};
+    int      gpu_nargs = 0;
+    unsigned gpu_threads = 1;
     const char *input_arg = NULL;
     const char *out_path  = NULL;
     int prog_arg_start    = argc;
@@ -706,9 +718,30 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--gpu=hip") == 0 || strcmp(a, "--arch=hip") == 0) {
             g_cf.target_arch = ARCH_HIP; continue;
         }
+        if (strcmp(a, "--gpu=metal") == 0 || strcmp(a, "--arch=metal") == 0) {
+            g_cf.target_arch = ARCH_METAL; continue;
+        }
         if (strncmp(a, "--gpu-dump=", 11) == 0) {
             out_path = a + 11;
             g_cf.cli_flags |= CLI_GPU_DUMP;
+            continue;
+        }
+        if (strcmp(a, "--gpu-run") == 0) { g_cf.cli_flags |= CLI_GPU_RUN; continue; }
+        if (strcmp(a, "--gpu-persistent-dump") == 0) { g_cf.cli_flags |= CLI_GPU_PERSIST; continue; }
+        if (strcmp(a, "--gpu-auto-loop") == 0) { g_cf.cli_flags |= CLI_GPU_AUTOLOOP; continue; }
+        if (strncmp(a, "--gpu-kernel=", 13) == 0) {
+            g_cf.cli_flags |= CLI_GPU_KERNEL;
+            cf_gpu_set_kernel_filter(a + 13);
+            continue;
+        }
+        if (strncmp(a, "--gpu-threads=", 14) == 0) {
+            gpu_threads = (unsigned)strtoul(a + 14, NULL, 0);
+            if (!gpu_threads) gpu_threads = 1;
+            continue;
+        }
+        if (strncmp(a, "--gpu-arg=", 10) == 0) {
+            if (gpu_nargs >= 16) cf_die(0, "at most 16 --gpu-arg values");
+            gpu_args[gpu_nargs++] = (uint64_t)strtoll(a + 10, NULL, 0);
             continue;
         }
         if (strcmp(a, "--wasm-names") == 0) {
@@ -789,7 +822,8 @@ int main(int argc, char **argv) {
         input_arg = a;
     }
 
-    bool gpu_mode = (g_cf.target_arch == ARCH_CUDA || g_cf.target_arch == ARCH_HIP);
+    bool gpu_mode = (g_cf.target_arch == ARCH_CUDA || g_cf.target_arch == ARCH_HIP ||
+                     g_cf.target_arch == ARCH_METAL);
     if (gpu_mode) {
         if (link_mode || native_inputs)
             cf_die(0, "GPU targets cannot be combined with native linking or --link");
@@ -926,6 +960,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    if (g_cf.cli_flags & CLI_GPU_AUTOLOOP) source = cf_gpu_autoloop(source);
 
     cf_compile_pipeline(source);
     cf_set_par_threads(g_cf.par_threads);
@@ -946,6 +981,7 @@ int main(int argc, char **argv) {
 
     /* GPU source emission (PTX or HIP C): no in-process JIT slab is used. */
     if (gpu_mode) {
+        if (g_cf.cli_flags & CLI_GPU_PERSIST) cf_gpu_emit_persistent();
         const char *text = cf_gpu_source();
         size_t len = cf_gpu_source_len();
         FILE *fp = stdout;
@@ -953,8 +989,17 @@ int main(int argc, char **argv) {
             fp = fopen(out_path, "w");
             if (!fp) cf_die(0, "cannot create GPU source file '%s'", out_path);
         }
-        if (len && fwrite(text, 1, len, fp) != len) cf_die(0, "short write of GPU source");
+        if ((out_path || !(g_cf.cli_flags & CLI_GPU_RUN)) && len &&
+            fwrite(text, 1, len, fp) != len) cf_die(0, "short write of GPU source");
         if (out_path) fclose(fp);
+        if (g_cf.cli_flags & CLI_GPU_RUN) {
+            if (cf_gpu_launch(text, gpu_args, 256,
+                              g_cf.data_used ? g_cf.data_arena : NULL,
+                              cf_gpu_device_extra_bytes(gpu_threads),
+                              1, gpu_threads) != 0)
+                cf_die(0, "%s", g_cf.last_err);
+            printf("result=%llu\n", (unsigned long long)gpu_args[255]);
+        }
         return 0;
     }
 

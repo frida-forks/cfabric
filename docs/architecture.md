@@ -14,7 +14,7 @@ flowchart LR
     PnR --> X64["5b. x86-64 Bitstream (bitstream_x64.c)"]
     PnR --> Rv["5c. RV64 Bitstream (bitstream_rv64.c)"]
     PnR --> Vlg["5d. Verilog-2001 HLS (verilog.c)"]
-    Synth --> Gpu["5e. GPU kernel source: PTX / HIP (gpu_emitter.c)"]
+    Synth --> Gpu["5e. GPU kernel source: PTX / HIP / MSL (gpu_emitter.c)"]
     Arm --> Run["6. MAP_JIT / mprotect / Bare-Metal"]
     X64 --> Run
     Rv --> Run
@@ -37,6 +37,7 @@ flowchart LR
 | `src/bitstream_rv64.c` | Direct RV64IMAFD (LP64D) encoder: R/I/S/B/U/J/R4 formats, `s1`/`s2..s11` + `fs0`/`fs2..fs11` Flip-Flops, `auipc`-relative literal & FP pools, SWAR `popcnt`/`ctz` (or single `cpop`/`ctz` under `--zbb`), and a fixed 3-region bare-metal memory map. |
 | `src/gpu_emitter.c` | Experimental GPU backend: PTX / HIP C kernel source for a documented netlist subset; static 4 MiB text buffer. |
 | `src/gpu_runtime.c` | Experimental in-process GPU launcher: lazily `dlopen`ed CUDA driver / HIP runtime compilation, device buffers, kernel launch. |
+| `src/gpu_metal.c` | Experimental Apple Metal launcher in pure C: `dlopen`s libobjc + Metal.framework, typed `objc_msgSend` calls, in-process MSL compilation and compute dispatch. |
 | `src/bm_arm64.c` | Bare-metal ARM64 EL1 boot header (`"ARM\x64"`, EL1 FP/SIMD enable, PL011 UART0, PSCI shutdown). |
 | `src/bm_x64.c` | Bare-metal x86-64 Multiboot1 ELF32 container with 32-bit → 64-bit Long Mode trampoline (1 GB 2 MB identity page tables, SSE enable, COM1 `0x3F8` serial, QEMU ACPI poweroff). |
 | `src/bm_rv64.c` | Bare-metal RV64 ELF64 (`EM_RISCV`, `EF_RISCV_FLOAT_ABI_DOUBLE`) writer with a 128-byte M-mode stub: parks secondary harts, sets `mstatus.FS`, `sp = 0x81000000`, zero-fills the data arena, runs the global initializer + `kmain`, then writes the SiFive Test Finisher. |
@@ -294,6 +295,33 @@ described there.
 `CF_JIT_TRACE=1` reports the slab strategy and each pipeline phase the run
 reaches, which is how the earlier failures were localised (to `preprocess_text`,
 and then to the frame bug in section 10).
+
+### The library is single-instance, not reentrant
+
+`libcfabric` is embeddable, but the whole compiler is one process-wide state:
+`CFState g_cf` (`src/runtime.c`) plus static tables for link state, parallel
+workers, the JIT slab, the preprocessor arena and, on the GPU targets, the
+lazily loaded CUDA/HIP API and kernel text (`src/gpu_runtime.c`,
+`src/gpu_emitter.c`). `cf_reset_globals()` only zeroes the data arena; it does
+not create a fresh compiler instance, and `cf_compile()`/`cf_link_files()` take
+no instance handle and hold no lock.
+
+Consequences for embedders:
+
+- **One compiler instance per process.** Two independent instances cannot
+  coexist: they would share `g_cf` and overwrite each other's programs.
+- **Not thread-safe.** Concurrent `cf_compile()` calls from different threads
+  race on the static tables. Serialize calls with your own mutex, or give each
+  compiler its own process.
+- **Reloading a program requires care.** Compiled function pointers stay live
+  only while the JIT slab cursor advances; `cf_reset_globals()` is not a
+  substitute for a fresh instance.
+
+The GPU launcher follows the same model: driver libraries are loaded lazily
+into statics and the generated kernel text lives in one static buffer, so
+`cf_gpu_launch()` is likewise single-instance and should be serialized with
+the rest of the compiler API. This is a documented limitation of the current
+architecture, not a bug in the GPU backend.
 
 ## 10. Stack frames above 4095 bytes
 

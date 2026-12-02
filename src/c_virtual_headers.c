@@ -885,6 +885,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
 #endif
             DEFINE_MACRO("EXIT_SUCCESS", "0");
             DEFINE_MACRO("EXIT_FAILURE", "1");
+            cf_pp_emit_str("extern unsigned long long __cf_tid(void);\n"); /* GPU thread index */
             EMIT_DECLS(vdecl_stdlib,
                 "extern void *malloc(size_t);\n"
                 "extern void *calloc(size_t, size_t);\n"

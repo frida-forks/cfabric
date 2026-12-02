@@ -22,6 +22,8 @@ CORE_SRCS := src/runtime.c \
              src/bitstream_wasm.c \
              src/gpu_emitter.c \
              src/gpu_runtime.c \
+             src/gpu_metal.c \
+             src/gpu_autoloop.c \
              src/bm_arm64.c \
              src/bm_x64.c \
              src/bm_rv64.c \
@@ -58,7 +60,7 @@ endif
 
 .PHONY: all lib x64 clean test test-gpu test-par test-portable check asan size fuzz install uninstall \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
-        bench-examples bench-compile bench-par bench-doom \
+        bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-cpu-gpu-parallel bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix bench-pi-digits \
         demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
         demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm \
         demo-gameboy-web demo-gameboy-web-serve fpga-mosaic netlist-graph \
@@ -163,6 +165,30 @@ golden-check:
 
 test-gpu: all
 	python3 tests/test_gpu_targets.py
+
+bench-gpu: all
+	python3 bench/gpu_vs_cpu.py
+
+bench-cpu-gpu-matrix: all
+	python3 bench/cpu_gpu_matrix.py
+
+bench-pi-digits: all
+	python3 bench/pi_digits.py
+
+bench-gpu-examples: all
+	python3 bench/gpu_examples.py
+
+bench-gpu-batch: all
+	python3 bench/gpu_batch.py
+
+bench-cpu-gpu-parallel: all
+	python3 bench/cpu_gpu_parallel.py
+
+bench-gpu-kernels: all
+	python3 bench/gpu_kernels.py
+
+bench-gpu-all-kernels: all
+	python3 bench/gpu_all_kernels.py
 
 # Portable subset: the native differential suite plus every script that runs
 # without macOS-only hosts or optional tools (QEMU, Verilator, Chromium, SDL2).
