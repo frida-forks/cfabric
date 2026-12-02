@@ -1290,6 +1290,10 @@ static bool inject_virtual_header(CfStr hdr) {
     } else if (cf_str_eq(hdr, CF_STR_LIT("signal.h"))) {
         if (!s_vhdr_seen[23]) {
             s_vhdr_seen[23] = 1;
+            char text[64];
+            snprintf(text, sizeof(text), "typedef %sint%zu_t sig_atomic_t;\n",
+                     (sig_atomic_t)-1 > 0 ? "u" : "", sizeof(sig_atomic_t) * 8);
+            pp_emit_str(text);
             DEFINE_HOST_INT(SIGHUP);
             DEFINE_HOST_INT(SIGINT);
             DEFINE_HOST_INT(SIGILL);
