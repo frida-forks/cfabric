@@ -37,7 +37,7 @@
 #define MAX_EXTERNS       8192       /* Public declarations, including unused header declarations */
 #define MAX_USER_SYMS     256       /* Up to 256 cf_add_symbol() host bindings */
 #define MAX_STRUCTS       2048      /* Up to 2048 struct/union definitions */
-#define MAX_TYPEDEFS      1024       /* Up to 1024 typedef aliases */
+#define MAX_TYPEDEFS      4096       /* Up to 4096 typedef aliases */
 #define MAX_CALL_ARGS     64        /* Arguments per call.  The emitters place
                                      * args past the 8th in the caller's outgoing
                                      * stack area, so the ceiling is the synth-side
