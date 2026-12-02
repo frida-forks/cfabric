@@ -19,9 +19,8 @@ Three programs pin it, each printing a checksum so that a bad slot shows up as a
   * 300 scalars in one function, all live at once;
   * a 150-case switch with three locals per case (~450 slots) -- the dispatcher
     shape, and enough cases to catch the old 128-entry case table;
-  * a 200-case switch with no locals -- cases past 128 used to be *silently
-    dropped* from the dispatch chain, so this compiled and returned the wrong
-    answer.
+  * a 600-case switch with no locals, exercising dispatch past the former
+    512-case limit.
 
 The old per-slot metadata was `uint8_t` (bank slot, spill index); past 256 slots
 those would wrap, which is why they are `uint16_t` now.
@@ -40,7 +39,7 @@ CF_X64 = os.path.join(ROOT, "cfabric-x64")
 
 N_LOCALS = 300
 N_CASES = 150
-N_WIDE_CASES = 200
+N_WIDE_CASES = 600
 
 
 def many_locals_source():
@@ -83,7 +82,6 @@ def switch_source():
 
 
 def wide_switch_source():
-    """200 cases, no locals: cases past 128 used to be silently dropped."""
     out = ["#include <stdio.h>", "static int run(int op) {", "    int acc = 0;",
            "    switch (op) {"]
     for c in range(N_WIDE_CASES):
@@ -133,37 +131,27 @@ def main():
                 else:
                     print("  [PASS] %s (%s): %s" % (name, label, got))
 
-    # Over-budget inputs must be diagnosed, never silently truncated.
+    # Local variables still have a fixed per-function limit.
     with tempfile.TemporaryDirectory() as td:
-        for name, count, needle in (
-                ("too_many_locals", 600, "too many local variables"),
-                ("too_many_cases", 600, "cases")):
-            out = ["#include <stdio.h>"]
-            if name == "too_many_locals":
-                out.append("int main(void) {")
-                for i in range(count):
-                    out.append("    long w%d = %d;" % (i, i))
-                out.append("    long t = 0;")
-                for i in range(count):
-                    out.append("    t += w%d;" % i)
-                out.append('    printf("%ld\\n", t);')
-                out.append("    return 0;")
-                out.append("}")
-            else:
-                out += ["int main(void) {", "    int acc = 0;", "    switch (acc) {"]
-                for c in range(count):
-                    out.append("    case %d: acc += %d; break;" % (c, c))
-                out += ["    }", "    return acc;", "}"]
-            path = os.path.join(td, name + ".c")
-            open(path, "w").write("\n".join(out) + "\n")
-            r = run([CF, path], td)
-            err = (r.stderr + r.stdout).strip()
-            if r.returncode == 0 or needle not in err:
-                print("  [FAIL] %s: expected a clear diagnostic containing %r, got rc=%d %r"
-                      % (name, needle, r.returncode, err[:160]))
-                fails += 1
-            else:
-                print("  [PASS] %s: %s" % (name, err.splitlines()[0][:90]))
+        count = 600
+        out = ["int main(void) {"]
+        for i in range(count):
+            out.append("    long w%d = %d;" % (i, i))
+        out.append("    long t = 0;")
+        for i in range(count):
+            out.append("    t += w%d;" % i)
+        out += ["    return t;", "}"]
+        path = os.path.join(td, "too_many_locals.c")
+        open(path, "w").write("\n".join(out) + "\n")
+        r = run([CF, path], td)
+        err = (r.stderr + r.stdout).strip()
+        needle = "too many local variables"
+        if r.returncode == 0 or needle not in err:
+            print("  [FAIL] too_many_locals: expected a clear diagnostic containing %r, got rc=%d %r"
+                  % (needle, r.returncode, err[:160]))
+            fails += 1
+        else:
+            print("  [PASS] too_many_locals: %s" % err.splitlines()[0][:90])
 
     if fails:
         print("many-locals: %d failure(s)" % fails)

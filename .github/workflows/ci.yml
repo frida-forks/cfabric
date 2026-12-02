@@ -9,7 +9,7 @@ jobs:
   # `make test` matrix (TIGR, Juggler, Cocoa hosts, Rosetta x86-64 slice,
   # QEMU RV64, link mode, varargs) is actually exercisable.
   macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
