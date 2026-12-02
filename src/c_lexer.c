@@ -311,6 +311,10 @@ static void define_macro(CfStr name, CfStr body, const CfStr *params, int nparam
 }
 
 #define DEFINE_MACRO(name, body) define_macro(CF_STR_LIT(name), CF_STR_LIT(body), NULL, -1, false, true)
+#define DEFINE_PRI(name) DEFINE_MACRO(#name, "\"" name "\"")
+#define DEFINE_PRI_WIDTH(width) \
+    DEFINE_PRI(PRId ## width); DEFINE_PRI(PRIi ## width); DEFINE_PRI(PRIo ## width); \
+    DEFINE_PRI(PRIu ## width); DEFINE_PRI(PRIx ## width); DEFINE_PRI(PRIX ## width)
 
 static void define_host_int(CfStr name, int value) {
     char text[24];
@@ -810,12 +814,12 @@ static void inject_virtual_header(CfStr hdr) {
         if (!s_vhdr_seen[21]) {
             s_vhdr_seen[21] = 1;
             inject_virtual_header(CF_STR_LIT("stdint.h"));
-            DEFINE_MACRO("PRId64", "\"" PRId64 "\"");
-            DEFINE_MACRO("PRIi64", "\"" PRIi64 "\"");
-            DEFINE_MACRO("PRIo64", "\"" PRIo64 "\"");
-            DEFINE_MACRO("PRIu64", "\"" PRIu64 "\"");
-            DEFINE_MACRO("PRIx64", "\"" PRIx64 "\"");
-            DEFINE_MACRO("PRIX64", "\"" PRIX64 "\"");
+            DEFINE_PRI_WIDTH(8);
+            DEFINE_PRI_WIDTH(16);
+            DEFINE_PRI_WIDTH(32);
+            DEFINE_PRI_WIDTH(64);
+            DEFINE_PRI_WIDTH(MAX);
+            DEFINE_PRI_WIDTH(PTR);
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("stdalign.h"))) {
         if (!s_vhdr_seen[18]) {

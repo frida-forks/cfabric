@@ -142,6 +142,16 @@ def differential_cases():
         "int main(void) { int value = 5; return wide(&value) != 4805; }\n"
     )
 
+    out["integer_format_macros"] = """
+        #include <inttypes.h>
+        #include <stdio.h>
+        int main(void) {
+            printf("%" PRIu8 " %" PRId16 " %" PRIx32 " %" PRIu64 " %" PRIXPTR "\\n",
+                   (uint8_t)255, (int16_t)-32768, UINT32_C(0xff012345), UINT64_C(0x100000000), (uintptr_t)255);
+            return 0;
+        }
+    """
+
     out["flexible_array"] = """
         #include <stdio.h>
         #include <stdlib.h>
