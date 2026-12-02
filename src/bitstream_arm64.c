@@ -472,8 +472,9 @@ static void emit_arm_atomic(const Node *n) {
     uint32_t base = load_int_op(n->in0, 17);
     uint32_t bytes = cf_mem_width(n->aux);
     uint32_t size = (bytes == 8 ? 3u : bytes == 4 ? 2u : bytes == 2 ? 1u : 0u) << 30;
-    bool acquire = n->imm != ATOMIC_RELAXED && n->imm != ATOMIC_RELEASE;
-    bool release = n->imm >= ATOMIC_RELEASE;
+    int order = n->imm & ((1 << ATOMIC_RMW_SHIFT) - 1);
+    bool acquire = order != ATOMIC_RELAXED && order != ATOMIC_RELEASE;
+    bool release = order >= ATOMIC_RELEASE;
     if (n->op == OP_ATOMIC_LD) {
         uint32_t dest = dst_int_reg(n, 8);
         if (acquire) emit32(size | 0x08dffc00u | (base << 5) | dest); /* ldar */
@@ -488,10 +489,17 @@ static void emit_arm_atomic(const Node *n) {
         return;
     }
     /* Keep the retry loop free of spills and preserve operands across retries. */
+    static const uint32_t operations[] = {
+        [ATOMIC_RMW_ADD] = 0x0B000000u, [ATOMIC_RMW_AND] = 0x0A000000u,
+        [ATOMIC_RMW_OR] = 0x2A000000u, [ATOMIC_RMW_XOR] = 0x4A000000u,
+    };
+    unsigned operation = (unsigned)n->imm >> ATOMIC_RMW_SHIFT;
+    bool exchange = operation == ATOMIC_RMW_EXCHANGE;
     emit32(size | 0x085f7c00u | (acquire ? 0x8000u : 0) | (base << 5) | 8u); /* ldxr/ldaxr */
-    emit32((bytes == 8 ? 0x8b000000u : 0x0b000000u) | (value << 16) | (8u << 5) | 16u);
-    emit32(size | 0x08007c00u | (release ? 0x8000u : 0) | (base << 5) | 16u); /* stxr/stlxr w0 */
-    emit32(0x35ffffa0u); /* cbnz w0, back 12 bytes */
+    if (!exchange)
+        emit32(operations[operation] | (bytes == 8 ? 0x80000000u : 0) | (value << 16) | (8u << 5) | 16u);
+    emit32(size | 0x08007c00u | (release ? 0x8000u : 0) | (base << 5) | (exchange ? value : 16u));
+    emit32(exchange ? 0x35ffffc0u : 0x35ffffa0u); /* cbnz w0, retry */
     uint32_t dest = dst_int_reg(n, 8);
     a_mov_reg(dest, 8);
     store_int_dst(n, dest);
@@ -1138,7 +1146,7 @@ static void emit_one_core_arm64(IPCore *core) {
         }
 
         /* --- Addresses & Typed Memory --- */
-        case OP_ATOMIC_LD: case OP_ATOMIC_ST: case OP_ATOMIC_ADD:
+        case OP_ATOMIC_LD: case OP_ATOMIC_ST: case OP_ATOMIC_ADD: case OP_ATOMIC_RMW:
             emit_arm_atomic(n);
             break;
         case OP_LABEL_ADDR: {

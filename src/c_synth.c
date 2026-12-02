@@ -2447,11 +2447,25 @@ static ExprVal synth_va_call(CfStr name, uint32_t line) {
     return (ExprVal){emit_const_int(0), make_type(TY_VOID)};
 }
 
-static ExprVal synth_atomic_builtin(uint8_t op, bool subtract, uint32_t line) {
+static int parse_atomic_order(uint8_t op, uint32_t line) {
+    expect_tok(TOK_COMMA, "',' before atomic memory order");
+    ExprVal ordering = synth_assign();
+    const Node *n = &g_cf.nodes[ordering.wire];
+    if (n->op != OP_CONST || (n->flags & FLAG_FLOAT)) return ATOMIC_SEQ_CST;
+    int64_t order = g_cf.consts[n->imm];
+    if (order < ATOMIC_RELAXED || order > ATOMIC_SEQ_CST ||
+        (op == OP_ATOMIC_LD && (order == ATOMIC_RELEASE || order == ATOMIC_ACQ_REL)) ||
+        (op == OP_ATOMIC_ST && order != ATOMIC_RELAXED && order != ATOMIC_RELEASE && order != ATOMIC_SEQ_CST))
+        cf_die((int)line, "invalid atomic memory order");
+    return (int)order;
+}
+
+static ExprVal synth_atomic_builtin(uint8_t op, enum AtomicRmw rmw, uint32_t line) {
     ExprVal pointer = synth_assign();
     CType type = deref_type(pointer.type);
     if (g_cf.target_arch != ARCH_ARM64 || (g_cf.cli_flags & CLI_VERILOG) || type.is_array ||
-        (op == OP_ATOMIC_ADD && !type.ptr_depth && type.base == TY_BOOL) ||
+        ((op == OP_ATOMIC_ADD || (op == OP_ATOMIC_RMW && rmw != ATOMIC_RMW_EXCHANGE)) &&
+         !type.ptr_depth && type.base == TY_BOOL) ||
         (!type.ptr_depth && (type.base == TY_VOID || type.base >= TY_F32)))
         cf_die((int)line, "atomic builtins require an ARM64 integer or pointer object");
     type.atomic_level = 0;
@@ -2460,22 +2474,11 @@ static ExprVal synth_atomic_builtin(uint8_t op, bool subtract, uint32_t line) {
         expect_tok(TOK_COMMA, "',' before atomic value");
         ExprVal operand = synth_assign();
         value = coerce_wire(operand.wire, operand.type, type);
-        if (subtract) value = emit_node(OP_NEG, FLAG_PURE, 0, value, WIRE_NONE, WIRE_NONE, 0);
+        if (rmw == ATOMIC_RMW_SUB) value = emit_node(OP_NEG, FLAG_PURE, 0, value, WIRE_NONE, WIRE_NONE, 0);
     }
-    expect_tok(TOK_COMMA, "',' before atomic memory order");
-    ExprVal ordering = synth_assign();
+    int order = parse_atomic_order(op, line);
     expect_tok(TOK_RPAREN, "')' after atomic operation");
-    int order = ATOMIC_SEQ_CST;
-    const Node *n = &g_cf.nodes[ordering.wire];
-    if (n->op == OP_CONST && !(n->flags & FLAG_FLOAT)) {
-        int64_t constant = g_cf.consts[n->imm];
-        if (constant < ATOMIC_RELAXED || constant > ATOMIC_SEQ_CST ||
-            (op == OP_ATOMIC_LD && (constant == ATOMIC_RELEASE || constant == ATOMIC_ACQ_REL)) ||
-            (op == OP_ATOMIC_ST && constant != ATOMIC_RELAXED && constant != ATOMIC_RELEASE &&
-             constant != ATOMIC_SEQ_CST))
-            cf_die((int)line, "invalid atomic memory order");
-        order = (int)constant;
-    }
+    if (op == OP_ATOMIC_RMW) order |= (int)rmw << ATOMIC_RMW_SHIFT;
     uint16_t wire = emit_atomic(op, type, pointer.wire, value, order);
     return (ExprVal){wire, op == OP_ATOMIC_ST ? make_type(TY_VOID) : type};
 }
@@ -2551,13 +2554,21 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
         return synth_va_call(name, line);
 
     if (cf_str_eq(name, CF_STR_LIT("__atomic_fetch_add")))
-        return synth_atomic_builtin(OP_ATOMIC_ADD, false, line);
+        return synth_atomic_builtin(OP_ATOMIC_ADD, ATOMIC_RMW_ADD, line);
     if (cf_str_eq(name, CF_STR_LIT("__atomic_fetch_sub")))
-        return synth_atomic_builtin(OP_ATOMIC_ADD, true, line);
+        return synth_atomic_builtin(OP_ATOMIC_ADD, ATOMIC_RMW_SUB, line);
+    if (cf_str_eq(name, CF_STR_LIT("__atomic_fetch_and")))
+        return synth_atomic_builtin(OP_ATOMIC_RMW, ATOMIC_RMW_AND, line);
+    if (cf_str_eq(name, CF_STR_LIT("__atomic_fetch_or")))
+        return synth_atomic_builtin(OP_ATOMIC_RMW, ATOMIC_RMW_OR, line);
+    if (cf_str_eq(name, CF_STR_LIT("__atomic_fetch_xor")))
+        return synth_atomic_builtin(OP_ATOMIC_RMW, ATOMIC_RMW_XOR, line);
+    if (cf_str_eq(name, CF_STR_LIT("__atomic_exchange_n")))
+        return synth_atomic_builtin(OP_ATOMIC_RMW, ATOMIC_RMW_EXCHANGE, line);
     if (cf_str_eq(name, CF_STR_LIT("__atomic_load_n")))
-        return synth_atomic_builtin(OP_ATOMIC_LD, false, line);
+        return synth_atomic_builtin(OP_ATOMIC_LD, ATOMIC_RMW_ADD, line);
     if (cf_str_eq(name, CF_STR_LIT("__atomic_store_n")))
-        return synth_atomic_builtin(OP_ATOMIC_ST, false, line);
+        return synth_atomic_builtin(OP_ATOMIC_ST, ATOMIC_RMW_ADD, line);
 
     /* Hardware Math & Bare-Metal Built-in Intrinsics */
     if (cf_str_eq(name, CF_STR_LIT("sqrt")) || cf_str_eq(name, CF_STR_LIT("sqrtf"))) {

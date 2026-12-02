@@ -444,12 +444,17 @@ enum NetOp {
     OP_BREAKPOINT,    /* imm = ARM64 breakpoint immediate */
     OP_CLZ,           /* 64-bit count leading zeros (64 if 0) */
     OP_ALLOCA,        /* in0 = size, returns a pointer into this function's stack */
+    OP_ATOMIC_RMW,    /* aux = MemKind, imm = memory order and AtomicRmw */
     OP_COUNT
 };
 
 static inline bool cf_op_is_atomic(uint8_t op) {
-    return op >= OP_ATOMIC_LD && op <= OP_ATOMIC_ADD;
+    return (op >= OP_ATOMIC_LD && op <= OP_ATOMIC_ADD) || op == OP_ATOMIC_RMW;
 }
+
+enum AtomicRmw { ATOMIC_RMW_ADD, ATOMIC_RMW_SUB, ATOMIC_RMW_AND,
+                 ATOMIC_RMW_OR, ATOMIC_RMW_XOR, ATOMIC_RMW_EXCHANGE };
+#define ATOMIC_RMW_SHIFT 3
 
 static inline bool cf_op_is_inline_asm(uint8_t op) {
     return op == OP_COMPILER_BARRIER || op == OP_BREAKPOINT;

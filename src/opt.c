@@ -1041,9 +1041,9 @@ static void pass_dsp_fusion(uint32_t start, uint32_t end) {
 }
 
 static bool is_side_effect_root(uint8_t op) {
+    if (cf_op_is_atomic(op)) return true;
     switch (op) {
     case OP_MEM_ST:
-    case OP_ATOMIC_LD: case OP_ATOMIC_ST: case OP_ATOMIC_ADD:
     case OP_VSTORE:
     case OP_LABEL:
     case OP_JMP:
