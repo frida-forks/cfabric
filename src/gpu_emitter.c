@@ -40,6 +40,7 @@ static bool   s_emit_core[MAX_CORES];    /* entry core + transitive callees */
 static uint16_t s_vec_slots[MAX_LOCALS]; /* slots holding vectors, in order */
 static uint16_t s_vec_count;
 static uint32_t s_frame_size;
+static uint32_t s_frame_stride = CF_GPU_FRAME_STRIDE;
 static uint32_t s_max_slot;
 static uint16_t s_call_wires[MAX_NODES];
 static uint16_t s_call_wire_count;
@@ -204,8 +205,8 @@ static void emit_frame_push(uint32_t ret_pc, uint32_t ret_wire) {
     uint32_t voff = 16u + (s_max_slot + 1u) * 8u;
     uint32_t aoff = voff + s_vec_count * 16u;
     gpu_printf("  if (cf_sp >= %uu) { pc = 0xFFFFFFFFu; break; }\n", CF_GPU_MAX_DEPTH);
-    gpu_printf("  { device uchar *fr = cf_frame(cf_globals, cf_tid, cf_sp, %u);\n",
-               s_frame_size);
+    gpu_printf("  { device uchar *fr = cf_frame(cf_globals, cf_tid, cf_sp, %u, %uu);\n",
+               s_frame_size, s_frame_stride);
     gpu_printf("    *(device uint64_t *)(fr + 0) = %uu;\n", ret_pc);
     gpu_printf("    *(device uint64_t *)(fr + 8) = %uu;\n", ret_wire);
     for (uint32_t i = 0; i <= s_max_slot; i++)
@@ -239,8 +240,8 @@ static void emit_frame_restore(void) {
     uint32_t voff = 16u + (s_max_slot + 1u) * 8u;
     uint32_t aoff = voff + s_vec_count * 16u;
     gpu_printf("  cf_sp--;\n");
-    gpu_printf("  { device uchar *fr = cf_frame(cf_globals, cf_tid, cf_sp, %u);\n",
-               s_frame_size);
+    gpu_printf("  { device uchar *fr = cf_frame(cf_globals, cf_tid, cf_sp, %u, %uu);\n",
+               s_frame_size, s_frame_stride);
     for (uint32_t i = 0; i <= s_max_slot; i++)
         gpu_printf("    cf_locals[%u] = *(device uint64_t *)(fr + %u);\n",
                    i, 16u + i * 8u);
@@ -640,7 +641,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         uint32_t base = ((g_cf.data_used + 7u) & ~7u) + 8u + (1024u * 1024u);
         reg(d, sizeof(d), (uint16_t)idx);
         gpu_printf("  r%u = (uint64_t)(cf_globals + %u + (uint64_t)cf_tid * %u + %d);\n",
-                   idx, base, CF_GPU_FRAME_STRIDE, n->imm);
+                   idx, base, s_frame_stride, n->imm);
         return;
     }
     case OP_ARG: {
@@ -778,7 +779,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
             emit_frame_restore();
             if (n->in0 != WIRE_NONE) {
                 gpu_printf("    { uint rw = (uint)*(device uint64_t *)(cf_frame(cf_globals, "
-                           "cf_tid, cf_sp, %u) + 8);\n", s_frame_size);
+                           "cf_tid, cf_sp, %u, %uu) + 8);\n", s_frame_size, s_frame_stride);
                 for (uint32_t k = 0; k < s_call_wire_count; k++) {
                     if (is_fp((uint16_t)n->in0))
                         gpu_printf("      if (rw == %uu) r%u = cf_bits_f32(cf_retbits);\n",
@@ -914,6 +915,26 @@ static void emit_core(const IPCore *core) {
                 s_call_wire_count < MAX_NODES)
                 s_call_wires[s_call_wire_count++] = (uint16_t)i;
     }
+    bool has_calls = false;
+    for (uint32_t c = 0; c < g_cf.core_count && !has_calls; c++) {
+        if (!s_emit_core[c]) continue;
+        const IPCore *cc = &g_cf.cores[c];
+        for (uint32_t i = cc->start_node; i < cc->end_node && i < g_cf.node_count; i++) {
+            uint8_t op = g_cf.nodes[i].op;
+            if (op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_CALL_IND) {
+                has_calls = true;
+                break;
+            }
+        }
+    }
+    uint32_t need = ((uint32_t)g_cf.cores[core - g_cf.cores].local_mem_bytes + 71u) & ~63u;
+    if (need < 256u) need = 256u;
+    if (has_calls) {
+        uint32_t cs = CF_GPU_CALL_STACK_OFF + CF_GPU_MAX_DEPTH * s_frame_size;
+        if (cs > need) need = cs;
+        need = (need + 4095u) & ~4095u;
+    }
+    s_frame_stride = need;
     s_frame_size = 16u + (max_slot + 1u) * 8u + s_vec_count * 16u +
                    16u * 8u + s_used_count * 8u;
 
@@ -1082,9 +1103,9 @@ void cf_gpu_emit_source(void) {
          * halves); lane arithmetic is done explicitly so MSL needs no native
          * vector ABI and the 8-byte device heap layout stays unchanged. */
         gpu_printf("static inline device uchar *cf_frame(device uchar *g, uint tid,\n"
-                   "                                     uint sp, uint fsize) {\n"
-                   "  return g + %uu + (uint64_t)tid * %uu + (uint64_t)sp * fsize;\n"
-                   "}\n\n", CF_GPU_CALL_STACK_OFF, CF_GPU_FRAME_STRIDE);
+                   "                                     uint sp, uint fsize, uint stride) {\n"
+                   "  return g + %uu + (uint64_t)tid * stride + (uint64_t)sp * fsize;\n"
+                   "}\n\n", CF_GPU_CALL_STACK_OFF);
         gpu_printf("struct CfVec { uint64_t u[2]; };\n"
                    "static inline CfVec cf_vspl_i32(int32_t x) {\n"
                    "  CfVec v; uint64_t b = (uint64_t)(uint32_t)x;\n"
@@ -1242,5 +1263,5 @@ void cf_gpu_emit_persistent(void) {
 uint32_t cf_gpu_device_extra_bytes(unsigned threads) {
     uint32_t base = ((g_cf.data_used + 7u) & ~7u) + 8u + (1024u * 1024u);
     uint32_t t = threads ? threads : 1u;
-    return base + t * CF_GPU_FRAME_STRIDE;
+    return base + t * s_frame_stride;
 }
