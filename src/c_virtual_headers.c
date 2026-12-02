@@ -1,5 +1,9 @@
 /* Hosted virtual headers and their native ABI declarations. */
 #include "c_preprocess.h"
+#include "c_virtual_decls.h"
+#include "c_virtual_decls.inc"
+
+#define EMIT_DECLS(block, text) cf_pp_emit_decls(CF_STR_LIT(text), &(block))
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -166,7 +170,7 @@ static void emit_host_struct(const char *tag, HostField *fields, size_t count,
         snprintf(text, sizeof(text), "} __attribute__((aligned(%zu)));\n", alignment);
         cf_pp_emit_str(text);
     } else {
-        cf_pp_emit_str("};\n");
+        EMIT_DECLS(vdecl_emit_host_opaque_types, "};\n");
     }
 }
 
@@ -185,7 +189,7 @@ static void inject_sys_types(void) {
              "typedef uint%zu_t uid_t;\ntypedef uint%zu_t gid_t;\ntypedef %sint%zu_t id_t;\n",
              8 * sizeof(uid_t), 8 * sizeof(gid_t), (id_t)-1 > 0 ? "u" : "", 8 * sizeof(id_t));
     cf_pp_emit_str(text);
-    cf_pp_emit_str("typedef long ssize_t;\ntypedef long off_t;\ntypedef int pid_t;\n");
+    EMIT_DECLS(vdecl_sys_types_types, "typedef long ssize_t;\ntypedef long off_t;\ntypedef int pid_t;\n");
 }
 
 static void inject_termios(void) {
@@ -239,7 +243,7 @@ static void inject_termios(void) {
 #ifdef CRTSCTS
     DEFINE_MACRO("CRTSCTS", STRINGIFY_HOST(CRTSCTS));
 #endif
-    cf_pp_emit_str(
+    EMIT_DECLS(vdecl_termios,
         "extern int tcgetattr(int, struct termios *);\n"
         "extern int tcsetattr(int, int, const struct termios *);\n"
         "extern int tcflush(int, int);\n"
@@ -256,7 +260,7 @@ static void inject_sigset(void) {
     if (s_vhdr_seen[VH_SIGSET]) return;
     s_vhdr_seen[VH_SIGSET] = 1;
 #ifdef __APPLE__
-    cf_pp_emit_str("typedef uint32_t sigset_t;\n");
+    EMIT_DECLS(vdecl_sigset_types, "typedef uint32_t sigset_t;\n");
 #else
     EMIT_HOST_OPAQUE(sigset_t);
 #endif
@@ -264,7 +268,7 @@ static void inject_sigset(void) {
 
 static void inject_siginfo(void) {
     inject_sys_types();
-    cf_pp_emit_str("typedef struct __cf_siginfo siginfo_t;\n");
+    EMIT_DECLS(vdecl_siginfo_types, "typedef struct __cf_siginfo siginfo_t;\n");
 #define SIGINFO_FIELD(name, type) \
     {#name, offsetof(siginfo_t, name), sizeof(((siginfo_t *)0)->name), HOST_ALIGN(type), #type, false, 0}
     HostField fields[] = {
@@ -292,7 +296,7 @@ static void inject_siginfo(void) {
 }
 
 static void inject_sigaction(void) {
-    cf_pp_emit_str("typedef void (*__cf_sigaction_handler)(int, siginfo_t *, void *);\n");
+    EMIT_DECLS(vdecl_sigaction_types, "typedef void (*__cf_sigaction_handler)(int, siginfo_t *, void *);\n");
     HostField fields[] = {
         {"", offsetof(struct sigaction, sa_handler), sizeof(void (*)(int)), HOST_ALIGN(void *),
          "union { __cf_sighandler sa_handler; __cf_sigaction_handler sa_sigaction; }", false, 0},
@@ -303,13 +307,13 @@ static void inject_sigaction(void) {
     EMIT_HOST_STRUCT(sigaction, fields);
     DEFINE_HOST_INT(SA_RESTART);
     DEFINE_HOST_INT(SA_SIGINFO);
-    cf_pp_emit_str("extern int sigaction(int, const struct sigaction *, struct sigaction *);\n");
+    EMIT_DECLS(vdecl_sigaction_types_2, "extern int sigaction(int, const struct sigaction *, struct sigaction *);\n");
 }
 
 static void inject_stdatomic(void) {
     if (s_vhdr_seen[VH_ATOMICS]) return;
     s_vhdr_seen[VH_ATOMICS] = 1;
-    cf_pp_emit_str(
+    EMIT_DECLS(vdecl_stdatomic_types,
         "typedef enum { memory_order_relaxed = 0, memory_order_consume = 1,\n"
         "    memory_order_acquire = 2, memory_order_release = 3,\n"
         "    memory_order_acq_rel = 4, memory_order_seq_cst = 5 } memory_order;\n"
@@ -366,7 +370,7 @@ static void inject_arm64_ptrace(void) {
     };
     EMIT_HOST_STRUCT(user_pt_regs, regs);
 
-    cf_pp_emit_str("struct __cf_hwdebug_reg { uint64_t addr; uint32_t ctrl; uint32_t pad; };\n");
+    EMIT_DECLS(vdecl_arm64_ptrace_types, "struct __cf_hwdebug_reg { uint64_t addr; uint32_t ctrl; uint32_t pad; };\n");
     HostField hwdebug[] = {
         HOST_FIELD(user_hwdebug_state, dbg_info), HOST_FIELD(user_hwdebug_state, pad),
         {"dbg_regs", offsetof(struct user_hwdebug_state, dbg_regs),
@@ -390,7 +394,7 @@ static void inject_arm64_ptrace(void) {
         HOST_FIELD(user_sve_header, flags), HOST_FIELD(user_sve_header, __reserved),
     };
     EMIT_HOST_STRUCT(user_sve_header, sve);
-    cf_pp_emit_str("typedef uint32_t __u32;\n");
+    EMIT_DECLS(vdecl_arm64_ptrace_types_2, "typedef uint32_t __u32;\n");
     DEFINE_HOST_INT(SVE_PT_REGS_MASK);
     DEFINE_HOST_INT(SVE_PT_REGS_FPSIMD);
     DEFINE_HOST_INT(SVE_PT_REGS_SVE);
@@ -431,7 +435,7 @@ static void inject_select(void) {
                  args, 2, false, true);
     cf_pp_define_macro(CF_STR_LIT("FD_ZERO"), CF_STR_LIT("((void)memset((set), 0, sizeof(fd_set)))"),
                  args + 1, 1, false, true);
-    cf_pp_emit_str(
+    EMIT_DECLS(vdecl_select,
         "extern void *memset(void *, int, size_t);\n"
         "extern int select(int, fd_set *, fd_set *, fd_set *, struct timeval *);\n"
         "extern int pselect(int, fd_set *, fd_set *, fd_set *, const struct timespec *, const sigset_t *);\n"
@@ -482,7 +486,7 @@ static void inject_socket(void) {
 #ifdef MSG_NOSIGNAL
     DEFINE_HOST_INT(MSG_NOSIGNAL);
 #endif
-    cf_pp_emit_str(
+    EMIT_DECLS(vdecl_socket,
         "extern int socket(int, int, int);\n"
         "extern int socketpair(int, int, int, int *);\n"
         "extern int bind(int, const struct sockaddr *, socklen_t);\n"
@@ -505,7 +509,7 @@ static void inject_inet(void) {
     if (s_vhdr_seen[VH_INET]) return;
     s_vhdr_seen[VH_INET] = 1;
     inject_socket();
-    cf_pp_emit_str("typedef uint16_t in_port_t;\ntypedef uint32_t in_addr_t;\n");
+    EMIT_DECLS(vdecl_inet_types, "typedef uint16_t in_port_t;\ntypedef uint32_t in_addr_t;\n");
     HostField address[] = { HOST_TYPED(in_addr, s_addr, in_addr_t) };
     EMIT_HOST_STRUCT(in_addr, address);
     HostField endpoint[] = {
@@ -524,7 +528,7 @@ static void inject_inet(void) {
     DEFINE_MACRO("INADDR_LOOPBACK", STRINGIFY_HOST(INADDR_LOOPBACK));
     DEFINE_MACRO("INADDR_BROADCAST", STRINGIFY_HOST(INADDR_BROADCAST));
     DEFINE_MACRO("INADDR_NONE", STRINGIFY_HOST(INADDR_NONE));
-    cf_pp_emit_str(
+    EMIT_DECLS(vdecl_inet,
         "extern uint32_t htonl(uint32_t);\n"
         "extern uint16_t htons(uint16_t);\n"
         "extern uint32_t ntohl(uint32_t);\n"
@@ -623,7 +627,7 @@ static void inject_dirent(void) {
 #endif
     };
     EMIT_HOST_STRUCT(dirent, fields);
-    cf_pp_emit_str(
+    EMIT_DECLS(vdecl_dirent_types,
         "typedef struct __cf_dir DIR;\n"
         "extern DIR *opendir(const char *);\n"
         "extern struct dirent *readdir(DIR *);\n"
@@ -667,7 +671,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
         if (!s_vhdr_seen[0]) {
             s_vhdr_seen[0] = 1;
             inject_integer_literals();
-            cf_pp_emit_str("typedef int64_t intmax_t;\ntypedef uint64_t uintmax_t;\n");
+            EMIT_DECLS(vdecl_limits_types, "typedef int64_t intmax_t;\ntypedef uint64_t uintmax_t;\n");
 #ifdef PATH_MAX
             DEFINE_HOST_INT(PATH_MAX);
 #endif
@@ -744,7 +748,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                          (CfStr[]){CF_STR_LIT("x")}, 1, false, true);
             cf_pp_define_macro(CF_STR_LIT("signbit"), CF_STR_LIT("__builtin_signbit(x)"),
                          (CfStr[]){CF_STR_LIT("x")}, 1, false, true);
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_math,
                 "extern double sqrt(double);\n"
                 "extern double cbrt(double);\n"
                 "extern double hypot(double, double);\n"
@@ -792,7 +796,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                 "extern float fmaf(float, float, float);\n"
             );
             if (cf_uses_arm_quad() || (CF_ABI_DARWIN && g_cf.target_arch == ARCH_ARM64)) {
-                cf_pp_emit_str(
+                EMIT_DECLS(vdecl_math_2,
                     "extern long double ldexpl(long double, int);\n"
                     "extern long double frexpl(long double, int *);\n"
                     "extern long double fabsl(long double);\n"
@@ -810,7 +814,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("SEEK_SET", "0");
             DEFINE_MACRO("SEEK_CUR", "1");
             DEFINE_MACRO("SEEK_END", "2");
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_stdio,
                 "typedef void FILE;\n"
                 "extern int printf(const char *, ...);\n"
                 "extern int fprintf(void *, const char *, ...);\n"
@@ -858,7 +862,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
     } else if (cf_str_eq(hdr, CF_STR_LIT("wchar.h"))) {
         if (!s_vhdr_seen[25]) {
             s_vhdr_seen[25] = 1;
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_wchar,
                 "extern size_t wcslen(const wchar_t *);\n"
                 "extern int wcscmp(const wchar_t *, const wchar_t *);\n"
             );
@@ -870,7 +874,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
         if (!s_vhdr_seen[VH_MALLOC]) {
             s_vhdr_seen[VH_MALLOC] = 1;
             cf_pp_inject_virtual_header(CF_STR_LIT("stdlib.h"));
-            cf_pp_emit_str("extern size_t malloc_usable_size(void *);\n");
+            EMIT_DECLS(vdecl_malloc, "extern size_t malloc_usable_size(void *);\n");
         }
 #endif
     } else if (cf_str_eq(hdr, CF_STR_LIT("stdlib.h"))) {
@@ -881,7 +885,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
 #endif
             DEFINE_MACRO("EXIT_SUCCESS", "0");
             DEFINE_MACRO("EXIT_FAILURE", "1");
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_stdlib,
                 "extern void *malloc(size_t);\n"
                 "extern void *calloc(size_t, size_t);\n"
                 "extern void *realloc(void *, size_t);\n"
@@ -921,13 +925,13 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                 "extern int mkdir(const char *, unsigned int);\n"
             );
 #if defined(__APPLE__) || __GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 36)
-            cf_pp_emit_str("extern uint32_t arc4random_uniform(uint32_t);\n");
+            EMIT_DECLS(vdecl_stdlib_2, "extern uint32_t arc4random_uniform(uint32_t);\n");
 #endif
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("string.h"))) {
         if (!s_vhdr_seen[4]) {
             s_vhdr_seen[4] = 1;
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_string,
                 "extern void *memcpy(void *, const void *, size_t);\n"
                 "extern void *memmove(void *, const void *, size_t);\n"
                 "extern void *memset(void *, int, size_t);\n"
@@ -954,7 +958,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                 "extern int strncasecmp(const char *, const char *, size_t);\n"
             );
 #ifdef __linux__
-            cf_pp_emit_str("extern void explicit_bzero(void *, size_t);\n");
+            EMIT_DECLS(vdecl_string_2, "extern void explicit_bzero(void *, size_t);\n");
 #endif
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("errno.h"))) {
@@ -995,26 +999,26 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(ELIBEXEC);
 #endif
 #if defined(__ANDROID__)
-            cf_pp_emit_str("extern int *__errno(void);\n");
+            EMIT_DECLS(vdecl_errno, "extern int *__errno(void);\n");
             DEFINE_MACRO("errno", "(*__errno())");
 #elif defined(__linux__)
-            cf_pp_emit_str("extern int *__errno_location(void);\n");
+            EMIT_DECLS(vdecl_errno_2, "extern int *__errno_location(void);\n");
             DEFINE_MACRO("errno", "(*__errno_location())");
 #elif defined(__APPLE__)
             /* errno is (*__error()) on Darwin: the accessor is the portable
              * thing to declare, and the symbol itself is not linkable there. */
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_errno_3,
                 "extern int errno;\n"
                 "extern int *__error(void);\n"
             );
 #else
-            cf_pp_emit_str("extern int errno;\n");
+            EMIT_DECLS(vdecl_errno_types, "extern int errno;\n");
 #endif
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("ctype.h"))) {
         if (!s_vhdr_seen[6]) {
             s_vhdr_seen[6] = 1;
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_ctype,
                 "extern int isalnum(int);\n"
                 "extern int isalpha(int);\n"
                 "extern int isascii(int);\n"
@@ -1043,7 +1047,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
 #endif
             inject_timespec();
             inject_tm();
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_time_types,
                 "typedef long time_t;\n"
                 "extern int clock_gettime(int, struct timespec *);\n"
                 "extern time_t time(time_t *);\n"
@@ -1058,7 +1062,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             );
 #ifdef __linux__
             DEFINE_HOST_INT(TIMER_ABSTIME);
-            cf_pp_emit_str("extern int clock_nanosleep(int, int, const struct timespec *, struct timespec *);\n");
+            EMIT_DECLS(vdecl_time_types_2, "extern int clock_nanosleep(int, int, const struct timespec *, struct timespec *);\n");
 #endif
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("cfabric/mmio.h")) || cf_str_eq(hdr, CF_STR_LIT("mmio.h"))) {
@@ -1089,7 +1093,8 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             HostField fields[] = { HOST_ARRAY(ifreq, ifr_name, char), HOST_FIELD(ifreq, ifr_ifindex) };
             EMIT_HOST_STRUCT(ifreq, fields);
 #endif
-            cf_pp_emit_str("extern unsigned int if_nametoindex(const char *);\n"
+            EMIT_DECLS(vdecl_net_if,
+                "extern unsigned int if_nametoindex(const char *);\n"
                         "extern char *if_indextoname(unsigned int, char *);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/un.h"))) {
@@ -1113,7 +1118,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
         if (!s_vhdr_seen[VH_ARPA_INET]) {
             s_vhdr_seen[VH_ARPA_INET] = 1;
             inject_inet();
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_arpa_inet,
                 "extern in_addr_t inet_addr(const char *);\n"
                 "extern int inet_pton(int, const char *, void *);\n"
                 "extern const char *inet_ntop(int, const void *, char *, socklen_t);\n"
@@ -1139,7 +1144,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(AI_CANONNAME);
             DEFINE_HOST_INT(AI_NUMERICHOST);
             DEFINE_HOST_INT(AI_NUMERICSERV);
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_netdb,
                 "extern int getaddrinfo(const char *, const char *, const struct addrinfo *, struct addrinfo **);\n"
                 "extern void freeaddrinfo(struct addrinfo *);\n"
                 "extern const char *gai_strerror(int);\n"
@@ -1160,7 +1165,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(X_OK);
             DEFINE_HOST_INT(_SC_NPROCESSORS_ONLN);
             DEFINE_HOST_INT(_SC_PAGESIZE);
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_unistd,
                 "extern ssize_t read(int, void *, size_t);\n"
                 "extern ssize_t write(int, const void *, size_t);\n"
                 "extern ssize_t pread(int, void *, size_t, off_t);\n"
@@ -1210,13 +1215,13 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                 "extern void _exit(int);\n"
             );
 #ifdef __linux__
-            cf_pp_emit_str("extern long syscall(long, ...);\n");
+            EMIT_DECLS(vdecl_unistd_2, "extern long syscall(long, ...);\n");
 #endif
 #ifdef __APPLE__
             /* Reached by a CFabric-compiled runtime.c, which has no <__APPLE__>
              * and so cannot include <libkern/OSCacheControl.h> itself.  Darwin's
              * symbol, declared only when CFabric was built there. */
-            cf_pp_emit_str("extern void sys_icache_invalidate(void *, size_t);\n");
+            EMIT_DECLS(vdecl_unistd_3, "extern void sys_icache_invalidate(void *, size_t);\n");
 #endif
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("pwd.h"))) {
@@ -1230,7 +1235,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                 HOST_TYPED(passwd, pw_shell, char *),
             };
             EMIT_HOST_STRUCT(passwd, fields);
-            cf_pp_emit_str("extern struct passwd *getpwuid(uid_t);\n"
+            EMIT_DECLS(vdecl_pwd_types, "extern struct passwd *getpwuid(uid_t);\n"
                         "extern struct passwd *getpwnam(const char *);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("grp.h"))) {
@@ -1238,9 +1243,9 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             s_vhdr_seen[VH_GRP] = 1;
             inject_sys_types();
 #ifdef __linux__
-            cf_pp_emit_str("extern int setgroups(size_t, const gid_t *);\n");
+            EMIT_DECLS(vdecl_grp_types, "extern int setgroups(size_t, const gid_t *);\n");
 #else
-            cf_pp_emit_str("extern int setgroups(int, const gid_t *);\n");
+            EMIT_DECLS(vdecl_grp_types_2, "extern int setgroups(int, const gid_t *);\n");
 #endif
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("dirent.h"))) {
@@ -1255,7 +1260,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             snprintf(failed, sizeof(failed), "((sem_t *)0x%" PRIxPTR "ULL)", (uintptr_t)SEM_FAILED);
             cf_pp_define_macro(CF_STR_LIT("SEM_FAILED"), cf_str_cstr(failed), NULL, -1, false, false);
             EMIT_HOST_OPAQUE(sem_t);
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_semaphore,
                 "extern sem_t *sem_open(const char *, int, ...);\n"
                 "extern int sem_close(sem_t *);\n"
                 "extern int sem_unlink(const char *);\n"
@@ -1316,7 +1321,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(SIG_UNBLOCK);
             inject_sigset();
             inject_siginfo();
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_signal,
                 "typedef void (*__cf_sighandler)(int);\n"
                 "extern __cf_sighandler signal(int, __cf_sighandler);\n"
                 "extern int raise(int);\n"
@@ -1393,7 +1398,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(PTRACE_EVENT_EXEC);
             DEFINE_HOST_INT(PTRACE_EVENT_VFORK_DONE);
             DEFINE_HOST_INT(PTRACE_EVENT_EXIT);
-            cf_pp_emit_str("extern long ptrace(int, ...);\n");
+            EMIT_DECLS(vdecl_sys_ptrace, "extern long ptrace(int, ...);\n");
         }
 #ifdef CF_HAS_ARM64_PTRACE
     } else if (cf_str_eq(hdr, CF_STR_LIT("asm/ptrace.h"))) {
@@ -1419,7 +1424,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_WAIT_MACRO(WTERMSIG);
             DEFINE_WAIT_MACRO(WIFSTOPPED);
             DEFINE_WAIT_MACRO(WSTOPSIG);
-            cf_pp_emit_str("extern pid_t wait(int *);\n"
+            EMIT_DECLS(vdecl_sys_wait_types, "extern pid_t wait(int *);\n"
                         "extern pid_t waitpid(pid_t, int *, int);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("spawn.h"))) {
@@ -1429,7 +1434,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             EMIT_HOST_OPAQUE(posix_spawn_file_actions_t);
             EMIT_HOST_OPAQUE(posix_spawnattr_t);
             DEFINE_HOST_INT(POSIX_SPAWN_SETPGROUP);
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_spawn_types,
                 "extern int posix_spawn(pid_t *, const char *, const posix_spawn_file_actions_t *, "
                 "const posix_spawnattr_t *, char *const *, char *const *);\n"
                 "extern int posix_spawnp(pid_t *, const char *, const posix_spawn_file_actions_t *, "
@@ -1475,7 +1480,8 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("O_APPEND", "1024");
             DEFINE_MACRO("O_EXCL",   "128");
 #endif
-            cf_pp_emit_str("extern int open(const char *, int, ...);\n"
+            EMIT_DECLS(vdecl_fcntl,
+                "extern int open(const char *, int, ...);\n"
                         "extern int fcntl(int, int, ...);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/stat.h"))) {
@@ -1485,7 +1491,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             char mode_type[48];
             snprintf(mode_type, sizeof(mode_type), "typedef uint%zu_t mode_t;\n", sizeof(mode_t) * 8);
             cf_pp_emit_str(mode_type);
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_sys_stat_types,
                 "extern int stat(const char *, struct stat *);\n"
                 "extern int lstat(const char *, struct stat *);\n"
                 "extern int fstat(int, struct stat *);\n"
@@ -1512,7 +1518,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(POLLERR);
             DEFINE_HOST_INT(POLLHUP);
             DEFINE_HOST_INT(POLLNVAL);
-            cf_pp_emit_str("extern int poll(struct pollfd *, nfds_t, int);\n");
+            EMIT_DECLS(vdecl_sys_poll_types, "extern int poll(struct pollfd *, nfds_t, int);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/select.h"))) {
         inject_select();
@@ -1529,7 +1535,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(ITIMER_REAL);
             DEFINE_HOST_INT(ITIMER_VIRTUAL);
             DEFINE_HOST_INT(ITIMER_PROF);
-            cf_pp_emit_str("extern int gettimeofday(struct timeval *, void *);\n"
+            EMIT_DECLS(vdecl_sys_time_types, "extern int gettimeofday(struct timeval *, void *);\n"
                         "extern int getitimer(int, struct itimerval *);\n"
                         "extern int setitimer(int, const struct itimerval *, struct itimerval *);\n");
         }
@@ -1539,13 +1545,14 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             inject_sys_types();
             HostField fields[] = { HOST_TYPED(iovec, iov_base, void *), HOST_TYPED(iovec, iov_len, size_t) };
             EMIT_HOST_STRUCT(iovec, fields);
-            cf_pp_emit_str("extern ssize_t readv(int, const struct iovec *, int);\n"
+            EMIT_DECLS(vdecl_sys_uio_types, "extern ssize_t readv(int, const struct iovec *, int);\n"
                         "extern ssize_t writev(int, const struct iovec *, int);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/shm.h"))) {
         if (!s_vhdr_seen[VH_SHM]) {
             s_vhdr_seen[VH_SHM] = 1;
-            cf_pp_emit_str("extern void *shmat(int, const void *, int);\n"
+            EMIT_DECLS(vdecl_sys_shm,
+                "extern void *shmat(int, const void *, int);\n"
                         "extern int shmdt(const void *);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/xattr.h"))) {
@@ -1553,11 +1560,13 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             s_vhdr_seen[VH_XATTR] = 1;
             inject_sys_types();
 #ifdef __APPLE__
-            cf_pp_emit_str("extern ssize_t listxattr(const char *, char *, size_t, int);\n"
+            EMIT_DECLS(vdecl_sys_xattr,
+                "extern ssize_t listxattr(const char *, char *, size_t, int);\n"
                         "extern ssize_t getxattr(const char *, const char *, void *, size_t, uint32_t, int);\n"
                         "extern int setxattr(const char *, const char *, const void *, size_t, uint32_t, int);\n");
 #else
-            cf_pp_emit_str("extern ssize_t listxattr(const char *, char *, size_t);\n"
+            EMIT_DECLS(vdecl_sys_xattr_2,
+                "extern ssize_t listxattr(const char *, char *, size_t);\n"
                         "extern ssize_t getxattr(const char *, const char *, void *, size_t);\n"
                         "extern int setxattr(const char *, const char *, const void *, size_t, int);\n");
 #endif
@@ -1584,9 +1593,9 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(SIOCGIFINDEX);
 #endif
 #if defined(__linux__) && !defined(__GLIBC__)
-            cf_pp_emit_str("extern int ioctl(int, int, ...);\n");
+            EMIT_DECLS(vdecl_sys_ioctl, "extern int ioctl(int, int, ...);\n");
 #else
-            cf_pp_emit_str("extern int ioctl(int, unsigned long, ...);\n");
+            EMIT_DECLS(vdecl_sys_ioctl_2, "extern int ioctl(int, unsigned long, ...);\n");
 #endif
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/resource.h"))) {
@@ -1607,7 +1616,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
 #endif
             snprintf(text, sizeof(text), "((rlim_t)%" PRIuMAX "ULL)", (uintmax_t)RLIM_INFINITY);
             cf_pp_define_macro(CF_STR_LIT("RLIM_INFINITY"), cf_str_cstr(text), NULL, -1, false, false);
-            cf_pp_emit_str("extern int getrlimit(int, struct rlimit *);\n"
+            EMIT_DECLS(vdecl_sys_resource_types, "extern int getrlimit(int, struct rlimit *);\n"
                         "extern int setrlimit(int, const struct rlimit *);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/file.h"))) {
@@ -1617,7 +1626,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(LOCK_EX);
             DEFINE_HOST_INT(LOCK_NB);
             DEFINE_HOST_INT(LOCK_UN);
-            cf_pp_emit_str("extern int flock(int, int);\n");
+            EMIT_DECLS(vdecl_sys_file, "extern int flock(int, int);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/utsname.h"))) {
         if (!s_vhdr_seen[30]) {
@@ -1628,7 +1637,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                 HOST_ARRAY(utsname, machine, char),
             };
             EMIT_HOST_STRUCT(utsname, fields);
-            cf_pp_emit_str("extern int uname(struct utsname *);\n");
+            EMIT_DECLS(vdecl_sys_utsname_types, "extern int uname(struct utsname *);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/mman.h"))) {
         if (!s_vhdr_seen[11]) {
@@ -1649,7 +1658,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
 #else
             DEFINE_MACRO("MAP_ANON", "32");     /* 0x20 */
 #endif
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_sys_mman,
                 "extern void *mmap(void *, size_t, int, int, int, long);\n"
                 "extern int munmap(void *, size_t);\n"
                 "extern int mprotect(void *, size_t, int);\n"
@@ -1672,7 +1681,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("RTLD_DEFAULT", "((void *)0)");
 #endif
             DEFINE_MACRO("RTLD_NEXT", "((void *)-1)");
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_dlfcn,
                 "typedef struct {\n"
                 "    const char *dli_fname;\n"
                 "    void       *dli_fbase;\n"
@@ -1689,7 +1698,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
     } else if (cf_str_eq(hdr, CF_STR_LIT("pthread.h"))) {
         if (!s_vhdr_seen[13]) {
             s_vhdr_seen[13] = 1;
-            cf_pp_emit_str("typedef unsigned long pthread_t;\n");
+            EMIT_DECLS(vdecl_pthread_types, "typedef unsigned long pthread_t;\n");
             EMIT_HOST_OPAQUE(pthread_attr_t);
             EMIT_HOST_OPAQUE(pthread_mutex_t);
             EMIT_HOST_OPAQUE(pthread_mutexattr_t);
@@ -1704,7 +1713,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             static const pthread_once_t once = PTHREAD_ONCE_INIT;
             cf_pp_define_byte_initializer(CF_STR_LIT("PTHREAD_ONCE_INIT"), &once, sizeof(once));
 #else
-            cf_pp_emit_str("typedef int pthread_once_t;\n");
+            EMIT_DECLS(vdecl_pthread_types_2, "typedef int pthread_once_t;\n");
             DEFINE_HOST_INT(PTHREAD_ONCE_INIT);
 #endif
             DEFINE_HOST_INT(PTHREAD_MUTEX_RECURSIVE);
@@ -1715,7 +1724,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             cf_pp_define_byte_initializer(CF_STR_LIT("PTHREAD_MUTEX_INITIALIZER"), &lock, sizeof(lock));
             cf_pp_define_byte_initializer(CF_STR_LIT("PTHREAD_COND_INITIALIZER"), &cond, sizeof(cond));
             inject_timespec();
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_pthread,
                 "extern int pthread_attr_init(pthread_attr_t *);\n"
                 "extern int pthread_attr_destroy(pthread_attr_t *);\n"
                 "extern int pthread_attr_setstacksize(pthread_attr_t *, size_t);\n"
@@ -1750,14 +1759,14 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                 "extern int pthread_cond_timedwait(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);\n"
             );
 #ifdef __linux__
-            cf_pp_emit_str("extern int pthread_condattr_setclock(pthread_condattr_t *, int);\n");
+            EMIT_DECLS(vdecl_pthread_types_3, "extern int pthread_condattr_setclock(pthread_condattr_t *, int);\n");
 #endif
 #ifdef __APPLE__
             /* The JIT write-protect toggle is part of the platform.  Declared in
              * its own call: a #ifdef inside a parenthesised argument list is
              * swallowed by the line-joining rule (the '#' then reaches the
              * tokenizer). */
-            cf_pp_emit_str("extern int pthread_jit_write_protect_np(int);\n");
+            EMIT_DECLS(vdecl_pthread_2, "extern int pthread_jit_write_protect_np(int);\n");
 #endif
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("setjmp.h"))) {
@@ -1766,22 +1775,22 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             /* sizeof(jmp_buf) is 192 on Darwin/ARM64; oversized is safe on other
              * hosts because setjmp writes and longjmp reads the same bytes. */
 #ifdef __APPLE__
-            cf_pp_emit_str("typedef struct { long long __d[24]; } jmp_buf;\n");
+            EMIT_DECLS(vdecl_setjmp_types, "typedef struct { long long __d[24]; } jmp_buf;\n");
 #else
-            cf_pp_emit_str("typedef struct { long long __d[32]; } jmp_buf;\n");
+            EMIT_DECLS(vdecl_setjmp_types_2, "typedef struct { long long __d[32]; } jmp_buf;\n");
 #endif
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_setjmp_types_3,
                 "extern int setjmp(jmp_buf);\n"
                 "extern void longjmp(jmp_buf, int);\n"
             );
             emit_host_opaque("__cf_sigjmp_storage", sizeof(sigjmp_buf), HOST_ALIGN(sigjmp_buf));
 #ifdef __GLIBC__
             DEFINE_MACRO("sigsetjmp", "__sigsetjmp");
-            cf_pp_emit_str("extern int __sigsetjmp(__cf_sigjmp_storage *, int);\n");
+            EMIT_DECLS(vdecl_setjmp_types_4, "extern int __sigsetjmp(__cf_sigjmp_storage *, int);\n");
 #else
-            cf_pp_emit_str("extern int sigsetjmp(__cf_sigjmp_storage *, int);\n");
+            EMIT_DECLS(vdecl_setjmp_types_5, "extern int sigsetjmp(__cf_sigjmp_storage *, int);\n");
 #endif
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_setjmp_types_6,
                 "typedef __cf_sigjmp_storage sigjmp_buf[1];\n"
                 "extern void siglongjmp(sigjmp_buf, int);\n"
             );
@@ -1789,7 +1798,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
     } else if (cf_str_eq(hdr, CF_STR_LIT("mach/mach_time.h"))) {
         if (!s_vhdr_seen[15]) {
             s_vhdr_seen[15] = 1;
-            cf_pp_emit_str(
+            EMIT_DECLS(vdecl_mach_mach_time,
                 "struct mach_timebase_info { unsigned int numer; unsigned int denom; };\n"
                 "typedef struct mach_timebase_info mach_timebase_info_data_t;\n"
                 "extern unsigned long long mach_absolute_time(void);\n"
@@ -1799,7 +1808,7 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
     } else if (cf_str_eq(hdr, CF_STR_LIT("libkern/OSCacheControl.h"))) {
         if (!s_vhdr_seen[16]) {
             s_vhdr_seen[16] = 1;
-            cf_pp_emit_str("extern void sys_icache_invalidate(void *, size_t);\n");
+            EMIT_DECLS(vdecl_libkern_os_cache, "extern void sys_icache_invalidate(void *, size_t);\n");
         }
     } else {
         return false;

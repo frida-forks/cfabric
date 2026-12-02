@@ -69,6 +69,25 @@ int probe(int x) {{
             assert b"static capacity" in lib.cf_last_error()
     print("  [PASS] static preprocessor limits are restored after growth")
 
+    virtual_headers = (
+        (b'typedef unsigned char size_t;\n#include <string.h>\n'
+         b'int probe(void) { return sizeof(strlen("abc")); }', 1),
+        (b'typedef int (*size_t)(void);\n#include <string.h>\n'
+         b'int probe(void) { return sizeof(strlen("abc")()); }', 4),
+        (b'typedef int (*size_t)(void);\n#include <string.h>\n'
+         b'extern unsigned char strlen(const char *);\n'
+         b'int probe(void) { return sizeof(strlen("abc")); }', 1),
+        (b'int probe(void) {\n#include <string.h>\n'
+         b'return (int)strlen("abc"); }', 3),
+    )
+    run_probe = ctypes.CFUNCTYPE(ctypes.c_int)
+    for source, expected in virtual_headers:
+        assert lib.cf_compile(source) == 0, lib.cf_last_error().decode()
+        assert run_probe(lib.cf_get_fn(b"probe"))() == expected
+    assert lib.cf_compile(b'#include <stdio.h>\nint broken(void) { return missing; }\n') == -1
+    assert b"line 2:" in lib.cf_last_error()
+    print("  [PASS] virtual declarations preserve aliases, redeclarations, scope, and source lines")
+
     if sys.platform in ("linux", "android"):
         src = b"#include <errno.h>\nint *errno_address(void) { return &errno; }"
         assert lib.cf_compile(src) == 0, lib.cf_last_error()

@@ -11,6 +11,7 @@
  *     hardware math (sqrt/fabs/floor/abs) & bare-metal MMIO intrinsics
  * ============================================================================ */
 #include "c_synth_internal.h"
+#include "c_virtual_decls.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -6830,6 +6831,30 @@ static void reset_synthesis(void) {
     cf_decl_reset();
 }
 
+static void register_function_prototype(CfStr name, FnSig sig, DeclAttributes attrs) {
+    int eid = cf_synth_find_symbol(SYM_EXTERN, name);
+    if (eid < 0) {
+        if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
+        eid = (int)g_cf.extern_count++;
+        sym_index_add(SYM_EXTERN, eid, name);
+    }
+    ExternFn *ef = &g_cf.externs[eid];
+    uint8_t visibility = cf_merge_visibility(ef->visibility, attrs.visibility);
+    bool no_inline = ef->no_inline || attrs.no_inline;
+    memset(ef, 0, sizeof(*ef));
+    cf_str_terminate(ef->name, name);
+    ef->ret_type = sig.ret_type;
+    ef->param_offset = sig.param_offset;
+    ef->num_params = sig.num_params;
+    ef->is_variadic = sig.is_variadic;
+    ef->visibility = visibility;
+    ef->no_inline = no_inline;
+    if (no_inline) {
+        int cid = cf_synth_find_symbol(SYM_CORE, name);
+        if (cid >= 0) g_cf.cores[cid].no_inline = true;
+    }
+}
+
 void cf_synth_program(void) {
     /* Static storage is already zero for the first unit. Mark it as used
      * before parsing so a failed unit is reset on the next attempt. */
@@ -6843,6 +6868,17 @@ void cf_synth_program(void) {
     /* ---- Pass A: Top-level declarations (types, globals, externs, func headers) ---- */
     while (peek_kind() != TOK_EOF) {
         if (peek_kind() == TOK_SEMI) { cf_token_pos++; continue; }
+
+        if (peek_kind() == TOK_VIRTUAL_EXTERN) {
+            const VirtualPrototype *proto = (const VirtualPrototype *)(uintptr_t)cur_tok()->val;
+            FnSig sig;
+            if (cf_virtual_signature(proto, &sig)) {
+                CfStr name = tok_name(cur_tok() + proto->name_token);
+                cf_token_pos += proto->token_count;
+                register_function_prototype(name, sig, (DeclAttributes){0});
+                continue;
+            }
+        }
 
         if (peek_kind() == TOK_KW_TYPEDEF) {
             cf_parse_typedef_decl();
@@ -6888,27 +6924,7 @@ void cf_synth_program(void) {
                 cf_token_pos++;
                 /* Reserve core storage for definitions and internal declarations. */
                 if (!is_stat || is_ext) {
-                    int eid = cf_synth_find_symbol(SYM_EXTERN, name);
-                    if (eid < 0) {
-                        if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
-                        eid = (int)g_cf.extern_count++;
-                        sym_index_add(SYM_EXTERN, eid, name);
-                    }
-                    ExternFn *ef = &g_cf.externs[eid];
-                    uint8_t visibility = cf_merge_visibility(ef->visibility, attrs.visibility);
-                    bool no_inline = ef->no_inline || attrs.no_inline;
-                    memset(ef, 0, sizeof(*ef));
-                    cf_str_terminate(ef->name, name);
-                    ef->ret_type    = ty;
-                    ef->param_offset = sig.param_offset;
-                    ef->num_params  = nparams;
-                    ef->is_variadic = is_va ? 1 : 0;
-                    ef->visibility = visibility;
-                    ef->no_inline = no_inline;
-                    if (no_inline) {
-                        int cid = cf_synth_find_symbol(SYM_CORE, name);
-                        if (cid >= 0) g_cf.cores[cid].no_inline = true;
-                    }
+                    register_function_prototype(name, sig, attrs);
                 } else {
                     /* Forward declaration of internal function */
                     int cid = cf_synth_find_symbol(SYM_CORE, name);

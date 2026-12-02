@@ -90,6 +90,8 @@ def exercised_names():
 
 def main():
     print("\n=== FFI surface audit ===")
+    subprocess.run([sys.executable, os.path.join(ROOT, "tools", "gen_virtual_decls.py"),
+                    "--check"], check=True)
     header, table = declared_functions(), prebound_names()
     print(f"  virtual-header externs: {len(header)}   pre-bound: {len(table)}   "
           f"intrinsics: {len(INTRINSICS)}")

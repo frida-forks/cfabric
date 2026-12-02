@@ -230,7 +230,8 @@ enum TokKind {
     TOK_LSHIFTEQ,     /* <<= */
     TOK_RSHIFTEQ,     /* >>= */
     TOK_ELLIPSIS,     /* ... */
-    TOK_KW_ATOMIC
+    TOK_KW_ATOMIC,
+    TOK_VIRTUAL_EXTERN /* Like extern, with a pointer to a precomputed prototype in val. */
 };
 
 /* ============================================================================

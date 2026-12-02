@@ -7,6 +7,7 @@
  *   - Tokenization with line tracking
  * ============================================================================ */
 #include "c_preprocess.h"
+#include "c_virtual_decls.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -54,6 +55,14 @@ static PpBuffer s_logical_lines[MAX_INC_DEPTH + 1];
 static PpBuffer s_substitutions[MAX_MACRO_EXP_DEPTH];
 static PpBuffer s_if_pre, s_if_exp;   /* #if condition rewriting / expansion */
 static PpBuffer s_pthread_initializer;
+
+typedef struct {
+    size_t offset, length;
+    const VirtualDeclBlock *block;
+} VirtualDeclSpan;
+
+static VirtualDeclSpan s_vdecl_spans[128];
+static size_t s_vdecl_span_count;
 
 static bool pp_is_static(const char *p) {
     uintptr_t v = (uintptr_t)p;
@@ -239,6 +248,14 @@ void cf_pp_emit_str(const char *s) {
         if (*end++ == '\n') s_pp_line++;
     }
     pp_append(&s_pp_output, cf_str_between(s, end));
+}
+
+void cf_pp_emit_decls(CfStr text, const VirtualDeclBlock *block) {
+    if (s_vdecl_span_count < sizeof(s_vdecl_spans) / sizeof(*s_vdecl_spans)) {
+        s_vdecl_spans[s_vdecl_span_count++] = (VirtualDeclSpan){s_pp_output.len, text.len, block};
+    }
+    pp_append(&s_pp_output, text);
+    s_pp_line += block->lines;
 }
 
 static int find_macro(CfStr name) {
@@ -1245,18 +1262,44 @@ static bool try_reserve_tokens(size_t capacity) {
     return true;
 }
 
+static void grow_tokens(size_t needed, uint32_t line) {
+    size_t next = s_token_capacity ? s_token_capacity * 2 : TOKEN_INITIAL_CAPACITY;
+    if (next < s_token_capacity) cf_die((int)line, "token table overflow");
+    if (next < needed) next = needed;
+    if (next > UINT32_MAX || next > SIZE_MAX / sizeof(Token))
+        cf_die((int)line, "token table overflow");
+    if (!try_reserve_tokens(next)) cf_die((int)line, "cannot grow token table");
+}
+
 static void emit_tok(uint16_t kind, uint16_t len, uint32_t line, int64_t val) {
-    if (g_cf.tok_count == s_token_capacity) {
-        size_t next = s_token_capacity ? s_token_capacity * 2 : TOKEN_INITIAL_CAPACITY;
-        if (next < s_token_capacity || next > UINT32_MAX || next > SIZE_MAX / sizeof(Token))
-            cf_die((int)line, "token table overflow");
-        if (!try_reserve_tokens(next)) cf_die((int)line, "cannot grow token table");
-    }
+    if (g_cf.tok_count == s_token_capacity) grow_tokens((size_t)g_cf.tok_count + 1, line);
     Token *t = &g_cf.tokens[g_cf.tok_count++];
     t->kind = kind;
     t->len  = len;
     t->line = line;
     t->val  = val;
+}
+
+static void emit_virtual_tokens(const VirtualDeclSpan *span, uint32_t line) {
+    const VirtualDeclBlock *block = span->block;
+    size_t needed = (size_t)g_cf.tok_count + block->token_count;
+    if (needed > s_token_capacity) grow_tokens(needed, line);
+    Token *out = g_cf.tokens + g_cf.tok_count;
+    for (uint16_t i = 0; i < block->token_count; i++) {
+        const VirtualDeclToken *tok = &block->tokens[i];
+        int64_t val = tok->offset;
+        if (tok->kind == TOK_IDENT || (tok->kind >= TOK_KW_VOID && tok->kind <= TOK_KW_NULL) ||
+            tok->kind == TOK_KW_ATOMIC) val += (int64_t)span->offset;
+        if (tok->prototype) val = (int64_t)(uintptr_t)&block->prototypes[tok->prototype - 1];
+        out[i] = (Token){tok->kind, tok->length, line + tok->line, val};
+    }
+    g_cf.tok_count = (uint32_t)needed;
+}
+
+static inline uint32_t pp_source_line(uint32_t nl, uint32_t *map_index) {
+    while (*map_index + 1 < s_line_map_n && s_line_map[*map_index + 1].pp_line <= nl)
+        (*map_index)++;
+    return s_line_map_n ? (uint32_t)((int32_t)nl + s_line_map[*map_index].delta) : nl + 1u;
 }
 
 static uint16_t lookup_keyword(const char *s, size_t len) {
@@ -1422,6 +1465,7 @@ void cf_lex_and_preprocess(const char *src) {
     has_previous_unit = true;
     g_cf.pp_buf = NULL;
     s_pp_output.len = 0;
+    s_vdecl_span_count = 0;
     s_pp_line     = 0;
     s_line_map_n  = 0;
     cf_pp_reset_virtual_headers();
@@ -1494,17 +1538,29 @@ void cf_lex_and_preprocess(const char *src) {
     uint32_t nl   = 0;
     uint32_t mi   = 0;
     uint32_t line = (s_line_map_n > 0) ? s_line_map[0].delta : 1u;
+    size_t span_index = 0;
+    const char *end = base + s_pp_output.len;
+    const char *next_span = s_vdecl_span_count ? base + s_vdecl_spans[0].offset : end;
 
     while (*p) {
+        if (p >= next_span) {
+            const VirtualDeclSpan *span = &s_vdecl_spans[span_index++];
+            if (p == next_span) {
+                emit_virtual_tokens(span, line);
+                p += span->length;
+                nl += span->block->lines;
+                line = pp_source_line(nl, &mi);
+            }
+            next_span = span_index < s_vdecl_span_count ? base + s_vdecl_spans[span_index].offset : end;
+            continue;
+        }
         if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\v' || *p == '\f') {
             p++;
             continue;
         }
         if (*p == '\n') {
             nl++;
-            while (mi + 1 < s_line_map_n && s_line_map[mi + 1].pp_line <= nl) mi++;
-            line = (s_line_map_n > 0) ? (uint32_t)((int32_t)nl + s_line_map[mi].delta)
-                                      : nl + 1u;
+            line = pp_source_line(nl, &mi);
             p++;
             continue;
         }

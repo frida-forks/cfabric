@@ -1,5 +1,6 @@
 /* C types, declarators and declaration attributes. */
 #include "c_synth_internal.h"
+#include "c_virtual_decls.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -309,7 +310,7 @@ bool cf_is_type_start(uint32_t pos) {
     case TOK_KW_VOID: case TOK_KW_BOOL: case TOK_KW_CHAR: case TOK_KW_SHORT:
     case TOK_KW_INT: case TOK_KW_LONG: case TOK_KW_SIGNED: case TOK_KW_UNSIGNED:
     case TOK_KW_FLOAT: case TOK_KW_DOUBLE: case TOK_KW_STRUCT: case TOK_KW_UNION:
-    case TOK_KW_ENUM: case TOK_KW_CONST: case TOK_KW_STATIC: case TOK_KW_EXTERN:
+    case TOK_KW_ENUM: case TOK_KW_CONST: case TOK_KW_STATIC: case TOK_KW_EXTERN: case TOK_VIRTUAL_EXTERN:
     case TOK_KW_INLINE: case TOK_KW_RESTRICT: case TOK_KW_VOLATILE:
     case TOK_KW_REGISTER: case TOK_KW_ATOMIC: case TOK_KW_ALIGNAS:
         return true;
@@ -356,6 +357,41 @@ uint32_t cf_reserve_param_types(uint8_t count) {
     }
     s_param_type_count = needed;
     return offset;
+}
+
+static bool resolve_virtual_type(VirtualDeclType spec, CType *type) {
+    static const CfStr aliases[] = {
+        CF_STR_LIT("size_t"), CF_STR_LIT("ssize_t"), CF_STR_LIT("FILE"),
+        CF_STR_LIT("va_list"), CF_STR_LIT("wchar_t"), CF_STR_LIT("int32_t"),
+        CF_STR_LIT("uint32_t"), CF_STR_LIT("int64_t"), CF_STR_LIT("uint64_t"),
+    };
+    if (spec.base < TY_STRUCT_BASE) {
+        *type = make_type(spec.base);
+    } else if (spec.base == VTYPE_LONG_DOUBLE) {
+        *type = make_type(cf_uses_arm_quad() ? TY_F128 : TY_F64);
+    } else {
+        if (!lookup_typedef(aliases[spec.base - VTYPE_SIZE], type)) return false;
+        if (type->is_array || type->fn_sig || type->atomic_level ||
+            type->ptr_depth > UINT8_MAX - spec.stars) return false;
+    }
+    type->ptr_depth += spec.stars;
+    return true;
+}
+
+bool cf_virtual_signature(const VirtualPrototype *proto, FnSig *sig) {
+    if (!resolve_virtual_type(proto->result, &sig->ret_type)) return false;
+    CType params[sizeof(proto->params) / sizeof(*proto->params)];
+    for (uint8_t i = 0; i < proto->num_params; i++) {
+        if (!resolve_virtual_type(proto->params[i], &params[i])) return false;
+    }
+    sig->num_params = proto->num_params;
+    sig->is_variadic = proto->variadic;
+    sig->param_offset = 0;
+    if (sig->num_params) {
+        sig->param_offset = cf_reserve_param_types(sig->num_params);
+        memcpy(g_cf.param_types + sig->param_offset, params, sig->num_params * sizeof(*params));
+    }
+    return true;
 }
 
 uint32_t cf_save_body_params(const CfStr *names, uint8_t count) {
@@ -661,7 +697,11 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
             cf_token_pos++;
             continue;
         }
-        if (k == TOK_KW_EXTERN) { if (out_is_extern) *out_is_extern = true; cf_token_pos++; continue; }
+        if (k == TOK_KW_EXTERN || k == TOK_VIRTUAL_EXTERN) {
+            if (out_is_extern) *out_is_extern = true;
+            cf_token_pos++;
+            continue;
+        }
         if (k == TOK_KW_STATIC) { if (out_is_static) *out_is_static = true; cf_token_pos++; continue; }
         if (k == TOK_KW_ALIGNAS) {
             if (!attrs) cf_die((int)cur_line(), "_Alignas requires an object declaration");
