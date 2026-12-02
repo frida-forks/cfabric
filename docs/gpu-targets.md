@@ -93,8 +93,12 @@ source file):
 ```
 
 The program's data arena is passed as the kernel's device globals buffer. The
-examples in `examples/` still need extern calls, MMIO and multi-TU linking, so
-they cannot be emitted yet. `make bench-gpu` compares CPU JIT and Metal compile
+flagship examples in `examples/` still need extern calls, MMIO and multi-TU
+linking, so they cannot be emitted yet. `examples/gpu/` instead holds small
+kernels that work on both paths: `__CF_GPU__` selects a per-thread body on the
+device and the equivalent serial loop on the CPU, while `main()`/I/O exist only
+in the CPU build. `make bench-gpu-examples` runs them on both and prints
+timings; `make bench-gpu` compares CPU JIT and Metal compile
 and execution times for a 1024-element array kernel: the CPU uses a serial
 loop, the GPU uses one thread per element via `__cf_tid()`. The launcher caches
 the compiled Metal library/function/pipeline by source hash, so MSL is compiled

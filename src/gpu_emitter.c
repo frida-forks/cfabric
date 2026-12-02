@@ -106,7 +106,15 @@ static void emit_const(uint32_t idx, const Node *n) {
     char d[32]; reg(d, sizeof(d), (uint16_t)idx);
     int64_t v = g_cf.consts[n->imm];
     if (s_ptx) gpu_printf("  mov.u64 %s, %lld;\n", d, (long long)v);
-    else       gpu_printf("  r%u = 0x%llxULL;\n", idx, (unsigned long long)v);
+    else if (is_fp((uint16_t)idx)) {
+        /* FP constants live in the pool as bit patterns; convert them back to
+         * float/double rather than assigning the integer value. */
+        if (is_f32((uint16_t)idx))
+            gpu_printf("  r%u = cf_bits_f32(0x%08xU);\n", idx, (unsigned)(uint32_t)v);
+        else
+            gpu_printf("  r%u = cf_bits_f64(0x%016llxULL);\n", idx,
+                       (unsigned long long)v);
+    } else gpu_printf("  r%u = 0x%llxULL;\n", idx, (unsigned long long)v);
 }
 
 static void emit_alu(uint32_t idx, const Node *n) {
@@ -118,9 +126,19 @@ static void emit_alu(uint32_t idx, const Node *n) {
                          n->op == OP_OR ? "or" : n->op == OP_XOR ? "xor" : "shl";
         gpu_printf("  %s.%s %s, %s, %s;\n", op, ptx_type((uint16_t)idx), d, a, b);
     } else {
-        const char *op = n->op == OP_ADD ? "+" : n->op == OP_SUB ? "-" :
-                         n->op == OP_MUL ? "*" : n->op == OP_AND ? "&" :
+        /* Strength reduction can leave dead shifts on FP-typed wires; MSL has
+         * no float shift, so emit a harmless float expression for those. */
+        const char *op = (n->op == OP_ADD || n->op == OP_FADD) ? "+" :
+                         (n->op == OP_SUB || n->op == OP_FSUB) ? "-" :
+                         (n->op == OP_MUL || n->op == OP_FMUL) ? "*" :
+                         n->op == OP_FDIV ? "/" : n->op == OP_AND ? "&" :
                          n->op == OP_OR ? "|" : n->op == OP_XOR ? "^" : "<<";
+        if (strcmp(op, "<<") == 0 &&
+            (is_fp((uint16_t)idx) || is_fp(n->in0) || is_fp(n->in1))) {
+            gpu_printf("  r%u = cf_bits_f32(cf_bits_u32((float)%s) << (uint32_t)%s);\n",
+                       idx, a, b);
+            return;
+        }
         gpu_printf("  r%u = %s %s %s;\n", idx, a, op, b);
     }
 }
@@ -404,6 +422,17 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         }
         return;
     }
+    case OP_BR_FCMP: {
+        if (s_ptx) reject(n->op, idx, core);
+        char l[32], b[32]; label(l, sizeof(l), n->imm);
+        reg(a, sizeof(a), n->in0); reg(b, sizeof(b), n->in1);
+        if (s_msl)
+            gpu_printf("    if (%s %s %s) pc = %d;\n", a, cc_c(n->aux), b,
+                       s_label_node[n->imm] >= 0 ? s_label_node[n->imm] : (int32_t)idx);
+        else
+            gpu_printf("  if (%s %s %s) goto %s;\n", a, cc_c(n->aux), b, l);
+        return;
+    }
     case OP_BR_CMP_IMM: {
         char l[32]; label(l, sizeof(l), n->imm); reg(a, sizeof(a), n->in0);
         if (s_ptx) reject(n->op, idx, core);
@@ -518,9 +547,23 @@ void cf_gpu_emit_source(void) {
     } else if (s_msl) {
         gpu_printf("// CFabric MSL — generated, do not edit\n");
         gpu_printf("#include <metal_stdlib>\nusing namespace metal;\n\n");
+        gpu_printf("static inline uint cf_bits_u32(float f) {\n"
+                   "    union { float f; uint u; } x; x.f = f; return x.u; }\n"
+                   "static inline float cf_bits_f32(uint u) {\n"
+                   "    union { float f; uint u; } x; x.u = u; return x.f; }\n\n");
     } else {
-        gpu_printf("// CFabric HIP — generated, do not edit\n");
-        gpu_printf("#include <stdint.h>\n\n");
+        gpu_printf("// CFabric %s — generated, do not edit\n", s_msl ? "MSL" : "HIP");
+        if (!s_msl) gpu_printf("#include <stdint.h>\n\n");
+        /* The optimizer can strength-reduce float work into bit shifts. Both
+         * MSL and HIP C need an explicit bit cast for that. */
+        gpu_printf("static inline uint32_t cf_bits_u32(float f) {\n"
+                   "    union { float f; uint32_t u; } x; x.f = f; return x.u; }\n"
+                   "static inline float cf_bits_f32(uint32_t u) {\n"
+                   "    union { float f; uint32_t u; } x; x.u = u; return x.f; }\n"
+                   "static inline uint64_t cf_bits_u64(double f) {\n"
+                   "    union { double f; uint64_t u; } x; x.f = f; return x.u; }\n"
+                   "static inline double cf_bits_f64(uint64_t u) {\n"
+                   "    union { double f; uint64_t u; } x; x.u = u; return x.f; }\n\n");
     }
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
         if (g_cf.cores[i].is_defined) emit_core(&g_cf.cores[i]);

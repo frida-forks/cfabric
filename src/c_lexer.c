@@ -1626,6 +1626,9 @@ void cf_lex_and_preprocess(const char *src) {
 
     /* Built-in target identification macros */
     DEFINE_MACRO("__CFABRIC__", "1");
+    if (g_cf.target_arch == ARCH_CUDA || g_cf.target_arch == ARCH_HIP ||
+        g_cf.target_arch == ARCH_METAL)
+        DEFINE_MACRO("__CF_GPU__", "1");
     if (g_cf.cli_flags & CLI_PIC) {
         DEFINE_MACRO("__PIC__", "2");
         DEFINE_MACRO("__pic__", "2");
