@@ -1021,6 +1021,7 @@ static bool inject_virtual_header(CfStr hdr) {
             DEFINE_HOST_INT(EACCES);
             DEFINE_HOST_INT(EEXIST);
             DEFINE_HOST_INT(ENOTDIR);
+            DEFINE_HOST_INT(ENOTTY);
             DEFINE_HOST_INT(EISDIR);
             DEFINE_HOST_INT(EINVAL);
             DEFINE_HOST_INT(EPIPE);
