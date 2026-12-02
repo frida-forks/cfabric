@@ -2528,6 +2528,15 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
     if (cf_str_eq(name, CF_STR_LIT("__builtin_isnan"))) return synth_float_classification(FLOAT_NAN);
     if (cf_str_eq(name, CF_STR_LIT("__builtin_isfinite"))) return synth_float_classification(FLOAT_FINITE);
     if (cf_str_eq(name, CF_STR_LIT("__builtin_signbit"))) return synth_float_classification(FLOAT_SIGN);
+    if (cf_str_eq(name, CF_STR_LIT("__builtin_expect"))) {
+        ExprVal value = synth_assign();
+        expect_tok(TOK_COMMA, "',' before the expected value");
+        (void)parse_const_expr();
+        expect_tok(TOK_RPAREN, "')'");
+        /* CFabric currently has no branch probability hints. */
+        CType type = make_type(TY_I64);
+        return (ExprVal){coerce_wire(value.wire, value.type, type), type};
+    }
 
     if (cf_str_eq(name, CF_STR_LIT("va_start")) || cf_str_eq(name, CF_STR_LIT("va_arg")) ||
         cf_str_eq(name, CF_STR_LIT("va_end")) || cf_str_eq(name, CF_STR_LIT("va_copy")))
