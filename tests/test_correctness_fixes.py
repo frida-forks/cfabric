@@ -135,6 +135,13 @@ def differential_cases():
         "int main(void) { return ITEM_69999 != 69999 || SUMMARY != 135539; }\n"
     )
 
+    out["large_inline_caller"] = (
+        "static int next(int n) { return n + 1; }\n"
+        "int wide(int *value) {\n" + "    *value = next(*value);\n" * 4800 +
+        "    return *value;\n}\n"
+        "int main(void) { int value = 5; return wide(&value) != 4805; }\n"
+    )
+
     out["flexible_array"] = """
         #include <stdio.h>
         #include <stdlib.h>

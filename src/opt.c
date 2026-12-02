@@ -1257,6 +1257,8 @@ static bool inline_into_core(uint32_t caller_id) {
     IPCore *caller = &g_cf.cores[caller_id];
     uint32_t start = caller->start_node;
     uint32_t end   = caller->end_node;
+    uint32_t span = end - start;
+    if (span >= INLINE_BUF_CAP || g_cf.node_count + span >= MAX_NODES) return false;
 
     /* Quick scan: does caller have any inlinable OP_CORE_CALL? */
     bool any_cand = false;
@@ -1288,7 +1290,7 @@ static bool inline_into_core(uint32_t caller_id) {
 
     uint32_t out_cnt = 0;
     bool did_inline  = false;
-    uint32_t pending_args[16];
+    uint32_t pending_args[MAX_CALL_ARGS];
     uint32_t n_pending = 0;
 
     for (uint32_t i = start; i < end; i++) {
@@ -1298,7 +1300,7 @@ static bool inline_into_core(uint32_t caller_id) {
             continue;
         }
         if (n.op == OP_ARG) {
-            if (n_pending < 16) pending_args[n_pending++] = i;
+            if (n_pending < MAX_CALL_ARGS) pending_args[n_pending++] = i;
             s_caller_map[i] = WIRE_NONE;
             continue;
         }
@@ -1367,9 +1369,10 @@ static bool inline_into_core(uint32_t caller_id) {
                 reg_ok = false;
             }
 
+            /* Keep room for the rest of the caller and the callee's return copies and jumps. */
+            uint32_t reserved = out_cnt + (end - i) + 2 * cal_span + 32;
             if (reg_ok && caller->num_locals + new_slots_total <= MAX_LOCALS &&
-                out_cnt + cal_span + 32 < INLINE_BUF_CAP &&
-                g_cf.node_count + out_cnt + cal_span + 64 < MAX_NODES) {
+                reserved < INLINE_BUF_CAP && g_cf.node_count + reserved < MAX_NODES) {
                 did_inline = true;
                 /* The netlist is about to change, so cached call-site counts
                  * are no longer trustworthy; the next query rebuilds them. */
