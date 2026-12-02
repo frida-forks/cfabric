@@ -249,6 +249,10 @@ int cf_gpu_launch(const char *source, uint64_t *args, unsigned nargs,
         return 0;
     }
 
-    snprintf(g_cf.last_err, sizeof(g_cf.last_err), "GPU: no CUDA/HIP target selected");
+    if (g_cf.target_arch == ARCH_METAL) {
+        return cf_metal_launch(source, args, nargs, globals, globals_bytes, blocks, threads);
+    }
+
+    snprintf(g_cf.last_err, sizeof(g_cf.last_err), "GPU: no CUDA/HIP/Metal target selected");
     return -1;
 }

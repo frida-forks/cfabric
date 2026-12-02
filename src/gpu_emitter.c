@@ -24,8 +24,10 @@
 static char   s_gpu_src[GPU_SRC_CAPACITY];
 static size_t s_gpu_len;
 static bool   s_ptx;
+static bool   s_msl;
 static bool   s_used[MAX_NODES];
 static bool   s_local_slot[MAX_LOCALS];
+static int32_t s_label_node[MAX_LABELS];  /* label id -> node index, for MSL pc */
 
 static void gpu_printf(const char *fmt, ...) {
     va_list ap;
@@ -66,6 +68,7 @@ static const char *cc_c(uint8_t cc) {
     return cc <= CC_HS ? n[cc] : "==";
 }
 static const char *op_name(uint8_t op) {
+    static char unknown[32];
     switch (op) {
     case OP_CONST: return "CONST"; case OP_COPY: return "COPY";
     case OP_ADD: return "ADD"; case OP_SUB: return "SUB"; case OP_MUL: return "MUL";
@@ -75,12 +78,28 @@ static const char *op_name(uint8_t op) {
     case OP_MEM_LD: return "MEM_LD"; case OP_MEM_ST: return "MEM_ST";
     case OP_ARG: return "ARG"; case OP_LABEL: return "LABEL"; case OP_JMP: return "JMP";
     case OP_BRZ: return "BRZ"; case OP_BRNZ: return "BRNZ"; case OP_BR_CMP: return "BR_CMP";
-    case OP_RET: return "RET"; default: return "unsupported";
+    case OP_RET: return "RET"; case OP_EXTERN_CALL: return "EXTERN_CALL";
+    default: snprintf(unknown, sizeof(unknown), "op_%u", (unsigned)op); return unknown;
     }
 }
 static void reject(uint8_t op, uint32_t node, const char *core) {
     cf_die(0, "GPU backend: op %s (node %u) in core '%s' is not supported yet",
            op_name(op), node, core);
+}
+
+static const char *mem_ctype(uint8_t mk) {
+    switch (mk) {
+    case MEM_I8:  return "int8_t";
+    case MEM_U8:  return "uint8_t";
+    case MEM_I16: return "int16_t";
+    case MEM_U16: return "uint16_t";
+    case MEM_I32: return "int32_t";
+    case MEM_U32: return "uint32_t";
+    case MEM_I64: return "uint64_t";
+    case MEM_F32: return "float";
+    case MEM_F64: return "double";
+    default:      return "uint64_t";
+    }
 }
 
 static void emit_const(uint32_t idx, const Node *n) {
@@ -130,6 +149,48 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         return;
     case OP_ADD: case OP_SUB: case OP_MUL: case OP_AND: case OP_OR: case OP_XOR: case OP_SHL:
         emit_alu(idx, n); return;
+    case OP_FADD: case OP_FSUB: case OP_FMUL: case OP_FDIV:
+        if (s_ptx) reject(n->op, idx, core);
+        emit_alu(idx, n); return;
+    case OP_SDIV: case OP_UDIV: case OP_SMOD: case OP_UMOD: {
+        if (s_ptx) reject(n->op, idx, core);
+        char dd[32], aa[32], bb[32];
+        reg(dd, sizeof(dd), (uint16_t)idx); reg(aa, sizeof(aa), n->in0); reg(bb, sizeof(bb), n->in1);
+        gpu_printf("  r%u = %s %s %s;\n", idx, aa,
+                   (n->op == OP_SDIV || n->op == OP_UDIV) ? "/" : "%", bb);
+        return;
+    }
+    case OP_FNEG: case OP_FABS: case OP_FSQRT: case OP_FFLOOR: {
+        if (s_ptx) reject(n->op, idx, core);
+        char dd[32], aa[32];
+        reg(dd, sizeof(dd), (uint16_t)idx); reg(aa, sizeof(aa), n->in0);
+        const char *fn = n->op == OP_FNEG ? "-" : n->op == OP_FABS ? "fabs" :
+                         n->op == OP_FSQRT ? "sqrt" : "floor";
+        if (n->op == OP_FNEG) gpu_printf("  r%u = -%s;\n", idx, aa);
+        else gpu_printf("  r%u = %s(%s);\n", idx, fn, aa);
+        return;
+    }
+    case OP_FCMP: {
+        if (s_ptx) reject(n->op, idx, core);
+        emit_cmp(idx, n);
+        return;
+    }
+    case OP_DSP_ADD_SHL: case OP_DSP_ADD_ASR:
+    case OP_DSP_MADD: case OP_DSP_MSUB: {
+        if (s_ptx) reject(n->op, idx, core);
+        char dd[32], aa[32], bb[32], cc[32];
+        reg(dd, sizeof(dd), (uint16_t)idx); reg(aa, sizeof(aa), n->in0);
+        reg(bb, sizeof(bb), n->in1); reg(cc, sizeof(cc), n->in2);
+        if (n->op == OP_DSP_ADD_SHL)
+            gpu_printf("  r%u = %s + (%s << %u);\n", idx, aa, bb, (unsigned)n->aux);
+        else if (n->op == OP_DSP_ADD_ASR)
+            gpu_printf("  r%u = %s + (%s >> %u);\n", idx, aa, bb, (unsigned)n->aux);
+        else if (n->op == OP_DSP_MADD)
+            gpu_printf("  r%u = %s * %s + %s;\n", idx, aa, bb, cc);
+        else
+            gpu_printf("  r%u = %s - %s * %s;\n", idx, cc, aa, bb);
+        return;
+    }
     case OP_SHL_IMM: case OP_ASR_IMM: case OP_LSR_IMM: case OP_ADD_IMM:
     case OP_SUB_IMM: case OP_AND_IMM: {
         char d[32], aa[32];
@@ -187,6 +248,19 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
             gpu_printf("  r%u = (uint64_t)(%s %s %d);\n", idx, a, cc_c(n->aux), n->imm);
         }
         return;
+    case OP_SXTB: case OP_SXTH: case OP_SXTW:
+    case OP_UXTB: case OP_UXTH: case OP_UXTW: {
+        if (s_ptx) reject(n->op, idx, core);
+        char dd[32], aa[32];
+        reg(dd, sizeof(dd), (uint16_t)idx); reg(aa, sizeof(aa), n->in0);
+        const char *t = n->op == OP_SXTB ? "int64_t)(int8_t" :
+                        n->op == OP_SXTH ? "int64_t)(int16_t" :
+                        n->op == OP_SXTW ? "int64_t)(int32_t" :
+                        n->op == OP_UXTB ? "uint64_t)(uint8_t" :
+                        n->op == OP_UXTH ? "uint64_t)(uint16_t" : "uint64_t)(uint32_t";
+        gpu_printf("  r%u = (%s)%s;\n", idx, t, aa);
+        return;
+    }
     case OP_MUX: {
         char t[32], f[32], c[32], p[32];
         reg(d, sizeof(d), (uint16_t)idx); reg(t, sizeof(t), n->in0);
@@ -205,17 +279,53 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         if (s_ptx) gpu_printf("  add.u64 %s, %%cf_globals, %d;\n", d, n->imm);
         else       gpu_printf("  r%u = (uint64_t)(cf_globals + %d);\n", idx, n->imm);
         return;
-    case OP_MEM_LD:
-        if (MEM_AUX_KIND(n->aux) != MEM_I64 && MEM_AUX_KIND(n->aux) != MEM_F64)
-            reject(n->op, idx, core);
+    case OP_MEM_LD: {
+        uint8_t mk = MEM_AUX_KIND(n->aux);
+        if (s_ptx && mk != MEM_I64) reject(n->op, idx, core);
         reg(d, sizeof(d), (uint16_t)idx); reg(a, sizeof(a), n->in0);
         if (s_ptx) gpu_printf("  ld.global.u64 %s, [%s + %d];\n", d, a, n->imm);
-        else       gpu_printf("  r%u = *(uint64_t *)(%s + %d);\n", idx, a, n->imm);
+        else {
+            char idxr[32];
+            const char *ct = mem_ctype(mk);
+            if (n->in1 == WIRE_NONE)
+                gpu_printf("  r%u = (uint64_t)*(%s%s *)(%s + %d);\n", idx,
+                           s_msl ? "device " : "", ct, a, n->imm);
+            else {
+                reg(idxr, sizeof(idxr), n->in1);
+                gpu_printf("  r%u = (uint64_t)*(%s%s *)(%s + %s * %u + %d);\n", idx,
+                           s_msl ? "device " : "", ct, a, idxr,
+                           1u << MEM_AUX_SCALE(n->aux), n->imm);
+            }
+        }
         return;
+    }
     case OP_MEM_ST: {
-        char v[32]; reg(v, sizeof(v), n->in2); reg(a, sizeof(a), n->in0);
-        gpu_printf(s_ptx ? "  st.global.u64 [%s + %d], %s;\n"
-                         : "  *(uint64_t *)(%s + %d) = %s;\n", a, n->imm, v);
+        uint8_t mk = MEM_AUX_KIND(n->aux);
+        if (s_ptx && mk != MEM_I64) reject(n->op, idx, core);
+        char v[32], idxr[32]; reg(v, sizeof(v), n->in2); reg(a, sizeof(a), n->in0);
+        if (s_ptx) gpu_printf("  st.global.u64 [%s + %d], %s;\n", a, n->imm, v);
+        else {
+            const char *ct = mem_ctype(mk);
+            if (n->in1 == WIRE_NONE)
+                gpu_printf("  *(%s%s *)(%s + %d) = (%s)r%u;\n",
+                           s_msl ? "device " : "", ct, a, n->imm, ct, (unsigned)n->in2);
+            else {
+                reg(idxr, sizeof(idxr), n->in1);
+                gpu_printf("  *(%s%s *)(%s + %s * %u + %d) = (%s)r%u;\n",
+                           s_msl ? "device " : "", ct, a, idxr,
+                           1u << MEM_AUX_SCALE(n->aux), n->imm, ct, (unsigned)n->in2);
+            }
+        }
+        return;
+    }
+    case OP_EXTERN_CALL: {
+        /* Only the thread-index intrinsic lowers to a GPU expression; other
+         * externs (printf, malloc, ...) have no device equivalent yet. */
+        const ExternFn *ef = &g_cf.externs[n->imm];
+        if (strcmp(ef->name, "__cf_tid") != 0) reject(n->op, idx, core);
+        reg(d, sizeof(d), (uint16_t)idx);
+        if (s_ptx) gpu_printf("  mov.u64 %s, %%ctaid.x;\n", d);
+        else       gpu_printf("  r%u = (uint64_t)cf_tid;\n", idx);
         return;
     }
     case OP_ARG:
@@ -224,18 +334,26 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         else       gpu_printf("  r%u = cf_args[%u];\n", idx, (unsigned)n->aux);
         return;
     case OP_LABEL: {
+        if (s_msl) return;  /* the switch case itself is the label */
         char l[32]; label(l, sizeof(l), n->imm);
         gpu_printf("%s:\n", l);
         return;
     }
     case OP_JMP: {
+        if (s_msl) {
+            gpu_printf("    pc = %d;\n", s_label_node[n->imm] >= 0 ? s_label_node[n->imm] : (int32_t)idx);
+            return;
+        }
         char l[32]; label(l, sizeof(l), n->imm);
         gpu_printf(s_ptx ? "  bra %s;\n" : "  goto %s;\n", l);
         return;
     }
     case OP_BRZ: case OP_BRNZ: {
         char l[32], p[32]; label(l, sizeof(l), n->imm); reg(a, sizeof(a), n->in0);
-        if (s_ptx) {
+        if (s_msl) {
+            gpu_printf("    if (%s %s 0) pc = %d;\n", a, n->op == OP_BRZ ? "==" : "!=",
+                       s_label_node[n->imm] >= 0 ? s_label_node[n->imm] : (int32_t)idx);
+        } else if (s_ptx) {
             snprintf(p, sizeof(p), "%%p%u", idx);
             gpu_printf("  setp.%s.u64 %s, %s, 0;\n", n->op == OP_BRZ ? "eq" : "ne", p, a);
             gpu_printf("  @%s bra %s;\n", p, l);
@@ -244,10 +362,24 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         }
         return;
     }
+    case OP_BR_CMP_IMM: {
+        char l[32]; label(l, sizeof(l), n->imm); reg(a, sizeof(a), n->in0);
+        if (s_ptx) reject(n->op, idx, core);
+        int32_t imm = (int16_t)n->next;
+        if (s_msl)
+            gpu_printf("    if (%s %s %d) pc = %d;\n", a, cc_c(n->aux), imm,
+                       s_label_node[n->imm] >= 0 ? s_label_node[n->imm] : (int32_t)idx);
+        else
+            gpu_printf("  if (%s %s %d) goto %s;\n", a, cc_c(n->aux), imm, l);
+        return;
+    }
     case OP_BR_CMP: {
         char l[32], p[32], b[32]; label(l, sizeof(l), n->imm);
         reg(a, sizeof(a), n->in0); reg(b, sizeof(b), n->in1);
-        if (s_ptx) {
+        if (s_msl) {
+            gpu_printf("    if (%s %s %s) pc = %d;\n", a, cc_c(n->aux), b,
+                       s_label_node[n->imm] >= 0 ? s_label_node[n->imm] : (int32_t)idx);
+        } else if (s_ptx) {
             snprintf(p, sizeof(p), "%%p%u", idx);
             gpu_printf("  setp.s64.%s %s, %s, %s;\n", cc_ptx(n->aux), p, a, b);
             gpu_printf("  @%s bra %s;\n", p, l);
@@ -259,9 +391,8 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
     case OP_RET:
         if (n->in0 != WIRE_NONE) {
             reg(a, sizeof(a), n->in0);
-            gpu_printf(s_ptx ? "  st.u64 [%%cf_args + %u], %s;\n"
-                             : "  cf_args[%u] = %s;\n",
-                       CF_GPU_RET_SLOT * 8u, a);
+            if (s_ptx) gpu_printf("  st.u64 [%%cf_args + %u], %s;\n", CF_GPU_RET_SLOT * 8u, a);
+            else       gpu_printf("  cf_args[%u] = %s;\n", CF_GPU_RET_SLOT, a);
         }
         gpu_printf(s_ptx ? "  ret;\n" : "  return;\n");
         return;
@@ -276,9 +407,12 @@ static void emit_core(const IPCore *core) {
 
     for (uint32_t i = 0; i < g_cf.node_count; i++) s_used[i] = false;
     for (uint32_t i = 0; i < MAX_LOCALS; i++) s_local_slot[i] = false;
+    for (uint32_t i = 0; i < MAX_LABELS; i++) s_label_node[i] = -1;
     unsigned max_slot = 0;
     for (uint32_t i = begin; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
+        if (n->op == OP_LABEL && n->imm >= 0 && n->imm < MAX_LABELS)
+            s_label_node[n->imm] = (int32_t)i;
         if (n->op == OP_FFLOP_WR && n->imm < MAX_LOCALS) {
             s_local_slot[n->imm] = true;
             if ((unsigned)n->imm > max_slot) max_slot = (unsigned)n->imm;
@@ -304,21 +438,44 @@ static void emit_core(const IPCore *core) {
         gpu_printf("  ld.param.u64 %%cf_args, [cf_args];\n  ld.param.u64 %%cf_globals, [cf_globals];\n");
         gpu_printf("  .local .align 8 .b64 cf_locals[%u];\n", max_slot + 1u);
     } else {
-        gpu_printf("extern \"C\" __global__ void cf_k_%u(uint64_t *cf_args, unsigned char *cf_globals) {\n", cid);
+        if (s_msl)
+            gpu_printf("kernel void cf_k_%u(device uint64_t *cf_args, device uchar *cf_globals,\n"
+                       "                    uint cf_tid [[thread_position_in_grid]]) {\n", cid);
+        else
+            gpu_printf("extern \"C\" __global__ void cf_k_%u(uint64_t *cf_args, unsigned char *cf_globals) {\n", cid);
         for (uint32_t i = 0; i < g_cf.node_count; i++)
             if (s_used[i]) gpu_printf("  %s r%u = 0;\n", c_type((uint16_t)i), i);
         gpu_printf("  uint64_t cf_locals[%u] = {0};\n", max_slot + 1u);
+        /* MSL has no goto or labeled statements: lower the netlist to a pc
+         * switch, with each node as a case. Branches assign pc instead. */
+        if (s_msl) gpu_printf("  uint pc = %u;\n  for (;;) {\n    switch (pc) {\n", begin);
     }
-    for (uint32_t i = begin; i < end; i++) emit_node(i, &g_cf.nodes[i], name);
+    for (uint32_t i = begin; i < end; i++) {
+        uint8_t op = g_cf.nodes[i].op;
+        if (s_msl) {
+            gpu_printf("    case %u:\n", i);
+            if (op != OP_RET) gpu_printf("      pc = %u;\n", i + 1u);
+        }
+        emit_node(i, &g_cf.nodes[i], name);
+        if (s_msl && op != OP_RET) gpu_printf("      break;\n");
+    }
+    if (s_msl) {
+        gpu_printf("      default: pc = %u; break;\n", end);
+        gpu_printf("    }\n    if (pc >= %u) break;\n  }\n", end);
+    }
     gpu_printf("}\n\n");
 }
 
 void cf_gpu_emit_source(void) {
     s_gpu_len = 0;
     s_ptx = (g_cf.target_arch == ARCH_CUDA);
+    s_msl = (g_cf.target_arch == ARCH_METAL);
     if (s_ptx) {
         gpu_printf("// CFabric PTX — generated, do not edit\n");
         gpu_printf(".version 7.0\n.target sm_70\n.address_size 64\n\n");
+    } else if (s_msl) {
+        gpu_printf("// CFabric MSL — generated, do not edit\n");
+        gpu_printf("#include <metal_stdlib>\nusing namespace metal;\n\n");
     } else {
         gpu_printf("// CFabric HIP — generated, do not edit\n");
         gpu_printf("#include <stdint.h>\n\n");

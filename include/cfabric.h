@@ -76,6 +76,13 @@ int cf_gpu_launch(const char *source, uint64_t *args, unsigned nargs,
                   unsigned char *globals, size_t globals_bytes,
                   unsigned blocks, unsigned threads);
 
+/* Explicit Apple Metal launcher (pure C: the Objective-C runtime and
+ * Metal.framework are loaded with dlopen). Sources the compiler emits with
+ * --gpu=metal are accepted; returns -1 with cf_last_error() on failure. */
+int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
+                    unsigned char *globals, size_t globals_bytes,
+                    unsigned blocks, unsigned threads);
+
 /* Re-run the linked program's global initializer cores. */
 void cf_link_run_initializers(void);
 

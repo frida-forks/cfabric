@@ -14,7 +14,7 @@ flowchart LR
     PnR --> X64["5b. x86-64 Bitstream (bitstream_x64.c)"]
     PnR --> Rv["5c. RV64 Bitstream (bitstream_rv64.c)"]
     PnR --> Vlg["5d. Verilog-2001 HLS (verilog.c)"]
-    Synth --> Gpu["5e. GPU kernel source: PTX / HIP (gpu_emitter.c)"]
+    Synth --> Gpu["5e. GPU kernel source: PTX / HIP / MSL (gpu_emitter.c)"]
     Arm --> Run["6. MAP_JIT / mprotect / Bare-Metal"]
     X64 --> Run
     Rv --> Run
@@ -35,6 +35,7 @@ flowchart LR
 | `src/bitstream_rv64.c` | Direct RV64IMAFD (LP64D) encoder: R/I/S/B/U/J/R4 formats, `s1`/`s2..s11` + `fs0`/`fs2..fs11` Flip-Flops, `auipc`-relative literal & FP pools, SWAR `popcnt`/`ctz` (or single `cpop`/`ctz` under `--zbb`), and a fixed 3-region bare-metal memory map. |
 | `src/gpu_emitter.c` | Experimental GPU backend: PTX / HIP C kernel source for a documented netlist subset; static 4 MiB text buffer. |
 | `src/gpu_runtime.c` | Experimental in-process GPU launcher: lazily `dlopen`ed CUDA driver / HIP runtime compilation, device buffers, kernel launch. |
+| `src/gpu_metal.c` | Experimental Apple Metal launcher in pure C: `dlopen`s libobjc + Metal.framework, typed `objc_msgSend` calls, in-process MSL compilation and compute dispatch. |
 | `src/bm_arm64.c` | Bare-metal ARM64 EL1 boot header (`"ARM\x64"`, EL1 FP/SIMD enable, PL011 UART0, PSCI shutdown). |
 | `src/bm_x64.c` | Bare-metal x86-64 Multiboot1 ELF32 container with 32-bit → 64-bit Long Mode trampoline (1 GB 2 MB identity page tables, SSE enable, COM1 `0x3F8` serial, QEMU ACPI poweroff). |
 | `src/bm_rv64.c` | Bare-metal RV64 ELF64 (`EM_RISCV`, `EF_RISCV_FLOAT_ABI_DOUBLE`) writer with a 128-byte M-mode stub: parks secondary harts, sets `mstatus.FS`, `sp = 0x81000000`, zero-fills the data arena, runs the global initializer + `kmain`, then writes the SiFive Test Finisher. |

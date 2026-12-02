@@ -1,0 +1,194 @@
+/* ============================================================================
+ * CFabric — Apple Metal launcher, in pure C (no Objective-C source, no link flags)
+ *
+ * Metal is an Objective-C API. Everything here is reached with dlopen + dlsym:
+ * libobjc supplies objc_getClass/objc_msgSend and the autorelease pool helpers,
+ * Metal.framework supplies MTLCreateSystemDefaultDevice/MTLSizeMake. Kernel
+ * source (MSL) is compiled in-process with newLibraryWithSource, so the model
+ * matches the CUDA/HIP launchers. All object handles are void * and every
+ * message is a typed cast of objc_msgSend -- no struct-returning messages.
+ *
+ * Missing frameworks or a missing device produce a clear cf_last_error().
+ * ============================================================================ */
+#include "cfabric_ir.h"
+
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef void  *(*objc_get_class_fn)(const char *);
+typedef void  *(*objc_get_sel_fn)(const char *);
+typedef void  *(*objc_msg_fn)(void *, void *, ...);
+typedef void  *(*objc_pool_push_fn)(void);
+typedef void   (*objc_pool_pop_fn)(void *);
+typedef void  *(*mtl_create_device_fn)(void);
+typedef struct { unsigned long long width, height, depth; } MTLSize;
+typedef void *(*msg_dispatch_fn)(void *, void *, MTLSize, MTLSize);
+
+static struct {
+    void *objc_lib;
+    void *metal_lib;
+    objc_get_class_fn get_class;
+    objc_get_sel_fn   get_sel;
+    objc_msg_fn       msg;
+    objc_pool_push_fn pool_push;
+    objc_pool_pop_fn  pool_pop;
+    mtl_create_device_fn create_device;
+    void *device;
+} s_metal;
+
+#define OBJC(type) ((type)(void *)s_metal.msg)
+
+#define MLOAD(sym, type, lib, name) do { \
+    (sym) = (type)dlsym((lib), #name); \
+    if (!(sym)) { \
+        snprintf(g_cf.last_err, sizeof(g_cf.last_err), \
+                 "GPU/Metal: %s not found", #name); \
+        return -1; \
+    } \
+} while (0)
+
+static MTLSize metal_size(unsigned long long w, unsigned long long h,
+                          unsigned long long d) {
+    MTLSize s;
+    s.width = w; s.height = h; s.depth = d;
+    return s;
+}
+
+static int metal_init(void) {
+    if (s_metal.device) return 0;
+    s_metal.objc_lib = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
+    if (!s_metal.objc_lib) s_metal.objc_lib = dlopen("libobjc", RTLD_LAZY);
+    if (!s_metal.objc_lib) {
+        snprintf(g_cf.last_err, sizeof(g_cf.last_err),
+                 "GPU/Metal: Objective-C runtime not available");
+        return -1;
+    }
+    s_metal.metal_lib = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
+    if (!s_metal.metal_lib) {
+        snprintf(g_cf.last_err, sizeof(g_cf.last_err),
+                 "GPU/Metal: Metal.framework not available");
+        return -1;
+    }
+    MLOAD(s_metal.get_class, objc_get_class_fn, s_metal.objc_lib, objc_getClass);
+    MLOAD(s_metal.get_sel, objc_get_sel_fn, s_metal.objc_lib, sel_registerName);
+    MLOAD(s_metal.msg, objc_msg_fn, s_metal.objc_lib, objc_msgSend);
+    MLOAD(s_metal.pool_push, objc_pool_push_fn, s_metal.objc_lib, objc_autoreleasePoolPush);
+    MLOAD(s_metal.pool_pop, objc_pool_pop_fn, s_metal.objc_lib, objc_autoreleasePoolPop);
+    MLOAD(s_metal.create_device, mtl_create_device_fn, s_metal.metal_lib, MTLCreateSystemDefaultDevice);
+    s_metal.device = s_metal.create_device();
+    if (!s_metal.device) {
+        snprintf(g_cf.last_err, sizeof(g_cf.last_err), "GPU/Metal: no Metal device");
+        return -1;
+    }
+    return 0;
+}
+
+static void metal_error(void *err, const char *what) {
+    const char *text = "unknown error";
+    if (err) {
+        void *desc = OBJC(void *(*)(void *, void *))(err, s_metal.get_sel("localizedDescription"));
+        if (desc) {
+            const char *utf8 = (const char *)OBJC(void *(*)(void *, void *))(
+                desc, s_metal.get_sel("UTF8String"));
+            if (utf8) text = utf8;
+        }
+    }
+    snprintf(g_cf.last_err, sizeof(g_cf.last_err), "GPU/Metal: %s: %s", what, text);
+}
+
+int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
+                    unsigned char *globals, size_t globals_bytes,
+                    unsigned blocks, unsigned threads) {
+    if (metal_init() != 0) return -1;
+    if (!source || !args) {
+        snprintf(g_cf.last_err, sizeof(g_cf.last_err), "GPU/Metal: null kernel or arguments");
+        return -1;
+    }
+    void *pool = s_metal.pool_push();
+    int rc = -1;
+    void *library = NULL, *function = NULL, *pipeline = NULL;
+    void *args_buf = NULL, *globals_buf = NULL, *queue = NULL;
+
+    void *nsstring = s_metal.get_class("NSString");
+    if (!nsstring) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
+                              "GPU/Metal: NSString class missing"); goto done; }
+    void *src_str = OBJC(void *(*)(void *, void *, const char *))(
+        nsstring, s_metal.get_sel("stringWithUTF8String:"), source);
+    void *name_str = OBJC(void *(*)(void *, void *, const char *))(
+        nsstring, s_metal.get_sel("stringWithUTF8String:"), "cf_k_0");
+    if (!src_str || !name_str) goto done;
+
+    void *err = NULL;
+    library = OBJC(void *(*)(void *, void *, void *, void *, void **))(
+        s_metal.device, s_metal.get_sel("newLibraryWithSource:options:error:"),
+        src_str, NULL, &err);
+    if (!library || err) { metal_error(err, "MSL compilation failed"); goto done; }
+
+    function = OBJC(void *(*)(void *, void *, void *))(
+        library, s_metal.get_sel("newFunctionWithName:"), name_str);
+    if (!function) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
+                              "GPU/Metal: kernel cf_k_0 not found"); goto done; }
+    err = NULL;
+    pipeline = OBJC(void *(*)(void *, void *, void *, void **))(
+        s_metal.device, s_metal.get_sel("newComputePipelineStateWithFunction:error:"),
+        function, &err);
+    if (!pipeline || err) { metal_error(err, "pipeline creation failed"); goto done; }
+
+    size_t arg_bytes = (size_t)(nargs ? nargs : 256u) * 8u;
+    args_buf = OBJC(void *(*)(void *, void *, unsigned long long, unsigned long long))(
+        s_metal.device, s_metal.get_sel("newBufferWithLength:options:"),
+        (unsigned long long)arg_bytes, 0ULL);
+    if (!args_buf) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
+                              "GPU/Metal: argument buffer allocation failed"); goto done; }
+    /* Bind a buffer for every kernel argument, even when the program has no
+     * globals: Metal requires all device arguments to be bound at encode time. */
+    globals_buf = OBJC(void *(*)(void *, void *, unsigned long long, unsigned long long))(
+        s_metal.device, s_metal.get_sel("newBufferWithLength:options:"),
+        (unsigned long long)(globals_bytes ? globals_bytes : 1u), 0ULL);
+    if (!globals_buf) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
+                                 "GPU/Metal: globals buffer allocation failed"); goto done; }
+
+    void *ap = OBJC(void *(*)(void *, void *))(args_buf, s_metal.get_sel("contents"));
+    memcpy(ap, args, arg_bytes);
+    if (globals_buf && globals) {
+        void *gp = OBJC(void *(*)(void *, void *))(globals_buf, s_metal.get_sel("contents"));
+        memcpy(gp, globals, globals_bytes);
+    }
+
+    queue = OBJC(void *(*)(void *, void *))(s_metal.device, s_metal.get_sel("newCommandQueue"));
+    void *cb = OBJC(void *(*)(void *, void *))(queue, s_metal.get_sel("commandBuffer"));
+    void *enc = OBJC(void *(*)(void *, void *))(cb, s_metal.get_sel("computeCommandEncoder"));
+    OBJC(void (*)(void *, void *, void *))(enc, s_metal.get_sel("setComputePipelineState:"), pipeline);
+    OBJC(void (*)(void *, void *, void *, unsigned long long, unsigned long long))(
+        enc, s_metal.get_sel("setBuffer:offset:atIndex:"), args_buf, 0ULL, 0ULL);
+    OBJC(void (*)(void *, void *, void *, unsigned long long, unsigned long long))(
+        enc, s_metal.get_sel("setBuffer:offset:atIndex:"), globals_buf, 0ULL, 1ULL);
+
+    /* Scalar [[thread_position_in_grid]] reads the X dimension only, so put
+     * all workers there; a Y/Z grid would make every thread see tid == 0. */
+    MTLSize group = metal_size(1, 1, 1);
+    MTLSize count = metal_size(blocks * threads ? blocks * threads : 1u, 1, 1);
+    OBJC(msg_dispatch_fn)(enc, s_metal.get_sel("dispatchThreads:threadsPerThreadgroup:"),
+                           count, group);
+    OBJC(void (*)(void *, void *))(enc, s_metal.get_sel("endEncoding"));
+    OBJC(void (*)(void *, void *))(cb, s_metal.get_sel("commit"));
+    OBJC(void (*)(void *, void *))(cb, s_metal.get_sel("waitUntilCompleted"));
+
+    memcpy(args, ap, arg_bytes);
+    if (globals_buf && globals) {
+        void *gp = OBJC(void *(*)(void *, void *))(globals_buf, s_metal.get_sel("contents"));
+        memcpy(globals, gp, globals_bytes);
+    }
+    rc = 0;
+
+done:
+    if (queue)     OBJC(void (*)(void *, void *))(queue, s_metal.get_sel("release"));
+    if (globals_buf) OBJC(void (*)(void *, void *))(globals_buf, s_metal.get_sel("release"));
+    if (args_buf)  OBJC(void (*)(void *, void *))(args_buf, s_metal.get_sel("release"));
+    if (pipeline)  OBJC(void (*)(void *, void *))(pipeline, s_metal.get_sel("release"));
+    if (function)  OBJC(void (*)(void *, void *))(function, s_metal.get_sel("release"));
+    if (library)   OBJC(void (*)(void *, void *))(library, s_metal.get_sel("release"));
+    s_metal.pool_pop(pool);
+    return rc;
+}

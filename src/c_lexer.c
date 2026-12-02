@@ -410,6 +410,7 @@ static void inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("EXIT_SUCCESS", "0");
             DEFINE_MACRO("EXIT_FAILURE", "1");
             pp_emit_str(
+                "extern unsigned long long __cf_tid(void);\n"  /* GPU thread index */
                 "extern void *malloc(size_t);\n"
                 "extern void *calloc(size_t, size_t);\n"
                 "extern void *realloc(void *, size_t);\n"

@@ -104,6 +104,7 @@
 #define ARCH_WASM         3
 #define ARCH_CUDA         4   /* NVIDIA: PTX loaded in-process via the CUDA driver */
 #define ARCH_HIP          5   /* AMD: HIP C compiled in-process via hiprtc */
+#define ARCH_METAL        6   /* Apple: MSL compiled in-process via the Metal framework */
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define HOST_ARCH         ARCH_ARM64
@@ -131,6 +132,7 @@
 #define CLI_PIC           (1u << 12)  /* expose -fPIC preprocessor macros */
 #define CLI_HOSTED        (CLI_HOSTED_EXE | CLI_HOSTED_OBJ)
 #define CLI_GPU_DUMP      (1u << 13)  /* write GPU source instead of launching */
+#define CLI_GPU_RUN       (1u << 14)  /* launch the emitted kernel in-process */
 
 /* ============================================================================
  * Token Struct (16 bytes)
@@ -830,6 +832,9 @@ uint32_t cf_gpu_source_len(void);
 int      cf_gpu_launch(const char *source, uint64_t *args, unsigned nargs,
                        unsigned char *globals, size_t globals_bytes,
                        unsigned blocks, unsigned threads);
+int      cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
+                         unsigned char *globals, size_t globals_bytes,
+                         unsigned blocks, unsigned threads);
 uint32_t cf_bm_arm64_emit_stub(uint8_t *buf, uint32_t *main_bl_off, uint32_t *str_off_patch);
 void     cf_bm_x64_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
                              uint32_t entry_off, const uint8_t *str_pool, uint32_t str_len);

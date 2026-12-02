@@ -29,7 +29,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Math functions c_synth.c turns into pure ops instead of extern calls; they
 # are intrinsics, not symbols, so the value-reference probe skips them.
-INTRINSICS = {"sqrt", "sqrtf", "fabs", "fabsf", "floor", "floorf", "abs"}
+INTRINSICS = {"sqrt", "sqrtf", "fabs", "fabsf", "floor", "floorf", "abs",
+              # GPU thread index: lowered by the GPU emitter, no host symbol.
+              "__cf_tid"}
 
 # Symbols the *compiler* itself calls (pre-bound in cf_resolve_extern), never
 # declared in a source header the user can include: the auto-parallel runtime.

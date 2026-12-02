@@ -3,21 +3,36 @@
 CFabric can now emit GPU kernel source from the flat netlist:
 
 ```sh
-./cfabric --gpu=cuda  tests/programs/01_arithmetic.c --gpu-dump=kernel.ptx
-./cfabric --gpu=hip   tests/programs/01_arithmetic.c -o kernel.hip
+./cfabric --gpu=cuda   tests/programs/01_arithmetic.c --gpu-dump=kernel.ptx
+./cfabric --gpu=hip    tests/programs/01_arithmetic.c -o kernel.hip
+./cfabric --gpu=metal  tests/programs/01_arithmetic.c -o kernel.metal
 ```
 
 `--gpu=cuda` emits PTX loaded in-process through the CUDA driver
 (`cuModuleLoadData`). `--gpu=hip` emits HIP C compiled in-process by `hiprtc`
-and loaded with `hipModuleLoadData`. Both take the **in-process** path: no
-external compiler is invoked and no build-time GPU SDK is required — the vendor
-libraries are resolved with `dlopen` at run time, the same way CFabric resolves
-libm/libdl functions.
+and loaded with `hipModuleLoadData`. `--gpu=metal` emits Metal Shading Language
+compiled in-process with `newLibraryWithSource:` and launched via a compute
+command encoder. All three take the **in-process** path: no external compiler is
+invoked and no build-time GPU SDK is required — the vendor libraries are
+resolved with `dlopen` at run time, the same way CFabric resolves libm/libdl
+functions.
+
+### Metal is actually validated here
+
+Unlike CUDA/HIP, the Metal backend has an end-to-end test on this machine
+(Apple Silicon, macOS with the Metal Toolchain installed):
+
+- emitted MSL is compiled offline with `xcrun metal` + `xcrun metallib`;
+- `tests/metal_launch_probe.c` launches the generated `cf_k_0` kernel through
+  `cf_metal_launch()` with arguments `{3, 4}` and checks the result is `14`.
+
+`make test-gpu` skips those checks when `xcrun` is unavailable (e.g. Linux CI).
 
 ## What is implemented
 
-- New target ids `ARCH_CUDA` / `ARCH_HIP`; CLI `--gpu=cuda|hip` (aliases
-  `--arch=cuda|hip`), `--gpu-dump=<path>`, `-o <path>`; output defaults to
+- New target ids `ARCH_CUDA` / `ARCH_HIP` / `ARCH_METAL`; CLI
+  `--gpu=cuda|hip|metal` (aliases `--arch=...`), `--gpu-dump=<path>`,
+  `-o <path>`; output defaults to
   stdout. GPU targets conflict with `--link`, `-shared`, `--exe`, `-c`,
   `--bare-metal`, `--verilog` and `--parallel`.
 - `src/gpu_emitter.c`: one kernel per defined IP core. Wire indices become
@@ -30,27 +45,69 @@ libm/libdl functions.
   vendor libraries lazily, allocates/copies arguments and globals, launches one
   block of threads, synchronizes, copies results back. Missing libraries or
   devices produce a clear `cf_last_error()` instead of a crash.
+- `src/gpu_metal.c`: pure-C Metal launcher. `dlopen`s `libobjc` and
+  `Metal.framework` and calls Objective-C through typed `objc_msgSend` casts —
+  there is no Objective-C source and no `-framework` link flag. An autorelease
+  pool brackets each launch; every device buffer argument is bound, including
+  the globals buffer for programs without globals.
+- MSL lowers branches to a `switch (pc)` state machine because Metal rejects
+  `goto` and labeled statements; PTX/HIP keep their native branch forms.
 - `tests/test_gpu_targets.py` (`make test-gpu`, also in `make test` and
-  `make test-portable`): checks emitted PTX/HIP text, dump flags, conflicts,
-  unsupported-op diagnostics and the no-driver failure path.
+  `make test-portable`): checks emitted PTX/HIP/MSL text, dump flags, conflicts,
+  unsupported-op diagnostics, offline MSL compilation, a live Metal kernel run,
+  and the no-driver failure path.
 
 ## Supported netlist subset
 
 `CONST`, `COPY`, `ADD/SUB/MUL/AND/OR/XOR/SHL`, `SHL/ASR/LSR/ADD/SUB/AND_IMM`,
-`CMP/CMP_IMM`, `MUX`, `GLOB_ADDR`, 64-bit `MEM_LD`/`MEM_ST`, `ARG`,
-`LABEL/JMP/BRZ/BRNZ/BR_CMP`, `FFLOP_RD/WR`, `RET`.
+`CMP/CMP_IMM`, `MUX`, `GLOB_ADDR`, `MEM_LD`/`MEM_ST` (all widths, C-like
+backends), `ARG`, `LABEL/JMP/BRZ/BRNZ/BR_CMP/BR_CMP_IMM`, `FFLOP_RD/WR`,
+`RET`, plus FP add/sub/mul/div/neg/abs/sqrt/floor/fcmp, integer div/mod and
+`DSP_*` fused ops (C-like backends only). PTX still accepts only 64-bit loads
+and integer ops; FP and narrow loads are diagnosed there.
 
-Everything else — calls, floating-point ops, division, narrow loads, string
-addresses, SIMD, bare-metal intrinsics — is rejected with a diagnostic naming
-the op, node and core. This is deliberate: a silent miscompile would be worse
-than a rejected program.
+Everything else — calls, externs, string addresses, SIMD, bare-metal
+intrinsics — is rejected with a diagnostic naming the op, node and core. This
+is deliberate: a silent miscompile would be worse than a rejected program.
+
+### Running a kernel from the CLI
+
+`__cf_tid()` (declared in the virtual `<stdlib.h>`) returns the GPU thread
+index. The GPU emitter lowers it to `thread_position_in_grid` (MSL) or
+`ctaid.x` (PTX); it has no host symbol and is skipped by the FFI audit.
+`--gpu-threads=<N>` selects the launch width, so a kernel can do real
+data-parallel work:
+
+```c
+#include <stdlib.h>
+static int a[1024];
+int k(void) { int i = (int)__cf_tid(); if (i < 1024) a[i] = a[i] * 3 + 1; return a[1023]; }
+```
+
+`--gpu-run` launches the emitted kernel in-process and prints `args[255]`;
+`--gpu-arg=<int>` supplies up to 16 scalar arguments (options must precede the
+source file):
+
+```sh
+./cfabric --gpu=metal --gpu-run --gpu-arg=3 --gpu-arg=4 program.c
+```
+
+The program's data arena is passed as the kernel's device globals buffer. The
+examples in `examples/` still need extern calls, MMIO and multi-TU linking, so
+they cannot be emitted yet. `make bench-gpu` compares CPU JIT and Metal compile
+and execution times for a 1024-element array kernel: the CPU uses a serial
+loop, the GPU uses one thread per element via `__cf_tid()`. The launcher
+recompiles MSL on every call, so the measured GPU launch time (~0.87 ms) is
+still much slower than the CPU kernel (~1 µs); a compiled-pipeline cache is
+needed before these numbers can show a speedup.
 
 ## Verification boundary
 
-**No GPU or vendor toolchain was available when this was written.** The tests
-prove only that the emitted text is structurally correct and that the launcher
-fails cleanly without drivers. They do **not** prove generated kernels execute
-correctly. Before this is used for real work:
+**Metal is validated end-to-end** (`make test-gpu` on Apple Silicon with the
+Metal Toolchain installed): emitted MSL compiles with `xcrun metal` and a
+generated kernel runs on the Apple GPU with the expected result. CUDA and HIP
+remain text- and failure-path-only here: their tests prove emission and clean
+failures but not execution. Before those two are used for real work:
 
 1. Assemble the PTX with `ptxas` and compile the HIP C with `hipcc`.
 2. Run the differential corpus on an NVIDIA GPU and an AMD GPU and compare
@@ -58,14 +115,16 @@ correctly. Before this is used for real work:
    can change exact bits).
 3. Add those runs to a CI runner that has CUDA/ROCm installed.
 
-Known first-stage limitations: kernels are launched with a fixed 1×1 grid
-(no loop-index-to-thread mapping yet), the PTX target is `sm_70`, the HIP code
-object buffer is bounded at 4 KiB, and the argument array is a flat `uint64_t`
-buffer. These are scaffolding, not a finished SIMT mapping.
+Known first-stage limitations: loops are not automatically mapped to threads
+(use `__cf_tid()` explicitly), the MSL pipeline is recompiled on every launch
+(no cache), the PTX target is `sm_70`, the HIP code object buffer is bounded at
+4 KiB, and the argument array is a flat `uint64_t` buffer. These are scaffolding,
+not a finished automatic SIMT mapping.
 
 ## Next phase
 
-Map outlined `--parallel` cores (`src/opt.c:16-140`) to thread blocks, add FP
+Map outlined `--parallel` cores (`src/opt.c:16-140`) to thread blocks (Metal
+`thread_position_in_grid`, CUDA `threadIdx`, HIP `hipThreadIdx_x`), add FP
 and division ops, device math intrinsics for externs, reductions/atomics, and
 grow the launch API beyond a single kernel. Only after hardware validation
 should any of this be considered production-ready.
