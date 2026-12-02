@@ -177,6 +177,7 @@ enum TokKind {
     TOK_KW_RETURN,
     TOK_KW_SIZEOF,
     TOK_KW_ALIGNOF,
+    TOK_KW_ALIGNAS,
     TOK_KW_TRUE,
     TOK_KW_FALSE,
     TOK_KW_NULL,

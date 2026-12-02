@@ -906,6 +906,8 @@ static bool inject_virtual_header(CfStr hdr) {
             s_vhdr_seen[18] = 1;
             DEFINE_MACRO("alignof", "_Alignof");
             DEFINE_MACRO("__alignof_is_defined", "1");
+            DEFINE_MACRO("alignas", "_Alignas");
+            DEFINE_MACRO("__alignas_is_defined", "1");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("math.h"))) {
         if (!s_vhdr_seen[1]) {
@@ -2834,6 +2836,7 @@ static uint16_t lookup_keyword(const char *s, size_t len) {
     case 8:
         if (memcmp(s, "__inline", 8) == 0) return TOK_KW_INLINE;
         if (memcmp(s, "_Alignof", 8) == 0) return TOK_KW_ALIGNOF;
+        if (memcmp(s, "_Alignas", 8) == 0) return TOK_KW_ALIGNAS;
         if (memcmp(s, "unsigned", 8) == 0) return TOK_KW_UNSIGNED;
         if (memcmp(s, "continue", 8) == 0) return TOK_KW_CONTINUE;
         if (memcmp(s, "restrict", 8) == 0) return TOK_KW_RESTRICT;

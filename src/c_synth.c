@@ -731,16 +731,20 @@ static uint32_t parse_offsetof_args(void) {
     return offset;
 }
 
-static uint32_t parse_alignof(void) {
-    s_pos++;
-    expect_tok(TOK_LPAREN, "'(' after alignof");
-    CType type = parse_type_name();
-    expect_tok(TOK_RPAREN, "')' after alignof type name");
+static uint32_t required_alignment(CType type) {
     if ((type.is_array && !type.ptr_to_arr && !type.array_len) ||
         (!type.ptr_depth && (type.base == TY_VOID ||
          (type.base >= TY_STRUCT_BASE && !g_cf.structs[type.base - TY_STRUCT_BASE].defined))))
         cf_die((int)cur_line(), "alignof requires a complete object type");
     return cf_type_align(type);
+}
+
+static uint32_t parse_alignof(void) {
+    s_pos++;
+    expect_tok(TOK_LPAREN, "'(' after alignof");
+    uint32_t align = required_alignment(parse_type_name());
+    expect_tok(TOK_RPAREN, "')' after alignof type name");
+    return align;
 }
 
 typedef struct {
@@ -927,6 +931,17 @@ static bool is_attribute(const Token *tok) {
            tok_is_ident_eq(tok, CF_STR_LIT("__attribute"));
 }
 
+static void parse_alignment_spec(DeclAttributes *attrs, bool standard) {
+    expect_tok(TOK_LPAREN, "'(' before alignment");
+    int64_t value = standard && is_type_start(s_pos) ? (int64_t)required_alignment(parse_type_name())
+                                                    : parse_const_expr();
+    expect_tok(TOK_RPAREN, "')' after alignment");
+    if (standard && value == 0) return;
+    if (value < 1 || value > 16 || (value & (value - 1)))
+        cf_die((int)cur_line(), "alignment must be a power of two from 1 to 16");
+    if (value > attrs->alignment) attrs->alignment = (uint8_t)value;
+}
+
 static void parse_attributes(DeclAttributes *attrs) {
     while (is_attribute(cur_tok())) {
         s_pos++;
@@ -940,12 +955,7 @@ static void parse_attributes(DeclAttributes *attrs) {
                 name = cf_str(name.ptr + 2, name.len - 4);
             s_pos++;
             if (cf_str_eq(name, CF_STR_LIT("aligned")) && attrs) {
-                expect_tok(TOK_LPAREN, "'(' after aligned");
-                int64_t value = parse_const_expr();
-                expect_tok(TOK_RPAREN, "')' after alignment");
-                if (value < 1 || value > 16 || (value & (value - 1)))
-                    cf_die((int)cur_line(), "alignment must be a power of two from 1 to 16");
-                if (value > attrs->alignment) attrs->alignment = (uint8_t)value;
+                parse_alignment_spec(attrs, false);
             } else if (cf_str_eq(name, CF_STR_LIT("packed")) && attrs) {
                 attrs->packed = true;
             } else if (cf_str_eq(name, CF_STR_LIT("visibility")) && attrs) {
@@ -988,7 +998,7 @@ static bool is_type_start(uint32_t pos) {
     case TOK_KW_FLOAT: case TOK_KW_DOUBLE: case TOK_KW_STRUCT: case TOK_KW_UNION:
     case TOK_KW_ENUM: case TOK_KW_CONST: case TOK_KW_STATIC: case TOK_KW_EXTERN:
     case TOK_KW_INLINE: case TOK_KW_RESTRICT: case TOK_KW_VOLATILE:
-    case TOK_KW_REGISTER: case TOK_KW_ATOMIC:
+    case TOK_KW_REGISTER: case TOK_KW_ATOMIC: case TOK_KW_ALIGNAS:
         return true;
     case TOK_IDENT: {
         CfStr name = tok_name(&g_cf.tokens[pos]);
@@ -1312,6 +1322,12 @@ static CType parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, Dec
         }
         if (k == TOK_KW_EXTERN) { if (out_is_extern) *out_is_extern = true; s_pos++; continue; }
         if (k == TOK_KW_STATIC) { if (out_is_static) *out_is_static = true; s_pos++; continue; }
+        if (k == TOK_KW_ALIGNAS) {
+            if (!attrs) cf_die((int)cur_line(), "_Alignas requires an object declaration");
+            s_pos++;
+            parse_alignment_spec(attrs, true);
+            continue;
+        }
         if (k == TOK_KW_ATOMIC) {
             s_pos++;
             if (peek_kind() == TOK_LPAREN && !got_base && !named_type) {
