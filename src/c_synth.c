@@ -633,6 +633,7 @@ static void parse_typedef_decl(void);
 static CType parse_type_name(void);
 static int64_t parse_const_expr(void);
 static uint32_t parse_sizeof(void);
+static int binop_prec(uint16_t kind);
 
 static uint32_t parse_offsetof_args(void) {
     CType type = parse_type_name();
@@ -679,98 +680,156 @@ static uint32_t parse_alignof(void) {
     return cf_type_align(type);
 }
 
-static int64_t parse_const_primary(void) {
-    Token *t = cur_tok();
-    if (t->kind == TOK_INT || t->kind == TOK_CHAR) { s_pos++; return t->val; }
-    if (t->kind == TOK_KW_TRUE)  { s_pos++; return 1; }
-    if (t->kind == TOK_KW_FALSE || t->kind == TOK_KW_NULL) { s_pos++; return 0; }
-    if (t->kind == TOK_KW_ALIGNOF) return parse_alignof();
-    if (t->kind == TOK_FLOAT) {
-        s_pos++;
-        double dv = 0.0;
-        memcpy(&dv, &t->val, 8);
-        return (int64_t)dv;
+typedef struct {
+    uint64_t bits;
+    CType type;
+} ConstInt;
+
+static CType int_literal_type(const Token *t) {
+    bool u = (t->len & 1) != 0;
+    bool l = (t->len & 2) != 0;
+    bool wide = l || (u ? (uint64_t)t->val > UINT32_MAX : t->val > INT32_MAX || t->val < INT32_MIN);
+    return make_type(wide ? (u ? TY_U64 : TY_I64) : (u ? TY_U32 : TY_I32));
+}
+
+static ConstInt int_constant(uint64_t bits, CType type) {
+    if (!ty_is_ptr_or_arr(type)) {
+        switch (type.base) {
+        case TY_BOOL: bits = bits != 0; break;
+        case TY_I8:   bits = (int8_t)bits; break;
+        case TY_U8:   bits = (uint8_t)bits; break;
+        case TY_I16:  bits = (int16_t)bits; break;
+        case TY_U16:  bits = (uint16_t)bits; break;
+        case TY_I32:  bits = (int32_t)bits; break;
+        case TY_U32:  bits = (uint32_t)bits; break;
+        default: break;
+        }
     }
-    if (t->kind == TOK_IDENT) {
+    return (ConstInt){bits, type};
+}
+
+static ConstInt parse_const_cond(bool evaluate);
+
+static ConstInt parse_const_primary(bool evaluate) {
+    Token *t = cur_tok();
+    CType int_type = make_type(TY_I32);
+    switch (t->kind) {
+    case TOK_INT: s_pos++; return int_constant(t->val, int_literal_type(t));
+    case TOK_CHAR: s_pos++; return int_constant(t->val, int_type);
+    case TOK_KW_TRUE: s_pos++; return int_constant(1, int_type);
+    case TOK_KW_FALSE: case TOK_KW_NULL: s_pos++; return int_constant(0, int_type);
+    case TOK_KW_ALIGNOF: return int_constant(parse_alignof(), make_type(TY_U64));
+    case TOK_KW_SIZEOF: return int_constant(parse_sizeof(), make_type(TY_U64));
+    case TOK_FLOAT: {
+        s_pos++;
+        double dv;
+        memcpy(&dv, &t->val, sizeof(dv));
+        return int_constant(evaluate ? (int64_t)dv : 0, make_type(TY_I64));
+    }
+    case TOK_IDENT: {
         CfStr name = tok_name(t);
         if (cf_str_eq(name, CF_STR_LIT("__builtin_offsetof"))) {
             s_pos++;
             expect_tok(TOK_LPAREN, "'(' after offsetof");
-            return parse_offsetof_args();
+            return int_constant(parse_offsetof_args(), make_type(TY_U64));
         }
         int e = find_symbol(SYM_ENUM, name);
-        if (e >= 0) { s_pos++; return s_enums[e]; }
+        if (e >= 0) {
+            s_pos++;
+            return (ConstInt){(uint64_t)s_enums[e], int_type};
+        }
         cf_die((int)t->line, "non-constant identifier '%.*s' in constant expression", CF_STR_FMT(name));
+        break;
     }
-    if (t->kind == TOK_KW_SIZEOF) return parse_sizeof();
-    if (t->kind == TOK_LPAREN) {
+    case TOK_LPAREN: {
         s_pos++;
         if (is_type_start(s_pos)) {
-            CType ty = parse_type_name();
+            CType type = parse_type_name();
             expect_tok(TOK_RPAREN, "')'");
-            int64_t v = parse_const_primary();
-            if (ty.base == TY_U32) return (int64_t)(uint32_t)v;
-            if (ty.base == TY_I32) return (int64_t)(int32_t)v;
-            return v;
+            return int_constant(parse_const_primary(evaluate).bits, type);
         }
-        int64_t v = parse_const_expr();
+        ConstInt value = parse_const_cond(evaluate);
         expect_tok(TOK_RPAREN, "')'");
-        return v;
+        return value;
     }
-    if (t->kind == TOK_MINUS) { s_pos++; return -parse_const_primary(); }
-    if (t->kind == TOK_PLUS)  { s_pos++; return +parse_const_primary(); }
-    if (t->kind == TOK_TILDE) { s_pos++; return ~parse_const_primary(); }
-    if (t->kind == TOK_BANG)  { s_pos++; return !parse_const_primary(); }
-    cf_die((int)t->line, "expected constant expression");
-    return 0;
+    case TOK_MINUS: case TOK_PLUS: case TOK_TILDE: case TOK_BANG: {
+        s_pos++;
+        ConstInt value = parse_const_primary(evaluate);
+        CType type = usual_arith_type(value.type, int_type);
+        if (t->kind == TOK_BANG) return int_constant(!value.bits, int_type);
+        if (t->kind == TOK_MINUS) value.bits = -value.bits;
+        if (t->kind == TOK_TILDE) value.bits = ~value.bits;
+        return int_constant(value.bits, type);
+    }
+    default:
+        cf_die((int)t->line, "expected constant expression");
+    }
+    return int_constant(0, int_type);
 }
 
-static int64_t parse_const_mul(void) {
-    int64_t v = parse_const_primary();
-    while (peek_kind() == TOK_STAR || peek_kind() == TOK_SLASH || peek_kind() == TOK_PERCENT) {
-        uint16_t op = peek_kind(); s_pos++;
-        int64_t r = parse_const_primary();
-        if (op == TOK_STAR) v *= r;
-        else if (op == TOK_SLASH) v = (r != 0) ? (v / r) : 0;
-        else v = (r != 0) ? (v % r) : 0;
+static ConstInt const_binary(uint16_t op, ConstInt lhs, ConstInt rhs, bool evaluate) {
+    bool shift = op == TOK_LSHIFT || op == TOK_RSHIFT;
+    CType int_type = make_type(TY_I32);
+    CType type = usual_arith_type(lhs.type, shift ? int_type : rhs.type);
+    bool unsigned_op = ty_is_unsigned(type);
+    uint64_t l = int_constant(lhs.bits, type).bits;
+    uint64_t r = shift ? rhs.bits : int_constant(rhs.bits, type).bits;
+    uint64_t bits;
+    switch (op) {
+    case TOK_STAR: bits = l * r; break;
+    case TOK_SLASH: case TOK_PERCENT:
+        if (!evaluate || !r || (!unsigned_op && l == (UINT64_C(1) << 63) && r == UINT64_MAX)) bits = 0;
+        else if (unsigned_op) bits = op == TOK_SLASH ? l / r : l % r;
+        else bits = op == TOK_SLASH ? (int64_t)l / (int64_t)r : (int64_t)l % (int64_t)r;
+        break;
+    case TOK_PLUS: bits = l + r; break;
+    case TOK_MINUS: bits = l - r; break;
+    case TOK_LSHIFT: bits = r < 64 ? l << r : 0; break;
+    case TOK_RSHIFT:
+        bits = r >= 64 ? 0 : unsigned_op ? l >> r : (uint64_t)((int64_t)l >> r);
+        break;
+    case TOK_AMP: bits = l & r; break;
+    case TOK_CARET: bits = l ^ r; break;
+    case TOK_PIPE: bits = l | r; break;
+    case TOK_LT: return int_constant(unsigned_op ? l < r : (int64_t)l < (int64_t)r, int_type);
+    case TOK_LE: return int_constant(unsigned_op ? l <= r : (int64_t)l <= (int64_t)r, int_type);
+    case TOK_GT: return int_constant(unsigned_op ? l > r : (int64_t)l > (int64_t)r, int_type);
+    case TOK_GE: return int_constant(unsigned_op ? l >= r : (int64_t)l >= (int64_t)r, int_type);
+    case TOK_EQ: return int_constant(l == r, int_type);
+    case TOK_NE: return int_constant(l != r, int_type);
+    case TOK_LAND: return int_constant(lhs.bits && rhs.bits, int_type);
+    case TOK_LOR: return int_constant(lhs.bits || rhs.bits, int_type);
+    default:
+        cf_die((int)cur_line(), "invalid constant operator");
+        return int_constant(0, int_type);
     }
-    return v;
+    return int_constant(bits, type);
 }
 
-static int64_t parse_const_add(void) {
-    int64_t v = parse_const_mul();
-    while (peek_kind() == TOK_PLUS || peek_kind() == TOK_MINUS) {
-        uint16_t op = peek_kind(); s_pos++;
-        int64_t r = parse_const_mul();
-        v = (op == TOK_PLUS) ? (v + r) : (v - r);
+static ConstInt parse_const_prec(int min_prec, bool evaluate) {
+    ConstInt lhs = parse_const_primary(evaluate);
+    for (;;) {
+        uint16_t op = peek_kind();
+        int prec = binop_prec(op);
+        if (prec < min_prec) return lhs;
+        s_pos++;
+        bool eval_rhs = evaluate && (op != TOK_LAND || lhs.bits) && (op != TOK_LOR || !lhs.bits);
+        lhs = const_binary(op, lhs, parse_const_prec(prec + 1, eval_rhs), evaluate);
     }
-    return v;
 }
 
-static int64_t parse_const_shift(void) {
-    int64_t v = parse_const_add();
-    while (peek_kind() == TOK_LSHIFT || peek_kind() == TOK_RSHIFT) {
-        uint16_t op = peek_kind(); s_pos++;
-        int64_t r = parse_const_add();
-        v = (op == TOK_LSHIFT) ? (v << r) : (v >> r);
-    }
-    return v;
-}
-
-static int64_t parse_const_bit(void) {
-    int64_t v = parse_const_shift();
-    while (peek_kind() == TOK_AMP || peek_kind() == TOK_CARET || peek_kind() == TOK_PIPE) {
-        uint16_t op = peek_kind(); s_pos++;
-        int64_t r = parse_const_shift();
-        if (op == TOK_AMP) v &= r;
-        else if (op == TOK_CARET) v ^= r;
-        else v |= r;
-    }
-    return v;
+static ConstInt parse_const_cond(bool evaluate) {
+    ConstInt condition = parse_const_prec(1, evaluate);
+    if (peek_kind() != TOK_QUEST) return condition;
+    s_pos++;
+    ConstInt yes = parse_const_cond(evaluate && condition.bits);
+    expect_tok(TOK_COLON, "':' in constant conditional expression");
+    ConstInt no = parse_const_cond(evaluate && !condition.bits);
+    return int_constant(condition.bits ? yes.bits : no.bits, usual_arith_type(yes.type, no.type));
 }
 
 static int64_t parse_const_expr(void) {
-    return parse_const_bit();
+    return (int64_t)parse_const_cond(true).bits;
 }
 
 /* ============================================================================
@@ -1838,10 +1897,7 @@ static ExprVal synth_postfix(LVal *out_lv) {
     if (t->kind == TOK_INT) {
         s_pos++;
         ev.wire = emit_const_int(t->val);
-        bool u = (t->len & 1) != 0;
-        bool l = (t->len & 2) != 0;
-        bool wide = l || (u ? (uint64_t)t->val > UINT32_MAX : t->val > INT32_MAX || t->val < INT32_MIN);
-        ev.type = make_type(wide ? (u ? TY_U64 : TY_I64) : (u ? TY_U32 : TY_I32));
+        ev.type = int_literal_type(t);
     } else if (t->kind == TOK_CHAR) {
         s_pos++;
         ev.wire = emit_const_int(t->val);

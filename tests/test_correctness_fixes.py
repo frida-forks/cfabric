@@ -370,6 +370,23 @@ def differential_cases():
         }
     """
 
+    out["constant_conditional_precedence"] = r"""
+        #include <stdio.h>
+        typedef char size_check[(sizeof(long) >= sizeof(int)) ? 1 : -1];
+        enum {
+            precedence = 1 | 2 & 4 ^ 8,
+            logic = (0 || 9 && 2) ? 2 * 4 + 1 : 7,
+            unsigned_compare = -1 < 1u,
+            nested = 0 ? 2 : 1 ? 3 : 4
+        };
+        static unsigned word = (1 ? -1 : 0u) >> 30;
+        int main(void) {
+            printf("%zu %d %d %d %d %u\n", sizeof(size_check), precedence,
+                   logic, unsigned_compare, nested, word);
+            return 0;
+        }
+    """
+
     out["nested_lvalues"] = """
         #include <stdio.h>
         int main(void) {
