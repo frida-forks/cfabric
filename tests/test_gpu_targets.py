@@ -16,6 +16,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CF = os.path.join(ROOT, "cfabric")
 SRC = "int f(int a, int b){ return (a + b) * 2; } int main(void){ return f(3,4); }"
+HELLO = '#include <stdio.h>\nint main(void) { printf("Hello World\\n"); }'
 
 
 def rocm_libdir():
@@ -102,6 +103,16 @@ def main():
         print(f"         rc={r.returncode} out={r.stdout[:200]!r} err={r.stderr[:200]!r}")
         fails += 1
 
+    literal = run([CF, "--gpu=metal", "-e", HELLO])
+    formatted = run([CF, "--gpu=metal", "-e",
+                     '#include <stdio.h>\nint main(void) { return printf("%d", 42); }'])
+    ok = (literal.returncode == 0 and "cf_write_stdout(cf_stdout," in literal.stdout and
+          formatted.returncode != 0 and "requires a string literal with no format arguments" in formatted.stderr)
+    print(f"  [{'PASS' if ok else 'FAIL'}] Metal: emits literal printf and diagnoses formatted arguments")
+    if not ok:
+        print(f"         literal: {literal.stderr[:200]!r} formatted: {formatted.stderr[:200]!r}")
+        fails += 1
+
     if shutil.which("xcrun") and r.returncode == 0:
         with tempfile.TemporaryDirectory() as td:
             metal = os.path.join(td, "kernel.metal")
@@ -111,15 +122,17 @@ def main():
                 f.write(r.stdout)
             c = subprocess.run(["xcrun", "metal", "-c", metal, "-o", air],
                                cwd=ROOT, capture_output=True, text=True, timeout=120)
-            ok = c.returncode == 0
-            if ok:
-                l = subprocess.run(["xcrun", "metallib", air, "-o", libout],
-                                   cwd=ROOT, capture_output=True, text=True, timeout=120)
-                ok = l.returncode == 0
-            print(f"  [{'PASS' if ok else 'FAIL'}] emitted MSL compiles with xcrun metal/metallib")
-            if not ok:
-                print(f"         {c.stderr.strip()[:200]}")
-                fails += 1
+            if c.returncode != 0 and "missing Metal Toolchain" in c.stderr:
+                print("  [SKIP] offline MSL compilation (Xcode Metal Toolchain unavailable)")
+            else:
+                if c.returncode == 0:
+                    c = subprocess.run(["xcrun", "metallib", air, "-o", libout],
+                                       cwd=ROOT, capture_output=True, text=True, timeout=120)
+                ok = c.returncode == 0
+                print(f"  [{'PASS' if ok else 'FAIL'}] emitted MSL compiles with xcrun metal/metallib")
+                if not ok:
+                    print(f"         {c.stderr.strip()[:200]}")
+                    fails += 1
 
             probe = os.path.join(ROOT, "tests", "metal_launch_probe.c")
             exe = os.path.join(td, "probe")
@@ -139,6 +152,17 @@ def main():
             else:
                 print("  [SKIP] Metal launcher probe could not be compiled")
                 print(f"         {cc.stderr.strip()[:200]}")
+
+        prints = ('#include <stdio.h>\nint main(int x) { if (x != 3) printf("unexpected"); '
+                  'printf("Hello "); return printf("100%%\\n"); }')
+        for source, output in [(HELLO, "Hello World\nresult=0\n"),
+                               (prints, "Hello 100%\nresult=5\n")]:
+            got = run([CF, "--gpu=metal", "--gpu-run", "--gpu-arg=3", "-e", source])
+            ok = got.returncode == 0 and got.stdout == output
+            print(f"  [{'PASS' if ok else 'FAIL'}] --gpu-run prints {output.splitlines()[0]!r}")
+            if not ok:
+                print(f"         rc={got.returncode} out={got.stdout[:200]!r} err={got.stderr[:200]!r}")
+                fails += 1
     else:
         print("  [SKIP] Metal toolchain (xcrun) not available")
 
@@ -403,6 +427,22 @@ def main():
                                      text=True, env=env, timeout=300)
                 ok = got.returncode == 0 and "rc=0" in got.stdout
                 print(f"  [{'PASS' if ok else 'FAIL'}] resident buffers and batch launch succeed")
+                if not ok:
+                    print(f"         out={got.stdout[:200]!r} err={got.stderr[:200]!r}")
+                    fails += 1
+
+                batch_print = ('#include <stdio.h>\n#include <stdlib.h>\n'
+                               'int k(int a) { if (a == 5 && __cf_tid() == 0) printf("batch message\\n"); '
+                               'return a; }')
+                e = run([CF, "--gpu=metal", "-o", msl, "-e", batch_print])
+                if e.returncode == 0:
+                    got = subprocess.run([exe, msl], cwd=ROOT, capture_output=True,
+                                         text=True, env=env, timeout=300)
+                else:
+                    got = e
+                # The harness launches argument 5 once individually and once in the batch.
+                ok = got.returncode == 0 and got.stdout.splitlines().count("batch message") == 2
+                print(f"  [{'PASS' if ok else 'FAIL'}] literal printf works in batched Metal kernels")
                 if not ok:
                     print(f"         out={got.stdout[:200]!r} err={got.stderr[:200]!r}")
                     fails += 1

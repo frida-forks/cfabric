@@ -6,11 +6,6 @@
  * silently miscompiled. Output goes into a static text buffer, so the compiler
  * itself stays zero-malloc.
  *
- * Supported ops: CONST, COPY, ADD/SUB/MUL/AND/OR/XOR/SHL, CMP/CMP_IMM, MUX,
- * GLOB_ADDR, 64-bit MEM_LD/MEM_ST, ARG, LABEL/JMP/BRZ/BRNZ/BR_CMP, RET.
- * Everything else -- calls, FP ops, divisions, narrow loads, string addresses,
- * SIMD, bare-metal intrinsics -- is rejected with a clear diagnostic.
- *
  * Execution needs a GPU and the vendor runtime; see docs/gpu-targets.md.
  * ============================================================================ */
 #include "cfabric_ir.h"
@@ -131,27 +126,47 @@ static const char *cc_c(uint8_t cc) {
     static const char *const n[] = {"==","!=","<","<=",">",">=","<","<=",">",">="};
     return cc <= CC_HS ? n[cc] : "==";
 }
-static const char *op_name(uint8_t op) {
-    static char unknown[32];
-    switch (op) {
-    case OP_CONST: return "CONST"; case OP_COPY: return "COPY";
-    case OP_ADD: return "ADD"; case OP_SUB: return "SUB"; case OP_MUL: return "MUL";
-    case OP_AND: return "AND"; case OP_OR: return "OR"; case OP_XOR: return "XOR";
-    case OP_SHL: return "SHL"; case OP_CMP: return "CMP"; case OP_CMP_IMM: return "CMP_IMM";
-    case OP_MUX: return "MUX"; case OP_GLOB_ADDR: return "GLOB_ADDR";
-    case OP_MEM_LD: return "MEM_LD"; case OP_MEM_ST: return "MEM_ST";
-    case OP_ARG: return "ARG"; case OP_LABEL: return "LABEL"; case OP_JMP: return "JMP";
-    case OP_BRZ: return "BRZ"; case OP_BRNZ: return "BRNZ"; case OP_BR_CMP: return "BR_CMP";
-    case OP_RET: return "RET"; case OP_EXTERN_CALL: return "EXTERN_CALL";
-    default: snprintf(unknown, sizeof(unknown), "op_%u", (unsigned)op); return unknown;
-    }
-}
 static void reject(uint8_t op, uint32_t node, const char *core, const Node *n) {
     if (op == OP_EXTERN_CALL && n && n->imm >= 0 && n->imm < (int32_t)g_cf.extern_count)
         cf_die(0, "GPU backend: extern call '%s' (node %u) in core '%s' has no device equivalent",
                g_cf.externs[n->imm].name, node, core);
     cf_die(0, "GPU backend: op %s (node %u) in core '%s' is not supported yet",
-           op_name(op), node, core);
+           cf_op_name(op), node, core);
+}
+
+static bool is_printf_call(const Node *n) {
+    return n->op == OP_EXTERN_CALL && strcmp(g_cf.externs[n->imm].name, "printf") == 0;
+}
+
+static void emit_printf_text(uint32_t idx, uint32_t begin, const char *core) {
+    const Node *call = &g_cf.nodes[idx];
+    const Node *arg = idx > begin ? &g_cf.nodes[idx - 1] : NULL;
+    if (call->aux != 1 || !arg || arg->op != OP_ARG || (arg->flags & FLAG_DEAD) || arg->in0 == WIRE_NONE ||
+        g_cf.nodes[arg->in0].op != OP_STR_ADDR)
+        cf_die(0, "GPU/Metal: printf in core '%s' requires a string literal with no format arguments", core);
+
+    const unsigned char *text = (const unsigned char *)g_cf.str_pool + g_cf.nodes[arg->in0].imm;
+    gpu_printf("constant uchar cf_printf_text_%u[] = {", idx);
+    for (; *text; text++) {
+        if (*text == '%' && *++text != '%')
+            cf_die(0, "GPU/Metal: printf in core '%s' supports only %%%% in a literal format", core);
+        gpu_printf("%u,", (unsigned)*text);
+    }
+    gpu_printf("0};\n");
+}
+
+static void emit_stdout_helper(void) {
+    gpu_printf("static inline int cf_write_stdout(device atomic_uint *output,\n"
+               "                                  constant uchar *text, uint size) {\n"
+               "  uint offset = atomic_load_explicit(output, memory_order_relaxed);\n"
+               "  do {\n"
+               "    if (size > %uu - offset) return -1;\n"
+               "  } while (!atomic_compare_exchange_weak_explicit(output, &offset, offset + size,\n"
+               "                                                 memory_order_relaxed, memory_order_relaxed));\n"
+               "  device uchar *bytes = (device uchar *)(output + 1);\n"
+               "  for (uint i = 0; i < size; i++) bytes[offset + i] = text[i];\n"
+               "  return (int)size;\n"
+               "}\n\n", CF_METAL_STDOUT_CAPACITY);
 }
 
 static const char *mem_ctype(uint8_t mk) {
@@ -333,8 +348,12 @@ static void emit_call_args(uint32_t callee, uint8_t aux) {
 
 static void emit_node(uint32_t idx, const Node *n, const char *core) {
     char d[32], a[32];
+    if (s_msl && (n->flags & FLAG_DEAD)) return;
     switch (n->op) {
     case OP_NOP: return;
+    case OP_STR_ADDR:
+        if (!s_msl || s_persistent) reject(n->op, idx, core, n);
+        return;  /* Literal bytes for printf were emitted by emit_core. */
     case OP_CONST: emit_const(idx, n); return;
     case OP_COPY:
         reg(d, sizeof(d), (uint16_t)idx); reg(a, sizeof(a), n->in0);
@@ -707,6 +726,11 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
     }
     case OP_EXTERN_CALL: {
         const ExternFn *ef = &g_cf.externs[n->imm];
+        if (s_msl && !s_persistent && is_printf_call(n)) {
+            gpu_printf("  r%u = (uint64_t)cf_write_stdout(cf_stdout, cf_printf_text_%u, "
+                       "sizeof(cf_printf_text_%u) - 1u);\n", idx, idx, idx);
+            return;
+        }
         if (strcmp(ef->name, "__cf_tid") == 0) {
             reg(d, sizeof(d), (uint16_t)idx);
             if (s_ptx) gpu_printf("  mov.u64 %s, %%ctaid.x;\n", d);
@@ -753,6 +777,9 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
     }
     case OP_ARG: {
         if (s_c) {
+            if (s_msl && !s_persistent && n->in0 != WIRE_NONE &&
+                g_cf.nodes[n->in0].op == OP_STR_ADDR)
+                return;  /* Checked and consumed by the following printf. */
             char aa[32]; reg(aa, sizeof(aa), n->in0);
             if (is_fp(n->in0)) {
                 char packed[160];
@@ -969,12 +996,19 @@ static void emit_core(const IPCore *core) {
     for (uint32_t i = 0; i < g_cf.node_count; i++) s_case_target[i] = false;
     unsigned max_slot = 0;
     s_vec_count = 0;
+    bool has_stdout = false;
     /* The dispatcher covers the entry core and every core it can call. */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         if (!s_emit_core[c]) continue;
         const IPCore *cc = &g_cf.cores[c];
         for (uint32_t i = cc->start_node; i < cc->end_node && i < g_cf.node_count; i++) {
             const Node *n = &g_cf.nodes[i];
+            if (s_msl && !(n->flags & FLAG_DEAD) && is_printf_call(n)) {
+                if (s_persistent)
+                    cf_die(0, "GPU/Metal: printf is unavailable in persistent kernels");
+                emit_printf_text(i, cc->start_node, cc->name);
+                has_stdout = true;
+            }
             if (n->op == OP_LABEL && n->imm >= 0 && n->imm < MAX_LABELS) {
                 s_label_node[n->imm] = (int32_t)i;
                 s_case_target[i] = true;
@@ -1006,6 +1040,18 @@ static void emit_core(const IPCore *core) {
         const IPCore *cc = &g_cf.cores[c];
         for (uint32_t i = cc->start_node; i < cc->end_node && i < g_cf.node_count; i++) {
             const Node *n = &g_cf.nodes[i];
+            if (s_msl && !(n->flags & FLAG_DEAD)) {
+                uint16_t inputs[] = {n->in0, n->in1, n->in2};
+                for (unsigned j = 0; j < 3; j++) {
+                    uint16_t wire = inputs[j];
+                    if (wire == WIRE_NONE || g_cf.nodes[wire].op != OP_STR_ADDR) continue;
+                    if (j == 0 && n->op == OP_ARG && i + 1 < cc->end_node &&
+                        i + 1 < g_cf.node_count && !(g_cf.nodes[i + 1].flags & FLAG_DEAD) &&
+                        is_printf_call(&g_cf.nodes[i + 1])) continue;
+                    cf_die(0, "GPU/Metal: string literal used by %s (node %u) in core '%s'; "
+                           "only a direct printf argument is supported", cf_op_name(n->op), i, cc->name);
+                }
+            }
             s_used[i] = true;
             if (n->in0 != WIRE_NONE) s_used[n->in0] = true;
             if (n->in1 != WIRE_NONE) s_used[n->in1] = true;
@@ -1072,6 +1118,7 @@ static void emit_core(const IPCore *core) {
     s_frame_stride = need;
 
     unsigned cid = s_kernel_filter[0] ? 0u : (unsigned)(core - g_cf.cores);
+    if (has_stdout) emit_stdout_helper();
     if (s_persistent && s_c) {
         if (s_msl) {
             gpu_printf("kernel void cf_k_%u(CF_DEVICE uint64_t *cf_args_pool,\n"
@@ -1138,7 +1185,8 @@ static void emit_core(const IPCore *core) {
     } else {
         if (s_msl)
             gpu_printf("kernel void cf_k_%u(CF_DEVICE uint64_t *cf_args, CF_DEVICE uchar *cf_globals,\n"
-                       "                    uint cf_tid [[thread_position_in_grid]]) {\n", cid);
+                       "                    %suint cf_tid [[thread_position_in_grid]]) {\n", cid,
+                       has_stdout ? CF_METAL_STDOUT_PARAM ",\n                    " : "");
         else
             gpu_printf("extern \"C\" __global__ void cf_k_%u(uint64_t *cf_args, unsigned char *cf_globals) {\n"
                        "  uint64_t cf_tid = (uint64_t)(blockIdx.x * blockDim.x + threadIdx.x);\n", cid);

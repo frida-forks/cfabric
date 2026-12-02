@@ -103,8 +103,9 @@ frame stack in the per-thread region), indirect calls (function pointers encoded
 as core id + 1), 128-bit SIMD lanes, `POPCNT`/`CTZ`, and FP64 memory. Metal has
 no double, so FP64 is stored as raw IEEE bits and computed through FP32 lanes;
 HIP keeps native `double`. PTX still rejects calls, SIMD and FP memory with a
-diagnostic naming the op, node and core. String addresses and bare-metal
-intrinsics remain unsupported everywhere.
+diagnostic naming the op, node and core. Metal accepts string literals as direct
+arguments to `printf` in ordinary kernels. Bare-metal intrinsics remain
+unsupported everywhere.
 
 ### Running a kernel from the CLI
 
@@ -128,6 +129,13 @@ source file):
 ```sh
 ./cfabric --gpu=metal --gpu-run --gpu-arg=3 --gpu-arg=4 program.c
 ```
+
+Metal supports `printf("Hello World\n")` and literal percent escapes (`%%`).
+Each call appends bytes to a shared 64 KiB buffer and returns the byte count, or
+`-1` if the message would exceed the available space. The launcher writes the
+buffer to stdout after synchronization, before the CLI prints `result=`. With
+multiple threads, the order between threads can vary. Format arguments and
+printf in persistent kernels are unsupported.
 
 The program's data arena is passed as the kernel's device globals buffer. The
 flagship examples in `examples/` still need extern calls, MMIO and multi-TU
@@ -214,8 +222,7 @@ and `i += K` (stride), with either a braced or single-statement body; anything
 else is left untouched. Multiple independent loops in one kernel are rewritten
 individually, but loops with cross-iteration dependencies (reductions) are not
 safe and are not transformed.
-`main()` and libc I/O are still not device-callable. Use
-`--gpu-kernel=<name>` to emit only one kernel function from an ordinary C file
+Use `--gpu-kernel=<name>` to emit only one kernel function from an ordinary C file
 (such as `tests/programs/03_dsp_fusion.c`: `poly_mac` returns 52 on the GPU)
 that also defines `main()`; the filtered-out host cores are never compiled for
 the device.

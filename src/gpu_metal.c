@@ -127,6 +127,40 @@ static void metal_error(void *err, const char *what) {
     snprintf(g_cf.last_err, sizeof(g_cf.last_err), "GPU/Metal: %s: %s", what, text);
 }
 
+static void *metal_stdout_buffer(void) {
+    void *buffer = OBJC(void *(*)(void *, void *, unsigned long long, unsigned long long))(
+        s_metal.device, s_metal.get_sel("newBufferWithLength:options:"),
+        sizeof(uint32_t) + CF_METAL_STDOUT_CAPACITY, 0ULL);
+    if (!buffer) {
+        snprintf(g_cf.last_err, sizeof(g_cf.last_err), "GPU/Metal: stdout buffer allocation failed");
+        return NULL;
+    }
+    uint32_t *used = OBJC(void *(*)(void *, void *))(buffer, s_metal.get_sel("contents"));
+    *used = 0;
+    return buffer;
+}
+
+static void metal_bind_stdout(void *enc, void *buffer) {
+    OBJC(void (*)(void *, void *, void *, unsigned long long, unsigned long long))(
+        enc, s_metal.get_sel("setBuffer:offset:atIndex:"), buffer, 0ULL, 2ULL);
+}
+
+static int metal_write_stdout(void *buffer) {
+    const uint32_t *used = OBJC(void *(*)(void *, void *))(buffer, s_metal.get_sel("contents"));
+    if (*used > CF_METAL_STDOUT_CAPACITY || fwrite(used + 1, 1, *used, stdout) != *used) {
+        snprintf(g_cf.last_err, sizeof(g_cf.last_err), "GPU/Metal: cannot write kernel stdout");
+        return -1;
+    }
+    return 0;
+}
+
+static int metal_stdout_launch_status(void *command_buffer) {
+    void *err = OBJC(void *(*)(void *, void *))(command_buffer, s_metal.get_sel("error"));
+    if (!err) return 0;
+    metal_error(err, "kernel launch failed");
+    return -1;
+}
+
 int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
                     unsigned char *globals, size_t globals_bytes,
                     unsigned blocks, unsigned threads) {
@@ -138,7 +172,7 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
     void *pool = s_metal.pool_push();
     int rc = -1;
     void *library = NULL, *function = NULL, *pipeline = NULL;
-    void *args_buf = NULL, *globals_buf = NULL, *queue = NULL;
+    void *args_buf = NULL, *globals_buf = NULL, *stdout_buf = NULL, *queue = NULL;
     bool keep_pipeline = false;
 
     uint64_t hash = metal_hash(source);
@@ -226,6 +260,10 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
     globals_buf = s_res_cache.globals_buf;
     if (!globals_buf) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
                                  "GPU/Metal: globals buffer allocation failed"); goto done; }
+    if (strstr(source, CF_METAL_STDOUT_PARAM)) {
+        stdout_buf = metal_stdout_buffer();
+        if (!stdout_buf) goto done;
+    }
 
     void *ap = OBJC(void *(*)(void *, void *))(args_buf, s_metal.get_sel("contents"));
     if (args) memcpy(ap, args, arg_bytes);  /* NULL args: use resident device buffer */
@@ -247,6 +285,7 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
         enc, s_metal.get_sel("setBuffer:offset:atIndex:"), args_buf, 0ULL, 0ULL);
     OBJC(void (*)(void *, void *, void *, unsigned long long, unsigned long long))(
         enc, s_metal.get_sel("setBuffer:offset:atIndex:"), globals_buf, 0ULL, 1ULL);
+    if (stdout_buf) metal_bind_stdout(enc, stdout_buf);
 
     /* Scalar [[thread_position_in_grid]] reads the X dimension only, so put
      * all workers there; a Y/Z grid would make every thread see tid == 0. */
@@ -259,16 +298,18 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
     OBJC(void (*)(void *, void *))(enc, s_metal.get_sel("endEncoding"));
     OBJC(void (*)(void *, void *))(cb, s_metal.get_sel("commit"));
     OBJC(void (*)(void *, void *))(cb, s_metal.get_sel("waitUntilCompleted"));
+    if (stdout_buf && metal_stdout_launch_status(cb) != 0) goto done;
 
     if (args) memcpy(args, ap, arg_bytes);
     if (globals_buf && globals) {
         void *gp = OBJC(void *(*)(void *, void *))(globals_buf, s_metal.get_sel("contents"));
         memcpy(globals, gp, globals_bytes);
     }
-    rc = 0;
+    rc = stdout_buf ? metal_write_stdout(stdout_buf) : 0;
 
 done:
-    /* queue and buffers are owned by s_res_cache and reused across launches. */
+    /* The queue and argument and globals buffers are reused across launches. */
+    if (stdout_buf) OBJC(void (*)(void *, void *))(stdout_buf, s_metal.get_sel("release"));
     if (!keep_pipeline) {
         if (pipeline) OBJC(void (*)(void *, void *))(pipeline, s_metal.get_sel("release"));
         if (function) OBJC(void (*)(void *, void *))(function, s_metal.get_sel("release"));
@@ -309,6 +350,8 @@ int cf_metal_launch_batch(const char *source, const void *calls_v, int ncalls,
     bool keep_pipeline = false;
     void *args_buf[CF_METAL_MAX_BATCH] = {0};
     void *globals_buf[CF_METAL_MAX_BATCH] = {0};
+    void *stdout_buf[CF_METAL_MAX_BATCH] = {0};
+    bool has_stdout = strstr(source, CF_METAL_STDOUT_PARAM) != NULL;
 
     uint64_t hash = metal_hash(source);
     size_t slen = strlen(source);
@@ -382,6 +425,11 @@ int cf_metal_launch_batch(const char *source, const void *calls_v, int ncalls,
             (unsigned long long)gbytes, 0ULL);
         if (!globals_buf[i]) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
                                         "GPU/Metal: batch globals buffer failed"); goto done; }
+        if (has_stdout) {
+            stdout_buf[i] = metal_stdout_buffer();
+            if (!stdout_buf[i]) goto done;
+            metal_bind_stdout(enc, stdout_buf[i]);
+        }
         void *ap = OBJC(void *(*)(void *, void *))(args_buf[i], s_metal.get_sel("contents"));
         memcpy(ap, calls[i].args, abytes);
         if (calls[i].globals) {
@@ -398,6 +446,7 @@ int cf_metal_launch_batch(const char *source, const void *calls_v, int ncalls,
     OBJC(void (*)(void *, void *))(enc, s_metal.get_sel("endEncoding"));
     OBJC(void (*)(void *, void *))(cb, s_metal.get_sel("commit"));
     OBJC(void (*)(void *, void *))(cb, s_metal.get_sel("waitUntilCompleted"));
+    if (has_stdout && metal_stdout_launch_status(cb) != 0) goto done;
     for (int i = 0; i < ncalls; i++) {
         void *ap = OBJC(void *(*)(void *, void *))(args_buf[i], s_metal.get_sel("contents"));
         memcpy(calls[i].args, ap, (size_t)(calls[i].nargs ? calls[i].nargs : 256u) * 8u);
@@ -407,9 +456,12 @@ int cf_metal_launch_batch(const char *source, const void *calls_v, int ncalls,
         }
     }
     rc = 0;
+    for (int i = 0; has_stdout && i < ncalls; i++)
+        if (metal_write_stdout(stdout_buf[i]) != 0) { rc = -1; break; }
 
 done:
     for (int i = 0; i < ncalls; i++) {
+        if (stdout_buf[i]) OBJC(void (*)(void *, void *))(stdout_buf[i], s_metal.get_sel("release"));
         if (globals_buf[i]) OBJC(void (*)(void *, void *))(globals_buf[i], s_metal.get_sel("release"));
         if (args_buf[i]) OBJC(void (*)(void *, void *))(args_buf[i], s_metal.get_sel("release"));
     }

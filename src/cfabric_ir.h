@@ -959,7 +959,10 @@ const GlobalInit *cf_global_initializers(uint32_t *count);
 void     cf_bitstream_emit_x64(void);
 void     cf_bitstream_emit_rv64(void);
 void     cf_bitstream_emit_wasm(void);
-/* GPU targets: emit PTX (ARCH_CUDA) or HIP C (ARCH_HIP) from the netlist. */
+/* GPU targets: emit PTX, HIP C or Metal Shading Language from the netlist. */
+/* The generated MSL parameter signals a buffer with a 32-bit byte count followed by text. */
+#define CF_METAL_STDOUT_CAPACITY (64u * 1024u)
+#define CF_METAL_STDOUT_PARAM "device atomic_uint *cf_stdout [[buffer(2)]]"
 void     cf_gpu_emit_source(void);
 const char *cf_gpu_source(void);
 uint32_t cf_gpu_source_len(void);

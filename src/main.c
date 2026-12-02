@@ -996,8 +996,10 @@ int main(int argc, char **argv) {
             if (cf_gpu_launch(text, gpu_args, 256,
                               g_cf.data_used ? g_cf.data_arena : NULL,
                               cf_gpu_device_extra_bytes(gpu_threads),
-                              1, gpu_threads) != 0)
-                cf_die(0, "%s", g_cf.last_err);
+                              1, gpu_threads) != 0) {
+                fprintf(stderr, "cfabric: %s\n", g_cf.last_err);
+                return 1;
+            }
             printf("result=%llu\n", (unsigned long long)gpu_args[255]);
         }
         return 0;
