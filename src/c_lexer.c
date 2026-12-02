@@ -978,6 +978,7 @@ static bool inject_virtual_header(CfStr hdr) {
         if (!s_vhdr_seen[0]) {
             s_vhdr_seen[0] = 1;
             inject_integer_literals();
+            pp_emit_str("typedef int64_t intmax_t;\ntypedef uint64_t uintmax_t;\n");
 #ifdef PATH_MAX
             DEFINE_HOST_INT(PATH_MAX);
 #endif
@@ -994,6 +995,9 @@ static bool inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("INT64_MAX",  "9223372036854775807LL");
             DEFINE_MACRO("INT64_MIN",  "(-9223372036854775807LL - 1)");
             DEFINE_MACRO("UINT64_MAX", "18446744073709551615ULL");
+            DEFINE_MACRO("INTMAX_MIN", "INT64_MIN");
+            DEFINE_MACRO("INTMAX_MAX", "INT64_MAX");
+            DEFINE_MACRO("UINTMAX_MAX", "UINT64_MAX");
             DEFINE_MACRO("INT_MAX",    "2147483647");
             DEFINE_MACRO("INT_MIN",    "(-2147483647 - 1)");
             DEFINE_MACRO("UINT_MAX",   "4294967295U");
