@@ -21,6 +21,7 @@
 #include <pwd.h>
 #include <semaphore.h>
 #include <signal.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/file.h>
@@ -187,7 +188,7 @@ static void macro_index_insert(uint32_t idx) {
     s_macro_next[idx] = s_macro_head[b];
     s_macro_head[b] = (int32_t)idx + 1;
 }
-static uint8_t  s_vhdr_seen[31]; /* prevent duplicate virtual header injection */
+static uint8_t  s_vhdr_seen[32]; /* prevent duplicate virtual header injection */
 
 /* ---- pp_buf line -> original source line ----------------------------------
  * The preprocessor inlines #include bodies and virtual <stdio.h>-style headers
@@ -445,6 +446,52 @@ static void inject_user_ids(void) {
              "typedef uint%zu_t uid_t;\ntypedef uint%zu_t gid_t;\ntypedef %sint%zu_t id_t;\n",
              8 * sizeof(uid_t), 8 * sizeof(gid_t), (id_t)-1 > 0 ? "u" : "", 8 * sizeof(id_t));
     pp_emit_str(text);
+}
+
+static void inject_termios(void) {
+    if (s_vhdr_seen[31]) return;
+    s_vhdr_seen[31] = 1;
+    char text[128];
+    snprintf(text, sizeof(text),
+             "typedef uint%zu_t cc_t;\ntypedef uint%zu_t speed_t;\ntypedef uint%zu_t tcflag_t;\n",
+             8 * sizeof(cc_t), 8 * sizeof(speed_t), 8 * sizeof(tcflag_t));
+    pp_emit_str(text);
+    HostField fields[] = {
+        HOST_TYPED(termios, c_iflag, tcflag_t), HOST_TYPED(termios, c_oflag, tcflag_t),
+        HOST_TYPED(termios, c_cflag, tcflag_t), HOST_TYPED(termios, c_lflag, tcflag_t),
+        HOST_ARRAY(termios, c_cc, cc_t),
+    };
+    EMIT_HOST_STRUCT(termios, fields);
+    DEFINE_HOST_INT(NCCS);
+    DEFINE_HOST_INT(IGNBRK);
+    DEFINE_HOST_INT(IXON);
+    DEFINE_HOST_INT(IXOFF);
+    DEFINE_HOST_INT(IXANY);
+    DEFINE_HOST_INT(CSIZE);
+    DEFINE_HOST_INT(CS8);
+    DEFINE_HOST_INT(CLOCAL);
+    DEFINE_HOST_INT(CREAD);
+    DEFINE_HOST_INT(PARENB);
+    DEFINE_HOST_INT(PARODD);
+    DEFINE_HOST_INT(CSTOPB);
+    DEFINE_HOST_INT(VMIN);
+    DEFINE_HOST_INT(VTIME);
+    DEFINE_HOST_INT(TCSANOW);
+    DEFINE_HOST_INT(TCSADRAIN);
+    DEFINE_HOST_INT(TCSAFLUSH);
+    DEFINE_HOST_INT(B9600);
+#ifdef CRTSCTS
+    DEFINE_MACRO("CRTSCTS", STRINGIFY_HOST(CRTSCTS));
+#endif
+    pp_emit_str(
+        "extern int tcgetattr(int, struct termios *);\n"
+        "extern int tcsetattr(int, int, const struct termios *);\n"
+        "extern speed_t cfgetispeed(const struct termios *);\n"
+        "extern speed_t cfgetospeed(const struct termios *);\n"
+        "extern int cfsetispeed(struct termios *, speed_t);\n"
+        "extern int cfsetospeed(struct termios *, speed_t);\n"
+        "extern void cfmakeraw(struct termios *);\n"
+    );
 }
 
 static void inject_select(void) {
@@ -920,6 +967,8 @@ static void inject_virtual_header(CfStr hdr) {
      * `unresolved external symbol 'X' (not available for this target)`. */
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/types.h"))) {
         inject_user_ids();
+    } else if (cf_str_eq(hdr, CF_STR_LIT("termios.h"))) {
+        inject_termios();
     } else if (cf_str_eq(hdr, CF_STR_LIT("unistd.h"))) {
         if (!s_vhdr_seen[8]) {
             s_vhdr_seen[8] = 1;

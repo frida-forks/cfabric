@@ -109,7 +109,7 @@ def main():
                    "#include <sys/utsname.h>",
                    "#include <dlfcn.h>", "#include <pthread.h>",
                    "#include <sys/wait.h>", "#include <setjmp.h>", "#include <signal.h>",
-                   "#include <semaphore.h>", "#include <wchar.h>"]
+                   "#include <semaphore.h>", "#include <termios.h>", "#include <wchar.h>"]
     if sys.platform == "darwin":
         # Declared only on Darwin (the compiler picks platform values when it is
         # built), so including them elsewhere would make the probe fail.
