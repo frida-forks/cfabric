@@ -209,6 +209,22 @@ def differential_cases():
         }
     """
 
+    out["directives_in_multiline_calls"] = """
+        #include <stdio.h>
+        #define OPEN (
+        int main(void) {
+            int value = OPEN 17 + 5);
+            printf("value "
+        #ifdef OPEN
+                   "is %d\\n",
+        #else
+                   "was %d\\n",
+        #endif
+                   value);
+            return 0;
+        }
+    """
+
     out["flexible_array"] = """
         #include <stdio.h>
         #include <stdlib.h>

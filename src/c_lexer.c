@@ -2179,11 +2179,17 @@ static bool include_file(CfStr name, CfStr dir, bool quoted, int depth, int line
 }
 
 /* Borrow unchanged lines. Copy only when comments or splices split the text. */
+static bool starts_pp_directive(const char *p) {
+    while (is_pp_space(*p) || *p == '\r') p++;
+    return *p == '#';
+}
+
 static CfStr collect_line(const char **src, int *line, bool *in_comment, PpBuffer *buf) {
     const char *p = *src;
     const char *segment = p;
     const char *comment = NULL;
     buf->len = 0;
+    bool directive = !*in_comment && starts_pp_directive(p);
     int depth = 0;
     while (*p && (*p != '\n' || depth > 0)) {
         if (!*in_comment) {
@@ -2195,6 +2201,7 @@ static CfStr collect_line(const char **src, int *line, bool *in_comment, PpBuffe
         }
 
         if (*p == '\n') {
+            if (!*in_comment && starts_pp_directive(p + 1)) break;
             pp_append(buf, cf_str_between(segment, p));
             pp_append(buf, CF_STR_LIT(" "));
             segment = ++p;
@@ -2246,7 +2253,7 @@ static CfStr collect_line(const char **src, int *line, bool *in_comment, PpBuffe
             segment = p;
             continue;
         }
-        if (*p == '(') depth++;
+        if (*p == '(' && !directive) depth++;
         else if (*p == ')' && depth > 0) depth--;
         p++;
     }
