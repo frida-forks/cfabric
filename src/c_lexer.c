@@ -930,6 +930,7 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern char *getcwd(char *, size_t);\n"
                 "extern int access(const char *, int);\n"
                 "extern int rmdir(const char *);\n"
+                "extern ssize_t readlink(const char *, char *, size_t);\n"
                 "extern int unlink(const char *);\n"
                 "extern unsigned int sleep(unsigned int);\n"
                 "extern int usleep(unsigned int);\n"
@@ -1022,6 +1023,7 @@ static void inject_virtual_header(CfStr hdr) {
             pp_emit_str(
                 "typedef void (*__cf_sighandler)(int);\n"
                 "extern __cf_sighandler signal(int, __cf_sighandler);\n"
+                "extern int kill(int, int);\n"
                 "extern int sigemptyset(sigset_t *);\n"
                 "extern int sigfillset(sigset_t *);\n"
                 "extern int sigaddset(sigset_t *, int);\n"
