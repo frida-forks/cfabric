@@ -66,7 +66,6 @@ static CType       s_typedefs[MAX_TYPEDEFS];
 static uint32_t     s_typedef_count;
 static CType        s_va_list_type;
 static uint32_t     s_func_name_literal[MAX_CORES];
-static int64_t     s_enums[MAX_ENUMS];
 static uint32_t     s_enum_count;
 static FuncBodyInfo s_func_bodies[MAX_CORES];
 static uint32_t     s_func_body_count;
@@ -338,12 +337,17 @@ static uint8_t size_to_scale(uint32_t sz) {
  * declaration when a name occurs twice (as with some enum constants).
  */
 #define SYM_HASH_BUCKETS 4096
-#define SYM_HASH_MAX     MAX_EXTERNS
 
 typedef struct {
-    uint16_t head[SYM_HASH_BUCKETS]; /* entry index + 1, or zero */
-    uint16_t next[SYM_HASH_MAX];
-    CfStr    names[SYM_HASH_MAX];
+    CfStr name;
+    uint32_t next;
+    int64_t enum_value;
+} SymEntry;
+
+typedef struct {
+    uint32_t head[SYM_HASH_BUCKETS]; /* entry index + 1, or zero */
+    SymEntry *entries;
+    size_t capacity;
 } SymIndex;
 
 typedef enum {
@@ -357,28 +361,38 @@ static void sym_index_clear_all(void) {
         memset(s_symbols[i].head, 0, sizeof(s_symbols[i].head));
 }
 
-static void sym_index_add(SymKind kind, uint32_t id, CfStr name) {
-    if (id >= SYM_HASH_MAX) cf_die(0, "symbol index overflow");
+static SymEntry *sym_index_add(SymKind kind, uint32_t id, CfStr name) {
     SymIndex *ix = &s_symbols[kind];
+    if (id >= ix->capacity) {
+        if (id >= INT32_MAX) cf_die(0, "symbol index overflow");
+        size_t capacity = ix->capacity ? ix->capacity * 2 : 128;
+        while (capacity <= id) capacity *= 2;
+        if (capacity > SIZE_MAX / sizeof(*ix->entries)) cf_die(0, "symbol index overflow");
+        SymEntry *entries = realloc(ix->entries, capacity * sizeof(*entries));
+        if (!entries) cf_die(0, "cannot grow symbol index");
+        ix->entries = entries;
+        ix->capacity = capacity;
+    }
     uint32_t b = cf_str_hash(name) & (SYM_HASH_BUCKETS - 1);
-    ix->names[id] = name;
-    ix->next[id] = ix->head[b];
-    ix->head[b] = (uint16_t)(id + 1);
+    SymEntry *entry = &ix->entries[id];
+    *entry = (SymEntry){.name = name, .next = ix->head[b]};
+    ix->head[b] = id + 1;
+    return entry;
 }
 
 static int find_symbol(SymKind kind, CfStr name) {
     const SymIndex *ix = &s_symbols[kind];
     int found = -1;
-    for (uint16_t e = ix->head[cf_str_hash(name) & (SYM_HASH_BUCKETS - 1)];
-         e; e = ix->next[e - 1]) {
-        if (cf_str_eq(ix->names[e - 1], name)) found = e - 1;
+    for (uint32_t e = ix->head[cf_str_hash(name) & (SYM_HASH_BUCKETS - 1)];
+         e; e = ix->entries[e - 1].next) {
+        if (cf_str_eq(ix->entries[e - 1].name, name)) found = (int)(e - 1);
     }
     if (kind == SYM_GLOBAL && found >= 0) return (int)cf_global_definition((uint32_t)found);
     return found;
 }
 
 static CfStr symbol_name(SymKind kind, uint32_t id) {
-    return s_symbols[kind].names[id];
+    return s_symbols[kind].entries[id].name;
 }
 
 static void add_typedef(CfStr name, CType t) {
@@ -754,7 +768,7 @@ static ConstInt parse_const_primary(bool evaluate) {
         int e = find_symbol(SYM_ENUM, name);
         if (e >= 0) {
             s_pos++;
-            return (ConstInt){(uint64_t)s_enums[e], int_type};
+            return (ConstInt){(uint64_t)s_symbols[SYM_ENUM].entries[e].enum_value, int_type};
         }
         cf_die((int)t->line, "non-constant identifier '%.*s' in constant expression", CF_STR_FMT(name));
         break;
@@ -1287,9 +1301,7 @@ static void parse_enum_body(void) {
             s_pos++;
             next_val = parse_const_expr();
         }
-        if (s_enum_count >= MAX_ENUMS) cf_die((int)cur_line(), "too many enum constants");
-        sym_index_add(SYM_ENUM, s_enum_count, ename);
-        s_enums[s_enum_count++] = next_val++;
+        sym_index_add(SYM_ENUM, s_enum_count++, ename)->enum_value = next_val++;
         if (peek_kind() == TOK_COMMA) s_pos++;
     }
     expect_tok(TOK_RBRACE, "'}' after enum");
@@ -2171,7 +2183,7 @@ static ExprVal synth_postfix(LVal *out_lv) {
             } else {
                 int ei = find_symbol(SYM_ENUM, name);
                 if (ei >= 0) {
-                    ev.wire = emit_const_int(s_enums[ei]);
+                    ev.wire = emit_const_int(s_symbols[SYM_ENUM].entries[ei].enum_value);
                     ev.type = make_type(TY_I32);
                 } else {
                     int cid = find_symbol(SYM_CORE, name);

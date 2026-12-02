@@ -128,6 +128,13 @@ def differential_cases():
         }
     """
 
+    enum_names = ",\n".join(f"ITEM_{i}" for i in range(70000))
+    out["large_enum_table"] = (
+        "enum {\n" + enum_names + "\n};\n"
+        "enum { SUMMARY = ITEM_3 + ITEM_65537 + ITEM_69999 };\n"
+        "int main(void) { return ITEM_69999 != 69999 || SUMMARY != 135539; }\n"
+    )
+
     out["flexible_array"] = """
         #include <stdio.h>
         #include <stdlib.h>
