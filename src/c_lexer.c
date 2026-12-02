@@ -1216,6 +1216,7 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern float strtof(const char *, char **);\n"
                 "extern double strtod(const char *, char **);\n"
                 "extern void exit(int);\n"
+                "extern int atexit(void (*)(void));\n"
                 "extern void abort(void);\n"
                 "extern int rand(void);\n"
                 "extern void srand(unsigned int);\n"
