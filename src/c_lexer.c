@@ -671,8 +671,10 @@ static void inject_virtual_header(CfStr hdr) {
                 /* The strto* family: same job as ato*, but they report where the
                    number ended and (for strtol/strtoull) take a base. */
                 "extern long strtol(const char *, char **, int);\n"
+                "extern unsigned long strtoul(const char *, char **, int);\n"
                 "extern long long strtoll(const char *, char **, int);\n"
                 "extern unsigned long long strtoull(const char *, char **, int);\n"
+                "extern float strtof(const char *, char **);\n"
                 "extern double strtod(const char *, char **);\n"
                 "extern void exit(int);\n"
                 "extern void abort(void);\n"
