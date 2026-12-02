@@ -335,6 +335,14 @@ def differential_cases():
         }
     """
 
+    out["many_function_signatures"] = "\n".join(
+        ["#include <stdio.h>"]
+        + [f"struct Record{i} {{ int value; }}; typedef int (*Callback{i})(struct Record{i} *);"
+           for i in range(300)]
+        + ["int read(struct Record299 *record) { return record->value; }",
+           "int main(void) { struct Record299 record = {42}; Callback299 fn = read;",
+           'printf("%d\\n", fn(&record)); return 0; }'])
+
     out["universal_string_escapes"] = r"""
         #include <stdio.h>
         #define GLYPH "\u25EF"

@@ -44,12 +44,6 @@
                                      * scratch arrays, not the ABI.  (C99's minimum
                                      * translation limit is 127; function *parameter*
                                      * lists remain capped at 16 -- see below.) */
-#define MAX_FN_SIGS       128       /* Up to 128 function pointer signatures
-                                     * (fn_sig is a uint8_t, so 254 is the ceiling;
-                                     * a program with many distinct fn-pointer
-                                     * types hit 64 surprisingly easily, and the
-                                     * FFI audit -- which takes the address of
-                                     * every declared function -- found it). */
 #define MAX_ENUMS         2048       /* Up to 2048 enum constants */
 #define MAX_SWITCH_CASES  512        /* Cases per switch statement (per nesting level) */
 #define MAX_MACROS        4096       /* Up to 4096 #define object-like macros */
@@ -476,12 +470,10 @@ enum BaseType {
 
 typedef struct {
     uint16_t base;        /* enum BaseType or TY_STRUCT_BASE + struct_id */
+    uint16_t fn_sig;      /* 0 = ordinary type, otherwise function signature index + 1 */
     uint8_t  ptr_depth;   /* 0 = value, 1 = T*, 2 = T**, ... */
-    uint8_t  is_array;    /* 1 if array type (decays to pointer in rvalue) */
-    uint8_t  ptr_to_arr;  /* 1 for T(*)[N]: deref peels the pointer, not a level
-                           * of the array (disambiguates `int (*p)[4]` from
-                           * `int *p[4]`, both `{pd=1,is_array=1,array_len=4}`) */
-    uint8_t  fn_sig;      /* 0 = normal type, 1..MAX_FN_SIGS = fn-ptr sig id + 1 */
+    uint8_t  is_array:4;  /* 1 if array type (decays to pointer in rvalue) */
+    uint8_t  ptr_to_arr:4;/* 1 for T(*)[N], 0 for T*[N] at pointer depth 1 */
     uint8_t  alignment;   /* scalar typedef override, or 0 for natural alignment */
     uint8_t  atomic_level; /* atomic qualifier at pointer depth + 1, or zero */
     uint32_t array_len;   /* element count when is_array == 1 (supports multi-dim via elem_stride) */
@@ -652,7 +644,7 @@ typedef struct {
     /* Program Symbol & Type Tables */
     StructDef structs[MAX_STRUCTS];
     uint32_t  struct_count;
-    FnSig     fn_sigs[MAX_FN_SIGS];
+    FnSig    *fn_sigs;
     uint32_t  fn_sig_count;
     GlobalVar globals[MAX_GLOBALS];
     uint32_t  global_count;

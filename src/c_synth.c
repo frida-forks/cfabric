@@ -932,16 +932,28 @@ static void parse_pointer_stars(CType *type) {
     }
 }
 
-static uint8_t register_fn_sig(FnSig sig) {
+static uint16_t register_fn_sig(FnSig sig) {
     for (uint32_t i = 0; i < g_cf.fn_sig_count; i++) {
-        if (memcmp(&g_cf.fn_sigs[i], &sig, sizeof(FnSig)) == 0) {
-            return (uint8_t)(i + 1);
+        const FnSig *entry = &g_cf.fn_sigs[i];
+        if (entry->num_params == sig.num_params && entry->is_variadic == sig.is_variadic &&
+            memcmp(&entry->ret_type, &sig.ret_type, sizeof(CType)) == 0 &&
+            memcmp(entry->param_types, sig.param_types, sig.num_params * sizeof(CType)) == 0) {
+            return (uint16_t)(i + 1);
         }
     }
-    if (g_cf.fn_sig_count >= MAX_FN_SIGS) cf_die((int)cur_line(), "too many function pointer signatures");
+    static uint32_t capacity;
+    if (g_cf.fn_sig_count == capacity) {
+        if (capacity == UINT16_MAX) cf_die((int)cur_line(), "too many function pointer signatures");
+        uint32_t next = capacity ? capacity * 2 : 64;
+        if (next > UINT16_MAX) next = UINT16_MAX;
+        FnSig *signatures = realloc(g_cf.fn_sigs, next * sizeof(*signatures));
+        if (!signatures) cf_die((int)cur_line(), "cannot grow function signature table");
+        g_cf.fn_sigs = signatures;
+        capacity = next;
+    }
     uint32_t id = g_cf.fn_sig_count++;
     g_cf.fn_sigs[id] = sig;
-    return (uint8_t)(id + 1);
+    return (uint16_t)(id + 1);
 }
 
 static bool is_fn_ptr_declarator(void) {
@@ -1674,7 +1686,6 @@ static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
     if (fn_ev.type.fn_sig == 0) {
         cf_die((int)line, "called object is not a function or function pointer");
     }
-    const FnSig *sig = &g_cf.fn_sigs[fn_ev.type.fn_sig - 1];
     ExprVal args[MAX_CALL_ARGS];
     uint16_t nargs = 0;
     if (peek_kind() != TOK_RPAREN) {
@@ -1686,6 +1697,7 @@ static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
         }
     }
     expect_tok(TOK_RPAREN, "')'");
+    const FnSig *sig = &g_cf.fn_sigs[fn_ev.type.fn_sig - 1];
     check_call_arity((int)line, CF_STR_LIT("indirect call"), (unsigned)nargs,
                      sig->num_params, sig->is_variadic != 0);
     uint16_t coerced[MAX_CALL_ARGS];
