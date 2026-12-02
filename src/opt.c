@@ -1221,6 +1221,7 @@ static uint32_t count_core_loops(const IPCore *c) {
 static bool core_is_inlinable(uint32_t cid, uint32_t caller_id) {
     if (cid == caller_id) return false;
     const IPCore *cal = &g_cf.cores[cid];
+    if (cf_core_has_quad_abi(cal)) return false;
     if (!cal->is_defined || cal->label_addresses || cal->local_mem_bytes > 0 ||
         cf_preemptible_function(cal)) return false;
     if (strcmp(cal->name, "__cf_init_globals") == 0 || strcmp(cal->name, "main") == 0) return false;
@@ -1598,6 +1599,7 @@ static uint16_t inl_emit(uint32_t *out_cnt, uint8_t op, uint8_t flags, uint8_t a
 
 static bool pass_if_convert(IPCore *core) {
     if (g_cf.cli_flags & CLI_VERILOG) return false;
+    if (ty_is_quad(core->ret_type)) return false;
     /* RV64IMAFD has no csel: a branchless select costs 5 instructions
      * (mask build + xor/and/xor) and forces both arms to be evaluated, whereas
      * a real branch costs 2-3 and executes only one arm. GCC and Clang also

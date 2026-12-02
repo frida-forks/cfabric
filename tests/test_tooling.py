@@ -178,6 +178,52 @@ def test_native_object(td):
     return True
 
 
+def test_native_long_double(td):
+    if sys.platform != "linux" or os.uname().machine != "aarch64":
+        return True
+
+    signature = ("long double a, long double b, long double c, long double d, "
+                 "long double e, long double f, long double g, long double h, double i, long double j")
+    exact = "1.0000000000000000000000000000000002L"
+    sources = {
+        "quad.c": f"""
+            static long double exact = {exact};
+            extern long double native_pass(long double);
+            extern long double native_many({signature});
+            long double roundtrip(long double x) {{ long double copy = x; return native_pass(copy); }}
+            long double through_pointer(long double (*cb)(long double), long double x) {{ return cb(x); }}
+            long double receive_many({signature}) {{ return j; }}
+            long double send_many(void) {{
+                return native_many(1.0L, 2.0L, 3.0L, 4.0L, 5.0L, 6.0L, 7.0L, 8.0L, 9.0, exact);
+            }}
+        """,
+        "quad_host.c": f"""
+            extern long double roundtrip(long double);
+            extern long double through_pointer(long double (*)(long double), long double);
+            extern long double receive_many({signature});
+            extern long double send_many(void);
+            long double native_pass(long double x) {{ return x; }}
+            long double native_many({signature}) {{ return a+b+c+d+e+f+g+h+i == 45.0L ? j : -1.0L; }}
+            int main(void) {{
+                long double exact = {exact};
+                return roundtrip(exact) != exact || through_pointer(native_pass, exact) != exact ||
+                       receive_many(1,2,3,4,5,6,7,8,9,exact) != exact || send_many() != exact;
+            }}
+        """,
+    }
+    for name, source in sources.items():
+        with open(os.path.join(td, name), "w") as f:
+            f.write(source)
+    for command in ([CF, "-c", "quad.c"], ["cc", "-o", "quad_host", "quad_host.c", "quad.o"],
+                    ["./quad_host"]):
+        result = run(command, cwd=td)
+        if result.returncode:
+            print(f"  [FAIL] native long double {command}: {result.returncode} {result.stderr}")
+            return False
+    print("  [PASS] native long double survives register and stack arguments and returns")
+    return True
+
+
 def main():
     print("\n=== Debug tooling (netlist / stats / wasm names) ===")
     if not os.path.exists(CF):
@@ -188,6 +234,8 @@ def main():
         if not test_native_executable(td):
             fails += 1
         if not test_native_object(td):
+            fails += 1
+        if not test_native_long_double(td):
             fails += 1
 
         src = os.path.join(td, "t.c")

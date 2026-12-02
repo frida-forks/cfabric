@@ -262,6 +262,7 @@ uint32_t cf_type_align(CType t) {
     case TY_I16:  case TY_U16: return 2;
     case TY_I32:  case TY_U32: case TY_F32: return 4;
     case TY_I64:  case TY_U64: case TY_F64: return 8;
+    case TY_F128: return 16;
     default:
         if (t.base >= TY_STRUCT_BASE) {
             uint32_t sid = (uint32_t)(t.base - TY_STRUCT_BASE);
@@ -292,6 +293,7 @@ uint32_t cf_type_size(CType t) {
     case TY_I16:  case TY_U16: return 2;
     case TY_I32:  case TY_U32: case TY_F32: return 4;
     case TY_I64:  case TY_U64: case TY_F64: return 8;
+    case TY_F128: return 16;
     default:
         if (t.base >= TY_STRUCT_BASE) {
             uint32_t sid = (uint32_t)(t.base - TY_STRUCT_BASE);
@@ -540,6 +542,10 @@ static void write_flop(uint16_t slot, uint16_t wire) {
  * Type Conversion / Coercion Helpers
  * ============================================================================ */
 static uint16_t coerce_wire(uint16_t w, CType from, CType to) {
+    if (ty_is_quad(from) || ty_is_quad(to)) {
+        if (ty_is_quad(from) && ty_is_quad(to)) return w;
+        cf_die((int)cur_line(), "unsupported long double conversion");
+    }
     if (from.ptr_depth > 0 || from.is_array) {
         if (to.ptr_depth > 0 || to.is_array) return w;
         if (to.base == TY_BOOL) {
@@ -620,6 +626,7 @@ static uint16_t coerce_wire(uint16_t w, CType from, CType to) {
 }
 
 static CType usual_arith_type(CType a, CType b) {
+    if (ty_is_quad(a) || ty_is_quad(b)) return make_type(TY_F128);
     if (a.base == TY_F64 || b.base == TY_F64) return make_type(TY_F64);
     if (a.base == TY_F32 || b.base == TY_F32) return make_type(TY_F32);
     if (a.base == TY_U64 || b.base == TY_U64) return make_type(TY_U64);
@@ -637,6 +644,17 @@ static CType parse_type_name(void);
 static int64_t parse_const_expr(void);
 static uint32_t parse_sizeof(void);
 static int binop_prec(uint16_t kind);
+
+static long double token_float_value(const Token *token) {
+    if (token->len == TOKEN_FLOAT128) {
+        long double value;
+        memcpy(&value, g_cf.str_pool + token->val, sizeof(value));
+        return value;
+    }
+    double value;
+    memcpy(&value, &token->val, sizeof(value));
+    return value;
+}
 
 static uint32_t parse_offsetof_args(void) {
     CType type = parse_type_name();
@@ -725,9 +743,7 @@ static ConstInt parse_const_primary(bool evaluate) {
     case TOK_KW_SIZEOF: return int_constant(parse_sizeof(), make_type(TY_U64));
     case TOK_FLOAT: {
         s_pos++;
-        double dv;
-        memcpy(&dv, &t->val, sizeof(dv));
-        return int_constant(evaluate ? (int64_t)dv : 0, make_type(TY_I64));
+        return int_constant(evaluate ? (int64_t)token_float_value(t) : 0, make_type(TY_I64));
     }
     case TOK_IDENT: {
         CfStr name = tok_name(t);
@@ -1382,7 +1398,7 @@ static CType parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, Dec
     if (is_void)        res = make_type(TY_VOID);
     else if (is_bool)   res = make_type(TY_BOOL);
     else if (is_float)  res = make_type(TY_F32);
-    else if (is_double) res = make_type(TY_F64);
+    else if (is_double) res = make_type(long_cnt && cf_uses_arm_quad() ? TY_F128 : TY_F64);
     else if (is_char)   res = make_type(is_unsigned ? TY_U8 : TY_I8);
     else if (is_short)  res = make_type(is_unsigned ? TY_U16 : TY_I16);
     else if (long_cnt >= 1) res = make_type(is_unsigned ? TY_U64 : TY_I64);
@@ -1423,6 +1439,7 @@ static void    synth_stmt(void);
 static uint32_t reserve_local_storage(CType type, uint8_t requested);
 static uint32_t parse_label_address(void);
 static uint16_t lval_address(LVal lv);
+static void emit_struct_copy(uint16_t dst_addr, uint16_t src_addr, uint32_t bytes);
 
 typedef struct {
     uint64_t stack, gr_top, vr_top;
@@ -1527,6 +1544,7 @@ static ExprVal atomic_update(LVal lv, ExprVal delta, bool subtract, bool return_
 }
 
 static uint16_t emit_mem_load(LVal lv) {
+    if (ty_is_quad(lv.type)) return lval_address(lv);
     if (lv.kind == LV_BITFIELD) return access_bitfield(lv, WIRE_NONE);
     if (atomic_object(lv.type))
         return emit_atomic(OP_ATOMIC_LD, lv.type, lval_address(lv), WIRE_NONE, ATOMIC_SEQ_CST);
@@ -1538,6 +1556,10 @@ static uint16_t emit_mem_load(LVal lv) {
 }
 
 static void emit_mem_store(LVal lv, uint16_t val_wire) {
+    if (ty_is_quad(lv.type)) {
+        emit_struct_copy(lval_address(lv), val_wire, 16);
+        return;
+    }
     if (lv.kind == LV_BITFIELD) {
         access_bitfield(lv, val_wire);
         return;
@@ -1723,6 +1745,19 @@ static uint16_t external_arg(ExprVal arg, CType type) {
     return wire;
 }
 
+static uint16_t emit_typed_arg(CType type, uint16_t wire, uint8_t *gp, uint8_t *fp) {
+    bool quad = ty_is_quad(type);
+    uint8_t flags = type_wire_flags(type);
+    uint8_t index = quad || (flags & FLAG_FLOAT) ? (*fp)++ : (*gp)++;
+    return emit_node(OP_ARG, flags, index | (quad ? ARG_QUAD : 0), wire, WIRE_NONE, WIRE_NONE, 0);
+}
+
+static uint16_t quad_result_slot(CType type) {
+    if (!ty_is_quad(type)) return WIRE_NONE;
+    return emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
+                     (int32_t)reserve_local_storage(type, 0));
+}
+
 static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
     expect_tok(TOK_LPAREN, "'('");
     if (fn_ev.type.fn_sig == 0) {
@@ -1754,17 +1789,16 @@ static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
         }
         coerced[i] = external_arg(args[i], ptys[i]);
     }
+    uint16_t quad = quad_result_slot(sig->ret_type);
     uint8_t int_idx = 0, fp_idx = 0;
     uint16_t vararg_cnt = 0;
     for (uint8_t i = 0; i < nargs; i++) {
-        uint8_t fl = type_wire_flags(ptys[i]);
-        uint8_t ridx = (fl & FLAG_FLOAT) ? fp_idx++ : int_idx++;
-        uint16_t an = emit_node(OP_ARG, fl, ridx, coerced[i], WIRE_NONE, WIRE_NONE, 0);
+        uint16_t an = emit_typed_arg(ptys[i], coerced[i], &int_idx, &fp_idx);
         g_cf.nodes[an].next = is_vas[i] ? vararg_cnt++ : 0xFFFFu;
     }
     uint8_t rfl = type_wire_flags(sig->ret_type);
     uint16_t call_w = emit_node(OP_CALL_IND, rfl, (uint8_t)((fp_idx << 4) | (int_idx & 0xF)),
-                                fn_ev.wire, WIRE_NONE, WIRE_NONE, 0);
+                                fn_ev.wire, WIRE_NONE, quad, 0);
     g_cf.nodes[call_w].next = vararg_cnt;
     /* imm: declared return kind (0 void, 1 int/ptr, 2 f64, 3 f32). Backends
      * that need an exact callee signature (Wasm call_indirect) use it; the
@@ -1772,7 +1806,7 @@ static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
     g_cf.nodes[call_w].imm = (sig->ret_type.base == TY_VOID) ? 0
                            : ty_is_f32(sig->ret_type) ? 3
                            : ty_is_float(sig->ret_type) ? 2 : 1;
-    ExprVal r = { normalize_call_result(call_w, sig->ret_type), sig->ret_type };
+    ExprVal r = { quad != WIRE_NONE ? quad : normalize_call_result(call_w, sig->ret_type), sig->ret_type };
     return r;
 }
 
@@ -1937,7 +1971,10 @@ static ExprVal synth_postfix(LVal *out_lv) {
         ev.type = ptr_to(make_type(TY_VOID));
     } else if (t->kind == TOK_FLOAT) {
         s_pos++;
-        if (t->len == 1) {
+        if (t->len == TOKEN_FLOAT128) {
+            ev.wire = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)t->val);
+            ev.type = make_type(TY_F128);
+        } else if (t->len == 1) {
             double dv = 0.0;
             memcpy(&dv, &t->val, 8);
             ev.wire = emit_const_f32((float)dv);
@@ -2190,7 +2227,7 @@ static LVal va_member(uint16_t list, uint32_t off, uint8_t type) {
 static void start_va_list(LVal lv) {
     unsigned gp = 0, fp = 0;
     for (uint8_t i = 0; i < s_cur_core->num_params; i++) {
-        if (ty_is_float(s_cur_core->param_types[i])) fp++;
+        if (ty_is_float(s_cur_core->param_types[i]) || ty_is_quad(s_cur_core->param_types[i])) fp++;
         else gp++;
     }
     unsigned on_stack = (gp > 8 ? gp - 8 : 0) + (fp > 8 ? fp - 8 : 0);
@@ -2520,20 +2557,19 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
             ptys[i]    = i < cal->num_params ? cal->param_types[i] : promote_vararg(args[i].type);
             coerced[i] = coerce_wire(args[i].wire, args[i].type, ptys[i]);
         }
+        uint16_t quad = quad_result_slot(cal->ret_type);
         uint8_t int_idx = 0, fp_idx = 0;
         uint16_t vararg_cnt = 0;
         for (uint8_t i = 0; i < nargs; i++) {
-            uint8_t fl = type_wire_flags(ptys[i]);
-            uint8_t ridx = (fl & FLAG_FLOAT) ? fp_idx++ : int_idx++;
             bool is_va = cal->is_variadic && (i >= cal->num_params);
-            uint16_t an = emit_node(OP_ARG, fl, ridx, coerced[i], WIRE_NONE, WIRE_NONE, 0);
+            uint16_t an = emit_typed_arg(ptys[i], coerced[i], &int_idx, &fp_idx);
             g_cf.nodes[an].next = is_va ? vararg_cnt++ : 0xFFFFu;
         }
         uint8_t rfl = type_wire_flags(cal->ret_type);
         uint16_t call_w = emit_node(OP_CORE_CALL, rfl, (uint8_t)((fp_idx << 4) | (int_idx & 0xF)),
-                                    WIRE_NONE, WIRE_NONE, WIRE_NONE, cid);
+                                    WIRE_NONE, WIRE_NONE, quad, cid);
         g_cf.nodes[call_w].next = vararg_cnt;   /* nvarargs, not an operand */
-        ExprVal r = { call_w, cal->ret_type };
+        ExprVal r = { quad != WIRE_NONE ? quad : call_w, cal->ret_type };
         if (ty_is_struct(cal->ret_type)) {
             /* The callee returns the address of its own frame object. Copy it into a
              * caller temp immediately: the next callee's prologue reuses that memory,
@@ -2577,19 +2613,18 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
         }
         coerced[i] = external_arg(args[i], ptys[i]);
     }
+    uint16_t quad = quad_result_slot(ef->ret_type);
     uint8_t int_idx = 0, fp_idx = 0;
     uint16_t vararg_cnt = 0;
     for (uint8_t i = 0; i < nargs; i++) {
-        uint8_t fl = type_wire_flags(ptys[i]);
-        uint8_t ridx = (fl & FLAG_FLOAT) ? fp_idx++ : int_idx++;
-        uint16_t an = emit_node(OP_ARG, fl, ridx, coerced[i], WIRE_NONE, WIRE_NONE, 0);
+        uint16_t an = emit_typed_arg(ptys[i], coerced[i], &int_idx, &fp_idx);
         g_cf.nodes[an].next = is_vas[i] ? vararg_cnt++ : 0xFFFFu;
     }
     uint8_t rfl = type_wire_flags(ef->ret_type);
     uint16_t call_w = emit_node(OP_EXTERN_CALL, rfl, (uint8_t)((fp_idx << 4) | (int_idx & 0xF)),
-                                WIRE_NONE, WIRE_NONE, WIRE_NONE, eid);
+                                WIRE_NONE, WIRE_NONE, quad, eid);
     g_cf.nodes[call_w].next = vararg_cnt;
-    ExprVal r = { normalize_call_result(call_w, ef->ret_type), ef->ret_type };
+    ExprVal r = { quad != WIRE_NONE ? quad : normalize_call_result(call_w, ef->ret_type), ef->ret_type };
     return r;
 }
 
@@ -2817,6 +2852,8 @@ static ExprVal synth_unary(void) {
 }
 
 static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
+    if (ty_is_quad(lhs.type) || ty_is_quad(rhs.type))
+        cf_die((int)cur_line(), "unsupported long double operation");
     /* Pointer arithmetic */
     if ((op == TOK_PLUS || op == TOK_MINUS) && (ty_is_ptr_or_arr(lhs.type) || ty_is_ptr_or_arr(rhs.type))) {
         if (op == TOK_MINUS && ty_is_ptr_or_arr(lhs.type) && ty_is_ptr_or_arr(rhs.type)) {
@@ -2934,6 +2971,7 @@ static int binop_prec(uint16_t k) {
 }
 
 static uint16_t to_bool_wire(ExprVal v) {
+    if (ty_is_quad(v.type)) cf_die((int)cur_line(), "unsupported long double condition");
     if (ty_is_float(v.type)) {
         uint16_t z = ty_is_f32(v.type) ? emit_const_f32(0.0f) : emit_const_f64(0);
         return emit_node(OP_FCMP, FLAG_PURE | FLAG_BOOL | (ty_is_f32(v.type) ? FLAG_F32 : 0),
@@ -3528,7 +3566,7 @@ static void add_local_var(CfStr name, CType ty, bool has_init, uint8_t alignment
     v->global_idx  = -1;
 
     bool stack_needed = alignment || ty.is_array || ty_is_struct(ty) ||
-                        atomic_object(ty) || is_escaped_name(name);
+                        atomic_object(ty) || ty_is_quad(ty) || is_escaped_name(name);
     if (stack_needed) {
         v->on_stack  = 1;
         v->stack_off = reserve_local_storage(ty, alignment);
@@ -5465,7 +5503,7 @@ static void synth_stmt(void) {
             g_cf.tokens[s_pos + 1].kind == TOK_LPAREN &&
             s_cur_core->local_mem_bytes == 0 &&
             !(CF_ABI_DARWIN && g_cf.target_arch == ARCH_ARM64 && s_cur_core->is_variadic) &&
-            !cf_preemptible_function(s_cur_core) &&
+            !cf_preemptible_function(s_cur_core) && !cf_core_has_quad_abi(s_cur_core) &&
             !ty_is_struct(s_cur_core->ret_type)) {
             uint32_t p = s_pos + 2;
             int depth = 1;
@@ -5568,7 +5606,8 @@ static void synth_stmt(void) {
         expect_tok(TOK_SEMI, "';' after return");
         uint16_t rw = coerce_wire(rv.wire, rv.type, s_cur_core->ret_type);
         flush_dirty_flops();
-        emit_node(OP_RET, type_wire_flags(s_cur_core->ret_type), 0, rw, WIRE_NONE, WIRE_NONE, 0);
+        emit_node(OP_RET, type_wire_flags(s_cur_core->ret_type), ty_is_quad(s_cur_core->ret_type) ? ARG_QUAD : 0,
+                  rw, WIRE_NONE, WIRE_NONE, 0);
         flush_and_invalidate_flops();
         return;
     }
@@ -7021,6 +7060,23 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
         }
     }
     s_pos = start;
+    if (ty_is_quad(ty)) {
+        bool negative = peek_kind() == TOK_MINUS;
+        if (negative || peek_kind() == TOK_PLUS) s_pos++;
+        long double value;
+        if (peek_kind() == TOK_FLOAT) {
+            value = token_float_value(cur_tok());
+            s_pos++;
+        } else {
+            value = (long double)parse_const_expr();
+        }
+        if (negative) value = -value;
+        int64_t bits[2] = {0, 0};
+        memcpy(bits, &value, sizeof(value));
+        record_glob_init(off, MEM_I64, bits[0]);
+        record_glob_init(off + 8, MEM_I64, bits[1]);
+        return;
+    }
     int64_t val = parse_const_val_for_type(ty);
     record_glob_init(off, type_to_mem_kind(ty), val);
 }
@@ -7080,7 +7136,7 @@ static int64_t parse_const_val_for_type(CType ty) {
         else if (peek_kind() == TOK_PLUS) { s_pos++; }
         double dv = 0.0;
         if (peek_kind() == TOK_FLOAT) {
-            memcpy(&dv, &cur_tok()->val, 8);
+            dv = (double)token_float_value(cur_tok());
             s_pos++;
         } else {
             dv = (double)parse_const_expr();
@@ -7523,7 +7579,7 @@ void cf_synth_program(void) {
             bool is_fp = ty_is_float(pty);
             s_cur_core->flop_is_fp[slot]     = is_fp ? 1 : 0;
             s_cur_core->flop_is_f32[slot]    = ty_is_f32(pty) ? 1 : 0;
-            cf_flop_count(s_cur_core, is_fp);
+            if (!ty_is_quad(pty)) cf_flop_count(s_cur_core, is_fp);
 
             LocalVar *lv = &s_locals[s_local_count++];
             lv->name = fb->param_names[p];
@@ -7531,7 +7587,11 @@ void cf_synth_program(void) {
             lv->scope_depth = 0;
             lv->global_idx  = -1;
 
-            if (atomic_object(pty) || is_escaped_name(lv->name) || ty_is_struct(pty)) {
+            if (ty_is_quad(pty)) {
+                lv->on_stack = 1;
+                lv->stack_off = reserve_local_storage(pty, 0);
+                s_cur_core->quad_param_off[p] = lv->stack_off;
+            } else if (atomic_object(pty) || is_escaped_name(lv->name) || ty_is_struct(pty)) {
                 /* Struct params are passed as the address of the caller's object;
                  * give the callee its own memory copy so field access and writes
                  * are safe and identical to pass-by-value semantics. */
@@ -7575,6 +7635,11 @@ void cf_synth_program(void) {
             g_cf.nodes[g_cf.node_count - 1].op != OP_RET) {
             if (s_cur_core->ret_type.base == TY_VOID && s_cur_core->ret_type.ptr_depth == 0) {
                 emit_node(OP_RET, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+            } else if (ty_is_quad(s_cur_core->ret_type)) {
+                CType type = s_cur_core->ret_type;
+                uint16_t zero = quad_result_slot(type);
+                emit_zero_stack_bytes((uint32_t)g_cf.nodes[zero].imm, 16);
+                emit_node(OP_RET, 0, ARG_QUAD, zero, WIRE_NONE, WIRE_NONE, 0);
             } else {
                 uint16_t z = ty_is_f32(s_cur_core->ret_type) ? emit_const_f32(0.0f)
                            : (ty_is_float(s_cur_core->ret_type) ? emit_const_f64(0) : emit_const_int(0));

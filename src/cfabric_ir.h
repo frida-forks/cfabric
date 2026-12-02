@@ -67,6 +67,15 @@
 #else
 #define CF_ABI_DARWIN 0
 #endif
+
+#if defined(__linux__) && defined(__aarch64__) && __LDBL_MANT_DIG__ == 113
+#define CF_NATIVE_ARM_QUAD 1
+#else
+#define CF_NATIVE_ARM_QUAD 0
+#endif
+
+#define TOKEN_FLOAT128 2
+#define ARG_QUAD 0x80u
 /* RV64 bare-metal fixed layout (see src/bm_rv64.c) */
 #define BM_RV64_BASE        0x80000000ULL  /* 512-byte M-mode boot stub */
 #define BM_RV64_DISPATCH    0x80000200ULL  /* SMP dispatcher window (512 B) */
@@ -138,7 +147,7 @@ typedef struct {
 enum TokKind {
     TOK_EOF = 0,
     TOK_INT,          /* val = int64 value, len = suffix flags (1=U, 2=L/LL) */
-    TOK_FLOAT,        /* val = f64 bits, len = 1 if 'f' suffix (f32) else 0 */
+    TOK_FLOAT,        /* val = f64 bits, or string-pool offset for TOKEN_FLOAT128 */
     TOK_CHAR,         /* val = char byte */
     TOK_STR,          /* val = offset into g_cf.str_pool, len = byte length (excl NUL) */
     TOK_IDENT,        /* val = offset into g_cf.pp_buf, len = ident len */
@@ -471,6 +480,7 @@ enum BaseType {
     TY_U64,
     TY_F32,
     TY_F64,
+    TY_F128,
     TY_STRUCT_BASE = 16   /* 16 .. 16 + MAX_STRUCTS - 1 */
 };
 
@@ -503,6 +513,9 @@ static inline bool ty_is_float(CType t) {
 }
 static inline bool ty_is_f32(CType t) {
     return t.ptr_depth == 0 && !t.is_array && t.base == TY_F32;
+}
+static inline bool ty_is_quad(CType t) {
+    return t.ptr_depth == 0 && !t.is_array && t.base == TY_F128;
 }
 static inline bool ty_is_ptr_or_arr(CType t) {
     return t.ptr_depth > 0 || t.is_array != 0;
@@ -603,6 +616,7 @@ typedef struct {
     uint8_t  label_addresses;
     uint8_t  visibility;
     uint32_t local_mem_bytes;  /* Stack bytes for &local, local arrays & structs */
+    uint32_t quad_param_off[16];
     uint32_t jit_offset;       /* Byte offset of prologue in jit_buf */
     uint32_t body_offset;      /* Byte offset right after prologue for tail-call */
     /* Per-slot FP/F32 metadata & PnR-assigned Flip-Flop physical locations */
@@ -718,6 +732,19 @@ static inline uint32_t cf_global_definition(uint32_t id) {
 
 static inline bool cf_preemptible_function(const IPCore *core) {
     return (g_cf.cli_flags & CLI_HOSTED_OBJ) && !core->is_static && core->visibility <= VIS_DEFAULT;
+}
+
+static inline bool cf_uses_arm_quad(void) {
+    return CF_NATIVE_ARM_QUAD && g_cf.target_arch == ARCH_ARM64 &&
+           !(g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
+}
+
+static inline bool cf_core_has_quad_abi(const IPCore *core) {
+    if (ty_is_quad(core->ret_type)) return true;
+    for (uint8_t p = 0; p < core->num_params; p++) {
+        if (ty_is_quad(core->param_types[p])) return true;
+    }
+    return false;
 }
 
 /* --- Cross-Module Pipeline Entry Points --- */

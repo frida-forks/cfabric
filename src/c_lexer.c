@@ -2351,6 +2351,17 @@ void cf_lex_and_preprocess(const char *src) {
                 }
             }
             if (is_float) {
+                if ((*p == 'l' || *p == 'L') && cf_uses_arm_quad()) {
+                    if (g_cf.str_used + sizeof(long double) > STR_POOL_SIZE)
+                        cf_die((int)line, "floating literal pool overflow");
+                    long double value = strtold(st, NULL);
+                    uint32_t offset = g_cf.str_used;
+                    memcpy(g_cf.str_pool + offset, &value, sizeof(value));
+                    g_cf.str_used += sizeof(value);
+                    emit_tok(TOK_FLOAT, TOKEN_FLOAT128, line, offset);
+                    p++;
+                    continue;
+                }
                 uint16_t is_f32 = 0;
                 double dv = strtod(st, NULL);
                 if (*p == 'f' || *p == 'F') {

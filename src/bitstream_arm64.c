@@ -483,6 +483,37 @@ static void emit_arm_atomic(const Node *n) {
     store_int_dst(n, dest);
 }
 
+static bool a_arg_stacked(const Node *arg) {
+    return (arg->aux & ~ARG_QUAD) >= 8u || (CF_ABI_DARWIN && arg->next != 0xffffu);
+}
+
+static uint32_t a_arg_stack_align(const Node *arg, uint32_t offset) {
+    return arg->aux & ARG_QUAD ? (offset + 15u) & ~15u : offset;
+}
+
+static uint32_t a_arg_address(const Node *arg, uint32_t argument_area) {
+    const Node *source = &g_cf.nodes[arg->in0];
+    if (source->reg != REG_SPILLED) return source->reg;
+    a_ldr_sp_x(8, argument_area + s_spill_base + (uint32_t)source->next * 8u);
+    return 8;
+}
+
+static void a_store_call_result(const Node *call) {
+    if (call->in2 != WIRE_NONE) {
+        const Node *slot = &g_cf.nodes[call->in2];
+        if (slot->op != OP_STACK_ADDR) cf_die(0, "invalid long double result slot");
+        a_vmem_op(true, 0, 31, WIRE_NONE, (int32_t)s_local_mem_base + slot->imm);
+    } else if (call->flags & FLAG_FLOAT) {
+        uint32_t dest = dst_fp_reg(call, 0);
+        a_fmov_reg(dest, 0, (call->flags & FLAG_F32) != 0);
+        store_fp_dst(call, dest);
+    } else if (call->reg != REG_NONE) {
+        uint32_t dest = dst_int_reg(call, 8);
+        a_mov_reg(dest, 0);
+        store_int_dst(call, dest);
+    }
+}
+
 static void emit_one_core_arm64(IPCore *core) {
     core->jit_offset = s_off;
 
@@ -490,7 +521,7 @@ static void emit_one_core_arm64(IPCore *core) {
     if (core->uses_va_start) {
         uint32_t gp = 0, fp = 0;
         for (uint8_t p = 0; p < core->num_params; p++) {
-            if (core->flop_is_fp[p]) fp++;
+            if (core->flop_is_fp[p] || ty_is_quad(core->param_types[p])) fp++;
             else gp++;
         }
         va_gprs = gp < 8 ? 8 - gp : 0;
@@ -561,7 +592,16 @@ static void emit_one_core_arm64(IPCore *core) {
     uint32_t int_arg = 0, fp_arg = 0, stack_param = args_off;
     for (uint8_t p = 0; p < core->num_params; p++) {
         uint8_t phys = core->flop_phys[p];
-        if (core->flop_is_fp[p]) {
+        if (ty_is_quad(core->param_types[p])) {
+            uint32_t source = fp_arg++;
+            if (source >= 8u) {
+                source = 0;
+                stack_param = (stack_param + 15u) & ~15u;
+                a_vmem_op(false, source, 31, WIRE_NONE, (int32_t)stack_param);
+                stack_param += 16;
+            }
+            a_vmem_op(true, source, 31, WIRE_NONE, (int32_t)(s_local_mem_base + core->quad_param_off[p]));
+        } else if (core->flop_is_fp[p]) {
             uint32_t sreg = (fp_arg < 8u) ? fp_arg : 0u;
             bool on_stk = (fp_arg >= 8u);
             if (on_stk) { a_ldr_sp_d(0, stack_param); stack_param += 8; sreg = 0; }
@@ -1281,21 +1321,31 @@ static void emit_one_core_arm64(IPCore *core) {
 
         /* --- Function Calls & Variadic Darwin/Linux ABI --- */
         case OP_ARG: {
-            uint32_t ridx = n->aux;
-            bool stacked = ridx >= 8u || (CF_ABI_DARWIN && n->next != 0xffffu);
-            if (stacked) {
+            uint32_t ridx = n->aux & ~ARG_QUAD;
+            bool quad = (n->aux & ARG_QUAD) != 0;
+            if (a_arg_stacked(n)) {
                 if (vararg_stack == 0) {
-                    uint32_t j = i, count = 0;
-                    while (j < core->end_node && g_cf.nodes[j].op == OP_ARG) {
-                        if (g_cf.nodes[j].aux >= 8u || (CF_ABI_DARWIN && g_cf.nodes[j].next != 0xffffu))
-                            count++;
-                        j++;
+                    uint32_t size = 0;
+                    for (uint32_t j = i; j < core->end_node && g_cf.nodes[j].op == OP_ARG; j++) {
+                        const Node *arg = &g_cf.nodes[j];
+                        if (a_arg_stacked(arg))
+                            size = a_arg_stack_align(arg, size) + ((arg->aux & ARG_QUAD) ? 16u : 8u);
                     }
-                    vararg_stack = (count * 8u + 15u) & ~15u;
+                    vararg_stack = (size + 15u) & ~15u;
                     a_sub_imm(31, 31, vararg_stack);
                     stack_arg_offset = 0;
                 }
-                Node *src = &g_cf.nodes[n->in0];
+                if (quad) {
+                    uint32_t address = a_arg_address(n, vararg_stack);
+                    stack_arg_offset = a_arg_stack_align(n, stack_arg_offset);
+                    for (uint32_t offset = 0; offset < 16; offset += 8) {
+                        emit_arm_mem_op(false, MEM_I64, 16, address, WIRE_NONE, 0, (int32_t)offset);
+                        a_str_sp_x(16, stack_arg_offset + offset);
+                    }
+                    stack_arg_offset += 16;
+                    break;
+                }
+                const Node *src = &g_cf.nodes[n->in0];
                 if (src->reg == REG_SPILLED) {
                     a_ldr_sp_x(8, vararg_stack + s_spill_base + (uint32_t)src->next * 8u);
                     a_str_sp_x(8, stack_arg_offset);
@@ -1307,8 +1357,10 @@ static void emit_one_core_arm64(IPCore *core) {
                 stack_arg_offset += 8;
                 break;
             }
-            if (is_fp) {
-                Node *src = &g_cf.nodes[n->in0];
+            if (quad) {
+                a_vmem_op(false, ridx, a_arg_address(n, vararg_stack), WIRE_NONE, 0);
+            } else if (is_fp) {
+                const Node *src = &g_cf.nodes[n->in0];
                 if (src->reg == REG_SPILLED) {
                     a_ldr_sp_d(ridx, vararg_stack + s_spill_base + (uint32_t)src->next * 8u);
                 } else {
@@ -1333,15 +1385,7 @@ static void emit_one_core_arm64(IPCore *core) {
                 emit32(0x94000000u); /* bl #0 */
             }
             if (vararg_stack > 0) { a_add_imm(31, 31, vararg_stack); vararg_stack = 0; }
-            if (is_fp) {
-                uint32_t dd = dst_fp_reg(n, 0);
-                a_fmov_reg(dd, 0, is_f32);
-                store_fp_dst(n, dd);
-            } else if (n->reg != REG_NONE) {
-                uint32_t rd = dst_int_reg(n, 8);
-                a_mov_reg(rd, 0);
-                store_int_dst(n, rd);
-            }
+            a_store_call_result(n);
             break;
         }
         case OP_CORE_TAIL: {
@@ -1375,15 +1419,7 @@ static void emit_one_core_arm64(IPCore *core) {
             }
             emit32(0xD63F0200u); /* blr x16 */
             if (vararg_stack > 0) { a_add_imm(31, 31, vararg_stack); vararg_stack = 0; }
-            if (is_fp) {
-                uint32_t dd = dst_fp_reg(n, 0);
-                a_fmov_reg(dd, 0, is_f32);
-                store_fp_dst(n, dd);
-            } else if (n->reg != REG_NONE) {
-                uint32_t rd = dst_int_reg(n, 8);
-                a_mov_reg(rd, 0);
-                store_int_dst(n, rd);
-            }
+            a_store_call_result(n);
             break;
         }
         case OP_CALL_IND: {
@@ -1395,21 +1431,15 @@ static void emit_one_core_arm64(IPCore *core) {
             }
             emit32(0xD63F0000u | (17u << 5)); /* blr x17 */
             if (vararg_stack > 0) { a_add_imm(31, 31, vararg_stack); vararg_stack = 0; }
-            if (is_fp) {
-                uint32_t dd = dst_fp_reg(n, 0);
-                a_fmov_reg(dd, 0, is_f32);
-                store_fp_dst(n, dd);
-            } else if (n->reg != REG_NONE) {
-                uint32_t rd = dst_int_reg(n, 8);
-                a_mov_reg(rd, 0);
-                store_int_dst(n, rd);
-            }
+            a_store_call_result(n);
             break;
         }
 
         case OP_RET: {
             if (n->in0 != WIRE_NONE) {
-                if (is_fp) {
+                if (n->aux & ARG_QUAD) {
+                    a_vmem_op(false, 0, load_int_op(n->in0, 8), WIRE_NONE, 0);
+                } else if (is_fp) {
                     uint32_t dn = load_fp_op(n->in0, 0);
                     a_fmov_reg(0, dn, is_f32);
                 } else {
