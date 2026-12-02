@@ -1049,6 +1049,7 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern int abs(int);\n"
                 "extern long long llabs(long long);\n"
                 "extern void qsort(void *, size_t, size_t, int (*)(const void *, const void *));\n"
+                "extern void *bsearch(const void *, const void *, size_t, size_t, int (*)(const void *, const void *));\n"
                 "extern int system(const char *);\n"
                 "extern int mkdir(const char *, unsigned int);\n"
             );
