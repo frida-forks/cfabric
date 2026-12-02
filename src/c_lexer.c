@@ -177,7 +177,7 @@ static void macro_index_insert(uint32_t idx) {
     s_macro_next[idx] = s_macro_head[b];
     s_macro_head[b] = (int32_t)idx + 1;
 }
-static uint8_t  s_vhdr_seen[25]; /* prevent duplicate virtual header injection */
+static uint8_t  s_vhdr_seen[26]; /* prevent duplicate virtual header injection */
 
 /* ---- pp_buf line -> original source line ----------------------------------
  * The preprocessor inlines #include bodies and virtual <stdio.h>-style headers
@@ -627,6 +627,14 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern void *stderr;\n"
             );
         }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("wchar.h"))) {
+        if (!s_vhdr_seen[25]) {
+            s_vhdr_seen[25] = 1;
+            pp_emit_str(
+                "extern size_t wcslen(const wchar_t *);\n"
+                "extern int wcscmp(const wchar_t *, const wchar_t *);\n"
+            );
+        }
     } else if (cf_str_eq(hdr, CF_STR_LIT("stdlib.h"))) {
         if (!s_vhdr_seen[3]) {
             s_vhdr_seen[3] = 1;
@@ -639,6 +647,8 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern void free(void *);\n"
                 "extern char *getenv(const char *);\n"
                 "extern int mkstemp(char *);\n"
+                "extern size_t mbstowcs(wchar_t *, const char *, size_t);\n"
+                "extern size_t wcstombs(char *, const wchar_t *, size_t);\n"
                 "extern int atoi(const char *);\n"
                 "extern long atol(const char *);\n"
                 "extern long long atoll(const char *);\n"

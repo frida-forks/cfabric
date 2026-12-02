@@ -28,6 +28,7 @@ CF = os.path.join(ROOT, "cfabric")
 SOURCE = r"""
 #include <stdio.h>
 #include <stdlib.h>
+#include <wchar.h>
 #include <string.h>
 #include <inttypes.h>
 #include <dirent.h>
@@ -87,6 +88,11 @@ static void deep(int n) { if (n == 0) longjmp(g_jb, 77); deep(n - 1); }
 
 int main(void) {
     if (!stdin) return 1;
+    wchar_t wide[5];
+    char narrow[5];
+    if (mbstowcs(wide, "abcd", 5) != 4 || wcslen(wide) != 4 ||
+        wcstombs(narrow, wide, 5) != 4 || strcmp(narrow, "abcd")) return 1;
+    printf("wchar_t=%zu/%zu %d\n", sizeof(wchar_t), _Alignof(wchar_t), (wchar_t)-1 > 0);
 #if defined(__CFABRIC__) && defined(__aarch64__)
     if (check_atomics()) return 1;
 #endif

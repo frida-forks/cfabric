@@ -6652,6 +6652,8 @@ static void register_builtin_typedefs(void) {
     add_typedef(CF_STR_LIT("uint64_t"),  make_type(TY_U64));
     add_typedef(CF_STR_LIT("size_t"),    make_type(TY_U64));
     add_typedef(CF_STR_LIT("ssize_t"),   make_type(TY_I64));
+    add_typedef(CF_STR_LIT("wchar_t"), make_type(sizeof(wchar_t) == 2
+        ? (WCHAR_MIN < 0 ? TY_I16 : TY_U16) : (WCHAR_MIN < 0 ? TY_I32 : TY_U32)));
     s_va_list_type = ptr_to(make_type(TY_I8));
     if (uses_arm_va_record()) {
         uint32_t id = g_cf.struct_count++;
