@@ -205,7 +205,7 @@ static void macro_index_insert(uint32_t idx) {
 }
 enum {
     VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_IOCTL, VH_GRP,
-    VH_NETDB, VH_NET_IF, VH_SIGSET, VH_POLL, VH_PTRACE, VH_UIO, VH_SHM, VH_COUNT
+    VH_NETDB, VH_NET_IF, VH_SIGSET, VH_POLL, VH_PTRACE, VH_UIO, VH_SHM, VH_XATTR, VH_COUNT
 };
 static uint8_t  s_vhdr_seen[VH_COUNT]; /* prevent duplicate virtual header injection */
 
@@ -1561,6 +1561,20 @@ static bool inject_virtual_header(CfStr hdr) {
             s_vhdr_seen[VH_SHM] = 1;
             pp_emit_str("extern void *shmat(int, const void *, int);\n"
                         "extern int shmdt(const void *);\n");
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("sys/xattr.h"))) {
+        if (!s_vhdr_seen[VH_XATTR]) {
+            s_vhdr_seen[VH_XATTR] = 1;
+            inject_sys_types();
+#ifdef __APPLE__
+            pp_emit_str("extern ssize_t listxattr(const char *, char *, size_t, int);\n"
+                        "extern ssize_t getxattr(const char *, const char *, void *, size_t, uint32_t, int);\n"
+                        "extern int setxattr(const char *, const char *, const void *, size_t, uint32_t, int);\n");
+#else
+            pp_emit_str("extern ssize_t listxattr(const char *, char *, size_t);\n"
+                        "extern ssize_t getxattr(const char *, const char *, void *, size_t);\n"
+                        "extern int setxattr(const char *, const char *, const void *, size_t, int);\n");
+#endif
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/ioctl.h"))) {
         if (!s_vhdr_seen[VH_IOCTL]) {
