@@ -3014,16 +3014,24 @@ uint32_t cf_store_literal(const void *data, size_t length) {
     return offset;
 }
 
+#define TOKEN_INITIAL_CAPACITY 4096u
+#define TOKEN_RESERVE_LIMIT 131072u
+static size_t s_token_capacity;
+
+static bool try_reserve_tokens(size_t capacity) {
+    Token *tokens = realloc(g_cf.tokens, capacity * sizeof(*tokens));
+    if (!tokens) return false;
+    g_cf.tokens = tokens;
+    s_token_capacity = capacity;
+    return true;
+}
+
 static void emit_tok(uint16_t kind, uint16_t len, uint32_t line, int64_t val) {
-    static size_t capacity;
-    if (g_cf.tok_count == capacity) {
-        size_t next = capacity ? capacity * 2 : 4096;
-        if (next < capacity || next > UINT32_MAX || next > SIZE_MAX / sizeof(Token))
+    if (g_cf.tok_count == s_token_capacity) {
+        size_t next = s_token_capacity ? s_token_capacity * 2 : TOKEN_INITIAL_CAPACITY;
+        if (next < s_token_capacity || next > UINT32_MAX || next > SIZE_MAX / sizeof(Token))
             cf_die((int)line, "token table overflow");
-        Token *tokens = realloc(g_cf.tokens, next * sizeof(*tokens));
-        if (!tokens) cf_die((int)line, "cannot grow token table");
-        g_cf.tokens = tokens;
-        capacity = next;
+        if (!try_reserve_tokens(next)) cf_die((int)line, "cannot grow token table");
     }
     Token *t = &g_cf.tokens[g_cf.tok_count++];
     t->kind = kind;
@@ -3247,6 +3255,12 @@ void cf_lex_and_preprocess(const char *src) {
     }
 
     /* Tokenize g_cf.pp_buf */
+    /* Estimate from the text already in memory. The cap bounds over-reservation
+     * for sparse input, and dense input can still grow as tokens are emitted. */
+    size_t estimated_tokens = s_pp_output.len / 2;
+    if (estimated_tokens > TOKEN_RESERVE_LIMIT) estimated_tokens = TOKEN_RESERVE_LIMIT;
+    if (estimated_tokens >= TOKEN_INITIAL_CAPACITY && estimated_tokens > s_token_capacity)
+        try_reserve_tokens(estimated_tokens);
     const char *base = g_cf.pp_buf;
     const char *p    = base;
     /* `nl` counts newlines consumed from pp_buf; `line` is the ORIGINAL source
