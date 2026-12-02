@@ -7,7 +7,7 @@ CFabric models C99 compilation as a 6-stage FPGA High-Level Synthesis (HLS) tool
 ```mermaid
 flowchart LR
     Src["C99 Source"] --> Lex["1. Preprocessor & Lexer (c_lexer.c)"]
-    Lex --> Synth["2. C99 Type & HLS Synthesizer (c_synth.c)"]
+    Lex --> Synth["2. C99 Type & HLS Synthesizer (c_decl.c, c_synth.c)"]
     Synth --> Opt["3. Logic Optimizer (opt.c)"]
     Opt --> PnR["4. Dual-Bank PnR (pnr.c)"]
     PnR --> Arm["5a. ARM64 Bitstream (bitstream_arm64.c)"]
@@ -26,8 +26,10 @@ flowchart LR
 | :--- | :--- |
 | `src/cfabric_ir.h` | Packed 16-byte `Node` IR, `Token`, `CType`, `IPCore`, and static `CFState g_cf` capacities. |
 | `src/runtime.c` | W^X executable slab (`MAP_JIT` on macOS ARM64; `mprotect` on Linux ARM64, x86-64 & RV64), 16 MB data arena, monotonic timer, `longjmp` error trapping, and `dlsym` + `cf_add_symbol()` resolver. |
-| `src/c_lexer.c` | Static-buffer preprocessor by default (`#define`, `#ifdef`, `#include "local.h"`, virtualized std headers), with opt-in heap growth, and C99 tokenizer (`tokens[131072]`). |
-| `src/c_synth.c` | Two-pass C99 frontend: `struct` layout/alignment, `typedef`/`enum` tables, mini `addr_taken` escape analysis, SSA Flip-Flop tracking, branchless `OP_MUX` synthesis, pointer scaling, and O(1) tail-call optimization. |
+| `src/c_lexer.c` | C99 tokenizer and preprocessor with static text buffers by default and opt-in heap growth. |
+| `src/c_virtual_headers.c` | Virtual standard and system headers with declarations derived from the host ABI. |
+| `src/c_decl.c` | Declaration parsing, type layout, typedefs, enums, and function parameter metadata. |
+| `src/c_synth.c` | Translation-unit orchestration, symbol resolution, escape analysis, and expression and statement lowering into IR. |
 | `src/opt.c` | 3-pass optimizer: copy bypass, constant folding, unsigned pow2 & odd-multiplier (`*3/*5/*9`) strength reduction, immediate ALU, fused compare-branch/MUX, memory base+offset folding, int+FP DSP slice fusion, and backwards DCE. |
 | `src/pnr.c` | ISA-parameterized Dual-Bank Linear-Scan allocator: pins integer & FP Flip-Flops with swap safety, coalesces single-use ALU destinations into Flip-Flops, and spills cross-call wires. |
 | `src/bitstream_arm64.c` | Direct 32-bit AArch64 encoder with native `d8..d31`/`s8..s31` FP ops, exact-width loads/stores, `madd`/`fmadd`/`csel`/`fcsel`, and Darwin stack-varargs / Linux AAPCS64 FFI. |
@@ -192,7 +194,7 @@ Doom's largest TU is a fraction of that.
 ## 8. Virtual headers
 
 Angle-bracket includes search `-I` directories before the virtual header table in
-`c_lexer.c`. Unknown names are ignored. Quoted includes look beside the including
+`c_virtual_headers.c`. Unknown names are ignored. Quoted includes look beside the including
 file first, then in the translation unit directory, the working directory, and
 the `-I` directories.
 

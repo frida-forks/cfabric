@@ -4,7 +4,7 @@
 CFabric has no stdlib implementation; it has two hand-maintained lists that
 must agree:
 
-  * the virtual headers emitted by src/c_lexer.c (extern declarations), and
+  * the virtual headers emitted by src/c_virtual_headers.c (extern declarations), and
   * the pre-bound dlsym-avoiding table in src/runtime.c.
 
 The getenv bug was exactly this drift: a libc function absent from the headers
@@ -35,8 +35,7 @@ INTRINSICS = {"sqrt", "sqrtf", "fabs", "fabsf", "floor", "floorf", "abs"}
 # declared in a source header the user can include: the auto-parallel runtime.
 RUNTIME_INTRINSICS = {"cf_run_parallel"}
 
-# Declared only inside c_lexer.c's #ifdef __APPLE__ blocks: they exist in the
-# Darwin virtual headers, which a Linux build does not emit.
+# Present only in the Darwin virtual headers.
 DARWIN_ONLY = {"__error", "mach_absolute_time", "mach_timebase_info",
                "pthread_jit_write_protect_np", "sys_icache_invalidate"}
 LINUX_ONLY = {"clock_nanosleep", "explicit_bzero", "malloc_usable_size", "ptrace",
@@ -52,11 +51,11 @@ def find_in(path, pattern):
 
 
 def declared_functions():
-    """extern declarations from the lexer's virtual-header strings."""
+    """Extern declarations from virtual-header strings."""
     names = {}
-    lexer = os.path.join(ROOT, "src", "c_lexer.c")
-    for lit in find_in(lexer, r'"extern[^"]*?"'):
-        # the lexer's declarations are C string literals: drop the trailing \n
+    headers = os.path.join(ROOT, "src", "c_virtual_headers.c")
+    for lit in find_in(headers, r'"extern[^"]*?"'):
+        # Drop the escaped newline from each C string literal.
         decl = lit.strip('"').replace("\\n", "").strip().rstrip(";")
         # Function prototypes *and* extern variables (stdout, stderr, errno):
         # both are part of the host surface and must be declared.

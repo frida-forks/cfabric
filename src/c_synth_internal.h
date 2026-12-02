@@ -1,0 +1,139 @@
+#ifndef CFABRIC_C_SYNTH_INTERNAL_H
+#define CFABRIC_C_SYNTH_INTERNAL_H
+
+#include "cfabric_ir.h"
+
+#include <string.h>
+
+typedef enum {
+    SYM_TYPEDEF, SYM_STRUCT, SYM_ENUM, SYM_GLOBAL, SYM_CORE, SYM_EXTERN, SYM_COUNT
+} SymKind;
+
+typedef struct {
+    uint8_t alignment;
+    uint8_t visibility;
+    bool packed;
+    bool no_inline;
+} DeclAttributes;
+
+/* Interfaces shared by the declaration parser and expression/body lowering. */
+extern uint32_t cf_token_pos;
+
+static inline bool is_anonymous_member(const StructField *field) {
+    return !field->name.len && ty_is_struct(field->type);
+}
+
+void cf_decl_reset(void);
+void cf_synth_add_symbol(SymKind kind, uint32_t id, CfStr name);
+void cf_synth_add_enum(CfStr name, int64_t value);
+int cf_synth_find_symbol(SymKind kind, CfStr name);
+int cf_synth_find_local(CfStr name);
+int64_t cf_parse_const_expr(void);
+
+CType cf_ptr_to(CType type);
+CType cf_deref_type(CType type);
+void cf_decl_apply_dims(CType *type, uint32_t length);
+void cf_decl_add_typedef(CfStr name, CType type);
+uint32_t cf_required_alignment(CType type);
+uint8_t cf_merge_visibility(uint8_t old, uint8_t next);
+void cf_parse_gnu_attributes(DeclAttributes *attrs);
+bool cf_is_type_start(uint32_t pos);
+CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAttributes *attrs);
+CType cf_parse_type_name(void);
+CfStr cf_parse_declarator_name(void);
+void cf_parse_pointer_stars(CType *type);
+void cf_parse_array_dimensions(CType *type, bool parameter);
+FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names);
+bool cf_try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, CType *out_ty);
+void cf_parse_typedef_decl(void);
+uint32_t cf_decl_alloc_record(void);
+
+uint32_t cf_reserve_param_types(uint8_t count);
+uint32_t cf_save_body_params(const CfStr *names, uint8_t count);
+uint16_t cf_register_fn_sig(FnSig sig);
+
+static inline Token *cur_tok(void) { return &g_cf.tokens[cf_token_pos]; }
+static inline uint16_t peek_kind(void) { return g_cf.tokens[cf_token_pos].kind; }
+static inline uint32_t cur_line(void) { return g_cf.tokens[cf_token_pos].line; }
+
+static inline CfStr tok_text(const Token *t) {
+    return cf_str(g_cf.pp_buf + t->val, t->len);
+}
+
+static inline CfStr tok_name(const Token *t) {
+    if (t->len >= CF_IDENT_SIZE) cf_die((int)t->line, "identifier exceeds %d bytes", CF_IDENT_SIZE - 1);
+    return tok_text(t);
+}
+
+static inline bool tok_is_ident_eq(const Token *t, CfStr name) {
+    return t->kind == TOK_IDENT && cf_str_eq(tok_text(t), name);
+}
+
+static inline void expect_tok(uint16_t kind, const char *what) {
+    if (peek_kind() != kind) {
+        cf_die((int)cur_line(), "expected %s", what);
+    }
+    cf_token_pos++;
+}
+
+static inline CType make_type(uint16_t base) {
+    CType t;
+    memset(&t, 0, sizeof(t));
+    t.base = base;
+    return t;
+}
+
+static inline bool atomic_object(CType type) {
+    return (!type.is_array || type.ptr_to_arr) && type.atomic_level == type.ptr_depth + 1;
+}
+
+static inline void qualify_atomic(CType *type) {
+    if (type->atomic_level || type->is_array ||
+        (!type->ptr_depth && (type->base == TY_VOID || type->base >= TY_F32)))
+        cf_die((int)cur_line(), "_Atomic requires a single qualifier on an integer or pointer type");
+    if (g_cf.target_arch != ARCH_ARM64 || (g_cf.cli_flags & CLI_VERILOG))
+        cf_die((int)cur_line(), "atomic objects currently require ARM64");
+    type->atomic_level = type->ptr_depth + 1;
+}
+
+static inline CType addr_of_type(CType t) {
+    if (t.ptr_depth == UINT8_MAX || (t.is_array && t.ptr_to_arr == 15))
+        cf_die((int)cur_line(), "pointer nesting is too deep");
+    t.ptr_depth++;
+    if (t.is_array) t.ptr_to_arr++;
+    return t;
+}
+
+static inline bool is_attribute(const Token *tok) {
+    if (tok->kind != TOK_IDENT) return false;
+    switch (tok->len) {
+    case sizeof("__attribute__") - 1:
+        return memcmp(tok_text(tok).ptr, "__attribute__", sizeof("__attribute__") - 1) == 0;
+    case sizeof("__attribute") - 1:
+        return memcmp(tok_text(tok).ptr, "__attribute", sizeof("__attribute") - 1) == 0;
+    default:
+        return false;
+    }
+}
+
+static inline void parse_attributes(DeclAttributes *attrs) {
+    if (is_attribute(cur_tok())) cf_parse_gnu_attributes(attrs);
+}
+
+static inline bool is_type_qualifier(uint16_t kind) {
+    return kind == TOK_KW_CONST || kind == TOK_KW_RESTRICT || kind == TOK_KW_VOLATILE;
+}
+
+static inline bool is_function_type(CType type) {
+    return type.fn_sig && !type.ptr_depth;
+}
+
+static inline bool is_fn_ptr_declarator(void) {
+    return peek_kind() == TOK_LPAREN && g_cf.tokens[cf_token_pos + 1].kind == TOK_STAR;
+}
+
+static inline CType parse_type_spec(bool *out_is_extern, bool *out_is_static) {
+    return cf_parse_type_spec_attrs(out_is_extern, out_is_static, NULL);
+}
+
+#endif

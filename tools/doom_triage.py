@@ -75,10 +75,10 @@ def declared_libc_names():
     Anything a TU imports beyond these is a symbol another translation unit
     would have to provide, i.e. a linker dependency rather than libc.
     """
-    lexer = os.path.join(ROOT, "src", "c_lexer.c")
+    headers = os.path.join(ROOT, "src", "c_virtual_headers.c")
     names = set()
     try:
-        text = open(lexer, errors="ignore").read()
+        text = open(headers, errors="ignore").read()
     except OSError:
         return names
     for decl in re.findall(r'"extern[^"]*"', text):

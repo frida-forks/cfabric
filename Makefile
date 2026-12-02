@@ -10,7 +10,9 @@ CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Iinclude -MMD -MP
 
 CORE_SRCS := src/runtime.c \
              src/link_api.c \
+             src/c_virtual_headers.c \
              src/c_lexer.c \
+             src/c_decl.c \
              src/c_synth.c \
              src/opt.c \
              src/pnr.c \

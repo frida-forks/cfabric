@@ -10,7 +10,7 @@
  *   - Tail-call optimization (OP_CORE_TAIL), libc FFI (OP_EXTERN_CALL),
  *     hardware math (sqrt/fabs/floor/abs) & bare-metal MMIO intrinsics
  * ============================================================================ */
-#include "cfabric_ir.h"
+#include "c_synth_internal.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -63,20 +63,16 @@ typedef struct {
     CType    type;
 } LVal;
 
-static CType       s_typedefs[MAX_TYPEDEFS];
-static uint32_t     s_typedef_count;
 static CType        s_va_list_type;
 static uint32_t     s_enum_count;
 static FuncBodyInfo s_func_bodies[MAX_CORES];
 static uint32_t     s_func_body_count;
-static uint32_t     s_param_type_count, s_body_param_count;
-static size_t       s_param_type_capacity, s_body_param_capacity;
 static Node        *s_object_ir;
 static size_t       s_object_ir_used, s_object_ir_capacity;
 static uint32_t     s_object_ir_next;
 
 /* Per-function synthesis state */
-static uint32_t s_pos;
+uint32_t cf_token_pos;
 static int      s_cur_core_id;
 static IPCore  *s_cur_core;
 static LocalVar s_locals[MAX_LOCALS];
@@ -128,173 +124,6 @@ const GlobalInit *cf_global_initializers(uint32_t *count) {
 /* ============================================================================
  * Token & Type Utilities
  * ============================================================================ */
-static inline Token *cur_tok(void) { return &g_cf.tokens[s_pos]; }
-static inline uint16_t peek_kind(void) { return g_cf.tokens[s_pos].kind; }
-static inline uint32_t cur_line(void) { return g_cf.tokens[s_pos].line; }
-
-static inline CfStr tok_text(const Token *t) {
-    return cf_str(g_cf.pp_buf + t->val, t->len);
-}
-
-static inline CfStr tok_name(const Token *t) {
-    if (t->len >= CF_IDENT_SIZE) cf_die((int)t->line, "identifier exceeds %d bytes", CF_IDENT_SIZE - 1);
-    return tok_text(t);
-}
-
-static bool tok_is_ident_eq(const Token *t, CfStr name) {
-    return t->kind == TOK_IDENT && cf_str_eq(tok_text(t), name);
-}
-
-static void expect_tok(uint16_t kind, const char *what) {
-    if (peek_kind() != kind) {
-        cf_die((int)cur_line(), "expected %s", what);
-    }
-    s_pos++;
-}
-
-static CType make_type(uint16_t base) {
-    CType t;
-    memset(&t, 0, sizeof(t));
-    t.base = base;
-    return t;
-}
-
-static bool atomic_object(CType type) {
-    return (!type.is_array || type.ptr_to_arr) && type.atomic_level == type.ptr_depth + 1;
-}
-
-static void qualify_atomic(CType *type) {
-    if (type->atomic_level || type->is_array ||
-        (!type->ptr_depth && (type->base == TY_VOID || type->base >= TY_F32)))
-        cf_die((int)cur_line(), "_Atomic requires a single qualifier on an integer or pointer type");
-    if (g_cf.target_arch != ARCH_ARM64 || (g_cf.cli_flags & CLI_VERILOG))
-        cf_die((int)cur_line(), "atomic objects currently require ARM64");
-    type->atomic_level = type->ptr_depth + 1;
-}
-
-typedef struct {
-    uint32_t length, next;
-} ArrayDimension;
-
-static ArrayDimension *s_array_shape;
-static uint32_t s_array_shapes;
-static size_t s_array_capacity;
-
-static uint32_t array_dimension(uint32_t length, uint32_t next) {
-    for (uint32_t i = 0; i < s_array_shapes; i++) {
-        if (s_array_shape[i].length == length && s_array_shape[i].next == next) return i + 1;
-    }
-    if (s_array_shapes == s_array_capacity) {
-        size_t capacity = s_array_capacity ? 2 * s_array_capacity : 32;
-        if (capacity > UINT32_MAX || capacity > SIZE_MAX / sizeof(*s_array_shape))
-            cf_die((int)cur_line(), "array shape table overflow");
-        ArrayDimension *shape = realloc(s_array_shape, capacity * sizeof(*shape));
-        if (!shape) cf_die((int)cur_line(), "cannot grow array shape table");
-        s_array_shape = shape;
-        s_array_capacity = capacity;
-    }
-    s_array_shape[s_array_shapes++] = (ArrayDimension){length, next};
-    return s_array_shapes;
-}
-
-static CType array_element(CType t) {
-    if (t.inner_shape) {
-        ArrayDimension dim = s_array_shape[t.inner_shape - 1];
-        t.array_len = dim.length;
-        t.inner_shape = dim.next;
-    } else {
-        t.is_array = 0;
-        t.array_len = 0;
-    }
-    return t;
-}
-
-static CType addr_of_type(CType t) {
-    if (t.ptr_depth == UINT8_MAX || (t.is_array && t.ptr_to_arr == 15))
-        cf_die((int)cur_line(), "pointer nesting is too deep");
-    t.ptr_depth++;
-    if (t.is_array) t.ptr_to_arr++;
-    return t;
-}
-
-/* Array decay yields a pointer to the element, which may itself be an array. */
-static CType ptr_to(CType t) {
-    return addr_of_type(t.is_array && !t.ptr_to_arr ? array_element(t) : t);
-}
-
-static CType deref_type(CType t) {
-    if (t.is_array && !t.ptr_to_arr) return array_element(t);
-    if (t.ptr_depth) {
-        if (atomic_object(t)) t.atomic_level = 0;
-        t.ptr_depth--;
-        if (t.ptr_to_arr) t.ptr_to_arr--;
-        return t;
-    }
-    cf_die((int)cur_line(), "cannot dereference non-pointer type");
-    return t;
-}
-
-static void decl_apply_dims(CType *ty, uint32_t length) {
-    if (ty->ptr_to_arr) cf_die((int)cur_line(), "array of pointers to arrays is unsupported");
-    if (ty->is_array) ty->inner_shape = array_dimension(ty->array_len, ty->inner_shape);
-    ty->is_array = 1;
-    ty->array_len = length;
-}
-
-uint32_t cf_type_align(CType t) {
-    if (t.is_array && t.ptr_to_arr) return 8;   /* T(*)[N] is a pointer */
-    if (t.is_array) {
-        CType elem = deref_type(t);
-        return cf_type_align(elem);
-    }
-    if (t.ptr_depth > 0) return 8;
-    if (t.alignment) return t.alignment;
-    switch (t.base) {
-    case TY_VOID: case TY_BOOL: case TY_I8: case TY_U8: return 1;
-    case TY_I16:  case TY_U16: return 2;
-    case TY_I32:  case TY_U32: case TY_F32: return 4;
-    case TY_I64:  case TY_U64: case TY_F64: return 8;
-    case TY_F128: return 16;
-    default:
-        if (t.base >= TY_STRUCT_BASE) {
-            uint32_t sid = (uint32_t)(t.base - TY_STRUCT_BASE);
-            if (sid < g_cf.struct_count && g_cf.structs[sid].align > 0) {
-                return g_cf.structs[sid].align;
-            }
-        }
-        return 8;
-    }
-}
-
-uint32_t cf_type_size(CType t) {
-    if (t.is_array && t.ptr_to_arr) return 8;   /* T(*)[N] is a pointer */
-    if (t.is_array) {
-        CType elem = deref_type(t);
-        /* 64-bit intermediate: `int big[0x40000000]` used to wrap to 0 in
-         * uint32_t arithmetic, which then passed the data-arena check and the
-         * stack-frame sizing, and the JIT'd program wrote straight past both. */
-        uint64_t total = (uint64_t)t.array_len * (uint64_t)cf_type_size(elem);
-        if (total > 0xFFFFFFFFu)
-            cf_die(0, "type is too large (%llu bytes)", (unsigned long long)total);
-        return (uint32_t)total;
-    }
-    if (t.ptr_depth > 0) return 8;
-    switch (t.base) {
-    case TY_VOID: return 1;
-    case TY_BOOL: case TY_I8: case TY_U8: return 1;
-    case TY_I16:  case TY_U16: return 2;
-    case TY_I32:  case TY_U32: case TY_F32: return 4;
-    case TY_I64:  case TY_U64: case TY_F64: return 8;
-    case TY_F128: return 16;
-    default:
-        if (t.base >= TY_STRUCT_BASE) {
-            uint32_t sid = (uint32_t)(t.base - TY_STRUCT_BASE);
-            if (sid < g_cf.struct_count) return g_cf.structs[sid].size;
-        }
-        return 8;
-    }
-}
-
 static uint8_t type_to_mem_kind(CType t) {
     if (t.ptr_depth > 0) return MEM_I64;
     switch (t.base) {
@@ -345,10 +174,6 @@ typedef struct {
     size_t capacity;
 } SymIndex;
 
-typedef enum {
-    SYM_TYPEDEF, SYM_STRUCT, SYM_ENUM, SYM_GLOBAL, SYM_CORE, SYM_EXTERN, SYM_COUNT
-} SymKind;
-
 static SymIndex s_symbols[SYM_COUNT];
 
 static void sym_index_clear_all(void) {
@@ -380,6 +205,14 @@ static SymEntry *sym_index_add(SymKind kind, uint32_t id, CfStr name) {
     return entry;
 }
 
+void cf_synth_add_symbol(SymKind kind, uint32_t id, CfStr name) {
+    sym_index_add(kind, id, name);
+}
+
+void cf_synth_add_enum(CfStr name, int64_t value) {
+    sym_index_add(SYM_ENUM, s_enum_count++, name)->enum_value = value;
+}
+
 static int find_symbol_in_bucket(SymKind kind, CfStr name, uint32_t bucket) {
     const SymIndex *ix = &s_symbols[kind];
     int found = -1;
@@ -390,7 +223,7 @@ static int find_symbol_in_bucket(SymKind kind, CfStr name, uint32_t bucket) {
     return found;
 }
 
-static int find_symbol(SymKind kind, CfStr name) {
+int cf_synth_find_symbol(SymKind kind, CfStr name) {
     return find_symbol_in_bucket(kind, name, cf_str_hash(name) & (SYM_HASH_BUCKETS - 1));
 }
 
@@ -398,25 +231,11 @@ static CfStr symbol_name(SymKind kind, uint32_t id) {
     return s_symbols[kind].entries[id].name;
 }
 
-static void add_typedef(CfStr name, CType t) {
-    int idx = find_symbol(SYM_TYPEDEF, name);
-    if (idx < 0) {
-        if (s_typedef_count >= MAX_TYPEDEFS) cf_die((int)cur_line(), "too many typedefs");
-        idx = (int)s_typedef_count++;
-        sym_index_add(SYM_TYPEDEF, idx, name);
-    }
-    s_typedefs[idx] = t;
-}
-
 typedef struct {
     const StructField *field;
     uint32_t offset;
     uint16_t index;
 } RecordMember;
-
-static bool is_anonymous_member(const StructField *field) {
-    return !field->name.len && ty_is_struct(field->type);
-}
 
 static RecordMember find_field(const StructDef *sd, CfStr name) {
     for (uint16_t i = 0; i < sd->num_fields; i++) {
@@ -437,7 +256,7 @@ static RecordMember require_field(const StructDef *sd, CfStr name) {
     return member;
 }
 
-static int find_local(CfStr name) {
+int cf_synth_find_local(CfStr name) {
     for (int i = (int)s_local_count - 1; i >= 0; i--) {
         if (cf_str_eq(s_locals[i].name, name)) return i;
     }
@@ -658,35 +477,7 @@ static CType usual_arith_type(CType a, CType b) {
 /* ============================================================================
  * Constant Expression Parser (Array Sizes, Enum Values, Case Labels, Globals)
  * ============================================================================ */
-static bool is_type_start(uint32_t pos);
-static bool is_type_qualifier(uint16_t kind);
-static void parse_typedef_decl(void);
-static CType parse_type_name(void);
-static int64_t parse_const_expr(void);
 
-static void parse_array_dimensions(CType *type, bool parameter) {
-    uint32_t lengths[64];
-    size_t count = 0;
-    while (peek_kind() == TOK_LBRACK) {
-        if (count == sizeof(lengths) / sizeof(*lengths))
-            cf_die((int)cur_line(), "too many array dimensions");
-        s_pos++;
-        bool minimum = false;
-        if (parameter && !count) {
-            while (is_type_qualifier(peek_kind()) || (!minimum && peek_kind() == TOK_KW_STATIC)) {
-                if (peek_kind() == TOK_KW_STATIC) minimum = true;
-                s_pos++;
-            }
-        }
-        if (minimum && peek_kind() == TOK_RBRACK)
-            cf_die((int)cur_line(), "static array parameter requires a bound");
-        if (count && peek_kind() == TOK_RBRACK)
-            cf_die((int)cur_line(), "only the outer array dimension can omit its size");
-        lengths[count++] = peek_kind() == TOK_RBRACK ? 0 : (uint32_t)parse_const_expr();
-        expect_tok(TOK_RBRACK, "']'");
-    }
-    while (count) decl_apply_dims(type, lengths[--count]);
-}
 static uint32_t parse_sizeof(void);
 static int binop_prec(uint16_t kind);
 
@@ -705,12 +496,12 @@ static uint32_t parse_subobject_offset(CType *type, bool first_member) {
     uint64_t offset = 0;
     for (;;) {
         if (first_member || peek_kind() == TOK_DOT) {
-            if (!first_member) s_pos++;
+            if (!first_member) cf_token_pos++;
             if (!ty_is_struct(*type) || !g_cf.structs[type->base - TY_STRUCT_BASE].defined)
                 cf_die((int)cur_line(), "member designator requires a complete struct or union");
             if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected member name");
             RecordMember member = require_field(&g_cf.structs[type->base - TY_STRUCT_BASE], tok_name(cur_tok()));
-            s_pos++;
+            cf_token_pos++;
             if (member.field->bit_size) cf_die((int)cur_line(), "bit-field has no addressable offset");
             offset += member.offset;
             *type = member.field->type;
@@ -718,11 +509,11 @@ static uint32_t parse_subobject_offset(CType *type, bool first_member) {
         } else if (peek_kind() == TOK_LBRACK) {
             if (!type->is_array || type->ptr_to_arr)
                 cf_die((int)cur_line(), "constant subscript requires an array object");
-            s_pos++;
-            int64_t index = parse_const_expr();
+            cf_token_pos++;
+            int64_t index = cf_parse_const_expr();
             expect_tok(TOK_RBRACK, "']' after constant subscript");
             if (index < 0 || index > UINT32_MAX) cf_die((int)cur_line(), "constant subscript out of range");
-            *type = deref_type(*type);
+            *type = cf_deref_type(*type);
             offset += (uint64_t)index * cf_type_size(*type);
         } else {
             return (uint32_t)offset;
@@ -732,25 +523,17 @@ static uint32_t parse_subobject_offset(CType *type, bool first_member) {
 }
 
 static uint32_t parse_offsetof_args(void) {
-    CType type = parse_type_name();
+    CType type = cf_parse_type_name();
     expect_tok(TOK_COMMA, "',' before offsetof member designator");
     uint32_t offset = parse_subobject_offset(&type, true);
     expect_tok(TOK_RPAREN, "')' after offsetof");
     return offset;
 }
 
-static uint32_t required_alignment(CType type) {
-    if ((type.is_array && !type.ptr_to_arr && !type.array_len) ||
-        (!type.ptr_depth && (type.base == TY_VOID ||
-         (type.base >= TY_STRUCT_BASE && !g_cf.structs[type.base - TY_STRUCT_BASE].defined))))
-        cf_die((int)cur_line(), "alignof requires a complete object type");
-    return cf_type_align(type);
-}
-
 static uint32_t parse_alignof(void) {
-    s_pos++;
+    cf_token_pos++;
     expect_tok(TOK_LPAREN, "'(' after alignof");
-    uint32_t align = required_alignment(parse_type_name());
+    uint32_t align = cf_required_alignment(cf_parse_type_name());
     expect_tok(TOK_RPAREN, "')' after alignof type name");
     return align;
 }
@@ -789,35 +572,35 @@ static ConstInt parse_const_primary(bool evaluate) {
     Token *t = cur_tok();
     CType int_type = make_type(TY_I32);
     switch (t->kind) {
-    case TOK_INT: s_pos++; return int_constant(t->val, int_literal_type(t));
-    case TOK_CHAR: s_pos++; return int_constant(t->val, int_type);
-    case TOK_KW_TRUE: s_pos++; return int_constant(1, int_type);
-    case TOK_KW_FALSE: case TOK_KW_NULL: s_pos++; return int_constant(0, int_type);
+    case TOK_INT: cf_token_pos++; return int_constant(t->val, int_literal_type(t));
+    case TOK_CHAR: cf_token_pos++; return int_constant(t->val, int_type);
+    case TOK_KW_TRUE: cf_token_pos++; return int_constant(1, int_type);
+    case TOK_KW_FALSE: case TOK_KW_NULL: cf_token_pos++; return int_constant(0, int_type);
     case TOK_KW_ALIGNOF: return int_constant(parse_alignof(), make_type(TY_U64));
     case TOK_KW_SIZEOF: return int_constant(parse_sizeof(), make_type(TY_U64));
     case TOK_FLOAT: {
-        s_pos++;
+        cf_token_pos++;
         return int_constant(evaluate ? (int64_t)token_float_value(t) : 0, make_type(TY_I64));
     }
     case TOK_IDENT: {
         CfStr name = tok_name(t);
         if (cf_str_eq(name, CF_STR_LIT("__builtin_offsetof"))) {
-            s_pos++;
+            cf_token_pos++;
             expect_tok(TOK_LPAREN, "'(' after offsetof");
             return int_constant(parse_offsetof_args(), make_type(TY_U64));
         }
-        int e = find_symbol(SYM_ENUM, name);
+        int e = cf_synth_find_symbol(SYM_ENUM, name);
         if (e >= 0) {
-            s_pos++;
+            cf_token_pos++;
             return (ConstInt){(uint64_t)s_symbols[SYM_ENUM].entries[e].enum_value, int_type};
         }
         cf_die((int)t->line, "non-constant identifier '%.*s' in constant expression", CF_STR_FMT(name));
         break;
     }
     case TOK_LPAREN: {
-        s_pos++;
-        if (is_type_start(s_pos)) {
-            CType type = parse_type_name();
+        cf_token_pos++;
+        if (cf_is_type_start(cf_token_pos)) {
+            CType type = cf_parse_type_name();
             expect_tok(TOK_RPAREN, "')'");
             return int_constant(parse_const_primary(evaluate).bits, type);
         }
@@ -826,7 +609,7 @@ static ConstInt parse_const_primary(bool evaluate) {
         return value;
     }
     case TOK_MINUS: case TOK_PLUS: case TOK_TILDE: case TOK_BANG: {
-        s_pos++;
+        cf_token_pos++;
         ConstInt value = parse_const_primary(evaluate);
         CType type = usual_arith_type(value.type, int_type);
         if (t->kind == TOK_BANG) return int_constant(!value.bits, int_type);
@@ -885,7 +668,7 @@ static ConstInt parse_const_prec(int min_prec, bool evaluate) {
         uint16_t op = peek_kind();
         int prec = binop_prec(op);
         if (prec < min_prec) return lhs;
-        s_pos++;
+        cf_token_pos++;
         bool eval_rhs = evaluate && (op != TOK_LAND || lhs.bits) && (op != TOK_LOR || !lhs.bits);
         lhs = const_binary(op, lhs, parse_const_prec(prec + 1, eval_rhs), evaluate);
     }
@@ -894,608 +677,20 @@ static ConstInt parse_const_prec(int min_prec, bool evaluate) {
 static ConstInt parse_const_cond(bool evaluate) {
     ConstInt condition = parse_const_prec(1, evaluate);
     if (peek_kind() != TOK_QUEST) return condition;
-    s_pos++;
+    cf_token_pos++;
     ConstInt yes = parse_const_cond(evaluate && condition.bits);
     expect_tok(TOK_COLON, "':' in constant conditional expression");
     ConstInt no = parse_const_cond(evaluate && !condition.bits);
     return int_constant(condition.bits ? yes.bits : no.bits, usual_arith_type(yes.type, no.type));
 }
 
-static int64_t parse_const_expr(void) {
+int64_t cf_parse_const_expr(void) {
     return (int64_t)parse_const_cond(true).bits;
 }
 
 /* ============================================================================
  * Type Specifier & Declarator Parsing
  * ============================================================================ */
-typedef struct {
-    uint8_t alignment;
-    uint8_t visibility;
-    bool packed;
-    bool no_inline;
-} DeclAttributes;
-
-static uint8_t merge_visibility(uint8_t old, uint8_t next) {
-    if (old && next && old != next) cf_die((int)cur_line(), "conflicting visibility attributes");
-    return next ? next : old;
-}
-
-static uint8_t parse_visibility(void) {
-    expect_tok(TOK_LPAREN, "'(' after visibility");
-    if (peek_kind() != TOK_STR) cf_die((int)cur_line(), "visibility expects a string");
-    CfStr name = cf_str(g_cf.str_pool + cur_tok()->val, cur_tok()->len);
-    s_pos++;
-    expect_tok(TOK_RPAREN, "')' after visibility");
-    if (cf_str_eq(name, CF_STR_LIT("default"))) return VIS_DEFAULT;
-    if (cf_str_eq(name, CF_STR_LIT("hidden"))) return VIS_HIDDEN;
-    if (cf_str_eq(name, CF_STR_LIT("protected"))) return VIS_PROTECTED;
-    if (cf_str_eq(name, CF_STR_LIT("internal"))) return VIS_INTERNAL;
-    cf_die((int)cur_line(), "unknown visibility '%.*s'", CF_STR_FMT(name));
-    return VIS_UNSET;
-}
-
-static inline bool is_attribute(const Token *tok) {
-    if (tok->kind != TOK_IDENT) return false;
-    switch (tok->len) {
-    case sizeof("__attribute__") - 1:
-        return memcmp(tok_text(tok).ptr, "__attribute__", sizeof("__attribute__") - 1) == 0;
-    case sizeof("__attribute") - 1:
-        return memcmp(tok_text(tok).ptr, "__attribute", sizeof("__attribute") - 1) == 0;
-    default:
-        return false;
-    }
-}
-
-static void parse_alignment_spec(DeclAttributes *attrs, bool standard) {
-    expect_tok(TOK_LPAREN, "'(' before alignment");
-    int64_t value = standard && is_type_start(s_pos) ? (int64_t)required_alignment(parse_type_name())
-                                                    : parse_const_expr();
-    expect_tok(TOK_RPAREN, "')' after alignment");
-    if (standard && value == 0) return;
-    if (value < 1 || value > 16 || (value & (value - 1)))
-        cf_die((int)cur_line(), "alignment must be a power of two from 1 to 16");
-    if (value > attrs->alignment) attrs->alignment = (uint8_t)value;
-}
-
-static void parse_gnu_attributes(DeclAttributes *attrs) {
-    do {
-        s_pos++;
-        expect_tok(TOK_LPAREN, "'(' after __attribute__");
-        expect_tok(TOK_LPAREN, "'(' before attribute list");
-        while (peek_kind() != TOK_RPAREN) {
-            if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected attribute name");
-            CfStr name = tok_name(cur_tok());
-            if (name.len > 4 && !memcmp(name.ptr, "__", 2) &&
-                !memcmp(name.ptr + name.len - 2, "__", 2))
-                name = cf_str(name.ptr + 2, name.len - 4);
-            s_pos++;
-            if (cf_str_eq(name, CF_STR_LIT("aligned")) && attrs) {
-                parse_alignment_spec(attrs, false);
-            } else if (cf_str_eq(name, CF_STR_LIT("packed")) && attrs) {
-                attrs->packed = true;
-            } else if (cf_str_eq(name, CF_STR_LIT("visibility")) && attrs) {
-                attrs->visibility = merge_visibility(attrs->visibility, parse_visibility());
-            } else if (cf_str_eq(name, CF_STR_LIT("noinline"))) {
-                if (attrs) attrs->no_inline = true;
-            } else if (cf_str_eq(name, CF_STR_LIT("unused")) ||
-                       cf_str_eq(name, CF_STR_LIT("deprecated")) ||
-                       cf_str_eq(name, CF_STR_LIT("warn_unused_result")) ||
-                       cf_str_eq(name, CF_STR_LIT("format")) ||
-                       cf_str_eq(name, CF_STR_LIT("nonnull")) ||
-                       cf_str_eq(name, CF_STR_LIT("nothrow")) ||
-                       cf_str_eq(name, CF_STR_LIT("malloc")) ||
-                       cf_str_eq(name, CF_STR_LIT("alloc_size")) ||
-                       cf_str_eq(name, CF_STR_LIT("pure"))) {
-                /* CFabric does not use these diagnostic and optimization annotations. */
-                if (peek_kind() == TOK_LPAREN) {
-                    unsigned depth = 1;
-                    s_pos++;
-                    while (depth) {
-                        uint16_t k = peek_kind();
-                        if (k == TOK_EOF) cf_die((int)cur_line(), "unterminated attribute arguments");
-                        if (k == TOK_LPAREN) depth++;
-                        else if (k == TOK_RPAREN) depth--;
-                        s_pos++;
-                    }
-                }
-            } else {
-                cf_die((int)cur_line(), "unsupported declaration attribute '%.*s'", CF_STR_FMT(name));
-            }
-            if (peek_kind() != TOK_COMMA) break;
-            s_pos++;
-        }
-        expect_tok(TOK_RPAREN, "')' after attribute list");
-        expect_tok(TOK_RPAREN, "')' after __attribute__");
-    } while (is_attribute(cur_tok()));
-}
-
-static inline void parse_attributes(DeclAttributes *attrs) {
-    if (is_attribute(cur_tok())) parse_gnu_attributes(attrs);
-}
-
-static bool is_type_start(uint32_t pos) {
-    uint16_t k = g_cf.tokens[pos].kind;
-    switch (k) {
-    case TOK_KW_VOID: case TOK_KW_BOOL: case TOK_KW_CHAR: case TOK_KW_SHORT:
-    case TOK_KW_INT: case TOK_KW_LONG: case TOK_KW_SIGNED: case TOK_KW_UNSIGNED:
-    case TOK_KW_FLOAT: case TOK_KW_DOUBLE: case TOK_KW_STRUCT: case TOK_KW_UNION:
-    case TOK_KW_ENUM: case TOK_KW_CONST: case TOK_KW_STATIC: case TOK_KW_EXTERN:
-    case TOK_KW_INLINE: case TOK_KW_RESTRICT: case TOK_KW_VOLATILE:
-    case TOK_KW_REGISTER: case TOK_KW_ATOMIC: case TOK_KW_ALIGNAS:
-        return true;
-    case TOK_IDENT: {
-        CfStr name = tok_name(&g_cf.tokens[pos]);
-        return is_attribute(&g_cf.tokens[pos]) ||
-               (find_local(name) < 0 && find_symbol(SYM_TYPEDEF, name) >= 0);
-    }
-    default:
-        return false;
-    }
-}
-
-static CType parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAttributes *attrs);
-
-static CType parse_type_spec(bool *out_is_extern, bool *out_is_static) {
-    return parse_type_spec_attrs(out_is_extern, out_is_static, NULL);
-}
-
-static bool is_type_qualifier(uint16_t kind) {
-    return kind == TOK_KW_CONST || kind == TOK_KW_RESTRICT || kind == TOK_KW_VOLATILE;
-}
-
-static void parse_pointer_stars(CType *type) {
-    while (peek_kind() == TOK_STAR) {
-        s_pos++;
-        *type = addr_of_type(*type);
-        while (is_type_qualifier(peek_kind()) || peek_kind() == TOK_KW_ATOMIC) {
-            if (peek_kind() == TOK_KW_ATOMIC) qualify_atomic(type);
-            s_pos++;
-        }
-        parse_attributes(NULL);
-    }
-}
-
-static void *grow_param_pool(void *entries, size_t *capacity, size_t needed, size_t entry_size) {
-    size_t next = *capacity ? *capacity * 2 : 256;
-    if (next < needed) next = needed;
-    if (next > SIZE_MAX / entry_size) cf_die((int)cur_line(), "function parameter table overflow");
-    void *grown = realloc(entries, next * entry_size);
-    if (!grown) cf_die((int)cur_line(), "cannot grow function parameter table");
-    *capacity = next;
-    return grown;
-}
-
-static uint32_t reserve_param_types(uint8_t count) {
-    uint32_t offset = s_param_type_count;
-    if (count > UINT32_MAX - offset) cf_die((int)cur_line(), "function parameter table overflow");
-    uint32_t needed = offset + count;
-    if (needed > s_param_type_capacity) {
-        g_cf.param_types = grow_param_pool(g_cf.param_types, &s_param_type_capacity,
-                                         needed, sizeof(*g_cf.param_types));
-    }
-    s_param_type_count = needed;
-    return offset;
-}
-
-static uint32_t save_body_params(const CfStr *names, uint8_t count) {
-    uint32_t offset = s_body_param_count;
-    /* At most MAX_CORES functions with MAX_CALL_ARGS parameters per unit. */
-    uint32_t needed = offset + count;
-    if (needed > s_body_param_capacity) {
-        g_cf.body_params = grow_param_pool(g_cf.body_params, &s_body_param_capacity,
-                                         needed, sizeof(*g_cf.body_params));
-    }
-    for (uint8_t i = 0; i < count; i++) {
-        g_cf.body_params[offset + i] = (FunctionParam){.name = names[i]};
-    }
-    s_body_param_count = needed;
-    return offset;
-}
-
-static uint16_t register_fn_sig(FnSig sig) {
-    for (uint32_t i = 0; i < g_cf.fn_sig_count; i++) {
-        const FnSig *entry = &g_cf.fn_sigs[i];
-        if (entry->num_params == sig.num_params && entry->is_variadic == sig.is_variadic &&
-            memcmp(&entry->ret_type, &sig.ret_type, sizeof(CType)) == 0 &&
-            (!sig.num_params || entry->param_offset == sig.param_offset ||
-             memcmp(g_cf.param_types + entry->param_offset, g_cf.param_types + sig.param_offset,
-                    sig.num_params * sizeof(CType)) == 0)) {
-            return (uint16_t)(i + 1);
-        }
-    }
-    static uint32_t capacity;
-    if (g_cf.fn_sig_count == capacity) {
-        if (capacity == UINT16_MAX) cf_die((int)cur_line(), "too many function pointer signatures");
-        uint32_t next = capacity ? capacity * 2 : 64;
-        if (next > UINT16_MAX) next = UINT16_MAX;
-        FnSig *signatures = realloc(g_cf.fn_sigs, next * sizeof(*signatures));
-        if (!signatures) cf_die((int)cur_line(), "cannot grow function signature table");
-        g_cf.fn_sigs = signatures;
-        capacity = next;
-    }
-    uint32_t id = g_cf.fn_sig_count++;
-    g_cf.fn_sigs[id] = sig;
-    return (uint16_t)(id + 1);
-}
-
-static bool is_fn_ptr_declarator(void) {
-    return peek_kind() == TOK_LPAREN && g_cf.tokens[s_pos + 1].kind == TOK_STAR;
-}
-
-static bool try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, CType *out_ty);
-
-static bool is_function_type(CType type) {
-    return type.fn_sig && !type.ptr_depth;
-}
-
-static CfStr parse_declarator_name(void) {
-    uint32_t first = s_pos;
-    while (peek_kind() == TOK_LPAREN) s_pos++;
-    uint32_t parens = s_pos - first;
-    if (peek_kind() != TOK_IDENT) {
-        s_pos = first;
-        return (CfStr){0};
-    }
-    CfStr name = tok_name(cur_tok());
-    s_pos++;
-    while (parens--) expect_tok(TOK_RPAREN, "')' after declarator name");
-    return name;
-}
-
-static FnSig parse_fn_parameters(CType ret_ty, CfStr *names) {
-    if (is_function_type(ret_ty)) {
-        if (peek_kind() != TOK_SEMI)
-            cf_die((int)cur_line(), "function type alias is only allowed in a function declaration");
-        return g_cf.fn_sigs[ret_ty.fn_sig - 1];
-    }
-    expect_tok(TOK_LPAREN, "'(' before parameters");
-    FnSig sig = {.ret_type = ret_ty};
-    CType params[MAX_CALL_ARGS];
-    if (peek_kind() == TOK_KW_VOID && g_cf.tokens[s_pos + 1].kind == TOK_RPAREN) {
-        s_pos++;
-    } else if (peek_kind() != TOK_RPAREN) {
-        for (;;) {
-            if (peek_kind() == TOK_ELLIPSIS) { sig.is_variadic = 1; s_pos++; break; }
-            if (sig.num_params == MAX_CALL_ARGS)
-                cf_die((int)cur_line(), "too many parameters (max %d)", MAX_CALL_ARGS);
-            CType pt = parse_type_spec(NULL, NULL);
-            parse_pointer_stars(&pt);
-            CfStr name = {0};
-            CType fnptr;
-            if (try_parse_fn_ptr_decl(pt, &name, &fnptr)) {
-                pt = fnptr;
-            } else {
-                name = parse_declarator_name();
-                parse_array_dimensions(&pt, true);
-                if (pt.is_array && !pt.ptr_to_arr) {
-                    pt = ptr_to(pt);
-                } else if (is_function_type(pt)) {
-                    pt.ptr_depth++;
-                }
-            }
-            parse_attributes(NULL);
-            if (names) names[sig.num_params] = name;
-            params[sig.num_params++] = pt;
-            if (peek_kind() != TOK_COMMA) break;
-            s_pos++;
-        }
-    }
-    expect_tok(TOK_RPAREN, "')' after parameter list");
-    if (sig.num_params) {
-        sig.param_offset = reserve_param_types(sig.num_params);
-        memcpy(g_cf.param_types + sig.param_offset, params, sig.num_params * sizeof(params[0]));
-    }
-    return sig;
-}
-
-/* Parses `(*[name][ [N] ])(param_types...)` after return type specifier + return stars */
-static bool try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, CType *out_ty) {
-    if (!is_fn_ptr_declarator()) return false;
-    s_pos += 2;
-    unsigned pointers = 1;
-    while (is_type_qualifier(peek_kind()) || peek_kind() == TOK_STAR) {
-        if (peek_kind() == TOK_STAR) pointers++;
-        s_pos++;
-    }
-    if (out_name) *out_name = (CfStr){0};
-    if (peek_kind() == TOK_IDENT) {
-        if (out_name) *out_name = tok_name(cur_tok());
-        s_pos++;
-    }
-    CType ft = make_type(TY_VOID);
-    parse_array_dimensions(&ft, false);
-    expect_tok(TOK_RPAREN, "')' in function pointer declarator");
-    if (!ft.is_array && peek_kind() == TOK_LBRACK) {
-        CType at = ret_ty;
-        parse_array_dimensions(&at, false);
-        while (pointers--) at = addr_of_type(at);
-        *out_ty = at;
-        return true;
-    }
-    FnSig sig = parse_fn_parameters(ret_ty, NULL);
-    if (pointers > UINT8_MAX) cf_die((int)cur_line(), "pointer nesting is too deep");
-    ft.ptr_depth = (uint8_t)pointers;
-    ft.fn_sig = register_fn_sig(sig);
-    *out_ty = ft;
-    return true;
-}
-
-static uint32_t alloc_record(void) {
-    if (g_cf.struct_count >= MAX_STRUCTS) cf_die((int)cur_line(), "too many structs/unions");
-    uint32_t id = g_cf.struct_count++;
-    StructDef *record = &g_cf.structs[id];
-    /* Reuse the backing storage when compiling the next translation unit. */
-    *record = (StructDef){.fields = record->fields, .field_capacity = record->field_capacity};
-    return id;
-}
-
-static void add_record_field(StructDef *record, StructField field) {
-    if (record->num_fields == record->field_capacity) {
-        if (record->num_fields == UINT16_MAX) cf_die((int)cur_line(), "too many struct/union fields");
-        uint32_t capacity = record->field_capacity ? 2u * record->field_capacity : 8u;
-        if (capacity > UINT16_MAX) capacity = UINT16_MAX;
-        StructField *fields = realloc(record->fields, capacity * sizeof(*fields));
-        if (!fields) cf_die((int)cur_line(), "cannot grow struct/union fields");
-        record->fields = fields;
-        record->field_capacity = (uint16_t)capacity;
-    }
-    record->fields[record->num_fields++] = field;
-}
-
-static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
-    StructDef *sd = &g_cf.structs[sid];
-    sd->num_fields = 0;
-    sd->size  = 0;
-    bool have_named = false;
-
-    expect_tok(TOK_LBRACE, "'{' in struct/union");
-    while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-        DeclAttributes declaration = {0};
-        CType fbase = parse_type_spec_attrs(NULL, NULL, &declaration);
-        for (;;) {
-            CType ft = fbase;
-            parse_pointer_stars(&ft);
-            CfStr fname = {0};
-            bool flexible = false;
-            if (is_fn_ptr_declarator()) {
-                CType fpt;
-                try_parse_fn_ptr_decl(ft, &fname, &fpt);
-                ft = fpt;
-            } else if (peek_kind() == TOK_IDENT) {
-                fname = tok_name(cur_tok());
-                s_pos++;
-                flexible = peek_kind() == TOK_LBRACK && g_cf.tokens[s_pos + 1].kind == TOK_RBRACK;
-                parse_array_dimensions(&ft, false);
-            }
-            uint8_t bit_size = 0;
-            if (peek_kind() == TOK_COLON) {
-                s_pos++;
-                if (atomic_object(ft) || ty_is_ptr_or_arr(ft) || ty_is_struct(ft) ||
-                    ty_is_float(ft) || ft.base == TY_VOID)
-                    cf_die((int)cur_line(), "bit-field requires an integer type");
-                int64_t width = parse_const_expr();
-                if (width < 0 || width > (ft.base == TY_BOOL ? 1 : (int64_t)cf_type_size(ft) * 8) ||
-                    (!width && fname.len))
-                    cf_die((int)cur_line(), "invalid bit-field width %lld", (long long)width);
-                bit_size = (uint8_t)(width + 1);
-            } else if (!fname.len) {
-                if (!ty_is_struct(ft) || !g_cf.structs[ft.base - TY_STRUCT_BASE].defined ||
-                    strncmp(g_cf.structs[ft.base - TY_STRUCT_BASE].name, "__anon_", 7))
-                    cf_die((int)cur_line(), "expected struct/union field name");
-            }
-            DeclAttributes field = declaration;
-            parse_attributes(&field);
-            if (flexible && (is_union || !have_named || peek_kind() != TOK_SEMI ||
-                             g_cf.tokens[s_pos + 1].kind != TOK_RBRACE))
-                cf_die((int)cur_line(), "flexible array must be the last member of a struct with another named member");
-            if (fname.len || ty_is_struct(ft)) have_named = true;
-            add_record_field(sd, (StructField){
-                .name = fname, .type = ft, .alignment = field.alignment, .packed = field.packed,
-                .bit_size = bit_size,
-            });
-
-            if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
-            break;
-        }
-        expect_tok(TOK_SEMI, "';' after struct/union field");
-    }
-    expect_tok(TOK_RBRACE, "'}' after struct/union body");
-    parse_attributes(&attrs);
-
-    uint64_t bits = 0;
-    bool align_unnamed = g_cf.target_arch == ARCH_ARM64 && !CF_ABI_DARWIN;
-    sd->align = attrs.alignment ? attrs.alignment : 1;
-    for (uint16_t i = 0; i < sd->num_fields; i++) {
-        StructField *field = &sd->fields[i];
-        bool packed = attrs.packed || field->packed;
-        uint32_t align = packed ? 1 : cf_type_align(field->type);
-        if (field->alignment > align) align = field->alignment;
-        if (atomic_object(field->type) && align < cf_type_align(field->type))
-            cf_die((int)cur_line(), "atomic field requires natural alignment");
-        uint64_t field_bits = (uint64_t)cf_type_size(field->type) * 8;
-        uint64_t start = is_union ? 0 : bits;
-        uint32_t align_bits = align * 8;
-        if (field->name.len || is_anonymous_member(field) || align_unnamed) {
-            if (align > sd->align) sd->align = align;
-        }
-        if (field->bit_size) {
-            unsigned width = field->bit_size - 1;
-            if (!width) align_bits = cf_type_align(field->type) * 8;
-            if (!width || field->alignment || (!packed && (start % align_bits) + width > field_bits))
-                start = (start + align_bits - 1) & ~((uint64_t)align_bits - 1);
-            if (!is_union || packed || !width) field_bits = width;
-        } else {
-            start = (start + align_bits - 1) & ~((uint64_t)align_bits - 1);
-        }
-        field->offset = (uint32_t)(start / 8);
-        field->bit_shift = (uint8_t)(start % 8);
-        uint64_t end = start + field_bits;
-        if (is_union) {
-            if (end > bits) bits = end;
-        } else {
-            bits = end;
-        }
-    }
-    uint64_t size = ((bits + 7) / 8 + sd->align - 1) & ~((uint64_t)sd->align - 1);
-    if (size > UINT32_MAX) cf_die((int)cur_line(), "record type is too large");
-    sd->size = (uint32_t)size;
-    if (sd->size == 0) sd->size = 1;
-    sd->is_union = is_union;
-    sd->defined = 1;
-}
-
-static void parse_enum_body(void) {
-    expect_tok(TOK_LBRACE, "'{' in enum");
-    int64_t next_val = 0;
-    while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
-        /* `true`, `false` and `NULL` are lexed as keywords, but C allows them
-         * as ordinary identifiers -- real code does `enum { false, true }`
-         * (Doom's doomtype.h does exactly that). Accept them as constant
-         * names; the keyword's val/len still point at the source text. */
-        uint16_t nk = peek_kind();
-        if (nk != TOK_IDENT && nk != TOK_KW_TRUE && nk != TOK_KW_FALSE && nk != TOK_KW_NULL)
-            cf_die((int)cur_line(), "expected enum constant");
-        CfStr ename = tok_name(cur_tok());
-        s_pos++;
-        if (peek_kind() == TOK_ASSIGN) {
-            s_pos++;
-            next_val = parse_const_expr();
-        }
-        sym_index_add(SYM_ENUM, s_enum_count++, ename)->enum_value = next_val++;
-        if (peek_kind() == TOK_COMMA) s_pos++;
-    }
-    expect_tok(TOK_RBRACE, "'}' after enum");
-}
-
-static CType parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAttributes *attrs) {
-    if (out_is_extern) *out_is_extern = false;
-    if (out_is_static) *out_is_static = false;
-
-    bool is_unsigned = false;
-    int  long_cnt = 0;
-    bool is_short = false, is_char = false;
-    bool is_void = false, is_bool = false, is_float = false, is_double = false;
-    bool got_base = false, named_type = false, atomic = false;
-    CType res;
-
-    for (;;) {
-        parse_attributes(attrs);
-        uint16_t k = peek_kind();
-        if (is_type_qualifier(k) || k == TOK_KW_INLINE || k == TOK_KW_REGISTER) {
-            s_pos++;
-            continue;
-        }
-        if (k == TOK_KW_EXTERN) { if (out_is_extern) *out_is_extern = true; s_pos++; continue; }
-        if (k == TOK_KW_STATIC) { if (out_is_static) *out_is_static = true; s_pos++; continue; }
-        if (k == TOK_KW_ALIGNAS) {
-            if (!attrs) cf_die((int)cur_line(), "_Alignas requires an object declaration");
-            s_pos++;
-            parse_alignment_spec(attrs, true);
-            continue;
-        }
-        if (k == TOK_KW_ATOMIC) {
-            s_pos++;
-            if (peek_kind() == TOK_LPAREN && !got_base && !named_type) {
-                s_pos++;
-                res = parse_type_name();
-                expect_tok(TOK_RPAREN, "')' after _Atomic type");
-                named_type = true;
-            }
-            atomic = true;
-            continue;
-        }
-        if (named_type) break;
-        if (k == TOK_KW_UNSIGNED) { is_unsigned = true; got_base = true; s_pos++; continue; }
-        if (k == TOK_KW_SIGNED || k == TOK_KW_INT) { got_base = true; s_pos++; continue; }
-        if (k == TOK_KW_SHORT)    { is_short    = true; got_base = true; s_pos++; continue; }
-        if (k == TOK_KW_LONG)     { long_cnt++;         got_base = true; s_pos++; continue; }
-        if (k == TOK_KW_CHAR)     { is_char     = true; got_base = true; s_pos++; continue; }
-        if (k == TOK_KW_VOID)     { is_void     = true; got_base = true; s_pos++; continue; }
-        if (k == TOK_KW_BOOL)     { is_bool     = true; got_base = true; s_pos++; continue; }
-        if (k == TOK_KW_FLOAT)    { is_float    = true; got_base = true; s_pos++; continue; }
-        if (k == TOK_KW_DOUBLE)   { is_double   = true; got_base = true; s_pos++; continue; }
-
-        if ((k == TOK_KW_STRUCT || k == TOK_KW_UNION) && !got_base) {
-            bool is_union = (k == TOK_KW_UNION);
-            s_pos++;
-            DeclAttributes record = {0};
-            parse_attributes(&record);
-            char anon_name[48];
-            CfStr sname;
-            if (peek_kind() == TOK_IDENT) {
-                sname = tok_name(cur_tok());
-                s_pos++;
-            } else {
-                int len = snprintf(anon_name, sizeof(anon_name),
-                                   is_union ? "__anon_union_%u" : "__anon_struct_%u", g_cf.struct_count);
-                sname = cf_str(anon_name, (size_t)len);
-            }
-            int sid = find_symbol(SYM_STRUCT, sname);
-            if (sid < 0) {
-                sid = (int)alloc_record();
-                sym_index_add(SYM_STRUCT, sid, cf_str_terminate(g_cf.structs[sid].name, sname));
-            }
-            if (peek_kind() == TOK_LBRACE) {
-                parse_struct_body(sid, is_union, record);
-            }
-            res = make_type((uint16_t)(TY_STRUCT_BASE + sid));
-            named_type = true;
-            continue;
-        }
-
-        if (k == TOK_KW_ENUM && !got_base) {
-            s_pos++;
-            if (peek_kind() == TOK_IDENT) s_pos++;
-            if (peek_kind() == TOK_LBRACE) parse_enum_body();
-            res = make_type(TY_I32);
-            named_type = true;
-            continue;
-        }
-
-        if (k == TOK_IDENT && !got_base) {
-            CfStr name = tok_name(cur_tok());
-            int td = find_symbol(SYM_TYPEDEF, name);
-            if (td >= 0) {
-                s_pos++;
-                res = s_typedefs[td];
-                named_type = true;
-                continue;
-            }
-        }
-        break;
-    }
-
-    if (named_type) {
-        if (atomic) qualify_atomic(&res);
-        return res;
-    }
-    if (!got_base) {
-        cf_die((int)cur_line(), "expected type specifier");
-    }
-    if (is_void)        res = make_type(TY_VOID);
-    else if (is_bool)   res = make_type(TY_BOOL);
-    else if (is_float)  res = make_type(TY_F32);
-    else if (is_double) res = make_type(long_cnt && cf_uses_arm_quad() ? TY_F128 : TY_F64);
-    else if (is_char)   res = make_type(is_unsigned ? TY_U8 : TY_I8);
-    else if (is_short)  res = make_type(is_unsigned ? TY_U16 : TY_I16);
-    else if (long_cnt >= 1) res = make_type(is_unsigned ? TY_U64 : TY_I64);
-    else                res = make_type(is_unsigned ? TY_U32 : TY_I32);
-    if (atomic) qualify_atomic(&res);
-    return res;
-}
-
-static CType parse_type_name(void) {
-    CType t = parse_type_spec(NULL, NULL);
-    parse_pointer_stars(&t);
-    if (is_fn_ptr_declarator()) {
-        CType fpt;
-        try_parse_fn_ptr_decl(t, NULL, &fpt);
-        return fpt;
-    }
-    parse_array_dimensions(&t, false);
-    return t;
-}
-
 /* ============================================================================
  * Expression & LValue Synthesis
  * ============================================================================ */
@@ -1596,7 +791,7 @@ static uint16_t emit_atomic(uint8_t op, CType type, uint16_t addr, uint16_t valu
 static uint16_t atomic_addend(CType type, ExprVal delta, bool subtract) {
     uint16_t step = coerce_wire(delta.wire, delta.type, type.ptr_depth ? make_type(TY_I64) : type);
     if (type.ptr_depth) {
-        uint32_t stride = cf_type_size(deref_type(type));
+        uint32_t stride = cf_type_size(cf_deref_type(type));
         if (stride != 1)
             step = emit_node(OP_MUL, FLAG_PURE, 0, step, emit_const_int(stride), WIRE_NONE, 0);
     }
@@ -1710,13 +905,13 @@ static ExprVal lval_to_rval(LVal lv) {
         return ev;
     }
     if ((lv.type.is_array && !lv.type.ptr_to_arr) || ty_is_struct(lv.type)) {
-        /* Array objects decay to address (ptr_to keeps the row shape for 2-D
+        /* Array objects decay to address (cf_ptr_to keeps the row shape for 2-D
          * arrays: T[M][N] decays to T(*)[N], so a second subscript chains
          * through it); structs pass around by address internally. A pointer to
          * array (ptr_to_arr) is an ordinary 8-byte pointer value, loaded. */
         ev.wire = lval_address(lv);
         if (lv.type.is_array) {
-            ev.type = ptr_to(lv.type);
+            ev.type = cf_ptr_to(lv.type);
         }
         return ev;
     }
@@ -1734,14 +929,14 @@ static CType fn_ptr_type_for_core(int cid) {
     const IPCore *c = &g_cf.cores[cid];
     FnSig sig = {.ret_type = c->ret_type, .param_offset = c->param_offset,
                  .num_params = c->num_params, .is_variadic = c->is_variadic};
-    return (CType){.base = TY_VOID, .ptr_depth = 1, .fn_sig = register_fn_sig(sig)};
+    return (CType){.base = TY_VOID, .ptr_depth = 1, .fn_sig = cf_register_fn_sig(sig)};
 }
 
 static CType fn_ptr_type_for_extern(int eid) {
     const ExternFn *ef = &g_cf.externs[eid];
     FnSig sig = {.ret_type = ef->ret_type, .param_offset = ef->param_offset,
                  .num_params = ef->num_params, .is_variadic = ef->is_variadic};
-    return (CType){.base = TY_VOID, .ptr_depth = 1, .fn_sig = register_fn_sig(sig)};
+    return (CType){.base = TY_VOID, .ptr_depth = 1, .fn_sig = cf_register_fn_sig(sig)};
 }
 
 /* C99 requires an argument count that exactly matches the prototype.  A
@@ -1816,7 +1011,7 @@ static uint16_t quad_result_slot(CType type) {
 
 static uint16_t quad_libcall(const char *symbol, CType result, const ExprVal *args, uint8_t count) {
     CfStr name = cf_str_cstr(symbol);
-    int id = find_symbol(SYM_EXTERN, name);
+    int id = cf_synth_find_symbol(SYM_EXTERN, name);
     if (id < 0) {
         if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
         id = (int)g_cf.extern_count++;
@@ -1825,7 +1020,7 @@ static uint16_t quad_libcall(const char *symbol, CType result, const ExprVal *ar
         sym_index_add(SYM_EXTERN, id, cf_str_terminate(fn->name, name));
         fn->ret_type = result;
         fn->num_params = count;
-        fn->param_offset = reserve_param_types(count);
+        fn->param_offset = cf_reserve_param_types(count);
         for (uint8_t i = 0; i < count; i++) g_cf.param_types[fn->param_offset + i] = args[i].type;
     }
     uint16_t quad = quad_result_slot(result);
@@ -1936,7 +1131,7 @@ static ExprVal synth_indirect_call(ExprVal fn_ev, uint32_t line) {
         for (;;) {
             if (nargs >= MAX_CALL_ARGS) cf_die((int)line, "too many call arguments (max %d)", MAX_CALL_ARGS);
             args[nargs++] = synth_assign();
-            if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
+            if (peek_kind() == TOK_COMMA) { cf_token_pos++; continue; }
             break;
         }
     }
@@ -1988,7 +1183,7 @@ static LVal function_name_literal(void) {
     uint16_t addr = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
                               (int32_t)(*saved - 1));
     CType array = make_type(TY_I8);
-    decl_apply_dims(&array, len);
+    cf_decl_apply_dims(&array, len);
     return (LVal){LV_MEM, 0, addr, WIRE_NONE, 0, 0, array};
 }
 
@@ -2004,7 +1199,7 @@ static uint32_t paren_group_close(uint32_t lp) {
 }
 
 static bool is_compound_literal(uint32_t pos) {
-    if (g_cf.tokens[pos].kind != TOK_LPAREN || !is_type_start(pos + 1)) return false;
+    if (g_cf.tokens[pos].kind != TOK_LPAREN || !cf_is_type_start(pos + 1)) return false;
     uint32_t close = paren_group_close(pos);
     return close && g_cf.tokens[close + 1].kind == TOK_LBRACE;
 }
@@ -2013,10 +1208,10 @@ static bool is_compound_literal(uint32_t pos) {
  * Subscripts and grouped bases can contain arbitrary expressions. */
 static bool paren_group_is_lvalue(uint32_t lp) {
     uint32_t p = lp + 1;
-    if (p >= g_cf.tok_count || is_type_start(p)) return false;
+    if (p >= g_cf.tok_count || cf_is_type_start(p)) return false;
     bool dereference = g_cf.tokens[p].kind == TOK_STAR;
     while (g_cf.tokens[p].kind == TOK_STAR) p++;
-    while (dereference && g_cf.tokens[p].kind == TOK_LPAREN && is_type_start(p + 1)) {
+    while (dereference && g_cf.tokens[p].kind == TOK_LPAREN && cf_is_type_start(p + 1)) {
         uint32_t close = paren_group_close(p);
         if (!close) return false;
         p = close + 1;
@@ -2028,7 +1223,7 @@ static bool paren_group_is_lvalue(uint32_t lp) {
     } else if (g_cf.tokens[p].kind == TOK_LPAREN) {
         uint32_t close = paren_group_close(p);
         if (!close) return false;
-        bool cast = is_type_start(p + 1) && g_cf.tokens[close + 1].kind != TOK_LBRACE;
+        bool cast = cf_is_type_start(p + 1) && g_cf.tokens[close + 1].kind != TOK_LBRACE;
         if (cast && !dereference) return false;
         lvalue = !cast && (dereference || paren_group_is_lvalue(p));
         p = close + 1;
@@ -2077,9 +1272,9 @@ static ExprVal synth_paren_lvalue(LVal *out_lv) {
 
     ExprVal ev;
     if (peek_kind() == TOK_STAR) {
-        s_pos++;
+        cf_token_pos++;
         ExprVal p = synth_unary();
-        CType dt = deref_type(p.type);
+        CType dt = cf_deref_type(p.type);
         if (p.type.fn_sig > 0 && !p.type.is_array) {
             ev = p;                                  /* (*fp) == fp */
         } else {
@@ -2114,27 +1309,27 @@ static ExprVal synth_postfix(LVal *out_lv) {
     lv.idx_wire = WIRE_NONE;
 
     if (t->kind == TOK_INT) {
-        s_pos++;
+        cf_token_pos++;
         ev.wire = emit_const_int(t->val);
         ev.type = int_literal_type(t);
     } else if (t->kind == TOK_CHAR) {
-        s_pos++;
+        cf_token_pos++;
         ev.wire = emit_const_int(t->val);
         ev.type = make_type(TY_I32);
     } else if (t->kind == TOK_KW_TRUE) {
-        s_pos++;
+        cf_token_pos++;
         ev.wire = emit_const_int(1);
         ev.type = make_type(TY_BOOL);
     } else if (t->kind == TOK_KW_FALSE) {
-        s_pos++;
+        cf_token_pos++;
         ev.wire = emit_const_int(0);
         ev.type = make_type(TY_BOOL);
     } else if (t->kind == TOK_KW_NULL) {
-        s_pos++;
+        cf_token_pos++;
         ev.wire = emit_const_int(0);
-        ev.type = ptr_to(make_type(TY_VOID));
+        ev.type = cf_ptr_to(make_type(TY_VOID));
     } else if (t->kind == TOK_FLOAT) {
-        s_pos++;
+        cf_token_pos++;
         if (t->len == TOKEN_FLOAT128) {
             ev.wire = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)t->val);
             ev.type = make_type(TY_F128);
@@ -2148,40 +1343,40 @@ static ExprVal synth_postfix(LVal *out_lv) {
             ev.type = make_type(TY_F64);
         }
     } else if (t->kind == TOK_STR) {
-        s_pos++;
+        cf_token_pos++;
         uint16_t wire = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)t->val);
         CType type = make_type(TY_I8);
-        decl_apply_dims(&type, (uint32_t)t->len + 1);
+        cf_decl_apply_dims(&type, (uint32_t)t->len + 1);
         lv = (LVal){LV_MEM, 0, wire, WIRE_NONE, 0, 0, type};
     } else if (t->kind == TOK_LPAREN) {
         /* Keep the lvalue when a grouped operand is used by a mutating
          * postfix operator or when the caller requests it. */
-        uint32_t close = paren_group_close(s_pos);
-        if (g_cf.tokens[s_pos + 1].kind == TOK_LBRACE) {
-            s_pos++;
+        uint32_t close = paren_group_close(cf_token_pos);
+        if (g_cf.tokens[cf_token_pos + 1].kind == TOK_LBRACE) {
+            cf_token_pos++;
             synth_block(&ev);
             expect_tok(TOK_RPAREN, "')' after statement expression");
             if (ev.wire == WIRE_NONE) ev.wire = emit_const_int(0);
-        } else if (close && g_cf.tokens[close + 1].kind == TOK_LBRACE && is_type_start(s_pos + 1)) {
-            s_pos++;
-            CType type = parse_type_name();
+        } else if (close && g_cf.tokens[close + 1].kind == TOK_LBRACE && cf_is_type_start(cf_token_pos + 1)) {
+            cf_token_pos++;
+            CType type = cf_parse_type_name();
             expect_tok(TOK_RPAREN, "')' before compound literal initializer");
             lv = synth_compound_literal(type);
-        } else if (close && paren_group_is_lvalue(s_pos) &&
+        } else if (close && paren_group_is_lvalue(cf_token_pos) &&
             (out_lv || g_cf.tokens[close + 1].kind == TOK_INC ||
              g_cf.tokens[close + 1].kind == TOK_DEC)) {
             ev = synth_paren_lvalue(&lv);
         } else {
-            s_pos++;
+            cf_token_pos++;
             ev = synth_expr();
             expect_tok(TOK_RPAREN, "')'");
         }
     } else if (t->kind == TOK_IDENT) {
         CfStr name = tok_name(t);
         uint32_t line = t->line;
-        s_pos++;
+        cf_token_pos++;
 
-        int li = find_local(name);
+        int li = cf_synth_find_local(name);
         uint32_t bucket = li < 0 ? cf_str_hash(name) & (SYM_HASH_BUCKETS - 1) : 0;
         int gi = li < 0 ? find_symbol_in_bucket(SYM_GLOBAL, name, bucket) : -1;
         /* An `extern` *variable* of function-pointer type is not a function:
@@ -2275,12 +1470,12 @@ static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
     for (;;) {
         uint16_t k = peek_kind();
         if (k == TOK_LBRACK) {
-            s_pos++;
+            cf_token_pos++;
             ExprVal base_ev = (lv.kind != LV_NONE) ? lval_to_rval(lv) : ev;
             if (!ty_is_ptr_or_arr(base_ev.type)) {
                 cf_die((int)cur_line(), "subscripted value is not a pointer or array");
             }
-            CType elem_ty = deref_type(base_ev.type);
+            CType elem_ty = cf_deref_type(base_ev.type);
             ExprVal idx_ev = synth_expr();
             expect_tok(TOK_RBRACK, "']'");
             uint16_t idx_w = (idx_ev.type.ptr_depth == 0 && !idx_ev.type.is_array &&
@@ -2308,7 +1503,7 @@ static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
             continue;
         }
         if (k == TOK_DOT || k == TOK_ARROW) {
-            s_pos++;
+            cf_token_pos++;
             uint16_t base_addr;
             CType st_ty;
             if (k == TOK_DOT) {
@@ -2322,14 +1517,14 @@ static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
             } else {
                 ExprVal pev = (lv.kind != LV_NONE) ? lval_to_rval(lv) : ev;
                 base_addr = pev.wire;
-                st_ty = deref_type(pev.type);
+                st_ty = cf_deref_type(pev.type);
             }
             if (!ty_is_struct(st_ty)) {
                 cf_die((int)cur_line(), "member access on non-struct type");
             }
             if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected field name");
             CfStr fname = tok_name(cur_tok());
-            s_pos++;
+            cf_token_pos++;
 
             StructDef *sd = &g_cf.structs[st_ty.base - TY_STRUCT_BASE];
             RecordMember member = require_field(sd, fname);
@@ -2339,7 +1534,7 @@ static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
             continue;
         }
         if (k == TOK_INC || k == TOK_DEC) {
-            s_pos++;
+            cf_token_pos++;
             if (lv.kind == LV_NONE) cf_die((int)cur_line(), "lvalue required for postfix ++/--");
             if (atomic_object(lv.type)) {
                 ev = atomic_update(lv, (ExprVal){emit_const_int(1), make_type(TY_I32)}, k == TOK_DEC, false);
@@ -2358,7 +1553,7 @@ static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
                 next_w = emit_node(k == TOK_INC ? OP_FADD : OP_FSUB, FLAG_PURE | type_wire_flags(lv.type),
                                    0, old_v.wire, one, WIRE_NONE, 0);
             } else {
-                int64_t step = (lv.type.ptr_depth > 0) ? (int64_t)cf_type_size(deref_type(lv.type)) : 1;
+                int64_t step = (lv.type.ptr_depth > 0) ? (int64_t)cf_type_size(cf_deref_type(lv.type)) : 1;
                 uint16_t one = emit_const_int(step);
                 next_w = emit_node(k == TOK_INC ? OP_ADD : OP_SUB, FLAG_PURE, 0, old_v.wire, one, WIRE_NONE, 0);
                 if (lv.type.ptr_depth == 0 && lv.type.base != TY_I32 && lv.type.base != TY_I64 && lv.type.base != TY_U64) {
@@ -2447,9 +1642,9 @@ static uint16_t arm_va_arg_address(LVal lv, CType type) {
 static LVal synth_operand_lvalue(void) {
     LVal lv;
     if (peek_kind() == TOK_STAR) {
-        s_pos++;
+        cf_token_pos++;
         ExprVal pointer = synth_unary();
-        return (LVal){LV_MEM, 0, pointer.wire, WIRE_NONE, 0, 0, deref_type(pointer.type)};
+        return (LVal){LV_MEM, 0, pointer.wire, WIRE_NONE, 0, 0, cf_deref_type(pointer.type)};
     }
     synth_postfix(&lv);
     return lv;
@@ -2483,7 +1678,7 @@ static ExprVal synth_va_call(CfStr name, uint32_t line) {
             emit_mem_store(list, value);
     } else if (cf_str_eq(name, CF_STR_LIT("va_arg"))) {
         expect_tok(TOK_COMMA, "',' before the va_arg type");
-        CType type = parse_type_name();
+        CType type = cf_parse_type_name();
         expect_tok(TOK_RPAREN, "')' after va_arg");
         if (type.is_array || ty_is_struct(type) || (!type.ptr_depth && type.base == TY_VOID))
             cf_die((int)line, "va_arg requires a scalar type");
@@ -2517,7 +1712,7 @@ static int parse_atomic_order(uint8_t op, uint32_t line) {
 }
 
 static CType atomic_builtin_type(CType pointer, uint32_t line) {
-    CType type = deref_type(pointer);
+    CType type = cf_deref_type(pointer);
     if (g_cf.target_arch != ARCH_ARM64 || (g_cf.cli_flags & CLI_VERILOG) || type.is_array ||
         (!type.ptr_depth && (type.base == TY_VOID || type.base >= TY_F32)))
         cf_die((int)line, "atomic builtins require an ARM64 integer or pointer object");
@@ -2554,7 +1749,7 @@ static ExprVal synth_atomic_compare_exchange(uint32_t line) {
     CType type = atomic_builtin_type(pointer.type, line);
     expect_tok(TOK_COMMA, "',' before expected value pointer");
     ExprVal expected = synth_assign();
-    CType expected_type = deref_type(expected.type);
+    CType expected_type = cf_deref_type(expected.type);
     if (expected_type.base != type.base || expected_type.ptr_depth != type.ptr_depth || expected_type.is_array)
         cf_die((int)line, "expected value must point to the atomic object's value type");
     expect_tok(TOK_COMMA, "',' before desired value");
@@ -2620,7 +1815,7 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
     if (cf_str_eq(name, CF_STR_LIT("__builtin_expect"))) {
         ExprVal value = synth_assign();
         expect_tok(TOK_COMMA, "',' before the expected value");
-        (void)parse_const_expr();
+        (void)cf_parse_const_expr();
         expect_tok(TOK_RPAREN, "')'");
         /* CFabric currently has no branch probability hints. */
         CType type = make_type(TY_I64);
@@ -2797,7 +1992,7 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
         for (;;) {
             if (nargs >= MAX_CALL_ARGS) cf_die((int)line, "too many call arguments (max %d)", MAX_CALL_ARGS);
             args[nargs++] = synth_assign();
-            if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
+            if (peek_kind() == TOK_COMMA) { cf_token_pos++; continue; }
             break;
         }
     }
@@ -2887,11 +2082,11 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
 }
 
 static uint32_t parse_sizeof(void) {
-    s_pos++;
-    bool compound = is_compound_literal(s_pos);
-    if (!compound && peek_kind() == TOK_LPAREN && is_type_start(s_pos + 1)) {
-        s_pos++;
-        CType ty = parse_type_name();
+    cf_token_pos++;
+    bool compound = is_compound_literal(cf_token_pos);
+    if (!compound && peek_kind() == TOK_LPAREN && cf_is_type_start(cf_token_pos + 1)) {
+        cf_token_pos++;
+        CType ty = cf_parse_type_name();
         expect_tok(TOK_RPAREN, "')' after sizeof");
         return cf_type_size(ty);
     }
@@ -2905,12 +2100,12 @@ static uint32_t parse_sizeof(void) {
     }
     unsigned parens = 0;
     if (peek_kind() == TOK_LPAREN && !compound) {
-        uint32_t close = paren_group_close(s_pos);
-        s_pos++;
+        uint32_t close = paren_group_close(cf_token_pos);
+        cf_token_pos++;
         parens++;
-        while (close && peek_kind() == TOK_LPAREN && !is_type_start(s_pos + 1) &&
-               paren_group_close(s_pos) == close - 1) {
-            s_pos++;
+        while (close && peek_kind() == TOK_LPAREN && !cf_is_type_start(cf_token_pos + 1) &&
+               paren_group_close(cf_token_pos) == close - 1) {
+            cf_token_pos++;
             parens++;
             close--;
         }
@@ -2932,7 +2127,7 @@ static uint32_t parse_sizeof(void) {
     memcpy(save_vd, s_var_dirty, sizeof(save_vd));
     CType ty;
     uint16_t operand = peek_kind();
-    if (parens && !paren_group_is_lvalue(s_pos - 1) && !is_compound_literal(s_pos)) {
+    if (parens && !paren_group_is_lvalue(cf_token_pos - 1) && !is_compound_literal(cf_token_pos)) {
         ty = synth_expr().type;
     } else if (operand == TOK_STAR || operand == TOK_AMP || operand == TOK_LAND ||
                operand == TOK_PLUS || operand == TOK_MINUS || operand == TOK_BANG ||
@@ -2963,7 +2158,7 @@ static ExprVal synth_unary(void) {
     if (k == TOK_LAND) {
         uint32_t label = parse_label_address();
         return (ExprVal){emit_node(OP_LABEL_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE,
-                                  WIRE_NONE, (int32_t)label), ptr_to(make_type(TY_VOID))};
+                                  WIRE_NONE, (int32_t)label), cf_ptr_to(make_type(TY_VOID))};
     }
 
     if (k == TOK_KW_ALIGNOF) {
@@ -2972,9 +2167,9 @@ static ExprVal synth_unary(void) {
     }
 
     /* Cast: (Type)expr */
-    if (k == TOK_LPAREN && is_type_start(s_pos + 1)) {
-        s_pos++;
-        CType target = parse_type_name();
+    if (k == TOK_LPAREN && cf_is_type_start(cf_token_pos + 1)) {
+        cf_token_pos++;
+        CType target = cf_parse_type_name();
         expect_tok(TOK_RPAREN, "')' after cast");
         if (peek_kind() == TOK_LBRACE)
             return synth_postfix_tail(NULL, synth_compound_literal(target), (ExprVal){0});
@@ -2994,11 +2189,11 @@ static ExprVal synth_unary(void) {
     }
 
     if (k == TOK_PLUS) {
-        s_pos++;
+        cf_token_pos++;
         return synth_unary();
     }
     if (k == TOK_MINUS) {
-        s_pos++;
+        cf_token_pos++;
         ExprVal v = synth_unary();
         if (ty_is_quad(v.type)) {
             v.wire = quad_libcall("__negtf2", v.type, &v, 1);
@@ -3017,7 +2212,7 @@ static ExprVal synth_unary(void) {
         return r;
     }
     if (k == TOK_TILDE) {
-        s_pos++;
+        cf_token_pos++;
         ExprVal v = synth_unary();
         if (ty_is_quad(v.type)) cf_die((int)cur_line(), "invalid long double operator");
         CType rt = (cf_type_size(v.type) < 4) ? make_type(TY_I32) : v.type;
@@ -3028,7 +2223,7 @@ static ExprVal synth_unary(void) {
         return r;
     }
     if (k == TOK_BANG) {
-        s_pos++;
+        cf_token_pos++;
         ExprVal v = synth_unary();
         if (ty_is_quad(v.type)) v.wire = quad_truth(v.wire);
         if (ty_is_float(v.type)) {
@@ -3042,24 +2237,24 @@ static ExprVal synth_unary(void) {
         return r;
     }
     if (k == TOK_AMP) {
-        s_pos++;
+        cf_token_pos++;
         if (peek_kind() == TOK_IDENT) {
             CfStr fname = tok_name(cur_tok());
             /* `&name` is the function's address; `&name(...)` is not -- that is
              * the address of a call result, e.g. Doom-style
              * `&cur_tok()->val`, which is an ordinary member lvalue. */
-            bool followed_by_call = (g_cf.tokens[s_pos + 1].kind == TOK_LPAREN);
-            if (!followed_by_call && find_local(fname) < 0 && find_symbol(SYM_GLOBAL, fname) < 0) {
-                int cid = find_symbol(SYM_CORE, fname);
+            bool followed_by_call = (g_cf.tokens[cf_token_pos + 1].kind == TOK_LPAREN);
+            if (!followed_by_call && cf_synth_find_local(fname) < 0 && cf_synth_find_symbol(SYM_GLOBAL, fname) < 0) {
+                int cid = cf_synth_find_symbol(SYM_CORE, fname);
                 if (cid >= 0) {
-                    s_pos++;
+                    cf_token_pos++;
                     ExprVal r = { emit_node(OP_CORE_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cid),
                                   fn_ptr_type_for_core(cid) };
                     return r;
                 }
-                int xid = find_symbol(SYM_EXTERN, fname);
+                int xid = cf_synth_find_symbol(SYM_EXTERN, fname);
                 if (xid >= 0 && !g_cf.externs[xid].is_var) {
-                    s_pos++;
+                    cf_token_pos++;
                     ExprVal r = { emit_node(OP_CORE_ADDR, FLAG_PURE, 1, WIRE_NONE, WIRE_NONE, WIRE_NONE, xid),
                                   fn_ptr_type_for_extern(xid) };
                     return r;
@@ -3072,12 +2267,12 @@ static ExprVal synth_unary(void) {
         return r;
     }
     if (k == TOK_STAR) {
-        s_pos++;
+        cf_token_pos++;
         ExprVal p = synth_unary();
         if (p.type.fn_sig > 0 && !p.type.is_array) {
             return p; /* C99: *fp yields same function pointer */
         }
-        CType dt = deref_type(p.type);
+        CType dt = cf_deref_type(p.type);
         if (ty_is_struct(dt) || (dt.is_array && !dt.ptr_to_arr)) {
             ExprVal r = { p.wire, dt };
             return r;
@@ -3086,7 +2281,7 @@ static ExprVal synth_unary(void) {
         return lval_to_rval(lv);
     }
     if (k == TOK_INC || k == TOK_DEC) {
-        s_pos++;
+        cf_token_pos++;
         LVal lv = synth_operand_lvalue();
         if (lv.kind == LV_NONE) cf_die((int)cur_line(), "lvalue required for prefix ++/--");
         if (atomic_object(lv.type))
@@ -3099,7 +2294,7 @@ static ExprVal synth_unary(void) {
             next_w = emit_node(k == TOK_INC ? OP_FADD : OP_FSUB, FLAG_PURE | type_wire_flags(lv.type),
                                0, old_v.wire, one, WIRE_NONE, 0);
         } else {
-            int64_t step = (lv.type.ptr_depth > 0) ? (int64_t)cf_type_size(deref_type(lv.type)) : 1;
+            int64_t step = (lv.type.ptr_depth > 0) ? (int64_t)cf_type_size(cf_deref_type(lv.type)) : 1;
             uint16_t one = emit_const_int(step);
             next_w = emit_node(k == TOK_INC ? OP_ADD : OP_SUB, FLAG_PURE, 0, old_v.wire, one, WIRE_NONE, 0);
             if (lv.type.ptr_depth == 0 && lv.type.base != TY_I32 && lv.type.base != TY_I64 && lv.type.base != TY_U64) {
@@ -3122,7 +2317,7 @@ static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
     /* Pointer arithmetic */
     if ((op == TOK_PLUS || op == TOK_MINUS) && (ty_is_ptr_or_arr(lhs.type) || ty_is_ptr_or_arr(rhs.type))) {
         if (op == TOK_MINUS && ty_is_ptr_or_arr(lhs.type) && ty_is_ptr_or_arr(rhs.type)) {
-            uint32_t esz = cf_type_size(deref_type(lhs.type));
+            uint32_t esz = cf_type_size(cf_deref_type(lhs.type));
             uint16_t diff = emit_node(OP_SUB, FLAG_PURE, 0, lhs.wire, rhs.wire, WIRE_NONE, 0);
             if (esz > 1) {
                 uint16_t c = emit_const_int((int64_t)esz);
@@ -3133,7 +2328,7 @@ static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
         }
         ExprVal ptr = ty_is_ptr_or_arr(lhs.type) ? lhs : rhs;
         ExprVal idx = ty_is_ptr_or_arr(lhs.type) ? rhs : lhs;
-        uint32_t esz = cf_type_size(deref_type(ptr.type));
+        uint32_t esz = cf_type_size(cf_deref_type(ptr.type));
         uint16_t iw = coerce_wire(idx.wire, idx.type, make_type(TY_I64));
         if (esz > 1) {
             uint16_t c = emit_const_int((int64_t)esz);
@@ -3251,7 +2446,7 @@ static ExprVal synth_prec(int min_prec) {
         uint16_t op = peek_kind();
         int prec = binop_prec(op);
         if (prec < min_prec) break;
-        s_pos++;
+        cf_token_pos++;
 
         if (op == TOK_LAND || op == TOK_LOR) {
             /* Short-circuit && / || */
@@ -3323,13 +2518,13 @@ static bool expr_tokens_are_pure(uint32_t start, uint32_t end) {
 static ExprVal synth_cond(void) {
     ExprVal c = synth_prec(1);
     if (peek_kind() != TOK_QUEST) return c;
-    s_pos++;
+    cf_token_pos++;
 
     /* Scan to find ':' and end of ternary to test if pure -> Branchless OP_MUX! */
-    uint32_t t_start = s_pos;
+    uint32_t t_start = cf_token_pos;
     int depth = 0, qdepth = 0;
     uint32_t colon_pos = 0;
-    uint32_t p = s_pos;
+    uint32_t p = cf_token_pos;
     while (g_cf.tokens[p].kind != TOK_EOF) {
         uint16_t k = g_cf.tokens[p].kind;
         if (k == TOK_LPAREN || k == TOK_LBRACK) depth++;
@@ -3450,10 +2645,10 @@ static uint16_t compound_to_binop(uint16_t k) {
 static ExprVal synth_assign(void) {
     uint16_t token = peek_kind();
     if (token == TOK_LPAREN) {
-        uint32_t close = paren_group_close(s_pos);
+        uint32_t close = paren_group_close(cf_token_pos);
         if (!close) return synth_cond();
         uint16_t next = g_cf.tokens[close + 1].kind;
-        if (is_type_start(s_pos + 1) ? next != TOK_LBRACE :
+        if (cf_is_type_start(cf_token_pos + 1) ? next != TOK_LBRACE :
             !is_assign_op(next) && next != TOK_LBRACK && next != TOK_DOT &&
             next != TOK_ARROW && next != TOK_LPAREN)
             return synth_cond();
@@ -3461,7 +2656,7 @@ static ExprVal synth_assign(void) {
         return synth_cond();
     }
     /* Speculatively try parsing an lvalue if followed by assignment op */
-    uint32_t save_pos   = s_pos;
+    uint32_t save_pos   = cf_token_pos;
     uint32_t save_nodes = g_cf.node_count;
     uint32_t save_consts = g_cf.const_count;
     uint32_t save_storage = s_cur_core->local_mem_bytes;
@@ -3473,7 +2668,7 @@ static ExprVal synth_assign(void) {
     LVal lv;
     lv.kind = LV_NONE;
     if (token == TOK_STAR) {
-        s_pos++;
+        cf_token_pos++;
         ExprVal p = synth_unary();
         if (is_assign_op(peek_kind())) {
             lv.kind      = LV_MEM;
@@ -3481,7 +2676,7 @@ static ExprVal synth_assign(void) {
             lv.idx_wire  = WIRE_NONE;
             lv.offset    = 0;
             lv.scale     = 0;
-            lv.type      = deref_type(p.type);
+            lv.type      = cf_deref_type(p.type);
         }
     } else {
         synth_postfix(&lv);
@@ -3489,7 +2684,7 @@ static ExprVal synth_assign(void) {
 
     if (lv.kind != LV_NONE && is_assign_op(peek_kind())) {
         uint16_t aop = peek_kind();
-        s_pos++;
+        cf_token_pos++;
         ExprVal rhs = synth_assign();
         if (atomic_object(lv.type) && aop != TOK_ASSIGN) {
             if (aop == TOK_PLUSEQ || aop == TOK_MINUSEQ)
@@ -3517,7 +2712,7 @@ static ExprVal synth_assign(void) {
     }
 
     /* Rollback and parse conditional expression */
-    s_pos            = save_pos;
+    cf_token_pos            = save_pos;
     g_cf.node_count  = save_nodes;
     g_cf.const_count = save_consts;
     s_cur_core->local_mem_bytes = save_storage;
@@ -3529,7 +2724,7 @@ static ExprVal synth_assign(void) {
 static ExprVal synth_expr(void) {
     ExprVal v = synth_assign();
     while (peek_kind() == TOK_COMMA) {
-        s_pos++;
+        cf_token_pos++;
         v = synth_assign();
     }
     return v;
@@ -3550,7 +2745,7 @@ static bool can_mux_branch(uint32_t *ppos) {
         /* Must be simple `local = pure_expr;` or `local op= pure_expr;` */
         if (g_cf.tokens[p].kind != TOK_IDENT) return false;
         CfStr name = tok_name(&g_cf.tokens[p]);
-        int li = find_local(name);
+        int li = cf_synth_find_local(name);
         if (li < 0 || s_locals[li].on_stack) return false;
         p++;
         if (!is_assign_op(g_cf.tokens[p].kind)) return false;
@@ -3626,7 +2821,7 @@ static InitSlot init_array_slot(InitCursor *cursor, uint32_t lo, uint32_t hi) {
     if (!is_init_array(frame->type)) cf_die((int)cur_line(), "index designator requires an array");
     if (hi == UINT32_MAX || (frame->type.array_len && hi >= frame->type.array_len))
         cf_die((int)cur_line(), "excess elements in array initializer");
-    CType type = deref_type(frame->type);
+    CType type = cf_deref_type(frame->type);
     uint32_t size = cf_type_size(type);
     if ((uint64_t)(hi + 1) * size + frame->offset > UINT32_MAX)
         cf_die((int)cur_line(), "array initializer offset is too large");
@@ -3668,16 +2863,16 @@ static InitSlot init_designated_slot(InitCursor *cursor) {
     for (;;) {
         InitSlot slot;
         if (peek_kind() == TOK_DOT) {
-            s_pos++;
+            cf_token_pos++;
             if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected field name after '.'");
             slot = init_field_designator(cursor, tok_name(cur_tok()));
-            s_pos++;
+            cf_token_pos++;
         } else {
-            s_pos++;
-            int64_t lo = parse_const_expr(), hi = lo;
+            cf_token_pos++;
+            int64_t lo = cf_parse_const_expr(), hi = lo;
             if (peek_kind() == TOK_ELLIPSIS) {
-                s_pos++;
-                hi = parse_const_expr();
+                cf_token_pos++;
+                hi = cf_parse_const_expr();
             }
             expect_tok(TOK_RBRACK, "']' in array designator");
             if (lo < 0) cf_die((int)cur_line(), "negative array designator [%lld]", (long long)lo);
@@ -3723,9 +2918,9 @@ static const Token *array_init_string(CType type) {
 
 static void consume_array_init_string(const Token *string) {
     bool braced = string != cur_tok();
-    s_pos += braced ? 2 : 1;
+    cf_token_pos += braced ? 2 : 1;
     if (braced) {
-        if (peek_kind() == TOK_COMMA) s_pos++;
+        if (peek_kind() == TOK_COMMA) cf_token_pos++;
         expect_tok(TOK_RBRACE, "'}' after string initializer");
     }
 }
@@ -3744,10 +2939,10 @@ static InitSlot init_elide_braces(InitCursor *cursor, InitSlot slot, CType value
 
 static ExprVal synth_scalar_initializer(void) {
     bool braced = peek_kind() == TOK_LBRACE;
-    if (braced) s_pos++;
+    if (braced) cf_token_pos++;
     ExprVal value = synth_assign();
     if (braced) {
-        if (peek_kind() == TOK_COMMA) s_pos++;
+        if (peek_kind() == TOK_COMMA) cf_token_pos++;
         expect_tok(TOK_RBRACE, "'}' after scalar initializer");
     }
     return value;
@@ -3796,7 +2991,7 @@ static void parse_local_aggregate(uint32_t off, CType type) {
             }
         }
         if (peek_kind() != TOK_COMMA) break;
-        s_pos++;
+        cf_token_pos++;
     }
     expect_tok(TOK_RBRACE, "'}'");
 }
@@ -3824,7 +3019,7 @@ static CType initializer_value_type(void) {
  * explicit indices and continuation within a designated nested subobject. */
 static uint32_t count_brace_elements(CType type) {
     InitCursor cursor = {.frames = {{type, 0, 0}}, .depth = 1};
-    uint32_t saved = s_pos++;
+    uint32_t saved = cf_token_pos++;
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
         InitSlot slot = init_next_slot(&cursor);
         if (peek_kind() == TOK_STR) {
@@ -3842,12 +3037,12 @@ static uint32_t count_brace_elements(CType type) {
                 if (!depth) cf_die((int)cur_line(), "unbalanced array initializer");
                 depth--;
             }
-            s_pos++;
+            cf_token_pos++;
         }
         if (peek_kind() != TOK_COMMA) break;
-        s_pos++;
+        cf_token_pos++;
     }
-    s_pos = saved;
+    cf_token_pos = saved;
     return cursor.count;
 }
 
@@ -3949,7 +3144,7 @@ static void add_local_var(CfStr name, CType ty, bool has_init, uint8_t alignment
  * comes from dlsym at run time (or from the link symbol table), and uses of the
  * name load/store at the object's real type. */
 static void register_extern_var(CfStr name, CType ty, uint8_t visibility) {
-    int eid = find_symbol(SYM_EXTERN, name);
+    int eid = cf_synth_find_symbol(SYM_EXTERN, name);
     if (eid < 0) {
         if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
         eid = (int)g_cf.extern_count++;
@@ -3959,31 +3154,31 @@ static void register_extern_var(CfStr name, CType ty, uint8_t visibility) {
     }
     g_cf.externs[eid].is_var   = 1;
     g_cf.externs[eid].ret_type = ty;
-    g_cf.externs[eid].visibility = merge_visibility(g_cf.externs[eid].visibility, visibility);
+    g_cf.externs[eid].visibility = cf_merge_visibility(g_cf.externs[eid].visibility, visibility);
 }
 
 static void synth_local_decl(void) {
     bool is_stat = false;
     bool is_ext  = false;
     DeclAttributes common = {0};
-    CType base = parse_type_spec_attrs(&is_ext, &is_stat, &common);
+    CType base = cf_parse_type_spec_attrs(&is_ext, &is_stat, &common);
     if (peek_kind() == TOK_SEMI) {
-        s_pos++;   /* enum { ... }; / struct S { ... }; declares no object */
+        cf_token_pos++;   /* enum { ... }; / struct S { ... }; declares no object */
         return;
     }
     for (;;) {
         DeclAttributes attrs = common;
         CType ty = base;
-        parse_pointer_stars(&ty);
+        cf_parse_pointer_stars(&ty);
         CfStr name;
         if (is_fn_ptr_declarator()) {
             CType fpt;
-            try_parse_fn_ptr_decl(ty, &name, &fpt);
+            cf_try_parse_fn_ptr_decl(ty, &name, &fpt);
             ty = fpt;
         } else {
             if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected variable name");
             name = tok_name(cur_tok());
-            s_pos++;
+            cf_token_pos++;
             parse_attributes(&attrs);
             if (is_ext && peek_kind() != TOK_LPAREN && !is_function_type(ty)) {
                 /* `extern int x;` at block scope declares an object that lives
@@ -3992,17 +3187,17 @@ static void synth_local_decl(void) {
                  * uninitialised local there restarted the demo every tic.
                  * Arrays are common here too (`extern int forwardmove[2];`). */
                 for (;;) {
-                    parse_array_dimensions(&ty, false);
+                    cf_parse_array_dimensions(&ty, false);
                     parse_attributes(&attrs);
                     register_extern_var(name, ty, attrs.visibility);
                     if (peek_kind() != TOK_COMMA) break;
-                    s_pos++;
+                    cf_token_pos++;
                     ty = base;
                     attrs = common;
-                    parse_pointer_stars(&ty);
+                    cf_parse_pointer_stars(&ty);
                     if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected extern name");
                     name = tok_name(cur_tok());
-                    s_pos++;
+                    cf_token_pos++;
                 }
                 expect_tok(TOK_SEMI, "';' after extern declaration");
                 return;
@@ -4011,10 +3206,10 @@ static void synth_local_decl(void) {
              * plain `void f(void);`. A declaration, not an object -- register
              * it in the extern table so calls resolve by name. */
             if (peek_kind() == TOK_LPAREN || is_function_type(ty)) {
-                FnSig sig = parse_fn_parameters(ty, NULL);
+                FnSig sig = cf_parse_fn_parameters(ty, NULL);
                 parse_attributes(&attrs);
                 expect_tok(TOK_SEMI, "';' after extern declaration");
-                int eid = find_symbol(SYM_EXTERN, name);
+                int eid = cf_synth_find_symbol(SYM_EXTERN, name);
                 if (eid < 0) {
                     if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
                     eid = (int)g_cf.extern_count++;
@@ -4026,21 +3221,21 @@ static void synth_local_decl(void) {
                 g_cf.externs[eid].param_offset = sig.param_offset;
                 g_cf.externs[eid].num_params = sig.num_params;
                 g_cf.externs[eid].is_variadic = sig.is_variadic;
-                g_cf.externs[eid].visibility = merge_visibility(g_cf.externs[eid].visibility, attrs.visibility);
+                g_cf.externs[eid].visibility = cf_merge_visibility(g_cf.externs[eid].visibility, attrs.visibility);
                 if (attrs.no_inline) {
-                    int cid = find_symbol(SYM_CORE, name);
+                    int cid = cf_synth_find_symbol(SYM_CORE, name);
                     if (cid >= 0) g_cf.cores[cid].no_inline = true;
                 }
                 return;
             }
-            parse_array_dimensions(&ty, false);
+            cf_parse_array_dimensions(&ty, false);
         }
         parse_attributes(&attrs);
         if (attrs.packed)
             cf_die((int)cur_line(), "packed attribute must be applied to a struct, union or field");
         bool has_init = false;
         if (peek_kind() == TOK_ASSIGN) {
-            s_pos++;
+            cf_token_pos++;
             has_init = true;
         }
         if (is_stat) {
@@ -4073,7 +3268,7 @@ static void synth_local_decl(void) {
         } else {
             add_local_var(name, ty, has_init, attrs.alignment);
         }
-        if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
+        if (peek_kind() == TOK_COMMA) { cf_token_pos++; continue; }
         break;
     }
     expect_tok(TOK_SEMI, "';' after declaration");
@@ -4088,8 +3283,8 @@ static void synth_block(ExprVal *value) {
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
         if (value) *value = empty;
         if (peek_kind() == TOK_KW_TYPEDEF) {
-            parse_typedef_decl();
-        } else if (is_type_start(s_pos)) {
+            cf_parse_typedef_decl();
+        } else if (cf_is_type_start(cf_token_pos)) {
             synth_local_decl();
         } else {
             synth_stmt_value(value);
@@ -4186,7 +3381,7 @@ static void scan_for_body_features(uint32_t start, uint32_t end,
                 !tok_is_ident_eq(&g_cf.tokens[p], CF_STR_LIT("abs"))) {
                 *has_call = true;
             }
-        } else if (is_type_start(p)) {
+        } else if (cf_is_type_start(p)) {
             *has_decl = true;
         }
     }
@@ -4241,7 +3436,7 @@ typedef struct {
 static bool resolve_simd_arr(CfStr name, const LocalVar *iv_loc,
                              const LocalVar *bound_loc, SimdArr *out) {
     CType ty;
-    int li = find_local(name);
+    int li = cf_synth_find_local(name);
     if (li >= 0) {
         LocalVar *lv = &s_locals[li];
         if (lv == iv_loc || lv == bound_loc) return false;
@@ -4254,7 +3449,7 @@ static bool resolve_simd_arr(CfStr name, const LocalVar *iv_loc,
             return false;
         }
     } else {
-        int gi = find_symbol(SYM_GLOBAL, name);
+        int gi = cf_synth_find_symbol(SYM_GLOBAL, name);
         if (gi < 0) return false;
         ty = g_cf.globals[gi].type;
         if (!ty.is_array || ty.ptr_depth != 0 || ty.inner_shape != 0) return false;
@@ -4308,7 +3503,7 @@ static void emit_simd_tail_loop(uint32_t body_pos, LocalVar *iv_loc,
     }
     flush_and_invalidate_flops();
     emit_label(lbl_rem);
-    s_pos = body_pos;
+    cf_token_pos = body_pos;
     synth_stmt();
     {
         uint16_t cur  = read_flop(iv_loc->slot);
@@ -4505,7 +3700,7 @@ static bool par_body_has_escaping_flow(uint32_t s, uint32_t e) {
 
 static int par_get_extern_id(void) {
     CfStr name = CF_STR_LIT("cf_run_parallel");
-    int eid = find_symbol(SYM_EXTERN, name);
+    int eid = cf_synth_find_symbol(SYM_EXTERN, name);
     if (eid >= 0) return eid;
     if (g_cf.extern_count >= MAX_EXTERNS) cf_die(0, "too many externs for parallel runtime");
     eid = (int)g_cf.extern_count++;
@@ -4516,11 +3711,11 @@ static int par_get_extern_id(void) {
     ef->ret_type    = make_type(TY_VOID);
     ef->num_params  = 4;
     ef->is_variadic = 0;
-    ef->param_offset = reserve_param_types(ef->num_params);
+    ef->param_offset = cf_reserve_param_types(ef->num_params);
     CType *params = g_cf.param_types + ef->param_offset;
     params[0] = make_type(TY_I64);            /* body code pointer */
     params[1] = make_type(TY_I32);            /* nchunks */
-    params[2] = ptr_to(make_type(TY_VOID));  /* ctx pointer */
+    params[2] = cf_ptr_to(make_type(TY_VOID));  /* ctx pointer */
     params[3] = make_type(TY_I64);            /* trip estimate */
     ef->resolved_addr  = NULL;
     return eid;
@@ -4625,7 +3820,7 @@ static bool par_body_passes_shared(uint32_t s, uint32_t e) {
                 if (prev == TOK_DOT || prev == TOK_ARROW) continue;   /* field */
             }
             CfStr nm = tok_name(&g_cf.tokens[q]);
-            if (find_symbol(SYM_GLOBAL, nm) >= 0) return true;
+            if (cf_synth_find_symbol(SYM_GLOBAL, nm) >= 0) return true;
         }
     }
     return false;
@@ -4636,7 +3831,7 @@ static bool par_body_callees_pure(uint32_t s, uint32_t e) {
         if (g_cf.tokens[p].kind != TOK_IDENT) continue;
         if (g_cf.tokens[p + 1].kind != TOK_LPAREN) continue;
         CfStr nm = tok_name(&g_cf.tokens[p]);
-        int cid = find_symbol(SYM_CORE, nm);
+        int cid = cf_synth_find_symbol(SYM_CORE, nm);
         if (cid < 0) continue;                           /* extern: filtered earlier */
         if (!par_core_pure(cid)) return false;
     }
@@ -4694,7 +3889,7 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
         CfStr nm = tok_name(&g_cf.tokens[p]);
         if (cf_str_eq(nm, iv_name)) continue;
         if (par_decls_name(body_pos, body_end, nm)) continue;   /* body-local */
-        int li = find_local(nm);
+        int li = cf_synth_find_local(nm);
         if (li < 0) continue;                                   /* global / function */
         LocalVar *lv = &s_locals[li];
         if (lv->on_stack || !par_cap_ok(lv->type)) PAR_REJECT("uncapturable local");
@@ -4727,11 +3922,11 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     sym_index_add(SYM_CORE, cid, cf_str_cstr(pc->name));
     pc->ret_type   = make_type(TY_I64);
     pc->num_params = 3;
-    pc->param_offset = reserve_param_types(pc->num_params);
+    pc->param_offset = cf_reserve_param_types(pc->num_params);
     CType *params = g_cf.param_types + pc->param_offset;
     params[0] = make_type(TY_I64);
     params[1] = make_type(TY_I64);
-    params[2] = ptr_to(make_type(TY_VOID));
+    params[2] = cf_ptr_to(make_type(TY_VOID));
     pc->is_defined = 1;
     pc->is_static  = 1;
 
@@ -4747,7 +3942,7 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     for (uint32_t i = 0; i < ps->ncaps; i++) {
         ParCap *c = &ps->caps[i];
         if (c->is_red) continue;                    /* caller's value folded after join */
-        int li = find_local(c->name);
+        int li = cf_synth_find_local(c->name);
         if (li < 0) return false;
         LocalVar *lv = &s_locals[li];
         uint16_t w = read_flop(lv->slot);
@@ -4777,7 +3972,7 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     /* ---- Fold the per-chunk partials back into the reduction ---- */
     if (ps->red_cap >= 0) {
         ParCap *rc = &ps->caps[ps->red_cap];
-        int li = find_local(rc->name);
+        int li = cf_synth_find_local(rc->name);
         if (li < 0) return false;
         LocalVar *lv = &s_locals[li];
         uint8_t mk = par_mem_kind(rc->type);
@@ -4878,7 +4073,7 @@ static bool try_synth_unroll_for(uint32_t body_pos, uint32_t body_end,
                                  : emit_node(OP_ADD, FLAG_PURE, 0, base,
                                              emit_const_int((int64_t)k * step_c), WIRE_NONE, 0);
         write_flop(iv_slot, coerce_wire(ivk, make_type(TY_I64), iv_loc->type));
-        s_pos = body_pos;
+        cf_token_pos = body_pos;
         synth_stmt();
 
         /* release per-lane block locals so the next lane starts clean */
@@ -4926,7 +4121,7 @@ static bool try_synth_unroll_for(uint32_t body_pos, uint32_t body_end,
         uint16_t saved_nff  = s_cur_core->num_fp_flops;
         uint32_t saved_lmem = s_cur_core->local_mem_bytes;
         (void)saved_nloc; (void)saved_nif; (void)saved_nff; (void)saved_lmem;
-        s_pos = body_pos;
+        cf_token_pos = body_pos;
         synth_stmt();
     }
     {
@@ -4942,7 +4137,7 @@ static bool try_synth_unroll_for(uint32_t body_pos, uint32_t body_end,
     s_cur_core->par_unrolled    = (uint8_t)nlanes;
     s_cur_core->par_unroll_start = node_lo;
     s_cur_core->par_unroll_end   = g_cf.node_count;
-    s_pos = body_end;
+    cf_token_pos = body_end;
     return true;
 }
 
@@ -5043,7 +4238,7 @@ static void synth_parallel_sites(void) {
         flush_and_invalidate_flops();
 
         /* bound wire: constant, or the captured local */
-        int bi = ps->bound_is_const ? -1 : find_local(ps->bound_name);
+        int bi = ps->bound_is_const ? -1 : cf_synth_find_local(ps->bound_name);
 
         uint32_t lbl_top  = alloc_label();
         uint32_t lbl_step = alloc_label();
@@ -5064,7 +4259,7 @@ static void synth_parallel_sites(void) {
         s_loop_is_switch[s_loop_sp] = 0;
         s_loop_sp++;
         s_scope_depth++;
-        s_pos = ps->body_pos;
+        cf_token_pos = ps->body_pos;
         s_in_par_synth = true;
         synth_stmt();
         s_in_par_synth = false;
@@ -5099,7 +4294,7 @@ static void synth_parallel_sites(void) {
             uint16_t st; CType st_ty;
             if (ps->red_cap >= 0) {
                 ParCap *rc = &ps->caps[ps->red_cap];
-                int li = find_local(rc->name);
+                int li = cf_synth_find_local(rc->name);
                 st = read_flop(s_locals[li].slot);
                 st_ty = rc->type;
             } else {
@@ -5154,7 +4349,7 @@ static bool try_synth_simd_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
                 memcpy(&fp_c, &g_cf.tokens[in_s + 5].val, 8); ok_val = true;
             } else if (in_len == 6 && g_cf.tokens[in_s + 5].kind == TOK_IDENT) {
                 n1 = tok_name(&g_cf.tokens[in_s + 5]);
-                int vi = find_local(n1);
+                int vi = cf_synth_find_local(n1);
                 if (vi >= 0 && !s_locals[vi].on_stack && s_locals[vi].type.ptr_depth == 0 &&
                     !s_locals[vi].type.is_array && &s_locals[vi] != iv_loc && &s_locals[vi] != bound_loc) {
                     vloc = &s_locals[vi];
@@ -5325,7 +4520,7 @@ static bool try_synth_simd_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
         tok_is_arr_iv(in_s + 7, iv_name, &n1)) {
         n2 = tok_name(&g_cf.tokens[in_s + 5]);
         SimdArr y_arr, x_arr;
-        int ai = find_local(n2);
+        int ai = cf_synth_find_local(n2);
         if (ai >= 0 && !s_locals[ai].on_stack && ty_is_float(s_locals[ai].type) &&
             resolve_simd_arr(n0, iv_loc, bound_loc, &y_arr) &&
             resolve_simd_arr(n1, iv_loc, bound_loc, &x_arr) &&
@@ -5405,7 +4600,7 @@ static bool try_synth_simd_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
                        tok_is_arr_iv(in_s + 7, iv_name, &n1));
         if (in_len == 7 || is_dot) {
             n2 = tok_name(&g_cf.tokens[in_s]);
-            int ai = find_local(n2);
+            int ai = cf_synth_find_local(n2);
             SimdArr a_arr, b_arr;
             if (ai >= 0 && !s_locals[ai].on_stack && s_locals[ai].type.ptr_depth == 0 &&
                 !s_locals[ai].type.is_array && &s_locals[ai] != iv_loc && &s_locals[ai] != bound_loc &&
@@ -5567,8 +4762,8 @@ static void synth_branch_false_or(uint32_t false_lbl);
 static void synth_branch_true_or(uint32_t true_lbl);
 
 static void synth_branch_atom(bool jump_if_true, uint32_t target_lbl) {
-    if (peek_kind() == TOK_LPAREN && expr_has_short_circuit(s_pos + 1, TOK_RPAREN)) {
-        uint32_t p = s_pos + 1;
+    if (peek_kind() == TOK_LPAREN && expr_has_short_circuit(cf_token_pos + 1, TOK_RPAREN)) {
+        uint32_t p = cf_token_pos + 1;
         int depth = 0;
         while (g_cf.tokens[p].kind != TOK_EOF) {
             uint16_t tk = g_cf.tokens[p].kind;
@@ -5581,7 +4776,7 @@ static void synth_branch_atom(bool jump_if_true, uint32_t target_lbl) {
         }
         uint16_t after = (g_cf.tokens[p].kind == TOK_RPAREN) ? g_cf.tokens[p + 1].kind : TOK_EOF;
         if (after == TOK_RPAREN || after == TOK_SEMI || after == TOK_LAND || after == TOK_LOR) {
-            s_pos++;
+            cf_token_pos++;
             if (jump_if_true) synth_branch_true_or(target_lbl);
             else              synth_branch_false_or(target_lbl);
             expect_tok(TOK_RPAREN, "')'");
@@ -5598,18 +4793,18 @@ static void synth_branch_atom(bool jump_if_true, uint32_t target_lbl) {
 static void synth_branch_false_and(uint32_t false_lbl) {
     synth_branch_atom(false, false_lbl);
     while (peek_kind() == TOK_LAND) {
-        s_pos++;
+        cf_token_pos++;
         synth_branch_atom(false, false_lbl);
     }
 }
 
 static void synth_branch_true_and(uint32_t true_lbl) {
-    if (!scan_next_top_op(s_pos, TOK_LOR, TOK_LAND)) {
+    if (!scan_next_top_op(cf_token_pos, TOK_LOR, TOK_LAND)) {
         synth_branch_atom(true, true_lbl);
         return;
     }
     uint32_t lbl_skip = alloc_label();
-    while (scan_next_top_op(s_pos, TOK_LOR, TOK_LAND)) {
+    while (scan_next_top_op(cf_token_pos, TOK_LOR, TOK_LAND)) {
         synth_branch_atom(false, lbl_skip);
         expect_tok(TOK_LAND, "'&&'");
     }
@@ -5618,12 +4813,12 @@ static void synth_branch_true_and(uint32_t true_lbl) {
 }
 
 static void synth_branch_false_or(uint32_t false_lbl) {
-    if (!scan_next_top_op(s_pos, TOK_RPAREN, TOK_LOR)) {
+    if (!scan_next_top_op(cf_token_pos, TOK_RPAREN, TOK_LOR)) {
         synth_branch_false_and(false_lbl);
         return;
     }
     uint32_t lbl_true = alloc_label();
-    while (scan_next_top_op(s_pos, TOK_RPAREN, TOK_LOR)) {
+    while (scan_next_top_op(cf_token_pos, TOK_RPAREN, TOK_LOR)) {
         synth_branch_true_and(lbl_true);
         expect_tok(TOK_LOR, "'||'");
     }
@@ -5634,7 +4829,7 @@ static void synth_branch_false_or(uint32_t false_lbl) {
 static void synth_branch_true_or(uint32_t true_lbl) {
     synth_branch_true_and(true_lbl);
     while (peek_kind() == TOK_LOR) {
-        s_pos++;
+        cf_token_pos++;
         synth_branch_true_and(true_lbl);
     }
 }
@@ -5666,10 +4861,10 @@ static void check_computed_goto_target(void) {
 static uint32_t parse_label_address(void) {
     check_computed_goto_target();
     if (!s_cur_core) cf_die((int)cur_line(), "label address used outside a function");
-    s_pos++;
+    cf_token_pos++;
     if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected label name after &&");
     UserLabel *ul = get_or_alloc_user_label(tok_name(cur_tok()));
-    s_pos++;
+    cf_token_pos++;
     ul->address_taken = true;
     s_cur_core->label_addresses = 1;
     return ul->lbl_id;
@@ -5678,7 +4873,7 @@ static uint32_t parse_label_address(void) {
 static CfStr asm_string(void) {
     if (peek_kind() != TOK_STR) cf_die((int)cur_line(), "expected assembly string");
     const Token *t = cur_tok();
-    s_pos++;
+    cf_token_pos++;
     return cf_str(g_cf.str_pool + t->val, t->len);
 }
 
@@ -5708,9 +4903,9 @@ static int32_t asm_breakpoint(CfStr text) {
 
 static void synth_inline_asm(void) {
     if (g_cf.cli_flags & CLI_VERILOG) cf_die((int)cur_line(), "inline assembly requires a software target");
-    s_pos++;
+    cf_token_pos++;
     if (peek_kind() == TOK_KW_VOLATILE || tok_is_ident_eq(cur_tok(), CF_STR_LIT("__volatile__")) ||
-        tok_is_ident_eq(cur_tok(), CF_STR_LIT("__volatile"))) s_pos++;
+        tok_is_ident_eq(cur_tok(), CF_STR_LIT("__volatile"))) cf_token_pos++;
     expect_tok(TOK_LPAREN, "'(' before inline assembly");
     CfStr text = asm_string();
     if (text.len) {
@@ -5719,7 +4914,7 @@ static void synth_inline_asm(void) {
         emit_node(OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, breakpoint);
     } else {
         if (peek_kind() == TOK_COLON) {
-            s_pos++;
+            cf_token_pos++;
             expect_tok(TOK_COLON, "':' after empty assembly outputs");
             if (peek_kind() == TOK_STR) {
                 for (;;) {
@@ -5730,11 +4925,11 @@ static void synth_inline_asm(void) {
                     expect_tok(TOK_RPAREN, "')' after assembly input");
                     emit_node(OP_COMPILER_BARRIER, 0, 0, value.wire, WIRE_NONE, WIRE_NONE, 0);
                     if (peek_kind() != TOK_COMMA) break;
-                    s_pos++;
+                    cf_token_pos++;
                 }
             }
             if (peek_kind() == TOK_COLON) {
-                s_pos++;
+                cf_token_pos++;
                 if (!cf_str_eq(asm_string(), CF_STR_LIT("memory")))
                     cf_die((int)cur_line(), "only the memory clobber is supported in an assembly barrier");
             }
@@ -5754,16 +4949,16 @@ static void synth_stmt_value(ExprVal *value) {
     if (k == TOK_KW_CASE || k == TOK_KW_DEFAULT) {
         do {
             if (!s_switch_body || s_switch_body->next == s_switch_body->end ||
-                s_switch_labels[s_switch_body->next].token != s_pos)
+                s_switch_labels[s_switch_body->next].token != cf_token_pos)
                 cf_die((int)cur_line(), "case or default label outside switch body");
             const SwitchLabel *label = &s_switch_labels[s_switch_body->next++];
             flush_and_invalidate_flops();
             emit_label(label->label);
-            s_pos = label->statement;
+            cf_token_pos = label->statement;
             k = peek_kind();
         } while (k == TOK_KW_CASE || k == TOK_KW_DEFAULT);
         if (k == TOK_RBRACE) return;
-        if (is_type_start(s_pos)) { synth_local_decl(); return; }
+        if (cf_is_type_start(cf_token_pos)) { synth_local_decl(); return; }
     }
 
     /* The break/continue stacks are fixed at 32 entries and none of the eight
@@ -5776,7 +4971,7 @@ static void synth_stmt_value(ExprVal *value) {
         (k == TOK_KW_FOR || k == TOK_KW_WHILE || k == TOK_KW_DO || k == TOK_KW_SWITCH))
         cf_die((int)cur_line(), "nested loops/switches exceed %d", 32);
 
-    if (k == TOK_SEMI) { s_pos++; return; }
+    if (k == TOK_SEMI) { cf_token_pos++; return; }
     if (k == TOK_LBRACE) { synth_block(NULL); return; }
     if (tok_is_ident_eq(cur_tok(), CF_STR_LIT("__asm__")) ||
         tok_is_ident_eq(cur_tok(), CF_STR_LIT("__asm"))) {
@@ -5785,9 +4980,9 @@ static void synth_stmt_value(ExprVal *value) {
     }
 
     /* User label: `ident: stmt` */
-    if (k == TOK_IDENT && g_cf.tokens[s_pos + 1].kind == TOK_COLON) {
+    if (k == TOK_IDENT && g_cf.tokens[cf_token_pos + 1].kind == TOK_COLON) {
         CfStr lname = tok_name(cur_tok());
-        s_pos += 2;
+        cf_token_pos += 2;
         flush_and_invalidate_flops();
         UserLabel *ul = get_or_alloc_user_label(lname);
         if (ul->def_node) cf_die((int)cur_line(), "duplicate label '%.*s'", CF_STR_FMT(lname));
@@ -5800,10 +4995,10 @@ static void synth_stmt_value(ExprVal *value) {
     }
 
     if (k == TOK_KW_GOTO) {
-        s_pos++;
+        cf_token_pos++;
         if (peek_kind() == TOK_STAR) {
             check_computed_goto_target();
-            s_pos++;
+            cf_token_pos++;
             ExprVal address = synth_expr();
             if (!ty_is_ptr_or_arr(address.type)) cf_die((int)cur_line(), "computed goto requires a pointer");
             expect_tok(TOK_SEMI, "';' after computed goto");
@@ -5814,7 +5009,7 @@ static void synth_stmt_value(ExprVal *value) {
         }
         if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected label name after goto");
         CfStr lname = tok_name(cur_tok());
-        s_pos++;
+        cf_token_pos++;
         expect_tok(TOK_SEMI, "';' after goto");
         uint32_t lid = get_or_alloc_user_label(lname)->lbl_id;
         flush_and_invalidate_flops();
@@ -5824,9 +5019,9 @@ static void synth_stmt_value(ExprVal *value) {
 
     /* return [expr]; (with automatic O(1) self-tail-call optimization!) */
     if (k == TOK_KW_RETURN) {
-        s_pos++;
+        cf_token_pos++;
         if (peek_kind() == TOK_SEMI) {
-            s_pos++;
+            cf_token_pos++;
             flush_dirty_flops();
             emit_node(OP_RET, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
             flush_and_invalidate_flops();
@@ -5835,12 +5030,12 @@ static void synth_stmt_value(ExprVal *value) {
         /* Check for direct self-tail-call: return <cur_core_name>(args); */
         if (peek_kind() == TOK_IDENT &&
             tok_is_ident_eq(cur_tok(), symbol_name(SYM_CORE, s_cur_core_id)) &&
-            g_cf.tokens[s_pos + 1].kind == TOK_LPAREN &&
+            g_cf.tokens[cf_token_pos + 1].kind == TOK_LPAREN &&
             s_cur_core->local_mem_bytes == 0 &&
             !(CF_ABI_DARWIN && g_cf.target_arch == ARCH_ARM64 && s_cur_core->is_variadic) &&
             !cf_preemptible_function(s_cur_core) && !cf_core_has_quad_abi(s_cur_core) &&
             !ty_is_struct(s_cur_core->ret_type)) {
-            uint32_t p = s_pos + 2;
+            uint32_t p = cf_token_pos + 2;
             int depth = 1;
             while (g_cf.tokens[p].kind != TOK_EOF && depth > 0) {
                 if (g_cf.tokens[p].kind == TOK_LPAREN) depth++;
@@ -5848,7 +5043,7 @@ static void synth_stmt_value(ExprVal *value) {
                 p++;
             }
             if (g_cf.tokens[p].kind == TOK_SEMI) {
-                uint32_t tail_pos = s_pos;  /* the function name: bail-out point */
+                uint32_t tail_pos = cf_token_pos;  /* the function name: bail-out point */
                 /* The whole tail-call attempt is speculative: the arguments are
                  * parsed (and may emit calls with real side effects) before we
                  * discover whether the call can actually be a tail call.  If it
@@ -5863,14 +5058,14 @@ static void synth_stmt_value(ExprVal *value) {
                 uint8_t  save_vd[MAX_LOCALS];
                 memcpy(save_vw, s_var_wire, sizeof(save_vw));
                 memcpy(save_vd, s_var_dirty, sizeof(save_vd));
-                s_pos += 2; /* skip name and '(' */
+                cf_token_pos += 2; /* skip name and '(' */
                 ExprVal args[MAX_CALL_ARGS];
                 uint16_t nargs = 0;
                 if (peek_kind() != TOK_RPAREN) {
                     for (;;) {
                         if (nargs >= MAX_CALL_ARGS) cf_die((int)cur_line(), "too many call arguments (max %d)", MAX_CALL_ARGS);
                         args[nargs++] = synth_assign();
-                        if (peek_kind() == TOK_COMMA) { s_pos++; continue; }
+                        if (peek_kind() == TOK_COMMA) { cf_token_pos++; continue; }
                         break;
                     }
                 }
@@ -5931,7 +5126,7 @@ static void synth_stmt_value(ExprVal *value) {
                 if (s_cur_core) s_cur_core->num_locals = saved_locals;
                 memcpy(s_var_wire, save_vw, sizeof(save_vw));
                 memcpy(s_var_dirty, save_vd, sizeof(save_vd));
-                s_pos = tail_pos;
+                cf_token_pos = tail_pos;
             }
         }
         ExprVal rv = synth_expr();
@@ -5946,9 +5141,9 @@ static void synth_stmt_value(ExprVal *value) {
 
     /* if (cond) stmt [else stmt] — with automatic Branchless OP_MUX & direct short-circuit! */
     if (k == TOK_KW_IF) {
-        s_pos++;
+        cf_token_pos++;
         expect_tok(TOK_LPAREN, "'(' after if");
-        if (expr_has_short_circuit(s_pos, TOK_RPAREN)) {
+        if (expr_has_short_circuit(cf_token_pos, TOK_RPAREN)) {
             uint32_t lbl_else = alloc_label();
             uint32_t lbl_end  = alloc_label();
             synth_branch_false_or(lbl_else);
@@ -5956,7 +5151,7 @@ static void synth_stmt_value(ExprVal *value) {
             synth_stmt();
             flush_and_invalidate_flops();
             if (peek_kind() == TOK_KW_ELSE) {
-                s_pos++;
+                cf_token_pos++;
                 emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
                 emit_label(lbl_else);
                 synth_stmt();
@@ -5976,7 +5171,7 @@ static void synth_stmt_value(ExprVal *value) {
          * there: it forces both arms to be computed eagerly, while a real branch
          * executes only one. Keep the branching form on RV64 (same reason the SIMD
          * path is disabled for it). */
-        uint32_t probe = s_pos;
+        uint32_t probe = cf_token_pos;
         if (g_cf.target_arch != ARCH_RV64 &&
             can_mux_branch(&probe) && g_cf.tokens[probe].kind == TOK_KW_ELSE) {
             uint32_t probe_else = probe + 1;
@@ -5989,9 +5184,9 @@ static void synth_stmt_value(ExprVal *value) {
 
                 /* Synthesize then-arm combinationally */
                 if (peek_kind() == TOK_LBRACE) {
-                    s_pos++;
+                    cf_token_pos++;
                     while (peek_kind() != TOK_RBRACE) synth_stmt();
-                    s_pos++;
+                    cf_token_pos++;
                 } else {
                     synth_stmt();
                 }
@@ -6003,9 +5198,9 @@ static void synth_stmt_value(ExprVal *value) {
                 memcpy(s_var_dirty, base_d, sizeof(base_d));
                 expect_tok(TOK_KW_ELSE, "'else'");
                 if (peek_kind() == TOK_LBRACE) {
-                    s_pos++;
+                    cf_token_pos++;
                     while (peek_kind() != TOK_RBRACE) synth_stmt();
-                    s_pos++;
+                    cf_token_pos++;
                 } else {
                     synth_stmt();
                 }
@@ -6041,7 +5236,7 @@ static void synth_stmt_value(ExprVal *value) {
         flush_and_invalidate_flops();
 
         if (peek_kind() == TOK_KW_ELSE) {
-            s_pos++;
+            cf_token_pos++;
             emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lbl_end);
             emit_label(lbl_else);
             synth_stmt();
@@ -6055,13 +5250,13 @@ static void synth_stmt_value(ExprVal *value) {
 
     /* while (cond) body — loop-rotated (1 conditional branch per iteration!) */
     if (k == TOK_KW_WHILE) {
-        s_pos++;
+        cf_token_pos++;
         uint32_t lbl_top  = alloc_label();
         uint32_t lbl_cont = alloc_label();
         uint32_t lbl_end  = alloc_label();
 
         expect_tok(TOK_LPAREN, "'(' after while");
-        uint32_t cond_pos = s_pos;
+        uint32_t cond_pos = cf_token_pos;
         bool sc_cond = expr_has_short_circuit(cond_pos, TOK_RPAREN);
         /* Entry guard: skip loop completely if cond is initially false */
         if (sc_cond) {
@@ -6088,14 +5283,14 @@ static void synth_stmt_value(ExprVal *value) {
         flush_dirty_flops();
         emit_label(lbl_cont);
         flush_and_invalidate_flops();
-        uint32_t after_body = s_pos;
-        s_pos = cond_pos;
+        uint32_t after_body = cf_token_pos;
+        cf_token_pos = cond_pos;
         if (sc_cond) {
             synth_branch_true_or(lbl_top);
-            s_pos = after_body;
+            cf_token_pos = after_body;
         } else {
             ExprVal cond2 = synth_expr();
-            s_pos = after_body;
+            cf_token_pos = after_body;
             uint16_t cw2 = to_bool_wire(cond2);
             flush_dirty_flops();
             emit_node(OP_BRNZ, 0, 0, cw2, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
@@ -6107,7 +5302,7 @@ static void synth_stmt_value(ExprVal *value) {
 
     /* do stmt while (cond); */
     if (k == TOK_KW_DO) {
-        s_pos++;
+        cf_token_pos++;
         uint32_t lbl_top  = alloc_label();
         uint32_t lbl_cond = alloc_label();
         uint32_t lbl_end  = alloc_label();
@@ -6125,7 +5320,7 @@ static void synth_stmt_value(ExprVal *value) {
         emit_label(lbl_cond);
         expect_tok(TOK_KW_WHILE, "'while' after do body");
         expect_tok(TOK_LPAREN, "'('");
-        if (expr_has_short_circuit(s_pos, TOK_RPAREN)) {
+        if (expr_has_short_circuit(cf_token_pos, TOK_RPAREN)) {
             synth_branch_true_or(lbl_top);
             expect_tok(TOK_RPAREN, "')'");
             expect_tok(TOK_SEMI, "';'");
@@ -6151,21 +5346,21 @@ static void synth_stmt_value(ExprVal *value) {
         int64_t   par_init_c = 0, par_step_c = 0, par_bound_c = 0;
         bool      par_bound_const = false, par_eligible = false;
 
-        s_pos++;
+        cf_token_pos++;
         uint32_t prev_locals = s_local_count;
         s_scope_depth++;
         expect_tok(TOK_LPAREN, "'(' after for");
         /* Record init token range and synthesize init */
-        uint32_t init_start = s_pos;
+        uint32_t init_start = cf_token_pos;
         if (peek_kind() == TOK_SEMI) {
-            s_pos++;
-        } else if (is_type_start(s_pos)) {
+            cf_token_pos++;
+        } else if (cf_is_type_start(cf_token_pos)) {
             synth_local_decl();
         } else {
             synth_expr();
             expect_tok(TOK_SEMI, "';' in for init");
         }
-        uint32_t init_end = s_pos; /* token just after ';' */
+        uint32_t init_end = cf_token_pos; /* token just after ';' */
 
         /* Check if init was a simple constant assignment to iv: [type] iv = [-]INT ; */
         bool has_const_init = false;
@@ -6193,7 +5388,7 @@ static void synth_stmt_value(ExprVal *value) {
         }
 
         /* Pre-scan cond, step, and body boundaries to detect general unrollable counted loops */
-        uint32_t cond_pos = s_pos;
+        uint32_t cond_pos = cf_token_pos;
         uint32_t cond_end = cond_pos;
         {
             int depth = 0;
@@ -6226,7 +5421,7 @@ static void synth_stmt_value(ExprVal *value) {
             s_cur_core->num_locals + 4 < MAX_LOCALS &&
             g_cf.node_count + 1024 < MAX_NODES) {
             CfStr iv_name = tok_name(&g_cf.tokens[cond_pos]);
-            int iv_idx = find_local(iv_name);
+            int iv_idx = cf_synth_find_local(iv_name);
             LocalVar *iv_loc = (iv_idx >= 0) ? &s_locals[iv_idx] : NULL;
 
             bool bound_is_const = false, bound_is_var = false;
@@ -6238,7 +5433,7 @@ static void synth_stmt_value(ExprVal *value) {
                 bound_c = g_cf.tokens[cond_pos + 2].val;
             } else if (g_cf.tokens[cond_pos + 2].kind == TOK_IDENT) {
                 bound_name = tok_name(&g_cf.tokens[cond_pos + 2]);
-                int b_idx = find_local(bound_name);
+                int b_idx = cf_synth_find_local(bound_name);
                 bound_loc = (b_idx >= 0) ? &s_locals[b_idx] : NULL;
                 if (is_unroll_int_var(bound_loc) && bound_loc != iv_loc) bound_is_var = true;
             }
@@ -6261,7 +5456,7 @@ static void synth_stmt_value(ExprVal *value) {
                     step_c = g_cf.tokens[step_pos + 2].val;
                 } else if (g_cf.tokens[step_pos + 2].kind == TOK_IDENT) {
                     step_name = tok_name(&g_cf.tokens[step_pos + 2]);
-                    int s_idx = find_local(step_name);
+                    int s_idx = cf_synth_find_local(step_name);
                     step_loc = (s_idx >= 0) ? &s_locals[s_idx] : NULL;
                     if (is_unroll_int_var(step_loc) && step_loc != iv_loc) step_is_var = true;
                 }
@@ -6322,7 +5517,7 @@ static void synth_stmt_value(ExprVal *value) {
                         s_cont_lbl[s_loop_sp]       = lbl_iter;
                         s_loop_is_switch[s_loop_sp] = 0;
                         s_loop_sp++;
-                        s_pos = body_pos;
+                        cf_token_pos = body_pos;
                         synth_stmt();
                         s_loop_sp--;
                         if (has_cont) {
@@ -6336,7 +5531,7 @@ static void synth_stmt_value(ExprVal *value) {
                     emit_label(lbl_end);
                     flush_and_invalidate_flops();
 
-                    s_pos = body_end;
+                    cf_token_pos = body_end;
                     s_scope_depth--;
                     s_local_count = prev_locals;
                     return;
@@ -6366,7 +5561,7 @@ static void synth_stmt_value(ExprVal *value) {
                     s_cont_lbl[s_loop_sp]       = lbl_mid;
                     s_loop_is_switch[s_loop_sp] = 0;
                     s_loop_sp++;
-                    s_pos = body_pos;
+                    cf_token_pos = body_pos;
                     synth_stmt();
                     s_loop_sp--;
                     if (has_cont) {
@@ -6398,7 +5593,7 @@ static void synth_stmt_value(ExprVal *value) {
                     s_cont_lbl[s_loop_sp]       = lbl_step;
                     s_loop_is_switch[s_loop_sp] = 0;
                     s_loop_sp++;
-                    s_pos = body_pos;
+                    cf_token_pos = body_pos;
                     synth_stmt();
                     s_loop_sp--;
                     if (has_cont) {
@@ -6419,7 +5614,7 @@ static void synth_stmt_value(ExprVal *value) {
                     }
                     emit_label(lbl_end);
 
-                    s_pos = body_end;
+                    cf_token_pos = body_end;
                     s_scope_depth--;
                     s_local_count = prev_locals;
                     return;
@@ -6450,7 +5645,7 @@ static void synth_stmt_value(ExprVal *value) {
                 if (step_is_const && step_c == 1 &&
                     try_synth_simd_for(in_s, in_e, body_pos, iv_name, iv_loc,
                                        bound_is_const, bound_c, bound_loc)) {
-                    s_pos = body_end;
+                    cf_token_pos = body_end;
                     s_scope_depth--;
                     s_local_count = prev_locals;
                     return;
@@ -6467,7 +5662,7 @@ static void synth_stmt_value(ExprVal *value) {
                     g_cf.tokens[in_s + 4].kind == TOK_ASSIGN &&
                     g_cf.tokens[in_e - 1].kind == TOK_SEMI) {
                     CfStr p_name = tok_name(&g_cf.tokens[in_s]);
-                    int p_idx = find_local(p_name);
+                    int p_idx = cf_synth_find_local(p_name);
                     LocalVar *ptr_loc = (p_idx >= 0) ? &s_locals[p_idx] : NULL;
                     bool val_is_c = false, val_is_v = false;
                     int64_t val_c = 0;
@@ -6481,7 +5676,7 @@ static void synth_stmt_value(ExprVal *value) {
                         val_c = -g_cf.tokens[in_s + 6].val;
                     } else if (in_len == 6 && g_cf.tokens[in_s + 5].kind == TOK_IDENT) {
                         CfStr v_name = tok_name(&g_cf.tokens[in_s + 5]);
-                        int v_idx = find_local(v_name);
+                        int v_idx = cf_synth_find_local(v_name);
                         val_loc = (v_idx >= 0) ? &s_locals[v_idx] : NULL;
                         if (is_unroll_int_var(val_loc) && val_loc != iv_loc) val_is_v = true;
                     }
@@ -6564,7 +5759,7 @@ static void synth_stmt_value(ExprVal *value) {
                         }
                         flush_and_invalidate_flops();
                         emit_label(lbl_rem);
-                        s_pos = body_pos;
+                        cf_token_pos = body_pos;
                         synth_stmt();
                         {
                             uint16_t cur  = read_flop(iv_loc->slot);
@@ -6579,7 +5774,7 @@ static void synth_stmt_value(ExprVal *value) {
                         }
                         emit_label(lbl_end);
 
-                        s_pos = body_end;
+                        cf_token_pos = body_end;
                         s_scope_depth--;
                         s_local_count = prev_locals;
                         return;
@@ -6666,7 +5861,7 @@ static void synth_stmt_value(ExprVal *value) {
                         }
                         flush_and_invalidate_flops();
                         emit_label(lbl_rem);
-                        s_pos = body_pos;
+                        cf_token_pos = body_pos;
                         synth_stmt();
                         {
                             uint16_t cur  = read_flop(iv_loc->slot);
@@ -6681,7 +5876,7 @@ static void synth_stmt_value(ExprVal *value) {
                         }
                         emit_label(lbl_end);
 
-                        s_pos = body_end;
+                        cf_token_pos = body_end;
                         s_scope_depth--;
                         s_local_count = prev_locals;
                         return;
@@ -6702,8 +5897,8 @@ static void synth_stmt_value(ExprVal *value) {
                     g_cf.tokens[in_s + 6].kind == TOK_SEMI) {
                     CfStr a_name = tok_name(&g_cf.tokens[in_s]);
                     CfStr p_name = tok_name(&g_cf.tokens[in_s + 2]);
-                    int a_idx = find_local(a_name);
-                    int p_idx = find_local(p_name);
+                    int a_idx = cf_synth_find_local(a_name);
+                    int p_idx = cf_synth_find_local(p_name);
                     LocalVar *acc_loc = (a_idx >= 0) ? &s_locals[a_idx] : NULL;
                     LocalVar *ptr_loc = (p_idx >= 0) ? &s_locals[p_idx] : NULL;
                     bool acc_ok = acc_loc && !acc_loc->on_stack &&
@@ -6794,7 +5989,7 @@ static void synth_stmt_value(ExprVal *value) {
                         }
                         flush_and_invalidate_flops();
                         emit_label(lbl_rem);
-                        s_pos = body_pos;
+                        cf_token_pos = body_pos;
                         synth_stmt();
                         {
                             uint16_t cur  = read_flop(iv_loc->slot);
@@ -6809,7 +6004,7 @@ static void synth_stmt_value(ExprVal *value) {
                         }
                         emit_label(lbl_end);
 
-                        s_pos = body_end;
+                        cf_token_pos = body_end;
                         s_scope_depth--;
                         s_local_count = prev_locals;
                         return;
@@ -6863,7 +6058,7 @@ static void synth_stmt_value(ExprVal *value) {
                             uint16_t wu = emit_node(OP_ADD, FLAG_PURE, 0, iv_base, ku, WIRE_NONE, 0);
                             write_flop(iv_loc->slot, wu);
                         }
-                        s_pos = body_pos;
+                        cf_token_pos = body_pos;
                         synth_stmt();
                     }
                     uint16_t k4  = emit_const_int(4 * step_c);
@@ -6871,7 +6066,7 @@ static void synth_stmt_value(ExprVal *value) {
                     write_flop(iv_loc->slot, nxt);
                 } else {
                     for (int u = 0; u < 4; u++) {
-                        s_pos = body_pos;
+                        cf_token_pos = body_pos;
                         synth_stmt();
                         uint16_t cur = read_flop(iv_loc->slot);
                         uint16_t sw  = read_flop(step_loc->slot);
@@ -6899,7 +6094,7 @@ static void synth_stmt_value(ExprVal *value) {
                 }
                 flush_and_invalidate_flops();
                 emit_label(lbl_rem);
-                s_pos = body_pos;
+                cf_token_pos = body_pos;
                 synth_stmt();
                 {
                     uint16_t cur = read_flop(iv_loc->slot);
@@ -6914,7 +6109,7 @@ static void synth_stmt_value(ExprVal *value) {
                 }
                 emit_label(lbl_end);
 
-                s_pos = body_end;
+                cf_token_pos = body_end;
                 s_scope_depth--;
                 s_local_count = prev_locals;
                 return;
@@ -6952,7 +6147,7 @@ static void synth_stmt_value(ExprVal *value) {
             try_synth_parallel_for(body_pos, body_end, par_iv_name, par_iv_loc,
                                    par_bound_const, par_bound_c, par_bound_loc,
                                    par_init_c, par_step_c)) {
-            s_pos = body_end;
+            cf_token_pos = body_end;
             s_scope_depth--;
             s_local_count = prev_locals;
             return;
@@ -6976,7 +6171,7 @@ static void synth_stmt_value(ExprVal *value) {
         emit_label(lbl_top);
 
         /* Record step tokens, skip to ')' so body synthesizes before step */
-        step_pos = s_pos;
+        step_pos = cf_token_pos;
         bool has_step = (peek_kind() != TOK_RPAREN);
         if (has_step) {
             int depth = 0;
@@ -6986,7 +6181,7 @@ static void synth_stmt_value(ExprVal *value) {
                     if (depth == 0) break;
                     depth--;
                 }
-                s_pos++;
+                cf_token_pos++;
             }
         }
         expect_tok(TOK_RPAREN, "')' in for");
@@ -7001,13 +6196,13 @@ static void synth_stmt_value(ExprVal *value) {
         flush_dirty_flops();
         emit_label(lbl_step);
         flush_and_invalidate_flops();
-        uint32_t after_body = s_pos;
+        uint32_t after_body = cf_token_pos;
         if (has_step) {
-            s_pos = step_pos;
+            cf_token_pos = step_pos;
             synth_expr();
         }
         if (has_cond) {
-            s_pos = cond_pos;
+            cf_token_pos = cond_pos;
             if (sc_cond) {
                 synth_branch_true_or(lbl_top);
             } else {
@@ -7021,7 +6216,7 @@ static void synth_stmt_value(ExprVal *value) {
             flush_and_invalidate_flops();
             emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
         }
-        s_pos = after_body;
+        cf_token_pos = after_body;
         emit_label(lbl_end);
 
         s_scope_depth--;
@@ -7030,11 +6225,11 @@ static void synth_stmt_value(ExprVal *value) {
     }
 
     if (k == TOK_KW_SWITCH) {
-        s_pos++;
+        cf_token_pos++;
         expect_tok(TOK_LPAREN, "'(' after switch");
         ExprVal test = synth_expr();
         expect_tok(TOK_RPAREN, "')'");
-        uint32_t body = s_pos;
+        uint32_t body = cf_token_pos;
         expect_tok(TOK_LBRACE, "'{' after switch");
 
         CType type = promote_vararg(test.type);
@@ -7046,7 +6241,7 @@ static void synth_stmt_value(ExprVal *value) {
         /* Case labels belong to this switch even inside blocks or if arms.
          * Skip the bodies of nested switches. Emit dispatch before the body. */
         int depth = 1;
-        for (uint32_t p = s_pos; depth && g_cf.tokens[p].kind != TOK_EOF;) {
+        for (uint32_t p = cf_token_pos; depth && g_cf.tokens[p].kind != TOK_EOF;) {
             uint16_t tk = g_cf.tokens[p].kind;
             if (tk == TOK_KW_SWITCH) {
                 uint32_t close = paren_group_close(p + 1);
@@ -7056,17 +6251,17 @@ static void synth_stmt_value(ExprVal *value) {
                 if (!p) cf_die((int)cur_line(), "unterminated nested switch");
             } else if (tk == TOK_KW_CASE || tk == TOK_KW_DEFAULT) {
                 uint32_t label = alloc_label();
-                s_pos = p + 1;
+                cf_token_pos = p + 1;
                 if (tk == TOK_KW_CASE) {
-                    uint16_t constant = emit_const_int(parse_const_expr());
+                    uint16_t constant = emit_const_int(cf_parse_const_expr());
                     constant = coerce_wire(constant, make_type(TY_I64), type);
                     bool range = peek_kind() == TOK_ELLIPSIS;
                     bool is_unsigned = ty_is_unsigned(type);
                     uint8_t cc = range ? (is_unsigned ? CC_HS : CC_GE) : CC_EQ;
                     uint16_t cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, cc, value, constant, WIRE_NONE, 0);
                     if (range) {
-                        s_pos++;
-                        uint16_t end = emit_const_int(parse_const_expr());
+                        cf_token_pos++;
+                        uint16_t end = emit_const_int(cf_parse_const_expr());
                         end = coerce_wire(end, make_type(TY_I64), type);
                         uint8_t upper_cc = is_unsigned ? CC_LS : CC_LE;
                         uint16_t upper = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, upper_cc, value, end, WIRE_NONE, 0);
@@ -7078,8 +6273,8 @@ static void synth_stmt_value(ExprVal *value) {
                     default_label = label;
                 }
                 expect_tok(TOK_COLON, "':' after switch label");
-                s_switch_labels[s_switch_label_count++] = (SwitchLabel){p, s_pos, label};
-                p = s_pos;
+                s_switch_labels[s_switch_label_count++] = (SwitchLabel){p, cf_token_pos, label};
+                p = cf_token_pos;
             } else {
                 if (tk == TOK_LBRACE) depth++;
                 if (tk == TOK_RBRACE) depth--;
@@ -7093,7 +6288,7 @@ static void synth_stmt_value(ExprVal *value) {
         s_switch_body = &labels;
         s_break_lbl[s_loop_sp] = end_label;
         s_loop_is_switch[s_loop_sp++] = 1;
-        s_pos = body;
+        cf_token_pos = body;
         synth_block(NULL);
         s_loop_sp--;
         s_switch_body = outer;
@@ -7104,7 +6299,7 @@ static void synth_stmt_value(ExprVal *value) {
     }
 
     if (k == TOK_KW_BREAK) {
-        s_pos++;
+        cf_token_pos++;
         expect_tok(TOK_SEMI, "';'");
         if (s_loop_sp <= 0) cf_die((int)cur_line(), "break outside loop/switch");
         flush_and_invalidate_flops();
@@ -7112,7 +6307,7 @@ static void synth_stmt_value(ExprVal *value) {
         return;
     }
     if (k == TOK_KW_CONTINUE) {
-        s_pos++;
+        cf_token_pos++;
         expect_tok(TOK_SEMI, "';'");
         int sp = s_loop_sp - 1;
         while (sp >= 0 && s_loop_is_switch[sp]) sp--;
@@ -7132,7 +6327,7 @@ static void synth_stmt_value(ExprVal *value) {
  * Mini `addr_taken` Escape Prescan for Function Body
  * ============================================================================ */
 /* Tokens allowed inside a cast's parenthesized specifier, beyond the keyword
- * set covered by is_type_start: pointers and array suffixes. Nested parens
+ * set covered by cf_is_type_start: pointers and array suffixes. Nested parens
  * (function-pointer casts like `(void(*)(void))&f`) bail out to the old
  * decision -- conservative either way. */
 static bool parens_are_cast(uint32_t close) {
@@ -7151,12 +6346,12 @@ static bool parens_are_cast(uint32_t close) {
     }
     if (open + 1 >= close) return false;
     /* Everything between the parens must look like a type: specifiers via
-     * is_type_start (keywords or typedefs), pointers, array suffixes, and
+     * cf_is_type_start (keywords or typedefs), pointers, array suffixes, and
      * struct/union/enum tags. */
     for (uint32_t i = open + 1; i < close; i++) {
         uint16_t k = g_cf.tokens[i].kind;
         if (k == TOK_LPAREN) return false;
-        if (is_type_start(i)) continue;
+        if (cf_is_type_start(i)) continue;
         if (k == TOK_STAR || k == TOK_LBRACK || k == TOK_RBRACK ||
             k == TOK_INT) continue;
         if (k == TOK_IDENT && i > open + 1 &&
@@ -7201,32 +6396,32 @@ static void prescan_escaped_locals(uint32_t body_tok) {
  * Two-Pass Top-Level Translation Unit Synthesizer
  * ============================================================================ */
 static void register_builtin_typedefs(void) {
-    add_typedef(CF_STR_LIT("int8_t"),    make_type(TY_I8));
-    add_typedef(CF_STR_LIT("uint8_t"),   make_type(TY_U8));
-    add_typedef(CF_STR_LIT("int16_t"),   make_type(TY_I16));
-    add_typedef(CF_STR_LIT("uint16_t"),  make_type(TY_U16));
-    add_typedef(CF_STR_LIT("int32_t"),   make_type(TY_I32));
-    add_typedef(CF_STR_LIT("uint32_t"),  make_type(TY_U32));
-    add_typedef(CF_STR_LIT("int64_t"),   make_type(TY_I64));
-    add_typedef(CF_STR_LIT("uint64_t"),  make_type(TY_U64));
-    add_typedef(CF_STR_LIT("size_t"),    make_type(TY_U64));
-    add_typedef(CF_STR_LIT("ssize_t"),   make_type(TY_I64));
-    add_typedef(CF_STR_LIT("wchar_t"), make_type(sizeof(wchar_t) == 2
+    cf_decl_add_typedef(CF_STR_LIT("int8_t"),    make_type(TY_I8));
+    cf_decl_add_typedef(CF_STR_LIT("uint8_t"),   make_type(TY_U8));
+    cf_decl_add_typedef(CF_STR_LIT("int16_t"),   make_type(TY_I16));
+    cf_decl_add_typedef(CF_STR_LIT("uint16_t"),  make_type(TY_U16));
+    cf_decl_add_typedef(CF_STR_LIT("int32_t"),   make_type(TY_I32));
+    cf_decl_add_typedef(CF_STR_LIT("uint32_t"),  make_type(TY_U32));
+    cf_decl_add_typedef(CF_STR_LIT("int64_t"),   make_type(TY_I64));
+    cf_decl_add_typedef(CF_STR_LIT("uint64_t"),  make_type(TY_U64));
+    cf_decl_add_typedef(CF_STR_LIT("size_t"),    make_type(TY_U64));
+    cf_decl_add_typedef(CF_STR_LIT("ssize_t"),   make_type(TY_I64));
+    cf_decl_add_typedef(CF_STR_LIT("wchar_t"), make_type(sizeof(wchar_t) == 2
         ? (WCHAR_MIN < 0 ? TY_I16 : TY_U16) : (WCHAR_MIN < 0 ? TY_I32 : TY_U32)));
-    s_va_list_type = ptr_to(make_type(TY_I8));
+    s_va_list_type = cf_ptr_to(make_type(TY_I8));
     if (uses_arm_va_record()) {
-        uint32_t id = alloc_record();
+        uint32_t id = cf_decl_alloc_record();
         StructDef *record = &g_cf.structs[id];
         record->size = (uint32_t)sizeof(ArmVaList);
         record->align = 8;
         record->defined = 1;
         s_va_list_type = make_type((uint16_t)(TY_STRUCT_BASE + id));
     }
-    add_typedef(CF_STR_LIT("va_list"), s_va_list_type);
-    add_typedef(CF_STR_LIT("__builtin_va_list"), s_va_list_type);
-    add_typedef(CF_STR_LIT("ptrdiff_t"), make_type(TY_I64));
-    add_typedef(CF_STR_LIT("intptr_t"),  make_type(TY_I64));
-    add_typedef(CF_STR_LIT("uintptr_t"), make_type(TY_U64));
+    cf_decl_add_typedef(CF_STR_LIT("va_list"), s_va_list_type);
+    cf_decl_add_typedef(CF_STR_LIT("__builtin_va_list"), s_va_list_type);
+    cf_decl_add_typedef(CF_STR_LIT("ptrdiff_t"), make_type(TY_I64));
+    cf_decl_add_typedef(CF_STR_LIT("intptr_t"),  make_type(TY_I64));
+    cf_decl_add_typedef(CF_STR_LIT("uintptr_t"), make_type(TY_U64));
 }
 
 static void record_global_initializer(GlobalInit init) {
@@ -7259,7 +6454,7 @@ static void record_glob_init(uint32_t off, uint8_t mk, int64_t val) {
 static int64_t parse_const_val_for_type(CType ty);
 
 static void parse_global_bitfield(uint32_t off, const StructField *field) {
-    uint64_t val = (uint64_t)parse_const_expr();
+    uint64_t val = (uint64_t)cf_parse_const_expr();
     if (field->type.base == TY_BOOL) val = val != 0;
     unsigned width = field->bit_size - 1, shift = field->bit_shift;
     while (width) {
@@ -7278,15 +6473,15 @@ static void parse_global_bitfield(uint32_t off, const StructField *field) {
 static uint16_t defer_static_literal(void) {
     if (s_cur_core) cf_die((int)cur_line(), "block-scope compound literal is not a static initializer");
     if (g_cf.global_count >= MAX_GLOBALS) cf_die((int)cur_line(), "too many global variables");
-    s_pos++;
-    CType type = parse_type_name();
+    cf_token_pos++;
+    CType type = cf_parse_type_name();
     expect_tok(TOK_RPAREN, "')' before compound literal initializer");
     uint16_t id = (uint16_t)g_cf.global_count++;
     GlobalVar *var = &g_cf.globals[id];
     memset(var, 0, sizeof(*var));
     var->is_static = var->has_init = 1;
     var->type = type;
-    var->data_off = s_pos;
+    var->data_off = cf_token_pos;
     s_static_literals[s_static_literal_count++] = id;
     uint32_t depth = 0;
     do {
@@ -7294,14 +6489,14 @@ static uint16_t defer_static_literal(void) {
         if (k == TOK_EOF) cf_die((int)cur_line(), "unterminated compound literal initializer");
         if (k == TOK_LBRACE) depth++;
         if (k == TOK_RBRACE) depth--;
-        s_pos++;
+        cf_token_pos++;
     } while (depth);
     return id;
 }
 
 static bool has_static_conditional(void) {
     unsigned depth = 0;
-    for (uint32_t p = s_pos; p < g_cf.tok_count; p++) {
+    for (uint32_t p = cf_token_pos; p < g_cf.tok_count; p++) {
         uint16_t k = g_cf.tokens[p].kind;
         if (!depth) {
             if (k == TOK_QUEST) return true;
@@ -7317,7 +6512,7 @@ static bool has_static_conditional(void) {
 }
 
 static bool parse_static_address(GlobalInit *init, CType *type, bool addressed, bool unary) {
-    uint32_t start = s_pos;
+    uint32_t start = cf_token_pos;
     if (!unary && !addressed && has_static_conditional()) {
         bool take_yes = parse_const_prec(1, true).bits != 0;
         expect_tok(TOK_QUEST, "'?' in constant conditional expression");
@@ -7331,10 +6526,10 @@ static bool parse_static_address(GlobalInit *init, CType *type, bool addressed, 
         *init = take_yes ? yes : no;
         *type = take_yes ? yes_type : no_type;
         return true;
-    } else if (peek_kind() == TOK_LPAREN && !is_compound_literal(s_pos)) {
-        s_pos++;
-        if (is_type_start(s_pos)) {
-            CType cast = parse_type_name();
+    } else if (peek_kind() == TOK_LPAREN && !is_compound_literal(cf_token_pos)) {
+        cf_token_pos++;
+        if (cf_is_type_start(cf_token_pos)) {
+            CType cast = cf_parse_type_name();
             expect_tok(TOK_RPAREN, "')' after constant pointer cast");
             if (!cast.ptr_depth || !parse_static_address(init, type, false, true)) goto no_address;
             *type = cast;
@@ -7343,7 +6538,7 @@ static bool parse_static_address(GlobalInit *init, CType *type, bool addressed, 
             expect_tok(TOK_RPAREN, "')' after constant address");
         }
     } else if (peek_kind() == TOK_AMP && !addressed) {
-        s_pos++;
+        cf_token_pos++;
         if (!parse_static_address(init, type, true, true)) goto no_address;
     } else {
         CType object = {0};
@@ -7355,29 +6550,29 @@ static bool parse_static_address(GlobalInit *init, CType *type, bool addressed, 
             init->sym_kind = INIT_STRING;
             init->val = cur_tok()->val;
             object = make_type(TY_I8);
-            decl_apply_dims(&object, cur_tok()->len + 1u);
-            s_pos++;
-        } else if (is_compound_literal(s_pos)) {
+            cf_decl_apply_dims(&object, cur_tok()->len + 1u);
+            cf_token_pos++;
+        } else if (is_compound_literal(cf_token_pos)) {
             init->sym_kind = INIT_GLOBAL;
             init->sym_id = defer_static_literal();
             object = g_cf.globals[init->sym_id].type;
         } else if (peek_kind() == TOK_IDENT) {
             CfStr name = tok_name(cur_tok());
-            int local = find_local(name);
-            int id = local >= 0 ? s_locals[local].global_idx : find_symbol(SYM_GLOBAL, name);
+            int local = cf_synth_find_local(name);
+            int id = local >= 0 ? s_locals[local].global_idx : cf_synth_find_symbol(SYM_GLOBAL, name);
             if (local >= 0 && id < 0) goto no_address;
             if (id >= 0) {
-                s_pos++;
+                cf_token_pos++;
                 init->sym_kind = INIT_GLOBAL;
                 init->sym_id = (uint16_t)id;
                 object = g_cf.globals[id].type;
                 init->val = parse_subobject_offset(&object, false);
-            } else if ((id = find_symbol(SYM_CORE, name)) >= 0) {
-                s_pos++;
+            } else if ((id = cf_synth_find_symbol(SYM_CORE, name)) >= 0) {
+                cf_token_pos++;
                 init->sym_kind = INIT_CORE;
                 init->sym_id = (uint16_t)id;
-            } else if ((id = find_symbol(SYM_EXTERN, name)) >= 0) {
-                s_pos++;
+            } else if ((id = cf_synth_find_symbol(SYM_EXTERN, name)) >= 0) {
+                cf_token_pos++;
                 init->sym_kind = INIT_EXTERN;
                 init->sym_id = (uint16_t)id;
                 if (g_cf.externs[id].is_var) {
@@ -7388,21 +6583,21 @@ static bool parse_static_address(GlobalInit *init, CType *type, bool addressed, 
         }
         if (!init->sym_kind) goto no_address;
         if (addressed && object.base) *type = addr_of_type(object);
-        else if (object.is_array && !object.ptr_to_arr) *type = ptr_to(object);
+        else if (object.is_array && !object.ptr_to_arr) *type = cf_ptr_to(object);
     }
     while (!unary && (peek_kind() == TOK_PLUS || peek_kind() == TOK_MINUS)) {
         uint16_t op = peek_kind();
         if (addressed || !type->ptr_depth)
             cf_die((int)cur_line(), "constant pointer arithmetic requires an object pointer");
-        s_pos++;
+        cf_token_pos++;
         uint64_t delta = parse_const_prec(binop_prec(op) + 1, true).bits;
-        delta *= cf_type_size(deref_type(*type));
+        delta *= cf_type_size(cf_deref_type(*type));
         init->val = (int64_t)((uint64_t)init->val + (op == TOK_MINUS ? -delta : delta));
     }
     return true;
 
 no_address:
-    s_pos = start;
+    cf_token_pos = start;
     return false;
 }
 
@@ -7415,13 +6610,13 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
     }
     if (ty_is_quad(ty)) {
         bool negative = peek_kind() == TOK_MINUS;
-        if (negative || peek_kind() == TOK_PLUS) s_pos++;
+        if (negative || peek_kind() == TOK_PLUS) cf_token_pos++;
         long double value;
         if (peek_kind() == TOK_FLOAT) {
             value = token_float_value(cur_tok());
-            s_pos++;
+            cf_token_pos++;
         } else {
-            value = (long double)parse_const_expr();
+            value = (long double)cf_parse_const_expr();
         }
         if (negative) value = -value;
         int64_t bits[2] = {0, 0};
@@ -7437,9 +6632,9 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
 static uint32_t parse_glob_init_into(uint32_t data_off, CType *ty, bool standalone) {
     bool flexible = standalone && ty_is_struct(*ty);
     uint32_t extent = 0;
-    if (ty_is_struct(*ty) && is_compound_literal(s_pos)) {
-        s_pos++;
-        CType literal = parse_type_name();
+    if (ty_is_struct(*ty) && is_compound_literal(cf_token_pos)) {
+        cf_token_pos++;
+        CType literal = cf_parse_type_name();
         expect_tok(TOK_RPAREN, "')' before record literal initializer");
         if (!ty_is_struct(literal) || literal.base != ty->base)
             cf_die((int)cur_line(), "record initializer has a different type from its object");
@@ -7455,15 +6650,15 @@ static uint32_t parse_glob_init_into(uint32_t data_off, CType *ty, bool standalo
             record_glob_init(data_off + i, MEM_U8, (unsigned char)bytes[i]);
     } else if (peek_kind() == TOK_LBRACE && (is_init_array(*ty) || ty_is_struct(*ty))) {
         InitCursor cursor = {.frames = {{*ty, data_off, 0}}, .depth = 1, .allow_flexible = flexible};
-        s_pos++;
+        cf_token_pos++;
         while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
             InitSlot slot = init_next_slot(&cursor);
             if (peek_kind() != TOK_LBRACE) {
                 CType value = make_type(TY_VOID);
-                if ((is_init_array(slot.type) || ty_is_struct(slot.type)) && is_compound_literal(s_pos)) {
-                    uint32_t saved = s_pos++;
-                    value = parse_type_name();
-                    s_pos = saved;
+                if ((is_init_array(slot.type) || ty_is_struct(slot.type)) && is_compound_literal(cf_token_pos)) {
+                    uint32_t saved = cf_token_pos++;
+                    value = cf_parse_type_name();
+                    cf_token_pos = saved;
                 }
                 slot = init_elide_braces(&cursor, slot, value);
             }
@@ -7490,14 +6685,14 @@ static uint32_t parse_glob_init_into(uint32_t data_off, CType *ty, bool standalo
                 }
             }
             if (peek_kind() != TOK_COMMA) break;
-            s_pos++;
+            cf_token_pos++;
         }
         expect_tok(TOK_RBRACE, "'}'");
         if (is_init_array(*ty) && !ty->array_len) ty->array_len = cursor.count;
     } else if (peek_kind() == TOK_LBRACE) {
-        s_pos++;
+        cf_token_pos++;
         parse_glob_scalar_init(data_off, *ty);
-        if (peek_kind() == TOK_COMMA) s_pos++;
+        if (peek_kind() == TOK_COMMA) cf_token_pos++;
         expect_tok(TOK_RBRACE, "'}' after scalar initializer");
     } else {
         parse_glob_scalar_init(data_off, *ty);
@@ -7509,14 +6704,14 @@ static uint32_t parse_glob_init_into(uint32_t data_off, CType *ty, bool standalo
 static int64_t parse_const_val_for_type(CType ty) {
     if (ty_is_float(ty)) {
         bool neg = false;
-        if (peek_kind() == TOK_MINUS) { neg = true; s_pos++; }
-        else if (peek_kind() == TOK_PLUS) { s_pos++; }
+        if (peek_kind() == TOK_MINUS) { neg = true; cf_token_pos++; }
+        else if (peek_kind() == TOK_PLUS) { cf_token_pos++; }
         double dv = 0.0;
         if (peek_kind() == TOK_FLOAT) {
             dv = (double)token_float_value(cur_tok());
-            s_pos++;
+            cf_token_pos++;
         } else {
-            dv = (double)parse_const_expr();
+            dv = (double)cf_parse_const_expr();
         }
         if (neg) dv = -dv;
         if (ty_is_f32(ty)) {
@@ -7529,46 +6724,7 @@ static int64_t parse_const_val_for_type(CType ty) {
         memcpy(&bits, &dv, 8);
         return bits;
     }
-    return parse_const_expr();
-}
-
-static void parse_typedef_decl(void) {
-    s_pos++; /* 'typedef' */
-    DeclAttributes common = {0};
-    CType type = parse_type_spec_attrs(NULL, NULL, &common);
-    for (;;) {
-        CType base = type;
-        DeclAttributes attrs = common;
-        parse_pointer_stars(&base);
-        CfStr alias;
-        if (is_fn_ptr_declarator()) {
-            CType fpt;
-            try_parse_fn_ptr_decl(base, &alias, &fpt);
-            base = fpt;
-        } else {
-            alias = parse_declarator_name();
-            if (!alias.len) cf_die((int)cur_line(), "expected typedef alias name");
-            if (peek_kind() == TOK_LPAREN) {
-                FnSig sig = parse_fn_parameters(base, NULL);
-                base = make_type(TY_VOID);
-                base.fn_sig = register_fn_sig(sig);
-            }
-            parse_array_dimensions(&base, false);
-        }
-        parse_attributes(&attrs);
-        if (attrs.packed)
-            cf_die((int)cur_line(), "packed attribute must be applied to a struct, union or field");
-        if (attrs.alignment) {
-            base.alignment = 0;
-            if (base.ptr_depth || base.is_array || ty_is_struct(base) || attrs.alignment > cf_type_align(base))
-                cf_die((int)cur_line(), "aligned typedef requires a scalar and alignment no greater than its natural alignment");
-            base.alignment = attrs.alignment;
-        }
-        add_typedef(alias, base);
-        if (peek_kind() != TOK_COMMA) break;
-        s_pos++;
-    }
-    expect_tok(TOK_SEMI, "';' after typedef");
+    return cf_parse_const_expr();
 }
 
 static void retain_body(uint16_t index, uint16_t *queue, uint32_t *count) {
@@ -7609,7 +6765,7 @@ static void find_object_bodies(void) {
         for (uint32_t j = body->body_tok; j < body->body_end; j++) {
             const Token *token = &g_cf.tokens[j];
             if (token->kind != TOK_IDENT) continue;
-            int cid = find_symbol(SYM_CORE, tok_name(token));
+            int cid = cf_synth_find_symbol(SYM_CORE, tok_name(token));
             if (cid >= 0) retain_body(by_core[cid], queue, &count);
         }
     }
@@ -7670,7 +6826,6 @@ void cf_synth_program(void) {
     g_cf.const_count   = 0;
     g_cf.label_count   = 0;
     g_cf.struct_count  = 0;
-    g_cf.fn_sig_count  = 0;
     g_cf.global_count  = 0;
     g_cf.data_used     = 0;
     g_cf.extern_count  = 0;
@@ -7680,12 +6835,8 @@ void cf_synth_program(void) {
     g_cf.stat_mux_gates  = 0;
     g_cf.stat_tail_calls = 0;
 
-    s_typedef_count    = 0;
-    s_array_shapes     = 0;
     s_enum_count       = 0;
     s_func_body_count  = 0;
-    s_param_type_count = 0;
-    s_body_param_count = 0;
     s_object_ir_used   = 0;
     s_object_ir_next   = 0;
     s_glob_init_count  = 0;
@@ -7694,42 +6845,43 @@ void cf_synth_program(void) {
     s_cur_core_id = -1;
     s_local_count = s_user_lbl_count = s_user_lbl_highwater = 0;
     s_static_local_seq = 0;
-    s_pos              = 0;
+    cf_token_pos              = 0;
 
     /* The name indexes must be cleared with the tables they describe. */
     sym_index_clear_all();
+    cf_decl_reset();
 
     register_builtin_typedefs();
 
     /* ---- Pass A: Top-level declarations (types, globals, externs, func headers) ---- */
     while (peek_kind() != TOK_EOF) {
-        if (peek_kind() == TOK_SEMI) { s_pos++; continue; }
+        if (peek_kind() == TOK_SEMI) { cf_token_pos++; continue; }
 
         if (peek_kind() == TOK_KW_TYPEDEF) {
-            parse_typedef_decl();
+            cf_parse_typedef_decl();
             continue;
         }
 
         bool is_ext = false, is_stat = false;
         DeclAttributes common = {0};
-        CType base = parse_type_spec_attrs(&is_ext, &is_stat, &common);
+        CType base = cf_parse_type_spec_attrs(&is_ext, &is_stat, &common);
         if (peek_kind() == TOK_SEMI) {
             /* Standalone `struct S { ... };`, `union U { ... };`, or `enum E { ... };` */
-            s_pos++;
+            cf_token_pos++;
             continue;
         }
 
         CType ty = base;
-        parse_pointer_stars(&ty);
+        cf_parse_pointer_stars(&ty);
         CfStr name;
         bool is_fn_ptr_var = false;
         if (is_fn_ptr_declarator()) {
             CType fpt;
-            try_parse_fn_ptr_decl(ty, &name, &fpt);
+            cf_try_parse_fn_ptr_decl(ty, &name, &fpt);
             ty = fpt;
             is_fn_ptr_var = true;
         } else {
-            name = parse_declarator_name();
+            name = cf_parse_declarator_name();
             if (!name.len) cf_die((int)cur_line(), "expected declaration identifier");
         }
         DeclAttributes attrs = common;
@@ -7739,24 +6891,24 @@ void cf_synth_program(void) {
             if (attrs.alignment || attrs.packed)
                 cf_die((int)cur_line(), "object alignment attributes require an object declaration");
             CfStr pnames[MAX_CALL_ARGS];
-            FnSig sig = parse_fn_parameters(ty, pnames);
+            FnSig sig = cf_parse_fn_parameters(ty, pnames);
             ty = sig.ret_type;
             uint8_t nparams = sig.num_params;
             bool is_va = sig.is_variadic;
             parse_attributes(&attrs);
 
             if (peek_kind() == TOK_SEMI) {
-                s_pos++;
+                cf_token_pos++;
                 /* Reserve core storage for definitions and internal declarations. */
                 if (!is_stat || is_ext) {
-                    int eid = find_symbol(SYM_EXTERN, name);
+                    int eid = cf_synth_find_symbol(SYM_EXTERN, name);
                     if (eid < 0) {
                         if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
                         eid = (int)g_cf.extern_count++;
                         sym_index_add(SYM_EXTERN, eid, name);
                     }
                     ExternFn *ef = &g_cf.externs[eid];
-                    uint8_t visibility = merge_visibility(ef->visibility, attrs.visibility);
+                    uint8_t visibility = cf_merge_visibility(ef->visibility, attrs.visibility);
                     bool no_inline = ef->no_inline || attrs.no_inline;
                     memset(ef, 0, sizeof(*ef));
                     cf_str_terminate(ef->name, name);
@@ -7767,12 +6919,12 @@ void cf_synth_program(void) {
                     ef->visibility = visibility;
                     ef->no_inline = no_inline;
                     if (no_inline) {
-                        int cid = find_symbol(SYM_CORE, name);
+                        int cid = cf_synth_find_symbol(SYM_CORE, name);
                         if (cid >= 0) g_cf.cores[cid].no_inline = true;
                     }
                 } else {
                     /* Forward declaration of internal function */
-                    int cid = find_symbol(SYM_CORE, name);
+                    int cid = cf_synth_find_symbol(SYM_CORE, name);
                     if (cid < 0) {
                         if (g_cf.core_count >= MAX_CORES) cf_die((int)cur_line(), "too many functions");
                         cid = (int)g_cf.core_count++;
@@ -7789,10 +6941,10 @@ void cf_synth_program(void) {
                     g_cf.cores[cid].no_inline |= attrs.no_inline;
                 }
             } else if (peek_kind() == TOK_LBRACE) {
-                int cid = find_symbol(SYM_CORE, name);
+                int cid = cf_synth_find_symbol(SYM_CORE, name);
                 bool internal = is_stat || (cid >= 0 && g_cf.cores[cid].is_static);
-                int eid = find_symbol(SYM_EXTERN, name);
-                uint8_t visibility = merge_visibility(eid >= 0 ? g_cf.externs[eid].visibility : 0,
+                int eid = cf_synth_find_symbol(SYM_EXTERN, name);
+                uint8_t visibility = cf_merge_visibility(eid >= 0 ? g_cf.externs[eid].visibility : 0,
                                                       attrs.visibility);
                 bool no_inline = attrs.no_inline || (cid >= 0 && g_cf.cores[cid].no_inline) ||
                                  (eid >= 0 && g_cf.externs[eid].no_inline);
@@ -7806,7 +6958,7 @@ void cf_synth_program(void) {
                 cf_str_terminate(c->name, name);
                 c->ret_type    = ty;
                 c->param_offset = sig.param_offset;
-                c->body_param_offset = save_body_params(pnames, nparams);
+                c->body_param_offset = cf_save_body_params(pnames, nparams);
                 c->num_params  = nparams;
                 c->is_variadic = is_va ? 1 : 0;
                 c->is_defined  = 1;
@@ -7820,7 +6972,7 @@ void cf_synth_program(void) {
 
                 FuncBodyInfo *fb = &s_func_bodies[s_func_body_count++];
                 fb->core_id  = cid;
-                fb->body_tok = s_pos;
+                fb->body_tok = cf_token_pos;
                 fb->reachable = false;
                 fb->ir_count = 0;
 
@@ -7828,10 +6980,10 @@ void cf_synth_program(void) {
                 int depth = 0;
                 while (peek_kind() != TOK_EOF) {
                     if (peek_kind() == TOK_LBRACE) depth++;
-                    else if (peek_kind() == TOK_RBRACE) { depth--; s_pos++; if (depth == 0) break; continue; }
-                    s_pos++;
+                    else if (peek_kind() == TOK_RBRACE) { depth--; cf_token_pos++; if (depth == 0) break; continue; }
+                    cf_token_pos++;
                 }
-                fb->body_end = s_pos;
+                fb->body_end = cf_token_pos;
             } else {
                 cf_die((int)cur_line(), "expected ';' or '{' after function header");
             }
@@ -7840,7 +6992,7 @@ void cf_synth_program(void) {
 
         /* Global variable declaration(s) */
         for (;;) {
-            parse_array_dimensions(&ty, false);
+            cf_parse_array_dimensions(&ty, false);
             parse_attributes(&attrs);
             if (attrs.packed)
                 cf_die((int)cur_line(), "packed attribute must be applied to a struct, union or field");
@@ -7853,13 +7005,13 @@ void cf_synth_program(void) {
             if (is_ext && peek_kind() != TOK_ASSIGN) {
                 register_extern_var(name, ty, attrs.visibility);
                 if (peek_kind() == TOK_COMMA) {
-                    s_pos++;
+                    cf_token_pos++;
                     ty = base;
                     attrs = common;
-                    parse_pointer_stars(&ty);
+                    cf_parse_pointer_stars(&ty);
                     if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected global name");
                     name = tok_name(cur_tok());
-                    s_pos++;
+                    cf_token_pos++;
                     continue;
                 }
                 break;
@@ -7869,12 +7021,12 @@ void cf_synth_program(void) {
             GlobalVar *gv = &g_cf.globals[gi];
             memset(gv, 0, sizeof(*gv));
             bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
-            int prior = object ? find_symbol(SYM_GLOBAL, name) : -1;
-            int decl = find_symbol(SYM_EXTERN, name);
-            gv->visibility = merge_visibility(decl >= 0 ? g_cf.externs[decl].visibility : 0,
+            int prior = object ? cf_synth_find_symbol(SYM_GLOBAL, name) : -1;
+            int decl = cf_synth_find_symbol(SYM_EXTERN, name);
+            gv->visibility = cf_merge_visibility(decl >= 0 ? g_cf.externs[decl].visibility : 0,
                                                attrs.visibility);
             if (prior >= 0)
-                gv->visibility = merge_visibility(g_cf.globals[prior].visibility, gv->visibility);
+                gv->visibility = cf_merge_visibility(g_cf.globals[prior].visibility, gv->visibility);
             cf_str_terminate(gv->name, name);
             sym_index_add(SYM_GLOBAL, gi, name);
             gv->is_static = is_stat ? 1 : 0;
@@ -7893,7 +7045,7 @@ void cf_synth_program(void) {
              * refer to the object being defined (`&S_sfx[i]` inside S_sfx[]). */
             gv->type = ty;
             if (gv->has_init) {
-                s_pos++;
+                cf_token_pos++;
                 gv->byte_size = parse_glob_init_into(gv->data_off, &ty, true);
             } else {
                 gv->byte_size = cf_type_size(ty);
@@ -7917,16 +7069,16 @@ void cf_synth_program(void) {
             }
 
             if (peek_kind() == TOK_COMMA) {
-                s_pos++;
+                cf_token_pos++;
                 ty = base;
                 attrs = common;
-                parse_pointer_stars(&ty);
+                cf_parse_pointer_stars(&ty);
                 if (is_fn_ptr_declarator()) {
                     CType fpt;
-                    try_parse_fn_ptr_decl(ty, &name, &fpt);
+                    cf_try_parse_fn_ptr_decl(ty, &name, &fpt);
                     ty = fpt;
                 } else {
-                    name = parse_declarator_name();
+                    name = cf_parse_declarator_name();
                     if (!name.len) cf_die((int)cur_line(), "expected global name");
                 }
                 continue;
@@ -7938,7 +7090,7 @@ void cf_synth_program(void) {
 
     for (uint32_t i = 0; i < s_static_literal_count; i++) {
         GlobalVar *var = &g_cf.globals[s_static_literals[i]];
-        s_pos = var->data_off;
+        cf_token_pos = var->data_off;
         uint32_t align = cf_type_align(var->type);
         var->data_off = (g_cf.data_used + align - 1) & ~(align - 1);
         var->byte_size = parse_glob_init_into(var->data_off, &var->type, false);
@@ -7949,7 +7101,7 @@ void cf_synth_program(void) {
 
     /* Register undefined function declarations as externs before Pass B. */
     for (uint32_t i = 0; i < g_cf.core_count; i++) {
-        if (g_cf.cores[i].is_defined || find_symbol(SYM_EXTERN, symbol_name(SYM_CORE, i)) >= 0)
+        if (g_cf.cores[i].is_defined || cf_synth_find_symbol(SYM_EXTERN, symbol_name(SYM_CORE, i)) >= 0)
             continue;
         if (g_cf.extern_count >= MAX_EXTERNS) continue;
         {
@@ -8037,7 +7189,7 @@ void cf_synth_program(void) {
             }
         }
 
-        s_pos = fb->body_tok;
+        cf_token_pos = fb->body_tok;
         synth_block(NULL);
         flush_dirty_flops();
 
@@ -8089,7 +7241,7 @@ void cf_synth_program(void) {
     for (uint32_t i = 0; i < s_glob_init_count; i++) {
         GlobalInit *init = &s_glob_inits[i];
         if (init->sym_kind != INIT_EXTERN || g_cf.externs[init->sym_id].is_var) continue;
-        int cid = find_symbol(SYM_CORE, symbol_name(SYM_EXTERN, init->sym_id));
+        int cid = cf_synth_find_symbol(SYM_CORE, symbol_name(SYM_EXTERN, init->sym_id));
         if (cid >= 0 && g_cf.cores[cid].is_defined) {
             init->sym_kind = INIT_CORE;
             init->sym_id = (uint16_t)cid;
@@ -8164,7 +7316,7 @@ void cf_synth_program(void) {
              * function used to yield that TU's code base. */
             if (n->imm < 0 || n->imm >= (int32_t)g_cf.core_count) continue;
             if (g_cf.cores[n->imm].is_defined) continue;
-            ei = find_symbol(SYM_EXTERN, symbol_name(SYM_CORE, n->imm));
+            ei = cf_synth_find_symbol(SYM_EXTERN, symbol_name(SYM_CORE, n->imm));
             if (ei >= 0) {
                 n->aux = 1;
                 n->imm = (int32_t)ei;
@@ -8174,7 +7326,7 @@ void cf_synth_program(void) {
         if (n->op != OP_CORE_CALL && n->op != OP_CORE_TAIL) continue;
         if (n->imm < 0 || n->imm >= (int32_t)g_cf.core_count) continue;
         if (g_cf.cores[n->imm].is_defined) continue;
-        ei = find_symbol(SYM_EXTERN, symbol_name(SYM_CORE, n->imm));
+        ei = cf_synth_find_symbol(SYM_EXTERN, symbol_name(SYM_CORE, n->imm));
         if (ei >= 0) {
             n->op = OP_EXTERN_CALL;   /* extern tail == plain call + epilogue */
             n->imm = (int32_t)ei;
