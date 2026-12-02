@@ -39,7 +39,7 @@ RUNTIME_INTRINSICS = {"cf_run_parallel"}
 # Darwin virtual headers, which a Linux build does not emit.
 DARWIN_ONLY = {"__error", "mach_absolute_time", "mach_timebase_info",
                "pthread_jit_write_protect_np", "sys_icache_invalidate"}
-LINUX_ONLY = {"ptrace"}
+LINUX_ONLY = {"ptrace", "syscall"}
 
 
 def find_in(path, pattern):

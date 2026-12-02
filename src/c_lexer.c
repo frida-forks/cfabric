@@ -44,6 +44,7 @@
 #include <sys/wait.h>
 #ifdef __linux__
 #include <sys/ptrace.h>
+#include <sys/syscall.h>
 #endif
 
 #define MAX_MACRO_PARAMS 127
@@ -1278,6 +1279,9 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern int execv(const char *, char *const *);\n"
                 "extern void _exit(int);\n"
             );
+#ifdef __linux__
+            pp_emit_str("extern long syscall(long, ...);\n");
+#endif
 #ifdef __APPLE__
             /* Reached by a CFabric-compiled runtime.c, which has no <__APPLE__>
              * and so cannot include <libkern/OSCacheControl.h> itself.  Darwin's
@@ -1396,6 +1400,13 @@ static bool inject_virtual_header(CfStr hdr) {
             );
         }
 #ifdef __linux__
+    } else if (cf_str_eq(hdr, CF_STR_LIT("sys/syscall.h"))) {
+#ifdef SYS_process_vm_readv
+        DEFINE_HOST_INT(SYS_process_vm_readv);
+        DEFINE_HOST_INT(SYS_process_vm_writev);
+        DEFINE_HOST_INT(__NR_process_vm_readv);
+        DEFINE_HOST_INT(__NR_process_vm_writev);
+#endif
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/ptrace.h"))) {
         if (!s_vhdr_seen[VH_PTRACE]) {
             s_vhdr_seen[VH_PTRACE] = 1;
