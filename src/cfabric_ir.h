@@ -37,6 +37,7 @@
 #define MAX_USER_SYMS     256       /* Up to 256 cf_add_symbol() host bindings */
 #define MAX_STRUCTS       2048      /* Up to 2048 struct/union definitions */
 #define MAX_TYPEDEFS      4096       /* Up to 4096 typedef aliases */
+#define CF_IDENT_SIZE     256        /* Identifier bytes, including the terminator */
 #define MAX_CALL_ARGS     64        /* Arguments per call.  The emitters place
                                      * args past the 8th in the caller's outgoing
                                      * stack area, so the ceiling is the synth-side
@@ -541,7 +542,7 @@ typedef struct {
 } StructField;
 
 typedef struct {
-    char        name[48];
+    char        name[CF_IDENT_SIZE];
     uint32_t    size;
     uint32_t    align;
     uint16_t    num_fields;
@@ -554,7 +555,7 @@ typedef struct {
 enum SymbolVisibility { VIS_UNSET, VIS_DEFAULT, VIS_HIDDEN, VIS_PROTECTED, VIS_INTERNAL };
 
 typedef struct {
-    char     name[48];
+    char     name[CF_IDENT_SIZE];
     CType    type;
     uint32_t data_off;
     uint32_t byte_size;
@@ -580,7 +581,7 @@ typedef struct {
 enum VaArea { VA_STACK, VA_GR_TOP, VA_VR_TOP };
 
 typedef struct {
-    char     name[64];
+    char     name[CF_IDENT_SIZE];
     CType    ret_type;          /* is_var: the variable's type */
     CType    param_types[16];
     uint8_t  num_params;
@@ -591,12 +592,12 @@ typedef struct {
 } ExternFn;
 
 typedef struct {
-    char     name[64];
+    char     name[CF_IDENT_SIZE];
     void    *addr;
 } UserSym;
 
 typedef struct {
-    char     name[64];
+    char     name[CF_IDENT_SIZE];
     CType    ret_type;
     CType    param_types[16];
     uint8_t  num_params;

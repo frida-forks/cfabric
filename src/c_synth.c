@@ -114,22 +114,13 @@ static inline Token *cur_tok(void) { return &g_cf.tokens[s_pos]; }
 static inline uint16_t peek_kind(void) { return g_cf.tokens[s_pos].kind; }
 static inline uint32_t cur_line(void) { return g_cf.tokens[s_pos].line; }
 
-/* Preserve the name widths used by parser lookups and exported symbols. */
-enum {
-    SHORT_NAME_MAX = sizeof(g_cf.globals[0].name) - 1,
-    LINK_NAME_MAX = sizeof(g_cf.cores[0].name) - 1
-};
-
 static inline CfStr tok_text(const Token *t) {
     return cf_str(g_cf.pp_buf + t->val, t->len);
 }
 
 static inline CfStr tok_name(const Token *t) {
-    return cf_str_clip(tok_text(t), SHORT_NAME_MAX);
-}
-
-static inline CfStr tok_link_name(const Token *t) {
-    return cf_str_clip(tok_text(t), LINK_NAME_MAX);
+    if (t->len >= CF_IDENT_SIZE) cf_die((int)t->line, "identifier exceeds %d bytes", CF_IDENT_SIZE - 1);
+    return tok_text(t);
 }
 
 static bool tok_is_ident_eq(const Token *t, CfStr name) {
@@ -1019,13 +1010,13 @@ static bool is_fn_ptr_declarator(void) {
     return peek_kind() == TOK_LPAREN && g_cf.tokens[s_pos + 1].kind == TOK_STAR;
 }
 
-static bool try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, size_t max_len, CType *out_ty);
+static bool try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, CType *out_ty);
 
 static bool is_function_type(CType type) {
     return type.fn_sig && !type.ptr_depth;
 }
 
-static CfStr parse_declarator_name(size_t max_len) {
+static CfStr parse_declarator_name(void) {
     uint32_t first = s_pos;
     while (peek_kind() == TOK_LPAREN) s_pos++;
     uint32_t parens = s_pos - first;
@@ -1033,7 +1024,7 @@ static CfStr parse_declarator_name(size_t max_len) {
         s_pos = first;
         return (CfStr){0};
     }
-    CfStr name = cf_str_clip(tok_text(cur_tok()), max_len);
+    CfStr name = tok_name(cur_tok());
     s_pos++;
     while (parens--) expect_tok(TOK_RPAREN, "')' after declarator name");
     return name;
@@ -1059,10 +1050,10 @@ static FnSig parse_fn_parameters(CType ret_ty, CfStr *names) {
             parse_pointer_stars(&pt);
             CfStr name = {0};
             CType fnptr;
-            if (try_parse_fn_ptr_decl(pt, &name, SHORT_NAME_MAX, &fnptr)) {
+            if (try_parse_fn_ptr_decl(pt, &name, &fnptr)) {
                 pt = fnptr;
             } else {
-                name = parse_declarator_name(SHORT_NAME_MAX);
+                name = parse_declarator_name();
                 if (peek_kind() == TOK_LBRACK) {
                     s_pos++;
                     if (peek_kind() != TOK_RBRACK) (void)parse_const_expr();
@@ -1096,7 +1087,7 @@ static FnSig parse_fn_parameters(CType ret_ty, CfStr *names) {
 }
 
 /* Parses `(*[name][ [N] ])(param_types...)` after return type specifier + return stars */
-static bool try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, size_t max_len, CType *out_ty) {
+static bool try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, CType *out_ty) {
     if (!is_fn_ptr_declarator()) return false;
     s_pos += 2; /* skip '(' '*' */
     while (is_type_qualifier(peek_kind()) || peek_kind() == TOK_STAR) {
@@ -1104,7 +1095,7 @@ static bool try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, size_t max_len,
     }
     if (out_name) *out_name = (CfStr){0};
     if (peek_kind() == TOK_IDENT) {
-        if (out_name) *out_name = cf_str_clip(tok_text(cur_tok()), max_len);
+        if (out_name) *out_name = tok_name(cur_tok());
         s_pos++;
     }
     uint8_t  is_arr = 0;
@@ -1190,7 +1181,7 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
             bool flexible = false;
             if (is_fn_ptr_declarator()) {
                 CType fpt;
-                try_parse_fn_ptr_decl(ft, &fname, SHORT_NAME_MAX, &fpt);
+                try_parse_fn_ptr_decl(ft, &fname, &fpt);
                 ft = fpt;
             } else if (peek_kind() == TOK_IDENT) {
                 fname = tok_name(cur_tok());
@@ -1424,7 +1415,7 @@ static CType parse_type_name(void) {
     parse_pointer_stars(&t);
     if (is_fn_ptr_declarator()) {
         CType fpt;
-        try_parse_fn_ptr_decl(t, NULL, 0, &fpt);
+        try_parse_fn_ptr_decl(t, NULL, &fpt);
         return fpt;
     }
     if (peek_kind() == TOK_LBRACK) {
@@ -2130,7 +2121,7 @@ static ExprVal synth_postfix(LVal *out_lv) {
             expect_tok(TOK_RPAREN, "')'");
         }
     } else if (t->kind == TOK_IDENT) {
-        CfStr name = tok_link_name(t);
+        CfStr name = tok_name(t);
         uint32_t line = t->line;
         s_pos++;
 
@@ -2913,7 +2904,7 @@ static ExprVal synth_unary(void) {
     if (k == TOK_AMP) {
         s_pos++;
         if (peek_kind() == TOK_IDENT) {
-            CfStr fname = tok_link_name(cur_tok());
+            CfStr fname = tok_name(cur_tok());
             /* `&name` is the function's address; `&name(...)` is not -- that is
              * the address of a call result, e.g. Doom-style
              * `&cur_tok()->val`, which is an ordinary member lvalue. */
@@ -3838,7 +3829,7 @@ static void synth_local_decl(void) {
         CfStr name;
         if (is_fn_ptr_declarator()) {
             CType fpt;
-            try_parse_fn_ptr_decl(ty, &name, SHORT_NAME_MAX, &fpt);
+            try_parse_fn_ptr_decl(ty, &name, &fpt);
             ty = fpt;
         } else {
             if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected variable name");
@@ -7226,7 +7217,7 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
             return;
         }
         if (peek_kind() == TOK_IDENT) {
-            CfStr fn = tok_link_name(cur_tok());
+            CfStr fn = tok_name(cur_tok());
             /* A definition in this TU wins over a header's `extern` decl:
              * `extern int t[];` + `int t[] = {...};` must resolve locally. */
             int gid = find_symbol(SYM_GLOBAL, fn);
@@ -7355,10 +7346,10 @@ static void parse_typedef_decl(void) {
         CfStr alias;
         if (is_fn_ptr_declarator()) {
             CType fpt;
-            try_parse_fn_ptr_decl(base, &alias, SHORT_NAME_MAX, &fpt);
+            try_parse_fn_ptr_decl(base, &alias, &fpt);
             base = fpt;
         } else {
-            alias = parse_declarator_name(SHORT_NAME_MAX);
+            alias = parse_declarator_name();
             if (!alias.len) cf_die((int)cur_line(), "expected typedef alias name");
             if (peek_kind() == TOK_LPAREN) {
                 FnSig sig = parse_fn_parameters(base, NULL);
@@ -7432,7 +7423,7 @@ static void find_object_bodies(void) {
         for (uint32_t j = body->body_tok; j < body->body_end; j++) {
             const Token *token = &g_cf.tokens[j];
             if (token->kind != TOK_IDENT) continue;
-            int cid = find_symbol(SYM_CORE, tok_link_name(token));
+            int cid = find_symbol(SYM_CORE, tok_name(token));
             if (cid >= 0) retain_body(by_core[cid], queue, &count);
         }
     }
@@ -7494,11 +7485,11 @@ void cf_synth_program(void) {
         bool is_fn_ptr_var = false;
         if (is_fn_ptr_declarator()) {
             CType fpt;
-            try_parse_fn_ptr_decl(ty, &name, LINK_NAME_MAX, &fpt);
+            try_parse_fn_ptr_decl(ty, &name, &fpt);
             ty = fpt;
             is_fn_ptr_var = true;
         } else {
-            name = parse_declarator_name(LINK_NAME_MAX);
+            name = parse_declarator_name();
             if (!name.len) cf_die((int)cur_line(), "expected declaration identifier");
         }
         DeclAttributes attrs = common;
@@ -7628,7 +7619,7 @@ void cf_synth_program(void) {
                     attrs = common;
                     parse_pointer_stars(&ty);
                     if (peek_kind() != TOK_IDENT) cf_die((int)cur_line(), "expected global name");
-                    name = tok_link_name(cur_tok());
+                    name = tok_name(cur_tok());
                     s_pos++;
                     continue;
                 }
@@ -7638,16 +7629,15 @@ void cf_synth_program(void) {
             uint32_t gi = g_cf.global_count++;
             GlobalVar *gv = &g_cf.globals[gi];
             memset(gv, 0, sizeof(*gv));
-            CfStr global_name = cf_str_clip(name, SHORT_NAME_MAX);
             bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
-            int prior = object ? find_symbol(SYM_GLOBAL, global_name) : -1;
-            int decl = find_symbol(SYM_EXTERN, global_name);
+            int prior = object ? find_symbol(SYM_GLOBAL, name) : -1;
+            int decl = find_symbol(SYM_EXTERN, name);
             gv->visibility = merge_visibility(decl >= 0 ? g_cf.externs[decl].visibility : 0,
                                                attrs.visibility);
             if (prior >= 0)
                 gv->visibility = merge_visibility(g_cf.globals[prior].visibility, gv->visibility);
-            cf_str_terminate(gv->name, global_name);
-            sym_index_add(SYM_GLOBAL, gi, global_name);
+            cf_str_terminate(gv->name, name);
+            sym_index_add(SYM_GLOBAL, gi, name);
             gv->is_static = is_stat ? 1 : 0;
             gv->has_init = peek_kind() == TOK_ASSIGN;
             if (object && !gv->has_init && ty.is_array && !ty.array_len) ty.array_len = 1;
@@ -7693,10 +7683,10 @@ void cf_synth_program(void) {
                 parse_pointer_stars(&ty);
                 if (is_fn_ptr_declarator()) {
                     CType fpt;
-                    try_parse_fn_ptr_decl(ty, &name, LINK_NAME_MAX, &fpt);
+                    try_parse_fn_ptr_decl(ty, &name, &fpt);
                     ty = fpt;
                 } else {
-                    name = parse_declarator_name(LINK_NAME_MAX);
+                    name = parse_declarator_name();
                     if (!name.len) cf_die((int)cur_line(), "expected global name");
                 }
                 continue;

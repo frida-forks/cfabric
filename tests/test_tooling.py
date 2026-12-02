@@ -116,8 +116,14 @@ def test_native_object(td):
             __attribute__((visibility("hidden"))) int external = 5;
             int extra(void) __attribute__((visibility("protected")));
             static unsigned char large[65537] = {[0 ... 65536] = 4, [32768] = 5};
+            static int the_register_set_with_an_identifier_longer_than_sixty_three_bytes_a = 3;
+            static int the_register_set_with_an_identifier_longer_than_sixty_three_bytes_b = 4;
+            enum { the_register_set_with_an_identifier_longer_than_sixty_three_bytes_c = 7 };
             int extra(void) {
                 if (large[0] != 4 || large[32768] != 5 || large[65536] != 4) return -1;
+                if (the_register_set_with_an_identifier_longer_than_sixty_three_bytes_a +
+                    the_register_set_with_an_identifier_longer_than_sixty_three_bytes_b !=
+                    the_register_set_with_an_identifier_longer_than_sixty_three_bytes_c) return -1;
                 return external;
             }
         """,

@@ -557,8 +557,8 @@ void *cf_resolve_extern_quiet(const char *name) { return cf_resolve_internal(nam
 /* Bucket count for the symbol index; a power of two so the hash can be masked. */
 #define CF_LINK_HASH_BUCKETS CF_LINK_MAX_SYMS
 
-typedef struct { char name[64]; uint32_t value; uint32_t body_value; uint8_t is_code; } CfLinkSym;
-typedef struct { uint32_t patch_off; char name[64]; } CfLinkReloc;
+typedef struct { char name[CF_IDENT_SIZE]; uint32_t value; uint32_t body_value; uint8_t is_code; } CfLinkSym;
+typedef struct { uint32_t patch_off; char name[CF_IDENT_SIZE]; } CfLinkReloc;
 
 typedef struct {
     CfLinkSym   syms[CF_LINK_MAX_SYMS];
@@ -621,7 +621,7 @@ void cf_link_add_sym(const char *name, int is_code, uint32_t value, uint32_t bod
         cf_die(0, "too many link symbols (max %d)", CF_LINK_MAX_SYMS);
     CfLinkSym *sy = &s_link.syms[s_link.sym_count++];
     memset(sy, 0, sizeof(*sy));
-    strncpy(sy->name, name, 63);
+    snprintf(sy->name, sizeof(sy->name), "%s", name);
     sy->is_code = (uint8_t)(is_code ? 1 : 0);
     sy->value   = value;
     sy->body_value = body_value;
@@ -684,8 +684,7 @@ void cf_link_record_reloc(uint32_t patch_off, const char *name) {
     }
     CfLinkReloc *r = &s_link.relocs[s_link.reloc_count++];
     r->patch_off = patch_off;
-    strncpy(r->name, name, 63);
-    r->name[63] = '\0';
+    snprintf(r->name, sizeof(r->name), "%s", name);
 }
 
 /* Read-only views of the link tables, used by the parallel linker to import a

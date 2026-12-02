@@ -303,7 +303,7 @@ static int32_t  s_ind_type[MAX_NODES];   /* OP_CALL_IND node -> type index */
  * such as printf get several imports with the same name and different types;
  * the host provides a single JS function per name. */
 #define MAX_WIMPORT 128
-typedef struct { char name[64]; int32_t type; } WImport;
+typedef struct { char name[CF_IDENT_SIZE]; int32_t type; } WImport;
 static WImport  s_wimports[MAX_WIMPORT];
 static int      s_nwimports;
 static int32_t  s_ext_import[MAX_NODES]; /* OP_EXTERN_CALL node -> import index */

@@ -59,7 +59,7 @@ void *cf_get_fn(const char *name) {
 }
 
 int cf_add_symbol(const char *name, void *addr) {
-    if (!name || !addr) return -1;
+    if (!name || !addr || strlen(name) >= CF_IDENT_SIZE) return -1;
     for (uint32_t i = 0; i < g_cf.user_sym_count; i++) {
         if (strcmp(g_cf.user_syms[i].name, name) == 0) {
             g_cf.user_syms[i].addr = addr;
@@ -67,8 +67,7 @@ int cf_add_symbol(const char *name, void *addr) {
         }
     }
     if (g_cf.user_sym_count >= MAX_USER_SYMS) return -1;
-    strncpy(g_cf.user_syms[g_cf.user_sym_count].name, name, 63);
-    g_cf.user_syms[g_cf.user_sym_count].name[63] = '\0';
+    strcpy(g_cf.user_syms[g_cf.user_sym_count].name, name);
     g_cf.user_syms[g_cf.user_sym_count].addr = addr;
     g_cf.user_sym_count++;
     return 0;
