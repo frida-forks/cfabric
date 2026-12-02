@@ -34,6 +34,16 @@ static mach_timebase_info_data_t g_timebase;
 /* Master static compiler state in .bss */
 CFState g_cf;
 
+void cf_grow_core_slots(IPCore *core) {
+    if (core->slot_capacity == MAX_LOCALS) cf_die(0, "Flip-Flop slot overflow");
+    uint16_t capacity = core->slot_capacity ? core->slot_capacity * 2 : 16;
+    if (capacity > MAX_LOCALS) capacity = MAX_LOCALS;
+    FlopSlot *slots = realloc(core->slots, capacity * sizeof(*slots));
+    if (!slots) cf_die(0, "cannot grow Flip-Flop slot table");
+    core->slots = slots;
+    core->slot_capacity = capacity;
+}
+
 /* The input and preprocessor each start in a static buffer. Only buffers
  * that have moved to the heap can be passed to realloc.  Growth is opt-in:
  * by default an oversized source is rejected instead of allocating. */

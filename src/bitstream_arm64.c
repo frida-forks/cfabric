@@ -566,7 +566,7 @@ static void emit_one_core_arm64(IPCore *core) {
     if (core->uses_va_start) {
         uint32_t gp = 0, fp = 0;
         for (uint8_t p = 0; p < core->num_params; p++) {
-            if (core->flop_is_fp[p] || ty_is_quad(g_cf.param_types[core->param_offset + p])) fp++;
+            if (core->slots[p].is_fp || ty_is_quad(g_cf.param_types[core->param_offset + p])) fp++;
             else gp++;
         }
         va_gprs = gp < 8 ? 8 - gp : 0;
@@ -636,7 +636,7 @@ static void emit_one_core_arm64(IPCore *core) {
     uint32_t args_off = arm_frameless ? 0u : (arm_merged ? s_frame_size : s_frame_size + 16u);
     uint32_t int_arg = 0, fp_arg = 0, stack_param = args_off;
     for (uint8_t p = 0; p < core->num_params; p++) {
-        uint8_t phys = core->flop_phys[p];
+        uint8_t phys = core->slots[p].phys;
         if (ty_is_quad(g_cf.param_types[core->param_offset + p])) {
             uint32_t source = fp_arg++;
             if (source >= 8u) {
@@ -647,14 +647,14 @@ static void emit_one_core_arm64(IPCore *core) {
             }
             uint32_t offset = g_cf.body_params[core->body_param_offset + p].quad_offset;
             a_vmem_op(true, source, 31, WIRE_NONE, (int32_t)(s_local_mem_base + offset));
-        } else if (core->flop_is_fp[p]) {
+        } else if (core->slots[p].is_fp) {
             uint32_t sreg = (fp_arg < 8u) ? fp_arg : 0u;
             bool on_stk = (fp_arg >= 8u);
             if (on_stk) { a_stack_mem(A_LDR_D, 0, 31, (int32_t)stack_param); stack_param += 8; }
             if (phys != REG_SPILLED && phys != REG_NONE) {
-                a_fmov_reg(REG_FP_NUM(phys), sreg, core->flop_is_f32[p] != 0);
+                a_fmov_reg(REG_FP_NUM(phys), sreg, core->slots[p].is_f32 != 0);
             } else {
-                a_stack_mem(A_STR_D, sreg, 31, (int32_t)(s_extra_int_base + (uint32_t)core->flop_spill_idx[p] * 8u));
+                a_stack_mem(A_STR_D, sreg, 31, (int32_t)(s_extra_int_base + (uint32_t)core->slots[p].spill_idx * 8u));
             }
             fp_arg++;
         } else {
@@ -664,7 +664,7 @@ static void emit_one_core_arm64(IPCore *core) {
             if (phys != REG_SPILLED && phys != REG_NONE) {
                 a_mov_reg(phys, sreg);
             } else {
-                a_stack_mem(A_STR_X, sreg, 31, (int32_t)(s_extra_int_base + (uint32_t)core->flop_spill_idx[p] * 8u));
+                a_stack_mem(A_STR_X, sreg, 31, (int32_t)(s_extra_int_base + (uint32_t)core->slots[p].spill_idx * 8u));
             }
             int_arg++;
         }
@@ -1132,38 +1132,38 @@ static void emit_one_core_arm64(IPCore *core) {
         case OP_FFLOP_RD: {
             if (n->flags & FLAG_PINNED) break; /* 0 instructions! */
             int slot = n->imm;
-            uint8_t phys = core->flop_phys[slot];
-            if (core->flop_is_vec[slot]) {
+            uint8_t phys = core->slots[slot].phys;
+            if (core->slots[slot].is_vec) {
                 uint32_t dd = dst_fp_reg(n, 0);
                 if (phys != REG_SPILLED && phys != REG_NONE) a_vmov_reg(dd, REG_FP_NUM(phys));
                 store_fp_dst(n, dd);
-            } else if (core->flop_is_fp[slot]) {
+            } else if (core->slots[slot].is_fp) {
                 uint32_t dd = dst_fp_reg(n, 0);
                 if (phys != REG_SPILLED && phys != REG_NONE) a_fmov_reg(dd, REG_FP_NUM(phys), is_f32);
-                else a_frame_mem(A_LDR_D, dd, s_extra_int_base + (uint32_t)core->flop_spill_idx[slot] * 8u, 0);
+                else a_frame_mem(A_LDR_D, dd, s_extra_int_base + (uint32_t)core->slots[slot].spill_idx * 8u, 0);
                 store_fp_dst(n, dd);
             } else {
                 uint32_t rd = dst_int_reg(n, 8);
                 if (phys != REG_SPILLED && phys != REG_NONE) a_mov_reg(rd, phys);
-                else a_frame_mem(A_LDR_X, rd, s_extra_int_base + (uint32_t)core->flop_spill_idx[slot] * 8u, 0);
+                else a_frame_mem(A_LDR_X, rd, s_extra_int_base + (uint32_t)core->slots[slot].spill_idx * 8u, 0);
                 store_int_dst(n, rd);
             }
             break;
         }
         case OP_FFLOP_WR: {
             int slot = n->imm;
-            uint8_t phys = core->flop_phys[slot];
-            if (core->flop_is_vec[slot]) {
+            uint8_t phys = core->slots[slot].phys;
+            if (core->slots[slot].is_vec) {
                 uint32_t dn = load_fp_op(n->in0, 0);
                 if (phys != REG_SPILLED && phys != REG_NONE) a_vmov_reg(REG_FP_NUM(phys), dn);
-            } else if (core->flop_is_fp[slot]) {
+            } else if (core->slots[slot].is_fp) {
                 uint32_t dn = load_fp_op(n->in0, 0);
                 if (phys != REG_SPILLED && phys != REG_NONE) a_fmov_reg(REG_FP_NUM(phys), dn, is_f32);
-                else a_frame_mem(A_STR_D, dn, s_extra_int_base + (uint32_t)core->flop_spill_idx[slot] * 8u, 0);
+                else a_frame_mem(A_STR_D, dn, s_extra_int_base + (uint32_t)core->slots[slot].spill_idx * 8u, 0);
             } else {
                 uint32_t rn = load_int_op(n->in0, 8);
                 if (phys != REG_SPILLED && phys != REG_NONE) a_mov_reg(phys, rn);
-                else a_frame_mem(A_STR_X, rn, s_extra_int_base + (uint32_t)core->flop_spill_idx[slot] * 8u, 0);
+                else a_frame_mem(A_STR_X, rn, s_extra_int_base + (uint32_t)core->slots[slot].spill_idx * 8u, 0);
             }
             break;
         }

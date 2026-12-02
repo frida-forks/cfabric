@@ -41,6 +41,23 @@ def run_lib_tests(lib_path, label):
     assert get_width(lib.cf_get_fn(b"width"))() == 8
     print("  [PASS] built-in typedef overrides reset after the first failed unit and successful compilations")
 
+    # The array-size probe parses a short-circuit expression after allocating 16 slots.
+    # It grows the slot buffer, then rolls back the speculative temporary slot.
+    locals_src = "\n".join(f"    int a{i} = x + {i};" for i in range(15))
+    slot_probe = f"""
+struct pair {{ int a, b; }};
+int probe(int x) {{
+{locals_src}
+    struct pair p[] = {{ x && a14, a0 }};
+    return sizeof(p) / sizeof(p[0]) * 100 + p[0].a * 10 + p[0].b;
+}}
+""".encode()
+    probe_fn = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
+    for _ in range(2):
+        assert lib.cf_compile(slot_probe) == 0, lib.cf_last_error().decode()
+        assert probe_fn(lib.cf_get_fn(b"probe"))(4) == 114
+    print("  [PASS] speculative array sizing preserves a grown slot buffer")
+
     if sys.platform in ("linux", "android"):
         src = b"#include <errno.h>\nint *errno_address(void) { return &errno; }"
         assert lib.cf_compile(src) == 0, lib.cf_last_error()

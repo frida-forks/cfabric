@@ -124,7 +124,7 @@ static bool pnr_reg_free_for_slot(const IPCore *core, uint8_t reg,
                                   const uint32_t *slot_first, const uint32_t *slot_last,
                                   const uint8_t *slot_used) {
     for (uint16_t o = 0; o < core->num_locals; o++) {
-        if (!slot_used[o] || core->flop_phys[o] != reg) continue;
+        if (!slot_used[o] || core->slots[o].phys != reg) continue;
         if (slot_first[o] <= s_last && s_first <= slot_last[o]) return false;
     }
     return true;
@@ -458,8 +458,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
     int     n_active_fp_comb  = 0;
 
     for (uint16_t s = 0; s < core->num_locals; s++) {
-        core->flop_phys[s] = REG_SPILLED;
-        core->flop_spill_idx[s] = 0;
+        core->slots[s].phys = REG_SPILLED;
+        core->slots[s].spill_idx = 0;
     }
 
     if (target_arch == ARCH_ARM64) {
@@ -468,36 +468,36 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         for (uint16_t idx = 0; idx < core->num_locals; idx++) {
             uint16_t s = slot_order[idx];
             if (!slot_used[s]) continue;
-            if (core->flop_is_vec[s]) {
+            if (core->slots[s].is_vec) {
                 bool assigned = false;
                 if (!slot_cross_call[s]) {
                     for (int k = 0; k < 4; k++) {
                         uint8_t r = ARM_VEC_PIN[k];
                         if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
                                                   slot_first, slot_last, slot_used)) {
-                            core->flop_phys[s] = r;
+                            core->slots[s].phys = r;
                             assigned = true;
                             break;
                         }
                     }
                 }
                 if (!assigned) {
-                    core->flop_spill_idx[s] = core->num_extra_flops++;
+                    core->slots[s].spill_idx = core->num_extra_flops++;
                 }
-            } else if (core->flop_is_fp[s]) {
+            } else if (core->slots[s].is_fp) {
                 bool assigned = false;
                 for (int k = 0; k < 8; k++) {
                     uint8_t r = ARM_FP_PIN[k];
                     if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
                                               slot_first, slot_last, slot_used)) {
-                        core->flop_phys[s] = r;
+                        core->slots[s].phys = r;
                         if (k + 1 > max_fp_used) max_fp_used = k + 1;
                         assigned = true;
                         break;
                     }
                 }
                 if (!assigned) {
-                    core->flop_spill_idx[s] = core->num_extra_flops++;
+                    core->slots[s].spill_idx = core->num_extra_flops++;
                 }
             } else {
                 bool assigned = false;
@@ -505,7 +505,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                     uint8_t r = ARM_INT_PIN[k];
                     if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
                                               slot_first, slot_last, slot_used)) {
-                        core->flop_phys[s] = r;
+                        core->slots[s].phys = r;
                         core->used_callee_mask |= (1u << r);
                         if (k + 1 > max_int_used) max_int_used = k + 1;
                         assigned = true;
@@ -513,7 +513,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                     }
                 }
                 if (!assigned) {
-                    core->flop_spill_idx[s] = core->num_extra_flops++;
+                    core->slots[s].spill_idx = core->num_extra_flops++;
                 }
             }
         }
@@ -527,20 +527,20 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         for (uint16_t idx = 0; idx < core->num_locals; idx++) {
             uint16_t s = slot_order[idx];
             if (!slot_used[s]) continue;
-            if (core->flop_is_fp[s]) {
+            if (core->slots[s].is_fp) {
                 bool assigned = false;
                 for (int k = 0; k < 12; k++) {
                     uint8_t r = RV64_FP_PIN[k];
                     if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
                                               slot_first, slot_last, slot_used)) {
-                        core->flop_phys[s] = r;
+                        core->slots[s].phys = r;
                         if (k + 1 > max_fp_used) max_fp_used = k + 1;
                         assigned = true;
                         break;
                     }
                 }
                 if (!assigned) {
-                    core->flop_spill_idx[s] = core->num_extra_flops++;
+                    core->slots[s].spill_idx = core->num_extra_flops++;
                 }
             } else {
                 bool assigned = false;
@@ -548,7 +548,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                     uint8_t r = RV64_INT_PIN[k];
                     if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
                                               slot_first, slot_last, slot_used)) {
-                        core->flop_phys[s] = r;
+                        core->slots[s].phys = r;
                         core->used_callee_mask |= (1u << r);
                         if (k + 1 > max_int_used) max_int_used = k + 1;
                         assigned = true;
@@ -556,7 +556,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                     }
                 }
                 if (!assigned) {
-                    core->flop_spill_idx[s] = core->num_extra_flops++;
+                    core->slots[s].spill_idx = core->num_extra_flops++;
                 }
             }
         }
@@ -573,12 +573,12 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         /* Pass 3a: Prioritize hottest call-crossing int slots for callee-saved rbx, r12..r15 */
         for (uint16_t idx = 0; idx < core->num_locals; idx++) {
             uint16_t s = slot_order[idx];
-            if (!slot_used[s] || core->flop_is_fp[s] || !slot_cross_call[s]) continue;
+            if (!slot_used[s] || core->slots[s].is_fp || !slot_cross_call[s]) continue;
             for (int k = 0; k < 5; k++) {
                 uint8_t r = X64_CALLEE_INT[k];
                 if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
                                           slot_first, slot_last, slot_used)) {
-                    core->flop_phys[s] = r;
+                    core->slots[s].phys = r;
                     core->used_callee_mask |= (1u << r);
                     pinned_gpr_mask |= (1u << r);
                     break;
@@ -590,14 +590,14 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         for (uint16_t idx = 0; idx < core->num_locals; idx++) {
             uint16_t s = slot_order[idx];
             if (!slot_used[s]) continue;
-            if (core->flop_is_fp[s]) {
+            if (core->slots[s].is_fp) {
                 bool assigned = false;
                 if (!slot_cross_call[s]) {
                     for (int k = 0; k < 6; k++) {
                         uint8_t xr = X64_CALLER_FP[k];
                         if (pnr_reg_free_for_slot(core, xr, slot_first[s], slot_last[s],
                                                   slot_first, slot_last, slot_used)) {
-                            core->flop_phys[s] = xr;
+                            core->slots[s].phys = xr;
                             pinned_xmm_mask |= (1u << REG_FP_NUM(xr));
                             assigned = true;
                             break;
@@ -605,18 +605,18 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                     }
                 }
                 if (!assigned) {
-                    core->flop_phys[s] = REG_SPILLED;
-                    core->flop_spill_idx[s] = core->num_extra_flops++;
+                    core->slots[s].phys = REG_SPILLED;
+                    core->slots[s].spill_idx = core->num_extra_flops++;
                 }
             } else {
-                if (core->flop_phys[s] != REG_SPILLED) continue; /* already assigned in 3a */
+                if (core->slots[s].phys != REG_SPILLED) continue; /* already assigned in 3a */
                 bool assigned = false;
                 if (!slot_cross_call[s] && s >= core->num_params) {
                     for (int k = 0; k < 3; k++) {
                         uint8_t r = X64_CALLER_INT[k];
                         if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
                                                   slot_first, slot_last, slot_used)) {
-                            core->flop_phys[s] = r;
+                            core->slots[s].phys = r;
                             pinned_gpr_mask |= (1u << r);
                             assigned = true;
                             break;
@@ -628,7 +628,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                         uint8_t r = X64_CALLEE_INT[k];
                         if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
                                                   slot_first, slot_last, slot_used)) {
-                            core->flop_phys[s] = r;
+                            core->slots[s].phys = r;
                             core->used_callee_mask |= (1u << r);
                             pinned_gpr_mask |= (1u << r);
                             assigned = true;
@@ -641,7 +641,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                         uint8_t r = X64_CALLER_INT[k];
                         if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
                                                   slot_first, slot_last, slot_used)) {
-                            core->flop_phys[s] = r;
+                            core->slots[s].phys = r;
                             pinned_gpr_mask |= (1u << r);
                             assigned = true;
                             break;
@@ -649,8 +649,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                     }
                 }
                 if (!assigned) {
-                    core->flop_phys[s] = REG_SPILLED;
-                    core->flop_spill_idx[s] = core->num_extra_flops++;
+                    core->slots[s].phys = REG_SPILLED;
+                    core->slots[s].spill_idx = core->num_extra_flops++;
                 }
             }
         }
@@ -686,13 +686,13 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         /* 4a. Zero-cost Flip-Flop Pinning (with swap-safety check) */
         if (n->op == OP_FFLOP_RD) {
             int slot = n->imm;
-            uint8_t preg = core->flop_phys[slot];
+            uint8_t preg = core->slots[slot].phys;
             if (preg != REG_SPILLED && preg != REG_NONE) {
                 bool clobbered = false;
                 for (uint32_t k = i + 1; k < end_use; k++) {
                     Node *kn = &g_cf.nodes[k];
                     if (!(kn->flags & FLAG_DEAD) && kn->op == OP_FFLOP_WR &&
-                        core->flop_phys[kn->imm] == preg) {
+                        core->slots[kn->imm].phys == preg) {
                         clobbered = true;
                         break;
                     }
@@ -749,8 +749,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                     }
                 }
             }
-            if (coal_slot >= 0 && (core->flop_is_fp[coal_slot] != 0) == is_fp) {
-                uint8_t preg = core->flop_phys[coal_slot];
+            if (coal_slot >= 0 && (core->slots[coal_slot].is_fp != 0) == is_fp) {
+                uint8_t preg = core->slots[coal_slot].phys;
                 if (preg != REG_SPILLED && preg != REG_NONE) {
                     bool safe = true;
                     /* Never coalesce across a call into a caller-saved register! */
@@ -774,9 +774,9 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                         if (k == coal_wr_idx) continue;
                         Node *kn = &g_cf.nodes[k];
                         if (kn->flags & FLAG_DEAD) continue;
-                        if (kn->op == OP_FFLOP_WR && core->flop_phys[kn->imm] == preg) {
+                        if (kn->op == OP_FFLOP_WR && core->slots[kn->imm].phys == preg) {
                             safe = false;
-                        } else if (kn->op == OP_FFLOP_RD && core->flop_phys[kn->imm] == preg && k < coal_wr_idx) {
+                        } else if (kn->op == OP_FFLOP_RD && core->slots[kn->imm].phys == preg && k < coal_wr_idx) {
                             safe = false;
                         } else if (k < coal_end && (kn->op == OP_LABEL || kn->op == OP_JMP_IND ||
                                                    is_branch_op(kn->op))) {

@@ -1662,7 +1662,7 @@ static void emit_function(const IPCore *core, int func_index) {
     if (s_need_frame) { wuleb(1); w8(WT_I32); }   /* frame */
     for (i = 0; i < core->num_locals && i < MAX_LOCALS; i++) {
         uint8_t t = WT_I64;
-        if (core->flop_is_fp[i]) t = core->flop_is_f32[i] ? WT_F32 : WT_F64;
+        if (core->slots[i].is_fp) t = core->slots[i].is_f32 ? WT_F32 : WT_F64;
         wuleb(1); w8(t);
     }
     for (i = 0; i < (uint32_t)s_used_i64; i++) { wuleb(1); w8(WT_I64); }

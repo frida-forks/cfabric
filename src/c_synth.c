@@ -114,6 +114,10 @@ static uint32_t s_glob_init_count;
 static uint16_t s_static_literals[MAX_GLOBALS];
 static uint32_t s_static_literal_count;
 
+static void reset_core(IPCore *core) {
+    *core = (IPCore){.slots = core->slots, .slot_capacity = core->slot_capacity};
+}
+
 const GlobalInit *cf_global_initializers(uint32_t *count) {
     *count = s_glob_init_count;
     return s_glob_inits;
@@ -381,8 +385,8 @@ static void flush_dirty_flops(void) {
         if (!s_locals[i].on_stack) {
             uint16_t slot = s_locals[i].slot;
             if (s_var_dirty[slot] && s_var_wire[slot] != WIRE_NONE) {
-                uint8_t fl = s_cur_core->flop_is_fp[slot]
-                           ? (FLAG_FLOAT | (s_cur_core->flop_is_f32[slot] ? FLAG_F32 : 0))
+                uint8_t fl = s_cur_core->slots[slot].is_fp
+                           ? (FLAG_FLOAT | (s_cur_core->slots[slot].is_f32 ? FLAG_F32 : 0))
                            : 0;
                 emit_node(OP_FFLOP_WR, fl, 0, s_var_wire[slot], WIRE_NONE, WIRE_NONE, (int32_t)slot);
                 s_var_dirty[slot] = 0;
@@ -404,9 +408,9 @@ static uint16_t read_flop(uint16_t slot) {
         return s_var_wire[slot];
     }
     uint8_t fl = FLAG_PURE;
-    if (s_cur_core->flop_is_fp[slot]) {
+    if (s_cur_core->slots[slot].is_fp) {
         fl |= FLAG_FLOAT;
-        if (s_cur_core->flop_is_f32[slot]) fl |= FLAG_F32;
+        if (s_cur_core->slots[slot].is_f32) fl |= FLAG_F32;
     }
     uint16_t w = emit_node(OP_FFLOP_RD, fl, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)slot);
     s_var_wire[slot] = w;
@@ -2127,7 +2131,7 @@ static uint32_t parse_sizeof(void) {
     IPCore *core = s_cur_core;
     if (!core) {
         static IPCore scratch;
-        memset(&scratch, 0, sizeof(scratch));
+        reset_core(&scratch);
         s_cur_core = &scratch;
     }
     unsigned parens = 0;
@@ -2485,11 +2489,9 @@ static ExprVal synth_prec(int min_prec) {
             uint32_t lbl_short = alloc_label();
             uint32_t lbl_end   = alloc_label();
             /* Allocate a temporary Flip-Flop slot? Even cleaner: evaluate via local temp slot */
-            int tmp_slot = s_cur_core->num_locals;
-            if (tmp_slot >= MAX_LOCALS) cf_die((int)cur_line(), "too many locals for &&/||");
-            s_cur_core->num_locals++;
-            s_cur_core->flop_is_fp[tmp_slot] = 0;
-            s_cur_core->flop_is_f32[tmp_slot] = 0;
+            if (s_cur_core->num_locals == MAX_LOCALS)
+                cf_die((int)cur_line(), "too many locals for &&/||");
+            uint16_t tmp_slot = cf_add_core_slot(s_cur_core, (FlopSlot){0});
             cf_flop_count(s_cur_core, 0);
 
             uint16_t lc = to_bool_wire(lhs);
@@ -2631,11 +2633,12 @@ static ExprVal synth_cond(void) {
     ExprVal tv = synth_expr();
     expect_tok(TOK_COLON, "':' in ternary");
 
-    int tmp_slot = s_cur_core->num_locals++;
-    if (tmp_slot >= MAX_LOCALS) cf_die((int)cur_line(), "too many locals for ternary");
+    if (s_cur_core->num_locals == MAX_LOCALS)
+        cf_die((int)cur_line(), "too many locals for ternary");
     bool is_fp = ty_is_float(tv.type);
-    s_cur_core->flop_is_fp[tmp_slot]  = is_fp ? 1 : 0;
-    s_cur_core->flop_is_f32[tmp_slot] = ty_is_f32(tv.type) ? 1 : 0;
+    uint16_t tmp_slot = cf_add_core_slot(s_cur_core, (FlopSlot){
+        .is_fp = is_fp, .is_f32 = ty_is_f32(tv.type),
+    });
     cf_flop_count(s_cur_core, is_fp);
 
     emit_node(OP_FFLOP_WR, type_wire_flags(tv.type), 0, tv.wire, WIRE_NONE, WIRE_NONE, tmp_slot);
@@ -3038,6 +3041,9 @@ static CType initializer_value_type(void) {
     memcpy(wires, s_var_wire, sizeof(wires));
     memcpy(dirty, s_var_dirty, sizeof(dirty));
     CType result = synth_assign().type;
+    /* The probe may have grown the slot buffer. Only its new slots are discarded. */
+    saved_core.slots = s_cur_core->slots;
+    saved_core.slot_capacity = s_cur_core->slot_capacity;
     *s_cur_core = saved_core;
     g_cf.node_count = nodes;
     g_cf.const_count = constants;
@@ -3134,11 +3140,11 @@ static void add_local_var(CfStr name, CType ty, bool has_init, uint8_t alignment
         v->on_stack  = 1;
         v->stack_off = reserve_local_storage(ty, alignment);
     } else {
-        uint16_t slot = s_cur_core->num_locals++;
-        if (slot >= MAX_LOCALS) cf_die((int)cur_line(), "Flip-Flop slot overflow");
+        if (s_cur_core->num_locals == MAX_LOCALS) cf_die((int)cur_line(), "Flip-Flop slot overflow");
         bool is_fp = ty_is_float(ty);
-        s_cur_core->flop_is_fp[slot]     = is_fp ? 1 : 0;
-        s_cur_core->flop_is_f32[slot]    = ty_is_f32(ty) ? 1 : 0;
+        uint16_t slot = cf_add_core_slot(s_cur_core, (FlopSlot){
+            .is_fp = is_fp, .is_f32 = ty_is_f32(ty),
+        });
         cf_flop_count(s_cur_core, is_fp);
         v->on_stack = 0;
         v->slot     = slot;
@@ -3421,21 +3427,15 @@ static bool is_unroll_int_var(const LocalVar *lv) {
 }
 
 static int alloc_temp_int_slot(void) {
-    int sl = s_cur_core->num_locals++;
-    if (sl >= MAX_LOCALS) cf_die((int)cur_line(), "too many locals");
-    s_cur_core->flop_is_fp[sl]     = 0;
-    s_cur_core->flop_is_f32[sl]    = 0;
-    s_cur_core->flop_is_vec[sl]    = 0;
+    if (s_cur_core->num_locals == MAX_LOCALS) cf_die((int)cur_line(), "too many locals");
+    uint16_t sl = cf_add_core_slot(s_cur_core, (FlopSlot){0});
     cf_flop_count(s_cur_core, 0);
     return sl;
 }
 
 static int alloc_temp_vec_slot(void) {
-    int sl = s_cur_core->num_locals++;
-    if (sl >= MAX_LOCALS) cf_die((int)cur_line(), "too many locals");
-    s_cur_core->flop_is_fp[sl]     = 1;
-    s_cur_core->flop_is_f32[sl]    = 0;
-    s_cur_core->flop_is_vec[sl]    = 1;
+    if (s_cur_core->num_locals == MAX_LOCALS) cf_die((int)cur_line(), "too many locals");
+    uint16_t sl = cf_add_core_slot(s_cur_core, (FlopSlot){.is_fp = 1, .is_vec = 1});
     cf_flop_count(s_cur_core, 1);
     return sl;
 }
@@ -3945,7 +3945,7 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     if (g_cf.core_count >= MAX_CORES) return false;
     int cid = (int)g_cf.core_count++;
     IPCore *pc = &g_cf.cores[cid];
-    memset(pc, 0, sizeof(*pc));
+    reset_core(pc);
     snprintf(pc->name, sizeof(pc->name), "__cf_par_%u", s_par_site_count);
     sym_index_add(SYM_CORE, cid, cf_str_cstr(pc->name));
     pc->ret_type   = make_type(TY_I64);
@@ -4188,11 +4188,10 @@ static void par_prescan_escaped(uint32_t s, uint32_t e) {
 static LocalVar *par_new_local(CfStr name, CType ty) {
     if (s_local_count >= MAX_LOCALS) cf_die(0, "parallel region: too many locals");
     if (s_cur_core->num_locals >= MAX_LOCALS) cf_die(0, "parallel region: too many flip-flops");
-    uint16_t slot = s_cur_core->num_locals++;
     bool is_fp = ty_is_float(ty);
-    s_cur_core->flop_is_fp[slot]     = is_fp ? 1 : 0;
-    s_cur_core->flop_is_f32[slot]    = ty_is_f32(ty) ? 1 : 0;
-    s_cur_core->flop_is_vec[slot]    = 0;
+    uint16_t slot = cf_add_core_slot(s_cur_core, (FlopSlot){
+        .is_fp = is_fp, .is_f32 = ty_is_f32(ty),
+    });
     cf_flop_count(s_cur_core, is_fp);
     LocalVar *lv = push_local(name);
     memset(lv, 0, sizeof(*lv));
@@ -5235,8 +5234,8 @@ static void synth_stmt_value(ExprVal *value) {
                         uint16_t wt = (then_w[sl] != WIRE_NONE) ? then_w[sl] : read_flop(sl);
                         uint16_t wf = (s_var_wire[sl] != WIRE_NONE) ? s_var_wire[sl] : read_flop(sl);
                         uint8_t fl = FLAG_PURE;
-                        if (s_cur_core->flop_is_fp[sl]) {
-                            fl |= FLAG_FLOAT | (s_cur_core->flop_is_f32[sl] ? FLAG_F32 : 0);
+                        if (s_cur_core->slots[sl].is_fp) {
+                            fl |= FLAG_FLOAT | (s_cur_core->slots[sl].is_f32 ? FLAG_F32 : 0);
                         }
                         uint16_t mw = emit_node(OP_MUX, fl, 0, wt, wf, cw, 0);
                         write_flop(sl, mw);
@@ -6917,7 +6916,7 @@ void cf_synth_program(void) {
                         if (g_cf.core_count >= MAX_CORES) cf_die((int)cur_line(), "too many functions");
                         cid = (int)g_cf.core_count++;
                         IPCore *c = &g_cf.cores[cid];
-                        memset(c, 0, sizeof(*c));
+                        reset_core(c);
                         cf_str_terminate(c->name, name);
                         sym_index_add(SYM_CORE, cid, name);
                         c->ret_type    = ty;
@@ -6942,7 +6941,7 @@ void cf_synth_program(void) {
                     sym_index_add(SYM_CORE, cid, name);
                 }
                 IPCore *c = &g_cf.cores[cid];
-                memset(c, 0, sizeof(*c));
+                reset_core(c);
                 cf_str_terminate(c->name, name);
                 c->ret_type    = ty;
                 c->param_offset = sig.param_offset;
@@ -7134,10 +7133,10 @@ void cf_synth_program(void) {
         for (uint8_t p = 0; p < s_cur_core->num_params; p++) {
             CType pty = g_cf.param_types[s_cur_core->param_offset + p];
             FunctionParam *param = &g_cf.body_params[s_cur_core->body_param_offset + p];
-            uint16_t slot = s_cur_core->num_locals++;
             bool is_fp = ty_is_float(pty);
-            s_cur_core->flop_is_fp[slot]     = is_fp ? 1 : 0;
-            s_cur_core->flop_is_f32[slot]    = ty_is_f32(pty) ? 1 : 0;
+            uint16_t slot = cf_add_core_slot(s_cur_core, (FlopSlot){
+                .is_fp = is_fp, .is_f32 = ty_is_f32(pty),
+            });
             if (!ty_is_quad(pty)) cf_flop_count(s_cur_core, is_fp);
 
             LocalVar *lv = push_local(param->name);
@@ -7238,7 +7237,7 @@ void cf_synth_program(void) {
         if (g_cf.core_count >= MAX_CORES) cf_die(0, "too many functions for global initializer");
         int icid = (int)g_cf.core_count++;
         IPCore *ic = &g_cf.cores[icid];
-        memset(ic, 0, sizeof(*ic));
+        reset_core(ic);
         CfStr name = CF_STR_LIT("__cf_init_globals");
         cf_str_terminate(ic->name, name);
         sym_index_add(SYM_CORE, icid, name);

@@ -512,7 +512,7 @@ static void emit_one_core_x64(IPCore *core) {
     /* Incoming GPRs can overlap PnR destinations, so stage the integer parameters. */
     int n_int_params = 0;
     for (uint8_t p = 0; p < core->num_params; p++) {
-        if (!core->flop_is_fp[p]) n_int_params++;
+        if (!core->slots[p].is_fp) n_int_params++;
     }
     s_param_off = cur + 8;
     cur += n_int_params * 8;
@@ -574,7 +574,7 @@ static void emit_one_core_x64(IPCore *core) {
     int32_t fp_stack_off[MAX_CALL_ARGS];
 
     for (uint8_t p = 0; p < core->num_params; p++) {
-        if (core->flop_is_fp[p]) {
+        if (core->slots[p].is_fp) {
             if (fp_total >= 8) {
                 fp_stack_off[fp_total] = stack_arg;
                 stack_arg += 8;
@@ -596,13 +596,13 @@ static void emit_one_core_x64(IPCore *core) {
     int_arg = 0;
     for (uint8_t p = 0; p < core->num_params; p++) {
         uint8_t phys;
-        if (core->flop_is_fp[p]) continue;
-        phys = core->flop_phys[p];
+        if (core->slots[p].is_fp) continue;
+        phys = core->slots[p].phys;
         if (phys != REG_SPILLED && phys != REG_NONE) {
             x_ldr_rbp(phys, s_param_off + int_arg * 8);
         } else {
             x_ldr_rbp(X_RAX, s_param_off + int_arg * 8);
-            x_str_rbp(X_RAX, s_extra_flop_off + (int32_t)core->flop_spill_idx[p] * 8);
+            x_str_rbp(X_RAX, s_extra_flop_off + (int32_t)core->slots[p].spill_idx * 8);
         }
         int_arg++;
     }
@@ -610,13 +610,13 @@ static void emit_one_core_x64(IPCore *core) {
     for (int i = 0; i < fp_total; i++) {
         int fi = i < fp_regs ? fp_regs - i - 1 : i;
         uint8_t p = fp_param_idx[fi];
-        uint8_t phys = core->flop_phys[p];
+        uint8_t phys = core->slots[p].phys;
         bool spill = phys == REG_SPILLED || phys == REG_NONE;
         int dst = spill ? 0 : REG_FP_NUM(phys);
         if (fi >= 8) x_ldr_xmm_rbp(dst, -fp_stack_off[fi]);
-        else if (!spill) x_movsd_rr(dst, fi, core->flop_is_f32[p] != 0);
+        else if (!spill) x_movsd_rr(dst, fi, core->slots[p].is_f32 != 0);
         if (spill)
-            x_str_xmm_rbp(fi < 8 ? fi : dst, s_extra_flop_off + (int32_t)core->flop_spill_idx[p] * 8);
+            x_str_xmm_rbp(fi < 8 ? fi : dst, s_extra_flop_off + (int32_t)core->slots[p].spill_idx * 8);
     }
 
     s_epi_lbl = cf_new_label(0);
@@ -1157,31 +1157,31 @@ static void emit_one_core_x64(IPCore *core) {
         case OP_FFLOP_RD: {
             if (n->flags & FLAG_PINNED) break;
             int slot = n->imm;
-            uint8_t phys = core->flop_phys[slot];
-            if (core->flop_is_fp[slot]) {
+            uint8_t phys = core->slots[slot].phys;
+            if (core->slots[slot].is_fp) {
                 int xd = dst_xfp(n, 0);
                 if (phys != REG_SPILLED && phys != REG_NONE) x_movsd_rr(xd, REG_FP_NUM(phys), is_f32);
-                else x_ldr_xmm_rbp(xd, s_extra_flop_off + (int32_t)core->flop_spill_idx[slot] * 8);
+                else x_ldr_xmm_rbp(xd, s_extra_flop_off + (int32_t)core->slots[slot].spill_idx * 8);
                 store_xfp(n, xd);
             } else {
                 int rd = dst_xint(n, X_RAX);
                 if (phys != REG_SPILLED && phys != REG_NONE) x_mov_rr(rd, phys);
-                else x_ldr_rbp(rd, s_extra_flop_off + (int32_t)core->flop_spill_idx[slot] * 8);
+                else x_ldr_rbp(rd, s_extra_flop_off + (int32_t)core->slots[slot].spill_idx * 8);
                 store_xint(n, rd);
             }
             break;
         }
         case OP_FFLOP_WR: {
             int slot = n->imm;
-            uint8_t phys = core->flop_phys[slot];
-            if (core->flop_is_fp[slot]) {
+            uint8_t phys = core->slots[slot].phys;
+            if (core->slots[slot].is_fp) {
                 int xn = load_xfp(n->in0, 0);
                 if (phys != REG_SPILLED && phys != REG_NONE) x_movsd_rr(REG_FP_NUM(phys), xn, is_f32);
-                else x_str_xmm_rbp(xn, s_extra_flop_off + (int32_t)core->flop_spill_idx[slot] * 8);
+                else x_str_xmm_rbp(xn, s_extra_flop_off + (int32_t)core->slots[slot].spill_idx * 8);
             } else {
                 int rn = load_xint(n->in0, X_RAX);
                 if (phys != REG_SPILLED && phys != REG_NONE) x_mov_rr(phys, rn);
-                else x_str_rbp(rn, s_extra_flop_off + (int32_t)core->flop_spill_idx[slot] * 8);
+                else x_str_rbp(rn, s_extra_flop_off + (int32_t)core->slots[slot].spill_idx * 8);
             }
             break;
         }

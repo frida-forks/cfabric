@@ -1273,7 +1273,7 @@ static bool inline_into_core(uint32_t caller_id) {
     for (uint32_t ci = start; ci < end; ci++) {
         const Node *cn = &g_cf.nodes[ci];
         if (!(cn->flags & FLAG_DEAD) && (cn->op == OP_FFLOP_RD || cn->op == OP_FFLOP_WR) &&
-            !caller->flop_is_fp[cn->imm] && !caller_live_int[cn->imm]) {
+            !caller->slots[cn->imm].is_fp && !caller_live_int[cn->imm]) {
             caller_live_int[cn->imm] = 1;
             caller_int_cnt++;
         }
@@ -1320,7 +1320,7 @@ static bool inline_into_core(uint32_t caller_id) {
             for (uint8_t p = 0; p < cal->num_params; p++) {
                 reuse_caller_slot[p] = -1;
                 reuse_const_node[p]  = -1;
-                bool pfp = (cal->flop_is_fp[p] != 0);
+                bool pfp = (cal->slots[p].is_fp != 0);
                 uint8_t want_ridx = pfp ? pf++ : pi++;
                 if (cal_used[p] && !cal_written[p]) {
                     for (uint32_t a = 0; a < n_pending; a++) {
@@ -1343,7 +1343,7 @@ static bool inline_into_core(uint32_t caller_id) {
                 if (!cal_used[s]) continue;
                 if (s < cal->num_params && (reuse_caller_slot[s] >= 0 || reuse_const_node[s] >= 0)) continue;
                 new_slots_total++;
-                if (!cal->flop_is_fp[s]) new_int_slots++;
+                if (!cal->slots[s].is_fp) new_int_slots++;
             }
             if (has_ret) new_slots_total++;
 
@@ -1380,19 +1380,19 @@ static bool inline_into_core(uint32_t caller_id) {
                         slot_map[s] = (uint16_t)reuse_caller_slot[s];
                         continue;
                     }
-                    uint16_t ns = caller->num_locals++;
-                    caller->flop_is_fp[ns]     = cal->flop_is_fp[s];
-                    caller->flop_is_f32[ns]    = cal->flop_is_f32[s];
-                    caller->flop_is_vec[ns]    = cal->flop_is_vec[s];
-                    cf_flop_count(caller, cal->flop_is_fp[s]);
+                    uint16_t ns = cf_add_core_slot(caller, (FlopSlot){
+                        .is_fp = cal->slots[s].is_fp, .is_f32 = cal->slots[s].is_f32,
+                        .is_vec = cal->slots[s].is_vec,
+                    });
+                    cf_flop_count(caller, cal->slots[s].is_fp);
                     slot_map[s] = ns;
                 }
                 int ret_slot = -1;
                 if (has_ret) {
-                    uint16_t rs = caller->num_locals++;
                     bool rfp = ty_is_float(cal->ret_type);
-                    caller->flop_is_fp[rs]     = rfp ? 1 : 0;
-                    caller->flop_is_f32[rs]    = ty_is_f32(cal->ret_type) ? 1 : 0;
+                    uint16_t rs = cf_add_core_slot(caller, (FlopSlot){
+                        .is_fp = rfp, .is_f32 = ty_is_f32(cal->ret_type),
+                    });
                     cf_flop_count(caller, rfp);
                     ret_slot = (int)rs;
                 }
@@ -1400,7 +1400,7 @@ static bool inline_into_core(uint32_t caller_id) {
                 /* 2. Bind non-reused arguments -> callee parameter Flip-Flops */
                 uint8_t int_idx = 0, fp_idx = 0;
                 for (uint8_t p = 0; p < cal->num_params; p++) {
-                    bool pfp = (cal->flop_is_fp[p] != 0);
+                    bool pfp = (cal->slots[p].is_fp != 0);
                     uint8_t want_ridx = pfp ? fp_idx++ : int_idx++;
                     if (!cal_used[p] || reuse_caller_slot[p] >= 0 || reuse_const_node[p] >= 0) continue;
                     uint16_t arg_wire = WIRE_NONE;
@@ -1416,7 +1416,7 @@ static bool inline_into_core(uint32_t caller_id) {
                         Node wr;
                         memset(&wr, 0, sizeof(wr));
                         wr.op    = OP_FFLOP_WR;
-                        wr.flags = pfp ? (FLAG_FLOAT | (cal->flop_is_f32[p] ? FLAG_F32 : 0)) : 0;
+                        wr.flags = pfp ? (FLAG_FLOAT | (cal->slots[p].is_f32 ? FLAG_F32 : 0)) : 0;
                         wr.reg   = REG_NONE;
                         wr.in0   = arg_wire;
                         wr.in1   = WIRE_NONE;
@@ -1949,8 +1949,8 @@ static bool pass_if_convert(IPCore *core) {
                             for (uint16_t sl = 0; sl < core->num_locals; sl++) {
                                 if (!arm_wr[0][sl] && !arm_wr[1][sl]) continue;
                                 uint8_t fl = FLAG_PURE;
-                                if (core->flop_is_fp[sl]) {
-                                    fl |= FLAG_FLOAT | (core->flop_is_f32[sl] ? FLAG_F32 : 0);
+                                if (core->slots[sl].is_fp) {
+                                    fl |= FLAG_FLOAT | (core->slots[sl].is_f32 ? FLAG_F32 : 0);
                                 }
                                 uint16_t res_w = WIRE_NONE;
                                 if (arm_wr[0][sl] && arm_wr[1][sl] &&
@@ -1962,12 +1962,12 @@ static bool pass_if_convert(IPCore *core) {
                                     res_w = inl_emit(&out_cnt, OP_ADD_IMM, FLAG_PURE, 0,
                                                      rd, WIRE_NONE, WIRE_NONE, arm_add_c[0][sl]);
                                 } else if (arm_wr[0][sl] && !arm_wr[1][sl] &&
-                                           arm_is_add[0][sl] && arm_add_c[0][sl] == 1 && !core->flop_is_fp[sl]) {
+                                           arm_is_add[0][sl] && arm_add_c[0][sl] == 1 && !core->slots[sl].is_fp) {
                                     uint16_t rd = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE, 0,
                                                            WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)sl);
                                     res_w = inl_emit(&out_cnt, OP_ADD, FLAG_PURE, 0, rd, cond_w, WIRE_NONE, 0);
                                 } else if (!arm_wr[0][sl] && arm_wr[1][sl] &&
-                                           arm_is_add[1][sl] && arm_add_c[1][sl] == 1 && !core->flop_is_fp[sl]) {
+                                           arm_is_add[1][sl] && arm_add_c[1][sl] == 1 && !core->slots[sl].is_fp) {
                                     /* Symmetric ELSE increment: sl += (cond ^ 1) AFTER MEM_ST -> 0 spills! */
                                     uint16_t rd = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE, 0,
                                                            WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)sl);
@@ -2135,7 +2135,7 @@ static bool pass_recognize_bit_idioms(IPCore *core) {
                     shape_ok = true;
                 }
 
-                if (shape_ok && sm >= 0 && !core->flop_is_fp[sm]) {
+                if (shape_ok && sm >= 0 && !core->slots[sm].is_fp) {
                     bool saw_m_wr = false, saw_c_wr = false, is_32bit = false, ok = true;
                     for (uint32_t k = body_start; k < (uint32_t)back_pos && ok; k++) {
                         const Node *kn = &g_cf.nodes[k];
@@ -2175,7 +2175,7 @@ static bool pass_recognize_bit_idioms(IPCore *core) {
                                         else ok = false;
                                     } else ok = false;
                                 } else ok = false;
-                            } else if (kn->imm != sm && !saw_c_wr && !core->flop_is_fp[kn->imm]) {
+                            } else if (kn->imm != sm && !saw_c_wr && !core->slots[kn->imm].is_fp) {
                                 /* Must write sc = sc + 1 (optionally SXTW/UXTW) */
                                 sc = kn->imm;
                                 uint16_t w = kn->in0;
@@ -2610,7 +2610,7 @@ static bool pass_licm(IPCore *core) {
         LicmLoop *lp = &loops[L];
         for (uint16_t s = 0; s < core->num_locals; s++) {
             if (!s_seen[s] || s_first[s] > lp->back || s_last[s] < lp->hdr) continue;
-            if (core->flop_is_fp[s]) lp->live_fp++;
+            if (core->slots[s].is_fp) lp->live_fp++;
             else                     lp->live_int++;
         }
     }
@@ -2688,8 +2688,7 @@ static bool pass_licm(IPCore *core) {
                             hs->loop_idx = target_L;
                             hs->l0_op    = bop; hs->l0_fl = bfl; hs->l0_imm = bimm;
                             hs->l1_op    = iop; hs->l1_fl = ifl; hs->l1_imm = iimm;
-                            uint16_t sl  = core->num_locals++;
-                            core->flop_is_fp[sl] = 0; core->flop_is_f32[sl] = 0;
+                            uint16_t sl = cf_add_core_slot(core, (FlopSlot){0});
                             cf_flop_count(core, 0);
                             hs->h_slot = sl;
                             for (int L = 0; L < n_loops; L++) {
@@ -2742,9 +2741,9 @@ static bool pass_licm(IPCore *core) {
                     hs->l0_op    = bop; hs->l0_fl = bfl; hs->l0_imm = bimm;
                     hs->l1_op    = (n->in1 == WIRE_NONE) ? 0 : iop;
                     hs->l1_fl    = ifl; hs->l1_imm = iimm;
-                    uint16_t sl  = core->num_locals++;
-                    core->flop_is_fp[sl]  = is_fp ? 1 : 0;
-                    core->flop_is_f32[sl] = (n->flags & FLAG_F32) ? 1 : 0;
+                    uint16_t sl = cf_add_core_slot(core, (FlopSlot){
+                        .is_fp = is_fp, .is_f32 = (n->flags & FLAG_F32) != 0,
+                    });
                     cf_flop_count(core, is_fp);
                     hs->h_slot = sl;
                     if (is_fp) loops[inner].live_fp++;
@@ -2804,9 +2803,9 @@ static bool pass_licm(IPCore *core) {
                     hs->l0_op    = l0_op; hs->l0_fl = l0_fl; hs->l0_imm = l0_imm;
                     hs->l1_op    = (n->in1 == WIRE_NONE) ? 0 : l1_op;
                     hs->l1_fl    = l1_fl; hs->l1_imm = l1_imm;
-                    uint16_t sl  = core->num_locals++;
-                    core->flop_is_fp[sl]  = is_fp ? 1 : 0;
-                    core->flop_is_f32[sl] = (n->flags & FLAG_F32) ? 1 : 0;
+                    uint16_t sl = cf_add_core_slot(core, (FlopSlot){
+                        .is_fp = is_fp, .is_f32 = (n->flags & FLAG_F32) != 0,
+                    });
                     cf_flop_count(core, is_fp);
                     hs->h_slot = sl;
                     for (int L = 0; L < n_loops; L++) {
@@ -2978,9 +2977,7 @@ static void pass_hoist_global_addrs(IPCore *core) {
         if ((elig_mem < 2 && loop_mem < 1) || core->num_locals >= MAX_LOCALS) return;
         if ((end - start) + 8 >= INLINE_BUF_CAP || g_cf.node_count + (end - start) + 8 >= MAX_NODES) return;
 
-        uint16_t arena_slot = core->num_locals++;
-        core->flop_is_fp[arena_slot]     = 0;
-        core->flop_is_f32[arena_slot]    = 0;
+        uint16_t arena_slot = cf_add_core_slot(core, (FlopSlot){0});
         cf_flop_count(core, 0);
 
         uint32_t out_cnt = 0;
@@ -3074,13 +3071,13 @@ static void pass_hoist_global_addrs(IPCore *core) {
     uint8_t  s_seen[MAX_LOCALS];
     memset(s_seen, 0, sizeof(s_seen));
     for (uint8_t p = 0; p < core->num_params; p++) {
-        if (!core->flop_is_fp[p]) { s_seen[p] = 1; s_first[p] = start; s_last[p] = start; }
+        if (!core->slots[p].is_fp) { s_seen[p] = 1; s_first[p] = start; s_last[p] = start; }
     }
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
         if ((n->flags & FLAG_DEAD) || (n->op != OP_FFLOP_RD && n->op != OP_FFLOP_WR)) continue;
         int s = n->imm;
-        if (core->flop_is_fp[s]) continue;
+        if (core->slots[s].is_fp) continue;
         if (!s_seen[s]) { s_seen[s] = 1; s_first[s] = i; s_last[s] = i; }
         else { if (i < s_first[s]) s_first[s] = i; if (i > s_last[s]) s_last[s] = i; }
     }
@@ -3132,9 +3129,7 @@ static void pass_hoist_global_addrs(IPCore *core) {
     uint32_t h_ins[6];
     uint16_t h_slots[6];
     for (int g = 0; g < budget; g++) {
-        uint16_t sl = core->num_locals++;
-        core->flop_is_fp[sl]     = 0;
-        core->flop_is_f32[sl]    = 0;
+        uint16_t sl = cf_add_core_slot(core, (FlopSlot){0});
         cf_flop_count(core, 0);
         h_slots[g] = sl;
 
@@ -3509,9 +3504,7 @@ static bool pass_tail_accum_loop(uint32_t cid) {
     if (n_sites == 0 || n_base == 0 || g_cf.label_count + 1 >= MAX_LABELS) return false;
     if (g_cf.node_count + (end - start) + 32 >= MAX_NODES) return false;
 
-    uint16_t acc_slot = core->num_locals++;
-    core->flop_is_fp[acc_slot]     = 0;
-    core->flop_is_f32[acc_slot]    = 0;
+    uint16_t acc_slot = cf_add_core_slot(core, (FlopSlot){0});
     cf_flop_count(core, 0);
     uint32_t loop_lbl = cf_new_label(0);
 
@@ -3542,7 +3535,7 @@ static bool pass_tail_accum_loop(uint32_t cid) {
                     uint8_t pi = 0, pf = 0;
                     bool afp = (an->flags & FLAG_FLOAT) != 0;
                     for (uint8_t p = 0; p < core->num_params; p++) {
-                        bool pfp = (core->flop_is_fp[p] != 0);
+                        bool pfp = (core->slots[p].is_fp != 0);
                         uint8_t want = pfp ? pf++ : pi++;
                         if (pfp == afp && want == ridx) {
                             arg_w[p] = s_caller_map[an->in0];
@@ -3562,8 +3555,8 @@ static bool pass_tail_accum_loop(uint32_t cid) {
             inl_emit(&out_cnt, OP_FFLOP_WR, 0, 0, w_upd, WIRE_NONE, WIRE_NONE, (int32_t)acc_slot);
             for (uint8_t p = 0; p < core->num_params; p++) {
                 if (arg_w[p] != WIRE_NONE) {
-                    uint8_t fl = core->flop_is_fp[p]
-                                 ? (FLAG_FLOAT | (core->flop_is_f32[p] ? FLAG_F32 : 0)) : 0;
+                    uint8_t fl = core->slots[p].is_fp
+                                 ? (FLAG_FLOAT | (core->slots[p].is_f32 ? FLAG_F32 : 0)) : 0;
                     inl_emit(&out_cnt, OP_FFLOP_WR, fl, 0, arg_w[p], WIRE_NONE, WIRE_NONE, (int32_t)p);
                 }
             }

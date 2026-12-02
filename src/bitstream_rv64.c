@@ -704,15 +704,15 @@ static void emit_one_core_rv64(IPCore *core) {
     uint32_t in_int = 0, in_fp = 0;
     uint32_t in_stk_slot = 0;
     for (uint8_t p = 0; p < core->num_params; p++) {
-        uint8_t phys = core->flop_phys[p];
-        if (core->flop_is_fp[p]) {
+        uint8_t phys = core->slots[p].phys;
+        if (core->slots[p].is_fp) {
             uint32_t fidx = in_fp++;
-            bool is_f32 = core->flop_is_f32[p] != 0;
+            bool is_f32 = core->slots[p].is_f32 != 0;
             if (fidx < 8u) {
                 if (phys != REG_SPILLED && phys != REG_NONE) {
                     rv_fmv(REG_FP_NUM(phys), RV_FA0 + fidx, is_f32);
                 } else if (phys == REG_SPILLED) {
-                    rv_sp_fsd(RV_FA0 + fidx, s_extra_base + (uint32_t)core->flop_spill_idx[p] * 8u);
+                    rv_sp_fsd(RV_FA0 + fidx, s_extra_base + (uint32_t)core->slots[p].spill_idx * 8u);
                 }
             } else {
                 /* Overflow FP param passed in int arg reg or caller stack */
@@ -722,7 +722,7 @@ static void emit_one_core_rv64(IPCore *core) {
                     if (phys != REG_SPILLED && phys != REG_NONE) {
                         emit32(enc_r(f7, 0, g, 0, REG_FP_NUM(phys), 0x53));
                     } else if (phys == REG_SPILLED) {
-                        rv_sp_sd(g, s_extra_base + (uint32_t)core->flop_spill_idx[p] * 8u);
+                        rv_sp_sd(g, s_extra_base + (uint32_t)core->slots[p].spill_idx * 8u);
                     }
                 } else {
                     uint32_t off = s_frame_size + in_stk_slot * 8u;
@@ -731,7 +731,7 @@ static void emit_one_core_rv64(IPCore *core) {
                         rv_sp_fld(REG_FP_NUM(phys), off);
                     } else if (phys == REG_SPILLED) {
                         rv_sp_fld(RV_FT0, off);
-                        rv_sp_fsd(RV_FT0, s_extra_base + (uint32_t)core->flop_spill_idx[p] * 8u);
+                        rv_sp_fsd(RV_FT0, s_extra_base + (uint32_t)core->slots[p].spill_idx * 8u);
                     }
                 }
             }
@@ -741,7 +741,7 @@ static void emit_one_core_rv64(IPCore *core) {
                 if (phys != REG_SPILLED && phys != REG_NONE) {
                     rv_mv(phys, RV_A0 + iidx);
                 } else if (phys == REG_SPILLED) {
-                    rv_sp_sd(RV_A0 + iidx, s_extra_base + (uint32_t)core->flop_spill_idx[p] * 8u);
+                    rv_sp_sd(RV_A0 + iidx, s_extra_base + (uint32_t)core->slots[p].spill_idx * 8u);
                 }
             } else {
                 uint32_t off = s_frame_size + in_stk_slot * 8u;
@@ -750,7 +750,7 @@ static void emit_one_core_rv64(IPCore *core) {
                     rv_sp_ld(phys, off);
                 } else if (phys == REG_SPILLED) {
                     rv_sp_ld(RV_T1, off);
-                    rv_sp_sd(RV_T1, s_extra_base + (uint32_t)core->flop_spill_idx[p] * 8u);
+                    rv_sp_sd(RV_T1, s_extra_base + (uint32_t)core->slots[p].spill_idx * 8u);
                 }
             }
         }
@@ -1205,31 +1205,31 @@ static void emit_one_core_rv64(IPCore *core) {
         case OP_FFLOP_RD: {
             if (n->flags & FLAG_PINNED) break; /* 0 instructions! */
             int slot = n->imm;
-            uint8_t phys = core->flop_phys[slot];
-            if (core->flop_is_fp[slot]) {
+            uint8_t phys = core->slots[slot].phys;
+            if (core->slots[slot].is_fp) {
                 uint32_t fd = dst_fp_reg(n, RV_FT0);
                 if (phys != REG_SPILLED && phys != REG_NONE) rv_fmv(fd, REG_FP_NUM(phys), is_f32);
-                else rv_sp_fld(fd, s_extra_base + (uint32_t)core->flop_spill_idx[slot] * 8u);
+                else rv_sp_fld(fd, s_extra_base + (uint32_t)core->slots[slot].spill_idx * 8u);
                 store_fp_dst(n, fd);
             } else {
                 uint32_t rd = dst_int_reg(n, RV_T0);
                 if (phys != REG_SPILLED && phys != REG_NONE) rv_mv(rd, phys);
-                else rv_sp_ld(rd, s_extra_base + (uint32_t)core->flop_spill_idx[slot] * 8u);
+                else rv_sp_ld(rd, s_extra_base + (uint32_t)core->slots[slot].spill_idx * 8u);
                 store_int_dst(n, rd);
             }
             break;
         }
         case OP_FFLOP_WR: {
             int slot = n->imm;
-            uint8_t phys = core->flop_phys[slot];
-            if (core->flop_is_fp[slot]) {
+            uint8_t phys = core->slots[slot].phys;
+            if (core->slots[slot].is_fp) {
                 uint32_t fs = load_fp_op(n->in0, RV_FT0);
                 if (phys != REG_SPILLED && phys != REG_NONE) rv_fmv(REG_FP_NUM(phys), fs, is_f32);
-                else rv_sp_fsd(fs, s_extra_base + (uint32_t)core->flop_spill_idx[slot] * 8u);
+                else rv_sp_fsd(fs, s_extra_base + (uint32_t)core->slots[slot].spill_idx * 8u);
             } else {
                 uint32_t rs = load_int_op(n->in0, RV_T0);
                 if (phys != REG_SPILLED && phys != REG_NONE) rv_mv(phys, rs);
-                else rv_sp_sd(rs, s_extra_base + (uint32_t)core->flop_spill_idx[slot] * 8u);
+                else rv_sp_sd(rs, s_extra_base + (uint32_t)core->slots[slot].spill_idx * 8u);
             }
             break;
         }

@@ -603,8 +603,17 @@ typedef struct {
 } UserSym;
 
 typedef struct {
+    uint8_t  is_fp;
+    uint8_t  is_f32;
+    uint8_t  is_vec;     /* 128-bit SIMD slot */
+    uint8_t  phys;       /* Assigned physical register or REG_SPILLED */
+    uint16_t spill_idx;  /* Overflow stack slot when spilled */
+} FlopSlot;
+
+typedef struct {
     char     name[CF_IDENT_SIZE];
     CType    ret_type;
+    FlopSlot *slots;
     uint32_t param_offset;
     uint32_t body_param_offset;
     uint32_t name_literal;    /* String pool offset plus one for __func__. */
@@ -627,14 +636,9 @@ typedef struct {
     bool     dynamic_stack;
     uint32_t jit_offset;       /* Byte offset of prologue in jit_buf */
     uint32_t body_offset;      /* Byte offset right after prologue for tail-call */
-    /* Per-slot FP/F32 metadata & PnR-assigned Flip-Flop physical locations */
-    uint8_t  flop_is_fp[MAX_LOCALS];
-    uint8_t  flop_is_f32[MAX_LOCALS];
-    uint8_t  flop_is_vec[MAX_LOCALS];    /* 1 if 128-bit SIMD vector Flip-Flop */
-    uint8_t  flop_phys[MAX_LOCALS];      /* Assigned physical reg (or REG_SPILLED) */
-    uint16_t flop_spill_idx[MAX_LOCALS]; /* Overflow stack slot idx if flop_phys == REG_SPILLED */
     uint16_t num_extra_flops;            /* Count of spilled Flip-Flop slots */
     uint16_t num_locals;
+    uint16_t slot_capacity;
     uint32_t used_callee_mask;           /* Bitmask of callee-saved GPRs used by this core */
     uint8_t  par_unrolled;               /* Spatial unroll factor applied (0 = none) */
     uint32_t par_unroll_start;           /* Node range of the unrolled region */
@@ -643,6 +647,16 @@ typedef struct {
 
 static inline bool cf_core_has_body(const IPCore *core) {
     return core->is_defined && core->start_node < core->end_node;
+}
+
+void cf_grow_core_slots(IPCore *core);
+
+static inline uint16_t cf_add_core_slot(IPCore *core, FlopSlot slot) {
+    uint16_t index = core->num_locals;
+    if (index == core->slot_capacity) cf_grow_core_slots(core);
+    core->slots[index] = slot;
+    core->num_locals++;
+    return index;
 }
 
 /* Count a freshly allocated Flip-Flop.  `flop_bank_slot[]` used to record a bank
