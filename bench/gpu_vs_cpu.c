@@ -52,13 +52,12 @@ int main(int argc, char **argv) {
     long long t0 = now_ns();
     int rc = cf_metal_launch(msl, args, 256, globals, 4096, 1, threads);
     gpu_first = now_ns() - t0;
-    gpu_sum = (int)args[255];
+    gpu_sum = *(int *)(globals + 4092);  /* a[1023], written by its own thread */
     if (rc == 0) {
         long long t1 = now_ns();
         for (int i = 0; i < gpu_iters; i++) {
-            args[255] = 0;
             if (cf_metal_launch(msl, args, 256, globals, 4096, 1, threads) != 0) break;
-            gpu_sum += (int)args[255];
+            gpu_sum += *(int *)(globals + 4092);
         }
         gpu_call = (now_ns() - t1) / gpu_iters;
     }
