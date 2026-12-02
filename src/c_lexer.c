@@ -1467,6 +1467,7 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern int truncate(const char *, off_t);\n"
                 "extern int ftruncate(int, off_t);\n"
                 "extern int fsync(int);\n"
+                "extern void sync(void);\n"
                 "extern int close(int);\n"
                 "extern int dup(int);\n"
                 "extern int pipe(int *);\n"
