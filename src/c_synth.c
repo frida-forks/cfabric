@@ -2324,7 +2324,9 @@ static ExprVal synth_atomic_builtin(uint8_t op, bool subtract, uint32_t line) {
     return (ExprVal){wire, op == OP_ATOMIC_ST ? make_type(TY_VOID) : type};
 }
 
-static ExprVal synth_float_classification(bool nan) {
+enum FloatClassification { FLOAT_INFINITY, FLOAT_NAN, FLOAT_SIGN };
+
+static ExprVal synth_float_classification(enum FloatClassification kind) {
     ExprVal value = synth_assign();
     expect_tok(TOK_RPAREN, "')' after classification operand");
     if (!ty_is_float(value.type))
@@ -2337,11 +2339,13 @@ static ExprVal synth_float_classification(bool nan) {
     emit_mem_store(object, value.wire);
     object.type = make_type(f32 ? TY_U32 : TY_U64);
     uint16_t bits = emit_mem_load(object);
-    uint16_t mask = emit_const_int(f32 ? INT32_MAX : INT64_MAX);
-    uint16_t magnitude = emit_node(OP_AND, FLAG_PURE, 0, bits, mask, WIRE_NONE, 0);
-    uint16_t infinity = emit_const_int(f32 ? 0x7f800000 : INT64_C(0x7ff0000000000000));
-    uint16_t result = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, nan ? CC_HI : CC_EQ,
-                                magnitude, infinity, WIRE_NONE, 0);
+    uint16_t limit = emit_const_int(f32 ? INT32_MAX : INT64_MAX);
+    if (kind != FLOAT_SIGN) {
+        bits = emit_node(OP_AND, FLAG_PURE, 0, bits, limit, WIRE_NONE, 0);
+        limit = emit_const_int(f32 ? 0x7f800000 : INT64_C(0x7ff0000000000000));
+    }
+    uint16_t result = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, kind == FLOAT_INFINITY ? CC_EQ : CC_HI,
+                                bits, limit, WIRE_NONE, 0);
     return (ExprVal){result, make_type(TY_I32)};
 }
 
@@ -2350,8 +2354,9 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
 
     if (cf_str_eq(name, CF_STR_LIT("__builtin_offsetof")))
         return (ExprVal){emit_const_int(parse_offsetof_args()), make_type(TY_U64)};
-    if (cf_str_eq(name, CF_STR_LIT("__builtin_isinf"))) return synth_float_classification(false);
-    if (cf_str_eq(name, CF_STR_LIT("__builtin_isnan"))) return synth_float_classification(true);
+    if (cf_str_eq(name, CF_STR_LIT("__builtin_isinf"))) return synth_float_classification(FLOAT_INFINITY);
+    if (cf_str_eq(name, CF_STR_LIT("__builtin_isnan"))) return synth_float_classification(FLOAT_NAN);
+    if (cf_str_eq(name, CF_STR_LIT("__builtin_signbit"))) return synth_float_classification(FLOAT_SIGN);
 
     if (cf_str_eq(name, CF_STR_LIT("va_start")) || cf_str_eq(name, CF_STR_LIT("va_arg")) ||
         cf_str_eq(name, CF_STR_LIT("va_end")) || cf_str_eq(name, CF_STR_LIT("va_copy")))

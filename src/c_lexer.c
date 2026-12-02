@@ -606,6 +606,8 @@ static void inject_virtual_header(CfStr hdr) {
                          (CfStr[]){CF_STR_LIT("x")}, 1, false, true);
             define_macro(CF_STR_LIT("isnan"), CF_STR_LIT("__builtin_isnan(x)"),
                          (CfStr[]){CF_STR_LIT("x")}, 1, false, true);
+            define_macro(CF_STR_LIT("signbit"), CF_STR_LIT("__builtin_signbit(x)"),
+                         (CfStr[]){CF_STR_LIT("x")}, 1, false, true);
             pp_emit_str(
                 "extern double sqrt(double);\n"
                 "extern double fabs(double);\n"

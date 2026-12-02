@@ -412,6 +412,7 @@ def differential_cases():
             int inf = !!isinf(values[i++]);
             printf("%d %d %d %d %d %d\n", inf, !!isnan(values[1]),
                    !!isnan(values[0]), !!isinf(values[1]), !!isinf((float)values[2]), i);
+            printf("%d %d %d\n", !!signbit(values[0]), !!signbit(-0.0f), !!signbit(zero));
             return 0;
         }
     """
