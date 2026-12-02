@@ -1111,6 +1111,9 @@ static bool inject_virtual_header(CfStr hdr) {
                 "extern int strcasecmp(const char *, const char *);\n"
                 "extern int strncasecmp(const char *, const char *, size_t);\n"
             );
+#ifdef __linux__
+            pp_emit_str("extern void explicit_bzero(void *, size_t);\n");
+#endif
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("errno.h"))) {
         if (!s_vhdr_seen[7]) {
