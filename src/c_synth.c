@@ -930,7 +930,8 @@ static bool is_type_start(uint32_t pos) {
         return true;
     case TOK_IDENT: {
         CfStr name = tok_name(&g_cf.tokens[pos]);
-        return is_attribute(&g_cf.tokens[pos]) || find_symbol(SYM_TYPEDEF, name) >= 0;
+        return is_attribute(&g_cf.tokens[pos]) ||
+               (find_local(name) < 0 && find_symbol(SYM_TYPEDEF, name) >= 0);
     }
     default:
         return false;

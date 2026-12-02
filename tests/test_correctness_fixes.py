@@ -402,6 +402,20 @@ def differential_cases():
         }
     """
 
+    out["parameter_hides_typedef"] = r"""
+        #include <stdio.h>
+        typedef char buffer[32];
+        static int f(int *buffer) {
+            buffer++;
+            return (buffer && *buffer) ? *buffer : 0;
+        }
+        int main(void) {
+            int values[] = {41, 42};
+            printf("%d %zu\n", f(values), sizeof(buffer));
+            return 0;
+        }
+    """
+
     out["assignment_in_grouped_ternary"] = r"""
         #include <stdio.h>
         static int value = 1;
