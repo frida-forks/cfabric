@@ -28,6 +28,7 @@ static bool   s_msl;
 static bool   s_used[MAX_NODES];
 static bool   s_local_slot[MAX_LOCALS];
 static int32_t s_label_node[MAX_LABELS];  /* label id -> node index, for MSL pc */
+static bool   s_case_target[MAX_NODES];   /* node indices a branch can jump to */
 
 static void gpu_printf(const char *fmt, ...) {
     va_list ap;
@@ -483,11 +484,14 @@ static void emit_core(const IPCore *core) {
     for (uint32_t i = 0; i < g_cf.node_count; i++) s_used[i] = false;
     for (uint32_t i = 0; i < MAX_LOCALS; i++) s_local_slot[i] = false;
     for (uint32_t i = 0; i < MAX_LABELS; i++) s_label_node[i] = -1;
+    for (uint32_t i = 0; i < g_cf.node_count; i++) s_case_target[i] = false;
     unsigned max_slot = 0;
     for (uint32_t i = begin; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
-        if (n->op == OP_LABEL && n->imm >= 0 && n->imm < MAX_LABELS)
+        if (n->op == OP_LABEL && n->imm >= 0 && n->imm < MAX_LABELS) {
             s_label_node[n->imm] = (int32_t)i;
+            s_case_target[i] = true;
+        }
         if (n->op == OP_FFLOP_WR && n->imm < MAX_LOCALS) {
             s_local_slot[n->imm] = true;
             if ((unsigned)n->imm > max_slot) max_slot = (unsigned)n->imm;
@@ -525,14 +529,40 @@ static void emit_core(const IPCore *core) {
          * switch, with each node as a case. Branches assign pc instead. */
         if (s_msl) gpu_printf("  uint pc = %u;\n  for (;;) {\n    switch (pc) {\n", begin);
     }
-    for (uint32_t i = begin; i < end; i++) {
-        uint8_t op = g_cf.nodes[i].op;
-        if (s_msl) {
-            gpu_printf("    case %u:\n", i);
-            if (op != OP_RET) gpu_printf("      pc = %u;\n", i + 1u);
+    if (s_msl) {
+        /* Group straight-line nodes into one switch case per basic block.
+         * A per-node case made every pixel iterate a 163-entry dispatcher;
+         * blocks reduce that to roughly the number of branches in the kernel. */
+        uint32_t i = begin;
+        while (i < end) {
+            uint8_t op = g_cf.nodes[i].op;
+            bool is_control = op == OP_LABEL || op == OP_JMP || op == OP_BRZ ||
+                              op == OP_BRNZ || op == OP_BR_CMP || op == OP_BR_CMP_IMM ||
+                              op == OP_BR_FCMP || op == OP_RET;
+            if (!is_control) {
+                uint32_t j = i;
+                while (j < end) {
+                    uint8_t o = g_cf.nodes[j].op;
+                    if (j > i && s_case_target[j]) break;  /* branch target starts a case */
+                    if (o == OP_LABEL || o == OP_JMP || o == OP_BRZ || o == OP_BRNZ ||
+                        o == OP_BR_CMP || o == OP_BR_CMP_IMM || o == OP_BR_FCMP || o == OP_RET)
+                        break;
+                    j++;
+                }
+                gpu_printf("    case %u:\n", i);
+                for (uint32_t k = i; k < j; k++) emit_node(k, &g_cf.nodes[k], name);
+                gpu_printf("      pc = %u;\n      break;\n", j);
+                i = j;
+            } else {
+                gpu_printf("    case %u:\n", i);
+                if (op != OP_RET) gpu_printf("      pc = %u;\n", i + 1u);
+                emit_node(i, &g_cf.nodes[i], name);
+                if (op != OP_RET) gpu_printf("      break;\n");
+                i++;
+            }
         }
-        emit_node(i, &g_cf.nodes[i], name);
-        if (s_msl && op != OP_RET) gpu_printf("      break;\n");
+    } else {
+        for (uint32_t i = begin; i < end; i++) emit_node(i, &g_cf.nodes[i], name);
     }
     if (s_msl) {
         gpu_printf("      default: pc = %u; break;\n", end);

@@ -107,6 +107,23 @@ later 1024-thread launch costs ~0.3 ms (down from ~1 ms). That is still far
 slower than the CPU kernel (~0.9 µs); dispatch/synchronization dominate, so
 these are not speedup numbers.
 
+## Kernel execution quality
+
+MSL lowers each netlist node to a `switch (pc)` case because Metal has no
+`goto`. The emitter now groups straight-line nodes into **basic blocks**, so
+one switch iteration runs a whole block rather than one node: the Mandelbrot
+kernel went from **163 cases to 29**, and its GPU time from ~30 ms to ~2 ms.
+Branch targets always start their own case.
+
+MSL compilation explicitly sets `fastMathEnabled = NO` via `MTLCompileOptions`;
+without it, FMA contraction changes a few escape-time boundary pixels and the
+GPU PPM is not byte-identical to the CPU one.
+
+`make bench-cpu-gpu-parallel` compares CPU serial, CPU `--parallel` and GPU on
+the dual-path examples. On the 256×256 Mandelbrot kernel the GPU is now about
+**1.7× faster than the CPU JIT** (1.95 ms vs 3.28 ms); small kernels remain
+overhead-bound and much slower on the device.
+
 ## Avoiding a launch per call
 
 The compiled program, command queue and device buffers are cached. Three

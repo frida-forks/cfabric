@@ -157,10 +157,19 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
             nsstring, s_metal.get_sel("stringWithUTF8String:"), "cf_k_0");
         if (!src_str || !name_str) goto done;
 
+        /* Explicit no fast math: FMA contraction changes escape-time boundary
+         * pixels in Mandelbrot and breaks CPU/GPU bit equality. */
+        void *opts_cls = s_metal.get_class("MTLCompileOptions");
+        void *opts = OBJC(void *(*)(void *, void *))(opts_cls, s_metal.get_sel("alloc"));
+        if (opts) {
+            opts = OBJC(void *(*)(void *, void *))(opts, s_metal.get_sel("init"));
+            OBJC(void (*)(void *, void *, bool))(opts, s_metal.get_sel("setFastMathEnabled:"), false);
+        }
         void *err = NULL;
         library = OBJC(void *(*)(void *, void *, void *, void *, void **))(
             s_metal.device, s_metal.get_sel("newLibraryWithSource:options:error:"),
-            src_str, NULL, &err);
+            src_str, opts, &err);
+        if (opts) OBJC(void (*)(void *, void *))(opts, s_metal.get_sel("release"));
         if (!library || err) { metal_error(err, "MSL compilation failed"); goto done; }
 
         function = OBJC(void *(*)(void *, void *, void *))(
@@ -313,10 +322,17 @@ int cf_gpu_launch_batch(const char *source, const void *calls_v, int ncalls,
             nsstring, s_metal.get_sel("stringWithUTF8String:"), source) : NULL;
         void *name_str = nsstring ? OBJC(void *(*)(void *, void *, const char *))(
             nsstring, s_metal.get_sel("stringWithUTF8String:"), "cf_k_0") : NULL;
+        void *opts_cls = s_metal.get_class("MTLCompileOptions");
+        void *opts = OBJC(void *(*)(void *, void *))(opts_cls, s_metal.get_sel("alloc"));
+        if (opts) {
+            opts = OBJC(void *(*)(void *, void *))(opts, s_metal.get_sel("init"));
+            OBJC(void (*)(void *, void *, bool))(opts, s_metal.get_sel("setFastMathEnabled:"), false);
+        }
         void *err = NULL;
         if (src_str) library = OBJC(void *(*)(void *, void *, void *, void *, void **))(
             s_metal.device, s_metal.get_sel("newLibraryWithSource:options:error:"),
-            src_str, NULL, &err);
+            src_str, opts, &err);
+        if (opts) OBJC(void (*)(void *, void *))(opts, s_metal.get_sel("release"));
         if (library) function = OBJC(void *(*)(void *, void *, void *))(
             library, s_metal.get_sel("newFunctionWithName:"), name_str);
         if (function) {
