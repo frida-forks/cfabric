@@ -3288,6 +3288,18 @@ static uint16_t compound_to_binop(uint16_t k) {
 }
 
 static ExprVal synth_assign(void) {
+    uint16_t token = peek_kind();
+    if (token == TOK_LPAREN) {
+        uint32_t close = paren_group_close(s_pos);
+        if (!close) return synth_cond();
+        uint16_t next = g_cf.tokens[close + 1].kind;
+        if (is_type_start(s_pos + 1) ? next != TOK_LBRACE :
+            !is_assign_op(next) && next != TOK_LBRACK && next != TOK_DOT &&
+            next != TOK_ARROW && next != TOK_LPAREN)
+            return synth_cond();
+    } else if (token != TOK_IDENT && token != TOK_STAR) {
+        return synth_cond();
+    }
     /* Speculatively try parsing an lvalue if followed by assignment op */
     uint32_t save_pos   = s_pos;
     uint32_t save_nodes = g_cf.node_count;
@@ -3300,7 +3312,7 @@ static ExprVal synth_assign(void) {
 
     LVal lv;
     lv.kind = LV_NONE;
-    if (peek_kind() == TOK_STAR) {
+    if (token == TOK_STAR) {
         s_pos++;
         ExprVal p = synth_unary();
         if (is_assign_op(peek_kind())) {
@@ -3311,9 +3323,7 @@ static ExprVal synth_assign(void) {
             lv.scale     = 0;
             lv.type      = deref_type(p.type);
         }
-    } else if (peek_kind() == TOK_IDENT ||
-               (peek_kind() == TOK_LPAREN &&
-                (!is_type_start(s_pos + 1) || is_compound_literal(s_pos)))) {
+    } else {
         synth_postfix(&lv);
     }
 
