@@ -1368,6 +1368,7 @@ static bool inject_virtual_header(CfStr hdr) {
             pp_emit_str(
                 "typedef void (*__cf_sighandler)(int);\n"
                 "extern __cf_sighandler signal(int, __cf_sighandler);\n"
+                "extern int raise(int);\n"
                 "extern int kill(int, int);\n"
                 "extern int sigemptyset(sigset_t *);\n"
                 "extern int sigfillset(sigset_t *);\n"
