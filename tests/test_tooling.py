@@ -516,6 +516,15 @@ def test_pipelined_object(td):
     if r.returncode == 0 or "undeclared_name" not in r.stderr or not intact:
         print(f"  [FAIL] an invalid late function replaced the output: {r.returncode} {r.stderr!r}")
         return False
+    with open(source, "r+") as f:
+        f.seek(end)
+        f.truncate()
+        f.write("int premature_use(void) { return late_prototype(); }\n"
+                "int block_prototype(void) { static int local; int late_prototype(void); return local; }\n")
+    r = subprocess.run(compile_argv, cwd=td, capture_output=True, text=True, timeout=120, env=env)
+    if not r.returncode or "implicit declaration of function 'late_prototype'" not in r.stderr:
+        print(f"  [FAIL] a block-scope prototype reached an earlier body: {r.returncode} {r.stderr!r}")
+        return False
 
     print("  [PASS] parallel native batches preserve calls, computed gotos and output on error")
     return True
@@ -668,6 +677,60 @@ def test_inline_assembler(td):
     return True
 
 
+def test_pipelined_lexer(td):
+    if sys.platform not in ("darwin", "linux") or os.uname().machine not in ("arm64", "aarch64"):
+        return True
+
+    source = os.path.join(td, "lexer-prefix.c")
+    obj = os.path.join(td, "lexer-prefix.o")
+    prefix = '#include <stdio.h>\nconst char *left = "first"\n " string";\n'
+    filler = (" " * 2048 + ";\n") * 800
+    with open(os.path.join(td, "lexer-tail.h"), "w") as f:
+        f.write('#include <stdint.h>\n#define TAIL "second"\n')
+    suffix = ('#include "lexer-tail.h"\nconst char *right = TAIL\n " string";\n'
+              'LEX_DECLARATIONS\n'
+              'int main(void) { return left[6] != \'s\' || right[7] != \'s\' || code != 19; }\n')
+    command = [CF, "--grow-buffers", "-c", "--netlist",
+               "-DLEX_DECLARATIONS=uint32_t code = 19;\nuint32_t code2 = 4;",
+               "-o", obj, source]
+
+    def invoke(text, jobs):
+        with open(source, "w") as f:
+            f.write(text)
+        return subprocess.run(command, cwd=td, capture_output=True, text=True, timeout=120,
+                              env={**os.environ, "CF_OBJECT_JOBS": jobs, "CF_LINK_TRACE": "1"})
+
+    text = prefix + filler + suffix
+    first = invoke(text, "1")
+    if first.returncode:
+        print(f"  [FAIL] serial lexer fixture: {first.stderr!r}")
+        return False
+    with open(obj, "rb") as f:
+        expected = f.read()
+    result = invoke(text, "2")
+    with open(obj, "rb") as f:
+        matches = f.read() == expected
+    if result.returncode or "[lex] overlapped prefix" not in result.stderr or not matches:
+        print(f"  [FAIL] parallel lexer changed the object: {result.stderr!r}")
+        return False
+    exe = os.path.join(td, "lexer-prefix")
+    if run(["cc", obj, "-o", exe], cwd=td).returncode or run([exe], cwd=td).returncode:
+        print("  [FAIL] parallel lexer fixture did not produce a working executable")
+        return False
+
+    for bad_text, marker in (("@\n" + text, "[lex] serial fallback"),
+                             (text + "@\n", "[lex] overlapped prefix")):
+        serial, parallel = invoke(bad_text, "1"), invoke(bad_text, "2")
+        diagnostic = re.compile(r"^cfabric: line \d+: unexpected character '@'.*$", re.MULTILINE)
+        errors = diagnostic.findall(serial.stderr)
+        if (not errors or serial.returncode == 0 or parallel.returncode == 0 or
+                diagnostic.findall(parallel.stderr) != errors or marker not in parallel.stderr):
+            print(f"  [FAIL] parallel lexer diagnostic: {serial.stderr!r} {parallel.stderr!r}")
+            return False
+    print("  [PASS] parallel lexer preserves literals, includes and error locations")
+    return True
+
+
 def main():
     print("\n=== Debug tooling (netlist / stats / wasm names) ===")
     if not os.path.exists(CF):
@@ -692,6 +755,8 @@ def main():
         if not test_native_wide_calls(td):
             fails += 1
         if not test_inline_assembler(td):
+            fails += 1
+        if not test_pipelined_lexer(td):
             fails += 1
 
         src = os.path.join(td, "t.c")

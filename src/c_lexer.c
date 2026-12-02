@@ -20,6 +20,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+#include <sys/mman.h>
+#include <sys/wait.h>
+#define CF_LEX_PREFIX 1
+#endif
+
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__BYTE_ORDER__) && \
     __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #define PP_ARM_NEON 1
@@ -177,6 +183,16 @@ static uint32_t s_macro_count;
  * empty) so the tables stay zero-initialised. */
 #define MACRO_HASH_SIZE 4096u
 static int32_t s_macro_head[MACRO_HASH_SIZE];
+/* Reject most non-macros before hashing the whole identifier. Undefining a
+ * macro may leave a filter bit set, which only adds an ordinary lookup. */
+static uint64_t s_macro_lengths[1024];
+static bool s_macro_has_newlines;
+
+static unsigned macro_length_bucket(CfStr name) {
+    unsigned first = (uint8_t)name.ptr[0];
+    unsigned second = name.len > 1 ? (uint8_t)name.ptr[1] : 0;
+    return (first * 11u + second) & 1023u;
+}
 
 static uint32_t macro_bucket(CfStr name) {
     return cf_str_hash(name) & (MACRO_HASH_SIZE - 1u);
@@ -188,6 +204,8 @@ static uint32_t macro_def_bucket(const MacroDef *m) {
 
 static void macro_index_insert(uint32_t idx) {
     uint32_t b = macro_def_bucket(&s_macros[idx]);
+    CfStr name = cf_str(s_macros[idx].name, s_macros[idx].name_len);
+    s_macro_lengths[macro_length_bucket(name)] |= UINT64_C(1) << name.len;
     s_macros[idx].next = s_macro_head[b];
     s_macro_head[b] = (int32_t)idx + 1;
 }
@@ -210,6 +228,16 @@ static struct { uint32_t pp_line; int32_t delta; } s_line_map[LINE_MAP_MAX];
 static uint32_t s_line_map_n;
 static uint32_t s_pp_line;   /* newlines written into pp_buf so far */
 static int s_source_line;
+
+typedef struct {
+    uint32_t nl, map_index, line;
+    size_t span_index;
+} LexerCursor;
+
+#ifdef CF_LEX_PREFIX
+static size_t s_lex_prefix_target;
+static void try_lex_prefix(void);
+#endif
 
 /* ---- Included-file text cache ---------------------------------------------
  * Doom's 82 translation units include the same ~40 headers, so a link run reads
@@ -266,6 +294,7 @@ void cf_pp_emit_decls(CfStr text, const VirtualDeclBlock *block) {
 
 static int find_macro(CfStr name) {
     if (!name.len || name.len > sizeof(s_macros[0].name)) return -1;
+    if (!(s_macro_lengths[macro_length_bucket(name)] & (UINT64_C(1) << name.len))) return -1;
     for (int32_t e = s_macro_head[macro_bucket(name)]; e; e = s_macros[e - 1].next) {
         const MacroDef *m = &s_macros[e - 1];
         if (cf_str_eq(cf_str(m->name, m->name_len), name)) return e - 1;
@@ -278,6 +307,7 @@ void cf_pp_define_macro(CfStr name, CfStr body, const CfStr *params, int nparams
     if (!name.len) return;
     if (name.len > sizeof(s_macros[0].name))
         cf_die(0, "macro name too long (%zu bytes, max %zu)", name.len, sizeof(s_macros[0].name));
+    if (!s_macro_has_newlines && body.len && memchr(body.ptr, '\n', body.len)) s_macro_has_newlines = true;
     int idx = find_macro(name);
     if (idx < 0) {
         if (s_macro_count == s_macro_capacity) {
@@ -568,12 +598,7 @@ static void expand_to_buf(CfStr input, int exp_depth, PpBuffer *out, MacroTail *
     const char *segment = p;
     while (p < end) {
         const char *start = p;
-        const char *number_end = pp_number_end(p, end);
-        if (*p == '"' || *p == '\'') {
-            p = skip_quoted(p, end);
-        } else if (number_end != p) {
-            p = number_end;
-        } else if (is_ident_start(*p)) {
+        if (is_ident_start(*p)) {
             do { p++; } while (p < end && is_ident_char(*p));
             CfStr name = cf_str_between(start, p);
             int idx = find_macro(name);
@@ -617,8 +642,11 @@ static void expand_to_buf(CfStr input, int exp_depth, PpBuffer *out, MacroTail *
                 segment = p = next.pos;
                 separate = true;
             }
+        } else if (*p == '"' || *p == '\'') {
+            p = skip_quoted(p, end);
         } else {
-            p++;
+            const char *next = pp_number_end(p, end);
+            p = next != p ? next : p + 1;
         }
     }
     append_macro_chunk(out, cf_str_between(segment, end), separate);
@@ -628,8 +656,13 @@ static void expand_to_buf(CfStr input, int exp_depth, PpBuffer *out, MacroTail *
 static void expand_line_with_macros(CfStr line) {
     size_t start = s_pp_output.len;
     expand_to_buf(line, 0, &s_pp_output, NULL, NULL, false);
-    for (size_t i = start; i < s_pp_output.len; i++)
-        if (s_pp_output.data[i] == '\n') s_pp_line++;
+    /* A logical line has no newline of its own. Multiline macro bodies can
+     * still introduce them, for example through a command-line definition. */
+    if (s_macro_has_newlines) {
+        const char *end = s_pp_output.data + s_pp_output.len;
+        for (const char *p = s_pp_output.data + start; p < end; p++)
+            if (*p == '\n') s_pp_line++;
+    }
 }
 
 /* Full ISO C99 #if / #elif constant-expression evaluator */
@@ -1098,6 +1131,15 @@ static CfStr collect_line(const char **src, const char *end, int *line, bool *in
 static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) {
     const char *p = src;
     const char *src_end = src + strlen(src);
+#ifdef CF_LEX_PREFIX
+    size_t input_size = (size_t)(src_end - src);
+    if (depth == 0 && !s_dependency_output && !g_cf.lib_mode &&
+        cf_batches_object_ir() && input_size >= (1536u << 10)) {
+        const char *jobs = getenv("CF_OBJECT_JOBS");
+        if (jobs ? atoi(jobs) > 1 : cf_hw_threads() > 1)
+            s_lex_prefix_target = input_size * 3 / 5;
+    }
+#endif
     int line = 1;
     int cond_stack[32];
     int cond_sp = 0;
@@ -1287,6 +1329,10 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
             expand_line_with_macros(text);
         }
         pp_emit_char('\n');
+#ifdef CF_LEX_PREFIX
+        if (depth == 0 && s_lex_prefix_target && s_pp_output.len >= s_lex_prefix_target)
+            try_lex_prefix();
+#endif
     }
 }
 
@@ -1315,7 +1361,24 @@ uint32_t cf_store_literal(const void *data, size_t length) {
 #define TOKEN_RESERVE_LIMIT 131072u
 static size_t s_token_capacity;
 
+#ifdef CF_LEX_PREFIX
+static bool s_lex_prefix_worker;
+static size_t s_mapped_tokens;
+#endif
+
 static bool try_reserve_tokens(size_t capacity) {
+#ifdef CF_LEX_PREFIX
+    if (s_mapped_tokens) {
+        Token *tokens = malloc(capacity * sizeof(*tokens));
+        if (!tokens) return false;
+        memcpy(tokens, g_cf.tokens, g_cf.tok_count * sizeof(*tokens));
+        munmap(g_cf.tokens, s_mapped_tokens);
+        g_cf.tokens = tokens;
+        s_token_capacity = capacity;
+        s_mapped_tokens = 0;
+        return true;
+    }
+#endif
     Token *tokens = realloc(g_cf.tokens, capacity * sizeof(*tokens));
     if (!tokens) return false;
     g_cf.tokens = tokens;
@@ -1324,6 +1387,9 @@ static bool try_reserve_tokens(size_t capacity) {
 }
 
 static void grow_tokens(size_t needed, uint32_t line) {
+#ifdef CF_LEX_PREFIX
+    if (s_lex_prefix_worker) _exit(1);
+#endif
     size_t next = s_token_capacity ? s_token_capacity * 2 : TOKEN_INITIAL_CAPACITY;
     if (next < s_token_capacity) cf_die((int)line, "token table overflow");
     if (next < needed) next = needed;
@@ -1522,7 +1588,11 @@ static void preprocess_source(const char *src) {
     s_macro_params.len = 0;
     /* The first unit starts with a zeroed index. Mark it used before parsing. */
     static bool has_previous_unit;
-    if (has_previous_unit) memset(s_macro_head, 0, sizeof(s_macro_head));
+    if (has_previous_unit) {
+        memset(s_macro_head, 0, sizeof(s_macro_head));
+        memset(s_macro_lengths, 0, sizeof(s_macro_lengths));
+    }
+    s_macro_has_newlines = false;
     has_previous_unit = true;
     g_cf.pp_buf = NULL;
     s_pp_output.len = 0;
@@ -1611,28 +1681,14 @@ bool cf_write_dependencies(FILE *out, const char *src, const char *path, const c
     return fflush(out) == 0 && !ferror(out);
 }
 
-void cf_lex_and_preprocess(const char *src) {
-    preprocess_source(src);
-
-    /* Tokenize g_cf.pp_buf */
-    /* Estimate from the text already in memory. The cap bounds over-reservation
-     * for sparse input, and dense input can still grow as tokens are emitted. */
-    size_t estimated_tokens = s_pp_output.len / 2;
-    if (estimated_tokens > TOKEN_RESERVE_LIMIT) estimated_tokens = TOKEN_RESERVE_LIMIT;
-    if (estimated_tokens >= TOKEN_INITIAL_CAPACITY && estimated_tokens > s_token_capacity)
-        try_reserve_tokens(estimated_tokens);
-    const char *base = g_cf.pp_buf;
-    const char *p    = base;
+static LexerCursor tokenize_text(const char *base, const char *p, const char *end, LexerCursor cursor) {
     /* `nl` counts newlines consumed from pp_buf; `line` is the ORIGINAL source
      * line the token sits on, recovered from the map the preprocessor built.
      * Without it every diagnostic in a file that uses #include is off by the
      * length of everything inlined before it. */
-    uint32_t nl   = 0;
-    uint32_t mi   = 0;
-    uint32_t line = (s_line_map_n > 0) ? s_line_map[0].delta : 1u;
-    size_t span_index = 0;
-    const char *end = base + s_pp_output.len;
-    const char *next_span = s_vdecl_span_count ? base + s_vdecl_spans[0].offset : end;
+    uint32_t nl = cursor.nl, mi = cursor.map_index, line = cursor.line;
+    size_t span_index = cursor.span_index;
+    const char *next_span = span_index < s_vdecl_span_count ? base + s_vdecl_spans[span_index].offset : end;
 
     while (*p) {
         if (p >= next_span) {
@@ -1867,5 +1923,29 @@ void cf_lex_and_preprocess(const char *src) {
         }
     }
 
-    emit_tok(TOK_EOF, 0, line, 0);
+    return (LexerCursor){nl, mi, line, span_index};
+}
+
+#ifdef CF_LEX_PREFIX
+#include "c_lexer_prefix.inc"
+#endif
+
+void cf_lex_and_preprocess(const char *src) {
+    preprocess_source(src);
+    const char *base = g_cf.pp_buf;
+    size_t start = 0;
+    LexerCursor cursor = {.line = s_line_map_n ? (uint32_t)s_line_map[0].delta : 1u};
+#ifdef CF_LEX_PREFIX
+    s_lex_prefix_target = 0;
+    start = join_lex_prefix(&cursor);
+#endif
+    if (!start) {
+        /* Bound the initial estimate for sparse input. Dense input can grow. */
+        size_t estimated_tokens = s_pp_output.len / 2;
+        if (estimated_tokens > TOKEN_RESERVE_LIMIT) estimated_tokens = TOKEN_RESERVE_LIMIT;
+        if (estimated_tokens >= TOKEN_INITIAL_CAPACITY && estimated_tokens > s_token_capacity)
+            try_reserve_tokens(estimated_tokens);
+    }
+    cursor = tokenize_text(base, base + start, base + s_pp_output.len, cursor);
+    emit_tok(TOK_EOF, 0, cursor.line, 0);
 }

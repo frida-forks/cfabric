@@ -302,14 +302,29 @@ static bool macho_write(FILE *out, MachObject *obj) {
     macho_pad(out, reloc_start - offset);
     for (unsigned i = 0; i < M_SECTION_COUNT; i++) {
         MachSection *section = &obj->sections[i];
-        for (uint32_t j = section->header.nreloc; j > 0; j--) {
-            struct relocation_info reloc = section->relocs[j - 1];
-            if (reloc.r_extern) reloc.r_symbolnum = remap[reloc.r_symbolnum];
-            fwrite(&reloc, sizeof(reloc), 1, out);
+        uint32_t count = section->header.nreloc;
+        if (!count) continue;
+        struct relocation_info *relocs = section->relocs;
+        for (uint32_t j = 0; j < count; j++) {
+            if (relocs[j].r_extern) relocs[j].r_symbolnum = remap[relocs[j].r_symbolnum];
         }
+        /* Mach-O stores the relocations in descending address order. */
+        for (uint32_t j = 0; j < count / 2; j++) {
+            uint32_t other = count - j - 1;
+            struct relocation_info tmp = relocs[j];
+            relocs[j] = relocs[other];
+            relocs[other] = tmp;
+        }
+        fwrite(relocs, sizeof(*relocs), count, out);
     }
-    for (uint32_t i = 0; i < obj->symbol_count; i++)
-        fwrite(&obj->symbols[order[i].id], sizeof(*obj->symbols), 1, out);
+    struct nlist_64 chunk[256];
+    for (uint32_t i = 0; i < obj->symbol_count;) {
+        uint32_t count = obj->symbol_count - i;
+        if (count > sizeof(chunk) / sizeof(*chunk)) count = sizeof(chunk) / sizeof(*chunk);
+        for (uint32_t j = 0; j < count; j++) chunk[j] = obj->symbols[order[i + j].id];
+        fwrite(chunk, sizeof(*chunk), count, out);
+        i += count;
+    }
     fwrite(obj->strings, 1, obj->strings_size, out);
     free(order);
     return !ferror(out);

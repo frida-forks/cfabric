@@ -236,6 +236,7 @@ system linker. On macOS, CFabric can start linker setup while compiling a
 single C source with the system compiler driver. `-fPIC`
 defines `__PIC__` and `__pic__`. For large native sources, up to eight workers
 can parse independent function bodies and generate machine code in parallel.
+Tokenization can start while preprocessing is still running.
 Set `CF_OBJECT_JOBS=1` for serial compilation or choose a limit from 2 to 8.
 
 CFabric assembles `asm`, `__asm`, and `__asm__` templates in-process. ARM64

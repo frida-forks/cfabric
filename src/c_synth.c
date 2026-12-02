@@ -71,7 +71,7 @@ static uint32_t     s_func_body_count;
 static Node        *s_object_ir;
 static size_t       s_object_ir_used, s_object_ir_capacity;
 static uint32_t     s_object_ir_next, s_object_ir_limit;
-static bool         s_object_span_worker, s_object_span_mutates_decls;
+static bool         s_check_span_declarations, s_object_span_mutates_decls;
 
 /* Per-function synthesis state */
 uint32_t cf_token_pos;
@@ -3430,7 +3430,7 @@ static void synth_local_decl(void) {
              * plain `void f(void);`. A declaration, not an object -- register
              * it in the extern table so calls resolve by name. */
             if (peek_kind() == TOK_LPAREN || is_function_type(ty)) {
-                if (s_object_span_worker) s_object_span_mutates_decls = true;
+                if (s_check_span_declarations) s_object_span_mutates_decls = true;
                 FnSig sig = cf_parse_fn_parameters(ty, NULL);
                 parse_attributes(&attrs);
                 expect_tok(TOK_SEMI, "';' after extern declaration");
@@ -7176,7 +7176,7 @@ static enum ObjectBodyKind object_body_kind(const FuncBodyInfo *body) {
 bool cf_synth_object_body_span(uint32_t first, uint32_t end) {
     uint32_t externs = g_cf.extern_count, globals = g_cf.global_count;
     uint32_t records = g_cf.struct_count, enums = s_enum_count;
-    s_object_span_worker = true;
+    s_check_span_declarations = true;
     for (uint32_t i = first; i < end; i++) {
         FuncBodyInfo *body = &s_func_bodies[i];
         body->ir_count = 0;
@@ -7188,6 +7188,23 @@ bool cf_synth_object_body_span(uint32_t first, uint32_t end) {
     return !s_object_span_mutates_decls && externs == g_cf.extern_count &&
            globals == g_cf.global_count && records == g_cf.struct_count &&
            enums == s_enum_count && !cf_decl_warned_about_attributes();
+}
+
+typedef struct {
+    uint32_t first, end, tokens;
+} ObjectSourceSpan;
+
+static int compare_source_spans(const void *ap, const void *bp) {
+    const ObjectSourceSpan *a = ap, *b = bp;
+    if (a->tokens != b->tokens) return a->tokens > b->tokens ? -1 : 1;
+    return (a->first > b->first) - (a->first < b->first);
+}
+
+static void dispatch_source_spans(ObjectSourceSpan *spans, unsigned count) {
+    /* Dispatch the longest work first to shorten the tail of the batch. */
+    qsort(spans, count, sizeof(*spans), compare_source_spans);
+    for (unsigned i = 0; i < count; i++)
+        cf_arm64_object_source_span(spans[i].first, spans[i].end, false);
 }
 
 static bool synth_object_source_spans(void) {
@@ -7212,33 +7229,45 @@ static bool synth_object_source_spans(void) {
         }
     }
     if (barriers > 8 || worker_tokens < 50000) return false;
-    uint32_t target = worker_tokens / (jobs + 2);
+    uint32_t target = worker_tokens / jobs;
     uint32_t start = 0, pending = 0;
+    ObjectSourceSpan spans[MAX_CORES];
+    unsigned span_count = 0;
     bool have_parent_ir = false;
-    /* A declaration can change how a later body is parsed. Fork the
-     * preceding span before applying the declaration in the parent. */
+    /* Each region ends before a declaration that can affect later syntax. */
     cf_arm64_object_source_begin();
     for (uint32_t i = 0; i < s_func_body_count; i++) {
         FuncBodyInfo *body = &s_func_bodies[i];
         if (body->object_kind == OBJECT_BODY_WORKER) {
-            pending += body->body_end - body->body_tok;
-            if (pending >= target) {
-                cf_arm64_object_source_span(start, i + 1, false);
-                start = i + 1;
+            uint32_t tokens = body->body_end - body->body_tok;
+            if (pending && pending + tokens > target && (pending >= target / 2 || tokens >= target)) {
+                spans[span_count++] = (ObjectSourceSpan){start, i, pending};
+                start = i;
                 pending = 0;
             }
+            pending += tokens;
         } else {
             if (body->object_kind == OBJECT_BODY_BARRIER) {
-                if (pending) cf_arm64_object_source_span(start, i, false);
+                if (pending) spans[span_count++] = (ObjectSourceSpan){start, i, pending};
+                dispatch_source_spans(spans, span_count);
+                span_count = 0;
                 start = i + 1;
                 pending = 0;
             }
             uint32_t globals = g_cf.global_count;
+            /* A body with a static local can also declare a function with
+             * block scope. Preserve source order for that declaration. */
+            s_check_span_declarations = body->object_kind == OBJECT_BODY_STATIC;
+            s_object_span_mutates_decls = false;
             synth_body_range(i, i + 1, true, true);
+            s_check_span_declarations = false;
+            if (s_object_span_mutates_decls) {
+                s_object_span_mutates_decls = false;
+                cf_arm64_object_source_cancel();
+                return true;
+            }
             for (uint32_t g = globals; g < g_cf.global_count; g++) {
                 if (!g_cf.globals[g].byte_size) {
-                    /* Zero-sized objects can share an arena offset. Preserve
-                     * the normal backend's handling of these relocations. */
                     cf_arm64_object_source_cancel();
                     return true;
                 }
@@ -7246,7 +7275,8 @@ static bool synth_object_source_spans(void) {
             have_parent_ir |= body->ir_count != 0;
         }
     }
-    if (pending) cf_arm64_object_source_span(start, s_func_body_count, false);
+    if (pending) spans[span_count++] = (ObjectSourceSpan){start, s_func_body_count, pending};
+    dispatch_source_spans(spans, span_count);
     if (have_parent_ir) cf_arm64_object_source_span(0, s_func_body_count, true);
     for (uint32_t i = 0; i < s_func_body_count; i++) {
         const FuncBodyInfo *body = &s_func_bodies[i];
