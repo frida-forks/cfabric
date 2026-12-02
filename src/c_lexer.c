@@ -966,6 +966,7 @@ static void inject_virtual_header(CfStr hdr) {
                 "extern int fork(void);\n"
                 "extern int dup2(int, int);\n"
                 "extern int execlp(const char *, const char *, ...);\n"
+                "extern int execv(const char *, char *const *);\n"
                 "extern void _exit(int);\n"
             );
 #ifdef __APPLE__
