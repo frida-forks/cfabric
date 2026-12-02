@@ -516,6 +516,9 @@ static void inject_termios(void) {
     DEFINE_HOST_INT(TCSANOW);
     DEFINE_HOST_INT(TCSADRAIN);
     DEFINE_HOST_INT(TCSAFLUSH);
+    DEFINE_HOST_INT(TCIFLUSH);
+    DEFINE_HOST_INT(TCOFLUSH);
+    DEFINE_HOST_INT(TCIOFLUSH);
     DEFINE_HOST_INT(B9600);
 #ifdef CRTSCTS
     DEFINE_MACRO("CRTSCTS", STRINGIFY_HOST(CRTSCTS));
@@ -523,6 +526,7 @@ static void inject_termios(void) {
     pp_emit_str(
         "extern int tcgetattr(int, struct termios *);\n"
         "extern int tcsetattr(int, int, const struct termios *);\n"
+        "extern int tcflush(int, int);\n"
         "extern speed_t cfgetispeed(const struct termios *);\n"
         "extern speed_t cfgetospeed(const struct termios *);\n"
         "extern int cfsetispeed(struct termios *, speed_t);\n"
