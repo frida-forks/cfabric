@@ -2087,14 +2087,12 @@ void cf_lex_and_preprocess(const char *src) {
         DEFINE_MACRO("__x86_64__", "1");
     }
 
-    /* Host OS macros are deliberately NOT defined: doing so makes third-party
-     * code take its Apple/Windows paths and then fail on headers CFabric does
-     * not virtualise (TIGR wants "TargetConditionals.h").  Nothing here needs
-     * them -- the virtual headers pick their platform values at CFabric build
-     * time, from the compiler's own __APPLE__.  The remaining consequence is
-     * that a *self-hosted* CFabric would take the non-Darwin branches of its own
-     * #ifdefs; the virtual <sys/stat.h> therefore aliases the Linux field names
-     * onto Darwin's (see st_mtim below). */
+#ifdef __linux__
+    /* Native ELF builds use Linux headers and libc. Cross targets and the
+     * standalone JIT keep their existing platform selection. */
+    if ((g_cf.cli_flags & CLI_HOSTED) && g_cf.target_arch == HOST_ARCH)
+        DEFINE_MACRO("__linux__", "1");
+#endif
     for (uint32_t i = 0; i < g_cf.cli_def_count; i++) {
         define_macro(cf_str_cstr(g_cf.cli_defs_name[i]),
                      cf_str_cstr(g_cf.cli_defs_val[i]), NULL, -1, false, true);

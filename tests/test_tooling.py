@@ -84,6 +84,9 @@ def test_native_object(td):
 
     sources = {
         "library.c": """
+            #ifndef __linux__
+            #error native ELF object must identify its platform
+            #endif
             #if __PIC__ == 2 && __pic__ == 2
             int exported = 9;
             #endif
