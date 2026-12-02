@@ -1692,6 +1692,7 @@ static bool inject_virtual_header(CfStr hdr) {
     } else if (cf_str_eq(hdr, CF_STR_LIT("sys/wait.h"))) {
         if (!s_vhdr_seen[17]) {
             s_vhdr_seen[17] = 1;
+            inject_sys_types();
             DEFINE_HOST_INT(WNOHANG);
             DEFINE_HOST_INT(WUNTRACED);
 #ifdef __WALL
@@ -1707,7 +1708,8 @@ static bool inject_virtual_header(CfStr hdr) {
             DEFINE_WAIT_MACRO(WTERMSIG);
             DEFINE_WAIT_MACRO(WIFSTOPPED);
             DEFINE_WAIT_MACRO(WSTOPSIG);
-            pp_emit_str("extern int waitpid(int, int *, int);\n");
+            pp_emit_str("extern pid_t wait(int *);\n"
+                        "extern pid_t waitpid(pid_t, int *, int);\n");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("fcntl.h"))) {
         if (!s_vhdr_seen[9]) {
