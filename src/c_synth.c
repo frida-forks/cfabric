@@ -1827,6 +1827,11 @@ static bool paren_group_is_lvalue(uint32_t lp) {
         if (k == TOK_DOT || k == TOK_ARROW) {
             if (g_cf.tokens[p++].kind != TOK_IDENT) return false;
             lvalue = true;
+        } else if (k == TOK_LPAREN) {
+            uint32_t close = paren_group_close(p - 1);
+            if (!close) return false;
+            p = close + 1;
+            lvalue = false;
         } else if (k == TOK_LBRACK) {
             unsigned depth = 1;
             while (p < g_cf.tok_count && depth) {
@@ -3119,60 +3124,10 @@ static ExprVal synth_assign(void) {
             lv.scale     = 0;
             lv.type      = deref_type(p.type);
         }
-    } else if (peek_kind() == TOK_LPAREN &&
-               (!is_type_start(s_pos + 1) || is_compound_literal(s_pos))) {
-        /* Parenthesised postfix expression as an assignment target:
-         * (a).f = v; / (*pp)->f = v; / (p-1)->v = v;  The generic postfix
-         * parser already yields an lvalue for these, but a bare (*p) = v does
-         * not, so fall back to the dereference form when it does not. */
-        uint32_t p0 = s_pos, n0 = g_cf.node_count;
+    } else if (peek_kind() == TOK_IDENT ||
+               (peek_kind() == TOK_LPAREN &&
+                (!is_type_start(s_pos + 1) || is_compound_literal(s_pos)))) {
         synth_postfix(&lv);
-        if (lv.kind == LV_NONE) {
-            s_pos = p0;
-            g_cf.node_count = n0;
-            if (g_cf.tokens[s_pos + 1].kind == TOK_STAR) {
-                s_pos += 2;
-                ExprVal p = synth_unary();
-                if (peek_kind() == TOK_RPAREN) s_pos++;
-                if (is_assign_op(peek_kind())) {
-                    lv.kind      = LV_MEM;
-                    lv.addr_wire = p.wire;
-                    lv.idx_wire  = WIRE_NONE;
-                    lv.offset    = 0;
-                    lv.scale     = 0;
-                    lv.type      = deref_type(p.type);
-                }
-            } else if (g_cf.tokens[s_pos + 1].kind == TOK_IDENT) {
-                /* (var) = v: keep the inner lvalue instead of its rvalue.
-                 * Only speculate when the parenthesised group is actually
-                 * followed by an assignment, so ordinary `(a + b) * c` never
-                 * enters the lvalue parser. */
-                int depth = 0;
-                uint32_t q = s_pos;
-                for (; q < g_cf.tok_count; q++) {
-                    if (g_cf.tokens[q].kind == TOK_LPAREN) depth++;
-                    else if (g_cf.tokens[q].kind == TOK_RPAREN && --depth == 0) break;
-                }
-                if (q < g_cf.tok_count && is_assign_op(g_cf.tokens[q + 1].kind)) {
-                    s_pos = p0 + 1;
-                    LVal il;
-                    il.kind = LV_NONE;
-                    synth_postfix(&il);
-                    if (peek_kind() == TOK_RPAREN) {
-                        s_pos++;
-                        lv = il;
-                    }
-                }
-            }
-        }
-        if (!is_assign_op(peek_kind())) {
-            lv.kind = LV_NONE;
-        }
-    } else if (peek_kind() == TOK_IDENT) {
-        synth_postfix(&lv);
-        if (!is_assign_op(peek_kind())) {
-            lv.kind = LV_NONE;
-        }
     }
 
     if (lv.kind != LV_NONE && is_assign_op(peek_kind())) {

@@ -387,6 +387,18 @@ def differential_cases():
         }
     """
 
+    out["assignment_in_grouped_ternary"] = r"""
+        #include <stdio.h>
+        static int value = 1;
+        static int *pointer(void) { return &value; }
+        int main(void) {
+            int result = value ? (*(&value) = value + 1, *(&value) < 6) : 7;
+            (*pointer()) = value + 2;
+            printf("%d %d\n", result, value);
+            return 0;
+        }
+    """
+
     out["nested_lvalues"] = """
         #include <stdio.h>
         int main(void) {
