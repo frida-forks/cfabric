@@ -572,6 +572,7 @@ static void emit_value_node(const Node *n) {
         w8(W_SELECT); set_node(id);
         break;
     case OP_POPCNT: get_wire(n->in0); w8(W_I64_POPCNT); set_node(id); break;
+    case OP_CLZ:    get_wire(n->in0); w8(W_I64_CLZ);    set_node(id); break;
     case OP_CTZ:    get_wire(n->in0); w8(W_I64_CTZ);    set_node(id); break;
     case OP_SMULH:  emit_smulh(n->in0, n->in1); set_node(id); break;
     case OP_SXTB: get_wire(n->in0); w8(W_I64_EXTEND8_S);  set_node(id); break;

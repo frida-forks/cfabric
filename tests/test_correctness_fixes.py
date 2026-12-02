@@ -126,6 +126,21 @@ def differential_cases():
         }
     """
 
+    out["count_leading_zeros"] = """
+        int main(void) {
+            for (int i = 0; i < 32; i++) {
+                volatile unsigned int value = 1U << i;
+                if (__builtin_clz(value) != 31 - i) return 1;
+            }
+            for (int i = 0; i < 64; i++) {
+                volatile unsigned long long value = 1ULL << i;
+                if (__builtin_clzll(value) != 63 - i ||
+                    __builtin_clzl((unsigned long)value) != 63 - i) return 2;
+            }
+            return 0;
+        }
+    """
+
     out["switch_case_ranges"] = """
         #include <stdio.h>
         static int signed_range(int x) {

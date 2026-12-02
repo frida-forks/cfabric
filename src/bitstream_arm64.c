@@ -802,11 +802,14 @@ static void emit_one_core_arm64(IPCore *core) {
             store_int_dst(n, rd);
             break;
         }
-        case OP_CTZ: {
+        case OP_CTZ: case OP_CLZ: {
             uint32_t rn = load_int_op(n->in0, 8);
             uint32_t rd = dst_int_reg(n, 8);
-            emit32(0xDAC00000u | (rn << 5) | 16u); /* rbit x16, rn */
-            emit32(0xDAC01000u | (16u << 5) | rd); /* clz rd, x16 */
+            if (op == OP_CTZ) {
+                emit32(0xDAC00000u | (rn << 5) | 16u); /* rbit x16, rn */
+                rn = 16;
+            }
+            emit32(0xDAC01000u | (rn << 5) | rd); /* clz rd, rn */
             store_int_dst(n, rd);
             break;
         }

@@ -253,7 +253,7 @@ static bool is_vn_eligible(uint8_t op, uint8_t flags) {
     case OP_GLOB_ADDR: case OP_STACK_ADDR: case OP_STR_ADDR: case OP_VA_BASE: case OP_LABEL_ADDR:
     case OP_ADD: case OP_SUB: case OP_MUL: case OP_AND: case OP_OR: case OP_XOR:
     case OP_SHL: case OP_ASR: case OP_LSR: case OP_NEG: case OP_BITNOT: case OP_LNOT: case OP_ABS:
-    case OP_POPCNT: case OP_CTZ:
+    case OP_POPCNT: case OP_CTZ: case OP_CLZ:
     case OP_ADD_IMM: case OP_SUB_IMM: case OP_SHL_IMM: case OP_ASR_IMM: case OP_LSR_IMM: case OP_AND_IMM:
     case OP_SXTB: case OP_SXTH: case OP_SXTW: case OP_UXTB: case OP_UXTH: case OP_UXTW:
     case OP_FADD: case OP_FSUB: case OP_FMUL: case OP_FDIV: case OP_FNEG: case OP_FABS:

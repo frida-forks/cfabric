@@ -818,14 +818,19 @@ static void emit_one_core_x64(IPCore *core) {
             store_xint(n, rd);
             break;
         }
-        case OP_CTZ: {
+        case OP_CTZ: case OP_CLZ: {
             int rn = load_xint(n->in0, X_RAX);
             int rd = dst_xint(n, X_RAX);
-            int tmp = (rd == rn) ? X_RDX : rd;
-            rex(true, tmp, 0, rn); eb(0x0F); eb(0xBC); modrm_rr(tmp, rn); /* bsf tmp, rn */
-            x_mov_ri64(X_RCX, 64);
+            int tmp = (op == OP_CLZ || rd == rn) ? X_RDX : rd;
+            rex(true, tmp, 0, rn); eb(0x0F); eb(op == OP_CLZ ? 0xBD : 0xBC); modrm_rr(tmp, rn);
+            x_mov_ri64(X_RCX, op == OP_CLZ ? UINT64_MAX : 64);
             rex(true, tmp, 0, X_RCX); eb(0x0F); eb(0x44); modrm_rr(tmp, X_RCX); /* cmove tmp, rcx */
-            x_mov_rr(rd, tmp);
+            if (op == OP_CLZ) {
+                x_mov_ri64(rd, 63);
+                rex(true, tmp, 0, rd); eb(0x29); modrm_rr(tmp, rd); /* sub rd, tmp */
+            } else {
+                x_mov_rr(rd, tmp);
+            }
             store_xint(n, rd);
             break;
         }

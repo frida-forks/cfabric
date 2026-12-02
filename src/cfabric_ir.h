@@ -443,6 +443,7 @@ enum NetOp {
     OP_ATOMIC_ADD,    /* return the old value */
     OP_COMPILER_BARRIER,
     OP_BREAKPOINT,    /* imm = ARM64 breakpoint immediate */
+    OP_CLZ,           /* 64-bit count leading zeros (64 if 0) */
     OP_COUNT
 };
 

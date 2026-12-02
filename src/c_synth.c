@@ -2594,16 +2594,20 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line) {
                       make_type(TY_I32) };
         return r;
     }
-    if (cf_str_eq(name, CF_STR_LIT("__builtin_ctz")) || cf_str_eq(name, CF_STR_LIT("__builtin_ctzl")) ||
+    bool leading = cf_str_eq(name, CF_STR_LIT("__builtin_clz")) || cf_str_eq(name, CF_STR_LIT("__builtin_clzl")) ||
+                   cf_str_eq(name, CF_STR_LIT("__builtin_clzll"));
+    if (leading || cf_str_eq(name, CF_STR_LIT("__builtin_ctz")) || cf_str_eq(name, CF_STR_LIT("__builtin_ctzl")) ||
         cf_str_eq(name, CF_STR_LIT("__builtin_ctzll"))) {
         bool is32 = (name.len == sizeof("__builtin_ctz") - 1);
         ExprVal a = synth_assign();
         expect_tok(TOK_RPAREN, "')'");
         uint16_t w = coerce_wire(a.wire, a.type, make_type(is32 ? TY_U32 : TY_U64));
         if (is32) w = emit_node(OP_UXTW, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
-        ExprVal r = { emit_node(OP_CTZ, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0),
-                      make_type(TY_I32) };
-        return r;
+        uint16_t count = emit_node(leading ? OP_CLZ : OP_CTZ, FLAG_PURE | FLAG_NONNEG, 0,
+                                   w, WIRE_NONE, WIRE_NONE, 0);
+        if (leading && is32)
+            count = emit_node(OP_SUB_IMM, FLAG_PURE | FLAG_NONNEG, 0, count, WIRE_NONE, WIRE_NONE, 32);
+        return (ExprVal){count, make_type(TY_I32)};
     }
     if (cf_str_eq(name, CF_STR_LIT("abs")) || cf_str_eq(name, CF_STR_LIT("llabs"))) {
         CType ty = make_type(name.ptr[0] == 'l' ? TY_I64 : TY_I32);

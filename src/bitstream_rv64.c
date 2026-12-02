@@ -174,10 +174,6 @@ static inline void rv_divu(uint32_t rd, uint32_t r1, uint32_t r2)  { emit32(enc_
 static inline void rv_rem(uint32_t rd, uint32_t r1, uint32_t r2)   { emit32(enc_r(0x01, r2, r1, 6, rd, 0x33)); }
 static inline void rv_remu(uint32_t rd, uint32_t r1, uint32_t r2)  { emit32(enc_r(0x01, r2, r1, 7, rd, 0x33)); }
 
-/* Zbb unary ops live in the OP-IMM space with a fixed 12-bit imm and funct3=001 */
-static inline void rv_cpop(uint32_t rd, uint32_t r1)   { emit32(enc_i(0x602, r1, 1, rd, 0x13)); }
-static inline void rv_ctz(uint32_t rd, uint32_t r1)    { emit32(enc_i(0x601, r1, 1, rd, 0x13)); }
-
 static inline void rv_addi(uint32_t rd, uint32_t r1, int32_t imm)  { emit32(enc_i(imm, r1, 0, rd, 0x13)); }
 static inline void rv_addiw(uint32_t rd, uint32_t r1, int32_t imm) { emit32(enc_i(imm, r1, 0, rd, 0x1B)); }
 static inline void rv_slti(uint32_t rd, uint32_t r1, int32_t imm)  { emit32(enc_i(imm, r1, 2, rd, 0x13)); }
@@ -227,6 +223,25 @@ static void rv_mov_imm64(uint32_t rd, uint64_t val) {
     add_fixup(RFIX_POOL_LD, pidx);
     rv_auipc(rd, 0);
     rv_ld(rd, rd, 0);
+}
+
+static void rv_popcount(uint32_t rd) {
+    rv_srli(RV_T1, rd, 1);
+    rv_mov_imm64(RV_T2, 0x5555555555555555ULL);
+    rv_and(RV_T1, RV_T1, RV_T2);
+    rv_sub(rd, rd, RV_T1);
+    rv_mov_imm64(RV_T2, 0x3333333333333333ULL);
+    rv_srli(RV_T1, rd, 2);
+    rv_and(RV_T1, RV_T1, RV_T2);
+    rv_and(rd, rd, RV_T2);
+    rv_add(rd, rd, RV_T1);
+    rv_srli(RV_T1, rd, 4);
+    rv_add(rd, rd, RV_T1);
+    rv_mov_imm64(RV_T2, 0x0F0F0F0F0F0F0F0FULL);
+    rv_and(rd, rd, RV_T2);
+    rv_mov_imm64(RV_T2, 0x0101010101010101ULL);
+    rv_mul(rd, rd, RV_T2);
+    rv_srli(rd, rd, 56);
 }
 
 /* Load FP constant (f32 or f64) into fd (2 insns via PC-relative pool; +0.0 via fmv.d/w.x zero) */
@@ -846,66 +861,31 @@ static void emit_one_core_rv64(IPCore *core) {
             store_int_dst(n, rd);
             break;
         }
-        case OP_POPCNT: {
+        case OP_POPCNT: case OP_CLZ: case OP_CTZ: {
             uint32_t rs = load_int_op(n->in0, RV_T0);
             uint32_t rd = dst_int_reg(n, RV_T0);
             if (g_cf.cli_flags & CLI_ZBB) {
-                rv_cpop(rd, rs); /* Zbb: 1 instruction instead of the 16-instruction SWAR */
-                store_int_dst(n, rd);
-                break;
+                int32_t imm = op == OP_CLZ ? 0x600 : op == OP_CTZ ? 0x601 : 0x602;
+                emit32(enc_i(imm, rs, 1, rd, 0x13));
+            } else {
+                if (op == OP_CTZ) {
+                    /* Isolate the lowest set bit, then turn the zeros below it into ones. */
+                    rv_sub(RV_T1, RV_ZERO, rs);
+                    rv_and(rd, rs, RV_T1);
+                    rv_addi(rd, rd, -1);
+                } else {
+                    rv_mv(rd, rs);
+                    if (op == OP_CLZ) {
+                        /* Fill below the highest bit, then count the zeros as ones. */
+                        for (unsigned shift = 1; shift < 64; shift <<= 1) {
+                            rv_srli(RV_T1, rd, shift);
+                            rv_or(rd, rd, RV_T1);
+                        }
+                        rv_xori(rd, rd, -1);
+                    }
+                }
+                rv_popcount(rd);
             }
-            /* Branchless 64-bit SWAR popcount (universal RV64IMAFD, no Zbb required!) */
-            rv_mv(rd, rs);
-            rv_srli(RV_T1, rd, 1);
-            rv_mov_imm64(RV_T2, 0x5555555555555555ULL);
-            rv_and(RV_T1, RV_T1, RV_T2);
-            rv_sub(rd, rd, RV_T1);
-            rv_mov_imm64(RV_T2, 0x3333333333333333ULL);
-            rv_srli(RV_T1, rd, 2);
-            rv_and(RV_T1, RV_T1, RV_T2);
-            rv_and(rd, rd, RV_T2);
-            rv_add(rd, rd, RV_T1);
-            rv_srli(RV_T1, rd, 4);
-            rv_add(rd, rd, RV_T1);
-            rv_mov_imm64(RV_T2, 0x0F0F0F0F0F0F0F0FULL);
-            rv_and(rd, rd, RV_T2);
-            rv_mov_imm64(RV_T2, 0x0101010101010101ULL);
-            rv_mul(rd, rd, RV_T2);
-            rv_srli(rd, rd, 56);
-            store_int_dst(n, rd);
-            break;
-        }
-        case OP_CTZ: {
-            uint32_t rs = load_int_op(n->in0, RV_T0);
-            uint32_t rd = dst_int_reg(n, RV_T0);
-            if (g_cf.cli_flags & CLI_ZBB) {
-                rv_ctz(rd, rs); /* Zbb ctz: returns 64 for 0, matching __builtin_ctzll */
-                store_int_dst(n, rd);
-                break;
-            }
-            /* Universal RV64I 64-bit count trailing zeros (returns 64 when input == 0) */
-            /* Binary search on lowest set bit: x &= -x, then popcnt(x - 1)!
-             * Wait: if rs == 0, x = 0, x - 1 = ~0, popcnt(~0) = 64!
-             * And if rs != 0, (rs & -rs) - 1 has exactly ctz(rs) trailing 1-bits -> popcnt = ctz(rs)! */
-            rv_sub(RV_T1, RV_ZERO, rs);  /* -rs */
-            rv_and(rd, rs, RV_T1);       /* rs & -rs */
-            rv_addi(rd, rd, -1);         /* (rs & -rs) - 1 (all 1s if rs==0 -> 64!) */
-            rv_srli(RV_T1, rd, 1);
-            rv_mov_imm64(RV_T2, 0x5555555555555555ULL);
-            rv_and(RV_T1, RV_T1, RV_T2);
-            rv_sub(rd, rd, RV_T1);
-            rv_mov_imm64(RV_T2, 0x3333333333333333ULL);
-            rv_srli(RV_T1, rd, 2);
-            rv_and(RV_T1, RV_T1, RV_T2);
-            rv_and(rd, rd, RV_T2);
-            rv_add(rd, rd, RV_T1);
-            rv_srli(RV_T1, rd, 4);
-            rv_add(rd, rd, RV_T1);
-            rv_mov_imm64(RV_T2, 0x0F0F0F0F0F0F0F0FULL);
-            rv_and(rd, rd, RV_T2);
-            rv_mov_imm64(RV_T2, 0x0101010101010101ULL);
-            rv_mul(rd, rd, RV_T2);
-            rv_srli(rd, rd, 56);
             store_int_dst(n, rd);
             break;
         }

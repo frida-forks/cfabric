@@ -269,6 +269,15 @@ static void emit_verilog_core(const IPCore *core) {
                 v_printf(" < 64'sd0) ? -"); emit_verilog_wire_ref(n->in0, b);
                 v_printf(" : "); emit_verilog_wire_ref(n->in0, b); v_printf(";\n");
                 break;
+            case OP_CLZ:
+                v_printf("                w%u =\n", i);
+                for (unsigned bit = 0; bit < 64; bit++) {
+                    v_printf("                    (");
+                    emit_verilog_wire_ref(n->in0, b);
+                    v_printf(" & 64'h%016llx) != 64'd0 ? 64'sd%u :\n", 1ULL << (63 - bit), bit);
+                }
+                v_printf("                    64'sd64;\n");
+                break;
             case OP_ADD_IMM:
                 v_printf("                w%u = ", i); emit_verilog_wire_ref(n->in0, b);
                 v_printf(" + 64'sd%d;\n", n->imm);
