@@ -49,7 +49,8 @@ static const char *match_brace(const char *p, const char *end) {
 
 /* A scalar store can carry state between iterations, as in sum += a[i]. */
 static bool indexed_store(const char *p, const char *end) {
-    if (*p == '{') p++;
+    bool braced = *p == '{';
+    if (braced) { p++; end--; }
     if (!skip_ws(p, end, &p) || !(isalpha((unsigned char)*p) || *p == '_')) return false;
     do { p++; } while (p < end && (isalnum((unsigned char)*p) || *p == '_'));
     if (!skip_ws(p, end, &p) || *p != '[') return false;
@@ -58,7 +59,14 @@ static bool indexed_store(const char *p, const char *end) {
         if (p == end || !skip_ws(p + 1, end, &p)) return false;
     } while (*p == '[');
     if (*p == '+' || *p == '-' || *p == '*' || *p == '&' || *p == '|' || *p == '^') p++;
-    return end - p >= 2 && p[0] == '=' && p[1] != '=';
+    if (end - p < 2 || *p != '=') return false;
+    /* A second statement or write can carry state even if the first store
+     * writes an independent array element. */
+    for (p++; p < end && *p != ';'; p++) {
+        if (*p == '=' || (end - p >= 2 && (*p == '+' || *p == '-') && *p == p[1]))
+            return false;
+    }
+    return p < end && !skip_ws(p + 1, end, &p);
 }
 
 /* Flatten `for (int y...; y < H; y++) { for (int x...; x < W; x++) { B } }`
@@ -87,6 +95,7 @@ static bool flatten_nested(const char *src, size_t len, size_t *out, char *buf, 
         const char *end2 = match_brace(body2, end1);
         if (!end2) continue;
         if (g_cf.target_arch == ARCH_METAL && !indexed_store(body2, end2)) return false;
+        if (g_cf.target_arch == ARCH_METAL && skip_ws(end2, end1 - 1, &q2)) return false;
 
         /* Extract name and bound from `int n = 0; n < E; n++`. */
         const char *na = q + 1, *nb = q2 + 1;

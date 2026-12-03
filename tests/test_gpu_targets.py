@@ -199,13 +199,15 @@ def main():
             print(f"         out={initial.stdout[:200]!r} err={initial.stderr[:200]!r}")
             fails += 1
 
-        reduction = run([CF, "--gpu=metal", "--gpu-run", "--gpu-auto-loop", "--gpu-threads=8", "-e",
-                         "int k(void) { int sum = 0; for (int i = 0; i < 8; i++) sum += i; return sum; }"])
-        ok = reduction.returncode == 0 and reduction.stdout == "result=28\n"
-        print(f"  [{'PASS' if ok else 'FAIL'}] Metal auto-loop keeps scalar reductions serial")
-        if not ok:
-            print(f"         out={reduction.stdout[:200]!r} err={reduction.stderr[:200]!r}")
-            fails += 1
+        for body in ["sum += i;", "{ a[i] = i; sum += a[i]; }"]:
+            source = ("static int a[8]; int k(void) { int sum = 0; "
+                      f"for (int i = 0; i < 8; i++) {body} return sum; }}")
+            reduction = run([CF, "--gpu=metal", "--gpu-run", "--gpu-auto-loop", "--gpu-threads=8", "-e", source])
+            ok = reduction.returncode == 0 and reduction.stdout == "result=28\n"
+            print(f"  [{'PASS' if ok else 'FAIL'}] Metal keeps reduction serial for {body!r}")
+            if not ok:
+                print(f"         out={reduction.stdout[:200]!r} err={reduction.stderr[:200]!r}")
+                fails += 1
 
         atomic = run([CF, "--gpu=metal", "--gpu-run", "-e",
                       "static int g; int k(void) { int expected = 0; __atomic_store_n(&g, 9, 0); "
