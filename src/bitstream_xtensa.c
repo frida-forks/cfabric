@@ -380,8 +380,10 @@ static void emit_core_code(IPCore *core) {
             uint32_t a = load_int_op(n->in0, rd == XT_T0 ? XT_T1 : XT_T0);
             uint32_t b = load_int_op(n->in1, (a == XT_T2 || rd == XT_T2) ? XT_T1 : XT_T2);
             switch (op) {
-            case OP_ADD: if (dens()) put16(xt_add_n(rd, a, b));
-                         else        put24(xt_add(rd, a, b)); break;
+            case OP_ADD:
+                if (dens()) put16(xt_add_n(rd, a, b));
+                else put24(xt_add(rd, a, b));
+                break;
             case OP_SUB: put24(xt_sub(rd, a, b)); break;
             case OP_AND: put24(xt_and(rd, a, b)); break;
             case OP_OR:  put24(xt_or(rd, a, b));  break;
