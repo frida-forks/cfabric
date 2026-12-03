@@ -1208,6 +1208,8 @@ static void emit_core(const IPCore *core) {
         else
             gpu_printf("extern \"C\" __global__ void cf_k_%u(uint64_t *cf_args, unsigned char *cf_globals) {\n"
                        "  uint64_t cf_tid = (uint64_t)(blockIdx.x * blockDim.x + threadIdx.x);\n", cid);
+        if (s_msl && (g_cf.cli_flags & CLI_GPU_SERIAL_LOOP))
+            gpu_printf("  if (cf_tid != 0) return;\n");
         for (uint32_t i = 0; i < g_cf.node_count; i++)
             if (s_used[i]) {
                 if (s_c && is_vec_wire((uint16_t)i))

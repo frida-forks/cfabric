@@ -220,8 +220,8 @@ This lets a plain C kernel run data-parallel on the GPU without spelling out
 the thread index. It handles one induction variable, `<` or `<=` bounds, `i++`
 and `i += K` (stride), with either a braced or single-statement body; anything
 else is left untouched. Multiple independent loops in one kernel are rewritten
-individually, but loops with cross-iteration dependencies (reductions) are not
-safe and are not transformed.
+individually. On Metal, a scalar reduction such as `sum += a[i]` falls back to
+one active thread. Array loops still require independent iterations.
 Use `--gpu-kernel=<name>` to emit only one kernel function from an ordinary C file
 (such as `tests/programs/03_dsp_fusion.c`: `poly_mac` returns 52 on the GPU)
 that also defines `main()`; the filtered-out host cores are never compiled for

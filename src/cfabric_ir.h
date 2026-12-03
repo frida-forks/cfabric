@@ -124,6 +124,7 @@
 #define CLI_GPU_PERSIST   (1u << 15)
 #define CLI_GPU_AUTOLOOP  (1u << 16)  /* rewrite counted loops as GPU threads */
 #define CLI_GPU_KERNEL    (1u << 17)  /* emit only the named kernel core */
+#define CLI_GPU_SERIAL_LOOP (1u << 18) /* auto-loop declined the source */
 
 /* ============================================================================
  * Token Struct (16 bytes)

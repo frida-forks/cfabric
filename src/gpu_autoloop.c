@@ -47,6 +47,20 @@ static const char *match_brace(const char *p, const char *end) {
     return NULL;
 }
 
+/* A scalar store can carry state between iterations, as in sum += a[i]. */
+static bool indexed_store(const char *p, const char *end) {
+    if (*p == '{') p++;
+    if (!skip_ws(p, end, &p) || !(isalpha((unsigned char)*p) || *p == '_')) return false;
+    do { p++; } while (p < end && (isalnum((unsigned char)*p) || *p == '_'));
+    if (!skip_ws(p, end, &p) || *p != '[') return false;
+    do {
+        while (p < end && *p != ']') p++;
+        if (p == end || !skip_ws(p + 1, end, &p)) return false;
+    } while (*p == '[');
+    if (*p == '+' || *p == '-' || *p == '*' || *p == '&' || *p == '|' || *p == '^') p++;
+    return end - p >= 2 && p[0] == '=' && p[1] != '=';
+}
+
 /* Flatten `for (int y...; y < H; y++) { for (int x...; x < W; x++) { B } }`
  * into one thread index: p = tid, y = p / W, x = p % W. */
 static bool flatten_nested(const char *src, size_t len, size_t *out, char *buf, size_t cap) {
@@ -72,6 +86,7 @@ static bool flatten_nested(const char *src, size_t len, size_t *out, char *buf, 
         if (!skip_ws(body2, end1, &body2) || *body2 != '{') continue;
         const char *end2 = match_brace(body2, end1);
         if (!end2) continue;
+        if (g_cf.target_arch == ARCH_METAL && !indexed_store(body2, end2)) return false;
 
         /* Extract name and bound from `int n = 0; n < E; n++`. */
         const char *na = q + 1, *nb = q2 + 1;
@@ -162,6 +177,8 @@ const char *cf_gpu_autoloop(const char *src) {
             else { s_autoloop[out++] = src[pos++]; continue; }
         }
 
+        if (g_cf.target_arch == ARCH_METAL && !indexed_store(body, body_end)) return src;
+
         /* Parse: int <name> = <init>; <name> < <bound>; <name>++ */
         const char *decl = q + 1;
         while (decl < close && isspace((unsigned char)*decl)) decl++;
@@ -180,7 +197,7 @@ const char *cf_gpu_autoloop(const char *src) {
         if (semi1 >= close) { s_autoloop[out++] = src[pos++]; continue; }
         const char *cond = semi1 + 1;
         while (cond < close && isspace((unsigned char)*cond)) cond++;
-        if ((size_t)(cond - close) < nlen || strncmp(cond, name, nlen) != 0) {
+        if ((size_t)(close - cond) < nlen || strncmp(cond, name, nlen) != 0) {
             s_autoloop[out++] = src[pos++]; continue;
         }
         cond += nlen;

@@ -960,7 +960,12 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    if (g_cf.cli_flags & CLI_GPU_AUTOLOOP) source = cf_gpu_autoloop(source);
+    if (g_cf.cli_flags & CLI_GPU_AUTOLOOP) {
+        const char *rewritten = cf_gpu_autoloop(source);
+        if (rewritten == source && g_cf.target_arch == ARCH_METAL)
+            g_cf.cli_flags |= CLI_GPU_SERIAL_LOOP;
+        source = rewritten;
+    }
 
     cf_compile_pipeline(source);
     cf_set_par_threads(g_cf.par_threads);
