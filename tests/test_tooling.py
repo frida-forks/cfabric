@@ -799,6 +799,62 @@ def test_pipelined_lexer(td):
     return True
 
 
+def test_static_assert(td):
+    ok_src = os.path.join(td, "static-assert-ok.c")
+    with open(ok_src, "w") as f:
+        f.write(
+            "#include <assert.h>\n"
+            "#include <float.h>\n"
+            "#include <stdio.h>\n"
+            "_Static_assert(sizeof(int) == 4, \"int size\");\n"
+            "static_assert(sizeof(char) == 1, \"char size\");\n"
+            "struct S { int x; _Static_assert(sizeof(int) == 4, \"field size\"); };\n"
+            "int main(void) {\n"
+            "    _Static_assert(FLT_RADIX == 2, \"radix\");\n"
+            "    static_assert(sizeof(long) == 8, \"long size\");\n"
+            "    printf(\"%d\\n\", (int)sizeof(struct S));\n"
+            "    return 0;\n"
+            "}\n")
+    r = run([CF, ok_src])
+    ok = r.returncode == 0 and r.stdout.strip() == "4"
+    print(f"  [{'PASS' if ok else 'FAIL'}] _Static_assert at file, block and struct scope")
+    if not ok:
+        print(f"         rc={r.returncode} out={r.stdout!r} err={r.stderr.strip()[:200]}")
+        return False
+
+    cases = [
+        ("_Static_assert(0, \"top-level failure\");\n"
+         "int main(void) { return 0; }\n", "top-level failure"),
+        ("int main(void) { _Static_assert(0, \"block failure\"); return 0; }\n",
+         "block failure"),
+        ("struct S { _Static_assert(0, \"member failure\"); int x; };\n"
+         "int main(void) { return 0; }\n", "member failure"),
+    ]
+    for index, (body, needle) in enumerate(cases):
+        path = os.path.join(td, f"static-assert-fail-{index}.c")
+        with open(path, "w") as f:
+            f.write(body)
+        r = run([CF, path])
+        ok = (r.returncode != 0 and "static assertion failed" in r.stderr and
+              needle in r.stderr)
+        print(f"  [{'PASS' if ok else 'FAIL'}] failing _Static_assert: {needle}")
+        if not ok:
+            print(f"         rc={r.returncode} err={r.stderr.strip()[:200]}")
+            return False
+
+    vla = os.path.join(td, "vla.c")
+    with open(vla, "w") as f:
+        f.write("int main(void) { int n = 3; int a[n]; a[0] = 1; return a[0]; }\n")
+    r = run([CF, vla])
+    ok = (r.returncode != 0 and
+          "variable-length arrays are not supported" in r.stderr)
+    print(f"  [{'PASS' if ok else 'FAIL'}] VLA bound has a specific diagnostic")
+    if not ok:
+        print(f"         rc={r.returncode} err={r.stderr.strip()[:200]}")
+        return False
+    return True
+
+
 def main():
     print("\n=== Debug tooling (netlist / stats / wasm names) ===")
     if not os.path.exists(CF):
@@ -827,6 +883,8 @@ def main():
         if not test_inline_assembler(td):
             fails += 1
         if not test_pipelined_lexer(td):
+            fails += 1
+        if not test_static_assert(td):
             fails += 1
 
         src = os.path.join(td, "t.c")

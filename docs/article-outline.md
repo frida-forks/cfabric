@@ -61,7 +61,7 @@ no LLVM knowledge required.
 10. **Try it** — `make`, `./cfabric examples/raytracer.c`, `make test-portable`,
     `make demo-gameboy-web-serve`; link the release tag.
 11. **What’s next** — RV64 native Linux, RTL memory arbitration, more C99
-    (VLAs, scope-aware tags/typedefs, `_Static_assert`), and a broader fuzz
+    (VLAs, scope-aware tags/typedefs), and a broader fuzz
     corpus.
 
 ## Claims → evidence
@@ -72,7 +72,7 @@ no LLVM knowledge required.
 | 3.6 ms to compile 31 sources vs 28.3 ms TCC / 70.4 ms Clang | `docs/performance.md` §3 |
 | Within 5–9% of Clang `-O3` (geomean, 9 kernels) | `docs/performance.md` §1–2; `make bench` |
 | RV64 within 1.18× of Clang `-O2` on instructions retired | `docs/performance.md` §4; `make bench-rv64` |
-| 30-program differential suite on host + Wasm | `tests/run_tests.py`, `--wasm` |
+| 31-program differential suite on host + Wasm | `tests/run_tests.py`, `--wasm` |
 | Game Boy: 13/13 CPU/timing, 12/12 sound, acid2 pixel-exact | `tests/test_gameboy.py` |
 | Doom: 80/80 TUs compile, 82 link, plays | `docs/doom.md`; `make doom-progress doom-link` |
 | Parallel output is deterministic and serial-identical | `tests/test_parallel.py`; `docs/parallelism.md` |
@@ -100,8 +100,7 @@ Optional additions for the article (not in the repo):
 - Benchmarks are one Apple M1 machine; RV64 numbers are QEMU instruction counts.
 - The full `make test` matrix is macOS-only; Linux uses `make test-portable`.
 - Windows is not a supported build host.
-- The C subset is documented; VLAs, `_Complex`, `_Static_assert` and general
-  inline assembly are out of scope. Bit-fields, compound literals and
+- The C subset is documented; VLAs, `_Complex` and general inline assembly are out of scope. Bit-fields, compound literals and
   `__VA_ARGS__` are supported.
 - RV64 bare-metal multi-hart parallelism is scaffolding only (region path
   livelocks); `--parallel` is gated off there.

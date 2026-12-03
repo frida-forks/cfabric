@@ -156,7 +156,7 @@ caller's frame nor overflow the top of linear memory (`29_bulk_memory.c`
 pins this). SIMD is still disabled for `ARCH_WASM`, and
 `--wasm-names` adds a `name` section for readable DevTools/stack traces.
 
-That makes the compiler's whole 30-program differential suite runnable as
+That makes the compiler's whole 31-program differential suite runnable as
 Wasm: `python3 tests/run_tests.py --wasm` (part of `make test`) compiles every
 `tests/programs/*.c` to a module, validates it and diffs its output against
 clang. `make fuzz` complements it with generated UB-free programs compared on
@@ -369,10 +369,10 @@ qemu-system-riscv64 -M virt -bios none -nographic -kernel examples/cos_kernel_ri
 ## Supported Language Subset ("Synthesizable C99 + `libc` FFI")
 
 - **Types**: `void`, `bool`/`_Bool`, `char`, `short`, `int`, `long`, `long long`, `int8/16/32/64_t`, `uint8/16/32/64_t`, `size_t`, `float`, `double`, pointers (`T*`, `void*`, multi-level), fixed and multi-dimensional arrays (`T a[N]`, full `m[i][j]` / `m[i][j][k]` subscripting, `int m[][N]`/`int (*m)[N]` parameters, pointer-to-array arithmetic with row stride, `typedef int Row[4]`, nested-brace initializers, local `typedef`) — all differentially tested against `cc -O2` (`tests/test_2d_arrays.py`, `tests/programs/30_declarations.c`); `struct` & `union` (natural alignment, nesting, bit-fields, by-value assignment **and by-value parameters/returns**), compound literals (`(struct P){...}`, `(int[]){...}`), designated initializers (`.field = v`, `[i] = v`), `enum`, `typedef`, function pointers (`int (*fp)(int, int)`, typedefs, tables, indirect calls & `libc` `qsort()` callbacks), `static` function-local variables, `goto` & labeled statements, `const`/`static`/`extern`/`inline`/`restrict`/`volatile`.
-- **Declaration semantics**: tentative definitions (`int g; int g = 3;`, file-scope `static` objects and arrays completed later) resolve to a single object; duplicate definitions, conflicting types or linkage, function/object kind clashes, and duplicate locals, parameters, struct/union members or enumerators are diagnosed instead of silently choosing one declaration.
+- **Declaration semantics**: tentative definitions (`int g; int g = 3;`, file-scope `static` objects and arrays completed later) resolve to a single object; duplicate definitions, conflicting types or linkage, function/object kind clashes, and duplicate locals, parameters, struct/union members or enumerators are diagnosed instead of silently choosing one declaration; C11 `_Static_assert` / `static_assert` is evaluated at file, block and struct scope.
 - **Automatic `addr_taken` Escape Analysis**: Scalar locals never having `&x` taken live purely in pinned Flip-Flop registers (`x19`–`x28` / `d8`–`d15` on ARM64; `rbx`/`r12`–`r15` / `r8`–`r10` / leaf `xmm4`–`xmm11` on x86-64; `s1`, `s2`–`s11` / `fs0`–`fs11` on RV64); `&local`, local arrays, and structs/unions live in aligned stack-frame memory.
-- **Preprocessor & Virtual Std Headers**: Object-like & function-like `#define F(a, b)` macros (with `#` stringification, `##` token pasting and C99 `__VA_ARGS__` / `## __VA_ARGS__`), `#undef`, `#ifdef`/`#ifndef`/`#if` (full constant integer expressions & `defined(...)`)/`#elif`/`#else`/`#endif`, `#include "local.h"`, and instant virtualized `<stdint.h>`, `<stdbool.h>`, `<stddef.h>`, `<limits.h>`, `<inttypes.h>`, `<math.h>`, `<stdio.h>`, `<stdlib.h>` (incl. `qsort`), `<string.h>`, `<time.h>`, `<cfabric/mmio.h>` backed by `dlsym` host `libc` FFI (supporting both Darwin ARM64 stack-varargs and SysV AMD64 `al = #xmm` varargs for `printf`/`snprintf`).
-- **Out of Scope (v1)**: Host `/usr/include` header parsing, variable-length arrays (VLAs), `_Complex`, `_Static_assert`, and general C inline assembly (the fixed Game Boy/ARM64 assembly hooks are internal). `setjmp`/`longjmp` is *not* out of scope: `<setjmp.h>` is virtualised and round-tripping through nested frames is covered by `tests/test_hosted.py`.
+- **Preprocessor & Virtual Std Headers**: Object-like & function-like `#define F(a, b)` macros (with `#` stringification, `##` token pasting and C99 `__VA_ARGS__` / `## __VA_ARGS__`), `#undef`, `#ifdef`/`#ifndef`/`#if` (full constant integer expressions & `defined(...)`)/`#elif`/`#else`/`#endif`, `#include "local.h"`, and instant virtualized `<stdint.h>`, `<stdbool.h>`, `<stddef.h>`, `<limits.h>`, `<inttypes.h>`, `<math.h>`, `<float.h>`, `<stdio.h>`, `<stdlib.h>` (incl. `qsort`), `<string.h>`, `<time.h>`, `<cfabric/mmio.h>` backed by `dlsym` host `libc` FFI (supporting both Darwin ARM64 stack-varargs and SysV AMD64 `al = #xmm` varargs for `printf`/`snprintf`).
+- **Out of Scope (v1)**: Host `/usr/include` header parsing, variable-length arrays (VLAs), `_Complex`, and general C inline assembly (the fixed Game Boy/ARM64 assembly hooks are internal). `setjmp`/`longjmp` is *not* out of scope: `<setjmp.h>` is virtualised and round-tripping through nested frames is covered by `tests/test_hosted.py`.
 
 ---
 
@@ -490,7 +490,7 @@ make doom-graph DOOM_SRC=/path/to/doomgeneric && open docs/netlist/doom.html
 ```sh
 make && make x64   # macOS: native ARM64 plus the x86-64/Rosetta slice
 make check         # rebuild warning-clean under -Wall -Wextra -Werror
-make test   # ARM64 + x86-64 + Wasm differential suites vs clang -O2 (30 programs
+make test   # ARM64 + x86-64 + Wasm differential suites vs clang -O2 (31 programs
             # each), libcfabric, Verilator RTL lint, QEMU boot tests, the RV64
             # bare-metal suite, Game Boy (blargg/acid2) + headless browser demo,
             # include-limit and tooling smoke tests, and a short fuzz run.

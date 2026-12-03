@@ -686,6 +686,14 @@ static ConstInt int_constant(uint64_t bits, CType type) {
 
 static ConstInt parse_const_cond(bool evaluate);
 
+static bool s_const_expr_in_array_bound;
+
+bool cf_const_expr_in_array_bound(bool enable) {
+    bool previous = s_const_expr_in_array_bound;
+    s_const_expr_in_array_bound = enable;
+    return previous;
+}
+
 static ConstInt parse_const_primary(bool evaluate) {
     Token *t = cur_tok();
     CType int_type = make_type(TY_I32);
@@ -712,6 +720,9 @@ static ConstInt parse_const_primary(bool evaluate) {
             cf_token_pos++;
             return (ConstInt){(uint64_t)s_enum_values[e], int_type};
         }
+        if (s_const_expr_in_array_bound)
+            cf_die((int)t->line, "variable-length arrays are not supported "
+                                 "(array bound must be a constant expression)");
         cf_die((int)t->line, "non-constant identifier '%.*s' in constant expression", CF_STR_FMT(name));
         break;
     }
@@ -3592,7 +3603,9 @@ static void synth_block_in_scope(ExprVal *value, bool same_scope) {
     if (value) *value = empty;
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
         if (value) *value = empty;
-        if (peek_kind() == TOK_KW_TYPEDEF) {
+        if (cf_is_static_assert()) {
+            cf_parse_static_assert();
+        } else if (peek_kind() == TOK_KW_TYPEDEF) {
             cf_parse_typedef_decl();
         } else if (cf_is_type_start(cf_token_pos)) {
             synth_local_decl();
@@ -7599,10 +7612,12 @@ void cf_synth_program(void) {
     g_cf.init_core_id = -1;
     g_cf.main_core_id = -1;
     s_cur_core_id = -1;
+    (void)cf_const_expr_in_array_bound(false);
 
     /* ---- Pass A: Top-level declarations (types, globals, externs, func headers) ---- */
     while (peek_kind() != TOK_EOF) {
         if (peek_kind() == TOK_SEMI) { cf_token_pos++; continue; }
+        if (cf_is_static_assert()) { cf_parse_static_assert(); continue; }
 
         if (peek_kind() == TOK_VIRTUAL_EXTERN) {
             const VirtualPrototype *proto = (const VirtualPrototype *)(uintptr_t)cur_tok()->val;

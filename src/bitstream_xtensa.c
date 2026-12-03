@@ -308,6 +308,10 @@ static void emit_mem_op(bool is_store, uint8_t kind, uint32_t value, uint32_t ba
     case MEM_I8: case MEM_U8:  lim = 255; sh = 0; break;
     case MEM_I16: case MEM_U16: lim = 510; sh = 1; break;
     case MEM_I32: case MEM_U32: lim = 1020; sh = 2; break;
+    case MEM_I64:
+        cf_die(0, "Xtensa: 64-bit integers in memory are not implemented yet");
+    case MEM_F32: case MEM_F64:
+        cf_die(0, "Xtensa: floating point is not implemented yet");
     default: cf_die(0, "Xtensa: unsupported memory kind %u", kind);
     }
     if (off < 0 || (unsigned)off > lim || (((unsigned)off) & ((1u << sh) - 1u))) {

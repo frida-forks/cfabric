@@ -55,6 +55,12 @@ bool cf_synth_enum_defined_since(uint32_t mark, CfStr name);
 int cf_synth_find_symbol(SymKind kind, CfStr name);
 int cf_synth_find_local(CfStr name);
 int64_t cf_parse_const_expr(void);
+/* True while the constant-expression parser is evaluating an array bound, so
+ * an identifier can be reported as a VLA rather than as a generic
+ * non-constant expression.  Returns the previous state. */
+bool cf_const_expr_in_array_bound(bool enable);
+bool cf_is_static_assert(void);
+void cf_parse_static_assert(void);
 
 CType cf_ptr_to(CType type);
 CType cf_deref_type(CType type);

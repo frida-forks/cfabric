@@ -68,7 +68,7 @@ The front end has three lowering rules worth calling out:
   mode, so exactly one object is referenced. Redefinitions that C requires a
   diagnostic for are rejected: multiple initialized definitions, incompatible
   types or linkage, function/object kind clashes, and duplicate locals,
-  parameters, struct/union members and enumerators. Block-scope locals carry a
+  parameters, struct/union members and enumerators. C11 `_Static_assert` is evaluated at file, block and struct scope. Block-scope locals carry a
   scope id, so nested blocks and `for` initializers may shadow while a
   same-scope redeclaration is diagnosed; parameters share the function body's
   scope.

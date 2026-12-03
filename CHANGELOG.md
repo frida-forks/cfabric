@@ -8,6 +8,20 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Added
 
+- **`<float.h>` virtual header**: the C99 floating limits (`FLT_*`, `DBL_*`,
+  `LDBL_*`, `DECIMAL_DIG`, `FLT_ROUNDS`, `FLT_EVAL_METHOD`, plus the C11
+  `*_TRUE_MIN`/`*_HAS_SUBNORM`/`*_DECIMAL_DIG` forms). `long double` is
+  represented as binary64, so the `LDBL_*` values mirror `DBL_*`. Covered by
+  `tests/programs/31_float_limits.c` on ARM64, x86-64 and Wasm.
+- **C11 `_Static_assert` / `static_assert`**: parsed at file scope, block
+  scope and inside struct/union bodies, with the failing message and source
+  line in the diagnostic. `<assert.h>` now defines the lower-case
+  `static_assert` macro. Covered by `tests/test_tooling.py`.
+- **Clearer language diagnostics**: a non-constant array bound now reports
+  that variable-length arrays are unsupported instead of a generic
+  non-constant-expression error, and Xtensa memory operations on 64-bit
+  integers or floating-point values name the missing feature instead of an
+  internal memory-kind number.
 - **`--density` compact encodings**: an opt-in, per-target code-size mode.
   Xtensa gains the 16-bit Code Density forms (`addi.n`, `movi.n`, `l32i.n`,
   `s32i.n`, `add.n`, `mov.n`, `ret.n`, `nop.n`) plus forward `beqz.n`/`bnez.n`

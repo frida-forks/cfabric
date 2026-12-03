@@ -53,6 +53,7 @@
 #endif
 
 enum {
+    VH_FLOAT = 17,
     VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_IOCTL, VH_GRP,
     VH_NETDB, VH_NET_IF, VH_SIGSET, VH_POLL, VH_PTRACE, VH_UIO, VH_SHM, VH_XATTR, VH_MALLOC,
     VH_ATOMICS, VH_ARM64_PTRACE, VH_SPAWN, VH_COUNT
@@ -666,6 +667,9 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                            "__FILE__, __LINE__, __func__, #condition), abort(), 0)))"),
                 &expr, 1, false, true);
         }
+        /* C11 spells the keyword _Static_assert; <assert.h> provides the
+         * lower-case macro that most code uses. */
+        DEFINE_MACRO("static_assert", "_Static_assert");
     } else if (cf_str_eq(hdr, CF_STR_LIT("stdint.h")) || cf_str_eq(hdr, CF_STR_LIT("stddef.h")) ||
         cf_str_eq(hdr, CF_STR_LIT("stdbool.h")) || cf_str_eq(hdr, CF_STR_LIT("limits.h"))) {
         if (!s_vhdr_seen[0]) {
@@ -732,6 +736,52 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("__alignof_is_defined", "1");
             DEFINE_MACRO("alignas", "_Alignas");
             DEFINE_MACRO("__alignas_is_defined", "1");
+        }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("float.h"))) {
+        if (!s_vhdr_seen[VH_FLOAT]) {
+            s_vhdr_seen[VH_FLOAT] = 1;
+            /* IEEE binary32 / binary64.  CFabric represents `long double` as
+             * binary64, so the LDBL_* constants mirror DBL_*. */
+            DEFINE_MACRO("FLT_RADIX", "2");
+            DEFINE_MACRO("FLT_ROUNDS", "1");
+            DEFINE_MACRO("FLT_EVAL_METHOD", "0");
+            DEFINE_MACRO("FLT_MANT_DIG", "24");
+            DEFINE_MACRO("DBL_MANT_DIG", "53");
+            DEFINE_MACRO("LDBL_MANT_DIG", "53");
+            DEFINE_MACRO("DECIMAL_DIG", "17");
+            DEFINE_MACRO("FLT_DECIMAL_DIG", "9");
+            DEFINE_MACRO("DBL_DECIMAL_DIG", "17");
+            DEFINE_MACRO("LDBL_DECIMAL_DIG", "17");
+            DEFINE_MACRO("FLT_DIG", "6");
+            DEFINE_MACRO("DBL_DIG", "15");
+            DEFINE_MACRO("LDBL_DIG", "15");
+            DEFINE_MACRO("FLT_MIN_EXP", "(-125)");
+            DEFINE_MACRO("DBL_MIN_EXP", "(-1021)");
+            DEFINE_MACRO("LDBL_MIN_EXP", "(-1021)");
+            DEFINE_MACRO("FLT_MIN_10_EXP", "(-37)");
+            DEFINE_MACRO("DBL_MIN_10_EXP", "(-307)");
+            DEFINE_MACRO("LDBL_MIN_10_EXP", "(-307)");
+            DEFINE_MACRO("FLT_MAX_EXP", "128");
+            DEFINE_MACRO("DBL_MAX_EXP", "1024");
+            DEFINE_MACRO("LDBL_MAX_EXP", "1024");
+            DEFINE_MACRO("FLT_MAX_10_EXP", "38");
+            DEFINE_MACRO("DBL_MAX_10_EXP", "308");
+            DEFINE_MACRO("LDBL_MAX_10_EXP", "308");
+            DEFINE_MACRO("FLT_MAX", "3.40282347e+38F");
+            DEFINE_MACRO("DBL_MAX", "1.7976931348623157e+308");
+            DEFINE_MACRO("LDBL_MAX", "1.7976931348623157e+308");
+            DEFINE_MACRO("FLT_EPSILON", "1.19209290e-07F");
+            DEFINE_MACRO("DBL_EPSILON", "2.2204460492503131e-16");
+            DEFINE_MACRO("LDBL_EPSILON", "2.2204460492503131e-16");
+            DEFINE_MACRO("FLT_MIN", "1.17549435e-38F");
+            DEFINE_MACRO("DBL_MIN", "2.2250738585072014e-308");
+            DEFINE_MACRO("LDBL_MIN", "2.2250738585072014e-308");
+            DEFINE_MACRO("FLT_TRUE_MIN", "1.40129846e-45F");
+            DEFINE_MACRO("DBL_TRUE_MIN", "4.9406564584124654e-324");
+            DEFINE_MACRO("LDBL_TRUE_MIN", "4.9406564584124654e-324");
+            DEFINE_MACRO("FLT_HAS_SUBNORM", "1");
+            DEFINE_MACRO("DBL_HAS_SUBNORM", "1");
+            DEFINE_MACRO("LDBL_HAS_SUBNORM", "1");
         }
     } else if (cf_str_eq(hdr, CF_STR_LIT("math.h"))) {
         if (!s_vhdr_seen[1]) {

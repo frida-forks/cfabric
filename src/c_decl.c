@@ -244,7 +244,13 @@ void cf_parse_array_dimensions(CType *type, bool parameter) {
             cf_die((int)cur_line(), "static array parameter requires a bound");
         if (count && peek_kind() == TOK_RBRACK)
             cf_die((int)cur_line(), "only the outer array dimension can omit its size");
-        lengths[count++] = peek_kind() == TOK_RBRACK ? 0 : (uint32_t)cf_parse_const_expr();
+        if (peek_kind() == TOK_RBRACK) {
+            lengths[count++] = 0;
+        } else {
+            bool previous = cf_const_expr_in_array_bound(true);
+            lengths[count++] = (uint32_t)cf_parse_const_expr();
+            (void)cf_const_expr_in_array_bound(previous);
+        }
         expect_tok(TOK_RBRACK, "']'");
     }
     while (count) cf_decl_apply_dims(type, lengths[--count]);
@@ -611,6 +617,10 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
 
     expect_tok(TOK_LBRACE, "'{' in struct/union");
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
+        if (cf_is_static_assert()) {
+            cf_parse_static_assert();
+            continue;
+        }
         if (peek_kind() == TOK_SEMI) {
             cf_token_pos++;
             continue;
@@ -712,6 +722,38 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
     if (sd->size == 0) sd->size = 1;
     sd->is_union = is_union;
     sd->defined = 1;
+}
+
+/* C11 `_Static_assert` (and the `static_assert` macro from <assert.h>, which
+ * expands to it).  It is a declaration, so it may appear at file scope, at
+ * block scope, or inside a struct/union body. */
+bool cf_is_static_assert(void) {
+    return peek_kind() == TOK_IDENT &&
+           (tok_is_ident_eq(cur_tok(), CF_STR_LIT("_Static_assert")) ||
+            tok_is_ident_eq(cur_tok(), CF_STR_LIT("static_assert")));
+}
+
+void cf_parse_static_assert(void) {
+    uint32_t line = cur_line();
+    cf_token_pos++;
+    expect_tok(TOK_LPAREN, "'(' after static assertion");
+    int64_t condition = cf_parse_const_expr();
+    CfStr message = CF_STR_LIT("static assertion failed");
+    if (peek_kind() == TOK_COMMA) {
+        cf_token_pos++;
+        if (peek_kind() != TOK_STR)
+            cf_die((int)cur_line(), "static assertion requires a string literal");
+        const Token *text = cur_tok();
+        message = cf_str(g_cf.str_pool + text->val, text->len);
+        cf_token_pos++;
+        /* Adjacent string literals are concatenated; only the message is
+         * needed, so consume the rest without rebuilding the text. */
+        while (peek_kind() == TOK_STR) cf_token_pos++;
+    }
+    expect_tok(TOK_RPAREN, "')' after static assertion");
+    expect_tok(TOK_SEMI, "';' after static assertion");
+    if (!condition)
+        cf_die((int)line, "static assertion failed: %.*s", CF_STR_FMT(message));
 }
 
 static void parse_enum_body(void) {
