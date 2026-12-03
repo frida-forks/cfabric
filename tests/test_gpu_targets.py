@@ -209,6 +209,15 @@ def main():
         if not ok:
             print(f"         out={atomic.stdout[:200]!r} err={atomic.stderr[:200]!r}")
             fails += 1
+
+        strings = run([CF, "--gpu=metal", "--gpu-run", "--gpu-arg=1", "-e",
+                       '#include <stdio.h>\nstatic const char *s = "hello"; '
+                       'int k(int i) { char local[] = "metal"; puts(s + i); puts(local + i); return s[i]; }'])
+        ok = strings.returncode == 0 and strings.stdout == "ello\netal\nresult=101\n"
+        print(f"  [{'PASS' if ok else 'FAIL'}] Metal puts reads through literal and local string pointers")
+        if not ok:
+            print(f"         out={strings.stdout[:200]!r} err={strings.stderr[:200]!r}")
+            fails += 1
     else:
         print("  [SKIP] Metal toolchain (xcrun) not available")
 

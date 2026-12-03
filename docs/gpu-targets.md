@@ -103,8 +103,8 @@ frame stack in the per-thread region), indirect calls (function pointers encoded
 as core id + 1), 128-bit SIMD lanes, `POPCNT`/`CTZ`, and FP64 memory. Metal has
 no double, so FP64 is stored as raw IEEE bits and computed through FP32 lanes;
 HIP keeps native `double`. PTX still rejects calls, SIMD and FP memory with a
-diagnostic naming the op, node and core. Metal accepts string literals as direct
-arguments to `printf` in ordinary kernels. Bare-metal intrinsics remain
+diagnostic naming the op, node and core. Metal supports pointers to string
+literals in device code and supports `puts` in ordinary kernels. Bare-metal intrinsics remain
 unsupported everywhere.
 
 Metal lowers explicit relaxed 32-bit atomic loads, stores, fetch operations,
