@@ -163,6 +163,14 @@ def main():
             if not ok:
                 print(f"         rc={got.returncode} out={got.stdout[:200]!r} err={got.stderr[:200]!r}")
                 fails += 1
+
+        signed = run([CF, "--gpu=metal", "--gpu-run", "--gpu-arg=-7", "--gpu-arg=3", "-e",
+                      "int k(int x, int y) { return x < y && x / y == -2 && x % y == -1; }"])
+        ok = signed.returncode == 0 and signed.stdout == "result=1\n"
+        print(f"  [{'PASS' if ok else 'FAIL'}] Metal signed comparison and division agree with C")
+        if not ok:
+            print(f"         out={signed.stdout[:200]!r} err={signed.stderr[:200]!r}")
+            fails += 1
     else:
         print("  [SKIP] Metal toolchain (xcrun) not available")
 

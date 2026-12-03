@@ -126,6 +126,9 @@ static const char *cc_c(uint8_t cc) {
     static const char *const n[] = {"==","!=","<","<=",">",">=","<","<=",">",">="};
     return cc <= CC_HS ? n[cc] : "==";
 }
+static const char *signed_compare_cast(uint8_t cc) {
+    return cc >= CC_LT && cc <= CC_GE ? "(int64_t)" : "";
+}
 static void reject(uint8_t op, uint32_t node, const char *core, const Node *n) {
     if (op == OP_EXTERN_CALL && n && n->imm >= 0 && n->imm < (int32_t)g_cf.extern_count)
         cf_die(0, "GPU backend: extern call '%s' (node %u) in core '%s' has no device equivalent",
@@ -242,7 +245,8 @@ static void emit_cmp(uint32_t idx, const Node *n) {
         gpu_printf("  setp.s64.%s %s, %s, %s;\n", cc_ptx(n->aux), p, a, b);
         gpu_printf("  selp.u64 %s, 1, 0, %s;\n", d, p);
     } else {
-        gpu_printf("  r%u = (uint64_t)(%s %s %s);\n", idx, a, cc_c(n->aux), b);
+        const char *cast = n->op == OP_CMP ? signed_compare_cast(n->aux) : "";
+        gpu_printf("  r%u = (uint64_t)(%s%s %s %s%s);\n", idx, cast, a, cc_c(n->aux), cast, b);
     }
 }
 
@@ -389,8 +393,9 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         if (s_ptx) reject(n->op, idx, core, n);
         char dd[32], aa[32], bb[32];
         reg(dd, sizeof(dd), (uint16_t)idx); reg(aa, sizeof(aa), n->in0); reg(bb, sizeof(bb), n->in1);
-        gpu_printf("  r%u = %s %s %s;\n", idx, aa,
-                   (n->op == OP_SDIV || n->op == OP_UDIV) ? "/" : "%", bb);
+        const char *cast = n->op == OP_SDIV || n->op == OP_SMOD ? "(int64_t)" : "";
+        gpu_printf("  r%u = %s%s %s %s%s;\n", idx, cast, aa,
+                   (n->op == OP_SDIV || n->op == OP_UDIV) ? "/" : "%", cast, bb);
         return;
     }
     case OP_FNEG: case OP_FABS: case OP_FSQRT: case OP_FFLOOR: {
@@ -510,7 +515,8 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
             gpu_printf("  setp.s64.%s %s, %s, %d;\n", cc_ptx(n->aux), p, a, n->imm);
             gpu_printf("  selp.u64 %s, 1, 0, %s;\n", d, p);
         } else {
-            gpu_printf("  r%u = (uint64_t)(%s %s %d);\n", idx, a, cc_c(n->aux), n->imm);
+            gpu_printf("  r%u = (uint64_t)(%s%s %s %d);\n", idx,
+                       signed_compare_cast(n->aux), a, cc_c(n->aux), n->imm);
         }
         return;
     case OP_SXTB: case OP_SXTH: case OP_SXTW:
@@ -535,7 +541,8 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         char b[32];
         if (n->op == OP_MUX_CMP_IMM) {
             reg(b, sizeof(b), n->in1);
-            gpu_printf("  r%u = (%s %s %d) ? %s : %s;\n", idx, c, cc_c(n->aux),
+            gpu_printf("  r%u = (%s%s %s %d) ? %s : %s;\n", idx,
+                       signed_compare_cast(n->aux), c, cc_c(n->aux),
                        n->imm, f, b);
         } else {
             reg(b, sizeof(b), n->in1);
@@ -838,7 +845,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         if (s_ptx) reject(n->op, idx, core, n);
         int32_t imm = (int16_t)n->next;
         if (s_c)
-            gpu_printf("    if (%s %s %d) pc = %d;\n", a, cc_c(n->aux), imm,
+            gpu_printf("    if (%s%s %s %d) pc = %d;\n", signed_compare_cast(n->aux), a, cc_c(n->aux), imm,
                        s_label_node[n->imm] >= 0 ? s_label_node[n->imm] : (int32_t)idx);
         else
             gpu_printf("  if (%s %s %d) goto %s;\n", a, cc_c(n->aux), imm, l);
@@ -848,7 +855,8 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         char l[32], p[32], b[32]; label(l, sizeof(l), n->imm);
         reg(a, sizeof(a), n->in0); reg(b, sizeof(b), n->in1);
         if (s_c) {
-            gpu_printf("    if (%s %s %s) pc = %d;\n", a, cc_c(n->aux), b,
+            const char *cast = signed_compare_cast(n->aux);
+            gpu_printf("    if (%s%s %s %s%s) pc = %d;\n", cast, a, cc_c(n->aux), cast, b,
                        s_label_node[n->imm] >= 0 ? s_label_node[n->imm] : (int32_t)idx);
         } else if (s_ptx) {
             snprintf(p, sizeof(p), "%%p%u", idx);
