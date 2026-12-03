@@ -64,7 +64,7 @@ endif
 
 .PHONY: all lib x64 clean test test-gpu test-par test-portable check asan size fuzz install uninstall \
         bench-gpu-objects \
-        test-xtensa-enc test-xtensa-qemu test-rv64-enc density-report \
+        test-xtensa-enc test-xtensa-qemu test-rv64-enc test-oracles density-report \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
         bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-gpu-compile profile-gpu-compile specialize-gpu-compile bench-cpu-gpu-parallel bench-cpu-gpu-parallel-hip bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix bench-pi-digits \
         demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
@@ -193,6 +193,21 @@ density-report: all
 test-rv64-enc:
 	@python3 tests/test_rv64_enc.py; rc=$$?; \
 	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
+# Every optional-tool oracle in one target: both encoder oracles and both
+# bare-metal QEMU suites.  A missing toolchain/QEMU skips with 77 and does not
+# fail the aggregate; a real mismatch does.  The density report runs last so
+# every compact-encoding target is exercised too.
+test-oracles: all
+	@rc=0; \
+	for t in tests/test_xtensa_enc.py tests/test_rv64_enc.py \
+	         tests/test_rv64_qemu.py tests/test_xtensa_qemu.py; do \
+	    python3 $$t; r=$$?; \
+	    if [ $$r -ne 0 ] && [ $$r -ne 77 ]; then rc=$$r; break; fi; \
+	done; \
+	if [ $$rc -ne 0 ]; then exit $$rc; fi
+	@python3 tools/density_report.py >/dev/null
+	@echo "oracle suites passed (optional tools may have skipped)"
 
 test-gpu: all
 	python3 tests/test_gpu_targets.py

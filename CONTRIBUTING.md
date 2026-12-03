@@ -9,9 +9,11 @@ and fixes that come with a differential test.
 - **Build:** a C99 compiler and `make`. The default build uses `cc`.
 - **Warning gate:** `clang` (`make CC=clang check`).
 - **Tests:** Python 3, and `clang` as the differential oracle.
-- **Optional suites:** `qemu-system-riscv64` (RV64 bare-metal), Verilator
-  (RTL lint), Node.js (Wasm), SDL2 (the TIGR window), Chromium (Game Boy web).
-  Missing optional tools are reported as skips, not failures.
+- **Optional suites:** `qemu-system-riscv64` / `qemu-system-xtensa`
+  (bare-metal), `llvm-mc` (RV64C encoders), the Espressif assembler (Xtensa
+  encoders), Verilator (RTL lint), Node.js (Wasm), SDL2 (the TIGR window) and
+  Chromium (Game Boy web). Missing optional tools are reported as skips, not
+  failures; `make test-oracles` runs the encoder and QEMU suites together.
 
 ## Build and test
 
@@ -25,6 +27,9 @@ make test-portable
 # Full macOS matrix (TIGR/Juggler Cocoa hosts, --link, va_list, Rosetta x64,
 # QEMU, Verilator, Game Boy, Wasm, fuzz):
 make test
+
+# Optional encoder/QEMU oracles (skips tools that are not installed):
+make test-oracles
 
 # The same suites, run concurrently (independent processes, own temp dirs):
 make test-par

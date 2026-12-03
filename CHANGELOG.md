@@ -8,6 +8,14 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Added
 
+- **Oracle and fuzz coverage**: `make test-oracles` aggregates the Xtensa and
+  RV64 encoder oracles and both bare-metal QEMU suites, treating a missing
+  optional tool as a skip. A new Linux CI `oracles` job installs
+  `qemu-system-misc` and LLVM, and a nightly workflow runs four 200-case fuzz
+  seeds on macOS (native, x86-64 and Wasm) plus the macOS oracle and Metal
+  suites. `tests/fuzz_diff.py` now also generates structs (including by-value
+  parameters/returns), bit-fields, fixed-array pointers, switch dispatch,
+  block-scoped tags/typedefs/enumerators, and tentative/repeated declarations.
 - **`<float.h>` virtual header**: the C99 floating limits (`FLT_*`, `DBL_*`,
   `LDBL_*`, `DECIMAL_DIG`, `FLT_ROUNDS`, `FLT_EVAL_METHOD`, plus the C11
   `*_TRUE_MIN`/`*_HAS_SUBNORM`/`*_DECIMAL_DIG` forms). `long double` is

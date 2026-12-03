@@ -26,6 +26,7 @@ make CC=clang check           # -Wall -Wextra -Werror (the Makefile defaults CC 
 make test-par                 # the `make test` suites, run concurrently
 make test-portable            # Linux/CI subset; full `make test` is macOS-only
 make golden-check             # generated code unchanged across the corpus
+make test-oracles             # Xtensa/RV64 encoders + QEMU (skips missing tools)
 ```
 
 | Host | Builds | `make test` | `make test-portable` |
@@ -159,8 +160,11 @@ pins this). SIMD is still disabled for `ARCH_WASM`, and
 That makes the compiler's whole 32-program differential suite runnable as
 Wasm: `python3 tests/run_tests.py --wasm` (part of `make test`) compiles every
 `tests/programs/*.c` to a module, validates it and diffs its output against
-clang. `make fuzz` complements it with generated UB-free programs compared on
-native, x86-64 and Wasm: `make fuzz FUZZ_CASES=200 FUZZ_SEED=7`
+clang. `make fuzz` complements it with generated UB-free programs (structs,
+bit-fields, pointers, switches, block scopes and tentative declarations)
+compared on native, x86-64 and Wasm: `make fuzz FUZZ_CASES=200 FUZZ_SEED=7`.
+A nightly workflow runs several fuzz seeds and the optional-tool oracles on
+macOS.
 
 The clang-wasm32 baseline and the CFabric-vs-clang comparison are in
 [`docs/performance.md` §7](docs/performance.md#7-webassembly-baseline-clang-wasm32-vs-native-clang):
@@ -499,6 +503,7 @@ make fuzz   # Random UB-free C vs clang on native, x86-64 and Wasm
 make test-par        # every `make test` suite concurrently (3-4x faster wall clock)
 make golden          # freeze netlist/stats/Verilog/wasm for the corpus
 make golden-check    # after a compiler change: must report "identical"
+make test-oracles    # Xtensa/RV64 encoders + both QEMU suites (77 = tool absent)
 make test-portable   # native differential + the Linux/CI subset (no macOS tools)
 make bench  # Runs CFabric vs TinyCC vs Clang (-O0/-O3) across both host ISAs
 make bench-compile   # compile time + code size: CFabric vs gcc, tcc and clang

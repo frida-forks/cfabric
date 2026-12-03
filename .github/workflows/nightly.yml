@@ -1,0 +1,58 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  # Long fuzz runs over all four execution paths.  The PR gate keeps the
+  # six-case run short; this job trades wall clock for coverage.
+  fuzz-macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build native and x86-64 slices
+        run: make all x64
+
+      - name: Fuzz 200 cases
+        run: |
+          python3 tests/fuzz_diff.py --cases 200 --seed "${{ matrix.seed }}" \
+                                     --targets native,wasm,x64
+
+      - name: Save failing fuzz cases
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failures-seed-${{ matrix.seed }}
+          path: build/fuzz_fail_*.c
+          if-no-files-found: ignore
+
+  # macOS has the Metal toolchain and Homebrew's QEMU/LLVM, so this job can
+  # run the optional-target oracles that the Linux PR gate also covers plus
+  # the Apple-specific GPU path.
+  oracles-macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install optional toolchains
+        run: |
+          brew install qemu llvm
+          echo "LLVM_MC=$(brew --prefix llvm)/bin/llvm-mc" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: make all
+
+      - name: Encoder and QEMU oracles
+        run: make test-oracles
+
+      - name: Metal target tests
+        run: make test-gpu

@@ -5,10 +5,11 @@
                                [--targets native,wasm,x64] [--keep DIR]
 
 Each case is a deterministic, UB-free program built from random nested loops,
-if/else chains, unsigned 8/16/32/64-bit arithmetic, casts and threshold
-comparisons (the shapes that have hidden miscompiles before). The checksum
-printed by `main` must match a clang -O1 build of the same source for every
-target.
+if/else chains, unsigned 8/16/32/64-bit arithmetic, casts, threshold
+comparisons, structs (including by-value parameters/returns), bit-fields,
+pointers into a fixed array, switch dispatch, and block-scoped
+tags/typedefs/enumerators. The checksum printed by `main` must match a clang
+-O1 build of the same source for every target.
 
 Targets:
   native  ./cfabric <src>                       (host JIT)
@@ -75,15 +76,15 @@ class Gen:
         out = []
         for _ in range(rng.randrange(2, 6)):
             r = rng.random()
-            if r < 0.26:
+            if r < 0.20:
                 v = rng.choice(vars_)
                 out.append(f"{pad}{v} = {self.expr(vars_)};")
                 out.append(f"{pad}h = h * 131u + (uint64_t)({v} & 0xFFFFu);")
-            elif r < 0.38:
+            elif r < 0.30:
                 v = rng.choice(vars_)
                 t = rng.choice(TYPES)
                 out.append(f"{pad}{v} = ({t})({self.expr(vars_)});")
-            elif r < 0.52 and depth > 0:
+            elif r < 0.42 and depth > 0:
                 cond = self.cond(vars_)
                 out.append(f"{pad}if ({cond}) {{")
                 out.extend(self.block(depth - 1, indent + 1, in_loop, vars_))
@@ -91,7 +92,7 @@ class Gen:
                     out.append(f"{pad}}} else {{")
                     out.extend(self.block(depth - 1, indent + 1, in_loop, vars_))
                 out.append(f"{pad}}}")
-            elif r < 0.66 and depth > 0:
+            elif r < 0.54 and depth > 0:
                 i = self.name("i")
                 out.append(f"{pad}for (uint32_t {i} = 0; {i} < {rng.randrange(1, 7)}u; {i}++) {{")
                 out.append(f"{pad}    {rng.choice(vars_)} ^= {i} * {rng.randrange(1, 29)}u;")
@@ -102,7 +103,7 @@ class Gen:
                 if rng.random() < 0.35:
                     out.append(f"{pad}    if ({i} > {rng.randrange(0, 3)}u) break;")
                 out.append(f"{pad}}}")
-            elif r < 0.76 and depth > 0:
+            elif r < 0.62 and depth > 0:
                 w = self.name("w")
                 out.append(f"{pad}uint32_t {w} = {rng.choice(vars_)} % {rng.randrange(2, 11)}u;")
                 out.append(f"{pad}while ({w} > 0) {{")
@@ -112,12 +113,58 @@ class Gen:
                 if rng.random() < 0.4:
                     out.append(f"{pad}    if ({w} == {rng.randrange(0, 3)}u) break;")
                 out.append(f"{pad}}}")
-            elif r < 0.86:
+            elif r < 0.70:
                 out.append(f"{pad}arr[{rng.randrange(0, 16)}] = "
                            f"(uint32_t){self.expr(vars_)};")
                 out.append(f"{pad}h ^= arr[{rng.randrange(0, 16)}] * "
                            f"{rng.randrange(1, 13)}u;")
-            elif r < 0.93 and self.helpers:
+            elif r < 0.77:
+                name = self.name("r")
+                out.append(f"{pad}Rec {name} = {{ (uint32_t)({self.expr(vars_)}), "
+                           f"(uint16_t)({self.expr(vars_)}), (uint8_t)({self.expr(vars_)}) }};")
+                out.append(f"{pad}Rec {name}_c = {name};")
+                out.append(f"{pad}{name}_c.a ^= (uint32_t)({self.expr(vars_)});")
+                out.append(f"{pad}h += rec_sum({name}) + rec_sum({name}_c) + "
+                           f"recs[({self.expr(vars_)}) & 1u].a;")
+                if rng.random() < 0.5:
+                    out.append(f"{pad}Rec {name}_m = rec_make((uint32_t)({self.expr(vars_)}));")
+                    out.append(f"{pad}h ^= rec_sum({name}_m);")
+            elif r < 0.83:
+                name = self.name("bf")
+                out.append(f"{pad}struct Bits {name} = {{ (unsigned)({self.expr(vars_)}) & 31u, "
+                           f"(unsigned)({self.expr(vars_)}) & 127u }};")
+                out.append(f"{pad}{name}.lo = ({name}.lo + (unsigned)({self.expr(vars_)})) & 31u;")
+                out.append(f"{pad}{name}.hi ^= (unsigned)({self.expr(vars_)});")
+                out.append(f"{pad}h += {name}.lo + {name}.hi;")
+            elif r < 0.88:
+                name = self.name("p")
+                out.append(f"{pad}uint32_t *{name} = arr + (({self.expr(vars_)}) & 15u);")
+                out.append(f"{pad}*{name} = (uint32_t)({self.expr(vars_)});")
+                out.append(f"{pad}h ^= arr[({self.expr(vars_)}) & 15u] * "
+                           f"{rng.randrange(1, 31)}u;")
+            elif r < 0.92:
+                out.append(f"{pad}switch ((uint32_t)({self.expr(vars_)}) & 7u) {{")
+                for value in range(3):
+                    out.append(f"{pad}case {value}u:")
+                    out.append(f"{pad}    h += (uint64_t)({self.expr(vars_)}) + {value}u;")
+                    out.append(f"{pad}    break;")
+                out.append(f"{pad}default:")
+                out.append(f"{pad}    h ^= (uint64_t)({self.expr(vars_)}) + 9u;")
+                out.append(f"{pad}    break;")
+                out.append(f"{pad}}}")
+            elif r < 0.95:
+                name = self.name("sh")
+                out.append(f"{pad}{{")
+                out.append(f"{pad}    typedef uint64_t FuzzT;")
+                out.append(f"{pad}    struct Shadow {{ uint64_t b; }};")
+                out.append(f"{pad}    enum {{ SHADOW = 7 }};")
+                out.append(f"{pad}    FuzzT t = (FuzzT)({self.expr(vars_)});")
+                out.append(f"{pad}    struct Shadow s = {{ (uint64_t)({self.expr(vars_)}) }};")
+                out.append(f"{pad}    h += (uint64_t)t + s.b + SHADOW;")
+                out.append(f"{pad}}}")
+                out.append(f"{pad}struct Shadow {name} = {{ (uint32_t)({self.expr(vars_)}) }};")
+                out.append(f"{pad}h += (uint64_t){name}.a + (uint64_t)(FuzzT)({self.expr(vars_)}) + SHADOW;")
+            elif r < 0.98 and self.helpers:
                 fn = rng.choice(self.helpers)
                 out.append(f"{pad}h += {fn}((uint32_t){self.expr(vars_)}, "
                            f"(uint64_t){self.expr(vars_)});")
@@ -157,15 +204,33 @@ class Gen:
             lines.append(f"    return (uint64_t)t * {rng.randrange(3, 1001)}u;\n")
             lines.append("}\n\n")
 
+        lines.append("typedef uint32_t FuzzT;\n")
+        lines.append("struct Shadow { uint32_t a; };\n")
+        lines.append("enum { SHADOW = 3 };\n")
+        lines.append("typedef struct { uint32_t a; uint16_t b; uint8_t c; } Rec;\n")
+        lines.append("struct Bits { unsigned lo:5; unsigned hi:7; };\n")
+        lines.append("static Rec rec_make(uint32_t a) {\n"
+                     "    Rec r = { a, (uint16_t)(a ^ 0x55u), (uint8_t)(a >> 3) };\n"
+                     "    return r;\n"
+                     "}\n")
+        lines.append("static uint64_t rec_sum(Rec r) {\n"
+                     "    return (uint64_t)r.a + r.b + r.c;\n"
+                     "}\n")
+        lines.append(f"static uint32_t tent;\nstatic uint32_t tent = {rng.randrange(0, 1 << 20)}u;\n")
+        lines.append(f"static uint32_t tent2 = {rng.randrange(0, 1 << 20)}u;\nstatic uint32_t tent2;\n")
+        lines.append("static uint32_t zero_tent;\nstatic uint32_t zero_tent;\n")
+
         nvars = rng.randrange(2, 5)
         init = []
         for _ in range(nvars):
             v = self.name("v")
             init.append(f"    uint32_t {v} = {rng.randrange(0, 1 << 20)}u;")
         vars_ = [s.split()[1] for s in init]
-        lines.append("static uint32_t arr[16];\n\n")
+        lines.append("static uint32_t arr[16];\n")
+        lines.append("static Rec recs[2] = {{1u,2u,3u},{4u,5u,6u}};\n\n")
         lines.append("static uint64_t k(void) {\n")
-        lines.append("    uint64_t h = 1;\n")
+        lines.append("    uint64_t h = 1 + (uint64_t)tent + tent2 + zero_tent + "
+                     "recs[0].a + recs[1].c;\n")
         lines.extend(x + "\n" for x in init)
         lines.extend(x + "\n" for x in self.block(rng.randrange(2, 5), 1, False, vars_))
         lines.append("    return h ^ ((uint64_t)arr[0] << 17);\n")
