@@ -6,8 +6,52 @@ All notable changes to CFabric are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Wasm shadow stack**: the frame base local captured the stack pointer
+  *before* the frame was reserved, so every frame's local memory was
+  addressed upward from its entry `$sp` — colliding with the caller's frame
+  whenever a callee's frame was larger, and pushing the topmost frame's
+  locals past the top of the 1 MiB shadow stack. Trapped as "memory access
+  out of bounds" once a frame exceeded the ~61 KB page-rounding slack above
+  `stack_top` (e.g. a 16,000-int local). The prologue now captures the
+  decremented pointer (`local.tee`) and the epilogue restores base + size,
+  so every frame nests strictly inside [stack_top − 1 MiB, stack_top);
+  400 KB frames now run. Game Boy wasm parity unchanged (same state hashes,
+  cycle counts and framebuffer FNV).
+- x86-64 emitter: spilled operands are now folded directly into memory
+  operands (`add/sub/and/or/xor/mul/cmp/br_cmp` with `OP r64, r/m64`;
+  `addsd/subsd/...` and `ucomisd` with `[rbp − disp]`) instead of being
+  loaded into a scratch register first. Performance-neutral on the
+  spill-light benchmark kernels (interleaved A/B geomean 0.998×), ~64–128 B
+  smaller code on spill-heavy functions; kept for the code-size win.
+
 ### Added
 
+- **Switch dispatch decision tree**: `switch` statements with pairwise-disjoint
+  case intervals now lower to a binary-search compare tree instead of a linear
+  compare chain — O(log n) compares executed instead of O(n). Case constants
+  are stored as coerced comparison keys (sign-bit biased for signed types, so
+  sorting, dedup and overlap checks are plain unsigned 64-bit compares).
+  Measured on a 200-case dense switch, 40M dispatches: **827 ms → 174 ms
+  (4.8x)**. Overlapping intervals (and >4096 cases, which rewind to the token
+  scan) keep the linear chain, preserving first-match-in-source-order
+  semantics; identical duplicate constants drop to the earliest label. New
+  suites: `tests/programs/28_switch_tree.c` (differential) and
+  `tests/test_switch_dispatch.py` (fallback semantics clang cannot compile).
+- **Universal bulk block memory** (`OP_MEM_BLOCK`): `emit_struct_copy` and
+  `emit_zero_stack_bytes` now emit one block node above a 64-byte threshold on
+  ARM64, x86-64 and RV64 (the op previously existed only on the ARM64 object
+  pipeline). Backends lower it to a register loop — ARM64 `ldp/stp` x0..x4,
+  RV64 `ld/sd` over a0..a2, x64 `rep movsq`/`stosq` with the clobbered
+  pointer/count registers saved around the block — so bulk zero/copy costs
+  one IR node and ~100 B of code instead of one node pair per 8 bytes.
+  `int a[140000] = {0}` went from a hard "netlist node overflow" to 132 B of
+  code; a 400 KB zeroed local went from 733,944 B / 50,025 nodes to 188 B / 25
+  nodes. Copies of ≤ 64 bytes stay unrolled so load-CSE and store-to-load
+  forwarding keep working. wasm, Verilog and GPU targets keep the per-element
+  form. New suites: `tests/programs/29_bulk_memory.c` (differential) and
+  `tests/test_bulk_mem.py` (node-budget + code-size bounds).
 - **Experimental** `--gpu=cuda|hip|metal` targets: emit PTX, HIP C or MSL from
   the netlist and launch it in-process via lazily `dlopen`ed vendor libraries
   (`cf_gpu_launch()`, `cf_hip_launch()`, `cf_metal_launch()`). Pure-C

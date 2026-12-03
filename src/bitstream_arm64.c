@@ -1285,16 +1285,42 @@ static void emit_one_core_arm64(IPCore *core) {
             break;
         }
         case OP_MEM_BLOCK: {
-            uint32_t dest = load_int_op(n->in0, 8);
             bool copy = n->in1 != WIRE_NONE;
-            uint32_t source = copy ? load_int_op(n->in1, 17) : 0;
             uint32_t size = (uint32_t)n->imm;
-            for (uint32_t off = 0; off < size;) {
-                uint32_t left = size - off;
+            if (!size) break;
+            uint32_t dest = load_int_op(n->in0, 8);
+            uint32_t source = copy ? load_int_op(n->in1, 17) : 0;
+            /* 16 bytes per iteration through x0..x4. Argument registers are
+             * dead after the prologue (parameters were moved to Flip-Flops)
+             * and PnR never assigns them, so the loop cannot clobber a live
+             * wire; dest/source keep their registers for the unrolled tail. */
+            uint32_t iters = size >> 4, tail = size & 15u, head = 0;
+            if (iters) {
+                a_mov_reg(0, dest);                             /* x0 = dst cursor */
+                if (copy) a_mov_reg(1, source);                 /* x1 = src cursor */
+                a_mov_imm64(2, iters);                          /* x2 = count */
+                uint32_t lbl = cf_new_label(0);
+                s_lbl_off[lbl] = s_off;
+                if (copy) {
+                    emit32(0xA9401023u);                        /* ldp x3, x4, [x1] */
+                    emit32(0xA9001003u);                        /* stp x3, x4, [x0] */
+                    emit32(0x91004021u);                        /* add x1, x1, #16 */
+                } else {
+                    emit32(0xA9007C1Fu);                        /* stp xzr, xzr, [x0] */
+                }
+                emit32(0x91004000u);                            /* add x0, x0, #16 */
+                emit32(0xF1000442u);                            /* subs x2, x2, #1 */
+                add_fixup(AFIX_LBL_COND19, lbl);
+                emit32(0x54000001u);                            /* b.ne loop */
+                head = iters << 4;
+            }
+            for (uint32_t off = 0; off < tail;) {
+                uint32_t left = tail - off;
                 unsigned width = left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
                 uint8_t kind = width == 8 ? MEM_I64 : width == 4 ? MEM_U32 : width == 2 ? MEM_U16 : MEM_U8;
-                if (copy) emit_arm_mem_op(false, kind, 0, source, WIRE_NONE, 0, (int32_t)off);
-                emit_arm_mem_op(true, kind, copy ? 0 : 31, dest, WIRE_NONE, 0, (int32_t)off);
+                int32_t pos = (int32_t)(head + off);
+                if (copy) emit_arm_mem_op(false, kind, 0, source, WIRE_NONE, 0, pos);
+                emit_arm_mem_op(true, kind, copy ? 0 : 31, dest, WIRE_NONE, 0, pos);
                 off += width;
             }
             break;

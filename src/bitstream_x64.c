@@ -275,6 +275,18 @@ static int load_xint(uint16_t w, int scratch) {
     return n->reg;
 }
 
+/* A spilled operand can serve directly as a memory operand (cmp/add/mul/
+ * addsd all take r/m64), skipping the load into a scratch register. Returns
+ * the displacement to use with modrm_mem(): the emitter addresses spill
+ * slots as [rbp - off], so modrm_mem needs the negated displacement. */
+static bool spill_disp(uint16_t w, int32_t *disp) {
+    if (w == WIRE_NONE) return false;
+    const Node *m = &g_cf.nodes[w];
+    if (m->reg != REG_SPILLED) return false;
+    *disp = -(s_spill_off + (int32_t)m->next * 8);
+    return true;
+}
+
 static int load_xfp(uint16_t w, int scratch_xmm) {
     Node *n = &g_cf.nodes[w];
     if (n->reg == REG_SPILLED) {
@@ -711,8 +723,20 @@ static void emit_one_core_x64(IPCore *core) {
         /* --- 2-Address Integer ALU (with 1-insn 3-address LEA for ADD!) --- */
         case OP_ADD: case OP_SUB: case OP_AND: case OP_OR: case OP_XOR: {
             int rn = load_xint(n->in0, X_RAX);
-            int rm = load_xint(n->in1, X_RDX);
+            int32_t sdisp;
+            bool fold = spill_disp(n->in1, &sdisp);
+            int rm = fold ? -1 : load_xint(n->in1, X_RDX);
             int rd = dst_xint(n, X_RAX);
+            if (fold) {
+                /* op rd, [rbp - disp]: the spilled operand is read in place
+                 * (two-operand form, OP r64, r/m64). */
+                int opc2 = (op == OP_ADD) ? 0x03 : (op == OP_OR) ? 0x0B :
+                           (op == OP_AND) ? 0x23 : (op == OP_SUB) ? 0x2B : 0x33;
+                x_mov_rr(rd, rn);
+                rex(true, rd, 0, 0); eb((uint8_t)opc2); modrm_mem(rd, X_RBP, -1, 0, sdisp);
+                store_xint(n, rd);
+                break;
+            }
             if (op == OP_ADD && rd != rn && rd != rm) {
                 /* 3-address 1-cycle AGU add: lea rd, [rn + rm] (rm != rsp) */
                 int base = rn, idx = rm;
@@ -742,8 +766,17 @@ static void emit_one_core_x64(IPCore *core) {
 
         case OP_MUL: {
             int rn = load_xint(n->in0, X_RAX);
-            int rm = load_xint(n->in1, X_RDX);
+            int32_t sdisp;
+            int rm;
+            bool fold = spill_disp(n->in1, &sdisp);
+            if (fold) rm = -1; else rm = load_xint(n->in1, X_RDX);
             int rd = dst_xint(n, X_RAX);
+            if (fold) {
+                x_mov_rr(rd, rn);
+                rex(true, rd, 0, 0); eb(0x0F); eb(0xAF); modrm_mem(rd, X_RBP, -1, 0, sdisp); /* imul rd, [mem] */
+                store_xint(n, rd);
+                break;
+            }
             if (rd == rm && rd != rn) { x_mov_rr(X_RCX, rm); rm = X_RCX; }
             x_mov_rr(rd, rn);
             rex(true, rd, 0, rm); eb(0x0F); eb(0xAF); modrm_rr(rd, rm); /* imul rd, rm */
@@ -852,9 +885,15 @@ static void emit_one_core_x64(IPCore *core) {
 
         case OP_CMP: {
             int rn = load_xint(n->in0, X_RAX);
-            int rm = load_xint(n->in1, X_RDX);
             int rd = dst_xint(n, X_RAX);
-            rex(true, rm, 0, rn); eb(0x39); modrm_rr(rm, rn); /* cmp rn, rm */
+            int32_t sdisp;
+            if (spill_disp(n->in1, &sdisp)) {
+                /* cmp rn, [rbp - disp] */
+                rex(true, rn, 0, 0); eb(0x3B); modrm_mem(rn, X_RBP, -1, 0, sdisp);
+            } else {
+                int rm = load_xint(n->in1, X_RDX);
+                rex(true, rm, 0, rn); eb(0x39); modrm_rr(rm, rn); /* cmp rn, rm */
+            }
             eb(0x0F); eb((uint8_t)(0x90 + x64_int_cc(n->aux))); modrm_rr(0, X_RAX); /* setcc al */
             rex(false, rd, 0, X_RAX); eb(0x0F); eb(0xB6); modrm_rr(rd, X_RAX);
             store_xint(n, rd);
@@ -1035,26 +1074,36 @@ static void emit_one_core_x64(IPCore *core) {
         /* --- Native SSE2 / SSE4.1 Floating-Point Ops (xmm4..xmm15) --- */
         case OP_FADD: case OP_FSUB: case OP_FMUL: case OP_FDIV: case OP_FMIN: case OP_FMAX: {
             int xn = load_xfp(n->in0, 0);
-            int xm = load_xfp(n->in1, 1);
             int xd = dst_xfp(n, 0);
-            if (xd == xm && xd != xn) { x_movsd_rr(2, xm, is_f32); xm = 2; }
+            int32_t sdisp;
+            int xm;
+            bool fold = spill_disp(n->in1, &sdisp);
+            if (fold) xm = -1; else xm = load_xfp(n->in1, 1);
+            if (!fold && xd == xm && xd != xn) { x_movsd_rr(2, xm, is_f32); xm = 2; }
             x_movsd_rr(xd, xn, is_f32);
             uint8_t opc = (op == OP_FADD) ? 0x58 : (op == OP_FSUB ? 0x5C :
                           (op == OP_FMUL ? 0x59 : (op == OP_FDIV ? 0x5E :
                           (op == OP_FMIN ? 0x5D : 0x5F))));
-            eb(is_f32 ? 0xF3 : 0xF2); rex(false, xd, 0, xm); eb(0x0F); eb(opc); modrm_rr(xd, xm);
+            eb(is_f32 ? 0xF3 : 0xF2);
+            if (fold) { rex(false, xd, 0, 0); eb(0x0F); eb(opc); modrm_mem(xd, X_RBP, -1, 0, sdisp); }
+            else      { rex(false, xd, 0, xm); eb(0x0F); eb(opc); modrm_rr(xd, xm); }
             store_xfp(n, xd);
             break;
         }
         case OP_DSP_FMADD: case OP_DSP_FMSUB: {
             int xn = load_xfp(n->in0, 0);
-            int xm = load_xfp(n->in1, 1);
+            int32_t sdisp;
+            int xm;
+            bool fold = spill_disp(n->in1, &sdisp);
+            if (fold) xm = -1; else xm = load_xfp(n->in1, 1);
             int xa = load_xfp(n->in2, 2);
             int xd = dst_xfp(n, 0);
             /* Compute product in xmm0 (preserve xa if xa == 0) */
             if (xa == 0) { x_movsd_rr(2, xa, is_f32); xa = 2; }
             x_movsd_rr(0, xn, is_f32);
-            eb(is_f32 ? 0xF3 : 0xF2); rex(false, 0, 0, xm); eb(0x0F); eb(0x59); modrm_rr(0, xm);
+            eb(is_f32 ? 0xF3 : 0xF2);
+            if (fold) { rex(false, 0, 0, 0); eb(0x0F); eb(0x59); modrm_mem(0, X_RBP, -1, 0, sdisp); }
+            else      { rex(false, 0, 0, xm); eb(0x0F); eb(0x59); modrm_rr(0, xm); }
             if (op == OP_DSP_FMADD) {
                 eb(is_f32 ? 0xF3 : 0xF2); rex(false, 0, 0, xa); eb(0x0F); eb(0x58); modrm_rr(0, xa);
                 x_movsd_rr(xd, 0, is_f32);
@@ -1282,6 +1331,33 @@ static void emit_one_core_x64(IPCore *core) {
             break;
         }
 
+        case OP_MEM_BLOCK: {
+            /* Block zero/copy lowered once in the IR; here it becomes a rep
+             * string op. rep movs/stos clobber rdi (+rsi) and rcx/rax, which
+             * the linear-scan allocator may have handed to live wires, so
+             * save and restore them around the block. */
+            bool copy = n->in1 != WIRE_NONE;
+            uint32_t bytes = (uint32_t)n->imm;
+            if (!bytes) break;
+            eb(0x57); eb(0x56); eb(0x51); eb(0x50);      /* push rdi, rsi, rcx, rax */
+            x_mov_rr(7, load_xint(n->in0, X_RAX));       /* mov rdi, dst */
+            if (copy) x_mov_rr(6, load_xint(n->in1, X_RDX)); /* mov rsi, src */
+            eb(0xFC);                                    /* cld */
+            uint32_t qwords = bytes >> 3, tail = bytes & 7u;
+            if (qwords) {
+                eb(0xB9); e32(qwords);                   /* mov ecx, qwords */
+                if (copy) { eb(0xF3); rex_force(true, 0, 0, 0); eb(0xA5); } /* rep movsq */
+                else      { eb(0x31); modrm_rr(0, 0);    /* xor eax, eax */
+                            eb(0xF3); rex_force(true, 0, 0, 0); eb(0xAB); } /* rep stosq */
+            }
+            if (tail) {
+                eb(0xB9); e32(tail);                     /* mov ecx, tail */
+                eb(0xF3); eb(copy ? 0xA4 : 0xAA);        /* rep movsb / stosb */
+            }
+            eb(0x58); eb(0x59); eb(0x5E); eb(0x5F);      /* pop rax, rcx, rsi, rdi */
+            break;
+        }
+
         /* --- Control Flow --- */
         case OP_LABEL:
             if (i < (core->cold_start ? core->cold_start : core->end_node) &&
@@ -1308,8 +1384,13 @@ static void emit_one_core_x64(IPCore *core) {
         }
         case OP_BR_CMP: {
             int rn = load_xint(n->in0, X_RAX);
-            int rm = load_xint(n->in1, X_RDX);
-            rex(true, rm, 0, rn); eb(0x39); modrm_rr(rm, rn);
+            int32_t sdisp;
+            if (spill_disp(n->in1, &sdisp)) {
+                rex(true, rn, 0, 0); eb(0x3B); modrm_mem(rn, X_RBP, -1, 0, sdisp); /* cmp rn, [mem] */
+            } else {
+                int rm = load_xint(n->in1, X_RDX);
+                rex(true, rm, 0, rn); eb(0x39); modrm_rr(rm, rn);
+            }
             eb(0x0F); eb((uint8_t)(0x80 + x64_int_cc(n->aux)));
             add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
             break;
@@ -1323,9 +1404,14 @@ static void emit_one_core_x64(IPCore *core) {
         }
         case OP_BR_FCMP: {
             int xn = load_xfp(n->in0, 0);
-            int xm = load_xfp(n->in1, 1);
+            int32_t sdisp;
             if (!is_f32) eb(0x66);
-            rex(false, xn, 0, xm); eb(0x0F); eb(0x2E); modrm_rr(xn, xm);
+            if (spill_disp(n->in1, &sdisp)) {
+                rex(false, xn, 0, 0); eb(0x0F); eb(0x2E); modrm_mem(xn, X_RBP, -1, 0, sdisp); /* ucomis xn, [mem] */
+            } else {
+                int xm = load_xfp(n->in1, 1);
+                rex(false, xn, 0, xm); eb(0x0F); eb(0x2E); modrm_rr(xn, xm);
+            }
             eb(0x0F); eb((uint8_t)(0x80 + x64_fp_cc(n->aux)));
             add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
             break;

@@ -31,6 +31,20 @@ flowchart LR
 | `src/c_decl.c` | Declaration parsing, type layout, typedefs, enums, and function parameter metadata. |
 | `src/c_synth.c` | Translation-unit orchestration, symbol resolution, escape analysis, and expression and statement lowering into IR. |
 | `src/opt.c` | 3-pass optimizer: copy bypass, constant folding, unsigned pow2 & odd-multiplier (`*3/*5/*9`) strength reduction, immediate ALU, fused compare-branch/MUX, memory base+offset folding, int+FP DSP slice fusion, and backwards DCE. |
+
+The front end lowers two shapes that used to be the optimiser's problem:
+
+- **`switch` dispatch** (`c_synth.c`): the case pre-scan collects coerced
+  comparison keys; pairwise-disjoint intervals lower to a binary-search
+  compare tree (O(log n) compares executed), everything else keeps the linear
+  chain with first-match semantics. No new IR — the tree is ordinary
+  `OP_CMP`/`OP_BR*` nodes, so every backend and the optimiser see the same
+  shape.
+- **Bulk memory**: struct copies and local aggregate zero-fill above 64 bytes
+  become a single `OP_MEM_BLOCK` node, lowered by the native backends to a
+  register loop (`ldp/stp` on ARM64, `rep movsq`/`stosq` on x86-64, `ld/sd` on
+  RV64). This keeps big local aggregates inside the 64K-node ceiling; small
+  copies stay unrolled so load-CSE and store-to-load forwarding still work.
 | `src/pnr.c` | ISA-parameterized Dual-Bank Linear-Scan allocator: pins integer & FP Flip-Flops with swap safety, coalesces single-use ALU destinations into Flip-Flops, and spills cross-call wires. |
 | `src/bitstream_arm64.c` | Direct 32-bit AArch64 encoder with native `d8..d31`/`s8..s31` FP ops, exact-width loads/stores, `madd`/`fmadd`/`csel`/`fcsel`, and Darwin stack-varargs / Linux AAPCS64 FFI. |
 | `src/bitstream_x64.c` | Direct SysV AMD64 encoder with `rbx, r12..r15` int Flip-Flops, leaf-core `xmm4..xmm11` FP Flip-Flops, `movapd` full-reg FP moves, `lea` shifted-adds, `cmovcc` MUX, conflict-free call staging, and `al = #xmm` varargs. |
@@ -170,6 +184,7 @@ because PnR assigns physical registers per slot after all functions are synthesi
 | Netlist nodes | 65,534 | per translation unit; wire indices are `uint16_t`, so this is not a tunable constant (see below) |
 | **Scalar variables per function** | **512** | cumulative across all blocks of the function, including one per `case` body that declares locals |
 | Cases per `switch` | 512 | exceeding it is diagnosed, never truncated |
+| Case intervals in the decision tree | 4,096 | beyond that the dispatch falls back to the linear compare chain |
 | Functions | 1,024 | per translation unit |
 | Globals / externs / typedefs | 1,024 each | per translation unit |
 | Structs | 256 | per translation unit |

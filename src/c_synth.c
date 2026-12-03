@@ -117,6 +117,23 @@ static SwitchLabel s_switch_labels[MAX_LABELS];
 static uint32_t s_switch_label_count;
 static SwitchBody *s_switch_body;
 
+/* Binary-search dispatch for `switch`. The pre-scan collects case intervals;
+ * when they are pairwise disjoint and few enough, a decision tree replaces the
+ * linear compare chain: O(log n) compares executed instead of O(n). Case
+ * constants are stored as *comparison keys* -- the 64-bit value the emitted
+ * OP_CMP against the (coerced) switch value actually sees -- so sorting,
+ * splitting and emitting all use one representation. */
+#define CF_SWITCH_MAX_TREE_CASES 4096
+
+typedef struct {
+    uint64_t lo, hi;    /* inclusive interval in key space */
+    uint32_t seq;       /* source order, for a stable sort */
+    uint32_t label;
+} SwitchCase;
+
+static SwitchCase s_switch_cases[CF_SWITCH_MAX_TREE_CASES];
+static SwitchCase s_switch_sorted[CF_SWITCH_MAX_TREE_CASES];
+
 /* Per-function user goto labels */
 static UserLabel *s_user_lbls;
 static uint32_t  s_user_lbl_capacity;
@@ -941,6 +958,14 @@ static LVal member_lval(const StructField *field, uint16_t base) {
 }
 
 static void emit_struct_copy(uint16_t dst_addr, uint16_t src_addr, uint32_t bytes) {
+    if (dst_addr == src_addr) return;   /* self-assignment: nothing to move */
+    /* Small copies stay unrolled so store-to-load forwarding and the load-CSE
+     * passes keep seeing plain MEM_LD/MEM_ST; anything bigger becomes one
+     * block node, which the backends lower to a tight register loop. */
+    if (cf_bulk_mem_ok() && bytes > 64) {
+        emit_node(OP_MEM_BLOCK, 0, 0, dst_addr, src_addr, WIRE_NONE, (int32_t)bytes);
+        return;
+    }
     if (cf_batches_object_ir() && bytes > 4) {
         emit_node(OP_MEM_BLOCK, 0, 0, dst_addr, src_addr, WIRE_NONE, (int32_t)bytes);
         return;
@@ -2918,6 +2943,10 @@ static uint32_t parse_glob_init_into(uint32_t data_off, CType *ty, bool standalo
 static void emit_zero_stack_bytes(uint32_t stack_off, uint32_t sz) {
     uint16_t base = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
                               WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)stack_off);
+    if (cf_bulk_mem_ok() && sz > 64) {
+        emit_node(OP_MEM_BLOCK, 0, 0, base, WIRE_NONE, WIRE_NONE, (int32_t)sz);
+        return;
+    }
     if (cf_batches_object_ir() && sz > 4) {
         emit_node(OP_MEM_BLOCK, 0, 0, base, WIRE_NONE, WIRE_NONE, (int32_t)sz);
         return;
@@ -5094,6 +5123,82 @@ static CfStr asm_string(void) {
 
 #include "c_inline_asm.inc"
 
+/* The key of a case constant is exactly the wire value the dispatch compares:
+ * narrow types truncate (the coerced constant goes through the SXT/UXT
+ * extension ops), 64-bit types keep all bits. The key is stored *biased*:
+ * signed values have their sign bit flipped so the whole uint64 space sorts
+ * in value order and every comparison (sort, dedupe, overlap) can be plain
+ * unsigned. switch_case_plain() undoes the bias for emission. */
+#define CF_SWITCH_KEY_BIAS UINT64_C(0x8000000000000000)
+
+static uint64_t switch_case_key(int64_t value, CType type, bool is_unsigned) {
+    uint64_t key;
+    switch (type.base) {
+    case TY_BOOL: key = value != 0; break;
+    case TY_U8:   key = (uint8_t)value; break;
+    case TY_I8:   key = (uint64_t)(int64_t)(int8_t)value; break;
+    case TY_U16:  key = (uint16_t)value; break;
+    case TY_I16:  key = (uint64_t)(int64_t)(int16_t)value; break;
+    case TY_U32:  key = (uint32_t)value; break;
+    case TY_I32:  key = (uint64_t)(int64_t)(int32_t)value; break;
+    default:      key = (uint64_t)value; break;
+    }
+    return is_unsigned ? key : key ^ CF_SWITCH_KEY_BIAS;
+}
+
+static int64_t switch_case_plain(uint64_t key, bool is_unsigned) {
+    return is_unsigned ? (int64_t)key : (int64_t)(key ^ CF_SWITCH_KEY_BIAS);
+}
+
+static int switch_case_cmp(const void *a, const void *b) {
+    const SwitchCase *x = (const SwitchCase *)a, *y = (const SwitchCase *)b;
+    if (x->lo != y->lo) return x->lo < y->lo ? -1 : 1;
+    return x->seq < y->seq ? -1 : 1;
+}
+
+/* One sorted interval as a leaf: EQ for singletons, the two-compare range
+ * check otherwise. Both fall through to the default label on a miss. */
+static void emit_switch_tree_leaf(const SwitchCase *c, uint16_t value, CType type,
+                                  bool is_unsigned, uint32_t default_label) {
+    uint16_t lo = coerce_wire(emit_const_int(switch_case_plain(c->lo, is_unsigned)),
+                              make_type(TY_I64), type);
+    uint16_t cmp;
+    if (c->lo == c->hi) {
+        cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, value, lo, WIRE_NONE, 0);
+    } else {
+        uint16_t hi = coerce_wire(emit_const_int(switch_case_plain(c->hi, is_unsigned)),
+                                  make_type(TY_I64), type);
+        cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, is_unsigned ? CC_HS : CC_GE, value, lo, WIRE_NONE, 0);
+        uint16_t upper = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, is_unsigned ? CC_LS : CC_LE,
+                                   value, hi, WIRE_NONE, 0);
+        cmp = emit_node(OP_AND, FLAG_PURE | FLAG_BOOL, 0, cmp, upper, WIRE_NONE, 0);
+    }
+    emit_node(OP_BRNZ, 0, 0, cmp, WIRE_NONE, WIRE_NONE, (int32_t)c->label);
+    emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)default_label);
+}
+
+/* Emit [lo..hi] of the sorted, pairwise-disjoint interval array. The right
+ * half falls through; the left half is behind a label. Splits compare against
+ * the first key of the right half, so `value < split` proves the left half is
+ * the only place the value can match. */
+static void emit_switch_tree(uint32_t lo, uint32_t hi, uint16_t value, CType type,
+                             bool is_unsigned, uint32_t default_label) {
+    if (lo == hi) {
+        emit_switch_tree_leaf(&s_switch_sorted[lo], value, type, is_unsigned, default_label);
+        return;
+    }
+    uint32_t m = lo + (hi - lo + 1) / 2;
+    uint16_t split = coerce_wire(emit_const_int(switch_case_plain(s_switch_sorted[m].lo, is_unsigned)),
+                                 make_type(TY_I64), type);
+    uint16_t ge = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, is_unsigned ? CC_HS : CC_GE,
+                            value, split, WIRE_NONE, 0);
+    uint32_t left_lbl = alloc_label();
+    emit_node(OP_BRZ, 0, 0, ge, WIRE_NONE, WIRE_NONE, (int32_t)left_lbl);
+    emit_switch_tree(m, hi, value, type, is_unsigned, default_label);
+    emit_label(left_lbl);
+    emit_switch_tree(lo, m - 1, value, type, is_unsigned, default_label);
+}
+
 static void synth_stmt(void) {
     synth_stmt_value(NULL);
 }
@@ -6385,9 +6490,15 @@ static void synth_stmt_value(ExprVal *value) {
         flush_and_invalidate_flops();
         uint32_t end_label = alloc_label(), default_label = end_label;
         uint32_t first = s_switch_label_count;
+        bool is_unsigned = ty_is_unsigned(type);
 
         /* Case labels belong to this switch even inside blocks or if arms.
-         * Skip the bodies of nested switches. Emit dispatch before the body. */
+         * Skip the bodies of nested switches. The pre-scan collects the case
+         * intervals; dispatch IR is emitted after it, so the collector can
+         * sort before deciding between the decision tree and the linear
+         * compare chain. */
+        uint32_t n_cases = 0;
+        bool case_overflow = false;
         int depth = 1;
         for (uint32_t p = cf_token_pos; depth && g_cf.tokens[p].kind != TOK_EOF;) {
             uint16_t tk = g_cf.tokens[p].kind;
@@ -6401,21 +6512,19 @@ static void synth_stmt_value(ExprVal *value) {
                 uint32_t label = alloc_label();
                 cf_token_pos = p + 1;
                 if (tk == TOK_KW_CASE) {
-                    uint16_t constant = emit_const_int(cf_parse_const_expr());
-                    constant = coerce_wire(constant, make_type(TY_I64), type);
-                    bool range = peek_kind() == TOK_ELLIPSIS;
-                    bool is_unsigned = ty_is_unsigned(type);
-                    uint8_t cc = range ? (is_unsigned ? CC_HS : CC_GE) : CC_EQ;
-                    uint16_t cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, cc, value, constant, WIRE_NONE, 0);
-                    if (range) {
+                    uint64_t lo = switch_case_key(cf_parse_const_expr(), type, is_unsigned);
+                    uint64_t hi = lo;
+                    if (peek_kind() == TOK_ELLIPSIS) {
                         cf_token_pos++;
-                        uint16_t end = emit_const_int(cf_parse_const_expr());
-                        end = coerce_wire(end, make_type(TY_I64), type);
-                        uint8_t upper_cc = is_unsigned ? CC_LS : CC_LE;
-                        uint16_t upper = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, upper_cc, value, end, WIRE_NONE, 0);
-                        cmp = emit_node(OP_AND, FLAG_PURE | FLAG_BOOL, 0, cmp, upper, WIRE_NONE, 0);
+                        hi = switch_case_key(cf_parse_const_expr(), type, is_unsigned);
                     }
-                    emit_node(OP_BRNZ, 0, 0, cmp, WIRE_NONE, WIRE_NONE, (int32_t)label);
+                    if (n_cases < CF_SWITCH_MAX_TREE_CASES) {
+                        uint32_t seq = n_cases;
+                        s_switch_cases[seq] = (SwitchCase){lo, hi, seq, label};
+                        n_cases = seq + 1;
+                    } else {
+                        case_overflow = true;
+                    }
                 } else {
                     if (default_label != end_label) cf_die((int)cur_line(), "duplicate default label");
                     default_label = label;
@@ -6429,7 +6538,104 @@ static void synth_stmt_value(ExprVal *value) {
                 p++;
             }
         }
-        emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)default_label);
+
+        /* The decision tree needs pairwise-disjoint intervals: sorted, a
+         * split on the first key of the right half must prove which half can
+         * hold the value. Overlapping ranges (or duplicate constants with
+         * distinct labels) fall back to the linear chain, which keeps the
+         * first-match-in-source-order behaviour. Identical duplicate
+         * singletons are dropped instead: the earliest label wins there too,
+         * and dropping keeps common `case X: case X:` noise on the fast path. */
+        bool use_tree = n_cases > 0 && !case_overflow;
+        if (use_tree) {
+            memcpy(s_switch_sorted, s_switch_cases, n_cases * sizeof(*s_switch_sorted));
+            qsort(s_switch_sorted, n_cases, sizeof(*s_switch_sorted), switch_case_cmp);
+            uint32_t kept = 0;
+            for (uint32_t i = 0; i < n_cases; i++) {
+                if (kept && s_switch_sorted[kept - 1].lo == s_switch_sorted[i].lo &&
+                    s_switch_sorted[kept - 1].hi == s_switch_sorted[i].hi)
+                    continue;   /* identical duplicate: first label wins */
+                if (kept && s_switch_sorted[kept - 1].hi >= s_switch_sorted[i].lo) {
+                    use_tree = false;   /* overlapping intervals */
+                    break;
+                }
+                s_switch_sorted[kept++] = s_switch_sorted[i];
+            }
+            /* Only adopt the compacted count when the whole array is usable;
+             * on overlap the source-order fallback still needs every case. */
+            if (use_tree) n_cases = kept;
+        }
+
+        if (use_tree) {
+            emit_switch_tree(0, n_cases - 1, value, type, is_unsigned, default_label);
+        } else if (case_overflow) {
+            /* More cases than the tree table holds: rewind and emit the
+             * linear chain from the tokens, exactly as before. Labels and
+             * table entries from the first pass are discarded unused. */
+            s_switch_label_count = first;
+            default_label = end_label;
+            cf_token_pos = body;
+            for (uint32_t p = cf_token_pos, depth2 = 1;
+                 depth2 && g_cf.tokens[p].kind != TOK_EOF;) {
+                uint16_t tk = g_cf.tokens[p].kind;
+                if (tk == TOK_KW_SWITCH) {
+                    uint32_t close = paren_group_close(p + 1);
+                    p = skip_for_body_stmt(close + 1);
+                } else if (tk == TOK_KW_CASE || tk == TOK_KW_DEFAULT) {
+                    uint32_t label = alloc_label();
+                    cf_token_pos = p + 1;
+                    if (tk == TOK_KW_CASE) {
+                        uint16_t constant = emit_const_int(cf_parse_const_expr());
+                        constant = coerce_wire(constant, make_type(TY_I64), type);
+                        bool range = peek_kind() == TOK_ELLIPSIS;
+                        uint8_t cc = range ? (is_unsigned ? CC_HS : CC_GE) : CC_EQ;
+                        uint16_t cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, cc,
+                                                 value, constant, WIRE_NONE, 0);
+                        if (range) {
+                            cf_token_pos++;
+                            uint16_t end = emit_const_int(cf_parse_const_expr());
+                            end = coerce_wire(end, make_type(TY_I64), type);
+                            uint8_t upper_cc = is_unsigned ? CC_LS : CC_LE;
+                            uint16_t upper = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL,
+                                                       upper_cc, value, end, WIRE_NONE, 0);
+                            cmp = emit_node(OP_AND, FLAG_PURE | FLAG_BOOL, 0, cmp, upper, WIRE_NONE, 0);
+                        }
+                        emit_node(OP_BRNZ, 0, 0, cmp, WIRE_NONE, WIRE_NONE, (int32_t)label);
+                    } else {
+                        if (default_label != end_label) cf_die((int)cur_line(), "duplicate default label");
+                        default_label = label;
+                    }
+                    expect_tok(TOK_COLON, "':' after switch label");
+                    s_switch_labels[s_switch_label_count++] = (SwitchLabel){p, cf_token_pos, label};
+                    p = cf_token_pos;
+                } else {
+                    if (tk == TOK_LBRACE) depth2++;
+                    if (tk == TOK_RBRACE) depth2--;
+                    p++;
+                }
+            }
+            emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)default_label);
+        } else {
+            /* Overlapping intervals in source order: the linear chain is the
+             * only form that keeps first-match semantics. */
+            for (uint32_t i = 0; i < n_cases; i++) {
+                const SwitchCase *c = &s_switch_cases[i];
+                uint16_t lo = coerce_wire(emit_const_int(switch_case_plain(c->lo, is_unsigned)),
+                                          make_type(TY_I64), type);
+                bool range = c->lo != c->hi;
+                uint8_t cc = range ? (is_unsigned ? CC_HS : CC_GE) : CC_EQ;
+                uint16_t cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, cc, value, lo, WIRE_NONE, 0);
+                if (range) {
+                    uint16_t hi = coerce_wire(emit_const_int(switch_case_plain(c->hi, is_unsigned)),
+                                              make_type(TY_I64), type);
+                    uint16_t upper = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL,
+                                               is_unsigned ? CC_LS : CC_LE, value, hi, WIRE_NONE, 0);
+                    cmp = emit_node(OP_AND, FLAG_PURE | FLAG_BOOL, 0, cmp, upper, WIRE_NONE, 0);
+                }
+                emit_node(OP_BRNZ, 0, 0, cmp, WIRE_NONE, WIRE_NONE, (int32_t)c->label);
+            }
+            emit_node(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)default_label);
+        }
 
         SwitchBody labels = {first, s_switch_label_count};
         SwitchBody *outer = s_switch_body;

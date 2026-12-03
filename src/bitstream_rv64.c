@@ -1282,6 +1282,47 @@ static void emit_one_core_rv64(IPCore *core) {
             store_int_dst(n, rd);
             break;
         }
+        case OP_MEM_BLOCK: {
+            /* Bulk zero/copy as a register loop over a0..a2: argument
+             * registers are dead after the prologue (parameters were moved to
+             * Flip-Flops) and PnR never assigns them, so the loop cannot
+             * clobber a live wire. Tails under 16 bytes stay unrolled. */
+            bool copy = n->in1 != WIRE_NONE;
+            uint32_t size = (uint32_t)n->imm;
+            if (!size) break;
+            uint32_t dest = load_int_op(n->in0, RV_T0);
+            uint32_t source = copy ? load_int_op(n->in1, RV_T1) : 0;
+            uint32_t dst = RV_A0, src = RV_A0 + 1, cnt = RV_A0 + 2;
+            uint32_t iters = size >> 4, tail = size & 15u, head = 0;
+            if (iters) {
+                rv_mv(dst, dest);                          /* a0 = dst cursor */
+                if (copy) rv_mv(src, source);              /* a1 = src cursor */
+                rv_mov_imm64(cnt, iters);                   /* a2 = count */
+                uint32_t lbl = cf_new_label(0);
+                s_lbl_off[lbl] = s_off;
+                if (copy) {
+                    rv_ld(RV_T0, src, 0);                   /* ld  t0, 0(a1) */
+                    rv_sd(RV_T0, dst, 0);                   /* sd  t0, 0(a0) */
+                    rv_addi(src, src, 8);                   /* addi a1, a1, 8 */
+                } else {
+                    rv_sd(RV_ZERO, dst, 0);                 /* sd  zero, 0(a0) */
+                }
+                rv_addi(dst, dst, 8);                       /* addi a0, a0, 8 */
+                rv_addi(cnt, cnt, -1);                      /* addi a2, a2, -1 */
+                rv_emit_cond_br(1u, cnt, RV_ZERO, lbl);     /* bne a2, zero, loop */
+                head = iters << 4;
+            }
+            for (uint32_t off = 0; off < tail;) {
+                uint32_t left = tail - off;
+                unsigned width = left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
+                uint8_t kind = width == 8 ? MEM_I64 : width == 4 ? MEM_U32 : width == 2 ? MEM_U16 : MEM_U8;
+                int32_t pos = (int32_t)(head + off);
+                if (copy) emit_rv_mem_op(false, kind, RV_T0, source, WIRE_NONE, 0, pos);
+                emit_rv_mem_op(true, kind, copy ? RV_T0 : RV_ZERO, dest, WIRE_NONE, 0, pos);
+                off += width;
+            }
+            break;
+        }
         case OP_MEM_LD: {
             uint32_t base = load_int_op(n->in0, RV_T0);
             uint8_t mk = MEM_AUX_KIND(n->aux);
