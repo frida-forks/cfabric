@@ -87,7 +87,12 @@ static uint16_t s_local_buckets[MAX_LOCAL_BINDINGS];
 static uint32_t s_indexed_locals;
 static CfStr    s_local_names[MAX_LOCAL_BINDINGS];
 static LocalVar s_locals[MAX_LOCAL_BINDINGS];
+/* Scope id for each binding, so a redeclaration can be told apart from a legal
+ * shadowing declaration in an inner block. */
+static uint32_t s_local_scope[MAX_LOCAL_BINDINGS];
 static uint32_t s_local_count;
+static uint32_t s_scope_next;
+static uint32_t s_scope_current;
 static CfStr    s_escaped_names[MAX_LOCAL_BINDINGS];
 /* Reuse the table between bodies without clearing every bucket on small C. */
 #define ESCAPED_BUCKETS (2u * MAX_LOCAL_BINDINGS)
@@ -253,6 +258,17 @@ void cf_synth_add_enum(CfStr name, int64_t value) {
     s_enum_values[s_enum_count++] = value;
 }
 
+uint32_t cf_synth_enum_mark(void) {
+    return s_enum_count;
+}
+
+bool cf_synth_enum_defined_since(uint32_t mark, CfStr name) {
+    const SymIndex *ix = &s_symbols[SYM_ENUM];
+    for (uint32_t id = mark; id < s_enum_count; id++)
+        if (cf_str_eq(ix->entries[id].name, name)) return true;
+    return false;
+}
+
 static int find_symbol_in_bucket(SymKind kind, CfStr name, uint32_t bucket) {
     const SymIndex *ix = &s_symbols[kind];
     int found = -1;
@@ -318,7 +334,16 @@ static LocalVar *push_local(CfStr name) {
     if (s_indexed_locals > s_local_count) sync_local_index(s_local_count);
     uint32_t id = s_local_count++;
     s_local_names[id] = name;
+    s_local_scope[id] = s_scope_current;
     return &s_locals[id];
+}
+
+/* A declaration is a redefinition only when the visible binding of that name
+ * lives in the current block.  Bindings from an enclosing block may be
+ * shadowed (C99 6.2.1). */
+static bool local_redefined_in_scope(CfStr name) {
+    int li = cf_synth_find_local(name);
+    return li >= 0 && s_local_scope[li] == s_scope_current;
 }
 
 int cf_synth_find_local(CfStr name) {
@@ -794,6 +819,12 @@ static ExprVal synth_unary(void);
 static void    synth_stmt(void);
 static void    synth_stmt_value(ExprVal *value);
 static void    synth_block(ExprVal *value);
+/* The function body shares its scope with the parameters; nested blocks do
+ * not. */
+static void    synth_block_in_scope(ExprVal *value, bool same_scope);
+static bool    fn_signature_matches(CType old_ret, uint8_t old_np, uint32_t old_off,
+                                    bool old_va, CType new_ret, uint8_t new_np,
+                                    uint32_t new_off, bool new_va);
 static uint32_t reserve_local_storage(CType type, uint8_t requested);
 static uint32_t parse_label_address(void);
 static uint16_t lval_address(LVal lv);
@@ -3400,7 +3431,8 @@ static void add_local_var(CfStr name, CType ty, bool has_init, uint8_t alignment
  * name load/store at the object's real type. */
 static void register_extern_var(CfStr name, CType ty, DeclAttributes attrs) {
     int eid = cf_synth_find_symbol(SYM_EXTERN, name);
-    if (eid < 0) {
+    bool seen = eid >= 0;
+    if (!seen) {
         if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
         eid = (int)g_cf.extern_count++;
         memset(&g_cf.externs[eid], 0, sizeof(g_cf.externs[eid]));
@@ -3409,6 +3441,13 @@ static void register_extern_var(CfStr name, CType ty, DeclAttributes attrs) {
     }
     ExternFn *symbol = &g_cf.externs[eid];
     int gid = cf_synth_find_symbol(SYM_GLOBAL, name);
+    if (seen && !symbol->is_var)
+        cf_die((int)cur_line(), "redefinition of '%.*s' as a different kind of symbol",
+               CF_STR_FMT(name));
+    /* Virtual-header declarations are deliberately overridable, so only a
+     * real object definition is checked for a conflicting type. */
+    if (gid >= 0 && !cf_type_compatible(g_cf.globals[gid].type, ty))
+        cf_die((int)cur_line(), "conflicting types for '%.*s'", CF_STR_FMT(name));
     if ((symbol->is_var && symbol->thread_local != attrs.thread_local) ||
         (gid >= 0 && g_cf.globals[gid].thread_local != attrs.thread_local))
         cf_die((int)cur_line(), "conflicting thread storage for '%.*s'", CF_STR_FMT(name));
@@ -3499,6 +3538,10 @@ static void synth_local_decl(void) {
             }
             cf_parse_array_dimensions(&ty, false);
         }
+        /* A binding declared in this block may not be declared again;
+         * a binding from an enclosing block may be shadowed. */
+        if (local_redefined_in_scope(name))
+            cf_die((int)cur_line(), "redefinition of '%.*s'", CF_STR_FMT(name));
         parse_attributes(&attrs);
         if (attrs.packed)
             cf_die((int)cur_line(), "packed attribute must be applied to a struct, union or field");
@@ -3540,9 +3583,11 @@ static void synth_local_decl(void) {
     expect_tok(TOK_SEMI, "';' after declaration");
 }
 
-static void synth_block(ExprVal *value) {
+static void synth_block_in_scope(ExprVal *value, bool same_scope) {
     expect_tok(TOK_LBRACE, "'{'");
     uint32_t prev_locals = s_local_count;
+    uint32_t prev_scope = s_scope_current;
+    if (!same_scope) s_scope_current = ++s_scope_next;
     ExprVal empty = {WIRE_NONE, make_type(TY_VOID)};
     if (value) *value = empty;
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
@@ -3558,6 +3603,11 @@ static void synth_block(ExprVal *value) {
     expect_tok(TOK_RBRACE, "'}'");
     flush_dirty_flops();
     s_local_count = prev_locals;
+    s_scope_current = prev_scope;
+}
+
+static void synth_block(ExprVal *value) {
+    synth_block_in_scope(value, false);
 }
 
 /* ============================================================================
@@ -4447,6 +4497,8 @@ static void synth_parallel_sites(void) {
         core->num_fp_flops    = 0;
         core->local_mem_bytes = 0;
         s_local_count    = 0;
+        s_scope_next     = 0;
+        s_scope_current  = 0;
         s_loop_sp        = 0;
         s_user_lbl_count = s_user_lbl_highwater = 0;
         for (uint32_t i = 0; i < MAX_LOCALS; i++) {
@@ -5626,7 +5678,13 @@ static void synth_stmt_value(ExprVal *value) {
         if (peek_kind() == TOK_SEMI) {
             cf_token_pos++;
         } else if (cf_is_type_start(cf_token_pos)) {
+            /* The iteration statement is its own scope: `int i;` followed by
+             * `for (int i = ...)` is legal shadowing.  The body block gets a
+             * nested scope of its own from synth_block(). */
+            uint32_t outer_scope = s_scope_current;
+            s_scope_current = ++s_scope_next;
             synth_local_decl();
+            s_scope_current = outer_scope;
         } else {
             synth_expr();
             expect_tok(TOK_SEMI, "';' in for init");
@@ -7195,6 +7253,7 @@ static void reset_synthesis(void) {
     s_static_literal_count = 0;
     s_cur_core = NULL;
     s_local_count = s_user_lbl_count = s_user_lbl_highwater = 0;
+    s_scope_next = s_scope_current = 0;
     s_static_local_seq = 0;
     cf_token_pos              = 0;
 
@@ -7224,14 +7283,36 @@ static uint32_t parse_function_asm_label(void) {
     return label;
 }
 
+/* C99 6.7.5.3: repeated declarations must agree.  An empty parameter list
+ * (num_params == 0) is unspecified, so it does not constrain the arity. */
+static bool fn_signature_matches(CType old_ret, uint8_t old_np, uint32_t old_off, bool old_va,
+                                 CType new_ret, uint8_t new_np, uint32_t new_off, bool new_va) {
+    if (!cf_type_compatible(old_ret, new_ret)) return false;
+    if (old_va != new_va) return false;
+    if (old_np && new_np) {
+        if (old_np != new_np) return false;
+        for (uint8_t i = 0; i < old_np; i++)
+            if (!cf_type_compatible(g_cf.param_types[old_off + i],
+                                    g_cf.param_types[new_off + i]))
+                return false;
+    }
+    return true;
+}
+
 static void register_function_prototype(CfStr name, FnSig sig, DeclAttributes attrs, uint32_t label) {
     int eid = cf_synth_find_symbol(SYM_EXTERN, name);
     if (eid < 0) {
         if (g_cf.extern_count >= MAX_EXTERNS) cf_die((int)cur_line(), "too many externs");
         eid = (int)g_cf.extern_count++;
+        memset(&g_cf.externs[eid], 0, sizeof(g_cf.externs[eid]));
         sym_index_add(SYM_EXTERN, eid, name);
     }
     ExternFn *ef = &g_cf.externs[eid];
+    /* Virtual-header declarations may be redeclared with a user signature;
+     * only an object/function kind clash is invalid. */
+    if (ef->name[0] && ef->is_var)
+        cf_die((int)cur_line(), "redefinition of '%.*s' as a different kind of symbol",
+               CF_STR_FMT(name));
     uint8_t visibility = cf_merge_visibility(ef->visibility, attrs.visibility);
     bool no_inline = ef->no_inline || attrs.no_inline;
     bool weak = ef->weak || attrs.weak;
@@ -7272,6 +7353,8 @@ static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, 
         s_cur_core->local_mem_bytes = 0;
 
         s_local_count    = 0;
+        s_scope_next     = 0;
+        s_scope_current  = 0;
         s_loop_sp        = 0;
         s_user_lbl_count = s_user_lbl_highwater = 0;
         for (uint32_t i = 0; i < MAX_LOCALS; i++) {
@@ -7326,7 +7409,7 @@ static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, 
         }
 
         cf_token_pos = fb->body_tok;
-        synth_block(NULL);
+        synth_block_in_scope(NULL, true);   /* parameters share the body scope */
         flush_dirty_flops();
 
         for (uint32_t ul = 0; ul < s_user_lbl_count; ul++) {
@@ -7604,8 +7687,37 @@ void cf_synth_program(void) {
                 }
             } else if (peek_kind() == TOK_LBRACE) {
                 int cid = cf_synth_find_symbol(SYM_CORE, name);
-                bool internal = is_stat || (cid >= 0 && g_cf.cores[cid].is_static);
                 int eid = cf_synth_find_symbol(SYM_EXTERN, name);
+                if (cf_synth_find_symbol(SYM_GLOBAL, name) >= 0)
+                    cf_die((int)cur_line(), "redefinition of '%.*s' as a different kind of symbol",
+                           CF_STR_FMT(name));
+                if (cid >= 0) {
+                    IPCore *old = &g_cf.cores[cid];
+                    if (old->is_defined)
+                        cf_die((int)cur_line(), "redefinition of function '%.*s'", CF_STR_FMT(name));
+                    if (old->is_static != (is_stat ? 1 : 0))
+                        cf_die((int)cur_line(), "%s declaration of '%.*s' follows %s declaration",
+                               is_stat ? "static" : "non-static", CF_STR_FMT(name),
+                               is_stat ? "non-static" : "static");
+                    if (!fn_signature_matches(old->ret_type, old->num_params, old->param_offset,
+                                              old->is_variadic != 0, ty, nparams, sig.param_offset,
+                                              is_va != 0))
+                        cf_die((int)cur_line(), "conflicting types for '%.*s'", CF_STR_FMT(name));
+                }
+                if (eid >= 0) {
+                    ExternFn *ef = &g_cf.externs[eid];
+                    if (ef->is_var)
+                        cf_die((int)cur_line(), "redefinition of '%.*s' as a different kind of symbol",
+                               CF_STR_FMT(name));
+                    if (is_stat)
+                        cf_die((int)cur_line(), "static declaration of '%.*s' follows non-static declaration",
+                               CF_STR_FMT(name));
+                    if (!fn_signature_matches(ef->ret_type, ef->num_params, ef->param_offset,
+                                              ef->is_variadic != 0, ty, nparams, sig.param_offset,
+                                              is_va != 0))
+                        cf_die((int)cur_line(), "conflicting types for '%.*s'", CF_STR_FMT(name));
+                }
+                bool internal = is_stat || (cid >= 0 && g_cf.cores[cid].is_static);
                 if (eid >= 0 && g_cf.externs[eid].asm_label)
                     cf_die((int)cur_line(), "assembler label on a function definition is unsupported");
                 uint8_t visibility = cf_merge_visibility(eid >= 0 ? g_cf.externs[eid].visibility : 0,
@@ -7685,9 +7797,20 @@ void cf_synth_program(void) {
             uint32_t gi = g_cf.global_count++;
             GlobalVar *gv = &g_cf.globals[gi];
             memset(gv, 0, sizeof(*gv));
-            bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
-            int prior = object ? cf_synth_find_symbol(SYM_GLOBAL, name) : -1;
+            /* Repeated file-scope declarations are tentative definitions or
+             * redefinitions.  Resolve them through the symbol table in every
+             * output mode, not only the native-object writer. */
+            int prior = cf_synth_find_symbol(SYM_GLOBAL, name);
             int decl = cf_synth_find_symbol(SYM_EXTERN, name);
+            if (decl >= 0 && !g_cf.externs[decl].is_var)
+                cf_die((int)cur_line(), "redefinition of '%.*s' as a different kind of symbol",
+                       CF_STR_FMT(name));
+            /* An `extern` declaration before the first definition has external
+             * linkage; a later `static` definition of the same object would
+             * change it.  `static int g; extern int g;` stays legal. */
+            if (decl >= 0 && is_stat && prior < 0 && g_cf.externs[decl].is_var)
+                cf_die((int)cur_line(), "static declaration of '%.*s' follows non-static declaration",
+                       CF_STR_FMT(name));
             if ((decl >= 0 && g_cf.externs[decl].thread_local != attrs.thread_local) ||
                 (prior >= 0 && g_cf.globals[prior].thread_local != attrs.thread_local))
                 cf_die((int)cur_line(), "conflicting thread storage for '%.*s'", CF_STR_FMT(name));
@@ -7704,7 +7827,10 @@ void cf_synth_program(void) {
             sym_index_add(SYM_GLOBAL, gi, name);
             gv->is_static = is_stat ? 1 : 0;
             gv->has_init = peek_kind() == TOK_ASSIGN;
-            if (object && !gv->has_init && ty.is_array && !ty.array_len) ty.array_len = 1;
+            if (prior >= 0 && g_cf.globals[prior].is_static != gv->is_static)
+                cf_die((int)cur_line(), "%s declaration of '%s' follows %s declaration",
+                       gv->is_static ? "static" : "non-static", gv->name,
+                       gv->is_static ? "non-static" : "static");
 
             /* Parse optional initializer first if unsized array `int a[] = {1,2,3};` */
             uint32_t al = object_alignment(ty, attrs.alignment);
@@ -7717,13 +7843,26 @@ void cf_synth_program(void) {
             /* Publish the type before the initializer: an initializer may
              * refer to the object being defined (`&S_sfx[i]` inside S_sfx[]). */
             gv->type = ty;
+            CType storage_type = ty;
+            /* A tentative definition of an incomplete array has one element at
+             * the end of the translation unit; keep the declared type
+             * incomplete so a later complete declaration stays compatible. */
+            if (!gv->has_init && storage_type.is_array && !storage_type.array_len)
+                storage_type.array_len = 1;
             if (gv->has_init) {
                 cf_token_pos++;
                 gv->byte_size = parse_glob_init_into(gv->data_off, &ty, true);
             } else {
-                gv->byte_size = cf_type_size(ty);
+                gv->byte_size = cf_type_size(storage_type);
             }
             gv->type      = ty;
+            /* An initializer may complete a previously incomplete array type,
+             * so compare the finalized type with every earlier declaration. */
+            if (prior >= 0 && !cf_type_compatible(g_cf.globals[prior].type, ty))
+                cf_die((int)cur_line(), "redefinition of '%s' with a different type",
+                       gv->name);
+            if (decl >= 0 && !cf_type_compatible(g_cf.externs[decl].ret_type, ty))
+                cf_die((int)cur_line(), "conflicting types for '%s'", gv->name);
             if (gv->byte_size > DATA_ARENA_SIZE - g_cf.data_used)
                 cf_die((int)cur_line(), "global data arena overflow");
             g_cf.data_used += gv->byte_size;

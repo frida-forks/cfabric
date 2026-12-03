@@ -923,7 +923,6 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
                 "extern void qsort(void *, size_t, size_t, int (*)(const void *, const void *));\n"
                 "extern void *bsearch(const void *, const void *, size_t, size_t, int (*)(const void *, const void *));\n"
                 "extern int system(const char *);\n"
-                "extern int mkdir(const char *, unsigned int);\n"
             );
 #if defined(__APPLE__) || __GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 36)
             EMIT_DECLS(vdecl_stdlib_2, "extern uint32_t arc4random_uniform(uint32_t);\n");

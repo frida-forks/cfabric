@@ -146,6 +146,20 @@ void cf_decl_apply_dims(CType *ty, uint32_t length) {
     ty->array_len = length;
 }
 
+/* Compatibility of two declarations of the same object or parameter (C99
+ * 6.2.7).  An omitted array bound is completed by a later declaration and is
+ * therefore compatible with any bound. */
+bool cf_type_compatible(CType a, CType b) {
+    if (a.base != b.base || a.ptr_depth != b.ptr_depth ||
+        a.is_array != b.is_array || a.ptr_to_arr != b.ptr_to_arr ||
+        a.atomic_level != b.atomic_level || a.fn_sig != b.fn_sig)
+        return false;
+    if (!a.is_array) return true;
+    if (a.array_len && b.array_len && a.array_len != b.array_len) return false;
+    if (a.inner_shape == b.inner_shape) return true;
+    return cf_type_compatible(array_element(a), array_element(b));
+}
+
 uint32_t cf_type_align(CType t) {
     if (t.is_array && t.ptr_to_arr) return cf_ptr_size();   /* T(*)[N] is a pointer */
     if (t.is_array) {
@@ -515,6 +529,12 @@ FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names) {
                 }
             }
             parse_attributes(NULL);
+            if (names && name.len) {
+                for (uint8_t i = 0; i < sig.num_params; i++)
+                    if (names[i].len && cf_str_eq(names[i], name))
+                        cf_die((int)cur_line(), "redefinition of parameter '%.*s'",
+                               CF_STR_FMT(name));
+            }
             if (names) names[sig.num_params] = name;
             params[sig.num_params++] = pt;
             if (peek_kind() != TOK_COMMA) break;
@@ -634,6 +654,11 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
                              g_cf.tokens[cf_token_pos + 1].kind != TOK_RBRACE))
                 cf_die((int)cur_line(), "flexible array must be the last member of a struct with another named member");
             if (fname.len || ty_is_struct(ft)) have_named = true;
+            if (fname.len) {
+                for (uint16_t i = 0; i < sd->num_fields; i++)
+                    if (sd->fields[i].name.len && cf_str_eq(sd->fields[i].name, fname))
+                        cf_die((int)cur_line(), "duplicate member '%.*s'", CF_STR_FMT(fname));
+            }
             add_record_field(sd, (StructField){
                 .name = fname, .type = ft, .alignment = field.alignment, .packed = field.packed,
                 .bit_size = bit_size,
@@ -692,6 +717,7 @@ static void parse_struct_body(int sid, bool is_union, DeclAttributes attrs) {
 static void parse_enum_body(void) {
     expect_tok(TOK_LBRACE, "'{' in enum");
     int64_t next_val = 0;
+    uint32_t first_enumerator = cf_synth_enum_mark();
     while (peek_kind() != TOK_RBRACE && peek_kind() != TOK_EOF) {
         /* `true`, `false` and `NULL` are lexed as keywords, but C allows them
          * as ordinary identifiers -- real code does `enum { false, true }`
@@ -706,6 +732,8 @@ static void parse_enum_body(void) {
             cf_token_pos++;
             next_val = cf_parse_const_expr();
         }
+        if (cf_synth_enum_defined_since(first_enumerator, ename))
+            cf_die((int)cur_line(), "redefinition of enumerator '%.*s'", CF_STR_FMT(ename));
         cf_synth_add_enum(ename, next_val++);
         if (peek_kind() == TOK_COMMA) cf_token_pos++;
     }

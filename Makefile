@@ -148,6 +148,7 @@ test: all x64
 	python3 tests/test_hosted.py
 	python3 tests/test_boundaries.py
 	python3 tests/test_correctness_fixes.py
+	python3 tests/test_redeclarations.py
 	python3 tests/test_switch_dispatch.py
 	python3 tests/test_tooling.py
 	python3 tests/test_parallel.py
@@ -303,6 +304,7 @@ test-portable: all
 	python3 tests/run_tests.py
 	python3 tests/test_boundaries.py
 	python3 tests/test_correctness_fixes.py
+	python3 tests/test_redeclarations.py
 	python3 tests/test_switch_dispatch.py
 	python3 tests/test_2d_arrays.py
 	python3 tests/test_ffi_surface.py

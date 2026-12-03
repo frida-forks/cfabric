@@ -981,10 +981,6 @@ static const VirtualDeclToken vdecl_stdlib_tokens[] = {
     {1356, TOK_VIRTUAL_EXTERN, 6, 33, 31}, {1363, TOK_KW_INT, 3, 33, 0}, {1367, TOK_IDENT, 6, 33, 0},
     {0, TOK_LPAREN, 1, 33, 0}, {1374, TOK_KW_CONST, 5, 33, 0}, {1380, TOK_KW_CHAR, 4, 33, 0},
     {0, TOK_STAR, 1, 33, 0}, {0, TOK_RPAREN, 1, 33, 0}, {0, TOK_SEMI, 1, 33, 0},
-    {1389, TOK_VIRTUAL_EXTERN, 6, 34, 32}, {1396, TOK_KW_INT, 3, 34, 0}, {1400, TOK_IDENT, 5, 34, 0},
-    {0, TOK_LPAREN, 1, 34, 0}, {1406, TOK_KW_CONST, 5, 34, 0}, {1412, TOK_KW_CHAR, 4, 34, 0},
-    {0, TOK_STAR, 1, 34, 0}, {0, TOK_COMMA, 1, 34, 0}, {1420, TOK_KW_UNSIGNED, 8, 34, 0},
-    {1429, TOK_KW_INT, 3, 34, 0}, {0, TOK_RPAREN, 1, 34, 0}, {0, TOK_SEMI, 1, 34, 0},
 };
 static const VirtualPrototype vdecl_stdlib_prototypes[] = {
     {{TY_VOID, 1}, {{VTYPE_SIZE, 0}}, 3, 8, 1, 0},
@@ -1018,11 +1014,10 @@ static const VirtualPrototype vdecl_stdlib_prototypes[] = {
     {{TY_I32, 0}, {{TY_I32, 0}}, 2, 7, 1, 0},
     {{TY_I64, 0}, {{TY_I64, 0}}, 3, 9, 1, 0},
     {{TY_I32, 0}, {{TY_I8, 1}}, 2, 9, 1, 0},
-    {{TY_I32, 0}, {{TY_I8, 1}, {TY_U32, 0}}, 2, 12, 2, 0},
 };
 static const VirtualDeclBlock vdecl_stdlib = {
     vdecl_stdlib_tokens, vdecl_stdlib_prototypes,
-    sizeof(vdecl_stdlib_tokens) / sizeof(*vdecl_stdlib_tokens), 35,
+    sizeof(vdecl_stdlib_tokens) / sizeof(*vdecl_stdlib_tokens), 34,
 };
 
 static const VirtualDeclToken vdecl_stdlib_2_tokens[] = {

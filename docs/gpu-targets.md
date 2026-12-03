@@ -260,17 +260,18 @@ counter only when a new generation is observed.
 
 ## Verification boundary
 
-**Metal is validated end-to-end** (`make test-gpu` on Apple Silicon with the
-Metal Toolchain installed): emitted MSL compiles with `xcrun metal` and a
-generated kernel runs on the Apple GPU with the expected result. CUDA and HIP
-remain text- and failure-path-only here: their tests prove emission and clean
-failures but not execution. Before those two are used for real work:
+**Metal and HIP are validated end-to-end** (see above; `make test-gpu` on Apple
+Silicon with the Metal Toolchain installed, and the HIP `hiprtc` runs on the
+AMD `gfx1036` iGPU): emitted code compiles with the vendor toolchain and a
+generated kernel runs on the device with the expected result. CUDA remains
+text- and failure-path-only here: its tests prove emission and clean failures
+but not execution. Before CUDA is used for real work:
 
-1. Assemble the PTX with `ptxas` and compile the HIP C with `hipcc`.
-2. Run the differential corpus on an NVIDIA GPU and an AMD GPU and compare
-   against the CPU JIT (use a tolerance for floating point: GPU FMA contraction
-   can change exact bits).
-3. Add those runs to a CI runner that has CUDA/ROCm installed.
+1. Assemble the PTX with `ptxas`.
+2. Run the differential corpus on an NVIDIA GPU and compare against the CPU JIT
+   (use a tolerance for floating point: GPU FMA contraction can change exact
+   bits).
+3. Add that run to a CI runner that has CUDA installed.
 
 Known first-stage limitations: loops are not automatically mapped to threads
 (use `__cf_tid()` explicitly), the MSL pipeline is recompiled on every launch

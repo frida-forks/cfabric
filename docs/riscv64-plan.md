@@ -104,10 +104,10 @@ Also worth knowing (compiler limits, unrelated to RV64): up to 127
 parameters/arguments (`MAX_CALL_ARGS`; 8 integer + 8 FP live in registers, the
 rest spill to the stack), and the switch dispatch table holds at most 4096
 case intervals before falling back to the linear chain
-(`CF_SWITCH_MAX_TREE_CASES`). 2-D array subscripting, row-pointer parameters
-(`int (*m)[N]`) and pointer-to-array decay are fully supported
-(`tests/test_2d_arrays.py`); arrays with more than two dimensions and
-arrays-of-row-pointers (`int (*a[N])[M]`) are not. An un-declared libc call
+(`CF_SWITCH_MAX_TREE_CASES`). Multi-dimensional array subscripting, row-pointer
+parameters (`int (*m)[N]`) and pointer-to-array decay are fully supported
+(`tests/test_2d_arrays.py`, `tests/test_correctness_fixes.py`); arrays of
+row pointers (`int (*a[N])[M]`) are not. An un-declared libc call
 (no `#include`) is rejected with a diagnostic — implicit declarations cannot
 be lowered correctly on any target; kernel 16 pins the `stdlib.h` FFI surface.
 
@@ -153,7 +153,7 @@ From the repository root:
 make clean && make all                # zero warnings
 make test                             # macOS gate (includes the RV64 suite)
 make test-portable                    # Linux gate
-python3 tests/test_rv64_qemu.py       # 29-program smoke + 24-kernel differential
+python3 tests/test_rv64_qemu.py       # 30-program smoke + 24-kernel differential
 make bench-rv64                       # CFabric vs GCC vs Clang, bare-metal under QEMU
 ./cfabric --arch=rv64 --netlist --disasm -e 'int add(int a,int b){return a+b;}'
 ./cfabric --bare-metal --arch=rv64 -o /tmp/k.elf examples/cos_kernel_riscv64.c

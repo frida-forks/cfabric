@@ -53,6 +53,7 @@ jobs:
           python3 tests/test_switch_dispatch.py
           python3 tests/test_bulk_mem.py
           python3 tests/test_correctness_fixes.py
+          python3 tests/test_redeclarations.py
           python3 tests/test_boundaries.py
 
   # Portability gate.  The Linux paths in src/ are exercised here: the warning

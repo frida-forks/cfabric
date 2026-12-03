@@ -144,9 +144,10 @@ Implemented and exercised by `tests/test_xtensa_qemu.py`:
 
 1. **Encoder**: `make test-xtensa-enc` — every instruction vs the Espressif
    assembler (currently **89/89**, including the 16-bit `.n` forms).
-2. **Execution**: `make test-xtensa-qemu` — 13 C programs compiled to ELF32 and
-   booted under `qemu-system-xtensa -M sim`; the process exit code must match
-   the C return value. Covers constants, calls, recursion, loops, arrays
+2. **Execution**: `make test-xtensa-qemu` — 18 C programs compiled to ELF32 and
+   booted under `qemu-system-xtensa -M sim`, in both default and `--density`
+   modes; the process exit code must match the C return value. Covers
+   constants, calls, recursion, loops, arrays
    (indexed), char/short widths, shifts, `switch`, globals, local strings,
    signed/unsigned compares and `?:`.
 3. **ABI / IDF**: the next milestone; link against ESP-IDF's newlib under the

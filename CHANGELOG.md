@@ -35,6 +35,23 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Fixed
 
+- **Tentative definitions and redefinition diagnostics**: repeated file-scope
+  declarations were resolved only by the native-object writer, so in JIT mode
+  `int g; int g = 3;` read the zero-initialized tentative definition (`0`
+  instead of `3`). The replacement chain now applies in every output mode and
+  handles both orders, incomplete-array completion (`int a[]; int a[3];`) and
+  file-scope `static` objects. Redefinitions that C requires a diagnostic for
+  now fail instead of silently letting one declaration win: initialized
+  globals, incompatible global types, duplicate functions, conflicting
+  prototype/definition signatures, function/object kind clashes,
+  `static`/non-static linkage changes, duplicate locals and parameters,
+  duplicate struct/union members, and duplicate enumerators in one list.
+  Legal shadowing in nested blocks and in a loop body is unchanged. New
+  `tests/test_redeclarations.py` and `tests/programs/30_declarations.c`.
+- **`<stdlib.h>` no longer declares `mkdir`**: it belongs to `<sys/stat.h>`,
+  and the two declarations disagreed (`unsigned int` vs `mode_t`), so a
+  translation unit including both headers failed. `<sys/stat.h>` keeps the
+  correct `mode_t` prototype.
 - **Metal threadgroup sizing**: the single- and batched-launch paths chose one
   thread per threadgroup whenever the grid was not a multiple of 256;
   `dispatchThreads:` handles a partial last group, so the group size is now
