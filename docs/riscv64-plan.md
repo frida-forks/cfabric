@@ -95,16 +95,21 @@
 
 ## 4. Known deviations (pre-existing, **not** RV64 backend bugs)
 
-Both reproduce identically on ARM64 and x86-64, so the RV64 backend faithfully mirrors the existing compiler. The differential bodies deliberately avoid them; they are tracked here so nobody blames the new backend.
+Both items formerly listed here — `sizeof("string literal")` returning the
+pointer size, and a `goto` to a label at the tail of a `for` body — are fixed
+and covered by the differential suites (`tests/run_tests.py`,
+`tests/test_correctness_fixes.py`); they reproduce correctly on RV64 as well.
 
-1. **`sizeof("string literal")` returns 8**, i.e. the pointer size, instead of the array length (`printf("%zu", sizeof("abcde"))` → `8` on every target). Fix belongs in `c_synth.c` (give a string-literal expression an array type with its known length).
-2. **`goto` to a label at the tail of a `for` body miscompiles.**
-   ```c
-   for (int i = 0; i < 10; i++) { if (i == 2) goto skip; h += i; skip: h ^= i << 8; }
-   ```
-   `clang` → `0x12b`, CFabric (ARM64, x86-64 and RV64) → `0xb35`. Backward `goto` is fine. Looks like a block-ordering/CFG issue where the label lands on the loop latch.
-
-Also worth knowing (compiler limits, unrelated to RV64): at most 16 parameters/arguments, and `sizeof` of a string literal is wrong (item 1). 2-D array subscripting, row-pointer parameters (`int (*m)[N]`) and pointer-to-array decay are fully supported (`tests/test_2d_arrays.py`); arrays with more than two dimensions and arrays-of-row-pointers (`int (*a[N])[M]`) are not. An un-declared libc call (no `#include`) still compiles with a C89-style implicit `int fname()` signature and can crash at runtime — always include the header; kernel 16 pins the `stdlib.h` FFI surface (`getenv` used to be missing there and segfaulted).
+Also worth knowing (compiler limits, unrelated to RV64): up to 127
+parameters/arguments (`MAX_CALL_ARGS`; 8 integer + 8 FP live in registers, the
+rest spill to the stack), and the switch dispatch table holds at most 4096
+case intervals before falling back to the linear chain
+(`CF_SWITCH_MAX_TREE_CASES`). 2-D array subscripting, row-pointer parameters
+(`int (*m)[N]`) and pointer-to-array decay are fully supported
+(`tests/test_2d_arrays.py`); arrays with more than two dimensions and
+arrays-of-row-pointers (`int (*a[N])[M]`) are not. An un-declared libc call
+(no `#include`) is rejected with a diagnostic — implicit declarations cannot
+be lowered correctly on any target; kernel 16 pins the `stdlib.h` FFI surface.
 
 ## 5. Head-to-head comparison (verified)
 

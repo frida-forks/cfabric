@@ -1282,6 +1282,33 @@ static void emit_one_core_x64(IPCore *core) {
             break;
         }
 
+        case OP_MEM_BLOCK: {
+            /* Block zero/copy lowered once in the IR; here it becomes a rep
+             * string op. rep movs/stos clobber rdi (+rsi) and rcx/rax, which
+             * the linear-scan allocator may have handed to live wires, so
+             * save and restore them around the block. */
+            bool copy = n->in1 != WIRE_NONE;
+            uint32_t bytes = (uint32_t)n->imm;
+            if (!bytes) break;
+            eb(0x57); eb(0x56); eb(0x51); eb(0x50);      /* push rdi, rsi, rcx, rax */
+            x_mov_rr(7, load_xint(n->in0, X_RAX));       /* mov rdi, dst */
+            if (copy) x_mov_rr(6, load_xint(n->in1, X_RDX)); /* mov rsi, src */
+            eb(0xFC);                                    /* cld */
+            uint32_t qwords = bytes >> 3, tail = bytes & 7u;
+            if (qwords) {
+                eb(0xB9); e32(qwords);                   /* mov ecx, qwords */
+                if (copy) { eb(0xF3); rex_force(true, 0, 0, 0); eb(0xA5); } /* rep movsq */
+                else      { eb(0x31); modrm_rr(0, 0);    /* xor eax, eax */
+                            eb(0xF3); rex_force(true, 0, 0, 0); eb(0xAB); } /* rep stosq */
+            }
+            if (tail) {
+                eb(0xB9); e32(tail);                     /* mov ecx, tail */
+                eb(0xF3); eb(copy ? 0xA4 : 0xAA);        /* rep movsb / stosb */
+            }
+            eb(0x58); eb(0x59); eb(0x5E); eb(0x5F);      /* pop rax, rcx, rsi, rdi */
+            break;
+        }
+
         /* --- Control Flow --- */
         case OP_LABEL:
             if (i < (core->cold_start ? core->cold_start : core->end_node) &&

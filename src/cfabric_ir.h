@@ -778,6 +778,16 @@ static inline bool cf_batches_object_ir(void) {
     return (g_cf.cli_flags & CLI_HOSTED_OBJ) && g_cf.target_arch == ARCH_ARM64 && !g_cf.par_threads;
 }
 
+/* Bulk block memory (OP_MEM_BLOCK) is emitted on the three native codegen
+ * paths; the wasm, Verilog and GPU emitters have no case for it and keep the
+ * per-element unrolled form. */
+static inline bool cf_bulk_mem_ok(void) {
+    if (g_cf.cli_flags & (CLI_VERILOG | CLI_GPU_RUN | CLI_GPU_DUMP))
+        return false;
+    return g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64 ||
+           g_cf.target_arch == ARCH_RV64;
+}
+
 static inline uint32_t cf_global_definition(uint32_t id) {
     while (g_cf.globals[id].replacement) id = g_cf.globals[id].replacement - 1;
     return id;
