@@ -174,3 +174,62 @@ per-job state for lexing, parsing, optimization and emission. For comparison,
 the existing CPU linker notes estimate about 10 MB per host compiler worker,
 which would put 1,024 equally sized arenas at roughly 10 GB of state alone.
 [CFabric linker measurements](compile-parallelism.md#3-parallel---link)
+
+## Specializing repeated IR shapes
+
+Run the specialization sweep with:
+
+```sh
+make specialize-gpu-compile GPU_COMPILE_SAMPLES=31
+make specialize-gpu-compile GPU_COMPILE_SPECIALIZE_CASES=16384:64 GPU_COMPILE_SAMPLES=31
+```
+
+The harness detects identical opcode and operand graphs in real CFabric IR.
+It generates straight-line arithmetic once per shape, resolves copies to their
+source wires, and passes each function's literal values in packed columns.
+Batch sizes and buffer offsets are dispatch arguments, so a warm shader for a
+shape can accept different batch sizes. The CPU comparison uses the same
+arithmetic and layout, compiled to ARM64 by CFabric.
+
+The **all** mode returns every distinct computed constant. The **frontier**
+mode returns the computed constants that feed still-dynamic nodes. Metal can
+keep the other intermediate values in registers. For each mode the harness
+checks the results against the generic CPU folding loop. It poisons the
+stored results before a validation dispatch to confirm the GPU writes them.
+For the frontier, it also imports the GPU output, emits native code, and
+executes every generated function on two inputs.
+
+Median warm times in microseconds on the M1 Max, with 31 samples per row:
+
+| Functions × statements | Output | Generic CPU pool | Specialized CPU pool | Metal device | Metal resident wall | Metal with copies |
+|---|---|---:|---:|---:|---:|---:|
+| 1,024 × 64 | All | 140 | 172 | 176 | 586 | 691 |
+| 1,024 × 64 | Frontier | 140 | 42 | 40 | 405 | 447 |
+| 4,096 × 64 | All | 414 | 844 | 125 | 544 | 1,093 |
+| 4,096 × 64 | Frontier | 414 | 164 | 60 | 412 | 574 |
+| 65,536 × 8 | All | 836 | 1,357 | 80 | 376 | 2,272 |
+| 65,536 × 8 | Frontier | 836 | 192 | 117 | 389 | 796 |
+| 16,384 × 64 | All | 1,456 | 4,309 | 223 | 677 | 3,498 |
+| 16,384 × 64 | Frontier | 1,456 | 567 | 164 | 552 | 1,333 |
+
+For the 65,536-function workload, the previous tuned interpreter took 360 µs
+on-device and 616 µs wall with resident buffers. Specialization cut the all
+mode to 80 µs on-device and 376 µs wall. Its packet shrank from 54.0 MB to
+24.6 MB, including 15.7 MB of results. Returning only the frontier reduced the
+packet to 9.4 MB, including 0.52 MB of results, and made the same specialized
+CPU work much cheaper as well.
+
+For a fresh batch in frontier mode, the CPU packs constants then runs its
+specialized pass. The Metal variant packs directly into the shared GPU buffer
+then dispatches. Including packing, the 65,536-function case took 2.83 ms on
+the CPU and 3.27 ms with Metal. The 16,384 × 64 case took 5.83 ms on the CPU
+and 5.98 ms with Metal. These timings start with pre-optimization IR and an
+existing shape plan. Building and emitting the plan took 2.80 ms and 5.14 ms,
+respectively, for those two frontier cases. The benchmark also reports the
+first Metal launch separately because shader compilation and cache state
+affect its cost.
+
+The strongest speedup is for recurring shapes with packed data already in
+shared storage. A compiler pipeline could amortize the plan across batches
+and produce the compact layout directly during synthesis. Actual builds with
+more varied IR and concurrent CPU work need separate measurements.

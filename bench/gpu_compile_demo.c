@@ -4,6 +4,7 @@
 #include "gpu_compile_fold.h"
 
 #include <dispatch/dispatch.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -415,6 +416,17 @@ static void verify_native(const SourceSlice *slice, unsigned steps) {
     }
 }
 
+static void emit_native_from_ir(void) {
+    cf_opt_netlist();
+    cf_pnr_allocate(ARCH_ARM64);
+    cf_fabric_write_enable();
+    cf_bitstream_emit_arm64();
+    cf_fabric_exec_enable();
+    cf_fabric_flush_icache(g_cf.jit_buf, g_cf.jit_len);
+}
+
+#include "gpu_compile_specialize.inc"
+
 static int64_t native_compile(const SourceSlice *slices, unsigned count, unsigned steps,
                               uint32_t capacity, void *scratch, NativeMode mode) {
     int64_t total = 0;
@@ -431,12 +443,7 @@ static int64_t native_compile(const SourceSlice *slices, unsigned count, unsigne
                 metal_fold(scratch, b.job_count, packet_size(b.job_count, b.node_count));
             else cpu_fold_parallel(&b);
             if (!apply_folds(&b)) fail("prepass produced no folds to import");
-            cf_opt_netlist();
-            cf_pnr_allocate(ARCH_ARM64);
-            cf_fabric_write_enable();
-            cf_bitstream_emit_arm64();
-            cf_fabric_exec_enable();
-            cf_fabric_flush_icache(g_cf.jit_buf, g_cf.jit_len);
+            emit_native_from_ir();
         }
         total += cf_now_ns() - start;
         verify_native(s, steps);
@@ -446,9 +453,11 @@ static int64_t native_compile(const SourceSlice *slices, unsigned count, unsigne
 
 int main(int argc, char **argv) {
     bool profile = argc == 5 && strcmp(argv[4], "--profile") == 0;
-    if (argc != 4 && !profile) fail("usage: gpu_compile_demo JOBS STEPS SAMPLES [--profile]");
-    unsigned jobs = parse_count(argv[1], profile ? 65536u : 16384u);
-    unsigned steps = parse_count(argv[2], 256);
+    bool specialize = argc == 5 && strcmp(argv[4], "--specialize") == 0;
+    if (argc != 4 && !profile && !specialize)
+        fail("usage: gpu_compile_demo JOBS STEPS SAMPLES [--profile|--specialize]");
+    unsigned jobs = parse_count(argv[1], profile || specialize ? 65536u : 16384u);
+    unsigned steps = parse_count(argv[2], specialize ? 64 : 256);
     unsigned samples = parse_count(argv[3], MAX_SAMPLES);
     if (jobs * steps > 1048576u) fail("job and step product exceeds the demo limit");
     if (HOST_ARCH != ARCH_ARM64) fail("the native verification requires Apple Silicon");
@@ -498,6 +507,13 @@ int main(int argc, char **argv) {
     pb.job_count = jobs;
     if (profile) {
         profile_folding(&b, &sb, &pb, gpu, bytes, steps, samples);
+        goto cleanup;
+    }
+    if (specialize) {
+        FoldBatch results = view_packet(gpu, jobs, b.node_count);
+        results.job_count = jobs;
+        results.node_count = b.node_count;
+        specialize_folding(&b, &sb, &results, slices, slice_count, steps, samples);
         goto cleanup;
     }
 
