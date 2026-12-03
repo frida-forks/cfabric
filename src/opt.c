@@ -279,6 +279,13 @@ static bool is_comm_op(uint8_t op) {
 static uint32_t s_opt_lbl_pos[MAX_LABELS];
 static uint32_t s_opt_lbl_uses[MAX_LABELS];
 
+/* Branch table for LICM's single-entry check: s_min_branch_pos[p] holds the
+ * earliest branch position that targets node p (UINT32_MAX = none). A loop
+ * [t..i] is single-entry exactly when every p in [t..i] satisfies
+ * min_branch_pos[p] >= t -- one scan of the loop body instead of one scan of
+ * the whole core per loop. */
+static uint32_t s_min_branch_pos[MAX_NODES];
+
 /* Exact non-aliasing check for two base wires (e.g. distinct STACK_ADDR offsets or STACK vs GLOB) */
 static bool mem_bases_disjoint(uint16_t b1, int32_t off1, uint16_t b2, int32_t off2) {
     if (b1 == WIRE_NONE || b2 == WIRE_NONE) return false;
@@ -2527,11 +2534,14 @@ static bool pass_licm(IPCore *core) {
         }
     }
     bool has_backedge = false;
+    for (uint32_t p = start; p < end; p++) s_min_branch_pos[p] = UINT32_MAX;
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
         if (!(n->flags & FLAG_DEAD) && is_opt_branch(n->op)) {
             s_opt_lbl_uses[n->imm]++;
             uint32_t target = s_opt_lbl_pos[n->imm];
+            if (target >= start && target < end && i < s_min_branch_pos[target])
+                s_min_branch_pos[target] = i;
             if (target >= start && target < i) has_backedge = true;
         }
     }
@@ -2557,14 +2567,14 @@ static bool pass_licm(IPCore *core) {
         }
         if (!fallthrough) continue;
 
-        /* Ensure no branch outside [t..i] jumps into [t..i] */
+        /* Single-entry: no branch outside [t..i] may jump into [t..i]. With
+         * s_min_branch_pos[p] = earliest branch targeting p, this is a scan
+         * of the loop body only -- O(loop size) instead of O(core size). */
         bool single_entry = true;
-        for (uint32_t b = start; b < end && single_entry; b++) {
-            if (b >= t && b <= i) continue;
-            const Node *bn = &g_cf.nodes[b];
-            if ((bn->flags & FLAG_DEAD) || !is_opt_branch(bn->op)) continue;
-            uint32_t bt = s_opt_lbl_pos[bn->imm];
-            if (bt >= t && bt <= i) single_entry = false;
+        for (uint32_t p = t; p <= i && single_entry; p++) {
+            const Node *pn = &g_cf.nodes[p];
+            if (pn->flags & FLAG_DEAD) continue;
+            if (s_min_branch_pos[p] < t) single_entry = false;
         }
         if (!single_entry) continue;
 
