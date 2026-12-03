@@ -6,6 +6,17 @@ All notable changes to CFabric are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **ESP32 / Xtensa backend foundation (in progress)**: `ARCH_XTENSA`, an ILP32
+  data model (4-byte pointers, `long` and `size_t`; unsigned `char`), the
+  ESP32 target macros, and a call0 PnR partition (`a12..a15` pinned,
+  `a8..a11` combinational). `src/xtensa_enc.c` encodes the core integer ISA and
+  is validated byte-for-byte against Espressif's `xtensa-esp-elf-as`
+  (`make test-xtensa-enc`, 65/65). The emitter and ELF32 writer are the next
+  milestone; `--arch=xtensa` is not selectable yet. See
+  [`docs/xtensa-plan.md`](docs/xtensa-plan.md).
+
 ### Fixed
 
 - **Metal threadgroup sizing**: the single- and batched-launch paths chose one

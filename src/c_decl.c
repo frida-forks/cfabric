@@ -53,7 +53,19 @@ static bool lookup_typedef(CfStr name, CType *type) {
     const BuiltinTypedef *aliases = s_builtin_typedefs[name.len - 6];
     for (size_t i = 0; i < sizeof(s_builtin_typedefs[0]) / sizeof(*aliases) && aliases[i].base; i++) {
         if (memcmp(name.ptr, aliases[i].name, name.len) == 0) {
-            *type = make_type(aliases[i].base);
+            uint8_t base = aliases[i].base;
+            if (cf_target_ilp32()) {
+                if (cf_str_eq(name, CF_STR_LIT("size_t")) ||
+                    cf_str_eq(name, CF_STR_LIT("uintptr_t")))
+                    base = TY_U32;
+                else if (cf_str_eq(name, CF_STR_LIT("ssize_t")) ||
+                         cf_str_eq(name, CF_STR_LIT("intptr_t")) ||
+                         cf_str_eq(name, CF_STR_LIT("ptrdiff_t")))
+                    base = TY_I32;
+                else if (cf_str_eq(name, CF_STR_LIT("wchar_t")))
+                    base = TY_I16;
+            }
+            *type = make_type(base);
             return true;
         }
     }
@@ -135,12 +147,12 @@ void cf_decl_apply_dims(CType *ty, uint32_t length) {
 }
 
 uint32_t cf_type_align(CType t) {
-    if (t.is_array && t.ptr_to_arr) return 8;   /* T(*)[N] is a pointer */
+    if (t.is_array && t.ptr_to_arr) return cf_ptr_size();   /* T(*)[N] is a pointer */
     if (t.is_array) {
         CType elem = cf_deref_type(t);
         return cf_type_align(elem);
     }
-    if (t.ptr_depth > 0) return 8;
+    if (t.ptr_depth > 0) return cf_ptr_size();
     if (t.alignment) return t.alignment;
     switch (t.base) {
     case TY_VOID: case TY_BOOL: case TY_I8: case TY_U8: return 1;
@@ -161,7 +173,7 @@ uint32_t cf_type_align(CType t) {
 }
 
 uint32_t cf_type_size(CType t) {
-    if (t.is_array && t.ptr_to_arr) return 8;   /* T(*)[N] is a pointer */
+    if (t.is_array && t.ptr_to_arr) return cf_ptr_size();   /* T(*)[N] is a pointer */
     if (t.is_array) {
         CType elem = cf_deref_type(t);
         /* 64-bit intermediate: `int big[0x40000000]` used to wrap to 0 in
@@ -172,7 +184,7 @@ uint32_t cf_type_size(CType t) {
             cf_die(0, "type is too large (%llu bytes)", (unsigned long long)total);
         return (uint32_t)total;
     }
-    if (t.ptr_depth > 0) return 8;
+    if (t.ptr_depth > 0) return cf_ptr_size();
     switch (t.base) {
     case TY_VOID: return 1;
     case TY_BOOL: case TY_I8: case TY_U8: return 1;
@@ -819,9 +831,14 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
     else if (is_bool)   res = make_type(TY_BOOL);
     else if (is_float)  res = make_type(TY_F32);
     else if (is_double) res = make_type(long_cnt && cf_uses_arm_quad() ? TY_F128 : TY_F64);
-    else if (is_char)   res = make_type(is_unsigned ? TY_U8 : TY_I8);
+    else if (is_char)   res = make_type((is_unsigned || cf_char_is_unsigned()) ? TY_U8 : TY_I8);
     else if (is_short)  res = make_type(is_unsigned ? TY_U16 : TY_I16);
-    else if (long_cnt >= 1) res = make_type(is_unsigned ? TY_U64 : TY_I64);
+    else if (long_cnt >= 1) {
+        /* LP64: `long` is 64-bit.  ILP32 (Xtensa): only `long long` is. */
+        bool wide = long_cnt >= 2 || !cf_target_ilp32();
+        if (wide) res = make_type(is_unsigned ? TY_U64 : TY_I64);
+        else      res = make_type(is_unsigned ? TY_U32 : TY_I32);
+    }
     else                res = make_type(is_unsigned ? TY_U32 : TY_I32);
     if (atomic) qualify_atomic(&res);
     return res;

@@ -1604,12 +1604,20 @@ static void preprocess_source(const char *src) {
     g_cf.str_used  = 0;
 
     DEFINE_MACRO("__STDC__", "1");
-    /* CFabric uses 64-bit long and pointer types on every target. */
-    DEFINE_MACRO("__SIZE_TYPE__", "unsigned long");
-    DEFINE_MACRO("__PTRDIFF_TYPE__", "long");
-    DEFINE_MACRO("__UINTPTR_TYPE__", "unsigned long");
-    DEFINE_MACRO("__INTPTR_TYPE__", "long");
-    DEFINE_MACRO("__LP64__", "1");
+    if (cf_target_ilp32()) {
+        /* ESP32 / Xtensa: ILP32. */
+        DEFINE_MACRO("__SIZE_TYPE__", "unsigned int");
+        DEFINE_MACRO("__PTRDIFF_TYPE__", "int");
+        DEFINE_MACRO("__UINTPTR_TYPE__", "unsigned int");
+        DEFINE_MACRO("__INTPTR_TYPE__", "int");
+    } else {
+        /* Every other CFabric target is LP64. */
+        DEFINE_MACRO("__SIZE_TYPE__", "unsigned long");
+        DEFINE_MACRO("__PTRDIFF_TYPE__", "long");
+        DEFINE_MACRO("__UINTPTR_TYPE__", "unsigned long");
+        DEFINE_MACRO("__INTPTR_TYPE__", "long");
+        DEFINE_MACRO("__LP64__", "1");
+    }
     DEFINE_MACRO("__LINE__", "__LINE__");
 
     /* Built-in target identification macros */
@@ -1633,6 +1641,25 @@ static void preprocess_source(const char *src) {
         DEFINE_MACRO("__riscv", "1");
         DEFINE_MACRO("__riscv_xlen", "64");
         if (g_cf.cli_flags & CLI_ZBB) DEFINE_MACRO("__riscv_zbb", "1");
+    } else if (g_cf.target_arch == ARCH_XTENSA) {
+        /* Espressif ESP32 / ESP32-S2 / ESP32-S3: Xtensa LX6/LX7, little-endian,
+         * ILP32, call0 ABI.  Plain `char` is unsigned. */
+        DEFINE_MACRO("__xtensa__", "1");
+        DEFINE_MACRO("__XTENSA__", "1");
+        DEFINE_MACRO("__XTENSA_EL__", "1");
+        DEFINE_MACRO("__XTENSA_CALL0_ABI__", "1");
+        DEFINE_MACRO("__CHAR_UNSIGNED__", "1");
+        DEFINE_MACRO("__SIZEOF_INT__", "4");
+        DEFINE_MACRO("__SIZEOF_LONG__", "4");
+        DEFINE_MACRO("__SIZEOF_LONG_LONG__", "8");
+        DEFINE_MACRO("__SIZEOF_POINTER__", "4");
+        DEFINE_MACRO("__SIZEOF_SIZE_T__", "4");
+        DEFINE_MACRO("__SIZEOF_PTRDIFF_T__", "4");
+        DEFINE_MACRO("__SIZEOF_SHORT__", "2");
+        DEFINE_MACRO("__SIZEOF_FLOAT__", "4");
+        DEFINE_MACRO("__SIZEOF_DOUBLE__", "8");
+        DEFINE_MACRO("__SIZEOF_LONG_DOUBLE__", "8");
+        DEFINE_MACRO("__SIZEOF_WCHAR_T__", "2");
     } else {
         DEFINE_MACRO("__x86_64__", "1");
     }

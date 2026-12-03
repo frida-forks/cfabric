@@ -4565,6 +4565,7 @@ static bool try_synth_simd_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
                                bool bound_is_const, int64_t bound_c, LocalVar *bound_loc) {
     if (g_cf.cli_flags & CLI_VERILOG) return false;
     if (g_cf.target_arch == ARCH_RV64) return false; /* RV64IMAFD baseline: scalar/unrolled path */
+    if (g_cf.target_arch == ARCH_XTENSA) return false; /* no SIMD on ESP32/S2/S3 */
     if (g_cf.target_arch == ARCH_WASM) return false; /* scalar MVP; Wasm SIMD is a later phase */
     if (g_cf.target_arch == ARCH_X64 && (g_cf.cli_flags & CLI_BARE_METAL)) return false;
     if (s_cur_core->num_locals + 10 >= MAX_LOCALS) return false;
@@ -5437,7 +5438,7 @@ static void synth_stmt_value(ExprVal *value) {
          * executes only one. Keep the branching form on RV64 (same reason the SIMD
          * path is disabled for it). */
         uint32_t probe = cf_token_pos;
-        if (g_cf.target_arch != ARCH_RV64 &&
+        if (g_cf.target_arch != ARCH_RV64 && g_cf.target_arch != ARCH_XTENSA &&
             can_mux_branch(&probe) && g_cf.tokens[probe].kind == TOK_KW_ELSE) {
             uint32_t probe_else = probe + 1;
             if (can_mux_branch(&probe_else)) {

@@ -93,6 +93,7 @@
 #define ARCH_CUDA         4   /* NVIDIA: PTX loaded in-process via the CUDA driver */
 #define ARCH_HIP          5   /* AMD: HIP C compiled in-process via hiprtc */
 #define ARCH_METAL        6   /* Apple: MSL compiled in-process via the Metal framework */
+#define ARCH_XTENSA       7   /* Espressif ESP32/S2/S3: Xtensa LX6/LX7, 32-bit ILP32 */
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define HOST_ARCH         ARCH_ARM64
@@ -777,6 +778,17 @@ typedef struct {
 } CFState;
 
 extern CFState g_cf;
+
+/* Target data model.  Every existing backend is LP64 (8-byte pointers and
+ * `long`).  The Xtensa ESP32 family is ILP32: 4-byte pointers, `long` and
+ * `size_t`, and plain `char` is unsigned.  Keep those decisions in one place
+ * so the type system, struct layout and ABI cannot disagree. */
+static inline bool cf_target_ilp32(void) {
+    return g_cf.target_arch == ARCH_XTENSA;
+}
+static inline uint32_t cf_ptr_size(void) { return cf_target_ilp32() ? 4u : 8u; }
+static inline uint32_t cf_long_size(void) { return cf_target_ilp32() ? 4u : 8u; }
+static inline bool cf_char_is_unsigned(void) { return cf_target_ilp32(); }
 
 static inline bool cf_batches_object_ir(void) {
     return (g_cf.cli_flags & CLI_HOSTED_OBJ) && g_cf.target_arch == ARCH_ARM64 && !g_cf.par_threads;

@@ -83,6 +83,15 @@ static const uint8_t RV64_FP_PIN[12]  = { 32+8, 32+9, 32+18, 32+19, 32+20, 32+21
                                           32+22, 32+23, 32+24, 32+25, 32+26, 32+27 };
 static const uint8_t RV64_FP_COMB[9]  = { 32+3, 32+4, 32+5, 32+6, 32+7, 32+28, 32+29, 32+30, 32+31 };
 
+/* Xtensa ESP32 (call0) physical reg IDs: a0..a15 = 0..15.
+ * Callee-saved Flip-Flops: a12..a15 (4).
+ * Caller-saved Comb:       a8..a11 (4).
+ * a0 = return address and a1 = stack pointer are reserved; a2..a7 are the
+ * argument registers and double as emitter scratch.  There is no FP register
+ * file on ESP32/S2/S3, so FP slots spill until soft-float is implemented. */
+static const uint8_t XTENSA_INT_PIN[4]  = { 12, 13, 14, 15 };
+static const uint8_t XTENSA_INT_COMB[4] = { 8, 9, 10, 11 };
+
 /* x86-64 physical reg IDs: 0=rax,1=rcx,2=rdx,3=rbx,4=rsp,5=rbp,6=rsi,7=rdi,8..15=r8..r15 */
 static const uint8_t X64_CALLEE_INT[5] = { 3, 12, 13, 14, 15 };
 static const uint8_t X64_CALLER_INT[3] = { 8, 9, 10 };
@@ -609,6 +618,36 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         core->num_fp_flops  = (uint16_t)max_fp_used;
         for (int k = 0; k < 8; k++) active_int_comb[n_active_int_comb++] = RV64_INT_COMB[k];
         for (int k = 0; k < 9; k++) active_fp_comb[n_active_fp_comb++]   = RV64_FP_COMB[k];
+    } else if (target_arch == ARCH_XTENSA) {
+        /* Xtensa ESP32 (call0): callee-saved a12..a15, caller-saved a8..a11.
+         * FP and vector slots spill; the integer core is the first milestone. */
+        int max_int_used = 0;
+        for (uint16_t idx = 0; idx < core->num_locals; idx++) {
+            uint16_t s = slot_order[idx];
+            if (!slot_used[s]) continue;
+            if (core->slots[s].is_fp || core->slots[s].is_vec) {
+                core->slots[s].spill_idx = core->num_extra_flops++;
+                continue;
+            }
+            bool assigned = false;
+            for (int k = 0; k < 4; k++) {
+                uint8_t r = XTENSA_INT_PIN[k];
+                if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                          slot_first, slot_last, slot_used)) {
+                    core->slots[s].phys = r;
+                    core->used_callee_mask |= (1u << r);
+                    if (k + 1 > max_int_used) max_int_used = k + 1;
+                    assigned = true;
+                    break;
+                }
+            }
+            if (!assigned) {
+                core->slots[s].spill_idx = core->num_extra_flops++;
+            }
+        }
+        core->num_int_flops = (uint16_t)max_int_used;
+        core->num_fp_flops  = 0;
+        for (int k = 0; k < 4; k++) active_int_comb[n_active_int_comb++] = XTENSA_INT_COMB[k];
     } else {
         /* x86-64: interval-color call-crossing int -> rbx, r12..r15 (5);
          * call-free int -> r8..r10 (+3) or rbx, r12..r15; call-free FP -> xmm4..xmm11 (8) */

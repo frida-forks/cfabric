@@ -41,6 +41,12 @@ and bare-metal images, but the in-process JIT only *executes* code for the host
 ISA. `--parallel` likewise requires `target_arch == HOST_ARCH`, so it is
 unavailable for wasm32, `--verilog`, `--bare-metal` and cross-target emission.
 
+**In progress:** an ESP32 / ESP32-S2 / ESP32-S3 (Xtensa LX6/LX7) target. The
+ILP32 data model and a call0 register partition are in, and the core instruction
+encoder is validated byte-for-byte against Espressif's `xtensa-esp-elf-as`
+(`make test-xtensa-enc`). The emitter and ELF32 writer are not wired yet, so
+`--arch=xtensa` is not selectable. See [`docs/xtensa-plan.md`](docs/xtensa-plan.md).
+
 `--parallel` is about the **program** being compiled. `--link --jobs N` is about
 the **compiler**: it compiles a multi-TU program's translation units in forked
 workers. See [`docs/compile-parallelism.md`](docs/compile-parallelism.md).

@@ -1362,7 +1362,8 @@ static bool inline_into_core(uint32_t caller_id) {
             bool reg_ok = true;
             if (cal_loops > 0) {
                 uint32_t limit = (g_cf.target_arch == ARCH_RV64) ? 11u :
-                                 (g_cf.target_arch == ARCH_ARM64) ? 10u : 7u;
+                                 (g_cf.target_arch == ARCH_ARM64) ? 10u :
+                                 (g_cf.target_arch == ARCH_XTENSA) ? 4u : 7u;
                 if (caller_int_cnt + new_int_slots > limit) reg_ok = false;
             } else if ((g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_RV64) &&
                        cal_span > 96 && new_int_slots > 4 &&
@@ -1608,6 +1609,9 @@ static bool pass_if_convert(IPCore *core) {
      * a real branch costs 2-3 and executes only one arm. GCC and Clang also
      * branch here on RISC-V, so keep control flow intact for that target. */
     if (g_cf.target_arch == ARCH_RV64) return false;
+    /* Xtensa has MOVNEZ/MOVEQZ, but the first backend keeps branches so the
+     * emitter does not have to cover OP_MUX yet. */
+    if (g_cf.target_arch == ARCH_XTENSA) return false;
     uint32_t start = core->start_node;
     uint32_t end   = core->end_node;
     if (end <= start) return false;
@@ -2483,6 +2487,9 @@ static bool licm_budget_ok(const LicmLoop *lp, bool is_fp) {
         return is_fp ? (lp->live_fp < 11) : (lp->live_int < 10);
     } else if (g_cf.target_arch == ARCH_ARM64) {
         return is_fp ? (lp->live_fp < 7) : (lp->live_int < 9);
+    } else if (g_cf.target_arch == ARCH_XTENSA) {
+        /* 4 pinned + 4 combinational integer registers, no FP register file. */
+        return is_fp ? false : (lp->live_int < 6);
     } else {
         if (is_fp) return (!lp->has_call && lp->live_fp < 7);
         return lp->live_int < (lp->has_call ? 4 : 6);

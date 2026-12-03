@@ -59,6 +59,7 @@ else
 endif
 
 .PHONY: all lib x64 clean test test-gpu test-par test-portable check asan size fuzz install uninstall \
+        test-xtensa-enc \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
         bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-cpu-gpu-parallel bench-cpu-gpu-parallel-hip bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix bench-pi-digits \
         demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
@@ -163,6 +164,14 @@ golden:
 
 golden-check:
 	python3 tools/golden.py --check .golden.txt
+
+# Xtensa encoder round-trip against the Espressif assembler (the first
+# milestone of the ESP32/S3 backend).  The Espressif toolchain is not a build
+# dependency: without it the test skips (exit 77).  Point XTENSA_TOOLCHAIN at an
+# install of `xtensa-esp-elf` to run it.
+test-xtensa-enc:
+	@python3 tests/test_xtensa_enc.py; rc=$$?; \
+	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
 
 test-gpu: all
 	python3 tests/test_gpu_targets.py
