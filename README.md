@@ -127,10 +127,14 @@ with pointer values kept off zero so `NULL` stays `NULL`) and **host imports**:
 each `extern` call becomes a wasm import resolved against `bench/wasm_host.js`
 (printf/snprintf, malloc, mem*/str*, qsort with a C callback, getenv/atoi,
 libm). Structural tail calls lower to `return_call`, so deep tail recursion
-does not grow the stack. SIMD is still disabled for `ARCH_WASM`, and
+does not grow the stack. Frames are addressed strictly inside the 1 MiB
+shadow stack — each frame occupies `[$sp − size, $sp)` with `$sp` captured
+*after* the reservation — so large local aggregates neither collide with the
+caller's frame nor overflow the top of linear memory (`29_bulk_memory.c`
+pins this). SIMD is still disabled for `ARCH_WASM`, and
 `--wasm-names` adds a `name` section for readable DevTools/stack traces.
 
-That makes the compiler's whole 27-program differential suite runnable as
+That makes the compiler's whole 29-program differential suite runnable as
 Wasm: `python3 tests/run_tests.py --wasm` (part of `make test`) compiles every
 `tests/programs/*.c` to a module, validates it and diffs its output against
 clang. `make fuzz` complements it with generated UB-free programs compared on
@@ -170,7 +174,7 @@ Reproduce with `make bench-wasm`, `make bench-wasm-cfabric` and
 | **Execution Model** | One-shot whole-program JIT into a W^X slab — no interpreter, no tiers | Compile-and-go to a file | AOT, static binary |
 | **Generated Code (`__text`) vs Clang** | 1,176 B (2.8×) | 1,284 B (3.1×) | **418 B** |
 | **C Standard Coverage** | Synthesizable C99 + virtual headers + `dlsym` `libc` | Full C99 / partial C11 + real SDK headers | Full C89/C99/C11/C17/C23 |
-| **Optimization Passes** | Const fold, magic-div `SMULH` SR, LVN & dominating Load-CSE + Store-to-Load Forwarding, LICM, DSP FMA/LEA fusion, hardware `fmin`/`fmax`/`popcnt`/`ctz` & FP literal pools, branchless MUX & netlist if-conversion, direct `&&`/`\|\|` short-circuit, selective loop-aware inlining, associative TRE accumulator loopify, counted-loop unrolling, 128-bit NEON/SSE SIMD auto-vectorizer, global-addr hoisting, cold-exit outlining, DCE, Exact-CFG Interval-Coloring PnR | Single-pass naive register/stack codegen | Full LLVM SSA, LICM, inlining, auto-vectorization |
+| **Optimization Passes** | Const fold, magic-div `SMULH` SR, LVN & dominating Load-CSE + Store-to-Load Forwarding, LICM, DSP FMA/LEA fusion, hardware `fmin`/`fmax`/`popcnt`/`ctz` & FP literal pools, branchless MUX & netlist if-conversion, direct `&&`/`\|\|` short-circuit, binary-search `switch` dispatch (O(log n) compares; linear chain preserved for overlapping cases), bulk `memset`/`memcpy` block lowering, selective loop-aware inlining, associative TRE accumulator loopify, counted-loop unrolling, 128-bit NEON/SSE SIMD auto-vectorizer, global-addr hoisting, cold-exit outlining, DCE, Exact-CFG Interval-Coloring PnR | Single-pass naive register/stack codegen | Full LLVM SSA, LICM, inlining, auto-vectorization |
 | **Targets in Single Binary** | ARM64 + x86-64 + RV64 + Verilog-2001 + Bare-Metal (ARM64 EL1, x86-64 Long Mode & RV64 M-Mode) | Single configured CPU | Multi-ISA (with external linker) |
 | **Embeddable In-Process JIT** | `libcfabric` (**~407 KB `-Os` / ~503 KB `-O2`**) | `libtcc` | LLVM OrcJIT (~tens of MB) |
 
@@ -463,7 +467,7 @@ make doom-graph DOOM_SRC=/path/to/doomgeneric && open docs/netlist/doom.html
 ```sh
 make && make x64   # macOS: native ARM64 plus the x86-64/Rosetta slice
 make check         # rebuild warning-clean under -Wall -Wextra -Werror
-make test   # ARM64 + x86-64 + Wasm differential suites vs clang -O2 (27 programs
+make test   # ARM64 + x86-64 + Wasm differential suites vs clang -O2 (29 programs
             # each), libcfabric, Verilator RTL lint, QEMU boot tests, the RV64
             # bare-metal suite, Game Boy (blargg/acid2) + headless browser demo,
             # include-limit and tooling smoke tests, and a short fuzz run.
