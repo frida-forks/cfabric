@@ -5376,6 +5376,7 @@ static void synth_stmt_value(ExprVal *value) {
                     }
                     emit_node(OP_CORE_TAIL, 0, (uint8_t)nargs,
                               WIRE_NONE, WIRE_NONE, WIRE_NONE, s_cur_core_id);
+                    s_cur_core->has_tail_call = 1;
                     g_cf.stat_tail_calls++;
                     flush_and_invalidate_flops();
                     return;

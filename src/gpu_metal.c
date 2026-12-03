@@ -28,16 +28,6 @@ typedef void  *(*mtl_create_device_fn)(void);
 typedef struct { unsigned long long width, height, depth; } MTLSize;
 typedef void *(*msg_dispatch_fn)(void *, void *, MTLSize, MTLSize);
 
-/* Compiling MSL costs ~ms; reuse the library/function/pipeline across launches
- * when the source text is unchanged. Keyed by length + FNV-1a (collisions are
- * harmless here: a wrong hit would only compile a stale kernel once). */
-static struct {
-    uint64_t hash;
-    size_t   len;
-    void    *library;
-    void    *function;
-    void    *pipeline;
-} s_pipeline_cache;
 
 /* Command queue and device buffers are reused across launches of the same
  * shape; allocating them each time cost ~0.7 ms per kernel call. */
@@ -175,6 +165,92 @@ static void *metal_global_init_pipeline(void *library) {
     return pipeline;
 }
 
+/* LRU over compiled MSL pipelines, shared by the single, batched and
+ * persistent launch paths. Compiling MSL costs ~1 ms, so alternating two
+ * kernels through a single-slot cache recompiled both on every call; with
+ * several entries each kernel compiles once. */
+#define CF_METAL_CACHE_SLOTS 4
+static struct {
+    uint64_t hash;
+    size_t   len;
+    uint32_t stamp;
+    void    *library;
+    void    *function;
+    void    *pipeline;
+} s_cache[CF_METAL_CACHE_SLOTS];
+static uint32_t s_cache_stamp;
+
+/* Returns the cached pipeline (owned by the cache; do not release), or -1. */
+static int metal_pipeline_for(const char *source, void **library_out,
+                              void **function_out, void **pipeline_out) {
+    uint64_t hash = metal_hash(source);
+    size_t slen = strlen(source);
+    int slot = -1, oldest = 0;
+    for (int i = 0; i < CF_METAL_CACHE_SLOTS; i++) {
+        if (!s_cache[i].pipeline) { if (slot < 0) slot = i; continue; }
+        if (s_cache[i].hash == hash && s_cache[i].len == slen) {
+            s_cache[i].stamp = ++s_cache_stamp;
+            *library_out  = s_cache[i].library;
+            *function_out = s_cache[i].function;
+            *pipeline_out = s_cache[i].pipeline;
+            return 0;
+        }
+        if (s_cache[i].stamp < s_cache[oldest].stamp) oldest = i;
+    }
+
+    void *nsstring = s_metal.get_class("NSString");
+    if (!nsstring) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
+                              "GPU/Metal: NSString class missing"); return -1; }
+    void *src_str = OBJC(void *(*)(void *, void *, const char *))(
+        nsstring, s_metal.get_sel("stringWithUTF8String:"), source);
+    void *name_str = OBJC(void *(*)(void *, void *, const char *))(
+        nsstring, s_metal.get_sel("stringWithUTF8String:"), "cf_k_0");
+    if (!src_str || !name_str) return -1;
+
+    /* Explicit no fast math: FMA contraction changes escape-time boundary
+     * pixels in Mandelbrot and breaks CPU/GPU bit equality. */
+    void *opts_cls = s_metal.get_class("MTLCompileOptions");
+    void *opts = OBJC(void *(*)(void *, void *))(opts_cls, s_metal.get_sel("alloc"));
+    if (opts) {
+        opts = OBJC(void *(*)(void *, void *))(opts, s_metal.get_sel("init"));
+        OBJC(void (*)(void *, void *, bool))(opts, s_metal.get_sel("setFastMathEnabled:"), false);
+    }
+    void *err = NULL;
+    void *library = OBJC(void *(*)(void *, void *, void *, void *, void **))(
+        s_metal.device, s_metal.get_sel("newLibraryWithSource:options:error:"),
+        src_str, opts, &err);
+    if (opts) OBJC(void (*)(void *, void *))(opts, s_metal.get_sel("release"));
+    if (!library || err) { metal_error(err, "MSL compilation failed"); return -1; }
+
+    void *function = OBJC(void *(*)(void *, void *, void *))(
+        library, s_metal.get_sel("newFunctionWithName:"), name_str);
+    if (!function) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
+                              "GPU/Metal: kernel cf_k_0 not found"); return -1; }
+    err = NULL;
+    void *pipeline = OBJC(void *(*)(void *, void *, void *, void **))(
+        s_metal.device, s_metal.get_sel("newComputePipelineStateWithFunction:error:"),
+        function, &err);
+    if (!pipeline || err) { metal_error(err, "pipeline creation failed"); return -1; }
+
+    if (slot < 0) {
+        /* Evict the least recently used entry (ownership transfers to us). */
+        slot = oldest;
+        OBJC(void (*)(void *, void *))(s_cache[slot].pipeline, s_metal.get_sel("release"));
+        OBJC(void (*)(void *, void *))(s_cache[slot].function, s_metal.get_sel("release"));
+        OBJC(void (*)(void *, void *))(s_cache[slot].library, s_metal.get_sel("release"));
+    }
+    s_cache[slot].hash = hash;
+    s_cache[slot].len = slen;
+    s_cache[slot].stamp = ++s_cache_stamp;
+    s_cache[slot].library = library;
+    s_cache[slot].function = function;
+    s_cache[slot].pipeline = pipeline;
+    *library_out  = library;
+    *function_out = function;
+    *pipeline_out = pipeline;
+    return 0;
+}
+
 int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
                     unsigned char *globals, size_t globals_bytes,
                     unsigned blocks, unsigned threads) {
@@ -187,66 +263,8 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
     int rc = -1;
     void *library = NULL, *function = NULL, *pipeline = NULL, *init_pipeline = NULL;
     void *args_buf = NULL, *globals_buf = NULL, *stdout_buf = NULL, *queue = NULL;
-    bool keep_pipeline = false;
 
-    uint64_t hash = metal_hash(source);
-    size_t slen = strlen(source);
-    if (s_pipeline_cache.pipeline && s_pipeline_cache.hash == hash &&
-        s_pipeline_cache.len == slen) {
-        library  = s_pipeline_cache.library;
-        function = s_pipeline_cache.function;
-        pipeline = s_pipeline_cache.pipeline;
-        keep_pipeline = true;
-    } else {
-        void *nsstring = s_metal.get_class("NSString");
-        if (!nsstring) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
-                                  "GPU/Metal: NSString class missing"); goto done; }
-        void *src_str = OBJC(void *(*)(void *, void *, const char *))(
-            nsstring, s_metal.get_sel("stringWithUTF8String:"), source);
-        void *name_str = OBJC(void *(*)(void *, void *, const char *))(
-            nsstring, s_metal.get_sel("stringWithUTF8String:"), "cf_k_0");
-        if (!src_str || !name_str) goto done;
-
-        /* Explicit no fast math: FMA contraction changes escape-time boundary
-         * pixels in Mandelbrot and breaks CPU/GPU bit equality. */
-        void *opts_cls = s_metal.get_class("MTLCompileOptions");
-        void *opts = OBJC(void *(*)(void *, void *))(opts_cls, s_metal.get_sel("alloc"));
-        if (opts) {
-            opts = OBJC(void *(*)(void *, void *))(opts, s_metal.get_sel("init"));
-            OBJC(void (*)(void *, void *, bool))(opts, s_metal.get_sel("setFastMathEnabled:"), false);
-        }
-        void *err = NULL;
-        library = OBJC(void *(*)(void *, void *, void *, void *, void **))(
-            s_metal.device, s_metal.get_sel("newLibraryWithSource:options:error:"),
-            src_str, opts, &err);
-        if (opts) OBJC(void (*)(void *, void *))(opts, s_metal.get_sel("release"));
-        if (!library || err) { metal_error(err, "MSL compilation failed"); goto done; }
-
-        function = OBJC(void *(*)(void *, void *, void *))(
-            library, s_metal.get_sel("newFunctionWithName:"), name_str);
-        if (!function) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
-                                  "GPU/Metal: kernel cf_k_0 not found"); goto done; }
-        err = NULL;
-        pipeline = OBJC(void *(*)(void *, void *, void *, void **))(
-            s_metal.device, s_metal.get_sel("newComputePipelineStateWithFunction:error:"),
-            function, &err);
-        if (!pipeline || err) { metal_error(err, "pipeline creation failed"); goto done; }
-
-        if (s_pipeline_cache.pipeline) {
-            OBJC(void (*)(void *, void *))(s_pipeline_cache.pipeline,
-                                           s_metal.get_sel("release"));
-            OBJC(void (*)(void *, void *))(s_pipeline_cache.function,
-                                           s_metal.get_sel("release"));
-            OBJC(void (*)(void *, void *))(s_pipeline_cache.library,
-                                           s_metal.get_sel("release"));
-        }
-        s_pipeline_cache.hash = hash;
-        s_pipeline_cache.len = slen;
-        s_pipeline_cache.library = library;
-        s_pipeline_cache.function = function;
-        s_pipeline_cache.pipeline = pipeline;
-        keep_pipeline = true;
-    }
+    if (metal_pipeline_for(source, &library, &function, &pipeline) != 0) goto done;
 
     size_t arg_bytes = (size_t)(nargs ? nargs : 256u) * 8u;
     if (!s_res_cache.args_buf || s_res_cache.args_bytes != arg_bytes) {
@@ -323,7 +341,10 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
      * all workers there; a Y/Z grid would make every thread see tid == 0. */
     unsigned total = blocks * threads;
     if (total == 0) total = 1u;
-    unsigned tg = (total % 256u == 0) ? 256u : 1u;
+    /* dispatchThreads: handles a partial last threadgroup, so cap the group
+     * at 256 instead of dropping to one thread per group when the grid is
+     * not a multiple of 256 (which destroyed occupancy). */
+    unsigned tg = total < 256u ? total : 256u;
     MTLSize group = metal_size(tg, 1, 1);
     MTLSize count = metal_size(total, 1, 1);
     OBJC(msg_dispatch_fn)(enc, s_metal.get_sel("dispatchThreads:threadsPerThreadgroup:"),
@@ -344,11 +365,6 @@ done:
     /* The queue and argument and globals buffers are reused across launches. */
     if (init_pipeline) OBJC(void (*)(void *, void *))(init_pipeline, s_metal.get_sel("release"));
     if (stdout_buf) OBJC(void (*)(void *, void *))(stdout_buf, s_metal.get_sel("release"));
-    if (!keep_pipeline) {
-        if (pipeline) OBJC(void (*)(void *, void *))(pipeline, s_metal.get_sel("release"));
-        if (function) OBJC(void (*)(void *, void *))(function, s_metal.get_sel("release"));
-        if (library)  OBJC(void (*)(void *, void *))(library, s_metal.get_sel("release"));
-    }
     s_metal.pool_pop(pool);
     return rc;
 }
@@ -381,57 +397,12 @@ int cf_metal_launch_batch(const char *source, const void *calls_v, int ncalls,
     void *pool = s_metal.pool_push();
     int rc = -1;
     void *library = NULL, *function = NULL, *pipeline = NULL;
-    bool keep_pipeline = false;
     void *args_buf[CF_METAL_MAX_BATCH] = {0};
     void *globals_buf[CF_METAL_MAX_BATCH] = {0};
     void *stdout_buf[CF_METAL_MAX_BATCH] = {0};
     bool has_stdout = strstr(source, CF_METAL_STDOUT_PARAM) != NULL;
 
-    uint64_t hash = metal_hash(source);
-    size_t slen = strlen(source);
-    if (s_pipeline_cache.pipeline && s_pipeline_cache.hash == hash &&
-        s_pipeline_cache.len == slen) {
-        library = s_pipeline_cache.library;
-        function = s_pipeline_cache.function;
-        pipeline = s_pipeline_cache.pipeline;
-        keep_pipeline = true;
-    } else {
-        void *nsstring = s_metal.get_class("NSString");
-        void *src_str = nsstring ? OBJC(void *(*)(void *, void *, const char *))(
-            nsstring, s_metal.get_sel("stringWithUTF8String:"), source) : NULL;
-        void *name_str = nsstring ? OBJC(void *(*)(void *, void *, const char *))(
-            nsstring, s_metal.get_sel("stringWithUTF8String:"), "cf_k_0") : NULL;
-        void *opts_cls = s_metal.get_class("MTLCompileOptions");
-        void *opts = OBJC(void *(*)(void *, void *))(opts_cls, s_metal.get_sel("alloc"));
-        if (opts) {
-            opts = OBJC(void *(*)(void *, void *))(opts, s_metal.get_sel("init"));
-            OBJC(void (*)(void *, void *, bool))(opts, s_metal.get_sel("setFastMathEnabled:"), false);
-        }
-        void *err = NULL;
-        if (src_str) library = OBJC(void *(*)(void *, void *, void *, void *, void **))(
-            s_metal.device, s_metal.get_sel("newLibraryWithSource:options:error:"),
-            src_str, opts, &err);
-        if (opts) OBJC(void (*)(void *, void *))(opts, s_metal.get_sel("release"));
-        if (library) function = OBJC(void *(*)(void *, void *, void *))(
-            library, s_metal.get_sel("newFunctionWithName:"), name_str);
-        if (function) {
-            err = NULL;
-            pipeline = OBJC(void *(*)(void *, void *, void *, void **))(
-                s_metal.device, s_metal.get_sel("newComputePipelineStateWithFunction:error:"),
-                function, &err);
-        }
-        if (!pipeline) { metal_error(err, "batched MSL compilation failed"); goto done; }
-        if (s_pipeline_cache.pipeline) {
-            OBJC(void (*)(void *, void *))(s_pipeline_cache.pipeline, s_metal.get_sel("release"));
-            OBJC(void (*)(void *, void *))(s_pipeline_cache.function, s_metal.get_sel("release"));
-            OBJC(void (*)(void *, void *))(s_pipeline_cache.library, s_metal.get_sel("release"));
-        }
-        s_pipeline_cache.hash = hash; s_pipeline_cache.len = slen;
-        s_pipeline_cache.library = library;
-        s_pipeline_cache.function = function;
-        s_pipeline_cache.pipeline = pipeline;
-        keep_pipeline = true;
-    }
+    if (metal_pipeline_for(source, &library, &function, &pipeline) != 0) goto done;
 
     if (!s_res_cache.queue)
         s_res_cache.queue = OBJC(void *(*)(void *, void *))(
@@ -445,7 +416,10 @@ int cf_metal_launch_batch(const char *source, const void *calls_v, int ncalls,
 
     unsigned total = blocks * threads;
     if (total == 0) total = 1u;
-    unsigned tg = (total % 256u == 0) ? 256u : 1u;
+    /* dispatchThreads: handles a partial last threadgroup, so cap the group
+     * at 256 instead of dropping to one thread per group when the grid is
+     * not a multiple of 256 (which destroyed occupancy). */
+    unsigned tg = total < 256u ? total : 256u;
     MTLSize group = metal_size(tg, 1, 1);
     MTLSize count = metal_size(total, 1, 1);
 
@@ -501,11 +475,6 @@ done:
         if (stdout_buf[i]) OBJC(void (*)(void *, void *))(stdout_buf[i], s_metal.get_sel("release"));
         if (globals_buf[i]) OBJC(void (*)(void *, void *))(globals_buf[i], s_metal.get_sel("release"));
         if (args_buf[i]) OBJC(void (*)(void *, void *))(args_buf[i], s_metal.get_sel("release"));
-    }
-    if (!keep_pipeline) {
-        if (pipeline) OBJC(void (*)(void *, void *))(pipeline, s_metal.get_sel("release"));
-        if (function) OBJC(void (*)(void *, void *))(function, s_metal.get_sel("release"));
-        if (library) OBJC(void (*)(void *, void *))(library, s_metal.get_sel("release"));
     }
     s_metal.pool_pop(pool);
     return rc;
@@ -655,13 +624,17 @@ int cf_metal_persistent_wait(int job, uint64_t *args,
             __atomic_store_n(&s_pers.h_control[0], s_pers.gen, __ATOMIC_RELEASE);
             spins = 0;
         }
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        if ((now.tv_sec - t0.tv_sec) * 1000000000LL + now.tv_nsec - t0.tv_nsec > 5000000000LL) {
+        /* Check the 5 s deadline every 2^16 spins, not every iteration: the
+         * clock call in the hot loop competes with the device-side writer. */
+        if ((spins & 0xFFFFu) == 0) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if ((now.tv_sec - t0.tv_sec) * 1000000000LL + now.tv_nsec - t0.tv_nsec > 5000000000LL) {
             snprintf(g_cf.last_err, sizeof(g_cf.last_err),
                      "GPU/Metal: persistent job timed out (done=%u gen=%u)",
                      __atomic_load_n(&s_pers.h_jobs_done[job], __ATOMIC_RELAXED), s_pers.gen);
-            return -1;
+                return -1;
+            }
         }
         /* tight poll: GPU writes are visible within a few iterations */
     }

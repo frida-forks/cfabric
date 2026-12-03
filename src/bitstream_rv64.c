@@ -667,7 +667,7 @@ static void emit_one_core_rv64(IPCore *core) {
     body_bytes = (body_bytes + 15u) & ~15u;
     body_bytes = (body_bytes + core->local_mem_bytes + 15u) & ~15u;
 
-    bool rv_frameless = (!core->has_calls && g_cf.stat_tail_calls == 0 && body_bytes == 0);
+    bool rv_frameless = (!core->has_calls && !core->has_tail_call && body_bytes == 0);
     s_frame_size      = rv_frameless ? 0u : (body_bytes + 16u); /* +16 for ra + s0 */
 
     s_gpr_save_base   = 16u; /* [sp+0]=ra, [sp+8]=s0, [sp+16..]=s1..s11 */

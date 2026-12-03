@@ -548,13 +548,13 @@ static void emit_one_core_x64(IPCore *core) {
     }
     s_stage_base   = (max_stack_ext + 15u) & ~15u;
     s_indirect_off = s_stage_base + 48u + 64u;
-    uint32_t call_stage = (core->has_calls || g_cf.stat_tail_calls > 0)
+    uint32_t call_stage = (core->has_calls || core->has_tail_call)
                         ? ((s_indirect_off + 8u + 15u) & ~15u) : 0u;
     uint32_t total_below_rbp = (uint32_t)cur + call_stage;
     total_below_rbp = (total_below_rbp + 15u) & ~15u;
     s_sub_rsp = total_below_rbp - (uint32_t)(s_n_int_saved * 8);
 
-    bool frameless = (!core->has_calls && g_cf.stat_tail_calls == 0 &&
+    bool frameless = (!core->has_calls && !core->has_tail_call &&
                       core->local_mem_bytes == 0 && core->num_spills == 0 &&
                       core->num_extra_flops == 0 && n_int_params == 0 && core->num_params <= 8);
 
