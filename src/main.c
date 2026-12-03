@@ -898,6 +898,9 @@ int main(int argc, char **argv) {
 #ifdef CF_HOSTED_ARM64
         if (g_cf.target_arch != HOST_ARCH) cf_die(0, "native linking requires the ARM64 target");
         if (g_cf.par_threads > 0) cf_die(0, "native linking does not support --parallel");
+        /* A shared library's C sources must be compiled position-independent,
+         * whether the serial system-cc path or the --jobs worker compiles them. */
+        if (shared) g_cf.cli_flags |= CLI_PIC;
         int rc = link_native(native_inputs, native_count, out_path ? out_path : "a.out", shared, link_jobs);
         free(native_inputs);
         return rc;
