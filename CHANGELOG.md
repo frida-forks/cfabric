@@ -49,6 +49,17 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Fixed
 
+- **Block-scoped tags, typedefs and enumerators**: an inner `struct`/`union`
+  definition reused and overwrote the outer record, so later uses of the outer
+  tag failed (`struct/union 'S' has no field 'a'`); inner typedefs and enum
+  constants similarly leaked their new meaning into the enclosing scope. Tags,
+  typedefs and enumerators now carry a block-scope chain: an inner declaration
+  shadows the outer one, and the outer binding is restored at block exit.
+  Parameter-list tag definitions are scoped to the prototype (and remain
+  visible in the body of a definition) instead of leaking to file scope.
+  Duplicate same-scope struct/union definitions and same-block enumerator
+  redeclarations are diagnosed. New `tests/programs/32_scoped_symbols.c`; the
+  redeclaration suite covers the tag/enumerator diagnostics.
 - **Tentative definitions and redefinition diagnostics**: repeated file-scope
   declarations were resolved only by the native-object writer, so in JIT mode
   `int g; int g = 3;` read the zero-initialized tentative definition (`0`

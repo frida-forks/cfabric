@@ -153,7 +153,7 @@ From the repository root:
 make clean && make all                # zero warnings
 make test                             # macOS gate (includes the RV64 suite)
 make test-portable                    # Linux gate
-python3 tests/test_rv64_qemu.py       # 31-program smoke + 24-kernel differential
+python3 tests/test_rv64_qemu.py       # 32-program smoke + 24-kernel differential
 make bench-rv64                       # CFabric vs GCC vs Clang, bare-metal under QEMU
 ./cfabric --arch=rv64 --netlist --disasm -e 'int add(int a,int b){return a+b;}'
 ./cfabric --bare-metal --arch=rv64 -o /tmp/k.elf examples/cos_kernel_riscv64.c

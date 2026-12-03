@@ -218,6 +218,11 @@ uint32_t cf_type_size(CType t) {
 
 static void add_typedef(CfStr name, CType t) {
     int idx = s_typedef_count ? cf_synth_find_symbol(SYM_TYPEDEF, name) : -1;
+    /* An inner typedef shadows a visible outer one with a fresh slot; the
+     * outer alias stays intact for the enclosing scope. */
+    if (idx >= 0 && cf_synth_in_block_scope() &&
+        !cf_synth_symbol_in_current_scope(SYM_TYPEDEF, name))
+        idx = -1;
     if (idx < 0) {
         if (s_typedef_count >= MAX_TYPEDEFS) cf_die((int)cur_line(), "too many typedefs");
         idx = (int)s_typedef_count++;
@@ -507,6 +512,7 @@ FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names) {
     expect_tok(TOK_LPAREN, "'(' before parameters");
     FnSig sig = {.ret_type = ret_ty};
     CType params[MAX_CALL_ARGS];
+    uint32_t saved_scope = cf_synth_scope_enter();
     if (peek_kind() == TOK_KW_VOID && g_cf.tokens[cf_token_pos + 1].kind == TOK_RPAREN) {
         cf_token_pos++;
     } else if (peek_kind() != TOK_RPAREN) {
@@ -548,6 +554,8 @@ FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names) {
         }
     }
     expect_tok(TOK_RPAREN, "')' after parameter list");
+    cf_synth_parameter_scope_set(cf_synth_scope_current());
+    cf_synth_scope_leave(saved_scope);
     if (sig.num_params) {
         sig.param_offset = cf_reserve_param_types(sig.num_params);
         memcpy(g_cf.param_types + sig.param_offset, params, sig.num_params * sizeof(params[0]));
@@ -774,7 +782,9 @@ static void parse_enum_body(void) {
             cf_token_pos++;
             next_val = cf_parse_const_expr();
         }
-        if (cf_synth_enum_defined_since(first_enumerator, ename))
+        if (cf_synth_enum_defined_since(first_enumerator, ename) ||
+            (cf_synth_in_block_scope() &&
+             cf_synth_symbol_in_current_scope(SYM_ENUM, ename)))
             cf_die((int)cur_line(), "redefinition of enumerator '%.*s'", CF_STR_FMT(ename));
         cf_synth_add_enum(ename, next_val++);
         if (peek_kind() == TOK_COMMA) cf_token_pos++;
@@ -858,12 +868,23 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
                                    is_union ? "__anon_union_%u" : "__anon_struct_%u", g_cf.struct_count);
                 sname = cf_str(anon_name, (size_t)len);
             }
+            bool definition = peek_kind() == TOK_LBRACE;
+            bool introduces = definition || peek_kind() == TOK_SEMI;
             int sid = cf_synth_find_symbol(SYM_STRUCT, sname);
+            /* A declaration that introduces a tag in an inner block shadows
+             * a visible outer tag; a mere type reference still uses the
+             * outer one. */
+            if (sid >= 0 && introduces && cf_synth_in_block_scope() &&
+                !cf_synth_symbol_in_current_scope(SYM_STRUCT, sname))
+                sid = -1;
+            if (sid >= 0 && definition && g_cf.structs[sid].defined)
+                cf_die((int)cur_line(), "redefinition of %s '%.*s'",
+                       is_union ? "union" : "struct", CF_STR_FMT(sname));
             if (sid < 0) {
                 sid = (int)alloc_record();
                 cf_synth_add_symbol(SYM_STRUCT, sid, cf_str_terminate(g_cf.structs[sid].name, sname));
             }
-            if (peek_kind() == TOK_LBRACE) {
+            if (definition) {
                 parse_struct_body(sid, is_union, record);
             }
             res = make_type((uint16_t)(TY_STRUCT_BASE + sid));

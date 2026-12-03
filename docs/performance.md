@@ -607,10 +607,10 @@ types and the declared return type, with one import per distinct signature
 (growing linear memory above the stack), mem*/str*, qsort with a C comparator
 via the exported table, getenv/atoi/atoll and libm. Structural tail calls use
 `return_call`, so `sum_tail(100000, 0)` runs in constant stack. The whole
-31-program differential suite runs under Wasm (`tests/run_tests.py --wasm`)
+32-program differential suite runs under Wasm (`tests/run_tests.py --wasm`)
 with identical stdout to clang. Frames are addressed downward inside the
 1 MiB shadow stack (each frame is `[$sp - size, $sp)`), so large locals do
-not overflow the top of linear memory; the 31-program suite includes
+not overflow the top of linear memory; the 32-program suite includes
 `29_bulk_memory.c` to pin that.
 
 Remaining limitations: SIMD is disabled for `ARCH_WASM` (Brick #5 is scalar

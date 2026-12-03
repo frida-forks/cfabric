@@ -53,6 +53,15 @@ void cf_synth_add_enum(CfStr name, int64_t value);
 uint32_t cf_synth_enum_mark(void);
 bool cf_synth_enum_defined_since(uint32_t mark, CfStr name);
 int cf_synth_find_symbol(SymKind kind, CfStr name);
+/* Block scopes for tags, typedefs and enumerators.  `enter` returns the
+ * previous scope id for `leave`. */
+uint32_t cf_synth_scope_enter(void);
+void cf_synth_scope_leave(uint32_t saved);
+bool cf_synth_in_block_scope(void);
+uint32_t cf_synth_scope_current(void);
+void cf_synth_parameter_scope_set(uint32_t scope);
+uint32_t cf_synth_parameter_scope(void);
+bool cf_synth_symbol_in_current_scope(SymKind kind, CfStr name);
 int cf_synth_find_local(CfStr name);
 int64_t cf_parse_const_expr(void);
 /* True while the constant-expression parser is evaluating an array bound, so

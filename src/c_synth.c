@@ -42,6 +42,7 @@ typedef struct {
     int      core_id;
     uint32_t body_tok;     /* Token index of '{' */
     uint32_t body_end;
+    uint32_t param_scope;  /* tags declared in the parameter list */
     bool     reachable;
     uint8_t  object_kind;
     size_t   ir_offset;
@@ -203,6 +204,7 @@ static uint8_t size_to_scale(uint32_t sz) {
 typedef struct {
     CfStr name;
     uint32_t next;
+    uint32_t scope;   /* block scope id; 0 = file scope */
 } SymEntry;
 
 typedef struct {
@@ -215,6 +217,17 @@ typedef struct {
 static SymIndex s_symbols[SYM_COUNT];
 static uint16_t s_symbol_occupied_counts[SYM_COUNT];
 static int64_t *s_enum_values;
+
+/* Block-scope chain for typedefs, struct/union tags and enum constants.
+ * 0 is file scope; entering a block allocates a new id whose parent is the
+ * current scope.  A symbol is visible when its scope is on this chain. */
+static uint32_t *s_scope_parent;
+static uint32_t s_scope_count;
+static uint32_t s_scope_capacity;
+static uint32_t s_current_scope;
+static uint32_t s_parameter_scope;
+
+static int find_symbol_in_bucket(SymKind kind, CfStr name, uint32_t bucket);
 
 static void sym_index_clear_all(void) {
     for (int i = 0; i < SYM_COUNT; i++) {
@@ -245,7 +258,7 @@ static void sym_index_add(SymKind kind, uint32_t id, CfStr name) {
     uint32_t b = cf_str_hash(name) & (SYM_HASH_BUCKETS - 1);
     if (!ix->head[b]) ix->occupied[s_symbol_occupied_counts[kind]++] = (uint16_t)b;
     SymEntry *entry = &ix->entries[id];
-    *entry = (SymEntry){.name = name, .next = ix->head[b]};
+    *entry = (SymEntry){.name = name, .next = ix->head[b], .scope = s_current_scope};
     ix->head[b] = id + 1;
 }
 
@@ -253,7 +266,63 @@ void cf_synth_add_symbol(SymKind kind, uint32_t id, CfStr name) {
     sym_index_add(kind, id, name);
 }
 
+uint32_t cf_synth_scope_enter(void) {
+    uint32_t saved = s_current_scope;
+    uint32_t id = s_scope_count + 1;
+    if (id >= s_scope_capacity) {
+        uint32_t capacity = s_scope_capacity ? s_scope_capacity * 2 : 64;
+        while (capacity <= id) capacity *= 2;
+        uint32_t *parent = realloc(s_scope_parent, capacity * sizeof(*parent));
+        if (!parent) cf_die(0, "cannot grow scope table");
+        s_scope_parent = parent;
+        s_scope_capacity = capacity;
+    }
+    s_scope_parent[id] = saved;
+    s_scope_count = id;
+    s_current_scope = id;
+    return saved;
+}
+
+void cf_synth_scope_leave(uint32_t saved) {
+    s_current_scope = saved;
+}
+
+bool cf_synth_in_block_scope(void) {
+    return s_current_scope != 0;
+}
+
+uint32_t cf_synth_scope_current(void) {
+    return s_current_scope;
+}
+
+void cf_synth_parameter_scope_set(uint32_t scope) {
+    s_parameter_scope = scope;
+}
+
+uint32_t cf_synth_parameter_scope(void) {
+    return s_parameter_scope;
+}
+
+/* Visibility is the ancestor chain of the current block, not a numeric
+ * comparison: a symbol from a closed block must stay hidden even after later
+ * file-scope declarations have taken higher ids. */
+static bool symbol_scope_visible(uint32_t scope) {
+    if (!scope) return true;
+    for (uint32_t s = s_current_scope; s; s = s_scope_parent[s])
+        if (s == scope) return true;
+    return false;
+}
+
+static bool symbol_kind_is_scoped(SymKind kind) {
+    return kind == SYM_TYPEDEF || kind == SYM_STRUCT || kind == SYM_ENUM;
+}
+
 void cf_synth_add_enum(CfStr name, int64_t value) {
+    /* File-scope duplicate enumerators keep their first value, as before.
+     * A block-scope declaration shadows instead. */
+    if (s_current_scope == 0 &&
+        find_symbol_in_bucket(SYM_ENUM, name, cf_str_hash(name) & (SYM_HASH_BUCKETS - 1)) >= 0)
+        return;
     sym_index_add(SYM_ENUM, s_enum_count, name);
     s_enum_values[s_enum_count++] = value;
 }
@@ -271,9 +340,17 @@ bool cf_synth_enum_defined_since(uint32_t mark, CfStr name) {
 
 static int find_symbol_in_bucket(SymKind kind, CfStr name, uint32_t bucket) {
     const SymIndex *ix = &s_symbols[kind];
+    bool scoped = symbol_kind_is_scoped(kind);
     int found = -1;
     for (uint32_t e = ix->head[bucket]; e; e = ix->entries[e - 1].next) {
-        if (cf_str_eq(ix->entries[e - 1].name, name)) found = (int)(e - 1);
+        if (!cf_str_eq(ix->entries[e - 1].name, name)) continue;
+        if (scoped) {
+            /* Newest visible declaration wins (block shadowing). */
+            if (symbol_scope_visible(ix->entries[e - 1].scope)) return (int)(e - 1);
+        } else {
+            /* Preserve the historical first-declaration behaviour. */
+            found = (int)(e - 1);
+        }
     }
     if (kind == SYM_GLOBAL && found >= 0) return (int)cf_global_definition((uint32_t)found);
     return found;
@@ -281,6 +358,11 @@ static int find_symbol_in_bucket(SymKind kind, CfStr name, uint32_t bucket) {
 
 int cf_synth_find_symbol(SymKind kind, CfStr name) {
     return find_symbol_in_bucket(kind, name, cf_str_hash(name) & (SYM_HASH_BUCKETS - 1));
+}
+
+bool cf_synth_symbol_in_current_scope(SymKind kind, CfStr name) {
+    int id = cf_synth_find_symbol(kind, name);
+    return id >= 0 && s_symbols[kind].entries[id].scope == s_current_scope;
 }
 
 static CfStr symbol_name(SymKind kind, uint32_t id) {
@@ -3598,6 +3680,7 @@ static void synth_block_in_scope(ExprVal *value, bool same_scope) {
     expect_tok(TOK_LBRACE, "'{'");
     uint32_t prev_locals = s_local_count;
     uint32_t prev_scope = s_scope_current;
+    uint32_t prev_type_scope = cf_synth_scope_enter();
     if (!same_scope) s_scope_current = ++s_scope_next;
     ExprVal empty = {WIRE_NONE, make_type(TY_VOID)};
     if (value) *value = empty;
@@ -3617,6 +3700,7 @@ static void synth_block_in_scope(ExprVal *value, bool same_scope) {
     flush_dirty_flops();
     s_local_count = prev_locals;
     s_scope_current = prev_scope;
+    cf_synth_scope_leave(prev_type_scope);
 }
 
 static void synth_block(ExprVal *value) {
@@ -3882,6 +3966,7 @@ typedef struct {
     int      used;
     int      core_id;
     uint32_t body_pos, body_end;
+    uint32_t scope;           /* type/enumerator scope enclosing the loop */
     CfStr    iv_name;
     CType    iv_type;
     int64_t  init_c, step_c;
@@ -4190,6 +4275,7 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     memset(ps, 0, sizeof(*ps));
     ps->body_pos = body_pos;
     ps->body_end = body_end;
+    ps->scope = s_current_scope;
     ps->iv_name = iv_name;
     ps->iv_type        = iv_loc->type;
     ps->init_c         = init_c;
@@ -4576,9 +4662,12 @@ static void synth_parallel_sites(void) {
         s_loop_is_switch[s_loop_sp] = 0;
         s_loop_sp++;
         cf_token_pos = ps->body_pos;
+        uint32_t prev_type_scope = s_current_scope;
+        s_current_scope = ps->scope;
         s_in_par_synth = true;
         synth_stmt();
         s_in_par_synth = false;
+        s_current_scope = prev_type_scope;
         s_local_count = prev_locals;
         s_loop_sp--;
 
@@ -7267,6 +7356,8 @@ static void reset_synthesis(void) {
     s_cur_core = NULL;
     s_local_count = s_user_lbl_count = s_user_lbl_highwater = 0;
     s_scope_next = s_scope_current = 0;
+    s_scope_count = 0;
+    s_parameter_scope = 0;
     s_static_local_seq = 0;
     cf_token_pos              = 0;
 
@@ -7368,6 +7459,7 @@ static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, 
         s_local_count    = 0;
         s_scope_next     = 0;
         s_scope_current  = 0;
+        s_current_scope  = 0;
         s_loop_sp        = 0;
         s_user_lbl_count = s_user_lbl_highwater = 0;
         for (uint32_t i = 0; i < MAX_LOCALS; i++) {
@@ -7421,8 +7513,11 @@ static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, 
             }
         }
 
+        uint32_t saved_type_scope = s_current_scope;
+        s_current_scope = fb->param_scope;
         cf_token_pos = fb->body_tok;
         synth_block_in_scope(NULL, true);   /* parameters share the body scope */
+        s_current_scope = saved_type_scope;
         flush_dirty_flops();
 
         for (uint32_t ul = 0; ul < s_user_lbl_count; ul++) {
@@ -7765,6 +7860,7 @@ void cf_synth_program(void) {
                 FuncBodyInfo *fb = &s_func_bodies[s_func_body_count++];
                 fb->core_id  = cid;
                 fb->body_tok = cf_token_pos;
+                fb->param_scope = cf_synth_parameter_scope();
                 fb->reachable = false;
                 fb->ir_count = 0;
 
