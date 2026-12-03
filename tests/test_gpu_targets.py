@@ -8,6 +8,7 @@ are absent. End-to-end kernel correctness needs hardware -- see docs/gpu-targets
 """
 import glob
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -217,6 +218,18 @@ def main():
         if not ok:
             print(f"         out={atomic.stdout[:200]!r} err={atomic.stderr[:200]!r}")
             fails += 1
+
+        if int(platform.mac_ver()[0].split(".")[0] or 0) >= 27:
+            ordered = run([CF, "--gpu=metal", "--gpu-run", "-e",
+                           "static int g; int k(void) { int expected = 8; __atomic_store_n(&g, 6, 3); "
+                           "__atomic_thread_fence(5); int a = __atomic_fetch_add(&g, 2, 4); "
+                           "int b = __atomic_compare_exchange_n(&g, &expected, 9, 0, 5, 2); "
+                           "return a == 6 && b && __atomic_load_n(&g, 2) == 9; }"])
+            ok = ordered.returncode == 0 and ordered.stdout == "result=1\n"
+            print(f"  [{'PASS' if ok else 'FAIL'}] Metal runs ordered atomics and device fences")
+            if not ok:
+                print(f"         out={ordered.stdout[:200]!r} err={ordered.stderr[:300]!r}")
+                fails += 1
 
         strings = run([CF, "--gpu=metal", "--gpu-run", "--gpu-arg=1", "-e",
                        '#include <stdio.h>\nstatic const char *s = "hello"; '

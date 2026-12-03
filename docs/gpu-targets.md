@@ -107,9 +107,9 @@ diagnostic naming the op, node and core. Metal supports pointers to string
 literals in device code and supports `puts` in ordinary kernels. Bare-metal intrinsics remain
 unsupported everywhere.
 
-Metal lowers explicit relaxed 32-bit atomic loads, stores, fetch operations,
-exchange and compare-exchange. Wider atomics, stronger orders and fences are
-diagnosed during emission.
+Metal lowers 32-bit atomic loads, stores, fetch operations, exchange and
+compare-exchange. Ordered atomics and device fences require Metal Shading
+Language 4.1. Other object widths are diagnosed during emission.
 
 Metal maps common single-precision math calls such as `sinf`, `cosf`, `logf`
 and `powf` to the corresponding MSL functions.

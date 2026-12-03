@@ -207,7 +207,7 @@ static void emit_metal_string_pool(void) {
     gpu_printf("template <typename T> static inline T cf_load_at(uint64_t a) {\n");
     if (g_cf.str_used)
         gpu_printf("  if (a & CF_STRING_TAG) return *(constant T *)(cf_strings + (a & ~CF_STRING_TAG));\n");
-    gpu_printf("  return *(device volatile T *)a;\n}\n\n");
+    gpu_printf("  return *(CF_DEVICE volatile T *)a;\n}\n\n");
 }
 
 static void mark_printf_args(uint32_t idx, uint32_t begin, const char *core) {
@@ -431,48 +431,68 @@ static void emit_call_args(uint32_t callee, uint8_t aux) {
     (void)callee;
 }
 
+static unsigned atomic_order(const Node *n) {
+    return (unsigned)n->imm & ((1u << ATOMIC_ORDER_BITS) - 1u);
+}
+
+static const char *metal_order(unsigned order) {
+    static const char *const orders[] = {
+        [ATOMIC_RELAXED] = "memory_order_relaxed", [ATOMIC_CONSUME] = "memory_order_acquire",
+        [ATOMIC_ACQUIRE] = "memory_order_acquire", [ATOMIC_RELEASE] = "memory_order_release",
+        [ATOMIC_ACQ_REL] = "memory_order_acq_rel", [ATOMIC_SEQ_CST] = "memory_order_seq_cst",
+    };
+    return orders[order];
+}
+
+static bool ordered_atomic(const Node *n) {
+    return atomic_order(n) != ATOMIC_RELAXED ||
+           (n->op == OP_ATOMIC_CAS && ((unsigned)n->imm >> ATOMIC_ORDER_BITS) != ATOMIC_RELAXED);
+}
+
 static void emit_metal_atomic(uint32_t idx, const Node *n, const char *core) {
     static const char *const rmw[] = {
         [ATOMIC_RMW_AND] = "fetch_and", [ATOMIC_RMW_OR] = "fetch_or",
         [ATOMIC_RMW_XOR] = "fetch_xor", [ATOMIC_RMW_EXCHANGE] = "exchange",
     };
-    unsigned order = (unsigned)n->imm & ((1u << ATOMIC_ORDER_BITS) - 1u);
+    const char *order = metal_order(atomic_order(n));
     unsigned extra = (unsigned)n->imm >> ATOMIC_ORDER_BITS;
-    if (order != ATOMIC_RELAXED || (n->op == OP_ATOMIC_CAS && extra != ATOMIC_RELAXED))
-        cf_die(0, "GPU/Metal: %s in core '%s' requires relaxed memory order", cf_op_name(n->op), core);
+    if (n->op == OP_ATOMIC_FENCE) {
+        gpu_printf("  atomic_thread_fence(mem_flags::mem_device, %s);\n", order);
+        return;
+    }
     if (n->aux != MEM_I32 && n->aux != MEM_U32)
         cf_die(0, "GPU/Metal: %s in core '%s' requires a 32-bit atomic object", cf_op_name(n->op), core);
 
     char addr[32], val[32];
     reg(addr, sizeof(addr), n->in0);
     reg(val, sizeof(val), n->in1);
+    const char *scope = ordered_atomic(n) ? ", mem_flags::mem_device" : "";
     switch (n->op) {
     case OP_ATOMIC_LD:
-        gpu_printf("  r%u = atomic_load_explicit((device atomic_uint *)%s, memory_order_relaxed);\n",
-                   idx, addr);
+        gpu_printf("  r%u = atomic_load_explicit((CF_DEVICE atomic_uint *)%s, %s%s);\n", idx, addr, order, scope);
         break;
     case OP_ATOMIC_ST:
-        gpu_printf("  atomic_store_explicit((device atomic_uint *)%s, (uint)%s, memory_order_relaxed);\n",
-                   addr, val);
+        gpu_printf("  atomic_store_explicit((CF_DEVICE atomic_uint *)%s, (uint)%s, %s%s);\n",
+                   addr, val, order, scope);
         break;
     case OP_ATOMIC_CAS: {
         char desired[32]; reg(desired, sizeof(desired), n->in2);
-        gpu_printf("  { device uint *expected = (device uint *)%s;\n"
+        gpu_printf("  { CF_DEVICE uint *expected = (CF_DEVICE uint *)%s;\n"
                    "    uint old = *expected, observed = old;\n"
                    "    bool ok;\n"
-                   "    do { ok = atomic_compare_exchange_weak_explicit((device atomic_uint *)%s,\n"
-                   "             &observed, (uint)%s, memory_order_relaxed, memory_order_relaxed);\n"
+                   "    do { ok = atomic_compare_exchange_weak_explicit((CF_DEVICE atomic_uint *)%s,\n"
+                   "             &observed, (uint)%s, %s, %s%s);\n"
                    "    } while (!ok && observed == old);\n"
                    "    if (!ok) *expected = observed;\n"
-                   "    r%u = ok; }\n", val, addr, desired, idx);
+                   "    r%u = ok; }\n", val, addr, desired, order, metal_order(extra), scope, idx);
         break;
     }
     default: {
         const char *fn = n->op == OP_ATOMIC_ADD ? "fetch_add" :
                          extra < sizeof(rmw) / sizeof(*rmw) ? rmw[extra] : NULL;
         if (!fn) reject(n->op, idx, core, n);
-        gpu_printf("  r%u = atomic_%s_explicit((device atomic_uint *)%s, (uint)%s, memory_order_relaxed);\n",
-                   idx, fn, addr, val);
+        gpu_printf("  r%u = atomic_%s_explicit((CF_DEVICE atomic_uint *)%s, (uint)%s, %s%s);\n",
+                   idx, fn, addr, val, order, scope);
         break;
     }
     }
@@ -488,7 +508,8 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         gpu_printf("  r%u = CF_STRING_TAG | %du;\n", idx, n->imm);
         return;
     case OP_CONST: emit_const(idx, n); return;
-    case OP_ATOMIC_LD: case OP_ATOMIC_ST: case OP_ATOMIC_ADD: case OP_ATOMIC_RMW: case OP_ATOMIC_CAS:
+    case OP_ATOMIC_LD: case OP_ATOMIC_ST: case OP_ATOMIC_ADD: case OP_ATOMIC_RMW:
+    case OP_ATOMIC_CAS: case OP_ATOMIC_FENCE:
         if (!s_msl) reject(n->op, idx, core, n);
         emit_metal_atomic(idx, n, core);
         return;
@@ -776,10 +797,10 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         if (!s_msl) reject(n->op, idx, core, n);
         reg(a, sizeof(a), n->in0);
         if (n->in1 == WIRE_NONE) {
-            gpu_printf("  for (uint j = 0; j < %du; j++) ((device uchar *)%s)[j] = 0;\n", n->imm, a);
+            gpu_printf("  for (uint j = 0; j < %du; j++) ((CF_DEVICE uchar *)%s)[j] = 0;\n", n->imm, a);
         } else {
             char b[32]; reg(b, sizeof(b), n->in1);
-            gpu_printf("  for (uint j = 0; j < %du; j++) ((device uchar *)%s)[j] = cf_load_at<uchar>(%s + j);\n",
+            gpu_printf("  for (uint j = 0; j < %du; j++) ((CF_DEVICE uchar *)%s)[j] = cf_load_at<uchar>(%s + j);\n",
                        n->imm, a, b);
         }
         return;
@@ -834,7 +855,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
             } else {
                 const char *ct = mk == MEM_F64 ? "uint64_t" : mk == MEM_F32 && !is_fp(n->in2)
                                  ? "uint32_t" : mem_ctype(mk);
-                gpu_printf("  *(device volatile %s *)%s = (%s)%s;\n", ct, addr, ct, v);
+                gpu_printf("  *(CF_DEVICE volatile %s *)%s = (%s)%s;\n", ct, addr, ct, v);
             }
         }
         return;
@@ -1157,6 +1178,29 @@ static void mark_core(uint32_t id) {
     }
 }
 
+static void select_entry_core(void) {
+    memset(s_emit_core, 0, sizeof(s_emit_core));
+    for (uint32_t i = 0; i < g_cf.core_count; i++) {
+        if (!g_cf.cores[i].is_defined) continue;
+        if (s_kernel_filter[0] && strcmp(s_kernel_filter, g_cf.cores[i].name) != 0) continue;
+        s_entry_core = i;
+        mark_core(i);
+        return;
+    }
+    cf_die(0, "GPU kernel '%s' not found (check --gpu-kernel)", s_kernel_filter);
+}
+
+static bool uses_ordered_atomics(void) {
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        if (!s_emit_core[c]) continue;
+        for (uint32_t i = g_cf.cores[c].start_node; i < g_cf.cores[c].end_node; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if (!(n->flags & FLAG_DEAD) && cf_op_is_atomic(n->op) && ordered_atomic(n)) return true;
+        }
+    }
+    return false;
+}
+
 static void emit_core(const IPCore *core) {
     uint32_t begin = core->start_node, end = core->end_node;
     if (end <= begin || end > g_cf.node_count) return;
@@ -1287,9 +1331,9 @@ static void emit_core(const IPCore *core) {
         if (s_msl) {
             gpu_printf("kernel void cf_k_%u(CF_DEVICE uint64_t *cf_args_pool,\n"
                        "                    CF_DEVICE uchar *cf_globals_pool,\n"
-                       "                    CF_DEVICE coherent atomic_uint *job_count,\n"
-                       "                    CF_DEVICE coherent atomic_uint *jobs_done,\n"
-                       "                    CF_DEVICE coherent atomic_uint *control,\n"
+                       "                    device coherent atomic_uint *job_count,\n"
+                       "                    device coherent atomic_uint *jobs_done,\n"
+                       "                    device coherent atomic_uint *control,\n"
                        "                    ushort cf_tid [[thread_position_in_threadgroup]],\n"
                        "                    ushort cf_gid [[threadgroup_position_in_grid]]) {\n", cid);
             gpu_printf("  uint cf_gbytes = atomic_load_explicit(&control[1], memory_order_relaxed);\n"
@@ -1557,8 +1601,14 @@ gpu_printf("struct CfVec { uint64_t u[2]; };\n"
 }
 
 static void emit_metal_types(void) {
-    gpu_printf("#include <metal_stdlib>\nusing namespace metal;\n"
-               "#define CF_DEVICE device\n"
+    gpu_printf("#include <metal_stdlib>\nusing namespace metal;\n");
+    if (uses_ordered_atomics())
+        gpu_printf("#if __METAL_VERSION__ < 410\n"
+                   "#error Ordered atomics require Metal Shading Language 4.1\n"
+                   "#endif\n"
+                   "#define CF_DEVICE device coherent(device)\n");
+    else gpu_printf("#define CF_DEVICE device\n");
+    gpu_printf(
                "#define CF_SOFT_F64\n"
                "#define CF_F64 uint64_t\n"
                "#define CF_F64_TO_BITS(x) (x)\n\n"
@@ -1620,6 +1670,7 @@ void cf_gpu_emit_source(void) {
     s_ptx = (g_cf.target_arch == ARCH_CUDA);
     s_msl = (g_cf.target_arch == ARCH_METAL);
     s_hip = (g_cf.target_arch == ARCH_HIP);
+    select_entry_core();
     if (s_ptx) {
         gpu_printf("// CFabric PTX — generated, do not edit\n");
         gpu_printf(".version 7.0\n.target sm_70\n.address_size 64\n\n");
@@ -1666,19 +1717,7 @@ void cf_gpu_emit_source(void) {
                    "  return cf_bits_u64((double)cf_bits_f32(f)); }\n\n");
         emit_device_helpers();
     }
-    for (uint32_t i = 0; i < g_cf.core_count; i++) s_emit_core[i] = false;
-    int entry = -1;
-    for (uint32_t i = 0; i < g_cf.core_count; i++) {
-        if (!g_cf.cores[i].is_defined) continue;
-        if (s_kernel_filter[0]) {
-            if (strcmp(s_kernel_filter, g_cf.cores[i].name) == 0) { entry = (int)i; break; }
-        } else { entry = (int)i; break; }
-    }
-    if (entry < 0)
-        cf_die(0, "GPU kernel '%s' not found (check --gpu-kernel)", s_kernel_filter);
-    s_entry_core = (uint32_t)entry;
-    mark_core((uint32_t)entry);
-    emit_core(&g_cf.cores[entry]);
+    emit_core(&g_cf.cores[s_entry_core]);
     s_gpu_src[s_gpu_len] = '\0';
 }
 
@@ -1693,6 +1732,7 @@ void cf_gpu_emit_persistent(void) {
     s_msl = (g_cf.target_arch == ARCH_METAL);
     s_hip = (g_cf.target_arch == ARCH_HIP);
     s_persistent = true;
+    select_entry_core();
     if (s_msl) {
         gpu_printf("// CFabric persistent MSL — generated, do not edit\n");
         emit_metal_types();
@@ -1728,15 +1768,7 @@ void cf_gpu_emit_persistent(void) {
                    "  return cf_bits_u64((double)cf_bits_f32(f)); }\n\n");
         emit_device_helpers();
     }
-    for (uint32_t i = 0; i < g_cf.core_count; i++) s_emit_core[i] = false;
-    for (uint32_t i = 0; i < g_cf.core_count; i++) {
-        if (!g_cf.cores[i].is_defined) continue;
-        if (s_kernel_filter[0] && strcmp(s_kernel_filter, g_cf.cores[i].name) != 0) continue;
-        s_entry_core = i;
-        mark_core(i);
-        emit_core(&g_cf.cores[i]);
-        break;
-    }
+    emit_core(&g_cf.cores[s_entry_core]);
     s_gpu_src[s_gpu_len] = '\0';
 }
 
