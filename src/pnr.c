@@ -91,6 +91,19 @@ static const uint8_t X64_CALLER_FP[6]  = { 32+6, 32+7, 32+8, 32+9, 32+10, 32+11 
 static const uint8_t X64_FP_COMB[13]   = { 32+12, 32+13, 32+14, 32+15, 32+3, 32+4, 32+5,
                                            32+6, 32+7, 32+8, 32+9, 32+10, 32+11 };
 
+/* x86-64 destination tying: the candidate input wire may hand its register
+ * to the op's destination only when it is a plain combinational wire (not a
+ * pinned Flip-Flop read) that dies exactly at this node. */
+static bool x64_tie_ok(const IPCore *core, uint16_t w, uint32_t i) {
+    (void)core;
+    if (w == WIRE_NONE) return false;
+    const Node *m = &g_cf.nodes[w];
+    if (m->flags & FLAG_DEAD) return false;
+    if (m->reg == REG_NONE || m->reg == REG_SPILLED || m->reg >= 64) return false;
+    if (m->op == OP_FFLOP_RD && (m->flags & FLAG_PINNED)) return false;
+    return s_last_use[w] == i;
+}
+
 static bool op_produces_value(uint8_t op) {
     switch (op) {
     case OP_NOP:
@@ -803,6 +816,67 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             n->reg  = REG_SPILLED;
             n->next = num_spills++;
             continue;
+        }
+
+        /* 4c-bis (x86-64 only): two-operand destination tying. x86-64 ALU/FP
+         * ops are destructive, so the emitter emits `mov rd, rn; op rd, rm`
+         * whenever the destination lands in a fresh register. When an input
+         * wire dies at this node, hand its register to the destination: the
+         * leading move disappears and the op becomes one instruction.
+         * Both x64 pools are caller-saved, and 4c already spilled anything
+         * that crosses a call, so no extra call-crossing check is needed. */
+        if (target_arch == ARCH_X64 && s_last_use[i] > i && s_last_use[i] < end) {
+            uint16_t tie = WIRE_NONE;
+            if (!is_fp) {
+                uint8_t op = n->op;
+                if (op == OP_ADD || op == OP_SUB || op == OP_AND ||
+                    op == OP_OR || op == OP_XOR || op == OP_MUL) {
+                    tie = n->in0;
+                    /* in1 is fine too for commutative ops when in0 is pinned */
+                    if (!x64_tie_ok(core, tie, i) &&
+                        (op == OP_ADD || op == OP_AND || op == OP_OR || op == OP_XOR || op == OP_MUL))
+                        tie = n->in1;
+                }
+            } else {
+                uint8_t op = n->op;
+                if (op == OP_FADD || op == OP_FSUB || op == OP_FMUL || op == OP_FDIV ||
+                    op == OP_FMIN || op == OP_FMAX || op == OP_DSP_FMADD || op == OP_DSP_FMSUB)
+                    tie = n->in0;
+            }
+            if (tie != WIRE_NONE && x64_tie_ok(core, tie, i)) {
+                uint8_t preg = g_cf.nodes[tie].reg;
+                int pool = -1;
+                if (is_fp) {
+                    for (int r = 0; r < n_active_fp_comb; r++)
+                        if (active_fp_comb[r] == preg) { pool = r; break; }
+                } else {
+                    for (int r = 0; r < n_active_int_comb; r++)
+                        if (active_int_comb[r] == preg) { pool = r; break; }
+                }
+                if (pool >= 0 && (is_fp ? fp_free_at[pool] : int_free_at[pool]) <= (int32_t)i) {
+                    if (i >= main_end) {
+                        uint32_t orig = s_cold_origin[i];
+                        bool clash = false;
+                        for (uint32_t k = start; k < orig; k++) {
+                            const Node *kn = &g_cf.nodes[k];
+                            if (!(kn->flags & FLAG_DEAD) && kn->reg == preg && s_last_use[k] > orig) {
+                                clash = true; break;
+                            }
+                        }
+                        if (!clash) {
+                            if (is_fp) fp_free_at[pool] = (int32_t)end_use;
+                            else       int_free_at[pool] = (int32_t)end_use;
+                            n->reg = preg;
+                            continue;
+                        }
+                    } else {
+                        if (is_fp) fp_free_at[pool] = (int32_t)end_use;
+                        else       int_free_at[pool] = (int32_t)end_use;
+                        n->reg = preg;
+                        continue;
+                    }
+                }
+            }
         }
 
         /* 4d. Allocate from appropriate combinational register pool */
