@@ -154,7 +154,7 @@ static int metal_write_stdout(void *buffer) {
     return 0;
 }
 
-static int metal_stdout_launch_status(void *command_buffer) {
+static int metal_launch_status(void *command_buffer) {
     void *err = OBJC(void *(*)(void *, void *))(command_buffer, s_metal.get_sel("error"));
     if (!err) return 0;
     metal_error(err, "kernel launch failed");
@@ -280,6 +280,7 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
                            "GPU/Metal: command queue creation failed"); goto done; }
     void *cb = OBJC(void *(*)(void *, void *))(queue, s_metal.get_sel("commandBuffer"));
     void *enc = OBJC(void *(*)(void *, void *))(cb, s_metal.get_sel("computeCommandEncoder"));
+    if (!enc) { metal_error(NULL, "cannot create compute command encoder"); goto done; }
     OBJC(void (*)(void *, void *, void *))(enc, s_metal.get_sel("setComputePipelineState:"), pipeline);
     OBJC(void (*)(void *, void *, void *, unsigned long long, unsigned long long))(
         enc, s_metal.get_sel("setBuffer:offset:atIndex:"), args_buf, 0ULL, 0ULL);
@@ -298,7 +299,7 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
     OBJC(void (*)(void *, void *))(enc, s_metal.get_sel("endEncoding"));
     OBJC(void (*)(void *, void *))(cb, s_metal.get_sel("commit"));
     OBJC(void (*)(void *, void *))(cb, s_metal.get_sel("waitUntilCompleted"));
-    if (stdout_buf && metal_stdout_launch_status(cb) != 0) goto done;
+    if (metal_launch_status(cb) != 0) goto done;
 
     if (args) memcpy(args, ap, arg_bytes);
     if (globals_buf && globals) {
@@ -402,9 +403,11 @@ int cf_metal_launch_batch(const char *source, const void *calls_v, int ncalls,
     if (!s_res_cache.queue)
         s_res_cache.queue = OBJC(void *(*)(void *, void *))(
             s_metal.device, s_metal.get_sel("newCommandQueue"));
+    if (!s_res_cache.queue) { metal_error(NULL, "command queue creation failed"); goto done; }
     void *cb = OBJC(void *(*)(void *, void *))(s_res_cache.queue,
                                                s_metal.get_sel("commandBuffer"));
     void *enc = OBJC(void *(*)(void *, void *))(cb, s_metal.get_sel("computeCommandEncoder"));
+    if (!enc) { metal_error(NULL, "cannot create compute command encoder"); goto done; }
     OBJC(void (*)(void *, void *, void *))(enc, s_metal.get_sel("setComputePipelineState:"), pipeline);
 
     unsigned total = blocks * threads ? blocks * threads : 1u;
@@ -446,7 +449,7 @@ int cf_metal_launch_batch(const char *source, const void *calls_v, int ncalls,
     OBJC(void (*)(void *, void *))(enc, s_metal.get_sel("endEncoding"));
     OBJC(void (*)(void *, void *))(cb, s_metal.get_sel("commit"));
     OBJC(void (*)(void *, void *))(cb, s_metal.get_sel("waitUntilCompleted"));
-    if (has_stdout && metal_stdout_launch_status(cb) != 0) goto done;
+    if (metal_launch_status(cb) != 0) goto done;
     for (int i = 0; i < ncalls; i++) {
         void *ap = OBJC(void *(*)(void *, void *))(args_buf[i], s_metal.get_sel("contents"));
         memcpy(calls[i].args, ap, (size_t)(calls[i].nargs ? calls[i].nargs : 256u) * 8u);
