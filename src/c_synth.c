@@ -1072,7 +1072,11 @@ static uint16_t emit_typed_arg(CType type, uint16_t wire, uint8_t *gp, uint8_t *
     bool quad = ty_is_quad(type);
     uint8_t flags = type_wire_flags(type);
     uint8_t index = quad || (flags & FLAG_FLOAT) ? (*fp)++ : (*gp)++;
-    return emit_node(OP_ARG, flags, index | (quad ? ARG_QUAD : 0), wire, WIRE_NONE, WIRE_NONE, 0);
+    uint32_t size = 0;
+    if (g_cf.target_arch == ARCH_CUDA && !ty_is_struct(type))
+        size = ty_is_ptr_or_arr(type) ? 8u : cf_type_size(type);
+    return emit_node(OP_ARG, flags, index | (quad ? ARG_QUAD : 0),
+                     wire, WIRE_NONE, WIRE_NONE, (int32_t)size);
 }
 
 static uint16_t quad_result_slot(CType type) {

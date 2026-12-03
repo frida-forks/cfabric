@@ -102,8 +102,9 @@ Metal and HIP additionally lower device-side calls and recursion (an explicit
 frame stack in the per-thread region), indirect calls (function pointers encoded
 as core id + 1), 128-bit SIMD lanes, leading and trailing zero counts, and FP64
 memory. Metal stores binary64 bits and uses software binary64 arithmetic. HIP
-uses native `double`. PTX still rejects calls, SIMD and FP memory with a
-diagnostic naming the op, node and core. Metal supports pointers to string
+uses native `double`. PTX supports string literals and CUDA device `printf`.
+It rejects internal calls, SIMD and FP memory with a diagnostic naming the
+op, node and core. Metal supports pointers to string
 literals in device code and supports `puts` in ordinary kernels. Bare-metal intrinsics remain
 unsupported everywhere.
 
@@ -136,6 +137,11 @@ source file):
 ```sh
 ./cfabric --gpu=metal --gpu-run --gpu-arg=3 --gpu-arg=4 program.c
 ```
+
+CUDA device `printf` writes to stdout when the launcher synchronizes the
+kernel. It accepts up to 32 scalar arguments after the format string and
+returns the number of arguments parsed, following the
+[CUDA device printf semantics](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-support.html#printf).
 
 Metal supports literal or runtime `printf` formats with integer, string,
 character, pointer and binary64 conversions, field widths and precisions,

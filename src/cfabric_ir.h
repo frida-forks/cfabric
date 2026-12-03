@@ -406,7 +406,7 @@ enum NetOp {
     OP_BR_CMP,        /* if (in0 <aux:CC> in1) goto label[imm] */
     OP_BR_CMP_IMM,    /* if (in0 <aux:CC> (int16_t)next) goto label[imm] */
     OP_BR_FCMP,       /* if (fp in0 <aux:CC> in1) goto label[imm] */
-    OP_ARG,           /* in0 = val, aux = reg_idx, next = vararg_slot(0xFFFF if fixed), flags = FLOAT/F32 */
+    OP_ARG,           /* in0 = val, aux = reg_idx, next = vararg_slot(0xFFFF if fixed), imm = typed scalar size for CUDA */
     OP_CORE_CALL,     /* imm = core_id, aux = nargs, next = nvarargs */
     OP_CORE_TAIL,     /* imm = core_id, aux = nargs */
     OP_EXTERN_CALL,   /* imm = extern_id, aux = nargs, next = nvarargs */

@@ -212,14 +212,55 @@ static void emit_metal_string_pool(void) {
 
 static void mark_printf_args(uint32_t idx, uint32_t begin, const char *core) {
     const Node *call = &g_cf.nodes[idx];
+    const char *backend = s_ptx ? "CUDA" : "Metal";
     if (!call->aux || call->aux > idx - begin)
-        cf_die(0, "GPU/Metal: invalid printf arguments in core '%s'", core);
+        cf_die(0, "GPU/%s: invalid printf arguments in core '%s'", backend, core);
+    if (s_ptx && call->aux > 33)
+        cf_die(0, "GPU/CUDA: printf takes at most 32 arguments after the format");
     for (uint32_t i = idx - call->aux; i < idx; i++) {
         const Node *arg = &g_cf.nodes[i];
         if (arg->op != OP_ARG || arg->in0 == WIRE_NONE || (arg->flags & FLAG_DEAD))
-            cf_die(0, "GPU/Metal: invalid printf arguments in core '%s'", core);
+            cf_die(0, "GPU/%s: invalid printf arguments in core '%s'", backend, core);
+        if (s_ptx && arg->imm != 4 && arg->imm != 8)
+            cf_die(0, "GPU/CUDA: unsupported printf argument size in core '%s'", core);
         s_printf_arg[i] = true;
     }
+}
+
+static void emit_ptx_printf_call(uint32_t idx, unsigned nargs) {
+    uint32_t first = idx - nargs;
+    gpu_printf("  {\n"
+               "    .reg .b32 %%cf_print_tmp;\n"
+               "    .param .b64 cf_format, cf_argv;\n"
+               "    .param .b32 cf_print_result;\n");
+    if (nargs > 1) {
+        gpu_printf("    .local .align 8 .b8 cf_valist[%u];\n"
+                   "    .reg .b64 %%cf_va;\n", (nargs - 1u) * 8u);
+        unsigned off = 0;
+        /* CUDA vprintf reads a packed list of naturally aligned values. */
+        for (uint32_t i = first + 1; i < idx; i++) {
+            const Node *arg = &g_cf.nodes[i];
+            unsigned size = (unsigned)arg->imm;
+            off = (off + size - 1u) & ~(size - 1u);
+            if (size == 4) {
+                gpu_printf("    cvt.u32.u64 %%cf_print_tmp, %%r%u;\n"
+                           "    st.local.b32 [cf_valist + %u], %%cf_print_tmp;\n", arg->in0, off);
+            } else {
+                gpu_printf("    st.local.b64 [cf_valist + %u], %%r%u;\n", off, arg->in0);
+            }
+            off += size;
+        }
+        gpu_printf("    mov.u64 %%cf_va, cf_valist;\n"
+                   "    cvta.local.u64 %%cf_va, %%cf_va;\n"
+                   "    st.param.b64 [cf_argv], %%cf_va;\n");
+    } else {
+        gpu_printf("    st.param.b64 [cf_argv], 0;\n");
+    }
+    gpu_printf("    st.param.b64 [cf_format], %%r%u;\n"
+               "    call (cf_print_result), vprintf, (cf_format, cf_argv);\n"
+               "    ld.param.b32 %%cf_print_tmp, [cf_print_result];\n"
+               "    cvt.s64.s32 %%r%u, %%cf_print_tmp;\n"
+               "  }\n", g_cf.nodes[first].in0, idx);
 }
 
 static void emit_printf_call(uint32_t idx, unsigned nargs) {
@@ -504,8 +545,15 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
     switch (n->op) {
     case OP_NOP: return;
     case OP_STR_ADDR:
-        if (!s_msl) reject(n->op, idx, core, n);
-        gpu_printf("  r%u = CF_STRING_TAG | %du;\n", idx, n->imm);
+        if (s_ptx) {
+            gpu_printf("  mov.u64 %%r%u, cf_strings;\n"
+                       "  cvta.global.u64 %%r%u, %%r%u;\n", idx, idx, idx);
+            if (n->imm) gpu_printf("  add.u64 %%r%u, %%r%u, %d;\n", idx, idx, n->imm);
+        } else if (s_msl) {
+            gpu_printf("  r%u = CF_STRING_TAG | %du;\n", idx, n->imm);
+        } else {
+            reject(n->op, idx, core, n);
+        }
         return;
     case OP_CONST: emit_const(idx, n); return;
     case OP_ATOMIC_LD: case OP_ATOMIC_ST: case OP_ATOMIC_ADD: case OP_ATOMIC_RMW:
@@ -629,7 +677,8 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
             else       gpu_printf("  r%u = %s & 0x%llxULL;\n", idx, aa, mask);
         } else if (n->op == OP_SHL_IMM || n->op == OP_ASR_IMM || n->op == OP_LSR_IMM) {
             unsigned k = (unsigned)n->aux & 63u;
-            if (s_ptx) gpu_printf("  %s.u64 %s, %s, %u;\n", op, d, aa, k);
+            if (s_ptx) gpu_printf("  %s.%s %s, %s, %u;\n", op,
+                                  n->op == OP_SHL_IMM ? "b64" : n->op == OP_ASR_IMM ? "s64" : "u64", d, aa, k);
             else       gpu_printf("  r%u = %s%s %s %u;\n", idx,
                                   n->op == OP_ASR_IMM ? "(int64_t)" : "", aa, cop, k);
         } else {
@@ -706,9 +755,15 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         return;
     case OP_SXTB: case OP_SXTH: case OP_SXTW:
     case OP_UXTB: case OP_UXTH: case OP_UXTW: {
-        if (s_ptx) reject(n->op, idx, core, n);
         char dd[32], aa[32];
         reg(dd, sizeof(dd), (uint16_t)idx); reg(aa, sizeof(aa), n->in0);
+        if (s_ptx) {
+            unsigned bits = (n->op == OP_SXTB || n->op == OP_UXTB) ? 8u :
+                            (n->op == OP_SXTH || n->op == OP_UXTH) ? 16u : 32u;
+            char sign = n->op == OP_SXTB || n->op == OP_SXTH || n->op == OP_SXTW ? 's' : 'u';
+            gpu_printf("  cvt.%c64.%c%u %s, %s;\n", sign, sign, bits, dd, aa);
+            return;
+        }
         const char *t = n->op == OP_SXTB ? "int64_t)(int8_t" :
                         n->op == OP_SXTH ? "int64_t)(int16_t" :
                         n->op == OP_SXTW ? "int64_t)(int32_t" :
@@ -915,6 +970,10 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
     }
     case OP_EXTERN_CALL: {
         const ExternFn *ef = &g_cf.externs[n->imm];
+        if (s_ptx && is_printf_call(n)) {
+            emit_ptx_printf_call(idx, n->aux);
+            return;
+        }
         if (s_msl && emit_metal_math(idx, n, ef->name)) return;
         if (s_msl && !s_persistent && is_puts_call(n)) {
             gpu_printf("  r%u = (uint64_t)cf_puts(cf_stdout, cf_call_args[8]);\n", idx);
@@ -969,8 +1028,8 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         return;
     }
     case OP_ARG: {
+        if (s_printf_arg[idx]) return;
         if (s_c) {
-            if (s_msl && s_printf_arg[idx]) return;
             char aa[32]; reg(aa, sizeof(aa), n->in0);
             if (is_fp(n->in0)) {
                 char packed[160];
@@ -1223,7 +1282,8 @@ static void emit_core(const IPCore *core) {
         const IPCore *cc = &g_cf.cores[c];
         for (uint32_t i = cc->start_node; i < cc->end_node && i < g_cf.node_count; i++) {
             const Node *n = &g_cf.nodes[i];
-            if (s_msl && !(n->flags & FLAG_DEAD) && (is_printf_call(n) || is_puts_call(n))) {
+            if (!(n->flags & FLAG_DEAD) &&
+                ((s_ptx && is_printf_call(n)) || (s_msl && (is_printf_call(n) || is_puts_call(n))))) {
                 if (s_persistent)
                     cf_die(0, "GPU/Metal: %s is unavailable in persistent kernels", g_cf.externs[n->imm].name);
                 if (is_printf_call(n)) mark_printf_args(i, cc->start_node, cc->name);
@@ -1326,7 +1386,9 @@ static void emit_core(const IPCore *core) {
     s_frame_stride = need;
 
     unsigned cid = s_kernel_filter[0] ? 0u : (unsigned)(core - g_cf.cores);
-    if (has_stdout) emit_stdout_helper();
+    if (has_stdout && s_ptx)
+        gpu_printf(".extern .func (.param .b32 status) vprintf(.param .b64 format, .param .b64 argv);\n\n");
+    if (has_stdout && s_msl) emit_stdout_helper();
     if (s_persistent && s_c) {
         if (s_msl) {
             gpu_printf("kernel void cf_k_%u(CF_DEVICE uint64_t *cf_args_pool,\n"
@@ -1382,14 +1444,12 @@ static void emit_core(const IPCore *core) {
                        "    switch (pc) {\n", begin);
     } else if (s_ptx) {
         gpu_printf(".entry cf_k_%u (.param .u64 cf_args, .param .u64 cf_globals) {\n", cid);
-        gpu_printf("  .reg .b64 ");
-        bool any = false;
+        gpu_printf("  .reg .b64 %%cf_args, %%cf_globals");
         for (uint32_t i = 0; i < g_cf.node_count; i++)
-            if (s_used[i] && !is_fp((uint16_t)i)) { gpu_printf("%s%%r%u", any ? ", " : "", i); any = true; }
-        if (!any) gpu_printf("%%r0");
+            if (s_used[i]) gpu_printf(", %%r%u", i);
         gpu_printf(";\n  .reg .pred %%p<%u>;\n", g_cf.node_count + 2u);
-        gpu_printf("  ld.param.u64 %%cf_args, [cf_args];\n  ld.param.u64 %%cf_globals, [cf_globals];\n");
         gpu_printf("  .local .align 8 .b64 cf_locals[%u];\n", max_slot + 1u);
+        gpu_printf("  ld.param.u64 %%cf_args, [cf_args];\n  ld.param.u64 %%cf_globals, [cf_globals];\n");
     } else {
         if (s_msl)
             gpu_printf("kernel void cf_k_%u(CF_DEVICE uint64_t *cf_args, CF_DEVICE uchar *cf_globals,\n"
@@ -1672,8 +1732,16 @@ void cf_gpu_emit_source(void) {
     s_hip = (g_cf.target_arch == ARCH_HIP);
     select_entry_core();
     if (s_ptx) {
-        gpu_printf("// CFabric PTX — generated, do not edit\n");
+        gpu_printf("// CFabric PTX - generated, do not edit\n");
         gpu_printf(".version 7.0\n.target sm_70\n.address_size 64\n\n");
+        if (g_cf.str_used) {
+            gpu_printf(".global .align 8 .b8 cf_strings[%u] = {\n", g_cf.str_used);
+            for (uint32_t i = 0; i < g_cf.str_used; i++) {
+                if (i) gpu_printf(i % 32u == 0 ? ",\n" : ", ");
+                gpu_printf("%u", (unsigned char)g_cf.str_pool[i]);
+            }
+            gpu_printf("\n};\n\n");
+        }
     } else if (s_msl) {
         gpu_printf("// CFabric MSL — generated, do not edit\n");
         emit_metal_types();

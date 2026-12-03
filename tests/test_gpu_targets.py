@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""GPU target smoke tests: PTX/HIP source emission, flag conflicts and the
-no-driver failure path.
-
-No GPU or vendor toolchain is required: these tests only check the generated
-text and that the in-process launcher fails cleanly when the driver libraries
-are absent. End-to-end kernel correctness needs hardware -- see docs/gpu-targets.md.
-"""
+"""GPU source emission, flag conflicts, and optional vendor compilation and launches."""
 import glob
 import os
 import platform
@@ -18,6 +12,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CF = os.path.join(ROOT, "cfabric")
 SRC = "int f(int a, int b){ return (a + b) * 2; } int main(void){ return f(3,4); }"
 HELLO = '#include <stdio.h>\nint main(void) { printf("Hello World\\n"); }'
+CUDA_FORMAT = ('#include <stdio.h>\nint main(int x) { '
+               'return printf("%d %d %s %lld %.2f\\n", x, -15, "abc" + 1, -8LL, 2.5); }')
 
 
 def rocm_libdir():
@@ -43,7 +39,7 @@ def run(args, cwd=ROOT):
 
 
 def main():
-    print("\n=== GPU targets (source emission only) ===")
+    print("\n=== GPU targets ===")
     if not os.path.exists(CF):
         print("  [SKIP] cfabric binary not built")
         return 0
@@ -57,6 +53,32 @@ def main():
     if not ok:
         print(f"         rc={r.returncode} out={r.stdout[:200]!r} err={r.stderr[:200]!r}")
         fails += 1
+
+    cuda_available = True
+    for source, output in [(HELLO, "Hello World\nresult=0\n"),
+                           (CUDA_FORMAT, "-7 -15 bc -8 2.50\nresult=5\n")]:
+        r = run([CF, "--gpu=cuda", "-e", source])
+        ok = (r.returncode == 0 and ".global .align 8 .b8 cf_strings[" in r.stdout and
+              "cvta.global.u64" in r.stdout and "call (cf_print_result), vprintf" in r.stdout)
+        print(f"  [{'PASS' if ok else 'FAIL'}] CUDA emits printf for {output.splitlines()[0]!r}")
+        if not ok:
+            print(f"         rc={r.returncode} out={r.stdout[:200]!r} err={r.stderr[:200]!r}")
+            fails += 1
+            continue
+
+        if not cuda_available:
+            continue
+        r = run([CF, "--gpu=cuda", "--gpu-run", "--gpu-arg=-7", "-e", source])
+        if r.returncode != 0 and ("libcuda.so not available" in r.stderr or
+                                  "no usable CUDA device" in r.stderr):
+            print("  [SKIP] live CUDA printf (CUDA driver or device unavailable)")
+            cuda_available = False
+            continue
+        ok = r.returncode == 0 and r.stdout == output
+        print(f"  [{'PASS' if ok else 'FAIL'}] CUDA runs printf for {output.splitlines()[0]!r}")
+        if not ok:
+            print(f"         rc={r.returncode} out={r.stdout[:200]!r} err={r.stderr[:200]!r}")
+            fails += 1
 
     # 2. HIP text
     r = run([CF, "--gpu=hip", "-e", SRC])
