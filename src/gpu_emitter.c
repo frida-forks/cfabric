@@ -145,6 +145,35 @@ static bool is_puts_call(const Node *n) {
     return n->op == OP_EXTERN_CALL && strcmp(g_cf.externs[n->imm].name, "puts") == 0;
 }
 
+static bool emit_metal_math(uint32_t idx, const Node *n, const char *name) {
+    static const char *const unary[] = {
+        "acos", "asin", "atan", "ceil", "cos", "cosh", "exp", "exp2", "floor",
+        "log", "log2", "log10", "round", "sin", "sinh", "sqrt", "tan", "tanh", "trunc",
+    };
+    static const char *const binary[] = { "atan2", "fmax", "fmin", "fmod", "pow" };
+    size_t len = strlen(name);
+    if (len < 2 || name[len - 1] != 'f' || !is_f32((uint16_t)idx)) return false;
+    const char *const *names;
+    size_t count;
+    if (n->aux == 1) {
+        names = unary;
+        count = sizeof(unary) / sizeof(*unary);
+    } else if (n->aux == 2) {
+        names = binary;
+        count = sizeof(binary) / sizeof(*binary);
+    } else return false;
+
+    for (size_t i = 0; i < count; i++) {
+        const char *fn = names[i];
+        if (strlen(fn) != len - 1 || strncmp(name, fn, len - 1) != 0) continue;
+        gpu_printf("  r%u = metal::%s(cf_bits_f32((uint)cf_call_args[0])", idx, fn);
+        if (n->aux == 2) gpu_printf(", cf_bits_f32((uint)cf_call_args[1])");
+        gpu_printf(");\n");
+        return true;
+    }
+    return false;
+}
+
 /* Preserve the address space of literals through C pointer arithmetic and calls. */
 static void emit_metal_string_pool(void) {
     if (g_cf.str_used) {
@@ -827,6 +856,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
     }
     case OP_EXTERN_CALL: {
         const ExternFn *ef = &g_cf.externs[n->imm];
+        if (s_msl && emit_metal_math(idx, n, ef->name)) return;
         if (s_msl && !s_persistent && is_puts_call(n)) {
             gpu_printf("  r%u = (uint64_t)cf_puts(cf_stdout, cf_call_args[8]);\n", idx);
             return;

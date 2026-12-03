@@ -111,6 +111,9 @@ Metal lowers explicit relaxed 32-bit atomic loads, stores, fetch operations,
 exchange and compare-exchange. Wider atomics, stronger orders and fences are
 diagnosed during emission.
 
+Metal maps common single-precision math calls such as `sinf`, `cosf`, `logf`
+and `powf` to the corresponding MSL functions.
+
 ### Running a kernel from the CLI
 
 `__cf_tid()` (declared in the virtual `<stdlib.h>`) returns the GPU thread

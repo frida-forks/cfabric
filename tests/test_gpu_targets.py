@@ -218,6 +218,14 @@ def main():
         if not ok:
             print(f"         out={strings.stdout[:200]!r} err={strings.stderr[:200]!r}")
             fails += 1
+
+        math = run([CF, "--gpu=metal", "--gpu-run", "--gpu-arg=1", "-e",
+                    '#include <math.h>\nint k(int x) { return (int)(100.0f * sinf(x)) + (int)powf(x + 1, 3); }'])
+        ok = math.returncode == 0 and math.stdout == "result=92\n"
+        print(f"  [{'PASS' if ok else 'FAIL'}] Metal runs single-precision libm calls")
+        if not ok:
+            print(f"         out={math.stdout[:200]!r} err={math.stderr[:200]!r}")
+            fails += 1
     else:
         print("  [SKIP] Metal toolchain (xcrun) not available")
 
