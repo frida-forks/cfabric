@@ -579,14 +579,19 @@ int cf_hip_persistent_wait(int job, uint64_t *args,
             __atomic_store_n(&s_hip_pers.h_control[0], s_hip_pers.gen, __ATOMIC_RELEASE);
             spins = 0;
         }
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        if ((now.tv_sec - t0.tv_sec) * 1000000000LL + now.tv_nsec - t0.tv_nsec > 5000000000LL) {
-            snprintf(g_cf.last_err, sizeof(g_cf.last_err),
-                     "GPU/HIP: persistent job timed out (done=%u gen=%u)",
-                     __atomic_load_n(&s_hip_pers.h_jobs_done[job], __ATOMIC_RELAXED),
-                     s_hip_pers.gen);
-            return -1;
+        /* Check the 5 s deadline every 2^16 spins: clock_gettime in the hot
+         * loop costs a vDSO call per iteration and competes for the same
+         * cachelines the device-side writers are publishing. */
+        if ((spins & 0xFFFFu) == 0) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if ((now.tv_sec - t0.tv_sec) * 1000000000LL + now.tv_nsec - t0.tv_nsec > 5000000000LL) {
+                snprintf(g_cf.last_err, sizeof(g_cf.last_err),
+                         "GPU/HIP: persistent job timed out (done=%u gen=%u)",
+                         __atomic_load_n(&s_hip_pers.h_jobs_done[job], __ATOMIC_RELAXED),
+                         s_hip_pers.gen);
+                return -1;
+            }
         }
     }
     if (args) memcpy(args, s_hip_pers.h_args + (size_t)job * 256u, 256u * 8u);

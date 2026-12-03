@@ -246,8 +246,9 @@ Full provenance, deviations and the animation design: [`examples/juggler/README.
 
 ## 6. Compile Time & Code Size (CFabric vs GCC vs TinyCC vs Clang)
 
-`bench/compile_matrix.py` (`make bench-compile`) compiles the same 31 sources — the
-27 differential-suite programs plus the 5 examples — for the host ISA (arm64 here)
+`bench/compile_matrix.py` (`make bench-compile`) compiles the differential-suite
+programs plus the 5 examples (34 sources at the time of writing) — for the host
+ISA (arm64 here)
 with all four engines. Native compilers get `-std=c99 -O2`; CFabric implements C99
 and has no optimisation levels. Per-program raw output:
 [`bench/compile_results.txt`](../bench/compile_results.txt). §6.4 adds a real
@@ -361,11 +362,14 @@ from ~8× on 2 KB test programs to 3.5× once per-file overhead stops dominating
 Second, the code-size ratio gets worse, not better: 1.03 MB of JIT image against
 271 KB of Clang `__text` (**3.8×**), 442 KB of TinyCC (2.3×) and 223 KB of GCC
 (4.6×). Nothing here is a regression — it is what a non-optimising compiler that
-emits every function it is given looks like on a 30-year-old codebase full of
-large switch statements, and CFabric performs no link-time dead stripping of unused
-engine code. The executable columns show the same effect from the other side: the
+emits every function it is given looks like on a 30-year-old codebase, and
+CFabric performs no link-time dead stripping of unused engine code. The
+executable columns show the same effect from the other side: the
 native binaries are 0.57–0.79 MB, mostly CRT, regardless of the 2× spread in
-generated code.
+generated code. The *runtime* side of Doom's large switch statements is since
+addressed: dense case intervals lower to a binary-search compare tree
+(O(log n) compares instead of one per case), while the per-case compare chain
+remains the main code-size cost of a big switch.
 
 This row also found a real compiler bug, in the performance sense. The first
 measurement was 398 ms, and profiling put about half of it in the preprocessor: macros
@@ -591,8 +595,11 @@ types and the declared return type, with one import per distinct signature
 (growing linear memory above the stack), mem*/str*, qsort with a C comparator
 via the exported table, getenv/atoi/atoll and libm. Structural tail calls use
 `return_call`, so `sum_tail(100000, 0)` runs in constant stack. The whole
-27-program differential suite runs under Wasm (`tests/run_tests.py --wasm`)
-with identical stdout to clang.
+29-program differential suite runs under Wasm (`tests/run_tests.py --wasm`)
+with identical stdout to clang. Frames are addressed downward inside the
+1 MiB shadow stack (each frame is `[$sp - size, $sp)`), so large locals do
+not overflow the top of linear memory; the 29-program suite includes
+`29_bulk_memory.c` to pin that.
 
 Remaining limitations: SIMD is disabled for `ARCH_WASM` (Brick #5 is scalar
 only there), FMA is lowered to mul+add (these kernels happen to checksum-match),

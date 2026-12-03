@@ -301,7 +301,7 @@ out of its own sources and then uses it.
     ./cfabric --link -Isrc -Iinclude src/*.c -- tests/programs/01_arith_and_unsigned.c
 
 It reproduces the clang-built compiler's output on **all 25** differential
-programs in the suite at the time (it now has 27), checked twice, plus ten
+programs in the suite at the time (it now has 29), checked twice, plus ten
 repeated runs of one program.  With the
 struct-ternary fix in section 11 the last five stopped crashing; an earlier
 reading of 20/25 was taken on an intermediate build whose instability is

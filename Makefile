@@ -443,6 +443,29 @@ asan:
 	           LDFLAGS="$(LDFLAGS) -fsanitize=$(SAN)" \
 	           LIB_LDFLAGS="$(LIB_LDFLAGS) -fsanitize=$(SAN)" all
 
+# Profile-guided build of the compiler itself (compile speed is a headline
+# metric, and clang's PGO is worth several percent on the synthetic pipeline).
+# Requires clang and llvm-profdata (Xcode ships both; `xcrun llvm-profdata`).
+#   make pgo            # instrument -> run the corpus -> rebuild guided
+#   make pgo-bench      # also print the pipeline-time geomean vs the plain build
+PGO_PROFRAW ?= pgodata/cfabric.profraw
+PGO_PROFILE ?= pgodata/cfabric.profdata
+PGO_CFLAGS  := -O3 -flto=thin -Wno-profile-instr-unprofiled -fprofile-use=$(PGO_PROFILE)
+
+pgo:
+	$(MAKE) clean
+	$(MAKE) CFLAGS="$(CFLAGS) -O3 -flto=thin -fprofile-instr-generate=$(PGO_PROFRAW)" all
+	@mkdir -p $(dir $(PGO_PROFILE))
+	@rm -f $(PGO_PROFRAW) $(PGO_PROFILE)
+	@LLVM_PROFILE_FILE=$(PGO_PROFRAW) python3 tools/pgo_run.py
+	@xcrun llvm-profdata merge -output=$(PGO_PROFILE) $(PGO_PROFRAW)
+	$(MAKE) clean
+	$(MAKE) CFLAGS="$(CFLAGS) $(PGO_CFLAGS)" all
+	@rm -f $(PGO_PROFRAW) $(PGO_PROFILE)
+
+pgo-bench: pgo
+	python3 bench/compile_stages.py 2>/dev/null || true
+
 # Reproduce the binary-size claim in README.md (302 KB Linux ELF / 391 KB
 # macOS Mach-O, stripped -Os).  Rebuilds with -Os first, because the default
 # build is -O2.

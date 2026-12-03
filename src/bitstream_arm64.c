@@ -593,8 +593,13 @@ static void emit_one_core_arm64(IPCore *core) {
     body_frame = (body_frame + core->local_mem_bytes + 15u) & ~15u;
     body_frame += ((va_gprs * 8 + 15u) & ~15u) + va_fprs * 16;
 
-    /* Frameless leaf fast-path when no calls, no callee saves, no spills, no local stack memory */
-    bool arm_frameless = !s_dynamic_stack && !core->has_calls && g_cf.stat_tail_calls == 0 && !body_frame;
+    /* Frameless leaf fast-path when no calls, no callee saves, no spills, no
+     * local stack memory. A self tail call re-enters via body_offset and
+     * inherits the caller's frame layout, so a core containing OP_CORE_TAIL
+     * needs a real frame; the flag is per-core (it used to be the global
+     * tail-call counter, which forced a frame on every leaf in the program
+     * the moment one function anywhere became tail-recursive). */
+    bool arm_frameless = !s_dynamic_stack && !core->has_calls && !core->has_tail_call && !body_frame;
     bool arm_merged    = !s_dynamic_stack && !arm_frameless && body_frame + 16u <= 496u;
 
     s_gpr_save_base  = arm_merged ? 16u : 0u;

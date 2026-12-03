@@ -637,6 +637,9 @@ typedef struct {
     uint8_t  num_params;
     uint8_t  is_defined;
     uint8_t  has_calls;
+    uint8_t  has_tail_call;    /* Contains OP_CORE_TAIL: the frame layout must
+                                * survive a bare branch back to body_offset, so
+                                * the emitters give this core a real frame. */
     uint8_t  is_static;
     uint32_t start_node;
     uint32_t end_node;

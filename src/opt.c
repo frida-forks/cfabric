@@ -3607,6 +3607,7 @@ static bool pass_tail_accum_loop(uint32_t cid) {
     g_cf.node_count  = base + out_cnt;
     core->start_node = base;
     core->end_node   = base + out_cnt;
+    core->has_tail_call = 1;    /* the loopified recursion re-enters via body_offset */
     g_cf.stat_tail_calls++;
     return true;
 }

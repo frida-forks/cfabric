@@ -26,6 +26,35 @@ jobs:
       - name: Full test suite
         run: make test
 
+      # Generated-code determinism across a clean rebuild: freeze the netlist,
+      # --stats, Verilog and wasm goldens, rebuild everything, and require the
+      # outputs to be bit-identical.
+      - name: Golden determinism across rebuild
+        run: |
+          make golden
+          make check
+          make golden-check
+
+  # The compiler itself under AddressSanitizer + UBSan. The JIT'd programs are
+  # not instrumented (they run from an mmap'd slab by design), but every
+  # compiler-side memory error in the preprocessor, synthesizer, optimizer, PnR
+  # and emitters surfaces through the differential suites.
+  sanitizer:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build with ASan + UBSan
+        run: make asan
+
+      - name: Differential suites under sanitizers
+        run: |
+          python3 tests/run_tests.py
+          python3 tests/test_switch_dispatch.py
+          python3 tests/test_bulk_mem.py
+          python3 tests/test_correctness_fixes.py
+          python3 tests/test_boundaries.py
+
   # Portability gate.  The Linux paths in src/ are exercised here: the warning
   # gate uses clang (the same compiler as the macOS job), and a second build
   # with the default Linux toolchain (gcc) keeps that path -- including libm
