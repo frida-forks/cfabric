@@ -366,16 +366,25 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         return;
     case OP_ADD: case OP_SUB: case OP_MUL: case OP_AND: case OP_OR: case OP_XOR: case OP_SHL:
         emit_alu(idx, n); return;
-    case OP_POPCNT: case OP_CTZ: {
+    case OP_ASR: case OP_LSR: {
+        char b[32]; reg(b, sizeof(b), n->in1);
+        reg(a, sizeof(a), n->in0);
+        if (s_ptx) reject(n->op, idx, core, n);
+        gpu_printf("  r%u = %s%s >> (uint)(%s & 63u);\n", idx,
+                   n->op == OP_ASR ? "(int64_t)" : "", a, b);
+        return;
+    }
+    case OP_POPCNT: case OP_CTZ: case OP_CLZ: {
         if (s_ptx) reject(n->op, idx, core, n);
         char aa[32]; reg(aa, sizeof(aa), n->in0);
         const char *pop = s_hip ? "__builtin_popcountll" : "popcount";
-        const char *ctzfn = s_hip ? "__builtin_ctzll" : "ctz";
+        const char *count = n->op == OP_CLZ ? (s_hip ? "__builtin_clzll" : "clz") :
+                                            (s_hip ? "__builtin_ctzll" : "ctz");
         if (n->op == OP_POPCNT)
             gpu_printf("  r%u = (uint64_t)%s(%s);\n", idx, pop, aa);
         else
             gpu_printf("  r%u = (%s == 0) ? 64u : (uint64_t)%s(%s);\n",
-                       idx, aa, ctzfn, aa);
+                       idx, aa, count, aa);
         return;
     }
     case OP_NEG: case OP_BITNOT: case OP_LNOT: {
@@ -422,7 +431,7 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         if (n->op == OP_DSP_ADD_SHL)
             gpu_printf("  r%u = %s + (%s << %u);\n", idx, aa, bb, (unsigned)n->aux);
         else if (n->op == OP_DSP_ADD_ASR)
-            gpu_printf("  r%u = %s + (%s >> %u);\n", idx, aa, bb, (unsigned)n->aux);
+            gpu_printf("  r%u = %s + ((int64_t)%s >> %u);\n", idx, aa, bb, (unsigned)n->aux);
         else if (n->op == OP_DSP_MADD)
             gpu_printf("  r%u = %s * %s + %s;\n", idx, aa, bb, cc);
         else
@@ -448,7 +457,8 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         } else if (n->op == OP_SHL_IMM || n->op == OP_ASR_IMM || n->op == OP_LSR_IMM) {
             unsigned k = (unsigned)n->aux & 63u;
             if (s_ptx) gpu_printf("  %s.u64 %s, %s, %u;\n", op, d, aa, k);
-            else       gpu_printf("  r%u = %s %s %u;\n", idx, aa, cop, k);
+            else       gpu_printf("  r%u = %s%s %s %u;\n", idx,
+                                  n->op == OP_ASR_IMM ? "(int64_t)" : "", aa, cop, k);
         } else {
             if (s_ptx) gpu_printf("  %s.u64 %s, %s, %d;\n", op, d, aa, n->imm);
             else       gpu_printf("  r%u = %s %s %d;\n", idx, aa, cop, n->imm);

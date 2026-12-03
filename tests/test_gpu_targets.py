@@ -171,6 +171,15 @@ def main():
         if not ok:
             print(f"         out={signed.stdout[:200]!r} err={signed.stderr[:200]!r}")
             fails += 1
+
+        bits = run([CF, "--gpu=metal", "--gpu-run", "--gpu-arg=-16", "--gpu-arg=2", "-e",
+                    "int k(int x, int n) { return (x >> n) == -4 && (x >> 2) == -4 && "
+                    "((unsigned)x >> n) == 1073741820u && __builtin_clz((unsigned)n) == 30; }"])
+        ok = bits.returncode == 0 and bits.stdout == "result=1\n"
+        print(f"  [{'PASS' if ok else 'FAIL'}] Metal handles variable right shifts and leading zeros")
+        if not ok:
+            print(f"         out={bits.stdout[:200]!r} err={bits.stderr[:200]!r}")
+            fails += 1
     else:
         print("  [SKIP] Metal toolchain (xcrun) not available")
 
