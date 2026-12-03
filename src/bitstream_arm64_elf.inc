@@ -100,8 +100,17 @@ static void elf_code_relocs(ArmElfObject *obj) {
         bool got;
         ArmSymbolRef target = arm_reloc_symbol(reloc, local, &got);
         uint32_t id = elf_reference(obj, target), offset = reloc->offset;
-        if (reloc->kind == RELOC_CALL) {
+        if (reloc->kind == RELOC_CALL || reloc->kind == RELOC_CALL_EXTERN) {
             elf_reloc(relocs, offset, id, R_AARCH64_CALL26, target.addend);
+            continue;
+        }
+        if (reloc->kind == RELOC_GLOBAL_LDST) {
+            static const unsigned ldst_types[4] = {
+                R_AARCH64_LDST8_ABS_LO12_NC, R_AARCH64_LDST16_ABS_LO12_NC,
+                R_AARCH64_LDST32_ABS_LO12_NC, R_AARCH64_LDST64_ABS_LO12_NC,
+            };
+            elf_reloc(relocs, offset, id, R_AARCH64_ADR_PREL_PG_HI21, target.addend);
+            elf_reloc(relocs, offset + 4, id, ldst_types[reloc->reg & 3u], target.addend);
             continue;
         }
         if (got) {

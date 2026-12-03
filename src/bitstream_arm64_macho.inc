@@ -105,6 +105,10 @@ static void macho_code_relocs(MachObject *obj) {
         bool got;
         ArmSymbolRef target = arm_reloc_symbol(reloc, local, &got);
         uint32_t symbol = macho_reference(obj, target), off = reloc->offset;
+        if (reloc->kind == RELOC_CALL || reloc->kind == RELOC_CALL_EXTERN) {
+            macho_reloc(text, off, symbol, ARM64_RELOC_BRANCH26, 2, true);
+            continue;
+        }
         bool tls = reloc->kind == RELOC_TLS || reloc->kind == RELOC_EXTERN_TLS;
         if (got || tls) {
             uint32_t rd = reloc->reg;

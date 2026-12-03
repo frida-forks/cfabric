@@ -7,6 +7,7 @@ serial build, deterministically, and loops that cannot be parallelized safely
 must be rejected with a diagnostic rather than silently raced.
 """
 import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -54,9 +55,9 @@ def main():
           f"{len(outs)} distinct")
 
     # 3. --parallel=1 must behave exactly like the serial build (outlining only).
-    serial = run([ray]).stdout
+    ray_serial = run([ray]).stdout
     one = run(["--parallel=1", ray]).stdout
-    check("raytracer: --parallel=1 == serial (outlining is transparent)", serial == one)
+    check("raytracer: --parallel=1 == serial (outlining is transparent)", ray_serial == one)
 
     # 4. Any core is eligible, not just the entry point: a loop inside a plain
     #    function must parallelize, and a self-recursive pure callee must not be
@@ -230,6 +231,20 @@ def main():
         check("unsafe loop still compiles serially", r.returncode == 0 and r.stdout.strip() != "")
     finally:
         os.unlink(path)
+
+    # 6. Standalone native executable with --parallel produces identical output.
+    if platform.machine().lower() in ("arm64", "aarch64"):
+        with tempfile.TemporaryDirectory() as td:
+            exe = os.path.join(td, "ray_par")
+            bld = run(["--parallel", "-o", exe, ray, "-lm"])
+            if bld.returncode == 0 and os.access(exe, os.X_OK):
+                er = subprocess.run([exe], capture_output=True, text=True, timeout=120)
+                check("raytracer: standalone native --parallel == serial",
+                      er.returncode == 0 and er.stdout == ray_serial,
+                      f"rc={er.returncode}")
+            else:
+                check("raytracer: standalone native --parallel build", False,
+                      f"rc={bld.returncode} err={bld.stderr.strip()}")
 
     print(f"\n{'all parallel tests passed' if fails == 0 else f'{fails} failure(s)'}")
     return 0 if fails == 0 else 1

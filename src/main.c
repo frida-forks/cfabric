@@ -358,6 +358,72 @@ static int publish_output(int rc, const char *staged, const char *output) {
     return rc;
 }
 
+static int write_par_runtime_c(const char *path, int max_threads) {
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "cfabric: cannot write parallel runtime helper '%s': %s\n",
+                path, strerror(errno));
+        return 1;
+    }
+    fprintf(f,
+        "#include <stdint.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <unistd.h>\n"
+        "#include <pthread.h>\n"
+        "typedef void (*cf_par_fn)(int64_t, int64_t, void *);\n"
+        "static pthread_mutex_t s_par_lock = PTHREAD_MUTEX_INITIALIZER;\n"
+        "static pthread_mutex_t s_par_next_lock = PTHREAD_MUTEX_INITIALIZER;\n"
+        "static struct { cf_par_fn fn; int64_t nchunks; void *ctx; } s_par_job;\n"
+        "static int s_par_next;\n"
+        "static int cf_par_threads(void) {\n"
+        "    int cap = %d;\n"
+        "    if (cap <= 0) {\n"
+        "        long n = sysconf(_SC_NPROCESSORS_ONLN);\n"
+        "        cap = (n > 0) ? (int)n : 4;\n"
+        "    }\n"
+        "    if (cap > 64) cap = 64;\n"
+        "    return cap;\n"
+        "}\n"
+        "static void *cf_par_worker(void *arg) {\n"
+        "    (void)arg;\n"
+        "    for (;;) {\n"
+        "        pthread_mutex_lock(&s_par_next_lock);\n"
+        "        int c = s_par_next++;\n"
+        "        pthread_mutex_unlock(&s_par_next_lock);\n"
+        "        if ((int64_t)c >= s_par_job.nchunks) break;\n"
+        "        s_par_job.fn((int64_t)c, s_par_job.nchunks, s_par_job.ctx);\n"
+        "    }\n"
+        "    return NULL;\n"
+        "}\n"
+        "void cf_run_parallel(cf_par_fn fn, int nchunks, void *ctx, int64_t trips) {\n"
+        "    if (!fn || nchunks <= 0) return;\n"
+        "    int hw = cf_par_threads();\n"
+        "    int nt = (int)(trips / 16);\n"
+        "    if (nt > nchunks) nt = nchunks;\n"
+        "    if (nt > hw) nt = hw;\n"
+        "    if (nt <= 1 || pthread_mutex_trylock(&s_par_lock) != 0) {\n"
+        "        for (int c = 0; c < nchunks; c++) fn((int64_t)c, (int64_t)nchunks, ctx);\n"
+        "        return;\n"
+        "    }\n"
+        "    pthread_t tids[64];\n"
+        "    s_par_job.fn = fn; s_par_job.nchunks = nchunks; s_par_job.ctx = ctx;\n"
+        "    s_par_next = 0;\n"
+        "    int spawned = 0;\n"
+        "    for (int i = 0; i < nt - 1; i++) {\n"
+        "        if (pthread_create(&tids[spawned], NULL, cf_par_worker, NULL) == 0) spawned++;\n"
+        "    }\n"
+        "    cf_par_worker(NULL);\n"
+        "    for (int i = 0; i < spawned; i++) pthread_join(tids[i], NULL);\n"
+        "    pthread_mutex_unlock(&s_par_lock);\n"
+        "}\n", max_threads);
+    int err = ferror(f);
+    if (fclose(f) != 0 || err) {
+        fprintf(stderr, "cfabric: cannot write parallel runtime helper '%s'\n", path);
+        return 1;
+    }
+    return 0;
+}
+
 static int write_hosted_object(const char *path) {
     FILE *out = fopen(path, "wb");
     if (!out) {
@@ -404,12 +470,25 @@ static int write_hosted(const char *input, const char *output, bool object) {
         rc = write_hosted_object(binary);
     } else {
         char object_path[PATH_MAX + sizeof("/program.o")];
+        char par_rt_path[PATH_MAX + sizeof("/cf_par_rt.c")];
         snprintf(object_path, sizeof(object_path), "%s/program.o", temp_dir);
+        par_rt_path[0] = '\0';
         rc = write_hosted_object(object_path);
-        if (rc == 0) {
-            char *args[] = {"cc", "-pie", object_path, "-o", binary, "-lm", "-ldl", NULL};
-            rc = run_cc(args, "link executable");
+        if (rc == 0 && g_cf.par_threads > 0 && !g_cf.par_unroll) {
+            snprintf(par_rt_path, sizeof(par_rt_path), "%s/cf_par_rt.c", temp_dir);
+            rc = write_par_runtime_c(par_rt_path, g_cf.par_threads);
         }
+        if (rc == 0) {
+            if (par_rt_path[0]) {
+                char *args[] = {"cc", "-O2", "-pie", object_path, par_rt_path,
+                                "-o", binary, "-lm", "-ldl", "-lpthread", NULL};
+                rc = run_cc(args, "link executable");
+            } else {
+                char *args[] = {"cc", "-pie", object_path, "-o", binary, "-lm", "-ldl", NULL};
+                rc = run_cc(args, "link executable");
+            }
+        }
+        if (par_rt_path[0]) unlink(par_rt_path);
         unlink(object_path);
     }
 #endif
@@ -456,7 +535,7 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     }
     if (!has_input) cf_die(0, "native linking requires an input file");
 
-    char **args = calloc((size_t)count + 9, sizeof(*args));
+    char **args = calloc((size_t)count + 16, sizeof(*args));
     if (!args) cf_die(0, "cannot allocate linker arguments");
     char temp_dir[PATH_MAX], binary[PATH_MAX + 16];
     stage_output(output, temp_dir);
@@ -476,11 +555,21 @@ static int link_native(char *const inputs[], int count, const char *output, bool
         args[first++] = "-shared";
 #endif
     }
-    memcpy(args + first, inputs, (size_t)count * sizeof(*args));
-    args[count + first] = "-o";
-    args[count + first + 1] = binary;
-
+    char par_rt_path[PATH_MAX + sizeof("/cf_par_rt.c")];
+    par_rt_path[0] = '\0';
     int rc = 0;
+    if (g_cf.par_threads > 0 && !g_cf.par_unroll) {
+        snprintf(par_rt_path, sizeof(par_rt_path), "%s/cf_par_rt.c", temp_dir);
+        rc = write_par_runtime_c(par_rt_path, g_cf.par_threads);
+        if (rc == 0) {
+            args[first++] = par_rt_path;
+            args[first++] = "-lpthread";
+        }
+    }
+    memcpy(args + first, inputs, (size_t)count * sizeof(*args));
+    int arg_end = count + first;
+    args[arg_end++] = "-o";
+    args[arg_end++] = binary;
     int c_count = 0;
 #ifdef __APPLE__
     int c_index = 0;
@@ -518,7 +607,7 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     }
 #ifdef __APPLE__
     NativeLink link = {0};
-    if (rc == 0 && can_overlap && c_count == 1)
+    if (rc == 0 && can_overlap && c_count == 1 && !(g_cf.par_threads > 0 && !g_cf.par_unroll))
         link = start_native_link(args, &args[c_index], inputs[c_index - first]);
 #endif
     if (jobs < 1) jobs = 1;
@@ -552,6 +641,7 @@ static int link_native(char *const inputs[], int count, const char *output, bool
         free(args[i + first]);
     }
     unlink(binary);
+    if (par_rt_path[0]) unlink(par_rt_path);
     rmdir(temp_dir);
     free(args);
     return rc;
@@ -897,7 +987,6 @@ int main(int argc, char **argv) {
             cf_die(0, "native linking cannot be combined with another output mode");
 #ifdef CF_HOSTED_ARM64
         if (g_cf.target_arch != HOST_ARCH) cf_die(0, "native linking requires the ARM64 target");
-        if (g_cf.par_threads > 0) cf_die(0, "native linking does not support --parallel");
         /* A shared library's C sources must be compiled position-independent,
          * whether the serial system-cc path or the --jobs worker compiles them. */
         if (shared) g_cf.cli_flags |= CLI_PIC;
@@ -932,7 +1021,6 @@ int main(int argc, char **argv) {
         if (!object) cf_die(0, "--exe is available on Linux ARM64 hosts");
 #endif
         if (g_cf.target_arch != HOST_ARCH) cf_die(0, "%s requires the native ARM64 target", hosted_mode);
-        if (g_cf.par_threads > 0 && !g_cf.par_unroll) cf_die(0, "%s does not support --parallel", hosted_mode);
         if (prog_arg_start < argc) cf_die(0, "pass program arguments to the generated executable");
         if (!out_path && input_arg && object) {
             const char *source_name = (g_cf.cli_flags & CLI_INLINE_CODE) ? "a" : input_arg;

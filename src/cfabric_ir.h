@@ -675,6 +675,7 @@ typedef struct {
     uint16_t num_locals;
     uint16_t slot_capacity;
     uint32_t used_callee_mask;           /* Bitmask of callee-saved GPRs used by this core */
+    uint32_t used_callee_fp_mask;        /* Bitmask of callee-saved FPRs used by this core */
     uint8_t  par_unrolled;               /* Spatial unroll factor applied (0 = none) */
     uint32_t par_unroll_start;           /* Node range of the unrolled region */
     uint32_t par_unroll_end;
@@ -823,7 +824,13 @@ static inline uint32_t cf_global_definition(uint32_t id) {
 }
 
 static inline bool cf_preemptible_function(const IPCore *core) {
-    return (g_cf.cli_flags & CLI_HOSTED_OBJ) && !core->is_static && core->visibility <= VIS_DEFAULT;
+    if (!(g_cf.cli_flags & CLI_HOSTED_OBJ)) return false;
+    if (core->is_static || core->visibility > VIS_DEFAULT) return false;
+#ifdef __APPLE__
+    return core->weak != 0;
+#else
+    return core->weak != 0 || (g_cf.cli_flags & CLI_PIC) != 0;
+#endif
 }
 
 static inline bool cf_uses_arm_quad(void) {
@@ -837,6 +844,72 @@ static inline bool cf_core_has_quad_abi(const IPCore *core) {
         if (ty_is_quad(g_cf.param_types[core->param_offset + p])) return true;
     }
     return false;
+}
+
+static inline bool cf_arm64_encode_logical_imm(uint64_t val, bool is64,
+                                               uint8_t *out_n, uint8_t *out_immr,
+                                               uint8_t *out_imms) {
+    if (!is64) {
+        uint32_t v32 = (uint32_t)val;
+        if (v32 == 0u || v32 == 0xFFFFFFFFu) return false;
+        val = (uint64_t)v32 | ((uint64_t)v32 << 32);
+    } else if (val == 0ULL || val == ~0ULL) {
+        return false;
+    }
+
+    unsigned max_size = is64 ? 64u : 32u;
+    unsigned size = 2u;
+    while (size <= max_size) {
+        if (size == 64u || (((val >> size) | (val << (64u - size))) == val)) break;
+        size <<= 1;
+    }
+    if (size > max_size) return false;
+
+    uint64_t emask = (size == 64u) ? ~0ULL : ((1ULL << size) - 1ULL);
+    uint64_t elem  = val & emask;
+    if (elem == 0ULL || elem == emask) return false;
+
+    unsigned pop = (unsigned)__builtin_popcountll(elem);
+    unsigned rot = 0u;
+    if ((elem & 1ULL) == 0ULL) {
+        unsigned tz = (unsigned)__builtin_ctzll(elem);
+        if ((elem >> tz) != ((1ULL << pop) - 1ULL)) return false;
+        rot = size - tz;
+    } else if ((elem & (1ULL << (size - 1u))) == 0ULL) {
+        if (elem != ((1ULL << pop) - 1ULL)) return false;
+        rot = 0u;
+    } else {
+        uint64_t inv  = (~elem) & emask;
+        unsigned itz  = (unsigned)__builtin_ctzll(inv);
+        unsigned ipop = size - pop;
+        if ((inv >> itz) != ((1ULL << ipop) - 1ULL)) return false;
+        rot = size - (itz + ipop);
+    }
+
+    uint8_t n    = (size == 64u) ? 1u : 0u;
+    uint8_t immr = (uint8_t)(rot & (size - 1u));
+    uint8_t imms = (uint8_t)((((~(size - 1u)) << 1) | (pop - 1u)) & 0x3Fu);
+
+    /* Decode roundtrip verification matching ARM DecodeBitMasks */
+    unsigned comb    = ((unsigned)n << 6) | ((unsigned)(~imms) & 0x3Fu);
+    unsigned len     = (comb == 0u) ? 0u : (unsigned)(31 - __builtin_clz(comb));
+    if (len < 1u || len > 6u) return false;
+    unsigned dsize   = 1u << len;
+    unsigned dlevels = dsize - 1u;
+    unsigned dS      = (unsigned)imms & dlevels;
+    unsigned dR      = (unsigned)immr & dlevels;
+    if (dsize != size || dS == dlevels) return false;
+    uint64_t welem = (1ULL << (dS + 1u)) - 1ULL;
+    uint64_t demask = (dsize == 64u) ? ~0ULL : ((1ULL << dsize) - 1ULL);
+    uint64_t delem = (dR == 0u) ? welem
+                                : (((welem >> dR) | (welem << (dsize - dR))) & demask);
+    for (unsigned s = dsize; s < 64u; s <<= 1) delem |= (delem << s);
+    if (delem != val) return false;
+
+    if (out_n)    *out_n = n;
+    if (out_immr) *out_immr = immr;
+    if (out_imms) *out_imms = imms;
+    return true;
 }
 
 /* --- Cross-Module Pipeline Entry Points --- */

@@ -70,7 +70,8 @@ static void arm_object_worker(ArmObjectShard *shard, uint32_t first, uint32_t en
         if (fixup->kind == AFIX_CORE_BL26 || fixup->kind == AFIX_CORE_TAIL26) {
             if (calls == MAX_NODES) _exit(1);
             shard->calls[calls++] = *fixup;
-        } else if (fixup->kind == AFIX_LBL_B26 || fixup->kind == AFIX_LBL_COND19) {
+        } else if (fixup->kind == AFIX_LBL_B26 || fixup->kind == AFIX_LBL_COND19 ||
+                   fixup->kind == AFIX_LBL_TBZ14) {
             uint32_t offset = s_lbl_off[fixup->target_id];
             if (offset >= s_off) _exit(1);
             patch_arm_branch(fixup, offset);

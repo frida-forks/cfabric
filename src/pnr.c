@@ -65,23 +65,29 @@ static inline void pnr_ext_mask(uint32_t *s_first, uint32_t *s_last, uint8_t *s_
     }
 }
 
-static const uint8_t ARM_INT_PIN[10]  = { 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 };
-static const uint8_t ARM_INT_COMB[7]  = { 9, 10, 11, 12, 13, 14, 15 };
-static const uint8_t ARM_FP_PIN[8]    = { 32+8, 32+9, 32+10, 32+11, 32+12, 32+13, 32+14, 32+15 };
-static const uint8_t ARM_VEC_PIN[4]   = { 32+4, 32+5, 32+6, 32+7 }; /* call-free 128-bit q4..q7 */
-static const uint8_t ARM_FP_COMB[16]  = { 32+16, 32+17, 32+18, 32+19, 32+20, 32+21, 32+22, 32+23,
-                                          32+24, 32+25, 32+26, 32+27, 32+28, 32+29, 32+30, 32+31 };
+static const uint8_t ARM_INT_PIN[10]    = { 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 };
+static const uint8_t ARM_CALLER_INT[4]  = { 15, 14, 13, 12 }; /* leaves x9..x11 combinational */
+static const uint8_t ARM_LEAF_INT[5]    = { 5, 4, 3, 2, 1 };  /* pure-leaf only (x0 ret, x6/x7/x8/x16/x17 scratch) */
+static const uint8_t ARM_INT_COMB[7]    = { 9, 10, 11, 12, 13, 14, 15 };
+static const uint8_t ARM_FP_PIN[8]      = { 32+8, 32+9, 32+10, 32+11, 32+12, 32+13, 32+14, 32+15 };
+static const uint8_t ARM_CALLER_FP[8]   = { 32+16, 32+17, 32+18, 32+19, 32+20, 32+21, 32+22, 32+23 };
+static const uint8_t ARM_LEAF_FP[5]     = { 32+7, 32+6, 32+5, 32+4, 32+3 }; /* pure-leaf non-vec only */
+static const uint8_t ARM_VEC_PIN[4]     = { 32+4, 32+5, 32+6, 32+7 }; /* call-free 128-bit q4..q7 */
+static const uint8_t ARM_FP_COMB[16]    = { 32+16, 32+17, 32+18, 32+19, 32+20, 32+21, 32+22, 32+23,
+                                            32+24, 32+25, 32+26, 32+27, 32+28, 32+29, 32+30, 32+31 };
 
 /* RISC-V 64 (LP64D) physical reg IDs: x0..x31, f0..f31 (encoded 32+f)
  * Callee-saved Int Flip-Flops: s1(x9), s2..s11(x18..x27) (11 regs!)
  * Int Comb:                    t3..t6(x28..x31), a4..a7(x14..x17) (8 regs)
  * Callee-saved FP Flip-Flops:  fs0..fs1(f8..f9), fs2..fs11(f18..f27) (12 regs!)
  * FP Comb:                     ft3..ft7(f3..f7), ft8..ft11(f28..f31) (9 regs) */
-static const uint8_t RV64_INT_PIN[11] = { 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27 };
-static const uint8_t RV64_INT_COMB[8] = { 28, 29, 30, 31, 14, 15, 16, 17 };
-static const uint8_t RV64_FP_PIN[12]  = { 32+8, 32+9, 32+18, 32+19, 32+20, 32+21,
-                                          32+22, 32+23, 32+24, 32+25, 32+26, 32+27 };
-static const uint8_t RV64_FP_COMB[9]  = { 32+3, 32+4, 32+5, 32+6, 32+7, 32+28, 32+29, 32+30, 32+31 };
+static const uint8_t RV64_INT_PIN[11]   = { 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27 };
+static const uint8_t RV64_CALLER_INT[4] = { 28, 29, 30, 31 }; /* t3..t6 for pure leaf */
+static const uint8_t RV64_INT_COMB[8]   = { 28, 29, 30, 31, 14, 15, 16, 17 };
+static const uint8_t RV64_FP_PIN[12]    = { 32+8, 32+9, 32+18, 32+19, 32+20, 32+21,
+                                            32+22, 32+23, 32+24, 32+25, 32+26, 32+27 };
+static const uint8_t RV64_CALLER_FP[5]  = { 32+3, 32+4, 32+5, 32+6, 32+7 }; /* ft3..ft7 for pure leaf */
+static const uint8_t RV64_FP_COMB[9]    = { 32+3, 32+4, 32+5, 32+6, 32+7, 32+28, 32+29, 32+30, 32+31 };
 
 /* Xtensa ESP32 (call0) physical reg IDs: a0..a15 = 0..15.
  * Callee-saved Flip-Flops: a12..a15 (4).
@@ -96,7 +102,7 @@ static const uint8_t XTENSA_INT_COMB[4] = { 8, 9, 10, 11 };
 static const uint8_t X64_CALLEE_INT[5] = { 3, 12, 13, 14, 15 };
 static const uint8_t X64_CALLER_INT[3] = { 8, 9, 10 };
 static const uint8_t X64_INT_COMB[6]   = { 6, 7, 11, 10, 9, 8 };
-static const uint8_t X64_CALLER_FP[6]  = { 32+6, 32+7, 32+8, 32+9, 32+10, 32+11 };
+static const uint8_t X64_CALLER_FP[8]  = { 32+4, 32+5, 32+6, 32+7, 32+8, 32+9, 32+10, 32+11 };
 static const uint8_t X64_FP_COMB[13]   = { 32+12, 32+13, 32+14, 32+15, 32+3, 32+4, 32+5,
                                            32+6, 32+7, 32+8, 32+9, 32+10, 32+11 };
 
@@ -175,6 +181,9 @@ static void pnr_one_core(IPCore *core, int target_arch) {
     core->has_calls        = 0;
     core->num_extra_flops  = 0;
     core->used_callee_mask = 0;
+    core->used_callee_fp_mask = 0;
+    bool has_mem_block     = false;
+    bool has_atomic_or_asm = false;
 
     for (uint32_t i = start; i < end; i++) {
         s_last_use[i]     = i;
@@ -210,6 +219,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 call_cnt++;
                 core->has_calls = 1;
             }
+            if (n->op == OP_MEM_BLOCK) has_mem_block = true;
+            if (cf_op_is_atomic(n->op) || cf_op_is_inline_asm(n->op)) has_atomic_or_asm = true;
         }
         s_call_pref[i] = call_cnt;
     }
@@ -517,11 +528,73 @@ static void pnr_one_core(IPCore *core, int target_arch) {
     }
 
     if (target_arch == ARCH_ARM64) {
-        /* ARM64: interval-color hottest slots into x19..x28 (10) & d8..d15 (8) */
+        /* ARM64: two-phase interval coloring.
+         * Pass 3a: call-crossing slots -> callee-saved x19..x28 (10) & d8..d15 (8).
+         * Pass 3b: call-free slots -> caller-saved pools first (x12..x15 / d16..d23,
+         *          plus x1..x5 / d3..d7 in pure leaf cores), keeping leaves frameless! */
         int max_int_used = 0, max_fp_used = 0;
+        uint32_t pinned_gpr_mask = 0;
+        uint32_t pinned_fp_mask  = 0;
+        bool arm_pure_leaf = !core->has_calls && !core->uses_va_start && !core->has_tail_call &&
+                             !core->dynamic_stack && !has_mem_block && !has_atomic_or_asm;
+        bool has_vec_slot = false;
+        uint8_t param_abi_reg[MAX_LOCALS];
+        memset(param_abi_reg, 0xFF, sizeof(param_abi_reg));
+        uint32_t in_gp = 0, in_fp = 0;
+        for (uint16_t s = 0; s < core->num_locals; s++) {
+            if (slot_used[s] && core->slots[s].is_vec) has_vec_slot = true;
+        }
+        for (uint8_t p = 0; p < core->num_params; p++) {
+            if (ty_is_quad(g_cf.param_types[core->param_offset + p])) {
+                in_fp++;
+            } else if (core->slots[p].is_fp) {
+                if (in_fp < 8) param_abi_reg[p] = (uint8_t)(32u + in_fp);
+                in_fp++;
+            } else {
+                if (in_gp < 8) param_abi_reg[p] = (uint8_t)in_gp;
+                in_gp++;
+            }
+        }
+
+        /* Pass 3a: Call-crossing slots must use callee-saved x19..x28 / d8..d15 */
+        for (uint16_t idx = 0; idx < core->num_locals; idx++) {
+            uint16_t s = slot_order[idx];
+            if (!slot_used[s] || !slot_cross_call[s]) continue;
+            if (core->slots[s].is_vec) continue; /* vec slots never cross calls */
+            if (core->slots[s].is_fp) {
+                for (int k = 0; k < 8; k++) {
+                    uint8_t r = ARM_FP_PIN[k];
+                    if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                              slot_first, slot_last, slot_used)) {
+                        core->slots[s].phys = r;
+                        core->used_callee_fp_mask |= (1u << REG_FP_NUM(r));
+                        if (k + 1 > max_fp_used) max_fp_used = k + 1;
+                        break;
+                    }
+                }
+            } else {
+                for (int k = 0; k < 10; k++) {
+                    uint8_t r = ARM_INT_PIN[k];
+                    if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                              slot_first, slot_last, slot_used)) {
+                        core->slots[s].phys = r;
+                        core->used_callee_mask |= (1u << r);
+                        if (k + 1 > max_int_used) max_int_used = k + 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        /* Pass 3b: Call-free slots
+         * - Pure leaf cores: try x1..x5 (zero comb loss!) then x15,x14 (keep 5 comb regs)
+         *   and d3..d7 then d16..d23 (keep 8 FP comb regs) so leaves stay frameless.
+         * - Non-leaf cores: keep all 7 int comb regs & prefer callee-saved x19..x28 / d8..d15
+         *   first, using caller-saved x15,x14 / d16..d23 only for call-free overflow. */
         for (uint16_t idx = 0; idx < core->num_locals; idx++) {
             uint16_t s = slot_order[idx];
             if (!slot_used[s]) continue;
+            if (core->slots[s].phys != REG_SPILLED) continue; /* assigned in 3a */
             if (core->slots[s].is_vec) {
                 bool assigned = false;
                 if (!slot_cross_call[s]) {
@@ -535,69 +608,163 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                         }
                     }
                 }
-                if (!assigned) {
-                    core->slots[s].spill_idx = core->num_extra_flops++;
-                }
+                if (!assigned) core->slots[s].spill_idx = core->num_extra_flops++;
             } else if (core->slots[s].is_fp) {
                 bool assigned = false;
-                for (int k = 0; k < 8; k++) {
-                    uint8_t r = ARM_FP_PIN[k];
-                    if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
-                                              slot_first, slot_last, slot_used)) {
-                        core->slots[s].phys = r;
-                        if (k + 1 > max_fp_used) max_fp_used = k + 1;
-                        assigned = true;
-                        break;
+                if (arm_pure_leaf && !slot_cross_call[s]) {
+                    if (!has_vec_slot && s < core->num_params) {
+                        uint8_t pref = param_abi_reg[s];
+                        if (pref != 0xFF && REG_FP_NUM(pref) >= 3 && REG_FP_NUM(pref) <= 7 &&
+                            pnr_reg_free_for_slot(core, pref, slot_first[s], slot_last[s],
+                                                  slot_first, slot_last, slot_used)) {
+                            core->slots[s].phys = pref;
+                            pinned_fp_mask |= (1u << REG_FP_NUM(pref));
+                            assigned = true;
+                        }
+                    }
+                    if (!assigned && !has_vec_slot) {
+                        for (int k = 0; k < 5; k++) {
+                            uint8_t r = ARM_LEAF_FP[k];
+                            if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                                      slot_first, slot_last, slot_used)) {
+                                core->slots[s].phys = r;
+                                pinned_fp_mask |= (1u << REG_FP_NUM(r));
+                                assigned = true;
+                                break;
+                            }
+                        }
+                    }
+                    for (int k = 0; !assigned && k < 8; k++) {
+                        uint8_t r = ARM_CALLER_FP[k];
+                        if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                                  slot_first, slot_last, slot_used)) {
+                            core->slots[s].phys = r;
+                            pinned_fp_mask |= (1u << REG_FP_NUM(r));
+                            assigned = true;
+                            break;
+                        }
                     }
                 }
                 if (!assigned) {
-                    core->slots[s].spill_idx = core->num_extra_flops++;
+                    for (int k = 0; k < 8; k++) {
+                        uint8_t r = ARM_FP_PIN[k];
+                        if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                                  slot_first, slot_last, slot_used)) {
+                            core->slots[s].phys = r;
+                            core->used_callee_fp_mask |= (1u << REG_FP_NUM(r));
+                            if (k + 1 > max_fp_used) max_fp_used = k + 1;
+                            assigned = true;
+                            break;
+                        }
+                    }
                 }
+                if (!assigned && !slot_cross_call[s]) {
+                    for (int k = 0; k < 8; k++) {
+                        uint8_t r = ARM_CALLER_FP[k];
+                        if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                                  slot_first, slot_last, slot_used)) {
+                            core->slots[s].phys = r;
+                            pinned_fp_mask |= (1u << REG_FP_NUM(r));
+                            assigned = true;
+                            break;
+                        }
+                    }
+                }
+                if (!assigned) core->slots[s].spill_idx = core->num_extra_flops++;
             } else {
                 bool assigned = false;
-                for (int k = 0; k < 10; k++) {
-                    uint8_t r = ARM_INT_PIN[k];
-                    if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
-                                              slot_first, slot_last, slot_used)) {
-                        core->slots[s].phys = r;
-                        core->used_callee_mask |= (1u << r);
-                        if (k + 1 > max_int_used) max_int_used = k + 1;
-                        assigned = true;
-                        break;
+                if (arm_pure_leaf && !slot_cross_call[s]) {
+                    if (s < core->num_params) {
+                        uint8_t pref = param_abi_reg[s];
+                        if (pref >= 1 && pref <= 5 &&
+                            pnr_reg_free_for_slot(core, pref, slot_first[s], slot_last[s],
+                                                  slot_first, slot_last, slot_used)) {
+                            core->slots[s].phys = pref;
+                            pinned_gpr_mask |= (1u << pref);
+                            assigned = true;
+                        }
+                    }
+                    for (int k = 0; !assigned && k < 5; k++) {
+                        uint8_t r = ARM_LEAF_INT[k];
+                        if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                                  slot_first, slot_last, slot_used)) {
+                            core->slots[s].phys = r;
+                            pinned_gpr_mask |= (1u << r);
+                            assigned = true;
+                            break;
+                        }
+                    }
+                    for (int k = 0; !assigned && k < 2; k++) {
+                        uint8_t r = ARM_CALLER_INT[k]; /* x15, x14: keep x9..x13 (5 comb regs) */
+                        if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                                  slot_first, slot_last, slot_used)) {
+                            core->slots[s].phys = r;
+                            pinned_gpr_mask |= (1u << r);
+                            assigned = true;
+                            break;
+                        }
                     }
                 }
                 if (!assigned) {
-                    core->slots[s].spill_idx = core->num_extra_flops++;
+                    for (int k = 0; k < 10; k++) {
+                        uint8_t r = ARM_INT_PIN[k];
+                        if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                                  slot_first, slot_last, slot_used)) {
+                            core->slots[s].phys = r;
+                            core->used_callee_mask |= (1u << r);
+                            if (k + 1 > max_int_used) max_int_used = k + 1;
+                            assigned = true;
+                            break;
+                        }
+                    }
                 }
+                if (!assigned && !slot_cross_call[s]) {
+                    for (int k = 0; k < 2; k++) {
+                        uint8_t r = ARM_CALLER_INT[k]; /* call-free overflow -> x15, x14 */
+                        if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                                  slot_first, slot_last, slot_used)) {
+                            core->slots[s].phys = r;
+                            pinned_gpr_mask |= (1u << r);
+                            assigned = true;
+                            break;
+                        }
+                    }
+                }
+                if (!assigned) core->slots[s].spill_idx = core->num_extra_flops++;
             }
         }
         core->num_int_flops = (uint16_t)max_int_used;
         core->num_fp_flops  = (uint16_t)max_fp_used;
-        for (int k = 0; k < 7;  k++) active_int_comb[n_active_int_comb++] = ARM_INT_COMB[k];
-        for (int k = 0; k < 16; k++) active_fp_comb[n_active_fp_comb++]   = ARM_FP_COMB[k];
+        for (int k = 0; k < 7; k++) {
+            uint8_t cand = ARM_INT_COMB[k];
+            if (!(pinned_gpr_mask & (1u << cand))) active_int_comb[n_active_int_comb++] = cand;
+        }
+        for (int k = 0; k < 16; k++) {
+            uint8_t cand = ARM_FP_COMB[k];
+            if (!(pinned_fp_mask & (1u << REG_FP_NUM(cand)))) active_fp_comb[n_active_fp_comb++] = cand;
+        }
     } else if (target_arch == ARCH_RV64) {
-        /* RISC-V 64 (LP64D): interval-color hottest slots into s1..s11 (11) & fs0..fs11 (12) */
+        /* RISC-V 64 (LP64D): caller-saved t3..t6 / ft3..ft7 in pure leaf cores,
+         * callee-saved s1..s11 (11) & fs0..fs11 (12) for call-crossing or overflow */
         int max_int_used = 0, max_fp_used = 0;
+        uint32_t pinned_gpr_mask = 0;
+        uint32_t pinned_fp_mask  = 0;
+        bool rv_pure_leaf = !core->has_calls && !core->uses_va_start && !core->has_tail_call;
         for (uint16_t idx = 0; idx < core->num_locals; idx++) {
             uint16_t s = slot_order[idx];
-            if (!slot_used[s]) continue;
+            if (!slot_used[s] || !slot_cross_call[s]) continue;
             if (core->slots[s].is_fp) {
-                bool assigned = false;
                 for (int k = 0; k < 12; k++) {
                     uint8_t r = RV64_FP_PIN[k];
                     if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
                                               slot_first, slot_last, slot_used)) {
                         core->slots[s].phys = r;
+                        core->used_callee_fp_mask |= (1u << REG_FP_NUM(r));
                         if (k + 1 > max_fp_used) max_fp_used = k + 1;
-                        assigned = true;
                         break;
                     }
                 }
-                if (!assigned) {
-                    core->slots[s].spill_idx = core->num_extra_flops++;
-                }
             } else {
-                bool assigned = false;
                 for (int k = 0; k < 11; k++) {
                     uint8_t r = RV64_INT_PIN[k];
                     if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
@@ -605,19 +772,82 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                         core->slots[s].phys = r;
                         core->used_callee_mask |= (1u << r);
                         if (k + 1 > max_int_used) max_int_used = k + 1;
-                        assigned = true;
                         break;
                     }
                 }
-                if (!assigned) {
-                    core->slots[s].spill_idx = core->num_extra_flops++;
+            }
+        }
+        for (uint16_t idx = 0; idx < core->num_locals; idx++) {
+            uint16_t s = slot_order[idx];
+            if (!slot_used[s] || core->slots[s].phys != REG_SPILLED) continue;
+            if (core->slots[s].is_fp) {
+                bool assigned = false;
+                if (rv_pure_leaf && !slot_cross_call[s]) {
+                    for (int k = 0; k < 5; k++) {
+                        uint8_t r = RV64_CALLER_FP[k];
+                        if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                                  slot_first, slot_last, slot_used)) {
+                            core->slots[s].phys = r;
+                            pinned_fp_mask |= (1u << REG_FP_NUM(r));
+                            assigned = true;
+                            break;
+                        }
+                    }
                 }
+                if (!assigned) {
+                    for (int k = 0; k < 12; k++) {
+                        uint8_t r = RV64_FP_PIN[k];
+                        if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                                  slot_first, slot_last, slot_used)) {
+                            core->slots[s].phys = r;
+                            core->used_callee_fp_mask |= (1u << REG_FP_NUM(r));
+                            if (k + 1 > max_fp_used) max_fp_used = k + 1;
+                            assigned = true;
+                            break;
+                        }
+                    }
+                }
+                if (!assigned) core->slots[s].spill_idx = core->num_extra_flops++;
+            } else {
+                bool assigned = false;
+                if (rv_pure_leaf && !slot_cross_call[s]) {
+                    for (int k = 0; k < 4; k++) {
+                        uint8_t r = RV64_CALLER_INT[k];
+                        if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                                  slot_first, slot_last, slot_used)) {
+                            core->slots[s].phys = r;
+                            pinned_gpr_mask |= (1u << r);
+                            assigned = true;
+                            break;
+                        }
+                    }
+                }
+                if (!assigned) {
+                    for (int k = 0; k < 11; k++) {
+                        uint8_t r = RV64_INT_PIN[k];
+                        if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
+                                                  slot_first, slot_last, slot_used)) {
+                            core->slots[s].phys = r;
+                            core->used_callee_mask |= (1u << r);
+                            if (k + 1 > max_int_used) max_int_used = k + 1;
+                            assigned = true;
+                            break;
+                        }
+                    }
+                }
+                if (!assigned) core->slots[s].spill_idx = core->num_extra_flops++;
             }
         }
         core->num_int_flops = (uint16_t)max_int_used;
         core->num_fp_flops  = (uint16_t)max_fp_used;
-        for (int k = 0; k < 8; k++) active_int_comb[n_active_int_comb++] = RV64_INT_COMB[k];
-        for (int k = 0; k < 9; k++) active_fp_comb[n_active_fp_comb++]   = RV64_FP_COMB[k];
+        for (int k = 0; k < 8; k++) {
+            uint8_t cand = RV64_INT_COMB[k];
+            if (!(pinned_gpr_mask & (1u << cand))) active_int_comb[n_active_int_comb++] = cand;
+        }
+        for (int k = 0; k < 9; k++) {
+            uint8_t cand = RV64_FP_COMB[k];
+            if (!(pinned_fp_mask & (1u << REG_FP_NUM(cand)))) active_fp_comb[n_active_fp_comb++] = cand;
+        }
     } else if (target_arch == ARCH_XTENSA) {
         /* Xtensa ESP32 (call0): callee-saved a12..a15, caller-saved a8..a11.
          * FP and vector slots spill; the integer core is the first milestone. */
@@ -677,7 +907,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             if (core->slots[s].is_fp) {
                 bool assigned = false;
                 if (!slot_cross_call[s]) {
-                    for (int k = 0; k < 6; k++) {
+                    for (int k = 0; k < 8; k++) {
                         uint8_t xr = X64_CALLER_FP[k];
                         if (pnr_reg_free_for_slot(core, xr, slot_first[s], slot_last[s],
                                                   slot_first, slot_last, slot_used)) {
@@ -822,10 +1052,11 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 if (preg != REG_SPILLED && preg != REG_NONE) {
                     bool safe = live_until[preg] <= i;
                     /* Never coalesce across a call into a caller-saved register! */
-                    if (s_call_pref[coal_end] > s_call_pref[i] &&
-                        !(target_arch == ARCH_ARM64 || target_arch == ARCH_RV64 ||
-                          (!REG_IS_FP(preg) && (core->used_callee_mask & (1u << preg))))) {
-                        safe = false;
+                    if (s_call_pref[coal_end] > s_call_pref[i]) {
+                        bool is_callee_saved =
+                            (!REG_IS_FP(preg) && (core->used_callee_mask & (1u << preg))) ||
+                            (REG_IS_FP(preg) && (core->used_callee_fp_mask & (1u << REG_FP_NUM(preg))));
+                        if (!is_callee_saved) safe = false;
                     }
                     /* Between i+1..coal_end: allow only the single FFLOP_WR at coal_wr_idx,
                      * and no other read/write of coal_slot or control flow before coal_end. */

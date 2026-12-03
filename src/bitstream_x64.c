@@ -717,16 +717,60 @@ static void emit_one_core_x64(IPCore *core) {
         int_arg++;
     }
     int fp_regs = fp_total < 8 ? fp_total : 8;
-    for (int i = 0; i < fp_total; i++) {
-        int fi = i < fp_regs ? fp_regs - i - 1 : i;
-        uint8_t p = fp_param_idx[fi];
+    typedef struct { uint8_t dst, src; bool is_f32, done; } X64FpParMv;
+    X64FpParMv fp_mv[8];
+    int n_fp_mv = 0;
+    for (int i = 0; i < fp_regs; i++) {
+        uint8_t p = fp_param_idx[i];
+        uint8_t phys = core->slots[p].phys;
+        bool is_f32 = core->slots[p].is_f32 != 0;
+        if (phys == REG_SPILLED || phys == REG_NONE) {
+            if (phys == REG_SPILLED)
+                x_str_xmm_rbp(i, s_extra_flop_off + (int32_t)core->slots[p].spill_idx * 8);
+        } else {
+            uint8_t dst = (uint8_t)REG_FP_NUM(phys);
+            if (dst != (uint8_t)i) fp_mv[n_fp_mv++] = (X64FpParMv){dst, (uint8_t)i, is_f32, false};
+        }
+    }
+    for (;;) {
+        bool any = false, progressed = false;
+        for (int k = 0; k < n_fp_mv; k++) {
+            if (fp_mv[k].done) continue;
+            any = true;
+            bool busy = false;
+            for (int j = 0; j < n_fp_mv; j++) {
+                if (!fp_mv[j].done && j != k && fp_mv[j].src == fp_mv[k].dst) { busy = true; break; }
+            }
+            if (busy) continue;
+            x_movsd_rr(fp_mv[k].dst, fp_mv[k].src, fp_mv[k].is_f32);
+            fp_mv[k].done = true;
+            progressed = true;
+        }
+        if (!any) break;
+        if (!progressed) {
+            for (int k = 0; k < n_fp_mv; k++) {
+                if (!fp_mv[k].done && fp_mv[k].src != fp_mv[k].dst) {
+                    uint8_t old = fp_mv[k].src;
+                    x_movsd_rr(15, old, false); /* xmm15 is never in X64_CALLER_FP or args */
+                    for (int j = 0; j < n_fp_mv; j++) {
+                        if (!fp_mv[j].done && fp_mv[j].src == old) {
+                            fp_mv[j].src = 15;
+                            fp_mv[j].is_f32 = false;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    for (int i = fp_regs; i < fp_total; i++) {
+        uint8_t p = fp_param_idx[i];
         uint8_t phys = core->slots[p].phys;
         bool spill = phys == REG_SPILLED || phys == REG_NONE;
         int dst = spill ? 0 : REG_FP_NUM(phys);
-        if (fi >= 8) x_ldr_xmm_rbp(dst, -fp_stack_off[fi]);
-        else if (!spill) x_movsd_rr(dst, fi, core->slots[p].is_f32 != 0);
-        if (spill)
-            x_str_xmm_rbp(fi < 8 ? fi : dst, s_extra_flop_off + (int32_t)core->slots[p].spill_idx * 8);
+        x_ldr_xmm_rbp(dst, -fp_stack_off[i]);
+        if (phys == REG_SPILLED)
+            x_str_xmm_rbp(dst, s_extra_flop_off + (int32_t)core->slots[p].spill_idx * 8);
     }
 
     s_epi_lbl = cf_new_label(0);

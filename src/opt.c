@@ -249,8 +249,8 @@ static bool is_barrier_op(uint8_t op) {
            cf_op_is_atomic(op) || cf_op_is_inline_asm(op);
 }
 
-static bool is_vn_eligible(uint8_t op, uint8_t flags) {
-    switch (op) {
+static bool is_vn_eligible(const Node *n) {
+    switch (n->op) {
     case OP_FFLOP_RD:
     case OP_GLOB_ADDR: case OP_STACK_ADDR: case OP_STR_ADDR: case OP_VA_BASE: case OP_LABEL_ADDR:
     case OP_ADD: case OP_SUB: case OP_MUL: case OP_AND: case OP_OR: case OP_XOR:
@@ -265,10 +265,16 @@ static bool is_vn_eligible(uint8_t op, uint8_t flags) {
     case OP_DSP_FMADD: case OP_DSP_FMSUB:
         return true;
     case OP_CONST:
-        return (flags & FLAG_FLOAT) != 0; /* deduplicate FP literals in same BB */
+        if (n->flags & FLAG_FLOAT) return true; /* deduplicate FP literals in same BB */
+        return g_cf.consts[n->imm] < -65536LL || g_cf.consts[n->imm] > 65535LL;
     default:
         return false;
     }
+}
+
+static inline bool opt_addsub_imm_ok(int64_t v) {
+    if (v >= 0 && v <= 4095) return true;
+    return g_cf.target_arch == ARCH_ARM64 && v >= 0 && v <= 0xfff000LL && (v & 0xfffLL) == 0;
 }
 
 static bool is_comm_op(uint8_t op) {
@@ -285,6 +291,105 @@ static uint32_t s_opt_lbl_uses[MAX_LABELS];
  * min_branch_pos[p] >= t -- one scan of the loop body instead of one scan of
  * the whole core per loop. */
 static uint32_t s_min_branch_pos[MAX_NODES];
+static uint8_t  s_val_width[MAX_NODES];
+
+enum {
+    VW_U8  = 1 << 0,
+    VW_I8  = 1 << 1,
+    VW_U16 = 1 << 2,
+    VW_I16 = 1 << 3,
+    VW_U32 = 1 << 4,
+    VW_I32 = 1 << 5,
+    VW_ALL = 0x3F
+};
+
+static uint8_t vw_from_const(int64_t c) {
+    uint8_t w = 0;
+    if (c >= 0 && c <= 255)                 w |= VW_U8;
+    if (c >= -128 && c <= 127)              w |= VW_I8;
+    if (c >= 0 && c <= 65535)               w |= VW_U16;
+    if (c >= -32768 && c <= 32767)          w |= VW_I16;
+    if (c >= 0 && c <= 0xFFFFFFFFLL)        w |= VW_U32;
+    if (c >= -2147483648LL && c <= 2147483647LL) w |= VW_I32;
+    return w;
+}
+
+static uint8_t vw_from_mask(uint64_t m) {
+    if (m <= 0x7FULL)       return VW_ALL;
+    if (m <= 0xFFULL)       return VW_U8 | VW_U16 | VW_I16 | VW_U32 | VW_I32;
+    if (m <= 0x7FFFULL)     return VW_U16 | VW_I16 | VW_U32 | VW_I32;
+    if (m <= 0xFFFFULL)     return VW_U16 | VW_U32 | VW_I32;
+    if (m <= 0x7FFFFFFFULL) return VW_U32 | VW_I32;
+    if (m <= 0xFFFFFFFFULL) return VW_U32;
+    return 0;
+}
+
+static uint8_t vw_from_mem_kind(uint8_t mk) {
+    switch (mk) {
+    case MEM_U8:  return VW_U8 | VW_U16 | VW_I16 | VW_U32 | VW_I32;
+    case MEM_I8:  return VW_I8 | VW_I16 | VW_I32;
+    case MEM_U16: return VW_U16 | VW_U32 | VW_I32;
+    case MEM_I16: return VW_I16 | VW_I32;
+    case MEM_U32: return VW_U32;
+    case MEM_I32: return VW_I32;
+    default:      return 0;
+    }
+}
+
+static bool vw_is_ext(uint8_t op) {
+    return op == OP_SXTB || op == OP_SXTH || op == OP_SXTW ||
+           op == OP_UXTB || op == OP_UXTH || op == OP_UXTW;
+}
+
+static uint8_t opt_eval_width(uint32_t idx, const uint8_t *slot_width) {
+    const Node *n = &g_cf.nodes[idx];
+    if (n->flags & (FLAG_DEAD | FLAG_FLOAT)) return 0;
+    switch (n->op) {
+    case OP_COPY:
+        return (n->in0 != WIRE_NONE) ? s_val_width[n->in0] : 0;
+    case OP_CONST:
+        return vw_from_const(g_cf.consts[n->imm]);
+    case OP_MEM_LD:
+        return vw_from_mem_kind(MEM_AUX_KIND(n->aux));
+    case OP_UXTB: return VW_U8 | VW_U16 | VW_I16 | VW_U32 | VW_I32;
+    case OP_SXTB: return VW_I8 | VW_I16 | VW_I32;
+    case OP_UXTH: return VW_U16 | VW_U32 | VW_I32;
+    case OP_SXTH: return VW_I16 | VW_I32;
+    case OP_UXTW: return VW_U32;
+    case OP_SXTW: return VW_I32;
+    case OP_AND_IMM:
+        return vw_from_mask((uint64_t)g_cf.consts[n->imm]);
+    case OP_AND: {
+        uint8_t w0 = (n->in0 != WIRE_NONE) ? s_val_width[n->in0] : 0;
+        uint8_t w1 = (n->in1 != WIRE_NONE) ? s_val_width[n->in1] : 0;
+        uint8_t u = (w0 | w1) & (VW_U8 | VW_U16 | VW_U32);
+        uint8_t r = u;
+        if (u & VW_U8)  r |= VW_U16 | VW_I16 | VW_U32 | VW_I32;
+        if (u & VW_U16) r |= VW_U32 | VW_I32;
+        return r;
+    }
+    case OP_OR: case OP_XOR: case OP_MUX: case OP_MUX_CMP_IMM: case OP_MUX_TST1: {
+        uint8_t w0 = (n->in0 != WIRE_NONE) ? s_val_width[n->in0] : 0;
+        uint8_t w1 = (n->in1 != WIRE_NONE) ? s_val_width[n->in1] : 0;
+        return w0 & w1;
+    }
+    case OP_LSR_IMM: {
+        uint8_t k = n->aux & 63u;
+        if (k >= 56) return vw_from_mask(0xFFULL);
+        if (k >= 48) return vw_from_mask(0xFFFFULL);
+        if (k >= 33) return vw_from_mask(0x7FFFFFFFULL);
+        if (k >= 32) return vw_from_mask(0xFFFFFFFFULL);
+        return 0;
+    }
+    case OP_CMP: case OP_CMP_IMM: case OP_FCMP: case OP_LNOT:
+    case OP_POPCNT: case OP_CTZ: case OP_CLZ:
+        return VW_ALL;
+    case OP_FFLOP_RD:
+        return (n->imm >= 0 && n->imm < MAX_LOCALS) ? slot_width[n->imm] : 0;
+    default:
+        return 0;
+    }
+}
 
 /* Exact non-aliasing check for two base wires (e.g. distinct STACK_ADDR offsets or STACK vs GLOB) */
 static bool mem_bases_disjoint(uint16_t b1, int32_t off1, uint16_t b2, int32_t off2) {
@@ -313,12 +418,13 @@ typedef struct {
     uint16_t vn_wire[48];
 } DomSnap;
 
-static void pass_const_and_sr(uint32_t start, uint32_t end) {
+static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) {
     uint32_t bb_start = start;
 
     /* Pre-count label uses & positions for Cross-BB Dominating Load-CSE */
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
+        s_val_width[i] = 0;
         if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) {
             s_opt_lbl_uses[n->imm] = n->aux ? 2 : 0;
         }
@@ -330,6 +436,71 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
              n->op == OP_BR_CMP || n->op == OP_BR_CMP_IMM || n->op == OP_BR_FCMP)) {
             s_opt_lbl_uses[n->imm]++;
         }
+    }
+
+    /* Infer guaranteed value widths of non-parameter Flip-Flop slots from all writers */
+    uint8_t slot_width[MAX_LOCALS];
+    uint8_t slot_saw_wr[MAX_LOCALS];
+    memset(slot_saw_wr, 0, sizeof(slot_saw_wr));
+    for (uint16_t s = 0; s < MAX_LOCALS; s++) {
+        slot_width[s] = (s >= num_params) ? VW_ALL : 0;
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        uint8_t prev_slot_width[MAX_LOCALS];
+        if (pass > 0) {
+            memcpy(prev_slot_width, slot_width, sizeof(slot_width));
+            for (uint16_t s = num_params; s < MAX_LOCALS; s++) {
+                slot_width[s] = slot_saw_wr[s] ? VW_ALL : 0;
+            }
+        }
+        for (uint32_t i = start; i < end; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if ((n->flags & FLAG_DEAD) || n->op != OP_FFLOP_WR) continue;
+            int32_t s = n->imm;
+            if (s < (int32_t)num_params || s >= MAX_LOCALS) continue;
+            slot_saw_wr[s] = 1;
+            uint16_t w = resolve_copy(n->in0);
+            uint8_t ww = 0;
+            if (w != WIRE_NONE) {
+                const Node *wn = &g_cf.nodes[w];
+                if (!(wn->flags & FLAG_FLOAT)) {
+                    if (wn->op == OP_FFLOP_RD && wn->imm >= 0 && wn->imm < MAX_LOCALS) {
+                        ww = (pass == 0) ? VW_ALL : prev_slot_width[wn->imm];
+                    } else {
+                        ww = opt_eval_width(w, slot_width);
+                        if (ww == 0) {
+                            /* Before main pass, s_val_width is empty; derive from node op directly */
+                            switch (wn->op) {
+                            case OP_CONST:   ww = vw_from_const(g_cf.consts[wn->imm]); break;
+                            case OP_MEM_LD:  ww = vw_from_mem_kind(MEM_AUX_KIND(wn->aux)); break;
+                            case OP_UXTB:    ww = VW_U8 | VW_U16 | VW_I16 | VW_U32 | VW_I32; break;
+                            case OP_SXTB:    ww = VW_I8 | VW_I16 | VW_I32; break;
+                            case OP_UXTH:    ww = VW_U16 | VW_U32 | VW_I32; break;
+                            case OP_SXTH:    ww = VW_I16 | VW_I32; break;
+                            case OP_UXTW:    ww = VW_U32; break;
+                            case OP_SXTW:    ww = VW_I32; break;
+                            case OP_AND_IMM: ww = vw_from_mask((uint64_t)g_cf.consts[wn->imm]); break;
+                            case OP_LSR_IMM: ww = opt_eval_width(w, slot_width); break;
+                            case OP_CMP: case OP_CMP_IMM: case OP_FCMP: case OP_LNOT:
+                            case OP_POPCNT: case OP_CTZ: case OP_CLZ:
+                                ww = VW_ALL; break;
+                            case OP_AND: {
+                                int64_t mc = 0;
+                                if (is_int_const(wn->in1, &mc)) ww = vw_from_mask((uint64_t)mc);
+                                else if (is_int_const(wn->in0, &mc)) ww = vw_from_mask((uint64_t)mc);
+                                break;
+                            }
+                            default: break;
+                            }
+                        }
+                    }
+                }
+            }
+            slot_width[s] &= ww;
+        }
+    }
+    for (uint16_t s = num_params; s < MAX_LOCALS; s++) {
+        if (!slot_saw_wr[s]) slot_width[s] = 0;
     }
 
     /* Per-BB + Dominated-Fallthrough Local Value Numbering (Pure CSE) table */
@@ -440,18 +611,43 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
             uint16_t i_w = n->in1;
             uint16_t v_w = n->in2;
             uint8_t  mk  = MEM_AUX_KIND(n->aux);
-            if (b_w != WIRE_NONE && v_w != WIRE_NONE && lc_cnt < 16 &&
-                (mk == MEM_I64 || mk == MEM_F64 || mk == MEM_F32 ||
-                 (mk == MEM_I32 && (g_cf.nodes[v_w].op == OP_SXTW ||
-                                    (g_cf.nodes[v_w].op == OP_CONST && !(g_cf.nodes[v_w].flags & FLAG_FLOAT) &&
-                                     g_cf.consts[g_cf.nodes[v_w].imm] >= -2147483648LL &&
-                                     g_cf.consts[g_cf.nodes[v_w].imm] <= 2147483647LL))))) {
+            uint8_t  vw  = (v_w != WIRE_NONE && !(g_cf.nodes[v_w].flags & FLAG_FLOAT)) ? s_val_width[v_w] : 0;
+            bool exact_w = (mk == MEM_I64 || mk == MEM_F64 || mk == MEM_F32) ||
+                           (mk == MEM_I32 && (vw & VW_I32)) ||
+                           (mk == MEM_U32 && (vw & VW_U32)) ||
+                           (mk == MEM_U16 && (vw & VW_U16)) ||
+                           (mk == MEM_I16 && (vw & VW_I16)) ||
+                           (mk == MEM_U8  && (vw & VW_U8))  ||
+                           (mk == MEM_I8  && (vw & VW_I8));
+            if (b_w != WIRE_NONE && v_w != WIRE_NONE && lc_cnt < 16 && exact_w) {
                 lc_wire[lc_cnt] = v_w;
                 lc_base[lc_cnt] = b_w;
                 lc_idx[lc_cnt]  = i_w;
                 lc_imm[lc_cnt]  = n->imm;
                 lc_aux[lc_cnt]  = n->aux;
                 lc_cnt++;
+            }
+            /* Demanded-bits sink bypass: strip trailing extensions wider/equal to store width */
+            if (v_w != WIRE_NONE && v_w >= bb_start) {
+                if (mk == MEM_I8 || mk == MEM_U8) {
+                    while (n->in2 >= bb_start && vw_is_ext(g_cf.nodes[n->in2].op) &&
+                           g_cf.nodes[n->in2].in0 != WIRE_NONE) {
+                        n->in2 = resolve_copy(g_cf.nodes[n->in2].in0);
+                    }
+                } else if (mk == MEM_I16 || mk == MEM_U16) {
+                    while (n->in2 >= bb_start &&
+                           (g_cf.nodes[n->in2].op == OP_SXTH || g_cf.nodes[n->in2].op == OP_UXTH ||
+                            g_cf.nodes[n->in2].op == OP_SXTW || g_cf.nodes[n->in2].op == OP_UXTW) &&
+                           g_cf.nodes[n->in2].in0 != WIRE_NONE) {
+                        n->in2 = resolve_copy(g_cf.nodes[n->in2].in0);
+                    }
+                } else if (mk == MEM_I32 || mk == MEM_U32) {
+                    while (n->in2 >= bb_start &&
+                           (g_cf.nodes[n->in2].op == OP_SXTW || g_cf.nodes[n->in2].op == OP_UXTW) &&
+                           g_cf.nodes[n->in2].in0 != WIRE_NONE) {
+                        n->in2 = resolve_copy(g_cf.nodes[n->in2].in0);
+                    }
+                }
             }
         }
         if (op == OP_FFLOP_WR) {
@@ -506,15 +702,37 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
             n->in0   = WIRE_NONE;
             n->imm   = (int32_t)cf_add_const(r);
             g_cf.stat_const_fold++;
-            continue;
+            goto node_done;
         }
 
-        /* Redundant double extension: SXTW(SXTW(x)) -> COPY */
-        if ((op == OP_SXTB || op == OP_SXTH || op == OP_SXTW ||
-             op == OP_UXTB || op == OP_UXTH || op == OP_UXTW) &&
-            n->in0 != WIRE_NONE && g_cf.nodes[n->in0].op == op) {
-            n->op = OP_COPY;
-            continue;
+        /* Width-extension elimination via known value range & narrowing-over-wider bypass */
+        if (vw_is_ext(op) && n->in0 != WIRE_NONE) {
+            if (op == OP_UXTB || op == OP_SXTB) {
+                while (n->in0 >= bb_start) {
+                    uint8_t iop = g_cf.nodes[n->in0].op;
+                    if ((iop == OP_UXTH || iop == OP_SXTH || iop == OP_UXTW || iop == OP_SXTW) &&
+                        g_cf.nodes[n->in0].in0 != WIRE_NONE) {
+                        n->in0 = resolve_copy(g_cf.nodes[n->in0].in0);
+                    } else break;
+                }
+            } else if (op == OP_UXTH || op == OP_SXTH) {
+                while (n->in0 >= bb_start) {
+                    uint8_t iop = g_cf.nodes[n->in0].op;
+                    if ((iop == OP_UXTW || iop == OP_SXTW) && g_cf.nodes[n->in0].in0 != WIRE_NONE) {
+                        n->in0 = resolve_copy(g_cf.nodes[n->in0].in0);
+                    } else break;
+                }
+            }
+            uint8_t iw = s_val_width[n->in0];
+            bool red = g_cf.nodes[n->in0].op == op ||
+                       (op == OP_UXTB && (iw & VW_U8))  || (op == OP_SXTB && (iw & VW_I8))  ||
+                       (op == OP_UXTH && (iw & VW_U16)) || (op == OP_SXTH && (iw & VW_I16)) ||
+                       (op == OP_UXTW && (iw & VW_U32)) || (op == OP_SXTW && (iw & VW_I32));
+            if (red) {
+                n->op = OP_COPY;
+                g_cf.stat_const_fold++;
+                goto node_done;
+            }
         }
 
         /* --- Constant Folding (Binary Int & CMP) --- */
@@ -559,37 +777,37 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                 n->in1   = WIRE_NONE;
                 n->imm   = (int32_t)cf_add_const(r);
                 g_cf.stat_const_fold++;
-                continue;
+                goto node_done;
             }
         }
 
         /* --- Algebraic Identities & Strength Reduction --- */
         if (op == OP_ADD) {
-            if (k1 && c1 == 0) { n->op = OP_COPY; n->in1 = WIRE_NONE; continue; }
-            if (k0 && c0 == 0) { n->op = OP_COPY; n->in0 = n->in1; n->in1 = WIRE_NONE; continue; }
+            if (k1 && c1 == 0) { n->op = OP_COPY; n->in1 = WIRE_NONE; goto node_done; }
+            if (k0 && c0 == 0) { n->op = OP_COPY; n->in0 = n->in1; n->in1 = WIRE_NONE; goto node_done; }
             /* Canonicalize constant to right operand */
             if (k0 && !k1) { uint16_t t = n->in0; n->in0 = n->in1; n->in1 = t; c1 = c0; k1 = true; }
-            if (k1 && c1 >= 0 && c1 <= 4095) {
+            if (k1 && opt_addsub_imm_ok(c1)) {
                 n->op  = OP_ADD_IMM;
                 n->in1 = WIRE_NONE;
                 n->imm = (int32_t)c1;
                 goto vn_check;
             }
-            if (k1 && c1 < 0 && -c1 <= 4095) {
+            if (k1 && c1 < 0 && c1 != INT64_MIN && opt_addsub_imm_ok(-c1)) {
                 n->op  = OP_SUB_IMM;
                 n->in1 = WIRE_NONE;
                 n->imm = (int32_t)(-c1);
                 goto vn_check;
             }
         } else if (op == OP_SUB) {
-            if (k1 && c1 == 0) { n->op = OP_COPY; n->in1 = WIRE_NONE; continue; }
-            if (k1 && c1 >= 0 && c1 <= 4095) {
+            if (k1 && c1 == 0) { n->op = OP_COPY; n->in1 = WIRE_NONE; goto node_done; }
+            if (k1 && opt_addsub_imm_ok(c1)) {
                 n->op  = OP_SUB_IMM;
                 n->in1 = WIRE_NONE;
                 n->imm = (int32_t)c1;
                 goto vn_check;
             }
-            if (k1 && c1 < 0 && -c1 <= 4095) {
+            if (k1 && c1 < 0 && c1 != INT64_MIN && opt_addsub_imm_ok(-c1)) {
                 n->op  = OP_ADD_IMM;
                 n->in1 = WIRE_NONE;
                 n->imm = (int32_t)(-c1);
@@ -601,9 +819,9 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                 if (c1 == 0) {
                     n->op = OP_CONST; n->in0 = n->in1 = WIRE_NONE;
                     n->imm = (int32_t)cf_add_const(0); n->flags = FLAG_PURE | FLAG_NONNEG;
-                    g_cf.stat_const_fold++; continue;
+                    g_cf.stat_const_fold++; goto node_done;
                 }
-                if (c1 == 1) { n->op = OP_COPY; n->in1 = WIRE_NONE; continue; }
+                if (c1 == 1) { n->op = OP_COPY; n->in1 = WIRE_NONE; goto node_done; }
                 int p2 = is_pow2(c1);
                 if (p2 > 0) {
                     n->op = OP_SHL_IMM; n->aux = (uint8_t)p2; n->in1 = WIRE_NONE; goto vn_check;
@@ -618,7 +836,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                 }
             }
         } else if (op == OP_UDIV && k1) {
-            if (c1 == 1) { n->op = OP_COPY; n->in1 = WIRE_NONE; continue; }
+            if (c1 == 1) { n->op = OP_COPY; n->in1 = WIRE_NONE; goto node_done; }
             int p2 = is_pow2(c1);
             if (p2 > 0) { n->op = OP_LSR_IMM; n->aux = (uint8_t)p2; n->in1 = WIRE_NONE; goto vn_check; }
         } else if (op == OP_UMOD && k1) {
@@ -627,26 +845,56 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                 n->op = OP_AND_IMM; n->in1 = WIRE_NONE;
                 n->imm = (int32_t)cf_add_const(c1 - 1);
                 n->flags |= FLAG_NONNEG;
-                continue;
+                op = OP_AND_IMM;
+                goto and_imm_fold;
             }
         } else if (op == OP_SHL && k1) {
-            if ((c1 & 63) == 0) { n->op = OP_COPY; n->in1 = WIRE_NONE; continue; }
-            n->op = OP_SHL_IMM; n->aux = (uint8_t)(c1 & 63); n->in1 = WIRE_NONE; continue;
+            if ((c1 & 63) == 0) { n->op = OP_COPY; n->in1 = WIRE_NONE; goto node_done; }
+            n->op = OP_SHL_IMM; n->aux = (uint8_t)(c1 & 63); n->in1 = WIRE_NONE; goto node_done;
         } else if (op == OP_ASR && k1) {
-            if ((c1 & 63) == 0) { n->op = OP_COPY; n->in1 = WIRE_NONE; continue; }
-            n->op = OP_ASR_IMM; n->aux = (uint8_t)(c1 & 63); n->in1 = WIRE_NONE; continue;
+            if ((c1 & 63) == 0) { n->op = OP_COPY; n->in1 = WIRE_NONE; goto node_done; }
+            n->op = OP_ASR_IMM; n->aux = (uint8_t)(c1 & 63); n->in1 = WIRE_NONE; goto node_done;
         } else if (op == OP_LSR && k1) {
-            if ((c1 & 63) == 0) { n->op = OP_COPY; n->in1 = WIRE_NONE; continue; }
-            n->op = OP_LSR_IMM; n->aux = (uint8_t)(c1 & 63); n->in1 = WIRE_NONE; continue;
-        } else if (op == OP_AND && k1 && is_pow2(c1 + 1) >= 1) {
-            n->op = OP_AND_IMM; n->in1 = WIRE_NONE; n->imm = (int32_t)cf_add_const(c1);
-            n->flags |= FLAG_NONNEG; continue;
+            if ((c1 & 63) == 0) { n->op = OP_COPY; n->in1 = WIRE_NONE; goto node_done; }
+            n->op = OP_LSR_IMM; n->aux = (uint8_t)(c1 & 63); n->in1 = WIRE_NONE; goto node_done;
+        } else if (op == OP_AND) {
+            if (k0 && !k1) { uint16_t t = n->in0; n->in0 = n->in1; n->in1 = t; c1 = c0; k1 = true; }
+            if (k1 && (is_pow2(c1 + 1) >= 1 ||
+                       (g_cf.target_arch == ARCH_ARM64 &&
+                        cf_arm64_encode_logical_imm((uint64_t)c1, true, NULL, NULL, NULL)))) {
+                n->op = OP_AND_IMM; n->in1 = WIRE_NONE; n->imm = (int32_t)cf_add_const(c1);
+                if (c1 >= 0) n->flags |= FLAG_NONNEG;
+                op = OP_AND_IMM;
+            }
         } else if (op == OP_CMP && k1 &&
                    (c1 >= 0 && (c1 <= 4095 || ((c1 & 4095) == 0 && c1 <= 61440)))) {
             n->op  = OP_CMP_IMM;
             n->in1 = WIRE_NONE;
             n->imm = (int32_t)c1;
-            continue;
+            goto node_done;
+        }
+
+    and_imm_fold:
+        if (op == OP_AND_IMM && n->in0 != WIRE_NONE) {
+            uint64_t mask = (uint64_t)g_cf.consts[n->imm];
+            while (n->in0 >= bb_start) {
+                uint8_t iop = g_cf.nodes[n->in0].op;
+                bool ok = (mask <= 0xFFULL && vw_is_ext(iop)) ||
+                          (mask <= 0xFFFFULL && (iop == OP_SXTH || iop == OP_UXTH || iop == OP_SXTW || iop == OP_UXTW)) ||
+                          (mask <= 0xFFFFFFFFULL && (iop == OP_SXTW || iop == OP_UXTW));
+                if (ok && g_cf.nodes[n->in0].in0 != WIRE_NONE) {
+                    n->in0 = resolve_copy(g_cf.nodes[n->in0].in0);
+                } else break;
+            }
+            uint8_t iw = s_val_width[n->in0];
+            if ((mask == 0xFFULL && (iw & VW_U8)) ||
+                (mask == 0xFFFFULL && (iw & VW_U16)) ||
+                (mask == 0xFFFFFFFFULL && (iw & VW_U32))) {
+                n->op = OP_COPY;
+                g_cf.stat_const_fold++;
+                goto node_done;
+            }
+            goto vn_check;
         }
 
         /* --- Constant Branch Folding & Immediate BR_CMP Strength Reduction --- */
@@ -664,11 +912,18 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
             g_cf.stat_const_fold++;
             continue;
         }
+        if (op == OP_BR_CMP && k0 && !k1 && c0 == 0 && (n->aux == CC_EQ || n->aux == CC_NE)) {
+            n->op  = (n->aux == CC_EQ) ? OP_BRZ : OP_BRNZ;
+            n->aux = 0;
+            n->in0 = n->in1;
+            n->in1 = WIRE_NONE;
+            op = n->op;
+        }
         if (op == OP_BR_CMP && k1 && c1 >= 0 && (c1 <= 4095 || ((c1 & 4095) == 0 && c1 <= 61440))) {
             n->op   = OP_BR_CMP_IMM;
             n->in1  = WIRE_NONE;
             n->next = (uint16_t)c1;
-            continue;
+            op = n->op;
         }
         if (op == OP_BR_CMP_IMM && k0) {
             bool taken = eval_cmp(n->aux, c0, (int64_t)(uint16_t)n->next) != 0;
@@ -703,6 +958,13 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                 op = n->op;
             }
         }
+        /* Canonicalize (x == 0) / (x != 0) branch-compare-imm into OP_BRZ / OP_BRNZ (cbz / tbz) */
+        if (op == OP_BR_CMP_IMM && n->next == 0 && (n->aux == CC_EQ || n->aux == CC_NE)) {
+            n->op  = (n->aux == CC_EQ) ? OP_BRZ : OP_BRNZ;
+            n->aux = 0;
+            n->in1 = WIRE_NONE;
+            op = n->op;
+        }
         /* Snapshot dominated (lc, vn) for single-pred forward targets & reset bb_start (fallthrough keeps lc/vn!) */
         if (op == OP_BRZ || op == OP_BRNZ || op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP) {
             if (s_opt_lbl_uses[n->imm] == 1 && (lc_cnt > 0 || vn_cnt > 0) && n_snaps < DOM_SNAP_MAX) {
@@ -729,7 +991,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                 n->in0 = (sc != 0) ? n->in0 : n->in1;
                 n->in1 = n->in2 = WIRE_NONE;
                 g_cf.stat_const_fold++;
-                continue;
+                goto node_done;
             }
             Node *cn = &g_cf.nodes[n->in2];
             if (cn->op == OP_FCMP && (n->flags & FLAG_FLOAT) &&
@@ -739,11 +1001,11 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                 if (cc == CC_LT || cc == CC_LE) {
                     if (same_fp_val(t, a, bb_start) && same_fp_val(f, b, bb_start)) {
                         n->op = OP_FMIN; n->in0 = a; n->in1 = b; n->in2 = WIRE_NONE;
-                        g_cf.stat_const_fold++; continue;
+                        g_cf.stat_const_fold++; goto node_done;
                     }
                     if (same_fp_val(t, b, bb_start) && same_fp_val(f, a, bb_start)) {
                         n->op = OP_FMAX; n->in0 = b; n->in1 = a; n->in2 = WIRE_NONE;
-                        g_cf.stat_const_fold++; continue;
+                        g_cf.stat_const_fold++; goto node_done;
                     }
                     /* Chained clamp: (v < lo) ? lo : fmin(hi, v) -> fmax(lo, fmin(hi, v)) when lo <= hi */
                     double lo = 0.0, hi = 0.0;
@@ -751,23 +1013,23 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                         g_cf.nodes[f].op == OP_FMIN && same_fp_val(g_cf.nodes[f].in1, a, bb_start) &&
                         is_fp_const_val(b, &lo) && is_fp_const_val(g_cf.nodes[f].in0, &hi) && lo <= hi) {
                         n->op = OP_FMAX; n->in0 = t; n->in1 = f; n->in2 = WIRE_NONE;
-                        g_cf.stat_const_fold++; continue;
+                        g_cf.stat_const_fold++; goto node_done;
                     }
                 } else if (cc == CC_GT || cc == CC_GE) {
                     if (same_fp_val(t, a, bb_start) && same_fp_val(f, b, bb_start)) {
                         n->op = OP_FMAX; n->in0 = a; n->in1 = b; n->in2 = WIRE_NONE;
-                        g_cf.stat_const_fold++; continue;
+                        g_cf.stat_const_fold++; goto node_done;
                     }
                     if (same_fp_val(t, b, bb_start) && same_fp_val(f, a, bb_start)) {
                         n->op = OP_FMIN; n->in0 = b; n->in1 = a; n->in2 = WIRE_NONE;
-                        g_cf.stat_const_fold++; continue;
+                        g_cf.stat_const_fold++; goto node_done;
                     }
                     double lo = 0.0, hi = 0.0;
                     if (same_fp_val(t, b, bb_start) && f >= bb_start &&
                         g_cf.nodes[f].op == OP_FMAX && same_fp_val(g_cf.nodes[f].in1, a, bb_start) &&
                         is_fp_const_val(b, &hi) && is_fp_const_val(g_cf.nodes[f].in0, &lo) && lo <= hi) {
                         n->op = OP_FMIN; n->in0 = t; n->in1 = f; n->in2 = WIRE_NONE;
-                        g_cf.stat_const_fold++; continue;
+                        g_cf.stat_const_fold++; goto node_done;
                     }
                 }
             }
@@ -790,13 +1052,13 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                     n->in0 = even_w;
                     n->in1 = odd_w;
                     n->in2 = g_cf.nodes[cn->in0].in0;
-                    continue;
+                    goto node_done;
                 }
                 n->op  = OP_MUX_CMP_IMM;
                 n->aux = cn->aux;
                 n->in2 = cn->in0;
                 n->imm = cn->imm;
-                continue;
+                goto node_done;
             }
         }
 
@@ -837,7 +1099,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                 n->in1 = WIRE_NONE;
                 n->in2 = WIRE_NONE;
                 g_cf.stat_const_fold++;
-                continue;
+                goto node_done;
             }
             if (lc_cnt < 16) {
                 lc_wire[lc_cnt] = (uint16_t)i;
@@ -847,13 +1109,13 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                 lc_aux[lc_cnt]  = n->aux;
                 lc_cnt++;
             }
-            continue;
+            goto node_done;
         }
 
     vn_check:
         /* --- Per-BB Local Value Numbering (Pure Expression CSE) --- */
         op = n->op;
-        if (is_vn_eligible(op, n->flags)) {
+        if (is_vn_eligible(n)) {
             uint32_t max_dist = (op == OP_CONST || op == OP_GLOB_ADDR || op == OP_STACK_ADDR ||
                                  op == OP_VA_BASE) ? 18u : 36u;
             uint8_t fmask = n->flags & (FLAG_FLOAT | FLAG_F32);
@@ -885,7 +1147,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                 n->in1 = WIRE_NONE;
                 n->in2 = WIRE_NONE;
                 g_cf.stat_const_fold++;
-                continue;
+                goto node_done;
             }
             if (vn_cnt < 48) {
                 vn_wire[vn_cnt++] = (uint16_t)i;
@@ -894,6 +1156,8 @@ static void pass_const_and_sr(uint32_t start, uint32_t end) {
                 vn_wire[47] = (uint16_t)i;
             }
         }
+    node_done:
+        s_val_width[i] = opt_eval_width(i, slot_width);
     }
 }
 
@@ -1175,22 +1439,33 @@ static int32_t  s_lbl_remap[MAX_LABELS];
  * per rebuild, invalidated only when inlining actually rewrites the netlist,
  * which is exactly when the answer can change. */
 static uint32_t s_callsite_cnt[MAX_CORES];
+static uint8_t  s_core_addr_taken[MAX_CORES];
 static bool     s_callsite_ready;
 
 static void invalidate_callsite_counts(void) { s_callsite_ready = false; }
 
 static void rebuild_callsite_counts(void) {
     memset(s_callsite_cnt, 0, sizeof(s_callsite_cnt));
+    memset(s_core_addr_taken, 0, sizeof(s_core_addr_taken));
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         const IPCore *cr = &g_cf.cores[c];
         if (!cr->is_defined) continue;
         for (uint32_t i = cr->start_node; i < cr->end_node; i++) {
             const Node *n = &g_cf.nodes[i];
-            if (!(n->flags & FLAG_DEAD) &&
-                (n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL) &&
+            if (n->flags & FLAG_DEAD) continue;
+            if ((n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL) &&
                 (uint32_t)n->imm < MAX_CORES) {
                 s_callsite_cnt[n->imm]++;
+            } else if (n->op == OP_CORE_ADDR && n->aux == 0 && (uint32_t)n->imm < MAX_CORES) {
+                s_core_addr_taken[n->imm] = 1;
             }
+        }
+    }
+    uint32_t icnt = 0;
+    const GlobalInit *inits = cf_global_initializers(&icnt);
+    for (uint32_t i = 0; i < icnt; i++) {
+        if (inits[i].sym_kind == INIT_CORE && inits[i].sym_id < MAX_CORES) {
+            s_core_addr_taken[inits[i].sym_id] = 1;
         }
     }
     s_callsite_ready = true;
@@ -1244,14 +1519,21 @@ static bool core_is_inlinable(uint32_t cid, uint32_t caller_id) {
     /* Never inline multi-loop / nested-loop callees into a looping/calling caller (destroys regalloc!) */
     uint32_t cal_loops = count_core_loops(cal);
     if (cal_loops >= 2) return false;
+    uint32_t cs = count_core_callsites(cid);
     if (!has_call) {
         if (live <= INLINE_MAX_LEAF_NODES) return true;
-        if (live <= INLINE_MAX_SINGLE_LEAF && count_core_callsites(cid) <= 3) return true;
+        if (live <= INLINE_MAX_SINGLE_LEAF && cs <= 3) return true;
         return false;
     }
+    if (g_cf.cli_flags & CLI_VERILOG) return false;
+    /* Tiny loop-free non-leaf wrappers (e.g. fetch8 / gb_read8 / cpu_tick) */
+    if (cal_loops == 0 && live <= 24) return true;
+    /* Single-callsite non-address-taken non-preemptible helpers (<= 260 live nodes) */
+    if (cs == 1 && !s_core_addr_taken[cid] && !cf_preemptible_function(cal) && live <= INLINE_MAX_SINGLE_LEAF)
+        return true;
     /* Small non-leaf helper (1-level non-recursive, loop-free, <= 4 call sites) */
-    if ((g_cf.cli_flags & CLI_VERILOG) || cal_loops > 0) return false;
-    return live <= INLINE_MAX_NONLEAF_NODES && count_core_callsites(cid) <= 4;
+    if (cal_loops > 0) return false;
+    return live <= INLINE_MAX_NONLEAF_NODES && cs <= 4;
 }
 
 static bool inline_into_core(uint32_t caller_id) {
@@ -1359,21 +1641,23 @@ static bool inline_into_core(uint32_t caller_id) {
 
             /* Gate looping callees against register-pressure thrashing in already-saturated callers */
             uint32_t cal_loops = count_core_loops(cal);
+            uint32_t cs = count_core_callsites((uint32_t)n.imm);
             bool reg_ok = true;
             if (cal_loops > 0) {
                 uint32_t limit = (g_cf.target_arch == ARCH_RV64) ? 11u :
-                                 (g_cf.target_arch == ARCH_ARM64) ? 10u :
+                                 (g_cf.target_arch == ARCH_ARM64) ? ((cs == 1) ? 16u : 14u) :
                                  (g_cf.target_arch == ARCH_XTENSA) ? 4u : 7u;
                 if (caller_int_cnt + new_int_slots > limit) reg_ok = false;
             } else if ((g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_RV64) &&
                        cal_span > 96 && new_int_slots > 4 &&
-                       caller_int_cnt + new_int_slots > 12) {
+                       caller_int_cnt + new_int_slots > ((g_cf.target_arch == ARCH_ARM64) ? 16u : 12u)) {
                 reg_ok = false;
             }
 
             /* Keep room for the rest of the caller and the callee's return copies and jumps. */
             uint32_t reserved = out_cnt + (end - i) + 2 * cal_span + 32;
-            if (reg_ok && caller->num_locals + new_slots_total <= MAX_LOCALS &&
+            bool size_ok = (cs <= 1) || (reserved < 4096u);
+            if (reg_ok && size_ok && caller->num_locals + new_slots_total <= MAX_LOCALS &&
                 reserved < INLINE_BUF_CAP && g_cf.node_count + reserved < MAX_NODES) {
                 did_inline = true;
                 /* The netlist is about to change, so cached call-site counts
@@ -2782,6 +3066,49 @@ static bool pass_licm(IPCore *core) {
             }
         }
 
+        /* Kind 2b: Loop-Invariant Multi-Insn Integer Constants */
+        if (n->op == OP_CONST && !(n->flags & FLAG_FLOAT) &&
+            (g_cf.consts[n->imm] < -65536LL || g_cf.consts[n->imm] > 65535LL)) {
+            int target_L = inner;
+            for (int L = 0; L < n_loops; L++) {
+                if (i > loops[L].hdr && i < loops[L].back &&
+                    (loops[L].back - loops[L].hdr) > (loops[target_L].back - loops[target_L].hdr)) {
+                    target_L = L;
+                }
+            }
+            int hit = -1;
+            for (int h = 0; h < n_hoists; h++) {
+                if (hoists[h].kind == 2 && hoists[h].pre_hdr == loops[target_L].hdr &&
+                    hoists[h].op == OP_CONST && hoists[h].imm == n->imm) {
+                    hit = h; break;
+                }
+            }
+            if (hit < 0 && n_hoists < 16 && core->num_locals < MAX_LOCALS &&
+                licm_budget_ok(&loops[target_L], false)) {
+                hit = n_hoists++;
+                LicmHoist *hs = &hoists[hit];
+                memset(hs, 0, sizeof(*hs));
+                hs->kind     = 2;
+                hs->op       = OP_CONST;
+                hs->flags    = n->flags;
+                hs->imm      = n->imm;
+                hs->pre_hdr  = loops[target_L].hdr;
+                hs->loop_idx = target_L;
+                uint16_t sl  = cf_add_core_slot(core, (FlopSlot){0});
+                cf_flop_count(core, false);
+                hs->h_slot   = sl;
+                for (int L = 0; L < n_loops; L++) {
+                    if (loops[L].hdr >= loops[target_L].hdr && loops[L].back <= loops[target_L].back) {
+                        loops[L].live_int++;
+                    }
+                }
+            }
+            if (hit >= 0) {
+                s_licm_node_h[i] = (int8_t)hit;
+                continue;
+            }
+        }
+
         /* Kind 2: Pure Loop-Invariant Computation (ALU/FP on invariant leaf inputs) */
         if (n->op == OP_MUL || n->op == OP_FMUL || n->op == OP_FDIV || n->op == OP_FSQRT ||
             n->op == OP_FADD || n->op == OP_FSUB || n->op == OP_SHL_IMM ||
@@ -2858,6 +3185,12 @@ static bool pass_licm(IPCore *core) {
         for (int h = 0; h < n_hoists; h++) {
             if (hoists[h].pre_hdr == i) {
                 const LicmHoist *hs = &hoists[h];
+                if (hs->kind == 2 && hs->op == OP_CONST) {
+                    uint16_t wr_val = inl_emit(&out_cnt, OP_CONST, hs->flags & (FLAG_PURE | FLAG_NONNEG),
+                                               0, WIRE_NONE, WIRE_NONE, WIRE_NONE, hs->imm);
+                    inl_emit(&out_cnt, OP_FFLOP_WR, 0, 0, wr_val, WIRE_NONE, WIRE_NONE, (int32_t)hs->h_slot);
+                    continue;
+                }
                 uint16_t w0 = inl_emit(&out_cnt, hs->l0_op, hs->l0_fl & (FLAG_PURE | FLAG_FLOAT | FLAG_F32 | FLAG_NONNEG),
                                        0, WIRE_NONE, WIRE_NONE, WIRE_NONE, hs->l0_imm);
                 uint16_t w1 = WIRE_NONE;
@@ -3047,36 +3380,179 @@ static void pass_hoist_global_addrs(IPCore *core) {
         return;
     }
 
-    /* ARM64: Collect distinct loop-invariant OP_GLOB_ADDR(off) weighted by loop depth */
+    /* ARM64 / RV64: In JIT mode, anchor >=4 global accesses within a 4KB/2KB window
+     * to a single hoisted base pointer when used solely as in0 of aligned MEM_LD/ST. */
+    if (!(g_cf.cli_flags & CLI_HOSTED_OBJ) &&
+        (g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_RV64) &&
+        core->num_locals < MAX_LOCALS) {
+        for (uint32_t i = start; i < end; i++) {
+            const Node *n = &g_cf.nodes[i];
+            s_glob_elig[i] = (!(n->flags & FLAG_DEAD) && n->op == OP_GLOB_ADDR) ? 1 : 0;
+            s_dsp_uses[i]  = 0;
+        }
+        int32_t min_off = INT32_MAX, max_off = INT32_MIN;
+        for (uint32_t i = start; i < end; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if (n->flags & FLAG_DEAD) continue;
+            if (n->in0 != WIRE_NONE && n->in0 >= start && n->in0 < end && s_glob_elig[n->in0]) {
+                if ((n->op == OP_MEM_LD || n->op == OP_MEM_ST) &&
+                    n->in1 == WIRE_NONE && n->in2 != n->in0) {
+                    s_dsp_uses[n->in0]++;
+                    int32_t go = g_cf.nodes[n->in0].imm;
+                    if (go < min_off) min_off = go;
+                    if (go > max_off) max_off = go;
+                } else {
+                    s_glob_elig[n->in0] = 0;
+                }
+            }
+            if (n->in1 != WIRE_NONE && n->in1 >= start && n->in1 < end) s_glob_elig[n->in1] = 0;
+            if (n->in2 != WIRE_NONE && n->in2 >= start && n->in2 < end) s_glob_elig[n->in2] = 0;
+        }
+        int32_t max_disp = (g_cf.target_arch == ARCH_RV64) ? 2047 : 4095;
+        uint32_t elig_distinct = 0;
+        if (min_off <= max_off && (int64_t)max_off - (int64_t)min_off <= max_disp) {
+            for (uint32_t i = start; i < end; i++) {
+                const Node *n = &g_cf.nodes[i];
+                if (n->flags & FLAG_DEAD) continue;
+                if ((n->op == OP_MEM_LD || n->op == OP_MEM_ST) &&
+                    n->in0 != WIRE_NONE && n->in0 >= start && n->in0 < end &&
+                    s_glob_elig[n->in0] && s_dsp_uses[n->in0] > 0) {
+                    int64_t disp = (int64_t)n->imm + ((int64_t)g_cf.nodes[n->in0].imm - (int64_t)min_off);
+                    uint8_t mk = MEM_AUX_KIND(n->aux);
+                    uint32_t align_mask = cf_mem_width(mk) - 1u;
+                    bool ok = (disp >= 0 && disp <= max_disp);
+                    if (ok && g_cf.target_arch == ARCH_ARM64) {
+                        uint32_t nat_shift = (mk == MEM_I8 || mk == MEM_U8) ? 0u :
+                                             (mk == MEM_I16 || mk == MEM_U16) ? 1u :
+                                             (mk == MEM_I32 || mk == MEM_U32 || mk == MEM_F32) ? 2u : 3u;
+                        ok = (((uint32_t)disp & align_mask) == 0 && ((uint32_t)disp >> nat_shift) <= 4095u);
+                    }
+                    if (!ok) s_glob_elig[n->in0] = 0;
+                }
+            }
+            int32_t seen_off[16];
+            for (uint32_t i = start; i < end; i++) {
+                if (s_glob_elig[i] && s_dsp_uses[i] > 0) {
+                    int32_t go = g_cf.nodes[i].imm;
+                    bool dup = false;
+                    for (uint32_t k = 0; k < elig_distinct && k < 16; k++)
+                        if (seen_off[k] == go) { dup = true; break; }
+                    if (!dup) {
+                        if (elig_distinct < 16) seen_off[elig_distinct] = go;
+                        elig_distinct++;
+                    }
+                }
+            }
+        }
+        if (elig_distinct >= 4 && (end - start) + 8 < INLINE_BUF_CAP &&
+            g_cf.node_count + (end - start) + 8 < MAX_NODES) {
+            uint16_t anchor_slot = cf_add_core_slot(core, (FlopSlot){0});
+            cf_flop_count(core, 0);
+            uint32_t out_cnt = 0;
+            uint16_t w_base = inl_emit(&out_cnt, OP_GLOB_ADDR, FLAG_PURE, 0,
+                                       WIRE_NONE, WIRE_NONE, WIRE_NONE, min_off);
+            inl_emit(&out_cnt, OP_FFLOP_WR, 0, 0, w_base, WIRE_NONE, WIRE_NONE, (int32_t)anchor_slot);
+            for (uint32_t i = start; i < end; i++) {
+                Node n = g_cf.nodes[i];
+                if (n.flags & FLAG_DEAD) { s_caller_map[i] = WIRE_NONE; continue; }
+                if (s_glob_elig[i] && s_dsp_uses[i] > 0) {
+                    n.op = OP_FFLOP_RD;
+                    n.flags = FLAG_PURE;
+                    n.in0 = n.in1 = n.in2 = WIRE_NONE;
+                    n.imm = (int32_t)anchor_slot;
+                } else {
+                    if ((n.op == OP_MEM_LD || n.op == OP_MEM_ST) &&
+                        n.in0 != WIRE_NONE && n.in0 >= start && n.in0 < end &&
+                        s_glob_elig[n.in0] && s_dsp_uses[n.in0] > 0) {
+                        n.imm += g_cf.nodes[n.in0].imm - min_off;
+                    }
+                    if (n.in0 != WIRE_NONE) n.in0 = s_caller_map[n.in0];
+                    if (n.in1 != WIRE_NONE) n.in1 = s_caller_map[n.in1];
+                    if (n.in2 != WIRE_NONE) n.in2 = s_caller_map[n.in2];
+                }
+                n.reg = REG_NONE;
+                s_caller_map[i] = (uint16_t)out_cnt;
+                s_inl_buf[out_cnt++] = n;
+            }
+            uint32_t base = g_cf.node_count;
+            for (uint32_t k = 0; k < out_cnt; k++) {
+                Node cn = s_inl_buf[k];
+                if (cn.in0 != WIRE_NONE) cn.in0 = (uint16_t)(cn.in0 + base);
+                if (cn.in1 != WIRE_NONE) cn.in1 = (uint16_t)(cn.in1 + base);
+                if (cn.in2 != WIRE_NONE) cn.in2 = (uint16_t)(cn.in2 + base);
+                g_cf.nodes[base + k] = cn;
+            }
+            g_cf.node_count  = base + out_cnt;
+            core->start_node = base;
+            core->end_node   = base + out_cnt;
+            start = core->start_node;
+            end   = core->end_node;
+            memset(s_glob_ldepth + start, 0, end - start);
+            for (uint32_t i = start; i < end; i++) {
+                const Node *n = &g_cf.nodes[i];
+                if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) s_opt_lbl_pos[n->imm] = i;
+            }
+            for (uint32_t i = start; i < end; i++) {
+                const Node *n = &g_cf.nodes[i];
+                if ((n->flags & FLAG_DEAD) || !is_opt_branch(n->op)) continue;
+                uint32_t target = s_opt_lbl_pos[n->imm];
+                if (target >= start && target < i) {
+                    for (uint32_t k = target; k <= i; k++) {
+                        if (s_glob_ldepth[k] < 6) s_glob_ldepth[k]++;
+                    }
+                }
+            }
+        }
+    }
+
+    /* ARM64 / RV64: Collect distinct OP_GLOB_ADDR(off) in loops OR repeated >=3x */
     int32_t  g_off[32];
     uint32_t g_wt[32];
+    uint32_t g_cnt[32];
     uint8_t  g_maxd[32];
     uint32_t g_first[32], g_last[32];
     int      n_globs = 0;
+    bool     core_has_calls = false;
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
-        if ((n->flags & FLAG_DEAD) || n->op != OP_GLOB_ADDR || s_glob_ldepth[i] == 0) continue;
+        if (n->flags & FLAG_DEAD) continue;
+        if (n->op == OP_CORE_CALL || n->op == OP_EXTERN_CALL || n->op == OP_CALL_IND || n->op == OP_TLS_ADDR)
+            core_has_calls = true;
+        if (n->op != OP_GLOB_ADDR) continue;
         int32_t off = n->imm;
         uint32_t d = s_glob_ldepth[i] > 5 ? 5 : s_glob_ldepth[i];
-        uint32_t w = 1u << (d * 3);
+        uint32_t w = d ? (1u << (d * 3)) : 1u;
         int found = -1;
         for (int g = 0; g < n_globs; g++) {
             if (g_off[g] == off) { found = g; break; }
         }
         if (found >= 0) {
             g_wt[found] += w;
+            g_cnt[found]++;
             if (s_glob_ldepth[i] > g_maxd[found]) g_maxd[found] = s_glob_ldepth[i];
             if (i < g_first[found]) g_first[found] = i;
             if (i > g_last[found])  g_last[found]  = i;
         } else if (n_globs < 32) {
             g_off[n_globs]   = off;
             g_wt[n_globs]    = w;
+            g_cnt[n_globs]   = 1;
             g_maxd[n_globs]  = s_glob_ldepth[i];
             g_first[n_globs] = i;
             g_last[n_globs]  = i;
             n_globs++;
         }
     }
+    int kept = 0;
+    for (int g = 0; g < n_globs; g++) {
+        if (g_maxd[g] > 0 || g_cnt[g] >= 3) {
+            if (kept != g) {
+                g_off[kept] = g_off[g]; g_wt[kept] = g_wt[g]; g_cnt[kept] = g_cnt[g];
+                g_maxd[kept] = g_maxd[g]; g_first[kept] = g_first[g]; g_last[kept] = g_last[g];
+            }
+            kept++;
+        }
+    }
+    n_globs = kept;
     if (n_globs == 0) return;
 
     /* Also extend [g_first, g_last] to cover any non-loop uses of the same offset */
@@ -3135,7 +3611,14 @@ static void pass_hoist_global_addrs(IPCore *core) {
         g_first[b + 1] = kf; g_last[b + 1] = kl;
     }
 
-    int budget = (peak < 10) ? (10 - peak) : 0;
+    int max_regs = (g_cf.target_arch == ARCH_ARM64 && !core_has_calls) ? 12 : 10;
+    if (peak == 0) {
+        int total_int = 0;
+        for (uint16_t s = 0; s < core->num_locals; s++)
+            if (s_seen[s]) total_int++;
+        peak = total_int;
+    }
+    int budget = (peak < max_regs) ? (max_regs - peak) : 0;
     /* Allow up to 2 deeply-nested (depth >= 2) inner-loop global bases to compete in PnR */
     if (budget == 0) {
         for (int g = 0; g < n_globs && budget < 2; g++) {
@@ -3629,6 +4112,49 @@ static bool pass_tail_accum_loop(uint32_t cid) {
     return true;
 }
 
+/* CFG peephole cleanup: fallthrough jump elimination and branch-over-jump inversion.
+ * Excludes OP_BR_FCMP so IEEE-754 NaN ordering semantics are never altered. */
+static void pass_cfg_peephole(IPCore *core) {
+    if ((g_cf.cli_flags & CLI_VERILOG) || core->label_addresses) return;
+    uint32_t start = core->start_node, end = core->end_node;
+    if (end <= start) return;
+
+    for (uint32_t i = start; i < end; i++) {
+        Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || n->op == OP_NOP) continue;
+
+        uint32_t j = i + 1;
+        while (j < end && ((g_cf.nodes[j].flags & FLAG_DEAD) || g_cf.nodes[j].op == OP_NOP)) j++;
+        if (j >= end) continue;
+
+        Node *jn = &g_cf.nodes[j];
+        if (n->op == OP_JMP) {
+            if (jn->op == OP_LABEL && jn->imm == n->imm) {
+                n->op = OP_NOP; n->in0 = n->in1 = n->in2 = WIRE_NONE;
+                n->flags |= FLAG_DEAD;
+            }
+            continue;
+        }
+
+        if (n->op == OP_BRZ || n->op == OP_BRNZ ||
+            n->op == OP_BR_CMP || n->op == OP_BR_CMP_IMM) {
+            if (jn->op != OP_JMP) continue;
+            uint32_t k = j + 1;
+            while (k < end && ((g_cf.nodes[k].flags & FLAG_DEAD) || g_cf.nodes[k].op == OP_NOP)) k++;
+            if (k >= end) continue;
+            const Node *kn = &g_cf.nodes[k];
+            if (kn->op == OP_LABEL && kn->imm == n->imm) {
+                if (n->op == OP_BRZ) n->op = OP_BRNZ;
+                else if (n->op == OP_BRNZ) n->op = OP_BRZ;
+                else n->aux = invert_cc(n->aux);
+                n->imm = jn->imm;
+                jn->op = OP_NOP; jn->in0 = jn->in1 = jn->in2 = WIRE_NONE;
+                jn->flags |= FLAG_DEAD;
+            }
+        }
+    }
+}
+
 void cf_opt_netlist(void) {
     g_cf.stat_const_fold  = 0;
     g_cf.stat_dsp_fusions = 0;
@@ -3639,8 +4165,8 @@ void cf_opt_netlist(void) {
      * because compile time is a first-class metric here: when a pass is made
      * faster the next one simply becomes the hot spot, and guessing which one
      * wastes more time than these four counters cost. */
-    static int64_t pass_ns[12];
-    static const char *pass_names[12];
+    static int64_t pass_ns[13];
+    static const char *pass_names[13];
     static int trace = -1;
     if (trace < 0) trace = getenv("CF_OPT_TRACE") != NULL;
     memset(pass_ns, 0, sizeof(pass_ns));
@@ -3652,13 +4178,13 @@ void cf_opt_netlist(void) {
     } while (0)
 #define OPT_NAME(slot, text) do { pass_names[slot] = (text); } while (0)
     enum { P_CAS, P_TAIL, P_IFC, P_IDIOM, P_DIV, P_DSP, P_DCE,
-           P_INLINE, P_LICM, P_HOIST, P_OUTLINE };
+           P_INLINE, P_LICM, P_HOIST, P_OUTLINE, P_CFG };
     OPT_NAME(P_CAS, "const_and_sr"); OPT_NAME(P_TAIL, "tail_accum");
     OPT_NAME(P_IFC, "if_convert");   OPT_NAME(P_IDIOM, "bit_idioms");
     OPT_NAME(P_DIV, "const_div");    OPT_NAME(P_DSP, "dsp_fusion");
     OPT_NAME(P_DCE, "dce");          OPT_NAME(P_INLINE, "inline");
     OPT_NAME(P_LICM, "licm");        OPT_NAME(P_HOIST, "hoist_globals");
-    OPT_NAME(P_OUTLINE, "outline_cold");
+    OPT_NAME(P_OUTLINE, "outline_cold"); OPT_NAME(P_CFG, "cfg_peephole");
 
     cf_opt_validate_parallel();
     cf_opt_validate_unrolled();
@@ -3667,7 +4193,7 @@ void cf_opt_netlist(void) {
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
         if (!cf_core_has_body(core)) continue;
-        OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
+        OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
         if (core->label_addresses) {
             /* Address-taken labels keep their identity and can have indirect
              * predecessors. Restrict these functions to local rewrites. */
@@ -3678,47 +4204,71 @@ void cf_opt_netlist(void) {
         bool tailed = false;
         OPT_PASS(P_TAIL, tailed = pass_tail_accum_loop(c));
         if (tailed) {
-            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
+            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
         }
         for (int it = 0; it < 4; it++) {
             bool conv = false;
             OPT_PASS(P_IFC, conv = pass_if_convert(core));
             if (!conv) break;
-            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
+            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
         }
         if (pass_recognize_bit_idioms(core)) {
-            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
+            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
         }
         if (pass_expand_const_div(core)) {
-            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
+            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
         }
         OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
         OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
+        OPT_PASS(P_CFG, pass_cfg_peephole(core));
     }
 
-    /* Round 2: Inline small pure-leaf IP Cores & re-optimize expanded callers */
-    invalidate_callsite_counts();   /* Round 1's DCE removed call sites */
-    for (uint32_t c = 0; c < g_cf.core_count; c++) {
-        IPCore *core = &g_cf.cores[c];
-        if (!cf_core_has_body(core) || core->label_addresses) continue;
-        bool inlined = false;
-        OPT_PASS(P_INLINE, inlined = inline_into_core(c));
-        if (inlined) {
-            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
-            for (int it = 0; it < 4; it++) {
-                bool conv = false;
-                OPT_PASS(P_IFC, conv = pass_if_convert(core));
-                if (!conv) break;
-                OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
+    /* Round 2: Multi-round inlining (bottom-up up to 2 rounds) & re-optimize expanded callers */
+    for (int inl_round = 0; inl_round < 2; inl_round++) {
+        invalidate_callsite_counts();
+        bool any_inlined = false;
+        for (uint32_t c = 0; c < g_cf.core_count; c++) {
+            IPCore *core = &g_cf.cores[c];
+            if (!cf_core_has_body(core) || core->label_addresses) continue;
+            bool inlined = false;
+            OPT_PASS(P_INLINE, inlined = inline_into_core(c));
+            if (inlined) {
+                any_inlined = true;
+                OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+                for (int it = 0; it < 4; it++) {
+                    bool conv = false;
+                    OPT_PASS(P_IFC, conv = pass_if_convert(core));
+                    if (!conv) break;
+                    OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+                }
+                if (pass_recognize_bit_idioms(core)) {
+                    OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+                }
+                if (pass_expand_const_div(core)) {
+                    OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+                }
+                OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
+                OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
+                OPT_PASS(P_CFG, pass_cfg_peephole(core));
             }
-            if (pass_recognize_bit_idioms(core)) {
-                OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
+        }
+        if (!any_inlined) break;
+    }
+
+    /* Prune dead static cores whose callsites were all inlined (non-batched native targets only) */
+    if (!cf_batches_object_ir() &&
+        !(g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL | CLI_GPU_RUN | CLI_GPU_DUMP)) &&
+        g_cf.target_arch != ARCH_WASM) {
+        invalidate_callsite_counts();
+        rebuild_callsite_counts();
+        for (uint32_t c = 0; c < g_cf.core_count; c++) {
+            IPCore *core = &g_cf.cores[c];
+            if (!cf_core_has_body(core) || !core->is_static || s_core_addr_taken[c]) continue;
+            if ((int32_t)c == g_cf.main_core_id || (int32_t)c == g_cf.init_core_id) continue;
+            if (strncmp(core->name, "__cf_par_", 9) == 0) continue;
+            if (s_callsite_cnt[c] == 0) {
+                core->start_node = core->end_node = 0;
             }
-            if (pass_expand_const_div(core)) {
-                OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
-            }
-            OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
-            OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }
     }
 
@@ -3729,17 +4279,18 @@ void cf_opt_netlist(void) {
         bool licm = false;
         OPT_PASS(P_LICM, licm = pass_licm(core));
         if (licm) {
-            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node));
+            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
             OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }
         OPT_PASS(P_HOIST, pass_hoist_global_addrs(core));
         OPT_PASS(P_OUTLINE, pass_outline_cold_exits(core));
+        OPT_PASS(P_CFG, pass_cfg_peephole(core));
     }
 
     if (trace) {
         fprintf(stderr, "[opt]");
-        for (int i = 0; i <= P_OUTLINE; i++) {
+        for (int i = 0; i <= P_CFG; i++) {
             if (pass_names[i] && pass_ns[i] > 0)
                 fprintf(stderr, " %s=%.3f", pass_names[i], (double)pass_ns[i] / 1e6);
         }

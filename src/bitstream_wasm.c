@@ -786,6 +786,7 @@ static void build_bbs(uint32_t start, uint32_t end) {
     memset(s_lbl_bb, 0, g_cf.label_count * sizeof(*s_lbl_bb));
     for (i = start; i < end; i++) {
         Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
         if (n->op == OP_LABEL) {
             if (open && has_code) { s_bb_end[cur] = i; open = 0; }
             if (!open) {
@@ -842,7 +843,7 @@ static void emit_bb(uint32_t bb) {
     int term = 0;
     for (i = s_bb_start[bb]; i < s_bb_end[bb]; i++) {
         Node *n = &g_cf.nodes[i];
-        if (n->op == OP_LABEL) continue;
+        if ((n->flags & FLAG_DEAD) || n->op == OP_LABEL) continue;
         if (is_terminator(n->op)) {
             if (n->op == OP_RET || n->op == OP_CORE_TAIL) {
                 emit_value_node(n);
@@ -870,7 +871,7 @@ static void analyze_bbs(void) {
         s_nsucc[b] = 0; s_term[b] = 0; s_term_node[b] = -1; s_cond_node[b] = -1;
         s_succ[b][0] = next; s_succ[b][1] = -1;
         for (i = s_bb_start[b]; i < s_bb_end[b]; i++) {
-            if (g_cf.nodes[i].op == OP_LABEL) continue;
+            if ((g_cf.nodes[i].flags & FLAG_DEAD) || g_cf.nodes[i].op == OP_LABEL) continue;
             last = i;
         }
         if (last == 0xFFFFFFFFu) { s_nsucc[b] = 0; continue; }
@@ -904,7 +905,7 @@ static void emit_bb_body(uint32_t bb) {
                 emit_value_node(&g_cf.nodes[i]);    /* call + return */
             break;
         }
-        if (g_cf.nodes[i].op == OP_LABEL) continue;
+        if ((g_cf.nodes[i].flags & FLAG_DEAD) || g_cf.nodes[i].op == OP_LABEL) continue;
         emit_value_node(&g_cf.nodes[i]);
     }
 }
@@ -1602,6 +1603,7 @@ static void emit_function(const IPCore *core, int func_index) {
     for (i = 0; i < g_cf.node_count; i++) { s_last_use[i] = -1; s_freed_at[i] = -1; }
     for (i = start; i < end; i++) {
         Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
         uint16_t in[3]; int k;
         in[0] = n->in0; in[1] = n->in1; in[2] = n->in2;
         for (k = 0; k < 3; k++)
@@ -1613,6 +1615,7 @@ static void emit_function(const IPCore *core, int func_index) {
         Node *n = &g_cf.nodes[i];
         uint16_t in[3]; int k;
         s_node_slot[i] = -1;
+        if (n->flags & FLAG_DEAD) continue;
         if (wasm_value_op(n->op)) {
             uint8_t t = wasm_nodetype(n);
             int slot;
