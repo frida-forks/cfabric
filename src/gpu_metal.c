@@ -251,9 +251,18 @@ static int metal_pipeline_for(const char *source, void **library_out,
     return 0;
 }
 
-int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
-                    unsigned char *globals, size_t globals_bytes,
-                    unsigned blocks, unsigned threads) {
+static int64_t metal_command_interval(void *command, const char *begin, const char *end) {
+    double a = OBJC(double (*)(void *, void *))(command, s_metal.get_sel(begin));
+    double b = OBJC(double (*)(void *, void *))(command, s_metal.get_sel(end));
+    return a > 0 && b > a ? (int64_t)((b - a) * 1e9) : 0;
+}
+
+static int metal_launch(const char *source, uint64_t *args, unsigned nargs,
+                        unsigned char *globals, size_t globals_bytes,
+                        unsigned total, unsigned group_size, CfMetalLaunchProfile *profile) {
+    int64_t start = profile ? cf_now_ns() : 0;
+    int64_t copy_in = 0, encode = 0, submit = 0, completed = 0, copy_out = 0;
+    if (profile) *profile = (CfMetalLaunchProfile){0};
     if (metal_init() != 0) return -1;
     if (!source) {
         snprintf(g_cf.last_err, sizeof(g_cf.last_err), "GPU/Metal: null kernel source");
@@ -265,6 +274,23 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
     void *args_buf = NULL, *globals_buf = NULL, *stdout_buf = NULL, *queue = NULL;
 
     if (metal_pipeline_for(source, &library, &function, &pipeline) != 0) goto done;
+
+    if (profile) {
+        profile->simd_width = (unsigned)OBJC(unsigned long long (*)(void *, void *))(
+            pipeline, s_metal.get_sel("threadExecutionWidth"));
+        profile->max_group_size = (unsigned)OBJC(unsigned long long (*)(void *, void *))(
+            pipeline, s_metal.get_sel("maxTotalThreadsPerThreadgroup"));
+        profile->max_buffer_bytes = OBJC(unsigned long long (*)(void *, void *))(
+            s_metal.device, s_metal.get_sel("maxBufferLength"));
+        profile->recommended_working_set_bytes = OBJC(uint64_t (*)(void *, void *))(
+            s_metal.device, s_metal.get_sel("recommendedMaxWorkingSetSize"));
+        if (group_size > profile->max_group_size) {
+            snprintf(g_cf.last_err, sizeof(g_cf.last_err),
+                     "GPU/Metal: threadgroup size %u exceeds pipeline limit %u",
+                     group_size, profile->max_group_size);
+            goto done;
+        }
+    }
 
     size_t arg_bytes = (size_t)(nargs ? nargs : 256u) * 8u;
     if (!s_res_cache.args_buf || s_res_cache.args_bytes != arg_bytes) {
@@ -298,6 +324,7 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
     }
 
     void *ap = OBJC(void *(*)(void *, void *))(args_buf, s_metal.get_sel("contents"));
+    if (profile) copy_in = cf_now_ns();
     if (args) memcpy(ap, args, arg_bytes);  /* NULL args: use resident device buffer */
     if (g_cf.cli_flags & CLI_GPU_RUN) {
         void *gp = OBJC(void *(*)(void *, void *))(globals_buf, s_metal.get_sel("contents"));
@@ -308,6 +335,7 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
         memcpy(gp, globals, globals_bytes);
     }
 
+    if (profile) encode = cf_now_ns();
     if (!s_res_cache.queue)
         s_res_cache.queue = OBJC(void *(*)(void *, void *))(
             s_metal.device, s_metal.get_sel("newCommandQueue"));
@@ -339,25 +367,34 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
 
     /* Scalar [[thread_position_in_grid]] reads the X dimension only, so put
      * all workers there; a Y/Z grid would make every thread see tid == 0. */
-    unsigned total = blocks * threads;
     if (total == 0) total = 1u;
-    /* dispatchThreads: handles a partial last threadgroup, so cap the group
-     * at 256 instead of dropping to one thread per group when the grid is
-     * not a multiple of 256 (which destroyed occupancy). */
-    unsigned tg = total < 256u ? total : 256u;
+    /* dispatchThreads supports a partial final threadgroup. */
+    unsigned tg = group_size ? group_size : (total < 256u ? total : 256u);
     MTLSize group = metal_size(tg, 1, 1);
     MTLSize count = metal_size(total, 1, 1);
     OBJC(msg_dispatch_fn)(enc, s_metal.get_sel("dispatchThreads:threadsPerThreadgroup:"),
                            count, group);
     OBJC(void (*)(void *, void *))(enc, s_metal.get_sel("endEncoding"));
+    if (profile) submit = cf_now_ns();
     OBJC(void (*)(void *, void *))(cb, s_metal.get_sel("commit"));
     OBJC(void (*)(void *, void *))(cb, s_metal.get_sel("waitUntilCompleted"));
+    if (profile) completed = cf_now_ns();
     if (metal_launch_status(cb) != 0) goto done;
 
+    if (profile) copy_out = cf_now_ns();
     if (args) memcpy(args, ap, arg_bytes);
     if (globals_buf && globals) {
         void *gp = OBJC(void *(*)(void *, void *))(globals_buf, s_metal.get_sel("contents"));
         memcpy(globals, gp, globals_bytes);
+    }
+    if (profile) {
+        profile->copy_out_ns = cf_now_ns() - copy_out;
+        profile->setup_ns = copy_in - start;
+        profile->copy_in_ns = encode - copy_in;
+        profile->encode_ns = submit - encode;
+        profile->submit_wait_ns = completed - submit;
+        profile->driver_ns = metal_command_interval(cb, "kernelStartTime", "kernelEndTime");
+        profile->gpu_ns = metal_command_interval(cb, "GPUStartTime", "GPUEndTime");
     }
     rc = stdout_buf ? metal_write_stdout(stdout_buf) : 0;
 
@@ -367,6 +404,19 @@ done:
     if (stdout_buf) OBJC(void (*)(void *, void *))(stdout_buf, s_metal.get_sel("release"));
     s_metal.pool_pop(pool);
     return rc;
+}
+
+int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
+                    unsigned char *globals, size_t globals_bytes,
+                    unsigned blocks, unsigned threads) {
+    return metal_launch(source, args, nargs, globals, globals_bytes, blocks * threads, 0, NULL);
+}
+
+int cf_metal_launch_profile(const char *source, uint64_t *args, unsigned nargs,
+                            unsigned char *globals, size_t globals_bytes,
+                            unsigned grid, unsigned group_size, CfMetalLaunchProfile *profile) {
+    if (!profile) return -1;
+    return metal_launch(source, args, nargs, globals, globals_bytes, grid, group_size, profile);
 }
 
 void *cf_metal_args_ptr(void) {
