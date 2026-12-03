@@ -163,6 +163,15 @@ static bool emit_metal_math(uint32_t idx, const Node *n, const char *name) {
         "log", "log2", "log10", "round", "sin", "sinh", "sqrt", "tan", "tanh", "trunc",
     };
     static const char *const binary[] = { "atan2", "fmax", "fmin", "fmod", "pow" };
+    if (n->aux == 3 && is_metal_f64((uint16_t)idx) && strcmp(name, "fma") == 0) {
+        gpu_printf("  r%u = cf_f64_fma(cf_call_args[0], cf_call_args[1], cf_call_args[2]);\n", idx);
+        return true;
+    }
+    if (n->aux == 3 && is_f32((uint16_t)idx) && strcmp(name, "fmaf") == 0) {
+        gpu_printf("  r%u = metal::fma(cf_bits_f32((uint)cf_call_args[0]), "
+                   "cf_bits_f32((uint)cf_call_args[1]), cf_bits_f32((uint)cf_call_args[2]));\n", idx);
+        return true;
+    }
     size_t len = strlen(name);
     if (len < 2 || name[len - 1] != 'f' || !is_f32((uint16_t)idx)) return false;
     const char *const *names;
@@ -722,9 +731,8 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         char aa[32], bb[32], cc[32];
         reg(aa, sizeof(aa), n->in0); reg(bb, sizeof(bb), n->in1); reg(cc, sizeof(cc), n->in2);
         if (is_metal_f64((uint16_t)idx)) {
-            if (n->op == OP_DSP_FMADD)
-                gpu_printf("  r%u = cf_f64_add(cf_f64_mul(%s, %s), %s);\n", idx, aa, bb, cc);
-            else gpu_printf("  r%u = cf_f64_sub(%s, cf_f64_mul(%s, %s));\n", idx, cc, aa, bb);
+            gpu_printf("  r%u = cf_f64_fma(%s%s, %s, %s);\n", idx, aa,
+                       n->op == OP_DSP_FMSUB ? " ^ CF_F64_SIGN" : "", bb, cc);
         } else if (n->op == OP_DSP_FMADD) gpu_printf("  r%u = %s * %s + %s;\n", idx, aa, bb, cc);
         else gpu_printf("  r%u = %s - %s * %s;\n", idx, cc, aa, bb);
         return;
@@ -1509,7 +1517,7 @@ gpu_printf("struct CfVec { uint64_t u[2]; };\n"
            "      uint64_t vv;\n"
            "      if (k == 3u) {\n"
            "#ifdef CF_SOFT_F64\n"
-           "        vv = op == 3u ? cf_f64_add(cf_f64_mul(aa, bb), cc) :\n"
+           "        vv = op == 3u ? cf_f64_fma(aa, bb, cc) :\n"
            "             op == 2u ? cf_f64_mul(aa, bb) : op == 1u ? cf_f64_sub(aa, bb) : cf_f64_add(aa, bb);\n"
            "#else\n"
            "        CF_F64 x = CF_BITS_TO_F64(aa);\n"

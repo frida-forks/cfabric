@@ -292,7 +292,7 @@ and `fib(15)` returns 610 on both CPU and GPU.
 
 Metal implements binary64 arithmetic, comparisons, square root, floor, and
 conversions with integer operations. This preserves double precision and handles
-subnormal values. Multiply-add performs two operations and rounds after each.
+subnormal values. Fused multiply-add rounds the combined result once.
 The host argument and result slots keep their numeric `uint64_t` interface.
 
 ## Corpus survey

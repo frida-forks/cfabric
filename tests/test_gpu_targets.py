@@ -237,9 +237,10 @@ def main():
 
         fp64 = run([CF, "--gpu=metal", "--gpu-run", "--gpu-arg=1", "-e",
                     '#include <math.h>\nstatic volatile double a = 16777217.0, b = 2.0, tiny = 0x1p-1074; '
+                    'static volatile double p = 0x1.0000000000001p0, q = 0x1.ffffffffffffep-1; '
                     'int k(int n) { double t = (a + (double)n - 16777216.0) * b; '
                     'return t / b == 2.0 && sqrt(t) == 2.0 && tiny + tiny == 0x1p-1073 '
-                    '&& (int)(-t) == -4 && (float)(t * 0.125) == 0.5f; }'])
+                    '&& (int)(-t) == -4 && (float)(t * 0.125) == 0.5f && fma(p, q, -1.0) == -0x1p-104; }'])
         ok = fp64.returncode == 0 and fp64.stdout == "result=1\n"
         print(f"  [{'PASS' if ok else 'FAIL'}] Metal preserves double precision and subnormals")
         if not ok:
