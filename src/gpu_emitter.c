@@ -1546,6 +1546,7 @@ static void emit_core(const IPCore *core) {
 }
 
 static void emit_device_helpers(void) {
+const char *thread_qual = s_msl ? "thread " : "";
 gpu_printf("static inline CF_DEVICE uchar *cf_frame(CF_DEVICE uchar *g, uint tid,\n"
            "                                     uint sp, uint fsize, uint stride,\n"
            "                                     uint off) {\n"
@@ -1580,12 +1581,12 @@ gpu_printf("struct CfVec { uint64_t u[2]; };\n"
            "}\n"
            "static inline uint32_t cf_vget32(CfVec v, uint i) {\n"
            "  return (uint32_t)(v.u[i >> 1] >> (32u * (i & 1u))); }\n"
-           "static inline void cf_vput32(CfVec *v, uint i, uint32_t x) {\n"
+           "static inline void cf_vput32(%sCfVec *v, uint i, uint32_t x) {\n"
            "  uint s = 32u * (i & 1u);\n"
            "  v->u[i >> 1] = (v->u[i >> 1] & ~(0xFFFFFFFFull << s)) | ((uint64_t)x << s);\n"
            "}\n"
            "static inline uint64_t cf_vget64(CfVec v, uint i) { return v.u[i]; }\n"
-           "static inline void cf_vput64(CfVec *v, uint i, uint64_t x) { v->u[i] = x; }\n"
+           "static inline void cf_vput64(%sCfVec *v, uint i, uint64_t x) { v->u[i] = x; }\n"
            "static inline CfVec cf_vop(uint k, uint op, CfVec a, CfVec b, CfVec c) {\n"
            "  CfVec r = {{0, 0}};\n"
            "  if (k == 0u) {\n"
@@ -1657,7 +1658,7 @@ gpu_printf("struct CfVec { uint64_t u[2]; };\n"
            "#endif\n"
            "  int64_t s = 0; for (uint i = 0; i < 2u; i++) s += (int64_t)a.u[i];\n"
            "  return (uint64_t)s;\n"
-           "}\n\n");
+           "}\n\n", thread_qual, thread_qual);
 }
 
 static void emit_metal_types(void) {
