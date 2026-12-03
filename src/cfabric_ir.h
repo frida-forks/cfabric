@@ -999,6 +999,16 @@ int      cf_gpu_launch(const char *source, uint64_t *args, unsigned nargs,
 int      cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
                          unsigned char *globals, size_t globals_bytes,
                          unsigned blocks, unsigned threads);
+/* Internal benchmark interface. Times are wall-clock intervals in ns. */
+typedef struct {
+    int64_t setup_ns, copy_in_ns, encode_ns, submit_wait_ns, copy_out_ns;
+    int64_t driver_ns, gpu_ns;
+    uint64_t max_buffer_bytes, recommended_working_set_bytes;
+    unsigned simd_width, max_group_size;
+} CfMetalLaunchProfile;
+int      cf_metal_launch_profile(const char *source, uint64_t *args, unsigned nargs,
+                                 unsigned char *globals, size_t globals_bytes,
+                                 unsigned grid, unsigned group_size, CfMetalLaunchProfile *profile);
 void    *cf_metal_args_ptr(void);
 void    *cf_metal_globals_ptr(void);
 int      cf_metal_launch_batch(const char *source, const void *calls, int ncalls,

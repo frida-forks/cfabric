@@ -61,7 +61,7 @@ endif
 .PHONY: all lib x64 clean test test-gpu test-par test-portable check asan size fuzz install uninstall \
         test-xtensa-enc \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
-        bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-cpu-gpu-parallel bench-cpu-gpu-parallel-hip bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix bench-pi-digits \
+        bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-gpu-compile profile-gpu-compile specialize-gpu-compile bench-cpu-gpu-parallel bench-cpu-gpu-parallel-hip bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix bench-pi-digits \
         demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
         demo-juggler demo-juggler-ham demo-gameboy demo-gameboy-wasm \
         demo-gameboy-web demo-gameboy-web-serve fpga-mosaic netlist-graph \
@@ -190,6 +190,34 @@ bench-gpu-examples: all
 
 bench-gpu-batch: all
 	python3 bench/gpu_batch.py
+
+GPU_COMPILE_CASES ?= 32:32 1024:8 1024:64 4096:64
+GPU_COMPILE_PROFILE_CASES ?= 32:32 1024:8 1024:64 4096:64 65536:8
+GPU_COMPILE_SPECIALIZE_CASES ?= 1024:8 1024:64 4096:64 65536:8
+GPU_COMPILE_SAMPLES ?= 21
+
+ifeq ($(UNAME_S)-$(UNAME_M),Darwin-arm64)
+build/gpu_compile_demo: bench/gpu_compile_demo.c bench/gpu_compile_fold.h bench/gpu_compile_specialize.inc $(LIB_TARGET) | build
+	$(CC) $(CFLAGS) -o $@ $< -L. -lcfabric -Wl,-rpath,@loader_path/..
+
+bench-gpu-compile: build/gpu_compile_demo
+	@for workload in $(GPU_COMPILE_CASES); do \
+		./build/gpu_compile_demo "$${workload%:*}" "$${workload#*:}" "$(GPU_COMPILE_SAMPLES)" || exit; \
+	done
+
+profile-gpu-compile: build/gpu_compile_demo
+	@for workload in $(GPU_COMPILE_PROFILE_CASES); do \
+		./build/gpu_compile_demo "$${workload%:*}" "$${workload#*:}" "$(GPU_COMPILE_SAMPLES)" --profile || exit; \
+	done
+
+specialize-gpu-compile: build/gpu_compile_demo
+	@for workload in $(GPU_COMPILE_SPECIALIZE_CASES); do \
+		./build/gpu_compile_demo "$${workload%:*}" "$${workload#*:}" "$(GPU_COMPILE_SAMPLES)" --specialize || exit; \
+	done
+else
+bench-gpu-compile profile-gpu-compile specialize-gpu-compile:
+	@printf '%s\n' 'SKIP: the Metal compiler-pass experiment requires Apple Silicon macOS'
+endif
 
 bench-cpu-gpu-parallel: all
 	python3 bench/cpu_gpu_parallel.py

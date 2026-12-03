@@ -5,6 +5,10 @@ compiles** (`--parallel`). This document is about the opposite: making the
 compiler faster by using more than one core. The two are unrelated, and the
 `--jobs` flag below has nothing to do with `--parallel`.
 
+The [Metal compiler-pass experiment](metal-compiler-pass.md) measures a separate
+path that runs integer constant folding on the GPU and feeds the results back
+into CFabric's native compiler.
+
 Status: **parallel `--link` and parallel test/triage harnesses shipped**.
 Per-core parallelism inside a single translation unit was evaluated and is
 deliberately not implemented; §4 explains why.
