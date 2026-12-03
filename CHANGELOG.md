@@ -6,6 +6,26 @@ All notable changes to CFabric are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Wasm shadow stack**: the frame base local captured the stack pointer
+  *before* the frame was reserved, so every frame's local memory was
+  addressed upward from its entry `$sp` — colliding with the caller's frame
+  whenever a callee's frame was larger, and pushing the topmost frame's
+  locals past the top of the 1 MiB shadow stack. Trapped as "memory access
+  out of bounds" once a frame exceeded the ~61 KB page-rounding slack above
+  `stack_top` (e.g. a 16,000-int local). The prologue now captures the
+  decremented pointer (`local.tee`) and the epilogue restores base + size,
+  so every frame nests strictly inside [stack_top − 1 MiB, stack_top);
+  400 KB frames now run. Game Boy wasm parity unchanged (same state hashes,
+  cycle counts and framebuffer FNV).
+- x86-64 emitter: spilled operands are now folded directly into memory
+  operands (`add/sub/and/or/xor/mul/cmp/br_cmp` with `OP r64, r/m64`;
+  `addsd/subsd/...` and `ucomisd` with `[rbp − disp]`) instead of being
+  loaded into a scratch register first. Performance-neutral on the
+  spill-light benchmark kernels (interleaved A/B geomean 0.998×), ~64–128 B
+  smaller code on spill-heavy functions; kept for the code-size win.
+
 ### Added
 
 - **Switch dispatch decision tree**: `switch` statements with pairwise-disjoint

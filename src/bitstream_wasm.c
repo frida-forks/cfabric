@@ -424,7 +424,14 @@ static void emit_jump(uint32_t bb, uint32_t target) {
     w8(W_BR); wuleb(s_br_depth);
 }
 static void restore_frame(void) {
-    if (s_need_frame) { local_get(s_frame_local); global_set(0); }
+    /* The frame occupies [$sp - size, $sp) (see the prologue), so returning
+     * to the caller means restoring $sp to the frame's top: base + size. */
+    if (s_need_frame) {
+        local_get(s_frame_local);
+        i32_const((int32_t)s_frame_size);
+        w8(0x6A); /* i32.add */
+        global_set(0);
+    }
 }
 
 static int32_t arg_of(uint16_t w) {
@@ -1675,8 +1682,15 @@ static void emit_function(const IPCore *core, int func_index) {
         local_set(s_flop_local[i]);
     }
     if (s_need_frame) {
-        global_get(0); local_set(s_frame_local);
+        /* The frame occupies [$sp - size, $sp): capture the DECREMENTED stack
+         * pointer, not the entry value.  Capturing the entry value made every
+         * frame's local memory start at the caller's frame base and poke
+         * upward past the top of the shadow stack -- the topmost frame then
+         * relied on the page-rounding slack above stack_top and trapped
+         * ("memory access out of bounds") once its locals exceeded that
+         * slack, ~61 KB here. */
         global_get(0); i32_const((int32_t)s_frame_size); w8(0x6B); /* i32.sub */
+        w8(W_LOCAL_TEE); wuleb((uint32_t)s_frame_local);
         global_set(0);
     }
 
