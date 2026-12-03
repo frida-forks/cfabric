@@ -62,6 +62,7 @@ else
 endif
 
 .PHONY: all lib x64 clean test test-gpu test-par test-portable check asan size fuzz install uninstall \
+        bench-gpu-objects \
         test-xtensa-enc test-xtensa-qemu \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
         bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-gpu-compile profile-gpu-compile specialize-gpu-compile bench-cpu-gpu-parallel bench-cpu-gpu-parallel-hip bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix bench-pi-digits \
@@ -204,28 +205,72 @@ GPU_COMPILE_CASES ?= 32:32 1024:8 1024:64 4096:64
 GPU_COMPILE_PROFILE_CASES ?= 32:32 1024:8 1024:64 4096:64 65536:8
 GPU_COMPILE_SPECIALIZE_CASES ?= 1024:8 1024:64 4096:64 65536:8
 GPU_COMPILE_SAMPLES ?= 21
+GPU_COMPILE_WORKERS ?= 8
+GPU_OBJECT_ARGS ?=
+NVCC ?= nvcc
+GPU_COMPILE_CUDA_FLAGS ?= -arch=native
+
+GPU_COMPILE_INPUTS := bench/gpu_compile_demo.c bench/gpu_compile_fold.h \
+                      bench/gpu_compile_specialize.inc bench/gpu_compile_cuda.h $(LIB_TARGET)
 
 ifeq ($(UNAME_S)-$(UNAME_M),Darwin-arm64)
-build/gpu_compile_demo: bench/gpu_compile_demo.c bench/gpu_compile_fold.h bench/gpu_compile_specialize.inc $(LIB_TARGET) | build
+GPU_COMPILE_DEMO := build/gpu_compile_demo
+build/gpu_compile_demo: $(GPU_COMPILE_INPUTS) | build
 	$(CC) $(CFLAGS) -o $@ $< -L. -lcfabric -Wl,-rpath,@loader_path/..
+else ifeq ($(UNAME_S),Linux)
+GPU_COMPILE_BACKEND ?= $(if $(shell command -v $(NVCC) 2>/dev/null),cuda,cpu)
+GPU_COMPILE_DEMO := build/gpu_compile_$(GPU_COMPILE_BACKEND)
 
-bench-gpu-compile: build/gpu_compile_demo
+build/gpu_compile_cpu: $(GPU_COMPILE_INPUTS) | build
+	$(CC) $(CFLAGS) -o $@ $< -pthread -L. -lcfabric -Wl,-rpath,'$$ORIGIN/..'
+
+build/gpu_compile_cuda_host.o: $(GPU_COMPILE_INPUTS) | build
+	$(CC) $(CFLAGS) -DCF_BENCH_CUDA -o $@ -c $< -pthread
+
+build/gpu_compile_cuda_device.o: bench/gpu_compile_cuda.cu bench/gpu_compile_cuda.h bench/gpu_compile_fold.h | build
+	$(NVCC) -O3 $(GPU_COMPILE_CUDA_FLAGS) -o $@ -c $<
+
+build/gpu_compile_cuda: build/gpu_compile_cuda_host.o build/gpu_compile_cuda_device.o $(LIB_TARGET)
+	$(NVCC) -o $@ $(filter %.o,$^) -Xcompiler=-pthread -L. -lcfabric -Xlinker=-rpath -Xlinker='$$ORIGIN/..'
+endif
+
+ifdef GPU_COMPILE_DEMO
+bench-gpu-compile: $(GPU_COMPILE_DEMO)
 	@for workload in $(GPU_COMPILE_CASES); do \
-		./build/gpu_compile_demo "$${workload%:*}" "$${workload#*:}" "$(GPU_COMPILE_SAMPLES)" || exit; \
+		GPU_COMPILE_WORKERS=$(GPU_COMPILE_WORKERS) ./$(GPU_COMPILE_DEMO) "$${workload%:*}" "$${workload#*:}" "$(GPU_COMPILE_SAMPLES)" || exit; \
 	done
 
-profile-gpu-compile: build/gpu_compile_demo
+ifneq ($(GPU_COMPILE_BACKEND),cpu)
+profile-gpu-compile: $(GPU_COMPILE_DEMO)
 	@for workload in $(GPU_COMPILE_PROFILE_CASES); do \
-		./build/gpu_compile_demo "$${workload%:*}" "$${workload#*:}" "$(GPU_COMPILE_SAMPLES)" --profile || exit; \
-	done
-
-specialize-gpu-compile: build/gpu_compile_demo
-	@for workload in $(GPU_COMPILE_SPECIALIZE_CASES); do \
-		./build/gpu_compile_demo "$${workload%:*}" "$${workload#*:}" "$(GPU_COMPILE_SAMPLES)" --specialize || exit; \
+		GPU_COMPILE_WORKERS=$(GPU_COMPILE_WORKERS) ./$(GPU_COMPILE_DEMO) "$${workload%:*}" "$${workload#*:}" "$(GPU_COMPILE_SAMPLES)" --profile || exit; \
 	done
 else
-bench-gpu-compile profile-gpu-compile specialize-gpu-compile:
-	@printf '%s\n' 'SKIP: the Metal compiler-pass experiment requires Apple Silicon macOS'
+profile-gpu-compile:
+	@printf '%s\n' 'SKIP: CUDA profiling requires nvcc and a CUDA GPU'
+endif
+else
+bench-gpu-compile profile-gpu-compile:
+	@printf '%s\n' 'SKIP: the GPU compiler-pass experiment requires Linux or Apple Silicon macOS'
+endif
+
+ifneq ($(filter Darwin-arm64 Linux-aarch64 Linux-arm64,$(UNAME_S)-$(UNAME_M)),)
+bench-gpu-objects: $(GPU_COMPILE_DEMO) $(TARGET)
+	python3 bench/gpu_compile_objects.py --runner $(GPU_COMPILE_DEMO) --driver ./$(TARGET) \
+		$(if $(filter cpu,$(GPU_COMPILE_BACKEND)),,--gpu) $(GPU_OBJECT_ARGS)
+else
+bench-gpu-objects:
+	@printf '%s\n' 'SKIP: object generation requires Linux or macOS ARM64'
+endif
+
+ifeq ($(UNAME_S)-$(UNAME_M),Darwin-arm64)
+specialize-gpu-compile: build/gpu_compile_demo
+	@for workload in $(GPU_COMPILE_SPECIALIZE_CASES); do \
+		GPU_COMPILE_WORKERS=$(GPU_COMPILE_WORKERS) ./build/gpu_compile_demo "$${workload%:*}" "$${workload#*:}" "$(GPU_COMPILE_SAMPLES)" --specialize || exit; \
+	done
+else
+specialize-gpu-compile:
+	@printf '%s\n' 'SKIP: specialization profiling requires Apple Silicon macOS'
 endif
 
 bench-cpu-gpu-parallel: all

@@ -2,6 +2,8 @@
 
 Run the experiment on an Apple Silicon Mac with `make bench-gpu-compile`.
 It uses the in-process Metal launcher and compiles the shader at runtime.
+The [CPU and GPU build suite](gpu-build-benchmark.md) also supports CUDA
+and measures throughput across separate native objects.
 
 ```sh
 make bench-gpu-compile

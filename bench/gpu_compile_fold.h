@@ -1,11 +1,22 @@
-/* Compile the same fold loop as host C and as Metal Shading Language. */
+/* Use the same fold loop on the host, in CUDA, and in Metal Shading Language. */
 #ifndef CF_GPU_COMPILE_FOLD_H
 #define CF_GPU_COMPILE_FOLD_H
 
 #include <stdint.h>
 
+#ifdef __CUDACC__
 #define FOLD_DEVICE
+#define FOLD_INLINE static __device__ __forceinline__
+#define FOLD_SHARED(...) __VA_ARGS__
+#elif defined(__APPLE__)
+#define FOLD_DEVICE
+#define FOLD_INLINE static inline
 #define FOLD_SHARED(...) __VA_ARGS__ static const char fold_msl[] = #__VA_ARGS__;
+#else
+#define FOLD_DEVICE
+#define FOLD_INLINE static inline
+#define FOLD_SHARED(...) __VA_ARGS__
+#endif
 FOLD_SHARED(
 typedef enum {
     FOLD_UNKNOWN, FOLD_CONST, FOLD_COPY, FOLD_ADD, FOLD_SUB, FOLD_MUL,
@@ -26,12 +37,12 @@ typedef struct {
     uint32_t start, count;
 } FoldJob;
 
-static inline uint64_t fold_sign_extend(uint64_t a, uint32_t bits) {
+FOLD_INLINE uint64_t fold_sign_extend(uint64_t a, uint32_t bits) {
     uint64_t sign = (uint64_t)1 << (bits - 1u);
     return ((a & (sign * 2u - 1u)) ^ sign) - sign;
 }
 
-static inline void fold_function_stride(FOLD_DEVICE FoldNode *nodes, uint32_t count, uint32_t stride) {
+FOLD_INLINE void fold_function_stride(FOLD_DEVICE FoldNode *nodes, uint32_t count, uint32_t stride) {
     for (uint32_t i = 0; i < count; i++) {
         FOLD_DEVICE FoldNode *n = nodes + i * stride;
         if (n->op == FOLD_CONST) {
@@ -72,11 +83,12 @@ static inline void fold_function_stride(FOLD_DEVICE FoldNode *nodes, uint32_t co
     }
 }
 
-static inline void fold_function(FOLD_DEVICE FoldNode *nodes, uint32_t count) {
+FOLD_INLINE void fold_function(FOLD_DEVICE FoldNode *nodes, uint32_t count) {
     fold_function_stride(nodes, count, 1);
 }
 )
 #undef FOLD_SHARED
 #undef FOLD_DEVICE
+#undef FOLD_INLINE
 
 #endif

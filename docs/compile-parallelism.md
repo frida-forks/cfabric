@@ -9,6 +9,14 @@ The [Metal compiler-pass experiment](metal-compiler-pass.md) measures a separate
 path that runs integer constant folding on the GPU and feeds the results back
 into CFabric's native compiler.
 
+On Linux and macOS ARM64, hosted links also accept `--jobs N`. For example,
+`./cfabric --jobs 8 -o app main.c parser.c codegen.c` compiles up to eight
+translation units concurrently before invoking the system linker. The linker
+receives objects in command-line order. Concurrent workers default to one
+worker per object internally, and an explicit `CF_OBJECT_JOBS` setting can
+override that. The [CPU and GPU build suite](gpu-build-benchmark.md) measures
+both warm object throughput and hosted compile-and-link time.
+
 Status: **parallel `--link` and parallel test/triage harnesses shipped**.
 Per-core parallelism inside a single translation unit was evaluated and is
 deliberately not implemented; §4 explains why.

@@ -103,7 +103,7 @@ static void print_usage(void) {
         "  --stats                Print compile/run telemetry\n"
         "  --emit-only            Compile and emit, then stop before running (native)\n"
         "  --link a.c b.c ...     Compile each file separately and link them (ARM64)\n"
-        "  --jobs[=N]             --link: compile TUs in N forked workers (auto)\n"
+        "  --jobs[=N]             Compile TUs concurrently for hosted links and --link\n"
         "  --parallel[=N]         Split eligible loops across N threads (default: all CPUs)\n"
         "  --par-unroll[=N]       Force spatial unroll (N lanes, no threads; testing)\n"
         "  --verilog              Emit Verilator-clean Verilog-2001 RTL\n"
@@ -156,7 +156,7 @@ static bool is_link_artifact(const char *arg) {
 }
 
 static bool needs_native_link(int argc, char **argv, bool *compile_only) {
-    bool output = false, first_artifact = false, artifact = false, link_flag = false;
+    bool output = false, first_artifact = false, artifact = false, link_flag = false, jobs = false;
     int files = 0;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -168,8 +168,12 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
         if (is_shared_option(arg) && (!files || output || artifact)) return true;
         if (!strcmp(arg, "--exe")) output = true;
         if (!strcmp(arg, "-o")) { output = true; i++; continue; }
-        if (!strcmp(arg, "-I") || !strcmp(arg, "-D") || !strcmp(arg, "-x") ||
-            !strcmp(arg, "--jobs")) { i++; continue; }
+        if (!strcmp(arg, "--jobs") || !strncmp(arg, "--jobs=", 7)) {
+            jobs = true;
+            if (!arg[6]) i++;
+            continue;
+        }
+        if (!strcmp(arg, "-I") || !strcmp(arg, "-D") || !strcmp(arg, "-x")) { i++; continue; }
         if (is_link_option(arg)) {
             if (!files || output) link_flag = true;
             if (link_option_has_arg(arg)) i++;
@@ -180,7 +184,7 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
             files++;
         }
     }
-    return first_artifact || link_flag || (output && artifact);
+    return first_artifact || link_flag || (output && (artifact || (jobs && files > 1)));
 }
 
 #ifdef CF_HOSTED_ARM64
@@ -414,16 +418,20 @@ static int write_hosted(const char *input, const char *output, bool object) {
     return rc;
 }
 
-static int compile_link_input(const char *source, const char *object) {
+static pid_t start_link_input(const char *source, const char *object, bool parallel) {
     /* A failed translation unit exits in cf_die. Keep it in a child so the
      * driver can still remove all the staged files. */
     pid_t worker = fork();
     if (worker < 0) {
         fprintf(stderr, "cfabric: cannot start compiler: %s\n", strerror(errno));
-        return 1;
+        return -1;
     }
-    if (worker) return wait_for_tool(worker, "compile native link input");
+    if (worker) return worker;
 
+    /* A multi-TU build already has a pool. Keep per-object parallelism available
+     * when the caller provides an explicit CF_OBJECT_JOBS setting. */
+    if (parallel && setenv("CF_OBJECT_JOBS", "1", 0) != 0)
+        cf_die(0, "could not configure native link worker");
     g_cf.cli_flags |= CLI_HOSTED_OBJ;
     if (cf_fabric_init() != 0) cf_die(0, "failed to initialize JIT fabric");
     const char *text = cf_load_source(source);
@@ -435,7 +443,7 @@ static int compile_link_input(const char *source, const char *object) {
     _exit(write_hosted_object(object));
 }
 
-static int link_native(char *const inputs[], int count, const char *output, bool shared) {
+static int link_native(char *const inputs[], int count, const char *output, bool shared, int jobs) {
     bool has_input = false;
     for (int i = 0; i < count; i++) {
         if (strncmp(inputs[i], "-l", 2) == 0) has_input = true;
@@ -472,8 +480,9 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     args[count + first + 1] = binary;
 
     int rc = 0;
+    int c_count = 0;
 #ifdef __APPLE__
-    int c_count = 0, c_index = 0;
+    int c_index = 0;
     bool can_overlap = true;
 #endif
     for (int i = 0; i < count && rc == 0; i++) {
@@ -501,8 +510,8 @@ static int link_native(char *const inputs[], int count, const char *output, bool
             break;
         }
         args[i + first] = object;
-#ifdef __APPLE__
         c_count++;
+#ifdef __APPLE__
         c_index = i + first;
 #endif
     }
@@ -511,10 +520,25 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     if (rc == 0 && can_overlap && c_count == 1)
         link = start_native_link(args, &args[c_index], inputs[c_index - first]);
 #endif
+    if (jobs < 1) jobs = 1;
+    if (jobs > 32) jobs = 32;
+    if (jobs > c_count) jobs = c_count;
+    const char *action = "compile native link input";
+    int active = 0;
     for (int i = 0; i < count && rc == 0; i++) {
-        if (args[i + first] != inputs[i])
-            rc = compile_link_input(inputs[i], args[i + first]);
+        if (args[i + first] == inputs[i]) continue;
+        pid_t pid = start_link_input(inputs[i], args[i + first], jobs > 1);
+        if (pid < 0) {
+            rc = 1;
+            break;
+        }
+        if (++active == jobs) {
+            /* A single-input macOS build can also have a linker child. */
+            rc = wait_for_tool(jobs == 1 ? pid : -1, action);
+            active--;
+        }
     }
+    while (active-- > 0) rc |= wait_for_tool(-1, action);
     bool linked = false;
 #ifdef __APPLE__
     if (link.pid) linked = wait_native_link(link, args[c_index], rc == 0);
@@ -867,8 +891,7 @@ int main(int argc, char **argv) {
 #ifdef CF_HOSTED_ARM64
         if (g_cf.target_arch != HOST_ARCH) cf_die(0, "native linking requires the ARM64 target");
         if (g_cf.par_threads > 0) cf_die(0, "native linking does not support --parallel");
-        if (link_jobs != 0) cf_die(0, "--jobs requires --link");
-        int rc = link_native(native_inputs, native_count, out_path ? out_path : "a.out", shared);
+        int rc = link_native(native_inputs, native_count, out_path ? out_path : "a.out", shared, link_jobs);
         free(native_inputs);
         return rc;
 #else
@@ -921,7 +944,7 @@ int main(int argc, char **argv) {
     if (link_jobs != 0 && !link_mode) {
         /* --jobs means "compile these TUs concurrently"; without --link there
          * is exactly one TU, so accepting it would silently do nothing. */
-        cf_die(0, "--jobs requires --link");
+        cf_die(0, "--jobs requires --link or a hosted link");
     }
     if (link_mode && link_count > 0) {
         /* The parallel linker needs MAP_SHARED slab/arena mappings, which can

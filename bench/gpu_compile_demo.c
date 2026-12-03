@@ -1,16 +1,36 @@
-/* Metal compiler-pass experiment. Run with make bench-gpu-compile. */
+/* CPU/GPU compiler-pass experiment. Run with make bench-gpu-compile. */
 #include "cfabric.h"
 #include "cfabric_ir.h"
 #include "gpu_compile_fold.h"
 
+#ifdef __APPLE__
 #include <dispatch/dispatch.h>
+#else
+#include <pthread.h>
+#endif
+#ifdef CF_BENCH_CUDA
+#include "gpu_compile_cuda.h"
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-enum { CPU_WORKERS = 8, MAX_SAMPLES = 101, NATIVE_SAMPLES = 3 };
-typedef enum { PRODUCTION, CPU_PREPASS, METAL_PREPASS } NativeMode;
+enum { MAX_WORKERS = 64, MAX_SAMPLES = 101, NATIVE_SAMPLES = 3 };
+typedef enum { PRODUCTION, CPU_PREPASS, GPU_PREPASS, GPU_MAPPED } NativeMode;
+static unsigned worker_limit = 8;
+
+#if defined(__APPLE__)
+#define GPU_NAME "metal"
+#elif defined(CF_BENCH_CUDA)
+#define GPU_NAME "cuda"
+#endif
+#ifdef GPU_NAME
+static const bool has_gpu = true;
+#else
+#define GPU_NAME "none"
+static const bool has_gpu = false;
+#endif
 
 typedef struct {
     FoldJob *jobs;
@@ -22,10 +42,13 @@ typedef struct {
 typedef struct {
     char *source;
     unsigned first, count;
+    size_t bytes;
 } SourceSlice;
 
+#ifdef __APPLE__
 static const char metal_prefix[] =
-    "#include <metal_stdlib>\nusing namespace metal;\n#define FOLD_DEVICE device\n";
+    "#include <metal_stdlib>\nusing namespace metal;\n"
+    "#define FOLD_DEVICE device\n#define FOLD_INLINE static inline\n";
 static const char metal_suffix[] =
     "\nkernel void cf_k_0(device const uint64_t *args [[buffer(0)]],\n"
     "                    device uchar *packet [[buffer(1)]],\n"
@@ -43,6 +66,7 @@ static const char metal_suffix[] =
     "    else fold_function(nodes + jobs[tid].start, jobs[tid].count);\n"
     "}\n";
 static char metal_source[sizeof(metal_prefix) + sizeof(fold_msl) + sizeof(metal_suffix)];
+#endif
 
 static void fail(const char *msg) {
     fprintf(stderr, "gpu-compile: %s\n", msg);
@@ -103,7 +127,7 @@ static SourceSlice make_slice(unsigned first, unsigned count, unsigned steps) {
         APPEND("return x ^ input; }\n");
     }
 #undef APPEND
-    return (SourceSlice){source, first, count};
+    return (SourceSlice){source, first, count, (size_t)(p - source)};
 }
 
 static uint64_t expected_result(unsigned job, unsigned steps, uint64_t input) {
@@ -156,11 +180,13 @@ static void pack_core(FoldBatch *batch, const IPCore *core) {
     batch->jobs[batch->job_count++] = (FoldJob){batch->node_count, count};
     FoldNode *nodes = batch->nodes + batch->node_count;
     batch->node_count += count;
+    if (!count) return;
 
     /* Each accepted core is straight-line and has no observable memory or
      * calls. The last writer of a scalar local is its reaching definition. */
     uint16_t last_write[MAX_LOCALS];
-    for (unsigned s = 0; s < MAX_LOCALS; s++) last_write[s] = FOLD_NO_WIRE;
+    if (core->num_locals > MAX_LOCALS) fail("too many local slots for folding");
+    memset(last_write, 0xff, core->num_locals * sizeof(*last_write));
     for (uint32_t j = 0; j < count; j++) {
         const Node *n = &g_cf.nodes[start + j];
         FoldNode *p = nodes + j;
@@ -175,7 +201,7 @@ static void pack_core(FoldBatch *batch, const IPCore *core) {
         p->right = relative_wire(n->in1, start, start + j);
         if (n->op == OP_CONST) p->value = (uint64_t)g_cf.consts[n->imm];
         if (n->op == OP_FFLOP_WR || n->op == OP_FFLOP_RD) {
-            if (n->imm < 0 || n->imm >= MAX_LOCALS) fail("invalid local slot");
+            if ((unsigned)n->imm >= core->num_locals) fail("invalid local slot");
             if (n->op == OP_FFLOP_WR) last_write[n->imm] = (uint16_t)j;
             else p->left = last_write[n->imm];
         }
@@ -221,12 +247,47 @@ static unsigned count_folds(const FoldBatch *b) {
     return count;
 }
 
-static void metal_fold(void *packet, unsigned jobs, size_t bytes) {
-    uint64_t args[256] = {jobs};
-    /* Pad to the existing launcher's 256-lane threadgroup size. */
-    unsigned dispatched = (jobs + 255u) & ~255u;
-    if (cf_metal_launch(metal_source, packet ? args : NULL, 256, packet, bytes, 1, dispatched) != 0)
+static void gpu_launch(void *packet, size_t bytes, unsigned jobs, unsigned group,
+                       unsigned stride, unsigned words, CfMetalLaunchProfile *profile) {
+    unsigned grid = ((jobs + group - 1) / group) * group;
+    /* A streaming control traverses every word. An empty control submits one group. */
+    if (!grid) grid = group;
+#ifdef __APPLE__
+    uint64_t args[256] = {jobs, stride, words, grid};
+    if (cf_metal_launch_profile(metal_source, packet ? args : NULL, 256,
+                                packet, bytes, grid, group, profile))
         fail(cf_last_error());
+#elif defined(CF_BENCH_CUDA)
+    cuda_fold_begin(packet, bytes, jobs, stride, words, grid, group, profile != NULL);
+    int64_t gpu_ns = cuda_fold_end(packet);
+    if (profile) *profile = (CfMetalLaunchProfile){.gpu_ns = gpu_ns};
+#else
+    (void)packet; (void)bytes; (void)stride; (void)words; (void)profile;
+    fail("this benchmark was built without a GPU backend");
+#endif
+}
+
+#ifdef CF_BENCH_CUDA
+static void *readback;
+static size_t readback_capacity;
+#endif
+
+static void *gpu_results(size_t bytes) {
+#ifdef __APPLE__
+    (void)bytes;
+    return cf_metal_globals_ptr();
+#elif defined(CF_BENCH_CUDA)
+    if (bytes > readback_capacity) {
+        free(readback);
+        readback = allocate(bytes);
+        readback_capacity = bytes;
+    }
+    cuda_fold_read(readback, bytes);
+    return readback;
+#else
+    (void)bytes;
+    return NULL;
+#endif
 }
 
 static void cpu_fold_range(FoldBatch *b, unsigned begin, unsigned end) {
@@ -235,8 +296,21 @@ static void cpu_fold_range(FoldBatch *b, unsigned begin, unsigned end) {
 }
 
 static unsigned cpu_workers(unsigned jobs) {
-    return jobs < CPU_WORKERS ? jobs : CPU_WORKERS;
+    return jobs < worker_limit ? jobs : worker_limit;
 }
+
+#ifndef __APPLE__
+/* Keep workers warm across samples, as dispatch_apply does on macOS. */
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t ready, done;
+    pthread_t threads[MAX_WORKERS - 1];
+    FoldBatch *batch;
+    unsigned created, generation, chunks, pending;
+    bool stop;
+} pool = { .lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER,
+           .done = PTHREAD_COND_INITIALIZER };
+#endif
 
 static void cpu_fold_chunk(void *opaque, size_t worker) {
     FoldBatch *b = opaque;
@@ -245,9 +319,80 @@ static void cpu_fold_chunk(void *opaque, size_t worker) {
                    ((unsigned)worker + 1u) * b->job_count / chunks);
 }
 
+#ifndef __APPLE__
+static void *cpu_fold_worker(void *arg) {
+    size_t index = (size_t)(uintptr_t)arg;
+    unsigned generation = 0;
+    pthread_mutex_lock(&pool.lock);
+    for (;;) {
+        while (generation == pool.generation && !pool.stop)
+            pthread_cond_wait(&pool.ready, &pool.lock);
+        if (pool.stop) break;
+        generation = pool.generation;
+        if (index >= pool.chunks) continue;
+        FoldBatch *batch = pool.batch;
+        pthread_mutex_unlock(&pool.lock);
+        cpu_fold_chunk(batch, index);
+        pthread_mutex_lock(&pool.lock);
+        if (--pool.pending == 0) pthread_cond_signal(&pool.done);
+    }
+    pthread_mutex_unlock(&pool.lock);
+    return NULL;
+}
+
+static void cpu_pool_close(void) {
+    pthread_mutex_lock(&pool.lock);
+    pool.stop = true;
+    pthread_cond_broadcast(&pool.ready);
+    pthread_mutex_unlock(&pool.lock);
+    for (unsigned i = 0; i < pool.created; i++) pthread_join(pool.threads[i], NULL);
+}
+#endif
+
 static void cpu_fold_parallel(FoldBatch *b) {
-    dispatch_apply_f(cpu_workers(b->job_count),
-                     dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), b, cpu_fold_chunk);
+    unsigned chunks = cpu_workers(b->job_count);
+    if (chunks <= 1) {
+        cpu_fold_range(b, 0, b->job_count);
+        return;
+    }
+#ifdef __APPLE__
+    dispatch_apply_f(chunks, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),
+                     b, cpu_fold_chunk);
+#else
+    pthread_mutex_lock(&pool.lock);
+    /* Start the whole pool together so no newly created worker can pick up an old task. */
+    if (!pool.created) {
+        for (unsigned i = 1; i < worker_limit; i++) {
+            if (pthread_create(&pool.threads[i - 1], NULL, cpu_fold_worker, (void *)(uintptr_t)i))
+                fail("could not start CPU fold worker");
+            pool.created++;
+        }
+    }
+    pool.batch = b;
+    pool.chunks = chunks;
+    pool.pending = chunks - 1;
+    pool.generation++;
+    pthread_cond_broadcast(&pool.ready);
+    pthread_mutex_unlock(&pool.lock);
+    cpu_fold_chunk(b, 0);
+    pthread_mutex_lock(&pool.lock);
+    while (pool.pending) pthread_cond_wait(&pool.done, &pool.lock);
+    pthread_mutex_unlock(&pool.lock);
+#endif
+}
+
+static void fold_prepass(FoldBatch *batch, NativeMode mode) {
+    if (mode == GPU_PREPASS)
+        gpu_launch(batch->jobs, packet_size(batch->job_count, batch->node_count),
+                   batch->job_count, 256, 0, 0, NULL);
+#ifdef CF_BENCH_CUDA
+    else if (mode == GPU_MAPPED) {
+        cuda_fold_mapped_begin(batch->job_count, 64, 0, 0);
+        cuda_fold_end(NULL);
+    }
+#endif
+    else cpu_fold_parallel(batch);
+    if (!apply_folds(batch)) fail("prepass produced no folds to import");
 }
 
 static int compare_times(const void *p, const void *q) {
@@ -260,28 +405,83 @@ static double median_us(int64_t *times, unsigned count) {
     return (times[(count - 1) / 2] + (double)times[count / 2]) / 2000.0;
 }
 
+#ifdef CF_BENCH_CUDA
+static void bench_mapped(const FoldBatch *input, const FoldBatch *reference,
+                         unsigned samples) {
+    unsigned jobs = input->job_count;
+    size_t bytes = packet_size(jobs, input->node_count);
+    void *mapped = cuda_fold_buffer(bytes);
+    memcpy(mapped, input->jobs, bytes);
+    int64_t times[MAX_SAMPLES];
+    cuda_fold_mapped_begin(jobs, 256, 0, 0);
+    cuda_fold_end(NULL);
+    for (unsigned i = 0; i < samples; i++) {
+        int64_t start = cf_now_ns();
+        cuda_fold_mapped_begin(jobs, 256, 0, 0);
+        cuda_fold_end(NULL);
+        times[i] = cf_now_ns() - start;
+    }
+    if (memcmp(reference->jobs, mapped, bytes)) fail("mapped GPU fold mismatch");
+    printf("  cuda_mapped_median_us=%.1f\n", median_us(times, samples));
+}
+
+static void bench_hybrid(const FoldBatch *input, const FoldBatch *reference,
+                         FoldBatch *cpu, unsigned samples) {
+    unsigned jobs = input->job_count;
+    if (jobs < 2) return;
+
+    const char *env = getenv("GPU_COMPILE_GPU_PERCENT");
+    unsigned percent = env && *env ? parse_count(env, 99) : 50;
+    unsigned gpu_jobs = jobs * percent / 100;
+    if (!gpu_jobs) gpu_jobs = 1;
+    unsigned cpu_jobs = jobs - gpu_jobs;
+    uint32_t first = input->jobs[cpu_jobs].start;
+    uint32_t gpu_nodes = input->node_count - first;
+    size_t bytes = packet_size(gpu_jobs, gpu_nodes);
+    FoldBatch tail = view_packet(cuda_fold_buffer(bytes), gpu_jobs, gpu_nodes);
+    for (unsigned j = 0; j < gpu_jobs; j++) {
+        tail.jobs[j] = input->jobs[cpu_jobs + j];
+        tail.jobs[j].start -= first;
+    }
+    cpu->job_count = cpu_jobs;
+    unsigned group = 256, grid = ((gpu_jobs + group - 1) / group) * group;
+    int64_t times[MAX_SAMPLES];
+    for (unsigned i = 0; i <= samples; i++) {
+        memcpy(tail.nodes, input->nodes + first, gpu_nodes * sizeof(*tail.nodes));
+        memcpy(cpu->nodes, input->nodes, first * sizeof(*cpu->nodes));
+        int64_t start = cf_now_ns();
+        cuda_fold_begin(tail.jobs, bytes, gpu_jobs, 0, 0, grid, group, 0);
+        cpu_fold_parallel(cpu);
+        cuda_fold_end(tail.jobs);
+        if (i) times[i - 1] = cf_now_ns() - start;
+    }
+    if (memcmp(cpu->nodes, reference->nodes, first * sizeof(*cpu->nodes)) ||
+        memcmp(tail.nodes, reference->nodes + first, gpu_nodes * sizeof(*tail.nodes)))
+        fail("hybrid CPU/GPU fold mismatch");
+    printf("  hybrid_staged_median_us=%.1f cpu_jobs=%u gpu_jobs=%u\n",
+           median_us(times, samples), cpu_jobs, gpu_jobs);
+    cpu->job_count = jobs;
+}
+#endif
+
 enum { TILE_WIDTH = 32 };
 typedef enum { PROFILE_FOLD, PROFILE_EMPTY, PROFILE_STREAM } ProfileWork;
 
 static CfMetalLaunchProfile profile_case(const char *label, void *packet, size_t bytes,
                                          unsigned jobs, unsigned group, unsigned stride,
                                          unsigned samples, bool copy, ProfileWork work) {
-    unsigned grid = ((jobs + group - 1) / group) * group;
-    uint64_t args[256] = {work == PROFILE_EMPTY ? 0u : jobs, stride,
-                          work == PROFILE_STREAM ? bytes / sizeof(uint64_t) : 0u, grid};
+    unsigned work_jobs = work == PROFILE_EMPTY ? 0 : jobs;
+    unsigned words = work == PROFILE_STREAM ? (unsigned)(bytes / sizeof(uint64_t)) : 0;
     CfMetalLaunchProfile profile;
-    if (cf_metal_launch_profile(metal_source, args, 256, packet, bytes, grid, group, &profile))
-        fail(cf_last_error());
+    gpu_launch(packet, bytes, work_jobs, group, stride, words, &profile);
 
     enum { WALL, GPU, HOST, COPY_IN, COPY_OUT, ENCODE, SUBMIT_WAIT, DRIVER, PHASES };
     int64_t times[PHASES][MAX_SAMPLES];
     for (unsigned i = 0; i < samples; i++) {
         int64_t start = cf_now_ns();
-        if (cf_metal_launch_profile(metal_source, copy ? args : NULL, 256,
-                                    copy ? packet : NULL, bytes, grid, group, &profile))
-            fail(cf_last_error());
+        gpu_launch(copy ? packet : NULL, bytes, work_jobs, group, stride, words, &profile);
         int64_t wall = cf_now_ns() - start;
-        if (!profile.gpu_ns) fail("Metal returned no device timestamp");
+        if (!profile.gpu_ns) fail("GPU returned no device timestamp");
         times[WALL][i] = wall;
         times[GPU][i] = profile.gpu_ns;
         times[HOST][i] = wall - profile.gpu_ns - profile.copy_in_ns - profile.copy_out_ns;
@@ -291,12 +491,17 @@ static CfMetalLaunchProfile profile_case(const char *label, void *packet, size_t
         times[SUBMIT_WAIT][i] = profile.submit_wait_ns;
         times[DRIVER][i] = profile.driver_ns;
     }
-    printf("  %-17s group=%3u groups=%4u wall=%8.1f gpu=%8.1f host=%8.1f "
-           "copy_in=%7.1f copy_out=%7.1f setup_encode=%6.1f submit_wait=%8.1f driver=%7.1f\n",
-           label, group, grid / group, median_us(times[WALL], samples), median_us(times[GPU], samples),
-           median_us(times[HOST], samples), median_us(times[COPY_IN], samples),
+    printf("  %-18s group=%3u groups=%4u wall=%8.1f gpu=%8.1f host=%8.1f",
+           label, group, work_jobs ? (work_jobs + group - 1) / group : 1,
+           median_us(times[WALL], samples), median_us(times[GPU], samples),
+           median_us(times[HOST], samples));
+#ifdef __APPLE__
+    printf(" copy_in=%7.1f copy_out=%7.1f setup_encode=%6.1f submit_wait=%8.1f driver=%7.1f",
+           median_us(times[COPY_IN], samples),
            median_us(times[COPY_OUT], samples), median_us(times[ENCODE], samples),
            median_us(times[SUBMIT_WAIT], samples), median_us(times[DRIVER], samples));
+#endif
+    putchar('\n');
     return profile;
 }
 
@@ -343,26 +548,27 @@ static void profile_folding(const FoldBatch *input, FoldBatch *serial, FoldBatch
         pool[i] = cf_now_ns() - start;
     }
     if (memcmp(serial->jobs, parallel->jobs, bytes)) fail("profile host fold mismatch");
-    printf("profile jobs=%u steps=%u ir_nodes=%u packet_bytes=%zu samples=%u (us)\n",
-           jobs, steps, input->node_count, bytes, samples);
+    printf("profile backend=%s jobs=%u steps=%u ir_nodes=%u packet_bytes=%zu samples=%u (us)\n",
+           GPU_NAME, jobs, steps, input->node_count, bytes, samples);
     printf("  cpu_serial=%.1f cpu_pool_%u=%.1f\n",
            median_us(cpu, samples), cpu_workers(jobs), median_us(pool, samples));
 
     CfMetalLaunchProfile p = profile_case("empty", packet, bytes, jobs, 256, 0, samples, false, PROFILE_EMPTY);
-    printf("  pipeline simd_width=%u max_group_size=%u max_buffer_bytes=%llu working_set_bytes=%llu\n",
-           p.simd_width, p.max_group_size, (unsigned long long)p.max_buffer_bytes,
-           (unsigned long long)p.recommended_working_set_bytes);
+    if (p.simd_width)
+        printf("  pipeline simd_width=%u max_group_size=%u max_buffer_bytes=%llu working_set_bytes=%llu\n",
+               p.simd_width, p.max_group_size, (unsigned long long)p.max_buffer_bytes,
+               (unsigned long long)p.recommended_working_set_bytes);
     profile_case("linear-copy", packet, bytes, jobs, 256, 0, samples, true, PROFILE_FOLD);
     if (memcmp(packet, serial->jobs, bytes)) fail("profile copy fold mismatch");
     for (unsigned group = 32; group <= 256; group *= 2) {
         profile_case("linear-resident", packet, bytes, jobs, group, 0, samples, false, PROFILE_FOLD);
-        if (memcmp(cf_metal_globals_ptr(), serial->jobs, bytes)) fail("profile linear fold mismatch");
+        if (memcmp(gpu_results(bytes), serial->jobs, bytes)) fail("profile linear fold mismatch");
     }
 
     profile_case("stream-read-write", packet, bytes, jobs, 32, 0, samples, false, PROFILE_STREAM);
     /* The warm-up copies its result to packet before the resident samples. */
     uint64_t mask = samples % 2 != 0 ? 0x5555555555555555ULL : 0;
-    const unsigned char *original = packet, *streamed = cf_metal_globals_ptr();
+    const unsigned char *original = packet, *streamed = gpu_results(bytes);
     for (size_t i = 0; i < bytes; i += sizeof(uint64_t)) {
         uint64_t before, after;
         memcpy(&before, original + i, sizeof(before));
@@ -389,7 +595,7 @@ static void profile_folding(const FoldBatch *input, FoldBatch *serial, FoldBatch
         for (unsigned group = 32; group <= 128; group *= 2) {
             profile_case(grouped ? "tiled-grouped" : "tiled", tiled_packet,
                          tiled_bytes, jobs, group, TILE_WIDTH, samples, false, PROFILE_FOLD);
-            verify_tiled(cf_metal_globals_ptr(), serial, order);
+            verify_tiled(gpu_results(tiled_bytes), serial, order);
         }
         if (grouped) {
             profile_case("tiled-grouped-copy", tiled_packet, tiled_bytes, jobs, 32,
@@ -418,14 +624,18 @@ static void verify_native(const SourceSlice *slice, unsigned steps) {
 
 static void emit_native_from_ir(void) {
     cf_opt_netlist();
-    cf_pnr_allocate(ARCH_ARM64);
+    cf_pnr_allocate(HOST_ARCH);
     cf_fabric_write_enable();
-    cf_bitstream_emit_arm64();
+    if (HOST_ARCH == ARCH_ARM64) cf_bitstream_emit_arm64();
+    else if (HOST_ARCH == ARCH_X64) cf_bitstream_emit_x64();
+    else cf_bitstream_emit_rv64();
     cf_fabric_exec_enable();
     cf_fabric_flush_icache(g_cf.jit_buf, g_cf.jit_len);
 }
 
+#ifdef __APPLE__
 #include "gpu_compile_specialize.inc"
+#endif
 
 static int64_t native_compile(const SourceSlice *slices, unsigned count, unsigned steps,
                               uint32_t capacity, void *scratch, NativeMode mode) {
@@ -439,10 +649,7 @@ static int64_t native_compile(const SourceSlice *slices, unsigned count, unsigne
             FoldBatch b = view_packet(scratch, s->count, capacity);
             synthesize(s);
             pack_slice(&b);
-            if (mode == METAL_PREPASS)
-                metal_fold(scratch, b.job_count, packet_size(b.job_count, b.node_count));
-            else cpu_fold_parallel(&b);
-            if (!apply_folds(&b)) fail("prepass produced no folds to import");
+            fold_prepass(&b, mode);
             emit_native_from_ir();
         }
         total += cf_now_ns() - start;
@@ -451,7 +658,124 @@ static int64_t native_compile(const SourceSlice *slices, unsigned count, unsigne
     return total;
 }
 
+#if defined(__aarch64__)
+static void compile_object(const SourceSlice *s, void *scratch, NativeMode mode, const char *path) {
+    g_cf.allow_buffer_growth = s->bytes >= SRC_BUF_INITIAL_SIZE;
+    if (mode == PRODUCTION) {
+        cf_compile_pipeline(s->source);
+    } else {
+        synthesize(s);
+        cf_fabric_write_enable();
+        cf_arm64_emit_start();
+        while (cf_load_object_batch()) {
+            FoldBatch batch = view_packet(scratch, s->count, MAX_NODES);
+            pack_slice(&batch);
+            fold_prepass(&batch, mode);
+            cf_opt_netlist();
+            cf_pnr_allocate(ARCH_ARM64);
+            cf_arm64_emit_batch();
+        }
+        cf_arm64_emit_finish();
+        cf_fabric_exec_enable();
+    }
+    FILE *object = fopen(path, "wb");
+    if (!object) fail("cannot open benchmark object output");
+#ifdef __APPLE__
+    bool ok = cf_arm64_write_macho(object);
+#else
+    bool ok = cf_arm64_write_elf(object);
+#endif
+    if (fclose(object) || !ok) fail("could not write benchmark object");
+}
+
+/* A warm worker owns its compiler state and writes a disjoint range of objects.
+ * The controller sends a line to start each measured build. */
+static int object_worker(int argc, char **argv) {
+    if (argc != 8) fail("usage: --object-worker cpu|gpu|gpu-copy|gpu-mapped|source FIRST COUNT FUNCTIONS STEPS DIR");
+    bool sources = !strcmp(argv[2], "source");
+    bool direct = false;
+    NativeMode mode = PRODUCTION;
+    if (!sources && strcmp(argv[2], "cpu")) {
+        if (!has_gpu) fail("GPU worker requires a GPU backend");
+        if (strcmp(argv[2], "gpu") && strcmp(argv[2], "gpu-copy") && strcmp(argv[2], "gpu-mapped"))
+            fail("unsupported object worker mode");
+        mode = GPU_PREPASS;
+#ifdef CF_BENCH_CUDA
+        direct = strcmp(argv[2], "gpu-copy") != 0;
+        if (!strcmp(argv[2], "gpu-mapped")) {
+            if (!cuda_fold_can_map()) fail("mapped mode requires an integrated CUDA GPU with host mapping");
+            mode = GPU_MAPPED;
+        }
+#else
+        if (!strcmp(argv[2], "gpu-mapped")) fail("mapped mode requires CUDA");
+#endif
+    }
+    unsigned first = parse_count(argv[3], 4096) - 1;
+    unsigned count = parse_count(argv[4], 4096);
+    unsigned functions = parse_count(argv[5], MAX_CORES);
+    unsigned steps = parse_count(argv[6], 256);
+    if ((first + count) * functions > 65536 || count * functions * steps > 1048576u)
+        fail("object worker exceeds the benchmark size limit");
+    size_t path_bytes = strlen(argv[7]) + sizeof("/object-4294967295.o");
+    char *path = allocate(path_bytes);
+    SourceSlice *slices = allocate(count * sizeof(*slices));
+    for (unsigned i = 0; i < count; i++) {
+        slices[i] = make_slice((first + i) * functions, functions, steps);
+        if (!sources) continue;
+        snprintf(path, path_bytes, "%s/object-%u.c", argv[7], first + i);
+        FILE *file = fopen(path, "w");
+        if (!file) fail("could not open benchmark C source");
+        bool ok = fwrite(slices[i].source, 1, slices[i].bytes, file) == slices[i].bytes;
+        if (fclose(file) || !ok) fail("could not write benchmark C source");
+    }
+    if (sources) goto cleanup;
+
+    if (setenv("CF_OBJECT_JOBS", "1", 1)) fail("could not configure object worker");
+    g_cf.cli_flags = CLI_HOSTED_OBJ | CLI_PIC;
+    g_cf.target_arch = ARCH_ARM64;
+    if (cf_fabric_init()) fail("CFabric initialization failed");
+#ifdef __APPLE__
+    snprintf(metal_source, sizeof(metal_source), "%s%s%s", metal_prefix, fold_msl, metal_suffix);
+#endif
+    size_t bytes = packet_size(functions, MAX_NODES);
+    void *scratch = NULL;
+#ifdef CF_BENCH_CUDA
+    if (direct) scratch = cuda_fold_buffer(bytes);
+#endif
+    if (!direct && mode != PRODUCTION) scratch = allocate(bytes);
+    snprintf(path, path_bytes, "%s/object-%u.o", argv[7], first);
+    compile_object(&slices[0], scratch, mode, path);
+    puts(mode == PRODUCTION ? "cpu" : mode == GPU_MAPPED ? "mapped" : direct ? "staged" : "copy");
+    fflush(stdout);
+    char command[16];
+    while (fgets(command, sizeof(command), stdin)) {
+        for (unsigned i = 0; i < count; i++) {
+            snprintf(path, path_bytes, "%s/object-%u.o", argv[7], first + i);
+            compile_object(&slices[i], scratch, mode, path);
+        }
+        puts("done");
+        fflush(stdout);
+    }
+#ifdef CF_BENCH_CUDA
+    cuda_fold_close();
+#endif
+    if (!direct) free(scratch);
+cleanup:
+    for (unsigned i = 0; i < count; i++) free(slices[i].source);
+    free(slices);
+    free(path);
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--object-worker")) {
+#if defined(__aarch64__)
+        return object_worker(argc, argv);
+#else
+        fail("native object benchmarking requires an ARM64 host");
+#endif
+    }
     bool profile = argc == 5 && strcmp(argv[4], "--profile") == 0;
     bool specialize = argc == 5 && strcmp(argv[4], "--specialize") == 0;
     if (argc != 4 && !profile && !specialize)
@@ -460,10 +784,20 @@ int main(int argc, char **argv) {
     unsigned steps = parse_count(argv[2], specialize ? 64 : 256);
     unsigned samples = parse_count(argv[3], MAX_SAMPLES);
     if (jobs * steps > 1048576u) fail("job and step product exceeds the demo limit");
-    if (HOST_ARCH != ARCH_ARM64) fail("the native verification requires Apple Silicon");
+    const char *workers = getenv("GPU_COMPILE_WORKERS");
+    if (workers && *workers) worker_limit = parse_count(workers, MAX_WORKERS);
+#ifndef __APPLE__
+    if (specialize) fail("specialization profiling requires Metal");
+#endif
+    if (profile && !has_gpu) fail("GPU profiling requires a GPU backend");
     if (sizeof(FoldJob) != 8 || sizeof(FoldNode) != 16) fail("unexpected packet layout");
+    g_cf.target_arch = HOST_ARCH;
     if (cf_fabric_init() != 0) fail("CFabric initialization failed");
+#ifdef __APPLE__
     snprintf(metal_source, sizeof(metal_source), "%s%s%s", metal_prefix, fold_msl, metal_suffix);
+#elif defined(CF_BENCH_CUDA)
+    printf("CUDA device: %s\n", cuda_fold_device());
+#endif
 
     /* Measure the four generated shapes before choosing slice boundaries.
      * Leave headroom under the frontend's 16-bit wire limit. */
@@ -509,6 +843,7 @@ int main(int argc, char **argv) {
         profile_folding(&b, &sb, &pb, gpu, bytes, steps, samples);
         goto cleanup;
     }
+#ifdef __APPLE__
     if (specialize) {
         FoldBatch results = view_packet(gpu, jobs, b.node_count);
         results.job_count = jobs;
@@ -516,64 +851,114 @@ int main(int argc, char **argv) {
         specialize_folding(&b, &sb, &results, slices, slice_count, steps, samples);
         goto cleanup;
     }
+#endif
 
-    int64_t start = cf_now_ns();
-    metal_fold(gpu, jobs, bytes);
-    double first_us = (cf_now_ns() - start) / 1000.0;
     /* Warm both host implementations before collecting samples. */
     cpu_fold_range(&sb, 0, jobs);
     cpu_fold_parallel(&pb);
-    if (memcmp(serial, gpu, bytes) || memcmp(serial, parallel, bytes)) fail("initial CPU/GPU fold mismatch");
+    double first_us = 0;
+    if (has_gpu) {
+        int64_t start = cf_now_ns();
+        gpu_launch(gpu, bytes, jobs, 256, 0, 0, NULL);
+        first_us = (cf_now_ns() - start) / 1000.0;
+        if (memcmp(serial, gpu, bytes)) fail("initial GPU fold mismatch");
+    }
 
     int64_t cpu_times[MAX_SAMPLES], pool_times[MAX_SAMPLES];
     int64_t copy_times[MAX_SAMPLES], cached_times[MAX_SAMPLES];
+#ifdef CF_BENCH_CUDA
+    void *staged = cuda_fold_buffer(bytes);
+    int64_t staged_times[MAX_SAMPLES];
+#endif
     for (unsigned i = 0; i < samples; i++) {
-        start = cf_now_ns();
+        int64_t start = cf_now_ns();
         cpu_fold_range(&sb, 0, jobs);
         cpu_times[i] = cf_now_ns() - start;
         start = cf_now_ns();
         cpu_fold_parallel(&pb);
         pool_times[i] = cf_now_ns() - start;
-        start = cf_now_ns();
-        metal_fold(gpu, jobs, bytes);
-        copy_times[i] = cf_now_ns() - start;
-        start = cf_now_ns();
-        metal_fold(NULL, jobs, bytes);
-        cached_times[i] = cf_now_ns() - start;
+        if (has_gpu) {
+            start = cf_now_ns();
+            gpu_launch(gpu, bytes, jobs, 256, 0, 0, NULL);
+            copy_times[i] = cf_now_ns() - start;
+            start = cf_now_ns();
+            gpu_launch(NULL, bytes, jobs, 256, 0, 0, NULL);
+            cached_times[i] = cf_now_ns() - start;
+#ifdef CF_BENCH_CUDA
+            start = cf_now_ns();
+            gpu_launch(staged, bytes, jobs, 256, 0, 0, NULL);
+            staged_times[i] = cf_now_ns() - start;
+#endif
+        }
     }
-    if (memcmp(serial, gpu, bytes) || memcmp(serial, parallel, bytes) ||
-        memcmp(serial, cf_metal_globals_ptr(), bytes)) fail("timed CPU/GPU fold mismatch");
-    FoldBatch gb = view_packet(gpu, jobs, b.node_count);
+    if (memcmp(serial, parallel, bytes)) fail("timed CPU fold mismatch");
+    if (has_gpu && (memcmp(serial, gpu, bytes) || memcmp(serial, gpu_results(bytes), bytes)))
+        fail("timed GPU fold mismatch");
+#ifdef CF_BENCH_CUDA
+    if (memcmp(serial, staged, bytes)) fail("staged GPU fold mismatch");
+#endif
+    FoldBatch gb = view_packet(serial, jobs, b.node_count);
     gb.node_count = b.node_count;
     unsigned folded = count_folds(&gb);
     if (!folded) fail("workload did not exercise constant folding");
 
     uint32_t scratch_nodes = (jobs < slice_size ? jobs : slice_size) * per_function;
-    void *scratch = allocate(packet_size(jobs < slice_size ? jobs : slice_size, scratch_nodes));
-    native_compile(slices, slice_count, steps, scratch_nodes, scratch, PRODUCTION);
-    native_compile(slices, slice_count, steps, scratch_nodes, scratch, CPU_PREPASS);
-    native_compile(slices, slice_count, steps, scratch_nodes, scratch, METAL_PREPASS);
-    int64_t native_cpu[NATIVE_SAMPLES], native_pool[NATIVE_SAMPLES], native_gpu[NATIVE_SAMPLES];
-    for (unsigned i = 0; i < NATIVE_SAMPLES; i++) {
-        native_cpu[i] = native_compile(slices, slice_count, steps, scratch_nodes, scratch, PRODUCTION);
-        native_pool[i] = native_compile(slices, slice_count, steps, scratch_nodes, scratch, CPU_PREPASS);
-        native_gpu[i] = native_compile(slices, slice_count, steps, scratch_nodes, scratch, METAL_PREPASS);
-    }
+    size_t scratch_bytes = packet_size(jobs < slice_size ? jobs : slice_size, scratch_nodes);
+    void *scratch = allocate(scratch_bytes);
+    struct {
+        const char *label;
+        NativeMode mode;
+        void *scratch;
+        int64_t times[NATIVE_SAMPLES];
+    } native[] = {
+        {"production_cpu", PRODUCTION, scratch, {0}},
+        {"cpu_prepass", CPU_PREPASS, scratch, {0}},
+        {GPU_NAME "_prepass", GPU_PREPASS, has_gpu ? scratch : NULL, {0}},
+#ifdef CF_BENCH_CUDA
+        {"cuda_staged_prepass", GPU_PREPASS, cuda_fold_buffer(scratch_bytes), {0}},
+        {"cuda_mapped_prepass", GPU_MAPPED, cuda_fold_can_map() ? cuda_fold_buffer(scratch_bytes) : NULL, {0}},
+#endif
+    };
+    for (unsigned i = 0; i <= NATIVE_SAMPLES; i++)
+        for (size_t j = 0; j < sizeof(native) / sizeof(*native); j++) {
+            if (!native[j].scratch) continue;
+            int64_t ns = native_compile(slices, slice_count, steps, scratch_nodes,
+                                        native[j].scratch, native[j].mode);
+            if (i) native[j].times[i - 1] = ns;
+        }
 
-    printf("jobs=%u steps=%u ir_nodes=%u folded_values=%u packet_bytes=%zu slices=%u\n",
-           jobs, steps, b.node_count, folded, bytes, slice_count);
-    printf("  frontend_us=%.1f pack_us=%.1f first_metal_us=%.1f\n",
-           synth_ns / 1000.0, pack_ns / 1000.0, first_us);
-    printf("  pass_median_us (%u samples): cpu_serial=%.1f cpu_pool_%u=%.1f metal_copy=%.1f metal_resident=%.1f\n",
-           samples, median_us(cpu_times, samples), cpu_workers(jobs), median_us(pool_times, samples),
-           median_us(copy_times, samples), median_us(cached_times, samples));
-    printf("  native_compile_median_us (%u samples): production_cpu=%.1f cpu_prepass=%.1f metal_prepass=%.1f\n",
-           NATIVE_SAMPLES, median_us(native_cpu, NATIVE_SAMPLES), median_us(native_pool, NATIVE_SAMPLES),
-           median_us(native_gpu, NATIVE_SAMPLES));
-    printf("  verified: byte-identical folded packets and two native test inputs per function\n");
+    printf("backend=%s jobs=%u steps=%u ir_nodes=%u folded_values=%u packet_bytes=%zu slices=%u\n",
+           GPU_NAME, jobs, steps, b.node_count, folded, bytes, slice_count);
+    printf("  frontend_us=%.1f pack_us=%.1f", synth_ns / 1000.0, pack_ns / 1000.0);
+    if (has_gpu) printf(" first_%s_us=%.1f", GPU_NAME, first_us);
+    printf("\n  pass_median_us (%u samples): cpu_serial=%.1f cpu_pool_%u=%.1f",
+           samples, median_us(cpu_times, samples), cpu_workers(jobs), median_us(pool_times, samples));
+    if (has_gpu)
+        printf(" %s_copy=%.1f %s_resident=%.1f",
+               GPU_NAME, median_us(copy_times, samples), GPU_NAME, median_us(cached_times, samples));
+#ifdef CF_BENCH_CUDA
+    printf(" cuda_staged=%.1f", median_us(staged_times, samples));
+#endif
+    printf("\n  native_compile_median_us (%u samples):", NATIVE_SAMPLES);
+    for (size_t j = 0; j < sizeof(native) / sizeof(*native); j++)
+        if (native[j].scratch)
+            printf(" %s=%.1f", native[j].label, median_us(native[j].times, NATIVE_SAMPLES));
+    putchar('\n');
+#ifdef CF_BENCH_CUDA
+    bench_hybrid(&b, &sb, &pb, samples);
+    if (cuda_fold_can_map()) bench_mapped(&b, &sb, samples);
+#endif
+    puts("  verified: byte-identical folded packets and two native test inputs per function");
 
     free(scratch);
 cleanup:
+#ifdef CF_BENCH_CUDA
+    cuda_fold_close();
+    free(readback);
+#endif
+#ifndef __APPLE__
+    cpu_pool_close();
+#endif
     for (unsigned i = 0; i < slice_count; i++) free(slices[i].source);
     free(slices);
     free(input);

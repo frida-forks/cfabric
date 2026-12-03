@@ -53,6 +53,11 @@ point, 64-bit integers, global initializers and libc. See
 the **compiler**: it compiles a multi-TU program's translation units in forked
 workers. See [`docs/compile-parallelism.md`](docs/compile-parallelism.md).
 
+On ARM64, `./cfabric --jobs 8 -o app main.c parser.c codegen.c` also
+compiles native objects concurrently before the system link.
+`make bench-gpu-objects` compares CPU and hybrid object-build throughput.
+See the [CPU and GPU build benchmarks](docs/gpu-build-benchmark.md).
+
 ---
 
 ## Performance: CFabric vs. TinyCC (`tcc`) vs. Clang

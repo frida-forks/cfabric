@@ -247,6 +247,8 @@ def test_native_object(td):
         ["./object-host"],
         [CF, "-o", "native-shared-host", "host.o", *shared],
         ["./native-shared-host"],
+        [CF, "--jobs=2", "host.c", "library.c", "data.c", "-fPIC", "-o", "parallel-host"],
+        ["./parallel-host"],
     ):
         r = run(cmd, cwd=td)
         if r.returncode:
@@ -255,6 +257,14 @@ def test_native_object(td):
     r = run([CF, "-shared", "-Wl,-z,defs", "library part.o", "-o", "libcfobject.so"], cwd=td)
     if r.returncode == 0 or run(["./shared-host"], cwd=td).returncode != 0:
         print("  [FAIL] failed -shared link did not preserve the published library")
+        return False
+    with open(os.path.join(td, "bad-link.c"), "w") as f:
+        f.write("#error expected compiler diagnostic\n")
+    r = run([CF, "--jobs", "2", "-o", "parallel-host", "host.c", "bad-link.c", "data.c"], cwd=td)
+    if (r.returncode == 0 or "expected compiler diagnostic" not in r.stderr
+            or any(name.startswith(".cfabric-") for name in os.listdir(td))
+            or run(["./parallel-host"], cwd=td).returncode):
+        print(f"  [FAIL] parallel link failure did not preserve output or clean up: {r.stderr}")
         return False
     r = run(["nm", "-D", "--defined-only", "libcfobject.so"], cwd=td)
     if r.returncode or not r.stdout.split() or "external" in r.stdout.split() or "extra" not in r.stdout.split():
@@ -320,12 +330,14 @@ def test_macho_object(td):
          "-Wl,-rpath,@loader_path"],
         [CF, "-shared", "-o", "./libdefault.dylib", "guest part.o", "bias.c"],
         [CF, "-o", "macho-default", "driver.o", "./libdefault.dylib"],
+        [CF, "--jobs=2", "-shared", "-o", "libparallel.dylib", "guest.c", "bias.c"],
+        [CF, "-o", "macho-parallel", "driver.o", "./libparallel.dylib"],
     ):
         r = run(cmd, cwd=td)
         if r.returncode:
             print(f"  [FAIL] Mach-O object build {cmd}: {r.returncode} {r.stderr}")
             return False
-    for path in ("./macho-driver", "./macho-default"):
+    for path in ("./macho-driver", "./macho-default", "./macho-parallel"):
         r = run([path], cwd=td)
         if (r.returncode, r.stdout) != (0, "value:7:2.50\nvalue:8:2.50\n"):
             print(f"  [FAIL] Mach-O run {path}: {r.returncode} {r.stdout!r} {r.stderr!r}")
