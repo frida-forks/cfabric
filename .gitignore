@@ -1,5 +1,8 @@
 build/
 build_x64/
+# PGO profile lives outside build/ so `make clean` between the two pgo
+# passes cannot delete it.
+pgodata/
 # Local golden-output baseline (survives `make check`, which wipes build/)
 .golden.txt
 cfabric
