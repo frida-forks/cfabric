@@ -157,9 +157,14 @@ def main():
                   'printf("Hello "); return printf("100%%\\n"); }')
         formats = ('#include <stdio.h>\nstatic const char *fmt = "%s:%+05d/%#x %.*s%%\\n"; '
                    'int k(int x) { return printf(fmt, "val", x + 4, 42u, 2, "metal"); }')
+        decimals = ('#include <stdio.h>\nstatic volatile double value = 1.25; '
+                    'int k(void) { int n = 0; double d = value; '
+                    'int count = printf("%+.2f %.2e %.4g %a %g%n\\n", d, d, d, d, 0x1p-1074, &n); '
+                    'return count > 0 && n == count - 1; }')
         for source, output in [(HELLO, "Hello World\nresult=0\n"),
                                (prints, "Hello 100%\nresult=5\n"),
-                               (formats, "val:+0007/0x2a me%\nresult=19\n")]:
+                               (formats, "val:+0007/0x2a me%\nresult=19\n"),
+                               (decimals, "+1.25 1.25e+00 1.25 0x1.4p+0 4.94066e-324\nresult=1\n")]:
             got = run([CF, "--gpu=metal", "--gpu-run", "--gpu-arg=3", "-e", source])
             ok = got.returncode == 0 and got.stdout == output
             print(f"  [{'PASS' if ok else 'FAIL'}] --gpu-run prints {output.splitlines()[0]!r}")
