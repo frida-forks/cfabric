@@ -8,6 +8,23 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Fixed
 
+- **Metal threadgroup sizing**: the single- and batched-launch paths chose one
+  thread per threadgroup whenever the grid was not a multiple of 256;
+  `dispatchThreads:` handles a partial last group, so the group size is now
+  `min(total, 256)`.
+- **GPU persistent-wait polling**: the 5-second deadline check ran
+  `clock_gettime` on every spin of the wait loop (HIP and Metal); it now runs
+  every 2^16 spins, leaving the hot loop to the device-side writers.
+- **Metal/HIP pipeline caches** now hold four entries (LRU) instead of one,
+  so alternating two kernels no longer recompiles both on every launch.
+- **Per-core tail-call flag** (`IPCore.has_tail_call`): a self tail call
+  requires a real frame only in the core that contains `OP_CORE_TAIL` — the
+  flag used to be the global tail-call counter, which forced a frame onto
+  every leaf function in the program the moment one function anywhere
+  became tail-recursive.
+- **`pass_licm` single-entry check** now scans each candidate loop's own body
+  (via an earliest-branch-position index) instead of the whole core per loop;
+  measured 1.94× faster on a 480-loop function, identical generated code.
 - **Wasm shadow stack**: the frame base local captured the stack pointer
   *before* the frame was reserved, so every frame's local memory was
   addressed upward from its entry `$sp` — colliding with the caller's frame
@@ -25,6 +42,12 @@ All notable changes to CFabric are recorded here. The format follows
   loaded into a scratch register first. Performance-neutral on the
   spill-light benchmark kernels (interleaved A/B geomean 0.998×), ~64–128 B
   smaller code on spill-heavy functions; kept for the code-size win.
+- x86-64 register allocation: a two-operand op whose input wire dies at the
+  node now ties its destination to the input's register, removing the
+  leading `mov` on the destructive SSE/ALU forms (raytracer x64 −144 B,
+  sudoku_dlx −64 B). Also performance-neutral on the kernel suite
+  (interleaved A/B geomean 0.999×) — the remaining x86-64 FP gap versus
+  clang is vectorization and scheduling, not register moves.
 
 ### Added
 
