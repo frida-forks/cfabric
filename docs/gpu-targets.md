@@ -137,12 +137,13 @@ source file):
 ./cfabric --gpu=metal --gpu-run --gpu-arg=3 --gpu-arg=4 program.c
 ```
 
-Metal supports `printf("Hello World\n")` and literal percent escapes (`%%`).
+Metal supports literal or runtime `printf` formats with integer, string,
+character and pointer conversions, field widths and precisions, and `%%`.
 Each call appends bytes to a shared 64 KiB buffer and returns the byte count, or
 `-1` if the message would exceed the available space. The launcher writes the
 buffer to stdout after synchronization, before the CLI prints `result=`. With
-multiple threads, the order between threads can vary. Format arguments and
-printf in persistent kernels are unsupported.
+multiple threads, the order between threads can vary. Floating-point and `%n`
+conversions return `-1`. `printf` and `puts` are unavailable in persistent kernels.
 
 The program's data arena is passed as the kernel's device globals buffer. The
 flagship examples in `examples/` still need extern calls, MMIO and multi-TU

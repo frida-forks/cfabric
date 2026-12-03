@@ -106,9 +106,9 @@ def main():
     literal = run([CF, "--gpu=metal", "-e", HELLO])
     formatted = run([CF, "--gpu=metal", "-e",
                      '#include <stdio.h>\nint main(void) { return printf("%d", 42); }'])
-    ok = (literal.returncode == 0 and "cf_write_stdout(cf_stdout," in literal.stdout and
-          formatted.returncode != 0 and "requires a string literal with no format arguments" in formatted.stderr)
-    print(f"  [{'PASS' if ok else 'FAIL'}] Metal: emits literal printf and diagnoses formatted arguments")
+    ok = (literal.returncode == 0 and "cf_printf(cf_stdout," in literal.stdout and
+          formatted.returncode == 0 and "cf_printf(cf_stdout," in formatted.stdout)
+    print(f"  [{'PASS' if ok else 'FAIL'}] Metal emits literal and formatted printf")
     if not ok:
         print(f"         literal: {literal.stderr[:200]!r} formatted: {formatted.stderr[:200]!r}")
         fails += 1
@@ -155,8 +155,11 @@ def main():
 
         prints = ('#include <stdio.h>\nint main(int x) { if (x != 3) printf("unexpected"); '
                   'printf("Hello "); return printf("100%%\\n"); }')
+        formats = ('#include <stdio.h>\nstatic const char *fmt = "%s:%+05d/%#x %.*s%%\\n"; '
+                   'int k(int x) { return printf(fmt, "val", x + 4, 42u, 2, "metal"); }')
         for source, output in [(HELLO, "Hello World\nresult=0\n"),
-                               (prints, "Hello 100%\nresult=5\n")]:
+                               (prints, "Hello 100%\nresult=5\n"),
+                               (formats, "val:+0007/0x2a me%\nresult=19\n")]:
             got = run([CF, "--gpu=metal", "--gpu-run", "--gpu-arg=3", "-e", source])
             ok = got.returncode == 0 and got.stdout == output
             print(f"  [{'PASS' if ok else 'FAIL'}] --gpu-run prints {output.splitlines()[0]!r}")
