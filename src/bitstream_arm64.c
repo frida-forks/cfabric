@@ -1367,8 +1367,11 @@ static void emit_one_core_arm64(IPCore *core) {
 
         /* --- Control Flow --- */
         case OP_LABEL:
-            /* 16-byte align loop-header labels for optimal Apple Silicon / ARM64 fetch */
-            if (i < (core->cold_start ? core->cold_start : core->end_node) &&
+            /* 16-byte align loop-header labels for optimal Apple Silicon / ARM64
+             * fetch.  --density trades that padding for size (code is already
+             * 4-byte aligned). */
+            if (!(g_cf.cli_flags & CLI_DENSITY) &&
+                i < (core->cold_start ? core->cold_start : core->end_node) &&
                 cf_pnr_is_loop_header((uint32_t)n->imm, i)) {
                 while ((s_off & 15u) != 0) emit32(0xD503201Fu); /* nop */
             }

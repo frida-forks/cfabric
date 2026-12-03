@@ -1526,7 +1526,8 @@ static void emit_one_core_x64(IPCore *core) {
         case OP_LABEL:
             if (i < (core->cold_start ? core->cold_start : core->end_node) &&
                 cf_pnr_is_loop_header((uint32_t)n->imm, i)) {
-                while ((s_off & 15u) != 0) eb(0x90); /* nop */
+                unsigned al = (g_cf.cli_flags & CLI_DENSITY) ? 4u : 16u;
+                while ((s_off & (al - 1u)) != 0) eb(0x90); /* nop */
             }
             s_lbl_off[n->imm] = s_off;
             s_lbl_seen[n->imm] = 1;
@@ -1862,8 +1863,9 @@ void cf_bitstream_emit_x64(void) {
 
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         if (!g_cf.cores[c].is_defined) continue;
-        /* Align each function entry to 16 bytes */
-        while (s_off & 15u) eb(0x90);
+        /* Align each function entry to 16 bytes; 4 is enough for --density. */
+        unsigned fentry = (g_cf.cli_flags & CLI_DENSITY) ? 4u : 16u;
+        while (s_off & (fentry - 1u)) eb(0x90);
         emit_one_core_x64(&g_cf.cores[c]);
     }
 

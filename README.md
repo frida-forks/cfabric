@@ -51,9 +51,10 @@ and libc. See [`docs/xtensa-plan.md`](docs/xtensa-plan.md).
 
 **Code size:** `--density` selects each target's compact encoding. Today that
 means Xtensa 16-bit `.n` forms (including forward short branches), RV64 RVC
-(the full integer subset plus compressed loads/stores and branches), and x86-64
-`rel8`/`imm8` forms; `make density-report` prints the before/after for every
-target. The default output is unchanged. See
+(the full integer subset plus compressed loads/stores and branches), x86-64
+`rel8`/`imm8` forms, and 4-byte alignment on x86-64/ARM64 instead of 16.
+`make density-report` prints the before/after for every target. The default
+output is unchanged. See
 [`docs/architecture.md` §12](docs/architecture.md#12-code-density).
 
 

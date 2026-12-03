@@ -410,18 +410,18 @@ byte-identical.
 | Target | Mechanism | Notes |
 | :--- | :--- | :--- |
 | Xtensa ESP32 | 16-bit `.n` forms | `addi.n`, `movi.n`, `l32i.n`/`s32i.n`, `add.n`, `mov.n`, `ret.n`, `beqz.n`/`bnez.n`. The branches are **forward-only** (`target = pc + 4 + imm6`, `imm6 <= 63`), so the emitter lays each core out twice: the first pass measures label positions with 24-bit branches, the second shrinks the branches that fit and patches them through `XFIX_BR6`. |
-| x86-64 | shortest encodings | backward `rel8` (`EB`, `7x`), sign-extended `imm8` ALU forms (`83 /r ib`), and `sub/add rsp, imm8`. Forward branches stay `rel32`; there is no relaxation pass. |
+| x86-64 | shortest encodings | backward `rel8` (`EB`, `7x`), sign-extended `imm8` ALU forms (`83 /r ib`), `sub/add rsp, imm8`, and 4-byte (instead of 16-byte) loop/function alignment. Forward branches stay `rel32`; there is no relaxation pass. |
 | RV64 | RVC (`C`) | `c.addi/addiw/li/mv/add/sub/and/or/xor`, shifts, `c.ld/sd/lw/sw` and their `sp` forms, `c.addi16sp`/`c.addi4spn`, `c.j`, `c.beqz`/`c.bnez`, `c.jr`/`c.jalr`. Only backward branches/jumps are compressed (their targets are known); forward ones stay 4-byte. `EF_RISCV_RVC` is set in the ELF. |
 | wasm | LEB128 compaction | not implemented yet; the encoder already emits minimal LEB128 for constants and indices. |
-| ARM64 | none | AArch64 has no 16-bit ISA (Thumb-2 is AArch32/M-profile). `--density` is accepted but currently a no-op. |
+| ARM64 | none | AArch64 has no 16-bit ISA (Thumb-2 is AArch32/M-profile). `--density` drops the 16-byte loop-header and function-entry alignment padding; that is the only size knob. |
 | GPU / Verilog | not applicable | rejected with a diagnostic. |
 
 Measure the effect with `make density-report` (`tools/density_report.py`), which
 compiles a corpus with and without the flag and prints absolute and percentage
 changes per target. On the current tree: Xtensa instruction bytes shrink by
 about 22% on the QEMU kernel set, RV64 by about 12% across `tests/programs`
-(small kernels up to 28%), and x86-64 by about 1% (the wins concentrate in
-branch-heavy and switch-heavy functions; e.g. `sudoku_dlx.c` drops 736 bytes).
+(small kernels up to 28%), x86-64 by about 3% (short branches plus alignment),
+and ARM64 by about 2% (alignment padding only; it has no 16-bit ISA).
 
 The Xtensa encoder's `.n` forms are checked byte-for-byte against
 `xtensa-esp-elf-as` (`make test-xtensa-enc`, 89/89), and both the default and
