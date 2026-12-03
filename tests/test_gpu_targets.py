@@ -180,6 +180,15 @@ def main():
         if not ok:
             print(f"         out={bits.stdout[:200]!r} err={bits.stderr[:200]!r}")
             fails += 1
+
+        initial = run([CF, "--gpu=metal", "--gpu-run", "-e",
+                       "static int a[3] = { 7, 0, 5 }; static int *p = &a[2]; static int z; "
+                       "int k(void) { return a[0] + a[1] + *p + z; }"])
+        ok = initial.returncode == 0 and initial.stdout == "result=12\n"
+        print(f"  [{'PASS' if ok else 'FAIL'}] Metal initializes CLI globals and relocates pointers")
+        if not ok:
+            print(f"         out={initial.stdout[:200]!r} err={initial.stderr[:200]!r}")
+            fails += 1
     else:
         print("  [SKIP] Metal toolchain (xcrun) not available")
 

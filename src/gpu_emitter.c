@@ -1399,6 +1399,45 @@ gpu_printf("struct CfVec { uint64_t u[2]; };\n"
            "}\n\n");
 }
 
+static void emit_metal_global_init(void) {
+    uint32_t count;
+    const GlobalInit *inits = cf_global_initializers(&count);
+    if (!count) return;
+
+    gpu_printf("static inline void cf_init_store(device uchar *dst, uint64_t value, uint size) {\n"
+               "  for (uint i = 0; i < size; i++) dst[i] = (uchar)(value >> (i * 8u));\n"
+               "}\n"
+               "kernel void cf_init_globals(device uchar *g [[buffer(0)]]) {\n");
+    for (uint32_t i = 0; i < count; i++) {
+        const GlobalInit *init = &inits[i];
+        uint32_t off = init->data_off;
+        unsigned width = cf_mem_width(init->mem_kind);
+        switch (init->sym_kind) {
+        case INIT_VALUE:
+            gpu_printf("  cf_init_store(g + %u, 0x%llxULL, %uu);\n", off,
+                       (unsigned long long)init->val, width);
+            break;
+        case INIT_MASKED_BYTE:
+            gpu_printf("  g[%u] = (g[%u] & %uu) | %uu;\n", off, off,
+                       255u & ~(unsigned)init->sym_id, (unsigned)init->val);
+            break;
+        case INIT_GLOBAL:
+            gpu_printf("  cf_init_store(g + %u, (uint64_t)(g + %lld), %uu);\n", off,
+                       (long long)(g_cf.globals[init->sym_id].data_off + init->val), width);
+            break;
+        case INIT_CORE:
+            if (!g_cf.cores[init->sym_id].is_defined)
+                cf_die(0, "GPU/Metal: global initializer references an undefined function");
+            gpu_printf("  cf_init_store(g + %u, 0x%llxULL, %uu);\n", off,
+                       (unsigned long long)(init->sym_id + 1u + (uint64_t)init->val), width);
+            break;
+        default:
+            cf_die(0, "GPU/Metal: unsupported global initializer at data offset %u", off);
+        }
+    }
+    gpu_printf("}\n\n");
+}
+
 void cf_gpu_emit_source(void) {
     s_gpu_len = 0;
     s_persistent = false;
@@ -1445,6 +1484,7 @@ void cf_gpu_emit_source(void) {
          * halves); lane arithmetic is done explicitly so MSL needs no native
          * vector ABI and the 8-byte device heap layout stays unchanged. */
         emit_device_helpers();
+        if (g_cf.cli_flags & CLI_GPU_RUN) emit_metal_global_init();
     } else {
         /* HIP is compiled by hiprtc as C++. <stdint.h> conflicts with HIP's own
          * fixed-width typedefs in ROCm 5.x, so declare the ABI-matching types

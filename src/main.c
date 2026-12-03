@@ -994,7 +994,7 @@ int main(int argc, char **argv) {
         if (out_path) fclose(fp);
         if (g_cf.cli_flags & CLI_GPU_RUN) {
             if (cf_gpu_launch(text, gpu_args, 256,
-                              g_cf.data_used ? g_cf.data_arena : NULL,
+                              g_cf.target_arch != ARCH_METAL && g_cf.data_used ? g_cf.data_arena : NULL,
                               cf_gpu_device_extra_bytes(gpu_threads),
                               1, gpu_threads) != 0) {
                 fprintf(stderr, "cfabric: %s\n", g_cf.last_err);

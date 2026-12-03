@@ -161,6 +161,20 @@ static int metal_launch_status(void *command_buffer) {
     return -1;
 }
 
+static void *metal_global_init_pipeline(void *library) {
+    void *name = OBJC(void *(*)(void *, void *, const char *))(
+        s_metal.get_class("NSString"), s_metal.get_sel("stringWithUTF8String:"), "cf_init_globals");
+    void *function = OBJC(void *(*)(void *, void *, void *))(
+        library, s_metal.get_sel("newFunctionWithName:"), name);
+    void *err = NULL;
+    void *pipeline = function ? OBJC(void *(*)(void *, void *, void *, void **))(
+        s_metal.device, s_metal.get_sel("newComputePipelineStateWithFunction:error:"),
+        function, &err) : NULL;
+    if (function) OBJC(void (*)(void *, void *))(function, s_metal.get_sel("release"));
+    if (!pipeline) metal_error(err, "global initializer pipeline creation failed");
+    return pipeline;
+}
+
 int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
                     unsigned char *globals, size_t globals_bytes,
                     unsigned blocks, unsigned threads) {
@@ -171,7 +185,7 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
     }
     void *pool = s_metal.pool_push();
     int rc = -1;
-    void *library = NULL, *function = NULL, *pipeline = NULL;
+    void *library = NULL, *function = NULL, *pipeline = NULL, *init_pipeline = NULL;
     void *args_buf = NULL, *globals_buf = NULL, *stdout_buf = NULL, *queue = NULL;
     bool keep_pipeline = false;
 
@@ -267,6 +281,10 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
 
     void *ap = OBJC(void *(*)(void *, void *))(args_buf, s_metal.get_sel("contents"));
     if (args) memcpy(ap, args, arg_bytes);  /* NULL args: use resident device buffer */
+    if (g_cf.cli_flags & CLI_GPU_RUN) {
+        void *gp = OBJC(void *(*)(void *, void *))(globals_buf, s_metal.get_sel("contents"));
+        memset(gp, 0, (((size_t)g_cf.data_used + 7u) & ~(size_t)7u) + 8u);
+    }
     if (globals_buf && globals) {
         void *gp = OBJC(void *(*)(void *, void *))(globals_buf, s_metal.get_sel("contents"));
         memcpy(gp, globals, globals_bytes);
@@ -279,6 +297,19 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
     if (!queue) { snprintf(g_cf.last_err, sizeof(g_cf.last_err),
                            "GPU/Metal: command queue creation failed"); goto done; }
     void *cb = OBJC(void *(*)(void *, void *))(queue, s_metal.get_sel("commandBuffer"));
+    if ((g_cf.cli_flags & CLI_GPU_RUN) && strstr(source, "kernel void cf_init_globals(")) {
+        init_pipeline = metal_global_init_pipeline(library);
+        if (!init_pipeline) goto done;
+        void *init_enc = OBJC(void *(*)(void *, void *))(cb, s_metal.get_sel("computeCommandEncoder"));
+        if (!init_enc) { metal_error(NULL, "cannot create global initializer encoder"); goto done; }
+        OBJC(void (*)(void *, void *, void *))(
+            init_enc, s_metal.get_sel("setComputePipelineState:"), init_pipeline);
+        OBJC(void (*)(void *, void *, void *, unsigned long long, unsigned long long))(
+            init_enc, s_metal.get_sel("setBuffer:offset:atIndex:"), globals_buf, 0ULL, 0ULL);
+        MTLSize one = metal_size(1, 1, 1);
+        OBJC(msg_dispatch_fn)(init_enc, s_metal.get_sel("dispatchThreads:threadsPerThreadgroup:"), one, one);
+        OBJC(void (*)(void *, void *))(init_enc, s_metal.get_sel("endEncoding"));
+    }
     void *enc = OBJC(void *(*)(void *, void *))(cb, s_metal.get_sel("computeCommandEncoder"));
     if (!enc) { metal_error(NULL, "cannot create compute command encoder"); goto done; }
     OBJC(void (*)(void *, void *, void *))(enc, s_metal.get_sel("setComputePipelineState:"), pipeline);
@@ -310,6 +341,7 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
 
 done:
     /* The queue and argument and globals buffers are reused across launches. */
+    if (init_pipeline) OBJC(void (*)(void *, void *))(init_pipeline, s_metal.get_sel("release"));
     if (stdout_buf) OBJC(void (*)(void *, void *))(stdout_buf, s_metal.get_sel("release"));
     if (!keep_pipeline) {
         if (pipeline) OBJC(void (*)(void *, void *))(pipeline, s_metal.get_sel("release"));
