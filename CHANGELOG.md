@@ -46,8 +46,25 @@ All notable changes to CFabric are recorded here. The format follows
   node now ties its destination to the input's register, removing the
   leading `mov` on the destructive SSE/ALU forms (raytracer x64 −144 B,
   sudoku_dlx −64 B). Also performance-neutral on the kernel suite
-  (interleaved A/B geomean 0.999×) — the remaining x86-64 FP gap versus
-  clang is vectorization and scheduling, not register moves.
+  (interleaved A/B geomean 0.999×).
+- x86-64 FP codegen deep-dive (raytracer vs clang −O3 under Rosetta,
+  1.89× → 1.68×): disassembling both compilers showed the earlier
+  "clang vectorizes the FP loops" hypothesis was wrong — clang −O2/−O3
+  emit only 13 packed-double ops for the whole raytracer. The gap was
+  instruction count in the FP body, and three fixes closed part of it:
+  (1) `DSP_FMADD` expanded through fixed scratch xmm0 plus a copy (4 ins,
+  FMSUB 5); it now computes in the result's home register, including the
+  commutative reverse-mul form when a dying `in1` owns the destination
+  (2–3 ins, bit-identical output). (2) Call argument bundles that fell
+  back to stack staging on any source/destination conflict are now a
+  Kahn-ordered direct parallel move (pixel-loop `shade` call: 20 → 9 ins).
+  (3) FP argument-move cycles park the contested value in a stage slot
+  instead of falling back to full staging. Combined: raytracer x64
+  7.67 → 6.86 ms at parity-verified bit-identical output, all other
+  kernels neutral. The remaining ~1.5× is spill traffic (22 spill slots,
+  142 reloads in the inlined `shade`) and clang's branchless
+  `cmpltsd`+`andnpd` select forms — register allocation and if-conversion
+  depth, not vectorization.
 
 ### Added
 

@@ -10,6 +10,8 @@
 #include "cfabric_ir.h"
 
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 /* x86-64 GPR indices */
 enum X64Reg {
@@ -372,15 +374,23 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
         rex(true, fpr, 0, X_RSP); eb(0x89); modrm_mem(fpr, X_RSP, -1, 0, (int32_t)s_indirect_off);
     }
 
-    /* Stage register-bound arguments if the direct moves would clobber a source.
-     * Overflow arguments occupy the bottom of the frame in source order. */
+    /* Direct parallel move into the ABI argument registers when every int
+     * arg fits in registers < 6 and every FP arg in registers < 8. Argument
+     * sources may BE ABI arg registers (a wire's home can be rdi..r9), so
+     * the moves form a small dependency graph: move i must run before move
+     * j whenever i's source is j's destination. Order them topologically
+     * (Kahn): repeatedly emit a move whose destination nobody still reads.
+     * FP register cycles are broken by parking one value in a stack slot
+     * (every xmm register may be an argument destination, a call pin or a
+     * live home, so no xmm scratch is safe); GPR cycles fall back to stack
+     * staging. */
     int n_int = 0, n_fp = 0;
+    const int32_t cycle_save_off = (int32_t)s_indirect_off + 8; /* free stage slot */
 
-    /* Check if direct register moves are conflict-free (no later arg reads a reg
-     * overwritten by an earlier arg, and all int args fit in registers < 6). */
+    typedef struct { bool fp, f32, via_scratch; int dst, src; uint16_t wire; } ArgMove;
+    ArgMove am[14] = {0};
+    int nm = 0;
     bool direct_ok = true;
-    uint32_t written_gpr_mask = 0;
-    uint32_t written_xmm_mask = 0;
     for (uint32_t k = 0; k < n_args && direct_ok; k++) {
         Node *an  = &g_cf.nodes[arg_nodes[k]];
         Node *src = &g_cf.nodes[an->in0];
@@ -388,35 +398,105 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
         int  ridx = an->aux; /* full index: args past the 8th live in the outgoing area */
         if (afp) {
             if (ridx >= 8) { direct_ok = false; break; }
-            if (src->reg != REG_SPILLED) {
-                int sreg = REG_FP_NUM(src->reg);
-                if (written_xmm_mask & (1u << sreg)) { direct_ok = false; break; }
-            }
-            written_xmm_mask |= (1u << ridx);
+            int sreg = (src->reg == REG_SPILLED) ? -1 : REG_FP_NUM(src->reg);
+            if (ridx + 1 > n_fp) n_fp = ridx + 1;
+            if (sreg == ridx) continue;      /* already in its ABI register */
+            am[nm].fp = true;
+            am[nm].f32 = (an->flags & FLAG_F32) != 0;
+            am[nm].dst = ridx;
+            am[nm].src = sreg;
+            am[nm].wire = an->in0;
         } else {
             if (ridx >= 6) { direct_ok = false; break; }
-            if (src->reg != REG_SPILLED) {
-                if (written_gpr_mask & (1u << src->reg)) { direct_ok = false; break; }
+            int sreg = (src->reg == REG_SPILLED) ? -1 : (int)src->reg;
+            if (ridx + 1 > n_int) n_int = ridx + 1;
+            if (sreg == X64_ARG_GPR[ridx]) continue; /* already in place */
+            am[nm].fp = false;
+            am[nm].f32 = false;
+            am[nm].dst = X64_ARG_GPR[ridx];
+            am[nm].src = sreg;
+            am[nm].wire = an->in0;
+        }
+        nm++;
+    }
+
+    int order[14];
+    int n_order = 0;
+    bool scratch_used = false;
+    if (direct_ok) {
+        bool done[14] = {false};
+        for (int emitted = 0; emitted < nm; ) {
+            bool progress = false;
+            for (int i = 0; i < nm; i++) {
+                if (done[i]) continue;
+                bool blocked = false;
+                for (int j = 0; j < nm && !blocked; j++)
+                    if (!done[j] && am[j].src == am[i].dst) blocked = true;
+                if (blocked) continue;
+                order[n_order++] = i;
+                done[i] = true;
+                emitted++;
+                progress = true;
             }
-            written_gpr_mask |= (1u << X64_ARG_GPR[ridx]);
+            if (!progress) {
+                /* FP register cycle: park the value a move is about to
+                 * destroy in a stack slot and point its readers there. Only
+                 * one park per bundle; anything else falls back. */
+                bool broke = false;
+                if (!scratch_used) {
+                    for (int i = 0; i < nm; i++) {
+                        if (done[i] || !am[i].fp) continue;
+                        bool contested = false;
+                        for (int j = 0; j < nm; j++)
+                            if (!done[j] && j != i && am[j].src == am[i].dst) contested = true;
+                        if (!contested) continue;
+                        for (int j = 0; j < nm; j++)
+                            if (!done[j] && j != i && am[j].src == am[i].dst)
+                                am[j].src = -2;   /* the destroyed value lives in the slot */
+                        am[i].via_scratch = true; /* emit stores its own dest first */
+                        order[n_order++] = i;
+                        done[i] = true;
+                        emitted++;
+                        progress = true;
+                        scratch_used = true;
+                        broke = true;
+                        break;
+                    }
+                }
+                if (!broke) { direct_ok = false; break; }
+            }
         }
     }
 
+    static int trace_env = -1;
+    if (trace_env == -1) trace_env = getenv("CF_CALL_TRACE") != NULL;
+    if (direct_ok && trace_env) {
+        for (int oi = 0; oi < n_order; oi++) {
+            ArgMove *m = &am[order[oi]];
+            fprintf(stderr, "  argmove %d: %s d%d <- src=%d wire=%u%s\n", oi,
+                    m->fp ? "fp" : "gp", m->dst, m->src, m->wire, m->via_scratch ? " VIA_SCRATCH" : "");
+        }
+    }
     if (direct_ok) {
-        for (uint32_t k = 0; k < n_args; k++) {
-            Node *an  = &g_cf.nodes[arg_nodes[k]];
-            bool afp  = (an->flags & FLAG_FLOAT) != 0;
-            bool af32 = (an->flags & FLAG_F32) != 0;
-            int  ridx = an->aux; /* full index: args past the 8th live in the outgoing area */
-            if (afp) {
-                int xm = load_xfp(an->in0, ridx);
-                x_movsd_rr(ridx, xm, af32);
-                if (ridx + 1 > n_fp) n_fp = ridx + 1;
+        for (int oi = 0; oi < n_order; oi++) {
+            ArgMove *m = &am[order[oi]];
+            if (m->fp) {
+                if (m->via_scratch) {
+                    /* park the value about to be destroyed in the stage slot */
+                    eb(0xF2); rex(false, m->dst, 0, X_RSP); eb(0x0F); eb(0x11);
+                    modrm_mem(m->dst, X_RSP, -1, 0, cycle_save_off);
+                }
+                if (m->src == -2) {
+                    /* redirected reader: load the parked value straight in */
+                    eb(0xF2); rex(false, m->dst, 0, X_RSP); eb(0x0F); eb(0x10);
+                    modrm_mem(m->dst, X_RSP, -1, 0, cycle_save_off);
+                } else {
+                    int xm = load_xfp(m->wire, m->dst);
+                    x_movsd_rr(m->dst, xm, m->f32);
+                }
             } else {
-                int dst = X64_ARG_GPR[ridx];
-                int r = load_xint(an->in0, dst);
-                x_mov_rr(dst, r);
-                if (ridx + 1 > n_int) n_int = ridx + 1;
+                int r = load_xint(m->wire, m->dst);
+                x_mov_rr(m->dst, r);
             }
         }
     } else if (n_args > 1) {
@@ -1090,29 +1170,80 @@ static void emit_one_core_x64(IPCore *core) {
             store_xfp(n, xd);
             break;
         }
+        /* Fused multiply-add on an FMA-less ISA. The IR semantics are
+         * DSP_FMADD: xd = in0*in1 + in2, DSP_FMSUB: xd = in2 - in0*in1
+         * (matching ARM64 fmsub). With a home register for the result the
+         * destructive SSE2 forms let us compute in place instead of the old
+         * fixed scratch-xmm0 + copy expansion:
+         *   MADD, in2 not in xd:  mov xd, in0; mul xd, in1; add xd, in2  (3 ins, 2 if in0==xd)
+         *   MADD, in2 in xd:      mov 0, in0; mul 0, in1; add xd, 0     (3 ins)
+         *   MSUB, in2 in xd:      mov 0, in0; mul 0, in1; sub xd, 0     (3 ins)
+         *   MSUB, in2 not in xd:  mov 0, in0; mul 0, in1; mov xd, in2; sub xd, 0 (4 ins)
+         * The mul's dst==src case (squaring) is safe: SSE ops read operands
+         * before writing the destination. Numerically identical to the old
+         * expansion (same operations, same order per value). */
         case OP_DSP_FMADD: case OP_DSP_FMSUB: {
-            int xn = load_xfp(n->in0, 0);
-            int32_t sdisp;
-            int xm;
-            bool fold = spill_disp(n->in1, &sdisp);
-            if (fold) xm = -1; else xm = load_xfp(n->in1, 1);
-            int xa = load_xfp(n->in2, 2);
-            int xd = dst_xfp(n, 0);
-            /* Compute product in xmm0 (preserve xa if xa == 0) */
-            if (xa == 0) { x_movsd_rr(2, xa, is_f32); xa = 2; }
-            x_movsd_rr(0, xn, is_f32);
-            eb(is_f32 ? 0xF3 : 0xF2);
-            if (fold) { rex(false, 0, 0, 0); eb(0x0F); eb(0x59); modrm_mem(0, X_RBP, -1, 0, sdisp); }
-            else      { rex(false, 0, 0, xm); eb(0x0F); eb(0x59); modrm_rr(0, xm); }
-            if (op == OP_DSP_FMADD) {
-                eb(is_f32 ? 0xF3 : 0xF2); rex(false, 0, 0, xa); eb(0x0F); eb(0x58); modrm_rr(0, xa);
-                x_movsd_rr(xd, 0, is_f32);
-            } else {
-                x_movsd_rr(1, xa, is_f32);
-                eb(is_f32 ? 0xF3 : 0xF2); rex(false, 1, 0, 0); eb(0x0F); eb(0x5C); modrm_rr(1, 0);
-                x_movsd_rr(xd, 1, is_f32);
+            bool is_madd = (op == OP_DSP_FMADD);
+            if (n->reg == REG_SPILLED) {
+                /* Spilled destination: keep the classic scratch path. */
+                int xn = load_xfp(n->in0, 0);
+                int32_t sdisp;
+                int xm;
+                bool fold = spill_disp(n->in1, &sdisp);
+                if (fold) xm = -1; else xm = load_xfp(n->in1, 1);
+                int xa = load_xfp(n->in2, 2);
+                if (xa == 0) { x_movsd_rr(2, xa, is_f32); xa = 2; }
+                x_movsd_rr(0, xn, is_f32);
+                eb(is_f32 ? 0xF3 : 0xF2);
+                if (fold) { rex(false, 0, 0, 0); eb(0x0F); eb(0x59); modrm_mem(0, X_RBP, -1, 0, sdisp); }
+                else      { rex(false, 0, 0, xm); eb(0x0F); eb(0x59); modrm_rr(0, xm); }
+                if (is_madd) {
+                    eb(is_f32 ? 0xF3 : 0xF2); rex(false, 0, 0, xa); eb(0x0F); eb(0x58); modrm_rr(0, xa);
+                } else {
+                    x_movsd_rr(1, xa, is_f32);
+                    eb(is_f32 ? 0xF3 : 0xF2); rex(false, 1, 0, 0); eb(0x0F); eb(0x5C); modrm_rr(1, 0);
+                }
+                x_str_xmm_rbp(0, s_spill_off + (int32_t)n->next * 8);
+                break;
             }
-            store_xfp(n, xd);
+            int xd = REG_FP_NUM(n->reg);       /* home: xmm3..xmm15 pool */
+            int xa = load_xfp(n->in2, 2);      /* stays in its live home (>= 3) */
+            int32_t sdisp;
+            bool fold = spill_disp(n->in1, &sdisp);
+            int xm = fold ? -1 : load_xfp(n->in1, 1);
+            /* product t = in0 * in1, never clobbering xa's register */
+            if (is_madd && xa != xd) {
+                int xn = load_xfp(n->in0, 0);
+                if (!fold && xm == xd) {
+                    /* in1's home is the destination (in1 dies here): the
+                     * copy-then-mul order would destroy in1 first. Multi-
+                     * plication is commutative, so read in0 and overwrite
+                     * the dying in1 in place: xd = in0 * in1. */
+                    eb(is_f32 ? 0xF3 : 0xF2); rex(false, xd, 0, xn); eb(0x0F); eb(0x59); modrm_rr(xd, xn);
+                } else {
+                    x_movsd_rr(xd, xn, is_f32);    /* no-op when in0 already in xd */
+                    eb(is_f32 ? 0xF3 : 0xF2);
+                    if (fold) { rex(false, xd, 0, 0); eb(0x0F); eb(0x59); modrm_mem(xd, X_RBP, -1, 0, sdisp); }
+                    else      { rex(false, xd, 0, xm); eb(0x0F); eb(0x59); modrm_rr(xd, xm); }
+                }
+                /* xd = t + in2 */
+                eb(is_f32 ? 0xF3 : 0xF2); rex(false, xd, 0, xa); eb(0x0F); eb(0x58); modrm_rr(xd, xa);
+            } else {
+                /* t in xmm0 (in2 lives in xd, or MSUB needs the reversed sub) */
+                int xn = load_xfp(n->in0, 0);
+                x_movsd_rr(0, xn, is_f32);
+                eb(is_f32 ? 0xF3 : 0xF2);
+                if (fold) { rex(false, 0, 0, 0); eb(0x0F); eb(0x59); modrm_mem(0, X_RBP, -1, 0, sdisp); }
+                else      { rex(false, 0, 0, xm); eb(0x0F); eb(0x59); modrm_rr(0, xm); }
+                if (is_madd) {
+                    /* xd currently holds in2: add it as the first operand */
+                    eb(is_f32 ? 0xF3 : 0xF2); rex(false, xd, 0, 0); eb(0x0F); eb(0x58); modrm_rr(xd, 0);
+                } else {
+                    /* xd = in2 - t */
+                    if (xa != xd) x_movsd_rr(xd, xa, is_f32);
+                    eb(is_f32 ? 0xF3 : 0xF2); rex(false, xd, 0, 0); eb(0x0F); eb(0x5C); modrm_rr(xd, 0);
+                }
+            }
             break;
         }
         case OP_FNEG: {
@@ -1163,10 +1294,15 @@ static void emit_one_core_x64(IPCore *core) {
         }
         case OP_FCMP: {
             int xn = load_xfp(n->in0, 0);
-            int xm = load_xfp(n->in1, 1);
             int rd = dst_xint(n, X_RAX);
+            int32_t sdisp;
             if (!is_f32) eb(0x66);
-            rex(false, xn, 0, xm); eb(0x0F); eb(0x2E); modrm_rr(xn, xm); /* ucomisd / ucomiss */
+            if (spill_disp(n->in1, &sdisp)) {
+                rex(false, xn, 0, 0); eb(0x0F); eb(0x2E); modrm_mem(xn, X_RBP, -1, 0, sdisp);
+            } else {
+                int xm = load_xfp(n->in1, 1);
+                rex(false, xn, 0, xm); eb(0x0F); eb(0x2E); modrm_rr(xn, xm); /* ucomisd / ucomiss */
+            }
             eb(0x0F); eb((uint8_t)(0x90 + x64_fp_cc(n->aux))); modrm_rr(0, X_RAX);
             rex(false, rd, 0, X_RAX); eb(0x0F); eb(0xB6); modrm_rr(rd, X_RAX);
             store_xint(n, rd);

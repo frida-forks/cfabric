@@ -186,6 +186,18 @@ Sections 1–4 measure isolated kernels. This section runs the **five flagship p
 
 <sub>\* net of the startup constant; Rosetta subtracts ~12 ms, so this column carries roughly ±20% run-to-run noise. It is indicative, not a precise split.</sub>
 
+A codegen deep-dive on the raytracer (the widest x86-64 cell) found the
+gap was *not* missing vectorization — clang `-O3` emits only 13 packed-double
+ops for the whole program — but instruction count in the FP body: every
+fused-multiply-add expanded through a fixed scratch register plus a copy,
+and call arguments staged through the stack whenever a direct move had any
+source/destination overlap. The x64 backend now computes `DSP_FMADD`/`FMSUB`
+in the result's home register (2–4 instructions, bit-identical output),
+orders call argument moves topologically (Kahn) and breaks FP move cycles
+with a stage slot: raytracer 1.71× → ~1.5×, everything else unchanged.
+The remaining gap is spill traffic in the inlined `shade` body and clang's
+branchless `cmpltsd`+`andnpd` selects — allocation and if-conversion depth.
+
 ### 5.3 RV64 bare metal (QEMU virt)
 
 | Example | **CFabric compile** | GCC `-O2` | GCC `-O3` | Clang `-O2` | Clang `-O3` | **CFabric instr** | GCC `-O2` | GCC `-O3` | Clang `-O2` | Clang `-O3` | vs best |
