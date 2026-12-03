@@ -229,6 +229,17 @@ def main():
         if not ok:
             print(f"         out={math.stdout[:200]!r} err={math.stderr[:200]!r}")
             fails += 1
+
+        fp64 = run([CF, "--gpu=metal", "--gpu-run", "--gpu-arg=1", "-e",
+                    '#include <math.h>\nstatic volatile double a = 16777217.0, b = 2.0, tiny = 0x1p-1074; '
+                    'int k(int n) { double t = (a + (double)n - 16777216.0) * b; '
+                    'return t / b == 2.0 && sqrt(t) == 2.0 && tiny + tiny == 0x1p-1073 '
+                    '&& (int)(-t) == -4 && (float)(t * 0.125) == 0.5f; }'])
+        ok = fp64.returncode == 0 and fp64.stdout == "result=1\n"
+        print(f"  [{'PASS' if ok else 'FAIL'}] Metal preserves double precision and subnormals")
+        if not ok:
+            print(f"         out={fp64.stdout[:200]!r} err={fp64.stderr[:200]!r}")
+            fails += 1
     else:
         print("  [SKIP] Metal toolchain (xcrun) not available")
 
@@ -731,7 +742,7 @@ def main():
                 got = subprocess.run([exe, msl, "2", "3", "4", "5"], cwd=ROOT,
                                      capture_output=True, text=True, env=env, timeout=120)
                 ok = got.returncode == 0 and got.stdout.startswith("0 22 ")
-                print(f"  [{'PASS' if ok else 'FAIL'}] scalar f64 lowered to f32: fp_mac -> 22")
+                print(f"  [{'PASS' if ok else 'FAIL'}] software FP64: fp_mac -> 22")
                 if not ok:
                     print(f"         out={got.stdout[:200]!r} err={got.stderr[:200]!r}")
                     fails += 1

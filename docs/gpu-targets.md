@@ -100,9 +100,9 @@ and integer ops; FP and narrow loads are diagnosed there.
 
 Metal and HIP additionally lower device-side calls and recursion (an explicit
 frame stack in the per-thread region), indirect calls (function pointers encoded
-as core id + 1), 128-bit SIMD lanes, `POPCNT`/`CTZ`, and FP64 memory. Metal has
-no double, so FP64 is stored as raw IEEE bits and computed through FP32 lanes;
-HIP keeps native `double`. PTX still rejects calls, SIMD and FP memory with a
+as core id + 1), 128-bit SIMD lanes, leading and trailing zero counts, and FP64
+memory. Metal stores binary64 bits and uses software binary64 arithmetic. HIP
+uses native `double`. PTX still rejects calls, SIMD and FP memory with a
 diagnostic naming the op, node and core. Metal supports pointers to string
 literals in device code and supports `puts` in ordinary kernels. Bare-metal intrinsics remain
 unsupported everywhere.
@@ -288,10 +288,10 @@ from the same buffer (64 KiB stride per thread, sized by
 arrays and recursion work in the same kernel. `checksum_chain(16)` returns 1222
 and `fib(15)` returns 610 on both CPU and GPU.
 
-MSL has no `double`, so scalar FP64 values and FP64 memory are lowered to FP32
-with a documented precision loss. `fp_mac(2,3,4,5)` and `dot_f64` match the CPU
-on the exercise values. A missing `--gpu-kernel` name is a diagnostic rather
-than an empty module.
+Metal implements binary64 arithmetic, comparisons, square root, floor, and
+conversions with integer operations. This preserves double precision and handles
+subnormal values. Multiply-add performs two operations and rounds after each.
+The host argument and result slots keep their numeric `uint64_t` interface.
 
 ## Corpus survey
 
