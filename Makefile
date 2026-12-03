@@ -19,6 +19,8 @@ CORE_SRCS := src/runtime.c \
              src/bitstream_arm64.c \
              src/bitstream_x64.c \
              src/bitstream_rv64.c \
+             src/bitstream_xtensa.c \
+             src/xtensa_enc.c \
              src/bitstream_wasm.c \
              src/gpu_emitter.c \
              src/gpu_runtime.c \
@@ -27,6 +29,7 @@ CORE_SRCS := src/runtime.c \
              src/bm_arm64.c \
              src/bm_x64.c \
              src/bm_rv64.c \
+             src/bm_xtensa.c \
              src/verilog.c \
              src/netlist_dump.c
 
@@ -59,7 +62,7 @@ else
 endif
 
 .PHONY: all lib x64 clean test test-gpu test-par test-portable check asan size fuzz install uninstall \
-        test-xtensa-enc \
+        test-xtensa-enc test-xtensa-qemu \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
         bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-gpu-compile profile-gpu-compile specialize-gpu-compile bench-cpu-gpu-parallel bench-cpu-gpu-parallel-hip bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix bench-pi-digits \
         demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
@@ -171,6 +174,12 @@ golden-check:
 # install of `xtensa-esp-elf` to run it.
 test-xtensa-enc:
 	@python3 tests/test_xtensa_enc.py; rc=$$?; \
+	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
+# End-to-end ESP32/Xtensa images under QEMU's `sim` machine.  QEMU is not a
+# build dependency; without it (or before building) the test skips (77).
+test-xtensa-qemu: all
+	@python3 tests/test_xtensa_qemu.py; rc=$$?; \
 	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
 
 test-gpu: all

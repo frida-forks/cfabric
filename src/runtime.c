@@ -891,6 +891,8 @@ int cf_compile_pipeline(const char *src) {
             cf_bitstream_emit_arm64();
         } else if (g_cf.target_arch == ARCH_RV64) {
             cf_bitstream_emit_rv64();
+        } else if (g_cf.target_arch == ARCH_XTENSA) {
+            cf_bitstream_emit_xtensa();
         } else {
             cf_bitstream_emit_x64();
         }

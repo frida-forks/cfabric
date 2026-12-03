@@ -104,6 +104,7 @@ uint32_t xt_jx(unsigned s);
 uint32_t xt_callx0(unsigned s);
 uint32_t xt_ret(void);
 uint32_t xt_nop(void);
+uint32_t xt_nop_n(void);   /* 16-bit density nop (0xF03D) */
 uint32_t xt_isync(void);
 uint32_t xt_rsync(void);
 uint32_t xt_memw(void);
@@ -113,5 +114,8 @@ uint32_t xt_simcall(void);   /* QEMU/gdb simulator semihosting call */
 
 /* Append a 24-bit instruction little-endian at buf[*len], advancing *len. */
 void xt_put24(uint8_t *buf, uint32_t *len, uint32_t insn);
+
+/* Append a 16-bit density instruction little-endian at buf[*len]. */
+void xt_put16(uint8_t *buf, uint32_t *len, uint32_t insn);
 
 #endif /* CF_XTENSA_ENC_H */

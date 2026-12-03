@@ -8,14 +8,16 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Added
 
-- **ESP32 / Xtensa backend foundation (in progress)**: `ARCH_XTENSA`, an ILP32
-  data model (4-byte pointers, `long` and `size_t`; unsigned `char`), the
-  ESP32 target macros, and a call0 PnR partition (`a12..a15` pinned,
-  `a8..a11` combinational). `src/xtensa_enc.c` encodes the core integer ISA and
-  is validated byte-for-byte against Espressif's `xtensa-esp-elf-as`
-  (`make test-xtensa-enc`, 65/65). The emitter and ELF32 writer are the next
-  milestone; `--arch=xtensa` is not selectable yet. See
-  [`docs/xtensa-plan.md`](docs/xtensa-plan.md).
+- **ESP32 / Xtensa backend (integer subset)**: `ARCH_XTENSA`, an ILP32 data
+  model (4-byte pointers, `long` and `size_t`; unsigned `char`), the ESP32
+  target macros, a call0 PnR partition (`a12..a15` pinned, `a8..a11`
+  combinational), a direct encoder (`src/xtensa_enc.c`, 67/67 against
+  Espressif's `xtensa-esp-elf-as`), an integer emitter
+  (`src/bitstream_xtensa.c`) and an ELF32 bare-metal writer
+  (`src/bm_xtensa.c`). `--arch=xtensa --bare-metal -o firmware.elf` compiles
+  and boots under `qemu-system-xtensa -M sim` (`make test-xtensa-qemu`, 13/13).
+  Not yet: ESP-IDF / windowed ABI, floating point, 64-bit integers, global
+  initializers and libc. See [`docs/xtensa-plan.md`](docs/xtensa-plan.md).
 
 ### Fixed
 

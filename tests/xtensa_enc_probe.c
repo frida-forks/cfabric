@@ -66,12 +66,16 @@ int main(void) {
     T("callx0 a2",        xt_callx0(2));
     T("ret",              xt_ret());
     T("nop",              xt_nop());
+    T("nop.n",            xt_nop_n());
     T("isync",            xt_isync());
     T("rsync",            xt_rsync());
     T("memw",             xt_memw());
     T("dsync",            xt_dsync());
     T("esync",            xt_esync());
     T("simcall",          xt_simcall());
+    /* Backward CALL0: 20-bit signed field at bits 4..23.  Checked against a
+     * real backward call by the Python harness. */
+    T("call0 .Lfoo",      xt_call0(-52));
     /* Checked against a real literal pool by the Python harness. */
     T("l32r a2, .L1",     xt_l32r(2, -1));
     return 0;

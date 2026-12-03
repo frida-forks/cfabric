@@ -160,7 +160,7 @@ const GlobalInit *cf_global_initializers(uint32_t *count) {
  * Token & Type Utilities
  * ============================================================================ */
 static uint8_t type_to_mem_kind(CType t) {
-    if (t.ptr_depth > 0) return MEM_I64;
+    if (t.ptr_depth > 0) return cf_target_ilp32() ? MEM_U32 : MEM_I64;
     switch (t.base) {
     case TY_BOOL: case TY_U8: return MEM_U8;
     case TY_I8:   return MEM_I8;
@@ -874,7 +874,9 @@ static uint16_t emit_atomic(uint8_t op, CType type, uint16_t addr, uint16_t valu
 }
 
 static uint16_t atomic_addend(CType type, ExprVal delta, bool subtract) {
-    uint16_t step = coerce_wire(delta.wire, delta.type, type.ptr_depth ? make_type(TY_I64) : type);
+    uint16_t step = coerce_wire(delta.wire, delta.type, type.ptr_depth
+                                    ? make_type(cf_target_ilp32() ? TY_U32 : TY_I64)
+                                    : type);
     if (type.ptr_depth) {
         uint32_t stride = cf_type_size(cf_deref_type(type));
         if (stride != 1)
@@ -970,13 +972,15 @@ static void emit_struct_copy(uint16_t dst_addr, uint16_t src_addr, uint32_t byte
         emit_node(OP_MEM_BLOCK, 0, 0, dst_addr, src_addr, WIRE_NONE, (int32_t)bytes);
         return;
     }
+    uint32_t word = cf_target_ilp32() ? 4u : 8u;
     uint32_t off = 0;
-    while (off + 8 <= bytes) {
-        uint16_t v = emit_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(MEM_I64, 0),
+    while (off + word <= bytes) {
+        uint8_t mk = (word == 8u) ? MEM_I64 : MEM_U32;
+        uint16_t v = emit_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(mk, 0),
                                src_addr, WIRE_NONE, WIRE_NONE, (int32_t)off);
-        emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_I64, 0),
+        emit_node(OP_MEM_ST, 0, MEM_AUX(mk, 0),
                   dst_addr, WIRE_NONE, v, (int32_t)off);
-        off += 8;
+        off += word;
     }
     while (off + 4 <= bytes) {
         uint16_t v = emit_node(OP_MEM_LD, FLAG_PURE, MEM_AUX(MEM_U32, 0),
@@ -2953,9 +2957,11 @@ static void emit_zero_stack_bytes(uint32_t stack_off, uint32_t sz) {
     }
     uint16_t z = emit_const_int(0);
     uint32_t off = 0;
-    while (off + 8 <= sz) {
-        emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_I64, 0), base, WIRE_NONE, z, (int32_t)off);
-        off += 8;
+    if (!cf_target_ilp32()) {
+        while (off + 8 <= sz) {
+            emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_I64, 0), base, WIRE_NONE, z, (int32_t)off);
+            off += 8;
+        }
     }
     while (off + 4 <= sz) {
         emit_node(OP_MEM_ST, 0, MEM_AUX(MEM_I32, 0), base, WIRE_NONE, z, (int32_t)off);
@@ -3976,7 +3982,7 @@ static int par_get_extern_id(void) {
 }
 
 static uint8_t par_mem_kind(CType t) {
-    if (t.ptr_depth > 0 || t.is_array) return MEM_I64;
+    if (t.ptr_depth > 0 || t.is_array) return cf_target_ilp32() ? MEM_U32 : MEM_I64;
     switch (t.base) {
     case TY_F64: return MEM_F64;
     case TY_I8:  return MEM_I8;
@@ -6928,7 +6934,8 @@ no_address:
 }
 
 static void parse_glob_scalar_init(uint32_t off, CType ty) {
-    GlobalInit init = {.data_off = off, .mem_kind = MEM_I64};
+    uint8_t addr_mk = ((ty.fn_sig || ty.ptr_depth) && cf_target_ilp32()) ? MEM_U32 : MEM_I64;
+    GlobalInit init = {.data_off = off, .mem_kind = addr_mk};
     CType address_type = {0};
     if ((ty.fn_sig || ty.ptr_depth) && parse_static_address(&init, &address_type, false, false)) {
         record_global_initializer(init);

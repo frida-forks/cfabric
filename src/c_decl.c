@@ -717,6 +717,7 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
     if (out_is_static) *out_is_static = false;
 
     bool is_unsigned = false;
+    bool is_signed = false;
     int  long_cnt = 0;
     bool is_short = false, is_char = false;
     bool is_void = false, is_bool = false, is_float = false, is_double = false;
@@ -763,7 +764,7 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
         }
         if (named_type) break;
         if (k == TOK_KW_UNSIGNED) { is_unsigned = true; got_base = true; cf_token_pos++; continue; }
-        if (k == TOK_KW_SIGNED || k == TOK_KW_INT) { got_base = true; cf_token_pos++; continue; }
+        if (k == TOK_KW_SIGNED || k == TOK_KW_INT) { if (k == TOK_KW_SIGNED) is_signed = true; got_base = true; cf_token_pos++; continue; }
         if (k == TOK_KW_SHORT)    { is_short    = true; got_base = true; cf_token_pos++; continue; }
         if (k == TOK_KW_LONG)     { long_cnt++;         got_base = true; cf_token_pos++; continue; }
         if (k == TOK_KW_CHAR)     { is_char     = true; got_base = true; cf_token_pos++; continue; }
@@ -831,7 +832,7 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
     else if (is_bool)   res = make_type(TY_BOOL);
     else if (is_float)  res = make_type(TY_F32);
     else if (is_double) res = make_type(long_cnt && cf_uses_arm_quad() ? TY_F128 : TY_F64);
-    else if (is_char)   res = make_type((is_unsigned || cf_char_is_unsigned()) ? TY_U8 : TY_I8);
+    else if (is_char)   res = make_type((is_unsigned || (!is_signed && cf_char_is_unsigned())) ? TY_U8 : TY_I8);
     else if (is_short)  res = make_type(is_unsigned ? TY_U16 : TY_I16);
     else if (long_cnt >= 1) {
         /* LP64: `long` is 64-bit.  ILP32 (Xtensa): only `long long` is. */

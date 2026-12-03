@@ -72,6 +72,18 @@
 #define BM_RV64_STACK_TOP   0x81000000ULL
 #define BM_RV64_MAX_HARTS   8
 
+/* Xtensa bare-metal layout for QEMU `-M sim -cpu dc232b` (the known-good test
+ * vehicle).  Virtual RAM is the MMU window at 0xD0000000; the reset vector is
+ * ROM at 0xFE000000.  The ELF writer places a reset stub there that jumps to
+ * the entry stub at BM_XTENSA_CODE_BASE, followed by the emitted code. */
+#define BM_XTENSA_ROM_BASE   0xFE000000ULL
+#define BM_XTENSA_RAM_BASE   0xD0000000ULL
+#define BM_XTENSA_CODE_BASE  0xD0001000ULL  /* 32-byte entry stub */
+#define BM_XTENSA_CODE_START 0xD0001020ULL  /* emitted code + literal pools */
+#define BM_XTENSA_STR_BASE   0xD0080000ULL
+#define BM_XTENSA_DATA_BASE  0xD0100000ULL
+#define BM_XTENSA_STACK_TOP  0xD7FFFFF0ULL
+
 #define JIT_BUF_SIZE      4194304   /* 4 MB executable JIT fabric slab */
 #define DATA_ARENA_SIZE   67108864  /* 64 MB lazy-paged global/static data arena
                                      * (address space only: untouched pages are
@@ -984,6 +996,7 @@ bool     cf_arm64_write_macho(FILE *out);
 const GlobalInit *cf_global_initializers(uint32_t *count);
 void     cf_bitstream_emit_x64(void);
 void     cf_bitstream_emit_rv64(void);
+void     cf_bitstream_emit_xtensa(void);
 void     cf_bitstream_emit_wasm(void);
 /* GPU targets: emit PTX, HIP C or Metal Shading Language from the netlist. */
 /* The generated MSL parameter signals a buffer with a 32-bit byte count followed by text. */
@@ -1053,6 +1066,9 @@ void     cf_bm_x64_write_elf(const char *out_path, const uint8_t *code, uint32_t
 void     cf_bm_rv64_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
                               uint32_t entry_off, uint32_t init_off, bool has_init,
                               const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+void     cf_bm_xtensa_write_elf(const char *out_path, const uint8_t *code, uint32_t code_len,
+                                uint32_t entry_off, uint32_t init_off, bool has_init,
+                                const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
 void     cf_verilog_emit(int out_fd);
 
 /* Debug netlist dump (netlist_dump.c).  Shared by `--netlist` and by the

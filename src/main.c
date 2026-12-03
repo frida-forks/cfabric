@@ -36,6 +36,7 @@ extern char **environ;
 static const char *arch_label(int arch) {
     if (arch == ARCH_ARM64) return "ARM64";
     if (arch == ARCH_RV64)  return "RV64";
+    if (arch == ARCH_XTENSA) return "Xtensa/ESP32";
     if (arch == ARCH_CUDA)  return "CUDA/PTX";
     if (arch == ARCH_HIP)   return "HIP/ROCm";
     if (arch == ARCH_METAL) return "Metal/MSL";
@@ -85,6 +86,7 @@ static void print_usage(void) {
         "       cfabric [options] -e \"<c_code>\"\n"
         "Options:\n"
         "  --arch=arm64|x64|rv64|wasm  Target ISA (default: %s)\n"
+        "  --arch=xtensa           ESP32/S2/S3 (Xtensa LX6/LX7); requires --bare-metal\n"
         "  --gpu=cuda|hip|metal    Emit PTX, HIP C or MSL kernel source (in-process)\n"
         "  --gpu-dump=<path>       Write GPU source to a file (default: stdout or -o)\n"
         "  --gpu-run               Launch the emitted kernel in-process and print args[255]\n"
@@ -709,6 +711,10 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--arch=rv64") == 0 || strcmp(a, "--arch=riscv64") == 0 || strcmp(a, "--arch=riscv") == 0) {
             g_cf.target_arch = ARCH_RV64; continue;
         }
+        if (strcmp(a, "--arch=xtensa") == 0 || strcmp(a, "--arch=esp32") == 0 ||
+            strcmp(a, "--arch=esp32s2") == 0 || strcmp(a, "--arch=esp32s3") == 0) {
+            g_cf.target_arch = ARCH_XTENSA; continue;
+        }
         if (strcmp(a, "--arch=wasm") == 0 || strcmp(a, "--wasm") == 0) {
             g_cf.target_arch = ARCH_WASM; continue;
         }
@@ -836,6 +842,10 @@ int main(int argc, char **argv) {
 
     bool special_output = gpu_mode || g_cf.target_arch == ARCH_WASM ||
                           (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
+    /* The Xtensa backend currently emits a bare-metal image only; there is no
+     * hosted/object path and no in-process execution on a non-Xtensa host. */
+    if (g_cf.target_arch == ARCH_XTENSA && !(g_cf.cli_flags & CLI_BARE_METAL))
+        cf_die(0, "Xtensa requires --bare-metal -o <output.elf> (ESP32 image)");
     if (dependency_target && !dependency_scan) cf_die(0, "-MT requires -M");
     if (dependency_scan) {
         if (!input_arg || native_inputs || link_mode || special_output || out_path ||
@@ -1057,6 +1067,13 @@ int main(int argc, char **argv) {
                                  g_cf.cores[g_cf.main_core_id].jit_offset,
                                  init_off, g_cf.init_core_id >= 0,
                                  (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
+        } else if (g_cf.target_arch == ARCH_XTENSA) {
+            if (g_cf.main_core_id < 0) cf_die(0, "--bare-metal requires main() or kmain()");
+            uint32_t init_off = (g_cf.init_core_id >= 0) ? g_cf.cores[g_cf.init_core_id].jit_offset : 0u;
+            cf_bm_xtensa_write_elf(out_path, g_cf.jit_buf, g_cf.jit_len,
+                                   g_cf.cores[g_cf.main_core_id].jit_offset,
+                                   init_off, g_cf.init_core_id >= 0,
+                                   (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
         } else {
             if (g_cf.main_core_id < 0) cf_die(0, "--bare-metal requires main() or kmain()");
             cf_bm_x64_write_elf(out_path, g_cf.jit_buf, g_cf.jit_len,

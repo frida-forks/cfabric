@@ -80,6 +80,7 @@ def main():
         fails = 0
         total = 0
         l32r_want = None
+        bcall_want = None
         for line in out.stdout.splitlines():
             if not line.strip():
                 continue
@@ -88,6 +89,9 @@ def main():
             if text.startswith("l32r "):
                 l32r_want = want
                 continue
+            if text == "call0 .Lfoo":
+                bcall_want = want
+                continue
             got, err = assemble_one(td, text)
             total += 1
             if got is None:
@@ -95,6 +99,23 @@ def main():
                 fails += 1
             elif got != want:
                 print(f"FAIL {text!r}: cflash=0x{want:06x} asm=0x{got:06x}")
+                fails += 1
+
+        # Backward CALL0: 16 nops put .Lfoo at 0 and the call at 0x30.
+        src = os.path.join(td, "bcall.s")
+        obj = os.path.join(td, "bcall.o")
+        with open(src, "w") as f:
+            f.write("    .text\n    .align 4\n.Lfoo:\n")
+            f.write("    nop\n" * 16)
+            f.write("    call0 .Lfoo\n")
+        r = subprocess.run([AS, f"--dynconfig={DYNCONFIG}", "--no-transform",
+                            "-o", obj, src], capture_output=True, text=True)
+        if r.returncode == 0 and bcall_want is not None:
+            d = subprocess.run([OBJDUMP, "-d", obj], capture_output=True, text=True).stdout
+            m = re.search(r"^\s*[0-9a-f]+:\s+([0-9a-f]+)\s+call0", d, re.M)
+            total += 1
+            if not m or int(m.group(1), 16) != bcall_want:
+                print(f"FAIL backward call0: cflash=0x{bcall_want:06x} asm={m.group(1) if m else 'n/a'}")
                 fails += 1
 
         # L32R is PC-relative; check the derived formula against a real pool.

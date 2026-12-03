@@ -5,11 +5,13 @@
 Scope confirmed with the maintainer: **ESP32/S3 first**, **firmware**, **both
 delivery modes**, **both milestones** (QEMU-bootable ELF + real IDF object).
 
-> Status: **M0–M2 complete.** The 32-bit data model and `ARCH_XTENSA` plumbing
-> are in, the core instruction encoder is validated byte-for-byte against
-> `xtensa-esp-elf-as` (`make test-xtensa-enc`, 65/65), and the call0 PnR
-> partition is wired. The emitter (`bitstream_xtensa.c`) and the ELF32 writer
-> are the next milestone; `--arch=xtensa` is not user-selectable until they land.
+> Status: **M0–M4 complete for the 32-bit integer subset.**
+> `--arch=xtensa --bare-metal -o x.elf` compiles C and boots under
+> `qemu-system-xtensa -M sim` (`make test-xtensa-qemu`, 13/13). The encoder is
+> validated byte-for-byte against `xtensa-esp-elf-as`
+> (`make test-xtensa-enc`, 67/67). Not yet: ESP-IDF / windowed ABI (M5),
+> floating point, 64-bit integers, global initializers, libc/externs, atomics
+> and density instructions.
 
 ---
 
@@ -64,11 +66,16 @@ Key layouts (all confirmed against real bytes):
   (`l32i`=0x2, `s32i`=0x6, `l8ui`=0x0, `s8i`=0x4, `l16ui`=0x1, `l16si`=0x9, `s16i`=0x5)
 - **Branches (two-reg)**: `disp8` at bits 16..23, relative to `pc + 4`
 - **BEQZ/BNEZ**: `disp12` at bits 12..23 (wider than the two-register forms)
-- **J**: `imm18` in 4-byte units at bits 8..25; **CALL0**: `imm18` in bytes at bits 4..21
-- **L32R**: `(imm16 << 8) | (dest << 4) | 1`, target `((pc+3)&~3) + (imm16<<2)`
+- **J**: 16-bit signed displacement in 4-byte units at bits 8..23;
+  **CALL0**: 20-bit signed byte displacement at bits 4..23 (its top bits are
+  sign, not unused); **L32R**: `(imm16 << 8) | (dest << 4) | 1`,
+  target `((pc+3)&~3) + (imm16<<2)`
 - **SRL/SRA** encode the source in the `t` field (bits 4..7), unlike **SLL**
   (bits 8..11) — this was one of two real errors the oracle caught.
-- Shifts: `SSL`/`SSR`/`SSAI` write SAR, then `SLL`/`SRL`/`SRA`.
+- Shifts: `SSL` sets `SAR = 32 - s` for `SLL`; the immediate form is
+  `SSAI(32 - s)`. `SSR`/`SSAI(s)` set `SAR = s` for `SRL`/`SRA`. Pairing
+  `SSAI(s)` with `SLL` shifts by `32 - s`, which is what broke indexed stores
+  until the loop tests caught it.
 
 ## 3. Target plumbing (done)
 
@@ -96,32 +103,33 @@ Allocation now selected for `ARCH_XTENSA` in `src/pnr.c`:
 - inlining/LICM budgets and the SIMD and if-conversion gates in `src/opt.c`
   and `src/c_synth.c` now treat Xtensa like a small-register, no-SIMD target
 
-### M3 — emitter (`src/bitstream_xtensa.c`) — next
+### M3 — emitter (`src/bitstream_xtensa.c`) — **done (integer subset)**
 
-Port the RV64 lowering structure (it is already ISA-independent above the
-register names):
+Implemented and exercised by `tests/test_xtensa_qemu.py`:
 
-- prologue: `addi a1,a1,-frame; s32i a0,a1,frame-4; save used a12..a15`
-- epilogue: restore, `addi a1,a1,frame`, `ret`
-- literals/globals: `l32r` from a pool placed before `.text` (±128 KB reach)
-- calls: stage args in `a2..a7`, extras at `[sp+0..]`, `call0`
-- comparisons: `OP_BR_CMP` → `beq/bne/blt/bge/bltu/bgeu`; `OP_CMP` (0/1) →
-  branch + `movi`
-- shifts: `ssai`/`ssl`/`ssr` + `sll`/`srl`/`sra`
-- `OP_MUL`/`DIV`/`REM` → `mull`/`quos`/`quou`/`rems`/`remu`
-- reject `i64`, `float`, varargs, vectors and atomics with a clear diagnostic
-  until their milestones land (soft-float, register pairs, windowed ABI)
+- prologue/epilogue: `addi a1,a1,-frame`, save `a0` in non-leaf cores and used
+  `a12..a15`, restore and `ret`; parameters `<= 6` unpacked from `a2..a7`
+- literals: a per-core `l32r` pool placed **before** the code (±128 KB reach)
+- calls: stage args in `a2..a7`, `call0`/`callx0`, tail `j`
+- ALU/mul/div/rem, shifts (`SSL`/`SSR`/`SSAI`), compares (`beq/bne/blt/bge/
+  bltu/bgeu`, `beqz/bnez`), `OP_CMP` → `movi 1; b<cc>; movi 0`
+- loads/stores 8/16/32, indexed (`base + idx << scale`) and immediate offsets
+- Flip-Flops/spills, `OP_STACK_ADDR`/`GLOB_ADDR`/`STR_ADDR`/`CORE_ADDR`, `CLZ`
+  (`nsau`), sign/zero extension
+- Rejects, with a diagnostic: FP, `MEM_I64`, `>6` args, externs, varargs,
+  vectors, atomics, `OP_MUX` (if-conversion is disabled for this target).
 
-### M4 — ELF32 writer + QEMU harness (`src/bm_xtensa.c`)
+### M4 — ELF32 writer + QEMU harness (`src/bm_xtensa.c`) — **done**
 
-- ELF32 little-endian, `EM_XTENSA` (94), 2 PT_LOAD segments
-- `qemu-system-xtensa -M sim -kernel x.elf -semihosting`: the `sim` machine
-  loads an ELF and `simcall` (`0x005100`) is QEMU's semihosting hook; use it for
-  `write`/`exit` in the first differential harness
-- the ESP32's real flash/XIP map is **not** used by the first ELF; that comes
-  with the IDF object in M5
+- ELF32 little-endian, `EM_XTENSA` (94), `e_flags = 0x300` (call0 profile)
+- reset stub at `0xFE000000` (`j` over a literal, `l32r`, `jx`)
+- 32-byte entry stub at `0xD0001000`: sets `sp = 0xD7FFFFF0`, `callx0 main`,
+  moves the result to `a3`, `simcall(SYS_exit)`
+- code at `0xD0001020`, string pool `0xD0080000`, data arena `0xD0100000`
+- `qemu-system-xtensa -M sim -cpu dc232b -semihosting -monitor none -kernel`
+  runs the image; the process exit code is the C return value (mod 256)
 
-### M5 — ESP-IDF integration
+### M5 — ESP-IDF integration — next
 
 - emit **windowed-ABI** functions (`entry a1,N`, `call8/callx8`, `retw`) for IDF
 - ELF32 relocatable objects (`EM_XTENSA`, `e_flags` ILP32) + relocations
@@ -133,21 +141,34 @@ register names):
 ## 5. Verification strategy
 
 1. **Encoder**: `make test-xtensa-enc` — every instruction vs the Espressif
-   assembler (currently 65/65).
-2. **Execution**: `qemu-system-xtensa -M sim` + `simcall` for integer kernels;
-   `-M virt` (dc232b) for a second microarchitecture check.
-3. **ABI**: link a mixed C program against `xtensa-esp-elf-gcc` output under
-   call0 and, later, IDF.
-4. **Real silicon**: ESP32/S3 board via `espflash`, once M4/M5 land; the
-   Espressif QEMU fork (`esp32`/`esp32c3` machines) can fill the gap.
+   assembler (currently **67/67**).
+2. **Execution**: `make test-xtensa-qemu` — 13 C programs compiled to ELF32 and
+   booted under `qemu-system-xtensa -M sim`; the process exit code must match
+   the C return value. Covers constants, calls, recursion, loops, arrays
+   (indexed), char/short widths, shifts, `switch`, globals, local strings,
+   signed/unsigned compares and `?:`.
+3. **ABI / IDF**: the next milestone; link against ESP-IDF's newlib under the
+   windowed ABI.
+4. **Real silicon**: ESP32/S3 via `espflash`; the Espressif QEMU fork
+   (`esp32`/`esp32c3` machines) can fill the gap until then.
 
 ## 6. Known constraints / later work
 
 - **No FPU** on ESP32/S2/S3: `float`/`double` need soft-float callbacks.
-- **No 64-bit registers**: `int64_t`/`uint64_t` need register pairs or helpers.
+- **No 64-bit registers**: `int64_t`/`uint64_t` need pairs or helpers; the
+  emitter rejects `MEM_I64` for now.
+- **Global initializers**: nonzero/string globals generate an init core that the
+  ELF writer does not run yet (`has_init` is rejected). Zero-initialized globals
+  work (the loader zero-fills the data segment).
+- **No libc/externs**: there is no bare-metal libc yet, so `printf`/`malloc` and
+  any `OP_EXTERN_CALL` are rejected.
+- **`>6` integer arguments** are rejected (the caller-side stack-argument area is
+  not emitted yet).
 - **No density instructions yet**: fixed 24-bit stream simplifies branches and
   fixups; add `.n` forms later for code size.
 - **Windowed ABI** is required for ESP-IDF; call0 is the bare-metal bootstrap.
 - **Atomics**: LX6 has `S32C1I`; implement `OP_ATOMIC_*` after the integer core.
+- **Register file**: 4 pinned (`a12..a15`) + 4 combinational (`a8..a11`); the
+  inliner/LICM budgets are tuned conservatively for this small pool.
 - **ESP32 vs ESP32-S3**: same LX6/LX7 integer core for this subset; S3 adds
   vector instructions, out of scope until the base target works.

@@ -75,11 +75,11 @@ uint32_t xt_bnez(unsigned s, int disp12) {
     return (((uint32_t)disp12 & 0xFFFu) << 12) | ((s & 0xFu) << 8) | (0x5u << 4) | 0x6u;
 }
 
-uint32_t xt_j(int imm18_words) {
-    return (((uint32_t)imm18_words & 0x3FFFFu) << 8) | 0x6u;
+uint32_t xt_j(int imm16_words) {
+    return (((uint32_t)imm16_words & 0xFFFFu) << 8) | 0x6u;
 }
-uint32_t xt_call0(int imm18_bytes) {
-    return (((uint32_t)imm18_bytes & 0x3FFFFu) << 4) | 0x5u;
+uint32_t xt_call0(int imm20_bytes) {
+    return (((uint32_t)imm20_bytes & 0xFFFFFu) << 4) | 0x5u;
 }
 
 uint32_t xt_ssl(unsigned s)  { return (0x4u << 20) | (0x1u << 12) | ((s & 0xFu) << 8); }
@@ -105,6 +105,7 @@ uint32_t xt_jx(unsigned s)      { return (0xAu << 4) | ((s & 0xFu) << 8); }
 uint32_t xt_callx0(unsigned s)  { return (0xCu << 4) | ((s & 0xFu) << 8); }
 uint32_t xt_ret(void)     { return 0x000080u; }
 uint32_t xt_nop(void)     { return 0x0020F0u; }
+uint32_t xt_nop_n(void)   { return 0xF03Du; }
 uint32_t xt_isync(void)   { return 0x002000u; }
 uint32_t xt_rsync(void)   { return 0x002010u; }
 uint32_t xt_memw(void)    { return 0x0020C0u; }
@@ -116,4 +117,9 @@ void xt_put24(uint8_t *buf, uint32_t *len, uint32_t insn) {
     buf[(*len)++] = (uint8_t)(insn & 0xFFu);
     buf[(*len)++] = (uint8_t)((insn >> 8) & 0xFFu);
     buf[(*len)++] = (uint8_t)((insn >> 16) & 0xFFu);
+}
+
+void xt_put16(uint8_t *buf, uint32_t *len, uint32_t insn) {
+    buf[(*len)++] = (uint8_t)(insn & 0xFFu);
+    buf[(*len)++] = (uint8_t)((insn >> 8) & 0xFFu);
 }
