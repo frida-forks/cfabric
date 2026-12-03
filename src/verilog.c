@@ -29,14 +29,16 @@ static void v_printf(const char *fmt, ...) {
     int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
     if (n <= 0) return;
-    if (s_vlen + n >= (int)sizeof(s_vbuf)) v_flush();
-    if (n >= (int)sizeof(s_vbuf)) {
-        ssize_t r = write(s_vfd, tmp, (size_t)n);
-        (void)r;
-    } else {
-        memcpy(s_vbuf + s_vlen, tmp, (size_t)n);
-        s_vlen += n;
+    if ((size_t)n >= sizeof(tmp)) {
+        v_flush();
+        va_start(ap, fmt);
+        vdprintf(s_vfd, fmt, ap);
+        va_end(ap);
+        return;
     }
+    if (s_vlen + n >= (int)sizeof(s_vbuf)) v_flush();
+    memcpy(s_vbuf + s_vlen, tmp, (size_t)n);
+    s_vlen += n;
 }
 
 static const char *v_cc_op(uint8_t cc, bool *out_unsigned) {

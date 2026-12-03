@@ -174,7 +174,7 @@ static uint32_t s_cur_len, s_cur_cap;
 static uint8_t  s_sec[WASM_SEC_SIZE];
 static uint8_t  s_func[WASM_FUNC_SIZE];
 
-static void wasm_die(const char *msg) { cf_die(0, "wasm: %s", msg); }
+static __attribute__((noreturn)) void wasm_die(const char *msg) { cf_die(0, "wasm: %s", msg); }
 
 static void set_buf(uint8_t *buf, uint32_t cap) {
     s_cur = buf; s_cur_len = 0; s_cur_cap = cap;

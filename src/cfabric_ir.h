@@ -864,7 +864,7 @@ void     cf_link_sym_get(uint32_t i, char *name, size_t cap,
 void     cf_link_reloc_get(uint32_t i, uint32_t *patch_off, char *name, size_t cap);
 void    *cf_resolve_extern_quiet(const char *name);
 int64_t  cf_now_ns(void);
-void     cf_die(int line, const char *fmt, ...);
+void     cf_die(int line, const char *fmt, ...) __attribute__((noreturn));
 static inline uint32_t cf_new_label(int line) {
     if (g_cf.label_count >= MAX_LABELS) cf_die(line, "label table overflow");
     return g_cf.label_count++;

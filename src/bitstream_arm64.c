@@ -352,7 +352,7 @@ static void store_int_dst(const Node *n, uint32_t r) {
 }
 
 static uint32_t dst_fp_reg(const Node *n, uint32_t scratch_d) {
-    return (n->reg == REG_SPILLED) ? scratch_d : REG_FP_NUM(n->reg);
+    return (n->reg == REG_SPILLED) ? scratch_d : (uint32_t)REG_FP_NUM(n->reg);
 }
 
 static void store_fp_dst(const Node *n, uint32_t d) {

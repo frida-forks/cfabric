@@ -321,7 +321,8 @@ int cf_metal_launch(const char *source, uint64_t *args, unsigned nargs,
 
     /* Scalar [[thread_position_in_grid]] reads the X dimension only, so put
      * all workers there; a Y/Z grid would make every thread see tid == 0. */
-    unsigned total = blocks * threads ? blocks * threads : 1u;
+    unsigned total = blocks * threads;
+    if (total == 0) total = 1u;
     unsigned tg = (total % 256u == 0) ? 256u : 1u;
     MTLSize group = metal_size(tg, 1, 1);
     MTLSize count = metal_size(total, 1, 1);
@@ -442,7 +443,8 @@ int cf_metal_launch_batch(const char *source, const void *calls_v, int ncalls,
     if (!enc) { metal_error(NULL, "cannot create compute command encoder"); goto done; }
     OBJC(void (*)(void *, void *, void *))(enc, s_metal.get_sel("setComputePipelineState:"), pipeline);
 
-    unsigned total = blocks * threads ? blocks * threads : 1u;
+    unsigned total = blocks * threads;
+    if (total == 0) total = 1u;
     unsigned tg = (total % 256u == 0) ? 256u : 1u;
     MTLSize group = metal_size(tg, 1, 1);
     MTLSize count = metal_size(total, 1, 1);
