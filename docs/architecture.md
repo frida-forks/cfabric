@@ -49,8 +49,8 @@ The front end lowers two shapes that used to be the optimiser's problem:
 | `src/bitstream_arm64.c` | Direct 32-bit AArch64 encoder with native `d8..d31`/`s8..s31` FP ops, exact-width loads/stores, `madd`/`fmadd`/`csel`/`fcsel`, and Darwin stack-varargs / Linux AAPCS64 FFI. |
 | `src/bitstream_x64.c` | Direct SysV AMD64 encoder with `rbx, r12..r15` int Flip-Flops, leaf-core `xmm4..xmm11` FP Flip-Flops, `movapd` full-reg FP moves, `lea` shifted-adds, `cmovcc` MUX, conflict-free call staging, and `al = #xmm` varargs. |
 | `src/bitstream_rv64.c` | Direct RV64IMAFD (LP64D) encoder: R/I/S/B/U/J/R4 formats, `s1`/`s2..s11` + `fs0`/`fs2..fs11` Flip-Flops, `auipc`-relative literal & FP pools, SWAR `popcnt`/`ctz` (or single `cpop`/`ctz` under `--zbb`), and a fixed 3-region bare-metal memory map. |
-| `src/xtensa_enc.c` | Xtensa LX6/LX7 (ESP32 / ESP32-S2 / ESP32-S3) instruction encoder: 24-bit RRR/RRI8/branch/jump/call forms, SAR-based shifts, and `l32r` literals. Every helper is diff-tested against `xtensa-esp-elf-as` (`make test-xtensa-enc`, 67/67). |
-| `src/bitstream_xtensa.c` | Direct Xtensa (call0 ABI, ILP32) integer emitter: per-core `l32r` pools, frames, calls, ALU/shift/compare lowering, indexed 8/16/32-bit loads and stores. FP, 64-bit integers, externs, varargs and atomics are rejected until their milestones. |
+| `src/xtensa_enc.c` | Xtensa LX6/LX7 (ESP32 / ESP32-S2 / ESP32-S3) instruction encoder: 24-bit RRR/RRI8/branch/jump/call forms plus the 16-bit Code Density `.n` forms, SAR-based shifts, and `l32r` literals. Every helper is diff-tested against `xtensa-esp-elf-as` (`make test-xtensa-enc`, 89/89). |
+| `src/bitstream_xtensa.c` | Direct Xtensa (call0 ABI, ILP32) integer emitter: per-core `l32r` pools, frames, calls, ALU/shift/compare lowering, indexed 8/16/32-bit loads and stores. `--density` selects `.n` forms and a measured two-pass layout for forward short branches. FP, 64-bit integers, externs, varargs and atomics are rejected until their milestones. |
 | `src/bm_xtensa.c` | Bare-metal Xtensa ELF32 (`EM_XTENSA`, call0) with a reset-vector stub at `0xFE000000` and a `simcall` entry stub; boots under `qemu-system-xtensa -M sim` (`make test-xtensa-qemu`). |
 | `src/gpu_emitter.c` | Experimental GPU backend: PTX / HIP C kernel source for a documented netlist subset; structured-C lowering (switch dispatcher, frames, SIMD) shared by HIP and MSL; static 4 MiB text buffer. |
 | `src/gpu_runtime.c` | Experimental in-process GPU launcher: lazily `dlopen`ed CUDA driver / HIP runtime compilation, cached modules and host-mapped buffers, batch/resident and persistent dispatch, kernel launch. |
@@ -397,3 +397,32 @@ Two notes from getting there, both worth keeping:
   deterministic bad codegen; the shipped form of the fix is stable (25/25 twice,
   10/10 repeated runs), but a stage-2 result that looks wrong should be re-run
   before it is believed.
+
+---
+
+## 12. Code density
+
+`--density` asks each backend for its native compact encoding. It is opt-in and
+off by default, so the default output, the golden corpus and every ABI stay
+byte-identical.
+
+| Target | Mechanism | Notes |
+| :--- | :--- | :--- |
+| Xtensa ESP32 | 16-bit `.n` forms | `addi.n`, `movi.n`, `l32i.n`/`s32i.n`, `add.n`, `mov.n`, `ret.n`, `beqz.n`/`bnez.n`. The branches are **forward-only** (`target = pc + 4 + imm6`, `imm6 <= 63`), so the emitter lays each core out twice: the first pass measures label positions with 24-bit branches, the second shrinks the branches that fit and patches them through `XFIX_BR6`. |
+| x86-64 | shortest encodings | backward `rel8` (`EB`, `7x`), sign-extended `imm8` ALU forms (`83 /r ib`), and `sub/add rsp, imm8`. Forward branches stay `rel32`; there is no relaxation pass. |
+| RV64 | RVC (`C`) | not emitted yet. |
+| wasm | LEB128 compaction | not implemented yet; the encoder already emits minimal LEB128 for constants and indices. |
+| ARM64 | none | AArch64 has no 16-bit ISA (Thumb-2 is AArch32/M-profile). `--density` is accepted but currently a no-op. |
+| GPU / Verilog | not applicable | rejected with a diagnostic. |
+
+Measure the effect with `make density-report` (`tools/density_report.py`), which
+compiles a corpus with and without the flag and prints absolute and percentage
+changes per target. On the current tree: Xtensa instruction bytes shrink by
+about 22% on the QEMU kernel set and x86-64 by about 1% across
+`tests/programs` (the wins concentrate in branch-heavy and switch-heavy
+functions; e.g. `sudoku_dlx.c` drops 736 bytes).
+
+The Xtensa encoder's `.n` forms are checked byte-for-byte against
+`xtensa-esp-elf-as` (`make test-xtensa-enc`, 89/89), and both the default and
+`--density` images run under QEMU in `make test-xtensa-qemu` (18 programs × 2
+modes).

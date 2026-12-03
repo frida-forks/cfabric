@@ -106,6 +106,49 @@ uint32_t xt_callx0(unsigned s)  { return (0xCu << 4) | ((s & 0xFu) << 8); }
 uint32_t xt_ret(void)     { return 0x000080u; }
 uint32_t xt_nop(void)     { return 0x0020F0u; }
 uint32_t xt_nop_n(void)   { return 0xF03Du; }
+
+/* --- 16-bit density forms -------------------------------------------------
+ * Field layouts (little-endian instruction word):
+ *   ADDI.N  (r<<12)|(s<<8)|(imm<<4)|0xB     imm -1 encoded as 0, else 1..15
+ *   MOVI.N  (imm[3:0]<<12)|(r<<8)|(imm[6:4]<<4)|0xC
+ *   L32I.N  ((off/4)<<12)|(s<<8)|(r<<4)|0x8
+ *   S32I.N  same with 0x9
+ *   ADD.N   (r<<12)|(s<<8)|(t<<4)|0xA
+ *   MOV.N   (s<<8)|(r<<4)|0xD
+ *   BEQZ.N  (imm6[3:0]<<12)|(s<<8)|((8+imm6[5:4])<<4)|0xC
+ *   BNEZ.N  same, with bit 6 set (0xC+imm6[5:4])
+ */
+uint32_t xt_addi_n(unsigned r, unsigned s, int imm) {
+    unsigned n = (imm == -1) ? 0u : ((unsigned)imm & 0xFu);
+    return ((r & 0xFu) << 12) | ((s & 0xFu) << 8) | (n << 4) | 0xBu;
+}
+uint32_t xt_movi_n(unsigned r, int imm) {
+    uint32_t u = (uint32_t)imm & 0x7Fu;
+    return ((u & 0xFu) << 12) | ((r & 0xFu) << 8) |
+           (((u >> 4) & 0x7u) << 4) | 0xCu;
+}
+uint32_t xt_l32i_n(unsigned r, unsigned s, unsigned byte_off) {
+    return ((((byte_off / 4u) & 0xFu) << 12) | ((s & 0xFu) << 8) |
+            ((r & 0xFu) << 4) | 0x8u);
+}
+uint32_t xt_s32i_n(unsigned r, unsigned s, unsigned byte_off) {
+    return xt_l32i_n(r, s, byte_off) | 0x1u;
+}
+uint32_t xt_add_n(unsigned r, unsigned s, unsigned t) {
+    return ((r & 0xFu) << 12) | ((s & 0xFu) << 8) | ((t & 0xFu) << 4) | 0xAu;
+}
+uint32_t xt_mov_n(unsigned r, unsigned s) {
+    return ((s & 0xFu) << 8) | ((r & 0xFu) << 4) | 0xDu;
+}
+uint32_t xt_ret_n(void) { return 0xF00Du; }
+
+static uint32_t xt_brz_n(unsigned s, unsigned imm6, unsigned nz) {
+    unsigned hi = (imm6 >> 4) & 0x3u;
+    return ((imm6 & 0xFu) << 12) | ((s & 0xFu) << 8) |
+           ((8u + hi + (nz ? 4u : 0u)) << 4) | 0xCu;
+}
+uint32_t xt_beqz_n(unsigned s, unsigned imm6) { return xt_brz_n(s, imm6, 0); }
+uint32_t xt_bnez_n(unsigned s, unsigned imm6) { return xt_brz_n(s, imm6, 1); }
 uint32_t xt_isync(void)   { return 0x002000u; }
 uint32_t xt_rsync(void)   { return 0x002010u; }
 uint32_t xt_memw(void)    { return 0x0020C0u; }

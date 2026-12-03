@@ -63,7 +63,7 @@ endif
 
 .PHONY: all lib x64 clean test test-gpu test-par test-portable check asan size fuzz install uninstall \
         bench-gpu-objects \
-        test-xtensa-enc test-xtensa-qemu \
+        test-xtensa-enc test-xtensa-qemu density-report \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
         bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-gpu-compile profile-gpu-compile specialize-gpu-compile bench-cpu-gpu-parallel bench-cpu-gpu-parallel-hip bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix bench-pi-digits \
         demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
@@ -182,6 +182,10 @@ test-xtensa-enc:
 test-xtensa-qemu: all
 	@python3 tests/test_xtensa_qemu.py; rc=$$?; \
 	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
+# Before/after code size for every target that honours --density.
+density-report: all
+	@python3 tools/density_report.py
 
 test-gpu: all
 	python3 tests/test_gpu_targets.py

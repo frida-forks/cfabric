@@ -5,7 +5,8 @@
 
 #include <stdio.h>
 
-#define T(text, expr) printf("%s\t%06x\n", text, (unsigned)(expr))
+#define T(text, expr) printf("%s\t%06x\t3\n", text, (unsigned)(expr))
+#define N(text, expr) printf("%s\t%06x\t2\n", text, (unsigned)(expr))
 
 int main(void) {
     T("add a2, a3, a4",   xt_add(2, 3, 4));
@@ -66,7 +67,30 @@ int main(void) {
     T("callx0 a2",        xt_callx0(2));
     T("ret",              xt_ret());
     T("nop",              xt_nop());
-    T("nop.n",            xt_nop_n());
+    N("nop.n",            xt_nop_n());
+    /* 16-bit density forms; bounds are the assembler's, not ours. */
+    N("addi.n a2, a3, 1",  xt_addi_n(2, 3, 1));
+    N("addi.n a2, a3, 15", xt_addi_n(2, 3, 15));
+    N("addi.n a2, a3, -1", xt_addi_n(2, 3, -1));
+    N("addi.n a15, a14, 15", xt_addi_n(15, 14, 15));
+    N("movi.n a2, 0",      xt_movi_n(2, 0));
+    N("movi.n a2, 5",      xt_movi_n(2, 5));
+    N("movi.n a2, -32",    xt_movi_n(2, -32));
+    N("movi.n a2, 95",     xt_movi_n(2, 95));
+    N("movi.n a15, -1",    xt_movi_n(15, -1));
+    N("l32i.n a2, a3, 4",  xt_l32i_n(2, 3, 4));
+    N("l32i.n a15, a14, 60", xt_l32i_n(15, 14, 60));
+    N("s32i.n a2, a3, 4",  xt_s32i_n(2, 3, 4));
+    N("s32i.n a15, a14, 60", xt_s32i_n(15, 14, 60));
+    N("add.n a2, a3, a4",  xt_add_n(2, 3, 4));
+    N("add.n a15, a14, a13", xt_add_n(15, 14, 13));
+    N("mov.n a2, a3",      xt_mov_n(2, 3));
+    N("mov.n a15, a14",    xt_mov_n(15, 14));
+    N("ret.n",             xt_ret_n());
+    N("beqz.n a2, .+4",    xt_beqz_n(2, 0));
+    N("beqz.n a2, .+67",   xt_beqz_n(2, 63));
+    N("bnez.n a2, .+4",    xt_bnez_n(2, 0));
+    N("bnez.n a15, .+67",  xt_bnez_n(15, 63));
     T("isync",            xt_isync());
     T("rsync",            xt_rsync());
     T("memw",             xt_memw());

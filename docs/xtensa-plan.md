@@ -7,11 +7,13 @@ delivery modes**, **both milestones** (QEMU-bootable ELF + real IDF object).
 
 > Status: **M0–M4 complete for the 32-bit integer subset.**
 > `--arch=xtensa --bare-metal -o x.elf` compiles C and boots under
-> `qemu-system-xtensa -M sim` (`make test-xtensa-qemu`, 13/13). The encoder is
-> validated byte-for-byte against `xtensa-esp-elf-as`
-> (`make test-xtensa-enc`, 67/67). Not yet: ESP-IDF / windowed ABI (M5),
-> floating point, 64-bit integers, global initializers, libc/externs, atomics
-> and density instructions.
+> `qemu-system-xtensa -M sim` (`make test-xtensa-qemu`, 18 programs in both
+> default and `--density` modes). The encoder is validated byte-for-byte
+> against `xtensa-esp-elf-as` (`make test-xtensa-enc`, 89/89), including the
+> 16-bit density forms. `--density` cuts instruction bytes by roughly 22% on
+> the QEMU kernel set (`make density-report`). Not yet: ESP-IDF / windowed ABI
+> (M5), floating point, 64-bit integers, global initializers, libc/externs and
+> atomics.
 
 ---
 
@@ -26,7 +28,7 @@ front end:
 | Data model | **ILP32** — 4-byte pointers, `long`, `size_t`, `ptrdiff_t` |
 | `char` | **unsigned** (`__CHAR_UNSIGNED__`) |
 | Endianness | little (`__XTENSA_EL__`) |
-| Instructions | 24-bit base + optional 16-bit density (not emitted yet) |
+| Instructions | 24-bit base + optional 16-bit density (emitted under `--density`) |
 | Registers | 16 `a0..a15`; **no hardwired zero**, no condition codes |
 | Comparisons | no `eq`/`lt` result instructions — lower through branches |
 | ABI | **call0** first (simple), **windowed** later for ESP-IDF |
@@ -141,7 +143,7 @@ Implemented and exercised by `tests/test_xtensa_qemu.py`:
 ## 5. Verification strategy
 
 1. **Encoder**: `make test-xtensa-enc` — every instruction vs the Espressif
-   assembler (currently **67/67**).
+   assembler (currently **89/89**, including the 16-bit `.n` forms).
 2. **Execution**: `make test-xtensa-qemu` — 13 C programs compiled to ELF32 and
    booted under `qemu-system-xtensa -M sim`; the process exit code must match
    the C return value. Covers constants, calls, recursion, loops, arrays
@@ -164,8 +166,12 @@ Implemented and exercised by `tests/test_xtensa_qemu.py`:
   any `OP_EXTERN_CALL` are rejected.
 - **`>6` integer arguments** are rejected (the caller-side stack-argument area is
   not emitted yet).
-- **No density instructions yet**: fixed 24-bit stream simplifies branches and
-  fixups; add `.n` forms later for code size.
+- **Density branches are forward-only**: `beqz.n`/`bnez.n` encode an unsigned
+  6-bit displacement from `pc + 4`, so loop back-edges keep the 24-bit form.
+  The emitter measures each core once with 24-bit branches and then shrinks the
+  forward branches that fit; labels are 4-aligned, so those measured distances
+  are upper bounds. `--density` also uses `addi.n`/`movi.n`/`l32i.n`/`s32i.n`/
+  `add.n`/`mov.n`/`ret.n`.
 - **Windowed ABI** is required for ESP-IDF; call0 is the bare-metal bootstrap.
 - **Atomics**: LX6 has `S32C1I`; implement `OP_ATOMIC_*` after the integer core.
 - **Register file**: 4 pinned (`a12..a15`) + 4 combinational (`a8..a11`); the

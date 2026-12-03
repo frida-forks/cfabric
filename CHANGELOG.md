@@ -8,16 +8,24 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Added
 
+- **`--density` compact encodings**: an opt-in, per-target code-size mode.
+  Xtensa gains the 16-bit Code Density forms (`addi.n`, `movi.n`, `l32i.n`,
+  `s32i.n`, `add.n`, `mov.n`, `ret.n`, `nop.n`) plus forward `beqz.n`/`bnez.n`
+  selected by a measured two-pass layout (`XFIX_BR6`). x86-64 shortens backward
+  branches to `rel8`, uses sign-extended `imm8` ALU forms and `sub/add rsp,
+  imm8`. The default output is byte-identical; `make density-report` prints the
+  before/after for every target. The Xtensa encoder oracle now covers the
+  narrow forms byte-for-byte (`make test-xtensa-enc`, 89/89) and the QEMU
+  suite runs every program in both modes (`make test-xtensa-qemu`, 18 × 2).
 - **ESP32 / Xtensa backend (integer subset)**: `ARCH_XTENSA`, an ILP32 data
   model (4-byte pointers, `long` and `size_t`; unsigned `char`), the ESP32
   target macros, a call0 PnR partition (`a12..a15` pinned, `a8..a11`
-  combinational), a direct encoder (`src/xtensa_enc.c`, 67/67 against
-  Espressif's `xtensa-esp-elf-as`), an integer emitter
+  combinational), a direct encoder (`src/xtensa_enc.c`), an integer emitter
   (`src/bitstream_xtensa.c`) and an ELF32 bare-metal writer
   (`src/bm_xtensa.c`). `--arch=xtensa --bare-metal -o firmware.elf` compiles
-  and boots under `qemu-system-xtensa -M sim` (`make test-xtensa-qemu`, 13/13).
-  Not yet: ESP-IDF / windowed ABI, floating point, 64-bit integers, global
-  initializers and libc. See [`docs/xtensa-plan.md`](docs/xtensa-plan.md).
+  and boots under `qemu-system-xtensa -M sim`. Not yet: ESP-IDF / windowed ABI,
+  floating point, 64-bit integers, global initializers and libc. See
+  [`docs/xtensa-plan.md`](docs/xtensa-plan.md).
 
 ### Fixed
 

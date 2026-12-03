@@ -45,6 +45,7 @@ static uint32_t s_end = JIT_BUF_SIZE;
 static X64Fixup s_fixups[MAX_FIXUPS];
 static uint32_t s_fix_cnt;
 static uint32_t s_lbl_off[MAX_LABELS];
+static uint8_t  s_lbl_seen[MAX_LABELS];
 static uint64_t s_fp_pool[X64_FP_POOL_MAX];
 static uint32_t s_fp_pool_cnt;
 
@@ -99,6 +100,19 @@ static void add_xfix(uint32_t kind, uint32_t target_id) {
     s_fixups[s_fix_cnt].target_id = target_id;
     s_fix_cnt++;
     e32(0);
+}
+
+/* --density: emit a rel8 transfer when the target is already laid out and the
+ * displacement fits.  Only backward labels are known in this single pass; the
+ * displacement is relative to the end of the 2-byte instruction. */
+static bool try_rel8(uint8_t opcode, uint32_t lbl) {
+    if (!(g_cf.cli_flags & CLI_DENSITY) || !s_lbl_seen[lbl]) return false;
+    /* The 2-byte instruction is emitted next, so its end is s_off + 2. */
+    int32_t d = (int32_t)s_lbl_off[lbl] - (int32_t)(s_off + 2);
+    if (d < -128 || d > 127) return false;
+    eb(opcode);
+    eb((uint8_t)(int8_t)d);
+    return true;
 }
 
 static inline void rex(bool w, int r, int x, int b) {
@@ -648,7 +662,11 @@ static void emit_one_core_x64(IPCore *core) {
         rex(false, 0, 0, r); eb((uint8_t)(0x50 + (r & 7))); /* push r */
     }
     if (!frameless && s_sub_rsp > 0) {
-        rex(true, 0, 0, X_RSP); eb(0x81); modrm_rr(5, X_RSP); e32(s_sub_rsp); /* sub rsp, s_sub_rsp */
+        if (s_sub_rsp <= 127) {
+            rex(true, 0, 0, X_RSP); eb(0x83); modrm_rr(5, X_RSP); eb((uint8_t)s_sub_rsp);
+        } else {
+            rex(true, 0, 0, X_RSP); eb(0x81); modrm_rr(5, X_RSP); e32(s_sub_rsp); /* sub rsp, s_sub_rsp */
+        }
     }
 
     /* Tail-call re-entry lands right here (before parameter moves!) */
@@ -982,7 +1000,11 @@ static void emit_one_core_x64(IPCore *core) {
         case OP_CMP_IMM: {
             int rn = load_xint(n->in0, X_RAX);
             int rd = dst_xint(n, X_RAX);
-            rex(true, 0, 0, rn); eb(0x81); modrm_rr(7, rn); e32((uint32_t)n->imm);
+            if (n->imm >= -128 && n->imm <= 127) {
+                rex(true, 0, 0, rn); eb(0x83); modrm_rr(7, rn); eb((uint8_t)(int8_t)n->imm);
+            } else {
+                rex(true, 0, 0, rn); eb(0x81); modrm_rr(7, rn); e32((uint32_t)n->imm);
+            }
             eb(0x0F); eb((uint8_t)(0x90 + x64_int_cc(n->aux))); modrm_rr(0, X_RAX);
             rex(false, rd, 0, X_RAX); eb(0x0F); eb(0xB6); modrm_rr(rd, X_RAX);
             store_xint(n, rd);
@@ -1019,7 +1041,9 @@ static void emit_one_core_x64(IPCore *core) {
             int rd = dst_xint(n, X_RAX);
             uint64_t mask = (uint64_t)g_cf.consts[n->imm];
             x_mov_rr(rd, rn);
-            if (mask <= 0x7FFFFFFFULL) {
+            if (mask <= 0x7FULL) {
+                rex(true, 0, 0, rd); eb(0x83); modrm_rr(4, rd); eb((uint8_t)mask);
+            } else if (mask <= 0x7FFFFFFFULL) {
                 rex(true, 0, 0, rd); eb(0x81); modrm_rr(4, rd); e32((uint32_t)mask);
             } else {
                 x_mov_ri64(X_RDX, mask);
@@ -1114,7 +1138,11 @@ static void emit_one_core_x64(IPCore *core) {
             int rd = dst_xint(n, X_RAX);
             uint8_t cc = x64_int_cc(n->aux);
             if (rd == rc) { x_mov_rr(X_RCX, rc); rc = X_RCX; }
-            rex(true, 0, 0, rc); eb(0x81); modrm_rr(7, rc); e32((uint32_t)n->imm);
+            if (n->imm >= -128 && n->imm <= 127) {
+                rex(true, 0, 0, rc); eb(0x83); modrm_rr(7, rc); eb((uint8_t)(int8_t)n->imm);
+            } else {
+                rex(true, 0, 0, rc); eb(0x81); modrm_rr(7, rc); e32((uint32_t)n->imm);
+            }
             if (rd == rt) {
                 /* The true value already lives in the destination.  Keep it
                  * and select the false value on the opposite condition.  The
@@ -1501,10 +1529,13 @@ static void emit_one_core_x64(IPCore *core) {
                 while ((s_off & 15u) != 0) eb(0x90); /* nop */
             }
             s_lbl_off[n->imm] = s_off;
+            s_lbl_seen[n->imm] = 1;
             break;
         case OP_JMP:
-            eb(0xE9);
-            add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
+            if (!try_rel8(0xEB, (uint32_t)n->imm)) {
+                eb(0xE9);
+                add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
+            }
             break;
         case OP_JMP_IND: {
             int rn = load_xint(n->in0, X_RAX);
@@ -1514,8 +1545,10 @@ static void emit_one_core_x64(IPCore *core) {
         case OP_BRZ: case OP_BRNZ: {
             int rn = load_xint(n->in0, X_RAX);
             rex(true, rn, 0, rn); eb(0x85); modrm_rr(rn, rn); /* test rn, rn */
-            eb(0x0F); eb(op == OP_BRZ ? 0x84 : 0x85);         /* je / jne rel32 */
-            add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
+            if (!try_rel8(op == OP_BRZ ? 0x74 : 0x75, (uint32_t)n->imm)) {
+                eb(0x0F); eb(op == OP_BRZ ? 0x84 : 0x85);     /* je / jne rel32 */
+                add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
+            }
             break;
         }
         case OP_BR_CMP: {
@@ -1527,15 +1560,23 @@ static void emit_one_core_x64(IPCore *core) {
                 int rm = load_xint(n->in1, X_RDX);
                 rex(true, rm, 0, rn); eb(0x39); modrm_rr(rm, rn);
             }
-            eb(0x0F); eb((uint8_t)(0x80 + x64_int_cc(n->aux)));
-            add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
+            if (!try_rel8((uint8_t)(0x70 + x64_int_cc(n->aux)), (uint32_t)n->imm)) {
+                eb(0x0F); eb((uint8_t)(0x80 + x64_int_cc(n->aux)));
+                add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
+            }
             break;
         }
         case OP_BR_CMP_IMM: {
             int rn = load_xint(n->in0, X_RAX);
-            rex(true, 0, 0, rn); eb(0x81); modrm_rr(7, rn); e32((uint32_t)n->next);
-            eb(0x0F); eb((uint8_t)(0x80 + x64_int_cc(n->aux)));
-            add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
+            if (n->next <= 127u) {
+                rex(true, 0, 0, rn); eb(0x83); modrm_rr(7, rn); eb((uint8_t)n->next);
+            } else {
+                rex(true, 0, 0, rn); eb(0x81); modrm_rr(7, rn); e32((uint32_t)n->next);
+            }
+            if (!try_rel8((uint8_t)(0x70 + x64_int_cc(n->aux)), (uint32_t)n->imm)) {
+                eb(0x0F); eb((uint8_t)(0x80 + x64_int_cc(n->aux)));
+                add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
+            }
             break;
         }
         case OP_BR_FCMP: {
@@ -1548,8 +1589,10 @@ static void emit_one_core_x64(IPCore *core) {
                 int xm = load_xfp(n->in1, 1);
                 rex(false, xn, 0, xm); eb(0x0F); eb(0x2E); modrm_rr(xn, xm);
             }
-            eb(0x0F); eb((uint8_t)(0x80 + x64_fp_cc(n->aux)));
-            add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
+            if (!try_rel8((uint8_t)(0x70 + x64_fp_cc(n->aux)), (uint32_t)n->imm)) {
+                eb(0x0F); eb((uint8_t)(0x80 + x64_fp_cc(n->aux)));
+                add_xfix(XFIX_LBL_REL32, (uint32_t)n->imm);
+            }
             break;
         }
 
@@ -1794,8 +1837,13 @@ static void emit_one_core_x64(IPCore *core) {
 
     /* ---- Epilogue ---- */
     s_lbl_off[s_epi_lbl] = s_off;
+    s_lbl_seen[s_epi_lbl] = 1;
     if (!frameless && s_sub_rsp > 0) {
-        rex(true, 0, 0, X_RSP); eb(0x81); modrm_rr(0, X_RSP); e32(s_sub_rsp); /* add rsp, s_sub_rsp */
+        if (s_sub_rsp <= 127) {
+            rex(true, 0, 0, X_RSP); eb(0x83); modrm_rr(0, X_RSP); eb((uint8_t)s_sub_rsp);
+        } else {
+            rex(true, 0, 0, X_RSP); eb(0x81); modrm_rr(0, X_RSP); e32(s_sub_rsp); /* add rsp, s_sub_rsp */
+        }
     }
     for (int i = s_n_int_saved - 1; i >= 0; i--) {
         int r = s_saved_gprs[i];
@@ -1810,6 +1858,7 @@ void cf_bitstream_emit_x64(void) {
     s_end         = cf_jit_capacity();
     s_fix_cnt     = 0;
     s_fp_pool_cnt = 0;
+    memset(s_lbl_seen, 0, sizeof(s_lbl_seen));
 
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         if (!g_cf.cores[c].is_defined) continue;

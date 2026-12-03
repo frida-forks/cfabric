@@ -97,6 +97,7 @@ static void print_usage(void) {
         "  --gpu-kernel=<name>     Emit only that kernel function (skip host main)\n"
         "  --version              Print the CFabric version and host ISA\n"
         "  --zbb                  RV64: use Zbb (cpop/ctz) instead of SWAR sequences\n"
+        "  --density              Prefer compact encodings (Xtensa .n, x86 rel8/imm8)\n"
         "  --wasm-names           wasm: emit the \"name\" section (debug symbols)\n"
         "  --netlist              Print synthesized FPGA circuit netlist\n"
         "  --disasm               Dump emitted machine-code hex bitstream\n"
@@ -799,6 +800,10 @@ int main(int argc, char **argv) {
             g_cf.cli_flags |= CLI_ZBB;
             continue;
         }
+        if (strcmp(a, "--density") == 0) {
+            g_cf.cli_flags |= CLI_DENSITY;
+            continue;
+        }
         if (strcmp(a, "-o") == 0) {
             if (i + 1 >= argc) cf_die(0, "-o requires an output path");
             out_path = argv[++i];
@@ -866,6 +871,8 @@ int main(int argc, char **argv) {
 
     bool special_output = gpu_mode || g_cf.target_arch == ARCH_WASM ||
                           (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
+    if ((g_cf.cli_flags & CLI_DENSITY) && (gpu_mode || (g_cf.cli_flags & CLI_VERILOG)))
+        cf_die(0, "--density is not meaningful for GPU or Verilog output");
     /* The Xtensa backend currently emits a bare-metal image only; there is no
      * hosted/object path and no in-process execution on a non-Xtensa host. */
     if (g_cf.target_arch == ARCH_XTENSA && !(g_cf.cli_flags & CLI_BARE_METAL))
@@ -1104,9 +1111,9 @@ int main(int argc, char **argv) {
                                 (const uint8_t *)g_cf.str_pool, g_cf.str_used);
         }
         if (g_cf.cli_flags & CLI_DUMP_STATS) {
-            fprintf(stderr, "[CFabric Bare-Metal %s] compile=%.1f us | code=%u B | out=%s\n",
+            fprintf(stderr, "[CFabric Bare-Metal %s] compile=%.1f us | code=%u B | cores=%u | out=%s\n",
                     arch_label(g_cf.target_arch),
-                    (double)g_cf.compile_ns / 1000.0, g_cf.jit_len, out_path);
+                    (double)g_cf.compile_ns / 1000.0, g_cf.jit_len, g_cf.core_count, out_path);
         }
         return 0;
     }

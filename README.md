@@ -43,11 +43,18 @@ unavailable for wasm32, `--verilog`, `--bare-metal` and cross-target emission.
 
 **Experimental:** ESP32 / ESP32-S2 / ESP32-S3 (Xtensa LX6/LX7) firmware.
 `--arch=xtensa --bare-metal -o firmware.elf` compiles the 32-bit integer C
-subset and boots under QEMU (`make test-xtensa-qemu`, 13/13); the encoder is
-validated byte-for-byte against Espressif's `xtensa-esp-elf-as`
-(`make test-xtensa-enc`, 67/67). Not yet: ESP-IDF / windowed ABI, floating
-point, 64-bit integers, global initializers and libc. See
-[`docs/xtensa-plan.md`](docs/xtensa-plan.md).
+subset and boots under QEMU (`make test-xtensa-qemu`, 18 programs in both
+default and `--density` modes); the encoder is validated byte-for-byte against
+Espressif's `xtensa-esp-elf-as` (`make test-xtensa-enc`, 89/89). Not yet:
+ESP-IDF / windowed ABI, floating point, 64-bit integers, global initializers
+and libc. See [`docs/xtensa-plan.md`](docs/xtensa-plan.md).
+
+**Code size:** `--density` selects each target's compact encoding. Today that
+means Xtensa 16-bit `.n` forms (including forward short branches) and x86-64
+`rel8`/`imm8` forms; `make density-report` prints the before/after for every
+target. The default output is unchanged. See
+[`docs/architecture.md` §12](docs/architecture.md#12-code-density).
+
 
 `--parallel` is about the **program** being compiled. `--link --jobs N` is about
 the **compiler**: it compiles a multi-TU program's translation units in forked

@@ -105,6 +105,21 @@ uint32_t xt_callx0(unsigned s);
 uint32_t xt_ret(void);
 uint32_t xt_nop(void);
 uint32_t xt_nop_n(void);   /* 16-bit density nop (0xF03D) */
+
+/* --- 16-bit density forms (Code Density option) ----------------------------
+ * Encodings cross-checked against xtensa-esp-elf-as.  Narrow forms return a
+ * 16-bit word; write them with xt_put16().  Operand limits are enforced by the
+ * emitter, not by these helpers. */
+uint32_t xt_addi_n(unsigned r, unsigned s, int imm);   /* imm: -1 or 1..15 */
+uint32_t xt_movi_n(unsigned r, int imm);               /* imm: -32..95 */
+uint32_t xt_l32i_n(unsigned r, unsigned s, unsigned byte_off); /* 0,4,..,60 */
+uint32_t xt_s32i_n(unsigned r, unsigned s, unsigned byte_off);
+uint32_t xt_add_n(unsigned r, unsigned s, unsigned t);
+uint32_t xt_mov_n(unsigned r, unsigned s);
+uint32_t xt_ret_n(void);
+/* Forward-only short branches: target = pc + 4 + imm6, imm6 in 0..63. */
+uint32_t xt_beqz_n(unsigned s, unsigned imm6);
+uint32_t xt_bnez_n(unsigned s, unsigned imm6);
 uint32_t xt_isync(void);
 uint32_t xt_rsync(void);
 uint32_t xt_memw(void);

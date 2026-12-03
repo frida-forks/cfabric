@@ -38,12 +38,15 @@ enum {
     XFIX_L32R,       /* literal pool index */
     XFIX_BR8,        /* beq/bne/blt/... disp8 at bits 16..23 */
     XFIX_BR12,       /* beqz/bnez disp12 at bits 12..23 */
+    XFIX_BR6,        /* beqz.n/bnez.n forward imm6 at bits 12..15, 4..7 */
     XFIX_J_CORE,     /* J to a core's jit_offset */
 };
 
 static uint32_t s_off;
 static uint32_t s_end = JIT_BUF_SIZE;
 static uint32_t s_lbl[MAX_LABELS];
+static uint32_t s_measure_lbl[MAX_LABELS];
+static bool     s_measure;
 static uint32_t s_pool[XT_POOL_MAX];
 static uint32_t s_pool_cnt;
 static uint32_t s_pool_base;
@@ -77,6 +80,15 @@ static inline void put16(uint32_t insn) {
     xt_put16(g_cf.jit_buf, &s_off, insn);
 }
 
+/* --density: prefer the 16-bit Code Density form when one exists. */
+static inline bool dens(void) { return (g_cf.cli_flags & CLI_DENSITY) != 0; }
+
+/* Register move, using the 16-bit MOV.N when density is enabled. */
+static inline void put_move(uint32_t rd, uint32_t rs) {
+    if (dens()) put16(xt_mov_n(rd, rs));
+    else        put24(xt_mov(rd, rs));
+}
+
 static void add_fixup(uint8_t kind, uint32_t off, uint32_t target) {
     if (s_fix_cnt >= MAX_FIXUPS) cf_die(0, "Xtensa fixup table overflow");
     s_fix[s_fix_cnt++] = (XtFixup){off, kind, target};
@@ -102,6 +114,10 @@ static uint32_t pool_add(uint32_t value) {
 
 static void emit_li32(uint32_t rd, uint32_t value) {
     int32_t v = (int32_t)value;
+    if (dens() && v >= -32 && v <= 95) {
+        put16(xt_movi_n(rd, v));
+        return;
+    }
     if (v >= -2048 && v <= 2047) {
         put24(xt_movi(rd, v));
         return;
@@ -114,13 +130,18 @@ static void emit_li32(uint32_t rd, uint32_t value) {
 
 /* rd = rs +/- imm, using ADDI when it fits, else a materialised value. */
 static void emit_add_imm(uint32_t rd, uint32_t rs, int32_t imm) {
+    if (dens() && (imm == -1 || (imm >= 1 && imm <= 15))) {
+        put16(xt_addi_n(rd, rs, imm));
+        return;
+    }
     if (imm >= -128 && imm <= 127) {
         put24(xt_addi(rd, rs, imm));
         return;
     }
     uint32_t t = (rd == rs) ? XT_T1 : rd;
     emit_li32(t, (uint32_t)imm);
-    put24(xt_add(rd, rs, t));
+    if (dens()) put16(xt_add_n(rd, rs, t));
+    else        put24(xt_add(rd, rs, t));
 }
 static void emit_sub_imm(uint32_t rd, uint32_t rs, int32_t imm) {
     emit_add_imm(rd, rs, -imm);
@@ -131,7 +152,7 @@ static void emit_shift_imm(unsigned kind, uint32_t rd, uint32_t rs, unsigned sh)
      * SSAI writes SAR = imm; SLL shifts left by (32 - SAR), while SRL/SRA shift
      * right by SAR.  So a left shift by `sh` needs SSAI(32 - sh); a right shift
      * by `sh` needs SSAI(sh). */
-    if (sh == 0) { put24(xt_mov(rd, rs)); return; }
+    if (sh == 0) { put_move(rd, rs); return; }
     if (kind == 0) {
         put24(xt_ssai((32u - sh) & 31u));
         put24(xt_sll(rd, rs));
@@ -158,9 +179,11 @@ static uint32_t load_int_op(uint16_t w, uint32_t scratch) {
     }
     if (m->reg < 16u) return m->reg;
     if (m->reg == REG_SPILLED) {
-        if (s_spill_base + (uint32_t)m->next * 4u > 1020u)
+        uint32_t off = s_spill_base + (uint32_t)m->next * 4u;
+        if (off > 1020u)
             cf_die(0, "Xtensa: spill slot out of L32I range");
-        put24(xt_l32i(scratch, XT_SP, s_spill_base + (uint32_t)m->next * 4u));
+        if (dens() && off <= 60u) put16(xt_l32i_n(scratch, XT_SP, off));
+        else                      put24(xt_l32i(scratch, XT_SP, off));
         return scratch;
     }
     cf_die(0, "Xtensa: unallocated operand (op=%s reg=%u)", cf_op_name(m->op), m->reg);
@@ -169,11 +192,12 @@ static uint32_t load_int_op(uint16_t w, uint32_t scratch) {
 
 static void store_int_dst(const Node *n, uint32_t r) {
     if (n->reg < 16u) {
-        if (n->reg != r) put24(xt_mov(n->reg, r));
+        if (n->reg != r) put_move(n->reg, r);
     } else if (n->reg == REG_SPILLED) {
         uint32_t off = s_spill_base + (uint32_t)n->next * 4u;
         if (off > 1020u) cf_die(0, "Xtensa: spill slot out of S32I range");
-        put24(xt_s32i(r, XT_SP, off));
+        if (dens() && off <= 60u) put16(xt_s32i_n(r, XT_SP, off));
+        else                      put24(xt_s32i(r, XT_SP, off));
     }
 }
 
@@ -216,9 +240,15 @@ static void emit_prologue(IPCore *core) {
 
     if (s_frame) {
         emit_sub_imm(XT_SP, XT_SP, (int32_t)s_frame);
-        if (s_has_calls) put24(xt_s32i(XT_RA, XT_SP, s_ra_off));
-        for (int i = 0; i < s_saved_count; i++)
-            put24(xt_s32i(s_saved_callee[i], XT_SP, s_callee_base + (uint32_t)i * 4u));
+        if (s_has_calls) {
+            if (dens() && s_ra_off <= 60u) put16(xt_s32i_n(XT_RA, XT_SP, s_ra_off));
+            else                           put24(xt_s32i(XT_RA, XT_SP, s_ra_off));
+        }
+        for (int i = 0; i < s_saved_count; i++) {
+            uint32_t off = s_callee_base + (uint32_t)i * 4u;
+            if (dens() && off <= 60u) put16(xt_s32i_n(s_saved_callee[i], XT_SP, off));
+            else                      put24(xt_s32i(s_saved_callee[i], XT_SP, off));
+        }
     }
 
     /* Unpack incoming a2..a7 into the assigned Flip-Flops.  Stack parameters
@@ -227,21 +257,30 @@ static void emit_prologue(IPCore *core) {
         if (p >= 6u) cf_die(0, "Xtensa: more than 6 parameters are not implemented yet");
         uint8_t phys = core->slots[p].phys;
         if (phys == REG_SPILLED) {
-            put24(xt_s32i(XT_RET + p, XT_SP, s_extra_base + (uint32_t)core->slots[p].spill_idx * 4u));
+            uint32_t off = s_extra_base + (uint32_t)core->slots[p].spill_idx * 4u;
+            if (dens() && off <= 60u) put16(xt_s32i_n(XT_RET + p, XT_SP, off));
+            else                      put24(xt_s32i(XT_RET + p, XT_SP, off));
         } else if (phys != REG_NONE && phys != (uint8_t)(XT_RET + p)) {
-            put24(xt_mov(phys, XT_RET + p));
+            put_move(phys, XT_RET + p);
         }
     }
 }
 
 static void emit_epilogue(void) {
     if (s_frame) {
-        for (int i = 0; i < s_saved_count; i++)
-            put24(xt_l32i(s_saved_callee[i], XT_SP, s_callee_base + (uint32_t)i * 4u));
-        if (s_has_calls) put24(xt_l32i(XT_RA, XT_SP, s_ra_off));
+        for (int i = 0; i < s_saved_count; i++) {
+            uint32_t off = s_callee_base + (uint32_t)i * 4u;
+            if (dens() && off <= 60u) put16(xt_l32i_n(s_saved_callee[i], XT_SP, off));
+            else                      put24(xt_l32i(s_saved_callee[i], XT_SP, off));
+        }
+        if (s_has_calls) {
+            if (dens() && s_ra_off <= 60u) put16(xt_l32i_n(XT_RA, XT_SP, s_ra_off));
+            else                           put24(xt_l32i(XT_RA, XT_SP, s_ra_off));
+        }
         emit_add_imm(XT_SP, XT_SP, (int32_t)s_frame);
     }
-    put24(xt_ret());
+    if (dens()) put16(xt_ret_n());
+    else        put24(xt_ret());
 }
 
 /* --- Memory accesses ------------------------------------------------------ */
@@ -257,7 +296,8 @@ static void emit_mem_op(bool is_store, uint8_t kind, uint32_t value, uint32_t ba
             put24(xt_sll(XT_T2, idx));
             idx = XT_T2;
         }
-        put24(xt_add(XT_T2, base, idx));
+        if (dens()) put16(xt_add_n(XT_T2, base, idx));
+        else        put24(xt_add(XT_T2, base, idx));
         addr = XT_T2;
         off = 0;
     }
@@ -289,22 +329,20 @@ static void emit_mem_op(bool is_store, uint8_t kind, uint32_t value, uint32_t ba
     case MEM_I16: put24(is_store ? xt_s16i(value, addr, (unsigned)off)
                                  : xt_l16si(value, addr, (unsigned)off)); break;
     case MEM_I32: case MEM_U32:
-        put24(is_store ? xt_s32i(value, addr, (unsigned)off)
-                       : xt_l32i(value, addr, (unsigned)off)); break;
+        if (dens() && (unsigned)off <= 60u) {
+            put16(is_store ? xt_s32i_n(value, addr, (unsigned)off)
+                           : xt_l32i_n(value, addr, (unsigned)off));
+        } else {
+            put24(is_store ? xt_s32i(value, addr, (unsigned)off)
+                           : xt_l32i(value, addr, (unsigned)off));
+        }
+        break;
     }
     (void)width;
 }
 
 /* --- Per-core emission ---------------------------------------------------- */
-static void emit_one_core_xtensa(IPCore *core) {
-    uint32_t pool_base = s_off;
-    s_off += XT_POOL_BYTES;
-    s_pool_base = pool_base;
-    s_pool_cnt = 0;
-    s_fix_cnt = 0;
-    s_argc = 0;
-
-    core->jit_offset = s_off;
+static void emit_core_code(IPCore *core) {
     emit_prologue(core);
     core->body_offset = s_off;
 
@@ -327,7 +365,7 @@ static void emit_one_core_xtensa(IPCore *core) {
         case OP_COPY: {
             uint32_t rd = dst_int_reg(n, XT_T0);
             uint32_t rs = load_int_op(n->in0, rd == XT_T0 ? XT_T1 : XT_T0);
-            if (rd != rs) put24(xt_mov(rd, rs));
+            if (rd != rs) put_move(rd, rs);
             store_int_dst(n, rd);
             break;
         }
@@ -338,7 +376,8 @@ static void emit_one_core_xtensa(IPCore *core) {
             uint32_t a = load_int_op(n->in0, rd == XT_T0 ? XT_T1 : XT_T0);
             uint32_t b = load_int_op(n->in1, (a == XT_T2 || rd == XT_T2) ? XT_T1 : XT_T2);
             switch (op) {
-            case OP_ADD: put24(xt_add(rd, a, b)); break;
+            case OP_ADD: if (dens()) put16(xt_add_n(rd, a, b));
+                         else        put24(xt_add(rd, a, b)); break;
             case OP_SUB: put24(xt_sub(rd, a, b)); break;
             case OP_AND: put24(xt_and(rd, a, b)); break;
             case OP_OR:  put24(xt_or(rd, a, b));  break;
@@ -449,16 +488,16 @@ static void emit_one_core_xtensa(IPCore *core) {
         case OP_SXTW: case OP_UXTW: {
             uint32_t rd = dst_int_reg(n, XT_T0);
             uint32_t rs = load_int_op(n->in0, rd == XT_T0 ? XT_T1 : XT_T0);
-            if (rd != rs) put24(xt_mov(rd, rs));
+            if (rd != rs) put_move(rd, rs);
             store_int_dst(n, rd);
             break;
         }
         case OP_LNOT: {
             uint32_t rd = dst_int_reg(n, XT_T0);
             uint32_t rs = load_int_op(n->in0, XT_T1);
-            put24(xt_movi(rd, 1));
-            put24(xt_bnez(rs, 2));       /* nonzero: skip the movi 0 */
-            put24(xt_movi(rd, 0));
+            emit_li32(rd, 1);
+            put24(xt_bnez(rs, dens() ? 1 : 2)); /* nonzero: skip the zero */
+            emit_li32(rd, 0);
             store_int_dst(n, rd);
             break;
         }
@@ -469,9 +508,9 @@ static void emit_one_core_xtensa(IPCore *core) {
             uint32_t b;
             if (op == OP_CMP_IMM) { emit_li32(XT_T2, (uint32_t)(int32_t)n->next); b = XT_T2; }
             else                  b = load_int_op(n->in1, XT_T2);
-            put24(xt_movi(rd, 1));
-            emit_branch_cc(n->aux, a, b, 2);   /* true: skip movi 0 */
-            put24(xt_movi(rd, 0));
+            emit_li32(rd, 1);
+            emit_branch_cc(n->aux, a, b, dens() ? 1 : 2); /* true: skip the zero */
+            emit_li32(rd, 0);
             store_int_dst(n, rd);
             break;
         }
@@ -482,9 +521,11 @@ static void emit_one_core_xtensa(IPCore *core) {
             uint32_t rd = dst_int_reg(n, XT_T0);
             if (!(n->flags & FLAG_PINNED)) {
                 if (phys != REG_SPILLED && phys != REG_NONE) {
-                    if (rd != phys) put24(xt_mov(rd, phys));
+                    if (rd != phys) put_move(rd, phys);
                 } else if (phys == REG_SPILLED) {
-                    put24(xt_l32i(rd, XT_SP, s_extra_base + (uint32_t)core->slots[slot].spill_idx * 4u));
+                    uint32_t off = s_extra_base + (uint32_t)core->slots[slot].spill_idx * 4u;
+                    if (dens() && off <= 60u) put16(xt_l32i_n(rd, XT_SP, off));
+                    else                      put24(xt_l32i(rd, XT_SP, off));
                 }
             }
             store_int_dst(n, rd);
@@ -495,9 +536,11 @@ static void emit_one_core_xtensa(IPCore *core) {
             uint32_t rs = load_int_op(n->in0, XT_T0);
             uint8_t phys = core->slots[slot].phys;
             if (phys != REG_SPILLED && phys != REG_NONE) {
-                if (rs != phys) put24(xt_mov(phys, rs));
+                if (rs != phys) put_move(phys, rs);
             } else if (phys == REG_SPILLED) {
-                put24(xt_s32i(rs, XT_SP, s_extra_base + (uint32_t)core->slots[slot].spill_idx * 4u));
+                uint32_t off = s_extra_base + (uint32_t)core->slots[slot].spill_idx * 4u;
+                if (dens() && off <= 60u) put16(xt_s32i_n(rs, XT_SP, off));
+                else                      put24(xt_s32i(rs, XT_SP, off));
             }
             break;
         }
@@ -558,6 +601,19 @@ static void emit_one_core_xtensa(IPCore *core) {
         }
         case OP_BRZ: case OP_BRNZ: {
             uint32_t rs = load_int_op(n->in0, XT_T0);
+            if (!s_measure && dens()) {
+                /* BEQZ.N/BNEZ.N are forward-only: target = pc + 4 + imm6. */
+                /* The final target can sit up to 3 bytes further away than the
+                 * measured one: 4-byte label alignment can absorb shrinkage
+                 * between the branch and its target.  Keep a 3-byte margin. */
+                int32_t rel = (int32_t)s_measure_lbl[n->imm] - (int32_t)(s_off + 4u);
+                if (rel >= 0 && rel <= 60) {
+                    uint32_t off = s_off;
+                    put16(op == OP_BRZ ? xt_beqz_n(rs, 0) : xt_bnez_n(rs, 0));
+                    add_fixup(XFIX_BR6, off, (uint32_t)n->imm);
+                    break;
+                }
+            }
             uint32_t off = s_off;
             put24(op == OP_BRZ ? xt_beqz(rs, 0) : xt_bnez(rs, 0));
             add_fixup(XFIX_BR12, off, (uint32_t)n->imm);
@@ -593,7 +649,7 @@ static void emit_one_core_xtensa(IPCore *core) {
                     cf_die(0, "Xtensa: more than 6 call arguments are not implemented yet");
                 uint32_t dst = XT_RET + s_args[k].idx;
                 uint32_t src = load_int_op(s_args[k].wire, XT_T1);
-                if (src != dst) put24(xt_mov(dst, src));
+                if (src != dst) put_move(dst, src);
             }
             s_argc = 0;
             align4();
@@ -609,7 +665,7 @@ static void emit_one_core_xtensa(IPCore *core) {
                     cf_die(0, "Xtensa: more than 6 call arguments are not implemented yet");
                 uint32_t dst = XT_RET + s_args[k].idx;
                 uint32_t src = load_int_op(s_args[k].wire, XT_T1);
-                if (src != dst) put24(xt_mov(dst, src));
+                if (src != dst) put_move(dst, src);
             }
             s_argc = 0;
             uint32_t fn = load_int_op(n->in0, XT_T2);
@@ -621,7 +677,7 @@ static void emit_one_core_xtensa(IPCore *core) {
         case OP_RET:
             if (n->in0 != WIRE_NONE) {
                 uint32_t r = load_int_op(n->in0, XT_T0);
-                if (r != XT_RET) put24(xt_mov(XT_RET, r));
+                if (r != XT_RET) put_move(XT_RET, r);
             }
             emit_epilogue();
             break;
@@ -636,6 +692,33 @@ static void emit_one_core_xtensa(IPCore *core) {
             cf_die(0, "Xtensa: op %s is not implemented yet", cf_op_name(op));
         }
     }
+}
+
+static void emit_one_core_xtensa(IPCore *core) {
+    uint32_t pool_base = s_off;
+    s_off += XT_POOL_BYTES;
+    s_pool_base = pool_base;
+    core->jit_offset = s_off;
+
+    s_pool_cnt = 0;
+    s_fix_cnt = 0;
+    s_argc = 0;
+    s_measure = false;
+    if (dens()) {
+        /* Layout pass: emit with 24-bit branches so the branch fixups are
+         * never needed, then remember where every label landed.  Later passes
+         * only shrink instructions, and labels are 4-aligned, so a forward
+         * distance measured here is an upper bound for the final code. */
+        s_measure = true;
+        emit_core_code(core);
+        memcpy(s_measure_lbl, s_lbl, sizeof(s_measure_lbl));
+        s_off = core->jit_offset;
+        s_pool_cnt = 0;
+        s_fix_cnt = 0;
+        s_argc = 0;
+        s_measure = false;
+    }
+    emit_core_code(core);
 
     /* Materialise this core's literal pool. */
     for (uint32_t i = 0; i < s_pool_cnt; i++) {
@@ -651,6 +734,21 @@ static void emit_one_core_xtensa(IPCore *core) {
     /* Patch relative fixups now that this core's labels are known. */
     for (uint32_t f = 0; f < s_fix_cnt; f++) {
         uint32_t off = s_fix[f].off;
+        if (s_fix[f].kind == XFIX_BR6) {
+            /* 16-bit density branch: rewrite only two bytes. */
+            uint32_t w16 = (uint32_t)g_cf.jit_buf[off] |
+                           ((uint32_t)g_cf.jit_buf[off + 1] << 8);
+            unsigned s = (w16 >> 8) & 0xFu;
+            bool nz = (w16 & 0x40u) != 0;
+            int32_t rel = (int32_t)s_lbl[s_fix[f].target] - (int32_t)(off + 4u);
+            if (rel < 0 || rel > 63)
+                cf_die(0, "Xtensa: density branch out of range (%d)", rel);
+            uint32_t insn = nz ? xt_bnez_n(s, (unsigned)rel)
+                               : xt_beqz_n(s, (unsigned)rel);
+            g_cf.jit_buf[off + 0] = (uint8_t)(insn & 0xFFu);
+            g_cf.jit_buf[off + 1] = (uint8_t)((insn >> 8) & 0xFFu);
+            continue;
+        }
         uint32_t word = (uint32_t)g_cf.jit_buf[off] |
                         ((uint32_t)g_cf.jit_buf[off + 1] << 8) |
                         ((uint32_t)g_cf.jit_buf[off + 2] << 16);
@@ -712,6 +810,8 @@ void cf_bitstream_emit_xtensa(void) {
     s_off = 0;
     s_end = cf_jit_capacity();
     memset((void *)s_lbl, 0, sizeof(s_lbl));
+    memset((void *)s_measure_lbl, 0, sizeof(s_measure_lbl));
+    s_measure = false;
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
         if (cf_core_has_body(core)) emit_one_core_xtensa(core);

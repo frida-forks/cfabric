@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CF = os.path.join(ROOT, "cfabric")
@@ -47,12 +48,34 @@ CASES = [
                " return r;}", 33),
     ("global", "int g[4]; int main(void){g[0]=1; g[1]=2; return g[0]+g[1];}", 3),
     ("local_str", "int main(void){char *s=\"hello\"; return s[1];}", 101),
+    # A data-arena load is opaque to the optimizer, so this keeps a real
+    # forward beqz (and exercises the 16-bit density branch).
+    ("fwd_branch", "int main(void){int v=*(volatile int*)0xD0100000;"
+                   " int r=2; if(v) r=1; return r;}", 2),
 ]
 
 
 def skip(msg):
     print(f"SKIP: {msg}")
     sys.exit(77)
+
+
+def run_qemu(elf):
+    """Boot the image.  `-M sim` occasionally dies by signal on the host (a QEMU
+    bug, not a guest failure); retry those once so the suite stays meaningful."""
+    for attempt in range(2):
+        try:
+            q = subprocess.run([QEMU, "-M", "sim", "-cpu", "dc232b",
+                                "-semihosting", "-monitor", "none",
+                                "-kernel", elf],
+                               capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            return None, "timeout"
+        if q.returncode >= 0:
+            return q, q.returncode & 0xFF
+        if attempt == 0:
+            time.sleep(0.2)
+    return q, "qemu crash (-%d)" % (-q.returncode)
 
 
 def main():
@@ -63,37 +86,32 @@ def main():
 
     with tempfile.TemporaryDirectory() as td:
         fails = 0
-        for name, src, want in CASES:
-            elf = os.path.join(td, name + ".elf")
-            r = subprocess.run([CF, "--arch=xtensa", "--bare-metal", "-o", elf, "-e", src],
-                               capture_output=True, text=True)
-            if r.returncode != 0:
-                print(f"FAIL {name}: compile error: {r.stderr.strip()[:300]}")
-                fails += 1
-                continue
-            try:
-                q = subprocess.run([QEMU, "-M", "sim", "-cpu", "dc232b",
-                                    "-semihosting", "-monitor", "none",
-                                    "-kernel", elf],
-                                   capture_output=True, text=True, timeout=10)
-            except subprocess.TimeoutExpired:
-                q = None
-                got = "timeout"
-            if q is not None:
-                # QEMU's simcall SYS_exit calls exit(a3); the shell sees code & 0xFF.
-                got = q.returncode & 0xFF
-            if got != want:
-                print(f"FAIL {name}: got {got}, want {want}")
-                if q is not None and q.stderr:
-                    print(q.stderr.strip()[:300])
-                fails += 1
-            else:
-                print(f"ok   {name}: {got}")
+        total = 0
+        for suffix, extra in (("", []), ("/density", ["--density"])):
+            for name, src, want in CASES:
+                total += 1
+                label = name + suffix
+                elf = os.path.join(td, name + suffix.replace("/", "_") + ".elf")
+                r = subprocess.run([CF, "--arch=xtensa", "--bare-metal"] + extra +
+                                   ["-o", elf, "-e", src],
+                                   capture_output=True, text=True)
+                if r.returncode != 0:
+                    print(f"FAIL {label}: compile error: {r.stderr.strip()[:300]}")
+                    fails += 1
+                    continue
+                q, got = run_qemu(elf)
+                if got != want:
+                    print(f"FAIL {label}: got {got}, want {want}")
+                    if q is not None and q.stderr:
+                        print(q.stderr.strip()[:300])
+                    fails += 1
+                else:
+                    print(f"ok   {label}: {got}")
 
         if fails:
-            print(f"\n{fails}/{len(CASES)} ESP32/Xtensa tests failed")
+            print(f"\n{fails}/{total} ESP32/Xtensa tests failed")
             return 1
-        print(f"\nOK: {len(CASES)}/{len(CASES)} ESP32/Xtensa tests passed")
+        print(f"\nOK: {total}/{total} ESP32/Xtensa tests passed")
         return 0
 
 

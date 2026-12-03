@@ -138,6 +138,7 @@
 #define CLI_GPU_AUTOLOOP  (1u << 16)  /* rewrite counted loops as GPU threads */
 #define CLI_GPU_KERNEL    (1u << 17)  /* emit only the named kernel core */
 #define CLI_GPU_SERIAL_LOOP (1u << 18) /* auto-loop declined the source */
+#define CLI_DENSITY       (1u << 19) /* prefer compact instruction encodings (per-target) */
 
 /* ============================================================================
  * Token Struct (16 bytes)

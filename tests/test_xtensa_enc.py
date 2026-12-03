@@ -47,7 +47,7 @@ def build_probe(td):
 
 
 def assemble_one(td, text):
-    """Assemble a single instruction and return its 24-bit word."""
+    """Assemble a single instruction; return (word, hex-bytes, error)."""
     src = os.path.join(td, "one.s")
     obj = os.path.join(td, "one.o")
     with open(src, "w") as f:
@@ -58,13 +58,12 @@ def assemble_one(td, text):
     r = subprocess.run([AS, f"--dynconfig={DYNCONFIG}", "--no-transform",
                         "-o", obj, src], capture_output=True, text=True)
     if r.returncode != 0:
-        return None, r.stderr.strip()
+        return None, None, r.stderr.strip()
     d = subprocess.run([OBJDUMP, "-d", obj], capture_output=True, text=True).stdout
-    words = [int(m.group(1), 16)
-             for m in re.finditer(r"^\s*[0-9a-f]+:\s+([0-9a-f]+)\s", d, re.M)]
-    if not words:
-        return None, "no instruction decoded"
-    return words[0], None
+    m = re.search(r"^\s*[0-9a-f]+:\s+([0-9a-f]+)\s", d, re.M)
+    if not m:
+        return None, None, "no instruction decoded"
+    return int(m.group(1), 16), m.group(1), None
 
 
 def main():
@@ -84,21 +83,25 @@ def main():
         for line in out.stdout.splitlines():
             if not line.strip():
                 continue
-            text, want_s = line.split("\t")
+            text, want_s, width_s = line.split("\t")
             want = int(want_s, 16)
+            width = int(width_s)
             if text.startswith("l32r "):
                 l32r_want = want
                 continue
             if text == "call0 .Lfoo":
                 bcall_want = want
                 continue
-            got, err = assemble_one(td, text)
+            got, got_hex, err = assemble_one(td, text)
             total += 1
             if got is None:
                 print(f"FAIL {text!r}: assembler rejected it: {err}")
                 fails += 1
             elif got != want:
-                print(f"FAIL {text!r}: cflash=0x{want:06x} asm=0x{got:06x}")
+                print(f"FAIL {text!r}: cfabric=0x{want:06x} asm=0x{got:06x}")
+                fails += 1
+            elif len(got_hex) != width * 2:
+                print(f"FAIL {text!r}: expected {width}-byte encoding, got {len(got_hex)//2} (0x{got:06x})")
                 fails += 1
 
         # Backward CALL0: 16 nops put .Lfoo at 0 and the call at 0x30.
