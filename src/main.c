@@ -97,7 +97,7 @@ static void print_usage(void) {
         "  --gpu-kernel=<name>     Emit only that kernel function (skip host main)\n"
         "  --version              Print the CFabric version and host ISA\n"
         "  --zbb                  RV64: use Zbb (cpop/ctz) instead of SWAR sequences\n"
-        "  --density              Prefer compact encodings (Xtensa .n, x86 rel8/imm8)\n"
+        "  --density              Prefer compact encodings (Xtensa .n, RV64 RVC, x86 rel8/imm8)\n"
         "  --wasm-names           wasm: emit the \"name\" section (debug symbols)\n"
         "  --netlist              Print synthesized FPGA circuit netlist\n"
         "  --disasm               Dump emitted machine-code hex bitstream\n"

@@ -11,12 +11,16 @@ All notable changes to CFabric are recorded here. The format follows
 - **`--density` compact encodings**: an opt-in, per-target code-size mode.
   Xtensa gains the 16-bit Code Density forms (`addi.n`, `movi.n`, `l32i.n`,
   `s32i.n`, `add.n`, `mov.n`, `ret.n`, `nop.n`) plus forward `beqz.n`/`bnez.n`
-  selected by a measured two-pass layout (`XFIX_BR6`). x86-64 shortens backward
-  branches to `rel8`, uses sign-extended `imm8` ALU forms and `sub/add rsp,
-  imm8`. The default output is byte-identical; `make density-report` prints the
-  before/after for every target. The Xtensa encoder oracle now covers the
-  narrow forms byte-for-byte (`make test-xtensa-enc`, 89/89) and the QEMU
-  suite runs every program in both modes (`make test-xtensa-qemu`, 18 × 2).
+  selected by a measured two-pass layout (`XFIX_BR6`). RV64 gains the RVC
+  subset (`src/rv64_enc.c`: ALU/immediate/move/shift forms, compressed
+  loads/stores including the `sp` forms, `c.addi16sp`/`c.addi4spn`,
+  `c.j`/`c.beqz`/`c.bnez`, `c.jr`/`c.jalr`; `EF_RISCV_RVC` is set). x86-64
+  shortens backward branches to `rel8`, uses sign-extended `imm8` ALU forms
+  and `sub/add rsp, imm8`. The default output is byte-identical; `make
+  density-report` prints the before/after for every target. The assembler
+  oracles cover the narrow forms (`make test-xtensa-enc`, 89/89;
+  `make test-rv64-enc`, 49/49) and both QEMU suites run every program in both
+  modes (`make test-xtensa-qemu`, 18 × 2; RV64 24 kernels).
 - **ESP32 / Xtensa backend (integer subset)**: `ARCH_XTENSA`, an ILP32 data
   model (4-byte pointers, `long` and `size_t`; unsigned `char`), the ESP32
   target macros, a call0 PnR partition (`a12..a15` pinned, `a8..a11`

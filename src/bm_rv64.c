@@ -392,6 +392,8 @@ void cf_bm_rv64_write_elf(const char *out_path, const uint8_t *code, uint32_t co
     eh.e_entry     = 0x80000000ULL;
     eh.e_phoff     = sizeof(Elf64Ehdr);
     eh.e_flags     = 0x00000004u; /* EF_RISCV_FLOAT_ABI_DOUBLE */
+    if (g_cf.cli_flags & CLI_DENSITY)
+        eh.e_flags |= 0x00000001u; /* EF_RISCV_RVC */
     eh.e_ehsize    = sizeof(Elf64Ehdr);
     eh.e_phentsize = sizeof(Elf64Phdr);
     eh.e_phnum     = 2;

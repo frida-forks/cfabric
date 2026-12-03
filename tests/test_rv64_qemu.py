@@ -45,13 +45,14 @@ def test_smoke_compile():
     print("\n=== RV64 Backend Smoke Compile (tests/programs) ===")
     programs = sorted(glob.glob(os.path.join(PROG_DIR, "*.c")))
     assert programs, "No test programs found!"
-    for path in programs:
-        name = os.path.basename(path)
-        r = run([CF, "--arch=rv64", "--stats", path])
-        assert r.returncode == 0, f"RV64 smoke compile failed for {name}: {r.stderr.strip()}"
-        assert "code=" in r.stderr, f"RV64 produced no code for {name}"
-        print(f"  [PASS] {name}")
-    print(f"[RV64] {len(programs)}/{len(programs)} compiled.")
+    for extra, tag in (([], ""), (["--density"], " [density]")):
+        for path in programs:
+            name = os.path.basename(path)
+            r = run([CF, "--arch=rv64", "--stats"] + extra + [path])
+            assert r.returncode == 0, f"RV64{tag} smoke compile failed for {name}: {r.stderr.strip()}"
+            assert "code=" in r.stderr, f"RV64{tag} produced no code for {name}"
+        print(f"  [PASS] {len(programs)} programs{tag or ' (default)'}")
+    print(f"[RV64] {len(programs)}/{len(programs)} compiled in both modes.")
 
 
 def _differential_run(cc, tag, cf_extra, qemu_extra):
@@ -109,6 +110,11 @@ def test_differential():
 
     n = _differential_run(cc, "rv64gc", [], [])
     print(f"[RV64] {n}/{n} checksums match clang -O2.")
+
+    # RVC must not change behaviour; the ELF advertises EF_RISCV_RVC.
+    print("\n=== RV64 + RVC (--density) Differential Suite ===")
+    n = _differential_run(cc, "rv64gc_density", ["--density"], ["-cpu", "rv64,c=true"])
+    print(f"[RV64+RVC] {n}/{n} checksums match clang -O2.")
 
     # Same 24 kernels built for RV64GC + Zbb (cpop/ctz instead of the SWAR
     # sequences). The ISA profile must not change a single result.
