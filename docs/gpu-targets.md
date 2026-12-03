@@ -107,6 +107,10 @@ diagnostic naming the op, node and core. Metal accepts string literals as direct
 arguments to `printf` in ordinary kernels. Bare-metal intrinsics remain
 unsupported everywhere.
 
+Metal lowers explicit relaxed 32-bit atomic loads, stores, fetch operations,
+exchange and compare-exchange. Wider atomics, stronger orders and fences are
+diagnosed during emission.
+
 ### Running a kernel from the CLI
 
 `__cf_tid()` (declared in the virtual `<stdlib.h>`) returns the GPU thread

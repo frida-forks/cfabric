@@ -1797,9 +1797,10 @@ static int parse_atomic_order(uint8_t op, uint32_t line) {
 
 static CType atomic_builtin_type(CType pointer, uint32_t line) {
     CType type = cf_deref_type(pointer);
-    if (g_cf.target_arch != ARCH_ARM64 || (g_cf.cli_flags & CLI_VERILOG) || type.is_array ||
+    if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_METAL) ||
+        (g_cf.cli_flags & CLI_VERILOG) || type.is_array ||
         (!type.ptr_depth && (type.base == TY_VOID || type.base >= TY_F32)))
-        cf_die((int)line, "atomic builtins require an ARM64 integer or pointer object");
+        cf_die((int)line, "atomic builtins require an integer or pointer object on ARM64 or Metal");
     type.atomic_level = 0;
     return type;
 }
@@ -1927,8 +1928,9 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
     if (cf_str_eq(name, CF_STR_LIT("__atomic_add_fetch")))
         return synth_atomic_builtin(OP_ATOMIC_ADD, ATOMIC_RMW_ADD_FETCH, line);
     if (cf_str_eq(name, CF_STR_LIT("__atomic_thread_fence"))) {
-        if (g_cf.target_arch != ARCH_ARM64 || (g_cf.cli_flags & CLI_VERILOG))
-            cf_die((int)line, "atomic thread fence requires ARM64");
+        if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_METAL) ||
+            (g_cf.cli_flags & CLI_VERILOG))
+            cf_die((int)line, "atomic thread fence requires ARM64 or Metal");
         int order = synth_atomic_order(OP_ATOMIC_FENCE, line);
         expect_tok(TOK_RPAREN, "')' after atomic thread fence");
         if (order != ATOMIC_RELAXED)

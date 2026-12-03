@@ -197,6 +197,18 @@ def main():
         if not ok:
             print(f"         out={reduction.stdout[:200]!r} err={reduction.stderr[:200]!r}")
             fails += 1
+
+        atomic = run([CF, "--gpu=metal", "--gpu-run", "-e",
+                      "static int g; int k(void) { int expected = 0; __atomic_store_n(&g, 9, 0); "
+                      "int a = __atomic_fetch_add(&g, 2, 0); "
+                      "int b = __atomic_compare_exchange_n(&g, &expected, 19, 0, 0, 0); "
+                      "int c = __atomic_compare_exchange_n(&g, &expected, 19, 0, 0, 0); "
+                      "return a == 9 && b == 0 && c == 1 && expected == 11 && __atomic_load_n(&g, 0) == 19; }"])
+        ok = atomic.returncode == 0 and atomic.stdout == "result=1\n"
+        print(f"  [{'PASS' if ok else 'FAIL'}] Metal runs relaxed atomic operations")
+        if not ok:
+            print(f"         out={atomic.stdout[:200]!r} err={atomic.stderr[:200]!r}")
+            fails += 1
     else:
         print("  [SKIP] Metal toolchain (xcrun) not available")
 

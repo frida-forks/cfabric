@@ -350,6 +350,53 @@ static void emit_call_args(uint32_t callee, uint8_t aux) {
     (void)callee;
 }
 
+static void emit_metal_atomic(uint32_t idx, const Node *n, const char *core) {
+    static const char *const rmw[] = {
+        [ATOMIC_RMW_AND] = "fetch_and", [ATOMIC_RMW_OR] = "fetch_or",
+        [ATOMIC_RMW_XOR] = "fetch_xor", [ATOMIC_RMW_EXCHANGE] = "exchange",
+    };
+    unsigned order = (unsigned)n->imm & ((1u << ATOMIC_ORDER_BITS) - 1u);
+    unsigned extra = (unsigned)n->imm >> ATOMIC_ORDER_BITS;
+    if (order != ATOMIC_RELAXED || (n->op == OP_ATOMIC_CAS && extra != ATOMIC_RELAXED))
+        cf_die(0, "GPU/Metal: %s in core '%s' requires relaxed memory order", cf_op_name(n->op), core);
+    if (n->aux != MEM_I32 && n->aux != MEM_U32)
+        cf_die(0, "GPU/Metal: %s in core '%s' requires a 32-bit atomic object", cf_op_name(n->op), core);
+
+    char addr[32], val[32];
+    reg(addr, sizeof(addr), n->in0);
+    reg(val, sizeof(val), n->in1);
+    switch (n->op) {
+    case OP_ATOMIC_LD:
+        gpu_printf("  r%u = atomic_load_explicit((device atomic_uint *)%s, memory_order_relaxed);\n",
+                   idx, addr);
+        break;
+    case OP_ATOMIC_ST:
+        gpu_printf("  atomic_store_explicit((device atomic_uint *)%s, (uint)%s, memory_order_relaxed);\n",
+                   addr, val);
+        break;
+    case OP_ATOMIC_CAS: {
+        char desired[32]; reg(desired, sizeof(desired), n->in2);
+        gpu_printf("  { device uint *expected = (device uint *)%s;\n"
+                   "    uint old = *expected, observed = old;\n"
+                   "    bool ok;\n"
+                   "    do { ok = atomic_compare_exchange_weak_explicit((device atomic_uint *)%s,\n"
+                   "             &observed, (uint)%s, memory_order_relaxed, memory_order_relaxed);\n"
+                   "    } while (!ok && observed == old);\n"
+                   "    if (!ok) *expected = observed;\n"
+                   "    r%u = ok; }\n", val, addr, desired, idx);
+        break;
+    }
+    default: {
+        const char *fn = n->op == OP_ATOMIC_ADD ? "fetch_add" :
+                         extra < sizeof(rmw) / sizeof(*rmw) ? rmw[extra] : NULL;
+        if (!fn) reject(n->op, idx, core, n);
+        gpu_printf("  r%u = atomic_%s_explicit((device atomic_uint *)%s, (uint)%s, memory_order_relaxed);\n",
+                   idx, fn, addr, val);
+        break;
+    }
+    }
+}
+
 static void emit_node(uint32_t idx, const Node *n, const char *core) {
     char d[32], a[32];
     if (s_msl && (n->flags & FLAG_DEAD)) return;
@@ -359,6 +406,10 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
         if (!s_msl || s_persistent) reject(n->op, idx, core, n);
         return;  /* Literal bytes for printf were emitted by emit_core. */
     case OP_CONST: emit_const(idx, n); return;
+    case OP_ATOMIC_LD: case OP_ATOMIC_ST: case OP_ATOMIC_ADD: case OP_ATOMIC_RMW: case OP_ATOMIC_CAS:
+        if (!s_msl) reject(n->op, idx, core, n);
+        emit_metal_atomic(idx, n, core);
+        return;
     case OP_COPY:
         reg(d, sizeof(d), (uint16_t)idx); reg(a, sizeof(a), n->in0);
         if (s_ptx) gpu_printf("  mov.u64 %s, %s;\n", d, a);
