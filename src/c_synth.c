@@ -6082,14 +6082,20 @@ static void synth_stmt_value(ExprVal *value) {
                 par_iv_name = iv_name;
             }
 
-            /* Case A: Full unroll small constant-trip inner loops (1..4 trips, or 5..12 call-free trips within size budget) */
-            if (iv_ok && const_init_match && bound_is_const && step_is_const && step_c > 0 &&
+            /* Case A: Full unroll small constant-trip inner loops (1..4 trips, 5..12 call-free trips
+             * within size budget, or tiny 1..4-trip call-free nested loops like 3x3/3-body). */
+            bool iv_ok_nested = is_unroll_int_var(iv_loc) && !has_jump &&
+                                !ident_modified_in_tokens(body_pos, body_end, iv_name);
+            if ((iv_ok || (iv_ok_nested && has_nested)) &&
+                const_init_match && bound_is_const && step_is_const && step_c > 0 &&
                 bound_c > init_c0 && body_len <= 160) {
                 int64_t trips = (bound_c - init_c0 + step_c - 1) / step_c;
                 bool full_unroll_ok =
-                    (trips >= 1 && trips <= 4) ||
-                    (trips >= 5 && trips <= 12 && !has_call &&
-                     (uint64_t)trips * (uint64_t)body_len <= 420);
+                    (iv_ok && trips >= 1 && trips <= 4) ||
+                    (iv_ok && trips >= 5 && trips <= 12 && !has_call &&
+                     (uint64_t)trips * (uint64_t)body_len <= 420) ||
+                    (iv_ok_nested && has_nested && trips >= 1 && trips <= 4 &&
+                     body_len <= 160);
                 if (full_unroll_ok) {
                     uint32_t lbl_end = alloc_label();
                     uint16_t saved_nloc = s_cur_core->num_locals;
