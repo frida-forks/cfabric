@@ -1714,9 +1714,12 @@ static bool core_is_inlinable(uint32_t cid, uint32_t caller_id, uint32_t site_he
         live++;
     }
     if (live == 0) return false;
-    /* Never inline multi-loop / nested-loop callees into a looping/calling caller (destroys regalloc!) */
+    /* Never inline multi-loop / nested-loop callees unless tiny leaf at a hot site (heat >= 100) */
     uint32_t cal_loops = count_core_loops(cal);
-    if (cal_loops >= 2) return false;
+    if (cal_loops >= 2) {
+        if (!(!has_call && cal_loops == 2 && site_heat >= 100u && live <= 80))
+            return false;
+    }
     uint32_t cs = count_core_callsites(cid);
     if (!has_call) {
         if (live <= INLINE_MAX_LEAF_NODES) return true;
@@ -1842,10 +1845,21 @@ static bool inline_into_core(uint32_t caller_id) {
             /* Gate looping callees against register-pressure thrashing in already-saturated callers */
             uint32_t cal_loops = count_core_loops(cal);
             uint32_t cs = count_core_callsites((uint32_t)n.imm);
+            bool cal_has_call = false;
+            for (uint32_t j = cal->start_node; j < cal->end_node; j++) {
+                const Node *cn = &g_cf.nodes[j];
+                if (cn->flags & FLAG_DEAD) continue;
+                if (cn->op == OP_CORE_CALL || cn->op == OP_CORE_TAIL ||
+                    cn->op == OP_EXTERN_CALL || cn->op == OP_CALL_IND) {
+                    cal_has_call = true;
+                    break;
+                }
+            }
             bool reg_ok = true;
             if (cal_loops > 0) {
+                uint32_t arm_lim = (cs == 1) ? 16u : ((!cal_has_call && g_cf_node_heat[i] >= 100u) ? 18u : 14u);
                 uint32_t limit = (g_cf.target_arch == ARCH_RV64) ? 11u :
-                                 (g_cf.target_arch == ARCH_ARM64) ? ((cs == 1) ? 16u : 14u) :
+                                 (g_cf.target_arch == ARCH_ARM64) ? arm_lim :
                                  (g_cf.target_arch == ARCH_XTENSA) ? 4u : 7u;
                 if (caller_int_cnt + new_int_slots > limit) reg_ok = false;
             } else if ((g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_RV64) &&
