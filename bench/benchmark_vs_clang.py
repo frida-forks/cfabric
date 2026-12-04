@@ -1194,6 +1194,62 @@ static uint64_t bench_kernel(int z) {
     return (uint64_t)(int64_t)(acc * 100.0);
 }
 """),
+    "3-Body Orbit (200k steps)": (10, 50, """
+static void tb_accel(const double *px, const double *py, const double *pz,
+                     double *ax, double *ay, double *az) {
+    for (int i = 0; i < 3; i++) { ax[i] = 0.0; ay[i] = 0.0; az[i] = 0.0; }
+    for (int i = 0; i < 3; i++) {
+        for (int j = i + 1; j < 3; j++) {
+            double dx = px[j] - px[i];
+            double dy = py[j] - py[i];
+            double dz = pz[j] - pz[i];
+            double r2 = dx * dx + dy * dy + dz * dz + 1e-12;
+            double inv_r3 = 1.0 / (r2 * sqrt(r2));
+            double fx = dx * inv_r3, fy = dy * inv_r3, fz = dz * inv_r3;
+            ax[i] += fx; ay[i] += fy; az[i] += fz;
+            ax[j] -= fx; ay[j] -= fy; az[j] -= fz;
+        }
+    }
+}
+static uint64_t bench_kernel(int z) {
+    /* Chenciner-Montgomery Figure-8 3-body choreographic orbit */
+    double px[3], py[3], pz[3], vx[3], vy[3], vz[3];
+    double ax[3], ay[3], az[3], nax[3], nay[3], naz[3];
+    double eps = (double)z * 1e-9;
+    px[0] = -0.97000436 + eps; py[0] =  0.24308753; pz[0] = 0.0;
+    px[1] =  0.97000436;       py[1] = -0.24308753; pz[1] = 0.0;
+    px[2] =  0.0;              py[2] =  0.0;        pz[2] = 0.0;
+    vx[0] =  0.466203685;      vy[0] =  0.43236573; vz[0] = 0.0;
+    vx[1] =  0.466203685;      vy[1] =  0.43236573; vz[1] = 0.0;
+    vx[2] = -0.93240737;       vy[2] = -0.86473146; vz[2] = 0.0;
+
+    double dt = 1e-4, half_dt = 0.5 * dt, half_dt2 = 0.5 * dt * dt;
+    tb_accel(px, py, pz, ax, ay, az);
+    for (int step = 0; step < 200000; step++) {
+        for (int i = 0; i < 3; i++) {
+            px[i] += vx[i] * dt + ax[i] * half_dt2;
+            py[i] += vy[i] * dt + ay[i] * half_dt2;
+            pz[i] += vz[i] * dt + az[i] * half_dt2;
+        }
+        tb_accel(px, py, pz, nax, nay, naz);
+        for (int i = 0; i < 3; i++) {
+            vx[i] += (ax[i] + nax[i]) * half_dt;
+            vy[i] += (ay[i] + nay[i]) * half_dt;
+            vz[i] += (az[i] + naz[i]) * half_dt;
+            ax[i] = nax[i]; ay[i] = nay[i]; az[i] = naz[i];
+        }
+    }
+    double ke = 0.0, pe = 0.0;
+    for (int i = 0; i < 3; i++) ke += 0.5 * (vx[i] * vx[i] + vy[i] * vy[i] + vz[i] * vz[i]);
+    for (int i = 0; i < 3; i++)
+        for (int j = i + 1; j < 3; j++) {
+            double dx = px[j] - px[i], dy = py[j] - py[i], dz = pz[j] - pz[i];
+            pe -= 1.0 / sqrt(dx * dx + dy * dy + dz * dz + 1e-12);
+        }
+    double chk = (ke + pe) + px[0] * 10.0 + py[1] * 10.0 + px[2] * 10.0;
+    return (uint64_t)(int64_t)(chk * 1e6);
+}
+"""),
 }
 
 
