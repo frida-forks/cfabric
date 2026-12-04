@@ -1721,7 +1721,7 @@ static bool core_is_inlinable(uint32_t cid, uint32_t caller_id, uint32_t site_he
     if (!has_call) {
         if (live <= INLINE_MAX_LEAF_NODES) return true;
         if (live <= INLINE_MAX_SINGLE_LEAF && cs <= 3) return true;
-        if (site_heat >= 10u && cal_loops == 0 && live <= 380 && cs <= 4) return true;
+        if (site_heat >= 10u && cal_loops <= 1 && live <= 380 && cs <= 4) return true;
         return false;
     }
     if (g_cf.cli_flags & CLI_VERILOG) return false;

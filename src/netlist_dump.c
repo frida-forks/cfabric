@@ -74,6 +74,7 @@ void cf_netlist_dump(FILE *f, const char *tu_label) {
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         const IPCore *core = &g_cf.cores[c];
         if (!cf_core_has_body(core)) continue;
+        if (g_cf.cli_flags & CLI_HEATMAP) cf_compute_core_heat(core);
         fprintf(f, "=== IP Core: %s (int_flops=%u fp_flops=%u spills=%u stack=%uB) ===\n",
                 core->name, core->num_int_flops, core->num_fp_flops, core->num_spills,
                 core->local_mem_bytes);
@@ -103,6 +104,9 @@ void cf_netlist_dump(FILE *f, const char *tu_label) {
                 fprintf(f, " extern=%s", g_cf.externs[n->imm].name);
             } else if (n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL) {
                 fprintf(f, " core=%s", g_cf.cores[n->imm].name);
+            }
+            if (g_cf.cli_flags & CLI_HEATMAP) {
+                fprintf(f, " heat=%u", g_cf_node_heat[i]);
             }
             fprintf(f, "\n");
         }
