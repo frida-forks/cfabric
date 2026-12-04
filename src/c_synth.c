@@ -5923,11 +5923,15 @@ static void synth_stmt_value(ExprVal *value) {
                 par_iv_name = iv_name;
             }
 
-            /* Case A: Full unroll tiny constant-trip loops (1..4 trips, e.g. 3D/4D vectors/spheres) */
+            /* Case A: Full unroll small constant-trip inner loops (1..4 trips, or 5..12 call-free trips within size budget) */
             if (iv_ok && const_init_match && bound_is_const && step_is_const && step_c > 0 &&
                 bound_c > init_c0 && body_len <= 160) {
                 int64_t trips = (bound_c - init_c0 + step_c - 1) / step_c;
-                if (trips >= 1 && trips <= 4) {
+                bool full_unroll_ok =
+                    (trips >= 1 && trips <= 4) ||
+                    (trips >= 5 && trips <= 12 && !has_call &&
+                     (uint64_t)trips * (uint64_t)body_len <= 420);
+                if (full_unroll_ok) {
                     uint32_t lbl_end = alloc_label();
                     uint16_t saved_nloc = s_cur_core->num_locals;
                     uint16_t saved_nif  = s_cur_core->num_int_flops;
@@ -5970,15 +5974,20 @@ static void synth_stmt_value(ExprVal *value) {
                 }
             }
 
-            /* Case B: 2x unroll constant even-trip inner loops (e.g. Mandelbrot i < 64) */
+            /* Case B: 4x/2x unroll constant-trip inner loops (e.g. Mandelbrot i < 64, peer scans) */
             if (iv_ok && const_init_match && bound_is_const && step_is_const && step_c > 0 &&
                 bound_c > init_c0 && !has_call && body_len <= 90) {
                 int64_t trips = (bound_c - init_c0 + step_c - 1) / step_c;
-                if (trips >= 8 && (trips % 2) == 0 && init_c0 + trips * step_c == bound_c) {
-                    uint32_t lbl_top  = alloc_label();
-                    uint32_t lbl_mid  = alloc_label();
-                    uint32_t lbl_step = alloc_label();
-                    uint32_t lbl_end  = alloc_label();
+                int uf = 0;
+                if (trips >= 8 && (trips % 4) == 0 && init_c0 + trips * step_c == bound_c &&
+                    body_len <= 80 && !has_cont) {
+                    uf = 4;
+                } else if (trips >= 8 && (trips % 2) == 0 && init_c0 + trips * step_c == bound_c) {
+                    uf = 2;
+                }
+                if (uf > 0) {
+                    uint32_t lbl_top = alloc_label();
+                    uint32_t lbl_end = alloc_label();
 
                     flush_and_invalidate_flops();
                     emit_label(lbl_top);
@@ -5988,61 +5997,41 @@ static void synth_stmt_value(ExprVal *value) {
                     uint16_t saved_nff  = s_cur_core->num_fp_flops;
                     uint32_t saved_lmem = s_cur_core->local_mem_bytes;
 
-                    /* Half 1 */
-                    s_break_lbl[s_loop_sp]      = lbl_end;
-                    s_cont_lbl[s_loop_sp]       = lbl_mid;
-                    s_loop_is_switch[s_loop_sp] = 0;
-                    s_loop_sp++;
-                    cf_token_pos = body_pos;
-                    synth_stmt();
-                    s_loop_sp--;
-                    if (has_cont) {
-                        flush_dirty_flops();
-                        emit_label(lbl_mid);
-                        flush_and_invalidate_flops();
-                    }
-                    /* iv += step_c between Half 1 and Half 2 */
-                    {
-                        uint16_t cur = read_flop(iv_loc->slot);
-                        uint16_t sw  = emit_const_int(step_c);
-                        uint16_t nxt = emit_node(OP_ADD, FLAG_PURE, 0, cur, sw, WIRE_NONE, 0);
-                        write_flop(iv_loc->slot, nxt);
-                    }
-
-                    /* Reuse Half 1's block-local Flip-Flop slots for Half 2 (0 extra regs!) */
-                    if (s_cur_core->local_mem_bytes == saved_lmem) {
-                        for (uint16_t s = saved_nloc; s < s_cur_core->num_locals; s++) {
-                            s_var_wire[s]  = WIRE_NONE;
-                            s_var_dirty[s] = 0;
+                    for (int u = 0; u < uf; u++) {
+                        if (u > 0 && s_cur_core->local_mem_bytes == saved_lmem) {
+                            /* Reuse block-local Flip-Flop slots across unrolled copies (0 extra regs!) */
+                            for (uint16_t s = saved_nloc; s < s_cur_core->num_locals; s++) {
+                                s_var_wire[s]  = WIRE_NONE;
+                                s_var_dirty[s] = 0;
+                            }
+                            s_cur_core->num_locals    = saved_nloc;
+                            s_cur_core->num_int_flops = saved_nif;
+                            s_cur_core->num_fp_flops  = saved_nff;
                         }
-                        s_cur_core->num_locals    = saved_nloc;
-                        s_cur_core->num_int_flops = saved_nif;
-                        s_cur_core->num_fp_flops  = saved_nff;
-                    }
-
-                    /* Half 2 */
-                    s_break_lbl[s_loop_sp]      = lbl_end;
-                    s_cont_lbl[s_loop_sp]       = lbl_step;
-                    s_loop_is_switch[s_loop_sp] = 0;
-                    s_loop_sp++;
-                    cf_token_pos = body_pos;
-                    synth_stmt();
-                    s_loop_sp--;
-                    if (has_cont) {
-                        flush_dirty_flops();
-                        emit_label(lbl_step);
-                        flush_and_invalidate_flops();
-                    }
-                    {
+                        uint32_t lbl_cont = alloc_label();
+                        s_break_lbl[s_loop_sp]      = lbl_end;
+                        s_cont_lbl[s_loop_sp]       = lbl_cont;
+                        s_loop_is_switch[s_loop_sp] = 0;
+                        s_loop_sp++;
+                        cf_token_pos = body_pos;
+                        synth_stmt();
+                        s_loop_sp--;
+                        if (has_cont) {
+                            flush_dirty_flops();
+                            emit_label(lbl_cont);
+                            flush_and_invalidate_flops();
+                        }
                         uint16_t cur = read_flop(iv_loc->slot);
                         uint16_t sw  = emit_const_int(step_c);
                         uint16_t nxt = emit_node(OP_ADD, FLAG_PURE, 0, cur, sw, WIRE_NONE, 0);
                         write_flop(iv_loc->slot, nxt);
-                        uint16_t bw  = emit_const_int(bound_c);
-                        uint16_t cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, nxt, bw, WIRE_NONE, 0);
-                        flush_dirty_flops();
-                        emit_node(OP_BRNZ, 0, 0, cmp, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
-                        flush_and_invalidate_flops();
+                        if (u == uf - 1) {
+                            uint16_t bw  = emit_const_int(bound_c);
+                            uint16_t cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, nxt, bw, WIRE_NONE, 0);
+                            flush_dirty_flops();
+                            emit_node(OP_BRNZ, 0, 0, cmp, WIRE_NONE, WIRE_NONE, (int32_t)lbl_top);
+                            flush_and_invalidate_flops();
+                        }
                     }
                     emit_label(lbl_end);
 

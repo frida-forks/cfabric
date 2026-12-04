@@ -500,17 +500,46 @@ def test_macho_generated_c(td):
         if r.returncode:
             print(f"  [FAIL] generated C {cmd}: {r.returncode} {r.stderr}")
             diag = []
+            objs = {}
             for src, obj in (("generated.c", "diag-gen.o"), ("strong.c", "diag-strong.o")):
                 c = subprocess.run([CF, "--grow-buffers", "-c", src, "-o", obj],
                                    cwd=td, capture_output=True, text=True, timeout=120)
+                objs[src] = obj
                 n = subprocess.run(["nm", "-m", obj], cwd=td,
                                    capture_output=True, text=True, timeout=120)
                 diag.append(f"{src} rc={c.returncode} " +
                             " ".join(l.strip() for l in n.stdout.splitlines()
                                      if "fallback" in l))
+            def try_link(label, argv):
+                p = subprocess.run(argv, cwd=td, capture_output=True, text=True, timeout=120)
+                msg = " ".join((p.stderr or p.stdout).split())[:110]
+                diag.append(f"{label} rc={p.returncode} {msg}")
+            try_link("cfabric-order", ["cc", "-o", "diag-a", objs["generated.c"],
+                                       objs["strong.c"], "-lpthread"])
+            try_link("cfabric-swapped", ["cc", "-o", "diag-b", objs["strong.c"],
+                                         objs["generated.c"], "-lpthread"])
+            def patch_flags(label, flag):
+                outs = []
+                for obj in (objs["generated.c"], objs["strong.c"]):
+                    data = bytearray(open(os.path.join(td, obj), "rb").read())
+                    bits = int.from_bytes(data[24:28], "little") | flag
+                    data[24:28] = bits.to_bytes(4, "little")
+                    out = f"{label}-{os.path.basename(obj)}"
+                    with open(os.path.join(td, out), "wb") as f:
+                        f.write(data)
+                    outs.append(out)
+                try_link(label, ["cc", "-o", label, *outs, "-lpthread"])
+            patch_flags("subsections", 0x2000)
+            patch_flags("weakdefines", 0x80000000)
+            for src, obj in (("generated.c", "clang-gen.o"), ("strong.c", "clang-strong.o")):
+                c = subprocess.run(["cc", "-std=gnu11", "-c", src, "-o", obj],
+                                   cwd=td, capture_output=True, text=True, timeout=300)
+                diag.append(f"clang-c {src} rc={c.returncode}")
+            try_link("clang-order", ["cc", "-o", "diag-c", "clang-gen.o",
+                                     "clang-strong.o", "-lpthread"])
             for tool in (["cc", "--version"], ["ld", "-v"], ["xcodebuild", "-version"]):
                 t = subprocess.run(tool, cwd=td, capture_output=True, text=True, timeout=120)
-                diag.append(" ".join((t.stdout + t.stderr).split())[:120])
+                diag.append(" ".join((t.stdout + t.stderr).split())[:100])
             print("::error title=macho-debug::" + " | ".join(diag).replace("%", "%25"))
             return False
     print("  [PASS] native assembler labels, weak symbols, TLS and large generated C initializers")
