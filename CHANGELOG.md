@@ -69,6 +69,37 @@ All notable changes to CFabric are recorded here. The format follows
   Bytecode VM's 8-element fill now vectorises (+20 instructions, timing
   unchanged).
 
+### Changed
+
+- **Register file, phase 1 of the "double helix": vector slots may now take the
+  combinational strand's tail, and they pin what they take (`src/pnr.c`).**
+  Two changes, one kept and one measured and withdrawn on the same day:
+  - **Kept:** vector slots draw from `ARM_VEC_ORDER` = `q4..q7` then
+    `d24..d30`, instead of a 4-register pool. They also now set
+    `pinned_fp_mask` - previously they never did, which was safe *only* because
+    `q4..q7` sit outside `ARM_FP_COMB`; any widening without the pin would have
+    let a combinational wire be handed a register a live vector slot already
+    owned. All 15 benchmarks stay byte-identical, because their vector slots
+    already fit in `q4..q7`; the change exists so that ~12 vector slots can be
+    coloured once pairing creates them.
+  - **Withdrawn:** letting *scalar* slots reach `d24..d30` as a last resort
+    before spilling. The reasoning was that a spilled slot costs a store and a
+    reload on every access, so stealing a combinational register must win. It
+    does not. Measured on Raytracer `shade`, which is FP-saturated:
+
+    | | slot regs | spilled FP slots | comb spills | insns | time |
+    |---|---|---|---|---|---|
+    | before | `d8..d23` (16) | 7 | 0 | 858 | 2.05 ms |
+    | scalar strand crosses | `d8..d30` (23) | **0** | **5** | 1174 | **5.32 ms (+159.7%)** |
+
+    Colouring every slot costs comb five registers in the hot loop, and the
+    slots it rescued were the cold ones - so the trade is a large loss even
+    though it strictly reduces the spill *count* (7 -> 0 slots, 0 -> 5 comb).
+    This is the third measurement in this codebase where a count-based argument
+    predicted the wrong direction; a slot must only take a combinational
+    register if it is genuinely hotter than the wire that loses it, which needs
+    the heat model rather than a tier list.
+
 ### Notes
 
 - **The `-ffast-math` lever on World3 is not reciprocal CSE, and P1 was measured
@@ -112,13 +143,15 @@ All notable changes to CFabric are recorded here. The format follows
   doubles into the register file (12 pairs + 12 singles = 24). The lane ops now
   exist and 128-bit spilling is correct, but two structural pieces are still
   missing and neither is a small edit:
-  - **Pool width.** Vector slots are capped at `ARM_VEC_PIN[4]` (`q4..q7`, i.e. 8
-    doubles). Pairing needs ~12, and `q8..q15` are `d8..d15` - the callee-saved
-    FP slot tier. Taking them is the same trade that was measured and reverted
-    earlier: widening the *scalar* pool by `d24..d30` turned Raytracer from
-    2.10 ms into 5.25 ms because the combinational allocator lost the registers
-    that slots then took. A vector pool has to come out of a unified scalar+vector
-    allocator, not a second pool.
+  - **Pool width.** Vector slots were capped at `ARM_VEC_PIN[4]` (`q4..q7`, i.e. 8
+    doubles). They now also reach `d24..d30`, giving 11 candidates (22 doubles),
+    and they pin what they take - but pairing needs ~12 pairs *plus* scalar slots,
+    and the remaining candidates are `d8..d15`, the callee-saved FP slot tier.
+    Taking those is the trade that was measured twice and reverted both times:
+    widening the scalar pool by `d24..d30` turned Raytracer from 2.10 ms into
+    5.25 ms, and repeating it in this branch produced 2.05 ms -> 5.32 ms. A vector
+    pool has to come out of an allocator that knows which value is hotter, not
+    from another tier list.
   - **A value-level vectoriser.** `try_synth_simd_for` matches *memory* access
     patterns (`dst[i] op= src[i]`) with an induction variable. Slots are
     register values, so the update loops would need a pass that rewrites

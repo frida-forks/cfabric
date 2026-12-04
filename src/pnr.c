@@ -94,7 +94,15 @@ static const uint8_t ARM_INT_COMB[7]    = { 9, 10, 11, 12, 13, 14, 15 };
 static const uint8_t ARM_FP_PIN[8]      = { 32+8, 32+9, 32+10, 32+11, 32+12, 32+13, 32+14, 32+15 };
 static const uint8_t ARM_CALLER_FP[8]   = { 32+16, 32+17, 32+18, 32+19, 32+20, 32+21, 32+22, 32+23 };
 static const uint8_t ARM_LEAF_FP[5]     = { 32+7, 32+6, 32+5, 32+4, 32+3 }; /* pure-leaf non-vec only */
-static const uint8_t ARM_VEC_PIN[4]     = { 32+4, 32+5, 32+6, 32+7 }; /* call-free 128-bit q4..q7 */
+/* P2 "double helix", phase 1: the two strands (slots / combinational wires) no
+ * longer stop at their own rungs.  d24..d30 were reachable only by combinational
+ * wires, which is why a slot that needed one more register had to spill while
+ * eight registers sat in the other strand's half.  A vector slot may now take
+ * them too, and PINS whatever it takes - before this, vector slots never touched
+ * pinned_fp_mask, which was only safe because q4..q7 lie outside ARM_FP_COMB.
+ * d31 stays out (argument-move cycle breaker) and d0..d2 stay out (scratch). */
+static const uint8_t ARM_VEC_ORDER[11]  = { 32+4, 32+5, 32+6, 32+7,
+                                            32+24, 32+25, 32+26, 32+27, 32+28, 32+29, 32+30 };
 /* 128-bit values need a 16-byte spill slot so the upper lane survives. */
 static bool pnr_op_is_vec(uint8_t op) {
     return op == OP_VLOAD || op == OP_VSPLAT || op == OP_VADD || op == OP_VSUB ||
@@ -740,11 +748,12 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                  * only way to exercise the 128-bit spill path from a test. */
                 const bool no_vec_pin = getenv("CF_NO_VEC_PIN") != NULL;
                 if (!slot_cross_call[s] && !no_vec_pin) {
-                    for (int k = 0; k < 4; k++) {
-                        uint8_t r = ARM_VEC_PIN[k];
+                    for (int k = 0; k < 11; k++) {
+                        uint8_t r = ARM_VEC_ORDER[k];
                         if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
                                                   slot_first, slot_last, slot_used)) {
                             core->slots[s].phys = r;
+                            pinned_fp_mask |= (1u << REG_FP_NUM(r));
                             assigned = true;
                             break;
                         }
