@@ -750,7 +750,8 @@ static bool sw_resolve_ret_expr(const IPCore *core, uint16_t w, const uint8_t pa
     return false;
 }
 
-static uint32_t try_emit_arm64_shrink_wrap(const IPCore *core) {
+static uint32_t try_emit_arm64_shrink_wrap(const IPCore *core, uint32_t *out_skip_end) {
+    if (out_skip_end) *out_skip_end = 0;
     if (s_dynamic_stack || core->uses_va_start ||
         core->local_mem_bytes != 0 || core->is_variadic ||
         core->num_params == 0 || core->num_params > 8 ||
@@ -879,6 +880,41 @@ static uint32_t try_emit_arm64_shrink_wrap(const IPCore *core) {
         }
     }
     emit32(0xD65F03C0u); /* ret */
+
+    /* If this was a pure entry guard (no acc_slot init) immediately followed by br's target
+     * label, and no OP_CORE_TAIL or cross-guard wire uses exist, skip re-emitting the guard
+     * after the prologue. */
+    if (out_skip_end && acc_slot < 0) {
+        uint32_t lbl_idx = UINT32_MAX;
+        for (uint32_t i = br_idx + 1; i < end; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if ((n->flags & FLAG_DEAD) || n->op == OP_NOP) continue;
+            if (n == ret_node) {
+                for (uint32_t j = i + 1; j < end; j++) {
+                    const Node *jn = &g_cf.nodes[j];
+                    if ((jn->flags & FLAG_DEAD) || jn->op == OP_NOP) continue;
+                    if (jn->op == OP_LABEL && jn->imm == br->imm) lbl_idx = j;
+                    break;
+                }
+                break;
+            }
+        }
+        if (lbl_idx != UINT32_MAX) {
+            bool can_skip = true;
+            for (uint32_t i = lbl_idx + 1; i < end && can_skip; i++) {
+                const Node *n = &g_cf.nodes[i];
+                if ((n->flags & FLAG_DEAD) || n->op == OP_NOP) continue;
+                if (n->op == OP_CORE_TAIL) { can_skip = false; break; }
+                uint16_t ins[3] = { n->in0, n->in1, n->in2 };
+                for (int k = 0; k < 3; k++) {
+                    if (ins[k] != WIRE_NONE && ins[k] >= start && ins[k] < lbl_idx) {
+                        can_skip = false; break;
+                    }
+                }
+            }
+            if (can_skip) *out_skip_end = lbl_idx;
+        }
+    }
     return slow_lbl;
 }
 
@@ -927,8 +963,9 @@ static void emit_one_core_arm64(IPCore *core) {
     s_frame_size     = arm_merged ? (body_frame + 16u) : body_frame;
 
     /* ---- Prologue: Frameless leaf, single-insn merged frame, or large split frame ---- */
+    uint32_t shrink_skip_end = 0;
     if (!arm_frameless) {
-        uint32_t shrink_lbl = try_emit_arm64_shrink_wrap(core);
+        uint32_t shrink_lbl = try_emit_arm64_shrink_wrap(core, &shrink_skip_end);
         if (shrink_lbl != UINT32_MAX) s_lbl_off[shrink_lbl] = s_off;
         if (arm_merged) {
             uint32_t neg_imm7 = (uint32_t)(-(int32_t)(s_frame_size >> 3)) & 0x7Fu;
@@ -1115,7 +1152,7 @@ static void emit_one_core_arm64(IPCore *core) {
     static uint16_t s_cinc_cmp[MAX_NODES];
     for (uint32_t k = core->start_node; k < core->end_node; k++) {
         s_core_wire_uses[k] = 0;
-        s_arm_skip_emit[k]  = 0;
+        s_arm_skip_emit[k]  = (k < shrink_skip_end) ? 1 : 0;
         s_cinc_cmp[k]       = WIRE_NONE;
         if (object) s_glob_fold_gid[k] = UINT32_MAX;
     }
