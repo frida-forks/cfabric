@@ -233,7 +233,9 @@ def render(kinds, cores, source, cmdline, top, kind_heat=None, core_heat=None):
             lx, ly = MX, ly + 19
         legend_items.append((lx, ly, tag, label, colour))
         lx += w
-    y_agrid = ly + 46
+    has_heat = bool(kind_heat or core_heat)
+    y_heat_legend = ly + 22 if has_heat else ly
+    y_agrid = y_heat_legend + 46
     y_aend = y_agrid + grid_h
 
     y_bhead = y_aend + 62
@@ -249,9 +251,10 @@ def render(kinds, cores, source, cmdline, top, kind_heat=None, core_heat=None):
 
     out = []
     A = out.append
+    title_base = os.path.basename(source) or "netlist"
     A(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" '
       f'width="{W}" height="{H}" role="img" aria-labelledby="ttl dsc">')
-    A(f'<title id="ttl">Game Boy core: {len(kinds)} live FPGA node kinds '
+    A(f'<title id="ttl">{esc(title_base)}: {len(kinds)} live FPGA node kinds '
       f'in {len(cores)} IP cores</title>')
     A(f'<desc id="dsc">Equal-area mosaic of the {total} live netlist nodes of '
       f'{esc(source)}, grouped by node kind, followed by the RTL role totals '
@@ -277,7 +280,7 @@ def render(kinds, cores, source, cmdline, top, kind_heat=None, core_heat=None):
     A('</style></defs>')
 
     # ---- header ---------------------------------------------------------
-    A(f'<text class="t" x="{MX}" y="{y_title}">Game Boy core — FPGA netlist</text>')
+    A(f'<text class="t" x="{MX}" y="{y_title}">{esc(title_base)} — FPGA netlist</text>')
     A(f'<text class="s" x="{MX}" y="{y_sub}">'
       f'{esc(source)} · {len(cores)} IP cores · {total:,} live nodes · '
       f'{len(kinds)} node kinds</text>')
@@ -287,6 +290,16 @@ def render(kinds, cores, source, cmdline, top, kind_heat=None, core_heat=None):
     for lx, ly, tag, label, colour in legend_items:
         A(f'<rect x="{lx}" y="{ly - 9}" width="10" height="10" fill="{colour}"/>')
         A(f'<text class="meta" x="{lx + 15}" y="{ly}">{esc(tag)} · {esc(label)}</text>')
+    if has_heat:
+        hlx = MX
+        A(f'<text class="meta" x="{hlx}" y="{y_heat_legend}">heat:</text>')
+        hlx += 42
+        for hlab, hcol in (("1 (cold)", "#3B82F6"), ("10", "#10B981"),
+                           ("100", "#F59E0B"), ("1k", "#F97316"),
+                           ("10k+ (hot)", "#EF4444")):
+            A(f'<rect x="{hlx}" y="{y_heat_legend - 9}" width="10" height="10" fill="{hcol}"/>')
+            A(f'<text class="meta" x="{hlx + 15}" y="{y_heat_legend}">{esc(hlab)}</text>')
+            hlx += 15 + 6.5 * len(hlab) + 22
 
     # ---- panel A --------------------------------------------------------
     A(f'<text class="h" x="{MX}" y="{y_agrid - 18}">A · node kinds '

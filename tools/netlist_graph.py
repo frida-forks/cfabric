@@ -46,8 +46,28 @@ from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from netlist_svg import (  # noqa: E402  (same-directory tool module)
-    CATEGORIES, INK_DARK, INK_MUTED, PAPER, category_of, esc, role_of,
+    CATEGORIES, INK_DARK, INK_MUTED, PAPER, category_of, esc, heat_colour, role_of,
 )
+
+HEAT_LEGEND = (
+    ("1 (cold)", "#3B82F6"),
+    ("10", "#10B981"),
+    ("100", "#F59E0B"),
+    ("1k", "#F97316"),
+    ("10k+ (hot)", "#EF4444"),
+)
+
+
+def heat_tint(h):
+    if h >= 10000:
+        return "#FEE2E2"
+    if h >= 1000:
+        return "#FFEDD5"
+    if h >= 100:
+        return "#FEF3C7"
+    if h >= 10:
+        return "#D1FAE5"
+    return "#EFF6FF"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -57,9 +77,9 @@ NODE_RE = re.compile(r"^\s+w(\d+)\s+(\S+)\s+in=\(([^)]*)\)(.*)$")
 
 
 class Node:
-    __slots__ = ("w", "op", "core", "tu", "ins_w", "ins", "slot", "callee")
+    __slots__ = ("w", "op", "core", "tu", "ins_w", "ins", "slot", "callee", "heat")
 
-    def __init__(self, w, op, core, tu, ins_w, slot, callee):
+    def __init__(self, w, op, core, tu, ins_w, slot, callee, heat=0):
         self.w = w
         self.op = op
         self.core = core
@@ -68,6 +88,7 @@ class Node:
         self.ins = ()
         self.slot = slot
         self.callee = callee
+        self.heat = heat
 
 
 # --------------------------------------------------------------------------
@@ -101,10 +122,12 @@ def parse(text, fallback_tu="<source>"):
         tail = m.group(4)
         slot = re.search(r"slot=(-?\d+)", tail)
         callee = re.search(r"core=(\S+)", tail)
+        heat = re.search(r"heat=(\d+)", tail)
         tidx = tu_index.setdefault(tu, len(tu_index))
         n = Node(w, m.group(2), core, tidx, ins,
                  int(slot.group(1)) if slot else -1,
-                 callee.group(1) if callee else None)
+                 callee.group(1) if callee else None,
+                 int(heat.group(1)) if heat else 0)
         wire_maps[tidx][w] = len(nodes)
         if core >= 0:
             if cores[core]["first"] < 0:
@@ -406,13 +429,22 @@ def render_poster(model, boxes, pos, meta, width, height, source, cmd, ntus):
     A(f'<text class="m" x="44" y="80">{esc(cmd)}</text>')
 
     lx = 44
-    present = {category_of(nodes[n].op)[0] for n in order}
-    for tag, label, colour, _m in CATEGORIES:
-        if tag not in present:
-            continue
-        A(f'<rect x="{lx}" y="90" width="8" height="8" fill="{colour}"/>')
-        A(f'<text class="m" x="{lx + 12}" y="98">{esc(tag)} {esc(label)}</text>')
-        lx += 12 + 5.9 * len(f"{tag} {label}") + 20
+    has_heat = any(nodes[n].heat > 0 for n in order)
+    if has_heat:
+        A(f'<text class="m" x="{lx}" y="98">heat:</text>')
+        lx += 36
+        for label, colour in HEAT_LEGEND:
+            A(f'<rect x="{fmt(lx)}" y="90" width="8" height="8" fill="{colour}"/>')
+            A(f'<text class="m" x="{fmt(lx + 12)}" y="98">{esc(label)}</text>')
+            lx += 12 + 5.9 * len(label) + 18
+    else:
+        present = {category_of(nodes[n].op)[0] for n in order}
+        for tag, label, colour, _m in CATEGORIES:
+            if tag not in present:
+                continue
+            A(f'<rect x="{lx}" y="90" width="8" height="8" fill="{colour}"/>')
+            A(f'<text class="m" x="{lx + 12}" y="98">{esc(tag)} {esc(label)}</text>')
+            lx += 12 + 5.9 * len(f"{tag} {label}") + 20
     lx += 8
     for label, colour, dash in (("wire", "#2F4A3C", ""),
                                 ("ff slot", "#D55E00", ""),
@@ -461,7 +493,7 @@ def render_poster(model, boxes, pos, meta, width, height, source, cmd, ntus):
         A(f'<path d="{"".join(call_path)}" fill="none" stroke="#6A3D9A" '
           f'stroke-width="1" opacity="0.3" stroke-dasharray="4 3"/>')
 
-    # edges, grouped by (TU, kind) so each <path> has one stroke
+    # edges, grouped by (TU, kind, colour) so each <path> has one stroke
     edge_paths = defaultdict(list)
     for kind, edges, colour, w_, alpha in (
             ("data", data, "#2F4A3C", 0.55, 0.30),
@@ -469,7 +501,14 @@ def render_poster(model, boxes, pos, meta, width, height, source, cmd, ntus):
         for src, dst in edges:
             p, q = pos.get(src), pos.get(dst)
             if p and q:
-                edge_paths[(nodes[src].tu, kind, colour, w_, alpha)].append(
+                if has_heat and kind == "data":
+                    eh = min(nodes[src].heat, nodes[dst].heat)
+                    ec = heat_colour(eh)
+                    ew = 1.4 if eh >= 1000 else (1.0 if eh >= 100 else 0.55)
+                    ea = 0.80 if eh >= 1000 else (0.55 if eh >= 100 else 0.25)
+                else:
+                    ec, ew, ea = colour, w_, alpha
+                edge_paths[(nodes[src].tu, kind, ec, ew, ea)].append(
                     f"M{fmt(p[0])} {fmt(p[1])}L{fmt(q[0])} {fmt(q[1])}")
     for (tu, kind, colour, w_, alpha), d in sorted(edge_paths.items()):
         A(f'<path d="{"".join(d)}" fill="none" stroke="{colour}" '
@@ -482,7 +521,7 @@ def render_poster(model, boxes, pos, meta, width, height, source, cmd, ntus):
         if not p:
             continue
         n = nodes[nid]
-        colour = category_of(n.op)[2]
+        colour = heat_colour(n.heat) if has_heat else category_of(n.op)[2]
         m = meta.get(n.core) or {"cols": 1, "rows": 1, "w": 10, "h": 10}
         pix = max(1.2, min(4.4, min(m["w"] / max(1, m["cols"]),
                                     m["h"] / max(1, m["rows"])) * 0.62))
@@ -592,34 +631,54 @@ def render_core_svg(model, core, path, source):
     A(f'<text class="m" x="{left}" y="80">Left to right is dataflow order '
       f'(layers packed to fit). Box colour = node category. Read it as: the '
       f'first columns compute addresses, the last write memory and return.</text>')
+    has_heat = any(nodes[nid].heat > 0 for nid in wires)
     lx = left
-    present = {category_of(nodes[nid].op)[0] for nid in wires}
-    for tag, label, colour, _m in CATEGORIES:
-        if tag not in present:
-            continue
-        A(f'<rect x="{fmt(lx)}" y="92" width="8" height="8" fill="{colour}"/>')
-        A(f'<text class="m" x="{fmt(lx + 12)}" y="100">{esc(tag)} '
-          f'{esc(label)}</text>')
-        lx += 12 + 5.9 * len(f"{tag} {label}") + 18
+    if has_heat:
+        A(f'<text class="m" x="{fmt(lx)}" y="100">heat:</text>')
+        lx += 34
+        for label, colour in HEAT_LEGEND:
+            A(f'<rect x="{fmt(lx)}" y="92" width="8" height="8" fill="{colour}"/>')
+            A(f'<text class="m" x="{fmt(lx + 12)}" y="100">{esc(label)}</text>')
+            lx += 12 + 5.9 * len(label) + 18
+    else:
+        present = {category_of(nodes[nid].op)[0] for nid in wires}
+        for tag, label, colour, _m in CATEGORIES:
+            if tag not in present:
+                continue
+            A(f'<rect x="{fmt(lx)}" y="92" width="8" height="8" fill="{colour}"/>')
+            A(f'<text class="m" x="{fmt(lx + 12)}" y="100">{esc(tag)} '
+              f'{esc(label)}</text>')
+            lx += 12 + 5.9 * len(f"{tag} {label}") + 18
 
     for src, dst in edges:
         x1, y1 = pos[src]
         x2, y2 = pos[dst]
+        if has_heat:
+            eh = min(nodes[src].heat, nodes[dst].heat)
+            ec = heat_colour(eh)
+            ew = 1.6 if eh >= 10000 else (1.3 if eh >= 1000 else (1.0 if eh >= 100 else 0.7))
+            ea = 0.85 if eh >= 1000 else (0.65 if eh >= 100 else 0.40)
+        else:
+            ec, ew, ea = "#7C9484", 0.7, 0.55
         A(f'<path d="M{fmt(x1 + BW)} {fmt(y1 + BH / 2)}C{fmt(x1 + BW + 4)} '
           f'{fmt(y1 + BH / 2)} {fmt(x2 - 4)} {fmt(y2 + BH / 2)} '
-          f'{fmt(x2)} {fmt(y2 + BH / 2)}" fill="none" stroke="#7C9484" '
-          f'stroke-width="0.7" opacity="0.55"/>')
+          f'{fmt(x2)} {fmt(y2 + BH / 2)}" fill="none" stroke="{ec}" '
+          f'stroke-width="{ew}" opacity="{ea}"/>')
 
     for nid in wires:
         x, y = pos[nid]
         n = nodes[nid]
-        colour = category_of(n.op)[2]
+        colour = heat_colour(n.heat) if has_heat else category_of(n.op)[2]
+        fill_col = heat_tint(n.heat) if has_heat else "#FFFFFF"
+        stroke_col = colour if (has_heat and n.heat >= 100) else "#B9CCBB"
+        stroke_w = "1.1" if (has_heat and n.heat >= 1000) else "0.7"
+        heat_tip = f" · heat={n.heat}" if has_heat else ""
         ins = " ".join("w" + str(nodes[i].w) for i in n.ins) or "none"
         A(f'<g><title>w{n.w} {esc(n.op)} — in: {esc(ins)} · '
-          f'{esc(role_of(n.op))}</title>')
+          f'{esc(role_of(n.op))}{heat_tip}</title>')
         A(f'<rect x="{fmt(x)}" y="{fmt(y)}" width="{BW}" height="{BH}" rx="2" '
-          f'fill="#FFFFFF" stroke="#B9CCBB" stroke-width="0.7"/>')
-        A(f'<rect x="{fmt(x)}" y="{fmt(y)}" width="3" height="{BH}" rx="1" '
+          f'fill="{fill_col}" stroke="{stroke_col}" stroke-width="{stroke_w}"/>')
+        A(f'<rect x="{fmt(x)}" y="{fmt(y)}" width="3.5" height="{BH}" rx="1" '
           f'fill="{colour}"/>')
         A(f'<text class="op" x="{fmt(x + BW / 2 + 1)}" y="{fmt(y + 13)}" '
           f'text-anchor="middle">{esc(n.op)}</text>')
