@@ -1714,13 +1714,15 @@ static bool core_is_inlinable(uint32_t cid, uint32_t caller_id, uint32_t site_he
         live++;
     }
     if (live == 0) return false;
-    /* Never inline multi-loop / nested-loop callees unless tiny leaf at a hot site (heat >= 100) */
+    /* Never inline multi-loop / nested-loop callees unless small leaf at a hot site */
     uint32_t cal_loops = count_core_loops(cal);
+    uint32_t cs = count_core_callsites(cid);
     if (cal_loops >= 2) {
-        if (!(!has_call && cal_loops == 2 && site_heat >= 100u && live <= 80))
+        bool tiny_hot = (!has_call && cal_loops == 2 && site_heat >= 100u && live <= 80);
+        bool small_hot = (!has_call && cal_loops <= 3 && site_heat >= 10u && live <= 280 && cs <= 3);
+        if (!tiny_hot && !small_hot)
             return false;
     }
-    uint32_t cs = count_core_callsites(cid);
     if (!has_call) {
         if (live <= INLINE_MAX_LEAF_NODES) return true;
         if (live <= INLINE_MAX_SINGLE_LEAF && cs <= 3) return true;
@@ -1857,7 +1859,7 @@ static bool inline_into_core(uint32_t caller_id) {
             }
             bool reg_ok = true;
             if (cal_loops > 0) {
-                uint32_t arm_lim = (cs == 1) ? 16u : ((!cal_has_call && g_cf_node_heat[i] >= 100u) ? 18u : 14u);
+                uint32_t arm_lim = (cs == 1) ? 16u : ((!cal_has_call && g_cf_node_heat[i] >= 10u) ? 18u : 14u);
                 uint32_t limit = (g_cf.target_arch == ARCH_RV64) ? 11u :
                                  (g_cf.target_arch == ARCH_ARM64) ? arm_lim :
                                  (g_cf.target_arch == ARCH_XTENSA) ? 4u : 7u;
