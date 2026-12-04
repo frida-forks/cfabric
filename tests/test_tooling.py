@@ -499,6 +499,25 @@ def test_macho_generated_c(td):
         r = run(cmd, cwd=td)
         if r.returncode:
             print(f"  [FAIL] generated C {cmd}: {r.returncode} {r.stderr}")
+            diag = []
+            if cmd[0] == "./generated":
+                tls = ("_Thread_local int shared = 7;\n"
+                       "int main(void) { shared = 9; return shared == 9 ? 0 : 1; }\n")
+                with open(os.path.join(td, "diag-tls.c"), "w") as f:
+                    f.write(tls)
+                c = subprocess.run([CF, "--grow-buffers", "-o", "diag-tls", "diag-tls.c"],
+                                   cwd=td, capture_output=True, text=True, timeout=120)
+                p = subprocess.run(["./diag-tls"], cwd=td, capture_output=True,
+                                   text=True, timeout=60) if c.returncode == 0 else c
+                diag.append(f"tls-link rc={c.returncode} run rc={p.returncode}")
+                bt = subprocess.run(["lldb", "-b", "-o", "run", "-o", "bt 10", "-o", "quit",
+                                     "--", "./generated"], cwd=td, capture_output=True,
+                                    text=True, timeout=180)
+                lines = [l.strip() for l in (bt.stdout + bt.stderr).splitlines()
+                         if "frame #" in l or "stop reason" in l]
+                diag.extend(lines[:10])
+                print("::error title=macho-run-debug::" +
+                      " | ".join(diag).replace("%", "%25")[:3500])
             return False
     print("  [PASS] native assembler labels, weak symbols, TLS and large generated C initializers")
     return True
