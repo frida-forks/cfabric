@@ -80,6 +80,23 @@ static uint32_t macho_reference(MachObject *obj, ArmSymbolRef target) {
     return id;
 }
 
+/* A section base plus a byte offset is not stable once the linker may split
+ * the section into per-symbol atoms (MH_SUBSECTIONS_VIA_SYMBOLS, which ld64
+ * also needs in order to coalesce weak definitions).  Materialize a local
+ * symbol at the exact offset and reference that instead, so labels, static
+ * function addresses and data-pool entries survive atom reordering. */
+static void macho_resolve_point(MachObject *obj, ArmSymbolRef *target, char *name, size_t cap) {
+    if (!target->addend || target->external) return;
+    unsigned section;
+    if (!strcmp(target->name, ARM_ASM_CODE)) section = M_TEXT;
+    else if (!strcmp(target->name, ARM_ASM_DATA)) section = M_DATA;
+    else return;
+    snprintf(name, cap, "%s_%u", target->name, (unsigned)target->addend);
+    macho_define(obj, "", name, section, (uint32_t)target->addend, false, false, VIS_DEFAULT);
+    target->name = name;
+    target->addend = 0;
+}
+
 static void macho_reloc(MachSection *section, uint32_t offset, uint32_t symbol,
                        unsigned type, unsigned length, bool pcrel) {
     uint32_t i = section->header.nreloc++;
@@ -104,6 +121,8 @@ static void macho_code_relocs(MachObject *obj) {
         char local[32];
         bool got;
         ArmSymbolRef target = arm_reloc_symbol(reloc, local, &got);
+        char point[48];
+        macho_resolve_point(obj, &target, point, sizeof(point));
         uint32_t symbol = macho_reference(obj, target), off = reloc->offset;
         if (reloc->kind == RELOC_CALL || reloc->kind == RELOC_CALL_EXTERN) {
             macho_reloc(text, off, symbol, ARM64_RELOC_BRANCH26, 2, true);
@@ -187,6 +206,8 @@ static void macho_global_pointer(void *ctx, const GlobalInit *init) {
     MachObject *obj = ctx;
     char local[32];
     ArmSymbolRef symbol = pointer_init_symbol(init, local);
+    char point[48];
+    macho_resolve_point(obj, &symbol, point, sizeof(point));
     macho_pointer(obj->current, macho_reference(obj, symbol), (uint64_t)symbol.addend);
 }
 
@@ -360,8 +381,12 @@ bool cf_arm64_write_macho(FILE *out) {
             [M_BSS] = { .header = { .sectname = "__bss", .segname = "__DATA", .flags = S_ZEROFILL } },
         },
     };
+    uint32_t init_count = 0;
+    (void)cf_global_initializers(&init_count);
+    /* Every addend-based reference may need one local symbol at its exact
+     * offset, plus the label/point names themselves. */
     size_t sym_limit = (size_t)g_cf.core_count + g_cf.extern_count + 2 * g_cf.global_count +
-                       g_cf.str_used / ARM_ASM_STRING_SPAN + 16;
+                       g_cf.str_used / ARM_ASM_STRING_SPAN + s_reloc_count + init_count + 64;
     obj.index_cap = 16;
     while (obj.index_cap < 2 * sym_limit) obj.index_cap *= 2;
     obj.symbol_index = calloc(obj.index_cap, sizeof(*obj.symbol_index));
