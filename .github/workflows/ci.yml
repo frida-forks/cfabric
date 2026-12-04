@@ -20,6 +20,13 @@ jobs:
       - name: Build with warnings as errors
         run: make check
 
+      # `make test` runs the x86-64 slice (cfabric-x64, libcfabric-x64.dylib,
+      # the differential boundary tests) natively.  GitHub's Apple-silicon
+      # macOS runners do not ship Rosetta 2, so install it or those programs
+      # fail with "Bad CPU type in executable".
+      - name: Install Rosetta for the x86-64 slice
+        run: sudo softwareupdate --install-rosetta --agree-to-license
+
       - name: Build the x86-64 slice
         run: make x64
 
