@@ -71,6 +71,41 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Notes
 
+- **The `-ffast-math` lever on World3 is not reciprocal CSE, and P1 was measured
+  and withdrawn.** World3 runs 32% faster under `clang -O3 -ffast-math`
+  (3.97 -> 2.68 ms), so it looked like the cheapest available win. Isolating it
+  one flag at a time says otherwise:
+
+  | clang flags added to `-O3` | World3 median |
+  |---|---|
+  | (none) | 3.97 ms |
+  | `-freciprocal-math` | 3.49 ms (-12%) |
+  | `-ffinite-math-only` | 3.87 ms |
+  | `-fassociative-math`, `-fno-math-errno`, `-ffp-contract=fast`, `-fno-trapping-math`, `-fno-signed-zeros`, `-fno-rounding-math`, `-fcx-limited-range` | 3.96-3.99 ms (nothing) |
+  | all of the above combined | 3.35 ms |
+  | `-funsafe-math-optimizations` alone | **2.82 ms (-29%)** |
+  | `-ffast-math` | 2.68 ms (-32%) |
+
+  `-funsafe-math-optimizations` is the real lever, and **no combination of the
+  individual flags it decomposes into reproduces it**, so the win depends on an
+  interaction (most likely enabling FP reduction vectorisation or branch
+  elimination in the interpolation hot path) rather than on any single rewrite.
+
+  A reciprocal-CSE pass was implemented and measured: it rewrote every division
+  whose divisor is a float constant (`x / 3.0` -> `x * 0.333...`, folded at
+  compile time) plus every divisor with two or more uses, taking World3 from
+  **35 divisions to 21** (clang reaches 11) with the checksum unchanged at
+  74507. Wall clock moved **+0.4%** - i.e. nothing. Division throughput is not
+  this machine's bottleneck; deleting 14 of 35 divisions is invisible.
+
+  The pass was reverted rather than shipped, because an environment-gated
+  transform that measures zero is dead code. Two findings are worth keeping: a
+  divisor that appears in several divisions is *not* recognisable by wire
+  identity, since each use re-reads the variable through its own `FFLOP_RD`
+  (grouping needs slot-read CSE first); and `fdiv` on Apple silicon is cheap
+  enough that count-based reasoning about it is unreliable - measure, do not
+  count.
+
 - **Why paired vector slots are not switched on yet, despite the groundwork.**
   A `double A[3]` could be held as one `vec2` plus one scalar (2 registers
   instead of 3), which is the only way to fit the 3-Body's 36 loop-carried
