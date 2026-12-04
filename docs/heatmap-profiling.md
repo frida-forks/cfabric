@@ -119,6 +119,30 @@ Combining `--heatmap` and `--netlist` annotates every live wire with its `heat=<
   w16850 AND           in=(16848,16849,-) reg=x9    heat=485760 cost=485760
 ```
 
+### Wire Fanout (one node driving several nodes)
+
+A wire *is* its producer's node index (`Node.in0/in1/in2` hold wire ids; there is no
+destination field), so a single node output can drive any number of consumers. Nothing is
+duplicated to satisfy a single-sink constraint: `OP_COPY` nodes are eliminated by
+`--heatmap` time and measure **0** across the benchmark suite.
+
+Measured on the 3-Body kernel (`bench_kernel`, 672 nodes, 493 consumed wires):
+
+| Fanout | 1 | 2 | 3 | 4 | 7 | 8 | 9 |
+|---|---|---|---|---|---|---|---|
+| Wires | 358 | 80 | 37 | 9 | 3 | 1 | 5 |
+
+That is **135 wires (27%) with fanout >= 2 and a maximum of 9**. Inside the 312-node hot
+loop, 65 wires (21%) fan out, and **31 of those are `STACK_ADDR`**: one frame-base
+computation feeding many `[sp, #off]` accesses. That sharing is what lets the ARM64
+addressing fold delete the per-access `add`, so high fanout on address wires is the
+normal, desirable case rather than a routing problem.
+
+`CritCost` charges each node **once** (`heat * latency`); it does not multiply by fanout,
+because a node executes once regardless of how many consumers read its result. Fanout
+therefore never inflates the cost table - if you see a large `CritCost`, it comes from
+heat or latency, not from connectivity.
+
 ---
 
 ## 4. Thermal Circuit Visualizations (SVG)

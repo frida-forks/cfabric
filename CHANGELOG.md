@@ -72,6 +72,21 @@ All notable changes to CFabric are recorded here. The format follows
   values in registers, and pairing them needs lane extract/insert (`OP_VEXTR` /
   `OP_VINS` do not exist) for the non-isomorphic uses such as `px[j] - px[i]`.
   That is the remaining work, and it is a feature branch of its own.
+- **Wire fanout is already unrestricted, so there is no win in "letting a node
+  drive several nodes".** A wire is its producer's node index; the IR has no
+  destination field, so any number of consumers can read one node. Measured on
+  the 3-Body kernel: 135 of 493 consumed wires (27%) have fanout >= 2, maximum
+  **9**, and `OP_COPY` measures **0**, so nothing is duplicated to satisfy a
+  single-sink rule. Inside the 312-node hot loop 65 wires (21%) fan out, 31 of
+  them `STACK_ADDR` - one frame base feeding many `[sp, #off]` accesses, which
+  is exactly what the ARM64 addressing fold converts into folded immediates.
+  `CritCost` deliberately charges each node once (`heat * latency`), since a
+  node executes once however many consumers read it. Fusion that requires
+  `uses == 1` is not a limitation either: a value read twice cannot be deleted.
+  Separately, spilling is not the loop's constraint - the hot loop body holds
+  only **1** `REG_SPILLED` node of 312 (15 in the whole core, 9 of them
+  single-use in the prologue, executed once per call), so spill-forwarding was
+  measured and not worth building.
 
 ### Fixed
 
