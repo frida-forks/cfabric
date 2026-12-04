@@ -378,6 +378,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
     memset(slot_cross_call, 0, sizeof(slot_cross_call));
     memset(slot_weight, 0, sizeof(slot_weight));
 
+    cf_compute_core_heat(core);
+
     for (uint8_t p = 0; p < core->num_params; p++) {
         slot_used[p]   = 1;
         slot_first[p]  = start;
@@ -395,11 +397,11 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             pnr_ext_iv(slot_first, slot_last, slot_used, (uint16_t)s, eff);
             if (eff_end != eff) pnr_ext_iv(slot_first, slot_last, slot_used, (uint16_t)s, eff_end);
             if (i < main_end) {
-                uint32_t d = s_loop_depth[i] > 5 ? 5 : s_loop_depth[i];
-                uint32_t w = 1u << (d * 3);
+                uint32_t w = g_cf_node_heat[i] ? g_cf_node_heat[i] : 1u;
                 if (slot_weight[s] <= 0xFFFFFFFFu - w) slot_weight[s] += w;
+                else slot_weight[s] = 0xFFFFFFFFu;
             } else {
-                slot_weight[s] += 1;
+                if (slot_weight[s] < 0xFFFFFFFFu) slot_weight[s] += 1;
             }
         }
     }
