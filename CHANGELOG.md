@@ -74,14 +74,19 @@ All notable changes to CFabric are recorded here. The format follows
 - **Register file, phase 1 of the "double helix": vector slots may now take the
   combinational strand's tail, and they pin what they take (`src/pnr.c`).**
   Two changes, one kept and one measured and withdrawn on the same day:
-  - **Kept:** vector slots draw from `ARM_VEC_ORDER` = `q4..q7` then
-    `d24..d30`, instead of a 4-register pool. They also now set
-    `pinned_fp_mask` - previously they never did, which was safe *only* because
-    `q4..q7` sit outside `ARM_FP_COMB`; any widening without the pin would have
-    let a combinational wire be handed a register a live vector slot already
-    owned. All 15 benchmarks stay byte-identical, because their vector slots
-    already fit in `q4..q7`; the change exists so that ~12 vector slots can be
-    coloured once pairing creates them.
+  - **Kept:** vector slots now set `pinned_fp_mask`. They previously never did,
+    which was safe *only* because `q4..q7` sit outside `ARM_FP_COMB`; a widening
+    without the pin would let a combinational wire be handed a register a live
+    vector slot already owned. This is a correctness invariant, not tuning.
+  - **Reverted:** the pool itself, widened to `q4..q7` + `d24..d30` (11 slots).
+    It stayed byte-identical on all 15 benchmarks, which said nothing either way,
+    so the question was measured directly with the new `vec=`/`vec_hi=` columns
+    of `CF_PNR_CHECK`: `15_simd_autovec.c` creates **seven** vector slots in one
+    core and every one of them still colours inside `q4..q7`, because their live
+    ranges do not overlap. No program in the 15 benchmarks or the 32-program test
+    corpus ever spills a vector slot past `q7` (`vec_hi=0` everywhere), so the
+    wider pool was capacity with no consumer. It is not carried; widening again
+    is a two-line change once something actually creates overlapping pairs.
   - **Withdrawn:** letting *scalar* slots reach `d24..d30` as a last resort
     before spilling. The reasoning was that a spilled slot costs a store and a
     reload on every access, so stealing a combinational register must win. It

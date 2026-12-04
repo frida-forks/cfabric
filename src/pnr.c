@@ -94,15 +94,16 @@ static const uint8_t ARM_INT_COMB[7]    = { 9, 10, 11, 12, 13, 14, 15 };
 static const uint8_t ARM_FP_PIN[8]      = { 32+8, 32+9, 32+10, 32+11, 32+12, 32+13, 32+14, 32+15 };
 static const uint8_t ARM_CALLER_FP[8]   = { 32+16, 32+17, 32+18, 32+19, 32+20, 32+21, 32+22, 32+23 };
 static const uint8_t ARM_LEAF_FP[5]     = { 32+7, 32+6, 32+5, 32+4, 32+3 }; /* pure-leaf non-vec only */
-/* P2 "double helix", phase 1: the two strands (slots / combinational wires) no
- * longer stop at their own rungs.  d24..d30 were reachable only by combinational
- * wires, which is why a slot that needed one more register had to spill while
- * eight registers sat in the other strand's half.  A vector slot may now take
- * them too, and PINS whatever it takes - before this, vector slots never touched
- * pinned_fp_mask, which was only safe because q4..q7 lie outside ARM_FP_COMB.
- * d31 stays out (argument-move cycle breaker) and d0..d2 stay out (scratch). */
-static const uint8_t ARM_VEC_ORDER[11]  = { 32+4, 32+5, 32+6, 32+7,
-                                            32+24, 32+25, 32+26, 32+27, 32+28, 32+29, 32+30 };
+/* Vector slots.  q4..q7 is all the corpus needs: with CF_PNR_CHECK's `vec=`/
+ * `vec_hi=` columns, 15_simd_autovec creates SEVEN vector slots in one core and
+ * still colours every one of them inside q4..q7, because their live ranges do
+ * not overlap; no program in the suite or the test corpus ever spills a vector
+ * slot past q7.  A wider pool (q4..q7 + d24..d30) was tried and stayed
+ * byte-identical everywhere, i.e. it was capacity with no consumer, so it is not
+ * carried.  Vector slots DO pin what they take (`pinned_fp_mask`): that is a
+ * correctness invariant, not tuning - once the pool grows, an unpinned vector
+ * slot and a combinational wire can be handed the same register. */
+static const uint8_t ARM_VEC_ORDER[4]   = { 32+4, 32+5, 32+6, 32+7 };
 /* 128-bit values need a 16-byte spill slot so the upper lane survives. */
 static bool pnr_op_is_vec(uint8_t op) {
     return op == OP_VLOAD || op == OP_VSPLAT || op == OP_VADD || op == OP_VSUB ||
@@ -748,7 +749,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                  * only way to exercise the 128-bit spill path from a test. */
                 const bool no_vec_pin = getenv("CF_NO_VEC_PIN") != NULL;
                 if (!slot_cross_call[s] && !no_vec_pin) {
-                    for (int k = 0; k < 11; k++) {
+                    for (int k = 0; k < 4; k++) {
                         uint8_t r = ARM_VEC_ORDER[k];
                         if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
                                                   slot_first, slot_last, slot_used)) {
@@ -1560,6 +1561,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
     if (target_arch == ARCH_ARM64 && getenv("CF_PNR_CHECK")) {
         uint32_t slot_mask = 0, comb_mask = 0, islot_mask = 0, icomb_mask = 0;
         uint16_t n_slot_fp = 0, n_fp_spilled = 0, n_int_spilled = 0;
+        uint16_t n_vec_slot = 0, n_vec_hi = 0;   /* vector slots, and those above q7 */
         for (uint16_t s = 0; s < core->num_locals; s++) {
             uint8_t preg = core->slots[s].phys;
             if (!slot_used[s]) continue;
@@ -1568,6 +1570,10 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 continue;
             }
             if (preg == REG_NONE) continue;
+            if (core->slots[s].is_vec) {
+                n_vec_slot++;
+                if (REG_IS_FP(preg) && REG_FP_NUM(preg) > 7u) n_vec_hi++;
+            }
             if (REG_IS_FP(preg)) { slot_mask |= (1u << REG_FP_NUM(preg)); n_slot_fp++; }
             else if (preg < 32u) islot_mask |= (1u << preg);
         }
@@ -1578,10 +1584,11 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             if (REG_IS_FP(n->reg)) comb_mask |= (1u << REG_FP_NUM(n->reg));
             else if (n->reg < 32u)  icomb_mask |= (1u << n->reg);
         }
-        fprintf(stderr, "[pnr] %-20s fp slots=0x%08x comb=0x%08x free=0x%08x | spills=%u fp_sp=%u int_sp=%u\n",
+        fprintf(stderr, "[pnr] %-20s fp slots=0x%08x comb=0x%08x free=0x%08x | spills=%u fp_sp=%u int_sp=%u vec=%u vec_hi=%u\n",
                 core->name, slot_mask, comb_mask,
                 ~(slot_mask | comb_mask) & 0x7FFFFFFFu, (unsigned)core->num_spills,
-                (unsigned)n_fp_spilled, (unsigned)n_int_spilled);
+                (unsigned)n_fp_spilled, (unsigned)n_int_spilled,
+                (unsigned)n_vec_slot, (unsigned)n_vec_hi);
         fprintf(stderr, "[pnr] %-20s int slots=0x%08x comb=0x%08x free=0x%08x\n", "",
                 islot_mask, icomb_mask, ~(islot_mask | icomb_mask));
         (void)n_slot_fp;
