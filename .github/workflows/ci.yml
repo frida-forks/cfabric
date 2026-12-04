@@ -38,9 +38,8 @@ jobs:
           set -o pipefail
           if ! make test 2>&1 | tee /tmp/make-test.log; then
             status=${PIPESTATUS[0]}
-            tail -n 12 /tmp/make-test.log | sed 's/%/%25/g' | while IFS= read -r line; do
-              echo "::error title=make test failed::$line"
-            done
+            detail=$(tail -n 40 /tmp/make-test.log | tr '\n' '|' | cut -c1-3500 | sed 's/%/%25/g')
+            echo "::error title=make test failed (tail)::$detail"
             exit "$status"
           fi
 
