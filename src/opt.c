@@ -2964,6 +2964,217 @@ static bool licm_zero_reg_cost(const LicmLoop *loop, int32_t slot) {
     return budget != 0;
 }
 
+/* ============================================================================
+ * Pass 4b1: Loop-Carried Store-to-Load Scalar Replacement
+ * For innermost single-store counted loops stepping iv by +1 where a load reads
+ * base[st_idx - 1] (e.g. Gauss-Seidel a[row+i] = f(a[row+i-1]), IIR filters,
+ * prefix sums), keep the previous iteration's stored value in a Flip-Flop
+ * register across iterations, eliminating store-to-load forwarding stalls.
+ * ============================================================================ */
+static bool pass_loop_store_forward(IPCore *core) {
+    if ((g_cf.cli_flags & CLI_VERILOG) || core->label_addresses) return false;
+    uint32_t start = core->start_node, end = core->end_node;
+    if (end <= start || (end - start) + 32 >= INLINE_BUF_CAP) return false;
+    if (g_cf.node_count + (end - start) + 32 >= MAX_NODES) return false;
+    if (core->num_locals + 2 >= MAX_LOCALS) return false;
+
+    /* Map labels to positions */
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) s_opt_lbl_pos[n->imm] = i;
+    }
+
+    /* Find first qualifying innermost loop */
+    uint32_t cand_hdr = 0, cand_st = 0;
+    uint8_t  base_op = 0;
+    int32_t  base_imm = 0, iv_slot = -1, row_slot = -1;
+    uint16_t st_idx_w = WIRE_NONE;
+    bool     found = false;
+
+    for (uint32_t back = start; back < end && !found; back++) {
+        const Node *bn = &g_cf.nodes[back];
+        if ((bn->flags & FLAG_DEAD) || !is_opt_branch(bn->op)) continue;
+        uint32_t hdr = s_opt_lbl_pos[bn->imm];
+        if (hdr < start || hdr >= back) continue;
+
+        /* Verify single-entry, call-free, internal-branch-free, single-store loop */
+        bool ok = true;
+        uint32_t st_pos = UINT32_MAX;
+        uint64_t wr_mask[(MAX_LOCALS + 63) / 64];
+        memset(wr_mask, 0, sizeof(wr_mask));
+        for (uint32_t i = hdr + 1; i < back && ok; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if ((n->flags & FLAG_DEAD) || n->op == OP_NOP) continue;
+            uint8_t op = n->op;
+            if (op == OP_CORE_CALL || op == OP_EXTERN_CALL || op == OP_CALL_IND ||
+                op == OP_CORE_TAIL || op == OP_JMP || op == OP_JMP_IND ||
+                op == OP_SWITCH_TBL || op == OP_RET || is_opt_branch(op)) {
+                ok = false; break;
+            }
+            if (op == OP_MEM_ST) {
+                if (st_pos != UINT32_MAX) { ok = false; break; }
+                st_pos = i;
+            } else if (op == OP_FFLOP_WR && n->imm >= 0 && n->imm < MAX_LOCALS) {
+                wr_mask[n->imm >> 6] |= (1ULL << (n->imm & 63));
+            }
+        }
+        if (!ok || st_pos == UINT32_MAX) continue;
+
+        /* No external branch into (hdr .. back] */
+        for (uint32_t i = start; i < end && ok; i++) {
+            if (i >= hdr && i <= back) continue;
+            const Node *n = &g_cf.nodes[i];
+            if (n->flags & FLAG_DEAD) continue;
+            if (n->op == OP_JMP || is_opt_branch(n->op)) {
+                uint32_t tgt = s_opt_lbl_pos[n->imm];
+                if (tgt > hdr && tgt <= back) ok = false;
+            }
+        }
+        if (!ok) continue;
+
+        const Node *st = &g_cf.nodes[st_pos];
+        if (st->in0 == WIRE_NONE || st->in1 == WIRE_NONE || st->in2 == WIRE_NONE || st->imm != 0) continue;
+        if (st->in0 < start || st->in1 < hdr || st->in1 >= st_pos) continue;
+
+        /* Base must be loop-invariant FFLOP_RD or GLOB_ADDR */
+        const Node *bn0 = &g_cf.nodes[st->in0];
+        if (bn0->op == OP_FFLOP_RD && bn0->imm >= 0 && bn0->imm < MAX_LOCALS &&
+            !(wr_mask[bn0->imm >> 6] & (1ULL << (bn0->imm & 63)))) {
+            base_op = OP_FFLOP_RD; base_imm = bn0->imm;
+        } else if (bn0->op == OP_GLOB_ADDR) {
+            base_op = OP_GLOB_ADDR; base_imm = bn0->imm;
+        } else {
+            continue;
+        }
+
+        /* st->in1 must be FFLOP_RD(iv) or ADD(FFLOP_RD(row), FFLOP_RD(iv)) */
+        const Node *idxn = &g_cf.nodes[st->in1];
+        iv_slot = -1; row_slot = -1;
+        if (idxn->op == OP_FFLOP_RD && idxn->imm >= 0 && idxn->imm < MAX_LOCALS &&
+            (wr_mask[idxn->imm >> 6] & (1ULL << (idxn->imm & 63)))) {
+            iv_slot = idxn->imm;
+        } else if (idxn->op == OP_ADD && idxn->in0 >= hdr && idxn->in1 >= hdr) {
+            const Node *a0 = &g_cf.nodes[idxn->in0];
+            const Node *a1 = &g_cf.nodes[idxn->in1];
+            if (a0->op == OP_FFLOP_RD && a1->op == OP_FFLOP_RD &&
+                a0->imm >= 0 && a0->imm < MAX_LOCALS && a1->imm >= 0 && a1->imm < MAX_LOCALS) {
+                bool w0 = (wr_mask[a0->imm >> 6] & (1ULL << (a0->imm & 63))) != 0;
+                bool w1 = (wr_mask[a1->imm >> 6] & (1ULL << (a1->imm & 63))) != 0;
+                if (!w0 && w1) { row_slot = a0->imm; iv_slot = a1->imm; }
+                else if (w0 && !w1) { row_slot = a1->imm; iv_slot = a0->imm; }
+            }
+        }
+        if (iv_slot < 0) continue;
+
+        /* Verify iv_slot is written exactly once in (hdr..back) with iv + 1 */
+        int iv_wrs = 0;
+        bool iv_step1 = false;
+        for (uint32_t i = hdr + 1; i < back; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if ((n->flags & FLAG_DEAD) || n->op != OP_FFLOP_WR || n->imm != iv_slot) continue;
+            iv_wrs++;
+            if (n->in0 != WIRE_NONE && n->in0 > hdr && n->in0 < i) {
+                const Node *sn = &g_cf.nodes[n->in0];
+                if (sn->op == OP_ADD_IMM && sn->imm == 1 && sn->in0 > hdr &&
+                    g_cf.nodes[sn->in0].op == OP_FFLOP_RD && g_cf.nodes[sn->in0].imm == iv_slot) {
+                    iv_step1 = true;
+                }
+            }
+        }
+        if (iv_wrs != 1 || !iv_step1) continue;
+
+        /* Check for at least one matching MEM_LD(base, st_idx - 1) before st_pos */
+        bool has_ld = false;
+        for (uint32_t i = hdr + 1; i < st_pos; i++) {
+            const Node *ld = &g_cf.nodes[i];
+            if ((ld->flags & FLAG_DEAD) || ld->op != OP_MEM_LD || ld->imm != 0) continue;
+            if (MEM_AUX_KIND(ld->aux) != MEM_AUX_KIND(st->aux)) continue;
+            if (ld->in0 == WIRE_NONE || ld->in1 == WIRE_NONE || ld->in1 <= hdr) continue;
+            const Node *lb = &g_cf.nodes[ld->in0];
+            if (lb->op != base_op || lb->imm != base_imm) continue;
+            const Node *li = &g_cf.nodes[ld->in1];
+            if (((li->op == OP_SUB_IMM && li->imm == 1) || (li->op == OP_ADD_IMM && li->imm == -1)) &&
+                li->in0 == st->in1) {
+                has_ld = true; break;
+            }
+        }
+        if (!has_ld) continue;
+
+        cand_hdr = hdr; cand_st = st_pos;
+        st_idx_w = st->in1;
+        found = true;
+    }
+    if (!found) return false;
+
+    const Node *st = &g_cf.nodes[cand_st];
+    uint8_t mk = MEM_AUX_KIND(st->aux);
+    bool is_fp  = (mk == MEM_F32 || mk == MEM_F64);
+    bool is_f32 = (mk == MEM_F32);
+    uint8_t fp_fl = is_fp ? (FLAG_FLOAT | (is_f32 ? FLAG_F32 : 0)) : 0;
+    uint16_t prev_slot = cf_add_core_slot(core, (FlopSlot){ .is_fp = is_fp ? 1 : 0, .is_f32 = is_f32 ? 1 : 0 });
+    cf_flop_count(core, is_fp ? 1 : 0);
+
+    uint32_t out_cnt = 0;
+    for (uint32_t i = start; i < end; i++) {
+        if (i == cand_hdr) {
+            /* Preheader: prev_slot = base[(row +) iv - 1] */
+            uint16_t bp = inl_emit(&out_cnt, base_op, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, base_imm);
+            uint16_t ivp = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, iv_slot);
+            uint16_t idxp = ivp;
+            if (row_slot >= 0) {
+                uint16_t rp = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, row_slot);
+                idxp = inl_emit(&out_cnt, OP_ADD, FLAG_PURE, 0, rp, ivp, WIRE_NONE, 0);
+            }
+            uint16_t pm1 = inl_emit(&out_cnt, OP_SUB_IMM, FLAG_PURE, 0, idxp, WIRE_NONE, WIRE_NONE, 1);
+            uint16_t ldp = inl_emit(&out_cnt, OP_MEM_LD, fp_fl, st->aux, bp, pm1, WIRE_NONE, 0);
+            inl_emit(&out_cnt, OP_FFLOP_WR, fp_fl, 0, ldp, WIRE_NONE, WIRE_NONE, (int32_t)prev_slot);
+        }
+
+        Node n = g_cf.nodes[i];
+        if (n.flags & FLAG_DEAD) { s_caller_map[i] = WIRE_NONE; continue; }
+
+        /* Replace matching MEM_LD(base, st_idx - 1) with FFLOP_RD(prev_slot) */
+        if (i > cand_hdr && i < cand_st && n.op == OP_MEM_LD && n.imm == 0 &&
+            MEM_AUX_KIND(n.aux) == mk && n.in0 != WIRE_NONE && n.in1 != WIRE_NONE && n.in1 > cand_hdr) {
+            const Node *lb = &g_cf.nodes[n.in0];
+            const Node *li = &g_cf.nodes[n.in1];
+            if (lb->op == base_op && lb->imm == base_imm &&
+                ((li->op == OP_SUB_IMM && li->imm == 1) || (li->op == OP_ADD_IMM && li->imm == -1)) &&
+                li->in0 == st_idx_w) {
+                s_caller_map[i] = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE | fp_fl, 0,
+                                           WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)prev_slot);
+                g_cf.stat_const_fold++;
+                continue;
+            }
+        }
+
+        if (n.in0 != WIRE_NONE) n.in0 = s_caller_map[n.in0];
+        if (n.in1 != WIRE_NONE) n.in1 = s_caller_map[n.in1];
+        if (n.in2 != WIRE_NONE) n.in2 = s_caller_map[n.in2];
+        n.reg = REG_NONE;
+        if (out_cnt + 2 >= INLINE_BUF_CAP) return false;
+        s_caller_map[i] = (uint16_t)out_cnt;
+        s_inl_buf[out_cnt++] = n;
+
+        if (i == cand_st) {
+            inl_emit(&out_cnt, OP_FFLOP_WR, fp_fl, 0, n.in2, WIRE_NONE, WIRE_NONE, (int32_t)prev_slot);
+        }
+    }
+
+    uint32_t base = g_cf.node_count;
+    for (uint32_t k = 0; k < out_cnt; k++) {
+        Node cn = s_inl_buf[k];
+        if (cn.in0 != WIRE_NONE) cn.in0 = (uint16_t)(cn.in0 + base);
+        if (cn.in1 != WIRE_NONE) cn.in1 = (uint16_t)(cn.in1 + base);
+        if (cn.in2 != WIRE_NONE) cn.in2 = (uint16_t)(cn.in2 + base);
+        g_cf.nodes[base + k] = cn;
+    }
+    g_cf.node_count  = base + out_cnt;
+    core->start_node = base;
+    core->end_node   = base + out_cnt;
+    return true;
+}
+
 static bool pass_licm(IPCore *core) {
     if (g_cf.cli_flags & CLI_VERILOG) return false;
     uint32_t start = core->start_node;
@@ -5172,6 +5383,9 @@ void cf_opt_netlist(void) {
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
         if (!cf_core_has_body(core) || core->label_addresses) continue;
+        if (pass_loop_store_forward(core)) {
+            OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
+        }
         bool licm = false;
         OPT_PASS(P_LICM, licm = pass_licm(core));
         if (licm) {

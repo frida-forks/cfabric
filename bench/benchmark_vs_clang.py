@@ -789,6 +789,117 @@ static uint64_t bench_kernel(int z) {
     return (uint64_t)acc;
 }
 """),
+    "Navier-Stokes 64x64": (5, 25, """
+#define NS_N 64
+#define NS_S (NS_N + 2)
+#define NS_IX(i, j) ((i) + NS_S * (j))
+static void ns_set_bnd(int b, double *x) {
+    for (int i = 1; i <= NS_N; i++) {
+        x[NS_IX(0,        i)] = (b == 1) ? -x[NS_IX(1,    i)] : x[NS_IX(1,    i)];
+        x[NS_IX(NS_N + 1, i)] = (b == 1) ? -x[NS_IX(NS_N, i)] : x[NS_IX(NS_N, i)];
+        x[NS_IX(i,        0)] = (b == 2) ? -x[NS_IX(i,    1)] : x[NS_IX(i,    1)];
+        x[NS_IX(i, NS_N + 1)] = (b == 2) ? -x[NS_IX(i, NS_N)] : x[NS_IX(i, NS_N)];
+    }
+    x[NS_IX(0,        0       )] = 0.5 * (x[NS_IX(1,    0       )] + x[NS_IX(0,        1   )]);
+    x[NS_IX(0,        NS_N + 1)] = 0.5 * (x[NS_IX(1,    NS_N + 1)] + x[NS_IX(0,        NS_N)]);
+    x[NS_IX(NS_N + 1, 0       )] = 0.5 * (x[NS_IX(NS_N, 0       )] + x[NS_IX(NS_N + 1, 1   )]);
+    x[NS_IX(NS_N + 1, NS_N + 1)] = 0.5 * (x[NS_IX(NS_N, NS_N + 1)] + x[NS_IX(NS_N + 1, NS_N)]);
+}
+static void ns_lin_solve(int b, double *x, const double *x0, double a, double inv_c) {
+    for (int it = 0; it < 10; it++) {
+        for (int j = 1; j <= NS_N; j++) {
+            int row = j * NS_S;
+            for (int i = 1; i <= NS_N; i++) {
+                int idx = row + i;
+                x[idx] = (x0[idx] + a * (x[idx - 1] + x[idx + 1] + x[idx - NS_S] + x[idx + NS_S])) * inv_c;
+            }
+        }
+        ns_set_bnd(b, x);
+    }
+}
+static void ns_advect(int b, double *d, const double *d0, const double *u, const double *v, double dt) {
+    double dt0 = dt * (double)NS_N;
+    double hi  = (double)NS_N + 0.5;
+    for (int j = 1; j <= NS_N; j++) {
+        int row = j * NS_S;
+        for (int i = 1; i <= NS_N; i++) {
+            int idx = row + i;
+            double x = (double)i - dt0 * u[idx];
+            double y = (double)j - dt0 * v[idx];
+            if (x < 0.5) x = 0.5;
+            if (x > hi)  x = hi;
+            if (y < 0.5) y = 0.5;
+            if (y > hi)  y = hi;
+            int i0 = (int)x, i1 = i0 + 1;
+            int j0 = (int)y, j1 = j0 + 1;
+            double s1 = x - (double)i0, s0 = 1.0 - s1;
+            double t1 = y - (double)j0, t0 = 1.0 - t1;
+            d[idx] = s0 * (t0 * d0[NS_IX(i0, j0)] + t1 * d0[NS_IX(i0, j1)]) +
+                     s1 * (t0 * d0[NS_IX(i1, j0)] + t1 * d0[NS_IX(i1, j1)]);
+        }
+    }
+    ns_set_bnd(b, d);
+}
+static void ns_project(double *u, double *v, double *p, double *div) {
+    double h = 1.0 / (double)NS_N;
+    for (int j = 1; j <= NS_N; j++) {
+        int row = j * NS_S;
+        for (int i = 1; i <= NS_N; i++) {
+            int idx = row + i;
+            div[idx] = -0.5 * h * (u[idx + 1] - u[idx - 1] + v[idx + NS_S] - v[idx - NS_S]);
+            p[idx] = 0.0;
+        }
+    }
+    ns_set_bnd(0, div);
+    ns_set_bnd(0, p);
+    ns_lin_solve(0, p, div, 1.0, 0.25);
+    double inv_2h = 0.5 * (double)NS_N;
+    for (int j = 1; j <= NS_N; j++) {
+        int row = j * NS_S;
+        for (int i = 1; i <= NS_N; i++) {
+            int idx = row + i;
+            u[idx] -= inv_2h * (p[idx + 1] - p[idx - 1]);
+            v[idx] -= inv_2h * (p[idx + NS_S] - p[idx - NS_S]);
+        }
+    }
+    ns_set_bnd(1, u);
+    ns_set_bnd(2, v);
+}
+static uint64_t bench_kernel(int z) {
+    int sz = NS_S * NS_S;
+    double *u    = (double *)calloc((size_t)sz, sizeof(double));
+    double *v    = (double *)calloc((size_t)sz, sizeof(double));
+    double *u0   = (double *)calloc((size_t)sz, sizeof(double));
+    double *v0   = (double *)calloc((size_t)sz, sizeof(double));
+    double *dens = (double *)calloc((size_t)sz, sizeof(double));
+    double *d0   = (double *)calloc((size_t)sz, sizeof(double));
+    double dt = 0.1, visc = 0.0001, diff = 0.0001;
+    double a_v = dt * visc * (double)(NS_N * NS_N);
+    double a_d = dt * diff * (double)(NS_N * NS_N);
+    for (int step = 0; step < 8; step++) {
+        int cx = NS_N / 2 + (z & 1), cy = NS_N / 2;
+        u[NS_IX(cx, cy)] += 5.0;
+        v[NS_IX(cx, cy)] += 3.0;
+        dens[NS_IX(cx, cy)] += 10.0;
+        for (int k = 0; k < sz; k++) { u0[k] = u[k]; v0[k] = v[k]; }
+        ns_lin_solve(1, u, u0, a_v, 1.0 / (1.0 + 4.0 * a_v));
+        ns_lin_solve(2, v, v0, a_v, 1.0 / (1.0 + 4.0 * a_v));
+        ns_project(u, v, u0, v0);
+        for (int k = 0; k < sz; k++) { u0[k] = u[k]; v0[k] = v[k]; }
+        ns_advect(1, u, u0, u0, v0, dt);
+        ns_advect(2, v, v0, u0, v0, dt);
+        ns_project(u, v, u0, v0);
+        for (int k = 0; k < sz; k++) d0[k] = dens[k];
+        ns_lin_solve(0, dens, d0, a_d, 1.0 / (1.0 + 4.0 * a_d));
+        for (int k = 0; k < sz; k++) d0[k] = dens[k];
+        ns_advect(0, dens, d0, u, v, dt);
+    }
+    double sum = 0.0;
+    for (int k = 0; k < sz; k++) sum += dens[k] + fabs(u[k]) + fabs(v[k]);
+    free(u); free(v); free(u0); free(v0); free(dens); free(d0);
+    return (uint64_t)(int64_t)(sum * 1000.0);
+}
+"""),
 }
 
 
