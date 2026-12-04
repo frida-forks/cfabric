@@ -145,7 +145,39 @@ def shade_of(value, vmin, vmax):
     return SHADES[min(len(SHADES) - 1, int(t * len(SHADES)))]
 
 
-def render(kinds, cores, source, cmdline, top):
+def heat_colour(h):
+    """Map static loop-depth heat (1, 10, 100, 1000, ...) to a thermal colour."""
+    if h >= 10000: return "#EF4444"  # critical hot (red)
+    if h >= 1000:  return "#F97316"  # very hot (orange)
+    if h >= 100:   return "#F59E0B"  # hot (amber)
+    if h >= 10:    return "#10B981"  # warm (emerald)
+    return "#3B82F6"                 # cold (blue)
+
+
+def parse_dump_heat(text):
+    """Return (kind_max_heat dict, core_max_heat dict, has_heat bool)."""
+    kind_heat = {}
+    core_heat = {}
+    cur_name = None
+    has_heat = False
+    for line in text.splitlines():
+        m = re.match(r"^=== IP Core: (\S+)", line)
+        if m:
+            cur_name = m.group(1)
+            core_heat.setdefault(cur_name, 1)
+            continue
+        m = re.match(r"^\s+w\d+\s+(\S+)\s+in=\(.*\bheat=(\d+)", line)
+        if m:
+            has_heat = True
+            op, h = m.group(1), int(m.group(2))
+            if h > kind_heat.get(op, 0):
+                kind_heat[op] = h
+            if cur_name is not None and h > core_heat.get(cur_name, 0):
+                core_heat[cur_name] = h
+    return kind_heat, core_heat, has_heat
+
+
+def render(kinds, cores, source, cmdline, top, kind_heat=None, core_heat=None):
     total = sum(kinds.values())
     vmax = max(kinds.values()) if kinds else 1
     vmin = min(kinds.values()) if kinds else 1
@@ -264,14 +296,16 @@ def render(kinds, cores, source, cmdline, top):
         x = grid_x + c * cell
         y = y_agrid + r * cell
         tag, label, colour = category_of(op)
+        bar_col = heat_colour(kind_heat.get(op, 1)) if kind_heat else colour
+        heat_tip = f" · max heat={kind_heat.get(op, 1)}" if kind_heat else ""
         fill = shade_of(n, vmin, vmax)
         ink = "on-dark" if INK[fill] == SHADES[3] else "on-light"
         A(f'<g data-kind="{esc(op)}" data-n="{n}" data-role="{esc(role_of(op))}">'
           f'<title>{esc(op)} — {n:,} live nodes · {esc(label)} · '
-          f'RTL: {esc(role_of(op))}</title>')
+          f'RTL: {esc(role_of(op))}{heat_tip}</title>')
         A(f'<rect x="{x}" y="{y}" width="{cell}" height="{cell}" fill="{fill}" '
           f'stroke="{PAPER}" stroke-width="2"/>')
-        A(f'<rect x="{x}" y="{y}" width="5" height="{cell}" fill="{colour}"/>')
+        A(f'<rect x="{x}" y="{y}" width="5" height="{cell}" fill="{bar_col}"/>')
         A(f'<text class="celln {ink}" x="{x + cell // 2 + 2}" y="{y + 46}">'
           f'{esc(op)}</text>')
         A(f'<text class="cellv {ink}" x="{x + cell // 2 + 2}" y="{y + 66}">'
@@ -319,11 +353,13 @@ def render(kinds, cores, source, cmdline, top):
         y = y_chead + 26 + i * c_row
         w = max(2, round(cbar_w * n / cmax))
         fs = 11 if len(name) <= 24 else 9
-        A(f'<g><title>{esc(name)} — {n:,} live nodes</title>')
+        cbar_fill = heat_colour(core_heat.get(name, 1)) if core_heat else "#88C070"
+        ch_tip = f" · max heat={core_heat.get(name, 1)}" if core_heat else ""
+        A(f'<g><title>{esc(name)} — {n:,} live nodes{ch_tip}</title>')
         A(f'<text class="lab" x="{cbar_x - 10}" y="{y + 10}" text-anchor="end" '
           f'font-size="{fs}px">{esc(name)}</text>')
         A(f'<rect class="bar" x="{cbar_x}" y="{y + 1}" width="{w}" height="11" '
-          f'fill="#88C070"/>')
+          f'fill="{cbar_fill}"/>')
         A(f'<text class="num" x="{W - MX}" y="{y + 11}">{n:,}</text>')
         A('</g>')
 
@@ -380,6 +416,7 @@ def main():
 
     text = load_dump(args)
     kinds, cores, _ = parse_dump(text)
+    kind_heat, core_heat, has_heat = parse_dump_heat(text)
     if not kinds:
         sys.exit("netlist_svg: no node lines in the dump (wrong --netlist output?)")
 
@@ -391,7 +428,9 @@ def main():
             pass
     cmdline = f"cfabric --netlist --emit-only {rel}"
     svg, (total, ncores, nkinds, role_rows, shown) = render(
-        kinds, cores, rel, cmdline, args.top)
+        kinds, cores, rel, cmdline, args.top,
+        kind_heat if has_heat else None,
+        core_heat if has_heat else None)
 
     out = args.out
     if not os.path.isabs(out):
