@@ -119,10 +119,14 @@ All notable changes to CFabric are recorded here. The format follows
 - **Stack-relative addressing modes** (`src/bitstream_arm64.c`): a `STACK_ADDR`
   whose every use is a direct frame access now folds into the memory operand
   (`ldr d0, [sp, #0xNN+8]`) instead of materialising `add xN, sp, #0xNN` and
-  then indexing off xN. On the 3-Body hot loop that is 552 → 502 instructions
-  and `add` 70 → 17, and the freed base registers relieve integer pressure. A
-  base is folded only when all uses are foldable (unsigned, naturally aligned,
+  then indexing off xN, and the freed base registers relieve integer pressure.
+  A base is folded only when all uses are foldable (unsigned, naturally aligned,
   12-bit scaled offset), so escaping addresses and large frames are untouched.
+  Verified against the parent commit `d709c9c`: on the 3-Body kernel the hot loop
+  drops **398 → 209 instructions** and **`add` 107 → 1**, and the whole
+  `bench_kernel` core 846 → 670 instructions (−20.4%). (An earlier draft of this
+  entry quoted 552 → 502 and `add` 70 → 17 from an intermediate build; those
+  absolute numbers are not reproducible and are superseded by the above.)
 - **ARM64 FP register ownership documented and made measurable**
   (`src/pnr.c`). The 32 FP registers serve four consumers (emitter scratch
   `d0..d2`, ABI/leaf `d3..d7`, callee-saved slots `d8..d15`, caller-saved slot
@@ -144,16 +148,15 @@ All notable changes to CFabric are recorded here. The format follows
   short-lived values — small enough that rescuing them is worth about a
   percent, which is what pass 4e recovers. `CF_PNR_CHECK` is the instrument
   for that work.
-- **Spilled values are rescued into registers nothing else touches**
-  (`src/pnr.c`, pass 4e). After the allocation scan every assignment is final,
-  so the idle registers are known exactly: one that no value and no slot uses
-  anywhere in the core can be handed to a spilled value with no interference at
-  all, and nothing can be starved because nothing else wanted it. This is the
-  safe inverse of widening a pool (which cost the raytracer 2.10 → 5.25 ms).
-  Measured effect is code size only — 3-Body 674 → 670 instructions, 3743 →
-  3727 B — and wall-clock neutral, because the two loads it removes per step
-  were already hidden by out-of-order execution. Reported by
-  `CF_PNR_CHECK=1` as `rescued=`.
+- **Spilled-value rescue (pass 4e) was tried and then removed** (`src/pnr.c`).
+  After the allocation scan every assignment is final, so a register that no
+  value and no slot uses anywhere in the core can be handed to a spilled value
+  with no interference at all — a safe inverse of widening a pool. It worked as
+  designed and cost 101 lines to remove 4 instructions (3-Body 674 → 670) with
+  **no measurable wall-clock change**, because the two loads it saved per step
+  were already hidden by out-of-order execution. Removed on review: an allocator
+  pass that no measurement can distinguish from noise is not worth maintaining.
+  `CF_PNR_CHECK=1` (kept) is what made that call possible.
 - **Why the 3-body still trails clang by 1.33x, measured rather than assumed.**
   The existing front-end vectoriser (`try_synth_simd_for`) is not the answer
   here: it consumes `lanes*2` elements per vector iteration (4 doubles for
@@ -164,15 +167,39 @@ All notable changes to CFabric are recorded here. The format follows
   loop vectoriser, not another statement pattern. The kernel is also issue-bound
   already (~4.8 IPC over 469 dynamic instructions per step), so only removing
   instructions helps, not re-scheduling them.
-- **Measured effect** (`bench/benchmark_vs_clang.py`, ARM64, median of 5, against
-  the commit before this series): 3-Body 6.86 → 6.53 ms (1.41x → 1.33x vs clang
-  -O3), Sudoku DLX −11.9%, World3 −8.9%, Raytracer −5.0%, Navier-Stokes 3D
-  −5.0%, fib −3.3%, and **no benchmark slower** (mean wall-clock −3.6%). The
-  x86-64 slice is rebuilt from current source here as well; it had been three
-  commits stale.
+- **Measured effect, verified per commit against `d709c9c`.** All 15 benchmarks
+  change code (none is byte-identical to the parent):
+  - 3-Body Orbit: `bench_kernel` 846 → 670 instructions, hot loop 398 → 209,
+    wall clock **6.86–7.67 ms → 6.52–6.63 ms (−4.4%)**, sample ranges disjoint
+    over 30 interleaved runs. This is the fold + SROA + unroll + loop-elimination
+    set working together; against `clang -O3` it is 1.41x → 1.33x.
+  - Prime_Sieve 1M: **−14.1%** (1.06 → 0.91 ms, ranges disjoint), from the SIMD
+    short-loop step.
+  - The other 13 examples are within this machine's noise: their instruction
+    counts move (Raytracer 882 → 858, World3 1082 → 1070, Mandelbrot 428 → 424,
+    fib 113 → 109, QuickSort 278 → 274) but no wall-clock change can be
+    resolved below ~2%.
+  An earlier draft of this entry claimed "Sudoku DLX −11.9%, World3 −8.9%,
+  Raytracer −5.0%, Navier-Stokes 3D −5.0%, mean −3.6%, no benchmark slower".
+  Those per-benchmark figures are below the resolvable noise floor of an
+  out-of-process run (identical code spreads up to 4.7% run to run, and up to
+  14% between runs), so they are withdrawn; the two figures above are the ones
+  that survive a disjoint-range test. `tools/cmp_examples.py` now enforces that
+  rule — it reports timing only for examples whose object code changed, and
+  calls a delta real only when the two sample ranges do not overlap.
 
 ### Added
 
+- **`tools/cmp_examples.py`: a per-example A/B gate that refuses to report noise
+  as a speedup.** It compiles every benchmark with two compiler binaries,
+  compares the object files byte for byte, and prints wall clock *only* for the
+  examples whose machine code actually differs — and even then a delta is called
+  real only when the two sample ranges do not overlap. Both rules exist because
+  they were violated: a review of the 2026-12-04 commits found per-benchmark
+  percentages quoted from deltas that identical code produced, and a
+  same-binary repeat spreads 4.7% run to run while cross-run spreads reach 14%.
+  Usage: `python3 tools/cmp_examples.py A B [--reps N] [--tol PCT]`; exit status
+  1 if an example whose code changed is slower than `--tol`.
 - **Windows x64 cross-target (`--target=x86_64-windows`)**: PE32+ executable
   writer with `--exe` (`ucrtbase.dll`/`kernel32.dll` imports and an entry stub
   that runs global initializers), COFF relocatable objects for `-c`, and
