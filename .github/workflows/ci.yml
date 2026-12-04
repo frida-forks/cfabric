@@ -25,7 +25,10 @@ jobs:
       # macOS runners do not ship Rosetta 2, so install it or those programs
       # fail with "Bad CPU type in executable".
       - name: Install Rosetta for the x86-64 slice
-        run: sudo softwareupdate --install-rosetta --agree-to-license
+        run: |
+          if [ "$(uname -m)" = "arm64" ]; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
 
       - name: Build the x86-64 slice
         run: make x64
