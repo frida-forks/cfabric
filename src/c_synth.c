@@ -4778,7 +4778,7 @@ static void synth_parallel_sites(void) {
     }
 }
 
-static bool try_synth_simd_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
+static bool try_synth_simd_for_impl(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
                                CfStr iv_name, LocalVar *iv_loc,
                                bool bound_is_const, int64_t bound_c, LocalVar *bound_loc) {
     if (g_cf.cli_flags & CLI_VERILOG) return false;
@@ -5340,9 +5340,48 @@ static bool try_synth_simd_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
  *   1) T tmp = scalar + src[iv]; if (tmp < dst[iv]) dst[iv] = tmp;   (also src[iv]+scalar, >)
  *   2) if (src[iv] < dst[iv]) dst[iv] = src[iv];                     (also >)
  * Supports int32_t (VEC_I32x4), float (VEC_F32x4), double (VEC_F64x2). */
+/* CF_SIMD_DEBUG=1 reports every loop the vectoriser is offered, and whether a
+ * template claimed it.  The templates match on token count and shape, so the
+ * only useful question is "why did this loop not match" - and a loop that does
+ * not match is otherwise completely invisible.  This is the tool that answers
+ * it: run it over a benchmark and read off the shapes that were rejected. */
+static bool try_synth_simd_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
+                               CfStr iv_name, LocalVar *iv_loc,
+                               bool bound_is_const, int64_t bound_c, LocalVar *bound_loc) {
+    static int dbg = -1;
+    if (dbg < 0) dbg = getenv("CF_SIMD_DEBUG") ? 1 : 0;
+    /* CF_NO_SIMD=1 disables vectorisation entirely, so the value of the SIMD
+     * templates can be measured instead of assumed. */
+    static int no_simd = -1;
+    if (no_simd < 0) no_simd = getenv("CF_NO_SIMD") ? 1 : 0;
+    if (no_simd) return false;
+    bool ok = try_synth_simd_for_impl(in_s, in_e, body_pos, iv_name, iv_loc,
+                                      bound_is_const, bound_c, bound_loc);
+    if (dbg) {
+        uint32_t in_len = (in_e > in_s) ? (in_e - in_s) : 0;
+        uint32_t line = (in_s < g_cf.tok_count) ? g_cf.tokens[in_s].line : 0u;
+        fprintf(stderr, "[simd] %-8s L%-4u in_len=%-3u arch=%d bound_const=%d | ",
+                ok ? "MATCH" : "no match", line, in_len, (int)g_cf.target_arch,
+                (int)bound_is_const);
+        for (uint32_t k = in_s; k < in_e && k < in_s + 14u; k++) {
+            const Token *t = &g_cf.tokens[k];
+            if (t->kind == TOK_IDENT || t->kind == TOK_INT)
+                fprintf(stderr, "%.*s ", CF_STR_FMT(tok_text(t)));
+            else
+                fprintf(stderr, "<k%u> ", (unsigned)t->kind);
+        }
+        fprintf(stderr, "\n");
+    }
+    return ok;
+}
+
 static bool try_synth_simd_minmax_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
                                       CfStr iv_name, LocalVar *iv_loc,
                                       bool bound_is_const, int64_t bound_c, LocalVar *bound_loc) {
+    if (getenv("CF_NO_SIMD")) return false;   /* CF_NO_SIMD must cover EVERY vector path,
+                                               * not just try_synth_simd_for, or the tool
+                                               * reports "identical code" for benchmarks
+                                               * whose vector ops come from here. */
     if (g_cf.cli_flags & CLI_VERILOG) return false;
     if (g_cf.target_arch == ARCH_RV64 || g_cf.target_arch == ARCH_XTENSA ||
         g_cf.target_arch == ARCH_WASM) return false;
