@@ -107,7 +107,7 @@ static const uint8_t ARM_VEC_ORDER[11]  = { 32+4, 32+5, 32+6, 32+7,
 static bool pnr_op_is_vec(uint8_t op) {
     return op == OP_VLOAD || op == OP_VSPLAT || op == OP_VADD || op == OP_VSUB ||
            op == OP_VMUL || op == OP_VFMA || op == OP_VBIT || op == OP_VMIN ||
-           op == OP_VMAX || op == OP_VINS;
+           op == OP_VMAX;
 }
 static const uint8_t ARM_FP_COMB[16]    = { 32+16, 32+17, 32+18, 32+19, 32+20, 32+21, 32+22, 32+23,
                                             32+24, 32+25, 32+26, 32+27, 32+28, 32+29, 32+30, 32+31 };
@@ -760,6 +760,10 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                     }
                 }
                 if (!assigned) {
+                    /* A 16-byte slot needs an EVEN 8-byte index: `str q` faults on a
+                     * 16-byte-misaligned address, and a preceding scalar spill can
+                     * leave num_extra_flops odd. */
+                    if (core->num_extra_flops & 1u) core->num_extra_flops++;
                     core->slots[s].spill_idx = core->num_extra_flops;
                     core->num_extra_flops = (uint16_t)(core->num_extra_flops + 2); /* 16 bytes */
                 }
@@ -1264,8 +1268,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             bool is_vec = false;
             if (n->op == OP_VLOAD || n->op == OP_VADD || n->op == OP_VSUB ||
                 n->op == OP_VMUL || n->op == OP_VFMA || n->op == OP_VSPLAT ||
-                n->op == OP_VBIT || n->op == OP_VMIN || n->op == OP_VMAX ||
-                n->op == OP_VINS)
+                n->op == OP_VBIT || n->op == OP_VMIN || n->op == OP_VMAX)
                 is_vec = true;
             if (!is_vec) {
                 uint8_t abi_cand = REG_NONE;
@@ -1314,8 +1317,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             bool cal_got = false;
             bool is_vec = (n->op == OP_VLOAD || n->op == OP_VADD || n->op == OP_VSUB ||
                            n->op == OP_VMUL || n->op == OP_VFMA || n->op == OP_VSPLAT ||
-                           n->op == OP_VBIT || n->op == OP_VMIN || n->op == OP_VMAX ||
-                n->op == OP_VINS);
+                           n->op == OP_VBIT || n->op == OP_VMIN || n->op == OP_VMAX);
             if (!is_vec && (target_arch == ARCH_ARM64 || target_arch == ARCH_RV64 ||
                             (target_arch == ARCH_X64 && !is_fp))) {
                 const uint8_t *pool = NULL;
@@ -1387,7 +1389,13 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 reused = true;
                 break;
             }
-            if (!reused) { sp_slot = num_spills; num_spills = (uint16_t)(num_spills + sp_need); }
+            if (!reused) {
+                /* Same rule as slot spills: a 16-byte value must start on an even
+                 * 8-byte index or `str q` lands 8 bytes past a 16-byte boundary. */
+                if (sp_need == 2u && (num_spills & 1u)) num_spills++;
+                sp_slot = num_spills;
+                num_spills = (uint16_t)(num_spills + sp_need);
+            }
             if (sp_slot < 256u) {
                 spill_free_at[sp_slot] = (int32_t)end_use;
                 if (sp_need == 2u && sp_slot + 1u < 256u) spill_free_at[sp_slot + 1u] = (int32_t)end_use;
@@ -1525,7 +1533,13 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 reused = true;
                 break;
             }
-            if (!reused) { sp_slot = num_spills; num_spills = (uint16_t)(num_spills + sp_need); }
+            if (!reused) {
+                /* Same rule as slot spills: a 16-byte value must start on an even
+                 * 8-byte index or `str q` lands 8 bytes past a 16-byte boundary. */
+                if (sp_need == 2u && (num_spills & 1u)) num_spills++;
+                sp_slot = num_spills;
+                num_spills = (uint16_t)(num_spills + sp_need);
+            }
             if (sp_slot < 256u) {
                 spill_free_at[sp_slot] = (int32_t)end_use;
                 if (sp_need == 2u && sp_slot + 1u < 256u) spill_free_at[sp_slot + 1u] = (int32_t)end_use;

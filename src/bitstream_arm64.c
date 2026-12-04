@@ -373,7 +373,7 @@ static void a_frame_mem_q(uint32_t op, uint32_t reg, uint32_t off, uint32_t outg
 static bool arm_op_is_vec(uint8_t op) {
     return op == OP_VLOAD || op == OP_VSPLAT || op == OP_VADD || op == OP_VSUB ||
            op == OP_VMUL || op == OP_VFMA || op == OP_VBIT || op == OP_VMIN ||
-           op == OP_VMAX || op == OP_VINS;
+           op == OP_VMAX;
 }
 
 static void a_frame_mem(uint32_t op, uint32_t reg, uint32_t off, uint32_t outgoing) {
@@ -992,9 +992,39 @@ static void emit_one_core_arm64(IPCore *core) {
     s_fp_save_base   = s_gpr_save_base + (uint32_t)s_gpr_pairs * 16u;
     s_extra_int_base = s_fp_save_base + (uint32_t)s_fp_pairs * 16u;
     s_extra_fp_base  = s_extra_int_base;
-    s_spill_base     = s_extra_int_base + (uint32_t)core->num_extra_flops * 8u;
+    /* s_spill_base must be 16-byte aligned: vector slots and vector wires take a
+     * 16-byte slot and `ldr q`/`str q` fault on a misaligned address.  Scalar
+     * slots are 8 bytes, so an ODD num_extra_flops used to leave this base at
+     * 8 mod 16 and segfaulted the first time a vector wire spilled (Sudoku DLX
+     * was the one benchmark in the suite shaped that way). */
+    s_spill_base     = (s_extra_int_base + (uint32_t)core->num_extra_flops * 8u + 15u) & ~15u;
     s_local_mem_base = (s_spill_base + (uint32_t)core->num_spills * 8u + 15u) & ~15u;
     s_frame_size     = arm_merged ? (body_frame + 16u) : body_frame;
+
+    /* Every 16-byte spill address must be 16-byte aligned: ldr q/str q fault on a
+     * misaligned address.  Checked rather than assumed, because getting it wrong
+     * is a segfault in the *generated* program and it depends on the parity of
+     * num_extra_flops (see the VecSpill tooling test and the Sudoku DLX crash). */
+    if ((s_spill_base & 15u) != 0u) {
+        cf_die(0, "spill base 0x%x is not 16-byte aligned", s_spill_base);
+    }
+    for (uint16_t sl = 0; sl < core->num_locals; sl++) {
+        if (core->slots[sl].is_vec && core->slots[sl].phys == REG_SPILLED) {
+            uint32_t off = s_extra_int_base + (uint32_t)core->slots[sl].spill_idx * 8u;
+            if ((off & 15u) != 0u) {
+                cf_die(0, "vector slot %u spills to 0x%x, not 16-byte aligned", sl, off);
+            }
+        }
+    }
+    for (uint32_t vi = core->start_node; vi < core->end_node; vi++) {
+        const Node *vn = &g_cf.nodes[vi];
+        if (vn->reg == REG_SPILLED && arm_op_is_vec(vn->op)) {
+            uint32_t off = s_spill_base + (uint32_t)vn->next * 8u;
+            if ((off & 15u) != 0u) {
+                cf_die(0, "vector wire w%u spills to 0x%x, not 16-byte aligned", vi, off);
+            }
+        }
+    }
 
     /* ---- Prologue: Frameless leaf, single-insn merged frame, or large split frame ---- */
     uint32_t shrink_skip_end = 0;
@@ -2686,34 +2716,6 @@ static void emit_one_core_arm64(IPCore *core) {
             uint32_t vd = dst_fp_reg(n, 0);
             uint32_t opc = (n->aux == 0) ? 0x4E201C00u : (n->aux == 1 ? 0x4EA01C00u : 0x6E201C00u);
             emit32(opc | (vm << 16) | (vn << 5) | vd);
-            store_fp_dst(n, vd);
-            break;
-        }
-        case OP_VEXTR: {
-            /* Extract one lane to a scalar d-register.  DUP (element) also zeroes
-             * the upper half, which is harmless: readers use the low 64 bits. */
-            uint32_t dd = dst_fp_reg(n, 0);
-            uint32_t vn = load_fp_op(n->in0, 1);
-            uint32_t lane = (n->aux == VEC_F32x4) ? ((uint32_t)n->imm & 3u)
-                                                  : ((uint32_t)n->imm & 1u);
-            uint32_t imm5 = (n->aux == VEC_F32x4) ? ((lane << 2) | 0x04u)
-                                                  : ((lane << 4) | 0x08u);
-            emit32(0x4E000400u | (imm5 << 16) | (vn << 5) | dd); /* dup vd.2d/4s, vn.d/s[lane] */
-            store_fp_dst(n, dd);
-            break;
-        }
-        case OP_VINS: {
-            /* ins writes a lane of the destination, so the base vector must live in
-             * the destination register first: 1 copy + 1 insert (or 1 if coalesced). */
-            uint32_t vn = load_fp_op(n->in0, 0);
-            uint32_t vs = load_fp_op(n->in1, 1);
-            uint32_t vd = dst_fp_reg(n, 2);
-            if (vd != vn) emit32(0x4EA01C00u | (vn << 16) | (vn << 5) | vd); /* mov vd.16b, vn.16b */
-            uint32_t lane = (n->aux == VEC_F32x4) ? ((uint32_t)n->imm & 3u)
-                                                  : ((uint32_t)n->imm & 1u);
-            uint32_t imm5 = (n->aux == VEC_F32x4) ? ((lane << 2) | 0x04u)
-                                                  : ((lane << 4) | 0x08u);
-            emit32(0x6E000400u | (imm5 << 16) | (vs << 5) | vd); /* ins vd.d/s[lane], vs.d/s[0] */
             store_fp_dst(n, vd);
             break;
         }

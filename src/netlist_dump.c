@@ -16,7 +16,7 @@
 #include <string.h>
 
 const char *cf_op_name(uint8_t op) {
-    static const char *names[OP_COUNT] = {
+    static const char *names[] = {
         "NOP","CONST","COPY","ADD","SUB","MUL","SDIV","SMOD","UDIV","UMOD",
         "AND","OR","XOR","SHL","ASR","LSR","NEG","BITNOT","LNOT","ABS","POPCNT","CTZ","CMP",
         "SXTB","SXTH","SXTW","UXTB","UXTH","UXTW",
@@ -27,12 +27,16 @@ const char *cf_op_name(uint8_t op) {
         "FFLOP_RD","FFLOP_WR","STACK_ADDR","GLOB_ADDR","STR_ADDR","CORE_ADDR","MEM_LD","MEM_ST",
         "LABEL","JMP","BRZ","BRNZ","BR_CMP","BR_CMP_IMM","BR_FCMP",
         "ARG","CORE_CALL","CORE_TAIL","EXTERN_CALL","CALL_IND","RET","VA_BASE",
-        "VLOAD","VSTORE","VSPLAT","VADD","VSUB","VMUL","VFMA","VBIT","VHSUM",
+        "VLOAD","VSTORE","VSPLAT","VADD","VSUB","VMUL","VFMA","VBIT","VMIN","VMAX","VHSUM",
         "PEEK8","PEEK32","PEEK64","POKE8","POKE32","POKE64",
         "INB","OUTB","OUTW","TIMER_TICKS","TIMER_FREQ","WFI","POWEROFF",
-        "LABEL_ADDR","JMP_IND","ATOMIC_LD","ATOMIC_ST","ATOMIC_ADD","COMPILER_BARRIER","BREAKPOINT","CLZ","ALLOCA",
+        "LABEL_ADDR","JMP_IND","SWITCH_TBL","ATOMIC_LD","ATOMIC_ST","ATOMIC_ADD","COMPILER_BARRIER","BREAKPOINT","CLZ","ALLOCA",
         "ATOMIC_RMW","ATOMIC_CAS","ATOMIC_FENCE","TLS_ADDR","MEM_BLOCK","ASM_FIXED","ARM64_ASM_REG"
     };
+    /* A positional table silently misattributes every name after a missing
+     * entry, which is exactly how VMIN/VMAX/SWITCH_TBL went unnoticed.
+     * Dividing by zero here is a compile-time error if they ever drift. */
+    enum { cf_op_names_match_enum = 1 / (sizeof(names) / sizeof(names[0]) == OP_COUNT) };
     return (op < OP_COUNT && names[op]) ? names[op] : "?";
 }
 

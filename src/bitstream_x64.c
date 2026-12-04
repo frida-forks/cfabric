@@ -2050,41 +2050,6 @@ static void emit_one_core_x64(IPCore *core) {
             store_xvec(n, xd);
             break;
         }
-        case OP_VEXTR: {
-            int xn = load_xvec(n->in0, 0);
-            int xd = dst_xfp(n, 0);
-            uint32_t lane = (uint32_t)n->imm;
-            if (n->aux == VEC_F32x4) {
-                uint32_t sel = lane & 3u;
-                eb(0x66); rex(false, xd, 0, xn); eb(0x0F); eb(0x70); modrm_rr(xd, xn);
-                eb((uint8_t)(sel | (sel << 2) | (sel << 4) | (sel << 6))); /* pshufd xd, xn, sel */
-            } else if (lane & 1u) {
-                rex(false, xd, 0, xn); eb(0x0F); eb(0x12); modrm_rr(xd, xn); /* movhlps xd, xn */
-            } else {
-                eb(0x66); rex(false, xd, 0, xn); eb(0x0F); eb(0x28); modrm_rr(xd, xn); /* movapd xd, xn */
-            }
-            store_xfp(n, xd);
-            break;
-        }
-        case OP_VINS: {
-            int xn = load_xvec(n->in0, 0);
-            int xs = load_xfp(n->in1, 1);
-            int xd = dst_xfp(n, 2);
-            uint32_t lane = (uint32_t)n->imm;
-            if (xd != xn) { /* movapd xd, xn */
-                eb(0x66); rex(false, xd, 0, xn); eb(0x0F); eb(0x28); modrm_rr(xd, xn);
-            }
-            if (n->aux == VEC_F32x4) {
-                eb(0x66); eb(0x0F); eb(0x3A); eb(0x21); modrm_rr(xd, xs);
-                eb((uint8_t)((lane & 3u) << 4)); /* insertps xd, xs, lane */
-            } else if (lane & 1u) {
-                eb(0x66); rex(false, xd, 0, xs); eb(0x0F); eb(0x14); modrm_rr(xd, xs); /* unpcklpd xd, xs */
-            } else { /* movsd xd, xs keeps xd's upper lane */
-                eb(0xF2); rex(false, xd, 0, xs); eb(0x0F); eb(0x10); modrm_rr(xd, xs);
-            }
-            store_xvec(n, xd);
-            break;
-        }
         case OP_VHSUM: {
             int xn = load_xvec(n->in0, 0);
             if (n->aux == VEC_F64x2) {

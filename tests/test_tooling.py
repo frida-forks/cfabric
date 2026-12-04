@@ -922,6 +922,67 @@ def test_heatmap_pgo(td):
     return ok
 
 
+def test_vector_spill_path(td):
+    """A spilled 128-bit value must survive the round trip.
+
+    Vector slots and vector wires take a 16-byte spill slot, and `ldr q`/`str q`
+    fault on a 16-byte-misaligned address.  CF_NO_VEC_PIN=1 forces every vector
+    slot to spill, which is the only way a test can reach that path; before this
+    existed, a core with an odd number of scalar spills left the spill base at
+    8 mod 16 and segfaulted the first time a vector wire spilled (Sudoku DLX in
+    the benchmark suite was the case that exposed it).
+    """
+    src = os.path.join(td, "vecspill.c")
+    with open(src, "w") as f:
+        f.write(
+            "#include <stdio.h>\n"
+            "static double a[64], b[64];\n"
+            "int main(void) {\n"
+            "    for (int i = 0; i < 64; i++) { a[i] = (double)i; b[i] = (double)(i * 2); }\n"
+            "    double s = 0.0;\n"
+            "    for (int i = 0; i < 64; i++) s += a[i] * b[i];\n"
+            "    printf(\"%.6f\\n\", s);\n"
+            "    return 0;\n"
+            "}\n")
+    norm_obj = os.path.join(td, "vecspill_norm.o")
+    force_obj = os.path.join(td, "vecspill_force.o")
+
+    env_norm = dict(os.environ)
+    env_norm.pop("CF_NO_VEC_PIN", None)
+    env_force = dict(os.environ)
+    env_force["CF_NO_VEC_PIN"] = "1"
+
+    r1 = subprocess.run([CF, "-c", "-o", norm_obj, src], capture_output=True, text=True, env=env_norm)
+    r2 = subprocess.run([CF, "-c", "-o", force_obj, src], capture_output=True, text=True, env=env_force)
+    if r1.returncode != 0 or r2.returncode != 0:
+        print(f"  [FAIL] vector spill path: compile failed ({(r1.stderr or r2.stderr).strip()[:160]})")
+        return False
+
+    with open(norm_obj, "rb") as f:
+        norm_bytes = f.read()
+    with open(force_obj, "rb") as f:
+        force_bytes = f.read()
+    if norm_bytes == force_bytes:
+        # The point of the test is that this path runs at all; if the program
+        # stopped vectorising, say so instead of passing vacuously.
+        print("  [FAIL] vector spill path: CF_NO_VEC_PIN changed nothing, so this "
+              "program no longer exercises vector spilling")
+        return False
+
+    outs = []
+    for env in (env_norm, env_force):
+        r = subprocess.run([CF, src], capture_output=True, text=True, env=env)
+        if r.returncode != 0:
+            print(f"  [FAIL] vector spill path: run failed rc={r.returncode} "
+                  f"{(r.stderr or r.stdout).strip()[:160]}")
+            return False
+        outs.append(r.stdout.strip())
+    ok = outs[0] == outs[1] and outs[0] != ""
+    print(f"  [{'PASS' if ok else 'FAIL'}] vector spill path: forced spill reproduces "
+          f"{outs[0]!r}")
+    return ok
+
+
 def main():
     print("\n=== Debug tooling (netlist / stats / wasm names) ===")
     if not os.path.exists(CF):
@@ -954,6 +1015,8 @@ def main():
         if not test_static_assert(td):
             fails += 1
         if not test_heatmap_pgo(td):
+            fails += 1
+        if not test_vector_spill_path(td):
             fails += 1
 
         src = os.path.join(td, "t.c")

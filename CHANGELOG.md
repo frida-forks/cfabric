@@ -100,6 +100,55 @@ All notable changes to CFabric are recorded here. The format follows
     register if it is genuinely hotter than the wire that loses it, which needs
     the heat model rather than a tier list.
 
+### Fixed
+
+- **A misaligned 128-bit spill segfaulted the generated program
+  (`src/bitstream_arm64.c`, `src/pnr.c`)**. Found by auditing the claim that the
+  previous commit's vec-slot work had "landed as capability" - it had not.
+  `s_spill_base` was `s_extra_int_base + num_extra_flops * 8`, i.e. only
+  8-byte granular, and a vector slot or wire is 16 bytes accessed with
+  `ldr q`/`str q`, which fault on a 16-byte-misaligned address.  Sudoku DLX was
+  the one benchmark shaped so that it crashed (segfault, exit 139) under
+  `CF_NO_VEC_PIN=1`:
+  - round `s_spill_base` up to 16 bytes;
+  - **and** give a 16-byte spill an even 8-byte index, which is the part that
+    actually mattered: a preceding scalar spill could leave `num_extra_flops`
+    or `num_spills` odd, so the value started 8 bytes past a 16-byte boundary;
+  - every vector spill address is now verified at frame setup and a misalignment
+    is a `cf_die` rather than a runtime segfault.  Reverting the fix reproduces
+    the old crash as the diagnostic `spill base 0x78 is not 16-byte aligned`.
+  Verified: all 16 benchmarks produce identical checksums with and without
+  `CF_NO_VEC_PIN=1`, codegen is unchanged for the other 15 (`0/15 changed`), and
+  the x86-64 backend is rebuilt and clean.
+- **`cf_op_name` was missing three op names (`src/netlist_dump.c`)**. The table is
+  positional, so the absent `VMIN`, `VMAX` and `SWITCH_TBL` entries shifted every
+  name from index 93 onward - `OP_VHSUM` printed as `PEEK8`, `OP_SWITCH_TBL` as
+  `ATOMIC_LD`, and the tail ops as `?`.  Names are now complete and the table is
+  sized from its initialiser with a compile-time check
+  (`1 / (array length == OP_COUNT)`), so a future op added without a name fails
+  the build instead of silently misattributing names.
+
+### Removed
+
+- **`OP_VEXTR` / `OP_VINS` (`src/cfabric_ir.h`, `src/bitstream_arm64.c`,
+  `src/bitstream_x64.c`, `src/pnr.c`, `src/gpu_emitter.c`)**. Added one commit
+  earlier as groundwork for paired vector slots, but they have **zero producers**
+  (`emit_node(OP_VEXTR/OP_VINS)` appears 0 times in the tree), so the emitter
+  cases had never executed and their encodings were only ever checked against the
+  assembler textually. With the pairing work closed, nothing will emit them.
+  Unreachable and untested code does not stay on `main` - the same rule that
+  removed pass 4e and the reciprocal-CSE pass.
+
+### Added
+
+- **`test_vector_spill_path` (`tests/test_tooling.py`)**. Nothing in `tests/`,
+  `tools/` or the `Makefile` referenced `CF_NO_VEC_PIN`, so the entire 128-bit
+  spill path had no automated coverage - which is how the segfault survived a
+  commit that claimed the path was tested. The test compiles a vector-bearing
+  program normally and with forced spilling, **fails if the two objects are
+  identical** (i.e. if the program stopped exercising the path, rather than
+  passing vacuously), and then requires both to print the same result.
+
 ### Notes
 
 - **The "fourth dimension" (pad 3-element state to 4) was measured and does not
