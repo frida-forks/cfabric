@@ -855,6 +855,73 @@ def test_static_assert(td):
     return True
 
 
+PGO_LOOP_SRC = """#include <stdio.h>
+static int step(int v) { return v + 1; }
+int main(void) {
+    int s = 0;
+    for (int i = 0; i < 200000; i++) s += step(i);
+    printf("%d\\n", s);
+    return 0;
+}
+"""
+
+
+def test_heatmap_pgo(td):
+    """The heat map must report real trip counts, not a cold-looking 10^depth.
+
+    Two defects used to make a 200k-iteration loop look cold: the profile key was
+    the ordinal among *all* labels (so heat-driven inlining remapped the counts
+    onto non-loop labels) and propagation only credited measured headers.  Both
+    are pinned here so the diagnostic that is supposed to find hot code cannot
+    silently go back to painting hot kernels cold.
+    """
+    if "ARM64" not in run([CF, "--version"]).stdout:
+        print("  [SKIP] --profile-gen is ARM64-only")
+        return True
+    src = os.path.join(td, "pgo_loop.c")
+    prof = os.path.join(td, "pgo_loop.cfprof")
+    with open(src, "w") as f:
+        f.write(PGO_LOOP_SRC)
+
+    r = run([CF, f"--profile-gen={prof}", src])
+    ok = r.returncode == 0 and os.path.exists(prof)
+    if ok:
+        with open(prof) as f:
+            body = f.read()
+        counts = [int(v) for v in re.findall(r"^LBL \S+ \d+ (\d+)$", body, re.M)]
+        ok = any(c >= 100000 for c in counts) and "CORE main" in body
+    print(f"  [{'PASS' if ok else 'FAIL'}] --profile-gen records loop trip counts")
+    if not ok:
+        print(f"         rc={r.returncode} err={r.stderr.strip()[:200]}")
+        return False
+
+    r = run([CF, f"--profile-use={prof}", "--heatmap", "--emit-only", src])
+    heat = r.stderr
+    ok = (r.returncode == 0 and "Spills" in heat and "CritCost" in heat and
+          "[PGO]" in heat and "loop headers bound" in heat)
+    print(f"  [{'PASS' if ok else 'FAIL'}] --heatmap reports PGO coverage and spill columns")
+    if not ok:
+        print(f"         rc={r.returncode} err={heat.strip()[:300]}")
+        return False
+
+    bound = re.search(r"\[PGO\] (\d+)/(\d+) loop headers bound", heat)
+    ok = bool(bound) and int(bound.group(1)) > 0
+    print(f"  [{'PASS' if ok else 'FAIL'}] PGO counters bind to loop headers")
+    if not ok:
+        print(f"         {heat.strip()[:300]}")
+        return False
+
+    main_row = [ln for ln in heat.splitlines() if ln.startswith("main ") and "|" in ln]
+    max_heat = 0
+    if main_row:
+        cells = [c.strip() for c in main_row[0].split("|")]
+        max_heat = int(cells[2]) if len(cells) > 2 and cells[2].isdigit() else 0
+    ok = max_heat >= 100000
+    print(f"  [{'PASS' if ok else 'FAIL'}] 200k-trip loop reports MaxHeat={max_heat} "
+          f"(expected >= 100000)")
+    return ok
+
+
 def main():
     print("\n=== Debug tooling (netlist / stats / wasm names) ===")
     if not os.path.exists(CF):
@@ -885,6 +952,8 @@ def main():
         if not test_pipelined_lexer(td):
             fails += 1
         if not test_static_assert(td):
+            fails += 1
+        if not test_heatmap_pgo(td):
             fails += 1
 
         src = os.path.join(td, "t.c")

@@ -1665,6 +1665,12 @@ static uint32_t     s_pgo_core_cnt = 0;
 static PgoLblEntry  s_pgo_lbls[MAX_LABELS];
 static uint32_t     s_pgo_lbl_cnt = 0;
 
+/* Coverage of the last --heatmap report: how many loop headers actually
+ * received a measured count.  A low ratio means the profile was trained on a
+ * build whose layout differs and the map should be treated as approximate. */
+static uint32_t     s_heat_pgo_loops_seen = 0;
+static uint32_t     s_heat_pgo_loops_bound = 0;
+
 void cf_pgo_save(const char *path) {
     FILE *f = fopen(path, "w");
     if (!f) {
@@ -1676,10 +1682,18 @@ void cf_pgo_save(const char *path) {
         const IPCore *core = &g_cf.cores[c];
         if (!core->is_defined || core->end_node <= core->start_node) continue;
         fprintf(f, "CORE %s %llu\n", core->name, (unsigned long long)g_cf_pgo_core_counts[c]);
+        /* Loop counters are keyed by their ordinal among *loop headers* only.
+         * Counting every label (the old key) made the ordinal depend on how
+         * many straight-line labels a build happened to emit, so as soon as
+         * heat-driven inlining changed the label layout between the training
+         * build and the optimized build every count landed on the wrong label
+         * (and usually on a label that is not a loop at all, which silently
+         * disabled propagation and made a 12M-trip loop look cold). */
         uint32_t ord = 0;
         for (uint32_t i = core->start_node; i < core->end_node; i++) {
             const Node *n = &g_cf.nodes[i];
             if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) {
+                if (!cf_pnr_is_loop_header((uint32_t)n->imm, i)) continue;
                 uint64_t cnt = (n->imm >= 0 && n->imm < MAX_LABELS) ? g_cf_pgo_lbl_counts[n->imm] : 0;
                 if (cnt > 0) {
                     fprintf(f, "LBL %s %u %llu\n", core->name, ord, (unsigned long long)cnt);
@@ -1723,6 +1737,11 @@ static uint32_t pgo_clamp(uint64_t v) {
     return v > 1000000000ULL ? 1000000000u : (uint32_t)v;
 }
 
+/* Longest chain of nested loops whose heat we track per core.  A core with
+ * more back-edges than this keeps the innermost ones (the outer ranges are
+ * still covered because a parent's heat is applied before its children). */
+#define HEAT_MAX_LOOPS 256
+
 void cf_compute_core_heat(const IPCore *core) {
     if (!core || !core->is_defined || core->end_node <= core->start_node) return;
     uint32_t start = core->start_node, end = core->end_node;
@@ -1738,40 +1757,100 @@ void cf_compute_core_heat(const IPCore *core) {
         }
     }
 
-    uint32_t lbl_ord = 0;
     for (uint32_t i = start; i < end; i++) {
         g_cf_node_heat[i] = base_heat;
         const Node *n = &g_cf.nodes[i];
-        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) {
-            s_opt_lbl_pos[n->imm] = i;
-            if (has_pgo) {
-                for (uint32_t k = 0; k < s_pgo_lbl_cnt; k++) {
-                    if (s_pgo_lbls[k].ordinal == lbl_ord &&
-                        strcmp(s_pgo_lbls[k].core, core->name) == 0) {
-                        uint32_t lh = pgo_clamp(s_pgo_lbls[k].count);
-                        if (lh > g_cf_node_heat[i]) g_cf_node_heat[i] = lh;
-                        break;
-                    }
-                }
-            }
-            lbl_ord++;
-        }
+        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) s_opt_lbl_pos[n->imm] = i;
     }
-    for (uint32_t back = start; back < end; back++) {
+
+    /* ---- Recover the loop nest from the back-edges ------------------------
+     * One record per back-edge: the header label it jumps to and the branch
+     * that closes the loop.  s_opt_lbl_pos[] already resolved label ids. */
+    typedef struct {
+        uint32_t hdr, back, span;
+        uint32_t count;      /* measured header executions (PGO) */
+        bool     bound;      /* count came from the profile */
+    } HeatLoop;
+    HeatLoop loops[HEAT_MAX_LOOPS];
+    uint32_t n_loops = 0;
+
+    for (uint32_t back = start; back < end && n_loops < HEAT_MAX_LOOPS; back++) {
         const Node *bn = &g_cf.nodes[back];
-        if (bn->flags & FLAG_DEAD) continue;
-        if (bn->op != OP_JMP && !is_opt_branch(bn->op)) continue;
+        if ((bn->flags & FLAG_DEAD) || (bn->op != OP_JMP && !is_opt_branch(bn->op))) continue;
         uint32_t hdr = s_opt_lbl_pos[bn->imm];
         if (hdr < start || hdr >= back) continue;
-        if (has_pgo) {
-            uint32_t lh = g_cf_node_heat[hdr];
-            for (uint32_t i = hdr; i <= back; i++) {
-                if (lh > g_cf_node_heat[i]) g_cf_node_heat[i] = lh;
+        loops[n_loops].hdr   = hdr;
+        loops[n_loops].back  = back;
+        loops[n_loops].span  = back - hdr;
+        loops[n_loops].count = 0;
+        loops[n_loops].bound = false;
+        n_loops++;
+    }
+
+    /* ---- Bind measured counts to loop headers -----------------------------
+     * Same key as cf_pgo_save(): the ordinal among loop-header labels.  The
+     * header set comes from the back-edges just collected (not from PnR, which
+     * has not run yet when heat is computed for inlining). */
+    if (has_pgo) {
+        uint32_t ord = 0;
+        for (uint32_t i = start; i < end; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if ((n->flags & FLAG_DEAD) || n->op != OP_LABEL) continue;
+            bool is_hdr = false;
+            for (uint32_t L = 0; L < n_loops; L++) {
+                if (loops[L].hdr == i) { is_hdr = true; break; }
             }
+            if (!is_hdr) continue;
+            for (uint32_t k = 0; k < s_pgo_lbl_cnt; k++) {
+                if (s_pgo_lbls[k].ordinal != ord ||
+                    strcmp(s_pgo_lbls[k].core, core->name) != 0) continue;
+                for (uint32_t L = 0; L < n_loops; L++) {
+                    if (loops[L].hdr == i) {
+                        loops[L].count = pgo_clamp(s_pgo_lbls[k].count);
+                        loops[L].bound = true;
+                    }
+                }
+                break;
+            }
+            ord++;
+        }
+    }
+
+    /* ---- Propagate outermost-first so inner headers inherit outer heat ----
+     * A loop's body executes at least as often as its header, so the body heat
+     * is the max of (measured header count, inherited heat).  Unmeasured loops
+     * inherit the enclosing loop instead of silently dropping back to the core
+     * entry count, which is what made a 12M-trip body look cold. */
+    for (uint32_t a = 1; a < n_loops; a++) {          /* insertion sort, desc by span */
+        HeatLoop key = loops[a];
+        int b = (int)a - 1;
+        while (b >= 0 && loops[b].span < key.span) {
+            loops[b + 1] = loops[b];
+            b--;
+        }
+        loops[b + 1] = key;
+    }
+
+    for (uint32_t L = 0; L < n_loops; L++) {
+        uint32_t hdr = loops[L].hdr, back = loops[L].back;
+        uint32_t hdr_heat = g_cf_node_heat[hdr];
+        uint32_t body;
+        if (loops[L].bound) {
+            body = (loops[L].count > hdr_heat) ? loops[L].count : hdr_heat;
+        } else if (has_pgo) {
+            body = hdr_heat;                          /* inherit the enclosing trip count */
         } else {
-            for (uint32_t i = hdr; i <= back; i++) {
-                if (g_cf_node_heat[i] < 1000000u) g_cf_node_heat[i] *= 10u;
-            }
+            body = (hdr_heat < 1000000u) ? hdr_heat * 10u : hdr_heat;  /* 10^depth model */
+        }
+        for (uint32_t i = hdr; i <= back; i++) {
+            if (body > g_cf_node_heat[i]) g_cf_node_heat[i] = body;
+        }
+    }
+
+    if (has_pgo) {
+        for (uint32_t L = 0; L < n_loops; L++) {
+            s_heat_pgo_loops_seen++;
+            if (loops[L].bound) s_heat_pgo_loops_bound++;
         }
     }
 }
@@ -1798,13 +1877,20 @@ uint32_t cf_op_latency(uint8_t op) {
 }
 
 void cf_dump_heatmap(void) {
-    uint32_t int_bud = (g_cf.target_arch == ARCH_ARM64) ? 10u :
+    /* Report the pools the ARM64 allocator can actually colour into (10
+     * callee-saved + x15/x14 ints, d8..d15 + d16..d23 floats); the old "/8f"
+     * budget made a 16-register pool look like an 8-register one. */
+    uint32_t int_bud = (g_cf.target_arch == ARCH_ARM64) ? 12u :
                        (g_cf.target_arch == ARCH_RV64)  ? 11u : 5u;
-    uint32_t fp_bud  = (g_cf.target_arch == ARCH_RV64)  ? 12u : 8u;
+    uint32_t fp_bud  = (g_cf.target_arch == ARCH_ARM64) ? 16u :
+                       (g_cf.target_arch == ARCH_RV64)  ? 12u : 8u;
     fprintf(stderr, "\n=== CFabric Component & Wire Heat Map ===\n");
-    fprintf(stderr, "%-26s | %5s | %7s | %10s | %9s | %8s | %s\n",
-            "IP Core", "Nodes", "MaxHeat", "CritCost", "HotSpills", "HotCalls", "RegPressure");
-    fprintf(stderr, "-------------------------------------------------------------------------------------------------\n");
+    fprintf(stderr, "%-26s | %5s | %8s | %12s | %6s | %9s | %8s | %s\n",
+            "IP Core", "Nodes", "MaxHeat", "CritCost", "Spills", "HotSpills", "HotCalls", "RegPressure");
+    fprintf(stderr,
+            "-------------------------------------------------------------------------------------------------------------\n");
+    s_heat_pgo_loops_seen = 0;
+    s_heat_pgo_loops_bound = 0;
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         const IPCore *core = &g_cf.cores[c];
         if (!core->is_defined || core->end_node <= core->start_node) continue;
@@ -1817,7 +1903,12 @@ void cf_dump_heatmap(void) {
             live++;
             uint32_t h = g_cf_node_heat[i];
             if (h > max_h) max_h = h;
-            crit_cost += (uint64_t)h * (uint64_t)cf_op_latency(n->op);
+            /* A spilled value costs a store and a reload on top of its op, so
+             * charge it here; without this the model rated a 65-spill kernel
+             * (10.5 ms) as cheaper than a 1-spill kernel (6.7 ms). */
+            uint32_t lat = cf_op_latency(n->op);
+            if (n->reg == REG_SPILLED) lat += 8u;
+            crit_cost += (uint64_t)h * (uint64_t)lat;
             if (h >= 10u) {
                 if (n->reg == REG_SPILLED) hot_spills++;
                 if (n->op == OP_CORE_CALL || n->op == OP_EXTERN_CALL || n->op == OP_CALL_IND) hot_calls++;
@@ -1826,8 +1917,15 @@ void cf_dump_heatmap(void) {
         char rp[32];
         snprintf(rp, sizeof(rp), "%u/%ui %u/%uf",
                  core->num_int_flops, int_bud, core->num_fp_flops, fp_bud);
-        fprintf(stderr, "%-26s | %5u | %7u | %10llu | %9u | %8u | %s\n",
-                core->name, live, max_h, (unsigned long long)crit_cost, hot_spills, hot_calls, rp);
+        fprintf(stderr, "%-26s | %5u | %8u | %12llu | %6u | %9u | %8u | %s\n",
+                core->name, live, max_h, (unsigned long long)crit_cost,
+                core->num_spills, hot_spills, hot_calls, rp);
+    }
+    if (s_heat_pgo_loops_seen) {
+        fprintf(stderr, "[PGO] %u/%u loop headers bound to measured counts%s\n",
+                s_heat_pgo_loops_bound, s_heat_pgo_loops_seen,
+                s_heat_pgo_loops_bound < s_heat_pgo_loops_seen
+                    ? " (unbound loops inherit their enclosing trip count)" : "");
     }
 }
 
@@ -5093,9 +5191,50 @@ static void pass_cfg_peephole(IPCore *core) {
 #define SROA_MAX_BASES  64
 #define SROA_MAX_SLICES 64
 
+/* Resolve `w` to a live OP_STACK_ADDR wire, looking through one OP_COPY.
+ * The synthesizer materialises a stack base once and COPYs it per access, so
+ * every `a[i]` reaches the memory op as STACK_ADDR -> COPY -> MEM_*; without
+ * this the base looks address-taken and pass_sroa never promotes an array. */
+static uint32_t sroa_base_wire(const Node *nodes, uint32_t start, uint32_t end, uint16_t w) {
+    if (w == WIRE_NONE || w < start || w >= end) return WIRE_NONE;
+    const Node *n = &nodes[w];
+    if (n->flags & FLAG_DEAD) return WIRE_NONE;
+    if (n->op == OP_STACK_ADDR) return w;
+    if (n->op == OP_COPY && n->in0 >= start && n->in0 < end) {
+        const Node *s = &nodes[n->in0];
+        if (!(s->flags & FLAG_DEAD) && s->op == OP_STACK_ADDR) return n->in0;
+    }
+    return WIRE_NONE;
+}
+
+/* True when no use of `w` is anything other than a direct-frame memory base
+ * (in0 of a MEM_LD / MEM_ST carrying an immediate offset).  Only then is
+ * copying the base out harmless -- i.e. the address never really escapes.
+ * A copy with no uses at all is dead and equally harmless. */
+static bool sroa_wire_only_mem_base(const Node *nodes, uint32_t start, uint32_t end, uint16_t w) {
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        uint16_t ops[3] = { n->in0, n->in1, n->in2 };
+        for (int k = 0; k < 3; k++) {
+            if (ops[k] != w) continue;
+            if (k != 0) return false;
+            if (n->op != OP_MEM_LD && n->op != OP_MEM_ST) return false;
+            if (n->in1 != WIRE_NONE || n->imm < 0) return false;
+        }
+    }
+    return true;
+}
+
 static bool pass_sroa(IPCore *core) {
+    const bool sroa_dbg = getenv("CF_SROA_DEBUG") != NULL;
+#define SROA_LOG(...) do { if (sroa_dbg) { fprintf(stderr, "[sroa %s] ", core->name); \
+                           fprintf(stderr, __VA_ARGS__); } } while (0)
     if (core->local_mem_bytes == 0 || core->dynamic_stack || core->label_addresses ||
         core->uses_va_start || core->has_tail_call || (g_cf.cli_flags & CLI_VERILOG)) {
+        SROA_LOG("skip: lmem=%u dyn=%d lbladdr=%d va=%d tail=%d\n",
+                 core->local_mem_bytes, core->dynamic_stack, core->label_addresses,
+                 core->uses_va_start, core->has_tail_call);
         return false;
     }
     uint32_t start = core->start_node, end = core->end_node;
@@ -5146,10 +5285,20 @@ static bool pass_sroa(IPCore *core) {
             if (w == WIRE_NONE || w < start || w >= end) continue;
             const Node *wn = &g_cf.nodes[w];
             if ((wn->flags & FLAG_DEAD) || wn->op != OP_STACK_ADDR) continue;
-            bool ok = (n->op == OP_MEM_LD || n->op == OP_MEM_ST) &&
-                      k == 0 && w != n->in1 && w != n->in2 &&
-                      n->in1 == WIRE_NONE && n->imm >= 0;
+            bool ok;
+            if (n->op == OP_COPY && k == 0) {
+                /* base -> COPY: legal when the copy only ever feeds a base. */
+                ok = sroa_wire_only_mem_base(g_cf.nodes, start, end, (uint16_t)i);
+            } else {
+                ok = (n->op == OP_MEM_LD || n->op == OP_MEM_ST) &&
+                     k == 0 && w != n->in1 && w != n->in2 &&
+                     n->in1 == WIRE_NONE && n->imm >= 0;
+            }
             if (!ok) {
+                if (sroa_dbg)
+                    SROA_LOG("taint base(off=%d) via w%u op=%s k=%d in1=%d in2=%d imm=%d\n",
+                             (int)wn->imm, i, cf_op_name(n->op), k, (int)n->in1,
+                             (int)n->in2, (int)n->imm);
                 for (int b = 0; b < n_bases; b++) {
                     if (bases[b] == wn->imm) { base_tainted[b] = 1; break; }
                 }
@@ -5174,8 +5323,14 @@ static bool pass_sroa(IPCore *core) {
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
         if ((n->flags & FLAG_DEAD) || (n->op != OP_MEM_LD && n->op != OP_MEM_ST)) continue;
+        if (sroa_dbg)
+            SROA_LOG("mem w%u op=%s in0=%d in1=%d in2=%d imm=%d aux=%u\n", i,
+                     cf_op_name(n->op), (int)n->in0, (int)n->in1, (int)n->in2,
+                     (int)n->imm, (unsigned)n->aux);
         if (n->in1 != WIRE_NONE || n->in0 == WIRE_NONE || n->in0 < start || n->in0 >= end) continue;
-        const Node *bn = &g_cf.nodes[n->in0];
+        uint16_t base_w = sroa_base_wire(g_cf.nodes, start, end, n->in0);
+        if (base_w == WIRE_NONE) continue;
+        const Node *bn = &g_cf.nodes[base_w];
         if ((bn->flags & FLAG_DEAD) || bn->op != OP_STACK_ADDR || n->imm < 0) continue;
 
         int b_idx = -1;
@@ -5221,7 +5376,7 @@ static bool pass_sroa(IPCore *core) {
         }
     }
 
-    if (n_slices == 0) return false;
+    if (n_slices == 0) { SROA_LOG("no slices (bases=%d)\n", n_bases); return false; }
 
     /* Reject any overlapping slices or slices owned by a tainted base. */
     for (int a = 0; a < n_slices; a++) {
@@ -5243,14 +5398,32 @@ static bool pass_sroa(IPCore *core) {
         }
     }
 
-    /* Promote hottest clean slices within Flip-Flop budget (<=8 int, <=8 fp). */
+    /* Promote hottest clean slices, but only into the half of the register pool
+     * the core is not already using.  Promoted slices compete with the core's
+     * own temporaries, and the two failure modes are measurable: on ARM64
+     * promoting 16 slices of a 36-double kernel costs 12.4 ms against 6.5 ms
+     * for 8, and promoting into an already-saturated core (raytracer's `shade`
+     * sits at 8/16 fp before SROA) turns 2.10 ms into 5.25 ms.  Keeping the
+     * promoted set plus the existing slots inside half the pool leaves the
+     * other half for operands and spilled-value scratch. */
+    int sroa_int_pool = 8, sroa_fp_pool = 8;
+    switch (g_cf.target_arch) {
+    case ARCH_ARM64: sroa_int_pool = 12; sroa_fp_pool = 16; break;
+    case ARCH_X64:   sroa_int_pool = 5;  sroa_fp_pool = 8;  break;
+    case ARCH_RV64:  sroa_int_pool = 11; sroa_fp_pool = 12; break;
+    default: break;
+    }
+    int sroa_int_bud = sroa_int_pool / 2;
+    int sroa_fp_bud  = sroa_fp_pool  / 2;
+    if (sroa_int_bud < 1) sroa_int_bud = 1;
+    if (sroa_fp_bud  < 1) sroa_fp_bud  = 1;
     int promo_int = 0, promo_fp = 0, promoted = 0;
     while (core->num_locals < MAX_LOCALS) {
         int best = -1;
         uint16_t best_hits = 0;
         for (int s = 0; s < n_slices; s++) {
             if (slices[s].bad || slices[s].promote) continue;
-            if (slices[s].is_fp ? (promo_fp >= 8) : (promo_int >= 8)) continue;
+            if (slices[s].is_fp ? (promo_fp >= sroa_fp_bud) : (promo_int >= sroa_int_bud)) continue;
             if (slices[s].hits > best_hits) {
                 best_hits = slices[s].hits;
                 best = s;
@@ -5269,6 +5442,14 @@ static bool pass_sroa(IPCore *core) {
         if (sl->is_fp) promo_fp++;
         else promo_int++;
     }
+    {
+        int n_bad = 0;
+        for (int s = 0; s < n_slices; s++) if (slices[s].bad) n_bad++;
+        int n_taint = 0;
+        for (int b = 0; b < n_bases; b++) if (base_tainted[b]) n_taint++;
+        SROA_LOG("bases=%d tainted=%d slices=%d bad=%d promoted=%d\n",
+                 n_bases, n_taint, n_slices, n_bad, promoted);
+    }
     if (promoted == 0) return false;
 
     /* Rewrite promoted MEM_LD / MEM_ST via s_inl_buf so 32-bit stores can insert SXTW/UXTW cleanly. */
@@ -5279,14 +5460,16 @@ static bool pass_sroa(IPCore *core) {
         int match = -1;
         if ((n.op == OP_MEM_LD || n.op == OP_MEM_ST) &&
             n.in1 == WIRE_NONE && n.in0 != WIRE_NONE && n.in0 >= start && n.in0 < end &&
-            !(g_cf.nodes[n.in0].flags & FLAG_DEAD) &&
-            g_cf.nodes[n.in0].op == OP_STACK_ADDR && n.imm >= 0) {
-            int64_t abs_off = (int64_t)g_cf.nodes[n.in0].imm + (int64_t)n.imm;
-            uint8_t mk = MEM_AUX_KIND(n.aux);
-            for (int s = 0; s < n_slices; s++) {
-                if (slices[s].promote && slices[s].off == abs_off && slices[s].mk == mk) {
-                    match = s;
-                    break;
+            n.imm >= 0) {
+            uint16_t bw = sroa_base_wire(g_cf.nodes, start, end, n.in0);
+            if (bw != WIRE_NONE) {
+                int64_t abs_off = (int64_t)g_cf.nodes[bw].imm + (int64_t)n.imm;
+                uint8_t mk = MEM_AUX_KIND(n.aux);
+                for (int s = 0; s < n_slices; s++) {
+                    if (slices[s].promote && slices[s].off == abs_off && slices[s].mk == mk) {
+                        match = s;
+                        break;
+                    }
                 }
             }
         }

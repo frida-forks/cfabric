@@ -24,10 +24,15 @@ Each row reports:
 | `IP Core` | C function (synthesized IP core) |
 | `Nodes` | Post-DCE live netlist nodes |
 | `MaxHeat` | Peak execution heat inside the core (`10^loop_depth` statically, or real iteration count under `--profile-use`) |
-| `CritCost` | Latency-weighted cycle estimate: $\sum (\text{heat} \times \text{op\_latency})$ |
+| `CritCost` | Latency-weighted cycle estimate: $\sum (\text{heat} \times \text{op\_latency})$, with a **+8 penalty on spilled nodes** (store + reload) |
+| `Spills` | Spill-storage slots allocated in the core, i.e. values that had to be written to and reloaded from the frame. These are usually *wires* (short-lived operands), not C variables: measured across `bench/benchmark_vs_clang.py`, every core colours 100% of its Flip-Flop slots and the spills are combinatorials that ran out of registers |
 | `HotSpills` | Spilled nodes at `heat >= 10` (register-allocation bottlenecks) |
 | `HotCalls` | Un-inlined function calls at `heat >= 10` |
-| `RegPressure` | Pinned Flip-Flops vs ISA callee-saved budget (`int/budget_i fp/budget_f`) |
+| `RegPressure` | Pinned Flip-Flops vs the ISA pool the allocator can actually colour (`int/budget_i fp/budget_f`). ARM64 reports `12i 16f` = x19..x28 + x15/x14 and d8..d15 + d16..d23 |
+
+`CritCost` charges spills because a spilled value costs a store and a reload on top of its
+own op. Without that term the model rated a 65-spill kernel at 10.5 ms as *cheaper* than a
+1-spill kernel at 6.5 ms — i.e. it pointed the wrong way.
 
 ### Latency Weights (`CritCost`)
 `cf_op_latency()` weights each netlist opcode by approximate hardware cycle cost so expensive operations stand out from 1-cycle ALU ops:
@@ -57,8 +62,18 @@ CORE propagate_grid 1181
 LBL propagate_grid 0 2003
 LBL propagate_grid 1 162243
 LBL propagate_grid 2 485760
-LBL propagate_grid 12 486045
+LBL propagate_grid 3 486045
 ```
+
+> **Label key.** An `LBL` ordinal counts *loop headers only*, not every label. It used to
+> count every label, which made the key depend on how many straight-line labels a build
+> emitted: as soon as heat-driven inlining changed the label layout between the training
+> build and the optimized build, the counts landed on the wrong labels — usually on labels
+> that are not loops at all, which silently disabled heat propagation. The map now prints
+> its coverage, and unbound loops inherit their enclosing trip count:
+> ```text
+> [PGO] 7/11 loop headers bound to measured counts (unbound loops inherit their enclosing trip count)
+> ```
 
 ### Step 2: Compile or inspect with real PGO heat
 ```bash
@@ -69,19 +84,23 @@ LBL propagate_grid 12 486045
 ./cfabric --profile-use=/tmp/sudoku.cfprof examples/sudoku_dlx.c
 ```
 
-Example output on `examples/sudoku_dlx.c`:
+Example output on `bench/benchmark_vs_clang.py`'s 3-Body Orbit (200k steps):
 ```text
-=== CFabric Component & Wire Heat Map ===
-IP Core                    | Nodes | MaxHeat |   CritCost | HotSpills | HotCalls | RegPressure
--------------------------------------------------------------------------------------------------
-propagate_grid             |   328 |  486045 |  154409001 |         0 |        1 | 10/10i 0/8f
-dlx_search                 |   337 |  198207 |    7228073 |         0 |        1 | 9/10i 0/8f
-run_digit_forcing_chains   |   301 |   23409 |    2499924 |         0 |        4 | 10/10i 0/8f
-assign_in                  |   111 |   12545 |    1482819 |         0 |        0 | 0/10i 0/8f
-dlx_cover                  |    57 |   15651 |     942624 |         0 |        0 | 1/10i 0/8f
+IP Core        | Nodes |  MaxHeat |      CritCost | Spills | HotSpills | HotCalls | RegPressure
+bench_kernel   |   592 | 12000000 |   10488056580 |      3 |        15 |        0 | 0/12i 6/16f
+main           |    58 |       50 |          1305 |      0 |         0 |        2 | 3/12i 1/16f
+[PGO] 5/5 loop headers bound to measured counts
 ```
 
-With real PGO data, `CritCost` immediately identifies that `propagate_grid` accounts for ~92% of total cycles (`154.4M`) and is at `10/10i` register saturation — whereas static `10^d` heat previously ranked `run_digit_forcing_chains` higher due to deeper nesting.
+Heat is propagated outermost-first: a loop body is the max of its measured header count and
+the heat it inherits, and every node inside the loop is raised to that value. Two older
+behaviours made hot kernels look cold:
+
+* propagation copied only the *header's* heat over `[header, back-edge]`, so a back edge
+  that did not resolve left the whole body at the core-entry count (3-body reported
+  `CritCost = 138,840` for a 200,000-iteration body; it is now `1.05e10`);
+* loops with no measured counter dropped back to the core-entry count instead of inheriting
+  the enclosing loop.
 
 ---
 

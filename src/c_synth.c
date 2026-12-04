@@ -3807,6 +3807,22 @@ static bool is_unroll_int_var(const LocalVar *lv) {
            (lv->type.base == TY_I32 || lv->type.base == TY_I64);
 }
 
+/* Current compile-time value of a local, when its Flip-Flop wire is already a
+ * folded OP_CONST.  This is what makes `for (j = i + 1; j < 3; j++)` unrollable:
+ * while the enclosing loop is being unrolled, `i` is a literal, so the inner
+ * loop has a constant trip count too -- and only then do the `px[j]` indices
+ * become constants, which is the precondition for pass_sroa to promote the
+ * array to Flip-Flops instead of leaving it in the stack frame. */
+static bool slot_const_value(uint16_t slot, int64_t *out) {
+    if (slot >= MAX_LOCALS) return false;
+    uint16_t w = s_var_wire[slot];
+    if (w == WIRE_NONE || w >= g_cf.node_count) return false;
+    const Node *n = &g_cf.nodes[w];
+    if (n->op != OP_CONST || (n->flags & FLAG_FLOAT) || n->imm < 0) return false;
+    *out = g_cf.consts[n->imm];
+    return true;
+}
+
 static int alloc_temp_int_slot(void) {
     if (s_cur_core->num_locals == MAX_LOCALS) cf_die((int)cur_line(), "too many locals");
     uint16_t sl = cf_add_core_slot(s_cur_core, (FlopSlot){0});
@@ -5975,6 +5991,28 @@ static void synth_stmt_value(ExprVal *value) {
                 init_iv_name = tok_name(&g_cf.tokens[init_end - 5]);
                 init_c0 = -g_cf.tokens[init_end - 2].val;
                 has_const_init = true;
+            } else if (init_end >= init_start + 6 &&
+                       g_cf.tokens[init_end - 2].kind == TOK_INT &&
+                       (g_cf.tokens[init_end - 3].kind == TOK_PLUS ||
+                        g_cf.tokens[init_end - 3].kind == TOK_MINUS) &&
+                       g_cf.tokens[init_end - 4].kind == TOK_IDENT &&
+                       g_cf.tokens[init_end - 5].kind == TOK_ASSIGN &&
+                       g_cf.tokens[init_end - 6].kind == TOK_IDENT) {
+                /* Affine init: `iv = <ident> +/- K`.  Folds to a constant when
+                 * <ident> currently holds a literal, i.e. when this loop sits
+                 * inside an outer loop that is being unrolled.  Triangular
+                 * patterns like the 3-body `for (j = i + 1; j < 3; j++)` only
+                 * unroll (and therefore only constant-fold their array indices)
+                 * this way. */
+                CfStr src_name = tok_name(&g_cf.tokens[init_end - 4]);
+                int src_idx = cf_synth_find_local(src_name);
+                int64_t base = 0;
+                if (src_idx >= 0 && slot_const_value(s_locals[src_idx].slot, &base)) {
+                    int64_t k = (int64_t)g_cf.tokens[init_end - 2].val;
+                    init_iv_name = tok_name(&g_cf.tokens[init_end - 6]);
+                    init_c0 = (g_cf.tokens[init_end - 3].kind == TOK_MINUS) ? base - k : base + k;
+                    has_const_init = true;
+                }
             }
             (void)eq_p;
         }
@@ -6137,6 +6175,23 @@ static void synth_stmt_value(ExprVal *value) {
                     s_local_count = prev_locals;
                     return;
                 }
+            }
+
+            /* Zero-trip counted loop: the init and the bound are both folded
+             * constants and the init already reaches/passes the bound, so the
+             * body never runs.  Emit nothing.  This matters beyond the usual
+             * dead-code argument: the residual loop's body still *synthesizes*
+             * its indexed array accesses (here `px[j]` with a runtime `j`),
+             * and those accesses taint the array's stack base, which stops
+             * pass_sroa from promoting the array into Flip-Flops even though
+             * the loop can never execute. */
+            if ((iv_ok || (iv_ok_nested && has_nested)) &&
+                const_init_match && bound_is_const && step_is_const && step_c > 0 &&
+                init_c0 >= bound_c) {
+                flush_dirty_flops();
+                cf_token_pos = body_end;
+                s_local_count = prev_locals;
+                return;
             }
 
             /* Case B: 4x/2x unroll constant-trip inner loops (e.g. Mandelbrot i < 64, peer scans) */

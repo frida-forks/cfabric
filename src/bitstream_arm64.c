@@ -1310,6 +1310,55 @@ static void emit_one_core_arm64(IPCore *core) {
         if (ok && rem == 0) s_cmp_flags_only[k] = 1;
     }
 
+    /* ---- Fold `sp + frame_off` stack bases into the memory operand --------
+     * A local array element otherwise costs one `add xN, sp, #0xNN` per
+     * STACK_ADDR plus `ldr d0, [xN, #8]`, and xN stays busy for the whole
+     * function.  `ldr d0, [sp, #0xNN+8]` needs no base register at all: on the
+     * 3-body kernel 62 of the 75 `add`s in the hot loop were exactly this.
+     * A base is folded only when every one of its uses is a direct frame access
+     * with an unsigned, naturally-aligned 12-bit-scaled offset, so an address
+     * that escapes (or a huge frame) is left exactly as before. */
+    static uint8_t s_arm_frame_fold[MAX_NODES];
+    static int32_t s_arm_frame_off[MAX_NODES];
+    for (uint32_t k = core->start_node; k < core->end_node; k++) s_arm_frame_fold[k] = 0;
+    for (uint32_t k = core->start_node; k < core->end_node; k++) {
+        const Node *sa = &g_cf.nodes[k];
+        if ((sa->flags & FLAG_DEAD) || sa->op != OP_STACK_ADDR) continue;
+        if (s_arm_skip_emit[k] || s_core_wire_uses[k] == 0) continue;
+        if (sa->reg == REG_SPILLED || sa->reg == REG_NONE) continue; /* keep the spill round-trip intact */
+        bool foldable = true;
+        for (uint32_t u = core->start_node; u < core->end_node && foldable; u++) {
+            const Node *un = &g_cf.nodes[u];
+            if ((un->flags & FLAG_DEAD) || s_arm_skip_emit[u]) continue;
+            if (un->in0 != (uint16_t)k) {
+                if (un->in1 == (uint16_t)k || un->in2 == (uint16_t)k) foldable = false;
+                continue;
+            }
+            if ((un->op != OP_MEM_LD && un->op != OP_MEM_ST) || un->in1 != WIRE_NONE) {
+                foldable = false;
+                break;
+            }
+            uint32_t width = cf_mem_width(MEM_AUX_KIND(un->aux));
+            if (width == 0) { foldable = false; break; }
+            uint32_t sh = (width >= 8u) ? 3u : (width >= 4u) ? 2u : (width >= 2u) ? 1u : 0u;
+            int64_t total = (int64_t)s_local_mem_base + (int64_t)sa->imm + (int64_t)un->imm;
+            if (total < 0 || (uint64_t)total > (uint64_t)(4095u << sh) ||
+                (total & ((int64_t)width - 1)) != 0) {
+                foldable = false;
+                break;
+            }
+        }
+        if (!foldable) continue;
+        s_arm_skip_emit[k] = 1;
+        for (uint32_t u = core->start_node; u < core->end_node; u++) {
+            const Node *un = &g_cf.nodes[u];
+            if ((un->flags & FLAG_DEAD) || s_arm_skip_emit[u] || un->in0 != (uint16_t)k) continue;
+            s_arm_frame_fold[u] = 1;
+            s_arm_frame_off[u]  = (int32_t)((int64_t)s_local_mem_base + (int64_t)sa->imm +
+                                            (int64_t)un->imm);
+        }
+    }
+
     /* Pending call arguments bundle (Darwin ARM64 variadic args go on stack) */
     uint32_t vararg_stack = 0;
     uint32_t stack_arg_offset = 0;
@@ -2040,13 +2089,17 @@ static void emit_one_core_arm64(IPCore *core) {
                 uint32_t j = arm64_next_live(core, i, s_arm_skip_emit, false);
                 if (j < core->end_node) {
                     const Node *n2 = &g_cf.nodes[j];
-                    if (n2->op == OP_MEM_LD && n2->in1 == WIRE_NONE && n2->in0 == n->in0 &&
+                    bool same_base = (s_arm_frame_fold[i] || s_arm_frame_fold[j])
+                                         ? (s_arm_frame_fold[i] && s_arm_frame_fold[j])
+                                         : (n2->in0 == n->in0);
+                    if (n2->op == OP_MEM_LD && n2->in1 == WIRE_NONE && same_base &&
                         !(object && s_glob_fold_gid[j] != UINT32_MAX) &&
                         MEM_AUX_KIND(n2->aux) == mk &&
                         n->reg != REG_NONE && n->reg != REG_SPILLED &&
                         n2->reg != REG_NONE && n2->reg != REG_SPILLED) {
                         int64_t stride = (mk == MEM_I64 || mk == MEM_F64) ? 8 : 4;
-                        int64_t o1 = (int64_t)n->imm, o2 = (int64_t)n2->imm;
+                        int64_t o1 = s_arm_frame_fold[i] ? (int64_t)s_arm_frame_off[i] : (int64_t)n->imm;
+                        int64_t o2 = s_arm_frame_fold[j] ? (int64_t)s_arm_frame_off[j] : (int64_t)n2->imm;
                         int64_t lo = (o1 < o2) ? o1 : o2;
                         if ((o2 - o1 == stride || o1 - o2 == stride) &&
                             (lo % stride) == 0 && lo >= -64 * stride && lo <= 63 * stride) {
@@ -2055,7 +2108,7 @@ static void emit_one_core_arm64(IPCore *core) {
                             uint32_t rt2 = fp_mk ? REG_FP_NUM(n2->reg) : (uint32_t)n2->reg;
                             if (o2 < o1) { uint32_t t = rt1; rt1 = rt2; rt2 = t; }
                             if (rt1 != rt2) {
-                                uint32_t base = load_int_op(n->in0, 8);
+                                uint32_t base = s_arm_frame_fold[i] ? 31u : load_int_op(n->in0, 8);
                                 uint32_t opc = (mk == MEM_I64) ? 0xA9400000u :
                                                (mk == MEM_F64) ? 0x6D400000u :
                                                (mk == MEM_F32) ? 0x2D400000u :
@@ -2069,14 +2122,15 @@ static void emit_one_core_arm64(IPCore *core) {
                     }
                 }
             }
-            uint32_t base = load_int_op(n->in0, 8);
+            uint32_t base = s_arm_frame_fold[i] ? 31u : load_int_op(n->in0, 8);
+            int32_t  mem_off = s_arm_frame_fold[i] ? s_arm_frame_off[i] : n->imm;
             if (mk == MEM_F32 || mk == MEM_F64) {
                 uint32_t dd = dst_fp_reg(n, 0);
-                emit_arm_mem_op(false, mk, dd, base, n->in1, sc, n->imm);
+                emit_arm_mem_op(false, mk, dd, base, n->in1, sc, mem_off);
                 store_fp_dst(n, dd);
             } else {
                 uint32_t rd = dst_int_reg(n, 8);
-                emit_arm_mem_op(false, mk, rd, base, n->in1, sc, n->imm);
+                emit_arm_mem_op(false, mk, rd, base, n->in1, sc, mem_off);
                 store_int_dst(n, rd);
             }
             break;
@@ -2110,10 +2164,14 @@ static void emit_one_core_arm64(IPCore *core) {
                     uint8_t mk2 = MEM_AUX_KIND(n2->aux);
                     bool same_kind = (mk == mk2) ||
                                      ((mk == MEM_I32 || mk == MEM_U32) && (mk2 == MEM_I32 || mk2 == MEM_U32));
-                    if (n2->op == OP_MEM_ST && n2->in1 == WIRE_NONE && n2->in0 == n->in0 &&
+                    if (n2->op == OP_MEM_ST && n2->in1 == WIRE_NONE &&
+                        ((s_arm_frame_fold[i] || s_arm_frame_fold[j])
+                             ? (s_arm_frame_fold[i] && s_arm_frame_fold[j])
+                             : (n2->in0 == n->in0)) &&
                         !(object && s_glob_fold_gid[j] != UINT32_MAX) && same_kind) {
                         int64_t stride = (mk == MEM_I64 || mk == MEM_F64) ? 8 : 4;
-                        int64_t o1 = (int64_t)n->imm, o2 = (int64_t)n2->imm;
+                        int64_t o1 = s_arm_frame_fold[i] ? (int64_t)s_arm_frame_off[i] : (int64_t)n->imm;
+                        int64_t o2 = s_arm_frame_fold[j] ? (int64_t)s_arm_frame_off[j] : (int64_t)n2->imm;
                         int64_t lo = (o1 < o2) ? o1 : o2;
                         if ((o2 - o1 == stride || o1 - o2 == stride) &&
                             (lo % stride) == 0 && lo >= -64 * stride && lo <= 63 * stride) {
@@ -2150,7 +2208,7 @@ static void emit_one_core_arm64(IPCore *core) {
                                 }
                             }
                             if (ok_pair) {
-                                uint32_t base = load_int_op(n->in0, 8);
+                                uint32_t base = s_arm_frame_fold[i] ? 31u : load_int_op(n->in0, 8);
                                 if (o2 < o1) { uint32_t t = rt1; rt1 = rt2; rt2 = t; }
                                 uint32_t opc = (mk == MEM_I64) ? 0xA9000000u :
                                                (mk == MEM_F64) ? 0x6D000000u :
@@ -2164,19 +2222,20 @@ static void emit_one_core_arm64(IPCore *core) {
                     }
                 }
             }
-            uint32_t base = load_int_op(n->in0, 8);
+            uint32_t base = s_arm_frame_fold[i] ? 31u : load_int_op(n->in0, 8);
+            int32_t  mem_off = s_arm_frame_fold[i] ? s_arm_frame_off[i] : n->imm;
             if (mk == MEM_F32 || mk == MEM_F64) {
                 uint32_t ds = load_fp_op(n->in2, 0);
-                emit_arm_mem_op(true, mk, ds, base, n->in1, sc, n->imm);
+                emit_arm_mem_op(true, mk, ds, base, n->in1, sc, mem_off);
             } else if (!(g_cf.nodes[n->in2].flags & FLAG_FLOAT) &&
                        g_cf.nodes[n->in2].op == OP_CONST &&
                        g_cf.consts[g_cf.nodes[n->in2].imm] == 0) {
                 /* Hardware zero register wzr/xzr (reg 31) — 0 mov instructions! */
-                emit_arm_mem_op(true, mk, 31u, base, n->in1, sc, n->imm);
+                emit_arm_mem_op(true, mk, 31u, base, n->in1, sc, mem_off);
             } else {
                 /* Use x7 as scratch for spilled store value so it never collides with x8 (base), x16 (addr), or x17 (idx)! */
                 uint32_t rs = load_int_op(n->in2, 7);
-                emit_arm_mem_op(true, mk, rs, base, n->in1, sc, n->imm);
+                emit_arm_mem_op(true, mk, rs, base, n->in1, sc, mem_off);
             }
             break;
         }

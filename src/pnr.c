@@ -14,6 +14,7 @@
 #include "cfabric_ir.h"
 
 #include <string.h>
+#include <stdlib.h>
 
 static uint32_t s_last_use[MAX_NODES];
 static uint32_t s_first_use[MAX_NODES];
@@ -65,6 +66,27 @@ static inline void pnr_ext_mask(uint32_t *s_first, uint32_t *s_last, uint8_t *s_
     }
 }
 
+/* ---- ARM64 FP register ownership -------------------------------------------
+ * Four consumers share the 32 FP registers.  They are listed here as tiers so
+ * that widening one cannot silently starve another (pool tuning is otherwise
+ * non-monotonic: handing slots d24..d30 cost the raytracer 2.10 -> 5.25 ms
+ * because the combinational pass lost those registers).
+ *
+ *   d0..d2    emitter scratch for spilled operands/results -- never allocated
+ *   d3..d7    AAPCS64 arguments/results; pure-leaf slots only (ARM_LEAF_FP)
+ *   d8..d15   callee-saved: call-crossing slots            (ARM_FP_PIN)
+ *   d16..d23  caller-saved: call-free slot overflow        (ARM_CALLER_FP)
+ *   d16..d31  combinational wires, short-lived             (ARM_FP_COMB)
+ *   d31       reserved as the argument-move cycle breaker
+ *
+ * The lists overlap on purpose: slots are coloured first and pass 4c filters
+ * its candidates through the slot pin mask, so a combinational wire can only
+ * take what no slot claimed.  Because of that, moving a register from one tier
+ * to another is not neutral -- it is a trade -- and CF_PNR_CHECK=1 prints the
+ * resulting partition per core so the trade can be read off rather than
+ * guessed.  Measured example (raytracer `shade`): 43 coloured slots over
+ * d8..d23, 25 combinational registers, nothing idle.
+ * ------------------------------------------------------------------------- */
 static const uint8_t ARM_INT_PIN[10]    = { 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 };
 static const uint8_t ARM_CALLER_INT[4]  = { 15, 14, 13, 12 }; /* leaves x9..x11 combinational */
 static const uint8_t ARM_LEAF_INT[5]    = { 5, 4, 3, 2, 1 };  /* pure-leaf only (x0 ret, x6/x7/x8/x16/x17 scratch) */
@@ -1483,6 +1505,88 @@ static void pnr_one_core(IPCore *core, int target_arch) {
     }
 
     core->num_spills = num_spills;
+
+    /* ---- 4e: rescue spilled *values* into registers nothing else uses -----
+     * `CF_PNR_CHECK=1` shows what the suite actually spills: 20 Flip-Flop slots
+     * (Raytracer 7 FP; Mandelbrot 5, Navier-Stokes 3D 5, Navier-Stokes 64² 2,
+     * Sudoku DLX 1 int) plus a dozen short-lived values, 17 of them hot in
+     * Navier-Stokes 3D's ns3_advect.  Slots keep their pass-3 colouring; this
+     * pass only rescues values that lost the race for a register.
+     *
+     * The scan is finished, so every assignment is final and the idle set is
+     * exact: a register that no value and no slot uses anywhere in the core can
+     * be handed to a spilled value with no interference at all.  Nothing can be
+     * starved (nobody else wanted it), which is the property that failed when
+     * the slot pool was widened into the combinational window.  Candidates are
+     * caller-saved, so the value's live range must not span a call (s_call_pref
+     * is the same test pass 4c uses); d0..d2 stay scratch and d31 breaks
+     * argument-move cycles. */
+    uint32_t pnr_rescued = 0;
+    if (target_arch == ARCH_ARM64) {
+        uint32_t taken = 0;
+        for (uint16_t s = 0; s < core->num_locals; s++) {
+            uint8_t preg = core->slots[s].phys;
+            if (preg != REG_SPILLED && preg != REG_NONE && REG_IS_FP(preg))
+                taken |= (1u << REG_FP_NUM(preg));
+        }
+        for (uint32_t i = start; i < end; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if ((n->flags & FLAG_DEAD) || n->reg == REG_SPILLED || n->reg == REG_NONE) continue;
+            if (REG_IS_FP(n->reg)) taken |= (1u << REG_FP_NUM(n->reg));
+        }
+        for (uint32_t i = start; i < end; i++) {
+            Node *n = &g_cf.nodes[i];
+            if ((n->flags & FLAG_DEAD) || n->reg != REG_SPILLED) continue;
+            if (n->op == OP_FFLOP_RD || n->op == OP_FFLOP_WR) continue;
+            if (!(n->flags & FLAG_FLOAT)) continue;
+            uint32_t end_use = (uint32_t)s_last_use[i];
+            if (s_call_pref[end_use] != s_call_pref[i]) continue;
+            for (int r = 30; r >= 3; r--) {
+                if (taken & (1u << (uint32_t)r)) continue;
+                n->reg  = (uint8_t)(32 + r);
+                n->next = 0;
+                taken |= (1u << (uint32_t)r);
+                pnr_rescued++;
+                break;
+            }
+        }
+    }
+
+    /* ---- ARM64 FP allocation profile (CF_PNR_CHECK=1) ---------------------
+     * One line per core summarising who got which tier of the FP file.  This is
+     * the view that makes pool tuning safe: when slots start consuming the
+     * combinational window, `comb=` shrinks and `spilled=` grows, which is
+     * exactly the trade that cost the raytracer 2.10 -> 5.25 ms.
+     * Off by default so it costs nothing at compile time. */
+    if (target_arch == ARCH_ARM64 && getenv("CF_PNR_CHECK")) {
+        uint32_t slot_mask = 0, comb_mask = 0, islot_mask = 0, icomb_mask = 0;
+        uint16_t n_slot_fp = 0, n_fp_spilled = 0, n_int_spilled = 0;
+        for (uint16_t s = 0; s < core->num_locals; s++) {
+            uint8_t preg = core->slots[s].phys;
+            if (!slot_used[s]) continue;
+            if (preg == REG_SPILLED) {
+                if (core->slots[s].is_fp) n_fp_spilled++; else n_int_spilled++;
+                continue;
+            }
+            if (preg == REG_NONE) continue;
+            if (REG_IS_FP(preg)) { slot_mask |= (1u << REG_FP_NUM(preg)); n_slot_fp++; }
+            else if (preg < 32u) islot_mask |= (1u << preg);
+        }
+        for (uint32_t i = start; i < end; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if ((n->flags & FLAG_DEAD) || n->reg == REG_SPILLED || n->reg == REG_NONE) continue;
+            if (n->op == OP_FFLOP_RD || n->op == OP_FFLOP_WR) continue;
+            if (REG_IS_FP(n->reg)) comb_mask |= (1u << REG_FP_NUM(n->reg));
+            else if (n->reg < 32u)  icomb_mask |= (1u << n->reg);
+        }
+        fprintf(stderr, "[pnr] %-20s fp slots=0x%08x comb=0x%08x free=0x%08x | spills=%u fp_sp=%u int_sp=%u rescued=%u\n",
+                core->name, slot_mask, comb_mask,
+                ~(slot_mask | comb_mask) & 0x7FFFFFFFu, (unsigned)core->num_spills,
+                (unsigned)n_fp_spilled, (unsigned)n_int_spilled, (unsigned)pnr_rescued);
+        fprintf(stderr, "[pnr] %-20s int slots=0x%08x comb=0x%08x free=0x%08x\n", "",
+                islot_mask, icomb_mask, ~(islot_mask | icomb_mask));
+        (void)n_slot_fp;
+    }
 }
 
 void cf_pnr_allocate(int target_arch) {

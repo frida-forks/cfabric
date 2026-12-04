@@ -6,6 +6,104 @@ All notable changes to CFabric are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **PGO heat maps reported hot kernels as cold (`src/opt.c`)**. Two independent
+  defects hid loops in `--profile-use` output:
+  - Counters were keyed by the ordinal among *all* labels, so any layout change
+    between the training build and the optimized build (heat-driven inlining is
+    exactly such a change) remapped every count onto the wrong label — usually
+    onto labels that are not loops, which silently disabled propagation.
+    `cf_pgo_save()` and `cf_compute_core_heat()` now both key on the ordinal
+    among loop headers.
+  - Propagation copied only the header's own heat across `[header, back-edge]`
+    and never credited unmeasured loops, so a body could stay at the core-entry
+    count. Heat is now propagated outermost-first (body = max(measured count,
+    inherited heat)) with unmeasured loops inheriting their enclosing trip
+    count. On `bench/benchmark_vs_clang.py`'s 3-Body Orbit (200k steps)
+    `CritCost` moves from `138,840` to `1.05e10`, 5/5 loop headers bind, and 169
+    body nodes land in the `10M+` band instead of 3. The report prints
+    `[PGO] N/M loop headers bound to measured counts`.
+- **`CritCost` ignored spill traffic** (`src/opt.c`): spilled nodes are charged
+  a store+reload (`+8` latency). Previously a 65-spill kernel executing in
+  10.5 ms was reported as cheaper than a 1-spill kernel in 6.5 ms. The heat map
+  also gained a `Spills` column and now reports the register pool the allocator
+  can actually colour (ARM64 `12i 16f` instead of `10i 8f`).
+
+### Changed
+
+- **`pass_sroa()` can now promote arrays and structs at all** (`src/opt.c`).
+  The synthesizer materialises a stack base once and `COPY`s it per access, and
+  the taint analysis treated any non-memory use of the base as an escape — so
+  every array base looked address-taken and `SROA` never fired (a 9-element
+  array stayed in the frame no matter how hot). A `COPY` that feeds nothing but
+  a direct memory base is now transparent. Promotion is budgeted at half of each
+  architecture's register pool, because promoted slices compete with the
+  function's own temporaries: promoting 16 slices of a 36-double kernel is a
+  1.9x *regression* (12.4 ms vs 6.5 ms) and taking registers away from an
+  already-saturated core (`shade` sits at 8/16 fp) turns 2.10 ms into 5.25 ms,
+  so 8 is the sweet spot.
+- **Triangular counted loops unroll** (`src/c_synth.c`): `for (j = i + 1; j < 3;
+  j++)` inside an unrolled outer loop has an affine init; folding it against the
+  now-constant `i` gives a constant trip count, so the 3-body force loop becomes
+  straight-line code with constant array indices (the precondition for `SROA`).
+  Counted loops whose folded init already reaches the bound are eliminated
+  outright instead of being emitted as a residual empty loop.
+- **Stack-relative addressing modes** (`src/bitstream_arm64.c`): a `STACK_ADDR`
+  whose every use is a direct frame access now folds into the memory operand
+  (`ldr d0, [sp, #0xNN+8]`) instead of materialising `add xN, sp, #0xNN` and
+  then indexing off xN. On the 3-Body hot loop that is 552 → 502 instructions
+  and `add` 70 → 17, and the freed base registers relieve integer pressure. A
+  base is folded only when all uses are foldable (unsigned, naturally aligned,
+  12-bit scaled offset), so escaping addresses and large frames are untouched.
+- **ARM64 FP register ownership documented and made measurable**
+  (`src/pnr.c`). The 32 FP registers serve four consumers (emitter scratch
+  `d0..d2`, ABI/leaf `d3..d7`, callee-saved slots `d8..d15`, caller-saved slot
+  overflow `d16..d23`, combinational wires `d16..d31`) and the lists overlap by
+  design, which is why widening one pool silently starves another — handing
+  slots `d24..d30` cost the raytracer 2.10 → 5.25 ms. The tiers are now named
+  and documented in one place, and `CF_PNR_CHECK=1` prints a per-core profile:
+
+  ```text
+  [pnr] bench_kernel  fp_slots=21 slots=0x00ff3ff8 comb=0xffff07f8 free=0x0000c007
+                      spills=3 (fp_spilled=0 int_spilled=0)
+  ```
+
+  That profile reframes the 3-body problem: the file is already fully
+  subscribed (21 slot + 24 comb registers, only `d14`/`d15` idle), so a wider
+  slot pool has nothing to take that something else is not already using. The
+  suite as a whole spills 20 Flip-Flop slots (Raytracer 7 FP; Mandelbrot 5,
+  Navier-Stokes 3D 5, Navier-Stokes 64² 2, Sudoku DLX 1 int) plus a dozen
+  short-lived values — small enough that rescuing them is worth about a
+  percent, which is what pass 4e recovers. `CF_PNR_CHECK` is the instrument
+  for that work.
+- **Spilled values are rescued into registers nothing else touches**
+  (`src/pnr.c`, pass 4e). After the allocation scan every assignment is final,
+  so the idle registers are known exactly: one that no value and no slot uses
+  anywhere in the core can be handed to a spilled value with no interference at
+  all, and nothing can be starved because nothing else wanted it. This is the
+  safe inverse of widening a pool (which cost the raytracer 2.10 → 5.25 ms).
+  Measured effect is code size only — 3-Body 674 → 670 instructions, 3743 →
+  3727 B — and wall-clock neutral, because the two loads it removes per step
+  were already hidden by out-of-order execution. Reported by
+  `CF_PNR_CHECK=1` as `rescued=`.
+- **Why the 3-body still trails clang by 1.33x, measured rather than assumed.**
+  The existing front-end vectoriser (`try_synth_simd_for`) is not the answer
+  here: it consumes `lanes*2` elements per vector iteration (4 doubles for
+  `VEC_F64x2`), so a 3-trip loop never enters the vector body at all, and its
+  vectors are transient per statement, so they do not reduce the 36
+  loop-carried doubles that the register file cannot hold. Closing the gap needs
+  loop-carried vector phis (18 register pairs instead of 36 scalars) — a real
+  loop vectoriser, not another statement pattern. The kernel is also issue-bound
+  already (~4.8 IPC over 469 dynamic instructions per step), so only removing
+  instructions helps, not re-scheduling them.
+- **Measured effect** (`bench/benchmark_vs_clang.py`, ARM64, median of 5, against
+  the commit before this series): 3-Body 6.86 → 6.53 ms (1.41x → 1.33x vs clang
+  -O3), Sudoku DLX −11.9%, World3 −8.9%, Raytracer −5.0%, Navier-Stokes 3D
+  −5.0%, fib −3.3%, and **no benchmark slower** (mean wall-clock −3.6%). The
+  x86-64 slice is rebuilt from current source here as well; it had been three
+  commits stale.
+
 ### Added
 
 - **Windows x64 cross-target (`--target=x86_64-windows`)**: PE32+ executable
