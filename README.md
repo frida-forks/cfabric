@@ -229,10 +229,14 @@ arch -x86_64 ./cfabric-x64 --stats examples/sudoku_dlx.c
 
 # Inspect synthesized FPGA circuit netlist or emitted machine-code bitstream for any ISA
 ./cfabric --netlist --stats tests/programs/03_dsp_fusion.c
+./cfabric --heatmap --emit-only examples/sudoku_dlx.c
+./cfabric --profile-gen=/tmp/p.cfprof examples/sudoku_dlx.c && ./cfabric --profile-use=/tmp/p.cfprof --heatmap --emit-only examples/sudoku_dlx.c
 ./cfabric --arch=x64 --disasm -e 'int add(int a, int b) { return a + b; }'
 ./cfabric --arch=rv64 --netlist --disasm -e 'int add(int a, int b) { return a + b; }'
 ./cfabric --arch=rv64 --zbb --stats tests/programs/14_core_bricks_opt.c   # RV64GC + Zbb
 ```
+
+See [`docs/heatmap-profiling.md`](docs/heatmap-profiling.md) for the full guide to `--heatmap`, ARM64 PGO (`--profile-gen` / `--profile-use`), `CritCost`, `RegPressure`, and thermal circuit SVG generation.
 
 On Linux ARM64, put `-o` before the C file to save a native executable.
 CFabric writes the native object and invokes `cc` to link it.
