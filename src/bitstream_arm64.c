@@ -1150,10 +1150,12 @@ static void emit_one_core_arm64(IPCore *core) {
     static uint32_t s_glob_fold_gid[MAX_NODES];
     static uint8_t  s_arm_skip_emit[MAX_NODES];
     static uint16_t s_cinc_cmp[MAX_NODES];
+    static uint16_t s_inv_cinc_cmp[MAX_NODES];
     for (uint32_t k = core->start_node; k < core->end_node; k++) {
         s_core_wire_uses[k] = 0;
         s_arm_skip_emit[k]  = (k < shrink_skip_end) ? 1 : 0;
         s_cinc_cmp[k]       = WIRE_NONE;
+        s_inv_cinc_cmp[k]   = WIRE_NONE;
         if (object) s_glob_fold_gid[k] = UINT32_MAX;
     }
     for (uint32_t k = core->start_node; k < core->end_node; k++) {
@@ -1218,6 +1220,50 @@ static void emit_one_core_arm64(IPCore *core) {
                 if (clean_gap) {
                     s_arm_skip_emit[cw] = 1;
                     s_cinc_cmp[k]       = cw;
+                    break;
+                }
+            }
+        }
+        /* Detect ADD(base, XOR(cmp, CONST 1)) where cmp's flags are still live at ADD */
+        if (kn->op == OP_ADD && s_cinc_cmp[k] == WIRE_NONE) {
+            uint16_t cand[2] = { kn->in0, kn->in1 };
+            for (int side = 0; side < 2; side++) {
+                uint16_t xw = cand[side];
+                if (xw == WIRE_NONE || xw < core->start_node || xw >= k) continue;
+                if (s_core_wire_uses[xw] != 1) continue;
+                const Node *xn = &g_cf.nodes[xw];
+                if ((xn->flags & FLAG_DEAD) || xn->op != OP_XOR) continue;
+                uint16_t cw = WIRE_NONE, c1w = WIRE_NONE;
+                if (xn->in1 != WIRE_NONE && xn->in1 >= core->start_node &&
+                    g_cf.nodes[xn->in1].op == OP_CONST && !(g_cf.nodes[xn->in1].flags & FLAG_FLOAT) &&
+                    g_cf.consts[g_cf.nodes[xn->in1].imm] == 1) {
+                    cw = xn->in0; c1w = xn->in1;
+                } else if (xn->in0 != WIRE_NONE && xn->in0 >= core->start_node &&
+                           g_cf.nodes[xn->in0].op == OP_CONST && !(g_cf.nodes[xn->in0].flags & FLAG_FLOAT) &&
+                           g_cf.consts[g_cf.nodes[xn->in0].imm] == 1) {
+                    cw = xn->in1; c1w = xn->in0;
+                }
+                if (cw == WIRE_NONE || cw < core->start_node || cw >= xw) continue;
+                const Node *cm = &g_cf.nodes[cw];
+                if ((cm->flags & FLAG_DEAD) || (cm->op != OP_CMP && cm->op != OP_CMP_IMM)) continue;
+                bool flags_ok = true;
+                for (uint32_t u = cw + 1; u < k; u++) {
+                    const Node *un = &g_cf.nodes[u];
+                    if ((un->flags & FLAG_DEAD) || un->op == OP_NOP || s_arm_skip_emit[u]) continue;
+                    uint8_t uop = un->op;
+                    if (uop == OP_LABEL || uop == OP_CMP || uop == OP_CMP_IMM || uop == OP_FCMP ||
+                        uop == OP_BR_CMP || uop == OP_BR_CMP_IMM || uop == OP_BR_FCMP ||
+                        uop == OP_CORE_CALL || uop == OP_EXTERN_CALL || uop == OP_CALL_IND ||
+                        uop == OP_MUX_CMP_IMM || uop == OP_MUX_TST1 || uop == OP_LNOT ||
+                        uop == OP_JMP || uop == OP_JMP_IND || uop == OP_RET || uop == OP_CORE_TAIL ||
+                        uop == OP_BRZ || uop == OP_BRNZ) {
+                        flags_ok = false; break;
+                    }
+                }
+                if (flags_ok) {
+                    s_arm_skip_emit[xw] = 1;
+                    if (s_core_wire_uses[c1w] == 1) s_arm_skip_emit[c1w] = 1;
+                    s_inv_cinc_cmp[k]   = cw;
                     break;
                 }
             }
@@ -1324,6 +1370,25 @@ static void emit_one_core_arm64(IPCore *core) {
                 store_int_dst(n, rd);
                 s_flag_wire = -1;
                 break;
+            }
+            if (op == OP_ADD && s_flag_wire >= 0 &&
+                (g_cf.nodes[s_flag_wire].flags & FLAG_BOOL)) {
+                if ((int32_t)n->in0 == s_flag_wire || (int32_t)n->in1 == s_flag_wire) {
+                    uint16_t other_w = ((int32_t)n->in0 == s_flag_wire) ? n->in1 : n->in0;
+                    uint32_t base = load_int_op(other_w, 8);
+                    uint32_t rd   = dst_int_reg(n, 8);
+                    emit32(0x9A800400u | (base << 16) | ((s_flag_cc ^ 1u) << 12) | (base << 5) | rd);
+                    store_int_dst(n, rd);
+                    break;
+                }
+                if (s_inv_cinc_cmp[i] != WIRE_NONE && (int32_t)s_inv_cinc_cmp[i] == s_flag_wire) {
+                    uint16_t other_w = (s_arm_skip_emit[n->in1]) ? n->in0 : n->in1;
+                    uint32_t base = load_int_op(other_w, 8);
+                    uint32_t rd   = dst_int_reg(n, 8);
+                    emit32(0x9A800400u | (base << 16) | (s_flag_cc << 12) | (base << 5) | rd);
+                    store_int_dst(n, rd);
+                    break;
+                }
             }
             uint32_t rn = load_int_op(n->in0, 8);
             uint32_t rm = load_int_op(n->in1, 16);
