@@ -1610,6 +1610,12 @@ static void preprocess_source(const char *src) {
         DEFINE_MACRO("__PTRDIFF_TYPE__", "int");
         DEFINE_MACRO("__UINTPTR_TYPE__", "unsigned int");
         DEFINE_MACRO("__INTPTR_TYPE__", "int");
+    } else if (cf_target_llp64()) {
+        /* Windows x64: LLP64 -- 64-bit pointers and size_t, 32-bit long. */
+        DEFINE_MACRO("__SIZE_TYPE__", "unsigned long long");
+        DEFINE_MACRO("__PTRDIFF_TYPE__", "long long");
+        DEFINE_MACRO("__UINTPTR_TYPE__", "unsigned long long");
+        DEFINE_MACRO("__INTPTR_TYPE__", "long long");
     } else {
         /* Every other CFabric target is LP64. */
         DEFINE_MACRO("__SIZE_TYPE__", "unsigned long");
@@ -1617,6 +1623,21 @@ static void preprocess_source(const char *src) {
         DEFINE_MACRO("__UINTPTR_TYPE__", "unsigned long");
         DEFINE_MACRO("__INTPTR_TYPE__", "long");
         DEFINE_MACRO("__LP64__", "1");
+    }
+    if (cf_target_windows()) {
+        DEFINE_MACRO("_WIN32", "1");
+        DEFINE_MACRO("_WIN64", "1");
+        DEFINE_MACRO("__SIZEOF_POINTER__", "8");
+        DEFINE_MACRO("__SIZEOF_SIZE_T__", "8");
+        DEFINE_MACRO("__SIZEOF_PTRDIFF_T__", "8");
+        DEFINE_MACRO("__SIZEOF_LONG__", "4");
+        DEFINE_MACRO("__SIZEOF_LONG_LONG__", "8");
+        DEFINE_MACRO("__SIZEOF_INT__", "4");
+        DEFINE_MACRO("__SIZEOF_SHORT__", "2");
+        DEFINE_MACRO("__SIZEOF_WCHAR_T__", "2");
+        DEFINE_MACRO("__SIZEOF_FLOAT__", "4");
+        DEFINE_MACRO("__SIZEOF_DOUBLE__", "8");
+        DEFINE_MACRO("__SIZEOF_LONG_DOUBLE__", "8");
     }
     DEFINE_MACRO("__LINE__", "__LINE__");
 
@@ -1664,7 +1685,8 @@ static void preprocess_source(const char *src) {
         DEFINE_MACRO("__x86_64__", "1");
     }
 
-    if ((g_cf.cli_flags & CLI_HOSTED) && g_cf.target_arch == HOST_ARCH) {
+    if ((g_cf.cli_flags & CLI_HOSTED) && g_cf.target_arch == HOST_ARCH &&
+        g_cf.target_os == HOST_OS) {
 #if defined(__linux__)
         DEFINE_MACRO("__linux__", "1");
 #elif defined(__APPLE__)

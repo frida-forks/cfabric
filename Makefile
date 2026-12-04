@@ -23,6 +23,8 @@ CORE_SRCS := src/runtime.c \
              src/bitstream_xtensa.c \
              src/xtensa_enc.c \
              src/bitstream_wasm.c \
+             src/coff_x64.c \
+             src/pe_x64.c \
              src/gpu_emitter.c \
              src/gpu_runtime.c \
              src/gpu_metal.c \
@@ -65,6 +67,7 @@ endif
 .PHONY: all lib x64 clean test test-gpu test-par test-portable check asan size fuzz install uninstall \
         bench-gpu-objects \
         test-xtensa-enc test-xtensa-qemu test-rv64-enc test-oracles density-report \
+        test-windows \
         golden golden-check bench bench-rv64 bench-wasm bench-wasm-cfabric \
         bench-examples bench-compile bench-par bench-doom bench-gpu bench-gpu-examples bench-gpu-batch bench-gpu-compile profile-gpu-compile specialize-gpu-compile bench-cpu-gpu-parallel bench-cpu-gpu-parallel-hip bench-gpu-kernels bench-gpu-all-kernels bench-cpu-gpu-matrix bench-pi-digits \
         demo-tigr demo-tigr-window demo-tigr-cocoa demo-tigr-pong \
@@ -332,6 +335,11 @@ test-portable: all
 	python3 tests/test_tooling.py
 	python3 tests/test_link.py
 	python3 tests/test_link_parallel.py
+
+# Windows x64 cross-target: PE32+/COFF generation, Win64 ABI probes and, when
+# Wine is installed, native execution of the generated executables.
+test-windows: all
+	python3 tests/test_windows_target.py
 
 # Random differential fuzzing (UB-free generated C, clang as the oracle).
 #   make fuzz                                  # 16 cases, native + wasm

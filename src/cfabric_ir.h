@@ -117,6 +117,22 @@
 #error "CFabric requires an ARM64 (AArch64), x86-64, or RISC-V 64-bit host"
 #endif
 
+/* Target operating systems.  The code generator has always followed the host
+ * ABI; cross-compilation needs the ABI separated from the host it is running
+ * on.  Bare-metal and WebAssembly outputs keep the host OS value because their
+ * ABIs are selected by target_arch, not by the hosted C runtime. */
+enum CfTargetOs {
+    CF_OS_LINUX = 0,
+    CF_OS_DARWIN,
+    CF_OS_WINDOWS,
+};
+
+#if defined(__APPLE__)
+#define HOST_OS CF_OS_DARWIN
+#else
+#define HOST_OS CF_OS_LINUX
+#endif
+
 /* CLI Flags */
 #define CLI_DUMP_NETLIST  (1u << 0)
 #define CLI_DUMP_DISASM   (1u << 1)
@@ -767,6 +783,7 @@ typedef struct {
      * CF_GROW_BUFFERS=1 or cf_set_buffer_growth(1) to allow heap growth. */
     bool      allow_buffer_growth;
     int       target_arch;
+    int       target_os;       /* enum CfTargetOs; defaults to the host OS */
     int       par_threads;     /* >0: auto-parallelize loops (0 = off) */
     int       par_unroll;      /* 1: force spatial unroll on native targets (testing) */
     int64_t   compile_ns;
@@ -797,15 +814,32 @@ typedef struct {
 
 extern CFState g_cf;
 
-/* Target data model.  Every existing backend is LP64 (8-byte pointers and
- * `long`).  The Xtensa ESP32 family is ILP32: 4-byte pointers, `long` and
- * `size_t`, and plain `char` is unsigned.  Keep those decisions in one place
- * so the type system, struct layout and ABI cannot disagree. */
+/* Target data model.  The pointer width is selected by the ISA: every backend
+ * except Xtensa is LP64 (8-byte pointers), and Xtensa is ILP32.  `long` is a
+ * separate question: Windows x64 is LLP64 (4-byte `long`, 8-byte pointers and
+ * `size_t`) while the POSIX 64-bit targets are LP64.  Keep those decisions in
+ * one place so the type system, struct layout and ABI cannot disagree. */
 static inline bool cf_target_ilp32(void) {
     return g_cf.target_arch == ARCH_XTENSA;
 }
+static inline bool cf_target_windows(void) {
+    return g_cf.target_os == CF_OS_WINDOWS;
+}
+static inline bool cf_target_llp64(void) {
+    return cf_target_windows() && !cf_target_ilp32();
+}
 static inline uint32_t cf_ptr_size(void) { return cf_target_ilp32() ? 4u : 8u; }
-static inline uint32_t cf_long_size(void) { return cf_target_ilp32() ? 4u : 8u; }
+static inline uint32_t cf_long_size(void) {
+    return (cf_target_ilp32() || cf_target_llp64()) ? 4u : 8u;
+}
+static inline uint32_t cf_wchar_size(void) {
+    if (cf_target_windows() || cf_target_ilp32()) return 2u;
+    return (uint32_t)sizeof(wchar_t);
+}
+static inline bool cf_wchar_is_unsigned(void) {
+    if (cf_target_windows()) return true;
+    return (wchar_t)-1 > 0;
+}
 static inline bool cf_char_is_unsigned(void) { return cf_target_ilp32(); }
 
 static inline bool cf_batches_object_ir(void) {
@@ -839,6 +873,7 @@ static inline bool cf_preemptible_function(const IPCore *core) {
 
 static inline bool cf_uses_arm_quad(void) {
     return CF_NATIVE_ARM_QUAD && g_cf.target_arch == ARCH_ARM64 &&
+           !cf_target_windows() &&
            !(g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
 }
 
@@ -1077,6 +1112,30 @@ bool     cf_arm64_write_elf(FILE *out);
 bool     cf_arm64_write_macho(FILE *out);
 const GlobalInit *cf_global_initializers(uint32_t *count);
 void     cf_bitstream_emit_x64(void);
+enum CfX64FixKind {
+    CF_X64_FIX_LBL_REL32 = 0,
+    CF_X64_FIX_CORE_REL32,
+    CF_X64_FIX_TAIL_REL32,
+    CF_X64_FIX_CORE_ABS64,
+    CF_X64_FIX_FP_POOL32,
+    CF_X64_FIX_ABS_DATA,
+    CF_X64_FIX_ABS_STRING,
+    CF_X64_FIX_ABS_EXTERN
+};
+uint32_t cf_x64_fixup_count(void);
+uint32_t cf_x64_label_offset(uint32_t id);
+void     cf_x64_fixup_get(uint32_t index, uint32_t *patch_off, uint32_t *kind,
+                          uint32_t *target_id);
+void     cf_x64_patch_image(uint64_t text_va, uint64_t data_va, uint64_t string_va,
+                            bool strings_in_data, uint64_t (*import_va)(const char *));
+uint32_t cf_x64_import_count(void);
+const char *cf_x64_import_name(uint32_t index);
+int      cf_pe_x64_write(const char *path, bool linked);
+int      cf_coff_x64_write(const char *path);
+uint32_t cf_link_init_count(void);
+uint32_t cf_link_init_at(uint32_t index);
+uint32_t cf_link_entry_offset(void);
+int      cf_link_lookup_off(const char *name, int *is_code, uint32_t *offset);
 void     cf_bitstream_emit_rv64(void);
 void     cf_bitstream_emit_xtensa(void);
 void     cf_bitstream_emit_wasm(void);

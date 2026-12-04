@@ -85,6 +85,29 @@ jobs:
       - name: Encoder and QEMU oracles
         run: make test-oracles
 
+  # Windows x64 cross-target.  The compiler still runs on Linux; the generated
+  # PE32+ images are executed with Wine, and llvm-readobj validates the COFF
+  # object path.  Keep this separate from the native suites: a missing Wine is
+  # reported as a structure-only skip by the test script, not a compiler
+  # failure in the normal Linux gate.
+  windows-target:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain and Wine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang make llvm wine64
+          clang --version
+          wine64 --version || true
+
+      - name: Build
+        run: make CC=clang
+
+      - name: Windows x64 target tests
+        run: make test-windows
+
   # Portability gate.  The Linux paths in src/ are exercised here: the warning
   # gate uses clang (the same compiler as the macOS job), and a second build
   # with the default Linux toolchain (gcc) keeps that path -- including libm

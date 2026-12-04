@@ -29,13 +29,18 @@ enum X64FixKind {
     XFIX_CORE_REL32,
     XFIX_TAIL_REL32,
     XFIX_CORE_ABS64,
-    XFIX_FP_POOL32
+    XFIX_FP_POOL32,
+    XFIX_ABS_DATA,
+    XFIX_ABS_STRING,
+    XFIX_ABS_EXTERN
 };
 
 typedef struct {
     uint32_t patch_off;
     uint32_t kind;
     uint32_t target_id;
+    uint8_t  extern_is_var;
+    char     extern_name[CF_IDENT_SIZE];
 } X64Fixup;
 
 #define X64_FP_POOL_MAX 2048
@@ -70,6 +75,18 @@ static uint32_t s_indirect_off;    /* slot for the indirect-call target, above s
 static uint8_t  s_saved_gprs[5];
 static int      s_n_int_saved;
 static uint32_t s_epi_lbl;
+static bool     s_win64;
+
+/* Each spill slot is 8 bytes on SysV.  Windows x64 has far fewer allocatable
+ * XMM registers, so 128-bit vector values do spill there; reserve 16 bytes per
+ * slot so a `movdqu` store cannot overlap the next value. */
+static inline int32_t x64_flop_stride(void) { return s_win64 ? 16 : 8; }
+static inline int32_t x64_spill_stride(void) { return s_win64 ? 16 : 8; }
+
+/* Windows x64 argument registers and frame geometry. */
+static const uint8_t X64_WIN_ARG_GPR[4] = { X_RCX, X_RDX, X_R8, X_R9 };
+#define X64_WIN_SHADOW 32
+#define X64_WIN_FIRST_STACK_ARG 48   /* [rbp+48] after push rbp */
 
 /* Bare-metal x86-64 physical RAM addresses */
 #define BM_X64_GLOBALS_ADDR 0x00400000ULL
@@ -93,13 +110,34 @@ static inline void e64(uint64_t v) {
     s_off += 8;
 }
 
+static inline void x_movabs_opcode(int dst);
 static void add_xfix(uint32_t kind, uint32_t target_id) {
     if (s_fix_cnt >= MAX_FIXUPS) cf_die(0, "x86-64 fixup overflow");
     s_fixups[s_fix_cnt].patch_off = s_off;
     s_fixups[s_fix_cnt].kind      = kind;
     s_fixups[s_fix_cnt].target_id = target_id;
+    s_fixups[s_fix_cnt].extern_name[0] = '\0';
+    s_fixups[s_fix_cnt].extern_is_var = 0;
     s_fix_cnt++;
     e32(0);
+}
+
+/* Absolute 64-bit address that must be resolved after the output layout is
+ * known (JIT slab or PE image). */
+static void add_xfix_abs(uint32_t kind, uint32_t target_id) {
+    if (s_fix_cnt >= MAX_FIXUPS) cf_die(0, "x86-64 fixup overflow");
+    s_fixups[s_fix_cnt].patch_off = s_off;
+    s_fixups[s_fix_cnt].kind      = kind;
+    s_fixups[s_fix_cnt].target_id = target_id;
+    s_fixups[s_fix_cnt].extern_name[0] = '\0';
+    s_fixups[s_fix_cnt].extern_is_var = 0;
+    s_fix_cnt++;
+    e64(0);
+}
+
+static void x_mov_fixup64(int dst, uint32_t kind, uint32_t target_id) {
+    x_movabs_opcode(dst);
+    add_xfix_abs(kind, target_id);
 }
 
 /* --density: emit a rel8 transfer when the target is already laid out and the
@@ -148,6 +186,32 @@ static void modrm_mem(int reg, int base, int idx, int scale, int32_t disp) {
 
     if (mod == 1) eb((uint8_t)(int8_t)disp);
     else if (mod == 2) e32((uint32_t)disp);
+}
+
+/* Allocate a frame.  Windows grows the user stack through a guard page, so a
+ * single large `sub rsp` would jump over it; touch one page at a time. */
+static void x64_sub_rsp(uint32_t n) {
+    if (s_win64 && n > 4096) {
+        while (n > 4096) {
+            rex(true, 0, 0, X_RSP); eb(0x81); modrm_rr(5, X_RSP); e32(4096);
+            eb(0xC6); eb(0x04); eb(0x24); eb(0x00); /* mov byte ptr [rsp], 0 */
+            n -= 4096;
+        }
+        if (!n) return;
+    }
+    if (n <= 127) {
+        rex(true, 0, 0, X_RSP); eb(0x83); modrm_rr(5, X_RSP); eb((uint8_t)n);
+    } else {
+        rex(true, 0, 0, X_RSP); eb(0x81); modrm_rr(5, X_RSP); e32(n);
+    }
+}
+
+static void x64_add_rsp(uint32_t n) {
+    if (n <= 127) {
+        rex(true, 0, 0, X_RSP); eb(0x83); modrm_rr(0, X_RSP); eb((uint8_t)n);
+    } else {
+        rex(true, 0, 0, X_RSP); eb(0x81); modrm_rr(0, X_RSP); e32(n);
+    }
 }
 
 static uint8_t x64_int_cc(uint8_t cc) {
@@ -216,6 +280,15 @@ static void x_mov_ri64(int dst, uint64_t val) {
 }
 
 static void x_mov_extern(int dst, ExternFn *ef) {
+    if (cf_target_windows() && !(g_cf.cli_flags & CLI_BARE_METAL)) {
+        if (ef->is_var && !cf_link_active() && !cf_link_lookup(ef->name))
+            cf_die(0, "Windows image: extern data symbol '%s' is not supported yet", ef->name);
+        x_mov_fixup64(dst, XFIX_ABS_EXTERN, (uint32_t)(ef - g_cf.externs));
+        snprintf(s_fixups[s_fix_cnt - 1].extern_name,
+                 sizeof(s_fixups[s_fix_cnt - 1].extern_name), "%s", ef->name);
+        s_fixups[s_fix_cnt - 1].extern_is_var = ef->is_var ? 1 : 0;
+        return;
+    }
     if (!ef->resolved_addr) {
         if (cf_link_active()) {
             ef->resolved_addr = cf_resolve_extern_quiet(ef->name);
@@ -234,6 +307,11 @@ static void x_mov_extern(int dst, ExternFn *ef) {
         }
     }
     x_mov_ri64(dst, (uint64_t)(uintptr_t)ef->resolved_addr);
+}
+
+static const char *x64_fix_extern_name(uint32_t i) {
+    if (s_fixups[i].extern_name[0]) return s_fixups[i].extern_name;
+    return g_cf.externs[s_fixups[i].target_id].name;
 }
 
 static void x_ldr_rbp(int dst, int32_t neg_off) {
@@ -282,10 +360,26 @@ static void x_str_xmm_rbp(int src, int32_t neg_off) {
     modrm_mem(src, X_RBP, -1, 0, -neg_off);
 }
 
+/* 128-bit spill traffic.  Vector values must not be truncated to the low
+ * 64 bits when they are written to or read from a spill slot. */
+static void x_ldr_xmm16_rbp(int dst, int32_t neg_off) {
+    eb(0xF3);
+    rex(false, dst, 0, X_RBP);
+    eb(0x0F); eb(0x6F);             /* movdqu xmm, [rbp - off] */
+    modrm_mem(dst, X_RBP, -1, 0, -neg_off);
+}
+
+static void x_str_xmm16_rbp(int src, int32_t neg_off) {
+    eb(0xF3);
+    rex(false, src, 0, X_RBP);
+    eb(0x0F); eb(0x7F);             /* movdqu [rbp - off], xmm */
+    modrm_mem(src, X_RBP, -1, 0, -neg_off);
+}
+
 static int load_xint(uint16_t w, int scratch) {
     Node *n = &g_cf.nodes[w];
     if (n->reg == REG_SPILLED) {
-        x_ldr_rbp(scratch, s_spill_off + (int32_t)n->next * 8);
+        x_ldr_rbp(scratch, s_spill_off + (int32_t)n->next * x64_spill_stride());
         return scratch;
     }
     return n->reg;
@@ -299,14 +393,14 @@ static bool spill_disp(uint16_t w, int32_t *disp) {
     if (w == WIRE_NONE) return false;
     const Node *m = &g_cf.nodes[w];
     if (m->reg != REG_SPILLED) return false;
-    *disp = -(s_spill_off + (int32_t)m->next * 8);
+    *disp = -(s_spill_off + (int32_t)m->next * x64_spill_stride());
     return true;
 }
 
 static int load_xfp(uint16_t w, int scratch_xmm) {
     Node *n = &g_cf.nodes[w];
     if (n->reg == REG_SPILLED) {
-        x_ldr_xmm_rbp(scratch_xmm, s_spill_off + (int32_t)n->next * 8);
+        x_ldr_xmm_rbp(scratch_xmm, s_spill_off + (int32_t)n->next * x64_spill_stride());
         return scratch_xmm;
     }
     return REG_FP_NUM(n->reg);
@@ -318,7 +412,7 @@ static int dst_xint(const Node *n, int scratch) {
 
 static void store_xint(const Node *n, int r) {
     if (n->reg == REG_SPILLED) {
-        x_str_rbp(r, s_spill_off + (int32_t)n->next * 8);
+        x_str_rbp(r, s_spill_off + (int32_t)n->next * x64_spill_stride());
     }
 }
 
@@ -328,7 +422,22 @@ static int dst_xfp(const Node *n, int scratch_xmm) {
 
 static void store_xfp(const Node *n, int x) {
     if (n->reg == REG_SPILLED) {
-        x_str_xmm_rbp(x, s_spill_off + (int32_t)n->next * 8);
+        x_str_xmm_rbp(x, s_spill_off + (int32_t)n->next * x64_spill_stride());
+    }
+}
+
+static int load_xvec(uint16_t w, int scratch_xmm) {
+    Node *n = &g_cf.nodes[w];
+    if (n->reg == REG_SPILLED) {
+        x_ldr_xmm16_rbp(scratch_xmm, s_spill_off + (int32_t)n->next * x64_spill_stride());
+        return scratch_xmm;
+    }
+    return REG_FP_NUM(n->reg);
+}
+
+static void store_xvec(const Node *n, int x) {
+    if (n->reg == REG_SPILLED) {
+        x_str_xmm16_rbp(x, s_spill_off + (int32_t)n->next * x64_spill_stride());
     }
 }
 
@@ -404,15 +513,27 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
     int n_int = 0, n_fp = 0;
     const int32_t cycle_save_off = (int32_t)s_indirect_off + 8; /* free stage slot */
 
+    /* A call node's `next` field doubles as a spill slot when its result is
+     * spilled, so it cannot be trusted for the vararg count.  The OP_ARG
+     * nodes carry the stable vararg ordinal instead. */
+    bool bundle_variadic = false;
+    for (uint32_t k = 0; k < n_args; k++)
+        if (g_cf.nodes[arg_nodes[k]].next != 0xFFFFu) { bundle_variadic = true; break; }
+
     typedef struct { bool fp, f32, via_scratch; int dst, src; uint16_t wire; } ArgMove;
     ArgMove am[14] = {0};
     int nm = 0;
     bool direct_ok = true;
+    /* Win64 argument slots are positional across the integer and FP classes,
+     * and variadic FP arguments also need a GPR duplicate.  The staging path
+     * below handles both; keep the direct-move fast path for single,
+     * non-variadic arguments only. */
+    if (s_win64 && (n_args > 1 || bundle_variadic)) direct_ok = false;
     for (uint32_t k = 0; k < n_args && direct_ok; k++) {
         Node *an  = &g_cf.nodes[arg_nodes[k]];
         Node *src = &g_cf.nodes[an->in0];
         bool afp  = (an->flags & FLAG_FLOAT) != 0;
-        int  ridx = an->aux; /* full index: args past the 8th live in the outgoing area */
+        int  ridx = s_win64 ? (int)k : (int)an->aux;
         if (afp) {
             if (ridx >= 8) { direct_ok = false; break; }
             int sreg = (src->reg == REG_SPILLED) ? -1 : REG_FP_NUM(src->reg);
@@ -424,13 +545,15 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
             am[nm].src = sreg;
             am[nm].wire = an->in0;
         } else {
-            if (ridx >= 6) { direct_ok = false; break; }
+            int arg_gprs = s_win64 ? 4 : 6;
+            if (ridx >= arg_gprs) { direct_ok = false; break; }
+            int dstreg = s_win64 ? X64_WIN_ARG_GPR[ridx] : X64_ARG_GPR[ridx];
             int sreg = (src->reg == REG_SPILLED) ? -1 : (int)src->reg;
             if (ridx + 1 > n_int) n_int = ridx + 1;
-            if (sreg == X64_ARG_GPR[ridx]) continue; /* already in place */
+            if (sreg == dstreg) continue; /* already in place */
             am[nm].fp = false;
             am[nm].f32 = false;
-            am[nm].dst = X64_ARG_GPR[ridx];
+            am[nm].dst = dstreg;
             am[nm].src = sreg;
             am[nm].wire = an->in0;
         }
@@ -516,7 +639,62 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
                 x_mov_rr(m->dst, r);
             }
         }
-    } else if (n_args > 1) {
+    } else if (n_args > 0) {
+        if (s_win64) {
+            int32_t stage_slot[4] = {0, 0, 0, 0};
+            bool stage_fp[4] = {false, false, false, false};
+            bool stage_va[4] = {false, false, false, false};
+            int n_slots = 0;
+            int32_t stack_off = X64_WIN_SHADOW;
+            bool variadic = bundle_variadic;
+            for (uint32_t k = 0; k < n_args; k++) {
+                Node *an = &g_cf.nodes[arg_nodes[k]];
+                bool afp = (an->flags & FLAG_FLOAT) != 0;
+                int pos = (int)k;
+                if (pos < 4) {
+                    stage_slot[pos] = (int32_t)s_stage_base + pos * 8;
+                    stage_fp[pos] = afp;
+                    stage_va[pos] = variadic && an->next != 0xFFFFu;
+                    if (afp) {
+                        int xm = load_xfp(an->in0, 0);
+                        eb(0xF2); rex(false, xm, 0, X_RSP); eb(0x0F); eb(0x11);
+                        modrm_mem(xm, X_RSP, -1, 0, stage_slot[pos]);
+                    } else {
+                        int r = load_xint(an->in0, X_RAX);
+                        rex(true, r, 0, X_RSP); eb(0x89);
+                        modrm_mem(r, X_RSP, -1, 0, stage_slot[pos]);
+                    }
+                    if (pos + 1 > n_slots) n_slots = pos + 1;
+                } else {
+                    if (afp) {
+                        int xm = load_xfp(an->in0, 0);
+                        eb(0xF2); rex(false, xm, 0, X_RSP); eb(0x0F); eb(0x11);
+                        modrm_mem(xm, X_RSP, -1, 0, stack_off);
+                    } else {
+                        int r = load_xint(an->in0, X_RAX);
+                        rex(true, r, 0, X_RSP); eb(0x89);
+                        modrm_mem(r, X_RSP, -1, 0, stack_off);
+                    }
+                    stack_off += 8;
+                }
+            }
+            for (int i = 0; i < n_slots; i++) {
+                if (stage_fp[i]) {
+                    eb(0xF2); rex(false, i, 0, X_RSP); eb(0x0F); eb(0x10);
+                    modrm_mem(i, X_RSP, -1, 0, stage_slot[i]);
+                    if (stage_va[i]) {
+                        /* Win64 variadic doubles must also be present in the
+                         * positional GPR slot for va_arg. */
+                        rex(true, X64_WIN_ARG_GPR[i], 0, X_RSP); eb(0x8B);
+                        modrm_mem(X64_WIN_ARG_GPR[i], X_RSP, -1, 0, stage_slot[i]);
+                    }
+                } else {
+                    rex(true, X64_WIN_ARG_GPR[i], 0, X_RSP); eb(0x8B);
+                    modrm_mem(X64_WIN_ARG_GPR[i], X_RSP, -1, 0, stage_slot[i]);
+                }
+            }
+            n_fp = n_slots;
+        } else {
         int stage_int[6];
         int stage_fp[8];
         bool stage_f32[8];
@@ -562,6 +740,7 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
             eb(stage_f32[i] ? 0xF3 : 0xF2);
             rex(false, i, 0, X_RSP); eb(0x0F); eb(0x10); modrm_mem(i, X_RSP, -1, 0, stage_fp[i]);
         }
+        }
     }
 
     if (cn->op == OP_CORE_TAIL) {
@@ -570,11 +749,7 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
             add_xfix(XFIX_TAIL_REL32, (uint32_t)cn->imm);
         } else {
             if (!s_cur_x64_frameless && s_sub_rsp > 0) {
-                if (s_sub_rsp <= 127) {
-                    rex(true, 0, 0, X_RSP); eb(0x83); modrm_rr(0, X_RSP); eb((uint8_t)s_sub_rsp);
-                } else {
-                    rex(true, 0, 0, X_RSP); eb(0x81); modrm_rr(0, X_RSP); e32(s_sub_rsp);
-                }
+                x64_add_rsp(s_sub_rsp);
             }
             for (int ri = s_n_int_saved - 1; ri >= 0; ri--) {
                 int r = s_saved_gprs[ri];
@@ -591,14 +766,14 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
         eb(0xE8); /* call rel32 */
         add_xfix(XFIX_CORE_REL32, (uint32_t)cn->imm);
     } else if (cn->op == OP_CALL_IND) {
-        x_mov_ri64(X_RAX, (uint64_t)n_fp);
+        if (!s_win64) x_mov_ri64(X_RAX, (uint64_t)n_fp);
         rex(true, X_R11, 0, X_RSP); eb(0x8B); modrm_mem(X_R11, X_RSP, -1, 0, (int32_t)s_indirect_off);
         rex(false, 0, 0, X_R11); eb(0xFF); modrm_rr(2, X_R11); /* call r11 */
     } else {
         /* OP_EXTERN_CALL: SysV AMD64 variadic convention requires al = #xmm args */
         ExternFn *ef = &g_cf.externs[cn->imm];
         if (is_bm) cf_die(0, "extern call '%s' not available in --bare-metal mode", ef->name);
-        x_mov_ri64(X_RAX, (uint64_t)n_fp);
+        if (!s_win64) x_mov_ri64(X_RAX, (uint64_t)n_fp);
         /* Use r11 for call target (safe: all args loaded, r11 is caller-saved) */
         x_mov_extern(X_R11, ef);
         rex(false, 0, 0, X_R11); eb(0xFF); modrm_rr(2, X_R11); /* call r11 */
@@ -630,8 +805,16 @@ static void emit_one_core_x64(IPCore *core) {
     }
 
     int32_t cur = s_n_int_saved * 8;
-    s_extra_flop_off = cur + 8; cur += (int32_t)core->num_extra_flops * 8;
-    s_spill_off      = cur + 8; cur += (int32_t)core->num_spills * 8;
+    if (s_win64) {
+        /* 16-byte slots must not overlap the saved GPRs just below rbp. */
+        cur = (cur + 15) & ~15;
+        s_extra_flop_off = cur + 16; cur += (int32_t)core->num_extra_flops * 16;
+        cur = (cur + 15) & ~15;
+        s_spill_off      = cur + 16; cur += (int32_t)core->num_spills * 16;
+    } else {
+        s_extra_flop_off = cur + 8; cur += (int32_t)core->num_extra_flops * 8;
+        s_spill_off      = cur + 8; cur += (int32_t)core->num_spills * 8;
+    }
     cur = (cur + 15) & ~15;
     s_local_mem_off = cur + (int32_t)core->local_mem_bytes;
     cur += (int32_t)core->local_mem_bytes;
@@ -640,24 +823,33 @@ static void emit_one_core_x64(IPCore *core) {
     for (uint8_t p = 0; p < core->num_params; p++) {
         if (!core->slots[p].is_fp) n_int_params++;
     }
+    int n_param_slots = s_win64 ? (int)core->num_params : n_int_params;
     s_param_off = cur + 8;
-    cur += n_int_params * 8;
+    cur += n_param_slots * 8;
 
     /* Size the outgoing-call area from the arguments this core actually passes.
      * The old fixed 160 bytes assumed at most 4 stack arguments: a call with 10
      * or more integer arguments overwrote its own staging area and crashed.
      * Layout, bottom of stack upwards: stack args [0, S), int staging [S, S+48),
-     * fp staging [S+48, S+48+F), indirect-target slot, all 16-aligned. */
+     * fp staging [S+48, S+48+F), indirect-target slot, all 16-aligned.
+     * Windows adds the 32-byte shadow space below the stack arguments. */
     uint32_t max_stack_ext = 0, stack_ext = 0;
+    uint32_t arg_pos = 0;
     for (uint32_t ni = core->start_node; ni < core->end_node; ni++) {
         const Node *an = &g_cf.nodes[ni];
         if (an->flags & FLAG_DEAD) continue;
         if (an->op == OP_ARG) {
-            if (an->aux >= ((an->flags & FLAG_FLOAT) ? 8u : 6u)) stack_ext += 8;
+            if (s_win64) {
+                if (arg_pos >= 4u) stack_ext += 8;
+                arg_pos++;
+            } else if (an->aux >= ((an->flags & FLAG_FLOAT) ? 8u : 6u)) {
+                stack_ext += 8;
+            }
         } else if (an->op == OP_CORE_CALL || an->op == OP_EXTERN_CALL ||
                    an->op == OP_CORE_TAIL || an->op == OP_CALL_IND) {
             if (stack_ext > max_stack_ext) max_stack_ext = stack_ext;
             stack_ext = 0;
+            arg_pos = 0;
         }
     }
     bool has_any_tail = core->has_tail_call != 0;
@@ -665,7 +857,7 @@ static void emit_one_core_x64(IPCore *core) {
         if (!(g_cf.nodes[ni].flags & FLAG_DEAD) && g_cf.nodes[ni].op == OP_CORE_TAIL)
             has_any_tail = true;
     }
-    s_stage_base   = (max_stack_ext + 15u) & ~15u;
+    s_stage_base   = ((max_stack_ext + 15u) & ~15u) + (s_win64 ? X64_WIN_SHADOW : 0u);
     s_indirect_off = s_stage_base + 48u + 64u;
     uint32_t call_stage = (core->has_calls || has_any_tail)
                         ? ((s_indirect_off + 8u + 15u) & ~15u) : 0u;
@@ -675,7 +867,8 @@ static void emit_one_core_x64(IPCore *core) {
 
     bool frameless = (!core->has_calls && !has_any_tail &&
                       core->local_mem_bytes == 0 && core->num_spills == 0 &&
-                      core->num_extra_flops == 0 && n_int_params == 0 && core->num_params <= 8);
+                      core->num_extra_flops == 0 && n_int_params == 0 && core->num_params <= 8 &&
+                      (!s_win64 || core->num_params <= 4));
     s_cur_x64_core_idx  = (uint32_t)(core - g_cf.cores);
     s_cur_x64_frameless = frameless;
 
@@ -689,23 +882,67 @@ static void emit_one_core_x64(IPCore *core) {
         rex(false, 0, 0, r); eb((uint8_t)(0x50 + (r & 7))); /* push r */
     }
     if (!frameless && s_sub_rsp > 0) {
-        if (s_sub_rsp <= 127) {
-            rex(true, 0, 0, X_RSP); eb(0x83); modrm_rr(5, X_RSP); eb((uint8_t)s_sub_rsp);
-        } else {
-            rex(true, 0, 0, X_RSP); eb(0x81); modrm_rr(5, X_RSP); e32(s_sub_rsp); /* sub rsp, s_sub_rsp */
-        }
+        x64_sub_rsp(s_sub_rsp);
     }
 
     /* Tail-call re-entry lands right here (before parameter moves!) */
     core->body_offset = s_off;
 
-    /* Move incoming SysV AMD64 parameters into their PnR-assigned Flip-Flop
-     * locations.  Integer parameters are staged on the stack first: their
-     * destinations are allocatable registers that overlap the incoming
-     * argument registers, so a direct sequential copy can clobber a parameter
-     * that has not been read yet (observed as `ny` in r8 being overwritten by
-     * `path` in rdi).  Copy FP params in REVERSE order because destinations
-     * xmm4..xmm11 > sources xmm0..xmm7. */
+    /* Move incoming parameters into their PnR-assigned Flip-Flop locations.
+     * Integer parameters are staged on the stack first: their destinations
+     * are allocatable registers that overlap the incoming argument registers,
+     * so a direct sequential copy can clobber a parameter that has not been
+     * read yet (observed as `ny` in r8 being overwritten by `path` in rdi).
+     * SysV copies FP params in reverse order because destinations xmm4..xmm11
+     * are above the xmm0..xmm7 argument registers.
+     *
+     * Windows x64 uses four positional argument slots: whether a slot is an
+     * integer or an FP argument, it is slot N, and arguments beyond slot 4
+     * live on the stack starting at [rbp+48].  Stage every parameter first,
+     * then load the assigned registers. */
+    if (s_win64) {
+        int32_t param_slot[MAX_CALL_ARGS];
+        int32_t stack_off = X64_WIN_FIRST_STACK_ARG;
+        for (uint8_t p = 0; p < core->num_params; p++) {
+            bool fp = core->slots[p].is_fp != 0;
+            param_slot[p] = s_param_off + (int32_t)p * 8;
+            if (p < 4) {
+                if (fp) {
+                    x_str_xmm_rbp((int)p, param_slot[p]);
+                } else {
+                    x_str_rbp(X64_WIN_ARG_GPR[p], param_slot[p]);
+                }
+            } else {
+                if (fp) {
+                    eb(0xF2); rex(false, 0, 0, X_RBP); eb(0x0F); eb(0x10);
+                    modrm_mem(0, X_RBP, -1, 0, stack_off);
+                    x_str_xmm_rbp(0, param_slot[p]);
+                } else {
+                    rex(true, X_RAX, 0, X_RBP); eb(0x8B);
+                    modrm_mem(X_RAX, X_RBP, -1, 0, stack_off);
+                    x_str_rbp(X_RAX, param_slot[p]);
+                }
+                stack_off += 8;
+            }
+        }
+        for (uint8_t p = 0; p < core->num_params; p++) {
+            uint8_t phys = core->slots[p].phys;
+            if (core->slots[p].is_fp) {
+                bool spill = phys == REG_SPILLED || phys == REG_NONE;
+                int dst = spill ? 0 : REG_FP_NUM(phys);
+                x_ldr_xmm_rbp(dst, param_slot[p]);
+                if (spill)
+                    x_str_xmm_rbp(dst, s_extra_flop_off + (int32_t)core->slots[p].spill_idx * x64_flop_stride());
+            } else {
+                if (phys != REG_SPILLED && phys != REG_NONE) {
+                    x_ldr_rbp(phys, param_slot[p]);
+                } else {
+                    x_ldr_rbp(X_RAX, param_slot[p]);
+                    x_str_rbp(X_RAX, s_extra_flop_off + (int32_t)core->slots[p].spill_idx * x64_flop_stride());
+                }
+            }
+        }
+    } else {
     int int_arg = 0, fp_total = 0, stack_arg = 16;
     uint8_t fp_param_idx[MAX_CALL_ARGS];
     int32_t fp_stack_off[MAX_CALL_ARGS];
@@ -739,7 +976,7 @@ static void emit_one_core_x64(IPCore *core) {
             x_ldr_rbp(phys, s_param_off + int_arg * 8);
         } else {
             x_ldr_rbp(X_RAX, s_param_off + int_arg * 8);
-            x_str_rbp(X_RAX, s_extra_flop_off + (int32_t)core->slots[p].spill_idx * 8);
+            x_str_rbp(X_RAX, s_extra_flop_off + (int32_t)core->slots[p].spill_idx * x64_flop_stride());
         }
         int_arg++;
     }
@@ -753,7 +990,7 @@ static void emit_one_core_x64(IPCore *core) {
         bool is_f32 = core->slots[p].is_f32 != 0;
         if (phys == REG_SPILLED || phys == REG_NONE) {
             if (phys == REG_SPILLED)
-                x_str_xmm_rbp(i, s_extra_flop_off + (int32_t)core->slots[p].spill_idx * 8);
+                x_str_xmm_rbp(i, s_extra_flop_off + (int32_t)core->slots[p].spill_idx * x64_flop_stride());
         } else {
             uint8_t dst = (uint8_t)REG_FP_NUM(phys);
             if (dst != (uint8_t)i) fp_mv[n_fp_mv++] = (X64FpParMv){dst, (uint8_t)i, is_f32, false};
@@ -797,7 +1034,8 @@ static void emit_one_core_x64(IPCore *core) {
         int dst = spill ? 0 : REG_FP_NUM(phys);
         x_ldr_xmm_rbp(dst, -fp_stack_off[i]);
         if (phys == REG_SPILLED)
-            x_str_xmm_rbp(dst, s_extra_flop_off + (int32_t)core->slots[p].spill_idx * 8);
+            x_str_xmm_rbp(dst, s_extra_flop_off + (int32_t)core->slots[p].spill_idx * x64_flop_stride());
+    }
     }
 
     s_epi_lbl = cf_new_label(0);
@@ -1302,7 +1540,9 @@ static void emit_one_core_x64(IPCore *core) {
                     x_movsd_rr(1, xa, is_f32);
                     eb(is_f32 ? 0xF3 : 0xF2); rex(false, 1, 0, 0); eb(0x0F); eb(0x5C); modrm_rr(1, 0);
                 }
-                x_str_xmm_rbp(0, s_spill_off + (int32_t)n->next * 8);
+                int32_t spill_off = s_spill_off + (int32_t)n->next * x64_spill_stride();
+                if (is_madd) x_str_xmm_rbp(0, spill_off);
+                else         x_str_xmm_rbp(1, spill_off);
                 break;
             }
             int xd = REG_FP_NUM(n->reg);       /* home: xmm3..xmm15 pool */
@@ -1445,12 +1685,16 @@ static void emit_one_core_x64(IPCore *core) {
             if (core->slots[slot].is_fp) {
                 int xd = dst_xfp(n, 0);
                 if (phys != REG_SPILLED && phys != REG_NONE) x_movsd_rr(xd, REG_FP_NUM(phys), is_f32);
-                else x_ldr_xmm_rbp(xd, s_extra_flop_off + (int32_t)core->slots[slot].spill_idx * 8);
-                store_xfp(n, xd);
+                else if (core->slots[slot].is_vec)
+                    x_ldr_xmm16_rbp(xd, s_extra_flop_off + (int32_t)core->slots[slot].spill_idx * x64_flop_stride());
+                else
+                    x_ldr_xmm_rbp(xd, s_extra_flop_off + (int32_t)core->slots[slot].spill_idx * x64_flop_stride());
+                if (core->slots[slot].is_vec) store_xvec(n, xd);
+                else store_xfp(n, xd);
             } else {
                 int rd = dst_xint(n, X_RAX);
                 if (phys != REG_SPILLED && phys != REG_NONE) x_mov_rr(rd, phys);
-                else x_ldr_rbp(rd, s_extra_flop_off + (int32_t)core->slots[slot].spill_idx * 8);
+                else x_ldr_rbp(rd, s_extra_flop_off + (int32_t)core->slots[slot].spill_idx * x64_flop_stride());
                 store_xint(n, rd);
             }
             break;
@@ -1459,13 +1703,16 @@ static void emit_one_core_x64(IPCore *core) {
             int slot = n->imm;
             uint8_t phys = core->slots[slot].phys;
             if (core->slots[slot].is_fp) {
-                int xn = load_xfp(n->in0, 0);
+                int xn = core->slots[slot].is_vec ? load_xvec(n->in0, 0) : load_xfp(n->in0, 0);
                 if (phys != REG_SPILLED && phys != REG_NONE) x_movsd_rr(REG_FP_NUM(phys), xn, is_f32);
-                else x_str_xmm_rbp(xn, s_extra_flop_off + (int32_t)core->slots[slot].spill_idx * 8);
+                else if (core->slots[slot].is_vec)
+                    x_str_xmm16_rbp(xn, s_extra_flop_off + (int32_t)core->slots[slot].spill_idx * x64_flop_stride());
+                else
+                    x_str_xmm_rbp(xn, s_extra_flop_off + (int32_t)core->slots[slot].spill_idx * x64_flop_stride());
             } else {
                 int rn = load_xint(n->in0, X_RAX);
                 if (phys != REG_SPILLED && phys != REG_NONE) x_mov_rr(phys, rn);
-                else x_str_rbp(rn, s_extra_flop_off + (int32_t)core->slots[slot].spill_idx * 8);
+                else x_str_rbp(rn, s_extra_flop_off + (int32_t)core->slots[slot].spill_idx * x64_flop_stride());
             }
             break;
         }
@@ -1490,20 +1737,32 @@ static void emit_one_core_x64(IPCore *core) {
         }
         case OP_GLOB_ADDR: {
             int rd = dst_xint(n, X_RAX);
-            uint64_t base = is_bm ? BM_X64_GLOBALS_ADDR : (uint64_t)(uintptr_t)g_cf.data_arena;
-            if (cf_link_active()) base += g_cf.data_base;
-            x_mov_ri64(rd, base + (uint32_t)n->imm);
+            if (s_win64) {
+                uint32_t off = (uint32_t)n->imm + (cf_link_active() ? g_cf.data_base : 0u);
+                x_mov_fixup64(rd, XFIX_ABS_DATA, off);
+            } else {
+                uint64_t base = is_bm ? BM_X64_GLOBALS_ADDR : (uint64_t)(uintptr_t)g_cf.data_arena;
+                if (cf_link_active()) base += g_cf.data_base;
+                x_mov_ri64(rd, base + (uint32_t)n->imm);
+            }
             store_xint(n, rd);
             break;
         }
         case OP_STR_ADDR: {
             int rd = dst_xint(n, X_RAX);
-            uint64_t base = is_bm ? BM_X64_STR_BASE : (uint64_t)(uintptr_t)g_cf.str_pool;
-            if (cf_link_active()) {
-                base = (uint64_t)(uintptr_t)g_cf.data_arena + g_cf.data_base +
-                       ((g_cf.data_used + 15u) & ~15u);
+            if (s_win64) {
+                uint32_t off = (uint32_t)n->imm;
+                if (cf_link_active())
+                    off += g_cf.data_base + ((g_cf.data_used + 15u) & ~15u);
+                x_mov_fixup64(rd, XFIX_ABS_STRING, off);
+            } else {
+                uint64_t base = is_bm ? BM_X64_STR_BASE : (uint64_t)(uintptr_t)g_cf.str_pool;
+                if (cf_link_active()) {
+                    base = (uint64_t)(uintptr_t)g_cf.data_arena + g_cf.data_base +
+                           ((g_cf.data_used + 15u) & ~15u);
+                }
+                x_mov_ri64(rd, base + (uint32_t)n->imm);
             }
-            x_mov_ri64(rd, base + (uint32_t)n->imm);
             store_xint(n, rd);
             break;
         }
@@ -1696,13 +1955,13 @@ static void emit_one_core_x64(IPCore *core) {
             int xd   = dst_xfp(n, 0);
             eb(0xF3); rex(false, xd, idx >= 0 ? idx : 0, base); eb(0x0F); eb(0x6F);
             modrm_mem(xd, base, idx, 0, n->imm); /* movdqu xd, [mem] */
-            store_xfp(n, xd);
+            store_xvec(n, xd);
             break;
         }
         case OP_VSTORE: {
             int base = load_xint(n->in0, X_RAX);
             int idx  = (n->in1 != WIRE_NONE) ? load_xint(n->in1, X_RDX) : -1;
-            int xs   = load_xfp(n->in2, 0);
+            int xs   = load_xvec(n->in2, 0);
             eb(0xF3); rex(false, xs, idx >= 0 ? idx : 0, base); eb(0x0F); eb(0x7F);
             modrm_mem(xs, base, idx, 0, n->imm); /* movdqu [mem], xs */
             break;
@@ -1733,12 +1992,12 @@ static void emit_one_core_x64(IPCore *core) {
                 eb(0x66); rex(true, xd, 0, rn); eb(0x0F); eb(0x6E); modrm_rr(xd, rn); /* movq xd, r64 */
                 eb(0x66); rex(false, xd, 0, xd); eb(0x0F); eb(0x6C); modrm_rr(xd, xd); /* punpcklqdq xd, xd */
             }
-            store_xfp(n, xd);
+            store_xvec(n, xd);
             break;
         }
         case OP_VADD: case OP_VSUB: case OP_VMUL: case OP_VBIT: {
-            int xn = load_xfp(n->in0, 0);
-            int xm = load_xfp(n->in1, 1);
+            int xn = load_xvec(n->in0, 0);
+            int xm = load_xvec(n->in1, 1);
             int xd = dst_xfp(n, 0);
             if (xd == xm && xd != xn) { x_movsd_rr(2, xm, false); xm = 2; }
             x_movsd_rr(xd, xn, false);
@@ -1760,13 +2019,13 @@ static void emit_one_core_x64(IPCore *core) {
                 if (need_66) eb(0x66);
                 rex(false, xd, 0, xm); eb(0x0F); eb(opc); modrm_rr(xd, xm);
             }
-            store_xfp(n, xd);
+            store_xvec(n, xd);
             break;
         }
         case OP_VFMA: {
-            int xn = load_xfp(n->in0, 0);
-            int xm = load_xfp(n->in1, 1);
-            int xa = load_xfp(n->in2, 2);
+            int xn = load_xvec(n->in0, 0);
+            int xm = load_xvec(n->in1, 1);
+            int xa = load_xvec(n->in2, 2);
             int xd = dst_xfp(n, 2);
             bool need_66 = (n->aux == VEC_F64x2);
             if (xa == 0) { x_movsd_rr(2, xa, false); xa = 2; }
@@ -1781,11 +2040,11 @@ static void emit_one_core_x64(IPCore *core) {
                 rex(false, 0, 0, xa); eb(0x0F); eb(0x58); modrm_rr(0, xa); /* xmm0 += xa */
                 x_movsd_rr(xd, 0, false);
             }
-            store_xfp(n, xd);
+            store_xvec(n, xd);
             break;
         }
         case OP_VHSUM: {
-            int xn = load_xfp(n->in0, 0);
+            int xn = load_xvec(n->in0, 0);
             if (n->aux == VEC_F64x2) {
                 int xd = dst_xfp(n, 0);
                 rex(false, 1, 0, xn); eb(0x0F); eb(0x12); modrm_rr(1, xn); /* movhlps xmm1, xn */
@@ -1915,11 +2174,7 @@ static void emit_one_core_x64(IPCore *core) {
     s_lbl_off[s_epi_lbl] = s_off;
     s_lbl_seen[s_epi_lbl] = 1;
     if (!frameless && s_sub_rsp > 0) {
-        if (s_sub_rsp <= 127) {
-            rex(true, 0, 0, X_RSP); eb(0x83); modrm_rr(0, X_RSP); eb((uint8_t)s_sub_rsp);
-        } else {
-            rex(true, 0, 0, X_RSP); eb(0x81); modrm_rr(0, X_RSP); e32(s_sub_rsp); /* add rsp, s_sub_rsp */
-        }
+        x64_add_rsp(s_sub_rsp);
     }
     for (int i = s_n_int_saved - 1; i >= 0; i--) {
         int r = s_saved_gprs[i];
@@ -1930,10 +2185,13 @@ static void emit_one_core_x64(IPCore *core) {
 }
 
 void cf_bitstream_emit_x64(void) {
-    s_off         = cf_link_active() ? g_cf.jit_base_off : 0;
+    bool link = cf_link_active();
+    uint32_t fix_start = link ? s_fix_cnt : 0;
+    s_off         = link ? g_cf.jit_base_off : 0;
     s_end         = cf_jit_capacity();
-    s_fix_cnt     = 0;
+    if (!link) s_fix_cnt = 0;
     s_fp_pool_cnt = 0;
+    s_win64       = cf_target_windows();
     memset(s_lbl_seen, 0, sizeof(s_lbl_seen));
 
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
@@ -1953,11 +2211,31 @@ void cf_bitstream_emit_x64(void) {
     }
 
     /* Patch uniform rel32 branches, calls, FP pool loads & abs64 core addresses */
-    for (uint32_t i = 0; i < s_fix_cnt; i++) {
+    for (uint32_t i = fix_start; i < s_fix_cnt; i++) {
         uint32_t poff = s_fixups[i].patch_off;
+        if (s_win64 && (s_fixups[i].kind == XFIX_CORE_ABS64 ||
+                        s_fixups[i].kind == XFIX_ABS_DATA ||
+                        s_fixups[i].kind == XFIX_ABS_STRING ||
+                        s_fixups[i].kind == XFIX_ABS_EXTERN))
+            continue;   /* resolved against the PE image after its layout is known */
         if (s_fixups[i].kind == XFIX_CORE_ABS64) {
             uint64_t addr = ((g_cf.cli_flags & CLI_BARE_METAL) ? 0x00100000ULL : (uint64_t)(uintptr_t)g_cf.jit_buf) +
                             (uint64_t)g_cf.cores[s_fixups[i].target_id].jit_offset;
+            memcpy(g_cf.jit_buf + poff, &addr, 8);
+            continue;
+        }
+        if (s_fixups[i].kind == XFIX_ABS_DATA) {
+            uint64_t addr = (uint64_t)(uintptr_t)g_cf.data_arena + s_fixups[i].target_id;
+            if (cf_link_active()) addr += g_cf.data_base;
+            memcpy(g_cf.jit_buf + poff, &addr, 8);
+            continue;
+        }
+        if (s_fixups[i].kind == XFIX_ABS_STRING) {
+            uint64_t addr = (uint64_t)(uintptr_t)g_cf.str_pool + s_fixups[i].target_id;
+            if (cf_link_active()) {
+                addr = (uint64_t)(uintptr_t)g_cf.data_arena + g_cf.data_base +
+                       ((g_cf.data_used + 15u) & ~15u) + s_fixups[i].target_id;
+            }
             memcpy(g_cf.jit_buf + poff, &addr, 8);
             continue;
         }
@@ -1967,10 +2245,103 @@ void cf_bitstream_emit_x64(void) {
         case XFIX_CORE_REL32: target = g_cf.cores[s_fixups[i].target_id].jit_offset; break;
         case XFIX_TAIL_REL32: target = g_cf.cores[s_fixups[i].target_id].body_offset; break;
         case XFIX_FP_POOL32:  target = fp_pool_base + s_fixups[i].target_id * 8u; break;
+        default: continue;
         }
         int32_t rel = (int32_t)target - (int32_t)(poff + 4u);
         memcpy(g_cf.jit_buf + poff, &rel, 4);
     }
 
     g_cf.jit_len = s_off;
+}
+
+/* Resolve the absolute addresses that a Windows image layout determines.  The
+ * caller supplies the virtual addresses of the text/data/string sections and a
+ * resolver for imported symbols (the address of their import thunk). */
+void cf_x64_patch_image(uint64_t text_va, uint64_t data_va, uint64_t string_va,
+                        bool strings_in_data, uint64_t (*import_va)(const char *)) {
+    for (uint32_t i = 0; i < s_fix_cnt; i++) {
+        uint32_t poff = s_fixups[i].patch_off;
+        uint64_t addr = 0;
+        switch (s_fixups[i].kind) {
+        case XFIX_ABS_DATA:
+            addr = data_va + s_fixups[i].target_id;
+            break;
+        case XFIX_ABS_STRING:
+            addr = strings_in_data ? data_va + s_fixups[i].target_id
+                                   : string_va + s_fixups[i].target_id;
+            break;
+        case XFIX_ABS_EXTERN: {
+            const char *name = x64_fix_extern_name(i);
+            int is_code = 0;
+            uint32_t off = 0;
+            if (cf_link_lookup_off(name, &is_code, &off))
+                addr = (is_code ? text_va : data_va) + off;
+            else {
+                if (!import_va) cf_die(0, "Windows image: no import resolver");
+                addr = import_va(name);
+            }
+            break;
+        }
+        case XFIX_CORE_ABS64:
+            addr = text_va + g_cf.cores[s_fixups[i].target_id].jit_offset;
+            break;
+        default:
+            continue;
+        }
+        memcpy(g_cf.jit_buf + poff, &addr, 8);
+    }
+}
+
+const char *cf_x64_import_name(uint32_t index) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < s_fix_cnt; i++) {
+        if (s_fixups[i].kind != XFIX_ABS_EXTERN) continue;
+        const char *name = x64_fix_extern_name(i);
+        if (cf_link_lookup_off(name, NULL, NULL)) continue;
+        if (s_fixups[i].extern_is_var)
+            cf_die(0, "Windows image: extern data symbol '%s' is not supported yet", name);
+        bool seen = false;
+        for (uint32_t j = 0; j < i; j++)
+            if (s_fixups[j].kind == XFIX_ABS_EXTERN &&
+                !strcmp(x64_fix_extern_name(j), name)) { seen = true; break; }
+        if (seen) continue;
+        if (count++ == index) return name;
+    }
+    return NULL;
+}
+
+/* Unique externs referenced by the emitted code, for the Windows import
+ * directory.  The order is stable (first reference wins). */
+uint32_t cf_x64_fixup_count(void) { return s_fix_cnt; }
+
+uint32_t cf_x64_label_offset(uint32_t id) {
+    return id < MAX_LABELS ? s_lbl_off[id] : 0u;
+}
+
+void cf_x64_fixup_get(uint32_t i, uint32_t *patch_off, uint32_t *kind, uint32_t *target_id) {
+    if (i >= s_fix_cnt) {
+        if (patch_off) *patch_off = 0;
+        if (kind) *kind = 0;
+        if (target_id) *target_id = 0;
+        return;
+    }
+    if (patch_off) *patch_off = s_fixups[i].patch_off;
+    if (kind) *kind = s_fixups[i].kind;
+    if (target_id) *target_id = s_fixups[i].target_id;
+}
+
+uint32_t cf_x64_import_count(void) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < s_fix_cnt; i++) {
+        if (s_fixups[i].kind != XFIX_ABS_EXTERN) continue;
+        const char *name = x64_fix_extern_name(i);
+        int is_code = 0; uint32_t off = 0;
+        if (cf_link_lookup_off(name, &is_code, &off)) continue;
+        bool seen = false;
+        for (uint32_t j = 0; j < i; j++)
+            if (s_fixups[j].kind == XFIX_ABS_EXTERN &&
+                !strcmp(x64_fix_extern_name(j), name)) { seen = true; break; }
+        if (!seen) count++;
+    }
+    return count;
 }

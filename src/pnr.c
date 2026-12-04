@@ -107,6 +107,15 @@ static const uint8_t X64_CALLER_FP[8]  = { 32+4, 32+5, 32+6, 32+7, 32+8, 32+9, 3
 static const uint8_t X64_FP_COMB[13]   = { 32+12, 32+13, 32+14, 32+15, 32+3, 32+4, 32+5,
                                            32+6, 32+7, 32+8, 32+9, 32+10, 32+11 };
 
+/* Windows x64 (Microsoft ABI).  rdi/rsi and xmm6..xmm15 are non-volatile, so
+ * the generic pools above would clobber them.  Keep rdi/rsi out of the
+ * scratch pool, and pin FP slots only in the volatile xmm registers.  This
+ * trades a few spills for not having to save/restore XMM state in every
+ * generated function. */
+static const uint8_t X64_WIN_INT_COMB[3]    = { 8, 9, 10 };
+static const uint8_t X64_WIN_CALLER_FP[3]   = { 32+3, 32+4, 32+5 };
+static const uint8_t X64_WIN_FP_COMB[3]     = { 32+3, 32+4, 32+5 };
+
 /* x86-64 destination tying: the candidate input wire may hand its register
  * to the op's destination only when it is a plain combinational wire (not a
  * pinned Flip-Flop read) that dies exactly at this node. */
@@ -980,7 +989,16 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         for (int k = 0; k < 4; k++) active_int_comb[n_active_int_comb++] = XTENSA_INT_COMB[k];
     } else {
         /* x86-64: interval-color call-crossing int -> rbx, r12..r15 (5);
-         * call-free int -> r8..r10 (+3) or rbx, r12..r15; call-free FP -> xmm4..xmm11 (8) */
+         * call-free int -> r8..r10 (+3) or rbx, r12..r15; call-free FP -> the
+         * volatile XMM pool.  Windows x64 uses a narrower scratch and XMM pool
+         * because rdi/rsi and xmm6..xmm15 are non-volatile there. */
+        bool win64 = cf_target_windows();
+        const uint8_t *x64_int_comb = win64 ? X64_WIN_INT_COMB : X64_INT_COMB;
+        int x64_int_comb_n = win64 ? 3 : 6;
+        const uint8_t *x64_fp_comb = win64 ? X64_WIN_FP_COMB : X64_FP_COMB;
+        int x64_fp_comb_n = win64 ? 3 : 13;
+        const uint8_t *x64_caller_fp = win64 ? X64_WIN_CALLER_FP : X64_CALLER_FP;
+        int x64_caller_fp_n = win64 ? 3 : 8;
         uint32_t pinned_gpr_mask = 0;
         uint32_t pinned_xmm_mask = 0;
 
@@ -1002,15 +1020,15 @@ static void pnr_one_core(IPCore *core, int target_arch) {
 
         /* Pass 3b: Interval-color hottest call-free int & FP slots (and spill overflow) */
         uint32_t pinned_xmm_cnt = 0;
-        uint32_t max_xmm_pins = core->has_calls ? 5u : 7u;
+        uint32_t max_xmm_pins = win64 ? 3u : (core->has_calls ? 5u : 7u);
         for (uint16_t idx = 0; idx < core->num_locals; idx++) {
             uint16_t s = slot_order[idx];
             if (!slot_used[s]) continue;
             if (core->slots[s].is_fp) {
                 bool assigned = false;
                 if (!slot_cross_call[s] && pinned_xmm_cnt < max_xmm_pins) {
-                    for (int k = 0; k < 8; k++) {
-                        uint8_t xr = X64_CALLER_FP[k];
+                    for (int k = 0; k < x64_caller_fp_n; k++) {
+                        uint8_t xr = x64_caller_fp[k];
                         if (pnr_reg_free_for_slot(core, xr, slot_first[s], slot_last[s],
                                                   slot_first, slot_last, slot_used)) {
                             core->slots[s].phys = xr;
@@ -1075,12 +1093,12 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         /* Build combinational register pools excluding pinned regs */
         core->num_int_flops = (uint16_t)__builtin_popcount(pinned_gpr_mask);
         core->num_fp_flops  = (uint16_t)__builtin_popcount(pinned_xmm_mask);
-        for (int k = 0; k < 6; k++) {
-            uint8_t cand = X64_INT_COMB[k];
+        for (int k = 0; k < x64_int_comb_n; k++) {
+            uint8_t cand = x64_int_comb[k];
             if (!(pinned_gpr_mask & (1u << cand))) active_int_comb[n_active_int_comb++] = cand;
         }
-        for (int k = 0; k < 13; k++) {
-            uint8_t cand = X64_FP_COMB[k];
+        for (int k = 0; k < x64_fp_comb_n; k++) {
+            uint8_t cand = x64_fp_comb[k];
             if (!(pinned_xmm_mask & (1u << REG_FP_NUM(cand)))) active_fp_comb[n_active_fp_comb++] = cand;
         }
     }
@@ -1213,7 +1231,11 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                         if (target_arch == ARCH_ARM64) {
                             if (un->next == 0xffffu && ridx < 8u)
                                 abi_cand = is_fp ? (uint8_t)(32u + ridx) : (uint8_t)ridx;
-                        } else {
+                        } else if (!cf_target_windows()) {
+                            /* Win64 assigns argument slots positionally across
+                             * the integer and FP classes; aux is only the
+                             * class-relative index, so coalescing must not use
+                             * it directly. The call-bundle emitter handles it. */
                             if (is_fp && ridx < 8u) abi_cand = (uint8_t)(32u + ridx);
                             else if (!is_fp && ridx < 6u) abi_cand = X64_ARG_GPR[ridx];
                         }

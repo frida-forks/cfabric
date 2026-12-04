@@ -1,0 +1,452 @@
+/* ============================================================================
+ * CFabric — Windows x64 PE32+ image writer
+ *
+ * Emits a self-contained console executable whose only runtime dependencies
+ * are the Windows system DLLs (ucrtbase.dll and kernel32.dll).  CFabric emits
+ * absolute addresses, so the image uses a fixed image base and no base
+ * relocations; all layout-dependent addresses are patched after section RVAs
+ * are known.  Extern calls go through one six-byte import thunk per symbol:
+ *     jmp qword ptr [rip + iat_slot]
+ * ============================================================================ */
+#include "cfabric_ir.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define PE_IMAGE_BASE       0x140000000ULL
+#define PE_SECTION_ALIGN    0x1000u
+#define PE_FILE_ALIGN       0x200u
+#define PE_TEXT_RVA         0x1000u
+#define PE_HEADERS_SIZE     0x400u
+#define PE_MAX_IMPORTS      512u
+
+typedef struct {
+    char         source[CF_IDENT_SIZE]; /* name as written in the source */
+    char         name[CF_IDENT_SIZE];   /* exported name in the DLL */
+    const char  *dll;
+    uint32_t     thunk_off;             /* offset within .text */
+    uint32_t     iat_off;               /* offset within .data */
+    uint32_t     ilt_off;               /* offset within .rdata */
+    uint32_t     hint_off;              /* offset within .rdata */
+} PeImport;
+
+typedef struct {
+    PeImport imports[PE_MAX_IMPORTS];
+    uint32_t count;
+} PeImports;
+
+static PeImports s_imports;
+
+static uint32_t align_up(uint32_t v, uint32_t a) {
+    return (v + a - 1u) & ~(a - 1u);
+}
+
+static const char *win_export_name(const char *name, char *buf, size_t cap) {
+    /* UCRT uses underscored names for a few POSIX-flavoured entry points. */
+    if (!strcmp(name, "stat"))        return "_stat64";
+    if (!strcmp(name, "fstat"))       return "_fstat64";
+    if (!strcmp(name, "mkdir"))       return "_mkdir";
+    if (!strcmp(name, "chmod"))       return "_chmod";
+    if (!strcmp(name, "unlink"))      return "_unlink";
+    if (!strcmp(name, "strdup"))      return "_strdup";
+    if (!strcmp(name, "strcasecmp"))  return "_stricmp";
+    if (!strcmp(name, "strncasecmp")) return "_strnicmp";
+    if (!strcmp(name, "errno"))       return "_errno";
+    (void)buf;
+    (void)cap;
+    return name;
+}
+
+static const char *win_dll_name(const char *export_name) {
+    if (!strcmp(export_name, "ExitProcess") ||
+        !strcmp(export_name, "GetCommandLineA") ||
+        !strcmp(export_name, "GetStdHandle") ||
+        !strcmp(export_name, "WriteFile") ||
+        !strcmp(export_name, "Sleep"))
+        return "kernel32.dll";
+    /* Wine's UCRT currently exports printf-family entry points as stubs.
+     * msvcrt.dll is present on every supported Windows release and implements
+     * them, so opt into it for local Wine test runs.  The normal output keeps
+     * the modern UCRT import set. */
+    if (getenv("CF_WIN_MSVCRT")) {
+        if (!strcmp(export_name, "printf") || !strcmp(export_name, "puts") ||
+            !strcmp(export_name, "putchar") || !strcmp(export_name, "getchar") ||
+            !strcmp(export_name, "snprintf") || !strcmp(export_name, "sprintf") ||
+            !strcmp(export_name, "vsnprintf") || !strcmp(export_name, "vsprintf") ||
+            !strcmp(export_name, "vprintf") || !strcmp(export_name, "time") ||
+            !strcmp(export_name, "clock") || !strcmp(export_name, "difftime") ||
+            !strcmp(export_name, "mktime") || !strcmp(export_name, "localtime") ||
+            !strcmp(export_name, "gmtime") || !strcmp(export_name, "strftime"))
+            return "msvcrt.dll";
+    }
+    return "ucrtbase.dll";
+}
+
+static int find_import_export(const char *dll, const char *name) {
+    for (uint32_t i = 0; i < s_imports.count; i++)
+        if (!strcmp(s_imports.imports[i].dll, dll) &&
+            !strcmp(s_imports.imports[i].name, name))
+            return (int)i;
+    return -1;
+}
+
+static int add_import(const char *source, const char *export_name) {
+    const char *dll = win_dll_name(export_name);
+    int existing = find_import_export(dll, export_name);
+    if (existing >= 0) {
+        if (getenv("CF_WIN_IMPORT_TRACE"))
+            fprintf(stderr, "[win] dedup %s -> %s[%d]\n", source, export_name, existing);
+        /* Another source spelling maps to the same export.  Keep the first
+         * thunk; the resolver below maps both spellings to it. */
+        return existing;
+    }
+    if (s_imports.count >= PE_MAX_IMPORTS)
+        cf_die(0, "too many Windows imports (max %u)", PE_MAX_IMPORTS);
+    PeImport *imp = &s_imports.imports[s_imports.count];
+    memset(imp, 0, sizeof(*imp));
+    snprintf(imp->source, sizeof(imp->source), "%s", source);
+    snprintf(imp->name, sizeof(imp->name), "%s", export_name);
+    imp->dll = dll;
+    if (getenv("CF_WIN_IMPORT_TRACE"))
+        fprintf(stderr, "[win] add %s -> %s!%s [%u]\n", source, dll, export_name, s_imports.count);
+    return (int)s_imports.count++;
+}
+
+static uint64_t s_text_va, s_data_va, s_string_va;
+static uint32_t s_text_rva, s_data_rva, s_string_rva;
+
+static uint64_t win_import_thunk_va(const char *source_name) {
+    char export_buf[CF_IDENT_SIZE];
+    const char *export_name = win_export_name(source_name, export_buf, sizeof(export_buf));
+    const char *dll = win_dll_name(export_name);
+    int idx = find_import_export(dll, export_name);
+    if (idx < 0) {
+        /* Resolve by source spelling if the canonical-name lookup missed. */
+        for (uint32_t i = 0; i < s_imports.count; i++)
+            if (!strcmp(s_imports.imports[i].source, source_name)) { idx = (int)i; break; }
+    }
+    if (idx < 0) cf_die(0, "Windows image: no import for '%s'", source_name);
+    return s_text_va + s_imports.imports[idx].thunk_off;
+}
+
+static void put16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
+static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+
+static void write_section_header(uint8_t *p, const char *name, uint32_t vsize,
+                                 uint32_t rva, uint32_t raw_size, uint32_t raw_off,
+                                 uint32_t characteristics) {
+    memset(p, 0, 40);
+    memcpy(p, name, strlen(name) > 8 ? 8 : strlen(name));
+    put32(p + 8,  vsize);
+    put32(p + 12, rva);
+    put32(p + 16, raw_size);
+    put32(p + 20, raw_off);
+    put32(p + 36, characteristics);
+}
+
+static FILE *open_output(const char *path) {
+    FILE *f = fopen(path, "wb");
+    if (!f) cf_die(0, "cannot create '%s'", path);
+    return f;
+}
+
+static void write_padded(FILE *f, const uint8_t *data, uint32_t size) {
+    if (size && fwrite(data, 1, size, f) != size) cf_die(0, "short write to Windows image");
+    uint32_t pad = align_up(size, PE_FILE_ALIGN) - size;
+    for (uint32_t i = 0; i < pad; i++) fputc(0, f);
+}
+
+static int win_import_sort(const void *ap, const void *bp) {
+    const PeImport *a = ap, *b = bp;
+    int d = strcmp(a->dll, b->dll);
+    if (d) return d;
+    return strcmp(a->name, b->name);
+}
+
+int cf_pe_x64_write(const char *path, bool linked) {
+    uint32_t entry_jit_off;
+    uint32_t n_inits;
+    if (linked) {
+        entry_jit_off = cf_link_entry_offset();
+        n_inits = cf_link_init_count();
+    } else {
+        if (g_cf.main_core_id < 0) cf_die(0, "--exe requires main()");
+        entry_jit_off = g_cf.cores[g_cf.main_core_id].jit_offset;
+        n_inits = g_cf.init_core_id >= 0 ? 1u : 0u;
+    }
+    if (entry_jit_off == UINT32_MAX) cf_die(0, "--exe requires main()");
+    if (g_cf.str_used > 0xFFFFFFFFu || g_cf.data_used > 0xFFFFFFFFu)
+        cf_die(0, "Windows image sections are too large");
+    uint32_t data_used = linked ? cf_link_data_end() : g_cf.data_used;
+
+    memset(&s_imports, 0, sizeof(s_imports));
+
+    /* Every extern referenced by the emitted code. */
+    uint32_t n = cf_x64_import_count();
+    if (getenv("CF_WIN_IMPORT_TRACE")) {
+        int ic = 0; uint32_t io = 0;
+        fprintf(stderr, "[win] %u import fixups; printf linked=%d\n", n,
+                cf_link_lookup_off("printf", &ic, &io));
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        const char *name = cf_x64_import_name(i);
+        if (!name) continue;
+        char export_buf[CF_IDENT_SIZE];
+        add_import(name, win_export_name(name, export_buf, sizeof(export_buf)));
+    }
+    add_import("ExitProcess", "ExitProcess");
+
+    /* Group by DLL in a stable order so the descriptor table is simple. */
+    qsort(s_imports.imports, s_imports.count, sizeof(s_imports.imports[0]), win_import_sort);
+
+    /* --- .text layout ---------------------------------------------------- */
+    uint32_t code_size = align_up(g_cf.jit_len, 16u);
+    uint32_t thunk_off = code_size;
+    uint32_t thunk_size = s_imports.count * 6u;
+    uint32_t entry_off = align_up(thunk_off + thunk_size, 16u);
+    uint32_t entry_size = align_up(21u + n_inits * 5u, 16u);
+    uint32_t text_size = align_up(entry_off + entry_size, 16u);
+
+    s_text_rva = PE_TEXT_RVA;
+    s_text_va  = PE_IMAGE_BASE + s_text_rva;
+
+    /* --- .rdata layout --------------------------------------------------- */
+    uint32_t rdata_off = 0;
+    /* Strings are first so OP_STR_ADDR can use string_rva + imm directly. */
+    uint32_t strings_off = rdata_off;
+    if (!linked) rdata_off += g_cf.str_used;
+    rdata_off = align_up(rdata_off, 4);
+
+    uint32_t dll_name_off[8] = {0};
+    uint32_t dll_count = 0;
+    const char *dll_names[8] = {NULL};
+    for (uint32_t i = 0; i < s_imports.count; i++) {
+        bool seen = false;
+        for (uint32_t d = 0; d < dll_count; d++)
+            if (!strcmp(dll_names[d], s_imports.imports[i].dll)) seen = true;
+        if (!seen && dll_count < 8) dll_names[dll_count++] = s_imports.imports[i].dll;
+    }
+    for (uint32_t d = 0; d < dll_count; d++) {
+        dll_name_off[d] = rdata_off;
+        rdata_off += (uint32_t)strlen(dll_names[d]) + 1;
+        rdata_off = align_up(rdata_off, 4);
+    }
+
+    /* Hint/name entries and ILTs. */
+    for (uint32_t d = 0; d < dll_count; d++) {
+        uint32_t first = 0, count = 0;
+        for (uint32_t i = 0; i < s_imports.count; i++) {
+            if (strcmp(s_imports.imports[i].dll, dll_names[d])) continue;
+            if (!count) first = i;
+            s_imports.imports[i].hint_off = rdata_off;
+            /* Two-byte hint, then the NUL-terminated export name. */
+            rdata_off += (uint32_t)strlen(s_imports.imports[i].name) + 3;
+            rdata_off = align_up(rdata_off, 2);
+            count++;
+        }
+        rdata_off = align_up(rdata_off, 8);
+        for (uint32_t i = first; i < first + count; i++)
+            s_imports.imports[i].ilt_off = rdata_off + (i - first) * 8u;
+        rdata_off += (count + 1u) * 8u;
+        rdata_off = align_up(rdata_off, 8);
+    }
+
+    uint32_t desc_off = rdata_off;
+    rdata_off += (dll_count + 1u) * 20u;
+    uint32_t rdata_size = align_up(rdata_off, 4);
+    s_string_rva = align_up(s_text_rva + text_size, PE_SECTION_ALIGN);
+    s_string_va  = PE_IMAGE_BASE + s_string_rva;
+
+    /* --- .data layout ---------------------------------------------------- */
+    uint32_t data_off = 0;
+    uint32_t globals_off = data_off;
+    data_off += data_used;
+    data_off = align_up(data_off, 8);
+    uint32_t iat_off = data_off;
+    for (uint32_t d = 0; d < dll_count; d++) {
+        uint32_t count = 0;
+        for (uint32_t i = 0; i < s_imports.count; i++)
+            if (!strcmp(s_imports.imports[i].dll, dll_names[d])) {
+                s_imports.imports[i].iat_off = data_off + count * 8u;
+                count++;
+            }
+        data_off += (count + 1u) * 8u;
+    }
+    uint32_t data_size = align_up(data_off, 16u);
+    s_data_rva = align_up(s_string_rva + rdata_size, PE_SECTION_ALIGN);
+    s_data_va  = PE_IMAGE_BASE + s_data_rva;
+
+    uint32_t image_size = align_up(s_data_rva + data_size, PE_SECTION_ALIGN);
+
+    /* --- Fill .text ------------------------------------------------------ */
+    uint8_t *text = calloc(1, text_size ? text_size : 1);
+    uint8_t *rdata = calloc(1, rdata_size ? rdata_size : 1);
+    uint8_t *data = calloc(1, data_size ? data_size : 1);
+    if (!text || !rdata || !data) cf_die(0, "cannot allocate Windows image buffers");
+
+    /* Assign thunk offsets before patching extern references. */
+    for (uint32_t i = 0; i < s_imports.count; i++)
+        s_imports.imports[i].thunk_off = thunk_off + i * 6u;
+
+    /* The JIT slab was switched to RX after compile; patching layout-dependent
+     * immediates needs it writable again. */
+    cf_fabric_write_enable();
+    cf_x64_patch_image(s_text_va, s_data_va, s_string_va, linked, win_import_thunk_va);
+    memcpy(text, g_cf.jit_buf, g_cf.jit_len);
+    cf_fabric_exec_enable();
+
+    /* Import thunks: jmp qword ptr [rip + iat_slot]. */
+    for (uint32_t i = 0; i < s_imports.count; i++) {
+        PeImport *imp = &s_imports.imports[i];
+        uint8_t *p = text + imp->thunk_off;
+        p[0] = 0xFF; p[1] = 0x25;
+        uint64_t slot_va = s_data_va + imp->iat_off;
+        int32_t rel = (int32_t)(slot_va - (s_text_va + imp->thunk_off + 6u));
+        put32(p + 2, (uint32_t)rel);
+    }
+
+    /* Entry stub: run global initializers, call main(argc=0, argv=NULL), then
+     * ExitProcess. */
+    {
+        uint8_t *p = text + entry_off;
+        uint32_t w = 0;
+        p[w++] = 0x48; p[w++] = 0x83; p[w++] = 0xEC; p[w++] = 0x28; /* sub rsp,0x28 */
+        if (n_inits) {
+            for (uint32_t ii = 0; ii < n_inits; ii++) {
+                p[w++] = 0xE8;
+                uint32_t init_off = linked ? cf_link_init_at(ii)
+                                           : g_cf.cores[g_cf.init_core_id].jit_offset;
+                int32_t rel_init = (int32_t)(s_text_va + init_off -
+                                             (s_text_va + entry_off + w + 4u));
+                put32(p + w, (uint32_t)rel_init); w += 4;
+            }
+        }
+        p[w++] = 0x31; p[w++] = 0xC9;                               /* xor ecx,ecx */
+        p[w++] = 0x31; p[w++] = 0xD2;                               /* xor edx,edx */
+        p[w++] = 0xE8;                                              /* call main */
+        int32_t rel_main = (int32_t)(s_text_va + entry_jit_off -
+                                     (s_text_va + entry_off + w + 4u));
+        put32(p + w, (uint32_t)rel_main); w += 4;
+        p[w++] = 0x89; p[w++] = 0xC1;                               /* mov ecx,eax */
+        p[w++] = 0xE8;                                              /* call [ExitProcess] */
+        int exit_idx = find_import_export("kernel32.dll", "ExitProcess");
+        if (exit_idx < 0) cf_die(0, "Windows image: missing ExitProcess import");
+        int32_t rel_exit = (int32_t)(s_text_va + s_imports.imports[exit_idx].thunk_off -
+                                     (s_text_va + entry_off + w + 4u));
+        put32(p + w, (uint32_t)rel_exit); w += 4;
+        p[w++] = 0xCC;                                              /* int3 */
+        (void)w;
+    }
+
+    /* --- Fill .rdata ----------------------------------------------------- */
+    if (!linked && g_cf.str_used)
+        memcpy(rdata + strings_off, g_cf.str_pool, g_cf.str_used);
+
+    for (uint32_t d = 0; d < dll_count; d++) {
+        memcpy(rdata + dll_name_off[d], dll_names[d], strlen(dll_names[d]) + 1);
+        uint32_t first = UINT32_MAX, count = 0;
+        for (uint32_t i = 0; i < s_imports.count; i++) {
+            if (strcmp(s_imports.imports[i].dll, dll_names[d])) continue;
+            if (first == UINT32_MAX) first = i;
+            count++;
+            memcpy(rdata + s_imports.imports[i].hint_off + 2,
+                   s_imports.imports[i].name, strlen(s_imports.imports[i].name) + 1);
+            put64(rdata + s_imports.imports[i].ilt_off,
+                  (uint64_t)(s_string_rva + s_imports.imports[i].hint_off));
+        }
+        put64(rdata + s_imports.imports[first].ilt_off + (uint64_t)count * 8u, 0);
+    }
+
+    for (uint32_t d = 0; d < dll_count; d++) {
+        uint32_t first = UINT32_MAX;
+        for (uint32_t i = 0; i < s_imports.count; i++) {
+            if (strcmp(s_imports.imports[i].dll, dll_names[d])) continue;
+            if (first == UINT32_MAX) first = i;
+        }
+        uint8_t *desc = rdata + desc_off + d * 20u;
+        put32(desc + 0,  s_string_rva + s_imports.imports[first].ilt_off);
+        put32(desc + 4,  0);
+        put32(desc + 8,  0);
+        put32(desc + 12, s_string_rva + dll_name_off[d]);
+        put32(desc + 16, s_data_rva + s_imports.imports[first].iat_off);
+    }
+
+    /* --- Fill .data ------------------------------------------------------ */
+    if (data_used) memcpy(data + globals_off, g_cf.data_arena, data_used);
+    for (uint32_t i = 0; i < s_imports.count; i++) {
+        /* Initial IAT contents mirror the ILT. */
+        put64(data + s_imports.imports[i].iat_off,
+              (uint64_t)(s_string_rva + s_imports.imports[i].hint_off));
+    }
+    (void)iat_off;
+
+    /* --- PE headers ------------------------------------------------------ */
+    uint32_t text_raw = align_up(text_size, PE_FILE_ALIGN);
+    uint32_t rdata_raw = align_up(rdata_size, PE_FILE_ALIGN);
+    uint32_t data_raw = align_up(data_size, PE_FILE_ALIGN);
+    uint32_t text_raw_off = PE_HEADERS_SIZE;
+    uint32_t rdata_raw_off = text_raw_off + text_raw;
+    uint32_t data_raw_off = rdata_raw_off + rdata_raw;
+
+    uint8_t header[PE_HEADERS_SIZE];
+    memset(header, 0, sizeof(header));
+    header[0] = 'M'; header[1] = 'Z';
+    put32(header + 0x3C, 0x40);
+    memcpy(header + 0x40, "PE\0\0", 4);
+
+    uint8_t *coff = header + 0x44;
+    put16(coff + 0, 0x8664);          /* IMAGE_FILE_MACHINE_AMD64 */
+    put16(coff + 2, 3);               /* NumberOfSections */
+    put16(coff + 16, 240);            /* SizeOfOptionalHeader */
+    put16(coff + 18, 0x0022);         /* EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE */
+
+    uint8_t *opt = coff + 20;
+    put16(opt + 0, 0x20B);            /* PE32+ */
+    opt[2] = 1;                       /* MajorLinkerVersion */
+    put32(opt + 4, text_raw);         /* SizeOfCode */
+    put32(opt + 8, rdata_raw + data_raw); /* SizeOfInitializedData */
+    put32(opt + 12, 0);
+    put32(opt + 16, s_text_rva + entry_off); /* AddressOfEntryPoint */
+    put32(opt + 20, s_text_rva);      /* BaseOfCode */
+    put64(opt + 24, PE_IMAGE_BASE);
+    put32(opt + 32, PE_SECTION_ALIGN);
+    put32(opt + 36, PE_FILE_ALIGN);
+    put16(opt + 40, 6);               /* MajorOperatingSystemVersion */
+    put16(opt + 48, 6);               /* MajorSubsystemVersion */
+    put32(opt + 56, image_size);
+    put32(opt + 60, PE_HEADERS_SIZE);
+    put32(opt + 64, 0);               /* CheckSum */
+    put16(opt + 68, 3);               /* IMAGE_SUBSYSTEM_WINDOWS_CUI */
+    put16(opt + 70, 0);               /* DllCharacteristics: no ASLR */
+    put64(opt + 72, 0x100000);        /* SizeOfStackReserve */
+    put64(opt + 80, 0x1000);          /* SizeOfStackCommit */
+    put64(opt + 88, 0x100000);        /* SizeOfHeapReserve */
+    put64(opt + 96, 0x1000);          /* SizeOfHeapCommit */
+    put32(opt + 104, 0);              /* LoaderFlags */
+    put32(opt + 108, 16);             /* NumberOfRvaAndSizes */
+    uint8_t *dirs = opt + 112;
+    if (dll_count) {
+        put32(dirs + 8, s_string_rva + desc_off);  /* Import Table RVA */
+        put32(dirs + 12, (dll_count + 1u) * 20u);
+    }
+
+    uint8_t *sec = header + 0x44 + 20 + 240;
+    write_section_header(sec + 0, ".text", text_size, s_text_rva, text_raw, text_raw_off, 0x60000020);
+    write_section_header(sec + 40, ".rdata", rdata_size, s_string_rva, rdata_raw, rdata_raw_off, 0x40000040);
+    write_section_header(sec + 80, ".data", data_size, s_data_rva, data_raw, data_raw_off, 0xC0000040);
+
+    FILE *f = open_output(path);
+    if (fwrite(header, 1, sizeof(header), f) != sizeof(header))
+        cf_die(0, "short write to '%s'", path);
+    write_padded(f, text, text_size);
+    write_padded(f, rdata, rdata_size);
+    write_padded(f, data, data_size);
+    if (fclose(f) != 0) cf_die(0, "cannot finish '%s'", path);
+
+    free(text);
+    free(rdata);
+    free(data);
+    return 0;
+}

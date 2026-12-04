@@ -16,6 +16,7 @@ int cf_compile(const char *c_src) {
     g_cf.lib_mode    = 1;
     g_cf.cli_flags   = 0;
     g_cf.target_arch = HOST_ARCH;
+    g_cf.target_os   = HOST_OS;
 
     if (cf_fabric_init() != 0) {
         strcpy(g_cf.last_err, "cfabric: failed to initialize JIT fabric");

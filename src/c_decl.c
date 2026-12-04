@@ -24,8 +24,7 @@ typedef struct {
 static const BuiltinTypedef s_builtin_typedefs[][6] = {
     {{"int8_t", TY_I8}, {"size_t", TY_U64}},
     {{"uint8_t", TY_U8}, {"int16_t", TY_I16}, {"int32_t", TY_I32}, {"int64_t", TY_I64},
-     {"ssize_t", TY_I64}, {"wchar_t", sizeof(wchar_t) == 2
-        ? (WCHAR_MIN < 0 ? TY_I16 : TY_U16) : (WCHAR_MIN < 0 ? TY_I32 : TY_U32)}},
+     {"ssize_t", TY_I64}},
     {{"uint16_t", TY_U16}, {"uint32_t", TY_U32}, {"uint64_t", TY_U64}, {"intptr_t", TY_I64}},
     {{"uintptr_t", TY_U64}, {"ptrdiff_t", TY_I64}},
 };
@@ -46,6 +45,13 @@ static bool lookup_typedef(CfStr name, CType *type) {
     if (cf_str_eq(name, CF_STR_LIT("va_list")) ||
         cf_str_eq(name, CF_STR_LIT("__builtin_va_list"))) {
         *type = builtin_va_list_type();
+        return true;
+    }
+    if (cf_str_eq(name, CF_STR_LIT("wchar_t"))) {
+        uint32_t size = cf_wchar_size();
+        bool uns = cf_wchar_is_unsigned();
+        *type = make_type(size == 2 ? (uns ? TY_U16 : TY_I16)
+                                    : (uns ? TY_U32 : TY_I32));
         return true;
     }
     if (name.len < 6 || name.len > 9 || name.ptr[name.len - 2] != '_' || name.ptr[name.len - 1] != 't')
@@ -926,8 +932,9 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
     else if (is_char)   res = make_type((is_unsigned || (!is_signed && cf_char_is_unsigned())) ? TY_U8 : TY_I8);
     else if (is_short)  res = make_type(is_unsigned ? TY_U16 : TY_I16);
     else if (long_cnt >= 1) {
-        /* LP64: `long` is 64-bit.  ILP32 (Xtensa): only `long long` is. */
-        bool wide = long_cnt >= 2 || !cf_target_ilp32();
+        /* LP64: `long` is 64-bit.  ILP32 (Xtensa) and LLP64 (Windows x64):
+         * only `long long` is 64-bit. */
+        bool wide = long_cnt >= 2 || cf_long_size() == 8;
         if (wide) res = make_type(is_unsigned ? TY_U64 : TY_I64);
         else      res = make_type(is_unsigned ? TY_U32 : TY_I32);
     }

@@ -30,7 +30,7 @@ no LLVM knowledge required.
    hero image and the size/compile-time numbers.
 2. **What it is (and is not)** — a synthesizing compiler, not a general-purpose
    production toolchain: documented C99 subset, virtual libc headers, no
-   Windows host, hosted JIT only for the host ISA.
+   Windows x64 cross-target (PE32+/COFF), hosted JIT only for the host ISA.
 3. **The pipeline** — lexer/preprocessor → netlist synthesis → optimizer →
    interval-coloring PnR → per-ISA emitters. Link `docs/architecture.md`; include
    the mermaid diagram as a figure.
@@ -57,7 +57,7 @@ no LLVM knowledge required.
    (`make test-portable`), differential suite against Clang, fuzzing, QEMU.
    Honest limitations: full demo matrix is macOS ARM64; Linux x86-64 runs the
    compiler and portable suites; RV64 bare-metal multi-hart is scaffolded but
-   blocked; no Windows.
+   blocked; Windows x64 is a cross-compilation target, not a supported host.
 10. **Try it** — `make`, `./cfabric examples/raytracer.c`, `make test-portable`,
     `make demo-gameboy-web-serve`; link the release tag.
 11. **What’s next** — RV64 native Linux, RTL memory arbitration, more C99
@@ -99,7 +99,7 @@ Optional additions for the article (not in the repo):
 
 - Benchmarks are one Apple M1 machine; RV64 numbers are QEMU instruction counts.
 - The full `make test` matrix is macOS-only; Linux uses `make test-portable`.
-- Windows is not a supported build host.
+- Windows is not a supported build host; Windows x64 is an output target.
 - The C subset is documented; VLAs, `_Complex` and general inline assembly are out of scope. Bit-fields, compound literals and
   `__VA_ARGS__` are supported.
 - RV64 bare-metal multi-hart parallelism is scaffolding only (region path

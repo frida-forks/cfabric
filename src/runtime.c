@@ -687,6 +687,17 @@ void *cf_link_lookup(const char *name) {
          : (void *)(g_cf.data_arena + s_link.syms[i].value);
 }
 
+/* Layout-independent lookup for the Windows image writer.  A code symbol's
+ * offset is within the text blob; a data symbol's offset is within the data
+ * arena. */
+int cf_link_lookup_off(const char *name, int *is_code, uint32_t *offset) {
+    int i = link_find(name, 0);
+    if (i < 0) return 0;
+    if (is_code) *is_code = s_link.syms[i].is_code;
+    if (offset) *offset = s_link.syms[i].value;
+    return 1;
+}
+
 /* Entry point *after* the prologue (the backend's tail-call target).  Used by
  * the debugger hook to stop once the frame is laid out. */
 void *cf_link_lookup_body(const char *name) {
@@ -794,6 +805,9 @@ void cf_link_run_inits(void) {
         fn();
     }
 }
+
+uint32_t cf_link_init_count(void) { return s_link.init_count; }
+uint32_t cf_link_init_at(uint32_t i) { return i < s_link.init_count ? s_link.inits[i] : 0u; }
 
 int cf_compile_pipeline(const char *src) {
     int64_t t0 = cf_now_ns();

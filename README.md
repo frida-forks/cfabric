@@ -1,6 +1,6 @@
 # CFabric
 
-**A ~302 KB (Linux ELF) / ~391 KB (macOS Mach-O) stripped `-Os` binary (see `make size`), quad-target (ARM64, x86-64, RV64 & wasm32), zero-dependency FPGA-HLS C99 compiler, embeddable micro-JIT, WebAssembly emitter, Verilog-2001 RTL emitter, and bare-metal kernel compiler.**
+**A ~302 KB (Linux ELF) / ~391 KB (macOS Mach-O) stripped `-Os` binary (see `make size`), quad-target (ARM64, x86-64, RV64 & wasm32), zero-dependency FPGA-HLS C99 compiler, embeddable micro-JIT, WebAssembly emitter, Verilog-2001 RTL emitter, bare-metal kernel compiler, and Windows x64 PE32+/COFF cross-compiler.**
 
 Built as a sibling project to **PyFabric**, CFabric applies the exact same **zero-`malloc` flat 16-byte FPGA circuit netlist** architecture to **Synthesizable C99 + `libc` FFI** across **ARM64 (AArch64), x86-64 (SysV AMD64) and RISC-V 64 (RV64IMAFD / LP64D)** from a single zero-dependency C99 codebase. Source and preprocessor text use static buffers by default; `--grow-buffers` (or `CF_GROW_BUFFERS=1`, or `cf_set_buffer_growth(1)`) opts into heap growth for oversized sources and headers.
 
@@ -41,6 +41,13 @@ make test-oracles             # Xtensa/RV64 encoders + QEMU (skips missing tools
 and bare-metal images, but the in-process JIT only *executes* code for the host
 ISA. `--parallel` likewise requires `target_arch == HOST_ARCH`, so it is
 unavailable for wasm32, `--verilog`, `--bare-metal` and cross-target emission.
+
+**Windows x64 (cross-target):** `--target=x86_64-windows` emits PE32+ console
+executables (`--exe`), COFF relocatable objects (`-c`) and multi-TU in-process
+linked images (`--link`). The compiler still runs on macOS/Linux; generated
+programs use the Microsoft x64 ABI and LLP64 data model and import only from
+`ucrtbase.dll`/`kernel32.dll`. See
+[`docs/windows-target.md`](docs/windows-target.md) and `make test-windows`.
 
 **Experimental:** ESP32 / ESP32-S2 / ESP32-S3 (Xtensa LX6/LX7) firmware.
 `--arch=xtensa --bare-metal -o firmware.elf` compiles the 32-bit integer C

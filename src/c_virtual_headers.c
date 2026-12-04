@@ -56,7 +56,7 @@ enum {
     VH_FLOAT = 17,
     VH_TERMIOS = 31, VH_RESOURCE, VH_SOCKET, VH_INET, VH_ARPA_INET, VH_UNIX, VH_IOCTL, VH_GRP,
     VH_NETDB, VH_NET_IF, VH_SIGSET, VH_POLL, VH_PTRACE, VH_UIO, VH_SHM, VH_XATTR, VH_MALLOC,
-    VH_ATOMICS, VH_ARM64_PTRACE, VH_SPAWN, VH_COUNT
+    VH_ATOMICS, VH_ARM64_PTRACE, VH_SPAWN, VH_WIN_TIME_T, VH_COUNT
 };
 static uint8_t  s_vhdr_seen[VH_COUNT]; /* prevent duplicate virtual header injection */
 
@@ -653,7 +653,489 @@ static void inject_integer_literals(void) {
 #undef DEFINE_LITERAL
 }
 
+/* Windows x64 hosted header surface.  CFabric cross-compiles this target from
+ * macOS or Linux, where the real UCRT headers and their layouts are not
+ * available.  These declarations describe the stable x64 UCRT ABI: LLP64
+ * types, 64-bit time_t, the _stat64 layout, and the accessor macros for the
+ * CRT's stdio streams and errno.  Only the standard hosted subset is here;
+ * POSIX headers are rejected explicitly instead of injecting a host layout. */
+static bool cf_pp_inject_windows_header(CfStr hdr) {
+    if (cf_str_eq(hdr, CF_STR_LIT("assert.h"))) {
+        const CfStr expr = CF_STR_LIT("condition");
+        if (cf_pp_macro_defined(CF_STR_LIT("NDEBUG"))) {
+            cf_pp_define_macro(CF_STR_LIT("assert"), CF_STR_LIT("((void)0)"), &expr, 1, false, true);
+        } else {
+            cf_pp_inject_virtual_header(CF_STR_LIT("stdio.h"));
+            cf_pp_inject_virtual_header(CF_STR_LIT("stdlib.h"));
+            cf_pp_define_macro(CF_STR_LIT("assert"),
+                CF_STR_LIT("((void)((condition) || (fprintf(stderr, "
+                           "\"%s:%d: %s: Assertion '%s' failed.\\n\", "
+                           "__FILE__, __LINE__, __func__, #condition), abort(), 0)))"),
+                &expr, 1, false, true);
+        }
+        DEFINE_MACRO("static_assert", "_Static_assert");
+        return true;
+    }
+    if (cf_str_eq(hdr, CF_STR_LIT("stdint.h")) || cf_str_eq(hdr, CF_STR_LIT("stddef.h")) ||
+        cf_str_eq(hdr, CF_STR_LIT("stdbool.h")) || cf_str_eq(hdr, CF_STR_LIT("limits.h"))) {
+        if (!s_vhdr_seen[0]) {
+            s_vhdr_seen[0] = 1;
+            DEFINE_MACRO("NULL", "((void *)0)");
+            DEFINE_MACRO("offsetof", "__builtin_offsetof");
+            DEFINE_MACRO("INT8_MIN",   "(-128)");
+            DEFINE_MACRO("INT8_MAX",   "127");
+            DEFINE_MACRO("UINT8_MAX",  "255");
+            DEFINE_MACRO("INT16_MIN",  "(-32768)");
+            DEFINE_MACRO("INT16_MAX",  "32767");
+            DEFINE_MACRO("UINT16_MAX", "65535");
+            DEFINE_MACRO("INT32_MIN",  "(-2147483647 - 1)");
+            DEFINE_MACRO("INT32_MAX",  "2147483647");
+            DEFINE_MACRO("UINT32_MAX", "4294967295U");
+            DEFINE_MACRO("INT64_MIN",  "(-9223372036854775807LL - 1)");
+            DEFINE_MACRO("INT64_MAX",  "9223372036854775807LL");
+            DEFINE_MACRO("UINT64_MAX", "18446744073709551615ULL");
+            DEFINE_MACRO("INTPTR_MIN", "INT64_MIN");
+            DEFINE_MACRO("INTPTR_MAX", "INT64_MAX");
+            DEFINE_MACRO("UINTPTR_MAX", "UINT64_MAX");
+            DEFINE_MACRO("INTMAX_MIN", "INT64_MIN");
+            DEFINE_MACRO("INTMAX_MAX", "INT64_MAX");
+            DEFINE_MACRO("UINTMAX_MAX", "UINT64_MAX");
+            DEFINE_MACRO("INT_MAX",    "2147483647");
+            DEFINE_MACRO("INT_MIN",    "(-2147483647 - 1)");
+            DEFINE_MACRO("UINT_MAX",   "4294967295U");
+            DEFINE_MACRO("CHAR_BIT",   "8");
+            DEFINE_MACRO("CHAR_MIN",   "(-128)");
+            DEFINE_MACRO("CHAR_MAX",   "127");
+            DEFINE_MACRO("SCHAR_MIN",  "(-128)");
+            DEFINE_MACRO("SCHAR_MAX",  "127");
+            DEFINE_MACRO("UCHAR_MAX",  "255");
+            DEFINE_MACRO("SHRT_MIN",   "(-32768)");
+            DEFINE_MACRO("SHRT_MAX",   "32767");
+            DEFINE_MACRO("USHRT_MAX",  "65535");
+            /* LLP64: long is 32 bits. */
+            DEFINE_MACRO("LONG_MIN",   "(-2147483647L - 1)");
+            DEFINE_MACRO("LONG_MAX",   "2147483647L");
+            DEFINE_MACRO("ULONG_MAX",  "4294967295UL");
+            DEFINE_MACRO("SIZE_MAX",   "18446744073709551615ULL");
+            DEFINE_MACRO("PTRDIFF_MIN", "(-9223372036854775807LL - 1)");
+            DEFINE_MACRO("PTRDIFF_MAX", "9223372036854775807LL");
+            DEFINE_MACRO("WCHAR_MIN", "0");
+            DEFINE_MACRO("WCHAR_MAX", "65535");
+            DEFINE_MACRO("WINT_MIN",  "0");
+            DEFINE_MACRO("WINT_MAX",  "65535");
+            cf_pp_emit_str("typedef long long intmax_t;\n"
+                           "typedef unsigned long long uintmax_t;\n");
+            const CfStr value = CF_STR_LIT("n");
+            cf_pp_define_macro(CF_STR_LIT("INT8_C"), CF_STR_LIT("n"), &value, 1, false, true);
+            cf_pp_define_macro(CF_STR_LIT("UINT8_C"), CF_STR_LIT("n"), &value, 1, false, true);
+            cf_pp_define_macro(CF_STR_LIT("INT16_C"), CF_STR_LIT("n"), &value, 1, false, true);
+            cf_pp_define_macro(CF_STR_LIT("UINT16_C"), CF_STR_LIT("n"), &value, 1, false, true);
+            cf_pp_define_macro(CF_STR_LIT("INT32_C"), CF_STR_LIT("n"), &value, 1, false, true);
+            cf_pp_define_macro(CF_STR_LIT("UINT32_C"), CF_STR_LIT("n ## U"), &value, 1, false, true);
+            cf_pp_define_macro(CF_STR_LIT("INT64_C"), CF_STR_LIT("n ## LL"), &value, 1, false, true);
+            cf_pp_define_macro(CF_STR_LIT("UINT64_C"), CF_STR_LIT("n ## ULL"), &value, 1, false, true);
+            cf_pp_define_macro(CF_STR_LIT("INTMAX_C"), CF_STR_LIT("n ## LL"), &value, 1, false, true);
+            cf_pp_define_macro(CF_STR_LIT("UINTMAX_C"), CF_STR_LIT("n ## ULL"), &value, 1, false, true);
+        }
+        return true;
+    }
+    if (cf_str_eq(hdr, CF_STR_LIT("inttypes.h"))) {
+        if (!s_vhdr_seen[21]) {
+            s_vhdr_seen[21] = 1;
+            DEFINE_MACRO("PRId8", "\"d\"");   DEFINE_MACRO("PRIi8", "\"i\"");
+            DEFINE_MACRO("PRIu8", "\"u\"");   DEFINE_MACRO("PRIx8", "\"x\"");
+            DEFINE_MACRO("PRIX8", "\"X\"");   DEFINE_MACRO("PRId16", "\"d\"");
+            DEFINE_MACRO("PRIi16", "\"i\"");  DEFINE_MACRO("PRIu16", "\"u\"");
+            DEFINE_MACRO("PRIx16", "\"x\"");  DEFINE_MACRO("PRIX16", "\"X\"");
+            DEFINE_MACRO("PRId32", "\"d\"");  DEFINE_MACRO("PRIi32", "\"i\"");
+            DEFINE_MACRO("PRIu32", "\"u\"");  DEFINE_MACRO("PRIx32", "\"x\"");
+            DEFINE_MACRO("PRIX32", "\"X\"");  DEFINE_MACRO("PRId64", "\"lld\"");
+            DEFINE_MACRO("PRIi64", "\"lli\""); DEFINE_MACRO("PRIu64", "\"llu\"");
+            DEFINE_MACRO("PRIx64", "\"llx\""); DEFINE_MACRO("PRIX64", "\"llX\"");
+            DEFINE_MACRO("PRIdPTR", "\"lld\""); DEFINE_MACRO("PRIuPTR", "\"llu\"");
+            DEFINE_MACRO("PRIxPTR", "\"llx\""); DEFINE_MACRO("PRIdMAX", "\"lld\"");
+            DEFINE_MACRO("PRIuMAX", "\"llu\""); DEFINE_MACRO("PRIxMAX", "\"llx\"");
+        }
+        return true;
+    }
+    if (cf_str_eq(hdr, CF_STR_LIT("stdio.h"))) {
+        if (!s_vhdr_seen[2]) {
+            s_vhdr_seen[2] = 1;
+            DEFINE_MACRO("EOF", "(-1)");
+            DEFINE_MACRO("BUFSIZ", "512");
+            DEFINE_MACRO("_IOFBF", "0");
+            DEFINE_MACRO("_IOLBF", "64");
+            DEFINE_MACRO("_IONBF", "4");
+            DEFINE_MACRO("FILENAME_MAX", "260");
+            DEFINE_MACRO("SEEK_SET", "0");
+            DEFINE_MACRO("SEEK_CUR", "1");
+            DEFINE_MACRO("SEEK_END", "2");
+            DEFINE_MACRO("stdin",  "(__acrt_iob_func(0))");
+            DEFINE_MACRO("stdout", "(__acrt_iob_func(1))");
+            DEFINE_MACRO("stderr", "(__acrt_iob_func(2))");
+            cf_pp_emit_str(
+                "typedef void FILE;\n"
+                "extern FILE *__acrt_iob_func(unsigned);\n"
+                "extern int printf(const char *, ...);\n"
+                "extern int fprintf(FILE *, const char *, ...);\n"
+                "extern int snprintf(char *, size_t, const char *, ...);\n"
+                "extern int sprintf(char *, const char *, ...);\n"
+                "extern int vsnprintf(char *, size_t, const char *, __builtin_va_list);\n"
+                "extern int vfprintf(FILE *, const char *, __builtin_va_list);\n"
+                "extern int vprintf(const char *, __builtin_va_list);\n"
+                "extern int puts(const char *);\n"
+                "extern int fputs(const char *, FILE *);\n"
+                "extern int putchar(int);\n"
+                "extern int getchar(void);\n"
+                "extern int fputc(int, FILE *);\n"
+                "extern int fgetc(FILE *);\n"
+                "extern int getc(FILE *);\n"
+                "extern void rewind(FILE *);\n"
+                "extern char *fgets(char *, int, FILE *);\n"
+                "extern int fileno(FILE *);\n"
+                "extern int feof(FILE *);\n"
+                "extern int ferror(FILE *);\n"
+                "extern void clearerr(FILE *);\n"
+                "extern int ungetc(int, FILE *);\n"
+                "extern FILE *fopen(const char *, const char *);\n"
+                "extern FILE *freopen(const char *, const char *, FILE *);\n"
+                "extern size_t fread(void *, size_t, size_t, FILE *);\n"
+                "extern size_t fwrite(const void *, size_t, size_t, FILE *);\n"
+                "extern int fclose(FILE *);\n"
+                "extern int fflush(FILE *);\n"
+                "extern int setvbuf(FILE *, char *, int, size_t);\n"
+                "extern int fseek(FILE *, long, int);\n"
+                "extern long ftell(FILE *);\n"
+                "extern int remove(const char *);\n"
+                "extern int rename(const char *, const char *);\n"
+                "extern void perror(const char *);\n"
+                "extern int sscanf(const char *, const char *, ...);\n"
+                "extern int fscanf(FILE *, const char *, ...);\n"
+                "extern FILE *tmpfile(void);\n"
+                "extern char *tmpnam(char *);\n");
+        }
+        return true;
+    }
+    if (cf_str_eq(hdr, CF_STR_LIT("stdlib.h"))) {
+        if (!s_vhdr_seen[3]) {
+            s_vhdr_seen[3] = 1;
+            DEFINE_MACRO("EXIT_SUCCESS", "0");
+            DEFINE_MACRO("EXIT_FAILURE", "1");
+            DEFINE_MACRO("RAND_MAX", "32767");
+            DEFINE_MACRO("alloca", "__builtin_alloca");
+            cf_pp_emit_str(
+                "extern void *malloc(size_t);\n"
+                "extern void *calloc(size_t, size_t);\n"
+                "extern void *realloc(void *, size_t);\n"
+                "extern void free(void *);\n"
+                "extern char *getenv(const char *);\n"
+                "extern int system(const char *);\n"
+                "extern int atoi(const char *);\n"
+                "extern long atol(const char *);\n"
+                "extern long long atoll(const char *);\n"
+                "extern double atof(const char *);\n"
+                "extern long strtol(const char *, char **, int);\n"
+                "extern unsigned long strtoul(const char *, char **, int);\n"
+                "extern long long strtoll(const char *, char **, int);\n"
+                "extern unsigned long long strtoull(const char *, char **, int);\n"
+                "extern float strtof(const char *, char **);\n"
+                "extern double strtod(const char *, char **);\n"
+                "extern void exit(int);\n"
+                "extern void _exit(int);\n"
+                "extern int atexit(void (*)(void));\n"
+                "extern void abort(void);\n"
+                "extern int rand(void);\n"
+                "extern void srand(unsigned int);\n"
+                "extern int abs(int);\n"
+                "extern long labs(long);\n"
+                "extern long long llabs(long long);\n"
+                "extern void qsort(void *, size_t, size_t, int (*)(const void *, const void *));\n"
+                "extern void *bsearch(const void *, const void *, size_t, size_t, int (*)(const void *, const void *));\n"
+                "extern int mkstemp(char *);\n"
+                "extern char *mkdtemp(char *);\n"
+                "extern char *realpath(const char *, char *);\n"
+                "extern int setenv(const char *, const char *, int);\n"
+                "extern int unsetenv(const char *);\n");
+        }
+        return true;
+    }
+    if (cf_str_eq(hdr, CF_STR_LIT("string.h"))) {
+        if (!s_vhdr_seen[4]) {
+            s_vhdr_seen[4] = 1;
+            DEFINE_MACRO("strdup", "_strdup");
+            DEFINE_MACRO("strcasecmp", "_stricmp");
+            DEFINE_MACRO("strncasecmp", "_strnicmp");
+            cf_pp_emit_str(
+                "extern void *memcpy(void *, const void *, size_t);\n"
+                "extern void *memmove(void *, const void *, size_t);\n"
+                "extern void *memset(void *, int, size_t);\n"
+                "extern int memcmp(const void *, const void *, size_t);\n"
+                "extern void *memchr(const void *, int, size_t);\n"
+                "extern size_t strlen(const char *);\n"
+                "extern int strcmp(const char *, const char *);\n"
+                "extern int strncmp(const char *, const char *, size_t);\n"
+                "extern char *strcpy(char *, const char *);\n"
+                "extern char *strncpy(char *, const char *, size_t);\n"
+                "extern char *strcat(char *, const char *);\n"
+                "extern char *strncat(char *, const char *, size_t);\n"
+                "extern char *strchr(const char *, int);\n"
+                "extern char *strrchr(const char *, int);\n"
+                "extern char *strstr(const char *, const char *);\n"
+                "extern size_t strcspn(const char *, const char *);\n"
+                "extern size_t strspn(const char *, const char *);\n"
+                "extern char *strpbrk(const char *, const char *);\n"
+                "extern size_t strnlen(const char *, size_t);\n"
+                "extern char *strerror(int);\n"
+                "extern char *_strdup(const char *);\n"
+                "extern int _stricmp(const char *, const char *);\n"
+                "extern int _strnicmp(const char *, const char *, size_t);\n");
+        }
+        return true;
+    }
+    if (cf_str_eq(hdr, CF_STR_LIT("errno.h"))) {
+        if (!s_vhdr_seen[7]) {
+            s_vhdr_seen[7] = 1;
+            DEFINE_MACRO("errno", "(*_errno())");
+            DEFINE_MACRO("EPERM", "1");
+            DEFINE_MACRO("ENOENT", "2");
+            DEFINE_MACRO("EINTR", "4");
+            DEFINE_MACRO("EIO", "5");
+            DEFINE_MACRO("EBADF", "9");
+            DEFINE_MACRO("EAGAIN", "11");
+            DEFINE_MACRO("ENOMEM", "12");
+            DEFINE_MACRO("EACCES", "13");
+            DEFINE_MACRO("EEXIST", "17");
+            DEFINE_MACRO("ENOTDIR", "20");
+            DEFINE_MACRO("EISDIR", "21");
+            DEFINE_MACRO("EINVAL", "22");
+            DEFINE_MACRO("ENOSPC", "28");
+            DEFINE_MACRO("ERANGE", "34");
+            DEFINE_MACRO("EDOM", "33");
+            DEFINE_MACRO("EILSEQ", "42");
+            DEFINE_MACRO("ENOSYS", "40");
+            cf_pp_emit_str("extern int *_errno(void);\n");
+        }
+        return true;
+    }
+    if (cf_str_eq(hdr, CF_STR_LIT("ctype.h"))) {
+        if (!s_vhdr_seen[6]) {
+            s_vhdr_seen[6] = 1;
+            cf_pp_emit_str(
+                "extern int isalnum(int);\n"
+                "extern int isalpha(int);\n"
+                "extern int isascii(int);\n"
+                "extern int iscntrl(int);\n"
+                "extern int isdigit(int);\n"
+                "extern int isgraph(int);\n"
+                "extern int islower(int);\n"
+                "extern int isprint(int);\n"
+                "extern int ispunct(int);\n"
+                "extern int isspace(int);\n"
+                "extern int isupper(int);\n"
+                "extern int isxdigit(int);\n"
+                "extern int tolower(int);\n"
+                "extern int toupper(int);\n");
+        }
+        return true;
+    }
+    if (cf_str_eq(hdr, CF_STR_LIT("time.h"))) {
+        if (!s_vhdr_seen[5]) {
+            s_vhdr_seen[5] = 1;
+            DEFINE_MACRO("CLOCKS_PER_SEC", "1000");
+            DEFINE_MACRO("CLOCK_REALTIME", "0");
+            DEFINE_MACRO("CLOCK_MONOTONIC", "1");
+            DEFINE_MACRO("TIME_UTC", "1");
+            if (!s_vhdr_seen[VH_WIN_TIME_T]) {
+                s_vhdr_seen[VH_WIN_TIME_T] = 1;
+                cf_pp_emit_str("typedef long long time_t;\n");
+            }
+            cf_pp_emit_str(
+                "typedef long clock_t;\n"
+                "struct timespec { time_t tv_sec; long tv_nsec; };\n"
+                "struct tm { int tm_sec; int tm_min; int tm_hour; int tm_mday;\n"
+                "            int tm_mon; int tm_year; int tm_wday; int tm_yday;\n"
+                "            int tm_isdst; };\n"
+                "extern int timespec_get(struct timespec *, int);\n"
+                "extern time_t time(time_t *);\n"
+                "extern clock_t clock(void);\n"
+                "extern double difftime(time_t, time_t);\n"
+                "extern time_t mktime(struct tm *);\n"
+                "extern struct tm *gmtime(const time_t *);\n"
+                "extern struct tm *localtime(const time_t *);\n"
+                "extern size_t strftime(char *, size_t, const char *, const struct tm *);\n"
+                "extern char *asctime(const struct tm *);\n"
+                "extern char *ctime(const time_t *);\n");
+        }
+        return true;
+    }
+    if (cf_str_eq(hdr, CF_STR_LIT("math.h"))) {
+        if (!s_vhdr_seen[1]) {
+            s_vhdr_seen[1] = 1;
+            DEFINE_MACRO("M_PI", "3.14159265358979323846");
+            DEFINE_MACRO("M_E",  "2.71828182845904523536");
+            DEFINE_MACRO("INFINITY", "__cf_float_infinity");
+            DEFINE_MACRO("NAN", "__cf_float_nan");
+            cf_pp_define_macro(CF_STR_LIT("isinf"), CF_STR_LIT("__builtin_isinf(x)"),
+                         (CfStr[]){CF_STR_LIT("x")}, 1, false, true);
+            cf_pp_define_macro(CF_STR_LIT("isnan"), CF_STR_LIT("__builtin_isnan(x)"),
+                         (CfStr[]){CF_STR_LIT("x")}, 1, false, true);
+            cf_pp_define_macro(CF_STR_LIT("isfinite"), CF_STR_LIT("__builtin_isfinite(x)"),
+                         (CfStr[]){CF_STR_LIT("x")}, 1, false, true);
+            cf_pp_define_macro(CF_STR_LIT("signbit"), CF_STR_LIT("__builtin_signbit(x)"),
+                         (CfStr[]){CF_STR_LIT("x")}, 1, false, true);
+            cf_pp_emit_str(
+                "extern double sqrt(double);\n"
+                "extern double cbrt(double);\n"
+                "extern double hypot(double, double);\n"
+                "extern double fabs(double);\n"
+                "extern double floor(double);\n"
+                "extern double ceil(double);\n"
+                "extern double round(double);\n"
+                "extern double trunc(double);\n"
+                "extern double sin(double);\n"
+                "extern double cos(double);\n"
+                "extern double tan(double);\n"
+                "extern double asin(double);\n"
+                "extern double acos(double);\n"
+                "extern double atan(double);\n"
+                "extern double atan2(double, double);\n"
+                "extern double sinh(double);\n"
+                "extern double cosh(double);\n"
+                "extern double tanh(double);\n"
+                "extern double pow(double, double);\n"
+                "extern double exp(double);\n"
+                "extern double log(double);\n"
+                "extern double log2(double);\n"
+                "extern double log10(double);\n"
+                "extern double fmod(double, double);\n"
+                "extern double fma(double, double, double);\n"
+                "extern double ldexp(double, int);\n"
+                "extern double frexp(double, int *);\n"
+                "extern float sqrtf(float);\n"
+                "extern float fabsf(float);\n"
+                "extern float floorf(float);\n"
+                "extern float roundf(float);\n"
+                "extern float sinf(float);\n"
+                "extern float cosf(float);\n"
+                "extern float powf(float, float);\n");
+        }
+        return true;
+    }
+    if (cf_str_eq(hdr, CF_STR_LIT("wchar.h"))) {
+        if (!s_vhdr_seen[25]) {
+            s_vhdr_seen[25] = 1;
+            cf_pp_emit_str(
+                "extern size_t wcslen(const wchar_t *);\n"
+                "extern int wcscmp(const wchar_t *, const wchar_t *);\n");
+        }
+        return true;
+    }
+    if (cf_str_eq(hdr, CF_STR_LIT("alloca.h"))) {
+        DEFINE_MACRO("alloca", "__builtin_alloca");
+        return true;
+    }
+    if (cf_str_eq(hdr, CF_STR_LIT("stdarg.h"))) {
+        /* va_list, va_start and va_arg are compiler builtins. */
+        return true;
+    }
+    if (cf_str_eq(hdr, CF_STR_LIT("sys/types.h"))) {
+        if (!s_vhdr_seen[VH_WIN_TIME_T]) {
+            s_vhdr_seen[VH_WIN_TIME_T] = 1;
+            cf_pp_emit_str("typedef long long time_t;\n");
+        }
+        cf_pp_emit_str(
+            "typedef long off_t;\n"
+            "typedef int pid_t;\n"
+            "typedef unsigned short mode_t;\n"
+            "typedef long long ssize_t;\n"
+            "typedef unsigned int dev_t;\n"
+            "typedef unsigned short ino_t;\n"
+            "typedef unsigned short uid_t;\n"
+            "typedef unsigned short gid_t;\n");
+        return true;
+    }
+    if (cf_str_eq(hdr, CF_STR_LIT("fcntl.h"))) {
+        if (!s_vhdr_seen[9]) {
+            s_vhdr_seen[9] = 1;
+            DEFINE_MACRO("O_RDONLY", "0");
+            DEFINE_MACRO("O_WRONLY", "1");
+            DEFINE_MACRO("O_RDWR",   "2");
+            DEFINE_MACRO("O_CREAT",  "256");
+            DEFINE_MACRO("O_TRUNC",  "512");
+            DEFINE_MACRO("O_APPEND", "8");
+            DEFINE_MACRO("O_EXCL",   "1024");
+            DEFINE_MACRO("O_BINARY", "32768");
+            DEFINE_MACRO("O_TEXT",   "16384");
+            cf_pp_emit_str("extern int _open(const char *, int, ...);\n"
+                           "extern int _close(int);\n"
+                           "extern int _read(int, void *, unsigned int);\n"
+                           "extern int _write(int, const void *, unsigned int);\n"
+                           "extern long long _lseek(int, long long, int);\n");
+        }
+        return true;
+    }
+    if (cf_str_eq(hdr, CF_STR_LIT("sys/stat.h"))) {
+        if (!s_vhdr_seen[10]) {
+            s_vhdr_seen[10] = 1;
+            DEFINE_MACRO("S_IFMT",  "61440");
+            DEFINE_MACRO("S_IFDIR", "16384");
+            DEFINE_MACRO("S_IFREG", "32768");
+            DEFINE_MACRO("S_IFCHR", "8192");
+            DEFINE_MACRO("S_IFBLK", "24576");
+            DEFINE_MACRO("S_IFIFO", "4096");
+            DEFINE_MACRO("S_IFLNK", "40960");
+            DEFINE_MACRO("S_IFSOCK", "49152");
+            const CfStr mode_arg = CF_STR_LIT("m");
+#define DEFINE_WIN_MODE_TEST(name, kind) \
+            cf_pp_define_macro(CF_STR_LIT(#name), CF_STR_LIT("(((m) & S_IFMT) == " #kind ")"), \
+                               &mode_arg, 1, false, true)
+            DEFINE_WIN_MODE_TEST(S_ISREG, S_IFREG);
+            DEFINE_WIN_MODE_TEST(S_ISDIR, S_IFDIR);
+            DEFINE_WIN_MODE_TEST(S_ISCHR, S_IFCHR);
+            DEFINE_WIN_MODE_TEST(S_ISBLK, S_IFBLK);
+            DEFINE_WIN_MODE_TEST(S_ISFIFO, S_IFIFO);
+            DEFINE_WIN_MODE_TEST(S_ISLNK, S_IFLNK);
+            DEFINE_WIN_MODE_TEST(S_ISSOCK, S_IFSOCK);
+#undef DEFINE_WIN_MODE_TEST
+            DEFINE_MACRO("mkdir", "_mkdir");
+            DEFINE_MACRO("chmod", "_chmod");
+            cf_pp_emit_str(
+                "struct stat {\n"
+                "    unsigned int st_dev;\n"
+                "    unsigned short st_ino;\n"
+                "    unsigned short st_mode;\n"
+                "    short st_nlink;\n"
+                "    short st_uid;\n"
+                "    short st_gid;\n"
+                "    unsigned int st_rdev;\n"
+                "    unsigned char __st_pad[4];\n"
+                "    long long st_size;\n"
+                "    long long st_atime;\n"
+                "    long long st_mtime;\n"
+                "    long long st_ctime;\n"
+                "};\n"
+                "extern int stat(const char *, struct stat *);\n"
+                "extern int fstat(int, struct stat *);\n"
+                "extern int _mkdir(const char *);\n"
+                "extern int _chmod(const char *, int);\n"
+                "extern int _unlink(const char *);\n");
+        }
+        return true;
+    }
+    return false;
+}
+
 bool cf_pp_inject_virtual_header(CfStr hdr) {
+    if (cf_target_windows()) {
+        if (cf_pp_inject_windows_header(hdr)) return true;
+        /* <float.h> is target-independent; let the shared branch handle it.
+         * Everything else that reached this point is a POSIX-only header (or
+         * an unimplemented standard one such as <setjmp.h>) and must not get
+         * a host layout. */
+        if (!cf_str_eq(hdr, CF_STR_LIT("float.h")) &&
+            !cf_str_eq(hdr, CF_STR_LIT("stdalign.h")))
+            cf_die(0, "header <%.*s> is not available for the Windows target", CF_STR_FMT(hdr));
+    }
     if (cf_str_eq(hdr, CF_STR_LIT("assert.h"))) {
         const CfStr expr = CF_STR_LIT("condition");
         if (cf_pp_macro_defined(CF_STR_LIT("NDEBUG"))) {

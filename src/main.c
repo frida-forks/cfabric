@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
+#include <limits.h>
 
 #define GPU_DEVICE_HEAP_BYTES (1024u * 1024u)
 #include <unistd.h>
@@ -86,6 +87,8 @@ static void print_usage(void) {
         "       cfabric [options] -e \"<c_code>\"\n"
         "Options:\n"
         "  --arch=arm64|x64|rv64|wasm  Target ISA (default: %s)\n"
+        "  --target=x86_64-windows   Cross-compile Windows x64 (PE32+/COFF)\n"
+        "  --os=windows              Target the Windows ABI (use with --arch=x64)\n"
         "  --arch=xtensa           ESP32/S2/S3 (Xtensa LX6/LX7); requires --bare-metal\n"
         "  --gpu=cuda|hip|metal    Emit PTX, HIP C or MSL kernel source (in-process)\n"
         "  --gpu-dump=<path>       Write GPU source to a file (default: stdout or -o)\n"
@@ -103,14 +106,14 @@ static void print_usage(void) {
         "  --disasm               Dump emitted machine-code hex bitstream\n"
         "  --stats                Print compile/run telemetry\n"
         "  --emit-only            Compile and emit, then stop before running (native)\n"
-        "  --link a.c b.c ...     Compile each file separately and link them (ARM64)\n"
+        "  --link a.c b.c ...     Compile each file separately and link them (native or Windows x64)\n"
         "  --jobs[=N]             Compile TUs concurrently for hosted links and --link\n"
         "  --parallel[=N]         Split eligible loops across N threads (default: all CPUs)\n"
         "  --par-unroll[=N]       Force spatial unroll (N lanes, no threads; testing)\n"
         "  --verilog              Emit Verilator-clean Verilog-2001 RTL\n"
         "  --bare-metal           Emit bootable bare-metal kernel (-o path)\n"
-        "  --exe                  Emit a Linux ARM64 executable (default: a.out)\n"
-        "  -c                     Emit a native ARM64 object on Linux or macOS (default: <source>.o)\n"
+        "  --exe                  Emit a native executable or Windows x64 PE32+ (default: a.out / a.exe)\n"
+        "  -c                     Emit a native ARM64 object or Windows x64 COFF object\n"
         "  -shared                Link a native ARM64 shared library (default: a.out)\n"
         "  -dynamiclib            macOS: Alias for -shared\n"
         "  -dynamic               macOS: Use dynamic linking\n"
@@ -651,10 +654,17 @@ static int link_native(char *const inputs[], int count, const char *output, bool
 /* Separate compilation: every input is compiled on its own and appended to
  * the JIT slab / data arena, then the recorded cross-TU references are
  * resolved and patched.  This is what turns 80 Doom TUs into one program. */
-static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog_start) {
+static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog_start,
+                    const char *out_path) {
     int64_t t0 = cf_now_ns();
 
-    if (g_cf.target_arch != HOST_ARCH || (HOST_ARCH != ARCH_ARM64 && HOST_ARCH != ARCH_X64)) {
+    if (g_cf.target_os == CF_OS_WINDOWS) {
+        if (g_cf.target_arch != ARCH_X64) {
+            fprintf(stderr, "cfabric: Windows support currently targets x86-64 only\n");
+            return 1;
+        }
+    } else if (g_cf.target_arch != HOST_ARCH ||
+               (HOST_ARCH != ARCH_ARM64 && HOST_ARCH != ARCH_X64)) {
         fprintf(stderr, "cfabric: --link requires a native ARM64 or x86-64 target\n");
         return 1;
     }
@@ -700,6 +710,9 @@ static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog
     }
     if (emit_only) return 0;
 
+    if (g_cf.target_os == CF_OS_WINDOWS)
+        return cf_pe_x64_write(out_path, true);
+
     void *entry = cf_link_entry();
     if (!entry) {
         fprintf(stderr, "cfabric: linked program has no main()\n");
@@ -721,6 +734,7 @@ int main(int argc, char **argv) {
     g_cf.lib_mode    = 0;
     g_cf.cli_flags   = 0;
     g_cf.target_arch = HOST_ARCH;
+    g_cf.target_os   = HOST_OS;
     g_cf.cli_def_count = 0;
     g_cf.base_dir[0]   = '\0';
     const char *grow_env = getenv("CF_GROW_BUFFERS");
@@ -822,6 +836,19 @@ int main(int argc, char **argv) {
         }
         if (strcmp(a, "--arch=x64") == 0 || strcmp(a, "--arch=x86_64") == 0 || strcmp(a, "--arch=x86-64") == 0) {
             g_cf.target_arch = ARCH_X64; continue;
+        }
+        if (strcmp(a, "--target=x86_64-windows") == 0 ||
+            strcmp(a, "--target=x64-windows") == 0 ||
+            strcmp(a, "--target=x86_64-pc-windows-msvc") == 0) {
+            g_cf.target_arch = ARCH_X64;
+            g_cf.target_os   = CF_OS_WINDOWS;
+            continue;
+        }
+        if (strcmp(a, "--os=windows") == 0 || strcmp(a, "--windows") == 0) {
+            g_cf.target_os = CF_OS_WINDOWS; continue;
+        }
+        if (strcmp(a, "--os=host") == 0) {
+            g_cf.target_os = HOST_OS; continue;
         }
         if (strcmp(a, "--arch=rv64") == 0 || strcmp(a, "--arch=riscv64") == 0 || strcmp(a, "--arch=riscv") == 0) {
             g_cf.target_arch = ARCH_RV64; continue;
@@ -949,6 +976,19 @@ int main(int argc, char **argv) {
 
     bool gpu_mode = (g_cf.target_arch == ARCH_CUDA || g_cf.target_arch == ARCH_HIP ||
                      g_cf.target_arch == ARCH_METAL);
+    if (g_cf.target_os == CF_OS_WINDOWS) {
+        if (g_cf.target_arch != ARCH_X64)
+            cf_die(0, "Windows support currently targets x86-64 only");
+        if (g_cf.par_threads > 0)
+            cf_die(0, "--parallel is not available for the Windows target yet");
+        if (shared || native_inputs)
+            cf_die(0, "Windows DLL/shared-library output is not implemented yet");
+        if (g_cf.cli_flags & (CLI_BARE_METAL | CLI_VERILOG) ||
+            g_cf.target_arch == ARCH_WASM || g_cf.target_arch == ARCH_CUDA ||
+            g_cf.target_arch == ARCH_HIP || g_cf.target_arch == ARCH_METAL ||
+            g_cf.target_arch == ARCH_XTENSA)
+            cf_die(0, "Windows x64 is a hosted PE/COFF target; --bare-metal/--verilog/--wasm/GPU are not available");
+    }
     if (gpu_mode) {
         if (link_mode || native_inputs)
             cf_die(0, "GPU targets cannot be combined with native linking or --link");
@@ -1003,10 +1043,15 @@ int main(int argc, char **argv) {
         out_path = argv[prog_arg_start + 1];
         prog_arg_start = argc;
     }
-    if (link_mode && (out_path || (g_cf.cli_flags & CLI_HOSTED))) {
-        cf_die(0, "--link does not write an output file");
+    if (link_mode && (g_cf.cli_flags & CLI_HOSTED)) {
+        cf_die(0, "--link does not write an object or executable in this mode");
     }
-    if (out_path && !special_output && !(g_cf.cli_flags & CLI_HOSTED_OBJ)) g_cf.cli_flags |= CLI_HOSTED_EXE;
+    if (link_mode && out_path && g_cf.target_os != CF_OS_WINDOWS)
+        cf_die(0, "--link does not write an output file");
+    if (link_mode && g_cf.target_os == CF_OS_WINDOWS && !out_path)
+        out_path = "a.exe";
+    if (out_path && !link_mode && !special_output && !(g_cf.cli_flags & CLI_HOSTED_OBJ))
+        g_cf.cli_flags |= CLI_HOSTED_EXE;
     if ((g_cf.cli_flags & CLI_PIC) && !(g_cf.cli_flags & CLI_HOSTED)) cf_die(0, "-fPIC requires -c or executable output");
     bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
     const char *hosted_mode = object ? "-c" : "--exe";
@@ -1016,6 +1061,22 @@ int main(int argc, char **argv) {
     if (g_cf.cli_flags & CLI_HOSTED) {
         if ((g_cf.cli_flags & CLI_HOSTED) == CLI_HOSTED) cf_die(0, "-c and --exe are mutually exclusive");
         if (special_output) cf_die(0, "%s cannot be combined with --wasm, --verilog or --bare-metal", hosted_mode);
+        if (g_cf.target_os == CF_OS_WINDOWS) {
+            if (g_cf.target_arch != ARCH_X64) cf_die(0, "Windows support currently targets x86-64 only");
+            if (prog_arg_start < argc) cf_die(0, "pass program arguments to the generated executable");
+            if (!out_path && input_arg && object) {
+                char default_object[PATH_MAX];
+                const char *source_name = (g_cf.cli_flags & CLI_INLINE_CODE) ? "a" : input_arg;
+                const char *slash = strrchr(source_name, '/');
+                const char *name = slash ? slash + 1 : source_name;
+                const char *suffix = strrchr(name, '.');
+                size_t len = suffix && suffix != name ? (size_t)(suffix - name) : strlen(name);
+                if (len + sizeof(".obj") > sizeof(default_object)) cf_die(0, "output path is too long");
+                snprintf(default_object, sizeof(default_object), "%.*s.obj", (int)len, name);
+                out_path = default_object;
+            }
+            if (!out_path && !object) out_path = "a.exe";
+        } else {
 #ifdef CF_HOSTED_ARM64
 #if defined(__APPLE__)
         if (!object) cf_die(0, "--exe is available on Linux ARM64 hosts");
@@ -1037,6 +1098,7 @@ int main(int argc, char **argv) {
         if (object) cf_die(0, "-c is available on Linux and macOS ARM64 hosts");
         cf_die(0, "--exe is available on Linux ARM64 hosts");
 #endif
+        }
     }
 
     if (link_jobs != 0 && !link_mode) {
@@ -1064,13 +1126,14 @@ int main(int argc, char **argv) {
             jobs = (link_count >= 8 && src_bytes >= 512 * 1024) ? 4 : 1;
         }
         if (jobs > 32) jobs = 32;
+        if (g_cf.target_os == CF_OS_WINDOWS) jobs = 1;
         cf_link_plan_set(link_count, jobs);
         if (cf_fabric_init() != 0) {
             fprintf(stderr, "cfabric: failed to initialize JIT fabric\n");
             return 1;
         }
         return run_link(link_inputs, link_count, argc, argv,
-                        prog_arg_start < argc ? prog_arg_start : argc);
+                        prog_arg_start < argc ? prog_arg_start : argc, out_path);
     }
     if (!input_arg) {
         if (object) cf_die(0, "-c requires a C input");
@@ -1105,6 +1168,15 @@ int main(int argc, char **argv) {
     if ((g_cf.cli_flags & CLI_DUMP_DISASM) && !(g_cf.cli_flags & CLI_VERILOG) &&
         g_cf.target_arch != ARCH_WASM) dump_disasm();
 
+    if (g_cf.target_os == CF_OS_WINDOWS && (g_cf.cli_flags & CLI_HOSTED)) {
+        if (g_cf.cli_flags & CLI_EMIT_ONLY) return 0;
+        int rc = object ? cf_coff_x64_write(out_path) : cf_pe_x64_write(out_path, false);
+        if (rc == 0 && (g_cf.cli_flags & CLI_DUMP_STATS))
+            fprintf(stderr, "[CFabric Windows x64 %s] compile=%.1f us | code=%u B | out=%s\n",
+                    object ? "object" : "executable",
+                    (double)g_cf.compile_ns / 1000.0, g_cf.jit_len, out_path);
+        return rc;
+    }
 #ifdef CF_HOSTED_ARM64
     if (g_cf.cli_flags & CLI_HOSTED) {
         int rc = write_hosted(input_arg, out_path, object);
@@ -1210,7 +1282,7 @@ int main(int argc, char **argv) {
     }
 
     /* Mode 3: Direct JIT Execution (requires target_arch == HOST_ARCH) */
-    if (g_cf.target_arch != HOST_ARCH) {
+    if (g_cf.target_arch != HOST_ARCH || g_cf.target_os != HOST_OS) {
         if (g_cf.cli_flags & CLI_DUMP_STATS) {
             fprintf(stderr, "[CFabric Cross-%s] compile=%.1f us | code=%u B | live=%u mux=%u dsp=%u\n",
                     arch_label(g_cf.target_arch),

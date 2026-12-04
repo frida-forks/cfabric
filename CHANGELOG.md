@@ -8,6 +8,15 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Added
 
+- **Windows x64 cross-target (`--target=x86_64-windows`)**: PE32+ executable
+  writer with `--exe` (`ucrtbase.dll`/`kernel32.dll` imports and an entry stub
+  that runs global initializers), COFF relocatable objects for `-c`, and
+  multi-TU `--link` images. Adds the Microsoft x64 ABI (positional argument
+  slots, shadow space, varargs GPR duplicates, guard-page stack probes), the
+  LLP64 data model (`long` 32-bit, pointers/`size_t` 64-bit, `wchar_t` 16-bit),
+  a UCRT virtual-header surface, and `make test-windows` (Wine execution when
+  available). See [`docs/windows-target.md`](docs/windows-target.md).
+
 - **Native executable & JIT codegen optimizations (register allocation, IR, and ARM64/x86-64 lowering)**:
   - **Register allocation (`src/pnr.c`)**: caller-saved Flip-Flop pools with topological parallel-move parameter unpacking (`bitstream_arm64.c`, `bitstream_x64.c`) keeping leaves frameless (`x1..x5`/`d3..d7` and overflow `x15..x14`/`d16..d23` on ARM64; `t3..t6`/`ft3..ft7` on RV64; `xmm4..xmm11` capped on x86-64), zero-copy ABI coalescing (`4b-abi` for `OP_RET`/`OP_ARG`/call results), `4c` cross-call callee-saved combinational allocation, and linear-scan spill-slot recycling (`spill_free_at[256]`) reducing x86-64 `raytracer` `shade()` spills from `44` to `2`.
   - **IR passes (`src/opt.c`, `src/cfabric_ir.h`, `src/c_synth.c`)**: known-bits / demanded-bits width-extension elimination (`s_val_width` + 2-pass `slot_width`), static BSS packing (`lcf_static_bss` / `.Lcf_static_bss` via `cf_layout_static_bss()` when parallel object workers are inactive), whole-TU `addr_taken` analysis (`cf_compute_global_addr_taken()`) & object/static-aware `mem_bases_disjoint()`, 4 KB (`ARCH_ARM64`) / 2 KB (`ARCH_RV64`) sliding-window global anchor hoisting in both object and JIT modes, Scalar Replacement of Aggregates (`pass_sroa()`, up to 8 int + 8 fp `FlopSlot`s), multi-round & single-callsite inlining with dead static core pruning, sibling tail-call optimization (`pass_sibling_tail_calls()`), and `pass_cfg_peephole()`.

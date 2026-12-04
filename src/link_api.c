@@ -179,6 +179,7 @@ typedef struct {
 
 static int link_parallel_available(int n) {
     if (n < 2 || n > 512) return 0;
+    if (g_cf.target_os == CF_OS_WINDOWS) return 0; /* serial image build */
     if (cf_link_plan_jobs() <= 1) return 0;
     if (!cf_link_slab_shared()) return 0;         /* slab already mapped privately */
     if ((uint64_t)n * CF_LINK_CODE_SLICE + (1u << 20) > g_cf.jit_slab_size) return 0;
@@ -363,7 +364,10 @@ int cf_link_files(const char *const *paths, int n,
      * caller's flags are restored on the way out so `--stats` etc. still work. */
     uint32_t saved_cli_flags = g_cf.cli_flags;
     g_cf.cli_flags = 0;
-    g_cf.target_arch = HOST_ARCH;
+    if (g_cf.target_os != CF_OS_WINDOWS) {
+        g_cf.target_arch = HOST_ARCH;
+        g_cf.target_os   = HOST_OS;
+    }
 
     if (HOST_ARCH != ARCH_ARM64 && HOST_ARCH != ARCH_X64) {
         snprintf(g_cf.last_err, sizeof(g_cf.last_err),
@@ -453,7 +457,7 @@ int cf_link_files(const char *const *paths, int n,
     s_link_data   = s_parallel_linked ? s_parallel_data_used : cf_link_data_end();
     s_link_relocs = cf_link_reloc_count();
 
-    if (!emit_only) cf_link_run_inits();
+    if (!emit_only && g_cf.target_os != CF_OS_WINDOWS) cf_link_run_inits();
     cf_link_end();
     g_cf.cli_flags = saved_cli_flags;
     return 0;
@@ -464,6 +468,8 @@ void *cf_link_entry(void) {
     if (s_main_off < 0 || !g_cf.jit_buf) return NULL;
     return (void *)(g_cf.jit_buf + s_main_off);
 }
+
+uint32_t cf_link_entry_offset(void) { return s_main_off < 0 ? UINT32_MAX : (uint32_t)s_main_off; }
 
 /* Any linked symbol (function or object) by name. */
 void *cf_link_get_fn(const char *name) {
