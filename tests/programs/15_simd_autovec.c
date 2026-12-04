@@ -42,6 +42,49 @@ static void copy_overlap_test(int32_t *buf, int n) {
     for (int i = 0; i < n; i++) dst[i] = src[i];
 }
 
+/* V7: two-term fused-multiply-add updates, the shape of a velocity/position
+ * integrator.  Both spellings (`x*s1 + y*s2` and `(x +/- y)*s`) and both step
+ * widths are exercised: runtime bounds take the 32-byte step, constant bounds
+ * of 3 take a single 16-byte vector plus the exact scalar remainder. */
+static void v7_fma2(double *d, const double *x, const double *y, int n) {
+    double s1 = 0.5, s2 = -0.25;
+    for (int i = 0; i < n; i++) d[i] += x[i] * s1 + y[i] * s2;
+    for (int i = 0; i < n; i++) d[i] += x[i] * s1 - y[i] * s1;
+}
+
+static void v7_fma1(double *d, const double *x, const double *y, int n) {
+    double s = 0.125;
+    for (int i = 0; i < n; i++) d[i] += (x[i] + y[i]) * s;
+    for (int i = 0; i < n; i++) d[i] += (x[i] - y[i]) * s;
+}
+
+/* Constant trip counts 3 and 5: one 16-byte vector iteration plus a 1- and
+ * 3-element scalar tail respectively. */
+static void v7_short3(double *d, const double *x, const double *y) {
+    double s1 = 0.5, s2 = 0.25;
+    for (int i = 0; i < 3; i++) d[i] += x[i] * s1 + y[i] * s2;
+    for (int i = 0; i < 3; i++) d[i] += (x[i] + y[i]) * s1;
+}
+
+static void v7_short5(double *d, const double *x, const double *y) {
+    double s = 0.75;
+    for (int i = 0; i < 5; i++) d[i] += (x[i] - y[i]) * s;
+    for (int i = 0; i < 5; i++) d[i] += x[i] * s + y[i] * s;
+}
+
+/* Same shapes on float (VEC_F32x4) and with a global destination. */
+static void v7_f32(float *d, const float *x, const float *y, int n) {
+    float s = 0.5f;
+    for (int i = 0; i < n; i++) d[i] += x[i] * s + y[i] * s;
+    for (int i = 0; i < n; i++) d[i] += (x[i] - y[i]) * s;
+}
+
+/* V1 with a float literal: `arr[i] = 0.0` must reach the fill template. */
+static void v1_f64_zero(double *d, int n) {
+    for (int i = 0; i < n; i++) d[i] = 0.0;
+    for (int i = 0; i < 3; i++) d[i] = 1.5;
+}
+
 int main(void) {
     /* V1: byte & global int64 fills */
     uint8_t bytes[137];
@@ -84,7 +127,30 @@ int main(void) {
     double sf64 = saxpy_f64(2.25, dx, dy, 67);
     double df64 = dot_f64(dx, dy, 67);
 
-    printf("bsum=%lld gsum=%lld isum=%d idot=%d ov=%d sf32=%.3f sf64=%.4f df64=%.4f\n",
-           (long long)bsum, (long long)gsum, isum, idot, ov_chk, (double)sf32, sf64, df64);
+    /* V7: vector + exact scalar remainder on odd, even and very short trips */
+    double ad[70], ax[70], ay[70];
+    float  fd[70], fx2[70], fy2[70];
+    for (int i = 0; i < 70; i++) {
+        ad[i] = (double)(i - 35) * 0.375;
+        ax[i] = (double)(i & 7) * 0.5 - 1.0;
+        ay[i] = (double)(i & 3) * 0.25 + 0.5;
+        fd[i] = (float)i * 0.125f;
+        fx2[i] = (float)(i & 5) * 0.5f;
+        fy2[i] = (float)(i & 3) * 0.25f;
+    }
+    v7_fma2(ad, ax, ay, 67);          /* runtime bound, 32B step */
+    v7_fma1(ad, ax, ay, 65);
+    v7_f32(fd, fx2, fy2, 63);
+    v1_f64_zero(ad, 17);              /* float-literal fill */
+    v7_short3(ad, ax, ay);            /* constant bound 3  -> 1 vector + 1 tail */
+    v7_short5(ad, ax, ay);            /* constant bound 5  -> 2 vectors + 1 tail */
+    double v7sum = 0.0;
+    float  v7sumf = 0.0f;
+    for (int i = 0; i < 67; i++) v7sum += ad[i] * (double)(i + 1);
+    for (int i = 0; i < 63; i++) v7sumf += fd[i] * (float)(i + 1);
+
+    printf("bsum=%lld gsum=%lld isum=%d idot=%d ov=%d sf32=%.3f sf64=%.4f df64=%.4f v7=%.5f v7f=%.4f\n",
+           (long long)bsum, (long long)gsum, isum, idot, ov_chk, (double)sf32, sf64, df64,
+           v7sum, (double)v7sumf);
     return 0;
 }

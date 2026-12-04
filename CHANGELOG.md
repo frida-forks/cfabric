@@ -6,6 +6,56 @@ All notable changes to CFabric are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Two-term FMA vectorisation and short-loop vector steps (`src/c_synth.c`)**.
+  Two gaps kept the auto-vectoriser away from integrator-style loops:
+  - Every template hardcoded a 32-byte or 64-byte step, so a short counted loop
+    could never satisfy `iv < bound - (step-1)` and fell straight through to the
+    scalar remainder. `simd_step_elems()` shrinks the step to a single 16-byte
+    vector when the trip count is a small known constant; long and runtime
+    bounds are unchanged.
+  - No template matched a two-term update. New **V7** handles
+    `dst[i] += x[i]*s1 (+|-) y[i]*s2` and `dst[i] += (x[i] (+|-) y[i]) * s`,
+    broadcasting the loop-invariant scalars once, so the body is two fused
+    multiply-adds. Applied to `float` and `double` arrays on ARM64 and x86-64.
+  - `tests/programs/15_simd_autovec.c` grew vector+remainder coverage for both
+    spellings at trip counts 3, 5, 17, 63, 65 and 67 (f32 and f64, stack and
+    pointer receivers). cfabric emits 101 SIMD ops there, up from 46, and the
+    differential suite matches `clang -O2` on ARM64 and x86-64.
+- The vectoriser is now attempted *before* the small-loop unroller. Previously a
+  3-trip loop was always unrolled, so it could never reach a vector template.
+
+### Fixed
+
+- **`dst[i] = <float literal>` never vectorised (`src/c_synth.c`)**. V1's fill
+  template tested `in_len == 6` for the float-literal and identifier value
+  cases, but `arr[i] = 0.0;` is 7 tokens (the semicolon is included in `in_len`),
+  so both branches were dead and only `dst[i] = <int literal>` ever matched.
+  Bytecode VM's 8-element fill now vectorises (+20 instructions, timing
+  unchanged).
+
+### Notes
+
+- **Why the 3-Body kernel is still 1.33x off `clang -O3`, measured rather than
+  assumed.** The kernel's `for (i = 0; i < 3; i++)` bodies hold three statements
+  (one per component), so no single-statement template applies. A
+  multi-statement split was implemented (distribute the loop, one vector loop
+  per statement, guarded by a write/read independence check) and then **removed**
+  because it measured neutral-to-worse: Navier-Stokes 3D 24^3 grew 1150 -> 1318
+  instructions and 5.8 -> 6.5 KB, N-S 64x64 1294 -> 1390 instructions, with no
+  wall-clock gain anywhere in the 15-benchmark suite.
+  The reason is structural: a 3-trip loop yields only 1.5 vector iterations, and
+  because stack addressing is already folded into each scalar load/store
+  (`ldr d0, [sp, #off]` is one instruction), halving the access count does not
+  pay for the added pointer materialisation, induction-variable recovery and
+  scalar-remainder loop. The 99 memory operations per step are not an addressing
+  artefact - they are 36 loop-carried doubles living in a 288-byte stack frame.
+  Closing the gap requires the arrays register-resident as paired 2-wide vector
+  slots (36 doubles -> 12 pairs + 12 singles = 24 registers, which fits the 32
+  the file provides), i.e. a vector-slot pool wider than today's
+  `ARM_VEC_PIN[4]` and a pairing pass - not a wider scalar step.
+
 ### Fixed
 
 - **PGO heat maps reported hot kernels as cold (`src/opt.c`)**. Two independent
