@@ -102,6 +102,29 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Notes
 
+- **Algorithm substitution has no viable first instance in this suite, and P5 is
+  closed on evidence.** It was proposed as the only route past ~0.87 geomean,
+  on the strength of Floyd-Warshall running 4x faster than clang (0.24x). Reading
+  the kernels shows that 0.24x is clang being bad at that loop, not a technique
+  that generalises. Every candidate, checked against the actual source:
+
+  | kernel | substitution candidate | verdict |
+  |---|---|---|
+  | Floyd-Warshall | cache-blocked Floyd | already 0.24x - nothing left to win |
+  | N-S 3D `lin_solve` | block the Gauss-Seidel sweep | **unsafe**: the sweep is in place and reads `x[idx+-1]`, `x[idx+-S]`, `x[idx+-S2]` that this same sweep already wrote, so any reordering changes the result and fails the checksum gate |
+  | N-S 3D `advect`/`project` | block the order-independent passes | **no gain**: already a forward stream in k-j-i order over a 110 KB working set (fits L2), with reuse distances of one plane (4.6 KB). Blocking a stream does not help |
+  | Bytecode VM | direct threading (computed goto) | real but out of reach: needs recognising an interpreter dispatch loop in arbitrary user C and duplicating each case body at each dispatch site. ~19% on one benchmark |
+  | Sudoku DLX | none | pointer chasing over a DLX matrix; the cost is the dependency chain |
+  | 3-Body | none | it is an O(n^2) pair loop; the fix is width, not algorithm |
+  | World3 | none | straight-line table interpolation |
+
+  The measurement that decides it: on N-S 3D, `clang -O3` emits **2880
+  instructions of which 378 are vector ops**, while cfabric emits **1150 with
+  zero vector ops**. Three of the five benchmarks we lose (3-Body 1.36x, N-S 3D
+  1.12x, World3 1.06x) are codegen-shaped - width and register residency - and
+  the other two (Bytecode 1.17x, Sudoku DLX 1.12x) are dispatch and memory
+  shaped. None is algorithm-shaped.
+
 - **The `-ffast-math` lever on World3 is not reciprocal CSE, and P1 was measured
   and withdrawn.** World3 runs 32% faster under `clang -O3 -ffast-math`
   (3.97 -> 2.68 ms), so it looked like the cheapest available win. Isolating it
