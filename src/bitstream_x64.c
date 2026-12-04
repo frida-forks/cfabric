@@ -378,6 +378,9 @@ static void emit_x64_mem_op(bool is_store, uint8_t mk, int vreg,
     }
 }
 
+static uint32_t s_cur_x64_core_idx;
+static bool     s_cur_x64_frameless;
+
 /* Emit a conflict-free SysV AMD64 call bundle from collected OP_ARG indices */
 static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uint32_t call_idx, bool is_bm) {
     Node *cn = &g_cf.nodes[call_idx];
@@ -562,8 +565,25 @@ static void emit_x64_call_bundle(const uint32_t *arg_nodes, uint32_t n_args, uin
     }
 
     if (cn->op == OP_CORE_TAIL) {
-        eb(0xE9); /* jmp rel32 body_offset */
-        add_xfix(XFIX_TAIL_REL32, (uint32_t)cn->imm);
+        if ((uint32_t)cn->imm == s_cur_x64_core_idx) {
+            eb(0xE9); /* jmp rel32 body_offset */
+            add_xfix(XFIX_TAIL_REL32, (uint32_t)cn->imm);
+        } else {
+            if (!s_cur_x64_frameless && s_sub_rsp > 0) {
+                if (s_sub_rsp <= 127) {
+                    rex(true, 0, 0, X_RSP); eb(0x83); modrm_rr(0, X_RSP); eb((uint8_t)s_sub_rsp);
+                } else {
+                    rex(true, 0, 0, X_RSP); eb(0x81); modrm_rr(0, X_RSP); e32(s_sub_rsp);
+                }
+            }
+            for (int ri = s_n_int_saved - 1; ri >= 0; ri--) {
+                int r = s_saved_gprs[ri];
+                rex(false, 0, 0, r); eb((uint8_t)(0x58 + (r & 7)));
+            }
+            if (!s_cur_x64_frameless) eb(0x5D);
+            eb(0xE9); /* jmp rel32 callee */
+            add_xfix(XFIX_CORE_REL32, (uint32_t)cn->imm);
+        }
         return;
     }
 
@@ -640,17 +660,24 @@ static void emit_one_core_x64(IPCore *core) {
             stack_ext = 0;
         }
     }
+    bool has_any_tail = core->has_tail_call != 0;
+    for (uint32_t ni = core->start_node; ni < core->end_node && !has_any_tail; ni++) {
+        if (!(g_cf.nodes[ni].flags & FLAG_DEAD) && g_cf.nodes[ni].op == OP_CORE_TAIL)
+            has_any_tail = true;
+    }
     s_stage_base   = (max_stack_ext + 15u) & ~15u;
     s_indirect_off = s_stage_base + 48u + 64u;
-    uint32_t call_stage = (core->has_calls || core->has_tail_call)
+    uint32_t call_stage = (core->has_calls || has_any_tail)
                         ? ((s_indirect_off + 8u + 15u) & ~15u) : 0u;
     uint32_t total_below_rbp = (uint32_t)cur + call_stage;
     total_below_rbp = (total_below_rbp + 15u) & ~15u;
     s_sub_rsp = total_below_rbp - (uint32_t)(s_n_int_saved * 8);
 
-    bool frameless = (!core->has_calls && !core->has_tail_call &&
+    bool frameless = (!core->has_calls && !has_any_tail &&
                       core->local_mem_bytes == 0 && core->num_spills == 0 &&
                       core->num_extra_flops == 0 && n_int_params == 0 && core->num_params <= 8);
+    s_cur_x64_core_idx  = (uint32_t)(core - g_cf.cores);
+    s_cur_x64_frameless = frameless;
 
     /* ---- Prologue ---- */
     if (!frameless) {
@@ -1652,8 +1679,12 @@ static void emit_one_core_x64(IPCore *core) {
                 }
             }
             if (i + 1 < core->end_node) {
-                eb(0xE9);
-                add_xfix(XFIX_LBL_REL32, s_epi_lbl);
+                if (frameless && s_n_int_saved == 0) {
+                    eb(0xC3);
+                } else {
+                    eb(0xE9);
+                    add_xfix(XFIX_LBL_REL32, s_epi_lbl);
+                }
             }
             break;
         }

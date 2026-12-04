@@ -89,7 +89,7 @@ Measured via [`bench/benchmark_vs_clang.py`](bench/benchmark_vs_clang.py) using 
 | **Sudoku DLX+FC (4 hard)** | **1.82 ms** | 5.43 ms | 10.0 ms | 15.14 ms | 99.1 ms | 10.95 ms | 266.8 ms | **3.60 ms** |
 | **Merge Sort N=100k** *(SIMD)* | **0.39 ms** | 4.46 ms | 14.8 ms | 11.72 ms | 93.6 ms | 10.95 ms | 111.6 ms | **3.84 ms** |
 | **Quick Sort N=100k** | **0.37 ms** | **4.92 ms** | 10.0 ms | 9.17 ms | 94.8 ms | 8.40 ms | 108.1 ms | 5.03 ms |
-| **Geometric Mean** | **0.46 ms** | **2.40× vs TCC · 95.0% of `-O3`** | 10.5 ms | — | 95.2 ms | — | 119.3 ms | — |
+| **Geometric Mean** | **0.46 ms** | **2.42× vs TCC · 96.0% of `-O3`** *(1.042×)* | 10.5 ms | — | 95.2 ms | — | 119.3 ms | — |
 
 ### x86-64 (SysV AMD64 via Rosetta 2)
 

@@ -590,8 +590,11 @@ typedef struct {
     CType    type;
     uint32_t data_off;
     uint32_t byte_size;
+    uint32_t static_bss_off;
     uint8_t  has_init;
     uint8_t  is_static;    /* file-scope `static`: not a link-visible symbol */
+    uint8_t  in_static_bss;
+    uint8_t  addr_taken;
     uint16_t replacement; /* object mode: canonical definition index + 1 */
     uint8_t  alignment;   /* zero uses the natural type alignment */
     uint8_t  visibility;
@@ -774,6 +777,7 @@ typedef struct {
     uint32_t  stat_tail_calls;
     uint32_t  stat_dead_pruned;
     uint32_t  stat_nodes_live;
+    uint32_t  static_bss_size;
 
     /* Error Trapping for libcfabric */
     int       lib_mode;
@@ -1063,8 +1067,12 @@ void     cf_arm64_object_source_begin(void);
 void     cf_arm64_object_source_cancel(void);
 void     cf_arm64_object_source_span(uint32_t first, uint32_t end, bool parent_ir);
 bool     cf_synth_object_body_span(uint32_t first, uint32_t end);
+bool     cf_arm64_object_pipeline_active(void);
+#else
+static inline bool cf_arm64_object_pipeline_active(void) { return false; }
 #endif
 bool     cf_load_object_batch(void);
+bool     cf_object_batch_is_whole_tu(void);
 bool     cf_arm64_write_elf(FILE *out);
 bool     cf_arm64_write_macho(FILE *out);
 const GlobalInit *cf_global_initializers(uint32_t *count);

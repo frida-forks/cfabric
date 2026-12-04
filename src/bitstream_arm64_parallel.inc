@@ -67,7 +67,8 @@ static void arm_object_worker(ArmObjectShard *shard, uint32_t first, uint32_t en
     uint32_t calls = 0;
     for (uint32_t i = 0; i < s_fix_cnt; i++) {
         const ArmFixup *fixup = &s_fixups[i];
-        if (fixup->kind == AFIX_CORE_BL26 || fixup->kind == AFIX_CORE_TAIL26) {
+        if (fixup->kind == AFIX_CORE_BL26 || fixup->kind == AFIX_CORE_TAIL26 ||
+            fixup->kind == AFIX_CORE_B26) {
             if (calls == MAX_NODES) _exit(1);
             shard->calls[calls++] = *fixup;
         } else if (fixup->kind == AFIX_LBL_B26 || fixup->kind == AFIX_LBL_COND19 ||
@@ -218,6 +219,10 @@ void cf_arm64_object_pipeline_begin(bool trace, bool try_source) {
     s_object_pipeline.trace = trace;
     if (try_source)
         s_object_pipeline.source_jobs = (unsigned)workers;
+}
+
+bool cf_arm64_object_pipeline_active(void) {
+    return s_object_pipeline.jobs != 0;
 }
 
 unsigned cf_arm64_object_source_jobs(void) {

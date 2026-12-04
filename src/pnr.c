@@ -102,6 +102,7 @@ static const uint8_t XTENSA_INT_COMB[4] = { 8, 9, 10, 11 };
 static const uint8_t X64_CALLEE_INT[5] = { 3, 12, 13, 14, 15 };
 static const uint8_t X64_CALLER_INT[3] = { 8, 9, 10 };
 static const uint8_t X64_INT_COMB[6]   = { 6, 7, 11, 10, 9, 8 };
+static const uint8_t X64_ARG_GPR[6]    = { 7, 6, 2, 1, 8, 9 }; /* rdi, rsi, rdx, rcx, r8, r9 */
 static const uint8_t X64_CALLER_FP[8]  = { 32+4, 32+5, 32+6, 32+7, 32+8, 32+9, 32+10, 32+11 };
 static const uint8_t X64_FP_COMB[13]   = { 32+12, 32+13, 32+14, 32+15, 32+3, 32+4, 32+5,
                                            32+6, 32+7, 32+8, 32+9, 32+10, 32+11 };
@@ -164,6 +165,103 @@ static bool pnr_reg_free_for_slot(const IPCore *core, uint8_t reg,
     return true;
 }
 
+static inline void pnr_reserve_comb_reg(uint8_t cand, uint32_t end_use,
+                                        const uint8_t *active_comb, int n_active,
+                                        int32_t *free_at) {
+    for (int r = 0; r < n_active; r++) {
+        if (active_comb[r] == cand && (int32_t)end_use > free_at[r]) {
+            free_at[r] = (int32_t)end_use;
+        }
+    }
+}
+
+static inline bool pnr_comb_reg_free(uint8_t cand, uint32_t i,
+                                     const uint8_t *active_comb, int n_active,
+                                     const int32_t *free_at) {
+    for (int r = 0; r < n_active; r++) {
+        if (active_comb[r] == cand && free_at[r] > (int32_t)i) return false;
+    }
+    return true;
+}
+
+static bool pnr_abi_interval_safe(const IPCore *core, int target_arch, uint32_t i,
+                                  uint32_t end_use, uint8_t cand, bool is_fp,
+                                  const uint32_t *slot_first, const uint32_t *slot_last,
+                                  const uint8_t *slot_used) {
+    if (!pnr_reg_free_for_slot(core, cand, i, end_use, slot_first, slot_last, slot_used))
+        return false;
+    bool is_call = (g_cf.nodes[i].op == OP_CORE_CALL ||
+                    g_cf.nodes[i].op == OP_EXTERN_CALL ||
+                    g_cf.nodes[i].op == OP_CALL_IND);
+    if (!is_call && g_cf.nodes[end_use].op == OP_ARG) {
+        uint32_t cp = end_use + 1u;
+        while (cp < core->end_node &&
+               ((g_cf.nodes[cp].flags & FLAG_DEAD) || g_cf.nodes[cp].op == OP_ARG ||
+                g_cf.nodes[cp].op == OP_NOP)) {
+            cp++;
+        }
+        if (cp >= core->end_node) return false;
+        uint8_t cop = g_cf.nodes[cp].op;
+        if (cop != OP_CORE_CALL && cop != OP_EXTERN_CALL && cop != OP_CALL_IND && cop != OP_CORE_TAIL)
+            return false;
+    }
+    for (uint32_t k = i + 1u; k <= end_use; k++) {
+        const Node *kn = &g_cf.nodes[k];
+        if ((kn->flags & FLAG_DEAD) || kn->op == OP_NOP) continue;
+        uint8_t kop = kn->op;
+        if (k < end_use) {
+            if (kop == OP_LABEL || kop == OP_JMP_IND || is_branch_op(kop) ||
+                kop == OP_CORE_CALL || kop == OP_EXTERN_CALL || kop == OP_CALL_IND ||
+                kop == OP_CORE_TAIL || kop == OP_TLS_ADDR || kop == OP_MEM_BLOCK ||
+                cf_op_is_inline_asm(kop) || cf_op_is_atomic(kop)) {
+                return false;
+            }
+            if (kop == OP_ARG) {
+                if (target_arch == ARCH_ARM64) {
+                    if (kn->aux & ARG_QUAD) return false;
+                    uint8_t reg_idx = (uint8_t)(kn->aux & ~ARG_QUAD);
+                    bool afp = (kn->flags & FLAG_FLOAT) != 0;
+                    uint8_t acand = afp ? (uint8_t)(32u + reg_idx) : reg_idx;
+                    if (acand == cand) return false;
+                } else if (target_arch == ARCH_X64) {
+                    return false;
+                }
+            }
+        }
+        if (target_arch == ARCH_ARM64) {
+            if (is_fp && (cand == 32u || cand == 33u)) {
+                if ((kn->in0 != WIRE_NONE && g_cf.nodes[kn->in0].reg == REG_SPILLED &&
+                     (g_cf.nodes[kn->in0].flags & FLAG_FLOAT)) ||
+                    (kn->in1 != WIRE_NONE && g_cf.nodes[kn->in1].reg == REG_SPILLED &&
+                     (g_cf.nodes[kn->in1].flags & FLAG_FLOAT)) ||
+                    (kn->in2 != WIRE_NONE && g_cf.nodes[kn->in2].reg == REG_SPILLED &&
+                     (g_cf.nodes[kn->in2].flags & FLAG_FLOAT))) {
+                    return false;
+                }
+            }
+        } else if (target_arch == ARCH_X64) {
+            if (!is_fp && (cand == 0u || cand == 1u || cand == 2u)) {
+                if (k < end_use) return false;
+                if (kop != OP_RET && kop != OP_ARG && kop != OP_FFLOP_WR) {
+                    if (cand == 1u || cand == 2u) return false;
+                    if (kn->in0 != i) return false;
+                    if ((kn->in1 != WIRE_NONE && g_cf.nodes[kn->in1].reg == REG_SPILLED) ||
+                        (kn->in2 != WIRE_NONE && g_cf.nodes[kn->in2].reg == REG_SPILLED))
+                        return false;
+                    if (kop == OP_SDIV || kop == OP_SMOD || kop == OP_UDIV || kop == OP_UMOD ||
+                        kop == OP_SHL || kop == OP_ASR || kop == OP_LSR)
+                        return false;
+                }
+            } else if (is_fp && (cand == 32u || cand == 33u)) {
+                if (k < end_use) return false;
+                if (kop != OP_RET && kop != OP_ARG && kop != OP_FFLOP_WR && kn->in0 != i)
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
 static inline void pnr_note_use(uint16_t wire, uint32_t user) {
     if (s_first_use[wire] == wire) s_first_use[wire] = user;
     s_last_use[wire] = user;
@@ -184,6 +282,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
     core->used_callee_fp_mask = 0;
     bool has_mem_block     = false;
     bool has_atomic_or_asm = false;
+    bool has_any_tail      = core->has_tail_call != 0;
 
     for (uint32_t i = start; i < end; i++) {
         s_last_use[i]     = i;
@@ -220,6 +319,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 core->has_calls = 1;
             }
             if (n->op == OP_MEM_BLOCK) has_mem_block = true;
+            if (n->op == OP_CORE_TAIL) has_any_tail = true;
             if (cf_op_is_atomic(n->op) || cf_op_is_inline_asm(n->op)) has_atomic_or_asm = true;
         }
         s_call_pref[i] = call_cnt;
@@ -535,7 +635,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         int max_int_used = 0, max_fp_used = 0;
         uint32_t pinned_gpr_mask = 0;
         uint32_t pinned_fp_mask  = 0;
-        bool arm_pure_leaf = !core->has_calls && !core->uses_va_start && !core->has_tail_call &&
+        bool arm_pure_leaf = !core->has_calls && !core->uses_va_start && !has_any_tail &&
                              !core->dynamic_stack && !has_mem_block && !has_atomic_or_asm;
         bool has_vec_slot = false;
         uint8_t param_abi_reg[MAX_LOCALS];
@@ -749,7 +849,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         int max_int_used = 0, max_fp_used = 0;
         uint32_t pinned_gpr_mask = 0;
         uint32_t pinned_fp_mask  = 0;
-        bool rv_pure_leaf = !core->has_calls && !core->uses_va_start && !core->has_tail_call;
+        bool rv_pure_leaf = !core->has_calls && !core->uses_va_start && !has_any_tail;
         for (uint16_t idx = 0; idx < core->num_locals; idx++) {
             uint16_t s = slot_order[idx];
             if (!slot_used[s] || !slot_cross_call[s]) continue;
@@ -901,17 +1001,20 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         }
 
         /* Pass 3b: Interval-color hottest call-free int & FP slots (and spill overflow) */
+        uint32_t pinned_xmm_cnt = 0;
+        uint32_t max_xmm_pins = core->has_calls ? 5u : 7u;
         for (uint16_t idx = 0; idx < core->num_locals; idx++) {
             uint16_t s = slot_order[idx];
             if (!slot_used[s]) continue;
             if (core->slots[s].is_fp) {
                 bool assigned = false;
-                if (!slot_cross_call[s]) {
+                if (!slot_cross_call[s] && pinned_xmm_cnt < max_xmm_pins) {
                     for (int k = 0; k < 8; k++) {
                         uint8_t xr = X64_CALLER_FP[k];
                         if (pnr_reg_free_for_slot(core, xr, slot_first[s], slot_last[s],
                                                   slot_first, slot_last, slot_used)) {
                             core->slots[s].phys = xr;
+                            if (!(pinned_xmm_mask & (1u << REG_FP_NUM(xr)))) pinned_xmm_cnt++;
                             pinned_xmm_mask |= (1u << REG_FP_NUM(xr));
                             assigned = true;
                             break;
@@ -986,6 +1089,16 @@ static void pnr_one_core(IPCore *core, int target_arch) {
     int32_t fp_free_at[16];
     for (int r = 0; r < 8;  r++) int_free_at[r] = -1;
     for (int r = 0; r < 16; r++) fp_free_at[r]  = -1;
+
+    int32_t cal_int_free_at[12];
+    int32_t cal_fp_free_at[12];
+    for (int k = 0; k < 12; k++) {
+        cal_int_free_at[k] = -1;
+        cal_fp_free_at[k]  = -1;
+    }
+
+    int32_t spill_free_at[256];
+    for (int k = 0; k < 256; k++) spill_free_at[k] = -1;
 
     uint16_t num_spills = 0;
 
@@ -1081,10 +1194,131 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             }
         }
 
-        /* 4c. Cross-call combinational wires must spill */
+        /* 4b-abi. Zero-copy ABI register coalescing (OP_RET, OP_ARG, call result) */
+        if ((target_arch == ARCH_ARM64 || target_arch == ARCH_X64) &&
+            i < main_end && end_use > i && s_call_pref[end_use] == s_call_pref[i] &&
+            n->op != OP_LABEL_ADDR) {
+            bool is_vec = false;
+            if (n->op == OP_VLOAD || n->op == OP_VADD || n->op == OP_VSUB ||
+                n->op == OP_VMUL || n->op == OP_VFMA || n->op == OP_VSPLAT || n->op == OP_VBIT)
+                is_vec = true;
+            if (!is_vec) {
+                uint8_t abi_cand = REG_NONE;
+                if (s_first_use[i] == end_use) {
+                    const Node *un = &g_cf.nodes[end_use];
+                    if (un->op == OP_RET && un->in0 == i && !(un->aux & ARG_QUAD)) {
+                        abi_cand = is_fp ? (uint8_t)32u : 0u; /* x0/d0 or rax/xmm0 */
+                    } else if (un->op == OP_ARG && un->in0 == i && !(un->aux & ARG_QUAD)) {
+                        uint32_t ridx = un->aux & ~ARG_QUAD;
+                        if (target_arch == ARCH_ARM64) {
+                            if (un->next == 0xffffu && ridx < 8u)
+                                abi_cand = is_fp ? (uint8_t)(32u + ridx) : (uint8_t)ridx;
+                        } else {
+                            if (is_fp && ridx < 8u) abi_cand = (uint8_t)(32u + ridx);
+                            else if (!is_fp && ridx < 6u) abi_cand = X64_ARG_GPR[ridx];
+                        }
+                    }
+                }
+                if (abi_cand == REG_NONE &&
+                    (n->op == OP_CORE_CALL || n->op == OP_EXTERN_CALL || n->op == OP_CALL_IND) &&
+                    n->in2 == WIRE_NONE) {
+                    abi_cand = is_fp ? (uint8_t)32u : 0u; /* x0/d0 or rax/xmm0 */
+                }
+                if (abi_cand != REG_NONE && live_until[abi_cand] <= i &&
+                    pnr_comb_reg_free(abi_cand, i, is_fp ? active_fp_comb : active_int_comb,
+                                      is_fp ? n_active_fp_comb : n_active_int_comb,
+                                      is_fp ? fp_free_at : int_free_at) &&
+                    pnr_abi_interval_safe(core, target_arch, i, end_use, abi_cand, is_fp,
+                                          slot_first, slot_last, slot_used)) {
+                    pnr_reserve_comb_reg(abi_cand, end_use,
+                                         is_fp ? active_fp_comb : active_int_comb,
+                                         is_fp ? n_active_fp_comb : n_active_int_comb,
+                                         is_fp ? fp_free_at : int_free_at);
+                    n->reg = abi_cand;
+                    continue;
+                }
+            }
+        }
+
+        /* 4c. Cross-call combinational wires: allocate into unused callee-saved regs before spilling */
         if (s_call_pref[end_use] > s_call_pref[i]) {
+            bool cal_got = false;
+            bool is_vec = (n->op == OP_VLOAD || n->op == OP_VADD || n->op == OP_VSUB ||
+                           n->op == OP_VMUL || n->op == OP_VFMA || n->op == OP_VSPLAT || n->op == OP_VBIT);
+            if (!is_vec && (target_arch == ARCH_ARM64 || target_arch == ARCH_RV64 ||
+                            (target_arch == ARCH_X64 && !is_fp))) {
+                const uint8_t *pool = NULL;
+                int pool_cnt = 0;
+                int32_t *cal_free = is_fp ? cal_fp_free_at : cal_int_free_at;
+                if (target_arch == ARCH_ARM64) {
+                    pool = is_fp ? ARM_FP_PIN : ARM_INT_PIN;
+                    pool_cnt = is_fp ? 8 : 10;
+                } else if (target_arch == ARCH_RV64) {
+                    pool = is_fp ? RV64_FP_PIN : RV64_INT_PIN;
+                    pool_cnt = is_fp ? 12 : 11;
+                } else {
+                    pool = X64_CALLEE_INT;
+                    pool_cnt = 5;
+                }
+                int cur_limit = (i >= main_end && target_arch != ARCH_X64)
+                                ? (is_fp ? (int)core->num_fp_flops : (int)core->num_int_flops)
+                                : pool_cnt;
+                if (cur_limit > pool_cnt) cur_limit = pool_cnt;
+                for (int k = 0; k < cur_limit; k++) {
+                    uint8_t cand = pool[k];
+                    if (cal_free[k] > (int32_t)i || live_until[cand] > i) continue;
+                    if (!pnr_reg_free_for_slot(core, cand, i, end_use, slot_first, slot_last, slot_used))
+                        continue;
+                    if (i >= main_end) {
+                        uint32_t orig = s_cold_origin[i];
+                        bool clash = false;
+                        for (uint32_t m = start; m < orig; m++) {
+                            const Node *mn = &g_cf.nodes[m];
+                            if (!(mn->flags & FLAG_DEAD) && mn->reg == cand && s_last_use[m] > orig) {
+                                clash = true; break;
+                            }
+                        }
+                        if (clash) continue;
+                    }
+                    cal_free[k] = (int32_t)end_use;
+                    n->reg = cand;
+                    if (is_fp) {
+                        core->used_callee_fp_mask |= (1u << REG_FP_NUM(cand));
+                        if (k + 1 > (int)core->num_fp_flops) core->num_fp_flops = (uint16_t)(k + 1);
+                    } else {
+                        core->used_callee_mask |= (1u << cand);
+                        if (target_arch != ARCH_X64 && k + 1 > (int)core->num_int_flops)
+                            core->num_int_flops = (uint16_t)(k + 1);
+                    }
+                    cal_got = true;
+                    break;
+                }
+            }
+            if (cal_got) continue;
+            uint16_t sp_slot = 0;
+            bool reused = false;
+            for (uint16_t sp = 0; sp < num_spills && sp < 256u; sp++) {
+                if (spill_free_at[sp] > (int32_t)i) continue;
+                if (i >= main_end) {
+                    uint32_t orig = s_cold_origin[i];
+                    bool clash = false;
+                    for (uint32_t m = start; m < orig; m++) {
+                        const Node *mn = &g_cf.nodes[m];
+                        if (!(mn->flags & FLAG_DEAD) && mn->reg == REG_SPILLED &&
+                            mn->next == sp && s_last_use[m] > orig) {
+                            clash = true; break;
+                        }
+                    }
+                    if (clash) continue;
+                }
+                sp_slot = sp;
+                reused = true;
+                break;
+            }
+            if (!reused) sp_slot = num_spills++;
+            if (sp_slot < 256u) spill_free_at[sp_slot] = (int32_t)end_use;
             n->reg  = REG_SPILLED;
-            n->next = num_spills++;
+            n->next = sp_slot;
             continue;
         }
 
@@ -1195,8 +1429,30 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             }
         }
         if (!got) {
+            uint16_t sp_slot = 0;
+            bool reused = false;
+            for (uint16_t sp = 0; sp < num_spills && sp < 256u; sp++) {
+                if (spill_free_at[sp] > (int32_t)i) continue;
+                if (i >= main_end) {
+                    uint32_t orig = s_cold_origin[i];
+                    bool clash = false;
+                    for (uint32_t m = start; m < orig; m++) {
+                        const Node *mn = &g_cf.nodes[m];
+                        if (!(mn->flags & FLAG_DEAD) && mn->reg == REG_SPILLED &&
+                            mn->next == sp && s_last_use[m] > orig) {
+                            clash = true; break;
+                        }
+                    }
+                    if (clash) continue;
+                }
+                sp_slot = sp;
+                reused = true;
+                break;
+            }
+            if (!reused) sp_slot = num_spills++;
+            if (sp_slot < 256u) spill_free_at[sp_slot] = (int32_t)end_use;
             n->reg  = REG_SPILLED;
-            n->next = num_spills++;
+            n->next = sp_slot;
         }
     }
 

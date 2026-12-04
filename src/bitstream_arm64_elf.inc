@@ -158,8 +158,19 @@ static void elf_global_pointer(void *ctx, const GlobalInit *init) {
     elf_append(data, NULL, sizeof(uint64_t));
 }
 
+static void elf_global_static_bss(void *ctx, uint32_t size) {
+    ArmElfObject *obj = ctx;
+    ArmElfSection *out = &obj->sections[E_BSS];
+    if (16u > out->header.sh_addralign) out->header.sh_addralign = 16u;
+    elf_append(out, NULL, (0u - out->header.sh_size) & 15u);
+    elf_define(obj, ARM_ASM_LOCAL "cf_static_bss", E_BSS, STB_LOCAL,
+               STT_OBJECT, VIS_DEFAULT, out->header.sh_size, size);
+    elf_append(out, NULL, size);
+}
+
 static const ArmGlobalWriter elf_global_writer = {
     elf_global_begin, elf_global_zeros, elf_global_bytes, elf_global_pointer, NULL,
+    elf_global_static_bss,
 };
 
 static void elf_finish_symbols(ArmElfObject *obj) {

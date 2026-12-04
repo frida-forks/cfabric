@@ -391,16 +391,139 @@ static uint8_t opt_eval_width(uint32_t idx, const uint8_t *slot_width) {
     }
 }
 
-/* Exact non-aliasing check for two base wires (e.g. distinct STACK_ADDR offsets or STACK vs GLOB) */
-static bool mem_bases_disjoint(uint16_t b1, int32_t off1, uint16_t b2, int32_t off2) {
+static bool s_globals_hoisted = false;
+
+static int32_t cf_opt_glob_id(uint32_t offset) {
+    uint32_t lo = 0, hi = g_cf.global_count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (g_cf.globals[mid].data_off <= offset) lo = mid + 1;
+        else hi = mid;
+    }
+    if (!lo) return -1;
+    uint32_t idx = lo - 1;
+    while (idx > 0 && g_cf.globals[idx].data_off == g_cf.globals[lo - 1].data_off &&
+           (g_cf.globals[idx].replacement || g_cf.globals[idx].byte_size == 0)) {
+        idx--;
+    }
+    uint32_t def = cf_global_definition(idx);
+    const GlobalVar *gv = &g_cf.globals[def];
+    if (gv->byte_size == 0 || offset < gv->data_off || offset >= gv->data_off + gv->byte_size)
+        return -1;
+    return (int32_t)def;
+}
+
+static void cf_layout_static_bss(void) {
+    static uint8_t s_glob_has_init[MAX_GLOBALS];
+    g_cf.static_bss_size = 0;
+    for (uint32_t i = 0; i < g_cf.global_count; i++) {
+        g_cf.globals[i].in_static_bss  = 0;
+        g_cf.globals[i].static_bss_off = 0;
+    }
+    if (!((g_cf.cli_flags & CLI_HOSTED_OBJ) && g_cf.target_arch == ARCH_ARM64 &&
+          !cf_arm64_object_pipeline_active()) || g_cf.global_count == 0) {
+        return;
+    }
+    memset(s_glob_has_init, 0, g_cf.global_count);
+    uint32_t init_count = 0;
+    const GlobalInit *inits = cf_global_initializers(&init_count);
+    for (uint32_t i = 0; i < init_count; i++) {
+        int32_t gid = cf_opt_glob_id(inits[i].data_off);
+        if (gid >= 0) s_glob_has_init[gid] = 1;
+    }
+    for (uint32_t i = 0; i < g_cf.global_count; i++) {
+        GlobalVar *var = &g_cf.globals[i];
+        if (var->replacement || !var->is_static || var->thread_local ||
+            var->has_init || s_glob_has_init[i] ||
+            var->byte_size == 0 || var->byte_size > 256u) {
+            continue;
+        }
+        uint32_t align = var->alignment ? (uint32_t)var->alignment : cf_type_align(var->type);
+        if (align < 1u) align = 1u;
+        if (align > 16u) continue;
+        uint32_t off = (g_cf.static_bss_size + align - 1u) & ~(align - 1u);
+        var->static_bss_off = off;
+        var->in_static_bss  = 1;
+        g_cf.static_bss_size = off + var->byte_size;
+    }
+}
+
+static void cf_compute_global_addr_taken(void) {
+    if (cf_arm64_object_pipeline_active() || !cf_object_batch_is_whole_tu()) {
+        for (uint32_t i = 0; i < g_cf.global_count; i++) g_cf.globals[i].addr_taken = 1;
+        return;
+    }
+    for (uint32_t i = 0; i < g_cf.global_count; i++) g_cf.globals[i].addr_taken = 0;
+    uint32_t init_count = 0;
+    const GlobalInit *inits = cf_global_initializers(&init_count);
+    for (uint32_t i = 0; i < init_count; i++) {
+        if (inits[i].sym_kind == INIT_GLOBAL) {
+            uint32_t def = cf_global_definition(inits[i].sym_id);
+            if (def < g_cf.global_count) g_cf.globals[def].addr_taken = 1;
+        }
+    }
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        const IPCore *core = &g_cf.cores[c];
+        if (!cf_core_has_body(core)) continue;
+        uint32_t start = core->start_node, end = core->end_node;
+        for (uint32_t i = start; i < end; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if (n->flags & FLAG_DEAD) continue;
+            uint16_t ops[3] = { n->in0, n->in1, n->in2 };
+            for (int k = 0; k < 3; k++) {
+                uint16_t w = ops[k];
+                if (w == WIRE_NONE || w < start || w >= end) continue;
+                const Node *wn = &g_cf.nodes[w];
+                if ((wn->flags & FLAG_DEAD) || wn->op != OP_GLOB_ADDR) continue;
+                bool direct_mem = (n->op == OP_MEM_LD || n->op == OP_MEM_ST) &&
+                                  k == 0 && w != n->in1 && w != n->in2;
+                if (!direct_mem) {
+                    int32_t gid = cf_opt_glob_id((uint32_t)wn->imm);
+                    if (gid >= 0) g_cf.globals[gid].addr_taken = 1;
+                }
+            }
+        }
+    }
+}
+
+/* Exact non-aliasing check for two memory accesses */
+static bool mem_bases_disjoint(uint16_t b1, uint16_t idx1, int32_t off1, uint8_t aux1,
+                               uint16_t b2, uint16_t idx2, int32_t off2, uint8_t aux2) {
     if (b1 == WIRE_NONE || b2 == WIRE_NONE) return false;
     const Node *n1 = &g_cf.nodes[b1], *n2 = &g_cf.nodes[b2];
     if (n1->op == OP_STACK_ADDR && n2->op == OP_GLOB_ADDR) return true;
     if (n1->op == OP_GLOB_ADDR  && n2->op == OP_STACK_ADDR) return true;
-    if (n1->op == OP_STACK_ADDR && n2->op == OP_STACK_ADDR) {
+    uint32_t w1 = cf_mem_width(MEM_AUX_KIND(aux1));
+    uint32_t w2 = cf_mem_width(MEM_AUX_KIND(aux2));
+    if (n1->op == OP_STACK_ADDR && n2->op == OP_STACK_ADDR &&
+        idx1 == WIRE_NONE && idx2 == WIRE_NONE) {
         int64_t a1 = (int64_t)n1->imm + (int64_t)off1;
         int64_t a2 = (int64_t)n2->imm + (int64_t)off2;
-        if (a1 + 8 <= a2 || a2 + 8 <= a1) return true;
+        if (a1 + (int64_t)w1 <= a2 || a2 + (int64_t)w2 <= a1) return true;
+    }
+    if (n1->op == OP_GLOB_ADDR && n2->op == OP_GLOB_ADDR) {
+        int32_t g1 = cf_opt_glob_id((uint32_t)n1->imm);
+        int32_t g2 = cf_opt_glob_id((uint32_t)n2->imm);
+        if (g1 >= 0 && g2 >= 0) {
+            if (g1 != g2) return true;
+            if (idx1 == WIRE_NONE && idx2 == WIRE_NONE) {
+                int64_t a1 = (int64_t)(uint32_t)n1->imm + (int64_t)off1;
+                int64_t a2 = (int64_t)(uint32_t)n2->imm + (int64_t)off2;
+                if (a1 + (int64_t)w1 <= a2 || a2 + (int64_t)w2 <= a1) return true;
+            }
+        }
+    }
+    if (!s_globals_hoisted && cf_object_batch_is_whole_tu() && !cf_arm64_object_pipeline_active()) {
+        if (n1->op == OP_GLOB_ADDR && n2->op != OP_GLOB_ADDR) {
+            int32_t g1 = cf_opt_glob_id((uint32_t)n1->imm);
+            if (g1 >= 0 && g_cf.globals[g1].is_static && !g_cf.globals[g1].addr_taken)
+                return true;
+        }
+        if (n2->op == OP_GLOB_ADDR && n1->op != OP_GLOB_ADDR) {
+            int32_t g2 = cf_opt_glob_id((uint32_t)n2->imm);
+            if (g2 >= 0 && g_cf.globals[g2].is_static && !g_cf.globals[g2].addr_taken)
+                return true;
+        }
     }
     return false;
 }
@@ -595,8 +718,8 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
             /* Only evict load-cache entries that might alias this store! */
             int out_lc = 0;
             for (int c = 0; c < lc_cnt; c++) {
-                if (n->in1 == WIRE_NONE && lc_idx[c] == WIRE_NONE &&
-                    mem_bases_disjoint(n->in0, n->imm, lc_base[c], lc_imm[c])) {
+                if (mem_bases_disjoint(n->in0, n->in1, n->imm, n->aux,
+                                       lc_base[c], lc_idx[c], lc_imm[c], lc_aux[c])) {
                     if (out_lc != c) {
                         lc_wire[out_lc] = lc_wire[c]; lc_base[out_lc] = lc_base[c];
                         lc_idx[out_lc]  = lc_idx[c];  lc_imm[out_lc]  = lc_imm[c];
@@ -3380,17 +3503,30 @@ static void pass_hoist_global_addrs(IPCore *core) {
         return;
     }
 
-    /* ARM64 / RV64: In JIT mode, anchor >=4 global accesses within a 4KB/2KB window
-     * to a single hoisted base pointer when used solely as in0 of aligned MEM_LD/ST. */
-    if (!(g_cf.cli_flags & CLI_HOSTED_OBJ) &&
-        (g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_RV64) &&
-        core->num_locals < MAX_LOCALS) {
+    /* ARM64 / RV64: Anchor a dense 4KB/2KB window of static-BSS globals (object mode)
+     * or data_arena globals (JIT mode) to a single hoisted base pointer when used solely
+     * as in0 of aligned MEM_LD/ST. */
+    bool obj_bss_win = (g_cf.cli_flags & CLI_HOSTED_OBJ) &&
+                       g_cf.target_arch == ARCH_ARM64 &&
+                       g_cf.static_bss_size > 0 &&
+                       !cf_arm64_object_pipeline_active();
+    bool jit_win = !(g_cf.cli_flags & CLI_HOSTED_OBJ) &&
+                   (g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_RV64);
+    if ((obj_bss_win || jit_win) && core->num_locals < MAX_LOCALS) {
         for (uint32_t i = start; i < end; i++) {
             const Node *n = &g_cf.nodes[i];
-            s_glob_elig[i] = (!(n->flags & FLAG_DEAD) && n->op == OP_GLOB_ADDR) ? 1 : 0;
+            uint8_t elig = 0;
+            if (!(n->flags & FLAG_DEAD) && n->op == OP_GLOB_ADDR) {
+                if (jit_win) {
+                    elig = 1;
+                } else {
+                    int32_t gid = cf_opt_glob_id((uint32_t)n->imm);
+                    if (gid >= 0 && g_cf.globals[gid].in_static_bss) elig = 1;
+                }
+            }
+            s_glob_elig[i] = elig;
             s_dsp_uses[i]  = 0;
         }
-        int32_t min_off = INT32_MAX, max_off = INT32_MIN;
         for (uint32_t i = start; i < end; i++) {
             const Node *n = &g_cf.nodes[i];
             if (n->flags & FLAG_DEAD) continue;
@@ -3398,9 +3534,6 @@ static void pass_hoist_global_addrs(IPCore *core) {
                 if ((n->op == OP_MEM_LD || n->op == OP_MEM_ST) &&
                     n->in1 == WIRE_NONE && n->in2 != n->in0) {
                     s_dsp_uses[n->in0]++;
-                    int32_t go = g_cf.nodes[n->in0].imm;
-                    if (go < min_off) min_off = go;
-                    if (go > max_off) max_off = go;
                 } else {
                     s_glob_elig[n->in0] = 0;
                 }
@@ -3408,16 +3541,84 @@ static void pass_hoist_global_addrs(IPCore *core) {
             if (n->in1 != WIRE_NONE && n->in1 >= start && n->in1 < end) s_glob_elig[n->in1] = 0;
             if (n->in2 != WIRE_NONE && n->in2 >= start && n->in2 < end) s_glob_elig[n->in2] = 0;
         }
+        /* Collect distinct candidate anchor coordinates and slide the 4KB/2KB window. */
         int32_t max_disp = (g_cf.target_arch == ARCH_RV64) ? 2047 : 4095;
-        uint32_t elig_distinct = 0;
-        if (min_off <= max_off && (int64_t)max_off - (int64_t)min_off <= max_disp) {
+        int32_t cand_coord[64];
+        int32_t cand_gid[64];
+        int     n_cand = 0;
+        for (uint32_t i = start; i < end && n_cand < 64; i++) {
+            if (!s_glob_elig[i] || s_dsp_uses[i] == 0) continue;
+            int32_t gid = obj_bss_win ? cf_opt_glob_id((uint32_t)g_cf.nodes[i].imm) : -1;
+            int32_t coord = obj_bss_win ? (int32_t)g_cf.globals[gid].static_bss_off : g_cf.nodes[i].imm;
+            bool dup = false;
+            for (int k = 0; k < n_cand; k++) {
+                if (cand_coord[k] == coord) { dup = true; break; }
+            }
+            if (!dup) {
+                cand_coord[n_cand] = coord;
+                cand_gid[n_cand]   = gid;
+                n_cand++;
+            }
+        }
+        int32_t best_base = 0, best_gid = -1;
+        uint32_t best_uses = 0, best_distinct = 0;
+        for (int a = 0; a < n_cand; a++) {
+            int32_t A = cand_coord[a];
+            uint32_t w_uses = 0, w_distinct = 0;
+            int32_t seen_coord[64];
+            uint32_t n_seen = 0;
+            for (uint32_t i = start; i < end; i++) {
+                const Node *n = &g_cf.nodes[i];
+                if ((n->flags & FLAG_DEAD) || (n->op != OP_MEM_LD && n->op != OP_MEM_ST)) continue;
+                if (n->in0 == WIRE_NONE || n->in0 < start || n->in0 >= end) continue;
+                uint16_t w = n->in0;
+                if (!s_glob_elig[w] || s_dsp_uses[w] == 0) continue;
+                int32_t w_coord = obj_bss_win
+                    ? (int32_t)g_cf.globals[cf_opt_glob_id((uint32_t)g_cf.nodes[w].imm)].static_bss_off
+                    : g_cf.nodes[w].imm;
+                int64_t disp = (int64_t)n->imm + ((int64_t)w_coord - (int64_t)A);
+                uint8_t mk = MEM_AUX_KIND(n->aux);
+                uint32_t align_mask = cf_mem_width(mk) - 1u;
+                bool ok = (disp >= 0 && disp <= max_disp);
+                if (ok && g_cf.target_arch == ARCH_ARM64) {
+                    uint32_t nat_shift = (mk == MEM_I8 || mk == MEM_U8) ? 0u :
+                                         (mk == MEM_I16 || mk == MEM_U16) ? 1u :
+                                         (mk == MEM_I32 || mk == MEM_U32 || mk == MEM_F32) ? 2u : 3u;
+                    ok = (((uint32_t)disp & align_mask) == 0 && ((uint32_t)disp >> nat_shift) <= 4095u);
+                }
+                if (!ok) continue;
+                w_uses++;
+                bool dup = false;
+                for (uint32_t k = 0; k < n_seen; k++) {
+                    if (seen_coord[k] == w_coord) { dup = true; break; }
+                }
+                if (!dup && n_seen < 64) {
+                    seen_coord[n_seen++] = w_coord;
+                    w_distinct++;
+                }
+            }
+            if (w_uses > best_uses || (w_uses == best_uses && w_distinct > best_distinct)) {
+                best_uses     = w_uses;
+                best_distinct = w_distinct;
+                best_base     = A;
+                best_gid      = cand_gid[a];
+            }
+        }
+        bool threshold = obj_bss_win ? (best_distinct >= 3 || best_uses >= 4)
+                                     : (best_distinct >= 4 || best_uses >= 4);
+        if (threshold && (end - start) + 8 < INLINE_BUF_CAP &&
+            g_cf.node_count + (end - start) + 8 < MAX_NODES) {
+            /* Exclude any wire whose uses fail displacement/alignment for best_base */
             for (uint32_t i = start; i < end; i++) {
                 const Node *n = &g_cf.nodes[i];
                 if (n->flags & FLAG_DEAD) continue;
                 if ((n->op == OP_MEM_LD || n->op == OP_MEM_ST) &&
                     n->in0 != WIRE_NONE && n->in0 >= start && n->in0 < end &&
                     s_glob_elig[n->in0] && s_dsp_uses[n->in0] > 0) {
-                    int64_t disp = (int64_t)n->imm + ((int64_t)g_cf.nodes[n->in0].imm - (int64_t)min_off);
+                    int32_t w_coord = obj_bss_win
+                        ? (int32_t)g_cf.globals[cf_opt_glob_id((uint32_t)g_cf.nodes[n->in0].imm)].static_bss_off
+                        : g_cf.nodes[n->in0].imm;
+                    int64_t disp = (int64_t)n->imm + ((int64_t)w_coord - (int64_t)best_base);
                     uint8_t mk = MEM_AUX_KIND(n->aux);
                     uint32_t align_mask = cf_mem_width(mk) - 1u;
                     bool ok = (disp >= 0 && disp <= max_disp);
@@ -3430,27 +3631,13 @@ static void pass_hoist_global_addrs(IPCore *core) {
                     if (!ok) s_glob_elig[n->in0] = 0;
                 }
             }
-            int32_t seen_off[16];
-            for (uint32_t i = start; i < end; i++) {
-                if (s_glob_elig[i] && s_dsp_uses[i] > 0) {
-                    int32_t go = g_cf.nodes[i].imm;
-                    bool dup = false;
-                    for (uint32_t k = 0; k < elig_distinct && k < 16; k++)
-                        if (seen_off[k] == go) { dup = true; break; }
-                    if (!dup) {
-                        if (elig_distinct < 16) seen_off[elig_distinct] = go;
-                        elig_distinct++;
-                    }
-                }
-            }
-        }
-        if (elig_distinct >= 4 && (end - start) + 8 < INLINE_BUF_CAP &&
-            g_cf.node_count + (end - start) + 8 < MAX_NODES) {
+            int32_t base_glob_imm = obj_bss_win ? (int32_t)g_cf.globals[best_gid].data_off : best_base;
+            s_globals_hoisted = true;
             uint16_t anchor_slot = cf_add_core_slot(core, (FlopSlot){0});
             cf_flop_count(core, 0);
             uint32_t out_cnt = 0;
             uint16_t w_base = inl_emit(&out_cnt, OP_GLOB_ADDR, FLAG_PURE, 0,
-                                       WIRE_NONE, WIRE_NONE, WIRE_NONE, min_off);
+                                       WIRE_NONE, WIRE_NONE, WIRE_NONE, base_glob_imm);
             inl_emit(&out_cnt, OP_FFLOP_WR, 0, 0, w_base, WIRE_NONE, WIRE_NONE, (int32_t)anchor_slot);
             for (uint32_t i = start; i < end; i++) {
                 Node n = g_cf.nodes[i];
@@ -3464,7 +3651,10 @@ static void pass_hoist_global_addrs(IPCore *core) {
                     if ((n.op == OP_MEM_LD || n.op == OP_MEM_ST) &&
                         n.in0 != WIRE_NONE && n.in0 >= start && n.in0 < end &&
                         s_glob_elig[n.in0] && s_dsp_uses[n.in0] > 0) {
-                        n.imm += g_cf.nodes[n.in0].imm - min_off;
+                        int32_t w_coord = obj_bss_win
+                            ? (int32_t)g_cf.globals[cf_opt_glob_id((uint32_t)g_cf.nodes[n.in0].imm)].static_bss_off
+                            : g_cf.nodes[n.in0].imm;
+                        n.imm += w_coord - best_base;
                     }
                     if (n.in0 != WIRE_NONE) n.in0 = s_caller_map[n.in0];
                     if (n.in1 != WIRE_NONE) n.in1 = s_caller_map[n.in1];
@@ -4155,6 +4345,375 @@ static void pass_cfg_peephole(IPCore *core) {
     }
 }
 
+/* ============================================================================
+ * Pass: Scalar Replacement of Aggregates (SROA)
+ * Promotes non-escaping, type-consistent fixed-offset stack slots/fields
+ * into Flip-Flop registers (FlopSlot), eliminating stack frame traffic and
+ * unlocking leaf inlining + frameless returns.
+ * ============================================================================ */
+#define SROA_MAX_BASES  64
+#define SROA_MAX_SLICES 64
+
+static bool pass_sroa(IPCore *core) {
+    if (core->local_mem_bytes == 0 || core->dynamic_stack || core->label_addresses ||
+        core->uses_va_start || core->has_tail_call || (g_cf.cli_flags & CLI_VERILOG)) {
+        return false;
+    }
+    uint32_t start = core->start_node, end = core->end_node;
+    if (end <= start || (end - start) + 32 >= INLINE_BUF_CAP ||
+        g_cf.node_count + (end - start) + 32 >= MAX_NODES) {
+        return false;
+    }
+
+    int32_t bases[SROA_MAX_BASES];
+    uint8_t base_tainted[SROA_MAX_BASES];
+    int n_bases = 0;
+    bool has_stack_addr = false;
+
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || n->op != OP_STACK_ADDR) continue;
+        has_stack_addr = true;
+        if (n->imm < 0) return false;
+        int k = 0;
+        while (k < n_bases && bases[k] != n->imm) k++;
+        if (k == n_bases) {
+            if (n_bases >= SROA_MAX_BASES) return false;
+            bases[n_bases] = n->imm;
+            base_tainted[n_bases] = 0;
+            n_bases++;
+        }
+    }
+    if (!has_stack_addr) return false;
+
+    /* Sort bases ascending so each untainted base owns [bases[b], bases[b+1]). */
+    for (int i = 1; i < n_bases; i++) {
+        int32_t v = bases[i];
+        int j = i - 1;
+        while (j >= 0 && bases[j] > v) {
+            bases[j + 1] = bases[j];
+            j--;
+        }
+        bases[j + 1] = v;
+    }
+
+    /* Any non-direct use of an OP_STACK_ADDR taints that stack base offset. */
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        uint16_t ops[3] = { n->in0, n->in1, n->in2 };
+        for (int k = 0; k < 3; k++) {
+            uint16_t w = ops[k];
+            if (w == WIRE_NONE || w < start || w >= end) continue;
+            const Node *wn = &g_cf.nodes[w];
+            if ((wn->flags & FLAG_DEAD) || wn->op != OP_STACK_ADDR) continue;
+            bool ok = (n->op == OP_MEM_LD || n->op == OP_MEM_ST) &&
+                      k == 0 && w != n->in1 && w != n->in2 &&
+                      n->in1 == WIRE_NONE && n->imm >= 0;
+            if (!ok) {
+                for (int b = 0; b < n_bases; b++) {
+                    if (bases[b] == wn->imm) { base_tainted[b] = 1; break; }
+                }
+            }
+        }
+    }
+
+    typedef struct {
+        int64_t off;
+        uint8_t width;
+        uint8_t mk;
+        uint8_t is_fp;
+        uint8_t is_f32;
+        uint8_t bad;
+        uint8_t promote;
+        uint16_t slot;
+        uint16_t hits;
+    } SroaSlice;
+    SroaSlice slices[SROA_MAX_SLICES];
+    int n_slices = 0;
+
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || (n->op != OP_MEM_LD && n->op != OP_MEM_ST)) continue;
+        if (n->in1 != WIRE_NONE || n->in0 == WIRE_NONE || n->in0 < start || n->in0 >= end) continue;
+        const Node *bn = &g_cf.nodes[n->in0];
+        if ((bn->flags & FLAG_DEAD) || bn->op != OP_STACK_ADDR || n->imm < 0) continue;
+
+        int b_idx = -1;
+        for (int b = 0; b < n_bases; b++) {
+            if (bases[b] == bn->imm) { b_idx = b; break; }
+        }
+        if (b_idx < 0 || base_tainted[b_idx]) continue;
+
+        uint8_t mk = MEM_AUX_KIND(n->aux);
+        uint8_t width = cf_mem_width(mk);
+        int64_t abs_off = (int64_t)bn->imm + (int64_t)n->imm;
+        int64_t next_bound = (b_idx + 1 < n_bases) ? (int64_t)bases[b_idx + 1]
+                                                   : (int64_t)core->local_mem_bytes;
+        if (abs_off < 0 || abs_off + (int64_t)width > next_bound ||
+            abs_off + (int64_t)width > (int64_t)core->local_mem_bytes) {
+            base_tainted[b_idx] = 1;
+            continue;
+        }
+        bool supported = (mk == MEM_I32 || mk == MEM_U32 || mk == MEM_I64 ||
+                          mk == MEM_F32 || mk == MEM_F64);
+        int found = -1;
+        for (int s = 0; s < n_slices; s++) {
+            if (slices[s].off == abs_off && slices[s].width == width && slices[s].mk == mk) {
+                found = s;
+                break;
+            }
+        }
+        if (found >= 0) {
+            if (!supported) slices[found].bad = 1;
+            else slices[found].hits++;
+        } else {
+            if (n_slices >= SROA_MAX_SLICES) return false;
+            SroaSlice *sl = &slices[n_slices++];
+            sl->off     = abs_off;
+            sl->width   = width;
+            sl->mk      = mk;
+            sl->is_fp   = (mk == MEM_F32 || mk == MEM_F64) ? 1 : 0;
+            sl->is_f32  = (mk == MEM_F32) ? 1 : 0;
+            sl->bad     = supported ? 0 : 1;
+            sl->promote = 0;
+            sl->slot    = 0;
+            sl->hits    = 1;
+        }
+    }
+
+    if (n_slices == 0) return false;
+
+    /* Reject any overlapping slices or slices owned by a tainted base. */
+    for (int a = 0; a < n_slices; a++) {
+        for (int b = 0; b < n_bases; b++) {
+            if (!base_tainted[b]) continue;
+            int64_t lo = (int64_t)bases[b];
+            int64_t hi = (b + 1 < n_bases) ? (int64_t)bases[b + 1] : (int64_t)core->local_mem_bytes;
+            if (slices[a].off < hi && lo < slices[a].off + slices[a].width) {
+                slices[a].bad = 1;
+                break;
+            }
+        }
+        for (int c = a + 1; c < n_slices; c++) {
+            if (slices[a].off < slices[c].off + slices[c].width &&
+                slices[c].off < slices[a].off + slices[a].width) {
+                slices[a].bad = 1;
+                slices[c].bad = 1;
+            }
+        }
+    }
+
+    /* Promote hottest clean slices within Flip-Flop budget (<=8 int, <=8 fp). */
+    int promo_int = 0, promo_fp = 0, promoted = 0;
+    while (core->num_locals < MAX_LOCALS) {
+        int best = -1;
+        uint16_t best_hits = 0;
+        for (int s = 0; s < n_slices; s++) {
+            if (slices[s].bad || slices[s].promote) continue;
+            if (slices[s].is_fp ? (promo_fp >= 8) : (promo_int >= 8)) continue;
+            if (slices[s].hits > best_hits) {
+                best_hits = slices[s].hits;
+                best = s;
+            }
+        }
+        if (best < 0) break;
+        SroaSlice *sl = &slices[best];
+        FlopSlot fs = {
+            .is_fp = sl->is_fp, .is_f32 = sl->is_f32, .is_vec = 0,
+            .phys = REG_NONE, .spill_idx = 0
+        };
+        sl->slot = cf_add_core_slot(core, fs);
+        cf_flop_count(core, sl->is_fp);
+        sl->promote = 1;
+        promoted++;
+        if (sl->is_fp) promo_fp++;
+        else promo_int++;
+    }
+    if (promoted == 0) return false;
+
+    /* Rewrite promoted MEM_LD / MEM_ST via s_inl_buf so 32-bit stores can insert SXTW/UXTW cleanly. */
+    uint32_t out_cnt = 0;
+    for (uint32_t i = start; i < end; i++) {
+        Node n = g_cf.nodes[i];
+        if (n.flags & FLAG_DEAD) { s_caller_map[i] = WIRE_NONE; continue; }
+        int match = -1;
+        if ((n.op == OP_MEM_LD || n.op == OP_MEM_ST) &&
+            n.in1 == WIRE_NONE && n.in0 != WIRE_NONE && n.in0 >= start && n.in0 < end &&
+            !(g_cf.nodes[n.in0].flags & FLAG_DEAD) &&
+            g_cf.nodes[n.in0].op == OP_STACK_ADDR && n.imm >= 0) {
+            int64_t abs_off = (int64_t)g_cf.nodes[n.in0].imm + (int64_t)n.imm;
+            uint8_t mk = MEM_AUX_KIND(n.aux);
+            for (int s = 0; s < n_slices; s++) {
+                if (slices[s].promote && slices[s].off == abs_off && slices[s].mk == mk) {
+                    match = s;
+                    break;
+                }
+            }
+        }
+        if (match >= 0) {
+            const SroaSlice *sl = &slices[match];
+            if (out_cnt + 2 >= INLINE_BUF_CAP) return false;
+            if (n.op == OP_MEM_LD) {
+                uint8_t fl = FLAG_PURE | (sl->is_fp ? FLAG_FLOAT : 0u) | (sl->is_f32 ? FLAG_F32 : 0u);
+                s_caller_map[i] = inl_emit(&out_cnt, OP_FFLOP_RD, fl, 0,
+                                           WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)sl->slot);
+            } else {
+                uint16_t vw = s_caller_map[n.in2];
+                if (sl->mk == MEM_I32) {
+                    vw = inl_emit(&out_cnt, OP_SXTW, FLAG_PURE, 0, vw, WIRE_NONE, WIRE_NONE, 0);
+                } else if (sl->mk == MEM_U32) {
+                    vw = inl_emit(&out_cnt, OP_UXTW, FLAG_PURE, 0, vw, WIRE_NONE, WIRE_NONE, 0);
+                }
+                uint8_t wfl = (sl->is_fp ? FLAG_FLOAT : 0u) | (sl->is_f32 ? FLAG_F32 : 0u);
+                s_caller_map[i] = inl_emit(&out_cnt, OP_FFLOP_WR, wfl, 0,
+                                           vw, WIRE_NONE, WIRE_NONE, (int32_t)sl->slot);
+            }
+            continue;
+        }
+        if (out_cnt + 1 >= INLINE_BUF_CAP) return false;
+        if (n.in0 != WIRE_NONE) n.in0 = s_caller_map[n.in0];
+        if (n.in1 != WIRE_NONE) n.in1 = s_caller_map[n.in1];
+        if (n.in2 != WIRE_NONE) n.in2 = s_caller_map[n.in2];
+        n.reg = REG_NONE;
+        s_caller_map[i] = (uint16_t)out_cnt;
+        s_inl_buf[out_cnt++] = n;
+    }
+
+    if (g_cf.node_count + out_cnt >= MAX_NODES) return false;
+    uint32_t base = g_cf.node_count;
+    for (uint32_t k = 0; k < out_cnt; k++) {
+        Node cn = s_inl_buf[k];
+        if (cn.in0 != WIRE_NONE) cn.in0 = (uint16_t)(cn.in0 + base);
+        if (cn.in1 != WIRE_NONE) cn.in1 = (uint16_t)(cn.in1 + base);
+        if (cn.in2 != WIRE_NONE) cn.in2 = (uint16_t)(cn.in2 + base);
+        g_cf.nodes[base + k] = cn;
+    }
+    g_cf.node_count  = base + out_cnt;
+    core->start_node = base;
+    core->end_node   = base + out_cnt;
+    pass_dce(core->start_node, core->end_node);
+
+    bool still_stack = false;
+    for (uint32_t i = core->start_node; i < core->end_node; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) &&
+            (n->op == OP_STACK_ADDR || n->op == OP_ALLOCA || n->op == OP_VA_BASE)) {
+            still_stack = true;
+            break;
+        }
+    }
+    if (!still_stack) core->local_mem_bytes = 0;
+    return true;
+}
+
+static void pass_sibling_tail_calls(IPCore *core, uint32_t cid) {
+    if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64) ||
+        (g_cf.cli_flags & (CLI_VERILOG | CLI_GPU_RUN | CLI_GPU_DUMP))) {
+        return;
+    }
+    if (core->local_mem_bytes != 0 || core->dynamic_stack || core->uses_va_start ||
+        core->label_addresses || cf_core_has_quad_abi(core)) {
+        return;
+    }
+    uint32_t start = core->start_node, end = core->end_node;
+    if (end <= start) return;
+
+    uint32_t pending_args[MAX_CALL_ARGS];
+    uint32_t n_pending = 0;
+    bool changed = false;
+    bool caller_void = (core->ret_type.base == TY_VOID && core->ret_type.ptr_depth == 0);
+    bool caller_fp   = ty_is_float(core->ret_type);
+    bool caller_f32  = ty_is_f32(core->ret_type);
+    uint32_t caller_sz = caller_void ? 0u : cf_type_size(core->ret_type);
+    bool caller_uns  = caller_void ? false : ty_is_unsigned(core->ret_type);
+    uint32_t max_int_reg = (g_cf.target_arch == ARCH_X64) ? 6u : 8u;
+
+    for (uint32_t i = start; i < end; i++) {
+        Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || n->op == OP_NOP) continue;
+        uint8_t op = n->op;
+        if (op == OP_LABEL || op == OP_JMP || op == OP_JMP_IND || is_opt_branch(op)) {
+            n_pending = 0;
+            continue;
+        }
+        if (op == OP_ARG) {
+            if (n_pending < MAX_CALL_ARGS) pending_args[n_pending++] = i;
+            continue;
+        }
+        if (op == OP_EXTERN_CALL || op == OP_CALL_IND || op == OP_CORE_TAIL) {
+            n_pending = 0;
+            continue;
+        }
+        if (op != OP_CORE_CALL) continue;
+
+        uint32_t cur_pending = n_pending;
+        n_pending = 0;
+
+        uint32_t callee_id = (uint32_t)n->imm;
+        if (callee_id == cid || callee_id >= g_cf.core_count) continue;
+        const IPCore *callee = &g_cf.cores[callee_id];
+        if (!callee->is_defined || callee->is_variadic ||
+            cf_preemptible_function(callee) || cf_core_has_quad_abi(callee)) {
+            continue;
+        }
+        if (n->in2 != WIRE_NONE || n->next != 0) continue;
+
+        bool callee_void = (callee->ret_type.base == TY_VOID && callee->ret_type.ptr_depth == 0);
+        if (caller_void != callee_void) continue;
+        if (!caller_void) {
+            if (caller_fp != ty_is_float(callee->ret_type) ||
+                caller_f32 != ty_is_f32(callee->ret_type) ||
+                caller_sz != cf_type_size(callee->ret_type) ||
+                caller_uns != ty_is_unsigned(callee->ret_type)) {
+                continue;
+            }
+        }
+
+        uint32_t ret_idx = i + 1u;
+        while (ret_idx < end &&
+               ((g_cf.nodes[ret_idx].flags & FLAG_DEAD) || g_cf.nodes[ret_idx].op == OP_NOP)) {
+            ret_idx++;
+        }
+        if (ret_idx >= end || g_cf.nodes[ret_idx].op != OP_RET) continue;
+        Node *rn = &g_cf.nodes[ret_idx];
+        if (caller_void) {
+            if (rn->in0 != WIRE_NONE) continue;
+        } else {
+            if (rn->in0 != (uint16_t)i) continue;
+        }
+
+        if (cur_pending != (uint32_t)n->aux) continue;
+        bool regs_ok = true;
+        for (uint32_t a = 0; a < cur_pending; a++) {
+            const Node *an = &g_cf.nodes[pending_args[a]];
+            if (an->next != 0xFFFFu || (an->aux & ARG_QUAD)) { regs_ok = false; break; }
+            uint32_t limit = (an->flags & FLAG_FLOAT) ? 8u : max_int_reg;
+            if ((uint32_t)an->aux >= limit) { regs_ok = false; break; }
+        }
+        if (!regs_ok) continue;
+
+        n->op = OP_CORE_TAIL;
+        rn->in0 = WIRE_NONE;
+        rn->flags |= FLAG_DEAD;
+        changed = true;
+    }
+
+    if (changed) {
+        uint8_t calls = 0;
+        for (uint32_t i = start; i < end; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if (n->flags & FLAG_DEAD) continue;
+            if (n->op == OP_CORE_CALL || n->op == OP_EXTERN_CALL ||
+                n->op == OP_CALL_IND || n->op == OP_TLS_ADDR) {
+                calls = 1;
+                break;
+            }
+        }
+        core->has_calls = calls;
+    }
+}
+
 void cf_opt_netlist(void) {
     g_cf.stat_const_fold  = 0;
     g_cf.stat_dsp_fusions = 0;
@@ -4177,9 +4736,10 @@ void cf_opt_netlist(void) {
         if (trace) pass_ns[slot] += cf_now_ns() - _t0;                \
     } while (0)
 #define OPT_NAME(slot, text) do { pass_names[slot] = (text); } while (0)
-    enum { P_CAS, P_TAIL, P_IFC, P_IDIOM, P_DIV, P_DSP, P_DCE,
+    enum { P_CAS, P_SROA, P_TAIL, P_IFC, P_IDIOM, P_DIV, P_DSP, P_DCE,
            P_INLINE, P_LICM, P_HOIST, P_OUTLINE, P_CFG };
-    OPT_NAME(P_CAS, "const_and_sr"); OPT_NAME(P_TAIL, "tail_accum");
+    OPT_NAME(P_CAS, "const_and_sr"); OPT_NAME(P_SROA, "sroa");
+    OPT_NAME(P_TAIL, "tail_accum");
     OPT_NAME(P_IFC, "if_convert");   OPT_NAME(P_IDIOM, "bit_idioms");
     OPT_NAME(P_DIV, "const_div");    OPT_NAME(P_DSP, "dsp_fusion");
     OPT_NAME(P_DCE, "dce");          OPT_NAME(P_INLINE, "inline");
@@ -4188,12 +4748,22 @@ void cf_opt_netlist(void) {
 
     cf_opt_validate_parallel();
     cf_opt_validate_unrolled();
+    s_globals_hoisted = false;
+    cf_layout_static_bss();
+    cf_compute_global_addr_taken();
 
     /* Round 1: Optimize every core so leaf sizes & dead writes are accurate before inlining */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
         if (!cf_core_has_body(core)) continue;
         OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+        if (!core->label_addresses) {
+            bool sroa_ch = false;
+            OPT_PASS(P_SROA, sroa_ch = pass_sroa(core));
+            if (sroa_ch) {
+                OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+            }
+        }
         if (core->label_addresses) {
             /* Address-taken labels keep their identity and can have indirect
              * predecessors. Restrict these functions to local rewrites. */
@@ -4235,6 +4805,11 @@ void cf_opt_netlist(void) {
             if (inlined) {
                 any_inlined = true;
                 OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+                bool sroa_ch = false;
+                OPT_PASS(P_SROA, sroa_ch = pass_sroa(core));
+                if (sroa_ch) {
+                    OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+                }
                 for (int it = 0; it < 4; it++) {
                     bool conv = false;
                     OPT_PASS(P_IFC, conv = pass_if_convert(core));
@@ -4286,6 +4861,7 @@ void cf_opt_netlist(void) {
         OPT_PASS(P_HOIST, pass_hoist_global_addrs(core));
         OPT_PASS(P_OUTLINE, pass_outline_cold_exits(core));
         OPT_PASS(P_CFG, pass_cfg_peephole(core));
+        pass_sibling_tail_calls(core, c);
     }
 
     if (trace) {

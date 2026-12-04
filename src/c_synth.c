@@ -72,6 +72,8 @@ static uint32_t     s_func_body_count;
 static Node        *s_object_ir;
 static size_t       s_object_ir_used, s_object_ir_capacity;
 static uint32_t     s_object_ir_next, s_object_ir_limit;
+static uint32_t     s_object_batches_loaded;
+static bool         s_object_batch_whole_tu;
 static bool         s_check_span_declarations, s_object_span_mutates_decls;
 
 /* Per-function synthesis state */
@@ -7300,8 +7302,14 @@ static void save_object_ir(FuncBodyInfo *body) {
 void cf_seek_object_batch(uint32_t start) {
     s_object_ir_next = start;
     s_object_ir_limit = 0;
+    s_object_batches_loaded = 0;
+    s_object_batch_whole_tu = false;
 }
 #endif
+
+bool cf_object_batch_is_whole_tu(void) {
+    return !cf_batches_object_ir() || s_object_batch_whole_tu;
+}
 
 bool cf_load_object_batch(void) {
     uint32_t limit = s_object_ir_limit ? s_object_ir_limit : s_func_body_count;
@@ -7329,6 +7337,11 @@ bool cf_load_object_batch(void) {
         }
         g_cf.node_count = end;
     }
+    while (s_object_ir_next < limit && !s_func_bodies[s_object_ir_next].ir_count)
+        s_object_ir_next++;
+    s_object_batch_whole_tu = (s_object_batches_loaded == 0 &&
+                               s_object_ir_next == limit && s_object_ir_limit == 0);
+    s_object_batches_loaded++;
     return true;
 }
 
@@ -7339,8 +7352,9 @@ static void reset_synthesis(void) {
     g_cf.const_count   = 0;
     g_cf.label_count   = 0;
     g_cf.struct_count  = 0;
-    g_cf.global_count  = 0;
-    g_cf.data_used     = 0;
+    g_cf.global_count    = 0;
+    g_cf.data_used       = 0;
+    g_cf.static_bss_size = 0;
     g_cf.extern_count  = 0;
     g_cf.core_count    = 0;
     g_cf.stat_mux_gates  = 0;
@@ -7351,6 +7365,8 @@ static void reset_synthesis(void) {
     s_object_ir_used   = 0;
     s_object_ir_next   = 0;
     s_object_ir_limit  = 0;
+    s_object_batches_loaded = 0;
+    s_object_batch_whole_tu = false;
     s_glob_init_count  = 0;
     s_static_literal_count = 0;
     s_cur_core = NULL;

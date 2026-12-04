@@ -190,8 +190,18 @@ static void macho_global_pointer(void *ctx, const GlobalInit *init) {
     macho_pointer(obj->current, macho_reference(obj, symbol), (uint64_t)symbol.addend);
 }
 
+static void macho_global_static_bss(void *ctx, uint32_t size) {
+    MachObject *obj = ctx;
+    MachSection *bss = &obj->sections[M_BSS];
+    macho_align(bss, 16);
+    macho_define(obj, "", ARM_ASM_LOCAL "cf_static_bss", M_BSS,
+                 (uint32_t)bss->header.size, false, false, VIS_DEFAULT);
+    macho_append(bss, NULL, size);
+}
+
 static const ArmGlobalWriter macho_global_writer = {
     macho_global_begin, macho_global_zeros, macho_global_bytes, macho_global_pointer, NULL,
+    macho_global_static_bss,
 };
 
 static uint32_t macho_min_version(void) {
