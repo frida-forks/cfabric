@@ -900,6 +900,158 @@ static uint64_t bench_kernel(int z) {
     return (uint64_t)(int64_t)(sum * 1000.0);
 }
 """),
+    "Navier-Stokes 3D 24^3": (4, 20, """
+#define NS3_N 24
+#define NS3_S (NS3_N + 2)
+#define NS3_S2 (NS3_S * NS3_S)
+#define NS3_IX(i, j, k) ((i) + NS3_S * (j) + NS3_S2 * (k))
+static void ns3_set_bnd(int b, double *x) {
+    for (int k = 1; k <= NS3_N; k++) {
+        for (int j = 1; j <= NS3_N; j++) {
+            x[NS3_IX(0,         j, k)] = (b == 1) ? -x[NS3_IX(1,     j, k)] : x[NS3_IX(1,     j, k)];
+            x[NS3_IX(NS3_N + 1, j, k)] = (b == 1) ? -x[NS3_IX(NS3_N, j, k)] : x[NS3_IX(NS3_N, j, k)];
+        }
+    }
+    for (int k = 1; k <= NS3_N; k++) {
+        for (int i = 1; i <= NS3_N; i++) {
+            x[NS3_IX(i, 0,         k)] = (b == 2) ? -x[NS3_IX(i, 1,     k)] : x[NS3_IX(i, 1,     k)];
+            x[NS3_IX(i, NS3_N + 1, k)] = (b == 2) ? -x[NS3_IX(i, NS3_N, k)] : x[NS3_IX(i, NS3_N, k)];
+        }
+    }
+    for (int j = 1; j <= NS3_N; j++) {
+        for (int i = 1; i <= NS3_N; i++) {
+            x[NS3_IX(i, j, 0        )] = (b == 3) ? -x[NS3_IX(i, j, 1    )] : x[NS3_IX(i, j, 1    )];
+            x[NS3_IX(i, j, NS3_N + 1)] = (b == 3) ? -x[NS3_IX(i, j, NS3_N)] : x[NS3_IX(i, j, NS3_N)];
+        }
+    }
+}
+static void ns3_lin_solve(int b, double *x, const double *x0, double a, double inv_c) {
+    for (int it = 0; it < 8; it++) {
+        for (int k = 1; k <= NS3_N; k++) {
+            int zoff = k * NS3_S2;
+            for (int j = 1; j <= NS3_N; j++) {
+                int row = zoff + j * NS3_S;
+                for (int i = 1; i <= NS3_N; i++) {
+                    int idx = row + i;
+                    x[idx] = (x0[idx] + a * (x[idx - 1] + x[idx + 1] +
+                                             x[idx - NS3_S] + x[idx + NS3_S] +
+                                             x[idx - NS3_S2] + x[idx + NS3_S2])) * inv_c;
+                }
+            }
+        }
+        ns3_set_bnd(b, x);
+    }
+}
+static void ns3_advect(int b, double *d, const double *d0,
+                       const double *u, const double *v, const double *w, double dt) {
+    double dt0 = dt * (double)NS3_N;
+    double hi  = (double)NS3_N + 0.5;
+    for (int k = 1; k <= NS3_N; k++) {
+        int zoff = k * NS3_S2;
+        for (int j = 1; j <= NS3_N; j++) {
+            int row = zoff + j * NS3_S;
+            for (int i = 1; i <= NS3_N; i++) {
+                int idx = row + i;
+                double x = (double)i - dt0 * u[idx];
+                double y = (double)j - dt0 * v[idx];
+                double z = (double)k - dt0 * w[idx];
+                if (x < 0.5) x = 0.5;
+                if (x > hi)  x = hi;
+                if (y < 0.5) y = 0.5;
+                if (y > hi)  y = hi;
+                if (z < 0.5) z = 0.5;
+                if (z > hi)  z = hi;
+                int i0 = (int)x, i1 = i0 + 1;
+                int j0 = (int)y, j1 = j0 + 1;
+                int k0 = (int)z, k1 = k0 + 1;
+                double s1 = x - (double)i0, s0 = 1.0 - s1;
+                double t1 = y - (double)j0, t0 = 1.0 - t1;
+                double r1 = z - (double)k0, r0 = 1.0 - r1;
+                double c00 = t0 * d0[NS3_IX(i0, j0, k0)] + t1 * d0[NS3_IX(i0, j1, k0)];
+                double c10 = t0 * d0[NS3_IX(i1, j0, k0)] + t1 * d0[NS3_IX(i1, j1, k0)];
+                double c01 = t0 * d0[NS3_IX(i0, j0, k1)] + t1 * d0[NS3_IX(i0, j1, k1)];
+                double c11 = t0 * d0[NS3_IX(i1, j0, k1)] + t1 * d0[NS3_IX(i1, j1, k1)];
+                d[idx] = r0 * (s0 * c00 + s1 * c10) + r1 * (s0 * c01 + s1 * c11);
+            }
+        }
+    }
+    ns3_set_bnd(b, d);
+}
+static void ns3_project(double *u, double *v, double *w, double *p, double *div) {
+    double h = 1.0 / (double)NS3_N;
+    for (int k = 1; k <= NS3_N; k++) {
+        int zoff = k * NS3_S2;
+        for (int j = 1; j <= NS3_N; j++) {
+            int row = zoff + j * NS3_S;
+            for (int i = 1; i <= NS3_N; i++) {
+                int idx = row + i;
+                div[idx] = -0.5 * h * (u[idx + 1] - u[idx - 1] +
+                                       v[idx + NS3_S] - v[idx - NS3_S] +
+                                       w[idx + NS3_S2] - w[idx - NS3_S2]);
+                p[idx] = 0.0;
+            }
+        }
+    }
+    ns3_set_bnd(0, div);
+    ns3_set_bnd(0, p);
+    ns3_lin_solve(0, p, div, 1.0, 1.0 / 6.0);
+    double inv_2h = 0.5 * (double)NS3_N;
+    for (int k = 1; k <= NS3_N; k++) {
+        int zoff = k * NS3_S2;
+        for (int j = 1; j <= NS3_N; j++) {
+            int row = zoff + j * NS3_S;
+            for (int i = 1; i <= NS3_N; i++) {
+                int idx = row + i;
+                u[idx] -= inv_2h * (p[idx + 1] - p[idx - 1]);
+                v[idx] -= inv_2h * (p[idx + NS3_S] - p[idx - NS3_S]);
+                w[idx] -= inv_2h * (p[idx + NS3_S2] - p[idx - NS3_S2]);
+            }
+        }
+    }
+    ns3_set_bnd(1, u);
+    ns3_set_bnd(2, v);
+    ns3_set_bnd(3, w);
+}
+static uint64_t bench_kernel(int z) {
+    int sz = NS3_S * NS3_S * NS3_S;
+    double *u    = (double *)calloc((size_t)sz, sizeof(double));
+    double *v    = (double *)calloc((size_t)sz, sizeof(double));
+    double *w    = (double *)calloc((size_t)sz, sizeof(double));
+    double *u0   = (double *)calloc((size_t)sz, sizeof(double));
+    double *v0   = (double *)calloc((size_t)sz, sizeof(double));
+    double *w0   = (double *)calloc((size_t)sz, sizeof(double));
+    double *dens = (double *)calloc((size_t)sz, sizeof(double));
+    double *d0   = (double *)calloc((size_t)sz, sizeof(double));
+    double dt = 0.1, visc = 0.0001, diff = 0.0001;
+    double a_v = dt * visc * (double)(NS3_N * NS3_N);
+    double a_d = dt * diff * (double)(NS3_N * NS3_N);
+    for (int step = 0; step < 4; step++) {
+        int c = NS3_N / 2;
+        u[NS3_IX(c + (z & 1), c, c)] += 5.0;
+        v[NS3_IX(c, c, c)] += 3.0;
+        w[NS3_IX(c, c, c)] += 2.0;
+        dens[NS3_IX(c, c, c)] += 10.0;
+        for (int k = 0; k < sz; k++) { u0[k] = u[k]; v0[k] = v[k]; w0[k] = w[k]; }
+        ns3_lin_solve(1, u, u0, a_v, 1.0 / (1.0 + 6.0 * a_v));
+        ns3_lin_solve(2, v, v0, a_v, 1.0 / (1.0 + 6.0 * a_v));
+        ns3_lin_solve(3, w, w0, a_v, 1.0 / (1.0 + 6.0 * a_v));
+        ns3_project(u, v, w, u0, v0);
+        for (int k = 0; k < sz; k++) { u0[k] = u[k]; v0[k] = v[k]; w0[k] = w[k]; }
+        ns3_advect(1, u, u0, u0, v0, w0, dt);
+        ns3_advect(2, v, v0, u0, v0, w0, dt);
+        ns3_advect(3, w, w0, u0, v0, w0, dt);
+        ns3_project(u, v, w, u0, v0);
+        for (int k = 0; k < sz; k++) d0[k] = dens[k];
+        ns3_lin_solve(0, dens, d0, a_d, 1.0 / (1.0 + 6.0 * a_d));
+        for (int k = 0; k < sz; k++) d0[k] = dens[k];
+        ns3_advect(0, dens, d0, u, v, w, dt);
+    }
+    double sum = 0.0;
+    for (int k = 0; k < sz; k++) sum += dens[k] + fabs(u[k]) + fabs(v[k]) + fabs(w[k]);
+    free(u); free(v); free(w); free(u0); free(v0); free(w0); free(dens); free(d0);
+    return (uint64_t)(int64_t)(sum * 1000.0);
+}
+"""),
 }
 
 
