@@ -1052,6 +1052,148 @@ static uint64_t bench_kernel(int z) {
     return (uint64_t)(int64_t)(sum * 1000.0);
 }
 """),
+    "World3 Econ Sim (64x200y)": (10, 50, """
+typedef struct {
+    double pop1, pop2, pop3, pop4; /* 4 age cohorts (0-14, 15-44, 45-64, 65+) */
+    double ic, sc;                 /* industrial & service capital */
+    double al, pal, lfert, ui;     /* arable/potential land, fertility, urban-ind land */
+    double nr, ppol;               /* nonrenewable resources, persistent pollution */
+} World3State;
+
+static double w3_tabhl(const double *tbl, int n, double x, double lo, double hi) {
+    if (x <= lo) return tbl[0];
+    if (x >= hi) return tbl[n - 1];
+    double pos = (x - lo) * (double)(n - 1) / (hi - lo);
+    int idx = (int)pos;
+    if (idx >= n - 1) return tbl[n - 1];
+    double frac = pos - (double)idx;
+    return tbl[idx] + frac * (tbl[idx + 1] - tbl[idx]);
+}
+
+static void w3_step(World3State *s, double dt, double nr_init, double tech_eff, double pol_ctrl) {
+    static const double T_FCAOR[11] = {1.0, 0.9, 0.7, 0.5, 0.2, 0.1, 0.05, 0.05, 0.05, 0.05, 0.05};
+    static const double T_LMF[6]    = {0.0, 1.0, 1.2, 1.3, 1.35, 1.4};
+    static const double T_LMHS[6]   = {1.0, 1.1, 1.4, 1.6, 1.7, 1.8};
+    static const double T_LMP[6]    = {1.0, 0.99, 0.97, 0.95, 0.90, 0.85};
+    static const double T_FIE[6]    = {0.0, 0.05, 0.10, 0.15, 0.20, 0.25};
+    static const double T_LYMC[6]   = {1.0, 2.4, 3.8, 4.9, 5.7, 6.2};
+    static const double T_PCRUM[6]  = {0.0, 0.85, 2.6, 4.4, 5.4, 6.2};
+    static const double T_PPGF[6]   = {0.05, 0.2, 0.5, 0.9, 1.3, 1.7};
+    static const double T_AHL[6]    = {1.5, 3.0, 6.0, 12.0, 20.0, 30.0};
+    static const double T_FIOAA[6]  = {0.4, 0.2, 0.1, 0.05, 0.025, 0.025};
+
+    double pop = s->pop1 + s->pop2 + s->pop3 + s->pop4;
+    if (pop < 1.0) pop = 1.0;
+
+    /* 1. Resources & Industrial / Service Output */
+    double nrfr = s->nr / nr_init;
+    if (nrfr < 0.0) nrfr = 0.0;
+    double fcaor = w3_tabhl(T_FCAOR, 11, nrfr, 0.0, 1.0);
+    double io = s->ic * (1.0 - fcaor) * tech_eff / 3.0;
+    double iopc = io / pop;
+    double so = s->sc / 1.0;
+    double sopc = so / pop;
+
+    /* 2. Agriculture & Food */
+    double aiph = (io * w3_tabhl(T_FIOAA, 6, iopc, 0.0, 1000.0)) / (s->al > 1.0 ? s->al : 1.0);
+    double lymc = w3_tabhl(T_LYMC, 6, aiph, 0.0, 200.0);
+    double ppolx = s->ppol / 1.36e8;
+    double ly = 600.0 * (s->lfert / 600.0) * lymc * (1.0 / (1.0 + 0.05 * ppolx));
+    double food = ly * s->al * 0.7;
+    double fpc = food / pop;
+
+    /* 3. Population (Life Expectancy, Fertility, Mortality) */
+    double lmf  = w3_tabhl(T_LMF, 6, fpc / 230.0, 0.0, 5.0);
+    double lmhs = w3_tabhl(T_LMHS, 6, sopc, 0.0, 1000.0);
+    double lmp  = w3_tabhl(T_LMP, 6, ppolx, 0.0, 50.0);
+    double le = 32.0 * lmf * lmhs * lmp;
+    if (le < 15.0) le = 15.0;
+    if (le > 85.0) le = 85.0;
+
+    double m1 = 0.04 * (32.0 / le);
+    double m2 = 0.01 * (32.0 / le);
+    double m3 = 0.02 * (32.0 / le);
+    double m4 = 0.08 * (32.0 / le);
+    double fie = w3_tabhl(T_FIE, 6, iopc, 0.0, 1000.0);
+    double tf = 5.5 * (1.0 - fie) * (le > 40.0 ? 0.85 : 1.0);
+    double births = (tf * s->pop2 * 0.5) / 30.0;
+
+    double mat1 = s->pop1 / 15.0;
+    double mat2 = s->pop2 / 30.0;
+    double mat3 = s->pop3 / 20.0;
+
+    /* 4. Capital Investment & Depreciation */
+    double fioac = 0.43;
+    double fioas = 0.12;
+    double fioaa = w3_tabhl(T_FIOAA, 6, iopc, 0.0, 1000.0);
+    double fioai = 1.0 - fioac - fioas - fioaa;
+    if (fioai < 0.05) fioai = 0.05;
+    double icir = io * fioai;
+    double icdr = s->ic / 14.0;
+    double scir = io * fioas;
+    double scdr = s->sc / 20.0;
+
+    /* 5. Resource Usage & Persistent Pollution */
+    double pcrum = w3_tabhl(T_PCRUM, 6, iopc, 0.0, 1000.0);
+    double nrur = pop * pcrum / tech_eff;
+    double ppg = (io * w3_tabhl(T_PPGF, 6, iopc, 0.0, 1000.0) + s->al * aiph * 0.001) * pol_ctrl;
+    double ahl = w3_tabhl(T_AHL, 6, ppolx, 0.0, 50.0);
+    double ppass = s->ppol / (ahl * 1.4);
+
+    /* 6. Land Development & Fertility */
+    double ldr = (s->pal > 0.0 ? (io * fioaa * 0.001) : 0.0);
+    if (ldr > s->pal * 0.02) ldr = s->pal * 0.02;
+    double ler = s->al * (0.0005 + 0.0002 * ppolx);
+    double lf_deg = s->lfert * (0.001 + 0.002 * ppolx);
+    double lf_reg = (600.0 - s->lfert) / 20.0;
+
+    /* Euler integration */
+    s->pop1 += dt * (births - s->pop1 * m1 - mat1);
+    s->pop2 += dt * (mat1 - s->pop2 * m2 - mat2);
+    s->pop3 += dt * (mat2 - s->pop3 * m3 - mat3);
+    s->pop4 += dt * (mat3 - s->pop4 * m4);
+    s->ic   += dt * (icir - icdr);
+    s->sc   += dt * (scir - scdr);
+    s->al   += dt * (ldr - ler);
+    s->pal  -= dt * ldr;
+    s->lfert += dt * (lf_reg - lf_deg);
+    s->nr   -= dt * nrur;
+    s->ppol += dt * (ppg - ppass);
+    s->ui   += dt * (ler * 0.2);
+
+    if (s->pop1 < 0.0) s->pop1 = 0.0;
+    if (s->pop2 < 0.0) s->pop2 = 0.0;
+    if (s->pop3 < 0.0) s->pop3 = 0.0;
+    if (s->pop4 < 0.0) s->pop4 = 0.0;
+    if (s->ic   < 1.0) s->ic   = 1.0;
+    if (s->sc   < 1.0) s->sc   = 1.0;
+    if (s->al   < 1.0) s->al   = 1.0;
+    if (s->pal  < 0.0) s->pal  = 0.0;
+    if (s->lfert < 10.0) s->lfert = 10.0;
+    if (s->nr   < 0.0) s->nr   = 0.0;
+    if (s->ppol < 0.0) s->ppol = 0.0;
+}
+
+static uint64_t bench_kernel(int z) {
+    double acc = 0.0;
+    for (int sc = 0; sc < 64; sc++) {
+        World3State s;
+        s.pop1 = 6.5e8; s.pop2 = 7.0e8; s.pop3 = 1.9e8; s.pop4 = 6.0e7;
+        s.ic = 2.1e11; s.sc = 1.44e11;
+        s.al = 9.0e8; s.pal = 2.3e9; s.lfert = 600.0; s.ui = 8.2e6;
+        double nr_init  = 1.0e12 * (0.6 + 0.025 * (double)((sc + z) & 31));
+        double tech_eff = 0.85 + 0.01 * (double)(sc & 15);
+        double pol_ctrl = 1.0 - 0.015 * (double)((sc >> 2) & 15);
+        s.nr = nr_init;
+        s.ppol = 2.5e7;
+        for (int step = 0; step < 800; step++) {
+            w3_step(&s, 0.25, nr_init, tech_eff, pol_ctrl);
+        }
+        acc += (s.pop1 + s.pop2 + s.pop3 + s.pop4) * 1e-8 + s.ic * 1e-11 + s.nr * 1e-11 + s.ppol * 1e-8;
+    }
+    return (uint64_t)(int64_t)(acc * 100.0);
+}
+"""),
 }
 
 
