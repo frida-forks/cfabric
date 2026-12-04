@@ -155,6 +155,7 @@ enum CfTargetOs {
 #define CLI_GPU_KERNEL    (1u << 17)  /* emit only the named kernel core */
 #define CLI_GPU_SERIAL_LOOP (1u << 18) /* auto-loop declined the source */
 #define CLI_DENSITY       (1u << 19) /* prefer compact instruction encodings (per-target) */
+#define CLI_HEATMAP       (1u << 20) /* print component & wire heat map summary */
 
 /* ============================================================================
  * Token Struct (16 bytes)
@@ -1102,6 +1103,9 @@ void     cf_synth_program(void);
 uint32_t cf_type_size(CType t);
 uint32_t cf_type_align(CType t);
 void     cf_opt_netlist(void);
+extern uint32_t g_cf_node_heat[MAX_NODES];
+void     cf_compute_core_heat(const IPCore *core);
+void     cf_dump_heatmap(void);
 void     cf_pnr_allocate(int target_arch);
 bool     cf_pnr_is_loop_header(uint32_t label, uint32_t position);
 bool     cf_pnr_arm_int_store_only(uint32_t wire);

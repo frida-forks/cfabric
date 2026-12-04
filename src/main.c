@@ -817,6 +817,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (strcmp(a, "--netlist") == 0)    { g_cf.cli_flags |= CLI_DUMP_NETLIST; continue; }
+        if (strcmp(a, "--heatmap") == 0)    { g_cf.cli_flags |= CLI_HEATMAP;      continue; }
         if (strcmp(a, "--disasm") == 0)     { g_cf.cli_flags |= CLI_DUMP_DISASM;  continue; }
         if (strcmp(a, "--stats") == 0)      { g_cf.cli_flags |= CLI_DUMP_STATS;   continue; }
         if (strcmp(a, "--emit-only") == 0)  { g_cf.cli_flags |= CLI_EMIT_ONLY;    continue; }
@@ -1166,6 +1167,7 @@ int main(int argc, char **argv) {
     cf_set_par_threads(g_cf.par_threads);
 
     if ((g_cf.cli_flags & CLI_DUMP_NETLIST) && !cf_batches_object_ir()) cf_netlist_dump(stderr, NULL);
+    if ((g_cf.cli_flags & CLI_HEATMAP) && !cf_batches_object_ir()) cf_dump_heatmap();
     if ((g_cf.cli_flags & CLI_DUMP_DISASM) && !(g_cf.cli_flags & CLI_VERILOG) &&
         g_cf.target_arch != ARCH_WASM) dump_disasm();
 

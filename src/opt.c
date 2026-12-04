@@ -1642,7 +1642,57 @@ static uint32_t count_core_loops(const IPCore *c) {
     return loops;
 }
 
-static bool core_is_inlinable(uint32_t cid, uint32_t caller_id) {
+static bool is_opt_branch(uint8_t op);
+uint32_t g_cf_node_heat[MAX_NODES];
+
+void cf_compute_core_heat(const IPCore *core) {
+    if (!core || !core->is_defined || core->end_node <= core->start_node) return;
+    uint32_t start = core->start_node, end = core->end_node;
+    for (uint32_t i = start; i < end; i++) {
+        g_cf_node_heat[i] = 1;
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) s_opt_lbl_pos[n->imm] = i;
+    }
+    for (uint32_t back = start; back < end; back++) {
+        const Node *bn = &g_cf.nodes[back];
+        if (bn->flags & FLAG_DEAD) continue;
+        if (bn->op != OP_JMP && !is_opt_branch(bn->op)) continue;
+        uint32_t hdr = s_opt_lbl_pos[bn->imm];
+        if (hdr < start || hdr >= back) continue;
+        for (uint32_t i = hdr; i <= back; i++) {
+            if (g_cf_node_heat[i] < 1000000u) g_cf_node_heat[i] *= 10u;
+        }
+    }
+}
+
+void cf_dump_heatmap(void) {
+    fprintf(stderr, "\n=== CFabric Component & Wire Heat Map ===\n");
+    fprintf(stderr, "%-26s | %5s | %7s | %8s | %9s | %8s\n",
+            "IP Core", "Nodes", "MaxHeat", "HotWires", "HotSpills", "HotCalls");
+    fprintf(stderr, "-----------------------------------------------------------------------------\n");
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        const IPCore *core = &g_cf.cores[c];
+        if (!core->is_defined || core->end_node <= core->start_node) continue;
+        cf_compute_core_heat(core);
+        uint32_t live = 0, max_h = 1, hot_wires = 0, hot_spills = 0, hot_calls = 0;
+        for (uint32_t i = core->start_node; i < core->end_node; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if ((n->flags & FLAG_DEAD) || n->op == OP_NOP) continue;
+            live++;
+            uint32_t h = g_cf_node_heat[i];
+            if (h > max_h) max_h = h;
+            if (h >= 10u) {
+                hot_wires++;
+                if (n->reg == REG_SPILLED) hot_spills++;
+                if (n->op == OP_CORE_CALL || n->op == OP_EXTERN_CALL || n->op == OP_CALL_IND) hot_calls++;
+            }
+        }
+        fprintf(stderr, "%-26s | %5u | %7u | %8u | %9u | %8u\n",
+                core->name, live, max_h, hot_wires, hot_spills, hot_calls);
+    }
+}
+
+static bool core_is_inlinable(uint32_t cid, uint32_t caller_id, uint32_t site_heat) {
     if (cid == caller_id) return false;
     const IPCore *cal = &g_cf.cores[cid];
     if (cf_core_has_quad_abi(cal)) return false;
@@ -1671,6 +1721,7 @@ static bool core_is_inlinable(uint32_t cid, uint32_t caller_id) {
     if (!has_call) {
         if (live <= INLINE_MAX_LEAF_NODES) return true;
         if (live <= INLINE_MAX_SINGLE_LEAF && cs <= 3) return true;
+        if (site_heat >= 10u && cal_loops == 0 && live <= 380 && cs <= 4) return true;
         return false;
     }
     if (g_cf.cli_flags & CLI_VERILOG) return false;
@@ -1692,11 +1743,12 @@ static bool inline_into_core(uint32_t caller_id) {
     if (span >= INLINE_BUF_CAP || g_cf.node_count + span >= MAX_NODES) return false;
 
     /* Quick scan: does caller have any inlinable OP_CORE_CALL? */
+    cf_compute_core_heat(caller);
     bool any_cand = false;
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
         if (!(n->flags & FLAG_DEAD) && n->op == OP_CORE_CALL &&
-            core_is_inlinable((uint32_t)n->imm, caller_id)) {
+            core_is_inlinable((uint32_t)n->imm, caller_id, g_cf_node_heat[i])) {
             any_cand = true;
             break;
         }
@@ -1736,7 +1788,7 @@ static bool inline_into_core(uint32_t caller_id) {
             continue;
         }
 
-        if (n.op == OP_CORE_CALL && core_is_inlinable((uint32_t)n.imm, caller_id)) {
+        if (n.op == OP_CORE_CALL && core_is_inlinable((uint32_t)n.imm, caller_id, g_cf_node_heat[i])) {
             IPCore *cal = &g_cf.cores[n.imm];
             bool has_ret = !(cal->ret_type.base == TY_VOID && cal->ret_type.ptr_depth == 0);
             uint32_t cal_span = cal->end_node - cal->start_node;
