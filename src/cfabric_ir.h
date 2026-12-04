@@ -457,6 +457,9 @@ enum NetOp {
     OP_VMIN,          /* 128-bit lane min (aux=VEC_I32x4/VEC_F32x4/VEC_F64x2) */
     OP_VMAX,          /* 128-bit lane max (aux=VEC_I32x4/VEC_F32x4/VEC_F64x2) */
     OP_VHSUM,         /* horizontal sum of 128-bit in0 (aux=VEC_*) -> scalar */
+    OP_VEXTR,         /* lane imm of 128-bit in0 (aux=VEC_*) -> scalar: dup vD.2d, vN.d[lane] */
+    OP_VINS,          /* copy of 128-bit in0 with lane imm replaced by scalar in1:
+                       * ins vD.d[lane], vS.d[0] (destructive, hence in0 is the base) */
 
     /* Bare-Metal MMIO & CPU Intrinsics */
     OP_PEEK8,

@@ -103,7 +103,7 @@ static const char *ptx_type(uint16_t wire) {
 }
 static bool is_vec_producer(uint8_t op) {
     return op == OP_VLOAD || op == OP_VSPLAT || op == OP_VADD || op == OP_VSUB ||
-           op == OP_VMUL || op == OP_VFMA || op == OP_VBIT;
+           op == OP_VMUL || op == OP_VFMA || op == OP_VBIT || op == OP_VINS;
 }
 static bool is_vec_wire(uint16_t wire) {
     const Node *n = &g_cf.nodes[wire];

@@ -25,9 +25,43 @@ All notable changes to CFabric are recorded here. The format follows
     differential suite matches `clang -O2` on ARM64 and x86-64.
 - The vectoriser is now attempted *before* the small-loop unroller. Previously a
   3-trip loop was always unrolled, so it could never reach a vector template.
+- **Lane extract/insert ops, `OP_VEXTR` and `OP_VINS` (`src/cfabric_ir.h`,
+  `src/bitstream_arm64.c`, `src/bitstream_x64.c`)**. These are the missing half of
+  the SIMD op set: until now a value could be broadcast (`OP_VSPLAT`) and reduced
+  (`OP_VHSUM`), but no op could move a single lane in or out, so an array held in
+  paired vector slots could not serve the non-isomorphic uses that dominate the
+  3-Body inner loop (`px[j] - px[i]`, scalar uses, `printf`).
+  `OP_VEXTR` lowers to `dup vD.2d, vN.d[lane]` and `OP_VINS` to
+  `ins vD.d[lane], vS.d[0]` (plus one `mov vD.16b, vN.16b` when the base cannot be
+  coalesced into the destination); x86-64 uses `movhlps`/`movapd`/`pshufd` to
+  extract and `movsd`/`unpcklpd`/`insertps` to insert. Both encodings were taken
+  from the assembler rather than recalled, and `pnr`/the GPU emitter classify
+  `OP_VINS` as vector-producing (`OP_VEXTR` yields a scalar).
+  No pass emits them yet, so codegen is unchanged: 15/15 benchmarks compile to
+  byte-identical objects before and after.
 
 ### Fixed
 
+- **A spilled vector slot silently produced garbage (`src/bitstream_arm64.c`,
+  `src/pnr.c`)**. `FFLOP_RD`/`FFLOP_WR` for a 128-bit slot emitted a copy only
+  when the slot had a register; on the spill path they emitted **nothing at all**,
+  so the reader consumed whatever happened to be in the copy register. There was
+  no 128-bit spill form to call: `A_LDR_Q`/`A_STR_Q` did not exist, only the
+  64-bit `A_LDR_D`/`A_STR_D`, whose `imm12` scale is 8 rather than 16.
+  - Added `A_LDR_Q`/`A_STR_Q` (`0x3DC00000`/`0x3D800000`) with their own address
+    helper `a_stack_mem_q`/`a_frame_mem_q`, since the shared `a_stack_mem` scales
+    the immediate by 8.
+  - `load_fp_op`/`store_fp_dst` now pick the Q form for any wire produced by a
+    vector op (`arm_op_is_vec`), and the slot spill path uses it too.
+  - `pnr` reserves **two** 8-byte spill units for a 128-bit slot or wire so
+    neighbouring slots cannot overlap (`pnr_op_is_vec`); vector slots and wires no
+    longer share a unit with the next value.
+  - New `CF_NO_VEC_PIN=1` forces every vector slot to spill, which is the only way
+    to reach this path from a test. With it set, the previous build and
+    `clang -O2` **disagree** on `tests/programs/15_simd_autovec.c` (the bug), and
+    this build matches clang exactly. The whole differential suite passes with
+    vector spilling forced on every program: 64/64 (32 ARM64 + 32 x86-64).
+  - Neutral where nothing spills: 15/15 benchmarks byte-identical.
 - **`dst[i] = <float literal>` never vectorised (`src/c_synth.c`)**. V1's fill
   template tested `in_len == 6` for the float-literal and identifier value
   cases, but `arr[i] = 0.0;` is 7 tokens (the semicolon is included in `in_len`),
@@ -36,6 +70,28 @@ All notable changes to CFabric are recorded here. The format follows
   unchanged).
 
 ### Notes
+
+- **Why paired vector slots are not switched on yet, despite the groundwork.**
+  A `double A[3]` could be held as one `vec2` plus one scalar (2 registers
+  instead of 3), which is the only way to fit the 3-Body's 36 loop-carried
+  doubles into the register file (12 pairs + 12 singles = 24). The lane ops now
+  exist and 128-bit spilling is correct, but two structural pieces are still
+  missing and neither is a small edit:
+  - **Pool width.** Vector slots are capped at `ARM_VEC_PIN[4]` (`q4..q7`, i.e. 8
+    doubles). Pairing needs ~12, and `q8..q15` are `d8..d15` - the callee-saved
+    FP slot tier. Taking them is the same trade that was measured and reverted
+    earlier: widening the *scalar* pool by `d24..d30` turned Raytracer from
+    2.10 ms into 5.25 ms because the combinational allocator lost the registers
+    that slots then took. A vector pool has to come out of a unified scalar+vector
+    allocator, not a second pool.
+  - **A value-level vectoriser.** `try_synth_simd_for` matches *memory* access
+    patterns (`dst[i] op= src[i]`) with an induction variable. Slots are
+    register values, so the update loops would need a pass that rewrites
+    slot-to-slot arithmetic, which is a new pass rather than a new template.
+    Pairing without it measures worse: `px[k]` becomes `dup` (same cost as the
+    `ldr` it replaces) while `px[k] = v` becomes `mov` + `ins` (one more
+    instruction than the `str` it replaces), and the win only appears once the
+    2-wide arithmetic absorbs the pair.
 
 - **Why the 3-Body kernel is still 1.33x off `clang -O3`, measured rather than
   assumed.** The kernel's `for (i = 0; i < 3; i++)` bodies hold three statements

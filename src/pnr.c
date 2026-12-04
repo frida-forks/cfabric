@@ -95,6 +95,12 @@ static const uint8_t ARM_FP_PIN[8]      = { 32+8, 32+9, 32+10, 32+11, 32+12, 32+
 static const uint8_t ARM_CALLER_FP[8]   = { 32+16, 32+17, 32+18, 32+19, 32+20, 32+21, 32+22, 32+23 };
 static const uint8_t ARM_LEAF_FP[5]     = { 32+7, 32+6, 32+5, 32+4, 32+3 }; /* pure-leaf non-vec only */
 static const uint8_t ARM_VEC_PIN[4]     = { 32+4, 32+5, 32+6, 32+7 }; /* call-free 128-bit q4..q7 */
+/* 128-bit values need a 16-byte spill slot so the upper lane survives. */
+static bool pnr_op_is_vec(uint8_t op) {
+    return op == OP_VLOAD || op == OP_VSPLAT || op == OP_VADD || op == OP_VSUB ||
+           op == OP_VMUL || op == OP_VFMA || op == OP_VBIT || op == OP_VMIN ||
+           op == OP_VMAX || op == OP_VINS;
+}
 static const uint8_t ARM_FP_COMB[16]    = { 32+16, 32+17, 32+18, 32+19, 32+20, 32+21, 32+22, 32+23,
                                             32+24, 32+25, 32+26, 32+27, 32+28, 32+29, 32+30, 32+31 };
 
@@ -730,7 +736,10 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             if (core->slots[s].phys != REG_SPILLED) continue; /* assigned in 3a */
             if (core->slots[s].is_vec) {
                 bool assigned = false;
-                if (!slot_cross_call[s]) {
+                /* CF_NO_VEC_PIN=1 forces every vector slot to spill, which is the
+                 * only way to exercise the 128-bit spill path from a test. */
+                const bool no_vec_pin = getenv("CF_NO_VEC_PIN") != NULL;
+                if (!slot_cross_call[s] && !no_vec_pin) {
                     for (int k = 0; k < 4; k++) {
                         uint8_t r = ARM_VEC_PIN[k];
                         if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
@@ -741,7 +750,10 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                         }
                     }
                 }
-                if (!assigned) core->slots[s].spill_idx = core->num_extra_flops++;
+                if (!assigned) {
+                    core->slots[s].spill_idx = core->num_extra_flops;
+                    core->num_extra_flops = (uint16_t)(core->num_extra_flops + 2); /* 16 bytes */
+                }
             } else if (core->slots[s].is_fp) {
                 bool assigned = false;
                 if (arm_pure_leaf && !slot_cross_call[s]) {
@@ -1243,7 +1255,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             bool is_vec = false;
             if (n->op == OP_VLOAD || n->op == OP_VADD || n->op == OP_VSUB ||
                 n->op == OP_VMUL || n->op == OP_VFMA || n->op == OP_VSPLAT ||
-                n->op == OP_VBIT || n->op == OP_VMIN || n->op == OP_VMAX)
+                n->op == OP_VBIT || n->op == OP_VMIN || n->op == OP_VMAX ||
+                n->op == OP_VINS)
                 is_vec = true;
             if (!is_vec) {
                 uint8_t abi_cand = REG_NONE;
@@ -1292,7 +1305,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             bool cal_got = false;
             bool is_vec = (n->op == OP_VLOAD || n->op == OP_VADD || n->op == OP_VSUB ||
                            n->op == OP_VMUL || n->op == OP_VFMA || n->op == OP_VSPLAT ||
-                           n->op == OP_VBIT || n->op == OP_VMIN || n->op == OP_VMAX);
+                           n->op == OP_VBIT || n->op == OP_VMIN || n->op == OP_VMAX ||
+                n->op == OP_VINS);
             if (!is_vec && (target_arch == ARCH_ARM64 || target_arch == ARCH_RV64 ||
                             (target_arch == ARCH_X64 && !is_fp))) {
                 const uint8_t *pool = NULL;
@@ -1343,9 +1357,10 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 }
             }
             if (cal_got) continue;
+            const uint16_t sp_need = pnr_op_is_vec(n->op) ? 2u : 1u;
             uint16_t sp_slot = 0;
             bool reused = false;
-            for (uint16_t sp = 0; sp < num_spills && sp < 256u; sp++) {
+            for (uint16_t sp = 0; sp_need == 1u && sp < num_spills && sp < 256u; sp++) {
                 if (spill_free_at[sp] > (int32_t)i) continue;
                 if (i >= main_end) {
                     uint32_t orig = s_cold_origin[i];
@@ -1363,8 +1378,11 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 reused = true;
                 break;
             }
-            if (!reused) sp_slot = num_spills++;
-            if (sp_slot < 256u) spill_free_at[sp_slot] = (int32_t)end_use;
+            if (!reused) { sp_slot = num_spills; num_spills = (uint16_t)(num_spills + sp_need); }
+            if (sp_slot < 256u) {
+                spill_free_at[sp_slot] = (int32_t)end_use;
+                if (sp_need == 2u && sp_slot + 1u < 256u) spill_free_at[sp_slot + 1u] = (int32_t)end_use;
+            }
             n->reg  = REG_SPILLED;
             n->next = sp_slot;
             continue;
@@ -1477,9 +1495,10 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             }
         }
         if (!got) {
+            const uint16_t sp_need = pnr_op_is_vec(n->op) ? 2u : 1u;
             uint16_t sp_slot = 0;
             bool reused = false;
-            for (uint16_t sp = 0; sp < num_spills && sp < 256u; sp++) {
+            for (uint16_t sp = 0; sp_need == 1u && sp < num_spills && sp < 256u; sp++) {
                 if (spill_free_at[sp] > (int32_t)i) continue;
                 if (i >= main_end) {
                     uint32_t orig = s_cold_origin[i];
@@ -1497,8 +1516,11 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 reused = true;
                 break;
             }
-            if (!reused) sp_slot = num_spills++;
-            if (sp_slot < 256u) spill_free_at[sp_slot] = (int32_t)end_use;
+            if (!reused) { sp_slot = num_spills; num_spills = (uint16_t)(num_spills + sp_need); }
+            if (sp_slot < 256u) {
+                spill_free_at[sp_slot] = (int32_t)end_use;
+                if (sp_need == 2u && sp_slot + 1u < 256u) spill_free_at[sp_slot + 1u] = (int32_t)end_use;
+            }
             n->reg  = REG_SPILLED;
             n->next = sp_slot;
         }

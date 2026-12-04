@@ -321,6 +321,10 @@ static void a_sub_imm(uint32_t rd, uint32_t rn, uint32_t imm) {
 #define A_STR_X 0xF9000000u
 #define A_LDR_D 0xFD400000u
 #define A_STR_D 0xFD000000u
+/* 128-bit forms.  imm12 is scaled by 16, not 8, so they need their own
+ * address helper; a spilled vector slot or wire is 16 bytes, never 8. */
+#define A_LDR_Q 0x3DC00000u
+#define A_STR_Q 0x3D800000u
 
 static uint32_t a_frame_base(void) {
     return s_dynamic_stack ? 29u : 31u;
@@ -347,6 +351,31 @@ static void a_stack_mem(uint32_t op, uint32_t reg, uint32_t base, int32_t off) {
     emit32(op | (base << 5) | reg);
 }
 
+/* 128-bit stack access: same shape as a_stack_mem, but imm12 is scaled by 16. */
+static void a_stack_mem_q(uint32_t op, uint32_t reg, uint32_t base, int32_t off) {
+    if (off >= 0 && !(off & 15) && (off >> 4) <= 4095) {
+        op |= (uint32_t)(off >> 4) << 10;
+    } else {
+        a_mov_imm64(16, (uint64_t)(int64_t)off);
+        emit32(0x8B000000u | (16u << 16) | (base << 5) | 16u); /* add x16, base, x16 */
+        base = 16;
+    }
+    emit32(op | (base << 5) | reg);
+}
+
+static void a_frame_mem_q(uint32_t op, uint32_t reg, uint32_t off, uint32_t outgoing) {
+    a_stack_mem_q(op, reg, a_frame_base(), a_frame_offset(off, outgoing));
+}
+
+/* Which values are 128 bits wide.  A spilled vector needs LDR/STR Q (16 bytes)
+ * rather than LDR/STR D (8): the D form silently drops the upper lane, so a
+ * spilled vector slot or wire used to read garbage instead of its own value. */
+static bool arm_op_is_vec(uint8_t op) {
+    return op == OP_VLOAD || op == OP_VSPLAT || op == OP_VADD || op == OP_VSUB ||
+           op == OP_VMUL || op == OP_VFMA || op == OP_VBIT || op == OP_VMIN ||
+           op == OP_VMAX || op == OP_VINS;
+}
+
 static void a_frame_mem(uint32_t op, uint32_t reg, uint32_t off, uint32_t outgoing) {
     a_stack_mem(op, reg, a_frame_base(), a_frame_offset(off, outgoing));
 }
@@ -371,7 +400,9 @@ static uint32_t load_int_op(uint16_t w, uint32_t scratch) {
 static uint32_t load_fp_op(uint16_t w, uint32_t scratch_d) {
     Node *n = &g_cf.nodes[w];
     if (n->reg == REG_SPILLED) {
-        a_frame_mem(A_LDR_D, scratch_d, s_spill_base + (uint32_t)n->next * 8u, 0);
+        uint32_t off = s_spill_base + (uint32_t)n->next * 8u;
+        if (arm_op_is_vec(n->op)) a_frame_mem_q(A_LDR_Q, scratch_d, off, 0);
+        else                      a_frame_mem(A_LDR_D, scratch_d, off, 0);
         return scratch_d;
     }
     return REG_FP_NUM(n->reg);
@@ -393,7 +424,9 @@ static uint32_t dst_fp_reg(const Node *n, uint32_t scratch_d) {
 
 static void store_fp_dst(const Node *n, uint32_t d) {
     if (n->reg == REG_SPILLED) {
-        a_frame_mem(A_STR_D, d, s_spill_base + (uint32_t)n->next * 8u, 0);
+        uint32_t off = s_spill_base + (uint32_t)n->next * 8u;
+        if (arm_op_is_vec(n->op)) a_frame_mem_q(A_STR_Q, d, off, 0);
+        else                      a_frame_mem(A_STR_D, d, off, 0);
     }
 }
 
@@ -1869,6 +1902,7 @@ static void emit_one_core_arm64(IPCore *core) {
             if (core->slots[slot].is_vec) {
                 uint32_t dd = dst_fp_reg(n, 0);
                 if (phys != REG_SPILLED && phys != REG_NONE) a_vmov_reg(dd, REG_FP_NUM(phys));
+                else a_frame_mem_q(A_LDR_Q, dd, s_extra_int_base + (uint32_t)core->slots[slot].spill_idx * 8u, 0);
                 store_fp_dst(n, dd);
             } else if (core->slots[slot].is_fp) {
                 uint32_t dd = dst_fp_reg(n, 0);
@@ -1889,6 +1923,7 @@ static void emit_one_core_arm64(IPCore *core) {
             if (core->slots[slot].is_vec) {
                 uint32_t dn = load_fp_op(n->in0, 0);
                 if (phys != REG_SPILLED && phys != REG_NONE) a_vmov_reg(REG_FP_NUM(phys), dn);
+                else a_frame_mem_q(A_STR_Q, dn, s_extra_int_base + (uint32_t)core->slots[slot].spill_idx * 8u, 0);
             } else if (core->slots[slot].is_fp) {
                 uint32_t dn = load_fp_op(n->in0, 0);
                 if (phys != REG_SPILLED && phys != REG_NONE) a_fmov_reg(REG_FP_NUM(phys), dn, is_f32);
@@ -2651,6 +2686,34 @@ static void emit_one_core_arm64(IPCore *core) {
             uint32_t vd = dst_fp_reg(n, 0);
             uint32_t opc = (n->aux == 0) ? 0x4E201C00u : (n->aux == 1 ? 0x4EA01C00u : 0x6E201C00u);
             emit32(opc | (vm << 16) | (vn << 5) | vd);
+            store_fp_dst(n, vd);
+            break;
+        }
+        case OP_VEXTR: {
+            /* Extract one lane to a scalar d-register.  DUP (element) also zeroes
+             * the upper half, which is harmless: readers use the low 64 bits. */
+            uint32_t dd = dst_fp_reg(n, 0);
+            uint32_t vn = load_fp_op(n->in0, 1);
+            uint32_t lane = (n->aux == VEC_F32x4) ? ((uint32_t)n->imm & 3u)
+                                                  : ((uint32_t)n->imm & 1u);
+            uint32_t imm5 = (n->aux == VEC_F32x4) ? ((lane << 2) | 0x04u)
+                                                  : ((lane << 4) | 0x08u);
+            emit32(0x4E000400u | (imm5 << 16) | (vn << 5) | dd); /* dup vd.2d/4s, vn.d/s[lane] */
+            store_fp_dst(n, dd);
+            break;
+        }
+        case OP_VINS: {
+            /* ins writes a lane of the destination, so the base vector must live in
+             * the destination register first: 1 copy + 1 insert (or 1 if coalesced). */
+            uint32_t vn = load_fp_op(n->in0, 0);
+            uint32_t vs = load_fp_op(n->in1, 1);
+            uint32_t vd = dst_fp_reg(n, 2);
+            if (vd != vn) emit32(0x4EA01C00u | (vn << 16) | (vn << 5) | vd); /* mov vd.16b, vn.16b */
+            uint32_t lane = (n->aux == VEC_F32x4) ? ((uint32_t)n->imm & 3u)
+                                                  : ((uint32_t)n->imm & 1u);
+            uint32_t imm5 = (n->aux == VEC_F32x4) ? ((lane << 2) | 0x04u)
+                                                  : ((lane << 4) | 0x08u);
+            emit32(0x6E000400u | (imm5 << 16) | (vs << 5) | vd); /* ins vd.d/s[lane], vs.d/s[0] */
             store_fp_dst(n, vd);
             break;
         }
