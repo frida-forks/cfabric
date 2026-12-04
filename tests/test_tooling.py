@@ -499,51 +499,6 @@ def test_macho_generated_c(td):
         r = run(cmd, cwd=td)
         if r.returncode:
             print(f"  [FAIL] generated C {cmd}: {r.returncode} {r.stderr}")
-            diag = []
-            if cmd[0] == "./generated":
-                def small(name, body, extra=()):
-                    with open(os.path.join(td, name + ".c"), "w") as f:
-                        f.write(body)
-                    c = subprocess.run([CF, "--grow-buffers", "-c", name + ".c", "-o",
-                                        name + ".o"], cwd=td, capture_output=True,
-                                       text=True, timeout=120)
-                    l = subprocess.run(["cc", "-o", name, name + ".o", *extra], cwd=td,
-                                       capture_output=True, text=True, timeout=120)
-                    r = subprocess.run(["./" + name], cwd=td, capture_output=True,
-                                       text=True, timeout=60)
-                    msg = " ".join((l.stderr or "").split())[:100]
-                    diag.append(f"{name} c={c.returncode} l={l.returncode} "
-                                f"r={r.returncode} {msg}")
-                small("diag-flat", "int main(void) { return 0; }\n")
-                small("diag-loop", "int main(void) { int s = 0; for (int i = 0; i < 10; i++) "
-                                   "s += i; return s == 45 ? 0 : 1; }\n")
-                small("diag-tls", "_Thread_local int shared = 7;\n"
-                                  "int main(void) { shared = 9; return shared == 9 ? 0 : 1; }\n")
-                small("diag-pthread",
-                      "#include <pthread.h>\nstatic void *f(void *p) { return p; }\n"
-                      "int main(void) { pthread_t t; void *r; "
-                      "if (pthread_create(&t, 0, f, 0) || pthread_join(t, &r)) return 1; "
-                      "return r == 0 ? 0 : 2; }\n",
-                      ("-lpthread",))
-                small("diag-atomic",
-                      "int main(void) { unsigned char c = 250; "
-                      "__atomic_add_fetch(&c, 8, 5); __atomic_thread_fence(3); "
-                      "return c == 2 ? 0 : 1; }\n")
-                small("diag-asm",
-                      "static unsigned long m(unsigned long a, unsigned long b) {"
-                      " unsigned long lo, hi; __asm__(\"mul %[lo], %[a], %[b]\\n\\t\""
-                      "\"umulh %[hi], %[a], %[b]\" : [lo] \"=&r\"(lo), [hi] \"=&r\"(hi)"
-                      " : [a] \"r\"(a), [b] \"r\"(b) : \"cc\");"
-                      " return lo == (unsigned long)-2 && hi == 1; }\n"
-                      "int main(void) { return m((unsigned long)-1, 2) ? 0 : 1; }\n")
-                bt = subprocess.run(["lldb", "-b", "-o", "run", "-o", "bt all",
-                                     "-o", "thread list", "-o", "quit", "--", "./generated"],
-                                    cwd=td, capture_output=True, text=True, timeout=180)
-                lines = [l.strip() for l in (bt.stdout + bt.stderr).splitlines()
-                         if "frame #" in l or "stop reason" in l]
-                diag.extend(lines[:14])
-                print("::error title=macho-run-debug::" +
-                      " | ".join(diag).replace("%", "%25")[:4000])
             return False
     print("  [PASS] native assembler labels, weak symbols, TLS and large generated C initializers")
     return True
