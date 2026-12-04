@@ -34,7 +34,18 @@ jobs:
         run: make x64
 
       - name: Full test suite
-        run: make test
+        run: |
+          set -o pipefail
+          if ! make test 2>&1 | tee /tmp/make-test.log; then
+            status=${PIPESTATUS[0]}
+            detail=$(grep -aE "\[FAIL\]|FAILED|Traceback|Error [0-9]" /tmp/make-test.log |
+                     tail -n 8 | tr '\n' '|' | cut -c1-3000 | sed 's/%/%25/g')
+            if [ -z "$detail" ]; then
+              detail=$(tail -n 30 /tmp/make-test.log | tr '\n' '|' | cut -c1-3000 | sed 's/%/%25/g')
+            fi
+            echo "::error title=make test failed::$detail"
+            exit "$status"
+          fi
 
       # Generated-code determinism across a clean rebuild: freeze the netlist,
       # --stats, Verilog and wasm goldens, rebuild everything, and require the
