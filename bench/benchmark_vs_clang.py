@@ -700,6 +700,95 @@ static uint64_t bench_kernel(int z) {
     return ok ? h : 0ULL;
 }
 """),
+    "Floyd-Warshall N=160": (10, 50, """
+static uint64_t bench_kernel(int z) {
+    int n = 160;
+    int32_t *d = (int32_t *)malloc((size_t)(n * n) * sizeof(int32_t));
+    uint32_t rng = 0x9E3779B9u + (uint32_t)z;
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < n; j++) {
+            if (i == j) {
+                d[i * n + j] = 0;
+            } else {
+                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                d[i * n + j] = (rng & 7u) ? (int32_t)((rng % 97u) + 1u) : 1000000;
+            }
+        }
+    }
+    for (int k = 0; k < n; k++) {
+        int32_t *dk = d + k * n;
+        for (int i = 0; i < n; i++) {
+            int32_t *di = d + i * n;
+            int32_t dik = di[k];
+            for (int j = 0; j < n; j++) {
+                int32_t alt = dik + dk[j];
+                if (alt < di[j]) di[j] = alt;
+            }
+        }
+    }
+    uint64_t h = 0;
+    for (int i = 0; i < n * n; i++) h = h * 31ULL + (uint64_t)(uint32_t)d[i];
+    free(d);
+    return h;
+}
+"""),
+    "Bytecode VM (switch)": (10, 50, """
+static int64_t vm_run(const uint8_t *code, int64_t arg) {
+    int64_t stk[64];
+    int64_t locals[8];
+    int sp = 0, pc = 0;
+    for (int i = 0; i < 8; i++) locals[i] = 0;
+    locals[0] = arg;
+    for (;;) {
+        uint8_t op = code[pc++];
+        switch (op) {
+        case 0: return sp > 0 ? stk[sp - 1] : 0; /* HALT */
+        case 1: stk[sp++] = (int64_t)(int8_t)code[pc++]; break; /* PUSH_I8 */
+        case 2: stk[sp++] = locals[code[pc++]]; break; /* LOAD */
+        case 3: locals[code[pc++]] = stk[--sp]; break; /* STORE */
+        case 4: { int64_t b = stk[--sp]; stk[sp - 1] += b; break; } /* ADD */
+        case 5: { int64_t b = stk[--sp]; stk[sp - 1] -= b; break; } /* SUB */
+        case 6: { int64_t b = stk[--sp]; stk[sp - 1] *= b; break; } /* MUL */
+        case 7: { int64_t b = stk[--sp]; stk[sp - 1] ^= b; break; } /* XOR */
+        case 8: { int64_t b = stk[--sp]; stk[sp - 1] &= b; break; } /* AND */
+        case 9: { int64_t a = stk[sp - 1]; stk[sp++] = a; break; } /* DUP */
+        case 10: { /* JNZ rel8 */
+            int8_t off = (int8_t)code[pc++];
+            if (stk[--sp] != 0) pc += off;
+            break;
+        }
+        case 11: { /* JGT rel8 */
+            int8_t off = (int8_t)code[pc++];
+            int64_t b = stk[--sp], a = stk[--sp];
+            if (a > b) pc += off;
+            break;
+        }
+        default: return -1;
+        }
+    }
+}
+static uint64_t bench_kernel(int z) {
+    /* Computes sum_{i=1..N} ((i*3 + 7) ^ (i & 15)) in bytecode */
+    static const uint8_t prog[] = {
+        1, 0, 3, 1,             /* acc = 0 (local 1) */
+        2, 0, 1, 0, 11, 4,      /* loop (pc=4): if local0 > 0 goto body (+4 -> pc=14) */
+        2, 1, 0,                /* return acc */
+        0,                      /* pad */
+        /* body (pc=14): */
+        2, 0, 1, 3, 6, 1, 7, 4, /* t1 = n * 3 + 7 */
+        2, 0, 1, 15, 8, 7,      /* t2 = t1 ^ (n & 15) */
+        2, 1, 4, 3, 1,          /* acc += t2 */
+        2, 0, 1, 1, 5, 3, 0,    /* n -= 1 */
+        2, 0, 10, (uint8_t)-30, /* if n != 0 goto body (pc=44 - 30 = 14) */
+        2, 1, 0                 /* return acc */
+    };
+    int64_t acc = 0;
+    for (int r = 0; r < 6; r++) {
+        acc += vm_run(prog, 25000 + z + r);
+    }
+    return (uint64_t)acc;
+}
+"""),
 }
 
 

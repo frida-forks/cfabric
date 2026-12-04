@@ -2500,7 +2500,7 @@ static void emit_one_core_arm64(IPCore *core) {
             store_fp_dst(n, vd);
             break;
         }
-        case OP_VADD: case OP_VSUB: case OP_VMUL: {
+        case OP_VADD: case OP_VSUB: case OP_VMUL: case OP_VMIN: case OP_VMAX: {
             uint32_t vn = load_fp_op(n->in0, 0);
             uint32_t vm = load_fp_op(n->in1, 1);
             uint32_t vd = dst_fp_reg(n, 0);
@@ -2513,6 +2513,12 @@ static void emit_one_core_arm64(IPCore *core) {
                 opc = (n->aux == VEC_I32x4) ? 0x6EA08400u :
                       (n->aux == VEC_I64x2) ? 0x6EE08400u :
                       (n->aux == VEC_F32x4) ? 0x4EA0D400u : 0x4EE0D400u;
+            } else if (op == OP_VMIN) {
+                opc = (n->aux == VEC_I32x4) ? 0x4EA06C00u :
+                      (n->aux == VEC_F32x4) ? 0x4EA0F400u : 0x4EE0F400u;
+            } else if (op == OP_VMAX) {
+                opc = (n->aux == VEC_I32x4) ? 0x4EA06400u :
+                      (n->aux == VEC_F32x4) ? 0x4E20F400u : 0x4E60F400u;
             } else {
                 opc = (n->aux == VEC_I32x4) ? 0x4EA09C00u :
                       (n->aux == VEC_F32x4) ? 0x6E20DC00u : 0x6E60DC00u;

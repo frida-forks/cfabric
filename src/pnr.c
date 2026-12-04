@@ -1218,7 +1218,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             n->op != OP_LABEL_ADDR) {
             bool is_vec = false;
             if (n->op == OP_VLOAD || n->op == OP_VADD || n->op == OP_VSUB ||
-                n->op == OP_VMUL || n->op == OP_VFMA || n->op == OP_VSPLAT || n->op == OP_VBIT)
+                n->op == OP_VMUL || n->op == OP_VFMA || n->op == OP_VSPLAT ||
+                n->op == OP_VBIT || n->op == OP_VMIN || n->op == OP_VMAX)
                 is_vec = true;
             if (!is_vec) {
                 uint8_t abi_cand = REG_NONE;
@@ -1266,7 +1267,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         if (s_call_pref[end_use] > s_call_pref[i]) {
             bool cal_got = false;
             bool is_vec = (n->op == OP_VLOAD || n->op == OP_VADD || n->op == OP_VSUB ||
-                           n->op == OP_VMUL || n->op == OP_VFMA || n->op == OP_VSPLAT || n->op == OP_VBIT);
+                           n->op == OP_VMUL || n->op == OP_VFMA || n->op == OP_VSPLAT ||
+                           n->op == OP_VBIT || n->op == OP_VMIN || n->op == OP_VMAX);
             if (!is_vec && (target_arch == ARCH_ARM64 || target_arch == ARCH_RV64 ||
                             (target_arch == ARCH_X64 && !is_fp))) {
                 const uint8_t *pool = NULL;

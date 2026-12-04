@@ -5122,6 +5122,165 @@ static bool try_synth_simd_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
     return false;
 }
 
+/* --- V6: 32B/iter SIMD Conditional Min/Max Relaxation ---
+ * Matches:
+ *   1) T tmp = scalar + src[iv]; if (tmp < dst[iv]) dst[iv] = tmp;   (also src[iv]+scalar, >)
+ *   2) if (src[iv] < dst[iv]) dst[iv] = src[iv];                     (also >)
+ * Supports int32_t (VEC_I32x4), float (VEC_F32x4), double (VEC_F64x2). */
+static bool try_synth_simd_minmax_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
+                                      CfStr iv_name, LocalVar *iv_loc,
+                                      bool bound_is_const, int64_t bound_c, LocalVar *bound_loc) {
+    if (g_cf.cli_flags & CLI_VERILOG) return false;
+    if (g_cf.target_arch == ARCH_RV64 || g_cf.target_arch == ARCH_XTENSA ||
+        g_cf.target_arch == ARCH_WASM) return false;
+    if (g_cf.target_arch == ARCH_X64 && (g_cf.cli_flags & CLI_BARE_METAL)) return false;
+    if (s_cur_core->num_locals + 10 >= MAX_LOCALS) return false;
+    uint32_t in_len = (in_e > in_s) ? (in_e - in_s) : 0;
+
+    CfStr dst_name = {0}, src_name = {0}, sc_name = {0};
+    bool has_scalar = false;
+    bool is_max = false;
+    bool matched = false;
+
+    /* Shape 1: T tmp = scalar + src[iv]; if (tmp <| > dst[iv]) dst[iv] = tmp; (26 tokens) */
+    if (in_len == 26 &&
+        g_cf.tokens[in_s + 1].kind == TOK_IDENT &&
+        g_cf.tokens[in_s + 2].kind == TOK_ASSIGN &&
+        g_cf.tokens[in_s + 9].kind == TOK_SEMI &&
+        g_cf.tokens[in_s + 10].kind == TOK_KW_IF &&
+        g_cf.tokens[in_s + 11].kind == TOK_LPAREN) {
+        CfStr tmp_name = tok_name(&g_cf.tokens[in_s + 1]);
+        bool lhs_sc = (g_cf.tokens[in_s + 3].kind == TOK_IDENT &&
+                       g_cf.tokens[in_s + 4].kind == TOK_PLUS &&
+                       tok_is_arr_iv(in_s + 5, iv_name, &src_name));
+        bool rhs_sc = (!lhs_sc && tok_is_arr_iv(in_s + 3, iv_name, &src_name) &&
+                       g_cf.tokens[in_s + 7].kind == TOK_PLUS &&
+                       g_cf.tokens[in_s + 8].kind == TOK_IDENT);
+        if (lhs_sc || rhs_sc) {
+            sc_name = tok_name(&g_cf.tokens[lhs_sc ? (in_s + 3) : (in_s + 8)]);
+            uint16_t cmpk = g_cf.tokens[in_s + 13].kind;
+            CfStr dst2 = {0};
+            if (tok_is_ident_eq(&g_cf.tokens[in_s + 12], tmp_name) &&
+                (cmpk == TOK_LT || cmpk == TOK_GT) &&
+                tok_is_arr_iv(in_s + 14, iv_name, &dst_name) &&
+                g_cf.tokens[in_s + 18].kind == TOK_RPAREN &&
+                tok_is_arr_iv(in_s + 19, iv_name, &dst2) &&
+                cf_str_eq(dst_name, dst2) &&
+                g_cf.tokens[in_s + 23].kind == TOK_ASSIGN &&
+                tok_is_ident_eq(&g_cf.tokens[in_s + 24], tmp_name) &&
+                g_cf.tokens[in_s + 25].kind == TOK_SEMI) {
+                has_scalar = true;
+                is_max = (cmpk == TOK_GT);
+                matched = true;
+            }
+        }
+    }
+    /* Shape 2: if (src[iv] <|> dst[iv]) dst[iv] = src[iv]; (22 tokens) */
+    if (!matched && in_len == 22 &&
+        g_cf.tokens[in_s].kind == TOK_KW_IF &&
+        g_cf.tokens[in_s + 1].kind == TOK_LPAREN &&
+        tok_is_arr_iv(in_s + 2, iv_name, &src_name) &&
+        (g_cf.tokens[in_s + 6].kind == TOK_LT || g_cf.tokens[in_s + 6].kind == TOK_GT) &&
+        tok_is_arr_iv(in_s + 7, iv_name, &dst_name) &&
+        g_cf.tokens[in_s + 11].kind == TOK_RPAREN) {
+        CfStr dst2 = {0}, src2 = {0};
+        if (tok_is_arr_iv(in_s + 12, iv_name, &dst2) && cf_str_eq(dst_name, dst2) &&
+            g_cf.tokens[in_s + 16].kind == TOK_ASSIGN &&
+            tok_is_arr_iv(in_s + 17, iv_name, &src2) && cf_str_eq(src_name, src2) &&
+            g_cf.tokens[in_s + 21].kind == TOK_SEMI) {
+            is_max = (g_cf.tokens[in_s + 6].kind == TOK_GT);
+            matched = true;
+        }
+    }
+    if (!matched) return false;
+
+    SimdArr dst_arr, src_arr;
+    if (!resolve_simd_arr(dst_name, iv_loc, bound_loc, &dst_arr) ||
+        !resolve_simd_arr(src_name, iv_loc, bound_loc, &src_arr)) return false;
+    if (dst_arr.base_ty != src_arr.base_ty) return false;
+    if (dst_arr.base_ty != TY_I32 && dst_arr.base_ty != TY_F32 && dst_arr.base_ty != TY_F64) return false;
+
+    LocalVar *sc_loc = NULL;
+    if (has_scalar) {
+        int si = cf_synth_find_local(sc_name);
+        if (si < 0 || s_locals[si].on_stack || s_locals[si].type.ptr_depth != 0 ||
+            s_locals[si].type.is_array || &s_locals[si] == iv_loc || &s_locals[si] == bound_loc)
+            return false;
+        bool is_fp = (dst_arr.base_ty == TY_F32 || dst_arr.base_ty == TY_F64);
+        if (is_fp != ty_is_float(s_locals[si].type)) return false;
+        sc_loc = &s_locals[si];
+    }
+
+    int step_e = dst_arr.lanes * 2; /* 32 bytes/iter */
+    int d_slot = alloc_temp_int_slot();
+    int s_slot = alloc_temp_int_slot();
+    int e_slot = alloc_temp_int_slot();
+    int v_slot = has_scalar ? alloc_temp_vec_slot() : -1;
+    uint32_t lbl_vec = alloc_label(), lbl_rem_check = alloc_label(), lbl_end = alloc_label();
+
+    uint16_t bw0 = bound_is_const ? emit_const_int(bound_c) : read_flop(bound_loc->slot);
+    uint16_t kst = emit_const_int(step_e - 1);
+    uint16_t lim = emit_node(OP_SUB, FLAG_PURE, 0, bw0, kst, WIRE_NONE, 0);
+    uint16_t iv0 = read_flop(iv_loc->slot);
+    uint16_t c0  = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, iv0, lim, WIRE_NONE, 0);
+    flush_dirty_flops();
+    emit_node(OP_BRZ, 0, 0, c0, WIRE_NONE, WIRE_NONE, (int32_t)lbl_rem_check);
+
+    uint16_t db = emit_simd_arr_base(&dst_arr);
+    uint16_t sb = emit_simd_arr_base(&src_arr);
+    if (!(dst_arr.is_glob && src_arr.is_glob && dst_arr.id != src_arr.id)) {
+        emit_simd_alias_guard(db, sb, 32, lbl_rem_check);
+    }
+    if (has_scalar) {
+        uint16_t sw = coerce_wire(read_flop(sc_loc->slot), sc_loc->type, make_type(dst_arr.base_ty));
+        uint16_t vs = emit_node(OP_VSPLAT, FLAG_PURE | FLAG_FLOAT, dst_arr.vec_kind, sw, WIRE_NONE, WIRE_NONE, 0);
+        emit_node(OP_FFLOP_WR, FLAG_FLOAT, 0, vs, WIRE_NONE, WIRE_NONE, v_slot);
+    }
+    uint16_t siv = emit_simd_scaled_iv(iv0, dst_arr.elem_sh);
+    uint16_t slm = emit_simd_scaled_iv(lim, dst_arr.elem_sh);
+    emit_node(OP_FFLOP_WR, 0, 0, emit_node(OP_ADD, FLAG_PURE, 0, db, siv, WIRE_NONE, 0), WIRE_NONE, WIRE_NONE, d_slot);
+    emit_node(OP_FFLOP_WR, 0, 0, emit_node(OP_ADD, FLAG_PURE, 0, sb, siv, WIRE_NONE, 0), WIRE_NONE, WIRE_NONE, s_slot);
+    emit_node(OP_FFLOP_WR, 0, 0, emit_node(OP_ADD, FLAG_PURE, 0, sb, slm, WIRE_NONE, 0), WIRE_NONE, WIRE_NONE, e_slot);
+    flush_and_invalidate_flops();
+
+    emit_label(lbl_vec);
+    uint16_t dp  = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, d_slot);
+    uint16_t sp  = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, s_slot);
+    uint16_t ep  = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, e_slot);
+    uint16_t v0  = emit_node(OP_VLOAD, FLAG_PURE | FLAG_FLOAT, dst_arr.vec_kind, sp, WIRE_NONE, WIRE_NONE, 0);
+    uint16_t v1  = emit_node(OP_VLOAD, FLAG_PURE | FLAG_FLOAT, dst_arr.vec_kind, sp, WIRE_NONE, WIRE_NONE, 16);
+    if (has_scalar) {
+        uint16_t vs = emit_node(OP_FFLOP_RD, FLAG_PURE | FLAG_FLOAT, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, v_slot);
+        v0 = emit_node(OP_VADD, FLAG_PURE | FLAG_FLOAT, dst_arr.vec_kind, v0, vs, WIRE_NONE, 0);
+        v1 = emit_node(OP_VADD, FLAG_PURE | FLAG_FLOAT, dst_arr.vec_kind, v1, vs, WIRE_NONE, 0);
+    }
+    uint16_t d0  = emit_node(OP_VLOAD, FLAG_PURE | FLAG_FLOAT, dst_arr.vec_kind, dp, WIRE_NONE, WIRE_NONE, 0);
+    uint16_t d1  = emit_node(OP_VLOAD, FLAG_PURE | FLAG_FLOAT, dst_arr.vec_kind, dp, WIRE_NONE, WIRE_NONE, 16);
+    uint8_t  mop = is_max ? OP_VMAX : OP_VMIN;
+    d0 = emit_node(mop, FLAG_PURE | FLAG_FLOAT, dst_arr.vec_kind, v0, d0, WIRE_NONE, 0);
+    d1 = emit_node(mop, FLAG_PURE | FLAG_FLOAT, dst_arr.vec_kind, v1, d1, WIRE_NONE, 0);
+    emit_node(OP_VSTORE, 0, dst_arr.vec_kind, dp, WIRE_NONE, d0, 0);
+    emit_node(OP_VSTORE, 0, dst_arr.vec_kind, dp, WIRE_NONE, d1, 16);
+    uint16_t k32 = emit_const_int(32);
+    uint16_t dpn = emit_node(OP_ADD, FLAG_PURE, 0, dp, k32, WIRE_NONE, 0);
+    uint16_t spn = emit_node(OP_ADD, FLAG_PURE, 0, sp, k32, WIRE_NONE, 0);
+    emit_node(OP_FFLOP_WR, 0, 0, dpn, WIRE_NONE, WIRE_NONE, d_slot);
+    emit_node(OP_FFLOP_WR, 0, 0, spn, WIRE_NONE, WIRE_NONE, s_slot);
+    uint16_t cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, spn, ep, WIRE_NONE, 0);
+    emit_node(OP_BRNZ, 0, 0, cmp, WIRE_NONE, WIRE_NONE, (int32_t)lbl_vec);
+    /* Recover final scalar iv = (spn - sb) >> elem_sh */
+    uint16_t sb2 = emit_simd_arr_base(&src_arr);
+    uint16_t df  = emit_node(OP_SUB, FLAG_PURE, 0, spn, sb2, WIRE_NONE, 0);
+    uint16_t fiv = (dst_arr.elem_sh > 0)
+                 ? emit_node(OP_LSR_IMM, FLAG_PURE, 0, df, WIRE_NONE, WIRE_NONE, dst_arr.elem_sh)
+                 : df;
+    write_flop(iv_loc->slot, fiv);
+    flush_dirty_flops();
+    flush_and_invalidate_flops();
+    emit_simd_tail_loop(body_pos, iv_loc, bound_is_const, bound_c, bound_loc, lbl_rem_check, lbl_end);
+    return true;
+}
+
 static bool expr_has_short_circuit(uint32_t pos, uint16_t end_tok) {
     int depth = 0;
     bool found = false;
@@ -6035,6 +6194,25 @@ static void synth_stmt_value(ExprVal *value) {
                     }
                     emit_label(lbl_end);
 
+                    cf_token_pos = body_end;
+                    s_local_count = prev_locals;
+                    return;
+                }
+            }
+
+            /* Case C0: 128-bit SIMD Conditional Min/Max Relaxation (Floyd-Warshall, DP, clamping) */
+            if (iv_ok && has_branch && !has_ctrl && !has_call &&
+                step_is_const && step_c == 1 && body_len <= 36 &&
+                (bound_is_const || bound_is_var)) {
+                uint32_t in_s = body_pos, in_e = body_end;
+                if (in_e >= in_s + 2 &&
+                    g_cf.tokens[in_s].kind == TOK_LBRACE &&
+                    g_cf.tokens[in_e - 1].kind == TOK_RBRACE) {
+                    in_s++;
+                    in_e--;
+                }
+                if (try_synth_simd_minmax_for(in_s, in_e, body_pos, iv_name, iv_loc,
+                                              bound_is_const, bound_c, bound_loc)) {
                     cf_token_pos = body_end;
                     s_local_count = prev_locals;
                     return;

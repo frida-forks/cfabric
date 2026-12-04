@@ -1995,7 +1995,7 @@ static void emit_one_core_x64(IPCore *core) {
             store_xvec(n, xd);
             break;
         }
-        case OP_VADD: case OP_VSUB: case OP_VMUL: case OP_VBIT: {
+        case OP_VADD: case OP_VSUB: case OP_VMUL: case OP_VBIT: case OP_VMIN: case OP_VMAX: {
             int xn = load_xvec(n->in0, 0);
             int xm = load_xvec(n->in1, 1);
             int xd = dst_xfp(n, 0);
@@ -2006,6 +2006,9 @@ static void emit_one_core_x64(IPCore *core) {
                 eb(0x66); rex(false, xd, 0, xm); eb(0x0F); eb(opc); modrm_rr(xd, xm);
             } else if (op == OP_VMUL && n->aux == VEC_I32x4) {
                 eb(0x66); rex(false, xd, 0, xm); eb(0x0F); eb(0x38); eb(0x40); modrm_rr(xd, xm); /* pmulld */
+            } else if ((op == OP_VMIN || op == OP_VMAX) && n->aux == VEC_I32x4) {
+                uint8_t opc = (op == OP_VMIN) ? 0x39 : 0x3D; /* pminsd / pmaxsd */
+                eb(0x66); rex(false, xd, 0, xm); eb(0x0F); eb(0x38); eb(opc); modrm_rr(xd, xm);
             } else {
                 bool need_66 = (n->aux != VEC_F32x4);
                 uint8_t opc = 0;
@@ -2013,6 +2016,10 @@ static void emit_one_core_x64(IPCore *core) {
                     opc = (n->aux == VEC_I32x4) ? 0xFE : (n->aux == VEC_I64x2 ? 0xD4 : 0x58);
                 } else if (op == OP_VSUB) {
                     opc = (n->aux == VEC_I32x4) ? 0xFA : (n->aux == VEC_I64x2 ? 0xFB : 0x5C);
+                } else if (op == OP_VMIN) {
+                    opc = 0x5D; /* minps / minpd */
+                } else if (op == OP_VMAX) {
+                    opc = 0x5F; /* maxps / maxpd */
                 } else {
                     opc = 0x59; /* mulps / mulpd */
                 }
