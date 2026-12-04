@@ -102,6 +102,42 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Notes
 
+- **The "fourth dimension" (pad 3-element state to 4) was measured and does not
+  pay, because the loops it enables are not where the time goes.** The idea was
+  sound on paper: a `double[3]` splits as one vector pair plus one scalar
+  remainder, so vectorising it saves only 1/3 of the accesses while a padded
+  `double[4]` would split as two whole pairs. The 3-Body is literally a 3D
+  vector, so promoting it to 4D looked like the fix for three earlier failed
+  attempts.
+
+  A padded variant was built by hand (twelve arrays to `[4]`, the padding lane
+  zeroed, the two element-wise update loops widened to 4 trips, and the pair,
+  energy and checksum loops left at 3 so the pad can never reach the result):
+
+  | | instructions | time | checksum |
+  |---|---|---|---|
+  | cfabric, 3-element | 674 | 6.394 ms | 18446744073700711904 |
+  | cfabric, 4-element padded | 714 | **6.390 ms** | 18446744073700711904 |
+  | clang -O3, 3-element | - | 4.787 ms | 18446744073700711904 |
+  | clang -O3, 4-element padded | - | 4.761 ms | 18446744073700711904 |
+
+  Padding costs 6% more instructions, changes the checksum by nothing, and moves
+  the clock by nothing - for clang too, which already vectorises the 3-element
+  form (61 SIMD ops in `bench_kernel`).
+
+  Attribution says why. Deleting the body of `tb_accel` (the `i<j` pair loop with
+  its `sqrt` and `1.0/(r2*sqrt(r2))`) takes 6.398 ms down to **1.743 ms**, so the
+  pair loop is **~73%** of the runtime and the two element-wise update loops that
+  padding and vectorising would actually touch are at most 27%. `tb_accel` is a
+  three-element `sqrt`/divide dependency chain, and it is not pad-able: three
+  bodies is the algorithmic size, not a layout choice. clang agrees - it emits 61
+  SIMD ops in `bench_kernel` and **zero** in `tb_accel`.
+
+  So the 3-Body's 1.34x is dominated by a chain that neither layout padding nor
+  2-wide vectorisation addresses. What is left there is an approximation
+  (`rsqrt`), which the checksum gate forbids, or an instruction scheduler for the
+  dependency chain, which is a different project.
+
 - **Algorithm substitution has no viable first instance in this suite, and P5 is
   closed on evidence.** It was proposed as the only route past ~0.87 geomean,
   on the strength of Floyd-Warshall running 4x faster than clang (0.24x). Reading
