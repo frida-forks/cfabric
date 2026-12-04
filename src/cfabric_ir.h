@@ -846,6 +846,11 @@ static inline bool cf_batches_object_ir(void) {
     return (g_cf.cli_flags & CLI_HOSTED_OBJ) && g_cf.target_arch == ARCH_ARM64 && !g_cf.par_threads;
 }
 
+static inline bool cf_target_gpu(void) {
+    return g_cf.target_arch == ARCH_CUDA || g_cf.target_arch == ARCH_HIP ||
+           g_cf.target_arch == ARCH_METAL;
+}
+
 /* Bulk block memory (OP_MEM_BLOCK) is emitted on the three native codegen
  * paths; the wasm, Verilog and GPU emitters have no case for it and keep the
  * per-element unrolled form. */

@@ -1042,6 +1042,7 @@ int main(int argc, char **argv) {
         prog_arg_start == argc - 2 && strcmp(argv[prog_arg_start], "-o") == 0) {
         out_path = argv[prog_arg_start + 1];
         prog_arg_start = argc;
+        if (gpu_mode) g_cf.cli_flags |= CLI_GPU_DUMP;
     }
     if (link_mode && (g_cf.cli_flags & CLI_HOSTED)) {
         cf_die(0, "--link does not write an object or executable in this mode");
