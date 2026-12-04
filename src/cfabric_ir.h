@@ -474,6 +474,7 @@ enum NetOp {
 
     OP_LABEL_ADDR,    /* void * address of label imm */
     OP_JMP_IND,       /* jump to the address in in0 */
+    OP_SWITCH_TBL,    /* dense jump table: in0 = value, imm = switch_tables index */
     OP_ATOMIC_LD,     /* aux = MemKind, imm = memory order */
     OP_ATOMIC_ST,
     OP_ATOMIC_ADD,    /* return the old value */
@@ -744,6 +745,17 @@ typedef struct {
     char     *str_pool;
     uint32_t str_used;
     uint32_t label_count;
+#define MAX_SWITCH_TABLES  128
+#define MAX_SWITCH_ENTRIES 4096
+    struct {
+        uint32_t entry_offset;
+        uint32_t count;
+        uint32_t default_lbl;
+        int64_t  min_val;
+    } switch_tables[MAX_SWITCH_TABLES];
+    uint32_t switch_labels[MAX_SWITCH_ENTRIES];
+    uint32_t switch_tbl_count;
+    uint32_t switch_lbl_count;
 
     /* Symbol and type table cursors */
     uint32_t  struct_count;

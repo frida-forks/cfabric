@@ -241,7 +241,7 @@ static bool same_fp_val(uint16_t u, uint16_t v, uint32_t bb_start) {
 }
 
 static bool is_barrier_op(uint8_t op) {
-    return op == OP_LABEL || op == OP_JMP || op == OP_JMP_IND || op == OP_BRZ || op == OP_BRNZ ||
+    return op == OP_LABEL || op == OP_JMP || op == OP_JMP_IND || op == OP_SWITCH_TBL || op == OP_BRZ || op == OP_BRNZ ||
            op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP ||
            op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_EXTERN_CALL ||
            op == OP_CALL_IND || op == OP_RET || op == OP_ALLOCA ||
@@ -558,6 +558,12 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
             (n->op == OP_JMP || n->op == OP_BRZ || n->op == OP_BRNZ ||
              n->op == OP_BR_CMP || n->op == OP_BR_CMP_IMM || n->op == OP_BR_FCMP)) {
             s_opt_lbl_uses[n->imm]++;
+        } else if (!(n->flags & FLAG_DEAD) && n->op == OP_SWITCH_TBL) {
+            uint32_t tid = (uint32_t)n->imm;
+            s_opt_lbl_uses[g_cf.switch_tables[tid].default_lbl]++;
+            uint32_t off = g_cf.switch_tables[tid].entry_offset;
+            uint32_t cnt = g_cf.switch_tables[tid].count;
+            for (uint32_t k = 0; k < cnt; k++) s_opt_lbl_uses[g_cf.switch_labels[off + k]]++;
         }
     }
 
@@ -693,7 +699,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
             prev_uncond_term = (op == OP_CORE_TAIL);
             continue;
         }
-        if (op == OP_JMP || op == OP_JMP_IND || op == OP_RET) {
+        if (op == OP_JMP || op == OP_JMP_IND || op == OP_SWITCH_TBL || op == OP_RET) {
             for (int s = 0; s < MAX_LOCALS; s++) flop_const[s] = WIRE_NONE;
             if (op == OP_JMP && s_opt_lbl_uses[n->imm] == 1 && (lc_cnt > 0 || vn_cnt > 0) && n_snaps < DOM_SNAP_MAX) {
                 DomSnap *ds = &snaps[n_snaps++];
@@ -1463,6 +1469,7 @@ static bool is_side_effect_root(uint8_t op) {
     case OP_LABEL:
     case OP_JMP:
     case OP_JMP_IND:
+    case OP_SWITCH_TBL:
     case OP_BRZ:
     case OP_BRNZ:
     case OP_BR_CMP:
@@ -4326,7 +4333,7 @@ static bool pass_tail_accum_loop(uint32_t cid) {
                     br_p = i;
                 } else if (op == OP_LABEL || op == OP_CORE_CALL || op == OP_EXTERN_CALL ||
                            op == OP_CALL_IND || op == OP_MEM_ST || op == OP_FFLOP_WR ||
-                           op == OP_RET || op == OP_JMP || op == OP_JMP_IND || op == OP_BR_FCMP) {
+                           op == OP_RET || op == OP_JMP || op == OP_JMP_IND || op == OP_SWITCH_TBL || op == OP_BR_FCMP) {
                     ok = false;
                 }
             } else if (ret_p == UINT32_MAX) {
@@ -4947,7 +4954,7 @@ static void pass_sibling_tail_calls(IPCore *core, uint32_t cid) {
         Node *n = &g_cf.nodes[i];
         if ((n->flags & FLAG_DEAD) || n->op == OP_NOP) continue;
         uint8_t op = n->op;
-        if (op == OP_LABEL || op == OP_JMP || op == OP_JMP_IND || is_opt_branch(op)) {
+        if (op == OP_LABEL || op == OP_JMP || op == OP_JMP_IND || op == OP_SWITCH_TBL || is_opt_branch(op)) {
             n_pending = 0;
             continue;
         }

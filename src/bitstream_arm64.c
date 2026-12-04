@@ -29,7 +29,8 @@ enum ArmFixKind {
     AFIX_CORE_TAIL26,
     AFIX_CORE_MOV64,
     AFIX_FP_POOL19,
-    AFIX_LBL_MOV64
+    AFIX_LBL_MOV64,
+    AFIX_SWITCH_TBL
 };
 
 typedef struct {
@@ -2191,6 +2192,34 @@ static void emit_one_core_arm64(IPCore *core) {
             emit32(0xD61F0000u | (rn << 5)); /* br xn */
             break;
         }
+        case OP_SWITCH_TBL: {
+            uint32_t tid = (uint32_t)n->imm;
+            uint32_t cnt = g_cf.switch_tables[tid].count;
+            uint32_t def = g_cf.switch_tables[tid].default_lbl;
+            int64_t  min_v = g_cf.switch_tables[tid].min_val;
+            uint32_t rn = load_int_op(n->in0, 16);
+            if (min_v == 0) {
+                if (rn != 16u) a_mov_reg(16u, rn);
+            } else if (min_v > 0 && min_v <= 4095) {
+                emit32(0xD1000010u | (((uint32_t)min_v & 0xFFFu) << 10) | (rn << 5)); /* sub x16, rn, #min_v */
+            } else if (min_v < 0 && -min_v <= 4095) {
+                emit32(0x91000010u | (((uint32_t)(-min_v) & 0xFFFu) << 10) | (rn << 5)); /* add x16, rn, #-min_v */
+            } else {
+                a_mov_imm64(17u, (uint64_t)min_v);
+                emit32(0xCB110010u | (rn << 5)); /* sub x16, rn, x17 */
+            }
+            emit32(0xF100021Fu | ((cnt & 0xFFFu) << 10)); /* cmp x16, #cnt */
+            add_fixup(AFIX_LBL_COND19, def);
+            emit32(0x54000002u);                          /* b.hs def */
+            emit32(0x10000091u);                          /* adr x17, #16 (.Ltbl) */
+            emit32(0xB8B07A30u);                          /* ldrsw x16, [x17, x16, lsl #2] */
+            emit32(0x8B100231u);                          /* add x17, x17, x16 */
+            emit32(0xD61F0220u);                          /* br x17 */
+            add_fixup(AFIX_SWITCH_TBL, tid);
+            for (uint32_t k = 0; k < cnt; k++) emit32(0u);
+            s_flag_wire = -1;
+            break;
+        }
         case OP_BRZ: case OP_BRNZ: {
             if (n->in0 != WIRE_NONE && n->in0 >= core->start_node && s_arm_skip_emit[n->in0]) {
                 const Node *wn = &g_cf.nodes[n->in0];
@@ -2727,6 +2756,17 @@ void cf_arm64_emit_finish(void) {
     /* Patch all forward branches, calls & FP literal pool loads */
     for (uint32_t i = 0; i < s_fix_cnt; i++) {
         uint32_t poff = s_fixups[i].patch_off;
+        if (s_fixups[i].kind == AFIX_SWITCH_TBL) {
+            uint32_t tid = s_fixups[i].target_id;
+            uint32_t off = g_cf.switch_tables[tid].entry_offset;
+            uint32_t cnt = g_cf.switch_tables[tid].count;
+            for (uint32_t k = 0; k < cnt; k++) {
+                uint32_t lbl = g_cf.switch_labels[off + k];
+                int32_t rel = (int32_t)(s_lbl_off[lbl] - poff);
+                memcpy(g_cf.jit_buf + poff + k * 4u, &rel, 4);
+            }
+            continue;
+        }
         if (s_fixups[i].kind == AFIX_CORE_MOV64 || s_fixups[i].kind == AFIX_LBL_MOV64) {
             uint32_t id = s_fixups[i].target_id;
             uint32_t off = s_fixups[i].kind == AFIX_LBL_MOV64 ? s_lbl_off[id] : g_cf.cores[id].jit_offset;

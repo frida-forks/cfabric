@@ -6904,7 +6904,50 @@ static void synth_stmt_value(ExprVal *value) {
         }
 
         if (use_tree) {
-            emit_switch_tree(0, n_cases - 1, value, type, is_unsigned, default_label);
+            bool emitted_tbl = false;
+            if (g_cf.target_arch == ARCH_ARM64 && !(g_cf.cli_flags & CLI_VERILOG) &&
+                !is_unsigned && n_cases >= 6 &&
+                g_cf.switch_tbl_count < MAX_SWITCH_TABLES) {
+                int64_t lo_v = switch_case_plain(s_switch_sorted[0].lo, is_unsigned);
+                int64_t hi_v = switch_case_plain(s_switch_sorted[n_cases - 1].hi, is_unsigned);
+                uint64_t span = (hi_v >= lo_v) ? ((uint64_t)(hi_v - lo_v) + 1ULL) : 0ULL;
+                if (span >= 6ULL && span <= 256ULL &&
+                    g_cf.switch_lbl_count + span <= MAX_SWITCH_ENTRIES) {
+                    uint64_t covered = 0;
+                    for (uint32_t ci = 0; ci < n_cases; ci++) {
+                        int64_t clo = switch_case_plain(s_switch_sorted[ci].lo, is_unsigned);
+                        int64_t chi = switch_case_plain(s_switch_sorted[ci].hi, is_unsigned);
+                        covered += (uint64_t)(chi - clo) + 1ULL;
+                    }
+                    if (covered * 2ULL >= span) {
+                        uint32_t tid = g_cf.switch_tbl_count++;
+                        uint32_t off = g_cf.switch_lbl_count;
+                        g_cf.switch_lbl_count += (uint32_t)span;
+                        g_cf.switch_tables[tid].entry_offset = off;
+                        g_cf.switch_tables[tid].count        = (uint32_t)span;
+                        g_cf.switch_tables[tid].default_lbl  = default_label;
+                        g_cf.switch_tables[tid].min_val      = lo_v;
+                        for (uint32_t k2 = 0; k2 < (uint32_t)span; k2++) {
+                            g_cf.switch_labels[off + k2] = default_label;
+                        }
+                        for (uint32_t ci = 0; ci < n_cases; ci++) {
+                            int64_t clo = switch_case_plain(s_switch_sorted[ci].lo, is_unsigned);
+                            int64_t chi = switch_case_plain(s_switch_sorted[ci].hi, is_unsigned);
+                            for (int64_t v2 = clo; v2 <= chi; v2++) {
+                                g_cf.switch_labels[off + (uint32_t)(v2 - lo_v)] = s_switch_sorted[ci].label;
+                            }
+                        }
+                        flush_dirty_flops();
+                        emit_node(OP_SWITCH_TBL, 0, 0, value, WIRE_NONE, WIRE_NONE, (int32_t)tid);
+                        flush_and_invalidate_flops();
+                        s_cur_core->no_inline = 1;
+                        emitted_tbl = true;
+                    }
+                }
+            }
+            if (!emitted_tbl) {
+                emit_switch_tree(0, n_cases - 1, value, type, is_unsigned, default_label);
+            }
         } else if (case_overflow) {
             /* More cases than the tree table holds: rewind and emit the
              * linear chain from the tokens, exactly as before. Labels and
