@@ -1151,11 +1151,13 @@ static void emit_one_core_arm64(IPCore *core) {
     static uint8_t  s_arm_skip_emit[MAX_NODES];
     static uint16_t s_cinc_cmp[MAX_NODES];
     static uint16_t s_inv_cinc_cmp[MAX_NODES];
+    static uint8_t  s_cmp_flags_only[MAX_NODES];
     for (uint32_t k = core->start_node; k < core->end_node; k++) {
         s_core_wire_uses[k] = 0;
         s_arm_skip_emit[k]  = (k < shrink_skip_end) ? 1 : 0;
         s_cinc_cmp[k]       = WIRE_NONE;
         s_inv_cinc_cmp[k]   = WIRE_NONE;
+        s_cmp_flags_only[k] = 0;
         if (object) s_glob_fold_gid[k] = UINT32_MAX;
     }
     for (uint32_t k = core->start_node; k < core->end_node; k++) {
@@ -1268,6 +1270,43 @@ static void emit_one_core_arm64(IPCore *core) {
                 }
             }
         }
+    }
+    /* Detect OP_CMP/OP_CMP_IMM whose uses all consume live NZCV flags (skip dead cset) */
+    for (uint32_t k = core->start_node; k < core->end_node; k++) {
+        const Node *kn = &g_cf.nodes[k];
+        if ((kn->flags & FLAG_DEAD) || s_arm_skip_emit[k]) continue;
+        if ((kn->op != OP_CMP && kn->op != OP_CMP_IMM) || s_core_wire_uses[k] == 0) continue;
+        uint16_t rem = s_core_wire_uses[k];
+        bool ok = true;
+        for (uint32_t u = k + 1; u < core->end_node && rem > 0; u++) {
+            const Node *un = &g_cf.nodes[u];
+            if ((un->flags & FLAG_DEAD) || un->op == OP_NOP) continue;
+            bool u0 = (un->in0 == k), u1 = (un->in1 == k), u2 = (un->in2 == k);
+            if (u0 || u1 || u2) {
+                uint16_t cnt = (uint16_t)(u0 + u1 + u2);
+                if (s_arm_skip_emit[u] && un->op == OP_XOR) {
+                    rem -= cnt;
+                } else if (un->op == OP_MUX && u2 && !u0 && !u1) {
+                    rem -= cnt;
+                } else if (un->op == OP_ADD && (u0 ^ u1) && !u2 && s_cinc_cmp[u] == WIRE_NONE) {
+                    rem -= cnt;
+                } else {
+                    ok = false; break;
+                }
+                if (rem == 0) break;
+            }
+            if (s_arm_skip_emit[u]) continue;
+            uint8_t uop = un->op;
+            if (uop == OP_LABEL || uop == OP_CMP || uop == OP_CMP_IMM || uop == OP_FCMP ||
+                uop == OP_BR_CMP || uop == OP_BR_CMP_IMM || uop == OP_BR_FCMP ||
+                uop == OP_CORE_CALL || uop == OP_EXTERN_CALL || uop == OP_CALL_IND ||
+                uop == OP_MUX_CMP_IMM || uop == OP_MUX_TST1 || uop == OP_LNOT ||
+                uop == OP_JMP || uop == OP_JMP_IND || uop == OP_RET || uop == OP_CORE_TAIL ||
+                uop == OP_BRZ || uop == OP_BRNZ) {
+                ok = false; break;
+            }
+        }
+        if (ok && rem == 0) s_cmp_flags_only[k] = 1;
     }
 
     /* Pending call arguments bundle (Darwin ARM64 variadic args go on stack) */
@@ -1496,24 +1535,28 @@ static void emit_one_core_arm64(IPCore *core) {
         case OP_CMP: {
             uint32_t rn = load_int_op(n->in0, 8);
             uint32_t rm = load_int_op(n->in1, 16);
-            uint32_t rd = dst_int_reg(n, 8);
             uint32_t cc = arm64_int_cc(n->aux);
             emit32(0xEB00001Fu | (rm << 16) | (rn << 5));
-            emit32(0x9A9F07E0u | ((cc ^ 1u) << 12) | rd);
-            store_int_dst(n, rd);
+            if (!s_cmp_flags_only[i]) {
+                uint32_t rd = dst_int_reg(n, 8);
+                emit32(0x9A9F07E0u | ((cc ^ 1u) << 12) | rd);
+                store_int_dst(n, rd);
+            }
             s_flag_wire = (int32_t)i;
             s_flag_cc   = cc;
             break;
         }
         case OP_CMP_IMM: {
             uint32_t rn = load_int_op(n->in0, 8);
-            uint32_t rd = dst_int_reg(n, 8);
             uint32_t cc = arm64_int_cc(n->aux);
             uint32_t imm = (uint32_t)n->imm;
             if (imm <= 4095u) emit32(0xF100001Fu | (imm << 10) | (rn << 5));
             else              emit32(0xF140001Fu | (((imm >> 12) & 0xFFFu) << 10) | (rn << 5));
-            emit32(0x9A9F07E0u | ((cc ^ 1u) << 12) | rd);
-            store_int_dst(n, rd);
+            if (!s_cmp_flags_only[i]) {
+                uint32_t rd = dst_int_reg(n, 8);
+                emit32(0x9A9F07E0u | ((cc ^ 1u) << 12) | rd);
+                store_int_dst(n, rd);
+            }
             s_flag_wire = (int32_t)i;
             s_flag_cc   = cc;
             break;
