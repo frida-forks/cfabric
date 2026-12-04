@@ -499,6 +499,19 @@ def test_macho_generated_c(td):
         r = run(cmd, cwd=td)
         if r.returncode:
             print(f"  [FAIL] generated C {cmd}: {r.returncode} {r.stderr}")
+            diag = []
+            for src, obj in (("generated.c", "diag-gen.o"), ("strong.c", "diag-strong.o")):
+                c = subprocess.run([CF, "--grow-buffers", "-c", src, "-o", obj],
+                                   cwd=td, capture_output=True, text=True, timeout=120)
+                n = subprocess.run(["nm", "-m", obj], cwd=td,
+                                   capture_output=True, text=True, timeout=120)
+                diag.append(f"{src} rc={c.returncode} " +
+                            " ".join(l.strip() for l in n.stdout.splitlines()
+                                     if "fallback" in l))
+            for tool in (["cc", "--version"], ["ld", "-v"], ["xcodebuild", "-version"]):
+                t = subprocess.run(tool, cwd=td, capture_output=True, text=True, timeout=120)
+                diag.append(" ".join((t.stdout + t.stderr).split())[:120])
+            print("::error title=macho-debug::" + " | ".join(diag).replace("%", "%25"))
             return False
     print("  [PASS] native assembler labels, weak symbols, TLS and large generated C initializers")
     return True
