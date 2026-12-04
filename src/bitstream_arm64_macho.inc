@@ -234,11 +234,15 @@ static int macho_compare_symbol(const void *ap, const void *bp) {
 }
 
 static bool macho_write(FILE *out, MachObject *obj) {
+    /* Mark sections as splittable at symbol boundaries.  Besides enabling
+     * dead-strip, ld64 (observed with ld-1167.5 in Xcode 16.4) only coalesces
+     * a weak definition with a strong one from another object when this flag
+     * is present; matching clang here is what makes weak functions link. */
     struct mach_header_64 header = {
         MH_MAGIC_64, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL, MH_OBJECT, 4,
         sizeof(struct segment_command_64) + M_SECTION_COUNT * sizeof(struct section_64) +
             sizeof(struct build_version_command) + sizeof(struct symtab_command) +
-            sizeof(struct dysymtab_command), 0, 0,
+            sizeof(struct dysymtab_command), MH_SUBSECTIONS_VIA_SYMBOLS, 0,
     };
     uint32_t first = sizeof(header) + header.sizeofcmds;
     struct segment_command_64 segment = {
