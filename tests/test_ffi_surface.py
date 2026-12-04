@@ -52,11 +52,31 @@ def find_in(path, pattern):
         return re.findall(pattern, f.read())
 
 
+# src/c_virtual_headers.c carries a second, target-gated declaration set for
+# --target=x86_64-windows: MSVC's CRT entry points (__acrt_iob_func) and the
+# underscore-prefixed _open/_read/... aliases.  They are intentionally absent
+# from a POSIX host libc, so the target-agnostic textual scan below must not
+# treat them as part of the host facade.
+WINDOWS_HEADER_BEGIN = "static bool cf_pp_inject_windows_header"
+WINDOWS_HEADER_END = "bool cf_pp_inject_virtual_header"
+
+
+def host_header_text():
+    path = os.path.join(ROOT, "src", "c_virtual_headers.c")
+    with open(path) as f:
+        text = f.read()
+    if sys.platform != "win32":
+        start = text.find(WINDOWS_HEADER_BEGIN)
+        end = text.find(WINDOWS_HEADER_END, start + 1)
+        if start >= 0 and end > start:
+            text = text[:start] + text[end:]
+    return text
+
+
 def declared_functions():
-    """Extern declarations from virtual-header strings."""
+    """Extern declarations from the host-facing virtual-header strings."""
     names = {}
-    headers = os.path.join(ROOT, "src", "c_virtual_headers.c")
-    for lit in find_in(headers, r'"extern[^"]*?"'):
+    for lit in re.findall(r'"extern[^"]*?"', host_header_text()):
         # Drop the escaped newline from each C string literal.
         decl = lit.strip('"').replace("\\n", "").strip().rstrip(";")
         # Function prototypes *and* extern variables (stdout, stderr, errno):
