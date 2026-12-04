@@ -55,6 +55,23 @@ All notable changes to CFabric are recorded here. The format follows
   slots (36 doubles -> 12 pairs + 12 singles = 24 registers, which fits the 32
   the file provides), i.e. a vector-slot pool wider than today's
   `ARM_VEC_PIN[4]` and a pairing pass - not a wider scalar step.
+- **Straight-line chunk emission was also tried and also loses.** Instead of a
+  vector loop plus remainder loop, the chunks for a constant trip count can be
+  emitted with no loop control at all (vector chunk, then the exact scalar tail,
+  every access folded to `base + immediate`). Implemented, measured, reverted:
+  the 3-Body step loop went 209 -> 232 instructions and 6.55 -> 7.35 ms even
+  after teaching the ARM64 frame folding to accept `OP_VLOAD`/`OP_VSTORE` bases
+  (232 -> 221), because a 3-element array splits as one pair plus one scalar, so
+  the saving is only 1/3 of the accesses while the element-2 remainder, the
+  `dup` broadcasts (re-done every outer step, since the splat is inside the step
+  loop) and their register pressure are all added. Two of the three components
+  also re-associated into an extra `fadd`.
+  The consistent result across all three attempts is that for 3-element arrays
+  the scalar code is already tight: addressing is folded into the load/store, so
+  each element update is 3 loads + 2 FP ops + 1 store. Halving that needs the
+  values in registers, and pairing them needs lane extract/insert (`OP_VEXTR` /
+  `OP_VINS` do not exist) for the non-isomorphic uses such as `px[j] - px[i]`.
+  That is the remaining work, and it is a feature branch of its own.
 
 ### Fixed
 
