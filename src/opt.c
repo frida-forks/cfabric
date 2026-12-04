@@ -1644,14 +1644,118 @@ static uint32_t count_core_loops(const IPCore *c) {
 
 static bool is_opt_branch(uint8_t op);
 uint32_t g_cf_node_heat[MAX_NODES];
+uint64_t g_cf_pgo_core_counts[MAX_CORES];
+uint64_t g_cf_pgo_lbl_counts[MAX_LABELS];
+char     g_cf_pgo_gen_path[512];
+char     g_cf_pgo_use_path[512];
+
+typedef struct {
+    char     name[64];
+    uint64_t count;
+} PgoCoreEntry;
+
+typedef struct {
+    char     core[64];
+    uint32_t ordinal;
+    uint64_t count;
+} PgoLblEntry;
+
+static PgoCoreEntry s_pgo_cores[MAX_CORES];
+static uint32_t     s_pgo_core_cnt = 0;
+static PgoLblEntry  s_pgo_lbls[MAX_LABELS];
+static uint32_t     s_pgo_lbl_cnt = 0;
+
+void cf_pgo_save(const char *path) {
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "cfabric: warning: cannot write profile '%s'\n", path);
+        return;
+    }
+    fprintf(f, "# CFabric PGO profile v1\n");
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        const IPCore *core = &g_cf.cores[c];
+        if (!core->is_defined || core->end_node <= core->start_node) continue;
+        fprintf(f, "CORE %s %llu\n", core->name, (unsigned long long)g_cf_pgo_core_counts[c]);
+        uint32_t ord = 0;
+        for (uint32_t i = core->start_node; i < core->end_node; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) {
+                uint64_t cnt = (n->imm >= 0 && n->imm < MAX_LABELS) ? g_cf_pgo_lbl_counts[n->imm] : 0;
+                if (cnt > 0) {
+                    fprintf(f, "LBL %s %u %llu\n", core->name, ord, (unsigned long long)cnt);
+                }
+                ord++;
+            }
+        }
+    }
+    fclose(f);
+}
+
+void cf_pgo_load(const char *path) {
+    s_pgo_core_cnt = 0;
+    s_pgo_lbl_cnt  = 0;
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        fprintf(stderr, "cfabric: warning: cannot read profile '%s'\n", path);
+        return;
+    }
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] == '#' || line[0] == '\n') continue;
+        char name[64];
+        unsigned ord = 0;
+        unsigned long long cnt = 0;
+        if (sscanf(line, "CORE %63s %llu", name, &cnt) == 2 && s_pgo_core_cnt < MAX_CORES) {
+            snprintf(s_pgo_cores[s_pgo_core_cnt].name, 64, "%s", name);
+            s_pgo_cores[s_pgo_core_cnt].count = (uint64_t)cnt;
+            s_pgo_core_cnt++;
+        } else if (sscanf(line, "LBL %63s %u %llu", name, &ord, &cnt) == 3 && s_pgo_lbl_cnt < MAX_LABELS) {
+            snprintf(s_pgo_lbls[s_pgo_lbl_cnt].core, 64, "%s", name);
+            s_pgo_lbls[s_pgo_lbl_cnt].ordinal = ord;
+            s_pgo_lbls[s_pgo_lbl_cnt].count = (uint64_t)cnt;
+            s_pgo_lbl_cnt++;
+        }
+    }
+    fclose(f);
+}
+
+static uint32_t pgo_clamp(uint64_t v) {
+    return v > 1000000000ULL ? 1000000000u : (uint32_t)v;
+}
 
 void cf_compute_core_heat(const IPCore *core) {
     if (!core || !core->is_defined || core->end_node <= core->start_node) return;
     uint32_t start = core->start_node, end = core->end_node;
+
+    /* Check if dynamic PGO data exists for this core */
+    uint32_t base_heat = 1u;
+    bool has_pgo = false;
+    for (uint32_t k = 0; k < s_pgo_core_cnt; k++) {
+        if (strcmp(s_pgo_cores[k].name, core->name) == 0) {
+            base_heat = pgo_clamp(s_pgo_cores[k].count > 0 ? s_pgo_cores[k].count : 1ULL);
+            has_pgo = true;
+            break;
+        }
+    }
+
+    uint32_t lbl_ord = 0;
     for (uint32_t i = start; i < end; i++) {
-        g_cf_node_heat[i] = 1;
+        g_cf_node_heat[i] = base_heat;
         const Node *n = &g_cf.nodes[i];
-        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) s_opt_lbl_pos[n->imm] = i;
+        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) {
+            s_opt_lbl_pos[n->imm] = i;
+            if (has_pgo) {
+                for (uint32_t k = 0; k < s_pgo_lbl_cnt; k++) {
+                    if (s_pgo_lbls[k].ordinal == lbl_ord &&
+                        strcmp(s_pgo_lbls[k].core, core->name) == 0) {
+                        uint32_t lh = pgo_clamp(s_pgo_lbls[k].count);
+                        if (lh > g_cf_node_heat[i]) g_cf_node_heat[i] = lh;
+                        break;
+                    }
+                }
+            }
+            lbl_ord++;
+        }
     }
     for (uint32_t back = start; back < end; back++) {
         const Node *bn = &g_cf.nodes[back];
@@ -1659,36 +1763,71 @@ void cf_compute_core_heat(const IPCore *core) {
         if (bn->op != OP_JMP && !is_opt_branch(bn->op)) continue;
         uint32_t hdr = s_opt_lbl_pos[bn->imm];
         if (hdr < start || hdr >= back) continue;
-        for (uint32_t i = hdr; i <= back; i++) {
-            if (g_cf_node_heat[i] < 1000000u) g_cf_node_heat[i] *= 10u;
+        if (has_pgo) {
+            uint32_t lh = g_cf_node_heat[hdr];
+            for (uint32_t i = hdr; i <= back; i++) {
+                if (lh > g_cf_node_heat[i]) g_cf_node_heat[i] = lh;
+            }
+        } else {
+            for (uint32_t i = hdr; i <= back; i++) {
+                if (g_cf_node_heat[i] < 1000000u) g_cf_node_heat[i] *= 10u;
+            }
         }
     }
 }
 
+uint32_t cf_op_latency(uint8_t op) {
+    switch (op) {
+    case OP_FDIV: case OP_FSQRT:
+        return 14u;
+    case OP_SDIV: case OP_UDIV: case OP_SMOD: case OP_UMOD:
+        return 10u;
+    case OP_CORE_CALL: case OP_EXTERN_CALL: case OP_CALL_IND:
+        return 6u;
+    case OP_MEM_LD: case OP_MEM_ST: case OP_VLOAD: case OP_VSTORE:
+        return 4u;
+    case OP_MUL: case OP_FMUL: case OP_FADD: case OP_FSUB:
+    case OP_DSP_MADD: case OP_DSP_MSUB: case OP_DSP_FMADD: case OP_DSP_FMSUB:
+    case OP_VMUL: case OP_VFMA:
+        return 3u;
+    case OP_LABEL: case OP_NOP: case OP_CONST: case OP_ARG:
+        return 0u;
+    default:
+        return 1u;
+    }
+}
+
 void cf_dump_heatmap(void) {
+    uint32_t int_bud = (g_cf.target_arch == ARCH_ARM64) ? 10u :
+                       (g_cf.target_arch == ARCH_RV64)  ? 11u : 5u;
+    uint32_t fp_bud  = (g_cf.target_arch == ARCH_RV64)  ? 12u : 8u;
     fprintf(stderr, "\n=== CFabric Component & Wire Heat Map ===\n");
-    fprintf(stderr, "%-26s | %5s | %7s | %8s | %9s | %8s\n",
-            "IP Core", "Nodes", "MaxHeat", "HotWires", "HotSpills", "HotCalls");
-    fprintf(stderr, "-----------------------------------------------------------------------------\n");
+    fprintf(stderr, "%-26s | %5s | %7s | %10s | %9s | %8s | %s\n",
+            "IP Core", "Nodes", "MaxHeat", "CritCost", "HotSpills", "HotCalls", "RegPressure");
+    fprintf(stderr, "-------------------------------------------------------------------------------------------------\n");
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         const IPCore *core = &g_cf.cores[c];
         if (!core->is_defined || core->end_node <= core->start_node) continue;
         cf_compute_core_heat(core);
-        uint32_t live = 0, max_h = 1, hot_wires = 0, hot_spills = 0, hot_calls = 0;
+        uint32_t live = 0, max_h = 1, hot_spills = 0, hot_calls = 0;
+        uint64_t crit_cost = 0;
         for (uint32_t i = core->start_node; i < core->end_node; i++) {
             const Node *n = &g_cf.nodes[i];
             if ((n->flags & FLAG_DEAD) || n->op == OP_NOP) continue;
             live++;
             uint32_t h = g_cf_node_heat[i];
             if (h > max_h) max_h = h;
+            crit_cost += (uint64_t)h * (uint64_t)cf_op_latency(n->op);
             if (h >= 10u) {
-                hot_wires++;
                 if (n->reg == REG_SPILLED) hot_spills++;
                 if (n->op == OP_CORE_CALL || n->op == OP_EXTERN_CALL || n->op == OP_CALL_IND) hot_calls++;
             }
         }
-        fprintf(stderr, "%-26s | %5u | %7u | %8u | %9u | %8u\n",
-                core->name, live, max_h, hot_wires, hot_spills, hot_calls);
+        char rp[32];
+        snprintf(rp, sizeof(rp), "%u/%ui %u/%uf",
+                 core->num_int_flops, int_bud, core->num_fp_flops, fp_bud);
+        fprintf(stderr, "%-26s | %5u | %7u | %10llu | %9u | %8u | %s\n",
+                core->name, live, max_h, (unsigned long long)crit_cost, hot_spills, hot_calls, rp);
     }
 }
 

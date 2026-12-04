@@ -106,7 +106,8 @@ void cf_netlist_dump(FILE *f, const char *tu_label) {
                 fprintf(f, " core=%s", g_cf.cores[n->imm].name);
             }
             if (g_cf.cli_flags & CLI_HEATMAP) {
-                fprintf(f, " heat=%u", g_cf_node_heat[i]);
+                uint32_t lat = cf_op_latency(n->op);
+                fprintf(f, " heat=%u cost=%u", g_cf_node_heat[i], g_cf_node_heat[i] * lat);
             }
             fprintf(f, "\n");
         }

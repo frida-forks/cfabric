@@ -1316,6 +1316,16 @@ static void emit_one_core_arm64(IPCore *core) {
     int32_t  s_flag_wire  = -1;
     uint32_t s_flag_cc    = 1u; /* NE */
 
+    if (g_cf_pgo_gen_path[0]) {
+        uint32_t cid = (uint32_t)(core - g_cf.cores);
+        if (cid < MAX_CORES) {
+            a_mov_imm64(17u, (uint64_t)(uintptr_t)&g_cf_pgo_core_counts[cid]);
+            emit32(0xF9400230u); /* ldr x16, [x17] */
+            emit32(0x91000610u); /* add x16, x16, #1 */
+            emit32(0xF9000230u); /* str x16, [x17] */
+        }
+    }
+
     for (uint32_t i = core->start_node; i < core->end_node; i++) {
         Node *n = &g_cf.nodes[i];
         if ((n->flags & FLAG_DEAD) || s_arm_skip_emit[i]) continue;
@@ -2182,6 +2192,13 @@ static void emit_one_core_arm64(IPCore *core) {
                 while ((s_off & 15u) != 0) emit32(0xD503201Fu); /* nop */
             }
             s_lbl_off[n->imm] = s_off;
+            if (g_cf_pgo_gen_path[0] && n->imm >= 0 && n->imm < MAX_LABELS &&
+                cf_pnr_is_loop_header((uint32_t)n->imm, i)) {
+                a_mov_imm64(17u, (uint64_t)(uintptr_t)&g_cf_pgo_lbl_counts[n->imm]);
+                emit32(0xF9400230u); /* ldr x16, [x17] */
+                emit32(0x91000610u); /* add x16, x16, #1 */
+                emit32(0xF9000230u); /* str x16, [x17] */
+            }
             break;
         case OP_JMP:
             add_fixup(AFIX_LBL_B26, (uint32_t)n->imm);

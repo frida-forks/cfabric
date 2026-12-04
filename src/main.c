@@ -818,6 +818,14 @@ int main(int argc, char **argv) {
         }
         if (strcmp(a, "--netlist") == 0)    { g_cf.cli_flags |= CLI_DUMP_NETLIST; continue; }
         if (strcmp(a, "--heatmap") == 0)    { g_cf.cli_flags |= CLI_HEATMAP;      continue; }
+        if (strncmp(a, "--profile-gen=", 14) == 0) {
+            snprintf(g_cf_pgo_gen_path, sizeof(g_cf_pgo_gen_path), "%s", a + 14);
+            continue;
+        }
+        if (strncmp(a, "--profile-use=", 14) == 0) {
+            snprintf(g_cf_pgo_use_path, sizeof(g_cf_pgo_use_path), "%s", a + 14);
+            continue;
+        }
         if (strcmp(a, "--disasm") == 0)     { g_cf.cli_flags |= CLI_DUMP_DISASM;  continue; }
         if (strcmp(a, "--stats") == 0)      { g_cf.cli_flags |= CLI_DUMP_STATS;   continue; }
         if (strcmp(a, "--emit-only") == 0)  { g_cf.cli_flags |= CLI_EMIT_ONLY;    continue; }
@@ -1163,6 +1171,11 @@ int main(int argc, char **argv) {
         source = rewritten;
     }
 
+    if (g_cf_pgo_use_path[0]) cf_pgo_load(g_cf_pgo_use_path);
+    if (g_cf_pgo_gen_path[0]) {
+        memset(g_cf_pgo_core_counts, 0, sizeof(g_cf_pgo_core_counts));
+        memset(g_cf_pgo_lbl_counts,  0, sizeof(g_cf_pgo_lbl_counts));
+    }
     cf_compile_pipeline(source);
     cf_set_par_threads(g_cf.par_threads);
 
@@ -1331,6 +1344,7 @@ int main(int argc, char **argv) {
     int rc = entry(p_argc, p_argv_buf);
     int64_t t1 = cf_now_ns();
     g_cf.exec_ns = t1 - t0;
+    if (g_cf_pgo_gen_path[0]) cf_pgo_save(g_cf_pgo_gen_path);
 
     if (g_cf.cli_flags & CLI_DUMP_STATS) {
         fprintf(stderr,
