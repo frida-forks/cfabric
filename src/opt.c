@@ -2935,7 +2935,11 @@ static bool licm_zero_reg_cost(const LicmLoop *loop, int32_t slot) {
             budget--;
             const Node *use = &g_cf.nodes[v];
             if ((use->flags & FLAG_DEAD) || (use->in0 != u && use->in1 != u && use->in2 != u)) continue;
-            if (use->op != OP_ADD) return false;
+            if ((use->op == OP_MEM_LD || use->op == OP_MEM_ST) &&
+                use->in1 == u && use->in0 != u && use->in2 != u) {
+                continue;
+            }
+            if (use->op != OP_ADD && use->op != OP_ADD_IMM) return false;
             bool only_mem = false;
             for (uint32_t m = v + 1; m <= loop->back; m++) {
                 if (!budget) return false;
@@ -3174,7 +3178,7 @@ static bool pass_licm(IPCore *core) {
                     licm_is_inv_leaf(in1n->in0, &loops[inner], core, first_wr, &iop, &ifl, &iimm) &&
                     iop == OP_FFLOP_RD && !(ifl & FLAG_FLOAT)) {
                     inv_w = in1n->in0;
-                    add_k = g_cf.consts[in1n->imm];
+                    add_k = (int64_t)in1n->imm;
                 } else if (licm_is_inv_leaf(n->in1, &loops[inner], core, first_wr, &iop, &ifl, &iimm) &&
                            iop == OP_FFLOP_RD && !(ifl & FLAG_FLOAT)) {
                     inv_w = n->in1;
