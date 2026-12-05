@@ -983,6 +983,60 @@ def test_vector_spill_path(td):
     return ok
 
 
+def test_unroll2_latency_path(td):
+    """The 2x latency unroll must not change results.
+
+    CF_NO_UNROLL2=1 opts out of the long-running call-containing loop unroll.
+    That path exists to overlap sqrt/div latency across iterations, so it is the
+    only thing in the compiler whose whole purpose is to reorder work - and the
+    one thing it must never do is change an answer.
+    """
+    src = os.path.join(td, "unroll2.c")
+    with open(src, "w") as f:
+        f.write(
+            "#include <stdio.h>\n"
+            "static double A[8];\n"
+            "static double f(double x) { return x * 0.5 + 1.0; }\n"
+            "int main(void) {\n"
+            "    for (int i = 0; i < 8; i++) A[i] = 1.0 + (double)i;\n"
+            "    double s = 0.0;\n"
+            "    for (int k = 0; k < 50000; k++) {\n"
+            "        for (int i = 0; i < 8; i++) A[i] = f(A[i]);\n"
+            "        s += A[0] - A[7];\n"
+            "    }\n"
+            "    printf(\"%.6f\\n\", s);\n"
+            "    return 0;\n"
+            "}\n")
+    on_o, off_o = os.path.join(td, "u2_on.o"), os.path.join(td, "u2_off.o")
+    env_on = dict(os.environ)
+    env_on.pop("CF_NO_UNROLL2", None)
+    env_off = dict(os.environ)
+    env_off["CF_NO_UNROLL2"] = "1"
+
+    r1 = subprocess.run([CF, "-c", "-o", on_o, src], capture_output=True, text=True, env=env_on)
+    r2 = subprocess.run([CF, "-c", "-o", off_o, src], capture_output=True, text=True, env=env_off)
+    if r1.returncode != 0 or r2.returncode != 0:
+        print(f"  [FAIL] unroll2 path: compile failed ({(r1.stderr or r2.stderr).strip()[:160]})")
+        return False
+    if open(on_o, "rb").read() == open(off_o, "rb").read():
+        # Fail loudly rather than pass vacuously: if this program stops triggering
+        # the unroll, the test has stopped covering anything.
+        print("  [FAIL] unroll2 path: CF_NO_UNROLL2 changed nothing, so this program "
+              "no longer exercises the 2x unroll")
+        return False
+
+    outs = []
+    for env in (env_on, env_off):
+        r = subprocess.run([CF, src], capture_output=True, text=True, env=env)
+        if r.returncode != 0:
+            print(f"  [FAIL] unroll2 path: run failed rc={r.returncode}")
+            return False
+        outs.append(r.stdout.strip())
+    ok = outs[0] == outs[1] and outs[0] != ""
+    print(f"  [{'PASS' if ok else 'FAIL'}] unroll2 path: unrolled and plain agree on {outs[0]!r}")
+    return ok
+
+
 def main():
     print("\n=== Debug tooling (netlist / stats / wasm names) ===")
     if not os.path.exists(CF):
@@ -1017,6 +1071,8 @@ def main():
         if not test_heatmap_pgo(td):
             fails += 1
         if not test_vector_spill_path(td):
+            fails += 1
+        if not test_unroll2_latency_path(td):
             fails += 1
 
         src = os.path.join(td, "t.c")
