@@ -296,6 +296,8 @@ static inline void rv_fmv(uint32_t fd, uint32_t fs, bool is_f32) {
     emit32(enc_r(f7, fs, fs, 0, fd, 0x53)); /* fsgnj.s/d */
 }
 
+static void rv_popcount(uint32_t rd); /* defined after rv_sp_ld below */
+
 /* Load arbitrary 64-bit integer constant into rd (1-2 insns for int32, 2 insns via pool for int64!) */
 static void rv_mov_imm64(uint32_t rd, uint64_t val) {
     int64_t sv = (int64_t)val;
@@ -318,24 +320,17 @@ static void rv_mov_imm64(uint32_t rd, uint64_t val) {
     emit32(enc_i(0, rd, 3, rd, 0x03)); /* uncompressed: RFIX_POOL_LD patches poff+4 */
 }
 
-static void rv_popcount(uint32_t rd) {
-    rv_srli(RV_T1, rd, 1);
-    rv_mov_imm64(RV_T2, 0x5555555555555555ULL);
-    rv_and(RV_T1, RV_T1, RV_T2);
-    rv_sub(rd, rd, RV_T1);
-    rv_mov_imm64(RV_T2, 0x3333333333333333ULL);
-    rv_srli(RV_T1, rd, 2);
-    rv_and(RV_T1, RV_T1, RV_T2);
-    rv_and(rd, rd, RV_T2);
-    rv_add(rd, rd, RV_T1);
-    rv_srli(RV_T1, rd, 4);
-    rv_add(rd, rd, RV_T1);
-    rv_mov_imm64(RV_T2, 0x0F0F0F0F0F0F0F0FULL);
-    rv_and(rd, rd, RV_T2);
-    rv_mov_imm64(RV_T2, 0x0101010101010101ULL);
-    rv_mul(rd, rd, RV_T2);
-    rv_srli(rd, rd, 56);
-}
+/* SWAR popcount/ctz mask cache state (body of rv_popcount is after the
+ * stack helpers, since it needs rv_sp_ld). */
+#define RV_POP_MASK_SLOTS 4
+static uint32_t s_pop_mask_base;
+static bool     s_pop_mask_active;
+static const uint64_t k_rv_pop_masks[RV_POP_MASK_SLOTS] = {
+    0x5555555555555555ULL, 0x3333333333333333ULL,
+    0x0F0F0F0F0F0F0F0FULL, 0x0101010101010101ULL
+};
+
+static void rv_popcount(uint32_t rd);
 
 /* Load FP constant (f32 or f64) into fd (2 insns via PC-relative pool; +0.0 via fmv.d/w.x zero) */
 static void rv_mov_fp_const(uint32_t fd, uint64_t bits, bool is_f32) {
@@ -412,6 +407,37 @@ static void rv_sp_fsd(uint32_t fs, uint32_t off) {
         rv_add_imm(RV_T0, RV_SP, (int32_t)off, RV_T0);
         rv_fsd(fs, RV_T0, 0);
     }
+}
+
+/* Per-core SWAR mask cache: each OP_POPCNT site loads a mask with 1 ld
+ * instead of an auipc+ld pair (2 insns), saving 4 insns per site. The 4
+ * masks are materialised once in the prologue (see emit_one_core_rv64).
+ * Only active when the core uses OP_POPCNT/OP_CTZ/OP_CLZ without --zbb. */
+static inline void rv_pop_mask_ld(uint32_t rd, unsigned mask_idx) {
+    rv_sp_ld(rd, s_pop_mask_base + mask_idx * 8u);
+}
+
+static void rv_popcount(uint32_t rd) {
+    rv_srli(RV_T1, rd, 1);
+    if (s_pop_mask_active) rv_pop_mask_ld(RV_T2, 0);
+    else rv_mov_imm64(RV_T2, 0x5555555555555555ULL);
+    rv_and(RV_T1, RV_T1, RV_T2);
+    rv_sub(rd, rd, RV_T1);
+    if (s_pop_mask_active) rv_pop_mask_ld(RV_T2, 1);
+    else rv_mov_imm64(RV_T2, 0x3333333333333333ULL);
+    rv_srli(RV_T1, rd, 2);
+    rv_and(RV_T1, RV_T1, RV_T2);
+    rv_and(rd, rd, RV_T2);
+    rv_add(rd, rd, RV_T1);
+    rv_srli(RV_T1, rd, 4);
+    rv_add(rd, rd, RV_T1);
+    if (s_pop_mask_active) rv_pop_mask_ld(RV_T2, 2);
+    else rv_mov_imm64(RV_T2, 0x0F0F0F0F0F0F0F0FULL);
+    rv_and(rd, rd, RV_T2);
+    if (s_pop_mask_active) rv_pop_mask_ld(RV_T2, 3);
+    else rv_mov_imm64(RV_T2, 0x0101010101010101ULL);
+    rv_mul(rd, rd, RV_T2);
+    rv_srli(rd, rd, 56);
 }
 
 /* Operand / Destination Helpers */
@@ -822,6 +848,20 @@ static void emit_one_core_rv64(IPCore *core) {
 
     uint32_t body_bytes = (uint32_t)s_int_saved * 8u + (uint32_t)s_fp_saved * 8u +
                           (uint32_t)core->num_extra_flops * 8u + (uint32_t)core->num_spills * 8u;
+    /* SWAR mask-cache pre-scan: 4 frame slots iff the core uses
+     * OP_POPCNT/OP_CTZ/OP_CLZ without --zbb (see s_pop_mask_active below). */
+    bool need_pop_masks = false;
+    if (!(g_cf.cli_flags & CLI_ZBB)) {
+        for (uint32_t sk = core->start_node; sk < core->end_node; sk++) {
+            const Node *sn = &g_cf.nodes[sk];
+            if (!(sn->flags & FLAG_DEAD) &&
+                (sn->op == OP_POPCNT || sn->op == OP_CTZ || sn->op == OP_CLZ)) {
+                need_pop_masks = true;
+                break;
+            }
+        }
+    }
+    if (need_pop_masks) body_bytes += RV_POP_MASK_SLOTS * 8u;
     body_bytes = (body_bytes + 15u) & ~15u;
     body_bytes = (body_bytes + core->local_mem_bytes + 15u) & ~15u;
 
@@ -833,6 +873,15 @@ static void emit_one_core_rv64(IPCore *core) {
     s_extra_base      = s_fp_save_base  + (uint32_t)s_fp_saved  * 8u;
     s_spill_base      = s_extra_base    + (uint32_t)core->num_extra_flops * 8u;
     s_local_mem_base  = (s_spill_base   + (uint32_t)core->num_spills * 8u + 15u) & ~15u;
+
+    /* SWAR mask cache: 4 frame slots after spills, before locals. Space was
+     * reserved in body_bytes above, so the frame covers it. */
+    s_pop_mask_base   = s_spill_base + (uint32_t)core->num_spills * 8u;
+    s_pop_mask_active = need_pop_masks && !rv_frameless;
+    if (s_pop_mask_active) {
+        s_local_mem_base = s_pop_mask_base + RV_POP_MASK_SLOTS * 8u;
+        s_local_mem_base = (s_local_mem_base + 15u) & ~15u;
+    }
 
     /* The ARM64 backend shipped with a frame 16 bytes too small, because its
      * total was an independent sum of the pieces while each base rounded up to
@@ -865,6 +914,15 @@ static void emit_one_core_rv64(IPCore *core) {
         }
         for (int p = 0; p < s_fp_saved; p++) {
             rv_sp_fsd(RV_FP_PIN[p], s_fp_save_base + (uint32_t)p * 8u);
+        }
+        /* SWAR mask cache: materialise the 4 popcount masks once. Each
+         * rv_mov_imm64 is an auipc+ld pair; every later OP_POPCNT site is
+         * then a single ld. Net: +8 prologue insns, -4 per site. */
+        if (s_pop_mask_active) {
+            for (unsigned m = 0; m < RV_POP_MASK_SLOTS; m++) {
+                rv_mov_imm64(RV_T0, k_rv_pop_masks[m]);
+                rv_sp_sd(RV_T0, s_pop_mask_base + m * 8u);
+            }
         }
     }
 
