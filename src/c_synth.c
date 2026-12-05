@@ -4808,6 +4808,23 @@ static void synth_parallel_sites(void) {
     }
 }
 
+/* Split a two-statement body at the first top-level ';'.  Returns the start of
+ * the second statement, or 0 when the body is not exactly two statements. */
+static uint32_t simd_split_pair2(uint32_t in_s, uint32_t in_e) {
+    int depth = 0;
+    for (uint32_t k = in_s; k < in_e; k++) {
+        uint16_t kind = g_cf.tokens[k].kind;
+        if (kind == TOK_LPAREN || kind == TOK_LBRACE || kind == TOK_LBRACK) depth++;
+        else if (kind == TOK_RPAREN || kind == TOK_RBRACE || kind == TOK_RBRACK) depth--;
+        else if (kind == TOK_SEMI && depth == 0) {
+            if (k + 1 < in_e && g_cf.tokens[in_e - 1].kind == TOK_SEMI)
+                return k + 1;
+            return 0;
+        }
+    }
+    return 0;
+}
+
 static bool try_synth_simd_for_impl(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
                                CfStr iv_name, LocalVar *iv_loc,
                                bool bound_is_const, int64_t bound_c, LocalVar *bound_loc) {
@@ -5197,6 +5214,160 @@ static bool try_synth_simd_for_impl(uint32_t in_s, uint32_t in_e, uint32_t body_
                         uint16_t ab2  = emit_simd_arr_base(&a_arr);
                         uint16_t diff = emit_node(OP_SUB, FLAG_PURE, 0, p0, ab2, WIRE_NONE, 0);
                         write_flop(iv_loc->slot, emit_node(OP_LSR_IMM, FLAG_PURE, a_arr.elem_sh, diff, WIRE_NONE, WIRE_NONE, 0));
+                        flush_dirty_flops();
+                    }
+                    flush_and_invalidate_flops();
+                    emit_simd_tail_loop(body_pos, iv_loc, bound_is_const, bound_c, bound_loc, lbl_rem_check, lbl_end);
+                    return true;
+                }
+            }
+        }
+    }
+
+    /* --- V8: SIMD complex dot accumulation (DFT butterfly shape) -----------
+     * Matches a PAIR of scalar accumulations sharing one loaded element pair:
+     *
+     *   sr += A[iv] * x - B[iv] * y;    (16 tokens)
+     *   si += A[iv] * y + B[iv] * x;
+     *
+     * x, y are loop-invariant scalars (splat once); A, B same-type FP arrays.
+     * Matched TOGETHER so the (A,B) pair loads once: two accumulators, two
+     * VFMA per lane per chunk, same 32-byte skeleton as V5.
+     *
+     * NOTE: an array-factor variant (x/y as same-iv arrays, for fissioned
+     * twiddle tables) was implemented and measured: 1.29ms vs 1.16ms scalar
+     * per-iter on the DFT accumulation loop. The 4-load form has no ALU
+     * advantage over scalar once pointer traffic is counted. Removed. */
+    if (bound_is_const && in_len == 32) {
+        uint32_t s2 = simd_split_pair2(in_s, in_e);
+        if (s2 == in_s + 16 &&
+            g_cf.tokens[in_s].kind == TOK_IDENT &&
+            g_cf.tokens[in_s + 1].kind == TOK_PLUSEQ &&
+            g_cf.tokens[s2].kind == TOK_IDENT &&
+            g_cf.tokens[s2 + 1].kind == TOK_PLUSEQ &&
+            tok_is_arr_iv(in_s + 2, iv_name, &n0) &&
+            g_cf.tokens[in_s + 6].kind == TOK_STAR &&
+            g_cf.tokens[in_s + 7].kind == TOK_IDENT &&
+            g_cf.tokens[in_s + 8].kind == TOK_MINUS &&
+            tok_is_arr_iv(in_s + 9, iv_name, &n1) &&
+            g_cf.tokens[in_s + 13].kind == TOK_STAR &&
+            g_cf.tokens[in_s + 14].kind == TOK_IDENT &&
+            g_cf.tokens[in_s + 15].kind == TOK_SEMI &&
+            tok_is_arr_iv(s2 + 2, iv_name, &n2) &&
+            g_cf.tokens[s2 + 6].kind == TOK_STAR &&
+            g_cf.tokens[s2 + 7].kind == TOK_IDENT &&
+            g_cf.tokens[s2 + 8].kind == TOK_PLUS &&
+            tok_is_arr_iv(s2 + 9, iv_name, &n1) &&
+            g_cf.tokens[s2 + 13].kind == TOK_STAR &&
+            g_cf.tokens[s2 + 14].kind == TOK_IDENT &&
+            g_cf.tokens[s2 + 15].kind == TOK_SEMI) {
+            CfStr acc0 = tok_name(&g_cf.tokens[in_s]);
+            CfStr acc1 = tok_name(&g_cf.tokens[s2]);
+            CfStr xa = tok_name(&g_cf.tokens[in_s + 7]);
+            CfStr xb = tok_name(&g_cf.tokens[in_s + 14]);
+            CfStr ya = tok_name(&g_cf.tokens[s2 + 7]);
+            CfStr yb = tok_name(&g_cf.tokens[s2 + 14]);
+            CfStr an0 = tok_name(&g_cf.tokens[in_s + 2]);
+            CfStr an1 = tok_name(&g_cf.tokens[in_s + 9]);
+            CfStr bn0 = tok_name(&g_cf.tokens[s2 + 2]);
+            CfStr bn1 = tok_name(&g_cf.tokens[s2 + 9]);
+            if (!cf_str_eq(acc0, acc1) &&
+                cf_str_eq(an0, bn0) && cf_str_eq(an1, bn1) &&
+                cf_str_eq(xa, yb) && cf_str_eq(xb, ya)) {
+                SimdArr x_arr, y_arr;
+                LocalVar *sx_loc = NULL, *sy_loc = NULL;
+                LocalVar *a0_loc = NULL, *a1_loc = NULL;
+                int ai0 = cf_synth_find_local(acc0), ai1 = cf_synth_find_local(acc1);
+                if (ai0 >= 0) a0_loc = &s_locals[ai0];
+                if (ai1 >= 0) a1_loc = &s_locals[ai1];
+                if (a0_loc && a1_loc && a0_loc != iv_loc && a1_loc != iv_loc &&
+                    a0_loc != bound_loc && a1_loc != bound_loc &&
+                    !a0_loc->on_stack && !a1_loc->on_stack &&
+                    a0_loc->type.ptr_depth == 0 && a1_loc->type.ptr_depth == 0 &&
+                    !a0_loc->type.is_array && !a1_loc->type.is_array &&
+                    resolve_simd_arr(an0, iv_loc, bound_loc, &x_arr) &&
+                    resolve_simd_arr(an1, iv_loc, bound_loc, &y_arr) &&
+                    x_arr.base_ty == y_arr.base_ty &&
+                    (x_arr.base_ty == TY_F32 || x_arr.base_ty == TY_F64) &&
+                    a0_loc->type.base == x_arr.base_ty && a1_loc->type.base == x_arr.base_ty &&
+                    simd_scalar_local(xa, iv_loc, bound_loc, x_arr.base_ty, &sx_loc) &&
+                    simd_scalar_local(xb, iv_loc, bound_loc, x_arr.base_ty, &sy_loc)) {
+                    /* V8EMIT-1: prologue: bounds, splats, pointers. */
+                    int step_e = x_arr.lanes * 2;
+                    int p0_slot = alloc_temp_int_slot();
+                    int p1_slot = alloc_temp_int_slot();
+                    int e_slot  = alloc_temp_int_slot();
+                    int vr_sl = alloc_temp_vec_slot();
+                    int vi_sl = alloc_temp_vec_slot();
+                    int vx_sl = alloc_temp_vec_slot();
+                    int vy_sl = alloc_temp_vec_slot();
+                    uint32_t lbl_vec = alloc_label(), lbl_rem_check = alloc_label(), lbl_end = alloc_label();
+                    uint16_t bw0 = emit_const_int(bound_c);
+                    uint16_t kst = emit_const_int(step_e - 1);
+                    uint16_t lim = emit_node(OP_SUB, FLAG_PURE, 0, bw0, kst, WIRE_NONE, 0);
+                    uint16_t iv0 = read_flop(iv_loc->slot);
+                    uint16_t c0  = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, iv0, lim, WIRE_NONE, 0);
+                    flush_dirty_flops();
+                    emit_node(OP_BRZ, 0, 0, c0, WIRE_NONE, WIRE_NONE, (int32_t)lbl_rem_check);
+                    uint8_t f32f = (x_arr.base_ty == TY_F32) ? FLAG_F32 : 0;
+                    uint16_t vz = emit_node(OP_VSPLAT, FLAG_PURE | FLAG_FLOAT | f32f, x_arr.vec_kind,
+                                            x_arr.base_ty == TY_F32 ? emit_const_f32(0.0f) : emit_const_f64(0),
+                                            WIRE_NONE, WIRE_NONE, 0);
+                    uint16_t xb = emit_simd_arr_base(&x_arr);
+                    uint16_t yb = emit_simd_arr_base(&y_arr);
+                    uint16_t siv = emit_simd_scaled_iv(iv0, x_arr.elem_sh);
+                    uint16_t slm = emit_simd_scaled_iv(lim, x_arr.elem_sh);
+                    emit_node(OP_FFLOP_WR, FLAG_FLOAT, 0, vz, WIRE_NONE, WIRE_NONE, vr_sl);
+                    emit_node(OP_FFLOP_WR, FLAG_FLOAT, 0, vz, WIRE_NONE, WIRE_NONE, vi_sl);
+                    {
+                        uint16_t sxw = coerce_wire(read_flop(sx_loc->slot), sx_loc->type, make_type(x_arr.base_ty));
+                        uint16_t syw = coerce_wire(read_flop(sy_loc->slot), sy_loc->type, make_type(x_arr.base_ty));
+                        uint16_t vvx = emit_node(OP_VSPLAT, FLAG_PURE | FLAG_FLOAT | f32f, x_arr.vec_kind, sxw, WIRE_NONE, WIRE_NONE, 0);
+                        uint16_t vvy = emit_node(OP_VSPLAT, FLAG_PURE | FLAG_FLOAT | f32f, x_arr.vec_kind, syw, WIRE_NONE, WIRE_NONE, 0);
+                        emit_node(OP_FFLOP_WR, FLAG_FLOAT, 0, vvx, WIRE_NONE, WIRE_NONE, vx_sl);
+                        emit_node(OP_FFLOP_WR, FLAG_FLOAT, 0, vvy, WIRE_NONE, WIRE_NONE, vy_sl);
+                    }
+                    emit_node(OP_FFLOP_WR, 0, 0, emit_node(OP_ADD, FLAG_PURE, 0, xb, siv, WIRE_NONE, 0), WIRE_NONE, WIRE_NONE, p0_slot);
+                    emit_node(OP_FFLOP_WR, 0, 0, emit_node(OP_ADD, FLAG_PURE, 0, yb, siv, WIRE_NONE, 0), WIRE_NONE, WIRE_NONE, p1_slot);
+                    emit_node(OP_FFLOP_WR, 0, 0, emit_node(OP_ADD, FLAG_PURE, 0, xb, slm, WIRE_NONE, 0), WIRE_NONE, WIRE_NONE, e_slot);
+                    flush_and_invalidate_flops();
+                    emit_label(lbl_vec);
+                    {
+                        uint16_t p0 = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, p0_slot);
+                        uint16_t p1 = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, p1_slot);
+                        uint16_t ac0 = emit_node(OP_FFLOP_RD, FLAG_PURE | FLAG_FLOAT, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, vr_sl);
+                        uint16_t ac1 = emit_node(OP_FFLOP_RD, FLAG_PURE | FLAG_FLOAT, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, vi_sl);
+                        uint16_t vx = emit_node(OP_FFLOP_RD, FLAG_PURE | FLAG_FLOAT, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, vx_sl);
+                        uint16_t vy = emit_node(OP_FFLOP_RD, FLAG_PURE | FLAG_FLOAT, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, vy_sl);
+                        uint16_t xr = emit_node(OP_VLOAD, FLAG_PURE | FLAG_FLOAT, x_arr.vec_kind, p0, WIRE_NONE, WIRE_NONE, 0);
+                        uint16_t yr = emit_node(OP_VLOAD, FLAG_PURE | FLAG_FLOAT, x_arr.vec_kind, p1, WIRE_NONE, WIRE_NONE, 0);
+                        uint16_t t0 = emit_node(OP_VFMA, FLAG_PURE | FLAG_FLOAT, x_arr.vec_kind, xr, vx, ac0, 0);
+                        uint16_t m0 = emit_node(OP_VMUL, FLAG_PURE | FLAG_FLOAT, x_arr.vec_kind, yr, vy, WIRE_NONE, 0);
+                        ac0 = emit_node(OP_VSUB, FLAG_PURE | FLAG_FLOAT, x_arr.vec_kind, t0, m0, WIRE_NONE, 0);
+                        uint16_t s0 = emit_node(OP_VFMA, FLAG_PURE | FLAG_FLOAT, x_arr.vec_kind, xr, vy, ac1, 0);
+                        ac1 = emit_node(OP_VFMA, FLAG_PURE | FLAG_FLOAT, x_arr.vec_kind, yr, vx, s0, 0);
+                        emit_node(OP_FFLOP_WR, FLAG_FLOAT, 0, ac0, WIRE_NONE, WIRE_NONE, vr_sl);
+                        emit_node(OP_FFLOP_WR, FLAG_FLOAT, 0, ac1, WIRE_NONE, WIRE_NONE, vi_sl);
+                        uint16_t k16 = emit_const_int(16);
+                        emit_node(OP_FFLOP_WR, 0, 0, emit_node(OP_ADD, FLAG_PURE, 0, p0, k16, WIRE_NONE, 0), WIRE_NONE, WIRE_NONE, p0_slot);
+                        emit_node(OP_FFLOP_WR, 0, 0, emit_node(OP_ADD, FLAG_PURE, 0, p1, k16, WIRE_NONE, 0), WIRE_NONE, WIRE_NONE, p1_slot);
+                        uint16_t ep = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, e_slot);
+                        uint16_t cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LO, p0, ep, WIRE_NONE, 0);
+                        emit_node(OP_BRNZ, 0, 0, cmp, WIRE_NONE, WIRE_NONE, (int32_t)lbl_vec);
+                    }
+                    flush_and_invalidate_flops();
+                    {
+                        uint8_t hfl = FLAG_PURE | FLAG_FLOAT | f32f;
+                        uint16_t ac0 = emit_node(OP_FFLOP_RD, FLAG_PURE | FLAG_FLOAT, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, vr_sl);
+                        uint16_t ac1 = emit_node(OP_FFLOP_RD, FLAG_PURE | FLAG_FLOAT, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, vi_sl);
+                        uint16_t h0 = emit_node(OP_VHSUM, hfl, x_arr.vec_kind, ac0, WIRE_NONE, WIRE_NONE, 0);
+                        uint16_t h1 = emit_node(OP_VHSUM, hfl, x_arr.vec_kind, ac1, WIRE_NONE, WIRE_NONE, 0);
+                        write_flop(a0_loc->slot, emit_node(OP_FADD, hfl, 0, read_flop(a0_loc->slot), h0, WIRE_NONE, 0));
+                        write_flop(a1_loc->slot, emit_node(OP_FADD, hfl, 0, read_flop(a1_loc->slot), h1, WIRE_NONE, 0));
+                        uint16_t p0 = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, p0_slot);
+                        uint16_t xb2 = emit_simd_arr_base(&x_arr);
+                        uint16_t diff = emit_node(OP_SUB, FLAG_PURE, 0, p0, xb2, WIRE_NONE, 0);
+                        write_flop(iv_loc->slot, emit_node(OP_LSR_IMM, FLAG_PURE, x_arr.elem_sh, diff, WIRE_NONE, WIRE_NONE, 0));
                         flush_dirty_flops();
                     }
                     flush_and_invalidate_flops();
@@ -6391,8 +6562,9 @@ static void synth_stmt_value(ExprVal *value) {
              * is cheaper than the equivalent unrolled scalar bodies.  Without
              * this ordering a 3-trip integrator loop - the shape that dominates
              * N-body kernels - is always unrolled and never vectorised. */
+            /* 34 covers a braced two-statement FP pair body (2x16 + braces). */
             if (iv_ok && !has_branch && !has_ctrl && !has_call && !has_decl &&
-                body_len <= 32 && (bound_is_const || bound_is_var) &&
+                body_len <= 34 && (bound_is_const || bound_is_var) &&
                 step_is_const && step_c == 1) {
                 uint32_t in_s = body_pos, in_e = body_end;
                 if (in_e >= in_s + 2 &&
