@@ -1962,6 +1962,11 @@ static bool is_opt_branch(uint8_t op);
 uint32_t g_cf_node_heat[MAX_NODES];
 uint64_t g_cf_pgo_core_counts[MAX_CORES];
 uint64_t g_cf_pgo_lbl_counts[MAX_LABELS];
+uint64_t g_cf_pgo_br_taken[MAX_PGO_BRANCHES];
+uint64_t g_cf_pgo_br_not_taken[MAX_PGO_BRANCHES];
+uint16_t g_cf_pgo_br_core_id[MAX_PGO_BRANCHES];
+uint16_t g_cf_pgo_br_ordinal[MAX_PGO_BRANCHES];
+uint32_t g_cf_pgo_br_count = 0;
 char     g_cf_pgo_gen_path[512];
 char     g_cf_pgo_use_path[512];
 
@@ -1976,10 +1981,19 @@ typedef struct {
     uint64_t count;
 } PgoLblEntry;
 
+typedef struct {
+    char     core[64];
+    uint32_t ordinal;
+    uint64_t taken;
+    uint64_t not_taken;
+} PgoBrEntry;
+
 static PgoCoreEntry s_pgo_cores[MAX_CORES];
 static uint32_t     s_pgo_core_cnt = 0;
 static PgoLblEntry  s_pgo_lbls[MAX_LABELS];
 static uint32_t     s_pgo_lbl_cnt = 0;
+static PgoBrEntry   s_pgo_brs[MAX_PGO_BRANCHES];
+static uint32_t     s_pgo_br_cnt = 0;
 
 /* Coverage of the last --heatmap report: how many loop headers actually
  * received a measured count.  A low ratio means the profile was trained on a
@@ -1993,7 +2007,7 @@ void cf_pgo_save(const char *path) {
         fprintf(stderr, "cfabric: warning: cannot write profile '%s'\n", path);
         return;
     }
-    fprintf(f, "# CFabric PGO profile v1\n");
+    fprintf(f, "# CFabric PGO profile v2\n");
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         const IPCore *core = &g_cf.cores[c];
         if (!core->is_defined || core->end_node <= core->start_node) continue;
@@ -2018,12 +2032,23 @@ void cf_pgo_save(const char *path) {
             }
         }
     }
+    for (uint32_t b = 0; b < g_cf_pgo_br_count; b++) {
+        uint64_t tk = g_cf_pgo_br_taken[b];
+        uint64_t nt = g_cf_pgo_br_not_taken[b];
+        if (tk == 0 && nt == 0) continue;
+        uint16_t cid = g_cf_pgo_br_core_id[b];
+        if (cid >= g_cf.core_count) continue;
+        fprintf(f, "BR %s %u %llu %llu\n",
+                g_cf.cores[cid].name, (unsigned)g_cf_pgo_br_ordinal[b],
+                (unsigned long long)tk, (unsigned long long)nt);
+    }
     fclose(f);
 }
 
 void cf_pgo_load(const char *path) {
     s_pgo_core_cnt = 0;
     s_pgo_lbl_cnt  = 0;
+    s_pgo_br_cnt   = 0;
     FILE *f = fopen(path, "r");
     if (!f) {
         fprintf(stderr, "cfabric: warning: cannot read profile '%s'\n", path);
@@ -2034,7 +2059,7 @@ void cf_pgo_load(const char *path) {
         if (line[0] == '#' || line[0] == '\n') continue;
         char name[64];
         unsigned ord = 0;
-        unsigned long long cnt = 0;
+        unsigned long long cnt = 0, cnt2 = 0;
         if (sscanf(line, "CORE %63s %llu", name, &cnt) == 2 && s_pgo_core_cnt < MAX_CORES) {
             snprintf(s_pgo_cores[s_pgo_core_cnt].name, 64, "%s", name);
             s_pgo_cores[s_pgo_core_cnt].count = (uint64_t)cnt;
@@ -2044,9 +2069,38 @@ void cf_pgo_load(const char *path) {
             s_pgo_lbls[s_pgo_lbl_cnt].ordinal = ord;
             s_pgo_lbls[s_pgo_lbl_cnt].count = (uint64_t)cnt;
             s_pgo_lbl_cnt++;
+        } else if (sscanf(line, "BR %63s %u %llu %llu", name, &ord, &cnt, &cnt2) == 4 &&
+                   s_pgo_br_cnt < MAX_PGO_BRANCHES) {
+            snprintf(s_pgo_brs[s_pgo_br_cnt].core, 64, "%s", name);
+            s_pgo_brs[s_pgo_br_cnt].ordinal = ord;
+            s_pgo_brs[s_pgo_br_cnt].taken = (uint64_t)cnt;
+            s_pgo_brs[s_pgo_br_cnt].not_taken = (uint64_t)cnt2;
+            s_pgo_br_cnt++;
         }
     }
     fclose(f);
+}
+
+bool cf_pgo_get_branch(const char *core_name, uint32_t br_ord,
+                       uint64_t *taken, uint64_t *not_taken) {
+    if (!core_name || s_pgo_br_cnt == 0) return false;
+    for (uint32_t k = 0; k < s_pgo_br_cnt; k++) {
+        if (s_pgo_brs[k].ordinal == br_ord && strcmp(s_pgo_brs[k].core, core_name) == 0) {
+            if (taken) *taken = s_pgo_brs[k].taken;
+            if (not_taken) *not_taken = s_pgo_brs[k].not_taken;
+            return true;
+        }
+    }
+    return false;
+}
+
+double cf_branch_entropy(uint64_t taken, uint64_t not_taken) {
+    uint64_t total = taken + not_taken;
+    if (total < 64ULL) return -1.0;
+    if (taken == 0ULL || not_taken == 0ULL) return 0.0;
+    double p = (double)taken / (double)total;
+    double q = 1.0 - p;
+    return -(p * log2(p) + q * log2(q));
 }
 
 static uint32_t pgo_clamp(uint64_t v) {
@@ -2242,6 +2296,22 @@ void cf_dump_heatmap(void) {
                 s_heat_pgo_loops_bound, s_heat_pgo_loops_seen,
                 s_heat_pgo_loops_bound < s_heat_pgo_loops_seen
                     ? " (unbound loops inherit their enclosing trip count)" : "");
+    }
+    if (s_pgo_br_cnt > 0) {
+        fprintf(stderr, "\n[PGO] Branch Entropy Report (%u profiled branches):\n", s_pgo_br_cnt);
+        fprintf(stderr, "%-24s | %4s | %10s | %10s | %6s | %6s | %s\n",
+                "Core", "Ord", "Taken", "NotTaken", "p(tk)", "H(p)", "Class");
+        for (uint32_t k = 0; k < s_pgo_br_cnt; k++) {
+            uint64_t tk = s_pgo_brs[k].taken, nt = s_pgo_brs[k].not_taken;
+            uint64_t tot = tk + nt;
+            if (tot < 64ULL) continue;
+            double p = (double)tk / (double)tot;
+            double H = cf_branch_entropy(tk, nt);
+            const char *cls = (H >= 0.70) ? "HIGH (MUX)" : (H <= 0.20 ? "LOW (BR/OUTLINE)" : "MED");
+            fprintf(stderr, "%-24s | %4u | %10llu | %10llu | %6.3f | %6.3f | %s\n",
+                    s_pgo_brs[k].core, s_pgo_brs[k].ordinal,
+                    (unsigned long long)tk, (unsigned long long)nt, p, H, cls);
+        }
     }
 }
 
@@ -2656,6 +2726,7 @@ static uint16_t inl_emit(uint32_t *out_cnt, uint8_t op, uint8_t flags, uint8_t a
 
 static bool pass_if_convert(IPCore *core) {
     if (g_cf.cli_flags & CLI_VERILOG) return false;
+    if (g_cf_pgo_gen_path[0]) return false;
     if (ty_is_quad(core->ret_type)) return false;
     /* RV64IMAFD has no csel: a branchless select costs 5 instructions
      * (mask build + xor/and/xor) and forces both arms to be evaluated, whereas
@@ -2691,18 +2762,33 @@ static bool pass_if_convert(IPCore *core) {
 
     uint32_t out_cnt = 0;
     bool     did_any = false;
+    uint32_t br_ord  = 0;
 
     for (uint32_t i = start; i < end; i++) {
         Node n = g_cf.nodes[i];
         if (n.flags & FLAG_DEAD) { s_caller_map[i] = WIRE_NONE; continue; }
 
         /* Try early-return or diamond if-conversion at conditional branch `i` */
-        if ((n.op == OP_BR_CMP || n.op == OP_BR_CMP_IMM || n.op == OP_BR_FCMP ||
-             n.op == OP_BRZ || n.op == OP_BRNZ) &&
-            out_cnt + 96 < INLINE_BUF_CAP) {
+        bool is_cond_br = (n.op == OP_BR_CMP || n.op == OP_BR_CMP_IMM || n.op == OP_BR_FCMP ||
+                           n.op == OP_BRZ || n.op == OP_BRNZ);
+        uint32_t cur_br_ord = is_cond_br ? br_ord++ : 0;
+        if (is_cond_br && out_cnt + 96 < INLINE_BUF_CAP) {
+            uint64_t pgo_tk = 0, pgo_nt = 0;
+            double br_H = -1.0;
+            if (cf_pgo_get_branch(core->name, cur_br_ord, &pgo_tk, &pgo_nt)) {
+                br_H = cf_branch_entropy(pgo_tk, pgo_nt);
+            }
+            /* Low-entropy (highly biased) branch: hardware predictor is ~0 cycles;
+             * veto if-conversion to avoid speculative execution and register pressure. */
+            bool pgo_veto = (br_H >= 0.0 && br_H < 0.20);
+            bool pgo_high = (br_H >= 0.70);
+            uint32_t max_ret_cnt  = pgo_high ? 20u : 12u;
+            uint32_t max_arm_cnt  = pgo_high ? 40u : 24u;
+            uint32_t max_tot_cnt  = pgo_high ? 56u : 32u;
+            int      max_wr_slots = pgo_high ? 8   : 4;
             uint32_t else_lbl = (uint32_t)n.imm;
             uint32_t else_pos = s_opt_lbl_pos[else_lbl];
-            if (else_pos > i + 1 && else_pos < end && s_opt_lbl_uses[else_lbl] == 1) {
+            if (!pgo_veto && else_pos > i + 1 && else_pos < end && s_opt_lbl_uses[else_lbl] == 1) {
                 int32_t jmp_pos = -1;
                 for (int32_t k = (int32_t)else_pos - 1; k > (int32_t)i; k--) {
                     if (!(g_cf.nodes[k].flags & FLAG_DEAD)) { jmp_pos = k; break; }
@@ -2716,7 +2802,7 @@ static bool pass_if_convert(IPCore *core) {
                     for (uint32_t k = i + 1; k < (uint32_t)jmp_pos && ok_ret; k++) {
                         const Node *kn = &g_cf.nodes[k];
                         if (kn->flags & FLAG_DEAD) continue;
-                        if (++cnt0 > 12) { ok_ret = false; break; }
+                        if (++cnt0 > max_ret_cnt) { ok_ret = false; break; }
                         uint8_t kop = kn->op;
                         if (kop == OP_LABEL || is_opt_branch(kop) || kop == OP_FFLOP_WR ||
                             kop == OP_MEM_LD || kop == OP_MEM_ST || kop == OP_RET || kop == OP_ARG ||
@@ -2844,7 +2930,7 @@ static bool pass_if_convert(IPCore *core) {
                                 const Node *kn = &g_cf.nodes[k];
                                 if (kn->flags & FLAG_DEAD) continue;
                                 arm_cnt[a]++;
-                                if (arm_cnt[a] > 24) { ok = false; break; }
+                                if (arm_cnt[a] > max_arm_cnt) { ok = false; break; }
                                 uint8_t kop = kn->op;
                                 if (kop == OP_LABEL || is_opt_branch(kop) ||
                                     kop == OP_CORE_CALL || kop == OP_CORE_TAIL ||
@@ -2894,7 +2980,7 @@ static bool pass_if_convert(IPCore *core) {
                             }
                         }
 
-                        if (ok && arm_nst[0] == arm_nst[1] && (arm_cnt[0] + arm_cnt[1]) <= 32) {
+                        if (ok && arm_nst[0] == arm_nst[1] && (arm_cnt[0] + arm_cnt[1]) <= max_tot_cnt) {
                             for (int s = 0; s < arm_nst[0]; s++) {
                                 if (arm_st[0][s].base_sl != arm_st[1][s].base_sl ||
                                     arm_st[0][s].idx_sl  != arm_st[1][s].idx_sl  ||
@@ -2923,7 +3009,7 @@ static bool pass_if_convert(IPCore *core) {
                         for (uint16_t sl = 0; ok && sl < core->num_locals; sl++) {
                             if (arm_wr[0][sl] || arm_wr[1][sl]) n_wr_slots++;
                         }
-                        if (ok && n_wr_slots > 4 && arm_nst[0] == 0) ok = false;
+                        if (ok && n_wr_slots > max_wr_slots && arm_nst[0] == 0) ok = false;
 
                         if (ok) {
                             did_any = true;
@@ -4866,6 +4952,7 @@ static void pass_hoist_global_addrs(IPCore *core) {
  *     <short exit: return / break>
  * ============================================================================ */
 static void pass_outline_cold_exits(IPCore *core) {
+    if (g_cf_pgo_gen_path[0]) return;
     uint32_t start = core->start_node;
     uint32_t end   = core->end_node;
     if (end <= start) return;
@@ -4912,12 +4999,26 @@ static void pass_outline_cold_exits(IPCore *core) {
     int n_cands = 0;
     uint32_t total_cold_nodes = 0;
 
+    uint32_t out_br_ord = 0;
     for (uint32_t i = start; i < end && n_cands < 32; i++) {
-        if (s_opt_loop_end[i] == 0) continue;
         const Node *n = &g_cf.nodes[i];
         if (n->flags & FLAG_DEAD) continue;
+        bool is_cbr = (n->op == OP_BRZ || n->op == OP_BRNZ ||
+                       n->op == OP_BR_CMP || n->op == OP_BR_CMP_IMM || n->op == OP_BR_FCMP);
+        uint32_t cur_ord = is_cbr ? out_br_ord++ : 0;
+        if (s_opt_loop_end[i] == 0) continue;
         if (n->op != OP_BRZ && n->op != OP_BRNZ &&
             n->op != OP_BR_CMP && n->op != OP_BR_CMP_IMM) continue;
+
+        uint64_t pgo_tk = 0, pgo_nt = 0;
+        bool pgo_cold_ft = false;
+        if (cf_pgo_get_branch(core->name, cur_ord, &pgo_tk, &pgo_nt)) {
+            double H = cf_branch_entropy(pgo_tk, pgo_nt);
+            if (H >= 0.0 && H < 0.20 && pgo_tk * 100ULL > (pgo_tk + pgo_nt) * 97ULL) {
+                pgo_cold_ft = true;
+            }
+        }
+        uint32_t max_cold_live = pgo_cold_ft ? 24u : 8u;
 
         uint32_t cont_lbl = (uint32_t)n->imm;
         uint32_t cont_pos = s_opt_lbl_pos[cont_lbl];
@@ -4943,11 +5044,11 @@ static void pass_outline_cold_exits(IPCore *core) {
             live_cnt++;
             blk_last = (int32_t)k;
         }
-        if (!ok || live_cnt == 0 || live_cnt > 8 || blk_last < 0) continue;
+        if (!ok || live_cnt == 0 || live_cnt > max_cold_live || blk_last < 0) continue;
 
         const Node *ln = &g_cf.nodes[blk_last];
         bool exits_loop = (ln->op == OP_RET) ||
-                          (ln->op == OP_JMP && s_opt_lbl_pos[ln->imm] > s_opt_loop_end[i]);
+                          (ln->op == OP_JMP && (pgo_cold_ft || s_opt_lbl_pos[ln->imm] > s_opt_loop_end[i]));
         if (!exits_loop) continue;
 
         /* Verify no wire outside [bstart..bend) references a wire inside [bstart..bend) */

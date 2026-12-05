@@ -1102,14 +1102,23 @@ void     cf_synth_program(void);
 uint32_t cf_type_size(CType t);
 uint32_t cf_type_align(CType t);
 void     cf_opt_netlist(void);
+#define MAX_PGO_BRANCHES 16384
 extern uint32_t g_cf_node_heat[MAX_NODES];
 extern uint64_t g_cf_pgo_core_counts[MAX_CORES];
 extern uint64_t g_cf_pgo_lbl_counts[MAX_LABELS];
+extern uint64_t g_cf_pgo_br_taken[MAX_PGO_BRANCHES];
+extern uint64_t g_cf_pgo_br_not_taken[MAX_PGO_BRANCHES];
+extern uint16_t g_cf_pgo_br_core_id[MAX_PGO_BRANCHES];
+extern uint16_t g_cf_pgo_br_ordinal[MAX_PGO_BRANCHES];
+extern uint32_t g_cf_pgo_br_count;
 extern char     g_cf_pgo_gen_path[512];
 extern char     g_cf_pgo_use_path[512];
 uint32_t cf_op_latency(uint8_t op);
 void     cf_pgo_save(const char *path);
 void     cf_pgo_load(const char *path);
+bool     cf_pgo_get_branch(const char *core_name, uint32_t br_ord,
+                           uint64_t *taken, uint64_t *not_taken);
+double   cf_branch_entropy(uint64_t taken, uint64_t not_taken);
 void     cf_compute_core_heat(const IPCore *core);
 void     cf_dump_heatmap(void);
 void     cf_pnr_allocate(int target_arch);

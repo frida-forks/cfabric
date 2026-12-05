@@ -696,6 +696,29 @@ static void a_store_call_result(const Node *call) {
     }
 }
 
+static void arm64_emit_pgo_inc(uint64_t *counter) {
+    a_mov_imm64(17u, (uint64_t)(uintptr_t)counter);
+    emit32(0xF9400230u); /* ldr x16, [x17] */
+    emit32(0x91000610u); /* add x16, x16, #1 */
+    emit32(0xF9000230u); /* str x16, [x17] */
+}
+
+static void arm64_emit_pgo_cond_br(uint32_t inv_insn, bool is_tbz,
+                                   uint32_t target_lbl, uint32_t cid, uint32_t br_ord) {
+    uint32_t bid = g_cf_pgo_br_count++;
+    g_cf_pgo_br_core_id[bid] = (uint16_t)cid;
+    g_cf_pgo_br_ordinal[bid] = (uint16_t)br_ord;
+    uint32_t br_off = s_off;
+    emit32(inv_insn); /* patched below to jump to not-taken inc */
+    arm64_emit_pgo_inc(&g_cf_pgo_br_taken[bid]);
+    add_fixup(AFIX_LBL_B26, target_lbl);
+    emit32(0x14000000u); /* b target_lbl */
+    uint32_t delta = (s_off - br_off) >> 2;
+    uint32_t patched = inv_insn | (is_tbz ? ((delta & 0x3FFFu) << 5) : ((delta & 0x7FFFFu) << 5));
+    memcpy(g_cf.jit_buf + br_off, &patched, 4);
+    arm64_emit_pgo_inc(&g_cf_pgo_br_not_taken[bid]);
+}
+
 static void emit_arm64_epilogue_restore(bool arm_merged) {
     if (s_dynamic_stack) a_sub_imm(31, 29, s_frame_size);
     for (int p = 0; p < s_fp_pairs; p++) {
@@ -1452,13 +1475,11 @@ static void emit_one_core_arm64(IPCore *core) {
     int32_t  s_flag_wire  = -1;
     uint32_t s_flag_cc    = 1u; /* NE */
 
+    uint32_t pgo_cid = (uint32_t)(core - g_cf.cores);
+    uint32_t pgo_br_ord = 0;
     if (g_cf_pgo_gen_path[0]) {
-        uint32_t cid = (uint32_t)(core - g_cf.cores);
-        if (cid < MAX_CORES) {
-            a_mov_imm64(17u, (uint64_t)(uintptr_t)&g_cf_pgo_core_counts[cid]);
-            emit32(0xF9400230u); /* ldr x16, [x17] */
-            emit32(0x91000610u); /* add x16, x16, #1 */
-            emit32(0xF9000230u); /* str x16, [x17] */
+        if (pgo_cid < MAX_CORES) {
+            arm64_emit_pgo_inc(&g_cf_pgo_core_counts[pgo_cid]);
         }
     }
 
@@ -2397,6 +2418,8 @@ static void emit_one_core_arm64(IPCore *core) {
             break;
         }
         case OP_BRZ: case OP_BRNZ: {
+            bool do_pgo = g_cf_pgo_gen_path[0] && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
+            uint32_t br_ord = pgo_br_ord++;
             if (n->in0 != WIRE_NONE && n->in0 >= core->start_node && s_arm_skip_emit[n->in0]) {
                 const Node *wn = &g_cf.nodes[n->in0];
                 bool is_nz = (op == OP_BRNZ);
@@ -2408,38 +2431,60 @@ static void emit_one_core_arm64(IPCore *core) {
                         uint32_t bit = (uint32_t)__builtin_ctzll(mask);
                         uint32_t b5  = (bit >> 5) & 1u;
                         uint32_t b40 = bit & 31u;
-                        add_fixup(AFIX_LBL_TBZ14, (uint32_t)n->imm);
-                        emit32((is_nz ? 0x37000000u : 0x36000000u) |
-                               (b5 << 31) | (b40 << 19) | rn);
+                        uint32_t insn = (is_nz ? 0x37000000u : 0x36000000u) |
+                                        (b5 << 31) | (b40 << 19) | rn;
+                        if (do_pgo) {
+                            arm64_emit_pgo_cond_br(insn ^ 0x01000000u, true, (uint32_t)n->imm, pgo_cid, br_ord);
+                        } else {
+                            add_fixup(AFIX_LBL_TBZ14, (uint32_t)n->imm);
+                            emit32(insn);
+                        }
                     } else {
                         uint8_t ln = 0, immr = 0, imms = 0;
                         cf_arm64_encode_logical_imm(mask, true, &ln, &immr, &imms);
                         emit32(0xF200001Fu | ((uint32_t)ln << 22) | ((uint32_t)immr << 16) |
                                ((uint32_t)imms << 10) | (rn << 5));
-                        add_fixup(AFIX_LBL_COND19, (uint32_t)n->imm);
-                        emit32(0x54000000u | (is_nz ? 1u : 0u));
+                        uint32_t cc = is_nz ? 1u : 0u;
+                        if (do_pgo) {
+                            arm64_emit_pgo_cond_br(0x54000000u | (cc ^ 1u), false, (uint32_t)n->imm, pgo_cid, br_ord);
+                        } else {
+                            add_fixup(AFIX_LBL_COND19, (uint32_t)n->imm);
+                            emit32(0x54000000u | cc);
+                        }
                     }
                 } else {
                     uint32_t rn = load_int_op(wn->in0, 8);
                     uint32_t rm = load_int_op(wn->in1, 16);
                     emit32(0xEA00001Fu | (rm << 16) | (rn << 5));
-                    add_fixup(AFIX_LBL_COND19, (uint32_t)n->imm);
-                    emit32(0x54000000u | (is_nz ? 1u : 0u));
+                    uint32_t cc = is_nz ? 1u : 0u;
+                    if (do_pgo) {
+                        arm64_emit_pgo_cond_br(0x54000000u | (cc ^ 1u), false, (uint32_t)n->imm, pgo_cid, br_ord);
+                    } else {
+                        add_fixup(AFIX_LBL_COND19, (uint32_t)n->imm);
+                        emit32(0x54000000u | cc);
+                    }
                 }
                 break;
             }
             uint32_t rn = load_int_op(n->in0, 8);
-            add_fixup(AFIX_LBL_COND19, (uint32_t)n->imm);
-            emit32((op == OP_BRZ ? 0xB4000000u : 0xB5000000u) | rn); /* cbz / cbnz */
+            uint32_t insn = (op == OP_BRZ ? 0xB4000000u : 0xB5000000u) | rn;
+            if (do_pgo) {
+                arm64_emit_pgo_cond_br(insn ^ 0x01000000u, false, (uint32_t)n->imm, pgo_cid, br_ord);
+            } else {
+                add_fixup(AFIX_LBL_COND19, (uint32_t)n->imm);
+                emit32(insn); /* cbz / cbnz */
+            }
             break;
         }
         case OP_BR_CMP: {
+            bool do_pgo = g_cf_pgo_gen_path[0] && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
+            uint32_t br_ord = pgo_br_ord++;
             uint32_t rn = load_int_op(n->in0, 8);
             uint32_t rm = load_int_op(n->in1, 16);
             emit32(0xEB00001Fu | (rm << 16) | (rn << 5));
             uint32_t cc1 = arm64_int_cc(n->aux);
             uint32_t j = arm64_next_live(core, i, s_arm_skip_emit, false);
-            if (j < core->end_node) {
+            if (!g_cf_pgo_gen_path[0] && j < core->end_node) {
                 const Node *n2 = &g_cf.nodes[j];
                 if (n2->imm == n->imm &&
                     (n2->op == OP_BR_CMP || (n2->op == OP_BR_CMP_IMM && (uint32_t)n2->next <= 31u))) {
@@ -2459,18 +2504,24 @@ static void emit_one_core_arm64(IPCore *core) {
                     break;
                 }
             }
-            add_fixup(AFIX_LBL_COND19, (uint32_t)n->imm);
-            emit32(0x54000000u | cc1); /* b.cond */
+            if (do_pgo) {
+                arm64_emit_pgo_cond_br(0x54000000u | (cc1 ^ 1u), false, (uint32_t)n->imm, pgo_cid, br_ord);
+            } else {
+                add_fixup(AFIX_LBL_COND19, (uint32_t)n->imm);
+                emit32(0x54000000u | cc1); /* b.cond */
+            }
             break;
         }
         case OP_BR_CMP_IMM: {
+            bool do_pgo = g_cf_pgo_gen_path[0] && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
+            uint32_t br_ord = pgo_br_ord++;
             uint32_t rn = load_int_op(n->in0, 8);
             uint32_t imm = (uint32_t)n->next;
             if (imm <= 4095u) emit32(0xF100001Fu | (imm << 10) | (rn << 5));
             else              emit32(0xF140001Fu | (((imm >> 12) & 0xFFFu) << 10) | (rn << 5));
             uint32_t cc1 = arm64_int_cc(n->aux);
             uint32_t j = arm64_next_live(core, i, s_arm_skip_emit, false);
-            if (j < core->end_node) {
+            if (!g_cf_pgo_gen_path[0] && j < core->end_node) {
                 const Node *n2 = &g_cf.nodes[j];
                 if (n2->imm == n->imm &&
                     (n2->op == OP_BR_CMP || (n2->op == OP_BR_CMP_IMM && (uint32_t)n2->next <= 31u))) {
@@ -2490,11 +2541,17 @@ static void emit_one_core_arm64(IPCore *core) {
                     break;
                 }
             }
-            add_fixup(AFIX_LBL_COND19, (uint32_t)n->imm);
-            emit32(0x54000000u | cc1);
+            if (do_pgo) {
+                arm64_emit_pgo_cond_br(0x54000000u | (cc1 ^ 1u), false, (uint32_t)n->imm, pgo_cid, br_ord);
+            } else {
+                add_fixup(AFIX_LBL_COND19, (uint32_t)n->imm);
+                emit32(0x54000000u | cc1);
+            }
             break;
         }
         case OP_BR_FCMP: {
+            bool do_pgo = g_cf_pgo_gen_path[0] && g_cf_pgo_br_count < MAX_PGO_BRANCHES;
+            uint32_t br_ord = pgo_br_ord++;
             uint32_t ft = is_f32 ? 0u : 1u;
             uint32_t cc;
             if (arm64_is_fp_zero(n->in1)) {
@@ -2511,8 +2568,12 @@ static void emit_one_core_arm64(IPCore *core) {
                 cc = arm64_fp_cc(n->aux);
                 emit32(0x1E202000u | (ft << 22) | (dm << 16) | (dn << 5));
             }
-            add_fixup(AFIX_LBL_COND19, (uint32_t)n->imm);
-            emit32(0x54000000u | cc);
+            if (do_pgo) {
+                arm64_emit_pgo_cond_br(0x54000000u | (cc ^ 1u), false, (uint32_t)n->imm, pgo_cid, br_ord);
+            } else {
+                add_fixup(AFIX_LBL_COND19, (uint32_t)n->imm);
+                emit32(0x54000000u | cc);
+            }
             break;
         }
 
@@ -2984,6 +3045,7 @@ void cf_arm64_emit_finish(void) {
 }
 
 void cf_bitstream_emit_arm64(void) {
+    g_cf_pgo_br_count = 0;
     cf_arm64_emit_start();
     cf_arm64_emit_batch();
     cf_arm64_emit_finish();
