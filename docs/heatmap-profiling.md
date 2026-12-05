@@ -184,3 +184,38 @@ Even without passing `--heatmap`, `cf_compute_core_heat()` runs inside the optim
 
 - **Heat-guided inlining (`src/opt.c`)**: Hot call sites (`heat >= 10` / `>= 100`) unlock higher leaf-callee size budgets and relaxed ARM64 register-pressure caps (since leaf callees' short, call-free locals color into caller-saved `x12..x15`), while cold call sites stay compact.
 - **Heat-weighted Flip-Flop pinning (`src/pnr.c`)**: Each local variable slot's priority weight is the sum of `g_cf_node_heat[i]` across its reads and writes, ensuring the hottest loop-carried variables win pinned hardware registers before cooler locals spill.
+- **Hot-loop Belady eviction (`src/pnr.c`)**: Inside hot loops (`heat >= 10`), when all combinational registers are occupied, linear scan evicts the active wire with the farthest next use instead of blindly spilling the newest wire.
+
+---
+
+## 6. Corpus-Wide Gap Analysis (`tools/gap_diff.py`)
+
+While `--heatmap` shows where time goes *inside* CFabric, [`tools/gap_diff.py`](../tools/gap_diff.py) compares CFabric against **Clang `-O3`** across the entire benchmark corpus to surface **general, recurring compiler gaps** (rather than tuning one kernel in isolation).
+
+### Usage
+
+```bash
+# Run all 17 benchmarks in bench/benchmark_vs_clang.py + Corpus-Wide Root-Cause Ranking
+python3 tools/gap_diff.py --all --reps 3
+
+# Inspect a single benchmark (by substring) or standalone C file
+python3 tools/gap_diff.py "FFT" --reps 5
+python3 tools/gap_diff.py "Fortran" --reps 5
+python3 tools/gap_diff.py path/to/file.c
+
+# Export structured JSON for tracking progress across commits
+python3 tools/gap_diff.py --all --json /tmp/gaps.json
+```
+
+### How It Works
+
+1. **Wall-clock & Checksum Gate**: Runs both CFabric and `clang -O3` for `--reps` iterations, reporting median ms, `CF/O3` ratio, and asserting bit-identical checksums.
+2. **PGO v2 Hotspot Discovery**: Runs `--profile-gen` / `--profile-use --heatmap` on the original source (keeping all `static` helpers intact so inlining matches the real build 1:1) to identify the top functions covering ≥90% of `CritCost`.
+3. **ARM64 Instruction-Mix Diff**: Compiles both to `.o` (exposing only the non-inlined hotspot symbols) and classifies `objdump -d` per hotspot into structural delta tags:
+   - `SIMD(cf=..., o3=...)` — Clang emitted NEON vector ops where CFabric stayed scalar.
+   - `INLINE(cf_bl=..., o3_bl=...)` — CFabric kept `bl` calls that Clang inlined or fused (e.g. `sin`+`cos` → `___sincos_stret`).
+   - `IFCONV(cf_sel=..., o3_sel=...)` — Clang emitted more branchless `csel`/`cset` and fewer conditional branches.
+   - `SPILL(cf=..., o3=...)` — Excess `[sp, ...]` stack traffic in hot functions.
+   - `MEM/LICM(cf=..., o3=...)` — Excess `ldr`/`str` traffic (>25% above Clang `-O3`).
+   - `UNROLL` / `BLOAT` — Significant hot-function instruction-count divergence.
+4. **Corpus-Wide Root-Cause Ranking**: Aggregates all benchmarks where `CF > 1.03× Clang -O3` by root-cause category and total excess `%` gap, giving an objective, data-backed priority list for the next general optimization pass.
