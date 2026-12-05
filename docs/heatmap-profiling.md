@@ -203,8 +203,11 @@ python3 tools/gap_diff.py "FFT" --reps 5
 python3 tools/gap_diff.py "Fortran" --reps 5
 python3 tools/gap_diff.py path/to/file.c
 
-# Export structured JSON for tracking progress across commits
-python3 tools/gap_diff.py --all --json /tmp/gaps.json
+# Export structured JSON baseline, and print CFG/loop Topology Error Inspector
+python3 tools/gap_diff.py --all --topo --json /tmp/gaps_base.json
+
+# After a compiler change, diff against the saved baseline to flag regressions / dirty areas
+python3 tools/gap_diff.py --all --topo --baseline /tmp/gaps_base.json
 ```
 
 ### How It Works
@@ -219,3 +222,10 @@ python3 tools/gap_diff.py --all --json /tmp/gaps.json
    - `MEM/LICM(cf=..., o3=...)` — Excess `ldr`/`str` traffic (>25% above Clang `-O3`).
    - `UNROLL` / `BLOAT` — Significant hot-function instruction-count divergence.
 4. **Corpus-Wide Root-Cause Ranking**: Aggregates all benchmarks where `CF > 1.03× Clang -O3` by root-cause category and total excess `%` gap, giving an objective, data-backed priority list for the next general optimization pass.
+5. **Topology Error Inspector (`--topo`)**: Reconstructs each ARM64 hotspot's CFG (basic blocks, branch edges, and back-edge natural loops) from `objdump -d` and validates 5 spatial rules against Clang `-O3`:
+   - `SPILL_IN_LOOP` — `[sp, ...]` stack spills inside natural loops (`loop_depth >= 1`) vs. Clang `-O3`.
+   - `CALL_IN_LOOP` — Un-inlined `bl`/`blr` calls inside loop bodies.
+   - `REDUNDANT_EDGE` — Unconditional `b` to the immediately following block or branch-to-branch trampoline.
+   - `UNREACHABLE_GAP` — Disconnected basic blocks (excluding indirect-branch jump tables).
+   - `HOT_COLD_OVERLAP` — Cold `ret`/`bl` blocks laid out spatially inside a loop's address span.
+6. **Consecutive-Scan Baseline Diff (`--baseline <prev.json>`)**: Compares the current scan against a previous `--json` baseline, reporting per-benchmark ratio delta, loop-spill delta (`prev->curr`), geomean change, and flagging `DIRTY / REGRESSED` areas (`> +2%` slowdown or new topology violations).

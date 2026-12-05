@@ -1330,6 +1330,8 @@ static void emit_one_core_arm64(IPCore *core) {
 
     /* Reserve an epilogue label for OP_RET */
     s_epi_lbl = cf_new_label(0);
+    bool epi_referenced = false;
+    uint8_t last_emitted_op = OP_NOP;
     bool is_bm = (g_cf.cli_flags & CLI_BARE_METAL) != 0;
     bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
     uint32_t core_fp_start  = s_fp_pool_cnt;
@@ -2854,6 +2856,7 @@ static void emit_one_core_arm64(IPCore *core) {
                     emit32(0xD65F03C0u); /* ret */
                 } else {
                     add_fixup(AFIX_LBL_B26, s_epi_lbl);
+                    epi_referenced = true;
                     emit32(0x14000000u);
                 }
             }
@@ -3030,13 +3033,16 @@ static void emit_one_core_arm64(IPCore *core) {
             cf_die(0, "ARM64 backend: unsupported opcode %u in core '%s'",
                    (unsigned)op, core->name);
         }
+        last_emitted_op = (uint8_t)op;
     }
 
     /* ---- Epilogue: Restore d8..d15, x19..x28, frame, FP/LR, ret ---- */
     s_lbl_off[s_epi_lbl] = s_off;
 
-    if (!arm_frameless) emit_arm64_epilogue_restore(arm_merged);
-    emit32(0xD65F03C0u); /* ret */
+    if (epi_referenced || (last_emitted_op != OP_CORE_TAIL && last_emitted_op != OP_JMP)) {
+        if (!arm_frameless) emit_arm64_epilogue_restore(arm_merged);
+        emit32(0xD65F03C0u); /* ret */
+    }
 
     /* Flush and locally patch per-core inline FP literal pool in object mode */
     if (object && s_fp_pool_cnt > core_fp_start) {

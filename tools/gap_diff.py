@@ -77,11 +77,143 @@ def parse_heatmap(stderr: str):
     return cores
 
 
+def _build_arm64_cfg(raw_insns):
+    """Build lightweight ARM64 CFG & natural-loop metrics from [(pc, mnem, ops), ...]."""
+    if not raw_insns:
+        return {
+            "bbs": 0, "loop_cnt": 0, "max_depth": 0,
+            "loop_spills": 0, "loop_mem": 0, "loop_calls": 0, "loop_insns": 0,
+            "redundant_edges": 0, "unreachable_bbs": 0, "hot_cold_overlaps": 0,
+            "has_indirect_br": False,
+        }
+    pc_set = {pc for pc, _, _ in raw_insns}
+    leaders = {raw_insns[0][0]}
+    has_indirect_br = False
+    parsed = []
+    for idx, (pc, mnem, ops) in enumerate(raw_insns):
+        target = None
+        is_br = (mnem == "b" or bool(BR_COND_RE.match(mnem)))
+        if is_br:
+            # Extract branch target address (e.g. "0x1340 <_foo+0x20>" or "x0, 0x1340")
+            m_tgt = re.search(r"0x([0-9a-fA-F]+)(?:\s*<[^>]*>)?\s*$", ops)
+            if m_tgt:
+                tpc = int(m_tgt.group(1), 16)
+                if tpc in pc_set:
+                    target = tpc
+                    leaders.add(tpc)
+        if mnem == "br":
+            has_indirect_br = True
+        if is_br or mnem in ("ret", "br"):
+            if idx + 1 < len(raw_insns):
+                leaders.add(raw_insns[idx + 1][0])
+        parsed.append((pc, mnem, ops, target, is_br))
+
+    # Split into basic blocks
+    blocks = []
+    pc_to_bb = {}
+    cur_bb = None
+    for pc, mnem, ops, target, is_br in parsed:
+        if pc in leaders or cur_bb is None:
+            cur_bb = {
+                "id": len(blocks), "start_pc": pc, "end_pc": pc,
+                "insns": 0, "spill": 0, "mem": 0, "call": 0, "has_ret": False,
+                "last_mnem": mnem, "last_target": target, "last_is_br": is_br,
+                "succs": [], "preds": [], "loop_depth": 0,
+            }
+            pc_to_bb[pc] = cur_bb["id"]
+            blocks.append(cur_bb)
+        cur_bb["end_pc"] = pc
+        cur_bb["insns"] += 1
+        cur_bb["last_mnem"] = mnem
+        cur_bb["last_target"] = target
+        cur_bb["last_is_br"] = is_br
+        if mnem in ("bl", "blr"):
+            cur_bb["call"] += 1
+        elif mnem == "ret":
+            cur_bb["has_ret"] = True
+        elif MEM_RE.match(mnem):
+            cur_bb["mem"] += 1
+            if "[sp" in ops:
+                cur_bb["spill"] += 1
+
+    # Wire CFG edges
+    n_bb = len(blocks)
+    for i, bb in enumerate(blocks):
+        lm = bb["last_mnem"]
+        tgt = bb["last_target"]
+        if tgt is not None and tgt in pc_to_bb:
+            bb["succs"].append(pc_to_bb[tgt])
+        if lm not in ("b", "ret", "br") and i + 1 < n_bb:
+            if (i + 1) not in bb["succs"]:
+                bb["succs"].append(i + 1)
+        for s in bb["succs"]:
+            blocks[s]["preds"].append(i)
+
+    # Detect back-edges and natural loops
+    loops = []
+    for u, bb in enumerate(blocks):
+        for h in bb["succs"]:
+            if blocks[h]["start_pc"] <= bb["start_pc"]:
+                body = {h, u}
+                work = [u] if u != h else []
+                while work:
+                    cur = work.pop()
+                    for p in blocks[cur]["preds"]:
+                        if p not in body:
+                            body.add(p)
+                            work.append(p)
+                loops.append((h, u, body))
+                for b_id in body:
+                    blocks[b_id]["loop_depth"] += 1
+
+    # GIS-style topology rule counts
+    redundant_edges = 0
+    for i, bb in enumerate(blocks):
+        if bb["last_mnem"] == "b" and bb["last_target"] is not None:
+            t_id = pc_to_bb.get(bb["last_target"])
+            if t_id == i + 1:
+                redundant_edges += 1
+            elif t_id is not None and blocks[t_id]["insns"] == 1 and blocks[t_id]["last_mnem"] == "b":
+                redundant_edges += 1
+
+    unreachable_bbs = 0
+    if not has_indirect_br:
+        for i in range(1, n_bb):
+            if not blocks[i]["preds"]:
+                unreachable_bbs += 1
+
+    hot_cold_overlaps = 0
+    for h, u, body in loops:
+        lo_pc = blocks[h]["start_pc"]
+        hi_pc = blocks[u]["end_pc"]
+        for i, bb in enumerate(blocks):
+            if i not in body and lo_pc < bb["start_pc"] < hi_pc:
+                if bb["has_ret"] or bb["call"] > 0:
+                    hot_cold_overlaps += 1
+
+    loop_bbs = [bb for bb in blocks if bb["loop_depth"] > 0]
+    return {
+        "bbs": n_bb,
+        "loop_cnt": len(loops),
+        "max_depth": max((bb["loop_depth"] for bb in blocks), default=0),
+        "loop_spills": sum(bb["spill"] for bb in loop_bbs),
+        "loop_mem": sum(bb["mem"] for bb in loop_bbs),
+        "loop_calls": sum(bb["call"] for bb in loop_bbs),
+        "loop_insns": sum(bb["insns"] for bb in loop_bbs),
+        "redundant_edges": redundant_edges,
+        "unreachable_bbs": unreachable_bbs,
+        "hot_cold_overlaps": hot_cold_overlaps,
+        "has_indirect_br": has_indirect_br,
+    }
+
+
 def parse_objdump_arm64(obj_path: str):
-    """Parse `objdump -d` on a Mach-O ARM64 object -> dict[func_name] -> instruction-mix counters."""
+    """Parse `objdump -d` on a Mach-O ARM64 object -> dict[func_name] -> counters + CFG/loop metrics."""
     r = subprocess.run(["objdump", "-d", obj_path], capture_output=True, text=True, check=True)
     funcs = {}
+    raw_by_func = {}
     cur = None
+    cur_raw = None
     for line in r.stdout.splitlines():
         m = re.match(r"^[0-9a-fA-F]+\s+<_?([^>]+)>:", line)
         if m:
@@ -90,16 +222,20 @@ def parse_objdump_arm64(obj_path: str):
                 "insns": 0, "br_cond": 0, "br_uncond": 0, "select": 0,
                 "mem": 0, "spill": 0, "call": 0, "simd": 0, "fp": 0, "nop": 0,
             }
+            cur_raw = []
             funcs[name] = cur
+            raw_by_func[name] = cur_raw
             continue
         if cur is None:
             continue
         # Match: "    1320: a9ba7bfd     \tstp\tx29, x30, [sp, #-0x60]!"
-        im = re.match(r"^\s*[0-9a-fA-F]+:\s+[0-9a-fA-F]{8}\s+(\S+)(?:\s+(.*))?$", line)
+        im = re.match(r"^\s*([0-9a-fA-F]+):\s+[0-9a-fA-F]{8}\s+(\S+)(?:\s+(.*))?$", line)
         if not im:
             continue
-        mnem = im.group(1).lower()
-        ops = (im.group(2) or "").lower()
+        pc = int(im.group(1), 16)
+        mnem = im.group(2).lower()
+        ops = (im.group(3) or "").lower()
+        cur_raw.append((pc, mnem, ops))
         cur["insns"] += 1
         if mnem == "nop":
             cur["nop"] += 1
@@ -119,7 +255,42 @@ def parse_objdump_arm64(obj_path: str):
             cur["simd"] += 1
         elif FP_MNEM_RE.match(mnem):
             cur["fp"] += 1
+    for name, raw in raw_by_func.items():
+        funcs[name].update(_build_arm64_cfg(raw))
     return funcs
+
+
+def validate_topology_rules(cf_m, o3_m):
+    """Validate CFG & natural-loop spatial rules; returns list of violation dicts."""
+    viols = []
+    if not cf_m or not o3_m:
+        return viols
+    if cf_m["loop_spills"] >= 2 and cf_m["loop_spills"] > o3_m["loop_spills"]:
+        viols.append({
+            "rule": "SPILL_IN_LOOP",
+            "detail": f"cf={cf_m['loop_spills']} vs o3={o3_m['loop_spills']} (depth={cf_m['max_depth']})",
+        })
+    if cf_m["loop_calls"] > o3_m["loop_calls"]:
+        viols.append({
+            "rule": "CALL_IN_LOOP",
+            "detail": f"cf={cf_m['loop_calls']} vs o3={o3_m['loop_calls']}",
+        })
+    if cf_m["redundant_edges"] > 0:
+        viols.append({
+            "rule": "REDUNDANT_EDGE",
+            "detail": f"{cf_m['redundant_edges']} jump-to-fallthrough/trampoline edge(s)",
+        })
+    if cf_m["unreachable_bbs"] > 0:
+        viols.append({
+            "rule": "UNREACHABLE_GAP",
+            "detail": f"{cf_m['unreachable_bbs']} unreachable basic block(s)",
+        })
+    if cf_m["hot_cold_overlaps"] > 0:
+        viols.append({
+            "rule": "HOT_COLD_OVERLAP",
+            "detail": f"{cf_m['hot_cold_overlaps']} cold exit/call block(s) inside loop address span",
+        })
+    return viols
 
 
 def classify_gaps(cf_m, o3_m, hot_calls_ir):
@@ -200,6 +371,7 @@ def analyze_benchmark(name: str, src_code: str, reps: int):
             cf_m = cf_asm.get(c["name"])
             o3_m = o3_asm.get(c["name"])
             tags = classify_gaps(cf_m, o3_m, c["hot_calls"])
+            topo_viols = validate_topology_rules(cf_m, o3_m)
             hotspots.append({
                 "name": c["name"],
                 "crit_share": share,
@@ -208,6 +380,7 @@ def analyze_benchmark(name: str, src_code: str, reps: int):
                 "cf": cf_m,
                 "o3": o3_m,
                 "tags": tags,
+                "topo_violations": topo_viols,
             })
             acc += share
             if acc >= 0.90 or len(hotspots) >= 3:
@@ -222,11 +395,72 @@ def analyze_benchmark(name: str, src_code: str, reps: int):
         }
 
 
+def print_topo_inspector(results):
+    """Print GIS-style Error Inspector table of CFG & loop-polygon violations."""
+    print("\n=== Topology Error Inspector (CFG & Natural-Loop Violations) ===")
+    any_v = False
+    for r in results:
+        for h in r["hotspots"]:
+            viols = h.get("topo_violations") or []
+            if not viols:
+                continue
+            any_v = True
+            cf = h.get("cf") or {}
+            hdr = f"{r['name']} :: {h['name']} ({r['ratio']:.3f}x, loops={cf.get('loop_cnt', 0)}, depth={cf.get('max_depth', 0)})"
+            print(f"  {hdr}")
+            for v in viols:
+                print(f"    [{v['rule']:<16}] {v['detail']}")
+    if not any_v:
+        print("  0 topology violations detected.")
+
+
+def print_baseline_diff(results, baseline_path: str):
+    """Compare current scan against a saved --json baseline to flag dirty areas / regressions."""
+    with open(baseline_path) as f:
+        prev_list = json.load(f)
+    prev_by_name = {r["name"]: r for r in prev_list}
+    print(f"\n=== Consecutive-Scan Baseline Diff (vs {baseline_path}) ===")
+    print(f"{'Benchmark':<28} | {'Prev':>7} | {'Curr':>7} | {'Delta':>7} | {'LoopSpill':>11} | Status")
+    print("-" * 92)
+    matched_prev, matched_curr = [], []
+    dirty_cnt = 0
+    for r in results:
+        p = prev_by_name.get(r["name"])
+        if not p:
+            continue
+        matched_prev.append(p["ratio"])
+        matched_curr.append(r["ratio"])
+        pct = (r["ratio"] / p["ratio"] - 1.0) * 100.0 if p["ratio"] > 0 else 0.0
+        p_ls = sum(((h.get("cf") or {}).get("loop_spills", 0)) for h in p.get("hotspots", []))
+        c_ls = sum(((h.get("cf") or {}).get("loop_spills", 0)) for h in r.get("hotspots", []))
+        p_vc = sum(len(h.get("topo_violations") or []) for h in p.get("hotspots", []))
+        c_vc = sum(len(h.get("topo_violations") or []) for h in r.get("hotspots", []))
+        if pct > 2.0 or c_vc > p_vc:
+            status = "DIRTY / REGRESSED"
+            if c_vc > p_vc:
+                status += f" (+{c_vc - p_vc} topo viol)"
+            dirty_cnt += 1
+        elif pct < -2.0 or c_vc < p_vc:
+            status = "IMPROVED"
+        else:
+            status = "STABLE"
+        ls_s = f"{p_ls}->{c_ls}"
+        print(f"{r['name']:<28} | {p['ratio']:6.3f}x | {r['ratio']:6.3f}x | {pct:+6.2f}% | {ls_s:>11} | {status}")
+    if matched_prev:
+        gm_p = math.exp(sum(math.log(x) for x in matched_prev) / len(matched_prev))
+        gm_c = math.exp(sum(math.log(x) for x in matched_curr) / len(matched_curr))
+        gm_pct = (gm_c / gm_p - 1.0) * 100.0
+        print("-" * 92)
+        print(f"Geomean ({len(matched_prev)} matched): {gm_p:.3f}x -> {gm_c:.3f}x ({gm_pct:+.2f}%), dirty areas: {dirty_cnt}")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Corpus-wide CFabric vs. Clang -O3 gap analyzer")
     ap.add_argument("target", nargs="?", help="Benchmark substring or path to .c file")
     ap.add_argument("--all", action="store_true", help="Run all benchmarks in bench/benchmark_vs_clang.py")
     ap.add_argument("--reps", type=int, default=3, help="Timed runs per engine (default: 3)")
+    ap.add_argument("--topo", action="store_true", help="Print CFG & natural-loop Topology Error Inspector")
+    ap.add_argument("--baseline", dest="baseline_in", help="Compare against a previous --json scan to flag dirty areas")
     ap.add_argument("--json", dest="json_out", help="Optional path to write JSON report")
     args = ap.parse_args()
 
@@ -296,6 +530,12 @@ def main():
             for cat in ranked:
                 b_list = ", ".join(cat_benches[cat])
                 print(f"  {cat:<10} | {len(cat_benches[cat]):2d} benches | sum_gap=+{cat_excess_pct[cat]:5.1f}% | {b_list}")
+
+    if args.topo:
+        print_topo_inspector(results)
+
+    if args.baseline_in:
+        print_baseline_diff(results, args.baseline_in)
 
     if args.json_out:
         with open(args.json_out, "w") as f:
