@@ -949,6 +949,52 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
             }
         }
 
+        /* --- Exact IEEE-754 Power-of-Two FP Division -> Multiplication --- */
+        /* Dividing by +/-2^k (mantissa == 0, normal reciprocal) is bit-exact
+         * as multiplying by +/-2^-k, turning a 10-14 cycle fdiv into a 3-cycle fmul. */
+        if (op == OP_FDIV && n->in0 != WIRE_NONE && n->in1 != WIRE_NONE &&
+            n->in1 >= start && n->in1 < i) {
+            Node *a1 = &g_cf.nodes[n->in1];
+            if (a1->op == OP_CONST && (a1->flags & FLAG_FLOAT) &&
+                ((n->flags ^ a1->flags) & FLAG_F32) == 0) {
+                bool is_f32 = (n->flags & FLAG_F32) != 0;
+                uint64_t recip_bits = 0;
+                bool is_pow2 = false;
+                if (is_f32) {
+                    uint32_t b = (uint32_t)g_cf.consts[a1->imm];
+                    uint32_t exp = (b >> 23) & 0xFFu;
+                    if ((b & 0x7FFFFFu) == 0 && exp >= 2u && exp <= 253u) {
+                        recip_bits = (uint64_t)((b & 0x80000000u) | ((254u - exp) << 23));
+                        is_pow2 = true;
+                    }
+                } else {
+                    uint64_t b = (uint64_t)g_cf.consts[a1->imm];
+                    uint64_t exp = (b >> 52) & 0x7FFu;
+                    if ((b & 0x000FFFFFFFFFFFFFULL) == 0 && exp >= 2u && exp <= 2045u) {
+                        recip_bits = (b & (1ULL << 63)) | ((2046ULL - exp) << 52);
+                        is_pow2 = true;
+                    }
+                }
+                if (is_pow2) {
+                    /* Safe to rewrite a1 in place if n is its sole user in this core */
+                    bool sole = true;
+                    for (uint32_t u = n->in1 + 1; u < end; u++) {
+                        if (u == i) continue;
+                        const Node *un = &g_cf.nodes[u];
+                        if (un->flags & FLAG_DEAD) continue;
+                        if (un->in0 == n->in1 || un->in1 == n->in1 || un->in2 == n->in1) {
+                            sole = false; break;
+                        }
+                    }
+                    if (sole) {
+                        a1->imm = (int32_t)cf_add_const((int64_t)recip_bits);
+                        n->op   = OP_FMUL;
+                        op      = OP_FMUL;
+                    }
+                }
+            }
+        }
+
         /* --- Constant Folding (FP conversions: F32/F64, ITOF/UTOF) --- */
         /* FTOI/FTOU handled separately below (range-checked). */
         if ((op == OP_F32_TO_F64 || op == OP_F64_TO_F32 ||
