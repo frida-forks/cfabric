@@ -1544,7 +1544,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 if (ow < (int32_t)start || ow >= (int32_t)i) continue;
                 const Node *on = &g_cf.nodes[ow];
                 if ((on->flags & FLAG_DEAD) || on->reg != c_arr[r] || pnr_op_is_vec(on->op)) continue;
-                if (f_arr[r] <= best_end) continue;
+                if (f_arr[r] <= best_end || s_last_use[ow] >= main_end) continue;
                 if (g_cf_node_heat[ow] > g_cf_node_heat[i]) continue;
                 /* Ensure no other live node between ow and i shares c_arr[r] */
                 bool shared = false;

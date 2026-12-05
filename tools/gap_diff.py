@@ -32,15 +32,16 @@ SIMD_OP_RE = re.compile(r"\.(2d|4s|2s|4h|8h|8b|16b)\b")
 FP_MNEM_RE = re.compile(r"^f(add|sub|mul|div|madd|msub|nmadd|nmsub|sqrt|abs|neg|min|max|cmp|cvt|mov)")
 
 
-def strip_static_funcs(src: str) -> str:
-    """Expose static functions so both CFabric and Clang -O3 emit matching symbols."""
-    # Only strip `static` at start of line when followed by a function-like header (not arrays/globals)
+def strip_static_for(src: str, keep_public: set) -> str:
+    """Expose only the non-inlined hotspot functions so inlining matches the real build 1:1."""
     out = []
     for line in src.splitlines(keepends=True):
         if line.startswith("static ") and "(" in line and not line.lstrip().startswith("static const"):
-            out.append(line[len("static "):])
-        else:
-            out.append(line)
+            m = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", line)
+            if m and m.group(1) in keep_public:
+                out.append(line[len("static "):])
+                continue
+        out.append(line)
     return "".join(out)
 
 
@@ -153,8 +154,6 @@ def analyze_benchmark(name: str, src_code: str, reps: int):
         o3_bin = os.path.join(td, "o3.bin")
         with open(src, "w") as f:
             f.write(src_code)
-        with open(pub, "w") as f:
-            f.write(strip_static_funcs(src_code))
 
         # 1. Wall clock: CFabric vs Clang -O3
         subprocess.run(["clang", "-O3", "-lm", src, "-o", o3_bin], check=True)
@@ -174,12 +173,15 @@ def analyze_benchmark(name: str, src_code: str, reps: int):
         t_cf = statistics.median(cf_times)
         t_o3 = statistics.median(o3_times)
 
-        # 2. PGO v2 heatmap on pub source (fast 1-iter profile)
-        subprocess.run([CF, f"--profile-gen={prof}", pub], capture_output=True, text=True, check=True)
-        hm = subprocess.run([CF, f"--profile-use={prof}", "--heatmap", pub],
+        # 2. PGO v2 heatmap on original source (with all `static` intact!)
+        subprocess.run([CF, f"--profile-gen={prof}", src], capture_output=True, text=True, check=True)
+        hm = subprocess.run([CF, f"--profile-use={prof}", "--heatmap", src],
                             capture_output=True, text=True, check=True)
         cores = parse_heatmap(hm.stderr)
         total_crit = sum(c["crit_cost"] for c in cores) or 1
+        keep_pub = {c["name"] for c in cores if c["name"] not in ("main", "_now_ms", "__cf_init_globals")}
+        with open(pub, "w") as f:
+            f.write(strip_static_for(src_code, keep_pub))
 
         # 3. Compile both to .o and disassemble
         subprocess.run([CF, "-c", "-o", cf_o, pub], capture_output=True, text=True, check=True)
