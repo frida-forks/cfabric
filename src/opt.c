@@ -5165,9 +5165,11 @@ static void pass_switch_tail_dup(IPCore *core) {
         if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) s_opt_lbl_pos[n->imm] = i;
     }
 
-    /* Find a qualifying OP_SWITCH_TBL preceded by a short, self-contained header BB */
+    /* Find a qualifying OP_SWITCH_TBL preceded by a short, self-contained header */
     uint32_t sw_pos = 0, hdr_pos = 0, hdr_lbl = 0;
     uint32_t hdr_live = 0;
+    int32_t  tramp_lbl = -1;
+    uint32_t n_sites = 0;
     bool found = false;
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
@@ -5175,21 +5177,56 @@ static void pass_switch_tail_dup(IPCore *core) {
         uint32_t tid = (uint32_t)n->imm;
         if (g_cf.switch_tables[tid].count == 0 || g_cf.switch_tables[tid].count > 32) continue;
 
-        /* Walk backward to find the OP_LABEL starting this BB */
+        /* Walk backward to find the loop-header OP_LABEL (targeted by >=2 backedges).
+         * Allow up to 3 conditional guards (e.g. `if (pc < 0 || pc >= len) break;`)
+         * and up to 2 internal labels inside the header. */
         int32_t lp = -1;
         uint32_t live = 1; /* count OP_SWITCH_TBL itself */
+        uint32_t n_guards = 0, n_int_lbls = 0;
         bool ok = true;
         for (int32_t p = (int32_t)i - 1; p >= (int32_t)start; p--) {
             const Node *pn = &g_cf.nodes[p];
             if ((pn->flags & FLAG_DEAD) || pn->op == OP_NOP) continue;
-            if (pn->op == OP_LABEL) { lp = p; break; }
+            if (pn->op == OP_LABEL) {
+                uint32_t cand_lbl = (uint32_t)pn->imm;
+                /* Check if cand_lbl is targeted by >= 2 OP_JMPs after sw_pos (directly or via trampoline) */
+                int32_t cand_tramp = -1;
+                for (uint32_t t = i + 1; t < end; t++) {
+                    const Node *tn = &g_cf.nodes[t];
+                    if ((tn->flags & FLAG_DEAD) || tn->op != OP_LABEL) continue;
+                    uint32_t k = t + 1;
+                    while (k < end && ((g_cf.nodes[k].flags & FLAG_DEAD) ||
+                                       g_cf.nodes[k].op == OP_NOP || g_cf.nodes[k].op == OP_LABEL)) k++;
+                    if (k < end && g_cf.nodes[k].op == OP_JMP && (uint32_t)g_cf.nodes[k].imm == cand_lbl) {
+                        cand_tramp = tn->imm;
+                        break;
+                    }
+                }
+                uint32_t sites = 0;
+                for (uint32_t t = i + 1; t < end; t++) {
+                    const Node *tn = &g_cf.nodes[t];
+                    if ((tn->flags & FLAG_DEAD) || tn->op != OP_JMP) continue;
+                    if ((uint32_t)tn->imm == cand_lbl || (cand_tramp >= 0 && tn->imm == cand_tramp)) sites++;
+                }
+                if (sites >= 2) {
+                    lp = p; hdr_lbl = cand_lbl; tramp_lbl = cand_tramp; n_sites = sites;
+                    break;
+                }
+                if (++n_int_lbls > 2 || ++live > 24) { ok = false; break; }
+                continue;
+            }
+            if (pn->op == OP_BRZ || pn->op == OP_BRNZ ||
+                pn->op == OP_BR_CMP || pn->op == OP_BR_CMP_IMM || pn->op == OP_JMP) {
+                if (++n_guards > 4 || ++live > 24) { ok = false; break; }
+                continue;
+            }
             if (is_opt_branch(pn->op) || pn->op == OP_RET || pn->op == OP_SWITCH_TBL ||
                 pn->op == OP_CORE_CALL || pn->op == OP_EXTERN_CALL || pn->op == OP_CALL_IND ||
                 pn->op == OP_CORE_TAIL || pn->op == OP_MEM_ST || pn->op == OP_MEM_BLOCK ||
                 cf_op_is_atomic(pn->op) || cf_op_is_inline_asm(pn->op)) {
                 ok = false; break;
             }
-            if (++live > 12) { ok = false; break; }
+            if (++live > 24) { ok = false; break; }
         }
         if (!ok || lp < 0) continue;
 
@@ -5206,40 +5243,25 @@ static void pass_switch_tail_dup(IPCore *core) {
         if (!ok) continue;
         sw_pos   = i;
         hdr_pos  = (uint32_t)lp;
-        hdr_lbl  = (uint32_t)g_cf.nodes[lp].imm;
         hdr_live = live;
         found    = true;
         break;
     }
-    if (!found) return;
-
-    /* Identify any trampoline label `L_brk` whose first live op is `OP_JMP hdr_lbl` */
-    int32_t tramp_lbl = -1;
-    for (uint32_t i = sw_pos + 1; i < end; i++) {
-        const Node *n = &g_cf.nodes[i];
-        if ((n->flags & FLAG_DEAD) || n->op != OP_LABEL) continue;
-        uint32_t k = i + 1;
-        while (k < end && ((g_cf.nodes[k].flags & FLAG_DEAD) ||
-                           g_cf.nodes[k].op == OP_NOP || g_cf.nodes[k].op == OP_LABEL)) k++;
-        if (k < end && g_cf.nodes[k].op == OP_JMP && (uint32_t)g_cf.nodes[k].imm == hdr_lbl) {
-            tramp_lbl = n->imm;
-            break;
-        }
-    }
-
-    /* Count tail-duplication sites (OP_JMP to hdr_lbl or tramp_lbl after sw_pos) */
-    uint32_t n_sites = 0;
-    for (uint32_t i = sw_pos + 1; i < end; i++) {
-        const Node *n = &g_cf.nodes[i];
-        if ((n->flags & FLAG_DEAD) || n->op != OP_JMP) continue;
-        if ((uint32_t)n->imm == hdr_lbl || (tramp_lbl >= 0 && n->imm == tramp_lbl)) {
-            n_sites++;
-        }
-    }
-    if (n_sites < 2 || n_sites > 32) return;
+    if (!found || n_sites < 2 || n_sites > 32) return;
     uint32_t extra = n_sites * hdr_live;
     if ((end - start) + extra + 16 >= INLINE_BUF_CAP) return;
     if (g_cf.node_count + (end - start) + extra + 16 >= MAX_NODES) return;
+
+    /* Collect any internal labels inside (hdr_pos..sw_pos) so each clone gets fresh ones */
+    uint32_t int_lbl_old[4];
+    int n_int_old = 0;
+    for (uint32_t k = hdr_pos + 1; k < sw_pos; k++) {
+        const Node *kn = &g_cf.nodes[k];
+        if (!(kn->flags & FLAG_DEAD) && kn->op == OP_LABEL && n_int_old < 4) {
+            int_lbl_old[n_int_old++] = (uint32_t)kn->imm;
+        }
+    }
+    if (g_cf.label_count + n_sites * (uint32_t)n_int_old + 4 >= MAX_LABELS) return;
 
     /* Rebuild core in s_inl_buf[], replacing each backedge OP_JMP with a cloned dispatch */
     uint32_t out_cnt = 0;
@@ -5249,9 +5271,16 @@ static void pass_switch_tail_dup(IPCore *core) {
         if (i > sw_pos && n.op == OP_JMP &&
             ((uint32_t)n.imm == hdr_lbl || (tramp_lbl >= 0 && n.imm == tramp_lbl))) {
             s_caller_map[i] = WIRE_NONE;
+            uint32_t int_lbl_new[4];
+            for (int m = 0; m < n_int_old; m++) int_lbl_new[m] = cf_new_label(0);
             for (uint32_t k = hdr_pos + 1; k <= sw_pos; k++) {
                 Node kn = g_cf.nodes[k];
                 if ((kn.flags & FLAG_DEAD) || kn.op == OP_NOP) { s_cal_map[k] = WIRE_NONE; continue; }
+                if (kn.op == OP_LABEL || is_opt_branch(kn.op)) {
+                    for (int m = 0; m < n_int_old; m++) {
+                        if ((uint32_t)kn.imm == int_lbl_old[m]) { kn.imm = (int32_t)int_lbl_new[m]; break; }
+                    }
+                }
                 if (kn.in0 != WIRE_NONE) kn.in0 = s_cal_map[kn.in0];
                 if (kn.in1 != WIRE_NONE) kn.in1 = s_cal_map[kn.in1];
                 if (kn.in2 != WIRE_NONE) kn.in2 = s_cal_map[kn.in2];
