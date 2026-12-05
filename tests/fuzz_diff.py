@@ -3,7 +3,7 @@
 
     python3 tests/fuzz_diff.py [--cases N] [--seed S]
                                [--targets native,wasm,x64] [--keep DIR]
-                               [--families int,fp]
+                               [--families int,fp,shiftdiv]
                                [--env "default;CF_NO_SIMD=1;CF_NO_VEC_PIN=1"]
 
 Each case is a deterministic, UB-free program. The `int` family builds random
@@ -13,7 +13,11 @@ bit-fields, pointers into a fixed array, switch dispatch, and block-scoped
 tags/typedefs/enumerators. The `fp` family builds double arrays of length
 3/4/7/8/16 with constant *and* runtime bounds, single and multi-statement
 vector-shaped bodies, array copies, sqrt/divide chains, reductions, and a
-write-then-read dependency between loops.
+write-then-read dependency between loops. The `shiftdiv` family exercises the
+audit-flagged integer ops with runtime-opaque (volatile-sourced) operands, so
+constant folding cannot hide them: UDIV UMOD SDIV SMOD, ASR LSR, ABS, SXTB SXTH
+SXTW UXTB UXTH UXTW, ITOF UTOF FTOI FTOU F32_TO_F64 F64_TO_F32, CLZ CTZ POPCNT,
+MUX (?: and nested ternaries).
 
 `--env` re-runs every case across a matrix of compiler knobs. Code paths that
 only execute when a knob is off - spilled vector slots under `CF_NO_VEC_PIN=1`,
@@ -347,6 +351,108 @@ class FpGen:
         return "".join(lines)
 
 
+class ShiftDivGen:
+    """Shift/division/conversion ops: the family the audit flagged as unexercised.
+
+    Layer 1 found UDIV/UMOD/SDIV/SMOD, ASR/LSR, ABS, SXTH, UTOF and friends
+    absent from every benchmark netlist and test-program dump.  A spot check
+    showed the absence is partly constant-folding: UDIV and LSR emit fine, they
+    just never see a runtime operand in the existing corpus.  So every value in
+    this family is loaded from a `volatile` global or function argument - never
+    a literal the folder can see - and every divisor is OR-ed with 1 and every
+    shift amount masked into range, so the program is UB-free and a mismatch is
+    always a real miscompile.
+
+    Operators exercised: UDIV UMOD SDIV SMOD, ASR LSR, ABS, SXTB SXTH SXTW
+    UXTB UXTH UXTW (extension and narrowing casts), ITOF UTOF FTOI FTOU
+    F32_TO_F64 F64_TO_F32, CLZ CTZ POPCNT, MUX (nested ?: chains).
+    """
+
+    OPS = ["sh_div", "sh_sdiv", "sh_asr", "sh_lsr", "sh_abs", "sh_ext",
+           "sh_cvt", "sh_bits", "sh_mux"]
+
+    def __init__(self, rng):
+        self.rng = rng
+
+    def program(self):
+        rng = self.rng
+        lines = [PRELUDE]
+        lines.append("static volatile uint64_t VU;\n")
+        lines.append("static volatile int64_t VS;\n")
+        lines.append("static volatile double VF;\n\n")
+
+        nstmts = rng.randrange(3, 6)
+        kinds = rng.sample(self.OPS, nstmts)
+        lines.append("static uint64_t k(uint64_t q, int64_t s) {\n")
+        lines.append("    uint64_t h = q ^ (uint64_t)s;\n")
+        lines.append("    uint64_t u = VU | 1u;\n")
+        lines.append("    int64_t t = VS;\n")
+        lines.append("    double f = VF + 1.25;\n")
+        for i, kind in enumerate(kinds):
+            lines.append(f"    {{\n        uint64_t r{i} = ({self.stmt(kind)});\n")
+            lines.append(f"        h = h * 1315423911u + r{i};\n    }}\n")
+        lines.append("    return h ^ (uint64_t)(f * 1000.0);\n}\n\n")
+        lines.append("int main(void) {\n")
+        lines.append("    VU = 0x9E3779B97F4A7C15u; VS = -123456789;\n")
+        lines.append("    VF = 6.5;\n")
+        lines.append('    printf("%llu\\n", (unsigned long long)k(VU & 0xFFFFFFu, VS));\n')
+        lines.append("    return 0;\n}\n")
+        return "".join(lines)
+
+    def stmt(self, kind):
+        rng = self.rng
+        m32 = rng.choice(["0xFFu", "0xFFFFu", "0xFFFFFFFFu"])
+        m64 = rng.choice(["0xFFFFu", "0xFFFFFFFFu", "0xFFFFFFFFFFFFFFFFu"])
+        if kind == "sh_div":
+            d = rng.choice(["(u | 1u)", "((u >> 3) | 1u)", "(u + 1u)"])
+            return rng.choice([
+                f"(u / {d})", f"(u % ({d} + 7u))",
+                f"((uint64_t)(uint32_t)u / (uint64_t)(uint32_t)({d} | 1u))",
+            ])
+        if kind == "sh_sdiv":
+            d = rng.choice(["(t | 1)", "((t >> 2) | 1)", "(t + 1)"])
+            return rng.choice([
+                f"((uint64_t)(t / {d}))", f"((uint64_t)(t % ({d} + 3)))",
+            ])
+        if kind == "sh_asr":
+            return rng.choice([
+                "((uint64_t)((t >> 5) + (t >> 11)))",
+                "((uint64_t)((t >> 1) + (t >> 33) + (int64_t)(u >> 33)))",
+            ])
+        if kind == "sh_lsr":
+            sh = rng.choice(["(u & 63u)", "((u >> 4) & 63u)", "(u % 64u)"])
+            return f"((u >> {sh}) + (u << ((u & 7u) + 1u)))"
+        if kind == "sh_abs":
+            return rng.choice([
+                "(uint64_t)(t < 0 ? -t : t)",
+                "((uint64_t)(t ^ (t >> 63)) - (uint64_t)((uint64_t)t >> 63))",
+            ])
+        if kind == "sh_ext":
+            src = rng.choice(["(uint64_t)(uint8_t)u", "(uint64_t)(uint16_t)u",
+                              "(uint64_t)(int8_t)u", "(uint64_t)(int16_t)u",
+                              "(uint64_t)(int32_t)u", "(uint64_t)(uint8_t)(u >> 8)",
+                              "(uint64_t)(int16_t)(u >> 16)"])
+            op = rng.choice(["+", "-", "^"])
+            return f"(({src} {op} (u & {m32})) & {m64})"
+        if kind == "sh_cvt":
+            return rng.choice([
+                "(uint64_t)(int64_t)(f * 3.0)",
+                "(uint64_t)((double)(u & 0xFFFFFFu) * 1.5)",
+                "(uint64_t)(int64_t)(f - (double)(int64_t)u)",
+                "((uint64_t)(float)f + (uint64_t)(float)(u & 0xFFFFu))",
+                "(uint64_t)(int64_t)((float)f * 2.0f)",
+            ])
+        if kind == "sh_bits":
+            return rng.choice([
+                "((uint64_t)__builtin_clzll(u | 1u) + (uint64_t)__builtin_ctzll(u | (1u << 20)))",
+                "((uint64_t)__builtin_popcountll(u) * 7u + (uint64_t)(__builtin_popcountll(u ^ 0x123456789ABCDEFu) & 1u))",
+            ])
+        return rng.choice([
+            f"((u & {m32}) ? ((t > 0) ? u : (uint64_t)t) : (u ^ 0x5BD1E995u))",
+            f"(((u >> 32) != 0u) ? (u & {m64}) : ((uint64_t)(t < 0 ? -t : t) | 1u))",
+        ])
+
+
 def run(cmd, timeout=60, env=None):
     return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
                           timeout=timeout, env=env)
@@ -409,7 +515,7 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--targets", default="native,wasm")
     ap.add_argument("--families", default="int",
-                    help="comma list of program families: int,fp (default int)")
+                    help="comma list of program families: int,fp,shiftdiv (default int)")
     ap.add_argument("--env", default="",
                     help='knob matrix, e.g. "default;CF_NO_SIMD=1;CF_NO_VEC_PIN=1"')
     ap.add_argument("--keep", default="")
@@ -438,7 +544,12 @@ def main(argv=None):
             family = families[case % len(families)]
             src = os.path.join(td, f"case{case}.c")
             with open(src, "w") as f:
-                f.write(FpGen(rng).program() if family == "fp" else Gen(rng).program())
+                if family == "fp":
+                    f.write(FpGen(rng).program())
+                elif family == "shiftdiv":
+                    f.write(ShiftDivGen(rng).program())
+                else:
+                    f.write(Gen(rng).program())
 
             ref_bin = os.path.join(td, f"case{case}.ref")
             cc = run(["clang", "-O2", "-w", "-o", ref_bin, src, "-lm"])

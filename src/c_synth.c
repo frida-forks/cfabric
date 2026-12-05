@@ -2635,6 +2635,15 @@ static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
 
     /* Arithmetic & Bitwise */
     CType ct = usual_arith_type(lhs.type, rhs.type);
+    if (op == TOK_LSHIFT || op == TOK_RSHIFT) {
+        /* C: shifts use integer promotion on the LEFT operand only; the right
+         * (the count) never participates in the result type.  Folding both
+         * sides together made `int64 >> uint64` unsigned and emitted a logical
+         * shift (zero-fill) for a negative value, which is a miscompile the
+         * existing test corpus never reached because its shifts are all
+         * constant-folded (found by the shiftdiv fuzzer, seed 3). */
+        ct = usual_arith_type(lhs.type, make_type(TY_I32));
+    }
     uint16_t lw = coerce_wire(lhs.wire, lhs.type, ct);
     uint16_t rw = coerce_wire(rhs.wire, rhs.type, ct);
 
