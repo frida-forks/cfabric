@@ -2433,8 +2433,71 @@ static uint32_t parse_sizeof(void) {
     return cf_type_size(ty);
 }
 
+static void skip_generic_assoc_expr(void) {
+    int depth = 0;
+    while (peek_kind() != TOK_EOF) {
+        uint16_t tk = peek_kind();
+        if (depth == 0 && (tk == TOK_COMMA || tk == TOK_RPAREN)) break;
+        if (tk == TOK_LPAREN || tk == TOK_LBRACK || tk == TOK_LBRACE) depth++;
+        else if (tk == TOK_RPAREN || tk == TOK_RBRACK || tk == TOK_RBRACE) {
+            if (depth > 0) depth--;
+        }
+        cf_token_pos++;
+    }
+}
+
+static bool generic_type_match(CType a, CType b) {
+    return a.base == b.base && a.ptr_depth == b.ptr_depth && a.fn_sig == b.fn_sig;
+}
+
+static ExprVal synth_generic(void) {
+    uint32_t line = cur_line();
+    cf_token_pos++; /* _Generic */
+    expect_tok(TOK_LPAREN, "'(' after _Generic");
+    uint32_t saved_nodes = g_cf.node_count;
+    ExprVal ctrl = synth_assign();
+    g_cf.node_count = saved_nodes; /* controlling expression is not evaluated */
+    CType ctype = ctrl.type;
+    if (ctype.is_array) {
+        ctype.is_array = 0;
+        ctype = cf_ptr_to(ctype);
+    }
+    expect_tok(TOK_COMMA, "',' after _Generic controlling expression");
+
+    int32_t match_pos = -1;
+    int32_t default_pos = -1;
+    while (peek_kind() != TOK_RPAREN && peek_kind() != TOK_EOF) {
+        if (peek_kind() == TOK_KW_DEFAULT) {
+            cf_token_pos++;
+            expect_tok(TOK_COLON, "':' after default in _Generic");
+            if (default_pos < 0) default_pos = (int32_t)cf_token_pos;
+            skip_generic_assoc_expr();
+        } else {
+            CType assoc = cf_parse_type_name();
+            expect_tok(TOK_COLON, "':' after type in _Generic");
+            if (match_pos < 0 && generic_type_match(ctype, assoc))
+                match_pos = (int32_t)cf_token_pos;
+            skip_generic_assoc_expr();
+        }
+        if (peek_kind() == TOK_COMMA) cf_token_pos++;
+        else break;
+    }
+    expect_tok(TOK_RPAREN, "')' after _Generic");
+    int32_t chosen = (match_pos >= 0) ? match_pos : default_pos;
+    if (chosen < 0) cf_die((int)line, "_Generic: no matching type and no default");
+    uint32_t end_pos = cf_token_pos;
+    cf_token_pos = (uint32_t)chosen;
+    ExprVal res = synth_assign();
+    cf_token_pos = end_pos;
+    return res;
+}
+
 static ExprVal synth_unary(void) {
     uint16_t k = peek_kind();
+
+    if (k == TOK_IDENT && tok_is_ident_eq(cur_tok(), CF_STR_LIT("_Generic"))) {
+        return synth_generic();
+    }
 
     if (k == TOK_LAND) {
         uint32_t label = parse_label_address();
@@ -3877,6 +3940,8 @@ static int alloc_temp_vec_slot(void) {
  *   V5. 32B/iter SIMD sum & dot:       acc += a[i];  acc += a[i] * b[i];
  *   V7. 16B/32B-per-iter 2-term FMA:   dst[i] += x[i]*s1 (+|-) y[i]*s2;
  *                                      dst[i] += (x[i] (+|-) y[i]) * s;
+ *   V6b. 32B/iter shifted max/min:     dst[i] = max(c + src[i-k], cmp[i]);
+ *                                      c and k are loop-invariant scalars.
  * Includes runtime overlap checks and exact 1x scalar remainder loops.
  *
  * Step width is chosen by simd_step_elems(): long and runtime bounds keep the
@@ -5734,6 +5799,178 @@ static bool try_synth_simd_minmax_for(uint32_t in_s, uint32_t in_e, uint32_t bod
     return true;
 }
 
+/* --- V6b: 32B/iter shifted-index max/min relaxation ------------------------
+ * Matches the DP/update shape
+ *     dst[iv] = max_int(c + src[iv - k], dst[iv]);
+ * where c and k are scalar locals that the loop body does not modify and
+ * src/dst are unit-stride int32/f32/f64 arrays.  Both the shift and the
+ * broadcast addend are loop-invariant, so a 16-byte load from src + (iv - k)
+ * is the lane-for-lane counterpart of the scalar access; the vector loop
+ * stops at bound - (step-1), keeping every shifted lane in bounds. */
+static bool try_synth_simd_shift_max_for(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
+                                         CfStr iv_name, LocalVar *iv_loc,
+                                         bool bound_is_const, int64_t bound_c, LocalVar *bound_loc) {
+    if (getenv("CF_NO_SIMD")) return false;
+    if (g_cf.cli_flags & CLI_VERILOG) return false;
+    if (g_cf.target_arch == ARCH_RV64 || g_cf.target_arch == ARCH_XTENSA ||
+        g_cf.target_arch == ARCH_WASM) return false;
+    if (g_cf.target_arch == ARCH_X64 && (g_cf.cli_flags & CLI_BARE_METAL)) return false;
+    if (s_cur_core->num_locals + 10 >= MAX_LOCALS) return false;
+    if (in_e <= in_s || in_e - in_s > 24) return false;
+
+    const Token *t = g_cf.tokens;
+    CfStr dst_name = {0}, src_name = {0}, cmp_name = {0}, c_name = {0}, k_name = {0};
+    bool is_max = false;
+    uint32_t p = in_s;
+
+    /* dst[iv] = name( ... ) ; */
+    if (t[p].kind == TOK_IDENT) dst_name = tok_name(&t[p]); else return false;
+    p++;
+    if (t[p].kind != TOK_LBRACK || !tok_is_ident_eq(&t[p + 1], iv_name) ||
+        t[p + 2].kind != TOK_RBRACK) return false;
+    p += 3;
+    if (t[p++].kind != TOK_ASSIGN) return false;
+    if (t[p].kind != TOK_IDENT) return false;
+    CfStr fn = tok_name(&t[p]);
+    is_max = cf_str_eq(fn, CF_STR_LIT("max")) || cf_str_eq(fn, CF_STR_LIT("max_int")) ||
+             cf_str_eq(fn, CF_STR_LIT("max_i32"));
+    bool is_min = cf_str_eq(fn, CF_STR_LIT("min")) || cf_str_eq(fn, CF_STR_LIT("min_int"));
+    if (!is_max && !is_min) return false;
+    p++;
+    if (t[p++].kind != TOK_LPAREN) return false;
+
+    /* c + src[iv - k], or the commutative src[iv - k] + c */
+    bool sc_first = (t[p].kind == TOK_IDENT && t[p + 1].kind == TOK_PLUS);
+    if (sc_first) {
+        c_name = tok_name(&t[p]);
+        p += 2;
+    }
+    if (t[p].kind != TOK_IDENT || t[p + 1].kind != TOK_LBRACK ||
+        !tok_is_ident_eq(&t[p + 2], iv_name) || t[p + 3].kind != TOK_MINUS ||
+        t[p + 4].kind != TOK_IDENT || t[p + 5].kind != TOK_RBRACK) return false;
+    src_name = tok_name(&t[p]);
+    k_name = tok_name(&t[p + 4]);
+    p += 6;
+    if (sc_first) {
+        if (t[p++].kind != TOK_COMMA) return false;
+    } else {
+        if (t[p++].kind != TOK_PLUS) return false;
+        c_name = tok_name(&t[p++]);
+        if (t[p++].kind != TOK_COMMA) return false;
+    }
+    /* The compared array need not be the stored-to array: knapsack writes
+     * row[w] but takes max(..., prev[w]). */
+    if (t[p].kind != TOK_IDENT) return false;
+    cmp_name = tok_name(&t[p]);
+    p++;
+    if (t[p].kind != TOK_LBRACK || !tok_is_ident_eq(&t[p + 1], iv_name) ||
+        t[p + 2].kind != TOK_RBRACK) return false;
+    p += 3;
+    if (t[p++].kind != TOK_RPAREN || t[p++].kind != TOK_SEMI || p != in_e) return false;
+
+    SimdArr dst_arr, src_arr, cmp_arr;
+    if (!resolve_simd_arr(dst_name, iv_loc, bound_loc, &dst_arr) ||
+        !resolve_simd_arr(src_name, iv_loc, bound_loc, &src_arr) ||
+        !resolve_simd_arr(cmp_name, iv_loc, bound_loc, &cmp_arr)) return false;
+    if (dst_arr.base_ty != src_arr.base_ty || dst_arr.base_ty != cmp_arr.base_ty) return false;
+    if (dst_arr.base_ty != TY_I32 && dst_arr.base_ty != TY_F32 && dst_arr.base_ty != TY_F64) return false;
+
+    int ci = cf_synth_find_local(c_name), ki = cf_synth_find_local(k_name);
+    if (ci < 0 || ki < 0) return false;
+    LocalVar *c_loc = &s_locals[ci], *k_loc = &s_locals[ki];
+    if (c_loc->on_stack || c_loc->type.ptr_depth != 0 || c_loc->type.is_array ||
+        c_loc == iv_loc || c_loc == bound_loc) return false;
+    if (k_loc->on_stack || k_loc->type.ptr_depth != 0 || k_loc->type.is_array ||
+        k_loc == iv_loc || k_loc == bound_loc || ty_is_float(k_loc->type)) return false;
+    bool is_fp = (dst_arr.base_ty == TY_F32 || dst_arr.base_ty == TY_F64);
+    if (is_fp != ty_is_float(c_loc->type)) return false;
+    if (ident_modified_in_tokens(in_s, in_e, c_name) ||
+        ident_modified_in_tokens(in_s, in_e, k_name)) return false;
+
+    int step_e = dst_arr.lanes * 2; /* 32 bytes/iter */
+    int d_slot = alloc_temp_int_slot(), s_slot = alloc_temp_int_slot();
+    int e_slot = alloc_temp_int_slot(), c_slot = alloc_temp_int_slot();
+    int v_slot = alloc_temp_vec_slot();
+    uint32_t lbl_vec = alloc_label(), lbl_rem_check = alloc_label(), lbl_end = alloc_label();
+
+    uint16_t bw0 = bound_is_const ? emit_const_int(bound_c) : read_flop(bound_loc->slot);
+    uint16_t kst = emit_const_int(step_e - 1);
+    uint16_t lim = emit_node(OP_SUB, FLAG_PURE, 0, bw0, kst, WIRE_NONE, 0);
+    uint16_t iv0 = read_flop(iv_loc->slot);
+    uint16_t c0  = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, iv0, lim, WIRE_NONE, 0);
+    flush_dirty_flops();
+    emit_node(OP_BRZ, 0, 0, c0, WIRE_NONE, WIRE_NONE, (int32_t)lbl_rem_check);
+
+    uint16_t db = emit_simd_arr_base(&dst_arr);
+    uint16_t sb = emit_simd_arr_base(&src_arr);
+    uint16_t cb = emit_simd_arr_base(&cmp_arr);
+    if (!(dst_arr.is_glob && src_arr.is_glob && dst_arr.id != src_arr.id)) {
+        emit_simd_alias_guard(db, sb, 32, lbl_rem_check);
+    }
+    if (!(dst_arr.is_glob && cmp_arr.is_glob && dst_arr.id != cmp_arr.id)) {
+        emit_simd_alias_guard(db, cb, 32, lbl_rem_check);
+    }
+    uint16_t sw = coerce_wire(read_flop(c_loc->slot), c_loc->type, make_type(dst_arr.base_ty));
+    uint16_t vs = emit_node(OP_VSPLAT, FLAG_PURE | FLAG_FLOAT, dst_arr.vec_kind, sw, WIRE_NONE, WIRE_NONE, 0);
+    emit_node(OP_FFLOP_WR, FLAG_FLOAT, 0, vs, WIRE_NONE, WIRE_NONE, v_slot);
+
+    uint16_t kv  = read_flop(k_loc->slot);
+    uint16_t siv = emit_simd_scaled_iv(iv0, dst_arr.elem_sh);
+    uint16_t slm = emit_simd_scaled_iv(lim, dst_arr.elem_sh);
+    uint16_t skv = emit_simd_scaled_iv(kv, dst_arr.elem_sh);
+    emit_node(OP_FFLOP_WR, 0, 0, emit_node(OP_ADD, FLAG_PURE, 0, db, siv, WIRE_NONE, 0),
+              WIRE_NONE, WIRE_NONE, d_slot);
+    uint16_t sbase = emit_node(OP_ADD, FLAG_PURE, 0, sb, siv, WIRE_NONE, 0);
+    uint16_t ebase = emit_node(OP_ADD, FLAG_PURE, 0, sb, slm, WIRE_NONE, 0);
+    emit_node(OP_FFLOP_WR, 0, 0, emit_node(OP_SUB, FLAG_PURE, 0, sbase, skv, WIRE_NONE, 0),
+              WIRE_NONE, WIRE_NONE, s_slot);
+    emit_node(OP_FFLOP_WR, 0, 0, emit_node(OP_SUB, FLAG_PURE, 0, ebase, skv, WIRE_NONE, 0),
+              WIRE_NONE, WIRE_NONE, e_slot);
+    emit_node(OP_FFLOP_WR, 0, 0, emit_node(OP_ADD, FLAG_PURE, 0, cb, siv, WIRE_NONE, 0),
+              WIRE_NONE, WIRE_NONE, c_slot);
+    flush_and_invalidate_flops();
+
+    emit_label(lbl_vec);
+    uint16_t dp = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, d_slot);
+    uint16_t sp = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, s_slot);
+    uint16_t ep = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, e_slot);
+    uint16_t cp = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, c_slot);
+    uint16_t a0 = emit_node(OP_VLOAD, FLAG_PURE | FLAG_FLOAT, dst_arr.vec_kind, sp, WIRE_NONE, WIRE_NONE, 0);
+    uint16_t a1 = emit_node(OP_VLOAD, FLAG_PURE | FLAG_FLOAT, dst_arr.vec_kind, sp, WIRE_NONE, WIRE_NONE, 16);
+    uint16_t bc = emit_node(OP_FFLOP_RD, FLAG_PURE | FLAG_FLOAT, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, v_slot);
+    a0 = emit_node(OP_VADD, FLAG_PURE | FLAG_FLOAT, dst_arr.vec_kind, a0, bc, WIRE_NONE, 0);
+    a1 = emit_node(OP_VADD, FLAG_PURE | FLAG_FLOAT, dst_arr.vec_kind, a1, bc, WIRE_NONE, 0);
+    uint16_t d0 = emit_node(OP_VLOAD, FLAG_PURE | FLAG_FLOAT, dst_arr.vec_kind, cp, WIRE_NONE, WIRE_NONE, 0);
+    uint16_t d1 = emit_node(OP_VLOAD, FLAG_PURE | FLAG_FLOAT, dst_arr.vec_kind, cp, WIRE_NONE, WIRE_NONE, 16);
+    uint8_t mop = is_max ? OP_VMAX : OP_VMIN;
+    d0 = emit_node(mop, FLAG_PURE | FLAG_FLOAT, dst_arr.vec_kind, a0, d0, WIRE_NONE, 0);
+    d1 = emit_node(mop, FLAG_PURE | FLAG_FLOAT, dst_arr.vec_kind, a1, d1, WIRE_NONE, 0);
+    emit_node(OP_VSTORE, 0, dst_arr.vec_kind, dp, WIRE_NONE, d0, 0);
+    emit_node(OP_VSTORE, 0, dst_arr.vec_kind, dp, WIRE_NONE, d1, 16);
+    uint16_t k32 = emit_const_int(32);
+    uint16_t dpn = emit_node(OP_ADD, FLAG_PURE, 0, dp, k32, WIRE_NONE, 0);
+    uint16_t spn = emit_node(OP_ADD, FLAG_PURE, 0, sp, k32, WIRE_NONE, 0);
+    uint16_t cpn = emit_node(OP_ADD, FLAG_PURE, 0, cp, k32, WIRE_NONE, 0);
+    emit_node(OP_FFLOP_WR, 0, 0, dpn, WIRE_NONE, WIRE_NONE, d_slot);
+    emit_node(OP_FFLOP_WR, 0, 0, spn, WIRE_NONE, WIRE_NONE, s_slot);
+    emit_node(OP_FFLOP_WR, 0, 0, cpn, WIRE_NONE, WIRE_NONE, c_slot);
+    uint16_t cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, spn, ep, WIRE_NONE, 0);
+    /* Advance the induction variable inside the loop body, before the back edge,
+     * so the scalar tail starts at the first element the vector loop did not do. */
+    uint16_t ivr = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, iv_loc->slot);
+    uint16_t kstep = emit_const_int(step_e);
+    uint16_t niv = emit_node(OP_ADD, FLAG_PURE, 0, ivr, kstep, WIRE_NONE, 0);
+    emit_node(OP_FFLOP_WR, 0, 0, niv, WIRE_NONE, WIRE_NONE, iv_loc->slot);
+    emit_node(OP_BRNZ, 0, 0, cmp, WIRE_NONE, WIRE_NONE, (int32_t)lbl_vec);
+    flush_and_invalidate_flops();
+    emit_simd_tail_loop(body_pos, iv_loc, bound_is_const, bound_c, bound_loc, lbl_rem_check, lbl_end);
+    if (getenv("CF_SIMD_DEBUG")) {
+        fprintf(stderr, "[simd] V6b MATCH L%u: %.*s[%.*s - k] max\n",
+                g_cf.tokens[in_s].line, CF_STR_FMT(dst_name), CF_STR_FMT(src_name));
+    }
+    return true;
+}
+
 static bool expr_has_short_circuit(uint32_t pos, uint16_t end_tok) {
     int depth = 0;
     bool found = false;
@@ -6744,6 +6981,26 @@ static void synth_stmt_value(ExprVal *value) {
                     }
                     emit_label(lbl_end);
 
+                    cf_token_pos = body_end;
+                    s_local_count = prev_locals;
+                    return;
+                }
+            }
+
+            /* Case C0b: V6b shifted-index max/min relaxation (DP updates with a
+             * max_int()/min_int() helper, which the other gates exclude). */
+            if (!has_nested && !has_ctrl && !has_jump &&
+                step_is_const && step_c == 1 && body_len <= 26 &&
+                (bound_is_const || bound_is_var)) {
+                uint32_t in_s = body_pos, in_e = body_end;
+                if (in_e >= in_s + 2 &&
+                    g_cf.tokens[in_s].kind == TOK_LBRACE &&
+                    g_cf.tokens[in_e - 1].kind == TOK_RBRACE) {
+                    in_s++;
+                    in_e--;
+                }
+                if (try_synth_simd_shift_max_for(in_s, in_e, body_pos, iv_name, iv_loc,
+                                                 bound_is_const, bound_c, bound_loc)) {
                     cf_token_pos = body_end;
                     s_local_count = prev_locals;
                     return;

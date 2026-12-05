@@ -556,6 +556,43 @@ static CfStr substitute_macro(const MacroDef *m, CfStr body, const CfStr *args, 
             }
             const char *id = p;
             while (p < end && is_ident_char(*p)) p++;
+            if (!stringify && m->variadic && cf_str_eq(cf_str_between(id, p), CF_STR_LIT("__VA_OPT__"))) {
+                const char *q = p;
+                while (q < end && is_pp_space(*q)) q++;
+                if (q < end && *q == '(') {
+                    q++;
+                    const char *opt_start = q;
+                    int paren = 1;
+                    while (q < end && paren > 0) {
+                        if (*q == '"' || *q == '\'') {
+                            char quote = *q++;
+                            while (q < end && *q != quote) {
+                                if (*q == '\\' && q + 1 < end) q++;
+                                q++;
+                            }
+                            if (q < end) q++;
+                            continue;
+                        }
+                        if (*q == '(') paren++;
+                        else if (*q == ')') {
+                            paren--;
+                            if (paren == 0) break;
+                        }
+                        q++;
+                    }
+                    const char *opt_end = q;
+                    if (q < end && *q == ')') q++;
+                    append_macro_chunk(out, cf_str_between(segment, start), separate);
+                    bool has_va = nargs > m->num_params && args[m->num_params].len > 0;
+                    if (has_va) {
+                        expand_to_buf(cf_str_between(opt_start, opt_end), depth + 1, out, NULL, active, true);
+                    }
+                    p = q;
+                    segment = p;
+                    separate = true;
+                    continue;
+                }
+            }
             int idx = macro_param_index(m, cf_str_between(id, p));
             if (idx >= 0 && (idx < nargs || (m->variadic && idx == m->num_params))) {
                 CfStr arg = idx < nargs ? args[idx] : CF_STR_LIT("");
@@ -1237,6 +1274,20 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
                     active = ok;
                     if (ok) cond_stack[cond_sp - 1] |= 1;
                 }
+            } else if (cf_str_eq(directive, CF_STR_LIT("elifdef")) ||
+                       cf_str_eq(directive, CF_STR_LIT("elifndef"))) {
+                if (cond_sp > 0) {
+                    bool is_ndef = cf_str_eq(directive, CF_STR_LIT("elifndef"));
+                    const char *id = q;
+                    while (q < end && is_ident_char(*q)) q++;
+                    bool defined = find_macro(cf_str_between(id, q)) >= 0;
+                    int prev = cond_stack[cond_sp - 1];
+                    bool parent_active = (prev & 2) != 0;
+                    bool was_taken = (prev & 1) != 0;
+                    bool ok = parent_active && !was_taken && (is_ndef ? !defined : defined);
+                    active = ok;
+                    if (ok) cond_stack[cond_sp - 1] |= 1;
+                }
             } else if (cf_str_eq(directive, CF_STR_LIT("else"))) {
                 if (cond_sp > 0) {
                     int prev = cond_stack[cond_sp - 1];
@@ -1449,6 +1500,7 @@ static uint16_t lookup_keyword(const char *s, size_t len) {
         if (memcmp(s, "goto", 4) == 0) return TOK_KW_GOTO;
         if (memcmp(s, "true", 4) == 0) return TOK_KW_TRUE;
         if (memcmp(s, "NULL", 4) == 0) return TOK_KW_NULL;
+        if (g_cf.c_std >= 23 && memcmp(s, "bool", 4) == 0) return TOK_KW_BOOL;
         break;
     case 5:
         if (memcmp(s, "short", 5) == 0) return TOK_KW_SHORT;
@@ -1474,6 +1526,11 @@ static uint16_t lookup_keyword(const char *s, size_t len) {
     case 7:
         if (memcmp(s, "_Atomic", 7) == 0) return TOK_KW_ATOMIC;
         if (memcmp(s, "typedef", 7) == 0) return TOK_KW_TYPEDEF;
+        if (g_cf.c_std >= 23) {
+            if (memcmp(s, "alignof", 7) == 0) return TOK_KW_ALIGNOF;
+            if (memcmp(s, "alignas", 7) == 0) return TOK_KW_ALIGNAS;
+            if (memcmp(s, "nullptr", 7) == 0) return TOK_KW_NULL;
+        }
         if (memcmp(s, "default", 7) == 0) return TOK_KW_DEFAULT;
         break;
     case 8:
@@ -1604,6 +1661,14 @@ static void preprocess_source(const char *src) {
     g_cf.str_used  = 0;
 
     DEFINE_MACRO("__STDC__", "1");
+    {
+        int std = g_cf.c_std ? g_cf.c_std : 17;
+        const char *ver = "201710L";
+        if (std == 99)      ver = "199901L";
+        else if (std == 11) ver = "201112L";
+        else if (std == 23) ver = "202311L";
+        DEFINE_MACRO("__STDC_VERSION__", ver);
+    }
     if (cf_target_ilp32()) {
         /* ESP32 / Xtensa: ILP32. */
         DEFINE_MACRO("__SIZE_TYPE__", "unsigned int");
@@ -1803,35 +1868,45 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
             bool hex = p[0] == '0' && (p[1] == 'x' || p[1] == 'X');
             if (p[0] == '0' && (p[1] == 'b' || p[1] == 'B')) {
                 p += 2;
-                while (*p == '0' || *p == '1') p++;
+                while (*p == '0' || *p == '1' || *p == '\'') p++;
             } else {
                 if (hex) p += 2;
-                while (hex ? isxdigit((unsigned char)*p) : isdigit((unsigned char)*p)) p++;
+                while ((hex ? isxdigit((unsigned char)*p) : isdigit((unsigned char)*p)) || *p == '\'') p++;
                 if (*p == '.') {
                     is_float = true;
                     p++;
-                    while (hex ? isxdigit((unsigned char)*p) : isdigit((unsigned char)*p)) p++;
+                    while ((hex ? isxdigit((unsigned char)*p) : isdigit((unsigned char)*p)) || *p == '\'') p++;
                 }
                 if (hex ? (*p == 'p' || *p == 'P') : (*p == 'e' || *p == 'E')) {
                     is_float = true;
                     p++;
                     if (*p == '+' || *p == '-') p++;
                     if (!isdigit((unsigned char)*p)) cf_die((int)line, "expected digits in floating exponent");
-                    while (isdigit((unsigned char)*p)) p++;
+                    while (isdigit((unsigned char)*p) || *p == '\'') p++;
                 } else if (hex && is_float) {
                     cf_die((int)line, "hexadecimal floating literal requires a binary exponent");
                 }
             }
+            char num_buf[128];
+            const char *num_st = st;
+            if (memchr(st, '\'', (size_t)(p - st))) {
+                size_t ni = 0;
+                for (const char *q = st; q < p && ni + 1 < sizeof(num_buf); q++) {
+                    if (*q != '\'') num_buf[ni++] = *q;
+                }
+                num_buf[ni] = '\0';
+                num_st = num_buf;
+            }
             if (is_float) {
                 if ((*p == 'l' || *p == 'L') && cf_uses_arm_quad()) {
-                    long double value = strtold(st, NULL);
+                    long double value = strtold(num_st, NULL);
                     uint32_t offset = cf_store_literal(&value, sizeof(value));
                     emit_tok(TOK_FLOAT, TOKEN_FLOAT128, line, offset);
                     p++;
                     continue;
                 }
                 uint16_t is_f32 = *p == 'f' || *p == 'F';
-                double dv = is_f32 ? (double)strtof(st, NULL) : strtod(st, NULL);
+                double dv = is_f32 ? (double)strtof(num_st, NULL) : strtod(num_st, NULL);
                 if (is_f32 || *p == 'l' || *p == 'L') p++;
                 int64_t bits = 0;
                 memcpy(&bits, &dv, sizeof(double));
@@ -1840,10 +1915,11 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
                 uint64_t uv = 0;
                 if (st[0] == '0' && (st[1] == 'b' || st[1] == 'B')) {
                     for (const char *q = st + 2; q < p; q++) {
+                        if (*q == '\'') continue;
                         uv = (uv << 1) | (uint64_t)(*q - '0');
                     }
                 } else {
-                    uv = strtoull(st, NULL, 0);
+                    uv = strtoull(num_st, NULL, 0);
                 }
                 uint16_t sfx = 0;
                 while (*p == 'u' || *p == 'U' || *p == 'l' || *p == 'L') {

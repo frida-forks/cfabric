@@ -378,6 +378,10 @@ bool cf_is_type_start(uint32_t pos) {
         CfStr name = tok_name(&g_cf.tokens[pos]);
         CType type;
         return is_attribute(&g_cf.tokens[pos]) || cf_str_eq(name, CF_STR_LIT("_Thread_local")) ||
+               (g_cf.c_std >= 23 && (cf_str_eq(name, CF_STR_LIT("thread_local")) ||
+                                     cf_str_eq(name, CF_STR_LIT("constexpr")) ||
+                                     cf_str_eq(name, CF_STR_LIT("_BitInt")))) ||
+               cf_str_eq(name, CF_STR_LIT("_Noreturn")) ||
                (lookup_typedef(name, &type) && cf_synth_find_local(name) < 0);
     }
     default:
@@ -823,7 +827,27 @@ CType cf_parse_type_spec_attrs(bool *out_is_extern, bool *out_is_static, DeclAtt
             continue;
         }
         if (k == TOK_KW_STATIC) { if (out_is_static) *out_is_static = true; cf_token_pos++; continue; }
-        if (tok_is_ident_eq(cur_tok(), CF_STR_LIT("_Thread_local"))) {
+        if (g_cf.c_std >= 23 && tok_is_ident_eq(cur_tok(), CF_STR_LIT("constexpr"))) {
+            cf_token_pos++;
+            continue;
+        }
+        if (g_cf.c_std >= 23 && tok_is_ident_eq(cur_tok(), CF_STR_LIT("_BitInt"))) {
+            cf_token_pos++;
+            expect_tok(TOK_LPAREN, "'(' after _BitInt");
+            int64_t bits = cf_parse_const_expr();
+            expect_tok(TOK_RPAREN, "')' after _BitInt");
+            if (bits <= 8)       is_char = true;
+            else if (bits <= 16) is_short = true;
+            else if (bits > 32)  long_cnt = 2;
+            got_base = true;
+            continue;
+        }
+        if (tok_is_ident_eq(cur_tok(), CF_STR_LIT("_Noreturn"))) {
+            cf_token_pos++;
+            continue;
+        }
+        if (tok_is_ident_eq(cur_tok(), CF_STR_LIT("_Thread_local")) ||
+            (g_cf.c_std >= 23 && tok_is_ident_eq(cur_tok(), CF_STR_LIT("thread_local")))) {
             if (!attrs || !CF_ABI_DARWIN || !(g_cf.cli_flags & CLI_HOSTED_OBJ) ||
                 g_cf.target_arch != ARCH_ARM64)
                 cf_die((int)cur_line(), "_Thread_local requires macOS ARM64 object output");

@@ -1133,7 +1133,8 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
          * an unimplemented standard one such as <setjmp.h>) and must not get
          * a host layout. */
         if (!cf_str_eq(hdr, CF_STR_LIT("float.h")) &&
-            !cf_str_eq(hdr, CF_STR_LIT("stdalign.h")))
+            !cf_str_eq(hdr, CF_STR_LIT("stdalign.h")) &&
+            !cf_str_eq(hdr, CF_STR_LIT("stdnoreturn.h")))
             cf_die(0, "header <%.*s> is not available for the Windows target", CF_STR_FMT(hdr));
     }
     if (cf_str_eq(hdr, CF_STR_LIT("assert.h"))) {
@@ -1219,6 +1220,8 @@ bool cf_pp_inject_virtual_header(CfStr hdr) {
             DEFINE_MACRO("alignas", "_Alignas");
             DEFINE_MACRO("__alignas_is_defined", "1");
         }
+    } else if (cf_str_eq(hdr, CF_STR_LIT("stdnoreturn.h"))) {
+        DEFINE_MACRO("noreturn", "_Noreturn");
     } else if (cf_str_eq(hdr, CF_STR_LIT("float.h"))) {
         if (!s_vhdr_seen[VH_FLOAT]) {
             s_vhdr_seen[VH_FLOAT] = 1;

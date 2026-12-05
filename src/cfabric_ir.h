@@ -793,6 +793,7 @@ typedef struct {
 
     /* Compilation Config & Telemetry */
     uint32_t  cli_flags;
+    int       c_std;           /* 0 = default (C17), 99 = C99, 11 = C11, 17 = C17, 23 = C23 */
     /* Zero-malloc (static text buffers) is the default. Set --grow-buffers,
      * CF_GROW_BUFFERS=1 or cf_set_buffer_growth(1) to allow heap growth. */
     bool      allow_buffer_growth;
@@ -1104,6 +1105,9 @@ uint32_t cf_type_align(CType t);
 void     cf_opt_netlist(void);
 #define MAX_PGO_BRANCHES 16384
 extern uint32_t g_cf_node_heat[MAX_NODES];
+/* Set by PnR for spilled values that the native emitter may re-execute at each
+ * use instead of storing/reloading them (single-use stack-relative loads). */
+extern uint8_t g_cf_remat[MAX_NODES];
 extern uint64_t g_cf_pgo_core_counts[MAX_CORES];
 extern uint64_t g_cf_pgo_lbl_counts[MAX_LABELS];
 extern uint64_t g_cf_pgo_br_taken[MAX_PGO_BRANCHES];

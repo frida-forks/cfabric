@@ -48,7 +48,7 @@ static bool is_ignored_option(const char *arg) {
     /* Accept these build-system flags as intentional no-ops. In particular,
      * dependency flags do not write depfiles and codegen uses its normal settings. */
     static const char *const ignored[] = {
-        "-std=c99", "-std=gnu99", "-std=gnu11", "-MD", "-MMD", "-MP",
+        "-MD", "-MMD", "-MP",
         "-g", "-w", "-O0", "-O1", "-O2", "-O3", "-Og", "-Os",
         "-fno-common", "-fvisibility=hidden", "-fwrapv",
     };
@@ -834,6 +834,25 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--exe") == 0)        { g_cf.cli_flags |= CLI_HOSTED_EXE;  continue; }
         if (strcmp(a, "-c") == 0)           { g_cf.cli_flags |= CLI_HOSTED_OBJ;  continue; }
         if (strcmp(a, "-fPIC") == 0)        { g_cf.cli_flags |= CLI_PIC;         continue; }
+        if (strncmp(a, "-std=", 5) == 0) {
+            const char *s = a + 5;
+            if (strcmp(s, "c99") == 0 || strcmp(s, "gnu99") == 0 || strcmp(s, "iso9899:1999") == 0) {
+                g_cf.c_std = 99;
+            } else if (strcmp(s, "c11") == 0 || strcmp(s, "gnu11") == 0 || strcmp(s, "iso9899:2011") == 0) {
+                g_cf.c_std = 11;
+            } else if (strcmp(s, "c17") == 0 || strcmp(s, "c18") == 0 ||
+                       strcmp(s, "gnu17") == 0 || strcmp(s, "gnu18") == 0 ||
+                       strcmp(s, "iso9899:2017") == 0 || strcmp(s, "iso9899:2018") == 0) {
+                g_cf.c_std = 17;
+            } else if (strcmp(s, "c23") == 0 || strcmp(s, "c2x") == 0 ||
+                       strcmp(s, "gnu23") == 0 || strcmp(s, "gnu2x") == 0 ||
+                       strcmp(s, "iso9899:2024") == 0) {
+                g_cf.c_std = 23;
+            } else {
+                cf_die(0, "unsupported C standard '%s'", a);
+            }
+            continue;
+        }
         if (is_shared_option(a)) {
             shared = true;
             if (!native_inputs) native_inputs = malloc((size_t)argc * sizeof(*native_inputs));
