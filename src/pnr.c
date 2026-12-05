@@ -680,8 +680,10 @@ static void pnr_one_core(IPCore *core, int target_arch) {
 
     /* Step 3: Interval-coloring Flip-Flop physical register assignment
      * Non-overlapping Flip-Flops share hardware registers, eliminating spills in multi-phase functions! */
-    uint8_t active_int_comb[8];
+    uint8_t active_int_comb[14];
     int     n_active_int_comb = 0;
+    int     n_arm_base_int_comb = 0;
+    uint32_t arm_tail_arg_start = end;
     uint8_t active_fp_comb[16];
     int     n_active_fp_comb  = 0;
 
@@ -912,6 +914,18 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         for (int k = 0; k < 7; k++) {
             uint8_t cand = ARM_INT_COMB[k];
             if (!(pinned_gpr_mask & (1u << cand))) active_int_comb[n_active_int_comb++] = cand;
+        }
+        n_arm_base_int_comb = n_active_int_comb;
+        if (!core->has_calls && !core->uses_va_start && !core->dynamic_stack &&
+            !has_mem_block && !has_atomic_or_asm) {
+            for (uint32_t j = start; j < end; j++) {
+                uint8_t jop = g_cf.nodes[j].op;
+                if (jop == OP_ARG || jop == OP_CORE_TAIL) { arm_tail_arg_start = j; break; }
+            }
+            for (int k = 0; k < 5; k++) {
+                uint8_t cand = ARM_LEAF_INT[k];
+                if (!(pinned_gpr_mask & (1u << cand))) active_int_comb[n_active_int_comb++] = cand;
+            }
         }
         for (int k = 0; k < 16; k++) {
             uint8_t cand = ARM_FP_COMB[k];
@@ -1168,11 +1182,11 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         }
     }
 
-    int32_t int_free_at[8];
+    int32_t int_free_at[14];
     int32_t fp_free_at[16];
-    int32_t int_owner[8];
+    int32_t int_owner[14];
     int32_t fp_owner[16];
-    for (int r = 0; r < 8;  r++) { int_free_at[r] = -1; int_owner[r] = -1; }
+    for (int r = 0; r < 14; r++) { int_free_at[r] = -1; int_owner[r] = -1; }
     for (int r = 0; r < 16; r++) { fp_free_at[r]  = -1; fp_owner[r]  = -1; }
 
     int32_t cal_int_free_at[12];
@@ -1510,6 +1524,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             }
         } else {
             for (int r = 0; r < n_active_int_comb; r++) {
+                if (target_arch == ARCH_ARM64 && r >= n_arm_base_int_comb &&
+                    end_use >= arm_tail_arg_start) continue;
                 if (int_free_at[r] <= (int32_t)i) {
                     uint8_t cand = active_int_comb[r];
                     if (i >= main_end) {
@@ -1540,6 +1556,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             int victim = -1;
             int32_t best_end = (int32_t)end_use;
             for (int r = 0; r < n_act; r++) {
+                if (!is_fp && target_arch == ARCH_ARM64 && r >= n_arm_base_int_comb &&
+                    end_use >= arm_tail_arg_start) continue;
                 int32_t ow = o_arr[r];
                 if (ow < (int32_t)start || ow >= (int32_t)i) continue;
                 const Node *on = &g_cf.nodes[ow];
