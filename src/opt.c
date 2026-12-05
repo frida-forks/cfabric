@@ -3006,8 +3006,35 @@ static bool pass_if_convert(IPCore *core) {
                                             hit = p; break;
                                         }
                                     }
-                                    if (hit < 0) { ok = false; break; }
-                                    s_ifc_subst[k] = pl_wire[hit];
+                                    if (hit < 0) {
+                                        /* Also safe to speculate if join_pos unconditionally stores
+                                         * to the exact same (bs, is, imm, aux) address right after. */
+                                        bool post_st = false;
+                                        int scan = 0;
+                                        for (uint32_t j = join_pos + 1; j < end && scan < 8; j++) {
+                                            const Node *jn = &g_cf.nodes[j];
+                                            if (jn->flags & FLAG_DEAD) continue;
+                                            scan++;
+                                            uint8_t jop = jn->op;
+                                            if (jop == OP_LABEL || is_opt_branch(jop) || jop == OP_RET ||
+                                                jop == OP_CORE_CALL || jop == OP_CORE_TAIL ||
+                                                jop == OP_EXTERN_CALL || jop == OP_CALL_IND) break;
+                                            if (jop == OP_FFLOP_WR && (jn->imm == bs || jn->imm == is)) break;
+                                            if (jop == OP_MEM_ST && jn->imm == kn->imm && jn->aux == kn->aux &&
+                                                jn->in0 != WIRE_NONE && g_cf.nodes[jn->in0].op == OP_FFLOP_RD &&
+                                                (int16_t)g_cf.nodes[jn->in0].imm == bs &&
+                                                ((is < 0 && jn->in1 == WIRE_NONE) ||
+                                                 (is >= 0 && jn->in1 != WIRE_NONE &&
+                                                  g_cf.nodes[jn->in1].op == OP_FFLOP_RD &&
+                                                  (int16_t)g_cf.nodes[jn->in1].imm == is))) {
+                                                post_st = true;
+                                                break;
+                                            }
+                                        }
+                                        if (!post_st) { ok = false; break; }
+                                    } else {
+                                        s_ifc_subst[k] = pl_wire[hit];
+                                    }
                                 } else if (kop == OP_MEM_ST) {
                                     if (arm_nst[a] >= 2 || kn->in0 == WIRE_NONE ||
                                         g_cf.nodes[kn->in0].op != OP_FFLOP_RD ||

@@ -1346,6 +1346,27 @@ if _fsh_src:
     BENCHMARKS["Fortran Self-Host (BC1->BC2)"] = (20, 150, _fsh_src)
 
 
+def _load_punity_kernel():
+    p_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples", "punity")
+    p_bench = os.path.join(p_dir, "punity_bench.c")
+    p_hdr = os.path.join(p_dir, "punity.h")
+    if not os.path.isfile(p_bench) or not os.path.isfile(p_hdr):
+        return None
+    with open(p_bench) as f:
+        src = f.read()
+    src = src.replace('#include "punity.h"', f'#include "{p_hdr}"')
+    idx = src.find("int main(void)")
+    if idx > 0:
+        src = src[:idx]
+    src = src.replace("static uint64_t bench_kernel(void) {", "static int64_t bench_kernel(int64_t _z) { (void)_z;")
+    return src
+
+
+_pun_src = _load_punity_kernel()
+if _pun_src:
+    BENCHMARKS["Punity 2D+DSP (31M px)"] = (1, 1, _pun_src)
+
+
 def build_source(warmup_iters, timed_iters, kernel_src):
     defs = (
         f"#ifndef BENCH_WARMUP\n#define BENCH_WARMUP {warmup_iters}\n#endif\n"
