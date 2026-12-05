@@ -4505,6 +4505,208 @@ static bool pass_licm(IPCore *core) {
 static uint8_t  s_glob_elig[MAX_NODES];
 static uint8_t  s_glob_ldepth[MAX_NODES];
 
+/* ============================================================================
+ * Pass: General 4x Runtime Inner-Loop Unrolling (pass_loop_unroll)
+ *
+ * Targets small (<= 28 live nodes), single-BB, call-free bottom-tested counted
+ * loops (`iv = iv + 1; if (iv != bound / iv < bound) goto L_body;`) after
+ * if-conversion and LICM. Emits a 4x unrolled main loop guarded by
+ * `(bound - iv) >= 4` followed by the original scalar cleanup loop.
+ * ============================================================================ */
+static bool pass_loop_unroll(IPCore *core) {
+    if (g_cf.cli_flags & CLI_VERILOG) return false;
+    if (g_cf_pgo_gen_path[0]) return false;
+    uint32_t start = core->start_node;
+    uint32_t end   = core->end_node;
+    if (end <= start) return false;
+    if (end - start + 256 >= INLINE_BUF_CAP) return false;
+
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) {
+            s_opt_lbl_pos[n->imm]  = i;
+            s_opt_lbl_uses[n->imm] = 0;
+        }
+    }
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) && is_opt_branch(n->op)) {
+            s_opt_lbl_uses[n->imm]++;
+        }
+    }
+
+    uint32_t out_cnt = 0;
+    bool did_any = false;
+
+    for (uint32_t i = start; i < end; i++) {
+        Node n = g_cf.nodes[i];
+        if (n.flags & FLAG_DEAD) { s_caller_map[i] = WIRE_NONE; continue; }
+
+        if (n.op == OP_LABEL && s_opt_lbl_uses[n.imm] == 1 && out_cnt + 180 < INLINE_BUF_CAP) {
+            uint32_t hdr_lbl = (uint32_t)n.imm;
+            uint32_t back = 0;
+            uint32_t live_cnt = 0;
+            bool ok = true;
+            for (uint32_t k = i + 1; k < end; k++) {
+                const Node *kn = &g_cf.nodes[k];
+                if (kn->flags & FLAG_DEAD) continue;
+                uint8_t kop = kn->op;
+                if (kop == OP_BR_CMP && (uint32_t)kn->imm == hdr_lbl &&
+                    (kn->aux == CC_NE || kn->aux == CC_LT)) {
+                    back = k;
+                    break;
+                }
+                if (kop == OP_LABEL) {
+                    /* Allow 0-use dead labels (left over from if-convert / for-continue) */
+                    if (s_opt_lbl_uses[kn->imm] != 0) { ok = false; break; }
+                    continue;
+                }
+                if (is_opt_branch(kop) ||
+                    kop == OP_CORE_CALL || kop == OP_CORE_TAIL ||
+                    kop == OP_EXTERN_CALL || kop == OP_CALL_IND ||
+                    kop == OP_RET || kop == OP_ARG ||
+                    kop == OP_MEM_BLOCK || kop == OP_TLS_ADDR ||
+                    cf_op_is_atomic(kop) || cf_op_is_inline_asm(kop)) {
+                    ok = false;
+                    break;
+                }
+                if (++live_cnt > 28) { ok = false; break; }
+            }
+            if (ok && back > i + 1 && live_cnt >= 4) {
+                const Node *bn = &g_cf.nodes[back];
+                uint16_t lhs = bn->in0, rhs = bn->in1;
+                int iv_slot = -1, bnd_slot = -1;
+                uint16_t iv_inc_w = lhs;
+                if (lhs > i && lhs < back && rhs != WIRE_NONE && rhs < back) {
+                    const Node *ln = &g_cf.nodes[lhs];
+                    const Node *rn = &g_cf.nodes[rhs];
+                    if (ln->op == OP_SXTW && ln->in0 > i && ln->in0 < back) {
+                        iv_inc_w = ln->in0;
+                        ln = &g_cf.nodes[iv_inc_w];
+                    }
+                    if (rn->op == OP_SXTW && rn->in0 != WIRE_NONE && rn->in0 < back) {
+                        rn = &g_cf.nodes[rn->in0];
+                    }
+                    if (ln->op == OP_ADD_IMM && ln->imm == 1 &&
+                        ln->in0 > i && ln->in0 < back &&
+                        g_cf.nodes[ln->in0].op == OP_FFLOP_RD &&
+                        rn->op == OP_FFLOP_RD) {
+                        iv_slot = g_cf.nodes[ln->in0].imm;
+                        bnd_slot = rn->imm;
+                    }
+                }
+                if (iv_slot >= 0 && bnd_slot >= 0 && iv_slot != bnd_slot &&
+                    !core->slots[iv_slot].is_fp && !core->slots[bnd_slot].is_fp) {
+                    int iv_wr = 0;
+                    for (uint32_t k = i + 1; k < back && ok; k++) {
+                        const Node *kn = &g_cf.nodes[k];
+                        if (kn->flags & FLAG_DEAD) continue;
+                        if (kn->op == OP_FFLOP_WR) {
+                            if (kn->imm == bnd_slot) { ok = false; break; }
+                            if (kn->imm == iv_slot) {
+                                if (kn->in0 != lhs && kn->in0 != iv_inc_w) { ok = false; break; }
+                                iv_wr++;
+                            }
+                        }
+                    }
+                    if (ok && iv_wr == 1) {
+                        for (uint32_t k = back + 1; k < end && ok; k++) {
+                            const Node *kn = &g_cf.nodes[k];
+                            if (kn->flags & FLAG_DEAD) continue;
+                            if ((kn->in0 > i && kn->in0 < back) ||
+                                (kn->op != OP_BR_CMP_IMM && kn->in1 > i && kn->in1 < back) ||
+                                (kn->in2 > i && kn->in2 < back)) {
+                                ok = false;
+                            }
+                        }
+                    } else {
+                        ok = false;
+                    }
+                    if (ok) {
+                        uint32_t l_unroll  = cf_new_label(0);
+                        uint32_t l_epi_chk = cf_new_label(0);
+                        uint32_t l_done    = cf_new_label(0);
+
+                        uint16_t iv0  = inl_emit(&out_cnt, OP_FFLOP_RD, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, iv_slot);
+                        uint16_t bnd0 = inl_emit(&out_cnt, OP_FFLOP_RD, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, bnd_slot);
+                        uint16_t rem0 = inl_emit(&out_cnt, OP_SUB, FLAG_PURE, 0, bnd0, iv0, WIRE_NONE, 0);
+                        uint16_t c4_0 = inl_emit(&out_cnt, OP_CONST, FLAG_PURE | FLAG_NONNEG, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)cf_add_const(4));
+                        inl_emit(&out_cnt, OP_BR_CMP, 0, CC_LT, rem0, c4_0, WIRE_NONE, (int32_t)l_epi_chk);
+
+                        inl_emit(&out_cnt, OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)l_unroll);
+                        for (int rep = 0; rep < 4; rep++) {
+                            for (uint32_t k = i + 1; k < back; k++) {
+                                Node kn = g_cf.nodes[k];
+                                if ((kn.flags & FLAG_DEAD) || kn.op == OP_LABEL) {
+                                    s_ifc_arm_map[k] = WIRE_NONE;
+                                    continue;
+                                }
+                                if (kn.in0 != WIRE_NONE) kn.in0 = (kn.in0 > i) ? s_ifc_arm_map[kn.in0] : s_caller_map[kn.in0];
+                                if (kn.op != OP_BR_CMP_IMM && kn.in1 != WIRE_NONE) kn.in1 = (kn.in1 > i) ? s_ifc_arm_map[kn.in1] : s_caller_map[kn.in1];
+                                if (kn.in2 != WIRE_NONE) kn.in2 = (kn.in2 > i) ? s_ifc_arm_map[kn.in2] : s_caller_map[kn.in2];
+                                kn.reg = REG_NONE;
+                                s_ifc_arm_map[k] = (uint16_t)out_cnt;
+                                s_inl_buf[out_cnt++] = kn;
+                            }
+                        }
+                        uint16_t iv1  = inl_emit(&out_cnt, OP_FFLOP_RD, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, iv_slot);
+                        uint16_t bnd1 = inl_emit(&out_cnt, OP_FFLOP_RD, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, bnd_slot);
+                        uint16_t rem1 = inl_emit(&out_cnt, OP_SUB, FLAG_PURE, 0, bnd1, iv1, WIRE_NONE, 0);
+                        uint16_t c4_1 = inl_emit(&out_cnt, OP_CONST, FLAG_PURE | FLAG_NONNEG, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)cf_add_const(4));
+                        inl_emit(&out_cnt, OP_BR_CMP, 0, CC_GE, rem1, c4_1, WIRE_NONE, (int32_t)l_unroll);
+
+                        inl_emit(&out_cnt, OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)l_epi_chk);
+                        uint16_t iv2  = inl_emit(&out_cnt, OP_FFLOP_RD, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, iv_slot);
+                        uint16_t bnd2 = inl_emit(&out_cnt, OP_FFLOP_RD, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, bnd_slot);
+                        inl_emit(&out_cnt, OP_BR_CMP, 0, invert_cc(bn->aux), iv2, bnd2, WIRE_NONE, (int32_t)l_done);
+
+                        inl_emit(&out_cnt, OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)hdr_lbl);
+                        for (uint32_t k = i + 1; k <= back; k++) {
+                            Node kn = g_cf.nodes[k];
+                            if ((kn.flags & FLAG_DEAD) || kn.op == OP_LABEL) {
+                                s_ifc_arm_map[k] = WIRE_NONE;
+                                continue;
+                            }
+                            if (kn.in0 != WIRE_NONE) kn.in0 = (kn.in0 > i) ? s_ifc_arm_map[kn.in0] : s_caller_map[kn.in0];
+                            if (kn.op != OP_BR_CMP_IMM && kn.in1 != WIRE_NONE) kn.in1 = (kn.in1 > i) ? s_ifc_arm_map[kn.in1] : s_caller_map[kn.in1];
+                            if (kn.in2 != WIRE_NONE) kn.in2 = (kn.in2 > i) ? s_ifc_arm_map[kn.in2] : s_caller_map[kn.in2];
+                            kn.reg = REG_NONE;
+                            s_ifc_arm_map[k] = (uint16_t)out_cnt;
+                            s_inl_buf[out_cnt++] = kn;
+                        }
+                        inl_emit(&out_cnt, OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)l_done);
+
+                        did_any = true;
+                        i = back;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if (n.in0 != WIRE_NONE) n.in0 = s_caller_map[n.in0];
+        if (n.op != OP_BR_CMP_IMM && n.in1 != WIRE_NONE) n.in1 = s_caller_map[n.in1];
+        if (n.in2 != WIRE_NONE) n.in2 = s_caller_map[n.in2];
+        n.reg = REG_NONE;
+        s_caller_map[i] = (uint16_t)out_cnt;
+        s_inl_buf[out_cnt++] = n;
+    }
+
+    if (!did_any) return false;
+    if (g_cf.node_count + out_cnt >= MAX_NODES) return false;
+    uint32_t new_start = g_cf.node_count;
+    for (uint32_t k = 0; k < out_cnt; k++) {
+        Node n = s_inl_buf[k];
+        if (n.in0 != WIRE_NONE) n.in0 = (uint16_t)(new_start + n.in0);
+        if (n.op != OP_BR_CMP_IMM && n.in1 != WIRE_NONE) n.in1 = (uint16_t)(new_start + n.in1);
+        if (n.in2 != WIRE_NONE) n.in2 = (uint16_t)(new_start + n.in2);
+        g_cf.nodes[g_cf.node_count++] = n;
+    }
+    core->start_node = new_start;
+    core->end_node   = g_cf.node_count;
+    return true;
+}
+
 static void pass_hoist_global_addrs(IPCore *core) {
     if (g_cf.cli_flags & CLI_VERILOG) return;
     uint32_t start = core->start_node;
@@ -6463,6 +6665,10 @@ void cf_opt_netlist(void) {
         if (licm) {
             OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
             OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
+            OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
+        }
+        if (pass_loop_unroll(core)) {
+            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }
         OPT_PASS(P_HOIST, pass_hoist_global_addrs(core));
