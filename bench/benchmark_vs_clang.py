@@ -1314,6 +1314,38 @@ static uint64_t bench_kernel(int z) {
 }
 
 
+def _load_fortran_selfhost_kernel():
+    p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                     "tests", "programs", "38_fortran_selfhost.c")
+    if not os.path.exists(p):
+        return ""
+    raw = open(p).read()
+    body = "#include <string.h>\n" + raw[raw.index("enum {"):raw.index("int main(void)")]
+    return body + """
+static int g_fsh_ready = 0;
+static int g_fsh_len1 = 0;
+static int g_fsh_slen = 0;
+static uint64_t bench_kernel(int z) {
+    if (!g_fsh_ready) {
+        g_fsh_slen = (int)strlen(F_COMPILER_SRC);
+        g_fsh_len1 = compile_fortran_c99(F_COMPILER_SRC, g_fsh_slen, g_bc1);
+        g_fsh_ready = 1;
+    }
+    vm_exec(g_bc1, g_fsh_len1, F_COMPILER_SRC, g_fsh_slen, &g_res1);
+    uint64_t h = (uint64_t)g_res1.out_len ^ (uint64_t)z;
+    for (int i = 0; i < g_res1.out_len; i += 31) {
+        h = (h ^ (uint64_t)g_res1.out[i]) * 1099511628211ULL;
+    }
+    return h;
+}
+"""
+
+
+_fsh_src = _load_fortran_selfhost_kernel()
+if _fsh_src:
+    BENCHMARKS["Fortran Self-Host (BC1->BC2)"] = (20, 150, _fsh_src)
+
+
 def build_source(warmup_iters, timed_iters, kernel_src):
     defs = (
         f"#ifndef BENCH_WARMUP\n#define BENCH_WARMUP {warmup_iters}\n#endif\n"
