@@ -46,7 +46,12 @@ def simd_per_function(obj):
             counts.setdefault(cur, 0)
             continue
         if INSN_RE.match(line) and SIMD_RE.search(line):
-            counts[cur or "<none>"] += 1
+            # Skip inline data: cfabric's OP_SWITCH_TBL jump tables live in
+            # __text and decode as `udf`, literal pools as `.long`.  Neither
+            # executes, so counting them would attribute data to a function.
+            rest = line.split("\t", 1)[1].strip()
+            if rest and not rest.split()[0].startswith(".") and rest.split()[0] != "udf":
+                counts[cur or "<none>"] += 1
     counts.pop("<none>", None) if counts.get("<none>") == 0 else None
     return counts
 

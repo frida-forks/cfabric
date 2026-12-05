@@ -61,6 +61,30 @@ def compile_obj(binary, src, out):
     return r.returncode == 0
 
 
+def count_text_insns(out):
+    """Count real instructions in disassembler output, skipping inline data.
+
+    cfabric places `OP_SWITCH_TBL` jump tables inside __text; otool decodes those
+    words as `udf`, and literal pools as `.long`.  Neither executes, so counting
+    them inflates our instruction totals (~5% on a switch-heavy program such as
+    Bytecode VM) while clang's jump tables live in a data section and are never
+    counted.  Nothing in src/ emits a genuine `udf`, so excluding it is safe.
+    Padding `nop`s are still counted: they do occupy issue slots.
+    """
+    n = 0
+    for line in out.splitlines():
+        if not re.match(r"^[0-9a-f]{8,16}\t", line):
+            continue
+        rest = line.split("\t", 1)[1].strip()
+        if not rest:
+            continue
+        mnemonic = rest.split()[0]
+        if mnemonic.startswith(".") or mnemonic == "udf":
+            continue
+        n += 1
+    return n
+
+
 def instr_count(path):
     """Instructions in an object, or None when no disassembler is available."""
     for cmd in (["otool", "-tv", path], ["llvm-objdump", "-d", path],
@@ -68,7 +92,7 @@ def instr_count(path):
         if not shutil.which(cmd[0]):
             continue
         out = subprocess.run(cmd, capture_output=True, text=True).stdout
-        n = len(re.findall(r"^[0-9a-f]{8,16}\t", out, re.M))
+        n = count_text_insns(out)
         if n:
             return n
     return None

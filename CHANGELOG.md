@@ -107,6 +107,21 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Fixed
 
+- **Tooling counted inline data as instructions (`tools/cmp_examples.py`,
+  `tools/simd_survey.py`)**. `OP_SWITCH_TBL` jump tables live inside `__text`, so
+  otool decodes their entries as `udf` (`#0x30`, `#0x54`, …), and float literal
+  pools decode as `.long`. Both were being counted as executed instructions,
+  inflating cfabric's totals while clang's jump tables - which sit in a data
+  section - were not. Nothing in `src/` emits a genuine `udf`, so both are now
+  skipped; padding `nop`s are still counted because they occupy issue slots.
+  Effect on cfabric objects: Bytecode VM 278 -> 262, Raytracer 858 -> 788,
+  World3 1070 -> 989, 3-Body 866 -> 841, and clang's counts unchanged.
+  The qualitative findings survive (Bytecode still emits *fewer* instructions
+  than clang, 262 vs 365, while running 1.15x slower), but the absolute ratios
+  quoted earlier in this file are inflated by 1-8% depending on how much
+  constant data a program carries. Instruction counts remain a weak proxy for
+  time regardless: Mandelbrot emits 2.92x clang's instructions and is 8% faster.
+
 - **A misaligned 128-bit spill segfaulted the generated program
   (`src/bitstream_arm64.c`, `src/pnr.c`)**. Found by auditing the claim that the
   previous commit's vec-slot work had "landed as capability" - it had not.
