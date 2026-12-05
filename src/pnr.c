@@ -92,7 +92,8 @@ static const uint8_t ARM_CALLER_INT[4]  = { 15, 14, 13, 12 }; /* leaves x9..x11 
 static const uint8_t ARM_LEAF_INT[5]    = { 5, 4, 3, 2, 1 };  /* pure-leaf only (x0 ret, x6/x7/x8/x16/x17 scratch) */
 static const uint8_t ARM_INT_COMB[7]    = { 9, 10, 11, 12, 13, 14, 15 };
 static const uint8_t ARM_FP_PIN[8]      = { 32+8, 32+9, 32+10, 32+11, 32+12, 32+13, 32+14, 32+15 };
-static const uint8_t ARM_CALLER_FP[8]   = { 32+16, 32+17, 32+18, 32+19, 32+20, 32+21, 32+22, 32+23 };
+static const uint8_t ARM_CALLER_FP[12]  = { 32+16, 32+17, 32+18, 32+19, 32+20, 32+21, 32+22, 32+23,
+                                            32+24, 32+25, 32+26, 32+27 };
 static const uint8_t ARM_LEAF_FP[5]     = { 32+7, 32+6, 32+5, 32+4, 32+3 }; /* pure-leaf non-vec only */
 /* Vector slots.  q4..q7 is all the corpus needs: with CF_PNR_CHECK's `vec=`/
  * `vec_hi=` columns, 15_simd_autovec creates SEVEN vector slots in one core and
@@ -818,7 +819,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                     }
                 }
                 if (!assigned && !slot_cross_call[s]) {
-                    for (int k = 0; k < 8; k++) {
+                    for (int k = 0; k < 12; k++) {
                         uint8_t r = ARM_CALLER_FP[k];
                         if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
                                                   slot_first, slot_last, slot_used)) {
@@ -878,8 +879,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                     }
                 }
                 if (!assigned && !slot_cross_call[s]) {
-                    for (int k = 0; k < 2; k++) {
-                        uint8_t r = ARM_CALLER_INT[k]; /* call-free overflow -> x15, x14 */
+                    for (int k = 0; k < 4; k++) {
+                        uint8_t r = ARM_CALLER_INT[k]; /* call-free overflow -> x15..x12 (keeps x9..x11 comb) */
                         if (pnr_reg_free_for_slot(core, r, slot_first[s], slot_last[s],
                                                   slot_first, slot_last, slot_used)) {
                             core->slots[s].phys = r;
