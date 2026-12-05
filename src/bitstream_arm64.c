@@ -679,6 +679,85 @@ static uint32_t a_arg_address(const Node *arg, uint32_t argument_area) {
     return 8;
 }
 
+static void a_store_fp_call_reg(const Node *call, uint32_t src_d) {
+    uint32_t dest = dst_fp_reg(call, src_d);
+    if (dest != src_d) a_fmov_reg(dest, src_d, (call->flags & FLAG_F32) != 0);
+    store_fp_dst(call, dest);
+}
+
+#ifdef __APPLE__
+static uint32_t arm64_intern_extern(const char *name) {
+    for (uint32_t e = 0; e < g_cf.extern_count; e++) {
+        if (strcmp(g_cf.externs[e].name, name) == 0) return e;
+    }
+    if (g_cf.extern_count >= MAX_EXTERNS) cf_die(0, "extern table overflow");
+    uint32_t eid = g_cf.extern_count++;
+    memset(&g_cf.externs[eid], 0, sizeof(g_cf.externs[eid]));
+    snprintf(g_cf.externs[eid].name, sizeof(g_cf.externs[eid].name), "%s", name);
+    return eid;
+}
+
+static bool arm64_find_sincos_pair(const IPCore *core, uint32_t i,
+                                   const uint8_t *skip_emit,
+                                   uint32_t *out_arg2, uint32_t *out_call2) {
+    const Node *n1 = &g_cf.nodes[i];
+    if ((n1->flags & (FLAG_FLOAT | FLAG_F32)) != FLAG_FLOAT || n1->in2 != WIRE_NONE) return false;
+    const char *nm1 = g_cf.externs[n1->imm].name;
+    bool is_sin1 = (strcmp(nm1, "sin") == 0);
+    bool is_cos1 = (strcmp(nm1, "cos") == 0);
+    if (!is_sin1 && !is_cos1) return false;
+
+    /* Find preceding OP_ARG for d0 */
+    int32_t arg1_idx = -1;
+    for (int32_t p = (int32_t)i - 1; p >= (int32_t)core->start_node; p--) {
+        const Node *pn = &g_cf.nodes[p];
+        if ((pn->flags & FLAG_DEAD) || skip_emit[p]) continue;
+        if (pn->op == OP_ARG && pn->aux == 0 && (pn->flags & FLAG_FLOAT)) arg1_idx = p;
+        break;
+    }
+    if (arg1_idx < 0) return false;
+    uint16_t w1 = g_cf.nodes[arg1_idx].in0;
+    if (w1 == WIRE_NONE) return false;
+    int32_t slot1 = (w1 >= core->start_node && g_cf.nodes[w1].op == OP_FFLOP_RD)
+                    ? g_cf.nodes[w1].imm : -1;
+
+    /* Scan forward for matching complement call on the same argument */
+    uint32_t steps = 0;
+    for (uint32_t j = i + 1; j < core->end_node && steps < 8; j++) {
+        const Node *jn = &g_cf.nodes[j];
+        if ((jn->flags & FLAG_DEAD) || skip_emit[j]) continue;
+        steps++;
+        if (jn->op == OP_FFLOP_WR) {
+            if (slot1 >= 0 && jn->imm == slot1) return false;
+            continue;
+        }
+        if (jn->op == OP_FFLOP_RD || jn->op == OP_COPY) continue;
+        if (jn->op == OP_ARG && jn->aux == 0 && (jn->flags & FLAG_FLOAT)) {
+            uint16_t w2 = jn->in0;
+            bool same_arg = (w2 == w1) ||
+                            (slot1 >= 0 && w2 != WIRE_NONE && w2 >= core->start_node &&
+                             g_cf.nodes[w2].op == OP_FFLOP_RD && g_cf.nodes[w2].imm == slot1);
+            if (!same_arg) return false;
+            uint32_t k = j + 1;
+            while (k < core->end_node && ((g_cf.nodes[k].flags & FLAG_DEAD) || skip_emit[k])) k++;
+            if (k >= core->end_node) return false;
+            const Node *n2 = &g_cf.nodes[k];
+            if (n2->op != OP_EXTERN_CALL || (n2->flags & (FLAG_FLOAT | FLAG_F32)) != FLAG_FLOAT ||
+                n2->in2 != WIRE_NONE) return false;
+            const char *nm2 = g_cf.externs[n2->imm].name;
+            if (is_sin1 ? (strcmp(nm2, "cos") != 0) : (strcmp(nm2, "sin") != 0)) return false;
+            /* Ensure storing n2 early won't collide with n1's destination */
+            if (n1->reg == n2->reg && (n1->reg != REG_SPILLED || n1->next == n2->next)) return false;
+            *out_arg2  = j;
+            *out_call2 = k;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+#endif
+
 static void a_store_call_result(const Node *call) {
     if (call->in2 != WIRE_NONE) {
         const Node *slot = &g_cf.nodes[call->in2];
@@ -2670,6 +2749,49 @@ static void emit_one_core_arm64(IPCore *core) {
         case OP_EXTERN_CALL: {
             ExternFn *ef = &g_cf.externs[n->imm];
             if (is_bm) cf_die(0, "extern call '%s' not available in --bare-metal mode", ef->name);
+#ifdef __APPLE__
+            uint32_t sc_arg2 = 0, sc_call2 = 0;
+            if (vararg_stack == 0 && !ef->weak &&
+                arm64_find_sincos_pair(core, i, s_arm_skip_emit, &sc_arg2, &sc_call2)) {
+                uint32_t sc_eid = arm64_intern_extern("__sincos_stret");
+                ExternFn *sc_ef = &g_cf.externs[sc_eid];
+                if (g_cf.cli_flags & CLI_HOSTED) {
+                    a_reloc(0, RELOC_CALL_EXTERN, sc_eid);
+                } else if (cf_link_active()) {
+                    if (!sc_ef->resolved_addr) {
+                        sc_ef->resolved_addr = cf_link_lookup(sc_ef->name);
+                        if (!sc_ef->resolved_addr) sc_ef->resolved_addr = cf_resolve_extern_quiet(sc_ef->name);
+                    }
+                    if (sc_ef->resolved_addr) {
+                        a_mov_imm64(16, (uint64_t)(uintptr_t)sc_ef->resolved_addr);
+                    } else {
+                        cf_link_record_reloc(s_off, sc_ef->name);
+                        a_mov64_placeholder(16);
+                    }
+                    emit32(0xD63F0200u); /* blr x16 */
+                } else {
+                    if (!sc_ef->resolved_addr) sc_ef->resolved_addr = cf_resolve_extern(sc_ef->name);
+                    if (!sc_ef->resolved_addr) {
+                        cf_die(0, "unresolved external symbol '%s'", sc_ef->name);
+                    }
+                    a_mov_imm64(16, (uint64_t)(uintptr_t)sc_ef->resolved_addr);
+                    emit32(0xD63F0200u); /* blr x16 */
+                }
+                const Node *n2 = &g_cf.nodes[sc_call2];
+                bool is_sin1 = (strcmp(ef->name, "sin") == 0);
+                /* Darwin __sincos_stret returns sin in d0, cos in d1. */
+                if (is_sin1) {
+                    a_store_fp_call_reg(n2, 1u); /* cos -> d1 */
+                    a_store_fp_call_reg(n,  0u); /* sin -> d0 */
+                } else {
+                    a_store_fp_call_reg(n,  1u); /* cos -> d1 */
+                    a_store_fp_call_reg(n2, 0u); /* sin -> d0 */
+                }
+                s_arm_skip_emit[sc_arg2]  = 1;
+                s_arm_skip_emit[sc_call2] = 1;
+                break;
+            }
+#endif
             if (g_cf.cli_flags & CLI_HOSTED) {
                 if (ef->weak) {
                     a_reloc(16, RELOC_EXTERN, (uint32_t)n->imm);
