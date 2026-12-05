@@ -178,6 +178,7 @@ static bool op_produces_value(uint8_t op) {
     case OP_LABEL:
     case OP_JMP:
     case OP_JMP_IND:
+    case OP_SWITCH_TBL:
     case OP_BRZ:
     case OP_BRNZ:
     case OP_BR_CMP:
@@ -257,7 +258,7 @@ static bool pnr_abi_interval_safe(const IPCore *core, int target_arch, uint32_t 
         if ((kn->flags & FLAG_DEAD) || kn->op == OP_NOP) continue;
         uint8_t kop = kn->op;
         if (k < end_use) {
-            if (kop == OP_LABEL || kop == OP_JMP_IND || is_branch_op(kop) ||
+            if (kop == OP_LABEL || kop == OP_JMP_IND || kop == OP_SWITCH_TBL || is_branch_op(kop) ||
                 kop == OP_CORE_CALL || kop == OP_EXTERN_CALL || kop == OP_CALL_IND ||
                 kop == OP_CORE_TAIL || kop == OP_TLS_ADDR || kop == OP_MEM_BLOCK ||
                 cf_op_is_inline_asm(kop) || cf_op_is_atomic(kop)) {
@@ -473,7 +474,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         s_node_bb[i] = n_bbs - 1;
         if (live && n->op == OP_LABEL && n->aux)
             indirect_targets[n_indirect_targets++] = n_bbs - 1;
-        if (live && (is_branch_op(n->op) || n->op == OP_JMP_IND ||
+        if (live && (is_branch_op(n->op) || n->op == OP_JMP_IND || n->op == OP_SWITCH_TBL ||
                      n->op == OP_RET || n->op == OP_CORE_TAIL)) {
             s_bb_end[n_bbs - 1] = i + 1;
             in_bb = false;
@@ -506,6 +507,8 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                     /* exit block */
                 } else if (ln->op == OP_JMP_IND) {
                     s_bb_succ0[b] = PNR_INDIRECT;
+                } else if (ln->op == OP_SWITCH_TBL) {
+                    s_bb_succ0[b] = -(int32_t)((uint32_t)ln->imm + 10u);
                 } else if (ln->op == OP_JMP) {
                     uint32_t t = s_lbl_node[ln->imm];
                     if (t >= start && t < main_end) s_bb_succ0[b] = s_node_bb[t];
@@ -549,6 +552,17 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                     uint64_t o = s_bb_cold[b][w];
                     if (s0 >= 0) o |= s_bb_in[s0][w];
                     else if (s0 == PNR_INDIRECT) o |= indirect_in[w];
+                    else if (s0 <= -10) {
+                        uint32_t tid = (uint32_t)(-(s0 + 10));
+                        uint32_t dt = s_lbl_node[g_cf.switch_tables[tid].default_lbl];
+                        if (dt >= start && dt < main_end) o |= s_bb_in[s_node_bb[dt]][w];
+                        uint32_t scnt = g_cf.switch_tables[tid].count;
+                        uint32_t sfirst = g_cf.switch_tables[tid].entry_offset;
+                        for (uint32_t c = 0; c < scnt; c++) {
+                            uint32_t ct = s_lbl_node[g_cf.switch_labels[sfirst + c]];
+                            if (ct >= start && ct < main_end) o |= s_bb_in[s_node_bb[ct]][w];
+                        }
+                    }
                     if (s1 >= 0) o |= s_bb_in[s1][w];
                     uint64_t in = s_bb_use[b][w] | (o & ~s_bb_def[b][w]);
                     if (o != s_bb_out[b][w] || in != s_bb_in[b][w]) {
@@ -1250,7 +1264,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                             safe = false;
                         } else if (kn->op == OP_FFLOP_RD && core->slots[kn->imm].phys == preg && k < coal_wr_idx) {
                             safe = false;
-                        } else if (k < coal_end && (kn->op == OP_LABEL || kn->op == OP_JMP_IND ||
+                        } else if (k < coal_end && (kn->op == OP_LABEL || kn->op == OP_JMP_IND || kn->op == OP_SWITCH_TBL ||
                                                    is_branch_op(kn->op))) {
                             safe = false;
                         }
