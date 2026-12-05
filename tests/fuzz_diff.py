@@ -3,7 +3,7 @@
 
     python3 tests/fuzz_diff.py [--cases N] [--seed S]
                                [--targets native,wasm,x64] [--keep DIR]
-                               [--families int,fp,shiftdiv]
+                               [--families int,fp,shiftdiv,indirect]
                                [--env "default;CF_NO_SIMD=1;CF_NO_VEC_PIN=1"]
 
 Each case is a deterministic, UB-free program. The `int` family builds random
@@ -453,6 +453,65 @@ class ShiftDivGen:
         ])
 
 
+class IndirectGen:
+    """Indirect control: function pointers and computed goto.
+
+    The audit found CALL_IND present but only one test program exercising it,
+    and LABEL_ADDR/JMP_IND (the `goto *p` lowering) absent from every corpus.
+    Both are backend-sensitive: computed goto is declared only for hosted
+    ARM64/x86-64 (`check_computed_goto_target` rejects everything else), so
+    IndirectGen programs must not run on wasm.  `targets_available` cannot know
+    that, so the harness skips wasm for this family explicitly (see SKIP_WASM
+    in main()).
+
+    Shapes: tables of function pointers called in loops and through nested
+    dispatch (returning pointers to other entries), and computed-goto state
+    machines `goto *table[idx]` with volatile-driven indices.  Values are
+    runtime-sourced so dispatch cannot fold to a direct branch.
+    """
+
+    FNAMES = ["ip_add", "ip_mul", "ip_xor", "ip_rot"]
+
+    def __init__(self, rng):
+        self.rng = rng
+
+    def program(self):
+        rng = self.rng
+        lines = [PRELUDE]
+        lines.append("static volatile uint64_t VI;\n\n")
+        lines.append("static uint64_t ip_add(uint64_t x, uint64_t y) { return x + y; }\n")
+        lines.append("static uint64_t ip_mul(uint64_t x, uint64_t y) { return x * y + 1u; }\n")
+        lines.append("static uint64_t ip_xor(uint64_t x, uint64_t y) { return x ^ (y * 0x9E3779B9u); }\n")
+        lines.append("static uint64_t ip_rot(uint64_t x, uint64_t y) { return (x << (y & 63u)) | (x >> ((64u - (y & 63u)) & 63u)); }\n\n")
+        lines.append("static uint64_t k(uint64_t seed, unsigned mix) {\n")
+        lines.append("    static uint64_t (*f[4])(uint64_t, uint64_t) = { ip_add, ip_mul, ip_xor, ip_rot };\n")
+        lines.append("    uint64_t h = seed;\n")
+        lines.append("    for (unsigned i = 0; i < mix; i++) {\n")
+        lines.append("        unsigned which = (unsigned)((h >> (i & 31u)) & 3u);\n")
+        lines.append("        h = f[which](h, (uint64_t)i * 0x9E3779B97F4A7C15u + seed);\n")
+        lines.append("    }\n")
+        # pointer-to-pointer dispatch: select a slot, call through a second load
+        lines.append("    uint64_t (**pp)(uint64_t, uint64_t) = f + (h & 3u);\n")
+        lines.append("    h ^= (*pp)(h ^ seed, h);\n")
+        # computed-goto machine over the low bits of h
+        lines.append("    {\n")
+        lines.append("        void *st[] = { &&s0, &&s1, &&s2, &&s3 };\n")
+        lines.append("        unsigned n = (unsigned)(h & 15u);\n")
+        lines.append("        goto *st[n & 3u];\n")
+        lines.append("    s0: h += 0x1111111111111111u; goto gdone;\n")
+        lines.append("    s1: h ^= 0x2222222222222222u; goto gdone;\n")
+        lines.append("    s2: h *= 0x100000001B3u; goto gdone;\n")
+        lines.append("    s3: h = ~h; goto gdone;\n")
+        lines.append("    gdone: ;\n")
+        lines.append("    }\n")
+        lines.append("    return h;\n}\n\n")
+        lines.append("int main(void) {\n")
+        lines.append("    VI = 0x243F6A8885A308D3u;\n")
+        lines.append('    printf("%llu %llu\\n", (unsigned long long)k(VI, 7), (unsigned long long)k(VI ^ 0xFFu, 11));\n')
+        lines.append("    return 0;\n}\n")
+        return "".join(lines)
+
+
 def run(cmd, timeout=60, env=None):
     return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
                           timeout=timeout, env=env)
@@ -515,7 +574,7 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--targets", default="native,wasm")
     ap.add_argument("--families", default="int",
-                    help="comma list of program families: int,fp,shiftdiv (default int)")
+                    help="comma list of program families: int,fp,shiftdiv,indirect (default int)")
     ap.add_argument("--env", default="",
                     help='knob matrix, e.g. "default;CF_NO_SIMD=1;CF_NO_VEC_PIN=1"')
     ap.add_argument("--keep", default="")
@@ -548,8 +607,17 @@ def main(argv=None):
                     f.write(FpGen(rng).program())
                 elif family == "shiftdiv":
                     f.write(ShiftDivGen(rng).program())
+                elif family == "indirect":
+                    f.write(IndirectGen(rng).program())
                 else:
                     f.write(Gen(rng).program())
+
+            # Computed goto (`goto *p`) is declared for hosted ARM64/x86-64 only;
+            # wasm cannot run these programs, so skip the target rather than
+            # report a bogus mismatch.
+            use_targets = targets
+            if family == "indirect":
+                use_targets = [t for t in targets if t != "wasm"]
 
             ref_bin = os.path.join(td, f"case{case}.ref")
             cc = run(["clang", "-O2", "-w", "-o", ref_bin, src, "-lm"])
@@ -563,7 +631,7 @@ def main(argv=None):
 
             bad = []
             for label, env in configs:
-                for t in targets:
+                for t in use_targets:
                     total += 1
                     tag = t if label == "default" else f"{t}[{label}]"
                     got = run_target(t, src, os.path.join(td, f"case{case}.wasm"), env=env)
