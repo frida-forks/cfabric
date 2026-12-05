@@ -341,6 +341,27 @@ static void x_movsd_rr(int dst, int src, bool is_f32) {
     modrm_rr(dst, src);
 }
 
+/* 64-bit exact moves between GPR and XMM. In the 0F 6E/7E family the ModRM
+ * reg field is always the XMM side and rm is the GPR side (unlike 0F 28):
+ *   movq r64, xmm : 66 REX.W 0F 7E /r  (reg=xmm src, rm=gpr dst)
+ *   movq xmm, r64 : 66 REX.W 0F 6E /r  (reg=xmm dst, rm=gpr src)
+ * Bit-exact for f32 and f64 alike, NaN payloads preserved. Used for the
+ * branchless FP OP_MUX select: values ride GPRs through cmovcc, then
+ * return to XMM. */
+static void x_movq_xr(int dst_gpr, int src_xmm) {
+    eb(0x66);
+    rex(true, src_xmm, 0, dst_gpr);
+    eb(0x0F); eb(0x7E);
+    modrm_rr(src_xmm, dst_gpr);
+}
+
+static void x_movq_rx(int dst_xmm, int src_gpr) {
+    eb(0x66);
+    rex(true, dst_xmm, 0, src_gpr);
+    eb(0x0F); eb(0x6E);
+    modrm_rr(dst_xmm, src_gpr);
+}
+
 static void x_movsd_rip_pool(int xd, uint64_t val, bool is_f32) {
     uint32_t pidx = x64_add_fp_pool(val);
     eb(is_f32 ? 0xF3 : 0xF2);
@@ -1419,17 +1440,25 @@ static void emit_one_core_x64(IPCore *core) {
         case OP_MUX: {
             int rc = load_xint(n->in2, X_RCX);
             if (is_fp) {
+                /* Branchless FP select via GPR cmov: bit-exact for f32/f64
+                 * (NaN payloads preserved — pure bit select, no FP compare).
+                 * xd = cond ? xt : xf  ==  cmove picks xf when cond == 0.
+                 * 5 insns, no branch (was movapd + test + jne + movapd). */
                 int xt = load_xfp(n->in0, 0);
                 int xf = load_xfp(n->in1, 1);
                 int xd = dst_xfp(n, 0);
-                if (xd == xf && xd != xt) { x_movsd_rr(2, xf, is_f32); xf = 2; }
-                x_movsd_rr(xd, xt, is_f32);
+                int s1 = X_RAX, s2 = X_RDX;
+                if (rc == s1 || rc == s2) {
+                    /* cond lives in a scratch: park it in the other one. */
+                    int alt = (rc == s1) ? s2 : s1;
+                    x_mov_rr(alt, rc);
+                    rc = alt;
+                }
+                x_movq_xr(s1, xt);
+                x_movq_xr(s2, xf);
                 rex(true, rc, 0, rc); eb(0x85); modrm_rr(rc, rc); /* test rc, rc */
-                /* jne +skip_movsd */
-                eb(0x75);
-                uint32_t j_off = s_off; eb(0);
-                x_movsd_rr(xd, xf, is_f32);
-                g_cf.jit_buf[j_off] = (uint8_t)(s_off - (j_off + 1));
+                rex(true, s1, 0, s2); eb(0x0F); eb(0x44); modrm_rr(s1, s2); /* cmove s1, s2 */
+                x_movq_rx(xd, s1);
                 store_xfp(n, xd);
             } else {
                 int rt = load_xint(n->in0, X_RAX);
