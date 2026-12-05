@@ -85,6 +85,16 @@ typedef struct {
 static RvPendingArg s_pargs[MAX_CALL_ARGS];
 static int          s_parg_cnt;
 
+/* Zbb min/max fusion: OP_MUX whose cond is a single-use OP_CMP
+ * over the same two arms folds to one min/max insn (like ARM64's cmp fusion).
+ * s_rv_minmax_cmp[mux] = the CMP wire; s_rv_cmp_fused[cmp] = skip emission. */
+/* Zbb min/max fusion: OP_MUX whose cond is a single-use OP_CMP
+ * over the same two arms folds to one min/max insn (like ARM64's cmp fusion).
+ * s_rv_minmax_cmp[mux] = the CMP wire; s_rv_cmp_fused[cmp] = skip emission. */
+static uint16_t s_rv_minmax_cmp[MAX_NODES];
+static uint8_t  s_rv_cmp_fused[MAX_NODES];
+static uint16_t s_rv_wire_uses[MAX_NODES];
+
 static uint32_t rv_add_pool(uint64_t val) {
     for (uint32_t i = 0; i < s_pool_cnt; i++) {
         if (s_pool[i] == val) return i;
@@ -440,6 +450,25 @@ static void rv_popcount(uint32_t rd) {
     rv_srli(rd, rd, 56);
 }
 
+/* Zba address-generation (RV64_Zba): rd = rs1 + (rs2 << shamt), 1 insn.
+ * shNadd: OP, funct3 = shamt << 1 (010/100/110), funct7 = 0010000.
+ * NOTE the operand order: the SHIFTED source is field rs1 and the base is
+ * field rs2 (verified against GCC: `a + (b<<1)` compiles to
+ * `sh1add a0,a1,a0`, i.e. rs1=b shifted, rs2=a base). The helper therefore
+ * takes (rd, base, idx): field rs1 = idx, field rs2 = base.
+ * Verified byte-for-byte against llvm-mc (see commit message). */
+static inline void rv_shNadd(uint32_t rd, uint32_t base, uint32_t idx, unsigned shamt) {
+    emit32(enc_r(0x10u, base, idx, (shamt & 3u) << 1, rd, 0x33));
+}
+
+/* Zbb min/max (RV64_Zbb): funct7 = 0000101, funct3 = 100/101/110/111.
+ * Verified byte-for-byte against llvm-mc (see commit message). */
+static inline void rv_minmax(uint32_t rd, uint32_t rs1, uint32_t rs2,
+                             bool is_max, bool is_unsigned) {
+    uint32_t f3 = 4u | (is_max ? 2u : 0u) | (is_unsigned ? 1u : 0u);
+    emit32(enc_r(0x05u, rs2, rs1, f3, rd, 0x33));
+}
+
 /* Operand / Destination Helpers */
 static uint32_t load_int_op(uint16_t w, uint32_t scratch) {
     const Node *n = &g_cf.nodes[w];
@@ -485,12 +514,18 @@ static void emit_rv_mem_op(bool is_store, uint8_t mk, uint32_t val_reg,
     uint32_t addr = base_reg;
     if (idx_w != WIRE_NONE) {
         uint32_t idx_r = load_int_op(idx_w, RV_T1);
-        if (scale > 0) {
-            rv_slli(RV_T1, idx_r, scale);
-            idx_r = RV_T1;
+        if (scale > 0 && (g_cf.cli_flags & CLI_ZBB) && scale <= 3) {
+            /* Zba shNadd: addr = base + (idx << scale) in 1 insn. */
+            rv_shNadd(RV_T0, addr, idx_r, scale);
+            addr = RV_T0;
+        } else {
+            if (scale > 0) {
+                rv_slli(RV_T1, idx_r, scale);
+                idx_r = RV_T1;
+            }
+            rv_add(RV_T0, addr, idx_r);
+            addr = RV_T0;
         }
-        rv_add(RV_T0, addr, idx_r);
-        addr = RV_T0;
     }
     int32_t disp = off;
     if (disp < -2048 || disp > 2047) {
@@ -903,6 +938,45 @@ static void emit_one_core_rv64(IPCore *core) {
     }
     s_small_core = (live_cnt <= 260u);
 
+    /* Zbb min/max fusion pre-scan: OP_MUX(cond, a, b) where cond is a
+     * single-use OP_CMP/OP_CMP_IMM over the same arms folds to one insn.
+     * mux(lt(a,b), a, b)=min; mux(lt(a,b), b, a)=max; swapped operands or
+     * inverted conditions flip the sense. Only when --zbb is on. */
+    for (uint32_t i = core->start_node; i < core->end_node; i++) {
+        s_rv_minmax_cmp[i] = WIRE_NONE;
+        s_rv_cmp_fused[i] = 0;
+        s_rv_wire_uses[i] = 0;
+    }
+    if (g_cf.cli_flags & CLI_ZBB) {
+        for (uint32_t i = core->start_node; i < core->end_node; i++) {
+            const Node *un = &g_cf.nodes[i];
+            if (un->flags & FLAG_DEAD) continue;
+            if (un->in0 != WIRE_NONE) s_rv_wire_uses[un->in0]++;
+            if (un->in1 != WIRE_NONE) s_rv_wire_uses[un->in1]++;
+            if (un->in2 != WIRE_NONE) s_rv_wire_uses[un->in2]++;
+        }
+        for (uint32_t i = core->start_node; i < core->end_node; i++) {
+            const Node *mn = &g_cf.nodes[i];
+            if ((mn->flags & FLAG_DEAD) || mn->op != OP_MUX ||
+                (mn->flags & FLAG_FLOAT) || mn->in2 == WIRE_NONE) continue;
+            const Node *cn = &g_cf.nodes[mn->in2];
+            if ((cn->flags & FLAG_DEAD) || s_rv_wire_uses[mn->in2] != 1 ||
+                cn->op != OP_CMP) continue;
+            /* Arms must be the same pair the CMP compares (any order).
+             * CMP_IMM is excluded (immediate operand, no min/max form). */
+            uint16_t ca = cn->in0, cb = cn->in1;
+            bool same_pair = (mn->in0 == ca && mn->in1 == cb) ||
+                             (mn->in0 == cb && mn->in1 == ca);
+            if (!same_pair) continue;
+            /* Only ordered compares fold (mux(eq,a,b) is not min/max). */
+            if (cn->aux != CC_LT && cn->aux != CC_LE && cn->aux != CC_GT &&
+                cn->aux != CC_GE && cn->aux != CC_LO && cn->aux != CC_LS &&
+                cn->aux != CC_HI && cn->aux != CC_HS) continue;
+            s_rv_minmax_cmp[i] = mn->in2;
+            s_rv_cmp_fused[mn->in2] = 1;
+        }
+    }
+
     /* ---- Prologue ---- */
     if (!rv_frameless) {
         rv_add_imm(RV_SP, RV_SP, -(int32_t)s_frame_size, RV_T0);
@@ -1217,8 +1291,13 @@ static void emit_one_core_rv64(IPCore *core) {
             uint32_t r0 = load_int_op(n->in0, RV_T0);
             uint32_t r1 = load_int_op(n->in1, RV_T1);
             uint32_t rd = dst_int_reg(n, RV_T0);
-            rv_slli(RV_T1, r1, n->aux);
-            rv_add(rd, r0, RV_T1);
+            if ((g_cf.cli_flags & CLI_ZBB) && n->aux >= 1 && n->aux <= 3) {
+                /* Zba shNadd: 1 insn instead of slli + add (2 insns). */
+                rv_shNadd(rd, r0, r1, n->aux & 3u);
+            } else {
+                rv_slli(RV_T1, r1, n->aux);
+                rv_add(rd, r0, RV_T1);
+            }
             store_int_dst(n, rd);
             break;
         }
@@ -1234,11 +1313,14 @@ static void emit_one_core_rv64(IPCore *core) {
 
         /* --- Integer Comparisons & Branchless MUX --- */
         case OP_CMP: {
-            uint32_t r1 = load_int_op(n->in0, RV_T0);
-            uint32_t r2 = load_int_op(n->in1, RV_T1);
-            uint32_t rd = dst_int_reg(n, RV_T0);
-            rv_emit_cmp_val(n->aux, rd, r1, r2);
-            store_int_dst(n, rd);
+            /* Skipped when fused into a Zbb min/max at the MUX site. */
+            if (!s_rv_cmp_fused[i]) {
+                uint32_t r1 = load_int_op(n->in0, RV_T0);
+                uint32_t r2 = load_int_op(n->in1, RV_T1);
+                uint32_t rd = dst_int_reg(n, RV_T0);
+                rv_emit_cmp_val(n->aux, rd, r1, r2);
+                store_int_dst(n, rd);
+            }
             break;
         }
         case OP_CMP_IMM: {
@@ -1274,6 +1356,32 @@ static void emit_one_core_rv64(IPCore *core) {
                 }
                 store_fp_dst(n, fd);
             } else {
+                /* Zbb min/max fusion: cond is a single-use CMP over the same
+                 * arms — one insn instead of cmp + branch (rv_select_br). */
+                uint16_t cmpw = s_rv_minmax_cmp[i];
+                if (cmpw != WIRE_NONE) {
+                    const Node *cn = &g_cf.nodes[cmpw];
+                    uint16_t ca = cn->in0, cb = cn->in1;
+                    /* True arm selects ca: mux(ca<cb, ca, cb) = min. */
+                    bool true_is_ca = (n->in0 == ca);
+                    bool is_unsigned = (cn->aux == CC_LO || cn->aux == CC_LS ||
+                                        cn->aux == CC_HI || cn->aux == CC_HS);
+                    bool is_max;
+                    switch (cn->aux) {
+                    case CC_LT: case CC_LE: case CC_LO: case CC_LS:
+                        is_max = !true_is_ca;
+                        break;
+                    default: /* CC_GT/GE/HI/HS */
+                        is_max = true_is_ca;
+                        break;
+                    }
+                    uint32_t r1 = load_int_op(ca, RV_T0);
+                    uint32_t r2 = load_int_op(cb, RV_T1);
+                    uint32_t rd = dst_int_reg(n, RV_T0);
+                    rv_minmax(rd, r1, r2, is_max, is_unsigned);
+                    store_int_dst(n, rd);
+                    break;
+                }
                 uint32_t ra = load_int_op(n->in0, RV_T0);
                 uint32_t rb = load_int_op(n->in1, RV_T1);
                 uint32_t rd = dst_int_reg(n, RV_T0);
