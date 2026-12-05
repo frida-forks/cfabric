@@ -1170,8 +1170,10 @@ static void pnr_one_core(IPCore *core, int target_arch) {
 
     int32_t int_free_at[8];
     int32_t fp_free_at[16];
-    for (int r = 0; r < 8;  r++) int_free_at[r] = -1;
-    for (int r = 0; r < 16; r++) fp_free_at[r]  = -1;
+    int32_t int_owner[8];
+    int32_t fp_owner[16];
+    for (int r = 0; r < 8;  r++) { int_free_at[r] = -1; int_owner[r] = -1; }
+    for (int r = 0; r < 16; r++) { fp_free_at[r]  = -1; fp_owner[r]  = -1; }
 
     int32_t cal_int_free_at[12];
     int32_t cal_fp_free_at[12];
@@ -1500,6 +1502,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                         if (clash) continue;
                     }
                     fp_free_at[r] = (int32_t)end_use;
+                    fp_owner[r]   = (int32_t)i;
                     n->reg = cand;
                     got = true;
                     break;
@@ -1521,10 +1524,59 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                         if (clash) continue;
                     }
                     int_free_at[r] = (int32_t)end_use;
+                    int_owner[r]   = (int32_t)i;
                     n->reg = cand;
                     got = true;
                     break;
                 }
+            }
+        }
+        /* 4e: Belady farthest-use eviction in hot loops when all combinational regs are full */
+        if (!got && i < main_end && g_cf_node_heat[i] >= 10u && !pnr_op_is_vec(n->op)) {
+            int32_t *f_arr = is_fp ? fp_free_at : int_free_at;
+            int32_t *o_arr = is_fp ? fp_owner   : int_owner;
+            const uint8_t *c_arr = is_fp ? active_fp_comb : active_int_comb;
+            int n_act = is_fp ? n_active_fp_comb : n_active_int_comb;
+            int victim = -1;
+            int32_t best_end = (int32_t)end_use;
+            for (int r = 0; r < n_act; r++) {
+                int32_t ow = o_arr[r];
+                if (ow < (int32_t)start || ow >= (int32_t)i) continue;
+                const Node *on = &g_cf.nodes[ow];
+                if ((on->flags & FLAG_DEAD) || on->reg != c_arr[r] || pnr_op_is_vec(on->op)) continue;
+                if (f_arr[r] <= best_end) continue;
+                if (g_cf_node_heat[ow] > g_cf_node_heat[i]) continue;
+                /* Ensure no other live node between ow and i shares c_arr[r] */
+                bool shared = false;
+                for (uint32_t m = (uint32_t)ow + 1; m < i; m++) {
+                    const Node *mn = &g_cf.nodes[m];
+                    if (!(mn->flags & FLAG_DEAD) && mn->reg == c_arr[r] && s_last_use[m] > (uint32_t)ow) {
+                        shared = true; break;
+                    }
+                }
+                if (shared) continue;
+                best_end = f_arr[r];
+                victim = r;
+            }
+            if (victim >= 0) {
+                int32_t ow = o_arr[victim];
+                uint16_t sp_slot = 0;
+                bool reused = false;
+                for (uint16_t sp = 0; sp < num_spills && sp < 256u; sp++) {
+                    if (spill_free_at[sp] <= ow) { sp_slot = sp; reused = true; break; }
+                }
+                if (!reused) {
+                    sp_slot = num_spills++;
+                }
+                if (sp_slot < 256u && f_arr[victim] > spill_free_at[sp_slot]) {
+                    spill_free_at[sp_slot] = f_arr[victim];
+                }
+                g_cf.nodes[ow].reg  = REG_SPILLED;
+                g_cf.nodes[ow].next = sp_slot;
+                f_arr[victim] = (int32_t)end_use;
+                o_arr[victim] = (int32_t)i;
+                n->reg = c_arr[victim];
+                got = true;
             }
         }
         if (!got) {
