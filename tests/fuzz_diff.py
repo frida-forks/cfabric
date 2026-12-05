@@ -3,13 +3,25 @@
 
     python3 tests/fuzz_diff.py [--cases N] [--seed S]
                                [--targets native,wasm,x64] [--keep DIR]
+                               [--families int,fp]
+                               [--env "default;CF_NO_SIMD=1;CF_NO_VEC_PIN=1"]
 
-Each case is a deterministic, UB-free program built from random nested loops,
-if/else chains, unsigned 8/16/32/64-bit arithmetic, casts, threshold
-comparisons, structs (including by-value parameters/returns), bit-fields,
-pointers into a fixed array, switch dispatch, and block-scoped
-tags/typedefs/enumerators. The checksum printed by `main` must match a clang
--O1 build of the same source for every target.
+Each case is a deterministic, UB-free program. The `int` family builds random
+nested loops, if/else chains, unsigned 8/16/32/64-bit arithmetic, casts,
+threshold comparisons, structs (including by-value parameters/returns),
+bit-fields, pointers into a fixed array, switch dispatch, and block-scoped
+tags/typedefs/enumerators. The `fp` family builds double arrays of length
+3/4/7/8/16 with constant *and* runtime bounds, single and multi-statement
+vector-shaped bodies, array copies, sqrt/divide chains, reductions, and a
+write-then-read dependency between loops.
+
+`--env` re-runs every case across a matrix of compiler knobs. Code paths that
+only execute when a knob is off - spilled vector slots under `CF_NO_VEC_PIN=1`,
+the disabled vectoriser under `CF_NO_SIMD=1`, the short-loop unroll under
+`CF_NO_UNROLL2=1` - are otherwise unreachable from a random program.
+
+The checksum printed by `main` must match a clang -O2 build of the same source
+for every target and configuration.
 
 Targets:
   native  ./cfabric <src>                       (host JIT)
@@ -239,8 +251,105 @@ class Gen:
         return "".join(lines)
 
 
-def run(cmd, timeout=60):
-    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+class FpGen:
+    """Floating-point arrays: the shapes the integer generator never reaches.
+
+    Every codegen bug this project has hit in the vectoriser, SROA and slot-spill
+    paths involved FP arrays whose length or trip count let a template match or
+    nearly match: 3-element arrays (one vector pair plus one scalar remainder),
+    multi-statement bodies, and runtime (non-constant) bounds. All three live
+    here, plus sqrt/divide chains that exercise the long-latency unroll path.
+    """
+
+    BODY_SHAPES = [
+        "sa[i] = sa[i] + sb[i] * s1;",                    # two-term FMA
+        "sa[i] = 0.0;",                                   # float-literal fill
+        "sc[i] = sb[i];",                                 # array copy
+        "sa[i] = sa[i] + sb[i] * s1 + sc[i] * s2;",        # three-term
+        "sd[i] = sqrt(sa[i] * sa[i] + sb[i] * sb[i]);",    # sqrt chain
+        "sd[i] = sa[i] / (sb[i] + s3);",                  # divide
+    ]
+
+    def __init__(self, rng):
+        self.rng = rng
+
+    def program(self):
+        rng = self.rng
+        n = rng.choice([3, 4, 7, 8, 16])
+        runtime_bound = rng.random() < 0.5
+        # Local arrays are the SROA / vector-slot candidates; globals are not, so
+        # both storage classes are generated.  This is the difference between
+        # exercising the promotion path and never touching it.
+        local_arrays = rng.random() < 0.5
+        arrs = ["sa", "sb", "sc", "sd"]
+
+        lines = [PRELUDE, "#include <math.h>\n\n"]
+        arr_decls = []
+        for nm in arrs:
+            vals = ", ".join(f"{rng.randrange(1, 9)}.5" for _ in range(n))
+            arr_decls.append((nm, f"double {nm}[{n}] = {{ {vals} }};"))
+
+        lines.append("static int g_n;\n")
+        if not local_arrays:
+            for _, d in arr_decls:
+                lines.append(f"static {d}\n")
+        lines.append("static double s1 = 0.5, s2 = 0.25, s3 = 1.5;\n\n")
+
+        stmts = rng.sample(self.BODY_SHAPES, rng.randrange(1, 4))
+        lines.append("static uint64_t k(void) {\n")
+        if local_arrays:
+            for _, d in arr_decls:
+                lines.append(f"    {d}\n")
+        lines.append("    int n = g_n;\n" if runtime_bound else f"    int n = {n};\n")
+        lines.append("    for (int i = 0; i < n; i++) {\n")
+        for st in stmts:
+            lines.append(f"        {st}\n")
+        lines.append("    }\n")
+
+        # A branchy body: the vectoriser must decline it, not miscompile it.
+        if rng.random() < 0.4:
+            lines.append("    for (int i = 0; i < n; i++) {\n")
+            lines.append("        if (sb[i] > 2.5) sa[i] = sa[i] * s2;\n")
+            lines.append("        else sa[i] = sa[i] + s3;\n")
+            lines.append("    }\n")
+
+        # A triangular nest (the N-body shape): O(n^2) over a short array.
+        if rng.random() < 0.4:
+            lines.append("    for (int i = 0; i < n; i++) {\n")
+            lines.append("        for (int j = i + 1; j < n; j++) {\n")
+            lines.append("            sa[i] = sa[i] + sb[j] * s1;\n")
+            lines.append("        }\n")
+            lines.append("    }\n")
+
+        # A second loop reading what the first wrote: splitting the first body
+        # into independent vector loops would be unsound if the splitter ignored
+        # this dependency, so it is checked separately.
+        if rng.random() < 0.5:
+            lines.append("    for (int i = 0; i < n; i++) {\n")
+            lines.append("        sd[i] = sd[i] + sa[i] * s1;\n")
+            lines.append("    }\n")
+
+        lines.append("    double t = 0.0;\n")
+        lines.append("    for (int i = 0; i < n; i++) {\n")
+        lines.append("        t = t + sa[i] * sb[i] + sc[i];\n")
+        lines.append("    }\n")
+        lines.append("    double h = t;\n")
+        for nm in arrs:
+            lines.append(f"    for (int i = 0; i < n; i++) h = h + {nm}[i] * s2;\n")
+        lines.append("    return (uint64_t)(h * 1000000.0) ^ (uint64_t)(sd[0] * 1000.0);\n")
+        lines.append("}\n\n")
+
+        lines.append("int main(void) {\n")
+        lines.append(f"    g_n = {n};\n")
+        lines.append('    printf("%llu\\n", (unsigned long long)k());\n')
+        lines.append("    return 0;\n")
+        lines.append("}\n")
+        return "".join(lines)
+
+
+def run(cmd, timeout=60, env=None):
+    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
+                          timeout=timeout, env=env)
 
 
 def targets_available(targets):
@@ -259,17 +368,39 @@ def targets_available(targets):
     return out
 
 
-def run_target(target, src, wasm_out):
+def run_target(target, src, wasm_out, env=None):
     if target == "native":
-        return run([CF, src])
+        return run([CF, src], env=env)
     if target == "x64":
         if sys.platform == "darwin":
-            return run(["arch", "-x86_64", os.path.join(ROOT, "cfabric-x64"), src])
-        return run([CF, src])
-    build = run([CF, "--wasm", "-o", wasm_out, src])
+            return run(["arch", "-x86_64", os.path.join(ROOT, "cfabric-x64"), src], env=env)
+        return run([CF, src], env=env)
+    build = run([CF, "--wasm", "-o", wasm_out, src], env=env)
     if build.returncode != 0:
         return subprocess.CompletedProcess(build.args, 1, "", build.stderr)
-    return run(["node", RUNNER, wasm_out])
+    return run(["node", RUNNER, wasm_out], env=env)
+
+
+def parse_env_configs(spec):
+    """Parse `--env "default;CF_NO_SIMD=1;CF_NO_VEC_PIN=1"` into (label, env).
+
+    Bugs in this compiler have repeatedly lived in code paths that only run when
+    a knob is off - the 128-bit spill path needs CF_NO_VEC_PIN=1 to spill at all.
+    Running every case across the knob matrix is what makes those reachable from
+    a random program.
+    """
+    configs = []
+    for cfg in (spec or "").split(";"):
+        cfg = cfg.strip()
+        if not cfg or cfg in ("none", "default"):
+            configs.append(("default", None))
+            continue
+        d = {}
+        for kv in cfg.split():
+            k, _, v = kv.partition("=")
+            d[k] = v or "1"
+        configs.append((cfg, {**os.environ, **d}))
+    return configs or [("default", None)]
 
 
 def main(argv=None):
@@ -277,6 +408,10 @@ def main(argv=None):
     ap.add_argument("--cases", type=int, default=16)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--targets", default="native,wasm")
+    ap.add_argument("--families", default="int",
+                    help="comma list of program families: int,fp (default int)")
+    ap.add_argument("--env", default="",
+                    help='knob matrix, e.g. "default;CF_NO_SIMD=1;CF_NO_VEC_PIN=1"')
     ap.add_argument("--keep", default="")
     args = ap.parse_args(argv)
 
@@ -285,51 +420,60 @@ def main(argv=None):
     if not targets:
         print("fuzz: no usable targets (build cfabric / cfabric-x64 and node)")
         return 2
+    families = [f.strip() for f in args.families.split(",") if f.strip()]
+    configs = parse_env_configs(args.env)
     print(f"=== Differential fuzz: {args.cases} cases, seed {args.seed}, "
-          f"targets {','.join(targets)} ===")
+          f"targets {','.join(targets)}, families {','.join(families)}, "
+          f"configs {len(configs)} ===")
     if not shutil.which("clang"):
         print("fuzz: clang not found")
         return 2
 
     fails = 0
+    total = 0
     keepdir = args.keep or os.path.join(ROOT, "build")
     with tempfile.TemporaryDirectory() as td:
         for case in range(args.cases):
             rng = random.Random((args.seed << 20) ^ case)
+            family = families[case % len(families)]
             src = os.path.join(td, f"case{case}.c")
             with open(src, "w") as f:
-                f.write(Gen(rng).program())
+                f.write(FpGen(rng).program() if family == "fp" else Gen(rng).program())
 
             ref_bin = os.path.join(td, f"case{case}.ref")
-            cc = run(["clang", "-O1", "-w", "-o", ref_bin, src])
+            cc = run(["clang", "-O2", "-w", "-o", ref_bin, src, "-lm"])
             if cc.returncode != 0:
-                print(f"  [SKIP] case {case}: generated program did not compile")
+                print(f"  [SKIP] case {case} ({family}): generated program did not compile")
                 continue
             ref = run([ref_bin])
             if ref.returncode != 0:
-                print(f"  [SKIP] case {case}: reference exited {ref.returncode}")
+                print(f"  [SKIP] case {case} ({family}): reference exited {ref.returncode}")
                 continue
 
             bad = []
-            for t in targets:
-                got = run_target(t, src, os.path.join(td, f"case{case}.wasm"))
-                if got.returncode != ref.returncode or got.stdout != ref.stdout:
-                    bad.append((t, got))
+            for label, env in configs:
+                for t in targets:
+                    total += 1
+                    tag = t if label == "default" else f"{t}[{label}]"
+                    got = run_target(t, src, os.path.join(td, f"case{case}.wasm"), env=env)
+                    if got.returncode != ref.returncode or got.stdout != ref.stdout:
+                        bad.append((tag, got))
             if bad:
                 fails += 1
                 os.makedirs(keepdir, exist_ok=True)
-                saved = os.path.join(keepdir, f"fuzz_fail_s{args.seed}_c{case}.c")
+                saved = os.path.join(keepdir, f"fuzz_fail_{families[case % len(families)]}"
+                                              f"_s{args.seed}_c{case}.c")
                 shutil.copyfile(src, saved)
-                print(f"  [FAIL] case {case} (seed {args.seed}) -> {saved}")
+                print(f"  [FAIL] case {case} ({family}, seed {args.seed}) -> {saved}")
                 for t, got in bad:
                     print(f"         {t}: rc={got.returncode} out={got.stdout.strip()!r} "
                           f"err={got.stderr.strip()[:160]!r}")
                 print(f"         ref: rc={ref.returncode} out={ref.stdout.strip()!r}")
             else:
-                print(f"  [PASS] case {case}")
+                print(f"  [PASS] case {case} ({family})")
 
-    total = args.cases
-    print(f"\n{total - fails}/{total} cases matched on {','.join(targets)}")
+    print(f"\n{args.cases - fails}/{args.cases} cases matched "
+          f"({total} target runs over {','.join(targets)} x {len(configs)} configs)")
     return 0 if fails == 0 else 1
 
 

@@ -999,7 +999,31 @@ static void emit_one_core_arm64(IPCore *core) {
      * was the one benchmark in the suite shaped that way). */
     s_spill_base     = (s_extra_int_base + (uint32_t)core->num_extra_flops * 8u + 15u) & ~15u;
     s_local_mem_base = (s_spill_base + (uint32_t)core->num_spills * 8u + 15u) & ~15u;
-    s_frame_size     = arm_merged ? (body_frame + 16u) : body_frame;
+
+    /* Frame size must come from the layout, not from an independent sum of the
+     * pieces.  body_frame rounds the raw total once, but s_spill_base and
+     * s_local_mem_base each round *up to 16* on the way, and that padding was
+     * not reflected in the total - so a core could place its last local or spill
+     * at exactly `body_frame`, i.e. one slot past the frame it allocated.  The
+     * emitted code then wrote into the *caller's* frame; under the JIT that
+     * clobbered CFabric's own stack canary and the process aborted after
+     * printing a correct result (fuzzer case int/s13/c56, k() frame 368 with
+     * strb/strh/str all at [sp, #0x170]). */
+    uint32_t layout_end = s_local_mem_base + core->local_mem_bytes;
+    layout_end = (layout_end + 15u) & ~15u;
+    layout_end += ((va_gprs * 8 + 15u) & ~15u) + va_fprs * 16;
+    s_frame_size = layout_end;
+
+    /* Frameless cores must stay frameless: their bases are all zero and there is
+     * nothing to address, so layout_end reduces to the variadic area. */
+    if (arm_frameless && layout_end == 0u) s_frame_size = 0u;
+
+    if (getenv("CF_PNR_CHECK") != NULL &&
+        s_local_mem_base + core->local_mem_bytes > s_frame_size) {
+        cf_die(0, "core '%s': locals end at %u but the frame is only %u bytes",
+               core->name, s_local_mem_base + core->local_mem_bytes, s_frame_size);
+    }
+
 
     /* Every 16-byte spill address must be 16-byte aligned: ldr q/str q fault on a
      * misaligned address.  Checked rather than assumed, because getting it wrong

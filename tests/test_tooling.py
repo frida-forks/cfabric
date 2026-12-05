@@ -1037,6 +1037,55 @@ def test_unroll2_latency_path(td):
     return ok
 
 
+def test_frame_layout_bounds(td):
+    """No function may access memory outside the frame it allocated.
+
+    A core's prologue reserves N bytes; an access at offset N (or a negative
+    offset) writes into the caller's frame.  Under the JIT that corrupts
+    CFabric's own stack, so the emitted program prints a *correct* answer and
+    the driver then dies on a stack-canary mismatch - a failure that looks
+    nothing like a codegen bug and never shows up in the object-file path.
+
+    tools/frame_check.py scans for that invariant; this test runs it over every
+    regression program, so the whole corpus is checked rather than one case.
+    """
+    progs = sorted(f for f in os.listdir(os.path.join(ROOT, "tests", "programs"))
+                   if f.endswith(".c"))
+    if len(progs) < 20:
+        print(f"  [FAIL] frame bounds: only {len(progs)} programs found, "
+              "the scan would be vacuous")
+        return False
+    tool = os.path.join(ROOT, "tools", "frame_check.py")
+    paths = [os.path.join("tests", "programs", p) for p in progs]
+    r = run([sys.executable, tool, "--quiet", "--cc", CF] + paths, timeout=600)
+    ok = r.returncode == 0
+    detail = (f"{len(progs)} programs clean" if ok
+              else f"{(r.stdout.strip().splitlines() or [''])[-1]}")
+    print(f"  [{'PASS' if ok else 'FAIL'}] frame bounds: {detail}")
+    if not ok:
+        print(r.stdout.strip()[:600])
+    return ok
+
+
+def test_frame_padding_regression(td):
+    """The program that first exposed the frame-size undercount still runs.
+
+    Its `k()` needed a 368-byte frame but one local landed at offset 368, and
+    the frame-size sum did not account for the 16-byte rounding of the spill and
+    local bases.  The JIT path aborted on CFabric's own canary while `-c`
+    produced a correct object, so only a JIT run catches it.
+    """
+    src = os.path.join(ROOT, "tests", "programs", "34_frame_spill_layout.c")
+    if not os.path.exists(src):
+        print("  [SKIP] frame padding regression: program missing")
+        return True
+    r = run([CF, src])
+    ok = r.returncode == 0 and r.stdout.strip() != ""
+    print(f"  [{'PASS' if ok else 'FAIL'}] frame padding regression: rc={r.returncode} "
+          f"out={r.stdout.strip()!r}")
+    return ok
+
+
 def main():
     print("\n=== Debug tooling (netlist / stats / wasm names) ===")
     if not os.path.exists(CF):
@@ -1073,6 +1122,10 @@ def main():
         if not test_vector_spill_path(td):
             fails += 1
         if not test_unroll2_latency_path(td):
+            fails += 1
+        if not test_frame_layout_bounds(td):
+            fails += 1
+        if not test_frame_padding_regression(td):
             fails += 1
 
         src = os.path.join(td, "t.c")

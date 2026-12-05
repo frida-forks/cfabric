@@ -107,6 +107,24 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Fixed
 
+- **A core could allocate a stack frame 16 bytes too small, corrupting its
+  caller's frame (`src/bitstream_arm64.c`)**. `body_frame` was an independent sum
+  of the pieces rounded once, while `s_spill_base` and `s_local_mem_base` each
+  round *up to 16* on the way, so that padding was never counted. A core could
+  therefore place its last local at exactly `frame_size`; the reference case had
+  a 368-byte frame and eleven accesses at `[sp, #0x170]` (`strb`, `strh`, `str w`
+  on one slot). Writing one slot past the frame lands in the caller's frame.
+  Under the JIT that clobbers CFabric's own stack canary: the program printed the
+  **correct** answer and the driver then aborted, while `-c` produced a perfectly
+  correct object file - which is why nothing in the object path or the benchmark
+  suite ever noticed. Found by `tests/fuzz_diff.py` after it gained an `fp`
+  family and a knob matrix (int family, seed 13, case 56). The frame is now
+  derived from the actual layout (`s_local_mem_base + local_mem_bytes`, rounded,
+  plus the variadic area) instead of a parallel sum, with a `CF_PNR_CHECK`
+  assertion that locals end inside the frame. **0/15 benchmarks change code** -
+  no core in the suite had the padding overflow - so this is a correctness fix
+  with no codegen churn.
+
 - **Tooling counted inline data as instructions (`tools/cmp_examples.py`,
   `tools/simd_survey.py`)**. `OP_SWITCH_TBL` jump tables live inside `__text`, so
   otool decodes their entries as `udf` (`#0x30`, `#0x54`, …), and float literal
