@@ -5993,6 +5993,62 @@ static void pass_cfg_peephole(IPCore *core) {
     uint32_t start = core->start_node, end = core->end_node;
     if (end <= start) return;
 
+    /* Thread jump-to-jump trampolines: if OP_LABEL L1 is immediately followed
+     * by OP_JMP L2, rewrite branches/jumps targeting L1 to target L2 directly. */
+    uint32_t lbl_jmp[MAX_LABELS];
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) lbl_jmp[n->imm] = UINT32_MAX;
+    }
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || n->op != OP_LABEL) continue;
+        uint32_t k = i + 1;
+        while (k < end && ((g_cf.nodes[k].flags & FLAG_DEAD) ||
+                           g_cf.nodes[k].op == OP_NOP || g_cf.nodes[k].op == OP_LABEL)) k++;
+        if (k < end && g_cf.nodes[k].op == OP_JMP && (uint32_t)g_cf.nodes[k].imm != (uint32_t)n->imm) {
+            lbl_jmp[n->imm] = (uint32_t)g_cf.nodes[k].imm;
+        }
+    }
+    for (uint32_t i = start; i < end; i++) {
+        Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || n->op == OP_NOP) continue;
+        if (n->op == OP_JMP || n->op == OP_BRZ || n->op == OP_BRNZ ||
+            n->op == OP_BR_CMP || n->op == OP_BR_CMP_IMM || n->op == OP_BR_FCMP) {
+            uint32_t tgt = (uint32_t)n->imm;
+            for (int depth = 0; depth < 8 && tgt < MAX_LABELS && lbl_jmp[tgt] != UINT32_MAX; depth++) {
+                uint32_t next = lbl_jmp[tgt];
+                if (next == tgt) break;
+                tgt = next;
+            }
+            n->imm = (int32_t)tgt;
+        }
+    }
+    /* Drop unreferenced labels so dead trampoline blocks are pruned below */
+    uint8_t lbl_ref[MAX_LABELS];
+    memset(lbl_ref, 0, sizeof(lbl_ref));
+    bool has_indirect_br = false;
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || n->op == OP_NOP) continue;
+        if (n->op == OP_SWITCH_TBL || n->op == OP_JMP_IND) {
+            has_indirect_br = true;
+        } else if ((n->op == OP_JMP || n->op == OP_BRZ || n->op == OP_BRNZ ||
+                    n->op == OP_BR_CMP || n->op == OP_BR_CMP_IMM || n->op == OP_BR_FCMP ||
+                    n->op == OP_LABEL_ADDR) && (uint32_t)n->imm < MAX_LABELS) {
+            lbl_ref[n->imm] = 1;
+        }
+    }
+    if (!has_indirect_br) {
+        for (uint32_t i = start; i < end; i++) {
+            Node *n = &g_cf.nodes[i];
+            if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL &&
+                (uint32_t)n->imm < MAX_LABELS && !lbl_ref[n->imm]) {
+                n->op = OP_NOP; n->flags |= FLAG_DEAD;
+            }
+        }
+    }
+
     /* Prune unreachable non-label nodes immediately following an unconditional
      * terminator (OP_JMP, OP_RET, OP_CORE_TAIL) up to the next OP_LABEL. */
     for (uint32_t i = start; i < end; i++) {
