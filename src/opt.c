@@ -2903,15 +2903,16 @@ static bool pass_if_convert(IPCore *core) {
                         }
                     }
                 }
-                /* Case B: Straight-line if/else diamond */
-                if (jmp_pos > (int32_t)i && g_cf.nodes[jmp_pos].op == OP_JMP) {
-                    uint32_t join_lbl = (uint32_t)g_cf.nodes[jmp_pos].imm;
-                    uint32_t join_pos = s_opt_lbl_pos[join_lbl];
-                    if (join_pos > else_pos && join_pos < end) {
+                /* Case B: Straight-line if/else diamond OR short single-arm if (triangle) */
+                bool is_diamond = (jmp_pos > (int32_t)i && g_cf.nodes[jmp_pos].op == OP_JMP);
+                bool is_tri     = (!is_diamond && jmp_pos > (int32_t)i && g_cf.nodes[jmp_pos].op != OP_RET);
+                if (is_diamond || is_tri) {
+                    uint32_t join_pos = is_diamond ? s_opt_lbl_pos[(uint32_t)g_cf.nodes[jmp_pos].imm] : else_pos;
+                    if ((is_diamond && join_pos > else_pos && join_pos < end) || is_tri) {
                         /* Validate both arms: straight-line, pure + pre-loaded MEM_LD + matching MEM_ST */
                         bool ok = true;
-                        uint32_t arm_s[2] = { i + 1, else_pos + 1 };
-                        uint32_t arm_e[2] = { (uint32_t)jmp_pos, join_pos };
+                        uint32_t arm_s[2] = { i + 1, is_diamond ? else_pos + 1 : else_pos };
+                        uint32_t arm_e[2] = { is_diamond ? (uint32_t)jmp_pos : else_pos, join_pos };
 
                         typedef struct {
                             int16_t base_sl, idx_sl;
@@ -3010,6 +3011,7 @@ static bool pass_if_convert(IPCore *core) {
                             if (arm_wr[0][sl] || arm_wr[1][sl]) n_wr_slots++;
                         }
                         if (ok && n_wr_slots > max_wr_slots && arm_nst[0] == 0) ok = false;
+                        if (ok && is_tri && (arm_cnt[0] > (pgo_high ? 12u : 8u) || n_wr_slots == 0 || n_wr_slots > (pgo_high ? 4 : 2))) ok = false;
 
                         if (ok) {
                             did_any = true;
