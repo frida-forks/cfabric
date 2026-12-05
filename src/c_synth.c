@@ -6454,12 +6454,40 @@ static void synth_stmt_value(ExprVal *value) {
             }
 
             /* Case B: 4x/2x unroll constant-trip inner loops (e.g. Mandelbrot i < 64, peer scans) */
-            if (iv_ok && const_init_match && bound_is_const && step_is_const && step_c > 0 &&
-                bound_c > init_c0 && !has_call && body_len <= 90) {
+            if (getenv("CF_UNROLL_DEBUG") && bound_is_const && bound_c >= 1000)
+                fprintf(stderr, "[unroll] L%u iv_ok=%d init_match=%d step_const=%d body_len=%u has_call=%d has_cont=%d\n",
+                        cur_line(), (int)iv_ok, (int)const_init_match, (int)step_is_const,
+                        body_len, (int)has_call, (int)has_cont);
+            /* CF_UNROLL2=1 experiments with 2x unrolling of loops Case B refuses:
+             * bodies containing nested loops or calls (the 3-Body step loop has
+             * both, and the call is inlined later, so the front end cannot know
+             * it will disappear).  Capped at 2 so code growth stays bounded. */
+            bool unroll_b2 = false;
+            if (!(iv_ok && body_len <= 90) && !getenv("CF_NO_UNROLL2") &&
+                iv_ok_nested && const_init_match && bound_is_const && step_is_const &&
+                step_c > 0 && bound_c > init_c0 && body_len <= 260 &&
+                /* Two gates learned by measurement, both needed:
+                 *  - a call in the body (it is inlined later and brings the
+                 *    div/sqrt with it);
+                 *  - a LONG trip count, because unrolling is paid for by many
+                 *    iterations.  Without the trip gate this fired on
+                 *    Navier-Stokes' 8-trip `it` loop and duplicated the whole
+                 *    triple-nested sweep: -43%.  Without the call gate it fired
+                 *    on tight arithmetic stencils and bloated them: -41%. */
+                has_call) {
+                int64_t rtrips = (bound_c - init_c0 + step_c - 1) / step_c;
+                if (rtrips >= 1000) unroll_b2 = true;
+            }
+            if (unroll_b2) {
+                unroll_b2 = true;
+            }
+            if (unroll_b2 ||
+                (iv_ok && const_init_match && bound_is_const && step_is_const && step_c > 0 &&
+                 bound_c > init_c0 && !has_call && body_len <= 90)) {
                 int64_t trips = (bound_c - init_c0 + step_c - 1) / step_c;
                 int uf = 0;
-                if (trips >= 8 && (trips % 4) == 0 && init_c0 + trips * step_c == bound_c &&
-                    body_len <= 80 && !has_cont) {
+                if (!unroll_b2 && trips >= 8 && (trips % 4) == 0 &&
+                    init_c0 + trips * step_c == bound_c && body_len <= 80 && !has_cont) {
                     uf = 4;
                 } else if (trips >= 8 && (trips % 2) == 0 && init_c0 + trips * step_c == bound_c) {
                     uf = 2;
