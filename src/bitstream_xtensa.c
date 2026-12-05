@@ -14,6 +14,7 @@
 #include "cfabric_ir.h"
 #include "xtensa_enc.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #define XT_RA   0u   /* a0: return address */
@@ -237,6 +238,14 @@ static void emit_prologue(IPCore *core) {
     s_extra_base  = 0u;
     s_spill_base  = (uint32_t)core->num_extra_flops * 4u;
     s_local_mem_base = s_spill_base + (uint32_t)core->num_spills * 4u;
+
+    /* Same invariant as the ARM64/RV64 backends: everything the core addresses
+     * must fit inside the frame it allocates. */
+    if (getenv("CF_PNR_CHECK") != NULL &&
+        s_local_mem_base + core->local_mem_bytes > s_frame) {
+        cf_die(0, "xtensa core '%s': locals end at %u but the frame is only %u bytes",
+               core->name, s_local_mem_base + core->local_mem_bytes, s_frame);
+    }
 
     if (s_frame) {
         emit_sub_imm(XT_SP, XT_SP, (int32_t)s_frame);

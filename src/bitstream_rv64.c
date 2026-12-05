@@ -11,6 +11,7 @@
 #include "cfabric_ir.h"
 #include "rv64_enc.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /* Physical RISC-V register numbers */
@@ -828,6 +829,19 @@ static void emit_one_core_rv64(IPCore *core) {
     s_extra_base      = s_fp_save_base  + (uint32_t)s_fp_saved  * 8u;
     s_spill_base      = s_extra_base    + (uint32_t)core->num_extra_flops * 8u;
     s_local_mem_base  = (s_spill_base   + (uint32_t)core->num_spills * 8u + 15u) & ~15u;
+
+    /* The ARM64 backend shipped with a frame 16 bytes too small, because its
+     * total was an independent sum of the pieces while each base rounded up to
+     * 16 on the way; the last local then sat at offset == frame_size and the
+     * emitted code wrote into its caller's frame (see CF_CHANGELOG and
+     * tools/frame_check.py).  This layout is safe today only because the total is
+     * re-rounded *after* local_mem_bytes is added - one more intermediate
+     * rounding would break it the same way.  Assert rather than reason. */
+    if (!rv_frameless && getenv("CF_PNR_CHECK") != NULL &&
+        s_local_mem_base + core->local_mem_bytes > s_frame_size) {
+        cf_die(0, "rv64 core '%s': locals end at %u but the frame is only %u bytes",
+               core->name, s_local_mem_base + core->local_mem_bytes, s_frame_size);
+    }
 
     /* Count live nodes to decide fast 1-insn +/-4 KB vs safe 2-insn +/-1 MB forward branches */
     uint32_t live_cnt = 0;
