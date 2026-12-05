@@ -5147,6 +5147,143 @@ static void pass_outline_cold_exits(IPCore *core) {
 }
 
 /* ============================================================================
+ * Pass: Switch-Loop Tail Duplication (Threaded Dispatch)
+ * In interpreter/state-machine loops (`for (;;) { op = code[pc++]; switch (op) { ... } }`),
+ * duplicates the short dispatch header + OP_SWITCH_TBL to the end of each `case`
+ * arm (replacing `OP_JMP L_hdr`), giving each opcode its own indirect-branch
+ * predictor (BTB) entry instead of aliasing all opcodes onto one `br`.
+ * ============================================================================ */
+static void pass_switch_tail_dup(IPCore *core) {
+    if ((g_cf.cli_flags & (CLI_VERILOG | CLI_DENSITY)) || core->label_addresses ||
+        g_cf.target_arch == ARCH_WASM || g_cf_pgo_gen_path[0]) return;
+    uint32_t start = core->start_node, end = core->end_node;
+    if (end <= start) return;
+
+    /* Map labels to positions and find trivial trampoline labels (L_brk: OP_JMP L_hdr) */
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL) s_opt_lbl_pos[n->imm] = i;
+    }
+
+    /* Find a qualifying OP_SWITCH_TBL preceded by a short, self-contained header BB */
+    uint32_t sw_pos = 0, hdr_pos = 0, hdr_lbl = 0;
+    uint32_t hdr_live = 0;
+    bool found = false;
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || n->op != OP_SWITCH_TBL) continue;
+        uint32_t tid = (uint32_t)n->imm;
+        if (g_cf.switch_tables[tid].count == 0 || g_cf.switch_tables[tid].count > 32) continue;
+
+        /* Walk backward to find the OP_LABEL starting this BB */
+        int32_t lp = -1;
+        uint32_t live = 1; /* count OP_SWITCH_TBL itself */
+        bool ok = true;
+        for (int32_t p = (int32_t)i - 1; p >= (int32_t)start; p--) {
+            const Node *pn = &g_cf.nodes[p];
+            if ((pn->flags & FLAG_DEAD) || pn->op == OP_NOP) continue;
+            if (pn->op == OP_LABEL) { lp = p; break; }
+            if (is_opt_branch(pn->op) || pn->op == OP_RET || pn->op == OP_SWITCH_TBL ||
+                pn->op == OP_CORE_CALL || pn->op == OP_EXTERN_CALL || pn->op == OP_CALL_IND ||
+                pn->op == OP_CORE_TAIL || pn->op == OP_MEM_ST || pn->op == OP_MEM_BLOCK ||
+                cf_op_is_atomic(pn->op) || cf_op_is_inline_asm(pn->op)) {
+                ok = false; break;
+            }
+            if (++live > 12) { ok = false; break; }
+        }
+        if (!ok || lp < 0) continue;
+
+        /* Verify all wire operands inside (lp..i] are defined within (lp..i] */
+        for (uint32_t k = (uint32_t)lp + 1; k <= i && ok; k++) {
+            const Node *kn = &g_cf.nodes[k];
+            if ((kn->flags & FLAG_DEAD) || kn->op == OP_NOP) continue;
+            if ((kn->in0 != WIRE_NONE && (kn->in0 <= (uint32_t)lp || kn->in0 >= k)) ||
+                (kn->in1 != WIRE_NONE && (kn->in1 <= (uint32_t)lp || kn->in1 >= k)) ||
+                (kn->in2 != WIRE_NONE && (kn->in2 <= (uint32_t)lp || kn->in2 >= k))) {
+                ok = false;
+            }
+        }
+        if (!ok) continue;
+        sw_pos   = i;
+        hdr_pos  = (uint32_t)lp;
+        hdr_lbl  = (uint32_t)g_cf.nodes[lp].imm;
+        hdr_live = live;
+        found    = true;
+        break;
+    }
+    if (!found) return;
+
+    /* Identify any trampoline label `L_brk` whose first live op is `OP_JMP hdr_lbl` */
+    int32_t tramp_lbl = -1;
+    for (uint32_t i = sw_pos + 1; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || n->op != OP_LABEL) continue;
+        uint32_t k = i + 1;
+        while (k < end && ((g_cf.nodes[k].flags & FLAG_DEAD) ||
+                           g_cf.nodes[k].op == OP_NOP || g_cf.nodes[k].op == OP_LABEL)) k++;
+        if (k < end && g_cf.nodes[k].op == OP_JMP && (uint32_t)g_cf.nodes[k].imm == hdr_lbl) {
+            tramp_lbl = n->imm;
+            break;
+        }
+    }
+
+    /* Count tail-duplication sites (OP_JMP to hdr_lbl or tramp_lbl after sw_pos) */
+    uint32_t n_sites = 0;
+    for (uint32_t i = sw_pos + 1; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || n->op != OP_JMP) continue;
+        if ((uint32_t)n->imm == hdr_lbl || (tramp_lbl >= 0 && n->imm == tramp_lbl)) {
+            n_sites++;
+        }
+    }
+    if (n_sites < 2 || n_sites > 32) return;
+    uint32_t extra = n_sites * hdr_live;
+    if ((end - start) + extra + 16 >= INLINE_BUF_CAP) return;
+    if (g_cf.node_count + (end - start) + extra + 16 >= MAX_NODES) return;
+
+    /* Rebuild core in s_inl_buf[], replacing each backedge OP_JMP with a cloned dispatch */
+    uint32_t out_cnt = 0;
+    for (uint32_t i = start; i < end; i++) {
+        Node n = g_cf.nodes[i];
+        if (n.flags & FLAG_DEAD) { s_caller_map[i] = WIRE_NONE; continue; }
+        if (i > sw_pos && n.op == OP_JMP &&
+            ((uint32_t)n.imm == hdr_lbl || (tramp_lbl >= 0 && n.imm == tramp_lbl))) {
+            s_caller_map[i] = WIRE_NONE;
+            for (uint32_t k = hdr_pos + 1; k <= sw_pos; k++) {
+                Node kn = g_cf.nodes[k];
+                if ((kn.flags & FLAG_DEAD) || kn.op == OP_NOP) { s_cal_map[k] = WIRE_NONE; continue; }
+                if (kn.in0 != WIRE_NONE) kn.in0 = s_cal_map[kn.in0];
+                if (kn.in1 != WIRE_NONE) kn.in1 = s_cal_map[kn.in1];
+                if (kn.in2 != WIRE_NONE) kn.in2 = s_cal_map[kn.in2];
+                kn.reg = REG_NONE;
+                s_cal_map[k] = (uint16_t)out_cnt;
+                s_inl_buf[out_cnt++] = kn;
+            }
+            continue;
+        }
+        if (n.in0 != WIRE_NONE) n.in0 = s_caller_map[n.in0];
+        if (n.in1 != WIRE_NONE) n.in1 = s_caller_map[n.in1];
+        if (n.in2 != WIRE_NONE) n.in2 = s_caller_map[n.in2];
+        n.reg = REG_NONE;
+        s_caller_map[i] = (uint16_t)out_cnt;
+        s_inl_buf[out_cnt++] = n;
+    }
+
+    uint32_t base = g_cf.node_count;
+    for (uint32_t k = 0; k < out_cnt; k++) {
+        Node cn = s_inl_buf[k];
+        if (cn.in0 != WIRE_NONE) cn.in0 = (uint16_t)(cn.in0 + base);
+        if (cn.in1 != WIRE_NONE) cn.in1 = (uint16_t)(cn.in1 + base);
+        if (cn.in2 != WIRE_NONE) cn.in2 = (uint16_t)(cn.in2 + base);
+        g_cf.nodes[base + k] = cn;
+    }
+    g_cf.node_count  = base + out_cnt;
+    core->start_node = base;
+    core->cold_start = 0;
+    core->end_node   = base + out_cnt;
+}
+
+/* ============================================================================
  * Pass 3b: Associative Self-Recursion Accumulator Loopify (TRE)
  * Converts associative integer accumulator recursion:
  *     return expr + f(a...);   (or *, |, ^; e.g. fib(n-1)+fib(n-2), n*fact(n-1))
@@ -6138,6 +6275,7 @@ void cf_opt_netlist(void) {
         for (int it = 0; it < 4; it++) {
             bool conv = false;
             OPT_PASS(P_CFG, pass_cfg_peephole(core));
+        pass_switch_tail_dup(core);
             OPT_PASS(P_IFC, conv = pass_if_convert(core));
             if (!conv) break;
             OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
@@ -6151,6 +6289,7 @@ void cf_opt_netlist(void) {
         OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
         OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         OPT_PASS(P_CFG, pass_cfg_peephole(core));
+        pass_switch_tail_dup(core);
     }
 
     /* Round 2: Multi-round inlining (bottom-up up to 2 rounds) & re-optimize expanded callers */
@@ -6173,6 +6312,7 @@ void cf_opt_netlist(void) {
                 for (int it = 0; it < 4; it++) {
                     bool conv = false;
                     OPT_PASS(P_CFG, pass_cfg_peephole(core));
+        pass_switch_tail_dup(core);
             OPT_PASS(P_IFC, conv = pass_if_convert(core));
                     if (!conv) break;
                     OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
@@ -6186,6 +6326,7 @@ void cf_opt_netlist(void) {
                 OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
                 OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
                 OPT_PASS(P_CFG, pass_cfg_peephole(core));
+        pass_switch_tail_dup(core);
             }
         }
         if (!any_inlined) break;
@@ -6225,6 +6366,7 @@ void cf_opt_netlist(void) {
         OPT_PASS(P_HOIST, pass_hoist_global_addrs(core));
         OPT_PASS(P_OUTLINE, pass_outline_cold_exits(core));
         OPT_PASS(P_CFG, pass_cfg_peephole(core));
+        pass_switch_tail_dup(core);
         pass_sibling_tail_calls(core, c);
     }
 
