@@ -8,6 +8,16 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Added
 
+- **`CF_NO_FP_POOL=1` forces FP constants through the register path
+  (`src/bitstream_arm64.c`)**. FP constants normally become a one-instruction
+  PC-relative literal-pool load; with this set they materialise via
+  `movz/movk` + `fmov` instead - 2-3 instructions, but touching no memory. It
+  exists because that machine code was otherwise unreachable, so no test or fuzz
+  case ever executed it. Measured on World3: 58 pool loads -> 0 and +112
+  instructions for **neutral** time (4.224 -> 4.202 ms, overlapping ranges), so
+  clang's preference for zero pool loads is not where its 6% on that benchmark
+  comes from.
+
 - **Two-term FMA vectorisation and short-loop vector steps (`src/c_synth.c`)**.
   Two gaps kept the auto-vectoriser away from integrator-style loops:
   - Every template hardcoded a 32-byte or 64-byte step, so a short counted loop
@@ -188,6 +198,24 @@ All notable changes to CFabric are recorded here. The format follows
   passing vacuously), and then requires both to print the same result.
 
 ### Notes
+
+- **The three remaining slow benchmarks are memory/dependency bound, not
+  codegen bound.** Sampling native binaries built from cfabric's own objects
+  (`sample(1)`, per-address) locates the hot instruction in each:
+
+  | benchmark | hot instruction | why codegen cannot help |
+  |---|---|---|
+  | N-S 3D 24^3 | `str d10,[x19,x9,lsl#3]` / `ldr d18,[x19,x10,lsl#3]` | stencil loads and stores of the data array itself |
+  | Sudoku DLX | `ldr x9,[x19,x26,lsl#3]` after `ldr x26,[x20,#8]` | two dependent loads: a pointer chase |
+  | World3 | `ldr d27,[x5,#0x40]` feeding `fdiv` | data loads feeding divides |
+
+  The only *measurable* divergence from clang in that code was FP constants
+  coming from the literal pool (World3: 58 against clang's 0). Forcing the
+  register path removes all 58 and measures neutral, so that is not the gap
+  either. Consistent with this session's general finding that instruction-level
+  differences do not predict this core's time (Mandelbrot emits 2.92x clang's
+  instructions and runs 8% faster).
+
 
 - **The "fourth dimension" (pad 3-element state to 4) was measured and does not
   pay, because the loops it enables are not where the time goes.** The idea was

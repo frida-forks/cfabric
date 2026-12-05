@@ -1495,7 +1495,8 @@ static void emit_one_core_arm64(IPCore *core) {
                     /* 1-insn immediate: fmov dd/sd, #imm8 (covers 0.5, 1.0, 2.0, etc.) */
                     uint32_t ft = is_f32 ? 0u : 1u;
                     emit32(0x1E201000u | (ft << 22) | (imm8 << 13) | dd);
-                } else if ((!object || (s_off - core->jit_offset) < 512u * 1024u) &&
+                } else if (getenv("CF_NO_FP_POOL") == NULL &&
+                           (!object || (s_off - core->jit_offset) < 512u * 1024u) &&
                            s_fp_pool_cnt < ARM_FP_POOL_MAX) {
                     /* 1-insn PC-relative literal pool load: ldr dd/sd, [pc, #off] */
                     uint32_t pidx = arm64_add_fp_pool(val, object ? core_fp_start : 0u);
