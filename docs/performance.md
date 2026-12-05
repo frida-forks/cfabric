@@ -146,11 +146,11 @@ The baseline above is RV64IMAFD (RV64GC), which has no bit-manipulation extensio
 | Measurement | RV64GC | RV64GC + Zbb | Change |
 | :--- | ---: | ---: | ---: |
 | `popcount`+`ctz` probe (200k iterations) | 12.00M insn | **3.59M insn** | **−70%** |
-| Sudoku MRV (3 hard) — CFabric | 28.99M | **23.78M** | −18% |
+| Sudoku MRV (3 hard) — CFabric | 27.03M | **20.51M** | −24% |
 | Sudoku MRV — GCC `-O3` | 16.11M | 13.15M | −18% |
-| All 9 kernels (CFabric geomean) | 31.12M | **30.44M** | −2% |
-| CFabric vs GCC `-O2` (geomean) | 1.376× | 1.375× | — |
-| CFabric vs Clang `-O2` (geomean) | 1.183× | **1.169×** | |
+| All 9 kernels (CFabric geomean) | 29.66M | **26.56M** | −10% |
+| CFabric vs GCC `-O2` (geomean) | 1.311× | 1.200× | — |
+| CFabric vs Clang `-O2` (geomean) | 1.128× | **1.020×** | |
 
 Two things are worth noting. First, the probe now runs **faster than the same source on ARM64** (3.59M vs 4.60M instructions) — the 2.6× bit-manipulation penalty measured in §4.4 is gone. Second, the *relative* position barely moves (Sudoku stays at 1.81×) because GCC and Clang use `cpop` in this profile as well, and because they were paying the same SWAR cost in the baseline — a useful reminder that a symmetric ISA cost never explains a cross-compiler gap. The 24-kernel differential suite is run in both profiles and produces **bit-identical checksums**, including the `ctz(0) = 64` edge case.
 

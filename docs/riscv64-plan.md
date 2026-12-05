@@ -42,7 +42,22 @@
 ### Phase D — optional follow-ups
 - [x] **Cost-aware if-conversion on RV64** (biggest measured win, implemented): RV64IMAFD has no conditional select, so netlist if-conversion (`if/else` diamond → branchless `OP_MUX`) is now disabled for this target in both `c_synth.c` and `opt.c::pass_if_convert`, and the remaining `?:` nodes (`OP_MUX`, `OP_MUX_CMP_IMM`, `OP_MUX_TST1`) lower to a 2–3 instruction branch (`rv_select_br`) instead of the 5-instruction XOR mask. Only the taken arm is materialised. Measured: **Collatz 129.5M → 90.1M instructions (−30%)**, **Merge Sort 49.9M → 38.9M (−22%)**, RV64 geomean 33.3M → 31.1M, and vs the references 1.27× → 1.18× (Clang `-O2`) / 1.47× → 1.38× (GCC `-O2`). One regression: the example-level raytracer +4% (its 3-variable FP diamond stays in Flip-Flops when if-converted but is flushed by the branching form).
 - [x] **`Zbb` `cpop`/`ctz`** behind `--zbb` (also `--arch=rv64_zbb`/`rv64-zbb`): 1 instruction instead of the 24-instruction SWAR `popcount` / 26-instruction `ctz`, and `__riscv_zbb` is defined for the source. A `popcount`+`ctz` probe drops from **12.00M to 3.59M instructions (−70%)**, now below the ARM64 build of the same source (4.60M); Sudoku MRV −18%. The 24-kernel differential suite runs in both profiles with bit-identical checksums (including `ctz(0) = 64`), and QEMU needs `-cpu rv64,zbb=true`. The *relative* gap to GCC/Clang is unchanged because they use `cpop` too.
-- [ ] Remaining `Zba`/`Zbb` ops: `sh1add`/`sh2add`/`sh3add` (index scaling), `min`/`max` (branchless clamps), `rev8`/`orc.b` (byte-wise ops).
+- [x] **Remaining `Zba`/`Zbb` ops** (`sh1add`/`sh2add`/`sh3add` for scaled
+  addressing and shift-add fusion, `min`/`minu`/`max`/`maxu` branchless
+  clamps): `emit_rv_mem_op` folds scaled-index address formation and
+  `OP_DSP_ADD_SHL` folds to one `shNadd`; integer `OP_MUX` over a single-use
+  same-arm `OP_CMP` folds to one `min`/`max` (all behind `--zbb`, byte-verified
+  against `llvm-mc`). Measured on `--zbb`: **Collatz 90.10M → 86.53M (−4%)**,
+  **Merge Sort 38.77M → 30.77M (−21%, now beating GCC `-O3`)**,
+  **Quick Sort 20.43M → 16.35M (−20%, now beating all four references)**,
+  **Sudoku DLX+FC 53.00M → 45.15M (−15%)**, geomean 29.66M → 26.56M (−10%),
+  vs Clang `-O2` 1.128× → **1.020× (parity)**.
+  A swapped-operand bug in the first version (`(rs1<<N)+rs2` instead of
+  `rs1+(rs2<<N)`, caught by differential + bare-metal probes, verified against
+  GCC's own `sh1add a0,a1,a0` emission for `a+(b<<1)`) is fixed; the
+  byte-identical-assembly check alone could not catch it.
+  Still open: `rev8`/`orc.b` (no IR producer yet — no `bswap` builtin — so no
+  emitter cases were added rather than ship dead encoders).
 - [x] **SWAR popcount/ctz mask cache** (implemented): `pass_recognize_bit_idioms`
   turns `while (m) m &= m-1` into `OP_POPCNT`, and the emitter's 64-bit SWAR
   sequence used to reload its four masks (`0x5555…`, `0x3333…`, `0x0f0f…`,
