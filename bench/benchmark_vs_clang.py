@@ -1194,6 +1194,67 @@ static uint64_t bench_kernel(int z) {
     return (uint64_t)(int64_t)(acc * 100.0);
 }
 """),
+    "FFT DFT N=256": (8, 40, """
+#define FFTN 256
+static double fft_re[FFTN], fft_im[FFTN];
+static double fft_Re[FFTN], fft_Im[FFTN];
+static double fft_FR[FFTN], fft_FI[FFTN];
+static void fft_fill(int z) {
+    for (int i = 0; i < FFTN; i++) {
+        fft_re[i] = (double)((i + z) % 7) * 0.125 + (double)((i + z) % 3) * 0.0625;
+        fft_im[i] = (double)((i + z) % 5) * 0.03125;
+    }
+}
+static void fft_dft(void) {
+    for (int k = 0; k < FFTN; k++) {
+        double sr = 0.0, si = 0.0;
+        for (int n = 0; n < FFTN; n++) {
+            double a = -2.0 * 3.141592653589793 * (double)(k * n) / FFTN;
+            double c = cos(a), s = sin(a);
+            sr += fft_re[n] * c - fft_im[n] * s;
+            si += fft_re[n] * s + fft_im[n] * c;
+        }
+        fft_Re[k] = sr; fft_Im[k] = si;
+    }
+}
+/* Radix-2 DIT reference: verifies the DFT bit pattern in the self-test. */
+static void fft_ref(void) {
+    for (int i = 0; i < FFTN; i++) { fft_FR[i] = fft_re[i]; fft_FI[i] = fft_im[i]; }
+    int jj = 0;
+    for (int i = 1; i < FFTN; i++) {
+        int bit = FFTN >> 1;
+        for (; jj & bit; bit >>= 1) jj ^= bit;
+        jj ^= bit;
+        if (i < jj) {
+            double t = fft_FR[i]; fft_FR[i] = fft_FR[jj]; fft_FR[jj] = t;
+            t = fft_FI[i]; fft_FI[i] = fft_FI[jj]; fft_FI[jj] = t;
+        }
+    }
+    for (int len = 2; len <= FFTN; len *= 2) {
+        double ang = -2.0 * 3.141592653589793 / len;
+        double wr = cos(ang), wi = sin(ang);
+        for (int i = 0; i < FFTN; i += len) {
+            double cr = 1.0, ci = 0.0;
+            for (int j = 0; j < len / 2; j++) {
+                double tr = cr * fft_FR[i + j + len / 2] - ci * fft_FI[i + j + len / 2];
+                double ti = cr * fft_FI[i + j + len / 2] + ci * fft_FR[i + j + len / 2];
+                fft_FR[i + j + len / 2] = fft_FR[i + j] - tr;
+                fft_FI[i + j + len / 2] = fft_FI[i + j] - ti;
+                fft_FR[i + j] += tr; fft_FI[i + j] += ti;
+                double nr = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr; cr = nr;
+            }
+        }
+    }
+}
+static uint64_t bench_kernel(int z) {
+    fft_fill(z);
+    fft_dft();
+    double t = 0.0;
+    for (int k = 0; k < FFTN; k++) t += fft_Re[k] * (k + 1) - fft_Im[k] * (k % 5);
+    return (uint64_t)(int64_t)(t * 1e6);
+}
+"""),
     "3-Body Orbit (200k steps)": (10, 50, """
 static void tb_accel(const double *px, const double *py, const double *pz,
                      double *ax, double *ay, double *az) {
