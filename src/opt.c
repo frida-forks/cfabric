@@ -5550,6 +5550,24 @@ static void pass_cfg_peephole(IPCore *core) {
     uint32_t start = core->start_node, end = core->end_node;
     if (end <= start) return;
 
+    /* Prune unreachable non-label nodes immediately following an unconditional
+     * terminator (OP_JMP, OP_RET, OP_CORE_TAIL) up to the next OP_LABEL. */
+    for (uint32_t i = start; i < end; i++) {
+        Node *n = &g_cf.nodes[i];
+        if ((n->flags & FLAG_DEAD) || n->op == OP_NOP) continue;
+        if (n->op == OP_JMP || n->op == OP_RET || n->op == OP_CORE_TAIL) {
+            uint32_t k = i + 1;
+            while (k < end) {
+                Node *kn = &g_cf.nodes[k];
+                if ((kn->flags & FLAG_DEAD) || kn->op == OP_NOP) { k++; continue; }
+                if (kn->op == OP_LABEL) break;
+                kn->op = OP_NOP; kn->in0 = kn->in1 = kn->in2 = WIRE_NONE;
+                kn->flags |= FLAG_DEAD;
+                k++;
+            }
+        }
+    }
+
     for (uint32_t i = start; i < end; i++) {
         Node *n = &g_cf.nodes[i];
         if ((n->flags & FLAG_DEAD) || n->op == OP_NOP) continue;
@@ -6117,6 +6135,7 @@ void cf_opt_netlist(void) {
         }
         for (int it = 0; it < 4; it++) {
             bool conv = false;
+            OPT_PASS(P_CFG, pass_cfg_peephole(core));
             OPT_PASS(P_IFC, conv = pass_if_convert(core));
             if (!conv) break;
             OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
@@ -6151,7 +6170,8 @@ void cf_opt_netlist(void) {
                 }
                 for (int it = 0; it < 4; it++) {
                     bool conv = false;
-                    OPT_PASS(P_IFC, conv = pass_if_convert(core));
+                    OPT_PASS(P_CFG, pass_cfg_peephole(core));
+            OPT_PASS(P_IFC, conv = pass_if_convert(core));
                     if (!conv) break;
                     OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
                 }
