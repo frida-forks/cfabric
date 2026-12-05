@@ -621,9 +621,13 @@ static void rv_emit_fcmp_val(uint8_t cc, uint32_t rd, uint32_t f1, uint32_t f2, 
     case CC_EQ: emit32(enc_r(f7, f2, f1, 2, rd, 0x53)); break;                       /* feq f1, f2 */
     case CC_NE: emit32(enc_r(f7, f2, f1, 2, rd, 0x53)); rv_xori(rd, rd, 1); break;   /* !feq */
     case CC_LT: emit32(enc_r(f7, f2, f1, 1, rd, 0x53)); break;                       /* flt f1, f2 */
+    case CC_LO: emit32(enc_r(f7, f2, f1, 1, rd, 0x53)); break;                       /* flt f1, f2 */
     case CC_LE: emit32(enc_r(f7, f2, f1, 0, rd, 0x53)); break;                       /* fle f1, f2 */
+    case CC_LS: emit32(enc_r(f7, f2, f1, 0, rd, 0x53)); break;                       /* fle f1, f2 */
     case CC_GT: emit32(enc_r(f7, f1, f2, 1, rd, 0x53)); break;                       /* flt f2, f1 */
+    case CC_HI: emit32(enc_r(f7, f1, f2, 1, rd, 0x53)); break;                       /* flt f2, f1 */
     case CC_GE: emit32(enc_r(f7, f1, f2, 0, rd, 0x53)); break;                       /* fle f2, f1 */
+    case CC_HS: emit32(enc_r(f7, f1, f2, 0, rd, 0x53)); break;                       /* fle f2, f1 */
     default:    emit32(enc_r(f7, f2, f1, 2, rd, 0x53)); rv_xori(rd, rd, 1); break;
     }
 }

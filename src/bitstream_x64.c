@@ -235,9 +235,13 @@ static uint8_t x64_fp_cc(uint8_t cc) {
     case CC_EQ: return 0x4; /* E  */
     case CC_NE: return 0x5; /* NE */
     case CC_LT: return 0x2; /* B  */
+    case CC_LO: return 0x2; /* B  - same flags as LT after ucomisd */
     case CC_LE: return 0x6; /* BE */
+    case CC_LS: return 0x6; /* BE - same flags as LE after ucomisd */
     case CC_GT: return 0x7; /* A  */
+    case CC_HI: return 0x7; /* A  - same flags as GT after ucomisd */
     case CC_GE: return 0x3; /* AE */
+    case CC_HS: return 0x3; /* AE - same flags as GE after ucomisd */
     default:    return 0x5;
     }
 }

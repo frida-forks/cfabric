@@ -360,15 +360,19 @@ static uint8_t fcmp_op(uint8_t cc, int f32) {
     if (f32) {
         switch (cc) {
         case CC_EQ: return W_F32_EQ; case CC_NE: return W_F32_NE;
-        case CC_LT: return W_F32_LT; case CC_LE: return W_F32_LE;
-        case CC_GT: return W_F32_GT; case CC_GE: return W_F32_GE;
+        case CC_LT: return W_F32_LT; case CC_LO: return W_F32_LT;
+        case CC_LE: return W_F32_LE; case CC_LS: return W_F32_LE;
+        case CC_GT: return W_F32_GT; case CC_HI: return W_F32_GT;
+        case CC_GE: return W_F32_GE; case CC_HS: return W_F32_GE;
         default: return W_F32_NE;
         }
     }
     switch (cc) {
     case CC_EQ: return W_F64_EQ; case CC_NE: return W_F64_NE;
-    case CC_LT: return W_F64_LT; case CC_LE: return W_F64_LE;
-    case CC_GT: return W_F64_GT; case CC_GE: return W_F64_GE;
+    case CC_LT: return W_F64_LT; case CC_LO: return W_F64_LT;
+    case CC_LE: return W_F64_LE; case CC_LS: return W_F64_LE;
+    case CC_GT: return W_F64_GT; case CC_HI: return W_F64_GT;
+    case CC_GE: return W_F64_GE; case CC_HS: return W_F64_GE;
     default: return W_F64_NE;
     }
 }

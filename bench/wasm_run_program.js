@@ -32,7 +32,12 @@ const { createHost } = require("./wasm_host.js");
 
   let code = 0;
   try {
-    const ret = main.length === 0 ? main() : main(0n, 0n);
+    // argv convention: every other target runs the program with no arguments,
+    // i.e. argc=1 (argv[0] is the program name).  Passing argc=0 here made
+    // argv-derived inputs diverge from native/x64/clang, which reads as a
+    // backend miscompile in differential testing but is really a harness
+    // mismatch (found by the shiftdiv/fp wasm campaign).
+    const ret = main.length === 0 ? main() : main(1n, 0n);
     code = Number(BigInt.asIntN(32, ret === undefined ? 0n : ret));
   } catch (err) {
     if (err && err.cfExit !== undefined) code = err.cfExit;

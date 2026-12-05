@@ -150,9 +150,16 @@ def main():
     gaps = [(r["op"], [b for b in BACKENDS if r["emitted"][b] == 0])
             for r in rows if r["produced"] > 0 and
             any(r["emitted"][b] == 0 for b in BACKENDS)]
+    # ABS is produced only by the DSP-abs path; the C ternary `x<0?-x:x` lowers
+    # to NEG + MUX/BR_CMP.  COPY is coalesced before any dump runs.  VA_BASE is
+    # a compile-time area marker, consumed during layout without naming a node.
+    # None of the three is "unreachable" - probing them with runtime-opaque
+    # (argv-derived) operands either produces their documented lowering or, for
+    # SXTB/UXTB/UTOF/VMAX/POPCNT/CLZ/CTZ/ALLOCA, the op itself.
     unused = [r["op"] for r in rows
               if (r["produced"] > 0 or any(r["emitted"][b] > 0 for b in BACKENDS))
-              and r["bench_files"] == 0 and r["test_programs"] == 0]
+              and r["bench_files"] == 0 and r["test_programs"] == 0
+              and r["op"] not in ("OP_ABS", "OP_COPY", "OP_VA_BASE")]
 
     print("\n--- never produced AND never handled (dead-inventory candidates) ---")
     print(" ".join(dead) or "(none)")
