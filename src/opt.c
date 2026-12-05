@@ -8,6 +8,7 @@
  * ============================================================================ */
 #include "cfabric_ir.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -217,6 +218,106 @@ static bool is_fp_const_val(uint16_t w, double *out) {
         return true;
     }
     return false;
+}
+
+static bool fp_bits_is_nan_f32(uint32_t bits) {
+    uint32_t exp = bits & 0x7F800000u;
+    return exp == 0x7F800000u && (bits & 0x007FFFFFu) != 0;
+}
+
+static bool fp_bits_is_nan_f64(uint64_t bits) {
+    uint64_t exp = bits & 0x7FF0000000000000ULL;
+    return exp == 0x7FF0000000000000ULL && (bits & 0x000FFFFFFFFFFFFFULL) != 0;
+}
+
+/* Fold an f32 binary op in float precision. Returns false for NaN inputs
+ * (payload/quieting is host-libm dependent, so leave it to the backend). */
+static bool fold_f32_binop(uint8_t op, uint32_t ab, uint32_t bb, uint32_t *out) {
+    if (fp_bits_is_nan_f32(ab) || fp_bits_is_nan_f32(bb)) return false;
+    float a = 0.0f, b = 0.0f;
+    memcpy(&a, &ab, 4);
+    memcpy(&b, &bb, 4);
+    float r = 0.0f;
+    switch (op) {
+    case OP_FADD: r = a + b; break;
+    case OP_FSUB: r = a - b; break;
+    case OP_FMUL: r = a * b; break;
+    case OP_FDIV: r = a / b; break;
+    case OP_FMIN:
+        r = a < b ? a : b;
+        if (r == 0.0f) {
+            /* fmin(-0,+0) == -0: OR the sign bits. */
+            uint32_t as = 0, bs = 0;
+            memcpy(&as, &a, 4);
+            memcpy(&bs, &b, 4);
+            uint32_t rs = as | bs;
+            memcpy(&r, &rs, 4);
+        }
+        break;
+    case OP_FMAX:
+        r = a > b ? a : b;
+        if (r == 0.0f) {
+            /* fmax(-0,+0) == +0: AND the sign bits. */
+            uint32_t as = 0, bs = 0;
+            memcpy(&as, &a, 4);
+            memcpy(&bs, &b, 4);
+            uint32_t rs = as & bs;
+            memcpy(&r, &rs, 4);
+        }
+        break;
+    default: return false;
+    }
+    memcpy(out, &r, 4);
+    return true;
+}
+
+/* Fold an f64 binary op in double precision. Same NaN guard as f32. */
+static bool fold_f64_binop(uint8_t op, uint64_t ab, uint64_t bb, uint64_t *out) {
+    if (fp_bits_is_nan_f64(ab) || fp_bits_is_nan_f64(bb)) return false;
+    double a = 0.0, b = 0.0;
+    memcpy(&a, &ab, 8);
+    memcpy(&b, &bb, 8);
+    double r = 0.0;
+    switch (op) {
+    case OP_FADD: r = a + b; break;
+    case OP_FSUB: r = a - b; break;
+    case OP_FMUL: r = a * b; break;
+    case OP_FDIV: r = a / b; break;
+    case OP_FMIN:
+        r = a < b ? a : b;
+        if (r == 0.0) {
+            uint64_t as = 0, bs = 0;
+            memcpy(&as, &a, 8);
+            memcpy(&bs, &b, 8);
+            uint64_t rs = as | bs;
+            memcpy(&r, &rs, 8);
+        }
+        break;
+    case OP_FMAX:
+        r = a > b ? a : b;
+        if (r == 0.0) {
+            uint64_t as = 0, bs = 0;
+            memcpy(&as, &a, 8);
+            memcpy(&bs, &b, 8);
+            uint64_t rs = as & bs;
+            memcpy(&r, &rs, 8);
+        }
+        break;
+    default: return false;
+    }
+    memcpy(out, &r, 8);
+    return true;
+}
+
+/* Build a folded FP constant preserving the node's f32/f64 domain. */
+static void fold_to_fp_const(Node *n, uint64_t bits, bool is_f32) {
+    n->op    = OP_CONST;
+    n->flags = FLAG_PURE | FLAG_FLOAT | (is_f32 ? FLAG_F32 : 0);
+    n->in0   = WIRE_NONE;
+    n->in1   = WIRE_NONE;
+    n->in2   = WIRE_NONE;
+    n->imm   = (int32_t)cf_add_const((int64_t)bits);
+    g_cf.stat_const_fold++;
 }
 
 static bool same_fp_val(uint16_t u, uint16_t v, uint32_t bb_start) {
@@ -786,8 +887,10 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
         if (op == OP_FFLOP_WR) {
             int32_t ws = n->imm;
             if (ws >= 0 && ws < MAX_LOCALS) {
-                int64_t cv = 0;
-                flop_const[ws] = is_int_const(n->in0, &cv) ? n->in0 : WIRE_NONE;
+                /* Track both int and FP constants so FFLOP_RD of a
+                 * constant-written slot folds (enables binary-FP folds). */
+                const Node *wn = (n->in0 != WIRE_NONE) ? &g_cf.nodes[n->in0] : NULL;
+                flop_const[ws] = (wn && wn->op == OP_CONST) ? n->in0 : WIRE_NONE;
             }
             /* Evict cached FFLOP_RD(ws) from VN so subsequent reads get a fresh wire ID */
             for (int v = 0; v < vn_cnt; ) {
@@ -799,19 +902,232 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
                 }
             }
         }
-        if (op == OP_FFLOP_RD && !(n->flags & FLAG_FLOAT) &&
+        if (op == OP_FFLOP_RD &&
             n->imm >= 0 && n->imm < MAX_LOCALS && flop_const[n->imm] != WIRE_NONE) {
             const Node *cn = &g_cf.nodes[flop_const[n->imm]];
+            /* flop_const only holds OP_CONST wires (int or FP). */
             n->op    = OP_CONST;
             n->in0   = n->in1 = n->in2 = WIRE_NONE;
             n->imm   = cn->imm;
-            n->flags = FLAG_PURE | (cn->flags & FLAG_NONNEG);
+            n->flags = FLAG_PURE | (cn->flags & (FLAG_FLOAT | FLAG_F32 | FLAG_NONNEG));
             g_cf.stat_const_fold++;
             continue;
         }
         int64_t c0 = 0, c1 = 0;
         bool k0 = is_int_const(n->in0, &c0);
         bool k1 = is_int_const(n->in1, &c1);
+
+        /* --- Constant Folding (Binary FP: FADD/FSUB/FMUL/FDIV/FMIN/FMAX) --- */
+        /* Both inputs must be FP consts in the SAME f32/f64 domain. NaN inputs
+         * are left to the backend (host payload/quieting may differ).
+         * inf/+-0 fold per IEEE-754 RTN, matching all backends (no fenv.h). */
+        if ((op == OP_FADD || op == OP_FSUB || op == OP_FMUL || op == OP_FDIV ||
+             op == OP_FMIN || op == OP_FMAX) &&
+            n->in0 != WIRE_NONE && n->in1 != WIRE_NONE) {
+            const Node *a0 = &g_cf.nodes[n->in0];
+            const Node *a1 = &g_cf.nodes[n->in1];
+            if (a0->op == OP_CONST && a1->op == OP_CONST &&
+                (a0->flags & FLAG_FLOAT) && (a1->flags & FLAG_FLOAT) &&
+                ((a0->flags ^ a1->flags) & FLAG_F32) == 0 &&
+                ((n->flags ^ a0->flags) & FLAG_F32) == 0) {
+                bool is_f32 = (n->flags & FLAG_F32) != 0;
+                if (is_f32) {
+                    uint32_t rb = 0;
+                    if (fold_f32_binop(op, (uint32_t)g_cf.consts[a0->imm],
+                                       (uint32_t)g_cf.consts[a1->imm], &rb)) {
+                        fold_to_fp_const(n, (uint64_t)rb, true);
+                        op = OP_CONST;
+                    }
+                } else {
+                    uint64_t rb = 0;
+                    if (fold_f64_binop(op, (uint64_t)g_cf.consts[a0->imm],
+                                       (uint64_t)g_cf.consts[a1->imm], &rb)) {
+                        fold_to_fp_const(n, rb, false);
+                        op = OP_CONST;
+                    }
+                }
+            }
+        }
+
+        /* --- Constant Folding (FP conversions: F32/F64, ITOF/UTOF) --- */
+        /* FTOI/FTOU handled separately below (range-checked). */
+        if ((op == OP_F32_TO_F64 || op == OP_F64_TO_F32 ||
+             op == OP_ITOF || op == OP_UTOF) && n->in0 != WIRE_NONE) {
+            const Node *a0 = &g_cf.nodes[n->in0];
+            if (a0->op == OP_CONST) {
+                if (op == OP_F32_TO_F64 && (a0->flags & (FLAG_FLOAT | FLAG_F32)) ==
+                        (FLAG_FLOAT | FLAG_F32)) {
+                    uint32_t bits = (uint32_t)g_cf.consts[a0->imm];
+                    if (!fp_bits_is_nan_f32(bits)) {
+                        float f = 0.0f;
+                        memcpy(&f, &bits, 4);
+                        double d = (double)f;
+                        uint64_t rb = 0;
+                        memcpy(&rb, &d, 8);
+                        fold_to_fp_const(n, rb, false);
+                        op = OP_CONST;
+                    }
+                } else if (op == OP_F64_TO_F32 && (a0->flags & FLAG_FLOAT) &&
+                           !(a0->flags & FLAG_F32)) {
+                    uint64_t bits = (uint64_t)g_cf.consts[a0->imm];
+                    if (!fp_bits_is_nan_f64(bits)) {
+                        double d = 0.0;
+                        memcpy(&d, &bits, 8);
+                        float f = (float)d;
+                        uint32_t rb = 0;
+                        memcpy(&rb, &f, 4);
+                        fold_to_fp_const(n, (uint64_t)rb, true);
+                        op = OP_CONST;
+                    }
+                } else if ((op == OP_ITOF || op == OP_UTOF) &&
+                           !(a0->flags & FLAG_FLOAT)) {
+                    bool is_f32 = (n->flags & FLAG_F32) != 0;
+                    if (is_f32) {
+                        float f = (op == OP_ITOF)
+                            ? (float)g_cf.consts[a0->imm]
+                            : (float)(uint64_t)g_cf.consts[a0->imm];
+                        uint32_t rb = 0;
+                        memcpy(&rb, &f, 4);
+                        fold_to_fp_const(n, (uint64_t)rb, true);
+                        op = OP_CONST;
+                    } else {
+                        double d = (op == OP_ITOF)
+                            ? (double)g_cf.consts[a0->imm]
+                            : (double)(uint64_t)g_cf.consts[a0->imm];
+                        uint64_t rb = 0;
+                        memcpy(&rb, &d, 8);
+                        fold_to_fp_const(n, rb, false);
+                        op = OP_CONST;
+                    }
+                }
+            }
+        }
+
+        /* --- Constant Folding (FTOI/FTOU on finite in-range constants) --- */
+        /* C UB on out-of-range/NaN/inf; each backend's fcvt traps/wraps
+         * differently, so only fold provably in-range values. */
+        if ((op == OP_FTOI || op == OP_FTOU) && n->in0 != WIRE_NONE) {
+            double v = 0.0;
+            if (is_fp_const_val(n->in0, &v) && v == v &&
+                v != 1.0 / 0.0 && v != -1.0 / 0.0) {
+                double t = v < 0.0 ? -floor(-v) : floor(v);
+                int64_t r = 0;
+                bool ok = false;
+                if (op == OP_FTOI && t >= -9223372036854775808.0 &&
+                    t < 9223372036854775808.0) {
+                    r = (int64_t)t;
+                    ok = true;
+                } else if (op == OP_FTOU && t >= 0.0 &&
+                           t < 18446744073709551616.0) {
+                    uint64_t u = (uint64_t)t;
+                    memcpy(&r, &u, 8);
+                    ok = true;
+                }
+                if (ok) {
+                    n->op    = OP_CONST;
+                    n->flags = FLAG_PURE | (r >= 0 ? FLAG_NONNEG : 0);
+                    n->in0   = WIRE_NONE;
+                    n->imm   = (int32_t)cf_add_const(r);
+                    g_cf.stat_const_fold++;
+                    goto node_done;
+                }
+            }
+        }
+
+        /* --- Constant Folding (FCMP on non-NaN FP constants) --- */
+        if (op == OP_FCMP && n->in0 != WIRE_NONE && n->in1 != WIRE_NONE) {
+            const Node *a0 = &g_cf.nodes[n->in0];
+            const Node *a1 = &g_cf.nodes[n->in1];
+            if (a0->op == OP_CONST && a1->op == OP_CONST &&
+                (a0->flags & FLAG_FLOAT) && (a1->flags & FLAG_FLOAT) &&
+                ((a0->flags ^ a1->flags) & FLAG_F32) == 0 &&
+                n->aux <= CC_GE) {
+                double d0 = 0.0, d1 = 0.0;
+                if (is_fp_const_val(n->in0, &d0) && is_fp_const_val(n->in1, &d1) &&
+                    d0 == d0 && d1 == d1) {
+                    int64_t r = 0;
+                    switch (n->aux) {
+                    case CC_EQ: r = (d0 == d1); break;
+                    case CC_NE: r = (d0 != d1); break;
+                    case CC_LT: r = (d0 <  d1); break;
+                    case CC_LE: r = (d0 <= d1); break;
+                    case CC_GT: r = (d0 >  d1); break;
+                    case CC_GE: r = (d0 >= d1); break;
+                    default: break;
+                    }
+                    /* NaN inputs: ordered compares are false, NE is true.
+                     * Matches backend fcmp semantics (ARM64/X64/RV64/wasm). */
+                    n->op    = OP_CONST;
+                    n->flags = FLAG_PURE | FLAG_BOOL | (r ? FLAG_NONNEG : 0);
+                    n->in0   = WIRE_NONE;
+                    n->in1   = WIRE_NONE;
+                    n->imm   = (int32_t)cf_add_const(r);
+                    g_cf.stat_const_fold++;
+                    goto node_done;
+                } else if (((a0->flags & FLAG_F32)
+                                ? fp_bits_is_nan_f32((uint32_t)g_cf.consts[a0->imm])
+                                : fp_bits_is_nan_f64((uint64_t)g_cf.consts[a0->imm])) ||
+                           ((a1->flags & FLAG_F32)
+                                ? fp_bits_is_nan_f32((uint32_t)g_cf.consts[a1->imm])
+                                : fp_bits_is_nan_f64((uint64_t)g_cf.consts[a1->imm]))) {
+                    int64_t r = (n->aux == CC_NE) ? 1 : 0;
+                    n->op    = OP_CONST;
+                    n->flags = FLAG_PURE | FLAG_BOOL | (r ? FLAG_NONNEG : 0);
+                    n->in0   = WIRE_NONE;
+                    n->in1   = WIRE_NONE;
+                    n->imm   = (int32_t)cf_add_const(r);
+                    g_cf.stat_const_fold++;
+                    goto node_done;
+                }
+            }
+        }
+
+        /* --- Constant Folding (FSQRT/FFLOOR on constants) --- */
+        /* FMIN/FMAX on two constants are handled by the binary-FP fold above. */
+        if ((op == OP_FSQRT || op == OP_FFLOOR) && n->in0 != WIRE_NONE) {
+            const Node *a0 = &g_cf.nodes[n->in0];
+            if (a0->op == OP_CONST && (a0->flags & FLAG_FLOAT) &&
+                ((n->flags ^ a0->flags) & FLAG_F32) == 0) {
+                bool is_f32 = (n->flags & FLAG_F32) != 0;
+                if (is_f32) {
+                    uint32_t ab = (uint32_t)g_cf.consts[a0->imm];
+                    float a = 0.0f;
+                    memcpy(&a, &ab, 4);
+                    if (op == OP_FSQRT && !(a < 0.0f) && a == a) {
+                        float r = (float)sqrt((double)a);
+                        uint32_t rb = 0;
+                        memcpy(&rb, &r, 4);
+                        fold_to_fp_const(n, (uint64_t)rb, true);
+                        op = OP_CONST;
+                    } else if (op == OP_FFLOOR && a == a &&
+                               a != 1.0f / 0.0f && a != -1.0f / 0.0f) {
+                        float r = floorf(a);
+                        uint32_t rb = 0;
+                        memcpy(&rb, &r, 4);
+                        fold_to_fp_const(n, (uint64_t)rb, true);
+                        op = OP_CONST;
+                    }
+                } else {
+                    uint64_t ab = (uint64_t)g_cf.consts[a0->imm];
+                    double a = 0.0;
+                    memcpy(&a, &ab, 8);
+                    if (op == OP_FSQRT && !(a < 0.0) && a == a) {
+                        double r = sqrt(a);
+                        uint64_t rb = 0;
+                        memcpy(&rb, &r, 8);
+                        fold_to_fp_const(n, rb, false);
+                        op = OP_CONST;
+                    } else if (op == OP_FFLOOR && a == a &&
+                               a != 1.0 / 0.0 && a != -1.0 / 0.0) {
+                        double r = floor(a);
+                        uint64_t rb = 0;
+                        memcpy(&rb, &r, 8);
+                        fold_to_fp_const(n, rb, false);
+                        op = OP_CONST;
+                    }
+                }
+            }
+        }
 
         /* --- Constant Folding (Unary FP FNEG / FABS) --- */
         if ((op == OP_FNEG || op == OP_FABS) && n->in0 != WIRE_NONE &&
