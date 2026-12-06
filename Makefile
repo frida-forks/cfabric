@@ -6,16 +6,16 @@ UNAME_M := $(shell uname -m)
 
 CC      := cc
 CFABRIC_VERSION := $(shell cat VERSION 2>/dev/null || echo unknown)
-CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Iinclude -MMD -MP
+CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Isrc/ir -Isrc/frontend -Isrc/arch -Isrc/gpu -Isrc/fpga -Isrc/micro -Iinclude -MMD -MP
 
 CORE_SRCS := src/runtime.c \
              src/link_api.c \
-             src/c_virtual_headers.c \
-             src/c_lexer.c \
-             src/c_decl.c \
-             src/c_synth.c \
-             src/fab_lexer.c \
-             src/fab_synth.c \
+             src/frontend/c_virtual_headers.c \
+             src/frontend/c_lexer.c \
+             src/frontend/c_decl.c \
+             src/frontend/c_synth.c \
+             src/frontend/fab_lexer.c \
+             src/frontend/fab_synth.c \
              src/micro/micro_common.c \
              src/micro/micro_python.c \
              src/micro/micro_rust.c \
@@ -30,27 +30,27 @@ CORE_SRCS := src/runtime.c \
              src/micro/micro_r.c \
              src/micro/micro_fortran.c \
              src/micro/micro_pascal.c \
-             src/opt.c \
-             src/pnr.c \
-             src/bitstream_arm64.c \
-             src/bitstream_x64.c \
-             src/bitstream_rv64.c \
-             src/rv64_enc.c \
-             src/bitstream_xtensa.c \
-             src/xtensa_enc.c \
-             src/bitstream_wasm.c \
-             src/coff_x64.c \
-             src/pe_x64.c \
-             src/gpu_emitter.c \
-             src/gpu_runtime.c \
-             src/gpu_metal.c \
-             src/gpu_autoloop.c \
-             src/bm_arm64.c \
-             src/bm_x64.c \
-             src/bm_rv64.c \
-             src/bm_xtensa.c \
-             src/verilog.c \
-             src/netlist_dump.c
+             src/ir/opt.c \
+             src/ir/pnr.c \
+             src/arch/bitstream_arm64.c \
+             src/arch/bitstream_x64.c \
+             src/arch/bitstream_rv64.c \
+             src/arch/rv64_enc.c \
+             src/arch/bitstream_xtensa.c \
+             src/arch/xtensa_enc.c \
+             src/arch/bitstream_wasm.c \
+             src/arch/coff_x64.c \
+             src/arch/pe_x64.c \
+             src/gpu/gpu_emitter.c \
+             src/gpu/gpu_runtime.c \
+             src/gpu/gpu_metal.c \
+             src/gpu/gpu_autoloop.c \
+             src/arch/bm_arm64.c \
+             src/arch/bm_x64.c \
+             src/arch/bm_rv64.c \
+             src/arch/bm_xtensa.c \
+             src/fpga/verilog.c \
+             src/ir/netlist_dump.c
 
 CLI_SRCS := src/main.c $(CORE_SRCS)
 LIB_SRCS := src/api.c  $(CORE_SRCS)
@@ -110,7 +110,7 @@ build/.cflags: FORCE | build
 	@printf '%s\n' '$(CFLAGS)' > $@.tmp
 	@if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
-build/%.o: src/%.c src/cfabric_ir.h include/cfabric.h build/.cflags | build
+build/%.o: src/%.c src/ir/cfabric_ir.h include/cfabric.h build/.cflags | build
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
