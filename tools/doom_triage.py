@@ -75,7 +75,7 @@ def declared_libc_names():
     Anything a TU imports beyond these is a symbol another translation unit
     would have to provide, i.e. a linker dependency rather than libc.
     """
-    headers = os.path.join(ROOT, "src", "c_virtual_headers.c")
+    headers = os.path.join(ROOT, "src", "frontend", "c", "c_virtual_headers.c")
     names = set()
     try:
         text = open(headers, errors="ignore").read()

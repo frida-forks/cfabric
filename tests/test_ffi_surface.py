@@ -4,7 +4,7 @@
 CFabric has no stdlib implementation; it has two hand-maintained lists that
 must agree:
 
-  * the virtual headers emitted by src/c_virtual_headers.c (extern declarations), and
+  * the virtual headers emitted by src/frontend/c/c_virtual_headers.c (extern declarations), and
   * the pre-bound dlsym-avoiding table in src/runtime.c.
 
 The getenv bug was exactly this drift: a libc function absent from the headers
@@ -52,7 +52,7 @@ def find_in(path, pattern):
         return re.findall(pattern, f.read())
 
 
-# src/c_virtual_headers.c carries a second, target-gated declaration set for
+# src/frontend/c/c_virtual_headers.c carries a second, target-gated declaration set for
 # --target=x86_64-windows: MSVC's CRT entry points (__acrt_iob_func) and the
 # underscore-prefixed _open/_read/... aliases.  They are intentionally absent
 # from a POSIX host libc, so the target-agnostic textual scan below must not
@@ -62,7 +62,7 @@ WINDOWS_HEADER_END = "bool cf_pp_inject_virtual_header"
 
 
 def host_header_text():
-    path = os.path.join(ROOT, "src", "frontend", "c_virtual_headers.c")
+    path = os.path.join(ROOT, "src", "frontend", "c", "c_virtual_headers.c")
     with open(path) as f:
         text = f.read()
     if sys.platform != "win32":

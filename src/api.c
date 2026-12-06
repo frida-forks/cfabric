@@ -4,7 +4,7 @@
  * ============================================================================ */
 #include "cfabric.h"
 #include "cfabric_ir.h"
-#include "fab.h"
+#include "frontend/fab/fab.h"
 
 #include <string.h>
 

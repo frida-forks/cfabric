@@ -7,7 +7,7 @@
  *   - Darwin ARM64 stack-varargs & Linux AAPCS64 register-varargs FFI
  *   - Bare-metal EL1 kernel mode (--bare-metal --arch=arm64)
  * ============================================================================ */
-#include "c_synth_internal.h"
+#include "frontend/c/c_synth_internal.h"
 
 #include <stdlib.h>
 #include <string.h>

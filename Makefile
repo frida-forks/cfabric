@@ -10,12 +10,12 @@ CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Isrc/ir -Isrc/frontend -Isrc/arch -
 
 CORE_SRCS := src/runtime.c \
              src/link_api.c \
-             src/frontend/c_virtual_headers.c \
-             src/frontend/c_lexer.c \
-             src/frontend/c_decl.c \
-             src/frontend/c_synth.c \
-             src/frontend/fab_lexer.c \
-             src/frontend/fab_synth.c \
+             src/frontend/c/c_virtual_headers.c \
+             src/frontend/c/c_lexer.c \
+             src/frontend/c/c_decl.c \
+             src/frontend/c/c_synth.c \
+             src/frontend/fab/fab_lexer.c \
+             src/frontend/fab/fab_synth.c \
              src/micro/micro_common.c \
              src/micro/micro_python.c \
              src/micro/micro_rust.c \
