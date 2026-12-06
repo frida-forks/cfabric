@@ -28,13 +28,14 @@ static VExpr hold_reference(VParser *p, VExpr value) {
     return value;
 }
 
-static uint8_t arguments(VParser *p, VExpr *args, uint8_t count) {
+static uint8_t typed_arguments(VParser *p, VExpr *args, uint8_t count, uint32_t params, uint8_t expected) {
     vala_expect(p, '(', "'('");
     if (vala_take(p, ')')) return count;
     do {
         if (count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many call arguments");
         enum VParamMode mode = vala_arg_mode(p);
-        VExpr value = vala_expr(p);
+        VType type = count < expected ? p->unit->params[params + count].type : VT(TY_VOID);
+        VExpr value = vala_expected_expr(p, type);
         args[count] = mode == V_IN ? hold_reference(p, value) : address_of(p, value);
         args[count++].argument_mode = mode;
     } while (vala_take(p, ','));
@@ -42,12 +43,16 @@ static uint8_t arguments(VParser *p, VExpr *args, uint8_t count) {
     return count;
 }
 
+static uint8_t arguments(VParser *p, VExpr *args, uint8_t count) {
+    return typed_arguments(p, args, count, 0, 0);
+}
+
 static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
     if (function->private && function->record != p->record)
         cf_die(vala_line(p), "Vala: method '%.*s' is private", CF_STR_FMT(function->name));
     if (function->receiver) receiver = hold_reference(p, receiver);
     VExpr args[MAX_CALL_ARGS];
-    uint8_t count = arguments(p, args, 0);
+    uint8_t count = typed_arguments(p, args, 0, function->params, function->count);
     return vala_call_function(p, function, receiver, args, count);
 }
 
@@ -209,6 +214,11 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     } while (true);
     name[length] = '\0';
 
+    if (parts == 2 && vala_kind(p) != '(' && vala_is_delegate(p->expected)) {
+        VFunction *fn = vala_function(p, V_NO_RECORD, first, part, false);
+        if (fn) return vala_delegate_function(p, fn, p->expected);
+    }
+
     if (vala_kind(p) == '(') {
         VFunction *function = NULL;
         CfStr global = {0};
@@ -338,12 +348,13 @@ static VExpr primary(VParser *p) {
             return vala_member(field, p->self);
         }
     }
-    if (vala_kind(p) == '(') {
+    if (vala_kind(p) == '(' || vala_is_delegate(p->expected)) {
         VFunction *fn = p->record == V_NO_RECORD ? NULL :
             vala_function(p, p->record, (CfStr){0}, name, false);
         if (!fn) fn = vala_function(p, V_NO_RECORD, p->space, name, false);
         if (!fn && p->space.len) fn = vala_function(p, V_NO_RECORD, (CfStr){0}, name, false);
         if (fn) {
+            if (vala_kind(p) != '(') return vala_delegate_function(p, fn, p->expected);
             if (fn->receiver && p->self == V_NONE) cf_die(token.line, "Vala: instance method requires a receiver");
             return invoke(p, fn, vala_value(VT(TY_STRUCT_BASE + p->record), p->self));
         }
@@ -356,7 +367,12 @@ static VExpr primary(VParser *p) {
 
 static VExpr unary(VParser *p) {
     int op = vala_kind(p);
+    const VToken *token = &p->unit->tokens[p->pos];
+    if (op == V_ID && token[1].kind == V_LAMBDA) return vala_lambda(p, p->expected);
     if (op == '(') {
+        const VToken *end = token + 1;
+        while (end->kind == V_ID || end->kind == ',') end++;
+        if (end->kind == ')' && end[1].kind == V_LAMBDA) return vala_lambda(p, p->expected);
         uint32_t start = p->pos++;
         VType cast = vala_type(p, false);
         if (cast.base != UINT16_MAX && vala_take(p, ')')) {
@@ -400,7 +416,13 @@ static VExpr unary(VParser *p) {
         if (vala_take(p, '[')) value = indexed(p, value);
         else if (vala_take(p, '.')) value = member(p, value, false);
         else if (vala_take(p, V_ARROW)) value = member(p, value, true);
-        else if (vala_take(p, V_INC)) return update(p, value, false, true);
+        else if (vala_kind(p) == '(' && vala_is_delegate(value.type)) {
+            value = vala_rvalue(p, value);
+            const VDelegate *delegate = &p->unit->delegates[value.type.base - V_DELEGATE_BASE];
+            VExpr args[MAX_CALL_ARGS];
+            uint8_t count = typed_arguments(p, args, 0, delegate->params, delegate->count);
+            value = vala_call_delegate(p, value, args, count);
+        } else if (vala_take(p, V_INC)) return update(p, value, false, true);
         else if (vala_take(p, V_DEC)) return update(p, value, true, true);
         else return value;
     }
@@ -559,7 +581,10 @@ static VExpr expression(VParser *p, int minimum) {
         if (priority == 1) {
             int compound = operators[op].compound;
             VExpr old = compound ? vala_rvalue(p, left) : left;
+            VType saved = p->expected;
+            p->expected = left.type;
             VExpr right = expression(p, priority);
+            p->expected = saved;
             if (compound) right = binary(p, compound, old, right);
             vala_assign(p, left, right, false);
             left = vala_rvalue(p, left);
@@ -585,3 +610,11 @@ static VExpr expression(VParser *p, int minimum) {
 }
 
 VExpr vala_expr(VParser *p) { return expression(p, 1); }
+
+VExpr vala_expected_expr(VParser *p, VType type) {
+    VType saved = p->expected;
+    p->expected = type;
+    VExpr value = vala_expr(p);
+    p->expected = saved;
+    return value;
+}

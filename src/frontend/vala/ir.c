@@ -309,7 +309,12 @@ static uint16_t call(VParser *p, uint8_t op, int id, VType result,
                                  V_NONE, V_NONE, (int32_t)vala_size(p, args[i].type));
         g_cf.nodes[arg].next = i < fixed ? UINT16_MAX : i - fixed;
     }
-    uint16_t wire = vala_node(p, op, vala_flags(result), count, V_NONE, V_NONE, V_NONE, id);
+    uint16_t callee = op == OP_CALL_IND ? (uint16_t)id : V_NONE;
+    if (op == OP_CALL_IND) {
+        uint8_t flags = vala_flags(result);
+        id = vala_types_equal(result, VT(TY_VOID)) ? 0 : flags & FLAG_F32 ? 3 : flags ? 2 : 1;
+    }
+    uint16_t wire = vala_node(p, op, vala_flags(result), count, callee, V_NONE, V_NONE, id);
     g_cf.nodes[wire].next = count - fixed;
     if (vala_is_numeric(result) && !vala_flags(result)) return integer_width(p, wire, result);
     if (vala_types_equal(result, VT(TY_BOOL)))
@@ -337,6 +342,39 @@ static VExpr convert_argument(VParser *p, VExpr value, VType type) {
     if (vala_types_equal(type, VP(TY_VOID)) && vala_types_equal(value.type, VT(V_STRING)))
         value.owned_reference = false;
     return vala_convert(p, value, type, false);
+}
+
+VExpr vala_delegate_function(VParser *p, VFunction *function, VType type) {
+    vala_require_runtime(p);
+    const VDelegate *delegate = &p->unit->delegates[type.base - V_DELEGATE_BASE];
+    if (function->entry || function->receiver || function->variadic ||
+        function->count != delegate->count || !vala_types_equal(function->result, delegate->result))
+        cf_die(vala_line(p), "Vala: function does not match the delegate signature");
+    for (uint8_t i = 0; i < delegate->count; i++) {
+        const VParam *actual = &p->unit->params[function->params + i];
+        const VParam *expected = &p->unit->params[delegate->params + i];
+        if (actual->mode != V_IN || !vala_types_equal(actual->type, expected->type))
+            cf_die(vala_line(p), "Vala: function does not match the delegate signature");
+    }
+    return vala_value(type, vala_node(p, OP_CORE_ADDR, FLAG_PURE, function->external,
+                                     V_NONE, V_NONE, V_NONE, function->core));
+}
+
+VExpr vala_call_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t count) {
+    vala_require_runtime(p);
+    const VDelegate *delegate = &p->unit->delegates[callee.type.base - V_DELEGATE_BASE];
+    if (count != delegate->count) cf_die(vala_line(p), "Vala: wrong number of delegate arguments");
+    VExpr lowered[MAX_CALL_ARGS];
+    for (uint8_t i = 0; i < count; i++) {
+        if (args[i].argument_mode != V_IN) cf_die(vala_line(p), "Vala: delegate expects value arguments");
+        lowered[i] = convert_argument(p, args[i], p->unit->params[delegate->params + i].type);
+    }
+    VType result = delegate->result;
+    uint16_t wire = call(p, OP_CALL_IND, callee.wire, result, lowered, count, count);
+    for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
+    VExpr value = vala_value(result, wire);
+    value.owned_reference = vala_owns_class(p, result) || vala_owns_string(result);
+    return value;
 }
 
 VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,

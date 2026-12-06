@@ -132,6 +132,18 @@ int main () {
 }
 """
 
+DELEGATES = r"""
+delegate int Mapper (int n);
+int increment (int n) { return n + 1; }
+int apply (Mapper map, int n) { return map (n); }
+int main () {
+    Mapper op = increment;
+    int start = apply (op, 10);
+    op = (n) => { return n * 2; };
+    return apply (op, start) + apply (n => n - 1, 21);
+}
+"""
+
 POSIX = r"""
 using Posix;
 
@@ -279,6 +291,9 @@ extern int before ([CCode (array_length_pos = 0.9)] int[] values);
 [CCode (cname = "audit_without_length")]
 extern int without_length ([CCode (array_length = false)] int[] values);
 extern int audit_alive ();
+[CCode (has_target = false)]
+delegate int NativeMapper (int value);
+extern int audit_apply (NativeMapper mapper, int value);
 
 int main () {
     int total = 0;
@@ -289,7 +304,7 @@ int main () {
         int[] a = {3, 5};
         total = first.plus (copy.plus (1)) + before (a) + without_length (a);
     }
-    return audit_alive () == 0 ? total : 1;
+    return audit_alive () == 0 ? audit_apply ((value) => value * 2, total) : 1;
 }
 """
 
@@ -311,6 +326,7 @@ int audit_handle_plus(int delta, const struct AuditHandle *item) { return item->
 int audit_before(int count, const int *values) { return count + values[0]; }
 int audit_without_length(const int *values) { return values[0] + values[1] + 1; }
 int audit_alive(void) { return live; }
+int audit_apply(int (*mapper)(int), int value) { return mapper(value); }
 """
 
 
@@ -393,6 +409,8 @@ def main():
         expect(run(*posix_cli, objects), "14 17 19 18\n")
         compact = fixture(directory, "compact.vala", COMPACT)
         expect(run(*posix_cli, compact), code=42)
+        delegates = fixture(directory, "delegates.vala", DELEGATES)
+        expect(run(*posix_cli, delegates), code=42)
         expect(run(*posix_cli, "--link", posix), "posix\n")
         expect(run(*posix_cli, ROOT / "examples/vala/posix.vala"), "hello from POSIX\n")
         expect(run(CFABRIC, "--profile", "libc", "--lang=vala", "-e", r'''
@@ -464,7 +482,7 @@ def main():
             c_source_abi = fixture(directory, "abi.c", C_ABI_ATTRIBUTES)
             expect(run("cc", "-c", "-o", c_object, c_source_abi))
             expect(run(*posix_cli, "-o", exe, abi, c_object))
-            expect(run(exe), code=47)
+            expect(run(exe), code=94)
             # With both frontends enabled, the in-process linker can compile each TU.
             enabled = run(*posix_cli, "--lang=c", "--emit-only", "-e", "int main(void) { return 0; }")
             if enabled.returncode == 0:

@@ -37,6 +37,8 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
         attr->no_length = !boolean(p);
     } else if (cf_str_eq(key, CF_STR_LIT("ref_function_void"))) {
         attr->ref_function_void = boolean(p);
+    } else if (cf_str_eq(key, CF_STR_LIT("has_target"))) {
+        attr->no_target = !boolean(p);
     } else if (cf_str_eq(key, CF_STR_LIT("array_length_pos"))) {
         attr->length_pos = position(p);
         attr->length_pos_set = true;

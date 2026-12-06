@@ -78,6 +78,16 @@ static uint16_t builtin_type(CfStr name, CfStr space) {
     return UINT16_MAX;
 }
 
+static int find_delegate(VParser *p, CfStr space, CfStr name) {
+    for (uint16_t i = 0; i < p->unit->delegate_count; i++) {
+        VDelegate *delegate = &p->unit->delegates[i];
+        if (cf_str_eq(name, delegate->name) &&
+            (space.len ? cf_str_eq(space, delegate->space) : in_namespace(p, delegate->space)))
+            return i;
+    }
+    return -1;
+}
+
 VType vala_type(VParser *p, bool required) {
     uint32_t start = p->pos;
     bool unowned = vala_take_word(p, CF_STR_LIT("unowned"));
@@ -100,6 +110,10 @@ VType vala_type(VParser *p, bool required) {
         }
         if (record < 0 && vala_kind(p) == '<') record = vala_collection_type(p, space, name);
         if (record >= 0) base = (uint16_t)(TY_STRUCT_BASE + record);
+        else if (base == UINT16_MAX) {
+            int delegate = find_delegate(p, space, name);
+            if (delegate >= 0) base = (uint16_t)(V_DELEGATE_BASE + delegate);
+        }
     }
     if (base == UINT16_MAX) {
         if (required) cf_die(vala_line(p), "Vala: unknown type '%.*s'", CF_STR_FMT(name));
@@ -124,8 +138,8 @@ VType vala_type(VParser *p, bool required) {
             cf_die(vala_line(p), "Vala: nullable value types require boxing");
         p->pos++;
     }
-    if (unowned && base != V_STRING && !vala_is_class(p, type) && required)
-        cf_die(vala_line(p), "Vala: 'unowned' requires a string or class type");
+    if (unowned && base != V_STRING && !vala_is_class(p, type) && !vala_is_delegate(type) && required)
+        cf_die(vala_line(p), "Vala: 'unowned' requires a reference type");
     type.unowned = unowned;
     return type;
 }
@@ -191,11 +205,17 @@ static void set_core_name(VParser *p, IPCore *core, VFunction *fn) {
         cf_die(vala_line(p), "Vala: mangled function name too long");
 }
 
+static bool native_delegate(VParser *p, VType type) {
+    return !vala_is_delegate(type) || p->unit->delegates[type.base - V_DELEGATE_BASE].no_target;
+}
+
 static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, bool ctor, VAttributes attr) {
     VRecord *record = p->record == V_NO_RECORD ? NULL : &p->unit->records[p->record];
     bool external = (mods & MOD_EXTERN) || (record && record->foreign);
     if (external && (vala_is_struct(p, result) || (ctor && (!record || !record->foreign))))
         cf_die(vala_line(p), "Vala: unsupported external result type");
+    if (external && !native_delegate(p, result))
+        cf_die(vala_line(p), "Vala: native delegates require CCode has_target = false");
     if (external && ctor) result = VT(TY_STRUCT_BASE + p->record);
     if (vala_function(p, p->record, p->space, name, ctor))
         cf_die(vala_line(p), "Vala: duplicate function '%.*s'", CF_STR_FMT(name));
@@ -225,6 +245,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
             enum VParamMode mode = vala_arg_mode(p);
             VType type = vala_type(p, true);
             CfStr param_name = vala_name(p);
+            if (external && !native_delegate(p, type))
+                cf_die(vala_line(p), "Vala: native delegates require CCode has_target = false");
             if (mode != V_IN) {
                 if (!external || type.array || vala_is_class(p, type) ||
                     vala_types_equal(type, VT(TY_VOID)))
@@ -367,6 +389,47 @@ static void declare_member(VParser *p, VRecord *record) {
     record->field_count++;
 }
 
+static void declare_delegate(VParser *p, bool predeclare, VAttributes attr) {
+    if (predeclare) {
+        while (vala_kind(p) != '(' && vala_kind(p) != ';' && vala_kind(p) != V_EOF && vala_kind(p) != '}')
+            p->pos++;
+        if (vala_kind(p) != '(' || p->unit->tokens[p->pos - 1].kind != V_ID)
+            cf_die(vala_line(p), "Vala: expected a delegate declaration");
+        CfStr name = p->unit->tokens[p->pos - 1].text;
+        if (find_delegate(p, p->space, name) >= 0)
+            cf_die(vala_line(p), "Vala: duplicate delegate '%.*s'", CF_STR_FMT(name));
+        if (p->unit->delegate_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many delegate types");
+        p->unit->delegates[p->unit->delegate_count++] =
+            (VDelegate){.name = name, .space = p->space, .no_target = attr.no_target};
+        skip_initializer(p);
+    } else {
+        VType result = vala_type(p, true);
+        CfStr name = vala_name(p);
+        int id = find_delegate(p, p->space, name);
+        VDelegate *delegate = &p->unit->delegates[id];
+        if (result.array || vala_is_struct(p, result))
+            cf_die(vala_line(p), "Vala: delegate return type must be scalar or a reference");
+        delegate->result = result;
+        delegate->params = (uint32_t)p->unit->param_count;
+        vala_expect(p, '(', "'('");
+        if (!vala_take(p, ')')) {
+            do {
+                VType type = vala_type(p, true);
+                CfStr param = vala_name(p);
+                if (delegate->count == MAX_CALL_ARGS || type.array || vala_is_struct(p, type) ||
+                    vala_types_equal(type, VT(TY_VOID)))
+                    cf_die(vala_line(p), "Vala: unsupported delegate parameter");
+                p->unit->params = vala_grow(p->unit->params, &p->unit->param_capacity,
+                                           sizeof(*p->unit->params), p->unit->param_count + 1);
+                p->unit->params[p->unit->param_count++] = (VParam){.name = param, .type = type};
+                delegate->count++;
+            } while (vala_take(p, ','));
+            vala_expect(p, ')', "')'");
+        }
+    }
+    vala_expect(p, ';', "';' after delegate");
+}
+
 static void declarations(VParser *p, bool predeclare) {
     while (vala_kind(p) != V_EOF && vala_kind(p) != '}') {
         if (vala_take(p, ';')) continue;
@@ -383,6 +446,10 @@ static void declarations(VParser *p, bool predeclare) {
         uint8_t mods = modifiers(p);
         if (attr.compact && !vala_at_word(p, CF_STR_LIT("class")))
             cf_die(vala_line(p), "Vala: Compact attribute requires a class");
+        if (vala_take_word(p, CF_STR_LIT("delegate"))) {
+            declare_delegate(p, predeclare, attr);
+            continue;
+        }
         if (vala_take_word(p, CF_STR_LIT("namespace"))) {
             if (p->space.len) cf_die(vala_line(p), "Vala: nested namespaces are unsupported");
             p->space = vala_name(p);
@@ -607,7 +674,8 @@ static bool declaration(VParser *p) {
     do {
         CfStr name = vala_name(p);
         vala_expect(p, '=', "'=' in initialized local declaration");
-        VExpr init = declared.array && vala_take(p, '{') ? array_initializer(p, declared) : vala_expr(p);
+        VExpr init = declared.array && vala_take(p, '{') ? array_initializer(p, declared) :
+                     vala_expected_expr(p, declared);
         VType type = inferred ? init.type : declared;
         if (inferred && !type.array) type.unowned = false;
         if (vala_types_equal(type, VT(TY_VOID)) || type.base == V_NULL)
@@ -906,7 +974,8 @@ static void lower_function(VParser *p, VFunction *fn) {
     p->record = fn->record;
     p->pos = fn->body;
     p->local_count = p->scope = 0;
-    find_address_taken(p);
+    if (fn->expression_body) memset(p->address_taken, 0, sizeof(p->address_taken));
+    else find_address_taken(p);
     IPCore *core = p->core = &g_cf.cores[fn->core];
     core->start_node = g_cf.node_count;
     VExpr result = {0}, self = {0};
@@ -949,7 +1018,17 @@ static void lower_function(VParser *p, VFunction *fn) {
             vala_assign(p, value, vala_convert(p, raw, value.type, true), true);
         }
     }
-    bool flows = block(p);
+    bool flows = !fn->expression_body;
+    if (fn->expression_body) {
+        VExpr value = vala_expected_expr(p, fn->result);
+        if (vala_types_equal(fn->result, VT(TY_VOID))) {
+            vala_discard(p, value);
+            value = vala_value(VT(TY_VOID), V_NONE);
+        }
+        emit_return(p, value);
+    } else {
+        flows = block(p);
+    }
     if (flows) {
         if (!vala_types_equal(fn->result, VT(TY_VOID)))
             cf_die(vala_line(p), "Vala: missing return in '%.*s'", CF_STR_FMT(fn->name));
@@ -965,6 +1044,60 @@ static bool references_name(VParser *p, uint32_t first, uint32_t end, CfStr name
         if (vala_word(*token, name) && token[-1].kind != '.') return true;
     }
     return false;
+}
+
+static void skip_lambda_expression(VParser *p) {
+    unsigned depth = 0, conditional = 0;
+    for (;;) {
+        int kind = vala_kind(p);
+        if (kind == V_EOF || kind == ';') return;
+        if (!depth) {
+            if (kind == ')' || kind == ']' || kind == '}' || kind == ',') return;
+            if (kind == '?') conditional++;
+            if (kind == ':') {
+                if (!conditional) return;
+                conditional--;
+            }
+        }
+        if (kind == '(' || kind == '[' || kind == '{') depth++;
+        if (kind == ')' || kind == ']' || kind == '}') depth--;
+        p->pos++;
+    }
+}
+
+VExpr vala_lambda(VParser *p, VType type) {
+    vala_require_runtime(p);
+    if (!vala_is_delegate(type)) cf_die(vala_line(p), "Vala: lambda requires a delegate type");
+    const VDelegate *delegate = &p->unit->delegates[type.base - V_DELEGATE_BASE];
+    bool parens = vala_take(p, '(');
+    uint32_t params = (uint32_t)p->unit->param_count;
+    for (uint8_t i = 0; i < delegate->count; i++) {
+        if (i) vala_expect(p, ',', "',' between lambda parameters");
+        CfStr name = vala_name(p);
+        VParam param = p->unit->params[delegate->params + i];
+        p->unit->params = vala_grow(p->unit->params, &p->unit->param_capacity,
+                                   sizeof(*p->unit->params), p->unit->param_count + 1);
+        param.name = name;
+        p->unit->params[p->unit->param_count++] = param;
+    }
+    if (parens) vala_expect(p, ')', "')' after lambda parameters");
+    vala_expect(p, V_LAMBDA, "'=>' after lambda parameters");
+    uint32_t body = p->pos;
+    bool expression_body = vala_kind(p) != '{';
+    if (expression_body) skip_lambda_expression(p);
+    else skip_block(p);
+    if (p->unit->function_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
+    uint16_t core = vala_native_core(p, "lambda", delegate->count);
+    IPCore *native = &g_cf.cores[core];
+    native->ret_type = vala_abi_type(delegate->result);
+    for (uint8_t i = 0; i < delegate->count; i++)
+        g_cf.param_types[native->param_offset + i] = vala_abi_type(p->unit->params[params + i].type);
+    p->unit->functions[p->unit->function_count++] = (VFunction){
+        .name = CF_STR_LIT("<lambda>"), .space = p->space, .record = V_NO_RECORD,
+        .result = delegate->result, .core = core, .params = params,
+        .count = delegate->count, .body = body, .expression_body = expression_body,
+    };
+    return vala_value(type, vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, core));
 }
 
 static VExpr capture_place(VCapture capture, uint16_t environment) {
@@ -1101,6 +1234,7 @@ void vala_compile_pipeline(const char *source) {
     g_cf.str_used = 0;
     unit.param_count = unit.field_count = unit.function_count = unit.record_count = unit.import_count = 0;
     unit.constant_count = 0;
+    unit.delegate_count = 0;
     unit.retain_core = -1;
     unit.closure_count = unit.capture_count = 0;
     vala_lex(&unit, source);

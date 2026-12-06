@@ -26,7 +26,7 @@ typedef struct {
     bool active;
 } VPreprocessor;
 
-enum { V_STRING = TY_ARM_VA_LIST + 1, V_NULL };
+enum { V_STRING = TY_ARM_VA_LIST + 1, V_NULL, V_DELEGATE_BASE };
 typedef struct {
     uint16_t base;
     uint8_t stars;
@@ -89,13 +89,21 @@ typedef struct {
     uint32_t params, body;
     uint16_t record, core;
     uint8_t count;
-    bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result;
+    bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
 } VFunction;
+
+typedef struct {
+    CfStr name, space;
+    VType result;
+    uint32_t params;
+    uint8_t count;
+    bool no_target;
+} VDelegate;
 
 typedef struct {
     CfStr cname, cprefix, ref_function, unref_function, dup_function, free_function;
     double length_pos;
-    bool compact, opaque, no_length, length_pos_set, receiver_last, ref_function_void;
+    bool compact, opaque, no_length, length_pos_set, receiver_last, ref_function_void, no_target;
 } VAttributes;
 
 typedef struct {
@@ -123,8 +131,9 @@ typedef struct {
     size_t constant_count, constant_capacity;
     VRecord records[MAX_STRUCTS];
     VFunction functions[MAX_CORES];
+    VDelegate delegates[MAX_STRUCTS];
     CfStr imports[MAX_STRUCTS];
-    uint16_t record_count, function_count, import_count;
+    uint16_t record_count, function_count, import_count, delegate_count;
     int retain_core;
     VCapture *captures;
     VSignalClosure *closures;
@@ -172,6 +181,7 @@ typedef struct {
     uint16_t depth;
     const VLoop *loop;
     uint64_t address_taken[16];
+    VType expected;
     bool constant_context;
 } VParser;
 
@@ -202,6 +212,10 @@ int vala_find_record(const VParser *p, CfStr space, CfStr name);
 VField *vala_field(VParser *p, uint16_t record, CfStr name);
 VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor);
 VExpr vala_expr(VParser *p);
+VExpr vala_expected_expr(VParser *p, VType type);
+VExpr vala_lambda(VParser *p, VType type);
+VExpr vala_delegate_function(VParser *p, VFunction *function, VType type);
+VExpr vala_call_delegate(VParser *p, VExpr delegate, VExpr *args, uint8_t count);
 int vala_collection_type(VParser *p, CfStr space, CfStr name);
 VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args, uint8_t count);
 VExpr vala_collection_method(VParser *p, VExpr storage, VExpr receiver, CfStr name, VExpr *args, uint8_t count);
@@ -281,6 +295,10 @@ static inline VToken vala_peek(const VParser *p) { return p->unit->tokens[p->pos
 static inline int vala_kind(const VParser *p) { return vala_peek(p).kind; }
 static inline int vala_line(const VParser *p) { return vala_peek(p).line; }
 static inline bool vala_posix_profile(void) { return g_cf.vala_profile == CF_VALA_PROFILE_POSIX; }
+static inline bool vala_is_delegate(VType type) {
+    return type.base >= V_DELEGATE_BASE && type.base < V_DELEGATE_BASE + MAX_STRUCTS &&
+           !type.array && !type.stars;
+}
 static inline void vala_require_runtime(VParser *p) {
     if (p->constant_context) cf_die(vala_line(p), "Vala: expected a constant expression");
 }
