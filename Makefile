@@ -30,6 +30,9 @@ CORE_SRCS := src/runtime.c \
              src/micro/micro_r.c \
              src/micro/micro_fortran.c \
              src/micro/micro_pascal.c \
+             src/micro/micro_cpp.c \
+             src/micro/micro_csharp.c \
+             src/micro/micro_vala.c \
              src/ir/opt.c \
              src/ir/pnr.c \
              src/arch/bitstream_arm64.c \

@@ -21,7 +21,10 @@ typedef enum {
     MICRO_LANG_LUA,
     MICRO_LANG_R,
     MICRO_LANG_FORTRAN,
-    MICRO_LANG_PASCAL
+    MICRO_LANG_PASCAL,
+    MICRO_LANG_CPP,
+    MICRO_LANG_CSHARP,
+    MICRO_LANG_VALA
 } MicroLang;
 
 typedef struct {
@@ -57,5 +60,8 @@ void micro_lua_to_c(const char *src, MicroBuf *out);
 void micro_r_to_c(const char *src, MicroBuf *out);
 void micro_fortran_to_c(const char *src, MicroBuf *out);
 void micro_pascal_to_c(const char *src, MicroBuf *out);
+void micro_cpp_to_c(const char *src, MicroBuf *out);
+void micro_csharp_to_c(const char *src, MicroBuf *out);
+void micro_vala_to_c(const char *src, MicroBuf *out);
 
 #endif /* MICRO_COMMON_H */

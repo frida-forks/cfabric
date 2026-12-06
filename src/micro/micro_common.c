@@ -105,6 +105,10 @@ MicroLang micro_detect_lang(const char *path) {
     if (ends_with_ci(path, ".f90") || ends_with_ci(path, ".f"))
         return MICRO_LANG_FORTRAN;
     if (ends_with_ci(path, ".pas"))  return MICRO_LANG_PASCAL;
+    if (ends_with_ci(path, ".cpp") || ends_with_ci(path, ".cc") || ends_with_ci(path, ".cxx"))
+        return MICRO_LANG_CPP;
+    if (ends_with_ci(path, ".cs"))   return MICRO_LANG_CSHARP;
+    if (ends_with_ci(path, ".vala")) return MICRO_LANG_VALA;
     return MICRO_LANG_C;
 }
 
@@ -138,6 +142,12 @@ MicroLang micro_parse_lang_flag(const char *name) {
         return MICRO_LANG_FORTRAN;
     if (strcmp(name, "pas") == 0 || strcmp(name, "pascal") == 0 || strcmp(name, "micropascal") == 0)
         return MICRO_LANG_PASCAL;
+    if (strcmp(name, "cpp") == 0 || strcmp(name, "c++") == 0 || strcmp(name, "microcpp") == 0)
+        return MICRO_LANG_CPP;
+    if (strcmp(name, "cs") == 0 || strcmp(name, "csharp") == 0 || strcmp(name, "microcsharp") == 0)
+        return MICRO_LANG_CSHARP;
+    if (strcmp(name, "vala") == 0 || strcmp(name, "microvala") == 0)
+        return MICRO_LANG_VALA;
     return MICRO_LANG_AUTO;
 }
 
@@ -158,6 +168,9 @@ const char *micro_lang_name(MicroLang lang) {
         case MICRO_LANG_R:       return "micror";
         case MICRO_LANG_FORTRAN: return "microfortran";
         case MICRO_LANG_PASCAL:  return "micropascal";
+        case MICRO_LANG_CPP:     return "microcpp";
+        case MICRO_LANG_CSHARP:  return "microcsharp";
+        case MICRO_LANG_VALA:    return "microvala";
         default:                 return "auto";
     }
 }
@@ -179,6 +192,9 @@ void micro_compile(MicroLang lang, const char *src) {
         case MICRO_LANG_R:       micro_r_to_c(src, &out); break;
         case MICRO_LANG_FORTRAN: micro_fortran_to_c(src, &out); break;
         case MICRO_LANG_PASCAL:  micro_pascal_to_c(src, &out); break;
+        case MICRO_LANG_CPP:     micro_cpp_to_c(src, &out); break;
+        case MICRO_LANG_CSHARP:  micro_csharp_to_c(src, &out); break;
+        case MICRO_LANG_VALA:    micro_vala_to_c(src, &out); break;
         default:
             mb_free(&out);
             cf_compile_pipeline(src);

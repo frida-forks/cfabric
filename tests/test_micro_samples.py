@@ -23,6 +23,9 @@ CASES = [
     ("stats.r",     "110"),
     ("stencil.f90", "165"),
     ("tri.pas",     "385"),
+    ("fib.cpp",     "55"),
+    ("sum.cs",      "385"),
+    ("tri.vala",    "78"),
 ]
 
 def run(cmd):
