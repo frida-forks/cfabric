@@ -7,6 +7,7 @@ enum {
     MOD_STATIC = 1, MOD_PUBLIC = 2, MOD_PRIVATE = 4, MOD_EXTERN = 8, MOD_PROTECTED = 16,
     MOD_VIRTUAL = 32, MOD_ABSTRACT = 64, MOD_OVERRIDE = 128,
     MOD_INTERNAL = 256, MOD_SEALED = 512, MOD_NEW = 1024,
+    MOD_ACCESS = MOD_PUBLIC | MOD_PRIVATE | MOD_PROTECTED | MOD_INTERNAL,
 };
 
 static void skip_lambda_expression(VParser *p);
@@ -309,8 +310,7 @@ static uint16_t modifiers(VParser *p) {
         else if (vala_take_word(p, CF_STR_LIT("sealed"))) next = MOD_SEALED;
         else if (vala_take_word(p, CF_STR_LIT("new"))) next = MOD_NEW;
         else return bits;
-        uint16_t visibility = MOD_PUBLIC | MOD_PRIVATE | MOD_PROTECTED | MOD_INTERNAL;
-        if (bits & next || ((next & visibility) && (bits & visibility)))
+        if (bits & next || ((next & MOD_ACCESS) && (bits & MOD_ACCESS)))
             cf_die(vala_line(p), "Vala: conflicting declaration modifiers");
         bits |= next;
     }
@@ -553,7 +553,8 @@ static void declare_constant(VParser *p, uint16_t mods, CfStr symbol) {
     };
 }
 
-static uint16_t define_accessor(VParser *p, VField *field, uint16_t mods, bool setter, bool automatic) {
+static uint16_t define_accessor(VParser *p, VField *field, uint16_t mods, uint16_t access,
+                                bool setter, bool automatic) {
     VUnit *u = p->unit;
     if (u->function_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
     bool receiver = !field->static_member;
@@ -569,7 +570,8 @@ static uint16_t define_accessor(VParser *p, VField *field, uint16_t mods, bool s
         .property_accessor = true, .setter = setter, .automatic_accessor = automatic && !abstract,
         .accessor_field = (uint32_t)u->field_count, .abstract = abstract,
         .virtual_decl = (mods & (MOD_VIRTUAL | MOD_ABSTRACT)) != 0, .override = (mods & MOD_OVERRIDE) != 0,
-        .private = field->private, .protected = field->protected,
+        .private = access ? (access & MOD_PRIVATE) != 0 : field->private,
+        .protected = access ? (access & MOD_PROTECTED) != 0 : field->protected,
     };
     if (setter) {
         u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), u->param_count + 1);
@@ -605,6 +607,10 @@ static void define_property(VParser *p, VRecord *record, VField *field, uint16_t
             vala_expect(p, ';', "';' after property default");
             continue;
         }
+        uint16_t access = modifiers(p);
+        if (access & ~MOD_ACCESS) cf_die(vala_line(p), "Vala: invalid modifier for a property accessor");
+        if (dispatch && (access & MOD_PRIVATE))
+            cf_die(vala_line(p), "Vala: a virtual property cannot have a private accessor");
         bool setter = vala_take_word(p, CF_STR_LIT("set"));
         if (!setter && !vala_take_word(p, CF_STR_LIT("get")))
             cf_die(vala_line(p), "Vala: expected a property accessor");
@@ -617,7 +623,7 @@ static void define_property(VParser *p, VRecord *record, VField *field, uint16_t
             cf_die(vala_line(p), "Vala: an interface property cannot have automatic storage");
         automatic |= declaration;
         custom |= !declaration;
-        uint16_t id = define_accessor(p, field, mods, setter, declaration);
+        uint16_t id = define_accessor(p, field, mods, access, setter, declaration);
         if (setter) field->setter = id;
         else field->getter = id;
     }

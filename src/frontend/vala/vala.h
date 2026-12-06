@@ -110,7 +110,7 @@ typedef struct {
     VType result;
     uint32_t params, body, body_end, captures, specialization, interface_table, accessor_field;
     uint16_t record, core, virtual_slot, interface_implementation, interface_thunk;
-    uint16_t constructor_target;
+    uint16_t constructor_target, accessor_origin;
     uint8_t count;
     uint16_t capture_count;
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
@@ -219,7 +219,7 @@ typedef struct {
     bool temporary_record, read_only, constant, boxed;
     bool subscript_owner, subscript_key_owner;
     bool stack_array, managed_array;
-    bool property, readable, writable, base_receiver;
+    bool property, base_receiver;
 } VExpr;
 
 typedef struct {

@@ -168,9 +168,19 @@ uint16_t vala_read_parameter(VParser *p, VType type) {
     return read_slot(p, type, vala_slot(p, type));
 }
 
+static void check_accessor(VParser *p, uint16_t accessor, bool setter) {
+    if (!accessor) cf_die(vala_line(p), "Vala: property has no %s", setter ? "setter" : "getter");
+    const VFunction *function = &p->unit->functions[accessor - 1];
+    if (function->accessor_origin) function = &p->unit->functions[function->accessor_origin - 1];
+    const VField *property = &p->unit->fields[function->accessor_field];
+    if (!vala_can_access(p, property->record, property->private, property->protected) ||
+        !vala_can_access(p, function->record, function->private, function->protected))
+        cf_die(vala_line(p), "Vala: property '%.*s' %s is inaccessible",
+               CF_STR_FMT(function->name), setter ? "setter" : "getter");
+}
+
 VExpr vala_rvalue(VParser *p, VExpr value) {
-    if (value.property && !value.readable)
-        cf_die(vala_line(p), "Vala: property has no getter");
+    if (value.property) check_accessor(p, value.getter, false);
     if (value.place == V_PROPERTY) {
         const VFunction *getter = &p->unit->functions[value.getter - 1];
         VExpr receiver = vala_value(VP(TY_VOID), value.wire);
@@ -307,8 +317,6 @@ VExpr vala_member(VParser *p, const VField *field, uint16_t receiver) {
     VExpr value = dispatch ? vala_value(field->type, receiver) : vala_field_storage(p, field, receiver);
     if (dispatch) value.place = V_PROPERTY;
     value.property = true;
-    value.readable = field->readable;
-    value.writable = field->writable;
     value.getter = field->getter;
     value.setter = field->setter;
     return value;
@@ -377,8 +385,7 @@ void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
     if (!initialize && target.read_only)
         cf_die(vala_line(p), "Vala: writing a captured variable is unsupported");
     if (target.place == V_VALUE) cf_die(vala_line(p), "Vala: assignment requires writable storage");
-    if (target.property && !target.writable && !initialize)
-        cf_die(vala_line(p), "Vala: property has no setter");
+    if (target.property && !initialize) check_accessor(p, target.setter, true);
     if (target.place == V_PROPERTY) {
         if (!target.setter) cf_die(vala_line(p), "Vala: property has no setter");
         const VFunction *setter = &p->unit->functions[target.setter - 1];
@@ -398,7 +405,9 @@ void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
         (delegate && !target.type.unowned)) {
         source = vala_own(p, source);
         if (!initialize) {
-            VExpr old = vala_rvalue(p, target);
+            VExpr storage = target;
+            storage.property = false;
+            VExpr old = vala_rvalue(p, storage);
             old.owned_reference = true;
             vala_discard(p, old);
         }

@@ -376,7 +376,7 @@ int main () {
 
 LOCKS = """
 class LockFixture : GLib.Object {
-    public int count { get; set; }
+    public int count { get; private set; }
     private int steps;
     private static int total;
 
@@ -519,6 +519,61 @@ int main () {
     Tools.Outer.Packet packet = outer.create (outer.first + outer.last);
     if (packet.number != 5 || Tools.Outer.Leaf.Deep.score () != 34) return 1;
     return Tools.measure (instance, adjust);
+}
+"""
+
+ACCESSORS = """
+class Meter {
+    public int count { get; private set; }
+    public string text { private get; set; }
+    private int backing;
+    public int code {
+        get { return backing; }
+        private set { backing = value; }
+    }
+    public static int offset { internal get; private set; default = 1; }
+
+    public Meter () {
+        count = 10;
+        text = "old";
+        code = 8;
+        offset++;
+    }
+    public int length () { return text.length; }
+}
+
+class Reading {
+    public virtual int value { get; protected set; }
+}
+class AdjustedReading : Reading {
+    public override int value { get; set; }
+    public void adjust (Reading reading) { reading.value = 7; }
+}
+class Level {
+    public virtual int value { get; set; }
+}
+class AdjustedLevel : Level {
+    protected override int value { get; protected set; }
+}
+
+interface Receiver : Reading {
+    public abstract int channel { get; set; }
+}
+class Channel : Reading, Receiver {
+    public int channel { get; private set; }
+}
+
+int main () {
+    var meter = new Meter ();
+    meter.text = "updated";
+    var reading = new AdjustedReading ();
+    reading.adjust (reading);
+    var level = new AdjustedLevel ();
+    level.value = 8;
+    Receiver receiver = new Channel ();
+    receiver.channel = level.value;
+    return meter.count + meter.length () + meter.code + Meter.offset +
+           reading.value + receiver.channel;
 }
 """
 
@@ -1211,6 +1266,9 @@ def main():
         expect(run(*posix_cli, static_members), code=42)
         nested_types = fixture(directory, "nested_types.vala", NESTED_TYPES)
         expect(run(*posix_cli, nested_types), code=42)
+        accessors = fixture(directory, "accessors.vala", ACCESSORS)
+        expect(run(*posix_cli, accessors), code=42)
+        expect(run(*posix_cli, accessors, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
         unterminated = run(*posix_cli, "--lang=vala", "-e", 'void main () { print ("""unterminated\n')
         assert unterminated.returncode == 1 and "unterminated verbatim string" in unterminated.stderr
         expect(run(*posix_cli, templates), "Hi World 42 true 100%!\n")
@@ -1320,6 +1378,16 @@ def main():
             ('class Demo { public void run () { int n = 0; lock (n) {} } }', "local variable cannot be locked"),
             ('struct Outer { class Inner {} }', "nested types require a class or interface"),
             ('class Outer { class Inner {} class Inner {} }', "duplicate type"),
+            ('class Demo { public int value { get; private set; } } '
+             'void main () { var d = new Demo (); d.value = 1; }', "setter is inaccessible"),
+            ('class Demo { public int value { private get; set; } } '
+             'int main () { var d = new Demo (); return d.value; }', "getter is inaccessible"),
+            ('class Demo { public static int value { get; protected set; } } '
+             'void main () { Demo.value++; }', "setter is inaccessible"),
+            ('class Demo { public virtual int value { get; private set; } }', "cannot have a private accessor"),
+            ('class Demo { public virtual int value { get; protected set; } } '
+             'class Child : Demo { public override int value { get; public set; } } '
+             'void main () { var c = new Child (); c.value = 1; }', "setter is inaccessible"),
             ('class Root {} interface Shape : Root { public abstract int area (); } class Square : Root, Shape {}',
              "must implement"),
             ('class Root {} interface Shape : Root {} class Square : Shape {}', "requires base class"),
@@ -1364,6 +1432,8 @@ def main():
             expect(run(*posix_cli, "-o", exe, static_members))
             expect(run(exe), code=42)
             expect(run(*posix_cli, "-o", exe, nested_types))
+            expect(run(exe), code=42)
+            expect(run(*posix_cli, "-o", exe, accessors))
             expect(run(exe), code=42)
             expect(run(*posix_cli, "-o", exe, compact))
             expect(run(exe), code=42)
@@ -1413,6 +1483,7 @@ def main():
             expect(run(CFABRIC, interface_properties, env=env), code=42)
             expect(run(CFABRIC, static_members, env=env), code=42)
             expect(run(CFABRIC, nested_types, env=env), code=42)
+            expect(run(CFABRIC, accessors, env=env), code=42)
             hashtable = fixture(directory, "hash.vala", GLIB_HASH)
             expect(run(CFABRIC, hashtable, env=env), "value=42 -17 1 0\n")
             sequences = fixture(directory, "sequences.vala", GLIB_SEQUENCES)
@@ -1436,6 +1507,8 @@ def main():
                 expect(run(CFABRIC, "-o", exe, static_members))
                 expect(run(exe), code=42)
                 expect(run(CFABRIC, "-o", exe, nested_types))
+                expect(run(exe), code=42)
+                expect(run(CFABRIC, "-o", exe, accessors))
                 expect(run(exe), code=42)
                 fundamental = fixture(directory, "fundamental.vala", FUNDAMENTAL_ABI)
                 fundamental_bridge = fixture(directory, "fundamental.c", FUNDAMENTAL_BRIDGE)

@@ -73,7 +73,13 @@ const VFunction *vala_interface_implementation(VParser *p, uint16_t id, const VF
         owner = p->unit->records[owner].parent;
     VFunction *impl = named_implementation(p, owner, method);
     if (!impl) impl = matching_member(p, owner, method, false);
-    if (!impl || !impl->receiver || impl->private || impl->protected) return method;
+    if (!impl || !impl->receiver) return method;
+    if (impl->property_accessor) {
+        const VField *field = &p->unit->fields[impl->accessor_field];
+        if (field->private || field->protected) return method;
+    } else if (impl->private || impl->protected) {
+        return method;
+    }
     if (!same_signature(p, impl, method))
         cf_die(vala_line(p), "Vala: incompatible implementation of '%.*s'", CF_STR_FMT(method->name));
     return impl->virtual_slot ? virtual_implementation(p, id, impl->virtual_slot) : impl;
@@ -159,8 +165,12 @@ static void resolve_class(VParser *p, uint16_t id) {
             if (!base) base = overridden_interface_method(p, id, method);
             if (!base || !base->virtual_slot)
                 cf_die(vala_line(p), "Vala: no virtual method to override for '%.*s'", CF_STR_FMT(method->name));
-            if (!same_signature(p, method, base) || method->protected != base->protected)
+            if (!same_signature(p, method, base) ||
+                (!method->property_accessor && method->protected != base->protected))
                 cf_die(vala_line(p), "Vala: incompatible override of '%.*s'", CF_STR_FMT(method->name));
+            if (method->property_accessor)
+                method->accessor_origin = base->accessor_origin ? base->accessor_origin :
+                    (uint16_t)(base - p->unit->functions) + 1;
             method->virtual_slot = p->unit->records[base->record].interface ?
                 ++record->virtual_count : base->virtual_slot;
         } else if (method->virtual_decl) {

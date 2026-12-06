@@ -99,6 +99,9 @@ retain the instance and dispatch to the correct implementation.
 Abstract properties can be implemented with automatic storage or custom
 accessors. Virtual class and interface property access uses the same
 dispatch as virtual methods.
+Getters and setters can declare independent `public`, `internal`,
+`protected`, or `private` visibility within the property's own visibility.
+Virtual property overrides use the access rules of the original declaration.
 `is` tests the runtime class or interface and `as` returns the typed reference
 or null. These operators work on source classes and imported GObject types.
 Classes derived from `GLib.Object` or a supported imported GObject class

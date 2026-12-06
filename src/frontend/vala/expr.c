@@ -257,7 +257,7 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     }
     VField *field = vala_field(p, record, name);
     if (!field) cf_die(vala_line(p), "Vala: unknown field '%.*s'", CF_STR_FMT(name));
-    if (!vala_can_access(p, field->record, field->private, field->protected))
+    if (!field->property && !vala_can_access(p, field->record, field->private, field->protected))
         cf_die(vala_line(p), "Vala: field '%.*s' is inaccessible", CF_STR_FMT(name));
     VExpr value = vala_member(p, field, vala_rvalue(p, receiver).wire);
     value.base_receiver = receiver.base_receiver;
@@ -365,7 +365,7 @@ static VExpr builtin_name(VParser *p, CfStr first) {
             if (record >= 0) {
                 VField *field = vala_static_field(p, (uint16_t)record, part);
                 if (field) {
-                    if (!vala_can_access(p, field->record, field->private, field->protected))
+                    if (!field->property && !vala_can_access(p, field->record, field->private, field->protected))
                         cf_die(vala_line(p), "Vala: field '%.*s' is inaccessible", CF_STR_FMT(part));
                     vala_require_runtime(p);
                     return vala_member(p, field, V_NONE);
@@ -581,7 +581,7 @@ static VExpr primary(VParser *p) {
     for (uint16_t owner = p->record; owner != V_NO_RECORD; owner = vala_enclosing_record(p, owner)) {
         VField *field = vala_field(p, owner, name);
         if (field && (field->static_member || (owner == p->record && p->self != V_NONE))) {
-            if (!vala_can_access(p, field->record, field->private, field->protected))
+            if (!field->property && !vala_can_access(p, field->record, field->private, field->protected))
                 cf_die(token.line, "Vala: field '%.*s' is inaccessible", CF_STR_FMT(name));
             vala_require_runtime(p);
             return vala_member(p, field, p->self);
