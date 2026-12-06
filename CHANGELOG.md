@@ -20,6 +20,15 @@ All notable changes to CFabric are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **`CF_INLINE_DEBUG=1` inliner trace (`src/ir/opt.c`)**. Prints, for every
+  inlining query, the caller and callee, the callee's live node count, loop
+  count, callsite count, callsite heat and whether it has calls, followed by
+  the decision. This is what answered "why is `dlx_uncover` not inlined into
+  `dlx_search`": it is, at every hot site (`heat=100`); the remaining calls are
+  cold-site copies, so inlining is not the DLX gap.
+
 ### Changed
 
 - **Boolean branch sinking and compare-and-branch fusion (`src/ir/opt.c`)**.

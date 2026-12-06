@@ -2427,7 +2427,7 @@ void cf_dump_heatmap(void) {
     }
 }
 
-static bool core_is_inlinable(uint32_t cid, uint32_t caller_id, uint32_t site_heat) {
+static bool core_is_inlinable_impl(uint32_t cid, uint32_t caller_id, uint32_t site_heat) {
     if (cid == caller_id) return false;
     const IPCore *cal = &g_cf.cores[cid];
     if (cf_core_has_quad_abi(cal)) return false;
@@ -2473,6 +2473,25 @@ static bool core_is_inlinable(uint32_t cid, uint32_t caller_id, uint32_t site_he
     /* Small non-leaf helper (1-level non-recursive, loop-free, <= 4 call sites) */
     if (cal_loops > 0) return false;
     return live <= INLINE_MAX_NONLEAF_NODES && cs <= 4;
+}
+
+static bool core_is_inlinable(uint32_t cid, uint32_t caller_id, uint32_t site_heat) {
+    bool ok = core_is_inlinable_impl(cid, caller_id, site_heat);
+    if (getenv("CF_INLINE_DEBUG")) {
+        const IPCore *cal = &g_cf.cores[cid];
+        uint32_t live = 0;
+        bool has_call = false;
+        for (uint32_t i = cal->start_node; i < cal->end_node; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if (n->flags & FLAG_DEAD) continue;
+            if (n->op == OP_CORE_CALL || n->op == OP_EXTERN_CALL || n->op == OP_CALL_IND) has_call = true;
+            live++;
+        }
+        fprintf(stderr, "[inline] %s <- %s live=%u loops=%u cs=%u heat=%u call=%d -> %s\n",
+                g_cf.cores[caller_id].name, cal->name, live, count_core_loops(cal),
+                count_core_callsites(cid), site_heat, (int)has_call, ok ? "YES" : "no");
+    }
+    return ok;
 }
 
 static bool inline_into_core(uint32_t caller_id) {
