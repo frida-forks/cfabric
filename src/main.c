@@ -13,6 +13,7 @@
  * ============================================================================ */
 #include "cfabric_ir.h"
 #include "frontend/frontend.h"
+#include "pkgconfig/pkgconfig.h"
 
 static CfLanguage g_language = CF_LANG_AUTO;
 static bool g_verilog_tb = false;
@@ -109,6 +110,7 @@ static void print_usage(void) {
         "  --gpu-auto-loop         Rewrite simple counted loops as per-thread GPU work\n"
         "  --gpu-kernel=<name>     Emit only that kernel function (skip host main)\n"
         "  --lang=<name>          Select frontend (default: detect from extension)\n"
+        "  --pkg <name>           Resolve compiler and linker flags from a .pc package\n"
         "  --version              Print the CFabric version and host ISA\n"
         "  --zbb                  RV64: use Zbb (cpop/ctz) instead of SWAR sequences\n"
         "  --density              Prefer compact encodings (Xtensa .n, RV64 RVC, x86 rel8/imm8)\n"
@@ -170,6 +172,38 @@ static bool is_link_artifact(const char *arg) {
                       !strcmp(suffix, ".so") || strstr(name, ".so."));
 }
 
+static void add_define(const char *definition) {
+    if (!definition || g_cf.cli_def_count >= 64) return;
+    const char *eq = strchr(definition, '=');
+    size_t length = eq ? (size_t)(eq - definition) : strlen(definition);
+    uint32_t index = g_cf.cli_def_count++;
+    if (length >= sizeof(g_cf.cli_defs_name[index])) length = sizeof(g_cf.cli_defs_name[index]) - 1;
+    memcpy(g_cf.cli_defs_name[index], definition, length);
+    g_cf.cli_defs_name[index][length] = '\0';
+    snprintf(g_cf.cli_defs_val[index], sizeof(g_cf.cli_defs_val[index]), "%s", eq ? eq + 1 : "1");
+}
+
+static void configure_packages(void) {
+    if (!g_cf.packages) return;
+    cf_pkg_config_resolve(g_cf.packages);
+    size_t count;
+    char *const *flags = cf_pkg_config_cflags(g_cf.packages, &count);
+    for (size_t i = 0; i < count; i++) {
+        const char *flag = flags[i];
+        if (!strncmp(flag, "-I", 2) || !strncmp(flag, "-isystem", 8)) {
+            const char *dir = flag + (flag[1] == 'I' ? 2 : 8);
+            if (!*dir && i + 1 < count) dir = flags[++i];
+            if (*dir) cf_add_include_dir(dir);
+        } else if (!strncmp(flag, "-D", 2)) {
+            const char *definition = flag + 2;
+            if (!*definition && i + 1 < count) definition = flags[++i];
+            add_define(definition);
+        } else if (!strcmp(flag, "-pthread")) {
+            add_define("_REENTRANT");
+        }
+    }
+}
+
 static bool needs_native_link(int argc, char **argv, bool *compile_only) {
     bool output = false, first_artifact = false, artifact = false, link_flag = false, jobs = false;
     int files = 0;
@@ -177,7 +211,7 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
         const char *arg = argv[i];
         if (!strcmp(arg, "--")) break;
         if (!files && !strcmp(arg, "-M")) return false;
-        if (!strcmp(arg, "-MT")) { i++; continue; }
+        if (!strcmp(arg, "-MT") || !strcmp(arg, "--pkg")) { i++; continue; }
         if (!strcmp(arg, "-c")) { *compile_only = true; return false; }
         if (!strcmp(arg, "-e") || !strcmp(arg, "--link")) return false;
         if (is_shared_option(arg) && (!files || output || artifact)) return true;
@@ -468,6 +502,21 @@ static int write_hosted_object(const char *path) {
     return ok ? 0 : 1;
 }
 
+static int link_hosted(char *const base[]) {
+    size_t count;
+    char *const *libs = cf_pkg_config_libs(g_cf.packages, &count);
+    if (!count) return run_cc(base, "link executable");
+    size_t argc = 0;
+    while (base[argc]) argc++;
+    char **args = calloc(argc + count + 1, sizeof(*args));
+    if (!args) cf_die(0, "cannot allocate package linker arguments");
+    memcpy(args, base, argc * sizeof(*args));
+    memcpy(args + argc, libs, count * sizeof(*args));
+    int rc = run_cc(args, "link executable");
+    free(args);
+    return rc;
+}
+
 static int write_hosted(const char *input, const char *output, bool object) {
     if (!object && (g_cf.main_core_id < 0 || strcmp(g_cf.cores[g_cf.main_core_id].name, "main") != 0)) {
         g_cf.main_core_id = -1;
@@ -515,14 +564,14 @@ static int write_hosted(const char *input, const char *output, bool object) {
                 char *args[] = {"cc", "-O2", "-pie", object_path, par_rt_path,
                                 "-o", binary, "-lm", "-ldl", "-lpthread", NULL};
 #endif
-                rc = run_cc(args, "link executable");
+                rc = link_hosted(args);
             } else {
 #ifdef __APPLE__
                 char *args[] = {"cc", object_path, "-o", binary, "-lm", NULL};
 #else
                 char *args[] = {"cc", "-pie", object_path, "-o", binary, "-lm", "-ldl", NULL};
 #endif
-                rc = run_cc(args, "link executable");
+                rc = link_hosted(args);
             }
         }
         if (par_rt_path[0]) unlink(par_rt_path);
@@ -571,7 +620,9 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     }
     if (!has_input) cf_die(0, "native linking requires an input file");
 
-    char **args = calloc((size_t)count + 16, sizeof(*args));
+    size_t pkg_count;
+    char *const *pkg_libs = cf_pkg_config_libs(g_cf.packages, &pkg_count);
+    char **args = calloc((size_t)count + pkg_count + 16, sizeof(*args));
     if (!args) cf_die(0, "cannot allocate linker arguments");
     char temp_dir[PATH_MAX], binary[PATH_MAX + 16];
     stage_output(output, temp_dir);
@@ -606,10 +657,11 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     int arg_end = count + first;
     args[arg_end++] = "-o";
     args[arg_end++] = binary;
+    if (pkg_count) memcpy(args + arg_end, pkg_libs, pkg_count * sizeof(*args));
     int c_count = 0;
 #ifdef __APPLE__
     int c_index = 0;
-    bool can_overlap = true;
+    bool can_overlap = pkg_count == 0;
 #endif
     for (int i = 0; i < count && rc == 0; i++) {
 #ifdef __APPLE__
@@ -871,6 +923,12 @@ int main(int argc, char **argv) {
             return cf_binopt_file(in_bin, out_bin, 1, NULL);
         }
         if (strcmp(a, "--emit-only") == 0)  { g_cf.cli_flags |= CLI_EMIT_ONLY;    continue; }
+        if (!strcmp(a, "--pkg") || !strncmp(a, "--pkg=", 6)) {
+            const char *name = a[5] == '=' ? a + 6 : (i + 1 < argc ? argv[++i] : "");
+            if (!g_cf.packages) g_cf.packages = cf_pkg_config_new();
+            cf_pkg_config_add(g_cf.packages, name);
+            continue;
+        }
         if (strncmp(a, "--lang=", 7) == 0) {
             g_language = cf_frontend_parse(a + 7);
             if (g_language == CF_LANG_AUTO && strcmp(a + 7, "auto") != 0)
@@ -1044,20 +1102,7 @@ int main(int argc, char **argv) {
         }
         if (strncmp(a, "-D", 2) == 0) {
             const char *def = (a[2] != '\0') ? (a + 2) : ((i + 1 < argc) ? argv[++i] : NULL);
-            if (def && g_cf.cli_def_count < 64) {
-                const char *eq = strchr(def, '=');
-                uint32_t idx = g_cf.cli_def_count++;
-                if (eq) {
-                    size_t nl = (size_t)(eq - def);
-                    if (nl >= 64) nl = 63;
-                    memcpy(g_cf.cli_defs_name[idx], def, nl);
-                    g_cf.cli_defs_name[idx][nl] = '\0';
-                    strncpy(g_cf.cli_defs_val[idx], eq + 1, 127);
-                } else {
-                    strncpy(g_cf.cli_defs_name[idx], def, 63);
-                    strcpy(g_cf.cli_defs_val[idx], "1");
-                }
-            }
+            add_define(def);
             continue;
         }
         if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
@@ -1112,6 +1157,9 @@ int main(int argc, char **argv) {
      * hosted/object path and no in-process execution on a non-Xtensa host. */
     if (g_cf.target_arch == ARCH_XTENSA && !(g_cf.cli_flags & CLI_BARE_METAL))
         cf_die(0, "Xtensa requires --bare-metal -o <output.elf> (ESP32 image)");
+    configure_packages();
+    if (g_cf.packages && (special_output || g_cf.target_os != HOST_OS || g_cf.target_arch != HOST_ARCH))
+        cf_die(0, "--pkg currently requires the native hosted target");
     if (dependency_target && !dependency_scan) cf_die(0, "-MT requires -M");
     if (dependency_scan) {
         if (!input_arg || native_inputs || link_mode || special_output || out_path ||
@@ -1216,6 +1264,7 @@ int main(int argc, char **argv) {
          * is exactly one TU, so accepting it would silently do nothing. */
         cf_die(0, "--jobs requires --link or a hosted link");
     }
+    if (!(g_cf.cli_flags & CLI_HOSTED)) cf_pkg_config_load(g_cf.packages);
     if (link_mode && link_count > 0) {
         /* The parallel linker needs MAP_SHARED slab/arena mappings, which can
          * only be chosen before the fabric is initialised.  Default to a small

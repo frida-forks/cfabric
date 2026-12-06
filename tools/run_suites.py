@@ -29,6 +29,7 @@ SUITES = [
     ("run_tests",       ["python3", "tests/run_tests.py", "--wasm"]),
     ("libcfabric",      ["python3", "tests/test_libcfabric.py"]),
     ("vala",            ["python3", "tests/test_vala.py"]),
+    ("pkgconfig",       ["python3", "tests/test_pkgconfig.py"]),
     ("verilog_bm",      ["python3", "tests/test_verilog_and_bm.py"]),
     ("rv64_qemu",       ["python3", "tests/test_rv64_qemu.py"]),
     ("tigr",            ["python3", "tests/test_tigr.py"]),

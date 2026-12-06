@@ -31,7 +31,7 @@ FRONTEND_SRCS := src/frontend/frontend.c \
                  $(foreach lang,$(sort $(FRONTENDS)),$(wildcard src/frontend/$(lang)/*.c)) \
                  $(if $(filter 1,$(LEGACY_MICRO)),$(wildcard src/micro/micro_*.c))
 
-CORE_SRCS := src/runtime.c src/link_api.c $(FRONTEND_SRCS) \
+CORE_SRCS := src/runtime.c src/link_api.c src/pkgconfig/pkgconfig.c $(FRONTEND_SRCS) \
              src/ir/builder.c src/ir/codegen.c src/ir/types.c \
              src/ir/opt.c \
              src/ir/pnr.c \
@@ -160,6 +160,7 @@ test: all x64
 	python3 tests/run_tests.py --wasm
 	python3 tests/test_libcfabric.py
 	python3 tests/test_vala.py
+	python3 tests/test_pkgconfig.py
 	python3 tests/test_verilog_and_bm.py
 	python3 tests/test_rv64_qemu.py
 	python3 tests/test_tigr.py
@@ -346,6 +347,7 @@ test-vala: all
 
 test-portable: all
 	python3 tests/test_vala.py
+	python3 tests/test_pkgconfig.py
 	python3 tests/test_gpu_targets.py
 	python3 tests/run_tests.py
 	python3 tests/test_boundaries.py

@@ -789,6 +789,7 @@ typedef struct {
     /* Include search paths & CLI -D macros */
     char      **inc_dirs;
     uint32_t  inc_dir_count;
+    struct CfPkgConfig *packages;
     char      base_dir[256];
     uint32_t  cli_def_count;
 
