@@ -729,6 +729,20 @@ void main () {
 }
 """
 
+MULTILINE = r'''
+const string VERBATIM = """first
+  second: \n $name "" quoted
+#endif
+""";
+int main () {
+    string escaped = "first
+second\n";
+    return VERBATIM == "first\n  second: \\n $name \"\" quoted\n#endif\n" &&
+        escaped == "first\nsecond\n" && """"quoted"""" == "\"quoted\"" &&
+        """""" == "" ? 42 : 1;
+}
+'''
+
 TEMPLATES = r"""
 void main () {
     string name = "World";
@@ -1043,6 +1057,10 @@ def main():
         concat = fixture(directory, "concat.vala", CONCAT)
         expect(run(*posix_cli, concat), "leftright right\n")
         templates = fixture(directory, "templates.vala", TEMPLATES)
+        multiline = fixture(directory, "multiline.vala", MULTILINE)
+        expect(run(*posix_cli, multiline), code=42)
+        unterminated = run(*posix_cli, "--lang=vala", "-e", 'void main () { print ("""unterminated\n')
+        assert unterminated.returncode == 1 and "unterminated verbatim string" in unterminated.stderr
         expect(run(*posix_cli, templates), "Hi World 42 true 100%!\n")
         coalesce = fixture(directory, "coalesce.vala", COALESCE)
         expect(run(*posix_cli, coalesce), "made\npresent fallback\n")

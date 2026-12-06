@@ -26,6 +26,24 @@ static void push_token(VUnit *unit, int kind, const char *text, size_t length, i
 
 static const char *lex_tokens(VUnit *unit, const char *source, int *current_line, unsigned nesting);
 
+static const char *lex_verbatim(VUnit *unit, const char *s, int *line) {
+    const char *start = s;
+    int start_line = *line;
+    while (*s) {
+        if (*s != '"') {
+            if (*s++ == '\n') (*line)++;
+            continue;
+        }
+        const char *quotes = s;
+        while (*s == '"') s++;
+        if (s - quotes >= 3) {
+            push_token(unit, V_VERBATIM, start, (size_t)(s - start - 3), start_line);
+            return s;
+        }
+    }
+    cf_die(start_line, "Vala: unterminated verbatim string");
+}
+
 static const char *lex_template(VUnit *unit, const char *s, int *line, unsigned nesting) {
     push_token(unit, V_TEMPLATE, s, 0, *line);
     const char *text = s;
@@ -111,9 +129,14 @@ static const char *lex_tokens(VUnit *unit, const char *source, int *current_line
             s = lex_template(unit, s + 2, &line, nesting);
             continue;
         }
+        if (!strncmp(s, "\"\"\"", 3)) {
+            s = lex_verbatim(unit, s + 3, &line);
+            continue;
+        }
 
         const char *start = s;
         const char *text = s;
+        int token_line = line;
         int kind = V_EOF;
         size_t length;
         if (ident_start((unsigned char)*s) || (*s == '@' && ident_start((unsigned char)s[1]))) {
@@ -150,10 +173,14 @@ static const char *lex_tokens(VUnit *unit, const char *source, int *current_line
         } else if (*s == '"' || *s == '\'') {
             char delimiter = *s++;
             text = s;
-            while (*s && *s != delimiter && *s != '\n') {
-                if (*s++ == '\\' && *s && *s != '\n') s++;
+            while (*s && *s != delimiter) {
+                if (*s == '\n') line++;
+                if (*s++ == '\\' && *s) {
+                    if (*s == '\n' || *s == '\r') cf_die(line, "Vala: invalid escape sequence");
+                    s++;
+                }
             }
-            if (*s != delimiter) cf_die(line, "Vala: unterminated literal");
+            if (*s != delimiter) cf_die(token_line, "Vala: unterminated literal");
             kind = delimiter == '"' ? V_TEXT : V_CHAR;
         } else if (*s) {
             for (size_t i = 0; i < sizeof(operators) / sizeof(*operators); i++) {
@@ -174,7 +201,7 @@ static const char *lex_tokens(VUnit *unit, const char *source, int *current_line
         if (nesting && kind == '(') parentheses++;
         if (nesting && kind == ')') parentheses--;
         if (nesting && kind == V_EOF) cf_die(line, "Vala: unterminated template expression");
-        push_token(unit, kind, text, length, line);
+        push_token(unit, kind, text, length, token_line);
         if (kind == V_EOF) return s;
     }
 }
@@ -207,7 +234,12 @@ uint32_t vala_string(VToken token) {
     static size_t capacity;
     decoded = vala_grow(decoded, &capacity, 1, token.text.len + 1);
     size_t count = 0;
-    for (size_t i = 0; i < token.text.len;) decoded[count++] = (char)literal_byte(token, &i);
+    if (token.kind == V_VERBATIM) {
+        count = token.text.len;
+        memcpy(decoded, token.text.ptr, count);
+    } else {
+        for (size_t i = 0; i < token.text.len;) decoded[count++] = (char)literal_byte(token, &i);
+    }
     decoded[count] = '\0';
     return cf_store_literal(decoded, count + 1);
 }

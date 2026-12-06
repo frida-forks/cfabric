@@ -222,6 +222,8 @@ be combined with the GObject profile.
 `"value=%d".printf (42)` returns a formatted string. The POSIX profile
 uses libc `asprintf` for formatting where available. String templates
 can interpolate scalars and strings using `$name` and `$(expression)`.
+Quoted strings can span lines. Triple-quoted strings preserve newlines,
+indentation, dollar signs, and backslashes verbatim.
 Owning string locals and class fields release their contents when overwritten
 or destroyed. String array elements and struct fields use borrowed storage.
 

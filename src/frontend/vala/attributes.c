@@ -30,9 +30,9 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
     else if (cf_str_eq(key, CF_STR_LIT("free_function"))) text = &attr->free_function;
     if (text) {
         *text = vala_peek(p).text;
-        vala_expect(p, V_TEXT, "quoted CCode attribute value");
+        if (!vala_take(p, V_VERBATIM)) vala_expect(p, V_TEXT, "quoted CCode attribute value");
     } else if (cf_str_eq(key, CF_STR_LIT("cheader_filename"))) {
-        vala_expect(p, V_TEXT, "a quoted C header name");
+        if (!vala_take(p, V_VERBATIM)) vala_expect(p, V_TEXT, "a quoted C header name");
     } else if (cf_str_eq(key, CF_STR_LIT("array_length"))) {
         attr->no_length = !boolean(p);
     } else if (cf_str_eq(key, CF_STR_LIT("ref_function_void"))) {

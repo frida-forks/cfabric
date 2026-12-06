@@ -1177,7 +1177,7 @@ static void find_address_taken(VParser *p) {
             case V_ID:
                 address = vala_word(previous, CF_STR_LIT("return"));
                 break;
-            case V_INT: case V_REAL: case V_TEXT: case V_CHAR:
+            case V_INT: case V_REAL: case V_TEXT: case V_VERBATIM: case V_CHAR:
             case ')': case ']': case V_INC: case V_DEC:
                 address = false;
                 break;

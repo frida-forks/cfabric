@@ -13,9 +13,9 @@ ownership rules allow it.
 
 ## Current baseline
 
-- The frontend supports inferred locals, constants, namespaces, enums and
-  flags, common control flow, scalar arrays, and generic functions with
-  explicit type arguments.
+- The frontend supports inferred locals, constants, multiline strings,
+  namespaces, enums and flags, common control flow, scalar arrays, and
+  generic functions with explicit type arguments.
 - Struct methods use a typed receiver. Source classes support inheritance,
   sealed and abstract classes, virtual and abstract methods and properties,
   overrides, `base` access, constructor chaining, and destructor chaining.
@@ -48,7 +48,7 @@ The [frontend guide](../../../docs/vala.md) documents the supported subset.
 
 | Area | Work needed for parity |
 | --- | --- |
-| Source and semantic analysis | Resolve multiple `.vala` files in a shared compilation unit. Complete visibility and definite-assignment checks, multiline literals, method contracts, `lock`, and the remaining syntax and diagnostics required by the reference release. |
+| Source and semantic analysis | Resolve multiple `.vala` files in a shared compilation unit. Complete visibility and definite-assignment checks, method contracts, `lock`, and the remaining syntax and diagnostics required by the reference release. |
 | Ownership and nullable types | Implement weak references and nullable value boxing. Apply copy, move, borrow, and cleanup rules consistently across locals, fields, array elements, parameters, returns, closures, and early exits. |
 | Additional class and interface declarations | Add static and class storage, nested types, class and static construction blocks, full accessor visibility, and VAPI-imported virtual and interface declarations. Verify exported class and interface symbols against the upstream ABI. |
 | GObject properties and signals | Register user-defined managed and construct-only properties with GObject, including notifications. Add signal declaration, emission, and marshalling. Support signal handlers with parameters and use the same delegate lifetime machinery as other callbacks. |
@@ -96,7 +96,7 @@ dispatch, interface prerequisites, casts, and class lifetimes in both
 profiles. C fixtures exercise native instance layouts, interface tables, and
 `GValue` callbacks. The original audit confirmed additional gaps in errors,
 async, multidimensional arrays, generic inference, object captures, nullable
-scalars, multiline literals, and shared declarations across files.
+scalars, and shared declarations across files.
 
 ## References
 

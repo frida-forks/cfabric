@@ -434,7 +434,7 @@ static VExpr primary(VParser *p) {
         p->pos++;
         return vala_number(p, token);
     }
-    if (vala_take(p, V_TEXT))
+    if (vala_take(p, V_TEXT) || vala_take(p, V_VERBATIM))
         return vala_value(VT(V_STRING), vala_node(p, OP_STR_ADDR, FLAG_PURE, 0,
                                                   V_NONE, V_NONE, V_NONE, (int32_t)vala_string(token)));
     if (vala_take(p, V_TEMPLATE)) return string_template(p);
