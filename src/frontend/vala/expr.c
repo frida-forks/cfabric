@@ -254,6 +254,9 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     } while (true);
     name[length] = '\0';
 
+    VFunction *special = vala_specialize(p, prefix, part);
+    if (special) return invoke(p, special, vala_value(VT(TY_VOID), V_NONE));
+
     if (prefix.len && vala_kind(p) != '(' && vala_is_delegate(p->expected)) {
         VFunction *fn = vala_function(p, V_NO_RECORD, prefix, part, false);
         if (fn) return vala_delegate_function(p, fn, p->expected);
@@ -450,6 +453,8 @@ static VExpr primary(VParser *p) {
             return vala_member(field, p->self);
         }
     }
+    VFunction *special = vala_specialize(p, (CfStr){0}, name);
+    if (special) return invoke(p, special, vala_value(VT(TY_VOID), V_NONE));
     if (vala_kind(p) == '(' || vala_is_delegate(p->expected)) {
         VFunction *fn = p->record == V_NO_RECORD ? NULL :
             vala_function(p, p->record, (CfStr){0}, name, false);

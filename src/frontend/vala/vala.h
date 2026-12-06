@@ -98,13 +98,26 @@ typedef struct {
 typedef struct {
     CfStr name, space;
     VType result;
-    uint32_t params, body, captures;
+    uint32_t params, body, captures, specialization;
     uint16_t record, core;
     uint8_t count;
     uint16_t capture_count;
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
     bool closure_context, modifies_receiver;
 } VFunction;
+
+#define V_MAX_GENERIC_PARAMS 8
+typedef struct {
+    CfStr name, space;
+    CfStr params[V_MAX_GENERIC_PARAMS];
+    uint32_t declaration;
+    uint8_t count, modifiers;
+} VGeneric;
+
+typedef struct {
+    VType arguments[V_MAX_GENERIC_PARAMS];
+    uint16_t generic, function;
+} VSpecialization;
 
 typedef struct {
     CfStr name, space;
@@ -155,6 +168,10 @@ typedef struct {
     size_t case_count, case_capacity;
     VRecord records[MAX_STRUCTS];
     VFunction functions[MAX_CORES];
+    VGeneric generics[MAX_STRUCTS];
+    VSpecialization *specializations;
+    size_t specialization_count, specialization_capacity;
+    uint16_t generic_count;
     VDelegate delegates[MAX_STRUCTS];
     CfStr imports[MAX_STRUCTS];
     char namespaces[MAX_STRUCTS][CF_IDENT_SIZE];
@@ -205,6 +222,7 @@ typedef struct {
     CfStr space;
     CfStr native_prefix;
     uint16_t record;
+    uint32_t specialization;
     VFunction *function;
     IPCore *core;
     VLocal locals[MAX_LOCALS];
@@ -247,6 +265,7 @@ VType vala_type(VParser *p, bool required);
 int vala_find_record(const VParser *p, CfStr space, CfStr name);
 VField *vala_field(VParser *p, uint16_t record, CfStr name);
 VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor);
+VFunction *vala_specialize(VParser *p, CfStr space, CfStr name);
 VExpr vala_expr(VParser *p);
 uint16_t vala_equal(VParser *p, VExpr a, VExpr b);
 VExpr vala_expected_expr(VParser *p, VType type);

@@ -53,7 +53,7 @@ VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, b
     for (;;) {
         for (uint16_t i = 0; i < p->unit->function_count; i++) {
             VFunction *fn = &p->unit->functions[i];
-            if (fn->record == record && fn->ctor == ctor && cf_str_eq(name, fn->name) &&
+            if (!fn->specialization && fn->record == record && fn->ctor == ctor && cf_str_eq(name, fn->name) &&
                 (record != V_NO_RECORD || cf_str_eq(space, fn->space)))
                 return fn;
         }
@@ -110,6 +110,15 @@ VType vala_type(VParser *p, bool required) {
     }
     CfStr space = {0};
     uint16_t base = builtin_type(name, space);
+    VType substitution = VT(UINT16_MAX);
+    if (p->specialization) {
+        const VSpecialization *spec = &p->unit->specializations[p->specialization - 1];
+        const VGeneric *generic = &p->unit->generics[spec->generic];
+        for (uint8_t i = 0; i < generic->count; i++) {
+            if (cf_str_eq(name, generic->params[i])) substitution = spec->arguments[i];
+        }
+        if (substitution.base != UINT16_MAX) base = substitution.base;
+    }
     uint8_t enum_kind = 0;
     char scope[CF_IDENT_SIZE];
     size_t length = 0;
@@ -146,11 +155,13 @@ VType vala_type(VParser *p, bool required) {
     VType type = VT(base);
     type.enum_kind = enum_kind;
     if (base == V_GTYPE) type = vala_gtype();
+    if (substitution.base != UINT16_MAX) type = substitution;
     while (vala_take(p, '*')) {
         if (type.stars == UINT8_MAX - 2) cf_die(vala_line(p), "Vala: too many pointer indirections");
         type.stars++;
     }
     if (vala_kind(p) == '[' && p->unit->tokens[p->pos + 1].kind == ']') {
+        if (type.array) cf_die(vala_line(p), "Vala: nested array types are unsupported");
         p->pos += 2;
         type.array = true;
         VType element = type;
@@ -278,7 +289,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
             CfStr param_name = vala_name(p);
             uint32_t initializer = 0;
             if (vala_take(p, '=')) {
-                if (mode != V_IN || type.array || vala_is_struct(p, type))
+                if (mode != V_IN || type.array || vala_is_struct(p, type) || p->specialization)
                     cf_die(vala_line(p), "Vala: unsupported parameter default");
                 initializer = p->pos;
                 skip_lambda_expression(p);
@@ -604,6 +615,107 @@ static CfStr namespace_path(VParser *p, CfStr prefix) {
     return cf_str_terminate(u->namespaces[u->namespace_count++], path);
 }
 
+static bool generic_declaration(VParser *p, uint8_t mods) {
+    uint32_t start = p->pos;
+    const VToken *tokens = p->unit->tokens;
+    for (uint32_t i = start + 1; tokens[i - 1].kind != V_EOF; i++) {
+        int kind = tokens[i].kind;
+        if (kind == '(' || kind == '{' || kind == ';' || kind == '}' || kind == V_EOF) return false;
+        if (kind != '<' || tokens[i - 1].kind != V_ID) continue;
+        uint32_t end = i + 1;
+        while (tokens[end].kind == V_ID || tokens[end].kind == ',') end++;
+        if (tokens[end].kind != '>' || tokens[end + 1].kind != '(') continue;
+        VUnit *u = p->unit;
+        if ((mods & MOD_EXTERN) || p->binding_source)
+            cf_die(vala_line(p), "Vala: generic functions require a Vala definition");
+        if (u->generic_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many generic functions");
+        CfStr name = tokens[i - 1].text;
+        for (uint16_t j = 0; j < u->generic_count; j++) {
+            if (cf_str_eq(name, u->generics[j].name) && cf_str_eq(p->space, u->generics[j].space))
+                cf_die(vala_line(p), "Vala: duplicate generic function '%.*s'", CF_STR_FMT(name));
+        }
+        VGeneric *generic = &u->generics[u->generic_count++];
+        *generic = (VGeneric){.name = name, .space = p->space, .declaration = start, .modifiers = mods};
+        p->pos = i + 1;
+        do {
+            if (generic->count == V_MAX_GENERIC_PARAMS)
+                cf_die(vala_line(p), "Vala: too many generic parameters");
+            CfStr param = vala_name(p);
+            for (uint8_t j = 0; j < generic->count; j++)
+                if (cf_str_eq(param, generic->params[j])) cf_die(vala_line(p), "Vala: duplicate generic parameter");
+            generic->params[generic->count++] = param;
+        } while (vala_take(p, ','));
+        vala_expect(p, '>', "'>' after generic parameters");
+        while (vala_kind(p) != '{' && vala_kind(p) != V_EOF && vala_kind(p) != ';' && vala_kind(p) != '}')
+            p->pos++;
+        skip_block(p);
+        return true;
+    }
+    return false;
+}
+
+VFunction *vala_specialize(VParser *p, CfStr space, CfStr name) {
+    if (vala_kind(p) != '<') return NULL;
+    VUnit *u = p->unit;
+    int id = -1;
+    size_t nearest = 0;
+    for (uint16_t i = 0; i < u->generic_count; i++) {
+        const VGeneric *candidate = &u->generics[i];
+        if (!cf_str_eq(name, candidate->name) ||
+            !(space.len ? cf_str_eq(space, candidate->space) : in_namespace(p, candidate->space)))
+            continue;
+        if (id < 0 || candidate->space.len >= nearest) {
+            id = i;
+            nearest = candidate->space.len;
+        }
+    }
+    if (id < 0) return NULL;
+    const VGeneric *generic = &u->generics[id];
+    VSpecialization spec = {.generic = (uint16_t)id};
+    p->pos++;
+    for (uint8_t i = 0; i < generic->count; i++) {
+        if (i) vala_expect(p, ',', "',' between type arguments");
+        spec.arguments[i] = vala_type(p, true);
+    }
+    vala_expect(p, '>', "'>' after type arguments");
+    for (size_t i = 0; i < u->specialization_count; i++) {
+        const VSpecialization *existing = &u->specializations[i];
+        if (existing->generic != id) continue;
+        bool matches = true;
+        for (uint8_t j = 0; j < generic->count; j++)
+            matches &= vala_types_equal(spec.arguments[j], existing->arguments[j]) &&
+                       spec.arguments[j].unowned == existing->arguments[j].unowned;
+        if (matches) return &u->functions[existing->function];
+    }
+    spec.function = u->function_count;
+    u->specializations = vala_grow(u->specializations, &u->specialization_capacity,
+                                   sizeof(*u->specializations), u->specialization_count + 1);
+    u->specializations[u->specialization_count++] = spec;
+    uint32_t caller_pos = p->pos, caller_spec = p->specialization;
+    uint16_t caller_record = p->record;
+    CfStr caller_space = p->space;
+    p->pos = generic->declaration;
+    p->record = V_NO_RECORD;
+    p->space = generic->space;
+    p->specialization = (uint32_t)u->specialization_count;
+    VType result = vala_type(p, true);
+    vala_name(p);
+    vala_expect(p, '<', "'<' after generic name");
+    p->pos += generic->count * 2 - 1;
+    vala_expect(p, '>', "'>' after generic parameters");
+    char symbol[CF_IDENT_SIZE];
+    snprintf(symbol, sizeof(symbol), "__cf_specialization_%u", spec.function);
+    define_function(p, cf_str_cstr(symbol), result, generic->modifiers | MOD_PRIVATE, false, (VAttributes){0});
+    VFunction *function = &u->functions[spec.function];
+    function->specialization = p->specialization;
+    function->name = generic->name;
+    p->pos = caller_pos;
+    p->record = caller_record;
+    p->space = caller_space;
+    p->specialization = caller_spec;
+    return function;
+}
+
 static void declarations(VParser *p, bool predeclare) {
     while (vala_kind(p) != V_EOF && vala_kind(p) != '}') {
         if (vala_take(p, ';')) continue;
@@ -687,7 +799,7 @@ static void declarations(VParser *p, bool predeclare) {
             else if (!vala_take(p, ';')) cf_die(vala_line(p), "Vala: expected a declaration");
         } else if (vala_take_word(p, CF_STR_LIT("const"))) {
             declare_constant(p, mods, attr.cname);
-        } else {
+        } else if (!generic_declaration(p, mods)) {
             VType result = vala_type(p, true);
             CfStr name = vala_name(p);
             define_function(p, name, result, mods, false, attr);
@@ -1300,6 +1412,7 @@ static void lower_function(VParser *p, VFunction *fn) {
     p->function = fn;
     p->space = fn->space;
     p->record = fn->record;
+    p->specialization = fn->specialization;
     p->pos = fn->body;
     p->local_count = p->scope = 0;
     if (fn->expression_body) {
@@ -1496,6 +1609,7 @@ VExpr vala_lambda(VParser *p, VType type) {
         .count = delegate->count, .body = body, .expression_body = expression_body,
         .captures = first, .capture_count = (uint16_t)(u->capture_count - first),
         .closure_context = boxes != 0,
+        .specialization = p->specialization,
     };
     VExpr value = vala_value(type, vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, core));
     value.length = context;
@@ -1593,6 +1707,7 @@ static void lower_signal_closure(VParser *p, VSignalClosure closure) {
     p->function = &function;
     p->space = closure.space;
     p->record = closure.record;
+    p->specialization = 0;
     p->self = p->result = V_NONE;
     p->pos = closure.body;
     p->local_count = p->scope = 0;
@@ -1687,6 +1802,8 @@ void vala_compile_pipeline(const char *source) {
     unit.constant_count = 0;
     unit.case_count = 0;
     unit.delegate_count = 0;
+    unit.generic_count = 0;
+    unit.specialization_count = 0;
     unit.namespace_count = 0;
     unit.retain_core = -1;
     unit.closure_release_core = -1;

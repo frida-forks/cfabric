@@ -46,6 +46,8 @@ Switch statements work with integer, enum, and string values, with
 compile-time case values and grouped labels.
 Namespaces can be nested or written with dotted names. The same names work
 in `using` directives and qualified symbol references.
+Generic functions such as `T identity<T> (T value)` compile specialized
+native functions for explicit type arguments such as `identity<int> (42)`.
 
 ## Struct methods and classes
 
@@ -189,4 +191,5 @@ Owning string locals and class fields release their contents when overwritten
 or destroyed. String array elements and struct fields use borrowed storage.
 
 Full upstream VAPI coverage, inheritance and GObject registration,
-user-defined generics, and multidimensional arrays are outside the current subset.
+generic classes, implicit generic argument inference, and multidimensional
+arrays are outside the current subset.

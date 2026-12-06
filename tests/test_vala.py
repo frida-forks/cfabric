@@ -318,6 +318,19 @@ int main () {
 }
 """
 
+GENERICS = r"""
+T identity<T> (T value) { return value; }
+namespace Generic {
+    public T choose<T,S> (S unused, T value) {
+        T copy = identity<T> (value);
+        return copy;
+    }
+}
+void main () {
+    print ("%d %s\n", Generic.choose<int,double> (1.5, 42), identity<string> ("hello"));
+}
+"""
+
 BY_REFERENCE = """
 struct Point {
     public int n;
@@ -703,6 +716,8 @@ def main():
         expect(run(*posix_cli, switches), code=42)
         namespaces = fixture(directory, "namespaces.vala", NAMESPACES)
         expect(run(*posix_cli, namespaces), code=42)
+        generics = fixture(directory, "generics.vala", GENERICS)
+        expect(run(*posix_cli, generics), "42 hello\n")
         by_ref = fixture(directory, "by_ref.vala", BY_REFERENCE)
         expect(run(*posix_cli, by_ref), code=42)
         bindings = directory / "bindings"
@@ -785,6 +800,8 @@ def main():
             expect(run(exe), code=42)
             expect(run(*posix_cli, "-o", exe, closures))
             expect(run(exe), code=42)
+            expect(run(*posix_cli, "-o", exe, generics))
+            expect(run(exe), "42 hello\n")
             expect(run(*posix_cli, "--pkg=audit-vala", f"--vapidir={bindings}", "-o", exe, vapi, env=vapi_env))
             expect(run(exe), code=42)
             c_source = fixture(directory, "bridge.c", C_INTEROP)
