@@ -396,10 +396,7 @@ def test_stack():
     code = """
 main():
     s: stack[int] = stack()
-    s.push(10)
-    s.push(20)
-    s.swap()
-    s.dup()
+    s | push(10) | push(20) | swap | dup
     if s.len != 3:
         return 1
     if s.data[0] != 20 or s.data[1] != 10 or s.data[2] != 10:

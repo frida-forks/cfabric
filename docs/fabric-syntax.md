@@ -132,10 +132,7 @@ This document describes the syntax currently implemented and verified in [src/fa
 - **Forth-style stacks (`stack[int]`):**
   ```fab
   s: stack[int] = stack()
-  s.push(10)
-  s.push(20)
-  s.swap()
-  s.dup()
+  s | push(10) | push(20) | swap | dup
   ```
 - **Inline `test` & `assert`:**
   ```fab
@@ -165,10 +162,7 @@ main():
     defer free(buf)
 
     s: stack[int] = stack()
-    s.push(base)
-    s.push(even_sum())
-    s.swap()
-    s.dup()
+    s | push(base) | push(even_sum()) | swap | dup
 
     printf("stack len=%lld top=%lld next=%lld\n", s.len, s.data[2], s.data[1])
     return 0

@@ -376,6 +376,33 @@ static void emit_pipeline_or_expr(FabParser *p, const char *ret_target) {
         snprintf(list_expr, sizeof(list_expr), "%s", tmp.buf);
         free(tmp.buf);
 
+        uint32_t st_pos = p->pos + 1;
+        if (st_pos < p->count && p->toks[st_pos].kind == FAB_IDENT &&
+            ((p->toks[st_pos].len == 4 && !memcmp(p->toks[st_pos].ptr, "push", 4)) ||
+             (p->toks[st_pos].len == 4 && !memcmp(p->toks[st_pos].ptr, "swap", 4)) ||
+             (p->toks[st_pos].len == 3 && !memcmp(p->toks[st_pos].ptr, "dup", 3)) ||
+             (p->toks[st_pos].len == 4 && !memcmp(p->toks[st_pos].ptr, "drop", 4)))) {
+            while (at(p, FAB_PIPE)) {
+                advance(p);
+                if (at_ident(p, "push")) {
+                    advance(p);
+                    expect(p, FAB_LPAREN, "'(' after push");
+                    sb_printf(p, "_fab_spush(&(%s), ", list_expr);
+                    emit_expr(p, NULL);
+                    expect(p, FAB_RPAREN, "')'");
+                    sb_append(p, ");\n", 3);
+                } else if (at_ident(p, "swap") || at_ident(p, "dup") || at_ident(p, "drop")) {
+                    FabTok *sop = advance(p);
+                    if (at(p, FAB_LPAREN)) { advance(p); expect(p, FAB_RPAREN, "')'"); }
+                    sb_printf(p, "_fab_s%.*s(&(%s));\n", (int)sop->len, sop->ptr, list_expr);
+                } else {
+                    cf_die((int)peek(p)->line, "fab: unknown stack stage");
+                }
+                while (at(p, FAB_NEWLINE)) advance(p);
+            }
+            return;
+        }
+
         int id = p->tmp_id++;
         char acc[32], idx[32], iv[32];
         snprintf(acc, sizeof(acc), "_fab_acc_%d", id);
@@ -413,6 +440,17 @@ static void emit_pipeline_or_expr(FabParser *p, const char *ret_target) {
             } else if (at_ident(p, "count")) {
                 advance(p);
                 sb_printf(p, "%s += 1;\n", acc);
+            } else if (at_ident(p, "push")) {
+                advance(p);
+                expect(p, FAB_LPAREN, "'(' after push");
+                sb_printf(p, "_fab_spush(&(%s), ", list_expr);
+                emit_expr(p, iv);
+                expect(p, FAB_RPAREN, "')'");
+                sb_append(p, ");\n", 3);
+            } else if (at_ident(p, "swap") || at_ident(p, "dup") || at_ident(p, "drop")) {
+                FabTok *sop = advance(p);
+                if (at(p, FAB_LPAREN)) { advance(p); expect(p, FAB_RPAREN, "')'"); }
+                sb_printf(p, "_fab_s%.*s(&(%s));\n", (int)sop->len, sop->ptr, list_expr);
             } else {
                 cf_die((int)peek(p)->line, "fab: unknown pipeline stage");
             }
