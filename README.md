@@ -77,6 +77,16 @@ See the [CPU and GPU build benchmarks](docs/gpu-build-benchmark.md).
 
 ---
 
+## Supported Languages & Maturity
+
+| Frontend | Status | Extensions / `--lang` | Scope & Limitations |
+| :--- | :--- | :--- | :--- |
+| **C99 + `libc` FFI** | **Mature (Primary)** | `.c`, `.h` / `--lang=c` | Full C99 compiler & micro-JIT; runs Doom, SQLite, Game Boy emulator, and all `make test` suites. |
+| **Fab** | **Stable** | `.fab` / `--lang=fab` | Indentation-based systems & HLS language lowering to CFabric's netlist IR. |
+| **13 Micro-Languages** | **Experimental (v1.1.0)** | `.py`, `.rs`, `.go`, `.js`/`.ts`, `.java`, `.php`, `.bas`, `.fs`/`.fth`, `.jl`, `.lua`, `.r`, `.f90`/`.f`, `.pas` | Statically-typed / type-inferred numeric & HLS subsets (`src/micro/`). **No** dynamic runtime, GC, exceptions, reflection, or full stdlib. Intended for numeric, control-flow, and `--verilog --tb` FPGA HLS kernels. Verified by `python3 tests/test_micro_samples.py`. |
+
+---
+
 ## Performance: CFabric vs. TinyCC (`tcc`) vs. Clang
 
 Measured via [`bench/benchmark_vs_clang.py`](bench/benchmark_vs_clang.py) using **100% identical C99 source** and in-process `clock_gettime(CLOCK_MONOTONIC)` across all 4 engines: each process runs an in-process warmup (~25–50 ms for hot P-core promotion) followed by a ~130–200 ms timed batch (median of 5 batched runs, `volatile` anti-hoisting guards, verified identical checksums, separate compile-latency timing; see [`docs/performance.md`](docs/performance.md) for full breakdown):
