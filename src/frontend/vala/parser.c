@@ -1347,8 +1347,8 @@ static void skip_lambda_expression(VParser *p) {
                 conditional--;
             }
         }
-        if (kind == '(' || kind == '[' || kind == '{') depth++;
-        if (kind == ')' || kind == ']' || kind == '}') depth--;
+        if (kind == '(' || kind == '[' || kind == '{' || kind == V_TEMPLATE) depth++;
+        if (kind == ')' || kind == ']' || kind == '}' || kind == V_TEMPLATE_END) depth--;
         p->pos++;
     }
 }

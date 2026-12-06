@@ -172,11 +172,11 @@ explicitly with `--pkg`. The library also exposes
 [posix.vala](../examples/vala/posix.vala) as the libc reference and
 [gtkhello.vala](../examples/vala/gtkhello.vala) as the GObject reference.
 
-This subset includes initialized locals, numeric inference, fixed-size local
-arrays, and common control flow. On platforms with libc `asprintf`,
-`"value=%d".printf (42)` returns a formatted string. Owning string locals
-and class fields release their contents when overwritten or destroyed,
-and `unowned string` can refer to a borrowed native string. String array
-elements and struct fields use borrowed storage. Full upstream VAPI coverage, inheritance
-and GObject registration, properties, generics, and dynamic array ownership
-are outside the current subset.
+`"value=%d".printf (42)` returns a formatted string. The POSIX profile
+uses libc `asprintf` for formatting where available. String templates
+can interpolate scalars and strings using `$name` and `$(expression)`.
+Owning string locals and class fields release their contents when overwritten
+or destroyed. String array elements and struct fields use borrowed storage.
+
+Full upstream VAPI coverage, inheritance and GObject registration, properties,
+user-defined generics, and multidimensional arrays are outside the current subset.

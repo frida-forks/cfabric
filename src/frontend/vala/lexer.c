@@ -18,7 +18,46 @@ void *vala_grow(void *data, size_t *capacity, size_t element, size_t needed) {
 static bool ident_start(unsigned char c) { return isalpha(c) || c == '_'; }
 static bool ident_char(unsigned char c) { return isalnum(c) || c == '_'; }
 
-void vala_lex(VUnit *unit, const char *source) {
+static void push_token(VUnit *unit, int kind, const char *text, size_t length, int line) {
+    unit->tokens = vala_grow(unit->tokens, &unit->token_capacity,
+                             sizeof(*unit->tokens), unit->token_count + 1);
+    unit->tokens[unit->token_count++] = (VToken){cf_str(text, length), kind, line};
+}
+
+static const char *lex_tokens(VUnit *unit, const char *source, int *current_line, unsigned nesting);
+
+static const char *lex_template(VUnit *unit, const char *s, int *line, unsigned nesting) {
+    push_token(unit, V_TEMPLATE, s, 0, *line);
+    const char *text = s;
+    int start_line = *line;
+    while (*s && *s != '"') {
+        if (*s == '\\' && s[1]) {
+            if (s[1] == '\n') (*line)++;
+            s += 2;
+        } else if (*s == '$' && (s[1] == '(' || ident_start((unsigned char)s[1]))) {
+            if (s > text) push_token(unit, V_TEXT, text, (size_t)(s - text), start_line);
+            push_token(unit, V_TEMPLATE_VALUE, s++, 0, *line);
+            if (*s == '(') {
+                s = lex_tokens(unit, s + 1, line, nesting + 1);
+            } else {
+                const char *name = s++;
+                while (ident_char((unsigned char)*s)) s++;
+                push_token(unit, V_ID, name, (size_t)(s - name), *line);
+            }
+            push_token(unit, V_TEMPLATE_BOUNDARY, s, 0, *line);
+            text = s;
+            start_line = *line;
+        } else {
+            if (*s++ == '\n') (*line)++;
+        }
+    }
+    if (!*s) cf_die(*line, "Vala: unterminated string template");
+    if (s > text) push_token(unit, V_TEXT, text, (size_t)(s - text), start_line);
+    push_token(unit, V_TEMPLATE_END, s, 0, *line);
+    return s + 1;
+}
+
+static const char *lex_tokens(VUnit *unit, const char *source, int *current_line, unsigned nesting) {
     static const struct { const char *text; int kind; } operators[] = {
         {"=>", V_LAMBDA}, {"<<=", V_SHL_EQ}, {">>=", V_SHR_EQ}, {"...", V_DOTS},
         {"==", V_EQ}, {"!=", V_NE}, {"<=", V_LE}, {">=", V_GE},
@@ -28,7 +67,9 @@ void vala_lex(VUnit *unit, const char *source) {
         {"*=", V_MUL_EQ}, {"/=", V_DIV_EQ}, {"%=", V_MOD_EQ},
         {"&=", V_AND_EQ}, {"|=", V_OR_EQ}, {"^=", V_XOR_EQ}, {"->", V_ARROW},
     };
-    int line = 1;
+    if (nesting > 256) cf_die(*current_line, "Vala: string templates are nested too deeply");
+    int line = *current_line;
+    unsigned parentheses = 0;
     const char *s = source;
     VPreprocessor pp = {.active = true};
     for (;;) {
@@ -62,6 +103,14 @@ void vala_lex(VUnit *unit, const char *source) {
             continue;
         }
         if (!*s && pp.depth) cf_die(line, "Vala: missing #endif");
+        if (nesting && *s == ')' && !parentheses) {
+            *current_line = line;
+            return s + 1;
+        }
+        if (s[0] == '@' && s[1] == '"') {
+            s = lex_template(unit, s + 2, &line, nesting);
+            continue;
+        }
 
         const char *start = s;
         const char *text = s;
@@ -122,11 +171,17 @@ void vala_lex(VUnit *unit, const char *source) {
         }
         length = (size_t)(s - text);
         if (kind == V_TEXT || kind == V_CHAR) s++;
-        unit->tokens = vala_grow(unit->tokens, &unit->token_capacity,
-                                 sizeof(*unit->tokens), unit->token_count + 1);
-        unit->tokens[unit->token_count++] = (VToken){cf_str(text, length), kind, line};
-        if (kind == V_EOF) return;
+        if (nesting && kind == '(') parentheses++;
+        if (nesting && kind == ')') parentheses--;
+        if (nesting && kind == V_EOF) cf_die(line, "Vala: unterminated template expression");
+        push_token(unit, kind, text, length, line);
+        if (kind == V_EOF) return s;
     }
+}
+
+void vala_lex(VUnit *unit, const char *source) {
+    int line = 1;
+    lex_tokens(unit, source, &line, 0);
 }
 
 static unsigned char literal_byte(VToken token, size_t *index) {
@@ -141,7 +196,7 @@ static unsigned char literal_byte(VToken token, size_t *index) {
     case 'r': return '\r';
     case 't': return '\t';
     case 'v': return '\v';
-    case '\\': case '"': case '\'': return c;
+    case '\\': case '"': case '\'': case '$': return c;
     case '0': return 0;
     default: cf_die(token.line, "Vala: unsupported escape sequence \\%c", c);
     }

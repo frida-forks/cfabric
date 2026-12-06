@@ -306,6 +306,59 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     cf_die(vala_line(p), "Vala: unknown name '%s'", name);
 }
 
+static const char *template_format(VParser *p, VExpr *value) {
+    VType type = value->type;
+    if (vala_types_equal(type, VT(V_STRING))) return "%s";
+    if (vala_types_equal(type, VT(TY_BOOL))) {
+        uint16_t yes = vala_node(p, OP_STR_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE,
+                                  (int32_t)cf_store_literal("true", 5));
+        uint16_t no = vala_node(p, OP_STR_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE,
+                                 (int32_t)cf_store_literal("false", 6));
+        *value = vala_value(VT(V_STRING), vala_node(p, OP_MUX, FLAG_PURE, 0, yes, no, value->wire, 0));
+        return "%s";
+    }
+    if (!vala_is_numeric(type)) cf_die(vala_line(p), "Vala: template requires a scalar or string value");
+    if (vala_flags(type)) return "%g";
+    if (type.base == TY_U64) return "%llu";
+    if (type.base == TY_I64) return "%lld";
+    return type.base == TY_U32 ? "%u" : "%d";
+}
+
+static VExpr string_template(VParser *p) {
+    vala_require_runtime(p);
+    char format[4096];
+    size_t length = 0;
+    VExpr args[MAX_CALL_ARGS];
+    uint8_t count = 1;
+    while (!vala_take(p, V_TEMPLATE_END)) {
+        if (vala_kind(p) == V_TEXT) {
+            VToken token = vala_peek(p);
+            p->pos++;
+            uint32_t offset = vala_string(token);
+            const char *text = g_cf.str_pool + offset;
+            while (*text) {
+                if (length + 2 >= sizeof(format)) cf_die(token.line, "Vala: string template is too long");
+                if (*text == '%') format[length++] = '%';
+                format[length++] = *text++;
+            }
+        } else {
+            vala_expect(p, V_TEMPLATE_VALUE, "a template value");
+            if (count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many template values");
+            args[count] = hold_reference(p, vala_expr(p));
+            const char *specifier = template_format(p, &args[count++]);
+            size_t bytes = strlen(specifier);
+            if (length + bytes >= sizeof(format)) cf_die(vala_line(p), "Vala: string template is too long");
+            memcpy(format + length, specifier, bytes);
+            length += bytes;
+            vala_expect(p, V_TEMPLATE_BOUNDARY, "end of template expression");
+        }
+    }
+    format[length] = '\0';
+    args[0] = vala_value(VT(V_STRING), vala_node(p, OP_STR_ADDR, FLAG_PURE, 0,
+                         V_NONE, V_NONE, V_NONE, (int32_t)cf_store_literal(format, length + 1)));
+    return vala_call_binding(p, vala_method_binding(VT(V_STRING), CF_STR_LIT("printf")), args, count);
+}
+
 static VExpr primary(VParser *p) {
     VToken token = vala_peek(p);
     if (token.kind == V_INT || token.kind == V_REAL || token.kind == V_CHAR) {
@@ -315,6 +368,7 @@ static VExpr primary(VParser *p) {
     if (vala_take(p, V_TEXT))
         return vala_value(VT(V_STRING), vala_node(p, OP_STR_ADDR, FLAG_PURE, 0,
                                                   V_NONE, V_NONE, V_NONE, (int32_t)vala_string(token)));
+    if (vala_take(p, V_TEMPLATE)) return string_template(p);
     if (vala_take(p, '(')) {
         VExpr value = vala_expr(p);
         vala_expect(p, ')', "')'");

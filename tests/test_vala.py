@@ -365,6 +365,14 @@ void main () {
 }
 """
 
+TEMPLATES = r"""
+void main () {
+    string name = "World";
+    int n = 7;
+    print ("%s\n", @"Hi $name $(n * (2 + 4)) $(true) 100%!");
+}
+"""
+
 COALESCE = r"""
 string alternate () { print ("made\n"); return "fallback"; }
 void main () {
@@ -638,6 +646,8 @@ def main():
         expect(run(*posix_cli, formatting, env={**os.environ, "CF_NO_OPT": "1"}), formatted_output)
         concat = fixture(directory, "concat.vala", CONCAT)
         expect(run(*posix_cli, concat), "leftright right\n")
+        templates = fixture(directory, "templates.vala", TEMPLATES)
+        expect(run(*posix_cli, templates), "Hi World 42 true 100%!\n")
         coalesce = fixture(directory, "coalesce.vala", COALESCE)
         expect(run(*posix_cli, coalesce), "made\npresent fallback\n")
         move = fixture(directory, "move.vala", OWNERSHIP_TRANSFER)
@@ -770,6 +780,7 @@ def main():
             expect(run(*posix_cli, "--pkg", "glib-2.0", sequences, env=env), "left right 5 1 queued\n")
             expect(run(CFABRIC, "--profile=gobject", formatting, env=env), formatted_output)
             expect(run(CFABRIC, "--profile=gobject", concat, env=env), "leftright right\n")
+            expect(run(CFABRIC, "--profile=gobject", templates, env=env), "Hi World 42 true 100%!\n")
             helpers = [fixture(directory, f"unit{i}.vala", f"int unit{i} () {{ return {i}; }}")
                        for i in range(3)]
             expect(run(CFABRIC, "--link", "--jobs=2", source, *helpers, env=env), "ok:1\n")
