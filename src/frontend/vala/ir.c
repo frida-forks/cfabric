@@ -444,7 +444,9 @@ VExpr vala_call_binding(VParser *p, const VBinding *binding, VExpr *args, uint8_
         output.owned_reference = true;
         return output;
     }
-    return vala_value(binding->result, wire);
+    VExpr value = vala_value(binding->result, wire);
+    value.owned_reference = (binding->flags & V_BIND_OWNED_RESULT) != 0;
+    return value;
 }
 
 uint16_t vala_native_core(VParser *p, const char *name, uint8_t count) {
@@ -486,8 +488,10 @@ VExpr vala_own(VParser *p, VExpr value) {
     value = vala_rvalue(p, value);
     if (value.owned_reference) return value;
     if (vala_types_equal(value.type, VT(V_STRING))) {
-        const VBinding strdup_fn = {.path = "strdup", .symbol = "strdup", .result = VT(V_STRING),
-                                    .params = {VT(V_STRING)}, .count = 1};
+        const char *symbol = vala_posix_profile() ? "strdup" : "g_strdup";
+        const VBinding strdup_fn = {.path = symbol, .symbol = symbol, .result = VT(V_STRING),
+                                    .params = {VT(V_STRING)}, .count = 1,
+                                    .flags = vala_posix_profile() ? 0 : V_BIND_GLIB};
         VExpr copy = {.type = value.type, .place = V_SLOT, .wire = vala_slot(p, value.type)};
         vala_assign(p, copy, vala_value(value.type, vala_int(p, 0)), true);
         uint32_t done = cf_new_label(vala_line(p));
@@ -511,7 +515,12 @@ VExpr vala_own(VParser *p, VExpr value) {
 void vala_discard(VParser *p, VExpr value) {
     if (!value.owned_reference) return;
     if (vala_types_equal(value.type, VT(V_STRING))) {
-        vala_free(p, vala_rvalue(p, value).wire);
+        value = vala_value(VP(TY_VOID), vala_rvalue(p, value).wire);
+        const char *symbol = vala_posix_profile() ? "free" : "g_free";
+        VBinding release = {.path = symbol, .symbol = symbol, .result = VT(TY_VOID),
+                            .params = {VP(TY_VOID)}, .count = 1,
+                            .flags = vala_posix_profile() ? 0 : V_BIND_GLIB};
+        vala_call_binding(p, &release, &value, 1);
         return;
     }
     if (vala_is_foreign(p, value.type)) {

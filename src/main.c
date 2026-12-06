@@ -111,6 +111,7 @@ static void print_usage(void) {
         "  --gpu-kernel=<name>     Emit only that kernel function (skip host main)\n"
         "  --lang=<name>          Select frontend (default: detect from extension)\n"
         "  --pkg <name>           Resolve compiler and linker flags from a .pc package\n"
+        "  --profile=gobject|posix|libc  Select the Vala runtime (default: gobject)\n"
         "  --version              Print the CFabric version and host ISA\n"
         "  --zbb                  RV64: use Zbb (cpop/ctz) instead of SWAR sequences\n"
         "  --density              Prefer compact encodings (Xtensa .n, RV64 RVC, x86 rel8/imm8)\n"
@@ -211,7 +212,7 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
         const char *arg = argv[i];
         if (!strcmp(arg, "--")) break;
         if (!files && !strcmp(arg, "-M")) return false;
-        if (!strcmp(arg, "-MT") || !strcmp(arg, "--pkg")) { i++; continue; }
+        if (!strcmp(arg, "-MT") || !strcmp(arg, "--pkg") || !strcmp(arg, "--profile")) { i++; continue; }
         if (!strcmp(arg, "-c")) { *compile_only = true; return false; }
         if (!strcmp(arg, "-e") || !strcmp(arg, "--link")) return false;
         if (is_shared_option(arg) && (!files || output || artifact)) return true;
@@ -503,6 +504,11 @@ static int write_hosted_object(const char *path) {
 }
 
 static int link_hosted(char *const base[]) {
+    if ((g_cf.required_libraries & CF_RUNTIME_GLIB) && !cf_pkg_config_has(g_cf.packages, "glib-2.0")) {
+        if (!g_cf.packages) g_cf.packages = cf_pkg_config_new();
+        cf_pkg_config_add(g_cf.packages, "glib-2.0");
+        cf_pkg_config_resolve(g_cf.packages);
+    }
     size_t count;
     char *const *libs = cf_pkg_config_libs(g_cf.packages, &count);
     if (!count) return run_cc(base, "link executable");
@@ -610,15 +616,24 @@ static pid_t start_link_input(const char *source, const char *object, bool paral
 
 static int link_native(char *const inputs[], int count, const char *output, bool shared, int jobs) {
     bool has_input = false;
+    bool vala_source = false;
     for (int i = 0; i < count; i++) {
         if (strncmp(inputs[i], "-l", 2) == 0) has_input = true;
         if (link_option_has_arg(inputs[i])) i++;
         else if (inputs[i][0] != '-') {
             has_input = true;
+            if (!is_link_artifact(inputs[i]) && input_language(inputs[i]) == CF_LANG_VALA)
+                vala_source = true;
             if (same_file(inputs[i], output)) cf_die(0, "output '%s' is an input file", output);
         }
     }
     if (!has_input) cf_die(0, "native linking requires an input file");
+    if (vala_source && g_cf.vala_profile == CF_VALA_PROFILE_GOBJECT &&
+        !cf_pkg_config_has(g_cf.packages, "glib-2.0")) {
+        if (!g_cf.packages) g_cf.packages = cf_pkg_config_new();
+        cf_pkg_config_add(g_cf.packages, "glib-2.0");
+        cf_pkg_config_resolve(g_cf.packages);
+    }
 
     size_t pkg_count;
     char *const *pkg_libs = cf_pkg_config_libs(g_cf.packages, &pkg_count);
@@ -923,6 +938,13 @@ int main(int argc, char **argv) {
             return cf_binopt_file(in_bin, out_bin, 1, NULL);
         }
         if (strcmp(a, "--emit-only") == 0)  { g_cf.cli_flags |= CLI_EMIT_ONLY;    continue; }
+        if (!strcmp(a, "--profile") || !strncmp(a, "--profile=", 10)) {
+            const char *name = a[9] == '=' ? a + 10 : (i + 1 < argc ? argv[++i] : "");
+            if (!strcmp(name, "gobject")) g_cf.vala_profile = CF_VALA_PROFILE_GOBJECT;
+            else if (!strcmp(name, "posix") || !strcmp(name, "libc")) g_cf.vala_profile = CF_VALA_PROFILE_POSIX;
+            else cf_die(0, "unknown Vala profile '%s'", name);
+            continue;
+        }
         if (!strcmp(a, "--pkg") || !strncmp(a, "--pkg=", 6)) {
             const char *name = a[5] == '=' ? a + 6 : (i + 1 < argc ? argv[++i] : "");
             if (!g_cf.packages) g_cf.packages = cf_pkg_config_new();

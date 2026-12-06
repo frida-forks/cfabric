@@ -103,10 +103,12 @@ libraries. Its POSIX profile targets a libc baseline and implicitly imports
 `Posix`. The profile selects the default bindings, the `POSIX` or `GOBJECT`
 conditional symbol, and the runtime operations used by compiler-generated code.
 
-CFabric's built-in POSIX bindings already run without GLib. A compatible
-`--profile=posix` mode still needs profile-specific binding lookup,
-conditional compilation, and libc-based lowering for language features such
-as string ownership and delegate lifetimes. Use
+CFabric defaults to `--profile=gobject`. Its standard printing and owned
+string operations use GLib. Select `--profile=posix` or its alias
+`--profile=libc` for libc printing and owned strings and an implicit
+`Posix` import. The POSIX profile can still call libraries supplied
+explicitly with `--pkg`. The library also exposes
+`cf_compile_vala_with_profile()`. Use
 [posix.vala](../examples/vala/posix.vala) as the libc reference and
 [gtkhello.vala](../examples/vala/gtkhello.vala) as the GObject reference.
 

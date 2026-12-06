@@ -61,7 +61,19 @@ int cf_compile_fab(const char *fab_src) {
 }
 
 int cf_compile_vala(const char *vala_src) {
-    return compile_jit(vala_src, CF_LANG_VALA);
+    return cf_compile_vala_with_profile(vala_src, CF_VALA_PROFILE_GOBJECT);
+}
+
+int cf_compile_vala_with_profile(const char *vala_src, CfValaProfile profile) {
+    if (profile != CF_VALA_PROFILE_GOBJECT && profile != CF_VALA_PROFILE_POSIX) {
+        strcpy(g_cf.last_err, "cfabric: invalid Vala profile");
+        return -1;
+    }
+    CfValaProfile old = g_cf.vala_profile;
+    g_cf.vala_profile = profile;
+    int result = compile_jit(vala_src, CF_LANG_VALA);
+    g_cf.vala_profile = old;
+    return result;
 }
 
 void *cf_get_fn(const char *name) {

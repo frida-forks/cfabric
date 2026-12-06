@@ -223,12 +223,20 @@ def test_library():
     lib.cf_get_fn.argtypes = [ctypes.c_char_p]
     lib.cf_get_fn.restype = ctypes.c_void_p
     lib.cf_last_error.restype = ctypes.c_char_p
+    lib.cf_compile_vala_with_profile.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    lib.cf_compile_vala_with_profile.restype = ctypes.c_int
 
     assert lib.cf_compile_vala(b"int broken () { return ; }") == -1
     assert b"Vala:" in lib.cf_last_error()
     assert lib.cf_compile_vala(b"public int square (int n) { return n * n; }") == 0
     square = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)(lib.cf_get_fn(b"square"))
     assert square(-7) == 49
+    profile_source = b"int pid () { return getpid (); }"
+    assert lib.cf_compile_vala_with_profile(profile_source, 1) == 0
+    pid = ctypes.CFUNCTYPE(ctypes.c_int)(lib.cf_get_fn(b"pid"))
+    assert pid() == os.getpid()
+    assert lib.cf_compile_vala(profile_source) == -1
+    assert b"unknown function 'getpid'" in lib.cf_last_error()
     if lib.cf_compile(b"int twice(int x) { return x * 2; }") == 0:
         twice = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)(lib.cf_get_fn(b"twice"))
         assert twice(21) == 42
@@ -245,6 +253,7 @@ def main():
         print("  [SKIP] Vala frontend disabled")
         return
     expect(enabled)
+    posix_cli = (CFABRIC, "--profile=posix")
     with tempfile.TemporaryDirectory(prefix="cf-vala-") as tmp:
         directory = Path(tmp)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
@@ -255,32 +264,33 @@ def main():
         posix = fixture(directory, "posix.vala", POSIX)
         constants = fixture(directory, "constants.vala", CONSTANTS)
         constants_output = "board size=13 first=1 factor=5.0 match=1\n"
-        expect(run(CFABRIC, numeric, "direct"), "49 32 3 4 direct\n")
-        expect(run(CFABRIC, "--lang=vala", "-e", NUMERIC), "49 32 3 4 none\n")
-        expect(run(CFABRIC, formatting), formatted_output)
-        expect(run(CFABRIC, formatting, env={**os.environ, "CF_NO_OPT": "1"}), formatted_output)
-        expect(run(CFABRIC, objects), "14 17 19 18\n")
-        expect(run(CFABRIC, "--link", posix), "posix\n")
-        expect(run(CFABRIC, ROOT / "examples/vala/posix.vala"), "hello from POSIX\n")
-        expect(run(CFABRIC, "--lang=vala", "-e", r'''
-            using Posix;
+        expect(run(*posix_cli, numeric, "direct"), "49 32 3 4 direct\n")
+        expect(run(*posix_cli, "--lang=vala", "-e", NUMERIC), "49 32 3 4 none\n")
+        expect(run(*posix_cli, formatting), formatted_output)
+        expect(run(*posix_cli, formatting, env={**os.environ, "CF_NO_OPT": "1"}), formatted_output)
+        expect(run(*posix_cli, objects), "14 17 19 18\n")
+        expect(run(*posix_cli, "--link", posix), "posix\n")
+        expect(run(*posix_cli, ROOT / "examples/vala/posix.vala"), "hello from POSIX\n")
+        expect(run(CFABRIC, "--profile", "libc", "--lang=vala", "-e", r'''
             void main () { write (STDOUT_FILENO, "%s".printf ("borrowed\n"), 9); }
         '''), "borrowed\n")
+        glib_without_pkg = run(*posix_cli, "--lang=vala", "-e", GLIB)
+        assert glib_without_pkg.returncode == 1 and "unknown function" in glib_without_pkg.stderr
         alternate = fixture(directory, "posix.source", POSIX)
-        expect(run(CFABRIC, "--link", "--lang=vala", alternate), "posix\n")
-        expect(run(CFABRIC, constants, env={**os.environ, "CF_NO_OPT": "1"}), constants_output)
+        expect(run(*posix_cli, "--link", "--lang=vala", alternate), "posix\n")
+        expect(run(*posix_cli, constants, env={**os.environ, "CF_NO_OPT": "1"}), constants_output)
         example = ROOT / "examples/vala/constants.vala"
-        constant_netlist = run(CFABRIC, "--netlist", example, env={**os.environ, "CF_NO_OPT": "1"})
+        constant_netlist = run(*posix_cli, "--netlist", example, env={**os.environ, "CF_NO_OPT": "1"})
         expect(constant_netlist, "3 x 4 = 12 cells\n")
         assert "MUL" not in constant_netlist.stderr and "stack=0B" in constant_netlist.stderr
 
-        netlist = run(CFABRIC, "--netlist", optimized)
+        netlist = run(*posix_cli, "--netlist", optimized)
         expect(netlist, code=42)
         assert "CORE_CALL" not in netlist.stderr and "stack=0B" in netlist.stderr, netlist.stderr
-        expect(run(CFABRIC, optimized, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
+        expect(run(*posix_cli, optimized, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
 
         wasm = directory / "program.wasm"
-        expect(run(CFABRIC, "--wasm", "-o", wasm, optimized))
+        expect(run(*posix_cli, "--wasm", "-o", wasm, optimized))
         if shutil.which("node"):
             js = (
                 "const fs = require('fs');"
@@ -307,22 +317,22 @@ def main():
         hosted = platform.machine() in ("arm64", "aarch64")
         if hosted:
             exe = directory / "program"
-            expect(run(CFABRIC, "-o", exe, formatting))
+            expect(run(*posix_cli, "-o", exe, formatting))
             expect(run(exe), formatted_output)
-            expect(run(CFABRIC, "--exe", "-o", exe, constants))
+            expect(run(*posix_cli, "--exe", "-o", exe, constants))
             expect(run(exe), constants_output)
-            expect(run(CFABRIC, "-o", exe, objects))
+            expect(run(*posix_cli, "-o", exe, objects))
             expect(run(exe), "14 17 19 18\n")
             c_source = fixture(directory, "bridge.c", C_INTEROP)
             c_object = directory / "bridge.o"
             vala = fixture(directory, "interop.vala", INTEROP)
             expect(run("cc", "-c", "-o", c_object, c_source))
-            expect(run(CFABRIC, "-o", exe, vala, c_object))
+            expect(run(*posix_cli, "-o", exe, vala, c_object))
             expect(run(exe), "14 21\n")
             # With both frontends enabled, the in-process linker can compile each TU.
-            enabled = run(CFABRIC, "--lang=c", "--emit-only", "-e", "int main(void) { return 0; }")
+            enabled = run(*posix_cli, "--lang=c", "--emit-only", "-e", "int main(void) { return 0; }")
             if enabled.returncode == 0:
-                expect(run(CFABRIC, "--link", vala, c_source), "14 21\n")
+                expect(run(*posix_cli, "--link", vala, c_source), "14 21\n")
 
         if shutil.which("pkg-config") and run("pkg-config", "--exists", "glib-2.0").returncode == 0:
             source = fixture(directory, "glib.vala", GLIB)
@@ -330,10 +340,13 @@ def main():
             libname = "libglib-2.0.0.dylib" if sys.platform == "darwin" else "libglib-2.0.so.0"
             env = {**os.environ, "CFABRIC_GLIB": str(libdir / libname)}
             expect(run(CFABRIC, source, env=env), "ok:1\n")
+            expect(run(CFABRIC, "--profile=gobject", formatting, env=env), formatted_output)
             helpers = [fixture(directory, f"unit{i}.vala", f"int unit{i} () {{ return {i}; }}")
                        for i in range(3)]
             expect(run(CFABRIC, "--link", "--jobs=2", source, *helpers, env=env), "ok:1\n")
             if hosted:
+                expect(run(CFABRIC, "-o", exe, source))
+                expect(run(exe), "ok:1\n")
                 flags = shlex.split(run("pkg-config", "--libs", "glib-2.0").stdout)
                 expect(run(CFABRIC, "-o", exe, *flags, source))
                 expect(run(exe), "ok:1\n")

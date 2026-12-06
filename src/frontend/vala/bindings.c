@@ -1,4 +1,5 @@
 #include "vala.h"
+#include "pkgconfig/pkgconfig.h"
 
 #define T(t) {.base = (t)}
 #define PTR {.base = TY_VOID, .stars = 1}
@@ -53,7 +54,15 @@ static const struct {
     {T(V_STRING), FORMAT("printf", "asprintf", V_STRING, V_BIND_OUT_STRING)},
 };
 
+bool vala_has_glib(void) {
+    return !vala_posix_profile() || cf_pkg_config_has(g_cf.packages, "glib-2.0");
+}
+
 const VBinding *vala_method_binding(VType receiver, CfStr name) {
+    static const VBinding glib_printf =
+        FORMAT("printf", "g_strdup_printf", V_STRING, V_BIND_GLIB | V_BIND_OWNED_RESULT);
+    if (!vala_posix_profile() && vala_types_equal(receiver, VT(V_STRING)) &&
+        cf_str_eq(name, CF_STR_LIT("printf"))) return &glib_printf;
     for (size_t i = 0; i < sizeof(methods) / sizeof(*methods); i++)
         if (vala_types_equal(receiver, methods[i].receiver) &&
             cf_str_eq(name, cf_str_cstr(methods[i].binding.path))) return &methods[i].binding;
@@ -61,12 +70,16 @@ const VBinding *vala_method_binding(VType receiver, CfStr name) {
 }
 
 const VBinding *vala_binding(CfStr path, bool posix) {
+    if (!vala_posix_profile() && cf_str_eq(path, CF_STR_LIT("print")))
+        path = CF_STR_LIT("GLib.print");
     for (size_t i = 0; i < sizeof(bindings) / sizeof(*bindings); i++) {
         const VBinding *entry = &bindings[i];
+        bool glib = !strncmp(entry->path, "GLib.", 5);
+        if ((glib || (entry->flags & V_BIND_GLIB)) && !vala_has_glib()) continue;
         if (cf_str_eq(path, cf_str_cstr(entry->path))) return entry;
-        if (posix && !strncmp(entry->path, "Posix.", 6) &&
+        if ((posix || vala_posix_profile()) && !strncmp(entry->path, "Posix.", 6) &&
             cf_str_eq(path, cf_str_cstr(entry->path + 6))) return entry;
-        if (!strncmp(entry->path, "GLib.", 5) &&
+        if (glib && !vala_posix_profile() &&
             cf_str_eq(path, cf_str_cstr(entry->path + 5))) return entry;
     }
     return NULL;

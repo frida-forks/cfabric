@@ -1060,7 +1060,8 @@ void vala_compile_pipeline(const char *source) {
     declarations(&p, false);
     for (uint16_t i = 0; i < unit.import_count; i++) {
         CfStr name = unit.imports[i];
-        if (cf_str_eq(name, CF_STR_LIT("GLib")) || cf_str_eq(name, CF_STR_LIT("Posix"))) continue;
+        if ((cf_str_eq(name, CF_STR_LIT("GLib")) && vala_has_glib()) ||
+            cf_str_eq(name, CF_STR_LIT("Posix"))) continue;
         bool found = false;
         for (uint16_t j = 0; j < unit.record_count; j++) found |= cf_str_eq(name, unit.records[j].space);
         for (uint16_t j = 0; j < unit.function_count; j++) found |= cf_str_eq(name, unit.functions[j].space);

@@ -236,7 +236,7 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     };
     CfStr constant = cf_str(name, length);
     if (!strncmp(name, "Posix.", 6)) constant = cf_str(name + 6, length - 6);
-    if (constant.ptr != name || is_imported(p, CF_STR_LIT("Posix"))) {
+    if (constant.ptr != name || vala_posix_profile() || is_imported(p, CF_STR_LIT("Posix"))) {
         for (size_t i = 0; i < sizeof(constants) / sizeof(*constants); i++) {
             if (cf_str_eq(constant, cf_str_cstr(constants[i].name)))
                 return vala_value(VT(TY_I32), vala_int(p, constants[i].value));

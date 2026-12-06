@@ -156,6 +156,7 @@ typedef struct {
 enum VBindingFlags {
     V_BIND_GLIB = 1,
     V_BIND_OUT_STRING = 2, /* leading char ** output and negative status on error */
+    V_BIND_OWNED_RESULT = 4,
 };
 
 typedef struct {
@@ -200,6 +201,7 @@ int vala_extern(VParser *p, const char *name, CType result, const CType *types,
                 uint8_t count, bool variadic);
 const VBinding *vala_binding(CfStr path, bool posix);
 const VBinding *vala_method_binding(VType receiver, CfStr name);
+bool vala_has_glib(void);
 VExpr vala_call_binding(VParser *p, const VBinding *binding, VExpr *args, uint8_t count);
 VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
                          VExpr *args, uint8_t count);
@@ -239,6 +241,7 @@ void vala_branch(VParser *p, uint8_t op, uint16_t condition, uint32_t label);
 static inline VToken vala_peek(const VParser *p) { return p->unit->tokens[p->pos]; }
 static inline int vala_kind(const VParser *p) { return vala_peek(p).kind; }
 static inline int vala_line(const VParser *p) { return vala_peek(p).line; }
+static inline bool vala_posix_profile(void) { return g_cf.vala_profile == CF_VALA_PROFILE_POSIX; }
 static inline void vala_require_runtime(VParser *p) {
     if (p->constant_context) cf_die(vala_line(p), "Vala: expected a constant expression");
 }

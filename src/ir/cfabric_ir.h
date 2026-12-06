@@ -14,6 +14,7 @@
 
 #include "frontend/config.h"
 #include "cf_str.h"
+#include "cfabric.h"
 
 #define SRC_BUF_INITIAL_SIZE (1024u * 1024u)
 
@@ -790,6 +791,7 @@ typedef struct {
     char      **inc_dirs;
     uint32_t  inc_dir_count;
     struct CfPkgConfig *packages;
+    CfValaProfile vala_profile;
     char      base_dir[256];
     uint32_t  cli_def_count;
 
