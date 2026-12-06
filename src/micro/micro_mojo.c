@@ -200,11 +200,10 @@ void micro_mojo_to_c(const char *src, MicroBuf *out) {
         /* `var x = expr` / `let x = expr` / `var x: Int = expr` */
         if (strncmp(t, "var ", 4) == 0 || strncmp(t, "let ", 4) == 0) {
             const char *rest = t + 4;
-            char *colon = strchr(rest, ':');
-            char *eq = strchr(rest, '=');
+            const char *colon = strchr(rest, ':');
+            const char *eq = strchr(rest, '=');
             if (colon && (!eq || colon < eq)) {
-                *colon = '\0';
-                mb_printf(out, "int64_t %s = ", rest);
+                mb_printf(out, "int64_t %.*s = ", (int)(colon - rest), rest);
                 if (eq) mojo_emit_expr(out, eq + 1, strlen(eq + 1));
                 else mb_puts(out, "0");
                 mb_puts(out, ";\n");
