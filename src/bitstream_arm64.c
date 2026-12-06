@@ -702,7 +702,7 @@ static uint32_t a_arg_address(const Node *arg, uint32_t argument_area) {
     return 8;
 }
 
-static void a_store_fp_call_reg(const Node *call, uint32_t src_d) {
+__attribute__((unused)) static void a_store_fp_call_reg(const Node *call, uint32_t src_d) {
     uint32_t dest = dst_fp_reg(call, src_d);
     if (dest != src_d) a_fmov_reg(dest, src_d, (call->flags & FLAG_F32) != 0);
     store_fp_dst(call, dest);
