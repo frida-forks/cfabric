@@ -8405,6 +8405,82 @@ static void register_function_prototype(CfStr name, FnSig sig, DeclAttributes at
     }
 }
 
+/* ============================================================================
+ * Read-only by-value aggregate parameter demotion.
+ *
+ * C requires a by-value struct parameter to be a distinct object, so the
+ * prologue copies the caller's aggregate into the callee's frame.  When the
+ * body never writes that copy and never lets its address escape, the copy is
+ * unobservable -- but it is not free: pixel_draw() takes the canvas clip Rect
+ * by value and is called once per pixel, so the copy (and the field reloads it
+ * forces) dominates line_draw.  Aliasing is only safe when nothing in the body
+ * can observe the difference either, so this bails on any store outside the
+ * copy, any call (which could mutate the caller's object through an alias) and
+ * any non-memory use of the private frame slot.  The caller's object is then
+ * read directly and the copy stores are dropped.
+ * ========================================================================== */
+static bool param_base_is(uint16_t w, uint8_t op, int32_t imm) {
+    if (w == WIRE_NONE || w >= g_cf.node_count) return false;
+    const Node *n = &g_cf.nodes[w];
+    return !(n->flags & FLAG_DEAD) && n->op == op && n->imm == imm;
+}
+
+static void demote_readonly_struct_param(uint32_t start, uint32_t end,
+                                         uint32_t off, uint32_t sz, uint16_t addr_slot) {
+    uint16_t src_addr = WIRE_NONE;
+    uint32_t copy_stores = 0;
+
+    /* Pass 1: validate that the private slot is only read, and that every
+     * write to it is the prologue copy from the incoming address. */
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        uint8_t op = n->op;
+        if (op == OP_CORE_CALL || op == OP_CORE_TAIL || op == OP_EXTERN_CALL ||
+            op == OP_CALL_IND || op == OP_MEM_BLOCK || op == OP_TLS_ADDR ||
+            cf_op_is_atomic(op)) {
+            /* A call may write the caller's object through another alias, so the
+             * by-value copy would be observable.  Give up. */
+            return;
+        }
+        uint16_t ops[3] = { n->in0, n->in1, n->in2 };
+        for (int k = 0; k < 3; k++) {
+            uint16_t w = ops[k];
+            if (!param_base_is(w, OP_STACK_ADDR, (int32_t)off)) continue;
+            if (k != 0 || n->in1 != WIRE_NONE || n->imm < 0 || (uint32_t)n->imm >= sz)
+                return;                       /* address escapes / out-of-object use */
+            if (op == OP_MEM_LD) continue;      /* plain read of the object */
+            if (op != OP_MEM_ST || n->in2 == WIRE_NONE) return;
+            const Node *v = &g_cf.nodes[n->in2];
+            if (v->op != OP_MEM_LD || v->in1 != WIRE_NONE || v->imm != n->imm ||
+                !param_base_is(v->in0, OP_FFLOP_RD, (int32_t)addr_slot))
+                return;                       /* write that is not the prologue copy */
+            if (src_addr == WIRE_NONE) src_addr = v->in0;
+            copy_stores++;
+        }
+        if (op == OP_MEM_ST || op == OP_POKE8 || op == OP_POKE32 || op == OP_POKE64 ||
+            op == OP_VSTORE || op == OP_ATOMIC_ST) {
+            /* Any store outside the copy could mutate the caller's object (if the
+             * base aliases it) and make the by-value semantics observable. */
+            if (op != OP_MEM_ST || !param_base_is(n->in0, OP_STACK_ADDR, (int32_t)off)) return;
+        }
+    }
+    if (src_addr == WIRE_NONE || copy_stores == 0) return;
+
+    /* Pass 2: rewrite reads onto the caller's object and drop the copy. */
+    for (uint32_t i = start; i < end; i++) {
+        Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        if (n->op == OP_MEM_LD && param_base_is(n->in0, OP_STACK_ADDR, (int32_t)off)) {
+            n->in0 = src_addr;
+        } else if (n->op == OP_MEM_ST && param_base_is(n->in0, OP_STACK_ADDR, (int32_t)off)) {
+            n->op = OP_NOP;
+            n->in0 = n->in1 = n->in2 = WIRE_NONE;
+            n->flags |= FLAG_DEAD;
+        }
+    }
+}
+
 static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, bool batch_object) {
     for (uint32_t f = first; f < end; f++) {
         FuncBodyInfo *fb = &s_func_bodies[f];
@@ -8431,6 +8507,12 @@ static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, 
         }
 
         prescan_escaped_locals(fb->body_tok);
+
+        /* Struct params whose private frame copy is a candidate for demotion. */
+        uint32_t demote_off[MAX_CALL_ARGS];
+        uint32_t demote_sz[MAX_CALL_ARGS];
+        uint16_t demote_slot[MAX_CALL_ARGS];
+        uint8_t  demote_n = 0;
 
         /* Allocate Flip-Flops for parameters (and spill to stack if &param taken) */
         for (uint8_t p = 0; p < s_cur_core->num_params; p++) {
@@ -8466,6 +8548,12 @@ static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, 
                                         WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)lv->stack_off);
                 if (ty_is_struct(pty)) {
                     emit_struct_copy(sa, pw, sz);
+                    if (demote_n < MAX_CALL_ARGS) {
+                        demote_off[demote_n]  = lv->stack_off;
+                        demote_sz[demote_n]   = sz;
+                        demote_slot[demote_n] = slot;
+                        demote_n++;
+                    }
                 } else {
                     LVal slv = { LV_MEM, 0, sa, WIRE_NONE, 0, 0, pty };
                     emit_mem_store(slv, pw);
@@ -8482,6 +8570,13 @@ static void synth_body_range(uint32_t first, uint32_t end, bool compact_object, 
         synth_block_in_scope(NULL, true);   /* parameters share the body scope */
         s_current_scope = saved_type_scope;
         flush_dirty_flops();
+
+        if (!g_cf.no_opt) {
+            for (uint8_t d = 0; d < demote_n; d++) {
+                demote_readonly_struct_param(s_cur_core->start_node, g_cf.node_count,
+                                             demote_off[d], demote_sz[d], demote_slot[d]);
+            }
+        }
 
         for (uint32_t ul = 0; ul < s_user_lbl_count; ul++) {
             UserLabel *label = &s_user_lbls[ul];

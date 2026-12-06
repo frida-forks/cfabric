@@ -20,6 +20,37 @@ All notable changes to CFabric are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Boolean branch sinking and compare-and-branch fusion (`src/ir/opt.c`)**.
+  An inlined predicate leaves `if (pred())` testing a MUX tree of comparisons,
+  so the value is materialised as 0/1 and then compared against zero. When one
+  MUX arm is the constant that decides the branch, the branch is split into two
+  branches on the selector and the other arm; each leaf comparison then fuses
+  into `BR_CMP` / `BR_CMP_IMM` / `BR_FCMP`, exactly as the same expression
+  written directly in an `if` would be. Slot values written earlier in the same
+  basic block are forwarded into the branch, and `(x != 0)` / `(x == 0)`
+  normalisation is stripped (inverting the branch for the latter).
+
+- **Read-only by-value aggregate parameter demotion
+  (`src/frontend/c/c_synth.c`)**. The prologue copies every struct parameter
+  into the callee's frame. When the body never writes that copy, never lets its
+  address escape, and makes no call or store that could observe the caller's
+  object, reads are redirected to the caller's object and the copy stores are
+  dropped. `pixel_draw()`'s clip test is the Punity hot path.
+
+- **Sub-width store-to-load forwarding and stack-base canonicalisation
+  (`src/ir/opt.c`)**. Load-CSE matches re-materialised `OP_STACK_ADDR` nodes by
+  frame offset instead of wire id, and forwards a narrower integer load from a
+  wider store at the same address by re-extending it to the load's own
+  signedness.
+
+- Punity 2D+DSP benchmark: **1.39x -> 1.32x vs Clang -O3** (18.65 vs 14.14 ms);
+  corpus geometric mean 0.908x (0.912x before, within run-to-run noise).
+  Verified with
+  `tests/run_tests.py` (native and wasm, 38/38), the IR invariant and
+  optimisation A/B suites, and `tools/run_suites.py`.
+
 ### Added
 
 - **Six more adapted algorithms from AllAlgorithms/c

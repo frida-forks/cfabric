@@ -587,6 +587,18 @@ static void cf_compute_global_addr_taken(void) {
     }
 }
 
+/* True when two memory base wires denote the same address.  The synthesizer
+ * re-materialises a stack base per access instead of threading one wire, so
+ * two OP_STACK_ADDR nodes with the same frame offset are the same slot even
+ * though their wire ids differ; without this, load-CSE and store-to-load
+ * forwarding miss every access after the first re-materialisation. */
+static bool mem_base_same(uint16_t a, uint16_t b) {
+    if (a == b) return true;
+    if (a == WIRE_NONE || b == WIRE_NONE) return false;
+    const Node *na = &g_cf.nodes[a], *nb = &g_cf.nodes[b];
+    return na->op == OP_STACK_ADDR && nb->op == OP_STACK_ADDR && na->imm == nb->imm;
+}
+
 /* Exact non-aliasing check for two memory accesses */
 static bool mem_bases_disjoint(uint16_t b1, uint16_t idx1, int32_t off1, uint8_t aux1,
                                uint16_t b2, uint16_t idx2, int32_t off2, uint8_t aux2) {
@@ -749,7 +761,9 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
     bool     prev_uncond_term = false;
     uint32_t last_call_pos = 0;
     uint16_t flop_const[MAX_LOCALS];
-    for (int s = 0; s < MAX_LOCALS; s++) flop_const[s] = WIRE_NONE;
+    uint16_t flop_val[MAX_LOCALS];   /* value last written to a slot in this BB */
+    uint32_t flop_val_pos[MAX_LOCALS]; /* node index of that write */
+    for (int s = 0; s < MAX_LOCALS; s++) { flop_const[s] = WIRE_NONE; flop_val[s] = WIRE_NONE; flop_val_pos[s] = 0; }
 
     for (uint32_t i = start; i < end; i++) {
         Node *n = &g_cf.nodes[i];
@@ -763,7 +777,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
         uint8_t op = n->op;
 
         if (op == OP_LABEL) {
-            for (int s = 0; s < MAX_LOCALS; s++) flop_const[s] = WIRE_NONE;
+            for (int s = 0; s < MAX_LOCALS; s++) { flop_const[s] = WIRE_NONE; flop_val[s] = WIRE_NONE; }
             bb_start = i + 1;
             if (s_opt_lbl_uses[n->imm] == 0) {
                 /* Unused label (e.g. dead continue): fallthrough domination preserved! */
@@ -801,7 +815,7 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
             continue;
         }
         if (op == OP_JMP || op == OP_JMP_IND || op == OP_SWITCH_TBL || op == OP_RET) {
-            for (int s = 0; s < MAX_LOCALS; s++) flop_const[s] = WIRE_NONE;
+            for (int s = 0; s < MAX_LOCALS; s++) { flop_const[s] = WIRE_NONE; flop_val[s] = WIRE_NONE; }
             if (op == OP_JMP && s_opt_lbl_uses[n->imm] == 1 && (lc_cnt > 0 || vn_cnt > 0) && n_snaps < DOM_SNAP_MAX) {
                 DomSnap *ds = &snaps[n_snaps++];
                 ds->lbl_id = n->imm; ds->br_pos = i;
@@ -891,6 +905,8 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
                  * constant-written slot folds (enables binary-FP folds). */
                 const Node *wn = (n->in0 != WIRE_NONE) ? &g_cf.nodes[n->in0] : NULL;
                 flop_const[ws] = (wn && wn->op == OP_CONST) ? n->in0 : WIRE_NONE;
+                flop_val[ws]   = n->in0;
+                flop_val_pos[ws] = i;
             }
             /* Evict cached FFLOP_RD(ws) from VN so subsequent reads get a fresh wire ID */
             for (int v = 0; v < vn_cnt; ) {
@@ -1443,28 +1459,53 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
         }
 
         /* --- Fused Compare-and-Branch (BRZ / BRNZ of CMP / CMP_IMM / FCMP in same BB) --- */
-        if ((op == OP_BRZ || op == OP_BRNZ) && n->in0 != WIRE_NONE && n->in0 >= bb_start) {
+        if ((op == OP_BRZ || op == OP_BRNZ) && n->in0 != WIRE_NONE) {
+            uint16_t cw = n->in0;
+            bool invert = false;
+            /* Look through a slot written earlier in this BB: `t = cmp; ... if (t)`
+             * is the shape a boolean function's inlined return value takes. */
+            const Node *rd = &g_cf.nodes[cw];
+            /* Only a write from *before* this read may be forwarded: the read
+             * happened earlier in linear order and observed the old slot. */
+            if (rd->op == OP_FFLOP_RD && rd->imm >= 0 && rd->imm < MAX_LOCALS &&
+                flop_val[rd->imm] != WIRE_NONE && flop_val_pos[rd->imm] < cw)
+                cw = flop_val[rd->imm];
+            /* Strip boolean normalisation: (x != 0) is x, (x == 0) inverts. */
+            for (;;) {
+                const Node *bn = &g_cf.nodes[cw];
+                if (bn->op != OP_CMP_IMM || bn->imm != 0 ||
+                    (bn->aux != CC_NE && bn->aux != CC_EQ)) break;
+                if (bn->aux == CC_EQ) invert = !invert;
+                cw = bn->in0;
+            }
+            if (cw >= bb_start && cw != n->in0) {
+                n->in0 = cw;
+                if (invert) n->op = (n->op == OP_BRZ) ? OP_BRNZ : OP_BRZ;
+            }
+            op = n->op;
             Node *cn = &g_cf.nodes[n->in0];
-            if (cn->op == OP_CMP) {
-                n->op  = OP_BR_CMP;
-                n->aux = (op == OP_BRZ) ? invert_cc(cn->aux) : cn->aux;
-                n->in0 = cn->in0;
-                n->in1 = cn->in1;
-                op = n->op;
-            } else if (cn->op == OP_CMP_IMM && cn->imm >= 0 && cn->imm <= 61440) {
-                n->op   = OP_BR_CMP_IMM;
-                n->aux  = (op == OP_BRZ) ? invert_cc(cn->aux) : cn->aux;
-                n->in0  = cn->in0;
-                n->in1  = WIRE_NONE;
-                n->next = (uint16_t)cn->imm;
-                op = n->op;
-            } else if (cn->op == OP_FCMP) {
-                n->op    = OP_BR_FCMP;
-                n->aux   = (op == OP_BRZ) ? invert_cc(cn->aux) : cn->aux;
-                n->flags = (cn->flags & FLAG_F32);
-                n->in0   = cn->in0;
-                n->in1   = cn->in1;
-                op = n->op;
+            if (n->in0 >= bb_start) {
+                if (cn->op == OP_CMP) {
+                    n->op  = OP_BR_CMP;
+                    n->aux = (op == OP_BRZ) ? invert_cc(cn->aux) : cn->aux;
+                    n->in0 = cn->in0;
+                    n->in1 = cn->in1;
+                    op = n->op;
+                } else if (cn->op == OP_CMP_IMM && cn->imm >= 0 && cn->imm <= 61440) {
+                    n->op   = OP_BR_CMP_IMM;
+                    n->aux  = (op == OP_BRZ) ? invert_cc(cn->aux) : cn->aux;
+                    n->in0  = cn->in0;
+                    n->in1  = WIRE_NONE;
+                    n->next = (uint16_t)cn->imm;
+                    op = n->op;
+                } else if (cn->op == OP_FCMP) {
+                    n->op    = OP_BR_FCMP;
+                    n->aux   = (op == OP_BRZ) ? invert_cc(cn->aux) : cn->aux;
+                    n->flags = (cn->flags & FLAG_F32);
+                    n->in0   = cn->in0;
+                    n->in1   = cn->in1;
+                    op = n->op;
+                }
             }
         }
         /* Canonicalize (x == 0) / (x != 0) branch-compare-imm into OP_BRZ / OP_BRNZ (cbz / tbz) */
@@ -1596,14 +1637,39 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
         /* Same-BB Redundant Load Elimination (Load-CSE on folded & VN-canonicalized wires) */
         if (n->op == OP_MEM_LD && n->in0 != WIRE_NONE) {
             int hit = -1;
+            uint8_t hit_ext = 0;
             for (int c = 0; c < lc_cnt; c++) {
-                if (lc_base[c] == n->in0 && lc_idx[c] == n->in1 &&
-                    lc_imm[c] == n->imm && lc_aux[c] == n->aux) {
-                    hit = c; break;
+                if (!mem_base_same(lc_base[c], n->in0) || lc_idx[c] != n->in1 ||
+                    lc_imm[c] != n->imm) continue;
+                if (lc_aux[c] == n->aux) { hit = c; break; }
+                /* Sub-width forward: a narrower integer load that starts at the
+                 * same address reads the low bytes of the wider stored value
+                 * (little-endian targets).  Re-extend so the load keeps its own
+                 * signedness instead of inheriting the store's. */
+                uint8_t lk = MEM_AUX_KIND(n->aux), sk = MEM_AUX_KIND(lc_aux[c]);
+                if (lk > MEM_I64 || sk > MEM_I64) continue; /* integer accesses only */
+                if (cf_mem_width(lk) > cf_mem_width(sk)) continue;
+                switch (lk) {
+                case MEM_I8:  hit_ext = OP_SXTB; break;
+                case MEM_U8:  hit_ext = OP_UXTB; break;
+                case MEM_I16: hit_ext = OP_SXTH; break;
+                case MEM_U16: hit_ext = OP_UXTH; break;
+                case MEM_I32: hit_ext = OP_SXTW; break;
+                case MEM_U32: hit_ext = OP_UXTW; break;
+                default: continue;
                 }
+                hit = c; break;
             }
             if (hit >= 0) {
-                n->op  = OP_COPY;
+                if (hit_ext) {
+                    n->op    = hit_ext;
+                    n->flags = FLAG_PURE | ((hit_ext == OP_UXTB || hit_ext == OP_UXTH ||
+                                            hit_ext == OP_UXTW) ? FLAG_NONNEG : 0);
+                    n->aux   = 0;
+                    n->imm   = 0;
+                } else {
+                    n->op  = OP_COPY;
+                }
                 n->in0 = lc_wire[hit];
                 n->in1 = WIRE_NONE;
                 n->in2 = WIRE_NONE;
@@ -3530,6 +3596,164 @@ static DivMagic64 compute_sdiv_magic64(int64_t d) {
     res.shift = p - 64;
     res.add_n = (res.M < 0);
     return res;
+}
+
+/* ============================================================================
+ * Pass: Branch Sinking through Boolean MUX Trees
+ *
+ * A predicate inlined into an `if` leaves the branch testing a MUX tree of
+ * comparisons (`if (rect_contains_point(...))` is the Punity hot loop).  The
+ * tree computes a 0/1 value, which then costs a compare-against-zero and a
+ * branch.  When one MUX arm is the constant that makes the branch outcome
+ * known, the branch can be split into two branches on the selector and the
+ * other arm - no code duplication, no extra labels:
+ *     brz (s ? 0 : f)  ==  brnz s -> L ; brz f -> L
+ *     brz (s ? t : 0)  ==  brz  s -> L ; brz t -> L
+ *     brnz(s ? 1 : f)  ==  brnz s -> L ; brnz f -> L
+ *     brnz(s ? t : 1)  ==  brnz s -> L ; brnz t -> L
+ * Every emitted leaf branch is then fused into a compare-and-branch where the
+ * condition is a CMP / CMP_IMM / FCMP, exactly as the same expression written
+ * directly in an `if` would be.  Bounded in depth and node count so a huge
+ * boolean expression cannot explode the core.
+ * ========================================================================== */
+typedef struct {
+    uint32_t out_cnt;
+    bool     changed;
+} BrSinkCtx;
+
+static bool brs_is_const(uint16_t w, int64_t v) {
+    if (w == WIRE_NONE) return false;
+    const Node *n = &s_inl_buf[w];
+    return n->op == OP_CONST && g_cf.consts[n->imm] == v;
+}
+
+static void brs_branch(BrSinkCtx *ctx, uint8_t brop, uint16_t w, uint32_t target, int depth) {
+    if (depth <= 3 && w != WIRE_NONE) {
+        const Node *n = &s_inl_buf[w];
+        if (n->op == OP_MUX) {
+            /* OP_MUX layout: in0 = value when true, in1 = value when false,
+             * in2 = condition (see pass_if_convert's emitters). */
+            uint16_t t = n->in0, f = n->in1, sel = n->in2;
+            if (brop == OP_BRZ && brs_is_const(t, 0)) {
+                ctx->changed = true;
+                brs_branch(ctx, OP_BRNZ, sel, target, depth + 1);
+                brs_branch(ctx, OP_BRZ,  f,   target, depth + 1);
+                return;
+            }
+            if (brop == OP_BRZ && brs_is_const(f, 0)) {
+                ctx->changed = true;
+                brs_branch(ctx, OP_BRZ, sel, target, depth + 1);
+                brs_branch(ctx, OP_BRZ, t,   target, depth + 1);
+                return;
+            }
+            if (brop == OP_BRNZ && brs_is_const(t, 1)) {
+                ctx->changed = true;
+                brs_branch(ctx, OP_BRNZ, sel, target, depth + 1);
+                brs_branch(ctx, OP_BRNZ, f,   target, depth + 1);
+                return;
+            }
+            if (brop == OP_BRNZ && brs_is_const(f, 1)) {
+                ctx->changed = true;
+                brs_branch(ctx, OP_BRNZ, sel, target, depth + 1);
+                brs_branch(ctx, OP_BRNZ, t,   target, depth + 1);
+                return;
+            }
+        }
+    }
+
+    /* Strip boolean normalisation and fuse the leaf comparison. */
+    uint16_t cw = w;
+    bool invert = false;
+    for (;;) {
+        const Node *bn = &s_inl_buf[cw];
+        if (bn->op != OP_CMP_IMM || bn->imm != 0 ||
+            (bn->aux != CC_NE && bn->aux != CC_EQ)) break;
+        if (bn->aux == CC_EQ) invert = !invert;
+        cw = bn->in0;
+    }
+    uint8_t eff = brop;
+    if (invert) eff = (eff == OP_BRZ) ? OP_BRNZ : OP_BRZ;
+
+    const Node *cn = &s_inl_buf[cw];
+    if (cn->op == OP_CMP) {
+        ctx->changed = true;
+        inl_emit(&ctx->out_cnt, OP_BR_CMP, 0,
+                 (eff == OP_BRZ) ? invert_cc(cn->aux) : cn->aux,
+                 cn->in0, cn->in1, WIRE_NONE, 0);
+        return;
+    }
+    if (cn->op == OP_CMP_IMM && cn->imm >= 0 && cn->imm <= 61440) {
+        ctx->changed = true;
+        Node nd;
+        memset(&nd, 0, sizeof(nd));
+        nd.op = OP_BR_CMP_IMM;
+        nd.aux = (eff == OP_BRZ) ? invert_cc(cn->aux) : cn->aux;
+        nd.in0 = cn->in0;
+        nd.imm = (int32_t)target;
+        nd.next = (uint16_t)cn->imm;
+        nd.reg = REG_NONE;
+        s_inl_buf[ctx->out_cnt++] = nd;
+        return;
+    }
+    if (cn->op == OP_FCMP) {
+        ctx->changed = true;
+        Node nd;
+        memset(&nd, 0, sizeof(nd));
+        nd.op = OP_BR_FCMP;
+        nd.aux = (eff == OP_BRZ) ? invert_cc(cn->aux) : cn->aux;
+        nd.flags = (cn->flags & FLAG_F32);
+        nd.in0 = cn->in0;
+        nd.in1 = cn->in1;
+        nd.imm = (int32_t)target;
+        nd.reg = REG_NONE;
+        s_inl_buf[ctx->out_cnt++] = nd;
+        return;
+    }
+    if (cw != w) ctx->changed = true;
+    inl_emit(&ctx->out_cnt, eff, 0, 0, cw, WIRE_NONE, WIRE_NONE, (int32_t)target);
+}
+
+static bool pass_branch_sink(IPCore *core) {
+    if (g_cf.cli_flags & CLI_VERILOG) return false;
+    uint32_t start = core->start_node, end = core->end_node;
+    if (end <= start) return false;
+    if (end - start + 128 >= INLINE_BUF_CAP) return false;
+
+    BrSinkCtx ctx;
+    ctx.out_cnt = 0;
+    ctx.changed = false;
+    for (uint32_t i = start; i < end; i++) {
+        Node n = g_cf.nodes[i];
+        if (n.flags & FLAG_DEAD) { s_caller_map[i] = WIRE_NONE; continue; }
+        if (n.in0 != WIRE_NONE) n.in0 = s_caller_map[n.in0];
+        if (n.in1 != WIRE_NONE) n.in1 = s_caller_map[n.in1];
+        if (n.in2 != WIRE_NONE) n.in2 = s_caller_map[n.in2];
+        if ((n.op == OP_BRZ || n.op == OP_BRNZ) && n.in0 != WIRE_NONE &&
+            ctx.out_cnt + 16 < INLINE_BUF_CAP) {
+            brs_branch(&ctx, n.op, n.in0, (uint32_t)n.imm, 0);
+            s_caller_map[i] = WIRE_NONE;
+            continue;
+        }
+        n.reg = REG_NONE;
+        if (ctx.out_cnt >= INLINE_BUF_CAP) return false;
+        s_caller_map[i] = (uint16_t)ctx.out_cnt;
+        s_inl_buf[ctx.out_cnt++] = n;
+    }
+
+    if (!ctx.changed) return false;
+    if (g_cf.node_count + ctx.out_cnt >= MAX_NODES) return false;
+    uint32_t base = g_cf.node_count;
+    for (uint32_t k = 0; k < ctx.out_cnt; k++) {
+        Node cn = s_inl_buf[k];
+        if (cn.in0 != WIRE_NONE) cn.in0 = (uint16_t)(cn.in0 + base);
+        if (cn.in1 != WIRE_NONE) cn.in1 = (uint16_t)(cn.in1 + base);
+        if (cn.in2 != WIRE_NONE) cn.in2 = (uint16_t)(cn.in2 + base);
+        g_cf.nodes[base + k] = cn;
+    }
+    g_cf.node_count  = base + ctx.out_cnt;
+    core->start_node = base;
+    core->end_node   = base + ctx.out_cnt;
+    return true;
 }
 
 static bool pass_expand_const_div(IPCore *core) {
@@ -7276,6 +7500,10 @@ void cf_opt_netlist(void) {
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
         if (!cf_core_has_body(core) || core->label_addresses) continue;
+        if (pass_branch_sink(core)) {
+            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+            OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
+        }
         if (pass_loop_store_forward(core)) {
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }
