@@ -191,6 +191,11 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
     return first_artifact || link_flag || (output && (artifact || (jobs && files > 1)));
 }
 
+static enum {
+    OS_SEL_HOST, OS_SEL_LINUX, OS_SEL_MACOS,
+    OS_SEL_FREEBSD, OS_SEL_NETBSD, OS_SEL_OPENBSD, OS_SEL_ANDROID, OS_SEL_IOS
+} g_os_sel = OS_SEL_HOST;
+
 #ifdef CF_HOSTED_ARM64
 static int wait_for_tool(pid_t pid, const char *action) {
     int status;
@@ -426,11 +431,6 @@ static int write_par_runtime_c(const char *path, int max_threads) {
     }
     return 0;
 }
-
-static enum {
-    OS_SEL_HOST, OS_SEL_LINUX, OS_SEL_MACOS,
-    OS_SEL_FREEBSD, OS_SEL_NETBSD, OS_SEL_OPENBSD, OS_SEL_ANDROID, OS_SEL_IOS
-} g_os_sel = OS_SEL_HOST;
 
 static int write_hosted_object(const char *path) {
     FILE *out = fopen(path, "wb");
