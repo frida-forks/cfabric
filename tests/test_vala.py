@@ -165,6 +165,21 @@ int main () {
 }
 """
 
+ENUMS = """
+namespace Draw {
+    public enum Color { RED = 5, GREEN, BLUE }
+    [Flags]
+    public enum Mode { READ, WRITE = 8, RUN }
+}
+Draw.Color pick (Draw.Color c) { return c == Draw.Color.RED ? Draw.Color.BLUE : c; }
+int main () {
+    const Draw.Mode BOTH = Draw.Mode.WRITE | Draw.Mode.RUN;
+    Draw.Mode mode = BOTH & ~Draw.Mode.WRITE;
+    Draw.Color[] colors = {Draw.Color.RED, Draw.Color.GREEN};
+    return (int) mode + (int) pick (colors[0]) + (int) colors[1];
+}
+"""
+
 POSIX = r"""
 using Posix;
 
@@ -434,6 +449,8 @@ def main():
         expect(run(*posix_cli, delegates), code=42)
         closures = fixture(directory, "closures.vala", CLOSURES)
         expect(run(*posix_cli, closures), code=42)
+        enums = fixture(directory, "enums.vala", ENUMS)
+        expect(run(*posix_cli, enums), code=15)
         expect(run(*posix_cli, closures, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
         expect(run(*posix_cli, "--link", posix), "posix\n")
         expect(run(*posix_cli, ROOT / "examples/vala/posix.vala"), "hello from POSIX\n")

@@ -99,6 +99,7 @@ VType vala_type(VParser *p, bool required) {
     }
     CfStr space = {0};
     uint16_t base = builtin_type(name, space);
+    uint8_t enum_kind = 0;
     if (base == UINT16_MAX) {
         int record = vala_find_record(p, space, name);
         if (record < 0 && vala_kind(p) == '.' && p->unit->tokens[p->pos + 1].kind == V_ID) {
@@ -109,7 +110,10 @@ VType vala_type(VParser *p, bool required) {
             if (base == UINT16_MAX) record = vala_find_record(p, space, name);
         }
         if (record < 0 && vala_kind(p) == '<') record = vala_collection_type(p, space, name);
-        if (record >= 0) base = (uint16_t)(TY_STRUCT_BASE + record);
+        if (record >= 0) {
+            base = (uint16_t)(TY_STRUCT_BASE + record);
+            enum_kind = p->unit->records[record].enum_kind;
+        }
         else if (base == UINT16_MAX) {
             int delegate = find_delegate(p, space, name);
             if (delegate >= 0) base = (uint16_t)(V_DELEGATE_BASE + delegate);
@@ -121,6 +125,7 @@ VType vala_type(VParser *p, bool required) {
         return VT(UINT16_MAX);
     }
     VType type = VT(base);
+    type.enum_kind = enum_kind;
     while (vala_take(p, '*')) {
         if (type.stars == UINT8_MAX - 2) cf_die(vala_line(p), "Vala: too many pointer indirections");
         type.stars++;
@@ -435,6 +440,38 @@ static void declare_delegate(VParser *p, bool predeclare, VAttributes attr) {
     vala_expect(p, ';', "';' after delegate");
 }
 
+static void declare_enum_members(VParser *p, const VRecord *record) {
+    vala_expect(p, '{', "'{' after enum");
+    VType type = {.base = TY_STRUCT_BASE + p->record, .enum_kind = record->enum_kind};
+    int64_t next = 0;
+    unsigned flag = 0;
+    while (vala_kind(p) != '}') {
+        CfStr name = vala_name(p);
+        if (vala_find_constant(p, p->space, p->record, name))
+            cf_die(vala_line(p), "Vala: duplicate enum member '%.*s'", CF_STR_FMT(name));
+        int64_t bits;
+        if (vala_take(p, '=')) {
+            bits = vala_constant_expression(p, vala_enum_integer(type)).bits;
+        } else if (type.enum_kind == 2) {
+            if (flag == 32) cf_die(vala_line(p), "Vala: too many implicit flag values");
+            bits = UINT32_C(1) << flag++;
+        } else {
+            if (next > INT32_MAX) cf_die(vala_line(p), "Vala: enum value exceeds int range");
+            bits = next;
+        }
+        next = bits + 1;
+        VUnit *u = p->unit;
+        u->constants = vala_grow(u->constants, &u->constant_capacity, sizeof(*u->constants),
+                                 u->constant_count + 1);
+        u->constants[u->constant_count++] = (VConstantDecl){
+            .name = name, .space = p->space, .record = p->record,
+            .value = {.type = type, .bits = bits},
+        };
+        if (!vala_take(p, ',')) break;
+    }
+    vala_expect(p, '}', "'}' after enumerators");
+}
+
 static void declarations(VParser *p, bool predeclare) {
     while (vala_kind(p) != V_EOF && vala_kind(p) != '}') {
         if (vala_take(p, ';')) continue;
@@ -465,7 +502,9 @@ static void declarations(VParser *p, bool predeclare) {
             continue;
         }
         bool class_type = vala_take_word(p, CF_STR_LIT("class"));
-        if (class_type || vala_take_word(p, CF_STR_LIT("struct"))) {
+        bool enum_type = !class_type && vala_take_word(p, CF_STR_LIT("enum"));
+        if (attr.flags && !enum_type) cf_die(vala_line(p), "Vala: Flags attribute requires an enum");
+        if (class_type || enum_type || vala_take_word(p, CF_STR_LIT("struct"))) {
             CfStr name = vala_name(p);
             bool foreign = (mods & MOD_EXTERN) != 0;
             if (foreign && !attr.compact)
@@ -481,7 +520,8 @@ static void declarations(VParser *p, bool predeclare) {
                 if (p->unit->record_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many types");
                 p->unit->records[p->unit->record_count++] = (VRecord){.name = name, .space = p->space,
                     .is_class = class_type, .compact = attr.compact, .opaque = attr.opaque,
-                    .foreign = foreign, .defined = foreign, .cprefix = attr.cprefix,
+                    .foreign = foreign, .defined = foreign || enum_type, .cprefix = attr.cprefix,
+                    .enum_kind = enum_type ? attr.flags ? 2 : 1 : 0,
                     .ref_function = attr.ref_function, .unref_function = attr.unref_function,
                     .dup_function = attr.dup_function, .free_function = attr.free_function,
                     .ref_function_void = attr.ref_function_void,
@@ -492,9 +532,12 @@ static void declarations(VParser *p, bool predeclare) {
                 p->record = (uint16_t)id;
                 VRecord *record = &p->unit->records[id];
                 record->first_field = (uint32_t)p->unit->field_count;
-                vala_expect(p, '{', "'{'");
-                while (vala_kind(p) != '}' && vala_kind(p) != V_EOF) declare_member(p, record);
-                vala_expect(p, '}', "'}' after members");
+                if (enum_type) declare_enum_members(p, record);
+                else {
+                    vala_expect(p, '{', "'{'");
+                    while (vala_kind(p) != '}' && vala_kind(p) != V_EOF) declare_member(p, record);
+                    vala_expect(p, '}', "'}' after members");
+                }
                 p->record = V_NO_RECORD;
             }
             continue;
@@ -1068,7 +1111,7 @@ static void lower_function(VParser *p, VFunction *fn) {
             binding->value = storage;
         } else if (value.managed_string) {
             vala_assign(p, value, value, true);
-        } else if (vala_is_numeric(value.type) && !vala_flags(value.type) &&
+        } else if ((vala_is_numeric(value.type) || vala_is_enum(value.type)) && !vala_flags(value.type) &&
                    vala_size(p, value.type) < 8) {
             VExpr raw = vala_value(VT(TY_I64), vala_rvalue(p, value).wire);
             vala_assign(p, value, vala_convert(p, raw, value.type, true), true);

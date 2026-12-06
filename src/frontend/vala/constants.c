@@ -35,7 +35,7 @@ VConstant vala_constant_expression(VParser *p, VType type) {
     p->constant_context = true;
     VExpr value = vala_rvalue(p, vala_expr(p));
     if (type.base == UINT16_MAX) type = value.type;
-    if (!vala_is_numeric(type) && !vala_types_equal(type, VT(TY_BOOL)) &&
+    if (!vala_is_numeric(type) && !vala_is_enum(type) && !vala_types_equal(type, VT(TY_BOOL)) &&
         !vala_types_equal(type, VT(V_STRING)))
         cf_die(vala_line(p), "Vala: constants require a numeric, bool, or string type");
     VExpr converted = vala_convert(p, value, type, false);

@@ -402,6 +402,11 @@ static VExpr unary(VParser *p) {
             return value;
         }
         if (op == '!') return vala_value(VT(TY_BOOL), vala_op(p, OP_LNOT, vala_bool(p, value), V_NONE));
+        if (op == '~' && vala_is_enum(value.type) && value.type.enum_kind == 2) {
+            VExpr bits = vala_rvalue(p, value);
+            uint16_t wire = vala_op(p, OP_BITNOT, bits.wire, V_NONE);
+            return vala_convert(p, vala_value(VT(TY_U64), wire), value.type, true);
+        }
         if (!vala_is_numeric(value.type) || (op == '~' && vala_flags(value.type)))
             cf_die(vala_line(p), "Vala: invalid operand to unary '%c'", op);
         value = vala_rvalue(p, value);
@@ -461,6 +466,17 @@ static VExpr binary(VParser *p, int op, VExpr left, VExpr right) {
     left = vala_rvalue(p, left);
     right = vala_rvalue(p, right);
     bool equality = op == V_EQ || op == V_NE;
+    if (vala_is_enum(left.type) || vala_is_enum(right.type)) {
+        VType enumeration = left.type;
+        bool flags = enumeration.enum_kind == 2 && (op == '&' || op == '|' || op == '^');
+        if (!vala_types_equal(left.type, right.type) ||
+            !(flags || equality || op == '<' || op == '>' || op == V_LE || op == V_GE))
+            cf_die(vala_line(p), "Vala: operator requires compatible enum operands");
+        left.type = right.type = vala_enum_integer(enumeration);
+        VExpr result = binary(p, op, left, right);
+        if (flags) result.type = enumeration;
+        return result;
+    }
     if (p->constant_context && (equality || op == '+') &&
         vala_types_equal(left.type, VT(V_STRING)) && vala_types_equal(right.type, VT(V_STRING)))
         return vala_fold_string(p, op, left, right);

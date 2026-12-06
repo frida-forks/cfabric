@@ -57,15 +57,17 @@ VAttributes vala_attributes(VParser *p) {
     while (vala_take(p, '[')) {
         CfStr name = vala_name(p);
         bool compact = cf_str_eq(name, CF_STR_LIT("Compact"));
-        if (!compact && !cf_str_eq(name, CF_STR_LIT("CCode")))
+        bool flags = cf_str_eq(name, CF_STR_LIT("Flags"));
+        if (!compact && !flags && !cf_str_eq(name, CF_STR_LIT("CCode")))
             cf_die(vala_line(p), "Vala: unsupported attribute '%.*s'", CF_STR_FMT(name));
         attr.compact |= compact;
+        attr.flags |= flags;
         if (vala_take(p, '(') && !vala_take(p, ')')) {
             do {
                 CfStr key = vala_name(p);
                 vala_expect(p, '=', "'=' in attribute");
-                if (!compact) ccode_option(p, &attr, key);
-                else if (cf_str_eq(key, CF_STR_LIT("opaque"))) attr.opaque = boolean(p);
+                if (!compact && !flags) ccode_option(p, &attr, key);
+                else if (compact && cf_str_eq(key, CF_STR_LIT("opaque"))) attr.opaque = boolean(p);
                 else cf_die(vala_line(p), "Vala: unsupported Compact option '%.*s'", CF_STR_FMT(key));
             } while (vala_take(p, ','));
             vala_expect(p, ')', "')' after attribute options");

@@ -31,6 +31,7 @@ typedef struct {
     uint16_t base;
     uint8_t stars;
     bool array, unowned;
+    uint8_t enum_kind;
 } VType;
 
 #define VT(base_type) ((VType){.base = (base_type)})
@@ -71,6 +72,7 @@ typedef struct {
     const char *void_signal;
     VType key_type, element_type;
     enum VCollection collection;
+    uint8_t enum_kind;
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
 } VRecord;
 
@@ -105,7 +107,7 @@ typedef struct {
 typedef struct {
     CfStr cname, cprefix, ref_function, unref_function, dup_function, free_function;
     double length_pos;
-    bool compact, opaque, no_length, length_pos_set, receiver_last, ref_function_void, no_target;
+    bool compact, opaque, no_length, length_pos_set, receiver_last, ref_function_void, no_target, flags;
 } VAttributes;
 
 typedef struct {
@@ -307,6 +309,13 @@ static inline bool vala_posix_profile(void) { return g_cf.vala_profile == CF_VAL
 static inline bool vala_is_delegate(VType type) {
     return type.base >= V_DELEGATE_BASE && type.base < V_DELEGATE_BASE + MAX_STRUCTS &&
            !type.array && !type.stars;
+}
+static inline bool vala_is_enum(VType type) {
+    return type.enum_kind && !type.stars && !type.array;
+}
+
+static inline VType vala_enum_integer(VType type) {
+    return VT(type.enum_kind == 2 ? TY_U32 : TY_I32);
 }
 static inline void vala_require_runtime(VParser *p) {
     if (p->constant_context) cf_die(vala_line(p), "Vala: expected a constant expression");

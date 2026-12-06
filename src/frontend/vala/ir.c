@@ -30,7 +30,7 @@ bool vala_owns_string(VType type) {
 }
 
 bool vala_is_struct(VParser *p, VType type) {
-    return !type.stars && !type.array && type.base >= TY_STRUCT_BASE &&
+    return !type.stars && !type.array && !type.enum_kind && type.base >= TY_STRUCT_BASE &&
            type.base < TY_STRUCT_BASE + p->unit->record_count &&
            !p->unit->records[type.base - TY_STRUCT_BASE].is_class;
 }
@@ -71,7 +71,7 @@ bool vala_is_subtype(VParser *p, VType type, VType parent) {
 }
 
 bool vala_is_pointer(VType type) {
-    return type.stars || type.array || type.base >= TY_STRUCT_BASE;
+    return type.stars || type.array || (type.base >= TY_STRUCT_BASE && !type.enum_kind);
 }
 
 bool vala_is_numeric(VType type) {
@@ -80,7 +80,9 @@ bool vala_is_numeric(VType type) {
 
 CType vala_abi_type(VType type) {
     CType abi = {.base = type.base, .ptr_depth = type.stars + type.array};
-    if (type.base == V_STRING) {
+    if (type.enum_kind) {
+        abi.base = vala_enum_integer(type).base;
+    } else if (type.base == V_STRING) {
         abi.base = TY_I8;
         abi.ptr_depth++;
     } else if (type.base >= TY_STRUCT_BASE) {
@@ -108,6 +110,7 @@ uint8_t vala_flags(VType type) {
 
 static uint8_t mem_kind(VType type) {
     if (vala_is_pointer(type)) return cf_ptr_size() == 4 ? MEM_U32 : MEM_I64;
+    if (type.enum_kind) return type.enum_kind == 2 ? MEM_U32 : MEM_I32;
     static const uint8_t kinds[] = {
         [TY_BOOL] = MEM_U8, [TY_I8] = MEM_I8, [TY_U8] = MEM_U8,
         [TY_I16] = MEM_I16, [TY_U16] = MEM_U16, [TY_I32] = MEM_I32,
@@ -196,6 +199,15 @@ VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
 
     if (explicit_cast && vala_types_equal(from, VT(TY_BOOL)) && vala_is_numeric(type))
         from = VT(TY_I32);
+    if (explicit_cast && vala_is_enum(from) && vala_is_numeric(type)) {
+        value.type = vala_enum_integer(from);
+        return vala_convert(p, value, type, true);
+    }
+    if (explicit_cast && vala_is_enum(type) && vala_is_numeric(from)) {
+        value = vala_convert(p, value, vala_enum_integer(type), true);
+        value.type = type;
+        return value;
+    }
     if (vala_is_numeric(from) && vala_is_numeric(type)) {
         uint8_t src_flags = vala_flags(from), dst_flags = vala_flags(type);
         uint16_t wire = value.wire;
@@ -343,6 +355,7 @@ static uint16_t call(VParser *p, uint8_t op, int id, VType result,
     uint16_t wire = vala_node(p, op, vala_flags(result), count, callee, V_NONE, V_NONE, id);
     g_cf.nodes[wire].next = count - fixed;
     if (vala_is_numeric(result) && !vala_flags(result)) return integer_width(p, wire, result);
+    if (vala_is_enum(result)) return integer_width(p, wire, vala_enum_integer(result));
     if (vala_types_equal(result, VT(TY_BOOL)))
         return vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE,
                          integer_width(p, wire, VT(TY_I32)), vala_int(p, 0), V_NONE, 0);

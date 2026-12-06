@@ -29,6 +29,10 @@ at file or namespace scope, or on a struct or class. The frontend evaluates
 initializers during compilation. Constants can reference other constants and
 provide an array size, such as `new int[ROWS * COLUMNS]`.
 
+Enums support scoped member names, explicit values, casts to and from
+integers, and comparisons between values of the same type. A `[Flags]`
+enum also supports bitwise combination and complement.
+
 ## Struct methods and classes
 
     struct Point {
