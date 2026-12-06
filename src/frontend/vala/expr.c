@@ -636,6 +636,10 @@ static VExpr expression(VParser *p, int minimum) {
 
 VExpr vala_expr(VParser *p) { return expression(p, 1); }
 
+uint16_t vala_equal(VParser *p, VExpr a, VExpr b) {
+    return binary(p, V_EQ, a, b).wire;
+}
+
 VExpr vala_expected_expr(VParser *p, VType type) {
     VType saved = p->expected;
     p->expected = type;

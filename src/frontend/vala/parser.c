@@ -976,6 +976,93 @@ static void emit_return(VParser *p, VExpr value) {
     vala_node(p, OP_RET, vala_flags(value.type), 0, value.wire, V_NONE, V_NONE, 0);
 }
 
+static bool switch_label(VParser *p) {
+    return vala_at_word(p, CF_STR_LIT("case")) || vala_at_word(p, CF_STR_LIT("default"));
+}
+
+static bool identical_case(VConstant a, VConstant b) {
+    if (a.string_literal != b.string_literal) return false;
+    if (a.string_literal) return !strcmp(g_cf.str_pool + a.bits, g_cf.str_pool + b.bits);
+    return a.bits == b.bits;
+}
+
+static bool switch_statement(VParser *p) {
+    vala_expect(p, '(', "'(' after switch");
+    VExpr value = vala_rvalue(p, vala_expr(p));
+    vala_expect(p, ')', "')' after switch value");
+    bool string = vala_types_equal(value.type, VT(V_STRING));
+    if (!string && !vala_is_enum(value.type) && (!vala_is_numeric(value.type) || vala_flags(value.type)))
+        cf_die(vala_line(p), "Vala: switch requires an integer, enum, or string");
+
+    uint16_t before = p->local_count, outer = p->scope;
+    p->scope = before;
+    if (string && (value.owned_reference || value.managed_string)) {
+        VExpr owner = {.type = value.type, .place = V_SLOT, .wire = vala_slot(p, value.type),
+                       .managed_string = true};
+        vala_assign(p, owner, value, true);
+        local(p, (CfStr){0}, owner, true);
+        value = vala_rvalue(p, owner);
+    }
+
+    bool reaches_end = false;
+    uint32_t dispatch = cf_new_label(vala_line(p)), end = cf_new_label(vala_line(p));
+    uint32_t fallback = end, cases = UINT32_MAX;
+    VLoop scope = {.parent = p->loop, .locals = p->local_count, .next = UINT32_MAX,
+                   .end = end, .has_break = &reaches_end};
+    p->loop = &scope;
+    vala_branch(p, OP_JMP, V_NONE, dispatch);
+    vala_expect(p, '{', "'{' after switch");
+    while (vala_kind(p) != '}') {
+        if (!switch_label(p)) cf_die(vala_line(p), "Vala: expected case or default");
+        uint32_t body = cf_new_label(vala_line(p));
+        do {
+            if (vala_take_word(p, CF_STR_LIT("case"))) {
+                VConstant match = vala_constant_expression(p, value.type);
+                VUnit *u = p->unit;
+                for (uint32_t i = cases; i != UINT32_MAX; i = u->cases[i].next) {
+                    if (identical_case(match, u->cases[i].value))
+                        cf_die(vala_line(p), "Vala: duplicate switch case");
+                }
+                u->cases = vala_grow(u->cases, &u->case_capacity, sizeof(*u->cases), u->case_count + 1);
+                u->cases[u->case_count] = (VCase){.value = match, .label = body, .next = cases};
+                cases = (uint32_t)u->case_count++;
+            } else {
+                p->pos++;
+                if (fallback != end) cf_die(vala_line(p), "Vala: duplicate switch default");
+                fallback = body;
+            }
+            vala_expect(p, ':', "':' after switch label");
+        } while (switch_label(p));
+        vala_branch(p, OP_LABEL, V_NONE, body);
+        p->scope = p->local_count;
+        bool flows = true;
+        while (vala_kind(p) != '}' && !switch_label(p)) {
+            if (vala_kind(p) == V_EOF) cf_die(vala_line(p), "Vala: unterminated switch");
+            flows = statement(p) && flows;
+        }
+        if (flows) {
+            reaches_end = true;
+            release_locals(p, scope.locals);
+            vala_branch(p, OP_JMP, V_NONE, end);
+        }
+        p->local_count = scope.locals;
+    }
+    p->pos++;
+    p->loop = scope.parent;
+    vala_branch(p, OP_LABEL, V_NONE, dispatch);
+    for (uint32_t i = cases; i != UINT32_MAX; i = p->unit->cases[i].next) {
+        VCase item = p->unit->cases[i];
+        uint16_t matches = vala_equal(p, value, vala_constant(p, item.value));
+        vala_branch(p, OP_BRNZ, matches, item.label);
+    }
+    vala_branch(p, OP_JMP, V_NONE, fallback);
+    vala_branch(p, OP_LABEL, V_NONE, end);
+    release_locals(p, before);
+    p->local_count = before;
+    p->scope = outer;
+    return reaches_end || fallback == end;
+}
+
 static bool statement_inner(VParser *p) {
     if (vala_kind(p) == '{') {
         uint16_t before = p->local_count, outer = p->scope;
@@ -1037,12 +1124,16 @@ static bool statement_inner(VParser *p) {
         foreach_statement(p);
         return true;
     }
+    if (vala_take_word(p, CF_STR_LIT("switch"))) return switch_statement(p);
     bool stop = vala_take_word(p, CF_STR_LIT("break"));
     if (stop || vala_take_word(p, CF_STR_LIT("continue"))) {
-        if (!p->loop) cf_die(vala_line(p), "Vala: loop control outside a loop");
+        const VLoop *scope = p->loop;
+        while (scope && !stop && scope->next == UINT32_MAX) scope = scope->parent;
+        if (!scope) cf_die(vala_line(p), "Vala: loop control outside a loop or switch");
         vala_expect(p, ';', "';' after loop control");
-        release_locals(p, p->loop->locals);
-        vala_branch(p, OP_JMP, V_NONE, stop ? p->loop->end : p->loop->next);
+        if (stop && scope->has_break) *scope->has_break = true;
+        release_locals(p, scope->locals);
+        vala_branch(p, OP_JMP, V_NONE, stop ? scope->end : scope->next);
         return false;
     }
     if (!declaration(p)) vala_discard(p, vala_expr(p));
@@ -1431,6 +1522,7 @@ void vala_compile_pipeline(const char *source) {
     g_cf.str_used = 0;
     unit.param_count = unit.field_count = unit.function_count = unit.record_count = unit.import_count = 0;
     unit.constant_count = 0;
+    unit.case_count = 0;
     unit.delegate_count = 0;
     unit.retain_core = -1;
     unit.closure_release_core = -1;

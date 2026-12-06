@@ -45,6 +45,11 @@ typedef struct {
 } VConstant;
 
 typedef struct {
+    VConstant value;
+    uint32_t label, next;
+} VCase;
+
+typedef struct {
     CfStr name, space;
     VConstant value;
     uint32_t initializer;
@@ -135,6 +140,8 @@ typedef struct {
     size_t field_count, field_capacity;
     VConstantDecl *constants;
     size_t constant_count, constant_capacity;
+    VCase *cases;
+    size_t case_count, case_capacity;
     VRecord records[MAX_STRUCTS];
     VFunction functions[MAX_CORES];
     VDelegate delegates[MAX_STRUCTS];
@@ -172,6 +179,7 @@ typedef struct VLoop {
     const struct VLoop *parent;
     uint32_t next, end;
     uint16_t locals;
+    bool *has_break;
 } VLoop;
 
 typedef struct {
@@ -219,6 +227,7 @@ int vala_find_record(const VParser *p, CfStr space, CfStr name);
 VField *vala_field(VParser *p, uint16_t record, CfStr name);
 VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor);
 VExpr vala_expr(VParser *p);
+uint16_t vala_equal(VParser *p, VExpr a, VExpr b);
 VExpr vala_expected_expr(VParser *p, VType type);
 VExpr vala_lambda(VParser *p, VType type);
 VExpr vala_delegate_function(VParser *p, VFunction *function, VType type);

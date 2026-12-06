@@ -34,6 +34,8 @@ integers, and comparisons between values of the same type. A `[Flags]`
 enum also supports bitwise combination and complement.
 Functions, methods, and constructors can declare default arguments.
 Omitted expressions are evaluated at the call in the declaration's scope.
+Switch statements work with integer, enum, and string values, with
+compile-time case values and grouped labels.
 
 ## Struct methods and classes
 

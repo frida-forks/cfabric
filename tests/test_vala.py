@@ -194,6 +194,31 @@ int main () {
 }
 """
 
+SWITCHES = """
+enum Color { RED, BLUE }
+int select (Color c) {
+    switch (c) {
+    case Color.RED: return 7;
+    default: return 3;
+    }
+}
+int main () {
+    int total = 0;
+    for (int i = 0; i < 4; i++) {
+        switch (i) {
+        case 0: continue;
+        case 1:
+        case 2: total += 10; break;
+        default: total += 5; break;
+        }
+    }
+    switch ("%s".printf ("green")) {
+    case "green": return total + select (Color.RED) + 10;
+    default: return 1;
+    }
+}
+"""
+
 POSIX = r"""
 using Posix;
 
@@ -467,6 +492,8 @@ def main():
         expect(run(*posix_cli, enums), code=15)
         defaults = fixture(directory, "defaults.vala", DEFAULTS)
         expect(run(*posix_cli, defaults), code=42)
+        switches = fixture(directory, "switches.vala", SWITCHES)
+        expect(run(*posix_cli, switches), code=42)
         expect(run(*posix_cli, closures, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
         expect(run(*posix_cli, "--link", posix), "posix\n")
         expect(run(*posix_cli, ROOT / "examples/vala/posix.vala"), "hello from POSIX\n")
@@ -511,6 +538,7 @@ def main():
             ('const uint8 N = 300;', "constant is out of range"),
             ('#if GOBJECT\nvoid main () {}', "missing #endif"),
             ('#else\nvoid main () {}', "no matching #if"),
+            ('void main () { switch (1) { case 1: break; case 1: break; } }', "duplicate switch case"),
             ('[Compact] class Counter { private int n; }', "private compact fields"),
             ('[Compact] class Counter {} void main () { var a = new Counter (); var b = a; }',
              "use unowned to borrow a compact class"),
