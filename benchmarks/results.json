@@ -1,0 +1,101 @@
+{
+  "environment": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu_brand": "Apple M1",
+    "cpu_cores": 8,
+    "tools": {
+      "cfabric": "cfabric 1.0.0 (ARM64)",
+      "clang": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+      "gcc": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+      "tcc": null,
+      "verilator": "Verilator 5.054 2026-11-01 rev vUNKNOWN-built20261101",
+      "yosys": null
+    }
+  },
+  "startup_ms": 8.903,
+  "workloads": {
+    "loop_licm_dsp": {
+      "cfabric_O0": {
+        "compile_ms": 79.861,
+        "exec_ms": 19.659,
+        "exe_bytes": 33432
+      },
+      "cfabric_O2": {
+        "compile_ms": 78.267,
+        "exec_ms": 13.421,
+        "exe_bytes": 33432
+      },
+      "clang_O2": {
+        "compile_ms": 114.437,
+        "exec_ms": 9.693,
+        "exe_bytes": 33448
+      },
+      "gcc_O2": {
+        "compile_ms": 121.258,
+        "exec_ms": 11.661,
+        "exe_bytes": 33448
+      }
+    },
+    "prime_sieve": {
+      "cfabric_O0": {
+        "compile_ms": 74.339,
+        "exec_ms": 8.276,
+        "exe_bytes": 33432
+      },
+      "cfabric_O2": {
+        "compile_ms": 76.132,
+        "exec_ms": 4.78,
+        "exe_bytes": 33432
+      },
+      "clang_O2": {
+        "compile_ms": 121.119,
+        "exec_ms": 23.763,
+        "exe_bytes": 33512
+      },
+      "gcc_O2": {
+        "compile_ms": 126.651,
+        "exec_ms": 9.237,
+        "exe_bytes": 33504
+      }
+    },
+    "matrix_mul_int": {
+      "cfabric_O0": {
+        "compile_ms": 73.017,
+        "exec_ms": 8.586,
+        "exe_bytes": 33432
+      },
+      "cfabric_O2": {
+        "compile_ms": 96.285,
+        "exec_ms": 5.269,
+        "exe_bytes": 33432
+      },
+      "clang_O2": {
+        "compile_ms": 130.716,
+        "exec_ms": 8.591,
+        "exe_bytes": 33512
+      },
+      "gcc_O2": {
+        "compile_ms": 163.939,
+        "exec_ms": 8.211,
+        "exe_bytes": 33512
+      }
+    }
+  },
+  "verilog": {
+    "fir_4tap": {
+      "gen_ms": 8.935,
+      "bytes": 5053,
+      "lines": 183,
+      "verilator_lint_ok": false,
+      "fpga_synthesis": "yosys_not_installed"
+    },
+    "gcd_iter": {
+      "gen_ms": 7.229,
+      "bytes": 5833,
+      "lines": 207,
+      "verilator_lint_ok": false,
+      "fpga_synthesis": "yosys_not_installed"
+    }
+  }
+}
