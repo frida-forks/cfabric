@@ -102,7 +102,7 @@ typedef struct {
     CfStr name, space;
     VType result;
     uint32_t params, body, captures, specialization, interface_table;
-    uint16_t record, core, virtual_slot, interface_implementation;
+    uint16_t record, core, virtual_slot, interface_implementation, interface_thunk;
     uint8_t count;
     uint16_t capture_count;
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
@@ -157,6 +157,10 @@ typedef struct {
 } VBindingSource;
 
 typedef struct {
+    uint16_t record, init_core;
+} VInterface;
+
+typedef struct {
     VToken *tokens;
     size_t token_count, token_capacity;
     VBindingSource *sources;
@@ -165,7 +169,7 @@ typedef struct {
     size_t param_count, param_capacity;
     VField *fields;
     size_t field_count, field_capacity;
-    uint16_t *interfaces;
+    VInterface *interfaces;
     size_t interface_count, interface_capacity;
     VConstantDecl *constants;
     size_t constant_count, constant_capacity;
@@ -325,6 +329,7 @@ void vala_emit_gobjects(VParser *p);
 VExpr vala_new_gobject(VParser *p, VType type);
 uint16_t vala_gobject_field_address(VParser *p, const VRecord *record, uint16_t receiver);
 uint16_t vala_gobject_virtual_address(VParser *p, const VRecord *record, uint16_t klass, uint16_t slot);
+uint16_t vala_gobject_interface_target(VParser *p, const VFunction *method, uint16_t klass);
 uint16_t vala_allocate(VParser *p, uint32_t size);
 void vala_free(VParser *p, uint16_t pointer);
 void vala_abort_unless(VParser *p, uint16_t condition);
@@ -350,6 +355,7 @@ uint32_t vala_class_header(void);
 void vala_resolve_dispatch(VParser *p);
 uint16_t vala_class_table(VParser *p, uint16_t record);
 uint16_t vala_virtual_target(VParser *p, const VFunction *function, uint16_t receiver);
+const VFunction *vala_interface_implementation(VParser *p, uint16_t record, const VFunction *method);
 uint16_t vala_type_test(VParser *p, VExpr value, VType target);
 VExpr vala_safe_cast(VParser *p, VExpr value, VType target);
 void vala_emit_dispatch_tables(VParser *p);

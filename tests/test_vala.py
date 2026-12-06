@@ -205,6 +205,36 @@ int main () {
 }
 """
 
+GOBJECT_INTERFACES = """
+interface NativeReadable : GLib.Object {
+    public abstract int read ();
+    public virtual double scale (double value) { return value * 2; }
+}
+
+interface NativeReader : NativeReadable {
+    public int doubled () { return (int) scale ((double) read ()); }
+}
+
+abstract class NativeReaderBase : GLib.Object, NativeReader, NativeReadable {
+    public abstract int read ();
+    public virtual double scale (double value) { return value; }
+}
+
+class NativeReaderDerived : NativeReaderBase {
+    public override int read () { return 21; }
+    public override double scale (double value) { return base.scale (value) * 2; }
+}
+
+int calculate (GLib.Object object) {
+    var readable = object as NativeReader;
+    if (readable == null || !(object is NativeReadable) ||
+        !typeof (NativeReaderDerived).is_a (typeof (NativeReadable))) return 1;
+    return readable.doubled ();
+}
+
+int main () { return calculate (new NativeReaderDerived ()); }
+"""
+
 DYNAMIC_ARRAYS = r"""
 int main (string[] args) {
     int[] original = new int[args.length + 2];
@@ -1029,6 +1059,9 @@ def main():
             gobject_output = "DerivedCounter\nchild:12\nparent:live 42\n"
             expect(run(CFABRIC, gobject, env=env), gobject_output, code=42)
             expect(run(CFABRIC, gobject, env={**env, "CF_NO_OPT": "1"}), gobject_output, code=42)
+            ginterfaces = fixture(directory, "ginterfaces.vala", GOBJECT_INTERFACES)
+            expect(run(CFABRIC, ginterfaces, env=env), code=42)
+            expect(run(CFABRIC, ginterfaces, env={**env, "CF_NO_OPT": "1"}), code=42)
             hashtable = fixture(directory, "hash.vala", GLIB_HASH)
             expect(run(CFABRIC, hashtable, env=env), "value=42 -17 1 0\n")
             sequences = fixture(directory, "sequences.vala", GLIB_SEQUENCES)
@@ -1045,6 +1078,8 @@ def main():
                 expect(run(exe), "gchararray GObject 1\n")
                 expect(run(CFABRIC, "-o", exe, gobject))
                 expect(run(exe), gobject_output, code=42)
+                expect(run(CFABRIC, "-o", exe, ginterfaces))
+                expect(run(exe), code=42)
                 expect(run(CFABRIC, "-o", exe, hashtable))
                 expect(run(exe), "value=42 -17 1 0\n")
                 expect(run(CFABRIC, "-o", exe, sequences))

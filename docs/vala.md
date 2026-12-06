@@ -99,6 +99,8 @@ or null. These operators work on source classes and imported GObject types.
 Classes derived from `GLib.Object` or a supported imported GObject class
 register a native GType. They use the actual parent layout, private instance
 storage, GObject reference operations, and native virtual method slots.
+Interfaces with a GObject prerequisite register with GType as well. Their
+prerequisites and method tables are visible to native GObject callers.
 
 `[Compact]` classes have a native field layout without a reference count
 header. An owning local releases the instance at scope exit, while an

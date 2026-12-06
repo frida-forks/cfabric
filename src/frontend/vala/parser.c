@@ -87,7 +87,7 @@ VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, b
     for (; record != V_NO_RECORD; record = p->unit->records[record].parent) {
         const VRecord *type = &p->unit->records[record];
         for (uint16_t i = 0; i < type->interface_count; i++) {
-            uint16_t iface = p->unit->interfaces[type->first_interface + i];
+            uint16_t iface = p->unit->interfaces[type->first_interface + i].record;
             VFunction *candidate = vala_function(p, iface, (CfStr){0}, name, false);
             if (found && candidate && found != candidate)
                 cf_die(vala_line(p), "Vala: ambiguous interface method '%.*s'", CF_STR_FMT(name));
@@ -396,10 +396,6 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
         if (abi_count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
         types[abi_count++] = vala_abi_type(VP(TY_I32));
     }
-    if (fn->abstract) {
-        vala_expect(p, ';', "';' after abstract method");
-        return;
-    }
     if (external) {
         char cname[CF_IDENT_SIZE];
         CfStr prefix = record && record->cprefix.len ? record->cprefix : p->native_prefix;
@@ -441,12 +437,16 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
     cf_reset_core(core);
     set_core_name(p, core, fn);
     if (attr.cname.len && !fn->entry) vala_symbol(p, core->name, attr.cname);
-    core->is_defined = true;
+    core->is_defined = !fn->abstract;
     core->is_static = !fn->entry && ((record && !attr.cname.len) || fn->private);
     core->ret_type = vala_abi_type(fn->entry ? VT(TY_I32) : vala_is_struct(p, result) ? VT(TY_VOID) : result);
     core->num_params = abi_count;
     core->param_offset = cf_reserve_param_types(abi_count);
     if (abi_count) memcpy(g_cf.param_types + core->param_offset, types, abi_count * sizeof(*types));
+    if (fn->abstract) {
+        vala_expect(p, ';', "';' after abstract method");
+        return;
+    }
     fn->body = p->pos;
     skip_block(p);
 }
@@ -877,11 +877,11 @@ static void declarations(VParser *p, bool predeclare) {
                         cf_die(vala_line(p), "Vala: compact classes can only inherit from compact classes");
                     if (parent->interface) {
                         for (uint16_t i = 0; i < record->interface_count; i++)
-                            if (p->unit->interfaces[record->first_interface + i] == parent_id)
+                            if (p->unit->interfaces[record->first_interface + i].record == parent_id)
                                 cf_die(vala_line(p), "Vala: duplicate interface '%.*s'", CF_STR_FMT(parent->name));
                         p->unit->interfaces = vala_grow(p->unit->interfaces, &p->unit->interface_capacity,
                             sizeof(*p->unit->interfaces), p->unit->interface_count + 1);
-                        p->unit->interfaces[p->unit->interface_count++] = parent_id;
+                        p->unit->interfaces[p->unit->interface_count++] = (VInterface){.record = parent_id};
                         record->interface_count++;
                     } else {
                         if (record->parent != V_NO_RECORD)

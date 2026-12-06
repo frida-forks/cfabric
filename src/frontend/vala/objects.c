@@ -25,7 +25,7 @@ static const VFunction *virtual_implementation(VParser *p, uint16_t record, uint
 
 static bool lists_interface(VParser *p, const VRecord *record, uint16_t iface) {
     for (uint16_t i = 0; i < record->interface_count; i++)
-        if (p->unit->interfaces[record->first_interface + i] == iface) return true;
+        if (p->unit->interfaces[record->first_interface + i].record == iface) return true;
     return false;
 }
 
@@ -36,7 +36,7 @@ bool vala_record_is_a(VParser *p, uint16_t record, uint16_t parent) {
         if (lists_interface(p, type, parent)) return true;
         if (type->interface) {
             for (uint16_t i = 0; i < type->interface_count; i++)
-                if (vala_record_is_a(p, p->unit->interfaces[type->first_interface + i], parent)) return true;
+                if (vala_record_is_a(p, p->unit->interfaces[type->first_interface + i].record, parent)) return true;
         }
         record = type->parent;
     }
@@ -55,7 +55,7 @@ static VFunction *named_implementation(VParser *p, uint16_t record, const VFunct
     return found;
 }
 
-static const VFunction *interface_implementation(VParser *p, uint16_t id, const VFunction *method) {
+const VFunction *vala_interface_implementation(VParser *p, uint16_t id, const VFunction *method) {
     uint16_t owner = id;
     while (!lists_interface(p, &p->unit->records[owner], method->record))
         owner = p->unit->records[owner].parent;
@@ -72,7 +72,7 @@ static VFunction *overridden_interface_method(VParser *p, uint16_t id, CfStr nam
     for (; id != V_NO_RECORD; id = p->unit->records[id].parent) {
         const VRecord *record = &p->unit->records[id];
         for (uint16_t i = 0; i < record->interface_count; i++) {
-            uint16_t iface = p->unit->interfaces[record->first_interface + i];
+            uint16_t iface = p->unit->interfaces[record->first_interface + i].record;
             VFunction *method = vala_function(p, iface, (CfStr){0}, name, false);
             if (!method || !method->virtual_slot || !p->unit->records[method->record].interface) continue;
             if (found && found != method) cf_die(vala_line(p), "Vala: ambiguous override '%.*s'", CF_STR_FMT(name));
@@ -85,14 +85,16 @@ static VFunction *overridden_interface_method(VParser *p, uint16_t id, CfStr nam
 static void check_interfaces(VParser *p, uint16_t id) {
     const VRecord *record = &p->unit->records[id];
     for (uint16_t i = 0; i < record->interface_count; i++) {
-        uint16_t iface_id = p->unit->interfaces[record->first_interface + i];
+        uint16_t iface_id = p->unit->interfaces[record->first_interface + i].record;
         const VRecord *iface = &p->unit->records[iface_id];
+        if (record->gobject != iface->gobject)
+            cf_die(vala_line(p), "Vala: a GObject interface requires a GObject class prerequisite");
         uint16_t parent = iface->parent;
         if (parent != V_NO_RECORD && !vala_record_is_a(p, record->parent, parent))
             cf_die(vala_line(p), "Vala: '%.*s' requires base class '%.*s'",
                    CF_STR_FMT(iface->name), CF_STR_FMT(p->unit->records[parent].name));
         for (uint16_t j = 0; j < iface->interface_count; j++) {
-            uint16_t requirement = p->unit->interfaces[iface->first_interface + j];
+            uint16_t requirement = p->unit->interfaces[iface->first_interface + j].record;
             if (!vala_record_is_a(p, id, requirement))
                 cf_die(vala_line(p), "Vala: '%.*s' requires interface '%.*s'",
                        CF_STR_FMT(iface->name), CF_STR_FMT(p->unit->records[requirement].name));
@@ -108,7 +110,7 @@ static void check_interfaces(VParser *p, uint16_t id) {
         }
         if (method->record == V_NO_RECORD || !p->unit->records[method->record].interface ||
             !method->virtual_slot || !vala_record_is_a(p, id, method->record)) continue;
-        const VFunction *impl = interface_implementation(p, id, method);
+        const VFunction *impl = vala_interface_implementation(p, id, method);
         if (impl->abstract && (!record->abstract || impl == method))
             cf_die(vala_line(p), "Vala: class '%.*s' must implement '%.*s'",
                    CF_STR_FMT(record->name), CF_STR_FMT(method->name));
@@ -124,10 +126,14 @@ static void resolve_class(VParser *p, uint16_t id) {
     uint16_t parent = record->parent;
     if (parent != V_NO_RECORD) {
         resolve_class(p, parent);
+        if (record->interface) record->gobject = p->unit->records[parent].gobject;
         if (!record->interface) record->virtual_count = p->unit->records[parent].virtual_count;
     }
-    for (uint16_t i = 0; i < record->interface_count; i++)
-        resolve_class(p, p->unit->interfaces[record->first_interface + i]);
+    for (uint16_t i = 0; i < record->interface_count; i++) {
+        uint16_t iface = p->unit->interfaces[record->first_interface + i].record;
+        resolve_class(p, iface);
+        if (record->interface && p->unit->records[iface].gobject) record->gobject = true;
+    }
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
         VFunction *method = &p->unit->functions[i];
         if (method->record != id) continue;
@@ -265,6 +271,7 @@ uint16_t vala_virtual_target(VParser *p, const VFunction *function, uint16_t rec
     const VRecord *owner = &p->unit->records[function->record];
     if (owner->gobject) {
         uint16_t klass = vala_load_pointer(p, receiver, 0);
+        if (owner->interface) return vala_gobject_interface_target(p, function, klass);
         uint16_t entry = vala_gobject_virtual_address(p, owner, klass, function->virtual_slot);
         return vala_load_pointer(p, entry, 0);
     }
@@ -279,7 +286,7 @@ uint16_t vala_virtual_target(VParser *p, const VFunction *function, uint16_t rec
             const VRecord *type = &p->unit->records[id];
             if (!type->is_class || type->interface || type->abstract || !vala_record_is_a(p, id, method->record))
                 continue;
-            uint16_t target = interface_implementation(p, id, method)->core;
+            uint16_t target = vala_interface_implementation(p, id, method)->core;
             uint32_t entry = offset + id * cf_ptr_size();
             cf_record_global_initializer((GlobalInit){entry, pointer_memory(), INIT_CORE, target, 0});
         }
