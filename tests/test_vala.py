@@ -378,6 +378,11 @@ LOCKS = """
 class LockFixture : GLib.Object {
     public int count { get; set; }
     private int steps;
+    private static int total;
+
+    public static void add_total () {
+        lock (LockFixture.total) total++;
+    }
 
     public void add (LockFixture other) {
         for (int i = 0; i < 4; i++) {
@@ -389,6 +394,7 @@ class LockFixture : GLib.Object {
         }
         lock ((other.count)) {
             lock (other.count) other.count++;
+            add_total ();
             return;
         }
     }
@@ -398,7 +404,7 @@ class LockFixture : GLib.Object {
         var saved = count;
         unlock (count);
         lock (steps) steps++;
-        return saved + steps;
+        return saved + steps + total;
     }
 }
 
@@ -410,7 +416,7 @@ void add (LockFixture object) { object.add (object); }
 int main () {
     var instance = new LockFixture ();
     exercise_lock (instance, add);
-    return instance.value () == 12001 ? 42 : 1;
+    return instance.value () == 16001 ? 42 : 1;
 }
 """
 
@@ -434,6 +440,37 @@ void exercise_lock(void *object, void (*worker)(void *)) {
         if (pthread_create(&threads[i], NULL, run_lock_worker, &work)) abort();
     for (int i = 0; i < 4; i++)
         pthread_join(threads[i], NULL);
+}
+"""
+
+STATIC_MEMBERS = """
+namespace Utilities {
+    const int Initial = 40;
+    class Settings {
+        private static int current = Utilities.Initial + 2;
+        public static string title = "live";
+        public static unowned string label = "fixed";
+        public static double ratio = 1.5;
+        public static int deferred = calculate ();
+        public static int automatic { get; set; default = 6; }
+        public static int value {
+            get { return current; }
+            set { current = value; }
+        }
+        public static int calculate () { return 7; }
+        static construct { current++; }
+    }
+}
+
+int main () {
+    if (Utilities.Settings.value != 42 || Utilities.Settings.title != null ||
+        Utilities.Settings.label != "fixed" || Utilities.Settings.deferred != 0 ||
+        Utilities.Settings.ratio != 1.5 || Utilities.Settings.automatic != 6) return 1;
+    var instance = new Utilities.Settings ();
+    var another = new Utilities.Settings ();
+    if (instance.value != 43 || another.title != "live" || Utilities.Settings.deferred != 7) return 2;
+    instance.value = 36;
+    return Utilities.Settings.value + another.automatic;
 }
 """
 
@@ -1122,6 +1159,8 @@ def main():
         templates = fixture(directory, "templates.vala", TEMPLATES)
         multiline = fixture(directory, "multiline.vala", MULTILINE)
         expect(run(*posix_cli, multiline), code=42)
+        static_members = fixture(directory, "static_members.vala", STATIC_MEMBERS)
+        expect(run(*posix_cli, static_members), code=42)
         unterminated = run(*posix_cli, "--lang=vala", "-e", 'void main () { print ("""unterminated\n')
         assert unterminated.returncode == 1 and "unterminated verbatim string" in unterminated.stderr
         expect(run(*posix_cli, templates), "Hi World 42 true 100%!\n")
@@ -1270,6 +1309,8 @@ def main():
             expect(run(exe), "disposed\n", code=42)
             expect(run(*posix_cli, "-o", exe, interface_properties))
             expect(run(exe), code=42)
+            expect(run(*posix_cli, "-o", exe, static_members))
+            expect(run(exe), code=42)
             expect(run(*posix_cli, "-o", exe, compact))
             expect(run(exe), code=42)
             expect(run(*posix_cli, "-o", exe, closures))
@@ -1316,6 +1357,7 @@ def main():
             expect(run(CFABRIC, interfaces, env=env), code=42)
             expect(run(CFABRIC, casts, env=env), "disposed\n", code=42)
             expect(run(CFABRIC, interface_properties, env=env), code=42)
+            expect(run(CFABRIC, static_members, env=env), code=42)
             hashtable = fixture(directory, "hash.vala", GLIB_HASH)
             expect(run(CFABRIC, hashtable, env=env), "value=42 -17 1 0\n")
             sequences = fixture(directory, "sequences.vala", GLIB_SEQUENCES)
@@ -1335,6 +1377,8 @@ def main():
                 expect(run(CFABRIC, "-o", exe, ginterfaces))
                 expect(run(exe), code=42)
                 expect(run(CFABRIC, "-o", exe, interface_properties))
+                expect(run(exe), code=42)
+                expect(run(CFABRIC, "-o", exe, static_members))
                 expect(run(exe), code=42)
                 fundamental = fixture(directory, "fundamental.vala", FUNDAMENTAL_ABI)
                 fundamental_bridge = fixture(directory, "fundamental.c", FUNDAMENTAL_BRIDGE)

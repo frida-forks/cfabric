@@ -116,6 +116,10 @@ In the GObject profile, `lock (member) { ... }` takes a recursive mutex for
 a field or property declared by the current non-compact class. Scoped locks
 release on fallthrough, `return`, `break`, and `continue`. Pair an unscoped
 `lock (member);` with `unlock (member);`.
+Static fields and properties use shared class storage and can be accessed by
+type name. Constant initializers are available immediately. Runtime
+initializers and `static construct` run once when the class is initialized.
+Static members support locking in the GObject profile.
 Interfaces with a GObject prerequisite register with GType as well. Their
 prerequisites and method tables are visible to native GObject callers.
 Ordinary non-compact classes in the GObject profile register as fundamental

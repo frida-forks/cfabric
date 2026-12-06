@@ -288,7 +288,9 @@ uint16_t vala_bool(VParser *p, VExpr value) {
 }
 
 VExpr vala_field_storage(VParser *p, const VField *field, uint16_t receiver) {
-    if (field->record != V_NO_RECORD) {
+    if (field->static_member) {
+        receiver = vala_global_address(p, field->global_offset);
+    } else if (field->record != V_NO_RECORD) {
         const VRecord *record = &p->unit->records[field->record];
         if (field->private_storage) receiver = vala_native_field_address(p, record, receiver);
         else if (record->gobject && !record->foreign) receiver = vala_gobject_instance_address(p, record, receiver);
@@ -313,6 +315,7 @@ VExpr vala_member(VParser *p, const VField *field, uint16_t receiver) {
 }
 
 uint16_t vala_field_mutex(VParser *p, const VField *field, uint16_t receiver) {
+    if (field->static_member) return vala_global_address(p, field->lock_offset);
     const VRecord *record = &p->unit->records[field->record];
     uint16_t data = vala_native_field_address(p, record, receiver);
     return field->lock_offset ? vala_node(p, OP_ADD_IMM, FLAG_PURE, 0, data, V_NONE, V_NONE,
@@ -324,6 +327,11 @@ void vala_mutex_call(VParser *p, uint16_t mutex, const char *symbol) {
                         .params = {VP(TY_VOID)}, .count = 1, .flags = V_BIND_GLIB};
     VExpr arg = vala_value(VP(TY_VOID), mutex);
     vala_call_binding(p, &binding, &arg, 1);
+}
+
+void vala_initialize_global(uint32_t offset, VConstant constant) {
+    cf_record_global_initializer((GlobalInit){offset, mem_kind(constant.type),
+        constant.string_literal ? INIT_STRING : INIT_VALUE, 0, constant.bits});
 }
 
 void vala_copy(VParser *p, uint16_t dest, uint16_t source, uint32_t size, uint32_t alignment) {
@@ -1020,6 +1028,7 @@ VExpr vala_construct(VParser *p, uint16_t record_id, const VFunction *constructo
         value = vala_new_fundamental(p, type);
         value.owned_reference = false;
     } else if (record->is_class) {
+        vala_run_static_init(p, record_id);
         value.wire = vala_allocate(p, record->size);
         if (!record->compact) {
             vala_node(p, OP_MEM_ST, 0, MEM_I64, value.wire, V_NONE, vala_int(p, 1), 0);
@@ -1073,6 +1082,7 @@ void vala_cleanup_fields(VParser *p, uint16_t record_id, uint16_t address) {
     }
     for (uint32_t i = 0; i < record->field_count; i++) {
         VField *field = &p->unit->fields[record->first_field + i];
+        if (field->static_member) continue;
         if (field->locked && (record->gobject || record->fundamental))
             vala_mutex_call(p, vala_field_mutex(p, field, address), "g_rec_mutex_clear");
         if (!field->storage) continue;

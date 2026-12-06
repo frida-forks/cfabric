@@ -339,6 +339,7 @@ static void emit_class_init(VParser *p, uint16_t id, const VRecord *record) {
             vala_store_pointer(p, address, 0, implementation);
         }
     }
+    vala_initialize_static_fields(p, id);
     end_helper(p, core, V_NONE);
 }
 

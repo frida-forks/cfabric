@@ -62,11 +62,11 @@ typedef struct {
     CfStr name;
     VType type;
     uint32_t offset;
-    uint32_t initializer;
-    uint32_t lock_offset;
+    uint32_t initializer, initializer_end;
+    uint32_t lock_offset, global_offset;
     uint16_t getter, setter, record;
     bool private, protected, managed_string, private_storage;
-    bool property, readable, writable, storage, locked;
+    bool property, readable, writable, storage, locked, static_member;
 } VField;
 
 enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_LIST, V_COLLECTION_SLIST,
@@ -83,6 +83,8 @@ typedef struct {
     uint32_t instance_base_size, parent_constructor;
     uint16_t type_core, class_init, instance_init, finalize, native_root;
     uint16_t construct_block, constructor_core;
+    uint16_t static_construct_block, static_init_core;
+    uint32_t static_once;
     VType key_type, element_type;
     enum VCollection collection;
     uint8_t enum_kind;
@@ -285,6 +287,7 @@ VExpr vala_number(VParser *p, VToken token);
 VType vala_type(VParser *p, bool required);
 int vala_find_record(const VParser *p, CfStr space, CfStr name);
 VField *vala_field(VParser *p, uint16_t record, CfStr name);
+VField *vala_static_field(VParser *p, uint16_t record, CfStr name);
 VField *vala_class_field(VParser *p, uint16_t record, CfStr name);
 bool vala_can_access(VParser *p, uint16_t record, bool private, bool protected);
 VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor);
@@ -315,6 +318,7 @@ VExpr vala_list_element(VParser *p, VType type, uint16_t node);
 VExpr vala_list_next(VParser *p, uint16_t node);
 bool vala_glib_callback(VParser *p, CfStr name, VExpr *result);
 VConstant vala_constant_expression(VParser *p, VType type);
+bool vala_constant_initializer(VParser *p, uint32_t end);
 VExpr vala_constant(VParser *p, VConstant constant);
 VExpr vala_fold_string(VParser *p, int op, VExpr left, VExpr right);
 uint16_t vala_fold_constant(VParser *p, uint8_t op, uint8_t flags, uint8_t cc,
@@ -323,6 +327,7 @@ VConstantDecl *vala_find_constant(VParser *p, CfStr space, uint16_t record, CfSt
 void vala_evaluate_constant(VParser *p, VConstantDecl *decl);
 VExpr vala_constant_ref(VParser *p, VConstantDecl *decl);
 void vala_initialize_fields(VParser *p, uint16_t record, uint16_t address);
+void vala_initialize_static_fields(VParser *p, uint16_t record);
 void vala_cleanup_fields(VParser *p, uint16_t record, uint16_t address);
 VExpr vala_connect_signal(VParser *p, VExpr receiver, const char *signal);
 void vala_import_gobject(VParser *p);
@@ -378,6 +383,9 @@ const VFunction *vala_interface_implementation(VParser *p, uint16_t record, cons
 uint16_t vala_type_test(VParser *p, VExpr value, VType target);
 VExpr vala_safe_cast(VParser *p, VExpr value, VType target);
 void vala_emit_dispatch_tables(VParser *p);
+void vala_prepare_static_fields(VParser *p);
+void vala_emit_static_fields(VParser *p);
+void vala_run_static_init(VParser *p, uint16_t record);
 VExpr vala_construct(VParser *p, uint16_t record, const VFunction *constructor,
                      VExpr *args, uint8_t count);
 void vala_emit_reference_helpers(VParser *p);
@@ -412,6 +420,7 @@ VExpr vala_member(VParser *p, const VField *field, uint16_t receiver);
 VExpr vala_field_storage(VParser *p, const VField *field, uint16_t receiver);
 uint16_t vala_field_mutex(VParser *p, const VField *field, uint16_t receiver);
 void vala_mutex_call(VParser *p, uint16_t mutex, const char *symbol);
+void vala_initialize_global(uint32_t offset, VConstant constant);
 void vala_copy(VParser *p, uint16_t dest, uint16_t source, uint32_t size, uint32_t alignment);
 void vala_branch(VParser *p, uint8_t op, uint16_t condition, uint32_t label);
 

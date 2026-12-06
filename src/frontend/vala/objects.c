@@ -324,9 +324,18 @@ void vala_emit_dispatch_tables(VParser *p) {
     for (uint32_t i = 0; i < g_cf.global_init_count; i++) {
         const GlobalInit *init = &g_cf.global_inits[i];
         uint16_t address = vala_node(p, OP_GLOB_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, init->data_off);
-        uint16_t value = init->sym_kind == INIT_CORE ?
-            vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, init->sym_id) : vala_int(p, init->val);
-        vala_node(p, OP_MEM_ST, 0, init->mem_kind, address, V_NONE, value, 0);
+        uint8_t flags = init->mem_kind == MEM_F32 ? FLAG_FLOAT | FLAG_F32 :
+                        init->mem_kind == MEM_F64 ? FLAG_FLOAT : 0;
+        uint16_t value;
+        if (init->sym_kind == INIT_CORE) {
+            value = vala_core_pointer(p, init->sym_id);
+        } else if (init->sym_kind == INIT_STRING) {
+            value = vala_node(p, OP_STR_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, (int32_t)init->val);
+        } else {
+            value = vala_node(p, OP_CONST, FLAG_PURE | flags, 0, V_NONE, V_NONE, V_NONE,
+                              (int32_t)cf_add_const(init->val));
+        }
+        vala_node(p, OP_MEM_ST, flags, init->mem_kind, address, V_NONE, value, 0);
     }
     vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
     core->end_node = g_cf.node_count;

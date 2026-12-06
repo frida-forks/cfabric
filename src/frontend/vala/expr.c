@@ -249,9 +249,11 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     }
     if (vala_kind(p) == '(') {
         VFunction *fn = vala_function(p, record, (CfStr){0}, name, false);
-        if (!fn || !fn->receiver)
+        if (!fn)
             cf_die(vala_line(p), "Vala: unknown instance method '%.*s'", CF_STR_FMT(name));
-        return invoke(p, fn, receiver);
+        VExpr result = invoke(p, fn, fn->receiver ? receiver : vala_value(VT(TY_VOID), V_NONE));
+        if (!fn->receiver) vala_discard(p, vala_rvalue(p, receiver));
+        return result;
     }
     VField *field = vala_field(p, record, name);
     if (!field) cf_die(vala_line(p), "Vala: unknown field '%.*s'", CF_STR_FMT(name));
@@ -297,6 +299,49 @@ static VConstantDecl *qualified_constant(VParser *p, CfStr prefix, CfStr owner, 
     return record < 0 ? NULL : vala_find_constant(p, (CfStr){0}, (uint16_t)record, name);
 }
 
+static bool initializer_name(VParser *p, uint32_t *position, uint32_t end) {
+    const VToken *tokens = p->unit->tokens;
+    CfStr name = tokens[(*position)++].text;
+    if (*position >= end || tokens[*position].kind != '.')
+        return cf_str_eq(name, CF_STR_LIT("true")) || cf_str_eq(name, CF_STR_LIT("false")) ||
+               unqualified_constant(p, name);
+    char qualifiers[CF_IDENT_SIZE];
+    size_t length = 0;
+    CfStr owner = {0};
+    while (*position + 1 < end && tokens[*position].kind == '.' && tokens[*position + 1].kind == V_ID) {
+        if (length + name.len + 1 >= sizeof(qualifiers)) return false;
+        if (length) qualifiers[length++] = '.';
+        memcpy(qualifiers + length, name.ptr, name.len);
+        length += name.len;
+        owner = name;
+        name = tokens[*position + 1].text;
+        *position += 2;
+    }
+    return qualified_constant(p, cf_str(qualifiers, length), owner, name) != NULL;
+}
+
+bool vala_constant_initializer(VParser *p, uint32_t end) {
+    for (uint32_t i = p->pos; i < end;) {
+        int kind = p->unit->tokens[i].kind;
+        if (kind == V_ID) {
+            if (!initializer_name(p, &i, end)) return false;
+            if (i < end && p->unit->tokens[i].kind == '(') return false;
+        } else {
+            switch (kind) {
+            case V_INT: case V_REAL: case V_CHAR: case V_TEXT: case V_VERBATIM:
+            case '(': case ')': case '+': case '-': case '*': case '/': case '%':
+            case '&': case '|': case '^': case '~': case '!':
+            case '<': case '>': case V_SHL: case V_SHR: case V_LE: case V_GE: case V_EQ: case V_NE:
+                i++;
+                break;
+            default:
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static VExpr builtin_name(VParser *p, CfStr first) {
     char name[CF_IDENT_SIZE];
     size_t length = 0;
@@ -312,6 +357,18 @@ static VExpr builtin_name(VParser *p, CfStr first) {
         if (vala_kind(p) != '(') {
             VConstantDecl *decl = qualified_constant(p, prefix, previous, part);
             if (decl) return vala_constant_ref(p, decl);
+        }
+        if (prefix.len) {
+            int record = vala_find_record(p, vala_parent_namespace(prefix), previous);
+            if (record >= 0) {
+                VField *field = vala_static_field(p, (uint16_t)record, part);
+                if (field) {
+                    if (!vala_can_access(p, field->record, field->private, field->protected))
+                        cf_die(vala_line(p), "Vala: field '%.*s' is inaccessible", CF_STR_FMT(part));
+                    vala_require_runtime(p);
+                    return vala_member(p, field, V_NONE);
+                }
+            }
         }
         if (p->pos == p->member_limit || !vala_take(p, '.')) break;
         previous = part;
@@ -519,9 +576,9 @@ static VExpr primary(VParser *p) {
         vala_require_runtime(p);
         return local->value;
     }
-    if (p->record != V_NO_RECORD && p->self != V_NONE) {
+    if (p->record != V_NO_RECORD) {
         VField *field = vala_field(p, p->record, name);
-        if (field) {
+        if (field && (field->static_member || p->self != V_NONE)) {
             if (!vala_can_access(p, field->record, field->private, field->protected))
                 cf_die(token.line, "Vala: field '%.*s' is inaccessible", CF_STR_FMT(name));
             vala_require_runtime(p);
