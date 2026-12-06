@@ -111,6 +111,16 @@ static void map_type(FabParser *p, char *out, size_t out_sz) {
         snprintf(out, out_sz, "_fab_res_int64_t_cstr");
         return;
     }
+    if (t->len == 5 && !memcmp(t->ptr, "stack", 5)) {
+        if (at(p, FAB_LBRACK)) {
+            advance(p);
+            char elem[128];
+            map_type(p, elem, sizeof(elem));
+            expect(p, FAB_RBRACK, "']'");
+        }
+        snprintf(out, out_sz, "_fab_stack_int64_t");
+        return;
+    }
     if (t->len == 3 && !memcmp(t->ptr, "int", 3))       snprintf(out, out_sz, "int64_t");
     else if (t->len == 5 && !memcmp(t->ptr, "float", 5)) snprintf(out, out_sz, "double");
     else if (t->len == 3 && !memcmp(t->ptr, "str", 3))   snprintf(out, out_sz, "const char *");
@@ -168,6 +178,11 @@ static void emit_expr(FabParser *p, const char *it_name) {
                 sb_append(p, " && ", 4);
             } else if (t->len == 2 && !memcmp(t->ptr, "or", 2)) {
                 sb_append(p, " || ", 4);
+            } else if ((t->len == 5 && !memcmp(t->ptr, "stack", 5)) && at(p, FAB_LPAREN)) {
+                advance(p);
+                expect(p, FAB_RPAREN, "')'");
+                const char *st_lit = "(_fab_stack_int64_t){ {0}, 0 }";
+                sb_append(p, st_lit, strlen(st_lit));
             } else if ((t->len == 2 && !memcmp(t->ptr, "ok", 2)) && at(p, FAB_LPAREN)) {
                 advance(p);
                 const char *ok_pre = "(_fab_res_int64_t_cstr){ .is_ok = true, .ok_val = (";
@@ -182,6 +197,33 @@ static void emit_expr(FabParser *p, const char *it_name) {
                 emit_expr(p, it_name);
                 expect(p, FAB_RPAREN, "')'");
                 sb_append(p, ") }", 3);
+            } else if (t->len == 8 && !memcmp(t->ptr, "comptime", 8)) {
+                FabParser ct = *p;
+                ct.buf = NULL; ct.len = 0; ct.cap = 0;
+                emit_expr(&ct, it_name);
+                p->pos = ct.pos;
+                /* Fold simple integer constant expressions at compile time */
+                if (ct.buf) {
+                    const char *s = ct.buf;
+                    char *endp = NULL;
+                    long long v = strtoll(s, &endp, 0);
+                    while (endp && *endp == ' ') endp++;
+                    if (endp && (*endp == '+' || *endp == '-' || *endp == '*')) {
+                        char op = *endp++;
+                        long long rhs = strtoll(endp, &endp, 0);
+                        while (endp && *endp == ' ') endp++;
+                        if (endp && *endp == '\0') {
+                            if (op == '+') v += rhs;
+                            else if (op == '-') v -= rhs;
+                            else if (op == '*') v *= rhs;
+                            sb_printf(p, "%lld", v);
+                            free(ct.buf);
+                            continue;
+                        }
+                    }
+                    sb_append(p, ct.buf, strlen(ct.buf));
+                    free(ct.buf);
+                }
             } else {
                 FabStructDef *sd = NULL;
                 for (int si = 0; si < p->struct_count; si++) {
@@ -390,10 +432,24 @@ static void emit_pipeline_or_expr(FabParser *p, const char *ret_target) {
 
 static void parse_block(FabParser *p) {
     expect(p, FAB_INDENT, "indented block");
+    char defers[16][256];
+    int ndefer = 0;
     while (!at(p, FAB_DEDENT) && !at(p, FAB_EOF)) {
         if (at(p, FAB_NEWLINE)) { advance(p); continue; }
+        if (at_ident(p, "defer")) {
+            advance(p);
+            FabParser df = *p;
+            df.buf = NULL; df.len = 0; df.cap = 0;
+            emit_expr(&df, NULL);
+            p->pos = df.pos;
+            if (ndefer < 16 && df.buf) snprintf(defers[ndefer++], 256, "%s;\n", df.buf);
+            free(df.buf);
+            while (at(p, FAB_NEWLINE)) advance(p);
+            continue;
+        }
         if (at_ident(p, "return")) {
             advance(p);
+            for (int di = ndefer - 1; di >= 0; di--) sb_append(p, defers[di], strlen(defers[di]));
             emit_pipeline_or_expr(p, "return");
         } else if (at_ident(p, "break")) {
             advance(p);
@@ -537,7 +593,7 @@ static void parse_block(FabParser *p) {
                 } else if (at_ident(p, "return")) {
                     advance(p);
                     emit_pipeline_or_expr(p, "return");
-                } else {
+            } else {
                     emit_pipeline_or_expr(p, NULL);
                 }
                 if (guard_buf[0]) sb_append(p, "}\n", 2);
@@ -611,6 +667,24 @@ static void parse_block(FabParser *p) {
             sb_append(p, "if (!(", 6);
             emit_expr(p, NULL);
             sb_printf(p, ")) { printf(\"FAIL: line %u\\n\"); return 1; }\n", aline);
+        } else if (p->pos + 1 < p->count && p->toks[p->pos + 1].kind == FAB_DOT &&
+                   p->pos + 2 < p->count && p->toks[p->pos + 2].kind == FAB_IDENT &&
+                   ((p->toks[p->pos + 2].len == 4 && !memcmp(p->toks[p->pos + 2].ptr, "push", 4)) ||
+                    (p->toks[p->pos + 2].len == 3 && !memcmp(p->toks[p->pos + 2].ptr, "dup", 3)) ||
+                    (p->toks[p->pos + 2].len == 4 && !memcmp(p->toks[p->pos + 2].ptr, "swap", 4)) ||
+                    (p->toks[p->pos + 2].len == 4 && !memcmp(p->toks[p->pos + 2].ptr, "drop", 4)))) {
+            FabTok *sv = advance(p);
+            advance(p); /* . */
+            FabTok *op = advance(p);
+            expect(p, FAB_LPAREN, "'('");
+            if (op->len == 4 && !memcmp(op->ptr, "push", 4)) {
+                sb_printf(p, "_fab_spush(&%.*s, ", (int)sv->len, sv->ptr);
+                emit_expr(p, NULL);
+                sb_append(p, ");\n", 3);
+            } else {
+                sb_printf(p, "_fab_s%.*s(&%.*s);\n", (int)op->len, op->ptr, (int)sv->len, sv->ptr);
+            }
+            expect(p, FAB_RPAREN, "')'");
         } else if (at_ident(p, "if")) {
             advance(p);
             sb_append(p, "if (", 4);
@@ -723,6 +797,7 @@ static void parse_block(FabParser *p) {
         while (at(p, FAB_NEWLINE)) advance(p);
     }
     if (at(p, FAB_DEDENT)) advance(p);
+    for (int di = ndefer - 1; di >= 0; di--) sb_append(p, defers[di], strlen(defers[di]));
 }
 
 static void parse_top(FabParser *p) {
@@ -1122,6 +1197,13 @@ void fab_compile_pipeline(const char *src) {
         "typedef struct { bool has_val; const char *val; } _fab_opt_cstr;\n"
         "typedef struct { bool is_ok; int64_t ok_val; const char *err_val; } _fab_res_int64_t_cstr;\n"
         "typedef struct { int64_t *data; int64_t len; } _fab_list_int64_t;\n"
+        "typedef struct { int64_t data[256]; int64_t len; } _fab_stack_int64_t;\n"
+        "static inline void _fab_spush(_fab_stack_int64_t *s, int64_t v) { s->data[s->len++] = v; }\n"
+        "static inline int64_t _fab_spop(_fab_stack_int64_t *s) { return s->data[--s->len]; }\n"
+        "static inline int64_t _fab_speek(_fab_stack_int64_t *s) { return s->data[s->len - 1]; }\n"
+        "static inline void _fab_sdup(_fab_stack_int64_t *s) { s->data[s->len] = s->data[s->len - 1]; s->len++; }\n"
+        "static inline void _fab_sswap(_fab_stack_int64_t *s) { int64_t t = s->data[s->len - 1]; s->data[s->len - 1] = s->data[s->len - 2]; s->data[s->len - 2] = t; }\n"
+        "static inline void _fab_sdrop(_fab_stack_int64_t *s) { s->len--; }\n"
         "typedef struct { double *data; int64_t len; } _fab_list_double;\n"
         "typedef struct { const char **data; int64_t len; } _fab_list_cstr;\n"
         "extern int printf(const char *fmt, ...);\n"

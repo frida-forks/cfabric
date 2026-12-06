@@ -368,6 +368,58 @@ main():
     print("  [PASS] .fab when guards (ok(v) if v > 10 -> ...)")
 
 
+def test_defer_comptime():
+    code = """
+extern malloc(sz: u64) -> *u8
+extern free(p: *u8)
+
+main():
+    buf := malloc(64)
+    defer free(buf)
+    x := comptime 20 + 22
+    if x != 42:
+        return 1
+    return 0
+"""
+    with tempfile.NamedTemporaryFile(suffix=".fab", mode="w", delete=False) as f:
+        f.write(code)
+        path = f.name
+    try:
+        res = subprocess.run([CFABRIC, path], capture_output=True, text=True, timeout=15)
+        assert res.returncode == 0, f"cfabric failed: {res.stderr}"
+    finally:
+        os.unlink(path)
+    print("  [PASS] .fab defer & comptime (defer free(buf), comptime 20 + 22)")
+
+
+def test_stack():
+    code = """
+main():
+    s: stack[int] = stack()
+    s.push(10)
+    s.push(20)
+    s.swap()
+    s.dup()
+    if s.len != 3:
+        return 1
+    if s.data[0] != 20 or s.data[1] != 10 or s.data[2] != 10:
+        return 2
+    s.drop()
+    if s.len != 2:
+        return 3
+    return 0
+"""
+    with tempfile.NamedTemporaryFile(suffix=".fab", mode="w", delete=False) as f:
+        f.write(code)
+        path = f.name
+    try:
+        res = subprocess.run([CFABRIC, path], capture_output=True, text=True, timeout=15)
+        assert res.returncode == 0, f"cfabric failed: {res.stderr}"
+    finally:
+        os.unlink(path)
+    print("  [PASS] .fab Forth-style stack (push, swap, dup, drop, len)")
+
+
 if __name__ == "__main__":
     test_cli()
     test_libcfabric()
@@ -381,3 +433,5 @@ if __name__ == "__main__":
     test_lists()
     test_forth_word_factoring()
     test_inline_test_block()
+    test_defer_comptime()
+    test_stack()
