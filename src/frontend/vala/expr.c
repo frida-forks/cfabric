@@ -275,7 +275,9 @@ static VExpr update(VParser *p, VExpr target, bool decrement, bool post);
 
 static VConstantDecl *unqualified_constant(VParser *p, CfStr name) {
     if (!p->unit->constant_count) return NULL;
-    VConstantDecl *decl = vala_find_constant(p, p->space, p->record, name);
+    VConstantDecl *decl = NULL;
+    for (uint16_t owner = p->record; owner != V_NO_RECORD && !decl; owner = vala_enclosing_record(p, owner))
+        decl = vala_find_constant(p, p->space, owner, name);
     for (CfStr space = p->space; !decl; space = vala_parent_namespace(space)) {
         decl = vala_find_constant(p, space, V_NO_RECORD, name);
         if (!space.len) break;
@@ -576,9 +578,9 @@ static VExpr primary(VParser *p) {
         vala_require_runtime(p);
         return local->value;
     }
-    if (p->record != V_NO_RECORD) {
-        VField *field = vala_field(p, p->record, name);
-        if (field && (field->static_member || p->self != V_NONE)) {
+    for (uint16_t owner = p->record; owner != V_NO_RECORD; owner = vala_enclosing_record(p, owner)) {
+        VField *field = vala_field(p, owner, name);
+        if (field && (field->static_member || (owner == p->record && p->self != V_NONE))) {
             if (!vala_can_access(p, field->record, field->private, field->protected))
                 cf_die(token.line, "Vala: field '%.*s' is inaccessible", CF_STR_FMT(name));
             vala_require_runtime(p);
@@ -588,8 +590,11 @@ static VExpr primary(VParser *p) {
     VFunction *special = vala_specialize(p, (CfStr){0}, name);
     if (special) return invoke(p, special, vala_value(VT(TY_VOID), V_NONE));
     if (vala_kind(p) == '(' || vala_is_delegate(p->expected)) {
-        VFunction *fn = p->record == V_NO_RECORD ? NULL :
-            vala_function(p, p->record, (CfStr){0}, name, false);
+        VFunction *fn = NULL;
+        for (uint16_t owner = p->record; owner != V_NO_RECORD && !fn; owner = vala_enclosing_record(p, owner)) {
+            VFunction *candidate = vala_function(p, owner, (CfStr){0}, name, false);
+            if (candidate && (owner == p->record || !candidate->receiver)) fn = candidate;
+        }
         for (CfStr space = p->space; !fn; space = vala_parent_namespace(space)) {
             fn = vala_function(p, V_NO_RECORD, space, name, false);
             if (!space.len) break;

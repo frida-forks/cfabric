@@ -474,6 +474,54 @@ int main () {
 }
 """
 
+NESTED_TYPES = """
+namespace Tools {
+    class Outer {
+        private const int START = 31;
+        private static int extra = 3;
+        public int first = 1;
+        public Packet create (int number) { return Packet (number); }
+
+        public enum Kind { ADJUST = 4 }
+        public delegate int Adjust (int input);
+        public struct Packet {
+            public int number;
+            public Packet (int n) { number = n; }
+        }
+
+        public interface Reader : Node { public abstract int read (); }
+        public abstract class Node { public abstract int read (); }
+
+        public class Leaf : Node, Reader {
+            public class Deep {
+                public static int score () { return START + extra; }
+            }
+            public Leaf.named () {}
+            public override int read () {
+                var packet = Packet (Deep.score ());
+                return packet.number + (int) Kind.ADJUST;
+            }
+        }
+
+        public int last = 4;
+    }
+
+    int measure (Outer.Leaf leaf, Outer.Adjust adjust) {
+        Outer.Reader reader = leaf;
+        return adjust (reader.read ());
+    }
+}
+
+int main () {
+    var instance = new Tools.Outer.Leaf.named ();
+    Tools.Outer.Adjust adjust = (input) => input + 4;
+    var outer = new Tools.Outer ();
+    Tools.Outer.Packet packet = outer.create (outer.first + outer.last);
+    if (packet.number != 5 || Tools.Outer.Leaf.Deep.score () != 34) return 1;
+    return Tools.measure (instance, adjust);
+}
+"""
+
 DYNAMIC_ARRAYS = r"""
 int main (string[] args) {
     int[] original = new int[args.length + 2];
@@ -1161,6 +1209,8 @@ def main():
         expect(run(*posix_cli, multiline), code=42)
         static_members = fixture(directory, "static_members.vala", STATIC_MEMBERS)
         expect(run(*posix_cli, static_members), code=42)
+        nested_types = fixture(directory, "nested_types.vala", NESTED_TYPES)
+        expect(run(*posix_cli, nested_types), code=42)
         unterminated = run(*posix_cli, "--lang=vala", "-e", 'void main () { print ("""unterminated\n')
         assert unterminated.returncode == 1 and "unterminated verbatim string" in unterminated.stderr
         expect(run(*posix_cli, templates), "Hi World 42 true 100%!\n")
@@ -1268,6 +1318,8 @@ def main():
              "cyclic constructor chain"),
             ('class Demo { construct {} }', "construction block requires a GObject subclass"),
             ('class Demo { public void run () { int n = 0; lock (n) {} } }', "local variable cannot be locked"),
+            ('struct Outer { class Inner {} }', "nested types require a class or interface"),
+            ('class Outer { class Inner {} class Inner {} }', "duplicate type"),
             ('class Root {} interface Shape : Root { public abstract int area (); } class Square : Root, Shape {}',
              "must implement"),
             ('class Root {} interface Shape : Root {} class Square : Shape {}', "requires base class"),
@@ -1310,6 +1362,8 @@ def main():
             expect(run(*posix_cli, "-o", exe, interface_properties))
             expect(run(exe), code=42)
             expect(run(*posix_cli, "-o", exe, static_members))
+            expect(run(exe), code=42)
+            expect(run(*posix_cli, "-o", exe, nested_types))
             expect(run(exe), code=42)
             expect(run(*posix_cli, "-o", exe, compact))
             expect(run(exe), code=42)
@@ -1358,6 +1412,7 @@ def main():
             expect(run(CFABRIC, casts, env=env), "disposed\n", code=42)
             expect(run(CFABRIC, interface_properties, env=env), code=42)
             expect(run(CFABRIC, static_members, env=env), code=42)
+            expect(run(CFABRIC, nested_types, env=env), code=42)
             hashtable = fixture(directory, "hash.vala", GLIB_HASH)
             expect(run(CFABRIC, hashtable, env=env), "value=42 -17 1 0\n")
             sequences = fixture(directory, "sequences.vala", GLIB_SEQUENCES)
@@ -1379,6 +1434,8 @@ def main():
                 expect(run(CFABRIC, "-o", exe, interface_properties))
                 expect(run(exe), code=42)
                 expect(run(CFABRIC, "-o", exe, static_members))
+                expect(run(exe), code=42)
+                expect(run(CFABRIC, "-o", exe, nested_types))
                 expect(run(exe), code=42)
                 fundamental = fixture(directory, "fundamental.vala", FUNDAMENTAL_ABI)
                 fundamental_bridge = fixture(directory, "fundamental.c", FUNDAMENTAL_BRIDGE)

@@ -73,11 +73,13 @@ enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_LIST, V_CO
                    V_COLLECTION_QUEUE, V_COLLECTION_ARRAY, V_COLLECTION_GEE_LIST, V_COLLECTION_GEE_MAP };
 
 typedef struct {
-    CfStr name, space;
+    CfStr name, space, member_space, native_prefix;
     CfStr cprefix, ref_function, unref_function, dup_function, free_function;
     uint32_t first_field, field_count, size, align, dispatch_table, first_interface, type_test_table;
     int release_core;
     uint16_t parent, destructor, virtual_count, interface_count;
+    uint16_t enclosing;
+    uint32_t declaration;
     const char *void_signal, *type_function;
     uint32_t type_cache, private_offset, private_size, private_member, parent_finalize, class_base_size;
     uint32_t instance_base_size, parent_constructor;
@@ -89,7 +91,7 @@ typedef struct {
     enum VCollection collection;
     uint8_t enum_kind;
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
-    bool abstract, sealed, interface, dispatch_ready, resolving_dispatch, gobject, fundamental;
+    bool abstract, sealed, interface, dispatch_ready, resolving_dispatch, gobject, fundamental, binding_source;
 } VRecord;
 
 enum VParamMode { V_IN, V_REF, V_OUT };
@@ -290,6 +292,7 @@ VField *vala_field(VParser *p, uint16_t record, CfStr name);
 VField *vala_static_field(VParser *p, uint16_t record, CfStr name);
 VField *vala_class_field(VParser *p, uint16_t record, CfStr name);
 bool vala_can_access(VParser *p, uint16_t record, bool private, bool protected);
+uint16_t vala_enclosing_record(const VParser *p, uint16_t record);
 VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor);
 VFunction *vala_class_function(VParser *p, uint16_t record, CfStr name);
 bool vala_record_is_a(VParser *p, uint16_t record, uint16_t parent);

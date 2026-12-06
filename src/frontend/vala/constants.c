@@ -84,7 +84,7 @@ void vala_evaluate_constant(VParser *p, VConstantDecl *decl) {
 }
 
 VExpr vala_constant_ref(VParser *p, VConstantDecl *decl) {
-    if (decl->private && (p->record != decl->record || !cf_str_eq(p->space, decl->space)))
+    if (!vala_can_access(p, decl->record, decl->private, false))
         cf_die(vala_line(p), "Vala: constant '%.*s' is private", CF_STR_FMT(decl->name));
     vala_evaluate_constant(p, decl);
     return vala_constant(p, decl->value);

@@ -23,8 +23,24 @@ static bool in_namespace(const VParser *p, CfStr space) {
     return false;
 }
 
+uint16_t vala_enclosing_record(const VParser *p, uint16_t record) {
+    uint16_t enclosing = p->unit->records[record].enclosing;
+    return enclosing ? enclosing - 1 : V_NO_RECORD;
+}
+
+static int relative_space(CfStr lexical, CfStr space, CfStr qualified) {
+    for (; lexical.len; lexical = vala_parent_namespace(lexical)) {
+        if (qualified.len == lexical.len + 1 + space.len &&
+            qualified.ptr[lexical.len] == '.' &&
+            !memcmp(qualified.ptr, lexical.ptr, lexical.len) &&
+            !memcmp(qualified.ptr + lexical.len + 1, space.ptr, space.len))
+            return (int)lexical.len;
+    }
+    return 0;
+}
+
 int vala_find_record(const VParser *p, CfStr space, CfStr name) {
-    int found = -1, lexical = -1, implicit = -1;
+    int found = -1, lexical = -1, implicit = -1, relative = 0;
     bool ambiguous = false;
     for (uint16_t i = 0; i < p->unit->record_count; i++) {
         const VRecord *record = &p->unit->records[i];
@@ -32,6 +48,13 @@ int vala_find_record(const VParser *p, CfStr space, CfStr name) {
         if (!cf_str_eq(name, record->name)) continue;
         if (space.len) {
             if (cf_str_eq(space, record->space)) return i;
+            int depth = relative_space(p->space, space, record->space);
+            if (depth > relative) {
+                relative = depth;
+                lexical = i;
+            }
+        } else if (p->record != V_NO_RECORD && record->enclosing == p->record + 1) {
+            return i;
         } else if (enclosed_by(p->space, record->space)) {
             if (lexical < 0 || p->unit->records[lexical].space.len < record->space.len) lexical = i;
         } else if (in_namespace(p, record->space)) {
@@ -123,8 +146,11 @@ VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, b
 
 bool vala_can_access(VParser *p, uint16_t record, bool private, bool protected) {
     if ((!private && !protected) || p->record == record) return true;
-    return protected && p->record != V_NO_RECORD &&
-           vala_is_subtype(p, VT(TY_STRUCT_BASE + p->record), VT(TY_STRUCT_BASE + record));
+    for (uint16_t current = p->record; current != V_NO_RECORD; current = vala_enclosing_record(p, current)) {
+        if (current == record ||
+            (protected && vala_is_subtype(p, VT(TY_STRUCT_BASE + current), VT(TY_STRUCT_BASE + record)))) return true;
+    }
+    return false;
 }
 
 static uint16_t builtin_type(CfStr name, CfStr space) {
@@ -153,13 +179,26 @@ static uint16_t builtin_type(CfStr name, CfStr space) {
 }
 
 static int find_delegate(VParser *p, CfStr space, CfStr name) {
+    int found = -1, relative = 0;
     for (uint16_t i = 0; i < p->unit->delegate_count; i++) {
         VDelegate *delegate = &p->unit->delegates[i];
-        if (cf_str_eq(name, delegate->name) &&
-            (space.len ? cf_str_eq(space, delegate->space) : in_namespace(p, delegate->space)))
+        if (!cf_str_eq(name, delegate->name)) continue;
+        if (space.len) {
+            if (cf_str_eq(space, delegate->space)) return i;
+            int depth = relative_space(p->space, space, delegate->space);
+            if (depth > relative) {
+                relative = depth;
+                found = i;
+            }
+        } else if (p->record != V_NO_RECORD &&
+                   cf_str_eq(delegate->space, p->unit->records[p->record].member_space) && delegate->space.len) {
             return i;
+        } else if (in_namespace(p, delegate->space) &&
+                   (found < 0 || delegate->space.len > p->unit->delegates[found].space.len)) {
+            found = i;
+        }
     }
-    return -1;
+    return found;
 }
 
 VType vala_type(VParser *p, bool required) {
@@ -200,13 +239,24 @@ VType vala_type(VParser *p, bool required) {
             base = builtin_type(name, space);
             if (base == UINT16_MAX) record = vala_find_record(p, space, name);
         }
+        int delegate = -1;
+        while (record >= 0 && vala_kind(p) == '.' && p->unit->tokens[p->pos + 1].kind == V_ID) {
+            CfStr members = p->unit->records[record].member_space;
+            if (!members.len) break;
+            CfStr member = p->unit->tokens[p->pos + 1].text;
+            int nested = vala_find_record(p, members, member);
+            if (nested < 0) delegate = find_delegate(p, members, member);
+            if (nested < 0 && delegate < 0) break;
+            p->pos += 2;
+            record = nested;
+        }
         if (record < 0 && vala_kind(p) == '<') record = vala_collection_type(p, space, name);
         if (record >= 0) {
             base = (uint16_t)(TY_STRUCT_BASE + record);
             enum_kind = p->unit->records[record].enum_kind;
         }
         else if (base == UINT16_MAX) {
-            int delegate = find_delegate(p, space, name);
+            if (delegate < 0) delegate = find_delegate(p, space, name);
             if (delegate >= 0) base = (uint16_t)(V_DELEGATE_BASE + delegate);
         }
     }
@@ -578,9 +628,7 @@ static void define_property(VParser *p, VRecord *record, VField *field, uint16_t
     field->storage = automatic && !abstract;
 }
 
-static void declare_member(VParser *p, VRecord *record) {
-    VAttributes attr = vala_attributes(p);
-    uint16_t mods = modifiers(p);
+static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16_t mods) {
     if (vala_at_word(p, CF_STR_LIT("construct")) && p->unit->tokens[p->pos + 1].kind == '{') {
         p->pos++;
         bool is_static = mods == MOD_STATIC;
@@ -745,6 +793,16 @@ static void declare_enum_members(VParser *p, const VRecord *record) {
     vala_expect(p, '}', "'}' after enumerators");
 }
 
+static CfStr intern_namespace(VParser *p, CfStr path) {
+    VUnit *u = p->unit;
+    for (uint16_t i = 0; i < u->namespace_count; i++) {
+        CfStr known = cf_str_cstr(u->namespaces[i]);
+        if (cf_str_eq(path, known)) return known;
+    }
+    if (u->namespace_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many namespaces");
+    return cf_str_terminate(u->namespaces[u->namespace_count++], path);
+}
+
 static CfStr namespace_path(VParser *p, CfStr prefix) {
     char text[CF_IDENT_SIZE];
     size_t length = prefix.len;
@@ -757,14 +815,7 @@ static CfStr namespace_path(VParser *p, CfStr prefix) {
         memcpy(text + length, part.ptr, part.len);
         length += part.len;
     } while (vala_take(p, '.'));
-    CfStr path = cf_str(text, length);
-    VUnit *u = p->unit;
-    for (uint16_t i = 0; i < u->namespace_count; i++) {
-        CfStr known = cf_str_cstr(u->namespaces[i]);
-        if (cf_str_eq(path, known)) return known;
-    }
-    if (u->namespace_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many namespaces");
-    return cf_str_terminate(u->namespaces[u->namespace_count++], path);
+    return intern_namespace(p, cf_str(text, length));
 }
 
 static bool generic_declaration(VParser *p, uint16_t mods) {
@@ -868,6 +919,197 @@ VFunction *vala_specialize(VParser *p, CfStr space, CfStr name) {
     return function;
 }
 
+static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, uint16_t mods);
+
+static bool record_keyword(VParser *p) {
+    return vala_at_word(p, CF_STR_LIT("class")) || vala_at_word(p, CF_STR_LIT("struct")) ||
+           vala_at_word(p, CF_STR_LIT("interface")) || vala_at_word(p, CF_STR_LIT("enum"));
+}
+
+static CfStr member_namespace(VParser *p, VRecord *record) {
+    if (!record->member_space.len) {
+        char path[CF_IDENT_SIZE];
+        size_t length = record->space.len + (record->space.len != 0) + record->name.len;
+        if (length >= sizeof(path)) cf_die(vala_line(p), "Vala: nested type path is too long");
+        size_t prefix = 0;
+        if (record->space.len) {
+            memcpy(path, record->space.ptr, record->space.len);
+            prefix = record->space.len;
+            path[prefix++] = '.';
+        }
+        memcpy(path + prefix, record->name.ptr, record->name.len);
+        record->member_space = intern_namespace(p, cf_str(path, length));
+    }
+    return record->member_space;
+}
+
+static void skip_member(VParser *p) {
+    unsigned parens = 0;
+    for (;;) {
+        int kind = vala_kind(p);
+        if (kind == V_EOF || kind == '}') cf_die(vala_line(p), "Vala: expected a member declaration");
+        if (kind == '(') parens++;
+        if (kind == ')' && parens) parens--;
+        if (kind == '{') {
+            skip_block(p);
+            if (!parens) return;
+        } else if (kind == '=' && !parens) {
+            p->pos++;
+            skip_initializer(p);
+            vala_expect(p, ';', "';' after field declaration");
+            return;
+        } else if (kind == ';' && !parens) {
+            p->pos++;
+            return;
+        } else {
+            p->pos++;
+        }
+    }
+}
+
+static void record_members(VParser *p, VRecord *record, bool predeclare) {
+    vala_expect(p, '{', "'{' after type declaration");
+    vala_enter(p);
+    while (vala_kind(p) != '}' && vala_kind(p) != V_EOF) {
+        if (vala_take(p, ';')) continue;
+        VAttributes attr = vala_attributes(p);
+        uint16_t mods = modifiers(p);
+        if (record_keyword(p) || vala_at_word(p, CF_STR_LIT("delegate"))) {
+            if (!record->is_class) cf_die(vala_line(p), "Vala: nested types require a class or interface");
+            CfStr outer = p->space;
+            p->space = member_namespace(p, record);
+            if (vala_take_word(p, CF_STR_LIT("delegate"))) declare_delegate(p, predeclare, attr);
+            else record_declaration(p, predeclare, attr, mods);
+            p->space = outer;
+        } else if (predeclare) {
+            skip_member(p);
+        } else {
+            declare_member(p, record, attr, mods);
+        }
+    }
+    p->depth--;
+    vala_expect(p, '}', "'}' after members");
+}
+
+static void skip_record_header(VParser *p) {
+    if (vala_take(p, ':')) {
+        while (vala_kind(p) != '{' && vala_kind(p) != V_EOF && vala_kind(p) != '}' && vala_kind(p) != ';')
+            p->pos++;
+    }
+}
+
+static void define_record(VParser *p, uint16_t id) {
+    VRecord *record = &p->unit->records[id];
+    uint16_t enclosing = p->record;
+    p->record = id;
+    record->first_interface = (uint32_t)p->unit->interface_count;
+    if (vala_take(p, ':')) do {
+        if (!record->is_class || record->foreign)
+            cf_die(vala_line(p), "Vala: only source classes can inherit");
+        VType base = vala_type(p, true);
+        if (!vala_is_class(p, base)) cf_die(vala_line(p), "Vala: a base class must be a class");
+        uint16_t parent_id = base.base - TY_STRUCT_BASE;
+        const VRecord *parent = &p->unit->records[parent_id];
+        if (parent->sealed) cf_die(vala_line(p), "Vala: cannot inherit a sealed class");
+        if (parent->foreign && !parent->gobject)
+            cf_die(vala_line(p), "Vala: this imported class cannot be inherited");
+        if (parent->compact != record->compact)
+            cf_die(vala_line(p), "Vala: compact classes can only inherit from compact classes");
+        if (parent->interface) {
+            for (uint16_t i = 0; i < record->interface_count; i++)
+                if (p->unit->interfaces[record->first_interface + i].record == parent_id)
+                    cf_die(vala_line(p), "Vala: duplicate interface '%.*s'", CF_STR_FMT(parent->name));
+            p->unit->interfaces = vala_grow(p->unit->interfaces, &p->unit->interface_capacity,
+                sizeof(*p->unit->interfaces), p->unit->interface_count + 1);
+            p->unit->interfaces[p->unit->interface_count++] = (VInterface){.record = parent_id};
+            record->interface_count++;
+        } else {
+            if (record->parent != V_NO_RECORD)
+                cf_die(vala_line(p), "Vala: a type can only have one base class");
+            record->parent = parent_id;
+        }
+    } while (vala_take(p, ','));
+    record->first_field = (uint32_t)p->unit->field_count;
+    if (record->enum_kind) declare_enum_members(p, record);
+    else record_members(p, record, false);
+    p->record = enclosing;
+}
+
+static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, uint16_t mods) {
+    bool class_type = vala_take_word(p, CF_STR_LIT("class"));
+    bool interface = !class_type && vala_take_word(p, CF_STR_LIT("interface"));
+    bool enum_type = !class_type && !interface && vala_take_word(p, CF_STR_LIT("enum"));
+    if (attr.flags && !enum_type) cf_die(vala_line(p), "Vala: Flags attribute requires an enum");
+    if (!class_type && !interface && !enum_type && !vala_take_word(p, CF_STR_LIT("struct"))) return false;
+    CfStr name = vala_name(p);
+    uint16_t enclosing = p->record;
+    if (!predeclare) {
+        if (enclosing != V_NO_RECORD) {
+            /* Define nested types after the outer type's contiguous field list. */
+            skip_record_header(p);
+            skip_block(p);
+        } else {
+            int id = vala_find_record(p, p->space, name);
+            if (id < 0) cf_die(vala_line(p), "Vala: missing type declaration");
+            define_record(p, (uint16_t)id);
+        }
+        return true;
+    }
+    bool foreign = (mods & MOD_EXTERN) || (p->binding_source && class_type);
+    if (foreign && !attr.compact && !p->binding_source)
+        cf_die(vala_line(p), "Vala: external classes require [Compact]");
+    if (attr.compact && !class_type) cf_die(vala_line(p), "Vala: Compact attribute requires a class");
+    if ((mods & MOD_ABSTRACT) && (!class_type || attr.compact || foreign))
+        cf_die(vala_line(p), "Vala: only non-compact source classes can be abstract");
+    if ((mods & MOD_SEALED) && (!class_type || (mods & MOD_ABSTRACT)))
+        cf_die(vala_line(p), "Vala: only concrete classes can be sealed");
+    if (mods & MOD_STATIC) cf_die(vala_line(p), "Vala: mark class members static instead of the type");
+    if (mods & (MOD_OVERRIDE | MOD_VIRTUAL)) cf_die(vala_line(p), "Vala: invalid type modifier");
+    for (uint16_t i = 0; i < p->unit->record_count; i++) {
+        const VRecord *record = &p->unit->records[i];
+        if (cf_str_eq(record->name, name) && cf_str_eq(record->space, p->space))
+            cf_die(vala_line(p), "Vala: duplicate type '%.*s'", CF_STR_FMT(name));
+    }
+    if (p->unit->record_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many types");
+    uint16_t id = p->unit->record_count++;
+    VRecord *record = &p->unit->records[id];
+    *record = (VRecord){.name = name, .space = p->space, .native_prefix = p->native_prefix,
+        .binding_source = p->binding_source, .declaration = p->pos, .enclosing = (uint16_t)(enclosing + 1),
+        .is_class = class_type || interface, .compact = attr.compact, .opaque = attr.opaque,
+        .interface = interface, .abstract = (mods & MOD_ABSTRACT) != 0, .sealed = (mods & MOD_SEALED) != 0,
+        .foreign = foreign, .defined = foreign || enum_type || interface, .cprefix = attr.cprefix,
+        .enum_kind = enum_type ? attr.flags ? 2 : 1 : 0,
+        .ref_function = attr.ref_function, .unref_function = attr.unref_function,
+        .dup_function = attr.dup_function, .free_function = attr.free_function,
+        .ref_function_void = attr.ref_function_void, .release_core = -1, .parent = V_NO_RECORD,
+    };
+    skip_record_header(p);
+    if (enum_type) {
+        skip_block(p);
+    } else {
+        p->record = id;
+        record_members(p, record, true);
+        p->record = enclosing;
+    }
+    return true;
+}
+
+static void define_nested_records(VParser *p) {
+    uint32_t pos = p->pos;
+    for (uint16_t id = 0; id < p->unit->record_count; id++) {
+        const VRecord *record = &p->unit->records[id];
+        if (!record->enclosing) continue;
+        p->space = record->space;
+        p->native_prefix = record->native_prefix;
+        p->binding_source = record->binding_source;
+        p->pos = record->declaration;
+        define_record(p, id);
+    }
+    p->pos = pos;
+    p->space = p->native_prefix = (CfStr){0};
+    p->binding_source = false;
+}
+
 static void declarations(VParser *p, bool predeclare) {
     while (vala_kind(p) != V_EOF && vala_kind(p) != '}') {
         if (vala_take(p, ';')) continue;
@@ -902,84 +1144,7 @@ static void declarations(VParser *p, bool predeclare) {
             p->native_prefix = previous_prefix;
             continue;
         }
-        bool class_type = vala_take_word(p, CF_STR_LIT("class"));
-        bool interface = !class_type && vala_take_word(p, CF_STR_LIT("interface"));
-        bool enum_type = !class_type && !interface && vala_take_word(p, CF_STR_LIT("enum"));
-        if (attr.flags && !enum_type) cf_die(vala_line(p), "Vala: Flags attribute requires an enum");
-        if (class_type || interface || enum_type || vala_take_word(p, CF_STR_LIT("struct"))) {
-            CfStr name = vala_name(p);
-            bool foreign = (mods & MOD_EXTERN) || (p->binding_source && class_type);
-            if (foreign && !attr.compact && !p->binding_source)
-                cf_die(vala_line(p), "Vala: external classes require [Compact]");
-            if (predeclare) {
-                for (uint16_t i = 0; i < p->unit->record_count; i++) {
-                    if (cf_str_eq(p->unit->records[i].name, name) &&
-                        cf_str_eq(p->unit->records[i].space, p->space))
-                        cf_die(vala_line(p), "Vala: duplicate type '%.*s'", CF_STR_FMT(name));
-                }
-                if (p->unit->record_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many types");
-                p->unit->records[p->unit->record_count++] = (VRecord){.name = name, .space = p->space,
-                    .is_class = class_type || interface, .compact = attr.compact, .opaque = attr.opaque,
-                    .interface = interface,
-                    .abstract = (mods & MOD_ABSTRACT) != 0, .sealed = (mods & MOD_SEALED) != 0,
-                    .foreign = foreign, .defined = foreign || enum_type || interface, .cprefix = attr.cprefix,
-                    .enum_kind = enum_type ? attr.flags ? 2 : 1 : 0,
-                    .ref_function = attr.ref_function, .unref_function = attr.unref_function,
-                    .dup_function = attr.dup_function, .free_function = attr.free_function,
-                    .ref_function_void = attr.ref_function_void,
-                    .release_core = -1, .parent = V_NO_RECORD};
-                if ((mods & MOD_ABSTRACT) && (!class_type || attr.compact || foreign))
-                    cf_die(vala_line(p), "Vala: only non-compact source classes can be abstract");
-                if ((mods & MOD_SEALED) && (!class_type || (mods & MOD_ABSTRACT)))
-                    cf_die(vala_line(p), "Vala: only concrete classes can be sealed");
-                if (mods & MOD_STATIC) cf_die(vala_line(p), "Vala: mark class members static instead of the type");
-                if (mods & (MOD_OVERRIDE | MOD_VIRTUAL))
-                    cf_die(vala_line(p), "Vala: invalid type modifier");
-                while (vala_kind(p) != '{' && vala_kind(p) != V_EOF && vala_kind(p) != '}') p->pos++;
-                skip_block(p);
-            } else {
-                int id = vala_find_record(p, p->space, name);
-                p->record = (uint16_t)id;
-                VRecord *record = &p->unit->records[id];
-                record->first_interface = (uint32_t)p->unit->interface_count;
-                if (vala_take(p, ':')) do {
-                    if (!record->is_class || record->foreign)
-                        cf_die(vala_line(p), "Vala: only source classes can inherit");
-                    VType base = vala_type(p, true);
-                    if (!vala_is_class(p, base))
-                        cf_die(vala_line(p), "Vala: a base class must be a class");
-                    uint16_t parent_id = base.base - TY_STRUCT_BASE;
-                    const VRecord *parent = &p->unit->records[parent_id];
-                    if (parent->sealed) cf_die(vala_line(p), "Vala: cannot inherit a sealed class");
-                    if (parent->foreign && !parent->gobject)
-                        cf_die(vala_line(p), "Vala: this imported class cannot be inherited");
-                    if (parent->compact != record->compact)
-                        cf_die(vala_line(p), "Vala: compact classes can only inherit from compact classes");
-                    if (parent->interface) {
-                        for (uint16_t i = 0; i < record->interface_count; i++)
-                            if (p->unit->interfaces[record->first_interface + i].record == parent_id)
-                                cf_die(vala_line(p), "Vala: duplicate interface '%.*s'", CF_STR_FMT(parent->name));
-                        p->unit->interfaces = vala_grow(p->unit->interfaces, &p->unit->interface_capacity,
-                            sizeof(*p->unit->interfaces), p->unit->interface_count + 1);
-                        p->unit->interfaces[p->unit->interface_count++] = (VInterface){.record = parent_id};
-                        record->interface_count++;
-                    } else {
-                        if (record->parent != V_NO_RECORD)
-                            cf_die(vala_line(p), "Vala: a type can only have one base class");
-                        record->parent = parent_id;
-                    }
-                } while (vala_take(p, ','));
-                record->first_field = (uint32_t)p->unit->field_count;
-                if (enum_type) declare_enum_members(p, record);
-                else {
-                    vala_expect(p, '{', "'{'");
-                    while (vala_kind(p) != '}' && vala_kind(p) != V_EOF) declare_member(p, record);
-                    vala_expect(p, '}', "'}' after members");
-                }
-                p->record = V_NO_RECORD;
-            }
-            continue;
-        }
+        if (record_declaration(p, predeclare, attr, mods)) continue;
         if (predeclare) {
             while (vala_kind(p) != '{' && vala_kind(p) != ';' &&
                    vala_kind(p) != '}' && vala_kind(p) != V_EOF)
@@ -2220,6 +2385,7 @@ void vala_compile_pipeline(const char *source) {
     vala_import_gobject(&p);
     parse_sources(&p, first, true);
     parse_sources(&p, first, false);
+    define_nested_records(&p);
     for (uint16_t i = 0; i < unit.import_count; i++) {
         CfStr name = unit.imports[i];
         if ((cf_str_eq(name, CF_STR_LIT("GLib")) && vala_has_glib()) ||

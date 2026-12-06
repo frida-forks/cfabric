@@ -120,6 +120,9 @@ Static fields and properties use shared class storage and can be accessed by
 type name. Constant initializers are available immediately. Runtime
 initializers and `static construct` run once when the class is initialized.
 Static members support locking in the GObject profile.
+Classes and interfaces can contain nested classes, interfaces, structs, enums,
+and delegates. Use `Outer.Inner` to qualify a nested type outside its scope.
+Declarations can refer to nested types defined later in the enclosing type.
 Interfaces with a GObject prerequisite register with GType as well. Their
 prerequisites and method tables are visible to native GObject callers.
 Ordinary non-compact classes in the GObject profile register as fundamental
