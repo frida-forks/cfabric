@@ -427,7 +427,10 @@ static int write_par_runtime_c(const char *path, int max_threads) {
     return 0;
 }
 
-static enum { OS_SEL_HOST, OS_SEL_LINUX, OS_SEL_MACOS } g_os_sel = OS_SEL_HOST;
+static enum {
+    OS_SEL_HOST, OS_SEL_LINUX, OS_SEL_MACOS,
+    OS_SEL_FREEBSD, OS_SEL_NETBSD, OS_SEL_OPENBSD, OS_SEL_ANDROID, OS_SEL_IOS
+} g_os_sel = OS_SEL_HOST;
 
 static int write_hosted_object(const char *path) {
     FILE *out = fopen(path, "wb");
@@ -435,11 +438,20 @@ static int write_hosted_object(const char *path) {
         fprintf(stderr, "cfabric: cannot create temporary object: %s\n", strerror(errno));
         return 1;
     }
-    bool use_macho = (g_os_sel == OS_SEL_MACOS);
+    bool use_macho = (g_os_sel == OS_SEL_MACOS || g_os_sel == OS_SEL_IOS);
 #ifdef __APPLE__
     if (g_os_sel == OS_SEL_HOST) use_macho = true;
 #endif
-    bool ok = (use_macho ? cf_arm64_write_macho(out) : cf_arm64_write_elf(out)) && !ferror(out);
+    bool ok;
+    if (use_macho) {
+        ok = cf_arm64_write_macho_platform(out, g_os_sel == OS_SEL_IOS ? 2u : 1u) && !ferror(out);
+    } else {
+        uint8_t osabi = 0;
+        if (g_os_sel == OS_SEL_FREEBSD) osabi = 9;
+        else if (g_os_sel == OS_SEL_NETBSD) osabi = 2;
+        else if (g_os_sel == OS_SEL_OPENBSD) osabi = 12;
+        ok = cf_arm64_write_elf_osabi(out, osabi) && !ferror(out);
+    }
     if (fclose(out) != 0) ok = false;
     if (!ok) fprintf(stderr, "cfabric: cannot write temporary object\n");
     return ok ? 0 : 1;
@@ -893,6 +905,21 @@ int main(int argc, char **argv) {
         }
         if (strcmp(a, "--os=macos") == 0) {
             g_cf.target_os = HOST_OS; g_os_sel = OS_SEL_MACOS; continue;
+        }
+        if (strcmp(a, "--os=ios") == 0) {
+            g_cf.target_os = HOST_OS; g_os_sel = OS_SEL_IOS; continue;
+        }
+        if (strcmp(a, "--os=freebsd") == 0) {
+            g_cf.target_os = HOST_OS; g_os_sel = OS_SEL_FREEBSD; continue;
+        }
+        if (strcmp(a, "--os=netbsd") == 0) {
+            g_cf.target_os = HOST_OS; g_os_sel = OS_SEL_NETBSD; continue;
+        }
+        if (strcmp(a, "--os=openbsd") == 0) {
+            g_cf.target_os = HOST_OS; g_os_sel = OS_SEL_OPENBSD; continue;
+        }
+        if (strcmp(a, "--os=android") == 0) {
+            g_cf.target_os = HOST_OS; g_os_sel = OS_SEL_ANDROID; continue;
         }
         if (strcmp(a, "--arch=rv64") == 0 || strcmp(a, "--arch=riscv64") == 0 || strcmp(a, "--arch=riscv") == 0) {
             g_cf.target_arch = ARCH_RV64; continue;

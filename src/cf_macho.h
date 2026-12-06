@@ -14,6 +14,7 @@
 #define LC_DYSYMTAB 0xb
 #define LC_BUILD_VERSION 0x32
 #define PLATFORM_MACOS 1
+#define PLATFORM_IOS 2
 
 #define VM_PROT_READ 0x01
 #define VM_PROT_WRITE 0x02

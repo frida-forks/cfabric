@@ -1151,7 +1151,9 @@ static inline bool cf_arm64_object_pipeline_active(void) { return false; }
 bool     cf_load_object_batch(void);
 bool     cf_object_batch_is_whole_tu(void);
 bool     cf_arm64_write_elf(FILE *out);
+bool     cf_arm64_write_elf_osabi(FILE *out, uint8_t osabi);
 bool     cf_arm64_write_macho(FILE *out);
+bool     cf_arm64_write_macho_platform(FILE *out, uint32_t platform);
 const GlobalInit *cf_global_initializers(uint32_t *count);
 void     cf_bitstream_emit_x64(void);
 enum CfX64FixKind {

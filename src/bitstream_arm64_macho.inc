@@ -261,6 +261,8 @@ static int macho_compare_symbol(const void *ap, const void *bp) {
     return strcmp(a->name, b->name);
 }
 
+static uint32_t g_macho_platform = PLATFORM_MACOS;
+
 static bool macho_write(FILE *out, MachObject *obj) {
     /* Mark sections as splittable at symbol boundaries.  Besides enabling
      * dead-strip, ld64 (observed with ld-1167.5 in Xcode 16.4) only coalesces
@@ -278,7 +280,7 @@ static bool macho_write(FILE *out, MachObject *obj) {
         .fileoff = first, .maxprot = VM_PROT_ALL, .initprot = VM_PROT_ALL, .nsects = M_SECTION_COUNT,
     };
     struct build_version_command build = {
-        .cmd = LC_BUILD_VERSION, .cmdsize = sizeof(build), .platform = PLATFORM_MACOS,
+        .cmd = LC_BUILD_VERSION, .cmdsize = sizeof(build), .platform = g_macho_platform,
         .minos = macho_min_version(),
     };
     uint32_t address = 0, last = first;
@@ -374,6 +376,11 @@ static bool macho_write(FILE *out, MachObject *obj) {
     fwrite(obj->strings, 1, obj->strings_size, out);
     free(order);
     return !ferror(out);
+}
+
+bool cf_arm64_write_macho_platform(FILE *out, uint32_t platform) {
+    g_macho_platform = platform;
+    return cf_arm64_write_macho(out);
 }
 
 bool cf_arm64_write_macho(FILE *out) {

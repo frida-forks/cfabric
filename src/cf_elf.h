@@ -30,6 +30,10 @@ typedef uint64_t Elf64_Off;
 #define ELFDATA2LSB 1
 #define EV_CURRENT 1
 #define ELFOSABI_NONE 0
+#define ELFOSABI_NETBSD 2
+#define ELFOSABI_LINUX 3
+#define ELFOSABI_FREEBSD 9
+#define ELFOSABI_OPENBSD 12
 
 #define ET_REL 1
 #define EM_AARCH64 183

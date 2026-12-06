@@ -210,6 +210,8 @@ static void elf_pad(FILE *out, uint64_t size) {
     }
 }
 
+static uint8_t g_elf_osabi = ELFOSABI_NONE;
+
 static bool elf_write(FILE *out, ArmElfObject *obj) {
     Elf64_Ehdr header = {
         .e_ident = { ELFMAG0, ELFMAG1, ELFMAG2, ELFMAG3, ELFCLASS64, ELFDATA2LSB, EV_CURRENT },
@@ -224,6 +226,7 @@ static bool elf_write(FILE *out, ArmElfObject *obj) {
         sh->sh_offset = (offset + mask) & ~mask;
         if (sh->sh_type != SHT_NOBITS) offset = sh->sh_offset + sh->sh_size;
     }
+    header.e_ident[EI_OSABI] = g_elf_osabi;
     header.e_shoff = (offset + 7) & ~UINT64_C(7);
     fwrite(&header, sizeof(header), 1, out);
     offset = sizeof(header);
@@ -239,6 +242,11 @@ static bool elf_write(FILE *out, ArmElfObject *obj) {
     for (unsigned i = 0; i < E_COUNT; i++)
         fwrite(&obj->sections[i].header, sizeof(Elf64_Shdr), 1, out);
     return !ferror(out);
+}
+
+bool cf_arm64_write_elf_osabi(FILE *out, uint8_t osabi) {
+    g_elf_osabi = osabi;
+    return cf_arm64_write_elf(out);
 }
 
 bool cf_arm64_write_elf(FILE *out) {
