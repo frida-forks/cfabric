@@ -31,16 +31,21 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 NUM = r"(0x[0-9a-f]+|\d+)"
 NUM_NC = r"(?:0x[0-9a-f]+|\d+)"
+SHIFT = r"(?:,\s*lsl\s*#(" + NUM_NC + r"))?"
 PROLOGUE = re.compile(r"stp\s+x29, x30, \[sp, #-" + NUM + r"\]!")
-SUB_SP = re.compile(r"sub\s+sp, sp, #" + NUM)
+SUB_SP = re.compile(r"sub\s+sp, sp, #" + NUM + SHIFT)
 SP_REF = re.compile(r"\[sp, #(" + NUM_NC + r")\]")
-ADD_SP = re.compile(r"add\s+(x\d+), sp, #(" + NUM_NC + r")")
-SUB_REG_SP = re.compile(r"sub\s+(x\d+), sp, #(" + NUM_NC + r")")
+ADD_SP = re.compile(r"add\s+(x\d+), sp, #(" + NUM_NC + r")" + SHIFT)
+SUB_REG_SP = re.compile(r"sub\s+(x\d+), sp, #(" + NUM_NC + r")" + SHIFT)
+ADD_REG_IMM = re.compile(r"add\s+(x\d+), (x\d+), #(" + NUM_NC + r")" + SHIFT)
 REG_REF = re.compile(r"\[(x\d+)(?:, #(" + NUM_NC + r"))?\]")
 
 
-def to_int(text):
-    return int(text, 16) if text.lower().startswith("0x") else int(text)
+def to_int(text, shift=None):
+    val = int(text, 16) if text.lower().startswith("0x") else int(text)
+    if shift is not None:
+        val <<= int(shift, 16) if shift.lower().startswith("0x") else int(shift)
+    return val
 
 
 def disassemble(obj):
@@ -67,16 +72,24 @@ def scan_object(obj):
         for addr, ins in rows[start:end]:
             m = SUB_SP.match(ins)
             if m:
-                frame += to_int(m.group(1))
+                frame += to_int(m.group(1), m.group(2))
                 from_sp.clear()
                 continue
             m = ADD_SP.match(ins)
             if m:
-                from_sp[m.group(1)] = to_int(m.group(2))
+                from_sp[m.group(1)] = to_int(m.group(2), m.group(3))
                 continue
             m = SUB_REG_SP.match(ins)
             if m:
-                from_sp[m.group(1)] = -to_int(m.group(2))
+                from_sp[m.group(1)] = -to_int(m.group(2), m.group(3))
+                continue
+            m = ADD_REG_IMM.match(ins)
+            if m:
+                dst, src = m.group(1), m.group(2)
+                if src in from_sp:
+                    from_sp[dst] = from_sp[src] + to_int(m.group(3), m.group(4))
+                else:
+                    from_sp.pop(dst, None)
                 continue
             for m in SP_REF.finditer(ins):
                 off = to_int(m.group(1))
