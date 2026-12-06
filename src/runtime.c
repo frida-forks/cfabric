@@ -252,7 +252,6 @@ static int s_write_on;
 static int s_slab_rx;
 
 void cf_fabric_write_enable(void) {
-    s_write_on = 1;
 #if CF_ABI_DARWIN
     /* A MAP_JIT slab is switched by the platform toggle -- mprotect cannot make
      * it executable afterwards (empirically: the code then faults on entry).  A
@@ -260,43 +259,50 @@ void cf_fabric_write_enable(void) {
      * process-wide per thread. */
     if (s_slab_is_mapjit) {
         pthread_jit_write_protect_np(0);
+        s_write_on = 1;
         return;
     }
 #endif
+    size_t slab_sz = g_cf.jit_slab_size ? g_cf.jit_slab_size : JIT_BUF_SIZE;
     if (s_slab_shared) {
         if (s_slab_rx) {
-            mprotect(g_cf.jit_slab_base,
-                     g_cf.jit_slab_size ? g_cf.jit_slab_size : JIT_BUF_SIZE,
-                     PROT_READ | PROT_WRITE);
+            if (mprotect(g_cf.jit_slab_base, slab_sz, PROT_READ | PROT_WRITE) != 0) {
+                cf_die(0, "mprotect(RW) failed: %s", strerror(errno));
+            }
             s_slab_rx = 0;
         }
+        s_write_on = 1;
         return;
     }
-    mprotect(g_cf.jit_slab_base,
-             g_cf.jit_slab_size ? g_cf.jit_slab_size : JIT_BUF_SIZE,
-             PROT_READ | PROT_WRITE);
+    if (mprotect(g_cf.jit_slab_base, slab_sz, PROT_READ | PROT_WRITE) != 0) {
+        cf_die(0, "mprotect(RW) failed: %s", strerror(errno));
+    }
+    s_write_on = 1;
 }
 
 void cf_fabric_exec_enable(void) {
-    s_write_on = 0;
 #if CF_ABI_DARWIN
     if (s_slab_is_mapjit) {
         pthread_jit_write_protect_np(1);
+        s_write_on = 0;
         return;
     }
 #endif
+    size_t slab_sz = g_cf.jit_slab_size ? g_cf.jit_slab_size : JIT_BUF_SIZE;
     if (s_slab_shared) {
         if (!s_slab_rx) {
-            mprotect(g_cf.jit_slab_base,
-                     g_cf.jit_slab_size ? g_cf.jit_slab_size : JIT_BUF_SIZE,
-                     PROT_READ | PROT_EXEC);
+            if (mprotect(g_cf.jit_slab_base, slab_sz, PROT_READ | PROT_EXEC) != 0) {
+                cf_die(0, "mprotect(RX) failed: %s", strerror(errno));
+            }
             s_slab_rx = 1;
         }
+        s_write_on = 0;
         return;
     }
-    mprotect(g_cf.jit_slab_base,
-             g_cf.jit_slab_size ? g_cf.jit_slab_size : JIT_BUF_SIZE,
-             PROT_READ | PROT_EXEC);
+    if (mprotect(g_cf.jit_slab_base, slab_sz, PROT_READ | PROT_EXEC) != 0) {
+        cf_die(0, "mprotect(RX) failed: %s", strerror(errno));
+    }
+    s_write_on = 0;
 }
 
 void cf_fabric_flush_icache(void *ptr, size_t len) {
