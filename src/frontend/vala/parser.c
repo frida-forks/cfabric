@@ -371,6 +371,17 @@ static void declare_constant(VParser *p, uint8_t mods, CfStr symbol) {
 static void declare_member(VParser *p, VRecord *record) {
     VAttributes attr = vala_attributes(p);
     uint8_t mods = modifiers(p);
+    if (vala_take(p, '~')) {
+        CfStr name = vala_name(p);
+        if (!record->is_class || record->foreign || !cf_str_eq(name, record->name) ||
+            mods || record->destructor)
+            cf_die(vala_line(p), "Vala: invalid destructor");
+        if (vala_kind(p) != '(' || p->unit->tokens[p->pos + 1].kind != ')')
+            cf_die(vala_line(p), "Vala: a destructor takes no parameters");
+        record->destructor = p->unit->function_count + 1;
+        define_function(p, CF_STR_LIT("~"), VT(TY_VOID), MOD_PRIVATE, false, attr);
+        return;
+    }
     if (vala_take_word(p, CF_STR_LIT("const"))) {
         declare_constant(p, mods, (CfStr){0});
         return;

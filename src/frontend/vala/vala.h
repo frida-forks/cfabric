@@ -73,7 +73,7 @@ typedef struct {
     CfStr cprefix, ref_function, unref_function, dup_function, free_function;
     uint32_t first_field, field_count, size, align;
     int release_core;
-    uint16_t parent;
+    uint16_t parent, destructor;
     const char *void_signal;
     VType key_type, element_type;
     enum VCollection collection;

@@ -132,6 +132,20 @@ int main () {
 }
 """
 
+DESTRUCTORS = r"""
+[Compact]
+public class Resource {
+    public int n = 7;
+    ~Resource () { print ("resource=%d\n", n); }
+}
+class Owner {
+    private Resource resource = new Resource ();
+    private int value () { return resource.n; }
+    ~Owner () { print ("owner=%d\n", this.value ()); }
+}
+void main () { var owner = new Owner (); }
+"""
+
 DELEGATES = r"""
 delegate int Mapper (int n);
 int increment (int n) { return n + 1; }
@@ -542,6 +556,8 @@ def main():
         expect(run(*posix_cli, objects), "14 17 19 18\n")
         compact = fixture(directory, "compact.vala", COMPACT)
         expect(run(*posix_cli, compact), code=42)
+        destructors = fixture(directory, "destructors.vala", DESTRUCTORS)
+        expect(run(*posix_cli, destructors), "owner=7\nresource=7\n")
         delegates = fixture(directory, "delegates.vala", DELEGATES)
         expect(run(*posix_cli, delegates), code=42)
         closures = fixture(directory, "closures.vala", CLOSURES)

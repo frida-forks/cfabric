@@ -837,6 +837,15 @@ static void emit_reference_helper(VParser *p, int id, const VRecord *record) {
         if (record) vala_branch(p, OP_BRNZ, refs, end);
     }
     if (record) {
+        if (record->destructor) {
+            if (!record->compact) {
+                /* The destructor can call other methods on the still-live instance. */
+                vala_node(p, OP_MEM_ST, 0, MEM_I64, address, V_NONE, vala_int(p, 1), 0);
+            }
+            const VFunction *destructor = &p->unit->functions[record->destructor - 1];
+            VExpr receiver = vala_value(VP(TY_VOID), address);
+            call(p, OP_CORE_CALL, destructor->core, VT(TY_VOID), &receiver, 1, 1);
+        }
         for (uint32_t i = 0; i < record->field_count; i++) {
             VField *field = &p->unit->fields[record->first_field + i];
             if (!field->managed_string && !vala_owns_class(p, field->type)) continue;

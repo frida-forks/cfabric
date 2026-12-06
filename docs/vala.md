@@ -74,6 +74,8 @@ locals, and return values.
 header. An owning local releases the instance at scope exit, while an
 `unowned` reference borrows it. Use `[Compact (opaque = true)]` for private
 instance fields.
+Use `~ClassName ()` to run a destructor before the compiler releases the
+instance's fields and storage.
 
 ## Native calls
 
