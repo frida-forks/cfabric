@@ -32,3 +32,4 @@ prog.wasm
 /a.out
 cf_hosted_surface.tmp
 .savegame/
+obj_dir/
