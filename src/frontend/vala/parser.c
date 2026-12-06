@@ -65,6 +65,8 @@ VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, b
 }
 
 static uint16_t builtin_type(CfStr name, CfStr space) {
+    if ((!space.len || cf_str_eq(space, CF_STR_LIT("GLib"))) &&
+        cf_str_eq(name, CF_STR_LIT("Type")) && vala_has_glib()) return V_GTYPE;
     static const struct { const char *name; uint16_t base; } types[] = {
         {"void", TY_VOID}, {"bool", TY_BOOL}, {"char", TY_I8}, {"uchar", TY_U8},
         {"int8", TY_I8}, {"uint8", TY_U8}, {"int16", TY_I16}, {"uint16", TY_U16},
@@ -143,6 +145,7 @@ VType vala_type(VParser *p, bool required) {
     }
     VType type = VT(base);
     type.enum_kind = enum_kind;
+    if (base == V_GTYPE) type = vala_gtype();
     while (vala_take(p, '*')) {
         if (type.stars == UINT8_MAX - 2) cf_die(vala_line(p), "Vala: too many pointer indirections");
         type.stars++;

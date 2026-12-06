@@ -485,28 +485,39 @@ void cf_add_include_dir(const char *dir) {
     g_cf.inc_dirs[g_cf.inc_dir_count++] = copy;
 }
 
-void cf_load_runtime_libraries(uint32_t libraries, int line) {
-    if (!(libraries & CF_RUNTIME_GLIB)) return;
-    static void *handle;
-    if (handle || (g_cf.cli_flags & (CLI_HOSTED | CLI_VERILOG | CLI_BARE_METAL)) ||
-        g_cf.target_arch != HOST_ARCH || g_cf.target_os != HOST_OS)
-        return;
-    const char *path = getenv("CFABRIC_GLIB");
+static void *load_glib_library(bool gobject, int line) {
+    const char *setting = gobject ? "CFABRIC_GOBJECT" : "CFABRIC_GLIB";
+    const char *library = gobject ? "GObject" : "GLib";
+    const char *path = getenv(setting);
     if (path && *path) {
-        handle = dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
-        if (!handle) cf_die(line, "cannot load GLib from '%s': %s", path, dlerror());
-        return;
+        void *handle = dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
+        if (!handle) cf_die(line, "cannot load %s from '%s': %s", library, path, dlerror());
+        return handle;
     }
 #ifdef __APPLE__
-    const char *names[] = {"libglib-2.0.0.dylib", "/opt/homebrew/lib/libglib-2.0.0.dylib"};
+    const char *names[] = {
+        gobject ? "libgobject-2.0.0.dylib" : "libglib-2.0.0.dylib",
+        gobject ? "/opt/homebrew/lib/libgobject-2.0.0.dylib" : "/opt/homebrew/lib/libglib-2.0.0.dylib",
+    };
 #else
-    const char *names[] = {"libglib-2.0.so.0", "libglib-2.0.so"};
+    const char *names[] = {
+        gobject ? "libgobject-2.0.so.0" : "libglib-2.0.so.0",
+        gobject ? "libgobject-2.0.so" : "libglib-2.0.so",
+    };
 #endif
     for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
-        handle = dlopen(names[i], RTLD_LAZY | RTLD_GLOBAL);
-        if (handle) return;
+        void *handle = dlopen(names[i], RTLD_LAZY | RTLD_GLOBAL);
+        if (handle) return handle;
     }
-    cf_die(line, "GLib is required for this call; set CFABRIC_GLIB to its shared library");
+    cf_die(line, "%s is required for this call; set %s to its shared library", library, setting);
+}
+
+void cf_load_runtime_libraries(uint32_t libraries, int line) {
+    static void *glib, *gobject;
+    if ((g_cf.cli_flags & (CLI_HOSTED | CLI_VERILOG | CLI_BARE_METAL)) ||
+        g_cf.target_arch != HOST_ARCH || g_cf.target_os != HOST_OS) return;
+    if ((libraries & CF_RUNTIME_GLIB) && !glib) glib = load_glib_library(false, line);
+    if ((libraries & CF_RUNTIME_GOBJECT) && !gobject) gobject = load_glib_library(true, line);
 }
 
 static void *cf_resolve_internal(const char *name, int loud) {

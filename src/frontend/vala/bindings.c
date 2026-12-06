@@ -59,6 +59,16 @@ bool vala_has_glib(void) {
 }
 
 const VBinding *vala_method_binding(VType receiver, CfStr name) {
+    static const VBinding gtype[] = {
+        {.path = "name", .symbol = "g_type_name", .result = {.base = V_STRING, .unowned = true},
+         .params = {{.base = V_GTYPE, .enum_kind = 3}}, .count = 1, .flags = V_BIND_GOBJECT},
+        {.path = "is_a", .symbol = "g_type_is_a", .result = T(TY_BOOL),
+         .params = {{.base = V_GTYPE, .enum_kind = 3}, {.base = V_GTYPE, .enum_kind = 3}},
+         .count = 2, .flags = V_BIND_GOBJECT},
+    };
+    if (receiver.base == V_GTYPE && vala_is_enum(receiver))
+        for (size_t i = 0; i < sizeof(gtype) / sizeof(*gtype); i++)
+            if (cf_str_eq(name, cf_str_cstr(gtype[i].path))) return &gtype[i];
     static const VBinding glib_printf =
         FORMAT("printf", "g_strdup_printf", V_STRING, V_BIND_GLIB | V_BIND_OWNED_RESULT);
     if (!vala_posix_profile() && vala_types_equal(receiver, VT(V_STRING)) &&
@@ -67,6 +77,27 @@ const VBinding *vala_method_binding(VType receiver, CfStr name) {
         if (vala_types_equal(receiver, methods[i].receiver) &&
             cf_str_eq(name, cf_str_cstr(methods[i].binding.path))) return &methods[i].binding;
     return NULL;
+}
+
+VExpr vala_typeof(VParser *p, VType type) {
+    if (!vala_has_glib()) cf_die(vala_line(p), "Vala: typeof requires the GObject bindings");
+    if (vala_is_foreign(p, type)) {
+        const char *symbol = p->unit->records[type.base - TY_STRUCT_BASE].type_function;
+        if (symbol) {
+            VBinding binding = {.path = "typeof", .symbol = symbol, .result = vala_gtype(),
+                                .flags = V_BIND_GOBJECT};
+            return vala_call_binding(p, &binding, NULL, 0);
+        }
+    }
+    static const uint8_t ids[] = {
+        [TY_VOID] = 1, [TY_BOOL] = 5, [TY_I8] = 3, [TY_U8] = 4,
+        [TY_I16] = 6, [TY_U16] = 7, [TY_I32] = 6, [TY_U32] = 7,
+        [TY_I64] = 10, [TY_U64] = 11, [TY_F32] = 14, [TY_F64] = 15,
+    };
+    unsigned id = type.stars ? 17 : vala_types_equal(type, VT(V_STRING)) ? 16 :
+                  !type.array && type.base < sizeof(ids) ? ids[type.base] : 0;
+    if (!id) cf_die(vala_line(p), "Vala: type has no registered GType");
+    return vala_value(vala_gtype(), vala_int(p, id << 2));
 }
 
 const VBinding *vala_binding(CfStr path, bool posix) {

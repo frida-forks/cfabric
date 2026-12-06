@@ -101,7 +101,10 @@ directories and `PKG_CONFIG_LIBDIR` to override the default directories.
     ./cfabric --pkg glib-2.0 -o example example.vala
     ./cfabric --pkg gtk4 -o gtkhello examples/vala/gtkhello.vala
 
-Imported GObject instances use the library's reference operations. The GTK
+Imported GObject instances use the library's reference operations.
+`typeof` returns the native `GLib.Type` for scalar and imported GObject
+types. Its `name()` and `is_a()` methods call the GObject runtime.
+The GTK
 subset supports connecting parameterless signal lambdas with read-only
 captures. Captured objects stay alive until disconnection, and a capture
 that names the signal sender can use the callback's instance argument.

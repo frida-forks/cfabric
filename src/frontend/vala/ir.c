@@ -110,6 +110,7 @@ uint8_t vala_flags(VType type) {
 
 static uint8_t mem_kind(VType type) {
     if (vala_is_pointer(type)) return cf_ptr_size() == 4 ? MEM_U32 : MEM_I64;
+    if (type.base == V_GTYPE) return cf_ptr_size() == 4 ? MEM_U32 : MEM_I64;
     if (type.enum_kind) return type.enum_kind == 2 ? MEM_U32 : MEM_I32;
     static const uint8_t kinds[] = {
         [TY_BOOL] = MEM_U8, [TY_I8] = MEM_I8, [TY_U8] = MEM_U8,
@@ -575,9 +576,12 @@ void vala_abort_unless(VParser *p, uint16_t condition) {
 
 static void require_binding(VParser *p, const VBinding *binding) {
     vala_require_runtime(p);
-    if (binding->flags & V_BIND_GLIB) {
-        g_cf.required_libraries |= CF_RUNTIME_GLIB;
-        if (!cf_link_active()) cf_load_runtime_libraries(CF_RUNTIME_GLIB, vala_line(p));
+    uint32_t libraries = 0;
+    if (binding->flags & V_BIND_GLIB) libraries |= CF_RUNTIME_GLIB;
+    if (binding->flags & V_BIND_GOBJECT) libraries |= CF_RUNTIME_GOBJECT;
+    if (libraries) {
+        g_cf.required_libraries |= libraries;
+        if (!cf_link_active()) cf_load_runtime_libraries(libraries, vala_line(p));
     }
 }
 

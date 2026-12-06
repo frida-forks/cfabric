@@ -9,17 +9,17 @@ enum GtkTypes {
 };
 
 static const struct {
-    const char *space, *name, *signal;
+    const char *space, *name, *signal, *type_function;
     uint16_t parent;
 } types[GTK_TYPE_COUNT] = {
-    [G_OBJECT] = {"GLib", "Object", NULL, V_NO_RECORD},
-    [G_APPLICATION] = {"GLib", "Application", "activate", G_OBJECT},
-    [GTK_APPLICATION] = {"Gtk", "Application", NULL, G_APPLICATION},
-    [GTK_WIDGET] = {"Gtk", "Widget", NULL, G_OBJECT},
-    [GTK_WINDOW] = {"Gtk", "Window", NULL, GTK_WIDGET},
-    [GTK_APPLICATION_WINDOW] = {"Gtk", "ApplicationWindow", NULL, GTK_WINDOW},
-    [GTK_LABEL] = {"Gtk", "Label", NULL, GTK_WIDGET},
-    [GTK_BUTTON] = {"Gtk", "Button", "clicked", GTK_WIDGET},
+    [G_OBJECT] = {"GLib", "Object", NULL, "g_object_get_type", V_NO_RECORD},
+    [G_APPLICATION] = {"GLib", "Application", "activate", "g_application_get_type", G_OBJECT},
+    [GTK_APPLICATION] = {"Gtk", "Application", NULL, "gtk_application_get_type", G_APPLICATION},
+    [GTK_WIDGET] = {"Gtk", "Widget", NULL, "gtk_widget_get_type", G_OBJECT},
+    [GTK_WINDOW] = {"Gtk", "Window", NULL, "gtk_window_get_type", GTK_WIDGET},
+    [GTK_APPLICATION_WINDOW] = {"Gtk", "ApplicationWindow", NULL, "gtk_application_window_get_type", GTK_WINDOW},
+    [GTK_LABEL] = {"Gtk", "Label", NULL, "gtk_label_get_type", GTK_WIDGET},
+    [GTK_BUTTON] = {"Gtk", "Button", "clicked", "gtk_button_get_type", GTK_WIDGET},
 };
 
 #define GTK_T(type) {.base = TY_STRUCT_BASE + (type)}
@@ -58,13 +58,15 @@ static const struct {
 
 void vala_import_gobject(VParser *p) {
     bool gtk = cf_pkg_config_has(g_cf.packages, "gtk4");
-    if (!gtk && !cf_pkg_config_has(g_cf.packages, "gio-2.0")) return;
+    bool gio = cf_pkg_config_has(g_cf.packages, "gio-2.0");
+    if (!gtk && !gio && !vala_has_glib()) return;
     VUnit *u = p->unit;
-    uint16_t limit = gtk ? GTK_TYPE_COUNT : GTK_APPLICATION;
+    uint16_t limit = gtk ? GTK_TYPE_COUNT : gio ? GTK_APPLICATION : G_APPLICATION;
     for (uint16_t i = 0; i < limit; i++) {
         u->records[u->record_count++] = (VRecord){
             .name = cf_str_cstr(types[i].name), .space = cf_str_cstr(types[i].space),
             .void_signal = types[i].signal, .parent = types[i].parent,
+            .type_function = types[i].type_function,
             .is_class = true, .defined = true, .foreign = true,
         };
     }

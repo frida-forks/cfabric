@@ -444,6 +444,14 @@ void main () {
 }
 """
 
+GTYPE = r"""
+void main () {
+    GLib.Type text = typeof (string);
+    GLib.Type object_type = typeof (GLib.Object);
+    print ("%s %s %d\n", text.name (), object_type.name (), (int) object_type.is_a (object_type));
+}
+"""
+
 GIO_SIGNAL = r"""
 int main (string[] args) {
     var app = new GLib.Application ("org.example.CFabricSignal", GLib.ApplicationFlags.DEFAULT_FLAGS);
@@ -791,6 +799,8 @@ def main():
             libname = "libglib-2.0.0.dylib" if sys.platform == "darwin" else "libglib-2.0.so.0"
             env = {**os.environ, "CFABRIC_GLIB": str(libdir / libname)}
             expect(run(CFABRIC, source, env=env), "ok:1\n")
+            gtype = fixture(directory, "gtype.vala", GTYPE)
+            expect(run(CFABRIC, gtype, env=env), "gchararray GObject 1\n")
             hashtable = fixture(directory, "hash.vala", GLIB_HASH)
             expect(run(CFABRIC, hashtable, env=env), "value=42 -17 1 0\n")
             sequences = fixture(directory, "sequences.vala", GLIB_SEQUENCES)
@@ -803,6 +813,8 @@ def main():
                        for i in range(3)]
             expect(run(CFABRIC, "--link", "--jobs=2", source, *helpers, env=env), "ok:1\n")
             if hosted:
+                expect(run(CFABRIC, "-o", exe, gtype))
+                expect(run(exe), "gchararray GObject 1\n")
                 expect(run(CFABRIC, "-o", exe, hashtable))
                 expect(run(exe), "value=42 -17 1 0\n")
                 expect(run(CFABRIC, "-o", exe, sequences))

@@ -505,12 +505,16 @@ static int write_hosted_object(const char *path) {
     return ok ? 0 : 1;
 }
 
+static void require_native_package(const char *name) {
+    if (cf_pkg_config_has(g_cf.packages, name)) return;
+    if (!g_cf.packages) g_cf.packages = cf_pkg_config_new();
+    cf_pkg_config_add(g_cf.packages, name);
+    cf_pkg_config_resolve(g_cf.packages);
+}
+
 static int link_hosted(char *const base[]) {
-    if ((g_cf.required_libraries & CF_RUNTIME_GLIB) && !cf_pkg_config_has(g_cf.packages, "glib-2.0")) {
-        if (!g_cf.packages) g_cf.packages = cf_pkg_config_new();
-        cf_pkg_config_add(g_cf.packages, "glib-2.0");
-        cf_pkg_config_resolve(g_cf.packages);
-    }
+    if (g_cf.required_libraries & CF_RUNTIME_GOBJECT) require_native_package("gobject-2.0");
+    if (g_cf.required_libraries & CF_RUNTIME_GLIB) require_native_package("glib-2.0");
     size_t count;
     char *const *libs = cf_pkg_config_libs(g_cf.packages, &count);
     if (!count) return run_cc(base, "link executable");
@@ -630,12 +634,8 @@ static int link_native(char *const inputs[], int count, const char *output, bool
         }
     }
     if (!has_input) cf_die(0, "native linking requires an input file");
-    if (vala_source && g_cf.vala_profile == CF_VALA_PROFILE_GOBJECT &&
-        !cf_pkg_config_has(g_cf.packages, "glib-2.0")) {
-        if (!g_cf.packages) g_cf.packages = cf_pkg_config_new();
-        cf_pkg_config_add(g_cf.packages, "glib-2.0");
-        cf_pkg_config_resolve(g_cf.packages);
-    }
+    if (vala_source && g_cf.vala_profile == CF_VALA_PROFILE_GOBJECT)
+        require_native_package("gobject-2.0");
 
     size_t pkg_count;
     char *const *pkg_libs = cf_pkg_config_libs(g_cf.packages, &pkg_count);

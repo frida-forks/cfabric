@@ -27,7 +27,7 @@ typedef struct {
     bool active;
 } VPreprocessor;
 
-enum { V_STRING = TY_ARM_VA_LIST + 1, V_NULL, V_DELEGATE_BASE };
+enum { V_STRING = TY_ARM_VA_LIST + 1, V_NULL, V_DELEGATE_BASE, V_GTYPE = V_DELEGATE_BASE + MAX_STRUCTS };
 typedef struct {
     uint16_t base;
     uint8_t stars;
@@ -77,7 +77,7 @@ typedef struct {
     uint32_t first_field, field_count, size, align;
     int release_core;
     uint16_t parent, destructor;
-    const char *void_signal;
+    const char *void_signal, *type_function;
     VType key_type, element_type;
     enum VCollection collection;
     uint8_t enum_kind;
@@ -222,6 +222,7 @@ enum VBindingFlags {
     V_BIND_GLIB = 1,
     V_BIND_OUT_STRING = 2, /* leading char ** output and negative status on error */
     V_BIND_OWNED_RESULT = 4,
+    V_BIND_GOBJECT = 8,
 };
 
 typedef struct {
@@ -280,6 +281,7 @@ void vala_initialize_fields(VParser *p, uint16_t record, uint16_t address);
 VExpr vala_connect_signal(VParser *p, VExpr receiver, const char *signal);
 void vala_import_gobject(VParser *p);
 bool vala_gobject_constant(VParser *p, CfStr path, VExpr *out);
+VExpr vala_typeof(VParser *p, VType type);
 bool vala_is_subtype(VParser *p, VType type, VType parent);
 bool vala_is_foreign(VParser *p, VType type);
 VExpr vala_ref_sink(VParser *p, VExpr object);
@@ -355,7 +357,12 @@ static inline CfStr vala_parent_namespace(CfStr name) {
 }
 
 static inline VType vala_enum_integer(VType type) {
+    if (type.base == V_GTYPE) return VT(cf_ptr_size() == 4 ? TY_U32 : TY_U64);
     return VT(type.enum_kind == 2 ? TY_U32 : TY_I32);
+}
+
+static inline VType vala_gtype(void) {
+    return (VType){.base = V_GTYPE, .enum_kind = 3};
 }
 static inline void vala_require_runtime(VParser *p) {
     if (p->constant_context) cf_die(vala_line(p), "Vala: expected a constant expression");

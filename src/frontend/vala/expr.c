@@ -423,6 +423,12 @@ static VExpr primary(VParser *p) {
         vala_expect(p, ')', "')'");
         return vala_value(VT(cf_ptr_size() == 4 ? TY_U32 : TY_U64), vala_int(p, vala_size(p, type)));
     }
+    if (vala_take_word(p, CF_STR_LIT("typeof"))) {
+        vala_expect(p, '(', "'(' after typeof");
+        VType type = vala_type(p, true);
+        vala_expect(p, ')', "')' after typeof");
+        return vala_typeof(p, type);
+    }
 
     CfStr name = vala_name(p);
     if (cf_str_eq(name, CF_STR_LIT("this"))) {
