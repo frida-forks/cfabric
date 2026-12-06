@@ -105,6 +105,17 @@ KERNELS = [
     # 10. crc32("123456789") = 3421780262
     ("cpp_crc32", ".cpp", "3421780262",
      "#include <iostream>\nint main() {\n    const char *s = \"123456789\";\n    unsigned int crc = 0xFFFFFFFFu;\n    for (int i = 0; i < 9; i++) {\n        crc ^= (unsigned int)(unsigned char)s[i];\n        for (int b = 0; b < 8; b++) {\n            if (crc & 1u) crc = (crc >> 1) ^ 0xEDB88320u;\n            else crc >>= 1;\n        }\n    }\n    std::cout << (crc ^ 0xFFFFFFFFu) << \"\\n\";\n    return 0;\n}\n"),
+    # 11. Odin conformance kernels
+    ("odin_sum_sq", ".odin", "385",
+     "package main\nimport \"core:fmt\"\nmain :: proc() {\n    s := 0\n    for i in 1..=10 {\n        s += i * i\n    }\n    fmt.println(s)\n}\n"),
+    ("odin_fib", ".odin", "610",
+     "package main\nimport \"core:fmt\"\nmain :: proc() {\n    a := 0\n    b := 1\n    for i in 0..<15 {\n        t := a + b\n        a = b\n        b = t\n    }\n    fmt.println(a)\n}\n"),
+    ("odin_gcd", ".odin", "6",
+     "package main\nimport \"core:fmt\"\ngcd :: proc(a, b: int) -> int {\n    x := a\n    y := b\n    for y != 0 {\n        t := x % y\n        x = y\n        y = t\n    }\n    return x\n}\nmain :: proc() {\n    fmt.println(gcd(48, 18))\n}\n"),
+    ("odin_popcount", ".odin", "16",
+     "package main\nimport \"core:fmt\"\nmain :: proc() {\n    x := 0x5A5A5A5A\n    c := 0\n    for x != 0 {\n        c += x & 1\n        x = x >> 1\n    }\n    fmt.println(c)\n}\n"),
+    ("odin_dot", ".odin", "70",
+     "package main\nimport \"core:fmt\"\nmain :: proc() {\n    a := [4]int{1, 2, 3, 4}\n    b := [4]int{5, 6, 7, 8}\n    s := 0\n    for i in 0..<4 {\n        s += a[i] * b[i]\n    }\n    fmt.println(s)\n}\n"),
 ]
 
 
@@ -150,7 +161,7 @@ def main():
                         print(f"FAIL {name}: verilator sim failed: {r5.stderr}")
                         return 1
                     # Verify numerical PRINTF=<expected> for scalar kernels (array kernels need external RAM in tb_main)
-                    if name not in ("cpp_sieve", "cpp_dot", "cpp_matmul", "cpp_bsort", "cpp_crc32"):
+                    if name not in ("cpp_sieve", "cpp_dot", "cpp_matmul", "cpp_bsort", "cpp_crc32", "odin_dot"):
                         want_line = f"PRINTF={expected}"
                         if want_line not in r5.stdout:
                             print(f"FAIL {name}: verilator sim missing {want_line!r} in:\n{r5.stdout}")

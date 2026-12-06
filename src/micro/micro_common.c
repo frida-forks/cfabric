@@ -113,6 +113,7 @@ MicroLang micro_detect_lang(const char *path) {
     if (ends_with_ci(path, ".nim"))  return MICRO_LANG_NIM;
     if (ends_with_ci(path, ".m"))    return MICRO_LANG_MATLAB;
     if (ends_with_ci(path, ".chpl")) return MICRO_LANG_CHAPEL;
+    if (ends_with_ci(path, ".odin")) return MICRO_LANG_ODIN;
     return MICRO_LANG_C;
 }
 
@@ -148,6 +149,8 @@ MicroLang micro_parse_lang_flag(const char *name) {
         return MICRO_LANG_PASCAL;
     if (strcmp(name, "cpp") == 0 || strcmp(name, "c++") == 0 || strcmp(name, "microcpp") == 0)
         return MICRO_LANG_CPP;
+    if (strcmp(name, "odin") == 0 || strcmp(name, "microodin") == 0)
+        return MICRO_LANG_ODIN;
     if (strcmp(name, "cs") == 0 || strcmp(name, "csharp") == 0 || strcmp(name, "microcsharp") == 0)
         return MICRO_LANG_CSHARP;
     if (strcmp(name, "vala") == 0 || strcmp(name, "microvala") == 0)
@@ -187,6 +190,7 @@ const char *micro_lang_name(MicroLang lang) {
         case MICRO_LANG_NIM:     return "micronim";
         case MICRO_LANG_MATLAB:  return "micromatlab";
         case MICRO_LANG_CHAPEL:  return "microchapel";
+        case MICRO_LANG_ODIN:    return "microodin";
         default:                 return "auto";
     }
 }
@@ -215,6 +219,7 @@ void micro_compile(MicroLang lang, const char *src) {
         case MICRO_LANG_NIM:     micro_nim_to_c(src, &out); break;
         case MICRO_LANG_MATLAB:  micro_matlab_to_c(src, &out); break;
         case MICRO_LANG_CHAPEL:  micro_chapel_to_c(src, &out); break;
+        case MICRO_LANG_ODIN:    micro_odin_to_c(src, &out); break;
         default:
             mb_free(&out);
             cf_compile_pipeline(src);

@@ -33,7 +33,7 @@ CORE_SRCS := src/runtime.c \
              src/micro/micro_cpp.c \
              src/micro/micro_csharp.c \
              src/micro/micro_vala.c \
-             src/micro/micro_zig.c src/micro/micro_nim.c src/micro/micro_matlab.c src/micro/micro_chapel.c \
+             src/micro/micro_zig.c src/micro/micro_nim.c src/micro/micro_matlab.c src/micro/micro_chapel.c src/micro/micro_odin.c \
              src/ir/opt.c \
              src/ir/pnr.c \
              src/arch/bitstream_arm64.c \
