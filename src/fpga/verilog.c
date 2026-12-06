@@ -237,11 +237,22 @@ static void emit_verilog_core(const IPCore *core) {
             case OP_FFLOP_WR:
                 v_printf("                next_ff_%d = ", n->imm); emit_verilog_wire_ref(n->in0, b); v_printf(";\n");
                 break;
-            case OP_ADD: case OP_SUB: case OP_MUL: case OP_SDIV: case OP_SMOD:
+            case OP_SDIV: case OP_SMOD: {
+                const char *ops = (n->op == OP_SDIV) ? "/" : "%";
+                v_printf("                w%u = (", i);
+                emit_verilog_wire_ref(n->in1, b);
+                v_printf(" != 64'sd0) ? (");
+                emit_verilog_wire_ref(n->in0, b);
+                v_printf(" %s ", ops);
+                emit_verilog_wire_ref(n->in1, b);
+                v_printf(") : 64'sd0;\n");
+                break;
+            }
+            case OP_ADD: case OP_SUB: case OP_MUL:
             case OP_AND: case OP_OR: case OP_XOR: case OP_SHL: case OP_ASR: {
                 const char *ops = (n->op==OP_ADD)?"+":(n->op==OP_SUB)?"-":(n->op==OP_MUL)?"*":
-                                  (n->op==OP_SDIV)?"/":(n->op==OP_SMOD)?"%":(n->op==OP_AND)?"&":
-                                  (n->op==OP_OR)?"|":(n->op==OP_XOR)?"^":(n->op==OP_SHL)?"<<":">>>";
+                                  (n->op==OP_AND)?"&":(n->op==OP_OR)?"|":(n->op==OP_XOR)?"^":
+                                  (n->op==OP_SHL)?"<<":">>>";
                 v_printf("                w%u = ", i);
                 emit_verilog_wire_ref(n->in0, b);
                 v_printf(" %s ", ops);
@@ -249,11 +260,21 @@ static void emit_verilog_core(const IPCore *core) {
                 v_printf(";\n");
                 break;
             }
-            case OP_UDIV: case OP_UMOD: case OP_LSR: {
-                const char *ops = (n->op == OP_UDIV) ? "/" : (n->op == OP_UMOD ? "%" : ">>");
-                v_printf("                w%u = $signed($unsigned(", i);
+            case OP_UDIV: case OP_UMOD: {
+                const char *ops = (n->op == OP_UDIV) ? "/" : "%";
+                v_printf("                w%u = (", i);
+                emit_verilog_wire_ref(n->in1, b);
+                v_printf(" != 64'sd0) ? $signed($unsigned(");
                 emit_verilog_wire_ref(n->in0, b);
                 v_printf(") %s $unsigned(", ops);
+                emit_verilog_wire_ref(n->in1, b);
+                v_printf(")) : 64'sd0;\n");
+                break;
+            }
+            case OP_LSR: {
+                v_printf("                w%u = $signed($unsigned(", i);
+                emit_verilog_wire_ref(n->in0, b);
+                v_printf(") >> $unsigned(");
                 emit_verilog_wire_ref(n->in1, b);
                 v_printf("));\n");
                 break;
@@ -365,9 +386,23 @@ static void emit_verilog_core(const IPCore *core) {
                 v_printf(") ? 64'sd1 : 64'sd0;\n");
                 break;
             }
-            case OP_SXTB: case OP_SXTH: case OP_SXTW:
-            case OP_UXTB: case OP_UXTH: case OP_UXTW:
-                v_printf("                w%u = ", i); emit_verilog_wire_ref(n->in0, b); v_printf(";\n");
+            case OP_SXTB:
+                v_printf("                w%u = $signed(", i); emit_verilog_wire_ref(n->in0, b); v_printf("[7:0]);\n");
+                break;
+            case OP_SXTH:
+                v_printf("                w%u = $signed(", i); emit_verilog_wire_ref(n->in0, b); v_printf("[15:0]);\n");
+                break;
+            case OP_SXTW:
+                v_printf("                w%u = $signed(", i); emit_verilog_wire_ref(n->in0, b); v_printf("[31:0]);\n");
+                break;
+            case OP_UXTB:
+                v_printf("                w%u = $signed({56'd0, ", i); emit_verilog_wire_ref(n->in0, b); v_printf("[7:0]});\n");
+                break;
+            case OP_UXTH:
+                v_printf("                w%u = $signed({48'd0, ", i); emit_verilog_wire_ref(n->in0, b); v_printf("[15:0]});\n");
+                break;
+            case OP_UXTW:
+                v_printf("                w%u = $signed({32'd0, ", i); emit_verilog_wire_ref(n->in0, b); v_printf("[31:0]});\n");
                 break;
             case OP_MEM_LD:
                 v_printf("                mem_addr = "); emit_verilog_wire_ref(n->in0, b);
@@ -442,6 +477,9 @@ static void emit_verilog_core(const IPCore *core) {
                 explicit_jump = true;
                 break;
             default:
+                fprintf(stderr, "cfabric: verilog HLS: unsupported IR opcode %u in core '%s' (node %u)\n",
+                        (unsigned)n->op, core->name, i);
+                v_printf("                /* UNSUPPORTED IR opcode %u (node %u) */\n", (unsigned)n->op, i);
                 break;
             }
         }
