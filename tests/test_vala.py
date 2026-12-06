@@ -254,6 +254,15 @@ void main () {
 }
 """
 
+CONCAT = r"""
+void main () {
+    string a = "left";
+    string b = "right";
+    string result = a + (a = b);
+    print ("%s %s\n", result, a);
+}
+"""
+
 GLIB_SEQUENCES = r"""
 void main () {
     var doubly = new GLib.List<string> ();
@@ -481,6 +490,8 @@ def main():
         expect(run(*posix_cli, "--lang=vala", "-e", NUMERIC), "49 32 3 4 none\n")
         expect(run(*posix_cli, formatting), formatted_output)
         expect(run(*posix_cli, formatting, env={**os.environ, "CF_NO_OPT": "1"}), formatted_output)
+        concat = fixture(directory, "concat.vala", CONCAT)
+        expect(run(*posix_cli, concat), "leftright right\n")
         expect(run(*posix_cli, objects), "14 17 19 18\n")
         compact = fixture(directory, "compact.vala", COMPACT)
         expect(run(*posix_cli, compact), code=42)
@@ -587,6 +598,7 @@ def main():
             expect(run(CFABRIC, sequences, env=env), "left right 5 1 queued\n")
             expect(run(*posix_cli, "--pkg", "glib-2.0", sequences, env=env), "left right 5 1 queued\n")
             expect(run(CFABRIC, "--profile=gobject", formatting, env=env), formatted_output)
+            expect(run(CFABRIC, "--profile=gobject", concat, env=env), "leftright right\n")
             helpers = [fixture(directory, f"unit{i}.vala", f"int unit{i} () {{ return {i}; }}")
                        for i in range(3)]
             expect(run(CFABRIC, "--link", "--jobs=2", source, *helpers, env=env), "ok:1\n")

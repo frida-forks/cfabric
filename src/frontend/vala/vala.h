@@ -265,6 +265,7 @@ bool vala_is_foreign(VParser *p, VType type);
 VExpr vala_ref_sink(VParser *p, VExpr object);
 uint16_t vala_allocate(VParser *p, uint32_t size);
 void vala_free(VParser *p, uint16_t pointer);
+void vala_abort_unless(VParser *p, uint16_t condition);
 uint16_t vala_read_parameter(VParser *p, VType type);
 uint16_t vala_native_core(VParser *p, const char *name, uint8_t count);
 

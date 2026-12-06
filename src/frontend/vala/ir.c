@@ -533,7 +533,7 @@ int vala_extern(VParser *p, const char *name, CType result, const CType *types,
     return id;
 }
 
-static void abort_unless(VParser *p, uint16_t condition) {
+void vala_abort_unless(VParser *p, uint16_t condition) {
     uint32_t done = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRNZ, condition, done);
     const VBinding abort_fn = {.path = "abort", .symbol = "abort", .result = VT(TY_VOID)};
@@ -590,7 +590,7 @@ VExpr vala_call_binding(VParser *p, const VBinding *binding, VExpr *args, uint8_
     uint16_t wire = call(p, OP_EXTERN_CALL, id, call_result, lowered, count + out_string, fixed);
     for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
     if (out_string) {
-        abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_GE,
+        vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_GE,
                                   wire, vala_int(p, 0), V_NONE, 0));
         output = vala_rvalue(p, output);
         output.owned_reference = true;
@@ -675,7 +675,7 @@ VExpr vala_own(VParser *p, VExpr value) {
         uint32_t done = cf_new_label(vala_line(p));
         vala_branch(p, OP_BRZ, value.wire, done);
         VExpr duplicate = vala_call_binding(p, &strdup_fn, &value, 1);
-        abort_unless(p, duplicate.wire);
+        vala_abort_unless(p, duplicate.wire);
         vala_assign(p, copy, duplicate, true);
         vala_branch(p, OP_LABEL, V_NONE, done);
         value = vala_rvalue(p, copy);
@@ -734,7 +734,7 @@ uint16_t vala_allocate(VParser *p, uint32_t size) {
     VBinding calloc_fn = {.path = "calloc", .symbol = "calloc", .result = VP(TY_VOID),
                           .params = {size_type, size_type}, .count = 2};
     uint16_t address = vala_call_binding(p, &calloc_fn, sizes, 2).wire;
-    abort_unless(p, address);
+    vala_abort_unless(p, address);
     return address;
 }
 

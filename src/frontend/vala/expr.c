@@ -462,6 +462,45 @@ static VExpr compare_strings(VParser *p, VExpr left, VExpr right, bool unequal) 
     return vala_rvalue(p, result);
 }
 
+static VExpr concatenate_strings(VParser *p, VExpr left, VExpr right) {
+    if (!vala_posix_profile()) {
+        static const VBinding concat = {
+            .path = "g_strconcat", .symbol = "g_strconcat", .result = {.base = V_STRING},
+            .params = {{.base = V_STRING}}, .count = 1, .variadic = true,
+            .flags = V_BIND_GLIB | V_BIND_OWNED_RESULT,
+        };
+        VExpr args[] = {left, right, vala_value(VP(TY_VOID), vala_int(p, 0))};
+        return vala_call_binding(p, &concat, args, 3);
+    }
+
+    VExpr a = vala_value(VT(V_STRING), left.wire), b = vala_value(VT(V_STRING), right.wire);
+    const VBinding *strlen_fn = vala_binding(CF_STR_LIT("Posix.strlen"), true);
+    VExpr an = vala_call_binding(p, strlen_fn, &a, 1);
+    VExpr bn = vala_call_binding(p, strlen_fn, &b, 1);
+    bn.wire = vala_op(p, OP_ADD, bn.wire, vala_int(p, 1));
+    VExpr length = vala_value(VT(TY_U64), vala_op(p, OP_ADD, an.wire, bn.wire));
+    vala_abort_unless(p, compare(p, length.wire, bn.wire, CC_HS, 0).wire);
+    const VBinding *malloc_fn = vala_binding(CF_STR_LIT("Posix.malloc"), true);
+    VExpr dest = vala_call_binding(p, malloc_fn, &length, 1);
+    vala_abort_unless(p, dest.wire);
+    static const VBinding copy = {
+        .path = "memcpy", .symbol = "memcpy", .result = {.base = TY_VOID, .stars = 1},
+        .params = {{.base = TY_VOID, .stars = 1}, {.base = TY_VOID, .stars = 1}, {.base = TY_U64}},
+        .count = 3,
+    };
+    VExpr args[] = {dest, a, an};
+    vala_call_binding(p, &copy, args, 3);
+    args[0].wire = vala_op(p, OP_ADD, dest.wire, an.wire);
+    args[1] = b;
+    args[2] = bn;
+    vala_call_binding(p, &copy, args, 3);
+    VExpr result = vala_value(VT(V_STRING), dest.wire);
+    result.owned_reference = true;
+    vala_discard(p, left);
+    vala_discard(p, right);
+    return result;
+}
+
 static VExpr binary(VParser *p, int op, VExpr left, VExpr right) {
     left = vala_rvalue(p, left);
     right = vala_rvalue(p, right);
@@ -480,6 +519,8 @@ static VExpr binary(VParser *p, int op, VExpr left, VExpr right) {
     if (p->constant_context && (equality || op == '+') &&
         vala_types_equal(left.type, VT(V_STRING)) && vala_types_equal(right.type, VT(V_STRING)))
         return vala_fold_string(p, op, left, right);
+    if (op == '+' && vala_types_equal(left.type, VT(V_STRING)) && vala_types_equal(right.type, VT(V_STRING)))
+        return concatenate_strings(p, left, right);
     if (equality && vala_types_equal(left.type, VT(V_STRING)) && vala_types_equal(right.type, VT(V_STRING)))
         return compare_strings(p, left, right, op == V_NE);
     if (equality && (vala_types_equal(left.type, VT(TY_BOOL)) || vala_is_pointer(left.type)) &&
@@ -625,7 +666,7 @@ static VExpr expression(VParser *p, int minimum) {
             vala_branch(p, OP_LABEL, V_NONE, end);
             left = vala_rvalue(p, slot);
         } else {
-            left = vala_types_equal(left.type, VT(V_STRING)) ? hold_reference(p, left) :
+            left = !p->constant_context && vala_types_equal(left.type, VT(V_STRING)) ? hold_reference(p, left) :
                    vala_rvalue(p, left);
             left = binary(p, op, left, expression(p, priority + 1));
         }
