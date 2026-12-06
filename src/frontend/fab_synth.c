@@ -838,81 +838,91 @@ static void parse_block(FabParser *p) {
     for (int di = ndefer - 1; di >= 0; di--) sb_append(p, defers[di], strlen(defers[di]));
 }
 
+static void parse_top(FabParser *p);
+
+static void parse_use(FabParser *p) {
+    advance(p);
+    char mod_path[128];
+    size_t mlen = 0;
+    FabTok *seg = peek(p);
+    expect(p, FAB_IDENT, "module name");
+    mlen += (size_t)snprintf(mod_path + mlen, sizeof(mod_path) - mlen, "%.*s", (int)seg->len, seg->ptr);
+    while (at(p, FAB_DOT)) {
+        advance(p);
+        seg = peek(p);
+        expect(p, FAB_IDENT, "module segment");
+        mlen += (size_t)snprintf(mod_path + mlen, sizeof(mod_path) - mlen, "/%.*s", (int)seg->len, seg->ptr);
+    }
+    snprintf(mod_path + mlen, sizeof(mod_path) - mlen, ".fab");
+    if (at(p, FAB_LPAREN)) {
+        advance(p);
+        while (!at(p, FAB_RPAREN) && !at(p, FAB_EOF)) {
+            FabTok *item = peek(p);
+            expect(p, FAB_IDENT, "import item");
+            if (at_ident(p, "as")) {
+                advance(p);
+                FabTok *alias = peek(p);
+                expect(p, FAB_IDENT, "import alias");
+                sb_printf(p, "#define %.*s %.*s\n",
+                          (int)alias->len, alias->ptr,
+                          (int)item->len, item->ptr);
+            }
+            if (at(p, FAB_COMMA)) advance(p);
+            else break;
+        }
+        expect(p, FAB_RPAREN, "')'");
+    }
+    bool already = false;
+    for (int mi = 0; mi < p->loaded_mod_count; mi++) {
+        if (strcmp(p->loaded_mods[mi], mod_path) == 0) { already = true; break; }
+    }
+    if (!already && p->loaded_mod_count < 32) {
+        snprintf(p->loaded_mods[p->loaded_mod_count++], 128, "%s", mod_path);
+        FILE *mf = fopen(mod_path, "rb");
+        if (!mf) cf_die((int)seg->line, "fab: cannot open module '%s'", mod_path);
+        fseek(mf, 0, SEEK_END);
+        long msz = ftell(mf);
+        fseek(mf, 0, SEEK_SET);
+        char *msrc = (char *)malloc((size_t)msz + 1);
+        if (!msrc) cf_die((int)seg->line, "fab: out of memory");
+        size_t nread = fread(msrc, 1, (size_t)msz, mf);
+        msrc[nread] = '\0';
+        fclose(mf);
+        FabTok *saved_toks = p->toks;
+        uint32_t saved_cnt = p->count;
+        uint32_t saved_pos = p->pos;
+        fab_lex(msrc, &p->toks, &p->count);
+        p->pos = 0;
+        parse_top(p);
+        free(p->toks);
+        free(msrc);
+        p->toks = saved_toks;
+        p->count = saved_cnt;
+        p->pos = saved_pos;
+    }
+    while (at(p, FAB_NEWLINE)) advance(p);
+}
+
+static void parse_test(FabParser *p) {
+    advance(p);
+    FabTok *tname = peek(p);
+    expect(p, FAB_STR, "test name string");
+    while (at(p, FAB_NEWLINE)) advance(p);
+    int tid = p->tmp_id++;
+    sb_printf(p, "static int _fab_test_%d(void) {\n", tid);
+    parse_block(p);
+    sb_printf(p, "printf(\"[PASS] %.*s\\n\");\nreturn 0;\n}\n\n", (int)tname->len, tname->ptr);
+}
+
 static void parse_top(FabParser *p) {
     while (!at(p, FAB_EOF)) {
         if (at(p, FAB_NEWLINE)) { advance(p); continue; }
         if (at_ident(p, "use")) {
-            advance(p);
-            char mod_path[128];
-            size_t mlen = 0;
-            FabTok *seg = peek(p);
-            expect(p, FAB_IDENT, "module name");
-            mlen += (size_t)snprintf(mod_path + mlen, sizeof(mod_path) - mlen, "%.*s", (int)seg->len, seg->ptr);
-            while (at(p, FAB_DOT)) {
-                advance(p);
-                seg = peek(p);
-                expect(p, FAB_IDENT, "module segment");
-                mlen += (size_t)snprintf(mod_path + mlen, sizeof(mod_path) - mlen, "/%.*s", (int)seg->len, seg->ptr);
-            }
-            snprintf(mod_path + mlen, sizeof(mod_path) - mlen, ".fab");
-            if (at(p, FAB_LPAREN)) {
-                advance(p);
-                while (!at(p, FAB_RPAREN) && !at(p, FAB_EOF)) {
-                    FabTok *item = peek(p);
-                    expect(p, FAB_IDENT, "import item");
-                    if (at_ident(p, "as")) {
-                        advance(p);
-                        FabTok *alias = peek(p);
-                        expect(p, FAB_IDENT, "import alias");
-                        sb_printf(p, "#define %.*s %.*s\n",
-                                  (int)alias->len, alias->ptr,
-                                  (int)item->len, item->ptr);
-                    }
-                    if (at(p, FAB_COMMA)) advance(p);
-                    else break;
-                }
-                expect(p, FAB_RPAREN, "')'");
-            }
-            bool already = false;
-            for (int mi = 0; mi < p->loaded_mod_count; mi++) {
-                if (strcmp(p->loaded_mods[mi], mod_path) == 0) { already = true; break; }
-            }
-            if (!already && p->loaded_mod_count < 32) {
-                snprintf(p->loaded_mods[p->loaded_mod_count++], 128, "%s", mod_path);
-                FILE *mf = fopen(mod_path, "rb");
-                if (!mf) cf_die((int)seg->line, "fab: cannot open module '%s'", mod_path);
-                fseek(mf, 0, SEEK_END);
-                long msz = ftell(mf);
-                fseek(mf, 0, SEEK_SET);
-                char *msrc = (char *)malloc((size_t)msz + 1);
-                if (!msrc) cf_die((int)seg->line, "fab: out of memory");
-                size_t nread = fread(msrc, 1, (size_t)msz, mf);
-                msrc[nread] = '\0';
-                fclose(mf);
-                FabTok *saved_toks = p->toks;
-                uint32_t saved_cnt = p->count;
-                uint32_t saved_pos = p->pos;
-                fab_lex(msrc, &p->toks, &p->count);
-                p->pos = 0;
-                parse_top(p);
-                free(p->toks);
-                free(msrc);
-                p->toks = saved_toks;
-                p->count = saved_cnt;
-                p->pos = saved_pos;
-            }
-            while (at(p, FAB_NEWLINE)) advance(p);
+            parse_use(p);
             continue;
         }
         if (at_ident(p, "test")) {
-            advance(p);
-            FabTok *tname = peek(p);
-            expect(p, FAB_STR, "test name string");
-            while (at(p, FAB_NEWLINE)) advance(p);
-            int tid = p->tmp_id++;
-            sb_printf(p, "static int _fab_test_%d(void) {\n", tid);
-            parse_block(p);
-            sb_printf(p, "printf(\"[PASS] %.*s\\n\");\nreturn 0;\n}\n\n", (int)tname->len, tname->ptr);
+            parse_test(p);
             continue;
         }
         if (at_ident(p, "pub")) advance(p);
@@ -1031,80 +1041,14 @@ static void parse_top(FabParser *p) {
             while (!at(p, FAB_DEDENT) && !at(p, FAB_EOF)) {
                 if (at(p, FAB_NEWLINE)) { advance(p); continue; }
                 if (at_ident(p, "use")) {
-            advance(p);
-            char mod_path[128];
-            size_t mlen = 0;
-            FabTok *seg = peek(p);
-            expect(p, FAB_IDENT, "module name");
-            mlen += (size_t)snprintf(mod_path + mlen, sizeof(mod_path) - mlen, "%.*s", (int)seg->len, seg->ptr);
-            while (at(p, FAB_DOT)) {
-                advance(p);
-                seg = peek(p);
-                expect(p, FAB_IDENT, "module segment");
-                mlen += (size_t)snprintf(mod_path + mlen, sizeof(mod_path) - mlen, "/%.*s", (int)seg->len, seg->ptr);
-            }
-            snprintf(mod_path + mlen, sizeof(mod_path) - mlen, ".fab");
-            if (at(p, FAB_LPAREN)) {
-                advance(p);
-                while (!at(p, FAB_RPAREN) && !at(p, FAB_EOF)) {
-                    FabTok *item = peek(p);
-                    expect(p, FAB_IDENT, "import item");
-                    if (at_ident(p, "as")) {
-                        advance(p);
-                        FabTok *alias = peek(p);
-                        expect(p, FAB_IDENT, "import alias");
-                        sb_printf(p, "#define %.*s %.*s\n",
-                                  (int)alias->len, alias->ptr,
-                                  (int)item->len, item->ptr);
-                    }
-                    if (at(p, FAB_COMMA)) advance(p);
-                    else break;
+                    parse_use(p);
+                    continue;
                 }
-                expect(p, FAB_RPAREN, "')'");
-            }
-            bool already = false;
-            for (int mi = 0; mi < p->loaded_mod_count; mi++) {
-                if (strcmp(p->loaded_mods[mi], mod_path) == 0) { already = true; break; }
-            }
-            if (!already && p->loaded_mod_count < 32) {
-                snprintf(p->loaded_mods[p->loaded_mod_count++], 128, "%s", mod_path);
-                FILE *mf = fopen(mod_path, "rb");
-                if (!mf) cf_die((int)seg->line, "fab: cannot open module '%s'", mod_path);
-                fseek(mf, 0, SEEK_END);
-                long msz = ftell(mf);
-                fseek(mf, 0, SEEK_SET);
-                char *msrc = (char *)malloc((size_t)msz + 1);
-                if (!msrc) cf_die((int)seg->line, "fab: out of memory");
-                size_t nread = fread(msrc, 1, (size_t)msz, mf);
-                msrc[nread] = '\0';
-                fclose(mf);
-                FabTok *saved_toks = p->toks;
-                uint32_t saved_cnt = p->count;
-                uint32_t saved_pos = p->pos;
-                fab_lex(msrc, &p->toks, &p->count);
-                p->pos = 0;
-                parse_top(p);
-                free(p->toks);
-                free(msrc);
-                p->toks = saved_toks;
-                p->count = saved_cnt;
-                p->pos = saved_pos;
-            }
-            while (at(p, FAB_NEWLINE)) advance(p);
-            continue;
-        }
-        if (at_ident(p, "test")) {
-            advance(p);
-            FabTok *tname = peek(p);
-            expect(p, FAB_STR, "test name string");
-            while (at(p, FAB_NEWLINE)) advance(p);
-            int tid = p->tmp_id++;
-            sb_printf(p, "static int _fab_test_%d(void) {\n", tid);
-            parse_block(p);
-            sb_printf(p, "printf(\"[PASS] %.*s\\n\");\nreturn 0;\n}\n\n", (int)tname->len, tname->ptr);
-            continue;
-        }
-        if (at_ident(p, "pub")) advance(p);
+                if (at_ident(p, "test")) {
+                    parse_test(p);
+                    continue;
+                }
+                if (at_ident(p, "pub")) advance(p);
                 FabTok *fld = peek(p);
                 expect(p, FAB_IDENT, "field name");
                 expect(p, FAB_COLON, "':'");

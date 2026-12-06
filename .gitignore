@@ -5,6 +5,8 @@ build_x64/
 pgodata/
 # Local golden-output baseline (survives `make check`, which wipes build/)
 .golden.txt
+# Personal code review notes
+/SMELLS.md
 cfabric
 cfabric-x64
 libcfabric.dylib
