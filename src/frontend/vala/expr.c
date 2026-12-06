@@ -77,16 +77,43 @@ static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
 }
 
 void vala_chain_constructor(VParser *p) {
-    uint16_t parent = p->unit->records[p->record].parent;
+    uint16_t target = p->unit->records[p->record].parent;
     int next = p->unit->tokens[p->pos + 1].kind;
-    bool explicit = false;
-    if (vala_at_word(p, CF_STR_LIT("base"))) {
-        explicit = next == '(';
-        if (next == '.' && parent != V_NO_RECORD && p->unit->tokens[p->pos + 2].kind == V_ID)
-            explicit = vala_function(p, parent, (CfStr){0}, p->unit->tokens[p->pos + 2].text, true) != NULL;
+    bool native = p->function->native_constructor;
+    VType type = VT(TY_STRUCT_BASE + p->record);
+    uint16_t receiver = p->self;
+    if (native) p->self = V_NONE;
+    if (native && next == '(' && vala_take_word(p, CF_STR_LIT("Object"))) {
+        VObjectArgument properties[MAX_CALL_ARGS];
+        uint8_t count = 0;
+        vala_expect(p, '(', "'('");
+        if (!vala_take(p, ')')) {
+            do {
+                if (count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many construction properties");
+                CfStr name = vala_name(p);
+                for (uint8_t i = 0; i < count; i++)
+                    if (cf_str_eq(properties[i].name, name))
+                        cf_die(vala_line(p), "Vala: duplicate construction property '%.*s'", CF_STR_FMT(name));
+                vala_expect(p, ':', "':' after construction property");
+                properties[count++] = (VObjectArgument){name, hold_reference(p, vala_expr(p))};
+            } while (vala_take(p, ','));
+            vala_expect(p, ')', "')' after construction properties");
+        }
+        vala_expect(p, ';', "';' after Object construction");
+        p->self = vala_new_gobject_with(p, type, receiver, properties, count).wire;
+        return;
     }
-    if (parent == V_NO_RECORD && !explicit) return;
-    if (explicit && parent == V_NO_RECORD) cf_die(vala_line(p), "Vala: class has no base constructor");
+    bool explicit = false;
+    bool this_call = vala_at_word(p, CF_STR_LIT("this"));
+    if (this_call || vala_at_word(p, CF_STR_LIT("base"))) {
+        uint16_t owner = this_call ? p->record : target;
+        explicit = next == '(';
+        if (next == '.' && owner != V_NO_RECORD && p->unit->tokens[p->pos + 2].kind == V_ID)
+            explicit = vala_function(p, owner, (CfStr){0}, p->unit->tokens[p->pos + 2].text, true) != NULL;
+        if (explicit && this_call) target = p->record;
+    }
+    if (target == V_NO_RECORD && !explicit) return;
+    if (explicit && target == V_NO_RECORD) cf_die(vala_line(p), "Vala: class has no base constructor");
 
     CfStr name = {0};
     VExpr args[MAX_CALL_ARGS];
@@ -94,11 +121,13 @@ void vala_chain_constructor(VParser *p) {
     if (explicit) {
         p->pos++;
         if (vala_take(p, '.')) name = vala_name(p);
-        VFunction *ctor = vala_function(p, parent, (CfStr){0}, name, true);
+        VFunction *ctor = vala_function(p, target, (CfStr){0}, name, true);
+        if (ctor == p->function) cf_die(vala_line(p), "Vala: constructor cannot chain to itself");
         count = ctor ? typed_arguments(p, args, 0, ctor->params, ctor->count) : arguments(p, args, 0);
-        vala_expect(p, ';', "';' after base constructor");
+        vala_expect(p, ';', "';' after constructor chain");
     }
-    vala_base_construct(p, parent, p->self, name, args, count);
+    VExpr chained = vala_base_construct(p, target, receiver, name, args, count);
+    if (native) p->self = chained.wire;
 }
 
 static VExpr array_slice(VParser *p, VExpr value, VExpr start) {

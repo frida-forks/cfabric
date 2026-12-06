@@ -23,7 +23,7 @@ static bool in_namespace(const VParser *p, CfStr space) {
 }
 
 int vala_find_record(const VParser *p, CfStr space, CfStr name) {
-    int found = -1, lexical = -1;
+    int found = -1, lexical = -1, implicit = -1;
     bool ambiguous = false;
     for (uint16_t i = 0; i < p->unit->record_count; i++) {
         const VRecord *record = &p->unit->records[i];
@@ -36,11 +36,13 @@ int vala_find_record(const VParser *p, CfStr space, CfStr name) {
         } else if (in_namespace(p, record->space)) {
             ambiguous |= found >= 0;
             found = i;
+        } else if (cf_str_eq(name, CF_STR_LIT("Object")) && cf_str_eq(record->space, CF_STR_LIT("GLib"))) {
+            implicit = i;
         }
     }
     if (lexical >= 0) return lexical;
     if (ambiguous) cf_die(vala_line(p), "Vala: ambiguous type '%.*s'", CF_STR_FMT(name));
-    return found;
+    return found >= 0 ? found : implicit;
 }
 
 static VField *local_field(VParser *p, uint16_t record_id, CfStr name) {
@@ -1390,6 +1392,12 @@ static void foreach_statement(VParser *p) {
 
 static void emit_return(VParser *p, VExpr value) {
     VType type = p->function->result;
+    if (p->function->native_constructor) {
+        if (!vala_types_equal(value.type, VT(TY_VOID)))
+            cf_die(vala_line(p), "Vala: a constructor cannot return a value");
+        value = vala_value(type, p->self);
+        value.owned_reference = true;
+    }
     if (type.array && type.unowned && value.type.array && !value.type.unowned)
         cf_die(vala_line(p), "Vala: cannot return an owning array as unowned");
     if (vala_is_struct(p, type)) {
@@ -1697,7 +1705,7 @@ static void lower_function(VParser *p, VFunction *fn) {
         flows = block(p);
     }
     if (flows) {
-        if (!vala_types_equal(fn->result, VT(TY_VOID)))
+        if (!fn->native_constructor && !vala_types_equal(fn->result, VT(TY_VOID)))
             cf_die(vala_line(p), "Vala: missing return in '%.*s'", CF_STR_FMT(fn->name));
         emit_return(p, vala_value(VT(TY_VOID), V_NONE));
     }

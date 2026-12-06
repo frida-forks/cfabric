@@ -125,6 +125,13 @@ void vala_prepare_gtypes(VParser *p) {
             record->finalize = vala_native_core(p, "finalize", 1);
         }
     }
+    for (uint16_t i = 0; i < p->unit->function_count; i++) {
+        VFunction *fn = &p->unit->functions[i];
+        if (!fn->ctor || fn->external || !p->unit->records[fn->record].gobject) continue;
+        fn->native_constructor = true;
+        fn->result = VT(TY_STRUCT_BASE + fn->record);
+        g_cf.cores[fn->core].ret_type = vala_abi_type(fn->result);
+    }
 }
 
 uint16_t vala_native_field_address(VParser *p, const VRecord *record, uint16_t receiver) {
@@ -396,11 +403,15 @@ static uint16_t value_error(VParser *p, const char *message) {
     return native(p, "g_strdup", VT(V_STRING), &text, 1).wire;
 }
 
+static uint32_t gvalue_data_offset(VParser *p) {
+    uint32_t align = vala_align(p, VT(TY_I64));
+    return (cf_ptr_size() + align - 1) & ~(align - 1);
+}
+
 static void emit_value_callback(VParser *p, unsigned kind) {
     IPCore *core = begin_helper(p, p->unit->fundamental_value_cores[kind]);
     uint16_t value = vala_read_parameter(p, VP(TY_VOID));
-    uint32_t align = vala_align(p, VT(TY_I64));
-    uint32_t data = (cf_ptr_size() + align - 1) & ~(align - 1);
+    uint32_t data = gvalue_data_offset(p);
     uint16_t result = V_NONE;
     if (kind == VALUE_INIT) {
         vala_store_pointer(p, value, data, vala_int(p, 0));
@@ -491,11 +502,96 @@ void vala_emit_gtypes(VParser *p) {
     }
 }
 
-VExpr vala_new_gobject(VParser *p, VType type) {
-    VExpr gtype = vala_typeof(p, type);
+static uint16_t equals(VParser *p, uint16_t value, uint32_t expected) {
+    return vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, value, vala_int(p, expected), V_NONE, 0);
+}
+
+static VExpr property_name(VParser *p, CfStr name) {
+    char text[CF_IDENT_SIZE];
+    if (name.len >= sizeof(text)) cf_die(vala_line(p), "Vala: construction property name is too long");
+    for (size_t i = 0; i < name.len; i++) text[i] = name.ptr[i] == '_' ? '-' : name.ptr[i];
+    text[name.len] = '\0';
+    return literal(p, text, name.len);
+}
+
+static void collect_property(VParser *p, uint16_t value, VExpr type, VExpr source, uint16_t collected) {
+    VExpr table = native(p, "g_type_value_table_peek", VP(TY_VOID), &type, 1);
+    vala_abort_unless(p, table.wire);
+    uint32_t word = cf_ptr_size();
+    uint16_t format = vala_load_pointer(p, table.wire, 4 * word);
+    vala_abort_unless(p, format);
+    uint16_t code = load_int(p, format, 0, MEM_U8);
+    vala_abort_unless(p, equals(p, load_int(p, format, 1, MEM_U8), 0));
+    uint16_t compatible;
+    if (vala_flags(source.type) & FLAG_FLOAT) {
+        compatible = equals(p, code, 'd');
+        VExpr number = vala_convert(p, source, VT(TY_F64), true);
+        vala_node(p, OP_MEM_ST, FLAG_FLOAT, MEM_F64, collected, V_NONE, number.wire, 0);
+    } else if (vala_is_numeric(source.type) || vala_is_enum(source.type) ||
+               vala_types_equal(source.type, VT(TY_BOOL))) {
+        bool wide = vala_size(p, source.type) > 4;
+        compatible = equals(p, code, wide ? 'q' : 'i');
+        if (wide == (word == 8))
+            compatible = vala_op(p, OP_OR, compatible, equals(p, code, 'l'));
+        store_int(p, collected, 0, wide ? MEM_I64 : MEM_I32, source.wire);
+    } else if (source.type.base == V_NULL || vala_types_equal(source.type, VT(V_STRING)) ||
+               vala_has_gtype(p, source.type) || source.type.stars) {
+        compatible = equals(p, code, 'p');
+        if (source.type.base != V_NULL) {
+            uint16_t representation;
+            if (vala_has_gtype(p, source.type)) {
+                VExpr source_type = vala_typeof(p, source.type);
+                representation = native(p, "g_type_is_a", VT(TY_BOOL), (VExpr[]){source_type, type}, 2).wire;
+            } else {
+                uint32_t base = source.type.stars ? 17 : 16;
+                VExpr fundamental = native(p, "g_type_fundamental", vala_gtype(), &type, 1);
+                representation = equals(p, fundamental.wire, base << 2);
+            }
+            compatible = vala_op(p, OP_AND, compatible, representation);
+        }
+        vala_store_pointer(p, collected, 0, source.wire);
+    } else {
+        cf_die(vala_line(p), "Vala: unsupported construction property value");
+    }
+    vala_abort_unless(p, compatible);
+    vala_copy(p, value, V_NONE, gvalue_data_offset(p) + 16, vala_align(p, VT(TY_I64)));
+    native(p, "g_value_init", VP(TY_VOID), (VExpr[]){pointer(value), type}, 2);
+    uint16_t collect = vala_load_pointer(p, table.wire, 5 * word);
+    VExpr args[] = {pointer(value), vala_value(VT(TY_U32), vala_int(p, 1)), pointer(collected),
+                    vala_value(VT(TY_U32), vala_int(p, 0))};
+    uint16_t error = vala_call_abi(p, OP_CALL_IND, collect, VP(TY_VOID), args, 4, 4);
+    vala_abort_unless(p, equals(p, error, 0));
+    vala_discard(p, source);
+}
+
+VExpr vala_new_gobject_with(VParser *p, VType type, uint16_t gtype, VObjectArgument *properties, uint8_t count) {
+    VExpr actual = vala_value(vala_gtype(), gtype);
+    VExpr names = empty_pointer(p), values = empty_pointer(p);
+    uint32_t word = cf_ptr_size();
+    uint32_t value_size = gvalue_data_offset(p) + 16;
+    if (count) {
+        VExpr klass = native(p, "g_type_class_ref", VP(TY_VOID), &actual, 1);
+        vala_abort_unless(p, klass.wire);
+        names = pointer(vala_stack(p, word * count, word));
+        values = pointer(vala_stack(p, value_size * count, vala_align(p, VT(TY_I64))));
+        uint16_t collected = vala_stack(p, 8, 8);
+        for (uint8_t i = 0; i < count; i++) {
+            VExpr name = property_name(p, properties[i].name);
+            vala_store_pointer(p, names.wire, i * word, name.wire);
+            VExpr spec = native(p, "g_object_class_find_property", VP(TY_VOID), (VExpr[]){klass, name}, 2);
+            vala_abort_unless(p, spec.wire);
+            /* GParamSpec starts with a class pointer, name, flags and value type. */
+            VExpr property_type = vala_value(vala_gtype(), vala_load_pointer(p, spec.wire, 3 * word));
+            collect_property(p, at_offset(p, values.wire, i * value_size), property_type,
+                             properties[i].value, collected);
+        }
+        native(p, "g_type_class_unref", VT(TY_VOID), &klass, 1);
+    }
     VExpr object = native(p, "g_object_new_with_properties", VP(TY_VOID), (VExpr[]){
-        gtype, vala_value(VT(TY_U32), vala_int(p, 0)), empty_pointer(p), empty_pointer(p),
+        actual, vala_value(VT(TY_U32), vala_int(p, count)), names, values,
     }, 4);
+    for (uint8_t i = 0; i < count; i++)
+        native(p, "g_value_unset", VT(TY_VOID), (VExpr[]){pointer(at_offset(p, values.wire, i * value_size))}, 1);
     vala_abort_unless(p, object.wire);
     VExpr floating = native(p, "g_object_is_floating", VT(TY_BOOL), &object, 1);
     uint32_t done = cf_new_label(vala_line(p));
@@ -505,6 +601,10 @@ VExpr vala_new_gobject(VParser *p, VType type) {
     object.type = type;
     object.owned_reference = true;
     return object;
+}
+
+VExpr vala_new_gobject(VParser *p, VType type) {
+    return vala_new_gobject_with(p, type, vala_typeof(p, type).wire, NULL, 0);
 }
 
 VExpr vala_new_fundamental(VParser *p, VType type) {

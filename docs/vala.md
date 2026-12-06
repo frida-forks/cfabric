@@ -104,6 +104,9 @@ register a native GType. They use the actual parent layout, private instance
 storage, GObject reference operations, and native virtual method slots.
 Public and protected instance fields follow the parent instance in the native
 layout. Private fields and automatic property storage use GType private data.
+Creation methods can chain to `this (...)` or `base (...)`. A GObject
+creation method can pass supported native properties to `Object` before
+instance construction, as in [gtkhello.vala](../examples/vala/gtkhello.vala).
 Interfaces with a GObject prerequisite register with GType as well. Their
 prerequisites and method tables are visible to native GObject callers.
 Ordinary non-compact classes in the GObject profile register as fundamental

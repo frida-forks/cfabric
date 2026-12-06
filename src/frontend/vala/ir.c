@@ -962,22 +962,25 @@ static void emit_closure_release(VParser *p, int id) {
 
 uint32_t vala_class_header(void) { return 8 + cf_ptr_size(); }
 
-void vala_base_construct(VParser *p, uint16_t record_id, uint16_t address, CfStr name,
-                         VExpr *args, uint8_t count) {
+VExpr vala_base_construct(VParser *p, uint16_t record_id, uint16_t address, CfStr name,
+                          VExpr *args, uint8_t count) {
+    VType type = VT(TY_STRUCT_BASE + record_id);
     if (p->unit->records[record_id].foreign) {
         if (name.len || count) cf_die(vala_line(p), "Vala: imported base constructors cannot take arguments");
-        return;
+        return vala_new_gobject_with(p, type, address, NULL, 0);
     }
     VFunction *ctor = vala_function(p, record_id, (CfStr){0}, name, true);
     if (ctor) {
         if (!vala_can_access(p, record_id, ctor->private, ctor->protected))
             cf_die(vala_line(p), "Vala: base constructor is inaccessible");
-        vala_call_function(p, ctor, vala_value(VT(TY_STRUCT_BASE + record_id), address), args, count);
+        VType receiver = ctor->native_constructor ? VP(TY_VOID) : type;
+        return vala_call_function(p, ctor, vala_value(receiver, address), args, count);
     } else {
         if (name.len || count) cf_die(vala_line(p), "Vala: no matching base constructor");
         uint16_t parent = p->unit->records[record_id].parent;
-        if (parent != V_NO_RECORD) vala_base_construct(p, parent, address, name, args, count);
+        if (parent != V_NO_RECORD) return vala_base_construct(p, parent, address, name, args, count);
     }
+    return vala_value(VT(TY_VOID), V_NONE);
 }
 
 VExpr vala_construct(VParser *p, uint16_t record_id, const VFunction *constructor,
@@ -993,8 +996,14 @@ VExpr vala_construct(VParser *p, uint16_t record_id, const VFunction *constructo
         if (!constructor) cf_die(vala_line(p), "Vala: no constructor for this imported class");
         return vala_call_function(p, constructor, vala_value(VT(TY_VOID), V_NONE), args, count);
     }
-    if (record->gobject || record->fundamental) {
-        value = record->gobject ? vala_new_gobject(p, type) : vala_new_fundamental(p, type);
+    if (record->gobject) {
+        uint16_t actual = vala_typeof(p, type).wire;
+        value = vala_base_construct(p, record_id, actual, constructor ? constructor->name : (CfStr){0}, args, count);
+        value.type = type;
+        return value;
+    }
+    if (record->fundamental) {
+        value = vala_new_fundamental(p, type);
         value.owned_reference = false;
     } else if (record->is_class) {
         value.wire = vala_allocate(p, record->size);

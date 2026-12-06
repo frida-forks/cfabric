@@ -108,7 +108,7 @@ typedef struct {
     uint16_t capture_count;
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
     bool closure_context, modifies_receiver, protected, virtual_decl, abstract, override;
-    bool property_accessor, setter, automatic_accessor;
+    bool property_accessor, setter, automatic_accessor, native_constructor;
 } VFunction;
 
 #define V_MAX_GENERIC_PARAMS 8
@@ -213,6 +213,11 @@ typedef struct {
     bool stack_array, managed_array;
     bool property, readable, writable, base_receiver;
 } VExpr;
+
+typedef struct {
+    CfStr name;
+    VExpr value;
+} VObjectArgument;
 
 typedef struct {
     CfStr name;
@@ -333,6 +338,7 @@ uint16_t vala_call_abi(VParser *p, uint8_t op, int id, VType result,
 void vala_prepare_gtypes(VParser *p);
 void vala_emit_gtypes(VParser *p);
 VExpr vala_new_gobject(VParser *p, VType type);
+VExpr vala_new_gobject_with(VParser *p, VType type, uint16_t gtype, VObjectArgument *properties, uint8_t count);
 VExpr vala_new_fundamental(VParser *p, VType type);
 uint16_t vala_native_field_address(VParser *p, const VRecord *record, uint16_t receiver);
 uint16_t vala_gobject_instance_address(VParser *p, const VRecord *record, uint16_t receiver);
@@ -357,8 +363,8 @@ VExpr vala_call_binding(VParser *p, const VBinding *binding, VExpr *args, uint8_
 VExpr vala_binding_address(VParser *p, const VBinding *binding);
 VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
                          VExpr *args, uint8_t count);
-void vala_base_construct(VParser *p, uint16_t record, uint16_t receiver, CfStr name,
-                         VExpr *args, uint8_t count);
+VExpr vala_base_construct(VParser *p, uint16_t record, uint16_t receiver, CfStr name,
+                          VExpr *args, uint8_t count);
 void vala_chain_constructor(VParser *p);
 uint32_t vala_class_header(void);
 void vala_resolve_dispatch(VParser *p);

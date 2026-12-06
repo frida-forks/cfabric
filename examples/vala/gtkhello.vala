@@ -1,12 +1,17 @@
+class HelloWindow : Gtk.ApplicationWindow {
+    public HelloWindow (Gtk.Application app) {
+        Object (application: app, title: "GTK Hello");
+        set_default_size (300, 120);
+        set_child (new Gtk.Label ("Hello, world!"));
+    }
+}
+
 int main (string[] args) {
     var app = new Gtk.Application ("org.example.CFabricHello",
                                    GLib.ApplicationFlags.DEFAULT_FLAGS);
 
     app.activate.connect (() => {
-        var window = new Gtk.ApplicationWindow (app);
-        window.set_title ("GTK Hello");
-        window.set_default_size (300, 120);
-        window.set_child (new Gtk.Label ("Hello, world!"));
+        var window = new HelloWindow (app);
         window.present ();
     });
 

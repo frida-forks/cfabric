@@ -1276,6 +1276,24 @@ def main():
                 expect(run(CFABRIC, "--pkg", "gee-0.8", "-o", exe, gee))
                 expect(run(exe), "one 42 1 1\n")
         if pkg_config and run(pkg_config, "--exists", "gio-2.0").returncode == 0:
+            construction = fixture(directory, "construction.vala", """
+                class NamedApplication : GLib.Application {
+                    public NamedApplication (string id) {
+                        Object (application_id: id, flags: GLib.ApplicationFlags.DEFAULT_FLAGS);
+                    }
+                }
+                class TestApplication : NamedApplication {
+                    public TestApplication () { base ("org.cfabric.Construction"); }
+                    public TestApplication.named () { this (); }
+                }
+                extern unowned string g_application_get_application_id (GLib.Application app);
+                int main () {
+                    var app = new TestApplication.named ();
+                    return app is NamedApplication &&
+                        g_application_get_application_id (app) == "org.cfabric.Construction" ? 42 : 1;
+                }
+            """)
+            expect(run(CFABRIC, "--pkg", "gio-2.0", construction), code=42)
             foreign_cast = fixture(directory, "native_cast.vala", """
                 int main () {
                     GLib.Object object = new GLib.Application ("org.cfabric.Cast", 0);
@@ -1292,6 +1310,8 @@ def main():
             native_env = {**os.environ, "PATH": f"{shims}:{os.environ['PATH']}"}
             expect(run(CFABRIC, "--pkg", "gio-2.0", gio, env=native_env), "captured=42\n")
             if hosted:
+                expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", exe, construction))
+                expect(run(exe), code=42)
                 expect(run(CFABRIC, "--pkg=gio-2.0", "-o", exe, gio, env=native_env))
                 expect(run(exe), "captured=42\n")
                 if run(pkg_config, "--exists", "gtk4").returncode == 0:
