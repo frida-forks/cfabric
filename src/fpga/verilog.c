@@ -685,18 +685,44 @@ void cf_verilog_emit_tb(int out_fd) {
     }
     if (!top) return;
 
+    bool top_has_mem = core_uses_mem((uint32_t)(top - g_cf.cores));
     v_printf("// Auto-generated Verilator-clean Testbench for %s\n", top->name);
     v_printf("module tb_%s;\n", top->name);
     v_printf("    reg clk;\n");
     v_printf("    reg rst_n;\n");
     v_printf("    reg start;\n");
+    if (top_has_mem) {
+        v_printf("    wire [63:0] mem_addr;\n");
+        v_printf("    wire [63:0] mem_wdata;\n");
+        v_printf("    wire        mem_we;\n");
+        v_printf("    wire [63:0] mem_rdata;\n");
+        v_printf("    reg  [63:0] mem [0:1023];\n");
+        v_printf("    assign mem_rdata = mem[mem_addr[12:3]];\n");
+        v_printf("    always @(posedge clk) if (mem_we) mem[mem_addr[12:3]] <= mem_wdata;\n");
+    }
     v_printf("    wire done;\n");
     v_printf("    wire signed [63:0] result;\n");
     v_printf("    always #5 clk = ~clk;\n\n");
     v_printf("    %s dut (\n", top->name);
     v_printf("        .clk(clk),\n        .rst_n(rst_n),\n        .start(start),\n");
+    if (top_has_mem) {
+        v_printf("        .mem_addr(mem_addr),\n        .mem_wdata(mem_wdata),\n");
+        v_printf("        .mem_we(mem_we),\n        .mem_rdata(mem_rdata),\n");
+    }
     v_printf("        .done(done),\n        .result(result)\n    );\n\n");
     v_printf("    initial begin\n");
+    if (top_has_mem) {
+        v_printf("        integer mi;\n");
+        v_printf("        for (mi = 0; mi < 1024; mi = mi + 1) mem[mi] = 64'd0;\n");
+        for (uint32_t off = 0; off < g_cf.data_used && (off >> 3) < 1024; off += 8) {
+            uint64_t val = 0;
+            uint32_t rem = g_cf.data_used - off;
+            memcpy(&val, &g_cf.data_arena[off], rem < 8 ? rem : 8);
+            if (val != 0) {
+                v_printf("        mem[%u] = 64'h%016llx;\n", off >> 3, (unsigned long long)val);
+            }
+        }
+    }
     v_printf("        clk = 0; rst_n = 0; start = 0;\n");
     v_printf("        $dumpfile(\"%s.vcd\");\n", top->name);
     v_printf("        $dumpvars(0, tb_%s);\n", top->name);
