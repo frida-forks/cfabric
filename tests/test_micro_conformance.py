@@ -67,7 +67,8 @@ KERNELS = [
     # 9. popcount(0x5A5A5A5A) = 16
     ("zig_popcount", ".zig", "16",
      'pub fn main() void {\n    var x: i64 = 0x5A5A5A5A;\n    var c: i64 = 0;\n    while (x != 0) {\n        c += x & 1;\n        x >>= 1;\n    }\n    std.debug.print("{d}\\n", .{c});\n}\n'),
-    # ("nim_popcount", ".nim", "16", ...),  # micro_nim.c does not translate `and`/`shr`
+    ("nim_popcount", ".nim", "16",
+     "var x = 0x5A5A5A5A\nvar c = 0\nwhile x != 0:\n  c += x and 1\n  x = x shr 1\necho c\n"),
     ("cpp_popcount", ".cpp", "16",
      "#include <iostream>\nint main() {\n    unsigned int x = 0x5A5A5A5Au;\n    int c = 0;\n    while (x) { c += (x & 1u); x >>= 1; }\n    std::cout << c << \"\\n\";\n    return 0;\n}\n"),
 

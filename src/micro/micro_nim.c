@@ -4,7 +4,36 @@
 
 /* MicroNim (.nim) -> C99 translator:
  * Supports: indentation-based blocks, var/let declarations,
- * for i in a..b:, while cond:, if/elif/else, echo expr -> printf. */
+ * for i in a..b:, while cond:, if/elif/else, echo expr -> printf,
+ * bitwise ops (and/or/xor/shl/shr). */
+
+static void nim_emit_expr(MicroBuf *out, const char *s, size_t n) {
+    for (size_t i = 0; i < n; ) {
+        if (i + 3 <= n && memcmp(s + i, "and", 3) == 0 &&
+            (i == 0 || !isalnum((unsigned char)s[i - 1])) &&
+            (i + 3 == n || !isalnum((unsigned char)s[i + 3]))) {
+            mb_puts(out, "&"); i += 3;
+        } else if (i + 2 <= n && memcmp(s + i, "or", 2) == 0 &&
+                   (i == 0 || !isalnum((unsigned char)s[i - 1])) &&
+                   (i + 2 == n || !isalnum((unsigned char)s[i + 2]))) {
+            mb_puts(out, "|"); i += 2;
+        } else if (i + 3 <= n && memcmp(s + i, "xor", 3) == 0 &&
+                   (i == 0 || !isalnum((unsigned char)s[i - 1])) &&
+                   (i + 3 == n || !isalnum((unsigned char)s[i + 3]))) {
+            mb_puts(out, "^"); i += 3;
+        } else if (i + 3 <= n && memcmp(s + i, "shl", 3) == 0 &&
+                   (i == 0 || !isalnum((unsigned char)s[i - 1])) &&
+                   (i + 3 == n || !isalnum((unsigned char)s[i + 3]))) {
+            mb_puts(out, "<<"); i += 3;
+        } else if (i + 3 <= n && memcmp(s + i, "shr", 3) == 0 &&
+                   (i == 0 || !isalnum((unsigned char)s[i - 1])) &&
+                   (i + 3 == n || !isalnum((unsigned char)s[i + 3]))) {
+            mb_puts(out, ">>"); i += 3;
+        } else {
+            mb_putc(out, s[i++]);
+        }
+    }
+}
 
 void micro_nim_to_c(const char *src, MicroBuf *out) {
     mb_emit_prelude(out);
@@ -55,23 +84,35 @@ void micro_nim_to_c(const char *src, MicroBuf *out) {
                 indent_stack[++sp] = ind + 2;
             }
         } else if (strncmp(lbuf, "while ", 6) == 0 && lbuf[clen - 1] == ':') {
-            mb_printf(out, "    while (%.*s) {\n", (int)(clen - 7), lbuf + 6);
+            mb_puts(out, "    while (");
+            nim_emit_expr(out, lbuf + 6, clen - 7);
+            mb_puts(out, ") {\n");
             indent_stack[++sp] = ind + 2;
         } else if (strncmp(lbuf, "if ", 3) == 0 && lbuf[clen - 1] == ':') {
-            mb_printf(out, "    if (%.*s) {\n", (int)(clen - 4), lbuf + 3);
+            mb_puts(out, "    if (");
+            nim_emit_expr(out, lbuf + 3, clen - 4);
+            mb_puts(out, ") {\n");
             indent_stack[++sp] = ind + 2;
         } else if (strncmp(lbuf, "elif ", 5) == 0 && lbuf[clen - 1] == ':') {
-            mb_printf(out, "    } else if (%.*s) {\n", (int)(clen - 6), lbuf + 5);
+            mb_puts(out, "    } else if (");
+            nim_emit_expr(out, lbuf + 5, clen - 6);
+            mb_puts(out, ") {\n");
             indent_stack[++sp] = ind + 2;
         } else if (strcmp(lbuf, "else:") == 0) {
             mb_puts(out, "    } else {\n");
             indent_stack[++sp] = ind + 2;
         } else if (strncmp(lbuf, "var ", 4) == 0 || strncmp(lbuf, "let ", 4) == 0) {
-            mb_printf(out, "    long long %s;\n", lbuf + 4);
+            mb_puts(out, "    long long ");
+            nim_emit_expr(out, lbuf + 4, strlen(lbuf + 4));
+            mb_puts(out, ";\n");
         } else if (strncmp(lbuf, "echo ", 5) == 0) {
-            mb_printf(out, "    printf(\"%%lld\\n\", (long long)(%s));\n", lbuf + 5);
+            mb_puts(out, "    printf(\"%lld\\n\", (long long)(");
+            nim_emit_expr(out, lbuf + 5, strlen(lbuf + 5));
+            mb_puts(out, "));\n");
         } else {
-            mb_printf(out, "    %s;\n", lbuf);
+            mb_puts(out, "    ");
+            nim_emit_expr(out, lbuf, clen);
+            mb_puts(out, ";\n");
         }
         p = eol ? eol + 1 : p + strlen(p);
     }
