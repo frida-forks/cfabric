@@ -111,6 +111,8 @@ void vala_prepare_gtypes(VParser *p) {
             p->unit->interfaces[record->first_interface + i].init_core = vala_native_core(p, "interface_init", 2);
         if (record->gobject && record->native_root == id)
             record->class_base_size = vala_global_storage(p, "class_base_size", word_size, false);
+        if (record->gobject)
+            record->instance_base_size = vala_global_storage(p, "instance_base_size", word_size, false);
         if (record->private_size)
             record->private_offset = vala_global_storage(p, "private_offset", word_size, false);
         record->instance_init = V_NONE;
@@ -128,6 +130,11 @@ void vala_prepare_gtypes(VParser *p) {
 uint16_t vala_native_field_address(VParser *p, const VRecord *record, uint16_t receiver) {
     uint16_t offset = load_int(p, vala_global_address(p, record->private_offset), 0, MEM_I32);
     return vala_op(p, OP_ADD, receiver, offset);
+}
+
+uint16_t vala_gobject_instance_address(VParser *p, const VRecord *record, uint16_t receiver) {
+    uint16_t prefix = vala_load_pointer(p, vala_global_address(p, record->instance_base_size), 0);
+    return vala_op(p, OP_ADD, receiver, prefix);
 }
 
 uint16_t vala_native_virtual_address(VParser *p, const VRecord *record, uint16_t klass, uint16_t slot) {
@@ -243,9 +250,11 @@ static VExpr register_class(VParser *p, uint16_t id, const VRecord *record) {
         uint16_t instance_size = load_int(p, query, word_size * 2 + 4, MEM_U32);
         if (record->native_root == id)
             vala_store_pointer(p, vala_global_address(p, record->class_base_size), 0, class_size);
+        vala_store_pointer(p, vala_global_address(p, record->instance_base_size), 0, instance_size);
         uint16_t inherited = p->unit->records[record->parent].virtual_count;
         if (record->virtual_count > inherited)
             class_size = vala_op(p, OP_ADD, class_size, vala_int(p, (record->virtual_count - inherited) * word_size));
+        instance_size = vala_op(p, OP_ADD, instance_size, vala_int(p, record->size));
         registered = register_type(p, record, parent, class_size, instance_size);
     }
     if (record->private_size) {
@@ -450,11 +459,11 @@ void vala_emit_gtypes(VParser *p) {
             IPCore *core = begin_helper(p, record->instance_init);
             uint16_t self = vala_read_parameter(p, VP(TY_VOID));
             (void)vala_slot(p, VP(TY_VOID));
-            if (record->fundamental) {
-                if (record->parent == V_NO_RECORD)
-                    store_int(p, self, cf_ptr_size(), MEM_I32, vala_int(p, 1));
-                if (record->private_size)
-                    vala_store_pointer(p, self, record->private_member, vala_native_field_address(p, record, self));
+            if (record->fundamental && record->parent == V_NO_RECORD)
+                store_int(p, self, cf_ptr_size(), MEM_I32, vala_int(p, 1));
+            if (record->private_size) {
+                uint16_t instance = record->gobject ? vala_gobject_instance_address(p, record, self) : self;
+                vala_store_pointer(p, instance, record->private_member, vala_native_field_address(p, record, self));
             }
             vala_initialize_fields(p, id, self);
             end_helper(p, core, V_NONE);

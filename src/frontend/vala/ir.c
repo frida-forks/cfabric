@@ -287,9 +287,10 @@ uint16_t vala_bool(VParser *p, VExpr value) {
 }
 
 VExpr vala_member(VParser *p, const VField *field, uint16_t receiver) {
-    if (!field->getter && !field->setter) {
+    if (field->record != V_NO_RECORD && !field->getter && !field->setter) {
         const VRecord *record = &p->unit->records[field->record];
         if (field->private_storage) receiver = vala_native_field_address(p, record, receiver);
+        else if (record->gobject && !record->foreign) receiver = vala_gobject_instance_address(p, record, receiver);
     }
     return (VExpr){.type = field->type, .place = field->getter || field->setter ? V_PROPERTY : V_MEMORY,
                    .wire = receiver,

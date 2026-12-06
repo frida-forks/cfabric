@@ -79,6 +79,7 @@ typedef struct {
     uint16_t parent, destructor, virtual_count, interface_count;
     const char *void_signal, *type_function;
     uint32_t type_cache, private_offset, private_size, private_member, parent_finalize, class_base_size;
+    uint32_t instance_base_size;
     uint16_t type_core, class_init, instance_init, finalize, native_root;
     VType key_type, element_type;
     enum VCollection collection;
@@ -332,6 +333,7 @@ void vala_emit_gtypes(VParser *p);
 VExpr vala_new_gobject(VParser *p, VType type);
 VExpr vala_new_fundamental(VParser *p, VType type);
 uint16_t vala_native_field_address(VParser *p, const VRecord *record, uint16_t receiver);
+uint16_t vala_gobject_instance_address(VParser *p, const VRecord *record, uint16_t receiver);
 uint16_t vala_native_virtual_address(VParser *p, const VRecord *record, uint16_t klass, uint16_t slot);
 uint16_t vala_native_interface_target(VParser *p, const VFunction *method, uint16_t klass);
 VExpr vala_fundamental_reference(VParser *p, VExpr value, bool retain);

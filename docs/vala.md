@@ -99,6 +99,8 @@ or null. These operators work on source classes and imported GObject types.
 Classes derived from `GLib.Object` or a supported imported GObject class
 register a native GType. They use the actual parent layout, private instance
 storage, GObject reference operations, and native virtual method slots.
+Public and protected instance fields follow the parent instance in the native
+layout. Private fields and automatic property storage use GType private data.
 Interfaces with a GObject prerequisite register with GType as well. Their
 prerequisites and method tables are visible to native GObject callers.
 Ordinary non-compact classes in the GObject profile register as fundamental

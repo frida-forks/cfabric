@@ -930,6 +930,7 @@ static void layout(VParser *p, VRecord *record) {
         if (parent->gobject) {
             record->gobject = true;
             record->native_root = parent->foreign ? id : parent->native_root;
+            size = alignment = word_size;
         } else {
             size = parent->size;
             alignment = parent->align;
@@ -959,7 +960,7 @@ static void layout(VParser *p, VRecord *record) {
         if (record->compact && record->parent != V_NO_RECORD)
             cf_die(vala_line(p), "Vala: derived compact classes cannot add instance fields");
         field->managed_string = record->is_class && vala_owns_string(field->type);
-        field->private_storage = record->gobject || (record->fundamental && (field->private || field->property));
+        field->private_storage = (record->gobject || record->fundamental) && (field->private || field->property);
         if (vala_is_struct(p, field->type))
             layout(p, &p->unit->records[field->type.base - TY_STRUCT_BASE]);
         uint32_t align = vala_align(p, field->type);
@@ -1050,7 +1051,7 @@ static VExpr array_initializer(VParser *p, VType type) {
     uint16_t address = vala_stack(p, count ? size * count : align, align);
     uint32_t index = 0;
     while (vala_kind(p) != '}') {
-        VField field = {.type = element, .offset = size * index++};
+        VField field = {.type = element, .offset = size * index++, .record = V_NO_RECORD};
         VExpr value = vala_expr(p);
         vala_assign(p, vala_member(p, &field, address), value, true);
         if (!vala_take(p, ',')) break;

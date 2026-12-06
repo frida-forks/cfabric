@@ -205,6 +205,52 @@ int main () {
 }
 """
 
+GOBJECT_LAYOUT = """
+class NativeBaseLayout : GLib.Object {
+    private int hidden = 20;
+    protected int state = 21;
+    public virtual int count () { return state + hidden; }
+}
+class NativeDerivedLayout : NativeBaseLayout {
+    public int extra = 1;
+    public override int count () { return base.count () + extra; }
+}
+extern int verify_gobject_layout (GLib.Type actual);
+int main () { return verify_gobject_layout (typeof (NativeDerivedLayout)); }
+"""
+
+GOBJECT_LAYOUT_BRIDGE = """
+#include <glib-object.h>
+
+typedef struct {
+    GObject parent;
+    void *priv;
+    gint state;
+} NativeBaseLayout;
+typedef struct {
+    NativeBaseLayout parent;
+    void *priv;
+    gint extra;
+} NativeDerivedLayout;
+typedef struct {
+    GObjectClass parent;
+    gint (*count)(NativeBaseLayout *);
+} NativeBaseLayoutClass;
+
+int verify_gobject_layout(GType actual) {
+    GTypeQuery query;
+    g_type_query(actual, &query);
+    if (query.instance_size != sizeof(NativeDerivedLayout) ||
+        query.class_size != sizeof(NativeBaseLayoutClass)) return 1;
+    NativeDerivedLayout *object = g_object_new(actual, NULL);
+    NativeBaseLayoutClass *klass = G_TYPE_INSTANCE_GET_CLASS(object, actual, NativeBaseLayoutClass);
+    int result = object->parent.state == 21 && object->extra == 1 && object->parent.priv
+        ? klass->count(&object->parent) : 2;
+    g_object_unref(object);
+    return result;
+}
+"""
+
 GOBJECT_INTERFACES = """
 interface NativeReadable : GLib.Object {
     public abstract int read ();
@@ -1165,6 +1211,11 @@ def main():
                 expect(run("cc", *cflags, "-c", "-o", c_object, fundamental_bridge))
                 expect(run(CFABRIC, "--pkg", "gobject-2.0", "-o", exe, fundamental, c_object))
                 expect(run(exe), "live", code=42)
+                gobject_layout = fixture(directory, "gobject_layout.vala", GOBJECT_LAYOUT)
+                gobject_bridge = fixture(directory, "gobject_layout.c", GOBJECT_LAYOUT_BRIDGE)
+                expect(run("cc", *cflags, "-c", "-o", c_object, gobject_bridge))
+                expect(run(CFABRIC, "--pkg", "gobject-2.0", "-o", exe, gobject_layout, c_object))
+                expect(run(exe), code=42)
                 expect(run(CFABRIC, "-o", exe, hashtable))
                 expect(run(exe), "value=42 -17 1 0\n")
                 expect(run(CFABRIC, "-o", exe, sequences))
