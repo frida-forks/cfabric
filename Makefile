@@ -54,7 +54,9 @@ CORE_SRCS := src/runtime.c \
              src/arch/bm_rv64.c \
              src/arch/bm_xtensa.c \
              src/fpga/verilog.c \
-             src/ir/netlist_dump.c
+             src/ir/netlist_dump.c \
+             src/binopt/arm64_dec.c \
+             src/binopt/binopt_arm64.c
 
 CLI_SRCS := src/main.c $(CORE_SRCS)
 LIB_SRCS := src/api.c  $(CORE_SRCS)

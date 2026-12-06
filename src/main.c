@@ -27,6 +27,7 @@ static bool g_verilog_tb = false;
 #define GPU_DEVICE_HEAP_BYTES (1024u * 1024u)
 #include <unistd.h>
 #include <sys/stat.h>
+#include "binopt/binopt.h"
 
 #if defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__))
 #define CF_HOSTED_ARM64 1
@@ -854,6 +855,14 @@ int main(int argc, char **argv) {
         }
         if (strcmp(a, "--disasm") == 0)     { g_cf.cli_flags |= CLI_DUMP_DISASM;  continue; }
         if (strcmp(a, "--stats") == 0)      { g_cf.cli_flags |= CLI_DUMP_STATS;   continue; }
+        if (strcmp(a, "--opt-bin") == 0 && i + 1 < argc) {
+            const char *in_bin = argv[++i];
+            const char *out_bin = in_bin;
+            for (int j = i + 1; j + 1 < argc; j++) {
+                if (strcmp(argv[j], "-o") == 0) { out_bin = argv[j + 1]; break; }
+            }
+            return cf_binopt_file(in_bin, out_bin, 1, NULL);
+        }
         if (strcmp(a, "--emit-only") == 0)  { g_cf.cli_flags |= CLI_EMIT_ONLY;    continue; }
         if (strncmp(a, "--lang=", 7) == 0) {
             g_micro_lang = micro_parse_lang_flag(a + 7);
