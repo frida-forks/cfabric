@@ -6,6 +6,7 @@ harness); a silent regression there is expensive, so keep them pinned.
 """
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
