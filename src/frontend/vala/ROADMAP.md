@@ -16,10 +16,18 @@ ownership rules allow it.
 - The frontend supports inferred locals, constants, namespaces, enums and
   flags, common control flow, scalar arrays, and generic functions with
   explicit type arguments.
-- Struct methods use a typed receiver. Plain classes have constructors,
-  destructors, reference counting, and basic properties. Compact classes
-  support native field layout and can bind opaque C handles with lifetime
-  hooks. Imported GObject instances use the library's reference operations.
+- Struct methods use a typed receiver. Source classes support inheritance,
+  sealed and abstract classes, virtual and abstract methods and properties,
+  overrides, `base` access, constructor chaining, and destructor chaining.
+  Interfaces support prerequisites, default and abstract methods,
+  interface-qualified method implementations, and property dispatch.
+  Runtime `is` and `as` work across class and interface references.
+- GObject subclasses, fundamental classes, and their interfaces register
+  with GType under the GObject profile. Source classes participate in native
+  instance layout, virtual dispatch, reference counting, and finalization.
+  GObject creation methods can pass supported native properties to
+  `Object (...)` and run instance `construct` blocks. Compact classes keep
+  their own layout and can bind opaque C handles with lifetime hooks.
 - Delegates support named functions, lambdas, mutable scalar captures, and
   targetless C callbacks. The built-in GTK bindings also support a limited
   set of signal connections.
@@ -32,9 +40,9 @@ ownership rules allow it.
   support their respective conditional symbols and explicit packages.
 
 The [frontend guide](../../../docs/vala.md) documents the supported subset.
-[gtkhello.vala](../../../examples/vala/gtkhello.vala) runs through built-in
-bindings. The stock `gtk4.vapi` and a user-defined `Gtk.ApplicationWindow`
-subclass both fail in the current frontend.
+[gtkhello.vala](../../../examples/vala/gtkhello.vala) uses a user-defined
+`Gtk.ApplicationWindow` subclass and built-in GTK bindings. The stock
+`gtk4.vapi` still requires broader VAPI support.
 
 ## Remaining work
 
@@ -42,8 +50,8 @@ subclass both fail in the current frontend.
 | --- | --- |
 | Source and semantic analysis | Resolve multiple `.vala` files in a shared compilation unit. Complete visibility and definite-assignment checks, multiline literals, method contracts, `lock`, and the remaining syntax and diagnostics required by the reference release. |
 | Ownership and nullable types | Implement weak references and nullable value boxing. Apply copy, move, borrow, and cleanup rules consistently across locals, fields, array elements, parameters, returns, closures, and early exits. |
-| Classes and interfaces | Add inheritance, `base`, abstract and virtual methods, overrides, interfaces, and `is` and `as` casts. Register user-defined GObject subclasses and ordinary non-compact classes with GType under the GObject profile. Match layout, dispatch, construction, finalization, and compact-class rules. |
-| GObject properties and signals | Support managed and construct-only properties, construction blocks, notifications, and signal declaration, emission, and marshalling. Support signal handlers with parameters and use the same delegate lifetime machinery as other callbacks. |
+| Additional class and interface declarations | Add static and class storage, nested types, class and static construction blocks, full accessor visibility, and VAPI-imported virtual and interface declarations. Verify exported class and interface symbols against the upstream ABI. |
+| GObject properties and signals | Register user-defined managed and construct-only properties with GObject, including notifications. Add signal declaration, emission, and marshalling. Support signal handlers with parameters and use the same delegate lifetime machinery as other callbacks. |
 | Delegates and closures | Add bound methods and captures of objects and aggregates. Implement the native function, user-data, and destroy-notification convention for delegates that carry targets. Preserve targetless C function pointers and escaping mutable captures. |
 | Errors and async | Implement `errordomain`, `throws`, `throw`, and `try`/`catch`/`finally`, including cleanup during error propagation and the `GError **` convention. Lower `async` and `yield` to resumable functions with `.begin()` and `.end()` entry points and GIO callback support. |
 | Generics, arrays, and collections | Add generic classes, interfaces, and methods, type argument inference, and the public generic ABI. Support multidimensional arrays, owning reference elements, and the general `foreach` iterator protocol. Expand GLib and Gee operations and element types through their native bindings. |
@@ -58,8 +66,8 @@ subclass both fail in the current frontend.
 2. Extend type and ownership analysis, array semantics, and native ABI
    lowering. Build on that foundation for stock VAPI loading and callback
    lifetimes.
-3. Implement GType classes, inheritance, and interfaces. Add managed
-   properties and signals once instance layout and dispatch are in place.
+3. Build on the native class and interface layouts to add managed properties,
+   signals, and virtual overrides declared in stock bindings.
 4. Add error propagation and cleanup, then async lowering using the same
    ownership and callback rules. Complete generic types and collection
    iteration against the resulting type system.
@@ -83,11 +91,12 @@ subclass both fail in the current frontend.
 - Track known gaps by release, profile, and target ABI. A compatibility
   claim requires evidence for each configuration it covers.
 
-The existing CFabric Vala suite passed during the baseline audit. Separate
-programs accepted by `valac 0.56.19` exposed failures in CFabric for
-inheritance, error handling, async methods, multidimensional arrays,
-generic inference, object captures, nullable scalars, multiline literals,
-and shared declarations across files.
+The CFabric Vala suite covers inheritance, virtual method and property
+dispatch, interface prerequisites, casts, and class lifetimes in both
+profiles. C fixtures exercise native instance layouts, interface tables, and
+`GValue` callbacks. The original audit confirmed additional gaps in errors,
+async, multidimensional arrays, generic inference, object captures, nullable
+scalars, multiline literals, and shared declarations across files.
 
 ## References
 
