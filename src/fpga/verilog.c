@@ -423,6 +423,9 @@ static void emit_verilog_core(const IPCore *core) {
                 v_printf(";\n                mem_wdata = "); emit_verilog_wire_ref(n->in2, b);
                 v_printf(";\n                mem_we    = 1'b1;\n");
                 break;
+            case OP_GLOB_ADDR:
+                v_printf("                w%u = 64'sd%d;\n", i, n->imm);
+                break;
             case OP_ARG:
                 if (has_tail) {
                     v_printf("                tail_arg_%u = ", (unsigned)(n->aux & 0xF));
