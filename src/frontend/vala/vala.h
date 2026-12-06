@@ -78,11 +78,13 @@ typedef struct {
     int release_core;
     uint16_t parent, destructor, virtual_count, interface_count;
     const char *void_signal, *type_function;
+    uint32_t type_cache, private_offset, parent_finalize, class_base_size;
+    uint16_t type_core, class_init, instance_init, finalize, gobject_root;
     VType key_type, element_type;
     enum VCollection collection;
     uint8_t enum_kind;
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
-    bool abstract, interface, dispatch_ready, resolving_dispatch;
+    bool abstract, interface, dispatch_ready, resolving_dispatch, gobject;
 } VRecord;
 
 enum VParamMode { V_IN, V_REF, V_OUT };
@@ -304,13 +306,25 @@ VConstantDecl *vala_find_constant(VParser *p, CfStr space, uint16_t record, CfSt
 void vala_evaluate_constant(VParser *p, VConstantDecl *decl);
 VExpr vala_constant_ref(VParser *p, VConstantDecl *decl);
 void vala_initialize_fields(VParser *p, uint16_t record, uint16_t address);
+void vala_cleanup_fields(VParser *p, uint16_t record, uint16_t address);
 VExpr vala_connect_signal(VParser *p, VExpr receiver, const char *signal);
 void vala_import_gobject(VParser *p);
 bool vala_gobject_constant(VParser *p, CfStr path, VExpr *out);
 VExpr vala_typeof(VParser *p, VType type);
 bool vala_is_subtype(VParser *p, VType type, VType parent);
 bool vala_is_foreign(VParser *p, VType type);
+bool vala_is_gobject(VParser *p, VType type);
 VExpr vala_ref_sink(VParser *p, VExpr object);
+uint32_t vala_global_storage(VParser *p, const char *name, uint32_t size, bool initialized);
+uint16_t vala_global_address(VParser *p, uint32_t offset);
+uint16_t vala_core_pointer(VParser *p, uint16_t core);
+uint16_t vala_call_abi(VParser *p, uint8_t op, int id, VType result,
+                       VExpr *args, uint8_t count, uint8_t fixed);
+void vala_prepare_gobjects(VParser *p);
+void vala_emit_gobjects(VParser *p);
+VExpr vala_new_gobject(VParser *p, VType type);
+uint16_t vala_gobject_field_address(VParser *p, const VRecord *record, uint16_t receiver);
+uint16_t vala_gobject_virtual_address(VParser *p, const VRecord *record, uint16_t klass, uint16_t slot);
 uint16_t vala_allocate(VParser *p, uint32_t size);
 void vala_free(VParser *p, uint16_t pointer);
 void vala_abort_unless(VParser *p, uint16_t condition);
@@ -369,7 +383,7 @@ uint16_t vala_node(VParser *p, uint8_t op, uint8_t flags, uint8_t aux,
 uint16_t vala_op(VParser *p, uint8_t op, uint16_t a, uint16_t b);
 uint16_t vala_slot(VParser *p, VType type);
 uint16_t vala_stack(VParser *p, uint32_t size, uint32_t alignment);
-VExpr vala_member(const VField *field, uint16_t receiver);
+VExpr vala_member(VParser *p, const VField *field, uint16_t receiver);
 void vala_copy(VParser *p, uint16_t dest, uint16_t source, uint32_t size, uint32_t alignment);
 void vala_branch(VParser *p, uint8_t op, uint16_t condition, uint32_t label);
 

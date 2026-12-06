@@ -179,6 +179,32 @@ int main () {
 }
 """
 
+GOBJECT_CLASSES = r"""
+abstract class NativeCounter : GLib.Object {
+    protected int value = 5;
+    protected string label = "live";
+    public NativeCounter (int n) { value += n; }
+    public virtual int count () { return value; }
+    ~NativeCounter () { print ("parent:%s %d\n", label, count ()); }
+}
+
+class DerivedCounter : NativeCounter {
+    public int extra = 12;
+    public DerivedCounter () { base (25); }
+    public override int count () { return base.count () + extra; }
+    ~DerivedCounter () { print ("child:%d\n", extra); }
+}
+
+int main () {
+    GLib.Object object = new DerivedCounter ();
+    var number = object as NativeCounter;
+    if (number == null || !(object is DerivedCounter) ||
+        !typeof (DerivedCounter).is_a (typeof (NativeCounter))) return 1;
+    print ("%s\n", typeof (DerivedCounter).name ());
+    return number.count ();
+}
+"""
+
 DYNAMIC_ARRAYS = r"""
 int main (string[] args) {
     int[] original = new int[args.length + 2];
@@ -999,6 +1025,10 @@ def main():
             expect(run(CFABRIC, source, env=env), "ok:1\n")
             gtype = fixture(directory, "gtype.vala", GTYPE)
             expect(run(CFABRIC, gtype, env=env), "gchararray GObject 1\n")
+            gobject = fixture(directory, "gobject.vala", GOBJECT_CLASSES)
+            gobject_output = "DerivedCounter\nchild:12\nparent:live 42\n"
+            expect(run(CFABRIC, gobject, env=env), gobject_output, code=42)
+            expect(run(CFABRIC, gobject, env={**env, "CF_NO_OPT": "1"}), gobject_output, code=42)
             hashtable = fixture(directory, "hash.vala", GLIB_HASH)
             expect(run(CFABRIC, hashtable, env=env), "value=42 -17 1 0\n")
             sequences = fixture(directory, "sequences.vala", GLIB_SEQUENCES)
@@ -1013,6 +1043,8 @@ def main():
             if hosted:
                 expect(run(CFABRIC, "-o", exe, gtype))
                 expect(run(exe), "gchararray GObject 1\n")
+                expect(run(CFABRIC, "-o", exe, gobject))
+                expect(run(exe), gobject_output, code=42)
                 expect(run(CFABRIC, "-o", exe, hashtable))
                 expect(run(exe), "value=42 -17 1 0\n")
                 expect(run(CFABRIC, "-o", exe, sequences))

@@ -871,8 +871,8 @@ static void declarations(VParser *p, bool predeclare) {
                         cf_die(vala_line(p), "Vala: a base class must be a class");
                     uint16_t parent_id = base.base - TY_STRUCT_BASE;
                     const VRecord *parent = &p->unit->records[parent_id];
-                    if (parent->foreign)
-                        cf_die(vala_line(p), "Vala: native base classes require GType registration");
+                    if (parent->foreign && !parent->gobject)
+                        cf_die(vala_line(p), "Vala: this imported class cannot be inherited");
                     if (parent->compact != record->compact)
                         cf_die(vala_line(p), "Vala: compact classes can only inherit from compact classes");
                     if (parent->interface) {
@@ -920,14 +920,21 @@ static void layout(VParser *p, VRecord *record) {
     if (record->defined) return;
     if (record->laying_out) cf_die(vala_line(p), "Vala: recursive value type '%.*s'", CF_STR_FMT(record->name));
     record->laying_out = true;
-    bool refcount = record->is_class && !record->compact;
-    uint64_t size = refcount ? vala_class_header() : 0;
-    uint32_t alignment = refcount ? 8 : 1;
+    uint64_t size = 0;
+    uint32_t alignment = 1;
     if (record->parent != V_NO_RECORD) {
         VRecord *parent = &p->unit->records[record->parent];
         layout(p, parent);
-        size = parent->size;
-        alignment = parent->align;
+        if (parent->gobject) {
+            record->gobject = true;
+            record->gobject_root = parent->foreign ? (uint16_t)(record - p->unit->records) : parent->gobject_root;
+        } else {
+            size = parent->size;
+            alignment = parent->align;
+        }
+    } else if (record->is_class && !record->compact) {
+        size = vala_class_header();
+        alignment = 8;
     }
     for (uint32_t i = 0; i < record->field_count; i++) {
         VField *field = &p->unit->fields[record->first_field + i];
@@ -946,14 +953,14 @@ static void layout(VParser *p, VRecord *record) {
     }
     record->align = alignment;
     record->size = (uint32_t)((size + alignment - 1) & ~((uint64_t)alignment - 1));
-    if (!record->size) record->size = 1;
+    if (!record->size && !record->gobject) record->size = 1;
     record->defined = true;
     record->laying_out = false;
 }
 
 void vala_initialize_fields(VParser *p, uint16_t record_id, uint16_t address) {
     VRecord *record = &p->unit->records[record_id];
-    if (record->parent != V_NO_RECORD) vala_initialize_fields(p, record->parent, address);
+    if (!record->gobject && record->parent != V_NO_RECORD) vala_initialize_fields(p, record->parent, address);
     for (uint32_t i = 0; i < record->field_count; i++) {
         VField *field = &p->unit->fields[record->first_field + i];
         if (!field->initializer) continue;
@@ -968,7 +975,7 @@ void vala_initialize_fields(VParser *p, uint16_t record_id, uint16_t address) {
         p->self = address;
         VExpr value = vala_expr(p);
         vala_expect(p, ';', "';' after field initializer");
-        vala_assign(p, vala_member(field, address), value, true);
+        vala_assign(p, vala_member(p, field, address), value, true);
         p->record = current;
         p->space = space;
         p->self = self;
@@ -1024,7 +1031,7 @@ static VExpr array_initializer(VParser *p, VType type) {
     while (vala_kind(p) != '}') {
         VField field = {.type = element, .offset = size * index++};
         VExpr value = vala_expr(p);
-        vala_assign(p, vala_member(&field, address), value, true);
+        vala_assign(p, vala_member(p, &field, address), value, true);
         if (!vala_take(p, ',')) break;
     }
     vala_expect(p, '}', "'}' after array initializer");
@@ -1959,7 +1966,9 @@ void vala_compile_pipeline(const char *source) {
     vala_resolve_dispatch(&p);
     for (size_t i = 0; i < unit.constant_count; i++) vala_evaluate_constant(&p, &unit.constants[i]);
     prepare_defaults(&p);
+    vala_prepare_gobjects(&p);
     int64_t parsed = cf_now_ns();
+    vala_emit_gobjects(&p);
     uint16_t function = 0;
     size_t signal = 0;
     while (function < unit.function_count || signal < unit.closure_count) {

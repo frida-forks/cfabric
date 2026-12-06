@@ -96,6 +96,9 @@ name or with an interface-qualified implementation. Interface references
 retain the instance and dispatch to the correct implementation.
 `is` tests the runtime class or interface and `as` returns the typed reference
 or null. These operators work on source classes and imported GObject types.
+Classes derived from `GLib.Object` or a supported imported GObject class
+register a native GType. They use the actual parent layout, private instance
+storage, GObject reference operations, and native virtual method slots.
 
 `[Compact]` classes have a native field layout without a reference count
 header. An owning local releases the instance at scope exit, while an
@@ -205,6 +208,6 @@ can interpolate scalars and strings using `$name` and `$(expression)`.
 Owning string locals and class fields release their contents when overwritten
 or destroyed. String array elements and struct fields use borrowed storage.
 
-Full upstream VAPI coverage, GObject registration for source classes,
+Full upstream VAPI coverage, GType registration for ordinary source classes,
 generic classes, implicit generic argument inference, and multidimensional
 arrays are outside the current subset.

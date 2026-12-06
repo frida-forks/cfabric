@@ -163,7 +163,7 @@ void vala_resolve_dispatch(VParser *p) {
 
 static uint8_t pointer_memory(void) { return cf_ptr_size() == 4 ? MEM_U32 : MEM_I64; }
 
-static uint32_t class_storage(VParser *p, uint32_t size) {
+uint32_t vala_global_storage(VParser *p, const char *name, uint32_t size, bool initialized) {
     size = (size + cf_ptr_size() - 1) & ~(cf_ptr_size() - 1u);
     if (g_cf.global_count == MAX_GLOBALS || size > DATA_ARENA_SIZE - g_cf.data_used)
         cf_die(vala_line(p), "Vala: class dispatch storage limit exceeded");
@@ -171,15 +171,25 @@ static uint32_t class_storage(VParser *p, uint32_t size) {
     GlobalVar *global = &g_cf.globals[g_cf.global_count++];
     *global = (GlobalVar){.type = vala_abi_type(VP(TY_VOID)), .data_off = offset, .byte_size = size,
                           .is_static = true, .alignment = cf_ptr_size(), .has_init = true};
-    snprintf(global->name, sizeof(global->name), "__cf_vala_class_%u", g_cf.global_count);
+    snprintf(global->name, sizeof(global->name), "__cf_vala_%s_%u", name, g_cf.global_count);
     g_cf.data_used += size;
+    if (!initialized)
+        cf_record_global_initializer((GlobalInit){offset, pointer_memory(), INIT_VALUE, 0, 0});
     return offset;
+}
+
+uint16_t vala_global_address(VParser *p, uint32_t offset) {
+    return vala_node(p, OP_GLOB_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, offset);
+}
+
+uint16_t vala_core_pointer(VParser *p, uint16_t core) {
+    return vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, core);
 }
 
 static uint16_t type_test_table(VParser *p, uint16_t id) {
     VRecord *record = &p->unit->records[id];
     if (!record->type_test_table) {
-        uint32_t offset = class_storage(p, p->unit->record_count);
+        uint32_t offset = vala_global_storage(p, "type_tests", p->unit->record_count, true);
         record->type_test_table = offset + 1;
         for (uint16_t type = 0; type < p->unit->record_count; type++) {
             if (vala_record_is_a(p, type, id))
@@ -197,9 +207,9 @@ uint16_t vala_type_test(VParser *p, VExpr value, VType target) {
     if (value.type.base == V_NULL) return vala_int(p, 0);
     if (vala_is_subtype(p, value.type, target))
         return vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE, value.wire, vala_int(p, 0), V_NONE, 0);
-    bool foreign = vala_is_foreign(p, value.type);
-    if (foreign != vala_is_foreign(p, target)) return vala_int(p, 0);
-    if (foreign) {
+    bool gobject = vala_is_gobject(p, value.type);
+    if (gobject != vala_is_gobject(p, target)) return vala_int(p, 0);
+    if (gobject) {
         const VBinding check = {.path = "is", .symbol = "g_type_check_instance_is_a", .result = VT(TY_BOOL),
             .params = {VP(TY_VOID), vala_gtype()}, .count = 2, .flags = V_BIND_GOBJECT};
         VExpr args[] = {vala_value(VP(TY_VOID), value.wire), vala_typeof(p, target)};
@@ -238,7 +248,7 @@ VExpr vala_safe_cast(VParser *p, VExpr value, VType target) {
 uint16_t vala_class_table(VParser *p, uint16_t id) {
     VRecord *record = &p->unit->records[id];
     if (!record->dispatch_table) {
-        uint32_t offset = class_storage(p, (record->virtual_count + 2) * cf_ptr_size());
+        uint32_t offset = vala_global_storage(p, "class", (record->virtual_count + 2) * cf_ptr_size(), true);
         record->dispatch_table = offset + 1;
         cf_record_global_initializer((GlobalInit){offset, pointer_memory(), INIT_CORE, record->release_core, 0});
         cf_record_global_initializer((GlobalInit){offset + cf_ptr_size(), pointer_memory(), INIT_VALUE, 0, id});
@@ -252,12 +262,18 @@ uint16_t vala_class_table(VParser *p, uint16_t id) {
 }
 
 uint16_t vala_virtual_target(VParser *p, const VFunction *function, uint16_t receiver) {
+    const VRecord *owner = &p->unit->records[function->record];
+    if (owner->gobject) {
+        uint16_t klass = vala_load_pointer(p, receiver, 0);
+        uint16_t entry = vala_gobject_virtual_address(p, owner, klass, function->virtual_slot);
+        return vala_load_pointer(p, entry, 0);
+    }
     uint16_t table = vala_load_pointer(p, receiver, 8);
-    if (!p->unit->records[function->record].interface)
+    if (!owner->interface)
         return vala_load_pointer(p, table, (function->virtual_slot + 1) * cf_ptr_size());
     VFunction *method = &p->unit->functions[function - p->unit->functions];
     if (!method->interface_table) {
-        uint32_t offset = class_storage(p, p->unit->record_count * cf_ptr_size());
+        uint32_t offset = vala_global_storage(p, "interface", p->unit->record_count * cf_ptr_size(), true);
         method->interface_table = offset + 1;
         for (uint16_t id = 0; id < p->unit->record_count; id++) {
             const VRecord *type = &p->unit->records[id];

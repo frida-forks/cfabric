@@ -81,13 +81,17 @@ const VBinding *vala_method_binding(VType receiver, CfStr name) {
 
 VExpr vala_typeof(VParser *p, VType type) {
     if (!vala_has_glib()) cf_die(vala_line(p), "Vala: typeof requires the GObject bindings");
-    if (vala_is_foreign(p, type)) {
-        const char *symbol = p->unit->records[type.base - TY_STRUCT_BASE].type_function;
+    if (vala_is_gobject(p, type)) {
+        const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
+        const char *symbol = record->type_function;
         if (symbol) {
             VBinding binding = {.path = "typeof", .symbol = symbol, .result = vala_gtype(),
                                 .flags = V_BIND_GOBJECT};
             return vala_call_binding(p, &binding, NULL, 0);
         }
+        if (!record->foreign)
+            return vala_value(vala_gtype(), vala_call_abi(p, OP_CORE_CALL, record->type_core,
+                                                         vala_gtype(), NULL, 0, 0));
     }
     static const uint8_t ids[] = {
         [TY_VOID] = 1, [TY_BOOL] = 5, [TY_I8] = 3, [TY_U8] = 4,

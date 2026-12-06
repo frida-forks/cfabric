@@ -52,7 +52,9 @@ static uint8_t arguments(VParser *p, VExpr *args, uint8_t count) {
 static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
     if (!vala_can_access(p, function->record, function->private, function->protected))
         cf_die(vala_line(p), "Vala: method '%.*s' is inaccessible", CF_STR_FMT(function->name));
-    if (function->receiver && !function->modifies_receiver) receiver = hold_reference(p, receiver);
+    if (function->receiver && !function->modifies_receiver &&
+        !(receiver.place == V_VALUE && receiver.wire == p->self))
+        receiver = hold_reference(p, receiver);
     VExpr args[MAX_CALL_ARGS];
     uint8_t count = typed_arguments(p, args, 0, function->params, function->count);
     return vala_call_function(p, function, receiver, args, count);
@@ -218,7 +220,7 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     if (!field) cf_die(vala_line(p), "Vala: unknown field '%.*s'", CF_STR_FMT(name));
     if (!vala_can_access(p, field->record, field->private, field->protected))
         cf_die(vala_line(p), "Vala: field '%.*s' is inaccessible", CF_STR_FMT(name));
-    VExpr value = vala_member(field, vala_rvalue(p, receiver).wire);
+    VExpr value = vala_member(p, field, vala_rvalue(p, receiver).wire);
     if (receiver.owned_reference) {
         if (vala_is_struct(p, value.type))
             cf_die(vala_line(p), "Vala: bind the instance before accessing this struct field");
@@ -485,7 +487,7 @@ static VExpr primary(VParser *p) {
             if (!vala_can_access(p, field->record, field->private, field->protected))
                 cf_die(token.line, "Vala: field '%.*s' is inaccessible", CF_STR_FMT(name));
             vala_require_runtime(p);
-            return vala_member(field, p->self);
+            return vala_member(p, field, p->self);
         }
     }
     VFunction *special = vala_specialize(p, (CfStr){0}, name);

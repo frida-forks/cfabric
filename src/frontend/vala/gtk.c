@@ -50,6 +50,8 @@ static const struct {
         {SCALAR(V_STRING)}, 1, false, false},
     {GTK_WINDOW, "set_default_size", "gtk_window_set_default_size", SCALAR(TY_VOID),
         {SCALAR(TY_I32), SCALAR(TY_I32)}, 2, false, false},
+    {GTK_WINDOW, "set_application", "gtk_window_set_application", SCALAR(TY_VOID),
+        {GTK_T(GTK_APPLICATION)}, 1, false, false},
     {GTK_WINDOW, "set_child", "gtk_window_set_child", SCALAR(TY_VOID),
         {GTK_T(GTK_WIDGET)}, 1, false, false},
     {GTK_WINDOW, "present", "gtk_window_present", SCALAR(TY_VOID), {{0}}, 0, false, false},
@@ -67,7 +69,7 @@ void vala_import_gobject(VParser *p) {
             .name = cf_str_cstr(types[i].name), .space = cf_str_cstr(types[i].space),
             .void_signal = types[i].signal, .parent = types[i].parent,
             .type_function = types[i].type_function,
-            .is_class = true, .defined = true, .foreign = true,
+            .is_class = true, .defined = true, .foreign = true, .gobject = true,
         };
     }
     for (size_t i = 0; i < sizeof(methods) / sizeof(*methods); i++) {
