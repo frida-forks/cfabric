@@ -374,6 +374,22 @@ static VExpr unary(VParser *p) {
         const VToken *end = token + 1;
         while (end->kind == V_ID || end->kind == ',') end++;
         if (end->kind == ')' && end[1].kind == V_LAMBDA) return vala_lambda(p, p->expected);
+        if (vala_word(token[1], CF_STR_LIT("owned")) && token[2].kind == ')') {
+            vala_require_runtime(p);
+            p->pos += 3;
+            vala_enter(p);
+            VExpr source = unary(p);
+            p->depth--;
+            bool manages = source.managed_string || vala_owns_class(p, source.type) ||
+                           (vala_delegate_has_target(p, source.type) && !source.type.unowned);
+            if (!manages || source.place == V_VALUE || source.read_only)
+                cf_die(vala_line(p), "Vala: ownership transfer requires writable owning storage");
+            VExpr value = vala_rvalue(p, source);
+            vala_assign(p, source, vala_value(VT(V_NULL), vala_int(p, 0)), true);
+            value.owned_reference = true;
+            value.managed_string = false;
+            return value;
+        }
         uint32_t start = p->pos++;
         VType cast = vala_type(p, false);
         if (cast.base != UINT16_MAX && vala_take(p, ')')) {

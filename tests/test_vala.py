@@ -272,6 +272,21 @@ void main () {
 }
 """
 
+OWNERSHIP_TRANSFER = r"""
+[Compact]
+public class Number {
+    public int n;
+    public Number (int n) { this.n = n; }
+}
+void main () {
+    string? source = "%d".printf (42);
+    string target = (owned) source;
+    var before = new Number (42);
+    Number after = (owned) before;
+    print ("%s %d %d %d\n", target, (int) (source == null), after.n, (int) (before == null));
+}
+"""
+
 GLIB_SEQUENCES = r"""
 void main () {
     var doubly = new GLib.List<string> ();
@@ -503,6 +518,8 @@ def main():
         expect(run(*posix_cli, concat), "leftright right\n")
         coalesce = fixture(directory, "coalesce.vala", COALESCE)
         expect(run(*posix_cli, coalesce), "made\npresent fallback\n")
+        move = fixture(directory, "move.vala", OWNERSHIP_TRANSFER)
+        expect(run(*posix_cli, move), "42 1 42 1\n")
         expect(run(*posix_cli, objects), "14 17 19 18\n")
         compact = fixture(directory, "compact.vala", COMPACT)
         expect(run(*posix_cli, compact), code=42)
