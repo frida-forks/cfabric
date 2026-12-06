@@ -191,9 +191,21 @@ def main():
                     "exe_bytes": size_bytes,
                 }
                 if cname.startswith("cfabric"):
-                    m = re.search(r"compile=([\d.]+)\s*us", comp_res.stderr or comp_res.stdout or "")
+                    stderr_txt = comp_res.stderr or comp_res.stdout or ""
+                    m = re.search(r"compile=([\d.]+)\s*us", stderr_txt)
                     if m:
                         entry["internal_compile_ms"] = round(float(m.group(1)) / 1000.0, 3)
+                    pm = re.search(
+                        r"parse=([\d.]+)\s+ir=([\d.]+)\s+opt=([\d.]+)\s+codegen=([\d.]+)",
+                        stderr_txt,
+                    )
+                    if pm:
+                        entry["phases_ms"] = {
+                            "parse": round(float(pm.group(1)) / 1000.0, 3),
+                            "ir_gen": round(float(pm.group(2)) / 1000.0, 3),
+                            "opt": round(float(pm.group(3)) / 1000.0, 3),
+                            "codegen": round(float(pm.group(4)) / 1000.0, 3),
+                        }
                 wres[cname] = entry
                 ic_str = f" (internal={entry['internal_compile_ms']:.2f} ms)" if "internal_compile_ms" in entry else ""
                 print(f"[{wname}] {cname:10s}: compile={compile_ms:6.2f} ms{ic_str} | exec={exec_ms:6.2f} ms | size={size_bytes} B")
@@ -228,6 +240,33 @@ def main():
                     }
                 else:
                     yosys_stats = {"error": ys.stderr.strip()[:200]}
+            nextpnr_bin = shutil.which("nextpnr-ice40") or (
+                "/opt/homebrew/bin/nextpnr-ice40" if os.path.exists("/opt/homebrew/bin/nextpnr-ice40") else None
+            )
+            if yosys_bin and nextpnr_bin and isinstance(yosys_stats, dict) and "error" not in yosys_stats:
+                json_path = os.path.join(tmp, f"{kname}.json")
+                ys_ice = subprocess.run(
+                    [yosys_bin, "-q", "-p", f"read_verilog {v_path}; synth_ice40 -json {json_path}"],
+                    capture_output=True, text=True, timeout=60
+                )
+                if ys_ice.returncode == 0:
+                    np = subprocess.run(
+                        [nextpnr_bin, "--up5k", "--package", "sg48", "--json", json_path, "--quiet"],
+                        capture_output=True, text=True, timeout=120
+                    )
+                    np_txt = (np.stdout or "") + "\n" + (np.stderr or "")
+                    lc_m = re.search(r"ICESTORM_LC:\s+(\d+)/\s*\d+", np_txt)
+                    ram_m = re.search(r"ICESTORM_RAM:\s+(\d+)/\s*\d+", np_txt)
+                    dsp_m = re.search(r"ICESTORM_DSP:\s+(\d+)/\s*\d+", np_txt)
+                    fmax_m = re.search(r"Max frequency for clock[^:]*:\s+([\d.]+)\s+MHz", np_txt)
+                    if lc_m:
+                        yosys_stats["ice40_lcs"] = int(lc_m.group(1))
+                    if ram_m:
+                        yosys_stats["ice40_brams"] = int(ram_m.group(1))
+                    if dsp_m:
+                        yosys_stats["ice40_dsps"] = int(dsp_m.group(1))
+                    if fmax_m:
+                        yosys_stats["fmax_mhz"] = float(fmax_m.group(1))
             results["verilog"][kname] = {
                 "gen_ms": vgen_ms,
                 "bytes": v_bytes,

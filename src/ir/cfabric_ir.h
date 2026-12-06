@@ -803,6 +803,10 @@ typedef struct {
     int       par_unroll;      /* 1: force spatial unroll on native targets (testing) */
     bool      no_opt;          /* true (-O0 / CF_NO_OPT=1): skip optimization passes */
     int64_t   compile_ns;
+    int64_t   parse_ns;
+    int64_t   ir_gen_ns;
+    int64_t   opt_ns;
+    int64_t   codegen_ns;
     int64_t   exec_ns;
     uint32_t  stat_const_fold;
     uint32_t  stat_dsp_fusions;

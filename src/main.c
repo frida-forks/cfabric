@@ -1282,8 +1282,11 @@ int main(int argc, char **argv) {
     if (g_cf.cli_flags & CLI_HOSTED) {
         int rc = write_hosted(input_arg, out_path, object);
         if (rc == 0 && (g_cf.cli_flags & CLI_DUMP_STATS))
-            fprintf(stderr, "[CFabric %s] compile=%.1f us | code=%u B | out=%s\n",
-                    object ? "object" : "executable", (double)g_cf.compile_ns / 1000.0, g_cf.jit_len, out_path);
+            fprintf(stderr, "[CFabric %s] compile=%.1f us (parse=%.1f ir=%.1f opt=%.1f codegen=%.1f) | code=%u B | out=%s\n",
+                    object ? "object" : "executable", (double)g_cf.compile_ns / 1000.0,
+                    (double)g_cf.parse_ns / 1000.0, (double)g_cf.ir_gen_ns / 1000.0,
+                    (double)g_cf.opt_ns / 1000.0, (double)g_cf.codegen_ns / 1000.0,
+                    g_cf.jit_len, out_path);
         return rc;
     }
 #endif
@@ -1434,10 +1437,14 @@ int main(int argc, char **argv) {
 
     if (g_cf.cli_flags & CLI_DUMP_STATS) {
         fprintf(stderr,
-                "[CFabric %s] compile=%.1f us | exec=%.3f ms | code=%u B | "
+                "[CFabric %s] compile=%.1f us (parse=%.1f ir=%.1f opt=%.1f codegen=%.1f) | exec=%.3f ms | code=%u B | "
                 "nodes=%u live=%u dead=%u fold=%u dsp=%u mux=%u tail=%u\n",
                 arch_label(g_cf.target_arch),
                 (double)g_cf.compile_ns / 1000.0,
+                (double)g_cf.parse_ns / 1000.0,
+                (double)g_cf.ir_gen_ns / 1000.0,
+                (double)g_cf.opt_ns / 1000.0,
+                (double)g_cf.codegen_ns / 1000.0,
                 (double)g_cf.exec_ns / 1000000.0,
                 g_cf.jit_len, g_cf.node_count, g_cf.stat_nodes_live, g_cf.stat_dead_pruned,
                 g_cf.stat_const_fold, g_cf.stat_dsp_fusions, g_cf.stat_mux_gates, g_cf.stat_tail_calls);
