@@ -1,4 +1,5 @@
 #include "vala.h"
+#include "pkgconfig/pkgconfig.h"
 
 static VUnit unit;
 
@@ -1554,6 +1555,7 @@ void vala_compile_pipeline(const char *source) {
     for (uint16_t i = 0; i < unit.import_count; i++) {
         CfStr name = unit.imports[i];
         if ((cf_str_eq(name, CF_STR_LIT("GLib")) && vala_has_glib()) ||
+            (cf_str_eq(name, CF_STR_LIT("Gee")) && cf_pkg_config_has(g_cf.packages, "gee-0.8")) ||
             cf_str_eq(name, CF_STR_LIT("Posix"))) continue;
         bool found = false;
         for (uint16_t j = 0; j < unit.record_count; j++) found |= cf_str_eq(name, unit.records[j].space);

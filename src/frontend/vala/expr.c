@@ -75,11 +75,15 @@ static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
 
 static VExpr indexed(VParser *p, VExpr value) {
     bool string_index = vala_types_equal(value.type, VT(V_STRING));
-    if (string_index) value = hold_reference(p, value);
-    VExpr index = vala_rvalue(p, vala_expr(p));
+    bool collection = vala_is_class(p, value.type) &&
+                      p->unit->records[value.type.base - TY_STRUCT_BASE].collection;
+    bool temporary = value.owned_reference;
+    if (string_index || collection) value = hold_reference(p, value);
+    VExpr index = vala_expr(p);
+    index = collection ? hold_reference(p, index) : vala_rvalue(p, index);
     vala_expect(p, ']', "']'");
     VExpr item;
-    if (vala_collection_index(p, value, index, &item)) return item;
+    if (vala_collection_index(p, value, index, temporary, &item)) return item;
     if (!vala_is_numeric(index.type) || vala_flags(index.type))
         cf_die(vala_line(p), "Vala: array index must be an integer");
     VType element = value.type;
@@ -698,8 +702,12 @@ static VExpr expression(VParser *p, int minimum) {
             VExpr right = expression(p, priority);
             p->expected = saved;
             if (compound) right = binary(p, compound, old, right);
-            vala_assign(p, left, right, false);
-            left = vala_rvalue(p, left);
+            if (left.place == V_SUBSCRIPT) {
+                left = vala_collection_set(p, left, right);
+            } else {
+                vala_assign(p, left, right, false);
+                left = vala_rvalue(p, left);
+            }
         } else if (op == V_AND || op == V_OR) {
             vala_require_runtime(p);
             uint32_t end = cf_new_label(vala_line(p));

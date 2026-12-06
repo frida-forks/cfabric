@@ -111,6 +111,9 @@ The same element types work with `GLib.List<T>`, `GLib.SList<T>`,
 `nth_data`, length, and `foreach`. Queues support push, peek, pop, length,
 and emptiness checks. Generic arrays support `add`, `length`, and indexed
 reads.
+With `--pkg gee-0.8`, `Gee.ArrayList<T>` and `Gee.HashMap<K,V>` call libgee
+directly. They support indexed reads and writes plus the `size` property.
+Array lists also support `add`.
 
 Functions can also be declared directly in Vala source. Use extern to call
 a symbol with the same name or CCode to specify its native name.

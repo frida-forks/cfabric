@@ -339,6 +339,18 @@ void main () {
 }
 """
 
+GEE_COLLECTIONS = r"""
+using Gee;
+void main () {
+    var list = new ArrayList<string> ();
+    list.add ("old");
+    list[0] = "one";
+    var map = new Gee.HashMap<string,int> ();
+    map["key"] = 42;
+    print ("%s %d %d %d\n", list[0], map["key"], list.size, map.size);
+}
+"""
+
 GIO_SIGNAL = r"""
 int main (string[] args) {
     var app = new GLib.Application ("org.example.CFabricSignal", GLib.ApplicationFlags.DEFAULT_FLAGS);
@@ -680,6 +692,12 @@ def main():
         else:
             print("  [SKIP] GLib development package unavailable")
         pkg_config = shutil.which("pkg-config")
+        if pkg_config and run(pkg_config, "--exists", "gee-0.8").returncode == 0:
+            gee = fixture(directory, "gee.vala", GEE_COLLECTIONS)
+            expect(run(CFABRIC, "--pkg", "gee-0.8", gee), "one 42 1 1\n")
+            if hosted:
+                expect(run(CFABRIC, "--pkg", "gee-0.8", "-o", exe, gee))
+                expect(run(exe), "one 42 1 1\n")
         if pkg_config and run(pkg_config, "--exists", "gio-2.0").returncode == 0:
             gio = fixture(directory, "gio.vala", GIO_SIGNAL)
             shims = directory / "bin"

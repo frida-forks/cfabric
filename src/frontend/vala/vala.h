@@ -66,7 +66,7 @@ typedef struct {
 } VField;
 
 enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_LIST, V_COLLECTION_SLIST,
-                   V_COLLECTION_QUEUE, V_COLLECTION_ARRAY };
+                   V_COLLECTION_QUEUE, V_COLLECTION_ARRAY, V_COLLECTION_GEE_LIST, V_COLLECTION_GEE_MAP };
 
 typedef struct {
     CfStr name, space;
@@ -154,7 +154,7 @@ typedef struct {
     size_t closure_count, closure_capacity;
 } VUnit;
 
-enum VPlace { V_VALUE, V_SLOT, V_MEMORY };
+enum VPlace { V_VALUE, V_SLOT, V_MEMORY, V_SUBSCRIPT };
 
 typedef struct {
     VType type;
@@ -166,6 +166,7 @@ typedef struct {
     bool owned_reference; /* temporary whose ownership can be transferred */
     bool managed_string;  /* owning string storage or a borrow from it */
     bool temporary_record, read_only, constant, boxed;
+    bool subscript_owner, subscript_key_owner;
 } VExpr;
 
 typedef struct {
@@ -209,7 +210,7 @@ enum VBindingFlags {
 typedef struct {
     const char *path, *symbol;
     VType result;
-    VType params[6];
+    VType params[16];
     uint8_t count;
     bool variadic;
     uint8_t flags;
@@ -243,7 +244,8 @@ VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args,
 VExpr vala_collection_method(VParser *p, VExpr storage, VExpr receiver, CfStr name, VExpr *args, uint8_t count);
 bool vala_collection_release(VParser *p, VExpr value);
 bool vala_collection_property(VParser *p, VExpr receiver, CfStr name, VExpr *result);
-bool vala_collection_index(VParser *p, VExpr receiver, VExpr index, VExpr *result);
+bool vala_collection_index(VParser *p, VExpr receiver, VExpr index, bool temporary, VExpr *result);
+VExpr vala_collection_set(VParser *p, VExpr target, VExpr value);
 bool vala_is_list(VParser *p, VType type);
 VExpr vala_list_element(VParser *p, VType type, uint16_t node);
 VExpr vala_list_next(VParser *p, uint16_t node);
