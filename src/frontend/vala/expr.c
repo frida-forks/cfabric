@@ -72,6 +72,8 @@ static VExpr indexed(VParser *p, VExpr value) {
     if (string_index) value = hold_reference(p, value);
     VExpr index = vala_rvalue(p, vala_expr(p));
     vala_expect(p, ']', "']'");
+    VExpr item;
+    if (vala_collection_index(p, value, index, &item)) return item;
     if (!vala_is_numeric(index.type) || vala_flags(index.type))
         cf_die(vala_line(p), "Vala: array index must be an integer");
     VType element = value.type;
@@ -94,6 +96,9 @@ static VExpr indexed(VParser *p, VExpr value) {
 
 static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     CfStr name = vala_name(p);
+    VExpr property;
+    if (!arrow && vala_kind(p) != '(' && vala_collection_property(p, receiver, name, &property))
+        return property;
     if (cf_str_eq(name, CF_STR_LIT("length")) && !arrow) {
         if (receiver.type.array)
             return vala_value(VT(TY_I32), vala_rvalue(p, receiver).length);
@@ -116,11 +121,11 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         cf_die(vala_line(p), "Vala: member access requires a struct or class");
     uint16_t record = type.base - TY_STRUCT_BASE;
     if (p->unit->records[record].collection && vala_kind(p) == '(') {
-        bool temporary = receiver.owned_reference;
+        VExpr storage = receiver;
         receiver = hold_reference(p, receiver);
         VExpr args[MAX_CALL_ARGS];
         uint8_t count = arguments(p, args, 0);
-        return vala_collection_method(p, receiver, name, args, count, temporary);
+        return vala_collection_method(p, storage, receiver, name, args, count);
     }
     if (vala_is_foreign(p, type) && vala_kind(p) == '.') {
         for (uint16_t id = record; id != V_NO_RECORD; id = p->unit->records[id].parent) {

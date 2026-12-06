@@ -720,6 +720,36 @@ static void for_statement(VParser *p) {
     p->scope = outer;
 }
 
+static void foreach_list(VParser *p, VExpr list, CfStr name, VType type, bool inferred) {
+    uint16_t before = p->local_count, outer = p->scope;
+    p->scope = before;
+    if (list.owned_reference) {
+        VExpr owner = {.type = list.type, .place = V_SLOT, .wire = vala_slot(p, list.type)};
+        vala_assign(p, owner, list, true);
+        local(p, (CfStr){0}, owner, true);
+    }
+    if (inferred) type = p->unit->records[list.type.base - TY_STRUCT_BASE].element_type;
+    VExpr item = {.type = type, .place = V_SLOT, .wire = vala_slot(p, type),
+                  .managed_string = vala_owns_string(type)};
+    local(p, name, item, item.managed_string);
+    if (item.managed_string) vala_assign(p, item, vala_value(type, vala_int(p, 0)), true);
+    VExpr cursor = {.type = VP(TY_VOID), .place = V_SLOT, .wire = vala_slot(p, VP(TY_VOID))};
+    vala_assign(p, cursor, vala_value(VP(TY_VOID), list.wire), true);
+    uint32_t start = cf_new_label(vala_line(p)), next = cf_new_label(vala_line(p)), end = cf_new_label(vala_line(p));
+    vala_branch(p, OP_LABEL, V_NONE, start);
+    uint16_t node = vala_rvalue(p, cursor).wire;
+    vala_branch(p, OP_BRZ, node, end);
+    vala_assign(p, item, vala_list_element(p, list.type, node), !item.managed_string);
+    loop_body(p, next, end);
+    vala_branch(p, OP_LABEL, V_NONE, next);
+    vala_assign(p, cursor, vala_list_next(p, node), false);
+    vala_branch(p, OP_JMP, V_NONE, start);
+    vala_branch(p, OP_LABEL, V_NONE, end);
+    release_locals(p, before);
+    p->local_count = before;
+    p->scope = outer;
+}
+
 static void foreach_statement(VParser *p) {
     vala_expect(p, '(', "'(' after foreach");
     bool inferred = vala_take_word(p, CF_STR_LIT("var"));
@@ -728,7 +758,11 @@ static void foreach_statement(VParser *p) {
     if (!vala_take_word(p, CF_STR_LIT("in"))) cf_die(vala_line(p), "Vala: expected 'in' in foreach");
     VExpr array = vala_rvalue(p, vala_expr(p));
     vala_expect(p, ')', "')' after foreach");
-    if (!array.type.array) cf_die(vala_line(p), "Vala: foreach requires an array");
+    if (vala_is_list(p, array.type)) {
+        foreach_list(p, array, name, type, inferred);
+        return;
+    }
+    if (!array.type.array) cf_die(vala_line(p), "Vala: foreach requires an array or GLib list");
     VType element = array.type;
     element.array = false;
     if (inferred) type = element;

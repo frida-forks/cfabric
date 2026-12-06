@@ -167,6 +167,25 @@ void main () {
 }
 """
 
+GLIB_SEQUENCES = r"""
+void main () {
+    var doubly = new GLib.List<string> ();
+    doubly.append ("right");
+    doubly.prepend ("left");
+    foreach (var item in doubly) print ("%s ", item);
+    var singly = new GLib.SList<int> ();
+    singly.prepend (3);
+    singly.prepend (2);
+    int total = 0;
+    foreach (var number in singly) total += number;
+    var queue = new GLib.Queue<string> ();
+    queue.push_tail ("queued");
+    var array = new GLib.GenericArray<string> ();
+    array.add (queue.pop_head ());
+    print ("%d %u %s\n", total, array.length, array[0]);
+}
+"""
+
 GIO_SIGNAL = r"""
 int main (string[] args) {
     var app = new GLib.Application ("org.example.CFabricSignal", GLib.ApplicationFlags.DEFAULT_FLAGS);
@@ -459,6 +478,9 @@ def main():
             expect(run(CFABRIC, source, env=env), "ok:1\n")
             hashtable = fixture(directory, "hash.vala", GLIB_HASH)
             expect(run(CFABRIC, hashtable, env=env), "value=42 -17 1 0\n")
+            sequences = fixture(directory, "sequences.vala", GLIB_SEQUENCES)
+            expect(run(CFABRIC, sequences, env=env), "left right 5 1 queued\n")
+            expect(run(*posix_cli, "--pkg", "glib-2.0", sequences, env=env), "left right 5 1 queued\n")
             expect(run(CFABRIC, "--profile=gobject", formatting, env=env), formatted_output)
             helpers = [fixture(directory, f"unit{i}.vala", f"int unit{i} () {{ return {i}; }}")
                        for i in range(3)]
@@ -466,6 +488,8 @@ def main():
             if hosted:
                 expect(run(CFABRIC, "-o", exe, hashtable))
                 expect(run(exe), "value=42 -17 1 0\n")
+                expect(run(CFABRIC, "-o", exe, sequences))
+                expect(run(exe), "left right 5 1 queued\n")
                 expect(run(CFABRIC, "-o", exe, source))
                 expect(run(exe), "ok:1\n")
                 flags = shlex.split(run("pkg-config", "--libs", "glib-2.0").stdout)

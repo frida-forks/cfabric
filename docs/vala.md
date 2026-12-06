@@ -90,6 +90,11 @@ keys and values. The constructor accepts native hash and equality
 callbacks such as `GLib.str_hash` and `GLib.str_equal`. Operations call
 GLib directly, including its string destroy callbacks and table reference
 counting. `lookup` and `get` borrow string results.
+The same element types work with `GLib.List<T>`, `GLib.SList<T>`,
+`GLib.Queue<T>`, and `GLib.GenericArray<T>`. Lists support append, prepend,
+`nth_data`, length, and `foreach`. Queues support push, peek, pop, length,
+and emptiness checks. Generic arrays support `add`, `length`, and indexed
+reads.
 
 Functions can also be declared directly in Vala source. Use extern to call
 a symbol with the same name or CCode to specify its native name.

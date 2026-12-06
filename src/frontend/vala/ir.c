@@ -584,6 +584,7 @@ void vala_discard(VParser *p, VExpr value) {
         return;
     }
     if (vala_is_foreign(p, value.type)) {
+        if (vala_collection_release(p, value)) return;
         foreign_reference(p, value, false);
         return;
     }

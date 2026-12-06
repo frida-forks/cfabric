@@ -59,7 +59,8 @@ typedef struct {
     bool private, managed_string;
 } VField;
 
-enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH };
+enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_LIST, V_COLLECTION_SLIST,
+                   V_COLLECTION_QUEUE, V_COLLECTION_ARRAY };
 
 typedef struct {
     CfStr name, space;
@@ -203,7 +204,13 @@ VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, b
 VExpr vala_expr(VParser *p);
 int vala_collection_type(VParser *p, CfStr space, CfStr name);
 VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args, uint8_t count);
-VExpr vala_collection_method(VParser *p, VExpr receiver, CfStr name, VExpr *args, uint8_t count, bool temporary);
+VExpr vala_collection_method(VParser *p, VExpr storage, VExpr receiver, CfStr name, VExpr *args, uint8_t count);
+bool vala_collection_release(VParser *p, VExpr value);
+bool vala_collection_property(VParser *p, VExpr receiver, CfStr name, VExpr *result);
+bool vala_collection_index(VParser *p, VExpr receiver, VExpr index, VExpr *result);
+bool vala_is_list(VParser *p, VType type);
+VExpr vala_list_element(VParser *p, VType type, uint16_t node);
+VExpr vala_list_next(VParser *p, uint16_t node);
 bool vala_glib_callback(VParser *p, CfStr name, VExpr *result);
 VConstant vala_constant_expression(VParser *p, VType type);
 VExpr vala_constant(VParser *p, VConstant constant);
