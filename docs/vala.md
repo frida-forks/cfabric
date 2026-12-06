@@ -86,7 +86,10 @@ This covers the GTK Hello World example with the built-in bindings.
 Standalone delegate declarations support named functions and noncapturing
 lambdas with expression or block bodies. A delegate marked
 `[CCode (has_target = false)]` can be passed as a native function pointer.
-General capturing delegates and VAPI loading remain outside this subset.
+Other delegates can capture local scalars and constants. Closures share
+mutable scalar storage, and an owning delegate keeps that storage alive
+when it is returned or copied. Capturing arbitrary reference types and
+general VAPI loading remain outside this subset.
 
 `GLib.HashTable<K,V>` supports string, pointer, and up to 32-bit integer
 keys and values. The constructor accepts native hash and equality

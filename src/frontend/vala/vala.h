@@ -86,10 +86,12 @@ typedef struct {
 typedef struct {
     CfStr name, space;
     VType result;
-    uint32_t params, body;
+    uint32_t params, body, captures;
     uint16_t record, core;
     uint8_t count;
+    uint16_t capture_count;
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
+    bool closure_context;
 } VFunction;
 
 typedef struct {
@@ -110,7 +112,7 @@ typedef struct {
     CfStr name;
     VType type;
     uint32_t offset;
-    bool sender;
+    bool sender, boxed;
     VConstant constant;
 } VCapture;
 
@@ -134,7 +136,7 @@ typedef struct {
     VDelegate delegates[MAX_STRUCTS];
     CfStr imports[MAX_STRUCTS];
     uint16_t record_count, function_count, import_count, delegate_count;
-    int retain_core;
+    int retain_core, closure_release_core;
     VCapture *captures;
     VSignalClosure *closures;
     size_t capture_count, capture_capacity;
@@ -152,13 +154,13 @@ typedef struct {
     enum VParamMode argument_mode;
     bool owned_reference; /* temporary whose ownership can be transferred */
     bool managed_string;  /* owning string storage or a borrow from it */
-    bool temporary_record, read_only, constant;
+    bool temporary_record, read_only, constant, boxed;
 } VExpr;
 
 typedef struct {
     CfStr name;
     VExpr value;
-    bool owns;
+    bool owns, owns_box;
     VConstant constant;
 } VLocal;
 
@@ -181,6 +183,7 @@ typedef struct {
     uint16_t depth;
     const VLoop *loop;
     uint64_t address_taken[16];
+    uint64_t captured_names[16];
     VType expected;
     bool constant_context;
 } VParser;
@@ -216,6 +219,12 @@ VExpr vala_expected_expr(VParser *p, VType type);
 VExpr vala_lambda(VParser *p, VType type);
 VExpr vala_delegate_function(VParser *p, VFunction *function, VType type);
 VExpr vala_call_delegate(VParser *p, VExpr delegate, VExpr *args, uint8_t count);
+bool vala_delegate_has_target(VParser *p, VType type);
+VExpr vala_box(VParser *p, VType type);
+void vala_box_retain(VParser *p, uint16_t pointer);
+void vala_box_release(VParser *p, uint16_t pointer);
+uint16_t vala_load_pointer(VParser *p, uint16_t address, int32_t offset);
+void vala_store_pointer(VParser *p, uint16_t address, int32_t offset, uint16_t value);
 int vala_collection_type(VParser *p, CfStr space, CfStr name);
 VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args, uint8_t count);
 VExpr vala_collection_method(VParser *p, VExpr storage, VExpr receiver, CfStr name, VExpr *args, uint8_t count);

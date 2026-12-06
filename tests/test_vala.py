@@ -144,6 +144,27 @@ int main () {
 }
 """
 
+CLOSURES = r"""
+delegate int Next ();
+Next counter (int n) {
+    const int STEP = 1;
+    Next advance = () => { n += STEP; return n; };
+    Next read = () => n;
+    advance ();
+    if (read () != 39) return () => 1;
+    return advance;
+}
+int invoke (Next next) { return next (); }
+int main () {
+    Next a = counter (38);
+    Next b = a;
+    a = () => 1;
+    if (invoke (b) != 40) return 2;
+    if (invoke (b) != 41) return 3;
+    return b ();
+}
+"""
+
 POSIX = r"""
 using Posix;
 
@@ -411,6 +432,9 @@ def main():
         expect(run(*posix_cli, compact), code=42)
         delegates = fixture(directory, "delegates.vala", DELEGATES)
         expect(run(*posix_cli, delegates), code=42)
+        closures = fixture(directory, "closures.vala", CLOSURES)
+        expect(run(*posix_cli, closures), code=42)
+        expect(run(*posix_cli, closures, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
         expect(run(*posix_cli, "--link", posix), "posix\n")
         expect(run(*posix_cli, ROOT / "examples/vala/posix.vala"), "hello from POSIX\n")
         expect(run(CFABRIC, "--profile", "libc", "--lang=vala", "-e", r'''
@@ -471,6 +495,8 @@ def main():
             expect(run(*posix_cli, "-o", exe, objects))
             expect(run(exe), "14 17 19 18\n")
             expect(run(*posix_cli, "-o", exe, compact))
+            expect(run(exe), code=42)
+            expect(run(*posix_cli, "-o", exe, closures))
             expect(run(exe), code=42)
             c_source = fixture(directory, "bridge.c", C_INTEROP)
             c_object = directory / "bridge.o"

@@ -23,7 +23,8 @@ static VExpr address_of(VParser *p, VExpr value) {
 
 static VExpr hold_reference(VParser *p, VExpr value) {
     value = vala_rvalue(p, value);
-    if (value.managed_string || (vala_owns_class(p, value.type) && vala_can_copy_class(p, value.type)))
+    if (value.managed_string || (vala_owns_class(p, value.type) && vala_can_copy_class(p, value.type)) ||
+        (vala_delegate_has_target(p, value.type) && !value.type.unowned))
         value = vala_own(p, value);
     return value;
 }
@@ -417,7 +418,7 @@ static VExpr unary(VParser *p) {
         else if (vala_take(p, '.')) value = member(p, value, false);
         else if (vala_take(p, V_ARROW)) value = member(p, value, true);
         else if (vala_kind(p) == '(' && vala_is_delegate(value.type)) {
-            value = vala_rvalue(p, value);
+            value = hold_reference(p, value);
             const VDelegate *delegate = &p->unit->delegates[value.type.base - V_DELEGATE_BASE];
             VExpr args[MAX_CALL_ARGS];
             uint8_t count = typed_arguments(p, args, 0, delegate->params, delegate->count);
@@ -472,6 +473,12 @@ static VExpr binary(VParser *p, int op, VExpr left, VExpr right) {
          (vala_is_pointer(left.type) && vala_is_pointer(right.type) &&
           (left.type.base == V_NULL || right.type.base == V_NULL)))) {
         VExpr result = compare(p, left.wire, right.wire, op == V_EQ ? CC_EQ : CC_NE, 0);
+        if (vala_delegate_has_target(p, left.type) || vala_delegate_has_target(p, right.type)) {
+            uint16_t left_target = left.length == V_NONE ? vala_int(p, 0) : left.length;
+            uint16_t right_target = right.length == V_NONE ? vala_int(p, 0) : right.length;
+            VExpr targets = compare(p, left_target, right_target, op == V_EQ ? CC_EQ : CC_NE, 0);
+            result.wire = vala_op(p, op == V_EQ ? OP_AND : OP_OR, result.wire, targets.wire);
+        }
         vala_discard(p, left);
         vala_discard(p, right);
         return result;
@@ -553,13 +560,15 @@ static VExpr conditional(VParser *p, VExpr condition) {
     bool owns_string = string_result && (yes.owned_reference || no.owned_reference);
     VExpr slot = {.type = type, .place = V_SLOT, .wire = vala_slot(p, type),
                   .managed_string = owns_string};
+    bool delegate = vala_delegate_has_target(p, type);
+    if (delegate) slot.length = vala_slot(p, VP(TY_VOID));
     vala_assign(p, slot, no, true);
     vala_branch(p, OP_JMP, V_NONE, end);
     vala_branch(p, OP_LABEL, V_NONE, use_yes);
     vala_assign(p, slot, yes, true);
     vala_branch(p, OP_LABEL, V_NONE, end);
     VExpr value = vala_rvalue(p, slot);
-    value.owned_reference = owns_string || vala_owns_class(p, type);
+    value.owned_reference = owns_string || vala_owns_class(p, type) || (delegate && !type.unowned);
     value.managed_string = string_result && (yes.managed_string || no.managed_string);
     return value;
 }
