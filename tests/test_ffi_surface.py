@@ -62,7 +62,7 @@ WINDOWS_HEADER_END = "bool cf_pp_inject_virtual_header"
 
 
 def host_header_text():
-    path = os.path.join(ROOT, "src", "c_virtual_headers.c")
+    path = os.path.join(ROOT, "src", "frontend", "c_virtual_headers.c")
     with open(path) as f:
         text = f.read()
     if sys.platform != "win32":

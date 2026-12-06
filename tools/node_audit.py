@@ -28,11 +28,11 @@ CF = os.path.join(ROOT, "cfabric")
 IR_H = os.path.join(ROOT, "src", "cfabric_ir.h")
 
 BACKENDS = {
-    "arm64": "src/bitstream_arm64.c",
-    "x64": "src/bitstream_x64.c",
-    "rv64": "src/bitstream_rv64.c",
-    "xtensa": "src/bitstream_xtensa.c",
-    "wasm": "src/bitstream_wasm.c",
+    "arm64": "src/arch/bitstream_arm64.c",
+    "x64": "src/arch/bitstream_x64.c",
+    "rv64": "src/arch/bitstream_rv64.c",
+    "xtensa": "src/arch/bitstream_xtensa.c",
+    "wasm": "src/arch/bitstream_wasm.c",
 }
 
 

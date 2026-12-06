@@ -9,8 +9,8 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
-HEADER_SOURCE = ROOT / "src/c_virtual_headers.c"
-OUTPUT = ROOT / "src/c_virtual_decls.inc"
+HEADER_SOURCE = ROOT / "src/frontend/c_virtual_headers.c"
+OUTPUT = ROOT / "src/frontend/c_virtual_decls.inc"
 
 STRING = r'"(?:\\.|[^"\\])*"'
 CALL_BODY = rf'(?:\s|/\*.*?\*/|//[^\n]*|{STRING})+'
@@ -25,7 +25,7 @@ PUNCT = {
 TOKENS = re.compile(rf'{IDENT}|[0-9][A-Za-z0-9_.]*|\.\.\.|[()\[\]{{}}*,;=]|\s+|.', re.S)
 KEYWORDS = dict(re.findall(
     r'memcmp\(s, "(\w+)", \d+\) == 0\) return (TOK_KW_\w+);',
-    (ROOT / "src/c_lexer.c").read_text(),
+    (ROOT / "src/frontend/c_lexer.c").read_text(),
 ))
 SPECIAL_IDENTIFIERS = {"__FILE__", "__LINE__", "__cf_float_infinity", "__cf_float_nan"}
 BASE_TYPES = {
