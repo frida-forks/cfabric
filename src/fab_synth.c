@@ -886,8 +886,8 @@ static void parse_top(FabParser *p) {
                 fseek(mf, 0, SEEK_SET);
                 char *msrc = (char *)malloc((size_t)msz + 1);
                 if (!msrc) cf_die((int)seg->line, "fab: out of memory");
-                fread(msrc, 1, (size_t)msz, mf);
-                msrc[msz] = '\0';
+                size_t nread = fread(msrc, 1, (size_t)msz, mf);
+                msrc[nread] = '\0';
                 fclose(mf);
                 FabTok *saved_toks = p->toks;
                 uint32_t saved_cnt = p->count;
@@ -1075,8 +1075,8 @@ static void parse_top(FabParser *p) {
                 fseek(mf, 0, SEEK_SET);
                 char *msrc = (char *)malloc((size_t)msz + 1);
                 if (!msrc) cf_die((int)seg->line, "fab: out of memory");
-                fread(msrc, 1, (size_t)msz, mf);
-                msrc[msz] = '\0';
+                size_t nread = fread(msrc, 1, (size_t)msz, mf);
+                msrc[nread] = '\0';
                 fclose(mf);
                 FabTok *saved_toks = p->toks;
                 uint32_t saved_cnt = p->count;
