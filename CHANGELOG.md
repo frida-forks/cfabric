@@ -8,6 +8,84 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Added
 
+- **Six more adapted algorithms from AllAlgorithms/c
+  (`examples/allalgorithms/`)**, each with a deterministic workload and a
+  `<checksum> <ms>` line that matches Clang `-O3` bit for bit:
+  `huffman_encoding.c` (recursive min-heap, bit packing, a pointer walk on
+  decode), `bitonic_sort.c` (compare-exchange network whose swap condition is
+  a coin flip), `radix_sort.c` (per-decimal-digit counting sort, renamed
+  `radixSort()` because BSD libc already declares a `radixsort()`),
+  `n_queens.c` (backtracking with three early-exit board scans per placement),
+  `matmul.c` (dense `double` i-j-k product, a small leaf that is inlined into
+  `main`) and `trie.c` (26-way pointer arrays, recursive delete).  They join
+  the existing five under `tools/gap_diff.py --examples`.
+
+- **Branch-entropy view and example scan in `tools/gap_diff.py`**.  The
+  `[PGO] Branch Entropy Report` was printed by `--profile-use --heatmap` but
+  never read back, so the corpus-wide picture had no entropy dimension.  The
+  scan now parses it, summarises each hotspot's branches by class, flags the
+  hard-to-predict branches that execute inside the hot loop with a
+  `BRENTROPY(exec=…,H=…)` tag ranked by exposure
+  (`(taken + not_taken) × H(p)`), prints them under `--entropy`, and writes
+  them to the `--json` report.  `--examples` runs every file in
+  `examples/allalgorithms/` as its own table and geomean.  `main` is now kept
+  as a hotspot when it holds at least half of the `CritCost`, which is the
+  case where the kernel was inlined into it; before, such a benchmark reported
+  its setup code as the top hotspot.
+
+- **`pass_loop_entry_peel` (`src/opt.c`)**: hot counted loops that open with an
+  `if (iv == 0)` first-iteration test -- the `if (i == 0 || j == 0) tab[i][j] = 0`
+  shape in table-filling code -- used to evaluate that test on every iteration,
+  on a *taken* branch, and paid a second taken jump from each arm to a shared
+  latch.  The pass peels the first iteration into the preheader, drops the now
+  dead test from the loop body, and gives each arm that jumps to the latch its
+  own copy of the latch so the hot arm falls through.  It is a pure CFG rewrite
+  (copied nodes may only reference earlier nodes), needing no alias or range
+  reasoning, and is gated on the existing heat model plus the canonical
+  `FFLOP_RD iv -> ADD_IMM 1 -> FFLOP_WR iv` back edge.  `CF_PEEL_TRACE=1`
+  reports why each candidate loop was or was not rewritten.  Measured with
+  `tools/cmp_examples.py` on A/B binaries: exactly one of 29 programs changed
+  code, `examples/allalgorithms/knapsack_01.c`, where the hot loop goes from
+  19 instructions and 3 taken branches per iteration to 16 and 1, and runtime
+  drops **10.5 -> 7.6 ms (1.50x -> 1.09x vs clang -O3)**; the other 28 are
+  byte-identical.  The example corpus geomean improves from 1.266x to 1.209x.
+  No golden-corpus program is affected.
+
+- **V6b SIMD template for shifted-index max/min relaxation
+  (`src/c_synth.c`)**.  DP updates of the form
+  `dst[w] = max_int(c + src[w - k], cmp[w])`, with `c` and `k` loop-invariant
+  scalars, were rejected by every template: the existing min/max matcher
+  takes a scalar local and an unshifted index, and the general gates exclude
+  the `max_int()` call.  The new template matches that exact token shape
+  (plus the commutative addend and a `min` variant) and emits a 32-byte NEON/
+  SSE loop that adds a splatted scalar to the shifted stream, min/maxes it
+  against the compared stream and stores eight lanes at a time, followed by
+  the exact scalar remainder.  The induction variable is advanced inside the
+  vector loop so the tail starts at the first unprocessed element; pointer-
+  based recovery was unreliable after LICM/CSE rewrote the pointer slots.
+  `tests/programs/39_simd_shifted_max.c` pins identical checksums on ARM64,
+  x86-64, wasm and RV64 (which takes the scalar path).  On a 4000-element
+  kernel CFabric goes from 0.68 ms scalar to 0.11 ms vectorised, matching
+  clang `-O3`; only the new test program matches V6b in the whole corpus.
+
+- **Rematerialised stack-field spill reloads (`src/pnr.c`, `src/bitstream_arm64.c`)**.
+  PnR spilled short-lived struct-field loads in register-saturated setup code
+  (`bitmap_draw_single_` in the Punity benchmark spills 14 such loads per call
+  at 245,760 calls/run): each one cost a frame store plus a reload per use.
+  Nodes that are `MEM_LD(const_offset)` from a `STACK_ADDR` base are now marked
+  `g_cf_remat`; the ARM64 emitter skips their definition and re-executes the
+  load at each consumer with the correct sub-word scale, folding the base and
+  field offsets into one displacement.  The address is recomputed at the use
+  site (the base register's live range ends at the original definition), and
+  the variadic call window's `sp` adjustment is compensated.  `CF_NO_REMAT=1`
+  disables it for A/B measurement and `CF_PNR_CHECK=1` reports the count.
+  Measured with `tools/cmp_examples.py`: Punity's object shrinks by 12
+  instructions and the benchmark is consistently ~1.2-1.6% faster; all other
+  28 corpus programs compile byte-identically.  Two correctness bugs found by
+  the suites while validating it (wrong immediate scale for 32-bit loads; sp
+  moved during variadic argument setup) are covered by the existing hosted
+  ABI test, which exercises `struct tm` field loads through `localtime_r`.
+
 - **`CF_NO_FP_POOL=1` forces FP constants through the register path
   (`src/bitstream_arm64.c`)**. FP constants normally become a one-instruction
   PC-relative literal-pool load; with this set they materialise via

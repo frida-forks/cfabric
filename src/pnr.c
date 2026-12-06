@@ -16,6 +16,8 @@
 #include <string.h>
 #include <stdlib.h>
 
+uint8_t g_cf_remat[MAX_NODES];
+
 static uint32_t s_last_use[MAX_NODES];
 static uint32_t s_first_use[MAX_NODES];
 static uint32_t s_first_flop_write[MAX_NODES];
@@ -202,6 +204,25 @@ static bool is_branch_op(uint8_t op) {
            op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP;
 }
 
+/* A spilled single-use stack-relative load can be recomputed at its consumer
+ * instead of round-tripping through a frame slot.  The base must be a live
+ * OP_STACK_ADDR in a register: its value stays valid through the one use. */
+static void pnr_mark_remat(uint32_t i) {
+    if (getenv("CF_NO_REMAT")) return;
+    const Node *n = &g_cf.nodes[i];
+    uint8_t mk = MEM_AUX_KIND(n->aux);
+    if (mk != MEM_I32 && mk != MEM_U32 && mk != MEM_I64) return;
+    if (n->op != OP_MEM_LD || n->in1 != WIRE_NONE || n->in0 == WIRE_NONE || n->in0 >= i) return;
+    const Node *b = &g_cf.nodes[n->in0];
+    if ((b->flags & FLAG_DEAD) || b->op != OP_STACK_ADDR ||
+        b->reg == REG_SPILLED || b->reg == REG_NONE) return;
+    g_cf_remat[i] = 1;
+    if (getenv("CF_PNR_CHECK")) {
+        fprintf(stderr, "[pnr] remat wire %u: MEM_LD aux=%u imm=%d base=%u off=%d use=%u\n",
+                i, (unsigned)n->aux, n->imm, n->in0, b->imm, s_last_use[i]);
+    }
+}
+
 static bool pnr_reg_free_for_slot(const IPCore *core, uint8_t reg,
                                   uint32_t s_first, uint32_t s_last,
                                   const uint32_t *slot_first, const uint32_t *slot_last,
@@ -333,6 +354,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
     bool has_any_tail      = core->has_tail_call != 0;
 
     for (uint32_t i = start; i < end; i++) {
+        g_cf_remat[i] = 0;
         s_last_use[i]     = i;
         s_first_use[i]    = i;
         s_first_flop_write[i] = 0;
@@ -1434,6 +1456,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             }
             n->reg  = REG_SPILLED;
             n->next = sp_slot;
+            if (target_arch == ARCH_ARM64) pnr_mark_remat(i);
             continue;
         }
 
@@ -1591,6 +1614,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 }
                 g_cf.nodes[ow].reg  = REG_SPILLED;
                 g_cf.nodes[ow].next = sp_slot;
+                if (target_arch == ARCH_ARM64) pnr_mark_remat(ow);
                 f_arr[victim] = (int32_t)end_use;
                 o_arr[victim] = (int32_t)i;
                 n->reg = c_arr[victim];
@@ -1632,10 +1656,25 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             }
             n->reg  = REG_SPILLED;
             n->next = sp_slot;
+            if (target_arch == ARCH_ARM64) pnr_mark_remat(i);
         }
     }
 
     core->num_spills = num_spills;
+    if (target_arch == ARCH_ARM64 && getenv("CF_PNR_CHECK")) {
+        for (uint16_t s = 0; s < core->num_locals; s++) {
+            if (!slot_used[s] || core->slots[s].phys != REG_SPILLED) continue;
+            uint32_t n_rd = 0, n_wr = 0, max_heat = 0;
+            for (uint32_t i = start; i < end; i++) {
+                const Node *n = &g_cf.nodes[i];
+                if ((n->flags & FLAG_DEAD) || (n->op != OP_FFLOP_RD && n->op != OP_FFLOP_WR) || n->imm != s) continue;
+                if (n->op == OP_FFLOP_RD) n_rd++; else n_wr++;
+                if (g_cf_node_heat[i] > max_heat) max_heat = g_cf_node_heat[i];
+            }
+            fprintf(stderr, "[pnr] %-20s spilled slot %u: rd=%u wr=%u heat=%u\n",
+                    core->name, (unsigned)s, n_rd, n_wr, max_heat);
+        }
+    }
 
     /* ---- ARM64 FP allocation profile (CF_PNR_CHECK=1) ---------------------
      * One line per core summarising who got which tier of the FP file.  This is
@@ -1676,6 +1715,11 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 (unsigned)n_vec_slot, (unsigned)n_vec_hi);
         fprintf(stderr, "[pnr] %-20s int slots=0x%08x comb=0x%08x free=0x%08x\n", "",
                 islot_mask, icomb_mask, ~(islot_mask | icomb_mask));
+        {
+            uint32_t n_remat = 0;
+            for (uint32_t i = start; i < end; i++) if (g_cf_remat[i]) n_remat++;
+            fprintf(stderr, "[pnr] %-20s rematerialised spills: %u\n", "", n_remat);
+        }
         (void)n_slot_fp;
     }
 }

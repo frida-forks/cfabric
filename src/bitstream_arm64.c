@@ -111,6 +111,7 @@ static uint32_t s_extra_int_base;
 static uint32_t s_extra_fp_base;
 static uint32_t s_spill_base;
 static uint32_t s_local_mem_base;
+static uint32_t s_vararg_stack;   /* bytes sp is lowered for Darwin variadic args */
 static uint32_t s_frame_size;
 static bool     s_dynamic_stack;
 static int      s_gpr_pairs;
@@ -386,10 +387,31 @@ static void a_frame_addr(uint32_t reg, uint32_t off, uint32_t outgoing) {
     else a_add_imm(reg, a_frame_base(), (uint32_t)offset);
 }
 
+/* Emit typed memory load/store (base_reg, optional idx_reg, scale 0..3, byte offset) */
+static void emit_arm_mem_op(bool is_store, uint8_t mk, uint32_t val_reg,
+                             uint32_t base_reg, uint16_t idx_w, uint8_t scale, int32_t off);
+
 /* Load operand wire into GPR (returns register id; uses scratch if spilled) */
 static uint32_t load_int_op(uint16_t w, uint32_t scratch) {
     Node *n = &g_cf.nodes[w];
     if (n->reg == REG_SPILLED) {
+        if (g_cf_remat[w]) {
+            /* PnR marked this as a single-use constant-offset load: re-execute
+             * it into the consumer's scratch instead of a frame round-trip.
+             * Fold the STACK_ADDR base and the field offset into one frame
+             * displacement: no base register is needed, so two remat operands
+             * of one instruction cannot clobber each other. */
+            const Node *b = &g_cf.nodes[n->in0];
+            uint8_t mk = MEM_AUX_KIND(n->aux);
+            /* a_frame_mem fixes the immediate scale at 8 bytes, which is wrong
+             * for sub-word loads, so materialise the address and let
+             * emit_arm_mem_op apply the kind's own scale.  The outgoing
+             * displacement keeps this correct while a variadic call has sp
+             * lowered for its stack arguments. */
+            a_frame_addr(scratch, s_local_mem_base + (uint32_t)b->imm + (uint32_t)n->imm, s_vararg_stack);
+            emit_arm_mem_op(false, mk, scratch, scratch, WIRE_NONE, 0, 0);
+            return scratch;
+        }
         a_frame_mem(A_LDR_X, scratch, s_spill_base + (uint32_t)n->next * 8u, 0);
         return scratch;
     }
@@ -674,6 +696,7 @@ static uint32_t a_arg_stack_align(const Node *arg, uint32_t offset) {
 
 static uint32_t a_arg_address(const Node *arg, uint32_t argument_area) {
     const Node *source = &g_cf.nodes[arg->in0];
+    if (g_cf_remat[arg->in0]) return load_int_op(arg->in0, 8);
     if (source->reg != REG_SPILLED) return source->reg;
     a_frame_mem(A_LDR_X, 8, s_spill_base + (uint32_t)source->next * 8u, argument_area);
     return 8;
@@ -1551,7 +1574,7 @@ static void emit_one_core_arm64(IPCore *core) {
     }
 
     /* Pending call arguments bundle (Darwin ARM64 variadic args go on stack) */
-    uint32_t vararg_stack = 0;
+    s_vararg_stack = 0;
     uint32_t stack_arg_offset = 0;
     int32_t  s_flag_wire  = -1;
     uint32_t s_flag_cc    = 1u; /* NE */
@@ -1566,7 +1589,7 @@ static void emit_one_core_arm64(IPCore *core) {
 
     for (uint32_t i = core->start_node; i < core->end_node; i++) {
         Node *n = &g_cf.nodes[i];
-        if ((n->flags & FLAG_DEAD) || s_arm_skip_emit[i]) continue;
+        if ((n->flags & FLAG_DEAD) || s_arm_skip_emit[i] || g_cf_remat[i]) continue;
         uint8_t op = n->op;
         bool is_fp  = (n->flags & FLAG_FLOAT) != 0;
         bool is_f32 = (n->flags & FLAG_F32) != 0;
@@ -2138,7 +2161,7 @@ static void emit_one_core_arm64(IPCore *core) {
             uint32_t base = n->aux == VA_GR_TOP ? va_gr_top :
                             n->aux == VA_VR_TOP ? va_vr_top : args_off;
             uint32_t rd = dst_int_reg(n, 8);
-            a_frame_addr(rd, base + (uint32_t)n->imm, vararg_stack);
+            a_frame_addr(rd, base + (uint32_t)n->imm, s_vararg_stack);
             store_int_dst(n, rd);
             break;
         }
@@ -2663,19 +2686,19 @@ static void emit_one_core_arm64(IPCore *core) {
             uint32_t ridx = n->aux & ~ARG_QUAD;
             bool quad = (n->aux & ARG_QUAD) != 0;
             if (a_arg_stacked(n)) {
-                if (vararg_stack == 0) {
+                if (s_vararg_stack == 0) {
                     uint32_t size = 0;
                     for (uint32_t j = i; j < core->end_node && g_cf.nodes[j].op == OP_ARG; j++) {
                         const Node *arg = &g_cf.nodes[j];
                         if (a_arg_stacked(arg))
                             size = a_arg_stack_align(arg, size) + ((arg->aux & ARG_QUAD) ? 16u : 8u);
                     }
-                    vararg_stack = (size + 15u) & ~15u;
-                    a_sub_imm(31, 31, vararg_stack);
+                    s_vararg_stack = (size + 15u) & ~15u;
+                    a_sub_imm(31, 31, s_vararg_stack);
                     stack_arg_offset = 0;
                 }
                 if (quad) {
-                    uint32_t address = a_arg_address(n, vararg_stack);
+                    uint32_t address = a_arg_address(n, s_vararg_stack);
                     stack_arg_offset = a_arg_stack_align(n, stack_arg_offset);
                     for (uint32_t offset = 0; offset < 16; offset += 8) {
                         emit_arm_mem_op(false, MEM_I64, 16, address, WIRE_NONE, 0, (int32_t)offset);
@@ -2685,8 +2708,11 @@ static void emit_one_core_arm64(IPCore *core) {
                     break;
                 }
                 const Node *src = &g_cf.nodes[n->in0];
-                if (src->reg == REG_SPILLED) {
-                    a_frame_mem(A_LDR_X, 8, s_spill_base + (uint32_t)src->next * 8u, vararg_stack);
+                if (g_cf_remat[n->in0]) {
+                    uint32_t r = load_int_op(n->in0, 8);
+                    a_stack_mem(A_STR_X, r, 31, (int32_t)stack_arg_offset);
+                } else if (src->reg == REG_SPILLED) {
+                    a_frame_mem(A_LDR_X, 8, s_spill_base + (uint32_t)src->next * 8u, s_vararg_stack);
                     a_stack_mem(A_STR_X, 8, 31, (int32_t)stack_arg_offset);
                 } else if (is_fp) {
                     a_stack_mem(A_STR_D, REG_FP_NUM(src->reg), 31, (int32_t)stack_arg_offset);
@@ -2697,18 +2723,21 @@ static void emit_one_core_arm64(IPCore *core) {
                 break;
             }
             if (quad) {
-                a_vmem_op(false, ridx, a_arg_address(n, vararg_stack), WIRE_NONE, 0);
+                a_vmem_op(false, ridx, a_arg_address(n, s_vararg_stack), WIRE_NONE, 0);
             } else if (is_fp) {
                 const Node *src = &g_cf.nodes[n->in0];
                 if (src->reg == REG_SPILLED) {
-                    a_frame_mem(A_LDR_D, ridx, s_spill_base + (uint32_t)src->next * 8u, vararg_stack);
+                    a_frame_mem(A_LDR_D, ridx, s_spill_base + (uint32_t)src->next * 8u, s_vararg_stack);
                 } else {
                     a_fmov_reg(ridx, REG_FP_NUM(src->reg), is_f32);
                 }
             } else {
                 Node *src = &g_cf.nodes[n->in0];
-                if (src->reg == REG_SPILLED) {
-                    a_frame_mem(A_LDR_X, ridx, s_spill_base + (uint32_t)src->next * 8u, vararg_stack);
+                if (g_cf_remat[n->in0]) {
+                    uint32_t r = load_int_op(n->in0, ridx);
+                    if (r != ridx) a_mov_reg(ridx, r);
+                } else if (src->reg == REG_SPILLED) {
+                    a_frame_mem(A_LDR_X, ridx, s_spill_base + (uint32_t)src->next * 8u, s_vararg_stack);
                 } else {
                     a_mov_reg(ridx, src->reg);
                 }
@@ -2733,7 +2762,7 @@ static void emit_one_core_arm64(IPCore *core) {
                 add_fixup(AFIX_CORE_BL26, (uint32_t)n->imm);
                 emit32(0x94000000u); /* bl #0 */
             }
-            if (vararg_stack > 0) { a_add_imm(31, 31, vararg_stack); vararg_stack = 0; }
+            if (s_vararg_stack > 0) { a_add_imm(31, 31, s_vararg_stack); s_vararg_stack = 0; }
             a_store_call_result(n);
             break;
         }
@@ -2753,7 +2782,7 @@ static void emit_one_core_arm64(IPCore *core) {
             if (is_bm) cf_die(0, "extern call '%s' not available in --bare-metal mode", ef->name);
 #ifdef __APPLE__
             uint32_t sc_arg2 = 0, sc_call2 = 0;
-            if (vararg_stack == 0 && !ef->weak &&
+            if (s_vararg_stack == 0 && !ef->weak &&
                 arm64_find_sincos_pair(core, i, s_arm_skip_emit, &sc_arg2, &sc_call2)) {
                 uint32_t sc_eid = arm64_intern_extern("__sincos_stret");
                 ExternFn *sc_ef = &g_cf.externs[sc_eid];
@@ -2822,19 +2851,22 @@ static void emit_one_core_arm64(IPCore *core) {
                 a_mov_imm64(16, (uint64_t)(uintptr_t)ef->resolved_addr);
                 emit32(0xD63F0200u); /* blr x16 */
             }
-            if (vararg_stack > 0) { a_add_imm(31, 31, vararg_stack); vararg_stack = 0; }
+            if (s_vararg_stack > 0) { a_add_imm(31, 31, s_vararg_stack); s_vararg_stack = 0; }
             a_store_call_result(n);
             break;
         }
         case OP_CALL_IND: {
             const Node *src = &g_cf.nodes[n->in0];
-            if (src->reg == REG_SPILLED) {
-                a_frame_mem(A_LDR_X, 17, s_spill_base + (uint32_t)src->next * 8u, vararg_stack);
+            if (g_cf_remat[n->in0]) {
+                uint32_t r = load_int_op(n->in0, 17);
+                if (r != 17u) a_mov_reg(17, r);
+            } else if (src->reg == REG_SPILLED) {
+                a_frame_mem(A_LDR_X, 17, s_spill_base + (uint32_t)src->next * 8u, s_vararg_stack);
             } else {
                 a_mov_reg(17, src->reg);
             }
             emit32(0xD63F0000u | (17u << 5)); /* blr x17 */
-            if (vararg_stack > 0) { a_add_imm(31, 31, vararg_stack); vararg_stack = 0; }
+            if (s_vararg_stack > 0) { a_add_imm(31, 31, s_vararg_stack); s_vararg_stack = 0; }
             a_store_call_result(n);
             break;
         }

@@ -4707,6 +4707,556 @@ static bool pass_loop_unroll(IPCore *core) {
     return true;
 }
 
+/* ============================================================================
+ * Pass: hot-loop entry peel + latch fallthrough
+ *
+ * A counted loop whose body opens with `if (iv == 0)` -- the first-iteration
+ * test that table-filling code writes as `if (i == 0 || j == 0) tab[i][j] = 0`
+ * -- evaluates it on every iteration, and because the synthesizer emits the
+ * test as `brnz iv, main_arm` the hot direction is a *taken* branch.  The same
+ * body usually ends every arm but the last with `jmp merge` so that only one
+ * arm falls through into the shared latch: a second taken branch per
+ * iteration.  On examples/allalgorithms/knapsack_01.c that is 19 instructions
+ * and 3 taken branches per iteration against clang's 15 and 1, which is the
+ * whole 1.5x gap: both compilers emit the same arithmetic.
+ *
+ * For every hot innermost counted loop (IV read once, stepped by ADD_IMM 1,
+ * written once, back edge `iv+1 <= bnd`) this pass:
+ *   1. peels the first iteration: the preheader gets `if (iv == 0) { <the arm
+ *      the body takes when iv == 0>; <latch copy> }`.  After it iv >= 1 for the
+ *      rest of that entry, so the copy of the test inside the body is deleted
+ *      and the arm it guarded no longer sits between the header tests and the
+ *      main arm.
+ *   2. gives every arm that ends in `jmp <empty labels> latch` its own copy of
+ *      the latch, so it falls through instead of jumping.
+ * Nothing is recomputed differently: nodes are copied, reordered or dropped,
+ * and every emitted node may only reference a node emitted before it, so the
+ * rewrite is a pure CFG change that needs no alias or range reasoning.  Code
+ * grows by one latch (about five nodes) per rewritten arm plus the peeled arm.
+ * ============================================================================ */
+#define PEEL_MIN_HEAT   10u
+#define PEEL_MAX_ARM    48u
+#define PEEL_MAX_LOOPS  32
+
+typedef struct {
+    uint32_t hdr, back;              /* header LABEL and back-edge branch */
+    uint32_t hdr_lbl;
+    uint32_t core_end;
+    int32_t  iv_slot;
+    uint32_t latch_start;            /* first non-label node of the latch block */
+    uint32_t test_pos;               /* the `iv == 0` test (BRZ/BRNZ on the IV) */
+    uint32_t zero_start, zero_jmp;   /* iv == 0 arm: [start .. jmp) -- the JMP is dropped */
+    uint32_t main_start, main_end;   /* BRNZ polarity: the main arm [LABEL .. JMP] */
+    bool     move_main;
+} PeelLoop;
+
+static bool s_peel_dangling;
+
+/* CF_PEEL_TRACE=1: say why each hot counted loop was (or was not) rewritten. */
+static bool peel_trace_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("CF_PEEL_TRACE") != NULL;
+    return on;
+}
+#define PEEL_BAIL(why) do { if (peel_trace_on()) fprintf(stderr, "[peel] %s:%u no: %s\n", \
+                                      core->name, hdr, (why)); return false; } while (0)
+
+static int64_t peel_prev_live(uint32_t start, uint32_t i) {
+    for (int64_t q = (int64_t)i - 1; q >= (int64_t)start; q--) {
+        if (!(g_cf.nodes[q].flags & FLAG_DEAD)) return q;
+    }
+    return (int64_t)start - 1;
+}
+
+static uint32_t peel_next_live(uint32_t end, uint32_t i) {
+    for (uint32_t q = i + 1; q < end; q++) {
+        if (!(g_cf.nodes[q].flags & FLAG_DEAD)) return q;
+    }
+    return end;
+}
+
+/* Does a jump to `lbl` reach nothing but the latch?  Only OP_LABEL nodes may sit
+ * between the label and the latch block. */
+static bool peel_leads_to_latch(uint32_t lbl, uint32_t latch_start) {
+    if (lbl >= MAX_LABELS) return false;
+    uint32_t p = s_opt_lbl_pos[lbl];
+    while (p < latch_start) {
+        const Node *n = &g_cf.nodes[p];
+        if (!(n->flags & FLAG_DEAD) && n->op != OP_LABEL) return false;
+        p++;
+    }
+    return p == latch_start;
+}
+
+/* Fill *L for the loop [hdr..back] when it has the peelable shape. */
+static bool peel_analyze(IPCore *core, PeelLoop *L, uint32_t hdr, uint32_t back) {
+    const Node *hn = &g_cf.nodes[hdr];
+    const Node *bn = &g_cf.nodes[back];
+    if (hn->op != OP_LABEL || bn->op != OP_BR_CMP || (uint32_t)bn->imm != (uint32_t)hn->imm) PEEL_BAIL("not a BR_CMP back edge");
+    if (bn->aux != CC_LE && bn->aux != CC_LT && bn->aux != CC_NE) PEEL_BAIL("back-edge condition");
+    if (g_cf_node_heat[back] < PEEL_MIN_HEAT) PEEL_BAIL("cold");
+
+    /* The increment: back.in0 (maybe through SXTW) is ADD_IMM 1 of a slot read. */
+    int32_t iv_slot = -1, bnd_slot = -1;
+    uint32_t iv_rd_pos = 0, iv_inc_pos = 0, bnd_rd_pos = 0;
+    {
+        uint16_t lhs = bn->in0, rhs = bn->in1;
+        if (!(lhs > hdr && lhs < back)) PEEL_BAIL("back-edge operands");
+        const Node *ln = &g_cf.nodes[lhs];
+        iv_inc_pos = lhs;
+        if (ln->op == OP_SXTW && ln->in0 > hdr && ln->in0 < back) {
+            iv_inc_pos = ln->in0;
+            ln = &g_cf.nodes[iv_inc_pos];
+        }
+        if (!(ln->op == OP_ADD_IMM && ln->imm == 1 && ln->in0 > hdr && ln->in0 < back &&
+              g_cf.nodes[ln->in0].op == OP_FFLOP_RD)) PEEL_BAIL("not a counted +1 loop");
+        iv_rd_pos = ln->in0;
+        iv_slot = g_cf.nodes[iv_rd_pos].imm;
+        const Node *rn = &g_cf.nodes[rhs];
+        bnd_rd_pos = rhs;
+        if (rn->op == OP_SXTW && rn->in0 > hdr && rn->in0 < back) {
+            bnd_rd_pos = rn->in0;
+            rn = &g_cf.nodes[bnd_rd_pos];
+        }
+        if (rn->op != OP_FFLOP_RD) PEEL_BAIL("bound is not a slot");
+        bnd_slot = rn->imm;
+    }
+    if (iv_slot < 0 || iv_slot >= MAX_LOCALS || bnd_slot < 0 || bnd_slot >= MAX_LOCALS ||
+        iv_slot == bnd_slot || core->slots[iv_slot].is_fp || core->slots[bnd_slot].is_fp) PEEL_BAIL("iv/bound slots");
+
+    int iv_wr = 0;
+    uint32_t wr_pos = 0;
+    for (uint32_t k = hdr + 1; k < back; k++) {
+        const Node *kn = &g_cf.nodes[k];
+        if (kn->flags & FLAG_DEAD) continue;
+        uint8_t kop = kn->op;
+        if (kop == OP_CORE_CALL || kop == OP_CORE_TAIL || kop == OP_EXTERN_CALL || kop == OP_CALL_IND ||
+            kop == OP_RET || kop == OP_ARG || kop == OP_MEM_BLOCK || kop == OP_TLS_ADDR ||
+            cf_op_is_atomic(kop) || cf_op_is_inline_asm(kop)) PEEL_BAIL("call/ret/atomic in loop");
+        if (kop == OP_FFLOP_WR) {
+            if (kn->imm == bnd_slot) PEEL_BAIL("bound written in loop");
+            if (kn->imm == iv_slot) {
+                if (kn->in0 != bn->in0 && kn->in0 != iv_inc_pos) PEEL_BAIL("iv written from another value");
+                iv_wr++;
+                wr_pos = k;
+            }
+        }
+    }
+    if (iv_wr != 1) PEEL_BAIL("iv not written exactly once");
+    /* Nothing after the loop may read a wire the loop defines: with several
+     * latches the original one is no longer necessarily the last to run. */
+    for (uint32_t k = back + 1; k < core->end_node; k++) {
+        const Node *kn = &g_cf.nodes[k];
+        if (kn->flags & FLAG_DEAD) continue;
+        if ((kn->in0 > hdr && kn->in0 < back) ||
+            (kn->op != OP_BR_CMP_IMM && kn->in1 > hdr && kn->in1 < back) ||
+            (kn->in2 > hdr && kn->in2 < back)) PEEL_BAIL("a loop value is used after the loop");
+    }
+
+    /* The latch is exactly the increment chain: the iv read, +1, the iv write,
+     * the bound read when the back edge compares against a slot, and the back
+     * edge itself.  Identifying it by its nodes rather than by the preceding
+     * label also recognises a latch glued to the fallthrough arm. */
+    uint32_t chain[8];
+    int n_chain = 0;
+    chain[n_chain++] = back;
+    chain[n_chain++] = iv_inc_pos;
+    if (iv_inc_pos != bn->in0) chain[n_chain++] = bn->in0;
+    chain[n_chain++] = iv_rd_pos;
+    chain[n_chain++] = wr_pos;
+    chain[n_chain++] = bnd_rd_pos;
+    if (bnd_rd_pos != bn->in1) chain[n_chain++] = bn->in1;
+    uint32_t latch_start = back;
+    for (int c = 0; c < n_chain; c++) {
+        if (chain[c] < latch_start) latch_start = chain[c];
+    }
+    for (uint32_t k = latch_start; k <= back; k++) {
+        if (g_cf.nodes[k].flags & FLAG_DEAD) continue;
+        bool in_chain = false;
+        for (int c = 0; c < n_chain && !in_chain; c++) in_chain = (chain[c] == k);
+        if (!in_chain) PEEL_BAIL("latch holds more than the increment");
+    }
+
+    /* The `iv == 0` test must sit in the header chain: the fallthrough run of
+     * pure nodes and tests that opens the body.  Without it the loop can still
+     * get the latch copies, so everything here only ends the search. */
+    uint32_t test_pos = 0;
+    uint8_t test_op = 0;
+    for (uint32_t k = hdr + 1; k < latch_start && test_pos == 0; k++) {
+        const Node *kn = &g_cf.nodes[k];
+        if (kn->flags & FLAG_DEAD) continue;
+        uint8_t op = kn->op;
+        if (op == OP_LABEL) {
+            if (s_opt_lbl_uses[kn->imm] != 0) break;
+            continue;
+        }
+        if (op == OP_JMP || op == OP_RET || op == OP_CORE_TAIL || op == OP_ARG) break;
+        if (op == OP_FFLOP_WR || op == OP_MEM_ST || op == OP_VSTORE || op == OP_POKE8 ||
+            op == OP_POKE32 || op == OP_POKE64 || cf_op_is_atomic(op)) break;
+        if (op == OP_BRZ || op == OP_BRNZ) {
+            uint16_t v = kn->in0;
+            if (v != WIRE_NONE && v > hdr && v < back && g_cf.nodes[v].op == OP_SXTW &&
+                g_cf.nodes[v].in0 != WIRE_NONE) v = g_cf.nodes[v].in0;
+            if (v != WIRE_NONE && g_cf.nodes[v].op == OP_FFLOP_RD && g_cf.nodes[v].imm == iv_slot) {
+                test_pos = k;
+                test_op = op;
+            }
+            continue;
+        }
+        if (is_opt_branch(op)) break;   /* a compare-branch is not a header test */
+    }
+
+    memset(L, 0, sizeof(*L));
+    L->hdr = hdr;
+    L->back = back;
+    L->hdr_lbl = (uint32_t)hn->imm;
+    L->core_end = core->end_node;
+    L->iv_slot = iv_slot;
+    L->latch_start = latch_start;
+
+    if (test_pos == 0) PEEL_BAIL("no iv == 0 test in the header chain");
+    /* Which arm runs when iv == 0 depends on the test's polarity. */
+    uint32_t zero_start = 0, zero_jmp = 0, main_start = 0, main_end = 0;
+    uint32_t zero_block_start, zero_first_insn;
+    bool move_main;
+    const Node *tn = &g_cf.nodes[test_pos];
+    if (test_op == OP_BRNZ) {
+        /* taken when iv != 0: the target is the main arm, the fallthrough is the iv == 0 arm */
+        move_main = true;
+        if ((uint32_t)tn->imm >= MAX_LABELS) PEEL_BAIL("bad label");
+        main_start = s_opt_lbl_pos[tn->imm];
+        if (main_start <= test_pos || main_start >= latch_start || g_cf.nodes[main_start].op != OP_LABEL) {
+            PEEL_BAIL("main arm is not a labelled block of the loop");
+        }
+        int64_t before = peel_prev_live(core->start_node, main_start);
+        if (before < (int64_t)hdr) PEEL_BAIL("main arm precedes the header");
+        uint8_t bop = g_cf.nodes[before].op;
+        if (!is_opt_branch(bop) && bop != OP_RET && bop != OP_CORE_TAIL) PEEL_BAIL("main arm is fallen into");
+        zero_block_start = peel_next_live(core->end_node, test_pos);
+    } else {
+        /* taken when iv == 0: the target is the iv == 0 arm, the fallthrough is the main arm */
+        move_main = false;
+        if ((uint32_t)tn->imm >= MAX_LABELS) PEEL_BAIL("bad label");
+        zero_block_start = s_opt_lbl_pos[tn->imm];
+        if (zero_block_start <= test_pos || zero_block_start >= latch_start ||
+            g_cf.nodes[zero_block_start].op != OP_LABEL) PEEL_BAIL("iv == 0 arm is not a labelled block");
+        main_start = peel_next_live(core->end_node, test_pos);
+        if (main_start >= latch_start) PEEL_BAIL("empty main arm");
+    }
+    zero_first_insn = zero_block_start;
+    while (zero_first_insn < latch_start && g_cf.nodes[zero_first_insn].op == OP_LABEL) {
+        zero_first_insn = peel_next_live(core->end_node, zero_first_insn);
+    }
+    zero_start = (g_cf.nodes[zero_block_start].op == OP_LABEL) ? peel_next_live(core->end_node, zero_block_start)
+                                                               : zero_block_start;
+
+    /* Every earlier test in the chain must also lead to the iv == 0 arm, so
+     * that arm really is what runs on the first iteration. */
+    for (uint32_t k = hdr + 1; k < test_pos; k++) {
+        const Node *kn = &g_cf.nodes[k];
+        if (kn->flags & FLAG_DEAD || !(kn->op == OP_BRZ || kn->op == OP_BRNZ)) continue;
+        if ((uint32_t)kn->imm >= MAX_LABELS) PEEL_BAIL("bad label");
+        uint32_t p = s_opt_lbl_pos[kn->imm];
+        if (!(p >= zero_block_start && p < zero_first_insn && g_cf.nodes[p].op == OP_LABEL)) {
+            PEEL_BAIL("an earlier header test leaves the iv == 0 arm");
+        }
+    }
+
+    /* The iv == 0 arm must be short and must end by jumping to the latch. */
+    uint32_t live_in_arm = 0;
+    zero_jmp = 0;
+    for (uint32_t k = zero_start; k < latch_start; k = peel_next_live(core->end_node, k)) {
+        const Node *kn = &g_cf.nodes[k];
+        if (++live_in_arm > PEEL_MAX_ARM) PEEL_BAIL("iv == 0 arm too long");
+        if (is_opt_branch(kn->op) || kn->op == OP_RET || kn->op == OP_CORE_TAIL) {
+            if (kn->op != OP_JMP || !peel_leads_to_latch((uint32_t)kn->imm, latch_start)) {
+                PEEL_BAIL("iv == 0 arm does not end in jmp latch");
+            }
+            zero_jmp = k;
+            break;
+        }
+    }
+    if (zero_jmp == 0) PEEL_BAIL("iv == 0 arm unterminated");
+
+    if (move_main) {
+        /* The main arm is the fallthrough run from its label to the first
+         * unconditional terminator; conditional branches inside it keep their
+         * fallthrough within the run and jump to labels, which move with it. */
+        main_end = 0;
+        for (uint32_t k = peel_next_live(core->end_node, main_start); k < latch_start;
+             k = peel_next_live(core->end_node, k)) {
+            const Node *kn = &g_cf.nodes[k];
+            if (kn->op == OP_JMP || kn->op == OP_RET || kn->op == OP_CORE_TAIL) {
+                main_end = k;
+                break;
+            }
+        }
+        /* the main arm must lie wholly before or wholly after the iv == 0 arm */
+        if (main_end == 0 || !(main_end < zero_block_start || main_start > zero_jmp)) {
+            PEEL_BAIL("main arm overlaps the iv == 0 arm");
+        }
+    }
+
+    memset(L, 0, sizeof(*L));
+    L->hdr = hdr;
+    L->back = back;
+    L->hdr_lbl = (uint32_t)hn->imm;
+    L->core_end = core->end_node;
+    L->iv_slot = iv_slot;
+    L->latch_start = latch_start;
+    L->test_pos = test_pos;
+    L->zero_start = zero_start;
+    L->zero_jmp = zero_jmp;
+    L->main_start = main_start;
+    L->main_end = main_end;
+    L->move_main = move_main;
+    if (peel_trace_on()) {
+        fprintf(stderr, "[peel] %s:%u ok: iv=slot%d %s\n", core->name, hdr, iv_slot,
+                move_main ? "main arm moved" : "fallthrough main arm");
+    }
+    return true;
+}
+
+static void peel_emit_orig(uint32_t k, uint32_t *out_cnt) {
+    Node n = g_cf.nodes[k];
+    uint16_t *ins[3] = {&n.in0, &n.in1, &n.in2};
+    for (int t = 0; t < 3; t++) {
+        if (t == 1 && n.op == OP_BR_CMP_IMM) continue;
+        uint16_t v = *ins[t];
+        if (v == WIRE_NONE) continue;
+        uint16_t m = s_caller_map[v];
+        if (m == WIRE_NONE) s_peel_dangling = true;
+        *ins[t] = m;
+    }
+    n.reg = REG_NONE;
+    s_caller_map[k] = (uint16_t)*out_cnt;
+    s_inl_buf[(*out_cnt)++] = n;
+}
+
+/* Copy node k of [rs, re) into the output.  Wires inside the range go through
+ * local[], everything else through s_caller_map; a FFLOP_RD is a pure slot read
+ * and gets a fresh node.  False = a reference to something not emitted yet. */
+static bool peel_emit_copy(uint32_t k, uint32_t *out_cnt, uint16_t *local, uint32_t rs, uint32_t re) {
+    Node n = g_cf.nodes[k];
+    if (n.op == OP_LABEL) return true;
+    if (n.op == OP_FFLOP_RD) {
+        inl_emit(out_cnt, OP_FFLOP_RD, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, n.imm);
+        local[k - rs] = (uint16_t)(*out_cnt - 1);
+        return true;
+    }
+    uint16_t *ins[3] = {&n.in0, &n.in1, &n.in2};
+    for (int t = 0; t < 3; t++) {
+        if (t == 1 && n.op == OP_BR_CMP_IMM) continue;
+        uint16_t v = *ins[t];
+        if (v == WIRE_NONE) continue;
+        uint16_t m = (v >= rs && v < re) ? local[v - rs] : s_caller_map[v];
+        if (m == WIRE_NONE) return false;
+        *ins[t] = m;
+    }
+    n.reg = REG_NONE;
+    s_inl_buf[(*out_cnt)++] = n;
+    local[k - rs] = (uint16_t)(*out_cnt - 1);
+    return true;
+}
+
+static bool peel_emit_latch(const PeelLoop *L, uint32_t *out_cnt) {
+    uint16_t local[16];
+    memset(local, 0xFF, sizeof(local));
+    for (uint32_t k = L->latch_start; k <= L->back; k++) {
+        if (g_cf.nodes[k].flags & FLAG_DEAD) continue;
+        if (k - L->latch_start >= 16) return false;
+        if (!peel_emit_copy(k, out_cnt, local, L->latch_start, L->back + 1)) return false;
+    }
+    return true;
+}
+
+/* Every input of every emitted node must be an earlier node: the netlist is
+ * emitted in program order and the register allocators rely on it. */
+static bool peel_region_ok(uint32_t region_start, uint32_t out_cnt) {
+    for (uint32_t k = region_start; k < out_cnt; k++) {
+        const Node *n = &s_inl_buf[k];
+        if (n->in0 != WIRE_NONE && n->in0 >= k) return false;
+        if (n->op != OP_BR_CMP_IMM && n->in1 != WIRE_NONE && n->in1 >= k) return false;
+        if (n->in2 != WIRE_NONE && n->in2 >= k) return false;
+    }
+    return true;
+}
+
+static bool peel_emit_loop(const PeelLoop *L, uint32_t *out_cnt) {
+    uint32_t region_start = *out_cnt;
+    uint32_t hdr = L->hdr, back = L->back;
+
+    /* The exit label: reuse the loop exit's own label, or add one. */
+    uint32_t after = peel_next_live(L->core_end, back);
+    uint32_t exit_lbl;
+    bool new_exit = false;
+    if (after < L->core_end && g_cf.nodes[after].op == OP_LABEL) {
+        exit_lbl = (uint32_t)g_cf.nodes[after].imm;
+    } else {
+        exit_lbl = cf_new_label(0);
+        new_exit = true;
+    }
+
+    /* 1. Peeled first iteration: if (iv == 0) { zero arm; latch } */
+    uint16_t rd = inl_emit(out_cnt, OP_FFLOP_RD, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, L->iv_slot);
+    inl_emit(out_cnt, OP_BRNZ, 0, 0, rd, WIRE_NONE, WIRE_NONE, (int32_t)L->hdr_lbl);
+    uint16_t local_zero[PEEL_MAX_ARM];
+    memset(local_zero, 0xFF, sizeof(local_zero));
+    for (uint32_t k = L->zero_start; k < L->zero_jmp; k++) {
+        if (g_cf.nodes[k].flags & FLAG_DEAD) continue;
+        if (k - L->zero_start >= PEEL_MAX_ARM) return false;
+        if (!peel_emit_copy(k, out_cnt, local_zero, L->zero_start, L->zero_jmp)) return false;
+    }
+    if (!peel_emit_latch(L, out_cnt)) return false;
+    inl_emit(out_cnt, OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)exit_lbl);
+
+    /* 2. Header and the tests before the iv == 0 test, which is dropped */
+    peel_emit_orig(hdr, out_cnt);
+    for (uint32_t k = hdr + 1; k < L->test_pos; k++) {
+        if (g_cf.nodes[k].flags & FLAG_DEAD) continue;
+        peel_emit_orig(k, out_cnt);
+    }
+
+    /* 3. The main arm now follows the tests directly */
+    if (L->move_main) {
+        for (uint32_t k = L->main_start; k <= L->main_end; k++) {
+            if (g_cf.nodes[k].flags & FLAG_DEAD) continue;
+            if (k == L->main_end && peel_leads_to_latch((uint32_t)g_cf.nodes[k].imm, L->latch_start)) {
+                if (!peel_emit_latch(L, out_cnt)) return false;
+                inl_emit(out_cnt, OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)exit_lbl);
+                continue;
+            }
+            peel_emit_orig(k, out_cnt);
+        }
+    }
+
+    /* 4. Everything else, in order; an arm that jumps to the latch gets its own */
+    for (uint32_t k = L->test_pos + 1; k <= back; k++) {
+        const Node *kn = &g_cf.nodes[k];
+        if (kn->flags & FLAG_DEAD) continue;
+        if (L->move_main && k >= L->main_start && k <= L->main_end) continue;
+        if (k == back) {
+            peel_emit_orig(k, out_cnt);
+            if (new_exit) inl_emit(out_cnt, OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)exit_lbl);
+            continue;
+        }
+        if (kn->op == OP_JMP && !(k >= L->zero_start && k <= L->zero_jmp) &&
+            peel_leads_to_latch((uint32_t)kn->imm, L->latch_start)) {
+            if (!peel_emit_latch(L, out_cnt)) return false;
+            inl_emit(out_cnt, OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)exit_lbl);
+            continue;
+        }
+        peel_emit_orig(k, out_cnt);
+    }
+    return peel_region_ok(region_start, *out_cnt);
+}
+
+static bool pass_loop_entry_peel(IPCore *core) {
+    if (g_cf.cli_flags & CLI_VERILOG) return false;
+    if (g_cf_pgo_gen_path[0]) return false;
+    uint32_t start = core->start_node;
+    uint32_t end   = core->end_node;
+    if (end <= start) return false;
+    if (end - start + 256 >= INLINE_BUF_CAP) return false;
+
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) && n->op == OP_LABEL && (uint32_t)n->imm < MAX_LABELS) {
+            s_opt_lbl_pos[n->imm]  = i;
+            s_opt_lbl_uses[n->imm] = 0;
+        }
+        s_caller_map[i] = WIRE_NONE;
+    }
+    for (uint32_t p = start; p < end; p++) s_min_branch_pos[p] = UINT32_MAX;
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        if (!is_opt_branch(n->op) || (uint32_t)n->imm >= MAX_LABELS) continue;
+        s_opt_lbl_uses[n->imm]++;
+        uint32_t target = s_opt_lbl_pos[n->imm];
+        if (target >= start && target < end && i < s_min_branch_pos[target]) s_min_branch_pos[target] = i;
+    }
+    cf_compute_core_heat(core);
+
+    /* Single-entry natural loops with a fallthrough preheader; keep the innermost */
+    PeelLoop loops[PEEL_MAX_LOOPS];
+    uint32_t cand_hdr[PEEL_MAX_LOOPS], cand_back[PEEL_MAX_LOOPS];
+    int n_cand = 0, n_loops = 0;
+    for (uint32_t i = start; i < end && n_cand < PEEL_MAX_LOOPS; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD || !is_opt_branch(n->op) || (uint32_t)n->imm >= MAX_LABELS) continue;
+        uint32_t t = s_opt_lbl_pos[n->imm];
+        if (t < start || t >= i || s_opt_lbl_uses[n->imm] != 1) continue;
+        if (g_cf.nodes[t].op != OP_LABEL) continue;
+        bool fallthrough = true;
+        int64_t p = peel_prev_live(start, t);
+        if (p >= (int64_t)start) {
+            uint8_t pop = g_cf.nodes[p].op;
+            if (pop == OP_JMP || pop == OP_RET || pop == OP_CORE_TAIL) fallthrough = false;
+        }
+        if (!fallthrough) continue;
+        bool single_entry = true;
+        for (uint32_t q = t; q <= i && single_entry; q++) {
+            if (!(g_cf.nodes[q].flags & FLAG_DEAD) && s_min_branch_pos[q] < t) single_entry = false;
+        }
+        if (!single_entry) continue;
+        cand_hdr[n_cand] = t;
+        cand_back[n_cand] = i;
+        n_cand++;
+    }
+    for (int c = 0; c < n_cand; c++) {
+        bool innermost = true;
+        for (int d = 0; d < n_cand && innermost; d++) {
+            if (d != c && cand_hdr[d] > cand_hdr[c] && cand_back[d] < cand_back[c]) innermost = false;
+        }
+        if (!innermost) continue;
+        if (peel_analyze(core, &loops[n_loops], cand_hdr[c], cand_back[c])) n_loops++;
+    }
+    if (n_loops == 0) return false;
+
+    uint32_t out_cnt = 0;
+    bool did_any = false;
+    s_peel_dangling = false;
+    for (uint32_t i = start; i < end; i++) {
+        if (g_cf.nodes[i].flags & FLAG_DEAD) continue;
+        int li = -1;
+        for (int l = 0; l < n_loops; l++) {
+            if (loops[l].hdr == i) { li = l; break; }
+        }
+        if (li >= 0) {
+            const PeelLoop *L = &loops[li];
+            uint32_t save = out_cnt;
+            bool ok = (out_cnt + 256 < INLINE_BUF_CAP) && peel_emit_loop(L, &out_cnt);
+            if (ok) {
+                did_any = true;
+            } else {
+                if (peel_trace_on()) fprintf(stderr, "[peel] %s:%u emit rolled back\n", core->name, L->hdr);
+                out_cnt = save;
+                for (uint32_t k = L->hdr; k <= L->back; k++) {
+                    if (g_cf.nodes[k].flags & FLAG_DEAD) continue;
+                    peel_emit_orig(k, &out_cnt);
+                }
+            }
+            i = L->back;
+            continue;
+        }
+        peel_emit_orig(i, &out_cnt);
+    }
+    if (!did_any || s_peel_dangling) return false;
+    if (g_cf.node_count + out_cnt >= MAX_NODES) return false;
+    uint32_t new_start = g_cf.node_count;
+    for (uint32_t k = 0; k < out_cnt; k++) {
+        Node n = s_inl_buf[k];
+        if (n.in0 != WIRE_NONE) n.in0 = (uint16_t)(new_start + n.in0);
+        if (n.op != OP_BR_CMP_IMM && n.in1 != WIRE_NONE) n.in1 = (uint16_t)(new_start + n.in1);
+        if (n.in2 != WIRE_NONE) n.in2 = (uint16_t)(new_start + n.in2);
+        g_cf.nodes[g_cf.node_count++] = n;
+    }
+    core->start_node = new_start;
+    core->end_node   = g_cf.node_count;
+    return true;
+}
+
 static void pass_hoist_global_addrs(IPCore *core) {
     if (g_cf.cli_flags & CLI_VERILOG) return;
     uint32_t start = core->start_node;
@@ -6580,8 +7130,8 @@ void cf_opt_netlist(void) {
      * because compile time is a first-class metric here: when a pass is made
      * faster the next one simply becomes the hot spot, and guessing which one
      * wastes more time than these four counters cost. */
-    static int64_t pass_ns[13];
-    static const char *pass_names[13];
+    static int64_t pass_ns[14];
+    static const char *pass_names[14];
     static int trace = -1;
     if (trace < 0) trace = getenv("CF_OPT_TRACE") != NULL;
     memset(pass_ns, 0, sizeof(pass_ns));
@@ -6593,13 +7143,14 @@ void cf_opt_netlist(void) {
     } while (0)
 #define OPT_NAME(slot, text) do { pass_names[slot] = (text); } while (0)
     enum { P_CAS, P_SROA, P_TAIL, P_IFC, P_IDIOM, P_DIV, P_DSP, P_DCE,
-           P_INLINE, P_LICM, P_HOIST, P_OUTLINE, P_CFG };
+           P_INLINE, P_LICM, P_PEEL, P_HOIST, P_OUTLINE, P_CFG };
     OPT_NAME(P_CAS, "const_and_sr"); OPT_NAME(P_SROA, "sroa");
     OPT_NAME(P_TAIL, "tail_accum");
     OPT_NAME(P_IFC, "if_convert");   OPT_NAME(P_IDIOM, "bit_idioms");
     OPT_NAME(P_DIV, "const_div");    OPT_NAME(P_DSP, "dsp_fusion");
     OPT_NAME(P_DCE, "dce");          OPT_NAME(P_INLINE, "inline");
-    OPT_NAME(P_LICM, "licm");        OPT_NAME(P_HOIST, "hoist_globals");
+    OPT_NAME(P_LICM, "licm");        OPT_NAME(P_PEEL, "loop_peel");
+    OPT_NAME(P_HOIST, "hoist_globals");
     OPT_NAME(P_OUTLINE, "outline_cold"); OPT_NAME(P_CFG, "cfg_peephole");
 
     cf_opt_validate_parallel();
@@ -6724,6 +7275,12 @@ void cf_opt_netlist(void) {
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }
         if (pass_loop_unroll(core)) {
+            OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
+            OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
+        }
+        bool peeled = false;
+        OPT_PASS(P_PEEL, peeled = pass_loop_entry_peel(core));
+        if (peeled) {
             OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }

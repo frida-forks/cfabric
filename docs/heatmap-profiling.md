@@ -203,8 +203,12 @@ python3 tools/gap_diff.py "FFT" --reps 5
 python3 tools/gap_diff.py "Fortran" --reps 5
 python3 tools/gap_diff.py path/to/file.c
 
-# Export structured JSON baseline, and print CFG/loop Topology Error Inspector
-python3 tools/gap_diff.py --all --topo --json /tmp/gaps_base.json
+# Every adapted algorithm example in examples/allalgorithms/ (same scan, its own table and geomean)
+python3 tools/gap_diff.py --examples --reps 3
+
+# Export structured JSON baseline, and print the CFG/loop Topology Error Inspector
+# and the Branch Entropy Inspector
+python3 tools/gap_diff.py --all --topo --entropy --json /tmp/gaps_base.json
 
 # After a compiler change, diff against the saved baseline to flag regressions / dirty areas
 python3 tools/gap_diff.py --all --topo --baseline /tmp/gaps_base.json
@@ -213,7 +217,7 @@ python3 tools/gap_diff.py --all --topo --baseline /tmp/gaps_base.json
 ### How It Works
 
 1. **Wall-clock & Checksum Gate**: Runs both CFabric and `clang -O3` for `--reps` iterations, reporting median ms, `CF/O3` ratio, and asserting bit-identical checksums.
-2. **PGO v2 Hotspot Discovery**: Runs `--profile-gen` / `--profile-use --heatmap` on the original source (keeping all `static` helpers intact so inlining matches the real build 1:1) to identify the top functions covering ≥90% of `CritCost`.
+2. **PGO v2 Hotspot Discovery**: Runs `--profile-gen` / `--profile-use --heatmap` on the original source (keeping all `static` helpers intact so inlining matches the real build 1:1) to identify the top functions covering ≥90% of `CritCost`. `main` is normally skipped as setup code, but it counts as a hotspot when it holds ≥50% of the `CritCost` -- the case where the kernel is a small leaf that was inlined into it (`examples/allalgorithms/matmul.c`).
 3. **ARM64 Instruction-Mix Diff**: Compiles both to `.o` (exposing only the non-inlined hotspot symbols) and classifies `objdump -d` per hotspot into structural delta tags:
    - `SIMD(cf=..., o3=...)` — Clang emitted NEON vector ops where CFabric stayed scalar.
    - `INLINE(cf_bl=..., o3_bl=...)` — CFabric kept `bl` calls that Clang inlined or fused (e.g. `sin`+`cos` → `___sincos_stret`).
@@ -229,3 +233,4 @@ python3 tools/gap_diff.py --all --topo --baseline /tmp/gaps_base.json
    - `UNREACHABLE_GAP` — Disconnected basic blocks (excluding indirect-branch jump tables).
    - `HOT_COLD_OVERLAP` — Cold `ret`/`bl` blocks laid out spatially inside a loop's address span.
 6. **Consecutive-Scan Baseline Diff (`--baseline <prev.json>`)**: Compares the current scan against a previous `--json` baseline, reporting per-benchmark ratio delta, loop-spill delta (`prev->curr`), geomean change, and flagging `DIRTY / REGRESSED` areas (`> +2%` slowdown or new topology violations).
+7. **Branch Entropy Inspector (`--entropy`)**: Parses the `[PGO] Branch Entropy Report` that `--profile-use --heatmap` prints (section 2) and, per hotspot, counts the branches by class (`HIGH (MUX)` / `MED` / `LOW (BR/OUTLINE)`) and lists the ones that are both hard to predict (`H ≥ 0.70`) and executed inside the hot loop (at least 10% of the core's peak heat). Each such branch is ranked by *exposure* = `(taken + not_taken) × H(p)`: executions scaled by unpredictability, a mispredict-exposure proxy from the heat model rather than a measured miss count. A hotspot with one gets the `BRENTROPY(exec=…,H=…)` root-cause tag, the dynamic counterpart of the static `IFCONV` tag, and every hotspot's entropy summary is written to the `--json` report.

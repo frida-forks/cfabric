@@ -5,13 +5,15 @@ Identifies recurring, general compiler optimization opportunities across the
 full benchmark corpus (bench/benchmark_vs_clang.py) or any standalone C file.
 
 Usage:
-    python3 tools/gap_diff.py --all
+    python3 tools/gap_diff.py --all [--topo] [--entropy]
+    python3 tools/gap_diff.py --examples [--topo] [--entropy]   # examples/allalgorithms/*.c
     python3 tools/gap_diff.py "DLX"
     python3 tools/gap_diff.py path/to/file.c
     python3 tools/gap_diff.py --all --reps 5 --json /tmp/gaps.json
 """
 import argparse
 import collections
+import glob
 import json
 import math
 import os
@@ -23,6 +25,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CF = os.path.join(ROOT, "cfabric")
+CF_EXAMPLES = os.path.join(ROOT, "examples", "allalgorithms")
 
 # ARM64 instruction-family classifiers
 BR_COND_RE = re.compile(r"^(b\.[a-z]+|cbz|cbnz|tbz|tbnz)$")
@@ -30,6 +33,16 @@ SELECT_RE  = re.compile(r"^(csel|cset|csetm|csinc|csinv|csneg|cinc|cinv|cneg|fcs
 MEM_RE     = re.compile(r"^(ldr|ldrb|ldrh|ldrsb|ldrsh|ldrsw|ldur|ldp|ldnp|str|strb|strh|stur|stp|stnp)$")
 SIMD_OP_RE = re.compile(r"\.(2d|4s|2s|4h|8h|8b|16b)\b")
 FP_MNEM_RE = re.compile(r"^f(add|sub|mul|div|madd|msub|nmadd|nmsub|sqrt|abs|neg|min|max|cmp|cvt|mov)")
+
+# Branch-entropy thresholds.  ENTROPY_HOT_H mirrors cf_branch_entropy()'s own
+# "HIGH (MUX)" class in src/opt.c; a branch counts as running "in the hot loop"
+# when its executions reach ENTROPY_HOT_SHARE of the core's peak heat.
+ENTROPY_HOT_H = 0.70
+ENTROPY_HOT_SHARE = 0.10
+
+# main() is treated as a hotspot only when it holds at least this share of the
+# total CritCost, i.e. when the kernel was inlined into it.
+MAIN_HOTSPOT_SHARE = 0.50
 
 
 def strip_static_for(src: str, keep_public: set) -> str:
@@ -75,6 +88,77 @@ def parse_heatmap(stderr: str):
                     pass
     cores.sort(key=lambda c: c["crit_cost"], reverse=True)
     return cores
+
+
+def parse_entropy(stderr: str):
+    """Parse the `[PGO] Branch Entropy Report` block -> rows of (core, ord, taken, not_taken, p, H, class).
+
+    The report is printed by `--profile-use ... --heatmap` after the core table that
+    parse_heatmap() reads, so both come out of the same compiler run."""
+    rows = []
+    in_tbl = False
+    for line in stderr.splitlines():
+        if line.startswith("[PGO] Branch Entropy Report"):
+            in_tbl = True
+            continue
+        if not in_tbl:
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) != 7:
+            continue
+        try:
+            rows.append({
+                "core": parts[0], "ord": int(parts[1]),
+                "taken": int(parts[2]), "not_taken": int(parts[3]),
+                "p": float(parts[4]), "h": float(parts[5]), "cls": parts[6],
+            })
+        except ValueError:
+            continue  # the column header
+    return rows
+
+
+def summarize_entropy(ent_rows, core_name, max_heat):
+    """Entropy view of one hotspot: class counts plus the unpredictable branches that run in the hot loop.
+
+    `weighted` = (taken + not_taken) * H(p) scales a branch's executions by how unpredictable
+    it is.  It is a mispredict-*exposure* proxy from the heat model, not a measured miss count."""
+    mine = [r for r in ent_rows if r["core"] == core_name]
+    floor = max(64, ENTROPY_HOT_SHARE * max_heat)
+    hot_high = []
+    for r in mine:
+        r["exec"] = r["taken"] + r["not_taken"]
+        r["weighted"] = r["exec"] * r["h"]
+        if r["h"] >= ENTROPY_HOT_H and r["exec"] >= floor:
+            hot_high.append(r)
+    hot_high.sort(key=lambda r: r["weighted"], reverse=True)
+    return {
+        "branches": len(mine),
+        "high": sum(1 for r in mine if r["cls"].startswith("HIGH")),
+        "med": sum(1 for r in mine if r["cls"] == "MED"),
+        "low": sum(1 for r in mine if r["cls"].startswith("LOW")),
+        "weighted": sum(r["weighted"] for r in mine),
+        "hot_high": [{"ord": r["ord"], "taken": r["taken"], "not_taken": r["not_taken"],
+                      "p": r["p"], "h": r["h"], "cls": r["cls"],
+                      "exec": r["exec"], "weighted": r["weighted"]} for r in hot_high[:3]],
+    }
+
+
+def fmt_count(n: float) -> str:
+    if n >= 1e9:
+        return f"{n / 1e9:.1f}G"
+    if n >= 1e6:
+        return f"{n / 1e6:.1f}M"
+    if n >= 1e3:
+        return f"{n / 1e3:.1f}k"
+    return f"{int(n)}"
+
+
+def entropy_tags(ent):
+    """Root-cause tag for a hotspot whose hot loop contains a hard-to-predict branch."""
+    if not ent or not ent["hot_high"]:
+        return []
+    top = ent["hot_high"][0]
+    return [f"BRENTROPY(exec={fmt_count(top['exec'])},H={top['h']:.2f})"]
 
 
 def _build_arm64_cfg(raw_insns):
@@ -349,6 +433,7 @@ def analyze_benchmark(name: str, src_code: str, reps: int):
         hm = subprocess.run([CF, f"--profile-use={prof}", "--heatmap", src],
                             capture_output=True, text=True, check=True)
         cores = parse_heatmap(hm.stderr)
+        ent_rows = parse_entropy(hm.stderr)
         total_crit = sum(c["crit_cost"] for c in cores) or 1
         keep_pub = {c["name"] for c in cores if c["name"] not in ("main", "_now_ms", "__cf_init_globals")}
         with open(pub, "w") as f:
@@ -363,14 +448,21 @@ def analyze_benchmark(name: str, src_code: str, reps: int):
         hotspots = []
         acc = 0.0
         for c in cores:
-            if c["name"] in ("main", "_now_ms", "__cf_init_globals"):
-                continue
             share = c["crit_cost"] / total_crit
+            if c["name"] == "main":
+                # main is setup code unless the kernel was inlined into it; in that
+                # case it *is* the hotspot and skipping it would hide the cost the
+                # >= 90% coverage below is meant to find.
+                if share < MAIN_HOTSPOT_SHARE:
+                    continue
+            elif c["name"] in ("_now_ms", "__cf_init_globals"):
+                continue
             if share < 0.05 and hotspots:
                 break
             cf_m = cf_asm.get(c["name"])
             o3_m = o3_asm.get(c["name"])
-            tags = classify_gaps(cf_m, o3_m, c["hot_calls"])
+            ent = summarize_entropy(ent_rows, c["name"], c["max_heat"])
+            tags = classify_gaps(cf_m, o3_m, c["hot_calls"]) + entropy_tags(ent)
             topo_viols = validate_topology_rules(cf_m, o3_m)
             hotspots.append({
                 "name": c["name"],
@@ -381,6 +473,7 @@ def analyze_benchmark(name: str, src_code: str, reps: int):
                 "o3": o3_m,
                 "tags": tags,
                 "topo_violations": topo_viols,
+                "entropy": ent,
             })
             acc += share
             if acc >= 0.90 or len(hotspots) >= 3:
@@ -412,6 +505,36 @@ def print_topo_inspector(results):
                 print(f"    [{v['rule']:<16}] {v['detail']}")
     if not any_v:
         print("  0 topology violations detected.")
+
+
+def print_entropy_inspector(results):
+    """Print every hard-to-predict branch (H >= ENTROPY_HOT_H) that executes inside a hotspot's hot loop."""
+    print(f"\n=== Branch Entropy Inspector (unpredictable branches in hot code, H >= {ENTROPY_HOT_H:.2f}) ===")
+    ranked = []
+    n_bench = 0
+    for r in results:
+        shown = False
+        for h in r["hotspots"]:
+            ent = h.get("entropy") or {}
+            hot = ent.get("hot_high") or []
+            if not hot:
+                continue
+            if not shown:
+                print(f"  {r['name']} :: {h['name']} ({r['ratio']:.3f}x)  "
+                      f"branches={ent['branches']} HIGH={ent['high']} MED={ent['med']} LOW={ent['low']}")
+                shown = True
+                n_bench += 1
+            for b in hot:
+                print(f"    ord {b['ord']:<4} exec={fmt_count(b['exec']):<8} p(tk)={b['p']:.3f} "
+                      f"H={b['h']:.3f} exposure={fmt_count(b['weighted'])}  {b['cls']}")
+                ranked.append((b["weighted"], r["name"], h["name"], b))
+    if not ranked:
+        print("  0 hot high-entropy branches detected.")
+        return
+    ranked.sort(key=lambda t: t[0], reverse=True)
+    print(f"  -- {len(ranked)} hot high-entropy branches across {n_bench} benchmarks; worst exposure:")
+    for w, bn, core, b in ranked[:5]:
+        print(f"     {bn:<28} {core:<20} ord {b['ord']:<4} exec={fmt_count(b['exec']):<8} H={b['h']:.3f}")
 
 
 def print_baseline_diff(results, baseline_path: str):
@@ -458,8 +581,11 @@ def main():
     ap = argparse.ArgumentParser(description="Corpus-wide CFabric vs. Clang -O3 gap analyzer")
     ap.add_argument("target", nargs="?", help="Benchmark substring or path to .c file")
     ap.add_argument("--all", action="store_true", help="Run all benchmarks in bench/benchmark_vs_clang.py")
+    ap.add_argument("--examples", action="store_true",
+                    help=f"Run every adapted algorithm example in {os.path.relpath(CF_EXAMPLES, ROOT)}/*.c")
     ap.add_argument("--reps", type=int, default=3, help="Timed runs per engine (default: 3)")
     ap.add_argument("--topo", action="store_true", help="Print CFG & natural-loop Topology Error Inspector")
+    ap.add_argument("--entropy", action="store_true", help="Print the Branch Entropy Inspector")
     ap.add_argument("--baseline", dest="baseline_in", help="Compare against a previous --json scan to flag dirty areas")
     ap.add_argument("--json", dest="json_out", help="Optional path to write JSON report")
     args = ap.parse_args()
@@ -471,19 +597,23 @@ def main():
     if args.all:
         for k, (w, t, code) in b.BENCHMARKS.items():
             items.append((k, b.build_source(w, t, code)))
-    elif args.target and os.path.isfile(args.target):
+    if args.examples:
+        for p in sorted(glob.glob(os.path.join(CF_EXAMPLES, "*.c"))):
+            with open(p) as f:
+                items.append((os.path.splitext(os.path.basename(p))[0], f.read()))
+    if args.target and os.path.isfile(args.target):
         with open(args.target) as f:
             items.append((os.path.basename(args.target), f.read()))
     elif args.target:
         for k, (w, t, code) in b.BENCHMARKS.items():
             if args.target.lower() in k.lower():
                 items.append((k, b.build_source(w, t, code)))
-    else:
-        ap.print_help()
-        sys.exit(1)
 
     if not items:
-        print(f"No matching benchmark for '{args.target}'", file=sys.stderr)
+        if args.target:
+            print(f"No matching benchmark for '{args.target}'", file=sys.stderr)
+        else:
+            ap.print_help()
         sys.exit(1)
 
     print(f"{'Benchmark':<28} | {'CF ms':>7} | {'O3 ms':>7} | {'Ratio':>6} | {'Top Hotspot (%Crit)':<28} | Key Deltas")
@@ -533,6 +663,9 @@ def main():
 
     if args.topo:
         print_topo_inspector(results)
+
+    if args.entropy:
+        print_entropy_inspector(results)
 
     if args.baseline_in:
         print_baseline_diff(results, args.baseline_in)
