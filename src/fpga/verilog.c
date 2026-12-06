@@ -482,6 +482,21 @@ static void emit_verilog_core(const IPCore *core) {
         if (s_cross_bb[i]) {
             v_printf("            if (state == ST_BB%u) r_w%u <= w%u;\n", s_node_bb[i] + 1, i, i);
         }
+        const Node *pn = &g_cf.nodes[i];
+        if (!(pn->flags & FLAG_DEAD) && pn->op == OP_EXTERN_CALL &&
+            strcmp(g_cf.externs[pn->imm].name, "printf") == 0) {
+            /* Emit simulation-only $display for the first formatted argument (aux == 1). */
+            for (uint32_t j = i; j > start; j--) {
+                const Node *an = &g_cf.nodes[j - 1];
+                if (s_node_bb[j - 1] != s_node_bb[i]) break;
+                if (!(an->flags & FLAG_DEAD) && an->op == OP_ARG && (an->aux & 0x3Fu) == 1) {
+                    v_printf("            if (state == ST_BB%u) $display(\"PRINTF=%%0d\", ", s_node_bb[i] + 1);
+                    emit_verilog_wire_ref(an->in0, s_node_bb[i]);
+                    v_printf(");\n");
+                    break;
+                }
+            }
+        }
     }
     v_printf("        end\n");
     v_printf("    end\n");

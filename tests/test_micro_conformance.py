@@ -119,6 +119,12 @@ def main():
                     if r5.returncode != 0:
                         print(f"FAIL {name}: verilator sim failed: {r5.stderr}")
                         return 1
+                    # Verify numerical PRINTF=<expected> for scalar kernels (array kernels need external RAM in tb_main)
+                    if name not in ("cpp_sieve", "cpp_dot", "cpp_matmul", "cpp_bsort", "cpp_crc32"):
+                        want_line = f"PRINTF={expected}"
+                        if want_line not in r5.stdout:
+                            print(f"FAIL {name}: verilator sim missing {want_line!r} in:\n{r5.stdout}")
+                            return 1
                 else:
                     r4 = run(["verilator", "--lint-only", "--Wno-fatal", v_path])
                     if r4.returncode != 0:
