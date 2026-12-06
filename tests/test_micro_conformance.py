@@ -127,6 +127,13 @@ KERNELS = [
      "import std.stdio;\nvoid main() {\n    long x = 0x5A5A5A5A;\n    long c = 0;\n    while (x != 0) {\n        c += x & 1;\n        x >>= 1;\n    }\n    writeln(c);\n}\n"),
     ("d_dot", ".d", "70",
      "import std.stdio;\nvoid main() {\n    int[4] a = [1, 2, 3, 4];\n    int[4] b = [5, 6, 7, 8];\n    long s = 0;\n    foreach (i; 0 .. 4) {\n        s += a[i] * b[i];\n    }\n    writeln(s);\n}\n"),
+    # 13. Ada conformance kernels
+    ("ada_sum_sq", ".adb", "385",
+     "with Ada.Text_IO; use Ada.Text_IO;\nprocedure Main is\n   S : Integer := 0;\nbegin\n   for I in 1 .. 10 loop\n      S := S + I * I;\n   end loop;\n   Put_Line(Integer'Image(S));\nend Main;\n"),
+    ("ada_fib", ".adb", "610",
+     "with Ada.Text_IO; use Ada.Text_IO;\nprocedure Main is\n   A : Integer := 0;\n   B : Integer := 1;\n   T : Integer := 0;\nbegin\n   for I in 1 .. 15 loop\n      T := A + B;\n      A := B;\n      B := T;\n   end loop;\n   Put_Line(Integer'Image(A));\nend Main;\n"),
+    ("ada_gcd", ".adb", "6",
+     "with Ada.Text_IO; use Ada.Text_IO;\nprocedure Main is\n   A : Integer := 48;\n   B : Integer := 18;\n   T : Integer := 0;\nbegin\n   while B /= 0 loop\n      T := A mod B;\n      A := B;\n      B := T;\n   end loop;\n   Put_Line(Integer'Image(A));\nend Main;\n"),
 ]
 
 

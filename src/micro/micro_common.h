@@ -30,7 +30,8 @@ typedef enum {
     MICRO_LANG_MATLAB,
     MICRO_LANG_CHAPEL,
     MICRO_LANG_ODIN,
-    MICRO_LANG_D
+    MICRO_LANG_D,
+    MICRO_LANG_ADA
 } MicroLang;
 
 typedef struct {
@@ -75,5 +76,6 @@ void micro_matlab_to_c(const char *src, MicroBuf *out);
 void micro_chapel_to_c(const char *src, MicroBuf *out);
 void micro_odin_to_c(const char *src, MicroBuf *out);
 void micro_d_to_c(const char *src, MicroBuf *out);
+void micro_ada_to_c(const char *src, MicroBuf *out);
 
 #endif /* MICRO_COMMON_H */
