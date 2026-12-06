@@ -261,6 +261,11 @@ def main():
         expect(run(CFABRIC, formatting, env={**os.environ, "CF_NO_OPT": "1"}), formatted_output)
         expect(run(CFABRIC, objects), "14 17 19 18\n")
         expect(run(CFABRIC, "--link", posix), "posix\n")
+        expect(run(CFABRIC, ROOT / "examples/vala/posix.vala"), "hello from POSIX\n")
+        expect(run(CFABRIC, "--lang=vala", "-e", r'''
+            using Posix;
+            void main () { write (STDOUT_FILENO, "%s".printf ("borrowed\n"), 9); }
+        '''), "borrowed\n")
         alternate = fixture(directory, "posix.source", POSIX)
         expect(run(CFABRIC, "--link", "--lang=vala", alternate), "posix\n")
         expect(run(CFABRIC, constants, env={**os.environ, "CF_NO_OPT": "1"}), constants_output)

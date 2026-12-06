@@ -317,6 +317,14 @@ static VExpr variadic_arg(VParser *p, VExpr arg) {
     return vala_convert(p, arg, type, false);
 }
 
+static VExpr convert_argument(VParser *p, VExpr value, VType type) {
+    /* A void* parameter borrows the address. The caller still releases the
+     * original argument after the call, including an owned string temporary. */
+    if (vala_types_equal(type, VP(TY_VOID)) && vala_types_equal(value.type, VT(V_STRING)))
+        value.owned_reference = false;
+    return vala_convert(p, value, type, false);
+}
+
 VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
                          VExpr *args, uint8_t count) {
     vala_require_runtime(p);
@@ -340,7 +348,7 @@ VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
         if (args[i].argument_mode != param->mode ||
             (param->mode != V_IN && !vala_types_equal(args[i].type, type)))
             cf_die(vala_line(p), "Vala: ref/out argument does not match parameter '%.*s'", CF_STR_FMT(param->name));
-        VExpr arg = vala_convert(p, args[i], type, false);
+        VExpr arg = convert_argument(p, args[i], type);
         if (type.array && param->length_first)
             lowered[used++] = vala_value(VT(TY_I32), arg.length);
         lowered[used++] = arg;
@@ -424,7 +432,7 @@ VExpr vala_call_binding(VParser *p, const VBinding *binding, VExpr *args, uint8_
         if (args[i].argument_mode != V_IN)
             cf_die(vala_line(p), "Vala: '%s' expects value arguments", binding->path);
         lowered[i + out_string] = i < binding->count ?
-            vala_convert(p, args[i], binding->params[i], false) : variadic_arg(p, args[i]);
+            convert_argument(p, args[i], binding->params[i]) : variadic_arg(p, args[i]);
     }
     VType call_result = out_string ? abi_result : binding->result;
     uint16_t wire = call(p, OP_EXTERN_CALL, id, call_result, lowered, count + out_string, fixed);
