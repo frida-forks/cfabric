@@ -7,15 +7,20 @@ enum { MOD_STATIC = 1, MOD_PUBLIC = 2, MOD_PRIVATE = 4, MOD_EXTERN = 8 };
 
 static void skip_lambda_expression(VParser *p);
 
+static bool enclosed_by(CfStr child, CfStr parent) {
+    return !parent.len || (child.len >= parent.len && !memcmp(child.ptr, parent.ptr, parent.len) &&
+           (child.len == parent.len || child.ptr[parent.len] == '.'));
+}
+
 static bool in_namespace(const VParser *p, CfStr space) {
-    if (!space.len || cf_str_eq(space, p->space)) return true;
+    if (enclosed_by(p->space, space)) return true;
     for (uint16_t i = 0; i < p->unit->import_count; i++)
         if (cf_str_eq(space, p->unit->imports[i])) return true;
     return false;
 }
 
 int vala_find_record(const VParser *p, CfStr space, CfStr name) {
-    int found = -1;
+    int found = -1, lexical = -1;
     bool ambiguous = false;
     for (uint16_t i = 0; i < p->unit->record_count; i++) {
         const VRecord *record = &p->unit->records[i];
@@ -23,13 +28,14 @@ int vala_find_record(const VParser *p, CfStr space, CfStr name) {
         if (!cf_str_eq(name, record->name)) continue;
         if (space.len) {
             if (cf_str_eq(space, record->space)) return i;
-        } else if (cf_str_eq(record->space, p->space)) {
-            return i;
+        } else if (enclosed_by(p->space, record->space)) {
+            if (lexical < 0 || p->unit->records[lexical].space.len < record->space.len) lexical = i;
         } else if (in_namespace(p, record->space)) {
             ambiguous |= found >= 0;
             found = i;
         }
     }
+    if (lexical >= 0) return lexical;
     if (ambiguous) cf_die(vala_line(p), "Vala: ambiguous type '%.*s'", CF_STR_FMT(name));
     return found;
 }
@@ -103,11 +109,19 @@ VType vala_type(VParser *p, bool required) {
     CfStr space = {0};
     uint16_t base = builtin_type(name, space);
     uint8_t enum_kind = 0;
+    char scope[CF_IDENT_SIZE];
+    size_t length = 0;
     if (base == UINT16_MAX) {
         int record = vala_find_record(p, space, name);
-        if (record < 0 && vala_kind(p) == '.' && p->unit->tokens[p->pos + 1].kind == V_ID) {
+        while (record < 0 && base == UINT16_MAX && vala_kind(p) == '.' &&
+               p->unit->tokens[p->pos + 1].kind == V_ID) {
+            if (length + name.len + 2 > sizeof(scope))
+                cf_die(vala_line(p), "Vala: qualified type name is too long");
+            if (length) scope[length++] = '.';
+            memcpy(scope + length, name.ptr, name.len);
+            length += name.len;
+            space = cf_str(scope, length);
             p->pos++;
-            space = name;
             name = vala_name(p);
             base = builtin_type(name, space);
             if (base == UINT16_MAX) record = vala_find_record(p, space, name);
@@ -500,11 +514,33 @@ static void declare_enum_members(VParser *p, const VRecord *record) {
     vala_expect(p, '}', "'}' after enumerators");
 }
 
+static CfStr namespace_path(VParser *p, CfStr prefix) {
+    char text[CF_IDENT_SIZE];
+    size_t length = prefix.len;
+    if (length) memcpy(text, prefix.ptr, length);
+    do {
+        CfStr part = vala_name(p);
+        if (length + part.len + 2 > sizeof(text))
+            cf_die(vala_line(p), "Vala: namespace name is too long");
+        if (length) text[length++] = '.';
+        memcpy(text + length, part.ptr, part.len);
+        length += part.len;
+    } while (vala_take(p, '.'));
+    CfStr path = cf_str(text, length);
+    VUnit *u = p->unit;
+    for (uint16_t i = 0; i < u->namespace_count; i++) {
+        CfStr known = cf_str_cstr(u->namespaces[i]);
+        if (cf_str_eq(path, known)) return known;
+    }
+    if (u->namespace_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many namespaces");
+    return cf_str_terminate(u->namespaces[u->namespace_count++], path);
+}
+
 static void declarations(VParser *p, bool predeclare) {
     while (vala_kind(p) != V_EOF && vala_kind(p) != '}') {
         if (vala_take(p, ';')) continue;
         if (vala_take_word(p, CF_STR_LIT("using"))) {
-            CfStr name = vala_name(p);
+            CfStr name = namespace_path(p, (CfStr){0});
             vala_expect(p, ';', "';' after namespace import");
             if (predeclare) {
                 if (p->unit->import_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many imports");
@@ -521,14 +557,16 @@ static void declarations(VParser *p, bool predeclare) {
             continue;
         }
         if (vala_take_word(p, CF_STR_LIT("namespace"))) {
-            if (p->space.len) cf_die(vala_line(p), "Vala: nested namespaces are unsupported");
-            p->space = vala_name(p);
+            CfStr outer = p->space;
+            p->space = namespace_path(p, outer);
             CfStr previous_prefix = p->native_prefix;
             if (p->binding_source && attr.cprefix.len) p->native_prefix = attr.cprefix;
             vala_expect(p, '{', "'{' after namespace");
+            vala_enter(p);
             declarations(p, predeclare);
+            p->depth--;
             vala_expect(p, '}', "'}' after namespace");
-            p->space = (CfStr){0};
+            p->space = outer;
             p->native_prefix = previous_prefix;
             continue;
         }
@@ -1580,6 +1618,7 @@ void vala_compile_pipeline(const char *source) {
     unit.constant_count = 0;
     unit.case_count = 0;
     unit.delegate_count = 0;
+    unit.namespace_count = 0;
     unit.retain_core = -1;
     unit.closure_release_core = -1;
     unit.closure_count = unit.capture_count = 0;

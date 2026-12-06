@@ -208,8 +208,10 @@ static VExpr update(VParser *p, VExpr target, bool decrement, bool post);
 static VConstantDecl *unqualified_constant(VParser *p, CfStr name) {
     if (!p->unit->constant_count) return NULL;
     VConstantDecl *decl = vala_find_constant(p, p->space, p->record, name);
-    if (!decl) decl = vala_find_constant(p, p->space, V_NO_RECORD, name);
-    if (!decl && p->space.len) decl = vala_find_constant(p, (CfStr){0}, V_NO_RECORD, name);
+    for (CfStr space = p->space; !decl; space = vala_parent_namespace(space)) {
+        decl = vala_find_constant(p, space, V_NO_RECORD, name);
+        if (!space.len) break;
+    }
     if (decl) return decl;
     for (uint16_t i = 0; i < p->unit->import_count; i++) {
         VConstantDecl *candidate = vala_find_constant(p, p->unit->imports[i], V_NO_RECORD, name);
@@ -221,31 +223,28 @@ static VConstantDecl *unqualified_constant(VParser *p, CfStr name) {
     return decl;
 }
 
-static VConstantDecl *qualified_constant(VParser *p, CfStr first, CfStr owner, CfStr name, uint16_t parts) {
-    if (!p->unit->constant_count || parts < 2 || parts > 3) return NULL;
-    if (parts == 2) {
-        VConstantDecl *decl = vala_find_constant(p, first, V_NO_RECORD, name);
-        if (decl) return decl;
-    }
-    CfStr space = parts == 3 ? first : (CfStr){0};
-    int record = vala_find_record(p, space, owner);
-    return record < 0 ? NULL : vala_find_constant(p, space, (uint16_t)record, name);
+static VConstantDecl *qualified_constant(VParser *p, CfStr prefix, CfStr owner, CfStr name) {
+    if (!p->unit->constant_count || !prefix.len) return NULL;
+    VConstantDecl *decl = vala_find_constant(p, prefix, V_NO_RECORD, name);
+    if (decl) return decl;
+    int record = vala_find_record(p, vala_parent_namespace(prefix), owner);
+    return record < 0 ? NULL : vala_find_constant(p, (CfStr){0}, (uint16_t)record, name);
 }
 
 static VExpr builtin_name(VParser *p, CfStr first) {
     char name[CF_IDENT_SIZE];
     size_t length = 0;
     CfStr part = first, previous = {0};
-    uint16_t parts = 0;
+    CfStr prefix = {0};
     do {
         if (part.len + length + 2 > sizeof(name))
             cf_die(vala_line(p), "Vala: qualified name is too long");
+        prefix = cf_str(name, length);
         if (length) name[length++] = '.';
         memcpy(name + length, part.ptr, part.len);
         length += part.len;
-        parts++;
         if (vala_kind(p) != '(') {
-            VConstantDecl *decl = qualified_constant(p, first, previous, part, parts);
+            VConstantDecl *decl = qualified_constant(p, prefix, previous, part);
             if (decl) return vala_constant_ref(p, decl);
         }
         if (!vala_take(p, '.')) break;
@@ -254,32 +253,25 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     } while (true);
     name[length] = '\0';
 
-    if (parts == 2 && vala_kind(p) != '(' && vala_is_delegate(p->expected)) {
-        VFunction *fn = vala_function(p, V_NO_RECORD, first, part, false);
+    if (prefix.len && vala_kind(p) != '(' && vala_is_delegate(p->expected)) {
+        VFunction *fn = vala_function(p, V_NO_RECORD, prefix, part, false);
         if (fn) return vala_delegate_function(p, fn, p->expected);
     }
 
     if (vala_kind(p) == '(') {
-        VFunction *function = NULL;
+        VFunction *function = prefix.len ? vala_function(p, V_NO_RECORD, prefix, part, false) : NULL;
         CfStr global = {0};
-        if (parts == 2) {
-            function = vala_function(p, V_NO_RECORD, first, part, false);
-            int record = vala_find_record(p, global, first);
-            if (!function && record >= 0) {
-                function = vala_function(p, (uint16_t)record, global, part, false);
-                if (!function && !p->unit->records[record].is_class)
-                    return construct(p, (uint16_t)record, part);
-            }
-        } else if (parts == 3) {
-            int record = vala_find_record(p, first, previous);
+        if (!function && prefix.len) {
+            int record = vala_find_record(p, vala_parent_namespace(prefix), previous);
             if (record >= 0) {
                 function = vala_function(p, (uint16_t)record, global, part, false);
-                if (!function && !p->unit->records[record].is_class)
+                if (!function && !p->unit->records[record].is_class && !p->unit->records[record].enum_kind)
                     return construct(p, (uint16_t)record, part);
             }
-        } else if (parts == 1) {
-            int record = vala_find_record(p, global, first);
-            if (record >= 0 && !p->unit->records[record].is_class)
+        }
+        if (!function) {
+            int record = vala_find_record(p, prefix, part);
+            if (record >= 0 && !p->unit->records[record].is_class && !p->unit->records[record].enum_kind)
                 return construct(p, (uint16_t)record, global);
         }
         if (function) {
@@ -400,8 +392,19 @@ static VExpr primary(VParser *p) {
     if (vala_kind(p) == '(' || vala_is_delegate(p->expected)) {
         VFunction *fn = p->record == V_NO_RECORD ? NULL :
             vala_function(p, p->record, (CfStr){0}, name, false);
-        if (!fn) fn = vala_function(p, V_NO_RECORD, p->space, name, false);
-        if (!fn && p->space.len) fn = vala_function(p, V_NO_RECORD, (CfStr){0}, name, false);
+        for (CfStr space = p->space; !fn; space = vala_parent_namespace(space)) {
+            fn = vala_function(p, V_NO_RECORD, space, name, false);
+            if (!space.len) break;
+        }
+        if (!fn) {
+            for (uint16_t i = 0; i < p->unit->import_count; i++) {
+                VFunction *candidate = vala_function(p, V_NO_RECORD, p->unit->imports[i], name, false);
+                if (!candidate) continue;
+                if (fn && fn != candidate)
+                    cf_die(vala_line(p), "Vala: ambiguous function '%.*s'", CF_STR_FMT(name));
+                fn = candidate;
+            }
+        }
         if (fn) {
             if (vala_kind(p) != '(') return vala_delegate_function(p, fn, p->expected);
             if (fn->receiver && p->self == V_NONE) cf_die(token.line, "Vala: instance method requires a receiver");

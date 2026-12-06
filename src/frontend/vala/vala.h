@@ -153,6 +153,8 @@ typedef struct {
     VFunction functions[MAX_CORES];
     VDelegate delegates[MAX_STRUCTS];
     CfStr imports[MAX_STRUCTS];
+    char namespaces[MAX_STRUCTS][CF_IDENT_SIZE];
+    uint16_t namespace_count;
     uint16_t record_count, function_count, import_count, delegate_count;
     int retain_core, closure_release_core;
     VCapture *captures;
@@ -340,6 +342,11 @@ static inline bool vala_is_delegate(VType type) {
 }
 static inline bool vala_is_enum(VType type) {
     return type.enum_kind && !type.stars && !type.array;
+}
+static inline CfStr vala_parent_namespace(CfStr name) {
+    size_t i = name.len;
+    while (i && name.ptr[i - 1] != '.') i--;
+    return cf_str(name.ptr, i ? i - 1 : 0);
 }
 
 static inline VType vala_enum_integer(VType type) {

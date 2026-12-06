@@ -281,6 +281,27 @@ int main () {
 }
 """
 
+NAMESPACES = """
+using App.Tools;
+namespace App {
+    public const int START = 20;
+    namespace Tools {
+        public struct Count {
+            public int n;
+            public Count (int n) { this.n = n; }
+        }
+        public int base_value () { return START; }
+    }
+}
+namespace App.Tools {
+    public const int STEP = 2;
+}
+int main () {
+    App.Tools.Count value = App.Tools.Count (20);
+    return base_value () + App.Tools.STEP + value.n;
+}
+"""
+
 BY_REFERENCE = """
 struct Point {
     public int n;
@@ -636,6 +657,8 @@ def main():
         expect(run(*posix_cli, defaults), code=42)
         switches = fixture(directory, "switches.vala", SWITCHES)
         expect(run(*posix_cli, switches), code=42)
+        namespaces = fixture(directory, "namespaces.vala", NAMESPACES)
+        expect(run(*posix_cli, namespaces), code=42)
         by_ref = fixture(directory, "by_ref.vala", BY_REFERENCE)
         expect(run(*posix_cli, by_ref), code=42)
         bindings = directory / "bindings"

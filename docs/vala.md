@@ -44,6 +44,8 @@ Functions, methods, and constructors can declare default arguments.
 Omitted expressions are evaluated at the call in the declaration's scope.
 Switch statements work with integer, enum, and string values, with
 compile-time case values and grouped labels.
+Namespaces can be nested or written with dotted names. The same names work
+in `using` directives and qualified symbol references.
 
 ## Struct methods and classes
 
