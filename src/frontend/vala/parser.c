@@ -248,11 +248,16 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
         cf_die(vala_line(p), "Vala: too many functions");
     if (result.array && external) cf_die(vala_line(p), "Vala: returning native arrays requires a binding ABI");
     if (ctor && (mods & MOD_STATIC)) cf_die(vala_line(p), "Vala: a constructor cannot be static");
+    if (attr.modifies_receiver &&
+        (!external || !record || !record->compact || record->ref_function.len ||
+         ctor || (mods & MOD_STATIC) || !vala_types_equal(result, VT(TY_VOID))))
+        cf_die(vala_line(p), "Vala: ReturnsModifiedPointer requires a void native compact instance method");
     VFunction *fn = &p->unit->functions[p->unit->function_count++];
     *fn = (VFunction){.name = name, .space = p->space, .record = p->record, .result = result,
                       .params = (uint32_t)p->unit->param_count, .external = external,
                       .receiver = record && !(mods & MOD_STATIC) && !(external && ctor), .ctor = ctor,
                       .receiver_last = external && attr.receiver_last,
+                      .modifies_receiver = attr.modifies_receiver,
                       .private = (mods & MOD_PRIVATE) != 0};
     CType types[MAX_CALL_ARGS];
     uint8_t abi_count = 0;
@@ -336,7 +341,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
         }
         char symbol[CF_IDENT_SIZE];
         vala_symbol(p, symbol, attr.cname);
-        fn->core = (uint16_t)vala_extern(p, symbol, vala_abi_type(result), types, abi_count, fn->variadic);
+        VType abi_result = fn->modifies_receiver ? VP(TY_VOID) : result;
+        fn->core = (uint16_t)vala_extern(p, symbol, vala_abi_type(abi_result), types, abi_count, fn->variadic);
         vala_expect(p, ';', "';' after extern declaration");
         return;
     }
@@ -1529,7 +1535,7 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, const char *signal) {
                             .constant = local_var->constant};
         if (!capture.constant.type.base) {
             if (type.array || vala_is_struct(p, type) || vala_is_delegate(type) ||
-                (vala_is_compact(p, type) && !vala_can_copy_class(p, type)) ||
+                (vala_is_compact(p, type) && !vala_can_retain_class(p, type)) ||
                 type.stars || type.base == V_STRING ||
                 (value.place == V_MEMORY && !value.read_only))
                 cf_die(vala_line(p), "Vala: unsupported capture of '%.*s'", CF_STR_FMT(local_var->name));

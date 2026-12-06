@@ -58,6 +58,12 @@ VAttributes vala_attributes(VParser *p) {
         CfStr name = vala_name(p);
         bool compact = cf_str_eq(name, CF_STR_LIT("Compact"));
         bool flags = cf_str_eq(name, CF_STR_LIT("Flags"));
+        if (cf_str_eq(name, CF_STR_LIT("ReturnsModifiedPointer"))) {
+            if (vala_take(p, '(')) vala_expect(p, ')', "')' after ReturnsModifiedPointer");
+            vala_expect(p, ']', "']' after ReturnsModifiedPointer");
+            attr.modifies_receiver = true;
+            continue;
+        }
         if (!compact && !flags && !cf_str_eq(name, CF_STR_LIT("CCode")))
             cf_die(vala_line(p), "Vala: unsupported attribute '%.*s'", CF_STR_FMT(name));
         attr.compact |= compact;

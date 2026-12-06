@@ -103,7 +103,7 @@ typedef struct {
     uint8_t count;
     uint16_t capture_count;
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
-    bool closure_context;
+    bool closure_context, modifies_receiver;
 } VFunction;
 
 typedef struct {
@@ -118,6 +118,7 @@ typedef struct {
     CfStr cname, cprefix, ref_function, unref_function, dup_function, free_function;
     double length_pos;
     bool compact, opaque, no_length, length_pos_set, receiver_last, ref_function_void, no_target, flags;
+    bool modifies_receiver;
 } VAttributes;
 
 typedef struct {
@@ -316,7 +317,7 @@ bool vala_is_struct(VParser *p, VType type);
 bool vala_is_class(VParser *p, VType type);
 bool vala_is_compact(VParser *p, VType type);
 bool vala_owns_class(VParser *p, VType type);
-bool vala_can_copy_class(VParser *p, VType type);
+bool vala_can_retain_class(VParser *p, VType type);
 bool vala_is_numeric(VType type);
 bool vala_is_pointer(VType type);
 uint32_t vala_size(VParser *p, VType type);

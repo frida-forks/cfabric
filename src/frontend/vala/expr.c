@@ -24,7 +24,7 @@ static VExpr address_of(VParser *p, VExpr value) {
 
 static VExpr hold_reference(VParser *p, VExpr value) {
     value = vala_rvalue(p, value);
-    if (value.managed_string || (vala_owns_class(p, value.type) && vala_can_copy_class(p, value.type)) ||
+    if (value.managed_string || (vala_owns_class(p, value.type) && vala_can_retain_class(p, value.type)) ||
         (vala_delegate_has_target(p, value.type) && !value.type.unowned))
         value = vala_own(p, value);
     return value;
@@ -52,7 +52,7 @@ static uint8_t arguments(VParser *p, VExpr *args, uint8_t count) {
 static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
     if (function->private && function->record != p->record)
         cf_die(vala_line(p), "Vala: method '%.*s' is private", CF_STR_FMT(function->name));
-    if (function->receiver) receiver = hold_reference(p, receiver);
+    if (function->receiver && !function->modifies_receiver) receiver = hold_reference(p, receiver);
     VExpr args[MAX_CALL_ARGS];
     uint8_t count = typed_arguments(p, args, 0, function->params, function->count);
     return vala_call_function(p, function, receiver, args, count);
@@ -187,7 +187,7 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         VFunction *fn = vala_function(p, record, (CfStr){0}, name, false);
         if (!fn || !fn->receiver)
             cf_die(vala_line(p), "Vala: unknown instance method '%.*s'", CF_STR_FMT(name));
-        return invoke(p, fn, vala_rvalue(p, receiver));
+        return invoke(p, fn, receiver);
     }
     VField *field = vala_field(p, record, name);
     if (!field) cf_die(vala_line(p), "Vala: unknown field '%.*s'", CF_STR_FMT(name));

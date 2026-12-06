@@ -539,6 +539,8 @@ public extern class Handle {
     public Handle (int value);
     [CCode (instance_pos = -1)]
     public int plus (int delta);
+    [ReturnsModifiedPointer]
+    public void bump (int delta);
 }
 [CCode (cname = "audit_before")]
 extern int before ([CCode (array_length_pos = 0.9)] int[] values);
@@ -555,6 +557,7 @@ int main () {
         var first = new Handle (12);
         Handle copy = first;
         first = new Handle (20);
+        first.bump (5);
         int[] a = {3, 5};
         total = first.plus (copy.plus (1)) + before (a) + without_length (a);
     }
@@ -577,6 +580,11 @@ void *audit_handle_dup(const struct AuditHandle *item) {
 }
 void audit_handle_free(void *item) { free(item); live--; }
 int audit_handle_plus(int delta, const struct AuditHandle *item) { return item->value + delta; }
+void *audit_handle_bump(struct AuditHandle *item, int delta) {
+    int value = item->value;
+    audit_handle_free(item);
+    return audit_handle_new(value + delta);
+}
 int audit_before(int count, const int *values) { return count + values[0]; }
 int audit_without_length(const int *values) { return values[0] + values[1] + 1; }
 int audit_alive(void) { return live; }
@@ -787,7 +795,7 @@ def main():
             c_source_abi = fixture(directory, "abi.c", C_ABI_ATTRIBUTES)
             expect(run("cc", "-c", "-o", c_object, c_source_abi))
             expect(run(*posix_cli, "-o", exe, abi, c_object))
-            expect(run(exe), code=94)
+            expect(run(exe), code=104)
             # With both frontends enabled, the in-process linker can compile each TU.
             enabled = run(*posix_cli, "--lang=c", "--emit-only", "-e", "int main(void) { return 0; }")
             if enabled.returncode == 0:

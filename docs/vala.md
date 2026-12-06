@@ -143,6 +143,8 @@ An `extern class` marked `[Compact]` can bind opaque C handles, with
 cleanup hooks. Native methods can place the receiver last with
 `instance_pos = -1`. Array parameters can omit or reposition their length
 using `array_length` and `array_length_pos`.
+`[ReturnsModifiedPointer]` stores a native method's returned pointer back
+into the owning compact instance variable.
 
     [CCode (cname = "getpid", cheader_filename = "unistd.h")]
     extern int system_pid ();

@@ -53,10 +53,10 @@ bool vala_delegate_has_target(VParser *p, VType type) {
     return vala_is_delegate(type) && !p->unit->delegates[type.base - V_DELEGATE_BASE].no_target;
 }
 
-bool vala_can_copy_class(VParser *p, VType type) {
+bool vala_can_retain_class(VParser *p, VType type) {
     if (!vala_is_compact(p, type)) return true;
     const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
-    return record->ref_function.len || record->dup_function.len;
+    return record->ref_function.len != 0;
 }
 
 bool vala_is_foreign(VParser *p, VType type) {
@@ -484,6 +484,10 @@ VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
     if (count < function->count || (!function->variadic && count != function->count))
         cf_die(vala_line(p), "Vala: '%.*s' expects %u arguments, got %u",
                CF_STR_FMT(function->name), function->count, count);
+    if (function->modifies_receiver &&
+        ((receiver.place != V_SLOT && receiver.place != V_MEMORY) || receiver.property ||
+         receiver.read_only || receiver.type.unowned))
+        cf_die(vala_line(p), "Vala: native pointer update requires an owning variable");
     VExpr lowered[MAX_CALL_ARGS];
     uint8_t used = 0;
     bool indirect = vala_is_struct(p, function->result);
@@ -526,8 +530,15 @@ VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
     uint8_t fixed = used;
     for (uint8_t i = function->count; i < count; i++)
         lowered[used++] = variadic_arg(p, args[i]);
+    VType abi_result = function->modifies_receiver ? VP(TY_VOID) : indirect ? VT(TY_VOID) : function->result;
     uint16_t wire = call(p, function->external ? OP_EXTERN_CALL : OP_CORE_CALL, function->core,
-                         indirect ? VT(TY_VOID) : function->result, lowered, used, fixed);
+                         abi_result, lowered, used, fixed);
+    if (function->modifies_receiver) {
+        VExpr head = vala_value(receiver.type, wire);
+        head.owned_reference = true;
+        vala_assign(p, receiver, head, true);
+        wire = V_NONE;
+    }
     if (!indirect) result.wire = wire;
     if (delegate_result) result.length = vala_load_pointer(p, result.length, 0);
     else if (function->result.array)
