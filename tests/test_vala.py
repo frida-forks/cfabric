@@ -67,6 +67,15 @@ int main () {
 }
 """
 
+ARRAY_APPEND = """
+int main () {
+    int[] a = {1, 2};
+    int[] same = a;
+    a += 37;
+    return a[2] + a.length + same.length;
+}
+"""
+
 STRING_FORMAT = r"""
 class Message {
     public string text = "start";
@@ -589,6 +598,8 @@ def main():
         expect(run(*posix_cli, dynamic, "argument"), code=42)
         arrays = fixture(directory, "array_results.vala", ARRAY_RESULTS)
         expect(run(*posix_cli, arrays), code=42)
+        append = fixture(directory, "array_append.vala", ARRAY_APPEND)
+        expect(run(*posix_cli, append), code=42)
         expect(run(*posix_cli, formatting), formatted_output)
         expect(run(*posix_cli, formatting, env={**os.environ, "CF_NO_OPT": "1"}), formatted_output)
         concat = fixture(directory, "concat.vala", CONCAT)

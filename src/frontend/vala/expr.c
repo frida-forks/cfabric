@@ -713,13 +713,16 @@ static VExpr expression(VParser *p, int minimum) {
         p->pos++;
         if (priority == 1) {
             int compound = operators[op].compound;
-            VExpr old = compound ? vala_rvalue(p, left) : left;
+            bool append = op == V_ADD_EQ && left.type.array;
+            VExpr old = compound && !append ? vala_rvalue(p, left) : left;
             VType saved = p->expected;
             p->expected = left.type;
             VExpr right = expression(p, priority);
             p->expected = saved;
-            if (compound) right = binary(p, compound, old, right);
-            if (left.place == V_SUBSCRIPT) {
+            if (compound && !append) right = binary(p, compound, old, right);
+            if (append) {
+                left = vala_append_array(p, left, right);
+            } else if (left.place == V_SUBSCRIPT) {
                 left = vala_collection_set(p, left, right);
             } else {
                 vala_assign(p, left, right, false);

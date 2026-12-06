@@ -281,6 +281,7 @@ void vala_free(VParser *p, uint16_t pointer);
 void vala_abort_unless(VParser *p, uint16_t condition);
 VExpr vala_new_array(VParser *p, VType type, uint16_t length);
 void vala_copy_array(VParser *p, VType type, uint16_t dst, uint16_t src, uint16_t length);
+VExpr vala_append_array(VParser *p, VExpr target, VExpr element);
 uint16_t vala_read_parameter(VParser *p, VType type);
 uint16_t vala_native_core(VParser *p, const char *name, uint8_t count);
 

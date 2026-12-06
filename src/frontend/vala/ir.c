@@ -789,6 +789,37 @@ void vala_copy_array(VParser *p, VType type, uint16_t dst, uint16_t src, uint16_
     vala_branch(p, OP_LABEL, V_NONE, done);
 }
 
+VExpr vala_append_array(VParser *p, VExpr target, VExpr element) {
+    if (!target.managed_array || target.place != V_SLOT || target.read_only)
+        cf_die(vala_line(p), "Vala: array append requires an owning array variable");
+    VType type = target.type;
+    type.array = false;
+    element = vala_convert(p, element, type, false);
+    VExpr value = vala_rvalue(p, target);
+    vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LO, value.length,
+                                  vala_int(p, INT32_MAX), V_NONE, 0));
+    uint16_t length = vala_op(p, OP_ADD, value.length, vala_int(p, 1));
+    uint16_t bytes = array_bytes(p, target.type, length);
+    VType size = VT(cf_ptr_size() == 4 ? TY_U32 : TY_U64);
+    if (cf_ptr_size() == 4)
+        vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LS, bytes,
+                                      vala_int(p, UINT32_MAX), V_NONE, 0));
+    VBinding resize = {.path = "realloc", .symbol = "realloc", .result = VP(TY_VOID),
+                       .params = {VP(TY_VOID), size}, .count = 2};
+    VExpr args[] = {vala_value(VP(TY_VOID), value.wire), vala_value(size, bytes)};
+    uint16_t address = vala_call_binding(p, &resize, args, 2).wire;
+    vala_abort_unless(p, address);
+    uint16_t offset = array_bytes(p, target.type, value.length);
+    VExpr item = {.type = type, .place = V_MEMORY, .wire = vala_op(p, OP_ADD, address, offset)};
+    vala_assign(p, item, element, true);
+    VExpr result = vala_value(target.type, address);
+    result.length = length;
+    result.owned_reference = true;
+    /* realloc consumed the previous storage. */
+    vala_assign(p, target, result, true);
+    return vala_rvalue(p, target);
+}
+
 void vala_free(VParser *p, uint16_t pointer) {
     VExpr arg = vala_value(VP(TY_VOID), pointer);
     VBinding free_fn = {.path = "free", .symbol = "free", .result = VT(TY_VOID),
