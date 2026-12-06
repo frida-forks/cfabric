@@ -72,6 +72,20 @@ static void emit_verilog_wire_ref(uint16_t w, uint32_t cur_bb) {
     }
 }
 
+static bool core_uses_mem(uint32_t core_id) {
+    if (core_id >= g_cf.core_count) return false;
+    const IPCore *c = &g_cf.cores[core_id];
+    for (uint32_t i = c->start_node; i < c->end_node; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        if (n->op == OP_MEM_LD || n->op == OP_MEM_ST) return true;
+        if (n->op == OP_CORE_CALL && (uint32_t)n->imm != core_id) {
+            if (core_uses_mem((uint32_t)n->imm)) return true;
+        }
+    }
+    return false;
+}
+
 static void emit_verilog_core(const IPCore *core) {
     uint32_t start = core->start_node;
     uint32_t end   = core->end_node;
@@ -81,6 +95,11 @@ static void emit_verilog_core(const IPCore *core) {
     bool cur_has_nodes = false;
     bool has_mem = false;
     bool has_tail = false;
+    uint32_t call_cores[64];
+    uint32_t num_call_cores = 0;
+    uint32_t call_nodes[128];
+    uint32_t call_node_bb[128];
+    uint32_t num_call_nodes = 0;
 
     for (uint32_t i = start; i < end; i++) s_cross_bb[i] = 0;
 
@@ -95,6 +114,23 @@ static void emit_verilog_core(const IPCore *core) {
         }
         if (n->op == OP_MEM_LD || n->op == OP_MEM_ST) has_mem = true;
         if (n->op == OP_CORE_TAIL) has_tail = true;
+        if (n->op == OP_CORE_CALL) {
+            uint32_t cid = (uint32_t)n->imm;
+            if (cid == (uint32_t)(core - g_cf.cores)) {
+                cf_die(0, "--verilog: recursive call in '%s' is not synthesizable", core->name);
+            }
+            if (core_uses_mem(cid)) has_mem = true;
+            bool seen = false;
+            for (uint32_t k = 0; k < num_call_cores; k++) {
+                if (call_cores[k] == cid) { seen = true; break; }
+            }
+            if (!seen && num_call_cores < 64) call_cores[num_call_cores++] = cid;
+            if (num_call_nodes < 128) {
+                call_nodes[num_call_nodes] = i;
+                call_node_bb[num_call_nodes] = num_bb;
+                num_call_nodes++;
+            }
+        }
 
         if (n->op == OP_LABEL) {
             if (cur_has_nodes) {
@@ -111,7 +147,7 @@ static void emit_verilog_core(const IPCore *core) {
         s_node_bb[i] = num_bb;
         if (n->op == OP_JMP || n->op == OP_BRZ || n->op == OP_BRNZ ||
             n->op == OP_BR_CMP || n->op == OP_BR_CMP_IMM || n->op == OP_RET ||
-            n->op == OP_CORE_TAIL) {
+            n->op == OP_CORE_TAIL || n->op == OP_CORE_CALL) {
             s_bb_end[num_bb++] = i + 1;
             cur_has_nodes = false;
         }
@@ -156,7 +192,11 @@ static void emit_verilog_core(const IPCore *core) {
     for (uint32_t b = 0; b < num_bb; b++) {
         v_printf("    localparam [15:0] ST_BB%u = 16'd%u;\n", b + 1, b + 1);
     }
-    v_printf("    localparam [15:0] ST_DONE = 16'd%u;\n\n", num_bb + 1);
+    v_printf("    localparam [15:0] ST_DONE = 16'd%u;\n", num_bb + 1);
+    for (uint32_t k = 0; k < num_call_nodes; k++) {
+        v_printf("    localparam [15:0] ST_CALL_%u = 16'd%u;\n", call_nodes[k], num_bb + 2 + k);
+    }
+    v_printf("\n");
 
     v_printf("    reg [15:0] state, next_state;\n");
     v_printf("    reg signed [63:0] next_result;\n");
@@ -180,8 +220,43 @@ static void emit_verilog_core(const IPCore *core) {
         if (s_cross_bb[i]) v_printf("    reg signed [63:0] r_w%u;\n", i);
     }
 
+    /* Submodule instantiations for OP_CORE_CALL */
+    for (uint32_t k = 0; k < num_call_cores; k++) {
+        uint32_t cid = call_cores[k];
+        const IPCore *callee = &g_cf.cores[cid];
+        bool c_mem = core_uses_mem(cid);
+        v_printf("    reg call_%u_start;\n", cid);
+        for (uint8_t p = 0; p < callee->num_params; p++) {
+            v_printf("    reg signed [63:0] call_%u_arg%u;\n", cid, (unsigned)p);
+        }
+        if (c_mem) {
+            v_printf("    wire [63:0] call_%u_mem_addr, call_%u_mem_wdata;\n", cid, cid);
+            v_printf("    wire call_%u_mem_we;\n", cid);
+        }
+        v_printf("    wire signed [63:0] call_%u_result;\n", cid);
+        v_printf("    wire call_%u_done;\n", cid);
+        v_printf("    %s u_call_%u (\n", callee->name, cid);
+        v_printf("        .clk(clk), .rst_n(rst_n), .start(call_%u_start),\n", cid);
+        for (uint8_t p = 0; p < callee->num_params; p++) {
+            v_printf("        .arg%u(call_%u_arg%u),\n", (unsigned)p, cid, (unsigned)p);
+        }
+        if (c_mem) {
+            v_printf("        .mem_addr(call_%u_mem_addr), .mem_wdata(call_%u_mem_wdata),\n", cid, cid);
+            v_printf("        .mem_we(call_%u_mem_we), .mem_rdata(mem_rdata),\n", cid);
+        }
+        v_printf("        .result(call_%u_result), .done(call_%u_done)\n", cid, cid);
+        v_printf("    );\n");
+    }
+
     /* Process 1: Combinational LUT / DSP / MUX Fabric */
     v_printf("\n    always @(*) begin\n");
+    for (uint32_t k = 0; k < num_call_cores; k++) {
+        uint32_t cid = call_cores[k];
+        v_printf("        call_%u_start = 1'b0;\n", cid);
+        for (uint8_t p = 0; p < g_cf.cores[cid].num_params; p++) {
+            v_printf("        call_%u_arg%u = 64'sd0;\n", cid, (unsigned)p);
+        }
+    }
     v_printf("        next_state  = state;\n");
     v_printf("        next_result = result;\n");
     if (has_mem) {
@@ -439,6 +514,11 @@ static void emit_verilog_core(const IPCore *core) {
                 v_printf("                next_state = ST_BB1;\n");
                 explicit_jump = true;
                 break;
+            case OP_CORE_CALL:
+                v_printf("                call_%u_start = 1'b1;\n", (unsigned)n->imm);
+                v_printf("                next_state = ST_CALL_%u;\n", i);
+                explicit_jump = true;
+                break;
             case OP_JMP:
                 v_printf("                next_state = ST_BB%u;\n", s_lbl_to_bb[n->imm]);
                 explicit_jump = true;
@@ -493,6 +573,26 @@ static void emit_verilog_core(const IPCore *core) {
         v_printf("            end\n");
     }
 
+    for (uint32_t k = 0; k < num_call_nodes; k++) {
+        uint32_t ci = call_nodes[k];
+        uint32_t cb = call_node_bb[k];
+        uint32_t cid = (uint32_t)g_cf.nodes[ci].imm;
+        v_printf("            ST_CALL_%u: begin\n", ci);
+        if (core_uses_mem(cid)) {
+            v_printf("                mem_addr  = call_%u_mem_addr;\n", cid);
+            v_printf("                mem_wdata = call_%u_mem_wdata;\n", cid);
+            v_printf("                mem_we    = call_%u_mem_we;\n", cid);
+        }
+        v_printf("                if (call_%u_done) begin\n", cid);
+        v_printf("                    w%u = call_%u_result;\n", ci, cid);
+        if (cb + 1 < num_bb) {
+            v_printf("                    next_state = ST_BB%u;\n", cb + 2);
+        } else {
+            v_printf("                    next_state = ST_DONE;\n");
+        }
+        v_printf("                end\n");
+        v_printf("            end\n");
+    }
     v_printf("            ST_DONE: begin\n");
     v_printf("                if (!start) next_state = ST_IDLE;\n");
     v_printf("            end\n");
@@ -536,6 +636,14 @@ static void emit_verilog_core(const IPCore *core) {
                     v_printf(");\n");
                     break;
                 }
+            }
+        }
+        for (uint32_t k = 0; k < num_call_nodes; k++) {
+            uint32_t ci = call_nodes[k];
+            uint32_t cid = (uint32_t)g_cf.nodes[ci].imm;
+            if (s_cross_bb[ci]) {
+                v_printf("            if (state == ST_CALL_%u && call_%u_done) r_w%u <= call_%u_result;\n",
+                         ci, cid, ci, cid);
             }
         }
     }
