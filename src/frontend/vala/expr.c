@@ -630,6 +630,31 @@ static VExpr conditional(VParser *p, VExpr condition) {
     return value;
 }
 
+static VExpr coalesce(VParser *p, VExpr left) {
+    vala_require_runtime(p);
+    left = vala_rvalue(p, left);
+    if (!vala_is_pointer(left.type) || left.type.array || vala_is_struct(p, left.type))
+        cf_die(vala_line(p), "Vala: left operand of ?? must be a nullable reference");
+    uint32_t use_left = cf_new_label(vala_line(p)), end = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRNZ, left.wire, use_left);
+    VExpr right = vala_rvalue(p, expression(p, 3));
+    VType type = left.type.base == V_NULL ? right.type : left.type;
+    if (!vala_is_pointer(type) || type.array || vala_is_struct(p, type))
+        cf_die(vala_line(p), "Vala: fallback of ?? must be a compatible reference");
+    bool string = vala_types_equal(type, VT(V_STRING)) && (left.owned_reference || right.owned_reference);
+    bool delegate = vala_delegate_has_target(p, type);
+    VExpr result = {.type = type, .place = V_SLOT, .wire = vala_slot(p, type), .managed_string = string};
+    if (delegate) result.length = vala_slot(p, VP(TY_VOID));
+    vala_assign(p, result, right, true);
+    vala_branch(p, OP_JMP, V_NONE, end);
+    vala_branch(p, OP_LABEL, V_NONE, use_left);
+    vala_assign(p, result, left, true);
+    vala_branch(p, OP_LABEL, V_NONE, end);
+    result = vala_rvalue(p, result);
+    result.owned_reference = string || vala_owns_class(p, type) || (delegate && !type.unowned);
+    return result;
+}
+
 static VExpr expression(VParser *p, int minimum) {
     vala_enter(p);
     VExpr left = unary(p);
@@ -640,8 +665,13 @@ static VExpr expression(VParser *p, int minimum) {
             left = conditional(p, left);
             continue;
         }
+        if (op == V_COALESCE && minimum <= 3) {
+            p->pos++;
+            left = coalesce(p, left);
+            continue;
+        }
         uint8_t priority = operators[op].precedence;
-        if (priority >= 2) priority++;
+        if (priority >= 2) priority += 2;
         if (priority < minimum) break;
         p->pos++;
         if (priority == 1) {

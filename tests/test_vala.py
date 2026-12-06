@@ -263,6 +263,15 @@ void main () {
 }
 """
 
+COALESCE = r"""
+string alternate () { print ("made\n"); return "fallback"; }
+void main () {
+    string? absent = null;
+    string present = "present";
+    print ("%s %s\n", present ?? alternate (), absent ?? null ?? alternate ());
+}
+"""
+
 GLIB_SEQUENCES = r"""
 void main () {
     var doubly = new GLib.List<string> ();
@@ -492,6 +501,8 @@ def main():
         expect(run(*posix_cli, formatting, env={**os.environ, "CF_NO_OPT": "1"}), formatted_output)
         concat = fixture(directory, "concat.vala", CONCAT)
         expect(run(*posix_cli, concat), "leftright right\n")
+        coalesce = fixture(directory, "coalesce.vala", COALESCE)
+        expect(run(*posix_cli, coalesce), "made\npresent fallback\n")
         expect(run(*posix_cli, objects), "14 17 19 18\n")
         compact = fixture(directory, "compact.vala", COMPACT)
         expect(run(*posix_cli, compact), code=42)

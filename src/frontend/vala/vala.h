@@ -5,7 +5,7 @@
 
 enum VTokenKind {
     V_EOF = 0, V_ID = 256, V_INT, V_REAL, V_TEXT, V_CHAR,
-    V_EQ, V_NE, V_LE, V_GE, V_SHL, V_SHR, V_AND, V_OR, V_INC, V_DEC,
+    V_EQ, V_NE, V_LE, V_GE, V_SHL, V_SHR, V_AND, V_OR, V_COALESCE, V_INC, V_DEC,
     V_ADD_EQ, V_SUB_EQ, V_MUL_EQ, V_DIV_EQ, V_MOD_EQ, V_LAMBDA,
     V_AND_EQ, V_OR_EQ, V_XOR_EQ, V_SHL_EQ, V_SHR_EQ, V_DOTS, V_ARROW
 };
