@@ -4,6 +4,20 @@ All notable changes to CFabric are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-06
+
+### Added
+- **24 Micro-Language Frontends (`src/micro/`)**: Added **Odin** (`.odin` / `--lang odin`), **D** (`.d` / `--lang d`), **Ada** (`.adb`, `.ads` / `--lang ada`), and **Mojo** (`.mojo` / `--lang mojo`), bringing the experimental micro-language family to 24 frontends.
+- **Verilog-2001 FPGA HLS & Synthesis Verification**:
+  - `src/fpga/verilog.c`: Split basic blocks on `OP_MEM_LD`/`OP_MEM_ST` for multi-cycle memory ordering, handled `OP_STR_ADDR` and `OP_EXTERN_CALL`, and connected testbench memory + `data_arena` preloading.
+  - Verified **55/55** micro-conformance kernels (`tests/test_micro_conformance.py`) across native execution and Verilator simulation, **6/6** FPGA HLS kernels (`tests/test_fpga_hls.py`), and **4/4** Yosys synthesis checks (`tests/test_fpga_synth.py`).
+- **IR & Optimization Correctness Suites**: Added `tests/test_ir_invariants.py` and `tests/test_opt_correctness.py` (A/B `-O0` vs `-O2` verification across 11 optimization categories).
+- **Reproducible Benchmark Harness (`benchmarks/run_benchmarks.py`)**: Added per-phase compiler timing (`parse`, `ir_gen`, `opt`, `codegen`) and `benchmarks/results.json`.
+- **Release Readiness Report (`docs/M10_RELEASE_READINESS.md`)**: Published final architecture overview, supported language matrix, compiler target matrix, conformance results, FPGA validation results, and known limitations.
+
+### Fixed
+- **`src/frontend/c_synth.c` (`OP_MUX` ARM64 miscompilation)**: Disabled `can_mux_branch` on ARM64 (matching `ARCH_RV64` and `ARCH_XTENSA`), fixing `while` + `else if` + `break` (`binary_search`) miscompilation at both `-O0` and `-O2`.
+
 ## [Unreleased]
 
 ### Added

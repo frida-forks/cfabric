@@ -83,7 +83,7 @@ See the [CPU and GPU build benchmarks](docs/gpu-build-benchmark.md).
 | :--- | :--- | :--- | :--- |
 | **C99 + `libc` FFI** | **Mature (Primary)** | `.c`, `.h` / `--lang=c` | Full C99 compiler & micro-JIT; runs Doom, SQLite, Game Boy emulator, and all `make test` suites. |
 | **Fab** | **Stable** | `.fab` / `--lang=fab` | Indentation-based systems & HLS language lowering to CFabric's netlist IR. |
-| **20 Micro-Languages** | **Experimental (v1.1.0)** | `.py`, `.rs`, `.go`, `.js`/`.ts`, `.java`, `.php`, `.bas`, `.fs`/`.fth`, `.jl`, `.lua`, `.r`, `.f90`/`.f`, `.pas`, `.cpp`/`.cc`, `.cs`, `.vala`, `.zig`, `.nim`, `.m`, `.chpl` | Statically-typed / type-inferred numeric & HLS subsets (`src/micro/`). **No** dynamic runtime, GC, exceptions, reflection, or full stdlib. Intended for numeric, control-flow, and `--verilog --tb` FPGA HLS kernels. Verified by `python3 tests/test_micro_samples.py` and `python3 tests/test_micro_conformance.py`. |
+| **24 Micro-Languages** | **Experimental (v1.2.0)** | `.py`, `.rs`, `.go`, `.js`/`.ts`, `.java`, `.php`, `.bas`, `.fs`/`.fth`, `.jl`, `.lua`, `.r`, `.f90`/`.f`, `.pas`, `.cpp`/`.cc`, `.cs`, `.vala`, `.zig`, `.nim`, `.m`, `.chpl`, `.odin`, `.d`, `.adb`/`.ads`, `.mojo` | Statically-typed / type-inferred numeric & HLS subsets (`src/micro/`). **No** dynamic runtime, GC, exceptions, reflection, or full stdlib. Intended for numeric, control-flow, and `--verilog --tb` FPGA HLS kernels. Verified by `python3 tests/test_micro_samples.py` (20/20) and `python3 tests/test_micro_conformance.py` (55/55 native + Verilator). See [`docs/M10_RELEASE_READINESS.md`](docs/M10_RELEASE_READINESS.md) for per-language limitations and target matrix. |
 
 ---
 

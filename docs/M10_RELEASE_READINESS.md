@@ -1,0 +1,97 @@
+# CFabric v1.2.0 — Milestone 10 Release Readiness Report
+
+## 1. Final Architecture Overview
+CFabric is a zero-dependency C99 compiler, micro-JIT, and FPGA-HLS toolchain built around a **flat 16-byte FPGA circuit netlist IR** (`src/ir/`).
+
+- **Frontends (`src/frontend/`, `src/micro/`)**:
+  - **C99 + `libc` FFI** (`c_lexer.c`, `c_decl.c`, `c_synth.c`, `c_virtual_headers.c`): Primary, mature frontend.
+  - **Fab** (`fab_lexer.c`, `fab_synth.c`): Stable indentation-based systems & HLS language.
+  - **24 Micro-Languages** (`src/micro/micro_*.c`, dispatched via `micro_common.c`): Experimental numeric/HLS frontends lowering to C99/netlist IR.
+- **Middle-End (`src/ir/opt.c`, `src/ir/pnr.c`)**:
+  - Constant folding, CSE, DCE, LICM, load/store forwarding, alias analysis, function inlining, tail-call optimization, DSP fusion, and register allocation/PnR.
+- **Backends (`src/arch/`, `src/gpu/`, `src/fpga/`)**:
+  - **Native JIT & AOT**: ARM64 (`bitstream_arm64.c`), x86-64 (`bitstream_x64.c`), RV64 (`bitstream_rv64.c`, `rv64_enc.c`).
+  - **Cross-Targets**: Windows x64 PE32+/COFF (`pe_x64.c`, `coff_x64.c`), WebAssembly (`bitstream_wasm.c`), Bare-Metal (`bm_*.c`), Xtensa LX6/LX7 (`bitstream_xtensa.c`, `xtensa_enc.c`).
+  - **FPGA HLS**: Verilog-2001 RTL emitter (`src/fpga/verilog.c`) with FSM memory-op splitting (`OP_MEM_LD`/`OP_MEM_ST`) and testbench generation (`--verilog --tb`).
+
+---
+
+## 2. Supported Language Matrix
+
+| Language | Status | Extensions / `--lang` | Documented Limitations |
+| :--- | :--- | :--- | :--- |
+| **C99 + `libc` FFI** | **Mature (Primary)** | `.c`, `.h` / `--lang=c` | Computed `goto` requires hosted ARM64 or x86-64 (`36_indirect_dispatch.c` skipped on other targets). |
+| **Fab** | **Stable** | `.fab` / `--lang=fab` | Custom indentation-based syntax; see [`docs/fabric-language.md`](fabric-language.md). |
+| **Python (Micro)** | **Experimental** | `.py` / `--lang=python` | Static/inferred numeric & control-flow subset; no dynamic objects, GC, exceptions, or stdlib. |
+| **Rust (Micro)** | **Experimental** | `.rs` / `--lang=rust` | Numeric/HLS subset; no borrow checker, traits, enums, or Cargo/stdlib. |
+| **Go (Micro)** | **Experimental** | `.go` / `--lang=go` | Numeric/HLS subset; no goroutines, channels, interfaces, or GC. |
+| **JS / TS (Micro)** | **Experimental** | `.js`, `.ts` / `--lang=js` | Numeric/HLS subset; no closures, prototypes, async, or DOM/Node APIs. |
+| **Java (Micro)** | **Experimental** | `.java` / `--lang=java` | Static numeric/HLS subset; no OOP dispatch, exceptions, or JVM stdlib. |
+| **PHP (Micro)** | **Experimental** | `.php` / `--lang=php` | Numeric/HLS subset; no dynamic arrays, OOP, or web runtime. |
+| **BASIC (Micro)** | **Experimental** | `.bas` / `--lang=basic` | Numeric/HLS subset; structured loops/functions only. |
+| **Forth (Micro)** | **Experimental** | `.fs`, `.fth` / `--lang=forth` | Stack-machine numeric subset; lowers stack ops to `OP_MEM_LD`/`OP_MEM_ST` (larger Verilog FSMs). |
+| **Julia (Micro)** | **Experimental** | `.jl` / `--lang=julia` | Numeric/HLS subset; no multiple dispatch or dynamic types. |
+| **Lua (Micro)** | **Experimental** | `.lua` / `--lang=lua` | Numeric/HLS subset; no tables/metatables or coroutines. |
+| **R (Micro)** | **Experimental** | `.r` / `--lang=r` | Numeric/HLS subset; no dataframes or vectorized R stdlib. |
+| **Fortran (Micro)** | **Experimental** | `.f90`, `.f` / `--lang=fortran` | Numeric/HLS subset; no array slicing/modules/stdlib. |
+| **Pascal (Micro)** | **Experimental** | `.pas` / `--lang=pascal` | Numeric/HLS subset; no sets, objects, or units. |
+| **C++ (Micro)** | **Experimental** | `.cpp`, `.cc` / `--lang=cpp` | Numeric/HLS subset; no templates, exceptions, RTTI, or STL. |
+| **C# (Micro)** | **Experimental** | `.cs` / `--lang=csharp` | Numeric/HLS subset; no LINQ, GC, or .NET BCL. |
+| **Vala (Micro)** | **Experimental** | `.vala` / `--lang=vala` | Numeric/HLS subset; no GObject/GLib runtime. |
+| **Zig (Micro)** | **Experimental** | `.zig` / `--lang=zig` | Numeric/HLS subset; no comptime generics or tagged unions. |
+| **Nim (Micro)** | **Experimental** | `.nim` / `--lang=nim` | Numeric/HLS subset; no macros, GC, or Nim stdlib. |
+| **MATLAB (Micro)** | **Experimental** | `.m` / `--lang=matlab` | Numeric/HLS subset; no matrix broadcasting or toolboxes. |
+| **Chapel (Micro)** | **Experimental** | `.chpl` / `--lang=chapel` | Numeric/HLS subset; no distributed locales/domains. |
+| **Odin (Micro)** | **Experimental** | `.odin` / `--lang=odin` | Numeric/HLS subset; see [`docs/M9_ODIN_FRONTEND.md`](M9_ODIN_FRONTEND.md). |
+| **D (Micro)** | **Experimental** | `.d` / `--lang=d` | Numeric/HLS subset; see [`docs/M9_D_FRONTEND.md`](M9_D_FRONTEND.md). |
+| **Ada (Micro)** | **Experimental** | `.adb`, `.ads` / `--lang=ada` | Numeric/HLS subset; see [`docs/M9_ADA_FRONTEND.md`](M9_ADA_FRONTEND.md). |
+| **Mojo (Micro)** | **Experimental** | `.mojo` / `--lang=mojo` | Numeric/HLS subset; see [`docs/M9_MOJO_FRONTEND.md`](M9_MOJO_FRONTEND.md). |
+
+---
+
+## 3. Compiler Target Matrix
+
+| Target | Status | Execution / Verification | Notes |
+| :--- | :--- | :--- | :--- |
+| **ARM64 (AArch64)** | **Stable** | Native JIT & AOT (`38/38` + 1 skipped) | Primary development host (macOS Apple Silicon & Linux ARM64). |
+| **x86-64 (SysV AMD64)** | **Stable** | Native JIT / Rosetta 2 slice | Full `make x64` support. |
+| **RISC-V 64 (RV64IMAFD)** | **Stable** | QEMU (`39/39` smoke, `24/24` RV64GC, `24/24` RVC, `24/24` Zbb) | Bare-metal & Linux ELF. |
+| **WebAssembly (`wasm32`)** | **Stable** | Differential fuzzer (`25/25` native vs wasm) | `--wasm` emitter. |
+| **Verilog-2001 (FPGA HLS)** | **Stable** | Verilator (`55/55` conformance, `6/6` HLS) + Yosys (`4/4`) | `--verilog --tb`. |
+| **Windows x64 (PE32+/COFF)** | **Stable** | Wine + `llvm-readobj` in CI | `--target=x86_64-windows`. |
+| **Xtensa LX6/LX7 (ESP32)** | **Experimental** | QEMU (`36/36` default + `--density`) | 32-bit integer C subset only; no FP, i64, or ESP-IDF ABI. |
+
+---
+
+## 4. Verification & Conformance Results (v1.2.0)
+
+| Suite | Command | Result |
+| :--- | :--- | :--- |
+| **Clean Build (`-Werror`)** | `make clean && make CC=clang check` | **PASS** (0 warnings, 0 errors) |
+| **Core C99 Differential** | `python3 tests/run_tests.py` | **38/38 passed, 1 skipped** (`36_indirect_dispatch.c`) |
+| **IR Invariants** | `python3 tests/test_ir_invariants.py` | **PASS** (4/4 categories) |
+| **Optimization A/B (`-O0` vs `-O2`)** | `python3 tests/test_opt_correctness.py` | **PASS** (11/11 passes, 2.65x `-O2` speedup on bench) |
+| **Micro-Language Samples** | `python3 tests/test_micro_samples.py` | **PASS** (20/20 native + FPGA Verilog) |
+| **Micro-Language Conformance** | `python3 tests/test_micro_conformance.py` | **PASS** (55/55 native + Verilator) |
+| **Fab Language Suite** | `python3 tests/test_fab.py` | **PASS** (14/14 checks) |
+| **FPGA HLS Suite** | `python3 tests/test_fpga_hls.py` | **PASS** (6/6 kernels) |
+| **Yosys FPGA Synthesis** | `python3 tests/test_fpga_synth.py` | **PASS** (4/4 Verilator lint + Yosys synth) |
+| **RV64 QEMU Oracle** | `python3 tests/test_rv64_qemu.py` | **PASS** (`39/39` smoke, `24/24` GC, `24/24` RVC, `24/24` Zbb) |
+| **Xtensa QEMU Oracle** | `python3 tests/test_xtensa_qemu.py` | **PASS** (36/36 default + `--density`) |
+| **ASan + UBSan Sanitizers** | `make asan` + differential suites | **PASS** (`run_tests.py` 38/38+1 skip, `test_switch_dispatch.py` 4/4, `test_bulk_mem.py` 3/3) |
+| **Differential Fuzzer** | `python3 tests/fuzz_diff.py --cases 25` | **PASS** (25/25 cases, 50 target runs) |
+
+---
+
+## 5. Performance Benchmarks
+Reproducible benchmarks are in [`benchmarks/results.json`](../benchmarks/results.json) (generated by `python3 benchmarks/run_benchmarks.py` on Apple M1, macOS arm64):
+- **Compiler startup**: `3.674 ms`
+- **`loop_licm_dsp`**: CFabric `-O2` internal compile `0.232 ms` (`parse` `0.042 ms`, `ir_gen` `0.058 ms`, `opt` `0.080 ms`, `codegen` `0.052 ms`), exec `10.905 ms` (vs Clang `-O2` compile `85.573 ms`, exec `5.393 ms`).
+- **`prime_sieve`**: CFabric `-O2` internal compile `0.261 ms`, exec `4.218 ms` (vs Clang `-O2` compile `88.064 ms`, exec `4.510 ms`).
+
+---
+
+## 6. Known Limitations & CI Status
+- **CI (`.github/workflows/ci.yml`)**: Covers `macos` (`make check`, `make test`, `make golden-check`), `sanitizer` (`make asan` + differential suites), `oracles` (`make test-oracles`), and `windows-target` (`make test-windows`).
+- **Forth (`micro_forth.c`) Verilog Size**: `fs_sum_sq` generates ~109 KB Verilog because stack operations lower to `OP_MEM_LD`/`OP_MEM_ST`, and `src/fpga/verilog.c` splits basic blocks on every memory op.
+- **Computed `goto`**: `36_indirect_dispatch.c` is skipped on non-hosted/cross targets.
