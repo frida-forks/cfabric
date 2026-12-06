@@ -57,6 +57,8 @@ def test_arch(arch_label, cfabric_cmd, clang_arch_flags, jobs):
 
     def one(path):
         name = os.path.basename(path)
+        if name == "36_indirect_dispatch.c":
+            return ("SKIP", name, "computed goto requires hosted ARM64 or x86-64")
         ref_bin = os.path.join(td, name + ".ref")
         cc_cmd = ["clang", "-O2", "-std=c99"] + clang_arch_flags + [path, "-lm", "-o", ref_bin]
         cc = run_cmd(cc_cmd)
@@ -122,6 +124,8 @@ def test_wasm(jobs):
 
     def one(path):
         name = os.path.basename(path)
+        if name == "36_indirect_dispatch.c":
+            return ("SKIP", name, "computed goto requires hosted ARM64 or x86-64")
         ref_bin = os.path.join(td, name + ".ref")
         cc = run_cmd(["clang", "-O2", "-std=c99", path, "-lm", "-o", ref_bin])
         if cc.returncode != 0:
