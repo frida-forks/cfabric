@@ -2365,7 +2365,7 @@ static bool core_is_inlinable(uint32_t cid, uint32_t caller_id, uint32_t site_he
     if (cid == caller_id) return false;
     const IPCore *cal = &g_cf.cores[cid];
     if (cf_core_has_quad_abi(cal)) return false;
-    if (!cal->is_defined || cal->no_inline || cal->label_addresses || cal->local_mem_bytes > 0 || cal->dynamic_stack ||
+    if (!cal->is_defined || cal->no_inline || cal->label_addresses || cal->dynamic_stack ||
         cf_preemptible_function(cal)) return false;
     if (strcmp(cal->name, "__cf_init_globals") == 0 || strcmp(cal->name, "main") == 0) return false;
     uint32_t live = 0;
@@ -2373,7 +2373,7 @@ static bool core_is_inlinable(uint32_t cid, uint32_t caller_id, uint32_t site_he
     for (uint32_t i = cal->start_node; i < cal->end_node; i++) {
         const Node *n = &g_cf.nodes[i];
         if (n->flags & FLAG_DEAD) continue;
-        if (n->op == OP_STACK_ADDR || n->op == OP_VA_BASE || n->op == OP_CORE_TAIL) return false;
+        if (n->op == OP_VA_BASE || n->op == OP_CORE_TAIL) return false;
         if (n->op == OP_CORE_CALL) {
             if ((uint32_t)n->imm == cid || (uint32_t)n->imm == caller_id) return false;
             has_call = true;
@@ -2617,6 +2617,10 @@ static bool inline_into_core(uint32_t caller_id) {
                 }
 
                 /* 4. Clone callee nodes with remapped wires, slots, labels & OP_RET */
+                uint32_t stack_rebase = (caller->local_mem_bytes + 15u) & ~15u;
+                if (cal->local_mem_bytes > 0) {
+                    caller->local_mem_bytes = stack_rebase + cal->local_mem_bytes;
+                }
                 for (uint32_t j = cal->start_node; j < cal->end_node; j++) {
                     Node cn = g_cf.nodes[j];
                     if (cn.flags & FLAG_DEAD) {
@@ -2641,6 +2645,8 @@ static bool inline_into_core(uint32_t caller_id) {
                                cn.op == OP_BRNZ || cn.op == OP_BR_CMP ||
                                cn.op == OP_BR_CMP_IMM || cn.op == OP_BR_FCMP) {
                         cn.imm = s_lbl_remap[cn.imm];
+                    } else if (cn.op == OP_STACK_ADDR) {
+                        cn.imm += (int32_t)stack_rebase;
                     } else if (cn.op == OP_RET) {
                         if (ret_slot >= 0 && cn.in0 != WIRE_NONE) {
                             Node wr;
