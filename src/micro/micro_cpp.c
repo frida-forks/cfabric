@@ -19,27 +19,32 @@ void micro_cpp_to_c(const char *src, MicroBuf *out) {
         const char *line = p + pos;
         size_t len = linelen - pos;
 
-        if (len == 0 || strncmp(line, "#include <iostream>", 19) == 0 ||
-            strncmp(line, "using namespace ", 16) == 0) {
+        char lbuf[1024];
+        size_t clen = len < sizeof(lbuf) - 1 ? len : sizeof(lbuf) - 1;
+        memcpy(lbuf, line, clen);
+        lbuf[clen] = '\0';
+
+        if (len == 0 || strncmp(lbuf, "#include <iostream>", 19) == 0 ||
+            strncmp(lbuf, "using namespace ", 16) == 0) {
             p = eol ? eol + 1 : p + strlen(p);
             continue;
         }
-        if (len > 5 && strncmp(line, "auto ", 5) == 0) {
-            mb_printf(out, "    int64_t %.*s\n", (int)(len - 5), line + 5);
-        } else if (len > 10 && strncmp(line, "constexpr ", 10) == 0) {
+        if (len > 5 && strncmp(lbuf, "auto ", 5) == 0) {
+            mb_printf(out, "    long long %.*s\n", (int)(len - 5), line + 5);
+        } else if (len > 10 && strncmp(lbuf, "constexpr ", 10) == 0) {
             mb_printf(out, "    const %.*s\n", (int)(len - 10), line + 10);
-        } else if (strstr(line, "cout") && strstr(line, "<<")) {
-            const char *s1 = strstr(line, "<<");
+        } else if (strstr(lbuf, "cout") && strstr(lbuf, "<<")) {
+            const char *s1 = strstr(lbuf, "<<");
             if (s1) {
                 s1 += 2;
                 while (*s1 && isspace((unsigned char)*s1)) s1++;
                 const char *s2 = strstr(s1, "<<");
-                const char *endp = s2 ? s2 : (line + len);
+                const char *endp = s2 ? s2 : (lbuf + clen);
                 while (endp > s1 && (endp[-1] == ';' || isspace((unsigned char)endp[-1]))) endp--;
                 mb_printf(out, "    printf(\"%%lld\\n\", (long long)(%.*s));\n", (int)(endp - s1), s1);
             }
         } else {
-            mb_printf(out, "    %.*s\n", (int)len, line);
+            mb_printf(out, "%.*s\n", (int)len, line);
         }
         p = eol ? eol + 1 : p + strlen(p);
     }
