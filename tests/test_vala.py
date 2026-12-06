@@ -39,6 +39,66 @@ int main (string[] args) {
 }
 """
 
+INHERITANCE = r"""
+int mark (int n) {
+    print ("%d ", n);
+    return n;
+}
+
+class DerivedCounter : MiddleCounter {
+    public int derived = mark (2);
+    public DerivedCounter () { base.named (3); }
+    protected int more () { return base.read () + derived; }
+    public int result () { return more (); }
+    ~DerivedCounter () { mark (6); }
+}
+
+class MiddleCounter : ParentCounter {
+    public MiddleCounter.named (int n) { base (n); }
+}
+
+class ParentCounter {
+    protected int count = mark (1);
+    public ParentCounter (int n) { count += mark (n); }
+    protected int read () { return count; }
+    ~ParentCounter () { mark (7); }
+}
+
+class ImplicitParent {
+    public int value;
+    public ImplicitParent () { value = 42; }
+}
+
+class ImplicitChild : ImplicitParent {}
+
+[Compact]
+class CompactParent {
+    public int value;
+    public CompactParent (int n) { value = n; }
+}
+
+[Compact]
+class CompactChild : CompactParent {
+    public CompactChild () { base (42); }
+}
+
+int main () {
+    {
+        var derived = new DerivedCounter ();
+        ParentCounter parent = derived;
+        derived = null;
+        {
+            var other = new DerivedCounter ();
+            mark (other.result ());
+        }
+    }
+    print ("\n");
+    var child = new ImplicitChild ();
+    var compact = new CompactChild ();
+    return child.value == compact.value ? 42 : 1;
+}
+"""
+
 DYNAMIC_ARRAYS = r"""
 int main (string[] args) {
     int[] original = new int[args.length + 2];
@@ -698,6 +758,10 @@ def main():
         move = fixture(directory, "move.vala", OWNERSHIP_TRANSFER)
         expect(run(*posix_cli, move), "42 1 42 1\n")
         expect(run(*posix_cli, objects), "14 17 19 18\n")
+        inheritance = fixture(directory, "inheritance.vala", INHERITANCE)
+        inheritance_output = "1 2 3 1 2 3 6 6 7 6 7 \n"
+        expect(run(*posix_cli, inheritance), inheritance_output, code=42)
+        expect(run(*posix_cli, inheritance, env={**os.environ, "CF_NO_OPT": "1"}), inheritance_output, code=42)
         compact = fixture(directory, "compact.vala", COMPACT)
         expect(run(*posix_cli, compact), code=42)
         destructors = fixture(directory, "destructors.vala", DESTRUCTORS)
@@ -768,7 +832,9 @@ def main():
 
         for source, diagnostic in (
             ('using Unknown; void main () {}', "unknown namespace"),
-            ('class Demo : Object {} void main () {}', "inheritance"),
+            ('class First : Second {} class Second : First {}', "recursive value type"),
+            ('class Parent { private int n; } class Child : Parent { int read () { return n; } }',
+             "inaccessible"),
             ('void main () { var x = 1.5; int y = x; }', "requires a cast"),
             ('void main () { printf ("C only"); }', "unknown function"),
             ('void main () { const int N = 1; N++; }', "cannot assign to a constant"),
@@ -796,6 +862,8 @@ def main():
             expect(run(exe), constants_output)
             expect(run(*posix_cli, "-o", exe, objects))
             expect(run(exe), "14 17 19 18\n")
+            expect(run(*posix_cli, "-o", exe, inheritance))
+            expect(run(exe), inheritance_output, code=42)
             expect(run(*posix_cli, "-o", exe, compact))
             expect(run(exe), code=42)
             expect(run(*posix_cli, "-o", exe, closures))

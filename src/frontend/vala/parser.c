@@ -3,7 +3,7 @@
 
 static VUnit unit;
 
-enum { MOD_STATIC = 1, MOD_PUBLIC = 2, MOD_PRIVATE = 4, MOD_EXTERN = 8 };
+enum { MOD_STATIC = 1, MOD_PUBLIC = 2, MOD_PRIVATE = 4, MOD_EXTERN = 8, MOD_PROTECTED = 16 };
 
 static void skip_lambda_expression(VParser *p);
 
@@ -40,7 +40,7 @@ int vala_find_record(const VParser *p, CfStr space, CfStr name) {
     return found;
 }
 
-VField *vala_field(VParser *p, uint16_t record_id, CfStr name) {
+static VField *local_field(VParser *p, uint16_t record_id, CfStr name) {
     VRecord *record = &p->unit->records[record_id];
     for (uint32_t i = 0; i < record->field_count; i++) {
         VField *field = &p->unit->fields[record->first_field + i];
@@ -49,19 +49,38 @@ VField *vala_field(VParser *p, uint16_t record_id, CfStr name) {
     return NULL;
 }
 
-VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor) {
-    for (;;) {
-        for (uint16_t i = 0; i < p->unit->function_count; i++) {
-            VFunction *fn = &p->unit->functions[i];
-            if (!fn->specialization && fn->record == record && fn->ctor == ctor && cf_str_eq(name, fn->name) &&
-                (record != V_NO_RECORD || cf_str_eq(space, fn->space)))
-                return fn;
-        }
-        if (ctor || record == V_NO_RECORD) break;
+VField *vala_field(VParser *p, uint16_t record, CfStr name) {
+    while (record != V_NO_RECORD) {
+        VField *field = local_field(p, record, name);
+        if (field) return field;
         record = p->unit->records[record].parent;
-        if (record == V_NO_RECORD) break;
     }
     return NULL;
+}
+
+static VFunction *local_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor) {
+    for (uint16_t i = 0; i < p->unit->function_count; i++) {
+        VFunction *fn = &p->unit->functions[i];
+        if (!fn->specialization && fn->record == record && fn->ctor == ctor && cf_str_eq(name, fn->name) &&
+            (record != V_NO_RECORD || cf_str_eq(space, fn->space)))
+            return fn;
+    }
+    return NULL;
+}
+
+VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor) {
+    for (;;) {
+        VFunction *fn = local_function(p, record, space, name, ctor);
+        if (fn || ctor || record == V_NO_RECORD) return fn;
+        record = p->unit->records[record].parent;
+        if (record == V_NO_RECORD) return NULL;
+    }
+}
+
+bool vala_can_access(VParser *p, uint16_t record, bool private, bool protected) {
+    if ((!private && !protected) || p->record == record) return true;
+    return protected && p->record != V_NO_RECORD &&
+           vala_is_subtype(p, VT(TY_STRUCT_BASE + p->record), VT(TY_STRUCT_BASE + record));
 }
 
 static uint16_t builtin_type(CfStr name, CfStr space) {
@@ -187,9 +206,11 @@ static uint8_t modifiers(VParser *p) {
         if (vala_take_word(p, CF_STR_LIT("static"))) next = MOD_STATIC;
         else if (vala_take_word(p, CF_STR_LIT("public")) || vala_take_word(p, CF_STR_LIT("internal"))) next = MOD_PUBLIC;
         else if (vala_take_word(p, CF_STR_LIT("private"))) next = MOD_PRIVATE;
+        else if (vala_take_word(p, CF_STR_LIT("protected"))) next = MOD_PROTECTED;
         else if (vala_take_word(p, CF_STR_LIT("extern"))) next = MOD_EXTERN;
         else return bits;
-        if (bits & next || ((next & (MOD_PUBLIC | MOD_PRIVATE)) && (bits & (MOD_PUBLIC | MOD_PRIVATE))))
+        uint8_t visibility = MOD_PUBLIC | MOD_PRIVATE | MOD_PROTECTED;
+        if (bits & next || ((next & visibility) && (bits & visibility)))
             cf_die(vala_line(p), "Vala: conflicting declaration modifiers");
         bits |= next;
     }
@@ -253,7 +274,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
     if (external && !native_delegate(p, result))
         cf_die(vala_line(p), "Vala: native delegates require CCode has_target = false");
     if (external && ctor) result = VT(TY_STRUCT_BASE + p->record);
-    if (vala_function(p, p->record, p->space, name, ctor))
+    if (local_function(p, p->record, p->space, name, ctor))
         cf_die(vala_line(p), "Vala: duplicate function '%.*s'", CF_STR_FMT(name));
     if (p->unit->function_count == MAX_CORES)
         cf_die(vala_line(p), "Vala: too many functions");
@@ -269,7 +290,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
                       .receiver = record && !(mods & MOD_STATIC) && !(external && ctor), .ctor = ctor,
                       .receiver_last = external && attr.receiver_last,
                       .modifies_receiver = attr.modifies_receiver,
-                      .private = (mods & MOD_PRIVATE) != 0};
+                      .private = (mods & MOD_PRIVATE) != 0, .protected = (mods & MOD_PROTECTED) != 0};
     CType types[MAX_CALL_ARGS];
     uint8_t abi_count = 0;
     if (vala_is_struct(p, result) || vala_delegate_has_target(p, result))
@@ -357,6 +378,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
         vala_expect(p, ';', "';' after extern declaration");
         return;
     }
+    if (g_cf.core_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
     fn->core = (uint16_t)g_cf.core_count++;
     fn->entry = !ctor && !fn->receiver && cf_str_eq(name, CF_STR_LIT("main"));
     if (fn->entry) {
@@ -501,8 +523,9 @@ static void declare_member(VParser *p, VRecord *record) {
         cf_die(vala_line(p), "Vala: unsupported field type or storage");
     if (record->compact && !record->opaque && !(mods & MOD_PUBLIC))
         cf_die(vala_line(p), "Vala: private compact fields require [Compact (opaque = true)]");
-    if (vala_field(p, p->record, name)) cf_die(vala_line(p), "Vala: duplicate field '%.*s'", CF_STR_FMT(name));
-    VField field = {.name = name, .type = type, .private = !(mods & MOD_PUBLIC)};
+    if (local_field(p, p->record, name)) cf_die(vala_line(p), "Vala: duplicate field '%.*s'", CF_STR_FMT(name));
+    VField field = {.name = name, .type = type, .record = p->record,
+                    .private = !(mods & (MOD_PUBLIC | MOD_PROTECTED)), .protected = (mods & MOD_PROTECTED) != 0};
     if (vala_take(p, '{')) {
         if (!record->is_class) cf_die(vala_line(p), "Vala: a property requires a class");
         define_property(p, &field);
@@ -758,8 +781,6 @@ static void declarations(VParser *p, bool predeclare) {
             bool foreign = (mods & MOD_EXTERN) || (p->binding_source && class_type);
             if (foreign && !attr.compact && !p->binding_source)
                 cf_die(vala_line(p), "Vala: external classes require [Compact]");
-            if (vala_kind(p) == ':')
-                cf_die(vala_line(p), "Vala: inheritance and interface implementation are unsupported");
             if (predeclare) {
                 for (uint16_t i = 0; i < p->unit->record_count; i++) {
                     if (cf_str_eq(p->unit->records[i].name, name) &&
@@ -775,11 +796,25 @@ static void declarations(VParser *p, bool predeclare) {
                     .dup_function = attr.dup_function, .free_function = attr.free_function,
                     .ref_function_void = attr.ref_function_void,
                     .release_core = -1, .parent = V_NO_RECORD};
+                while (vala_kind(p) != '{' && vala_kind(p) != V_EOF && vala_kind(p) != '}') p->pos++;
                 skip_block(p);
             } else {
                 int id = vala_find_record(p, p->space, name);
                 p->record = (uint16_t)id;
                 VRecord *record = &p->unit->records[id];
+                if (vala_take(p, ':')) {
+                    if (!record->is_class || record->foreign)
+                        cf_die(vala_line(p), "Vala: only source classes can inherit");
+                    VType base = vala_type(p, true);
+                    if (!vala_is_class(p, base))
+                        cf_die(vala_line(p), "Vala: a base class must be a class");
+                    record->parent = base.base - TY_STRUCT_BASE;
+                    const VRecord *parent = &p->unit->records[record->parent];
+                    if (parent->foreign)
+                        cf_die(vala_line(p), "Vala: native base classes require GType registration");
+                    if (parent->compact != record->compact)
+                        cf_die(vala_line(p), "Vala: compact classes can only inherit from compact classes");
+                }
                 record->first_field = (uint32_t)p->unit->field_count;
                 if (enum_type) declare_enum_members(p, record);
                 else {
@@ -812,11 +847,19 @@ static void layout(VParser *p, VRecord *record) {
     if (record->laying_out) cf_die(vala_line(p), "Vala: recursive value type '%.*s'", CF_STR_FMT(record->name));
     record->laying_out = true;
     bool refcount = record->is_class && !record->compact;
-    uint64_t size = refcount ? 8 : 0;
+    uint64_t size = refcount ? vala_class_header() : 0;
     uint32_t alignment = refcount ? 8 : 1;
+    if (record->parent != V_NO_RECORD) {
+        VRecord *parent = &p->unit->records[record->parent];
+        layout(p, parent);
+        size = parent->size;
+        alignment = parent->align;
+    }
     for (uint32_t i = 0; i < record->field_count; i++) {
         VField *field = &p->unit->fields[record->first_field + i];
         if (field->getter || field->setter) continue;
+        if (record->compact && record->parent != V_NO_RECORD)
+            cf_die(vala_line(p), "Vala: derived compact classes cannot add instance fields");
         field->managed_string = record->is_class && vala_owns_string(field->type);
         if (vala_is_struct(p, field->type))
             layout(p, &p->unit->records[field->type.base - TY_STRUCT_BASE]);
@@ -836,6 +879,7 @@ static void layout(VParser *p, VRecord *record) {
 
 void vala_initialize_fields(VParser *p, uint16_t record_id, uint16_t address) {
     VRecord *record = &p->unit->records[record_id];
+    if (record->parent != V_NO_RECORD) vala_initialize_fields(p, record->parent, address);
     for (uint32_t i = 0; i < record->field_count; i++) {
         VField *field = &p->unit->fields[record->first_field + i];
         if (!field->initializer) continue;
@@ -1053,9 +1097,8 @@ static bool scoped_statement(VParser *p) {
     return flows;
 }
 
-static bool block(VParser *p) {
+static bool block_body(VParser *p) {
     bool flows = true;
-    vala_expect(p, '{', "'{'");
     while (vala_kind(p) != '}') {
         if (vala_kind(p) == V_EOF) cf_die(vala_line(p), "Vala: unterminated function body");
         bool next = statement(p);
@@ -1063,6 +1106,11 @@ static bool block(VParser *p) {
     }
     p->pos++;
     return flows;
+}
+
+static bool block(VParser *p) {
+    vala_expect(p, '{', "'{'");
+    return block_body(p);
 }
 
 static uint16_t condition(VParser *p) {
@@ -1496,6 +1544,10 @@ static void lower_function(VParser *p, VFunction *fn) {
             value = vala_value(VT(TY_VOID), V_NONE);
         }
         emit_return(p, value);
+    } else if (fn->ctor && vala_is_class(p, VT(TY_STRUCT_BASE + fn->record))) {
+        vala_expect(p, '{', "'{'");
+        vala_chain_constructor(p);
+        flows = block_body(p);
     } else {
         flows = block(p);
     }
@@ -1806,6 +1858,7 @@ void vala_compile_pipeline(const char *source) {
     unit.specialization_count = 0;
     unit.namespace_count = 0;
     unit.retain_core = -1;
+    unit.release_core = -1;
     unit.closure_release_core = -1;
     unit.closure_count = unit.capture_count = 0;
     unit.token_count = 0;

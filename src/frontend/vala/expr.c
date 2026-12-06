@@ -50,8 +50,8 @@ static uint8_t arguments(VParser *p, VExpr *args, uint8_t count) {
 }
 
 static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
-    if (function->private && function->record != p->record)
-        cf_die(vala_line(p), "Vala: method '%.*s' is private", CF_STR_FMT(function->name));
+    if (!vala_can_access(p, function->record, function->private, function->protected))
+        cf_die(vala_line(p), "Vala: method '%.*s' is inaccessible", CF_STR_FMT(function->name));
     if (function->receiver && !function->modifies_receiver) receiver = hold_reference(p, receiver);
     VExpr args[MAX_CALL_ARGS];
     uint8_t count = typed_arguments(p, args, 0, function->params, function->count);
@@ -67,11 +67,36 @@ static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
     VFunction *ctor = vala_function(p, record_id, (CfStr){0}, name, true);
     if (!ctor && name.len)
         cf_die(vala_line(p), "Vala: unknown constructor '%.*s'", CF_STR_FMT(name));
-    if (ctor && ctor->private && p->record != record_id)
-        cf_die(vala_line(p), "Vala: constructor is private");
+    if (ctor && !vala_can_access(p, record_id, ctor->private, ctor->protected))
+        cf_die(vala_line(p), "Vala: constructor is inaccessible");
     VExpr args[MAX_CALL_ARGS];
-    uint8_t count = arguments(p, args, 0);
+    uint8_t count = ctor ? typed_arguments(p, args, 0, ctor->params, ctor->count) : arguments(p, args, 0);
     return vala_construct(p, record_id, ctor, args, count);
+}
+
+void vala_chain_constructor(VParser *p) {
+    uint16_t parent = p->unit->records[p->record].parent;
+    int next = p->unit->tokens[p->pos + 1].kind;
+    bool explicit = false;
+    if (vala_at_word(p, CF_STR_LIT("base"))) {
+        explicit = next == '(';
+        if (next == '.' && parent != V_NO_RECORD && p->unit->tokens[p->pos + 2].kind == V_ID)
+            explicit = vala_function(p, parent, (CfStr){0}, p->unit->tokens[p->pos + 2].text, true) != NULL;
+    }
+    if (parent == V_NO_RECORD && !explicit) return;
+    if (explicit && parent == V_NO_RECORD) cf_die(vala_line(p), "Vala: class has no base constructor");
+
+    CfStr name = {0};
+    VExpr args[MAX_CALL_ARGS];
+    uint8_t count = 0;
+    if (explicit) {
+        p->pos++;
+        if (vala_take(p, '.')) name = vala_name(p);
+        VFunction *ctor = vala_function(p, parent, (CfStr){0}, name, true);
+        count = ctor ? typed_arguments(p, args, 0, ctor->params, ctor->count) : arguments(p, args, 0);
+        vala_expect(p, ';', "';' after base constructor");
+    }
+    vala_base_construct(p, parent, p->self, name, args, count);
 }
 
 static VExpr array_slice(VParser *p, VExpr value, VExpr start) {
@@ -191,8 +216,8 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     }
     VField *field = vala_field(p, record, name);
     if (!field) cf_die(vala_line(p), "Vala: unknown field '%.*s'", CF_STR_FMT(name));
-    if (field->private && record != p->record)
-        cf_die(vala_line(p), "Vala: field '%.*s' is private", CF_STR_FMT(name));
+    if (!vala_can_access(p, field->record, field->private, field->protected))
+        cf_die(vala_line(p), "Vala: field '%.*s' is inaccessible", CF_STR_FMT(name));
     VExpr value = vala_member(field, vala_rvalue(p, receiver).wire);
     if (receiver.owned_reference) {
         if (vala_is_struct(p, value.type))
@@ -439,6 +464,12 @@ static VExpr primary(VParser *p) {
         if (p->self == V_NONE) cf_die(token.line, "Vala: 'this' used outside an instance method");
         return vala_value(VT(TY_STRUCT_BASE + p->record), p->self);
     }
+    if (cf_str_eq(name, CF_STR_LIT("base"))) {
+        vala_require_runtime(p);
+        if (p->self == V_NONE || p->unit->records[p->record].parent == V_NO_RECORD)
+            cf_die(token.line, "Vala: 'base' requires an instance with a base class");
+        return vala_value(VT(TY_STRUCT_BASE + p->unit->records[p->record].parent), p->self);
+    }
     for (uint16_t i = p->local_count; i > 0; i--) {
         VLocal *local = &p->locals[i - 1];
         if (!cf_str_eq(local->name, name)) continue;
@@ -449,6 +480,8 @@ static VExpr primary(VParser *p) {
     if (p->record != V_NO_RECORD && p->self != V_NONE) {
         VField *field = vala_field(p, p->record, name);
         if (field) {
+            if (!vala_can_access(p, field->record, field->private, field->protected))
+                cf_die(token.line, "Vala: field '%.*s' is inaccessible", CF_STR_FMT(name));
             vala_require_runtime(p);
             return vala_member(field, p->self);
         }

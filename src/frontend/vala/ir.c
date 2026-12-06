@@ -777,10 +777,10 @@ void vala_discard(VParser *p, VExpr value) {
         return;
     }
     VRecord *record = &p->unit->records[value.type.base - TY_STRUCT_BASE];
-    if (record->release_core < 0)
-        record->release_core = vala_native_core(p, "release", 1);
+    int *release = record->compact ? &record->release_core : &p->unit->release_core;
+    if (*release < 0) *release = vala_native_core(p, "release", 1);
     VExpr arg = vala_value(VP(TY_VOID), vala_rvalue(p, value).wire);
-    call(p, OP_CORE_CALL, record->release_core, VT(TY_VOID), &arg, 1, 1);
+    call(p, OP_CORE_CALL, *release, VT(TY_VOID), &arg, 1, 1);
 }
 
 static uint16_t allocate(VParser *p, uint16_t bytes) {
@@ -914,6 +914,22 @@ static void emit_closure_release(VParser *p, int id) {
     core->end_node = g_cf.node_count;
 }
 
+uint32_t vala_class_header(void) { return 8 + cf_ptr_size(); }
+
+void vala_base_construct(VParser *p, uint16_t record_id, uint16_t address, CfStr name,
+                         VExpr *args, uint8_t count) {
+    VFunction *ctor = vala_function(p, record_id, (CfStr){0}, name, true);
+    if (ctor) {
+        if (!vala_can_access(p, record_id, ctor->private, ctor->protected))
+            cf_die(vala_line(p), "Vala: base constructor is inaccessible");
+        vala_call_function(p, ctor, vala_value(VT(TY_STRUCT_BASE + record_id), address), args, count);
+    } else {
+        if (name.len || count) cf_die(vala_line(p), "Vala: no matching base constructor");
+        uint16_t parent = p->unit->records[record_id].parent;
+        if (parent != V_NO_RECORD) vala_base_construct(p, parent, address, name, args, count);
+    }
+}
+
 VExpr vala_construct(VParser *p, uint16_t record_id, const VFunction *constructor,
                      VExpr *args, uint8_t count) {
     VRecord *record = &p->unit->records[record_id];
@@ -925,8 +941,13 @@ VExpr vala_construct(VParser *p, uint16_t record_id, const VFunction *constructo
     }
     if (record->is_class) {
         value.wire = vala_allocate(p, record->size);
-        if (!record->compact)
+        if (!record->compact) {
             vala_node(p, OP_MEM_ST, 0, MEM_I64, value.wire, V_NONE, vala_int(p, 1), 0);
+            if (record->release_core < 0) record->release_core = vala_native_core(p, "finalize", 1);
+            uint16_t finalize = vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE,
+                                         record->release_core);
+            vala_store_pointer(p, value.wire, 8, finalize);
+        }
     } else {
         value.temporary_record = true;
         value.wire = vala_stack(p, record->size, record->align);
@@ -935,30 +956,44 @@ VExpr vala_construct(VParser *p, uint16_t record_id, const VFunction *constructo
     vala_initialize_fields(p, record_id, value.wire);
     if (constructor) vala_call_function(p, constructor, value, args, count);
     else if (count) cf_die(vala_line(p), "Vala: default constructor takes no arguments");
+    else if (record->parent != V_NO_RECORD)
+        vala_base_construct(p, record->parent, value.wire, (CfStr){0}, args, 0);
     value.owned_reference = record->is_class;
     return value;
 }
 
-static void emit_reference_helper(VParser *p, int id, const VRecord *record) {
+static void emit_reference_helper(VParser *p, int id, bool retain) {
     IPCore *core = &g_cf.cores[id];
     p->core = core;
     core->start_node = g_cf.node_count;
-    uint16_t slot = vala_slot(p, VP(TY_VOID));
-    uint16_t address = read_slot(p, VP(TY_VOID), slot);
+    uint16_t address = vala_read_parameter(p, VP(TY_VOID));
     uint32_t end = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRZ, address, end);
-    if (!record || !record->compact) {
-        uint16_t refs = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_I64, address, V_NONE, V_NONE, 0);
-        refs = vala_op(p, record ? OP_SUB : OP_ADD, refs, vala_int(p, 1));
-        vala_node(p, OP_MEM_ST, 0, MEM_I64, address, V_NONE, refs, 0);
-        if (record) vala_branch(p, OP_BRNZ, refs, end);
+    uint16_t refs = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_I64, address, V_NONE, V_NONE, 0);
+    refs = vala_op(p, retain ? OP_ADD : OP_SUB, refs, vala_int(p, 1));
+    vala_node(p, OP_MEM_ST, 0, MEM_I64, address, V_NONE, refs, 0);
+    if (!retain) {
+        vala_branch(p, OP_BRNZ, refs, end);
+        /* Destructors can call methods on the still-live instance. */
+        vala_node(p, OP_MEM_ST, 0, MEM_I64, address, V_NONE, vala_int(p, 1), 0);
+        uint16_t finalize = vala_load_pointer(p, address, 8);
+        VExpr arg = vala_value(VP(TY_VOID), address);
+        call(p, OP_CALL_IND, finalize, VT(TY_VOID), &arg, 1, 1);
     }
-    if (record) {
+    vala_branch(p, OP_LABEL, V_NONE, end);
+    vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+    core->end_node = g_cf.node_count;
+}
+
+static void emit_finalizer(VParser *p, const VRecord *record) {
+    IPCore *core = &g_cf.cores[record->release_core];
+    p->core = core;
+    core->start_node = g_cf.node_count;
+    uint16_t address = vala_read_parameter(p, VP(TY_VOID));
+    uint32_t end = cf_new_label(vala_line(p));
+    if (record->compact) vala_branch(p, OP_BRZ, address, end);
+    for (;;) {
         if (record->destructor) {
-            if (!record->compact) {
-                /* The destructor can call other methods on the still-live instance. */
-                vala_node(p, OP_MEM_ST, 0, MEM_I64, address, V_NONE, vala_int(p, 1), 0);
-            }
             const VFunction *destructor = &p->unit->functions[record->destructor - 1];
             VExpr receiver = vala_value(VP(TY_VOID), address);
             call(p, OP_CORE_CALL, destructor->core, VT(TY_VOID), &receiver, 1, 1);
@@ -971,15 +1006,16 @@ static void emit_reference_helper(VParser *p, int id, const VRecord *record) {
             value.owned_reference = true;
             vala_discard(p, value);
         }
-        vala_free(p, address);
+        if (record->parent == V_NO_RECORD) break;
+        record = &p->unit->records[record->parent];
     }
-    vala_branch(p, OP_LABEL, V_NONE, end);
+    vala_free(p, address);
+    if (record->compact) vala_branch(p, OP_LABEL, V_NONE, end);
     vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
     core->end_node = g_cf.node_count;
 }
 
 void vala_emit_reference_helpers(VParser *p) {
-    if (p->unit->retain_core >= 0) emit_reference_helper(p, p->unit->retain_core, NULL);
     if (p->unit->closure_release_core >= 0) emit_closure_release(p, p->unit->closure_release_core);
     /* Releasing a record can discover a dependency on another record's release core. */
     bool progress;
@@ -988,8 +1024,10 @@ void vala_emit_reference_helpers(VParser *p) {
         for (uint16_t i = 0; i < p->unit->record_count; i++) {
             VRecord *record = &p->unit->records[i];
             if (record->release_core < 0 || g_cf.cores[record->release_core].end_node) continue;
-            emit_reference_helper(p, record->release_core, record);
+            emit_finalizer(p, record);
             progress = true;
         }
     } while (progress);
+    if (p->unit->retain_core >= 0) emit_reference_helper(p, p->unit->retain_core, true);
+    if (p->unit->release_core >= 0) emit_reference_helper(p, p->unit->release_core, false);
 }

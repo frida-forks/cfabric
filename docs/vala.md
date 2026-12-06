@@ -82,6 +82,12 @@ replace non-escaping fields with scalar registers. Plain classes have named
 or default constructors, heap allocation, and reference counting for fields,
 locals, and return values.
 
+Source classes can inherit fields and methods from other source classes.
+Derived constructors can call a base constructor with `base (...)` or
+`base.name (...)`. The default base constructor runs when the derived
+constructor omits the call. A base-class reference retains the full
+instance, and finalization runs the derived and base destructors in order.
+
 `[Compact]` classes have a native field layout without a reference count
 header. An owning local releases the instance at scope exit, while an
 `unowned` reference borrows it. Use `[Compact (opaque = true)]` for private
@@ -190,6 +196,6 @@ can interpolate scalars and strings using `$name` and `$(expression)`.
 Owning string locals and class fields release their contents when overwritten
 or destroyed. String array elements and struct fields use borrowed storage.
 
-Full upstream VAPI coverage, inheritance and GObject registration,
+Full upstream VAPI coverage, GObject registration for source classes,
 generic classes, implicit generic argument inference, and multidimensional
 arrays are outside the current subset.

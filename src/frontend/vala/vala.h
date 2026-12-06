@@ -63,8 +63,8 @@ typedef struct {
     VType type;
     uint32_t offset;
     uint32_t initializer;
-    uint16_t getter, setter;
-    bool private, managed_string;
+    uint16_t getter, setter, record;
+    bool private, protected, managed_string;
     bool property, readable, writable;
 } VField;
 
@@ -103,7 +103,7 @@ typedef struct {
     uint8_t count;
     uint16_t capture_count;
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
-    bool closure_context, modifies_receiver;
+    bool closure_context, modifies_receiver, protected;
 } VFunction;
 
 #define V_MAX_GENERIC_PARAMS 8
@@ -177,7 +177,7 @@ typedef struct {
     char namespaces[MAX_STRUCTS][CF_IDENT_SIZE];
     uint16_t namespace_count;
     uint16_t record_count, function_count, import_count, delegate_count;
-    int retain_core, closure_release_core;
+    int retain_core, release_core, closure_release_core;
     VCapture *captures;
     VSignalClosure *closures;
     size_t capture_count, capture_capacity;
@@ -264,6 +264,7 @@ VExpr vala_number(VParser *p, VToken token);
 VType vala_type(VParser *p, bool required);
 int vala_find_record(const VParser *p, CfStr space, CfStr name);
 VField *vala_field(VParser *p, uint16_t record, CfStr name);
+bool vala_can_access(VParser *p, uint16_t record, bool private, bool protected);
 VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor);
 VFunction *vala_specialize(VParser *p, CfStr space, CfStr name);
 VExpr vala_expr(VParser *p);
@@ -323,6 +324,10 @@ VExpr vala_call_binding(VParser *p, const VBinding *binding, VExpr *args, uint8_
 VExpr vala_binding_address(VParser *p, const VBinding *binding);
 VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
                          VExpr *args, uint8_t count);
+void vala_base_construct(VParser *p, uint16_t record, uint16_t receiver, CfStr name,
+                         VExpr *args, uint8_t count);
+void vala_chain_constructor(VParser *p);
+uint32_t vala_class_header(void);
 VExpr vala_construct(VParser *p, uint16_t record, const VFunction *constructor,
                      VExpr *args, uint8_t count);
 void vala_emit_reference_helpers(VParser *p);
