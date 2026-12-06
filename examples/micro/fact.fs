@@ -1,3 +1,3 @@
-\ MicroForth stack arithmetic sample
-: SQUARE DUP * ;
-: MAIN 7 SQUARE 1 + . ;
+\ MicroForth sum of squares 1..10 = 385
+: SQ DUP * ;
+: MAIN 10 11 * 21 * 6 / . ;

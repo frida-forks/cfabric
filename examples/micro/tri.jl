@@ -1,13 +1,12 @@
-function tri_sum(n)
+function sum_sq(n)
     acc = 0
     for i in 1:n
-        acc += i
+        acc += i * i
     end
     return acc
 end
 
 function main()
-    r = tri_sum(12)
-    println(r)
+    println(sum_sq(10))
     return 0
 end

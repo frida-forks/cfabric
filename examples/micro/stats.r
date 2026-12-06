@@ -1,13 +1,13 @@
-vec_sum <- function(n) {
+sum_sq <- function(n) {
     acc <- 0
     for (i in 1:n) {
-        acc <- acc + i * 2
+        acc <- acc + i * i
     }
     return(acc)
 }
 
 main <- function() {
-    r <- vec_sum(10)
+    r <- sum_sq(10)
     print(r)
     return(0)
 }

@@ -1,13 +1,13 @@
-function fir(n) {
+function sum_sq(n) {
     let acc = 0;
-    for (let i = 0; i < n; i++) {
-        acc += i * 3 + 1;
+    for (let i = 1; i <= n; i++) {
+        acc += i * i;
     }
     return acc;
 }
 
 function main() {
-    let r = fir(6);
+    let r = sum_sq(10);
     console.log(r);
     return 0;
 }

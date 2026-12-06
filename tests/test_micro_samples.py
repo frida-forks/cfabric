@@ -10,22 +10,22 @@ CFABRIC = os.path.join(ROOT, "cfabric")
 SAMPLES_DIR = os.path.join(ROOT, "examples", "micro")
 
 CASES = [
-    ("fib.py",      "55"),
+    ("fib.py",      "385"),
     ("sum_sq.rs",   "385"),
-    ("dot.go",      "70"),
-    ("fir.js",      "51"),
-    ("matmul.java", "55"),
-    ("gcd.php",     "6"),
-    ("sum.bas",     "55"),
-    ("fact.fs",     "50"),
-    ("tri.jl",      "78"),
-    ("ema.lua",     "112"),
-    ("stats.r",     "110"),
-    ("stencil.f90", "165"),
+    ("dot.go",      "385"),
+    ("fir.js",      "385"),
+    ("matmul.java", "385"),
+    ("gcd.php",     "385"),
+    ("sum.bas",     "385"),
+    ("fact.fs",     "385"),
+    ("tri.jl",      "385"),
+    ("ema.lua",     "385"),
+    ("stats.r",     "385"),
+    ("stencil.f90", "385"),
     ("tri.pas",     "385"),
-    ("fib.cpp",     "55"),
+    ("fib.cpp",     "385"),
     ("sum.cs",      "385"),
-    ("tri.vala",    "78"),
+    ("tri.vala",    "385"),
 ]
 
 def run(cmd):

@@ -1,11 +1,8 @@
 int main(void) {
-    auto a = 0;
-    auto b = 1;
-    for (int i = 0; i < 10; i++) {
-        auto c = a + b;
-        a = b;
-        b = c;
+    auto acc = 0;
+    for (int i = 1; i <= 10; i++) {
+        acc += i * i;
     }
-    std::cout << a << std::endl;
+    std::cout << acc << std::endl;
     return 0;
 }

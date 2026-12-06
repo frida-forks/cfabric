@@ -1,10 +1,10 @@
 SUB MAIN()
-    DIM total
+    DIM acc
     DIM i
-    total = 0
+    acc = 0
     FOR i = 1 TO 10
-        total = total + i
+        acc = acc + i * i
     NEXT i
-    PRINT total
+    PRINT acc
     RETURN 0
 END SUB

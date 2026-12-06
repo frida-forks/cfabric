@@ -1,15 +1,15 @@
 package main
 
-func dot(n int64) int64 {
+func sum_sq(n int64) int64 {
     acc := 0
-    for i := 0; i < n; i++ {
-        acc += (i + 1) * (i + 2)
+    for i := 1; i <= n; i++ {
+        acc += i * i
     }
     return acc
 }
 
 func main() int32 {
-    r := dot(5)
+    r := sum_sq(10)
     fmt.Println(r)
     return 0
 }
