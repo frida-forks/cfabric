@@ -1,0 +1,67 @@
+{
+  "target_fpga": "Lattice iCE40UP5K (nextpnr-ice40 --up5k)",
+  "tools": {
+    "verilator": true,
+    "yosys": true,
+    "nextpnr_ice40": true,
+    "symbiyosys": false
+  },
+  "kernels": {
+    "dsp_fir": {
+      "top_module": "main",
+      "verilog_bytes": 1930,
+      "verilator_lint_ok": true,
+      "yosys_ok": true,
+      "yosys_json_bytes": 400095,
+      "nextpnr_ok": false,
+      "luts_used": 8,
+      "luts_total": 5280,
+      "dsp_used": 0,
+      "dsp_total": 8,
+      "ram_used": 0,
+      "ram_total": 30
+    },
+    "bitwise_popcount": {
+      "top_module": "main",
+      "verilog_bytes": 3179,
+      "verilator_lint_ok": true,
+      "yosys_ok": true,
+      "yosys_json_bytes": 665683,
+      "nextpnr_ok": false,
+      "luts_used": 123,
+      "luts_total": 5280,
+      "dsp_used": 0,
+      "dsp_total": 8,
+      "ram_used": 0,
+      "ram_total": 30
+    },
+    "control_gcd": {
+      "top_module": "main",
+      "verilog_bytes": 2844,
+      "verilator_lint_ok": true,
+      "yosys_ok": true,
+      "yosys_json_bytes": 21744931,
+      "nextpnr_ok": false,
+      "luts_used": 5808,
+      "luts_total": 5280,
+      "dsp_used": 0,
+      "dsp_total": 8,
+      "ram_used": 0,
+      "ram_total": 30
+    },
+    "matrix_dot_2x2": {
+      "top_module": "main",
+      "verilog_bytes": 2674,
+      "verilator_lint_ok": true,
+      "yosys_ok": true,
+      "yosys_json_bytes": 400165,
+      "nextpnr_ok": false,
+      "luts_used": 8,
+      "luts_total": 5280,
+      "dsp_used": 0,
+      "dsp_total": 8,
+      "ram_used": 0,
+      "ram_total": 30
+    }
+  }
+}
