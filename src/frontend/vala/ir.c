@@ -196,6 +196,11 @@ VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
         value.type = type;
         return value;
     }
+    if (type.array && from.base == V_NULL) {
+        value.type = type;
+        value.length = vala_int(p, 0);
+        return value;
+    }
 
     if (explicit_cast && vala_types_equal(from, VT(TY_BOOL)) && vala_is_numeric(type))
         from = VT(TY_I32);
@@ -313,7 +318,8 @@ void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
         return;
     }
     bool delegate = vala_delegate_has_target(p, target.type);
-    if (target.managed_string || vala_owns_class(p, target.type) || (delegate && !target.type.unowned)) {
+    if (target.managed_string || target.managed_array || vala_owns_class(p, target.type) ||
+        (delegate && !target.type.unowned)) {
         source = vala_own(p, source);
         if (!initialize) {
             VExpr old = vala_rvalue(p, target);
@@ -378,7 +384,7 @@ static VExpr variadic_arg(VParser *p, VExpr arg) {
 static VExpr convert_argument(VParser *p, VExpr value, VType type) {
     /* A void* parameter borrows the address. The caller still releases the
      * original argument after the call, including an owned string temporary. */
-    if (vala_types_equal(type, VP(TY_VOID)) && vala_types_equal(value.type, VT(V_STRING)))
+    if (vala_types_equal(type, VP(TY_VOID)) && (vala_types_equal(value.type, VT(V_STRING)) || value.type.array))
         value.owned_reference = false;
     return vala_convert(p, value, type, false);
 }
@@ -665,7 +671,11 @@ static VExpr foreign_reference(VParser *p, VExpr value, bool retain) {
 VExpr vala_own(VParser *p, VExpr value) {
     value = vala_rvalue(p, value);
     if (value.owned_reference) return value;
-    if (vala_types_equal(value.type, VT(V_STRING))) {
+    if (value.type.array) {
+        VExpr copy = vala_new_array(p, value.type, value.length);
+        vala_copy_array(p, value.type, copy.wire, value.wire, value.length);
+        value = copy;
+    } else if (vala_types_equal(value.type, VT(V_STRING))) {
         const char *symbol = vala_posix_profile() ? "strdup" : "g_strdup";
         const VBinding strdup_fn = {.path = symbol, .symbol = symbol, .result = VT(V_STRING),
                                     .params = {VT(V_STRING)}, .count = 1,
@@ -698,6 +708,10 @@ VExpr vala_own(VParser *p, VExpr value) {
 
 void vala_discard(VParser *p, VExpr value) {
     if (!value.owned_reference) return;
+    if (value.type.array) {
+        vala_free(p, vala_rvalue(p, value).wire);
+        return;
+    }
     if (vala_types_equal(value.type, VT(V_STRING))) {
         value = vala_value(VP(TY_VOID), vala_rvalue(p, value).wire);
         const char *symbol = vala_posix_profile() ? "free" : "g_free";
@@ -728,14 +742,45 @@ void vala_discard(VParser *p, VExpr value) {
     call(p, OP_CORE_CALL, record->release_core, VT(TY_VOID), &arg, 1, 1);
 }
 
-uint16_t vala_allocate(VParser *p, uint32_t size) {
+static uint16_t allocate(VParser *p, uint16_t bytes) {
     VType size_type = VT(cf_ptr_size() == 4 ? TY_U32 : TY_U64);
-    VExpr sizes[] = {vala_value(size_type, vala_int(p, 1)), vala_value(size_type, vala_int(p, size))};
+    VExpr sizes[] = {vala_value(size_type, vala_int(p, 1)), vala_value(size_type, bytes)};
     VBinding calloc_fn = {.path = "calloc", .symbol = "calloc", .result = VP(TY_VOID),
                           .params = {size_type, size_type}, .count = 2};
     uint16_t address = vala_call_binding(p, &calloc_fn, sizes, 2).wire;
     vala_abort_unless(p, address);
     return address;
+}
+
+uint16_t vala_allocate(VParser *p, uint32_t size) {
+    return allocate(p, vala_int(p, size));
+}
+
+static uint16_t array_bytes(VParser *p, VType type, uint16_t length) {
+    type.array = false;
+    return vala_op(p, OP_MUL, length, vala_int(p, vala_size(p, type)));
+}
+
+VExpr vala_new_array(VParser *p, VType type, uint16_t length) {
+    uint16_t bytes = array_bytes(p, type, length);
+    uint16_t max = vala_int(p, cf_ptr_size() == 4 ? UINT32_MAX - 1 : INT64_MAX);
+    vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LS, bytes, max, V_NONE, 0));
+    VExpr result = vala_value(type, allocate(p, vala_op(p, OP_ADD, bytes, vala_int(p, 1))));
+    result.length = length;
+    result.owned_reference = true;
+    return result;
+}
+
+void vala_copy_array(VParser *p, VType type, uint16_t dst, uint16_t src, uint16_t length) {
+    VType size_type = VT(cf_ptr_size() == 4 ? TY_U32 : TY_U64);
+    VBinding copy = {.path = "memcpy", .symbol = "memcpy", .result = VP(TY_VOID),
+                     .params = {VP(TY_VOID), VP(TY_VOID), size_type}, .count = 3};
+    VExpr args[] = {vala_value(VP(TY_VOID), dst), vala_value(VP(TY_VOID), src),
+                    vala_value(size_type, array_bytes(p, type, length))};
+    uint32_t done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, length, done);
+    vala_call_binding(p, &copy, args, 3);
+    vala_branch(p, OP_LABEL, V_NONE, done);
 }
 
 void vala_free(VParser *p, uint16_t pointer) {

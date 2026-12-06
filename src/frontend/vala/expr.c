@@ -101,6 +101,10 @@ static VExpr indexed(VParser *p, VExpr value) {
         result = vala_rvalue(p, result);
         vala_discard(p, value);
     }
+    if (value.type.array && value.owned_reference) {
+        result = vala_rvalue(p, result);
+        vala_discard(p, value);
+    }
     return result;
 }
 
@@ -110,8 +114,11 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     if (!arrow && vala_kind(p) != '(' && vala_collection_property(p, receiver, name, &property))
         return property;
     if (cf_str_eq(name, CF_STR_LIT("length")) && !arrow) {
-        if (receiver.type.array)
-            return vala_value(VT(TY_I32), vala_rvalue(p, receiver).length);
+        if (receiver.type.array) {
+            receiver = vala_rvalue(p, receiver);
+            vala_discard(p, receiver);
+            return vala_value(VT(TY_I32), receiver.length);
+        }
         if (vala_types_equal(receiver.type, VT(V_STRING))) {
             const VBinding *fn = vala_binding(CF_STR_LIT("Posix.strlen"), false);
             return vala_convert(p, vala_call_binding(p, fn, &receiver, 1), VT(TY_I32), true);
@@ -304,20 +311,29 @@ static VExpr primary(VParser *p) {
                 vala_types_equal(type, VT(TY_VOID)))
                 cf_die(vala_line(p), "Vala: array construction requires scalar elements");
             int line = vala_line(p);
-            VConstant size = vala_constant_expression(p, VT(UINT16_MAX));
+            VExpr size = vala_rvalue(p, vala_expr(p));
             vala_expect(p, ']', "']'");
-            int64_t count = size.bits;
-            uint64_t bytes = (uint64_t)count * vala_size(p, type);
-            if (!vala_is_numeric(size.type) || vala_flags(size.type) ||
-                count < 0 || count > INT32_MAX || bytes > INT32_MAX)
+            if (!vala_is_numeric(size.type) || vala_flags(size.type))
                 cf_die(line, "Vala: invalid array size");
-            uint32_t align = vala_align(p, type);
-            uint16_t storage = vala_stack(p, bytes ? (uint32_t)bytes : align, align);
-            vala_copy(p, storage, V_NONE, (uint32_t)bytes, align);
+            const Node *node = &g_cf.nodes[size.wire];
+            if (node->op == OP_CONST) {
+                int64_t count = g_cf.consts[node->imm];
+                uint64_t bytes = (uint64_t)count * vala_size(p, type);
+                if (count < 0 || count > INT32_MAX || bytes > INT32_MAX)
+                    cf_die(line, "Vala: invalid array size");
+                uint32_t align = vala_align(p, type);
+                uint16_t storage = vala_stack(p, bytes ? (uint32_t)bytes : align, align);
+                vala_copy(p, storage, V_NONE, (uint32_t)bytes, align);
+                type.array = true;
+                VExpr array = vala_value(type, storage);
+                array.length = size.wire;
+                array.stack_array = true;
+                return array;
+            }
+            vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LS, size.wire,
+                                          vala_int(p, INT32_MAX), V_NONE, 0));
             type.array = true;
-            VExpr array = vala_value(type, storage);
-            array.length = vala_int(p, count);
-            return array;
+            return vala_new_array(p, type, size.wire);
         }
         if (!vala_is_class(p, type) && !vala_is_struct(p, type))
             cf_die(token.line, "Vala: 'new' requires a class or struct type");
@@ -503,9 +519,10 @@ static VExpr concatenate_strings(VParser *p, VExpr left, VExpr right) {
     const VBinding *malloc_fn = vala_binding(CF_STR_LIT("Posix.malloc"), true);
     VExpr dest = vala_call_binding(p, malloc_fn, &length, 1);
     vala_abort_unless(p, dest.wire);
-    static const VBinding copy = {
+    VType size_type = VT(cf_ptr_size() == 4 ? TY_U32 : TY_U64);
+    const VBinding copy = {
         .path = "memcpy", .symbol = "memcpy", .result = {.base = TY_VOID, .stars = 1},
-        .params = {{.base = TY_VOID, .stars = 1}, {.base = TY_VOID, .stars = 1}, {.base = TY_U64}},
+        .params = {{.base = TY_VOID, .stars = 1}, {.base = TY_VOID, .stars = 1}, size_type},
         .count = 3,
     };
     VExpr args[] = {dest, a, an};

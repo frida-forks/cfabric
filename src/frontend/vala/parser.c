@@ -146,7 +146,7 @@ VType vala_type(VParser *p, bool required) {
             cf_die(vala_line(p), "Vala: nullable value types require boxing");
         p->pos++;
     }
-    if (unowned && base != V_STRING && !vala_is_class(p, type) && !vala_is_delegate(type) && required)
+    if (unowned && !type.array && base != V_STRING && !vala_is_class(p, type) && !vala_is_delegate(type) && required)
         cf_die(vala_line(p), "Vala: 'unowned' requires a reference type");
     type.unowned = unowned;
     return type;
@@ -689,6 +689,7 @@ static VExpr array_initializer(VParser *p, VType type) {
     vala_expect(p, '}', "'}' after array initializer");
     VExpr value = vala_value(type, address);
     value.length = vala_int(p, count);
+    value.stack_array = true;
     return value;
 }
 
@@ -726,12 +727,17 @@ static void find_captured_names(VParser *p, const VToken *lambda) {
 static void find_address_taken(VParser *p) {
     memset(p->address_taken, 0, sizeof(p->address_taken));
     memset(p->captured_names, 0, sizeof(p->captured_names));
+    memset(p->array_assignments, 0, sizeof(p->array_assignments));
     unsigned depth = 1;
     const VToken *token = p->unit->tokens + p->pos + 1;
     for (; depth; token++) {
         if (token->kind == '{') depth++;
         if (token->kind == '}') depth--;
         if (token->kind == V_LAMBDA) find_captured_names(p, token);
+        if (token->kind == V_ID && (token[1].kind == '=' || token[1].kind == V_ADD_EQ)) {
+            uint8_t *count = &p->array_assignments[cf_str_hash(token->text) & 255u];
+            if (*count < 2) (*count)++;
+        }
         if (token[1].kind != V_ID) continue;
         bool address = token->kind == '&';
         if (address) {
@@ -782,6 +788,8 @@ static bool declaration(VParser *p) {
         if (vala_types_equal(type, VT(TY_VOID)) || type.base == V_NULL)
             cf_die(vala_line(p), "Vala: cannot declare a local with this type");
         VExpr target = {.type = type, .length = V_NONE, .managed_string = vala_owns_string(type)};
+        target.managed_array = type.array && !type.unowned &&
+                               (!init.stack_array || p->array_assignments[cf_str_hash(name) & 255u] > 1);
         if (vala_is_struct(p, type)) {
             target.place = V_MEMORY;
             if (init.temporary_record && vala_types_equal(type, init.type)) {
@@ -803,7 +811,7 @@ static bool declaration(VParser *p) {
             else if (vala_delegate_has_target(p, type)) target.length = vala_slot(p, VP(TY_VOID));
         }
         vala_assign(p, target, init, true);
-        local(p, name, target, target.managed_string || vala_owns_class(p, type) ||
+        local(p, name, target, target.managed_string || target.managed_array || vala_owns_class(p, type) ||
               (vala_delegate_has_target(p, type) && !type.unowned))->owns_box = target.boxed;
         if (inferred) break;
     } while (vala_take(p, ','));
@@ -941,13 +949,15 @@ static void foreach_statement(VParser *p) {
     if (inferred) type = element;
     /* Capture the array once and reload its data and length on each iteration. */
     VExpr iterable = {.type = array.type, .place = V_SLOT,
-                      .wire = vala_slot(p, array.type), .length = vala_slot(p, VT(TY_I32))};
+                      .wire = vala_slot(p, array.type), .length = vala_slot(p, VT(TY_I32)),
+                      .managed_array = array.owned_reference};
     vala_assign(p, iterable, array, true);
     VExpr index = {.type = VT(TY_I32), .place = V_SLOT, .wire = vala_slot(p, VT(TY_I32))};
     VExpr item = {.type = type, .place = V_SLOT, .wire = vala_slot(p, type),
                   .managed_string = vala_owns_string(type)};
     uint16_t before = p->local_count, outer = p->scope;
     p->scope = before;
+    if (iterable.managed_array) local(p, (CfStr){0}, iterable, true);
     local(p, name, item, item.managed_string);
     if (item.managed_string)
         vala_assign(p, item, vala_value(type, vala_int(p, 0)), true);

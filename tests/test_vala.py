@@ -39,6 +39,21 @@ int main (string[] args) {
 }
 """
 
+DYNAMIC_ARRAYS = r"""
+int main (string[] args) {
+    int[] original = new int[args.length + 2];
+    original[1] = 7;
+    int[] copied = original;
+    copied[1] = 9;
+    original = new int[5];
+    int[] literal = {1, 2};
+    int[] other = literal;
+    other[0] = 8;
+    return copied[1] == 9 && original[1] == 0 && literal[0] == 1 &&
+           original.length == 5 && copied.length == args.length + 2 ? 42 : 1;
+}
+"""
+
 STRING_FORMAT = r"""
 class Message {
     public string text = "start";
@@ -557,6 +572,8 @@ def main():
         constants_output = "board size=13 first=1 factor=5.0 match=1\n"
         expect(run(*posix_cli, numeric, "direct"), "49 32 3 4 direct\n")
         expect(run(*posix_cli, "--lang=vala", "-e", NUMERIC), "49 32 3 4 none\n")
+        dynamic = fixture(directory, "dynamic.vala", DYNAMIC_ARRAYS)
+        expect(run(*posix_cli, dynamic, "argument"), code=42)
         expect(run(*posix_cli, formatting), formatted_output)
         expect(run(*posix_cli, formatting, env={**os.environ, "CF_NO_OPT": "1"}), formatted_output)
         concat = fixture(directory, "concat.vala", CONCAT)

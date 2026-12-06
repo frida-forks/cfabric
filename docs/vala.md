@@ -28,6 +28,10 @@ Declare numeric, boolean, and string constants with `const` inside a function,
 at file or namespace scope, or on a struct or class. The frontend evaluates
 initializers during compilation. Constants can reference other constants and
 provide an array size, such as `new int[ROWS * COLUMNS]`.
+Scalar arrays also accept runtime lengths. A local initialized with a
+literal or immediate length can use a stack buffer when its binding is
+stable. Dynamically allocated local arrays own their storage, and assigning
+an existing array to another owning variable copies its elements.
 
 Enums support scoped member names, explicit values, casts to and from
 integers, and comparisons between values of the same type. A `[Flags]`

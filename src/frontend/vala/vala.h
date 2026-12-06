@@ -174,6 +174,7 @@ typedef struct {
     bool managed_string;  /* owning string storage or a borrow from it */
     bool temporary_record, read_only, constant, boxed;
     bool subscript_owner, subscript_key_owner;
+    bool stack_array, managed_array;
 } VExpr;
 
 typedef struct {
@@ -205,6 +206,7 @@ typedef struct {
     const VLoop *loop;
     uint64_t address_taken[16];
     uint64_t captured_names[16];
+    uint8_t array_assignments[256];
     VType expected;
     bool constant_context, binding_source;
 } VParser;
@@ -277,6 +279,8 @@ VExpr vala_ref_sink(VParser *p, VExpr object);
 uint16_t vala_allocate(VParser *p, uint32_t size);
 void vala_free(VParser *p, uint16_t pointer);
 void vala_abort_unless(VParser *p, uint16_t condition);
+VExpr vala_new_array(VParser *p, VType type, uint16_t length);
+void vala_copy_array(VParser *p, VType type, uint16_t dst, uint16_t src, uint16_t length);
 uint16_t vala_read_parameter(VParser *p, VType type);
 uint16_t vala_native_core(VParser *p, const char *name, uint8_t count);
 
