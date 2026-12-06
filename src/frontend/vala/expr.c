@@ -697,7 +697,8 @@ static VExpr binary(VParser *p, int op, VExpr left, VExpr right) {
         !vala_is_struct(p, left.type) && !vala_is_struct(p, right.type) &&
         (vala_types_equal(left.type, right.type) ||
          (vala_is_pointer(left.type) && vala_is_pointer(right.type) &&
-          (left.type.base == V_NULL || right.type.base == V_NULL)))) {
+          (left.type.base == V_NULL || right.type.base == V_NULL ||
+           vala_is_subtype(p, left.type, right.type) || vala_is_subtype(p, right.type, left.type))))) {
         VExpr result = compare(p, left.wire, right.wire, op == V_EQ ? CC_EQ : CC_NE, 0);
         if (vala_delegate_has_target(p, left.type) || vala_delegate_has_target(p, right.type)) {
             uint16_t left_target = left.length == V_NONE ? vala_int(p, 0) : left.length;
@@ -829,6 +830,19 @@ static VExpr expression(VParser *p, int minimum) {
     VExpr left = unary(p);
     while (vala_kind(p) <= V_DOTS) {
         int op = vala_kind(p);
+        bool is = vala_at_word(p, CF_STR_LIT("is"));
+        bool as = vala_at_word(p, CF_STR_LIT("as"));
+        if ((is || as) && minimum <= 10) {
+            p->pos++;
+            VType target = vala_type(p, true);
+            if (as) left = vala_safe_cast(p, left, target);
+            else {
+                uint16_t match = vala_type_test(p, left, target);
+                vala_discard(p, left);
+                left = vala_value(VT(TY_BOOL), match);
+            }
+            continue;
+        }
         if (op == '?' && minimum <= 2) {
             p->pos++;
             left = conditional(p, left);

@@ -164,6 +164,7 @@ void vala_resolve_dispatch(VParser *p) {
 static uint8_t pointer_memory(void) { return cf_ptr_size() == 4 ? MEM_U32 : MEM_I64; }
 
 static uint32_t class_storage(VParser *p, uint32_t size) {
+    size = (size + cf_ptr_size() - 1) & ~(cf_ptr_size() - 1u);
     if (g_cf.global_count == MAX_GLOBALS || size > DATA_ARENA_SIZE - g_cf.data_used)
         cf_die(vala_line(p), "Vala: class dispatch storage limit exceeded");
     uint32_t offset = g_cf.data_used;
@@ -173,6 +174,65 @@ static uint32_t class_storage(VParser *p, uint32_t size) {
     snprintf(global->name, sizeof(global->name), "__cf_vala_class_%u", g_cf.global_count);
     g_cf.data_used += size;
     return offset;
+}
+
+static uint16_t type_test_table(VParser *p, uint16_t id) {
+    VRecord *record = &p->unit->records[id];
+    if (!record->type_test_table) {
+        uint32_t offset = class_storage(p, p->unit->record_count);
+        record->type_test_table = offset + 1;
+        for (uint16_t type = 0; type < p->unit->record_count; type++) {
+            if (vala_record_is_a(p, type, id))
+                cf_record_global_initializer((GlobalInit){offset + type, MEM_U8, INIT_VALUE, 0, 1});
+        }
+    }
+    return vala_node(p, OP_GLOB_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, record->type_test_table - 1);
+}
+
+uint16_t vala_type_test(VParser *p, VExpr value, VType target) {
+    if (!vala_is_class(p, target) || vala_is_compact(p, target) ||
+        (value.type.base != V_NULL && (!vala_is_class(p, value.type) || vala_is_compact(p, value.type))))
+        cf_die(vala_line(p), "Vala: runtime type checks require non-compact classes or interfaces");
+    value = vala_rvalue(p, value);
+    if (value.type.base == V_NULL) return vala_int(p, 0);
+    if (vala_is_subtype(p, value.type, target))
+        return vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE, value.wire, vala_int(p, 0), V_NONE, 0);
+    bool foreign = vala_is_foreign(p, value.type);
+    if (foreign != vala_is_foreign(p, target)) return vala_int(p, 0);
+    if (foreign) {
+        const VBinding check = {.path = "is", .symbol = "g_type_check_instance_is_a", .result = VT(TY_BOOL),
+            .params = {VP(TY_VOID), vala_gtype()}, .count = 2, .flags = V_BIND_GOBJECT};
+        VExpr args[] = {vala_value(VP(TY_VOID), value.wire), vala_typeof(p, target)};
+        return vala_call_binding(p, &check, args, 2).wire;
+    }
+
+    VExpr flag = {.type = VT(TY_BOOL), .place = V_SLOT, .wire = vala_slot(p, VT(TY_BOOL))};
+    vala_assign(p, flag, vala_value(flag.type, vala_int(p, 0)), true);
+    uint32_t done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, value.wire, done);
+    uint16_t descriptor = vala_load_pointer(p, value.wire, 8);
+    uint16_t type = vala_load_pointer(p, descriptor, cf_ptr_size());
+    uint16_t table = type_test_table(p, target.base - TY_STRUCT_BASE);
+    uint16_t match = vala_node(p, OP_MEM_LD, FLAG_PURE | FLAG_BOOL, MEM_U8,
+                              vala_op(p, OP_ADD, table, type), V_NONE, V_NONE, 0);
+    vala_assign(p, flag, vala_value(flag.type, match), true);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    return vala_rvalue(p, flag).wire;
+}
+
+VExpr vala_safe_cast(VParser *p, VExpr value, VType target) {
+    value = vala_rvalue(p, value);
+    uint16_t matches = vala_type_test(p, value, target);
+    if (value.owned_reference) {
+        uint32_t keep = cf_new_label(vala_line(p));
+        vala_branch(p, OP_BRNZ, matches, keep);
+        vala_discard(p, value);
+        vala_branch(p, OP_LABEL, V_NONE, keep);
+    }
+    VExpr result = vala_value(target, vala_node(p, OP_MUX, FLAG_PURE, 0,
+                                              value.wire, vala_int(p, 0), matches, 0));
+    result.owned_reference = value.owned_reference;
+    return result;
 }
 
 uint16_t vala_class_table(VParser *p, uint16_t id) {
@@ -225,7 +285,7 @@ void vala_emit_dispatch_tables(VParser *p) {
         uint16_t address = vala_node(p, OP_GLOB_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, init->data_off);
         uint16_t value = init->sym_kind == INIT_CORE ?
             vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, init->sym_id) : vala_int(p, init->val);
-        vala_store_pointer(p, address, 0, value);
+        vala_node(p, OP_MEM_ST, 0, init->mem_kind, address, V_NONE, value, 0);
     }
     vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
     core->end_node = g_cf.node_count;

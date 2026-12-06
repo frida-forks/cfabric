@@ -158,6 +158,27 @@ int main () {
 }
 """
 
+TYPE_CASTS = r"""
+class Identity {}
+interface Numbered : Identity { public abstract int number (); }
+class Present : Identity, Numbered { public int number () { return 42; } }
+class Missing : Identity { ~Missing () { print ("disposed\n"); } }
+
+Identity make () { return new Present (); }
+Identity miss () { return new Missing (); }
+
+int main () {
+    var instance = make ();
+    var as_interface = instance as Numbered;
+    var as_class = as_interface as Present;
+    if (!(instance is Present) || !(instance is Numbered) || instance is Missing) return 1;
+    if (as_interface == null || as_class == null || (miss () as Present) != null) return 2;
+    Identity empty = null;
+    if (empty is Present || (empty as Numbered) != null) return 3;
+    return as_class.number ();
+}
+"""
+
 DYNAMIC_ARRAYS = r"""
 int main (string[] args) {
     int[] original = new int[args.length + 2];
@@ -827,6 +848,9 @@ def main():
         interfaces = fixture(directory, "interfaces.vala", INTERFACES)
         expect(run(*posix_cli, interfaces), code=42)
         expect(run(*posix_cli, interfaces, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
+        casts = fixture(directory, "casts.vala", TYPE_CASTS)
+        expect(run(*posix_cli, casts), "disposed\n", code=42)
+        expect(run(*posix_cli, casts, env={**os.environ, "CF_NO_OPT": "1"}), "disposed\n", code=42)
         compact = fixture(directory, "compact.vala", COMPACT)
         expect(run(*posix_cli, compact), code=42)
         destructors = fixture(directory, "destructors.vala", DESTRUCTORS)
@@ -941,6 +965,8 @@ def main():
             expect(run(exe), code=42)
             expect(run(*posix_cli, "-o", exe, interfaces))
             expect(run(exe), code=42)
+            expect(run(*posix_cli, "-o", exe, casts))
+            expect(run(exe), "disposed\n", code=42)
             expect(run(*posix_cli, "-o", exe, compact))
             expect(run(exe), code=42)
             expect(run(*posix_cli, "-o", exe, closures))
@@ -1006,6 +1032,13 @@ def main():
                 expect(run(CFABRIC, "--pkg", "gee-0.8", "-o", exe, gee))
                 expect(run(exe), "one 42 1 1\n")
         if pkg_config and run(pkg_config, "--exists", "gio-2.0").returncode == 0:
+            foreign_cast = fixture(directory, "native_cast.vala", """
+                int main () {
+                    GLib.Object object = new GLib.Application ("org.cfabric.Cast", 0);
+                    return object is GLib.Application && (object as GLib.Application) != null ? 42 : 1;
+                }
+            """)
+            expect(run(CFABRIC, "--pkg", "gio-2.0", foreign_cast), code=42)
             gio = fixture(directory, "gio.vala", GIO_SIGNAL)
             shims = directory / "bin"
             shims.mkdir()

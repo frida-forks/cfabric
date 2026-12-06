@@ -203,6 +203,11 @@ VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
         value.type = type;
         return value;
     }
+    if (explicit_cast && vala_is_class(p, from) && vala_is_class(p, type) &&
+        !vala_is_compact(p, from) && !vala_is_compact(p, type) &&
+        (vala_is_subtype(p, type, from) || p->unit->records[from.base - TY_STRUCT_BASE].interface ||
+         p->unit->records[type.base - TY_STRUCT_BASE].interface))
+        return vala_safe_cast(p, value, type);
     if (type.array && from.base == V_NULL) {
         value.type = type;
         value.length = vala_int(p, 0);

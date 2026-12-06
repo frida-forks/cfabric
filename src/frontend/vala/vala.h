@@ -74,7 +74,7 @@ enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_LIST, V_CO
 typedef struct {
     CfStr name, space;
     CfStr cprefix, ref_function, unref_function, dup_function, free_function;
-    uint32_t first_field, field_count, size, align, dispatch_table, first_interface;
+    uint32_t first_field, field_count, size, align, dispatch_table, first_interface, type_test_table;
     int release_core;
     uint16_t parent, destructor, virtual_count, interface_count;
     const char *void_signal, *type_function;
@@ -336,6 +336,8 @@ uint32_t vala_class_header(void);
 void vala_resolve_dispatch(VParser *p);
 uint16_t vala_class_table(VParser *p, uint16_t record);
 uint16_t vala_virtual_target(VParser *p, const VFunction *function, uint16_t receiver);
+uint16_t vala_type_test(VParser *p, VExpr value, VType target);
+VExpr vala_safe_cast(VParser *p, VExpr value, VType target);
 void vala_emit_dispatch_tables(VParser *p);
 VExpr vala_construct(VParser *p, uint16_t record, const VFunction *constructor,
                      VExpr *args, uint8_t count);

@@ -94,6 +94,8 @@ Interfaces can require a source base class and other interfaces. Source
 classes can implement abstract and virtual interface methods, either by
 name or with an interface-qualified implementation. Interface references
 retain the instance and dispatch to the correct implementation.
+`is` tests the runtime class or interface and `as` returns the typed reference
+or null. These operators work on source classes and imported GObject types.
 
 `[Compact]` classes have a native field layout without a reference count
 header. An owning local releases the instance at scope exit, while an
