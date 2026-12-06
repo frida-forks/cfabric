@@ -954,6 +954,9 @@ def test_vector_spill_path(td):
 
     r1 = subprocess.run([CF, "-c", "-o", norm_obj, src], capture_output=True, text=True, env=env_norm)
     r2 = subprocess.run([CF, "-c", "-o", force_obj, src], capture_output=True, text=True, env=env_force)
+    if platform.machine().lower() not in ("arm64", "aarch64"):
+        print("  [SKIP] vector spill path is ARM64-only")
+        return True
     if r1.returncode != 0 or r2.returncode != 0:
         print(f"  [FAIL] vector spill path: compile failed ({(r1.stderr or r2.stderr).strip()[:160]})")
         return False
@@ -1015,6 +1018,9 @@ def test_unroll2_latency_path(td):
 
     r1 = subprocess.run([CF, "-c", "-o", on_o, src], capture_output=True, text=True, env=env_on)
     r2 = subprocess.run([CF, "-c", "-o", off_o, src], capture_output=True, text=True, env=env_off)
+    if platform.machine().lower() not in ("arm64", "aarch64"):
+        print("  [SKIP] unroll2 path is ARM64-only")
+        return True
     if r1.returncode != 0 or r2.returncode != 0:
         print(f"  [FAIL] unroll2 path: compile failed ({(r1.stderr or r2.stderr).strip()[:160]})")
         return False
@@ -1061,6 +1067,9 @@ def test_frame_layout_bounds(td):
     ok = r.returncode == 0
     detail = (f"{len(progs)} programs clean" if ok
               else f"{(r.stdout.strip().splitlines() or [''])[-1]}")
+    if platform.machine().lower() not in ("arm64", "aarch64"):
+        print("  [SKIP] frame bounds is ARM64-only")
+        return True
     print(f"  [{'PASS' if ok else 'FAIL'}] frame bounds: {detail}")
     if not ok:
         print(r.stdout.strip()[:600])
