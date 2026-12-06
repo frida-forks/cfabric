@@ -29,6 +29,18 @@ static bool lists_interface(VParser *p, const VRecord *record, uint16_t iface) {
     return false;
 }
 
+static VFunction *matching_member(VParser *p, uint16_t record, const VFunction *method, bool interfaces) {
+    if (!method->property_accessor) {
+        return interfaces ? vala_function(p, record, (CfStr){0}, method->name, false) :
+                            vala_class_function(p, record, method->name);
+    }
+    const VField *field = interfaces ? vala_field(p, record, method->name) :
+                                      vala_class_field(p, record, method->name);
+    if (!field) return NULL;
+    uint16_t accessor = method->setter ? field->setter : field->getter;
+    return accessor ? &p->unit->functions[accessor - 1] : NULL;
+}
+
 bool vala_record_is_a(VParser *p, uint16_t record, uint16_t parent) {
     while (record != V_NO_RECORD) {
         if (record == parent) return true;
@@ -60,22 +72,23 @@ const VFunction *vala_interface_implementation(VParser *p, uint16_t id, const VF
     while (!lists_interface(p, &p->unit->records[owner], method->record))
         owner = p->unit->records[owner].parent;
     VFunction *impl = named_implementation(p, owner, method);
-    if (!impl) impl = vala_class_function(p, owner, method->name);
+    if (!impl) impl = matching_member(p, owner, method, false);
     if (!impl || !impl->receiver || impl->private || impl->protected) return method;
     if (!same_signature(p, impl, method))
         cf_die(vala_line(p), "Vala: incompatible implementation of '%.*s'", CF_STR_FMT(method->name));
     return impl->virtual_slot ? virtual_implementation(p, id, impl->virtual_slot) : impl;
 }
 
-static VFunction *overridden_interface_method(VParser *p, uint16_t id, CfStr name) {
+static VFunction *overridden_interface_method(VParser *p, uint16_t id, const VFunction *candidate) {
     VFunction *found = NULL;
     for (; id != V_NO_RECORD; id = p->unit->records[id].parent) {
         const VRecord *record = &p->unit->records[id];
         for (uint16_t i = 0; i < record->interface_count; i++) {
             uint16_t iface = p->unit->interfaces[record->first_interface + i].record;
-            VFunction *method = vala_function(p, iface, (CfStr){0}, name, false);
+            VFunction *method = matching_member(p, iface, candidate, true);
             if (!method || !method->virtual_slot || !p->unit->records[method->record].interface) continue;
-            if (found && found != method) cf_die(vala_line(p), "Vala: ambiguous override '%.*s'", CF_STR_FMT(name));
+            if (found && found != method)
+                cf_die(vala_line(p), "Vala: ambiguous override '%.*s'", CF_STR_FMT(candidate->name));
             found = method;
         }
     }
@@ -142,8 +155,8 @@ static void resolve_class(VParser *p, uint16_t id) {
         VFunction *method = &p->unit->functions[i];
         if (method->record != id) continue;
         if (method->override) {
-            VFunction *base = vala_class_function(p, parent, method->name);
-            if (!base) base = overridden_interface_method(p, id, method->name);
+            VFunction *base = matching_member(p, parent, method, false);
+            if (!base) base = overridden_interface_method(p, id, method);
             if (!base || !base->virtual_slot)
                 cf_die(vala_line(p), "Vala: no virtual method to override for '%.*s'", CF_STR_FMT(method->name));
             if (!same_signature(p, method, base) || method->protected != base->protected)

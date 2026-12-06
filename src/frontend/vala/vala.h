@@ -65,7 +65,7 @@ typedef struct {
     uint32_t initializer;
     uint16_t getter, setter, record;
     bool private, protected, managed_string, private_storage;
-    bool property, readable, writable;
+    bool property, readable, writable, storage;
 } VField;
 
 enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_LIST, V_COLLECTION_SLIST,
@@ -102,12 +102,13 @@ typedef struct {
 typedef struct {
     CfStr name, space;
     VType result;
-    uint32_t params, body, captures, specialization, interface_table;
+    uint32_t params, body, captures, specialization, interface_table, accessor_field;
     uint16_t record, core, virtual_slot, interface_implementation, interface_thunk;
     uint8_t count;
     uint16_t capture_count;
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
     bool closure_context, modifies_receiver, protected, virtual_decl, abstract, override;
+    bool property_accessor, setter, automatic_accessor;
 } VFunction;
 
 #define V_MAX_GENERIC_PARAMS 8
@@ -275,6 +276,7 @@ VExpr vala_number(VParser *p, VToken token);
 VType vala_type(VParser *p, bool required);
 int vala_find_record(const VParser *p, CfStr space, CfStr name);
 VField *vala_field(VParser *p, uint16_t record, CfStr name);
+VField *vala_class_field(VParser *p, uint16_t record, CfStr name);
 bool vala_can_access(VParser *p, uint16_t record, bool private, bool protected);
 VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor);
 VFunction *vala_class_function(VParser *p, uint16_t record, CfStr name);
@@ -397,6 +399,7 @@ uint16_t vala_op(VParser *p, uint8_t op, uint16_t a, uint16_t b);
 uint16_t vala_slot(VParser *p, VType type);
 uint16_t vala_stack(VParser *p, uint32_t size, uint32_t alignment);
 VExpr vala_member(VParser *p, const VField *field, uint16_t receiver);
+VExpr vala_field_storage(VParser *p, const VField *field, uint16_t receiver);
 void vala_copy(VParser *p, uint16_t dest, uint16_t source, uint32_t size, uint32_t alignment);
 void vala_branch(VParser *p, uint8_t op, uint16_t condition, uint32_t label);
 

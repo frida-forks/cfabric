@@ -341,6 +341,39 @@ int verify_fundamental(GType base_type, GType reader_type, EntryBase *object) {
 }
 """
 
+INTERFACE_PROPERTIES = """
+#if GOBJECT
+abstract class PropertyBase : GLib.Object {
+#else
+abstract class PropertyBase {
+#endif
+    public abstract int amount { get; set; }
+    public virtual int bias { get { return 1; } }
+}
+
+interface Measurable : PropertyBase {
+    public abstract int amount { get; set; }
+    public int doubled { get { return amount * 2; } }
+}
+
+class FirstMeasurement : PropertyBase, Measurable {
+    public override int amount { get; set; default = 5; }
+    public override int bias { get { return base.bias + 1; } }
+}
+
+class SecondMeasurement : FirstMeasurement {
+    public override int bias { get { return base.bias + 2; } }
+}
+
+int main () {
+    PropertyBase base_value = new SecondMeasurement ();
+    var measure = base_value as Measurable;
+    if (measure == null || measure.amount != 5) return 1;
+    measure.amount = 19;
+    return measure.doubled + base_value.bias;
+}
+"""
+
 DYNAMIC_ARRAYS = r"""
 int main (string[] args) {
     int[] original = new int[args.length + 2];
@@ -1029,6 +1062,9 @@ def main():
         casts = fixture(directory, "casts.vala", TYPE_CASTS)
         expect(run(*posix_cli, casts), "disposed\n", code=42)
         expect(run(*posix_cli, casts, env={**os.environ, "CF_NO_OPT": "1"}), "disposed\n", code=42)
+        interface_properties = fixture(directory, "interface_properties.vala", INTERFACE_PROPERTIES)
+        expect(run(*posix_cli, interface_properties), code=42)
+        expect(run(*posix_cli, interface_properties, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
         compact = fixture(directory, "compact.vala", COMPACT)
         expect(run(*posix_cli, compact), code=42)
         destructors = fixture(directory, "destructors.vala", DESTRUCTORS)
@@ -1145,6 +1181,8 @@ def main():
             expect(run(exe), code=42)
             expect(run(*posix_cli, "-o", exe, casts))
             expect(run(exe), "disposed\n", code=42)
+            expect(run(*posix_cli, "-o", exe, interface_properties))
+            expect(run(exe), code=42)
             expect(run(*posix_cli, "-o", exe, compact))
             expect(run(exe), code=42)
             expect(run(*posix_cli, "-o", exe, closures))
@@ -1187,6 +1225,7 @@ def main():
             expect(run(CFABRIC, inheritance, env=env), inheritance_output, code=42)
             expect(run(CFABRIC, interfaces, env=env), code=42)
             expect(run(CFABRIC, casts, env=env), "disposed\n", code=42)
+            expect(run(CFABRIC, interface_properties, env=env), code=42)
             hashtable = fixture(directory, "hash.vala", GLIB_HASH)
             expect(run(CFABRIC, hashtable, env=env), "value=42 -17 1 0\n")
             sequences = fixture(directory, "sequences.vala", GLIB_SEQUENCES)
@@ -1204,6 +1243,8 @@ def main():
                 expect(run(CFABRIC, "-o", exe, gobject))
                 expect(run(exe), gobject_output, code=42)
                 expect(run(CFABRIC, "-o", exe, ginterfaces))
+                expect(run(exe), code=42)
+                expect(run(CFABRIC, "-o", exe, interface_properties))
                 expect(run(exe), code=42)
                 fundamental = fixture(directory, "fundamental.vala", FUNDAMENTAL_ABI)
                 fundamental_bridge = fixture(directory, "fundamental.c", FUNDAMENTAL_BRIDGE)

@@ -174,6 +174,7 @@ VExpr vala_rvalue(VParser *p, VExpr value) {
     if (value.place == V_PROPERTY) {
         const VFunction *getter = &p->unit->functions[value.getter - 1];
         VExpr receiver = vala_value(VP(TY_VOID), value.wire);
+        receiver.base_receiver = value.base_receiver;
         return vala_call_function(p, getter, receiver, NULL, 0);
     }
     uint8_t flags = vala_flags(value.type);
@@ -286,18 +287,29 @@ uint16_t vala_bool(VParser *p, VExpr value) {
     return vala_rvalue(p, value).wire;
 }
 
-VExpr vala_member(VParser *p, const VField *field, uint16_t receiver) {
-    if (field->record != V_NO_RECORD && !field->getter && !field->setter) {
+VExpr vala_field_storage(VParser *p, const VField *field, uint16_t receiver) {
+    if (field->record != V_NO_RECORD) {
         const VRecord *record = &p->unit->records[field->record];
         if (field->private_storage) receiver = vala_native_field_address(p, record, receiver);
         else if (record->gobject && !record->foreign) receiver = vala_gobject_instance_address(p, record, receiver);
     }
-    return (VExpr){.type = field->type, .place = field->getter || field->setter ? V_PROPERTY : V_MEMORY,
-                   .wire = receiver,
-                   .length = V_NONE, .offset = (int32_t)field->offset,
-                   .managed_string = field->managed_string, .property = field->property,
-                   .readable = field->readable, .writable = field->writable,
-                   .getter = field->getter, .setter = field->setter};
+    return (VExpr){.type = field->type, .place = V_MEMORY, .wire = receiver,
+                   .length = V_NONE, .offset = (int32_t)field->offset, .managed_string = field->managed_string};
+}
+
+VExpr vala_member(VParser *p, const VField *field, uint16_t receiver) {
+    if (!field->property) return vala_field_storage(p, field, receiver);
+    bool dispatch = !field->storage ||
+        (field->getter && p->unit->functions[field->getter - 1].virtual_slot) ||
+        (field->setter && p->unit->functions[field->setter - 1].virtual_slot);
+    VExpr value = dispatch ? vala_value(field->type, receiver) : vala_field_storage(p, field, receiver);
+    if (dispatch) value.place = V_PROPERTY;
+    value.property = true;
+    value.readable = field->readable;
+    value.writable = field->writable;
+    value.getter = field->getter;
+    value.setter = field->setter;
+    return value;
 }
 
 void vala_copy(VParser *p, uint16_t dest, uint16_t source, uint32_t size, uint32_t alignment) {
@@ -349,6 +361,7 @@ void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
         if (!target.setter) cf_die(vala_line(p), "Vala: property has no setter");
         const VFunction *setter = &p->unit->functions[target.setter - 1];
         VExpr receiver = vala_value(VP(TY_VOID), target.wire);
+        receiver.base_receiver = target.base_receiver;
         vala_call_function(p, setter, receiver, &source, 1);
         return;
     }
@@ -1037,10 +1050,10 @@ void vala_cleanup_fields(VParser *p, uint16_t record_id, uint16_t address) {
     }
     for (uint32_t i = 0; i < record->field_count; i++) {
         VField *field = &p->unit->fields[record->first_field + i];
-        if (field->getter || field->setter) continue;
+        if (!field->storage) continue;
         if (!field->managed_string && !vala_owns_class(p, field->type) &&
             !(vala_delegate_has_target(p, field->type) && !field->type.unowned)) continue;
-        VExpr value = vala_member(p, field, address);
+        VExpr value = vala_field_storage(p, field, address);
         value.owned_reference = true;
         vala_discard(p, value);
     }

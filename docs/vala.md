@@ -94,6 +94,9 @@ Interfaces can require a source base class and other interfaces. Source
 classes can implement abstract and virtual interface methods, either by
 name or with an interface-qualified implementation. Interface references
 retain the instance and dispatch to the correct implementation.
+Abstract properties can be implemented with automatic storage or custom
+accessors. Virtual class and interface property access uses the same
+dispatch as virtual methods.
 `is` tests the runtime class or interface and `as` returns the typed reference
 or null. These operators work on source classes and imported GObject types.
 Classes derived from `GLib.Object` or a supported imported GObject class

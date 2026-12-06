@@ -221,6 +221,7 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     if (!vala_can_access(p, field->record, field->private, field->protected))
         cf_die(vala_line(p), "Vala: field '%.*s' is inaccessible", CF_STR_FMT(name));
     VExpr value = vala_member(p, field, vala_rvalue(p, receiver).wire);
+    value.base_receiver = receiver.base_receiver;
     if (receiver.owned_reference) {
         if (vala_is_struct(p, value.type))
             cf_die(vala_line(p), "Vala: bind the instance before accessing this struct field");

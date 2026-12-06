@@ -52,7 +52,7 @@ static VField *local_field(VParser *p, uint16_t record_id, CfStr name) {
     return NULL;
 }
 
-VField *vala_field(VParser *p, uint16_t record, CfStr name) {
+VField *vala_class_field(VParser *p, uint16_t record, CfStr name) {
     while (record != V_NO_RECORD) {
         VField *field = local_field(p, record, name);
         if (field) return field;
@@ -61,10 +61,26 @@ VField *vala_field(VParser *p, uint16_t record, CfStr name) {
     return NULL;
 }
 
+VField *vala_field(VParser *p, uint16_t record, CfStr name) {
+    VField *field = vala_class_field(p, record, name);
+    if (field) return field;
+    for (; record != V_NO_RECORD; record = p->unit->records[record].parent) {
+        const VRecord *type = &p->unit->records[record];
+        for (uint16_t i = 0; i < type->interface_count; i++) {
+            uint16_t iface = p->unit->interfaces[type->first_interface + i].record;
+            VField *candidate = vala_field(p, iface, name);
+            if (field && candidate && field != candidate)
+                cf_die(vala_line(p), "Vala: ambiguous interface property '%.*s'", CF_STR_FMT(name));
+            if (candidate) field = candidate;
+        }
+    }
+    return field;
+}
+
 static VFunction *local_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor) {
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
         VFunction *fn = &p->unit->functions[i];
-        if (!fn->specialization && !fn->interface_implementation &&
+        if (!fn->specialization && !fn->interface_implementation && !fn->property_accessor &&
             fn->record == record && fn->ctor == ctor && cf_str_eq(name, fn->name) &&
             (record != V_NO_RECORD || cf_str_eq(space, fn->space)))
             return fn;
@@ -471,16 +487,22 @@ static void declare_constant(VParser *p, uint8_t mods, CfStr symbol) {
     };
 }
 
-static uint16_t define_accessor(VParser *p, VType type, bool setter) {
+static uint16_t define_accessor(VParser *p, VField *field, uint8_t mods, bool setter, bool automatic) {
     VUnit *u = p->unit;
     if (u->function_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
     uint16_t core = vala_native_core(p, setter ? "property_set" : "property_get", setter ? 2 : 1);
     uint16_t id = u->function_count++;
+    bool abstract = (mods & MOD_ABSTRACT) != 0;
+    VType type = field->type;
     u->functions[id] = (VFunction){
-        .name = setter ? CF_STR_LIT("<setter>") : CF_STR_LIT("<getter>"),
+        .name = field->name,
         .record = p->record, .receiver = true, .space = p->space, .core = core,
         .result = setter ? VT(TY_VOID) : type, .body = p->pos,
         .params = (uint32_t)u->param_count, .count = setter,
+        .property_accessor = true, .setter = setter, .automatic_accessor = automatic && !abstract,
+        .accessor_field = (uint32_t)u->field_count, .abstract = abstract,
+        .virtual_decl = (mods & (MOD_VIRTUAL | MOD_ABSTRACT)) != 0, .override = (mods & MOD_OVERRIDE) != 0,
+        .private = field->private, .protected = field->protected,
     };
     if (setter) {
         u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), u->param_count + 1);
@@ -488,15 +510,21 @@ static uint16_t define_accessor(VParser *p, VType type, bool setter) {
         g_cf.param_types[g_cf.cores[core].param_offset + 1] = vala_abi_type(type);
     }
     g_cf.cores[core].ret_type = vala_abi_type(u->functions[id].result);
-    skip_block(p);
+    g_cf.cores[core].is_defined = !abstract;
+    if (!automatic) skip_block(p);
     return id + 1;
 }
 
-static void define_property(VParser *p, VField *field) {
+static void define_property(VParser *p, VRecord *record, VField *field, uint8_t mods) {
     if (field->type.array || vala_is_struct(p, field->type) || vala_is_delegate(field->type))
         cf_die(vala_line(p), "Vala: property requires a scalar or class type");
     field->property = true;
-    bool automatic = false;
+    bool automatic = false, custom = false, abstract = (mods & MOD_ABSTRACT) != 0;
+    uint8_t dispatch = mods & (MOD_VIRTUAL | MOD_ABSTRACT | MOD_OVERRIDE);
+    if (dispatch && ((dispatch & (dispatch - 1)) || record->compact || field->private))
+        cf_die(vala_line(p), "Vala: invalid modifier for a virtual property");
+    if (abstract && !record->interface && !record->abstract)
+        cf_die(vala_line(p), "Vala: an abstract property requires an abstract class");
     while (!vala_take(p, '}')) {
         if (vala_take_word(p, CF_STR_LIT("default"))) {
             if (field->initializer) cf_die(vala_line(p), "Vala: duplicate property default");
@@ -512,18 +540,21 @@ static void define_property(VParser *p, VField *field) {
         bool *seen = setter ? &field->writable : &field->readable;
         if (*seen) cf_die(vala_line(p), "Vala: duplicate property accessor");
         *seen = true;
-        if (vala_take(p, ';')) {
-            automatic = true;
-        } else {
-            uint16_t id = define_accessor(p, field->type, setter);
-            if (setter) field->setter = id;
-            else field->getter = id;
-        }
+        bool declaration = vala_take(p, ';');
+        if (abstract && !declaration) cf_die(vala_line(p), "Vala: an abstract accessor cannot have a body");
+        if (record->interface && declaration && !abstract)
+            cf_die(vala_line(p), "Vala: an interface property cannot have automatic storage");
+        automatic |= declaration;
+        custom |= !declaration;
+        uint16_t id = define_accessor(p, field, mods, setter, declaration);
+        if (setter) field->setter = id;
+        else field->getter = id;
     }
     if (!field->readable && !field->writable)
         cf_die(vala_line(p), "Vala: property requires an accessor");
-    if ((automatic || field->initializer) && (field->getter || field->setter))
+    if ((automatic && custom) || (field->initializer && (!automatic || abstract)))
         cf_die(vala_line(p), "Vala: cannot combine automatic and custom property accessors");
+    field->storage = automatic && !abstract;
 }
 
 static void declare_member(VParser *p, VRecord *record) {
@@ -570,7 +601,6 @@ static void declare_member(VParser *p, VRecord *record) {
         return;
     }
     if (implemented_interface) cf_die(vala_line(p), "Vala: expected an interface method");
-    if (record->interface) cf_die(vala_line(p), "Vala: interface storage and properties are unsupported");
     if (record->foreign || (mods & (MOD_STATIC | MOD_EXTERN)) || type.array || vala_types_equal(type, VT(TY_VOID)) ||
         (!record->is_class && vala_is_class(p, type)))
         cf_die(vala_line(p), "Vala: unsupported field type or storage");
@@ -578,11 +608,14 @@ static void declare_member(VParser *p, VRecord *record) {
         cf_die(vala_line(p), "Vala: private compact fields require [Compact (opaque = true)]");
     if (local_field(p, p->record, name)) cf_die(vala_line(p), "Vala: duplicate field '%.*s'", CF_STR_FMT(name));
     VField field = {.name = name, .type = type, .record = p->record,
-                    .private = !(mods & (MOD_PUBLIC | MOD_PROTECTED)), .protected = (mods & MOD_PROTECTED) != 0};
+                    .private = !(mods & (MOD_PUBLIC | MOD_PROTECTED)), .protected = (mods & MOD_PROTECTED) != 0,
+                    .storage = true};
     if (vala_take(p, '{')) {
         if (!record->is_class) cf_die(vala_line(p), "Vala: a property requires a class");
-        define_property(p, &field);
+        define_property(p, record, &field, mods);
     } else {
+        if (record->interface || (mods & (MOD_ABSTRACT | MOD_OVERRIDE | MOD_VIRTUAL)))
+            cf_die(vala_line(p), "Vala: expected a property declaration");
         if (vala_take(p, '=')) {
             field.initializer = p->pos;
             skip_initializer(p);
@@ -956,7 +989,7 @@ static void layout(VParser *p, VRecord *record) {
     }
     for (uint32_t i = 0; i < record->field_count; i++) {
         VField *field = &p->unit->fields[record->first_field + i];
-        if (field->getter || field->setter) continue;
+        if (!field->storage) continue;
         if (record->compact && record->parent != V_NO_RECORD)
             cf_die(vala_line(p), "Vala: derived compact classes cannot add instance fields");
         field->managed_string = record->is_class && vala_owns_string(field->type);
@@ -997,7 +1030,7 @@ void vala_initialize_fields(VParser *p, uint16_t record_id, uint16_t address) {
         p->self = address;
         VExpr value = vala_expr(p);
         vala_expect(p, ';', "';' after field initializer");
-        vala_assign(p, vala_member(p, field, address), value, true);
+        vala_assign(p, vala_field_storage(p, field, address), value, true);
         p->record = current;
         p->space = space;
         p->self = self;
@@ -1566,7 +1599,7 @@ static void lower_function(VParser *p, VFunction *fn) {
     p->specialization = fn->specialization;
     p->pos = fn->body;
     p->local_count = p->scope = 0;
-    if (fn->expression_body) {
+    if (fn->expression_body || fn->automatic_accessor) {
         memset(p->address_taken, 0, sizeof(p->address_taken));
         memset(p->captured_names, 0, sizeof(p->captured_names));
     } else {
@@ -1639,8 +1672,17 @@ static void lower_function(VParser *p, VFunction *fn) {
         }
         local(p, field.name, value, false)->constant = field.constant;
     }
-    bool flows = !fn->expression_body;
-    if (fn->expression_body) {
+    bool flows = !fn->expression_body && !fn->automatic_accessor;
+    if (fn->automatic_accessor) {
+        const VField *field = &p->unit->fields[fn->accessor_field];
+        VExpr storage = vala_field_storage(p, field, p->self);
+        if (fn->setter) {
+            vala_assign(p, storage, p->locals[0].value, false);
+            emit_return(p, vala_value(VT(TY_VOID), V_NONE));
+        } else {
+            emit_return(p, storage);
+        }
+    } else if (fn->expression_body) {
         VExpr value = vala_expected_expr(p, fn->result);
         if (vala_types_equal(fn->result, VT(TY_VOID))) {
             vala_discard(p, value);
