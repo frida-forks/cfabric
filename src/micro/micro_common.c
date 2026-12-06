@@ -116,6 +116,7 @@ MicroLang micro_detect_lang(const char *path) {
     if (ends_with_ci(path, ".odin")) return MICRO_LANG_ODIN;
     if (ends_with_ci(path, ".d"))    return MICRO_LANG_D;
     if (ends_with_ci(path, ".adb") || ends_with_ci(path, ".ads")) return MICRO_LANG_ADA;
+    if (ends_with_ci(path, ".mojo")) return MICRO_LANG_MOJO;
     return MICRO_LANG_C;
 }
 
@@ -157,6 +158,8 @@ MicroLang micro_parse_lang_flag(const char *name) {
         return MICRO_LANG_D;
     if (strcmp(name, "ada") == 0 || strcmp(name, "microada") == 0)
         return MICRO_LANG_ADA;
+    if (strcmp(name, "mojo") == 0 || strcmp(name, "micromojo") == 0)
+        return MICRO_LANG_MOJO;
     if (strcmp(name, "cs") == 0 || strcmp(name, "csharp") == 0 || strcmp(name, "microcsharp") == 0)
         return MICRO_LANG_CSHARP;
     if (strcmp(name, "vala") == 0 || strcmp(name, "microvala") == 0)
@@ -199,6 +202,7 @@ const char *micro_lang_name(MicroLang lang) {
         case MICRO_LANG_ODIN:    return "microodin";
         case MICRO_LANG_D:       return "microd";
         case MICRO_LANG_ADA:     return "microada";
+        case MICRO_LANG_MOJO:    return "micromojo";
         default:                 return "auto";
     }
 }
@@ -230,6 +234,7 @@ void micro_compile(MicroLang lang, const char *src) {
         case MICRO_LANG_ODIN:    micro_odin_to_c(src, &out); break;
         case MICRO_LANG_D:       micro_d_to_c(src, &out); break;
         case MICRO_LANG_ADA:     micro_ada_to_c(src, &out); break;
+        case MICRO_LANG_MOJO:    micro_mojo_to_c(src, &out); break;
         default:
             mb_free(&out);
             cf_compile_pipeline(src);

@@ -134,6 +134,15 @@ KERNELS = [
      "with Ada.Text_IO; use Ada.Text_IO;\nprocedure Main is\n   A : Integer := 0;\n   B : Integer := 1;\n   T : Integer := 0;\nbegin\n   for I in 1 .. 15 loop\n      T := A + B;\n      A := B;\n      B := T;\n   end loop;\n   Put_Line(Integer'Image(A));\nend Main;\n"),
     ("ada_gcd", ".adb", "6",
      "with Ada.Text_IO; use Ada.Text_IO;\nprocedure Main is\n   A : Integer := 48;\n   B : Integer := 18;\n   T : Integer := 0;\nbegin\n   while B /= 0 loop\n      T := A mod B;\n      A := B;\n      B := T;\n   end loop;\n   Put_Line(Integer'Image(A));\nend Main;\n"),
+    # 14. Mojo conformance kernels
+    ("mojo_sum_sq", ".mojo", "385",
+     "fn main():\n    var s: Int = 0\n    for i in range(1, 11):\n        s += i * i\n    print(s)\n"),
+    ("mojo_fib", ".mojo", "610",
+     "fn main():\n    var a = 0\n    var b = 1\n    for i in range(15):\n        var t = a + b\n        a = b\n        b = t\n    print(a)\n"),
+    ("mojo_gcd", ".mojo", "6",
+     "fn gcd(a: Int, b: Int) -> Int:\n    var x = a\n    var y = b\n    while y != 0:\n        var t = x % y\n        x = y\n        y = t\n    return x\nfn main():\n    print(gcd(48, 18))\n"),
+    ("mojo_popcount", ".mojo", "16",
+     "fn main():\n    var x = 0x5A5A5A5A\n    var c = 0\n    while x != 0:\n        c += x & 1\n        x = x >> 1\n    print(c)\n"),
 ]
 
 

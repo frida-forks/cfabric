@@ -31,7 +31,8 @@ typedef enum {
     MICRO_LANG_CHAPEL,
     MICRO_LANG_ODIN,
     MICRO_LANG_D,
-    MICRO_LANG_ADA
+    MICRO_LANG_ADA,
+    MICRO_LANG_MOJO
 } MicroLang;
 
 typedef struct {
@@ -77,5 +78,6 @@ void micro_chapel_to_c(const char *src, MicroBuf *out);
 void micro_odin_to_c(const char *src, MicroBuf *out);
 void micro_d_to_c(const char *src, MicroBuf *out);
 void micro_ada_to_c(const char *src, MicroBuf *out);
+void micro_mojo_to_c(const char *src, MicroBuf *out);
 
 #endif /* MICRO_COMMON_H */
