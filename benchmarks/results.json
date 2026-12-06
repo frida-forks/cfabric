@@ -10,92 +10,98 @@
       "gcc": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
       "tcc": null,
       "verilator": "Verilator 5.054 2026-11-01 rev vUNKNOWN-built20261101",
-      "yosys": null
+      "yosys": "Yosys 0.71+post (git sha1 5628c13240f670b97aaaca3d47940c4afb8ff572, Release, AppleClang clang++ 21.0.0.21000401)"
     }
   },
-  "startup_ms": 8.903,
+  "startup_ms": 6.39,
   "workloads": {
     "loop_licm_dsp": {
       "cfabric_O0": {
-        "compile_ms": 79.861,
-        "exec_ms": 19.659,
+        "compile_ms": 73.16,
+        "exec_ms": 18.634,
         "exe_bytes": 33432
       },
       "cfabric_O2": {
-        "compile_ms": 78.267,
-        "exec_ms": 13.421,
+        "compile_ms": 70.901,
+        "exec_ms": 13.107,
         "exe_bytes": 33432
       },
       "clang_O2": {
-        "compile_ms": 114.437,
-        "exec_ms": 9.693,
+        "compile_ms": 113.798,
+        "exec_ms": 9.979,
         "exe_bytes": 33448
       },
       "gcc_O2": {
-        "compile_ms": 121.258,
-        "exec_ms": 11.661,
+        "compile_ms": 122.267,
+        "exec_ms": 9.779,
         "exe_bytes": 33448
       }
     },
     "prime_sieve": {
       "cfabric_O0": {
-        "compile_ms": 74.339,
-        "exec_ms": 8.276,
+        "compile_ms": 71.576,
+        "exec_ms": 8.657,
         "exe_bytes": 33432
       },
       "cfabric_O2": {
-        "compile_ms": 76.132,
-        "exec_ms": 4.78,
+        "compile_ms": 70.36,
+        "exec_ms": 5.191,
         "exe_bytes": 33432
       },
       "clang_O2": {
-        "compile_ms": 121.119,
-        "exec_ms": 23.763,
+        "compile_ms": 121.263,
+        "exec_ms": 8.088,
         "exe_bytes": 33512
       },
       "gcc_O2": {
-        "compile_ms": 126.651,
-        "exec_ms": 9.237,
+        "compile_ms": 126.046,
+        "exec_ms": 8.048,
         "exe_bytes": 33504
       }
     },
     "matrix_mul_int": {
       "cfabric_O0": {
-        "compile_ms": 73.017,
-        "exec_ms": 8.586,
+        "compile_ms": 75.365,
+        "exec_ms": 7.826,
         "exe_bytes": 33432
       },
       "cfabric_O2": {
-        "compile_ms": 96.285,
-        "exec_ms": 5.269,
+        "compile_ms": 72.225,
+        "exec_ms": 4.841,
         "exe_bytes": 33432
       },
       "clang_O2": {
-        "compile_ms": 130.716,
-        "exec_ms": 8.591,
+        "compile_ms": 123.541,
+        "exec_ms": 7.337,
         "exe_bytes": 33512
       },
       "gcc_O2": {
-        "compile_ms": 163.939,
-        "exec_ms": 8.211,
+        "compile_ms": 131.801,
+        "exec_ms": 7.676,
         "exe_bytes": 33512
       }
     }
   },
   "verilog": {
     "fir_4tap": {
-      "gen_ms": 8.935,
+      "gen_ms": 8.472,
       "bytes": 5053,
       "lines": 183,
       "verilator_lint_ok": false,
-      "fpga_synthesis": "yosys_not_installed"
+      "fpga_synthesis": {
+        "cells": null,
+        "wires": null
+      }
     },
     "gcd_iter": {
-      "gen_ms": 7.229,
+      "gen_ms": 6.814,
       "bytes": 5833,
       "lines": 207,
       "verilator_lint_ok": false,
-      "fpga_synthesis": "yosys_not_installed"
+      "fpga_synthesis": {
+        "cells": null,
+        "wires": null
+      }
     }
   }
 }

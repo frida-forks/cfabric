@@ -131,6 +131,9 @@ def main():
         print("Error: ./cfabric not found. Build first.", file=sys.stderr)
         sys.exit(1)
 
+    tcc_bin = shutil.which("tcc") or ("/tmp/tcc" if os.path.exists("/tmp/tcc") else None)
+    yosys_bin = shutil.which("yosys") or ("/opt/homebrew/bin/yosys" if os.path.exists("/opt/homebrew/bin/yosys") else None)
+
     results = {
         "environment": {
             "platform": platform.platform(),
@@ -141,9 +144,9 @@ def main():
                 "cfabric": cmd_version([CFABRIC, "--version"]),
                 "clang": cmd_version(["clang", "--version"]),
                 "gcc": cmd_version(["gcc", "--version"]),
-                "tcc": cmd_version(["tcc", "-v"]),
+                "tcc": cmd_version([tcc_bin, "-v"]) if tcc_bin else None,
                 "verilator": cmd_version(["verilator", "--version"]),
-                "yosys": cmd_version(["yosys", "-V"]),
+                "yosys": cmd_version([yosys_bin, "-V"]) if yosys_bin else None,
             },
         },
         "startup_ms": None,
@@ -162,8 +165,8 @@ def main():
         compilers.append(("clang_O2", ["clang", "-O2"]))
     if shutil.which("gcc"):
         compilers.append(("gcc_O2", ["gcc", "-O2"]))
-    if shutil.which("tcc"):
-        compilers.append(("tcc", ["tcc"]))
+    if tcc_bin:
+        compilers.append(("tcc", [tcc_bin]))
 
     with tempfile.TemporaryDirectory() as tmp:
         # 2. Native compile + execution benchmarks
@@ -204,14 +207,29 @@ def main():
             if shutil.which("verilator"):
                 lint = subprocess.run(["verilator", "--lint-only", v_path], capture_output=True, text=True)
                 lint_ok = (lint.returncode == 0)
+            yosys_stats = "yosys_not_installed"
+            if yosys_bin:
+                ys = subprocess.run(
+                    [yosys_bin, "-q", "-p", f"read_verilog {v_path}; synth; stat"],
+                    capture_output=True, text=True, timeout=60
+                )
+                if ys.returncode == 0:
+                    cells_m = re.search(r"Number of cells:\s+(\d+)", ys.stdout)
+                    wires_m = re.search(r"Number of wires:\s+(\d+)", ys.stdout)
+                    yosys_stats = {
+                        "cells": int(cells_m.group(1)) if cells_m else None,
+                        "wires": int(wires_m.group(1)) if wires_m else None,
+                    }
+                else:
+                    yosys_stats = {"error": ys.stderr.strip()[:200]}
             results["verilog"][kname] = {
                 "gen_ms": vgen_ms,
                 "bytes": v_bytes,
                 "lines": v_lines,
                 "verilator_lint_ok": lint_ok,
-                "fpga_synthesis": "yosys_not_installed" if not shutil.which("yosys") else "available",
+                "fpga_synthesis": yosys_stats,
             }
-            print(f"[VERILOG] {kname}: gen={vgen_ms:.2f} ms | {v_bytes} B | {v_lines} lines | lint={lint_ok}")
+            print(f"[VERILOG] {kname}: gen={vgen_ms:.2f} ms | {v_bytes} B | {v_lines} lines | lint={lint_ok} | yosys={yosys_stats}")
 
     os.makedirs(os.path.dirname(OUT_JSON), exist_ok=True)
     with open(OUT_JSON, "w") as f:
