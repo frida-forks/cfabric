@@ -427,17 +427,19 @@ static int write_par_runtime_c(const char *path, int max_threads) {
     return 0;
 }
 
+static enum { OS_SEL_HOST, OS_SEL_LINUX, OS_SEL_MACOS } g_os_sel = OS_SEL_HOST;
+
 static int write_hosted_object(const char *path) {
     FILE *out = fopen(path, "wb");
     if (!out) {
         fprintf(stderr, "cfabric: cannot create temporary object: %s\n", strerror(errno));
         return 1;
     }
+    bool use_macho = (g_os_sel == OS_SEL_MACOS);
 #ifdef __APPLE__
-    bool ok = cf_arm64_write_macho(out) && !ferror(out);
-#else
-    bool ok = cf_arm64_write_elf(out) && !ferror(out);
+    if (g_os_sel == OS_SEL_HOST) use_macho = true;
 #endif
+    bool ok = (use_macho ? cf_arm64_write_macho(out) : cf_arm64_write_elf(out)) && !ferror(out);
     if (fclose(out) != 0) ok = false;
     if (!ok) fprintf(stderr, "cfabric: cannot write temporary object\n");
     return ok ? 0 : 1;
@@ -466,12 +468,12 @@ static int write_hosted(const char *input, const char *output, bool object) {
     snprintf(binary, sizeof(binary), "%s/program", temp_dir);
 
     int rc;
-#ifdef __APPLE__
-    rc = write_hosted_object(binary);
-#else
     if (object) {
         rc = write_hosted_object(binary);
     } else {
+#ifdef __APPLE__
+        if (g_os_sel == OS_SEL_LINUX) cf_die(0, "--os=linux only supports -c (object emission) on macOS");
+#endif
         char object_path[PATH_MAX + sizeof("/program.o")];
         char par_rt_path[PATH_MAX + sizeof("/cf_par_rt.c")];
         snprintf(object_path, sizeof(object_path), "%s/program.o", temp_dir);
@@ -483,18 +485,26 @@ static int write_hosted(const char *input, const char *output, bool object) {
         }
         if (rc == 0) {
             if (par_rt_path[0]) {
+#ifdef __APPLE__
+                char *args[] = {"cc", "-O2", object_path, par_rt_path,
+                                "-o", binary, "-lm", "-lpthread", NULL};
+#else
                 char *args[] = {"cc", "-O2", "-pie", object_path, par_rt_path,
                                 "-o", binary, "-lm", "-ldl", "-lpthread", NULL};
+#endif
                 rc = run_cc(args, "link executable");
             } else {
+#ifdef __APPLE__
+                char *args[] = {"cc", object_path, "-o", binary, "-lm", NULL};
+#else
                 char *args[] = {"cc", "-pie", object_path, "-o", binary, "-lm", "-ldl", NULL};
+#endif
                 rc = run_cc(args, "link executable");
             }
         }
         if (par_rt_path[0]) unlink(par_rt_path);
         unlink(object_path);
     }
-#endif
     rc = publish_output(rc, binary, output);
     unlink(binary);
     rmdir(temp_dir);
@@ -876,7 +886,13 @@ int main(int argc, char **argv) {
             g_cf.target_os = CF_OS_WINDOWS; continue;
         }
         if (strcmp(a, "--os=host") == 0) {
-            g_cf.target_os = HOST_OS; continue;
+            g_cf.target_os = HOST_OS; g_os_sel = OS_SEL_HOST; continue;
+        }
+        if (strcmp(a, "--os=linux") == 0) {
+            g_cf.target_os = HOST_OS; g_os_sel = OS_SEL_LINUX; continue;
+        }
+        if (strcmp(a, "--os=macos") == 0) {
+            g_cf.target_os = HOST_OS; g_os_sel = OS_SEL_MACOS; continue;
         }
         if (strcmp(a, "--arch=rv64") == 0 || strcmp(a, "--arch=riscv64") == 0 || strcmp(a, "--arch=riscv") == 0) {
             g_cf.target_arch = ARCH_RV64; continue;
@@ -1107,9 +1123,6 @@ int main(int argc, char **argv) {
             if (!out_path && !object) out_path = "a.exe";
         } else {
 #ifdef CF_HOSTED_ARM64
-#if defined(__APPLE__)
-        if (!object) cf_die(0, "--exe is available on Linux ARM64 hosts");
-#endif
         if (g_cf.target_arch != HOST_ARCH) cf_die(0, "%s requires the native ARM64 target", hosted_mode);
         if (prog_arg_start < argc) cf_die(0, "pass program arguments to the generated executable");
         if (!out_path && input_arg && object) {

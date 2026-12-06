@@ -1,10 +1,17 @@
 /* Native ARM64 Mach-O serialization. The section contents and fixups are
  * already available from the emitter, so only the system linker is needed. */
+#ifdef __APPLE__
 #include <mach-o/arm64/reloc.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <mach-o/reloc.h>
 #include <mach/vm_prot.h>
+#else
+#include "cf_macho.h"
+#ifndef ARM_ASM_STRING_SPAN
+#define ARM_ASM_STRING_SPAN (1u << 23)
+#endif
+#endif
 
 enum {
     M_TEXT, M_CONST, M_DATA, M_TLV, M_TLS, M_BSS, M_SECTION_COUNT
@@ -86,7 +93,7 @@ static uint32_t macho_reference(MachObject *obj, ArmSymbolRef target) {
  * symbol at the exact offset and reference that instead, so labels, static
  * function addresses and data-pool entries survive atom reordering. */
 static void macho_resolve_point(MachObject *obj, ArmSymbolRef *target, char *name, size_t cap) {
-    if (!target->addend || target->external) return;
+    if (target->external) return;
     unsigned section;
     if (!strcmp(target->name, ARM_ASM_CODE)) section = M_TEXT;
     else if (!strcmp(target->name, ARM_ASM_DATA)) section = M_DATA;

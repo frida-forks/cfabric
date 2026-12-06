@@ -3471,9 +3471,6 @@ static void *object_reserve(void *old, size_t *capacity, size_t count, size_t it
     return result;
 }
 
-#ifdef __APPLE__
 #include "bitstream_arm64_macho.inc"
-#else
 #include "bitstream_arm64_elf.inc"
-#endif
 #endif
