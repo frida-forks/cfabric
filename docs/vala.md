@@ -106,7 +106,10 @@ conditional symbol, and the runtime operations used by compiler-generated code.
 CFabric defaults to `--profile=gobject`. Its standard printing and owned
 string operations use GLib. Select `--profile=posix` or its alias
 `--profile=libc` for libc printing and owned strings and an implicit
-`Posix` import. The POSIX profile can still call libraries supplied
+`Posix` import. Use `#if POSIX` and `#if GOBJECT` to select
+profile-specific declarations. The lexer also supports `#elif`, `#else`,
+and `#endif`, with custom symbols defined by `-D NAME`.
+The POSIX profile can still call libraries supplied
 explicitly with `--pkg`. The library also exposes
 `cf_compile_vala_with_profile()`. Use
 [posix.vala](../examples/vala/posix.vala) as the libc reference and

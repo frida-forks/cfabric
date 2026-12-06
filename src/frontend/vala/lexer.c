@@ -29,6 +29,7 @@ void vala_lex(VUnit *unit, const char *source) {
     };
     int line = 1;
     const char *s = source;
+    VPreprocessor pp = {.active = true};
     unit->token_count = 0;
     for (;;) {
         if (*s && isspace((unsigned char)*s)) {
@@ -48,6 +49,19 @@ void vala_lex(VUnit *unit, const char *source) {
             s += 2;
             continue;
         }
+        if (*s == '#') {
+            const char *before = s;
+            while (before > source && before[-1] != '\n' && isspace((unsigned char)before[-1])) before--;
+            if (before == source || before[-1] == '\n') {
+                s = vala_preprocess(&pp, s, line);
+                continue;
+            }
+        }
+        if (!pp.active && *s) {
+            while (*s && *s != '\n') s++;
+            continue;
+        }
+        if (!*s && pp.depth) cf_die(line, "Vala: missing #endif");
 
         const char *start = s;
         const char *text = s;

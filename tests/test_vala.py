@@ -144,6 +144,20 @@ int main (string[] args) {
 }
 """
 
+CONDITIONAL = """
+#if POSIX && (WITH_BRANCH != false)
+int main () { return 7; }
+#elif GOBJECT // Default profile.
+#if WITH_BRANCH
+int main () { return 3; }
+#else
+int main () { return 5; }
+#endif
+#else
+int main () { return 1; }
+#endif
+"""
+
 CONSTANTS = r"""
 using Settings;
 
@@ -262,6 +276,11 @@ def main():
         objects = fixture(directory, "objects.vala", OBJECTS)
         optimized = fixture(directory, "optimized.vala", OPTIMIZED)
         posix = fixture(directory, "posix.vala", POSIX)
+        conditional = fixture(directory, "conditional.vala", CONDITIONAL)
+        expect(run(CFABRIC, conditional), code=5)
+        expect(run(CFABRIC, "-D", "WITH_BRANCH", conditional), code=3)
+        expect(run(*posix_cli, "-DWITH_BRANCH", conditional), code=7)
+        expect(run(*posix_cli, "--link", "-DWITH_BRANCH", conditional), code=7)
         constants = fixture(directory, "constants.vala", CONSTANTS)
         constants_output = "board size=13 first=1 factor=5.0 match=1\n"
         expect(run(*posix_cli, numeric, "direct"), "49 32 3 4 direct\n")
@@ -310,6 +329,8 @@ def main():
             ('const int A = B; const int B = A;', "circular constant"),
             ('const int N = 1 / 0;', "division by zero in constant expression"),
             ('const uint8 N = 300;', "constant is out of range"),
+            ('#if GOBJECT\nvoid main () {}', "missing #endif"),
+            ('#else\nvoid main () {}', "no matching #if"),
         ):
             result = run(CFABRIC, "--lang=vala", "-e", source)
             assert result.returncode == 1 and diagnostic in result.stderr, result.stderr

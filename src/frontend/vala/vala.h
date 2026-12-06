@@ -16,6 +16,16 @@ typedef struct {
     int line;
 } VToken;
 
+typedef struct {
+    bool parent_active, selected, had_else;
+} VConditional;
+
+typedef struct {
+    VConditional stack[64];
+    unsigned depth;
+    bool active;
+} VPreprocessor;
+
 enum { V_STRING = TY_ARM_VA_LIST + 1, V_NULL };
 typedef struct {
     uint16_t base;
@@ -170,6 +180,7 @@ typedef struct {
 
 void *vala_grow(void *data, size_t *capacity, size_t element, size_t needed);
 void vala_lex(VUnit *unit, const char *source);
+const char *vala_preprocess(VPreprocessor *pp, const char *directive, int line);
 uint32_t vala_string(VToken token);
 VExpr vala_number(VParser *p, VToken token);
 VType vala_type(VParser *p, bool required);
