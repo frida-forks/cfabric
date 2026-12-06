@@ -122,8 +122,8 @@ VType vala_type(VParser *p, bool required) {
             cf_die(vala_line(p), "Vala: nullable value types require boxing");
         p->pos++;
     }
-    if (unowned && base != V_STRING && required)
-        cf_die(vala_line(p), "Vala: 'unowned' is supported for strings only");
+    if (unowned && base != V_STRING && !vala_is_class(p, type) && required)
+        cf_die(vala_line(p), "Vala: 'unowned' requires a string or class type");
     type.unowned = unowned;
     return type;
 }
@@ -161,6 +161,23 @@ static CfStr native_name(VParser *p) {
     vala_expect(p, ']', "']' after CCode attribute");
     if (!name.len) cf_die(vala_line(p), "Vala: CCode requires a nonempty cname");
     return name;
+}
+
+static bool compact_attribute(VParser *p, bool *opaque) {
+    if (vala_kind(p) != '[' ||
+        !vala_word(p->unit->tokens[p->pos + 1], CF_STR_LIT("Compact"))) return false;
+    p->pos += 2;
+    if (vala_take(p, '(') && !vala_take(p, ')')) {
+        if (!vala_take_word(p, CF_STR_LIT("opaque")))
+            cf_die(vala_line(p), "Vala: expected Compact option 'opaque'");
+        vala_expect(p, '=', "'=' in Compact attribute");
+        *opaque = vala_take_word(p, CF_STR_LIT("true"));
+        if (!*opaque && !vala_take_word(p, CF_STR_LIT("false")))
+            cf_die(vala_line(p), "Vala: expected boolean Compact option");
+        vala_expect(p, ')', "')' after Compact options");
+    }
+    vala_expect(p, ']', "']' after Compact attribute");
+    return true;
 }
 
 static void skip_block(VParser *p) {
@@ -349,6 +366,8 @@ static void declare_member(VParser *p, VRecord *record) {
     if ((mods & (MOD_STATIC | MOD_EXTERN)) || type.array || vala_types_equal(type, VT(TY_VOID)) ||
         (!record->is_class && vala_is_class(p, type)))
         cf_die(vala_line(p), "Vala: unsupported field type or storage");
+    if (record->compact && !record->opaque && !(mods & MOD_PUBLIC))
+        cf_die(vala_line(p), "Vala: private compact fields require [Compact (opaque = true)]");
     if (vala_field(p, p->record, name)) cf_die(vala_line(p), "Vala: duplicate field '%.*s'", CF_STR_FMT(name));
     uint32_t initializer = 0;
     if (vala_take(p, '=')) {
@@ -375,8 +394,12 @@ static void declarations(VParser *p, bool predeclare) {
             }
             continue;
         }
+        bool opaque = false;
+        bool compact = compact_attribute(p, &opaque);
         CfStr symbol = native_name(p);
         uint8_t mods = modifiers(p);
+        if (compact && !vala_at_word(p, CF_STR_LIT("class")))
+            cf_die(vala_line(p), "Vala: Compact attribute requires a class");
         if (vala_take_word(p, CF_STR_LIT("namespace"))) {
             if (p->space.len) cf_die(vala_line(p), "Vala: nested namespaces are unsupported");
             p->space = vala_name(p);
@@ -399,7 +422,8 @@ static void declarations(VParser *p, bool predeclare) {
                 }
                 if (p->unit->record_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many types");
                 p->unit->records[p->unit->record_count++] = (VRecord){.name = name, .space = p->space,
-                                                                       .is_class = class_type, .release_core = -1, .parent = V_NO_RECORD};
+                    .is_class = class_type, .compact = compact, .opaque = opaque,
+                    .release_core = -1, .parent = V_NO_RECORD};
                 skip_block(p);
             } else {
                 int id = vala_find_record(p, p->space, name);
@@ -433,8 +457,9 @@ static void layout(VParser *p, VRecord *record) {
     if (record->defined) return;
     if (record->laying_out) cf_die(vala_line(p), "Vala: recursive value type '%.*s'", CF_STR_FMT(record->name));
     record->laying_out = true;
-    uint64_t size = record->is_class ? 8 : 0;
-    uint32_t alignment = record->is_class ? 8 : 1;
+    bool refcount = record->is_class && !record->compact;
+    uint64_t size = refcount ? 8 : 0;
+    uint32_t alignment = refcount ? 8 : 1;
     for (uint32_t i = 0; i < record->field_count; i++) {
         VField *field = &p->unit->fields[record->first_field + i];
         field->managed_string = record->is_class && vala_owns_string(field->type);
@@ -616,7 +641,7 @@ static bool declaration(VParser *p) {
             if (type.array) target.length = vala_slot(p, VT(TY_I32));
         }
         vala_assign(p, target, init, true);
-        local(p, name, target, target.managed_string || vala_is_class(p, type));
+        local(p, name, target, target.managed_string || vala_owns_class(p, type));
         if (inferred) break;
     } while (vala_take(p, ','));
     return true;
@@ -757,9 +782,9 @@ static void emit_return(VParser *p, VExpr value) {
         value = vala_value(VT(TY_VOID), V_NONE);
     } else {
         value = vala_convert(p, value, type, false);
-        if (vala_is_class(p, value.type) || vala_owns_string(type)) value = vala_own(p, value);
+        if (vala_owns_class(p, type) || vala_owns_string(type)) value = vala_own(p, value);
         else if (type.unowned && (value.owned_reference || value.managed_string))
-            cf_die(vala_line(p), "Vala: cannot return an owned string as unowned");
+            cf_die(vala_line(p), "Vala: cannot return an owned value as unowned");
     }
     if (p->function->entry && vala_types_equal(type, VT(TY_VOID)))
         value = vala_value(VT(TY_I32), vala_int(p, 0));
@@ -869,17 +894,18 @@ static void lower_function(VParser *p, VFunction *fn) {
     for (uint8_t i = 0; i < fn->count; i++) {
         VParam *param = &p->unit->params[fn->params + i];
         VExpr value = parameter(p, param->type);
+        if (vala_is_compact(p, value.type)) value.type.unowned = true;
         if (param->type.array)
             value.length = fn->entry ? argc : parameter(p, VT(TY_I32)).wire;
         value.managed_string = vala_owns_string(value.type);
-        local(p, param->name, value, value.managed_string || vala_is_class(p, value.type));
+        local(p, param->name, value, value.managed_string || vala_owns_class(p, value.type));
     }
     p->self = fn->receiver ? vala_rvalue(p, self).wire : V_NONE;
     p->result = vala_is_struct(p, fn->result) ? vala_rvalue(p, result).wire : V_NONE;
     for (uint8_t i = 0; i < fn->count; i++) {
         VLocal *binding = &p->locals[i];
         VExpr value = binding->value;
-        if (vala_is_class(p, value.type)) {
+        if (vala_owns_class(p, value.type)) {
             (void)vala_own(p, value);
         } else if (vala_is_struct(p, value.type)) {
             /* Vala passes struct parameters by reference with its native ABI. */
@@ -948,7 +974,8 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, const char *signal) {
         VCapture capture = {.name = local_var->name, .type = type, .offset = data_size,
                             .constant = local_var->constant};
         if (!capture.constant.type.base) {
-            if (type.array || vala_is_struct(p, type) || type.stars || type.base == V_STRING ||
+            if (type.array || vala_is_struct(p, type) || vala_is_compact(p, type) ||
+                type.stars || type.base == V_STRING ||
                 (value.place == V_MEMORY && !value.read_only))
                 cf_die(vala_line(p), "Vala: unsupported capture of '%.*s'", CF_STR_FMT(local_var->name));
             /* GObject supplies the sender, so this capture can avoid a reference cycle. */

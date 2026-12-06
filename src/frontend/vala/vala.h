@@ -65,7 +65,7 @@ typedef struct {
     int release_core;
     uint16_t parent;
     const char *void_signal;
-    bool is_class, defined, laying_out, foreign;
+    bool is_class, defined, laying_out, foreign, compact, opaque;
 } VRecord;
 
 enum VParamMode { V_IN, V_REF, V_OUT };
@@ -227,6 +227,8 @@ CType vala_abi_type(VType type);
 bool vala_types_equal(VType a, VType b);
 bool vala_is_struct(VParser *p, VType type);
 bool vala_is_class(VParser *p, VType type);
+bool vala_is_compact(VParser *p, VType type);
+bool vala_owns_class(VParser *p, VType type);
 bool vala_is_numeric(VType type);
 bool vala_is_pointer(VType type);
 uint32_t vala_size(VParser *p, VType type);

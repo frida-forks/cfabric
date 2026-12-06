@@ -110,6 +110,28 @@ struct Point {
 int main () { var p = Point (40); p.move (2); return p.value (); }
 """
 
+COMPACT = r"""
+[Compact]
+public class Position {
+    public int x;
+    public Position (int x) { this.x = x; }
+    public int value () { return x; }
+}
+[Compact (opaque = true)]
+class Counter {
+    private int count = 2;
+    public int value () { return count; }
+}
+int position_value (Position p) { return p.value (); }
+Position create () { return new Position (40); }
+int main () {
+    var own = create ();
+    unowned Position borrow = own;
+    var opaque = new Counter ();
+    return position_value (borrow) + opaque.value ();
+}
+"""
+
 POSIX = r"""
 using Posix;
 
@@ -288,6 +310,8 @@ def main():
         expect(run(*posix_cli, formatting), formatted_output)
         expect(run(*posix_cli, formatting, env={**os.environ, "CF_NO_OPT": "1"}), formatted_output)
         expect(run(*posix_cli, objects), "14 17 19 18\n")
+        compact = fixture(directory, "compact.vala", COMPACT)
+        expect(run(*posix_cli, compact), code=42)
         expect(run(*posix_cli, "--link", posix), "posix\n")
         expect(run(*posix_cli, ROOT / "examples/vala/posix.vala"), "hello from POSIX\n")
         expect(run(CFABRIC, "--profile", "libc", "--lang=vala", "-e", r'''
@@ -331,6 +355,9 @@ def main():
             ('const uint8 N = 300;', "constant is out of range"),
             ('#if GOBJECT\nvoid main () {}', "missing #endif"),
             ('#else\nvoid main () {}', "no matching #if"),
+            ('[Compact] class Counter { private int n; }', "private compact fields"),
+            ('[Compact] class Counter {} void main () { var a = new Counter (); var b = a; }',
+             "use unowned to borrow a compact class"),
         ):
             result = run(CFABRIC, "--lang=vala", "-e", source)
             assert result.returncode == 1 and diagnostic in result.stderr, result.stderr
@@ -344,6 +371,8 @@ def main():
             expect(run(exe), constants_output)
             expect(run(*posix_cli, "-o", exe, objects))
             expect(run(exe), "14 17 19 18\n")
+            expect(run(*posix_cli, "-o", exe, compact))
+            expect(run(exe), code=42)
             c_source = fixture(directory, "bridge.c", C_INTEROP)
             c_object = directory / "bridge.o"
             vala = fixture(directory, "interop.vala", INTEROP)

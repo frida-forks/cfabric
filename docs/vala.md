@@ -62,6 +62,11 @@ replace non-escaping fields with scalar registers. Plain classes have named
 or default constructors, heap allocation, and reference counting for fields,
 locals, and return values.
 
+`[Compact]` classes have a native field layout without a reference count
+header. An owning local releases the instance at scope exit, while an
+`unowned` reference borrows it. Use `[Compact (opaque = true)]` for private
+instance fields.
+
 ## Native calls
 
 The frontend has built-in signatures for a subset of Posix, GLib, GIO, and

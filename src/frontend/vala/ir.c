@@ -41,6 +41,14 @@ bool vala_is_class(VParser *p, VType type) {
            p->unit->records[type.base - TY_STRUCT_BASE].is_class;
 }
 
+bool vala_is_compact(VParser *p, VType type) {
+    return vala_is_class(p, type) && p->unit->records[type.base - TY_STRUCT_BASE].compact;
+}
+
+bool vala_owns_class(VParser *p, VType type) {
+    return !type.unowned && vala_is_class(p, type);
+}
+
 bool vala_is_foreign(VParser *p, VType type) {
     return vala_is_class(p, type) && p->unit->records[type.base - TY_STRUCT_BASE].foreign;
 }
@@ -267,15 +275,15 @@ void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
         copy_record(p, target.type, vala_rvalue(p, target).wire, source.wire);
         return;
     }
-    if (target.managed_string || vala_is_class(p, target.type)) {
+    if (target.managed_string || vala_owns_class(p, target.type)) {
         source = vala_own(p, source);
         if (!initialize) {
             VExpr old = vala_rvalue(p, target);
             old.owned_reference = true;
             vala_discard(p, old);
         }
-    } else if (source.owned_reference && vala_types_equal(source.type, VT(V_STRING))) {
-        cf_die(vala_line(p), "Vala: owned string requires an owning destination");
+    } else if (source.owned_reference) {
+        cf_die(vala_line(p), "Vala: owned value requires an owning destination");
     }
     if (target.place == V_SLOT) {
         vala_node(p, OP_FFLOP_WR, flags, 0, source.wire, V_NONE, V_NONE, target.wire);
@@ -362,7 +370,7 @@ VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
                          indirect ? VT(TY_VOID) : function->result, lowered, used, fixed);
     if (!indirect) result.wire = wire;
     if (function->floating_result) result = vala_ref_sink(p, result);
-    result.owned_reference = vala_is_class(p, result.type) ||
+    result.owned_reference = vala_owns_class(p, result.type) ||
                              (!function->external && vala_owns_string(result.type));
     if (function->receiver) vala_discard(p, receiver);
     for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
@@ -503,6 +511,10 @@ VExpr vala_own(VParser *p, VExpr value) {
         value = vala_rvalue(p, copy);
     } else if (vala_is_foreign(p, value.type)) {
         foreign_reference(p, value, true);
+    } else if (vala_is_compact(p, value.type)) {
+        if (value.wire == V_NONE || g_cf.nodes[value.wire].op != OP_CONST ||
+            g_cf.consts[g_cf.nodes[value.wire].imm] != 0)
+            cf_die(vala_line(p), "Vala: use unowned to borrow a compact class");
     } else {
         if (p->unit->retain_core < 0) p->unit->retain_core = vala_native_core(p, "retain", 1);
         VExpr arg = vala_value(VP(TY_VOID), value.wire);
@@ -562,7 +574,8 @@ VExpr vala_construct(VParser *p, uint16_t record_id, const VFunction *constructo
     }
     if (record->is_class) {
         value.wire = vala_allocate(p, record->size);
-        vala_node(p, OP_MEM_ST, 0, MEM_I64, value.wire, V_NONE, vala_int(p, 1), 0);
+        if (!record->compact)
+            vala_node(p, OP_MEM_ST, 0, MEM_I64, value.wire, V_NONE, vala_int(p, 1), 0);
     } else {
         value.temporary_record = true;
         value.wire = vala_stack(p, record->size, record->align);
@@ -583,14 +596,16 @@ static void emit_reference_helper(VParser *p, int id, const VRecord *record) {
     uint16_t address = read_slot(p, VP(TY_VOID), slot);
     uint32_t end = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRZ, address, end);
-    uint16_t refs = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_I64, address, V_NONE, V_NONE, 0);
-    refs = vala_op(p, record ? OP_SUB : OP_ADD, refs, vala_int(p, 1));
-    vala_node(p, OP_MEM_ST, 0, MEM_I64, address, V_NONE, refs, 0);
+    if (!record || !record->compact) {
+        uint16_t refs = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_I64, address, V_NONE, V_NONE, 0);
+        refs = vala_op(p, record ? OP_SUB : OP_ADD, refs, vala_int(p, 1));
+        vala_node(p, OP_MEM_ST, 0, MEM_I64, address, V_NONE, refs, 0);
+        if (record) vala_branch(p, OP_BRNZ, refs, end);
+    }
     if (record) {
-        vala_branch(p, OP_BRNZ, refs, end);
         for (uint32_t i = 0; i < record->field_count; i++) {
             VField *field = &p->unit->fields[record->first_field + i];
-            if (!field->managed_string && !vala_is_class(p, field->type)) continue;
+            if (!field->managed_string && !vala_owns_class(p, field->type)) continue;
             VExpr value = vala_member(field, address);
             value.owned_reference = true;
             vala_discard(p, value);

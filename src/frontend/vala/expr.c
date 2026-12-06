@@ -23,7 +23,8 @@ static VExpr address_of(VParser *p, VExpr value) {
 
 static VExpr hold_reference(VParser *p, VExpr value) {
     value = vala_rvalue(p, value);
-    if (value.managed_string || vala_is_class(p, value.type)) value = vala_own(p, value);
+    if (value.managed_string || (vala_owns_class(p, value.type) && !vala_is_compact(p, value.type)))
+        value = vala_own(p, value);
     return value;
 }
 
@@ -134,7 +135,7 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         if (vala_is_struct(p, value.type))
             cf_die(vala_line(p), "Vala: bind the instance before accessing this struct field");
         value = vala_rvalue(p, value);
-        if (value.managed_string || vala_is_class(p, value.type)) value = vala_own(p, value);
+        if (value.managed_string || vala_owns_class(p, value.type)) value = vala_own(p, value);
         vala_discard(p, receiver);
     }
     return value;
@@ -518,7 +519,7 @@ static VExpr conditional(VParser *p, VExpr condition) {
     vala_assign(p, slot, yes, true);
     vala_branch(p, OP_LABEL, V_NONE, end);
     VExpr value = vala_rvalue(p, slot);
-    value.owned_reference = owns_string || vala_is_class(p, type);
+    value.owned_reference = owns_string || vala_owns_class(p, type);
     value.managed_string = string_result && (yes.managed_string || no.managed_string);
     return value;
 }
