@@ -1774,8 +1774,7 @@ static void emit_one_core_x64(IPCore *core) {
                 uint32_t off = (uint32_t)n->imm + (cf_link_active() ? g_cf.data_base : 0u);
                 x_mov_fixup64(rd, XFIX_ABS_DATA, off);
             } else {
-                uint64_t base = is_bm ? BM_X64_GLOBALS_ADDR : (uint64_t)(uintptr_t)g_cf.data_arena;
-                if (cf_link_active()) base += g_cf.data_base;
+                uint64_t base = is_bm ? BM_X64_GLOBALS_ADDR : (uint64_t)(uintptr_t)cf_jit_data_ptr();
                 x_mov_ri64(rd, base + (uint32_t)n->imm);
             }
             store_xint(n, rd);
@@ -1789,11 +1788,7 @@ static void emit_one_core_x64(IPCore *core) {
                     off += g_cf.data_base + ((g_cf.data_used + 15u) & ~15u);
                 x_mov_fixup64(rd, XFIX_ABS_STRING, off);
             } else {
-                uint64_t base = is_bm ? BM_X64_STR_BASE : (uint64_t)(uintptr_t)g_cf.str_pool;
-                if (cf_link_active()) {
-                    base = (uint64_t)(uintptr_t)g_cf.data_arena + g_cf.data_base +
-                           ((g_cf.data_used + 15u) & ~15u);
-                }
+                uint64_t base = is_bm ? BM_X64_STR_BASE : (uint64_t)(uintptr_t)cf_jit_strings_ptr();
                 x_mov_ri64(rd, base + (uint32_t)n->imm);
             }
             store_xint(n, rd);
@@ -2278,17 +2273,12 @@ void cf_bitstream_emit_x64(void) {
             continue;
         }
         if (s_fixups[i].kind == XFIX_ABS_DATA) {
-            uint64_t addr = (uint64_t)(uintptr_t)g_cf.data_arena + s_fixups[i].target_id;
-            if (cf_link_active()) addr += g_cf.data_base;
+            uint64_t addr = (uint64_t)(uintptr_t)cf_jit_data_ptr() + s_fixups[i].target_id;
             memcpy(g_cf.jit_buf + poff, &addr, 8);
             continue;
         }
         if (s_fixups[i].kind == XFIX_ABS_STRING) {
-            uint64_t addr = (uint64_t)(uintptr_t)g_cf.str_pool + s_fixups[i].target_id;
-            if (cf_link_active()) {
-                addr = (uint64_t)(uintptr_t)g_cf.data_arena + g_cf.data_base +
-                       ((g_cf.data_used + 15u) & ~15u) + s_fixups[i].target_id;
-            }
+            uint64_t addr = (uint64_t)(uintptr_t)cf_jit_strings_ptr() + s_fixups[i].target_id;
             memcpy(g_cf.jit_buf + poff, &addr, 8);
             continue;
         }

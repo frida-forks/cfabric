@@ -59,7 +59,8 @@ int64_t cf_code_bytes(void);
 /* NUL-terminated diagnostic string from the last failed cf_compile() call. */
 const char *cf_last_error(void);
 
-/* Zero-reset the 16 MB static global/data arena between independent runs. */
+/* Zero-reset user globals for the current compilation between independent
+ * runs. Compiler-owned runtime metadata stays live. */
 void cf_reset_globals(void);
 
 /* Read-only view of the data arena after the most recent cf_compile()/link,

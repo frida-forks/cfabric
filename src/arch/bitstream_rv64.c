@@ -1584,7 +1584,7 @@ static void emit_one_core_rv64(IPCore *core) {
         case OP_GLOB_ADDR: {
             uint32_t rd = dst_int_reg(n, RV_T0);
             uint64_t addr = is_bm ? (BM_RV64_DATA_BASE + (uint64_t)(uint32_t)n->imm)
-                                  : ((uint64_t)(uintptr_t)g_cf.data_arena + (uint64_t)(uint32_t)n->imm);
+                                  : ((uint64_t)(uintptr_t)cf_jit_data_ptr() + (uint64_t)(uint32_t)n->imm);
             rv_mov_imm64(rd, addr);
             store_int_dst(n, rd);
             break;
@@ -1592,7 +1592,7 @@ static void emit_one_core_rv64(IPCore *core) {
         case OP_STR_ADDR: {
             uint32_t rd = dst_int_reg(n, RV_T0);
             uint64_t addr = is_bm ? (BM_RV64_STR_BASE + (uint64_t)(uint32_t)n->imm)
-                                  : ((uint64_t)(uintptr_t)g_cf.str_pool + (uint64_t)(uint32_t)n->imm);
+                                  : ((uint64_t)(uintptr_t)cf_jit_strings_ptr() + (uint64_t)(uint32_t)n->imm);
             rv_mov_imm64(rd, addr);
             store_int_dst(n, rd);
             break;

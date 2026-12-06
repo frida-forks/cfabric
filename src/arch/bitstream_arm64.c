@@ -2175,7 +2175,7 @@ static void emit_one_core_arm64(IPCore *core) {
                 a_reloc(rd, RELOC_DATA, (uint32_t)n->imm);
             } else {
                 uint64_t base = is_bm ? 0x41000000ULL
-                                      : (uint64_t)(uintptr_t)g_cf.data_arena + g_cf.data_base;
+                                      : (uint64_t)(uintptr_t)cf_jit_data_ptr();
                 a_mov_imm64(rd, base + (uint32_t)n->imm);
             }
             store_int_dst(n, rd);
@@ -2191,14 +2191,8 @@ static void emit_one_core_arm64(IPCore *core) {
                 a_add_imm(rd, rd, (uint32_t)n->imm);
             } else if (g_cf.cli_flags & CLI_HOSTED) {
                 a_reloc(rd, RELOC_STRING, (uint32_t)n->imm);
-            } else if (cf_link_active()) {
-                uint64_t addr = (uint64_t)(uintptr_t)g_cf.data_arena +
-                                (uint64_t)g_cf.data_base +
-                                (uint64_t)((g_cf.data_used + 15u) & ~15u) +
-                                (uint64_t)(uint32_t)n->imm;
-                a_mov_imm64(rd, addr);
             } else {
-                uint64_t addr = (uint64_t)(uintptr_t)g_cf.str_pool + (uint64_t)(uint32_t)n->imm;
+                uint64_t addr = (uint64_t)(uintptr_t)cf_jit_strings_ptr() + (uint64_t)(uint32_t)n->imm;
                 a_mov_imm64(rd, addr);
             }
             store_int_dst(n, rd);

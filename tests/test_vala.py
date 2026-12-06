@@ -909,6 +909,22 @@ def test_library():
     else:
         assert b"disabled at build time" in lib.cf_last_error()
     assert square(-5) == 25
+    if shutil.which("pkg-config") and run("pkg-config", "--exists", "gobject-2.0").returncode == 0:
+        source = b"""
+            class JitCounter {
+                private string label = "four";
+                public virtual int count () { return NUMBER + label.length; }
+            }
+            int count () { return new JitCounter ().count (); }
+        """
+        assert lib.cf_compile_vala(source.replace(b"NUMBER", b"38")) == 0, lib.cf_last_error()
+        first = ctypes.CFUNCTYPE(ctypes.c_int)(lib.cf_get_fn(b"count"))
+        assert first() == 42
+        assert lib.cf_compile_vala(source.replace(b"NUMBER", b"39").replace(b'"four"', b'"abc"')) == 0
+        second = ctypes.CFUNCTYPE(ctypes.c_int)(lib.cf_get_fn(b"count"))
+        assert first() == 42 and second() == 42
+        lib.cf_reset_globals()
+        assert second() == 42 and first() == 42
 
 
 def main():

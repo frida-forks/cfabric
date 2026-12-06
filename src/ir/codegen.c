@@ -2,6 +2,43 @@
 
 #include <stdlib.h>
 
+typedef struct JitUnitData {
+    struct JitUnitData *previous;
+} JitUnitData;
+
+/* The API keeps all compiled entry points live, including their static data. */
+static JitUnitData *s_jit_units;
+enum { JIT_UNIT_HEADER = 16 };
+
+uint8_t *cf_jit_data_ptr(void) {
+    return g_cf.jit_unit_data ? g_cf.jit_unit_data : g_cf.data_arena + g_cf.data_base;
+}
+
+const char *cf_jit_strings_ptr(void) {
+    if (g_cf.jit_unit_data || cf_link_active())
+        return (const char *)cf_jit_data_ptr() + ((g_cf.data_used + 15u) & ~15u);
+    return g_cf.str_pool;
+}
+
+static void prepare_jit_unit_data(void) {
+    if (!g_cf.lib_mode || cf_link_active() || (!g_cf.data_used && !g_cf.str_used)) return;
+    size_t globals = (g_cf.data_used + 15u) & ~15u;
+    JitUnitData *unit = calloc(1, JIT_UNIT_HEADER + globals + g_cf.str_used);
+    if (!unit) cf_die(0, "cannot allocate JIT unit data");
+    unit->previous = s_jit_units;
+    s_jit_units = unit;
+    g_cf.jit_unit_data = (uint8_t *)unit + JIT_UNIT_HEADER;
+    if (g_cf.str_used) memcpy(g_cf.jit_unit_data + globals, g_cf.str_pool, g_cf.str_used);
+}
+
+void cf_discard_jit_unit_data(void) {
+    if (!g_cf.jit_unit_data) return;
+    JitUnitData *unit = s_jit_units;
+    s_jit_units = unit->previous;
+    g_cf.jit_unit_data = NULL;
+    free(unit);
+}
+
 int cf_codegen(int64_t start, int64_t parsed, int64_t lowered) {
     bool trace_phase = getenv("CF_LINK_TRACE") != NULL;
     bool trace_step = getenv("CF_JIT_TRACE") != NULL;
@@ -40,6 +77,7 @@ int cf_codegen(int64_t start, int64_t parsed, int64_t lowered) {
     int64_t t_pnr = cf_now_ns();
 
     if (!(g_cf.cli_flags & CLI_VERILOG)) {
+        prepare_jit_unit_data();
         if (trace_step) fprintf(stderr, "[step] emit\n");
         cf_fabric_write_enable();
         if (g_cf.target_arch == ARCH_ARM64) {

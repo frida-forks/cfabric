@@ -63,7 +63,16 @@ static VExpr native_type_name(VParser *p, const VRecord *record) {
     memcpy(name + written, record->name.ptr, record->name.len);
     written += record->name.len;
     name[written] = '\0';
-    return literal(p, name, written);
+    VExpr original = literal(p, name, written);
+    if (!g_cf.lib_mode || cf_link_active()) return original;
+    VExpr existing = native(p, "g_type_from_name", vala_gtype(), &original, 1);
+    uint32_t unit = (uint32_t)(g_cf.jit_buf - g_cf.jit_slab_base);
+    int suffix = snprintf(name + written, sizeof(name) - written, "_CfJit%u", unit);
+    if (suffix < 0 || (size_t)suffix >= sizeof(name) - written)
+        cf_die(vala_line(p), "Vala: GType name is too long");
+    VExpr unique = literal(p, name, written + (size_t)suffix);
+    return vala_value(VT(V_STRING), vala_node(p, OP_MUX, FLAG_PURE, 0,
+                                             unique.wire, original.wire, existing.wire, 0));
 }
 
 static void prepare_fundamental_helpers(VParser *p) {

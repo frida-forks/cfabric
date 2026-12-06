@@ -18,6 +18,7 @@ static int compile_jit(const char *source, CfLanguage language) {
     g_cf.cli_flags   = 0;
     g_cf.target_arch = HOST_ARCH;
     g_cf.target_os   = HOST_OS;
+    g_cf.jit_unit_data = NULL;
 
     if (cf_fabric_init() != 0) {
         strcpy(g_cf.last_err, "cfabric: failed to initialize JIT fabric");
@@ -25,6 +26,7 @@ static int compile_jit(const char *source, CfLanguage language) {
     }
 
     if (setjmp(g_cf.err_jmpbuf) != 0) {
+        cf_discard_jit_unit_data();
         return -1;
     }
 
@@ -114,12 +116,20 @@ int64_t cf_code_bytes(void) { return (int64_t)g_cf.jit_len; }
 const char *cf_last_error(void) { return g_cf.last_err; }
 
 void cf_reset_globals(void) {
+    if (g_cf.jit_unit_data) {
+        for (uint32_t i = 0; i < g_cf.global_count; i++) {
+            const GlobalVar *global = &g_cf.globals[i];
+            if (!global->runtime_state)
+                memset(g_cf.jit_unit_data + global->data_off, 0, global->byte_size);
+        }
+        return;
+    }
     if (g_cf.data_arena && g_cf.data_used > 0) {
         memset(g_cf.data_arena, 0, g_cf.data_used);
     }
 }
 
-void *cf_data_arena_ptr(void) { return g_cf.data_arena; }
+void *cf_data_arena_ptr(void) { return g_cf.jit_unit_data ? g_cf.jit_unit_data : g_cf.data_arena; }
 uint32_t cf_data_size(void) { return g_cf.data_used; }
 
 uint32_t cf_global_offset(const char *name) {

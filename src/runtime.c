@@ -641,6 +641,7 @@ typedef struct {
 static CfLinkState s_link;
 
 void cf_link_begin(void) {
+    g_cf.jit_unit_data = NULL;
     memset(&s_link, 0, sizeof(s_link));
     s_link.active = 1;
 }

@@ -180,7 +180,8 @@ uint32_t vala_global_storage(VParser *p, const char *name, uint32_t size, bool i
     uint32_t offset = g_cf.data_used;
     GlobalVar *global = &g_cf.globals[g_cf.global_count++];
     *global = (GlobalVar){.type = vala_abi_type(VP(TY_VOID)), .data_off = offset, .byte_size = size,
-                          .is_static = true, .alignment = cf_ptr_size(), .has_init = true};
+                          .is_static = true, .alignment = cf_ptr_size(), .has_init = true,
+                          .runtime_state = true};
     snprintf(global->name, sizeof(global->name), "__cf_vala_%s_%u", name, g_cf.global_count);
     g_cf.data_used += size;
     if (!initialized)

@@ -629,6 +629,7 @@ typedef struct {
     uint8_t  visibility;
     bool     weak;
     bool     thread_local;
+    bool     runtime_state;
 } GlobalVar;
 
 enum GlobalInitKind {
@@ -808,6 +809,7 @@ typedef struct {
     uint32_t  jit_base_off;    /* link mode: where this TU's code starts in jit_buf */
     uint32_t  data_base;       /* link mode: where this TU's data starts in data_arena */
     uint8_t  *data_arena;
+    uint8_t  *jit_unit_data;
 
     /* Compilation Config & Telemetry */
     uint32_t  cli_flags;
@@ -1011,6 +1013,9 @@ uint32_t cf_jit_capacity(void);
 
 /* --- Separate compilation / link mode (CLI_LINK) --- */
 void     cf_link_begin(void);
+uint8_t *cf_jit_data_ptr(void);
+const char *cf_jit_strings_ptr(void);
+void     cf_discard_jit_unit_data(void);
 void     cf_link_end(void);
 int      cf_link_active(void);
 /* 1 while cf_link_finalize() is patching: emit-time resolution defers to a
