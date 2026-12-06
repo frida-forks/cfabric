@@ -85,6 +85,12 @@ that names the signal sender can use the callback's instance argument.
 This covers the GTK Hello World example with the built-in bindings. General
 VAPI loading and arbitrary delegate types remain outside this subset.
 
+`GLib.HashTable<K,V>` supports string, pointer, and up to 32-bit integer
+keys and values. The constructor accepts native hash and equality
+callbacks such as `GLib.str_hash` and `GLib.str_equal`. Operations call
+GLib directly, including its string destroy callbacks and table reference
+counting. `lookup` and `get` borrow string results.
+
 Functions can also be declared directly in Vala source. Use extern to call
 a symbol with the same name or CCode to specify its native name.
 An `extern class` marked `[Compact]` can bind opaque C handles, with

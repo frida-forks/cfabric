@@ -16,6 +16,7 @@ int vala_find_record(const VParser *p, CfStr space, CfStr name) {
     bool ambiguous = false;
     for (uint16_t i = 0; i < p->unit->record_count; i++) {
         const VRecord *record = &p->unit->records[i];
+        if (record->collection) continue;
         if (!cf_str_eq(name, record->name)) continue;
         if (space.len) {
             if (cf_str_eq(space, record->space)) return i;
@@ -97,6 +98,7 @@ VType vala_type(VParser *p, bool required) {
             base = builtin_type(name, space);
             if (base == UINT16_MAX) record = vala_find_record(p, space, name);
         }
+        if (record < 0 && vala_kind(p) == '<') record = vala_collection_type(p, space, name);
         if (record >= 0) base = (uint16_t)(TY_STRUCT_BASE + record);
     }
     if (base == UINT16_MAX) {
@@ -962,7 +964,8 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, const char *signal) {
         VCapture capture = {.name = local_var->name, .type = type, .offset = data_size,
                             .constant = local_var->constant};
         if (!capture.constant.type.base) {
-            if (type.array || vala_is_struct(p, type) || vala_is_compact(p, type) ||
+            if (type.array || vala_is_struct(p, type) ||
+                (vala_is_compact(p, type) && !vala_can_copy_class(p, type)) ||
                 type.stars || type.base == V_STRING ||
                 (value.place == V_MEMORY && !value.read_only))
                 cf_die(vala_line(p), "Vala: unsupported capture of '%.*s'", CF_STR_FMT(local_var->name));

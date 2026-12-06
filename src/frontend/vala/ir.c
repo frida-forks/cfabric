@@ -49,6 +49,12 @@ bool vala_owns_class(VParser *p, VType type) {
     return !type.unowned && vala_is_class(p, type);
 }
 
+bool vala_can_copy_class(VParser *p, VType type) {
+    if (!vala_is_compact(p, type)) return true;
+    const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
+    return record->ref_function.len || record->dup_function.len;
+}
+
 bool vala_is_foreign(VParser *p, VType type) {
     return vala_is_class(p, type) && p->unit->records[type.base - TY_STRUCT_BASE].foreign;
 }
@@ -413,14 +419,27 @@ static void abort_unless(VParser *p, uint16_t condition) {
     vala_branch(p, OP_LABEL, V_NONE, done);
 }
 
-VExpr vala_call_binding(VParser *p, const VBinding *binding, VExpr *args, uint8_t count) {
+static void require_binding(VParser *p, const VBinding *binding) {
     vala_require_runtime(p);
-    if (count < binding->count || (!binding->variadic && count != binding->count))
-        cf_die(vala_line(p), "Vala: wrong number of arguments to '%s'", binding->path);
     if (binding->flags & V_BIND_GLIB) {
         g_cf.required_libraries |= CF_RUNTIME_GLIB;
         if (!cf_link_active()) cf_load_runtime_libraries(CF_RUNTIME_GLIB, vala_line(p));
     }
+}
+
+VExpr vala_binding_address(VParser *p, const VBinding *binding) {
+    require_binding(p, binding);
+    CType types[sizeof(binding->params) / sizeof(*binding->params)];
+    for (uint8_t i = 0; i < binding->count; i++) types[i] = vala_abi_type(binding->params[i]);
+    int id = vala_extern(p, binding->symbol, vala_abi_type(binding->result), types,
+                         binding->count, binding->variadic);
+    return vala_value(VP(TY_VOID), vala_node(p, OP_CORE_ADDR, FLAG_PURE, 1, V_NONE, V_NONE, V_NONE, id));
+}
+
+VExpr vala_call_binding(VParser *p, const VBinding *binding, VExpr *args, uint8_t count) {
+    require_binding(p, binding);
+    if (count < binding->count || (!binding->variadic && count != binding->count))
+        cf_die(vala_line(p), "Vala: wrong number of arguments to '%s'", binding->path);
     bool out_string = (binding->flags & V_BIND_OUT_STRING) != 0;
     if (out_string && count == MAX_CALL_ARGS)
         cf_die(vala_line(p), "Vala: too many call arguments");
@@ -474,15 +493,15 @@ uint16_t vala_native_core(VParser *p, const char *name, uint8_t count) {
     return id;
 }
 
-static VExpr gobject_call(VParser *p, const char *symbol, VType result, uint16_t pointer) {
+static VExpr reference_call(VParser *p, const char *symbol, VType result, uint16_t pointer, uint8_t flags) {
     VExpr arg = vala_value(VP(TY_VOID), pointer);
     VBinding binding = {.path = symbol, .symbol = symbol, .result = result,
-                        .params = {VP(TY_VOID)}, .count = 1};
+                        .params = {VP(TY_VOID)}, .count = 1, .flags = flags};
     return vala_call_binding(p, &binding, &arg, 1);
 }
 
 VExpr vala_ref_sink(VParser *p, VExpr object) {
-    object.wire = gobject_call(p, "g_object_ref_sink", VP(TY_VOID), object.wire).wire;
+    object.wire = reference_call(p, "g_object_ref_sink", VP(TY_VOID), object.wire, 0).wire;
     return object;
 }
 
@@ -514,7 +533,8 @@ static VExpr foreign_reference(VParser *p, VExpr value, bool retain) {
     }
     uint32_t done = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRZ, address, done);
-    VExpr result = gobject_call(p, symbol, use_result ? VP(TY_VOID) : VT(TY_VOID), address);
+    VExpr result = reference_call(p, symbol, use_result ? VP(TY_VOID) : VT(TY_VOID),
+                                  address, record->collection ? V_BIND_GLIB : 0);
     if (copied) vala_assign(p, slot, result, true);
     vala_branch(p, OP_LABEL, V_NONE, done);
     return vala_value(value.type, copied ? vala_rvalue(p, slot).wire : address);

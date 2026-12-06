@@ -59,6 +59,8 @@ typedef struct {
     bool private, managed_string;
 } VField;
 
+enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH };
+
 typedef struct {
     CfStr name, space;
     CfStr cprefix, ref_function, unref_function, dup_function, free_function;
@@ -66,6 +68,8 @@ typedef struct {
     int release_core;
     uint16_t parent;
     const char *void_signal;
+    VType key_type, element_type;
+    enum VCollection collection;
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
 } VRecord;
 
@@ -197,6 +201,10 @@ int vala_find_record(const VParser *p, CfStr space, CfStr name);
 VField *vala_field(VParser *p, uint16_t record, CfStr name);
 VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor);
 VExpr vala_expr(VParser *p);
+int vala_collection_type(VParser *p, CfStr space, CfStr name);
+VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args, uint8_t count);
+VExpr vala_collection_method(VParser *p, VExpr receiver, CfStr name, VExpr *args, uint8_t count, bool temporary);
+bool vala_glib_callback(VParser *p, CfStr name, VExpr *result);
 VConstant vala_constant_expression(VParser *p, VType type);
 VExpr vala_constant(VParser *p, VConstant constant);
 VExpr vala_fold_string(VParser *p, int op, VExpr left, VExpr right);
@@ -223,6 +231,7 @@ const VBinding *vala_binding(CfStr path, bool posix);
 const VBinding *vala_method_binding(VType receiver, CfStr name);
 bool vala_has_glib(void);
 VExpr vala_call_binding(VParser *p, const VBinding *binding, VExpr *args, uint8_t count);
+VExpr vala_binding_address(VParser *p, const VBinding *binding);
 VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
                          VExpr *args, uint8_t count);
 VExpr vala_construct(VParser *p, uint16_t record, const VFunction *constructor,
@@ -238,6 +247,7 @@ bool vala_is_struct(VParser *p, VType type);
 bool vala_is_class(VParser *p, VType type);
 bool vala_is_compact(VParser *p, VType type);
 bool vala_owns_class(VParser *p, VType type);
+bool vala_can_copy_class(VParser *p, VType type);
 bool vala_is_numeric(VType type);
 bool vala_is_pointer(VType type);
 uint32_t vala_size(VParser *p, VType type);

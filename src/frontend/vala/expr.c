@@ -23,7 +23,7 @@ static VExpr address_of(VParser *p, VExpr value) {
 
 static VExpr hold_reference(VParser *p, VExpr value) {
     value = vala_rvalue(p, value);
-    if (value.managed_string || (vala_owns_class(p, value.type) && !vala_is_compact(p, value.type)))
+    if (value.managed_string || (vala_owns_class(p, value.type) && vala_can_copy_class(p, value.type)))
         value = vala_own(p, value);
     return value;
 }
@@ -52,6 +52,11 @@ static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
 }
 
 static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
+    if (p->unit->records[record_id].collection) {
+        VExpr args[MAX_CALL_ARGS];
+        uint8_t count = arguments(p, args, 0);
+        return vala_collection_construct(p, VT(TY_STRUCT_BASE + record_id), name, args, count);
+    }
     VFunction *ctor = vala_function(p, record_id, (CfStr){0}, name, true);
     if (!ctor && name.len)
         cf_die(vala_line(p), "Vala: unknown constructor '%.*s'", CF_STR_FMT(name));
@@ -110,6 +115,13 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     if (!vala_is_struct(p, type) && !vala_is_class(p, type))
         cf_die(vala_line(p), "Vala: member access requires a struct or class");
     uint16_t record = type.base - TY_STRUCT_BASE;
+    if (p->unit->records[record].collection && vala_kind(p) == '(') {
+        bool temporary = receiver.owned_reference;
+        receiver = hold_reference(p, receiver);
+        VExpr args[MAX_CALL_ARGS];
+        uint8_t count = arguments(p, args, 0);
+        return vala_collection_method(p, receiver, name, args, count, temporary);
+    }
     if (vala_is_foreign(p, type) && vala_kind(p) == '.') {
         for (uint16_t id = record; id != V_NO_RECORD; id = p->unit->records[id].parent) {
             const char *signal = p->unit->records[id].void_signal;
@@ -228,6 +240,7 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     }
 
     VExpr native_constant;
+    if (vala_glib_callback(p, cf_str(name, length), &native_constant)) return native_constant;
     if (vala_gobject_constant(p, cf_str(name, length), &native_constant)) return native_constant;
     static const struct { const char *name; int value; } constants[] = {
         {"STDIN_FILENO", 0}, {"STDOUT_FILENO", 1}, {"STDERR_FILENO", 2},

@@ -153,6 +153,20 @@ int main () {
 }
 """
 
+GLIB_HASH = r"""
+void main () {
+    var table = new GLib.HashTable<string,string> (GLib.str_hash, GLib.str_equal);
+    table.insert ("first", "value=%d".printf (42));
+    var alias = table;
+    table = new GLib.HashTable<string,string> (GLib.str_hash, GLib.str_equal);
+    unowned string found = alias.lookup ("first");
+    var numbers = new GLib.HashTable<int,int> (GLib.direct_hash, GLib.direct_equal);
+    numbers.insert (-2, -17);
+    print ("%s %d %u %u\n", found, numbers.get (-2), alias.size (), table.size ());
+    alias.remove ("first");
+}
+"""
+
 GIO_SIGNAL = r"""
 int main (string[] args) {
     var app = new GLib.Application ("org.example.CFabricSignal", GLib.ApplicationFlags.DEFAULT_FLAGS);
@@ -443,11 +457,15 @@ def main():
             libname = "libglib-2.0.0.dylib" if sys.platform == "darwin" else "libglib-2.0.so.0"
             env = {**os.environ, "CFABRIC_GLIB": str(libdir / libname)}
             expect(run(CFABRIC, source, env=env), "ok:1\n")
+            hashtable = fixture(directory, "hash.vala", GLIB_HASH)
+            expect(run(CFABRIC, hashtable, env=env), "value=42 -17 1 0\n")
             expect(run(CFABRIC, "--profile=gobject", formatting, env=env), formatted_output)
             helpers = [fixture(directory, f"unit{i}.vala", f"int unit{i} () {{ return {i}; }}")
                        for i in range(3)]
             expect(run(CFABRIC, "--link", "--jobs=2", source, *helpers, env=env), "ok:1\n")
             if hosted:
+                expect(run(CFABRIC, "-o", exe, hashtable))
+                expect(run(exe), "value=42 -17 1 0\n")
                 expect(run(CFABRIC, "-o", exe, source))
                 expect(run(exe), "ok:1\n")
                 flags = shlex.split(run("pkg-config", "--libs", "glib-2.0").stdout)
