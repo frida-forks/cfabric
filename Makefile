@@ -136,7 +136,8 @@ build_x64/.cflags: FORCE | build_x64
 	@printf '%s\n' '$(X64_CFLAGS)' > $@.tmp
 	@if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
-build_x64/%.o: src/%.c src/cfabric_ir.h include/cfabric.h build_x64/.cflags | build_x64
+build_x64/%.o: src/%.c src/ir/cfabric_ir.h include/cfabric.h build_x64/.cflags | build_x64
+	@mkdir -p $(dir $@)
 	$(CC) $(X64_CFLAGS) -c -o $@ $<
 
 $(X64_TARGET): $(X64_CLI_OBJS)
