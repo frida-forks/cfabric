@@ -79,8 +79,9 @@ typedef struct {
     uint16_t parent, destructor, virtual_count, interface_count;
     const char *void_signal, *type_function;
     uint32_t type_cache, private_offset, private_size, private_member, parent_finalize, class_base_size;
-    uint32_t instance_base_size;
+    uint32_t instance_base_size, parent_constructor;
     uint16_t type_core, class_init, instance_init, finalize, native_root;
+    uint16_t construct_block, constructor_core;
     VType key_type, element_type;
     enum VCollection collection;
     uint8_t enum_kind;

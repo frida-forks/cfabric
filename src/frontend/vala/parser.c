@@ -570,6 +570,20 @@ static void define_property(VParser *p, VRecord *record, VField *field, uint16_t
 static void declare_member(VParser *p, VRecord *record) {
     VAttributes attr = vala_attributes(p);
     uint16_t mods = modifiers(p);
+    if (vala_at_word(p, CF_STR_LIT("construct")) && p->unit->tokens[p->pos + 1].kind == '{') {
+        p->pos++;
+        if (!record->is_class || record->interface || record->foreign || mods || record->construct_block)
+            cf_die(vala_line(p), "Vala: invalid instance construction block");
+        if (p->unit->function_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
+        uint16_t core = vala_native_core(p, "construct_block", 1);
+        record->construct_block = p->unit->function_count + 1;
+        p->unit->functions[p->unit->function_count++] = (VFunction){
+            .name = CF_STR_LIT("<construct>"), .space = p->space, .record = p->record,
+            .core = core, .receiver = true, .result = VT(TY_VOID), .body = p->pos,
+        };
+        skip_block(p);
+        return;
+    }
     if (vala_take(p, '~')) {
         CfStr name = vala_name(p);
         if (!record->is_class || record->interface || record->foreign || !cf_str_eq(name, record->name) ||

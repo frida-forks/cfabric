@@ -3,7 +3,7 @@
 /* GObjectClass starts with GTypeClass and five pointer-sized members
  * before its finalize callback. GTypeQuery has two words and two guint fields. */
 enum {
-    GOBJECT_FINALIZE_SLOT = 6, FUNDAMENTAL_FINALIZE_SLOT = 1, GTYPE_INTERFACE = 2 << 2,
+    GOBJECT_CONSTRUCTOR_SLOT = 2, GOBJECT_FINALIZE_SLOT = 6, FUNDAMENTAL_FINALIZE_SLOT = 1, GTYPE_INTERFACE = 2 << 2,
     GTYPE_ABSTRACT = 1 << 4, GTYPE_FUNDAMENTAL_FLAGS = 15, GVALUE_NOCOPY_CONTENTS = 1 << 27,
 };
 enum { VALUE_INIT, VALUE_FREE, VALUE_COPY, VALUE_PEEK, VALUE_COLLECT, VALUE_LCOPY, VALUE_CORE_COUNT };
@@ -99,6 +99,8 @@ static void prepare_fundamental_helpers(VParser *p) {
 void vala_prepare_gtypes(VParser *p) {
     for (uint16_t id = 0; id < p->unit->record_count; id++) {
         VRecord *record = &p->unit->records[id];
+        if (record->construct_block && !record->gobject)
+            cf_die(vala_line(p), "Vala: a construction block requires a GObject subclass");
         if ((!record->gobject && !record->fundamental) || record->foreign) continue;
         uint32_t word_size = cf_ptr_size();
         record->type_core = vala_native_core(p, "get_type", 0);
@@ -113,6 +115,14 @@ void vala_prepare_gtypes(VParser *p) {
             record->class_base_size = vala_global_storage(p, "class_base_size", word_size, false);
         if (record->gobject)
             record->instance_base_size = vala_global_storage(p, "instance_base_size", word_size, false);
+        if (record->construct_block) {
+            record->parent_constructor = vala_global_storage(p, "parent_constructor", word_size, false);
+            record->constructor_core = vala_native_core(p, "construct", 3);
+            IPCore *core = &g_cf.cores[record->constructor_core];
+            core->ret_type = vala_abi_type(VP(TY_VOID));
+            g_cf.param_types[core->param_offset] = vala_abi_type(vala_gtype());
+            g_cf.param_types[core->param_offset + 1] = vala_abi_type(VT(TY_U32));
+        }
         if (record->private_size)
             record->private_offset = vala_global_storage(p, "private_offset", word_size, false);
         record->instance_init = V_NONE;
@@ -303,6 +313,12 @@ static void emit_class_init(VParser *p, uint16_t id, const VRecord *record) {
         native(p, "g_type_class_adjust_private_offset", VT(TY_VOID), (VExpr[]){
             pointer(klass), pointer(vala_global_address(p, record->private_offset)),
         }, 2);
+    if (record->construct_block) {
+        int32_t offset = GOBJECT_CONSTRUCTOR_SLOT * cf_ptr_size();
+        uint16_t parent = vala_load_pointer(p, klass, offset);
+        vala_store_pointer(p, vala_global_address(p, record->parent_constructor), 0, parent);
+        vala_store_pointer(p, klass, offset, vala_core_pointer(p, record->constructor_core));
+    }
     if (!record->interface && record->finalize != V_NONE) {
         unsigned slot = record->fundamental ? FUNDAMENTAL_FINALIZE_SLOT : GOBJECT_FINALIZE_SLOT;
         int32_t offset = slot * cf_ptr_size();
@@ -367,6 +383,24 @@ static void emit_interface_thunk(VParser *p, const VFunction *method) {
     VType result = vala_is_struct(p, method->result) ? VT(TY_VOID) : method->result;
     uint16_t value = vala_call_abi(p, OP_CALL_IND, target, result, args, core->num_params, core->num_params);
     end_helper(p, core, vala_types_equal(result, VT(TY_VOID)) ? V_NONE : value);
+}
+
+static void emit_construct_block(VParser *p, const VRecord *record) {
+    IPCore *core = begin_helper(p, record->constructor_core);
+    VType type = vala_gtype(), count = VT(TY_U32), pointer_type = VP(TY_VOID);
+    VExpr args[] = {
+        vala_value(type, vala_read_parameter(p, type)),
+        vala_value(count, vala_read_parameter(p, count)),
+        pointer(vala_read_parameter(p, pointer_type)),
+    };
+    uint16_t parent = vala_load_pointer(p, vala_global_address(p, record->parent_constructor), 0);
+    VExpr object = pointer(vala_call_abi(p, OP_CALL_IND, parent, pointer_type, args, 3, 3));
+    uint32_t done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, object.wire, done);
+    const VFunction *body = &p->unit->functions[record->construct_block - 1];
+    vala_call_abi(p, OP_CORE_CALL, body->core, VT(TY_VOID), &object, 1, 1);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    end_helper(p, core, object.wire);
 }
 
 VExpr vala_fundamental_reference(VParser *p, VExpr value, bool retain) {
@@ -462,6 +496,7 @@ void vala_emit_gtypes(VParser *p) {
         if ((!record->gobject && !record->fundamental) || record->foreign) continue;
         emit_type_getter(p, id, record);
         emit_class_init(p, id, record);
+        if (record->construct_block) emit_construct_block(p, record);
         if (!record->interface) {
             for (uint16_t i = 0; i < record->interface_count; i++)
                 emit_interface_init(p, id, &p->unit->interfaces[record->first_interface + i]);

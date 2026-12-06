@@ -1146,6 +1146,7 @@ def main():
             ('sealed class FinalShape {} class Square : FinalShape {}', "cannot inherit a sealed class"),
             ('class Demo { public Demo () { this.other (); } public Demo.other () { this (); } }',
              "cyclic constructor chain"),
+            ('class Demo { construct {} }', "construction block requires a GObject subclass"),
             ('class Root {} interface Shape : Root { public abstract int area (); } class Square : Root, Shape {}',
              "must implement"),
             ('class Root {} interface Shape : Root {} class Square : Shape {}', "requires base class"),
@@ -1285,19 +1286,24 @@ def main():
         if pkg_config and run(pkg_config, "--exists", "gio-2.0").returncode == 0:
             construction = fixture(directory, "construction.vala", """
                 class NamedApplication : GLib.Application {
+                    public int count = 1;
                     public NamedApplication (string id) {
                         Object (application_id: id, flags: GLib.ApplicationFlags.DEFAULT_FLAGS);
+                    }
+                    construct {
+                        if (g_application_get_application_id (this) == "org.cfabric.Construction") count++;
                     }
                 }
                 class TestApplication : NamedApplication {
                     public TestApplication () { base ("org.cfabric.Construction"); }
                     public TestApplication.named () { this (); }
+                    construct { count *= 21; }
                 }
                 extern unowned string g_application_get_application_id (GLib.Application app);
                 int main () {
                     var app = new TestApplication.named ();
                     return app is NamedApplication &&
-                        g_application_get_application_id (app) == "org.cfabric.Construction" ? 42 : 1;
+                        g_application_get_application_id (app) == "org.cfabric.Construction" ? app.count : 1;
                 }
             """)
             expect(run(CFABRIC, "--pkg", "gio-2.0", construction), code=42)
