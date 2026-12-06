@@ -90,6 +90,8 @@ instance, and finalization runs the derived and base destructors in order.
 Non-compact source classes can declare virtual and abstract methods and
 override them. Calls through a base reference dispatch to the actual instance
 type. An explicit `base.method (...)` invokes the inherited implementation.
+Mark a class `sealed` to prevent inheritance or use `new` to hide an inherited
+member.
 Interfaces can require a source base class and other interfaces. Source
 classes can implement abstract and virtual interface methods, either by
 name or with an interface-qualified implementation. Interface references

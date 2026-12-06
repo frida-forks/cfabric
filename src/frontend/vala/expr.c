@@ -122,9 +122,17 @@ void vala_chain_constructor(VParser *p) {
         p->pos++;
         if (vala_take(p, '.')) name = vala_name(p);
         VFunction *ctor = vala_function(p, target, (CfStr){0}, name, true);
-        if (ctor == p->function) cf_die(vala_line(p), "Vala: constructor cannot chain to itself");
         count = ctor ? typed_arguments(p, args, 0, ctor->params, ctor->count) : arguments(p, args, 0);
         vala_expect(p, ';', "';' after constructor chain");
+    }
+    for (uint16_t owner = target; owner != V_NO_RECORD; owner = p->unit->records[owner].parent) {
+        const VFunction *ctor = vala_function(p, owner, (CfStr){0}, name, true);
+        if (ctor) {
+            if (ctor == p->function) cf_die(vala_line(p), "Vala: cyclic constructor chain");
+            if (!ctor->external) p->function->constructor_target = (uint16_t)(ctor - p->unit->functions) + 1;
+            break;
+        }
+        if (name.len || count) break;
     }
     VExpr chained = vala_base_construct(p, target, receiver, name, args, count);
     if (native) p->self = chained.wire;

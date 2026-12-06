@@ -6,6 +6,7 @@ static VUnit unit;
 enum {
     MOD_STATIC = 1, MOD_PUBLIC = 2, MOD_PRIVATE = 4, MOD_EXTERN = 8, MOD_PROTECTED = 16,
     MOD_VIRTUAL = 32, MOD_ABSTRACT = 64, MOD_OVERRIDE = 128,
+    MOD_INTERNAL = 256, MOD_SEALED = 512, MOD_NEW = 1024,
 };
 
 static void skip_lambda_expression(VParser *p);
@@ -237,20 +238,23 @@ VType vala_type(VParser *p, bool required) {
     return type;
 }
 
-static uint8_t modifiers(VParser *p) {
-    uint8_t bits = 0;
+static uint16_t modifiers(VParser *p) {
+    uint16_t bits = 0;
     for (;;) {
-        uint8_t next;
+        uint16_t next;
         if (vala_take_word(p, CF_STR_LIT("static"))) next = MOD_STATIC;
-        else if (vala_take_word(p, CF_STR_LIT("public")) || vala_take_word(p, CF_STR_LIT("internal"))) next = MOD_PUBLIC;
+        else if (vala_take_word(p, CF_STR_LIT("public"))) next = MOD_PUBLIC;
+        else if (vala_take_word(p, CF_STR_LIT("internal"))) next = MOD_INTERNAL;
         else if (vala_take_word(p, CF_STR_LIT("private"))) next = MOD_PRIVATE;
         else if (vala_take_word(p, CF_STR_LIT("protected"))) next = MOD_PROTECTED;
         else if (vala_take_word(p, CF_STR_LIT("extern"))) next = MOD_EXTERN;
         else if (vala_take_word(p, CF_STR_LIT("virtual"))) next = MOD_VIRTUAL;
         else if (vala_take_word(p, CF_STR_LIT("abstract"))) next = MOD_ABSTRACT;
         else if (vala_take_word(p, CF_STR_LIT("override"))) next = MOD_OVERRIDE;
+        else if (vala_take_word(p, CF_STR_LIT("sealed"))) next = MOD_SEALED;
+        else if (vala_take_word(p, CF_STR_LIT("new"))) next = MOD_NEW;
         else return bits;
-        uint8_t visibility = MOD_PUBLIC | MOD_PRIVATE | MOD_PROTECTED;
+        uint16_t visibility = MOD_PUBLIC | MOD_PRIVATE | MOD_PROTECTED | MOD_INTERNAL;
         if (bits & next || ((next & visibility) && (bits & visibility)))
             cf_die(vala_line(p), "Vala: conflicting declaration modifiers");
         bits |= next;
@@ -311,10 +315,12 @@ static bool native_delegate(VParser *p, VType type) {
     return !vala_is_delegate(type) || p->unit->delegates[type.base - V_DELEGATE_BASE].no_target;
 }
 
-static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, bool ctor,
+static void define_function(VParser *p, CfStr name, VType result, uint16_t mods, bool ctor,
                             VAttributes attr, uint16_t implemented_interface) {
     VRecord *record = p->record == V_NO_RECORD ? NULL : &p->unit->records[p->record];
     bool external = (mods & MOD_EXTERN) || p->binding_source || (record && record->foreign);
+    if ((mods & MOD_SEALED) || ((mods & MOD_NEW) && (!record || ctor || (mods & MOD_OVERRIDE))))
+        cf_die(vala_line(p), "Vala: invalid modifier for this method");
     uint8_t dispatch = mods & (MOD_VIRTUAL | MOD_ABSTRACT | MOD_OVERRIDE);
     if (dispatch && ((dispatch & (dispatch - 1)) || !record || !record->is_class ||
                      record->compact || external || ctor || (mods & (MOD_STATIC | MOD_PRIVATE))))
@@ -332,6 +338,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
         cf_die(vala_line(p), "Vala: too many functions");
     if (result.array && external) cf_die(vala_line(p), "Vala: returning native arrays requires a binding ABI");
     if (ctor && (mods & MOD_STATIC)) cf_die(vala_line(p), "Vala: a constructor cannot be static");
+    if (ctor && record->abstract && (mods & MOD_PUBLIC))
+        cf_die(vala_line(p), "Vala: a constructor of an abstract class cannot be public");
     if (attr.modifies_receiver &&
         (!external || !record || !record->compact || record->ref_function.len ||
          ctor || (mods & MOD_STATIC) || !vala_types_equal(result, VT(TY_VOID))))
@@ -469,7 +477,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
     skip_block(p);
 }
 
-static void declare_constant(VParser *p, uint8_t mods, CfStr symbol) {
+static void declare_constant(VParser *p, uint16_t mods, CfStr symbol) {
     if ((mods & MOD_EXTERN) || symbol.len)
         cf_die(vala_line(p), "Vala: external constants are unsupported");
     VType type = vala_type(p, true);
@@ -485,11 +493,11 @@ static void declare_constant(VParser *p, uint8_t mods, CfStr symbol) {
                              u->constant_count + 1);
     u->constants[u->constant_count++] = (VConstantDecl){
         .name = name, .space = p->space, .record = p->record, .initializer = initializer,
-        .value.type = type, .private = p->record != V_NO_RECORD && !(mods & MOD_PUBLIC),
+        .value.type = type, .private = p->record != V_NO_RECORD && !(mods & (MOD_PUBLIC | MOD_INTERNAL)),
     };
 }
 
-static uint16_t define_accessor(VParser *p, VField *field, uint8_t mods, bool setter, bool automatic) {
+static uint16_t define_accessor(VParser *p, VField *field, uint16_t mods, bool setter, bool automatic) {
     VUnit *u = p->unit;
     if (u->function_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
     uint16_t core = vala_native_core(p, setter ? "property_set" : "property_get", setter ? 2 : 1);
@@ -517,7 +525,7 @@ static uint16_t define_accessor(VParser *p, VField *field, uint8_t mods, bool se
     return id + 1;
 }
 
-static void define_property(VParser *p, VRecord *record, VField *field, uint8_t mods) {
+static void define_property(VParser *p, VRecord *record, VField *field, uint16_t mods) {
     if (field->type.array || vala_is_struct(p, field->type) || vala_is_delegate(field->type))
         cf_die(vala_line(p), "Vala: property requires a scalar or class type");
     field->property = true;
@@ -561,7 +569,7 @@ static void define_property(VParser *p, VRecord *record, VField *field, uint8_t 
 
 static void declare_member(VParser *p, VRecord *record) {
     VAttributes attr = vala_attributes(p);
-    uint8_t mods = modifiers(p);
+    uint16_t mods = modifiers(p);
     if (vala_take(p, '~')) {
         CfStr name = vala_name(p);
         if (!record->is_class || record->interface || record->foreign || !cf_str_eq(name, record->name) ||
@@ -606,11 +614,12 @@ static void declare_member(VParser *p, VRecord *record) {
     if (record->foreign || (mods & (MOD_STATIC | MOD_EXTERN)) || type.array || vala_types_equal(type, VT(TY_VOID)) ||
         (!record->is_class && vala_is_class(p, type)))
         cf_die(vala_line(p), "Vala: unsupported field type or storage");
-    if (record->compact && !record->opaque && !(mods & MOD_PUBLIC))
+    if (record->compact && !record->opaque && !(mods & (MOD_PUBLIC | MOD_INTERNAL)))
         cf_die(vala_line(p), "Vala: private compact fields require [Compact (opaque = true)]");
     if (local_field(p, p->record, name)) cf_die(vala_line(p), "Vala: duplicate field '%.*s'", CF_STR_FMT(name));
     VField field = {.name = name, .type = type, .record = p->record,
-                    .private = !(mods & (MOD_PUBLIC | MOD_PROTECTED)), .protected = (mods & MOD_PROTECTED) != 0,
+                    .private = !(mods & (MOD_PUBLIC | MOD_PROTECTED | MOD_INTERNAL)),
+                    .protected = (mods & MOD_PROTECTED) != 0,
                     .storage = true};
     if (vala_take(p, '{')) {
         if (!record->is_class) cf_die(vala_line(p), "Vala: a property requires a class");
@@ -726,7 +735,7 @@ static CfStr namespace_path(VParser *p, CfStr prefix) {
     return cf_str_terminate(u->namespaces[u->namespace_count++], path);
 }
 
-static bool generic_declaration(VParser *p, uint8_t mods) {
+static bool generic_declaration(VParser *p, uint16_t mods) {
     uint32_t start = p->pos;
     const VToken *tokens = p->unit->tokens;
     for (uint32_t i = start + 1; tokens[i - 1].kind != V_EOF; i++) {
@@ -840,7 +849,7 @@ static void declarations(VParser *p, bool predeclare) {
             continue;
         }
         VAttributes attr = vala_attributes(p);
-        uint8_t mods = modifiers(p);
+        uint16_t mods = modifiers(p);
         if (attr.compact && !vala_at_word(p, CF_STR_LIT("class")))
             cf_die(vala_line(p), "Vala: Compact attribute requires a class");
         if (vala_take_word(p, CF_STR_LIT("delegate"))) {
@@ -880,7 +889,7 @@ static void declarations(VParser *p, bool predeclare) {
                 p->unit->records[p->unit->record_count++] = (VRecord){.name = name, .space = p->space,
                     .is_class = class_type || interface, .compact = attr.compact, .opaque = attr.opaque,
                     .interface = interface,
-                    .abstract = (mods & MOD_ABSTRACT) != 0,
+                    .abstract = (mods & MOD_ABSTRACT) != 0, .sealed = (mods & MOD_SEALED) != 0,
                     .foreign = foreign, .defined = foreign || enum_type || interface, .cprefix = attr.cprefix,
                     .enum_kind = enum_type ? attr.flags ? 2 : 1 : 0,
                     .ref_function = attr.ref_function, .unref_function = attr.unref_function,
@@ -889,6 +898,8 @@ static void declarations(VParser *p, bool predeclare) {
                     .release_core = -1, .parent = V_NO_RECORD};
                 if ((mods & MOD_ABSTRACT) && (!class_type || attr.compact || foreign))
                     cf_die(vala_line(p), "Vala: only non-compact source classes can be abstract");
+                if ((mods & MOD_SEALED) && (!class_type || (mods & MOD_ABSTRACT)))
+                    cf_die(vala_line(p), "Vala: only concrete classes can be sealed");
                 if (mods & (MOD_OVERRIDE | MOD_VIRTUAL))
                     cf_die(vala_line(p), "Vala: invalid type modifier");
                 while (vala_kind(p) != '{' && vala_kind(p) != V_EOF && vala_kind(p) != '}') p->pos++;
@@ -906,6 +917,7 @@ static void declarations(VParser *p, bool predeclare) {
                         cf_die(vala_line(p), "Vala: a base class must be a class");
                     uint16_t parent_id = base.base - TY_STRUCT_BASE;
                     const VRecord *parent = &p->unit->records[parent_id];
+                    if (parent->sealed) cf_die(vala_line(p), "Vala: cannot inherit a sealed class");
                     if (parent->foreign && !parent->gobject)
                         cf_die(vala_line(p), "Vala: this imported class cannot be inherited");
                     if (parent->compact != record->compact)
@@ -1999,6 +2011,24 @@ static void parse_sources(VParser *p, uint32_t first, bool predeclare) {
     vala_expect(p, V_EOF, "end of source");
 }
 
+static void check_constructor_chains(VParser *p) {
+    uint8_t state[MAX_CORES] = {0};
+    for (uint16_t i = 0; i < p->unit->function_count; i++) {
+        uint16_t cursor = i + 1;
+        while (cursor && !state[cursor - 1]) {
+            state[cursor - 1] = 1;
+            cursor = p->unit->functions[cursor - 1].constructor_target;
+        }
+        if (cursor && state[cursor - 1] == 1) {
+            VFunction *fn = &p->unit->functions[cursor - 1];
+            cf_die(p->unit->tokens[fn->body].line, "Vala: cyclic constructor chain");
+        }
+        for (cursor = i + 1; cursor && state[cursor - 1] == 1;
+             cursor = p->unit->functions[cursor - 1].constructor_target)
+            state[cursor - 1] = 2;
+    }
+}
+
 void vala_compile_pipeline(const char *source) {
     int64_t start = cf_now_ns();
     cf_reset_ir();
@@ -2051,6 +2081,7 @@ void vala_compile_pipeline(const char *source) {
         }
         if (signal < unit.closure_count) lower_signal_closure(&p, unit.closures[signal++]);
     }
+    check_constructor_chains(&p);
     vala_emit_reference_helpers(&p);
     vala_emit_dispatch_tables(&p);
     cf_codegen(start, parsed, cf_now_ns());

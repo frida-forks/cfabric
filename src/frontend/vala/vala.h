@@ -85,7 +85,7 @@ typedef struct {
     enum VCollection collection;
     uint8_t enum_kind;
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
-    bool abstract, interface, dispatch_ready, resolving_dispatch, gobject, fundamental;
+    bool abstract, sealed, interface, dispatch_ready, resolving_dispatch, gobject, fundamental;
 } VRecord;
 
 enum VParamMode { V_IN, V_REF, V_OUT };
@@ -104,6 +104,7 @@ typedef struct {
     VType result;
     uint32_t params, body, captures, specialization, interface_table, accessor_field;
     uint16_t record, core, virtual_slot, interface_implementation, interface_thunk;
+    uint16_t constructor_target;
     uint8_t count;
     uint16_t capture_count;
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
@@ -116,7 +117,8 @@ typedef struct {
     CfStr name, space;
     CfStr params[V_MAX_GENERIC_PARAMS];
     uint32_t declaration;
-    uint8_t count, modifiers;
+    uint8_t count;
+    uint16_t modifiers;
 } VGeneric;
 
 typedef struct {

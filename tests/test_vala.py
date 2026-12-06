@@ -183,7 +183,7 @@ GOBJECT_CLASSES = r"""
 abstract class NativeCounter : GLib.Object {
     protected int value = 5;
     protected string label = "live";
-    public NativeCounter (int n) { value += n; }
+    protected NativeCounter (int n) { value += n; }
     public virtual int count () { return value; }
     ~NativeCounter () { print ("parent:%s %d\n", label, count ()); }
 }
@@ -261,7 +261,7 @@ interface NativeReader : NativeReadable {
     public int doubled () { return (int) scale ((double) read ()); }
 }
 
-abstract class NativeReaderBase : GLib.Object, NativeReader, NativeReadable {
+abstract class NativeReaderBase : GLib.Object, NativeReadable, NativeReader {
     public abstract int read ();
     public virtual double scale (double value) { return value; }
 }
@@ -1142,6 +1142,10 @@ def main():
              "must implement"),
             ('class Shape { public override int area () { return 0; } }', "no virtual method"),
             ('abstract class Shape {} void main () { var value = new Shape (); }', "abstract class"),
+            ('abstract class Shape { public Shape () {} }', "constructor of an abstract class"),
+            ('sealed class FinalShape {} class Square : FinalShape {}', "cannot inherit a sealed class"),
+            ('class Demo { public Demo () { this.other (); } public Demo.other () { this (); } }',
+             "cyclic constructor chain"),
             ('class Root {} interface Shape : Root { public abstract int area (); } class Square : Root, Shape {}',
              "must implement"),
             ('class Root {} interface Shape : Root {} class Square : Shape {}', "requires base class"),
@@ -1222,6 +1226,9 @@ def main():
             ginterfaces = fixture(directory, "ginterfaces.vala", GOBJECT_INTERFACES)
             expect(run(CFABRIC, ginterfaces, env=env), code=42)
             expect(run(CFABRIC, ginterfaces, env={**env, "CF_NO_OPT": "1"}), code=42)
+            reverse_interfaces = GOBJECT_INTERFACES.replace("NativeReadable, NativeReader",
+                                                            "NativeReader, NativeReadable")
+            expect(run(CFABRIC, "--lang=vala", "-e", reverse_interfaces, env=env), code=42)
             expect(run(CFABRIC, inheritance, env=env), inheritance_output, code=42)
             expect(run(CFABRIC, interfaces, env=env), code=42)
             expect(run(CFABRIC, casts, env=env), "disposed\n", code=42)
