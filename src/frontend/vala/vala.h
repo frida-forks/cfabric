@@ -28,6 +28,20 @@ typedef struct {
 #define V_NO_RECORD UINT16_MAX
 
 typedef struct {
+    VType type;
+    bool string_literal;
+    int64_t bits;
+} VConstant;
+
+typedef struct {
+    CfStr name, space;
+    VConstant value;
+    uint32_t initializer;
+    uint16_t record;
+    bool private, evaluating;
+} VConstantDecl;
+
+typedef struct {
     CfStr name;
     VType type;
     uint32_t offset;
@@ -67,12 +81,13 @@ typedef struct {
     VType type;
     uint32_t offset;
     bool sender;
+    VConstant constant;
 } VCapture;
 
 typedef struct {
     CfStr space;
     uint32_t body, captures, count;
-    uint16_t callback, destroy;
+    uint16_t callback, destroy, record;
 } VSignalClosure;
 
 typedef struct {
@@ -82,6 +97,8 @@ typedef struct {
     size_t param_count, param_capacity;
     VField *fields;
     size_t field_count, field_capacity;
+    VConstantDecl *constants;
+    size_t constant_count, constant_capacity;
     VRecord records[MAX_STRUCTS];
     VFunction functions[MAX_CORES];
     CfStr imports[MAX_STRUCTS];
@@ -102,13 +119,14 @@ typedef struct {
     int32_t offset;      /* field displacement for a memory place */
     enum VPlace place;
     enum VParamMode argument_mode;
-    bool owned_reference, temporary_record, read_only;
+    bool owned_reference, temporary_record, read_only, constant;
 } VExpr;
 
 typedef struct {
     CfStr name;
     VExpr value;
     bool owns;
+    VConstant constant;
 } VLocal;
 
 typedef struct VLoop {
@@ -130,6 +148,7 @@ typedef struct {
     uint16_t depth;
     const VLoop *loop;
     uint64_t address_taken[16];
+    bool constant_context;
 } VParser;
 
 typedef struct {
@@ -149,6 +168,14 @@ int vala_find_record(const VParser *p, CfStr space, CfStr name);
 VField *vala_field(VParser *p, uint16_t record, CfStr name);
 VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor);
 VExpr vala_expr(VParser *p);
+VConstant vala_constant_expression(VParser *p, VType type);
+VExpr vala_constant(VParser *p, VConstant constant);
+VExpr vala_fold_string(VParser *p, int op, VExpr left, VExpr right);
+uint16_t vala_fold_constant(VParser *p, uint8_t op, uint8_t flags, uint8_t cc,
+                            uint16_t a, uint16_t b);
+VConstantDecl *vala_find_constant(VParser *p, CfStr space, uint16_t record, CfStr name);
+void vala_evaluate_constant(VParser *p, VConstantDecl *decl);
+VExpr vala_constant_ref(VParser *p, VConstantDecl *decl);
 void vala_initialize_fields(VParser *p, uint16_t record, uint16_t address);
 VExpr vala_connect_signal(VParser *p, VExpr receiver, const char *signal);
 void vala_import_gobject(VParser *p);
@@ -202,6 +229,9 @@ void vala_branch(VParser *p, uint8_t op, uint16_t condition, uint32_t label);
 static inline VToken vala_peek(const VParser *p) { return p->unit->tokens[p->pos]; }
 static inline int vala_kind(const VParser *p) { return vala_peek(p).kind; }
 static inline int vala_line(const VParser *p) { return vala_peek(p).line; }
+static inline void vala_require_runtime(VParser *p) {
+    if (p->constant_context) cf_die(vala_line(p), "Vala: expected a constant expression");
+}
 static inline bool vala_take(VParser *p, int kind) {
     if (vala_kind(p) != kind) return false;
     p->pos++;

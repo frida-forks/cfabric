@@ -134,6 +134,33 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
 
 static VExpr update(VParser *p, VExpr target, bool decrement, bool post);
 
+static VConstantDecl *unqualified_constant(VParser *p, CfStr name) {
+    if (!p->unit->constant_count) return NULL;
+    VConstantDecl *decl = vala_find_constant(p, p->space, p->record, name);
+    if (!decl) decl = vala_find_constant(p, p->space, V_NO_RECORD, name);
+    if (!decl && p->space.len) decl = vala_find_constant(p, (CfStr){0}, V_NO_RECORD, name);
+    if (decl) return decl;
+    for (uint16_t i = 0; i < p->unit->import_count; i++) {
+        VConstantDecl *candidate = vala_find_constant(p, p->unit->imports[i], V_NO_RECORD, name);
+        if (!candidate) continue;
+        if (decl && decl != candidate)
+            cf_die(vala_line(p), "Vala: ambiguous constant '%.*s'", CF_STR_FMT(name));
+        decl = candidate;
+    }
+    return decl;
+}
+
+static VConstantDecl *qualified_constant(VParser *p, CfStr first, CfStr owner, CfStr name, uint16_t parts) {
+    if (!p->unit->constant_count || parts < 2 || parts > 3) return NULL;
+    if (parts == 2) {
+        VConstantDecl *decl = vala_find_constant(p, first, V_NO_RECORD, name);
+        if (decl) return decl;
+    }
+    CfStr space = parts == 3 ? first : (CfStr){0};
+    int record = vala_find_record(p, space, owner);
+    return record < 0 ? NULL : vala_find_constant(p, space, (uint16_t)record, name);
+}
+
 static VExpr builtin_name(VParser *p, CfStr first) {
     char name[CF_IDENT_SIZE];
     size_t length = 0;
@@ -146,6 +173,10 @@ static VExpr builtin_name(VParser *p, CfStr first) {
         memcpy(name + length, part.ptr, part.len);
         length += part.len;
         parts++;
+        if (vala_kind(p) != '(') {
+            VConstantDecl *decl = qualified_constant(p, first, previous, part, parts);
+            if (decl) return vala_constant_ref(p, decl);
+        }
         if (!vala_take(p, '.')) break;
         previous = part;
         part = vala_name(p);
@@ -224,25 +255,26 @@ static VExpr primary(VParser *p) {
     if (vala_take_word(p, CF_STR_LIT("false"))) return vala_value(VT(TY_BOOL), vala_int(p, 0));
     if (vala_take_word(p, CF_STR_LIT("null"))) return vala_value(VT(V_NULL), vala_int(p, 0));
     if (vala_take_word(p, CF_STR_LIT("new"))) {
+        vala_require_runtime(p);
         VType type = vala_type(p, true);
         if (vala_take(p, '[')) {
             if (type.array || vala_is_class(p, type) || vala_is_struct(p, type) ||
                 vala_types_equal(type, VT(TY_VOID)))
                 cf_die(vala_line(p), "Vala: array construction requires scalar elements");
-            VToken size = vala_peek(p);
-            vala_expect(p, V_INT, "a constant array size");
-            VExpr length = vala_number(p, size);
-            int64_t count = g_cf.consts[g_cf.nodes[length.wire].imm];
+            int line = vala_line(p);
+            VConstant size = vala_constant_expression(p, VT(UINT16_MAX));
             vala_expect(p, ']', "']'");
+            int64_t count = size.bits;
             uint64_t bytes = (uint64_t)count * vala_size(p, type);
-            if (count < 0 || count > INT32_MAX || bytes > INT32_MAX)
-                cf_die(size.line, "Vala: invalid array size");
+            if (!vala_is_numeric(size.type) || vala_flags(size.type) ||
+                count < 0 || count > INT32_MAX || bytes > INT32_MAX)
+                cf_die(line, "Vala: invalid array size");
             uint32_t align = vala_align(p, type);
             uint16_t storage = vala_stack(p, bytes ? (uint32_t)bytes : align, align);
             vala_copy(p, storage, V_NONE, (uint32_t)bytes, align);
             type.array = true;
             VExpr array = vala_value(type, storage);
-            array.length = length.wire;
+            array.length = vala_int(p, count);
             return array;
         }
         if (!vala_is_class(p, type) && !vala_is_struct(p, type))
@@ -261,14 +293,23 @@ static VExpr primary(VParser *p) {
 
     CfStr name = vala_name(p);
     if (cf_str_eq(name, CF_STR_LIT("this"))) {
+        vala_require_runtime(p);
         if (p->self == V_NONE) cf_die(token.line, "Vala: 'this' used outside an instance method");
         return vala_value(VT(TY_STRUCT_BASE + p->record), p->self);
     }
-    for (uint16_t i = p->local_count; i > 0; i--)
-        if (cf_str_eq(p->locals[i - 1].name, name)) return p->locals[i - 1].value;
+    for (uint16_t i = p->local_count; i > 0; i--) {
+        VLocal *local = &p->locals[i - 1];
+        if (!cf_str_eq(local->name, name)) continue;
+        if (local->constant.type.base) return vala_constant(p, local->constant);
+        vala_require_runtime(p);
+        return local->value;
+    }
     if (p->record != V_NO_RECORD && p->self != V_NONE) {
         VField *field = vala_field(p, p->record, name);
-        if (field) return vala_member(field, p->self);
+        if (field) {
+            vala_require_runtime(p);
+            return vala_member(field, p->self);
+        }
     }
     if (vala_kind(p) == '(') {
         VFunction *fn = p->record == V_NO_RECORD ? NULL :
@@ -279,6 +320,9 @@ static VExpr primary(VParser *p) {
             if (fn->receiver && p->self == V_NONE) cf_die(token.line, "Vala: instance method requires a receiver");
             return invoke(p, fn, vala_value(VT(TY_STRUCT_BASE + p->record), p->self));
         }
+    } else {
+        VConstantDecl *decl = unqualified_constant(p, name);
+        if (decl) return vala_constant_ref(p, decl);
     }
     return builtin_name(p, name);
 }
@@ -365,6 +409,9 @@ static VExpr binary(VParser *p, int op, VExpr left, VExpr right) {
     left = vala_rvalue(p, left);
     right = vala_rvalue(p, right);
     bool equality = op == V_EQ || op == V_NE;
+    if (p->constant_context && (equality || op == '+') &&
+        vala_types_equal(left.type, VT(V_STRING)) && vala_types_equal(right.type, VT(V_STRING)))
+        return vala_fold_string(p, op, left, right);
     if (equality && vala_types_equal(left.type, VT(V_STRING)) && vala_types_equal(right.type, VT(V_STRING)))
         return compare_strings(p, left, right, op == V_NE);
     if (equality && (vala_types_equal(left.type, VT(TY_BOOL)) || vala_is_pointer(left.type)) &&
@@ -437,6 +484,7 @@ static const struct { uint8_t precedence; int compound; } operators[V_DOTS + 1] 
 };
 
 static VExpr conditional(VParser *p, VExpr condition) {
+    vala_require_runtime(p);
     uint32_t otherwise = cf_new_label(vala_line(p)), use_yes = cf_new_label(vala_line(p));
     uint32_t end = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRZ, vala_bool(p, condition), otherwise);
@@ -483,6 +531,7 @@ static VExpr expression(VParser *p, int minimum) {
             vala_assign(p, left, right, false);
             left = vala_rvalue(p, left);
         } else if (op == V_AND || op == V_OR) {
+            vala_require_runtime(p);
             uint32_t end = cf_new_label(vala_line(p));
             VExpr slot = {.type = VT(TY_BOOL), .place = V_SLOT, .wire = vala_slot(p, VT(TY_BOOL))};
             uint16_t condition = vala_bool(p, left);

@@ -3,6 +3,8 @@
 uint16_t vala_node(VParser *p, uint8_t op, uint8_t flags, uint8_t aux,
                     uint16_t a, uint16_t b, uint16_t c, int32_t imm) {
     if (g_cf.node_count >= MAX_NODES) cf_die(vala_line(p), "Vala: netlist node limit exceeded");
+    if (p->constant_context && op != OP_CONST && op != OP_STR_ADDR)
+        return vala_fold_constant(p, op, flags, aux, a, b);
     return cf_ir_append(op, flags, aux, a, b, c, imm);
 }
 
@@ -97,6 +99,7 @@ VExpr vala_value(VType type, uint16_t wire) {
 }
 
 uint16_t vala_slot(VParser *p, VType type) {
+    vala_require_runtime(p);
     if (p->core->num_locals >= MAX_LOCALS) cf_die(vala_line(p), "Vala: too many local slots");
     uint8_t flags = vala_flags(type);
     cf_flop_count(p->core, flags & FLAG_FLOAT);
@@ -104,6 +107,7 @@ uint16_t vala_slot(VParser *p, VType type) {
 }
 
 uint16_t vala_stack(VParser *p, uint32_t size, uint32_t alignment) {
+    vala_require_runtime(p);
     uint32_t offset = (p->core->local_mem_bytes + alignment - 1) & ~(alignment - 1);
     if ((uint64_t)offset + size > INT32_MAX - 16u) cf_die(vala_line(p), "Vala: local frame too large");
     p->core->local_mem_bytes = offset + size;
@@ -170,7 +174,7 @@ VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
                 if (!explicit_cast) cf_die(vala_line(p), "Vala: floating-point to integer conversion requires a cast");
                 uint8_t op = ty_is_unsigned(vala_abi_type(type)) ? OP_FTOU : OP_FTOI;
                 /* x64's backend has no unsigned 64-bit truncation opcode. */
-                if (op == OP_FTOU && type.base == TY_U64 && g_cf.target_arch == ARCH_X64)
+                if (!p->constant_context && op == OP_FTOU && type.base == TY_U64 && g_cf.target_arch == ARCH_X64)
                     cf_die(vala_line(p), "Vala: floating-point to uint64 conversion is unsupported on x64");
                 wire = vala_node(p, op, FLAG_PURE | (src_flags & FLAG_F32), 0, wire, V_NONE, V_NONE, 0);
             }
@@ -245,6 +249,8 @@ static void copy_record(VParser *p, VType type, uint16_t destination, uint16_t s
 }
 
 void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
+    vala_require_runtime(p);
+    if (target.constant) cf_die(vala_line(p), "Vala: cannot assign to a constant");
     if (!initialize && target.read_only)
         cf_die(vala_line(p), "Vala: writing a captured variable is unsupported");
     if (target.place == V_VALUE) cf_die(vala_line(p), "Vala: assignment requires writable storage");
@@ -304,6 +310,7 @@ static VExpr variadic_arg(VParser *p, VExpr arg) {
 
 VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
                          VExpr *args, uint8_t count) {
+    vala_require_runtime(p);
     if (function->entry) cf_die(vala_line(p), "Vala: cannot call the program entry point");
     if (count < function->count || (!function->variadic && count != function->count))
         cf_die(vala_line(p), "Vala: '%.*s' expects %u arguments, got %u",
@@ -370,6 +377,7 @@ int vala_extern(VParser *p, const char *name, CType result, const CType *types,
 }
 
 VExpr vala_call_binding(VParser *p, const VBinding *binding, VExpr *args, uint8_t count) {
+    vala_require_runtime(p);
     if (count < binding->count || (!binding->variadic && count != binding->count))
         cf_die(vala_line(p), "Vala: wrong number of arguments to '%s'", binding->path);
     if (binding->glib) {

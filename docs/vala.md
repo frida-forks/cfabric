@@ -22,6 +22,13 @@ The CLI supports JIT execution, native object and executable output on hosted
 ARM64, and the existing scalar WebAssembly and Verilog targets. The library
 exposes cf_compile_vala() alongside cf_compile() and cf_compile_fab().
 
+## Constants
+
+Declare numeric, boolean, and string constants with `const` inside a function,
+at file or namespace scope, or on a struct or class. The frontend evaluates
+initializers during compilation. Constants can reference other constants and
+provide an array size, such as `new int[ROWS * COLUMNS]`.
+
 ## Struct methods and classes
 
     struct Point {

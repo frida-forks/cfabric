@@ -107,11 +107,38 @@ GIO_SIGNAL = r"""
 int main (string[] args) {
     var app = new GLib.Application ("org.example.CFabricSignal", GLib.ApplicationFlags.DEFAULT_FLAGS);
     var captured = 42;
+    const string STATUS = "captured";
     app.activate.connect (() => {
-        GLib.print ("captured=%d\n", captured);
+        GLib.print ("%s=%d\n", STATUS, captured);
         app.quit ();
     });
     return app.run (args);
+}
+"""
+
+CONSTANTS = r"""
+using Settings;
+
+public const int TOTAL = ROWS * COLUMNS;
+public const int ROWS = 3;
+namespace Settings {
+    public const int COLUMNS = 4;
+    public class Board {
+        private const int FIRST = 1;
+        public const int SIZE = TOTAL - 1;
+        public int first () { return FIRST; }
+    }
+}
+
+void main () {
+    const string DESCRIPTION = "board" + " size";
+    const int OFFSET = 2, INDEX = OFFSET << 1;
+    const float FACTOR = 2.5f * 2;
+    const bool MATCH = INDEX == 4;
+    int[] cells = new int[Settings.Board.SIZE + OFFSET];
+    cells[INDEX] = new Settings.Board ().first ();
+    print ("%s=%d first=%d factor=%.1f match=%d\n", DESCRIPTION,
+           cells.length, cells[INDEX], FACTOR, (int) MATCH);
 }
 """
 
@@ -196,12 +223,19 @@ def main():
         objects = fixture(directory, "objects.vala", OBJECTS)
         optimized = fixture(directory, "optimized.vala", OPTIMIZED)
         posix = fixture(directory, "posix.vala", POSIX)
+        constants = fixture(directory, "constants.vala", CONSTANTS)
+        constants_output = "board size=13 first=1 factor=5.0 match=1\n"
         expect(run(CFABRIC, numeric, "direct"), "49 32 3 4 direct\n")
         expect(run(CFABRIC, "--lang=vala", "-e", NUMERIC), "49 32 3 4 none\n")
         expect(run(CFABRIC, objects), "14 17 19 18\n")
         expect(run(CFABRIC, "--link", posix), "posix\n")
         alternate = fixture(directory, "posix.source", POSIX)
         expect(run(CFABRIC, "--link", "--lang=vala", alternate), "posix\n")
+        expect(run(CFABRIC, constants, env={**os.environ, "CF_NO_OPT": "1"}), constants_output)
+        example = ROOT / "examples/vala/constants.vala"
+        constant_netlist = run(CFABRIC, "--netlist", example, env={**os.environ, "CF_NO_OPT": "1"})
+        expect(constant_netlist, "3 x 4 = 12 cells\n")
+        assert "MUL" not in constant_netlist.stderr and "stack=0B" in constant_netlist.stderr
 
         netlist = run(CFABRIC, "--netlist", optimized)
         expect(netlist, code=42)
@@ -223,6 +257,12 @@ def main():
             ('class Demo : Object {} void main () {}', "inheritance"),
             ('void main () { var x = 1.5; int y = x; }', "requires a cast"),
             ('void main () { printf ("C only"); }', "unknown function"),
+            ('void main () { const int N = 1; N++; }', "cannot assign to a constant"),
+            ('void main () { int n = 1; const int N = n; }', "expected a constant expression"),
+            ('int get () { return 1; } const int N = get ();', "expected a constant expression"),
+            ('const int A = B; const int B = A;', "circular constant"),
+            ('const int N = 1 / 0;', "division by zero in constant expression"),
+            ('const uint8 N = 300;', "constant is out of range"),
         ):
             result = run(CFABRIC, "--lang=vala", "-e", source)
             assert result.returncode == 1 and diagnostic in result.stderr, result.stderr
@@ -230,6 +270,8 @@ def main():
         hosted = platform.machine() in ("arm64", "aarch64")
         if hosted:
             exe = directory / "program"
+            expect(run(CFABRIC, "--exe", "-o", exe, constants))
+            expect(run(exe), constants_output)
             expect(run(CFABRIC, "-o", exe, objects))
             expect(run(exe), "14 17 19 18\n")
             c_source = fixture(directory, "bridge.c", C_INTEROP)

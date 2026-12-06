@@ -304,8 +304,32 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
     skip_block(p);
 }
 
+static void declare_constant(VParser *p, uint8_t mods, CfStr symbol) {
+    if ((mods & MOD_EXTERN) || symbol.len)
+        cf_die(vala_line(p), "Vala: external constants are unsupported");
+    VType type = vala_type(p, true);
+    CfStr name = vala_name(p);
+    if (vala_find_constant(p, p->space, p->record, name))
+        cf_die(vala_line(p), "Vala: duplicate constant '%.*s'", CF_STR_FMT(name));
+    vala_expect(p, '=', "'=' in constant declaration");
+    uint32_t initializer = p->pos;
+    skip_initializer(p);
+    vala_expect(p, ';', "';' after constant declaration");
+    VUnit *u = p->unit;
+    u->constants = vala_grow(u->constants, &u->constant_capacity, sizeof(*u->constants),
+                             u->constant_count + 1);
+    u->constants[u->constant_count++] = (VConstantDecl){
+        .name = name, .space = p->space, .record = p->record, .initializer = initializer,
+        .value.type = type, .private = p->record != V_NO_RECORD && !(mods & MOD_PUBLIC),
+    };
+}
+
 static void declare_member(VParser *p, VRecord *record) {
     uint8_t mods = modifiers(p);
+    if (vala_take_word(p, CF_STR_LIT("const"))) {
+        declare_constant(p, mods, (CfStr){0});
+        return;
+    }
     if (vala_word(vala_peek(p), record->name)) {
         uint32_t save = p->pos++;
         if (vala_kind(p) == '(' || vala_kind(p) == '.') {
@@ -394,6 +418,8 @@ static void declarations(VParser *p, bool predeclare) {
                 p->pos++;
             if (vala_kind(p) == '{') skip_block(p);
             else if (!vala_take(p, ';')) cf_die(vala_line(p), "Vala: expected a declaration");
+        } else if (vala_take_word(p, CF_STR_LIT("const"))) {
+            declare_constant(p, mods, symbol);
         } else {
             VType result = vala_type(p, true);
             CfStr name = vala_name(p);
@@ -457,7 +483,7 @@ static VLocal *local(VParser *p, CfStr name, VExpr value, bool owns) {
             cf_die(vala_line(p), "Vala: duplicate local '%.*s'", CF_STR_FMT(name));
     if (p->local_count == MAX_LOCALS) cf_die(vala_line(p), "Vala: too many locals");
     VLocal *binding = &p->locals[p->local_count++];
-    *binding = (VLocal){name, value, owns};
+    *binding = (VLocal){.name = name, .value = value, .owns = owns};
     return binding;
 }
 
@@ -544,6 +570,16 @@ static void find_address_taken(VParser *p) {
 }
 
 static bool declaration(VParser *p) {
+    if (vala_take_word(p, CF_STR_LIT("const"))) {
+        VType type = vala_type(p, true);
+        do {
+            CfStr name = vala_name(p);
+            vala_expect(p, '=', "'=' in constant declaration");
+            VConstant value = vala_constant_expression(p, type);
+            local(p, name, vala_value(type, V_NONE), false)->constant = value;
+        } while (vala_take(p, ','));
+        return true;
+    }
     uint32_t start = p->pos;
     bool inferred = vala_take_word(p, CF_STR_LIT("var"));
     VType declared = inferred ? VT(TY_VOID) : vala_type(p, false);
@@ -869,6 +905,7 @@ static VExpr capture_place(VCapture capture, uint16_t environment) {
 }
 
 VExpr vala_connect_signal(VParser *p, VExpr receiver, const char *signal) {
+    vala_require_runtime(p);
     VUnit *u = p->unit;
     vala_expect(p, '(', "'(' after connect");
     vala_expect(p, '(', "'(' in signal callback");
@@ -890,23 +927,26 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, const char *signal) {
         if (shadowed) continue;
         VExpr value = local_var->value;
         VType type = value.type;
-        if (type.array || vala_is_struct(p, type) || type.stars || type.base == V_STRING ||
-            (value.place == V_MEMORY && !value.read_only))
-            cf_die(vala_line(p), "Vala: unsupported capture of '%.*s'", CF_STR_FMT(local_var->name));
-        /* The instance passed in by GObject already keeps the signal sender
-         * alive. Using it directly also avoids a self-owned reference cycle. */
-        bool sender = value.wire == receiver.wire && value.place == receiver.place &&
-                      value.offset == receiver.offset && vala_types_equal(value.type, receiver.type);
+        VCapture capture = {.name = local_var->name, .type = type, .offset = data_size,
+                            .constant = local_var->constant};
+        if (!capture.constant.type.base) {
+            if (type.array || vala_is_struct(p, type) || type.stars || type.base == V_STRING ||
+                (value.place == V_MEMORY && !value.read_only))
+                cf_die(vala_line(p), "Vala: unsupported capture of '%.*s'", CF_STR_FMT(local_var->name));
+            /* GObject supplies the sender, so this capture can avoid a reference cycle. */
+            capture.sender = value.wire == receiver.wire && value.place == receiver.place &&
+                             value.offset == receiver.offset && vala_types_equal(type, receiver.type);
+            local_var->value.read_only = true;
+            if (!capture.sender) data_size += 8;
+        }
         u->captures = vala_grow(u->captures, &u->capture_capacity, sizeof(*u->captures), u->capture_count + 1);
-        u->captures[u->capture_count++] = (VCapture){local_var->name, type, data_size, sender};
-        local_var->value.read_only = true;
-        if (!sender) data_size += 8;
+        u->captures[u->capture_count++] = capture;
     }
 
     uint16_t context = data_size ? vala_allocate(p, data_size) : vala_int(p, 0);
     for (size_t i = first; i < u->capture_count; i++) {
         VCapture capture = u->captures[i];
-        if (capture.sender) continue;
+        if (capture.sender || capture.constant.type.base) continue;
         for (uint16_t j = p->local_count; j > 0; j--) {
             const VLocal *local_var = &p->locals[j - 1];
             if (!cf_str_eq(local_var->name, capture.name)) continue;
@@ -919,7 +959,7 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, const char *signal) {
     uint16_t destroy = data_size ? vala_native_core(p, "signal_destroy", 2) : V_NONE;
     u->closures = vala_grow(u->closures, &u->closure_capacity, sizeof(*u->closures), u->closure_count + 1);
     u->closures[u->closure_count++] = (VSignalClosure){
-        .space = p->space, .body = body, .captures = first,
+        .space = p->space, .body = body, .captures = first, .record = p->record,
         .count = (uint32_t)u->capture_count - first, .callback = callback, .destroy = destroy,
     };
     uint16_t cb = vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, callback);
@@ -946,7 +986,7 @@ static void lower_signal_closure(VParser *p, VSignalClosure closure) {
     VFunction function = {.result = VT(TY_VOID), .record = V_NO_RECORD};
     p->function = &function;
     p->space = closure.space;
-    p->record = V_NO_RECORD;
+    p->record = closure.record;
     p->self = p->result = V_NONE;
     p->pos = closure.body;
     p->local_count = p->scope = 0;
@@ -960,7 +1000,7 @@ static void lower_signal_closure(VParser *p, VSignalClosure closure) {
         VCapture capture = p->unit->captures[closure.captures + i];
         VExpr value = capture.sender ? vala_value(capture.type, sender) : capture_place(capture, context);
         value.read_only = true;
-        local(p, capture.name, value, false);
+        local(p, capture.name, value, false)->constant = capture.constant;
     }
     p->scope = p->local_count;
     if (block(p)) emit_return(p, vala_value(VT(TY_VOID), V_NONE));
@@ -990,6 +1030,7 @@ void vala_compile_pipeline(const char *source) {
     cf_reset_ir();
     g_cf.str_used = 0;
     unit.param_count = unit.field_count = unit.function_count = unit.record_count = unit.import_count = 0;
+    unit.constant_count = 0;
     unit.retain_core = -1;
     unit.closure_count = unit.capture_count = 0;
     vala_lex(&unit, source);
@@ -1005,9 +1046,11 @@ void vala_compile_pipeline(const char *source) {
         bool found = false;
         for (uint16_t j = 0; j < unit.record_count; j++) found |= cf_str_eq(name, unit.records[j].space);
         for (uint16_t j = 0; j < unit.function_count; j++) found |= cf_str_eq(name, unit.functions[j].space);
+        for (size_t j = 0; j < unit.constant_count; j++) found |= cf_str_eq(name, unit.constants[j].space);
         if (!found) cf_die(0, "Vala: unknown namespace '%.*s'", CF_STR_FMT(name));
     }
     for (uint16_t i = 0; i < unit.record_count; i++) layout(&p, &unit.records[i]);
+    for (size_t i = 0; i < unit.constant_count; i++) vala_evaluate_constant(&p, &unit.constants[i]);
     int64_t parsed = cf_now_ns();
     for (uint16_t i = 0; i < unit.function_count; i++)
         if (!unit.functions[i].external) lower_function(&p, &unit.functions[i]);

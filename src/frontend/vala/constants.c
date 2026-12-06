@@ -1,0 +1,222 @@
+#include "vala.h"
+#include <stdlib.h>
+
+static VConstant read_constant(VParser *p, VExpr value) {
+    if (value.wire != V_NONE) {
+        const Node *node = &g_cf.nodes[value.wire];
+        if (node->op == OP_CONST)
+            return (VConstant){.type = value.type, .bits = g_cf.consts[node->imm]};
+        if (node->op == OP_STR_ADDR)
+            return (VConstant){.type = value.type, .bits = node->imm, .string_literal = true};
+    }
+    cf_die(vala_line(p), "Vala: expected a constant expression");
+}
+
+VExpr vala_constant(VParser *p, VConstant constant) {
+    uint8_t flags = vala_flags(constant.type);
+    uint16_t wire;
+    if (constant.string_literal) {
+        wire = vala_node(p, OP_STR_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, (int32_t)constant.bits);
+    } else if (flags) {
+        wire = vala_node(p, OP_CONST, FLAG_PURE | flags, 0, V_NONE, V_NONE, V_NONE,
+                         (int32_t)cf_add_const(constant.bits));
+    } else {
+        wire = vala_int(p, constant.bits);
+    }
+    VExpr value = vala_value(constant.type, wire);
+    value.constant = true;
+    return value;
+}
+
+VConstant vala_constant_expression(VParser *p, VType type) {
+    // Keep the normal expression parser and type rules, then discard its scratch IR.
+    uint32_t nodes = g_cf.node_count, constants = g_cf.const_count;
+    bool outer = p->constant_context;
+    p->constant_context = true;
+    VExpr value = vala_rvalue(p, vala_expr(p));
+    if (type.base == UINT16_MAX) type = value.type;
+    if (!vala_is_numeric(type) && !vala_types_equal(type, VT(TY_BOOL)) &&
+        !vala_types_equal(type, VT(V_STRING)))
+        cf_die(vala_line(p), "Vala: constants require a numeric, bool, or string type");
+    VExpr converted = vala_convert(p, value, type, false);
+    VConstant result = read_constant(p, converted);
+    if (vala_is_numeric(type) && vala_is_numeric(value.type) &&
+        !vala_flags(type) && !vala_flags(value.type)) {
+        int64_t original = read_constant(p, value).bits;
+        bool from_unsigned = ty_is_unsigned(vala_abi_type(value.type));
+        bool to_unsigned = ty_is_unsigned(vala_abi_type(type));
+        if (original != result.bits || (from_unsigned != to_unsigned && original < 0))
+            cf_die(vala_line(p), "Vala: constant is out of range for its declared type");
+    }
+    g_cf.node_count = nodes;
+    g_cf.const_count = constants;
+    p->constant_context = outer;
+    return result;
+}
+
+VConstantDecl *vala_find_constant(VParser *p, CfStr space, uint16_t record, CfStr name) {
+    for (size_t i = 0; i < p->unit->constant_count; i++) {
+        VConstantDecl *decl = &p->unit->constants[i];
+        if (decl->record == record && cf_str_eq(decl->name, name) &&
+            (record != V_NO_RECORD || cf_str_eq(decl->space, space)))
+            return decl;
+    }
+    return NULL;
+}
+
+void vala_evaluate_constant(VParser *p, VConstantDecl *decl) {
+    if (!decl->initializer) return;
+    if (decl->evaluating) cf_die(vala_line(p), "Vala: circular constant '%.*s'", CF_STR_FMT(decl->name));
+    decl->evaluating = true;
+    uint32_t pos = p->pos;
+    uint16_t record = p->record;
+    CfStr space = p->space;
+    p->pos = decl->initializer;
+    p->record = decl->record;
+    p->space = decl->space;
+    decl->value = vala_constant_expression(p, decl->value.type);
+    vala_expect(p, ';', "';' after constant declaration");
+    p->pos = pos;
+    p->record = record;
+    p->space = space;
+    decl->initializer = 0;
+    decl->evaluating = false;
+}
+
+VExpr vala_constant_ref(VParser *p, VConstantDecl *decl) {
+    if (decl->private && (p->record != decl->record || !cf_str_eq(p->space, decl->space)))
+        cf_die(vala_line(p), "Vala: constant '%.*s' is private", CF_STR_FMT(decl->name));
+    vala_evaluate_constant(p, decl);
+    return vala_constant(p, decl->value);
+}
+
+static const char *literal_text(VConstant constant) {
+    return constant.string_literal ? g_cf.str_pool + constant.bits : NULL;
+}
+
+VExpr vala_fold_string(VParser *p, int op, VExpr left, VExpr right) {
+    const char *a = literal_text(read_constant(p, left));
+    const char *b = literal_text(read_constant(p, right));
+    if (op == V_EQ || op == V_NE) {
+        bool equal = a && b ? !strcmp(a, b) : a == b;
+        return vala_value(VT(TY_BOOL), vala_int(p, op == V_EQ ? equal : !equal));
+    }
+    if (!a || !b) cf_die(vala_line(p), "Vala: string concatenation requires non-null constants");
+    size_t an = strlen(a), bn = strlen(b);
+    char *text = malloc(an + bn + 1);
+    if (!text) cf_die(vala_line(p), "Vala: cannot allocate string constant");
+    memcpy(text, a, an);
+    memcpy(text + an, b, bn + 1);
+    uint32_t offset = cf_store_literal(text, an + bn + 1);
+    free(text);
+    return vala_constant(p, (VConstant){.type = VT(V_STRING), .bits = offset, .string_literal = true});
+}
+
+static uint64_t operand(VParser *p, uint16_t wire) {
+    if (wire == V_NONE) return 0;
+    VConstant value = read_constant(p, vala_value(VT(TY_VOID), wire));
+    // A literal offset of zero still denotes a non-null address.
+    return (uint64_t)value.bits + value.string_literal;
+}
+
+static double float_value(uint64_t bits, bool single) {
+    if (single) {
+        uint32_t raw = (uint32_t)bits;
+        float value;
+        memcpy(&value, &raw, sizeof(value));
+        return value;
+    }
+    double value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static uint64_t float_bits(double value, bool single) {
+    if (single) {
+        float narrow = (float)value;
+        uint32_t bits;
+        memcpy(&bits, &narrow, sizeof(bits));
+        return bits;
+    }
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+static bool compare_constant(uint8_t cc, int order) {
+    switch (cc) {
+    case CC_EQ: return order == 0;
+    case CC_NE: return order != 0;
+    case CC_LT: case CC_LO: return order < 0;
+    case CC_LE: case CC_LS: return order <= 0;
+    case CC_GT: case CC_HI: return order > 0;
+    case CC_GE: case CC_HS: return order >= 0;
+    default: return false;
+    }
+}
+
+static uint64_t fold(VParser *p, uint8_t op, uint8_t flags, uint8_t cc, uint64_t a, uint64_t b) {
+    int64_t sa = (int64_t)a, sb = (int64_t)b;
+    unsigned shift = b & 63;
+    bool single = (flags & FLAG_F32) != 0;
+    switch (op) {
+    case OP_ADD: return a + b;
+    case OP_SUB: return a - b;
+    case OP_MUL: return a * b;
+    case OP_SDIV: case OP_SMOD:
+        if (sa == INT64_MIN && sb == -1) return op == OP_SDIV ? a : 0;
+        if (b) return op == OP_SDIV ? sa / sb : sa % sb;
+        break;
+    case OP_UDIV: case OP_UMOD:
+        if (b) return op == OP_UDIV ? a / b : a % b;
+        break;
+    case OP_AND: return a & b;
+    case OP_OR: return a | b;
+    case OP_XOR: return a ^ b;
+    case OP_SHL: return a << shift;
+    case OP_LSR: return a >> shift;
+    case OP_ASR: return sa >> shift;
+    case OP_NEG: return -a;
+    case OP_BITNOT: return ~a;
+    case OP_LNOT: return !a;
+    case OP_SXTB: return (int64_t)(int8_t)a;
+    case OP_SXTH: return (int64_t)(int16_t)a;
+    case OP_SXTW: return (int64_t)(int32_t)a;
+    case OP_UXTB: return (uint8_t)a;
+    case OP_UXTH: return (uint16_t)a;
+    case OP_UXTW: return (uint32_t)a;
+    case OP_CMP:
+        return compare_constant(cc, cc >= CC_LO ? (a > b) - (a < b) : (sa > sb) - (sa < sb));
+    case OP_FADD: return float_bits(float_value(a, single) + float_value(b, single), single);
+    case OP_FSUB: return float_bits(float_value(a, single) - float_value(b, single), single);
+    case OP_FMUL: return float_bits(float_value(a, single) * float_value(b, single), single);
+    case OP_FDIV: return float_bits(float_value(a, single) / float_value(b, single), single);
+    case OP_FNEG: return a ^ (UINT64_C(1) << (single ? 31 : 63));
+    case OP_FCMP: {
+        double x = float_value(a, single), y = float_value(b, single);
+        if (x != x || y != y) return cc == CC_NE;
+        return compare_constant(cc, (x > y) - (x < y));
+    }
+    case OP_F32_TO_F64: return float_bits(float_value(a, true), false);
+    case OP_F64_TO_F32: return float_bits(float_value(a, false), true);
+    case OP_ITOF: return single ? float_bits((float)sa, true) : float_bits((double)sa, false);
+    case OP_UTOF: return single ? float_bits((float)a, true) : float_bits((double)a, false);
+    case OP_FTOI: case OP_FTOU: {
+        double x = float_value(a, single);
+        if (op == OP_FTOI && x >= -0x1p63 && x < 0x1p63) return (int64_t)x;
+        if (op == OP_FTOU && x > -1 && x < 0x1p64) return (uint64_t)x;
+        cf_die(vala_line(p), "Vala: float constant is out of integer range");
+    }
+    default: cf_die(vala_line(p), "Vala: expected a constant expression");
+    }
+    cf_die(vala_line(p), "Vala: division by zero in constant expression");
+}
+
+uint16_t vala_fold_constant(VParser *p, uint8_t op, uint8_t flags, uint8_t cc,
+                            uint16_t a, uint16_t b) {
+    uint64_t bits = fold(p, op, flags, cc, operand(p, a), operand(p, b));
+    uint8_t result_flags = flags & (FLAG_FLOAT | FLAG_F32);
+    if (!(result_flags & FLAG_FLOAT)) result_flags = (int64_t)bits >= 0 ? FLAG_NONNEG : 0;
+    return cf_ir_append(OP_CONST, FLAG_PURE | result_flags, 0, V_NONE, V_NONE, V_NONE,
+                        (int32_t)cf_add_const((int64_t)bits));
+}

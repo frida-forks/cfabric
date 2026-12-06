@@ -11,10 +11,10 @@ Build CFabric with `make` and run these commands from the repository root.
 | `posix.vala` | `using Posix`, `STDOUT_FILENO`, and `write` | `hello from POSIX` |
 | `glib.vala` | `using GLib`, the monotonic clock, process environment, and `g_print` | `hello from GLib` |
 | `gtkhello.vala` | GTK 4 bindings, a GObject signal, and a capturing lambda | A window with “Hello, world!” |
-| `constants.vala` | Local `const` declarations and a constant expression | `3 x 4 = 12 cells` with `valac`. CFabric currently rejects `const`. |
+| `constants.vala` | Local `const` declarations and a constant expression | `3 x 4 = 12 cells` |
 
 ```sh
-for example in inference arrays objects native_out posix; do
+for example in inference arrays constants objects native_out posix; do
     ./cfabric "examples/vala/$example.vala" || exit $?
 done
 ./cfabric examples/vala/inference.vala meters
@@ -29,16 +29,13 @@ metadata and load the library for the JIT or link a native executable.
 /tmp/cfabric-vala-glib
 ```
 
-Use the reference compiler to check the POSIX profile, GLib bindings, or the
-constant-declaration probe.
+Use the reference compiler to check the POSIX profile or GLib bindings.
 
 ```sh
 valac --profile=posix -o /tmp/valac-posix examples/vala/posix.vala
 valac --pkg glib-2.0 -o /tmp/valac-glib examples/vala/glib.vala
-valac -o /tmp/valac-constants examples/vala/constants.vala
 /tmp/valac-posix
 /tmp/valac-glib
-/tmp/valac-constants
 ```
 
 ## GTK 4
