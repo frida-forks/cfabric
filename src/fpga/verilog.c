@@ -147,7 +147,8 @@ static void emit_verilog_core(const IPCore *core) {
         s_node_bb[i] = num_bb;
         if (n->op == OP_JMP || n->op == OP_BRZ || n->op == OP_BRNZ ||
             n->op == OP_BR_CMP || n->op == OP_BR_CMP_IMM || n->op == OP_RET ||
-            n->op == OP_CORE_TAIL || n->op == OP_CORE_CALL) {
+            n->op == OP_CORE_TAIL || n->op == OP_CORE_CALL ||
+            n->op == OP_MEM_LD || n->op == OP_MEM_ST) {
             s_bb_end[num_bb++] = i + 1;
             cur_has_nodes = false;
         }
