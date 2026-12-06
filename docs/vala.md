@@ -87,6 +87,9 @@ Derived constructors can call a base constructor with `base (...)` or
 `base.name (...)`. The default base constructor runs when the derived
 constructor omits the call. A base-class reference retains the full
 instance, and finalization runs the derived and base destructors in order.
+Non-compact source classes can declare virtual and abstract methods and
+override them. Calls through a base reference dispatch to the actual instance
+type. An explicit `base.method (...)` invokes the inherited implementation.
 
 `[Compact]` classes have a native field layout without a reference count
 header. An owning local releases the instance at scope exit, while an

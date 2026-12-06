@@ -3,7 +3,10 @@
 
 static VUnit unit;
 
-enum { MOD_STATIC = 1, MOD_PUBLIC = 2, MOD_PRIVATE = 4, MOD_EXTERN = 8, MOD_PROTECTED = 16 };
+enum {
+    MOD_STATIC = 1, MOD_PUBLIC = 2, MOD_PRIVATE = 4, MOD_EXTERN = 8, MOD_PROTECTED = 16,
+    MOD_VIRTUAL = 32, MOD_ABSTRACT = 64, MOD_OVERRIDE = 128,
+};
 
 static void skip_lambda_expression(VParser *p);
 
@@ -208,6 +211,9 @@ static uint8_t modifiers(VParser *p) {
         else if (vala_take_word(p, CF_STR_LIT("private"))) next = MOD_PRIVATE;
         else if (vala_take_word(p, CF_STR_LIT("protected"))) next = MOD_PROTECTED;
         else if (vala_take_word(p, CF_STR_LIT("extern"))) next = MOD_EXTERN;
+        else if (vala_take_word(p, CF_STR_LIT("virtual"))) next = MOD_VIRTUAL;
+        else if (vala_take_word(p, CF_STR_LIT("abstract"))) next = MOD_ABSTRACT;
+        else if (vala_take_word(p, CF_STR_LIT("override"))) next = MOD_OVERRIDE;
         else return bits;
         uint8_t visibility = MOD_PUBLIC | MOD_PRIVATE | MOD_PROTECTED;
         if (bits & next || ((next & visibility) && (bits & visibility)))
@@ -269,6 +275,12 @@ static bool native_delegate(VParser *p, VType type) {
 static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, bool ctor, VAttributes attr) {
     VRecord *record = p->record == V_NO_RECORD ? NULL : &p->unit->records[p->record];
     bool external = (mods & MOD_EXTERN) || p->binding_source || (record && record->foreign);
+    uint8_t dispatch = mods & (MOD_VIRTUAL | MOD_ABSTRACT | MOD_OVERRIDE);
+    if (dispatch && ((dispatch & (dispatch - 1)) || !record || !record->is_class ||
+                     record->compact || external || ctor || (mods & (MOD_STATIC | MOD_PRIVATE))))
+        cf_die(vala_line(p), "Vala: invalid modifier for a virtual method");
+    if ((mods & MOD_ABSTRACT) && !record->abstract)
+        cf_die(vala_line(p), "Vala: an abstract method requires an abstract class");
     if (external && (vala_is_struct(p, result) || (ctor && (!record || !record->foreign))))
         cf_die(vala_line(p), "Vala: unsupported external result type");
     if (external && !native_delegate(p, result))
@@ -290,7 +302,9 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
                       .receiver = record && !(mods & MOD_STATIC) && !(external && ctor), .ctor = ctor,
                       .receiver_last = external && attr.receiver_last,
                       .modifies_receiver = attr.modifies_receiver,
-                      .private = (mods & MOD_PRIVATE) != 0, .protected = (mods & MOD_PROTECTED) != 0};
+                      .private = (mods & MOD_PRIVATE) != 0, .protected = (mods & MOD_PROTECTED) != 0,
+                      .virtual_decl = (mods & (MOD_VIRTUAL | MOD_ABSTRACT)) != 0,
+                      .abstract = (mods & MOD_ABSTRACT) != 0, .override = (mods & MOD_OVERRIDE) != 0};
     CType types[MAX_CALL_ARGS];
     uint8_t abi_count = 0;
     if (vala_is_struct(p, result) || vala_delegate_has_target(p, result))
@@ -358,6 +372,10 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
     if (result.array) {
         if (abi_count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
         types[abi_count++] = vala_abi_type(VP(TY_I32));
+    }
+    if (fn->abstract) {
+        vala_expect(p, ';', "';' after abstract method");
+        return;
     }
     if (external) {
         char cname[CF_IDENT_SIZE];
@@ -790,12 +808,17 @@ static void declarations(VParser *p, bool predeclare) {
                 if (p->unit->record_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many types");
                 p->unit->records[p->unit->record_count++] = (VRecord){.name = name, .space = p->space,
                     .is_class = class_type, .compact = attr.compact, .opaque = attr.opaque,
+                    .abstract = (mods & MOD_ABSTRACT) != 0,
                     .foreign = foreign, .defined = foreign || enum_type, .cprefix = attr.cprefix,
                     .enum_kind = enum_type ? attr.flags ? 2 : 1 : 0,
                     .ref_function = attr.ref_function, .unref_function = attr.unref_function,
                     .dup_function = attr.dup_function, .free_function = attr.free_function,
                     .ref_function_void = attr.ref_function_void,
                     .release_core = -1, .parent = V_NO_RECORD};
+                if ((mods & MOD_ABSTRACT) && (!class_type || attr.compact || foreign))
+                    cf_die(vala_line(p), "Vala: only non-compact source classes can be abstract");
+                if (mods & (MOD_OVERRIDE | MOD_VIRTUAL))
+                    cf_die(vala_line(p), "Vala: invalid type modifier");
                 while (vala_kind(p) != '{' && vala_kind(p) != V_EOF && vala_kind(p) != '}') p->pos++;
                 skip_block(p);
             } else {
@@ -1881,6 +1904,7 @@ void vala_compile_pipeline(const char *source) {
         if (!found) cf_die(0, "Vala: unknown namespace '%.*s'", CF_STR_FMT(name));
     }
     for (uint16_t i = 0; i < unit.record_count; i++) layout(&p, &unit.records[i]);
+    vala_resolve_dispatch(&p);
     for (size_t i = 0; i < unit.constant_count; i++) vala_evaluate_constant(&p, &unit.constants[i]);
     prepare_defaults(&p);
     int64_t parsed = cf_now_ns();
@@ -1889,10 +1913,11 @@ void vala_compile_pipeline(const char *source) {
     while (function < unit.function_count || signal < unit.closure_count) {
         while (function < unit.function_count) {
             VFunction *fn = &unit.functions[function++];
-            if (!fn->external) lower_function(&p, fn);
+            if (!fn->external && !fn->abstract) lower_function(&p, fn);
         }
         if (signal < unit.closure_count) lower_signal_closure(&p, unit.closures[signal++]);
     }
     vala_emit_reference_helpers(&p);
+    vala_emit_dispatch_tables(&p);
     cf_codegen(start, parsed, cf_now_ns());
 }

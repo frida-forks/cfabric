@@ -99,6 +99,25 @@ int main () {
 }
 """
 
+VIRTUAL_METHODS = """
+abstract class Calculator {
+    protected abstract int scale (int n);
+    public virtual int value (int n = 6) { return scale (n); }
+}
+
+class FirstCalculator : Calculator {
+    protected override int scale (int n) { return n * 6; }
+    public override int value (int n) { return base.value (n) + 1; }
+}
+
+class SecondCalculator : FirstCalculator {
+    public override int value (int n) { return base.value (n) + 5; }
+}
+
+int calculate (Calculator calc) { return calc.value (); }
+int main () { return calculate (new SecondCalculator ()); }
+"""
+
 DYNAMIC_ARRAYS = r"""
 int main (string[] args) {
     int[] original = new int[args.length + 2];
@@ -762,6 +781,9 @@ def main():
         inheritance_output = "1 2 3 1 2 3 6 6 7 6 7 \n"
         expect(run(*posix_cli, inheritance), inheritance_output, code=42)
         expect(run(*posix_cli, inheritance, env={**os.environ, "CF_NO_OPT": "1"}), inheritance_output, code=42)
+        virtual = fixture(directory, "virtual.vala", VIRTUAL_METHODS)
+        expect(run(*posix_cli, virtual), code=42)
+        expect(run(*posix_cli, virtual, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
         compact = fixture(directory, "compact.vala", COMPACT)
         expect(run(*posix_cli, compact), code=42)
         destructors = fixture(directory, "destructors.vala", DESTRUCTORS)
@@ -835,6 +857,10 @@ def main():
             ('class First : Second {} class Second : First {}', "recursive value type"),
             ('class Parent { private int n; } class Child : Parent { int read () { return n; } }',
              "inaccessible"),
+            ('abstract class Shape { public abstract int area (); } class Square : Shape {}',
+             "must implement"),
+            ('class Shape { public override int area () { return 0; } }', "no virtual method"),
+            ('abstract class Shape {} void main () { var value = new Shape (); }', "abstract class"),
             ('void main () { var x = 1.5; int y = x; }', "requires a cast"),
             ('void main () { printf ("C only"); }', "unknown function"),
             ('void main () { const int N = 1; N++; }', "cannot assign to a constant"),
@@ -864,6 +890,8 @@ def main():
             expect(run(exe), "14 17 19 18\n")
             expect(run(*posix_cli, "-o", exe, inheritance))
             expect(run(exe), inheritance_output, code=42)
+            expect(run(*posix_cli, "-o", exe, virtual))
+            expect(run(exe), code=42)
             expect(run(*posix_cli, "-o", exe, compact))
             expect(run(exe), code=42)
             expect(run(*posix_cli, "-o", exe, closures))

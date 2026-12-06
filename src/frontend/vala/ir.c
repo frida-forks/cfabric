@@ -531,8 +531,15 @@ VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
     for (uint8_t i = function->count; i < count; i++)
         lowered[used++] = variadic_arg(p, args[i]);
     VType abi_result = function->modifies_receiver ? VP(TY_VOID) : indirect ? VT(TY_VOID) : function->result;
-    uint16_t wire = call(p, function->external ? OP_EXTERN_CALL : OP_CORE_CALL, function->core,
-                         abi_result, lowered, used, fixed);
+    uint8_t op = function->external ? OP_EXTERN_CALL : OP_CORE_CALL;
+    uint16_t target = function->core;
+    if (function->virtual_slot && !receiver.base_receiver) {
+        op = OP_CALL_IND;
+        target = vala_virtual_target(p, function, vala_rvalue(p, receiver).wire);
+    } else if (function->abstract) {
+        cf_die(vala_line(p), "Vala: cannot call an abstract base method");
+    }
+    uint16_t wire = call(p, op, target, abi_result, lowered, used, fixed);
     if (function->modifies_receiver) {
         VExpr head = vala_value(receiver.type, wire);
         head.owned_reference = true;
@@ -933,6 +940,7 @@ void vala_base_construct(VParser *p, uint16_t record_id, uint16_t address, CfStr
 VExpr vala_construct(VParser *p, uint16_t record_id, const VFunction *constructor,
                      VExpr *args, uint8_t count) {
     VRecord *record = &p->unit->records[record_id];
+    if (record->abstract) cf_die(vala_line(p), "Vala: cannot instantiate an abstract class");
     VType type = VT(TY_STRUCT_BASE + record_id);
     VExpr value = vala_value(type, V_NONE);
     if (record->foreign) {
@@ -944,9 +952,7 @@ VExpr vala_construct(VParser *p, uint16_t record_id, const VFunction *constructo
         if (!record->compact) {
             vala_node(p, OP_MEM_ST, 0, MEM_I64, value.wire, V_NONE, vala_int(p, 1), 0);
             if (record->release_core < 0) record->release_core = vala_native_core(p, "finalize", 1);
-            uint16_t finalize = vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE,
-                                         record->release_core);
-            vala_store_pointer(p, value.wire, 8, finalize);
+            vala_store_pointer(p, value.wire, 8, vala_class_table(p, record_id));
         }
     } else {
         value.temporary_record = true;
@@ -976,7 +982,8 @@ static void emit_reference_helper(VParser *p, int id, bool retain) {
         vala_branch(p, OP_BRNZ, refs, end);
         /* Destructors can call methods on the still-live instance. */
         vala_node(p, OP_MEM_ST, 0, MEM_I64, address, V_NONE, vala_int(p, 1), 0);
-        uint16_t finalize = vala_load_pointer(p, address, 8);
+        uint16_t table = vala_load_pointer(p, address, 8);
+        uint16_t finalize = vala_load_pointer(p, table, 0);
         VExpr arg = vala_value(VP(TY_VOID), address);
         call(p, OP_CALL_IND, finalize, VT(TY_VOID), &arg, 1, 1);
     }

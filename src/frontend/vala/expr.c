@@ -468,7 +468,9 @@ static VExpr primary(VParser *p) {
         vala_require_runtime(p);
         if (p->self == V_NONE || p->unit->records[p->record].parent == V_NO_RECORD)
             cf_die(token.line, "Vala: 'base' requires an instance with a base class");
-        return vala_value(VT(TY_STRUCT_BASE + p->unit->records[p->record].parent), p->self);
+        VExpr base = vala_value(VT(TY_STRUCT_BASE + p->unit->records[p->record].parent), p->self);
+        base.base_receiver = true;
+        return base;
     }
     for (uint16_t i = p->local_count; i > 0; i--) {
         VLocal *local = &p->locals[i - 1];
