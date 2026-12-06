@@ -20,7 +20,7 @@ static bool ident_char(unsigned char c) { return isalnum(c) || c == '_'; }
 
 void vala_lex(VUnit *unit, const char *source) {
     static const struct { const char *text; int kind; } operators[] = {
-        {"<<=", V_SHL_EQ}, {">>=", V_SHR_EQ}, {"...", V_DOTS},
+        {"=>", V_LAMBDA}, {"<<=", V_SHL_EQ}, {">>=", V_SHR_EQ}, {"...", V_DOTS},
         {"==", V_EQ}, {"!=", V_NE}, {"<=", V_LE}, {">=", V_GE},
         {"<<", V_SHL}, {">>", V_SHR}, {"&&", V_AND}, {"||", V_OR},
         {"++", V_INC}, {"--", V_DEC}, {"+=", V_ADD_EQ}, {"-=", V_SUB_EQ},

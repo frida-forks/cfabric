@@ -10,6 +10,7 @@ Build CFabric with `make` and run these commands from the repository root.
 | `native_out.vala` | Calling libc's math ABI through `extern`, `CCode`, and an `out` parameter | `whole=5 fraction=0.25` |
 | `posix.vala` | `using Posix`, `STDOUT_FILENO`, and `write` | `hello from POSIX` |
 | `glib.vala` | `using GLib`, the monotonic clock, process environment, and `g_print` | `hello from GLib` |
+| `gtkhello.vala` | GTK 4 bindings, a GObject signal, and a capturing lambda | A window with “Hello, world!” |
 | `constants.vala` | Local `const` declarations and a constant expression | `3 x 4 = 12 cells` with `valac`. CFabric currently rejects `const`. |
 
 ```sh
@@ -19,14 +20,12 @@ done
 ./cfabric examples/vala/inference.vala meters
 ```
 
-With the GLib development package and `pkg-config` installed, you can run the
-GLib example in the JIT or link it as a native executable on hosted ARM64.
-CFabric uses the linker flags from `pkg-config`.
+With the GLib development package installed, CFabric can read its `.pc`
+metadata and load the library for the JIT or link a native executable.
 
 ```sh
-pkg-config --modversion glib-2.0
-./cfabric examples/vala/glib.vala
-./cfabric -o /tmp/cfabric-vala-glib $(pkg-config --libs glib-2.0) examples/vala/glib.vala
+./cfabric --pkg glib-2.0 examples/vala/glib.vala
+./cfabric --pkg glib-2.0 -o /tmp/cfabric-vala-glib examples/vala/glib.vala
 /tmp/cfabric-vala-glib
 ```
 
@@ -41,3 +40,16 @@ valac -o /tmp/valac-constants examples/vala/constants.vala
 /tmp/valac-glib
 /tmp/valac-constants
 ```
+
+## GTK 4
+
+Install the GTK 4 development package, including `gtk4.pc`. CFabric resolves
+the package metadata and compiles the original Vala source to native code.
+The hello example uses the built-in GTK bindings.
+
+```sh
+./cfabric --pkg gtk4 -o /tmp/gtkhello examples/vala/gtkhello.vala
+/tmp/gtkhello
+```
+
+For comparison, build the same source with `valac --pkg gtk4`.

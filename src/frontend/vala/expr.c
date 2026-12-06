@@ -9,6 +9,7 @@ static bool is_imported(VParser *p, CfStr name) {
 }
 
 static VExpr address_of(VParser *p, VExpr value) {
+    if (value.read_only) cf_die(vala_line(p), "Vala: cannot take the address of a captured variable");
     if (value.place != V_MEMORY && !vala_is_struct(p, value.type))
         cf_die(vala_line(p), "Vala: address requires a memory-backed value");
     if (value.type.array || vala_is_class(p, value.type))
@@ -99,6 +100,16 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     if (!vala_is_struct(p, type) && !vala_is_class(p, type))
         cf_die(vala_line(p), "Vala: member access requires a struct or class");
     uint16_t record = type.base - TY_STRUCT_BASE;
+    if (vala_is_foreign(p, type) && vala_kind(p) == '.') {
+        for (uint16_t id = record; id != V_NO_RECORD; id = p->unit->records[id].parent) {
+            const char *signal = p->unit->records[id].void_signal;
+            if (!signal || !cf_str_eq(name, cf_str_cstr(signal))) continue;
+            p->pos++;
+            if (!vala_take_word(p, CF_STR_LIT("connect")))
+                cf_die(vala_line(p), "Vala: expected connect on '%s' signal", signal);
+            return vala_connect_signal(p, receiver, signal);
+        }
+    }
     if (vala_kind(p) == '(') {
         VFunction *fn = vala_function(p, record, (CfStr){0}, name, false);
         if (!fn || !fn->receiver)
@@ -176,6 +187,8 @@ static VExpr builtin_name(VParser *p, CfStr first) {
         return vala_call_binding(p, binding, args, count);
     }
 
+    VExpr native_constant;
+    if (vala_gobject_constant(p, cf_str(name, length), &native_constant)) return native_constant;
     static const struct { const char *name; int value; } constants[] = {
         {"STDIN_FILENO", 0}, {"STDOUT_FILENO", 1}, {"STDERR_FILENO", 2},
         {"EXIT_SUCCESS", 0}, {"EXIT_FAILURE", 1},

@@ -6,7 +6,7 @@
 enum VTokenKind {
     V_EOF = 0, V_ID = 256, V_INT, V_REAL, V_TEXT, V_CHAR,
     V_EQ, V_NE, V_LE, V_GE, V_SHL, V_SHR, V_AND, V_OR, V_INC, V_DEC,
-    V_ADD_EQ, V_SUB_EQ, V_MUL_EQ, V_DIV_EQ, V_MOD_EQ,
+    V_ADD_EQ, V_SUB_EQ, V_MUL_EQ, V_DIV_EQ, V_MOD_EQ, V_LAMBDA,
     V_AND_EQ, V_OR_EQ, V_XOR_EQ, V_SHL_EQ, V_SHR_EQ, V_DOTS, V_ARROW
 };
 
@@ -39,7 +39,9 @@ typedef struct {
     CfStr name, space;
     uint32_t first_field, field_count, size, align;
     int release_core;
-    bool is_class, defined, laying_out;
+    uint16_t parent;
+    const char *void_signal;
+    bool is_class, defined, laying_out, foreign;
 } VRecord;
 
 enum VParamMode { V_IN, V_REF, V_OUT };
@@ -48,6 +50,7 @@ typedef struct {
     CfStr name;
     VType type;
     enum VParamMode mode;
+    bool length_first;
 } VParam;
 
 typedef struct {
@@ -56,8 +59,21 @@ typedef struct {
     uint32_t params, body;
     uint16_t record, core;
     uint8_t count;
-    bool receiver, ctor, entry, private, external, variadic;
+    bool receiver, ctor, entry, private, external, variadic, floating_result;
 } VFunction;
+
+typedef struct {
+    CfStr name;
+    VType type;
+    uint32_t offset;
+    bool sender;
+} VCapture;
+
+typedef struct {
+    CfStr space;
+    uint32_t body, captures, count;
+    uint16_t callback, destroy;
+} VSignalClosure;
 
 typedef struct {
     VToken *tokens;
@@ -71,6 +87,10 @@ typedef struct {
     CfStr imports[MAX_STRUCTS];
     uint16_t record_count, function_count, import_count;
     int retain_core;
+    VCapture *captures;
+    VSignalClosure *closures;
+    size_t capture_count, capture_capacity;
+    size_t closure_count, closure_capacity;
 } VUnit;
 
 enum VPlace { V_VALUE, V_SLOT, V_MEMORY };
@@ -82,7 +102,7 @@ typedef struct {
     int32_t offset;      /* field displacement for a memory place */
     enum VPlace place;
     enum VParamMode argument_mode;
-    bool owned_reference, temporary_record;
+    bool owned_reference, temporary_record, read_only;
 } VExpr;
 
 typedef struct {
@@ -115,7 +135,7 @@ typedef struct {
 typedef struct {
     const char *path, *symbol;
     VType result;
-    VType params[5];
+    VType params[6];
     uint8_t count;
     bool variadic, glib;
 } VBinding;
@@ -130,6 +150,16 @@ VField *vala_field(VParser *p, uint16_t record, CfStr name);
 VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor);
 VExpr vala_expr(VParser *p);
 void vala_initialize_fields(VParser *p, uint16_t record, uint16_t address);
+VExpr vala_connect_signal(VParser *p, VExpr receiver, const char *signal);
+void vala_import_gobject(VParser *p);
+bool vala_gobject_constant(VParser *p, CfStr path, VExpr *out);
+bool vala_is_subtype(VParser *p, VType type, VType parent);
+bool vala_is_foreign(VParser *p, VType type);
+VExpr vala_ref_sink(VParser *p, VExpr object);
+uint16_t vala_allocate(VParser *p, uint32_t size);
+void vala_free(VParser *p, uint16_t pointer);
+uint16_t vala_read_parameter(VParser *p, VType type);
+uint16_t vala_native_core(VParser *p, const char *name, uint8_t count);
 
 int vala_extern(VParser *p, const char *name, CType result, const CType *types,
                 uint8_t count, bool variadic);

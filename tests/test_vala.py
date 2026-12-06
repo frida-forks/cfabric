@@ -103,6 +103,18 @@ int main () {
 }
 """
 
+GIO_SIGNAL = r"""
+int main (string[] args) {
+    var app = new GLib.Application ("org.example.CFabricSignal", GLib.ApplicationFlags.DEFAULT_FLAGS);
+    var captured = 42;
+    app.activate.connect (() => {
+        GLib.print ("captured=%d\n", captured);
+        app.quit ();
+    });
+    return app.run (args);
+}
+"""
+
 INTEROP = r"""
 public struct Point {
     public int x;
@@ -246,6 +258,24 @@ def main():
                 expect(run(exe), "ok:1\n")
         else:
             print("  [SKIP] GLib development package unavailable")
+        pkg_config = shutil.which("pkg-config")
+        if pkg_config and run(pkg_config, "--exists", "gio-2.0").returncode == 0:
+            gio = fixture(directory, "gio.vala", GIO_SIGNAL)
+            shims = directory / "bin"
+            shims.mkdir()
+            for tool in ("pkg-config", "valac"):
+                shim = fixture(shims, tool, "#!/bin/sh\nexit 99\n")
+                shim.chmod(0o755)
+            native_env = {**os.environ, "PATH": f"{shims}:{os.environ['PATH']}"}
+            expect(run(CFABRIC, "--pkg", "gio-2.0", gio, env=native_env), "captured=42\n")
+            if hosted:
+                expect(run(CFABRIC, "--pkg=gio-2.0", "-o", exe, gio, env=native_env))
+                expect(run(exe), "captured=42\n")
+                if run(pkg_config, "--exists", "gtk4").returncode == 0:
+                    gtk = ROOT / "examples/vala/gtkhello.vala"
+                    expect(run(CFABRIC, "--pkg", "gtk4", "-o", exe, gtk, env=native_env))
+                    help_text = run(exe, "--help")
+                    assert help_text.returncode == 0 and "--help-gapplication" in help_text.stdout, help_text.stderr
     test_library()
     print("PASS: direct Vala frontend, struct methods, class lifetimes, and native ABI")
 

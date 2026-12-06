@@ -40,11 +40,16 @@ VField *vala_field(VParser *p, uint16_t record_id, CfStr name) {
 }
 
 VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor) {
-    for (uint16_t i = 0; i < p->unit->function_count; i++) {
-        VFunction *fn = &p->unit->functions[i];
-        if (fn->record == record && fn->ctor == ctor && cf_str_eq(name, fn->name) &&
-            (record != V_NO_RECORD || cf_str_eq(space, fn->space)))
-            return fn;
+    for (;;) {
+        for (uint16_t i = 0; i < p->unit->function_count; i++) {
+            VFunction *fn = &p->unit->functions[i];
+            if (fn->record == record && fn->ctor == ctor && cf_str_eq(name, fn->name) &&
+                (record != V_NO_RECORD || cf_str_eq(space, fn->space)))
+                return fn;
+        }
+        if (ctor || record == V_NO_RECORD) break;
+        record = p->unit->records[record].parent;
+        if (record == V_NO_RECORD) break;
     }
     return NULL;
 }
@@ -247,7 +252,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
                 cf_die(vala_line(p), "Vala: too many function parameters");
             p->unit->params = vala_grow(p->unit->params, &p->unit->param_capacity,
                                        sizeof(*p->unit->params), p->unit->param_count + 1);
-            p->unit->params[p->unit->param_count++] = (VParam){param_name, type, mode};
+            p->unit->params[p->unit->param_count++] = (VParam){.name = param_name, .type = type, .mode = mode};
             fn->count++;
             types[abi_count++] = vala_abi_type(type);
             if (type.array) types[abi_count++] = vala_abi_type(VT(TY_I32));
@@ -369,7 +374,7 @@ static void declarations(VParser *p, bool predeclare) {
                 }
                 if (p->unit->record_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many types");
                 p->unit->records[p->unit->record_count++] = (VRecord){.name = name, .space = p->space,
-                                                                       .is_class = class_type, .release_core = -1};
+                                                                       .is_class = class_type, .release_core = -1, .parent = V_NO_RECORD};
                 skip_block(p);
             } else {
                 int id = vala_find_record(p, p->space, name);
@@ -850,14 +855,146 @@ static void lower_function(VParser *p, VFunction *fn) {
     core->local_mem_bytes = (core->local_mem_bytes + 15u) & ~15u;
 }
 
+static bool references_name(VParser *p, uint32_t first, uint32_t end, CfStr name) {
+    for (uint32_t i = first + 1; i < end; i++) {
+        const VToken *token = &p->unit->tokens[i];
+        if (vala_word(*token, name) && token[-1].kind != '.') return true;
+    }
+    return false;
+}
+
+static VExpr capture_place(VCapture capture, uint16_t environment) {
+    return (VExpr){.type = capture.type, .wire = environment, .place = V_MEMORY,
+                   .offset = (int32_t)capture.offset, .read_only = true};
+}
+
+VExpr vala_connect_signal(VParser *p, VExpr receiver, const char *signal) {
+    VUnit *u = p->unit;
+    vala_expect(p, '(', "'(' after connect");
+    vala_expect(p, '(', "'(' in signal callback");
+    vala_expect(p, ')', "')' for a parameterless signal callback");
+    vala_expect(p, V_LAMBDA, "'=>' in signal callback");
+    uint32_t body = p->pos;
+    skip_block(p);
+    uint32_t end = p->pos;
+    vala_expect(p, ')', "')' after callback");
+
+    uint32_t data_size = 0;
+    uint32_t first = (uint32_t)u->capture_count;
+    for (uint16_t i = p->local_count; i > 0; i--) {
+        VLocal *local_var = &p->locals[i - 1];
+        if (!references_name(p, body, end, local_var->name)) continue;
+        bool shadowed = false;
+        for (size_t j = first; j < u->capture_count; j++)
+            shadowed |= cf_str_eq(local_var->name, u->captures[j].name);
+        if (shadowed) continue;
+        VExpr value = local_var->value;
+        VType type = value.type;
+        if (type.array || vala_is_struct(p, type) || type.stars || type.base == V_STRING ||
+            (value.place == V_MEMORY && !value.read_only))
+            cf_die(vala_line(p), "Vala: unsupported capture of '%.*s'", CF_STR_FMT(local_var->name));
+        /* The instance passed in by GObject already keeps the signal sender
+         * alive. Using it directly also avoids a self-owned reference cycle. */
+        bool sender = value.wire == receiver.wire && value.place == receiver.place &&
+                      value.offset == receiver.offset && vala_types_equal(value.type, receiver.type);
+        u->captures = vala_grow(u->captures, &u->capture_capacity, sizeof(*u->captures), u->capture_count + 1);
+        u->captures[u->capture_count++] = (VCapture){local_var->name, type, data_size, sender};
+        local_var->value.read_only = true;
+        if (!sender) data_size += 8;
+    }
+
+    uint16_t context = data_size ? vala_allocate(p, data_size) : vala_int(p, 0);
+    for (size_t i = first; i < u->capture_count; i++) {
+        VCapture capture = u->captures[i];
+        if (capture.sender) continue;
+        for (uint16_t j = p->local_count; j > 0; j--) {
+            const VLocal *local_var = &p->locals[j - 1];
+            if (!cf_str_eq(local_var->name, capture.name)) continue;
+            vala_assign(p, capture_place(capture, context), local_var->value, true);
+            break;
+        }
+    }
+
+    uint16_t callback = vala_native_core(p, "signal", 2);
+    uint16_t destroy = data_size ? vala_native_core(p, "signal_destroy", 2) : V_NONE;
+    u->closures = vala_grow(u->closures, &u->closure_capacity, sizeof(*u->closures), u->closure_count + 1);
+    u->closures[u->closure_count++] = (VSignalClosure){
+        .space = p->space, .body = body, .captures = first,
+        .count = (uint32_t)u->capture_count - first, .callback = callback, .destroy = destroy,
+    };
+    uint16_t cb = vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, callback);
+    uint16_t notify = destroy == V_NONE ? vala_int(p, 0) :
+        vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, destroy);
+    uint16_t name = vala_node(p, OP_STR_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE,
+                              cf_store_literal(signal, strlen(signal) + 1));
+    VType handler_id = VT(cf_long_size() == 4 ? TY_U32 : TY_U64);
+    VBinding connect = {.path = "connect", .symbol = "g_signal_connect_data",
+        .result = handler_id, .params = {VP(TY_VOID), VT(V_STRING),
+            VP(TY_VOID), VP(TY_VOID), VP(TY_VOID), VT(TY_U32)}, .count = 6};
+    VExpr args[] = {
+        vala_value(VP(TY_VOID), vala_rvalue(p, receiver).wire),
+        vala_value(VT(V_STRING), name), vala_value(VP(TY_VOID), cb),
+        vala_value(VP(TY_VOID), context), vala_value(VP(TY_VOID), notify),
+        vala_value(VT(TY_U32), vala_int(p, 0)),
+    };
+    VExpr result = vala_call_binding(p, &connect, args, 6);
+    vala_discard(p, receiver);
+    return result;
+}
+
+static void lower_signal_closure(VParser *p, VSignalClosure closure) {
+    VFunction function = {.result = VT(TY_VOID), .record = V_NO_RECORD};
+    p->function = &function;
+    p->space = closure.space;
+    p->record = V_NO_RECORD;
+    p->self = p->result = V_NONE;
+    p->pos = closure.body;
+    p->local_count = p->scope = 0;
+    p->loop = NULL;
+    find_address_taken(p);
+    IPCore *core = p->core = &g_cf.cores[closure.callback];
+    core->start_node = g_cf.node_count;
+    uint16_t sender = vala_read_parameter(p, VP(TY_VOID));
+    uint16_t context = vala_read_parameter(p, VP(TY_VOID));
+    for (uint32_t i = 0; i < closure.count; i++) {
+        VCapture capture = p->unit->captures[closure.captures + i];
+        VExpr value = capture.sender ? vala_value(capture.type, sender) : capture_place(capture, context);
+        value.read_only = true;
+        local(p, capture.name, value, false);
+    }
+    p->scope = p->local_count;
+    if (block(p)) emit_return(p, vala_value(VT(TY_VOID), V_NONE));
+    core->end_node = g_cf.node_count;
+    core->local_mem_bytes = (core->local_mem_bytes + 15u) & ~15u;
+
+    if (closure.destroy == V_NONE) return;
+    core = p->core = &g_cf.cores[closure.destroy];
+    core->start_node = g_cf.node_count;
+    context = vala_read_parameter(p, VP(TY_VOID));
+    (void)vala_slot(p, VP(TY_VOID));  /* GClosureNotify's GClosure* parameter. */
+    for (uint32_t i = 0; i < closure.count; i++) {
+        VCapture capture = p->unit->captures[closure.captures + i];
+        if (capture.sender || !vala_is_class(p, capture.type)) continue;
+        VExpr value = capture_place(capture, context);
+        value.owned_reference = true;
+        vala_discard(p, value);
+    }
+    vala_free(p, context);
+    vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+    core->end_node = g_cf.node_count;
+    p->function = NULL;
+}
+
 void vala_compile_pipeline(const char *source) {
     int64_t start = cf_now_ns();
     cf_reset_ir();
     g_cf.str_used = 0;
     unit.param_count = unit.field_count = unit.function_count = unit.record_count = unit.import_count = 0;
     unit.retain_core = -1;
+    unit.closure_count = unit.capture_count = 0;
     vala_lex(&unit, source);
     VParser p = {.unit = &unit, .record = V_NO_RECORD, .self = V_NONE};
+    vala_import_gobject(&p);
     declarations(&p, true);
     vala_expect(&p, V_EOF, "end of source");
     p.pos = 0;
@@ -874,6 +1011,7 @@ void vala_compile_pipeline(const char *source) {
     int64_t parsed = cf_now_ns();
     for (uint16_t i = 0; i < unit.function_count; i++)
         if (!unit.functions[i].external) lower_function(&p, &unit.functions[i]);
+    for (size_t i = 0; i < unit.closure_count; i++) lower_signal_closure(&p, unit.closures[i]);
     vala_emit_reference_helpers(&p);
     cf_codegen(start, parsed, cf_now_ns());
 }

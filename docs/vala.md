@@ -57,14 +57,21 @@ locals, and return values.
 
 ## Native calls
 
-The frontend has built-in signatures for a subset of Posix, GLib.Environment,
-GLib timing and printing, and GLib.Math. For example, Posix.write calls libc
-write and GLib.get_monotonic_time calls g_get_monotonic_time through CFabric's
-native ABI support. JIT execution loads GLib when a GLib binding is used.
-Set CFABRIC_GLIB to the shared-library path to override discovery. When linking
-an executable, pass the GLib linker flags before the Vala file.
+The frontend has built-in signatures for a subset of Posix, GLib, GIO, and
+GTK 4. Add a package with `--pkg NAME` or `--pkg=NAME` before the source file.
+CFabric reads the installed `.pc` files, follows versioned dependencies,
+and collects compiler and linker flags. Use `PKG_CONFIG_PATH` to add search
+directories and `PKG_CONFIG_LIBDIR` to override the default directories.
 
-    ./cfabric -o example $(pkg-config --libs glib-2.0) example.vala
+    ./cfabric --pkg glib-2.0 -o example example.vala
+    ./cfabric --pkg gtk4 -o gtkhello examples/vala/gtkhello.vala
+
+Imported GObject instances use the library's reference operations. The GTK
+subset supports connecting parameterless signal lambdas with read-only
+captures. Captured objects stay alive until disconnection, and a capture
+that names the signal sender can use the callback's instance argument.
+This covers the GTK Hello World example with the built-in bindings. General
+VAPI loading and arbitrary delegate types remain outside this subset.
 
 Functions can also be declared directly in Vala source. Use extern to call
 a symbol with the same name or CCode to specify its native name.
@@ -81,6 +88,20 @@ the address of a typed local or field, including structs whose field layout
 matches the native declaration. CFabric can link a native object alongside a
 Vala file or resolve a symbol registered with cf_add_symbol() in an embedding
 host.
+
+## Runtime profiles
+
+Official Vala defaults to the GObject profile for GTK and other GType-based
+libraries. Its POSIX profile targets a libc baseline and implicitly imports
+`Posix`. The profile selects the default bindings, the `POSIX` or `GOBJECT`
+conditional symbol, and the runtime operations used by compiler-generated code.
+
+CFabric's built-in POSIX bindings already run without GLib. A compatible
+`--profile=posix` mode still needs profile-specific binding lookup,
+conditional compilation, and libc-based lowering for language features such
+as string ownership and delegate lifetimes. Use
+[posix.vala](../examples/vala/posix.vala) as the libc reference and
+[gtkhello.vala](../examples/vala/gtkhello.vala) as the GObject reference.
 
 This subset includes initialized locals, numeric inference, strings backed by
 literals or borrowed native pointers, fixed-size local arrays, and common
