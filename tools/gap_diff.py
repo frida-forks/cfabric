@@ -586,6 +586,7 @@ def main():
     ap.add_argument("--reps", type=int, default=3, help="Timed runs per engine (default: 3)")
     ap.add_argument("--topo", action="store_true", help="Print CFG & natural-loop Topology Error Inspector")
     ap.add_argument("--entropy", action="store_true", help="Print the Branch Entropy Inspector")
+    ap.add_argument("--deep", action="store_true", help="Run unified deep diagnostics (--topo --entropy + tools/ suite)")
     ap.add_argument("--baseline", dest="baseline_in", help="Compare against a previous --json scan to flag dirty areas")
     ap.add_argument("--json", dest="json_out", help="Optional path to write JSON report")
     args = ap.parse_args()
@@ -669,6 +670,25 @@ def main():
 
     if args.baseline_in:
         print_baseline_diff(results, args.baseline_in)
+
+    if args.deep:
+        args.topo = True
+        args.entropy = True
+        print("\n=== Unified Deep Diagnostics ===")
+        for tool in ["cost_attribution.py", "simd_survey.py", "simd_value.py", "frame_check.py", "density_report.py"]:
+            tpath = os.path.join(os.path.dirname(__file__), tool)
+            if os.path.exists(tpath):
+                print(f"\n--- {tool} ---")
+                try:
+                    r = subprocess.run([sys.executable, tpath], capture_output=True, text=True, timeout=90)
+                    out = (r.stdout or "") + (r.stderr or "")
+                    lines = [ln for ln in out.splitlines() if ln.strip()]
+                    for ln in lines[:20]:
+                        print(f"  {ln}")
+                    if len(lines) > 20:
+                        print(f"  ... ({len(lines) - 20} more lines)")
+                except subprocess.TimeoutExpired:
+                    print(f"  [TIMEOUT] {tool} exceeded 90s")
 
     if args.json_out:
         with open(args.json_out, "w") as f:

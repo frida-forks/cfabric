@@ -1366,6 +1366,73 @@ _pun_src = _load_punity_kernel()
 if _pun_src:
     BENCHMARKS["Punity 2D+DSP (31M px)"] = (1, 1, _pun_src)
 
+BENCHMARKS["Core War (80k cycles)"] = (5, 25, """
+#define CORE_SIZE 8000
+#define MAX_PROCS 64
+typedef enum { CW_DAT=0, CW_MOV, CW_ADD, CW_JMP } CwOp;
+typedef enum { CW_IMM=0, CW_DIR, CW_IND } CwMode;
+typedef struct { CwOp op; CwMode ma, mb; int a, b; } CwCell;
+typedef struct { int procs[MAX_PROCS]; int head, tail, count, alive; } CwWarrior;
+
+static CwCell cw_core[CORE_SIZE];
+static CwWarrior cw_w[2];
+
+static int cw_wrap(int x) { int r = x % CORE_SIZE; return r < 0 ? r + CORE_SIZE : r; }
+static void cw_push(CwWarrior *w, int pc) {
+    if (w->count >= MAX_PROCS) return;
+    w->procs[w->tail] = cw_wrap(pc);
+    w->tail = (w->tail + 1) % MAX_PROCS;
+    w->count++;
+}
+static int cw_pop(CwWarrior *w) {
+    int pc = w->procs[w->head];
+    w->head = (w->head + 1) % MAX_PROCS;
+    w->count--;
+    return pc;
+}
+static int cw_addr(int pc, CwMode m, int val) {
+    if (m == CW_DIR) return cw_wrap(pc + val);
+    if (m == CW_IND) { int p = cw_wrap(pc + val); return cw_wrap(p + cw_core[p].b); }
+    return pc;
+}
+static void cw_step(CwWarrior *w) {
+    if (!w->alive || w->count == 0) { w->alive = 0; return; }
+    int pc = cw_pop(w);
+    CwCell ir = cw_core[pc];
+    int aa = cw_addr(pc, ir.ma, ir.a);
+    int ab = cw_addr(pc, ir.mb, ir.b);
+    if (ir.op == CW_DAT) { if (w->count == 0) w->alive = 0; return; }
+    if (ir.op == CW_MOV) {
+        if (ir.ma == CW_IMM) cw_core[ab].b = ir.a;
+        else cw_core[ab] = cw_core[aa];
+        cw_push(w, pc + 1);
+    } else if (ir.op == CW_ADD) {
+        cw_core[ab].b += (ir.ma == CW_IMM) ? ir.a : cw_core[aa].b;
+        cw_push(w, pc + 1);
+    } else if (ir.op == CW_JMP) {
+        cw_push(w, aa);
+    }
+}
+static int64_t bench_kernel(int64_t zero) {
+    (void)zero;
+    for (int i = 0; i < CORE_SIZE; i++) cw_core[i] = (CwCell){CW_DAT, CW_IMM, CW_IMM, 0, 0};
+    cw_core[0] = (CwCell){CW_MOV, CW_DIR, CW_DIR, 0, 1};
+    cw_core[2000] = (CwCell){CW_ADD, CW_IMM, CW_DIR, 4, 3};
+    cw_core[2001] = (CwCell){CW_MOV, CW_DIR, CW_IND, 2, 2};
+    cw_core[2002] = (CwCell){CW_JMP, CW_DIR, CW_DIR, -2, 0};
+    cw_core[2003] = (CwCell){CW_DAT, CW_IMM, CW_IMM, 0, 0};
+    cw_w[0] = (CwWarrior){{0}, 0, 0, 0, 1}; cw_push(&cw_w[0], 0);
+    cw_w[1] = (CwWarrior){{0}, 0, 0, 0, 1}; cw_push(&cw_w[1], 2000);
+    int cyc = 0;
+    for (; cyc < 80000; cyc++) {
+        cw_step(&cw_w[0]);
+        cw_step(&cw_w[1]);
+        if (!cw_w[0].alive || !cw_w[1].alive) break;
+    }
+    return (int64_t)cyc;
+}
+""")
+
 
 def build_source(warmup_iters, timed_iters, kernel_src):
     defs = (
