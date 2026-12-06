@@ -16,6 +16,20 @@ CORE_SRCS := src/runtime.c \
              src/c_synth.c \
              src/fab_lexer.c \
              src/fab_synth.c \
+             src/micro_common.c \
+             src/micro_python.c \
+             src/micro_rust.c \
+             src/micro_go.c \
+             src/micro_js.c \
+             src/micro_java.c \
+             src/micro_php.c \
+             src/micro_basic.c \
+             src/micro_forth.c \
+             src/micro_julia.c \
+             src/micro_lua.c \
+             src/micro_r.c \
+             src/micro_fortran.c \
+             src/micro_pascal.c \
              src/opt.c \
              src/pnr.c \
              src/bitstream_arm64.c \

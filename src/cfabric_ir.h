@@ -1255,6 +1255,7 @@ void     cf_bm_xtensa_write_elf(const char *out_path, const uint8_t *code, uint3
                                 uint32_t entry_off, uint32_t init_off, bool has_init,
                                 const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
 void     cf_verilog_emit(int out_fd);
+void     cf_verilog_emit_tb(int out_fd);
 
 /* Debug netlist dump (netlist_dump.c).  Shared by `--netlist` and by the
  * linker's per-TU hook (CF_LINK_NETLIST). */

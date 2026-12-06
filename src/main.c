@@ -12,6 +12,10 @@
  *   --bare-metal      Emit bootable bare-metal kernel (-o kernel.bin / kernel.elf)
  * ============================================================================ */
 #include "cfabric_ir.h"
+#include "micro_common.h"
+
+static MicroLang g_micro_lang = MICRO_LANG_AUTO;
+static bool g_verilog_tb = false;
 #include "cfabric.h"
 
 #include <stdio.h>
@@ -851,7 +855,14 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--disasm") == 0)     { g_cf.cli_flags |= CLI_DUMP_DISASM;  continue; }
         if (strcmp(a, "--stats") == 0)      { g_cf.cli_flags |= CLI_DUMP_STATS;   continue; }
         if (strcmp(a, "--emit-only") == 0)  { g_cf.cli_flags |= CLI_EMIT_ONLY;    continue; }
+        if (strncmp(a, "--lang=", 7) == 0) {
+            g_micro_lang = micro_parse_lang_flag(a + 7);
+            if (g_micro_lang == MICRO_LANG_AUTO && strcmp(a + 7, "auto") != 0)
+                cf_die(0, "unknown --lang=%s", a + 7);
+            continue;
+        }
         if (strcmp(a, "--verilog") == 0)    { g_cf.cli_flags |= CLI_VERILOG;      continue; }
+        if (strcmp(a, "--tb") == 0)         { g_verilog_tb = true;                continue; }
         if (strcmp(a, "--bare-metal") == 0) { g_cf.cli_flags |= CLI_BARE_METAL;   continue; }
         if (strcmp(a, "--exe") == 0)        { g_cf.cli_flags |= CLI_HOSTED_EXE;  continue; }
         if (strcmp(a, "-c") == 0)           { g_cf.cli_flags |= CLI_HOSTED_OBJ;  continue; }
@@ -1235,9 +1246,12 @@ int main(int argc, char **argv) {
         memset(g_cf_pgo_core_counts, 0, sizeof(g_cf_pgo_core_counts));
         memset(g_cf_pgo_lbl_counts,  0, sizeof(g_cf_pgo_lbl_counts));
     }
-    if (input_arg && strlen(input_arg) > 4 && strcmp(input_arg + strlen(input_arg) - 4, ".fab") == 0) {
+    MicroLang lang = (g_micro_lang != MICRO_LANG_AUTO) ? g_micro_lang : micro_detect_lang(input_arg);
+    if (lang == MICRO_LANG_FAB) {
         extern void fab_compile_pipeline(const char *src);
         fab_compile_pipeline(source);
+    } else if (lang != MICRO_LANG_C) {
+        micro_compile(lang, source);
     } else {
         cf_compile_pipeline(source);
     }
@@ -1301,6 +1315,7 @@ int main(int argc, char **argv) {
             if (out_fd < 0) cf_die(0, "cannot create Verilog file '%s'", out_path);
         }
         cf_verilog_emit(out_fd);
+        if (g_verilog_tb) cf_verilog_emit_tb(out_fd);
         if (out_path) close(out_fd);
         if (g_cf.cli_flags & CLI_DUMP_STATS) {
             fprintf(stderr, "[CFabric Verilog] compile=%.1f us | nodes=%u live=%u mux=%u dsp=%u\n",

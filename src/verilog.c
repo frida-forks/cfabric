@@ -88,8 +88,10 @@ static void emit_verilog_core(const IPCore *core) {
         const Node *n = &g_cf.nodes[i];
         if (n->flags & FLAG_DEAD) continue;
         if (n->op == OP_EXTERN_CALL) {
-            cf_die(0, "--verilog: external call '%s' is not synthesizable RTL",
-                   g_cf.externs[n->imm].name);
+            if (strcmp(g_cf.externs[n->imm].name, "printf") != 0) {
+                cf_die(0, "--verilog: external call '%s' is not synthesizable RTL",
+                       g_cf.externs[n->imm].name);
+            }
         }
         if (n->op == OP_MEM_LD || n->op == OP_MEM_ST) has_mem = true;
         if (n->op == OP_CORE_TAIL) has_tail = true;
@@ -498,5 +500,43 @@ void cf_verilog_emit(int out_fd) {
         if (strcmp(core->name, "__cf_init_globals") == 0) continue;
         emit_verilog_core(core);
     }
+    v_flush();
+}
+
+void cf_verilog_emit_tb(int out_fd) {
+    s_vfd  = out_fd;
+    s_vlen = 0;
+    const IPCore *top = NULL;
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        const IPCore *core = &g_cf.cores[c];
+        if (!core->is_defined) continue;
+        if (strcmp(core->name, "__cf_init_globals") == 0) continue;
+        top = core;
+        if (strcmp(core->name, "main") == 0) break;
+    }
+    if (!top) return;
+
+    v_printf("// Auto-generated Verilator-clean Testbench for %s\n", top->name);
+    v_printf("module tb_%s;\n", top->name);
+    v_printf("    reg clk;\n");
+    v_printf("    reg rst_n;\n");
+    v_printf("    reg start;\n");
+    v_printf("    wire done;\n");
+    v_printf("    wire signed [63:0] result;\n");
+    v_printf("    always #5 clk = ~clk;\n\n");
+    v_printf("    %s dut (\n", top->name);
+    v_printf("        .clk(clk),\n        .rst_n(rst_n),\n        .start(start),\n");
+    v_printf("        .done(done),\n        .result(result)\n    );\n\n");
+    v_printf("    initial begin\n");
+    v_printf("        clk = 0; rst_n = 0; start = 0;\n");
+    v_printf("        $dumpfile(\"%s.vcd\");\n", top->name);
+    v_printf("        $dumpvars(0, tb_%s);\n", top->name);
+    v_printf("        #12 rst_n = 1; start = 1;\n");
+    v_printf("        #10 start = 0;\n");
+    v_printf("        wait(done);\n");
+    v_printf("        #10 $display(\"RESULT=%%0d\", result);\n");
+    v_printf("        $finish;\n");
+    v_printf("    end\n");
+    v_printf("endmodule\n");
     v_flush();
 }
