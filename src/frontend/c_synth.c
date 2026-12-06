@@ -6449,7 +6449,7 @@ static void synth_stmt_value(ExprVal *value) {
          * executes only one. Keep the branching form on RV64 (same reason the SIMD
          * path is disabled for it). */
         uint32_t probe = cf_token_pos;
-        if (g_cf.target_arch != ARCH_RV64 && g_cf.target_arch != ARCH_XTENSA &&
+        if (0 && g_cf.target_arch != ARCH_RV64 && g_cf.target_arch != ARCH_XTENSA &&
             can_mux_branch(&probe) && g_cf.tokens[probe].kind == TOK_KW_ELSE) {
             uint32_t probe_else = probe + 1;
             if (can_mux_branch(&probe_else)) {
