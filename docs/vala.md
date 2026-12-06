@@ -90,6 +90,10 @@ instance, and finalization runs the derived and base destructors in order.
 Non-compact source classes can declare virtual and abstract methods and
 override them. Calls through a base reference dispatch to the actual instance
 type. An explicit `base.method (...)` invokes the inherited implementation.
+Interfaces can require a source base class and other interfaces. Source
+classes can implement abstract and virtual interface methods, either by
+name or with an interface-qualified implementation. Interface references
+retain the instance and dispatch to the correct implementation.
 
 `[Compact]` classes have a native field layout without a reference count
 header. An owning local releases the instance at scope exit, while an

@@ -64,20 +64,37 @@ VField *vala_field(VParser *p, uint16_t record, CfStr name) {
 static VFunction *local_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor) {
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
         VFunction *fn = &p->unit->functions[i];
-        if (!fn->specialization && fn->record == record && fn->ctor == ctor && cf_str_eq(name, fn->name) &&
+        if (!fn->specialization && !fn->interface_implementation &&
+            fn->record == record && fn->ctor == ctor && cf_str_eq(name, fn->name) &&
             (record != V_NO_RECORD || cf_str_eq(space, fn->space)))
             return fn;
     }
     return NULL;
 }
 
-VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor) {
-    for (;;) {
-        VFunction *fn = local_function(p, record, space, name, ctor);
-        if (fn || ctor || record == V_NO_RECORD) return fn;
-        record = p->unit->records[record].parent;
-        if (record == V_NO_RECORD) return NULL;
+VFunction *vala_class_function(VParser *p, uint16_t record, CfStr name) {
+    for (; record != V_NO_RECORD; record = p->unit->records[record].parent) {
+        VFunction *fn = local_function(p, record, (CfStr){0}, name, false);
+        if (fn) return fn;
     }
+    return NULL;
+}
+
+VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor) {
+    if (ctor || record == V_NO_RECORD) return local_function(p, record, space, name, ctor);
+    VFunction *found = vala_class_function(p, record, name);
+    if (found) return found;
+    for (; record != V_NO_RECORD; record = p->unit->records[record].parent) {
+        const VRecord *type = &p->unit->records[record];
+        for (uint16_t i = 0; i < type->interface_count; i++) {
+            uint16_t iface = p->unit->interfaces[type->first_interface + i];
+            VFunction *candidate = vala_function(p, iface, (CfStr){0}, name, false);
+            if (found && candidate && found != candidate)
+                cf_die(vala_line(p), "Vala: ambiguous interface method '%.*s'", CF_STR_FMT(name));
+            if (candidate) found = candidate;
+        }
+    }
+    return found;
 }
 
 bool vala_can_access(VParser *p, uint16_t record, bool private, bool protected) {
@@ -261,6 +278,10 @@ static void set_core_name(VParser *p, IPCore *core, VFunction *fn) {
         return;
     }
     /* Include lengths to keep namespace, type, and member names unambiguous. */
+    if (fn->interface_implementation) {
+        snprintf(core->name, sizeof(core->name), "__cf_vala_implementation_%u", fn->core);
+        return;
+    }
     length = snprintf(core->name, sizeof(core->name), "__cf_vala_%zu_%.*s_%zu_%.*s_%s%.*s",
                       fn->space.len, CF_STR_FMT(fn->space), owner.len, CF_STR_FMT(owner),
                       fn->ctor ? "new_" : "call_", CF_STR_FMT(fn->name));
@@ -272,21 +293,22 @@ static bool native_delegate(VParser *p, VType type) {
     return !vala_is_delegate(type) || p->unit->delegates[type.base - V_DELEGATE_BASE].no_target;
 }
 
-static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, bool ctor, VAttributes attr) {
+static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, bool ctor,
+                            VAttributes attr, uint16_t implemented_interface) {
     VRecord *record = p->record == V_NO_RECORD ? NULL : &p->unit->records[p->record];
     bool external = (mods & MOD_EXTERN) || p->binding_source || (record && record->foreign);
     uint8_t dispatch = mods & (MOD_VIRTUAL | MOD_ABSTRACT | MOD_OVERRIDE);
     if (dispatch && ((dispatch & (dispatch - 1)) || !record || !record->is_class ||
                      record->compact || external || ctor || (mods & (MOD_STATIC | MOD_PRIVATE))))
         cf_die(vala_line(p), "Vala: invalid modifier for a virtual method");
-    if ((mods & MOD_ABSTRACT) && !record->abstract)
+    if ((mods & MOD_ABSTRACT) && !record->abstract && !record->interface)
         cf_die(vala_line(p), "Vala: an abstract method requires an abstract class");
     if (external && (vala_is_struct(p, result) || (ctor && (!record || !record->foreign))))
         cf_die(vala_line(p), "Vala: unsupported external result type");
     if (external && !native_delegate(p, result))
         cf_die(vala_line(p), "Vala: native delegates require CCode has_target = false");
     if (external && ctor) result = VT(TY_STRUCT_BASE + p->record);
-    if (local_function(p, p->record, p->space, name, ctor))
+    if (!implemented_interface && local_function(p, p->record, p->space, name, ctor))
         cf_die(vala_line(p), "Vala: duplicate function '%.*s'", CF_STR_FMT(name));
     if (p->unit->function_count == MAX_CORES)
         cf_die(vala_line(p), "Vala: too many functions");
@@ -304,7 +326,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
                       .modifies_receiver = attr.modifies_receiver,
                       .private = (mods & MOD_PRIVATE) != 0, .protected = (mods & MOD_PROTECTED) != 0,
                       .virtual_decl = (mods & (MOD_VIRTUAL | MOD_ABSTRACT)) != 0,
-                      .abstract = (mods & MOD_ABSTRACT) != 0, .override = (mods & MOD_OVERRIDE) != 0};
+                      .abstract = (mods & MOD_ABSTRACT) != 0, .override = (mods & MOD_OVERRIDE) != 0,
+                      .interface_implementation = implemented_interface};
     CType types[MAX_CALL_ARGS];
     uint8_t abi_count = 0;
     if (vala_is_struct(p, result) || vala_delegate_has_target(p, result))
@@ -508,13 +531,13 @@ static void declare_member(VParser *p, VRecord *record) {
     uint8_t mods = modifiers(p);
     if (vala_take(p, '~')) {
         CfStr name = vala_name(p);
-        if (!record->is_class || record->foreign || !cf_str_eq(name, record->name) ||
+        if (!record->is_class || record->interface || record->foreign || !cf_str_eq(name, record->name) ||
             mods || record->destructor)
             cf_die(vala_line(p), "Vala: invalid destructor");
         if (vala_kind(p) != '(' || p->unit->tokens[p->pos + 1].kind != ')')
             cf_die(vala_line(p), "Vala: a destructor takes no parameters");
         record->destructor = p->unit->function_count + 1;
-        define_function(p, CF_STR_LIT("~"), VT(TY_VOID), MOD_PRIVATE, false, attr);
+        define_function(p, CF_STR_LIT("~"), VT(TY_VOID), MOD_PRIVATE, false, attr, 0);
         return;
     }
     if (vala_take_word(p, CF_STR_LIT("const"))) {
@@ -524,18 +547,30 @@ static void declare_member(VParser *p, VRecord *record) {
     if (vala_word(vala_peek(p), record->name)) {
         uint32_t save = p->pos++;
         if (vala_kind(p) == '(' || vala_kind(p) == '.') {
+            if (record->interface) cf_die(vala_line(p), "Vala: an interface cannot have constructors");
             CfStr name = vala_take(p, '.') ? vala_name(p) : (CfStr){0};
-            define_function(p, name, VT(TY_VOID), mods, true, attr);
+            define_function(p, name, VT(TY_VOID), mods, true, attr, 0);
             return;
         }
         p->pos = save;
     }
     VType type = vala_type(p, true);
     CfStr name = vala_name(p);
+    uint16_t implemented_interface = 0;
+    if (vala_take(p, '.')) {
+        int iface = vala_find_record(p, (CfStr){0}, name);
+        if (!record->is_class || record->interface || (mods & (MOD_STATIC | MOD_PRIVATE | MOD_PROTECTED)) ||
+            iface < 0 || !p->unit->records[iface].interface)
+            cf_die(vala_line(p), "Vala: expected an interface qualifying an instance method");
+        implemented_interface = (uint16_t)iface + 1;
+        name = vala_name(p);
+    }
     if (vala_kind(p) == '(') {
-        define_function(p, name, type, mods, false, attr);
+        define_function(p, name, type, mods, false, attr, implemented_interface);
         return;
     }
+    if (implemented_interface) cf_die(vala_line(p), "Vala: expected an interface method");
+    if (record->interface) cf_die(vala_line(p), "Vala: interface storage and properties are unsupported");
     if (record->foreign || (mods & (MOD_STATIC | MOD_EXTERN)) || type.array || vala_types_equal(type, VT(TY_VOID)) ||
         (!record->is_class && vala_is_class(p, type)))
         cf_die(vala_line(p), "Vala: unsupported field type or storage");
@@ -746,7 +781,7 @@ VFunction *vala_specialize(VParser *p, CfStr space, CfStr name) {
     vala_expect(p, '>', "'>' after generic parameters");
     char symbol[CF_IDENT_SIZE];
     snprintf(symbol, sizeof(symbol), "__cf_specialization_%u", spec.function);
-    define_function(p, cf_str_cstr(symbol), result, generic->modifiers | MOD_PRIVATE, false, (VAttributes){0});
+    define_function(p, cf_str_cstr(symbol), result, generic->modifiers | MOD_PRIVATE, false, (VAttributes){0}, 0);
     VFunction *function = &u->functions[spec.function];
     function->specialization = p->specialization;
     function->name = generic->name;
@@ -792,9 +827,10 @@ static void declarations(VParser *p, bool predeclare) {
             continue;
         }
         bool class_type = vala_take_word(p, CF_STR_LIT("class"));
-        bool enum_type = !class_type && vala_take_word(p, CF_STR_LIT("enum"));
+        bool interface = !class_type && vala_take_word(p, CF_STR_LIT("interface"));
+        bool enum_type = !class_type && !interface && vala_take_word(p, CF_STR_LIT("enum"));
         if (attr.flags && !enum_type) cf_die(vala_line(p), "Vala: Flags attribute requires an enum");
-        if (class_type || enum_type || vala_take_word(p, CF_STR_LIT("struct"))) {
+        if (class_type || interface || enum_type || vala_take_word(p, CF_STR_LIT("struct"))) {
             CfStr name = vala_name(p);
             bool foreign = (mods & MOD_EXTERN) || (p->binding_source && class_type);
             if (foreign && !attr.compact && !p->binding_source)
@@ -807,9 +843,10 @@ static void declarations(VParser *p, bool predeclare) {
                 }
                 if (p->unit->record_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many types");
                 p->unit->records[p->unit->record_count++] = (VRecord){.name = name, .space = p->space,
-                    .is_class = class_type, .compact = attr.compact, .opaque = attr.opaque,
+                    .is_class = class_type || interface, .compact = attr.compact, .opaque = attr.opaque,
+                    .interface = interface,
                     .abstract = (mods & MOD_ABSTRACT) != 0,
-                    .foreign = foreign, .defined = foreign || enum_type, .cprefix = attr.cprefix,
+                    .foreign = foreign, .defined = foreign || enum_type || interface, .cprefix = attr.cprefix,
                     .enum_kind = enum_type ? attr.flags ? 2 : 1 : 0,
                     .ref_function = attr.ref_function, .unref_function = attr.unref_function,
                     .dup_function = attr.dup_function, .free_function = attr.free_function,
@@ -825,19 +862,33 @@ static void declarations(VParser *p, bool predeclare) {
                 int id = vala_find_record(p, p->space, name);
                 p->record = (uint16_t)id;
                 VRecord *record = &p->unit->records[id];
-                if (vala_take(p, ':')) {
+                record->first_interface = (uint32_t)p->unit->interface_count;
+                if (vala_take(p, ':')) do {
                     if (!record->is_class || record->foreign)
                         cf_die(vala_line(p), "Vala: only source classes can inherit");
                     VType base = vala_type(p, true);
                     if (!vala_is_class(p, base))
                         cf_die(vala_line(p), "Vala: a base class must be a class");
-                    record->parent = base.base - TY_STRUCT_BASE;
-                    const VRecord *parent = &p->unit->records[record->parent];
+                    uint16_t parent_id = base.base - TY_STRUCT_BASE;
+                    const VRecord *parent = &p->unit->records[parent_id];
                     if (parent->foreign)
                         cf_die(vala_line(p), "Vala: native base classes require GType registration");
                     if (parent->compact != record->compact)
                         cf_die(vala_line(p), "Vala: compact classes can only inherit from compact classes");
-                }
+                    if (parent->interface) {
+                        for (uint16_t i = 0; i < record->interface_count; i++)
+                            if (p->unit->interfaces[record->first_interface + i] == parent_id)
+                                cf_die(vala_line(p), "Vala: duplicate interface '%.*s'", CF_STR_FMT(parent->name));
+                        p->unit->interfaces = vala_grow(p->unit->interfaces, &p->unit->interface_capacity,
+                            sizeof(*p->unit->interfaces), p->unit->interface_count + 1);
+                        p->unit->interfaces[p->unit->interface_count++] = parent_id;
+                        record->interface_count++;
+                    } else {
+                        if (record->parent != V_NO_RECORD)
+                            cf_die(vala_line(p), "Vala: a type can only have one base class");
+                        record->parent = parent_id;
+                    }
+                } while (vala_take(p, ','));
                 record->first_field = (uint32_t)p->unit->field_count;
                 if (enum_type) declare_enum_members(p, record);
                 else {
@@ -860,7 +911,7 @@ static void declarations(VParser *p, bool predeclare) {
         } else if (!generic_declaration(p, mods)) {
             VType result = vala_type(p, true);
             CfStr name = vala_name(p);
-            define_function(p, name, result, mods, false, attr);
+            define_function(p, name, result, mods, false, attr, 0);
         }
     }
 }
@@ -1874,6 +1925,7 @@ void vala_compile_pipeline(const char *source) {
     cf_reset_ir();
     g_cf.str_used = 0;
     unit.param_count = unit.field_count = unit.function_count = unit.record_count = unit.import_count = 0;
+    unit.interface_count = 0;
     unit.constant_count = 0;
     unit.case_count = 0;
     unit.delegate_count = 0;

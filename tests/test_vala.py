@@ -54,6 +54,7 @@ class DerivedCounter : MiddleCounter {
 }
 
 class MiddleCounter : ParentCounter {
+    public MiddleCounter () { base (0); }
     public MiddleCounter.named (int n) { base (n); }
 }
 
@@ -116,6 +117,45 @@ class SecondCalculator : FirstCalculator {
 
 int calculate (Calculator calc) { return calc.value (); }
 int main () { return calculate (new SecondCalculator ()); }
+"""
+
+INTERFACES = """
+class RootCounter {}
+
+interface Readable : RootCounter {
+    public abstract int read ();
+    public virtual int bias () { return 1; }
+    public int biased () { return read () + bias (); }
+}
+
+interface Doubled : Readable {
+    public int twice () { return biased () * 2; }
+}
+
+interface Other : RootCounter {
+    public abstract int read ();
+}
+
+class FirstCounter : RootCounter, Readable, Doubled, Other {
+    public virtual int read () { return 18; }
+    public override int bias () { return 2; }
+    public int Other.read () { return 4; }
+}
+
+class SecondCounter : FirstCounter {
+    public override int read () { return 17; }
+}
+
+int calculate (Doubled doubled, Other other) {
+    Readable same = doubled;
+    RootCounter root = same;
+    return doubled.twice () + other.read ();
+}
+
+int main () {
+    var instance = new SecondCounter ();
+    return calculate (instance, instance);
+}
 """
 
 DYNAMIC_ARRAYS = r"""
@@ -784,6 +824,9 @@ def main():
         virtual = fixture(directory, "virtual.vala", VIRTUAL_METHODS)
         expect(run(*posix_cli, virtual), code=42)
         expect(run(*posix_cli, virtual, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
+        interfaces = fixture(directory, "interfaces.vala", INTERFACES)
+        expect(run(*posix_cli, interfaces), code=42)
+        expect(run(*posix_cli, interfaces, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
         compact = fixture(directory, "compact.vala", COMPACT)
         expect(run(*posix_cli, compact), code=42)
         destructors = fixture(directory, "destructors.vala", DESTRUCTORS)
@@ -861,6 +904,10 @@ def main():
              "must implement"),
             ('class Shape { public override int area () { return 0; } }', "no virtual method"),
             ('abstract class Shape {} void main () { var value = new Shape (); }', "abstract class"),
+            ('class Root {} interface Shape : Root { public abstract int area (); } class Square : Root, Shape {}',
+             "must implement"),
+            ('class Root {} interface Shape : Root {} class Square : Shape {}', "requires base class"),
+            ('interface Shape : Square {} interface Square : Shape {}', "cyclic prerequisite"),
             ('void main () { var x = 1.5; int y = x; }', "requires a cast"),
             ('void main () { printf ("C only"); }', "unknown function"),
             ('void main () { const int N = 1; N++; }', "cannot assign to a constant"),
@@ -891,6 +938,8 @@ def main():
             expect(run(*posix_cli, "-o", exe, inheritance))
             expect(run(exe), inheritance_output, code=42)
             expect(run(*posix_cli, "-o", exe, virtual))
+            expect(run(exe), code=42)
+            expect(run(*posix_cli, "-o", exe, interfaces))
             expect(run(exe), code=42)
             expect(run(*posix_cli, "-o", exe, compact))
             expect(run(exe), code=42)

@@ -65,9 +65,7 @@ bool vala_is_foreign(VParser *p, VType type) {
 
 bool vala_is_subtype(VParser *p, VType type, VType parent) {
     if (!vala_is_class(p, type) || !vala_is_class(p, parent)) return false;
-    for (uint16_t id = type.base - TY_STRUCT_BASE; id != V_NO_RECORD; id = p->unit->records[id].parent)
-        if (id == parent.base - TY_STRUCT_BASE) return true;
-    return false;
+    return vala_record_is_a(p, type.base - TY_STRUCT_BASE, parent.base - TY_STRUCT_BASE);
 }
 
 bool vala_is_pointer(VType type) {
@@ -940,6 +938,7 @@ void vala_base_construct(VParser *p, uint16_t record_id, uint16_t address, CfStr
 VExpr vala_construct(VParser *p, uint16_t record_id, const VFunction *constructor,
                      VExpr *args, uint8_t count) {
     VRecord *record = &p->unit->records[record_id];
+    if (record->interface) cf_die(vala_line(p), "Vala: cannot instantiate an interface");
     if (record->abstract) cf_die(vala_line(p), "Vala: cannot instantiate an abstract class");
     VType type = VT(TY_STRUCT_BASE + record_id);
     VExpr value = vala_value(type, V_NONE);

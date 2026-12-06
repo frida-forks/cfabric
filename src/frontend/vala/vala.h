@@ -74,15 +74,15 @@ enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_LIST, V_CO
 typedef struct {
     CfStr name, space;
     CfStr cprefix, ref_function, unref_function, dup_function, free_function;
-    uint32_t first_field, field_count, size, align, dispatch_table;
+    uint32_t first_field, field_count, size, align, dispatch_table, first_interface;
     int release_core;
-    uint16_t parent, destructor, virtual_count;
+    uint16_t parent, destructor, virtual_count, interface_count;
     const char *void_signal, *type_function;
     VType key_type, element_type;
     enum VCollection collection;
     uint8_t enum_kind;
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
-    bool abstract, dispatch_ready;
+    bool abstract, interface, dispatch_ready, resolving_dispatch;
 } VRecord;
 
 enum VParamMode { V_IN, V_REF, V_OUT };
@@ -99,8 +99,8 @@ typedef struct {
 typedef struct {
     CfStr name, space;
     VType result;
-    uint32_t params, body, captures, specialization;
-    uint16_t record, core, virtual_slot;
+    uint32_t params, body, captures, specialization, interface_table;
+    uint16_t record, core, virtual_slot, interface_implementation;
     uint8_t count;
     uint16_t capture_count;
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
@@ -163,6 +163,8 @@ typedef struct {
     size_t param_count, param_capacity;
     VField *fields;
     size_t field_count, field_capacity;
+    uint16_t *interfaces;
+    size_t interface_count, interface_capacity;
     VConstantDecl *constants;
     size_t constant_count, constant_capacity;
     VCase *cases;
@@ -267,6 +269,8 @@ int vala_find_record(const VParser *p, CfStr space, CfStr name);
 VField *vala_field(VParser *p, uint16_t record, CfStr name);
 bool vala_can_access(VParser *p, uint16_t record, bool private, bool protected);
 VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor);
+VFunction *vala_class_function(VParser *p, uint16_t record, CfStr name);
+bool vala_record_is_a(VParser *p, uint16_t record, uint16_t parent);
 VFunction *vala_specialize(VParser *p, CfStr space, CfStr name);
 VExpr vala_expr(VParser *p);
 uint16_t vala_equal(VParser *p, VExpr a, VExpr b);
