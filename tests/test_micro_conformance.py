@@ -116,6 +116,17 @@ KERNELS = [
      "package main\nimport \"core:fmt\"\nmain :: proc() {\n    x := 0x5A5A5A5A\n    c := 0\n    for x != 0 {\n        c += x & 1\n        x = x >> 1\n    }\n    fmt.println(c)\n}\n"),
     ("odin_dot", ".odin", "70",
      "package main\nimport \"core:fmt\"\nmain :: proc() {\n    a := [4]int{1, 2, 3, 4}\n    b := [4]int{5, 6, 7, 8}\n    s := 0\n    for i in 0..<4 {\n        s += a[i] * b[i]\n    }\n    fmt.println(s)\n}\n"),
+    # 12. D conformance kernels
+    ("d_sum_sq", ".d", "385",
+     "import std.stdio;\nvoid main() {\n    long s = 0;\n    foreach (i; 1 .. 11) {\n        s += i * i;\n    }\n    writeln(s);\n}\n"),
+    ("d_fib", ".d", "610",
+     "import std.stdio;\nvoid main() {\n    auto a = 0;\n    auto b = 1;\n    foreach (i; 0 .. 15) {\n        auto t = a + b;\n        a = b;\n        b = t;\n    }\n    writeln(a);\n}\n"),
+    ("d_gcd", ".d", "6",
+     "import std.stdio;\nlong gcd(long a, long b) {\n    while (b != 0) {\n        auto t = a % b;\n        a = b;\n        b = t;\n    }\n    return a;\n}\nvoid main() {\n    writeln(gcd(48, 18));\n}\n"),
+    ("d_popcount", ".d", "16",
+     "import std.stdio;\nvoid main() {\n    long x = 0x5A5A5A5A;\n    long c = 0;\n    while (x != 0) {\n        c += x & 1;\n        x >>= 1;\n    }\n    writeln(c);\n}\n"),
+    ("d_dot", ".d", "70",
+     "import std.stdio;\nvoid main() {\n    int[4] a = [1, 2, 3, 4];\n    int[4] b = [5, 6, 7, 8];\n    long s = 0;\n    foreach (i; 0 .. 4) {\n        s += a[i] * b[i];\n    }\n    writeln(s);\n}\n"),
 ]
 
 
@@ -161,7 +172,7 @@ def main():
                         print(f"FAIL {name}: verilator sim failed: {r5.stderr}")
                         return 1
                     # Verify numerical PRINTF=<expected> for scalar kernels (array kernels need external RAM in tb_main)
-                    if name not in ("cpp_sieve", "cpp_dot", "cpp_matmul", "cpp_bsort", "cpp_crc32", "odin_dot"):
+                    if name not in ("cpp_sieve", "cpp_dot", "cpp_matmul", "cpp_bsort", "cpp_crc32", "odin_dot", "d_dot"):
                         want_line = f"PRINTF={expected}"
                         if want_line not in r5.stdout:
                             print(f"FAIL {name}: verilator sim missing {want_line!r} in:\n{r5.stdout}")
