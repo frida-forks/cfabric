@@ -8,13 +8,6 @@
 static CType       s_typedefs[MAX_TYPEDEFS];
 static uint32_t     s_typedef_count;
 static bool         s_warned_about_attributes;
-static uint32_t     s_param_type_count, s_body_param_count;
-static size_t       s_param_type_capacity, s_body_param_capacity;
-
-const StructDef cf_arm_va_list_record = {
-    .size = sizeof(ArmVaList), .align = 8, .defined = 1,
-};
-
 typedef struct {
     char name[10];
     uint8_t base;
@@ -78,63 +71,22 @@ static bool lookup_typedef(CfStr name, CType *type) {
     return false;
 }
 
-typedef struct {
-    uint32_t length, next;
-} ArrayDimension;
-
-static ArrayDimension *s_array_shape;
-static uint32_t s_array_shapes;
-static size_t s_array_capacity;
-
 void cf_decl_reset(void) {
     s_typedef_count = 0;
     s_warned_about_attributes = false;
-    s_array_shapes = 0;
-    s_param_type_count = 0;
-    s_body_param_count = 0;
-    g_cf.fn_sig_count = 0;
 }
 
 bool cf_decl_warned_about_attributes(void) {
     return s_warned_about_attributes;
 }
 
-static uint32_t array_dimension(uint32_t length, uint32_t next) {
-    for (uint32_t i = 0; i < s_array_shapes; i++) {
-        if (s_array_shape[i].length == length && s_array_shape[i].next == next) return i + 1;
-    }
-    if (s_array_shapes == s_array_capacity) {
-        size_t capacity = s_array_capacity ? 2 * s_array_capacity : 32;
-        if (capacity > UINT32_MAX || capacity > SIZE_MAX / sizeof(*s_array_shape))
-            cf_die((int)cur_line(), "array shape table overflow");
-        ArrayDimension *shape = realloc(s_array_shape, capacity * sizeof(*shape));
-        if (!shape) cf_die((int)cur_line(), "cannot grow array shape table");
-        s_array_shape = shape;
-        s_array_capacity = capacity;
-    }
-    s_array_shape[s_array_shapes++] = (ArrayDimension){length, next};
-    return s_array_shapes;
-}
-
-static CType array_element(CType t) {
-    if (t.inner_shape) {
-        ArrayDimension dim = s_array_shape[t.inner_shape - 1];
-        t.array_len = dim.length;
-        t.inner_shape = dim.next;
-    } else {
-        t.is_array = 0;
-        t.array_len = 0;
-    }
-    return t;
-}
-
 /* Array decay yields a pointer to the element, which may itself be an array. */
 CType cf_ptr_to(CType t) {
-    return addr_of_type(t.is_array && !t.ptr_to_arr ? array_element(t) : t);
+    return addr_of_type(t.is_array && !t.ptr_to_arr ? cf_array_element(t) : t);
 }
 
 CType cf_deref_type(CType t) {
-    if (t.is_array && !t.ptr_to_arr) return array_element(t);
+    if (t.is_array && !t.ptr_to_arr) return cf_array_element(t);
     if (t.ptr_depth) {
         if (atomic_object(t)) t.atomic_level = 0;
         t.ptr_depth--;
@@ -147,7 +99,7 @@ CType cf_deref_type(CType t) {
 
 void cf_decl_apply_dims(CType *ty, uint32_t length) {
     if (ty->ptr_to_arr) cf_die((int)cur_line(), "array of pointers to arrays is unsupported");
-    if (ty->is_array) ty->inner_shape = array_dimension(ty->array_len, ty->inner_shape);
+    if (ty->is_array) ty->inner_shape = cf_array_dimension(ty->array_len, ty->inner_shape, (int)cur_line());
     ty->is_array = 1;
     ty->array_len = length;
 }
@@ -163,63 +115,7 @@ bool cf_type_compatible(CType a, CType b) {
     if (!a.is_array) return true;
     if (a.array_len && b.array_len && a.array_len != b.array_len) return false;
     if (a.inner_shape == b.inner_shape) return true;
-    return cf_type_compatible(array_element(a), array_element(b));
-}
-
-uint32_t cf_type_align(CType t) {
-    if (t.is_array && t.ptr_to_arr) return cf_ptr_size();   /* T(*)[N] is a pointer */
-    if (t.is_array) {
-        CType elem = cf_deref_type(t);
-        return cf_type_align(elem);
-    }
-    if (t.ptr_depth > 0) return cf_ptr_size();
-    if (t.alignment) return t.alignment;
-    switch (t.base) {
-    case TY_VOID: case TY_BOOL: case TY_I8: case TY_U8: return 1;
-    case TY_I16:  case TY_U16: return 2;
-    case TY_I32:  case TY_U32: case TY_F32: return 4;
-    case TY_I64:  case TY_U64: case TY_F64: return 8;
-    case TY_F128: return 16;
-    default:
-        if (t.base >= TY_STRUCT_BASE) {
-            uint32_t sid = (uint32_t)(t.base - TY_STRUCT_BASE);
-            if (sid < g_cf.struct_count || t.base == TY_ARM_VA_LIST) {
-                uint32_t align = type_record(t)->align;
-                if (align) return align;
-            }
-        }
-        return 8;
-    }
-}
-
-uint32_t cf_type_size(CType t) {
-    if (t.is_array && t.ptr_to_arr) return cf_ptr_size();   /* T(*)[N] is a pointer */
-    if (t.is_array) {
-        CType elem = cf_deref_type(t);
-        /* 64-bit intermediate: `int big[0x40000000]` used to wrap to 0 in
-         * uint32_t arithmetic, which then passed the data-arena check and the
-         * stack-frame sizing, and the JIT'd program wrote straight past both. */
-        uint64_t total = (uint64_t)t.array_len * (uint64_t)cf_type_size(elem);
-        if (total > 0xFFFFFFFFu)
-            cf_die(0, "type is too large (%llu bytes)", (unsigned long long)total);
-        return (uint32_t)total;
-    }
-    if (t.ptr_depth > 0) return cf_ptr_size();
-    switch (t.base) {
-    case TY_VOID: return 1;
-    case TY_BOOL: case TY_I8: case TY_U8: return 1;
-    case TY_I16:  case TY_U16: return 2;
-    case TY_I32:  case TY_U32: case TY_F32: return 4;
-    case TY_I64:  case TY_U64: case TY_F64: return 8;
-    case TY_F128: return 16;
-    default:
-        if (t.base >= TY_STRUCT_BASE) {
-            uint32_t sid = (uint32_t)(t.base - TY_STRUCT_BASE);
-            if (sid < g_cf.struct_count || t.base == TY_ARM_VA_LIST)
-                return type_record(t)->size;
-        }
-        return 8;
-    }
+    return cf_type_compatible(cf_array_element(a), cf_array_element(b));
 }
 
 static void add_typedef(CfStr name, CType t) {
@@ -401,28 +297,6 @@ void cf_parse_pointer_stars(CType *type) {
     }
 }
 
-static void *grow_param_pool(void *entries, size_t *capacity, size_t needed, size_t entry_size) {
-    size_t next = *capacity ? *capacity * 2 : 256;
-    if (next < needed) next = needed;
-    if (next > SIZE_MAX / entry_size) cf_die((int)cur_line(), "function parameter table overflow");
-    void *grown = realloc(entries, next * entry_size);
-    if (!grown) cf_die((int)cur_line(), "cannot grow function parameter table");
-    *capacity = next;
-    return grown;
-}
-
-uint32_t cf_reserve_param_types(uint8_t count) {
-    uint32_t offset = s_param_type_count;
-    if (count > UINT32_MAX - offset) cf_die((int)cur_line(), "function parameter table overflow");
-    uint32_t needed = offset + count;
-    if (needed > s_param_type_capacity) {
-        g_cf.param_types = grow_param_pool(g_cf.param_types, &s_param_type_capacity,
-                                         needed, sizeof(*g_cf.param_types));
-    }
-    s_param_type_count = needed;
-    return offset;
-}
-
 static bool resolve_virtual_type(VirtualDeclType spec, CType *type) {
     static const CfStr aliases[] = {
         CF_STR_LIT("size_t"), CF_STR_LIT("ssize_t"), CF_STR_LIT("FILE"),
@@ -456,21 +330,6 @@ bool cf_virtual_signature(const VirtualPrototype *proto, FnSig *sig) {
         memcpy(g_cf.param_types + sig->param_offset, params, sig->num_params * sizeof(*params));
     }
     return true;
-}
-
-uint32_t cf_save_body_params(const CfStr *names, uint8_t count) {
-    uint32_t offset = s_body_param_count;
-    /* At most MAX_CORES functions with MAX_CALL_ARGS parameters per unit. */
-    uint32_t needed = offset + count;
-    if (needed > s_body_param_capacity) {
-        g_cf.body_params = grow_param_pool(g_cf.body_params, &s_body_param_capacity,
-                                         needed, sizeof(*g_cf.body_params));
-    }
-    for (uint8_t i = 0; i < count; i++) {
-        g_cf.body_params[offset + i] = (FunctionParam){.name = names[i]};
-    }
-    s_body_param_count = needed;
-    return offset;
 }
 
 uint16_t cf_register_fn_sig(FnSig sig) {

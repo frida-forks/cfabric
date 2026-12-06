@@ -1390,24 +1390,6 @@ static void preprocess_text(const char *src, int depth, CfStr dir, bool stable) 
 /* ============================================================================
  * C99 Tokenizer
  * ============================================================================ */
-uint32_t cf_store_literal(const void *data, size_t length) {
-    static size_t capacity;
-    uint32_t offset = g_cf.str_used;
-    if (length > INT32_MAX - offset) cf_die(0, "literal pool overflow");
-    size_t required = offset + length;
-    if (required > capacity) {
-        size_t next = capacity ? capacity * 2 : 4096;
-        if (next < required || next > INT32_MAX) next = required;
-        char *pool = realloc(g_cf.str_pool, next);
-        if (!pool) cf_die(0, "cannot grow literal pool");
-        g_cf.str_pool = pool;
-        capacity = next;
-    }
-    memcpy(g_cf.str_pool + offset, data, length);
-    g_cf.str_used = (uint32_t)required;
-    return offset;
-}
-
 #define TOKEN_INITIAL_CAPACITY 4096u
 #define TOKEN_RESERVE_LIMIT 131072u
 static size_t s_token_capacity;

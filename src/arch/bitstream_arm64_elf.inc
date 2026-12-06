@@ -82,9 +82,7 @@ static uint32_t elf_reference(ArmElfObject *obj, ArmSymbolRef target) {
     if (target.external && sym->st_shndx == SHN_UNDEF) {
         if (target.external->visibility > VIS_DEFAULT)
             sym->st_other = (unsigned char)elf_visibility(target.external->visibility);
-        if (target.external->weak &&
-            cf_synth_find_symbol(SYM_CORE, cf_str_cstr(target.external->name)) < 0 &&
-            cf_synth_find_symbol(SYM_GLOBAL, cf_str_cstr(target.external->name)) < 0)
+        if (target.external->weak_undefined)
             sym->st_info = ELF64_ST_INFO(STB_WEAK, STT_NOTYPE);
     }
     return id;

@@ -21,13 +21,6 @@ typedef struct {
 /* Interfaces shared by the declaration parser and expression/body lowering. */
 extern uint32_t cf_token_pos;
 
-typedef struct {
-    uint64_t stack, gr_top, vr_top;
-    int32_t gr_offs, vr_offs;
-} ArmVaList;
-
-extern const StructDef cf_arm_va_list_record;
-
 static inline bool uses_arm_va_record(void) {
     return g_cf.target_arch == ARCH_ARM64 && !CF_ABI_DARWIN;
 }
@@ -88,8 +81,6 @@ FnSig cf_parse_fn_parameters(CType ret_ty, CfStr *names);
 bool cf_try_parse_fn_ptr_decl(CType ret_ty, CfStr *out_name, CType *out_ty);
 void cf_parse_typedef_decl(void);
 
-uint32_t cf_reserve_param_types(uint8_t count);
-uint32_t cf_save_body_params(const CfStr *names, uint8_t count);
 uint16_t cf_register_fn_sig(FnSig sig);
 
 static inline Token *cur_tok(void) { return &g_cf.tokens[cf_token_pos]; }

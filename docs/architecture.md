@@ -24,13 +24,14 @@ flowchart LR
 
 | File | Responsibility |
 | :--- | :--- |
-| `src/cfabric_ir.h` | Packed 16-byte `Node` IR, `Token`, `CType`, `IPCore`, and static `CFState g_cf` capacities. |
+| `src/ir/cfabric_ir.h` | Packed 16-byte `Node` IR, `Token`, `CType`, `IPCore`, and static `CFState g_cf` capacities. |
 | `src/runtime.c` | W^X executable slab (`MAP_JIT` on macOS ARM64; `mprotect` on Linux ARM64, x86-64 & RV64), 16 MB data arena, monotonic timer, `longjmp` error trapping, and `dlsym` + `cf_add_symbol()` resolver. |
 | `src/frontend/c/c_lexer.c` | C99 tokenizer and preprocessor with static text buffers by default and opt-in heap growth. |
 | `src/frontend/c/c_virtual_headers.c` | Virtual standard and system headers with declarations derived from the host ABI. |
-| `src/frontend/c/c_decl.c` | Declaration parsing, type layout, typedefs, enums, and function parameter metadata. |
+| `src/frontend/c/c_decl.c` | C declarations, typedefs, enums, and aggregate layout. |
 | `src/frontend/c/c_synth.c` | Translation-unit orchestration, symbol resolution, escape analysis, and expression and statement lowering into IR. |
-| `src/opt.c` | Multi-round optimizer: copy bypass, constant folding, unsigned pow2 & odd-multiplier (`*3/*5/*9`) SR, known-bits width-extension elimination, LVN & dominating Load-CSE, object/static non-aliasing Store-to-Load Forwarding, static BSS grouping & `addr_taken` analysis, SROA (`OP_STACK_ADDR` -> `FlopSlot`), LICM, DSP FMA/LEA fusion, selective multi-round inlining + dead static core pruning, sibling TCO, sliding-window global-addr hoisting, cold-exit outlining, CFG peepholes, and backwards worklist DCE. |
+| `src/ir/builder.c` `src/ir/types.c`, and `src/ir/codegen.c` | Shared IR state, pools, ABI type layout, optimization, and target dispatch. |
+| `src/ir/opt.c` | Multi-round optimizer: copy bypass, constant folding, unsigned pow2 & odd-multiplier (`*3/*5/*9`) SR, known-bits width-extension elimination, LVN & dominating Load-CSE, object/static non-aliasing Store-to-Load Forwarding, static BSS grouping & `addr_taken` analysis, SROA (`OP_STACK_ADDR` -> `FlopSlot`), LICM, DSP FMA/LEA fusion, selective multi-round inlining + dead static core pruning, sibling TCO, sliding-window global-addr hoisting, cold-exit outlining, CFG peepholes, and backwards worklist DCE. |
 | `src/pnr.c` | ISA-parameterized Dual-Bank Linear-Scan allocator: exact-CFG liveness, caller-saved leaf Flip-Flop pools (`x1..x5`/`d3..d7`), zero-copy ABI coalescing (`4b-abi`), cross-call callee-saved pinning (`x19..x28`, `d8..d15`), linear-scan spill-slot recycling (`spill_free_at`), and spill placement. |
 | `src/bitstream_arm64.c` | Direct 32-bit AArch64 encoder with native `d8..d31`/`s8..s31` FP ops, exact-width loads/stores & adjacent `ldp`/`ldpsw`/`stp` pairing, `madd`/`fmadd`/`csel`/`fcsel`/`csinc`/`ccmp`, `tbz`/`tbnz`/`tst` fusion, entry shrink-wrapping, frameless direct `ret`, sibling tail jumps, `RELOC_GLOBAL_LDST` & `lcf_static_bss` BSS grouping, per-core inline FP pools, and Darwin stack-varargs / Linux AAPCS64 FFI. |
 | `src/bitstream_x64.c` | Direct SysV AMD64 encoder with `rbx, r12..r15` int Flip-Flops, `xmm4..xmm11` leaf FP Flip-Flops, `movapd` full-reg FP moves, `lea` shifted-adds, `cmovcc` MUX, direct frameless `ret`, sibling tail jumps with epilogue restore, conflict-free call staging, and `al = #xmm` varargs. A Win64 mode (`--target=x86_64-windows`) uses the Microsoft positional argument slots, 32-byte shadow space, varargs GPR duplicates, guard-page stack probes and 16-byte vector spill slots. |

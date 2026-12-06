@@ -79,9 +79,7 @@ static uint32_t macho_reference(MachObject *obj, ArmSymbolRef target) {
         const ExternFn *external = target.external;
         if (external->visibility == VIS_HIDDEN || external->visibility == VIS_INTERNAL)
             sym->n_type |= N_PEXT | N_EXT;
-        if (!sym->n_sect && external->weak &&
-            cf_synth_find_symbol(SYM_CORE, cf_str_cstr(external->name)) < 0 &&
-            cf_synth_find_symbol(SYM_GLOBAL, cf_str_cstr(external->name)) < 0)
+        if (!sym->n_sect && external->weak_undefined)
             sym->n_desc |= N_WEAK_REF;
     }
     return id;

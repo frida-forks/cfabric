@@ -557,6 +557,11 @@ typedef struct {
     uint32_t quad_offset; /* Stack offset for a binary128 parameter. */
 } FunctionParam;
 
+typedef struct {
+    uint64_t stack, gr_top, vr_top;
+    int32_t gr_offs, vr_offs;
+} ArmVaList;
+
 static inline bool ty_is_float(CType t) {
     return t.ptr_depth == 0 && !t.is_array && (t.base == TY_F32 || t.base == TY_F64);
 }
@@ -602,6 +607,8 @@ typedef struct {
     StructField *fields;
 } StructDef;
 
+extern const StructDef cf_arm_va_list_record;
+
 enum SymbolVisibility { VIS_UNSET, VIS_DEFAULT, VIS_HIDDEN, VIS_PROTECTED, VIS_INTERNAL };
 
 typedef struct {
@@ -646,6 +653,7 @@ typedef struct {
     bool     no_inline;
     bool     weak;
     bool     thread_local;
+    bool     weak_undefined;
     uint32_t asm_label;         /* offset plus one into the string pool */
     void    *resolved_addr;     /* dlsym(name); for a var, the object's address */
 } ExternFn;
@@ -764,6 +772,8 @@ typedef struct {
     /* Translation-unit pools. Offsets survive growth while parsing. */
     CType         *param_types;
     FunctionParam *body_params;
+    GlobalInit    *global_inits;
+    uint32_t  global_init_count;
     uint32_t  global_count;
     uint32_t  data_used;
     uint32_t  extern_count;
@@ -815,6 +825,8 @@ typedef struct {
     uint32_t  stat_dead_pruned;
     uint32_t  stat_nodes_live;
     uint32_t  static_bss_size;
+    bool      object_ir_batched;
+    bool      partial_object_ir;
 
     /* Error Trapping for libcfabric */
     int       lib_mode;
@@ -1045,7 +1057,19 @@ static inline uint32_t cf_new_label(int line) {
     return g_cf.label_count++;
 }
 void     cf_add_include_dir(const char *dir);
+void     cf_reset_ir(void);
+void     cf_reset_core(IPCore *core);
+uint32_t cf_reserve_param_types(uint8_t count);
+uint32_t cf_save_body_params(const CfStr *names, uint8_t count);
+void     cf_record_global_initializer(GlobalInit init);
 uint32_t cf_add_const(int64_t value);
+
+static inline uint16_t cf_ir_append(uint8_t op, uint8_t flags, uint8_t aux,
+                                    uint16_t a, uint16_t b, uint16_t c, int32_t imm) {
+    uint16_t id = (uint16_t)g_cf.node_count++;
+    g_cf.nodes[id] = (Node){op, flags, REG_NONE, aux, a, b, c, 0, imm};
+    return id;
+}
 uint32_t cf_store_literal(const void *data, size_t length);
 void    *cf_resolve_extern(const char *name);
 
@@ -1105,6 +1129,8 @@ int      cf_hw_threads(void);
 void     cf_lex_and_preprocess(const char *src);
 bool     cf_write_dependencies(FILE *out, const char *src, const char *path, const char *target);
 void     cf_synth_program(void);
+uint32_t cf_array_dimension(uint32_t length, uint32_t next, int line);
+CType    cf_array_element(CType t);
 uint32_t cf_type_size(CType t);
 uint32_t cf_type_align(CType t);
 void     cf_opt_netlist(void);
@@ -1154,7 +1180,7 @@ bool     cf_arm64_object_pipeline_active(void);
 static inline bool cf_arm64_object_pipeline_active(void) { return false; }
 #endif
 bool     cf_load_object_batch(void);
-bool     cf_object_batch_is_whole_tu(void);
+static inline bool cf_object_batch_is_whole_tu(void) { return !g_cf.partial_object_ir; }
 bool     cf_arm64_write_elf(FILE *out);
 bool     cf_arm64_write_elf_osabi(FILE *out, uint8_t osabi);
 bool     cf_arm64_write_macho(FILE *out);
@@ -1270,5 +1296,6 @@ void     cf_netlist_dump(FILE *f, const char *tu_label);
 bool     cf_ir_validate(const char *stage);
 
 int      cf_compile_pipeline(const char *src);
+int      cf_codegen(int64_t start, int64_t parsed, int64_t lowered);
 
 #endif /* CFABRIC_IR_H */

@@ -73,7 +73,6 @@ static Node        *s_object_ir;
 static size_t       s_object_ir_used, s_object_ir_capacity;
 static uint32_t     s_object_ir_next, s_object_ir_limit;
 static uint32_t     s_object_batches_loaded;
-static bool         s_object_batch_whole_tu;
 static bool         s_check_span_declarations, s_object_span_mutates_decls;
 
 /* Per-function synthesis state */
@@ -149,20 +148,8 @@ static uint32_t  s_user_lbl_count;
 static uint32_t  s_user_lbl_highwater;
 static uint32_t  s_static_local_seq;
 
-static GlobalInit *s_glob_inits;
-static size_t s_glob_init_capacity;
-static uint32_t s_glob_init_count;
 static uint16_t s_static_literals[MAX_GLOBALS];
 static uint32_t s_static_literal_count;
-
-static void reset_core(IPCore *core) {
-    *core = (IPCore){.slots = core->slots, .slot_capacity = core->slot_capacity};
-}
-
-const GlobalInit *cf_global_initializers(uint32_t *count) {
-    *count = s_glob_init_count;
-    return s_glob_inits;
-}
 
 /* ============================================================================
  * Token & Type Utilities
@@ -480,34 +467,7 @@ static uint16_t emit_node(uint8_t op, uint8_t flags, uint8_t aux,
     if (g_cf.node_count >= MAX_NODES) {
         cf_die((int)cur_line(), "netlist node overflow (max %d) in %s", MAX_NODES, s_cur_core ? s_cur_core->name : "unknown");
     }
-    uint16_t id = (uint16_t)g_cf.node_count++;
-    Node *n = &g_cf.nodes[id];
-    n->op    = op;
-    n->flags = flags;
-    n->reg   = REG_NONE;
-    n->aux   = aux;
-    n->in0   = in0;
-    n->in1   = in1;
-    n->in2   = in2;
-    n->next  = 0;
-    n->imm   = imm;
-    return id;
-}
-
-uint32_t cf_add_const(int64_t value) {
-    static size_t capacity;
-    if (g_cf.const_count == capacity) {
-        size_t next = capacity ? capacity * 2 : 1024;
-        if (next > INT32_MAX || next > SIZE_MAX / sizeof(*g_cf.consts))
-            cf_die(0, "constant pool overflow");
-        int64_t *consts = realloc(g_cf.consts, next * sizeof(*consts));
-        if (!consts) cf_die(0, "cannot grow constant pool");
-        g_cf.consts = consts;
-        capacity = next;
-    }
-    uint32_t id = g_cf.const_count++;
-    g_cf.consts[id] = value;
-    return id;
+    return cf_ir_append(op, flags, aux, in0, in1, in2, imm);
 }
 
 static uint16_t emit_const_int(int64_t val) {
@@ -2376,7 +2336,7 @@ static uint32_t parse_sizeof(void) {
     IPCore *core = s_cur_core;
     if (!core) {
         static IPCore scratch;
-        reset_core(&scratch);
+        cf_reset_core(&scratch);
         s_cur_core = &scratch;
     }
     unsigned parens = 0;
@@ -3507,12 +3467,12 @@ static void init_local_aggregate(uint32_t off, CType type) {
     if (cf_batches_object_ir() && g_cf.allow_buffer_growth && is_init_array(type) &&
         size >= 512 && size <= DATA_ARENA_SIZE && peek_kind() == TOK_LBRACE &&
         can_pack_array_initializer()) {
-        uint32_t first = s_glob_init_count;
+        uint32_t first = g_cf.global_init_count;
         parse_glob_init_into(0, &type, false);
         unsigned char *data = calloc(size, 1);
         if (!data) cf_die((int)cur_line(), "cannot pack constant array initializer");
-        for (uint32_t i = first; i < s_glob_init_count; i++) {
-            const GlobalInit *init = &s_glob_inits[i];
+        for (uint32_t i = first; i < g_cf.global_init_count; i++) {
+            const GlobalInit *init = &g_cf.global_inits[i];
             uint32_t width = cf_mem_width(init->mem_kind);
             if (init->data_off > size || width > size - init->data_off ||
                 (init->sym_kind != INIT_VALUE && init->sym_kind != INIT_MASKED_BYTE)) {
@@ -3527,7 +3487,7 @@ static void init_local_aggregate(uint32_t off, CType type) {
                     bytes[b] = (uint8_t)((uint64_t)init->val >> (b * 8));
             }
         }
-        s_glob_init_count = first;
+        g_cf.global_init_count = first;
         uint32_t offset = cf_store_literal(data, size);
         free(data);
         uint16_t dest = emit_node(OP_STACK_ADDR, FLAG_PURE, 0,
@@ -4479,7 +4439,7 @@ static bool try_synth_parallel_for(uint32_t body_pos, uint32_t body_end,
     if (g_cf.core_count >= MAX_CORES) return false;
     int cid = (int)g_cf.core_count++;
     IPCore *pc = &g_cf.cores[cid];
-    reset_core(pc);
+    cf_reset_core(pc);
     snprintf(pc->name, sizeof(pc->name), "__cf_par_%u", s_par_site_count);
     sym_index_add(SYM_CORE, cid, cf_str_cstr(pc->name));
     pc->ret_type   = make_type(TY_I64);
@@ -7931,19 +7891,6 @@ static void prescan_escaped_locals(uint32_t body_tok) {
 /* ============================================================================
  * Two-Pass Top-Level Translation Unit Synthesizer
  * ============================================================================ */
-static void record_global_initializer(GlobalInit init) {
-    if (s_glob_init_count == s_glob_init_capacity) {
-        size_t capacity = s_glob_init_capacity ? 2 * s_glob_init_capacity : 1024;
-        if (capacity > UINT32_MAX || capacity > SIZE_MAX / sizeof(*s_glob_inits))
-            cf_die((int)cur_line(), "global initializer table overflow");
-        GlobalInit *inits = realloc(s_glob_inits, capacity * sizeof(*inits));
-        if (!inits) cf_die((int)cur_line(), "cannot grow global initializer table");
-        s_glob_inits = inits;
-        s_glob_init_capacity = capacity;
-    }
-    s_glob_inits[s_glob_init_count++] = init;
-}
-
 static void record_glob_init(uint32_t off, uint8_t mk, int64_t val) {
     bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
     uint32_t width = cf_mem_width(mk);
@@ -7951,11 +7898,11 @@ static void record_glob_init(uint32_t off, uint8_t mk, int64_t val) {
     if (object && (off & 7u) + width > 8) {
         for (uint32_t i = 0; i < width; i++) {
             uint8_t byte = (uint8_t)((uint64_t)val >> (8 * i));
-            record_global_initializer((GlobalInit){off + i, MEM_U8, INIT_VALUE, 0, byte});
+            cf_record_global_initializer((GlobalInit){off + i, MEM_U8, INIT_VALUE, 0, byte});
         }
         return;
     }
-    record_global_initializer((GlobalInit){off, mk, INIT_VALUE, 0, val});
+    cf_record_global_initializer((GlobalInit){off, mk, INIT_VALUE, 0, val});
 }
 
 static int64_t parse_const_val_for_type(CType ty);
@@ -7969,7 +7916,7 @@ static void parse_global_bitfield(uint32_t off, const StructField *field) {
         if (count > width) count = width;
         uint8_t mask = (uint8_t)(bit_mask(count) << shift);
         uint8_t bits = (uint8_t)((val << shift) & mask);
-        record_global_initializer((GlobalInit){off++, MEM_U8, INIT_MASKED_BYTE, mask, bits});
+        cf_record_global_initializer((GlobalInit){off++, MEM_U8, INIT_MASKED_BYTE, mask, bits});
         val >>= count;
         width -= count;
         shift = 0;
@@ -8117,7 +8064,7 @@ static void parse_glob_scalar_init(uint32_t off, CType ty) {
     GlobalInit init = {.data_off = off, .mem_kind = addr_mk};
     CType address_type = {0};
     if ((ty.fn_sig || ty.ptr_depth) && parse_static_address(&init, &address_type, false, false)) {
-        record_global_initializer(init);
+        cf_record_global_initializer(init);
         return;
     }
     if (ty_is_quad(ty)) {
@@ -8180,20 +8127,20 @@ static uint32_t parse_glob_init_into(uint32_t data_off, CType *ty, bool standalo
             uint64_t last = (uint64_t)slot.offset + (uint64_t)slot.repeat * slot.stride;
             if (last + size > DATA_ARENA_SIZE)
                 cf_die((int)cur_line(), "global data arena overflow");
-            uint32_t start = s_glob_init_count;
+            uint32_t start = g_cf.global_init_count;
             if (bitfield) parse_global_bitfield(slot.offset, slot.field);
             else size = parse_glob_init_into(slot.offset, &slot.type, false);
             if (last + size > DATA_ARENA_SIZE)
                 cf_die((int)cur_line(), "global data arena overflow");
             if (flexible && last + size - data_off > extent)
                 extent = (uint32_t)(last + size - data_off);
-            uint32_t end = s_glob_init_count;
+            uint32_t end = g_cf.global_init_count;
             for (uint32_t i = 1; i <= slot.repeat; i++) {
                 for (uint32_t j = start; j < end; j++) {
-                    GlobalInit init = s_glob_inits[j];
+                    GlobalInit init = g_cf.global_inits[j];
                     init.data_off += i * slot.stride;
                     if (init.sym_kind == INIT_VALUE) record_glob_init(init.data_off, init.mem_kind, init.val);
-                    else record_global_initializer(init);
+                    else cf_record_global_initializer(init);
                 }
             }
             if (peek_kind() != TOK_COMMA) break;
@@ -8271,8 +8218,8 @@ static void find_object_bodies(void) {
             static_names[(uint8_t)name.ptr[0]] |= UINT64_C(1) << (name.len % 64);
         }
     }
-    for (uint32_t i = 0; i < s_glob_init_count; i++) {
-        const GlobalInit *init = &s_glob_inits[i];
+    for (uint32_t i = 0; i < g_cf.global_init_count; i++) {
+        const GlobalInit *init = &g_cf.global_inits[i];
         if (init->sym_kind == INIT_CORE) retain_body(by_core[init->sym_id], queue, &count);
     }
     /* A matching identifier is enough to retain an internal definition. This
@@ -8320,13 +8267,9 @@ void cf_seek_object_batch(uint32_t start) {
     s_object_ir_next = start;
     s_object_ir_limit = 0;
     s_object_batches_loaded = 0;
-    s_object_batch_whole_tu = false;
+    g_cf.partial_object_ir = cf_batches_object_ir();
 }
 #endif
-
-bool cf_object_batch_is_whole_tu(void) {
-    return !cf_batches_object_ir() || s_object_batch_whole_tu;
-}
 
 bool cf_load_object_batch(void) {
     uint32_t limit = s_object_ir_limit ? s_object_ir_limit : s_func_body_count;
@@ -8356,8 +8299,8 @@ bool cf_load_object_batch(void) {
     }
     while (s_object_ir_next < limit && !s_func_bodies[s_object_ir_next].ir_count)
         s_object_ir_next++;
-    s_object_batch_whole_tu = (s_object_batches_loaded == 0 &&
-                               s_object_ir_next == limit && s_object_ir_limit == 0);
+    g_cf.partial_object_ir = s_object_batches_loaded != 0 ||
+                             s_object_ir_next != limit || s_object_ir_limit != 0;
     s_object_batches_loaded++;
     return true;
 }
@@ -8365,26 +8308,13 @@ bool cf_load_object_batch(void) {
 static void reset_synthesis(void) {
     s_switch_body      = NULL;
     s_switch_label_count = 0;
-    g_cf.node_count    = 0;
-    g_cf.const_count   = 0;
-    g_cf.label_count   = 0;
-    g_cf.struct_count  = 0;
-    g_cf.global_count    = 0;
-    g_cf.data_used       = 0;
-    g_cf.static_bss_size = 0;
-    g_cf.extern_count  = 0;
-    g_cf.core_count    = 0;
-    g_cf.stat_mux_gates  = 0;
-    g_cf.stat_tail_calls = 0;
-
     s_enum_count       = 0;
     s_func_body_count  = 0;
     s_object_ir_used   = 0;
     s_object_ir_next   = 0;
     s_object_ir_limit  = 0;
     s_object_batches_loaded = 0;
-    s_object_batch_whole_tu = false;
-    s_glob_init_count  = 0;
+    g_cf.partial_object_ir = cf_batches_object_ir();
     s_static_literal_count = 0;
     s_cur_core = NULL;
     s_local_count = s_user_lbl_count = s_user_lbl_highwater = 0;
@@ -8732,13 +8662,9 @@ static bool synth_object_source_spans(void) {
 #endif
 
 void cf_synth_program(void) {
-    /* Static storage is already zero for the first unit. Mark it as used
-     * before parsing so a failed unit is reset on the next attempt. */
-    static bool has_previous_unit;
-    if (has_previous_unit) reset_synthesis();
-    has_previous_unit = true;
-    g_cf.init_core_id = -1;
-    g_cf.main_core_id = -1;
+    cf_reset_ir();
+    g_cf.object_ir_batched = cf_batches_object_ir();
+    reset_synthesis();
     s_cur_core_id = -1;
     (void)cf_const_expr_in_array_bound(false);
 
@@ -8817,7 +8743,7 @@ void cf_synth_program(void) {
                         if (g_cf.core_count >= MAX_CORES) cf_die((int)cur_line(), "too many functions");
                         cid = (int)g_cf.core_count++;
                         IPCore *c = &g_cf.cores[cid];
-                        reset_core(c);
+                        cf_reset_core(c);
                         cf_str_terminate(c->name, name);
                         sym_index_add(SYM_CORE, cid, name);
                         c->ret_type    = ty;
@@ -8873,7 +8799,7 @@ void cf_synth_program(void) {
                     sym_index_add(SYM_CORE, cid, name);
                 }
                 IPCore *c = &g_cf.cores[cid];
-                reset_core(c);
+                cf_reset_core(c);
                 cf_str_terminate(c->name, name);
                 c->ret_type    = ty;
                 c->param_offset = sig.param_offset;
@@ -9087,8 +9013,8 @@ void cf_synth_program(void) {
     if (s_par_site_count > 0) synth_parallel_sites();
 
     /* A function address in a file-scope initializer may precede its definition. */
-    for (uint32_t i = 0; i < s_glob_init_count; i++) {
-        GlobalInit *init = &s_glob_inits[i];
+    for (uint32_t i = 0; i < g_cf.global_init_count; i++) {
+        GlobalInit *init = &g_cf.global_inits[i];
         if (init->sym_kind != INIT_EXTERN || g_cf.externs[init->sym_id].is_var) continue;
         int cid = cf_synth_find_symbol(SYM_CORE, symbol_name(SYM_EXTERN, init->sym_id));
         if (cid >= 0 && g_cf.cores[cid].is_defined) {
@@ -9098,19 +9024,19 @@ void cf_synth_program(void) {
     }
 
     /* ---- Emit __cf_init_globals core (covers globals + static function locals!) ---- */
-    if (s_glob_init_count > 0 && !(g_cf.cli_flags & CLI_HOSTED_OBJ)) {
+    if (g_cf.global_init_count > 0 && !(g_cf.cli_flags & CLI_HOSTED_OBJ)) {
         if (g_cf.core_count >= MAX_CORES) cf_die(0, "too many functions for global initializer");
         int icid = (int)g_cf.core_count++;
         IPCore *ic = &g_cf.cores[icid];
-        reset_core(ic);
+        cf_reset_core(ic);
         CfStr name = CF_STR_LIT("__cf_init_globals");
         cf_str_terminate(ic->name, name);
         sym_index_add(SYM_CORE, icid, name);
         ic->ret_type   = make_type(TY_VOID);
         ic->is_defined = 1;
         ic->start_node = g_cf.node_count;
-        for (uint32_t i = 0; i < s_glob_init_count; i++) {
-            const GlobalInit *init = &s_glob_inits[i];
+        for (uint32_t i = 0; i < g_cf.global_init_count; i++) {
+            const GlobalInit *init = &g_cf.global_inits[i];
             uint16_t ga = emit_node(OP_GLOB_ADDR, FLAG_PURE, 0,
                                     WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)init->data_off);
             uint8_t mk = init->mem_kind;
@@ -9179,6 +9105,16 @@ void cf_synth_program(void) {
         if (ei >= 0) {
             n->op = OP_EXTERN_CALL;   /* extern tail == plain call + epilogue */
             n->imm = (int32_t)ei;
+        }
+    }
+
+    if (g_cf.cli_flags & CLI_HOSTED_OBJ) {
+        for (uint32_t i = 0; i < g_cf.extern_count; i++) {
+            ExternFn *external = &g_cf.externs[i];
+            if (!external->weak) continue;
+            CfStr name = cf_str_cstr(external->name);
+            external->weak_undefined =
+                cf_synth_find_symbol(SYM_CORE, name) < 0 && cf_synth_find_symbol(SYM_GLOBAL, name) < 0;
         }
     }
 }

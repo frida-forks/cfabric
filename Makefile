@@ -14,6 +14,8 @@ CORE_SRCS := src/runtime.c \
              src/frontend/c/c_lexer.c \
              src/frontend/c/c_decl.c \
              src/frontend/c/c_synth.c \
+             src/frontend/c/c_pipeline.c \
+             src/ir/builder.c src/ir/codegen.c src/ir/types.c \
              src/frontend/fab/fab_lexer.c \
              src/frontend/fab/fab_synth.c \
              src/micro/micro_common.c \

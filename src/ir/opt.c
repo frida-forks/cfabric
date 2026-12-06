@@ -7250,7 +7250,7 @@ void cf_opt_netlist(void) {
     }
 
     /* Prune dead static cores whose callsites were all inlined (non-batched native targets only) */
-    if (!cf_batches_object_ir() && !cf_target_gpu() &&
+    if (!g_cf.object_ir_batched && !cf_target_gpu() &&
         !(g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL | CLI_GPU_RUN | CLI_GPU_DUMP)) &&
         g_cf.target_arch != ARCH_WASM) {
         invalidate_callsite_counts();
