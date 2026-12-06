@@ -4,7 +4,7 @@ Build CFabric with `make` and run these commands from the repository root.
 
 | Program | Exercises | Expected output |
 | --- | --- | --- |
-| `inference.vala` | `var` inference, floating-point arithmetic, casts, command-line arguments | `6.00 units (6 whole)` |
+| `inference.vala` | `var` inference, floating-point arithmetic, casts, command-line arguments, `string.printf()` | `6.00 units (6 whole)` printed twice |
 | `arrays.vala` | Array literals, fixed-size allocation, indexing, `.length`, `for`, and `foreach` | `sum=6 dot=32` |
 | `objects.vala` | Struct copies, named constructors, implicit receivers, and class aliases | `original=8 copy=11 marker=13 moves=1` |
 | `native_out.vala` | Calling libc's math ABI through `extern`, `CCode`, and an `out` parameter | `whole=5 fraction=0.25` |

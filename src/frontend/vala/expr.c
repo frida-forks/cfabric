@@ -23,15 +23,11 @@ static VExpr address_of(VParser *p, VExpr value) {
 
 static VExpr hold_reference(VParser *p, VExpr value) {
     value = vala_rvalue(p, value);
-    if (!value.owned_reference && vala_is_class(p, value.type)) {
-        vala_retain(p, value);
-        value.owned_reference = true;
-    }
+    if (value.managed_string || vala_is_class(p, value.type)) value = vala_own(p, value);
     return value;
 }
 
-static uint8_t arguments(VParser *p, VExpr *args) {
-    uint8_t count = 0;
+static uint8_t arguments(VParser *p, VExpr *args, uint8_t count) {
     vala_expect(p, '(', "'('");
     if (vala_take(p, ')')) return count;
     do {
@@ -50,7 +46,7 @@ static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
         cf_die(vala_line(p), "Vala: method '%.*s' is private", CF_STR_FMT(function->name));
     if (function->receiver) receiver = hold_reference(p, receiver);
     VExpr args[MAX_CALL_ARGS];
-    uint8_t count = arguments(p, args);
+    uint8_t count = arguments(p, args, 0);
     return vala_call_function(p, function, receiver, args, count);
 }
 
@@ -61,17 +57,18 @@ static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
     if (ctor && ctor->private && p->record != record_id)
         cf_die(vala_line(p), "Vala: constructor is private");
     VExpr args[MAX_CALL_ARGS];
-    uint8_t count = arguments(p, args);
+    uint8_t count = arguments(p, args, 0);
     return vala_construct(p, record_id, ctor, args, count);
 }
 
 static VExpr indexed(VParser *p, VExpr value) {
+    bool string_index = vala_types_equal(value.type, VT(V_STRING));
+    if (string_index) value = hold_reference(p, value);
     VExpr index = vala_rvalue(p, vala_expr(p));
     vala_expect(p, ']', "']'");
     if (!vala_is_numeric(index.type) || vala_flags(index.type))
         cf_die(vala_line(p), "Vala: array index must be an integer");
     VType element = value.type;
-    bool string_index = !element.array && !element.stars && element.base == V_STRING;
     if (element.array) element.array = false;
     else if (element.stars) element.stars--;
     else if (string_index) element = VT(TY_U8);
@@ -82,7 +79,11 @@ static VExpr indexed(VParser *p, VExpr value) {
     uint16_t off = size == 1 ? index.wire : vala_op(p, OP_MUL, index.wire, vala_int(p, size));
     VExpr result = {.type = element, .place = V_MEMORY,
                    .wire = vala_op(p, OP_ADD, value.wire, off), .length = V_NONE};
-    return string_index ? vala_rvalue(p, result) : result;
+    if (string_index) {
+        result = vala_rvalue(p, result);
+        vala_discard(p, value);
+    }
+    return result;
 }
 
 static VExpr member(VParser *p, VExpr receiver, bool arrow) {
@@ -93,6 +94,14 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         if (vala_types_equal(receiver.type, VT(V_STRING))) {
             const VBinding *fn = vala_binding(CF_STR_LIT("Posix.strlen"), false);
             return vala_convert(p, vala_call_binding(p, fn, &receiver, 1), VT(TY_I32), true);
+        }
+    }
+    if (!arrow && vala_kind(p) == '(') {
+        const VBinding *binding = vala_method_binding(receiver.type, name);
+        if (binding) {
+            VExpr args[MAX_CALL_ARGS] = {hold_reference(p, receiver)};
+            uint8_t count = arguments(p, args, 1);
+            return vala_call_binding(p, binding, args, count);
         }
     }
     VType type = receiver.type;
@@ -125,8 +134,7 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         if (vala_is_struct(p, value.type))
             cf_die(vala_line(p), "Vala: bind the instance before accessing this struct field");
         value = vala_rvalue(p, value);
-        value.owned_reference = vala_is_class(p, value.type);
-        if (value.owned_reference) vala_retain(p, value);
+        if (value.managed_string || vala_is_class(p, value.type)) value = vala_own(p, value);
         vala_discard(p, receiver);
     }
     return value;
@@ -214,7 +222,7 @@ static VExpr builtin_name(VParser *p, CfStr first) {
         const VBinding *binding = vala_binding(cf_str(name, length), is_imported(p, CF_STR_LIT("Posix")));
         if (!binding) cf_die(vala_line(p), "Vala: unknown function '%s'", name);
         VExpr args[MAX_CALL_ARGS];
-        uint8_t count = arguments(p, args);
+        uint8_t count = arguments(p, args, 0);
         return vala_call_binding(p, binding, args, count);
     }
 
@@ -398,10 +406,12 @@ static VExpr compare_strings(VParser *p, VExpr left, VExpr right, bool unequal) 
     vala_assign(p, result, compare(p, left.wire, right.wire, unequal ? CC_NE : CC_EQ, 0), true);
     vala_branch(p, OP_BRZ, left.wire, end);
     vala_branch(p, OP_BRZ, right.wire, end);
-    VExpr args[] = {left, right};
+    VExpr args[] = {vala_value(left.type, left.wire), vala_value(right.type, right.wire)};
     VExpr cmp = vala_call_binding(p, vala_binding(CF_STR_LIT("Posix.strcmp"), false), args, 2);
     vala_assign(p, result, compare(p, cmp.wire, vala_int(p, 0), unequal ? CC_NE : CC_EQ, 0), true);
     vala_branch(p, OP_LABEL, V_NONE, end);
+    vala_discard(p, left);
+    vala_discard(p, right);
     return vala_rvalue(p, result);
 }
 
@@ -498,14 +508,18 @@ static VExpr conditional(VParser *p, VExpr condition) {
     else if (type.base == V_NULL) type = no.type;
     if (type.array || vala_is_struct(p, type) || vala_types_equal(type, VT(TY_VOID)))
         cf_die(vala_line(p), "Vala: conditional result must be scalar or a reference");
-    VExpr slot = {.type = type, .place = V_SLOT, .wire = vala_slot(p, type)};
+    bool string_result = vala_types_equal(type, VT(V_STRING));
+    bool owns_string = string_result && (yes.owned_reference || no.owned_reference);
+    VExpr slot = {.type = type, .place = V_SLOT, .wire = vala_slot(p, type),
+                  .managed_string = owns_string};
     vala_assign(p, slot, no, true);
     vala_branch(p, OP_JMP, V_NONE, end);
     vala_branch(p, OP_LABEL, V_NONE, use_yes);
     vala_assign(p, slot, yes, true);
     vala_branch(p, OP_LABEL, V_NONE, end);
     VExpr value = vala_rvalue(p, slot);
-    value.owned_reference = vala_is_class(p, type);
+    value.owned_reference = owns_string || vala_is_class(p, type);
+    value.managed_string = string_result && (yes.managed_string || no.managed_string);
     return value;
 }
 
@@ -542,7 +556,8 @@ static VExpr expression(VParser *p, int minimum) {
             vala_branch(p, OP_LABEL, V_NONE, end);
             left = vala_rvalue(p, slot);
         } else {
-            left = vala_rvalue(p, left);
+            left = vala_types_equal(left.type, VT(V_STRING)) ? hold_reference(p, left) :
+                   vala_rvalue(p, left);
             left = binary(p, op, left, expression(p, priority + 1));
         }
     }

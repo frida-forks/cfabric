@@ -124,6 +124,7 @@ VType vala_type(VParser *p, bool required) {
     }
     if (unowned && base != V_STRING && required)
         cf_die(vala_line(p), "Vala: 'unowned' is supported for strings only");
+    type.unowned = unowned;
     return type;
 }
 
@@ -436,6 +437,7 @@ static void layout(VParser *p, VRecord *record) {
     uint32_t alignment = record->is_class ? 8 : 1;
     for (uint32_t i = 0; i < record->field_count; i++) {
         VField *field = &p->unit->fields[record->first_field + i];
+        field->managed_string = record->is_class && vala_owns_string(field->type);
         if (vala_is_struct(p, field->type))
             layout(p, &p->unit->records[field->type.base - TY_STRUCT_BASE]);
         uint32_t align = vala_align(p, field->type);
@@ -592,9 +594,10 @@ static bool declaration(VParser *p) {
         vala_expect(p, '=', "'=' in initialized local declaration");
         VExpr init = declared.array && vala_take(p, '{') ? array_initializer(p, declared) : vala_expr(p);
         VType type = inferred ? init.type : declared;
+        if (inferred && !type.array) type.unowned = false;
         if (vala_types_equal(type, VT(TY_VOID)) || type.base == V_NULL)
             cf_die(vala_line(p), "Vala: cannot declare a local with this type");
-        VExpr target = {.type = type, .length = V_NONE};
+        VExpr target = {.type = type, .length = V_NONE, .managed_string = vala_owns_string(type)};
         if (vala_is_struct(p, type)) {
             target.place = V_MEMORY;
             if (init.temporary_record && vala_types_equal(type, init.type)) {
@@ -613,7 +616,7 @@ static bool declaration(VParser *p) {
             if (type.array) target.length = vala_slot(p, VT(TY_I32));
         }
         vala_assign(p, target, init, true);
-        local(p, name, target, vala_is_class(p, type));
+        local(p, name, target, target.managed_string || vala_is_class(p, type));
         if (inferred) break;
     } while (vala_take(p, ','));
     return true;
@@ -714,25 +717,34 @@ static void foreach_statement(VParser *p) {
     VType element = array.type;
     element.array = false;
     if (inferred) type = element;
+    /* Capture the array once and reload its data and length on each iteration. */
+    VExpr iterable = {.type = array.type, .place = V_SLOT,
+                      .wire = vala_slot(p, array.type), .length = vala_slot(p, VT(TY_I32))};
+    vala_assign(p, iterable, array, true);
     VExpr index = {.type = VT(TY_I32), .place = V_SLOT, .wire = vala_slot(p, VT(TY_I32))};
-    VExpr item = {.type = type, .place = V_SLOT, .wire = vala_slot(p, type)};
+    VExpr item = {.type = type, .place = V_SLOT, .wire = vala_slot(p, type),
+                  .managed_string = vala_owns_string(type)};
     uint16_t before = p->local_count, outer = p->scope;
     p->scope = before;
-    local(p, name, item, false);
+    local(p, name, item, item.managed_string);
+    if (item.managed_string)
+        vala_assign(p, item, vala_value(type, vala_int(p, 0)), true);
     vala_assign(p, index, vala_value(VT(TY_I32), vala_int(p, 0)), true);
     uint32_t start = cf_new_label(vala_line(p)), next = cf_new_label(vala_line(p)), end = cf_new_label(vala_line(p));
     vala_branch(p, OP_LABEL, V_NONE, start);
+    array = vala_rvalue(p, iterable);
     uint16_t i = vala_rvalue(p, index).wire;
     uint16_t check = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_GE, i, array.length, V_NONE, 0);
     vala_branch(p, OP_BRNZ, check, end);
     uint16_t offset = vala_op(p, OP_MUL, i, vala_int(p, vala_size(p, element)));
     VExpr source = {.type = element, .place = V_MEMORY, .wire = vala_op(p, OP_ADD, array.wire, offset)};
-    vala_assign(p, item, source, true);
+    vala_assign(p, item, source, !item.managed_string);
     loop_body(p, next, end);
     vala_branch(p, OP_LABEL, V_NONE, next);
     vala_assign(p, index, vala_value(VT(TY_I32), vala_op(p, OP_ADD, i, vala_int(p, 1))), false);
     vala_branch(p, OP_JMP, V_NONE, start);
     vala_branch(p, OP_LABEL, V_NONE, end);
+    release_locals(p, before);
     p->local_count = before;
     p->scope = outer;
 }
@@ -745,7 +757,9 @@ static void emit_return(VParser *p, VExpr value) {
         value = vala_value(VT(TY_VOID), V_NONE);
     } else {
         value = vala_convert(p, value, type, false);
-        if (vala_is_class(p, value.type) && !value.owned_reference) vala_retain(p, value);
+        if (vala_is_class(p, value.type) || vala_owns_string(type)) value = vala_own(p, value);
+        else if (type.unowned && (value.owned_reference || value.managed_string))
+            cf_die(vala_line(p), "Vala: cannot return an owned string as unowned");
     }
     if (p->function->entry && vala_types_equal(type, VT(TY_VOID)))
         value = vala_value(VT(TY_I32), vala_int(p, 0));
@@ -857,24 +871,28 @@ static void lower_function(VParser *p, VFunction *fn) {
         VExpr value = parameter(p, param->type);
         if (param->type.array)
             value.length = fn->entry ? argc : parameter(p, VT(TY_I32)).wire;
-        local(p, param->name, value, vala_is_class(p, value.type));
+        value.managed_string = vala_owns_string(value.type);
+        local(p, param->name, value, value.managed_string || vala_is_class(p, value.type));
     }
     p->self = fn->receiver ? vala_rvalue(p, self).wire : V_NONE;
     p->result = vala_is_struct(p, fn->result) ? vala_rvalue(p, result).wire : V_NONE;
     for (uint8_t i = 0; i < fn->count; i++) {
         VLocal *binding = &p->locals[i];
         VExpr value = binding->value;
-        if (binding->owns) {
-            vala_retain(p, value);
+        if (vala_is_class(p, value.type)) {
+            (void)vala_own(p, value);
         } else if (vala_is_struct(p, value.type)) {
             /* Vala passes struct parameters by reference with its native ABI. */
             binding->value = (VExpr){.type = value.type, .place = V_MEMORY,
                                     .wire = vala_rvalue(p, value).wire};
         } else if (!value.type.array && backs_memory(p, binding->name)) {
             VExpr storage = {.type = value.type, .place = V_MEMORY,
-                             .wire = vala_stack(p, vala_size(p, value.type), vala_align(p, value.type))};
+                             .wire = vala_stack(p, vala_size(p, value.type), vala_align(p, value.type)),
+                             .managed_string = value.managed_string};
             vala_assign(p, storage, value, true);
             binding->value = storage;
+        } else if (value.managed_string) {
+            vala_assign(p, value, value, true);
         } else if (vala_is_numeric(value.type) && !vala_flags(value.type) &&
                    vala_size(p, value.type) < 8) {
             VExpr raw = vala_value(VT(TY_I64), vala_rvalue(p, value).wire);

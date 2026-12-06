@@ -39,6 +39,34 @@ int main (string[] args) {
 }
 """
 
+STRING_FORMAT = r"""
+class Message {
+    public string text = "start";
+}
+
+string format (string prefix, int count) {
+    var result = "[%s:%d]".printf (prefix, count);
+    return result;
+}
+
+void main () {
+    string pattern = "%s %.1f %d %%";
+    var result = pattern.printf ("units", 2.5f, (int8) (-7));
+    string copy = result;
+    result = format ("new", 42);
+    var message = new Message ();
+    message.text = "<%s>".printf (result);
+    print ("%s | %s | %s\n", copy, message.text, "100%%".printf ());
+    print ("%d %c %d\n", "%05d".printf (7).length,
+           "%d".printf (42)[1], (int) ("%s".printf ("ok") == "ok"));
+    string[] words = {"a", "b"};
+    foreach (var word in words) {
+        var formatted = "%s!".printf (word);
+        print ("%s\n", formatted);
+    }
+}
+"""
+
 OBJECTS = r"""
 public struct Point {
     public int x;
@@ -220,6 +248,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cf-vala-") as tmp:
         directory = Path(tmp)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
+        formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
+        formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"
         objects = fixture(directory, "objects.vala", OBJECTS)
         optimized = fixture(directory, "optimized.vala", OPTIMIZED)
         posix = fixture(directory, "posix.vala", POSIX)
@@ -227,6 +257,8 @@ def main():
         constants_output = "board size=13 first=1 factor=5.0 match=1\n"
         expect(run(CFABRIC, numeric, "direct"), "49 32 3 4 direct\n")
         expect(run(CFABRIC, "--lang=vala", "-e", NUMERIC), "49 32 3 4 none\n")
+        expect(run(CFABRIC, formatting), formatted_output)
+        expect(run(CFABRIC, formatting, env={**os.environ, "CF_NO_OPT": "1"}), formatted_output)
         expect(run(CFABRIC, objects), "14 17 19 18\n")
         expect(run(CFABRIC, "--link", posix), "posix\n")
         alternate = fixture(directory, "posix.source", POSIX)
@@ -270,6 +302,8 @@ def main():
         hosted = platform.machine() in ("arm64", "aarch64")
         if hosted:
             exe = directory / "program"
+            expect(run(CFABRIC, "-o", exe, formatting))
+            expect(run(exe), formatted_output)
             expect(run(CFABRIC, "--exe", "-o", exe, constants))
             expect(run(exe), constants_output)
             expect(run(CFABRIC, "-o", exe, objects))

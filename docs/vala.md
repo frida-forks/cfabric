@@ -110,7 +110,11 @@ as string ownership and delegate lifetimes. Use
 [posix.vala](../examples/vala/posix.vala) as the libc reference and
 [gtkhello.vala](../examples/vala/gtkhello.vala) as the GObject reference.
 
-This subset includes initialized locals, numeric inference, strings backed by
-literals or borrowed native pointers, fixed-size local arrays, and common
-control flow. VAPI files, inheritance and GObject registration, properties,
-generics, and dynamic array ownership are outside the current subset.
+This subset includes initialized locals, numeric inference, fixed-size local
+arrays, and common control flow. On platforms with libc `asprintf`,
+`"value=%d".printf (42)` returns a formatted string. Owning string locals
+and class fields release their contents when overwritten or destroyed,
+and `unowned string` can refer to a borrowed native string. String array
+elements and struct fields use borrowed storage. VAPI files, inheritance
+and GObject registration, properties, generics, and dynamic array ownership
+are outside the current subset.

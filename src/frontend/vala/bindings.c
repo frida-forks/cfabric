@@ -2,7 +2,7 @@
 
 #define T(t) {.base = (t)}
 #define PTR {.base = TY_VOID, .stars = 1}
-#define FORMAT(path, symbol, result, glib) {path, symbol, T(result), {T(V_STRING)}, 1, true, glib}
+#define FORMAT(path, symbol, result, flags) {path, symbol, T(result), {T(V_STRING)}, 1, true, flags}
 
 /* These names and signatures are part of the frontend's supported subset.
  * Native symbols are resolved by the same backend used for C externs. */
@@ -11,9 +11,9 @@ static const VBinding bindings[] = {
     FORMAT("stdout.printf", "printf", TY_I32, false),
     FORMAT("Posix.stdout.printf", "printf", TY_I32, false),
     FORMAT("Posix.printf", "printf", TY_VOID, false),
-    FORMAT("GLib.print", "g_print", TY_VOID, true),
-    FORMAT("GLib.printerr", "g_printerr", TY_VOID, true),
-    FORMAT("printerr", "g_printerr", TY_VOID, true),
+    FORMAT("GLib.print", "g_print", TY_VOID, V_BIND_GLIB),
+    FORMAT("GLib.printerr", "g_printerr", TY_VOID, V_BIND_GLIB),
+    FORMAT("printerr", "g_printerr", TY_VOID, V_BIND_GLIB),
     {"Posix.getpid", "getpid", T(TY_I32), {{0}}, 0, false, false},
     {"Posix.getppid", "getppid", T(TY_I32), {{0}}, 0, false, false},
     {"Posix.getuid", "getuid", T(TY_U32), {{0}}, 0, false, false},
@@ -33,11 +33,11 @@ static const VBinding bindings[] = {
     {"Posix.exit", "exit", T(TY_VOID), {T(TY_I32)}, 1, false, false},
     {"Posix.malloc", "malloc", PTR, {T(TY_U64)}, 1, false, false},
     {"Posix.free", "free", T(TY_VOID), {PTR}, 1, false, false},
-    {"GLib.get_monotonic_time", "g_get_monotonic_time", T(TY_I64), {{0}}, 0, false, true},
-    {"GLib.get_real_time", "g_get_real_time", T(TY_I64), {{0}}, 0, false, true},
-    {"GLib.Environment.get_variable", "g_getenv", T(V_STRING), {T(V_STRING)}, 1, false, true},
-    {"GLib.Environment.set_variable", "g_setenv", T(TY_BOOL), {T(V_STRING), T(V_STRING), T(TY_BOOL)}, 3, false, true},
-    {"GLib.Environment.unset_variable", "g_unsetenv", T(TY_VOID), {T(V_STRING)}, 1, false, true},
+    {"GLib.get_monotonic_time", "g_get_monotonic_time", T(TY_I64), {{0}}, 0, false, V_BIND_GLIB},
+    {"GLib.get_real_time", "g_get_real_time", T(TY_I64), {{0}}, 0, false, V_BIND_GLIB},
+    {"GLib.Environment.get_variable", "g_getenv", T(V_STRING), {T(V_STRING)}, 1, false, V_BIND_GLIB},
+    {"GLib.Environment.set_variable", "g_setenv", T(TY_BOOL), {T(V_STRING), T(V_STRING), T(TY_BOOL)}, 3, false, V_BIND_GLIB},
+    {"GLib.Environment.unset_variable", "g_unsetenv", T(TY_VOID), {T(V_STRING)}, 1, false, V_BIND_GLIB},
     {"GLib.Math.sqrt", "sqrt", T(TY_F64), {T(TY_F64)}, 1, false, false},
     {"GLib.Math.pow", "pow", T(TY_F64), {T(TY_F64), T(TY_F64)}, 2, false, false},
     {"GLib.Math.sin", "sin", T(TY_F64), {T(TY_F64)}, 1, false, false},
@@ -45,6 +45,20 @@ static const VBinding bindings[] = {
     {"GLib.Math.floor", "floor", T(TY_F64), {T(TY_F64)}, 1, false, false},
     {"GLib.Math.ceil", "ceil", T(TY_F64), {T(TY_F64)}, 1, false, false},
 };
+
+static const struct {
+    VType receiver;
+    VBinding binding;
+} methods[] = {
+    {T(V_STRING), FORMAT("printf", "asprintf", V_STRING, V_BIND_OUT_STRING)},
+};
+
+const VBinding *vala_method_binding(VType receiver, CfStr name) {
+    for (size_t i = 0; i < sizeof(methods) / sizeof(*methods); i++)
+        if (vala_types_equal(receiver, methods[i].receiver) &&
+            cf_str_eq(name, cf_str_cstr(methods[i].binding.path))) return &methods[i].binding;
+    return NULL;
+}
 
 const VBinding *vala_binding(CfStr path, bool posix) {
     for (size_t i = 0; i < sizeof(bindings) / sizeof(*bindings); i++) {

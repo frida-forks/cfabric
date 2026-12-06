@@ -20,7 +20,7 @@ enum { V_STRING = TY_ARM_VA_LIST + 1, V_NULL };
 typedef struct {
     uint16_t base;
     uint8_t stars;
-    bool array;
+    bool array, unowned;
 } VType;
 
 #define VT(base_type) ((VType){.base = (base_type)})
@@ -46,7 +46,7 @@ typedef struct {
     VType type;
     uint32_t offset;
     uint32_t initializer;
-    bool private;
+    bool private, managed_string;
 } VField;
 
 typedef struct {
@@ -119,7 +119,9 @@ typedef struct {
     int32_t offset;      /* field displacement for a memory place */
     enum VPlace place;
     enum VParamMode argument_mode;
-    bool owned_reference, temporary_record, read_only, constant;
+    bool owned_reference; /* temporary whose ownership can be transferred */
+    bool managed_string;  /* owning string storage or a borrow from it */
+    bool temporary_record, read_only, constant;
 } VExpr;
 
 typedef struct {
@@ -151,12 +153,18 @@ typedef struct {
     bool constant_context;
 } VParser;
 
+enum VBindingFlags {
+    V_BIND_GLIB = 1,
+    V_BIND_OUT_STRING = 2, /* leading char ** output and negative status on error */
+};
+
 typedef struct {
     const char *path, *symbol;
     VType result;
     VType params[6];
     uint8_t count;
-    bool variadic, glib;
+    bool variadic;
+    uint8_t flags;
 } VBinding;
 
 void *vala_grow(void *data, size_t *capacity, size_t element, size_t needed);
@@ -191,14 +199,16 @@ uint16_t vala_native_core(VParser *p, const char *name, uint8_t count);
 int vala_extern(VParser *p, const char *name, CType result, const CType *types,
                 uint8_t count, bool variadic);
 const VBinding *vala_binding(CfStr path, bool posix);
+const VBinding *vala_method_binding(VType receiver, CfStr name);
 VExpr vala_call_binding(VParser *p, const VBinding *binding, VExpr *args, uint8_t count);
 VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
                          VExpr *args, uint8_t count);
 VExpr vala_construct(VParser *p, uint16_t record, const VFunction *constructor,
                      VExpr *args, uint8_t count);
 void vala_emit_reference_helpers(VParser *p);
-void vala_retain(VParser *p, VExpr value);
+VExpr vala_own(VParser *p, VExpr value);
 void vala_discard(VParser *p, VExpr value);
+bool vala_owns_string(VType type);
 
 CType vala_abi_type(VType type);
 bool vala_types_equal(VType a, VType b);
