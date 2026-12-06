@@ -117,3 +117,40 @@ void cf_netlist_dump(FILE *f, const char *tu_label) {
         }
     }
 }
+
+bool cf_ir_validate(const char *stage) {
+    if (g_cf.node_count > MAX_NODES) {
+        fprintf(stderr, "[cfabric IR error] (%s) node_count %u exceeds MAX_NODES %u\n",
+                stage ? stage : "unknown", g_cf.node_count, MAX_NODES);
+        return false;
+    }
+    if (g_cf.core_count > MAX_CORES) {
+        fprintf(stderr, "[cfabric IR error] (%s) core_count %u exceeds MAX_CORES %u\n",
+                stage ? stage : "unknown", g_cf.core_count, MAX_CORES);
+        return false;
+    }
+    for (uint32_t i = 0; i < g_cf.node_count; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        if (n->op == OP_CONST) {
+            if (n->imm < 0 || (uint32_t)n->imm >= g_cf.const_count) {
+                fprintf(stderr, "[cfabric IR error] (%s) node %u OP_CONST imm=%d out of range [0, %u)\n",
+                        stage ? stage : "unknown", i, n->imm, g_cf.const_count);
+                return false;
+            }
+        } else if (n->op == OP_CORE_CALL || n->op == OP_CORE_TAIL) {
+            if (n->imm < 0 || (uint32_t)n->imm >= g_cf.core_count) {
+                fprintf(stderr, "[cfabric IR error] (%s) node %u %s imm=%d out of range [0, %u)\n",
+                        stage ? stage : "unknown", i, cf_op_name(n->op), n->imm, g_cf.core_count);
+                return false;
+            }
+        } else if (n->op == OP_EXTERN_CALL) {
+            if (n->imm < 0 || (uint32_t)n->imm >= g_cf.extern_count) {
+                fprintf(stderr, "[cfabric IR error] (%s) node %u OP_EXTERN_CALL imm=%d out of range [0, %u)\n",
+                        stage ? stage : "unknown", i, n->imm, g_cf.extern_count);
+                return false;
+            }
+        }
+    }
+    return true;
+}

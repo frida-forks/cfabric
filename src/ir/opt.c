@@ -7121,6 +7121,7 @@ static void pass_sibling_tail_calls(IPCore *core, uint32_t cid) {
 }
 
 void cf_opt_netlist(void) {
+    cf_ir_validate("pre-opt");
     g_cf.stat_const_fold  = 0;
     g_cf.stat_dsp_fusions = 0;
     g_cf.stat_dead_pruned = 0;

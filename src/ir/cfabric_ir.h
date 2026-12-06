@@ -1262,6 +1262,7 @@ void     cf_verilog_emit_tb(int out_fd);
 const char *cf_op_name(uint8_t op);
 void     cf_fmt_reg(uint8_t reg, int arch, char *buf);
 void     cf_netlist_dump(FILE *f, const char *tu_label);
+bool     cf_ir_validate(const char *stage);
 
 int      cf_compile_pipeline(const char *src);
 
