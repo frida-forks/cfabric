@@ -179,6 +179,8 @@ explicitly with `--pkg`. The library also exposes
 `cf_compile_vala_with_profile()`. Use
 [posix.vala](../examples/vala/posix.vala) as the libc reference and
 [gtkhello.vala](../examples/vala/gtkhello.vala) as the GObject reference.
+In a Vala build `--pkg posix` selects the built-in Posix bindings and can
+be combined with the GObject profile.
 
 `"value=%d".printf (42)` returns a formatted string. The POSIX profile
 uses libc `asprintf` for formatting where available. String templates

@@ -174,6 +174,16 @@ static bool is_link_artifact(const char *arg) {
                       !strcmp(suffix, ".so") || strstr(name, ".so."));
 }
 
+static bool uses_vala_source(char *const inputs[], int count) {
+    for (int i = 0; i < count; i++) {
+        const char *input = inputs[i];
+        if (link_option_has_arg(input)) i++;
+        else if (input[0] != '-' && !is_link_artifact(input) && input_language(input) == CF_LANG_VALA)
+            return true;
+    }
+    return false;
+}
+
 static void add_define(const char *definition) {
     if (!definition || g_cf.cli_def_count >= 64) return;
     const char *eq = strchr(definition, '=');
@@ -622,19 +632,16 @@ static pid_t start_link_input(const char *source, const char *object, bool paral
 
 static int link_native(char *const inputs[], int count, const char *output, bool shared, int jobs) {
     bool has_input = false;
-    bool vala_source = false;
     for (int i = 0; i < count; i++) {
         if (strncmp(inputs[i], "-l", 2) == 0) has_input = true;
         if (link_option_has_arg(inputs[i])) i++;
         else if (inputs[i][0] != '-') {
             has_input = true;
-            if (!is_link_artifact(inputs[i]) && input_language(inputs[i]) == CF_LANG_VALA)
-                vala_source = true;
             if (same_file(inputs[i], output)) cf_die(0, "output '%s' is an input file", output);
         }
     }
     if (!has_input) cf_die(0, "native linking requires an input file");
-    if (vala_source && g_cf.vala_profile == CF_VALA_PROFILE_GOBJECT)
+    if (g_cf.vala_profile == CF_VALA_PROFILE_GOBJECT && uses_vala_source(inputs, count))
         require_native_package("gobject-2.0");
 
     size_t pkg_count;
@@ -865,6 +872,7 @@ int main(int argc, char **argv) {
     int   link_count = 0;
     int   link_jobs  = 0;   /* 0 = pick a default at link time */
     bool  link_mode = false;
+    bool  posix_package = false;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -949,6 +957,10 @@ int main(int argc, char **argv) {
         }
         if (!strcmp(a, "--pkg") || !strncmp(a, "--pkg=", 6)) {
             const char *name = a[5] == '=' ? a + 6 : (i + 1 < argc ? argv[++i] : "");
+            if (!strcmp(name, "posix")) {
+                posix_package = true;
+                continue;
+            }
             if (!g_cf.packages) g_cf.packages = cf_pkg_config_new();
             cf_pkg_config_add(g_cf.packages, name);
             continue;
@@ -1189,6 +1201,11 @@ int main(int argc, char **argv) {
      * hosted/object path and no in-process execution on a non-Xtensa host. */
     if (g_cf.target_arch == ARCH_XTENSA && !(g_cf.cli_flags & CLI_BARE_METAL))
         cf_die(0, "Xtensa requires --bare-metal -o <output.elf> (ESP32 image)");
+    if (posix_package && !(input_arg && input_language(input_arg) == CF_LANG_VALA) &&
+        !uses_vala_source(native_inputs, native_count) && !uses_vala_source(link_inputs, link_count)) {
+        if (!g_cf.packages) g_cf.packages = cf_pkg_config_new();
+        cf_pkg_config_add(g_cf.packages, "posix");
+    }
     configure_packages();
     if (g_cf.packages && (special_output || g_cf.target_os != HOST_OS || g_cf.target_arch != HOST_ARCH))
         cf_die(0, "--pkg currently requires the native hosted target");

@@ -720,6 +720,8 @@ def main():
         expect(run(*posix_cli, "--pkg", "audit-vala", "--vapidir", bindings, vapi, env=vapi_env), code=42)
         expect(run(*posix_cli, closures, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
         expect(run(*posix_cli, "--link", posix), "posix\n")
+        expect(run(CFABRIC, "--pkg=posix", posix), "posix\n")
+        expect(run(CFABRIC, "--pkg", "posix", "--link", posix), "posix\n")
         expect(run(*posix_cli, ROOT / "examples/vala/posix.vala"), "hello from POSIX\n")
         expect(run(CFABRIC, "--profile", "libc", "--lang=vala", "-e", r'''
             void main () { write (STDOUT_FILENO, "%s".printf ("borrowed\n"), 9); }
