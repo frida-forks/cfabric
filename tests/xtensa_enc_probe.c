@@ -1,7 +1,7 @@
 /* Prints "<assembly text>\t<CFabric encoder word>" for the Xtensa encoder.
  * tests/test_xtensa_enc.py feeds the text to the official Espressif assembler
  * and checks that both produce the same 24-bit instruction. */
-#include "../src/xtensa_enc.h"
+#include "../src/arch/xtensa_enc.h"
 
 #include <stdio.h>
 

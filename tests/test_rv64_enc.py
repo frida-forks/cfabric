@@ -18,7 +18,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROBE_SRC = os.path.join(ROOT, "tests", "rv64_enc_probe.c")
-ENC_SRC = os.path.join(ROOT, "src", "rv64_enc.c")
+ENC_SRC = os.path.join(ROOT, "src", "arch", "rv64_enc.c")
 INC = os.path.join(ROOT, "src")
 
 MC = (os.environ.get("LLVM_MC")

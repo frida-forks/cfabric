@@ -1,7 +1,7 @@
 /* Prints "<assembly text>\t<CFabric encoder word>\t<width>" for the RV64C
  * compressed encoders.  tests/test_rv64_enc.py feeds the text to LLVM's
  * assembler and compares the bytes. */
-#include "../src/rv64_enc.h"
+#include "../src/arch/rv64_enc.h"
 
 #include <stdio.h>
 

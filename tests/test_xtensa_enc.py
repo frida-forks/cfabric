@@ -20,7 +20,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROBE_SRC = os.path.join(ROOT, "tests", "xtensa_enc_probe.c")
-ENC_SRC = os.path.join(ROOT, "src", "xtensa_enc.c")
+ENC_SRC = os.path.join(ROOT, "src", "arch", "xtensa_enc.c")
 ENC_INC = os.path.join(ROOT, "src")
 
 TC = os.environ.get("XTENSA_TOOLCHAIN", "/tmp/xtensa-toolchain")
