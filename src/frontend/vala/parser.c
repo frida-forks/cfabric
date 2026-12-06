@@ -4,6 +4,8 @@ static VUnit unit;
 
 enum { MOD_STATIC = 1, MOD_PUBLIC = 2, MOD_PRIVATE = 4, MOD_EXTERN = 8 };
 
+static void skip_lambda_expression(VParser *p);
+
 static bool in_namespace(const VParser *p, CfStr space) {
     if (!space.len || cf_str_eq(space, p->space)) return true;
     for (uint16_t i = 0; i < p->unit->import_count; i++)
@@ -251,6 +253,13 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
             enum VParamMode mode = vala_arg_mode(p);
             VType type = vala_type(p, true);
             CfStr param_name = vala_name(p);
+            uint32_t initializer = 0;
+            if (vala_take(p, '=')) {
+                if (mode != V_IN || type.array || vala_is_struct(p, type))
+                    cf_die(vala_line(p), "Vala: unsupported parameter default");
+                initializer = p->pos;
+                skip_lambda_expression(p);
+            }
             if (external && !native_delegate(p, type))
                 cf_die(vala_line(p), "Vala: native delegates require CCode has_target = false");
             if (mode != V_IN) {
@@ -279,6 +288,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
             p->unit->params[p->unit->param_count++] = (VParam){
                 .name = param_name, .type = type, .mode = mode,
                 .length_first = length_first, .no_length = no_length,
+                .initializer = initializer,
             };
             fn->count++;
             if (length_first) types[abi_count++] = vala_abi_type(VT(TY_I32));
@@ -672,8 +682,6 @@ static bool backs_memory(const VParser *p, CfStr name) {
     uint32_t hash = cf_str_hash(name) & 1023u;
     return (p->address_taken[hash / 64] >> (hash % 64)) & 1u;
 }
-
-static void skip_lambda_expression(VParser *p);
 
 static bool captured_scalar(VParser *p, CfStr name, VType type) {
     uint32_t hash = cf_str_hash(name) & 1023u;
@@ -1382,6 +1390,41 @@ static void lower_signal_closure(VParser *p, VSignalClosure closure) {
     p->function = NULL;
 }
 
+static void prepare_defaults(VParser *p) {
+    VUnit *u = p->unit;
+    uint16_t functions = u->function_count;
+    for (uint16_t i = 0; i < functions; i++) {
+        const VFunction *function = &u->functions[i];
+        for (uint8_t j = 0; j < function->count; j++) {
+            VParam *param = &u->params[function->params + j];
+            if (!param->initializer) continue;
+            if (u->function_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
+            uint8_t abi_count = vala_delegate_has_target(p, param->type);
+            CType types[MAX_CALL_ARGS];
+            if (abi_count) types[0] = vala_abi_type(VP(TY_VOID));
+            for (uint8_t k = 0; k < j; k++) {
+                const VParam *prior = &u->params[function->params + k];
+                if (prior->mode != V_IN || prior->no_length || prior->length_first)
+                    cf_die(vala_line(p), "Vala: default follows an unsupported parameter ABI");
+                types[abi_count++] = vala_abi_type(prior->type);
+                if (prior->type.array) types[abi_count++] = vala_abi_type(VT(TY_I32));
+                else if (vala_delegate_has_target(p, prior->type))
+                    types[abi_count++] = vala_abi_type(VP(TY_VOID));
+            }
+            uint16_t core = vala_native_core(p, "default_argument", abi_count);
+            g_cf.cores[core].ret_type = vala_abi_type(param->type);
+            memcpy(g_cf.param_types + g_cf.cores[core].param_offset, types, abi_count * sizeof(*types));
+            param->default_function = u->function_count;
+            u->functions[u->function_count++] = (VFunction){
+                .name = CF_STR_LIT("<parameter default>"), .space = function->space,
+                .record = function->record, .result = param->type, .core = core,
+                .params = function->params, .count = j, .body = param->initializer,
+                .expression_body = true,
+            };
+        }
+    }
+}
+
 void vala_compile_pipeline(const char *source) {
     int64_t start = cf_now_ns();
     cf_reset_ir();
@@ -1411,6 +1454,7 @@ void vala_compile_pipeline(const char *source) {
     }
     for (uint16_t i = 0; i < unit.record_count; i++) layout(&p, &unit.records[i]);
     for (size_t i = 0; i < unit.constant_count; i++) vala_evaluate_constant(&p, &unit.constants[i]);
+    prepare_defaults(&p);
     int64_t parsed = cf_now_ns();
     uint16_t function = 0;
     size_t signal = 0;

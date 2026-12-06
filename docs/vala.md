@@ -32,6 +32,8 @@ provide an array size, such as `new int[ROWS * COLUMNS]`.
 Enums support scoped member names, explicit values, casts to and from
 integers, and comparisons between values of the same type. A `[Flags]`
 enum also supports bitwise combination and complement.
+Functions, methods, and constructors can declare default arguments.
+Omitted expressions are evaluated at the call in the declaration's scope.
 
 ## Struct methods and classes
 

@@ -83,6 +83,8 @@ typedef struct {
     VType type;
     enum VParamMode mode;
     bool length_first, no_length;
+    uint32_t initializer;
+    uint16_t default_function;
 } VParam;
 
 typedef struct {

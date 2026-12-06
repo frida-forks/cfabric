@@ -180,6 +180,20 @@ int main () {
 }
 """
 
+DEFAULTS = """
+int delta () { return 7; }
+int add (int n, int step = delta ()) { return n + step; }
+class Counter {
+    private int count;
+    public Counter (int initial = 1) { count = initial; }
+    public int plus (int step = 2) { return count + step; }
+}
+int main () {
+    var counter = new Counter ();
+    return add (30) + counter.plus () + counter.plus (1);
+}
+"""
+
 POSIX = r"""
 using Posix;
 
@@ -451,6 +465,8 @@ def main():
         expect(run(*posix_cli, closures), code=42)
         enums = fixture(directory, "enums.vala", ENUMS)
         expect(run(*posix_cli, enums), code=15)
+        defaults = fixture(directory, "defaults.vala", DEFAULTS)
+        expect(run(*posix_cli, defaults), code=42)
         expect(run(*posix_cli, closures, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
         expect(run(*posix_cli, "--link", posix), "posix\n")
         expect(run(*posix_cli, ROOT / "examples/vala/posix.vala"), "hello from POSIX\n")

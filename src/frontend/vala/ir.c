@@ -439,6 +439,21 @@ VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
                          VExpr *args, uint8_t count) {
     vala_require_runtime(p);
     if (function->entry) cf_die(vala_line(p), "Vala: cannot call the program entry point");
+    if (count < function->count) {
+        VExpr borrowed[MAX_CALL_ARGS];
+        for (uint8_t i = 0; i < count; i++) {
+            borrowed[i] = args[i];
+            borrowed[i].owned_reference = false;
+        }
+        for (; count < function->count; count++) {
+            const VParam *param = &p->unit->params[function->params + count];
+            if (!param->initializer) break;
+            const VFunction *thunk = &p->unit->functions[param->default_function];
+            args[count] = vala_call_function(p, thunk, vala_value(VT(TY_VOID), V_NONE), borrowed, count);
+            borrowed[count] = args[count];
+            borrowed[count].owned_reference = false;
+        }
+    }
     if (count < function->count || (!function->variadic && count != function->count))
         cf_die(vala_line(p), "Vala: '%.*s' expects %u arguments, got %u",
                CF_STR_FMT(function->name), function->count, count);
