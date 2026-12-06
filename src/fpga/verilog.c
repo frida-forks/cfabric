@@ -500,7 +500,11 @@ static void emit_verilog_core(const IPCore *core) {
                 v_printf(";\n                mem_we    = 1'b1;\n");
                 break;
             case OP_GLOB_ADDR:
+            case OP_STR_ADDR:
                 v_printf("                w%u = 64'sd%d;\n", i, n->imm);
+                break;
+            case OP_EXTERN_CALL:
+                v_printf("                w%u = 64'sd0;\n", i);
                 break;
             case OP_ARG:
                 if (has_tail) {
