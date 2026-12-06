@@ -263,9 +263,10 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
             if (external && !native_delegate(p, type))
                 cf_die(vala_line(p), "Vala: native delegates require CCode has_target = false");
             if (mode != V_IN) {
-                if (!external || type.array || vala_is_class(p, type) ||
+                if (type.array || vala_is_class(p, type) || vala_is_delegate(type) ||
+                    (!external && vala_types_equal(type, VT(V_STRING))) ||
                     vala_types_equal(type, VT(TY_VOID)))
-                    cf_die(vala_line(p), "Vala: ref and out require a scalar or struct extern parameter");
+                    cf_die(vala_line(p), "Vala: ref and out require a scalar or struct parameter");
                 type.stars++;
             }
             if (external && vala_is_struct(p, type))
@@ -1191,7 +1192,12 @@ static void lower_function(VParser *p, VFunction *fn) {
     for (uint8_t i = 0; i < fn->count; i++) {
         VLocal *binding = &p->locals[i];
         VExpr value = binding->value;
-        if (vala_owns_class(p, value.type) || (vala_delegate_has_target(p, value.type) && !value.type.unowned)) {
+        if (p->unit->params[fn->params + i].mode != V_IN) {
+            VType pointee = value.type;
+            pointee.stars--;
+            binding->value = (VExpr){.type = pointee, .place = V_MEMORY,
+                                    .wire = vala_rvalue(p, value).wire};
+        } else if (vala_owns_class(p, value.type) || (vala_delegate_has_target(p, value.type) && !value.type.unowned)) {
             (void)vala_own(p, value);
         } else if (vala_is_struct(p, value.type)) {
             /* Vala passes struct parameters by reference with its native ABI. */
@@ -1495,7 +1501,7 @@ static void prepare_defaults(VParser *p) {
             if (abi_count) types[0] = vala_abi_type(VP(TY_VOID));
             for (uint8_t k = 0; k < j; k++) {
                 const VParam *prior = &u->params[function->params + k];
-                if (prior->mode != V_IN || prior->no_length || prior->length_first)
+                if (prior->no_length || prior->length_first)
                     cf_die(vala_line(p), "Vala: default follows an unsupported parameter ABI");
                 types[abi_count++] = vala_abi_type(prior->type);
                 if (prior->type.array) types[abi_count++] = vala_abi_type(VT(TY_I32));

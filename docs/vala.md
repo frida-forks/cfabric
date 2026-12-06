@@ -130,6 +130,8 @@ the address of a typed local or field, including structs whose field layout
 matches the native declaration. CFabric can link a native object alongside a
 Vala file or resolve a symbol registered with cf_add_symbol() in an embedding
 host.
+Vala-defined functions also support scalar and struct `ref` and `out`
+parameters.
 
 ## Runtime profiles
 

@@ -219,6 +219,25 @@ int main () {
 }
 """
 
+BY_REFERENCE = """
+struct Point {
+    public int n;
+    public Point (int n) { this.n = n; }
+}
+void update (ref Point p, ref int count, out int before) {
+    before = p.n;
+    p = Point (p.n * 2);
+    count++;
+}
+int main () {
+    var p = Point (8);
+    int count = 17;
+    int before = 0;
+    update (ref p, ref count, out before);
+    return p.n + count + before;
+}
+"""
+
 POSIX = r"""
 using Posix;
 
@@ -533,6 +552,8 @@ def main():
         expect(run(*posix_cli, defaults), code=42)
         switches = fixture(directory, "switches.vala", SWITCHES)
         expect(run(*posix_cli, switches), code=42)
+        by_ref = fixture(directory, "by_ref.vala", BY_REFERENCE)
+        expect(run(*posix_cli, by_ref), code=42)
         expect(run(*posix_cli, closures, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
         expect(run(*posix_cli, "--link", posix), "posix\n")
         expect(run(*posix_cli, ROOT / "examples/vala/posix.vala"), "hello from POSIX\n")
