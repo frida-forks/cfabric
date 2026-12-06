@@ -26,6 +26,10 @@ CASES = [
     ("fib.cpp",     "385"),
     ("sum.cs",      "385"),
     ("tri.vala",    "385"),
+    ("sum_sq.zig",  "385"),
+    ("sum_sq.nim",  "385"),
+    ("sum_sq.m",    "385"),
+    ("sum_sq.chpl", "385"),
 ]
 
 def run(cmd):
