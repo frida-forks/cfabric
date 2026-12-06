@@ -52,7 +52,7 @@ typedef struct {
     uint32_t target_id;
 } RvFixup;
 
-#define RV_POOL_MAX 4096
+#define RV_POOL_MAX 16384
 static uint32_t s_off;
 /* Bytes available from g_cf.jit_buf; see the note in bitstream_arm64.c. */
 static uint32_t s_end = JIT_BUF_SIZE;
