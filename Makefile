@@ -14,6 +14,8 @@ CORE_SRCS := src/runtime.c \
              src/c_lexer.c \
              src/c_decl.c \
              src/c_synth.c \
+             src/fab_lexer.c \
+             src/fab_synth.c \
              src/opt.c \
              src/pnr.c \
              src/bitstream_arm64.c \

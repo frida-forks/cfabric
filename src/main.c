@@ -1195,7 +1195,12 @@ int main(int argc, char **argv) {
         memset(g_cf_pgo_core_counts, 0, sizeof(g_cf_pgo_core_counts));
         memset(g_cf_pgo_lbl_counts,  0, sizeof(g_cf_pgo_lbl_counts));
     }
-    cf_compile_pipeline(source);
+    if (input_arg && strlen(input_arg) > 4 && strcmp(input_arg + strlen(input_arg) - 4, ".fab") == 0) {
+        extern void fab_compile_pipeline(const char *src);
+        fab_compile_pipeline(source);
+    } else {
+        cf_compile_pipeline(source);
+    }
     cf_set_par_threads(g_cf.par_threads);
 
     if ((g_cf.cli_flags & CLI_DUMP_NETLIST) && !cf_batches_object_ir()) cf_netlist_dump(stderr, NULL);

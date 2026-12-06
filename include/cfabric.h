@@ -16,15 +16,24 @@
 extern "C" {
 #endif
 
+/* Thread safety: libcfabric maintains shared global compiler state.
+ * Callers must externally serialize calls to cf_compile(), cf_link_files(),
+ * cf_add_symbol(), cf_reset_globals(), and other state-mutating functions. */
+
 /* Compile C99 source directly into live executable JIT memory.
  * Previously compiled function pointers remain valid across calls.
  * Returns 0 on success, -1 on error (inspect cf_last_error()). */
 int cf_compile(const char *c_src);
+int cf_compile_fab(const char *fab_src);
 
 /* Look up a compiled C function by name and return a native C-ABI function
  * pointer (zero wrapper overhead: AAPCS64 on ARM64, SysV AMD64 on x86-64).
  * Returns NULL if not found. */
 void *cf_get_fn(const char *name);
+
+/* Convenience macro for calling a JIT-compiled function without manual casts:
+ *   int r = cf_fn(int, even_sum, int)(10); */
+#define cf_fn(ret, name, ...) ((ret (*)(__VA_ARGS__))cf_get_fn(#name))
 
 /* Register a host C/C++/Rust function or data symbol so JIT-compiled C code
  * can call it via `extern` declarations (checked before dlsym fallback).

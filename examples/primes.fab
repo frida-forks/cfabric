@@ -1,0 +1,29 @@
+# Calculate n prime numbers starting from `start` (default 2)
+is_prime(n: int) -> bool:
+    if n < 2:
+        return false
+    d := 2
+    while d * d <= n:
+        if n % d == 0:
+            return false
+        d++
+    return true
+
+print_primes(count: int, start: int = 2):
+    found := 0
+    cand := start
+    if cand < 2:
+        cand = 2
+    while found < count:
+        if is_prime(cand):
+            printf("%lld ", cand)
+            found++
+        cand++
+    printf("\n")
+
+main():
+    # First 10 primes from default start (2)
+    print_primes(10)
+    # First 5 primes starting from 50
+    print_primes(5, 50)
+    return 0

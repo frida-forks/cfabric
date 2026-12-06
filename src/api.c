@@ -4,6 +4,7 @@
  * ============================================================================ */
 #include "cfabric.h"
 #include "cfabric_ir.h"
+#include "fab.h"
 
 #include <string.h>
 
@@ -28,9 +29,11 @@ int cf_compile(const char *c_src) {
     }
 
     /* Advance jit_buf cursor so previously compiled function pointers stay live */
+    size_t slab_size = g_cf.jit_slab_size ? g_cf.jit_slab_size : JIT_BUF_SIZE;
     size_t used = (size_t)(g_cf.jit_slab_cur - g_cf.jit_slab_base);
-    if (used + 65536 >= JIT_BUF_SIZE) {
-        g_cf.jit_slab_cur = g_cf.jit_slab_base;
+    if (used + 65536 >= slab_size) {
+        strcpy(g_cf.last_err, "cfabric: JIT slab exhausted");
+        return -1;
     }
     g_cf.jit_buf = g_cf.jit_slab_cur;
 
@@ -41,6 +44,47 @@ int cf_compile(const char *c_src) {
     g_cf.jit_slab_cur = g_cf.jit_buf + adv;
 
     /* Run global initializer core if present */
+    if (g_cf.init_core_id >= 0) {
+        void (*init_fn)(void) = (void (*)(void))(void *)(g_cf.jit_buf + g_cf.cores[g_cf.init_core_id].jit_offset);
+        init_fn();
+    }
+
+    return 0;
+}
+
+int cf_compile_fab(const char *fab_src) {
+    if (!fab_src) {
+        strcpy(g_cf.last_err, "cfabric: NULL source string");
+        return -1;
+    }
+    g_cf.last_err[0] = '\0';
+    g_cf.lib_mode    = 1;
+    g_cf.cli_flags   = 0;
+    g_cf.target_arch = HOST_ARCH;
+    g_cf.target_os   = HOST_OS;
+
+    if (cf_fabric_init() != 0) {
+        strcpy(g_cf.last_err, "cfabric: failed to initialize JIT fabric");
+        return -1;
+    }
+
+    if (setjmp(g_cf.err_jmpbuf) != 0) {
+        return -1;
+    }
+
+    size_t slab_size = g_cf.jit_slab_size ? g_cf.jit_slab_size : JIT_BUF_SIZE;
+    size_t used = (size_t)(g_cf.jit_slab_cur - g_cf.jit_slab_base);
+    if (used + 65536 >= slab_size) {
+        strcpy(g_cf.last_err, "cfabric: JIT slab exhausted");
+        return -1;
+    }
+    g_cf.jit_buf = g_cf.jit_slab_cur;
+
+    fab_compile_pipeline(fab_src);
+
+    uint32_t adv = (g_cf.jit_len + 15u) & ~15u;
+    g_cf.jit_slab_cur = g_cf.jit_buf + adv;
+
     if (g_cf.init_core_id >= 0) {
         void (*init_fn)(void) = (void (*)(void))(void *)(g_cf.jit_buf + g_cf.cores[g_cf.init_core_id].jit_offset);
         init_fn();
