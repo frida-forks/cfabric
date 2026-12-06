@@ -37,7 +37,7 @@ CFabric is a zero-dependency C99 compiler, micro-JIT, and FPGA-HLS toolchain bui
 | **Pascal (Micro)** | **Experimental** | `.pas` / `--lang=pascal` | Numeric/HLS subset; no sets, objects, or units. |
 | **C++ (Micro)** | **Experimental** | `.cpp`, `.cc` / `--lang=cpp` | Numeric/HLS subset; no templates, exceptions, RTTI, or STL. |
 | **C# (Micro)** | **Experimental** | `.cs` / `--lang=csharp` | Numeric/HLS subset; no LINQ, GC, or .NET BCL. |
-| **Vala (Micro)** | **Experimental** | `.vala` / `--lang=vala` | Numeric/HLS subset; no GObject/GLib runtime. |
+| **Vala** | **Experimental** | `.vala` / `--lang=vala` | Direct netlist frontend with struct methods, class construction, and typed POSIX/GLib calls. [Vala frontend](vala.md) |
 | **Zig (Micro)** | **Experimental** | `.zig` / `--lang=zig` | Numeric/HLS subset; no comptime generics or tagged unions. |
 | **Nim (Micro)** | **Experimental** | `.nim` / `--lang=nim` | Numeric/HLS subset; no macros, GC, or Nim stdlib. |
 | **MATLAB (Micro)** | **Experimental** | `.m` / `--lang=matlab` | Numeric/HLS subset; no matrix broadcasting or toolboxes. |

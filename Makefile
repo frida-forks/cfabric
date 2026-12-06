@@ -8,34 +8,31 @@ CC      := cc
 CFABRIC_VERSION := $(shell cat VERSION 2>/dev/null || echo unknown)
 CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Isrc/ir -Isrc/frontend -Isrc/arch -Isrc/gpu -Isrc/fpga -Isrc/micro -Iinclude -MMD -MP
 
-CORE_SRCS := src/runtime.c \
-             src/link_api.c \
-             src/frontend/c/c_virtual_headers.c \
-             src/frontend/c/c_lexer.c \
-             src/frontend/c/c_decl.c \
-             src/frontend/c/c_synth.c \
-             src/frontend/c/c_pipeline.c \
+FRONTENDS ?= c fab vala
+LEGACY_MICRO ?= $(if $(filter c,$(FRONTENDS)),1,0)
+
+ifeq ($(strip $(FRONTENDS)),)
+    $(error FRONTENDS must select at least one of c, fab, vala)
+endif
+ifneq ($(filter-out c fab vala,$(FRONTENDS)),)
+    $(error unknown frontend in FRONTENDS=$(FRONTENDS))
+endif
+ifeq ($(filter c,$(FRONTENDS)),)
+    ifneq ($(filter fab,$(FRONTENDS))$(filter 1,$(LEGACY_MICRO)),)
+        $(error Fab and the legacy micro-languages currently require the C frontend)
+    endif
+endif
+
+FRONTEND_FLAGS := -DCF_FRONTEND_C=$(if $(filter c,$(FRONTENDS)),1,0) \
+                  -DCF_FRONTEND_FAB=$(if $(filter fab,$(FRONTENDS)),1,0) \
+                  -DCF_FRONTEND_VALA=$(if $(filter vala,$(FRONTENDS)),1,0) \
+                  -DCF_LEGACY_MICRO=$(if $(filter 1,$(LEGACY_MICRO)),1,0)
+FRONTEND_SRCS := src/frontend/frontend.c \
+                 $(foreach lang,$(sort $(FRONTENDS)),$(wildcard src/frontend/$(lang)/*.c)) \
+                 $(if $(filter 1,$(LEGACY_MICRO)),$(wildcard src/micro/micro_*.c))
+
+CORE_SRCS := src/runtime.c src/link_api.c $(FRONTEND_SRCS) \
              src/ir/builder.c src/ir/codegen.c src/ir/types.c \
-             src/frontend/fab/fab_lexer.c \
-             src/frontend/fab/fab_synth.c \
-             src/micro/micro_common.c \
-             src/micro/micro_python.c \
-             src/micro/micro_rust.c \
-             src/micro/micro_go.c \
-             src/micro/micro_js.c \
-             src/micro/micro_java.c \
-             src/micro/micro_php.c \
-             src/micro/micro_basic.c \
-             src/micro/micro_forth.c \
-             src/micro/micro_julia.c \
-             src/micro/micro_lua.c \
-             src/micro/micro_r.c \
-             src/micro/micro_fortran.c \
-             src/micro/micro_pascal.c \
-             src/micro/micro_cpp.c \
-             src/micro/micro_csharp.c \
-             src/micro/micro_vala.c \
-             src/micro/micro_zig.c src/micro/micro_nim.c src/micro/micro_matlab.c src/micro/micro_chapel.c src/micro/micro_odin.c src/micro/micro_d.c src/micro/micro_ada.c src/micro/micro_mojo.c src/micro/micro_v.c \
              src/ir/opt.c \
              src/ir/pnr.c \
              src/arch/bitstream_arm64.c \
@@ -88,7 +85,7 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -Wl,--no-as-needed -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test test-gpu test-par test-portable check asan size fuzz install uninstall \
+.PHONY: all lib x64 clean test test-gpu test-par test-portable test-vala check asan size fuzz install uninstall \
         bench-gpu-objects \
         test-xtensa-enc test-xtensa-qemu test-rv64-enc test-oracles density-report \
         test-windows \
@@ -115,12 +112,12 @@ build:
 .PHONY: FORCE
 FORCE:
 build/.cflags: FORCE | build
-	@printf '%s\n' '$(CFLAGS)' > $@.tmp
+	@printf '%s\n' '$(CPPFLAGS) $(FRONTEND_FLAGS) $(CFLAGS)' > $@.tmp
 	@if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 build/%.o: src/%.c src/ir/cfabric_ir.h include/cfabric.h build/.cflags | build
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(FRONTEND_FLAGS) $(CFLAGS) -c -o $@ $<
 
 # -MMD -MP (see CFLAGS) keeps a .d beside every .o, so a header edit rebuilds
 # whatever includes it -- including headers added later, which the previous
@@ -138,12 +135,12 @@ build_x64:
 	mkdir -p build_x64
 
 build_x64/.cflags: FORCE | build_x64
-	@printf '%s\n' '$(X64_CFLAGS)' > $@.tmp
+	@printf '%s\n' '$(CPPFLAGS) $(FRONTEND_FLAGS) $(X64_CFLAGS)' > $@.tmp
 	@if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 build_x64/%.o: src/%.c src/ir/cfabric_ir.h include/cfabric.h build_x64/.cflags | build_x64
 	@mkdir -p $(dir $@)
-	$(CC) $(X64_CFLAGS) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(FRONTEND_FLAGS) $(X64_CFLAGS) -c -o $@ $<
 
 $(X64_TARGET): $(X64_CLI_OBJS)
 	$(CC) $(X64_CFLAGS) -o $@ $(X64_CLI_OBJS) $(LDFLAGS)
@@ -162,6 +159,7 @@ test: all x64
 	python3 tests/test_gpu_targets.py
 	python3 tests/run_tests.py --wasm
 	python3 tests/test_libcfabric.py
+	python3 tests/test_vala.py
 	python3 tests/test_verilog_and_bm.py
 	python3 tests/test_rv64_qemu.py
 	python3 tests/test_tigr.py
@@ -343,7 +341,11 @@ bench-gpu-all-kernels: all
 # Portable subset: the native differential suite plus every script that runs
 # without macOS-only hosts or optional tools (QEMU, Verilator, Chromium, SDL2).
 # This is the Linux CI gate; `make test` is the full macOS matrix.
+test-vala: all
+	python3 tests/test_vala.py
+
 test-portable: all
+	python3 tests/test_vala.py
 	python3 tests/test_gpu_targets.py
 	python3 tests/run_tests.py
 	python3 tests/test_boundaries.py

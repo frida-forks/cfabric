@@ -1,0 +1,209 @@
+#ifndef CF_VALA_INTERNAL_H
+#define CF_VALA_INTERNAL_H
+
+#include "cfabric_ir.h"
+
+enum VTokenKind {
+    V_EOF = 0, V_ID = 256, V_INT, V_REAL, V_TEXT, V_CHAR,
+    V_EQ, V_NE, V_LE, V_GE, V_SHL, V_SHR, V_AND, V_OR, V_INC, V_DEC,
+    V_ADD_EQ, V_SUB_EQ, V_MUL_EQ, V_DIV_EQ, V_MOD_EQ,
+    V_AND_EQ, V_OR_EQ, V_XOR_EQ, V_SHL_EQ, V_SHR_EQ, V_DOTS, V_ARROW
+};
+
+typedef struct {
+    CfStr text;
+    int kind;
+    int line;
+} VToken;
+
+enum { V_STRING = TY_ARM_VA_LIST + 1, V_NULL };
+typedef struct {
+    uint16_t base;
+    uint8_t stars;
+    bool array;
+} VType;
+
+#define VT(base_type) ((VType){.base = (base_type)})
+#define VP(base_type) ((VType){.base = (base_type), .stars = 1})
+#define V_NO_RECORD UINT16_MAX
+
+typedef struct {
+    CfStr name;
+    VType type;
+    uint32_t offset;
+    uint32_t initializer;
+    bool private;
+} VField;
+
+typedef struct {
+    CfStr name, space;
+    uint32_t first_field, field_count, size, align;
+    int release_core;
+    bool is_class, defined, laying_out;
+} VRecord;
+
+enum VParamMode { V_IN, V_REF, V_OUT };
+
+typedef struct {
+    CfStr name;
+    VType type;
+    enum VParamMode mode;
+} VParam;
+
+typedef struct {
+    CfStr name, space;
+    VType result;
+    uint32_t params, body;
+    uint16_t record, core;
+    uint8_t count;
+    bool receiver, ctor, entry, private, external, variadic;
+} VFunction;
+
+typedef struct {
+    VToken *tokens;
+    size_t token_count, token_capacity;
+    VParam *params;
+    size_t param_count, param_capacity;
+    VField *fields;
+    size_t field_count, field_capacity;
+    VRecord records[MAX_STRUCTS];
+    VFunction functions[MAX_CORES];
+    CfStr imports[MAX_STRUCTS];
+    uint16_t record_count, function_count, import_count;
+    int retain_core;
+} VUnit;
+
+enum VPlace { V_VALUE, V_SLOT, V_MEMORY };
+
+typedef struct {
+    VType type;
+    uint16_t wire;       /* value wire, slot number, or memory address */
+    uint16_t length;     /* array length wire or slot */
+    int32_t offset;      /* field displacement for a memory place */
+    enum VPlace place;
+    enum VParamMode argument_mode;
+    bool owned_reference, temporary_record;
+} VExpr;
+
+typedef struct {
+    CfStr name;
+    VExpr value;
+    bool owns;
+} VLocal;
+
+typedef struct VLoop {
+    const struct VLoop *parent;
+    uint32_t next, end;
+    uint16_t locals;
+} VLoop;
+
+typedef struct {
+    VUnit *unit;
+    uint32_t pos;
+    CfStr space;
+    uint16_t record;
+    VFunction *function;
+    IPCore *core;
+    VLocal locals[MAX_LOCALS];
+    uint16_t local_count, scope;
+    uint16_t self, result;
+    uint16_t depth;
+    const VLoop *loop;
+    uint64_t address_taken[16];
+} VParser;
+
+typedef struct {
+    const char *path, *symbol;
+    VType result;
+    VType params[5];
+    uint8_t count;
+    bool variadic, glib;
+} VBinding;
+
+void *vala_grow(void *data, size_t *capacity, size_t element, size_t needed);
+void vala_lex(VUnit *unit, const char *source);
+uint32_t vala_string(VToken token);
+VExpr vala_number(VParser *p, VToken token);
+VType vala_type(VParser *p, bool required);
+int vala_find_record(const VParser *p, CfStr space, CfStr name);
+VField *vala_field(VParser *p, uint16_t record, CfStr name);
+VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor);
+VExpr vala_expr(VParser *p);
+void vala_initialize_fields(VParser *p, uint16_t record, uint16_t address);
+
+int vala_extern(VParser *p, const char *name, CType result, const CType *types,
+                uint8_t count, bool variadic);
+const VBinding *vala_binding(CfStr path, bool posix);
+VExpr vala_call_binding(VParser *p, const VBinding *binding, VExpr *args, uint8_t count);
+VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
+                         VExpr *args, uint8_t count);
+VExpr vala_construct(VParser *p, uint16_t record, const VFunction *constructor,
+                     VExpr *args, uint8_t count);
+void vala_emit_reference_helpers(VParser *p);
+void vala_retain(VParser *p, VExpr value);
+void vala_discard(VParser *p, VExpr value);
+
+CType vala_abi_type(VType type);
+bool vala_types_equal(VType a, VType b);
+bool vala_is_struct(VParser *p, VType type);
+bool vala_is_class(VParser *p, VType type);
+bool vala_is_numeric(VType type);
+bool vala_is_pointer(VType type);
+uint32_t vala_size(VParser *p, VType type);
+uint32_t vala_align(VParser *p, VType type);
+uint8_t vala_flags(VType type);
+VExpr vala_value(VType type, uint16_t wire);
+VExpr vala_rvalue(VParser *p, VExpr value);
+VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast);
+void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize);
+uint16_t vala_bool(VParser *p, VExpr value);
+uint16_t vala_int(VParser *p, int64_t number);
+uint16_t vala_node(VParser *p, uint8_t op, uint8_t flags, uint8_t aux,
+                    uint16_t a, uint16_t b, uint16_t c, int32_t imm);
+uint16_t vala_op(VParser *p, uint8_t op, uint16_t a, uint16_t b);
+uint16_t vala_slot(VParser *p, VType type);
+uint16_t vala_stack(VParser *p, uint32_t size, uint32_t alignment);
+VExpr vala_member(const VField *field, uint16_t receiver);
+void vala_copy(VParser *p, uint16_t dest, uint16_t source, uint32_t size, uint32_t alignment);
+void vala_branch(VParser *p, uint8_t op, uint16_t condition, uint32_t label);
+
+#define V_NONE WIRE_NONE
+
+static inline VToken vala_peek(const VParser *p) { return p->unit->tokens[p->pos]; }
+static inline int vala_kind(const VParser *p) { return vala_peek(p).kind; }
+static inline int vala_line(const VParser *p) { return vala_peek(p).line; }
+static inline bool vala_take(VParser *p, int kind) {
+    if (vala_kind(p) != kind) return false;
+    p->pos++;
+    return true;
+}
+static inline bool vala_word(VToken token, CfStr word) {
+    return token.kind == V_ID && cf_str_eq(token.text, word);
+}
+static inline bool vala_at_word(VParser *p, CfStr word) {
+    return vala_word(vala_peek(p), word);
+}
+static inline bool vala_take_word(VParser *p, CfStr word) {
+    if (!vala_at_word(p, word)) return false;
+    p->pos++;
+    return true;
+}
+static inline void vala_expect(VParser *p, int kind, const char *description) {
+    if (!vala_take(p, kind)) cf_die(vala_line(p), "Vala: expected %s", description);
+}
+static inline CfStr vala_name(VParser *p) {
+    VToken token = vala_peek(p);
+    vala_expect(p, V_ID, "a name");
+    return token.text;
+}
+static inline void vala_enter(VParser *p) {
+    if (++p->depth > 256) cf_die(vala_line(p), "Vala: syntax is nested too deeply");
+}
+
+static inline enum VParamMode vala_arg_mode(VParser *p) {
+    if (vala_take_word(p, CF_STR_LIT("ref"))) return V_REF;
+    if (vala_take_word(p, CF_STR_LIT("out"))) return V_OUT;
+    return V_IN;
+}
+
+#endif

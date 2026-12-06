@@ -1,0 +1,879 @@
+#include "vala.h"
+
+static VUnit unit;
+
+enum { MOD_STATIC = 1, MOD_PUBLIC = 2, MOD_PRIVATE = 4, MOD_EXTERN = 8 };
+
+static bool in_namespace(const VParser *p, CfStr space) {
+    if (!space.len || cf_str_eq(space, p->space)) return true;
+    for (uint16_t i = 0; i < p->unit->import_count; i++)
+        if (cf_str_eq(space, p->unit->imports[i])) return true;
+    return false;
+}
+
+int vala_find_record(const VParser *p, CfStr space, CfStr name) {
+    int found = -1;
+    bool ambiguous = false;
+    for (uint16_t i = 0; i < p->unit->record_count; i++) {
+        const VRecord *record = &p->unit->records[i];
+        if (!cf_str_eq(name, record->name)) continue;
+        if (space.len) {
+            if (cf_str_eq(space, record->space)) return i;
+        } else if (cf_str_eq(record->space, p->space)) {
+            return i;
+        } else if (in_namespace(p, record->space)) {
+            ambiguous |= found >= 0;
+            found = i;
+        }
+    }
+    if (ambiguous) cf_die(vala_line(p), "Vala: ambiguous type '%.*s'", CF_STR_FMT(name));
+    return found;
+}
+
+VField *vala_field(VParser *p, uint16_t record_id, CfStr name) {
+    VRecord *record = &p->unit->records[record_id];
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        VField *field = &p->unit->fields[record->first_field + i];
+        if (cf_str_eq(name, field->name)) return field;
+    }
+    return NULL;
+}
+
+VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor) {
+    for (uint16_t i = 0; i < p->unit->function_count; i++) {
+        VFunction *fn = &p->unit->functions[i];
+        if (fn->record == record && fn->ctor == ctor && cf_str_eq(name, fn->name) &&
+            (record != V_NO_RECORD || cf_str_eq(space, fn->space)))
+            return fn;
+    }
+    return NULL;
+}
+
+static uint16_t builtin_type(CfStr name, CfStr space) {
+    static const struct { const char *name; uint16_t base; } types[] = {
+        {"void", TY_VOID}, {"bool", TY_BOOL}, {"char", TY_I8}, {"uchar", TY_U8},
+        {"int8", TY_I8}, {"uint8", TY_U8}, {"int16", TY_I16}, {"uint16", TY_U16},
+        {"short", TY_I16}, {"ushort", TY_U16}, {"int", TY_I32}, {"uint", TY_U32},
+        {"int32", TY_I32}, {"uint32", TY_U32}, {"unichar", TY_U32},
+        {"int64", TY_I64}, {"uint64", TY_U64}, {"float", TY_F32}, {"double", TY_F64},
+        {"string", V_STRING}, {"pid_t", TY_I32}, {"uid_t", TY_U32},
+        {"gid_t", TY_U32}, {"mode_t", TY_U32},
+    };
+    if (space.len && !cf_str_eq(space, CF_STR_LIT("GLib")) && !cf_str_eq(space, CF_STR_LIT("Posix")))
+        return UINT16_MAX;
+    for (size_t i = 0; i < sizeof(types) / sizeof(*types); i++)
+        if (cf_str_eq(name, cf_str_cstr(types[i].name))) return types[i].base;
+    if (cf_str_eq(name, CF_STR_LIT("long")))
+        return cf_target_ilp32() || cf_target_llp64() ? TY_I32 : TY_I64;
+    if (cf_str_eq(name, CF_STR_LIT("ulong")))
+        return cf_target_ilp32() || cf_target_llp64() ? TY_U32 : TY_U64;
+    if (cf_str_eq(name, CF_STR_LIT("size_t"))) return cf_ptr_size() == 4 ? TY_U32 : TY_U64;
+    if (cf_str_eq(name, CF_STR_LIT("ssize_t"))) return cf_ptr_size() == 4 ? TY_I32 : TY_I64;
+    return UINT16_MAX;
+}
+
+VType vala_type(VParser *p, bool required) {
+    uint32_t start = p->pos;
+    bool unowned = vala_take_word(p, CF_STR_LIT("unowned"));
+    CfStr name = vala_peek(p).text;
+    if (!vala_take(p, V_ID)) {
+        if (required) cf_die(vala_line(p), "Vala: expected a type");
+        p->pos = start;
+        return VT(UINT16_MAX);
+    }
+    CfStr space = {0};
+    uint16_t base = builtin_type(name, space);
+    if (base == UINT16_MAX) {
+        int record = vala_find_record(p, space, name);
+        if (record < 0 && vala_kind(p) == '.' && p->unit->tokens[p->pos + 1].kind == V_ID) {
+            p->pos++;
+            space = name;
+            name = vala_name(p);
+            base = builtin_type(name, space);
+            if (base == UINT16_MAX) record = vala_find_record(p, space, name);
+        }
+        if (record >= 0) base = (uint16_t)(TY_STRUCT_BASE + record);
+    }
+    if (base == UINT16_MAX) {
+        if (required) cf_die(vala_line(p), "Vala: unknown type '%.*s'", CF_STR_FMT(name));
+        p->pos = start;
+        return VT(UINT16_MAX);
+    }
+    VType type = VT(base);
+    while (vala_take(p, '*')) {
+        if (type.stars == UINT8_MAX - 2) cf_die(vala_line(p), "Vala: too many pointer indirections");
+        type.stars++;
+    }
+    if (vala_kind(p) == '[' && p->unit->tokens[p->pos + 1].kind == ']') {
+        p->pos += 2;
+        type.array = true;
+        VType element = type;
+        element.array = false;
+        if (vala_types_equal(element, VT(TY_VOID)) || vala_is_struct(p, element) || vala_is_class(p, element))
+            cf_die(vala_line(p), "Vala: arrays require scalar elements");
+    }
+    if (vala_kind(p) == '?' && (required || p->unit->tokens[p->pos + 1].kind == V_ID)) {
+        if (!vala_is_pointer(type) || vala_is_struct(p, type))
+            cf_die(vala_line(p), "Vala: nullable value types require boxing");
+        p->pos++;
+    }
+    if (unowned && base != V_STRING && required)
+        cf_die(vala_line(p), "Vala: 'unowned' is supported for strings only");
+    return type;
+}
+
+static uint8_t modifiers(VParser *p) {
+    uint8_t bits = 0;
+    for (;;) {
+        uint8_t next;
+        if (vala_take_word(p, CF_STR_LIT("static"))) next = MOD_STATIC;
+        else if (vala_take_word(p, CF_STR_LIT("public")) || vala_take_word(p, CF_STR_LIT("internal"))) next = MOD_PUBLIC;
+        else if (vala_take_word(p, CF_STR_LIT("private"))) next = MOD_PRIVATE;
+        else if (vala_take_word(p, CF_STR_LIT("extern"))) next = MOD_EXTERN;
+        else return bits;
+        if (bits & next || ((next & (MOD_PUBLIC | MOD_PRIVATE)) && (bits & (MOD_PUBLIC | MOD_PRIVATE))))
+            cf_die(vala_line(p), "Vala: conflicting declaration modifiers");
+        bits |= next;
+    }
+}
+
+static CfStr native_name(VParser *p) {
+    CfStr name = {0};
+    if (!vala_take(p, '[')) return name;
+    if (!vala_take_word(p, CF_STR_LIT("CCode"))) cf_die(vala_line(p), "Vala: expected CCode attribute");
+    vala_expect(p, '(', "'(' after CCode");
+    do {
+        CfStr key = vala_name(p);
+        vala_expect(p, '=', "'=' in CCode attribute");
+        VToken value = vala_peek(p);
+        vala_expect(p, V_TEXT, "quoted CCode attribute value");
+        if (cf_str_eq(key, CF_STR_LIT("cname")) && !name.len) name = value.text;
+        else if (!cf_str_eq(key, CF_STR_LIT("cheader_filename")))
+            cf_die(value.line, "Vala: unsupported or duplicate CCode option '%.*s'", CF_STR_FMT(key));
+    } while (vala_take(p, ','));
+    vala_expect(p, ')', "')' after CCode options");
+    vala_expect(p, ']', "']' after CCode attribute");
+    if (!name.len) cf_die(vala_line(p), "Vala: CCode requires a nonempty cname");
+    return name;
+}
+
+static void skip_block(VParser *p) {
+    vala_expect(p, '{', "'{'");
+    unsigned nesting = 1;
+    while (nesting) {
+        if (vala_kind(p) == V_EOF) cf_die(vala_line(p), "Vala: unterminated block");
+        int kind = vala_kind(p);
+        p->pos++;
+        if (kind == '{') nesting++;
+        if (kind == '}') nesting--;
+    }
+}
+
+static void skip_initializer(VParser *p) {
+    unsigned depth = 0;
+    while (vala_kind(p) != V_EOF) {
+        int kind = vala_kind(p);
+        if (!depth && (kind == ';' || kind == '}')) return;
+        if (kind == '(' || kind == '[' || kind == '{') depth++;
+        if (kind == ')' || kind == ']' || kind == '}') {
+            if (!depth) cf_die(vala_line(p), "Vala: unbalanced initializer");
+            depth--;
+        }
+        p->pos++;
+    }
+}
+
+static void set_core_name(VParser *p, IPCore *core, VFunction *fn) {
+    CfStr owner = fn->record == V_NO_RECORD ? (CfStr){0} : p->unit->records[fn->record].name;
+    int length;
+    if (fn->entry) {
+        strcpy(core->name, "main");
+        return;
+    }
+    if (!fn->space.len && !owner.len) {
+        if (fn->name.len >= sizeof(core->name)) cf_die(vala_line(p), "Vala: function name too long");
+        cf_str_terminate(core->name, fn->name);
+        return;
+    }
+    /* Include lengths to keep namespace, type, and member names unambiguous. */
+    length = snprintf(core->name, sizeof(core->name), "__cf_vala_%zu_%.*s_%zu_%.*s_%s%.*s",
+                      fn->space.len, CF_STR_FMT(fn->space), owner.len, CF_STR_FMT(owner),
+                      fn->ctor ? "new_" : "call_", CF_STR_FMT(fn->name));
+    if (length < 0 || (size_t)length >= sizeof(core->name))
+        cf_die(vala_line(p), "Vala: mangled function name too long");
+}
+
+static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, bool ctor, CfStr symbol) {
+    bool external = (mods & MOD_EXTERN) != 0;
+    if (external && (p->record != V_NO_RECORD || vala_is_struct(p, result) || vala_is_class(p, result)))
+        cf_die(vala_line(p), "Vala: extern signatures require top-level functions with scalar ABI types");
+    if (!external && symbol.len) cf_die(vala_line(p), "Vala: CCode cname requires an extern declaration");
+    if (vala_function(p, p->record, p->space, name, ctor))
+        cf_die(vala_line(p), "Vala: duplicate function '%.*s'", CF_STR_FMT(name));
+    if (p->unit->function_count == MAX_CORES)
+        cf_die(vala_line(p), "Vala: too many functions");
+    if (result.array) cf_die(vala_line(p), "Vala: returning arrays is unsupported");
+    if (ctor && (mods & MOD_STATIC)) cf_die(vala_line(p), "Vala: a constructor cannot be static");
+    VFunction *fn = &p->unit->functions[p->unit->function_count++];
+    *fn = (VFunction){.name = name, .space = p->space, .record = p->record, .result = result,
+                      .params = (uint32_t)p->unit->param_count, .external = external,
+                      .receiver = p->record != V_NO_RECORD && !(mods & MOD_STATIC), .ctor = ctor,
+                      .private = (mods & MOD_PRIVATE) != 0};
+    CType types[MAX_CALL_ARGS];
+    uint8_t abi_count = 0;
+    if (vala_is_struct(p, result)) types[abi_count++] = vala_abi_type(VP(TY_VOID));
+    if (fn->receiver) types[abi_count++] = vala_abi_type(VP(TY_VOID));
+    vala_expect(p, '(', "'('");
+    if (!vala_take(p, ')')) {
+        do {
+            if (external && vala_take(p, V_DOTS)) {
+                if (!fn->count) cf_die(vala_line(p), "Vala: variadic extern requires a fixed parameter");
+                fn->variadic = true;
+                break;
+            }
+            enum VParamMode mode = vala_arg_mode(p);
+            VType type = vala_type(p, true);
+            CfStr param_name = vala_name(p);
+            if (mode != V_IN) {
+                if (!external || type.array || vala_is_class(p, type) ||
+                    vala_types_equal(type, VT(TY_VOID)))
+                    cf_die(vala_line(p), "Vala: ref and out require a scalar or struct extern parameter");
+                type.stars++;
+            }
+            if (external && (type.array || vala_is_struct(p, type) || vala_is_class(p, type)))
+                cf_die(vala_line(p), "Vala: use pointer types for aggregate extern parameters");
+            if (vala_types_equal(type, VT(TY_VOID))) cf_die(vala_line(p), "Vala: parameter cannot have type void");
+            if (abi_count + (type.array ? 2 : 1) > MAX_CALL_ARGS)
+                cf_die(vala_line(p), "Vala: too many function parameters");
+            p->unit->params = vala_grow(p->unit->params, &p->unit->param_capacity,
+                                       sizeof(*p->unit->params), p->unit->param_count + 1);
+            p->unit->params[p->unit->param_count++] = (VParam){param_name, type, mode};
+            fn->count++;
+            types[abi_count++] = vala_abi_type(type);
+            if (type.array) types[abi_count++] = vala_abi_type(VT(TY_I32));
+        } while (vala_take(p, ','));
+        vala_expect(p, ')', "')'");
+    }
+    if (external) {
+        if (!symbol.len) symbol = name;
+        char cname[CF_IDENT_SIZE];
+        if (symbol.len >= sizeof(cname)) cf_die(vala_line(p), "Vala: external name too long");
+        for (size_t i = 0; i < symbol.len; i++) {
+            char ch = symbol.ptr[i];
+            if (ch != '_' && !(ch >= 'A' && ch <= 'Z') && !(ch >= 'a' && ch <= 'z') &&
+                !(i && ch >= '0' && ch <= '9'))
+                cf_die(vala_line(p), "Vala: invalid native symbol '%.*s'", CF_STR_FMT(symbol));
+        }
+        cf_str_terminate(cname, symbol);
+        fn->core = (uint16_t)vala_extern(p, cname, vala_abi_type(result), types, abi_count, fn->variadic);
+        vala_expect(p, ';', "';' after extern declaration");
+        return;
+    }
+    fn->core = (uint16_t)g_cf.core_count++;
+    fn->entry = !ctor && !fn->receiver && cf_str_eq(name, CF_STR_LIT("main"));
+    if (fn->entry) {
+        if (g_cf.main_core_id >= 0) cf_die(vala_line(p), "Vala: multiple entry points");
+        if (!vala_types_equal(result, VT(TY_VOID)) && !vala_types_equal(result, VT(TY_I32)))
+            cf_die(vala_line(p), "Vala: main must return void or int");
+        if (fn->count) {
+            VType args = {.base = V_STRING, .array = true};
+            if (fn->count != 1 || !vala_types_equal(p->unit->params[fn->params].type, args))
+                cf_die(vala_line(p), "Vala: main takes no parameters or string[] args");
+            /* Native entry points use argc, argv. Other Vala arrays use pointer, length. */
+            CType swap = types[0];
+            types[0] = types[1];
+            types[1] = swap;
+        }
+        g_cf.main_core_id = fn->core;
+    }
+    IPCore *core = &g_cf.cores[fn->core];
+    cf_reset_core(core);
+    set_core_name(p, core, fn);
+    core->is_defined = true;
+    core->is_static = !fn->entry && (p->record != V_NO_RECORD || fn->private);
+    core->ret_type = vala_abi_type(fn->entry ? VT(TY_I32) : vala_is_struct(p, result) ? VT(TY_VOID) : result);
+    core->num_params = abi_count;
+    core->param_offset = cf_reserve_param_types(abi_count);
+    if (abi_count) memcpy(g_cf.param_types + core->param_offset, types, abi_count * sizeof(*types));
+    fn->body = p->pos;
+    skip_block(p);
+}
+
+static void declare_member(VParser *p, VRecord *record) {
+    uint8_t mods = modifiers(p);
+    if (vala_word(vala_peek(p), record->name)) {
+        uint32_t save = p->pos++;
+        if (vala_kind(p) == '(' || vala_kind(p) == '.') {
+            CfStr name = vala_take(p, '.') ? vala_name(p) : (CfStr){0};
+            define_function(p, name, VT(TY_VOID), mods, true, (CfStr){0});
+            return;
+        }
+        p->pos = save;
+    }
+    VType type = vala_type(p, true);
+    CfStr name = vala_name(p);
+    if (vala_kind(p) == '(') {
+        define_function(p, name, type, mods, false, (CfStr){0});
+        return;
+    }
+    if ((mods & (MOD_STATIC | MOD_EXTERN)) || type.array || vala_types_equal(type, VT(TY_VOID)) ||
+        (!record->is_class && vala_is_class(p, type)))
+        cf_die(vala_line(p), "Vala: unsupported field type or storage");
+    if (vala_field(p, p->record, name)) cf_die(vala_line(p), "Vala: duplicate field '%.*s'", CF_STR_FMT(name));
+    uint32_t initializer = 0;
+    if (vala_take(p, '=')) {
+        initializer = p->pos;
+        skip_initializer(p);
+    }
+    vala_expect(p, ';', "';' after field declaration");
+    p->unit->fields = vala_grow(p->unit->fields, &p->unit->field_capacity,
+                               sizeof(*p->unit->fields), p->unit->field_count + 1);
+    p->unit->fields[p->unit->field_count++] = (VField){.name = name, .type = type, .initializer = initializer,
+                                                        .private = !(mods & MOD_PUBLIC)};
+    record->field_count++;
+}
+
+static void declarations(VParser *p, bool predeclare) {
+    while (vala_kind(p) != V_EOF && vala_kind(p) != '}') {
+        if (vala_take(p, ';')) continue;
+        if (vala_take_word(p, CF_STR_LIT("using"))) {
+            CfStr name = vala_name(p);
+            vala_expect(p, ';', "';' after namespace import");
+            if (predeclare) {
+                if (p->unit->import_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many imports");
+                p->unit->imports[p->unit->import_count++] = name;
+            }
+            continue;
+        }
+        CfStr symbol = native_name(p);
+        uint8_t mods = modifiers(p);
+        if (vala_take_word(p, CF_STR_LIT("namespace"))) {
+            if (p->space.len) cf_die(vala_line(p), "Vala: nested namespaces are unsupported");
+            p->space = vala_name(p);
+            vala_expect(p, '{', "'{' after namespace");
+            declarations(p, predeclare);
+            vala_expect(p, '}', "'}' after namespace");
+            p->space = (CfStr){0};
+            continue;
+        }
+        bool class_type = vala_take_word(p, CF_STR_LIT("class"));
+        if (class_type || vala_take_word(p, CF_STR_LIT("struct"))) {
+            CfStr name = vala_name(p);
+            if (vala_kind(p) == ':')
+                cf_die(vala_line(p), "Vala: inheritance and interface implementation are unsupported");
+            if (predeclare) {
+                for (uint16_t i = 0; i < p->unit->record_count; i++) {
+                    if (cf_str_eq(p->unit->records[i].name, name) &&
+                        cf_str_eq(p->unit->records[i].space, p->space))
+                        cf_die(vala_line(p), "Vala: duplicate type '%.*s'", CF_STR_FMT(name));
+                }
+                if (p->unit->record_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many types");
+                p->unit->records[p->unit->record_count++] = (VRecord){.name = name, .space = p->space,
+                                                                       .is_class = class_type, .release_core = -1};
+                skip_block(p);
+            } else {
+                int id = vala_find_record(p, p->space, name);
+                p->record = (uint16_t)id;
+                VRecord *record = &p->unit->records[id];
+                record->first_field = (uint32_t)p->unit->field_count;
+                vala_expect(p, '{', "'{'");
+                while (vala_kind(p) != '}' && vala_kind(p) != V_EOF) declare_member(p, record);
+                vala_expect(p, '}', "'}' after members");
+                p->record = V_NO_RECORD;
+            }
+            continue;
+        }
+        if (predeclare) {
+            while (vala_kind(p) != '{' && vala_kind(p) != ';' &&
+                   vala_kind(p) != '}' && vala_kind(p) != V_EOF)
+                p->pos++;
+            if (vala_kind(p) == '{') skip_block(p);
+            else if (!vala_take(p, ';')) cf_die(vala_line(p), "Vala: expected a declaration");
+        } else {
+            VType result = vala_type(p, true);
+            CfStr name = vala_name(p);
+            define_function(p, name, result, mods, false, symbol);
+        }
+    }
+}
+
+static void layout(VParser *p, VRecord *record) {
+    if (record->defined) return;
+    if (record->laying_out) cf_die(vala_line(p), "Vala: recursive value type '%.*s'", CF_STR_FMT(record->name));
+    record->laying_out = true;
+    uint64_t size = record->is_class ? 8 : 0;
+    uint32_t alignment = record->is_class ? 8 : 1;
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        VField *field = &p->unit->fields[record->first_field + i];
+        if (vala_is_struct(p, field->type))
+            layout(p, &p->unit->records[field->type.base - TY_STRUCT_BASE]);
+        uint32_t align = vala_align(p, field->type);
+        if (align > alignment) alignment = align;
+        size = (size + align - 1) & ~((uint64_t)align - 1);
+        field->offset = (uint32_t)size;
+        size += vala_size(p, field->type);
+        if (size > INT32_MAX - 16u) cf_die(vala_line(p), "Vala: record too large");
+    }
+    record->align = alignment;
+    record->size = (uint32_t)((size + alignment - 1) & ~((uint64_t)alignment - 1));
+    if (!record->size) record->size = 1;
+    record->defined = true;
+    record->laying_out = false;
+}
+
+void vala_initialize_fields(VParser *p, uint16_t record_id, uint16_t address) {
+    VRecord *record = &p->unit->records[record_id];
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        VField *field = &p->unit->fields[record->first_field + i];
+        if (!field->initializer) continue;
+        uint32_t pos = p->pos;
+        CfStr space = p->space;
+        uint16_t local_count = p->local_count;
+        uint16_t current = p->record, self = p->self;
+        p->pos = field->initializer;
+        p->local_count = 0;
+        p->record = record_id;
+        p->space = record->space;
+        p->self = address;
+        VExpr value = vala_expr(p);
+        vala_expect(p, ';', "';' after field initializer");
+        vala_assign(p, vala_member(field, address), value, true);
+        p->record = current;
+        p->space = space;
+        p->self = self;
+        p->local_count = local_count;
+        p->pos = pos;
+    }
+}
+
+static VLocal *local(VParser *p, CfStr name, VExpr value, bool owns) {
+    for (uint16_t i = p->scope; i < p->local_count; i++)
+        if (cf_str_eq(name, p->locals[i].name))
+            cf_die(vala_line(p), "Vala: duplicate local '%.*s'", CF_STR_FMT(name));
+    if (p->local_count == MAX_LOCALS) cf_die(vala_line(p), "Vala: too many locals");
+    VLocal *binding = &p->locals[p->local_count++];
+    *binding = (VLocal){name, value, owns};
+    return binding;
+}
+
+static void release_locals(VParser *p, uint16_t first) {
+    for (uint16_t i = p->local_count; i > first; i--) {
+        VLocal *binding = &p->locals[i - 1];
+        if (!binding->owns) continue;
+        VExpr value = binding->value;
+        value.owned_reference = true;
+        vala_discard(p, value);
+    }
+}
+
+static VExpr array_initializer(VParser *p, VType type) {
+    uint32_t count = 0;
+    unsigned level = 0;
+    int last = ',';
+    for (uint32_t i = p->pos; i < p->unit->token_count; i++) {
+        int token = p->unit->tokens[i].kind;
+        if (!level && (token == '}' || token == ',')) {
+            if (last != ',') count++;
+            if (token == '}') break;
+        }
+        if (token == '(' || token == '{' || token == '[') level++;
+        if (token == ')' || token == '}' || token == ']') {
+            if (!level) cf_die(vala_line(p), "Vala: unbalanced array initializer");
+            level--;
+        }
+        last = token;
+    }
+    VType element = type;
+    element.array = false;
+    uint32_t size = vala_size(p, element), align = vala_align(p, element);
+    if ((uint64_t)size * count > INT32_MAX) cf_die(vala_line(p), "Vala: array initializer too large");
+    uint16_t address = vala_stack(p, count ? size * count : align, align);
+    uint32_t index = 0;
+    while (vala_kind(p) != '}') {
+        VField field = {.type = element, .offset = size * index++};
+        VExpr value = vala_expr(p);
+        vala_assign(p, vala_member(&field, address), value, true);
+        if (!vala_take(p, ',')) break;
+    }
+    vala_expect(p, '}', "'}' after array initializer");
+    VExpr value = vala_value(type, address);
+    value.length = vala_int(p, count);
+    return value;
+}
+
+/* Keep ordinary locals in the IR's scalar slots. A lightweight address-taken
+ * scan selects stack storage before any branch or loop can see a local. Hash
+ * collisions only make storage selection more conservative. */
+static bool backs_memory(const VParser *p, CfStr name) {
+    uint32_t hash = cf_str_hash(name) & 1023u;
+    return (p->address_taken[hash / 64] >> (hash % 64)) & 1u;
+}
+
+static void find_address_taken(VParser *p) {
+    memset(p->address_taken, 0, sizeof(p->address_taken));
+    unsigned depth = 1;
+    const VToken *token = p->unit->tokens + p->pos + 1;
+    for (; depth; token++) {
+        if (token->kind == '{') depth++;
+        if (token->kind == '}') depth--;
+        if (token[1].kind != V_ID) continue;
+        bool address = token->kind == '&';
+        if (address) {
+            const VToken previous = token[-1];
+            switch (previous.kind) {
+            case V_ID:
+                address = vala_word(previous, CF_STR_LIT("return"));
+                break;
+            case V_INT: case V_REAL: case V_TEXT: case V_CHAR:
+            case ')': case ']': case V_INC: case V_DEC:
+                address = false;
+                break;
+            default: break;
+            }
+        }
+        if (address || vala_word(*token, CF_STR_LIT("ref")) || vala_word(*token, CF_STR_LIT("out"))) {
+            uint32_t hash = cf_str_hash(token[1].text) & 1023u;
+            p->address_taken[hash / 64] |= UINT64_C(1) << (hash % 64);
+        }
+    }
+}
+
+static bool declaration(VParser *p) {
+    uint32_t start = p->pos;
+    bool inferred = vala_take_word(p, CF_STR_LIT("var"));
+    VType declared = inferred ? VT(TY_VOID) : vala_type(p, false);
+    if (!inferred && (declared.base == UINT16_MAX || vala_kind(p) != V_ID)) {
+        p->pos = start;
+        return false;
+    }
+    do {
+        CfStr name = vala_name(p);
+        vala_expect(p, '=', "'=' in initialized local declaration");
+        VExpr init = declared.array && vala_take(p, '{') ? array_initializer(p, declared) : vala_expr(p);
+        VType type = inferred ? init.type : declared;
+        if (vala_types_equal(type, VT(TY_VOID)) || type.base == V_NULL)
+            cf_die(vala_line(p), "Vala: cannot declare a local with this type");
+        VExpr target = {.type = type, .length = V_NONE};
+        if (vala_is_struct(p, type)) {
+            target.place = V_MEMORY;
+            if (init.temporary_record && vala_types_equal(type, init.type)) {
+                target.wire = init.wire;
+                local(p, name, target, false);
+                if (inferred) break;
+                continue;
+            }
+            target.wire = vala_stack(p, vala_size(p, type), vala_align(p, type));
+        } else if (backs_memory(p, name) && !type.array && !vala_is_class(p, type)) {
+            target.place = V_MEMORY;
+            target.wire = vala_stack(p, vala_size(p, type), vala_align(p, type));
+        } else {
+            target.place = V_SLOT;
+            target.wire = vala_slot(p, type);
+            if (type.array) target.length = vala_slot(p, VT(TY_I32));
+        }
+        vala_assign(p, target, init, true);
+        local(p, name, target, vala_is_class(p, type));
+        if (inferred) break;
+    } while (vala_take(p, ','));
+    return true;
+}
+
+static bool statement(VParser *p);
+
+static bool scoped_statement(VParser *p) {
+    uint16_t before = p->local_count, outer = p->scope;
+    p->scope = before;
+    bool flows = statement(p);
+    if (flows) release_locals(p, before);
+    p->local_count = before;
+    p->scope = outer;
+    return flows;
+}
+
+static bool block(VParser *p) {
+    bool flows = true;
+    vala_expect(p, '{', "'{'");
+    while (vala_kind(p) != '}') {
+        if (vala_kind(p) == V_EOF) cf_die(vala_line(p), "Vala: unterminated function body");
+        bool next = statement(p);
+        flows = flows && next;
+    }
+    p->pos++;
+    return flows;
+}
+
+static uint16_t condition(VParser *p) {
+    vala_expect(p, '(', "'('");
+    uint16_t value = vala_bool(p, vala_expr(p));
+    vala_expect(p, ')', "')'");
+    return value;
+}
+
+static void expression_list(VParser *p, int end) {
+    if (vala_kind(p) == end) return;
+    do { vala_discard(p, vala_expr(p)); } while (vala_take(p, ','));
+}
+
+static void loop_body(VParser *p, uint32_t next, uint32_t end) {
+    VLoop loop = {.parent = p->loop, .locals = p->local_count, .next = next, .end = end};
+    p->loop = &loop;
+    scoped_statement(p);
+    p->loop = loop.parent;
+}
+
+static uint32_t for_step_end(VParser *p) {
+    uint32_t pos = p->pos;
+    unsigned parens = 0;
+    for (;;) {
+        int kind = p->unit->tokens[pos].kind;
+        if (kind == ')' && !parens) return pos;
+        if (kind == V_EOF || kind == ';' || kind == '}')
+            cf_die(vala_line(p), "Vala: expected ')' after for iteration");
+        if (kind == '(') parens++;
+        if (kind == ')') parens--;
+        pos++;
+    }
+}
+
+static void for_statement(VParser *p) {
+    vala_expect(p, '(', "'(' after for");
+    uint16_t before = p->local_count, outer = p->scope;
+    p->scope = before;
+    if (!declaration(p)) expression_list(p, ';');
+    vala_expect(p, ';', "';' after for initializer");
+    uint32_t start = cf_new_label(vala_line(p)), next = cf_new_label(vala_line(p)), end = cf_new_label(vala_line(p));
+    vala_branch(p, OP_LABEL, V_NONE, start);
+    if (vala_kind(p) != ';') vala_branch(p, OP_BRZ, vala_bool(p, vala_expr(p)), end);
+    vala_expect(p, ';', "';' after for condition");
+    uint32_t step = p->pos;
+    p->pos = for_step_end(p) + 1;
+    loop_body(p, next, end);
+    uint32_t after = p->pos;
+    vala_branch(p, OP_LABEL, V_NONE, next);
+    p->pos = step;
+    expression_list(p, ')');
+    vala_expect(p, ')', "')' after for iteration");
+    p->pos = after;
+    vala_branch(p, OP_JMP, V_NONE, start);
+    vala_branch(p, OP_LABEL, V_NONE, end);
+    release_locals(p, before);
+    p->local_count = before;
+    p->scope = outer;
+}
+
+static void foreach_statement(VParser *p) {
+    vala_expect(p, '(', "'(' after foreach");
+    bool inferred = vala_take_word(p, CF_STR_LIT("var"));
+    VType type = inferred ? VT(TY_VOID) : vala_type(p, true);
+    CfStr name = vala_name(p);
+    if (!vala_take_word(p, CF_STR_LIT("in"))) cf_die(vala_line(p), "Vala: expected 'in' in foreach");
+    VExpr array = vala_rvalue(p, vala_expr(p));
+    vala_expect(p, ')', "')' after foreach");
+    if (!array.type.array) cf_die(vala_line(p), "Vala: foreach requires an array");
+    VType element = array.type;
+    element.array = false;
+    if (inferred) type = element;
+    VExpr index = {.type = VT(TY_I32), .place = V_SLOT, .wire = vala_slot(p, VT(TY_I32))};
+    VExpr item = {.type = type, .place = V_SLOT, .wire = vala_slot(p, type)};
+    uint16_t before = p->local_count, outer = p->scope;
+    p->scope = before;
+    local(p, name, item, false);
+    vala_assign(p, index, vala_value(VT(TY_I32), vala_int(p, 0)), true);
+    uint32_t start = cf_new_label(vala_line(p)), next = cf_new_label(vala_line(p)), end = cf_new_label(vala_line(p));
+    vala_branch(p, OP_LABEL, V_NONE, start);
+    uint16_t i = vala_rvalue(p, index).wire;
+    uint16_t check = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_GE, i, array.length, V_NONE, 0);
+    vala_branch(p, OP_BRNZ, check, end);
+    uint16_t offset = vala_op(p, OP_MUL, i, vala_int(p, vala_size(p, element)));
+    VExpr source = {.type = element, .place = V_MEMORY, .wire = vala_op(p, OP_ADD, array.wire, offset)};
+    vala_assign(p, item, source, true);
+    loop_body(p, next, end);
+    vala_branch(p, OP_LABEL, V_NONE, next);
+    vala_assign(p, index, vala_value(VT(TY_I32), vala_op(p, OP_ADD, i, vala_int(p, 1))), false);
+    vala_branch(p, OP_JMP, V_NONE, start);
+    vala_branch(p, OP_LABEL, V_NONE, end);
+    p->local_count = before;
+    p->scope = outer;
+}
+
+static void emit_return(VParser *p, VExpr value) {
+    VType type = p->function->result;
+    if (vala_is_struct(p, type)) {
+        VExpr target = {.type = type, .place = V_MEMORY, .wire = p->result};
+        vala_assign(p, target, value, true);
+        value = vala_value(VT(TY_VOID), V_NONE);
+    } else {
+        value = vala_convert(p, value, type, false);
+        if (vala_is_class(p, value.type) && !value.owned_reference) vala_retain(p, value);
+    }
+    if (p->function->entry && vala_types_equal(type, VT(TY_VOID)))
+        value = vala_value(VT(TY_I32), vala_int(p, 0));
+    release_locals(p, 0);
+    vala_node(p, OP_RET, vala_flags(value.type), 0, value.wire, V_NONE, V_NONE, 0);
+}
+
+static bool statement_inner(VParser *p) {
+    if (vala_kind(p) == '{') {
+        uint16_t before = p->local_count, outer = p->scope;
+        p->scope = before;
+        bool flows = block(p);
+        if (flows) release_locals(p, before);
+        p->scope = outer;
+        p->local_count = before;
+        return flows;
+    }
+    if (vala_take(p, ';')) return true;
+    if (vala_take_word(p, CF_STR_LIT("return"))) {
+        VExpr value = vala_kind(p) == ';' ? vala_value(VT(TY_VOID), V_NONE) : vala_expr(p);
+        vala_expect(p, ';', "';' after return");
+        emit_return(p, value);
+        return false;
+    }
+    if (vala_take_word(p, CF_STR_LIT("if"))) {
+        uint32_t otherwise = cf_new_label(vala_line(p));
+        vala_branch(p, OP_BRZ, condition(p), otherwise);
+        bool yes = scoped_statement(p);
+        if (vala_take_word(p, CF_STR_LIT("else"))) {
+            uint32_t end = cf_new_label(vala_line(p));
+            if (yes) vala_branch(p, OP_JMP, V_NONE, end);
+            vala_branch(p, OP_LABEL, V_NONE, otherwise);
+            bool no = scoped_statement(p);
+            if (yes) vala_branch(p, OP_LABEL, V_NONE, end);
+            return yes || no;
+        }
+        vala_branch(p, OP_LABEL, V_NONE, otherwise);
+        return true;
+    }
+    if (vala_take_word(p, CF_STR_LIT("while"))) {
+        uint32_t start = cf_new_label(vala_line(p)), end = cf_new_label(vala_line(p));
+        vala_branch(p, OP_LABEL, V_NONE, start);
+        vala_branch(p, OP_BRZ, condition(p), end);
+        loop_body(p, start, end);
+        vala_branch(p, OP_JMP, V_NONE, start);
+        vala_branch(p, OP_LABEL, V_NONE, end);
+        return true;
+    }
+    if (vala_take_word(p, CF_STR_LIT("do"))) {
+        uint32_t start = cf_new_label(vala_line(p)), next = cf_new_label(vala_line(p)), end = cf_new_label(vala_line(p));
+        vala_branch(p, OP_LABEL, V_NONE, start);
+        loop_body(p, next, end);
+        vala_branch(p, OP_LABEL, V_NONE, next);
+        if (!vala_take_word(p, CF_STR_LIT("while"))) cf_die(vala_line(p), "Vala: expected 'while' after do body");
+        vala_branch(p, OP_BRNZ, condition(p), start);
+        vala_expect(p, ';', "';' after do-while");
+        vala_branch(p, OP_LABEL, V_NONE, end);
+        return true;
+    }
+    if (vala_take_word(p, CF_STR_LIT("for"))) {
+        for_statement(p);
+        return true;
+    }
+    if (vala_take_word(p, CF_STR_LIT("foreach"))) {
+        foreach_statement(p);
+        return true;
+    }
+    bool stop = vala_take_word(p, CF_STR_LIT("break"));
+    if (stop || vala_take_word(p, CF_STR_LIT("continue"))) {
+        if (!p->loop) cf_die(vala_line(p), "Vala: loop control outside a loop");
+        vala_expect(p, ';', "';' after loop control");
+        release_locals(p, p->loop->locals);
+        vala_branch(p, OP_JMP, V_NONE, stop ? p->loop->end : p->loop->next);
+        return false;
+    }
+    if (!declaration(p)) vala_discard(p, vala_expr(p));
+    vala_expect(p, ';', "';' after statement");
+    return true;
+}
+
+static bool statement(VParser *p) {
+    vala_enter(p);
+    bool flows = statement_inner(p);
+    p->depth--;
+    return flows;
+}
+
+static VExpr parameter(VParser *p, VType type) {
+    return (VExpr){.type = type, .place = V_SLOT, .wire = vala_slot(p, type), .length = V_NONE};
+}
+
+static void lower_function(VParser *p, VFunction *fn) {
+    p->function = fn;
+    p->space = fn->space;
+    p->record = fn->record;
+    p->pos = fn->body;
+    p->local_count = p->scope = 0;
+    find_address_taken(p);
+    IPCore *core = p->core = &g_cf.cores[fn->core];
+    core->start_node = g_cf.node_count;
+    VExpr result = {0}, self = {0};
+    if (vala_is_struct(p, fn->result)) result = parameter(p, VP(TY_VOID));
+    if (fn->receiver) self = parameter(p, VP(TY_VOID));
+    /* All incoming slot numbers must precede locals and temporaries. */
+    uint16_t argc = V_NONE;
+    if (fn->entry && fn->count) argc = parameter(p, VT(TY_I32)).wire;
+    for (uint8_t i = 0; i < fn->count; i++) {
+        VParam *param = &p->unit->params[fn->params + i];
+        VExpr value = parameter(p, param->type);
+        if (param->type.array)
+            value.length = fn->entry ? argc : parameter(p, VT(TY_I32)).wire;
+        local(p, param->name, value, vala_is_class(p, value.type));
+    }
+    p->self = fn->receiver ? vala_rvalue(p, self).wire : V_NONE;
+    p->result = vala_is_struct(p, fn->result) ? vala_rvalue(p, result).wire : V_NONE;
+    for (uint8_t i = 0; i < fn->count; i++) {
+        VLocal *binding = &p->locals[i];
+        VExpr value = binding->value;
+        if (binding->owns) {
+            vala_retain(p, value);
+        } else if (vala_is_struct(p, value.type)) {
+            /* Vala passes struct parameters by reference with its native ABI. */
+            binding->value = (VExpr){.type = value.type, .place = V_MEMORY,
+                                    .wire = vala_rvalue(p, value).wire};
+        } else if (!value.type.array && backs_memory(p, binding->name)) {
+            VExpr storage = {.type = value.type, .place = V_MEMORY,
+                             .wire = vala_stack(p, vala_size(p, value.type), vala_align(p, value.type))};
+            vala_assign(p, storage, value, true);
+            binding->value = storage;
+        } else if (vala_is_numeric(value.type) && !vala_flags(value.type) &&
+                   vala_size(p, value.type) < 8) {
+            VExpr raw = vala_value(VT(TY_I64), vala_rvalue(p, value).wire);
+            vala_assign(p, value, vala_convert(p, raw, value.type, true), true);
+        }
+    }
+    bool flows = block(p);
+    if (flows) {
+        if (!vala_types_equal(fn->result, VT(TY_VOID)))
+            cf_die(vala_line(p), "Vala: missing return in '%.*s'", CF_STR_FMT(fn->name));
+        emit_return(p, vala_value(VT(TY_VOID), V_NONE));
+    }
+    core->end_node = g_cf.node_count;
+    core->local_mem_bytes = (core->local_mem_bytes + 15u) & ~15u;
+}
+
+void vala_compile_pipeline(const char *source) {
+    int64_t start = cf_now_ns();
+    cf_reset_ir();
+    g_cf.str_used = 0;
+    unit.param_count = unit.field_count = unit.function_count = unit.record_count = unit.import_count = 0;
+    unit.retain_core = -1;
+    vala_lex(&unit, source);
+    VParser p = {.unit = &unit, .record = V_NO_RECORD, .self = V_NONE};
+    declarations(&p, true);
+    vala_expect(&p, V_EOF, "end of source");
+    p.pos = 0;
+    declarations(&p, false);
+    for (uint16_t i = 0; i < unit.import_count; i++) {
+        CfStr name = unit.imports[i];
+        if (cf_str_eq(name, CF_STR_LIT("GLib")) || cf_str_eq(name, CF_STR_LIT("Posix"))) continue;
+        bool found = false;
+        for (uint16_t j = 0; j < unit.record_count; j++) found |= cf_str_eq(name, unit.records[j].space);
+        for (uint16_t j = 0; j < unit.function_count; j++) found |= cf_str_eq(name, unit.functions[j].space);
+        if (!found) cf_die(0, "Vala: unknown namespace '%.*s'", CF_STR_FMT(name));
+    }
+    for (uint16_t i = 0; i < unit.record_count; i++) layout(&p, &unit.records[i]);
+    int64_t parsed = cf_now_ns();
+    for (uint16_t i = 0; i < unit.function_count; i++)
+        if (!unit.functions[i].external) lower_function(&p, &unit.functions[i]);
+    vala_emit_reference_helpers(&p);
+    cf_codegen(start, parsed, cf_now_ns());
+}

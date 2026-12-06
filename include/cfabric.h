@@ -25,8 +25,9 @@ extern "C" {
  * Returns 0 on success, -1 on error (inspect cf_last_error()). */
 int cf_compile(const char *c_src);
 int cf_compile_fab(const char *fab_src);
+int cf_compile_vala(const char *vala_src);
 
-/* Look up a compiled C function by name and return a native C-ABI function
+/* Look up a compiled function by name and return a native C-ABI function
  * pointer (zero wrapper overhead: AAPCS64 on ARM64, SysV AMD64 on x86-64).
  * Returns NULL if not found. */
 void *cf_get_fn(const char *name);

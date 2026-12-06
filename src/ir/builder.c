@@ -25,6 +25,7 @@ void cf_reset_ir(void) {
     g_cf.data_used = 0;
     g_cf.static_bss_size = 0;
     g_cf.extern_count = 0;
+    g_cf.required_libraries = 0;
     g_cf.core_count = 0;
     g_cf.init_core_id = -1;
     g_cf.main_core_id = -1;

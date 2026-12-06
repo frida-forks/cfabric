@@ -8,12 +8,15 @@ CFabric models C99 compilation as a 6-stage FPGA High-Level Synthesis (HLS) tool
 flowchart LR
     Src["C99 Source"] --> Lex["1. Preprocessor & Lexer (c_lexer.c)"]
     Lex --> Synth["2. C99 Type & HLS Synthesizer (c_decl.c, c_synth.c)"]
+    Vala["Vala Source"] --> Typed["Vala parser and typed lowering (frontend/vala)"]
     Synth --> Opt["3. Logic Optimizer (opt.c)"]
+    Typed --> Opt
     Opt --> PnR["4. Dual-Bank PnR (pnr.c)"]
     PnR --> Arm["5a. ARM64 Bitstream (bitstream_arm64.c)"]
     PnR --> X64["5b. x86-64 Bitstream (bitstream_x64.c)"]
     PnR --> Rv["5c. RV64 Bitstream (bitstream_rv64.c)"]
     PnR --> Vlg["5d. Verilog-2001 HLS (verilog.c)"]
+    Typed --> Gpu
     Synth --> Gpu["5e. GPU kernel source: PTX / HIP / MSL (gpu_emitter.c)"]
     Arm --> Run["6. MAP_JIT / mprotect / Bare-Metal"]
     X64 --> Run
@@ -30,6 +33,8 @@ flowchart LR
 | `src/frontend/c/c_virtual_headers.c` | Virtual standard and system headers with declarations derived from the host ABI. |
 | `src/frontend/c/c_decl.c` | C declarations, typedefs, enums, and aggregate layout. |
 | `src/frontend/c/c_synth.c` | Translation-unit orchestration, symbol resolution, escape analysis, and expression and statement lowering into IR. |
+| `src/frontend/frontend.c` | Selects C, Fab, Vala, or a legacy micro-language by path or explicit option. |
+| `src/frontend/vala/` | Tokenizes Vala and lowers typed statements, method receivers, and native calls to netlist IR. |
 | `src/ir/builder.c` `src/ir/types.c`, and `src/ir/codegen.c` | Shared IR state, pools, ABI type layout, optimization, and target dispatch. |
 | `src/ir/opt.c` | Multi-round optimizer: copy bypass, constant folding, unsigned pow2 & odd-multiplier (`*3/*5/*9`) SR, known-bits width-extension elimination, LVN & dominating Load-CSE, object/static non-aliasing Store-to-Load Forwarding, static BSS grouping & `addr_taken` analysis, SROA (`OP_STACK_ADDR` -> `FlopSlot`), LICM, DSP FMA/LEA fusion, selective multi-round inlining + dead static core pruning, sibling TCO, sliding-window global-addr hoisting, cold-exit outlining, CFG peepholes, and backwards worklist DCE. |
 | `src/pnr.c` | ISA-parameterized Dual-Bank Linear-Scan allocator: exact-CFG liveness, caller-saved leaf Flip-Flop pools (`x1..x5`/`d3..d7`), zero-copy ABI coalescing (`4b-abi`), cross-call callee-saved pinning (`x19..x28`, `d8..d15`), linear-scan spill-slot recycling (`spill_free_at`), and spill placement. |

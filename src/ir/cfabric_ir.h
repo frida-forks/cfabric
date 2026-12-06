@@ -12,6 +12,7 @@
 #include <setjmp.h>
 #include <stdio.h>   /* FILE: cf_netlist_dump() */
 
+#include "frontend/config.h"
 #include "cf_str.h"
 
 #define SRC_BUF_INITIAL_SIZE (1024u * 1024u)
@@ -777,6 +778,7 @@ typedef struct {
     uint32_t  global_count;
     uint32_t  data_used;
     uint32_t  extern_count;
+    uint32_t  required_libraries;
     uint32_t  core_count;
     int32_t   init_core_id;    /* Core initializing non-zero globals, or -1 */
     int32_t   main_core_id;    /* Entry core (`main` or `kmain`), or -1 */
@@ -1071,6 +1073,8 @@ static inline uint16_t cf_ir_append(uint8_t op, uint8_t flags, uint8_t aux,
     return id;
 }
 uint32_t cf_store_literal(const void *data, size_t length);
+enum CfRuntimeLibrary { CF_RUNTIME_GLIB = 1u };
+void     cf_load_runtime_libraries(uint32_t libraries, int line);
 void    *cf_resolve_extern(const char *name);
 
 /* --- Parallel-region safety predicates (shared by c_synth.c and opt.c) ---
@@ -1164,7 +1168,7 @@ void     cf_bitstream_emit_arm64(void);
 void     cf_arm64_emit_start(void);
 void     cf_arm64_emit_batch(void);
 void     cf_arm64_emit_finish(void);
-#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+#if CF_FRONTEND_C && defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
 void     cf_seek_object_batch(uint32_t start);
 void     cf_arm64_object_pipeline_begin(bool trace, bool try_source);
 void     cf_arm64_object_pipeline_body(uint32_t index, uint32_t nodes);

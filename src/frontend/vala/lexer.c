@@ -1,0 +1,182 @@
+#include "vala.h"
+
+#include <ctype.h>
+#include <stdlib.h>
+
+void *vala_grow(void *data, size_t *capacity, size_t element, size_t needed) {
+    if (needed <= *capacity) return data;
+    size_t next = *capacity ? *capacity * 2 : 128;
+    if (next < needed) next = needed;
+    if (next > INT32_MAX || next > SIZE_MAX / element)
+        cf_die(0, "Vala: compiler table too large");
+    void *result = realloc(data, next * element);
+    if (!result) cf_die(0, "Vala: cannot grow compiler table");
+    *capacity = next;
+    return result;
+}
+
+static bool ident_start(unsigned char c) { return isalpha(c) || c == '_'; }
+static bool ident_char(unsigned char c) { return isalnum(c) || c == '_'; }
+
+void vala_lex(VUnit *unit, const char *source) {
+    static const struct { const char *text; int kind; } operators[] = {
+        {"<<=", V_SHL_EQ}, {">>=", V_SHR_EQ}, {"...", V_DOTS},
+        {"==", V_EQ}, {"!=", V_NE}, {"<=", V_LE}, {">=", V_GE},
+        {"<<", V_SHL}, {">>", V_SHR}, {"&&", V_AND}, {"||", V_OR},
+        {"++", V_INC}, {"--", V_DEC}, {"+=", V_ADD_EQ}, {"-=", V_SUB_EQ},
+        {"*=", V_MUL_EQ}, {"/=", V_DIV_EQ}, {"%=", V_MOD_EQ},
+        {"&=", V_AND_EQ}, {"|=", V_OR_EQ}, {"^=", V_XOR_EQ}, {"->", V_ARROW},
+    };
+    int line = 1;
+    const char *s = source;
+    unit->token_count = 0;
+    for (;;) {
+        if (*s && isspace((unsigned char)*s)) {
+            if (*s++ == '\n') line++;
+            continue;
+        }
+        if (s[0] == '/' && s[1] == '/') {
+            while (*s && *s != '\n') s++;
+            continue;
+        }
+        if (s[0] == '/' && s[1] == '*') {
+            s += 2;
+            while (*s && !(s[0] == '*' && s[1] == '/')) {
+                if (*s++ == '\n') line++;
+            }
+            if (!*s) cf_die(line, "Vala: unterminated block comment");
+            s += 2;
+            continue;
+        }
+
+        const char *start = s;
+        const char *text = s;
+        int kind = V_EOF;
+        size_t length;
+        if (ident_start((unsigned char)*s) || (*s == '@' && ident_start((unsigned char)s[1]))) {
+            if (*s == '@') text = ++s;
+            do { s++; } while (ident_char((unsigned char)*s));
+            kind = V_ID;
+        } else if (isdigit((unsigned char)*s) || (*s == '.' && isdigit((unsigned char)s[1]))) {
+            bool real = false;
+            if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+                s += 2;
+                while (isxdigit((unsigned char)*s)) s++;
+            } else {
+                while (isdigit((unsigned char)*s)) s++;
+                if (*s == '.') {
+                    real = true;
+                    s++;
+                    while (isdigit((unsigned char)*s)) s++;
+                }
+                if (*s == 'e' || *s == 'E') {
+                    real = true;
+                    s++;
+                    if (*s == '+' || *s == '-') s++;
+                    while (isdigit((unsigned char)*s)) s++;
+                }
+                if (*s == 'f' || *s == 'F') {
+                    real = true;
+                    s++;
+                }
+            }
+            if (!real) {
+                while (*s && strchr("uUlL", *s)) s++;
+            }
+            kind = real ? V_REAL : V_INT;
+        } else if (*s == '"' || *s == '\'') {
+            char delimiter = *s++;
+            text = s;
+            while (*s && *s != delimiter && *s != '\n') {
+                if (*s++ == '\\' && *s && *s != '\n') s++;
+            }
+            if (*s != delimiter) cf_die(line, "Vala: unterminated literal");
+            kind = delimiter == '"' ? V_TEXT : V_CHAR;
+        } else if (*s) {
+            for (size_t i = 0; i < sizeof(operators) / sizeof(*operators); i++) {
+                size_t size = strlen(operators[i].text);
+                if (strncmp(s, operators[i].text, size) != 0) continue;
+                kind = operators[i].kind;
+                s += size;
+                break;
+            }
+            if (s == start) {
+                if (!strchr("(){}[];,.?:+-*/%=<>!~&|^", *s))
+                    cf_die(line, "Vala: unexpected character '%c'", *s);
+                kind = (unsigned char)*s++;
+            }
+        }
+        length = (size_t)(s - text);
+        if (kind == V_TEXT || kind == V_CHAR) s++;
+        unit->tokens = vala_grow(unit->tokens, &unit->token_capacity,
+                                 sizeof(*unit->tokens), unit->token_count + 1);
+        unit->tokens[unit->token_count++] = (VToken){cf_str(text, length), kind, line};
+        if (kind == V_EOF) return;
+    }
+}
+
+static unsigned char literal_byte(VToken token, size_t *index) {
+    unsigned char c = (unsigned char)token.text.ptr[(*index)++];
+    if (c != '\\') return c;
+    c = (unsigned char)token.text.ptr[(*index)++];
+    switch (c) {
+    case 'a': return '\a';
+    case 'b': return '\b';
+    case 'f': return '\f';
+    case 'n': return '\n';
+    case 'r': return '\r';
+    case 't': return '\t';
+    case 'v': return '\v';
+    case '\\': case '"': case '\'': return c;
+    case '0': return 0;
+    default: cf_die(token.line, "Vala: unsupported escape sequence \\%c", c);
+    }
+}
+
+uint32_t vala_string(VToken token) {
+    static char *decoded;
+    static size_t capacity;
+    decoded = vala_grow(decoded, &capacity, 1, token.text.len + 1);
+    size_t count = 0;
+    for (size_t i = 0; i < token.text.len;) decoded[count++] = (char)literal_byte(token, &i);
+    decoded[count] = '\0';
+    return cf_store_literal(decoded, count + 1);
+}
+
+VExpr vala_number(VParser *p, VToken token) {
+    const char *limit = token.text.ptr + token.text.len;
+    if (token.kind == V_CHAR) {
+        size_t i = 0;
+        if (!token.text.len) cf_die(token.line, "Vala: empty character literal");
+        unsigned char c = literal_byte(token, &i);
+        if (i != token.text.len) cf_die(token.line, "Vala: expected one ASCII character");
+        return vala_value(VT(TY_U32), vala_int(p, c));
+    }
+    if (token.kind == V_REAL) {
+        char *end;
+        double value = strtod(token.text.ptr, &end);
+        if (end + 1 == limit && (*end == 'f' || *end == 'F')) {
+            float single = (float)value;
+            uint32_t bits;
+            memcpy(&bits, &single, sizeof(bits));
+            return vala_value(VT(TY_F32), vala_node(p, OP_CONST, FLAG_PURE | FLAG_FLOAT | FLAG_F32,
+                                                    0, V_NONE, V_NONE, V_NONE, cf_add_const(bits)));
+        }
+        if (end != limit) cf_die(token.line, "Vala: invalid floating-point literal");
+        int64_t bits;
+        memcpy(&bits, &value, sizeof(bits));
+        return vala_value(VT(TY_F64), vala_node(p, OP_CONST, FLAG_PURE | FLAG_FLOAT,
+                                                0, V_NONE, V_NONE, V_NONE, cf_add_const(bits)));
+    }
+    char *end;
+    uint64_t value = strtoull(token.text.ptr, &end, 0);
+    bool uns = false, wide = false;
+    for (; end < limit; end++) {
+        if (*end == 'U' || *end == 'u') uns = true;
+        else if (*end == 'L' || *end == 'l') wide = true;
+        else cf_die(token.line, "Vala: invalid integer literal");
+    }
+    wide |= value > (uns ? UINT32_MAX : INT32_MAX);
+    VType type = VT(wide ? (uns ? TY_U64 : TY_I64) : (uns ? TY_U32 : TY_I32));
+    return vala_value(type, vala_int(p, (int64_t)value));
+}

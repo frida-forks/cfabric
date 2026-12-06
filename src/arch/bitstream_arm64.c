@@ -3212,7 +3212,7 @@ void cf_bitstream_emit_arm64(void) {
     cf_arm64_emit_finish();
 }
 
-#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+#if CF_FRONTEND_C && defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
 #include "bitstream_arm64_parallel.inc"
 #endif
 

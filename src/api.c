@@ -4,11 +4,11 @@
  * ============================================================================ */
 #include "cfabric.h"
 #include "cfabric_ir.h"
-#include "frontend/fab/fab.h"
+#include "frontend/frontend.h"
 
 #include <string.h>
 
-static int compile_jit(const char *source, bool fabric) {
+static int compile_jit(const char *source, CfLanguage language) {
     if (!source) {
         strcpy(g_cf.last_err, "cfabric: NULL source string");
         return -1;
@@ -37,11 +37,7 @@ static int compile_jit(const char *source, bool fabric) {
     }
     g_cf.jit_buf = g_cf.jit_slab_cur;
 
-    if (fabric) {
-        fab_compile_pipeline(source);
-    } else {
-        cf_compile_pipeline(source);
-    }
+    cf_frontend_compile(language, source);
 
     /* Advance slab cursor (16-byte aligned) */
     uint32_t adv = (g_cf.jit_len + 15u) & ~15u;
@@ -57,11 +53,15 @@ static int compile_jit(const char *source, bool fabric) {
 }
 
 int cf_compile(const char *c_src) {
-    return compile_jit(c_src, false);
+    return compile_jit(c_src, CF_LANG_C);
 }
 
 int cf_compile_fab(const char *fab_src) {
-    return compile_jit(fab_src, true);
+    return compile_jit(fab_src, CF_LANG_FAB);
+}
+
+int cf_compile_vala(const char *vala_src) {
+    return compile_jit(vala_src, CF_LANG_VALA);
 }
 
 void *cf_get_fn(const char *name) {

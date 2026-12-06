@@ -9,6 +9,7 @@
  * been seen.
  * ============================================================================ */
 #include "cfabric_ir.h"
+#include "frontend/frontend.h"
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -57,8 +58,8 @@ static void link_add_define(const char *def) {
  * netlist, publish externally visible symbols into the current link table, copy
  * the TU's string literals into the data arena, and report where everything
  * ended.  On failure g_cf.last_err (or the printed diagnostic) explains why. */
-static int link_compile_tu(const char *path, uint32_t code_base, uint32_t data_base,
-                           TuLanded *out, int dump_netlist) {
+static int link_compile_tu(CfLanguage language, const char *path, uint32_t code_base,
+                           uint32_t data_base, TuLanded *out, int dump_netlist) {
     out->main_off = -1;
     out->init_off = -1;
 
@@ -68,7 +69,7 @@ static int link_compile_tu(const char *path, uint32_t code_base, uint32_t data_b
     g_cf.jit_base_off = code_base;
     g_cf.data_base    = data_base;
 
-    cf_compile_pipeline(source);
+    cf_frontend_compile(language == CF_LANG_AUTO ? cf_frontend_detect(path) : language, source);
 
     /* Optional per-TU netlist dump for tools/netlist_graph.py.  Append, so one
      * file accumulates every TU behind a banner that names it; the caller is
@@ -173,6 +174,7 @@ typedef struct {
     int32_t    init_off;
     uint32_t   sym_count;
     uint32_t   reloc_count;
+    uint32_t   libraries;
     CfParSym   syms[CF_PAR_MAX_SYMS];
     CfParReloc relocs[CF_PAR_MAX_RELOCS];
 } CfParTu;
@@ -191,7 +193,7 @@ static int link_parallel_available(int n) {
     return 1;
 }
 
-static void link_child_run(const char *const *paths, int n, int w, int workers,
+static void link_child_run(CfLanguage language, const char *const *paths, int n, int w, int workers,
                            CfParTu *slots) {
     /* A failed worker is re-run sequentially by the parent, which prints the
      * real diagnostic; the first attempt's noise would only confuse. */
@@ -222,7 +224,7 @@ static void link_child_run(const char *const *paths, int n, int w, int workers,
          * rather than killing the worker mid-instruction; the attempt is
          * discarded if it crossed its slice.  g_cf.jit_slab_size is the mapped
          * size inherited from the parent. */
-        if (link_compile_tu(paths[i], code_base, data_base, &landed, 0) != 0) _exit(1);
+        if (link_compile_tu(language, paths[i], code_base, data_base, &landed, 0) != 0) _exit(1);
 
         uint32_t syms  = cf_link_sym_count()    - sym0;
         uint32_t rels  = cf_link_reloc_count()  - rel0;
@@ -245,6 +247,7 @@ static void link_child_run(const char *const *paths, int n, int w, int workers,
         slot->init_off = landed.init_off;
         slot->sym_count = syms;
         slot->reloc_count = rels;
+        slot->libraries = g_cf.required_libraries;
         for (uint32_t k = 0; k < syms; k++) {
             int is_code = 0;
             cf_link_sym_get(sym0 + k, slot->syms[k].name, CF_PAR_NAME,
@@ -264,7 +267,8 @@ static void link_child_run(const char *const *paths, int n, int w, int workers,
 }
 
 /* Returns 0 when every TU was compiled and imported, -1 to fall back. */
-static int link_compile_parallel(const char *const *paths, int n, int trace) {
+static int link_compile_parallel(CfLanguage language, const char *const *paths, int n, int trace,
+                                 uint32_t *libraries) {
     int64_t t0 = cf_now_ns();
     size_t bytes = (size_t)n * sizeof(CfParTu);
     CfParTu *slots = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
@@ -286,7 +290,7 @@ static int link_compile_parallel(const char *const *paths, int n, int trace) {
     for (int w = 0; w < workers; w++) {
         pid_t pid = fork();
         if (pid == 0) {
-            link_child_run(paths, n, w, workers, slots);
+            link_child_run(language, paths, n, w, workers, slots);
             _exit(1);   /* not reached */
         }
         if (pid < 0) break;   /* fewer workers is fine; wait for the rest */
@@ -321,6 +325,7 @@ static int link_compile_parallel(const char *const *paths, int n, int trace) {
     if (ok) {
         for (int i = 0; i < n; i++) {
             const CfParTu *slot = &slots[i];
+            *libraries |= slot->libraries;
             for (uint32_t k = 0; k < slot->sym_count; k++) {
                 cf_link_add_sym(slot->syms[k].name, slot->syms[k].is_code,
                                 slot->syms[k].value, slot->syms[k].body_value);
@@ -354,10 +359,9 @@ static int link_compile_parallel(const char *const *paths, int n, int trace) {
  * preprocessor defines ("NAME" or "NAME=VALUE").  Returns 0 on success, -1 on
  * error (cf_last_error() has the diagnostic).  `emit_only` stops after linking
  * -- useful to validate a program without running its initializer cores. */
-int cf_link_files(const char *const *paths, int n,
-                  const char *const *inc_dirs, int n_inc,
-                  const char *const *defs, int n_defs,
-                  int emit_only) {
+int cf_link_sources(CfLanguage language, const char *const *paths, int n,
+                    const char *const *inc_dirs, int n_inc,
+                    const char *const *defs, int n_defs, int emit_only) {
     g_cf.last_err[0] = '\0';
     g_cf.lib_mode  = 1;
     /* The pipeline must not inherit CLI modes (--bare-metal/--verilog); the
@@ -402,10 +406,11 @@ int cf_link_files(const char *const *paths, int n,
     s_link_relocs = 0;
 
     int trace_tu = getenv("CF_LINK_TRACE") != NULL;
+    uint32_t libraries = 0;
 
     s_parallel_linked = 0;
     int parallel = link_parallel_available(n);
-    if (parallel && link_compile_parallel(paths, n, trace_tu) == 0) {
+    if (parallel && link_compile_parallel(language, paths, n, trace_tu, &libraries) == 0) {
         /* Every TU was compiled by a worker and imported in order. */
     } else {
         if (parallel) {
@@ -423,11 +428,12 @@ int cf_link_files(const char *const *paths, int n,
             uint32_t code_base = g_cf.jit_len;
             uint32_t data_base = cf_link_data_end();
 
-            if (link_compile_tu(paths[i], code_base, data_base, &landed, 1) != 0) {
+            if (link_compile_tu(language, paths[i], code_base, data_base, &landed, 1) != 0) {
                 cf_link_end();
                 g_cf.cli_flags = saved_cli_flags;
                 return -1;
             }
+            libraries |= g_cf.required_libraries;
             if (landed.main_off >= 0) s_main_off = landed.main_off;
             if (landed.init_off >= 0) cf_link_note_init((uint32_t)landed.init_off);
             cf_link_set_data_end(landed.data_end);
@@ -440,6 +446,7 @@ int cf_link_files(const char *const *paths, int n,
         }
     }
 
+    cf_load_runtime_libraries(libraries, 0);
     if (cf_link_finalize() > 0) {
         snprintf(g_cf.last_err, sizeof(g_cf.last_err),
                  "cfabric: link: unresolved symbols (see stderr)");
@@ -461,6 +468,12 @@ int cf_link_files(const char *const *paths, int n,
     cf_link_end();
     g_cf.cli_flags = saved_cli_flags;
     return 0;
+}
+
+int cf_link_files(const char *const *paths, int n,
+                  const char *const *inc_dirs, int n_inc,
+                  const char *const *defs, int n_defs, int emit_only) {
+    return cf_link_sources(CF_LANG_AUTO, paths, n, inc_dirs, n_inc, defs, n_defs, emit_only);
 }
 
 /* Address of the linked program's main(), or NULL if no TU defined one. */

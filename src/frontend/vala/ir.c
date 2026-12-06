@@ -1,0 +1,474 @@
+#include "vala.h"
+
+uint16_t vala_node(VParser *p, uint8_t op, uint8_t flags, uint8_t aux,
+                    uint16_t a, uint16_t b, uint16_t c, int32_t imm) {
+    if (g_cf.node_count >= MAX_NODES) cf_die(vala_line(p), "Vala: netlist node limit exceeded");
+    return cf_ir_append(op, flags, aux, a, b, c, imm);
+}
+
+uint16_t vala_op(VParser *p, uint8_t op, uint16_t a, uint16_t b) {
+    return vala_node(p, op, FLAG_PURE, 0, a, b, V_NONE, 0);
+}
+
+uint16_t vala_int(VParser *p, int64_t number) {
+    return vala_node(p, OP_CONST, FLAG_PURE | (number >= 0 ? FLAG_NONNEG : 0),
+                     0, V_NONE, V_NONE, V_NONE, (int32_t)cf_add_const(number));
+}
+
+void vala_branch(VParser *p, uint8_t op, uint16_t condition, uint32_t label) {
+    vala_node(p, op, 0, 0, condition, V_NONE, V_NONE, (int32_t)label);
+}
+
+bool vala_types_equal(VType a, VType b) {
+    return a.base == b.base && a.stars == b.stars && a.array == b.array;
+}
+
+bool vala_is_struct(VParser *p, VType type) {
+    return !type.stars && !type.array && type.base >= TY_STRUCT_BASE &&
+           type.base < TY_STRUCT_BASE + p->unit->record_count &&
+           !p->unit->records[type.base - TY_STRUCT_BASE].is_class;
+}
+
+bool vala_is_class(VParser *p, VType type) {
+    return !type.stars && !type.array && type.base >= TY_STRUCT_BASE &&
+           type.base < TY_STRUCT_BASE + p->unit->record_count &&
+           p->unit->records[type.base - TY_STRUCT_BASE].is_class;
+}
+
+bool vala_is_pointer(VType type) {
+    return type.stars || type.array || type.base >= TY_STRUCT_BASE;
+}
+
+bool vala_is_numeric(VType type) {
+    return !type.stars && !type.array && type.base >= TY_I8 && type.base <= TY_F64;
+}
+
+CType vala_abi_type(VType type) {
+    CType abi = {.base = type.base, .ptr_depth = type.stars + type.array};
+    if (type.base == V_STRING) {
+        abi.base = TY_I8;
+        abi.ptr_depth++;
+    } else if (type.base >= TY_STRUCT_BASE) {
+        abi.base = TY_VOID;
+        abi.ptr_depth++;
+    }
+    return abi;
+}
+
+uint32_t vala_size(VParser *p, VType type) {
+    if (vala_is_struct(p, type)) return p->unit->records[type.base - TY_STRUCT_BASE].size;
+    return cf_type_size(vala_abi_type(type));
+}
+
+uint32_t vala_align(VParser *p, VType type) {
+    if (vala_is_struct(p, type)) return p->unit->records[type.base - TY_STRUCT_BASE].align;
+    return cf_type_align(vala_abi_type(type));
+}
+
+uint8_t vala_flags(VType type) {
+    CType abi = vala_abi_type(type);
+    return ty_is_float(abi) ? FLAG_FLOAT | (abi.base == TY_F32 ? FLAG_F32 : 0) : 0;
+}
+
+static uint8_t mem_kind(VType type) {
+    if (vala_is_pointer(type)) return cf_ptr_size() == 4 ? MEM_U32 : MEM_I64;
+    static const uint8_t kinds[] = {
+        [TY_BOOL] = MEM_U8, [TY_I8] = MEM_I8, [TY_U8] = MEM_U8,
+        [TY_I16] = MEM_I16, [TY_U16] = MEM_U16, [TY_I32] = MEM_I32,
+        [TY_U32] = MEM_U32, [TY_I64] = MEM_I64, [TY_U64] = MEM_I64,
+        [TY_F32] = MEM_F32, [TY_F64] = MEM_F64,
+    };
+    return kinds[type.base];
+}
+
+VExpr vala_value(VType type, uint16_t wire) {
+    return (VExpr){.type = type, .wire = wire, .length = V_NONE};
+}
+
+uint16_t vala_slot(VParser *p, VType type) {
+    if (p->core->num_locals >= MAX_LOCALS) cf_die(vala_line(p), "Vala: too many local slots");
+    uint8_t flags = vala_flags(type);
+    cf_flop_count(p->core, flags & FLAG_FLOAT);
+    return cf_add_core_slot(p->core, (FlopSlot){.is_fp = flags != 0, .is_f32 = (flags & FLAG_F32) != 0});
+}
+
+uint16_t vala_stack(VParser *p, uint32_t size, uint32_t alignment) {
+    uint32_t offset = (p->core->local_mem_bytes + alignment - 1) & ~(alignment - 1);
+    if ((uint64_t)offset + size > INT32_MAX - 16u) cf_die(vala_line(p), "Vala: local frame too large");
+    p->core->local_mem_bytes = offset + size;
+    return vala_node(p, OP_STACK_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, (int32_t)offset);
+}
+
+static uint16_t read_slot(VParser *p, VType type, uint16_t slot) {
+    return vala_node(p, OP_FFLOP_RD, FLAG_PURE | vala_flags(type), 0, V_NONE, V_NONE, V_NONE, slot);
+}
+
+VExpr vala_rvalue(VParser *p, VExpr value) {
+    uint8_t flags = vala_flags(value.type);
+    if (value.place == V_SLOT) {
+        value.wire = read_slot(p, value.type, value.wire);
+        if (value.type.array) value.length = read_slot(p, VT(TY_I32), value.length);
+    } else if (value.place == V_MEMORY) {
+        if (!vala_is_struct(p, value.type)) {
+            value.wire = vala_node(p, OP_MEM_LD, flags | FLAG_PURE, mem_kind(value.type),
+                                   value.wire, V_NONE, V_NONE, value.offset);
+        } else if (value.offset) {
+            value.wire = vala_node(p, OP_ADD_IMM, FLAG_PURE, 0,
+                                   value.wire, V_NONE, V_NONE, value.offset);
+        }
+    }
+    value.place = V_VALUE;
+    value.offset = 0;
+    return value;
+}
+
+static uint16_t integer_width(VParser *p, uint16_t wire, VType type) {
+    static const uint8_t extensions[] = {
+        [TY_I8] = OP_SXTB, [TY_U8] = OP_UXTB, [TY_I16] = OP_SXTH,
+        [TY_U16] = OP_UXTH, [TY_I32] = OP_SXTW, [TY_U32] = OP_UXTW,
+    };
+    if (type.base >= sizeof(extensions) || !extensions[type.base]) return wire;
+    return vala_op(p, extensions[type.base], wire, V_NONE);
+}
+
+VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
+    value = vala_rvalue(p, value);
+    VType from = value.type;
+    if (vala_types_equal(from, type)) return value;
+
+    if (explicit_cast && vala_types_equal(from, VT(TY_BOOL)) && vala_is_numeric(type))
+        from = VT(TY_I32);
+    if (vala_is_numeric(from) && vala_is_numeric(type)) {
+        uint8_t src_flags = vala_flags(from), dst_flags = vala_flags(type);
+        uint16_t wire = value.wire;
+        if (src_flags && dst_flags) {
+            uint8_t op = dst_flags & FLAG_F32 ? OP_F64_TO_F32 : OP_F32_TO_F64;
+            wire = vala_node(p, op, FLAG_PURE | dst_flags, 0, wire, V_NONE, V_NONE, 0);
+        } else if (dst_flags) {
+            uint8_t op = ty_is_unsigned(vala_abi_type(from)) ? OP_UTOF : OP_ITOF;
+            wire = vala_node(p, op, FLAG_PURE | dst_flags, 0, wire, V_NONE, V_NONE, 0);
+        } else {
+            if (src_flags) {
+                if (!explicit_cast) cf_die(vala_line(p), "Vala: floating-point to integer conversion requires a cast");
+                uint8_t op = ty_is_unsigned(vala_abi_type(type)) ? OP_FTOU : OP_FTOI;
+                /* x64's backend has no unsigned 64-bit truncation opcode. */
+                if (op == OP_FTOU && type.base == TY_U64 && g_cf.target_arch == ARCH_X64)
+                    cf_die(vala_line(p), "Vala: floating-point to uint64 conversion is unsupported on x64");
+                wire = vala_node(p, op, FLAG_PURE | (src_flags & FLAG_F32), 0, wire, V_NONE, V_NONE, 0);
+            }
+            wire = integer_width(p, wire, type);
+        }
+        return vala_value(type, wire);
+    }
+    if (explicit_cast && vala_types_equal(type, VT(TY_BOOL)) &&
+        (vala_is_numeric(from) || (vala_is_pointer(from) && !vala_is_struct(p, from)))) {
+        uint8_t flags = vala_flags(from);
+        uint16_t zero = flags ? vala_node(p, OP_CONST, FLAG_PURE | flags, 0, V_NONE, V_NONE,
+                                          V_NONE, cf_add_const(0)) : vala_int(p, 0);
+        return vala_value(type, vala_node(p, flags ? OP_FCMP : OP_CMP,
+                                          FLAG_PURE | FLAG_BOOL | (flags & FLAG_F32),
+                                          CC_NE, value.wire, zero, V_NONE, 0));
+    }
+    if (vala_is_pointer(type) && !vala_is_struct(p, type) && !type.array &&
+        !vala_is_struct(p, from) &&
+        (from.base == V_NULL || (type.stars && vala_is_pointer(from) && !value.owned_reference &&
+         (type.base == TY_VOID || (explicit_cast && !vala_is_class(p, from)))))) {
+        return vala_value(type, value.wire);
+    }
+    cf_die(vala_line(p), "Vala: incompatible types");
+}
+
+uint16_t vala_bool(VParser *p, VExpr value) {
+    if (!vala_types_equal(value.type, VT(TY_BOOL)))
+        cf_die(vala_line(p), "Vala: condition must be bool");
+    return vala_rvalue(p, value).wire;
+}
+
+VExpr vala_member(const VField *field, uint16_t receiver) {
+    return (VExpr){.type = field->type, .place = V_MEMORY, .wire = receiver,
+                   .length = V_NONE, .offset = (int32_t)field->offset};
+}
+
+void vala_copy(VParser *p, uint16_t dest, uint16_t source, uint32_t size, uint32_t alignment) {
+    if (size > 64 && cf_bulk_mem_ok()) {
+        vala_node(p, OP_MEM_BLOCK, 0, 0, dest, source, V_NONE, (int32_t)size);
+        return;
+    }
+    uint8_t kind = alignment >= 8 ? MEM_I64 : alignment >= 4 ? MEM_U32 : alignment >= 2 ? MEM_U16 : MEM_U8;
+    uint16_t zero = source == V_NONE ? vala_int(p, 0) : V_NONE;
+    for (uint32_t i = 0; i < size; i += cf_mem_width(kind)) {
+        uint16_t wire = source == V_NONE ? zero :
+            vala_node(p, OP_MEM_LD, FLAG_PURE, kind, source, V_NONE, V_NONE, (int32_t)i);
+        vala_node(p, OP_MEM_ST, 0, kind, dest, V_NONE, wire, (int32_t)i);
+    }
+}
+
+/* Keep small, typed fields visible to the shared inliner and scalar replacement. */
+static void copy_record(VParser *p, VType type, uint16_t destination, uint16_t source) {
+    const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
+    if (record->size > 64) {
+        vala_copy(p, destination, source, record->size, record->align);
+        return;
+    }
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        VField *field = &p->unit->fields[record->first_field + i];
+        VExpr target = vala_member(field, destination);
+        if (source != V_NONE) {
+            vala_assign(p, target, vala_member(field, source), true);
+        } else if (vala_is_struct(p, field->type)) {
+            copy_record(p, field->type, vala_rvalue(p, target).wire, V_NONE);
+        } else {
+            uint8_t flags = vala_flags(field->type);
+            uint16_t zero = flags ? vala_node(p, OP_CONST, FLAG_PURE | flags, 0, V_NONE, V_NONE,
+                                              V_NONE, cf_add_const(0)) : vala_int(p, 0);
+            vala_assign(p, target, vala_value(field->type, zero), true);
+        }
+    }
+}
+
+void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
+    if (target.place == V_VALUE) cf_die(vala_line(p), "Vala: assignment requires writable storage");
+    source = vala_convert(p, source, target.type, false);
+    uint8_t flags = vala_flags(target.type);
+    if (vala_is_struct(p, target.type)) {
+        copy_record(p, target.type, vala_rvalue(p, target).wire, source.wire);
+        return;
+    }
+    if (vala_is_class(p, target.type)) {
+        if (!source.owned_reference) vala_retain(p, source);
+        if (!initialize) {
+            VExpr old = vala_rvalue(p, target);
+            old.owned_reference = true;
+            vala_discard(p, old);
+        }
+    }
+    if (target.place == V_SLOT) {
+        vala_node(p, OP_FFLOP_WR, flags, 0, source.wire, V_NONE, V_NONE, target.wire);
+        if (target.type.array)
+            vala_node(p, OP_FFLOP_WR, 0, 0, source.length, V_NONE, V_NONE, target.length);
+    } else {
+        vala_node(p, OP_MEM_ST, flags, mem_kind(target.type), target.wire, V_NONE, source.wire, target.offset);
+    }
+}
+
+static uint16_t call(VParser *p, uint8_t op, int id, VType result,
+                     VExpr *args, uint8_t count, uint8_t fixed) {
+    uint8_t gp = 0, fp = 0;
+    for (uint8_t i = 0; i < count; i++) {
+        uint8_t flags = vala_flags(args[i].type);
+        uint16_t arg = vala_node(p, OP_ARG, flags, flags ? fp++ : gp++, args[i].wire,
+                                 V_NONE, V_NONE, (int32_t)vala_size(p, args[i].type));
+        g_cf.nodes[arg].next = i < fixed ? UINT16_MAX : i - fixed;
+    }
+    uint16_t wire = vala_node(p, op, vala_flags(result), count, V_NONE, V_NONE, V_NONE, id);
+    g_cf.nodes[wire].next = count - fixed;
+    if (vala_is_numeric(result) && !vala_flags(result)) return integer_width(p, wire, result);
+    if (vala_types_equal(result, VT(TY_BOOL)))
+        return vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE,
+                         integer_width(p, wire, VT(TY_I32)), vala_int(p, 0), V_NONE, 0);
+    return wire;
+}
+
+static VExpr variadic_arg(VParser *p, VExpr arg) {
+    VType type = arg.type;
+    if (arg.argument_mode != V_IN || type.array || vala_is_struct(p, type) || vala_is_class(p, type) ||
+        vala_types_equal(type, VT(TY_VOID)))
+        cf_die(vala_line(p), "Vala: invalid variadic argument");
+    if (vala_types_equal(type, VT(TY_F32))) type = VT(TY_F64);
+    else if (!vala_is_pointer(type) && type.base < TY_I32) {
+        if (type.base == TY_BOOL) return vala_value(VT(TY_I32), vala_rvalue(p, arg).wire);
+        type = VT(TY_I32);
+    }
+    return vala_convert(p, arg, type, false);
+}
+
+VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
+                         VExpr *args, uint8_t count) {
+    if (function->entry) cf_die(vala_line(p), "Vala: cannot call the program entry point");
+    if (count < function->count || (!function->variadic && count != function->count))
+        cf_die(vala_line(p), "Vala: '%.*s' expects %u arguments, got %u",
+               CF_STR_FMT(function->name), function->count, count);
+    VExpr lowered[MAX_CALL_ARGS];
+    uint8_t used = 0;
+    bool indirect = vala_is_struct(p, function->result);
+    VExpr result = vala_value(function->result, V_NONE);
+    if (indirect) {
+        result.temporary_record = true;
+        result.wire = vala_stack(p, vala_size(p, result.type), vala_align(p, result.type));
+        lowered[used++] = vala_value(VP(TY_VOID), result.wire);
+    }
+    if (function->receiver) lowered[used++] = vala_value(VP(TY_VOID), vala_rvalue(p, receiver).wire);
+    for (uint8_t i = 0; i < function->count; i++) {
+        const VParam *param = &p->unit->params[function->params + i];
+        VType type = param->type;
+        if (args[i].argument_mode != param->mode ||
+            (param->mode != V_IN && !vala_types_equal(args[i].type, type)))
+            cf_die(vala_line(p), "Vala: ref/out argument does not match parameter '%.*s'", CF_STR_FMT(param->name));
+        VExpr arg = vala_convert(p, args[i], type, false);
+        lowered[used++] = arg;
+        if (type.array) lowered[used++] = vala_value(VT(TY_I32), arg.length);
+    }
+    uint8_t fixed = used;
+    for (uint8_t i = function->count; i < count; i++)
+        lowered[used++] = variadic_arg(p, args[i]);
+    uint16_t wire = call(p, function->external ? OP_EXTERN_CALL : OP_CORE_CALL, function->core,
+                         indirect ? VT(TY_VOID) : function->result, lowered, used, fixed);
+    if (!indirect) result.wire = wire;
+    result.owned_reference = vala_is_class(p, result.type);
+    if (function->receiver) vala_discard(p, receiver);
+    for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
+    return result;
+}
+
+int vala_extern(VParser *p, const char *name, CType result, const CType *types,
+                uint8_t count, bool variadic) {
+    for (uint32_t i = 0; i < g_cf.extern_count; i++) {
+        const ExternFn *external = &g_cf.externs[i];
+        if (strcmp(name, external->name)) continue;
+        if (external->num_params != count || external->is_variadic != variadic ||
+            external->ret_type.base != result.base || external->ret_type.ptr_depth != result.ptr_depth)
+            cf_die(vala_line(p), "Vala: conflicting ABI for external symbol '%s'", name);
+        for (uint8_t j = 0; j < count; j++) {
+            CType type = g_cf.param_types[external->param_offset + j];
+            if (types[j].base != type.base || types[j].ptr_depth != type.ptr_depth)
+                cf_die(vala_line(p), "Vala: conflicting ABI for external symbol '%s'", name);
+        }
+        return (int)i;
+    }
+    if (g_cf.extern_count == MAX_EXTERNS) cf_die(vala_line(p), "Vala: too many external symbols");
+    int id = (int)g_cf.extern_count++;
+    ExternFn *external = &g_cf.externs[id];
+    *external = (ExternFn){.ret_type = result, .num_params = count, .is_variadic = variadic,
+                           .param_offset = cf_reserve_param_types(count)};
+    strcpy(external->name, name);
+    if (count) memcpy(g_cf.param_types + external->param_offset, types, count * sizeof(*types));
+    return id;
+}
+
+VExpr vala_call_binding(VParser *p, const VBinding *binding, VExpr *args, uint8_t count) {
+    if (count < binding->count || (!binding->variadic && count != binding->count))
+        cf_die(vala_line(p), "Vala: wrong number of arguments to '%s'", binding->path);
+    if (binding->glib) {
+        g_cf.required_libraries |= CF_RUNTIME_GLIB;
+        if (!cf_link_active()) cf_load_runtime_libraries(CF_RUNTIME_GLIB, vala_line(p));
+    }
+    CType types[sizeof(binding->params) / sizeof(*binding->params)];
+    for (uint8_t i = 0; i < binding->count; i++) types[i] = vala_abi_type(binding->params[i]);
+    /* Vala's print discards libc printf's integer result. */
+    VType abi_result = !strcmp(binding->symbol, "printf") ? VT(TY_I32) : binding->result;
+    int id = vala_extern(p, binding->symbol, vala_abi_type(abi_result), types,
+                         binding->count, binding->variadic);
+    VExpr lowered[MAX_CALL_ARGS];
+    for (uint8_t i = 0; i < count; i++) {
+        if (args[i].argument_mode != V_IN)
+            cf_die(vala_line(p), "Vala: '%s' expects value arguments", binding->path);
+        lowered[i] = i < binding->count ? vala_convert(p, args[i], binding->params[i], false) :
+                                          variadic_arg(p, args[i]);
+    }
+    uint16_t wire = call(p, OP_EXTERN_CALL, id, binding->result, lowered, count, binding->count);
+    for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
+    return vala_value(binding->result, wire);
+}
+
+static int reference_core(VParser *p, const char *name, int suffix) {
+    if (g_cf.core_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
+    int id = (int)g_cf.core_count++;
+    IPCore *core = &g_cf.cores[id];
+    cf_reset_core(core);
+    snprintf(core->name, sizeof(core->name), "__cf_vala_%s_%d", name, suffix);
+    core->is_defined = core->is_static = true;
+    core->num_params = 1;
+    core->param_offset = cf_reserve_param_types(1);
+    g_cf.param_types[core->param_offset] = vala_abi_type(VP(TY_VOID));
+    return id;
+}
+
+void vala_retain(VParser *p, VExpr value) {
+    if (!vala_is_class(p, value.type)) return;
+    if (p->unit->retain_core < 0) p->unit->retain_core = reference_core(p, "retain", 0);
+    VExpr arg = vala_value(VP(TY_VOID), vala_rvalue(p, value).wire);
+    call(p, OP_CORE_CALL, p->unit->retain_core, VT(TY_VOID), &arg, 1, 1);
+}
+
+void vala_discard(VParser *p, VExpr value) {
+    if (!value.owned_reference) return;
+    VRecord *record = &p->unit->records[value.type.base - TY_STRUCT_BASE];
+    if (record->release_core < 0)
+        record->release_core = reference_core(p, "release", value.type.base - TY_STRUCT_BASE);
+    VExpr arg = vala_value(VP(TY_VOID), vala_rvalue(p, value).wire);
+    call(p, OP_CORE_CALL, record->release_core, VT(TY_VOID), &arg, 1, 1);
+}
+
+VExpr vala_construct(VParser *p, uint16_t record_id, const VFunction *constructor,
+                     VExpr *args, uint8_t count) {
+    VRecord *record = &p->unit->records[record_id];
+    VType type = VT(TY_STRUCT_BASE + record_id);
+    VExpr value = vala_value(type, V_NONE);
+    if (record->is_class) {
+        VType size = VT(cf_ptr_size() == 4 ? TY_U32 : TY_U64);
+        VExpr sizes[] = {vala_value(size, vala_int(p, 1)), vala_value(size, vala_int(p, record->size))};
+        VBinding calloc_fn = {.path = "calloc", .symbol = "calloc", .result = VP(TY_VOID),
+                              .params = {size, size}, .count = 2};
+        value.wire = vala_call_binding(p, &calloc_fn, sizes, 2).wire;
+        uint32_t allocated = cf_new_label(vala_line(p));
+        vala_branch(p, OP_BRNZ, value.wire, allocated);
+        VBinding abort_fn = {.path = "abort", .symbol = "abort", .result = VT(TY_VOID)};
+        vala_call_binding(p, &abort_fn, NULL, 0);
+        vala_branch(p, OP_LABEL, V_NONE, allocated);
+        vala_node(p, OP_MEM_ST, 0, MEM_I64, value.wire, V_NONE, vala_int(p, 1), 0);
+    } else {
+        value.temporary_record = true;
+        value.wire = vala_stack(p, record->size, record->align);
+        copy_record(p, type, value.wire, V_NONE);
+    }
+    vala_initialize_fields(p, record_id, value.wire);
+    if (constructor) vala_call_function(p, constructor, value, args, count);
+    else if (count) cf_die(vala_line(p), "Vala: default constructor takes no arguments");
+    value.owned_reference = record->is_class;
+    return value;
+}
+
+static void emit_reference_helper(VParser *p, int id, const VRecord *record) {
+    IPCore *core = &g_cf.cores[id];
+    p->core = core;
+    core->start_node = g_cf.node_count;
+    uint16_t slot = vala_slot(p, VP(TY_VOID));
+    uint16_t address = read_slot(p, VP(TY_VOID), slot);
+    uint32_t end = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, address, end);
+    uint16_t refs = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_I64, address, V_NONE, V_NONE, 0);
+    refs = vala_op(p, record ? OP_SUB : OP_ADD, refs, vala_int(p, 1));
+    vala_node(p, OP_MEM_ST, 0, MEM_I64, address, V_NONE, refs, 0);
+    if (record) {
+        vala_branch(p, OP_BRNZ, refs, end);
+        for (uint32_t i = 0; i < record->field_count; i++) {
+            VField *field = &p->unit->fields[record->first_field + i];
+            if (!vala_is_class(p, field->type)) continue;
+            VExpr value = vala_member(field, address);
+            value.owned_reference = true;
+            vala_discard(p, value);
+        }
+        VExpr arg = vala_value(VP(TY_VOID), address);
+        VBinding free_fn = {.path = "free", .symbol = "free", .result = VT(TY_VOID),
+                            .params = {VP(TY_VOID)}, .count = 1};
+        vala_call_binding(p, &free_fn, &arg, 1);
+    }
+    vala_branch(p, OP_LABEL, V_NONE, end);
+    vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+    core->end_node = g_cf.node_count;
+}
+
+void vala_emit_reference_helpers(VParser *p) {
+    if (p->unit->retain_core >= 0) emit_reference_helper(p, p->unit->retain_core, NULL);
+    /* Releasing a record can discover a dependency on another record's release core. */
+    bool progress;
+    do {
+        progress = false;
+        for (uint16_t i = 0; i < p->unit->record_count; i++) {
+            VRecord *record = &p->unit->records[i];
+            if (record->release_core < 0 || g_cf.cores[record->release_core].end_node) continue;
+            emit_reference_helper(p, record->release_core, record);
+            progress = true;
+        }
+    } while (progress);
+}

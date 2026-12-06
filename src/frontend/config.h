@@ -1,0 +1,17 @@
+#ifndef CF_FRONTEND_CONFIG_H
+#define CF_FRONTEND_CONFIG_H
+
+#ifndef CF_FRONTEND_C
+#define CF_FRONTEND_C 1
+#endif
+#ifndef CF_FRONTEND_FAB
+#define CF_FRONTEND_FAB CF_FRONTEND_C
+#endif
+#ifndef CF_FRONTEND_VALA
+#define CF_FRONTEND_VALA 1
+#endif
+#ifndef CF_LEGACY_MICRO
+#define CF_LEGACY_MICRO CF_FRONTEND_C
+#endif
+
+#endif

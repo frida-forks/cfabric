@@ -55,7 +55,7 @@ KERNELS = [
     ("cs_sum_sq", ".cs", "385",
      "using System;\nclass Program {\n    static void Main() {\n        long acc = 0;\n        for (long i = 1; i <= 10; i++) acc += i * i;\n        Console.WriteLine(acc);\n    }\n}\n"),
     ("vala_sum_sq", ".vala", "385",
-     "void main() {\n    long acc = 0;\n    for (long i = 1; i <= 10; i++) acc += i * i;\n    stdout.printf(\"%lld\\n\", acc);\n}\n"),
+     "void main() {\n    int acc = 0;\n    for (int i = 1; i <= 10; i++) acc += i * i;\n    stdout.printf (\"%d\\n\", acc);\n}\n"),
 
     # 2. fib(15) = 610
     ("zig_fib", ".zig", "610",

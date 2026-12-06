@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Exercise the Vala frontend through JIT, native objects, and the shared backend."""
+import ctypes
+import os
+from pathlib import Path
+import platform
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+CFABRIC = ROOT / "cfabric"
+
+NUMERIC = r"""
+int square (int x) { return x * x; }
+int dot (int[] a, int[] b) {
+    var total = 0;
+    for (int i = 0; i < a.length; i++) total += a[i] * b[i];
+    return total;
+}
+int main (string[] args) {
+    // Neither a comment containing main( nor an earlier helper is an entry point.
+    int[] a = {1, 2, 3};
+    int[] b = new int[3];
+    b[0] = 4;
+    b[1] = 5;
+    b[2] = 6;
+    var decimal_value = 1.5;
+    var sum = 0;
+    foreach (var x in a) {
+        if (x == 2) continue;
+        sum += x;
+    }
+    stdout.printf ("%d %d %d %d %s\n", square (7), dot (a, b),
+                   (int) (decimal_value * 2), sum, args.length > 1 ? args[1] : "none");
+    return 0;
+}
+"""
+
+OBJECTS = r"""
+public struct Point {
+    public int x;
+    public int y;
+    public Point.diagonal (int i) { x = i; y = i; }
+    public void move (int distance) { x += distance; }
+    public int sum () { return x + y; }
+}
+public class Counter {
+    private int count = 2;
+    public Point position;
+    public Counter.at (Point p) { position = p; }
+    public void add (int n) { count += n; }
+    public int value () { return count + position.sum (); }
+}
+Counter create (Point p) { return new Counter.at (p); }
+void main () {
+    var p = Point.diagonal (7);
+    var q = p;
+    q.move (3);
+    var current = create (p);
+    var previous = current;
+    current = create (q);
+    for (int i = 0; i < 4; i++) {
+        var alias = previous;
+        if (i == 0) continue;
+        if (i == 3) break;
+        alias.add (1);
+    }
+    print ("%d %d %d %d\n", p.sum (), q.sum (), current.value (), previous.value ());
+}
+"""
+
+OPTIMIZED = """
+struct Point {
+    public int x;
+    public Point (int x) { this.x = x; }
+    public void move (int n) { x += n; }
+    public int value () { return x; }
+}
+int main () { var p = Point (40); p.move (2); return p.value (); }
+"""
+
+POSIX = r"""
+using Posix;
+
+[CCode (cname = "getpid", cheader_filename = "unistd.h")]
+extern int system_pid ();
+
+int main () {
+    write (STDOUT_FILENO, "posix\n", 6);
+    return system_pid () == getpid () ? 0 : 1;
+}
+"""
+
+GLIB = r"""
+int main () {
+    GLib.Environment.set_variable ("CFABRIC_VALA_TEST", "ok", true);
+    GLib.print ("%s:%d\n", GLib.Environment.get_variable ("CFABRIC_VALA_TEST"),
+                (int) (GLib.get_monotonic_time () > 0));
+    return 0;
+}
+"""
+
+INTEROP = r"""
+public struct Point {
+    public int x;
+    public int y;
+    public Point (int x, int y) { this.x = x; this.y = y; }
+    public int sum () { return x + y; }
+}
+extern void point_shift (ref Point p, int delta, out int before);
+
+int main () {
+    var point = Point (10, 4);
+    int before = 0;
+    point_shift (ref point, 7, out before);
+    print ("%d %d\n", before, point.sum ());
+    return 0;
+}
+"""
+
+C_INTEROP = """
+struct Point { int x, y; };
+void point_shift(struct Point *p, int delta, int *before) {
+    *before = p->x + p->y;
+    p->x += delta;
+}
+"""
+
+
+def run(*cmd, **kwargs):
+    return subprocess.run(cmd, text=True, capture_output=True, timeout=30, **kwargs)
+
+
+def expect(result, output="", code=0):
+    assert (result.returncode, result.stdout) == (code, output), (
+        f"{result.args}: rc={result.returncode} stdout={result.stdout!r}\n{result.stderr}"
+    )
+    assert "[cfabric IR error]" not in result.stderr, result.stderr
+
+
+def fixture(directory, filename, text):
+    path = directory / filename
+    path.write_text(text)
+    return path
+
+
+def test_library():
+    name = "libcfabric.dylib" if sys.platform == "darwin" else "libcfabric.so"
+    lib = ctypes.CDLL(str(ROOT / name))
+    for compile_source in (lib.cf_compile, lib.cf_compile_vala):
+        compile_source.argtypes = [ctypes.c_char_p]
+        compile_source.restype = ctypes.c_int
+    lib.cf_get_fn.argtypes = [ctypes.c_char_p]
+    lib.cf_get_fn.restype = ctypes.c_void_p
+    lib.cf_last_error.restype = ctypes.c_char_p
+
+    assert lib.cf_compile_vala(b"int broken () { return ; }") == -1
+    assert b"Vala:" in lib.cf_last_error()
+    assert lib.cf_compile_vala(b"public int square (int n) { return n * n; }") == 0
+    square = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)(lib.cf_get_fn(b"square"))
+    assert square(-7) == 49
+    if lib.cf_compile(b"int twice(int x) { return x * 2; }") == 0:
+        twice = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)(lib.cf_get_fn(b"twice"))
+        assert twice(21) == 42
+        assert lib.cf_compile_vala(b"int answer () { return 42; }") == 0
+        assert twice(20) == 40
+    else:
+        assert b"disabled at build time" in lib.cf_last_error()
+    assert square(-5) == 25
+
+
+def main():
+    enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
+    if enabled.returncode and "disabled at build time" in enabled.stderr:
+        print("  [SKIP] Vala frontend disabled")
+        return
+    expect(enabled)
+    with tempfile.TemporaryDirectory(prefix="cf-vala-") as tmp:
+        directory = Path(tmp)
+        numeric = fixture(directory, "numeric.vala", NUMERIC)
+        objects = fixture(directory, "objects.vala", OBJECTS)
+        optimized = fixture(directory, "optimized.vala", OPTIMIZED)
+        posix = fixture(directory, "posix.vala", POSIX)
+        expect(run(CFABRIC, numeric, "direct"), "49 32 3 4 direct\n")
+        expect(run(CFABRIC, "--lang=vala", "-e", NUMERIC), "49 32 3 4 none\n")
+        expect(run(CFABRIC, objects), "14 17 19 18\n")
+        expect(run(CFABRIC, "--link", posix), "posix\n")
+        alternate = fixture(directory, "posix.source", POSIX)
+        expect(run(CFABRIC, "--link", "--lang=vala", alternate), "posix\n")
+
+        netlist = run(CFABRIC, "--netlist", optimized)
+        expect(netlist, code=42)
+        assert "CORE_CALL" not in netlist.stderr and "stack=0B" in netlist.stderr, netlist.stderr
+        expect(run(CFABRIC, optimized, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
+
+        wasm = directory / "program.wasm"
+        expect(run(CFABRIC, "--wasm", "-o", wasm, optimized))
+        if shutil.which("node"):
+            js = (
+                "const fs = require('fs');"
+                "WebAssembly.instantiate(fs.readFileSync(process.argv[1])).then("
+                "  ({instance}) => process.exit(Number(instance.exports.main())));"
+            )
+            expect(run("node", "-e", js, wasm), code=42)
+
+        for source, diagnostic in (
+            ('using Unknown; void main () {}', "unknown namespace"),
+            ('class Demo : Object {} void main () {}', "inheritance"),
+            ('void main () { var x = 1.5; int y = x; }', "requires a cast"),
+            ('void main () { printf ("C only"); }', "unknown function"),
+        ):
+            result = run(CFABRIC, "--lang=vala", "-e", source)
+            assert result.returncode == 1 and diagnostic in result.stderr, result.stderr
+
+        hosted = platform.machine() in ("arm64", "aarch64")
+        if hosted:
+            exe = directory / "program"
+            expect(run(CFABRIC, "-o", exe, objects))
+            expect(run(exe), "14 17 19 18\n")
+            c_source = fixture(directory, "bridge.c", C_INTEROP)
+            c_object = directory / "bridge.o"
+            vala = fixture(directory, "interop.vala", INTEROP)
+            expect(run("cc", "-c", "-o", c_object, c_source))
+            expect(run(CFABRIC, "-o", exe, vala, c_object))
+            expect(run(exe), "14 21\n")
+            # With both frontends enabled, the in-process linker can compile each TU.
+            enabled = run(CFABRIC, "--lang=c", "--emit-only", "-e", "int main(void) { return 0; }")
+            if enabled.returncode == 0:
+                expect(run(CFABRIC, "--link", vala, c_source), "14 21\n")
+
+        if shutil.which("pkg-config") and run("pkg-config", "--exists", "glib-2.0").returncode == 0:
+            source = fixture(directory, "glib.vala", GLIB)
+            libdir = Path(run("pkg-config", "--variable=libdir", "glib-2.0").stdout.strip())
+            libname = "libglib-2.0.0.dylib" if sys.platform == "darwin" else "libglib-2.0.so.0"
+            env = {**os.environ, "CFABRIC_GLIB": str(libdir / libname)}
+            expect(run(CFABRIC, source, env=env), "ok:1\n")
+            helpers = [fixture(directory, f"unit{i}.vala", f"int unit{i} () {{ return {i}; }}")
+                       for i in range(3)]
+            expect(run(CFABRIC, "--link", "--jobs=2", source, *helpers, env=env), "ok:1\n")
+            if hosted:
+                flags = shlex.split(run("pkg-config", "--libs", "glib-2.0").stdout)
+                expect(run(CFABRIC, "-o", exe, *flags, source))
+                expect(run(exe), "ok:1\n")
+        else:
+            print("  [SKIP] GLib development package unavailable")
+    test_library()
+    print("PASS: direct Vala frontend, struct methods, class lifetimes, and native ABI")
+
+
+if __name__ == "__main__":
+    main()

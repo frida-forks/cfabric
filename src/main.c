@@ -12,10 +12,15 @@
  *   --bare-metal      Emit bootable bare-metal kernel (-o kernel.bin / kernel.elf)
  * ============================================================================ */
 #include "cfabric_ir.h"
-#include "micro/micro_common.h"
+#include "frontend/frontend.h"
 
-static MicroLang g_micro_lang = MICRO_LANG_AUTO;
+static CfLanguage g_language = CF_LANG_AUTO;
 static bool g_verilog_tb = false;
+
+static CfLanguage input_language(const char *path) {
+    if (g_language != CF_LANG_AUTO) return g_language;
+    return cf_frontend_detect((g_cf.cli_flags & CLI_INLINE_CODE) ? NULL : path);
+}
 #include "cfabric.h"
 
 #include <stdio.h>
@@ -103,6 +108,7 @@ static void print_usage(void) {
         "  --gpu-persistent-dump   Emit the persistent kernel form (testing)\n"
         "  --gpu-auto-loop         Rewrite simple counted loops as per-thread GPU work\n"
         "  --gpu-kernel=<name>     Emit only that kernel function (skip host main)\n"
+        "  --lang=<name>          Select frontend (default: detect from extension)\n"
         "  --version              Print the CFabric version and host ISA\n"
         "  --zbb                  RV64: use Zbb (cpop/ctz) instead of SWAR sequences\n"
         "  --density              Prefer compact encodings (Xtensa .n, RV64 RVC, x86 rel8/imm8)\n"
@@ -549,7 +555,7 @@ static pid_t start_link_input(const char *source, const char *object, bool paral
         fprintf(stderr, "%s\n", g_cf.last_err);
         _exit(1);
     }
-    cf_compile_pipeline(text);
+    cf_frontend_compile(input_language(source), text);
     _exit(write_hosted_object(object));
 }
 
@@ -620,7 +626,9 @@ static int link_native(char *const inputs[], int count, const char *output, bool
         if (link_option_has_arg(inputs[i])) { i++; continue; }
         if (inputs[i][0] == '-') continue;
         const char *suffix = strrchr(inputs[i], '.');
-        if (!suffix || (strcmp(suffix, ".c") != 0 && strcmp(suffix, ".i") != 0)) continue;
+        bool c_source = suffix && (!strcmp(suffix, ".c") || !strcmp(suffix, ".i"));
+        bool vala_source = !is_link_artifact(inputs[i]) && input_language(inputs[i]) == CF_LANG_VALA;
+        if (!c_source && !vala_source) continue;
         char path[PATH_MAX + 32];
         snprintf(path, sizeof(path), "%s/input-%d.o", temp_dir, i);
         char *object = strdup(path);
@@ -711,7 +719,7 @@ static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog
     }
 
     int emit_only = (g_cf.cli_flags & CLI_EMIT_ONLY) != 0;
-    if (cf_link_files((const char *const *)inputs, n_inputs,
+    if (cf_link_sources(g_language, (const char *const *)inputs, n_inputs,
                       (const char *const *)g_cf.inc_dirs, (int)g_cf.inc_dir_count,
                       defp, (int)n_def, emit_only) != 0) {
         if (g_cf.last_err[0]) fprintf(stderr, "%s\n", g_cf.last_err);
@@ -746,7 +754,6 @@ static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog
         return 1;
     }
 
-    int p_argc = 1 + (argc - prog_start);
     char *p_argv[64];
     int pi = 0;
     p_argv[pi++] = (char *)inputs[0];
@@ -754,7 +761,7 @@ static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog
     p_argv[pi] = NULL;
 
     int (*entry_fn)(int, char **) = (int (*)(int, char **))entry;
-    return entry_fn(p_argc, p_argv);
+    return entry_fn(pi, p_argv);
 }
 
 int main(int argc, char **argv) {
@@ -865,8 +872,8 @@ int main(int argc, char **argv) {
         }
         if (strcmp(a, "--emit-only") == 0)  { g_cf.cli_flags |= CLI_EMIT_ONLY;    continue; }
         if (strncmp(a, "--lang=", 7) == 0) {
-            g_micro_lang = micro_parse_lang_flag(a + 7);
-            if (g_micro_lang == MICRO_LANG_AUTO && strcmp(a + 7, "auto") != 0)
+            g_language = cf_frontend_parse(a + 7);
+            if (g_language == CF_LANG_AUTO && strcmp(a + 7, "auto") != 0)
                 cf_die(0, "unknown --lang=%s", a + 7);
             continue;
         }
@@ -1115,9 +1122,16 @@ int main(int argc, char **argv) {
             fprintf(stderr, "%s\n", g_cf.last_err);
             return 1;
         }
-        if (!cf_write_dependencies(stdout, source, input_arg, dependency_target))
-            cf_die(0, "cannot write dependencies");
-        return 0;
+#if CF_FRONTEND_C
+        if (input_language(input_arg) == CF_LANG_C) {
+            if (!cf_write_dependencies(stdout, source, input_arg, dependency_target))
+                cf_die(0, "cannot write dependencies");
+            return 0;
+        }
+#endif
+        (void)source;
+        (void)dependency_target;
+        cf_die(0, "-M requires the C frontend");
     }
     if (native_inputs) {
         if (link_mode || special_output || (g_cf.cli_flags & (CLI_HOSTED_OBJ | CLI_INLINE_CODE | CLI_EMIT_ONLY)) ||
@@ -1250,7 +1264,8 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    if (g_cf.cli_flags & CLI_GPU_AUTOLOOP) {
+    CfLanguage lang = input_language(input_arg);
+    if ((g_cf.cli_flags & CLI_GPU_AUTOLOOP) && lang == CF_LANG_C) {
         const char *rewritten = cf_gpu_autoloop(source);
         if (rewritten == source && g_cf.target_arch == ARCH_METAL)
             g_cf.cli_flags |= CLI_GPU_SERIAL_LOOP;
@@ -1262,19 +1277,12 @@ int main(int argc, char **argv) {
         memset(g_cf_pgo_core_counts, 0, sizeof(g_cf_pgo_core_counts));
         memset(g_cf_pgo_lbl_counts,  0, sizeof(g_cf_pgo_lbl_counts));
     }
-    MicroLang lang = (g_micro_lang != MICRO_LANG_AUTO) ? g_micro_lang : micro_detect_lang(input_arg);
-    if (lang == MICRO_LANG_FAB) {
-        extern void fab_compile_pipeline(const char *src);
-        fab_compile_pipeline(source);
-    } else if (lang != MICRO_LANG_C) {
-        micro_compile(lang, source);
-    } else {
-        cf_compile_pipeline(source);
-    }
+    cf_frontend_compile(lang, source);
     cf_set_par_threads(g_cf.par_threads);
 
-    if ((g_cf.cli_flags & CLI_DUMP_NETLIST) && !cf_batches_object_ir()) cf_netlist_dump(stderr, NULL);
-    if ((g_cf.cli_flags & CLI_HEATMAP) && !cf_batches_object_ir()) cf_dump_heatmap();
+    bool batched_object = g_cf.object_ir_batched;
+    if ((g_cf.cli_flags & CLI_DUMP_NETLIST) && !batched_object) cf_netlist_dump(stderr, NULL);
+    if ((g_cf.cli_flags & CLI_HEATMAP) && !batched_object) cf_dump_heatmap();
     if ((g_cf.cli_flags & CLI_DUMP_DISASM) && !(g_cf.cli_flags & CLI_VERILOG) &&
         g_cf.target_arch != ARCH_WASM) dump_disasm();
 
@@ -1424,7 +1432,6 @@ int main(int argc, char **argv) {
     }
 
     /* Build prog_argc / prog_argv for C main(int argc, char **argv) */
-    int    p_argc = 1 + (argc - prog_arg_start);
     char  *p_argv_buf[64];
     p_argv_buf[0] = (char *)input_arg;
     int pi = 1;
@@ -1439,7 +1446,7 @@ int main(int argc, char **argv) {
         init_fn();
     }
     int (*entry)(int, char **) = (int (*)(int, char **))(void *)(g_cf.jit_buf + g_cf.cores[g_cf.main_core_id].jit_offset);
-    int rc = entry(p_argc, p_argv_buf);
+    int rc = entry(pi, p_argv_buf);
     int64_t t1 = cf_now_ns();
     g_cf.exec_ns = t1 - t0;
     if (g_cf_pgo_gen_path[0]) cf_pgo_save(g_cf_pgo_gen_path);

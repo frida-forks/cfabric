@@ -485,6 +485,30 @@ void cf_add_include_dir(const char *dir) {
     g_cf.inc_dirs[g_cf.inc_dir_count++] = copy;
 }
 
+void cf_load_runtime_libraries(uint32_t libraries, int line) {
+    if (!(libraries & CF_RUNTIME_GLIB)) return;
+    static void *handle;
+    if (handle || (g_cf.cli_flags & (CLI_HOSTED | CLI_VERILOG | CLI_BARE_METAL)) ||
+        g_cf.target_arch != HOST_ARCH || g_cf.target_os != HOST_OS)
+        return;
+    const char *path = getenv("CFABRIC_GLIB");
+    if (path && *path) {
+        handle = dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
+        if (!handle) cf_die(line, "cannot load GLib from '%s': %s", path, dlerror());
+        return;
+    }
+#ifdef __APPLE__
+    const char *names[] = {"libglib-2.0.0.dylib", "/opt/homebrew/lib/libglib-2.0.0.dylib"};
+#else
+    const char *names[] = {"libglib-2.0.so.0", "libglib-2.0.so"};
+#endif
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
+        handle = dlopen(names[i], RTLD_LAZY | RTLD_GLOBAL);
+        if (handle) return;
+    }
+    cf_die(line, "GLib is required for this call; set CFABRIC_GLIB to its shared library");
+}
+
 static void *cf_resolve_internal(const char *name, int loud) {
     /* 0. Link mode: only the program's *own* symbols may bind at emit time.
      *

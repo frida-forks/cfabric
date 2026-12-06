@@ -1,0 +1,105 @@
+#include "frontend.h"
+#include "cfabric_ir.h"
+
+#if CF_FRONTEND_FAB
+#include "fab/fab.h"
+#endif
+
+#include <strings.h>
+
+typedef struct {
+    const char *name;
+    const char *extensions[4];
+    const char *aliases[4];
+} Language;
+
+static const Language languages[] = {
+    [CF_LANG_C]       = {"c",          {".c", ".h", ".i"}, {0}},
+    [CF_LANG_FAB]     = {"fab",        {".fab"}, {0}},
+    [CF_LANG_VALA]    = {"vala",       {".vala"}, {"microvala"}},
+    [CF_LANG_PYTHON]  = {"micropython", {".py"}, {"py", "python"}},
+    [CF_LANG_RUST]    = {"microrust",   {".rs"}, {"rs", "rust"}},
+    [CF_LANG_GO]      = {"microgo",     {".go"}, {"go"}},
+    [CF_LANG_JS]      = {"microjs",     {".js", ".ts"}, {"js", "ts"}},
+    [CF_LANG_JAVA]    = {"microjava",   {".java"}, {"java"}},
+    [CF_LANG_PHP]     = {"microphp",    {".php"}, {"php"}},
+    [CF_LANG_BASIC]   = {"microbasic",  {".bas"}, {"bas", "basic"}},
+    [CF_LANG_FORTH]   = {"microforth",  {".fs", ".fth", ".4th"}, {"forth"}},
+    [CF_LANG_JULIA]   = {"microjulia",  {".jl"}, {"jl", "julia"}},
+    [CF_LANG_LUA]     = {"microlua",    {".lua"}, {"lua"}},
+    [CF_LANG_R]       = {"micror",      {".r"}, {"r"}},
+    [CF_LANG_FORTRAN] = {"microfortran",{".f90", ".f"}, {"f90", "fortran"}},
+    [CF_LANG_PASCAL]  = {"micropascal", {".pas"}, {"pas", "pascal"}},
+    [CF_LANG_CPP]     = {"microcpp",    {".cpp", ".cc", ".cxx"}, {"cpp", "c++"}},
+    [CF_LANG_CSHARP]  = {"microcsharp", {".cs"}, {"cs", "csharp"}},
+    [CF_LANG_ZIG]     = {"microzig",    {".zig"}, {"zig"}},
+    [CF_LANG_NIM]     = {"micronim",    {".nim"}, {"nim"}},
+    [CF_LANG_MATLAB]  = {"micromatlab", {".m"}, {"m", "matlab"}},
+    [CF_LANG_CHAPEL]  = {"microchapel", {".chpl"}, {"chpl", "chapel"}},
+    [CF_LANG_ODIN]    = {"microodin",   {".odin"}, {"odin"}},
+    [CF_LANG_D]       = {"microd",      {".d"}, {"d", "dlang"}},
+    [CF_LANG_ADA]     = {"microada",    {".adb", ".ads"}, {"ada"}},
+    [CF_LANG_MOJO]    = {"micromojo",   {".mojo"}, {"mojo"}},
+    [CF_LANG_V]       = {"microv",      {".v"}, {"v", "vlang"}},
+};
+
+#define LANGUAGE_COUNT (sizeof(languages) / sizeof(*languages))
+
+bool cf_frontend_enabled(CfLanguage language) {
+    switch (language) {
+    case CF_LANG_AUTO: return true;
+    case CF_LANG_C: return CF_FRONTEND_C;
+    case CF_LANG_FAB: return CF_FRONTEND_FAB;
+    case CF_LANG_VALA: return CF_FRONTEND_VALA;
+    default: return CF_LEGACY_MICRO && (unsigned)language < LANGUAGE_COUNT;
+    }
+}
+
+CfLanguage cf_frontend_detect(const char *path) {
+    const char *suffix = path ? strrchr(path, '.') : NULL;
+    if (suffix) {
+        for (size_t i = 1; i < LANGUAGE_COUNT; i++) {
+            for (size_t j = 0; languages[i].extensions[j]; j++)
+                if (!strcasecmp(suffix, languages[i].extensions[j])) return (CfLanguage)i;
+        }
+    }
+    return CF_FRONTEND_C ? CF_LANG_C : CF_LANG_VALA;
+}
+
+CfLanguage cf_frontend_parse(const char *name) {
+    for (size_t i = 1; i < LANGUAGE_COUNT; i++) {
+        if (!strcmp(name, languages[i].name)) return (CfLanguage)i;
+        for (size_t j = 0; languages[i].aliases[j]; j++)
+            if (!strcmp(name, languages[i].aliases[j])) return (CfLanguage)i;
+    }
+    return CF_LANG_AUTO;
+}
+
+const char *cf_frontend_name(CfLanguage language) {
+    return language > CF_LANG_AUTO && (unsigned)language < LANGUAGE_COUNT ?
+        languages[language].name : "auto";
+}
+
+void cf_frontend_compile(CfLanguage language, const char *source) {
+    if (language == CF_LANG_AUTO) language = cf_frontend_detect(NULL);
+    if (!cf_frontend_enabled(language))
+        cf_die(0, "frontend '%s' was disabled at build time", cf_frontend_name(language));
+    switch (language) {
+#if CF_FRONTEND_C
+    case CF_LANG_C: cf_compile_pipeline(source); return;
+#endif
+#if CF_FRONTEND_FAB
+    case CF_LANG_FAB: fab_compile_pipeline(source); return;
+#endif
+#if CF_FRONTEND_VALA
+    case CF_LANG_VALA: vala_compile_pipeline(source); return;
+#endif
+    default:
+#if CF_LEGACY_MICRO
+        micro_compile(language, source);
+#else
+        cf_die(0, "no frontend for '%s'", cf_frontend_name(language));
+#endif
+        return;
+    }
+}
