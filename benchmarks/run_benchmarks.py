@@ -159,8 +159,8 @@ def main():
     results["startup_ms"] = startup_ms
     print(f"[STARTUP] cfabric: {startup_ms} ms")
 
-    compilers = [("cfabric_O0", [CFABRIC, "--exe", "-O0"]),
-                 ("cfabric_O2", [CFABRIC, "--exe", "-O2"])]
+    compilers = [("cfabric_O0", [CFABRIC, "--stats", "--exe", "-O0"]),
+                 ("cfabric_O2", [CFABRIC, "--stats", "--exe", "-O2"])]
     if shutil.which("clang"):
         compilers.append(("clang_O2", ["clang", "-O2"]))
     if shutil.which("gcc"):
@@ -178,19 +178,25 @@ def main():
             ref_out = None
             for cname, base_cmd in compilers:
                 bin_path = os.path.join(tmp, f"{wname}_{cname}")
-                compile_ms, _ = time_cmd(base_cmd + [src, "-o", bin_path], runs=3)
+                compile_ms, comp_res = time_cmd(base_cmd + [src, "-o", bin_path], runs=3)
                 exec_ms, run_res = time_cmd([bin_path], runs=3)
                 size_bytes = os.path.getsize(bin_path)
                 if ref_out is None:
                     ref_out = run_res.stdout
                 elif run_res.stdout != ref_out:
                     raise AssertionError(f"Output mismatch for {wname} on {cname}: {run_res.stdout!r} != {ref_out!r}")
-                wres[cname] = {
+                entry = {
                     "compile_ms": compile_ms,
                     "exec_ms": exec_ms,
                     "exe_bytes": size_bytes,
                 }
-                print(f"[{wname}] {cname:10s}: compile={compile_ms:6.2f} ms | exec={exec_ms:6.2f} ms | size={size_bytes} B")
+                if cname.startswith("cfabric"):
+                    m = re.search(r"compile=([\d.]+)\s*us", comp_res.stderr or comp_res.stdout or "")
+                    if m:
+                        entry["internal_compile_ms"] = round(float(m.group(1)) / 1000.0, 3)
+                wres[cname] = entry
+                ic_str = f" (internal={entry['internal_compile_ms']:.2f} ms)" if "internal_compile_ms" in entry else ""
+                print(f"[{wname}] {cname:10s}: compile={compile_ms:6.2f} ms{ic_str} | exec={exec_ms:6.2f} ms | size={size_bytes} B")
             results["workloads"][wname] = wres
 
         # 3. Verilog generation benchmarks

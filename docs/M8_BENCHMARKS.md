@@ -15,20 +15,25 @@
 - `cfabric -e "int main(void){return 0;}"`: **8.903 ms**
 
 ### Compilation Time, Execution Time & Executable Size
-| Workload | Compiler | Compile (ms) | Exec (ms) | Exe Size (B) |
-| :--- | :--- | ---: | ---: | ---: |
-| `loop_licm_dsp` | `cfabric -O0` | 79.86 | 19.66 | 33432 |
-| `loop_licm_dsp` | `cfabric -O2` | 78.27 | 13.42 | 33432 |
-| `loop_licm_dsp` | `clang -O2` | 114.44 | 9.69 | 33448 |
-| `loop_licm_dsp` | `gcc -O2` | 121.26 | 11.66 | 33448 |
-| `prime_sieve` | `cfabric -O0` | 74.34 | 8.28 | 33432 |
-| `prime_sieve` | `cfabric -O2` | 76.13 | 4.78 | 33432 |
-| `prime_sieve` | `clang -O2` | 121.12 | 23.76 | 33512 |
-| `prime_sieve` | `gcc -O2` | 126.65 | 9.24 | 33504 |
-| `matrix_mul_int` | `cfabric -O0` | 73.02 | 8.59 | 33432 |
-| `matrix_mul_int` | `cfabric -O2` | 96.28 | 5.27 | 33432 |
-| `matrix_mul_int` | `clang -O2` | 130.72 | 8.59 | 33512 |
-| `matrix_mul_int` | `gcc -O2` | 163.94 | 8.21 | 33512 |
+> **Note on Compile Time**: CFabric's internal compiler (`--stats` `compile=`) runs in **0.34–0.41 ms (340–410 µs)**. The ~63–65 ms end-to-end `--exe` wall-clock time is dominated by macOS `ld` / `codesign` and process-spawn overhead.
+
+| Workload | Compiler | End-to-End (ms) | Internal (ms) | Exec (ms) | Exe Size (B) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `loop_licm_dsp` | `cfabric -O0` | 63.55 | 0.34 | 13.76 | 33432 |
+| `loop_licm_dsp` | `cfabric -O2` | 63.17 | 0.35 | 12.34 | 33432 |
+| `loop_licm_dsp` | `clang -O2` | 85.06 | — | 5.85 | 33448 |
+| `loop_licm_dsp` | `gcc -O2` | 92.70 | — | 5.42 | 33448 |
+| `loop_licm_dsp` | `tcc` | 39.65 | — | 25.77 | 34688 |
+| `prime_sieve` | `cfabric -O0` | 65.23 | 0.41 | 4.32 | 33432 |
+| `prime_sieve` | `cfabric -O2` | 65.24 | 0.40 | 4.26 | 33432 |
+| `prime_sieve` | `clang -O2` | 91.12 | — | 4.19 | 33512 |
+| `prime_sieve` | `gcc -O2` | 98.85 | — | 4.18 | 33504 |
+| `prime_sieve` | `tcc` | 39.01 | — | 7.80 | 34720 |
+| `matrix_mul_int` | `cfabric -O0` | 63.62 | 0.40 | 4.24 | 33432 |
+| `matrix_mul_int` | `cfabric -O2` | 64.22 | 0.41 | 4.73 | 33432 |
+| `matrix_mul_int` | `clang -O2` | 96.24 | — | 3.89 | 33512 |
+| `matrix_mul_int` | `gcc -O2` | 104.75 | — | 4.69 | 33512 |
+| `matrix_mul_int` | `tcc` | 42.10 | — | 9.03 | 34752 |
 
 ### Verilog Generation
 | Kernel | Gen Time (ms) | Size (B) | Lines | FPGA Synthesis (`yosys`) |
