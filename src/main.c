@@ -12,7 +12,7 @@
  *   --bare-metal      Emit bootable bare-metal kernel (-o kernel.bin / kernel.elf)
  * ============================================================================ */
 #include "cfabric_ir.h"
-#include "micro_common.h"
+#include "micro/micro_common.h"
 
 static MicroLang g_micro_lang = MICRO_LANG_AUTO;
 static bool g_verilog_tb = false;
