@@ -4039,6 +4039,166 @@ static void emit_simd_tail_loop(uint32_t body_pos, LocalVar *iv_loc,
     emit_label(lbl_end);
 }
 
+/* --- V8: 16B/iter SIMD masked blit ----------------------------------------
+ *   *dst = *src ? *src : *dst;   (or  ? mask :)
+ *   src += ss;  dst += sd;
+ * Both pointers walk with runtime steps; the vector body runs only while the
+ * steps are exactly +1 (hflip's -1 falls back to the scalar tail) and while
+ * dst does not overlap src from above.  The ternary becomes a lane mask:
+ *   m = (src == 0) per byte,  out = m ? dst : src   (or  m ? dst : maskvec)
+ * which is VCEQ + a couple of bitwise selects. */
+static bool blit_tok(uint32_t *p, uint32_t end, uint16_t kind) {
+    if (*p >= end || g_cf.tokens[*p].kind != kind) return false;
+    (*p)++;
+    return true;
+}
+static bool blit_ident(uint32_t *p, uint32_t end, CfStr *out) {
+    if (*p >= end || g_cf.tokens[*p].kind != TOK_IDENT) return false;
+    *out = tok_name(&g_cf.tokens[*p]);
+    (*p)++;
+    return true;
+}
+
+static bool try_synth_simd_blit(uint32_t in_s, uint32_t in_e, uint32_t body_pos,
+                               LocalVar *iv_loc,
+                               bool bound_is_const, int64_t bound_c, LocalVar *bound_loc) {
+    if (g_cf.cli_flags & CLI_VERILOG) return false;
+    if (g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64) return false;
+    if (g_cf.target_arch == ARCH_X64 && (g_cf.cli_flags & CLI_BARE_METAL)) return false;
+    if (s_cur_core->num_locals + 10 >= MAX_LOCALS) return false;
+    if (g_cf.node_count + 1024 >= MAX_NODES) return false;
+
+    uint32_t p = in_s;
+    CfStr pd_name, ps_name, val_name = {0}, ss_name, sd_name;
+    bool mask_mode = false;
+
+    if (!blit_tok(&p, in_e, TOK_STAR) || !blit_ident(&p, in_e, &pd_name) ||
+        !blit_tok(&p, in_e, TOK_ASSIGN) || !blit_tok(&p, in_e, TOK_STAR) ||
+        !blit_ident(&p, in_e, &ps_name) || !blit_tok(&p, in_e, TOK_QUEST))
+        return false;
+    if (p < in_e && g_cf.tokens[p].kind == TOK_STAR) {
+        /* *src ? *src : *dst */
+        CfStr again;
+        p++;
+        if (!blit_ident(&p, in_e, &again) || !cf_str_eq(again, ps_name)) return false;
+    } else {
+        /* *src ? mask : *dst */
+        if (!blit_ident(&p, in_e, &val_name)) return false;
+        mask_mode = true;
+    }
+    CfStr pd_again;
+    if (!blit_tok(&p, in_e, TOK_COLON) || !blit_tok(&p, in_e, TOK_STAR) ||
+        !blit_ident(&p, in_e, &pd_again) || !cf_str_eq(pd_again, pd_name) ||
+        !blit_tok(&p, in_e, TOK_SEMI))
+        return false;
+
+    CfStr ps_again;
+    if (!blit_ident(&p, in_e, &ps_again) || !cf_str_eq(ps_again, ps_name) ||
+        !blit_tok(&p, in_e, TOK_PLUSEQ) || !blit_ident(&p, in_e, &ss_name) ||
+        !blit_tok(&p, in_e, TOK_SEMI))
+        return false;
+    CfStr pd_again2;
+    if (!blit_ident(&p, in_e, &pd_again2) || !cf_str_eq(pd_again2, pd_name) ||
+        !blit_tok(&p, in_e, TOK_PLUSEQ) || !blit_ident(&p, in_e, &sd_name) ||
+        !blit_tok(&p, in_e, TOK_SEMI))
+        return false;
+    if (p != in_e) return false;
+
+    SimdArr dst, src;
+    if (!resolve_simd_arr(pd_name, iv_loc, bound_loc, &dst) ||
+        !resolve_simd_arr(ps_name, iv_loc, bound_loc, &src))
+        return false;
+    if (dst.is_glob || src.is_glob || dst.on_stack || src.on_stack) return false;
+    if (dst.vec_kind != VEC_I8x16 || src.vec_kind != VEC_I8x16) return false;
+
+    int ssi = cf_synth_find_local(ss_name), sdi = cf_synth_find_local(sd_name);
+    if (ssi < 0 || sdi < 0) return false;
+    LocalVar *ssl = &s_locals[ssi], *sdl = &s_locals[sdi];
+    if (ssl->on_stack || ssl->type.ptr_depth != 0 || ssl->type.is_array) return false;
+    if (sdl->on_stack || sdl->type.ptr_depth != 0 || sdl->type.is_array) return false;
+
+    uint16_t mask_slot = 0;
+    if (mask_mode) {
+        int mi = cf_synth_find_local(val_name);
+        if (mi < 0) return false;
+        LocalVar *ml = &s_locals[mi];
+        if (ml->on_stack || ml->type.ptr_depth != 0 || ml->type.is_array) return false;
+        mask_slot = ml->slot;
+    }
+
+    int cur_end = alloc_temp_int_slot();
+    int vec_slot = mask_mode ? alloc_temp_vec_slot() : 0;
+    uint32_t lbl_vec = alloc_label(), lbl_rem_check = alloc_label(), lbl_end = alloc_label();
+
+    flush_dirty_flops();
+
+    uint16_t bw0 = bound_is_const ? emit_const_int(bound_c) : read_flop(bound_loc->slot);
+    uint16_t k15 = emit_const_int(15);
+    uint16_t lim = emit_node(OP_SUB, FLAG_PURE, 0, bw0, k15, WIRE_NONE, 0);
+    emit_node(OP_FFLOP_WR, 0, 0, lim, WIRE_NONE, WIRE_NONE, (int32_t)cur_end);
+    if (mask_mode) {
+        uint16_t mw = read_flop(mask_slot);
+        uint16_t mv = emit_node(OP_VSPLAT, FLAG_PURE | FLAG_FLOAT, VEC_I8x16,
+                                mw, WIRE_NONE, WIRE_NONE, 0);
+        emit_node(OP_FFLOP_WR, FLAG_FLOAT, 0, mv, WIRE_NONE, WIRE_NONE, (int32_t)vec_slot);
+    }
+
+    /* Steps must be exactly +1: the vector body walks forward by 16. */
+    uint16_t ss = read_flop(ssl->slot);
+    uint16_t sd = read_flop(sdl->slot);
+    uint16_t k1 = emit_const_int(1);
+    uint16_t cs = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE, ss, k1, WIRE_NONE, 0);
+    uint16_t cd = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE, sd, k1, WIRE_NONE, 0);
+    uint16_t bad = emit_node(OP_OR, FLAG_PURE | FLAG_BOOL, 0, cs, cd, WIRE_NONE, 0);
+    flush_dirty_flops();
+    emit_node(OP_BRNZ, 0, 0, bad, WIRE_NONE, WIRE_NONE, (int32_t)lbl_rem_check);
+
+    emit_simd_alias_guard(read_flop(dst.id), read_flop(src.id), 16, lbl_rem_check);
+
+    uint16_t iv0 = read_flop(iv_loc->slot);
+    uint16_t c0 = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, iv0, lim, WIRE_NONE, 0);
+    flush_dirty_flops();
+    emit_node(OP_BRZ, 0, 0, c0, WIRE_NONE, WIRE_NONE, (int32_t)lbl_rem_check);
+
+    flush_and_invalidate_flops();
+    emit_label(lbl_vec);
+    {
+        uint16_t sp = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)src.id);
+        uint16_t dp = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)dst.id);
+        uint16_t vs = emit_node(OP_VLOAD, FLAG_PURE | FLAG_FLOAT, VEC_I8x16, sp, WIRE_NONE, WIRE_NONE, 0);
+        uint16_t vd = emit_node(OP_VLOAD, FLAG_PURE | FLAG_FLOAT, VEC_I8x16, dp, WIRE_NONE, WIRE_NONE, 0);
+        uint16_t m  = emit_node(OP_VCMPEQZ, FLAG_PURE | FLAG_FLOAT, VEC_I8x16, vs, WIRE_NONE, WIRE_NONE, 0);
+        uint16_t sel;
+        if (mask_mode) {
+            uint16_t mv = emit_node(OP_FFLOP_RD, FLAG_PURE | FLAG_FLOAT, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)vec_slot);
+            uint16_t t0 = emit_node(OP_VBIT, FLAG_PURE | FLAG_FLOAT, 2, vd, mv, WIRE_NONE, 0);
+            uint16_t t1 = emit_node(OP_VBIT, FLAG_PURE | FLAG_FLOAT, 0, t0, m, WIRE_NONE, 0);
+            sel = emit_node(OP_VBIT, FLAG_PURE | FLAG_FLOAT, 2, mv, t1, WIRE_NONE, 0);
+        } else {
+            uint16_t t0 = emit_node(OP_VBIT, FLAG_PURE | FLAG_FLOAT, 0, m, vd, WIRE_NONE, 0);
+            sel = emit_node(OP_VBIT, FLAG_PURE | FLAG_FLOAT, 1, vs, t0, WIRE_NONE, 0);
+        }
+        emit_node(OP_VSTORE, 0, VEC_I8x16, dp, WIRE_NONE, sel, 0);
+
+        uint16_t k16 = emit_const_int(16);
+        uint16_t nsp = emit_node(OP_ADD, FLAG_PURE, 0, sp, k16, WIRE_NONE, 0);
+        uint16_t ndp = emit_node(OP_ADD, FLAG_PURE, 0, dp, k16, WIRE_NONE, 0);
+        emit_node(OP_FFLOP_WR, 0, 0, nsp, WIRE_NONE, WIRE_NONE, (int32_t)src.id);
+        emit_node(OP_FFLOP_WR, 0, 0, ndp, WIRE_NONE, WIRE_NONE, (int32_t)dst.id);
+
+        uint16_t ivr = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)iv_loc->slot);
+        uint16_t niv = emit_node(OP_ADD, FLAG_PURE, 0, ivr, k16, WIRE_NONE, 0);
+        emit_node(OP_FFLOP_WR, 0, 0, niv, WIRE_NONE, WIRE_NONE, (int32_t)iv_loc->slot);
+        uint16_t ep = emit_node(OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)cur_end);
+        uint16_t cmp = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, niv, ep, WIRE_NONE, 0);
+        emit_node(OP_BRNZ, 0, 0, cmp, WIRE_NONE, WIRE_NONE, (int32_t)lbl_vec);
+    }
+    flush_and_invalidate_flops();
+    emit_simd_tail_loop(body_pos, iv_loc, bound_is_const, bound_c, bound_loc,
+                        lbl_rem_check, lbl_end);
+    return true;
+}
+
 static bool tok_is_arr_iv(uint32_t pos, CfStr iv_name, CfStr *out_name) {
     if (g_cf.tokens[pos].kind != TOK_IDENT ||
         g_cf.tokens[pos + 1].kind != TOK_LBRACK ||
@@ -6679,9 +6839,11 @@ static void synth_stmt_value(ExprVal *value) {
         uint32_t body_end = (body_pos > step_end) ? skip_for_body_stmt(body_pos) : 0;
 
         /* Pattern-match counted loop: iv < bound ; (iv++ | ++iv | iv += step) */
+        uint16_t cond_kind = (cond_end - cond_pos == 3) ? g_cf.tokens[cond_pos + 1].kind : 0;
+        bool cond_ne = (cond_kind == TOK_NE);
         if (body_end > body_pos && cond_end - cond_pos == 3 &&
             g_cf.tokens[cond_pos].kind == TOK_IDENT &&
-            g_cf.tokens[cond_pos + 1].kind == TOK_LT &&
+            (cond_kind == TOK_LT || cond_ne) &&
             s_cur_core->num_locals + 4 < MAX_LOCALS &&
             g_cf.node_count + 1024 < MAX_NODES) {
             CfStr iv_name = tok_name(&g_cf.tokens[cond_pos]);
@@ -6740,7 +6902,7 @@ static void synth_stmt_value(ExprVal *value) {
             uint32_t body_len = body_end - body_pos;
 
             /* Record parallelizability for the generic path (after the fast paths). */
-            par_eligible = !has_jump && is_unroll_int_var(iv_loc) && const_init_match &&
+            par_eligible = !cond_ne && !has_jump && is_unroll_int_var(iv_loc) && const_init_match &&
                            step_is_const && step_c > 0 &&
                            (bound_is_const || bound_is_var) &&
                            !ident_modified_in_tokens(body_pos, body_end, iv_name);
@@ -6754,13 +6916,41 @@ static void synth_stmt_value(ExprVal *value) {
                 par_iv_name = iv_name;
             }
 
+            /* Masked blit (V8): a ternary byte select inside a pointer-walk
+             * loop.  Its body is too branchy for the templates below, so it
+             * gets its own matcher first.  The ternary's ':' trips the
+             * has_jump label heuristic, and the exact body match below is a
+             * stronger check than that heuristic anyway. */
+            bool iv_ok_blit = is_unroll_int_var(iv_loc) && !has_nested &&
+                              !ident_modified_in_tokens(body_pos, body_end, iv_name) &&
+                              (!bound_is_var || !ident_modified_in_tokens(body_pos, body_end, bound_name)) &&
+                              (!step_is_var  || !ident_modified_in_tokens(body_pos, body_end, step_name));
+            if (has_branch && !has_ctrl && !has_call && !has_decl &&
+                iv_ok_blit && step_is_const && step_c == 1 && const_init_match &&
+                (!cond_ne || init_c0 == 0) &&
+                (bound_is_const || bound_is_var)) {
+                uint32_t in_s = body_pos, in_e = body_end;
+                if (in_e >= in_s + 2 &&
+                    g_cf.tokens[in_s].kind == TOK_LBRACE &&
+                    g_cf.tokens[in_e - 1].kind == TOK_RBRACE) {
+                    in_s++;
+                    in_e--;
+                }
+                if (try_synth_simd_blit(in_s, in_e, body_pos, iv_loc,
+                                        bound_is_const, bound_c, bound_loc)) {
+                    cf_token_pos = body_end;
+                    s_local_count = prev_locals;
+                    return;
+                }
+            }
+
             /* SIMD before unroll.  Both paths are profitable, but unrolling
              * destroys the loop the vectorizer needs, and one 2-lane iteration
              * is cheaper than the equivalent unrolled scalar bodies.  Without
              * this ordering a 3-trip integrator loop - the shape that dominates
              * N-body kernels - is always unrolled and never vectorised. */
             /* 34 covers a braced two-statement FP pair body (2x16 + braces). */
-            if (iv_ok && !has_branch && !has_ctrl && !has_call && !has_decl &&
+            if (iv_ok && !cond_ne && !has_branch && !has_ctrl && !has_call && !has_decl &&
                 body_len <= 34 && (bound_is_const || bound_is_var) &&
                 step_is_const && step_c == 1) {
                 uint32_t in_s = body_pos, in_e = body_end;
@@ -6782,7 +6972,7 @@ static void synth_stmt_value(ExprVal *value) {
              * within size budget, or tiny 1..4-trip call-free nested loops like 3x3/3-body). */
             bool iv_ok_nested = is_unroll_int_var(iv_loc) && !has_jump &&
                                 !ident_modified_in_tokens(body_pos, body_end, iv_name);
-            if ((iv_ok || (iv_ok_nested && has_nested)) &&
+            if (!cond_ne && (iv_ok || (iv_ok_nested && has_nested)) &&
                 const_init_match && bound_is_const && step_is_const && step_c > 0 &&
                 bound_c > init_c0 && body_len <= 160) {
                 int64_t trips = (bound_c - init_c0 + step_c - 1) / step_c;

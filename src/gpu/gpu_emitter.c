@@ -103,7 +103,7 @@ static const char *ptx_type(uint16_t wire) {
 }
 static bool is_vec_producer(uint8_t op) {
     return op == OP_VLOAD || op == OP_VSPLAT || op == OP_VADD || op == OP_VSUB ||
-           op == OP_VMUL || op == OP_VFMA || op == OP_VBIT;
+           op == OP_VMUL || op == OP_VFMA || op == OP_VBIT || op == OP_VCMPEQZ;
 }
 static bool is_vec_wire(uint16_t wire) {
     const Node *n = &g_cf.nodes[wire];
@@ -951,6 +951,11 @@ static void emit_node(uint32_t idx, const Node *n, const char *core) {
                       n->op == OP_VMUL ? 2u : n->op == OP_VFMA ? 3u : 4u;
         gpu_printf("  r%u = cf_vop(%u, %u, r%u, %s, %s);\n", idx,
                    (unsigned)n->aux, op, (unsigned)n->in0, bb, cc);
+        return;
+    }
+    case OP_VCMPEQZ: {
+        /* Only the CPU SIMD blit template emits this; no GPU lowering yet. */
+        reject(n->op, idx, core, n);
         return;
     }
     case OP_VHSUM: {

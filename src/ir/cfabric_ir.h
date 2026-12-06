@@ -458,6 +458,7 @@ enum NetOp {
     OP_VBIT,          /* 128-bit bitwise: aux=0:AND, 1:OR, 2:XOR */
     OP_VMIN,          /* 128-bit lane min (aux=VEC_I32x4/VEC_F32x4/VEC_F64x2) */
     OP_VMAX,          /* 128-bit lane max (aux=VEC_I32x4/VEC_F32x4/VEC_F64x2) */
+    OP_VCMPEQZ,       /* 128-bit lane compare against zero -> all-ones mask (aux=VEC_*) */
     OP_VHSUM,         /* horizontal sum of 128-bit in0 (aux=VEC_*) -> scalar */
     /* Bare-Metal MMIO & CPU Intrinsics */
     OP_PEEK8,

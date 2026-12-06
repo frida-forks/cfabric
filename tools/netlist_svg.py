@@ -63,7 +63,7 @@ CATEGORIES = [
       "FMIN", "FMAX", "FCMP", "ITOF", "UTOF", "FTOI", "FTOU", "F32_TO_F64",
       "F64_TO_F32"}),
     ("S", "128-bit SIMD", "#777777",
-     {"VSPLAT", "VADD", "VSUB", "VMUL", "VFMA", "VBIT", "VHSUM"}),
+     {"VSPLAT", "VADD", "VSUB", "VMUL", "VFMA", "VBIT", "VCMPEQZ", "VHSUM"}),
     ("B", "bare-metal MMIO", "#555555",
      {"PEEK8", "PEEK32", "PEEK64", "POKE8", "POKE32", "POKE64", "INB", "OUTB",
       "OUTW", "TIMER_TICKS", "TIMER_FREQ", "WFI", "POWEROFF"}),

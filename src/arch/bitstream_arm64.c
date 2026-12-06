@@ -375,7 +375,7 @@ static void a_frame_mem_q(uint32_t op, uint32_t reg, uint32_t off, uint32_t outg
 static bool arm_op_is_vec(uint8_t op) {
     return op == OP_VLOAD || op == OP_VSPLAT || op == OP_VADD || op == OP_VSUB ||
            op == OP_VMUL || op == OP_VFMA || op == OP_VBIT || op == OP_VMIN ||
-           op == OP_VMAX;
+           op == OP_VMAX || op == OP_VCMPEQZ;
 }
 
 static void a_frame_mem(uint32_t op, uint32_t reg, uint32_t off, uint32_t outgoing) {
@@ -2970,6 +2970,13 @@ static void emit_one_core_arm64(IPCore *core) {
             uint32_t vd = dst_fp_reg(n, 0);
             uint32_t opc = (n->aux == 0) ? 0x4E201C00u : (n->aux == 1 ? 0x4EA01C00u : 0x6E201C00u);
             emit32(opc | (vm << 16) | (vn << 5) | vd);
+            store_fp_dst(n, vd);
+            break;
+        }
+        case OP_VCMPEQZ: {
+            uint32_t vn = load_fp_op(n->in0, 0);
+            uint32_t vd = dst_fp_reg(n, 0);
+            emit32(0x4E209800u | (vn << 5) | vd); /* cmeq vd.16b, vn.16b, #0 */
             store_fp_dst(n, vd);
             break;
         }

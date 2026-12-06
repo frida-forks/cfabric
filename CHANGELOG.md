@@ -45,10 +45,20 @@ All notable changes to CFabric are recorded here. The format follows
   wider store at the same address by re-extending it to the load's own
   signedness.
 
-- Punity 2D+DSP benchmark: **1.39x -> 1.32x vs Clang -O3** (18.65 vs 14.14 ms);
-  corpus geometric mean 0.908x (0.912x before, within run-to-run noise).
+- **16-byte masked-blit SIMD template (`src/frontend/c/c_synth.c`,
+  `OP_VCMPEQZ`)**. The byte-wise conditional blit
+  `*dst = *src ? *src : *dst; src += ss; dst += sd;` (and the constant-colour
+  `? mask :` form) now runs 16 bytes per iteration when both pointer steps are
+  exactly +1 and the destination does not overlap the source from above;
+  otherwise a runtime guard falls back to the scalar loop. The ternary becomes
+  a lane mask from the new `OP_VCMPEQZ` (NEON `cmeq.16b`, SSE2 `pcmpeqb`) fed
+  to the existing bitwise vector selects. The counted-loop matcher also accepts
+  `!=` loop conditions now, and hflip's -1 source step stays scalar.
+
+- Punity 2D+DSP benchmark: **1.39x -> 0.77x vs Clang -O3** (10.81 vs 14.00 ms,
+  faster than Clang); corpus geometric mean 0.881x (0.908x before).
   Verified with
-  `tests/run_tests.py` (native and wasm, 38/38), the IR invariant and
+  `tests/run_tests.py` (native and wasm), the IR invariant and
   optimisation A/B suites, and `tools/run_suites.py`.
 
 ### Added

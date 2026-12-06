@@ -2083,6 +2083,19 @@ static void emit_one_core_x64(IPCore *core) {
             store_xvec(n, xd);
             break;
         }
+        case OP_VCMPEQZ: {
+            int xn = load_xvec(n->in0, 0);
+            int xd = dst_xfp(n, 0);
+            if (xd == xn) {
+                int t = (xd == 0) ? 1 : 0;
+                x_movsd_rr(t, xn, false);
+                xn = t;
+            }
+            eb(0x66); rex(false, xd, 0, xd); eb(0x0F); eb(0xEF); modrm_rr(xd, xd); /* pxor xd, xd */
+            eb(0x66); rex(false, xd, 0, xn); eb(0x0F); eb(0x74); modrm_rr(xd, xn); /* pcmpeqb xd, xn */
+            store_xvec(n, xd);
+            break;
+        }
         case OP_VHSUM: {
             int xn = load_xvec(n->in0, 0);
             if (n->aux == VEC_F64x2) {
