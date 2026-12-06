@@ -33,6 +33,9 @@ literal or immediate length can use a stack buffer when its binding is
 stable. Dynamically allocated local arrays own their storage, and assigning
 an existing array to another owning variable copies its elements.
 Vala-defined functions can return an owning scalar array with its length.
+Owning arrays accept `+=` to append an element. Slices such as
+`array[start:end]` can borrow the original storage or copy it into an
+owning variable.
 
 Enums support scoped member names, explicit values, casts to and from
 integers, and comparisons between values of the same type. A `[Flags]`

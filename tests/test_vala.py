@@ -76,6 +76,17 @@ int main () {
 }
 """
 
+ARRAY_SLICES = """
+int main () {
+    int[] a = {1, 2, 3, 4};
+    var copy = a[:2];
+    copy[1] = 15;
+    unowned int[] view = a[1:];
+    view[0] = 22;
+    return copy[1] + a[1] + copy.length + view.length;
+}
+"""
+
 STRING_FORMAT = r"""
 class Message {
     public string text = "start";
@@ -600,6 +611,8 @@ def main():
         expect(run(*posix_cli, arrays), code=42)
         append = fixture(directory, "array_append.vala", ARRAY_APPEND)
         expect(run(*posix_cli, append), code=42)
+        slices = fixture(directory, "array_slice.vala", ARRAY_SLICES)
+        expect(run(*posix_cli, slices), code=42)
         expect(run(*posix_cli, formatting), formatted_output)
         expect(run(*posix_cli, formatting, env={**os.environ, "CF_NO_OPT": "1"}), formatted_output)
         concat = fixture(directory, "concat.vala", CONCAT)

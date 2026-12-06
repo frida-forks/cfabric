@@ -73,14 +73,42 @@ static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
     return vala_construct(p, record_id, ctor, args, count);
 }
 
+static VExpr array_slice(VParser *p, VExpr value, VExpr start) {
+    if (!value.type.array) cf_die(vala_line(p), "Vala: slice requires an array");
+    value = vala_rvalue(p, value);
+    VExpr stop = vala_kind(p) == ']' ? vala_value(VT(TY_I32), value.length) : vala_rvalue(p, vala_expr(p));
+    vala_expect(p, ']', "']' after slice");
+    if (!vala_is_numeric(start.type) || vala_flags(start.type) ||
+        !vala_is_numeric(stop.type) || vala_flags(stop.type))
+        cf_die(vala_line(p), "Vala: slice bounds must be integers");
+    uint16_t ordered = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LS,
+                                 start.wire, stop.wire, V_NONE, 0);
+    uint16_t in_range = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LS,
+                                  stop.wire, value.length, V_NONE, 0);
+    vala_abort_unless(p, vala_op(p, OP_AND, ordered, in_range));
+    VType element = value.type;
+    element.array = false;
+    uint16_t offset = vala_op(p, OP_MUL, start.wire, vala_int(p, vala_size(p, element)));
+    VExpr slice = vala_value(value.type, vala_op(p, OP_ADD, value.wire, offset));
+    slice.type.unowned = true;
+    slice.length = vala_op(p, OP_SUB, stop.wire, start.wire);
+    if (value.owned_reference) {
+        slice.type.unowned = false;
+        slice = vala_own(p, slice);
+        vala_discard(p, value);
+    }
+    return slice;
+}
+
 static VExpr indexed(VParser *p, VExpr value) {
     bool string_index = vala_types_equal(value.type, VT(V_STRING));
     bool collection = vala_is_class(p, value.type) &&
                       p->unit->records[value.type.base - TY_STRUCT_BASE].collection;
     bool temporary = value.owned_reference;
     if (string_index || collection) value = hold_reference(p, value);
-    VExpr index = vala_expr(p);
+    VExpr index = vala_kind(p) == ':' ? vala_value(VT(TY_I32), vala_int(p, 0)) : vala_expr(p);
     index = collection ? hold_reference(p, index) : vala_rvalue(p, index);
+    if (vala_take(p, ':')) return array_slice(p, value, index);
     vala_expect(p, ']', "']'");
     VExpr item;
     if (vala_collection_index(p, value, index, temporary, &item)) return item;

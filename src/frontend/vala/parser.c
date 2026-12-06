@@ -788,7 +788,7 @@ static bool declaration(VParser *p) {
         VExpr init = declared.array && vala_take(p, '{') ? array_initializer(p, declared) :
                      vala_expected_expr(p, declared);
         VType type = inferred ? init.type : declared;
-        if (inferred && !type.array) type.unowned = false;
+        if (inferred) type.unowned = false;
         if (vala_types_equal(type, VT(TY_VOID)) || type.base == V_NULL)
             cf_die(vala_line(p), "Vala: cannot declare a local with this type");
         VExpr target = {.type = type, .length = V_NONE, .managed_string = vala_owns_string(type)};
