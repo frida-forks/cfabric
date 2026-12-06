@@ -2,7 +2,11 @@
 
 /* GObjectClass starts with GTypeClass and five pointer-sized members
  * before its finalize callback. GTypeQuery has two words and two guint fields. */
-enum { GOBJECT_FINALIZE_SLOT = 6, GTYPE_INTERFACE = 2 << 2, GTYPE_ABSTRACT = 1 << 4 };
+enum {
+    GOBJECT_FINALIZE_SLOT = 6, FUNDAMENTAL_FINALIZE_SLOT = 1, GTYPE_INTERFACE = 2 << 2,
+    GTYPE_ABSTRACT = 1 << 4, GTYPE_FUNDAMENTAL_FLAGS = 15, GVALUE_NOCOPY_CONTENTS = 1 << 27,
+};
+enum { VALUE_INIT, VALUE_FREE, VALUE_COPY, VALUE_PEEK, VALUE_COLLECT, VALUE_LCOPY, VALUE_CORE_COUNT };
 
 static VExpr pointer(uint16_t wire) { return vala_value(VP(TY_VOID), wire); }
 
@@ -15,6 +19,14 @@ static VExpr native(VParser *p, const char *symbol, VType result, VExpr *args, u
 
 static uint16_t load_int(VParser *p, uint16_t address, int32_t offset, uint8_t kind) {
     return vala_node(p, OP_MEM_LD, FLAG_PURE, kind, address, V_NONE, V_NONE, offset);
+}
+
+static void store_int(VParser *p, uint16_t address, int32_t offset, uint8_t kind, uint16_t value) {
+    vala_node(p, OP_MEM_ST, 0, kind, address, V_NONE, value, offset);
+}
+
+static uint16_t at_offset(VParser *p, uint16_t address, uint32_t offset) {
+    return vala_node(p, OP_ADD_IMM, FLAG_PURE, 0, address, V_NONE, V_NONE, offset);
 }
 
 static VExpr empty_pointer(VParser *p) { return pointer(vala_int(p, 0)); }
@@ -32,6 +44,11 @@ static void end_helper(VParser *p, IPCore *core, uint16_t value) {
     core->end_node = g_cf.node_count;
 }
 
+static VExpr literal(VParser *p, const char *text, size_t length) {
+    uint32_t offset = cf_store_literal(text, length + 1);
+    return vala_value(VT(V_STRING), vala_node(p, OP_STR_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, offset));
+}
+
 static VExpr native_type_name(VParser *p, const VRecord *record) {
     char name[CF_IDENT_SIZE];
     size_t written = 0;
@@ -46,51 +63,75 @@ static VExpr native_type_name(VParser *p, const VRecord *record) {
     memcpy(name + written, record->name.ptr, record->name.len);
     written += record->name.len;
     name[written] = '\0';
-    uint32_t offset = cf_store_literal(name, written + 1);
-    return vala_value(VT(V_STRING), vala_node(p, OP_STR_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, offset));
+    return literal(p, name, written);
 }
 
-void vala_prepare_gobjects(VParser *p) {
+static void prepare_fundamental_helpers(VParser *p) {
+    VUnit *unit = p->unit;
+    if (unit->fundamental_ref != V_NONE) return;
+    unit->fundamental_ref = vala_native_core(p, "fundamental_ref", 1);
+    unit->fundamental_unref = vala_native_core(p, "fundamental_unref", 1);
+    g_cf.cores[unit->fundamental_ref].ret_type = vala_abi_type(VP(TY_VOID));
+    static const char *const names[VALUE_CORE_COUNT] = {
+        "value_init", "value_free", "value_copy", "value_peek", "value_collect", "value_lcopy",
+    };
+    static const uint8_t counts[VALUE_CORE_COUNT] = {1, 1, 2, 1, 4, 4};
+    for (unsigned i = 0; i < VALUE_CORE_COUNT; i++) {
+        uint16_t core = vala_native_core(p, names[i], counts[i]);
+        unit->fundamental_value_cores[i] = core;
+        if (i >= VALUE_PEEK) g_cf.cores[core].ret_type = vala_abi_type(VP(TY_VOID));
+        if (counts[i] == 4) {
+            uint32_t offset = g_cf.cores[core].param_offset;
+            g_cf.param_types[offset + 1] = g_cf.param_types[offset + 3] = vala_abi_type(VT(TY_U32));
+        }
+    }
+}
+
+void vala_prepare_gtypes(VParser *p) {
     for (uint16_t id = 0; id < p->unit->record_count; id++) {
         VRecord *record = &p->unit->records[id];
-        if (!record->gobject || record->foreign) continue;
+        if ((!record->gobject && !record->fundamental) || record->foreign) continue;
         uint32_t word_size = cf_ptr_size();
         record->type_core = vala_native_core(p, "get_type", 0);
         g_cf.cores[record->type_core].ret_type = vala_abi_type(vala_gtype());
         record->type_cache = vala_global_storage(p, "type_cache", word_size, false);
         record->class_init = vala_native_core(p, "class_init", 2);
         if (record->interface) continue;
+        if (record->fundamental) prepare_fundamental_helpers(p);
         for (uint16_t i = 0; i < record->interface_count; i++)
             p->unit->interfaces[record->first_interface + i].init_core = vala_native_core(p, "interface_init", 2);
-        if (record->gobject_root == id)
+        if (record->gobject && record->native_root == id)
             record->class_base_size = vala_global_storage(p, "class_base_size", word_size, false);
-        if (record->size) {
+        if (record->private_size)
             record->private_offset = vala_global_storage(p, "private_offset", word_size, false);
+        record->instance_init = V_NONE;
+        if (record->field_count || (record->fundamental && record->parent == V_NO_RECORD))
             record->instance_init = vala_native_core(p, "instance_init", 2);
-        }
-        if (record->size || record->destructor) {
-            record->parent_finalize = vala_global_storage(p, "parent_finalize", word_size, false);
+        record->finalize = V_NONE;
+        if (record->field_count || record->destructor || (record->fundamental && record->parent == V_NO_RECORD)) {
+            if (record->parent != V_NO_RECORD)
+                record->parent_finalize = vala_global_storage(p, "parent_finalize", word_size, false);
             record->finalize = vala_native_core(p, "finalize", 1);
         }
     }
 }
 
-uint16_t vala_gobject_field_address(VParser *p, const VRecord *record, uint16_t receiver) {
+uint16_t vala_native_field_address(VParser *p, const VRecord *record, uint16_t receiver) {
     uint16_t offset = load_int(p, vala_global_address(p, record->private_offset), 0, MEM_I32);
     return vala_op(p, OP_ADD, receiver, offset);
 }
 
-uint16_t vala_gobject_virtual_address(VParser *p, const VRecord *record, uint16_t klass, uint16_t slot) {
-    const VRecord *root = &p->unit->records[record->gobject_root];
+uint16_t vala_native_virtual_address(VParser *p, const VRecord *record, uint16_t klass, uint16_t slot) {
+    if (record->fundamental) return at_offset(p, klass, (slot + 1) * cf_ptr_size());
+    const VRecord *root = &p->unit->records[record->native_root];
     uint16_t base_size = vala_load_pointer(p, vala_global_address(p, root->class_base_size), 0);
     uint16_t base = vala_op(p, OP_ADD, klass, base_size);
-    uint32_t offset = (slot - 1) * cf_ptr_size();
-    return offset ? vala_node(p, OP_ADD_IMM, FLAG_PURE, 0, base, V_NONE, V_NONE, offset) : base;
+    return slot == 1 ? base : at_offset(p, base, (slot - 1) * cf_ptr_size());
 }
 
 static int32_t interface_slot(uint16_t slot) { return (slot + 1) * cf_ptr_size(); }
 
-uint16_t vala_gobject_interface_target(VParser *p, const VFunction *method, uint16_t klass) {
+uint16_t vala_native_interface_target(VParser *p, const VFunction *method, uint16_t klass) {
     VExpr type = vala_typeof(p, VT(TY_STRUCT_BASE + method->record));
     VExpr table = native(p, "g_type_interface_peek", VP(TY_VOID), (VExpr[]){pointer(klass), type}, 2);
     return vala_load_pointer(p, table.wire, interface_slot(method->virtual_slot));
@@ -101,7 +142,8 @@ static VExpr register_type(VParser *p, const VRecord *record, VExpr parent,
     VExpr registered = native(p, "g_type_register_static_simple", vala_gtype(), (VExpr[]){
         parent, native_type_name(p, record), vala_value(VT(TY_U32), class_size),
         pointer(vala_core_pointer(p, record->class_init)), vala_value(VT(TY_U32), instance_size),
-        record->size ? pointer(vala_core_pointer(p, record->instance_init)) : empty_pointer(p),
+        !record->interface && record->instance_init != V_NONE ?
+            pointer(vala_core_pointer(p, record->instance_init)) : empty_pointer(p),
         vala_value(VT(TY_U32), vala_int(p, record->abstract ? GTYPE_ABSTRACT : 0)),
     }, 7);
     vala_abort_unless(p, registered.wire);
@@ -140,26 +182,69 @@ static void add_interface(VParser *p, VExpr instance_type, const VRecord *record
     added[index] = true;
 }
 
+static VExpr register_fundamental(VParser *p, const VRecord *record, uint16_t class_size) {
+    uint32_t word = cf_ptr_size();
+    uint16_t table = vala_stack(p, 8 * word, word);
+    uint16_t *value_cores = p->unit->fundamental_value_cores;
+    for (unsigned i = VALUE_INIT; i <= VALUE_PEEK; i++)
+        vala_store_pointer(p, table, i * word, vala_core_pointer(p, value_cores[i]));
+    uint16_t format = literal(p, "p", 1).wire;
+    vala_store_pointer(p, table, 4 * word, format);
+    vala_store_pointer(p, table, 5 * word, vala_core_pointer(p, value_cores[VALUE_COLLECT]));
+    vala_store_pointer(p, table, 6 * word, format);
+    vala_store_pointer(p, table, 7 * word, vala_core_pointer(p, value_cores[VALUE_LCOPY]));
+
+    /* GTypeInfo has aligned pointer fields around its 16-bit class and instance sizes. */
+    uint16_t info = vala_stack(p, 9 * word, word);
+    vala_copy(p, info, V_NONE, 9 * word, word);
+    store_int(p, info, 0, MEM_U16, class_size);
+    vala_store_pointer(p, info, 3 * word, vala_core_pointer(p, record->class_init));
+    store_int(p, info, 6 * word, MEM_U16, vala_int(p, record->size));
+    vala_store_pointer(p, info, 7 * word, vala_core_pointer(p, record->instance_init));
+    vala_store_pointer(p, info, 8 * word, table);
+
+    uint16_t flags = vala_stack(p, 4, 4);
+    store_int(p, flags, 0, MEM_U32, vala_int(p, GTYPE_FUNDAMENTAL_FLAGS));
+    VExpr next = native(p, "g_type_fundamental_next", vala_gtype(), NULL, 0);
+    VExpr registered = native(p, "g_type_register_fundamental", vala_gtype(), (VExpr[]){
+        next, native_type_name(p, record), pointer(info), pointer(flags),
+        vala_value(VT(TY_U32), vala_int(p, record->abstract ? GTYPE_ABSTRACT : 0)),
+    }, 5);
+    vala_abort_unless(p, registered.wire);
+    return registered;
+}
+
 static VExpr register_class(VParser *p, uint16_t id, const VRecord *record) {
-    VExpr parent = vala_typeof(p, VT(TY_STRUCT_BASE + record->parent));
     uint32_t word_size = cf_ptr_size();
-    uint16_t query = vala_stack(p, word_size * 2 + 8, word_size);
-    native(p, "g_type_query", VT(TY_VOID), (VExpr[]){parent, pointer(query)}, 2);
-    uint16_t class_size = load_int(p, query, word_size * 2, MEM_U32);
-    uint16_t instance_size = load_int(p, query, word_size * 2 + 4, MEM_U32);
-    if (record->gobject_root == id)
-        vala_store_pointer(p, vala_global_address(p, record->class_base_size), 0, class_size);
-    uint16_t inherited = p->unit->records[record->parent].virtual_count;
-    if (record->virtual_count > inherited)
-        class_size = vala_op(p, OP_ADD, class_size, vala_int(p, (record->virtual_count - inherited) * word_size));
-    VExpr registered = register_type(p, record, parent, class_size, instance_size);
-    if (record->size) {
+    VExpr registered;
+    if (record->fundamental) {
+        if (record->size > UINT16_MAX) cf_die(vala_line(p), "Vala: GType instance exceeds the native size limit");
+        uint16_t class_size = vala_int(p, (2 + record->virtual_count) * word_size);
+        if (record->parent == V_NO_RECORD) {
+            registered = register_fundamental(p, record, class_size);
+        } else {
+            VExpr parent = vala_typeof(p, VT(TY_STRUCT_BASE + record->parent));
+            registered = register_type(p, record, parent, class_size, vala_int(p, record->size));
+        }
+    } else {
+        VExpr parent = vala_typeof(p, VT(TY_STRUCT_BASE + record->parent));
+        uint16_t query = vala_stack(p, word_size * 2 + 8, word_size);
+        native(p, "g_type_query", VT(TY_VOID), (VExpr[]){parent, pointer(query)}, 2);
+        uint16_t class_size = load_int(p, query, word_size * 2, MEM_U32);
+        uint16_t instance_size = load_int(p, query, word_size * 2 + 4, MEM_U32);
+        if (record->native_root == id)
+            vala_store_pointer(p, vala_global_address(p, record->class_base_size), 0, class_size);
+        uint16_t inherited = p->unit->records[record->parent].virtual_count;
+        if (record->virtual_count > inherited)
+            class_size = vala_op(p, OP_ADD, class_size, vala_int(p, (record->virtual_count - inherited) * word_size));
+        registered = register_type(p, record, parent, class_size, instance_size);
+    }
+    if (record->private_size) {
         VType size_type = VT(word_size == 4 ? TY_U32 : TY_U64);
         VExpr offset = native(p, "g_type_add_instance_private", VT(TY_I32), (VExpr[]){
-            registered, vala_value(size_type, vala_int(p, record->size)),
+            registered, vala_value(size_type, vala_int(p, record->private_size)),
         }, 2);
-        vala_node(p, OP_MEM_ST, 0, MEM_I32, vala_global_address(p, record->private_offset),
-                  V_NONE, offset.wire, 0);
+        store_int(p, vala_global_address(p, record->private_offset), 0, MEM_I32, offset.wire);
     }
     if (record->interface_count) {
         uint16_t info = vala_stack(p, 3 * word_size, word_size);
@@ -189,14 +274,17 @@ static void emit_class_init(VParser *p, uint16_t id, const VRecord *record) {
     IPCore *core = begin_helper(p, record->class_init);
     uint16_t klass = vala_read_parameter(p, VP(TY_VOID));
     (void)vala_slot(p, VP(TY_VOID));
-    if (record->size)
+    if (record->private_size)
         native(p, "g_type_class_adjust_private_offset", VT(TY_VOID), (VExpr[]){
             pointer(klass), pointer(vala_global_address(p, record->private_offset)),
         }, 2);
-    if (record->size || record->destructor) {
-        int32_t offset = GOBJECT_FINALIZE_SLOT * cf_ptr_size();
-        uint16_t parent = vala_load_pointer(p, klass, offset);
-        vala_store_pointer(p, vala_global_address(p, record->parent_finalize), 0, parent);
+    if (!record->interface && record->finalize != V_NONE) {
+        unsigned slot = record->fundamental ? FUNDAMENTAL_FINALIZE_SLOT : GOBJECT_FINALIZE_SLOT;
+        int32_t offset = slot * cf_ptr_size();
+        if (record->parent != V_NO_RECORD) {
+            uint16_t parent = vala_load_pointer(p, klass, offset);
+            vala_store_pointer(p, vala_global_address(p, record->parent_finalize), 0, parent);
+        }
         vala_store_pointer(p, klass, offset, vala_core_pointer(p, record->finalize));
     }
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
@@ -206,7 +294,7 @@ static void emit_class_init(VParser *p, uint16_t id, const VRecord *record) {
         if (record->interface) {
             vala_store_pointer(p, klass, interface_slot(fn->virtual_slot), implementation);
         } else {
-            uint16_t address = vala_gobject_virtual_address(p, record, klass, fn->virtual_slot);
+            uint16_t address = vala_native_virtual_address(p, record, klass, fn->virtual_slot);
             vala_store_pointer(p, address, 0, implementation);
         }
     }
@@ -256,35 +344,133 @@ static void emit_interface_thunk(VParser *p, const VFunction *method) {
     end_helper(p, core, vala_types_equal(result, VT(TY_VOID)) ? V_NONE : value);
 }
 
-void vala_emit_gobjects(VParser *p) {
+VExpr vala_fundamental_reference(VParser *p, VExpr value, bool retain) {
+    uint16_t core = retain ? p->unit->fundamental_ref : p->unit->fundamental_unref;
+    VExpr arg = pointer(vala_rvalue(p, value).wire);
+    uint16_t wire = vala_call_abi(p, OP_CORE_CALL, core, retain ? VP(TY_VOID) : VT(TY_VOID), &arg, 1, 1);
+    return vala_value(retain ? value.type : VT(TY_VOID), wire);
+}
+
+static void emit_fundamental_reference(VParser *p, bool retain) {
+    uint16_t id = retain ? p->unit->fundamental_ref : p->unit->fundamental_unref;
+    IPCore *core = begin_helper(p, id);
+    uint16_t self = vala_read_parameter(p, VP(TY_VOID));
+    uint32_t done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, self, done);
+    VExpr count = vala_value(VP(TY_I32), at_offset(p, self, cf_ptr_size()));
+    if (retain) {
+        native(p, "g_atomic_int_inc", VT(TY_VOID), &count, 1);
+    } else {
+        VExpr last = native(p, "g_atomic_int_dec_and_test", VT(TY_BOOL), &count, 1);
+        vala_branch(p, OP_BRZ, last.wire, done);
+        uint16_t klass = vala_load_pointer(p, self, 0);
+        uint16_t finalize = vala_load_pointer(p, klass, FUNDAMENTAL_FINALIZE_SLOT * cf_ptr_size());
+        VExpr arg = pointer(self);
+        vala_call_abi(p, OP_CALL_IND, finalize, VT(TY_VOID), &arg, 1, 1);
+        native(p, "g_type_free_instance", VT(TY_VOID), &arg, 1);
+    }
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    end_helper(p, core, retain ? self : V_NONE);
+}
+
+static uint16_t value_error(VParser *p, const char *message) {
+    VExpr text = literal(p, message, strlen(message));
+    return native(p, "g_strdup", VT(V_STRING), &text, 1).wire;
+}
+
+static void emit_value_callback(VParser *p, unsigned kind) {
+    IPCore *core = begin_helper(p, p->unit->fundamental_value_cores[kind]);
+    uint16_t value = vala_read_parameter(p, VP(TY_VOID));
+    uint32_t align = vala_align(p, VT(TY_I64));
+    uint32_t data = (cf_ptr_size() + align - 1) & ~(align - 1);
+    uint16_t result = V_NONE;
+    if (kind == VALUE_INIT) {
+        vala_store_pointer(p, value, data, vala_int(p, 0));
+    } else if (kind == VALUE_FREE) {
+        vala_fundamental_reference(p, pointer(vala_load_pointer(p, value, data)), false);
+    } else if (kind == VALUE_COPY) {
+        uint16_t target = vala_read_parameter(p, VP(TY_VOID));
+        VExpr ref = vala_fundamental_reference(p, pointer(vala_load_pointer(p, value, data)), true);
+        vala_store_pointer(p, target, data, ref.wire);
+    } else if (kind == VALUE_PEEK) {
+        result = vala_load_pointer(p, value, data);
+    } else {
+        (void)vala_slot(p, VT(TY_U32));
+        uint16_t params = vala_read_parameter(p, VP(TY_VOID));
+        uint16_t flags = vala_read_parameter(p, VT(TY_U32));
+        uint16_t supplied = vala_load_pointer(p, params, 0);
+        uint32_t finish = cf_new_label(vala_line(p));
+        uint32_t invalid = cf_new_label(vala_line(p));
+        if (kind == VALUE_COLLECT) {
+            vala_store_pointer(p, value, data, vala_int(p, 0));
+            vala_branch(p, OP_BRZ, supplied, finish);
+            VExpr type = vala_value(vala_gtype(), vala_load_pointer(p, value, 0));
+            VExpr valid = native(p, "g_type_check_instance_is_a", VT(TY_BOOL), (VExpr[]){pointer(supplied), type}, 2);
+            vala_branch(p, OP_BRZ, valid.wire, invalid);
+            VExpr ref = vala_fundamental_reference(p, pointer(supplied), true);
+            vala_store_pointer(p, value, data, ref.wire);
+        } else {
+            vala_branch(p, OP_BRZ, supplied, invalid);
+            uint16_t object = vala_load_pointer(p, value, data);
+            vala_store_pointer(p, supplied, 0, object);
+            uint16_t no_copy = vala_op(p, OP_AND, flags, vala_int(p, GVALUE_NOCOPY_CONTENTS));
+            vala_branch(p, OP_BRNZ, no_copy, finish);
+            vala_fundamental_reference(p, pointer(object), true);
+        }
+        vala_branch(p, OP_JMP, V_NONE, finish);
+        vala_branch(p, OP_LABEL, V_NONE, invalid);
+        uint16_t error = value_error(p, kind == VALUE_COLLECT ? "incompatible Vala instance" : "missing Vala value location");
+        vala_node(p, OP_RET, 0, 0, error, V_NONE, V_NONE, 0);
+        vala_branch(p, OP_LABEL, V_NONE, finish);
+        result = vala_int(p, 0);
+    }
+    end_helper(p, core, result);
+}
+
+void vala_emit_gtypes(VParser *p) {
     for (uint16_t id = 0; id < p->unit->record_count; id++) {
         const VRecord *record = &p->unit->records[id];
-        if (!record->gobject || record->foreign) continue;
+        if ((!record->gobject && !record->fundamental) || record->foreign) continue;
         emit_type_getter(p, id, record);
         emit_class_init(p, id, record);
         if (!record->interface) {
             for (uint16_t i = 0; i < record->interface_count; i++)
                 emit_interface_init(p, id, &p->unit->interfaces[record->first_interface + i]);
         }
-        if (record->size) {
+        if (!record->interface && record->instance_init != V_NONE) {
             IPCore *core = begin_helper(p, record->instance_init);
             uint16_t self = vala_read_parameter(p, VP(TY_VOID));
             (void)vala_slot(p, VP(TY_VOID));
+            if (record->fundamental) {
+                if (record->parent == V_NO_RECORD)
+                    store_int(p, self, cf_ptr_size(), MEM_I32, vala_int(p, 1));
+                if (record->private_size)
+                    vala_store_pointer(p, self, record->private_member, vala_native_field_address(p, record, self));
+            }
             vala_initialize_fields(p, id, self);
             end_helper(p, core, V_NONE);
         }
-        if (record->size || record->destructor) {
+        if (!record->interface && record->finalize != V_NONE) {
             IPCore *core = begin_helper(p, record->finalize);
             uint16_t self = vala_read_parameter(p, VP(TY_VOID));
             vala_cleanup_fields(p, id, self);
-            uint16_t parent = vala_load_pointer(p, vala_global_address(p, record->parent_finalize), 0);
             VExpr receiver = pointer(self);
-            vala_call_abi(p, OP_CALL_IND, parent, VT(TY_VOID), &receiver, 1, 1);
+            if (record->parent != V_NO_RECORD) {
+                uint16_t parent = vala_load_pointer(p, vala_global_address(p, record->parent_finalize), 0);
+                vala_call_abi(p, OP_CALL_IND, parent, VT(TY_VOID), &receiver, 1, 1);
+            } else {
+                native(p, "g_signal_handlers_destroy", VT(TY_VOID), &receiver, 1);
+            }
             end_helper(p, core, V_NONE);
         }
     }
     for (uint16_t i = 0; i < p->unit->function_count; i++)
         if (p->unit->functions[i].interface_thunk) emit_interface_thunk(p, &p->unit->functions[i]);
+    if (p->unit->fundamental_ref != V_NONE) {
+        emit_fundamental_reference(p, true);
+        emit_fundamental_reference(p, false);
+        for (unsigned i = 0; i < VALUE_CORE_COUNT; i++) emit_value_callback(p, i);
+    }
 }
 
 VExpr vala_new_gobject(VParser *p, VType type) {
@@ -301,4 +487,13 @@ VExpr vala_new_gobject(VParser *p, VType type) {
     object.type = type;
     object.owned_reference = true;
     return object;
+}
+
+VExpr vala_new_fundamental(VParser *p, VType type) {
+    VExpr gtype = vala_typeof(p, type);
+    VExpr instance = native(p, "g_type_create_instance", VP(TY_VOID), &gtype, 1);
+    vala_abort_unless(p, instance.wire);
+    instance.type = type;
+    instance.owned_reference = true;
+    return instance;
 }

@@ -101,6 +101,9 @@ register a native GType. They use the actual parent layout, private instance
 storage, GObject reference operations, and native virtual method slots.
 Interfaces with a GObject prerequisite register with GType as well. Their
 prerequisites and method tables are visible to native GObject callers.
+Ordinary non-compact classes in the GObject profile register as fundamental
+GTypes with native virtual methods, atomic reference counting, and a
+`GValue` table. The POSIX profile uses CFabric's libc-backed class layout.
 
 `[Compact]` classes have a native field layout without a reference count
 header. An owning local releases the instance at scope exit, while an
@@ -210,6 +213,5 @@ can interpolate scalars and strings using `$name` and `$(expression)`.
 Owning string locals and class fields release their contents when overwritten
 or destroyed. String array elements and struct fields use borrowed storage.
 
-Full upstream VAPI coverage, GType registration for ordinary source classes,
-generic classes, implicit generic argument inference, and multidimensional
-arrays are outside the current subset.
+Full upstream VAPI coverage, generic classes, implicit generic argument
+inference, and multidimensional arrays are outside the current subset.

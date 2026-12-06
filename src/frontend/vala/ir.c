@@ -67,6 +67,14 @@ bool vala_is_gobject(VParser *p, VType type) {
     return vala_is_class(p, type) && p->unit->records[type.base - TY_STRUCT_BASE].gobject;
 }
 
+bool vala_is_fundamental(VParser *p, VType type) {
+    return vala_is_class(p, type) && p->unit->records[type.base - TY_STRUCT_BASE].fundamental;
+}
+
+bool vala_has_gtype(VParser *p, VType type) {
+    return vala_is_gobject(p, type) || vala_is_fundamental(p, type);
+}
+
 bool vala_is_subtype(VParser *p, VType type, VType parent) {
     if (!vala_is_class(p, type) || !vala_is_class(p, parent)) return false;
     return vala_record_is_a(p, type.base - TY_STRUCT_BASE, parent.base - TY_STRUCT_BASE);
@@ -281,7 +289,7 @@ uint16_t vala_bool(VParser *p, VExpr value) {
 VExpr vala_member(VParser *p, const VField *field, uint16_t receiver) {
     if (!field->getter && !field->setter) {
         const VRecord *record = &p->unit->records[field->record];
-        if (record->gobject && !record->foreign) receiver = vala_gobject_field_address(p, record, receiver);
+        if (field->private_storage) receiver = vala_native_field_address(p, record, receiver);
     }
     return (VExpr){.type = field->type, .place = field->getter || field->setter ? V_PROPERTY : V_MEMORY,
                    .wire = receiver,
@@ -750,6 +758,8 @@ VExpr vala_own(VParser *p, VExpr value) {
         value = vala_rvalue(p, copy);
     } else if (vala_delegate_has_target(p, value.type)) {
         vala_box_retain(p, value.length);
+    } else if (vala_is_fundamental(p, value.type)) {
+        value = vala_fundamental_reference(p, value, true);
     } else if (vala_is_foreign(p, value.type) || vala_is_gobject(p, value.type)) {
         value = foreign_reference(p, value, true);
     } else if (vala_is_compact(p, value.type)) {
@@ -787,6 +797,10 @@ void vala_discard(VParser *p, VExpr value) {
             p->unit->closure_release_core = vala_native_core(p, "closure_release", 1);
         VExpr arg = vala_value(VP(TY_VOID), context);
         vala_call_abi(p, OP_CORE_CALL, p->unit->closure_release_core, VT(TY_VOID), &arg, 1, 1);
+        return;
+    }
+    if (vala_is_fundamental(p, value.type)) {
+        vala_fundamental_reference(p, value, false);
         return;
     }
     if (vala_is_foreign(p, value.type) || vala_is_gobject(p, value.type)) {
@@ -965,8 +979,8 @@ VExpr vala_construct(VParser *p, uint16_t record_id, const VFunction *constructo
         if (!constructor) cf_die(vala_line(p), "Vala: no constructor for this imported class");
         return vala_call_function(p, constructor, vala_value(VT(TY_VOID), V_NONE), args, count);
     }
-    if (record->gobject) {
-        value = vala_new_gobject(p, type);
+    if (record->gobject || record->fundamental) {
+        value = record->gobject ? vala_new_gobject(p, type) : vala_new_fundamental(p, type);
         value.owned_reference = false;
     } else if (record->is_class) {
         value.wire = vala_allocate(p, record->size);
@@ -980,7 +994,7 @@ VExpr vala_construct(VParser *p, uint16_t record_id, const VFunction *constructo
         value.wire = vala_stack(p, record->size, record->align);
         copy_record(p, type, value.wire, V_NONE);
     }
-    if (!record->gobject) vala_initialize_fields(p, record_id, value.wire);
+    if (!record->gobject && !record->fundamental) vala_initialize_fields(p, record_id, value.wire);
     if (constructor) vala_call_function(p, constructor, value, args, count);
     else if (count) cf_die(vala_line(p), "Vala: default constructor takes no arguments");
     else if (record->parent != V_NO_RECORD)

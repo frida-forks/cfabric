@@ -920,21 +920,38 @@ static void layout(VParser *p, VRecord *record) {
     if (record->defined) return;
     if (record->laying_out) cf_die(vala_line(p), "Vala: recursive value type '%.*s'", CF_STR_FMT(record->name));
     record->laying_out = true;
-    uint64_t size = 0;
+    uint64_t size = 0, private_size = 0;
     uint32_t alignment = 1;
+    uint16_t id = (uint16_t)(record - p->unit->records);
+    uint32_t word_size = cf_ptr_size();
     if (record->parent != V_NO_RECORD) {
         VRecord *parent = &p->unit->records[record->parent];
         layout(p, parent);
         if (parent->gobject) {
             record->gobject = true;
-            record->gobject_root = parent->foreign ? (uint16_t)(record - p->unit->records) : parent->gobject_root;
+            record->native_root = parent->foreign ? id : parent->native_root;
         } else {
             size = parent->size;
             alignment = parent->align;
+            if (parent->fundamental) {
+                record->fundamental = true;
+                record->native_root = parent->native_root;
+                size = (size + word_size - 1) & ~((uint64_t)word_size - 1);
+                record->private_member = (uint32_t)size;
+                size += word_size;
+            }
         }
     } else if (record->is_class && !record->compact) {
-        size = vala_class_header();
-        alignment = 8;
+        if (vala_posix_profile()) {
+            size = vala_class_header();
+            alignment = 8;
+        } else {
+            record->fundamental = true;
+            record->native_root = id;
+            record->private_member = 2 * word_size;
+            size = 3 * word_size;
+            alignment = word_size;
+        }
     }
     for (uint32_t i = 0; i < record->field_count; i++) {
         VField *field = &p->unit->fields[record->first_field + i];
@@ -942,17 +959,20 @@ static void layout(VParser *p, VRecord *record) {
         if (record->compact && record->parent != V_NO_RECORD)
             cf_die(vala_line(p), "Vala: derived compact classes cannot add instance fields");
         field->managed_string = record->is_class && vala_owns_string(field->type);
+        field->private_storage = record->gobject || (record->fundamental && (field->private || field->property));
         if (vala_is_struct(p, field->type))
             layout(p, &p->unit->records[field->type.base - TY_STRUCT_BASE]);
         uint32_t align = vala_align(p, field->type);
-        if (align > alignment) alignment = align;
-        size = (size + align - 1) & ~((uint64_t)align - 1);
-        field->offset = (uint32_t)size;
-        size += vala_size(p, field->type);
-        if (size > INT32_MAX - 16u) cf_die(vala_line(p), "Vala: record too large");
+        uint64_t *field_size = field->private_storage ? &private_size : &size;
+        if (!field->private_storage && align > alignment) alignment = align;
+        *field_size = (*field_size + align - 1) & ~((uint64_t)align - 1);
+        field->offset = (uint32_t)*field_size;
+        *field_size += vala_size(p, field->type);
+        if (*field_size > INT32_MAX - 16u) cf_die(vala_line(p), "Vala: record too large");
     }
     record->align = alignment;
     record->size = (uint32_t)((size + alignment - 1) & ~((uint64_t)alignment - 1));
+    record->private_size = (uint32_t)private_size;
     if (!record->size && !record->gobject) record->size = 1;
     record->defined = true;
     record->laying_out = false;
@@ -960,7 +980,8 @@ static void layout(VParser *p, VRecord *record) {
 
 void vala_initialize_fields(VParser *p, uint16_t record_id, uint16_t address) {
     VRecord *record = &p->unit->records[record_id];
-    if (!record->gobject && record->parent != V_NO_RECORD) vala_initialize_fields(p, record->parent, address);
+    if (!record->gobject && !record->fundamental && record->parent != V_NO_RECORD)
+        vala_initialize_fields(p, record->parent, address);
     for (uint32_t i = 0; i < record->field_count; i++) {
         VField *field = &p->unit->fields[record->first_field + i];
         if (!field->initializer) continue;
@@ -1941,6 +1962,7 @@ void vala_compile_pipeline(const char *source) {
     unit.namespace_count = 0;
     unit.retain_core = -1;
     unit.release_core = -1;
+    unit.fundamental_ref = unit.fundamental_unref = V_NONE;
     unit.closure_release_core = -1;
     unit.closure_count = unit.capture_count = 0;
     unit.token_count = 0;
@@ -1966,9 +1988,9 @@ void vala_compile_pipeline(const char *source) {
     vala_resolve_dispatch(&p);
     for (size_t i = 0; i < unit.constant_count; i++) vala_evaluate_constant(&p, &unit.constants[i]);
     prepare_defaults(&p);
-    vala_prepare_gobjects(&p);
+    vala_prepare_gtypes(&p);
     int64_t parsed = cf_now_ns();
-    vala_emit_gobjects(&p);
+    vala_emit_gtypes(&p);
     uint16_t function = 0;
     size_t signal = 0;
     while (function < unit.function_count || signal < unit.closure_count) {

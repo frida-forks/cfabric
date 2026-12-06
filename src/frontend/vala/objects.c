@@ -87,8 +87,8 @@ static void check_interfaces(VParser *p, uint16_t id) {
     for (uint16_t i = 0; i < record->interface_count; i++) {
         uint16_t iface_id = p->unit->interfaces[record->first_interface + i].record;
         const VRecord *iface = &p->unit->records[iface_id];
-        if (record->gobject != iface->gobject)
-            cf_die(vala_line(p), "Vala: a GObject interface requires a GObject class prerequisite");
+        if (record->gobject != iface->gobject || record->fundamental != iface->fundamental)
+            cf_die(vala_line(p), "Vala: the interface requires a compatible class prerequisite");
         uint16_t parent = iface->parent;
         if (parent != V_NO_RECORD && !vala_record_is_a(p, record->parent, parent))
             cf_die(vala_line(p), "Vala: '%.*s' requires base class '%.*s'",
@@ -126,13 +126,17 @@ static void resolve_class(VParser *p, uint16_t id) {
     uint16_t parent = record->parent;
     if (parent != V_NO_RECORD) {
         resolve_class(p, parent);
-        if (record->interface) record->gobject = p->unit->records[parent].gobject;
+        if (record->interface) {
+            record->gobject = p->unit->records[parent].gobject;
+            record->fundamental = p->unit->records[parent].fundamental;
+        }
         if (!record->interface) record->virtual_count = p->unit->records[parent].virtual_count;
     }
     for (uint16_t i = 0; i < record->interface_count; i++) {
         uint16_t iface = p->unit->interfaces[record->first_interface + i].record;
         resolve_class(p, iface);
         if (record->interface && p->unit->records[iface].gobject) record->gobject = true;
+        if (record->interface && p->unit->records[iface].fundamental) record->fundamental = true;
     }
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
         VFunction *method = &p->unit->functions[i];
@@ -213,9 +217,9 @@ uint16_t vala_type_test(VParser *p, VExpr value, VType target) {
     if (value.type.base == V_NULL) return vala_int(p, 0);
     if (vala_is_subtype(p, value.type, target))
         return vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE, value.wire, vala_int(p, 0), V_NONE, 0);
-    bool gobject = vala_is_gobject(p, value.type);
-    if (gobject != vala_is_gobject(p, target)) return vala_int(p, 0);
-    if (gobject) {
+    bool native = vala_has_gtype(p, value.type);
+    if (native != vala_has_gtype(p, target)) return vala_int(p, 0);
+    if (native) {
         const VBinding check = {.path = "is", .symbol = "g_type_check_instance_is_a", .result = VT(TY_BOOL),
             .params = {VP(TY_VOID), vala_gtype()}, .count = 2, .flags = V_BIND_GOBJECT};
         VExpr args[] = {vala_value(VP(TY_VOID), value.wire), vala_typeof(p, target)};
@@ -269,10 +273,10 @@ uint16_t vala_class_table(VParser *p, uint16_t id) {
 
 uint16_t vala_virtual_target(VParser *p, const VFunction *function, uint16_t receiver) {
     const VRecord *owner = &p->unit->records[function->record];
-    if (owner->gobject) {
+    if (owner->gobject || owner->fundamental) {
         uint16_t klass = vala_load_pointer(p, receiver, 0);
-        if (owner->interface) return vala_gobject_interface_target(p, function, klass);
-        uint16_t entry = vala_gobject_virtual_address(p, owner, klass, function->virtual_slot);
+        if (owner->interface) return vala_native_interface_target(p, function, klass);
+        uint16_t entry = vala_native_virtual_address(p, owner, klass, function->virtual_slot);
         return vala_load_pointer(p, entry, 0);
     }
     uint16_t table = vala_load_pointer(p, receiver, 8);

@@ -235,6 +235,66 @@ int calculate (GLib.Object object) {
 int main () { return calculate (new NativeReaderDerived ()); }
 """
 
+FUNDAMENTAL_ABI = """
+interface EntryReader : EntryBase { public abstract int read (); }
+class EntryBase {
+    private string label = "live";
+    public int number = 21;
+    public virtual int read () { return number; }
+    ~EntryBase () { print ("%s", label); }
+}
+class EntryCounter : EntryBase, EntryReader {
+    public override int read () { return base.read () * 2; }
+}
+extern int verify_fundamental (GLib.Type base_type, GLib.Type reader_type, EntryBase value);
+
+int main () {
+    EntryBase value = new EntryCounter ();
+    var same = value as EntryReader;
+    if (same == null || same.read () != 42) return 1;
+    return verify_fundamental (typeof (EntryBase), typeof (EntryReader), value);
+}
+"""
+
+FUNDAMENTAL_BRIDGE = r"""
+#include <glib-object.h>
+#include <gobject/gvaluecollector.h>
+
+typedef struct {
+    GTypeInstance parent;
+    gint ref_count;
+    void *priv;
+    gint number;
+} EntryBase;
+
+typedef struct {
+    GTypeInterface parent;
+    gint (*read)(EntryBase *);
+} EntryReaderIface;
+
+int verify_fundamental(GType base_type, GType reader_type, EntryBase *object) {
+    if (g_type_fundamental(G_TYPE_FROM_INSTANCE(object)) != base_type ||
+        !g_type_check_instance_is_a(&object->parent, reader_type) || object->number != 21)
+        return 2;
+    EntryReaderIface *iface = g_type_interface_peek(object->parent.g_class, reader_type);
+    if (!iface || iface->read(object) != 42) return 3;
+    GValue original = G_VALUE_INIT, copy = G_VALUE_INIT;
+    g_value_init(&original, base_type);
+    g_value_init(&copy, base_type);
+    const GTypeValueTable *table = g_type_value_table_peek(base_type);
+    GTypeCValue input = {.v_pointer = object};
+    if (table->collect_value(&original, 1, &input, 0) != NULL) return 4;
+    g_value_copy(&original, &copy);
+    g_value_unset(&original);
+    gpointer borrowed = NULL;
+    GTypeCValue output = {.v_pointer = &borrowed};
+    if (table->lcopy_value(&copy, 1, &output, G_VALUE_NOCOPY_CONTENTS) != NULL ||
+        borrowed != object || g_value_peek_pointer(&copy) != object) return 5;
+    g_value_unset(&copy);
+    return 42;
+}
+"""
+
 DYNAMIC_ARRAYS = r"""
 int main (string[] args) {
     int[] original = new int[args.length + 2];
@@ -1062,6 +1122,9 @@ def main():
             ginterfaces = fixture(directory, "ginterfaces.vala", GOBJECT_INTERFACES)
             expect(run(CFABRIC, ginterfaces, env=env), code=42)
             expect(run(CFABRIC, ginterfaces, env={**env, "CF_NO_OPT": "1"}), code=42)
+            expect(run(CFABRIC, inheritance, env=env), inheritance_output, code=42)
+            expect(run(CFABRIC, interfaces, env=env), code=42)
+            expect(run(CFABRIC, casts, env=env), "disposed\n", code=42)
             hashtable = fixture(directory, "hash.vala", GLIB_HASH)
             expect(run(CFABRIC, hashtable, env=env), "value=42 -17 1 0\n")
             sequences = fixture(directory, "sequences.vala", GLIB_SEQUENCES)
@@ -1080,6 +1143,12 @@ def main():
                 expect(run(exe), gobject_output, code=42)
                 expect(run(CFABRIC, "-o", exe, ginterfaces))
                 expect(run(exe), code=42)
+                fundamental = fixture(directory, "fundamental.vala", FUNDAMENTAL_ABI)
+                fundamental_bridge = fixture(directory, "fundamental.c", FUNDAMENTAL_BRIDGE)
+                cflags = shlex.split(run("pkg-config", "--cflags", "gobject-2.0").stdout.strip())
+                expect(run("cc", *cflags, "-c", "-o", c_object, fundamental_bridge))
+                expect(run(CFABRIC, "--pkg", "gobject-2.0", "-o", exe, fundamental, c_object))
+                expect(run(exe), "live", code=42)
                 expect(run(CFABRIC, "-o", exe, hashtable))
                 expect(run(exe), "value=42 -17 1 0\n")
                 expect(run(CFABRIC, "-o", exe, sequences))

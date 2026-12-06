@@ -81,7 +81,7 @@ const VBinding *vala_method_binding(VType receiver, CfStr name) {
 
 VExpr vala_typeof(VParser *p, VType type) {
     if (!vala_has_glib()) cf_die(vala_line(p), "Vala: typeof requires the GObject bindings");
-    if (vala_is_gobject(p, type)) {
+    if (vala_has_gtype(p, type)) {
         const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
         const char *symbol = record->type_function;
         if (symbol) {
