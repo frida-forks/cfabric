@@ -143,6 +143,13 @@ KERNELS = [
      "fn gcd(a: Int, b: Int) -> Int:\n    var x = a\n    var y = b\n    while y != 0:\n        var t = x % y\n        x = y\n        y = t\n    return x\nfn main():\n    print(gcd(48, 18))\n"),
     ("mojo_popcount", ".mojo", "16",
      "fn main():\n    var x = 0x5A5A5A5A\n    var c = 0\n    while x != 0:\n        c += x & 1\n        x = x >> 1\n    print(c)\n"),
+    # 15. Binary search conformance kernels
+    ("cpp_bsearch", ".cpp", "5",
+     "#include <iostream>\nint main() {\n    int a[10] = {2,5,8,12,16,23,38,56,72,91};\n    int lo = 0, hi = 9, res = -1;\n    while (lo <= hi) {\n        int mid = (lo + hi) / 2;\n        if (a[mid] == 23) { res = mid; break; }\n        else if (a[mid] < 23) lo = mid + 1;\n        else hi = mid - 1;\n    }\n    std::cout << res << \"\\n\";\n    return 0;\n}\n"),
+    ("odin_bsearch", ".odin", "5",
+     "package main\nimport \"core:fmt\"\nmain :: proc() {\n    a := [10]int{2, 5, 8, 12, 16, 23, 38, 56, 72, 91}\n    lo := 0\n    hi := 9\n    res := -1\n    for lo <= hi {\n        mid := (lo + hi) / 2\n        if a[mid] == 23 {\n            res = mid\n            break\n        } else if a[mid] < 23 {\n            lo = mid + 1\n        } else {\n            hi = mid - 1\n        }\n    }\n    fmt.println(res)\n}\n"),
+    ("d_bsearch", ".d", "5",
+     "import std.stdio;\nvoid main() {\n    int[10] a = [2, 5, 8, 12, 16, 23, 38, 56, 72, 91];\n    long lo = 0, hi = 9, res = -1;\n    while (lo <= hi) {\n        long mid = (lo + hi) / 2;\n        if (a[mid] == 23) { res = mid; break; }\n        else if (a[mid] < 23) lo = mid + 1;\n        else hi = mid - 1;\n    }\n    writeln(res);\n}\n"),
 ]
 
 
@@ -188,7 +195,7 @@ def main():
                         print(f"FAIL {name}: verilator sim failed: {r5.stderr}")
                         return 1
                     # Verify numerical PRINTF=<expected> for scalar kernels (array kernels need external RAM in tb_main)
-                    if name not in ("cpp_sieve", "cpp_dot", "cpp_matmul", "cpp_bsort", "cpp_crc32", "odin_dot", "d_dot"):
+                    if name not in ("cpp_sieve", "cpp_dot", "cpp_matmul", "cpp_bsort", "cpp_crc32", "odin_dot", "d_dot", "cpp_bsearch", "odin_bsearch", "d_bsearch"):
                         want_line = f"PRINTF={expected}"
                         if want_line not in r5.stdout:
                             print(f"FAIL {name}: verilator sim missing {want_line!r} in:\n{r5.stdout}")
