@@ -111,6 +111,11 @@ creation method can pass supported native properties to `Object` before
 instance construction, as in [gtkhello.vala](../examples/vala/gtkhello.vala).
 A GObject `construct { ... }` block runs through the native constructor hook
 after the parent constructor has initialized the instance.
+
+In the GObject profile, `lock (member) { ... }` takes a recursive mutex for
+a field or property declared by the current non-compact class. Scoped locks
+release on fallthrough, `return`, `break`, and `continue`. Pair an unscoped
+`lock (member);` with `unlock (member);`.
 Interfaces with a GObject prerequisite register with GType as well. Their
 prerequisites and method tables are visible to native GObject callers.
 Ordinary non-compact classes in the GObject profile register as fundamental

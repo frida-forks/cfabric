@@ -22,6 +22,7 @@ ownership rules allow it.
   Interfaces support prerequisites, default and abstract methods,
   interface-qualified method implementations, and property dispatch.
   Runtime `is` and `as` work across class and interface references.
+  The GObject profile supports scoped and unscoped locks for instance members.
 - GObject subclasses, fundamental classes, and their interfaces register
   with GType under the GObject profile. Source classes participate in native
   instance layout, virtual dispatch, reference counting, and finalization.
@@ -48,7 +49,7 @@ The [frontend guide](../../../docs/vala.md) documents the supported subset.
 
 | Area | Work needed for parity |
 | --- | --- |
-| Source and semantic analysis | Resolve multiple `.vala` files in a shared compilation unit. Complete visibility and definite-assignment checks, method contracts, `lock`, and the remaining syntax and diagnostics required by the reference release. |
+| Source and semantic analysis | Resolve multiple `.vala` files in a shared compilation unit. Complete visibility and definite-assignment checks, method contracts, and the remaining syntax and diagnostics required by the reference release. |
 | Ownership and nullable types | Implement weak references and nullable value boxing. Apply copy, move, borrow, and cleanup rules consistently across locals, fields, array elements, parameters, returns, closures, and early exits. |
 | Additional class and interface declarations | Add static and class storage, nested types, class and static construction blocks, full accessor visibility, and VAPI-imported virtual and interface declarations. Verify exported class and interface symbols against the upstream ABI. |
 | GObject properties and signals | Register user-defined managed and construct-only properties with GObject, including notifications. Add signal declaration, emission, and marshalling. Support signal handlers with parameters and use the same delegate lifetime machinery as other callbacks. |

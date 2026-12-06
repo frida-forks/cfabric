@@ -63,9 +63,10 @@ typedef struct {
     VType type;
     uint32_t offset;
     uint32_t initializer;
+    uint32_t lock_offset;
     uint16_t getter, setter, record;
     bool private, protected, managed_string, private_storage;
-    bool property, readable, writable, storage;
+    bool property, readable, writable, storage, locked;
 } VField;
 
 enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_LIST, V_COLLECTION_SLIST,
@@ -103,7 +104,7 @@ typedef struct {
 typedef struct {
     CfStr name, space;
     VType result;
-    uint32_t params, body, captures, specialization, interface_table, accessor_field;
+    uint32_t params, body, body_end, captures, specialization, interface_table, accessor_field;
     uint16_t record, core, virtual_slot, interface_implementation, interface_thunk;
     uint16_t constructor_target;
     uint8_t count;
@@ -225,7 +226,7 @@ typedef struct {
 typedef struct {
     CfStr name;
     VExpr value;
-    bool owns, owns_box;
+    bool owns, owns_box, unlock;
     VConstant constant;
 } VLocal;
 
@@ -238,7 +239,7 @@ typedef struct VLoop {
 
 typedef struct {
     VUnit *unit;
-    uint32_t pos;
+    uint32_t pos, member_limit;
     CfStr space;
     CfStr native_prefix;
     uint16_t record;
@@ -409,6 +410,8 @@ uint16_t vala_slot(VParser *p, VType type);
 uint16_t vala_stack(VParser *p, uint32_t size, uint32_t alignment);
 VExpr vala_member(VParser *p, const VField *field, uint16_t receiver);
 VExpr vala_field_storage(VParser *p, const VField *field, uint16_t receiver);
+uint16_t vala_field_mutex(VParser *p, const VField *field, uint16_t receiver);
+void vala_mutex_call(VParser *p, uint16_t mutex, const char *symbol);
 void vala_copy(VParser *p, uint16_t dest, uint16_t source, uint32_t size, uint32_t alignment);
 void vala_branch(VParser *p, uint8_t op, uint16_t condition, uint32_t label);
 

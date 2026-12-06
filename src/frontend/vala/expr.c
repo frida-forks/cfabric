@@ -313,7 +313,7 @@ static VExpr builtin_name(VParser *p, CfStr first) {
             VConstantDecl *decl = qualified_constant(p, prefix, previous, part);
             if (decl) return vala_constant_ref(p, decl);
         }
-        if (!vala_take(p, '.')) break;
+        if (p->pos == p->member_limit || !vala_take(p, '.')) break;
         previous = part;
         part = vala_name(p);
     } while (true);
@@ -628,7 +628,7 @@ static VExpr unary(VParser *p) {
     VExpr value = primary(p);
     for (;;) {
         if (vala_take(p, '[')) value = indexed(p, value);
-        else if (vala_take(p, '.')) value = member(p, value, false);
+        else if (p->pos != p->member_limit && vala_take(p, '.')) value = member(p, value, false);
         else if (vala_take(p, V_ARROW)) value = member(p, value, true);
         else if (vala_kind(p) == '(' && vala_is_delegate(value.type)) {
             value = hold_reference(p, value);

@@ -475,6 +475,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     }
     fn->body = p->pos;
     skip_block(p);
+    fn->body_end = p->pos;
 }
 
 static void declare_constant(VParser *p, uint16_t mods, CfStr symbol) {
@@ -521,7 +522,10 @@ static uint16_t define_accessor(VParser *p, VField *field, uint16_t mods, bool s
     }
     g_cf.cores[core].ret_type = vala_abi_type(u->functions[id].result);
     g_cf.cores[core].is_defined = !abstract;
-    if (!automatic) skip_block(p);
+    if (!automatic) {
+        skip_block(p);
+        u->functions[id].body_end = p->pos;
+    }
     return id + 1;
 }
 
@@ -582,6 +586,7 @@ static void declare_member(VParser *p, VRecord *record) {
             .core = core, .receiver = true, .result = VT(TY_VOID), .body = p->pos,
         };
         skip_block(p);
+        p->unit->functions[record->construct_block - 1].body_end = p->pos;
         return;
     }
     if (vala_take(p, '~')) {
@@ -977,6 +982,61 @@ static void declarations(VParser *p, bool predeclare) {
     }
 }
 
+static uint32_t closing_paren(const VUnit *unit, uint32_t open) {
+    unsigned depth = 1;
+    for (uint32_t i = open + 1; i < unit->token_count; i++) {
+        int kind = unit->tokens[i].kind;
+        if (kind == V_EOF) break;
+        if (kind == '(') depth++;
+        if (kind == ')' && !--depth) return i;
+    }
+    return 0;
+}
+
+static void trim_lock_parens(const VUnit *unit, uint32_t *first, uint32_t *last) {
+    while (*first < *last && unit->tokens[*first].kind == '(' &&
+           closing_paren(unit, *first) == *last - 1) {
+        (*first)++;
+        (*last)--;
+    }
+}
+
+static bool lock_member_token(const VUnit *unit, uint32_t first, uint32_t last) {
+    return first < last && unit->tokens[last - 1].kind == V_ID &&
+           (last - first == 1 || (last - first >= 3 && unit->tokens[last - 2].kind == '.'));
+}
+
+static void mark_locks(VParser *p, uint16_t record, uint32_t first, uint32_t last) {
+    for (uint32_t i = first; i + 1 < last; i++) {
+        VToken token = p->unit->tokens[i];
+        if (!vala_word(token, CF_STR_LIT("lock")) && !vala_word(token, CF_STR_LIT("unlock"))) continue;
+        if (p->unit->tokens[i + 1].kind != '(') continue;
+        uint32_t lhs = i + 2, rhs = closing_paren(p->unit, i + 1);
+        trim_lock_parens(p->unit, &lhs, &rhs);
+        if (!lock_member_token(p->unit, lhs, rhs)) continue;
+        VField *field = local_field(p, record, p->unit->tokens[rhs - 1].text);
+        if (field) field->locked = true;
+    }
+}
+
+static void mark_lock_fields(VParser *p) {
+    if (vala_posix_profile()) return;
+    for (uint16_t i = 0; i < p->unit->function_count; i++) {
+        const VFunction *fn = &p->unit->functions[i];
+        if (fn->record != V_NO_RECORD && fn->body_end)
+            mark_locks(p, fn->record, fn->body, fn->body_end);
+    }
+    uint32_t pos = p->pos;
+    for (size_t i = 0; i < p->unit->field_count; i++) {
+        const VField *field = &p->unit->fields[i];
+        if (!field->initializer) continue;
+        p->pos = field->initializer;
+        skip_initializer(p);
+        mark_locks(p, field->record, field->initializer, p->pos);
+    }
+    p->pos = pos;
+}
+
 static void layout(VParser *p, VRecord *record) {
     if (record->defined) return;
     if (record->laying_out) cf_die(vala_line(p), "Vala: recursive value type '%.*s'", CF_STR_FMT(record->name));
@@ -1032,6 +1092,16 @@ static void layout(VParser *p, VRecord *record) {
         *field_size += vala_size(p, field->type);
         if (*field_size > INT32_MAX - 16u) cf_die(vala_line(p), "Vala: record too large");
     }
+    if (record->gobject || record->fundamental) {
+        for (uint32_t i = 0; i < record->field_count; i++) {
+            VField *field = &p->unit->fields[record->first_field + i];
+            if (!field->locked) continue;
+            private_size = (private_size + word_size - 1) & ~((uint64_t)word_size - 1);
+            field->lock_offset = (uint32_t)private_size;
+            private_size += word_size + 8;
+        }
+        if (private_size > INT32_MAX - 16u) cf_die(vala_line(p), "Vala: record too large");
+    }
     record->align = alignment;
     record->size = (uint32_t)((size + alignment - 1) & ~((uint64_t)alignment - 1));
     record->private_size = (uint32_t)private_size;
@@ -1046,6 +1116,8 @@ void vala_initialize_fields(VParser *p, uint16_t record_id, uint16_t address) {
         vala_initialize_fields(p, record->parent, address);
     for (uint32_t i = 0; i < record->field_count; i++) {
         VField *field = &p->unit->fields[record->first_field + i];
+        if (field->locked && (record->gobject || record->fundamental))
+            vala_mutex_call(p, vala_field_mutex(p, field, address), "g_rec_mutex_init");
         if (!field->initializer) continue;
         uint32_t pos = p->pos;
         CfStr space = p->space;
@@ -1069,7 +1141,7 @@ void vala_initialize_fields(VParser *p, uint16_t record_id, uint16_t address) {
 
 static VLocal *local(VParser *p, CfStr name, VExpr value, bool owns) {
     for (uint16_t i = p->scope; i < p->local_count; i++)
-        if (cf_str_eq(name, p->locals[i].name))
+        if (name.len && cf_str_eq(name, p->locals[i].name))
             cf_die(vala_line(p), "Vala: duplicate local '%.*s'", CF_STR_FMT(name));
     if (p->local_count == MAX_LOCALS) cf_die(vala_line(p), "Vala: too many locals");
     VLocal *binding = &p->locals[p->local_count++];
@@ -1080,6 +1152,7 @@ static VLocal *local(VParser *p, CfStr name, VExpr value, bool owns) {
 static void release_locals(VParser *p, uint16_t first) {
     for (uint16_t i = p->local_count; i > first; i--) {
         VLocal *binding = &p->locals[i - 1];
+        if (binding->unlock) vala_mutex_call(p, binding->value.wire, "g_rec_mutex_unlock");
         if (binding->owns_box) vala_box_release(p, binding->value.wire);
         if (!binding->owns) continue;
         VExpr value = binding->value;
@@ -1536,6 +1609,60 @@ static bool switch_statement(VParser *p) {
     return reaches_end || fallback == end;
 }
 
+static bool lock_statement(VParser *p, bool acquire) {
+    if (vala_posix_profile() || p->record == V_NO_RECORD ||
+        (!p->unit->records[p->record].gobject && !p->unit->records[p->record].fundamental))
+        cf_die(vala_line(p), "Vala: lock and unlock require a non-compact class in the GObject profile");
+    vala_expect(p, '(', "'(' after lock or unlock");
+    uint32_t first = p->pos, close = closing_paren(p->unit, first - 1), last = close;
+    if (!close) cf_die(vala_line(p), "Vala: unterminated lock operand");
+    trim_lock_parens(p->unit, &first, &last);
+    if (!lock_member_token(p->unit, first, last))
+        cf_die(vala_line(p), "Vala: a lock operand must be a field or property");
+    CfStr name = p->unit->tokens[last - 1].text;
+    VType self_type = VT(TY_STRUCT_BASE + p->record);
+    VExpr owner = vala_value(self_type, p->self);
+    if (last - first > 1) {
+        p->pos = first;
+        uint32_t limit = p->member_limit;
+        p->member_limit = last - 2;
+        owner = vala_expr(p);
+        if (p->pos != last - 2) cf_die(vala_line(p), "Vala: expected a lockable member");
+        p->member_limit = limit;
+    } else {
+        for (uint16_t i = 0; i < p->local_count; i++)
+            if (cf_str_eq(name, p->locals[i].name))
+                cf_die(vala_line(p), "Vala: a local variable cannot be locked");
+    }
+    if (owner.wire == V_NONE || !vala_is_subtype(p, owner.type, self_type))
+        cf_die(vala_line(p), "Vala: a lock requires an instance of the current class");
+    const VField *field = vala_field(p, owner.type.base - TY_STRUCT_BASE, name);
+    if (!field || field->record != p->record || !field->locked)
+        cf_die(vala_line(p), "Vala: only members of the current class can be locked");
+    p->pos = close + 1;
+    bool scoped = acquire && vala_kind(p) != ';';
+    uint16_t before = p->local_count;
+    owner = vala_rvalue(p, owner);
+    if (scoped && owner.wire != p->self) {
+        owner = vala_own(p, owner);
+        local(p, (CfStr){0}, owner, true);
+    } else if (owner.owned_reference) {
+        if (!scoped) cf_die(vala_line(p), "Vala: unscoped locks require a named instance");
+        local(p, (CfStr){0}, owner, true);
+    }
+    uint16_t mutex = vala_field_mutex(p, field, owner.wire);
+    vala_mutex_call(p, mutex, acquire ? "g_rec_mutex_lock" : "g_rec_mutex_unlock");
+    if (!scoped) {
+        vala_expect(p, ';', "';' after lock or unlock");
+        return true;
+    }
+    local(p, (CfStr){0}, vala_value(VP(TY_VOID), mutex), false)->unlock = true;
+    bool flows = scoped_statement(p);
+    if (flows) release_locals(p, before);
+    p->local_count = before;
+    return flows;
+}
+
 static bool statement_inner(VParser *p) {
     if (vala_kind(p) == '{') {
         uint16_t before = p->local_count, outer = p->scope;
@@ -1547,6 +1674,8 @@ static bool statement_inner(VParser *p) {
         return flows;
     }
     if (vala_take(p, ';')) return true;
+    if (vala_take_word(p, CF_STR_LIT("lock"))) return lock_statement(p, true);
+    if (vala_take_word(p, CF_STR_LIT("unlock"))) return lock_statement(p, false);
     if (vala_take_word(p, CF_STR_LIT("return"))) {
         VType type = p->function->result;
         VExpr value = type.array && vala_take(p, '{') ? array_initializer(p, type) :
@@ -2079,6 +2208,7 @@ void vala_compile_pipeline(const char *source) {
         for (size_t j = 0; j < unit.constant_count; j++) found |= cf_str_eq(name, unit.constants[j].space);
         if (!found) cf_die(0, "Vala: unknown namespace '%.*s'", CF_STR_FMT(name));
     }
+    mark_lock_fields(&p);
     for (uint16_t i = 0; i < unit.record_count; i++) layout(&p, &unit.records[i]);
     vala_resolve_dispatch(&p);
     for (size_t i = 0; i < unit.constant_count; i++) vala_evaluate_constant(&p, &unit.constants[i]);

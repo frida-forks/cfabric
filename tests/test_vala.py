@@ -374,6 +374,69 @@ int main () {
 }
 """
 
+LOCKS = """
+class LockFixture : GLib.Object {
+    public int count { get; set; }
+    private int steps;
+
+    public void add (LockFixture other) {
+        for (int i = 0; i < 4; i++) {
+            lock (other.count) {
+                other.count++;
+                if (i == 0) continue;
+                if (i == 1) break;
+            }
+        }
+        lock ((other.count)) {
+            lock (other.count) other.count++;
+            return;
+        }
+    }
+
+    public int value () {
+        lock (count);
+        var saved = count;
+        unlock (count);
+        lock (steps) steps++;
+        return saved + steps;
+    }
+}
+
+[CCode (has_target = false)]
+delegate void LockWorker (LockFixture object);
+extern void exercise_lock (LockFixture object, LockWorker worker);
+
+void add (LockFixture object) { object.add (object); }
+int main () {
+    var instance = new LockFixture ();
+    exercise_lock (instance, add);
+    return instance.value () == 12001 ? 42 : 1;
+}
+"""
+
+LOCK_BRIDGE = """
+#include <pthread.h>
+#include <stdlib.h>
+
+struct LockWork { void *object; void (*worker)(void *); };
+
+static void *run_lock_worker(void *arg) {
+    struct LockWork *work = arg;
+    for (int i = 0; i < 1000; i++)
+        work->worker(work->object);
+    return NULL;
+}
+
+void exercise_lock(void *object, void (*worker)(void *)) {
+    struct LockWork work = { object, worker };
+    pthread_t threads[4];
+    for (int i = 0; i < 4; i++)
+        if (pthread_create(&threads[i], NULL, run_lock_worker, &work)) abort();
+    for (int i = 0; i < 4; i++)
+        pthread_join(threads[i], NULL);
+}
+"""
+
 DYNAMIC_ARRAYS = r"""
 int main (string[] args) {
     int[] original = new int[args.length + 2];
@@ -1165,6 +1228,7 @@ def main():
             ('class Demo { public Demo () { this.other (); } public Demo.other () { this (); } }',
              "cyclic constructor chain"),
             ('class Demo { construct {} }', "construction block requires a GObject subclass"),
+            ('class Demo { public void run () { int n = 0; lock (n) {} } }', "local variable cannot be locked"),
             ('class Root {} interface Shape : Root { public abstract int area (); } class Square : Root, Shape {}',
              "must implement"),
             ('class Root {} interface Shape : Root {} class Square : Shape {}', "requires base class"),
@@ -1282,6 +1346,11 @@ def main():
                 gobject_bridge = fixture(directory, "gobject_layout.c", GOBJECT_LAYOUT_BRIDGE)
                 expect(run("cc", *cflags, "-c", "-o", c_object, gobject_bridge))
                 expect(run(CFABRIC, "--pkg", "gobject-2.0", "-o", exe, gobject_layout, c_object))
+                expect(run(exe), code=42)
+                locks = fixture(directory, "locks.vala", LOCKS)
+                lock_bridge = fixture(directory, "locks.c", LOCK_BRIDGE)
+                expect(run("cc", "-pthread", "-c", "-o", c_object, lock_bridge))
+                expect(run(CFABRIC, "--pkg", "gobject-2.0", "-o", exe, locks, c_object))
                 expect(run(exe), code=42)
                 expect(run(CFABRIC, "-o", exe, hashtable))
                 expect(run(exe), "value=42 -17 1 0\n")
