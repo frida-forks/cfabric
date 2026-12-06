@@ -801,6 +801,7 @@ typedef struct {
     int       target_os;       /* enum CfTargetOs; defaults to the host OS */
     int       par_threads;     /* >0: auto-parallelize loops (0 = off) */
     int       par_unroll;      /* 1: force spatial unroll on native targets (testing) */
+    bool      no_opt;          /* true (-O0 / CF_NO_OPT=1): skip optimization passes */
     int64_t   compile_ns;
     int64_t   exec_ns;
     uint32_t  stat_const_fold;

@@ -979,6 +979,13 @@ int main(int argc, char **argv) {
             g_cf.cli_flags |= CLI_WASM_NAMES;
             continue;
         }
+        if (strcmp(a, "-O0") == 0) {
+            g_cf.no_opt = true; continue;
+        }
+        if (strcmp(a, "-O1") == 0 || strcmp(a, "-O2") == 0 ||
+            strcmp(a, "-O3") == 0 || strcmp(a, "-Os") == 0 || strcmp(a, "-Og") == 0) {
+            g_cf.no_opt = false; continue;
+        }
         if (strcmp(a, "--parallel") == 0) {
             g_cf.par_threads = cf_hw_threads(); continue;
         }

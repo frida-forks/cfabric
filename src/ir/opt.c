@@ -7160,6 +7160,11 @@ void cf_opt_netlist(void) {
     cf_layout_static_bss();
     cf_compute_global_addr_taken();
 
+    if (g_cf.no_opt || getenv("CF_NO_OPT")) {
+        cf_ir_validate("post-opt");
+        return;
+    }
+
     /* Round 1: Optimize every core so leaf sizes & dead writes are accurate before inlining */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];

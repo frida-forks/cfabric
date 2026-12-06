@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""
+Milestone 7: Compiler Optimization & Correctness A/B Regression Suite.
+Compiles and runs representative kernels at both -O0 and -O2, verifying
+identical observable behavior (stdout + exit code) across all 11 areas,
+and measures -O0 vs -O2 runtime performance on a compute-heavy workload.
+"""
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+CFABRIC = os.path.abspath("./cfabric")
+
+TESTS = {
+    "1_constant_folding": r"""
+#include <stdio.h>
+int main(void) {
+    int a = (10 + 20) * 3 - 40 / 5;
+    unsigned int u = 0xFFFFFFFFu >> 4;
+    int s = (-16) >> 2;
+    printf("%d %u %d\n", a, u, s);
+    return 0;
+}
+""",
+    "2_cse": r"""
+#include <stdio.h>
+int compute(int x, int y) {
+    int a = (x * 3 + y) * (x * 3 + y);
+    int b = (x * 3 + y) + a;
+    return a + b;
+}
+int main(void) {
+    printf("%d\n", compute(7, 11));
+    return 0;
+}
+""",
+    "3_dce": r"""
+#include <stdio.h>
+int main(void) {
+    int x = 42;
+    int dead1 = x * 99 + 123;
+    int dead2 = dead1 ^ 0x5555;
+    if (0) {
+        printf("UNREACHABLE %d\n", dead2);
+    }
+    printf("ALIVE %d\n", x + 8);
+    return 0;
+}
+""",
+    "4_licm": r"""
+#include <stdio.h>
+int main(void) {
+    int a = 7, b = 13, sum = 0;
+    for (int i = 0; i < 100; i++) {
+        int inv = (a * b) + (a ^ b);
+        sum += inv + i;
+    }
+    printf("%d\n", sum);
+    return 0;
+}
+""",
+    "5_load_store_forwarding": r"""
+#include <stdio.h>
+int main(void) {
+    int x = 10;
+    int y = 20;
+    x = x + y;
+    y = x * 2;
+    printf("%d %d\n", x, y);
+    return 0;
+}
+""",
+    "6_alias_analysis": r"""
+#include <stdio.h>
+int g_val = 5;
+int alias_test(int *p, int *q) {
+    *p = 10;
+    *q = 20;
+    return *p + *q;
+}
+int main(void) {
+    int a = 1, b = 2;
+    int r1 = alias_test(&a, &b);
+    int r2 = alias_test(&a, &a);
+    printf("%d %d %d\n", r1, r2, g_val);
+    return 0;
+}
+""",
+    "7_function_inlining": r"""
+#include <stdio.h>
+static int sq(int x) { return x * x; }
+static int add3(int a, int b, int c) { return sq(a) + sq(b) + c; }
+int main(void) {
+    printf("%d\n", add3(3, 4, 5));
+    return 0;
+}
+""",
+    "8_tail_recursion": r"""
+#include <stdio.h>
+int sum_tail(int n, int acc) {
+    if (n <= 0) return acc;
+    return sum_tail(n - 1, acc + n);
+}
+int main(void) {
+    printf("%d\n", sum_tail(100, 0));
+    return 0;
+}
+""",
+    "9_10_regalloc_and_spills": r"""
+#include <stdio.h>
+int many_live(int x) {
+    int v0=x+1, v1=x+2, v2=x+3, v3=x+4, v4=x+5, v5=x+6, v6=x+7, v7=x+8;
+    int v8=x+9, v9=x+10, v10=x+11, v11=x+12, v12=x+13, v13=x+14, v14=x+15, v15=x+16;
+    printf("mid=%d\n", v0 + v15);
+    return v0+v1+v2+v3+v4+v5+v6+v7+v8+v9+v10+v11+v12+v13+v14+v15;
+}
+int main(void) {
+    printf("sum=%d\n", many_live(10));
+    return 0;
+}
+""",
+    "11_instruction_selection_dsp": r"""
+#include <stdio.h>
+int main(void) {
+    int acc = 0;
+    for (int i = 1; i <= 10; i++) {
+        acc = acc + i * 3;
+    }
+    int msub = 100 - 7 * 9;
+    printf("%d %d\n", acc, msub);
+    return 0;
+}
+""",
+}
+
+BENCHMARK_CODE = r"""
+#include <stdio.h>
+int main(void) {
+    int sum = 0;
+    int a = 13, b = 29;
+    for (int outer = 0; outer < 200; outer++) {
+        for (int i = 0; i < 50000; i++) {
+            int inv = (a * b) + (a ^ b);
+            sum += (i & 255) + inv;
+        }
+    }
+    printf("%d\n", sum);
+    return 0;
+}
+"""
+
+def compile_and_run(src_path, bin_path, opt_flag):
+    res = subprocess.run(
+        [CFABRIC, "--exe", opt_flag, src_path, "-o", bin_path],
+        capture_output=True, text=True, timeout=30
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"Compile failed ({opt_flag}):\n{res.stderr}")
+    t0 = time.perf_counter()
+    run = subprocess.run([bin_path], capture_output=True, text=True, timeout=30)
+    dt = time.perf_counter() - t0
+    return run.returncode, run.stdout, dt
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, code in TESTS.items():
+            src = os.path.join(tmp, f"{name}.c")
+            b0 = os.path.join(tmp, f"{name}_O0")
+            b2 = os.path.join(tmp, f"{name}_O2")
+            with open(src, "w") as f:
+                f.write(code)
+            rc0, out0, _ = compile_and_run(src, b0, "-O0")
+            rc2, out2, _ = compile_and_run(src, b2, "-O2")
+            if rc0 != rc2 or out0 != out2:
+                print(f"[FAIL] {name}: -O0 ({rc0}, {out0!r}) != -O2 ({rc2}, {out2!r})")
+                sys.exit(1)
+            print(f"[PASS] {name}: -O0 == -O2 ({out2.strip()})")
+
+        # Performance comparison on representative loop/LICM/DSP workload
+        bsrc = os.path.join(tmp, "bench.c")
+        bb0 = os.path.join(tmp, "bench_O0")
+        bb2 = os.path.join(tmp, "bench_O2")
+        with open(bsrc, "w") as f:
+            f.write(BENCHMARK_CODE)
+        rc0, out0, t0 = compile_and_run(bsrc, bb0, "-O0")
+        rc2, out2, t2 = compile_and_run(bsrc, bb2, "-O2")
+        assert rc0 == rc2 and out0 == out2, "Benchmark -O0 vs -O2 mismatch!"
+        speedup = t0 / t2 if t2 > 0 else 0.0
+        print(f"[BENCH] -O0: {t0*1000:.1f} ms | -O2: {t2*1000:.1f} ms | speedup: {speedup:.2f}x | out={out2.strip()}")
+    print("PASS: all Milestone 7 optimization & correctness A/B tests passed")
+
+if __name__ == "__main__":
+    main()
