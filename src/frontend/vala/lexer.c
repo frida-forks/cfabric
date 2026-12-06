@@ -31,7 +31,6 @@ void vala_lex(VUnit *unit, const char *source) {
     int line = 1;
     const char *s = source;
     VPreprocessor pp = {.active = true};
-    unit->token_count = 0;
     for (;;) {
         if (*s && isspace((unsigned char)*s)) {
             if (*s++ == '\n') line++;

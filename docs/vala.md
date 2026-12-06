@@ -98,8 +98,13 @@ lambdas with expression or block bodies. A delegate marked
 `[CCode (has_target = false)]` can be passed as a native function pointer.
 Other delegates can capture local scalars and constants. Closures share
 mutable scalar storage, and an owning delegate keeps that storage alive
-when it is returned or copied. Capturing arbitrary reference types and
-general VAPI loading remain outside this subset.
+when it is returned or copied. Capturing arbitrary reference types is
+outside this subset.
+
+Use `--vapidir DIR --pkg NAME` to read `DIR/NAME.vapi` in addition to the
+package's native linker metadata. This supports declarations that fit the
+frontend's native ABI subset, including functions and opaque compact
+classes using supported `CCode` options.
 
 `GLib.HashTable<K,V>` supports string, pointer, and up to 32-bit integer
 keys and values. The constructor accepts native hash and equality
@@ -162,6 +167,6 @@ arrays, and common control flow. On platforms with libc `asprintf`,
 `"value=%d".printf (42)` returns a formatted string. Owning string locals
 and class fields release their contents when overwritten or destroyed,
 and `unowned string` can refer to a borrowed native string. String array
-elements and struct fields use borrowed storage. VAPI files, inheritance
+elements and struct fields use borrowed storage. Full upstream VAPI coverage, inheritance
 and GObject registration, properties, generics, and dynamic array ownership
 are outside the current subset.

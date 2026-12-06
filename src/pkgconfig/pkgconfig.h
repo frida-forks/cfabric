@@ -12,6 +12,7 @@ void cf_pkg_config_resolve(CfPkgConfig *config);
 void cf_pkg_config_load(const CfPkgConfig *config);
 bool cf_pkg_config_has(const CfPkgConfig *config, const char *package);
 char *const *cf_pkg_config_cflags(const CfPkgConfig *config, size_t *count);
+char *const *cf_pkg_config_requests(const CfPkgConfig *config, size_t *count);
 char *const *cf_pkg_config_libs(const CfPkgConfig *config, size_t *count);
 
 #endif

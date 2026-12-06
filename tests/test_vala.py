@@ -582,6 +582,19 @@ def main():
         expect(run(*posix_cli, switches), code=42)
         by_ref = fixture(directory, "by_ref.vala", BY_REFERENCE)
         expect(run(*posix_cli, by_ref), code=42)
+        bindings = directory / "bindings"
+        bindings.mkdir()
+        fixture(bindings, "audit-vala.pc", "Name: Vala audit\nDescription: libc fixture\nVersion: 1.0\n")
+        fixture(bindings, "audit-vala.vapi", '''
+            [CCode (cheader_filename = "stdlib.h")]
+            namespace Audit {
+                [CCode (cname = "abs")]
+                public int absolute (int value);
+            }
+        ''')
+        vapi = fixture(directory, "vapi.vala", "using Audit; int main () { return Audit.absolute (-42); }")
+        vapi_env = {**os.environ, "PKG_CONFIG_PATH": str(bindings)}
+        expect(run(*posix_cli, "--pkg", "audit-vala", "--vapidir", bindings, vapi, env=vapi_env), code=42)
         expect(run(*posix_cli, closures, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
         expect(run(*posix_cli, "--link", posix), "posix\n")
         expect(run(*posix_cli, ROOT / "examples/vala/posix.vala"), "hello from POSIX\n")
@@ -646,6 +659,8 @@ def main():
             expect(run(*posix_cli, "-o", exe, compact))
             expect(run(exe), code=42)
             expect(run(*posix_cli, "-o", exe, closures))
+            expect(run(exe), code=42)
+            expect(run(*posix_cli, "--pkg=audit-vala", f"--vapidir={bindings}", "-o", exe, vapi, env=vapi_env))
             expect(run(exe), code=42)
             c_source = fixture(directory, "bridge.c", C_INTEROP)
             c_object = directory / "bridge.o"

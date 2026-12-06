@@ -425,6 +425,11 @@ char *const *cf_pkg_config_cflags(const CfPkgConfig *config, size_t *count) {
     return config ? config->cflags.items : NULL;
 }
 
+char *const *cf_pkg_config_requests(const CfPkgConfig *config, size_t *count) {
+    *count = config ? config->requests.count : 0;
+    return config ? config->requests.items : NULL;
+}
+
 char *const *cf_pkg_config_libs(const CfPkgConfig *config, size_t *count) {
     *count = config ? config->libs.count : 0;
     return config ? config->libs.items : NULL;

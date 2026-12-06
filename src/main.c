@@ -112,6 +112,7 @@ static void print_usage(void) {
         "  --lang=<name>          Select frontend (default: detect from extension)\n"
         "  --pkg <name>           Resolve compiler and linker flags from a .pc package\n"
         "  --profile=gobject|posix|libc  Select the Vala runtime (default: gobject)\n"
+        "  --vapidir <dir>       Search a directory for Vala package bindings\n"
         "  --version              Print the CFabric version and host ISA\n"
         "  --zbb                  RV64: use Zbb (cpop/ctz) instead of SWAR sequences\n"
         "  --density              Prefer compact encodings (Xtensa .n, RV64 RVC, x86 rel8/imm8)\n"
@@ -212,7 +213,8 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
         const char *arg = argv[i];
         if (!strcmp(arg, "--")) break;
         if (!files && !strcmp(arg, "-M")) return false;
-        if (!strcmp(arg, "-MT") || !strcmp(arg, "--pkg") || !strcmp(arg, "--profile")) { i++; continue; }
+        if (!strcmp(arg, "-MT") || !strcmp(arg, "--pkg") || !strcmp(arg, "--profile") ||
+            !strcmp(arg, "--vapidir")) { i++; continue; }
         if (!strcmp(arg, "-c")) { *compile_only = true; return false; }
         if (!strcmp(arg, "-e") || !strcmp(arg, "--link")) return false;
         if (is_shared_option(arg) && (!files || output || artifact)) return true;
@@ -949,6 +951,14 @@ int main(int argc, char **argv) {
             const char *name = a[5] == '=' ? a + 6 : (i + 1 < argc ? argv[++i] : "");
             if (!g_cf.packages) g_cf.packages = cf_pkg_config_new();
             cf_pkg_config_add(g_cf.packages, name);
+            continue;
+        }
+        if (!strcmp(a, "--vapidir") || !strncmp(a, "--vapidir=", 10)) {
+            const char *directory = a[9] == '=' ? a + 10 : (i + 1 < argc ? argv[++i] : "");
+            if (!*directory || *directory == '-') cf_die(0, "--vapidir requires a directory");
+            if (g_cf.vala_vapidir_count == sizeof(g_cf.vala_vapidirs) / sizeof(*g_cf.vala_vapidirs))
+                cf_die(0, "too many Vala binding directories");
+            g_cf.vala_vapidirs[g_cf.vala_vapidir_count++] = directory;
             continue;
         }
         if (strncmp(a, "--lang=", 7) == 0) {

@@ -132,8 +132,15 @@ typedef struct {
 } VSignalClosure;
 
 typedef struct {
+    char *text;
+    uint32_t first;
+} VBindingSource;
+
+typedef struct {
     VToken *tokens;
     size_t token_count, token_capacity;
+    VBindingSource *sources;
+    size_t source_count, source_capacity;
     VParam *params;
     size_t param_count, param_capacity;
     VField *fields;
@@ -187,6 +194,7 @@ typedef struct {
     VUnit *unit;
     uint32_t pos;
     CfStr space;
+    CfStr native_prefix;
     uint16_t record;
     VFunction *function;
     IPCore *core;
@@ -198,7 +206,7 @@ typedef struct {
     uint64_t address_taken[16];
     uint64_t captured_names[16];
     VType expected;
-    bool constant_context;
+    bool constant_context, binding_source;
 } VParser;
 
 enum VBindingFlags {
@@ -218,6 +226,7 @@ typedef struct {
 
 void *vala_grow(void *data, size_t *capacity, size_t element, size_t needed);
 void vala_lex(VUnit *unit, const char *source);
+void vala_load_bindings(VUnit *unit);
 VAttributes vala_attributes(VParser *p);
 void vala_symbol(VParser *p, char *out, CfStr symbol);
 const char *vala_preprocess(VPreprocessor *pp, const char *directive, int line);

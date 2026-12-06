@@ -219,7 +219,7 @@ static bool native_delegate(VParser *p, VType type) {
 
 static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, bool ctor, VAttributes attr) {
     VRecord *record = p->record == V_NO_RECORD ? NULL : &p->unit->records[p->record];
-    bool external = (mods & MOD_EXTERN) || (record && record->foreign);
+    bool external = (mods & MOD_EXTERN) || p->binding_source || (record && record->foreign);
     if (external && (vala_is_struct(p, result) || (ctor && (!record || !record->foreign))))
         cf_die(vala_line(p), "Vala: unsupported external result type");
     if (external && !native_delegate(p, result))
@@ -303,10 +303,11 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
     if (fn->receiver && fn->receiver_last) types[abi_count++] = vala_abi_type(VP(TY_VOID));
     if (external) {
         char cname[CF_IDENT_SIZE];
-        if (!attr.cname.len && record && record->cprefix.len) {
+        CfStr prefix = record && record->cprefix.len ? record->cprefix : p->native_prefix;
+        if (!attr.cname.len && prefix.len) {
             const char *part = ctor ? name.len ? "new_" : "new" : "";
             int n = snprintf(cname, sizeof(cname), "%.*s%s%.*s",
-                             CF_STR_FMT(record->cprefix), part, CF_STR_FMT(name));
+                             CF_STR_FMT(prefix), part, CF_STR_FMT(name));
             if (n < 0 || (size_t)n >= sizeof(cname)) cf_die(vala_line(p), "Vala: external name too long");
             attr.cname = cf_str(cname, (size_t)n);
         } else if (!attr.cname.len) {
@@ -518,10 +519,13 @@ static void declarations(VParser *p, bool predeclare) {
         if (vala_take_word(p, CF_STR_LIT("namespace"))) {
             if (p->space.len) cf_die(vala_line(p), "Vala: nested namespaces are unsupported");
             p->space = vala_name(p);
+            CfStr previous_prefix = p->native_prefix;
+            if (p->binding_source && attr.cprefix.len) p->native_prefix = attr.cprefix;
             vala_expect(p, '{', "'{' after namespace");
             declarations(p, predeclare);
             vala_expect(p, '}', "'}' after namespace");
             p->space = (CfStr){0};
+            p->native_prefix = previous_prefix;
             continue;
         }
         bool class_type = vala_take_word(p, CF_STR_LIT("class"));
@@ -529,8 +533,8 @@ static void declarations(VParser *p, bool predeclare) {
         if (attr.flags && !enum_type) cf_die(vala_line(p), "Vala: Flags attribute requires an enum");
         if (class_type || enum_type || vala_take_word(p, CF_STR_LIT("struct"))) {
             CfStr name = vala_name(p);
-            bool foreign = (mods & MOD_EXTERN) != 0;
-            if (foreign && !attr.compact)
+            bool foreign = (mods & MOD_EXTERN) || (p->binding_source && class_type);
+            if (foreign && !attr.compact && !p->binding_source)
                 cf_die(vala_line(p), "Vala: external classes require [Compact]");
             if (vala_kind(p) == ':')
                 cf_die(vala_line(p), "Vala: inheritance and interface implementation are unsupported");
@@ -1534,6 +1538,19 @@ static void prepare_defaults(VParser *p) {
     }
 }
 
+static void parse_sources(VParser *p, uint32_t first, bool predeclare) {
+    p->binding_source = true;
+    for (size_t i = 0; i < p->unit->source_count; i++) {
+        p->pos = p->unit->sources[i].first;
+        declarations(p, predeclare);
+        vala_expect(p, V_EOF, "end of Vala binding");
+    }
+    p->binding_source = false;
+    p->pos = first;
+    declarations(p, predeclare);
+    vala_expect(p, V_EOF, "end of source");
+}
+
 void vala_compile_pipeline(const char *source) {
     int64_t start = cf_now_ns();
     cf_reset_ir();
@@ -1545,13 +1562,14 @@ void vala_compile_pipeline(const char *source) {
     unit.retain_core = -1;
     unit.closure_release_core = -1;
     unit.closure_count = unit.capture_count = 0;
+    unit.token_count = 0;
+    vala_load_bindings(&unit);
+    uint32_t first = (uint32_t)unit.token_count;
     vala_lex(&unit, source);
     VParser p = {.unit = &unit, .record = V_NO_RECORD, .self = V_NONE};
     vala_import_gobject(&p);
-    declarations(&p, true);
-    vala_expect(&p, V_EOF, "end of source");
-    p.pos = 0;
-    declarations(&p, false);
+    parse_sources(&p, first, true);
+    parse_sources(&p, first, false);
     for (uint16_t i = 0; i < unit.import_count; i++) {
         CfStr name = unit.imports[i];
         if ((cf_str_eq(name, CF_STR_LIT("GLib")) && vala_has_glib()) ||

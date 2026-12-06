@@ -792,6 +792,8 @@ typedef struct {
     uint32_t  inc_dir_count;
     struct CfPkgConfig *packages;
     CfValaProfile vala_profile;
+    const char *vala_vapidirs[32];
+    uint8_t vala_vapidir_count;
     char      base_dir[256];
     uint32_t  cli_def_count;
 
