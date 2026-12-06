@@ -86,6 +86,9 @@ header. An owning local releases the instance at scope exit, while an
 instance fields.
 Use `~ClassName ()` to run a destructor before the compiler releases the
 instance's fields and storage.
+Native classes support automatic properties and custom `get` and `set`
+accessors. Accessors call native methods, and automatic properties store
+their value in the instance.
 
 ## Native calls
 
@@ -178,5 +181,5 @@ can interpolate scalars and strings using `$name` and `$(expression)`.
 Owning string locals and class fields release their contents when overwritten
 or destroyed. String array elements and struct fields use borrowed storage.
 
-Full upstream VAPI coverage, inheritance and GObject registration, properties,
+Full upstream VAPI coverage, inheritance and GObject registration,
 user-defined generics, and multidimensional arrays are outside the current subset.

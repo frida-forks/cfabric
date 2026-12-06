@@ -194,6 +194,22 @@ class Owner {
 void main () { var owner = new Owner (); }
 """
 
+PROPERTIES = """
+class Counter {
+    private int stored = 1;
+    public int current {
+        get { return stored + 1; }
+        set { stored = value * 2; }
+    }
+    public int automatic { get; set; default = 5; }
+}
+int main () {
+    var c = new Counter ();
+    c.current = 18;
+    return c.current + c.automatic;
+}
+"""
+
 DELEGATES = r"""
 delegate int Mapper (int n);
 int increment (int n) { return n + 1; }
@@ -657,6 +673,8 @@ def main():
         expect(run(*posix_cli, compact), code=42)
         destructors = fixture(directory, "destructors.vala", DESTRUCTORS)
         expect(run(*posix_cli, destructors), "owner=7\nresource=7\n")
+        properties = fixture(directory, "properties.vala", PROPERTIES)
+        expect(run(*posix_cli, properties), code=42)
         delegates = fixture(directory, "delegates.vala", DELEGATES)
         expect(run(*posix_cli, delegates), code=42)
         closures = fixture(directory, "closures.vala", CLOSURES)

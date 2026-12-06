@@ -388,6 +388,61 @@ static void declare_constant(VParser *p, uint8_t mods, CfStr symbol) {
     };
 }
 
+static uint16_t define_accessor(VParser *p, VType type, bool setter) {
+    VUnit *u = p->unit;
+    if (u->function_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
+    uint16_t core = vala_native_core(p, setter ? "property_set" : "property_get", setter ? 2 : 1);
+    uint16_t id = u->function_count++;
+    u->functions[id] = (VFunction){
+        .name = setter ? CF_STR_LIT("<setter>") : CF_STR_LIT("<getter>"),
+        .record = p->record, .receiver = true, .space = p->space, .core = core,
+        .result = setter ? VT(TY_VOID) : type, .body = p->pos,
+        .params = (uint32_t)u->param_count, .count = setter,
+    };
+    if (setter) {
+        u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), u->param_count + 1);
+        u->params[u->param_count++] = (VParam){.name = CF_STR_LIT("value"), .type = type};
+        g_cf.param_types[g_cf.cores[core].param_offset + 1] = vala_abi_type(type);
+    }
+    g_cf.cores[core].ret_type = vala_abi_type(u->functions[id].result);
+    skip_block(p);
+    return id + 1;
+}
+
+static void define_property(VParser *p, VField *field) {
+    if (field->type.array || vala_is_struct(p, field->type) || vala_is_delegate(field->type))
+        cf_die(vala_line(p), "Vala: property requires a scalar or class type");
+    field->property = true;
+    bool automatic = false;
+    while (!vala_take(p, '}')) {
+        if (vala_take_word(p, CF_STR_LIT("default"))) {
+            if (field->initializer) cf_die(vala_line(p), "Vala: duplicate property default");
+            vala_expect(p, '=', "'=' in property default");
+            field->initializer = p->pos;
+            skip_initializer(p);
+            vala_expect(p, ';', "';' after property default");
+            continue;
+        }
+        bool setter = vala_take_word(p, CF_STR_LIT("set"));
+        if (!setter && !vala_take_word(p, CF_STR_LIT("get")))
+            cf_die(vala_line(p), "Vala: expected a property accessor");
+        bool *seen = setter ? &field->writable : &field->readable;
+        if (*seen) cf_die(vala_line(p), "Vala: duplicate property accessor");
+        *seen = true;
+        if (vala_take(p, ';')) {
+            automatic = true;
+        } else {
+            uint16_t id = define_accessor(p, field->type, setter);
+            if (setter) field->setter = id;
+            else field->getter = id;
+        }
+    }
+    if (!field->readable && !field->writable)
+        cf_die(vala_line(p), "Vala: property requires an accessor");
+    if ((automatic || field->initializer) && (field->getter || field->setter))
+        cf_die(vala_line(p), "Vala: cannot combine automatic and custom property accessors");
+}
+
 static void declare_member(VParser *p, VRecord *record) {
     VAttributes attr = vala_attributes(p);
     uint8_t mods = modifiers(p);
@@ -427,16 +482,20 @@ static void declare_member(VParser *p, VRecord *record) {
     if (record->compact && !record->opaque && !(mods & MOD_PUBLIC))
         cf_die(vala_line(p), "Vala: private compact fields require [Compact (opaque = true)]");
     if (vala_field(p, p->record, name)) cf_die(vala_line(p), "Vala: duplicate field '%.*s'", CF_STR_FMT(name));
-    uint32_t initializer = 0;
-    if (vala_take(p, '=')) {
-        initializer = p->pos;
-        skip_initializer(p);
+    VField field = {.name = name, .type = type, .private = !(mods & MOD_PUBLIC)};
+    if (vala_take(p, '{')) {
+        if (!record->is_class) cf_die(vala_line(p), "Vala: a property requires a class");
+        define_property(p, &field);
+    } else {
+        if (vala_take(p, '=')) {
+            field.initializer = p->pos;
+            skip_initializer(p);
+        }
+        vala_expect(p, ';', "';' after field declaration");
     }
-    vala_expect(p, ';', "';' after field declaration");
     p->unit->fields = vala_grow(p->unit->fields, &p->unit->field_capacity,
                                sizeof(*p->unit->fields), p->unit->field_count + 1);
-    p->unit->fields[p->unit->field_count++] = (VField){.name = name, .type = type, .initializer = initializer,
-                                                        .private = !(mods & MOD_PUBLIC)};
+    p->unit->fields[p->unit->field_count++] = field;
     record->field_count++;
 }
 
@@ -636,6 +695,7 @@ static void layout(VParser *p, VRecord *record) {
     uint32_t alignment = refcount ? 8 : 1;
     for (uint32_t i = 0; i < record->field_count; i++) {
         VField *field = &p->unit->fields[record->first_field + i];
+        if (field->getter || field->setter) continue;
         field->managed_string = record->is_class && vala_owns_string(field->type);
         if (vala_is_struct(p, field->type))
             layout(p, &p->unit->records[field->type.base - TY_STRUCT_BASE]);

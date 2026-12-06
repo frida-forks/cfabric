@@ -9,6 +9,7 @@ static bool is_imported(VParser *p, CfStr name) {
 }
 
 static VExpr address_of(VParser *p, VExpr value) {
+    if (value.property) cf_die(vala_line(p), "Vala: cannot take the address of a property");
     if (value.read_only) cf_die(vala_line(p), "Vala: cannot take the address of a captured variable");
     if (value.place != V_MEMORY && !vala_is_struct(p, value.type))
         cf_die(vala_line(p), "Vala: address requires a memory-backed value");
@@ -809,6 +810,12 @@ static VExpr expression(VParser *p, int minimum) {
                 left = vala_append_array(p, left, right);
             } else if (left.place == V_SUBSCRIPT) {
                 left = vala_collection_set(p, left, right);
+            } else if (left.property) {
+                right = vala_convert(p, right, left.type, false);
+                VExpr borrowed = right;
+                borrowed.owned_reference = false;
+                vala_assign(p, left, borrowed, false);
+                left = right;
             } else {
                 vala_assign(p, left, right, false);
                 left = vala_rvalue(p, left);

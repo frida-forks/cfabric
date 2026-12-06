@@ -158,6 +158,13 @@ uint16_t vala_read_parameter(VParser *p, VType type) {
 }
 
 VExpr vala_rvalue(VParser *p, VExpr value) {
+    if (value.property && !value.readable)
+        cf_die(vala_line(p), "Vala: property has no getter");
+    if (value.place == V_PROPERTY) {
+        const VFunction *getter = &p->unit->functions[value.getter - 1];
+        VExpr receiver = vala_value(VP(TY_VOID), value.wire);
+        return vala_call_function(p, getter, receiver, NULL, 0);
+    }
     uint8_t flags = vala_flags(value.type);
     if (value.place == V_SLOT) {
         value.wire = read_slot(p, value.type, value.wire);
@@ -177,6 +184,7 @@ VExpr vala_rvalue(VParser *p, VExpr value) {
     }
     value.place = V_VALUE;
     value.offset = 0;
+    value.property = false;
     return value;
 }
 
@@ -263,9 +271,12 @@ uint16_t vala_bool(VParser *p, VExpr value) {
 }
 
 VExpr vala_member(const VField *field, uint16_t receiver) {
-    return (VExpr){.type = field->type, .place = V_MEMORY, .wire = receiver,
+    return (VExpr){.type = field->type, .place = field->getter || field->setter ? V_PROPERTY : V_MEMORY,
+                   .wire = receiver,
                    .length = V_NONE, .offset = (int32_t)field->offset,
-                   .managed_string = field->managed_string};
+                   .managed_string = field->managed_string, .property = field->property,
+                   .readable = field->readable, .writable = field->writable,
+                   .getter = field->getter, .setter = field->setter};
 }
 
 void vala_copy(VParser *p, uint16_t dest, uint16_t source, uint32_t size, uint32_t alignment) {
@@ -311,6 +322,15 @@ void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
     if (!initialize && target.read_only)
         cf_die(vala_line(p), "Vala: writing a captured variable is unsupported");
     if (target.place == V_VALUE) cf_die(vala_line(p), "Vala: assignment requires writable storage");
+    if (target.property && !target.writable && !initialize)
+        cf_die(vala_line(p), "Vala: property has no setter");
+    if (target.place == V_PROPERTY) {
+        if (!target.setter) cf_die(vala_line(p), "Vala: property has no setter");
+        const VFunction *setter = &p->unit->functions[target.setter - 1];
+        VExpr receiver = vala_value(VP(TY_VOID), target.wire);
+        vala_call_function(p, setter, receiver, &source, 1);
+        return;
+    }
     source = vala_convert(p, source, target.type, false);
     uint8_t flags = vala_flags(target.type);
     if (vala_is_struct(p, target.type)) {
@@ -930,6 +950,7 @@ static void emit_reference_helper(VParser *p, int id, const VRecord *record) {
         }
         for (uint32_t i = 0; i < record->field_count; i++) {
             VField *field = &p->unit->fields[record->first_field + i];
+            if (field->getter || field->setter) continue;
             if (!field->managed_string && !vala_owns_class(p, field->type)) continue;
             VExpr value = vala_member(field, address);
             value.owned_reference = true;

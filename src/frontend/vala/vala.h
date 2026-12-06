@@ -63,7 +63,9 @@ typedef struct {
     VType type;
     uint32_t offset;
     uint32_t initializer;
+    uint16_t getter, setter;
     bool private, managed_string;
+    bool property, readable, writable;
 } VField;
 
 enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_LIST, V_COLLECTION_SLIST,
@@ -164,13 +166,14 @@ typedef struct {
     size_t closure_count, closure_capacity;
 } VUnit;
 
-enum VPlace { V_VALUE, V_SLOT, V_MEMORY, V_SUBSCRIPT };
+enum VPlace { V_VALUE, V_SLOT, V_MEMORY, V_SUBSCRIPT, V_PROPERTY };
 
 typedef struct {
     VType type;
     uint16_t wire;       /* value wire, slot number, or memory address */
     uint16_t length;     /* array length wire or slot */
     int32_t offset;      /* field displacement for a memory place */
+    uint16_t getter, setter;
     enum VPlace place;
     enum VParamMode argument_mode;
     bool owned_reference; /* temporary whose ownership can be transferred */
@@ -178,6 +181,7 @@ typedef struct {
     bool temporary_record, read_only, constant, boxed;
     bool subscript_owner, subscript_key_owner;
     bool stack_array, managed_array;
+    bool property, readable, writable;
 } VExpr;
 
 typedef struct {
