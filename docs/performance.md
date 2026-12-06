@@ -63,7 +63,7 @@ The native matrices in sections 1 and 2 were collected on **Apple Silicon (`arm6
 | :--- | :--- | :--- | :--- |
 | **Stripped Binary Size** | **391 KB macOS / 302 KB Linux (`-Os`); 488 KB macOS / 514 KB Linux (`-O2`)** *(every target in 1 bin; reproduce with `make size`)* | 398–407 KB *(1 arch per bin)* | 118.8 MB *(compiler binary alone)* |
 | **C Standard Coverage** | Synthesizable C99 + virtual headers + `dlsym` `libc` | Full C99 / partial C11 + real SDK headers | Full C89/C99/C11/C17/C23 |
-| **Optimization Passes** | Const fold, magic-div `SMULH` SR, known-bits width elimination, LVN & dominating Load-CSE + object/static non-aliasing Store-to-Load Forwarding, static BSS grouping & `addr_taken` analysis, LICM, SROA (`OP_STACK_ADDR` -> `FlopSlot`), DSP FMA/LEA fusion, hardware `fmin`/`fmax`/`popcnt`/`ctz` & inline FP literal pools, branchless MUX & netlist if-conversion, `tbz`/`tst`/`cinc`/`ccmp`/`ldp`/`stp`, selective multi-round inlining + dead static pruning, associative TRE accumulator loopify, sibling TCO, entry shrink-wrapping, counted-loop unrolling, hot first-iteration loop peeling & latch fallthrough, 128-bit NEON/SSE SIMD auto-vectorizer (fill/copy/arith/SAXPY/sum/FMA/min-max/shifted DP relaxation), sliding-window global-addr hoisting, cold-exit outlining, CFG peepholes, DCE, Exact-CFG Interval-Coloring & ABI-Coalescing PnR | Single-pass naive register/stack codegen | Full LLVM SSA, LICM, inlining, auto-vectorization |
+| **Optimization Passes** | Const fold, magic-div `SMULH` SR, known-bits width elimination, LVN & dominating Load-CSE + object/static non-aliasing Store-to-Load Forwarding, static BSS grouping & `addr_taken` analysis, LICM, SROA (`OP_STACK_ADDR` -> `FlopSlot`), DSP FMA/LEA fusion, hardware `fmin`/`fmax`/`popcnt`/`ctz` & inline FP literal pools, branchless MUX & netlist if-conversion, `tbz`/`tst`/`cinc`/`ccmp`/`ldp`/`stp`, selective multi-round inlining + dead static pruning, associative TRE accumulator loopify, sibling TCO, entry shrink-wrapping, counted-loop unrolling, hot first-iteration loop peeling & latch fallthrough, 128-bit NEON/SSE SIMD auto-vectorizer (fill/copy/arith/SAXPY/sum/FMA/min-max/shifted DP relaxation/masked-blit select), sliding-window global-addr hoisting, cold-exit outlining, CFG peepholes, DCE, Exact-CFG Interval-Coloring & ABI-Coalescing PnR | Single-pass naive register/stack codegen | Full LLVM SSA, LICM, inlining, auto-vectorization |
 | **Targets in Single Binary** | ARM64 + x86-64 + RV64 + Verilog-2001 + Bare-Metal (ARM64 EL1, x86-64 Long Mode & RV64 M-Mode) | Single configured CPU | Multi-ISA (with external linker) |
 | **Embeddable In-Process JIT** | `libcfabric` (**~407 KB `-Os` / ~503 KB `-O2`**) | `libtcc` | LLVM OrcJIT (~tens of MB) |
 
@@ -692,6 +692,58 @@ Two coordinated optimization rounds improved standalone native executables and i
 | **`juggler` 24f EXE** *(Ratio vs `-O3`)* | 209.2 ms (`~1.26×`) | 126.46 ms (`1.24×`) | `1.22×` *(same-run `199.4` vs `163.4 ms`)* | **~1.7× speedup from baseline** |
 | **`make bench` ARM64 geomean** | 1.052× | 1.032× | **1.042× (`96.0%` of `-O3`)** | **2.42× faster than TCC** |
 | **`make bench` x86-64 geomean** | — | 1.131× | **1.139× (`87.8%` of `-O3`)** | **1.86× faster than TCC** (`Merge Sort 0.93×`) |
+
+### 8.3 Masked-blit SIMD template (Punity 2D+DSP)
+
+The 2D blit in `examples/punity/punity.h` is the hottest loop of the Punity
+benchmark:
+
+```c
+for (y = 0; y != dst_h; ++y) {
+    for (x = 0; x != dst_w; ++x) {
+        *dst = *src ? *src : *dst;   /* or, with a constant colour: ? mask : */
+        src += src_step_x;
+        dst += dst_step_x;
+    }
+    dst += dst_step_y;
+    src += src_step_y;
+}
+```
+
+Every earlier vectorizer template missed it for four independent reasons: the
+loop condition is `!=` rather than `<`; the body is a long, branchy ternary
+rather than a single assignment; the accesses are a pointer walk rather than
+`arr[iv]`; and the IR had no vector compare at all (only
+`VLOAD/VSTORE/VSPLAT/VADD/VSUB/VMUL/VFMA/VBIT/VMIN/VMAX/VHSUM`).
+
+The new `V8` template (`try_synth_simd_blit()` in `src/frontend/c/c_synth.c`)
+matches exactly that body shape and runs 16 bytes per iteration:
+
+- `OP_VCMPEQZ` (new: NEON `cmeq vd.16b, vn.16b, #0`, SSE2 `pcmpeqb`) turns the
+  `*src` test into an all-ones lane mask;
+- the existing bitwise vector ops turn the ternary into a select: with the
+  source colour `out = src | (m & dst)`, with a constant colour
+  `out = maskvec ^ (m & (maskvec ^ dst))`, where `m` is set where `*src == 0`;
+- a runtime guard falls back to the original scalar loop when either pointer
+  step is not exactly `+1` (hflip's source step is `-1`) or when `dst`
+  overlaps `src` from above (an in-place blit whose destination is within one
+  vector of the source); the induction variable, both pointers and the row
+  remainder are carried exactly, so partial rows and odd widths stay correct;
+- counted-loop matching now also accepts `!=` conditions; unrolling,
+  parallelisation and the other SIMD templates remain restricted to `<`.
+
+Measured on the in-process ARM64 benchmark (`bench/benchmark_vs_clang.py`, the
+current 19-kernel corpus; the tables above predate several kernels):
+
+| Metric | Before | After | Clang `-O3` |
+| :--- | :---: | :---: | :---: |
+| Punity 2D+DSP runtime | 18.65 ms (`1.32×`) | **10.81 ms (`0.77×`)** | 14.00 ms |
+| Corpus geometric mean | `0.908×` | **`0.881×`** | `1.000×` |
+
+Punity's checksum is unchanged (bit-identical output to Clang), and the new
+`tests/programs/41_simd_masked_blit.c` pins both select forms, vector
+multiple/remainder/short widths, the hflip fallback and overlapping in-place
+blits.
 
 ## 9. Key Takeaways
 
