@@ -32,6 +32,7 @@ Scalar arrays also accept runtime lengths. A local initialized with a
 literal or immediate length can use a stack buffer when its binding is
 stable. Dynamically allocated local arrays own their storage, and assigning
 an existing array to another owning variable copies its elements.
+Vala-defined functions can return an owning scalar array with its length.
 
 Enums support scoped member names, explicit values, casts to and from
 integers, and comparisons between values of the same type. A `[Flags]`

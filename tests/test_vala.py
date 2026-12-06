@@ -54,6 +54,19 @@ int main (string[] args) {
 }
 """
 
+ARRAY_RESULTS = """
+int[] values (int n) {
+    int[] a = new int[n];
+    a[n - 1] = 37;
+    return a;
+}
+int[] literal () { return {2, 3}; }
+int main () {
+    var result = values (5);
+    return result[4] + literal ()[1] + literal ().length;
+}
+"""
+
 STRING_FORMAT = r"""
 class Message {
     public string text = "start";
@@ -574,6 +587,8 @@ def main():
         expect(run(*posix_cli, "--lang=vala", "-e", NUMERIC), "49 32 3 4 none\n")
         dynamic = fixture(directory, "dynamic.vala", DYNAMIC_ARRAYS)
         expect(run(*posix_cli, dynamic, "argument"), code=42)
+        arrays = fixture(directory, "array_results.vala", ARRAY_RESULTS)
+        expect(run(*posix_cli, arrays), code=42)
         expect(run(*posix_cli, formatting), formatted_output)
         expect(run(*posix_cli, formatting, env={**os.environ, "CF_NO_OPT": "1"}), formatted_output)
         concat = fixture(directory, "concat.vala", CONCAT)

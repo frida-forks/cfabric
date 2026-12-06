@@ -229,7 +229,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
         cf_die(vala_line(p), "Vala: duplicate function '%.*s'", CF_STR_FMT(name));
     if (p->unit->function_count == MAX_CORES)
         cf_die(vala_line(p), "Vala: too many functions");
-    if (result.array) cf_die(vala_line(p), "Vala: returning arrays is unsupported");
+    if (result.array && external) cf_die(vala_line(p), "Vala: returning native arrays requires a binding ABI");
     if (ctor && (mods & MOD_STATIC)) cf_die(vala_line(p), "Vala: a constructor cannot be static");
     VFunction *fn = &p->unit->functions[p->unit->function_count++];
     *fn = (VFunction){.name = name, .space = p->space, .record = p->record, .result = result,
@@ -301,6 +301,10 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
         vala_expect(p, ')', "')'");
     }
     if (fn->receiver && fn->receiver_last) types[abi_count++] = vala_abi_type(VP(TY_VOID));
+    if (result.array) {
+        if (abi_count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
+        types[abi_count++] = vala_abi_type(VP(TY_I32));
+    }
     if (external) {
         char cname[CF_IDENT_SIZE];
         CfStr prefix = record && record->cprefix.len ? record->cprefix : p->native_prefix;
@@ -983,6 +987,8 @@ static void foreach_statement(VParser *p) {
 
 static void emit_return(VParser *p, VExpr value) {
     VType type = p->function->result;
+    if (type.array && type.unowned && value.type.array && !value.type.unowned)
+        cf_die(vala_line(p), "Vala: cannot return an owning array as unowned");
     if (vala_is_struct(p, type)) {
         VExpr target = {.type = type, .place = V_MEMORY, .wire = p->result};
         vala_assign(p, target, value, true);
@@ -990,12 +996,15 @@ static void emit_return(VParser *p, VExpr value) {
     } else {
         value = vala_convert(p, value, type, false);
         bool delegate = vala_delegate_has_target(p, type);
-        if (vala_owns_class(p, type) || vala_owns_string(type) || (delegate && !type.unowned))
+        if (vala_owns_class(p, type) || vala_owns_string(type) ||
+            ((delegate || type.array) && !type.unowned))
             value = vala_own(p, value);
         else if (type.unowned && (value.owned_reference || value.managed_string))
             cf_die(vala_line(p), "Vala: cannot return an owned value as unowned");
         if (delegate)
             vala_store_pointer(p, p->result, 0, value.length == V_NONE ? vala_int(p, 0) : value.length);
+        else if (type.array)
+            vala_node(p, OP_MEM_ST, 0, MEM_I32, p->result, V_NONE, value.length, 0);
     }
     if (p->function->entry && vala_types_equal(type, VT(TY_VOID)))
         value = vala_value(VT(TY_I32), vala_int(p, 0));
@@ -1102,8 +1111,9 @@ static bool statement_inner(VParser *p) {
     }
     if (vala_take(p, ';')) return true;
     if (vala_take_word(p, CF_STR_LIT("return"))) {
-        VExpr value = vala_kind(p) == ';' ? vala_value(VT(TY_VOID), V_NONE) :
-                      vala_expected_expr(p, p->function->result);
+        VType type = p->function->result;
+        VExpr value = type.array && vala_take(p, '{') ? array_initializer(p, type) :
+                      vala_kind(p) == ';' ? vala_value(VT(TY_VOID), V_NONE) : vala_expected_expr(p, type);
         vala_expect(p, ';', "';' after return");
         emit_return(p, value);
         return false;
@@ -1212,6 +1222,7 @@ static void lower_function(VParser *p, VFunction *fn) {
         local(p, param->name, value, value.managed_string || vala_owns_class(p, value.type) ||
               (vala_delegate_has_target(p, value.type) && !value.type.unowned));
     }
+    if (fn->result.array) result = parameter(p, VP(TY_I32));
     uint16_t context = fn->closure_context ? vala_read_parameter(p, VP(TY_VOID)) : V_NONE;
     p->self = fn->receiver ? vala_rvalue(p, self).wire : V_NONE;
     p->result = result.place == V_SLOT ? vala_rvalue(p, result).wire : V_NONE;

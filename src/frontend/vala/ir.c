@@ -498,6 +498,10 @@ VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
     }
     if (function->receiver && function->receiver_last)
         lowered[used++] = vala_value(VP(TY_VOID), vala_rvalue(p, receiver).wire);
+    if (function->result.array) {
+        result.length = vala_stack(p, 4, 4);
+        lowered[used++] = vala_value(VP(TY_I32), result.length);
+    }
     uint8_t fixed = used;
     for (uint8_t i = function->count; i < count; i++)
         lowered[used++] = variadic_arg(p, args[i]);
@@ -505,9 +509,11 @@ VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
                          indirect ? VT(TY_VOID) : function->result, lowered, used, fixed);
     if (!indirect) result.wire = wire;
     if (delegate_result) result.length = vala_load_pointer(p, result.length, 0);
+    else if (function->result.array)
+        result.length = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_I32, result.length, V_NONE, V_NONE, 0);
     if (function->floating_result) result = vala_ref_sink(p, result);
     result.owned_reference = vala_owns_class(p, result.type) ||
-                             (delegate_result && !result.type.unowned) ||
+                             ((delegate_result || result.type.array) && !result.type.unowned) ||
                              (!function->external && vala_owns_string(result.type));
     if (function->receiver) vala_discard(p, receiver);
     for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
