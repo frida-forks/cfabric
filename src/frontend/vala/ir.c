@@ -349,7 +349,8 @@ VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
         result.wire = vala_stack(p, vala_size(p, result.type), vala_align(p, result.type));
         lowered[used++] = vala_value(VP(TY_VOID), result.wire);
     }
-    if (function->receiver) lowered[used++] = vala_value(VP(TY_VOID), vala_rvalue(p, receiver).wire);
+    if (function->receiver && !function->receiver_last)
+        lowered[used++] = vala_value(VP(TY_VOID), vala_rvalue(p, receiver).wire);
     for (uint8_t i = 0; i < function->count; i++) {
         const VParam *param = &p->unit->params[function->params + i];
         VType type = param->type;
@@ -360,9 +361,11 @@ VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
         if (type.array && param->length_first)
             lowered[used++] = vala_value(VT(TY_I32), arg.length);
         lowered[used++] = arg;
-        if (type.array && !param->length_first)
+        if (type.array && !param->length_first && !param->no_length)
             lowered[used++] = vala_value(VT(TY_I32), arg.length);
     }
+    if (function->receiver && function->receiver_last)
+        lowered[used++] = vala_value(VP(TY_VOID), vala_rvalue(p, receiver).wire);
     uint8_t fixed = used;
     for (uint8_t i = function->count; i < count; i++)
         lowered[used++] = variadic_arg(p, args[i]);
@@ -483,13 +486,38 @@ VExpr vala_ref_sink(VParser *p, VExpr object) {
     return object;
 }
 
-static void foreign_reference(VParser *p, VExpr value, bool retain) {
+static VExpr foreign_reference(VParser *p, VExpr value, bool retain) {
+    VRecord *record = &p->unit->records[value.type.base - TY_STRUCT_BASE];
+    char name[CF_IDENT_SIZE];
+    const char *symbol = retain ? "g_object_ref" : "g_object_unref";
+    bool copied = false;
+    bool use_result = retain;
+    if (record->compact) {
+        CfStr hook;
+        if (retain) {
+            hook = record->ref_function.len ? record->ref_function : record->dup_function;
+            copied = !record->ref_function.len && record->dup_function.len;
+            use_result = copied || !record->ref_function_void;
+            if (!hook.len) cf_die(vala_line(p), "Vala: use unowned to borrow a compact class");
+        } else {
+            hook = record->unref_function.len ? record->unref_function : record->free_function;
+            if (!hook.len) cf_die(vala_line(p), "Vala: owning external compact classes require a cleanup function");
+        }
+        vala_symbol(p, name, hook);
+        symbol = name;
+    }
     uint16_t address = vala_rvalue(p, value).wire;
+    VExpr slot;
+    if (copied) {
+        slot = (VExpr){.type = VP(TY_VOID), .place = V_SLOT, .wire = vala_slot(p, VP(TY_VOID))};
+        vala_assign(p, slot, vala_value(slot.type, address), true);
+    }
     uint32_t done = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRZ, address, done);
-    gobject_call(p, retain ? "g_object_ref" : "g_object_unref",
-                 retain ? VP(TY_VOID) : VT(TY_VOID), address);
+    VExpr result = gobject_call(p, symbol, use_result ? VP(TY_VOID) : VT(TY_VOID), address);
+    if (copied) vala_assign(p, slot, result, true);
     vala_branch(p, OP_LABEL, V_NONE, done);
+    return vala_value(value.type, copied ? vala_rvalue(p, slot).wire : address);
 }
 
 VExpr vala_own(VParser *p, VExpr value) {
@@ -510,7 +538,7 @@ VExpr vala_own(VParser *p, VExpr value) {
         vala_branch(p, OP_LABEL, V_NONE, done);
         value = vala_rvalue(p, copy);
     } else if (vala_is_foreign(p, value.type)) {
-        foreign_reference(p, value, true);
+        value = foreign_reference(p, value, true);
     } else if (vala_is_compact(p, value.type)) {
         if (value.wire == V_NONE || g_cf.nodes[value.wire].op != OP_CONST ||
             g_cf.consts[g_cf.nodes[value.wire].imm] != 0)

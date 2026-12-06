@@ -61,11 +61,12 @@ typedef struct {
 
 typedef struct {
     CfStr name, space;
+    CfStr cprefix, ref_function, unref_function, dup_function, free_function;
     uint32_t first_field, field_count, size, align;
     int release_core;
     uint16_t parent;
     const char *void_signal;
-    bool is_class, defined, laying_out, foreign, compact, opaque;
+    bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
 } VRecord;
 
 enum VParamMode { V_IN, V_REF, V_OUT };
@@ -74,7 +75,7 @@ typedef struct {
     CfStr name;
     VType type;
     enum VParamMode mode;
-    bool length_first;
+    bool length_first, no_length;
 } VParam;
 
 typedef struct {
@@ -83,8 +84,14 @@ typedef struct {
     uint32_t params, body;
     uint16_t record, core;
     uint8_t count;
-    bool receiver, ctor, entry, private, external, variadic, floating_result;
+    bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result;
 } VFunction;
+
+typedef struct {
+    CfStr cname, cprefix, ref_function, unref_function, dup_function, free_function;
+    double length_pos;
+    bool compact, opaque, no_length, length_pos_set, receiver_last, ref_function_void;
+} VAttributes;
 
 typedef struct {
     CfStr name;
@@ -180,6 +187,8 @@ typedef struct {
 
 void *vala_grow(void *data, size_t *capacity, size_t element, size_t needed);
 void vala_lex(VUnit *unit, const char *source);
+VAttributes vala_attributes(VParser *p);
+void vala_symbol(VParser *p, char *out, CfStr symbol);
 const char *vala_preprocess(VPreprocessor *pp, const char *directive, int line);
 uint32_t vala_string(VToken token);
 VExpr vala_number(VParser *p, VToken token);

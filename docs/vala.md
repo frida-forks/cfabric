@@ -87,6 +87,11 @@ VAPI loading and arbitrary delegate types remain outside this subset.
 
 Functions can also be declared directly in Vala source. Use extern to call
 a symbol with the same name or CCode to specify its native name.
+An `extern class` marked `[Compact]` can bind opaque C handles, with
+`CCode` specifying its native function prefix and its retain, copy, or
+cleanup hooks. Native methods can place the receiver last with
+`instance_pos = -1`. Array parameters can omit or reposition their length
+using `array_length` and `array_length_pos`.
 
     [CCode (cname = "getpid", cheader_filename = "unistd.h")]
     extern int system_pid ();

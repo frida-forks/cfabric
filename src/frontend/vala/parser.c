@@ -143,43 +143,6 @@ static uint8_t modifiers(VParser *p) {
     }
 }
 
-static CfStr native_name(VParser *p) {
-    CfStr name = {0};
-    if (!vala_take(p, '[')) return name;
-    if (!vala_take_word(p, CF_STR_LIT("CCode"))) cf_die(vala_line(p), "Vala: expected CCode attribute");
-    vala_expect(p, '(', "'(' after CCode");
-    do {
-        CfStr key = vala_name(p);
-        vala_expect(p, '=', "'=' in CCode attribute");
-        VToken value = vala_peek(p);
-        vala_expect(p, V_TEXT, "quoted CCode attribute value");
-        if (cf_str_eq(key, CF_STR_LIT("cname")) && !name.len) name = value.text;
-        else if (!cf_str_eq(key, CF_STR_LIT("cheader_filename")))
-            cf_die(value.line, "Vala: unsupported or duplicate CCode option '%.*s'", CF_STR_FMT(key));
-    } while (vala_take(p, ','));
-    vala_expect(p, ')', "')' after CCode options");
-    vala_expect(p, ']', "']' after CCode attribute");
-    if (!name.len) cf_die(vala_line(p), "Vala: CCode requires a nonempty cname");
-    return name;
-}
-
-static bool compact_attribute(VParser *p, bool *opaque) {
-    if (vala_kind(p) != '[' ||
-        !vala_word(p->unit->tokens[p->pos + 1], CF_STR_LIT("Compact"))) return false;
-    p->pos += 2;
-    if (vala_take(p, '(') && !vala_take(p, ')')) {
-        if (!vala_take_word(p, CF_STR_LIT("opaque")))
-            cf_die(vala_line(p), "Vala: expected Compact option 'opaque'");
-        vala_expect(p, '=', "'=' in Compact attribute");
-        *opaque = vala_take_word(p, CF_STR_LIT("true"));
-        if (!*opaque && !vala_take_word(p, CF_STR_LIT("false")))
-            cf_die(vala_line(p), "Vala: expected boolean Compact option");
-        vala_expect(p, ')', "')' after Compact options");
-    }
-    vala_expect(p, ']', "']' after Compact attribute");
-    return true;
-}
-
 static void skip_block(VParser *p) {
     vala_expect(p, '{', "'{'");
     unsigned nesting = 1;
@@ -226,11 +189,12 @@ static void set_core_name(VParser *p, IPCore *core, VFunction *fn) {
         cf_die(vala_line(p), "Vala: mangled function name too long");
 }
 
-static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, bool ctor, CfStr symbol) {
-    bool external = (mods & MOD_EXTERN) != 0;
-    if (external && (p->record != V_NO_RECORD || vala_is_struct(p, result) || vala_is_class(p, result)))
-        cf_die(vala_line(p), "Vala: extern signatures require top-level functions with scalar ABI types");
-    if (!external && symbol.len) cf_die(vala_line(p), "Vala: CCode cname requires an extern declaration");
+static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, bool ctor, VAttributes attr) {
+    VRecord *record = p->record == V_NO_RECORD ? NULL : &p->unit->records[p->record];
+    bool external = (mods & MOD_EXTERN) || (record && record->foreign);
+    if (external && (vala_is_struct(p, result) || (ctor && (!record || !record->foreign))))
+        cf_die(vala_line(p), "Vala: unsupported external result type");
+    if (external && ctor) result = VT(TY_STRUCT_BASE + p->record);
     if (vala_function(p, p->record, p->space, name, ctor))
         cf_die(vala_line(p), "Vala: duplicate function '%.*s'", CF_STR_FMT(name));
     if (p->unit->function_count == MAX_CORES)
@@ -240,12 +204,13 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
     VFunction *fn = &p->unit->functions[p->unit->function_count++];
     *fn = (VFunction){.name = name, .space = p->space, .record = p->record, .result = result,
                       .params = (uint32_t)p->unit->param_count, .external = external,
-                      .receiver = p->record != V_NO_RECORD && !(mods & MOD_STATIC), .ctor = ctor,
+                      .receiver = record && !(mods & MOD_STATIC) && !(external && ctor), .ctor = ctor,
+                      .receiver_last = external && attr.receiver_last,
                       .private = (mods & MOD_PRIVATE) != 0};
     CType types[MAX_CALL_ARGS];
     uint8_t abi_count = 0;
     if (vala_is_struct(p, result)) types[abi_count++] = vala_abi_type(VP(TY_VOID));
-    if (fn->receiver) types[abi_count++] = vala_abi_type(VP(TY_VOID));
+    if (fn->receiver && !fn->receiver_last) types[abi_count++] = vala_abi_type(VP(TY_VOID));
     vala_expect(p, '(', "'('");
     if (!vala_take(p, ')')) {
         do {
@@ -254,6 +219,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
                 fn->variadic = true;
                 break;
             }
+            VAttributes param_attr = vala_attributes(p);
             enum VParamMode mode = vala_arg_mode(p);
             VType type = vala_type(p, true);
             CfStr param_name = vala_name(p);
@@ -263,32 +229,47 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
                     cf_die(vala_line(p), "Vala: ref and out require a scalar or struct extern parameter");
                 type.stars++;
             }
-            if (external && (type.array || vala_is_struct(p, type) || vala_is_class(p, type)))
+            if (external && vala_is_struct(p, type))
                 cf_die(vala_line(p), "Vala: use pointer types for aggregate extern parameters");
             if (vala_types_equal(type, VT(TY_VOID))) cf_die(vala_line(p), "Vala: parameter cannot have type void");
-            if (abi_count + (type.array ? 2 : 1) > MAX_CALL_ARGS)
+            bool no_length = external && type.array && (attr.no_length || param_attr.no_length);
+            bool has_length = type.array && !no_length;
+            if (param_attr.length_pos_set &&
+                (!external || !has_length || !(param_attr.length_pos > fn->count &&
+                 param_attr.length_pos < fn->count + 2.0 && param_attr.length_pos != fn->count + 1.0)))
+                cf_die(vala_line(p), "Vala: array_length_pos must place the length next to the array");
+            bool length_first = external && has_length && param_attr.length_pos_set &&
+                                param_attr.length_pos < fn->count + 1.0;
+            if (abi_count + 1 + has_length + (fn->receiver && fn->receiver_last) > MAX_CALL_ARGS)
                 cf_die(vala_line(p), "Vala: too many function parameters");
             p->unit->params = vala_grow(p->unit->params, &p->unit->param_capacity,
                                        sizeof(*p->unit->params), p->unit->param_count + 1);
-            p->unit->params[p->unit->param_count++] = (VParam){.name = param_name, .type = type, .mode = mode};
+            p->unit->params[p->unit->param_count++] = (VParam){
+                .name = param_name, .type = type, .mode = mode,
+                .length_first = length_first, .no_length = no_length,
+            };
             fn->count++;
+            if (length_first) types[abi_count++] = vala_abi_type(VT(TY_I32));
             types[abi_count++] = vala_abi_type(type);
-            if (type.array) types[abi_count++] = vala_abi_type(VT(TY_I32));
+            if (has_length && !length_first) types[abi_count++] = vala_abi_type(VT(TY_I32));
         } while (vala_take(p, ','));
         vala_expect(p, ')', "')'");
     }
+    if (fn->receiver && fn->receiver_last) types[abi_count++] = vala_abi_type(VP(TY_VOID));
     if (external) {
-        if (!symbol.len) symbol = name;
         char cname[CF_IDENT_SIZE];
-        if (symbol.len >= sizeof(cname)) cf_die(vala_line(p), "Vala: external name too long");
-        for (size_t i = 0; i < symbol.len; i++) {
-            char ch = symbol.ptr[i];
-            if (ch != '_' && !(ch >= 'A' && ch <= 'Z') && !(ch >= 'a' && ch <= 'z') &&
-                !(i && ch >= '0' && ch <= '9'))
-                cf_die(vala_line(p), "Vala: invalid native symbol '%.*s'", CF_STR_FMT(symbol));
+        if (!attr.cname.len && record && record->cprefix.len) {
+            const char *part = ctor ? name.len ? "new_" : "new" : "";
+            int n = snprintf(cname, sizeof(cname), "%.*s%s%.*s",
+                             CF_STR_FMT(record->cprefix), part, CF_STR_FMT(name));
+            if (n < 0 || (size_t)n >= sizeof(cname)) cf_die(vala_line(p), "Vala: external name too long");
+            attr.cname = cf_str(cname, (size_t)n);
+        } else if (!attr.cname.len) {
+            attr.cname = name;
         }
-        cf_str_terminate(cname, symbol);
-        fn->core = (uint16_t)vala_extern(p, cname, vala_abi_type(result), types, abi_count, fn->variadic);
+        char symbol[CF_IDENT_SIZE];
+        vala_symbol(p, symbol, attr.cname);
+        fn->core = (uint16_t)vala_extern(p, symbol, vala_abi_type(result), types, abi_count, fn->variadic);
         vala_expect(p, ';', "';' after extern declaration");
         return;
     }
@@ -312,8 +293,9 @@ static void define_function(VParser *p, CfStr name, VType result, uint8_t mods, 
     IPCore *core = &g_cf.cores[fn->core];
     cf_reset_core(core);
     set_core_name(p, core, fn);
+    if (attr.cname.len && !fn->entry) vala_symbol(p, core->name, attr.cname);
     core->is_defined = true;
-    core->is_static = !fn->entry && (p->record != V_NO_RECORD || fn->private);
+    core->is_static = !fn->entry && ((record && !attr.cname.len) || fn->private);
     core->ret_type = vala_abi_type(fn->entry ? VT(TY_I32) : vala_is_struct(p, result) ? VT(TY_VOID) : result);
     core->num_params = abi_count;
     core->param_offset = cf_reserve_param_types(abi_count);
@@ -343,6 +325,7 @@ static void declare_constant(VParser *p, uint8_t mods, CfStr symbol) {
 }
 
 static void declare_member(VParser *p, VRecord *record) {
+    VAttributes attr = vala_attributes(p);
     uint8_t mods = modifiers(p);
     if (vala_take_word(p, CF_STR_LIT("const"))) {
         declare_constant(p, mods, (CfStr){0});
@@ -352,7 +335,7 @@ static void declare_member(VParser *p, VRecord *record) {
         uint32_t save = p->pos++;
         if (vala_kind(p) == '(' || vala_kind(p) == '.') {
             CfStr name = vala_take(p, '.') ? vala_name(p) : (CfStr){0};
-            define_function(p, name, VT(TY_VOID), mods, true, (CfStr){0});
+            define_function(p, name, VT(TY_VOID), mods, true, attr);
             return;
         }
         p->pos = save;
@@ -360,10 +343,10 @@ static void declare_member(VParser *p, VRecord *record) {
     VType type = vala_type(p, true);
     CfStr name = vala_name(p);
     if (vala_kind(p) == '(') {
-        define_function(p, name, type, mods, false, (CfStr){0});
+        define_function(p, name, type, mods, false, attr);
         return;
     }
-    if ((mods & (MOD_STATIC | MOD_EXTERN)) || type.array || vala_types_equal(type, VT(TY_VOID)) ||
+    if (record->foreign || (mods & (MOD_STATIC | MOD_EXTERN)) || type.array || vala_types_equal(type, VT(TY_VOID)) ||
         (!record->is_class && vala_is_class(p, type)))
         cf_die(vala_line(p), "Vala: unsupported field type or storage");
     if (record->compact && !record->opaque && !(mods & MOD_PUBLIC))
@@ -394,11 +377,9 @@ static void declarations(VParser *p, bool predeclare) {
             }
             continue;
         }
-        bool opaque = false;
-        bool compact = compact_attribute(p, &opaque);
-        CfStr symbol = native_name(p);
+        VAttributes attr = vala_attributes(p);
         uint8_t mods = modifiers(p);
-        if (compact && !vala_at_word(p, CF_STR_LIT("class")))
+        if (attr.compact && !vala_at_word(p, CF_STR_LIT("class")))
             cf_die(vala_line(p), "Vala: Compact attribute requires a class");
         if (vala_take_word(p, CF_STR_LIT("namespace"))) {
             if (p->space.len) cf_die(vala_line(p), "Vala: nested namespaces are unsupported");
@@ -412,6 +393,9 @@ static void declarations(VParser *p, bool predeclare) {
         bool class_type = vala_take_word(p, CF_STR_LIT("class"));
         if (class_type || vala_take_word(p, CF_STR_LIT("struct"))) {
             CfStr name = vala_name(p);
+            bool foreign = (mods & MOD_EXTERN) != 0;
+            if (foreign && !attr.compact)
+                cf_die(vala_line(p), "Vala: external classes require [Compact]");
             if (vala_kind(p) == ':')
                 cf_die(vala_line(p), "Vala: inheritance and interface implementation are unsupported");
             if (predeclare) {
@@ -422,7 +406,11 @@ static void declarations(VParser *p, bool predeclare) {
                 }
                 if (p->unit->record_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many types");
                 p->unit->records[p->unit->record_count++] = (VRecord){.name = name, .space = p->space,
-                    .is_class = class_type, .compact = compact, .opaque = opaque,
+                    .is_class = class_type, .compact = attr.compact, .opaque = attr.opaque,
+                    .foreign = foreign, .defined = foreign, .cprefix = attr.cprefix,
+                    .ref_function = attr.ref_function, .unref_function = attr.unref_function,
+                    .dup_function = attr.dup_function, .free_function = attr.free_function,
+                    .ref_function_void = attr.ref_function_void,
                     .release_core = -1, .parent = V_NO_RECORD};
                 skip_block(p);
             } else {
@@ -444,11 +432,11 @@ static void declarations(VParser *p, bool predeclare) {
             if (vala_kind(p) == '{') skip_block(p);
             else if (!vala_take(p, ';')) cf_die(vala_line(p), "Vala: expected a declaration");
         } else if (vala_take_word(p, CF_STR_LIT("const"))) {
-            declare_constant(p, mods, symbol);
+            declare_constant(p, mods, attr.cname);
         } else {
             VType result = vala_type(p, true);
             CfStr name = vala_name(p);
-            define_function(p, name, result, mods, false, symbol);
+            define_function(p, name, result, mods, false, attr);
         }
     }
 }

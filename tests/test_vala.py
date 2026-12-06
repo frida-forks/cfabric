@@ -232,6 +232,54 @@ void point_shift(struct Point *p, int delta, int *before) {
 }
 """
 
+ABI_ATTRIBUTES = r"""
+[Compact]
+[CCode (cname = "AuditHandle", lower_case_cprefix = "audit_handle_",
+        dup_function = "audit_handle_dup", free_function = "audit_handle_free")]
+public extern class Handle {
+    public Handle (int value);
+    [CCode (instance_pos = -1)]
+    public int plus (int delta);
+}
+[CCode (cname = "audit_before")]
+extern int before ([CCode (array_length_pos = 0.9)] int[] values);
+[CCode (cname = "audit_without_length")]
+extern int without_length ([CCode (array_length = false)] int[] values);
+extern int audit_alive ();
+
+int main () {
+    int total = 0;
+    {
+        var first = new Handle (12);
+        Handle copy = first;
+        first = new Handle (20);
+        int[] a = {3, 5};
+        total = first.plus (copy.plus (1)) + before (a) + without_length (a);
+    }
+    return audit_alive () == 0 ? total : 1;
+}
+"""
+
+C_ABI_ATTRIBUTES = """
+#include <stdlib.h>
+struct AuditHandle { int value; };
+static int live;
+void *audit_handle_new(int value) {
+    struct AuditHandle *item = malloc(sizeof(*item));
+    item->value = value;
+    live++;
+    return item;
+}
+void *audit_handle_dup(const struct AuditHandle *item) {
+    return audit_handle_new(item->value);
+}
+void audit_handle_free(void *item) { free(item); live--; }
+int audit_handle_plus(int delta, const struct AuditHandle *item) { return item->value + delta; }
+int audit_before(int count, const int *values) { return count + values[0]; }
+int audit_without_length(const int *values) { return values[0] + values[1] + 1; }
+int audit_alive(void) { return live; }
+"""
+
 
 def run(*cmd, **kwargs):
     return subprocess.run(cmd, text=True, capture_output=True, timeout=30, **kwargs)
@@ -379,6 +427,11 @@ def main():
             expect(run("cc", "-c", "-o", c_object, c_source))
             expect(run(*posix_cli, "-o", exe, vala, c_object))
             expect(run(exe), "14 21\n")
+            abi = fixture(directory, "abi.vala", ABI_ATTRIBUTES)
+            c_source_abi = fixture(directory, "abi.c", C_ABI_ATTRIBUTES)
+            expect(run("cc", "-c", "-o", c_object, c_source_abi))
+            expect(run(*posix_cli, "-o", exe, abi, c_object))
+            expect(run(exe), code=47)
             # With both frontends enabled, the in-process linker can compile each TU.
             enabled = run(*posix_cli, "--lang=c", "--emit-only", "-e", "int main(void) { return 0; }")
             if enabled.returncode == 0:

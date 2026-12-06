@@ -1,0 +1,86 @@
+#include "vala.h"
+#include <stdlib.h>
+
+static bool boolean(VParser *p) {
+    if (vala_take_word(p, CF_STR_LIT("true"))) return true;
+    if (vala_take_word(p, CF_STR_LIT("false"))) return false;
+    cf_die(vala_line(p), "Vala: expected a boolean attribute value");
+}
+
+static double position(VParser *p) {
+    bool negative = vala_take(p, '-');
+    VToken token = vala_peek(p);
+    if (!vala_take(p, V_REAL) && !vala_take(p, V_INT))
+        cf_die(token.line, "Vala: expected a numeric ABI position");
+    char *end;
+    double value = strtod(token.text.ptr, &end);
+    if (end != token.text.ptr + token.text.len)
+        cf_die(token.line, "Vala: invalid ABI position");
+    return negative ? -value : value;
+}
+
+static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
+    CfStr *text = NULL;
+    if (cf_str_eq(key, CF_STR_LIT("cname"))) text = &attr->cname;
+    else if (cf_str_eq(key, CF_STR_LIT("cprefix")) ||
+             cf_str_eq(key, CF_STR_LIT("lower_case_cprefix"))) text = &attr->cprefix;
+    else if (cf_str_eq(key, CF_STR_LIT("ref_function"))) text = &attr->ref_function;
+    else if (cf_str_eq(key, CF_STR_LIT("unref_function"))) text = &attr->unref_function;
+    else if (cf_str_eq(key, CF_STR_LIT("dup_function"))) text = &attr->dup_function;
+    else if (cf_str_eq(key, CF_STR_LIT("free_function"))) text = &attr->free_function;
+    if (text) {
+        *text = vala_peek(p).text;
+        vala_expect(p, V_TEXT, "quoted CCode attribute value");
+    } else if (cf_str_eq(key, CF_STR_LIT("cheader_filename"))) {
+        vala_expect(p, V_TEXT, "a quoted C header name");
+    } else if (cf_str_eq(key, CF_STR_LIT("array_length"))) {
+        attr->no_length = !boolean(p);
+    } else if (cf_str_eq(key, CF_STR_LIT("ref_function_void"))) {
+        attr->ref_function_void = boolean(p);
+    } else if (cf_str_eq(key, CF_STR_LIT("array_length_pos"))) {
+        attr->length_pos = position(p);
+        attr->length_pos_set = true;
+    } else if (cf_str_eq(key, CF_STR_LIT("instance_pos"))) {
+        double pos = position(p);
+        if (pos != 0 && pos != -1)
+            cf_die(vala_line(p), "Vala: instance_pos must be 0 or -1");
+        attr->receiver_last = pos < 0;
+    } else {
+        cf_die(vala_line(p), "Vala: unsupported CCode option '%.*s'", CF_STR_FMT(key));
+    }
+}
+
+VAttributes vala_attributes(VParser *p) {
+    VAttributes attr = {0};
+    while (vala_take(p, '[')) {
+        CfStr name = vala_name(p);
+        bool compact = cf_str_eq(name, CF_STR_LIT("Compact"));
+        if (!compact && !cf_str_eq(name, CF_STR_LIT("CCode")))
+            cf_die(vala_line(p), "Vala: unsupported attribute '%.*s'", CF_STR_FMT(name));
+        attr.compact |= compact;
+        if (vala_take(p, '(') && !vala_take(p, ')')) {
+            do {
+                CfStr key = vala_name(p);
+                vala_expect(p, '=', "'=' in attribute");
+                if (!compact) ccode_option(p, &attr, key);
+                else if (cf_str_eq(key, CF_STR_LIT("opaque"))) attr.opaque = boolean(p);
+                else cf_die(vala_line(p), "Vala: unsupported Compact option '%.*s'", CF_STR_FMT(key));
+            } while (vala_take(p, ','));
+            vala_expect(p, ')', "')' after attribute options");
+        }
+        vala_expect(p, ']', "']' after attribute");
+    }
+    return attr;
+}
+
+void vala_symbol(VParser *p, char *out, CfStr symbol) {
+    if (!symbol.len || symbol.len >= CF_IDENT_SIZE)
+        cf_die(vala_line(p), "Vala: invalid native symbol length");
+    for (size_t i = 0; i < symbol.len; i++) {
+        unsigned char c = symbol.ptr[i];
+        if (c != '_' && !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') &&
+            !(i && c >= '0' && c <= '9'))
+            cf_die(vala_line(p), "Vala: invalid native symbol '%.*s'", CF_STR_FMT(symbol));
+    }
+    cf_str_terminate(out, symbol);
+}
