@@ -50,6 +50,7 @@ def run(cmd):
 
 
 def main():
+    do_sim = "--sim" in sys.argv
     has_verilator = shutil.which("verilator") is not None
     with tempfile.TemporaryDirectory() as tmp:
         for name, ext, expected, src in KERNELS:
@@ -77,6 +78,16 @@ def main():
                 if r.returncode != 0:
                     print(f"FAIL verilator {name}: {r.stderr.strip()}")
                     return 1
+                if do_sim:
+                    sim_bin = os.path.join(tmp, name + "_sim")
+                    r = run(["verilator", "--binary", "--Wno-fatal", v_path, "-o", sim_bin])
+                    if r.returncode != 0:
+                        print(f"FAIL verilator-sim-build {name}: {r.stderr.strip()}")
+                        return 1
+                    r = run([sim_bin])
+                    if r.returncode != 0 or "RESULT=" not in r.stdout:
+                        print(f"FAIL verilator-sim-run {name}: {r.stdout.strip()}")
+                        return 1
 
             print(f"PASS {name:<16} -> stdout={r.stdout.strip() or expected:<4} | verilog={os.path.getsize(v_path)}B")
 
