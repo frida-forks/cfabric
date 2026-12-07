@@ -278,13 +278,20 @@ objects and mutable scalars stay alive until disconnection, and a capture
 that names the signal sender can use the callback's instance argument.
 The installed GTK and GIO VAPIs supply these declarations for the GTK
 Hello World example when available.
-Standalone delegate declarations support named functions and noncapturing
-lambdas with expression or block bodies. A delegate marked
-`[CCode (has_target = false)]` can be passed as a native function pointer.
-Other delegates can capture local scalars and constants. Closures share
-mutable scalar storage, and an owning delegate keeps that storage alive
-when it is returned or copied. Capturing arbitrary reference types is
-outside this subset.
+Delegates support named functions, bound class methods, and lambdas with
+expression or block bodies. Closures share captured local variables and
+keep their state alive when the delegate is returned or copied.
+
+Use `[CCode (has_target = false)]` for a native function pointer. Other
+delegate arguments pass a function pointer and user data. An `owned`
+delegate argument to an extern or VAPI function also passes a destroy
+notification. Use `[CCode (scope = "async")]` for a native API that will
+invoke the callback once. An ordinary delegate argument borrows the callback
+for the duration of the call.
+
+Set `instance_pos` on a delegate to position its user data within the
+callback. Use `pos`, `delegate_target_pos`, and `destroy_notify_pos` on
+native parameters to arrange the arguments of the call itself.
 
 `--pkg NAME` also looks for `NAME.vapi` in the Vala data directories.
 `--vapidir DIR` adds a search directory ahead of the installed bindings.

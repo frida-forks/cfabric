@@ -102,6 +102,7 @@ typedef struct {
 } VRecord;
 
 enum VParamMode { V_IN, V_REF, V_OUT };
+enum VCallbackScope { V_CALLBACK_CALL, V_CALLBACK_NOTIFIED, V_CALLBACK_ONCE };
 
 typedef struct {
     CfStr name;
@@ -110,6 +111,7 @@ typedef struct {
     bool length_first, no_length, default_null;
     uint32_t initializer;
     uint16_t default_function;
+    enum VCallbackScope callback_scope;
 } VParam;
 
 typedef struct {
@@ -129,6 +131,7 @@ typedef struct {
     uint16_t constructor_target, accessor_origin, contract_core, dispatch_origin;
     uint16_t async_finish, async_resume, async_continue;
     uint8_t count;
+    uint8_t abi_count, abi_order[MAX_CALL_ARGS];
     uint16_t capture_count;
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
     bool closure_context, modifies_receiver, protected, virtual_decl, abstract, override;
@@ -167,6 +170,9 @@ typedef struct {
     uint32_t params, errors, error_count;
     uint8_t count, access;
     uint16_t enclosing;
+    uint16_t native_callback[2];
+    uint8_t target_index;
+    enum VCallbackScope scope;
     bool no_target;
 } VDelegate;
 
@@ -174,9 +180,11 @@ typedef struct {
     CfStr cname, cprefix, lower_case_cprefix, type_id, quark_function;
     CfStr c_header, c_class, vfunc_name, finish_name;
     CfStr ref_function, unref_function, dup_function, free_function;
-    double length_pos;
+    double length_pos, position, instance_pos, delegate_target_pos, destroy_notify_pos;
+    enum VCallbackScope scope;
     bool compact, opaque, no_length, length_pos_set, receiver_last, ref_function_void, no_target, flags;
     bool modifies_receiver, floating;
+    bool position_set, instance_pos_set, delegate_target_pos_set, destroy_notify_pos_set, scope_set;
 } VAttributes;
 
 typedef struct {
@@ -194,6 +202,22 @@ typedef struct {
     bool sender, boxed;
     VConstant constant;
 } VCapture;
+
+typedef struct {
+    VType type;
+    uint16_t core;
+} VBoxCleanup;
+
+typedef struct {
+    uint32_t first, end;
+    uint16_t core;
+} VClosureCleanup;
+
+typedef struct {
+    VType type, receiver;
+    uint16_t method, core;
+    bool base_receiver;
+} VBoundDelegate;
 
 typedef struct {
     CfStr space;
@@ -282,6 +306,13 @@ typedef struct {
     VSignalClosure *closures;
     size_t capture_count, capture_capacity;
     size_t closure_count, closure_capacity;
+    VBoxCleanup *box_cleanups;
+    size_t box_cleanup_count, box_cleanup_capacity;
+    VClosureCleanup *closure_cleanups;
+    size_t closure_cleanup_count, closure_cleanup_capacity;
+    VBoundDelegate *bound_delegates;
+    size_t bound_delegate_count, bound_delegate_capacity;
+    uint16_t native_callback_cleanup;
     VNativeSignal *native_signals;
     size_t native_signal_count, native_signal_capacity;
     uint16_t async_callback, async_delegate, async_source_destroy;
@@ -429,12 +460,18 @@ VExpr vala_expr(VParser *p);
 uint16_t vala_equal(VParser *p, VExpr a, VExpr b);
 VExpr vala_expected_expr(VParser *p, VType type);
 VExpr vala_lambda(VParser *p, VType type);
-VExpr vala_delegate_function(VParser *p, VFunction *function, VType type);
+VExpr vala_delegate_function(VParser *p, VFunction *function, VType type, VExpr receiver);
 VExpr vala_call_delegate(VParser *p, VExpr delegate, VExpr *args, uint8_t count);
+uint16_t vala_invoke_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t count, VExpr error);
 bool vala_delegate_has_target(VParser *p, VType type);
+enum { V_CONTEXT_PAYLOAD = 16 };
 VExpr vala_box(VParser *p, VType type);
 void vala_box_retain(VParser *p, uint16_t pointer);
 void vala_box_release(VParser *p, uint16_t pointer);
+uint16_t vala_context_new(VParser *p, uint32_t size, uint16_t destroy);
+uint16_t vala_context_destroy(VParser *p);
+void vala_emit_delegates(VParser *p);
+uint16_t vala_native_callback(VParser *p, VExpr delegate, enum VCallbackScope scope, VExpr *args);
 uint16_t vala_load_pointer(VParser *p, uint16_t address, int32_t offset);
 void vala_store_pointer(VParser *p, uint16_t address, int32_t offset, uint16_t value);
 int vala_collection_type(VParser *p, CfStr space, CfStr name);

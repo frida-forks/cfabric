@@ -560,7 +560,7 @@ static void check_call_error(VParser *p, uint16_t address, VExpr receiver, VExpr
     vala_branch(p, OP_LABEL, V_NONE, success);
 }
 
-VExpr vala_delegate_function(VParser *p, VFunction *function, VType type) {
+VExpr vala_delegate_function(VParser *p, VFunction *function, VType type, VExpr receiver) {
     vala_require_runtime(p);
     const VDelegate *delegate = &p->unit->delegates[type.base - V_DELEGATE_BASE];
     if ((!function->error_count != !delegate->error_count) ||
@@ -568,7 +568,7 @@ VExpr vala_delegate_function(VParser *p, VFunction *function, VType type) {
         cf_die(vala_line(p), "Vala: method and delegate have incompatible error declarations");
     if (!vala_can_call(p, function))
         cf_die(vala_line(p), "Vala: method '%.*s' is inaccessible", CF_STR_FMT(function->name));
-    if (function->entry || function->receiver || function->variadic || function->async ||
+    if (function->entry || function->variadic || function->async ||
         function->count != delegate->count || !vala_types_equal(function->result, delegate->result))
         cf_die(vala_line(p), "Vala: function does not match the delegate signature");
     for (uint8_t i = 0; i < delegate->count; i++) {
@@ -577,29 +577,51 @@ VExpr vala_delegate_function(VParser *p, VFunction *function, VType type) {
         if (actual->mode != V_IN || !vala_types_equal(actual->type, expected->type))
             cf_die(vala_line(p), "Vala: function does not match the delegate signature");
     }
+    if (function->receiver) {
+        if (delegate->no_target || receiver.wire == V_NONE || !vala_is_class(p, receiver.type))
+            cf_die(vala_line(p), "Vala: a bound method requires a class instance and a stateful delegate");
+        VUnit *u = p->unit;
+        uint16_t method = (uint16_t)(function - u->functions), core = V_NONE;
+        VType stored = receiver.type;
+        stored.unowned = false;
+        for (size_t i = 0; i < u->bound_delegate_count; i++) {
+            const VBoundDelegate *bound = &u->bound_delegates[i];
+            if (bound->method == method && bound->type.base == type.base &&
+                vala_types_equal(bound->receiver, stored) && bound->base_receiver == receiver.base_receiver) {
+                core = bound->core;
+                break;
+            }
+        }
+        if (core == V_NONE) {
+            core = vala_native_core(p, "bound_delegate", delegate->count + 1 + (delegate->error_count != 0));
+            u->bound_delegates = vala_grow(u->bound_delegates, &u->bound_delegate_capacity,
+                                           sizeof(*u->bound_delegates), u->bound_delegate_count + 1);
+            u->bound_delegates[u->bound_delegate_count++] = (VBoundDelegate){
+                .type = type, .receiver = stored, .method = method, .core = core,
+                .base_receiver = receiver.base_receiver,
+            };
+        }
+        VExpr context = vala_box(p, stored);
+        vala_assign(p, context, receiver, true);
+        VExpr value = vala_value(type, vala_core_pointer(p, core));
+        value.length = context.wire;
+        value.owned_reference = true;
+        return value;
+    }
+    if (function->external && function->abi_count)
+        for (uint8_t i = 0; i < function->abi_count; i++)
+            if (function->abi_order[i] != i)
+                cf_die(vala_line(p), "Vala: reordered extern parameters require a callback wrapper");
     return vala_value(type, vala_node(p, OP_CORE_ADDR, FLAG_PURE, function->external,
                                      V_NONE, V_NONE, V_NONE, function->core));
 }
 
-VExpr vala_call_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t count) {
-    vala_require_runtime(p);
+uint16_t vala_invoke_delegate(VParser *p, VExpr callee, VExpr *lowered, uint8_t count, VExpr error) {
     const VDelegate *delegate = &p->unit->delegates[callee.type.base - V_DELEGATE_BASE];
-    if (count != delegate->count) cf_die(vala_line(p), "Vala: wrong number of delegate arguments");
-    VExpr lowered[MAX_CALL_ARGS];
-    for (uint8_t i = 0; i < count; i++) {
-        if (args[i].argument_mode != V_IN) cf_die(vala_line(p), "Vala: delegate expects value arguments");
-        lowered[i] = convert_argument(p, &args[i], p->unit->params[delegate->params + i].type);
-    }
     VType result = delegate->result;
     bool throws = delegate->error_count != 0;
-    for (uint32_t i = 0; i < delegate->error_count; i++)
-        vala_check_error_effect(p, p->unit->error_specs[delegate->errors + i]);
-    uint8_t direct_count = count;
-    VExpr error = {0};
-    if (throws) {
-        error = error_argument(p);
-        lowered[direct_count++] = error;
-    }
+    uint8_t direct_count = count + throws;
+    if (throws) lowered[count] = error;
     uint16_t wire;
     if (callee.length == V_NONE) {
         wire = vala_call_abi(p, OP_CALL_IND, callee.wire, result, lowered, direct_count, direct_count);
@@ -621,9 +643,27 @@ VExpr vala_call_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t count) {
         vala_branch(p, OP_LABEL, V_NONE, end);
         wire = returns ? read_slot(p, result, slot) : V_NONE;
     }
+    return wire;
+}
+
+VExpr vala_call_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t count) {
+    vala_require_runtime(p);
+    const VDelegate *delegate = &p->unit->delegates[callee.type.base - V_DELEGATE_BASE];
+    if (count != delegate->count) cf_die(vala_line(p), "Vala: wrong number of delegate arguments");
+    VExpr lowered[MAX_CALL_ARGS];
+    for (uint8_t i = 0; i < count; i++) {
+        if (args[i].argument_mode != V_IN) cf_die(vala_line(p), "Vala: delegate expects value arguments");
+        lowered[i] = convert_argument(p, &args[i], p->unit->params[delegate->params + i].type);
+    }
+    bool throws = delegate->error_count != 0;
+    for (uint32_t i = 0; i < delegate->error_count; i++)
+        vala_check_error_effect(p, p->unit->error_specs[delegate->errors + i]);
+    VExpr error = throws ? error_argument(p) : (VExpr){0};
+    uint16_t wire = vala_invoke_delegate(p, callee, lowered, count, error);
     if (throws) check_call_error(p, error.wire, callee, args, count);
     for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
     vala_discard(p, callee);
+    VType result = delegate->result;
     VExpr value = vala_value(result, wire);
     value.owned_reference = vala_owns_class(p, result) || vala_owns_string(result) || vala_owns_value_box(result);
     return value;
@@ -668,6 +708,8 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
 
     VExpr lowered[MAX_CALL_ARGS];
     uint16_t out_slots[MAX_CALL_ARGS];
+    uint16_t callbacks[MAX_CALL_ARGS];
+    uint8_t callback_count = 0;
     uint8_t used = 0;
     bool indirect = vala_is_struct(p, function->result);
     bool delegate_result = vala_delegate_has_target(p, function->result);
@@ -699,8 +741,14 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         if (type.array && param->length_first)
             lowered[used++] = vala_value(VT(TY_I32), arg.length);
         if (vala_delegate_has_target(p, type)) {
-            lowered[used++] = vala_value(VP(TY_VOID), arg.wire);
-            lowered[used++] = vala_value(VP(TY_VOID), arg.length == V_NONE ? vala_int(p, 0) : arg.length);
+            if (function->external) {
+                uint16_t release = vala_native_callback(p, arg, param->callback_scope, lowered + used);
+                if (release != V_NONE) callbacks[callback_count++] = release;
+                used += 2 + (param->callback_scope == V_CALLBACK_NOTIFIED);
+            } else {
+                lowered[used++] = vala_value(VP(TY_VOID), arg.wire);
+                lowered[used++] = vala_value(VP(TY_VOID), arg.length == V_NONE ? vala_int(p, 0) : arg.length);
+            }
         } else {
             lowered[used++] = arg;
         }
@@ -722,6 +770,11 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         lowered[used++] = error;
     }
     uint8_t fixed = used;
+    if (function->external && function->abi_count == fixed) {
+        VExpr original[MAX_CALL_ARGS];
+        memcpy(original, lowered, fixed * sizeof(*lowered));
+        for (uint8_t i = 0; i < fixed; i++) lowered[i] = original[function->abi_order[i]];
+    }
     for (uint8_t i = function->count; i < count; i++)
         lowered[used++] = variadic_arg(p, args[i]);
     VType abi_result = function->modifies_receiver ? VP(TY_VOID) : indirect ? VT(TY_VOID) : function->result;
@@ -749,6 +802,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     }
     uint32_t call = g_cf.node_count + used;
     uint16_t wire = vala_call_abi(p, op, target, abi_result, lowered, used, fixed);
+    for (uint8_t i = 0; i < callback_count; i++) vala_box_release(p, callbacks[i]);
     if (throws) check_call_error(p, error_address, receiver, args, count);
     for (uint8_t i = 0; i < function->count; i++) {
         if (args[i].argument_mode != V_OUT) continue;
@@ -1022,12 +1076,7 @@ void vala_discard(VParser *p, VExpr value) {
         return;
     }
     if (vala_delegate_has_target(p, value.type)) {
-        uint16_t context = vala_rvalue(p, value).length;
-        if (context == V_NONE) return;
-        if (p->unit->closure_release_core < 0)
-            p->unit->closure_release_core = vala_native_core(p, "closure_release", 1);
-        VExpr arg = vala_value(VP(TY_VOID), context);
-        vala_call_abi(p, OP_CORE_CALL, p->unit->closure_release_core, VT(TY_VOID), &arg, 1, 1);
+        vala_box_release(p, vala_rvalue(p, value).length);
         return;
     }
     if (vala_is_fundamental(p, value.type)) {
@@ -1125,52 +1174,86 @@ void vala_free(VParser *p, uint16_t pointer) {
     vala_call_binding(p, &free_fn, &arg, 1);
 }
 
+uint16_t vala_context_new(VParser *p, uint32_t size, uint16_t destroy) {
+    uint16_t address = vala_allocate(p, V_CONTEXT_PAYLOAD + size);
+    vala_node(p, OP_MEM_ST, 0, MEM_U32, address, V_NONE, vala_int(p, 1), 0);
+    if (destroy != V_NONE) vala_store_pointer(p, address, 8, vala_core_pointer(p, destroy));
+    return address;
+}
+
 VExpr vala_box(VParser *p, VType type) {
-    uint16_t address = vala_allocate(p, 8 + vala_size(p, type));
-    vala_node(p, OP_MEM_ST, 0, MEM_I64, address, V_NONE, vala_int(p, 1), 0);
-    return (VExpr){.type = type, .place = V_MEMORY, .wire = address, .offset = 8, .boxed = true};
+    uint16_t destroy = V_NONE;
+    if (vala_owns_class(p, type) || vala_owns_string(type) || vala_owns_value_box(type) ||
+        (vala_delegate_has_target(p, type) && !type.unowned)) {
+        VUnit *u = p->unit;
+        size_t i = 0;
+        while (i < u->box_cleanup_count && !vala_types_equal(u->box_cleanups[i].type, type)) i++;
+        if (i == u->box_cleanup_count) {
+            u->box_cleanups = vala_grow(u->box_cleanups, &u->box_cleanup_capacity,
+                                       sizeof(*u->box_cleanups), i + 1);
+            u->box_cleanups[i] = (VBoxCleanup){type, vala_native_core(p, "box_cleanup", 1)};
+            u->box_cleanup_count++;
+        }
+        destroy = u->box_cleanups[i].core;
+    }
+    return (VExpr){.type = type, .place = V_MEMORY, .offset = V_CONTEXT_PAYLOAD, .boxed = true,
+                   .managed_string = vala_owns_string(type),
+                   .length = V_NONE, .wire = vala_context_new(p, vala_size(p, type), destroy)};
+}
+
+static uint16_t change_context_count(VParser *p, uint16_t pointer, int delta) {
+    if (g_cf.target_arch == ARCH_ARM64 && !(g_cf.cli_flags & CLI_VERILOG)) {
+        uint16_t old = vala_node(p, OP_ATOMIC_RMW, 0, MEM_U32, pointer, vala_int(p, delta),
+                                 V_NONE, ATOMIC_ACQ_REL | (ATOMIC_RMW_ADD << ATOMIC_ORDER_BITS));
+        return vala_op(p, OP_ADD, old, vala_int(p, delta));
+    }
+    if (!vala_posix_profile()) {
+        const char *name = delta > 0 ? "g_atomic_int_inc" : "g_atomic_int_dec_and_test";
+        VBinding binding = {.path = name, .symbol = name, .result = delta > 0 ? VT(TY_VOID) : VT(TY_BOOL),
+                            .params = {VP(TY_VOID)}, .count = 1, .flags = V_BIND_GLIB};
+        VExpr arg = vala_value(VP(TY_VOID), pointer);
+        VExpr result = vala_call_binding(p, &binding, &arg, 1);
+        return delta > 0 ? V_NONE : vala_op(p, OP_LNOT, result.wire, V_NONE);
+    }
+    uint16_t count = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_U32, pointer, V_NONE, V_NONE, 0);
+    count = vala_op(p, OP_ADD, count, vala_int(p, delta));
+    vala_node(p, OP_MEM_ST, 0, MEM_U32, pointer, V_NONE, count, 0);
+    return count;
 }
 
 void vala_box_retain(VParser *p, uint16_t pointer) {
     if (pointer == V_NONE) return;
-    if (p->unit->retain_core < 0) p->unit->retain_core = vala_native_core(p, "retain", 1);
-    VExpr arg = vala_value(VP(TY_VOID), pointer);
-    vala_call_abi(p, OP_CORE_CALL, p->unit->retain_core, VT(TY_VOID), &arg, 1, 1);
+    uint32_t done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, pointer, done);
+    change_context_count(p, pointer, 1);
+    vala_branch(p, OP_LABEL, V_NONE, done);
 }
 
-static void release_count(VParser *p, uint16_t pointer, uint32_t done) {
-    vala_branch(p, OP_BRZ, pointer, done);
-    uint16_t count = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_I64, pointer, V_NONE, V_NONE, 0);
-    count = vala_op(p, OP_SUB, count, vala_int(p, 1));
-    vala_node(p, OP_MEM_ST, 0, MEM_I64, pointer, V_NONE, count, 0);
-    vala_branch(p, OP_BRNZ, count, done);
+uint16_t vala_context_destroy(VParser *p) {
+    if (p->unit->closure_release_core < 0)
+        p->unit->closure_release_core = vala_native_core(p, "closure_release", 1);
+    return (uint16_t)p->unit->closure_release_core;
 }
 
 void vala_box_release(VParser *p, uint16_t pointer) {
-    uint32_t done = cf_new_label(vala_line(p));
-    release_count(p, pointer, done);
-    vala_free(p, pointer);
-    vala_branch(p, OP_LABEL, V_NONE, done);
+    if (pointer == V_NONE) return;
+    VExpr arg = vala_value(VP(TY_VOID), pointer);
+    vala_call_abi(p, OP_CORE_CALL, vala_context_destroy(p), VT(TY_VOID), &arg, 1, 1);
 }
 
 static void emit_closure_release(VParser *p, int id) {
     IPCore *core = p->core = &g_cf.cores[id];
     core->start_node = g_cf.node_count;
     uint16_t context = vala_read_parameter(p, VP(TY_VOID));
-    uint32_t loop = cf_new_label(vala_line(p)), last = cf_new_label(vala_line(p));
+    uint32_t free_context = cf_new_label(vala_line(p));
     uint32_t done = cf_new_label(vala_line(p));
-    release_count(p, context, done);
-    VExpr remaining = {.type = VP(TY_VOID), .place = V_SLOT, .wire = vala_slot(p, VP(TY_VOID))};
-    vala_assign(p, remaining, vala_value(remaining.type, vala_load_pointer(p, context, 8)), true);
-    vala_branch(p, OP_LABEL, V_NONE, loop);
-    uint16_t i = vala_rvalue(p, remaining).wire;
-    vala_branch(p, OP_BRZ, i, last);
-    uint16_t offset = vala_op(p, OP_MUL, i, vala_int(p, cf_ptr_size()));
-    uint16_t address = vala_op(p, OP_ADD, context, offset);
-    vala_box_release(p, vala_load_pointer(p, address, 8));
-    vala_assign(p, remaining, vala_value(remaining.type, vala_op(p, OP_SUB, i, vala_int(p, 1))), false);
-    vala_branch(p, OP_JMP, V_NONE, loop);
-    vala_branch(p, OP_LABEL, V_NONE, last);
+    vala_branch(p, OP_BRZ, context, done);
+    vala_branch(p, OP_BRNZ, change_context_count(p, context, -1), done);
+    uint16_t destroy = vala_load_pointer(p, context, 8);
+    vala_branch(p, OP_BRZ, destroy, free_context);
+    VExpr argument = vala_value(VP(TY_VOID), context);
+    vala_call_abi(p, OP_CALL_IND, destroy, VT(TY_VOID), &argument, 1, 1);
+    vala_branch(p, OP_LABEL, V_NONE, free_context);
     vala_free(p, context);
     vala_branch(p, OP_LABEL, V_NONE, done);
     vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);

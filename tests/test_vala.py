@@ -2015,6 +2015,151 @@ def test_async(directory, hosted):
     assert rejected.returncode == 1 and "possibly unassigned" in rejected.stderr, rejected.stderr
 
 
+def test_native_callbacks(directory, hosted):
+    examples = ROOT / "examples/vala"
+    if shutil.which("valac") and shutil.which("pkg-config") and run("pkg-config", "--exists", "glib-2.0").returncode == 0:
+        for options in ({}, {"CF_NO_OPT": "1"}):
+            expect(run(CFABRIC, "--pkg", "glib-2.0", examples / "glib_callbacks.vala",
+                       env={**os.environ, **options}), "42\n")
+        reference = directory / "glib_callbacks_reference"
+        expect(run("valac", "-o", reference, examples / "glib_callbacks.vala"))
+        expect(run(reference), "42\n")
+    if not hosted:
+        return
+
+    fixture(directory, "callback-abi.vapi", """
+        namespace CallbackABI {
+            [CCode (instance_pos = 1.5)]
+            public delegate int Transform (int number, double scale);
+            [CCode (instance_pos = 0)]
+            public delegate int Leading (int number);
+            [CCode (cname = "cb_borrow")]
+            public int borrow ([CCode (pos = 2, delegate_target_pos = -1)] Transform transform,
+                               [CCode (pos = 1)] int number);
+            [CCode (cname = "cb_notified")]
+            public void notified ([CCode (delegate_target_pos = 0.1)] owned Transform? transform);
+            [CCode (cname = "cb_once")]
+            public void once ([CCode (scope = "async")] Leading callback);
+            [CCode (cname = "cb_fire")]
+            public int fire (int value);
+            [CCode (cname = "cb_fire_once")]
+            public int fire_once (int value);
+            [CCode (cname = "cb_clear")]
+            public void clear ();
+        }
+    """)
+    bridge = fixture(directory, "callback_abi.c", """
+        #include <stdlib.h>
+        typedef int (*Transform)(int, void *, double);
+        typedef int (*Leading)(void *, int);
+        typedef void (*Destroy)(void *);
+        static Transform notified;
+        static Leading once;
+        static void *notified_data, *once_data;
+        static Destroy destroy;
+
+        int cb_borrow(int number, Transform value, void *data) {
+            return value(number, data, 1.5) + value(number, data, 2.0);
+        }
+        void cb_clear(void) {
+            Destroy previous = destroy;
+            void *data = notified_data;
+            notified = NULL;
+            notified_data = NULL;
+            destroy = NULL;
+            if (previous) previous(data);
+        }
+        void cb_notified(void *data, Transform value, Destroy release) {
+            if ((value == NULL) != (data == NULL) || (value == NULL) != (release == NULL)) abort();
+            cb_clear();
+            notified = value;
+            notified_data = data;
+            destroy = release;
+        }
+        void cb_once(Leading value, void *data) { once = value; once_data = data; }
+        int cb_fire(int value) { return notified ? notified(value, notified_data, 2.0) : -1; }
+        int cb_fire_once(int value) {
+            Leading callback = once;
+            void *data = once_data;
+            once = NULL;
+            once_data = NULL;
+            return callback ? callback(data, value) : -1;
+        }
+    """)
+    source = fixture(directory, "callback_abi.vala", """
+        public class Tracker {
+            public static int closed = 0;
+            public int extra;
+            public Tracker (int n) { extra = n; }
+            public virtual int calculate (int n, double scale) { return 0; }
+            public CallbackABI.Transform bound_through_lambda () {
+                return (n, scale) => this.calculate (n, scale);
+            }
+            ~Tracker () { closed++; }
+        }
+        class DerivedTracker : Tracker {
+            public DerivedTracker (int n) { base (n); }
+            public override int calculate (int n, double scale) {
+                return (int)(n * scale) + extra;
+            }
+        }
+        struct Adjustment { public int value; }
+        int plain (int n, double scale) { return (int)(n * scale); }
+        void arm_once () {
+            var tracker = new Tracker (40);
+            CallbackABI.once (n => tracker.extra + n);
+        }
+        int main () {
+            if (CallbackABI.borrow (plain, 10) != 35) return 1;
+            CallbackABI.Transform? held = null;
+            {
+                Tracker tracker = new DerivedTracker (2);
+                held = tracker.calculate;
+                CallbackABI.Transform forwarded = tracker.bound_through_lambda ();
+                if (forwarded (20, 2.0) != 42) return 2;
+            }
+            if (Tracker.closed != 0 || CallbackABI.borrow (held, 10) != 39) return 3;
+            held = null;
+            if (Tracker.closed != 1) return 4;
+            arm_once ();
+            if (Tracker.closed != 1 || CallbackABI.fire_once (2) != 42 ||
+                CallbackABI.fire_once (2) != -1 || Tracker.closed != 2) return 5;
+
+            var adjustment = Adjustment ();
+            adjustment.value = 1;
+            int calls = 0;
+            string marker = "armed";
+            {
+                var tracker = new Tracker (0);
+                CallbackABI.notified ((n, scale) => {
+                    if (marker != "ready") return 0;
+                    CallbackABI.clear ();
+                    if (Tracker.closed != 2) return 0;
+                    calls += adjustment.value + tracker.extra;
+                    return (int)(n * scale) + calls;
+                });
+            }
+            marker = "ready";
+            adjustment.value = 2;
+            if (CallbackABI.fire (20) != 42 || CallbackABI.fire (20) != -1 ||
+                calls != 2 || Tracker.closed != 3) return 6;
+            CallbackABI.notified (null);
+            return 42;
+        }
+    """)
+    object_file = directory / "callback_abi.o"
+    expect(run("cc", "-c", "-o", object_file, bridge))
+    args = (CFABRIC, "--profile=posix", "--pkg", "callback-abi", "--vapidir", directory)
+    for options in ({}, {"CF_NO_OPT": "1"}):
+        executable = directory / "callback_abi"
+        expect(run(*args, "-o", executable, source, object_file, env={**os.environ, **options}))
+        expect(run(executable), code=42)
+    expect(run("cc", "-c", "-o", object_file, examples / "native_callbacks.c"))
+    executable = directory / "native_callbacks_example"
+    expect(run(CFABRIC, "--profile=posix", "-o", executable, examples / "native_callbacks.vala", object_file))
+    expect(run(executable), "40\n41\n42\n")
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     if enabled.returncode and "disabled at build time" in enabled.stderr:
@@ -2031,6 +2176,7 @@ def main():
         test_imported_dispatch(directory, hosted)
         test_nullable_values(directory, hosted)
         test_async(directory, hosted)
+        test_native_callbacks(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"

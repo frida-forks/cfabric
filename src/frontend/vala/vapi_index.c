@@ -59,7 +59,8 @@ static void demand_add(Demand *demand, CfStr name, uint8_t flags) {
 }
 
 static bool demanded(const Demand *demand, CfStr name, uint8_t flags) {
-    return name.len && (demand->entries[demand_slot(demand->entries, demand->capacity, name)].flags & flags);
+    return demand->capacity && name.len &&
+           (demand->entries[demand_slot(demand->entries, demand->capacity, name)].flags & flags);
 }
 
 static uint32_t close_group(const VToken *tokens, uint32_t pos, int close) {
@@ -132,8 +133,7 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
                     for (uint32_t i = pos + 1; i < close; i++)
                         if (tokens[i].kind == '[' || tokens[i].kind == '*') unsupported = true;
                 for (uint32_t i = pos + 1; i < close; i++) {
-                    if (tokens[i].kind == '<' || vala_word(tokens[i], CF_STR_LIT("owned")))
-                        unsupported = true;
+                    if (tokens[i].kind == '<') unsupported = true;
                     if (async && ((tokens[i].kind == '[' && tokens[i + 1].kind == ']') ||
                                   vala_word(tokens[i], CF_STR_LIT("ref")) ||
                                   vala_word(tokens[i], CF_STR_LIT("out"))))
@@ -178,6 +178,17 @@ static void demand_types(Demand *demand, const VToken *tokens, uint32_t first, u
         if (tokens[i].kind == V_ID) demand_add(demand, tokens[i].text, DEMAND_TYPE);
 }
 
+static bool supported_owned_parameters(const BindingDeclaration *decl, const VToken *tokens, Demand *delegates) {
+    for (uint32_t i = decl->signature; i < decl->end; i++) {
+        if (!vala_word(tokens[i], CF_STR_LIT("owned"))) continue;
+        uint32_t type = i + 1;
+        while (type + 2 < decl->end && tokens[type + 1].kind == '.') type += 2;
+        if (!demanded(delegates, tokens[type].text, DEMAND_TYPE)) return false;
+        i = type;
+    }
+    return true;
+}
+
 void vala_project_bindings(VUnit *unit, uint32_t source_end) {
     unit->binding_skip = vala_grow(unit->binding_skip, &unit->binding_skip_capacity,
                                    sizeof(*unit->binding_skip), unit->token_count);
@@ -192,6 +203,14 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
     }
     if (!index.count) return;
     Demand demand = {0};
+    Demand delegates = {0};
+    for (size_t i = 0; i < index.count; i++)
+        if (index.items[i].kind == B_DELEGATE)
+            demand_add(&delegates, index.items[i].name, DEMAND_TYPE);
+    for (size_t i = 0; i < index.count; i++)
+        if (index.items[i].kind == B_METHOD && index.items[i].usable)
+            index.items[i].usable = supported_owned_parameters(&index.items[i], unit->tokens, &delegates);
+    free(delegates.entries);
     demand_add(&demand, CF_STR_LIT("Object"), DEMAND_TYPE);
     demand_add(&demand, CF_STR_LIT("GLib"), DEMAND_TYPE);
     for (uint32_t i = 0; i < source_end; i++) {

@@ -385,6 +385,14 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         }
     }
     VField *field = vala_field(p, record, name);
+    if (!field && vala_is_delegate(p->expected)) {
+        VFunction *function = vala_function(p, record, (CfStr){0}, name, false);
+        if (function) {
+            VExpr result = vala_delegate_function(p, function, p->expected, receiver);
+            if (!function->receiver) vala_discard(p, receiver);
+            return result;
+        }
+    }
     if (!field) cf_die(vala_line(p), "Vala: unknown field '%.*s'", CF_STR_FMT(name));
     if (!field->property && !vala_can_access(p, field->record, field->private, field->protected))
         cf_die(vala_line(p), "Vala: field '%.*s' is inaccessible", CF_STR_FMT(name));
@@ -476,6 +484,25 @@ bool vala_constant_initializer(VParser *p, uint32_t end) {
     return true;
 }
 
+static bool uses_async_source(VParser *p, bool timeout) {
+    const VToken *token = &p->unit->tokens[p->pos + 1];
+    if (timeout) {
+        unsigned depth = 0;
+        for (; token->kind != V_EOF; token++) {
+            if (!depth && token->kind == ',') { token++; break; }
+            if (!depth && token->kind == ')') return false;
+            if (token->kind == '(' || token->kind == '[' || token->kind == '{') depth++;
+            if (token->kind == ')' || token->kind == ']' || token->kind == '}') {
+                if (!depth) return false;
+                depth--;
+            }
+        }
+    }
+    if (vala_word(token[0], CF_STR_LIT("this")) && token[1].kind == '.') token += 2;
+    return vala_word(token[0], p->function->name) && token[1].kind == '.' &&
+           vala_word(token[2], CF_STR_LIT("callback"));
+}
+
 static VExpr async_source(VParser *p, bool timeout) {
     vala_expect(p, '(', "'(' after GLib source function");
     VExpr interval = {0};
@@ -534,13 +561,17 @@ static VExpr builtin_name(VParser *p, CfStr first) {
 
     if (prefix.len && vala_kind(p) != '(' && vala_is_delegate(p->expected)) {
         VFunction *fn = vala_function(p, V_NO_RECORD, scope, part, false);
-        if (fn) return vala_delegate_function(p, fn, p->expected);
+        int record = vala_find_record(p, vala_parent_namespace(prefix), previous);
+        if (!fn && record >= 0) fn = vala_function(p, (uint16_t)record, (CfStr){0}, part, false);
+        if (fn) return vala_delegate_function(p, fn, p->expected, vala_value(VT(TY_VOID), V_NONE));
     }
 
     if (vala_kind(p) == '(') {
         if (p->async) {
-            if (!strcmp(name, "GLib.Idle.add") || !strcmp(name, "Idle.add")) return async_source(p, false);
-            if (!strcmp(name, "GLib.Timeout.add") || !strcmp(name, "Timeout.add")) return async_source(p, true);
+            if ((!strcmp(name, "GLib.Idle.add") || !strcmp(name, "Idle.add")) && uses_async_source(p, false))
+                return async_source(p, false);
+            if ((!strcmp(name, "GLib.Timeout.add") || !strcmp(name, "Timeout.add")) && uses_async_source(p, true))
+                return async_source(p, true);
         }
         if (prefix.len && (cf_str_eq(part, CF_STR_LIT("begin")) || cf_str_eq(part, CF_STR_LIT("end")))) {
             CfStr owner = vala_parent_namespace(prefix);
@@ -821,7 +852,8 @@ static VExpr primary(VParser *p) {
             }
         }
         if (fn) {
-            if (vala_kind(p) != '(') return vala_delegate_function(p, fn, p->expected);
+            if (vala_kind(p) != '(')
+                return vala_delegate_function(p, fn, p->expected, vala_value(VT(TY_STRUCT_BASE + p->record), p->self));
             if (fn->receiver && p->self == V_NONE) cf_die(token.line, "Vala: instance method requires a receiver");
             return invoke(p, fn, vala_value(VT(TY_STRUCT_BASE + p->record), p->self));
         }

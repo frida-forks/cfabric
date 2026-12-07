@@ -13,6 +13,16 @@ static bool same_signature(VParser *p, const VFunction *method, const VFunction 
     return vala_errors_compatible(p, method->errors, method->error_count, base->errors, base->error_count);
 }
 
+static void check_native_override(VParser *p, const VFunction *base) {
+    if (!base->native_virtual) return;
+    for (uint8_t i = 0; i < base->count; i++)
+        if (vala_delegate_has_target(p, p->unit->params[base->params + i].type))
+            cf_die(vala_line(p), "Vala: native virtual implementations with callback parameters are unsupported");
+    for (uint8_t i = 0; i < base->abi_count; i++)
+        if (base->abi_order[i] != i)
+            cf_die(vala_line(p), "Vala: native virtual implementations with reordered parameters are unsupported");
+}
+
 const VFunction *vala_dispatch_origin(VParser *p, const VFunction *function) {
     return function->dispatch_origin ? &p->unit->functions[function->dispatch_origin - 1] : function;
 }
@@ -86,6 +96,7 @@ const VFunction *vala_interface_implementation(VParser *p, uint16_t id, const VF
     }
     if (!same_signature(p, impl, method))
         cf_die(vala_line(p), "Vala: incompatible implementation of '%.*s'", CF_STR_FMT(method->name));
+    check_native_override(p, method);
     return impl->virtual_slot ? virtual_implementation(p, id, impl->virtual_slot) : impl;
 }
 
@@ -178,6 +189,7 @@ static void resolve_class(VParser *p, uint16_t id) {
                 cf_die(vala_line(p), "Vala: no virtual method to override for '%.*s'", CF_STR_FMT(method->name));
             if (!same_signature(p, method, base))
                 cf_die(vala_line(p), "Vala: incompatible override of '%.*s'", CF_STR_FMT(method->name));
+            check_native_override(p, origin);
             if (method->property_accessor)
                 method->accessor_origin = base->accessor_origin ? base->accessor_origin :
                     (uint16_t)(base - p->unit->functions) + 1;

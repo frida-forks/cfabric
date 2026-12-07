@@ -40,8 +40,10 @@ ownership rules allow it.
   their own layout and can bind opaque C handles with lifetime hooks.
 - The GObject profile supports error domains, typed catches, finally blocks,
   and propagation through the native `GError **` convention.
-- Delegates support named functions, lambdas, mutable scalar captures, and
-  targetless C callbacks. GObject signal connections retain captured state
+- Delegates support named functions, bound class methods, and lambdas that
+  share captured locals. Native calls support targetless callbacks, callbacks
+  borrowed for a call, retained callbacks with destroy notifications, and
+  one-shot callbacks. GObject signal connections retain captured state
   until the native closure is destroyed. Source classes can declare and
   emit void signals, and handlers can receive supported parameters from
   both source signals and installed VAPI bindings.
@@ -76,7 +78,7 @@ The [frontend guide](../../../docs/vala.md) documents the supported subset.
 | --- | --- |
 | Imported interfaces and virtual methods | Expand imported vfunc coverage to signatures that depend on pending native ABI features. Compare against `valac` across packages and hosted targets. |
 | GObject properties and signals | Expand property registration to additional types and interface properties. Add signal return values, default handlers, detailed signal syntax, and additional parameter types. |
-| Delegates and closures | Add bound methods and captures of objects and aggregates. Implement the native function, user-data, and destroy-notification convention for delegates that carry targets. |
+| Delegates and closures | Expand native callback signatures and support inbound native delegates and delegate returns. Extend captures to owning arrays and cover native virtual implementations that receive stateful callbacks. |
 | Errors and async | Register error domains with GType. Add virtual and abstract async methods, async entry points, additional suspension contexts and callback forms, and async signatures with aggregates or output parameters. |
 | Ownership and nullable types | Implement weak references and boxed elements in arrays. Extend boxed ownership rules for struct fields, reference and output parameters, and closure captures. |
 | Generics, arrays, and collections | Add generic classes, interfaces, and methods, type argument inference, and the public generic ABI. Support multidimensional arrays, owning reference elements, and the general `foreach` iterator protocol. Expand GLib and Gee operations and element types. |

@@ -10,6 +10,8 @@ Build CFabric with `make` and run these commands from the repository root.
 | `native_out.vala` | Calling libc's math ABI through `extern`, `CCode`, and an `out` parameter | `whole=5 fraction=0.25` |
 | `posix.vala` | `using Posix`, `STDOUT_FILENO`, and `write` | `hello from POSIX` |
 | `glib.vala` | `using GLib`, the monotonic clock, process environment, and `g_print` | `hello from GLib` |
+| `glib_callbacks.vala` | Bound methods and capturing lambdas passed to GLib idle sources | `42` |
+| `native_callbacks.vala` and `native_callbacks.c` | Borrowed and retained callbacks across a C ABI, with explicit user-data positions | `40`, `41`, and `42` on separate lines |
 | `gtkhello.vala` | GTK 4 bindings, a GObject signal, and a capturing lambda | A window with “Hello, world!” |
 | `constants.vala` | Local `const` declarations and a constant expression | `3 x 4 = 12 cells` |
 | `checked_views.vala` | Scoped array view, slice bounds, and a read-only call with contracts | Exit status 0 |
@@ -42,6 +44,16 @@ metadata and load the library for the JIT or link a native executable.
 ./cfabric --pkg glib-2.0 examples/vala/glib.vala
 ./cfabric --pkg glib-2.0 -o /tmp/cfabric-vala-glib examples/vala/glib.vala
 /tmp/cfabric-vala-glib
+./cfabric --pkg glib-2.0 examples/vala/glib_callbacks.vala
+```
+
+Build the C callback example on a hosted target.
+
+```sh
+cc -c examples/vala/native_callbacks.c -o /tmp/cfabric-vala-callbacks.o
+./cfabric --profile=posix -o /tmp/cfabric-vala-callbacks \
+    examples/vala/native_callbacks.vala /tmp/cfabric-vala-callbacks.o
+/tmp/cfabric-vala-callbacks
 ```
 
 Use the reference compiler to check the POSIX profile or GLib bindings.

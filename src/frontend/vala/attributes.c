@@ -46,11 +46,27 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
     } else if (cf_str_eq(key, CF_STR_LIT("array_length_pos"))) {
         attr->length_pos = position(p);
         attr->length_pos_set = true;
+    } else if (cf_str_eq(key, CF_STR_LIT("pos"))) {
+        attr->position = position(p);
+        attr->position_set = true;
     } else if (cf_str_eq(key, CF_STR_LIT("instance_pos"))) {
-        double pos = position(p);
-        if (pos != 0 && pos != -1)
-            cf_die(vala_line(p), "Vala: instance_pos must be 0 or -1");
-        attr->receiver_last = pos < 0;
+        attr->instance_pos = position(p);
+        attr->instance_pos_set = true;
+        attr->receiver_last = attr->instance_pos < 0;
+    } else if (cf_str_eq(key, CF_STR_LIT("delegate_target_pos"))) {
+        attr->delegate_target_pos = position(p);
+        attr->delegate_target_pos_set = true;
+    } else if (cf_str_eq(key, CF_STR_LIT("destroy_notify_pos"))) {
+        attr->destroy_notify_pos = position(p);
+        attr->destroy_notify_pos_set = true;
+    } else if (cf_str_eq(key, CF_STR_LIT("scope"))) {
+        CfStr scope = vala_peek(p).text;
+        vala_expect(p, V_TEXT, "quoted callback scope");
+        if (cf_str_eq(scope, CF_STR_LIT("call"))) attr->scope = V_CALLBACK_CALL;
+        else if (cf_str_eq(scope, CF_STR_LIT("async"))) attr->scope = V_CALLBACK_ONCE;
+        else if (cf_str_eq(scope, CF_STR_LIT("notified"))) attr->scope = V_CALLBACK_NOTIFIED;
+        else cf_die(vala_line(p), "Vala: unsupported callback scope '%.*s'", CF_STR_FMT(scope));
+        attr->scope_set = true;
     } else if (p->binding_source && cf_str_eq(key, CF_STR_LIT("ref_sink_function"))) {
         attr->floating = cf_str_eq(vala_peek(p).text, CF_STR_LIT("g_object_ref_sink"));
         vala_expect(p, V_TEXT, "quoted reference sink function");
