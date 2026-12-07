@@ -1081,6 +1081,73 @@ void main () {
 }
 """
 
+GLIB_OBJECT_COLLECTIONS = r"""
+class CollectionItem : GLib.Object {
+    public static int released;
+    public int number;
+    public CollectionItem (int n) { number = n; }
+    ~CollectionItem () { released++; }
+}
+int main () {
+    int total = 0;
+    {
+        var list = new GLib.List<CollectionItem> ();
+        list.append (new CollectionItem (10));
+        list.insert (new CollectionItem (12), 0);
+        list.reverse ();
+        foreach (var item in list) total += item.number;
+        var queue = new GLib.Queue<CollectionItem> ();
+        queue.push_nth (new CollectionItem (5), 0);
+        queue.push_nth (new CollectionItem (7), -1);
+        queue.reverse ();
+        CollectionItem item = queue.pop_nth (0);
+        total += item.number + queue.peek_nth (0).number;
+        var array = new GLib.GenericArray<CollectionItem?> (2);
+        array.add (null);
+        array.insert (0, new CollectionItem (8));
+        CollectionItem saved = array.steal_index (0);
+        total += saved.number;
+        array.add (new CollectionItem (100));
+        array[1] = saved;
+        array.remove_range (0, 2);
+        var map = new GLib.HashTable<CollectionItem,CollectionItem> (GLib.direct_hash, GLib.direct_equal);
+        map.insert (item, saved);
+        if (map.lookup (item).number != 8 || !map.remove (item)) return 3;
+    }
+    return CollectionItem.released == 6 ? total : 4;
+}
+"""
+
+GEE_OBJECT_COLLECTIONS = r"""
+class CollectionItem : GLib.Object {
+    public static int released;
+    public int number;
+    public CollectionItem (int n) { number = n; }
+    ~CollectionItem () { released++; }
+}
+int main () {
+    int total = 0;
+    {
+        var list = new Gee.ArrayList<CollectionItem> ();
+        var map = new Gee.HashMap<string,CollectionItem> ();
+        list.insert (0, new CollectionItem (19));
+        list.insert (0, new CollectionItem (23));
+        CollectionItem first = list.remove_at (0);
+        CollectionItem second = list[0];
+        if (!list.contains (second) || !list.remove (second)) return 3;
+        list.add (new CollectionItem (100));
+        list.clear ();
+        map["first"] = first;
+        map.set ("second", second);
+        if (!map.has_key ("first") || !map.has ("second", second)) return 4;
+        total = map["first"].number + map.get ("second").number;
+        if (!map.unset ("first") || map.has_key ("first")) return 5;
+        map.clear ();
+    }
+    return CollectionItem.released == 3 ? total : 6;
+}
+"""
+
 GTYPE = r"""
 void main () {
     GLib.Type text = typeof (string);
@@ -3087,6 +3154,8 @@ def main():
             expect(run(CFABRIC, hashtable, env=env), "value=42 -17 1 0\n")
             sequences = fixture(directory, "sequences.vala", GLIB_SEQUENCES)
             expect(run(CFABRIC, sequences, env=env), "left right 5 1 queued\n")
+            object_collections = fixture(directory, "object_collections.vala", GLIB_OBJECT_COLLECTIONS)
+            expect(run(CFABRIC, object_collections, env=env), code=42)
             expect(run(*posix_cli, "--pkg", "glib-2.0", sequences, env=env), "left right 5 1 queued\n")
             expect(run(CFABRIC, "--profile=gobject", formatting, env=env), formatted_output)
             expect(run(CFABRIC, "--profile=gobject", concat, env=env), "leftright right\n")
@@ -3134,6 +3203,8 @@ def main():
                 expect(run(exe), "value=42 -17 1 0\n")
                 expect(run(CFABRIC, "-o", exe, sequences))
                 expect(run(exe), "left right 5 1 queued\n")
+                expect(run(CFABRIC, "-o", exe, object_collections))
+                expect(run(exe), code=42)
                 expect(run(CFABRIC, "-o", exe, source))
                 expect(run(exe), "ok:1\n")
                 flags = shlex.split(run("pkg-config", "--libs", "glib-2.0").stdout)
@@ -3145,9 +3216,13 @@ def main():
         if pkg_config and run(pkg_config, "--exists", "gee-0.8").returncode == 0:
             gee = fixture(directory, "gee.vala", GEE_COLLECTIONS)
             expect(run(CFABRIC, "--pkg", "gee-0.8", gee), "one 42 1 1\n")
+            gee_objects = fixture(directory, "gee_objects.vala", GEE_OBJECT_COLLECTIONS)
+            expect(run(CFABRIC, "--pkg", "gee-0.8", gee_objects), code=42)
             if hosted:
                 expect(run(CFABRIC, "--pkg", "gee-0.8", "-o", exe, gee))
                 expect(run(exe), "one 42 1 1\n")
+                expect(run(CFABRIC, "--pkg", "gee-0.8", "-o", exe, gee_objects))
+                expect(run(exe), code=42)
         if pkg_config and run(pkg_config, "--exists", "gio-2.0").returncode == 0:
             construction = fixture(directory, "construction.vala", """
                 class NamedApplication : GLib.Application {

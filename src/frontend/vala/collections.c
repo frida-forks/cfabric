@@ -4,9 +4,16 @@
 #define PTR {.base = TY_VOID, .stars = 1}
 #define TYPE(t) {.base = (t)}
 
-static bool supported_element(VType type) {
-    return !type.array && !type.unowned &&
-           (type.stars || (type.base >= TY_BOOL && type.base <= TY_U32) || type.base == V_STRING);
+static bool supported_element(VParser *p, VType type) {
+    return !type.array && !type.unowned && !type.boxed_value &&
+           (type.stars || (type.base >= TY_BOOL && type.base <= TY_U32) || type.base == V_STRING ||
+            (vala_is_class(p, type) && !vala_is_compact(p, type)));
+}
+
+static bool reference_element(VParser *p, VType type) {
+    if (vala_is_class(p, type) && !vala_is_gobject(p, type))
+        cf_die(vala_line(p), "Vala: collection object elements require GObject instances");
+    return vala_is_gobject(p, type) || vala_types_equal(type, VT(V_STRING));
 }
 
 int vala_collection_type(VParser *p, CfStr space, CfStr name) {
@@ -36,8 +43,8 @@ int vala_collection_type(VParser *p, CfStr space, CfStr name) {
     }
     VType value = vala_type(p, true);
     vala_expect(p, '>', "'>' after collection type arguments");
-    if ((map && !supported_element(key)) || !supported_element(value))
-        cf_die(vala_line(p), "Vala: collections support strings, pointers, and integers up to 32 bits");
+    if ((map && !supported_element(p, key)) || !supported_element(p, value))
+        cf_die(vala_line(p), "Vala: collections support strings, pointers, GObjects, and integers up to 32 bits");
     VUnit *u = p->unit;
     for (uint16_t i = 0; i < u->record_count; i++) {
         const VRecord *record = &u->records[i];
@@ -81,26 +88,52 @@ bool vala_glib_callback(VParser *p, CfStr name, VExpr *result) {
     return false;
 }
 
+static VExpr object_callback(VParser *p, bool retain) {
+    uint16_t *id = retain ? &p->unit->collection_retain : &p->unit->collection_release;
+    if (!*id) *id = vala_native_core(p, retain ? "collection_ref" : "collection_unref", 1) + 1;
+    return vala_value(VP(TY_VOID), vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, *id - 1));
+}
+
+void vala_emit_collection_helpers(VParser *p) {
+    VParser callback = {.unit = p->unit, .record = V_NO_RECORD, .pos = p->pos};
+    for (unsigned retain = 0; retain <= 1; retain++) {
+        uint16_t id = retain ? p->unit->collection_retain : p->unit->collection_release;
+        if (!id) continue;
+        IPCore *core = callback.core = &g_cf.cores[id - 1];
+        VType pointer = VP(TY_VOID);
+        VType result = retain ? pointer : VT(TY_VOID);
+        core->ret_type = vala_abi_type(result);
+        core->start_node = g_cf.node_count;
+        VExpr arg = vala_value(pointer, vala_read_parameter(&callback, pointer));
+        uint32_t done = cf_new_label(vala_line(p));
+        vala_branch(&callback, OP_BRZ, arg.wire, done);
+        const char *name = retain ? "g_object_ref" : "g_object_unref";
+        VBinding binding = {.path = name, .symbol = name, .result = result,
+                            .params = {PTR}, .count = 1, .flags = V_BIND_GOBJECT};
+        vala_call_binding(&callback, &binding, &arg, 1);
+        vala_branch(&callback, OP_LABEL, V_NONE, done);
+        vala_node(&callback, OP_RET, 0, 0, retain ? arg.wire : V_NONE, V_NONE, V_NONE, 0);
+        core->end_node = g_cf.node_count;
+    }
+}
+
 static VExpr destroy_callback(VParser *p, VType type) {
     static const VBinding release = {"g_free", "g_free", TYPE(TY_VOID), {PTR}, 1, false, V_BIND_GLIB};
+    if (vala_is_gobject(p, type)) return object_callback(p, false);
     if (vala_types_equal(type, VT(V_STRING))) return vala_binding_address(p, &release);
     return vala_value(VP(TY_VOID), vala_int(p, 0));
 }
 
 static void gee_generic_argument(VParser *p, VType type, VExpr *args, VType *types) {
-    /* GType reserves the low two bits for dynamic types. Fundamental IDs
-     * are part of GLib's ABI and need no g_type registration or macro call. */
-    unsigned fundamental = type.stars ? 17 : type.base == V_STRING ? 16 :
-                           type.base == TY_BOOL ? 5 : type.base == TY_I8 ? 3 :
-                           type.base == TY_U8 ? 4 : ty_is_unsigned(vala_abi_type(type)) ? 7 : 6;
-    types[0] = VT(cf_ptr_size() == 4 ? TY_U32 : TY_U64);
-    args[0] = vala_value(types[0], vala_int(p, fundamental << 2));
+    types[0] = vala_gtype();
+    args[0] = vala_typeof(p, type);
     types[1] = types[2] = VP(TY_VOID);
     static const VBinding duplicate = {
         "g_strdup", "g_strdup", TYPE(V_STRING), {TYPE(V_STRING)}, 1, false, V_BIND_GLIB,
     };
-    args[1] = fundamental == 16 ? vala_binding_address(p, &duplicate) :
-                                vala_value(VP(TY_VOID), vala_int(p, 0));
+    if (vala_is_gobject(p, type)) args[1] = object_callback(p, true);
+    else if (vala_types_equal(type, VT(V_STRING))) args[1] = vala_binding_address(p, &duplicate);
+    else args[1] = vala_value(VP(TY_VOID), vala_int(p, 0));
     args[2] = destroy_callback(p, type);
 }
 
@@ -128,7 +161,9 @@ static VExpr gee_construct(VParser *p, VType type, const VRecord *record) {
 VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args, uint8_t count) {
     const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
     if (record->collection != V_COLLECTION_HASH) {
-        if (name.len || count) cf_die(vala_line(p), "Vala: collection constructor takes no arguments");
+        bool sized_array = record->collection == V_COLLECTION_ARRAY && count == 1;
+        if (name.len || (count && !sized_array))
+            cf_die(vala_line(p), "Vala: wrong collection constructor arguments");
         if (record->collection >= V_COLLECTION_GEE_LIST) return gee_construct(p, type, record);
         VExpr result = vala_value(type, V_NONE);
         if (record->collection == V_COLLECTION_LIST || record->collection == V_COLLECTION_SLIST) {
@@ -139,7 +174,9 @@ VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args,
         } else {
             static const VBinding array = {"GenericArray", "g_ptr_array_new_full", PTR,
                                             {TYPE(TY_U32), PTR}, 2, false, V_BIND_GLIB};
-            VExpr params[] = {vala_value(VT(TY_U32), vala_int(p, 0)), destroy_callback(p, record->element_type)};
+            VExpr size = sized_array ? vala_convert(p, args[0], VT(TY_U32), false) :
+                                       vala_value(VT(TY_U32), vala_int(p, 0));
+            VExpr params[] = {size, destroy_callback(p, record->element_type)};
             result.wire = vala_call_binding(p, &array, params, 2).wire;
         }
         result.owned_reference = true;
@@ -160,6 +197,10 @@ VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args,
 
 static VExpr element_argument(VParser *p, VType type, VExpr *arg, bool store) {
     VExpr value = vala_convert(p, *arg, type, false);
+    if (store && vala_is_gobject(p, type)) {
+        value = vala_own(p, value);
+        arg->owned_reference = false;
+    }
     if (store && vala_types_equal(type, VT(V_STRING))) {
         if (value.owned_reference && !vala_posix_profile()) {
             arg->owned_reference = false;
@@ -176,7 +217,7 @@ static VExpr element_argument(VParser *p, VType type, VExpr *arg, bool store) {
 
 static VExpr element_result(VParser *p, VType type, uint16_t wire) {
     if (type.stars) return vala_value(type, wire);
-    if (type.base == V_STRING) {
+    if (reference_element(p, type)) {
         type.unowned = true;
         return vala_value(type, wire);
     }
@@ -186,8 +227,8 @@ static VExpr element_result(VParser *p, VType type, uint16_t wire) {
 }
 
 static VExpr owned_glib_element(VParser *p, VExpr value) {
-    if (!vala_types_equal(value.type, VT(V_STRING))) return value;
-    if (vala_posix_profile()) {
+    if (!reference_element(p, value.type)) return value;
+    if (vala_posix_profile() && vala_types_equal(value.type, VT(V_STRING))) {
         VExpr original = vala_value(VP(TY_VOID), value.wire);
         static const VBinding release = {"g_free", "g_free", TYPE(TY_VOID), {PTR}, 1, false, V_BIND_GLIB};
         value = vala_own(p, value);
@@ -197,36 +238,65 @@ static VExpr owned_glib_element(VParser *p, VExpr value) {
     return value;
 }
 
+enum GeeParam { GEE_END, GEE_INDEX, GEE_KEY, GEE_ELEMENT };
+
+typedef struct {
+    const char *name, *symbol;
+    VType result;
+    enum GeeParam params[2];
+    bool discard_output;
+} GeeMethod;
+
 static VExpr gee_method(VParser *p, VExpr receiver, CfStr name, VExpr *args, uint8_t count) {
+    static const GeeMethod list[] = {
+        {"size", "gee_collection_get_size", TYPE(TY_I32), {GEE_END}, false},
+        {"get", "gee_list_get", PTR, {GEE_INDEX}, false},
+        {"set", "gee_list_set", TYPE(TY_VOID), {GEE_INDEX, GEE_ELEMENT}, false},
+        {"insert", "gee_list_insert", TYPE(TY_VOID), {GEE_INDEX, GEE_ELEMENT}, false},
+        {"remove_at", "gee_list_remove_at", PTR, {GEE_INDEX}, false},
+        {"add", "gee_collection_add", TYPE(TY_BOOL), {GEE_ELEMENT}, false},
+        {"contains", "gee_collection_contains", TYPE(TY_BOOL), {GEE_ELEMENT}, false},
+        {"remove", "gee_collection_remove", TYPE(TY_BOOL), {GEE_ELEMENT}, false},
+        {"clear", "gee_collection_clear", TYPE(TY_VOID), {GEE_END}, false},
+        {0},
+    };
+    static const GeeMethod map[] = {
+        {"size", "gee_map_get_size", TYPE(TY_I32), {GEE_END}, false},
+        {"get", "gee_map_get", PTR, {GEE_KEY}, false},
+        {"set", "gee_map_set", TYPE(TY_VOID), {GEE_KEY, GEE_ELEMENT}, false},
+        {"has_key", "gee_map_has_key", TYPE(TY_BOOL), {GEE_KEY}, false},
+        {"has", "gee_map_has", TYPE(TY_BOOL), {GEE_KEY, GEE_ELEMENT}, false},
+        {"unset", "gee_map_unset", TYPE(TY_BOOL), {GEE_KEY}, true},
+        {"clear", "gee_map_clear", TYPE(TY_VOID), {GEE_END}, false},
+        {0},
+    };
     const VRecord *record = &p->unit->records[receiver.type.base - TY_STRUCT_BASE];
-    bool map = record->collection == V_COLLECTION_GEE_MAP;
-    bool get = cf_str_eq(name, CF_STR_LIT("get"));
-    bool set = cf_str_eq(name, CF_STR_LIT("set"));
-    bool size = cf_str_eq(name, CF_STR_LIT("size"));
-    bool add = !map && cf_str_eq(name, CF_STR_LIT("add"));
-    const char *symbol = get ? (map ? "gee_map_get" : "gee_list_get") :
-                         set ? (map ? "gee_map_set" : "gee_list_set") :
-                         size ? (map ? "gee_map_get_size" : "gee_collection_get_size") :
-                         add ? "gee_collection_add" : NULL;
-    if (!symbol) cf_die(vala_line(p), "Vala: unknown Gee collection method '%.*s'", CF_STR_FMT(name));
-    if (count != (set ? 2 : size ? 0 : 1)) cf_die(vala_line(p), "Vala: wrong Gee collection arguments");
-    VType result_type = get ? VP(TY_VOID) : VT(size || add ? TY_I32 : TY_VOID);
+    const GeeMethod *method = record->collection == V_COLLECTION_GEE_MAP ? map : list;
+    while (method->name && !cf_str_eq(name, cf_str_cstr(method->name))) method++;
+    if (!method->name) cf_die(vala_line(p), "Vala: unknown Gee collection method '%.*s'", CF_STR_FMT(name));
+    uint8_t expected = (method->params[0] != GEE_END) + (method->params[1] != GEE_END);
+    if (count != expected) cf_die(vala_line(p), "Vala: wrong Gee collection arguments");
     VBinding binding = {
-        .path = symbol, .symbol = symbol, .result = result_type, .count = count + 1,
-        .params = {PTR, PTR, PTR}, .flags = V_BIND_GLIB,
+        .path = method->name, .symbol = method->symbol,
+        .result = method->result.base == TY_BOOL ? VT(TY_I32) : method->result,
+        .count = count + 1 + method->discard_output, .params = {PTR, PTR, PTR}, .flags = V_BIND_GLIB,
     };
     VExpr params[] = {vala_value(VP(TY_VOID), vala_rvalue(p, receiver).wire), {0}, {0}};
-    if (count && !map && !add) binding.params[1] = VT(TY_I32);
     for (uint8_t i = 0; i < count; i++) {
         if (args[i].argument_mode != V_IN)
             cf_die(vala_line(p), "Vala: Gee methods expect value arguments");
-        if (!binding.params[i + 1].stars) params[i + 1] = vala_convert(p, args[i], VT(TY_I32), false);
-        else params[i + 1] = element_argument(p, map && !i ? record->key_type : record->element_type,
-                                               &args[i], false);
+        if (method->params[i] == GEE_INDEX) {
+            binding.params[i + 1] = VT(TY_I32);
+            params[i + 1] = vala_convert(p, args[i], VT(TY_I32), false);
+        } else {
+            VType type = method->params[i] == GEE_KEY ? record->key_type : record->element_type;
+            params[i + 1] = element_argument(p, type, &args[i], false);
+        }
     }
-    VExpr value = vala_call_binding(p, &binding, params, count + 1);
-    if (get) value = owned_glib_element(p, element_result(p, record->element_type, value.wire));
-    else if (add) value = vala_convert(p, value, VT(TY_BOOL), true);
+    if (method->discard_output) params[count + 1] = vala_value(VP(TY_VOID), vala_int(p, 0));
+    VExpr value = vala_call_binding(p, &binding, params, binding.count);
+    if (method->result.stars) value = owned_glib_element(p, element_result(p, record->element_type, value.wire));
+    else if (method->result.base == TY_BOOL) value = vala_convert(p, value, VT(TY_BOOL), true);
     for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
     vala_discard(p, receiver);
     return value;
@@ -269,7 +339,7 @@ static VExpr hash_method(VParser *p, VExpr receiver, CfStr name, VExpr *args, ui
     VExpr result = vala_call_binding(p, &binding, params, count + 1);
     if (lookup) {
         result = element_result(p, record->element_type, result.wire);
-        if (temporary && vala_types_equal(result.type, VT(V_STRING))) result = vala_own(p, result);
+        if (temporary && reference_element(p, result.type)) result = vala_own(p, result);
     } else if (method->result == TY_BOOL) {
         result = vala_convert(p, result, VT(TY_BOOL), true);
     }
@@ -306,7 +376,7 @@ bool vala_collection_release(VParser *p, VExpr value) {
         [V_COLLECTION_QUEUE] = {"g_queue_free", "g_queue_free_full"},
     };
     if (record->collection < V_COLLECTION_LIST || record->collection > V_COLLECTION_QUEUE) return false;
-    bool destroy_elements = vala_types_equal(record->element_type, VT(V_STRING));
+    bool destroy_elements = reference_element(p, record->element_type);
     const char *symbol = releases[record->collection][destroy_elements];
     VBinding binding = {
         .path = symbol, .symbol = symbol, .result = VT(TY_VOID),
@@ -340,8 +410,10 @@ bool vala_collection_index(VParser *p, VExpr receiver, VExpr index, bool tempora
     if (!vala_is_class(p, receiver.type)) return false;
     const VRecord *record = &p->unit->records[receiver.type.base - TY_STRUCT_BASE];
     bool map = record->collection == V_COLLECTION_HASH || record->collection == V_COLLECTION_GEE_MAP;
-    if ((map || record->collection == V_COLLECTION_GEE_LIST) && vala_kind(p) == '=') {
-        index = vala_convert(p, index, map ? record->key_type : VT(TY_I32), false);
+    if ((map || record->collection == V_COLLECTION_GEE_LIST || record->collection == V_COLLECTION_ARRAY) &&
+        vala_kind(p) == '=') {
+        VType key = map ? record->key_type : VT(record->collection == V_COLLECTION_ARRAY ? TY_U32 : TY_I32);
+        index = vala_convert(p, index, key, false);
         receiver = vala_rvalue(p, receiver);
         *result = (VExpr){.type = record->element_type, .place = V_SUBSCRIPT,
                           .wire = receiver.wire, .length = index.wire, .offset = receiver.type.base,
@@ -364,7 +436,7 @@ bool vala_collection_index(VParser *p, VExpr receiver, VExpr index, bool tempora
     uint16_t offset = vala_op(p, OP_MUL, index.wire, vala_int(p, cf_ptr_size()));
     uint16_t address = vala_op(p, OP_ADD, data, offset);
     *result = element_result(p, record->element_type, pointer_field(p, address, 0).wire);
-    if (temporary && vala_types_equal(result->type, VT(V_STRING))) *result = vala_own(p, *result);
+    if (temporary && reference_element(p, result->type)) *result = vala_own(p, *result);
     vala_discard(p, receiver);
     return true;
 }
@@ -373,7 +445,9 @@ VExpr vala_collection_set(VParser *p, VExpr target, VExpr value) {
     VExpr receiver = vala_value(VT((uint16_t)target.offset), target.wire);
     receiver.owned_reference = target.subscript_owner;
     const VRecord *record = &p->unit->records[receiver.type.base - TY_STRUCT_BASE];
-    VType key = record->collection == V_COLLECTION_GEE_LIST ? VT(TY_I32) : record->key_type;
+    VType key = record->key_type;
+    if (record->collection == V_COLLECTION_GEE_LIST) key = VT(TY_I32);
+    if (record->collection == V_COLLECTION_ARRAY) key = VT(TY_U32);
     value = vala_convert(p, value, target.type, false);
     VExpr index = vala_value(key, target.length);
     index.owned_reference = target.subscript_key_owner;
@@ -382,26 +456,55 @@ VExpr vala_collection_set(VParser *p, VExpr target, VExpr value) {
     return value;
 }
 
-enum SequenceAction { SEQ_STORE, SEQ_SET_HEAD, SEQ_PEEK, SEQ_NTH, SEQ_POP, SEQ_LENGTH, SEQ_EMPTY };
+enum SequenceResult { SEQ_VOID, SEQ_IGNORED_POINTER, SEQ_HEAD, SEQ_BORROW, SEQ_TAKE,
+                      SEQ_LENGTH, SEQ_BOOL, SEQ_INDEX };
+enum SequenceParam { SEQ_END, SEQ_ELEMENT, SEQ_OWNED, SEQ_SIGNED_INDEX, SEQ_UNSIGNED_INDEX };
 
 typedef struct {
     const char *name;
-    const char *suffix;
-    enum SequenceAction action;
+    enum SequenceResult result;
+    enum SequenceParam params[2];
 } SequenceMethod;
 
 static VExpr sequence_method(VParser *p, VExpr storage, VExpr receiver, CfStr name, VExpr *args, uint8_t count) {
     static const SequenceMethod list[] = {
-        {"append", "append", SEQ_SET_HEAD}, {"prepend", "prepend", SEQ_SET_HEAD},
-        {"nth_data", "nth_data", SEQ_NTH}, {"length", "length", SEQ_LENGTH}, {0},
+        {"append", SEQ_HEAD, {SEQ_OWNED}},
+        {"prepend", SEQ_HEAD, {SEQ_OWNED}},
+        {"insert", SEQ_HEAD, {SEQ_OWNED, SEQ_SIGNED_INDEX}},
+        {"reverse", SEQ_HEAD, {SEQ_END}},
+        {"nth_data", SEQ_BORROW, {SEQ_UNSIGNED_INDEX}},
+        {"length", SEQ_LENGTH, {SEQ_END}},
+        {"index", SEQ_INDEX, {SEQ_ELEMENT}},
+        {0},
     };
     static const SequenceMethod queue[] = {
-        {"push_head", "push_head", SEQ_STORE}, {"push_tail", "push_tail", SEQ_STORE},
-        {"peek_head", "peek_head", SEQ_PEEK}, {"peek_tail", "peek_tail", SEQ_PEEK},
-        {"pop_head", "pop_head", SEQ_POP}, {"pop_tail", "pop_tail", SEQ_POP},
-        {"get_length", "get_length", SEQ_LENGTH}, {"is_empty", "is_empty", SEQ_EMPTY}, {0},
+        {"push_head", SEQ_VOID, {SEQ_OWNED}},
+        {"push_tail", SEQ_VOID, {SEQ_OWNED}},
+        {"push_nth", SEQ_VOID, {SEQ_OWNED, SEQ_SIGNED_INDEX}},
+        {"peek_head", SEQ_BORROW, {SEQ_END}},
+        {"peek_tail", SEQ_BORROW, {SEQ_END}},
+        {"peek_nth", SEQ_BORROW, {SEQ_UNSIGNED_INDEX}},
+        {"pop_head", SEQ_TAKE, {SEQ_END}},
+        {"pop_tail", SEQ_TAKE, {SEQ_END}},
+        {"pop_nth", SEQ_TAKE, {SEQ_UNSIGNED_INDEX}},
+        {"get_length", SEQ_LENGTH, {SEQ_END}},
+        {"is_empty", SEQ_BOOL, {SEQ_END}},
+        {"index", SEQ_INDEX, {SEQ_ELEMENT}},
+        {"reverse", SEQ_VOID, {SEQ_END}},
+        {0},
     };
-    static const SequenceMethod array[] = {{"add", "add", SEQ_STORE}, {0}};
+    static const SequenceMethod array[] = {
+        {"add", SEQ_VOID, {SEQ_OWNED}},
+        {"insert", SEQ_VOID, {SEQ_SIGNED_INDEX, SEQ_OWNED}},
+        {"remove", SEQ_BOOL, {SEQ_ELEMENT}},
+        {"remove_fast", SEQ_BOOL, {SEQ_ELEMENT}},
+        {"remove_index", SEQ_IGNORED_POINTER, {SEQ_UNSIGNED_INDEX}},
+        {"remove_index_fast", SEQ_IGNORED_POINTER, {SEQ_UNSIGNED_INDEX}},
+        {"remove_range", SEQ_IGNORED_POINTER, {SEQ_UNSIGNED_INDEX, SEQ_UNSIGNED_INDEX}},
+        {"steal_index", SEQ_TAKE, {SEQ_UNSIGNED_INDEX}},
+        {"steal_index_fast", SEQ_TAKE, {SEQ_UNSIGNED_INDEX}},
+        {0},
+    };
     const VRecord *record = &p->unit->records[receiver.type.base - TY_STRUCT_BASE];
     static const char *prefixes[] = {
         [V_COLLECTION_LIST] = "g_list_", [V_COLLECTION_SLIST] = "g_slist_",
@@ -409,55 +512,78 @@ static VExpr sequence_method(VParser *p, VExpr storage, VExpr receiver, CfStr na
     };
     if (record->collection == V_COLLECTION_ARRAY && cf_str_eq(name, CF_STR_LIT("get"))) {
         VExpr result;
-        if (count != 1) cf_die(vala_line(p), "Vala: get requires one index");
+        if (count != 1 || args[0].argument_mode != V_IN)
+            cf_die(vala_line(p), "Vala: get requires one index");
         vala_collection_index(p, receiver, args[0], storage.owned_reference, &result);
         return result;
+    }
+    if (record->collection == V_COLLECTION_ARRAY && cf_str_eq(name, CF_STR_LIT("set"))) {
+        if (count != 2 || args[0].argument_mode != V_IN || args[1].argument_mode != V_IN)
+            cf_die(vala_line(p), "Vala: set requires an index and an element");
+        /* Match GenericArray.set: the appended entry replaces the removed one. */
+        VExpr owner = receiver;
+        receiver.owned_reference = false;
+        sequence_method(p, receiver, receiver, CF_STR_LIT("add"), args + 1, 1);
+        sequence_method(p, receiver, receiver, CF_STR_LIT("remove_index_fast"), args, 1);
+        vala_discard(p, owner);
+        return vala_value(VT(TY_VOID), V_NONE);
     }
     const SequenceMethod *method = record->collection == V_COLLECTION_QUEUE ? queue :
                                    record->collection == V_COLLECTION_ARRAY ? array : list;
     while (method->name && !cf_str_eq(name, cf_str_cstr(method->name))) method++;
     if (!method->name) cf_die(vala_line(p), "Vala: unknown collection method '%.*s'", CF_STR_FMT(name));
-    enum SequenceAction action = method->action;
-    bool store = action == SEQ_STORE || action == SEQ_SET_HEAD;
-    if (count != (uint8_t)(store || action == SEQ_NTH) || (count && args[0].argument_mode != V_IN))
-        cf_die(vala_line(p), "Vala: wrong collection method arguments");
-    if (action == SEQ_SET_HEAD &&
+    unsigned expected = (method->params[0] != SEQ_END) + (method->params[1] != SEQ_END);
+    if (count != expected) cf_die(vala_line(p), "Vala: wrong collection method arguments");
+    if (method->result == SEQ_HEAD &&
         (storage.place == V_VALUE || storage.read_only || storage.type.unowned))
         cf_die(vala_line(p), "Vala: list mutation requires an owning variable");
     char symbol[CF_IDENT_SIZE];
-    snprintf(symbol, sizeof(symbol), "%s%s", prefixes[record->collection], method->suffix);
-    bool element = action == SEQ_NTH || action == SEQ_PEEK || action == SEQ_POP;
-    VType result_type = element || action == SEQ_SET_HEAD ? VP(TY_VOID) :
-                       VT(action == SEQ_LENGTH ? TY_U32 : action == SEQ_EMPTY ? TY_I32 : TY_VOID);
-    VBinding binding = {.path = method->name, .symbol = symbol, .result = result_type,
-                        .params = {PTR, PTR}, .count = count + 1, .flags = V_BIND_GLIB};
-    VExpr params[] = {vala_value(VP(TY_VOID), receiver.wire), {0}};
-    if (action == SEQ_NTH) {
-        binding.params[1] = VT(TY_U32);
-        params[1] = vala_convert(p, args[0], VT(TY_U32), false);
-    } else if (store) {
-        params[1] = element_argument(p, record->element_type, &args[0], true);
+    snprintf(symbol, sizeof(symbol), "%s%s", prefixes[record->collection], method->name);
+    static const VType results[] = {
+        [SEQ_VOID] = TYPE(TY_VOID), [SEQ_IGNORED_POINTER] = PTR, [SEQ_HEAD] = PTR,
+        [SEQ_BORROW] = PTR, [SEQ_TAKE] = PTR, [SEQ_LENGTH] = TYPE(TY_U32),
+        [SEQ_BOOL] = TYPE(TY_I32), [SEQ_INDEX] = TYPE(TY_I32),
+    };
+    VBinding binding = {.path = method->name, .symbol = symbol, .result = results[method->result],
+                        .params = {PTR, PTR, PTR}, .count = count + 1, .flags = V_BIND_GLIB};
+    VExpr params[] = {vala_value(VP(TY_VOID), receiver.wire), {0}, {0}};
+    for (uint8_t i = 0; i < count; i++) {
+        if (args[i].argument_mode != V_IN) cf_die(vala_line(p), "Vala: collection methods expect value arguments");
+        enum SequenceParam param = method->params[i];
+        if (param == SEQ_UNSIGNED_INDEX || param == SEQ_SIGNED_INDEX) {
+            binding.params[i + 1] = VT(param == SEQ_UNSIGNED_INDEX ? TY_U32 : TY_I32);
+            params[i + 1] = vala_convert(p, args[i], binding.params[i + 1], false);
+        } else {
+            params[i + 1] = element_argument(p, record->element_type, &args[i], param == SEQ_OWNED);
+        }
     }
     VExpr result = vala_call_binding(p, &binding, params, count + 1);
-    if (action == SEQ_SET_HEAD) {
+    switch (method->result) {
+    case SEQ_HEAD: {
+        /* GLib returns the same list with a possibly different head. */
         VExpr head = vala_value(storage.type, result.wire);
         head.owned_reference = true;
-        /* GLib returns the same list with a possibly different head. */
         vala_assign(p, storage, head, true);
         result = vala_value(VT(TY_VOID), V_NONE);
-    } else if (element) {
-        result = element_result(p, record->element_type, result.wire);
-        if (vala_types_equal(result.type, VT(V_STRING))) {
-            if (action == SEQ_POP) {
-                result = owned_glib_element(p, result);
-            } else if (storage.owned_reference) {
-                result = vala_own(p, result);
-            }
-        }
-    } else if (action == SEQ_EMPTY) {
-        result = vala_convert(p, result, VT(TY_BOOL), true);
+        break;
     }
-    if (count) vala_discard(p, args[0]);
+    case SEQ_IGNORED_POINTER:
+        result = vala_value(VT(TY_VOID), V_NONE);
+        break;
+    case SEQ_BORROW:
+        result = element_result(p, record->element_type, result.wire);
+        if (storage.owned_reference && reference_element(p, result.type)) result = vala_own(p, result);
+        break;
+    case SEQ_TAKE:
+        result = owned_glib_element(p, element_result(p, record->element_type, result.wire));
+        break;
+    case SEQ_BOOL:
+        result = vala_convert(p, result, VT(TY_BOOL), true);
+        break;
+    default:
+        break;
+    }
+    for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
     vala_discard(p, receiver);
     return result;
 }

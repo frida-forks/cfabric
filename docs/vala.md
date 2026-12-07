@@ -352,19 +352,20 @@ local assignment, or return value. Use `GLib.Idle.add (method.callback)` or
 `GLib.Timeout.add (interval, method.callback)` followed by `yield;` to resume
 through a GLib source callback.
 
-`GLib.HashTable<K,V>` supports string, pointer, and up to 32-bit integer
-keys and values. The constructor accepts native hash and equality
-callbacks such as `GLib.str_hash` and `GLib.str_equal`. Operations call
-GLib directly, including its string destroy callbacks and table reference
-counting. `lookup` and `get` borrow string results.
+`GLib.HashTable<K,V>` supports string, pointer, GObject, and up to 32-bit
+integer keys and values. The constructor accepts native hash and equality
+callbacks such as `GLib.str_hash` and `GLib.str_equal`. The table owns its
+strings and GObject references. `lookup` and `get` borrow results.
 The same element types work with `GLib.List<T>`, `GLib.SList<T>`,
 `GLib.Queue<T>`, and `GLib.GenericArray<T>`. Lists support append, prepend,
-`nth_data`, length, and `foreach`. Queues support push, peek, pop, length,
-and emptiness checks. Generic arrays support `add`, `length`, indexed reads,
-and `foreach`.
+insert, reverse, search by index, and `foreach`. Queues support push, peek,
+and pop at the head, tail, or an index, plus reverse, length, and emptiness
+checks. Generic arrays support insertion, removal, ownership transfer with
+`steal_index`, indexed reads and writes, and `foreach`.
 With `--pkg gee-0.8`, `Gee.ArrayList<T>` and `Gee.HashMap<K,V>` call libgee
-directly. They support indexed reads and writes plus the `size` property.
-Array lists also support `add` and `foreach`.
+directly. Both support indexed reads and writes, `clear`, and the `size`
+property. Array lists support insertion, removal, membership checks, and
+`foreach`. Hash maps support `has_key`, `has`, and `unset`.
 
 Functions can also be declared directly in Vala source. Use extern to call
 a symbol with the same name or CCode to specify its native name.

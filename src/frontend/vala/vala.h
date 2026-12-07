@@ -302,6 +302,7 @@ typedef struct {
     uint16_t namespace_count;
     uint16_t record_count, function_count, delegate_count;
     int retain_core, release_core, closure_release_core;
+    uint16_t collection_retain, collection_release;
     uint16_t fundamental_ref, fundamental_unref, fundamental_value_cores[6];
     VCapture *captures;
     VSignalClosure *closures;
@@ -617,6 +618,7 @@ void vala_run_static_init(VParser *p, uint16_t record);
 VExpr vala_construct(VParser *p, uint16_t record, const VFunction *constructor,
                      VExpr *args, uint8_t count);
 void vala_emit_reference_helpers(VParser *p);
+void vala_emit_collection_helpers(VParser *p);
 VExpr vala_own(VParser *p, VExpr value);
 void vala_discard(VParser *p, VExpr value);
 bool vala_owns_string(VType type);

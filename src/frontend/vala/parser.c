@@ -3678,6 +3678,7 @@ static void compile_sources(const char *source, const char *const *paths, int co
     if (vala_cli.api_output[VALA_HEADER] || vala_cli.api_output[VALA_VAPI] || vala_cli.api_output[VALA_GIR])
         vala_emit_public_api(&p);
     check_contract_calls(&p);
+    vala_emit_collection_helpers(&p);
     vala_emit_reference_helpers(&p);
     vala_emit_dispatch_tables(&p);
     cf_codegen(start, parsed, cf_now_ns());
