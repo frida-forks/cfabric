@@ -161,6 +161,7 @@ enum CfTargetOs {
 #define CLI_DENSITY       (1u << 19) /* prefer compact instruction encodings (per-target) */
 #define CLI_HEATMAP       (1u << 20) /* print component & wire heat map summary */
 #define CLI_CHECKED       (1u << 21) /* verify the opt-in frontend subset */
+#define CLI_CHECKED_VIEWS (1u << 22) /* verify Vala local array views */
 
 /* ============================================================================
  * Token Struct (16 bytes)

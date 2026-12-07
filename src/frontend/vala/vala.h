@@ -310,6 +310,7 @@ typedef struct {
 
 void *vala_grow(void *data, size_t *capacity, size_t element, size_t needed);
 void vala_lex(VUnit *unit, const char *source);
+void vala_check_views(VParser *p);
 void vala_load_bindings(VUnit *unit);
 void vala_project_bindings(VUnit *unit, uint32_t source_end);
 bool vala_binding_package(const char *name);

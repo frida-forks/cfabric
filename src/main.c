@@ -121,6 +121,7 @@ static void print_usage(void) {
         "  --disasm               Dump emitted machine-code hex bitstream\n"
         "  --stats                Print compile/run telemetry\n"
         "  --checked              Verify the restricted C subset before emitting code\n"
+        "  --checked-views        Verify Vala local array views and calls\n"
         "  --emit-only            Compile and emit, then stop before running (native)\n"
         "  --link a.c b.c ...     Compile each file separately and link them (native or Windows x64)\n"
         "  --jobs[=N]             Compile TUs concurrently for hosted links and --link\n"
@@ -939,6 +940,7 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--disasm") == 0)     { g_cf.cli_flags |= CLI_DUMP_DISASM;  continue; }
         if (strcmp(a, "--stats") == 0)      { g_cf.cli_flags |= CLI_DUMP_STATS;   continue; }
         if (strcmp(a, "--checked") == 0)    { g_cf.cli_flags |= CLI_CHECKED;      continue; }
+        if (strcmp(a, "--checked-views") == 0) { g_cf.cli_flags |= CLI_CHECKED_VIEWS; continue; }
         if (strcmp(a, "--opt-bin") == 0 && i + 1 < argc) {
             const char *in_bin = argv[++i];
             const char *out_bin = in_bin;
@@ -1203,6 +1205,13 @@ int main(int argc, char **argv) {
 
     bool special_output = gpu_mode || g_cf.target_arch == ARCH_WASM ||
                           (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
+    if ((g_cf.cli_flags & CLI_CHECKED_VIEWS) &&
+        (dependency_scan || link_mode || native_inputs || special_output || g_cf.packages ||
+         g_cf.par_threads || g_cf.par_unroll || g_cf.target_os != HOST_OS ||
+         (g_cf.target_arch != HOST_ARCH && !(g_cf.cli_flags & CLI_EMIT_ONLY)) ||
+         (g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64) ||
+         (g_cf.cli_flags & (CLI_CHECKED | CLI_HOSTED)) || out_path))
+        cf_die(0, "--checked-views requires a single Vala source in native JIT or --emit-only mode");
     if ((g_cf.cli_flags & CLI_DENSITY) && (gpu_mode || (g_cf.cli_flags & CLI_VERILOG)))
         cf_die(0, "--density is not meaningful for GPU or Verilog output");
     /* The Xtensa backend currently emits a bare-metal image only; there is no

@@ -82,6 +82,8 @@ const char *cf_frontend_name(CfLanguage language) {
 
 void cf_frontend_compile(CfLanguage language, const char *source) {
     if (language == CF_LANG_AUTO) language = cf_frontend_detect(NULL);
+    if ((g_cf.cli_flags & CLI_CHECKED_VIEWS) && language != CF_LANG_VALA)
+        cf_die(0, "--checked-views is only supported by the Vala frontend");
     if (g_cf.cli_flags & CLI_CHECKED) {
         if (!CF_FRONTEND_CHECKED_C) cf_die(0, "checked C was disabled at build time");
         if (language != CF_LANG_C) cf_die(0, "--checked is only supported by the C frontend");

@@ -2153,6 +2153,10 @@ static void lower_function(VParser *p, VFunction *fn) {
         find_address_taken(p);
     }
     IPCore *core = p->core = &g_cf.cores[fn->core];
+    if (g_cf.cli_flags & CLI_CHECKED_VIEWS) {
+        core->has_checked_memory = true;
+        core->no_inline = true;
+    }
     core->start_node = g_cf.node_count;
     VExpr result = {0}, self = {0};
     if (vala_is_struct(p, fn->result) || vala_delegate_has_target(p, fn->result))
@@ -2607,9 +2611,15 @@ void vala_compile_pipeline(const char *source) {
     uint32_t first = 0;
     VParser p = {.unit = &unit, .record = V_NO_RECORD, .self = V_NONE};
     vala_import_gobject(&p);
+    uint16_t builtin_records = unit.record_count;
     parse_sources(&p, first, true);
     parse_sources(&p, first, false);
     define_nested_records(&p);
+    if (g_cf.cli_flags & CLI_CHECKED_VIEWS) {
+        if (unit.record_count != builtin_records || unit.generic_count)
+            cf_die(0, "Vala: --checked-views supports top-level functions without classes or generics");
+        vala_check_views(&p);
+    }
     for (uint16_t i = 0; i < unit.import_count; i++) {
         CfStr name = unit.imports[i];
         if ((cf_str_eq(name, CF_STR_LIT("GLib")) && vala_has_glib()) ||

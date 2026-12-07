@@ -26,10 +26,10 @@ tests. Keep it stable if the title or delivery order changes.
 
 The shared checked IR verifies definite initialization and explicit
 whole-local moves for booleans and signed 64-bit integers. The checked C
-adapter emits copies for assignments. The IR also tracks lexical loans of
-scalar stack places and heap cells, and uses trusted lowering hooks for
-heap allocation and cleanup. Source adapters currently expose the scalar
-subset.
+adapter emits copies for scalar assignments and lowers local C borrows.
+The IR also tracks loans of heap storage and uses trusted lowering hooks
+for heap allocation and cleanup. Vala checks an opt-in array-view subset
+before its ordinary lowering.
 [Checked IR](../../src/ir/checked.h) ·
 [Checked C adapter](../../src/frontend/c/c_checked.c)
 
@@ -707,7 +707,8 @@ and stack-local lexical borrows are in place ([SAF-001](#saf-001),
 [SAF-004](#saf-004) through [SAF-006](#saf-006), [SAF-009](#saf-009)).
 The initial heap slice also qualifies cleanup on conditional moves and
 returns with a typed heap owner ([SAF-008](#saf-008), [SAF-018](#saf-018),
-[SAF-022](#saf-022)). Connect local borrows to the checked source adapters.
+[SAF-022](#saf-022)). Checked C exposes shared and exclusive stack borrows,
+and Vala offers opt-in shared array views and verified direct call effects.
 Use Vala's existing retain and release hooks when adding checked
 `unowned` views of storage with a known owner. Check call effects before
 admitting views that can escape or be invalidated through calls
@@ -734,9 +735,9 @@ site defines a loan ID, and the IR ends that loan explicitly on scope-exit
 edges. A storage-lifetime operation can end or restart the scalar slot's
 lifetime. A restart requires reinitializing the slot before borrowing it.
 References in this slice stay within the function and point to ordinary
-scalar storage. Connecting C and Vala source references to this IR remains
-open, along with raw addresses, pointer parameters and returns, heap
-storage, projections, and reborrows.
+scalar storage. The checked C adapter lowers source borrows to this IR.
+Raw addresses, pointer parameters and returns, projections, and reborrows
+remain open.
 
 The worklist intersects definite initialization and unions possible active
 loans and reference origins. It checks conflicts against the converged facts.
@@ -847,6 +848,17 @@ can be proven. Use a collection binding or a controlled wrapper to test a
 borrowed entry result. Accept a read while the entry is valid and reject
 an invalidating call through a collection alias when the result's loan is
 still live, even though the collection remains owned.
+
+The initial Vala source slice is `--checked-views`. It verifies
+syntactically restricted top-level function bodies before normal Vala
+lowering. It tracks local array loans, validates direct call bodies for
+non-escape, and propagates parameter writes through calls, including
+forwarded arguments. Unknown calls are outside this source slice.
+The existing Vala array representation supplies each view's address and
+length. The compiler emits bounds checks for indexing and slicing.
+Collection bindings and borrowed results remain open.
+[Vala checked views](../vala.md#checked-array-views) ·
+[Checked Vala examples](../../examples/vala/README.md)
 
 <a name="saf-020"></a>
 #### SAF-020 · Qualify inferred lifetimes and partial moves end to end

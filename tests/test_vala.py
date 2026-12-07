@@ -6,6 +6,7 @@ from pathlib import Path
 import platform
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1192,6 +1193,49 @@ def fixture(directory, filename, text):
     return path
 
 
+def test_checked_views():
+    if platform.machine() not in ("arm64", "aarch64", "x86_64", "AMD64"):
+        return
+    examples = ROOT / "examples" / "vala"
+    views = examples / "checked_views.vala"
+    calls = examples / "checked_view_calls.vala"
+    profiles = ["posix"]
+    if shutil.which("pkg-config") and run("pkg-config", "--exists", "glib-2.0").returncode == 0:
+        profiles.append("gobject")
+    for profile in profiles:
+        for optimized in (True, False):
+            env = dict(os.environ)
+            if optimized:
+                env.pop("CF_NO_OPT", None)
+            else:
+                env["CF_NO_OPT"] = "1"
+            for path in (views, calls):
+                expect(run(CFABRIC, f"--profile={profile}", "--checked-views", path, env=env))
+
+    view_source, call_source = views.read_text(), calls.read_text()
+    for source, diagnostic in (
+        (view_source.replace("total = sum (view);", "owner += 7; total = sum (view);"),
+         "replacement of 'owner' conflicts with a live unowned view"),
+        (view_source.replace("total = sum (view);", "view[0] = 77; total = sum (view);"),
+         "write of 'owner' conflicts with a live unowned view"),
+        (call_source.replace("original = first (view);", "update (owner); original = first (view);"),
+         "call to 'update' may write storage with a live unowned view"),
+        (call_source.replace("original = first (view);", "update (view); original = first (view);"),
+         "call to 'update' may write storage with a live unowned view"),
+        ("extern void retain_array (int[] values);\n" +
+         call_source.replace("update (owner);", "retain_array (owner);"),
+         "unknown call effects for 'retain_array'"),
+        ("void alias (int[] a, int[] b) { unowned int[] v = a[:]; b[0] = 1; }",
+         "write of 'b' conflicts with a live unowned view"),
+    ):
+        result = run(CFABRIC, "--profile=posix", "--checked-views", "--emit-only", "--lang=vala", "-e", source)
+        assert result.returncode == 1 and diagnostic in result.stderr, result
+    with tempfile.TemporaryDirectory() as tmp:
+        result = run(CFABRIC, "--profile=posix", "--checked-views", "--lang=vala", "-e",
+                     view_source.replace("owner[3] == 7", "owner[4] == 7"), cwd=tmp)
+        assert result.returncode == -signal.SIGABRT, result
+
+
 def test_library():
     name = "libcfabric.dylib" if sys.platform == "darwin" else "libcfabric.so"
     lib = ctypes.CDLL(str(ROOT / name))
@@ -1247,6 +1291,7 @@ def main():
         print("  [SKIP] Vala frontend disabled")
         return
     expect(enabled)
+    test_checked_views()
     posix_cli = (CFABRIC, "--profile=posix")
     with tempfile.TemporaryDirectory(prefix="cf-vala-") as tmp:
         directory = Path(tmp)

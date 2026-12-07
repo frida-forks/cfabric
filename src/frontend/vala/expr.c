@@ -186,6 +186,9 @@ static VExpr indexed(VParser *p, VExpr value) {
     else cf_die(vala_line(p), "Vala: expected array, pointer, or string");
     if (vala_types_equal(element, VT(TY_VOID))) cf_die(vala_line(p), "Vala: cannot index void*");
     value = vala_rvalue(p, value);
+    if ((g_cf.cli_flags & CLI_CHECKED_VIEWS) && value.type.array)
+        vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LO,
+                                      index.wire, value.length, V_NONE, 0));
     uint32_t size = vala_size(p, element);
     uint16_t off = size == 1 ? index.wire : vala_op(p, OP_MUL, index.wire, vala_int(p, size));
     VExpr result = {.type = element, .place = V_MEMORY,

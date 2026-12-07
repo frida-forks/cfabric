@@ -49,6 +49,25 @@ in `using` directives and qualified symbol references.
 Generic functions such as `T identity<T> (T value)` compile specialized
 native functions for explicit type arguments such as `identity<int> (42)`.
 
+## Checked array views
+
+Use `--checked-views` to check a single Vala source file in native JIT or
+`--emit-only` mode on hosted ARM64 and x86-64. The mode accepts top-level
+functions with scalar results, `int[]` owners created with `new`, and
+lexical, read-only `unowned int[]` views initialized with a slice.
+It checks each access against the array or view's length.
+
+An unowned view keeps its source storage under a shared loan until the
+enclosing block ends. Replacing, appending to, or writing through that
+storage during the loan is a compile error. Direct helper bodies are
+checked for writes to array parameters, including writes through forwarded
+arguments. A verified read-only helper can read a view or its owner.
+Calls with unknown effects are rejected in this mode.
+
+The [checked views](../examples/vala/checked_views.vala) and
+[checked calls](../examples/vala/checked_view_calls.vala) examples are
+run by `make test-vala`.
+
 ## Method contracts
 
     int half (int n)
