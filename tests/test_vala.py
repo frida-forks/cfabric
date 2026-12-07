@@ -3178,6 +3178,58 @@ def test_named_signal_handlers(directory, hosted):
     assert rejected.returncode and "method 'handler' does not match signal 'evaluated'" in rejected.stderr, rejected.stderr
 
 
+def test_signal_disconnection(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
+        return
+    source = fixture(directory, "signal_disconnection.vala", """
+        class DisconnectEmitter : GLib.Object {
+            [Signal (detailed = true)]
+            public signal void changed (int value);
+            public signal void other (int value);
+        }
+        class DisconnectTarget : GLib.Object {
+            public int total;
+            public void record (int value) { total += value; }
+        }
+        int global_total;
+        void record_global (int value) { global_total += value; }
+        int main () {
+            var emitter = new DisconnectEmitter ();
+            var first = new DisconnectTarget ();
+            var second = new DisconnectTarget ();
+            emitter.changed.connect (first.record);
+            emitter.changed["first"].connect (first.record);
+            emitter.changed["second"].connect_after (first.record);
+            emitter.changed["first"].connect (second.record);
+            emitter.other.connect (first.record);
+            emitter.changed["first"].connect (record_global);
+            string detail = "%s".printf ("first");
+            emitter.changed[detail].disconnect (first.record);
+            emitter.changed["first"] (1);
+            emitter.changed["second"] (2);
+            emitter.changed.disconnect (first.record);
+            emitter.changed.disconnect (first.record);
+            emitter.changed["first"].disconnect (record_global);
+            emitter.changed["second"] (4);
+            emitter.changed["first"] (8);
+            emitter.other (16);
+            return first.total == 21 && second.total == 9 && global_total == 1 ? 42 : 1;
+        }
+    """)
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(CFABRIC, source, env=env), code=42)
+    if hosted:
+        executable = directory / "signal_disconnection"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+    valac = shutil.which("valac")
+    if valac:
+        executable = directory / "reference_signal_disconnection"
+        expect(run(valac, "--directory", directory, "-o", executable, source, cwd=directory))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_notify(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
@@ -3575,6 +3627,7 @@ def main():
         test_enum_gtypes(directory, hosted)
         test_signal_results(directory, hosted)
         test_named_signal_handlers(directory, hosted)
+        test_signal_disconnection(directory, hosted)
         test_native_notify(directory, hosted)
         test_class_fields(directory, hosted)
         test_class_methods(directory, hosted)

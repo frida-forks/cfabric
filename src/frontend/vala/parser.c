@@ -3465,8 +3465,7 @@ static VExpr connect_signal_callback(VParser *p, VExpr receiver, VNativeSignal s
     return result;
 }
 
-static VExpr connect_signal_method(VParser *p, VExpr receiver, VNativeSignal signal, VExpr detail, bool after,
-                                   uint32_t end) {
+static VSignalReference signal_method_reference(VParser *p, uint32_t end) {
     VSignalReference reference = {.end = end};
     VSignalReference *saved = p->signal_reference;
     p->signal_reference = &reference;
@@ -3474,15 +3473,31 @@ static VExpr connect_signal_method(VParser *p, VExpr receiver, VNativeSignal sig
     p->signal_reference = saved;
     vala_expect(p, ')', "')' after signal handler");
     if (!reference.method) cf_die(vala_line(p), "Vala: expected a named signal handler");
+    if (reference.method->receiver &&
+        (reference.receiver.wire == V_NONE || !vala_is_gobject(p, reference.receiver.type)))
+        cf_die(vala_line(p), "Vala: bound signal handlers need a GObject instance");
+    return reference;
+}
+
+static VExpr connect_signal_method(VParser *p, VExpr receiver, VNativeSignal signal, VExpr detail, bool after,
+                                   uint32_t end) {
+    VSignalReference reference = signal_method_reference(p, end);
+    uint16_t method = vala_signal_method(p, signal, &reference);
     VExpr target = reference.receiver;
     bool bound = reference.method->receiver;
-    if (bound && (target.wire == V_NONE || !vala_is_gobject(p, target.type)))
-        cf_die(vala_line(p), "Vala: bound signal handlers need a GObject instance");
-    uint16_t method = vala_signal_method(p, signal, &reference);
     uint16_t data = bound ? target.wire : vala_int(p, 0);
     VExpr result = connect_signal_callback(p, receiver, signal, detail, after, method, data, V_NONE, bound);
     vala_discard(p, target);
     return result;
+}
+
+VExpr vala_disconnect_signal(VParser *p, VExpr receiver, VNativeSignal signal, VExpr detail) {
+    uint32_t open = p->pos;
+    vala_expect(p, '(', "'(' after disconnect");
+    VSignalReference reference = signal_method_reference(p, closing_paren(p->unit, open));
+    uint16_t method = vala_signal_method(p, signal, &reference);
+    vala_disconnect_signal_method(p, receiver, signal, detail, method, reference.receiver);
+    return vala_value(VT(TY_VOID), V_NONE);
 }
 
 VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSignal signal, VExpr detail, bool after) {

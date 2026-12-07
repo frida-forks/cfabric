@@ -165,10 +165,16 @@ static VExpr signal_access(VParser *p, VExpr receiver, VNativeSignal signal) {
     }
     track_temporary(p, &detail_temp, &detail);
     if (vala_take(p, '.')) {
-        bool after = vala_take_word(p, CF_STR_LIT("connect_after"));
-        if (!after && !vala_take_word(p, CF_STR_LIT("connect")))
-            cf_die(vala_line(p), "Vala: expected connect or connect_after on signal '%.*s'", CF_STR_FMT(signal.name));
-        VExpr result = vala_connect_signal(p, receiver, sender, signal, detail, after);
+        VExpr result;
+        if (vala_take_word(p, CF_STR_LIT("disconnect"))) {
+            result = vala_disconnect_signal(p, receiver, signal, detail);
+        } else {
+            bool after = vala_take_word(p, CF_STR_LIT("connect_after"));
+            if (!after && !vala_take_word(p, CF_STR_LIT("connect")))
+                cf_die(vala_line(p), "Vala: expected connect, connect_after, or disconnect on signal '%.*s'",
+                       CF_STR_FMT(signal.name));
+            result = vala_connect_signal(p, receiver, sender, signal, detail, after);
+        }
         p->temporaries = object_temp.parent;
         return result;
     }

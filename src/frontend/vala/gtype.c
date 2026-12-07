@@ -905,6 +905,34 @@ VExpr vala_signal_name(VParser *p, VNativeSignal signal, VExpr detail) {
     return vala_call_binding(p, &concat, args, 4);
 }
 
+void vala_disconnect_signal_method(VParser *p, VExpr receiver, VNativeSignal signal, VExpr detail,
+                                   uint16_t method, VExpr target) {
+    enum { MATCH_ID = 1u << 0, MATCH_DETAIL = 1u << 1, MATCH_FUNC = 1u << 3, MATCH_DATA = 1u << 4 };
+    bool detailed = detail.wire != V_NONE;
+    uint16_t id = vala_stack(p, 4, 4);
+    uint16_t quark = detailed ? vala_stack(p, 4, 4) : V_NONE;
+    VExpr instance = vala_rvalue(p, receiver);
+    VExpr type = vala_typeof(p, VT(TY_STRUCT_BASE + signal.record));
+    VExpr parsed = native(p, "g_signal_parse_name", VT(TY_I32), (VExpr[]){
+        vala_signal_name(p, signal, detail), type, pointer(id),
+        detailed ? pointer(quark) : empty_pointer(p),
+        vala_value(VT(TY_I32), vala_int(p, detailed)),
+    }, 5);
+    uint32_t done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, parsed.wire, done);
+    uint32_t mask = MATCH_ID | MATCH_FUNC | MATCH_DATA | (detailed ? MATCH_DETAIL : 0u);
+    native(p, "g_signal_handlers_disconnect_matched", VT(TY_U32), (VExpr[]){
+        pointer(instance.wire), vala_value(VT(TY_U32), vala_int(p, mask)),
+        vala_value(VT(TY_U32), load_int(p, id, 0, MEM_I32)),
+        vala_value(VT(TY_U32), detailed ? load_int(p, quark, 0, MEM_I32) : vala_int(p, 0)),
+        empty_pointer(p), pointer(vala_core_pointer(p, method)),
+        target.wire == V_NONE ? empty_pointer(p) : pointer(target.wire),
+    }, 7);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    vala_discard(p, target);
+    vala_discard(p, instance);
+}
+
 VExpr vala_emit_signal(VParser *p, VExpr receiver, VNativeSignal signal, VExpr detail, VExpr *args, uint8_t count) {
     if (count != signal.count)
         cf_die(vala_line(p), "Vala: wrong number of arguments to signal '%.*s'", CF_STR_FMT(signal.name));

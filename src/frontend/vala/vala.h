@@ -561,6 +561,9 @@ VNativeSignal vala_find_signal(VParser *p, uint16_t record, CfStr name);
 VType vala_signal_abi(VType type);
 VExpr vala_signal_name(VParser *p, VNativeSignal signal, VExpr detail);
 VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSignal signal, VExpr detail, bool after);
+VExpr vala_disconnect_signal(VParser *p, VExpr receiver, VNativeSignal signal, VExpr detail);
+void vala_disconnect_signal_method(VParser *p, VExpr receiver, VNativeSignal signal, VExpr detail,
+                                   uint16_t method, VExpr target);
 VExpr vala_emit_signal(VParser *p, VExpr receiver, VNativeSignal signal, VExpr detail, VExpr *args, uint8_t count);
 void vala_import_gobject(VParser *p);
 bool vala_gobject_constant(VParser *p, CfStr path, VExpr *out);
