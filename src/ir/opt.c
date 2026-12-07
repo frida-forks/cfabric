@@ -3906,7 +3906,8 @@ typedef struct {
 } LicmLoop;
 
 typedef struct {
-    uint8_t  kind;     /* 1 = BASE+INV<<sc, 2 = PURE EXPR, 3 = RO LOAD */
+    uint8_t  kind;     /* 1 = BASE+INV<<sc, 2 = PURE EXPR, 3 = RO LOAD,
+                        * 4 = IV strength reduction */
     uint8_t  op;
     uint8_t  aux;
     uint8_t  flags;
@@ -3917,6 +3918,8 @@ typedef struct {
     uint8_t  l0_fl, l1_fl;
     int32_t  l0_imm, l1_imm;
     uint16_t h_slot;
+    int32_t  iv_slot;  /* kind 4: induction-variable FFLOP slot */
+    uint32_t iv_wr;    /* kind 4: position of that IV's FFLOP_WR */
 } LicmHoist;
 
 static int8_t   s_licm_node_h[MAX_NODES];   /* hoist index for rewritten node, or -1 */
@@ -4539,6 +4542,145 @@ static bool pass_licm(IPCore *core) {
             }
         }
 
+        /* Kind 4: Induction-variable strength reduction for MUL(IV, invariant).
+         *   For a unit-step induction variable iv (iv = iv + 1 written once in
+         *   the loop) and a loop-invariant k:
+         *     t = k * iv
+         *   becomes
+         *     preheader:  t = k * iv_entry
+         *     loop:       <mul replaced by t>;  after iv = iv + 1: t = t + k
+         *   t == k * iv holds at every point of the loop, so every use of the
+         *   multiply sees the right value even if the IV write is conditional. */
+        if (n->op == OP_MUL && !(n->flags & FLAG_FLOAT) &&
+            getenv("CF_IV_SR") &&
+            n->in0 != WIRE_NONE && n->in1 != WIRE_NONE) {
+            uint8_t a_op = 0, a_fl = 0, b_op = 0, b_fl = 0;
+            int32_t a_imm = 0, b_imm = 0;
+            bool a_inv = licm_is_inv_leaf(n->in0, &loops[inner], core, first_wr, &a_op, &a_fl, &a_imm);
+            bool b_inv = licm_is_inv_leaf(n->in1, &loops[inner], core, first_wr, &b_op, &b_fl, &b_imm);
+            uint16_t iv_w = WIRE_NONE;
+            uint8_t  k_op = 0, k_fl = 0;
+            int32_t  k_imm = 0;
+            if (a_inv && !b_inv)      { iv_w = n->in1; k_op = a_op; k_fl = a_fl; k_imm = a_imm; }
+            else if (b_inv && !a_inv) { iv_w = n->in0; k_op = b_op; k_fl = b_fl; k_imm = b_imm; }
+            if (iv_w != WIRE_NONE) {
+                const Node *ivn = &g_cf.nodes[iv_w];
+                int32_t iv_slot = -1;
+                uint32_t iv_wr = UINT32_MAX;
+                int n_wr = 0;
+                bool step1 = false;
+                if (ivn->op == OP_FFLOP_RD) iv_slot = ivn->imm;
+                if (iv_slot >= 0 && iv_slot < MAX_LOCALS &&
+                    licm_mask_has(loops[inner].wr_mask, iv_slot)) {
+                    for (uint32_t q = loops[inner].hdr + 1; q < loops[inner].back; q++) {
+                        const Node *qn = &g_cf.nodes[q];
+                        if ((qn->flags & FLAG_DEAD) || qn->op != OP_FFLOP_WR || qn->imm != iv_slot) continue;
+                        n_wr++;
+                        iv_wr = q;
+                        if (qn->in0 != WIRE_NONE) {
+                            const Node *sv = &g_cf.nodes[qn->in0];
+                            if (sv->op == OP_ADD_IMM && sv->imm == 1 && sv->in0 != WIRE_NONE &&
+                                g_cf.nodes[sv->in0].op == OP_FFLOP_RD &&
+                                g_cf.nodes[sv->in0].imm == iv_slot) {
+                                step1 = true;
+                            }
+                        }
+                    }
+                }
+                if (n_wr == 1 && step1) {
+                    /* Every use must stay inside the loop: t is advanced with
+                     * the IV, so a use after the exit would see the post-step
+                     * value instead of the value the multiply produced. */
+                    bool uses_in_loop = true;
+                    for (uint32_t u = i + 1; u < end && uses_in_loop; u++) {
+                        const Node *un = &g_cf.nodes[u];
+                        if ((un->flags & FLAG_DEAD) ||
+                            (un->in0 != i && un->in1 != i && un->in2 != i)) continue;
+                        if (u <= loops[inner].hdr || u > loops[inner].back) uses_in_loop = false;
+                    }
+                    if (!uses_in_loop) continue;
+                    int hit = -1;
+                    for (int h = 0; h < n_hoists; h++) {
+                        if (hoists[h].kind == 4 && hoists[h].pre_hdr == loops[inner].hdr &&
+                            hoists[h].iv_slot == iv_slot &&
+                            hoists[h].l0_op == k_op && hoists[h].l0_imm == k_imm) {
+                            hit = h; break;
+                        }
+                    }
+                    if (hit < 0 && n_hoists < 16 && core->num_locals < MAX_LOCALS &&
+                        licm_budget_ok(&loops[inner], false)) {
+                        hit = n_hoists++;
+                        LicmHoist *hs = &hoists[hit];
+                        memset(hs, 0, sizeof(*hs));
+                        hs->kind     = 4;
+                        hs->pre_hdr  = loops[inner].hdr;
+                        hs->loop_idx = inner;
+                        hs->l0_op    = k_op; hs->l0_fl = k_fl; hs->l0_imm = k_imm;
+                        hs->iv_slot  = iv_slot;
+                        hs->iv_wr    = iv_wr;
+                        uint16_t sl  = cf_add_core_slot(core, (FlopSlot){0});
+                        cf_flop_count(core, 0);
+                        hs->h_slot   = sl;
+                        for (int L = 0; L < n_loops; L++) {
+                            if (loops[L].hdr >= loops[inner].hdr && loops[L].back <= loops[inner].back) {
+                                loops[L].live_int++;
+                            }
+                        }
+                    }
+                    if (hit >= 0) {
+                        s_licm_node_h[i] = (int8_t)hit;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        /* Kind 5: loop-invariant constant used only inside the loop, hoisted
+         * into a Flip-Flop slot so it is materialised once per loop instead of
+         * reloaded at every use.  Same register-pressure budget as the other
+         * kinds: hoisting a constant is only free if a register is free. */
+        if (n->op == OP_CONST && getenv("CF_CONST_HOIST")) {
+            bool is_fp = (n->flags & FLAG_FLOAT) != 0;
+            bool uses_in_loop = true, any_use = false;
+            for (uint32_t u = i + 1; u < end && uses_in_loop; u++) {
+                const Node *un = &g_cf.nodes[u];
+                if ((un->flags & FLAG_DEAD) ||
+                    (un->in0 != i && un->in1 != i && un->in2 != i)) continue;
+                any_use = true;
+                if (u <= loops[inner].hdr || u > loops[inner].back) uses_in_loop = false;
+            }
+            int hit = -1;
+            for (int h = 0; h < n_hoists; h++) {
+                if (hoists[h].kind == 5 && hoists[h].pre_hdr == loops[inner].hdr &&
+                    hoists[h].imm == n->imm && hoists[h].flags == n->flags) { hit = h; break; }
+            }
+            if (any_use && uses_in_loop && hit < 0 && n_hoists < 16 &&
+                core->num_locals < MAX_LOCALS && licm_budget_ok(&loops[inner], is_fp)) {
+                hit = n_hoists++;
+                LicmHoist *hs = &hoists[hit];
+                memset(hs, 0, sizeof(*hs));
+                hs->kind     = 5;
+                hs->pre_hdr  = loops[inner].hdr;
+                hs->loop_idx = inner;
+                hs->imm      = n->imm;
+                hs->flags    = n->flags;
+                uint16_t sl  = cf_add_core_slot(core, (FlopSlot){ .is_fp = is_fp ? 1 : 0,
+                                                                 .is_f32 = (n->flags & FLAG_F32) ? 1 : 0 });
+                cf_flop_count(core, is_fp ? 1 : 0);
+                hs->h_slot   = sl;
+                for (int L = 0; L < n_loops; L++) {
+                    if (loops[L].hdr >= loops[inner].hdr && loops[L].back <= loops[inner].back) {
+                        if (is_fp) loops[L].live_fp++;
+                        else       loops[L].live_int++;
+                    }
+                }
+            }
+            if (hit >= 0) {
+                s_licm_node_h[i] = (int8_t)hit;
+                continue;
+            }
+        }
+
         /* Kind 2b: Loop-Invariant Multi-Insn Integer Constants */
         if (n->op == OP_CONST && !(n->flags & FLAG_FLOAT) &&
             (g_cf.consts[n->imm] < -65536LL || g_cf.consts[n->imm] > 65535LL)) {
@@ -4649,7 +4791,7 @@ static bool pass_licm(IPCore *core) {
     }
 
     if (n_hoists == 0) return false;
-    uint32_t est = (end - start) + (uint32_t)n_hoists * 6 + 32;
+    uint32_t est = (end - start) + (uint32_t)n_hoists * 12 + 32;
     if (est >= INLINE_BUF_CAP || g_cf.node_count + est >= MAX_NODES) return false;
 
     uint32_t out_cnt = 0;
@@ -4658,6 +4800,24 @@ static bool pass_licm(IPCore *core) {
         for (int h = 0; h < n_hoists; h++) {
             if (hoists[h].pre_hdr == i) {
                 const LicmHoist *hs = &hoists[h];
+                if (hs->kind == 4) {
+                    uint16_t kv = inl_emit(&out_cnt, hs->l0_op,
+                                           hs->l0_fl & (FLAG_PURE | FLAG_FLOAT | FLAG_F32 | FLAG_NONNEG),
+                                           0, WIRE_NONE, WIRE_NONE, WIRE_NONE, hs->l0_imm);
+                    uint16_t ivv = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE, 0,
+                                            WIRE_NONE, WIRE_NONE, WIRE_NONE, hs->iv_slot);
+                    uint16_t mv = inl_emit(&out_cnt, OP_MUL, FLAG_PURE, 0, kv, ivv, WIRE_NONE, 0);
+                    inl_emit(&out_cnt, OP_FFLOP_WR, 0, 0, mv, WIRE_NONE, WIRE_NONE, (int32_t)hs->h_slot);
+                    continue;
+                }
+                if (hs->kind == 5) {
+                    uint16_t wr_val = inl_emit(&out_cnt, OP_CONST,
+                                               hs->flags & (FLAG_PURE | FLAG_NONNEG | FLAG_FLOAT | FLAG_F32),
+                                               0, WIRE_NONE, WIRE_NONE, WIRE_NONE, hs->imm);
+                    inl_emit(&out_cnt, OP_FFLOP_WR, hs->flags & (FLAG_FLOAT | FLAG_F32), 0,
+                             wr_val, WIRE_NONE, WIRE_NONE, (int32_t)hs->h_slot);
+                    continue;
+                }
                 if (hs->kind == 2 && hs->op == OP_CONST) {
                     uint16_t wr_val = inl_emit(&out_cnt, OP_CONST, hs->flags & (FLAG_PURE | FLAG_NONNEG),
                                                0, WIRE_NONE, WIRE_NONE, WIRE_NONE, hs->imm);
@@ -4694,6 +4854,13 @@ static bool pass_licm(IPCore *core) {
         int8_t hi = s_licm_node_h[i];
         if (hi >= 0) {
             const LicmHoist *hs = &hoists[hi];
+            if (hs->kind == 4) {
+                uint16_t wrd = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE, 0,
+                                        WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)hs->h_slot);
+                s_caller_map[i] = wrd;
+                g_cf.stat_const_fold++;
+                continue;
+            }
             if (hs->kind == 1) {
                 uint16_t wptr = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE, 0,
                                          WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)hs->h_slot);
@@ -4727,6 +4894,22 @@ static bool pass_licm(IPCore *core) {
         if (out_cnt >= INLINE_BUF_CAP) return false;
         s_caller_map[i] = (uint16_t)out_cnt;
         s_inl_buf[out_cnt++] = n;
+
+        /* Kind 4: advance the strength-reduced IV right after the real IV
+         * write so the invariant t == k * iv is preserved at every point. */
+        if (n.op == OP_FFLOP_WR) {
+            for (int h = 0; h < n_hoists; h++) {
+                const LicmHoist *hs = &hoists[h];
+                if (hs->kind != 4 || hs->iv_wr != i) continue;
+                uint16_t tr = inl_emit(&out_cnt, OP_FFLOP_RD, FLAG_PURE, 0,
+                                       WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)hs->h_slot);
+                uint16_t kv = inl_emit(&out_cnt, hs->l0_op,
+                                       hs->l0_fl & (FLAG_PURE | FLAG_FLOAT | FLAG_F32 | FLAG_NONNEG),
+                                       0, WIRE_NONE, WIRE_NONE, WIRE_NONE, hs->l0_imm);
+                uint16_t av = inl_emit(&out_cnt, OP_ADD, FLAG_PURE, 0, tr, kv, WIRE_NONE, 0);
+                inl_emit(&out_cnt, OP_FFLOP_WR, 0, 0, av, WIRE_NONE, WIRE_NONE, (int32_t)hs->h_slot);
+            }
+        }
     }
 
     if (g_cf.node_count + out_cnt >= MAX_NODES) return false;

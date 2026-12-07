@@ -29,6 +29,34 @@ All notable changes to CFabric are recorded here. The format follows
   `dlx_search`": it is, at every hot site (`heat=100`); the remaining calls are
   cold-site copies, so inlining is not the DLX gap.
 
+### Experiments
+
+- **Induction-variable strength reduction (`src/ir/opt.c` Pass 4b2, gated by
+  `CF_IV_SR`).** A `MUL(iv, invariant)` inside a loop with a unit-step
+  induction variable is rewritten to an additive induction variable
+  (`t = k*iv` maintained as `t += k`), which is what Clang does to FFT's
+  `k*n`. FFT improves from 1.10x to **1.06x** vs Clang (0.71 ms vs 0.67 ms,
+  identical checksum) and native tests stay 40/40. However the full 19-kernel
+  matrix measured **0.891x** geomean against **0.881x** without it - within
+  per-kernel noise but not a proven corpus win - so it is left behind the
+  `CF_IV_SR` gate rather than enabled by default. A companion
+  `CF_CONST_HOIST` hoists loop-invariant `OP_CONST` values into a Flip-Flop
+  slot (materialised once in the preheader instead of reloaded per use); on FFT
+  it adds ~0.5% on top of IV strength reduction (0.714 vs 0.718 ms median) and
+  is likewise gated.
+
+- **Runtime-trip 2x loop unrolling (`src/frontend/c/c_synth.c`, gated by
+  `CF_UNROLL_RT`), measured and reverted.** A "Case D" in the `for` lowering
+  duplicated any call-free body whose condition is a pure loop-invariant
+  comparison (`i < n`, `i != n`), with an exact remainder exit between the two
+  copies, per-copy `break`/`continue` labels and a one-level depth cap. It was
+  aimed at the Sudoku DLX gap: on `propagate_grid` it took the netlist from
+  **379 to 554 nodes, exactly matching `clang -O3`'s 554**. But DLX only moved
+  ~1.5% (median 6.99 -> 6.88 ms, inside the ±5% run noise), 3-Body was neutral,
+  and code size doubled - so the loop overhead it removes is not what
+  separates CFabric from Clang there. Correctness held (40/40 native tests with
+  the gate on), but with no corpus win the code was reverted.
+
 ### Changed
 
 - **Boolean branch sinking and compare-and-branch fusion (`src/ir/opt.c`)**.
