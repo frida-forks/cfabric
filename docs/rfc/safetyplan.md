@@ -24,13 +24,25 @@ tests. Keep it stable if the title or delivery order changes.
 
 ## Current compiler
 
+The shared checked IR verifies definite initialization and explicit
+whole-local moves for booleans and signed 64-bit integers. The checked C
+adapter emits copies for assignments. The IR still needs reference types,
+addressable places, loan tracking, and resource cleanup.
+[Checked IR](../../src/ir/checked.h) ·
+[Checked C adapter](../../src/frontend/c/c_checked.c)
+
 Vala lowers typed source directly to the netlist. It already emits retain,
 copy, release, and scope cleanup. Its `(owned)` transfer leaves `null` in the
 source. The parser retains `?` on reference types. Existing Vala
 compilation can lower a nullable dereference to a plain load. Vala already
-has ABI and cleanup hooks the verifier can build on.
+has ABI and cleanup hooks the verifier can build on. Vala's `requires` and
+`ensures` clauses currently lower to runtime checks, with warnings for
+provable violations. A successful precondition can justify a fact along
+the success edge. A failed postcondition warns and still returns its
+value, so a caller needs a separate proof before relying on that clause.
 [Vala type parsing](../../src/frontend/vala/parser.c) ·
 [Vala expressions](../../src/frontend/vala/expr.c) ·
+[Vala method contracts](../vala.md#method-contracts) ·
 [Vala ownership roadmap](../../src/frontend/vala/ROADMAP.md)
 
 Fab and the legacy micro-frontends translate to C. Fab emits `restrict` for
@@ -619,27 +631,58 @@ check and performance baseline from [SAF-002](#saf-002) in the release criteria.
 <a name="saf-016"></a>
 ### SAF-016 · Deliver the first checked slice on ARM64 and Verilog
 
-Start with opt-in dispatch and the benchmark baseline ([SAF-001](#saf-001),
-[SAF-002](#saf-002)). Land the typed graph, structural verifier, and
-per-function scratch storage ([SAF-003](#saf-003) through
-[SAF-005](#saf-005)). Use nullability as the first shared analysis and
-exercise C and Vala inputs ([SAF-007](#saf-007), [SAF-017](#saf-017)).
-Qualify guard-preserving lowering on hosted ARM64 and the Verilog
-bounded-access fixture ([SAF-012](#saf-012), [SAF-015](#saf-015)).
-Add definite initialization, moves, and cleanup before enabling checked
-ownership operations ([SAF-006](#saf-006), [SAF-008](#saf-008),
-[SAF-018](#saf-018)). The first hosted Vala slice can use its existing
-reference-management hooks.
+Opt-in dispatch, the typed graph, definite initialization, and whole-local
+moves are in place ([SAF-001](#saf-001), [SAF-004](#saf-004) through
+[SAF-006](#saf-006)). Take the lexical-borrow slice below next. Then
+qualify cleanup on conditional moves and returns with one owned heap
+resource ([SAF-008](#saf-008), [SAF-018](#saf-018), [SAF-022](#saf-022)).
+Use Vala's existing retain and release hooks when adding checked
+`unowned` views of storage with a known owner. Check call effects before
+admitting views that can escape or be invalidated through calls
+([SAF-011](#saf-011), [SAF-019](#saf-019), [SAF-024](#saf-024)).
 
-Next add lexical borrows and call contracts ([SAF-009](#saf-009),
-[SAF-011](#saf-011)) and qualify them with [SAF-019](#saf-019). Deliver
-inferred lifetimes and partial moves ([SAF-010](#saf-010)) with the acceptance
-cases in [SAF-020](#saf-020). Track Rust source support under
+Continue the C and Vala nullability work under [SAF-007](#saf-007) and
+[SAF-017](#saf-017). Qualify guard-preserving lowering on hosted ARM64
+and in the Verilog bounded-access fixture ([SAF-012](#saf-012),
+[SAF-015](#saf-015)). Deliver inferred lifetimes and partial moves
+([SAF-010](#saf-010)) with the acceptance cases in [SAF-020](#saf-020).
+Track Rust source support under
 [SAF-021](#saf-021) if it becomes a delivery target. The shared atomic builder
 can proceed independently ([SAF-013](#saf-013)). Enabling safe threads requires
 the borrow and call rules and verified synchronization primitives
 ([SAF-014](#saf-014)). Apply [SAF-015](#saf-015) at each milestone before
 expanding the checked subset.
+
+#### Next implementation slice · Lexical borrows of stack locals
+
+Extend the shared checked IR with shared and exclusive references to an
+initialized, whole scalar local, explicit scope ends, and loads and stores
+through references. Start with a typed-IR fixture and a hosted ARM64
+lowering. Creating a reference requires a known live place and a loan
+with the appropriate permission. Shared references can be copied.
+Exclusive references transfer by move. References in this slice stay
+within the function. Defer pointer parameters and returns, raw addresses,
+heap storage, projections, and reborrows.
+
+Use the existing worklist to keep definite initialization by intersection
+and possible live loans by union. Check conflicts against the converged
+facts. End loans on every edge that leaves their lexical scope and
+reject a reference use after its loan or the referent's storage ends.
+Reject a return of a local reference even if its binding is still
+initialized. Report both the borrow origin and the conflicting operation.
+
+The first fixture should accept reads through shared loans, writes through
+an exclusive loan, and writes to the original local after the borrow scope
+ends. It should reject writes through a shared reference, moves or writes
+of shared-borrowed storage, and direct access to an exclusively borrowed
+local. Also cover borrowing an uninitialized local, dereferencing an
+expired loan, and a conflict reached through one arm of a join or a loop
+back edge. Cover a copied shared reference so rebinding one variable
+cannot release another variable's loan. Run the accepted cases on ARM64
+with and without optimization and check that stack accesses need no
+runtime null guard. Keep the existing scalar Verilog tests passing and
+reject the new pointer operations on targets whose checked lowering has
+yet to be qualified.
 
 <a name="saf-017"></a>
 #### SAF-017 · Qualify C and Vala nullability end to end
@@ -739,3 +782,49 @@ until their checking and lowering rules are available. Compare accepted and
 rejected source cases in the supported subset against the reference compiler.
 [Rust lifetime elision](https://doc.rust-lang.org/reference/lifetime-elision.html) ·
 [Rust two-phase borrows](https://rustc-dev-guide.rust-lang.org/borrow-check/two-phase-borrows.html)
+
+<a name="saf-022"></a>
+#### SAF-022 · Check heap allocation, release, and resizing
+
+Give each supported allocation operation a typed owner with a known
+allocator and release operation. Represent allocation failure and transfer
+the cleanup obligation with the owner. Check overwrite, release, and
+resize against live loans. A successful resize that replaces the allocation
+invalidates interior references even when the numeric address is reused.
+Model the failure edge according to the allocator's contract. For a
+`realloc`-style operation with a nonzero requested size, failure leaves
+the original owner live.
+
+Start with one instrumented allocation and release hook on hosted ARM64.
+Exercise conditional moves, early returns, failed allocation, and owner
+replacement. Verify exactly one release on each path that obtains an owner.
+Add resizing after the allocation and cleanup cases pass.
+
+<a name="saf-023"></a>
+#### SAF-023 · Preserve reference validity across representation changes
+
+Define how checked code handles pointer casts, integer round trips, union
+overlays, byte copies, and packed storage. Keep allocation identity,
+extent, alignment, and permissions tied to the originating storage. An
+integer address or a copy of pointer bytes cannot establish those facts
+on its own. Restrict unchecked conversions to the trusted operations in
+[SAF-003](#saf-003). For slices, check overflow in element-to-byte offsets
+and verify the full access width, including accesses at the end of the
+allocation. Qualify those rules before exposing raw-pointer conversions
+or byte-oriented native APIs to checked code.
+
+<a name="saf-024"></a>
+#### SAF-024 · Check shared ownership of reference-counted objects
+
+Distinguish a retained strong reference from an exclusive owner. Retaining
+an object keeps it alive and can create aliases. Exclusive mutation still
+requires proof of uniqueness or a trusted access protocol. Tie each
+`unowned` view to a strong reference that stays live across its uses.
+Track view invalidation separately when an object remains alive but a
+call can replace the storage behind the view.
+
+Qualify strong-reference copies, transfers, and cleanup using Vala's
+reference-management hooks. Cover rebinding or releasing the last known
+strong reference while an `unowned` view remains live. Add weak-reference
+reads when the runtime can upgrade them to an optional strong reference
+with a lifetime that covers the access.
