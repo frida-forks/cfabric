@@ -5,7 +5,7 @@
 enum { UNREACHED, QUEUED, PROCESSED };
 
 static bool reject(CfCheckedError *error, CfCheckedSpan span, const char *message, CfStr place) {
-    if (error) *error = (CfCheckedError){span, message, place};
+    if (error) *error = (CfCheckedError){.span = span, .message = message, .place = place};
     return false;
 }
 
@@ -46,9 +46,15 @@ static bool verify_structure(const CfCheckedFunction *fn, CfCheckedError *error)
                 if (type == CF_CHECKED_BOOL && op->value.constant != 0 && op->value.constant != 1)
                     return reject(error, op->span, "invalid boolean constant", fn->places[op->dest].name);
                 break;
+            case CF_CHECKED_MOVE:
+                if (op->value.source == op->dest)
+                    return reject(error, op->span, "cannot move a place to itself", fn->places[op->dest].name);
+                /* Fall through. */
             case CF_CHECKED_COPY:
                 if (op->value.source >= fn->place_count || fn->places[op->value.source].type != type)
-                    return reject(error, op->span, "invalid copy operand", fn->places[op->dest].name);
+                    return reject(error, op->span,
+                                  op->opcode == CF_CHECKED_MOVE ? "invalid move operand" : "invalid copy operand",
+                                  fn->places[op->dest].name);
                 break;
             default:
                 return reject(error, op->span, "unknown checked operation", no_place);
@@ -83,22 +89,82 @@ static void initialize_place(uint64_t *facts, uint16_t place) {
     facts[place / 64] |= UINT64_C(1) << (place % 64);
 }
 
-static bool require_initialized(const CfCheckedFunction *fn, const uint64_t *facts,
-                                uint16_t place, CfCheckedSpan span, CfCheckedError *error) {
-    if (facts[place / 64] & (UINT64_C(1) << (place % 64))) return true;
+static void transfer_availability(uint64_t *facts, const CfCheckedOp *op) {
+    if (op->opcode == CF_CHECKED_MOVE) {
+        uint16_t source = op->value.source;
+        facts[source / 64] &= ~(UINT64_C(1) << (source % 64));
+    }
+    initialize_place(facts, op->dest);
+}
+
+static const CfCheckedOp *last_place_change(const CfCheckedFunction *fn, uint32_t first,
+                                            uint32_t end, uint16_t place) {
+    while (end > first) {
+        const CfCheckedOp *op = &fn->ops[--end];
+        if (op->dest == place || (op->opcode == CF_CHECKED_MOVE && op->value.source == place))
+            return op;
+    }
+    return NULL;
+}
+
+/* Find one move that reaches the failed read without a reinitialization.
+ * The solver needs only availability bits. Diagnostic tracking starts here. */
+static const CfCheckedOp *move_origin(const CfCheckedFunction *fn, const CfCheckedScratch *scratch,
+                                      uint16_t block, uint32_t read_op, uint16_t place) {
+    const CfCheckedOp *change = last_place_change(fn, fn->blocks[block].first_op, read_op, place);
+    if (change) return change->dest == place ? NULL : change;
+    if (fn->block_count == 1 && fn->blocks[0].term.kind == CF_CHECKED_RETURN) return NULL;
+
+    uint16_t pending[CF_CHECKED_MAX_BLOCKS] = {block};
+    bool visited[CF_CHECKED_MAX_BLOCKS] = {false};
+    unsigned count = 1;
+    while (count) {
+        uint16_t target = pending[--count];
+        for (uint16_t b = 0; b < fn->block_count; b++) {
+            if (visited[b] || scratch->status[b] == UNREACHED) continue;
+            const CfCheckedBlock *pred = &fn->blocks[b];
+            const CfCheckedTerm *term = &pred->term;
+            if (term->kind == CF_CHECKED_RETURN ||
+                (term->target != target && (term->kind != CF_CHECKED_BRANCH || term->otherwise != target)))
+                continue;
+            visited[b] = true;
+            change = last_place_change(fn, pred->first_op, pred->first_op + pred->op_count, place);
+            if (change && change->dest != place) return change;
+            if (!change) pending[count++] = b;
+        }
+    }
+    return NULL;
+}
+
+static bool is_initialized(const uint64_t *facts, uint16_t place) {
+    return (facts[place / 64] & (UINT64_C(1) << (place % 64))) != 0;
+}
+
+static bool reject_read(const CfCheckedFunction *fn, const CfCheckedScratch *scratch,
+                        uint16_t block, uint32_t read_op, uint16_t place, CfCheckedSpan span,
+                        CfCheckedError *error) {
+    if (!error) return false;
+    const CfCheckedOp *move = move_origin(fn, scratch, block, read_op, place);
+    if (move) {
+        reject(error, span, "read of possibly moved-from place", fn->places[place].name);
+        error->move_span = move->span;
+        return false;
+    }
     return reject(error, span, "read of possibly uninitialized place", fn->places[place].name);
 }
 
-static bool verify_block_reads(const CfCheckedFunction *fn, const CfCheckedBlock *block,
-                               uint64_t *facts, CfCheckedError *error) {
-    for (uint32_t i = block->first_op; i < block->first_op + block->op_count; i++) {
+static bool verify_block_reads(const CfCheckedFunction *fn, const CfCheckedScratch *scratch,
+                               uint16_t b, uint64_t *facts, CfCheckedError *error) {
+    const CfCheckedBlock *block = &fn->blocks[b];
+    uint32_t end = block->first_op + block->op_count;
+    for (uint32_t i = block->first_op; i < end; i++) {
         const CfCheckedOp *op = &fn->ops[i];
-        if (op->opcode == CF_CHECKED_COPY &&
-            !require_initialized(fn, facts, op->value.source, op->span, error)) return false;
-        initialize_place(facts, op->dest);
+        if (op->opcode != CF_CHECKED_CONST && !is_initialized(facts, op->value.source))
+            return reject_read(fn, scratch, b, i, op->value.source, op->span, error);
+        transfer_availability(facts, op);
     }
-    return block->term.kind == CF_CHECKED_GOTO ||
-           require_initialized(fn, facts, block->term.value, block->term.span, error);
+    if (block->term.kind == CF_CHECKED_GOTO || is_initialized(facts, block->term.value)) return true;
+    return reject_read(fn, scratch, b, end, block->term.value, block->term.span, error);
 }
 
 static void merge_predecessor(CfCheckedScratch *scratch, unsigned *pending,
@@ -128,7 +194,7 @@ bool cf_checked_verify(const CfCheckedFunction *fn, CfCheckedScratch *scratch, C
     uint64_t facts[CF_CHECKED_PLACE_WORDS] = {0};
     for (uint16_t p = 0; p < fn->param_count; p++) initialize_place(facts, p);
     if (fn->block_count == 1 && fn->blocks[0].term.kind == CF_CHECKED_RETURN)
-        return verify_block_reads(fn, &fn->blocks[0], facts, error);
+        return verify_block_reads(fn, scratch, 0, facts, error);
 
     memset(scratch->status, UNREACHED, fn->block_count * sizeof(scratch->status[0]));
     unsigned pending = 0;
@@ -139,20 +205,19 @@ bool cf_checked_verify(const CfCheckedFunction *fn, CfCheckedScratch *scratch, C
         scratch->status[b] = PROCESSED;
         memcpy(facts, scratch->initialized[b], words * sizeof(*facts));
         for (uint32_t i = block->first_op; i < block->first_op + block->op_count; i++)
-            initialize_place(facts, fn->ops[i].dest);
+            transfer_availability(facts, &fn->ops[i]);
         if (block->term.kind != CF_CHECKED_RETURN)
             merge_predecessor(scratch, &pending, words, block->term.target, facts);
         if (block->term.kind == CF_CHECKED_BRANCH)
             merge_predecessor(scratch, &pending, words, block->term.otherwise, facts);
     }
 
-    /* Check every reachable read with the converged input facts. A copy
-     * contributes a write during solving and must prove its read here. */
+    /* Check every reachable read with the converged input facts. Solving
+     * assumes transfers succeed. This pass proves their source reads. */
     for (uint16_t b = 0; b < fn->block_count; b++) {
         if (scratch->status[b] == UNREACHED) continue;
-        const CfCheckedBlock *block = &fn->blocks[b];
         memcpy(facts, scratch->initialized[b], words * sizeof(*facts));
-        if (!verify_block_reads(fn, block, facts, error)) return false;
+        if (!verify_block_reads(fn, scratch, b, facts, error)) return false;
     }
     return true;
 }
@@ -220,6 +285,7 @@ bool cf_checked_lower(const CfCheckedFunction *fn, CfCheckedScratch *scratch, Cf
                                     WIRE_NONE, cf_add_const(op->value.constant));
             } else {
                 wire = lower_read(fn, values, op->value.source);
+                if (op->opcode == CF_CHECKED_MOVE) values[op->value.source] = WIRE_NONE;
             }
             values[op->dest] = wire;
             cf_ir_append(OP_FFLOP_WR, flags, 0, wire, WIRE_NONE, WIRE_NONE, op->dest);

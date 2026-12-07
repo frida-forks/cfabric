@@ -63,6 +63,10 @@ endmodule
 """
 
 DIAGNOSTIC = "checked_join:8:12: read of possibly uninitialized place 'x'\n"
+MOVE_DIAGNOSTIC = (
+    "checked_join:8:12: read of possibly moved-from place 'x'\n"
+    "checked_join:4:13: 'x' moved here\n"
+)
 C_JOIN = """\
 long long checked_join(_Bool choice) {
     long long x;
@@ -83,6 +87,11 @@ long long checked_scope(_Bool outer, _Bool inner) {
     } else {
         x = 10;
     }
+    return x;
+}
+long long checked_copy(void) {
+    long long x = 23;
+    long long copy = x;
     return x;
 }
 """
@@ -147,20 +156,22 @@ def simulate(rtl):
 def test(binary):
     for optimized in (True, False):
         env = mode_env(optimized)
-        run(binary, env=env)
-        for target in ((), ("--verilog",)):
-            rejected = run(binary, *target, "--reject", env=env, check=False)
-            assert (rejected.returncode, rejected.stdout, rejected.stderr) == (1, "", DIAGNOSTIC), rejected
-        rtl = run(binary, "--verilog", env=env).stdout
-        assert "module checked_join (" in rtl and "UNSUPPORTED" not in rtl, rtl
         mode = "optimized" if optimized else "unoptimized"
-        result = simulate(rtl)
-        if result is None:
-            print(f"{mode}: native, diagnostics and RTL emission passed (no Verilog simulator)")
-        else:
-            cycles = [line for line in result.splitlines() if line.startswith("choice ")]
-            assert cycles == ["choice 0 took 3 cycles", "choice 1 took 3 cycles"], result
-            print(f"{mode}: native and diagnostics passed, both RTL paths took 3 cycles")
+        for name, flags, diagnostic in (("initialization", (), DIAGNOSTIC),
+                                        ("move", ("--move",), MOVE_DIAGNOSTIC)):
+            run(binary, *flags, env=env)
+            for target in ((), ("--verilog",)):
+                rejected = run(binary, *flags, *target, "--reject", env=env, check=False)
+                assert (rejected.returncode, rejected.stdout, rejected.stderr) == (1, "", diagnostic), rejected
+            rtl = run(binary, *flags, "--verilog", env=env).stdout
+            assert "module checked_join (" in rtl and "UNSUPPORTED" not in rtl, rtl
+            result = simulate(rtl)
+            if result is None:
+                print(f"{name}, {mode}: native, diagnostics and RTL emission passed (no Verilog simulator)")
+            else:
+                cycles = [line for line in result.splitlines() if line.startswith("choice ")]
+                assert cycles == ["choice 0 took 3 cycles", "choice 1 took 3 cycles"], result
+                print(f"{name}, {mode}: native and diagnostics passed, both RTL paths took 3 cycles")
 
 
 def test_source(compiler, disabled):
@@ -193,9 +204,10 @@ def test_source(compiler, disabled):
                 harness.write_text(
                     "long long checked_join(_Bool);\n"
                     "long long checked_scope(_Bool, _Bool);\n"
+                    "long long checked_copy(void);\n"
                     "int main(void) { return checked_join(0) != 19 || checked_join(1) != 23 ||\n"
                     "    checked_scope(1, 1) != 6 || checked_scope(1, 0) != 4 ||\n"
-                    "    checked_scope(0, 0) != 10; }\n"
+                    "    checked_scope(0, 0) != 10 || checked_copy() != 23; }\n"
                 )
                 run(*flags, optimization, "-c", "-o", obj, source)
                 executable = directory / "native"
@@ -233,19 +245,26 @@ def test_source(compiler, disabled):
     print("checked C source: native, diagnostics and RTL passed at -O2 and -O0")
 
 
-def measure(binary):
+def measure(binary, move_baseline=None):
+    if move_baseline:
+        cases = (("before, copy", move_baseline, ("--move-copy",)),
+                 ("after, copy", binary, ("--move-copy",)),
+                 ("after, move", binary, ("--move",)))
+    else:
+        cases = (("legacy C", binary, ("--legacy",)), ("checked IR", binary, ()))
     warmups, samples = 5, 25
     for optimized in (True, False):
         env = mode_env(optimized)
-        readings = [[], []]
+        readings = [[] for _ in cases]
         for sample in range(warmups + samples):
-            for kind in (sample % 2, 1 - sample % 2):
-                flags = ["--legacy"] if kind == 0 else []
-                data = tuple(map(int, run(binary, "--measure", *flags, env=env).stdout.split()))
+            for index in range(len(cases)):
+                kind = (sample + index) % len(cases)
+                _, executable, flags = cases[kind]
+                data = tuple(map(int, run(executable, "--measure", *flags, env=env).stdout.split()))
                 if sample >= warmups:
                     readings[kind].append(data)
         print("optimized" if optimized else "unoptimized")
-        for label, rows in zip(("legacy C", "checked IR"), readings):
+        for (label, _, _), rows in zip(cases, readings):
             compile_ns, exec_ns, emitted, scratch, verify_ns = map(sorted, zip(*rows))
             tail = math.ceil(samples * .95) - 1
             print(f"  {label}: compile {statistics.median(compile_ns) / 1000:.3f} us "
@@ -306,11 +325,15 @@ def main():
     parser.add_argument("--compiler", type=Path)
     parser.add_argument("--disabled", action="store_true")
     parser.add_argument("--baseline", type=Path, help="measure checked C against a baseline compiler")
+    parser.add_argument("--move-baseline", type=Path, help="measure moves against a baseline IR fixture")
     args = parser.parse_args()
     if args.baseline:
         if not args.compiler or not hosted_arm64():
             parser.error("--baseline requires --compiler and a hosted ARM64 system")
         measure_source(args.baseline.resolve(), args.compiler.resolve())
+        return
+    if args.move_baseline:
+        measure(args.fixture.resolve(), args.move_baseline.resolve())
         return
     (measure if args.bench else test)(args.fixture.resolve())
     if args.compiler and not args.bench:

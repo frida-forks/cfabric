@@ -297,9 +297,8 @@ returns 19 or 23 depending on the branch. Omitting either assignment
 produces an error at the read of `x` before lowering. Tests cover a loop
 back edge, an unreachable block, and optimization on and off.
 
-The fixture links the checked implementation into the test executable.
-It is the first slice of SAF-004 through SAF-006. Language adapters,
-moves, and cleanup follow in their respective work items.
+The fixture exercises the graph, verifier scratch space, and definite
+initialization from SAF-004 through SAF-006.
 [Typed IR and verifier](../../src/ir/checked.c) ·
 [Fixture and benchmark](../../tests/test_checked_ir.py)
 
@@ -324,6 +323,56 @@ simulation. Synthesized frequency is unavailable for this run.
 
 Repeat the native comparison with
 `python3 tests/test_checked_ir.py build/test_checked_ir --bench`.
+
+#### Whole-local moves and reinitialization
+
+The checked IR has an explicit whole-local move. It requires an initialized
+source and distinct, matching places. It initializes the destination and
+clears the source's availability. A subsequent assignment restores the
+source. C assignments continue to lower as copies.
+
+The worklist carries availability across joins and loop back edges. If a
+read fails, the verifier traces reachable predecessors back to a possible
+move, stopping where a write reinitializes the place. It reports the read
+and one move site. Successful checks track only availability, with no
+per-place diagnostic state. Once verified, a move lowers to an ordinary
+value transfer on native and Verilog targets.
+
+`make test-checked` rejects a read after a move on one branch. It accepts
+the same read after that branch restores the source from the destination.
+The tests cover an uninitialized move source, a move on a loop back edge,
+and a join where a reinitialized move must be excluded from the diagnostic.
+[Move fixture](../../tests/test_checked_ir.c)
+
+The benchmark compares the same graph with a copy on base revision
+`a3affe3`, a copy after the change, and an explicit move after the change.
+Each native workload calls the function 10 million times with alternating
+branch inputs on ARM64 macOS. The table shows medians and p95 from 25 runs
+after five warmups. Compile time is in-process wall time through emission.
+
+| Optimization and mode | Compile µs, median (p95) | Native execution ms, median (p95) | Verifier ns, median (p95) |
+| --- | ---: | ---: | ---: |
+| On, copy before | 130.042 (157.583) | 12.344 (12.578) | 94 (100) |
+| On, copy after | 127.542 (141.750) | 12.348 (12.515) | 106 (107) |
+| On, move after | 126.208 (139.875) | 12.329 (12.420) | 104 (106) |
+| Off, copy before | 75.500 (90.250) | 20.464 (20.560) | 94 (95) |
+| Off, copy after | 75.584 (88.709) | 20.472 (20.625) | 105 (118) |
+| Off, move after | 72.916 (84.166) | 20.483 (20.708) | 103 (110) |
+
+All variants emit 36 bytes of native code and use 17,152 bytes of
+reusable verifier scratch. Icarus Verilog simulated both branch values
+in three cycles after start was accepted, with optimization on and off.
+
+To repeat the comparison, build the library at the base revision, then
+link the current fixture against that library. The baseline invocation
+uses the fixture's copy operation.
+
+```sh
+make test-checked
+cc -O2 -std=c99 -Isrc -Isrc/ir -Iinclude tests/test_checked_ir.c \
+    -L/path/to/baseline -lcfabric -Wl,-rpath,/path/to/baseline -o /tmp/before_move
+python3 tests/test_checked_ir.py build/test_checked_ir --move-baseline /tmp/before_move
+```
 
 <a name="saf-007"></a>
 ### SAF-007 · Refine nullability and bounds across control flow

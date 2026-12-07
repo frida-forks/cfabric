@@ -23,6 +23,7 @@ typedef struct {
 typedef enum {
     CF_CHECKED_CONST,
     CF_CHECKED_COPY,
+    CF_CHECKED_MOVE, /* Transfer a whole place and make the source unavailable. */
 } CfCheckedOpcode;
 
 typedef struct {
@@ -73,6 +74,7 @@ typedef struct {
     CfCheckedSpan span;
     const char *message;
     CfStr place;
+    CfCheckedSpan move_span;
 } CfCheckedError;
 
 bool cf_checked_verify(const CfCheckedFunction *fn, CfCheckedScratch *scratch, CfCheckedError *error);
