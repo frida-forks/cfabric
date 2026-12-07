@@ -23,6 +23,7 @@ typedef enum {
     CF_CHECKED_OWNED_SLICE_I64,
     CF_CHECKED_SHARED_SLICE_I64,
     CF_CHECKED_EXCLUSIVE_SLICE_I64,
+    CF_CHECKED_THREAD_I64, /* Joinable thread uniquely holding an owned slice. */
 } CfCheckedType;
 
 typedef struct {
@@ -51,6 +52,7 @@ typedef enum {
     CF_CHECKED_STORE_INDEX, /* dest = exclusive slice, indexed.place = scalar. */
     CF_CHECKED_CALL_BORROW, /* Call a verified shared-i64-reference helper. */
     CF_CHECKED_MOVE_FIELDS, /* dest and source are aggregate IDs with matching field types. */
+    CF_CHECKED_JOIN_THREAD, /* source is the handle, dest receives the slice. */
 } CfCheckedOpcode;
 
 typedef struct {
@@ -80,6 +82,7 @@ typedef enum {
     CF_CHECKED_ALLOC, /* Allocate and zero an i64 cell, with separate success and failure edges. */
     CF_CHECKED_ALLOC_SLICE,
     CF_CHECKED_RESIZE_SLICE,
+    CF_CHECKED_SPAWN_THREAD,
 } CfCheckedTermKind;
 
 typedef struct {
@@ -87,7 +90,7 @@ typedef struct {
     CfCheckedTermKind kind;
     uint16_t value; /* Condition, return place, or allocation destination. */
     uint16_t target, otherwise; /* For ALLOC, success and failure respectively. */
-    uint16_t length; /* Signed element count place for ALLOC_SLICE and RESIZE_SLICE. */
+    uint16_t length; /* Element count for slice allocation/resize, source owner for SPAWN_THREAD. */
 } CfCheckedTerm;
 
 typedef struct {
@@ -109,6 +112,8 @@ typedef struct {
     bool infer_loan_ends; /* Use reference liveness in addition to explicit END_LOAN operations. */
     const CfCheckedAggregate *aggregates;
     uint16_t aggregate_count;
+    bool thread_entry; /* The worker receives an exclusive slice and its length. */
+    uint16_t thread_worker_core; /* Verified worker used by this function's SPAWN_THREAD terminators. */
 } CfCheckedFunction;
 
 typedef struct {
@@ -144,6 +149,13 @@ typedef struct {
      * operands are wires. Append at most max_resize_nodes straight-line nodes. */
     uint16_t (*resize)(IPCore *core, uint16_t address, uint16_t old_bytes, uint16_t bytes, void *context);
     uint16_t max_resize_nodes;
+    /* A thread record has three aligned words for the native thread ID,
+     * slice address, and length. Spawn passes the record to the verified
+     * worker and reports zero on success or nonzero with no child started.
+     * Join reports zero after synchronization or nonzero to trap. */
+    uint16_t (*spawn)(IPCore *core, uint16_t worker, uint16_t record, void *context);
+    uint16_t (*join)(IPCore *core, uint16_t thread, void *context);
+    uint16_t max_spawn_nodes, max_join_nodes;
 } CfCheckedDropHook;
 
 bool cf_checked_verify(const CfCheckedFunction *fn, CfCheckedScratch *scratch, CfCheckedError *error);

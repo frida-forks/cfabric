@@ -516,6 +516,117 @@ long long checked_buffer(long long count, long long grown, long long index) {
                 assert run(root / "bounds", index, cwd=root, check=False).returncode < 0
 
 
+def test_source_threads(compiler):
+    child = """\
+__checked_worker void fill(__checked_mut_view data, long long count) {
+    data[0] = 42;
+    data[1] = count;
+}
+"""
+    read_joined = """\
+            __checked_join_thread(handle, owner);
+            __checked_view result = &owner;
+            return result[index];
+"""
+    source = child + """\
+long long checked_thread(long long count, long long index) {
+    __checked_slice owner;
+    __checked_thread handle;
+    if (__checked_alloc_slice(owner, count)) {
+        __checked_mut_view writer = &owner;
+        writer[0] = 17;
+        if (__checked_spawn_thread(handle, owner, fill)) {
+""" + read_joined + """\
+        } else {
+            __checked_view retained = &owner;
+            return retained[0];
+        }
+    }
+    return -1;
+}
+
+long long checked_rejoin(long long count) {
+    __checked_slice owner;
+    __checked_slice joined;
+    __checked_thread handle;
+    if (__checked_alloc_slice(owner, count)) {
+        if (__checked_spawn_thread(handle, owner, fill)) {
+            __checked_join_thread(handle, joined);
+            if (__checked_spawn_thread(handle, joined, fill)) {
+                __checked_join_thread(handle, joined);
+            }
+            __checked_view result = &joined;
+            return result[0];
+        }
+    }
+    return -1;
+}
+"""
+    join = "__checked_join_thread(handle, owner);"
+    for mode in ("-O0", "-O2"):
+        for bad, diagnostic in (
+            (source.replace(read_joined, "            return 0;\n"), "return with a possibly unjoined thread"),
+            (source.replace(join, "long long saved = writer[0]; " + join), "access conflicts with an active loan"),
+            (source.replace(join, "__checked_view early = &owner; " + join), "uninitialized place 'owner'"),
+            (source.replace(join, join + " " + join), "join requires a live thread handle"),
+            (source.replace("__checked_view retained = &owner;", join + " __checked_view retained = &owner;"),
+             "join requires a live thread handle"),
+            (source.replace("handle, owner, fill", "handle, writer, fill"),
+             "spawn requires a thread handle and an owned slice"),
+            (source.replace("fill(__checked_mut_view", "fill(__checked_view"),
+             "supports _Bool and signed long long types"),
+        ):
+            rejected = run(compiler, "--arch=arm64", "--checked", mode, "--emit-only", "-e", bad, check=False)
+            assert rejected.returncode == 1 and diagnostic in rejected.stderr, rejected
+        if not hosted_arm64():
+            continue
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path, obj, harness = (root / name for name in ("thread.c", "thread.o", "main.c"))
+            path.write_text(source)
+            harness.write_text("""\
+#include <dlfcn.h>
+#include <errno.h>
+#include <pthread.h>
+
+static int fail_start, fail_join;
+int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*entry)(void *), void *arg) {
+    if (fail_start) return EAGAIN;
+    int (*create)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *) =
+        dlsym(RTLD_NEXT, "pthread_create");
+    return create(thread, attr, entry, arg);
+}
+
+int pthread_join(pthread_t thread, void **result) {
+    if (fail_join) return EINVAL;
+    int (*join)(pthread_t, void **) = dlsym(RTLD_NEXT, "pthread_join");
+    return join(thread, result);
+}
+
+long long checked_thread(long long, long long);
+long long checked_rejoin(long long);
+int main(int argc, char **argv) {
+    (void)argv;
+    if (argc > 1) {
+        fail_join = 1;
+        return checked_thread(2, 0) != 42;
+    }
+    for (int i = 0; i < 30; i++) {
+        if (checked_thread(2, 0) != 42 || checked_thread(2, 1) != 2) return 1;
+    }
+    if (checked_rejoin(2) != 42) return 1;
+    fail_start = 1;
+    return checked_thread(2, 0) != 17 || checked_thread(0, 0) != -1 || checked_rejoin(2) != -1;
+}
+""")
+            run(compiler, "--checked", mode, "-c", "-o", obj, path)
+            libs = ["-ldl"] if sys.platform == "linux" else []
+            run(os.environ.get("CC", "cc"), harness, obj, "-pthread", *libs, "-o", root / "thread")
+            run(root / "thread")
+            failed_join = run(root / "thread", "--fail-join", cwd=root, check=False)
+            assert failed_join.returncode == -signal.SIGTRAP, failed_join
+
+
 def measure(binary, move_baseline=None, cleanup_fixture=None):
     if cleanup_fixture:
         cases = (("before, scalar", move_baseline, ("--move-copy",)),
@@ -632,6 +743,7 @@ def main():
             test_source_borrows(args.compiler.resolve())
             test_source_last_use(args.compiler.resolve())
             test_source_slices(args.compiler.resolve())
+            test_source_threads(args.compiler.resolve())
 
 
 if __name__ == "__main__":

@@ -22,6 +22,17 @@ flowchart LR
 Each `SAF-nnn` identifies one work item. Use that ID in issues, reviews, and
 tests. Keep it stable if the title or delivery order changes.
 
+## Delivery status
+
+| Area | Delivered in the current subset | Remaining work |
+| --- | --- | --- |
+| Checked C and typed IR | Opt-in CLI, a typed control-flow graph, definite initialization, whole-local moves, and conditional heap cleanup on normal returns. Checked C exposes slice allocation, resize, move, release, and bounds-checked entry borrows on hosted ARM64. | Qualify more exits and backends. Verify the shared bounded-memory RTL fixture and its request protocol. [SAF-001](#saf-001), [SAF-004–006](#saf-004), [SAF-008](#saf-008), [SAF-012](#saf-012), [SAF-018](#saf-018), [SAF-022](#saf-022). |
+| Borrows and calls | Checked C and Vala array views use last-use analysis across branches and loops. Typed IR tracks ownership of disjoint struct fields. Vala tracks borrowed lookups and invalidation through local `GLib.HashTable` aliases. | Add nested projections, reborrows, destructors, and checked reference-counted owners. Extend cleanup and ownership rules to exceptional exits and suspension. [SAF-009–011](#saf-009), [SAF-019–020](#saf-019), [SAF-024](#saf-024), [SAF-026](#saf-026). |
+| Nullability and provenance | C and Vala can eliminate some redundant null checks, and checked slices emit bounds guards. | Qualify checked nullable access end to end and track allocation identity, extent, alignment, and permissions for any admitted raw-pointer conversion. [SAF-007](#saf-007), [SAF-017](#saf-017), [SAF-023](#saf-023). |
+| Integer safety | The ordinary C path has opt-in checks for signed overflow, division faults, and shift counts at their full width. | Define arithmetic and option support per frontend and target. [SAF-025](#saf-025). |
+| Thread safety | Hosted ARM64 C checks builtin atomic alignment and orderings. Checked C can transfer an owned slice to a joinable worker and recover it after join. | Check scoped borrowed captures and shared mutation through verified primitives. Qualify atomics on additional targets. [SAF-013](#saf-013), [SAF-014](#saf-014). |
+| No undefined behavior | Checked paths verify selected operations and emit runtime guards where required by their subset. | Combine the guarantees by mode and target and qualify them through lowering and optimization. [SAF-003](#saf-003), [SAF-012](#saf-012), [SAF-015](#saf-015), [SAF-027](#saf-027). |
+
 ## Current compiler
 
 The shared checked IR verifies definite initialization and explicit
@@ -665,6 +676,14 @@ controlled. Begin with the existing ARM64 operations. Qualify additional targets
 by operation, width, and required runtime or ISA features. Reject unsupported
 combinations during compilation. Measure generated code separately for atomic
 loads and stores, fences, and contention in read-modify-write retry loops.
+
+Raw C builtin addresses on ARM64 are checked for natural alignment
+before the atomic operation. The C frontend validates compare-exchange
+failure ordering against success ordering and rejects unsupported Metal
+widths. Hosted regression tests cover all four ARM64 widths, invalid
+orders, misalignment, contention, and release/acquire publication.
+Checked atomic access rights and qualification on additional targets
+remain open.
 [ARM64 atomic emitter](../../src/arch/bitstream_arm64.c) ·
 [Metal atomic support](../gpu-targets.md) ·
 [Atomic ordering](https://doc.rust-lang.org/std/sync/atomic/enum.Ordering.html)
@@ -691,6 +710,24 @@ and any mutation protocol.
 [Libc reference-count lowering](../../src/frontend/vala/ir.c) ·
 [GType reference-count lowering](../../src/frontend/vala/gtype.c) ·
 [Rust thread transfer and sharing](https://doc.rust-lang.org/stable/book/ch16-04-extensible-concurrency-sync-and-send.html)
+
+#### Initial checked C thread transfer
+
+Define a worker first as `__checked_worker void worker(__checked_mut_view data, long long count)`.
+In a checked caller, declare a `__checked_thread` local and test
+`__checked_spawn_thread(handle, owner, worker)` in an `if`. On success
+the caller's owned slice moves to the worker. On failure the caller keeps
+the slice. `__checked_join_thread(handle, destination)` consumes the
+handle and transfers the original slice and length to an empty owner.
+The worker gets exclusive access with bounds checks against the original
+length. The verifier rejects a second join, a return with an unjoined
+child, and a spawn that would invalidate a live borrow.
+
+The first hosted ARM64 object implementation uses POSIX `pthread_create`
+and `pthread_join`. Worker input is limited to the slice and its length.
+A join error traps before any parent access resumes. Scoped shared
+borrows, thread-safe reference-counted objects, and locks remain open.
+[Checked thread tests](../../tests/test_checked_ir.py)
 
 ## Acceptance and delivery
 
@@ -888,6 +925,8 @@ result derived from that input. The Vala fixed-index collection example
 returns a one-element view from a lookup. The checker rejects removal
 through a potentially aliased parameter while that result is live.
 Checked C exposes a shared reference to a single slice entry.
+Vala also checks local `GLib.HashTable<string,string>` lookups and rejects
+mutation through a table alias while a borrowed result is live.
 General container bindings and per-entry alias analysis remain open.
 [Vala checked views](../vala.md#checked-array-views) ·
 [Checked Vala examples](../../examples/vala/README.md)
@@ -912,12 +951,12 @@ call arguments, including uses in postconditions. Borrows observable
 through destructors remain open.
 [Vala last-use example](../../examples/vala/checked_view_last_use.vala)
 
-Use a conditional field move to verify that an initialized sibling remains
-usable, whole-value use is rejected until the missing field is reinitialized,
-and each resource is dropped exactly once by its current owner on each exit.
-Cover active enum variants and rejected field moves from types with custom
-destructors in a Rust-style mode. Compare instrumented cleanup traces with
-optimization on and off.
+The typed IR supports flattened structs with disjoint fields. A whole
+move requires every field to be initialized. The heap fixture verifies
+conditional field moves, sibling access, and exactly-once drops on
+success and allocation failure with optimization on and off. Nested
+projections, active enum variants, and custom destructors remain open.
+[Field ownership fixture](../../tests/test_checked_heap.c)
 
 <a name="saf-021"></a>
 #### SAF-021 · Define the checked Rust source subset
@@ -1029,3 +1068,79 @@ reference-management hooks. Cover rebinding or releasing the last known
 strong reference while an `unowned` view remains live. Add weak-reference
 reads when the runtime can upgrade them to an optional strong reference
 with a lifetime that covers the access.
+
+<a name="saf-025"></a>
+#### SAF-025 · Define and verify integer behavior
+
+The ordinary C path's `--overflow-checks` emits guards for signed 32-bit
+and 64-bit arithmetic overflow, division or remainder by zero, and
+out-of-range shift counts. It preserves defined unsigned wraparound.
+Guards are emitted during C lowering. CLI target selection currently
+admits ARM64, x86-64, RV64, and wasm.
+
+The C shift guard now checks the full count against the promoted left
+operand's width. Regression tests cover wide and negative counts,
+compound shifts, and invalid counts in constant expressions. Define
+the rules for the sign and range of
+signed left shifts, conversions and narrowing, and the length and offset
+arithmetic used before allocation or pointer formation.
+
+Specify the supported frontend, mode, and target combinations. Vala
+currently accepts the flag without adding arithmetic guards. Reject
+unsupported combinations until their operations are covered. Qualify
+promotions, constant evaluation, and dynamic guards with optimization on
+and off. Test that folding or moving an operation preserves the specified
+result or trap. Record separately which targets execute the tests and
+which only compile or emit code.
+[C arithmetic lowering](../../src/frontend/c/c_synth.c) ·
+[Arithmetic regression tests](../../tests/test_correctness_fixes.py)
+
+<a name="saf-026"></a>
+#### SAF-026 · Verify lifetimes on error and suspension edges
+
+Extend checked ownership to Vala's existing error propagation and async
+lowering. Include throws and ordinary scope exits in cleanup analysis
+([SAF-008](#saf-008)). When a function suspends, track which owners and
+views move into the frame, which callbacks can observe them, and what
+keeps their storage live. Admit a borrowed value across `yield` when the
+checker can prove a suitable owner and access permission through resume
+and cleanup. Require a verified thread-transfer rule if the callback can
+resume on another thread ([SAF-014](#saf-014)).
+
+Exercise successful resume, propagated errors, and cancellation where the
+runtime supports it. Include a captured view whose owner is released or
+whose backing storage is invalidated before resume. Verify exactly-once
+cleanup of the owners still held on each exit.
+[Vala errors](../vala.md#errors) · [Vala async lowering](../../src/frontend/vala/async.c)
+
+<a name="saf-027"></a>
+#### SAF-027 · Qualify the no-UB claim by mode and target
+
+Maintain a support matrix for each checked frontend, entry point, and
+target. Record whether each class of operation is proved valid, guarded
+before execution, rejected, or allowed through an explicitly trusted
+boundary. Cover initialization and valid representations, pointer
+provenance and alignment, bounds, aliasing and lifetime, integer behavior,
+and data races. Include which failure paths trap or return a defined
+error and which exits run cleanup. Give the first claim to the
+single-threaded hosted ARM64 subset and expand it as other configurations
+pass the same checks.
+
+Use the matrix to drive source rejection tests, runtime guard tests, and
+lowering checks with optimization on and off. Ensure unsupported entries
+fail compilation before producing output. At foreign boundaries, check
+the signature, effects, and locally verifiable representation properties
+before admitted operations can rely on them. Add release checks for any
+mode and target advertised with the full guarantee.
+[Checked modes and trust boundary](#saf-003) · [Lowering](#saf-012) · [Acceptance tests](#saf-015)
+
+### Next implementation milestones
+
+1. Define signed left-shift and conversion behavior under
+   [SAF-025](#saf-025), and start the [SAF-027](#saf-027) matrix for hosted ARM64.
+2. Extend projected ownership to nested fields and explicit reborrows
+   under [SAF-020](#saf-020). Use the Vala collection work to qualify
+   strong reference ownership and borrowed results under [SAF-024](#saf-024).
+3. Add a scoped shared borrow that ends at join under [SAF-014](#saf-014).
+   Then admit synchronized mutation through checked atomic objects or
+   lock guards and qualify the relevant operations under [SAF-013](#saf-013).

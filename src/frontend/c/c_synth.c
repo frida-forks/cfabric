@@ -2061,10 +2061,10 @@ static ExprVal synth_va_call(CfStr name, uint32_t line) {
     return (ExprVal){emit_const_int(0), make_type(TY_VOID)};
 }
 
-static int synth_atomic_order(uint8_t op, uint32_t line) {
+static int synth_atomic_order(uint8_t op, uint32_t line, int fallback) {
     ExprVal ordering = synth_assign();
     const Node *n = &g_cf.nodes[ordering.wire];
-    if (n->op != OP_CONST || (n->flags & FLAG_FLOAT)) return ATOMIC_SEQ_CST;
+    if (n->op != OP_CONST || (n->flags & FLAG_FLOAT)) return fallback;
     int64_t order = g_cf.consts[n->imm];
     if (order < ATOMIC_RELAXED || order > ATOMIC_SEQ_CST ||
         (op == OP_ATOMIC_LD && (order == ATOMIC_RELEASE || order == ATOMIC_ACQ_REL)) ||
@@ -2073,9 +2073,15 @@ static int synth_atomic_order(uint8_t op, uint32_t line) {
     return (int)order;
 }
 
-static int parse_atomic_order(uint8_t op, uint32_t line) {
+static int parse_atomic_order(uint8_t op, uint32_t line, int fallback) {
     expect_tok(TOK_COMMA, "',' before atomic memory order");
-    return synth_atomic_order(op, line);
+    return synth_atomic_order(op, line, fallback);
+}
+
+static int strongest_failure_order(int success) {
+    if (success == ATOMIC_RELEASE) return ATOMIC_RELAXED;
+    if (success == ATOMIC_ACQ_REL) return ATOMIC_ACQUIRE;
+    return success;
 }
 
 static CType atomic_builtin_type(CType pointer, uint32_t line) {
@@ -2084,8 +2090,18 @@ static CType atomic_builtin_type(CType pointer, uint32_t line) {
         (g_cf.cli_flags & CLI_VERILOG) || type.is_array ||
         (!type.ptr_depth && (type.base == TY_VOID || type.base >= TY_F32)))
         cf_die((int)line, "atomic builtins require an integer or pointer object on ARM64 or Metal");
+    if (g_cf.target_arch == ARCH_METAL && cf_mem_width(type_to_mem_kind(type)) != 4)
+        cf_die((int)line, "GPU/Metal requires a 32-bit atomic object");
     type.atomic_level = 0;
     return type;
+}
+
+static void check_atomic_alignment(uint16_t address, CType type) {
+    unsigned width = cf_mem_width(type_to_mem_kind(type));
+    if (g_cf.target_arch != ARCH_ARM64 || width == 1) return;
+    uint16_t misaligned = emit_node(OP_AND, FLAG_PURE, 0, address,
+                                    emit_const_int(width - 1), WIRE_NONE, 0);
+    emit_trap_guard(misaligned, "misaligned atomic address");
 }
 
 static ExprVal synth_atomic_builtin(uint8_t op, enum AtomicRmw rmw, uint32_t line) {
@@ -2105,8 +2121,9 @@ static ExprVal synth_atomic_builtin(uint8_t op, enum AtomicRmw rmw, uint32_t lin
             if (rmw == ATOMIC_RMW_SUB) value = emit_node(OP_NEG, FLAG_PURE, 0, value, WIRE_NONE, WIRE_NONE, 0);
         }
     }
-    int order = parse_atomic_order(op, line);
+    int order = parse_atomic_order(op, line, ATOMIC_SEQ_CST);
     expect_tok(TOK_RPAREN, "')' after atomic operation");
+    check_atomic_alignment(pointer.wire, type);
     if (op == OP_ATOMIC_RMW) order |= (int)rmw << ATOMIC_ORDER_BITS;
     uint16_t wire = emit_atomic(op, type, pointer.wire, value, order);
     if (rmw == ATOMIC_RMW_ADD_FETCH) {
@@ -2122,16 +2139,22 @@ static ExprVal synth_atomic_compare_exchange(uint32_t line) {
     expect_tok(TOK_COMMA, "',' before expected value pointer");
     ExprVal expected = synth_assign();
     CType expected_type = cf_deref_type(expected.type);
-    if (expected_type.base != type.base || expected_type.ptr_depth != type.ptr_depth || expected_type.is_array)
+    if (expected_type.base != type.base || expected_type.ptr_depth != type.ptr_depth || expected_type.is_array ||
+        atomic_object(expected_type))
         cf_die((int)line, "expected value must point to the atomic object's value type");
     expect_tok(TOK_COMMA, "',' before desired value");
     ExprVal desired = synth_assign();
     uint16_t value = coerce_wire(desired.wire, desired.type, type);
     expect_tok(TOK_COMMA, "',' before weak argument");
     (void)synth_assign(); /* A strong exchange also satisfies the weak operation. */
-    int success = parse_atomic_order(OP_ATOMIC_CAS, line);
-    int failure = parse_atomic_order(OP_ATOMIC_LD, line);
+    int success = parse_atomic_order(OP_ATOMIC_CAS, line, ATOMIC_SEQ_CST);
+    int limit = strongest_failure_order(success);
+    int failure = parse_atomic_order(OP_ATOMIC_LD, line, limit);
     expect_tok(TOK_RPAREN, "')' after compare exchange");
+    if (failure > limit)
+        cf_die((int)line, "compare-exchange failure order exceeds the success order");
+    check_atomic_alignment(pointer.wire, type);
+    check_atomic_alignment(expected.wire, type);
     int orders = success | (failure << ATOMIC_ORDER_BITS);
     uint16_t wire = emit_node(OP_ATOMIC_CAS, FLAG_BOOL, type_to_mem_kind(type),
                               pointer.wire, expected.wire, value, orders);
@@ -2239,7 +2262,7 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
         if ((g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_METAL) ||
             (g_cf.cli_flags & CLI_VERILOG))
             cf_die((int)line, "atomic thread fence requires ARM64 or Metal");
-        int order = synth_atomic_order(OP_ATOMIC_FENCE, line);
+        int order = synth_atomic_order(OP_ATOMIC_FENCE, line, ATOMIC_SEQ_CST);
         expect_tok(TOK_RPAREN, "')' after atomic thread fence");
         if (order != ATOMIC_RELAXED)
             emit_node(OP_ATOMIC_FENCE, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, order);

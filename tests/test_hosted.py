@@ -17,7 +17,9 @@ clang:
 Native only: wasm has no host libc, and bare-metal/Verilog reject extern calls.
 """
 import os
+import platform
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -57,9 +59,17 @@ static void call_once(void) { g_once_calls++; }
 
 #if defined(__CFABRIC__) && defined(__aarch64__)
 static volatile _Atomic(unsigned long) attempts;
+static int payload;
+static unsigned published;
 
 static void *count_atomic(void *arg) {
     for (int i = 0; i < 10000; i++) __atomic_fetch_add(&(attempts), 1, __ATOMIC_RELAXED);
+    return arg;
+}
+
+static void *publish(void *arg) {
+    payload = 42;
+    __atomic_store_n(&published, 1, __ATOMIC_RELEASE);
     return arg;
 }
 
@@ -74,10 +84,23 @@ static int check_atomics(void) {
     __atomic_store_n(&s, 11, __ATOMIC_RELEASE);
     if (__atomic_fetch_sub(&s, 2, __ATOMIC_ACQ_REL) != 11 ||
         __atomic_load_n(&s, __ATOMIC_ACQUIRE) != 9) return 1;
+    unsigned char byte = 0;
+    unsigned int word = 0;
+    unsigned long long quad = 0;
+    __atomic_store_n(&byte, 3, 0);
+    __atomic_store_n(&word, 8, 3);
+    __atomic_store_n(&quad, 9000000000ULL, 3);
+    if (__atomic_load_n(&byte, 0) != 3 || __atomic_load_n(&word, 2) != 8 ||
+        __atomic_load_n(&quad, 2) != 9000000000ULL) return 1;
+    unsigned int expected = 0;
+    if (__atomic_compare_exchange_n(&word, &expected, 9u, 0, 4, 2) || expected != 8 ||
+        !__atomic_compare_exchange_n(&word, &expected, 9u, 0, 3, 0)) return 1;
     pthread_t a, b;
     if (pthread_create(&a, 0, count_atomic, 0) || pthread_create(&b, 0, count_atomic, 0) ||
         pthread_join(a, 0) || pthread_join(b, 0)) return 1;
-    return attempts != 20000;
+    if (attempts != 20000 || pthread_create(&a, 0, publish, 0)) return 1;
+    while (!__atomic_load_n(&published, __ATOMIC_ACQUIRE)) {}
+    return payload != 42 || pthread_join(a, 0);
 }
 #endif
 
@@ -251,12 +274,30 @@ def run(cmd, cwd=None):
     return subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, timeout=300)
 
 
+def check_atomic_diagnostics(directory):
+    for expr, diagnostic in (
+        ("__atomic_load_n(&value, 3)", "invalid atomic memory order"),
+        ("(__atomic_store_n(&value, 1, 2), 0)", "invalid atomic memory order"),
+        ("__atomic_compare_exchange_n(&value, &expected, 1, 0, 5, 3)", "invalid atomic memory order"),
+        ("__atomic_compare_exchange_n(&value, &expected, 1, 0, 3, 2)", "failure order exceeds"),
+    ):
+        source = f"int main(void) {{ int value = 0, expected = 0; return {expr}; }}"
+        result = run([CF, "--arch=arm64", "--emit-only", "-e", source], directory)
+        assert result.returncode == 1 and diagnostic in result.stderr, result
+    if platform.machine() in ("arm64", "aarch64"):
+        source = ("int main(void) { unsigned long long value = 0;"
+                  "return __atomic_load_n((unsigned int *)((char *)&value + 1), 0); }")
+        result = run([CF, "-e", source], directory)
+        assert result.returncode == -signal.SIGTRAP and "misaligned atomic address" in result.stderr, result
+
+
 def main():
     print("\n=== Hosted surface (POSIX declarations against the real ABI) ===")
     if not os.path.exists(CF):
         print("  [SKIP] cfabric not built")
         return 0
     with tempfile.TemporaryDirectory() as td:
+        check_atomic_diagnostics(td)
         src = os.path.join(td, "hosted.c")
         open(src, "w").write(SOURCE)
 
