@@ -2449,6 +2449,8 @@ static bool core_is_inlinable_impl(uint32_t cid, uint32_t caller_id, uint32_t si
         live++;
     }
     if (live == 0) return false;
+    if (cal->inline_hint && live <= INLINE_MAX_SINGLE_LEAF &&
+        (!has_call || !(g_cf.cli_flags & CLI_VERILOG))) return true;
     /* Never inline multi-loop / nested-loop callees unless small leaf at a hot site */
     uint32_t cal_loops = count_core_loops(cal);
     uint32_t cs = count_core_callsites(cid);

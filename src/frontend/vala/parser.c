@@ -6,7 +6,7 @@ static VUnit unit;
 enum {
     MOD_STATIC = 1, MOD_PUBLIC = 2, MOD_PRIVATE = 4, MOD_EXTERN = 8, MOD_PROTECTED = 16,
     MOD_VIRTUAL = 32, MOD_ABSTRACT = 64, MOD_OVERRIDE = 128,
-    MOD_INTERNAL = 256, MOD_SEALED = 512, MOD_NEW = 1024,
+    MOD_INTERNAL = 256, MOD_SEALED = 512, MOD_NEW = 1024, MOD_INLINE = 2048,
     MOD_ACCESS = MOD_PUBLIC | MOD_PRIVATE | MOD_PROTECTED | MOD_INTERNAL,
 };
 
@@ -309,6 +309,7 @@ static uint16_t modifiers(VParser *p) {
         else if (vala_take_word(p, CF_STR_LIT("override"))) next = MOD_OVERRIDE;
         else if (vala_take_word(p, CF_STR_LIT("sealed"))) next = MOD_SEALED;
         else if (vala_take_word(p, CF_STR_LIT("new"))) next = MOD_NEW;
+        else if (vala_take_word(p, CF_STR_LIT("inline"))) next = MOD_INLINE;
         else return bits;
         if (bits & next || ((next & MOD_ACCESS) && (bits & MOD_ACCESS)))
             cf_die(vala_line(p), "Vala: conflicting declaration modifiers");
@@ -500,6 +501,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     fn->core = (uint16_t)g_cf.core_count++;
     fn->entry = !ctor && !fn->receiver && cf_str_eq(name, CF_STR_LIT("main"));
     if (fn->entry) {
+        if (mods & MOD_INLINE) cf_die(vala_line(p), "Vala: main cannot be inline");
         if (g_cf.main_core_id >= 0) cf_die(vala_line(p), "Vala: multiple entry points");
         if (!vala_types_equal(result, VT(TY_VOID)) && !vala_types_equal(result, VT(TY_I32)))
             cf_die(vala_line(p), "Vala: main must return void or int");
@@ -520,6 +522,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     if (attr.cname.len && !fn->entry) vala_symbol(p, core->name, attr.cname);
     core->is_defined = !fn->abstract;
     core->is_static = !fn->entry && ((record && !attr.cname.len) || fn->private);
+    core->inline_hint = (mods & MOD_INLINE) != 0;
     core->ret_type = vala_abi_type(fn->entry ? VT(TY_I32) : vala_is_struct(p, result) ? VT(TY_VOID) : result);
     core->num_params = abi_count;
     core->param_offset = cf_reserve_param_types(abi_count);
@@ -693,7 +696,7 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
         define_function(p, name, type, mods, false, attr, implemented_interface);
         return;
     }
-    if (implemented_interface) cf_die(vala_line(p), "Vala: expected an interface method");
+    if (implemented_interface || (mods & MOD_INLINE)) cf_die(vala_line(p), "Vala: expected a method");
     bool is_static = (mods & MOD_STATIC) != 0;
     if (record->foreign || (mods & MOD_EXTERN) || type.array || vala_types_equal(type, VT(TY_VOID)) ||
         (is_static && !record->is_class) ||
@@ -1070,7 +1073,7 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
     if ((mods & MOD_SEALED) && (!class_type || (mods & MOD_ABSTRACT)))
         cf_die(vala_line(p), "Vala: only concrete classes can be sealed");
     if (mods & MOD_STATIC) cf_die(vala_line(p), "Vala: mark class members static instead of the type");
-    if (mods & (MOD_OVERRIDE | MOD_VIRTUAL)) cf_die(vala_line(p), "Vala: invalid type modifier");
+    if (mods & (MOD_OVERRIDE | MOD_VIRTUAL | MOD_INLINE)) cf_die(vala_line(p), "Vala: invalid type modifier");
     for (uint16_t i = 0; i < p->unit->record_count; i++) {
         const VRecord *record = &p->unit->records[i];
         if (cf_str_eq(record->name, name) && cf_str_eq(record->space, p->space))

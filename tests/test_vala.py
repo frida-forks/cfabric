@@ -686,6 +686,24 @@ void main () {
 }
 """
 
+INLINE_FUNCTIONS = """
+extern int getpid ();
+
+inline int evaluate (int n) {
+    int total = 0;
+    for (int i = 0; i < n; i++) {
+        total += i * (getpid () & 7);
+    }
+    return total;
+}
+
+int main () {
+    int actual = evaluate (2) + evaluate (3) + evaluate (4) +
+                 evaluate (5) + evaluate (6);
+    return actual == (getpid () & 7) * 35 ? 42 : 1;
+}
+"""
+
 OPTIMIZED = """
 struct Point {
     public int x;
@@ -1277,6 +1295,17 @@ def main():
         move = fixture(directory, "move.vala", OWNERSHIP_TRANSFER)
         expect(run(*posix_cli, move), "42 1 42 1\n")
         expect(run(*posix_cli, objects), "14 17 19 18\n")
+        object_example = ROOT / "examples/vala/objects.vala"
+        expect(run(*posix_cli, object_example), "original=8 copy=11 marker=13 moves=1\n")
+        inline = fixture(directory, "inline.vala", INLINE_FUNCTIONS)
+        expect(run(*posix_cli, inline), code=42)
+        trace_env = {**os.environ, "CF_INLINE_DEBUG": "1"}
+        hinted = run(*posix_cli, inline, env=trace_env)
+        expect(hinted, code=42)
+        assert any("main <- evaluate " in line and "-> YES" in line for line in hinted.stderr.splitlines())
+        no_hint = run(*posix_cli, "--lang=vala", "-e", INLINE_FUNCTIONS.replace("inline int", "int"), env=trace_env)
+        expect(no_hint, code=42)
+        assert any("main <- evaluate " in line and "-> no" in line for line in no_hint.stderr.splitlines())
         inheritance = fixture(directory, "inheritance.vala", INHERITANCE)
         inheritance_output = "1 2 3 1 2 3 6 6 7 6 7 \n"
         expect(run(*posix_cli, inheritance), inheritance_output, code=42)
@@ -1362,6 +1391,7 @@ def main():
             expect(run("node", "-e", js, wasm), code=42)
 
         for source, diagnostic in (
+            ('inline int main () { return 0; }', "main cannot be inline"),
             ('using Unknown; void main () {}', "unknown namespace"),
             ('class First : Second {} class Second : First {}', "recursive value type"),
             ('class Parent { private int n; } class Child : Parent { int read () { return n; } }',

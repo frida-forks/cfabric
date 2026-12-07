@@ -33,7 +33,7 @@ public class Marker {
         return position.coordinate_sum ();
     }
 
-    public int move_count () {
+    public inline int move_count () {
         return moves;
     }
 }

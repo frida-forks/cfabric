@@ -700,6 +700,7 @@ typedef struct {
     uint8_t  label_addresses;
     uint8_t  visibility;
     bool     no_inline;
+    bool     inline_hint;
     bool     weak;
     uint32_t local_mem_bytes;  /* Stack bytes for &local, local arrays & structs */
     bool     dynamic_stack;
