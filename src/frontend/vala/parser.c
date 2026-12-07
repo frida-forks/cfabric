@@ -597,7 +597,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         if (attr.no_length && !attr.null_terminated)
             cf_die(vala_line(p), "Vala: native array returns require a length output or a terminator");
         if (element.boxed_value || vala_is_struct(p, element) || vala_is_delegate(element) ||
-            vala_owns_storage(p, element) || (!vala_posix_profile() && vala_types_equal(element, VT(TY_BOOL))))
+            (vala_owns_storage(p, element) && !vala_owns_string(element)) ||
+            (!vala_posix_profile() && vala_types_equal(element, VT(TY_BOOL))))
             cf_die(vala_line(p), "Vala: unsupported native array result element type");
         native_array_terminated = attr.no_length;
         if (!native_array_terminated)
@@ -1978,22 +1979,31 @@ static VExpr array_initializer(VParser *p, VType type) {
         last = token;
     }
     VType element = type;
-    element.array = false;
+    element.array = element.unowned = false;
     uint32_t size = vala_size(p, element), align = vala_align(p, element);
     if ((uint64_t)size * count > INT32_MAX) cf_die(vala_line(p), "Vala: array initializer too large");
-    uint16_t address = vala_stack(p, count ? size * count : align, align);
+    uint16_t length = vala_int(p, count);
+    bool managed = vala_owns_storage(p, element);
+    VExpr array;
+    if (managed) {
+        array = vala_new_array(p, type, length);
+    } else {
+        array = vala_value(type, vala_stack(p, count ? size * count : align, align));
+        array.length = length;
+        array.stack_array = true;
+    }
+    VTemporary temporary = {p->temporaries, &array};
+    if (managed) p->temporaries = &temporary;
     uint32_t index = 0;
     while (vala_kind(p) != '}') {
-        VField field = {.type = element, .offset = size * index++, .record = V_NO_RECORD};
-        VExpr value = vala_expr(p);
-        vala_assign(p, vala_member(p, &field, address), value, true);
+        VExpr item = {.type = element, .place = V_MEMORY, .wire = array.wire, .length = V_NONE,
+                      .offset = (int32_t)(size * index++), .managed_string = vala_owns_string(element)};
+        vala_assign(p, item, vala_expected_expr(p, element), true);
         if (!vala_take(p, ',')) break;
     }
+    p->temporaries = temporary.parent;
     vala_expect(p, '}', "'}' after array initializer");
-    VExpr value = vala_value(type, address);
-    value.length = vala_int(p, count);
-    value.stack_array = true;
-    return value;
+    return array;
 }
 
 /* Keep ordinary locals in the IR's scalar slots. A lightweight address-taken
@@ -2605,8 +2615,6 @@ static void foreach_list(VParser *p, VExpr list, CfStr name, VType type) {
 }
 
 static void foreach_array(VParser *p, VExpr array, CfStr name, VType type) {
-    VType element = array.type;
-    element.array = false;
     /* Capture the array once and reload its data and length on each iteration. */
     VExpr iterable = {.type = array.type, .place = V_SLOT,
                       .wire = vala_slot(p, array.type), .length = vala_slot(p, VT(TY_I32)),
@@ -2622,9 +2630,7 @@ static void foreach_array(VParser *p, VExpr array, CfStr name, VType type) {
     uint16_t i = vala_rvalue(p, index).wire;
     uint16_t check = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_GE, i, array.length, V_NONE, 0);
     vala_branch(p, OP_BRNZ, check, end);
-    uint16_t offset = vala_op(p, OP_MUL, i, vala_int(p, vala_size(p, element)));
-    VExpr source = {.type = element, .place = V_MEMORY, .wire = vala_op(p, OP_ADD, array.wire, offset)};
-    foreach_item(p, name, type, source, next, end);
+    foreach_item(p, name, type, vala_array_item(p, array, i), next, end);
     vala_branch(p, OP_LABEL, V_NONE, next);
     vala_assign(p, index, vala_value(VT(TY_I32), vala_op(p, OP_ADD, i, vala_int(p, 1))), false);
     vala_branch(p, OP_JMP, V_NONE, start);
@@ -3202,6 +3208,12 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
                                     .assignment_out = mode == V_OUT,
                                     .assignment_local = mode == V_OUT ? i + 1 : 0};
             vala_note_assignment(p, binding->value, V_ASSIGN_RESET);
+        } else if (fn->entry && value.type.array) {
+            /* Process argv points into storage supplied by the operating system. */
+            value.managed_array = true;
+            vala_assign(p, value, vala_rvalue(p, binding->value), true);
+            binding->value = value;
+            binding->owns = true;
         } else if (captured_local(p, binding->name, value.type)) {
             if (vala_is_compact(p, value.type) && vala_can_retain_class(p, value.type))
                 value.type.unowned = p->unit->params[fn->params + i].type.unowned;

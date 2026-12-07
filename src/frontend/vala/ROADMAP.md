@@ -88,7 +88,9 @@ appears in [Remaining work](#remaining-work).
   dispatch through classes and GObject interfaces. An `async main` can
   return `void` or `int` and take `string[] args`.
 - [x] **Arrays, iteration, and collections.** One-dimensional scalar
-  arrays support slicing, append, and owning returns. `foreach` supports
+  arrays support slicing, append, and owning returns. String arrays copy
+  and release their elements on assignment, slicing, overwrite, and
+  cleanup, including arrays received from native bindings. `foreach` supports
   arrays, supported collections, `size` with `get(index)`, and
   `iterator()` with `next()` and `get()` or nullable `next_value()`.
   Supported GLib collections include `HashTable`, `List`, `SList`, `Queue`,

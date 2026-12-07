@@ -3618,6 +3618,7 @@ def test_public_array_returns(directory, hosted):
             public unowned int[] view (unowned int[] values) { return values; }
             public class Sequence : GLib.Object {
                 public int[] first () { return {20, 22}; }
+                public string[] labels () { return {"first", "last"}; }
             }
         }
     """)
@@ -3652,6 +3653,10 @@ def test_public_array_returns(directory, hosted):
             if (numbers_bounds(NULL, 0, NULL, &error) || !error) return 4;
             g_clear_error(&error);
             NumbersSequence *sequence = numbers_sequence_new();
+            char **labels = numbers_sequence_labels(sequence, &size);
+            if (!labels || size != 2 || labels[2] ||
+                g_strcmp0(labels[0], "first") || g_strcmp0(labels[1], "last")) return 7;
+            g_strfreev(labels);
             array = numbers_sequence_first(sequence, &size);
             int result = array && size == 2 ? array[0] + array[1] : 5;
             g_free(array);
@@ -3665,6 +3670,8 @@ def test_public_array_returns(directory, hosted):
     client = fixture(directory, "consumer.vala", """
         int main () {
             var sequence = new Numbers.Sequence ();
+            string[] labels = sequence.labels ();
+            if (labels.length != 2 || labels[0] != "first" || labels[1] != "last") return 4;
             try {
                 int[] first = sequence.first ();
                 int[] inputs = {first[0], 99, first[1]};
@@ -3811,6 +3818,60 @@ def test_native_terminated_arrays(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_owned_string_arrays(directory, hosted):
+    source = fixture(directory, "owned_string_arrays.vala", """
+        string[] fresh () {
+            string last = "%s".printf ("tail");
+            return {"head", last};
+        }
+        int main (string[] args) {
+            if (args.length > 1) args[0] = "changed";
+            string[] owners = fresh ();
+            string[] copy = owners;
+            unowned string[] view = owners;
+            view[0] = "%s".printf ("new");
+            string[] sliced = owners[0:1];
+            owners += copy[1];
+            owners[1] = owners[0];
+            copy = copy;
+            string[] slots = new string[2];
+            slots[1] = owners[2];
+            string tail = fresh ()[1];
+            if ((args.length > 1 && args[0] != "changed") ||
+                copy[0] != "head" || owners[0] != "new" || owners[1] != "new" ||
+                sliced[0] != "new" || owners.length != 3 || slots[0] != null ||
+                slots[1] != "tail" || tail != "tail") return 1;
+            return 42;
+        }
+    """)
+    env = {**os.environ, "MallocScribble": "1", "MALLOC_PERTURB_": "173"}
+    for profile in ("gobject", "posix"):
+        expect(run(CFABRIC, f"--profile={profile}", source, "probe", env=env), code=42)
+        if hosted:
+            executable = directory / f"owned_strings_{profile}"
+            expect(run(CFABRIC, f"--profile={profile}", "-o", executable, source))
+            expect(run(executable, "probe", env=env), code=42)
+    valac = shutil.which("valac")
+    if valac:
+        executable = directory / "reference_owned_strings"
+        expect(run(valac, "--disable-warnings", "--directory", directory, "-o", executable, source, cwd=directory))
+        expect(run(executable, env=env), code=42)
+    pkg_config = shutil.which("pkg-config")
+    if pkg_config and run(pkg_config, "--exists", "glib-2.0").returncode == 0:
+        split = fixture(directory, "owned_native_strings.vala", """
+            [CCode (cname = "g_strsplit", array_length = false, array_null_terminated = true)]
+            extern string[] split (string input, string delimiter, int maximum);
+            int main () {
+                string[] words = split ("first,last", ",", 0);
+                string[] copy = words;
+                words[1] = "changed";
+                return words.length == 2 && words[1] == "changed" &&
+                       copy[0] == "first" && copy[1] == "last" ? 42 : 1;
+            }
+        """)
+        expect(run(CFABRIC, "--pkg", "glib-2.0", split, env=env), code=42)
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     disabled = enabled.returncode and "disabled at build time" in enabled.stderr
@@ -3848,6 +3909,7 @@ def main():
         test_public_array_returns(directory, hosted)
         test_native_array_lengths(directory, hosted)
         test_native_terminated_arrays(directory, hosted)
+        test_owned_string_arrays(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"

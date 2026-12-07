@@ -127,7 +127,8 @@ static bool callable(VParser *p, const VFunction *fn) {
     if (fn->result.array) {
         VType element = fn->result;
         element.array = false;
-        if (element.boxed_value || (vala_owns_storage(p, element) && !fn->result.unowned) ||
+        if (element.boxed_value ||
+            (vala_owns_storage(p, element) && !vala_owns_string(element) && !fn->result.unowned) ||
             (!vala_posix_profile() && vala_types_equal(element, VT(TY_BOOL))))
             return false;
     }

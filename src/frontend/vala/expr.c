@@ -309,10 +309,17 @@ static VExpr indexed(VParser *p, VExpr value) {
                       p->unit->records[value.type.base - TY_STRUCT_BASE].collection;
     bool temporary = value.owned_reference;
     if (string_index || collection) value = hold_reference(p, value);
+    VTemporary retained;
+    track_temporary(p, &retained, &value);
     VExpr index = vala_kind(p) == ':' ? vala_value(VT(TY_I32), vala_int(p, 0)) : vala_expr(p);
     index = collection ? hold_reference(p, index) : vala_rvalue(p, index);
-    if (vala_take(p, ':')) return array_slice(p, value, index);
+    if (vala_take(p, ':')) {
+        VExpr slice = array_slice(p, value, index);
+        p->temporaries = retained.parent;
+        return slice;
+    }
     vala_expect(p, ']', "']'");
+    p->temporaries = retained.parent;
     VExpr item;
     if (vala_collection_index(p, value, index, temporary, &item)) return item;
     if (!vala_is_numeric(index.type) || vala_flags(index.type))
@@ -327,16 +334,22 @@ static VExpr indexed(VParser *p, VExpr value) {
     if ((g_cf.cli_flags & CLI_CHECKED_VIEWS) && value.type.array)
         vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LO,
                                       index.wire, value.length, V_NONE, 0));
-    uint32_t size = vala_size(p, element);
-    uint16_t off = size == 1 ? index.wire : vala_op(p, OP_MUL, index.wire, vala_int(p, size));
-    VExpr result = {.type = element, .place = V_MEMORY,
-                   .wire = vala_op(p, OP_ADD, value.wire, off), .length = V_NONE};
+    VExpr result;
+    if (value.type.array) {
+        result = vala_array_item(p, value, index.wire);
+    } else {
+        uint32_t size = vala_size(p, element);
+        uint16_t off = size == 1 ? index.wire : vala_op(p, OP_MUL, index.wire, vala_int(p, size));
+        result = (VExpr){.type = element, .place = V_MEMORY,
+                         .wire = vala_op(p, OP_ADD, value.wire, off), .length = V_NONE};
+    }
     if (string_index) {
         result = vala_rvalue(p, result);
         vala_discard(p, value);
     }
     if (value.type.array && value.owned_reference) {
         result = vala_rvalue(p, result);
+        if (vala_owns_storage(p, result.type)) result = vala_own(p, result);
         vala_discard(p, value);
     }
     return result;
@@ -888,14 +901,16 @@ static VExpr primary(VParser *p) {
                 uint64_t bytes = (uint64_t)count * vala_size(p, type);
                 if (count < 0 || count > INT32_MAX || bytes > INT32_MAX)
                     cf_die(line, "Vala: invalid array size");
-                uint32_t align = vala_align(p, type);
-                uint16_t storage = vala_stack(p, bytes ? (uint32_t)bytes : align, align);
-                vala_copy(p, storage, V_NONE, (uint32_t)bytes, align);
-                type.array = true;
-                VExpr array = vala_value(type, storage);
-                array.length = size.wire;
-                array.stack_array = true;
-                return array;
+                if (!vala_owns_storage(p, type)) {
+                    uint32_t align = vala_align(p, type);
+                    uint16_t storage = vala_stack(p, bytes ? (uint32_t)bytes : align, align);
+                    vala_copy(p, storage, V_NONE, (uint32_t)bytes, align);
+                    type.array = true;
+                    VExpr array = vala_value(type, storage);
+                    array.length = size.wire;
+                    array.stack_array = true;
+                    return array;
+                }
             }
             vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LS, size.wire,
                                           vala_int(p, INT32_MAX), V_NONE, 0));
