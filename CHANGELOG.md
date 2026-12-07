@@ -24,17 +24,21 @@ All notable changes to CFabric are recorded here. The format follows
 
 - **`--overflow-checks`: runtime signed-integer overflow traps
   (`src/frontend/c/c_synth.c`, `src/arch/bitstream_wasm.c`)**. Signed `int` and
-  `long long` `+`, `-`, `*`, unary `-`, `++`/`--` and compound assignment now
-  check their result and trap via `OP_BREAKPOINT` (`int3`/`brk`/`ebreak`,
-  `unreachable` on wasm) instead of silently wrapping. The 32-bit check is
-  `SXTW(r) != r`; 64-bit add/sub use the sign-bit test, 64-bit multiply compares
-  `SMULH` with the sign extension of the low half, and `-INT_MIN` compares
-  against the minimum. Unsigned arithmetic is never checked (wrapping is
-  defined), the SIMD reduction templates are skipped under the flag (they emit
-  their own arithmetic), and the default semantics are unchanged when the flag
-  is off. Verified by an 888-case boundary sweep (`INT_MIN/INT_MAX` and
-  `LLONG_MIN/LLONG_MAX` pairs for add/sub/mul/neg) and by
-  `tests/test_correctness_fixes.py`.
+  `long long` `+`, `-`, `*`, `/`, `%`, unary `-`, `++`/`--` and compound
+  assignment now check their result and trap via `OP_BREAKPOINT`
+  (`int3`/`brk`/`ebreak`, `unreachable` on wasm) instead of silently wrapping.
+  The 32-bit check is `SXTW(r) != r`; 64-bit add/sub use the sign-bit test,
+  64-bit multiply compares `SMULH` with the sign extension of the low half, and
+  `-INT_MIN` compares against the minimum. `INT_MIN / -1` and `INT_MIN % -1`
+  are guarded *before* the division (x86-64 `idiv` faults on them). On hosted
+  targets the trap first writes `cfabric: signed integer overflow in <func> at
+  line <n>` to fd 2 via an `OP_EXTERN_CALL` to `write`, so bare-metal and
+  Verilog output stay runtime-free. Unsigned arithmetic is never checked
+  (wrapping is defined), the SIMD reduction templates are skipped under the
+  flag (they emit their own arithmetic), and the default semantics are
+  unchanged when the flag is off. Verified by an 888-case boundary sweep
+  (`INT_MIN/INT_MAX` and `LLONG_MIN/LLONG_MAX` pairs for add/sub/mul/neg) and
+  by `tests/test_correctness_fixes.py`.
 
 - **Combined byte-scan vectorisation (`V9` in `src/frontend/c/c_synth.c`)**.
   `s += a[i]; hits += (a[i] == K);` over a `u8` array now shares one loaded

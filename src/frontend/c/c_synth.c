@@ -654,14 +654,69 @@ static uint16_t coerce_wire(uint16_t w, CType from, CType to) {
  * narrower types are promoted to int first, and pointers are not arithmetic
  * values.  The trap is OP_BREAKPOINT (int3/brk/ebreak/unreachable), the same
  * op the checked frontend uses, so it needs no runtime and works bare-metal.
+ * On hosted targets the trap first writes a diagnostic to fd 2, so a failed
+ * run says which function and line overflowed instead of dying silently.
  */
+static int overflow_write_extern(void) {
+    /* write(2) is POSIX; Windows' UCRT spells it _write. */
+    CfStr name = (g_cf.target_os == CF_OS_WINDOWS) ? CF_STR_LIT("_write") : CF_STR_LIT("write");
+    int id = cf_synth_find_symbol(SYM_EXTERN, name);
+    if (id >= 0) return id;
+    if (g_cf.extern_count >= MAX_EXTERNS) cf_die(0, "too many externs for overflow checks");
+    id = (int)g_cf.extern_count++;
+    ExternFn *fn = &g_cf.externs[id];
+    memset(fn, 0, sizeof(*fn));
+    sym_index_add(SYM_EXTERN, id, cf_str_terminate(fn->name, name));
+    fn->ret_type   = make_type(TY_I64);            /* ssize_t */
+    fn->num_params = 3;
+    fn->param_offset = cf_reserve_param_types(3);
+    CType *params = g_cf.param_types + fn->param_offset;
+    params[0] = make_type(TY_I32);                 /* int fd */
+    params[1] = cf_ptr_to(make_type(TY_VOID));     /* const void *buf */
+    params[2] = make_type(TY_I64);                 /* size_t count */
+    return id;
+}
+
+static void emit_overflow_trap(void) {
+    if (!(g_cf.cli_flags & (CLI_BARE_METAL | CLI_VERILOG))) {
+        char msg[160];
+        int n = snprintf(msg, sizeof msg,
+                         "cfabric: signed integer overflow in %s at line %u\n",
+                         s_cur_core->name, (unsigned)cur_line());
+        if (n > 0 && (size_t)n < sizeof msg) {
+            uint32_t off = cf_store_literal(msg, (size_t)n);
+            int eid = overflow_write_extern();
+            uint16_t fd  = emit_const_int(2);
+            uint16_t buf = emit_node(OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, (int32_t)off);
+            uint16_t len = emit_const_int(n);
+            uint16_t args[3] = { fd, buf, len };
+            for (uint8_t i = 0; i < 3; i++) {
+                uint16_t an = emit_node(OP_ARG, 0, i, args[i], WIRE_NONE, WIRE_NONE, 0);
+                g_cf.nodes[an].next = UINT16_MAX;
+            }
+            emit_node(OP_EXTERN_CALL, 0, 3, WIRE_NONE, WIRE_NONE, WIRE_NONE, eid);
+        }
+    }
+    emit_node(OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+}
+
+/* Branch over a trap when ovf is zero.  The condition is consumed here, so the
+ * caller may keep using values defined before the split after the join label. */
+static void emit_overflow_guard(uint16_t ovf) {
+    uint32_t lbl_ok = alloc_label();
+    flush_dirty_flops();
+    emit_node(OP_BRZ, 0, 0, ovf, WIRE_NONE, WIRE_NONE, (int32_t)lbl_ok);
+    flush_and_invalidate_flops();
+    emit_overflow_trap();
+    emit_label(lbl_ok);
+}
+
 static void emit_overflow_check(uint8_t nop, uint16_t a, uint16_t b, uint16_t w, CType ct) {
     if (!(g_cf.cli_flags & CLI_OVERFLOW)) return;
     if (ct.ptr_depth > 0 || ct.is_array || ty_is_float(ct) || ty_is_unsigned(ct)) return;
     if (ct.base != TY_I32 && ct.base != TY_I64) return;
     if (nop != OP_ADD && nop != OP_SUB && nop != OP_MUL && nop != OP_NEG) return;
 
-    uint32_t lbl_ok = alloc_label();
     uint16_t ovf;
     if (ct.base == TY_I32) {
         /* Both operands are sign-extended int32 values, so the 64-bit result
@@ -688,11 +743,24 @@ static void emit_overflow_check(uint8_t nop, uint16_t a, uint16_t b, uint16_t w,
         uint16_t minv = emit_const_int((int64_t)((uint64_t)1 << 63));
         ovf = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, a, minv, WIRE_NONE, 0);
     }
-    flush_dirty_flops();
-    emit_node(OP_BRZ, 0, 0, ovf, WIRE_NONE, WIRE_NONE, (int32_t)lbl_ok);
-    flush_and_invalidate_flops();
-    emit_node(OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
-    emit_label(lbl_ok);
+    emit_overflow_guard(ovf);
+}
+
+/* INT_MIN / -1 (and INT_MIN % -1) is the one signed division overflow.  It has
+ * to be checked BEFORE the division: x86-64 `idiv` raises SIGFPE on it. */
+static void emit_div_overflow_check(uint16_t a, uint16_t b, CType ct) {
+    if (!(g_cf.cli_flags & CLI_OVERFLOW)) return;
+    if (ct.ptr_depth > 0 || ct.is_array || ty_is_float(ct) || ty_is_unsigned(ct)) return;
+    if (ct.base != TY_I32 && ct.base != TY_I64) return;
+
+    int64_t minv = (ct.base == TY_I32) ? -2147483647LL - 1
+                                      : (int64_t)((uint64_t)1 << 63);
+    uint16_t is_neg1 = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, b,
+                                 emit_const_int(-1), WIRE_NONE, 0);
+    uint16_t is_min  = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, a,
+                                 emit_const_int(minv), WIRE_NONE, 0);
+    uint16_t ovf     = emit_node(OP_AND, FLAG_PURE, 0, is_neg1, is_min, WIRE_NONE, 0);
+    emit_overflow_guard(ovf);
 }
 
 static CType usual_arith_type(CType a, CType b) {
@@ -2798,6 +2866,7 @@ static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
     case TOK_RSHIFT:  nop = u ? OP_LSR : OP_ASR; break;
     default: cf_die((int)cur_line(), "invalid binary operator");
     }
+    if (nop == OP_SDIV || nop == OP_SMOD) emit_div_overflow_check(lw, rw, ct);
     uint16_t w = emit_node(nop, FLAG_PURE, 0, lw, rw, WIRE_NONE, 0);
     emit_overflow_check(nop, lw, rw, w, ct);
     if (ct.base == TY_U32 && (nop == OP_ADD || nop == OP_SUB || nop == OP_MUL || nop == OP_SHL)) {
