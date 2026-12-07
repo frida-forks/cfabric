@@ -94,7 +94,14 @@ static VExpr native_enum_value(VParser *p, const VConstantDecl *decl) {
     if (size < 0 || (size_t)size >= sizeof(name)) cf_die(vala_line(p), "Vala: native enum name too long");
     VBinding ref = {.path = "enum type", .symbol = "g_type_class_ref", .result = VP(TY_VOID),
                     .params = {vala_gtype()}, .count = 1};
-    VExpr type = vala_typeof(p, decl->value.type);
+    VExpr type;
+    if (record->error_type) {
+        VBinding getter = {.path = record->type_function, .symbol = record->type_function,
+                           .result = vala_gtype(), .flags = V_BIND_GOBJECT};
+        type = vala_call_binding(p, &getter, NULL, 0);
+    } else {
+        type = vala_typeof(p, decl->value.type);
+    }
     VExpr klass = vala_call_binding(p, &ref, &type, 1);
     VBinding lookup = {.path = "enum member",
         .symbol = record->enum_kind == 2 ? "g_flags_get_value_by_name" : "g_enum_get_value_by_name",

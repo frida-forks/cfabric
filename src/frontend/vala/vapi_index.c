@@ -2,7 +2,7 @@
 
 #include <stdlib.h>
 
-enum BindingKind { B_OTHER, B_NAMESPACE, B_CLASS, B_INTERFACE, B_ENUM, B_METHOD, B_DELEGATE };
+enum BindingKind { B_OTHER, B_NAMESPACE, B_CLASS, B_INTERFACE, B_ENUM, B_ERROR, B_METHOD, B_DELEGATE };
 
 typedef struct {
     uint32_t first, signature, end;
@@ -98,11 +98,15 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         else if (vala_word(tokens[pos], CF_STR_LIT("class"))) decl.kind = B_CLASS;
         else if (vala_word(tokens[pos], CF_STR_LIT("interface"))) decl.kind = B_INTERFACE;
         else if (vala_word(tokens[pos], CF_STR_LIT("enum"))) decl.kind = B_ENUM;
+        else if (vala_word(tokens[pos], CF_STR_LIT("errordomain"))) decl.kind = B_ERROR;
         else if (vala_word(tokens[pos], CF_STR_LIT("delegate"))) decl.kind = B_DELEGATE;
-        if (decl.kind >= B_NAMESPACE && decl.kind <= B_ENUM) {
+        if (decl.kind >= B_NAMESPACE && decl.kind <= B_ERROR) {
             decl.name = tokens[++pos].text;
             if (tokens[pos + 1].kind == '<') decl.usable = false;
-            if (decl.kind == B_CLASS && parent < 0 && cf_str_eq(decl.name, CF_STR_LIT("string")))
+            if (decl.kind == B_CLASS &&
+                ((parent < 0 && cf_str_eq(decl.name, CF_STR_LIT("string"))) ||
+                 (parent >= 0 && cf_str_eq(index->items[parent].name, CF_STR_LIT("GLib")) &&
+                  cf_str_eq(decl.name, CF_STR_LIT("Error")))))
                 decl.usable = false;
         }
         bool signal = vala_word(tokens[pos], CF_STR_LIT("signal"));
@@ -121,9 +125,14 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
                 if (signal && (!vala_word(tokens[decl.signature + 1], CF_STR_LIT("void")) ||
                                close != pos + 2))
                     unsupported = true;
-                for (uint32_t i = pos + 1; i < close; i++)
+                for (uint32_t i = pos + 1; i < close; i++) {
                     if (tokens[i].kind == '<' || vala_word(tokens[i], CF_STR_LIT("owned")))
                         unsupported = true;
+                    if (i + 2 < close && vala_word(tokens[i], CF_STR_LIT("array_length_type")) &&
+                        tokens[i + 1].kind == '=' && !cf_str_eq(tokens[i + 2].text, CF_STR_LIT("int")) &&
+                        !cf_str_eq(tokens[i + 2].text, CF_STR_LIT("gint")))
+                        unsupported = true;
+                }
                 arguments = true;
                 pos = close;
             } else if (token.kind == '{') {
@@ -134,8 +143,7 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
                 pos = close_group(tokens, pos, ']');
             } else {
                 if (token.kind == '=') initializer = true;
-                if (vala_word(token, CF_STR_LIT("throws")) || vala_word(token, CF_STR_LIT("async")) ||
-                    token.kind == '<') unsupported = true;
+                if (vala_word(token, CF_STR_LIT("async")) || token.kind == '<') unsupported = true;
                 pos++;
             }
         }
@@ -197,7 +205,7 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
             if (!demanded(&demand, decl->name, flags)) continue;
             decl->selected = true;
             progress = true;
-            if (decl->kind != B_ENUM)
+            if (decl->kind != B_ENUM && decl->kind != B_ERROR)
                 demand_types(&demand, unit->tokens, decl->first,
                     decl->kind == B_CLASS || decl->kind == B_INTERFACE ? decl->signature : decl->end);
         }

@@ -114,6 +114,42 @@ the constructed instance through `this`. Virtual and abstract declarations
 check their contracts around dispatch, and concrete implementations check
 any contracts declared on their own bodies. Extern contracts remain unsupported.
 
+## Errors
+
+The GObject profile supports `errordomain`, `throws`, `throw`, and
+`try`/`catch`/`finally`. A `throws` clause can list domains or individual
+error codes. Catch clauses match in source order. Use `catch (Error error)`
+or `catch { ... }` to handle any error.
+
+    errordomain ParseError { INVALID }
+
+    int positive (int value) throws ParseError {
+        if (value <= 0) throw new ParseError.INVALID ("expected positive, got %d", value);
+        return value;
+    }
+
+    int main () {
+        try {
+            return positive (-1);
+        } catch (ParseError.INVALID error) {
+            print ("%s\n", error.message);
+            return 1;
+        }
+    }
+
+A caught error exposes its `domain`, `code`, and `message`. An error can be
+copied, rethrown, or tested with `is`. A `finally` block also runs on return,
+break, continue, and propagation through the protected statement.
+
+Throwing methods, constructors, and delegates use the GLib `GError **`
+calling convention. A source `extern` declaration with `throws` calls a C
+function with that error parameter. Supported stock VAPI declarations also
+use it, including `GLib.Dir.open` and `GLib.File.read`. A source error
+domain exports its quark getter according to its visibility.
+
+The POSIX profile accepts error domain declarations and rejects error
+creation, `throws`, `throw`, and `try`, consistent with the Vala profile.
+
 ## Struct methods and classes
 
     struct Point {

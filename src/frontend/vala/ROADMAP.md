@@ -38,6 +38,8 @@ ownership rules allow it.
   GObject creation methods can pass supported native properties to
   `Object (...)` and run instance `construct` blocks. Compact classes keep
   their own layout and can bind opaque C handles with lifetime hooks.
+- The GObject profile supports error domains, typed catches, finally blocks,
+  and propagation through the native `GError **` convention.
 - Delegates support named functions, lambdas, mutable scalar captures, and
   targetless C callbacks. The built-in GTK bindings also support a limited
   set of signal connections.
@@ -63,7 +65,7 @@ The [frontend guide](../../../docs/vala.md) documents the supported subset.
 | Additional class and interface declarations | Add per-type class storage, class construction blocks, and VAPI-imported virtual and interface declarations. Verify exported class and interface symbols against the upstream ABI. |
 | GObject properties and signals | Register user-defined managed and construct-only properties with GObject, including notifications. Add signal declaration, emission, and marshalling. Support signal handlers with parameters and use the same delegate lifetime machinery as other callbacks. |
 | Delegates and closures | Add bound methods and captures of objects and aggregates. Implement the native function, user-data, and destroy-notification convention for delegates that carry targets. Preserve targetless C function pointers and escaping mutable captures. |
-| Errors and async | Implement `errordomain`, `throws`, `throw`, and `try`/`catch`/`finally`, including cleanup during error propagation and the `GError **` convention. Lower `async` and `yield` to resumable functions with `.begin()` and `.end()` entry points and GIO callback support. |
+| Errors and async | Extend error conformance against the upstream suite and expand stock bindings as their other ABI features become available. Add error-domain GType registration. Lower `async` and `yield` to resumable functions with `.begin()` and `.end()` entry points and GIO callback support. |
 | Generics, arrays, and collections | Add generic classes, interfaces, and methods, type argument inference, and the public generic ABI. Support multidimensional arrays, owning reference elements, and the general `foreach` iterator protocol. Expand GLib and Gee operations and element types through their native bindings. |
 | VAPI and native ABI | Consume GIR metadata and complete attribute semantics, including `[CCode]` argument positions, array lengths, generic arguments, callback targets, and ownership hooks. Support native aggregate arguments and returns plus C constants, macros, and inline APIs exposed by bindings. Cover upstream attributes such as `[Version]`, `[Signal]`, and `[DBus]`. |
 | Runtime profiles | Match the language features, implicit packages, predefined symbols, and runtime calls for each profile. Verify that plain POSIX executables run with a libc baseline and that explicitly selected packages supply their own dependencies. |
@@ -78,8 +80,7 @@ The [frontend guide](../../../docs/vala.md) documents the supported subset.
    lifetimes.
 3. Build on the native class and interface layouts to add managed properties,
    signals, and virtual overrides declared in stock bindings.
-4. Add error propagation and cleanup, then async lowering using the same
-   ownership and callback rules. Complete generic types and collection
+4. Add async lowering using the same error propagation, ownership, and callback rules. Complete generic types and collection
    iteration against the resulting type system.
 5. Add native library exports and verify interoperability in both directions.
    Close the remaining language and profile gaps with the conformance suite.

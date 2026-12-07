@@ -25,6 +25,7 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
     else if (cf_str_eq(key, CF_STR_LIT("cprefix"))) text = &attr->cprefix;
     else if (cf_str_eq(key, CF_STR_LIT("lower_case_cprefix"))) text = &attr->lower_case_cprefix;
     else if (p->binding_source && cf_str_eq(key, CF_STR_LIT("type_id"))) text = &attr->type_id;
+    else if (cf_str_eq(key, CF_STR_LIT("quark_function"))) text = &attr->quark_function;
     else if (cf_str_eq(key, CF_STR_LIT("ref_function"))) text = &attr->ref_function;
     else if (cf_str_eq(key, CF_STR_LIT("unref_function"))) text = &attr->unref_function;
     else if (cf_str_eq(key, CF_STR_LIT("dup_function"))) text = &attr->dup_function;
@@ -61,6 +62,7 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
             "gir_namespace", "gir_version", "type", "array_length_cname",
             "get_value_function", "set_value_function", "take_value_function", "param_spec_function",
             "marshaller_type_name", "type_cname", "has_type_id", "has_construct_function", "has_new_function",
+            "vfunc_name",
         };
         if (p->binding_source) for (size_t i = 0; i < sizeof(metadata) / sizeof(*metadata); i++) {
             if (!cf_str_eq(key, cf_str_cstr(metadata[i]))) continue;
@@ -79,6 +81,9 @@ VAttributes vala_attributes(VParser *p) {
         bool compact = cf_str_eq(name, CF_STR_LIT("Compact"));
         bool flags = cf_str_eq(name, CF_STR_LIT("Flags"));
         if (p->binding_source && (cf_str_eq(name, CF_STR_LIT("Version")) ||
+                                  cf_str_eq(name, CF_STR_LIT("GIR")) ||
+                                  cf_str_eq(name, CF_STR_LIT("Diagnostics")) ||
+                                  cf_str_eq(name, CF_STR_LIT("NoReturn")) ||
                                   cf_str_eq(name, CF_STR_LIT("Deprecated")) ||
                                   cf_str_eq(name, CF_STR_LIT("PrintfFormat")) ||
                                   cf_str_eq(name, CF_STR_LIT("HasEmitter")))) {

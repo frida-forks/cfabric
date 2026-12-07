@@ -81,10 +81,11 @@ typedef struct {
     uint32_t first_field, field_count, size, align, dispatch_table, first_interface, type_test_table;
     int release_core;
     uint16_t parent, destructor, virtual_count, interface_count;
-    uint16_t enclosing, allocator;
+    uint16_t enclosing, allocator, error_core;
     uint32_t declaration, members;
     const char *void_signal, *type_function;
     char native_type_function[CF_IDENT_SIZE];
+    char error_quark[CF_IDENT_SIZE];
     uint32_t type_cache, private_offset, private_size, private_member, parent_finalize, class_base_size;
     uint32_t instance_base_size, parent_constructor;
     uint16_t type_core, class_init, instance_init, finalize, native_root;
@@ -96,7 +97,7 @@ typedef struct {
     uint8_t enum_kind, access;
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
     bool abstract, sealed, interface, dispatch_ready, resolving_dispatch, gobject, fundamental, binding_source;
-    bool floating;
+    bool floating, error_type;
 } VRecord;
 
 enum VParamMode { V_IN, V_REF, V_OUT };
@@ -111,8 +112,14 @@ typedef struct {
 } VParam;
 
 typedef struct {
+    uint16_t domain;
+    CfStr code;
+} VErrorSpec;
+
+typedef struct {
     CfStr name, space;
     VType result;
+    uint32_t errors, error_count;
     uint32_t params, body, body_end, captures, specialization, interface_table, accessor_field;
     uint32_t requires, ensures, first_guard, guard_count;
     uint16_t record, core, virtual_slot, interface_implementation, interface_thunk;
@@ -151,14 +158,14 @@ typedef struct {
 typedef struct {
     CfStr name, space;
     VType result;
-    uint32_t params;
+    uint32_t params, errors, error_count;
     uint8_t count, access;
     uint16_t enclosing;
     bool no_target;
 } VDelegate;
 
 typedef struct {
-    CfStr cname, cprefix, lower_case_cprefix, type_id;
+    CfStr cname, cprefix, lower_case_cprefix, type_id, quark_function;
     CfStr ref_function, unref_function, dup_function, free_function;
     double length_pos;
     bool compact, opaque, no_length, length_pos_set, receiver_last, ref_function_void, no_target, flags;
@@ -211,15 +218,22 @@ typedef struct {
     enum VAssignmentKind kind;
 } VAssignment;
 
+typedef struct VLocal VLocal;
+
 typedef struct {
     VToken *tokens;
     VAssignment *assignments;
     size_t assignment_count, assignment_capacity;
+    VLocal *saved_locals;
+    size_t saved_local_count, saved_local_capacity;
     size_t token_count, token_capacity;
     VBindingSource *sources;
     size_t source_count, source_capacity;
     uint32_t *binding_skip;
     size_t binding_skip_capacity;
+    VErrorSpec *error_specs;
+    size_t error_count, error_capacity;
+    uint16_t error_record;
     VParam *params;
     size_t param_count, param_capacity;
     VField *fields;
@@ -270,6 +284,7 @@ typedef struct {
     int32_t offset;      /* field displacement for a memory place */
     uint16_t getter, setter;
     uint16_t assignment_local;
+    uint32_t error_code;
     enum VPlace place;
     enum VParamMode argument_mode;
     bool owned_reference; /* temporary whose ownership can be transferred */
@@ -285,16 +300,19 @@ typedef struct {
     VExpr value;
 } VObjectArgument;
 
-typedef struct {
+struct VLocal {
     CfStr name;
     VExpr value;
     bool owns, owns_box, unlock;
     uint16_t out_parameter;
     VConstant constant;
-} VLocal;
+};
+
+typedef struct VTry VTry;
 
 typedef struct VLoop {
     const struct VLoop *parent;
+    const VTry *error_scope;
     uint32_t next, end;
     uint16_t locals;
     bool *has_break;
@@ -314,6 +332,10 @@ typedef struct {
     uint16_t self, result;
     uint16_t depth;
     const VLoop *loop;
+    const VTry *error_scope, *finally_boundary;
+    uint16_t error_out;
+    const struct VTemporary *temporaries;
+    bool inside_finally, constructor_object;
     const VExpr *contract_result;
     uint64_t address_taken[16];
     uint64_t captured_names[16];
@@ -322,6 +344,11 @@ typedef struct {
     bool constant_context, binding_source;
     bool in_precondition;
 } VParser;
+
+typedef struct VTemporary {
+    const struct VTemporary *parent;
+    const VExpr *value;
+} VTemporary;
 
 enum VBindingFlags {
     V_BIND_GLIB = 1,
@@ -444,6 +471,24 @@ int vala_extern(VParser *p, const char *name, CType result, const CType *types,
                 uint8_t count, bool variadic);
 const VBinding *vala_binding(CfStr path, bool posix);
 const VBinding *vala_method_binding(VType receiver, CfStr name);
+void vala_import_error(VParser *p);
+void vala_error_domain(VParser *p, VRecord *record, VAttributes attr);
+bool vala_is_error(VParser *p, VType type);
+VType vala_error_type(const VParser *p);
+VErrorSpec vala_error_spec(VParser *p);
+void vala_add_error_spec(VParser *p, VErrorSpec spec);
+VConstantDecl *vala_error_code(VParser *p, VErrorSpec spec);
+bool vala_error_covered(const VParser *p, uint32_t first, uint32_t count, VErrorSpec effect);
+bool vala_errors_compatible(const VParser *p, uint32_t first, uint32_t count, uint32_t allowed, uint32_t capacity);
+VExpr vala_error_quark(VParser *p, uint16_t domain);
+void vala_prepare_error_domains(VParser *p);
+void vala_emit_error_domains(VParser *p);
+VExpr vala_new_error(VParser *p, VErrorSpec spec, CfStr constructor, VExpr *args, uint8_t count);
+VExpr vala_error_field(VParser *p, VExpr error, CfStr name);
+uint16_t vala_error_matches(VParser *p, VExpr error, VErrorSpec spec);
+void vala_propagate_error(VParser *p, VExpr error);
+void vala_raise(VParser *p, VExpr error);
+void vala_check_error_effect(VParser *p, VErrorSpec effect);
 bool vala_has_glib(void);
 VExpr vala_call_binding(VParser *p, const VBinding *binding, VExpr *args, uint8_t count);
 VExpr vala_binding_address(VParser *p, const VBinding *binding);

@@ -1498,6 +1498,184 @@ def test_source_semantics(directory, hosted):
             assert run(*reference, private_child, private_base).returncode != 0
 
 
+def test_errors(directory, hosted):
+    source = fixture(directory, "errors.vala", r"""
+        public errordomain AuditError { BAD = 7, OTHER }
+        delegate int Operation (int value) throws AuditError;
+        abstract class Runner {
+            public abstract int run (int value) throws AuditError;
+        }
+        class AuditRunner : Runner {
+            public override int run (int value) throws AuditError {
+                if (value == 1) throw new AuditError.BAD ("bad %d", value);
+                throw new AuditError.OTHER ("literal % text");
+            }
+        }
+        int rethrow (Operation step, ref int cleanup) throws AuditError {
+            try {
+                try { return step (1); }
+                catch (AuditError.BAD error) { throw error; }
+                finally { cleanup += 2; }
+            } finally { cleanup *= 2; }
+        }
+        int by_value (ref int value) {
+            try { return value; }
+            finally { value += 5; }
+        }
+        int main () {
+            int offset = 0;
+            Operation step = (value) => new AuditRunner ().run (value + offset);
+            int cleanup = 10;
+            try { rethrow (step, ref cleanup); return 1; }
+            catch (AuditError.OTHER error) { return 2; }
+            catch (GLib.Error error) {
+                if (!(error is AuditError.BAD) || error.code != 7 || error.message != "bad 1")
+                    return 3;
+            }
+            if (cleanup != 24 || by_value (ref cleanup) != 24 || cleanup != 29) return 4;
+            int n = 0;
+            for (int i = 0; i < 3; i++) {
+                try {
+                    if (i == 0) continue;
+                    break;
+                } finally { n += 4; }
+            }
+            try { step (2); return 5; }
+            catch (AuditError.OTHER error) {
+                if (error.copy ().message != "literal % text") return 6;
+            } catch { return 7; }
+            return n + cleanup + 5;
+        }
+    """)
+    rejected = (
+        ('int f () throws int { return 0; }', "expected an error domain"),
+        ('errordomain AuditError { BAD } void main () throws AuditError {}', "main cannot throw errors"),
+        ('errordomain AuditError { BAD } void main () { try {} finally {return;} }', "jump out of finally"),
+        ('errordomain AuditError { BAD } void main () { try {} catch {} catch (AuditError e) {} }',
+         "unreachable catch clause"),
+        ('errordomain AuditError { BAD } void main () { throw new AuditError.MISSING ("bad"); }',
+         "unknown error code"),
+        ('void main () { throw 7; }', "throw requires an error"),
+    )
+    expect(run(CFABRIC, "--profile=posix", "--lang=vala", "-e",
+               "errordomain AuditError { BAD = 42 } int main () { return AuditError.BAD; }"), code=42)
+    posix = run(CFABRIC, "--profile=posix", "--emit-only", source)
+    assert posix.returncode == 1 and "not supported in the POSIX profile" in posix.stderr, posix.stderr
+    if not shutil.which("pkg-config") or run("pkg-config", "--exists", "glib-2.0", "gobject-2.0").returncode:
+        return
+
+    for snippet, diagnostic in rejected:
+        result = run(CFABRIC, "--emit-only", "--lang=vala", "-e", snippet)
+        assert result.returncode == 1 and diagnostic in result.stderr, result.stderr
+    for extra_env in ({}, {"CF_NO_OPT": "1"}):
+        expect(run(CFABRIC, source, env={**os.environ, **extra_env}), code=42)
+
+    ownership = fixture(directory, "error_cleanup.vala", r"""
+        errordomain CleanupError { BAD }
+        class LifetimeGuard {
+            public static int closed;
+            public LifetimeGuard () {}
+            public LifetimeGuard.failed () throws CleanupError { throw new CleanupError.BAD ("bad"); }
+            ~LifetimeGuard () { closed++; }
+        }
+        int fail (out int value) throws CleanupError {
+            var guard = new LifetimeGuard ();
+            value = 99;
+            throw new CleanupError.BAD ("bad");
+        }
+        int consume (LifetimeGuard guard, int value) { return value; }
+        int main () {
+            int value = 42;
+            try { consume (new LifetimeGuard (), fail (out value)); return 1; }
+            catch (CleanupError error) {}
+            if (value != 42 || LifetimeGuard.closed != 2) return 2;
+            try { var failed = new LifetimeGuard.failed (); return 3; }
+            catch (CleanupError error) {}
+            return 39 + LifetimeGuard.closed;
+        }
+    """)
+    expect(run(CFABRIC, ownership), code=42)
+    uncaught = run(CFABRIC, "--lang=vala", "-e", """
+        errordomain UncaughtError { FAILED }
+        void fail () throws UncaughtError { throw new UncaughtError.FAILED ("failed outside a handler"); }
+        int main () { fail (); return 42; }
+    """)
+    expect(uncaught, code=255)
+    assert "unhandled error 'UncaughtError'" in uncaught.stderr and "failed outside a handler" in uncaught.stderr
+
+    if hosted:
+        exe = directory / "error_program"
+        expect(run(CFABRIC, "-o", exe, source))
+        expect(run(exe), code=42)
+        native = fixture(directory, "error_bridge.c", r"""
+            #include <glib.h>
+            extern GQuark audit_error_quark (void);
+            extern int parse_value (gint, GError **);
+
+            int read_native (gint value, GError **error) {
+                if (value == 3) {
+                    g_set_error_literal (error, audit_error_quark (), 7, "native error");
+                    return -1;
+                }
+                return value;
+            }
+
+            int check_vala_error (void) {
+                GError *error = NULL;
+                gint result = parse_value (3, &error);
+                gboolean matched = g_error_matches (error, audit_error_quark (), 7);
+                g_clear_error (&error);
+                return result == -1 && matched && parse_value (3, NULL) == -1 ? 42 : 1;
+            }
+        """)
+        native_source = fixture(directory, "native_errors.vala", r"""
+            public errordomain AuditError { BAD = 7 }
+            extern int read_native (int value) throws AuditError;
+            extern int check_vala_error ();
+            public int parse_value (int value) throws AuditError { return read_native (value); }
+            int main () {
+                if (check_vala_error () != 42) return 1;
+                try { parse_value (3); return 2; }
+                catch (AuditError error) { return error.message == "native error" ? 42 : 3; }
+            }
+        """)
+        c_flags = shlex.split(run("pkg-config", "--cflags", "glib-2.0").stdout)
+        native_obj = directory / "error_bridge.o"
+        expect(run("cc", "-c", *c_flags, "-o", native_obj, native))
+        expect(run(CFABRIC, "-o", exe, native_source, native_obj))
+        expect(run(exe), code=42)
+
+    valac = shutil.which("valac")
+    if valac and run(valac, "--version").stdout.strip() == "Vala 0.56.19":
+        generated = directory / "upstream_errors"
+        generated.mkdir()
+        oracle = run(valac, "-C", "-d", generated, source)
+        assert oracle.returncode == 0, oracle.stderr
+        if hosted:
+            exe = generated / "upstream_program"
+            oracle = run(valac, "-o", exe, source, cwd=generated)
+            assert oracle.returncode == 0, oracle.stderr
+            expect(run(exe), code=42)
+        stock = fixture(directory, "stock_error.vala", f"""
+            int main () {{
+                try {{ var dir = GLib.Dir.open ("{directory / 'missing'}"); return 1; }}
+                catch (GLib.FileError.NOENT error) {{ return 42; }}
+                catch {{ return 2; }}
+            }}
+        """)
+        expect(run(CFABRIC, "--pkg", "glib-2.0", stock), code=42)
+        if run("pkg-config", "--exists", "gio-2.0").returncode == 0:
+            gio = fixture(directory, "gio_error.vala", f"""
+                int main () {{
+                    var file = GLib.File.new_for_path ("{directory / 'missing'}");
+                    try {{ var input = file.read (); return 1; }}
+                    catch (GLib.IOError.NOT_FOUND error) {{ return 42; }}
+                    catch {{ return 2; }}
+                }}
+            """)
+            expect(run(CFABRIC, "--pkg", "gio-2.0", gio), code=42)
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     if enabled.returncode and "disabled at build time" in enabled.stderr:
@@ -1510,6 +1688,7 @@ def main():
         directory = Path(tmp)
         hosted = platform.machine() in ("arm64", "aarch64")
         test_source_semantics(directory, hosted)
+        test_errors(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"

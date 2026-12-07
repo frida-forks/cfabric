@@ -13,6 +13,7 @@ enum {
 
 static void skip_lambda_expression(VParser *p);
 static uint32_t closing_paren(const VUnit *unit, uint32_t open);
+static void skip_member(VParser *p);
 
 static bool enclosed_by(CfStr child, CfStr parent) {
     return !parent.len || (child.len >= parent.len && !memcmp(child.ptr, parent.ptr, parent.len) &&
@@ -103,7 +104,8 @@ int vala_find_record(const VParser *p, CfStr space, CfStr name) {
         } else if (in_namespace(p, record->space)) {
             ambiguous |= found >= 0;
             found = i;
-        } else if (cf_str_eq(name, CF_STR_LIT("Object")) && cf_str_eq(record->space, CF_STR_LIT("GLib"))) {
+        } else if (i == p->unit->error_record ||
+                   (cf_str_eq(name, CF_STR_LIT("Object")) && cf_str_eq(record->space, CF_STR_LIT("GLib")))) {
             implicit = i;
         }
     }
@@ -213,6 +215,8 @@ static uint16_t builtin_type(CfStr name, CfStr space) {
         {"string", V_STRING}, {"pid_t", TY_I32}, {"uid_t", TY_U32},
         {"gid_t", TY_U32}, {"mode_t", TY_U32},
     };
+    if ((!space.len || cf_str_eq(space, CF_STR_LIT("GLib"))) &&
+        cf_str_eq(name, CF_STR_LIT("Quark")) && vala_has_glib()) return TY_U32;
     if (space.len && !cf_str_eq(space, CF_STR_LIT("GLib")) && !cf_str_eq(space, CF_STR_LIT("Posix")))
         return UINT16_MAX;
     for (size_t i = 0; i < sizeof(types) / sizeof(*types); i++)
@@ -418,6 +422,20 @@ static void check_type_access(VParser *p, VType type, uint16_t mods, enum VAcces
                description, CF_STR_FMT(name));
 }
 
+static void declare_throws(VParser *p, uint16_t mods, enum VAccess fallback,
+                           uint32_t *first, uint32_t *count) {
+    if (!vala_take_word(p, CF_STR_LIT("throws"))) return;
+    if (vala_posix_profile() && !p->binding_source)
+        cf_die(vala_line(p), "Vala: throws is not supported in the POSIX profile");
+    *first = (uint32_t)p->unit->error_count;
+    do {
+        VErrorSpec spec = vala_error_spec(p);
+        check_type_access(p, VT(TY_STRUCT_BASE + spec.domain), mods, fallback, p->record, "error");
+        vala_add_error_spec(p, spec);
+        ++*count;
+    } while (vala_take(p, ','));
+}
+
 static void skip_block(VParser *p) {
     vala_expect(p, '{', "'{'");
     unsigned nesting = 1;
@@ -487,7 +505,7 @@ static bool native_delegate(VParser *p, VType type) {
 static void define_function(VParser *p, CfStr name, VType result, uint16_t mods, bool ctor,
                             VAttributes attr, uint16_t implemented_interface) {
     VRecord *record = p->record == V_NO_RECORD ? NULL : &p->unit->records[p->record];
-    bool external = (mods & MOD_EXTERN) || p->binding_source || (record && record->foreign);
+    bool external = (mods & MOD_EXTERN) || p->binding_source || (record && record->foreign && !record->error_type);
     if (p->binding_source) mods &= ~(MOD_VIRTUAL | MOD_ABSTRACT | MOD_OVERRIDE);
     if ((mods & MOD_PROTECTED) && (!record || !record->is_class))
         cf_die(vala_line(p), "Vala: protected methods require a class or interface");
@@ -600,6 +618,9 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         } while (vala_take(p, ','));
         vala_expect(p, ')', "')'");
     }
+    declare_throws(p, mods, fallback, &fn->errors, &fn->error_count);
+    if (fn->error_count && cf_str_eq(name, CF_STR_LIT("~")))
+        cf_die(vala_line(p), "Vala: destructors cannot declare thrown errors");
     fn->requires = skip_contracts(p, CF_STR_LIT("requires"));
     fn->ensures = skip_contracts(p, CF_STR_LIT("ensures"));
     if (fn->requires || fn->ensures) {
@@ -615,6 +636,10 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     if (result.array) {
         if (abi_count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
         types[abi_count++] = vala_abi_type(VP(TY_I32));
+    }
+    if (fn->error_count) {
+        if (abi_count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
+        types[abi_count++] = (CType){.base = TY_VOID, .ptr_depth = 2};
     }
     if (external) {
         char cname[CF_IDENT_SIZE];
@@ -639,6 +664,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     fn->core = (uint16_t)g_cf.core_count++;
     fn->entry = !ctor && !fn->receiver && cf_str_eq(name, CF_STR_LIT("main"));
     if (fn->entry) {
+        if (fn->error_count) cf_die(vala_line(p), "Vala: main cannot throw errors");
         if (mods & MOD_INLINE) cf_die(vala_line(p), "Vala: main cannot be inline");
         if (g_cf.main_core_id >= 0) cf_die(vala_line(p), "Vala: multiple entry points");
         if (!vala_types_equal(result, VT(TY_VOID)) && !vala_types_equal(result, VT(TY_I32)))
@@ -922,16 +948,20 @@ static void declare_delegate(VParser *p, bool predeclare, VAttributes attr, uint
             } while (vala_take(p, ','));
             vala_expect(p, ')', "')'");
         }
+        declare_throws(p, mods, delegate->access, &delegate->errors, &delegate->error_count);
+        if (delegate->error_count && delegate->count + !delegate->no_target == MAX_CALL_ARGS)
+            cf_die(vala_line(p), "Vala: too many delegate parameters");
     }
     vala_expect(p, ';', "';' after delegate");
 }
 
 static void declare_enum_members(VParser *p, const VRecord *record) {
     vala_expect(p, '{', "'{' after enum");
-    VType type = {.base = TY_STRUCT_BASE + p->record, .enum_kind = record->enum_kind};
+    VType type = record->error_type ? VT(TY_I32) :
+        (VType){.base = TY_STRUCT_BASE + p->record, .enum_kind = record->enum_kind};
     int64_t next = 0;
     unsigned flag = 0;
-    while (vala_kind(p) != '}') {
+    while (vala_kind(p) != '}' && !(record->error_type && vala_kind(p) == ';')) {
         VAttributes attr = p->binding_source ? vala_attributes(p) : (VAttributes){0};
         CfStr name = vala_name(p);
         if (vala_find_constant(p, p->space, p->record, name))
@@ -940,7 +970,7 @@ static void declare_enum_members(VParser *p, const VRecord *record) {
         CfStr native_enum = {0};
         if (vala_take(p, '=')) {
             bits = vala_constant_expression(p, vala_enum_integer(type)).bits;
-        } else if (p->binding_source) {
+        } else if (p->binding_source && (!record->error_type || record->type_function)) {
             native_enum = attr.cname.len ? attr.cname : name;
         } else if (type.enum_kind == 2) {
             if (flag == 32) cf_die(vala_line(p), "Vala: too many implicit flag values");
@@ -958,6 +988,21 @@ static void declare_enum_members(VParser *p, const VRecord *record) {
             .value = {.type = type, .bits = bits},
         };
         if (!vala_take(p, ',')) break;
+    }
+    if (record->error_type && vala_take(p, ';')) {
+        while (vala_kind(p) != '}') {
+            if (p->binding_source) {
+                skip_member(p);
+                continue;
+            }
+            VAttributes attr = vala_attributes(p);
+            uint16_t mods = modifiers(p);
+            if (!(mods & MOD_STATIC))
+                cf_die(vala_line(p), "Vala: error domains only support static methods");
+            VType result = vala_type(p, true);
+            CfStr name = vala_name(p);
+            define_function(p, name, result, mods, false, attr, 0);
+        }
     }
     vala_expect(p, '}', "'}' after enumerators");
 }
@@ -1092,7 +1137,8 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
 
 static bool record_keyword(VParser *p) {
     return vala_at_word(p, CF_STR_LIT("class")) || vala_at_word(p, CF_STR_LIT("struct")) ||
-           vala_at_word(p, CF_STR_LIT("interface")) || vala_at_word(p, CF_STR_LIT("enum"));
+           vala_at_word(p, CF_STR_LIT("interface")) || vala_at_word(p, CF_STR_LIT("enum")) ||
+           vala_at_word(p, CF_STR_LIT("errordomain"));
 }
 
 static CfStr member_namespace(VParser *p, VRecord *record) {
@@ -1213,7 +1259,7 @@ static void define_record(VParser *p, uint16_t id) {
     p->record = id;
     p->pos = record->members;
     record->first_field = (uint32_t)p->unit->field_count;
-    if (record->enum_kind) declare_enum_members(p, record);
+    if (record->enum_kind || record->error_type) declare_enum_members(p, record);
     else record_members(p, record, false);
     p->record = enclosing;
 }
@@ -1222,8 +1268,9 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
     bool class_type = vala_take_word(p, CF_STR_LIT("class"));
     bool interface = !class_type && vala_take_word(p, CF_STR_LIT("interface"));
     bool enum_type = !class_type && !interface && vala_take_word(p, CF_STR_LIT("enum"));
+    bool error_type = !class_type && !interface && !enum_type && vala_take_word(p, CF_STR_LIT("errordomain"));
     if (attr.flags && !enum_type) cf_die(vala_line(p), "Vala: Flags attribute requires an enum");
-    if (!class_type && !interface && !enum_type && !vala_take_word(p, CF_STR_LIT("struct"))) return false;
+    if (!class_type && !interface && !enum_type && !error_type && !vala_take_word(p, CF_STR_LIT("struct"))) return false;
     CfStr name = vala_name(p);
     uint16_t enclosing = p->record;
     if (!predeclare) {
@@ -1269,9 +1316,10 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
         .floating = attr.floating,
     };
     if (attr.lower_case_cprefix.len && !enum_type) record->cprefix = attr.lower_case_cprefix;
+    if (error_type) vala_error_domain(p, record, attr);
     if (p->binding_source) vala_binding_record(p, record, attr);
     skip_record_header(p);
-    if (enum_type) {
+    if (enum_type || error_type) {
         skip_block(p);
     } else {
         p->record = id;
@@ -1737,6 +1785,13 @@ static bool declaration(VParser *p) {
     return true;
 }
 
+struct VTry {
+    const VTry *parent;
+    uint32_t handler, finally_body, catches, catch_count;
+    uint16_t locals;
+    VExpr error;
+};
+
 static bool statement(VParser *p);
 
 static bool scoped_statement(VParser *p) {
@@ -1761,6 +1816,181 @@ static bool block_body(VParser *p) {
 static bool block(VParser *p) {
     vala_expect(p, '{', "'{'");
     return block_body(p);
+}
+
+void vala_check_error_effect(VParser *p, VErrorSpec effect) {
+    if (vala_posix_profile()) cf_die(vala_line(p), "Vala: throwing calls are not supported in the POSIX profile");
+    for (const VTry *scope = p->error_scope; scope && (!p->inside_finally || scope != p->finally_boundary);
+         scope = scope->parent) {
+        if (scope->catch_count && vala_error_covered(p, scope->catches, scope->catch_count, effect))
+            return;
+    }
+    if (p->inside_finally) cf_die(vala_line(p), "Vala: jump out of finally block is not permitted");
+    if (!p->function) cf_die(vala_line(p), "Vala: throwing operations require a function body");
+    if (p->function->error_count &&
+        vala_error_covered(p, p->function->errors, p->function->error_count, effect)) return;
+    CfStr name = p->unit->records[effect.domain].name;
+    int line = vala_line(p);
+    fprintf(stderr, "cfabric: line %d: warning: Vala: unhandled error '%.*s'\n", line, CF_STR_FMT(name));
+}
+
+static void emit_finally(VParser *p, const VTry *scope) {
+    if (!scope->finally_body) return;
+    uint32_t position = p->pos;
+    uint16_t locals = p->local_count;
+    size_t hidden = locals - scope->locals;
+    VUnit *u = p->unit;
+    size_t saved = u->saved_local_count;
+    if (hidden) {
+        u->saved_locals = vala_grow(u->saved_locals, &u->saved_local_capacity,
+                                    sizeof(*u->saved_locals), saved + hidden);
+        memcpy(u->saved_locals + saved, p->locals + scope->locals, hidden * sizeof(*u->saved_locals));
+        u->saved_local_count += hidden;
+    }
+    const VLoop *loop = p->loop;
+    const VTry *active = p->error_scope, *boundary = p->finally_boundary;
+    bool inside = p->inside_finally;
+    p->pos = scope->finally_body;
+    p->local_count = scope->locals;
+    p->loop = NULL;
+    p->error_scope = p->finally_boundary = scope->parent;
+    p->inside_finally = true;
+    scoped_statement(p);
+    if (hidden) memcpy(p->locals + scope->locals, u->saved_locals + saved, hidden * sizeof(*u->saved_locals));
+    u->saved_local_count = saved;
+    p->local_count = locals;
+    p->loop = loop;
+    p->error_scope = active;
+    p->finally_boundary = boundary;
+    p->inside_finally = inside;
+    p->pos = position;
+}
+
+static void unwind_locals(VParser *p, const VTry *stop, uint16_t first) {
+    uint16_t locals = p->local_count;
+    for (const VTry *scope = p->error_scope; scope != stop; scope = scope->parent) {
+        release_locals(p, scope->locals);
+        emit_finally(p, scope);
+        p->local_count = scope->locals;
+    }
+    release_locals(p, first);
+    p->local_count = locals;
+}
+
+void vala_raise(VParser *p, VExpr error) {
+    for (const VTemporary *temporary = p->temporaries; temporary; temporary = temporary->parent)
+        vala_discard(p, *temporary->value);
+    const VTry *scope = p->error_scope;
+    if (scope && (!p->inside_finally || scope != p->finally_boundary)) {
+        vala_node(p, OP_FFLOP_WR, 0, 0, error.wire, V_NONE, V_NONE, scope->error.wire);
+        release_locals(p, scope->locals);
+        vala_branch(p, OP_JMP, V_NONE, scope->handler);
+    } else {
+        /* Runtime libraries can violate their declared error set. Keep a
+         * failing call inside finally from escaping past its own boundary. */
+        if (p->inside_finally) {
+            vala_discard(p, error);
+            const VBinding abort_call = {.path = "abort", .symbol = "abort", .result = VT(TY_VOID)};
+            vala_call_binding(p, &abort_call, NULL, 0);
+            return;
+        }
+        vala_propagate_error(p, error);
+        uint16_t locals = p->local_count;
+        if (p->constructor_object) {
+            release_locals(p, 0);
+            p->local_count = 0;
+            VExpr instance = vala_value(p->function->result, p->self);
+            instance.owned_reference = true;
+            vala_discard(p, instance);
+        }
+        vala_failed_precondition(p);
+        p->local_count = locals;
+    }
+}
+
+static VErrorSpec catch_spec(VParser *p, CfStr *name) {
+    if (!vala_take(p, '(')) return (VErrorSpec){.domain = p->unit->error_record};
+    VErrorSpec spec = vala_error_spec(p);
+    *name = vala_name(p);
+    vala_expect(p, ')', "')' after catch declaration");
+    return spec;
+}
+
+static void scan_try_handlers(VParser *p, VTry *scope) {
+    uint32_t start = p->pos;
+    scope->catches = (uint32_t)p->unit->error_count;
+    skip_block(p);
+    while (vala_take_word(p, CF_STR_LIT("catch"))) {
+        CfStr ignored = {0};
+        VErrorSpec spec = catch_spec(p, &ignored);
+        if (spec.code.len) (void)vala_error_code(p, spec);
+        if (scope->catch_count && vala_error_covered(p, scope->catches, scope->catch_count, spec))
+            cf_die(vala_line(p), "Vala: unreachable catch clause");
+        vala_add_error_spec(p, spec);
+        scope->catch_count++;
+        skip_block(p);
+    }
+    if (vala_take_word(p, CF_STR_LIT("finally"))) scope->finally_body = p->pos;
+    else if (!scope->catch_count) cf_die(vala_line(p), "Vala: try requires catch or finally");
+    p->pos = start;
+}
+
+static bool try_statement(VParser *p) {
+    if (vala_posix_profile()) cf_die(vala_line(p), "Vala: try is not supported in the POSIX profile");
+    uint32_t dispatch = cf_new_label(vala_line(p)), escape = cf_new_label(vala_line(p));
+    uint32_t normal = cf_new_label(vala_line(p));
+    VTry scope = {.parent = p->error_scope, .locals = p->local_count, .handler = dispatch,
+                  .error = {.type = vala_error_type(p), .place = V_SLOT, .wire = vala_slot(p, vala_error_type(p))}};
+    scan_try_handlers(p, &scope);
+    p->error_scope = &scope;
+    bool flows = scoped_statement(p);
+    if (flows) vala_branch(p, OP_JMP, V_NONE, normal);
+    vala_branch(p, OP_LABEL, V_NONE, dispatch);
+
+    scope.handler = escape;
+    uint32_t caught = scope.catch_count;
+    scope.catch_count = 0;
+    for (uint32_t i = 0; i < caught; i++) {
+        vala_take_word(p, CF_STR_LIT("catch"));
+        CfStr name = {0};
+        VErrorSpec spec = catch_spec(p, &name);
+        uint32_t next = cf_new_label(vala_line(p));
+        VExpr error = vala_rvalue(p, scope.error);
+        if (spec.domain != p->unit->error_record)
+            vala_branch(p, OP_BRZ, vala_error_matches(p, error, spec), next);
+
+        error.type = VT(TY_STRUCT_BASE + spec.domain);
+        error.owned_reference = true;
+        if (name.len) {
+            VExpr target = {.type = error.type, .place = V_SLOT, .wire = vala_slot(p, error.type)};
+            vala_assign(p, target, error, true);
+            local(p, name, target, true);
+        } else {
+            vala_discard(p, error);
+        }
+        if (scoped_statement(p)) {
+            release_locals(p, scope.locals);
+            vala_branch(p, OP_JMP, V_NONE, normal);
+            flows = true;
+        }
+        p->local_count = scope.locals;
+        vala_branch(p, OP_LABEL, V_NONE, next);
+    }
+    if (scope.finally_body) {
+        vala_take_word(p, CF_STR_LIT("finally"));
+        skip_block(p);
+    }
+
+    p->error_scope = scope.parent;
+    vala_branch(p, OP_LABEL, V_NONE, escape);
+    VExpr error = vala_rvalue(p, scope.error);
+    error.owned_reference = true;
+    emit_finally(p, &scope);
+    vala_raise(p, error);
+
+    vala_branch(p, OP_LABEL, V_NONE, normal);
+    if (flows) emit_finally(p, &scope);
+    return flows;
 }
 
 static uint16_t condition(VParser *p) {
@@ -1897,7 +2127,8 @@ static void expression_list(VParser *p, int end) {
 }
 
 static void loop_body(VParser *p, uint32_t next, uint32_t end) {
-    VLoop loop = {.parent = p->loop, .locals = p->local_count, .next = next, .end = end};
+    VLoop loop = {.parent = p->loop, .error_scope = p->error_scope,
+                  .locals = p->local_count, .next = next, .end = end};
     p->loop = &loop;
     scoped_statement(p);
     p->loop = loop.parent;
@@ -2063,7 +2294,7 @@ static void emit_return(VParser *p, VExpr value) {
     }
     if (p->function->entry && vala_types_equal(type, VT(TY_VOID)))
         value = vala_value(VT(TY_I32), vala_int(p, 0));
-    release_locals(p, 0);
+    unwind_locals(p, NULL, 0);
     vala_node(p, OP_RET, vala_flags(value.type), 0, value.wire, V_NONE, V_NONE, 0);
 }
 
@@ -2097,7 +2328,7 @@ static bool switch_statement(VParser *p) {
     bool reaches_end = false;
     uint32_t dispatch = cf_new_label(vala_line(p)), end = cf_new_label(vala_line(p));
     uint32_t fallback = end, cases = UINT32_MAX;
-    VLoop scope = {.parent = p->loop, .locals = p->local_count, .next = UINT32_MAX,
+    VLoop scope = {.parent = p->loop, .error_scope = p->error_scope, .locals = p->local_count, .next = UINT32_MAX,
                    .end = end, .has_break = &reaches_end};
     p->loop = &scope;
     vala_branch(p, OP_JMP, V_NONE, dispatch);
@@ -2227,7 +2458,22 @@ static bool statement_inner(VParser *p) {
     if (vala_take(p, ';')) return true;
     if (vala_take_word(p, CF_STR_LIT("lock"))) return lock_statement(p, true);
     if (vala_take_word(p, CF_STR_LIT("unlock"))) return lock_statement(p, false);
+    if (vala_take_word(p, CF_STR_LIT("try"))) return try_statement(p);
+    if (vala_take_word(p, CF_STR_LIT("throw"))) {
+        if (vala_posix_profile()) cf_die(vala_line(p), "Vala: throw is not supported in the POSIX profile");
+        VExpr error = vala_expr(p);
+        if (!vala_is_error(p, error.type)) cf_die(vala_line(p), "Vala: throw requires an error");
+        VErrorSpec effect = {.domain = error.type.base - TY_STRUCT_BASE};
+        if (error.error_code) effect.code = p->unit->constants[error.error_code - 1].name;
+        vala_check_error_effect(p, effect);
+        vala_expect(p, ';', "';' after throw");
+        error = vala_own(p, error);
+        if (error.type.nullable) vala_abort_unless(p, error.wire);
+        vala_raise(p, error);
+        return false;
+    }
     if (vala_take_word(p, CF_STR_LIT("return"))) {
+        if (p->inside_finally) cf_die(vala_line(p), "Vala: jump out of finally block is not permitted");
         VType type = p->function->result;
         VExpr value = type.array && vala_take(p, '{') ? array_initializer(p, type) :
                       vala_kind(p) == ';' ? vala_value(VT(TY_VOID), V_NONE) : vala_expected_expr(p, type);
@@ -2284,10 +2530,11 @@ static bool statement_inner(VParser *p) {
     if (stop || vala_take_word(p, CF_STR_LIT("continue"))) {
         const VLoop *scope = p->loop;
         while (scope && !stop && scope->next == UINT32_MAX) scope = scope->parent;
-        if (!scope) cf_die(vala_line(p), "Vala: loop control outside a loop or switch");
+        if (!scope) cf_die(vala_line(p), p->inside_finally ?
+            "Vala: jump out of finally block is not permitted" : "Vala: loop control outside a loop or switch");
         vala_expect(p, ';', "';' after loop control");
         if (stop && scope->has_break) *scope->has_break = true;
-        release_locals(p, scope->locals);
+        unwind_locals(p, scope->error_scope, scope->locals);
         vala_branch(p, OP_JMP, V_NONE, stop ? scope->end : scope->next);
         return false;
     }
@@ -2309,6 +2556,9 @@ static VExpr parameter(VParser *p, VType type) {
 
 static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
     p->function = fn;
+    p->error_scope = p->finally_boundary = NULL;
+    p->temporaries = NULL;
+    p->inside_finally = p->constructor_object = false;
     p->space = fn->space;
     p->record = fn->record;
     p->specialization = fn->specialization;
@@ -2347,7 +2597,9 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
               (vala_delegate_has_target(p, value.type) && !value.type.unowned));
     }
     if (fn->result.array) result = parameter(p, VP(TY_I32));
+    VType error_pointer = {.base = TY_VOID, .stars = 2};
     uint16_t context = fn->closure_context ? vala_read_parameter(p, VP(TY_VOID)) : V_NONE;
+    p->error_out = fn->error_count ? vala_read_parameter(p, error_pointer) : V_NONE;
     p->self = fn->receiver ? vala_rvalue(p, self).wire : V_NONE;
     p->result = result.place == V_SLOT ? vala_rvalue(p, result).wire : V_NONE;
     for (uint8_t i = 0; i < fn->count; i++) {
@@ -2442,6 +2694,7 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
     } else if (fn->ctor && vala_is_class(p, VT(TY_STRUCT_BASE + fn->record))) {
         vala_expect(p, '{', "'{'");
         vala_chain_constructor(p);
+        p->constructor_object = true;
         flows = block_body(p);
     } else {
         flows = block(p);
@@ -2550,13 +2803,15 @@ VExpr vala_lambda(VParser *p, VType type) {
         }
     }
     if (u->function_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
-    uint16_t core = vala_native_core(p, "lambda", delegate->count + (boxes != 0));
+    uint16_t core = vala_native_core(p, "lambda", delegate->count + (boxes != 0) + (delegate->error_count != 0));
     IPCore *native = &g_cf.cores[core];
     native->ret_type = vala_abi_type(delegate->result);
     for (uint8_t i = 0; i < delegate->count; i++)
         g_cf.param_types[native->param_offset + i] = vala_abi_type(p->unit->params[params + i].type);
+    if (delegate->error_count)
+        g_cf.param_types[native->param_offset + native->num_params - 1] = (CType){.base = TY_VOID, .ptr_depth = 2};
     u->functions[u->function_count++] = (VFunction){
-        .name = CF_STR_LIT("<lambda>"), .space = p->space, .record = V_NO_RECORD,
+        .name = CF_STR_LIT("<lambda>"), .errors = delegate->errors, .error_count = delegate->error_count, .space = p->space, .record = V_NO_RECORD,
         .result = delegate->result, .core = core, .params = params,
         .count = delegate->count, .body = body, .expression_body = expression_body,
         .captures = first, .capture_count = (uint16_t)(u->capture_count - first),
@@ -2661,6 +2916,10 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, CfStr signal) {
 static void lower_signal_closure(VParser *p, VSignalClosure closure) {
     VFunction function = {.result = VT(TY_VOID), .record = V_NO_RECORD};
     p->function = &function;
+    p->error_scope = p->finally_boundary = NULL;
+    p->temporaries = NULL;
+    p->inside_finally = p->constructor_object = false;
+    p->error_out = V_NONE;
     p->space = closure.space;
     p->record = closure.record;
     p->specialization = 0;
@@ -2845,6 +3104,7 @@ static void compile_sources(const char *source, const char *const *paths, int co
     unit.param_count = unit.field_count = unit.function_count = unit.record_count = unit.import_count = 0;
     unit.interface_count = 0;
     unit.constant_count = 0;
+    unit.error_count = unit.saved_local_count = 0;
     unit.case_count = 0;
     unit.contract_guard_count = 0;
     unit.contract_call_count = 0;
@@ -2886,6 +3146,7 @@ static void compile_sources(const char *source, const char *const *paths, int co
     vala_project_bindings(&unit, source_end);
     VParser p = {.unit = &unit, .record = V_NO_RECORD, .self = V_NONE};
     vala_import_gobject(&p);
+    vala_import_error(&p);
     uint16_t builtin_records = unit.record_count;
     parse_sources(&p, source_end, true);
     for (size_t i = 0; i < unit.import_count; i++) {
@@ -2898,6 +3159,8 @@ static void compile_sources(const char *source, const char *const *paths, int co
     /* Keep a valid source position while emitting helpers outside declarations. */
     p.pos = 0;
     define_nested_records(&p);
+    for (size_t i = 0; i < unit.error_count; i++)
+        if (unit.error_specs[i].code.len) (void)vala_error_code(&p, unit.error_specs[i]);
     if (g_cf.cli_flags & CLI_CHECKED_VIEWS) {
         if (unit.record_count != builtin_records || unit.generic_count)
             cf_die(0, "Vala: --checked-views supports top-level functions without classes or generics");
@@ -2927,6 +3190,7 @@ static void compile_sources(const char *source, const char *const *paths, int co
     prepare_defaults(&p);
     vala_prepare_gtypes(&p);
     prepare_contract_dispatch(&p);
+    vala_prepare_error_domains(&p);
     int64_t parsed = cf_now_ns();
     vala_emit_gtypes(&p);
     vala_emit_static_fields(&p);
@@ -2943,6 +3207,7 @@ static void compile_sources(const char *source, const char *const *paths, int co
     }
     check_constructor_chains(&p);
     check_contract_calls(&p);
+    vala_emit_error_domains(&p);
     vala_emit_reference_helpers(&p);
     vala_emit_dispatch_tables(&p);
     cf_codegen(start, parsed, cf_now_ns());

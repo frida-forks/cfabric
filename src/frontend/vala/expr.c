@@ -24,9 +24,17 @@ static VExpr hold_reference(VParser *p, VExpr value) {
     return value;
 }
 
+static void track_temporary(VParser *p, VTemporary *temporary, const VExpr *value) {
+    *temporary = (VTemporary){p->temporaries, value};
+    if (value->owned_reference) p->temporaries = temporary;
+}
+
 static uint8_t typed_arguments(VParser *p, VExpr *args, uint8_t count, uint32_t params, uint8_t expected) {
     vala_expect(p, '(', "'('");
     if (vala_take(p, ')')) return count;
+    const VTemporary *outer = p->temporaries;
+    VTemporary temporaries[MAX_CALL_ARGS];
+    for (uint8_t i = 0; i < count; i++) track_temporary(p, &temporaries[i], &args[i]);
     do {
         if (count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many call arguments");
         enum VParamMode mode = vala_arg_mode(p);
@@ -35,8 +43,11 @@ static uint8_t typed_arguments(VParser *p, VExpr *args, uint8_t count, uint32_t 
         if (mode == V_REF) vala_note_assignment(p, value, V_ASSIGN_READ);
         args[count] = mode == V_IN ? hold_reference(p, value) : address_of(p, value);
         if (mode == V_OUT) args[count].assignment_local = value.assignment_local;
-        args[count++].argument_mode = mode;
+        args[count].argument_mode = mode;
+        track_temporary(p, &temporaries[count], &args[count]);
+        count++;
     } while (vala_take(p, ','));
+    p->temporaries = outer;
     vala_expect(p, ')', "')'");
     return count;
 }
@@ -52,7 +63,10 @@ static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
         !(receiver.place == V_VALUE && receiver.wire == p->self))
         receiver = hold_reference(p, receiver);
     VExpr args[MAX_CALL_ARGS];
+    VTemporary temporary;
+    track_temporary(p, &temporary, &receiver);
     uint8_t count = typed_arguments(p, args, 0, function->params, function->count);
+    p->temporaries = temporary.parent;
     return vala_call_function(p, function, receiver, args, count);
 }
 
@@ -81,6 +95,8 @@ void vala_chain_constructor(VParser *p) {
     p->self = V_NONE;
     if (gobject && next == '(' && vala_take_word(p, CF_STR_LIT("Object"))) {
         VObjectArgument properties[MAX_CALL_ARGS];
+        VTemporary temporaries[MAX_CALL_ARGS];
+        const VTemporary *outer = p->temporaries;
         uint8_t count = 0;
         vala_expect(p, '(', "'('");
         if (!vala_take(p, ')')) {
@@ -91,10 +107,13 @@ void vala_chain_constructor(VParser *p) {
                     if (cf_str_eq(properties[i].name, name))
                         cf_die(vala_line(p), "Vala: duplicate construction property '%.*s'", CF_STR_FMT(name));
                 vala_expect(p, ':', "':' after construction property");
-                properties[count++] = (VObjectArgument){name, hold_reference(p, vala_expr(p))};
+                properties[count] = (VObjectArgument){name, hold_reference(p, vala_expr(p))};
+                track_temporary(p, &temporaries[count], &properties[count].value);
+                count++;
             } while (vala_take(p, ','));
             vala_expect(p, ')', "')' after construction properties");
         }
+        p->temporaries = outer;
         vala_expect(p, ';', "';' after Object construction");
         p->self = vala_new_gobject_with(p, type, receiver, properties, count).wire;
         return;
@@ -238,11 +257,33 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     if (!vala_is_struct(p, type) && !vala_is_class(p, type))
         cf_die(vala_line(p), "Vala: member access requires a struct or class");
     uint16_t record = type.base - TY_STRUCT_BASE;
+    if (vala_is_error(p, type) && vala_kind(p) != '(')
+        return vala_error_field(p, receiver, name);
+    if (vala_is_error(p, type) && cf_str_eq(name, CF_STR_LIT("copy"))) {
+        vala_expect(p, '(', "'('");
+        vala_expect(p, ')', "')'");
+        return vala_own(p, receiver);
+    }
+    if (vala_is_error(p, type) && cf_str_eq(name, CF_STR_LIT("matches"))) {
+        VExpr error = hold_reference(p, receiver);
+        VExpr args[MAX_CALL_ARGS] = {error};
+        uint8_t count = arguments(p, args, 1);
+        if (count != 3) cf_die(vala_line(p), "Vala: matches expects an error domain and code");
+        const VBinding match = {.path = "error matches", .symbol = "g_error_matches", .result = VT(TY_BOOL),
+                                .params = {VP(TY_VOID), VT(TY_U32), VT(TY_I32)}, .count = 3, .flags = V_BIND_GLIB};
+        args[0] = vala_value(VP(TY_VOID), error.wire);
+        VExpr result = vala_call_binding(p, &match, args, count);
+        vala_discard(p, error);
+        return result;
+    }
     if (p->unit->records[record].collection && vala_kind(p) == '(') {
         VExpr storage = receiver;
         receiver = hold_reference(p, receiver);
         VExpr args[MAX_CALL_ARGS];
+        VTemporary temporary;
+        track_temporary(p, &temporary, &receiver);
         uint8_t count = arguments(p, args, 0);
+        p->temporaries = temporary.parent;
         return vala_collection_method(p, storage, receiver, name, args, count);
     }
     if (vala_is_foreign(p, type) && vala_kind(p) == '.') {
@@ -408,6 +449,12 @@ static VExpr builtin_name(VParser *p, CfStr first) {
         if (!function && prefix.len) {
             int record = vala_find_record(p, vala_parent_namespace(prefix), previous);
             if (record >= 0) {
+                const VRecord *type = &p->unit->records[record];
+                if (type->error_type && type->binding_source && cf_str_eq(part, CF_STR_LIT("quark"))) {
+                    vala_expect(p, '(', "'('");
+                    vala_expect(p, ')', "')'");
+                    return vala_error_quark(p, (uint16_t)record);
+                }
                 function = vala_function(p, (uint16_t)record, global, part, false);
                 if (!function && !p->unit->records[record].is_class && !p->unit->records[record].enum_kind)
                     return construct(p, (uint16_t)record, part);
@@ -473,6 +520,8 @@ static VExpr string_template(VParser *p) {
     char format[4096];
     size_t length = 0;
     VExpr args[MAX_CALL_ARGS];
+    VTemporary temporaries[MAX_CALL_ARGS];
+    const VTemporary *outer = p->temporaries;
     uint8_t count = 1;
     while (!vala_take(p, V_TEMPLATE_END)) {
         if (vala_kind(p) == V_TEXT) {
@@ -489,7 +538,9 @@ static VExpr string_template(VParser *p) {
             vala_expect(p, V_TEMPLATE_VALUE, "a template value");
             if (count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many template values");
             args[count] = hold_reference(p, vala_expr(p));
-            const char *specifier = template_format(p, &args[count++]);
+            const char *specifier = template_format(p, &args[count]);
+            track_temporary(p, &temporaries[count], &args[count]);
+            count++;
             size_t bytes = strlen(specifier);
             if (length + bytes >= sizeof(format)) cf_die(vala_line(p), "Vala: string template is too long");
             memcpy(format + length, specifier, bytes);
@@ -497,6 +548,7 @@ static VExpr string_template(VParser *p) {
             vala_expect(p, V_TEMPLATE_BOUNDARY, "end of template expression");
         }
     }
+    p->temporaries = outer;
     format[length] = '\0';
     args[0] = vala_value(VT(V_STRING), vala_node(p, OP_STR_ADDR, FLAG_PURE, 0,
                          V_NONE, V_NONE, V_NONE, (int32_t)cf_store_literal(format, length + 1)));
@@ -558,6 +610,11 @@ static VExpr primary(VParser *p) {
         if (vala_is_struct(p, type))
             cf_die(token.line, "Vala: call a struct constructor without 'new'");
         CfStr name = vala_take(p, '.') ? vala_name(p) : (CfStr){0};
+        if (vala_is_error(p, type)) {
+            VExpr args[MAX_CALL_ARGS];
+            uint8_t count = arguments(p, args, 0);
+            return vala_new_error(p, (VErrorSpec){.domain = type.base - TY_STRUCT_BASE}, name, args, count);
+        }
         return construct(p, (uint16_t)(type.base - TY_STRUCT_BASE), name);
     }
     if (vala_take_word(p, CF_STR_LIT("sizeof"))) {
@@ -714,7 +771,10 @@ static VExpr unary(VParser *p) {
             value = hold_reference(p, value);
             const VDelegate *delegate = &p->unit->delegates[value.type.base - V_DELEGATE_BASE];
             VExpr args[MAX_CALL_ARGS];
+            VTemporary temporary;
+            track_temporary(p, &temporary, &value);
             uint8_t count = typed_arguments(p, args, 0, delegate->params, delegate->count);
+            p->temporaries = temporary.parent;
             value = vala_call_delegate(p, value, args, count);
         } else if (vala_take(p, V_INC)) return update(p, value, false, true);
         else if (vala_take(p, V_DEC)) return update(p, value, true, true);
@@ -955,7 +1015,14 @@ static VExpr expression(VParser *p, int minimum) {
         if ((is || as) && minimum <= 10) {
             p->pos++;
             VType target = vala_type(p, true);
-            if (as) left = vala_safe_cast(p, left, target);
+            if (is && vala_is_error(p, left.type) && vala_is_error(p, target)) {
+                VErrorSpec spec = {.domain = target.base - TY_STRUCT_BASE};
+                if (vala_take(p, '.')) spec.code = vala_name(p);
+                left = vala_rvalue(p, left);
+                uint16_t match = vala_error_matches(p, left, spec);
+                vala_discard(p, left);
+                left = vala_value(VT(TY_BOOL), match);
+            } else if (as) left = vala_safe_cast(p, left, target);
             else {
                 uint16_t match = vala_type_test(p, left, target);
                 vala_discard(p, left);
@@ -1014,7 +1081,11 @@ static VExpr expression(VParser *p, int minimum) {
         } else {
             left = !p->constant_context && vala_types_equal(left.type, VT(V_STRING)) ? hold_reference(p, left) :
                    vala_rvalue(p, left);
-            left = binary(p, op, left, expression(p, priority + 1));
+            VTemporary temporary;
+            track_temporary(p, &temporary, &left);
+            VExpr right = expression(p, priority + 1);
+            p->temporaries = temporary.parent;
+            left = binary(p, op, left, right);
         }
     }
     p->depth--;

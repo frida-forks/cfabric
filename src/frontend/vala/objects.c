@@ -10,7 +10,7 @@ static bool same_signature(VParser *p, const VFunction *method, const VFunction 
         if (!vala_types_equal(a->type, b->type) || a->type.unowned != b->type.unowned || a->mode != b->mode)
             return false;
     }
-    return true;
+    return vala_errors_compatible(p, method->errors, method->error_count, base->errors, base->error_count);
 }
 
 static const VFunction *virtual_implementation(VParser *p, uint16_t record, uint16_t slot) {

@@ -23,8 +23,9 @@ bool vala_binding_package(const char *name) {
 void vala_binding_record(VParser *p, VRecord *record, VAttributes attr) {
     bool object = record->is_class && !record->compact &&
         (attr.type_id.len || cf_str_eq(attr.ref_function, CF_STR_LIT("g_object_ref")));
+    bool compact = record->is_class && record->compact && !record->error_type;
     record->gobject = object;
-    if (!object && !(record->enum_kind && attr.type_id.len)) return;
+    if (!object && !compact && !((record->enum_kind || record->error_type) && attr.type_id.len)) return;
     CfStr type_id = attr.type_id;
     for (size_t i = 0; i < type_id.len; i++) {
         if (type_id.ptr[i] != '(') continue;
@@ -32,12 +33,13 @@ void vala_binding_record(VParser *p, VRecord *record, VAttributes attr) {
         while (end && isspace((unsigned char)type_id.ptr[end - 1])) end--;
         vala_symbol(p, record->native_type_function, cf_str(type_id.ptr, end));
         record->type_function = record->native_type_function;
-        if (object && !record->cprefix.len && end >= 9 &&
+        if ((object || compact) && !record->cprefix.len && end >= 9 &&
             !memcmp(type_id.ptr + end - 9, "_get_type", 9))
             record->cprefix = cf_str(record->native_type_function, end - 8);
-        return;
+        if (!compact || record->cprefix.len) return;
+        break;
     }
-    if (!object) return;
+    if (!object && (!compact || record->cprefix.len)) return;
     char *symbol = record->native_type_function;
     CfStr prefix = record->cprefix.len ? record->cprefix : record->native_prefix;
     if (prefix.len + 2 * record->name.len + sizeof("_get_type") >= CF_IDENT_SIZE)
@@ -53,8 +55,12 @@ void vala_binding_record(VParser *p, VRecord *record, VAttributes attr) {
         symbol[n++] = '_';
         record->cprefix = cf_str(symbol, n);
     }
-    memcpy(symbol + n, "get_type", sizeof("get_type"));
-    record->type_function = symbol;
+    if (object) {
+        memcpy(symbol + n, "get_type", sizeof("get_type"));
+        record->type_function = symbol;
+    } else {
+        record->type_function = NULL;
+    }
 }
 
 static char *copy_text(const char *text) {
