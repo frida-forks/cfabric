@@ -33,6 +33,13 @@ jobs:
       - name: Build the x86-64 slice
         run: make x64
 
+      # The Vala async tests use the GLib and GIO bindings shipped with Vala.
+      - name: Install Vala test dependencies
+        run: |
+          brew install vala
+          valac --version
+          pkg-config --modversion gio-2.0
+
       - name: Full test suite
         run: |
           set -o pipefail
