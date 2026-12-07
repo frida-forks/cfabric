@@ -899,19 +899,31 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
                          (mods & ~(MOD_ACCESS | MOD_CLASS | MOD_NEW)) || vala_posix_profile()))
         cf_die(vala_line(p), "Vala: invalid class member declaration");
     if (vala_take_word(p, CF_STR_LIT("signal"))) {
-        if (!vala_take_word(p, CF_STR_LIT("void")))
-            cf_die(vala_line(p), "Vala: supported signals must return void");
-        if (!record->is_class || record->compact || (mods & (MOD_STATIC | MOD_CLASS)))
-            cf_die(vala_line(p), "Vala: signals require a non-compact instance type");
-        VNativeSignal signal = {.name = vala_name(p), .record = p->record,
-                                .params = (uint32_t)p->unit->param_count, .external = p->binding_source};
+        if (!record->is_class || record->compact || (mods & ~(MOD_ACCESS | MOD_VIRTUAL)))
+            cf_die(vala_line(p), "Vala: invalid modifier or owner for signal");
+        VType result = vala_type(p, true);
+        if (result.array || result.boxed_value || result.unowned ||
+            vala_is_struct(p, result) || vala_is_delegate(result))
+            cf_die(vala_line(p), "Vala: unsupported signal result");
+        VNativeSignal signal = {
+            .name = vala_name(p), .record = p->record, .result = result,
+            .params = (uint32_t)p->unit->param_count, .external = p->binding_source,
+            .private = !p->binding_source && !(mods & (MOD_PUBLIC | MOD_PROTECTED | MOD_INTERNAL)),
+            .protected = (mods & MOD_PROTECTED) != 0,
+            .flags = (attr.signal_run ? attr.signal_run : V_SIGNAL_LAST) |
+                     (attr.signal_detailed ? V_SIGNAL_DETAILED : 0) |
+                     (attr.signal_action ? V_SIGNAL_ACTION : 0) |
+                     (attr.signal_no_recurse ? V_SIGNAL_NO_RECURSE : 0) |
+                     (attr.signal_no_hooks ? V_SIGNAL_NO_HOOKS : 0),
+        };
+        bool returns = !vala_types_equal(result, VT(TY_VOID));
         vala_expect(p, '(', "'(' after signal");
         if (!vala_take(p, ')')) {
             do {
                 VType type = vala_type(p, true);
                 CfStr name = vala_name(p);
-                if (signal.count == MAX_CALL_ARGS - 2 || type.array || type.stars || vala_is_struct(p, type) ||
-                    vala_is_delegate(type) || vala_types_equal(type, VT(TY_VOID)))
+                if (signal.count == MAX_CALL_ARGS - 2 - returns || type.array || type.boxed_value ||
+                    vala_is_struct(p, type) || vala_is_delegate(type) || vala_types_equal(type, VT(TY_VOID)))
                     cf_die(vala_line(p), "Vala: unsupported signal parameter");
                 VUnit *u = p->unit;
                 u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), u->param_count + 1);
@@ -920,8 +932,30 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
             } while (vala_take(p, ','));
             vala_expect(p, ')', "')' after signal parameters");
         }
-        vala_expect(p, ';', "';' after signal declaration");
         VUnit *u = p->unit;
+        if (!vala_take(p, ';')) {
+            if (signal.external || (signal.private && (mods & MOD_VIRTUAL)))
+                cf_die(vala_line(p), "Vala: invalid signal default handler");
+            if (u->function_count == MAX_CORES || local_function(p, p->record, p->space, signal.name, false))
+                cf_die(vala_line(p), "Vala: cannot declare signal default handler '%.*s'", CF_STR_FMT(signal.name));
+            uint16_t handler = vala_native_core(p, "signal_handler", signal.count + 1);
+            IPCore *core = &g_cf.cores[handler];
+            core->ret_type = vala_abi_type(vala_signal_abi(result));
+            for (uint8_t i = 0; i < signal.count; i++)
+                g_cf.param_types[core->param_offset + i + 1] = vala_abi_type(vala_signal_abi(u->params[signal.params + i].type));
+            signal.handler = u->function_count + 1;
+            VFunction *fn = &u->functions[u->function_count++];
+            *fn = (VFunction){.name = signal.name, .space = p->space, .record = p->record,
+                              .result = result, .params = signal.params, .count = signal.count,
+                              .core = handler, .receiver = true, .private = signal.private,
+                              .protected = signal.protected, .virtual_decl = (mods & MOD_VIRTUAL) != 0,
+                              .body = p->pos};
+            skip_block(p);
+            fn->body_end = p->pos;
+        }
+        for (size_t i = 0; i < u->native_signal_count; i++)
+            if (u->native_signals[i].record == signal.record && cf_str_eq(u->native_signals[i].name, signal.name))
+                cf_die(vala_line(p), "Vala: duplicate signal '%.*s'", CF_STR_FMT(signal.name));
         u->native_signals = vala_grow(u->native_signals, &u->native_signal_capacity,
                                      sizeof(*u->native_signals), u->native_signal_count + 1);
         u->native_signals[u->native_signal_count++] = signal;
@@ -3281,7 +3315,7 @@ static VExpr capture_place(VCapture capture, uint16_t environment) {
                    .offset = (int32_t)capture.offset, .read_only = true};
 }
 
-VExpr vala_connect_signal(VParser *p, VExpr receiver, VNativeSignal signal) {
+VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSignal signal, VExpr detail, bool after) {
     vala_require_runtime(p);
     VUnit *u = p->unit;
     vala_expect(p, '(', "'(' after connect");
@@ -3306,7 +3340,9 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VNativeSignal signal) {
     }
     vala_expect(p, V_LAMBDA, "'=>' in signal callback");
     uint32_t body = p->pos;
-    skip_block(p);
+    bool expression_body = vala_kind(p) != '{';
+    if (expression_body) skip_lambda_expression(p);
+    else skip_block(p);
     uint32_t end = p->pos;
     vala_expect(p, ')', "')' after callback");
 
@@ -3331,8 +3367,8 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VNativeSignal signal) {
                 (value.place == V_MEMORY && !value.read_only && !value.boxed))
                 cf_die(vala_line(p), "Vala: unsupported capture of '%.*s'", CF_STR_FMT(local_var->name));
             /* GObject supplies the sender, so this capture can avoid a reference cycle. */
-            capture.sender = value.wire == receiver.wire && value.place == receiver.place &&
-                             value.offset == receiver.offset && vala_types_equal(type, receiver.type);
+            capture.sender = value.wire == sender.wire && value.place == sender.place &&
+                             value.offset == sender.offset && vala_types_equal(type, sender.type);
             if (capture.sender) capture.boxed = false;
             if (!capture.boxed && !value.boxed) local_var->value.read_only = true;
             if (!capture.sender) data_size += 8;
@@ -3360,33 +3396,28 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VNativeSignal signal) {
 
     uint16_t callback = vala_native_core(p, "signal", signal.count + 2);
     IPCore *core = &g_cf.cores[callback];
+    core->ret_type = vala_abi_type(vala_signal_abi(signal.result));
     for (uint8_t i = 0; i < signal.count; i++)
-        g_cf.param_types[core->param_offset + i + 1] = vala_abi_type(u->params[params + i].type);
+        g_cf.param_types[core->param_offset + i + 1] = vala_abi_type(vala_signal_abi(u->params[params + i].type));
     uint16_t destroy = data_size ? vala_native_core(p, "signal_destroy", 2) : V_NONE;
     u->closures = vala_grow(u->closures, &u->closure_capacity, sizeof(*u->closures), u->closure_count + 1);
     u->closures[u->closure_count++] = (VSignalClosure){
-        .space = p->space, .body = body, .captures = first, .record = p->record,
+        .space = p->space, .body = body, .body_end = end, .captures = first, .record = p->record,
         .count = (uint32_t)u->capture_count - first, .callback = callback, .destroy = destroy,
-        .params = params, .parameter_count = signal.count,
+        .params = params, .parameter_count = signal.count, .result = signal.result, .expression_body = expression_body,
     };
     uint16_t cb = vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, callback);
     uint16_t notify = destroy == V_NONE ? vala_int(p, 0) :
         vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, destroy);
-    char signal_name[CF_IDENT_SIZE];
-    if (signal.name.len >= sizeof(signal_name)) cf_die(vala_line(p), "Vala: signal name is too long");
-    cf_str_terminate(signal_name, signal.name);
-    for (size_t i = 0; i < signal.name.len; i++) if (signal_name[i] == '_') signal_name[i] = '-';
-    uint16_t name = vala_node(p, OP_STR_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE,
-                              cf_store_literal(signal_name, signal.name.len + 1));
     VType handler_id = VT(cf_long_size() == 4 ? TY_U32 : TY_U64);
     VBinding connect = {.path = "connect", .symbol = "g_signal_connect_data",
         .result = handler_id, .params = {VP(TY_VOID), VT(V_STRING),
-            VP(TY_VOID), VP(TY_VOID), VP(TY_VOID), VT(TY_U32)}, .count = 6};
+            VP(TY_VOID), VP(TY_VOID), VP(TY_VOID), VT(TY_U32)}, .count = 6, .flags = V_BIND_GOBJECT};
     VExpr args[] = {
         vala_value(VP(TY_VOID), vala_rvalue(p, receiver).wire),
-        vala_value(VT(V_STRING), name), vala_value(VP(TY_VOID), cb),
+        vala_signal_name(p, signal, detail), vala_value(VP(TY_VOID), cb),
         vala_value(VP(TY_VOID), context), vala_value(VP(TY_VOID), notify),
-        vala_value(VT(TY_U32), vala_int(p, 0)),
+        vala_value(VT(TY_U32), vala_int(p, after)),
     };
     VExpr result = vala_call_binding(p, &connect, args, 6);
     vala_discard(p, receiver);
@@ -3395,7 +3426,8 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VNativeSignal signal) {
 
 static void lower_signal_closure(VParser *p, VSignalClosure closure) {
     p->class_context = false;
-    VFunction function = {.result = VT(TY_VOID), .record = V_NO_RECORD};
+    VFunction function = {.name = CF_STR_LIT("<signal handler>"), .result = closure.result,
+                          .record = V_NO_RECORD, .body = closure.body, .body_end = closure.body_end};
     p->function = &function;
     p->error_scope = p->finally_boundary = NULL;
     p->temporaries = NULL;
@@ -3434,11 +3466,26 @@ static void lower_signal_closure(VParser *p, VSignalClosure closure) {
         }
         local(p, capture.name, value, false)->constant = capture.constant;
     }
-    if (block(p)) emit_return(p, vala_value(VT(TY_VOID), V_NONE));
+    if (closure.expression_body) {
+        VExpr value = vala_expected_expr(p, closure.result);
+        if (vala_types_equal(closure.result, VT(TY_VOID))) {
+            vala_discard(p, value);
+            value = vala_value(VT(TY_VOID), V_NONE);
+        }
+        emit_return(p, value);
+    } else if (block(p)) {
+        if (!vala_types_equal(closure.result, VT(TY_VOID))) {
+            vala_note_fallthrough(p);
+            vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+        } else {
+            emit_return(p, vala_value(VT(TY_VOID), V_NONE));
+        }
+    }
     core->end_node = g_cf.node_count;
     vala_check_assignments(p);
     core->local_mem_bytes = (core->local_mem_bytes + 15u) & ~15u;
 
+    p->function = NULL;
     if (closure.destroy == V_NONE) return;
     core = p->core = &g_cf.cores[closure.destroy];
     core->start_node = g_cf.node_count;

@@ -82,7 +82,7 @@ The [frontend guide](../../../docs/vala.md) documents the supported subset.
 | Area | Work needed for parity |
 | --- | --- |
 | Imported interfaces and virtual methods | Expand imported vfunc coverage to signatures that depend on pending native ABI features. Compare against `valac` across packages and hosted targets. |
-| GObject properties and signals | Expand property registration to additional types and interface properties. Add signal return values, default handlers, detailed signal syntax, and additional parameter types. |
+| GObject properties and signals | Expand property registration to additional types and interface properties. Extend signal marshalling to arrays, records, and boxed types. |
 | Delegates and closures | Expand native callback signatures to aggregate values and support native entry points that receive stateful delegates as input parameters. Add the native ABI for direct delegate returns. Extend captures to owning arrays and cover native virtual implementations that receive stateful callbacks. |
 | Errors and async | Register error domains with GType. Add virtual and abstract async methods, async entry points, additional suspension contexts and callback forms, and async signatures with aggregates or output parameters. |
 | Ownership and nullable types | Implement weak references and boxed elements in arrays. Verify native layouts for managed struct fields and expand ownership coverage across array and collection elements. |

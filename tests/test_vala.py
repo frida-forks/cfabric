@@ -2664,6 +2664,75 @@ def test_foreach_protocol(directory, hosted):
     expect(run(executable), code=42)
 
 
+def test_signal_results(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
+        return
+    fields = fixture(directory, "signal_results.vala", """
+        class SignalValue : GLib.Object {
+            public static int released;
+            ~SignalValue () { released++; }
+        }
+        class SignalOwner : GLib.Object {
+            [Signal (detailed = true, run = "last")]
+            public virtual signal int calculate (int n) { return n + 21; }
+            public signal string describe () { return "hello"; }
+            public signal SignalValue fresh () { return new SignalValue (); }
+            public signal bool approved (bool yes) { return yes; }
+            public signal float lerp (float n) { return n + 2.0f; }
+            public signal void* identity (void* n) { return n; }
+            public signal GLib.Type identify_type (GLib.Type type) { return type; }
+            public int apply (string detail, int n) { return calculate[detail] (n); }
+        }
+        class DerivedSignalOwner : SignalOwner {
+            public override int calculate (int n) { return base.calculate (n) + 1; }
+        }
+        int main () {
+            var source = new DerivedSignalOwner ();
+            string detail = "%s".printf ("sample");
+            source.calculate[detail].connect_after ((n) => n * 2);
+            source.calculate["other"].connect ((n) => { return n * 3; });
+            if (source.calculate (20) != 42 || source.calculate["other"] (20) != 42 ||
+                source.describe () != "hello" || !source.approved (true) ||
+                source.approved (false) || source.lerp (3.0f) != 5.0f) return 1;
+            int n = 1;
+            void* ptr = &n;
+            if (source.identity (ptr) != ptr || source.identify_type (typeof (string)) != typeof (string)) return 2;
+            { var value = source.fresh (); if (value == null) return 3; }
+            if (SignalValue.released != 1) return 4;
+            return source.apply (detail, 21);
+        }
+    """)
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(CFABRIC, fields, env=env), code=42)
+    if hosted:
+        executable = directory / "signal_results"
+        expect(run(CFABRIC, "-o", executable, fields))
+        expect(run(executable, env=env), code=42)
+        bridge = fixture(directory, "check_signal.c", """
+            #include <glib-object.h>
+            int check_signal(GObject *object) {
+                guint id = g_signal_lookup("calculate", G_OBJECT_TYPE(object));
+                GSignalQuery query;
+                g_signal_query(id, &query);
+                if (!query.signal_id || !(query.signal_flags & G_SIGNAL_DETAILED) ||
+                    query.return_type != G_TYPE_INT || query.n_params != 1 ||
+                    query.param_types[0] != G_TYPE_INT) return 5;
+                int result;
+                g_signal_emit_by_name(object, "calculate::sample", 21, &result);
+                return result;
+            }
+        """)
+        probe = fixture(directory, "check_signal.vala", fields.read_text().replace(
+            "int main () {", "extern int check_signal (SignalOwner object);\nint main () {").replace(
+            "return source.apply (detail, 21);", "return check_signal (source);"))
+        obj = directory / "check_signal.o"
+        flags = shlex.split(run(pkg_config, "--cflags", "gobject-2.0").stdout)
+        expect(run("cc", "-c", "-o", obj, bridge, *flags))
+        expect(run(CFABRIC, "-o", executable, probe, obj))
+        expect(run(executable, env=env), code=42)
+
+
 def test_class_fields(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
@@ -2848,6 +2917,7 @@ def main():
         test_native_callbacks(directory, hosted)
         test_managed_aggregates(directory, hosted)
         test_foreach_protocol(directory, hosted)
+        test_signal_results(directory, hosted)
         test_class_fields(directory, hosted)
         test_public_api(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)

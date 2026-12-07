@@ -19,6 +19,23 @@ static double position(VParser *p) {
     return negative ? -value : value;
 }
 
+static void signal_option(VParser *p, VAttributes *attr, CfStr key) {
+    if (cf_str_eq(key, CF_STR_LIT("detailed"))) attr->signal_detailed = boolean(p);
+    else if (cf_str_eq(key, CF_STR_LIT("action"))) attr->signal_action = boolean(p);
+    else if (cf_str_eq(key, CF_STR_LIT("no_recurse"))) attr->signal_no_recurse = boolean(p);
+    else if (cf_str_eq(key, CF_STR_LIT("no_hooks"))) attr->signal_no_hooks = boolean(p);
+    else if (cf_str_eq(key, CF_STR_LIT("run"))) {
+        CfStr run = vala_peek(p).text;
+        vala_expect(p, V_TEXT, "quoted signal run phase");
+        if (cf_str_eq(run, CF_STR_LIT("first"))) attr->signal_run = V_SIGNAL_FIRST;
+        else if (cf_str_eq(run, CF_STR_LIT("last"))) attr->signal_run = V_SIGNAL_LAST;
+        else if (cf_str_eq(run, CF_STR_LIT("cleanup"))) attr->signal_run = V_SIGNAL_CLEANUP;
+        else cf_die(vala_line(p), "Vala: unsupported signal phase '%.*s'", CF_STR_FMT(run));
+    } else {
+        cf_die(vala_line(p), "Vala: unsupported Signal option '%.*s'", CF_STR_FMT(key));
+    }
+}
+
 static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
     CfStr *text = NULL;
     if (cf_str_eq(key, CF_STR_LIT("cname"))) text = &attr->cname;
@@ -97,6 +114,7 @@ VAttributes vala_attributes(VParser *p) {
         CfStr name = vala_name(p);
         bool compact = cf_str_eq(name, CF_STR_LIT("Compact"));
         bool flags = cf_str_eq(name, CF_STR_LIT("Flags"));
+        bool signal = cf_str_eq(name, CF_STR_LIT("Signal"));
         if (p->binding_source && (cf_str_eq(name, CF_STR_LIT("Version")) ||
                                   cf_str_eq(name, CF_STR_LIT("GIR")) ||
                                   cf_str_eq(name, CF_STR_LIT("Diagnostics")) ||
@@ -114,7 +132,7 @@ VAttributes vala_attributes(VParser *p) {
             attr.modifies_receiver = true;
             continue;
         }
-        if (!compact && !flags && !cf_str_eq(name, CF_STR_LIT("CCode")))
+        if (!compact && !flags && !signal && !cf_str_eq(name, CF_STR_LIT("CCode")))
             cf_die(vala_line(p), "Vala: unsupported attribute '%.*s'", CF_STR_FMT(name));
         attr.compact |= compact;
         attr.flags |= flags;
@@ -122,7 +140,8 @@ VAttributes vala_attributes(VParser *p) {
             do {
                 CfStr key = vala_name(p);
                 vala_expect(p, '=', "'=' in attribute");
-                if (!compact && !flags) ccode_option(p, &attr, key);
+                if (signal) signal_option(p, &attr, key);
+                else if (!compact && !flags) ccode_option(p, &attr, key);
                 else if (compact && cf_str_eq(key, CF_STR_LIT("opaque"))) attr.opaque = boolean(p);
                 else cf_die(vala_line(p), "Vala: unsupported Compact option '%.*s'", CF_STR_FMT(key));
             } while (vala_take(p, ','));

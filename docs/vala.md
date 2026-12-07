@@ -308,10 +308,13 @@ directories and `PKG_CONFIG_LIBDIR` to override the default directories.
 Imported GObject instances use the library's reference operations.
 `typeof` returns the native `GLib.Type` for scalar and imported GObject
 types. Its `name()` and `is_a()` methods call the GObject runtime.
-Source GObject subclasses can declare and emit void signals. Connect a lambda
-to a source or imported signal to receive its supported parameters. Captured
-objects and mutable scalars stay alive until disconnection, and a capture
-that names the signal sender can use the callback's instance argument.
+Source GObject subclasses can declare signals that return scalar, string,
+pointer, or GObject values. A signal declaration with a body provides its
+default handler. Subclasses can override virtual default handlers.
+With `[Signal (detailed = true)]`, use `object.signal["detail"]` to connect or
+emit with a detail. Connect a lambda with `.connect()` or `.connect_after()`.
+Captured objects and mutable scalars stay alive until disconnection, and a
+capture that names the signal sender can use the callback's instance argument.
 The installed GTK and GIO VAPIs supply these declarations for the GTK
 Hello World example when available.
 Delegates support named functions, bound class methods, and lambdas with

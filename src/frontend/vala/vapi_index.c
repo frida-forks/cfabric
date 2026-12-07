@@ -130,10 +130,14 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
                 }
                 uint32_t close = close_group(tokens, pos, ')');
                 if (tokens[pos + 1].kind == V_DOTS) unsupported = true;
-                if (signal && !vala_word(tokens[decl.signature + 1], CF_STR_LIT("void"))) unsupported = true;
-                if (signal)
+                if (signal) {
+                    for (uint32_t i = decl.signature + 1; i < pos; i++)
+                        if (tokens[i].kind == '[' || tokens[i].kind == '?' ||
+                            vala_word(tokens[i], CF_STR_LIT("unowned"))) unsupported = true;
                     for (uint32_t i = pos + 1; i < close; i++)
-                        if (tokens[i].kind == '[' || tokens[i].kind == '*') unsupported = true;
+                        if (tokens[i].kind == '[' || vala_word(tokens[i], CF_STR_LIT("ref")) ||
+                            vala_word(tokens[i], CF_STR_LIT("out"))) unsupported = true;
+                }
                 for (uint32_t i = pos + 1; i < close; i++) {
                     if (tokens[i].kind == '<') unsupported = true;
                     if (async && ((tokens[i].kind == '[' && tokens[i + 1].kind == ']') ||

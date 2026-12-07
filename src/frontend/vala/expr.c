@@ -127,6 +127,34 @@ static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
     return vala_call_function(p, function, receiver, args, count);
 }
 
+static VExpr signal_access(VParser *p, VExpr receiver, VNativeSignal signal) {
+    if (!vala_can_access(p, signal.record, signal.private, signal.protected))
+        cf_die(vala_line(p), "Vala: signal '%.*s' is inaccessible", CF_STR_FMT(signal.name));
+    VExpr sender = receiver;
+    VExpr detail = vala_value(VT(TY_VOID), V_NONE);
+    VTemporary object_temp, detail_temp;
+    if (vala_kind(p) != '.') receiver = hold_reference(p, receiver);
+    track_temporary(p, &object_temp, &receiver);
+    if (vala_take(p, '[')) {
+        if (!(signal.flags & V_SIGNAL_DETAILED))
+            cf_die(vala_line(p), "Vala: signal '%.*s' does not support details", CF_STR_FMT(signal.name));
+        detail = hold_reference(p, vala_convert(p, vala_expr(p), VT(V_STRING), false));
+        vala_expect(p, ']', "']' after signal detail");
+    }
+    if (vala_take(p, '.')) {
+        bool after = vala_take_word(p, CF_STR_LIT("connect_after"));
+        if (!after && !vala_take_word(p, CF_STR_LIT("connect")))
+            cf_die(vala_line(p), "Vala: expected connect or connect_after on signal '%.*s'", CF_STR_FMT(signal.name));
+        p->temporaries = object_temp.parent;
+        return vala_connect_signal(p, receiver, sender, signal, detail, after);
+    }
+    track_temporary(p, &detail_temp, &detail);
+    VExpr args[MAX_CALL_ARGS];
+    uint8_t count = typed_arguments(p, args, 0, signal.params, signal.count);
+    p->temporaries = object_temp.parent;
+    return vala_emit_signal(p, receiver, signal, detail, args, count);
+}
+
 static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
     if (p->unit->records[record_id].collection) {
         VExpr args[MAX_CALL_ARGS];
@@ -353,20 +381,7 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         return vala_collection_method(p, storage, receiver, name, args, count);
     }
     VNativeSignal signal = vala_find_signal(p, record, name);
-    if (signal.name.len) {
-        if (vala_take(p, '.')) {
-            if (!vala_take_word(p, CF_STR_LIT("connect")))
-                cf_die(vala_line(p), "Vala: expected connect on '%.*s' signal", CF_STR_FMT(name));
-            return vala_connect_signal(p, receiver, signal);
-        }
-        receiver = hold_reference(p, receiver);
-        VExpr args[MAX_CALL_ARGS];
-        VTemporary temporary;
-        track_temporary(p, &temporary, &receiver);
-        uint8_t count = typed_arguments(p, args, 0, signal.params, signal.count);
-        p->temporaries = temporary.parent;
-        return vala_emit_signal(p, receiver, signal, args, count);
-    }
+    if (signal.name.len && !receiver.base_receiver) return signal_access(p, receiver, signal);
     VField *field = vala_field(p, record, name);
     if (vala_kind(p) == '(' && (!field || !vala_is_delegate(field->type))) {
         VFunction *fn = vala_function(p, record, (CfStr){0}, name, false);
@@ -824,13 +839,9 @@ static VExpr primary(VParser *p) {
             return vala_member(p, field, p->self);
         }
     }
-    if (p->self != V_NONE && vala_kind(p) == '(') {
+    if (p->self != V_NONE && (vala_kind(p) == '(' || vala_kind(p) == '[' || vala_kind(p) == '.')) {
         VNativeSignal signal = vala_find_signal(p, p->record, name);
-        if (signal.name.len) {
-            VExpr args[MAX_CALL_ARGS];
-            uint8_t count = typed_arguments(p, args, 0, signal.params, signal.count);
-            return vala_emit_signal(p, vala_value(VT(TY_STRUCT_BASE + p->record), p->self), signal, args, count);
-        }
+        if (signal.name.len) return signal_access(p, vala_value(VT(TY_STRUCT_BASE + p->record), p->self), signal);
     }
     VFunction *special = vala_specialize(p, (CfStr){0}, name);
     if (special) return invoke(p, special, vala_value(VT(TY_VOID), V_NONE));

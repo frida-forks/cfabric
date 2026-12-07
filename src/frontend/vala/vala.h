@@ -190,14 +190,22 @@ typedef struct {
     bool compact, opaque, no_length, length_pos_set, receiver_last, ref_function_void, no_target, flags;
     bool modifies_receiver, floating;
     bool position_set, instance_pos_set, delegate_target_pos_set, destroy_notify_pos_set, scope_set;
+    bool signal_detailed, signal_action, signal_no_recurse, signal_no_hooks;
+    uint8_t signal_run;
 } VAttributes;
+
+enum VSignalFlags {
+    V_SIGNAL_FIRST = 1, V_SIGNAL_LAST = 2, V_SIGNAL_CLEANUP = 4,
+    V_SIGNAL_NO_RECURSE = 8, V_SIGNAL_DETAILED = 16, V_SIGNAL_ACTION = 32, V_SIGNAL_NO_HOOKS = 64,
+};
 
 typedef struct {
     CfStr name;
+    VType result;
     uint32_t params;
-    uint16_t record;
-    uint8_t count;
-    bool external;
+    uint16_t record, handler;
+    uint8_t count, flags;
+    bool external, private, protected;
 } VNativeSignal;
 
 typedef struct {
@@ -226,9 +234,11 @@ typedef struct {
 
 typedef struct {
     CfStr space;
-    uint32_t body, captures, count, params;
+    VType result;
+    uint32_t body, body_end, captures, count, params;
     uint16_t callback, destroy, record;
     uint8_t parameter_count;
+    bool expression_body;
 } VSignalClosure;
 
 typedef struct {
@@ -520,8 +530,10 @@ void vala_initialize_fields(VParser *p, uint16_t record, uint16_t address);
 void vala_initialize_static_fields(VParser *p, uint16_t record);
 void vala_cleanup_fields(VParser *p, uint16_t record, uint16_t address);
 VNativeSignal vala_find_signal(VParser *p, uint16_t record, CfStr name);
-VExpr vala_connect_signal(VParser *p, VExpr receiver, VNativeSignal signal);
-VExpr vala_emit_signal(VParser *p, VExpr receiver, VNativeSignal signal, VExpr *args, uint8_t count);
+VType vala_signal_abi(VType type);
+VExpr vala_signal_name(VParser *p, VNativeSignal signal, VExpr detail);
+VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSignal signal, VExpr detail, bool after);
+VExpr vala_emit_signal(VParser *p, VExpr receiver, VNativeSignal signal, VExpr detail, VExpr *args, uint8_t count);
 void vala_import_gobject(VParser *p);
 bool vala_gobject_constant(VParser *p, CfStr path, VExpr *out);
 VExpr vala_typeof(VParser *p, VType type);
