@@ -2160,17 +2160,6 @@ def test_native_callbacks(directory, hosted):
     expect(run(executable), "40\n41\n42\n")
 
 
-def main():
-    enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
-    if enabled.returncode and "disabled at build time" in enabled.stderr:
-        print("  [SKIP] Vala frontend disabled")
-        return
-    expect(enabled)
-    test_checked_views()
-    posix_cli = (CFABRIC, "--profile=posix")
-    with tempfile.TemporaryDirectory(prefix="cf-vala-") as tmp:
-        directory = Path(tmp)
-        hosted = platform.machine() in ("arm64", "aarch64")
 def test_managed_aggregates(directory, hosted):
     source = fixture(directory, "managed_aggregates.vala", """
         delegate int Mapper (int n);
@@ -2388,12 +2377,24 @@ def test_managed_aggregates(directory, hosted):
             expect(run(executable), code=42)
 
 
+def main():
+    enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
+    if enabled.returncode and "disabled at build time" in enabled.stderr:
+        print("  [SKIP] Vala frontend disabled")
+        return
+    expect(enabled)
+    test_checked_views()
+    posix_cli = (CFABRIC, "--profile=posix")
+    with tempfile.TemporaryDirectory(prefix="cf-vala-") as tmp:
+        directory = Path(tmp)
+        hosted = platform.machine() in ("arm64", "aarch64")
         test_source_semantics(directory, hosted)
         test_errors(directory, hosted)
         test_imported_dispatch(directory, hosted)
         test_nullable_values(directory, hosted)
         test_async(directory, hosted)
         test_native_callbacks(directory, hosted)
+        test_managed_aggregates(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"
@@ -2405,7 +2406,6 @@ def test_managed_aggregates(directory, hosted):
         expect(run(CFABRIC, "-D", "WITH_BRANCH", conditional), code=3)
         expect(run(*posix_cli, "-DWITH_BRANCH", conditional), code=7)
         expect(run(*posix_cli, "--link", "-DWITH_BRANCH", conditional), code=7)
-        test_managed_aggregates(directory, hosted)
         constants = fixture(directory, "constants.vala", CONSTANTS)
         constants_output = "board size=13 first=1 factor=5.0 match=1\n"
         expect(run(*posix_cli, numeric, "direct"), "49 32 3 4 direct\n")
