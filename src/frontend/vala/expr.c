@@ -644,7 +644,7 @@ static VExpr builtin_name(VParser *p, CfStr first) {
             }
             int record = vala_find_record(p, vala_parent_namespace(prefix), previous);
             if (record >= 0) {
-                VField *field = vala_static_field(p, (uint16_t)record, part);
+                VField *field = vala_qualified_field(p, (uint16_t)record, part);
                 if (field) {
                     if (!field->property && !vala_can_access(p, field->record, field->private, field->protected))
                         cf_die(vala_line(p), "Vala: field '%.*s' is inaccessible", CF_STR_FMT(part));
@@ -931,7 +931,9 @@ static VExpr primary(VParser *p) {
             if (!field->property && !vala_can_access(p, field->record, field->private, field->protected))
                 cf_die(token.line, "Vala: field '%.*s' is inaccessible", CF_STR_FMT(name));
             vala_require_runtime(p);
-            if (class_access) return vala_class_storage(p, field, p->class_self);
+            if (class_access)
+                return field->property ? vala_class_property(field, p->class_self) :
+                                         vala_class_storage(p, field, p->class_self);
             return vala_member(p, field, p->self);
         }
     }

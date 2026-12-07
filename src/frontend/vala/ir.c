@@ -225,9 +225,13 @@ VExpr vala_rvalue(VParser *p, VExpr value) {
     if (value.property) check_accessor(p, value.getter, false);
     if (value.place == V_PROPERTY) {
         const VFunction *getter = &p->unit->functions[value.getter - 1];
-        VExpr receiver = vala_value(VP(TY_VOID), value.wire);
+        bool acquire = getter->class_method && value.wire == V_NONE;
+        VExpr receiver = acquire ? vala_class_ref(p, getter->record) : vala_value(VP(TY_VOID), value.wire);
         receiver.base_receiver = value.base_receiver;
-        return vala_call_function(p, getter, receiver, NULL, 0);
+        receiver.class_receiver = getter->class_method;
+        VExpr result = vala_call_function(p, getter, receiver, NULL, 0);
+        if (acquire) vala_class_unref(p, receiver);
+        return result;
     }
     uint8_t flags = vala_flags(value.type);
     if (value.place == V_SLOT) {
@@ -399,11 +403,22 @@ VExpr vala_field_storage(VParser *p, const VField *field, uint16_t receiver) {
 
 VExpr vala_member(VParser *p, const VField *field, uint16_t receiver) {
     if (!field->property) return vala_field_storage(p, field, receiver);
+    if (field->class_member)
+        return vala_class_property(field, receiver == V_NONE ? V_NONE : vala_load_pointer(p, receiver, 0));
     bool dispatch = !field->storage || field->gproperty ||
         (field->getter && p->unit->functions[field->getter - 1].virtual_slot) ||
         (field->setter && p->unit->functions[field->setter - 1].virtual_slot);
     VExpr value = dispatch ? vala_value(field->type, receiver) : vala_field_storage(p, field, receiver);
     if (dispatch) value.place = V_PROPERTY;
+    value.property = true;
+    value.getter = field->getter;
+    value.setter = field->setter;
+    return value;
+}
+
+VExpr vala_class_property(const VField *field, uint16_t klass) {
+    VExpr value = vala_value(field->type, klass);
+    value.place = V_PROPERTY;
     value.property = true;
     value.getter = field->getter;
     value.setter = field->setter;
@@ -497,9 +512,12 @@ void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
     if (target.place == V_PROPERTY) {
         if (!target.setter) cf_die(vala_line(p), "Vala: property has no setter");
         const VFunction *setter = &p->unit->functions[target.setter - 1];
-        VExpr receiver = vala_value(VP(TY_VOID), target.wire);
+        bool acquire = setter->class_method && target.wire == V_NONE;
+        VExpr receiver = acquire ? vala_class_ref(p, setter->record) : vala_value(VP(TY_VOID), target.wire);
         receiver.base_receiver = target.base_receiver;
+        receiver.class_receiver = setter->class_method;
         vala_call_function(p, setter, receiver, &source, 1);
+        if (acquire) vala_class_unref(p, receiver);
         return;
     }
     source = vala_convert(p, source, target.type, false);

@@ -253,7 +253,8 @@ static void prepare_properties(VParser *p, VRecord *record) {
     uint16_t id = 0;
     for (uint32_t i = 0; i < record->field_count; i++) {
         VField *field = &p->unit->fields[record->first_field + i];
-        if (!field->property || field->static_member || field->private || field->protected) continue;
+        if (!field->property || field->static_member || field->class_member ||
+            field->private || field->protected) continue;
         uint16_t accessor = field->getter ? field->getter : field->setter;
         if (p->unit->functions[accessor - 1].override) continue;
         if (!property_type(p, field->type).suffix) {
@@ -352,6 +353,15 @@ VExpr vala_class_storage(VParser *p, const VField *field, uint16_t klass) {
     VExpr data = native(p, "g_type_class_get_private", VP(TY_VOID), (VExpr[]){pointer(klass), type}, 2);
     return (VExpr){.type = field->type, .place = V_MEMORY, .wire = data.wire, .length = V_NONE,
                    .offset = (int32_t)field->offset, .managed_string = field->managed_string};
+}
+
+VExpr vala_class_ref(VParser *p, uint16_t record) {
+    VExpr type = vala_typeof(p, VT(TY_STRUCT_BASE + record));
+    return native(p, "g_type_class_ref", VP(TY_VOID), &type, 1);
+}
+
+void vala_class_unref(VParser *p, VExpr klass) {
+    native(p, "g_type_class_unref", VT(TY_VOID), &klass, 1);
 }
 
 uint16_t vala_gobject_instance_address(VParser *p, const VRecord *record, uint16_t receiver) {
@@ -553,7 +563,7 @@ static void emit_base_init(VParser *p, const VRecord *record) {
         /* GLib copies the parent's class storage before calling base_init. */
         for (uint32_t i = 0; i < record->field_count; i++) {
             const VField *field = &p->unit->fields[record->first_field + i];
-            if (!field->class_member || !vala_owns_storage(p, field->type)) continue;
+            if (!field->class_member || !field->storage || !vala_owns_storage(p, field->type)) continue;
             VExpr storage = vala_class_storage(p, field, klass);
             vala_assign(p, storage, vala_own(p, storage), true);
         }

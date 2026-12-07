@@ -125,9 +125,9 @@ static VField *local_field(VParser *p, uint16_t record_id, CfStr name) {
     return NULL;
 }
 
-VField *vala_static_field(VParser *p, uint16_t record, CfStr name) {
+VField *vala_qualified_field(VParser *p, uint16_t record, CfStr name) {
     VField *field = local_field(p, record, name);
-    return field && field->static_member ? field : NULL;
+    return field && (field->static_member || (field->class_member && field->property)) ? field : NULL;
 }
 
 const VField *vala_global_field(VParser *p, CfStr space, CfStr name) {
@@ -837,6 +837,7 @@ static uint16_t define_accessor(VParser *p, VField *field, uint16_t mods, uint16
         .result = setter ? VT(TY_VOID) : type, .body = p->pos,
         .params = (uint32_t)u->param_count, .count = setter,
         .property_accessor = true, .setter = setter, .automatic_accessor = automatic && !abstract,
+        .class_method = field->class_member,
         .public_api = (mods & MOD_PUBLIC) && (!access || (access & MOD_PUBLIC)),
         .accessor_field = (uint32_t)u->field_count, .abstract = abstract,
         .virtual_decl = (mods & (MOD_VIRTUAL | MOD_ABSTRACT)) != 0, .override = (mods & MOD_OVERRIDE) != 0,
@@ -884,7 +885,8 @@ static void define_property(VParser *p, VRecord *record, VField *field, uint16_t
         bool setter = vala_take_word(p, CF_STR_LIT("set"));
         bool construction = vala_take_word(p, CF_STR_LIT("construct"));
         if (construction) {
-            if (field->static_member || record->interface || abstract || field->construct || field->construct_only)
+            if (field->static_member || field->class_member || record->interface ||
+                abstract || field->construct || field->construct_only)
                 cf_die(vala_line(p), "Vala: invalid construct property");
             field->construct = setter;
             field->construct_only = !setter;
@@ -1070,7 +1072,6 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
                     .protected = (mods & MOD_PROTECTED) != 0,
                     .storage = true, .static_member = is_static, .class_member = class_member};
     if (vala_take(p, '{')) {
-        if (class_member) cf_die(vala_line(p), "Vala: class members must be fields");
         if (!record->is_class) cf_die(vala_line(p), "Vala: a property requires a class");
         define_property(p, record, &field, mods);
     } else {
@@ -2898,7 +2899,7 @@ static bool lock_statement(VParser *p, bool acquire) {
         p->pos = first;
         VType class_type = vala_type(p, false);
         if (p->pos == last - 2 && vala_is_class(p, class_type))
-            field = vala_static_field(p, class_type.base - TY_STRUCT_BASE, name);
+            field = vala_qualified_field(p, class_type.base - TY_STRUCT_BASE, name);
         if (field) {
             owner = vala_value(class_type, V_NONE);
         } else {
@@ -3224,7 +3225,8 @@ body:;
         flows = false;
     } else if (fn->automatic_accessor) {
         const VField *field = &p->unit->fields[fn->accessor_field];
-        VExpr storage = vala_field_storage(p, field, p->self);
+        VExpr storage = field->class_member ? vala_class_storage(p, field, p->class_self) :
+                                             vala_field_storage(p, field, p->self);
         if (fn->setter) {
             const VFunction *origin = vala_dispatch_origin(p, fn);
             const VField *property = &p->unit->fields[origin->accessor_field];

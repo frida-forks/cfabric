@@ -3237,6 +3237,68 @@ def test_class_methods(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_class_properties(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
+        return
+    source = fixture(directory, "class_properties.vala", """
+        class PropertyBase : GLib.Object {
+            public class int count { get; set; default = 10; }
+            public class string label { get; set; default = "base"; }
+            public class string name { get { return label; } }
+            public class int custom { get { return count + 1; } set { count = value - 1; } }
+            public class int base_count () { return PropertyBase.count; }
+        }
+        class PropertyDerived : PropertyBase {
+            class construct { count += 5; label = "child"; }
+        }
+        int main () {
+            PropertyBase.custom += 4;
+            var original = new PropertyBase ();
+            PropertyBase derived = new PropertyDerived ();
+            if (derived.count != 19 || derived.base_count () != 14 ||
+                original.name != "base" || derived.name != "child") return 1;
+            derived.count = 42;
+            return derived.custom == 43 && original.count == 14 ? 42 : 2;
+        }
+    """)
+    reference = fixture(directory, "class_property_custom.vala", """
+        class CustomProperty : GLib.Object {
+            private static int backing;
+            public class int number {
+                get { return backing + 1; }
+                set { backing = value - 1; }
+            }
+        }
+        int main () {
+            CustomProperty.number = 40;
+            var instance = new CustomProperty ();
+            instance.number += 2;
+            return CustomProperty.number;
+        }
+    """)
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    for program in (source, reference):
+        expect(run(CFABRIC, program, env=env), code=42)
+        if hosted:
+            executable = directory / program.stem
+            expect(run(CFABRIC, "-o", executable, program))
+            expect(run(executable, env=env), code=42)
+    invalid = fixture(directory, "class_property_private_setter.vala", """
+        class RestrictedProperty : GLib.Object {
+            public class int number { get; private set; }
+        }
+        int main () { RestrictedProperty.number = 2; return 0; }
+    """)
+    rejected = run(CFABRIC, invalid)
+    assert rejected.returncode and "property 'number' setter is inaccessible" in rejected.stderr, rejected.stderr
+    valac = shutil.which("valac")
+    if valac:
+        executable = directory / "reference_class_properties"
+        expect(run(valac, "--disable-warnings", "--directory", directory, "-o", executable, reference, cwd=directory))
+        expect(run(executable, env=env), code=42)
+
+
 def test_cli_help(enabled):
     general = run(CFABRIC, "--help")
     expect(general)
@@ -3386,6 +3448,7 @@ def main():
         test_signal_results(directory, hosted)
         test_class_fields(directory, hosted)
         test_class_methods(directory, hosted)
+        test_class_properties(directory, hosted)
         test_public_api(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
