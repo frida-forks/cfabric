@@ -2374,7 +2374,7 @@ static void report_contract_failure(VParser *p, const VToken *keyword, bool prec
 
 void vala_failed_precondition(VParser *p) {
     VType type = p->function->result;
-    if (type.array)
+    if (type.array && p->result != V_NONE)
         vala_node(p, OP_MEM_ST, 0, MEM_I32, p->result, V_NONE, vala_int(p, 0), 0);
     else if (vala_delegate_has_target(p, type))
         vala_store_pointer(p, p->result, 0, vala_int(p, 0));

@@ -123,7 +123,14 @@ static void api_symbol(VParser *p, const VFunction *fn, const VRecord *record, C
 
 static bool callable(VParser *p, const VFunction *fn) {
     if (fn->class_method) return false;
-    if (fn->entry || fn->async || fn->variadic || fn->result.array || !supported_type(p, fn->result)) return false;
+    if (fn->entry || fn->async || fn->variadic || !supported_type(p, fn->result)) return false;
+    if (fn->result.array) {
+        VType element = fn->result;
+        element.array = false;
+        if (element.boxed_value || (vala_owns_storage(p, element) && !fn->result.unowned) ||
+            (!vala_posix_profile() && vala_types_equal(element, VT(TY_BOOL))))
+            return false;
+    }
     for (uint8_t i = 0; i < fn->count; i++) {
         const VParam *param = &p->unit->params[fn->params + i];
         if (!supported_type(p, param->type) || vala_native_bool_reference(param)) return false;
@@ -137,9 +144,22 @@ static VType native_type(VType type) {
     return type;
 }
 
+static unsigned api_parameter_count(VParser *p, const VFunction *fn) {
+    unsigned count = fn->count;
+    for (uint8_t i = 0; i < fn->count; i++) count += p->unit->params[fn->params + i].type.array;
+    return count;
+}
+
+static void write_result_length(VParser *p, uint16_t address, uint16_t length) {
+    uint32_t done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, address, done);
+    vala_node(p, OP_MEM_ST, 0, MEM_I32, address, V_NONE, length, 0);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+}
+
 static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
-    uint8_t count = (fn->receiver && !fn->ctor) + (fn->error_count != 0);
-    for (uint8_t i = 0; i < fn->count; i++) count += 1 + p->unit->params[fn->params + i].type.array;
+    uint8_t count = api_parameter_count(p, fn) + (fn->receiver && !fn->ctor) +
+                    fn->result.array + (fn->error_count != 0);
     uint16_t id = vala_native_core(p, "export", count);
     IPCore *core = p->core = &g_cf.cores[id];
     for (uint16_t i = 0; i < id; i++)
@@ -183,11 +203,18 @@ static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
         args[i].argument_mode = param->mode;
         args[i].assignment_out = param->mode == V_OUT;
     }
+    uint16_t length = V_NONE;
+    if (fn->result.array) {
+        VType pointer = VP(TY_I32);
+        length = vala_read_parameter(p, pointer);
+        g_cf.param_types[core->param_offset + at++] = vala_abi_type(pointer);
+    }
     p->error_out = V_NONE;
     if (fn->error_count) {
         VType error = {.base = TY_VOID, .stars = 2};
         p->error_out = vala_read_parameter(p, error);
         g_cf.param_types[core->param_offset + at++] = vala_abi_type(error);
+        if (length != V_NONE) write_result_length(p, length, vala_int(p, 0));
     }
     for (uint8_t i = 0; i < fn->count; i++) {
         const VParam *param = &p->unit->params[fn->params + i];
@@ -196,6 +223,7 @@ static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
     }
     VExpr result = fn->ctor ? vala_construct(p, fn->record, fn->body ? fn : NULL, args, fn->count) :
                              vala_call_function(p, fn, receiver, args, fn->count);
+    if (length != V_NONE) write_result_length(p, length, result.length);
     vala_node(p, OP_RET, vala_flags(result.type), 0, result.wire, V_NONE, V_NONE, 0);
     core->end_node = g_cf.node_count;
     core->local_mem_bytes = (core->local_mem_bytes + 15u) & ~15u;
@@ -208,7 +236,9 @@ static void print_namespace(FILE *file, CfStr name) {
 
 static void gir_type(FILE *file, VParser *p, VType type, bool array, unsigned length) {
     if (array) {
-        fprintf(file, "<array length=\"%u\" zero-terminated=\"0\">", length);
+        fprintf(file, "<array length=\"%u\" zero-terminated=\"0\" c:type=\"", length);
+        c_type(file, p, type);
+        fputs("\">", file);
         type.array = false;
     }
     const VRecord *record = type_record(p, type);
@@ -229,12 +259,14 @@ static void gir_function(FILE *file, VParser *p, const VFunction *fn, const char
     const char *kind = fn->ctor ? "constructor" : self ? "method" : "function";
     fprintf(file, "    <%s name=\"%.*s\" c:identifier=\"%s\"%s>\n", kind,
             CF_STR_FMT(name), symbol, fn->error_count ? " throws=\"1\"" : "");
+    bool owns_result = fn->result.array ? !fn->result.unowned : vala_owns_storage(p, fn->result);
+    bool parameters = fn->count || self || fn->result.array;
     fprintf(file, "      <return-value transfer-ownership=\"%s\"%s>",
-            vala_owns_storage(p, fn->result) ? "full" : "none",
+            owns_result ? "full" : "none",
             fn->result.nullable ? " nullable=\"1\"" : "");
-    gir_type(file, p, fn->result, false, 0);
+    gir_type(file, p, fn->result, fn->result.array, api_parameter_count(p, fn));
     fputs("</return-value>\n", file);
-    if (fn->count || self) fputs("      <parameters>\n", file);
+    if (parameters) fputs("      <parameters>\n", file);
     if (self) {
         fputs("        <instance-parameter name=\"self\" transfer-ownership=\"none\">", file);
         gir_type(file, p, VT(TY_STRUCT_BASE + fn->record), false, 0);
@@ -260,7 +292,13 @@ static void gir_function(FILE *file, VParser *p, const VFunction *fn, const char
             index++;
         }
     }
-    if (fn->count || self) fputs("      </parameters>\n", file);
+    if (fn->result.array) {
+        fputs("        <parameter name=\"result_length\" direction=\"out\" caller-allocates=\"0\" transfer-ownership=\"none\">",
+              file);
+        gir_type(file, p, VP(TY_I32), false, 0);
+        fputs("</parameter>\n", file);
+    }
+    if (parameters) fputs("      </parameters>\n", file);
     fprintf(file, "    </%s>\n", kind);
 }
 
@@ -314,6 +352,7 @@ static void emit_function(ApiFiles *files, VParser *p, VFunction *fn, const VRec
             fprintf(file, " arg%u", i);
             if (param->type.array) fprintf(file, ", int32_t length%u", i);
         }
+        if (fn->result.array) fprintf(file, "%sint32_t* result_length", count++ ? ", " : "");
         if (fn->error_count) fprintf(file, "%sGError** error", count++ ? ", " : "");
         if (!count) fputs("void", file);
         fputs(");\n", file);

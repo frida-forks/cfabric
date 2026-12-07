@@ -3599,6 +3599,86 @@ def test_public_api(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_public_array_returns(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not hosted or not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
+        return
+    directory = directory / "public-arrays"
+    directory.mkdir()
+    library = directory / ("libnumbers.dylib" if sys.platform == "darwin" else "libnumbers.so")
+    header = directory / "numbers.h"
+    gir = directory / "Numbers-1.0.gir"
+    source = fixture(directory, "numbers.vala", """
+        namespace Numbers {
+            public errordomain Error { EMPTY }
+            public int[] bounds (int[] values) throws Error {
+                if (values.length == 0) throw new Error.EMPTY ("empty");
+                return {values[0], values[values.length - 1]};
+            }
+            public unowned int[] view (unowned int[] values) { return values; }
+            public class Sequence : GLib.Object {
+                public int[] first () { return {20, 22}; }
+            }
+        }
+    """)
+    expect(run(CFABRIC, "--library=numbers", "-H", header, "--gir", gir,
+               "-shared", "-o", library, source, cwd=directory))
+    metadata = gir.read_text()
+    assert '<return-value transfer-ownership="full"><array length="2" zero-terminated="0" c:type="int32_t*">' in metadata
+    assert '<return-value transfer-ownership="none"><array length="2" zero-terminated="0" c:type="int32_t*">' in metadata
+    assert 'name="result_length" direction="out"' in metadata
+    gir_compiler = shutil.which("g-ir-compiler")
+    if gir_compiler:
+        expect(run(gir_compiler, gir, "-o", directory / "Numbers-1.0.typelib"))
+    rpath = f"-Wl,-rpath,{directory}"
+    executable = directory / "consumer"
+    bridge = fixture(directory, "consumer.c", """
+        #include "numbers.h"
+
+        int main(void) {
+            int32_t values[] = {20, 99, 22};
+            int32_t size = -1;
+            GError *error = NULL;
+            int32_t *array = numbers_bounds(values, 3, &size, &error);
+            if (!array || size != 2 || error || array[0] != 20 || array[1] != 22) return 1;
+            g_free(array);
+            if (numbers_view(values, 3, &size) != values || size != 3) return 6;
+            array = numbers_bounds(values, 3, NULL, NULL);
+            if (!array || array[0] != 20) return 2;
+            g_free(array);
+            array = numbers_bounds(NULL, 0, &size, &error);
+            if (array || size != 0 || !g_error_matches(error, numbers_error_quark(), NUMBERS_ERROR_EMPTY)) return 3;
+            g_clear_error(&error);
+            if (numbers_bounds(NULL, 0, NULL, &error) || !error) return 4;
+            g_clear_error(&error);
+            NumbersSequence *sequence = numbers_sequence_new();
+            array = numbers_sequence_first(sequence, &size);
+            int result = array && size == 2 ? array[0] + array[1] : 5;
+            g_free(array);
+            g_object_unref(sequence);
+            return result;
+        }
+    """)
+    flags = shlex.split(run(pkg_config, "--cflags", "--libs", "gobject-2.0").stdout)
+    expect(run("cc", "-o", executable, bridge, library, rpath, *flags))
+    expect(run(executable), code=42)
+    valac = shutil.which("valac")
+    if valac:
+        client = fixture(directory, "consumer.vala", """
+            int main () {
+                var sequence = new Numbers.Sequence ();
+                try {
+                    int[] first = sequence.first ();
+                    int[] values = Numbers.bounds ({first[0], 99, first[1]});
+                    return values.length == 2 ? values[0] + values[1] : 1;
+                } catch (Numbers.Error error) { return 2; }
+            }
+        """)
+        expect(run(valac, "--disable-warnings", "--vapidir", directory, "--pkg", "numbers", "-o", executable,
+                   "-X", f"-I{directory}", "-X", library, "-X", rpath, client, cwd=directory))
+        expect(run(executable), code=42)
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     disabled = enabled.returncode and "disabled at build time" in enabled.stderr
@@ -3633,6 +3713,7 @@ def main():
         test_class_methods(directory, hosted)
         test_class_properties(directory, hosted)
         test_public_api(directory, hosted)
+        test_public_array_returns(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"
