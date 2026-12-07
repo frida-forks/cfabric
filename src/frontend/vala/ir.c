@@ -175,6 +175,9 @@ static void check_accessor(VParser *p, uint16_t accessor, bool setter) {
     const VFunction *function = &p->unit->functions[accessor - 1];
     if (function->accessor_origin) function = &p->unit->functions[function->accessor_origin - 1];
     const VField *property = &p->unit->fields[function->accessor_field];
+    if (setter && property->construct_only)
+        cf_die(vala_line(p), "Vala: construct-only property '%.*s' is writable only during construction",
+               CF_STR_FMT(function->name));
     if (!vala_can_access(p, property->record, property->private, property->protected) ||
         !vala_can_access(p, function->record, function->private, function->protected))
         cf_die(vala_line(p), "Vala: property '%.*s' %s is inaccessible",
@@ -322,7 +325,7 @@ VExpr vala_field_storage(VParser *p, const VField *field, uint16_t receiver) {
 
 VExpr vala_member(VParser *p, const VField *field, uint16_t receiver) {
     if (!field->property) return vala_field_storage(p, field, receiver);
-    bool dispatch = !field->storage ||
+    bool dispatch = !field->storage || field->gproperty ||
         (field->getter && p->unit->functions[field->getter - 1].virtual_slot) ||
         (field->setter && p->unit->functions[field->setter - 1].virtual_slot);
     VExpr value = dispatch ? vala_value(field->type, receiver) : vala_field_storage(p, field, receiver);

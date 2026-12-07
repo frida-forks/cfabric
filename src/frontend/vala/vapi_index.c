@@ -125,9 +125,10 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
                     decl.name = tokens[pos - 1].text;
                 uint32_t close = close_group(tokens, pos, ')');
                 if (tokens[pos + 1].kind == V_DOTS) unsupported = true;
-                if (signal && (!vala_word(tokens[decl.signature + 1], CF_STR_LIT("void")) ||
-                               close != pos + 2))
-                    unsupported = true;
+                if (signal && !vala_word(tokens[decl.signature + 1], CF_STR_LIT("void"))) unsupported = true;
+                if (signal)
+                    for (uint32_t i = pos + 1; i < close; i++)
+                        if (tokens[i].kind == '[' || tokens[i].kind == '*') unsupported = true;
                 for (uint32_t i = pos + 1; i < close; i++) {
                     if (tokens[i].kind == '<' || vala_word(tokens[i], CF_STR_LIT("owned")))
                         unsupported = true;

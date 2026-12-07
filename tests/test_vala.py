@@ -206,6 +206,54 @@ int main () {
 }
 """
 
+GOBJECT_MEMBERS = """
+extern int exercise_members (GLib.Object object);
+
+class NativeMembers : GLib.Object {
+    public int current_value { get; set; }
+    public int seed { get; construct; default = 4; }
+    public signal void moved (int amount, string label, double scale);
+    public NativeMembers (int initial) { Object (seed: initial); }
+    public void fire () { moved (7, "vala", 1.5); }
+}
+
+int main () {
+    var instance = new NativeMembers (12);
+    int total = 0;
+    instance.moved.connect ((amount, label, scale) => {
+        if ((label == "vala" && scale == 1.5) || (label == "c" && scale == 2.5))
+            total += amount;
+    });
+    instance.fire ();
+    if (total != 7 || exercise_members (instance) != 0) return 1;
+    if (total != 42 || instance.current_value != 9 || instance.seed != 12) return 2;
+    return 42;
+}
+"""
+
+GOBJECT_MEMBERS_BRIDGE = """
+#include <glib-object.h>
+
+static void notified(GObject *object, GParamSpec *property, gpointer data) {
+    (*(int *)data)++;
+}
+
+int exercise_members(GObject *object) {
+    int notifications = 0;
+    gulong handler = g_signal_connect(object, "notify::current-value", G_CALLBACK(notified), &notifications);
+    g_object_set(object, "current-value", 9, NULL);
+    g_object_set(object, "current-value", 9, NULL);
+    g_signal_handler_disconnect(object, handler);
+    int value = 0, seed = 0;
+    g_object_get(object, "current-value", &value, "seed", &seed, NULL);
+    GParamSpec *property = g_object_class_find_property(G_OBJECT_GET_CLASS(object), "seed");
+    if (notifications != 1 || value != 9 || seed != 12 || !property ||
+        !(property->flags & G_PARAM_CONSTRUCT_ONLY)) return 1;
+    g_signal_emit_by_name(object, "moved", 35, "c", 2.5);
+    return 0;
+}
+"""
+
 GOBJECT_LAYOUT = """
 class NativeBaseLayout : GLib.Object {
     private int hidden = 20;
@@ -2190,6 +2238,11 @@ def main():
                 gobject_bridge = fixture(directory, "gobject_layout.c", GOBJECT_LAYOUT_BRIDGE)
                 expect(run("cc", *cflags, "-c", "-o", c_object, gobject_bridge))
                 expect(run(CFABRIC, "--pkg", "gobject-2.0", "-o", exe, gobject_layout, c_object))
+                expect(run(exe), code=42)
+                gobject_members = fixture(directory, "gobject_members.vala", GOBJECT_MEMBERS)
+                member_bridge = fixture(directory, "gobject_members.c", GOBJECT_MEMBERS_BRIDGE)
+                expect(run("cc", *cflags, "-c", "-o", c_object, member_bridge))
+                expect(run(CFABRIC, "--pkg", "gobject-2.0", "-o", exe, gobject_members, c_object))
                 expect(run(exe), code=42)
                 locks = fixture(directory, "locks.vala", LOCKS)
                 lock_bridge = fixture(directory, "locks.c", LOCK_BRIDGE)

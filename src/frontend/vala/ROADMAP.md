@@ -41,8 +41,12 @@ ownership rules allow it.
 - The GObject profile supports error domains, typed catches, finally blocks,
   and propagation through the native `GError **` convention.
 - Delegates support named functions, lambdas, mutable scalar captures, and
-  targetless C callbacks. The built-in GTK bindings also support a limited
-  set of signal connections.
+  targetless C callbacks. GObject signal connections retain captured state
+  until the native closure is destroyed. Source classes can declare and
+  emit void signals, and handlers can receive supported parameters from
+  both source signals and installed VAPI bindings.
+- Supported public GObject properties are registered for native access,
+  including construction properties and change notifications.
 - `--pkg` resolves native `.pc` metadata and loads installed VAPIs with
   their `.deps` files. `--vapidir` adds a directory to the search path.
   Installed bindings supply the supported native declarations used by an
@@ -64,7 +68,7 @@ The [frontend guide](../../../docs/vala.md) documents the supported subset.
 | Area | Work needed for parity |
 | --- | --- |
 | Imported interfaces and virtual methods | Expand imported vfunc coverage to signatures that depend on pending native ABI features. Compare against `valac` across packages and hosted targets. |
-| GObject properties and signals | Register source properties with GObject, including construct-only properties and notifications. Add source signal declaration, emission, and marshalling, and support imported signal handlers with parameters. |
+| GObject properties and signals | Expand property registration to additional types and interface properties. Add signal return values, default handlers, detailed signal syntax, and additional parameter types. |
 | Delegates and closures | Add bound methods and captures of objects and aggregates. Implement the native function, user-data, and destroy-notification convention for delegates that carry targets. |
 | Errors and async | Register error domains with GType. Lower `async` and `yield` to resumable functions with `.begin()` and `.end()` entry points and GIO callback support. Exercise error propagation through async and native callers. |
 | Ownership and nullable types | Implement weak references and nullable value boxing. Complete copy, move, borrow, and cleanup rules across locals, fields, array elements, parameters, returns, closures, and early exits. |
@@ -78,8 +82,8 @@ The [frontend guide](../../../docs/vala.md) documents the supported subset.
 
 1. Keep the headless `GLib.Initable` and GTK class vfunc fixtures passing
    as native ABI coverage expands.
-2. Add GObject property registration and signals. Extend delegate lifetimes
-   at native boundaries so callback targets and their owners stay valid.
+2. Expand native GObject property and signal signatures. Extend delegate
+   lifetimes at native boundaries so callback targets and their owners stay valid.
 3. Build async lowering on the existing error propagation and callback ABI.
    Extend ownership analysis, generic types, arrays, and iteration as their
    source and native ABI requirements are exercised.

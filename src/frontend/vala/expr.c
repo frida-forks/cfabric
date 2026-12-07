@@ -286,20 +286,20 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         p->temporaries = temporary.parent;
         return vala_collection_method(p, storage, receiver, name, args, count);
     }
-    if (vala_is_foreign(p, type) && vala_kind(p) == '.') {
-        for (uint16_t id = record; id != V_NO_RECORD; id = p->unit->records[id].parent) {
-            const char *builtin = p->unit->records[id].void_signal;
-            bool signal = builtin && cf_str_eq(name, cf_str_cstr(builtin));
-            for (size_t i = 0; i < p->unit->native_signal_count && !signal; i++) {
-                VNativeSignal entry = p->unit->native_signals[i];
-                signal = entry.record == id && cf_str_eq(entry.name, name);
-            }
-            if (!signal) continue;
-            p->pos++;
+    VNativeSignal signal = vala_find_signal(p, record, name);
+    if (signal.name.len) {
+        if (vala_take(p, '.')) {
             if (!vala_take_word(p, CF_STR_LIT("connect")))
                 cf_die(vala_line(p), "Vala: expected connect on '%.*s' signal", CF_STR_FMT(name));
-            return vala_connect_signal(p, receiver, name);
+            return vala_connect_signal(p, receiver, signal);
         }
+        receiver = hold_reference(p, receiver);
+        VExpr args[MAX_CALL_ARGS];
+        VTemporary temporary;
+        track_temporary(p, &temporary, &receiver);
+        uint8_t count = typed_arguments(p, args, 0, signal.params, signal.count);
+        p->temporaries = temporary.parent;
+        return vala_emit_signal(p, receiver, signal, args, count);
     }
     if (vala_kind(p) == '(') {
         VFunction *fn = vala_function(p, record, (CfStr){0}, name, false);
@@ -659,6 +659,14 @@ static VExpr primary(VParser *p) {
                 cf_die(token.line, "Vala: field '%.*s' is inaccessible", CF_STR_FMT(name));
             vala_require_runtime(p);
             return vala_member(p, field, p->self);
+        }
+    }
+    if (p->self != V_NONE && vala_kind(p) == '(') {
+        VNativeSignal signal = vala_find_signal(p, p->record, name);
+        if (signal.name.len) {
+            VExpr args[MAX_CALL_ARGS];
+            uint8_t count = typed_arguments(p, args, 0, signal.params, signal.count);
+            return vala_emit_signal(p, vala_value(VT(TY_STRUCT_BASE + p->record), p->self), signal, args, count);
         }
     }
     VFunction *special = vala_specialize(p, (CfStr){0}, name);

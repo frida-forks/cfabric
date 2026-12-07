@@ -1,9 +1,11 @@
 #include "vala.h"
+#include <float.h>
 
 /* GObjectClass starts with GTypeClass and five pointer-sized members
  * before its finalize callback. GTypeQuery has two words and two guint fields. */
 enum {
-    GOBJECT_CONSTRUCTOR_SLOT = 2, GOBJECT_FINALIZE_SLOT = 6, FUNDAMENTAL_FINALIZE_SLOT = 1, GTYPE_INTERFACE = 2 << 2,
+    GOBJECT_CONSTRUCTOR_SLOT = 2, GOBJECT_SET_PROPERTY_SLOT = 3, GOBJECT_GET_PROPERTY_SLOT = 4,
+    GOBJECT_FINALIZE_SLOT = 6, FUNDAMENTAL_FINALIZE_SLOT = 1, GTYPE_INTERFACE = 2 << 2,
     GTYPE_ABSTRACT = 1 << 4, GTYPE_FUNDAMENTAL_FLAGS = 15, GVALUE_NOCOPY_CONTENTS = 1 << 27,
 };
 enum { VALUE_INIT, VALUE_FREE, VALUE_COPY, VALUE_PEEK, VALUE_COLLECT, VALUE_LCOPY, VALUE_CORE_COUNT };
@@ -96,7 +98,84 @@ static void prepare_fundamental_helpers(VParser *p) {
     }
 }
 
+typedef struct {
+    const char *suffix;
+    VType abi;
+    int64_t minimum, maximum;
+    bool ranged;
+} VPropertyType;
+
+static VPropertyType property_type(VParser *p, VType type) {
+    if (vala_is_gobject(p, type)) return (VPropertyType){"object", VP(TY_VOID), 0, 0, false};
+    if (vala_is_enum(type) && type.base >= TY_STRUCT_BASE &&
+        p->unit->records[type.base - TY_STRUCT_BASE].type_function)
+        return (VPropertyType){type.enum_kind == 2 ? "flags" : "enum", vala_enum_integer(type), 0, 0, false};
+    if (type.array || type.stars || vala_is_enum(type)) return (VPropertyType){0};
+    switch (type.base) {
+    case TY_BOOL: return (VPropertyType){"boolean", VT(TY_BOOL), 0, 0, false};
+    case TY_I8: return (VPropertyType){"schar", VT(TY_I8), INT8_MIN, INT8_MAX, true};
+    case TY_U8: return (VPropertyType){"uchar", VT(TY_U8), 0, UINT8_MAX, true};
+    case TY_I16: return (VPropertyType){"int", VT(TY_I32), INT16_MIN, INT16_MAX, true};
+    case TY_U16: return (VPropertyType){"uint", VT(TY_U32), 0, UINT16_MAX, true};
+    case TY_I32: return (VPropertyType){"int", VT(TY_I32), INT32_MIN, INT32_MAX, true};
+    case TY_U32: return (VPropertyType){"uint", VT(TY_U32), 0, UINT32_MAX, true};
+    case TY_I64: return (VPropertyType){"int64", VT(TY_I64), INT64_MIN, INT64_MAX, true};
+    case TY_U64: return (VPropertyType){"uint64", VT(TY_U64), 0, -1, true};
+    case TY_F32: return (VPropertyType){"float", VT(TY_F32), 0, 0, true};
+    case TY_F64: return (VPropertyType){"double", VT(TY_F64), 0, 0, true};
+    case V_STRING: return (VPropertyType){"string", VT(V_STRING), 0, 0, false};
+    default: return (VPropertyType){0};
+    }
+}
+
+static bool public_accessor(VParser *p, uint16_t accessor) {
+    return accessor && !p->unit->functions[accessor - 1].private &&
+        !p->unit->functions[accessor - 1].protected;
+}
+
+static void prepare_properties(VParser *p, VRecord *record) {
+    bool get = false, set = false;
+    uint16_t id = 0;
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        VField *field = &p->unit->fields[record->first_field + i];
+        if (!field->property || field->static_member || field->private || field->protected) continue;
+        uint16_t accessor = field->getter ? field->getter : field->setter;
+        if (p->unit->functions[accessor - 1].override) continue;
+        if (!property_type(p, field->type).suffix) {
+            if (field->construct || field->construct_only)
+                cf_die(vala_line(p), "Vala: unsupported native construction property type");
+            continue;
+        }
+        bool readable = public_accessor(p, field->getter);
+        bool writable = public_accessor(p, field->setter);
+        if (!readable && !writable) continue;
+        field->gproperty = ++id;
+        get |= readable;
+        set |= writable;
+    }
+    if (get) record->get_property_core = vala_native_core(p, "get_property", 4) + 1;
+    if (set) record->set_property_core = vala_native_core(p, "set_property", 4) + 1;
+    if (get) g_cf.param_types[g_cf.cores[record->get_property_core - 1].param_offset + 1] = vala_abi_type(VT(TY_U32));
+    if (set) g_cf.param_types[g_cf.cores[record->set_property_core - 1].param_offset + 1] = vala_abi_type(VT(TY_U32));
+}
+
+static void install_properties(VParser *p, const VRecord *record, uint16_t klass);
+static void install_signals(VParser *p, uint16_t record, uint16_t klass);
+static void emit_property_bridge(VParser *p, const VRecord *record, bool setter);
+
 void vala_prepare_gtypes(VParser *p) {
+    for (size_t i = 0; i < p->unit->native_signal_count; i++) {
+        const VNativeSignal *signal = &p->unit->native_signals[i];
+        if (signal->external) continue;
+        if (!p->unit->records[signal->record].gobject)
+            cf_die(vala_line(p), "Vala: source signals require a GObject class or interface");
+        for (uint8_t j = 0; j < signal->count; j++) {
+            VType type = p->unit->params[signal->params + j].type;
+            if (!property_type(p, type).suffix)
+                cf_die(vala_line(p), "Vala: unsupported parameter type for GObject signal '%.*s'",
+                       CF_STR_FMT(signal->name));
+        }
+    }
     for (uint16_t id = 0; id < p->unit->record_count; id++) {
         VRecord *record = &p->unit->records[id];
         if (record->construct_block && !record->gobject)
@@ -108,6 +187,7 @@ void vala_prepare_gtypes(VParser *p) {
         record->type_cache = vala_global_storage(p, "type_cache", word_size, false);
         record->class_init = vala_native_core(p, "class_init", 2);
         if (record->interface) continue;
+        if (record->gobject) prepare_properties(p, record);
         if (record->fundamental) prepare_fundamental_helpers(p);
         for (uint16_t i = 0; i < record->interface_count; i++)
             p->unit->interfaces[record->first_interface + i].init_core = vala_native_core(p, "interface_init", 2);
@@ -346,6 +426,8 @@ static void emit_class_init(VParser *p, uint16_t id, const VRecord *record) {
             vala_store_pointer(p, address, 0, implementation);
         }
     }
+    install_properties(p, record, klass);
+    install_signals(p, id, klass);
     vala_initialize_static_fields(p, id);
     end_helper(p, core, V_NONE);
 }
@@ -505,6 +587,8 @@ void vala_emit_gtypes(VParser *p) {
         if ((!record->gobject && !record->fundamental) || record->foreign) continue;
         emit_type_getter(p, id, record);
         emit_class_init(p, id, record);
+        if (record->get_property_core) emit_property_bridge(p, record, false);
+        if (record->set_property_core) emit_property_bridge(p, record, true);
         if (record->construct_block) emit_construct_block(p, record);
         if (!record->interface) {
             for (uint16_t i = 0; i < record->interface_count; i++)
@@ -552,10 +636,177 @@ static uint16_t equals(VParser *p, uint16_t value, uint32_t expected) {
 
 static VExpr property_name(VParser *p, CfStr name) {
     char text[CF_IDENT_SIZE];
-    if (name.len >= sizeof(text)) cf_die(vala_line(p), "Vala: construction property name is too long");
+    if (name.len >= sizeof(text)) cf_die(vala_line(p), "Vala: GObject member name is too long");
     for (size_t i = 0; i < name.len; i++) text[i] = name.ptr[i] == '_' ? '-' : name.ptr[i];
     text[name.len] = '\0';
     return literal(p, text, name.len);
+}
+
+VNativeSignal vala_find_signal(VParser *p, uint16_t record, CfStr name) {
+    for (uint16_t id = record; id != V_NO_RECORD; id = p->unit->records[id].parent) {
+        const VRecord *klass = &p->unit->records[id];
+        for (size_t i = 0; i < p->unit->native_signal_count; i++) {
+            VNativeSignal signal = p->unit->native_signals[i];
+            if (signal.record == id && cf_str_eq(signal.name, name)) return signal;
+        }
+        if (klass->void_signal && cf_str_eq(name, cf_str_cstr(klass->void_signal)))
+            return (VNativeSignal){.name = name, .record = id, .external = true};
+        for (uint16_t i = 0; i < klass->interface_count; i++) {
+            uint16_t iface = p->unit->interfaces[klass->first_interface + i].record;
+            VNativeSignal signal = vala_find_signal(p, iface, name);
+            if (signal.name.len) return signal;
+        }
+    }
+    return (VNativeSignal){0};
+}
+
+VExpr vala_emit_signal(VParser *p, VExpr receiver, VNativeSignal signal, VExpr *args, uint8_t count) {
+    if (count != signal.count)
+        cf_die(vala_line(p), "Vala: wrong number of arguments to signal '%.*s'", CF_STR_FMT(signal.name));
+    VBinding binding = {.path = "signal emission", .symbol = "g_signal_emit_by_name",
+                        .result = VT(TY_VOID), .params = {VP(TY_VOID), VT(V_STRING)},
+                        .count = 2, .variadic = true, .flags = V_BIND_GOBJECT};
+    VExpr instance = vala_rvalue(p, receiver);
+    VExpr values[MAX_CALL_ARGS] = {pointer(instance.wire), property_name(p, signal.name)};
+    for (uint8_t i = 0; i < count; i++) {
+        if (args[i].argument_mode != V_IN)
+            cf_die(vala_line(p), "Vala: signal arguments must be passed by value");
+        values[2 + i] = vala_convert(p, args[i], p->unit->params[signal.params + i].type, false);
+    }
+    VExpr result = vala_call_binding(p, &binding, values, count + 2);
+    vala_discard(p, instance);
+    return result;
+}
+
+static void install_signals(VParser *p, uint16_t record, uint16_t klass) {
+    VType gtype = vala_gtype();
+    unsigned word = cf_ptr_size();
+    for (size_t i = 0; i < p->unit->native_signal_count; i++) {
+        const VNativeSignal *signal = &p->unit->native_signals[i];
+        if (signal->record != record || signal->external) continue;
+        VExpr types = empty_pointer(p);
+        if (signal->count) {
+            types = pointer(vala_stack(p, word * signal->count, word));
+            for (uint8_t j = 0; j < signal->count; j++) {
+                VType param = p->unit->params[signal->params + j].type;
+                vala_store_pointer(p, types.wire, j * word, vala_typeof(p, param).wire);
+            }
+        }
+        VExpr zero = empty_pointer(p);
+        native(p, "g_signal_newv", VT(TY_U32), (VExpr[]){
+            property_name(p, signal->name), vala_value(gtype, vala_load_pointer(p, klass, 0)),
+            vala_value(VT(TY_U32), vala_int(p, 2)), /* G_SIGNAL_RUN_LAST */
+            zero, zero, zero, zero, vala_value(gtype, vala_int(p, 4)), /* G_TYPE_NONE */
+            vala_value(VT(TY_U32), vala_int(p, signal->count)), types,
+        }, 10);
+    }
+}
+
+static VExpr property_default(VParser *p, const VField *field, VType type) {
+    if (field->initializer && !vala_is_gobject(p, field->type)) {
+        uint32_t pos = p->pos;
+        CfStr space = p->space;
+        uint16_t record = p->record;
+        p->pos = field->initializer;
+        p->record = field->record;
+        p->space = p->unit->records[field->record].space;
+        bool constant = vala_constant_initializer(p, field->initializer_end);
+        VConstant value = constant ? vala_constant_expression(p, field->type) : (VConstant){0};
+        p->pos = pos;
+        p->record = record;
+        p->space = space;
+        if (constant) return vala_convert(p, vala_constant(p, value), type, true);
+    }
+    return vala_constant(p, (VConstant){.type = type});
+}
+
+static VExpr property_bound(VParser *p, VPropertyType type, bool maximum) {
+    VConstant value = {.type = type.abi, .bits = maximum ? type.maximum : type.minimum};
+    if (type.abi.base == TY_F32) {
+        float bound = maximum ? FLT_MAX : -FLT_MAX;
+        uint32_t bits;
+        memcpy(&bits, &bound, sizeof(bits));
+        value.bits = bits;
+    } else if (type.abi.base == TY_F64) {
+        double bound = maximum ? DBL_MAX : -DBL_MAX;
+        memcpy(&value.bits, &bound, sizeof(bound));
+    }
+    return vala_constant(p, value);
+}
+
+static void install_properties(VParser *p, const VRecord *record, uint16_t klass) {
+    if (!record->get_property_core && !record->set_property_core) return;
+    if (record->set_property_core)
+        vala_store_pointer(p, klass, GOBJECT_SET_PROPERTY_SLOT * cf_ptr_size(),
+                           vala_core_pointer(p, record->set_property_core - 1));
+    if (record->get_property_core)
+        vala_store_pointer(p, klass, GOBJECT_GET_PROPERTY_SLOT * cf_ptr_size(),
+                           vala_core_pointer(p, record->get_property_core - 1));
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        const VField *field = &p->unit->fields[record->first_field + i];
+        if (!field->gproperty) continue;
+        VPropertyType type = property_type(p, field->type);
+        VExpr name = property_name(p, field->name);
+        VExpr args[7] = {name, name, name};
+        uint8_t count = 3;
+        bool object = vala_is_gobject(p, field->type);
+        if (object || vala_is_enum(field->type)) args[count++] = vala_typeof(p, field->type);
+        if (type.ranged) {
+            args[count++] = property_bound(p, type, false);
+            args[count++] = property_bound(p, type, true);
+        }
+        if (!object) args[count++] = property_default(p, field, type.abi);
+        unsigned flags = (public_accessor(p, field->getter) ? 1u : 0u) |
+            (public_accessor(p, field->setter) ? 2u : 0u) |
+            (field->construct ? 4u : 0u) | (field->construct_only ? 8u : 0u) | (1u << 30);
+        args[count++] = vala_value(VT(TY_U32), vala_int(p, flags));
+        char symbol[48];
+        snprintf(symbol, sizeof(symbol), "g_param_spec_%s", !strcmp(type.suffix, "schar") ? "char" : type.suffix);
+        VExpr spec = native(p, symbol, VP(TY_VOID), args, count);
+        VExpr property_id = vala_value(VT(TY_U32), vala_int(p, field->gproperty));
+        native(p, "g_object_class_install_property", VT(TY_VOID), (VExpr[]){pointer(klass), property_id, spec}, 3);
+    }
+}
+
+static void emit_property_bridge(VParser *p, const VRecord *record, bool setter) {
+    IPCore *core = begin_helper(p, (setter ? record->set_property_core : record->get_property_core) - 1);
+    uint16_t object = vala_read_parameter(p, VP(TY_VOID));
+    uint16_t id = vala_read_parameter(p, VT(TY_U32));
+    VExpr value = pointer(vala_read_parameter(p, VP(TY_VOID)));
+    (void)vala_slot(p, VP(TY_VOID));
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        const VField *field = &p->unit->fields[record->first_field + i];
+        uint16_t accessor = setter ? field->setter : field->getter;
+        if (!field->gproperty || !public_accessor(p, accessor)) continue;
+        const VFunction *function = &p->unit->functions[accessor - 1];
+        VPropertyType type = property_type(p, field->type);
+        uint32_t next = cf_new_label(vala_line(p));
+        vala_branch(p, OP_BRZ, equals(p, id, field->gproperty), next);
+        VExpr receiver = vala_value(VT(TY_STRUCT_BASE + field->record), object);
+        char symbol[48];
+        if (setter) {
+            snprintf(symbol, sizeof(symbol), "g_value_get_%s", type.suffix);
+            VExpr argument = native(p, symbol, type.abi, &value, 1);
+            if (vala_is_gobject(p, field->type) || vala_is_enum(field->type)) argument.type = field->type;
+            vala_call_function(p, function, receiver, &argument, 1);
+        } else {
+            VExpr result = vala_call_function(p, function, receiver, NULL, 0);
+            bool transfer = vala_types_equal(field->type, VT(V_STRING)) || vala_is_gobject(p, field->type);
+            snprintf(symbol, sizeof(symbol), "g_value_%s_%s", transfer ? "take" : "set", type.suffix);
+            VExpr argument = vala_value(type.abi, result.wire);
+            native(p, symbol, VT(TY_VOID), (VExpr[]){value, argument}, 2);
+        }
+        vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+        vala_branch(p, OP_LABEL, V_NONE, next);
+    }
+    end_helper(p, core, V_NONE);
+}
+
+void vala_notify_property(VParser *p, const VFunction *setter) {
+    const VFunction *origin = vala_dispatch_origin(p, setter);
+    const VField *field = &p->unit->fields[origin->accessor_field];
+    if (!field->gproperty) return;
+    native(p, "g_object_notify", VT(TY_VOID), (VExpr[]){pointer(p->self), property_name(p, field->name)}, 2);
 }
 
 static void collect_property(VParser *p, uint16_t value, VExpr type, VExpr source, uint16_t collected) {

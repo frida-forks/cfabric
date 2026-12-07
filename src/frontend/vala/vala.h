@@ -67,9 +67,9 @@ typedef struct {
     uint32_t offset;
     uint32_t initializer, initializer_end;
     uint32_t lock_offset, global_offset;
-    uint16_t getter, setter, record;
+    uint16_t getter, setter, record, gproperty;
     bool private, protected, managed_string, private_storage;
-    bool property, readable, writable, storage, locked, static_member;
+    bool property, readable, writable, storage, locked, static_member, construct, construct_only;
 } VField;
 
 enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_LIST, V_COLLECTION_SLIST,
@@ -90,7 +90,7 @@ typedef struct {
     uint32_t type_cache, private_offset, private_size, private_member, parent_finalize, class_base_size;
     uint32_t instance_base_size, parent_constructor;
     uint16_t type_core, class_init, instance_init, finalize, native_root;
-    uint16_t construct_block, constructor_core;
+    uint16_t construct_block, constructor_core, get_property_core, set_property_core;
     uint16_t static_construct_block, static_init_core;
     uint32_t static_once;
     VType key_type, element_type;
@@ -179,7 +179,10 @@ typedef struct {
 
 typedef struct {
     CfStr name;
+    uint32_t params;
     uint16_t record;
+    uint8_t count;
+    bool external;
 } VNativeSignal;
 
 typedef struct {
@@ -192,8 +195,9 @@ typedef struct {
 
 typedef struct {
     CfStr space;
-    uint32_t body, captures, count;
+    uint32_t body, captures, count, params;
     uint16_t callback, destroy, record;
+    uint8_t parameter_count;
 } VSignalClosure;
 
 typedef struct {
@@ -438,7 +442,9 @@ VExpr vala_constant_ref(VParser *p, VConstantDecl *decl);
 void vala_initialize_fields(VParser *p, uint16_t record, uint16_t address);
 void vala_initialize_static_fields(VParser *p, uint16_t record);
 void vala_cleanup_fields(VParser *p, uint16_t record, uint16_t address);
-VExpr vala_connect_signal(VParser *p, VExpr receiver, CfStr signal);
+VNativeSignal vala_find_signal(VParser *p, uint16_t record, CfStr name);
+VExpr vala_connect_signal(VParser *p, VExpr receiver, VNativeSignal signal);
+VExpr vala_emit_signal(VParser *p, VExpr receiver, VNativeSignal signal, VExpr *args, uint8_t count);
 void vala_import_gobject(VParser *p);
 bool vala_gobject_constant(VParser *p, CfStr path, VExpr *out);
 VExpr vala_typeof(VParser *p, VType type);
@@ -455,6 +461,7 @@ uint16_t vala_call_abi(VParser *p, uint8_t op, int id, VType result,
                        VExpr *args, uint8_t count, uint8_t fixed);
 void vala_prepare_gtypes(VParser *p);
 void vala_emit_gtypes(VParser *p);
+void vala_notify_property(VParser *p, const VFunction *setter);
 VExpr vala_new_gobject(VParser *p, VType type);
 VExpr vala_new_gobject_with(VParser *p, VType type, uint16_t gtype, VObjectArgument *properties, uint8_t count);
 VExpr vala_new_fundamental(VParser *p, VType type);
