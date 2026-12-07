@@ -9,6 +9,7 @@ typedef struct {
     uint64_t possible[CF_CHECKED_MAX_BLOCKS][CF_CHECKED_PLACE_WORDS];
     uint64_t conditional[CF_CHECKED_PLACE_WORDS];
     uint16_t flags[MAX_LOCALS];
+    bool has_heap;
 } CleanupFacts;
 
 typedef struct {
@@ -40,6 +41,10 @@ static bool scalar_type(CfCheckedType type) {
 
 static bool reference_type(CfCheckedType type) {
     return type >= CF_CHECKED_SHARED_BOOL && type <= CF_CHECKED_EXCLUSIVE_I64;
+}
+
+static bool has_two_edges(CfCheckedTermKind kind) {
+    return kind == CF_CHECKED_BRANCH || kind == CF_CHECKED_ALLOC;
 }
 
 static bool exclusive_reference(CfCheckedType type) {
@@ -80,17 +85,26 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
             return reject(error, no_span, "invalid cleanup order", no_place);
         memset(cleanup->owners, 0, sizeof(cleanup->owners));
         memset(cleanup->conditional, 0, sizeof(cleanup->conditional));
+        cleanup->has_heap = false;
         for (uint16_t i = 0; i < fn->drop_count; i++) {
             uint16_t place = fn->drop_order[i];
-            if (place >= fn->place_count || is_initialized(cleanup->owners, place) ||
-                !scalar_type(fn->places[place].type))
+            if (place >= fn->place_count || is_initialized(cleanup->owners, place))
                 return reject(error, no_span, "invalid cleanup order", no_place);
+            CfCheckedType type = fn->places[place].type;
+            if (!scalar_type(type) && type != CF_CHECKED_OWNED_I64)
+                return reject(error, no_span, "invalid cleanup order", no_place);
+            cleanup->has_heap |= type == CF_CHECKED_OWNED_I64;
             initialize_place(cleanup->owners, place);
         }
     }
     for (uint16_t p = 0; p < fn->place_count; p++) {
         const CfCheckedPlace *place = &fn->places[p];
         if (scalar_type(place->type)) continue;
+        if (place->type == CF_CHECKED_OWNED_I64) {
+            if (p < fn->param_count || !cleanup || !is_initialized(cleanup->owners, p))
+                return reject(error, no_span, "heap owner must be a local listed for cleanup", place->name);
+            continue;
+        }
         if (!borrows || !reference_type(place->type))
             return reject(error, no_span, "invalid place type", fn->places[p].name);
         if (p < fn->param_count)
@@ -120,6 +134,8 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
             CfCheckedType type = dest->type;
             switch (op->opcode) {
             case CF_CHECKED_CONST:
+                if (type == CF_CHECKED_OWNED_I64)
+                    return reject(error, op->span, "cannot construct a heap owner from a constant", dest->name);
                 if (!scalar_type(type))
                     return reject(error, op->span, "cannot construct a reference from a constant", dest->name);
                 if (type == CF_CHECKED_BOOL && op->value.constant != 0 && op->value.constant != 1)
@@ -147,10 +163,13 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
             case CF_CHECKED_BORROW: {
                 uint16_t place = op->value.borrow.place, loan = op->value.borrow.loan;
                 if (!borrows || loan >= fn->loan_count || borrows->origins[loan] ||
-                    !reference_type(type) || place >= fn->place_count ||
-                    fn->places[place].type != pointee_type(type))
+                    !reference_type(type) || place >= fn->place_count)
                     return reject(error, op->span, "invalid loan definition", dest->name);
-                if (cleanup && is_initialized(cleanup->owners, place))
+                CfCheckedType referent = fn->places[place].type;
+                bool heap = referent == CF_CHECKED_OWNED_I64;
+                if ((heap ? CF_CHECKED_I64 : referent) != pointee_type(type))
+                    return reject(error, op->span, "invalid loan definition", dest->name);
+                if (!heap && cleanup && is_initialized(cleanup->owners, place))
                     return reject(error, op->span, "cannot borrow a place scheduled for cleanup",
                                   fn->places[place].name);
                 borrows->origins[loan] = op;
@@ -178,6 +197,10 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
                 if (!borrows || !scalar_type(type) || (cleanup && is_initialized(cleanup->owners, op->dest)))
                     return reject(error, op->span, "invalid storage lifetime operand", dest->name);
                 break;
+            case CF_CHECKED_RELEASE:
+                if (type != CF_CHECKED_OWNED_I64)
+                    return reject(error, op->span, "release requires a heap owner", dest->name);
+                break;
             default:
                 return reject(error, op->span, "unknown checked operation", no_place);
             }
@@ -194,9 +217,18 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
             if (term->target >= fn->block_count || term->otherwise >= fn->block_count)
                 return reject(error, term->span, "invalid branch target", no_place);
             break;
+        case CF_CHECKED_ALLOC:
+            if (term->value >= fn->place_count || fn->places[term->value].type != CF_CHECKED_OWNED_I64)
+                return reject(error, term->span, "allocation requires a heap owner destination", no_place);
+            if (term->target >= fn->block_count || term->otherwise >= fn->block_count ||
+                term->target == term->otherwise)
+                return reject(error, term->span, "invalid allocation edges", no_place);
+            break;
         case CF_CHECKED_RETURN:
             if (term->value < fn->place_count && reference_type(fn->places[term->value].type))
                 return reject(error, term->span, "cannot return a local reference", fn->places[term->value].name);
+            if (term->value < fn->place_count && fn->places[term->value].type == CF_CHECKED_OWNED_I64)
+                return reject(error, term->span, "cannot return a local heap owner", fn->places[term->value].name);
             if (term->value >= fn->place_count || fn->places[term->value].type != fn->result)
                 return reject(error, term->span, "return place has the wrong type", no_place);
             if (cleanup && is_initialized(cleanup->owners, term->value))
@@ -221,6 +253,8 @@ static uint16_t source_place(const CfCheckedOp *op) {
         return op->value.source;
     case CF_CHECKED_BORROW:
         return op->value.borrow.place;
+    case CF_CHECKED_RELEASE:
+        return op->dest;
     default:
         return WIRE_NONE;
     }
@@ -242,7 +276,11 @@ static bool changes_lifetime(const CfCheckedOp *op) {
 static void transfer_availability(uint64_t *facts, const CfCheckedOp *op) {
     if (op->opcode == CF_CHECKED_MOVE) clear_place(facts, op->value.source);
     if (writes_value(op)) initialize_place(facts, op->dest);
-    else if (changes_lifetime(op)) clear_place(facts, op->dest);
+    else if (changes_lifetime(op) || op->opcode == CF_CHECKED_RELEASE) clear_place(facts, op->dest);
+}
+
+static bool updates_owner(const CfCheckedOp *op, const CleanupFacts *cleanup) {
+    return (writes_value(op) || op->opcode == CF_CHECKED_RELEASE) && is_initialized(cleanup->owners, op->dest);
 }
 
 static void transfer_borrows(const CfCheckedFunction *fn, const CfCheckedOp *op,
@@ -283,23 +321,28 @@ static void transfer_borrows(const CfCheckedFunction *fn, const CfCheckedOp *op,
     }
 }
 
+static bool consumes_place(const CfCheckedOp *op, uint16_t place) {
+    return (op->opcode == CF_CHECKED_MOVE && op->value.source == place) ||
+           (op->opcode == CF_CHECKED_RELEASE && op->dest == place);
+}
+
 static const CfCheckedOp *last_place_change(const CfCheckedFunction *fn, uint32_t first,
                                             uint32_t end, uint16_t place) {
     while (end > first) {
         const CfCheckedOp *op = &fn->ops[--end];
         if (((writes_value(op) || changes_lifetime(op)) && op->dest == place) ||
-            (op->opcode == CF_CHECKED_MOVE && op->value.source == place))
+            consumes_place(op, place))
             return op;
     }
     return NULL;
 }
 
-/* Find one move that reaches the failed read without a reinitialization.
+/* Find one move or release that reaches the failed read without a reinitialization.
  * The solver needs only availability bits. Diagnostic tracking starts here. */
-static const CfCheckedOp *move_origin(const CfCheckedFunction *fn, const CfCheckedScratch *scratch,
-                                      uint16_t block, uint32_t read_op, uint16_t place) {
+static const CfCheckedOp *unavailable_origin(const CfCheckedFunction *fn, const CfCheckedScratch *scratch,
+                                             uint16_t block, uint32_t read_op, uint16_t place) {
     const CfCheckedOp *change = last_place_change(fn, fn->blocks[block].first_op, read_op, place);
-    if (change) return change->dest == place ? NULL : change;
+    if (change) return consumes_place(change, place) ? change : NULL;
     if (fn->block_count == 1 && fn->blocks[0].term.kind == CF_CHECKED_RETURN) return NULL;
 
     uint16_t pending[CF_CHECKED_MAX_BLOCKS] = {block};
@@ -312,11 +355,13 @@ static const CfCheckedOp *move_origin(const CfCheckedFunction *fn, const CfCheck
             const CfCheckedBlock *pred = &fn->blocks[b];
             const CfCheckedTerm *term = &pred->term;
             if (term->kind == CF_CHECKED_RETURN ||
-                (term->target != target && (term->kind != CF_CHECKED_BRANCH || term->otherwise != target)))
+                (term->target != target && (!has_two_edges(term->kind) || term->otherwise != target)))
+                continue;
+            if (term->kind == CF_CHECKED_ALLOC && term->value == place && term->target == target)
                 continue;
             visited[b] = true;
             change = last_place_change(fn, pred->first_op, pred->first_op + pred->op_count, place);
-            if (change && change->dest != place) return change;
+            if (change && consumes_place(change, place)) return change;
             if (!change) pending[count++] = b;
         }
     }
@@ -327,10 +372,15 @@ static bool reject_read(const CfCheckedFunction *fn, const CfCheckedScratch *scr
                         uint16_t block, uint32_t read_op, uint16_t place, CfCheckedSpan span,
                         CfCheckedError *error) {
     if (!error) return false;
-    const CfCheckedOp *move = move_origin(fn, scratch, block, read_op, place);
-    if (move) {
+    const CfCheckedOp *origin = unavailable_origin(fn, scratch, block, read_op, place);
+    if (origin && origin->opcode == CF_CHECKED_RELEASE) {
+        reject(error, span, "read of possibly released owner", fn->places[place].name);
+        error->release_span = origin->span;
+        return false;
+    }
+    if (origin) {
         reject(error, span, "read of possibly moved-from place", fn->places[place].name);
-        error->move_span = move->span;
+        error->move_span = origin->span;
         return false;
     }
     return reject(error, span, "read of possibly uninitialized place", fn->places[place].name);
@@ -378,7 +428,7 @@ static bool check_borrow_accesses(const CfCheckedFunction *fn, const CfCheckedOp
                                borrows, loan);
     }
     if (source != WIRE_NONE) {
-        bool write = op->opcode == CF_CHECKED_MOVE ||
+        bool write = op->opcode == CF_CHECKED_MOVE || op->opcode == CF_CHECKED_RELEASE ||
             (op->opcode == CF_CHECKED_BORROW && exclusive_reference(places[op->dest].type));
         if (reference_type(places[source].type)) {
             if (!check_reference(places, source, op->span, borrows, state, error)) return false;
@@ -388,7 +438,7 @@ static bool check_borrow_accesses(const CfCheckedFunction *fn, const CfCheckedOp
     }
     if (op->opcode == CF_CHECKED_STORE)
         return check_reference(places, op->dest, op->span, borrows, state, error);
-    if ((writes_value(op) || changes_lifetime(op)) && scalar_type(places[op->dest].type))
+    if ((writes_value(op) || changes_lifetime(op)) && !reference_type(places[op->dest].type))
         return check_access(places, op->dest, op->span, true, op->opcode == CF_CHECKED_STORAGE_LIVE,
                             borrows, state, error);
     return true;
@@ -410,8 +460,8 @@ static bool verify_block_reads(const CfCheckedFunction *fn, const CfCheckedScrat
             if (!check_borrow_accesses(fn, op, source, borrows, state, error)) return false;
             transfer_borrows(fn, op, borrows, state);
         }
-        if (cleanup && writes_value(op) && is_initialized(cleanup->owners, op->dest)) {
-            if (is_initialized(cleanup->possible[b], op->dest))
+        if (cleanup && updates_owner(op, cleanup)) {
+            if (writes_value(op) && is_initialized(cleanup->possible[b], op->dest))
                 return reject(error, op->span, "write would replace a possibly live owner",
                               fn->places[op->dest].name);
             transfer_availability(cleanup->possible[b], op);
@@ -420,8 +470,24 @@ static bool verify_block_reads(const CfCheckedFunction *fn, const CfCheckedScrat
     }
     const CfCheckedTerm *term = &block->term;
     if (term->kind == CF_CHECKED_GOTO) return true;
+    if (term->kind == CF_CHECKED_ALLOC) {
+        if (borrows && !check_access(fn->places, term->value, term->span, true, false, borrows, state, error))
+            return false;
+        if (is_initialized(cleanup->possible[b], term->value))
+            return reject(error, term->span, "allocation would replace a possibly live owner",
+                          fn->places[term->value].name);
+        return true;
+    }
     if (!is_initialized(facts, term->value))
         return reject_read(fn, scratch, b, end, term->value, term->span, error);
+    if (term->kind == CF_CHECKED_RETURN && borrows && cleanup && cleanup->has_heap) {
+        for (uint16_t i = 0; i < fn->drop_count; i++) {
+            uint16_t owner = fn->drop_order[i];
+            if (fn->places[owner].type == CF_CHECKED_OWNED_I64 &&
+                !check_access(fn->places, owner, term->span, true, false, borrows, state, error))
+                return false;
+        }
+    }
     return !borrows || check_access(fn->places, term->value, term->span, false, false, borrows, state, error);
 }
 
@@ -500,14 +566,20 @@ static bool verify(const CfCheckedFunction *fn, CfCheckedScratch *scratch,
         for (uint32_t i = block->first_op; i < block->first_op + block->op_count; i++) {
             const CfCheckedOp *op = &fn->ops[i];
             transfer_availability(facts, op);
-            if (cleanup && writes_value(op) && is_initialized(cleanup->owners, op->dest))
+            if (cleanup && updates_owner(op, cleanup))
                 transfer_availability(possible, op);
             if (borrows) transfer_borrows(fn, op, borrows, state);
         }
-        if (block->term.kind != CF_CHECKED_RETURN)
-            merge_predecessor(scratch, &pending, words, block->term.target, facts, cleanup, possible, borrows, state);
-        if (block->term.kind == CF_CHECKED_BRANCH)
-            merge_predecessor(scratch, &pending, words, block->term.otherwise, facts, cleanup, possible, borrows, state);
+        const CfCheckedTerm *term = &block->term;
+        if (term->kind == CF_CHECKED_ALLOC) {
+            merge_predecessor(scratch, &pending, words, term->otherwise, facts, cleanup, possible, borrows, state);
+            initialize_place(facts, term->value);
+            initialize_place(possible, term->value);
+        }
+        if (term->kind != CF_CHECKED_RETURN)
+            merge_predecessor(scratch, &pending, words, term->target, facts, cleanup, possible, borrows, state);
+        if (term->kind == CF_CHECKED_BRANCH)
+            merge_predecessor(scratch, &pending, words, term->otherwise, facts, cleanup, possible, borrows, state);
     }
 
     /* Check every reachable read with the converged input facts. Solving
@@ -617,6 +689,21 @@ static void write_drop_flag(uint16_t flag, uint16_t *values, bool live) {
     cf_ir_append(OP_FFLOP_WR, flags, 0, wire, WIRE_NONE, WIRE_NONE, flag);
 }
 
+static void lower_allocation(const CfCheckedTerm *term, const CleanupFacts *cleanup,
+                             const CfCheckedDropHook *hook, IPCore *core, uint16_t *values,
+                             uint32_t label_base, uint16_t block) {
+    uint16_t address = hook->allocate(core, sizeof(int64_t), hook->context);
+    cf_ir_append(OP_BRZ, 0, 0, address, WIRE_NONE, WIRE_NONE, label_base + term->otherwise);
+    uint16_t zero = cf_ir_append(OP_CONST, FLAG_PURE | FLAG_NONNEG, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
+                                 cf_add_const(0));
+    cf_ir_append(OP_MEM_ST, 0, MEM_I64, address, WIRE_NONE, zero, 0);
+    cf_ir_append(OP_FFLOP_WR, 0, 0, address, WIRE_NONE, WIRE_NONE, term->value);
+    uint16_t flag = cleanup->flags[term->value];
+    if (flag != WIRE_NONE) write_drop_flag(flag, values, true);
+    if (term->target != block + 1)
+        cf_ir_append(OP_JMP, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, label_base + term->target);
+}
+
 static void lower_drops(const CfCheckedFunction *fn, const CfCheckedScratch *scratch,
                         const CleanupFacts *cleanup, const CfCheckedDropHook *hook,
                         IPCore *core, uint16_t b, uint16_t *values) {
@@ -646,7 +733,7 @@ static bool entry_is_targeted(const CfCheckedFunction *fn) {
     for (uint16_t b = 0; b < fn->block_count; b++) {
         const CfCheckedTerm *term = &fn->blocks[b].term;
         if (term->kind != CF_CHECKED_RETURN &&
-            (term->target == 0 || (term->kind == CF_CHECKED_BRANCH && term->otherwise == 0)))
+            (term->target == 0 || (has_two_edges(term->kind) && term->otherwise == 0)))
             return true;
     }
     return false;
@@ -661,9 +748,20 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
     uint16_t slots = fn->place_count;
     uint16_t stack_offsets[MAX_LOCALS], frame = 0;
     const uint16_t *offsets = NULL;
+    bool hosted_arm64 = g_cf.target_arch == ARCH_ARM64 && g_cf.target_os != CF_OS_WINDOWS &&
+                        !(g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
+    if (cleanup && cleanup->has_heap) {
+        if (!hosted_arm64)
+            return reject(error, (CfCheckedSpan){0}, "checked heap owners require hosted ARM64 lowering", (CfStr){0});
+        if (!hook->allocate || !hook->max_alloc_nodes)
+            return reject(error, (CfCheckedSpan){0}, "checked heap owners require an allocation hook", (CfStr){0});
+        for (uint32_t i = 0; i < fn->op_count; i++)
+            if (fn->ops[i].opcode == CF_CHECKED_RELEASE) nodes += 1u + hook->max_nodes;
+        for (uint16_t b = 0; b < fn->block_count; b++)
+            if (fn->blocks[b].term.kind == CF_CHECKED_ALLOC) nodes += 5u + hook->max_alloc_nodes;
+    }
     if (fn->loan_count) {
-        if (g_cf.target_arch != ARCH_ARM64 || g_cf.target_os == CF_OS_WINDOWS ||
-            (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL)))
+        if (!hosted_arm64)
             return reject(error, (CfCheckedSpan){0}, "checked references require hosted ARM64 lowering", (CfStr){0});
         memset(stack_offsets, 0xff, sizeof(stack_offsets));
         offsets = stack_offsets;
@@ -671,6 +769,7 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
             const CfCheckedOp *op = &fn->ops[i];
             if (op->opcode != CF_CHECKED_BORROW) continue;
             uint16_t place = op->value.borrow.place;
+            if (fn->places[place].type == CF_CHECKED_OWNED_I64) continue;
             if (stack_offsets[place] != WIRE_NONE) continue;
             stack_offsets[place] = frame;
             frame += 8;
@@ -689,7 +788,7 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
             nodes += 2u * (slots - fn->place_count);
             for (uint32_t i = 0; i < fn->op_count; i++) {
                 const CfCheckedOp *op = &fn->ops[i];
-                if (writes_value(op) && cleanup->flags[op->dest] != WIRE_NONE) nodes += 2;
+                if (updates_owner(op, cleanup) && cleanup->flags[op->dest] != WIRE_NONE) nodes += 2;
                 if (op->opcode == CF_CHECKED_MOVE && cleanup->flags[op->value.source] != WIRE_NONE)
                     nodes += 2;
             }
@@ -764,6 +863,13 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
             cf_ir_append(OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, label_base + b);
         for (uint32_t i = block->first_op; i < block->first_op + block->op_count; i++) {
             const CfCheckedOp *op = &fn->ops[i];
+            if (op->opcode == CF_CHECKED_RELEASE) {
+                uint16_t owner = op->dest;
+                hook->emit(core, owner, lower_slot(fn, values, owner), hook->context);
+                values[owner] = WIRE_NONE;
+                if (cleanup->flags[owner] != WIRE_NONE) write_drop_flag(cleanup->flags[owner], values, false);
+                continue;
+            }
             if (op->opcode == CF_CHECKED_STORE) {
                 uint16_t wire = lower_read(fn, values, offsets, op->value.source);
                 uint16_t address = lower_slot(fn, values, op->dest);
@@ -778,7 +884,8 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
                 wire = cf_ir_append(OP_CONST, FLAG_PURE | flags, 0, WIRE_NONE, WIRE_NONE,
                                     WIRE_NONE, cf_add_const(op->value.constant));
             } else if (op->opcode == CF_CHECKED_BORROW) {
-                wire = stack_address(offsets[op->value.borrow.place]);
+                uint16_t place = op->value.borrow.place;
+                wire = offsets[place] == WIRE_NONE ? lower_slot(fn, values, place) : stack_address(offsets[place]);
             } else if (op->opcode == CF_CHECKED_LOAD) {
                 wire = load_scalar(fn, op->dest, lower_slot(fn, values, op->value.source));
             } else {
@@ -817,6 +924,9 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
             cf_ir_append(OP_RET, 0, 0, result, WIRE_NONE, WIRE_NONE, 0);
             break;
         }
+        case CF_CHECKED_ALLOC:
+            lower_allocation(term, cleanup, hook, core, values, label_base, b);
+            break;
         }
     }
     core->end_node = g_cf.node_count;

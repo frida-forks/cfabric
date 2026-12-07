@@ -26,10 +26,10 @@ tests. Keep it stable if the title or delivery order changes.
 
 The shared checked IR verifies definite initialization and explicit
 whole-local moves for booleans and signed 64-bit integers. The checked C
-adapter emits copies for assignments. The IR can elaborate whole-local
-cleanup on normal returns through a trusted lowering hook. Reference types,
-addressable places, loan tracking, and resource-specific frontend hooks are
-future work.
+adapter emits copies for assignments. The IR also tracks lexical loans of
+scalar stack places and heap cells, and uses trusted lowering hooks for
+heap allocation and cleanup. Source adapters currently expose the scalar
+subset.
 [Checked IR](../../src/ir/checked.h) ·
 [Checked C adapter](../../src/frontend/c/c_checked.c)
 
@@ -696,8 +696,9 @@ check and performance baseline from [SAF-002](#saf-002) in the release criteria.
 Opt-in dispatch, the typed graph, definite initialization, whole-local moves,
 and stack-local lexical borrows are in place ([SAF-001](#saf-001),
 [SAF-004](#saf-004) through [SAF-006](#saf-006), [SAF-009](#saf-009)).
-Next qualify cleanup on conditional moves and returns with one owned heap
-resource ([SAF-008](#saf-008), [SAF-018](#saf-018), [SAF-022](#saf-022)).
+The initial heap slice also qualifies cleanup on conditional moves and
+returns with a typed heap owner ([SAF-008](#saf-008), [SAF-018](#saf-018),
+[SAF-022](#saf-022)). Connect local borrows to the checked source adapters.
 Use Vala's existing retain and release hooks when adding checked
 `unowned` views of storage with a known owner. Check call effects before
 admitting views that can escape or be invalidated through calls
@@ -815,9 +816,11 @@ on the benchmark host.
 <a name="saf-018"></a>
 #### SAF-018 · Qualify conditional moves and cleanup end to end
 
-In a Rust-shaped typed-IR fixture, a conditional move makes a subsequent
-unconditional use fail verification. With the invalid use removed,
-instrumented cleanup runs exactly on the paths that still own the value.
+In typed-IR fixtures, a conditional move makes a subsequent unconditional
+use fail verification. With the invalid use removed, instrumented cleanup
+runs exactly on the paths that still own the value. The hosted ARM64 heap
+fixture also exercises early returns, explicit release before a join, and
+allocation failure before and after releasing a previous owner.
 
 <a name="saf-019"></a>
 #### SAF-019 · Qualify lexical borrows and call contracts end to end
@@ -879,10 +882,45 @@ Model the failure edge according to the allocator's contract. For a
 `realloc`-style operation with a nonzero requested size, failure leaves
 the original owner live.
 
-Start with one instrumented allocation and release hook on hosted ARM64.
-Exercise conditional moves, early returns, failed allocation, and owner
-replacement. Verify exactly one release on each path that obtains an owner.
-Add resizing after the allocation and cleanup cases pass.
+##### Initial checked heap cell
+
+The checked IR supports a unique owner of one zero-initialized signed
+64-bit heap cell. Allocation is a terminator. Only its success edge
+initializes the owner and adds a cleanup obligation. A trusted allocator
+returns null or a fresh, writable, aligned cell that the paired release
+hook can free. The compiler tests for failure before initializing the cell.
+The IR can borrow the pointee with the existing shared and exclusive loan
+rules. An owner moves only after its loans end and is released either
+explicitly or by normal-return cleanup. Reusing an owner slot requires
+releasing or moving out its previous cell first.
+
+The hosted ARM64 fixture uses an instrumented allocator and release hook
+backed by `malloc` and `free`. It injects failures, verifies exactly one
+release per successful allocation, and checks that old references stay
+expired after replacement. It exercises allocation, moves, early returns,
+and release with optimization on and off. Arrays, resizing, owner arguments
+and results, and frontend syntax remain open.
+[Heap ownership fixture](../../tests/test_checked_heap.c) ·
+[Checked IR](../../src/ir/checked.h)
+
+On ARM64 macOS, the checked heap fixture and equivalent legacy C compiled
+through the same JIT and called the same instrumented allocation and release
+hooks. Each sample executed 10 million calls with alternating paths. The
+table reports medians and p95 from 25 runs after five warmups. Legacy
+compilation includes source parsing and checked compilation starts from IR.
+
+| Optimization and fixture | Compile µs, median (p95) | Native execution ms, median (p95) | Native bytes |
+| --- | ---: | ---: | ---: |
+| On, legacy C | 196.833 (215.625) | 147.407 (155.684) | 220 |
+| On, checked heap | 88.458 (103.708) | 146.998 (156.773) | 244 |
+| Off, legacy C | 153.000 (200.958) | 149.287 (164.638) | 248 |
+| Off, checked heap | 84.791 (125.208) | 150.240 (207.808) | 248 |
+
+The heap verifier took 657 ns (p95 675 ns) with optimization enabled and
+663 ns (p95 762 ns) with it disabled. Against base revision `2c90b54`,
+the existing checked stack-borrow fixture's verifier medians were
+490 → 515 ns optimized and 489 → 504 ns unoptimized. Its native code size
+stayed at 60 and 64 bytes, respectively.
 
 <a name="saf-023"></a>
 #### SAF-023 · Preserve reference validity across representation changes

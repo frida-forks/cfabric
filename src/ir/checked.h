@@ -19,6 +19,7 @@ typedef enum {
     CF_CHECKED_SHARED_I64,
     CF_CHECKED_EXCLUSIVE_BOOL,
     CF_CHECKED_EXCLUSIVE_I64,
+    CF_CHECKED_OWNED_I64, /* Unique owner of an initialized heap cell. */
 } CfCheckedType;
 
 typedef struct {
@@ -30,12 +31,13 @@ typedef enum {
     CF_CHECKED_CONST,
     CF_CHECKED_COPY,
     CF_CHECKED_MOVE, /* Transfer a whole place and make the source unavailable. */
-    CF_CHECKED_BORROW, /* dest = reference, borrow.place = scalar referent. */
+    CF_CHECKED_BORROW, /* dest = reference, borrow.place = scalar or heap owner. */
     CF_CHECKED_LOAD,   /* dest = scalar, source = reference. */
     CF_CHECKED_STORE,  /* dest = exclusive reference, source = scalar. */
     CF_CHECKED_END_LOAN,
     CF_CHECKED_STORAGE_LIVE, /* Start a new, uninitialized lifetime for dest. */
     CF_CHECKED_STORAGE_DEAD, /* End the lifetime of dest after its loans end. */
+    CF_CHECKED_RELEASE, /* Drop the heap owner in dest and make it unavailable. */
 } CfCheckedOpcode;
 
 typedef struct {
@@ -56,13 +58,14 @@ typedef enum {
     CF_CHECKED_GOTO,
     CF_CHECKED_BRANCH,
     CF_CHECKED_RETURN,
+    CF_CHECKED_ALLOC, /* Allocate and zero an i64 cell, with separate success and failure edges. */
 } CfCheckedTermKind;
 
 typedef struct {
     CfCheckedSpan span;
     CfCheckedTermKind kind;
-    uint16_t value; /* Condition or return place. */
-    uint16_t target, otherwise;
+    uint16_t value; /* Condition, return place, or allocation destination. */
+    uint16_t target, otherwise; /* For ALLOC, success and failure respectively. */
 } CfCheckedTerm;
 
 typedef struct {
@@ -95,14 +98,21 @@ typedef struct {
     CfStr place;
     CfCheckedSpan move_span;
     CfCheckedSpan loan_span;
+    CfCheckedSpan release_span;
 } CfCheckedError;
 
 typedef struct {
     /* A trusted lowering hook appends at most max_nodes straight-line nodes.
-     * The owner value has already been checked and, when needed, guarded. */
+     * The owner value has already been checked and, when needed, guarded.
+     * For a heap owner, emit releases the cell from the paired allocator. */
     void (*emit)(IPCore *core, uint16_t place, uint16_t value, void *context);
     void *context;
     uint16_t max_nodes;
+    /* A trusted allocator appends at most max_alloc_nodes straight-line nodes.
+     * Its result wire is null or points to a fresh, aligned region of bytes
+     * writable by the caller and releasable by emit. */
+    uint16_t (*allocate)(IPCore *core, uint32_t bytes, void *context);
+    uint16_t max_alloc_nodes;
 } CfCheckedDropHook;
 
 bool cf_checked_verify(const CfCheckedFunction *fn, CfCheckedScratch *scratch, CfCheckedError *error);
