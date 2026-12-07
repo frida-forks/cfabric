@@ -1,134 +1,155 @@
 # Vala compatibility roadmap
 
-Use `valac 0.56.19` as the initial conformance reference. Match which programs
-compile, how they behave, and how they interoperate with C and Vala libraries
-under the GObject and POSIX profiles. Track features from newer releases
-against their own version.
+Use `valac 0.56.19` as the initial conformance reference. Compare which
+programs compile, their behavior, and their interoperability with C and Vala
+libraries under the GObject and POSIX profiles. Track features from newer
+releases against their own version.
 
-Vala source lowers directly to CFabric's shared netlist and native backends.
-Keep the frontend independently buildable with `make FRONTENDS=vala`. Reuse
-shared optimization, target ABI lowering, and package resolution. Keep direct
-receiver and library calls eligible for optimization wherever dispatch and
-ownership rules allow it.
+The frontend lowers Vala directly to CFabric's shared netlist and native
+backends. Keep `make FRONTENDS=vala` buildable and keep tests for the CLI and
+embedding API. The [frontend guide](../../../docs/vala.md) documents how to use
+the implemented features.
 
 ## Current baseline
 
-- The frontend supports inferred locals, constants, multiline strings,
-  namespaces, enums and flags, common control flow, scalar arrays, and
-  generic functions with explicit type arguments.
-- `foreach` supports arrays, GLib lists and pointer arrays, and Gee
-  array lists. It also supports `size` with `get(index)` and the
-  `iterator()` protocols `next()` with `get()` and nullable `next_value()`.
-- Multiple Vala source files share declarations and retain file-local imports.
-  The frontend checks definite assignment of typed locals and enforces member
-  and signature visibility.
-- Functions, constructors, and virtual or abstract methods support
-  preconditions and postconditions, with runtime diagnostics and
-  compile-time warnings for provable violations.
-- Struct methods use a typed receiver. Source classes support inheritance,
-  sealed and abstract classes, virtual and abstract methods and properties,
-  overrides, `base` access, constructor chaining, and destructor chaining.
-  Interfaces support prerequisites, default and abstract methods,
-  interface-qualified method implementations, and property dispatch.
-  Runtime `is` and `as` work across class and interface references.
-  Properties support separate getter and setter visibility.
-  Static fields, properties, construction, and nested types are supported.
-  The GObject profile supports scoped and unscoped locks for instance and
-  static members.
-- GObject subclasses, fundamental classes, and their interfaces register
-  with GType under the GObject profile. Source classes participate in native
-  instance layout, virtual dispatch, reference counting, and finalization.
-  GObject creation methods can pass supported native properties to
-  `Object (...)` and run instance `construct` blocks. Compact classes keep
-  their own layout and can bind opaque C handles with lifetime hooks.
-- The GObject profile supports error domains, typed catches, finally blocks,
-  and propagation through the native `GError **` convention.
-- Delegates support named functions, bound class methods, and lambdas that
-  share captured locals. Native calls support targetless callbacks, callbacks
-  borrowed for a call, retained callbacks with destroy notifications, and
-  one-shot callbacks. GObject signal connections retain captured state
-  until the native closure is destroyed. Source classes can declare and
-  emit void signals, and handlers can receive supported parameters from
-  both source signals and installed VAPI bindings.
-- Supported public GObject properties are registered for native access,
-  including construction properties and change notifications.
-- Nullable numeric, boolean, enum, and supported struct values use owned
-  boxes. Locals, fields, parameters, and returns support copying and ownership
-  transfer in both profiles. Structs can contain owned boxes, delegates,
-  strings, and class references. Native calls support owning delegates
-  transferred through `ref` and `out`.
-- The GObject profile can lower async functions and GObject methods to
-  resumable functions with `.begin()` and `.end()` entry points. They can
-  yield to supported GIO functions and resume through GLib idle or timeout
-  callbacks. Thrown errors propagate through the finish entry point.
-- `--pkg` resolves native `.pc` metadata and loads installed VAPIs with
-  their `.deps` files. `--vapidir` adds a directory to the search path.
-  Installed bindings supply the supported native declarations used by an
-  application. Vala can call methods on imported interfaces, including
-  `GLib.File.read`. Source implementations of `GLib.Initable` and overrides
-  of imported class virtual methods install native vtable entries using
-  offsets from the installed C headers. Built-in bindings also cover selected POSIX, GLib, GIO,
-  GTK, and Gee operations and collections.
-- `--profile=gobject` is the default. `--profile=posix` and its CFabric alias
-  `libc` use a libc baseline and implicitly import `Posix`. Both profiles
-  support their respective conditional symbols and explicit packages.
+### Done
 
-The [frontend guide](../../../docs/vala.md) documents the supported subset.
-[gtkhello.vala](../../../examples/vala/gtkhello.vala) uses a user-defined
-`Gtk.ApplicationWindow` subclass and compiles with the stock GTK 4 VAPI.
+Each item is complete for the scope described. Broader compatibility work
+appears in [Remaining work](#remaining-work).
+
+- [x] **Build and CLI.** The Vala frontend builds on its own. Vala options
+  appear under `--help-vala` only when the frontend is compiled in. Shared
+  package resolution stays available through `--pkg`. The library exposes
+  `cf_compile_vala()` and `cf_compile_vala_with_profile()`.
+- [x] **Source units and semantics.** Multiple `.vala` files share
+  declarations and keep file-local imports. The frontend checks definite
+  assignment and member and signature visibility. It supports inferred
+  locals, constants, namespaces, multiline strings and templates, default
+  arguments, enums and flags, common control flow, and specialization of
+  top-level generic functions with explicit type arguments.
+- [x] **Source contracts.** Functions, constructors, and virtual or abstract
+  methods support `requires` and `ensures`. The compiler diagnoses provable
+  violations and emits runtime checks for contracts it cannot resolve
+  statically.
+- [x] **Structs, classes, and interfaces.** Struct methods use a typed
+  receiver. Classes support inheritance, virtual and abstract methods and
+  properties, explicit base calls, constructor and destructor chaining,
+  and nested types. Interfaces support prerequisites, default and abstract
+  members, and interface-qualified implementations. Class and interface
+  references support runtime `is` and `as` tests.
+- [x] **Class storage and construction.** Static fields, properties, and
+  initialization are supported. In the GObject profile, `class` fields and
+  `class construct` use per-type storage and initialization for GObject and
+  fundamental classes. GObject construction supports named properties via
+  `Object (...)` and instance `construct` blocks. Scoped and unscoped locks
+  work for supported instance and static members.
+- [x] **Native GType integration.** Source GObject subclasses, fundamental
+  classes, and supported interfaces register their GTypes and use native
+  layout, dispatch, and lifetime operations. GObject classes register
+  supported public properties, including construction properties and
+  change notifications.
+- [x] **Errors.** The GObject profile supports typed catches, `finally`,
+  rethrows, and the native `GError **` convention. Public error domains
+  expose a quark getter and an enum GType getter with code names, nicknames,
+  and values. `typeof (Domain)` yields the boxed `GError` type. The POSIX
+  profile accepts error domain constants and rejects exception syntax.
+- [x] **Signals.** Supported signals can return scalar, string, pointer,
+  or GObject values. Source signals support default handlers, virtual
+  handler overrides, detail selectors, and `.connect()` and
+  `.connect_after()` with lambdas. Native C tests cover registration
+  metadata and emission.
+- [x] **Delegates, boxes, and managed structs.** Source delegates support
+  named functions, bound methods, and shared lambda captures. Calls to native
+  APIs support targetless, borrowed, retained, and one-shot callbacks, as
+  well as stateful delegates passed by `ref` or `out`. Both profiles support
+  nullable scalar and supported struct boxes. Structs can own strings,
+  objects, delegates, and boxes, with copy and cleanup on assignment and
+  supported `ref` and `out` calls.
+- [x] **Async entry points and dispatch.** The GObject profile with GIO
+  supports `.begin()`, `.end()`, `yield`, error propagation, and resumption
+  via idle or timeout callbacks. Source virtual and abstract async methods
+  dispatch through classes and GObject interfaces. An `async main` can
+  return `void` or `int` and take `string[] args`.
+- [x] **Arrays, iteration, and collections.** One-dimensional scalar
+  arrays support slicing, append, and owning returns. `foreach` supports
+  arrays, supported collections, `size` with `get(index)`, and
+  `iterator()` with `next()` and `get()` or nullable `next_value()`.
+  Supported GLib collections include `HashTable`, `List`, `SList`, `Queue`,
+  and `GenericArray`. Gee support includes `ArrayList` and `HashMap`.
+  These collections retain GObject elements.
+- [x] **VAPI discovery and imported dispatch.** `--pkg` resolves `.pc`
+  metadata and loads installed VAPIs and their `.deps`. `--vapidir` adds
+  binding search paths. Supported bindings cover opaque compact handles,
+  registered enums and flags, GObject classes and interfaces, signals, and
+  native calls. Fixtures implement `GLib.Initable` and override a GTK class
+  vfunc using an offset derived from installed headers.
+- [x] **Shared-library outputs.** Hosted ARM64 builds emit C headers, VAPIs,
+  and GIR for supported public functions and opaque GObject classes, including
+  constructors, methods, property accessors, and GType getters. The fixture
+  compiles the GIR and runs C, CFabric Vala, and `valac` clients against the
+  generated library when the corresponding tools are installed.
+- [x] **Runtime profiles and checked views.** GObject and POSIX have
+  separate runtime defaults and conditional symbols. POSIX can explicitly
+  import native packages. CFabric's optional `--checked-views` mode checks
+  the lifetime of borrowed local `int[]` views and supported local
+  `HashTable<string,string>` entries, including last-use mutation and
+  borrowed results from direct calls.
 
 ## Remaining work
 
 | Area | Work needed for parity |
 | --- | --- |
-| Imported interfaces and virtual methods | Expand imported vfunc coverage to signatures that depend on pending native ABI features. Compare against `valac` across packages and hosted targets. |
-| GObject properties and signals | Expand property registration to additional types and interface properties. Extend signal marshalling to arrays, records, and boxed types. |
-| Delegates and closures | Expand native callback signatures to aggregate values and support native entry points that receive stateful delegates as input parameters. Add the native ABI for direct delegate returns. Extend captures to owning arrays and cover native virtual implementations that receive stateful callbacks. |
-| Async | Add additional suspension contexts and callback forms. Support async signatures with aggregates or output parameters, and expand imported virtual async ABI coverage. |
-| Ownership and nullable types | Implement weak references and boxed elements in arrays. Verify native layouts for managed struct fields and expand ownership coverage across array and collection elements. |
-| Generics, arrays, and collections | Add generic classes, interfaces, and methods, type argument inference, and the public generic ABI. Support multidimensional arrays and owning array elements. Extend GLib and Gee coverage to additional containers, boxed elements, and callback-based operations. |
-| Class members and contracts | Cover extern contracts and close remaining syntax, visibility, and diagnostic differences found by the upstream suite. |
-| VAPI and native ABI coverage | Expand which installed declarations the frontend can lower. Complete `[CCode]` argument and length positions, generic arguments, callback targets, and ownership hooks. Handle native by-value aggregates, C constants, macros, and inline APIs exposed by bindings. Use GIR metadata where needed and complete attribute handling, including availability and D-Bus metadata. |
-| Runtime profiles | Audit implicit packages, predefined symbols, and runtime calls against the reference profiles. Extend libc-only link checks across supported hosted targets. Vala's POSIX profile excludes error handling. |
-| Native library interoperability | Extend the emitted headers, VAPIs, and GIR to more public ABI types, including records, delegates, interfaces, and asynchronous methods. |
+| Source syntax and declarations | Add top-level mutable fields and main blocks, `assert` and `assert_not_reached`, class-bound methods and properties, and custom indexing and membership through `get`, `set`, and `contains`. Cover extern contracts and remaining acceptance, visibility, and diagnostic differences exposed by the upstream suite. |
+| Generic types | Add generic classes, interfaces, and methods, inferred type arguments, and the public generic ABI. Expand use of instantiated generic types in imported declarations. |
+| Arrays and ownership | Add multidimensional arrays, array-valued fields and properties, array `ref` and `out` parameters, and owning arrays of references, records, and boxed values. Check element lifetimes on copy, slice, overwrite, return, and cleanup. Implement weak references and compare nullable-reference behavior with `valac`. |
+| GLib and Gee collections | Add more containers, boxed value types, and callback-based operations. Verify key and element ownership for mutable entries and iterator results. |
+| GType, properties, and signals | Register source enums and flags with GType. Add native interface properties and more property types. Extend signal marshalling to arrays, records, and boxed values. Support named signal handlers, typed disconnection, and detailed notification signals from imported types such as `notify["property"]`. |
+| Native delegates and aggregate ABI | Support native entry points that receive stateful delegate inputs, return them directly, or use them in virtual methods. Add aggregate and array callback signatures and owning array captures. Verify managed struct layouts and ownership across C and Vala, including by-value records and native array returns. Support Vala-defined variadic methods and `va_list`. |
+| Async | Support suspension inside larger expressions and through more callback forms. Extend async signatures to arrays, records, delegates, and `ref` and `out` parameters. Cover imported async virtual methods and the associated start and finish ABI. |
+| VAPI and imported APIs | Complete `[CCode]` argument, receiver, array length, callback target, and ownership handling. Resolve native constants, macros, and inline APIs exposed by bindings. Use GIR metadata where needed and support availability annotations, dynamic objects, and D-Bus generation. Broaden imported interface and vfunc coverage across packages and hosted targets. |
+| Library exports | Extend C headers, VAPIs, and GIR to structs, enums and flags, error domains, delegates, interfaces, signals, and async methods. Cover returned arrays, more parent types, and native subclassing and virtual override declarations in generated headers. |
+| Runtime and target coverage | Audit implicit packages, predefined symbols, and runtime calls against each reference profile. Extend libc-only link checks across supported hosted targets. Qualify runtime-independent WebAssembly and Verilog separately from native features that require GLib or GIO. |
+
+The opt-in checked view subset is a CFabric extension. Broader ownership
+verification is tracked in the [optional safety verification RFC](../../../docs/rfc/safetyplan.md).
 
 ## Implementation order
 
-1. Keep the headless `GLib.Initable` and GTK class vfunc fixtures passing
-   as native ABI coverage expands.
-2. Expand native GObject property and signal signatures. Extend delegate
-   lifetimes at native boundaries so callback targets and their owners stay valid.
-3. Expand async signatures and suspension contexts. Extend ownership analysis,
-   generic types, arrays, and iteration as their ABI requirements are exercised.
-4. Extend the focused comparisons with the pinned upstream suite for each
-   milestone. Track failures by profile and target ABI and broaden library
-   interoperability in both directions.
+1. Extend native ABI lowering alongside C fixtures for aggregates, callbacks,
+   and imported interfaces. Keep the existing GLib and GTK vfunc fixtures
+   passing.
+2. Apply that ABI coverage to properties, signals, async methods, and
+   shared-library exports. Exercise both callers and implementations across
+   the C and Vala boundary.
+3. Extend generics and aggregate ownership with tests for copying,
+   destruction, mutation, and aliasing. Add reference fixtures for the
+   missing source syntax and semantic checks.
+4. Run conformance comparisons as each area lands. Record remaining failures
+   by version, profile, package, and target ABI.
 
 ## Conformance criteria
 
-- Use the pinned upstream test suite and focused fixtures to compare program
-  acceptance, rejection, and observable behavior with `valac`. Run applicable
-  tests under both profiles and keep `make FRONTENDS=vala test-vala` passing.
-- Keep compiling [gtkhello.vala](../../../examples/vala/gtkhello.vala) with
-  the stock GTK 4 VAPI. Exercise implementation of a stock GIO interface and
-  an imported virtual override through their native entry points. Cover a
-  custom GTK subclass with an owned closure and an asynchronous GIO call
-  that can report an error.
-- Keep plain POSIX executables independent of GLib unless a GLib package is
-  selected explicitly. The POSIX example links only to libSystem on macOS ARM64.
-- Link CFabric-generated code with libraries built by C compilers and
-  `valac`. Link C and `valac` clients against CFabric-generated libraries.
-  Exercise structs, exported GTypes, virtual dispatch, signals, callbacks,
-  arrays, ownership, errors, and async calls across the boundary.
-- Track known gaps by release, profile, and target ABI. A compatibility
-  claim requires evidence for each configuration it covers.
-
-The Vala suite covers source inheritance and interfaces, virtual method
-and property dispatch, casts, shared declarations across files, definite
-assignment, and contracts. C fixtures exercise native layouts, interface
-tables, `GValue` callbacks, and errors passed in both directions with
-`GError **`. Stock package tests cover GTK 4 and calls that throw through
-GLib and GIO bindings. The full upstream suite remains to be run.
+- [x] The [focused Vala suite](../../../tests/test_vala.py) compares selected
+  acceptance, rejection, and execution cases with `valac`. It covers both
+  profiles, tests the embedding API, runs native link fixtures on hosted
+  ARM64, and includes a scalar WebAssembly smoke test.
+- [x] The suite builds [gtkhello.vala](../../../examples/vala/gtkhello.vala)
+  with the stock GTK 4 VAPI when available. It also exercises GIO interface
+  implementation, GTK vfunc overrides, and async calls that report errors.
+- [x] The focused suite passes on macOS ARM64 in the default and Vala-only
+  builds. The C-only build passes the Vala help gating checks and skips
+  the Vala compiler tests.
+- [ ] Run the full pinned upstream suite. Record accepted and rejected
+  programs, diagnostics, and observable results for both profiles. Keep
+  test skips visible by host and optional package.
+- [ ] Run the native interoperability matrix on each claimed hosted target.
+  Cover C and `valac` libraries called from CFabric and generated
+  CFabric libraries called from C and `valac`. Include managed records,
+  arrays, virtual dispatch, signals, delegates, async calls, and error
+  propagation in each applicable direction.
+- [ ] Run the frontend build matrix on the other supported hosts. Verify
+  that plain POSIX executables link without GLib unless a GLib package is
+  selected explicitly.
 
 ## References
 
