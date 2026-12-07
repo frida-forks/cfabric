@@ -119,7 +119,7 @@ typedef struct {
     CfStr name;
     VType type;
     enum VParamMode mode;
-    bool length_first, no_length, default_null, native_delegate_ref;
+    bool length_first, no_length, default_null, native_delegate_ref, owned_array;
     uint32_t initializer;
     uint16_t default_function;
     enum VCallbackScope callback_scope;
@@ -684,6 +684,7 @@ VExpr vala_class_storage(VParser *p, const VField *field, uint16_t klass);
 VExpr vala_class_ref(VParser *p, uint16_t record);
 void vala_class_unref(VParser *p, VExpr klass);
 VExpr vala_own(VParser *p, VExpr value);
+VExpr vala_move(VParser *p, VExpr source);
 void vala_discard(VParser *p, VExpr value);
 bool vala_owns_string(VType type);
 

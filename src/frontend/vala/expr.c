@@ -1055,16 +1055,12 @@ static VExpr unary(VParser *p) {
             vala_enter(p);
             VExpr source = unary(p);
             p->depth--;
-            bool manages = source.managed_string || vala_owns_class(p, source.type) ||
+            bool manages = source.managed_string || source.managed_array || vala_owns_class(p, source.type) ||
                            vala_owns_value_box(source.type) ||
                            (vala_delegate_has_target(p, source.type) && !source.type.unowned);
             if (!manages || source.place == V_VALUE || source.read_only)
                 cf_die(vala_line(p), "Vala: ownership transfer requires writable owning storage");
-            VExpr value = vala_rvalue(p, source);
-            vala_assign(p, source, vala_value(VT(V_NULL), vala_int(p, 0)), true);
-            value.owned_reference = true;
-            value.managed_string = false;
-            return value;
+            return vala_move(p, source);
         }
         uint32_t start = p->pos++;
         VType cast = vala_type(p, false);

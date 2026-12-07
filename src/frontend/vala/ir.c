@@ -923,6 +923,10 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         VType type = param->type;
         check_argument_mode(p, args[i], param);
         VExpr arg = convert_argument(p, &args[i], type);
+        if (param->owned_array) {
+            arg = vala_own(p, arg);
+            args[i].owned_reference = false;
+        }
         if (param->native_delegate_ref) {
             VType delegate = type;
             delegate.stars--;
@@ -1239,6 +1243,14 @@ static VExpr foreign_reference(VParser *p, VExpr value, bool retain) {
 
 static void copy_array(VParser *p, VExpr destination, VExpr source);
 static void release_array(VParser *p, VExpr array);
+
+VExpr vala_move(VParser *p, VExpr source) {
+    VExpr value = vala_rvalue(p, source);
+    vala_assign(p, source, vala_value(VT(V_NULL), vala_int(p, 0)), true);
+    value.owned_reference = true;
+    value.managed_string = false;
+    return value;
+}
 
 VExpr vala_own(VParser *p, VExpr value) {
     value = vala_rvalue(p, value);

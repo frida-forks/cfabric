@@ -699,8 +699,10 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                 if (scope == V_CALLBACK_CALL && owned && !param_attr.scope_set) scope = V_CALLBACK_NOTIFIED;
             }
             if (native_delegate_ref) scope = V_CALLBACK_NOTIFIED;
-            if (owned && !vala_is_delegate(type) && !native_delegate_ref)
-                cf_die(vala_line(p), "Vala: explicit owned parameters require a delegate");
+            if (owned && type.array && (type.unowned || fn->async))
+                cf_die(vala_line(p), "Vala: invalid ownership for an array parameter");
+            if (owned && !type.array && !vala_is_delegate(type) && !native_delegate_ref)
+                cf_die(vala_line(p), "Vala: explicit owned parameters require an array or delegate");
             if (external && !delegate_target && !native_delegate_ref &&
                 (param_attr.delegate_target_pos_set || param_attr.destroy_notify_pos_set))
                 cf_die(vala_line(p), "Vala: callback target positions require a stateful delegate");
@@ -725,6 +727,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                 .length_first = length_first, .no_length = no_length,
                 .initializer = initializer, .default_null = default_null,
                 .callback_scope = scope, .native_delegate_ref = native_delegate_ref,
+                .owned_array = owned && type.array,
             };
             fn->count++;
             double position = param_attr.position_set ? param_attr.position : fn->count;
@@ -817,7 +820,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             cf_die(vala_line(p), "Vala: main must return void or int");
         if (fn->count) {
             VType args = {.base = V_STRING, .array = true};
-            if (fn->count != 1 || !vala_types_equal(p->unit->params[fn->params].type, args))
+            const VParam *param = &p->unit->params[fn->params];
+            if (fn->count != 1 || !vala_types_equal(param->type, args) || param->owned_array)
                 cf_die(vala_line(p), "Vala: main takes no parameters or string[] args");
             /* Native entry points use argc, argv. Other Vala arrays use pointer, length. */
             CType swap = types[0];
@@ -905,7 +909,9 @@ static uint16_t define_accessor(VParser *p, VField *field, uint16_t mods, uint16
     };
     if (setter) {
         u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), u->param_count + 1);
-        u->params[u->param_count++] = (VParam){.name = CF_STR_LIT("value"), .type = type};
+        u->params[u->param_count++] = (VParam){
+            .name = CF_STR_LIT("value"), .type = type, .owned_array = owned && type.array,
+        };
         g_cf.param_types[g_cf.cores[core].param_offset + receiver] = vala_abi_type(type);
     }
     if (type.array)
@@ -957,8 +963,9 @@ static void define_property(VParser *p, VRecord *record, VField *field, uint16_t
         }
         if (!setter && !vala_take_word(p, CF_STR_LIT("get")))
             cf_die(vala_line(p), "Vala: expected a property accessor");
-        if (owned && (setter || (!field->type.array && !vala_owns_storage(p, field->type))))
-            cf_die(vala_line(p), "Vala: owned accessors require a getter with an owning type");
+        if (owned && ((setter && (!field->type.array || field->type.unowned)) ||
+                      (!field->type.array && !vala_owns_storage(p, field->type))))
+            cf_die(vala_line(p), "Vala: invalid ownership for this property accessor");
         bool *seen = setter ? &field->writable : &field->readable;
         if (*seen) cf_die(vala_line(p), "Vala: duplicate property accessor");
         *seen = true;
@@ -3199,7 +3206,8 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
         else if (vala_delegate_has_target(p, value.type))
             value.length = parameter(p, VP(TY_VOID)).wire;
         value.managed_string = vala_owns_string(value.type);
-        local(p, param->name, value, value.managed_string || vala_owns_class(p, value.type) ||
+        value.managed_array = param->owned_array;
+        local(p, param->name, value, value.managed_string || value.managed_array || vala_owns_class(p, value.type) ||
               vala_owns_value_box(value.type) ||
               (vala_delegate_has_target(p, value.type) && !value.type.unowned));
     }
@@ -3313,18 +3321,19 @@ body:;
         if (fn->setter) {
             const VFunction *origin = vala_dispatch_origin(p, fn);
             const VField *property = &p->unit->fields[origin->accessor_field];
+            VExpr source = p->locals[0].value;
+            uint32_t done = property->gproperty ? cf_new_label(vala_line(p)) : 0;
             if (property->gproperty) {
-                uint32_t done = cf_new_label(vala_line(p));
-                VExpr source = p->locals[0].value;
                 uint16_t equal = storage.type.array ?
                     vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, vala_rvalue(p, storage).wire,
                               vala_rvalue(p, source).wire, V_NONE, 0) : vala_equal(p, storage, source);
                 vala_branch(p, OP_BRNZ, equal, done);
-                vala_assign(p, storage, source, false);
+            }
+            if (source.managed_array) source = vala_move(p, source);
+            vala_assign(p, storage, source, false);
+            if (property->gproperty) {
                 vala_notify_property(p, fn);
                 vala_branch(p, OP_LABEL, V_NONE, done);
-            } else {
-                vala_assign(p, storage, p->locals[0].value, false);
             }
             emit_return(p, vala_value(VT(TY_VOID), V_NONE));
         } else {

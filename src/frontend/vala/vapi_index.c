@@ -196,7 +196,10 @@ static bool supported_owned_parameters(const BindingDeclaration *decl, const VTo
         if (!vala_word(tokens[i], CF_STR_LIT("owned"))) continue;
         uint32_t type = i + 1;
         while (type + 2 < decl->end && tokens[type + 1].kind == '.') type += 2;
-        if (!demanded(delegates, tokens[type].text, DEMAND_TYPE)) return false;
+        uint32_t suffix = type + 1;
+        while (suffix < decl->end && (tokens[suffix].kind == '*' || tokens[suffix].kind == '?')) suffix++;
+        bool array = suffix + 1 < decl->end && tokens[suffix].kind == '[' && tokens[suffix + 1].kind == ']';
+        if (!array && !demanded(delegates, tokens[type].text, DEMAND_TYPE)) return false;
         i = type;
     }
     return true;

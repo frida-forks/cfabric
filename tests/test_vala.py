@@ -3621,7 +3621,7 @@ def test_public_array_returns(directory, hosted):
             public class Sequence : GLib.Object {
                 public int[] first () { return {20, 22}; }
                 public string[] labels () { return {"first", "last"}; }
-                public string[] titles { get; set; }
+                public string[] titles { get; owned set; }
             }
         }
     """)
@@ -3657,6 +3657,11 @@ def test_public_array_returns(directory, hosted):
             if (numbers_bounds(NULL, 0, NULL, &error) || !error) return 4;
             g_clear_error(&error);
             NumbersSequence *sequence = numbers_sequence_new();
+            char **titles = g_new0(char *, 3);
+            titles[0] = g_strdup("prefix");
+            titles[1] = g_strdup("suffix");
+            numbers_sequence_set_titles(sequence, titles, 2);
+            if (numbers_sequence_get_titles(sequence, &size) != titles || size != 2) return 10;
             char **labels = numbers_sequence_labels(sequence, &size);
             if (!labels || size != 2 || labels[2] ||
                 g_strcmp0(labels[0], "first") || g_strcmp0(labels[1], "last")) return 7;
@@ -3687,6 +3692,9 @@ def test_public_array_returns(directory, hosted):
     client = fixture(directory, "consumer.vala", """
         int main () {
             var sequence = new Numbers.Sequence ();
+            string[] titles = {"prefix", "suffix"};
+            sequence.set_titles ((owned)titles);
+            if (titles != null || sequence.get_titles ()[1] != "suffix") return 7;
             Numbers.Sequence[] sequences = Numbers.sequences ();
             if (sequences.length != 2 || sequences[1].first ().length != 2) return 5;
             bool?[] flags = Numbers.flags ();
@@ -4265,6 +4273,48 @@ def test_native_strv_properties(directory, hosted):
     expect(run(executable, env=env), code=42)
 
 
+def test_owned_array_arguments(directory, hosted):
+    source = fixture(directory, "owned_array_arguments.vala", """
+        class ArrayToken {
+            public static int closed;
+            public int value;
+            public ArrayToken (int n) { value = n; }
+            ~ArrayToken () { closed++; }
+        }
+        class ArraySink {
+            public ArrayToken[] tokens { get; owned set; }
+        }
+        ArrayToken[] take (owned ArrayToken[] input) { return (owned)input; }
+        int main () {
+            {
+                var sink = new ArraySink ();
+                ArrayToken[] tokens = {new ArrayToken (20)};
+                sink.tokens = (owned)tokens;
+                if (tokens != null || tokens.length != 0 || ArrayToken.closed != 0 ||
+                    sink.tokens[0].value != 20) return 1;
+                ArrayToken[] input = {new ArrayToken (22)};
+                sink.tokens = input;
+                if (ArrayToken.closed != 1 || input[0].value != 22) return 2;
+                var moved = take ((owned)input);
+                if (input != null || moved[0].value != 22 || sink.tokens[0].value != 22) return 3;
+            }
+            return ArrayToken.closed == 2 ? 42 : 4;
+        }
+    """)
+    env = {**os.environ, "G_DEBUG": "fatal-warnings", "MallocScribble": "1", "MALLOC_PERTURB_": "173"}
+    for profile in ("gobject", "posix"):
+        expect(run(CFABRIC, f"--profile={profile}", source, env=env), code=42)
+        if hosted:
+            executable = directory / f"owned_array_arguments_{profile}"
+            expect(run(CFABRIC, f"--profile={profile}", "-o", executable, source))
+            expect(run(executable, env=env), code=42)
+    valac = shutil.which("valac")
+    if valac:
+        executable = directory / "reference_owned_array_arguments"
+        expect(run(valac, "--disable-warnings", "--directory", directory, "-o", executable, source, cwd=directory))
+        expect(run(executable, env=env), code=42)
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     disabled = enabled.returncode and "disabled at build time" in enabled.stderr
@@ -4309,6 +4359,7 @@ def main():
         test_array_fields(directory, hosted)
         test_array_properties(directory, hosted)
         test_native_strv_properties(directory, hosted)
+        test_owned_array_arguments(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"
