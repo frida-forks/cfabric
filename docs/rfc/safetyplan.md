@@ -116,6 +116,9 @@ uninitialized reads using the C lexer's source line mapping.
 On hosted ARM64, a declaration such as `const long long *p = &x;`
 borrows a local for the declaration's enclosing block. A second shared
 binding can copy that reference, and `*p` reads the borrowed value.
+Without `const` on the pointee, the loan is exclusive and `*p = value`
+writes through it. The verifier rejects copying an exclusive reference
+and accessing its referent directly while the loan is active.
 The adapter ends loans on block exits and after evaluating return
 expressions. Borrow bindings have an initializer and cannot be reassigned.
 

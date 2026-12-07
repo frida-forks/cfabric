@@ -353,18 +353,38 @@ long long shared(_Bool early, long long x) {
 }
 """
     invalid = source.replace("value = *alias;", "x = 7; value = *alias;")
+    exclusive = """\
+long long exclusive(_Bool early, long long x) {
+    {
+        long long *p = &x;
+        *p = 13;
+        if (early) return *p;
+    }
+    return x;
+}
+"""
     for mode in ("-O0", "-O2"):
         result = run(compiler, "--checked", mode, "--emit-only", "-e", invalid, check=False)
         assert result.returncode == 1 and "access conflicts with an active loan 'x'" in result.stderr, result
         assert "borrow starts at line 4" in result.stderr, result
+        for bad, diagnostic in (
+            (exclusive.replace("return *p;", "return x;"), "access conflicts with an active loan 'x'"),
+            (exclusive.replace("*p = 13;", "long long *copy = p;"), "cannot copy an exclusive reference"),
+            (exclusive.replace("*p = 13;", "const long long *other = &x;"), "access conflicts with an active loan 'x'"),
+            (exclusive.replace("long long *p", "const long long *p"), "cannot write through a shared reference"),
+        ):
+            result = run(compiler, "--checked", mode, "--emit-only", "-e", bad, check=False)
+            assert result.returncode == 1 and diagnostic in result.stderr, result
         if hosted_arm64():
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 path, obj, harness = (root / name for name in ("shared.c", "shared.o", "main.c"))
-                path.write_text(source)
+                path.write_text(source + exclusive)
                 harness.write_text(
                     "long long shared(_Bool, long long);\n"
-                    "int main(void) { return shared(1, 21) != 21 || shared(0, 42) != 42; }\n"
+                    "long long exclusive(_Bool, long long);\n"
+                    "int main(void) { return shared(1, 21) != 21 || shared(0, 42) != 42 ||\n"
+                    "    exclusive(1, 0) != 13 || exclusive(0, 0) != 13; }\n"
                 )
                 run(compiler, "--checked", mode, "-c", "-o", obj, path)
                 run(os.environ.get("CC", "cc"), harness, obj, "-o", root / "shared")

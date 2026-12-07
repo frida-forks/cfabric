@@ -33,12 +33,12 @@ static CfCheckedType parse_scalar_type(void) {
     return CF_CHECKED_I64;
 }
 
-static bool shared_reference(CfCheckedType type) {
-    return type == CF_CHECKED_SHARED_BOOL || type == CF_CHECKED_SHARED_I64;
+static bool local_reference(CfCheckedType type) {
+    return type >= CF_CHECKED_SHARED_BOOL && type <= CF_CHECKED_EXCLUSIVE_I64;
 }
 
-static CfCheckedType shared_pointee(CfCheckedType type) {
-    return type == CF_CHECKED_SHARED_BOOL ? CF_CHECKED_BOOL : CF_CHECKED_I64;
+static CfCheckedType pointee(CfCheckedType type) {
+    return type == CF_CHECKED_SHARED_BOOL || type == CF_CHECKED_EXCLUSIVE_BOOL ? CF_CHECKED_BOOL : CF_CHECKED_I64;
 }
 
 static const Token *parse_name(void) {
@@ -90,7 +90,7 @@ static CfCheckedOp parse_value(const CheckedC *c, CfCheckedType type) {
         const Token *name = parse_name();
         uint16_t source = find_place(c, name);
         CfCheckedType ref = c->places[source].type;
-        if (!shared_reference(ref) || shared_pointee(ref) != type)
+        if (!local_reference(ref) || pointee(ref) != type)
             cf_die((int)name->line, "--checked C dereference requires a matching local borrow");
         return (CfCheckedOp){.span = span(token), .opcode = CF_CHECKED_LOAD, .value.source = source};
     }
@@ -140,18 +140,21 @@ static void end_loans(CheckedC *c, uint16_t first, CfCheckedSpan location) {
 static void parse_local(CheckedC *c) {
     bool shared = take(TOK_KW_CONST);
     CfCheckedType type = parse_scalar_type();
-    if (shared) {
-        expect_tok(TOK_STAR, "'*' in a checked shared borrow declaration");
-        type = type == CF_CHECKED_BOOL ? CF_CHECKED_SHARED_BOOL : CF_CHECKED_SHARED_I64;
+    bool reference = take(TOK_STAR);
+    if (shared && !reference)
+        cf_die((int)cur_line(), "expected '*' in a checked shared borrow declaration");
+    if (reference) {
+        type = type == CF_CHECKED_BOOL ? (shared ? CF_CHECKED_SHARED_BOOL : CF_CHECKED_EXCLUSIVE_BOOL) :
+                                        (shared ? CF_CHECKED_SHARED_I64 : CF_CHECKED_EXCLUSIVE_I64);
     }
     uint16_t dest = bind_place(c, type, parse_name());
-    if (shared) {
-        expect_tok(TOK_ASSIGN, "an initializer for the shared borrow");
+    if (reference) {
+        expect_tok(TOK_ASSIGN, "an initializer for the local borrow");
         const Token *start = cur_tok();
         bool borrow = take(TOK_AMP);
         uint16_t source = find_place(c, parse_name());
-        if (c->places[source].type != (borrow ? shared_pointee(type) : type))
-            cf_die((int)start->line, "--checked C shared borrow requires a matching local");
+        if (c->places[source].type != (borrow ? pointee(type) : type))
+            cf_die((int)start->line, "--checked C borrow requires a matching local");
         if (borrow) {
             if (c->fn.loan_count == CF_CHECKED_MAX_LOANS)
                 cf_die((int)start->line, "--checked C loan capacity exceeded");
@@ -253,9 +256,26 @@ static void parse_statement(CheckedC *c) {
             .span = value.span, .kind = CF_CHECKED_RETURN, .value = place,
         };
         c->block = NO_BLOCK;
+    } else if (take(TOK_STAR)) {
+        const Token *name = parse_name();
+        uint16_t dest = find_place(c, name);
+        CfCheckedType ref = c->places[dest].type;
+        if (!local_reference(ref))
+            cf_die((int)name->line, "--checked C indirect assignment requires a local borrow");
+        expect_tok(TOK_ASSIGN, "'=' after the checked dereference");
+        CfCheckedOp value = parse_value(c, pointee(ref));
+        uint16_t source;
+        if (value.opcode == CF_CHECKED_COPY) {
+            source = value.value.source;
+        } else {
+            source = add_place(c, pointee(ref), (CfStr){0}, value.span.line);
+            write_place(c, source, value);
+        }
+        write_place(c, dest, (CfCheckedOp){.span = span(token), .opcode = CF_CHECKED_STORE, .value.source = source});
+        expect_tok(TOK_SEMI, "';' after the checked assignment value");
     } else if (take(TOK_IDENT)) {
         uint16_t dest = find_place(c, token);
-        if (shared_reference(c->places[dest].type))
+        if (local_reference(c->places[dest].type))
             cf_die((int)token->line, "--checked C borrow bindings cannot be reassigned");
         expect_tok(TOK_ASSIGN, "a simple assignment in --checked C");
         write_place(c, dest, parse_value(c, c->places[dest].type));
