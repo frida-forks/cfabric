@@ -3114,7 +3114,13 @@ def test_public_api(directory, hosted):
     """)
     helper = fixture(directory, "demo.vala", """
         namespace Demo {
+            public enum Level { BASE = 20, NEXT, [CCode (cname = "DEMO_FINAL_LEVEL")] FINAL = 42 }
+            [Flags] public enum Option { LEFT, RIGHT }
             public int answer (int n, out int doubled) { doubled = scale (n); return 42; }
+            public Level select_level (Option choices, Level previous) {
+                return choices == (Option.LEFT | Option.RIGHT) && previous == Level.NEXT ?
+                       Level.FINAL : Level.BASE;
+            }
             public string message () { return "hello"; }
         }
     """)
@@ -3123,6 +3129,8 @@ def test_public_api(directory, hosted):
     for metadata in (header, vapi, gir):
         assert "demo_scale" not in metadata.read_text()
     assert 'name="value"' in gir.read_text()
+    assert '<bitfield name="Option"' in gir.read_text()
+    assert 'c:identifier="DEMO_LEVEL_NEXT" value="21"' in gir.read_text()
     gir_compiler = shutil.which("g-ir-compiler")
     if gir_compiler:
         expect(run(gir_compiler, gir, "-o", directory / "Demo-1.0.typelib"))
@@ -3140,7 +3148,9 @@ def test_public_api(directory, hosted):
             g_object_unref(meter);
             int doubled;
             char *message = demo_message();
-            int valid = demo_answer(21, &doubled) == 42 && strcmp(message, "hello") == 0;
+            int valid = demo_answer(21, &doubled) == 42 && strcmp(message, "hello") == 0 &&
+                        demo_select_level(DEMO_OPTION_LEFT | DEMO_OPTION_RIGHT, DEMO_LEVEL_NEXT) == DEMO_FINAL_LEVEL &&
+                        G_TYPE_IS_ENUM(demo_level_get_type()) && G_TYPE_IS_FLAGS(demo_option_get_type());
             g_free(message);
             return valid && measured == 20 ? doubled : 2;
         }
@@ -3154,7 +3164,9 @@ def test_public_api(directory, hosted):
             int answer = Demo.answer (21, out doubled);
             var meter = new Demo.Meter ();
             meter.set_value (20);
-            return answer == 42 && meter.reading () == 20 && Demo.message () == "hello" ? doubled : 1;
+            Demo.Level level = Demo.select_level (Demo.Option.LEFT | Demo.Option.RIGHT, Demo.Level.NEXT);
+            return answer == 42 && meter.reading () == 20 && Demo.message () == "hello" &&
+                   level == Demo.Level.FINAL && typeof (Demo.Level).name () == "DemoLevel" ? doubled : 1;
         }
     """)
     expect(run(CFABRIC, "--vapidir", directory, "--pkg", "demo", "-o", executable,

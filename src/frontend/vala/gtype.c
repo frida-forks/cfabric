@@ -88,18 +88,42 @@ bool vala_enum_has_gtype(VParser *p, VType type) {
     return record->type_function || (!record->binding_source && !record->no_type_id && !vala_posix_profile());
 }
 
+static size_t enum_stem(VParser *p, char *name, size_t capacity, const VRecord *record) {
+    if (!capacity) cf_die(vala_line(p), "Vala: native symbol is too long");
+    size_t used = 0;
+    if (record->space.len) {
+        used = vala_native_words(p, name, used, capacity - 1, record->space);
+        name[used++] = '_';
+    }
+    return vala_native_words(p, name, used, capacity, record->name);
+}
+
+void vala_enum_member_name(VParser *p, char *name, const VRecord *record, const VConstantDecl *entry) {
+    if (entry->c_name.len) {
+        vala_symbol(p, name, entry->c_name);
+        return;
+    }
+    if (entry->name.len >= CF_IDENT_SIZE - 1) cf_die(vala_line(p), "Vala: enum member name is too long");
+    size_t capacity = CF_IDENT_SIZE - entry->name.len - 1;
+    size_t used = record->enum_cprefix.len;
+    if (used) {
+        if (used > capacity) cf_die(vala_line(p), "Vala: enum member name is too long");
+        memcpy(name, record->enum_cprefix.ptr, used);
+    } else {
+        used = enum_stem(p, name, capacity - 1, record);
+        for (size_t j = 0; j < used; j++) name[j] = (char)toupper((unsigned char)name[j]);
+        name[used++] = '_';
+    }
+    cf_str_terminate(name + used, entry->name);
+}
+
 static void prepare_enum_type(VParser *p, VRecord *record) {
     if (record->enum_type_core) return;
     uint16_t core = vala_native_core(p, "enum_type", 0);
     IPCore *getter = &g_cf.cores[core];
     getter->ret_type = vala_abi_type(vala_gtype());
     getter->is_static = record->access != V_ACCESS_PUBLIC;
-    size_t used = 0, capacity = sizeof(getter->name) - sizeof("_get_type");
-    if (record->space.len) {
-        used = vala_native_words(p, getter->name, used, capacity - 1, record->space);
-        getter->name[used++] = '_';
-    }
-    used = vala_native_words(p, getter->name, used, capacity, record->name);
+    size_t used = enum_stem(p, getter->name, sizeof(getter->name) - sizeof("_get_type"), record);
     memcpy(getter->name + used, "_get_type", sizeof("_get_type"));
     record->enum_type_core = core + 1;
     record->type_cache = vala_global_storage(p, "enum_type_cache", cf_ptr_size(), false);
@@ -124,24 +148,12 @@ static uint16_t enum_values(VParser *p, uint16_t id, const VRecord *record) {
     /* GLib keeps the entries and strings alive for the lifetime of the GType. */
     uint16_t values = vala_allocate(p, (count + 1) * 3 * word);
     uint32_t offset = 0;
-    CfStr prefix = record->enum_cprefix;
-    if (!prefix.len) {
-        const char *symbol = g_cf.cores[record->enum_type_core - 1].name;
-        prefix = cf_str(symbol, strlen(symbol) - (sizeof("get_type") - 1));
-    }
     for (size_t i = 0; i < p->unit->constant_count; i++) {
         const VConstantDecl *entry = &p->unit->constants[i];
         if (entry->record != id) continue;
         char name[CF_IDENT_SIZE], nick[CF_IDENT_SIZE];
-        if (entry->name.len >= sizeof(nick) || (!entry->c_name.len && prefix.len + entry->name.len >= sizeof(name)))
-            cf_die(vala_line(p), "Vala: enum member name is too long");
-        if (entry->c_name.len) {
-            vala_symbol(p, name, entry->c_name);
-        } else {
-            for (size_t j = 0; j < prefix.len; j++)
-                name[j] = record->enum_cprefix.len ? prefix.ptr[j] : (char)toupper((unsigned char)prefix.ptr[j]);
-            cf_str_terminate(name + prefix.len, entry->name);
-        }
+        if (entry->name.len >= sizeof(nick)) cf_die(vala_line(p), "Vala: enum member name is too long");
+        vala_enum_member_name(p, name, record, entry);
         for (size_t j = 0; j < entry->name.len; j++) {
             unsigned char c = entry->name.ptr[j];
             nick[j] = c == '_' ? '-' : (char)tolower(c);

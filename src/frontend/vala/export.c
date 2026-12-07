@@ -26,6 +26,11 @@ static bool public_record(const VRecord *record) {
            !record->enclosing && record->gobject && !record->interface;
 }
 
+static bool public_enum(const VRecord *record) {
+    return record->enum_kind && record->access == V_ACCESS_PUBLIC && !record->binding_source &&
+           !record->enclosing;
+}
+
 static const VRecord *type_record(VParser *p, VType type) {
     return type.base >= TY_STRUCT_BASE && type.base < TY_STRUCT_BASE + p->unit->record_count ?
            &p->unit->records[type.base - TY_STRUCT_BASE] : NULL;
@@ -55,7 +60,7 @@ static bool supported_type(VParser *p, VType type) {
     if (type.base == V_GTYPE) return true;
     if (type.base < sizeof(primitive) / sizeof(*primitive) && primitive[type.base].vala) return true;
     const VRecord *record = type_record(p, type);
-    return record && (public_record(record) || root_object(record)) && !type.array;
+    return record && (public_enum(record) || ((public_record(record) || root_object(record)) && !type.array));
 }
 
 static void c_type(FILE *file, VParser *p, VType type) {
@@ -65,7 +70,7 @@ static void c_type(FILE *file, VParser *p, VType type) {
         fputs("GType", file);
     } else if (record) {
         record_name(file, record, false);
-        pointers++;
+        pointers += !record->enum_kind;
     } else {
         const char *name = primitive[type.base].c;
         if (type.base == TY_BOOL && !vala_posix_profile()) name = "gboolean";
@@ -360,6 +365,70 @@ static void check_space(ApiFiles *files, CfStr space) {
                CF_STR_FMT(files->space), CF_STR_FMT(space));
 }
 
+static void emit_enum(ApiFiles *files, VParser *p, uint16_t id) {
+    const VRecord *record = &p->unit->records[id];
+    check_space(files, record->space);
+    if (record->c_name.len) {
+        char name[CF_IDENT_SIZE];
+        vala_symbol(p, name, record->c_name);
+    }
+    const char *getter = record->enum_type_core ? g_cf.cores[record->enum_type_core - 1].name : NULL;
+    bool flags = record->enum_kind == 2;
+    const char *tag = flags ? "bitfield" : "enumeration";
+    if (files->header) fputs("typedef enum {\n", files->header);
+    if (files->vapi) {
+        FILE *file = files->vapi;
+        print_namespace(file, record->space);
+        fputs("  [CCode (cname = \"", file);
+        record_name(file, record, false);
+        fprintf(file, "\", cheader_filename = \"%s\"", vala_cli.api_name[VALA_HEADER]);
+        if (getter) fprintf(file, ", type_id = \"%s ()\"", getter);
+        else fputs(", has_type_id = false", file);
+        fputs(")]\n", file);
+        if (flags) fputs("  [Flags]\n", file);
+        fprintf(file, "  public enum %.*s {\n", CF_STR_FMT(record->name));
+    }
+    if (files->gir) {
+        FILE *file = files->gir;
+        fprintf(file, "    <%s name=\"%.*s\" c:type=\"", tag, CF_STR_FMT(record->name));
+        record_name(file, record, false);
+        if (getter) {
+            fputs("\" glib:type-name=\"", file);
+            record_name(file, record, false);
+            fprintf(file, "\" glib:get-type=\"%s", getter);
+        }
+        fputs("\">\n", file);
+    }
+    for (size_t i = 0; i < p->unit->constant_count; i++) {
+        const VConstantDecl *entry = &p->unit->constants[i];
+        if (entry->record != id) continue;
+        char name[CF_IDENT_SIZE];
+        vala_enum_member_name(p, name, record, entry);
+        long long value = (long long)entry->value.bits;
+        if (files->header) fprintf(files->header, "    %s = %lld,\n", name, value);
+        if (files->vapi)
+            fprintf(files->vapi, "    [CCode (cname = \"%s\")] %.*s = %lld,\n",
+                    name, CF_STR_FMT(entry->name), value);
+        if (files->gir) {
+            fputs("      <member name=\"", files->gir);
+            for (size_t j = 0; j < entry->name.len; j++)
+                fputc(tolower((unsigned char)entry->name.ptr[j]), files->gir);
+            fprintf(files->gir, "\" c:identifier=\"%s\" value=\"%lld\"/>\n", name, value);
+        }
+    }
+    if (files->header) {
+        fputs("} ", files->header);
+        record_name(files->header, record, false);
+        fputs(";\n", files->header);
+        if (getter) fprintf(files->header, "GType %s(void);\n", getter);
+    }
+    if (files->vapi) {
+        fputs("  }\n", files->vapi);
+        if (record->space.len) fputs("}\n", files->vapi);
+    }
+    if (files->gir) fprintf(files->gir, "    </%s>\n", tag);
+}
+
 void vala_emit_public_api(VParser *p) {
     ApiFiles files = {0};
     validate_names(&files);
@@ -391,6 +460,8 @@ void vala_emit_public_api(VParser *p) {
         fprintf(file, "  <namespace name=\"%.*s\" version=\"%.*s\" shared-library=\"%s\">\n",
                 CF_STR_FMT(files.space), CF_STR_FMT(files.version), vala_cli.library_file);
     }
+    for (uint16_t i = 0; i < p->unit->record_count; i++)
+        if (public_enum(&p->unit->records[i])) emit_enum(&files, p, i);
     for (uint16_t i = 0; i < p->unit->record_count; i++) {
         VRecord *record = &p->unit->records[i];
         if (!public_record(record)) continue;

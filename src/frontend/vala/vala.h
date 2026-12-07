@@ -541,6 +541,7 @@ void vala_import_gobject(VParser *p);
 bool vala_gobject_constant(VParser *p, CfStr path, VExpr *out);
 VExpr vala_typeof(VParser *p, VType type);
 bool vala_enum_has_gtype(VParser *p, VType type);
+void vala_enum_member_name(VParser *p, char *name, const VRecord *record, const VConstantDecl *entry);
 VExpr vala_source_enum_gtype(VParser *p, VRecord *record);
 void vala_emit_enum_types(VParser *p);
 VExpr vala_native_type_name(VParser *p, const VRecord *record);
