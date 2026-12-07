@@ -1,4 +1,5 @@
 #include "vala.h"
+#include <ctype.h>
 #include <stdlib.h>
 
 static bool boolean(VParser *p) {
@@ -60,6 +61,8 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
         attr->ref_function_void = boolean(p);
     } else if (cf_str_eq(key, CF_STR_LIT("has_target"))) {
         attr->no_target = !boolean(p);
+    } else if (cf_str_eq(key, CF_STR_LIT("has_type_id"))) {
+        attr->no_type_id = !boolean(p);
     } else if (cf_str_eq(key, CF_STR_LIT("array_length_pos"))) {
         attr->length_pos = position(p);
         attr->length_pos_set = true;
@@ -96,7 +99,7 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
         static const char *const metadata[] = {
             "gir_namespace", "gir_version", "type", "array_length_cname",
             "get_value_function", "set_value_function", "take_value_function", "param_spec_function",
-            "marshaller_type_name", "has_type_id", "has_construct_function", "has_new_function",
+            "marshaller_type_name", "has_construct_function", "has_new_function",
         };
         if (p->binding_source) for (size_t i = 0; i < sizeof(metadata) / sizeof(*metadata); i++) {
             if (!cf_str_eq(key, cf_str_cstr(metadata[i]))) continue;
@@ -162,4 +165,16 @@ void vala_symbol(VParser *p, char *out, CfStr symbol) {
             cf_die(vala_line(p), "Vala: invalid native symbol '%.*s'", CF_STR_FMT(symbol));
     }
     cf_str_terminate(out, symbol);
+}
+
+size_t vala_native_words(VParser *p, char *out, size_t used, size_t capacity, CfStr name) {
+    for (size_t i = 0; i < name.len; i++) {
+        unsigned char c = name.ptr[i], previous = i ? name.ptr[i - 1] : 0;
+        bool split = i && isupper(c) && (islower(previous) ||
+            (isupper(previous) && i + 1 < name.len && islower((unsigned char)name.ptr[i + 1])));
+        if (used + split >= capacity) cf_die(vala_line(p), "Vala: native symbol is too long");
+        if (split) out[used++] = '_';
+        out[used++] = c == '.' ? '_' : (char)tolower(c);
+    }
+    return used;
 }

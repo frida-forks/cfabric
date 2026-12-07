@@ -1142,7 +1142,7 @@ static void declare_enum_members(VParser *p, const VRecord *record) {
     int64_t next = 0;
     unsigned flag = 0;
     while (vala_kind(p) != '}' && !(record->error_type && vala_kind(p) == ';')) {
-        VAttributes attr = p->binding_source ? vala_attributes(p) : (VAttributes){0};
+        VAttributes attr = vala_attributes(p);
         CfStr name = vala_name(p);
         if (vala_find_constant(p, p->space, p->record, name))
             cf_die(vala_line(p), "Vala: duplicate enum member '%.*s'", CF_STR_FMT(name));
@@ -1165,6 +1165,7 @@ static void declare_enum_members(VParser *p, const VRecord *record) {
                                  u->constant_count + 1);
         u->constants[u->constant_count++] = (VConstantDecl){
             .name = name, .space = p->space, .record = p->record, .native_enum = native_enum,
+            .c_name = attr.cname,
             .value = {.type = type, .bits = bits},
         };
         if (!vala_take(p, ',')) break;
@@ -1504,6 +1505,7 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
         .interface = interface, .abstract = (mods & MOD_ABSTRACT) != 0, .sealed = (mods & MOD_SEALED) != 0,
         .foreign = foreign, .defined = foreign || enum_type || interface, .cprefix = attr.cprefix,
         .enum_kind = enum_type ? attr.flags ? 2 : 1 : 0,
+        .enum_cprefix = attr.cprefix, .no_type_id = attr.no_type_id,
         .ref_function = attr.ref_function, .unref_function = attr.unref_function,
         .dup_function = attr.dup_function, .free_function = attr.free_function,
         .ref_function_void = attr.ref_function_void, .release_core = -1, .parent = V_NO_RECORD,
@@ -3771,6 +3773,7 @@ static void compile_sources(const char *source, const char *const *paths, int co
     }
     check_constructor_chains(&p);
     vala_emit_error_domains(&p);
+    vala_emit_enum_types(&p);
     vala_emit_async_callback(&p);
     vala_emit_delegates(&p);
     if (vala_cli.api_output[VALA_HEADER] || vala_cli.api_output[VALA_VAPI] || vala_cli.api_output[VALA_GIR])

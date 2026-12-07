@@ -54,7 +54,7 @@ typedef struct {
 enum VAccess { V_ACCESS_PUBLIC, V_ACCESS_PROTECTED, V_ACCESS_INTERNAL, V_ACCESS_PRIVATE };
 
 typedef struct {
-    CfStr name, space, native_enum;
+    CfStr name, space, native_enum, c_name;
     VConstant value;
     uint32_t initializer;
     uint16_t record;
@@ -83,12 +83,12 @@ typedef struct {
     uint32_t first_field, field_count, size, align, dispatch_table, first_interface, type_test_table;
     int release_core;
     uint16_t parent, destructor, virtual_count, interface_count;
-    uint16_t enclosing, allocator, error_core, error_type_core;
+    uint16_t enclosing, allocator, error_core, enum_type_core;
     uint32_t declaration, members;
     const char *void_signal, *type_function;
     char native_type_function[CF_IDENT_SIZE];
     char error_quark[CF_IDENT_SIZE];
-    CfStr error_cprefix;
+    CfStr enum_cprefix;
     uint32_t type_cache, private_offset, private_size, private_member, parent_finalize, class_base_size;
     uint32_t instance_base_size, parent_constructor;
     uint16_t type_core, class_init, instance_init, finalize, native_root;
@@ -103,7 +103,7 @@ typedef struct {
     uint8_t enum_kind, access;
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
     bool abstract, sealed, interface, dispatch_ready, resolving_dispatch, gobject, fundamental, binding_source;
-    bool floating, error_type, managed_fields;
+    bool floating, error_type, managed_fields, no_type_id;
 } VRecord;
 
 enum VParamMode { V_IN, V_REF, V_OUT };
@@ -192,6 +192,7 @@ typedef struct {
     bool modifies_receiver, floating;
     bool position_set, instance_pos_set, delegate_target_pos_set, destroy_notify_pos_set, scope_set;
     bool signal_detailed, signal_action, signal_no_recurse, signal_no_hooks;
+    bool no_type_id;
     uint8_t signal_run;
 } VAttributes;
 
@@ -455,6 +456,7 @@ bool vala_binding_package(const char *name);
 void vala_binding_record(VParser *p, VRecord *record, VAttributes attr);
 VAttributes vala_attributes(VParser *p);
 void vala_symbol(VParser *p, char *out, CfStr symbol);
+size_t vala_native_words(VParser *p, char *out, size_t used, size_t capacity, CfStr name);
 const char *vala_preprocess(VPreprocessor *pp, const char *directive, int line);
 uint32_t vala_string(VToken token);
 bool vala_contract_value(VParser *p, uint16_t wire, const Node *args, uint8_t count, uint64_t *value);
@@ -538,6 +540,9 @@ VExpr vala_emit_signal(VParser *p, VExpr receiver, VNativeSignal signal, VExpr d
 void vala_import_gobject(VParser *p);
 bool vala_gobject_constant(VParser *p, CfStr path, VExpr *out);
 VExpr vala_typeof(VParser *p, VType type);
+bool vala_enum_has_gtype(VParser *p, VType type);
+VExpr vala_source_enum_gtype(VParser *p, VRecord *record);
+void vala_emit_enum_types(VParser *p);
 VExpr vala_native_type_name(VParser *p, const VRecord *record);
 bool vala_is_subtype(VParser *p, VType type, VType parent);
 bool vala_is_foreign(VParser *p, VType type);

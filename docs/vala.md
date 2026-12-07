@@ -58,6 +58,9 @@ owning variable.
 Enums support scoped member names, explicit values, casts to and from
 integers, and comparisons between values of the same type. A `[Flags]`
 enum also supports bitwise combination and complement.
+In the GObject profile, source enums and flags have a registered GType for
+`typeof`, properties, and signal signatures. Use
+`[CCode (has_type_id = false)]` to use the underlying integer GType.
 Functions, methods, and constructors can declare default arguments.
 Omitted expressions are evaluated at the call in the declaration's scope.
 Switch statements work with integer, enum, and string values, with

@@ -2850,6 +2850,91 @@ def test_foreach_protocol(directory, hosted):
     expect(run(executable), code=42)
 
 
+def test_enum_gtypes(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
+        return
+    source = fixture(directory, "enum_gtypes.vala", """
+        namespace Demo {
+            public enum CompassPoint { UNKNOWN, NORTH_EAST = 10, NEXT, AGAIN = 10 }
+            [Flags] public enum AccessBits { READ, WRITE, EXECUTE }
+            [CCode (cname = "CustomName", cprefix = "ALT_")]
+            public enum Renamed { VALUE }
+            [Flags] [CCode (has_type_id = false)]
+            public enum Untyped { VALUE }
+            public class Direction : GLib.Object {
+                public CompassPoint direction { get; set; }
+                public AccessBits access { get; set; }
+                public signal CompassPoint check (CompassPoint input) { return input; }
+            }
+        }
+        int main () {
+            var direction = new Demo.Direction ();
+            direction.direction = Demo.CompassPoint.NEXT;
+            direction.access = Demo.AccessBits.READ | Demo.AccessBits.WRITE;
+            print ("%s %s %s %s %d\n", typeof (Demo.CompassPoint).name (), typeof (Demo.AccessBits).name (),
+                   typeof (Demo.Renamed).name (), typeof (Demo.Untyped).name (),
+                   (int) direction.check (direction.direction));
+            return (int) direction.direction + (int) direction.access == 14 ? 42 : 1;
+        }
+    """)
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expected = "DemoCompassPoint DemoAccessBits CustomName guint 11\n"
+    expect(run(CFABRIC, source, env=env), expected, code=42)
+    if hosted:
+        bridge = fixture(directory, "enum_gtypes.c", """
+            #include <glib-object.h>
+            #include <string.h>
+
+            GType demo_compass_point_get_type(void);
+            GType demo_access_bits_get_type(void);
+            GType demo_renamed_get_type(void);
+
+            int verify_types(GObject *object) {
+                GType compass = demo_compass_point_get_type();
+                GType access = demo_access_bits_get_type();
+                GType renamed = demo_renamed_get_type();
+                if (!G_TYPE_IS_ENUM(compass) || !G_TYPE_IS_FLAGS(access) ||
+                    !G_TYPE_IS_ENUM(renamed) || compass != demo_compass_point_get_type()) return 2;
+                GEnumClass *enum_class = g_type_class_ref(compass);
+                GFlagsClass *flags_class = g_type_class_ref(access);
+                GEnumClass *alias_class = g_type_class_ref(renamed);
+                GEnumValue *north = g_enum_get_value_by_nick(enum_class, "north-east");
+                GEnumValue *again = g_enum_get_value_by_name(enum_class, "DEMO_COMPASS_POINT_AGAIN");
+                GFlagsValue *write = g_flags_get_value_by_name(flags_class, "DEMO_ACCESS_BITS_WRITE");
+                GEnumValue *alias = g_enum_get_value_by_name(alias_class, "ALT_VALUE");
+                GObjectClass *object_class = G_OBJECT_GET_CLASS(object);
+                GParamSpec *direction = g_object_class_find_property(object_class, "direction");
+                GParamSpec *rights = g_object_class_find_property(object_class, "access");
+                GSignalQuery signal;
+                g_signal_query(g_signal_lookup("check", G_OBJECT_TYPE(object)), &signal);
+                int ok = north && north->value == 10 && again && again->value == 10 &&
+                         write && write->value == 2 && alias &&
+                         direction && G_PARAM_SPEC_VALUE_TYPE(direction) == compass &&
+                         rights && G_PARAM_SPEC_VALUE_TYPE(rights) == access &&
+                         signal.return_type == compass && signal.n_params == 1 && signal.param_types[0] == compass;
+                g_type_class_unref(alias_class);
+                g_type_class_unref(flags_class);
+                g_type_class_unref(enum_class);
+                return ok ? 42 : 3;
+            }
+        """)
+        probe = fixture(directory, "enum_gtypes_native.vala", source.read_text().replace(
+            "int main () {", "extern int verify_types (Demo.Direction direction);\nint main () {").replace(
+            "14 ? 42 : 1", "14 ? verify_types (direction) : 1"))
+        executable = directory / "enum_gtypes"
+        obj = directory / "enum_gtypes.o"
+        flags = shlex.split(run(pkg_config, "--cflags", "gobject-2.0").stdout)
+        expect(run("cc", "-c", "-o", obj, bridge, *flags))
+        expect(run(CFABRIC, "-o", executable, probe, obj))
+        expect(run(executable, env=env), expected, code=42)
+    valac = shutil.which("valac")
+    if valac:
+        executable = directory / "enum_gtypes_reference"
+        expect(run(valac, "-o", executable, source, cwd=directory))
+        expect(run(executable, env=env), expected, code=42)
+
+
 def test_signal_results(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
@@ -3105,6 +3190,7 @@ def main():
         test_native_callbacks(directory, hosted)
         test_managed_aggregates(directory, hosted)
         test_foreach_protocol(directory, hosted)
+        test_enum_gtypes(directory, hosted)
         test_signal_results(directory, hosted)
         test_class_fields(directory, hosted)
         test_public_api(directory, hosted)

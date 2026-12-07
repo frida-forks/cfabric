@@ -86,8 +86,8 @@ VExpr vala_typeof(VParser *p, VType type) {
                                      .result = vala_gtype(), .flags = V_BIND_GOBJECT};
         return vala_call_binding(p, &error_type, NULL, 0);
     }
-    if (vala_has_gtype(p, type) || vala_is_enum(type)) {
-        const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
+    if (vala_has_gtype(p, type) || (vala_is_enum(type) && type.base >= TY_STRUCT_BASE)) {
+        VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
         const char *symbol = record->type_function;
         if (symbol) {
             VBinding binding = {.path = "typeof", .symbol = symbol, .result = vala_gtype(),
@@ -97,6 +97,10 @@ VExpr vala_typeof(VParser *p, VType type) {
         if (!record->foreign && !record->enum_kind)
             return vala_value(vala_gtype(), vala_call_abi(p, OP_CORE_CALL, record->type_core,
                                                          vala_gtype(), NULL, 0, 0));
+        if (record->enum_kind) {
+            if (vala_enum_has_gtype(p, type)) return vala_source_enum_gtype(p, record);
+            if (record->no_type_id || vala_posix_profile()) type = vala_enum_integer(type);
+        }
     }
     static const uint8_t ids[] = {
         [TY_VOID] = 1, [TY_BOOL] = 5, [TY_I8] = 3, [TY_U8] = 4,

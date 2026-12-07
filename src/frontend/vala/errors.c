@@ -1,7 +1,5 @@
 #include "vala.h"
 
-#include <ctype.h>
-
 VType vala_error_type(const VParser *p) {
     return VT(TY_STRUCT_BASE + p->unit->error_record);
 }
@@ -20,26 +18,11 @@ void vala_import_error(VParser *p) {
     };
 }
 
-static size_t append_words(VParser *p, char *out, size_t used, CfStr name) {
-    for (size_t i = 0; i < name.len; i++) {
-        unsigned char c = (unsigned char)name.ptr[i];
-        if (used + 2 >= CF_IDENT_SIZE - sizeof("_get_type"))
-            cf_die(vala_line(p), "Vala: error domain name is too long");
-        if (i && isupper(c) && (islower((unsigned char)name.ptr[i - 1]) ||
-            (isupper((unsigned char)name.ptr[i - 1]) && i + 1 < name.len &&
-             islower((unsigned char)name.ptr[i + 1]))))
-            out[used++] = '_';
-        out[used++] = c == '.' ? '_' : (char)tolower(c);
-    }
-    return used;
-}
-
 void vala_error_domain(VParser *p, VRecord *record, VAttributes attr) {
     record->parent = p->unit->error_record;
     record->is_class = record->compact = record->foreign = record->defined = record->error_type = true;
     record->dup_function = CF_STR_LIT("g_error_copy");
     record->free_function = CF_STR_LIT("g_error_free");
-    record->error_cprefix = attr.cprefix;
     char *symbol = record->error_quark;
     if (attr.quark_function.len) {
         vala_symbol(p, symbol, attr.quark_function);
@@ -47,17 +30,17 @@ void vala_error_domain(VParser *p, VRecord *record, VAttributes attr) {
     }
     size_t used = 0;
     if (attr.lower_case_cprefix.len) {
-        used = append_words(p, symbol, used, attr.lower_case_cprefix);
+        used = vala_native_words(p, symbol, used, CF_IDENT_SIZE - sizeof("_quark"), attr.lower_case_cprefix);
         if (used && symbol[used - 1] == '_') used--;
     } else {
         if (record->binding_source && cf_str_eq(record->space, CF_STR_LIT("GLib"))) {
             symbol[used++] = 'g';
             symbol[used++] = '_';
         } else if (record->space.len) {
-            used = append_words(p, symbol, used, record->space);
+            used = vala_native_words(p, symbol, used, CF_IDENT_SIZE - sizeof("_quark"), record->space);
             symbol[used++] = '_';
         }
-        used = append_words(p, symbol, used, record->name);
+        used = vala_native_words(p, symbol, used, CF_IDENT_SIZE - sizeof("_quark"), record->name);
     }
     memcpy(symbol + used, "_quark", sizeof("_quark"));
 }
@@ -142,81 +125,7 @@ void vala_prepare_error_domains(VParser *p) {
         getter->is_static = record->access == V_ACCESS_PRIVATE;
         strcpy(getter->name, record->error_quark);
         record->error_core = core + 1;
-        size_t used = 0;
-        char *type_name = record->native_type_function;
-        if (record->space.len) {
-            used = append_words(p, type_name, used, record->space);
-            type_name[used++] = '_';
-        }
-        used = append_words(p, type_name, used, record->name);
-        memcpy(type_name + used, "_get_type", sizeof("_get_type"));
-        core = vala_native_core(p, "error_type", 0);
-        getter = &g_cf.cores[core];
-        getter->ret_type = vala_abi_type(vala_gtype());
-        getter->is_static = record->access != V_ACCESS_PUBLIC;
-        strcpy(getter->name, type_name);
-        record->error_type_core = core + 1;
-        record->type_cache = vala_global_storage(p, "error_type_cache", cf_ptr_size(), false);
     }
-}
-
-static VExpr enum_name(VParser *p, const char *text) {
-    const VBinding intern = {.path = "error code name", .symbol = "g_intern_string",
-                             .result = VT(V_STRING), .params = {VT(V_STRING)}, .count = 1, .flags = V_BIND_GLIB};
-    VExpr arg = error_string(p, text);
-    return vala_call_binding(p, &intern, &arg, 1);
-}
-
-static void emit_error_type(VParser *p, uint16_t domain, const VRecord *record) {
-    IPCore *core = p->core = &g_cf.cores[record->error_type_core - 1];
-    core->start_node = g_cf.node_count;
-    unsigned word = cf_ptr_size();
-    uint16_t cache = vala_global_address(p, record->type_cache);
-    VType pointer = VP(TY_VOID);
-    VType gtype = vala_gtype();
-    VExpr cache_arg = vala_value(pointer, cache);
-    const VBinding enter = {.path = "error type", .symbol = "g_once_init_enter",
-                            .result = VT(TY_BOOL), .params = {VP(TY_VOID)}, .count = 1, .flags = V_BIND_GOBJECT};
-    uint16_t init = vala_call_binding(p, &enter, &cache_arg, 1).wire;
-    uint32_t done = cf_new_label(vala_line(p));
-    vala_branch(p, OP_BRZ, init, done);
-    uint32_t count = 0;
-    for (size_t i = 0; i < p->unit->constant_count; i++)
-        count += p->unit->constants[i].record == domain;
-    /* GLib retains the GEnumValue array and its strings for the lifetime of the GType. */
-    uint16_t values = vala_allocate(p, (count + 1) * 3 * word);
-    uint32_t offset = 0;
-    for (size_t i = 0; i < p->unit->constant_count; i++) {
-        const VConstantDecl *code = &p->unit->constants[i];
-        if (code->record != domain) continue;
-        char name[CF_IDENT_SIZE], nick[CF_IDENT_SIZE];
-        CfStr prefix = record->error_cprefix;
-        if (!prefix.len) prefix = cf_str(record->native_type_function, strlen(record->native_type_function) - 8);
-        if (prefix.len + code->name.len >= sizeof(name)) cf_die(vala_line(p), "Vala: error code name is too long");
-        for (size_t j = 0; j < prefix.len; j++)
-            name[j] = record->error_cprefix.len ? prefix.ptr[j] : (char)toupper((unsigned char)prefix.ptr[j]);
-        for (size_t j = 0; j < code->name.len; j++) {
-            unsigned char c = code->name.ptr[j];
-            name[prefix.len + j] = c;
-            nick[j] = c == '_' ? '-' : (char)tolower(c);
-        }
-        name[prefix.len + code->name.len] = nick[code->name.len] = '\0';
-        vala_node(p, OP_MEM_ST, 0, MEM_I32, values, V_NONE, vala_int(p, code->value.bits), offset);
-        vala_store_pointer(p, values, offset + word, enum_name(p, name).wire);
-        vala_store_pointer(p, values, offset + 2 * word, enum_name(p, nick).wire);
-        offset += 3 * word;
-    }
-    const VBinding reg = {.path = "error type", .symbol = "g_enum_register_static",
-                          .result = gtype, .params = {VT(V_STRING), VP(TY_VOID)}, .count = 2,
-                          .flags = V_BIND_GOBJECT};
-    VExpr type = vala_call_binding(p, &reg, (VExpr[]){vala_native_type_name(p, record), vala_value(pointer, values)}, 2);
-    vala_abort_unless(p, type.wire);
-    const VBinding leave = {.path = "error type", .symbol = "g_once_init_leave",
-                            .result = VT(TY_VOID), .params = {VP(TY_VOID), gtype}, .count = 2, .flags = V_BIND_GOBJECT};
-    vala_call_binding(p, &leave, (VExpr[]){cache_arg, type}, 2);
-    vala_branch(p, OP_LABEL, V_NONE, done);
-    vala_node(p, OP_RET, 0, 0, vala_load_pointer(p, cache, 0), V_NONE, V_NONE, 0);
-    core->end_node = g_cf.node_count;
 }
 
 void vala_emit_error_domains(VParser *p) {
@@ -229,7 +138,6 @@ void vala_emit_error_domains(VParser *p) {
         VExpr quark = load_error_quark(p, id);
         vala_node(p, OP_RET, 0, 0, quark.wire, V_NONE, V_NONE, 0);
         core->end_node = g_cf.node_count;
-        emit_error_type(p, id, record);
     }
 }
 

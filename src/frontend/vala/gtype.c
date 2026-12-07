@@ -1,4 +1,5 @@
 #include "vala.h"
+#include <ctype.h>
 #include <float.h>
 
 /* GObjectClass starts with GTypeClass and five pointer-sized members
@@ -54,9 +55,9 @@ static VExpr literal(VParser *p, const char *text, size_t length) {
 VExpr vala_native_type_name(VParser *p, const VRecord *record) {
     char name[CF_IDENT_SIZE];
     size_t written = 0;
-    bool named_error = record->error_type && record->c_name.len;
-    CfStr space = named_error ? (CfStr){0} : record->space;
-    CfStr short_name = named_error ? record->c_name : record->name;
+    bool named_enum = (record->enum_kind || record->error_type) && record->c_name.len;
+    CfStr space = named_enum ? (CfStr){0} : record->space;
+    CfStr short_name = named_enum ? record->c_name : record->name;
     size_t length = space.len + short_name.len;
     if (length + 3 >= sizeof(name)) cf_die(vala_line(p), "Vala: GType name is too long");
     if (length < 3) {
@@ -78,6 +79,106 @@ VExpr vala_native_type_name(VParser *p, const VRecord *record) {
     VExpr unique = literal(p, name, written + (size_t)suffix);
     return vala_value(VT(V_STRING), vala_node(p, OP_MUX, FLAG_PURE, 0,
                                              unique.wire, original.wire, existing.wire, 0));
+}
+
+bool vala_enum_has_gtype(VParser *p, VType type) {
+    if (!vala_is_enum(type) || type.base < TY_STRUCT_BASE ||
+        type.base >= TY_STRUCT_BASE + p->unit->record_count) return false;
+    const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
+    return record->type_function || (!record->binding_source && !record->no_type_id && !vala_posix_profile());
+}
+
+static void prepare_enum_type(VParser *p, VRecord *record) {
+    if (record->enum_type_core) return;
+    uint16_t core = vala_native_core(p, "enum_type", 0);
+    IPCore *getter = &g_cf.cores[core];
+    getter->ret_type = vala_abi_type(vala_gtype());
+    getter->is_static = record->access != V_ACCESS_PUBLIC;
+    size_t used = 0, capacity = sizeof(getter->name) - sizeof("_get_type");
+    if (record->space.len) {
+        used = vala_native_words(p, getter->name, used, capacity - 1, record->space);
+        getter->name[used++] = '_';
+    }
+    used = vala_native_words(p, getter->name, used, capacity, record->name);
+    memcpy(getter->name + used, "_get_type", sizeof("_get_type"));
+    record->enum_type_core = core + 1;
+    record->type_cache = vala_global_storage(p, "enum_type_cache", cf_ptr_size(), false);
+}
+
+VExpr vala_source_enum_gtype(VParser *p, VRecord *record) {
+    prepare_enum_type(p, record);
+    VType type = vala_gtype();
+    return vala_value(type, vala_call_abi(p, OP_CORE_CALL, record->enum_type_core - 1, type, NULL, 0, 0));
+}
+
+static VExpr enum_name(VParser *p, const char *name) {
+    VExpr value = literal(p, name, strlen(name));
+    return native(p, "g_intern_string", VT(V_STRING), &value, 1);
+}
+
+static uint16_t enum_values(VParser *p, uint16_t id, const VRecord *record) {
+    unsigned word = cf_ptr_size();
+    uint32_t count = 0;
+    for (size_t i = 0; i < p->unit->constant_count; i++)
+        count += p->unit->constants[i].record == id;
+    /* GLib keeps the entries and strings alive for the lifetime of the GType. */
+    uint16_t values = vala_allocate(p, (count + 1) * 3 * word);
+    uint32_t offset = 0;
+    CfStr prefix = record->enum_cprefix;
+    if (!prefix.len) {
+        const char *symbol = g_cf.cores[record->enum_type_core - 1].name;
+        prefix = cf_str(symbol, strlen(symbol) - (sizeof("get_type") - 1));
+    }
+    for (size_t i = 0; i < p->unit->constant_count; i++) {
+        const VConstantDecl *entry = &p->unit->constants[i];
+        if (entry->record != id) continue;
+        char name[CF_IDENT_SIZE], nick[CF_IDENT_SIZE];
+        if (entry->name.len >= sizeof(nick) || (!entry->c_name.len && prefix.len + entry->name.len >= sizeof(name)))
+            cf_die(vala_line(p), "Vala: enum member name is too long");
+        if (entry->c_name.len) {
+            vala_symbol(p, name, entry->c_name);
+        } else {
+            for (size_t j = 0; j < prefix.len; j++)
+                name[j] = record->enum_cprefix.len ? prefix.ptr[j] : (char)toupper((unsigned char)prefix.ptr[j]);
+            cf_str_terminate(name + prefix.len, entry->name);
+        }
+        for (size_t j = 0; j < entry->name.len; j++) {
+            unsigned char c = entry->name.ptr[j];
+            nick[j] = c == '_' ? '-' : (char)tolower(c);
+        }
+        nick[entry->name.len] = '\0';
+        store_int(p, values, offset, MEM_I32, vala_int(p, entry->value.bits));
+        vala_store_pointer(p, values, offset + word, enum_name(p, name).wire);
+        vala_store_pointer(p, values, offset + 2 * word, enum_name(p, nick).wire);
+        offset += 3 * word;
+    }
+    return values;
+}
+
+void vala_emit_enum_types(VParser *p) {
+    if (vala_posix_profile()) return;
+    for (uint16_t id = 0; id < p->unit->record_count; id++) {
+        VRecord *record = &p->unit->records[id];
+        if (record->binding_source || record->no_type_id ||
+            (!record->enum_kind && !record->error_core)) continue;
+        if (!record->enum_type_core && !record->error_core && !(g_cf.cli_flags & CLI_HOSTED_OBJ)) continue;
+        p->pos = record->declaration;
+        prepare_enum_type(p, record);
+        IPCore *core = begin_helper(p, record->enum_type_core - 1);
+        uint16_t cache = vala_global_address(p, record->type_cache);
+        VExpr address = pointer(cache);
+        VExpr init = native(p, "g_once_init_enter", VT(TY_BOOL), &address, 1);
+        uint32_t done = cf_new_label(vala_line(p));
+        vala_branch(p, OP_BRZ, init.wire, done);
+        uint16_t values = enum_values(p, id, record);
+        const char *registry = record->enum_kind == 2 ? "g_flags_register_static" : "g_enum_register_static";
+        VExpr type = native(p, registry, vala_gtype(),
+                            (VExpr[]){vala_native_type_name(p, record), pointer(values)}, 2);
+        vala_abort_unless(p, type.wire);
+        native(p, "g_once_init_leave", VT(TY_VOID), (VExpr[]){address, type}, 2);
+        vala_branch(p, OP_LABEL, V_NONE, done);
+        end_helper(p, core, vala_load_pointer(p, cache, 0));
+    }
 }
 
 static void prepare_fundamental_helpers(VParser *p) {
@@ -110,9 +211,7 @@ typedef struct {
 
 static VPropertyType property_type(VParser *p, VType type) {
     if (vala_is_gobject(p, type)) return (VPropertyType){"object", VP(TY_VOID), 0, 0, false};
-    if (vala_is_enum(type) && type.base >= TY_STRUCT_BASE &&
-        type.base < TY_STRUCT_BASE + p->unit->record_count &&
-        p->unit->records[type.base - TY_STRUCT_BASE].type_function)
+    if (vala_enum_has_gtype(p, type))
         return (VPropertyType){type.enum_kind == 2 ? "flags" : "enum", vala_enum_integer(type), 0, 0, false};
     if (type.array || type.stars || type.boxed_value || vala_is_enum(type)) return (VPropertyType){0};
     switch (type.base) {
