@@ -58,12 +58,30 @@ static uint8_t arguments(VParser *p, VExpr *args, uint8_t count) {
     return typed_arguments(p, args, count, 0, 0);
 }
 
-static bool lambda_start(const VParser *p) {
+bool vala_lambda_start(const VParser *p) {
     const VToken *token = &p->unit->tokens[p->pos];
     if (token->kind == V_ID) return token[1].kind == V_LAMBDA;
     if (token->kind != '(') return false;
     do { token++; } while (token->kind == V_ID || token->kind == ',');
     return token->kind == ')' && token[1].kind == V_LAMBDA;
+}
+
+static bool wants_signal_method(const VParser *p) {
+    if (!p->signal_reference || vala_is_delegate(p->expected)) return false;
+    uint32_t pos = p->pos;
+    uint32_t end = p->signal_reference->end;
+    while (pos < end && p->unit->tokens[pos].kind == ')') pos++;
+    return pos == end;
+}
+
+static VExpr function_reference(VParser *p, VFunction *fn, VExpr receiver) {
+    if (!wants_signal_method(p)) return vala_delegate_function(p, fn, p->expected, receiver);
+    if (!vala_can_call(p, fn))
+        cf_die(vala_line(p), "Vala: method '%.*s' is inaccessible", CF_STR_FMT(fn->name));
+    p->signal_reference->method = fn;
+    p->signal_reference->receiver = fn->receiver ? vala_rvalue(p, receiver) :
+                                                   vala_value(VT(TY_VOID), V_NONE);
+    return vala_value(VT(TY_VOID), V_NONE);
 }
 
 static VExpr invoke_async(VParser *p, VFunction *fn, VExpr receiver, CfStr operation) {
@@ -98,7 +116,7 @@ static VExpr invoke_async(VParser *p, VFunction *fn, VExpr receiver, CfStr opera
     vala_expect(p, '(', "'(' after async function");
     if (!vala_take(p, ')')) {
         do {
-            if (!wait && (count == fn->count || lambda_start(p))) {
+            if (!wait && (count == fn->count || vala_lambda_start(p))) {
                 callback = vala_expected_expr(p, vala_async_callback_type(p));
                 if (callback.type.base != V_NULL && !vala_types_equal(callback.type, vala_async_callback_type(p)))
                     cf_die(vala_line(p), "Vala: expected an async ready callback");
@@ -137,7 +155,7 @@ static VExpr signal_access(VParser *p, VExpr receiver, VNativeSignal signal) {
     VExpr sender = receiver;
     VExpr detail = vala_value(VT(TY_VOID), V_NONE);
     VTemporary object_temp, detail_temp;
-    if (vala_kind(p) != '.') receiver = hold_reference(p, receiver);
+    receiver = hold_reference(p, receiver);
     track_temporary(p, &object_temp, &receiver);
     if (vala_take(p, '[')) {
         if (!(signal.flags & V_SIGNAL_DETAILED))
@@ -145,14 +163,15 @@ static VExpr signal_access(VParser *p, VExpr receiver, VNativeSignal signal) {
         detail = hold_reference(p, vala_convert(p, vala_expr(p), VT(V_STRING), false));
         vala_expect(p, ']', "']' after signal detail");
     }
+    track_temporary(p, &detail_temp, &detail);
     if (vala_take(p, '.')) {
         bool after = vala_take_word(p, CF_STR_LIT("connect_after"));
         if (!after && !vala_take_word(p, CF_STR_LIT("connect")))
             cf_die(vala_line(p), "Vala: expected connect or connect_after on signal '%.*s'", CF_STR_FMT(signal.name));
+        VExpr result = vala_connect_signal(p, receiver, sender, signal, detail, after);
         p->temporaries = object_temp.parent;
-        return vala_connect_signal(p, receiver, sender, signal, detail, after);
+        return result;
     }
-    track_temporary(p, &detail_temp, &detail);
     VExpr args[MAX_CALL_ARGS];
     uint8_t count = typed_arguments(p, args, 0, signal.params, signal.count);
     p->temporaries = object_temp.parent;
@@ -405,10 +424,10 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
             return invoke_async(p, function, receiver, operation);
         }
     }
-    if (!field && vala_is_delegate(p->expected)) {
+    if (!field && (vala_is_delegate(p->expected) || wants_signal_method(p))) {
         VFunction *function = vala_function(p, record, (CfStr){0}, name, false);
         if (function) {
-            VExpr result = vala_delegate_function(p, function, p->expected, receiver);
+            VExpr result = function_reference(p, function, receiver);
             if (!function->receiver) vala_discard(p, receiver);
             return result;
         }
@@ -663,11 +682,11 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     VFunction *special = vala_specialize(p, scope, part);
     if (special) return invoke(p, special, vala_value(VT(TY_VOID), V_NONE));
 
-    if (prefix.len && vala_kind(p) != '(' && vala_is_delegate(p->expected)) {
+    if (prefix.len && vala_kind(p) != '(' && (vala_is_delegate(p->expected) || wants_signal_method(p))) {
         VFunction *fn = vala_function(p, V_NO_RECORD, scope, part, false);
         int record = vala_find_record(p, vala_parent_namespace(prefix), previous);
         if (!fn && record >= 0) fn = vala_function(p, (uint16_t)record, (CfStr){0}, part, false);
-        if (fn) return vala_delegate_function(p, fn, p->expected, vala_value(VT(TY_VOID), V_NONE));
+        if (fn) return function_reference(p, fn, vala_value(VT(TY_VOID), V_NONE));
     }
 
     if (vala_kind(p) == '(') {
@@ -948,7 +967,7 @@ static VExpr primary(VParser *p) {
     }
     VFunction *special = vala_specialize(p, (CfStr){0}, name);
     if (special) return invoke(p, special, vala_value(VT(TY_VOID), V_NONE));
-    if (vala_kind(p) == '(' || vala_is_delegate(p->expected)) {
+    if (vala_kind(p) == '(' || vala_is_delegate(p->expected) || wants_signal_method(p)) {
         VFunction *fn = NULL;
         for (uint16_t owner = p->record; owner != V_NO_RECORD && !fn; owner = vala_enclosing_record(p, owner)) {
             VFunction *candidate = vala_function(p, owner, (CfStr){0}, name, false);
@@ -971,7 +990,7 @@ static VExpr primary(VParser *p) {
         if (fn) {
             VExpr receiver = vala_value(VT(TY_STRUCT_BASE + p->record), p->self);
             if (vala_kind(p) != '(')
-                return vala_delegate_function(p, fn, p->expected, receiver);
+                return function_reference(p, fn, receiver);
             if (fn->class_method && p->class_context) {
                 receiver = vala_value(VP(TY_VOID), p->class_self);
                 receiver.class_receiver = true;

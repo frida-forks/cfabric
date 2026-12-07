@@ -3443,10 +3443,54 @@ static VExpr capture_place(VCapture capture, uint16_t environment) {
                    .offset = (int32_t)capture.offset, .read_only = true};
 }
 
+static VExpr connect_signal_callback(VParser *p, VExpr receiver, VNativeSignal signal, VExpr detail, bool after,
+                                     uint16_t callback, uint16_t context, uint16_t destroy, bool object_target) {
+    VType handler_id = VT(cf_long_size() == 4 ? TY_U32 : TY_U64);
+    VType ptr = VP(TY_VOID);
+    VBinding connect = {.path = "connect", .symbol = object_target ? "g_signal_connect_object" : "g_signal_connect_data",
+        .result = handler_id, .params = {ptr, VT(V_STRING), ptr, ptr},
+        .count = object_target ? 5 : 6, .flags = V_BIND_GOBJECT};
+    VExpr args[MAX_CALL_ARGS] = {
+        vala_value(ptr, vala_rvalue(p, receiver).wire), vala_signal_name(p, signal, detail),
+        vala_value(ptr, vala_core_pointer(p, callback)), vala_value(ptr, context),
+    };
+    if (!object_target) {
+        connect.params[4] = ptr;
+        args[4] = vala_value(ptr, destroy == V_NONE ? vala_int(p, 0) : vala_core_pointer(p, destroy));
+    }
+    connect.params[connect.count - 1] = VT(TY_U32);
+    args[connect.count - 1] = vala_value(VT(TY_U32), vala_int(p, after));
+    VExpr result = vala_call_binding(p, &connect, args, connect.count);
+    vala_discard(p, receiver);
+    return result;
+}
+
+static VExpr connect_signal_method(VParser *p, VExpr receiver, VNativeSignal signal, VExpr detail, bool after,
+                                   uint32_t end) {
+    VSignalReference reference = {.end = end};
+    VSignalReference *saved = p->signal_reference;
+    p->signal_reference = &reference;
+    (void)vala_expected_expr(p, VT(TY_VOID));
+    p->signal_reference = saved;
+    vala_expect(p, ')', "')' after signal handler");
+    if (!reference.method) cf_die(vala_line(p), "Vala: expected a named signal handler");
+    VExpr target = reference.receiver;
+    bool bound = reference.method->receiver;
+    if (bound && (target.wire == V_NONE || !vala_is_gobject(p, target.type)))
+        cf_die(vala_line(p), "Vala: bound signal handlers need a GObject instance");
+    uint16_t method = vala_signal_method(p, signal, &reference);
+    uint16_t data = bound ? target.wire : vala_int(p, 0);
+    VExpr result = connect_signal_callback(p, receiver, signal, detail, after, method, data, V_NONE, bound);
+    vala_discard(p, target);
+    return result;
+}
+
 VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSignal signal, VExpr detail, bool after) {
     vala_require_runtime(p);
     VUnit *u = p->unit;
+    uint32_t open = p->pos;
     vala_expect(p, '(', "'(' after connect");
+    if (!vala_lambda_start(p)) return connect_signal_method(p, receiver, signal, detail, after, closing_paren(u, open));
     bool parens = vala_take(p, '(');
     uint8_t count = 0;
     uint32_t params = (uint32_t)u->param_count;
@@ -3534,22 +3578,7 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSigna
         .count = (uint32_t)u->capture_count - first, .callback = callback, .destroy = destroy,
         .params = params, .parameter_count = signal.count, .result = signal.result, .expression_body = expression_body,
     };
-    uint16_t cb = vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, callback);
-    uint16_t notify = destroy == V_NONE ? vala_int(p, 0) :
-        vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, destroy);
-    VType handler_id = VT(cf_long_size() == 4 ? TY_U32 : TY_U64);
-    VBinding connect = {.path = "connect", .symbol = "g_signal_connect_data",
-        .result = handler_id, .params = {VP(TY_VOID), VT(V_STRING),
-            VP(TY_VOID), VP(TY_VOID), VP(TY_VOID), VT(TY_U32)}, .count = 6, .flags = V_BIND_GOBJECT};
-    VExpr args[] = {
-        vala_value(VP(TY_VOID), vala_rvalue(p, receiver).wire),
-        vala_signal_name(p, signal, detail), vala_value(VP(TY_VOID), cb),
-        vala_value(VP(TY_VOID), context), vala_value(VP(TY_VOID), notify),
-        vala_value(VT(TY_U32), vala_int(p, after)),
-    };
-    VExpr result = vala_call_binding(p, &connect, args, 6);
-    vala_discard(p, receiver);
-    return result;
+    return connect_signal_callback(p, receiver, signal, detail, after, callback, context, destroy, false);
 }
 
 static void lower_signal_closure(VParser *p, VSignalClosure closure) {
@@ -3792,7 +3821,7 @@ static void compile_sources(const char *source, const char *const *paths, int co
     unit.fundamental_ref = unit.fundamental_unref = V_NONE;
     unit.closure_release_core = -1;
     unit.closure_count = unit.capture_count = 0;
-    unit.bound_delegate_count = unit.box_cleanup_count = unit.closure_cleanup_count = 0;
+    unit.bound_delegate_count = unit.signal_method_count = unit.box_cleanup_count = unit.closure_cleanup_count = 0;
     unit.native_callback_cleanup = unit.native_import_cleanup = V_NONE;
     unit.native_signal_count = 0;
     unit.async_callback = unit.async_delegate = unit.async_source_destroy = V_NONE;

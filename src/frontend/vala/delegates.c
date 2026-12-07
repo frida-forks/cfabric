@@ -267,6 +267,80 @@ static void emit_bound_delegate(VParser *p, const VBoundDelegate *bound) {
     p->function = NULL;
 }
 
+static bool signal_type_compatible(VParser *p, VType from, VType to) {
+    return vala_types_equal(from, to) || vala_is_subtype(p, from, to);
+}
+
+uint16_t vala_signal_method(VParser *p, VNativeSignal signal, const VSignalReference *reference) {
+    const VFunction *method = reference->method;
+    bool sender = method->count == signal.count + 1;
+    if ((!sender && method->count > signal.count) ||
+        !signal_type_compatible(p, method->result, signal.result) ||
+        method->error_count || method->async || method->variadic || method->entry)
+        cf_die(vala_line(p), "Vala: method '%.*s' does not match signal '%.*s'",
+               CF_STR_FMT(method->name), CF_STR_FMT(signal.name));
+    for (uint8_t i = 0; i < method->count; i++) {
+        const VParam *param = &p->unit->params[method->params + i];
+        VType input = sender && !i ? VT(TY_STRUCT_BASE + signal.record) :
+                       p->unit->params[signal.params + i - sender].type;
+        if (param->mode != V_IN || !signal_type_compatible(p, input, param->type))
+            cf_die(vala_line(p), "Vala: method '%.*s' does not match signal '%.*s'",
+                   CF_STR_FMT(method->name), CF_STR_FMT(signal.name));
+    }
+
+    VUnit *u = p->unit;
+    uint16_t index = (uint16_t)(method - u->functions);
+    bool base = reference->receiver.base_receiver;
+    for (size_t i = 0; i < u->signal_method_count; i++) {
+        const VSignalMethod *entry = &u->signal_methods[i];
+        if (entry->method == index && entry->signal.record == signal.record &&
+            cf_str_eq(entry->signal.name, signal.name) && entry->base_receiver == base)
+            return entry->core;
+    }
+    uint16_t core = vala_native_core(p, "signal_method", signal.count + 2);
+    u->signal_methods = vala_grow(u->signal_methods, &u->signal_method_capacity,
+                                  sizeof(*u->signal_methods), u->signal_method_count + 1);
+    u->signal_methods[u->signal_method_count++] = (VSignalMethod){
+        .signal = signal, .method = index, .core = core,
+        .base_receiver = base, .sender_argument = sender,
+    };
+    return core;
+}
+
+static void emit_signal_method(VParser *p, const VSignalMethod *entry) {
+    VNativeSignal signal = entry->signal;
+    const VFunction *method = &p->unit->functions[entry->method];
+    IPCore *core = begin_core(p, entry->core);
+    VType result_type = vala_signal_abi(signal.result);
+    core->ret_type = vala_abi_type(result_type);
+    VType sender_type = VT(TY_STRUCT_BASE + signal.record);
+    VExpr sender = vala_value(sender_type, vala_read_parameter(p, VP(TY_VOID)));
+    VExpr values[MAX_CALL_ARGS];
+    for (uint8_t i = 0; i < signal.count; i++) {
+        VType type = vala_signal_abi(p->unit->params[signal.params + i].type);
+        g_cf.param_types[core->param_offset + i + 1] = vala_abi_type(type);
+        values[i] = vala_value(type, vala_read_parameter(p, type));
+    }
+    uint16_t context = vala_read_parameter(p, VP(TY_VOID));
+    VExpr args[MAX_CALL_ARGS];
+    for (uint8_t i = 0; i < method->count; i++) {
+        if (entry->sender_argument && !i) {
+            args[i] = sender;
+        } else {
+            uint8_t offset = i - entry->sender_argument;
+            VType type = p->unit->params[signal.params + offset].type;
+            args[i] = vala_convert(p, values[offset], type, true);
+        }
+    }
+    VType target = method->receiver ? VT(TY_STRUCT_BASE + method->record) : VT(TY_VOID);
+    VExpr receiver = vala_value(target, context);
+    receiver.base_receiver = entry->base_receiver;
+    VExpr result = vala_call_function(p, method, receiver, args, method->count);
+    result = vala_convert(p, result, signal.result, false);
+    if (vala_owns_storage(p, signal.result)) result = vala_own(p, result);
+    end_core(p, vala_convert(p, result, result_type, true));
+}
+
 void vala_emit_delegates(VParser *p) {
     VUnit *u = p->unit;
     VExpr empty = vala_value(VT(TY_VOID), V_NONE);
@@ -274,6 +348,7 @@ void vala_emit_delegates(VParser *p) {
     p->error_scope = p->finally_boundary = NULL;
     p->temporaries = NULL;
     p->constructor_object = p->inside_finally = false;
+    for (size_t i = 0; i < u->signal_method_count; i++) emit_signal_method(p, &u->signal_methods[i]);
     for (size_t i = 0; i < u->bound_delegate_count; i++) emit_bound_delegate(p, &u->bound_delegates[i]);
     for (size_t i = 0; i < u->box_cleanup_count; i++) {
         VBoxCleanup box = u->box_cleanups[i];

@@ -240,6 +240,12 @@ typedef struct {
 } VBoundDelegate;
 
 typedef struct {
+    VNativeSignal signal;
+    uint16_t method, core;
+    bool base_receiver, sender_argument;
+} VSignalMethod;
+
+typedef struct {
     CfStr space;
     VType result;
     uint32_t body, body_end, captures, count, params;
@@ -337,6 +343,8 @@ typedef struct {
     size_t closure_cleanup_count, closure_cleanup_capacity;
     VBoundDelegate *bound_delegates;
     size_t bound_delegate_count, bound_delegate_capacity;
+    VSignalMethod *signal_methods;
+    size_t signal_method_count, signal_method_capacity;
     uint16_t native_callback_cleanup, native_import_cleanup;
     VNativeSignal *native_signals;
     size_t native_signal_count, native_signal_capacity;
@@ -362,6 +370,12 @@ typedef struct {
     bool stack_array, managed_array, frame_array;
     bool property, base_receiver, class_receiver, assignment_out, never_returns;
 } VExpr;
+
+typedef struct {
+    VFunction *method;
+    VExpr receiver;
+    uint32_t end;
+} VSignalReference;
 
 typedef struct {
     CfStr name;
@@ -425,6 +439,7 @@ typedef struct {
     uint64_t captured_names[16];
     uint8_t array_assignments[256];
     VType expected;
+    VSignalReference *signal_reference;
     bool constant_context, binding_source;
     bool in_precondition, class_context;
 } VParser;
@@ -487,6 +502,7 @@ VFunction *vala_specialize(VParser *p, CfStr space, CfStr name);
 VExpr vala_expr(VParser *p);
 uint16_t vala_equal(VParser *p, VExpr a, VExpr b);
 VExpr vala_expected_expr(VParser *p, VType type);
+bool vala_lambda_start(const VParser *p);
 VExpr vala_lambda(VParser *p, VType type);
 VExpr vala_delegate_function(VParser *p, VFunction *function, VType type, VExpr receiver);
 VExpr vala_call_delegate(VParser *p, VExpr delegate, VExpr *args, uint8_t count);
@@ -500,6 +516,7 @@ void vala_box_release(VParser *p, uint16_t pointer);
 uint16_t vala_context_new(VParser *p, uint32_t size, uint16_t destroy);
 uint16_t vala_context_destroy(VParser *p);
 void vala_emit_delegates(VParser *p);
+uint16_t vala_signal_method(VParser *p, VNativeSignal signal, const VSignalReference *reference);
 uint16_t vala_native_callback(VParser *p, VExpr delegate, enum VCallbackScope scope, VExpr *args);
 uint16_t vala_native_delegate_reference(VParser *p, VType type, uint16_t destination,
                                        enum VParamMode mode, VExpr *args);

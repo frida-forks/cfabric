@@ -3108,6 +3108,76 @@ def test_signal_results(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_named_signal_handlers(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
+        return
+    source = fixture(directory, "named_signal_handlers.vala", """
+        namespace Handlers {
+            public static bool final_handler (GLib.Object sender, int number, bool active) {
+                return active && sender is HandlerEmitter && number == 40;
+            }
+        }
+        class HandlerEmitter : GLib.Object {
+            public static int destroyed;
+            public static int hits;
+            [Signal (detailed = true)]
+            public signal bool evaluated (int number, bool active);
+            private bool record () { hits++; return false; }
+            public void listen () { evaluated.connect (record); }
+            ~HandlerEmitter () { destroyed++; }
+        }
+        class HandlerReceiver : GLib.Object {
+            public static int hits;
+            public static int destroyed;
+            public virtual bool receive (int number) { return false; }
+            ~HandlerReceiver () { destroyed++; }
+        }
+        class DerivedReceiver : HandlerReceiver {
+            public override bool receive (int number) { hits += number; return true; }
+        }
+        int main () {
+            {
+                var emitter = new HandlerEmitter ();
+                emitter.listen ();
+                {
+                    HandlerReceiver target = new DerivedReceiver ();
+                    emitter.evaluated["sample"].connect (target.receive);
+                    if (!emitter.evaluated["sample"] (20, true)) return 1;
+                }
+                if (emitter.evaluated["sample"] (20, true)) return 2;
+                emitter.evaluated["sample"].connect_after ((Handlers.final_handler));
+                if (!emitter.evaluated["sample"] (40, true)) return 3;
+            }
+            if (HandlerReceiver.destroyed != 1 || HandlerEmitter.destroyed != 1 ||
+                HandlerEmitter.hits != 3) return 4;
+            return HandlerReceiver.hits + 22;
+        }
+    """)
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(CFABRIC, source, env=env), code=42)
+    if hosted:
+        executable = directory / "named_signal_handlers"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+    valac = shutil.which("valac")
+    if valac:
+        executable = directory / "reference_named_signal_handlers"
+        expect(run(valac, "--directory", directory, "-o", executable, source, cwd=directory))
+        expect(run(executable, env=env), code=42)
+    mismatch = fixture(directory, "invalid_signal_handler.vala", """
+        class HandlerEmitter : GLib.Object { public signal void evaluated (int number); }
+        void handler (string number) { }
+        int main () {
+            var emitter = new HandlerEmitter ();
+            emitter.evaluated.connect (handler);
+            return 0;
+        }
+    """)
+    rejected = run(CFABRIC, mismatch)
+    assert rejected.returncode and "method 'handler' does not match signal 'evaluated'" in rejected.stderr, rejected.stderr
+
+
 def test_native_notify(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
@@ -3504,6 +3574,7 @@ def main():
         test_foreach_protocol(directory, hosted)
         test_enum_gtypes(directory, hosted)
         test_signal_results(directory, hosted)
+        test_named_signal_handlers(directory, hosted)
         test_native_notify(directory, hosted)
         test_class_fields(directory, hosted)
         test_class_methods(directory, hosted)
