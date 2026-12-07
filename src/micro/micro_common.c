@@ -78,6 +78,29 @@ void mb_emit_prelude(MicroBuf *b) {
         "#include <stdbool.h>\n\n");
 }
 
+void micro_emit_int_params(MicroBuf *out, const char *start, const char *end,
+                           char sigil, MicroLocals *locals) {
+    bool first = true;
+    const char *p = start;
+    while (p < end) {
+        while (p < end && (isspace((unsigned char)*p) || *p == ',' || *p == sigil)) p++;
+        if (p == end) break;
+        const char *name = p;
+        while (p < end && (isalnum((unsigned char)*p) || *p == '_')) p++;
+        size_t len = (size_t)(p - name);
+        if (!first) mb_puts(out, ", ");
+        first = false;
+        mb_putn(out, "int64_t ", sizeof("int64_t ") - 1);
+        mb_putn(out, name, len);
+        if (locals && (size_t)locals->count < sizeof(locals->names) / sizeof(*locals->names) &&
+            len < sizeof(*locals->names)) {
+            cf_str_terminate(locals->names[locals->count++], cf_str(name, len));
+        }
+        while (p < end && *p != ',') p++;
+    }
+    if (first) mb_puts(out, "void");
+}
+
 void micro_compile(CfLanguage lang, const char *src) {
     MicroBuf out;
     mb_init(&out);

@@ -26,19 +26,7 @@ void micro_js_to_c(const char *src, MicroBuf *out) {
                 memcpy(fname, line + 9, fnlen);
                 fname[fnlen] = '\0';
                 mb_printf(out, "%s %s(", (strcmp(fname, "main") == 0) ? "int" : "int64_t", fname);
-                const char *ap = lp + 1;
-                bool first = true;
-                while (ap < rp) {
-                    while (ap < rp && (isspace((unsigned char)*ap) || *ap == ',')) ap++;
-                    if (ap >= rp) break;
-                    const char *an = ap;
-                    while (ap < rp && (isalnum((unsigned char)*ap) || *ap == '_')) ap++;
-                    if (!first) mb_puts(out, ", ");
-                    first = false;
-                    mb_printf(out, "int64_t %.*s", (int)(ap - an), an);
-                    while (ap < rp && *ap != ',') ap++;
-                }
-                if (first) mb_puts(out, "void");
+                micro_emit_int_params(out, lp + 1, rp, '\0', NULL);
                 mb_puts(out, ") {\n");
             }
         } else if ((len > 4 && strncmp(line, "let ", 4) == 0) ||

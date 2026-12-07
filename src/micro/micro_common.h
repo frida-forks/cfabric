@@ -44,6 +44,11 @@ typedef struct {
     size_t cap;
 } MicroBuf;
 
+typedef struct {
+    char names[128][64];
+    int count;
+} MicroLocals;
+
 void mb_init(MicroBuf *b);
 void mb_free(MicroBuf *b);
 void mb_puts(MicroBuf *b, const char *s);
@@ -51,6 +56,8 @@ void mb_putn(MicroBuf *b, const char *s, size_t n);
 void mb_putc(MicroBuf *b, char c);
 void mb_printf(MicroBuf *b, const char *fmt, ...);
 void mb_emit_prelude(MicroBuf *b);
+void micro_emit_int_params(MicroBuf *out, const char *start, const char *end,
+                           char sigil, MicroLocals *locals);
 
 /* Individual frontend entry points (each emits C99 into out and returns) */
 void micro_python_to_c(const char *src, MicroBuf *out);

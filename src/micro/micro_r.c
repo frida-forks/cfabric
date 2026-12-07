@@ -8,8 +8,8 @@
 
 void micro_r_to_c(const char *src, MicroBuf *out) {
     mb_emit_prelude(out);
-    char locals[128][64];
-    int nlocals = 0;
+    MicroLocals locals;
+    locals.count = 0;
     const char *p = src;
     while (*p) {
         CfStr text = micro_next_trimmed_line(&p);
@@ -26,31 +26,11 @@ void micro_r_to_c(const char *src, MicroBuf *out) {
             if (fnlen >= sizeof(fname)) fnlen = sizeof(fname) - 1;
             memcpy(fname, line, fnlen);
             fname[fnlen] = '\0';
-            nlocals = 0;
+            locals.count = 0;
             const char *lp = fn_kw + 11;
             const char *rp = memchr(lp + 1, ')', (size_t)(line + len - (lp + 1)));
             mb_printf(out, "%s %s(", (strcmp(fname, "main") == 0) ? "int" : "int64_t", fname);
-            if (rp) {
-                const char *ap = lp + 1;
-                bool first = true;
-                while (ap < rp) {
-                    while (ap < rp && (isspace((unsigned char)*ap) || *ap == ',')) ap++;
-                    if (ap >= rp) break;
-                    const char *an = ap;
-                    while (ap < rp && (isalnum((unsigned char)*ap) || *ap == '_')) ap++;
-                    size_t alen = (size_t)(ap - an);
-                    if (!first) mb_puts(out, ", ");
-                    first = false;
-                    mb_printf(out, "int64_t %.*s", (int)alen, an);
-                    if (nlocals < 128 && alen < 64) {
-                        memcpy(locals[nlocals], an, alen);
-                        locals[nlocals][alen] = '\0';
-                        nlocals++;
-                    }
-                    while (ap < rp && *ap != ',') ap++;
-                }
-                if (first) mb_puts(out, "void");
-            }
+            if (rp) micro_emit_int_params(out, lp + 1, rp, '\0', &locals);
             mb_puts(out, ") {\n");
         } else if (len > 4 && strncmp(line, "for ", 4) == 0) {
             const char *in_kw = strstr(line, " in ");
@@ -77,15 +57,15 @@ void micro_r_to_c(const char *src, MicroBuf *out) {
                 size_t vlen = (size_t)(arr - line);
                 while (vlen > 0 && isspace((unsigned char)line[vlen - 1])) vlen--;
                 bool known = false;
-                for (int l = 0; l < nlocals; l++) {
-                    if (strlen(locals[l]) == vlen && strncmp(locals[l], line, vlen) == 0) { known = true; break; }
+                for (int l = 0; l < locals.count; l++) {
+                    if (strlen(locals.names[l]) == vlen && strncmp(locals.names[l], line, vlen) == 0) { known = true; break; }
                 }
                 mb_puts(out, "    ");
                 if (!known && vlen > 0 && vlen < 64) {
                     mb_puts(out, "int64_t ");
-                    memcpy(locals[nlocals], line, vlen);
-                    locals[nlocals][vlen] = '\0';
-                    nlocals++;
+                    memcpy(locals.names[locals.count], line, vlen);
+                    locals.names[locals.count][vlen] = '\0';
+                    locals.count++;
                 }
                 mb_printf(out, "%.*s = %.*s;\n", (int)vlen, line, (int)(line + len - (arr + 2)), arr + 2);
             } else if (line[len - 1] == '{' || line[len - 1] == '}') {
