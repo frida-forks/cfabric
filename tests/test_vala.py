@@ -3108,6 +3108,64 @@ def test_signal_results(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_native_notify(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
+        return
+    source = fixture(directory, "native_notify.vala", """
+        class NotifySource : GLib.Object {
+            public int observed_value { get; set; }
+            public int other { get; set; }
+        }
+        int main () {
+            var source = new NotifySource ();
+            GLib.Object instance = source;
+            int emissions = 0;
+            GLib.ParamSpec? observed = null;
+            string detail = "%s".printf ("observed-value");
+            instance.notify[detail].connect ((pspec) => {
+                if (pspec.get_name () == "observed-value") {
+                    observed = pspec;
+                    emissions++;
+                }
+            });
+            source.notify["other"].connect_after (() => { emissions += 10; });
+            source.observed_value = 31;
+            source.observed_value = 31;
+            source.other = 1;
+            source.notify_property ("observed-value");
+            return observed != null && observed.get_name () == "observed-value" ?
+                   source.observed_value + emissions - 1 : 1;
+        }
+    """)
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    programs = [(source, ()), (source, ("--pkg", "gobject-2.0"))]
+    valac = shutil.which("valac")
+    if run(pkg_config, "--exists", "gio-2.0").returncode == 0:
+        application = fixture(directory, "native_application_notify.vala", """
+            int main () {
+                var application = new GLib.Application ("example.test.start", 0);
+                int seen = 0;
+                application.notify["application-id"].connect ((spec) => {
+                    if (spec.get_name () == "application-id") seen += 42;
+                });
+                application.set_application_id ("example.test.finish");
+                return seen;
+            }
+        """)
+        programs.append((application, ("--pkg", "gio-2.0")))
+    for i, (program, flags) in enumerate(programs):
+        expect(run(CFABRIC, *flags, program, env=env), code=42)
+        if hosted:
+            executable = directory / f"native_notify_{i}"
+            expect(run(CFABRIC, *flags, "-o", executable, program))
+            expect(run(executable, env=env), code=42)
+        if valac and (not flags or program != source):
+            executable = directory / f"reference_notify_{i}"
+            expect(run(valac, *flags, "--directory", directory, "-o", executable, program, cwd=directory))
+            expect(run(executable, env=env), code=42)
+
+
 def test_class_fields(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
@@ -3446,6 +3504,7 @@ def main():
         test_foreach_protocol(directory, hosted)
         test_enum_gtypes(directory, hosted)
         test_signal_results(directory, hosted)
+        test_native_notify(directory, hosted)
         test_class_fields(directory, hosted)
         test_class_methods(directory, hosted)
         test_class_properties(directory, hosted)

@@ -1129,7 +1129,7 @@ static VExpr foreign_reference(VParser *p, VExpr value, bool retain) {
     const char *symbol = retain ? "g_object_ref" : "g_object_unref";
     bool copied = false;
     bool use_result = retain;
-    if (record->compact) {
+    if (record->compact || (retain ? record->ref_function.len : record->unref_function.len)) {
         CfStr hook;
         if (retain) {
             hook = record->ref_function.len ? record->ref_function : record->dup_function;

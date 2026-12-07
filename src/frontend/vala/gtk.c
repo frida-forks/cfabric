@@ -4,7 +4,7 @@
 /* Typed foreign declarations for the GIO and GTK 4 subset. The opaque records use
  * the real GObject lifetimes and inheritance rather than Vala-owned layouts. */
 enum GtkTypes {
-    G_OBJECT, G_APPLICATION, GTK_APPLICATION, GTK_WIDGET, GTK_WINDOW,
+    G_OBJECT, G_PARAM_SPEC, G_APPLICATION, GTK_APPLICATION, GTK_WIDGET, GTK_WINDOW,
     GTK_APPLICATION_WINDOW, GTK_LABEL, GTK_BUTTON, GTK_TYPE_COUNT
 };
 
@@ -13,6 +13,7 @@ static const struct {
     uint16_t parent;
 } types[GTK_TYPE_COUNT] = {
     [G_OBJECT] = {"GLib", "Object", NULL, "g_object_get_type", V_NO_RECORD},
+    [G_PARAM_SPEC] = {"GLib", "ParamSpec", NULL, NULL, V_NO_RECORD},
     [G_APPLICATION] = {"GLib", "Application", "activate", "g_application_get_type", G_OBJECT},
     [GTK_APPLICATION] = {"Gtk", "Application", NULL, "gtk_application_get_type", G_APPLICATION},
     [GTK_WIDGET] = {"Gtk", "Widget", NULL, "gtk_widget_get_type", G_OBJECT},
@@ -33,6 +34,9 @@ static const struct {
     uint8_t count;
     bool ctor, floating;
 } methods[] = {
+    {G_OBJECT, "notify_property", "g_object_notify", SCALAR(TY_VOID), {SCALAR(V_STRING)}, 1, false, false},
+    {G_PARAM_SPEC, "get_name", "g_param_spec_get_name", {.base = V_STRING, .unowned = true},
+        {{0}}, 0, false, false},
     {G_APPLICATION, "", "g_application_new", GTK_T(G_APPLICATION),
         {SCALAR(V_STRING), SCALAR(TY_U32)}, 2, true, false},
     {GTK_APPLICATION, "", "gtk_application_new", GTK_T(GTK_APPLICATION),
@@ -46,6 +50,8 @@ static const struct {
     {G_APPLICATION, "run", "g_application_run", SCALAR(TY_I32),
         {{.base = V_STRING, .array = true}}, 1, false, false},
     {G_APPLICATION, "quit", "g_application_quit", SCALAR(TY_VOID), {{0}}, 0, false, false},
+    {G_APPLICATION, "set_application_id", "g_application_set_application_id", SCALAR(TY_VOID),
+        {{.base = V_STRING, .nullable = true}}, 1, false, false},
     {GTK_WINDOW, "set_title", "gtk_window_set_title", SCALAR(TY_VOID),
         {SCALAR(V_STRING)}, 1, false, false},
     {GTK_WINDOW, "set_default_size", "gtk_window_set_default_size", SCALAR(TY_VOID),
@@ -71,9 +77,12 @@ void vala_import_gobject(VParser *p) {
             .name = cf_str_cstr(types[i].name), .space = cf_str_cstr(types[i].space),
             .void_signal = types[i].signal, .parent = types[i].parent,
             .type_function = types[i].type_function,
-            .is_class = true, .defined = true, .foreign = true, .gobject = true,
+            .is_class = true, .defined = true, .foreign = true, .gobject = i != G_PARAM_SPEC,
         };
     }
+    u->records[G_PARAM_SPEC].compact = true;
+    u->records[G_PARAM_SPEC].ref_function = CF_STR_LIT("g_param_spec_ref");
+    u->records[G_PARAM_SPEC].unref_function = CF_STR_LIT("g_param_spec_unref");
     for (size_t i = 0; i < sizeof(methods) / sizeof(*methods); i++) {
         if (methods[i].owner >= limit) continue;
         VFunction *fn = &u->functions[u->function_count++];
@@ -96,6 +105,14 @@ void vala_import_gobject(VParser *p) {
         }
         fn->core = (uint16_t)vala_extern(p, methods[i].symbol, vala_abi_type(fn->result), params, n, false);
     }
+    u->native_signals = vala_grow(u->native_signals, &u->native_signal_capacity,
+                                  sizeof(*u->native_signals), u->native_signal_count + 1);
+    u->native_signals[u->native_signal_count++] = (VNativeSignal){
+        .name = CF_STR_LIT("notify"), .record = G_OBJECT, .result = VT(TY_VOID),
+        .params = (uint32_t)u->param_count, .count = 1, .flags = V_SIGNAL_DETAILED, .external = true,
+    };
+    u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), u->param_count + 1);
+    u->params[u->param_count++] = (VParam){.type = VT(TY_STRUCT_BASE + G_PARAM_SPEC)};
 }
 
 bool vala_gobject_constant(VParser *p, CfStr path, VExpr *out) {

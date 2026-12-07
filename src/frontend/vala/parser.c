@@ -937,6 +937,10 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
                      (attr.signal_no_recurse ? V_SIGNAL_NO_RECURSE : 0) |
                      (attr.signal_no_hooks ? V_SIGNAL_NO_HOOKS : 0),
         };
+        /* The stock GObject VAPI leaves GLib.Object.notify's detail flag implicit. */
+        if (signal.external && cf_str_eq(record->space, CF_STR_LIT("GLib")) &&
+            cf_str_eq(record->name, CF_STR_LIT("Object")) && cf_str_eq(signal.name, CF_STR_LIT("notify")))
+            signal.flags |= V_SIGNAL_DETAILED;
         bool returns = !vala_types_equal(result, VT(TY_VOID));
         vala_expect(p, '(', "'(' after signal");
         if (!vala_take(p, ')')) {
