@@ -16,6 +16,7 @@ Build CFabric with `make` and run these commands from the repository root.
 | `checked_view_calls.vala` | Read-only and transitive write effects on array arguments | Exit status 0 |
 | `checked_borrow_results.vala` | A borrowed slice returned by a helper and tied to the caller's owner | Exit status 0 |
 | `checked_collection_entries.vala` | A borrowed lookup in a fixed-size array with entry replacement and removal | Exit status 0 |
+| `checked_view_last_use.vala` | Append after the last use of a view, branch-specific mutation, and fresh loop borrows | Exit status 0 |
 
 ```sh
 for example in inference arrays constants objects native_out posix; do
@@ -31,6 +32,7 @@ Run the checked examples with the Vala array-view verifier.
 ./cfabric --profile=posix --checked-views examples/vala/checked_view_calls.vala
 ./cfabric --profile=posix --checked-views examples/vala/checked_borrow_results.vala
 ./cfabric --profile=posix --checked-views examples/vala/checked_collection_entries.vala
+./cfabric --profile=posix --checked-views examples/vala/checked_view_last_use.vala
 ```
 
 With the GLib development package installed, CFabric can read its `.pc`

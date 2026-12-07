@@ -68,24 +68,26 @@ native functions for explicit type arguments such as `identity<int> (42)`.
 
 Use `--checked-views` to check a single Vala source file in native JIT or
 `--emit-only` mode on hosted ARM64 and x86-64. The mode accepts top-level
-functions with scalar results, `int[]` owners created with `new`, and
-lexical, read-only `unowned int[]` views initialized with a slice.
+functions with scalar or borrowed array results, `int[]` owners created
+with `new`, and read-only `unowned int[]` views.
 It checks each access against the array or view's length.
 
-An unowned view keeps its source storage under a shared loan until the
-enclosing block ends. Replacing, appending to, or writing through that
-storage during the loan is a compile error. Direct helper bodies are
-checked for writes to array parameters, including writes through forwarded
-arguments. A verified read-only helper can read a view or its owner.
-Calls with unknown effects are rejected in this mode.
+An unowned view keeps its source storage under a shared loan through its
+last possible use, including uses through copies and as call arguments.
+You can replace, append to, or write to the owner after that use in the
+same block. A possible future use after a branch join or on a later loop
+iteration keeps the loan active. Direct helper bodies are checked for writes
+to array parameters, including writes through forwarded arguments. Calls with
+unknown effects are rejected in this mode.
 A helper with exactly one array parameter can return an `unowned int[]`
 view of that parameter. The verifier checks the result's origin on each
-return and keeps the caller's array under a shared loan while the result
-is in scope. Such a helper must leave its input read-only.
+return and keeps the caller's array under a shared loan through the last
+use of the result. Such a helper must leave its input read-only.
 
-The [checked views](../examples/vala/checked_views.vala) and
-[checked calls](../examples/vala/checked_view_calls.vala) examples are
-run by `make test-vala`.
+The [last-use example](../examples/vala/checked_view_last_use.vala) covers
+append after a borrowed read, mutation on a branch, and fresh borrows in a
+loop. The [checked Vala examples](../examples/vala/README.md) run under
+`make test-vala`.
 
 ## Method contracts
 

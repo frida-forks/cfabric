@@ -3,6 +3,10 @@
 #include <stdlib.h>
 
 enum ViewKind { VIEW_SCALAR, VIEW_OWNER, VIEW_PARAMETER, VIEW_BORROW };
+enum ViewOp { VIEW_USE, VIEW_DEFINE, VIEW_WRITE, VIEW_CALL };
+
+#define NO_VIEW_EDGE SIZE_MAX
+#define VIEW_WORDS ((MAX_LOCALS + 63) / 64)
 
 typedef struct {
     CfStr name;
@@ -11,15 +15,35 @@ typedef struct {
 } ViewLocal;
 
 typedef struct {
-    uint16_t caller, callee, parameter, argument;
+    uint16_t caller, callee, owner, local, parameter, argument;
     int line;
     bool borrowed;
 } ViewCall;
 
 typedef struct {
+    size_t previous;
+    enum ViewOp op;
+    uint16_t local;
+    int line;
+    bool replace;
+    size_t first_call, end_call;
+} ViewEvent;
+
+typedef struct {
+    size_t last, next, alternate;
+    uint64_t live[VIEW_WORDS];
+} ViewBlock;
+
+typedef struct {
     VParser *parser;
     ViewLocal locals[MAX_LOCALS];
-    uint16_t local_count, function;
+    uint16_t bindings[MAX_LOCALS];
+    uint16_t local_count, binding_count, function;
+    bool has_borrows;
+    ViewBlock *blocks;
+    size_t block, exit, block_count, block_capacity;
+    ViewEvent *events;
+    size_t event_count, event_capacity;
     uint64_t (*writes)[CF_PARAM_WORDS];
     ViewCall *calls;
     size_t call_count, call_capacity;
@@ -28,15 +52,44 @@ typedef struct {
 static void check_expression(ViewCheck *check);
 static void check_statement(ViewCheck *check);
 
+static size_t new_block(ViewCheck *check) {
+    size_t id = check->block_count++;
+    check->blocks = vala_grow(check->blocks, &check->block_capacity, sizeof(*check->blocks), check->block_count);
+    check->blocks[id] = (ViewBlock){.last = NO_VIEW_EDGE, .next = NO_VIEW_EDGE, .alternate = NO_VIEW_EDGE};
+    return id;
+}
+
+static void emit_event(ViewCheck *check, ViewEvent event) {
+    size_t id = check->event_count++;
+    check->events = vala_grow(check->events, &check->event_capacity, sizeof(*check->events), check->event_count);
+    ViewBlock *block = &check->blocks[check->block];
+    event.previous = block->last;
+    check->events[id] = event;
+    block->last = id;
+}
+
+static void record_use(ViewCheck *check, uint16_t local) {
+    if (check->locals[local].kind == VIEW_BORROW)
+        emit_event(check, (ViewEvent){.op = VIEW_USE, .local = local});
+}
+
 static void add_local(ViewCheck *check, CfStr name, enum ViewKind kind, uint16_t owner, uint16_t parameter) {
     if (check->local_count == MAX_LOCALS)
         cf_die(vala_line(check->parser), "Vala: too many locals for --checked-views");
-    check->locals[check->local_count++] = (ViewLocal){name, kind, owner, parameter};
+    uint16_t local = check->local_count++;
+    check->bindings[check->binding_count++] = local;
+    check->locals[local] = (ViewLocal){name, kind, owner, parameter};
+    if (kind == VIEW_BORROW) {
+        check->has_borrows = true;
+        emit_event(check, (ViewEvent){.op = VIEW_DEFINE, .local = local});
+    }
 }
 
 static uint16_t local_index(ViewCheck *check, VToken token) {
-    for (uint16_t i = check->local_count; i; i--)
-        if (cf_str_eq(check->locals[i - 1].name, token.text)) return i - 1;
+    for (uint16_t i = check->binding_count; i; i--) {
+        uint16_t local = check->bindings[i - 1];
+        if (cf_str_eq(check->locals[local].name, token.text)) return local;
+    }
     cf_die(token.line, "Vala: --checked-views expected a local '%.*s'", CF_STR_FMT(token.text));
 }
 
@@ -47,14 +100,15 @@ static uint16_t array_owner(ViewCheck *check, uint16_t local) {
     return value->kind == VIEW_BORROW ? value->owner : local;
 }
 
-static bool has_view(ViewCheck *check, uint16_t owner) {
-    for (uint16_t i = 0; i < check->local_count; i++) {
-        const ViewLocal *view = &check->locals[i];
-        if (view->kind != VIEW_BORROW) continue;
-        if (view->owner == owner) return true;
-        /* Two parameters can refer to the same allocation. */
-        if (check->locals[owner].kind == VIEW_PARAMETER && check->locals[view->owner].kind == VIEW_PARAMETER)
-            return true;
+static bool has_view(const ViewCheck *check, uint16_t owner, const uint64_t *live) {
+    for (size_t w = 0; w < VIEW_WORDS; w++) {
+        for (uint64_t bits = live[w]; bits; bits &= bits - 1) {
+            uint16_t source = check->locals[w * 64 + __builtin_ctzll(bits)].owner;
+            if (source == owner) return true;
+            /* Two parameters can refer to the same allocation. */
+            if (check->locals[owner].kind == VIEW_PARAMETER && check->locals[source].kind == VIEW_PARAMETER)
+                return true;
+        }
     }
     return false;
 }
@@ -67,17 +121,21 @@ static bool record_write(ViewCheck *check, uint16_t function, uint16_t parameter
     return true;
 }
 
-static void check_write(ViewCheck *check, uint16_t local, int line, bool replace) {
+static void reject_write(const ViewLocal *array, int line, bool replace) {
+    cf_die(line, "Vala: %s of '%.*s' conflicts with a live unowned view",
+           replace ? "replacement" : "write", CF_STR_FMT(array->name));
+}
+
+static void record_write_access(ViewCheck *check, uint16_t local, int line, bool replace) {
     uint16_t owner = array_owner(check, local);
     const ViewLocal *array = &check->locals[owner];
-    if (has_view(check, owner))
-        cf_die(line, "Vala: %s of '%.*s' conflicts with a live unowned view",
-               replace ? "replacement" : "write", CF_STR_FMT(array->name));
+    if (check->locals[local].kind == VIEW_BORROW) reject_write(array, line, replace);
     if (array->kind == VIEW_PARAMETER) {
         if (replace)
             cf_die(line, "Vala: --checked-views cannot replace array parameter '%.*s'", CF_STR_FMT(array->name));
         record_write(check, check->function, array->parameter);
     }
+    emit_event(check, (ViewEvent){.op = VIEW_WRITE, .local = owner, .line = line, .replace = replace});
 }
 
 static uint16_t borrowed_input(const VUnit *u, const VFunction *fn) {
@@ -106,26 +164,39 @@ static uint16_t check_call(ViewCheck *check, VToken token, bool view_result) {
         cf_die(token.line, "Vala: a borrowed result requires exactly one array parameter");
     uint16_t result = V_NONE;
     uint16_t callee = (uint16_t)(target - p->unit->functions);
+    uint16_t arguments[MAX_CALL_ARGS];
+    int lines[MAX_CALL_ARGS];
     vala_expect(p, '(', "'('");
     for (uint8_t arg = 0; arg < target->count; arg++) {
         if (arg) vala_expect(p, ',', "',' between checked call arguments");
+        arguments[arg] = V_NONE;
         if (!p->unit->params[target->params + arg].type.array) {
             check_expression(check);
             continue;
         }
         VToken name = vala_peek(p);
         vala_expect(p, V_ID, "a local array or view as the checked argument");
-        uint16_t local = local_index(check, name);
+        arguments[arg] = local_index(check, name);
+        lines[arg] = name.line;
+    }
+    vala_expect(p, ')', "')' after checked call arguments");
+    /* A view argument is still in use during the call, including after
+     * evaluation of later scalar arguments and their nested calls. */
+    size_t first = check->call_count;
+    for (uint8_t arg = 0; arg < target->count; arg++) {
+        uint16_t local = arguments[arg];
+        if (local == V_NONE) continue;
         uint16_t owner = array_owner(check, local);
         if (arg == input) result = owner;
         check->calls = vala_grow(check->calls, &check->call_capacity,
                                 sizeof(*check->calls), check->call_count + 1);
         check->calls[check->call_count++] = (ViewCall){
-            check->function, callee, check->locals[owner].parameter, arg, name.line,
-            has_view(check, owner),
+            .caller = check->function, .callee = callee, .owner = owner, .local = local,
+            .parameter = check->locals[owner].parameter, .argument = arg, .line = lines[arg],
         };
     }
-    vala_expect(p, ')', "')' after checked call arguments");
+    if (first != check->call_count)
+        emit_event(check, (ViewEvent){.op = VIEW_CALL, .first_call = first, .end_call = check->call_count});
     return result;
 }
 
@@ -155,6 +226,7 @@ static void check_atom(ViewCheck *check) {
         if (!vala_take_word(p, CF_STR_LIT("length")))
             cf_die(vala_line(p), "Vala: --checked-views supports only the array length member");
     }
+    record_use(check, local);
 }
 
 static bool take_binary(VParser *p) {
@@ -171,6 +243,8 @@ static bool take_binary(VParser *p) {
 static void check_expression(ViewCheck *check) {
     VParser *p = check->parser;
     vala_enter(p);
+    /* Expressions introduce no view bindings. Visiting both operands of
+     * a short-circuit expression conservatively includes all their uses. */
     do { check_atom(check); } while (take_binary(p));
     p->depth--;
 }
@@ -194,12 +268,14 @@ static uint16_t check_view_expression(ViewCheck *check) {
     if (!vala_take(p, '[')) {
         if (check->locals[local].kind != VIEW_BORROW)
             cf_die(source.line, "Vala: a checked view of an owner requires a slice");
+        record_use(check, local);
         return owner;
     }
     if (vala_kind(p) != ':') check_expression(check);
     vala_expect(p, ':', "':' in the checked slice");
     if (vala_kind(p) != ']') check_expression(check);
     vala_expect(p, ']', "']' after the checked slice");
+    record_use(check, local);
     return owner;
 }
 
@@ -224,9 +300,9 @@ static void check_local(ViewCheck *check, bool unowned, bool integer) {
 }
 
 static void check_scope(ViewCheck *check) {
-    uint16_t count = check->local_count;
+    uint16_t count = check->binding_count;
     check_statement(check);
-    check->local_count = count;
+    check->binding_count = count;
 }
 
 static void check_condition(ViewCheck *check) {
@@ -240,16 +316,38 @@ static void check_statement(ViewCheck *check) {
     VParser *p = check->parser;
     vala_enter(p);
     if (vala_take(p, '{')) {
-        uint16_t count = check->local_count;
+        uint16_t count = check->binding_count;
         while (!vala_take(p, '}')) check_statement(check);
-        check->local_count = count;
+        check->binding_count = count;
     } else if (vala_take_word(p, CF_STR_LIT("if"))) {
         check_condition(check);
+        size_t condition = check->block, yes = new_block(check);
+        check->blocks[condition].next = yes;
+        check->block = yes;
         check_scope(check);
-        if (vala_take_word(p, CF_STR_LIT("else"))) check_scope(check);
+        size_t yes_end = check->block, no = NO_VIEW_EDGE;
+        if (vala_take_word(p, CF_STR_LIT("else"))) {
+            no = new_block(check);
+            check->block = no;
+            check_scope(check);
+        }
+        size_t join = new_block(check);
+        check->blocks[yes_end].next = join;
+        if (no != NO_VIEW_EDGE) check->blocks[check->block].next = join;
+        check->blocks[condition].alternate = no == NO_VIEW_EDGE ? join : no;
+        check->block = join;
     } else if (vala_take_word(p, CF_STR_LIT("while"))) {
+        size_t before = check->block, head = new_block(check);
+        check->blocks[before].next = head;
+        check->block = head;
         check_condition(check);
+        size_t condition = check->block, body = new_block(check), done = new_block(check);
+        check->blocks[condition].next = body;
+        check->blocks[condition].alternate = done;
+        check->block = body;
         check_scope(check);
+        check->blocks[check->block].next = head;
+        check->block = done;
     } else if (vala_take_word(p, CF_STR_LIT("return"))) {
         const VFunction *fn = &p->unit->functions[check->function];
         if (returns_view(fn)) {
@@ -262,6 +360,8 @@ static void check_statement(ViewCheck *check) {
             check_expression(check);
         }
         vala_expect(p, ';', "';' after the checked return");
+        check->blocks[check->block].next = check->exit;
+        check->block = new_block(check);
     } else if (!vala_take(p, ';')) {
         bool unowned = vala_take_word(p, CF_STR_LIT("unowned"));
         bool integer = vala_take_word(p, CF_STR_LIT("int"));
@@ -279,19 +379,19 @@ static void check_statement(ViewCheck *check) {
                 if (vala_take(p, '[')) {
                     check_expression(check);
                     vala_expect(p, ']', "']' after the index");
-                    check_write(check, local, token.line, false);
                     vala_expect(p, '=', "'=' after the checked index");
                     check_expression(check);
+                    record_write_access(check, local, token.line, false);
                 } else if (vala_take(p, V_ADD_EQ)) {
-                    check_write(check, local, token.line, true);
                     check_expression(check);
+                    record_write_access(check, local, token.line, true);
                 } else {
                     vala_expect(p, '=', "'=' in a checked assignment");
                     if (check->locals[local].kind == VIEW_SCALAR) {
                         check_expression(check);
                     } else {
-                        check_write(check, local, token.line, true);
                         check_new_array(check);
+                        record_write_access(check, local, token.line, true);
                     }
                 }
             }
@@ -299,6 +399,63 @@ static void check_statement(ViewCheck *check) {
         }
     }
     p->depth--;
+}
+
+static void add_live(uint64_t *live, uint16_t local) {
+    live[local / 64] |= UINT64_C(1) << (local % 64);
+}
+
+static void transfer_liveness(ViewCheck *check, const ViewEvent *event, uint64_t *live, bool validate) {
+    switch (event->op) {
+    case VIEW_USE:
+        add_live(live, event->local);
+        break;
+    case VIEW_DEFINE:
+        /* A declaration in a loop makes a fresh view each iteration. */
+        live[event->local / 64] &= ~(UINT64_C(1) << (event->local % 64));
+        break;
+    case VIEW_WRITE:
+        if (validate && has_view(check, event->local, live))
+            reject_write(&check->locals[event->local], event->line, event->replace);
+        break;
+    case VIEW_CALL:
+        for (size_t i = event->first_call; i < event->end_call; i++) {
+            uint16_t local = check->calls[i].local;
+            if (check->locals[local].kind == VIEW_BORROW) add_live(live, local);
+        }
+        if (validate)
+            for (size_t i = event->first_call; i < event->end_call; i++)
+                check->calls[i].borrowed = has_view(check, check->calls[i].owner, live);
+        break;
+    }
+}
+
+static void block_liveness(ViewCheck *check, const ViewBlock *block, uint64_t *live, bool validate) {
+    for (size_t w = 0; w < VIEW_WORDS; w++) {
+        live[w] = block->next == NO_VIEW_EDGE ? 0 : check->blocks[block->next].live[w];
+        if (block->alternate != NO_VIEW_EDGE) live[w] |= check->blocks[block->alternate].live[w];
+    }
+    for (size_t i = block->last; i != NO_VIEW_EDGE; i = check->events[i].previous)
+        transfer_liveness(check, &check->events[i], live, validate);
+}
+
+static void check_liveness(ViewCheck *check) {
+    uint64_t live[VIEW_WORDS];
+    /* A view used on either successor path stays live before the split. */
+    bool changed;
+    do {
+        changed = false;
+        for (size_t b = check->block_count; b-- > 0;) {
+            ViewBlock *block = &check->blocks[b];
+            block_liveness(check, block, live, false);
+            for (size_t w = 0; w < VIEW_WORDS; w++) {
+                changed |= block->live[w] != live[w];
+                block->live[w] = live[w];
+            }
+        }
+    } while (changed);
+    for (size_t b = 0; b < check->block_count; b++)
+        block_liveness(check, &check->blocks[b], live, true);
 }
 
 static void check_function(ViewCheck *check, const VFunction *fn) {
@@ -312,7 +469,12 @@ static void check_function(ViewCheck *check, const VFunction *fn) {
     uint16_t input = returns_view(fn) ? borrowed_input(p->unit, fn) : V_NONE;
     if (returns_view(fn) && input == V_NONE)
         cf_die(line, "Vala: a borrowed result requires exactly one array parameter");
-    check->local_count = 0;
+    check->local_count = check->binding_count = 0;
+    check->block_count = check->event_count = 0;
+    check->has_borrows = false;
+    size_t entry = new_block(check);
+    check->block = entry;
+    check->exit = new_block(check);
     for (uint8_t i = 0; i < fn->count; i++) {
         const VParam *param = &p->unit->params[fn->params + i];
         if (param->mode != V_IN || param->initializer || param->type.stars || param->type.nullable ||
@@ -325,14 +487,20 @@ static void check_function(ViewCheck *check, const VFunction *fn) {
         while (vala_take_word(p, CF_STR_LIT("requires"))) check_condition(check);
     }
     if (fn->ensures) {
+        check->block = check->exit;
         p->pos = fn->ensures;
+        uint16_t result = check->local_count;
         if (fn->result.base != TY_VOID)
             add_local(check, CF_STR_LIT("result"), returns_view(fn) ? VIEW_BORROW : VIEW_SCALAR, input, V_NONE);
         while (vala_take_word(p, CF_STR_LIT("ensures"))) check_condition(check);
-        check->local_count = fn->count;
+        if (returns_view(fn)) record_use(check, result);
+        check->binding_count = fn->count;
     }
+    check->block = entry;
     p->pos = fn->body;
     check_statement(check);
+    check->blocks[check->block].next = check->exit;
+    if (check->has_borrows) check_liveness(check);
 }
 
 void vala_check_views(VParser *p) {
@@ -370,6 +538,8 @@ void vala_check_views(VParser *p) {
         if (check.writes[i][input / 64] & (UINT64_C(1) << (input % 64)))
             cf_die(u->tokens[fn->body].line, "Vala: a borrowed-result function must leave its input read-only");
     }
+    free(check.events);
+    free(check.blocks);
     free(check.calls);
     free(check.writes);
 }

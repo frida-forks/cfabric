@@ -899,9 +899,12 @@ Checked C opts into backward reference liveness in the shared IR.
 It accepts a write on a branch with no later use and accepts resize or
 release after the last use of a slice or entry loan. Tests also reject
 writes with a use through a copied reference after a join or on a loop
-back-edge. Typed IR callers can opt in with `infer_loan_ends`. The current
-Vala source checker uses lexical array views. Inference for Vala and
-borrows observable through destructors remains open.
+back-edge. Typed IR callers can opt in with `infer_loan_ends`.
+Vala's `--checked-views` uses backward liveness over the supported source
+control flow. It tracks view uses through copies, borrowed results, and
+call arguments, including uses in postconditions. Borrows observable
+through destructors remain open.
+[Vala last-use example](../../examples/vala/checked_view_last_use.vala)
 
 Use a conditional field move to verify that an initialized sibling remains
 usable, whole-value use is rejected until the missing field is reinitialized,

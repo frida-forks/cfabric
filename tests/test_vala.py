@@ -1201,6 +1201,7 @@ def test_checked_views():
     calls = examples / "checked_view_calls.vala"
     results = examples / "checked_borrow_results.vala"
     entries = examples / "checked_collection_entries.vala"
+    last_use = examples / "checked_view_last_use.vala"
     profiles = ["posix"]
     if shutil.which("pkg-config") and run("pkg-config", "--exists", "glib-2.0").returncode == 0:
         profiles.append("gobject")
@@ -1211,7 +1212,7 @@ def test_checked_views():
                 env.pop("CF_NO_OPT", None)
             else:
                 env["CF_NO_OPT"] = "1"
-            for path in (views, calls, results, entries):
+            for path in (views, calls, results, entries, last_use):
                 expect(run(CFABRIC, f"--profile={profile}", "--checked-views", path, env=env))
 
     view_source, call_source = views.read_text(), calls.read_text()
@@ -1240,8 +1241,40 @@ int check_alias (int[] storage, int[] alias) {
         ("extern void retain_array (int[] values);\n" +
          call_source.replace("update (owner);", "retain_array (owner);"),
          "unknown call effects for 'retain_array'"),
-        ("void alias (int[] a, int[] b) { unowned int[] v = a[:]; b[0] = 1; }",
+        ("int alias (int[] a, int[] b) { unowned int[] v = a[:]; b[0] = 1; return v[0]; }",
          "write of 'b' conflicts with a live unowned view"),
+        (last_use.read_text().replace("if (read) return first (alias);", "if (read) first (alias);")
+         .replace("return owner[0];", "return first (alias);"),
+         "call to 'update' may write storage with a live unowned view"),
+        (last_use.read_text().replace("    while (count > 0) {\n        unowned int[] view = owner[:];",
+                                      "    unowned int[] view = owner[:];\n    while (count > 0) {")
+         .replace("        owner[0] = 3;\n", ""),
+         "replacement of 'owner' conflicts with a live unowned view"),
+        ("void bad (int[] owner) { unowned int[] view = owner[:]; view[0] = 1; }",
+         "write of 'owner' conflicts with a live unowned view"),
+        ("""
+int mutate (int[] a) { a[0] = 3; return 0; }
+int read (int[] a, int index) { return a[index]; }
+int bad (int[] a) {
+    unowned int[] view = a[:];
+    return read (view, mutate (a));
+}
+""", "call to 'mutate' may write storage with a live unowned view"),
+        ("""
+int mutate (int[] a, int[] b) { a[0] = 3; return b[0]; }
+int bad (int[] a) {
+    unowned int[] view = a[:];
+    return mutate (a, view);
+}
+""", "call to 'mutate' may write storage with a live unowned view"),
+        ("""
+int mutate (int[] a) { a[0] = 3; return 3; }
+unowned int[] bad (int[] a)
+    ensures (result[0] == mutate (a))
+{
+    return a[:];
+}
+""", "call to 'mutate' may write storage with a live unowned view"),
     ):
         result = run(CFABRIC, "--profile=posix", "--checked-views", "--emit-only", "--lang=vala", "-e", source)
         assert result.returncode == 1 and diagnostic in result.stderr, result
