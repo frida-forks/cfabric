@@ -24,7 +24,8 @@ void vala_branch(VParser *p, uint8_t op, uint16_t condition, uint32_t label) {
 bool vala_types_equal(VType a, VType b) {
     /* Existing type compatibility compares representation. Checked
      * nullability rules use the qualifier separately. */
-    return a.base == b.base && a.stars == b.stars && a.array == b.array;
+    return a.base == b.base && a.stars == b.stars && a.array == b.array &&
+           a.boxed_value == b.boxed_value;
 }
 
 bool vala_owns_string(VType type) {
@@ -32,7 +33,7 @@ bool vala_owns_string(VType type) {
 }
 
 bool vala_is_struct(VParser *p, VType type) {
-    return !type.stars && !type.array && !type.enum_kind && type.base >= TY_STRUCT_BASE &&
+    return !type.stars && !type.array && !type.enum_kind && !type.boxed_value && type.base >= TY_STRUCT_BASE &&
            type.base < TY_STRUCT_BASE + p->unit->record_count &&
            !p->unit->records[type.base - TY_STRUCT_BASE].is_class;
 }
@@ -83,23 +84,25 @@ bool vala_is_subtype(VParser *p, VType type, VType parent) {
 }
 
 bool vala_is_pointer(VType type) {
-    return type.stars || type.array || (type.base >= TY_STRUCT_BASE && !type.enum_kind);
+    return type.stars || type.array || type.boxed_value || (type.base >= TY_STRUCT_BASE && !type.enum_kind);
 }
 
 bool vala_is_numeric(VType type) {
-    return !type.stars && !type.array && type.base >= TY_I8 && type.base <= TY_F64;
+    return !type.stars && !type.array && !type.boxed_value && type.base >= TY_I8 && type.base <= TY_F64;
 }
 
 CType vala_abi_type(VType type) {
-    CType abi = {.base = type.base, .ptr_depth = type.stars + type.array};
+    CType abi = {.base = type.base, .ptr_depth = type.stars + type.array + type.boxed_value};
     if (type.enum_kind) {
         abi.base = vala_enum_integer(type).base;
+    } else if (type.boxed_value && type.base == TY_BOOL && !vala_posix_profile()) {
+        abi.base = TY_I32;
     } else if (type.base == V_STRING) {
         abi.base = TY_I8;
         abi.ptr_depth++;
     } else if (type.base >= TY_STRUCT_BASE) {
         abi.base = TY_VOID;
-        abi.ptr_depth++;
+        if (!type.boxed_value) abi.ptr_depth++;
     }
     return abi;
 }
@@ -228,6 +231,38 @@ static uint16_t integer_width(VParser *p, uint16_t wire, VType type) {
     return vala_op(p, extensions[type.base], wire, V_NONE);
 }
 
+static VType box_storage(VType type) {
+    VType contents = vala_box_contents(type);
+    return contents.base == TY_BOOL && !vala_posix_profile() ? VT(TY_I32) : contents;
+}
+
+static VExpr box_value(VParser *p, VExpr value, VType type) {
+    VType storage = box_storage(type);
+    uint16_t address = vala_allocate(p, vala_size(p, storage));
+    if (storage.base == TY_I32 && type.base == TY_BOOL) value.type = storage;
+    vala_assign(p, (VExpr){.type = storage, .place = V_MEMORY, .wire = address}, value, true);
+    VExpr box = vala_value(type, address);
+    box.owned_reference = true;
+    return box;
+}
+
+static VExpr unbox_value(VParser *p, VExpr value) {
+    VType storage = box_storage(value.type);
+    vala_abort_unless(p, value.wire);
+    VExpr result = vala_rvalue(p, (VExpr){.type = storage, .place = V_MEMORY, .wire = value.wire});
+    if (value.type.base == TY_BOOL && storage.base == TY_I32) {
+        result = vala_convert(p, result, VT(TY_BOOL), true);
+    } else if (value.owned_reference && vala_is_struct(p, storage)) {
+        uint32_t size = vala_size(p, storage), align = vala_align(p, storage);
+        uint16_t address = vala_stack(p, size, align);
+        vala_copy(p, address, result.wire, size, align);
+        result.wire = address;
+        result.temporary_record = true;
+    }
+    vala_discard(p, value);
+    return result;
+}
+
 VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
     value = vala_rvalue(p, value);
     VType from = value.type;
@@ -235,6 +270,13 @@ VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
         value.type = type;
         return value;
     }
+    if (type.boxed_value && !type.stars && !type.array && !from.boxed_value && from.base != V_NULL) {
+        if (type.unowned) cf_die(vala_line(p), "Vala: a new value box requires owning storage");
+        return box_value(p, vala_convert(p, value, vala_box_contents(type), explicit_cast), type);
+    }
+    if (from.boxed_value && !from.stars && !from.array &&
+        (!vala_is_pointer(type) || vala_is_struct(p, type)))
+        return vala_convert(p, unbox_value(p, value), type, explicit_cast);
     if (explicit_cast && vala_is_class(p, from) && vala_is_class(p, type) &&
         !vala_is_compact(p, from) && !vala_is_compact(p, type) &&
         (vala_is_subtype(p, type, from) || p->unit->records[from.base - TY_STRUCT_BASE].interface ||
@@ -306,6 +348,8 @@ VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
 }
 
 uint16_t vala_bool(VParser *p, VExpr value) {
+    if (value.type.boxed_value && value.type.base == TY_BOOL)
+        value = vala_convert(p, value, VT(TY_BOOL), false);
     if (!vala_types_equal(value.type, VT(TY_BOOL)))
         cf_die(vala_line(p), "Vala: condition must be bool");
     return vala_rvalue(p, value).wire;
@@ -418,6 +462,7 @@ void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
     }
     bool delegate = vala_delegate_has_target(p, target.type);
     if (target.managed_string || target.managed_array || vala_owns_class(p, target.type) ||
+        vala_owns_value_box(target.type) ||
         (delegate && !target.type.unowned)) {
         source = vala_own(p, source);
         if (!initialize) {
@@ -482,11 +527,18 @@ static VExpr variadic_arg(VParser *p, VExpr arg) {
     return vala_convert(p, arg, type, false);
 }
 
-static VExpr convert_argument(VParser *p, VExpr value, VType type) {
+static VExpr convert_argument(VParser *p, VExpr *argument, VType type) {
+    VExpr value = *argument;
     /* A void* parameter borrows the address. The caller still releases the
      * original argument after the call, including an owned string temporary. */
     if (vala_types_equal(type, VP(TY_VOID)) && (vala_types_equal(value.type, VT(V_STRING)) || value.type.array))
         value.owned_reference = false;
+    if (value.type.boxed_value && !type.boxed_value) value.owned_reference = false;
+    if (type.boxed_value && !value.type.boxed_value) {
+        type.unowned = false;
+        *argument = vala_convert(p, value, type, false);
+        return *argument;
+    }
     return vala_convert(p, value, type, false);
 }
 
@@ -516,7 +568,7 @@ VExpr vala_delegate_function(VParser *p, VFunction *function, VType type) {
         cf_die(vala_line(p), "Vala: method and delegate have incompatible error declarations");
     if (!vala_can_call(p, function))
         cf_die(vala_line(p), "Vala: method '%.*s' is inaccessible", CF_STR_FMT(function->name));
-    if (function->entry || function->receiver || function->variadic ||
+    if (function->entry || function->receiver || function->variadic || function->async ||
         function->count != delegate->count || !vala_types_equal(function->result, delegate->result))
         cf_die(vala_line(p), "Vala: function does not match the delegate signature");
     for (uint8_t i = 0; i < delegate->count; i++) {
@@ -536,7 +588,7 @@ VExpr vala_call_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t count) {
     VExpr lowered[MAX_CALL_ARGS];
     for (uint8_t i = 0; i < count; i++) {
         if (args[i].argument_mode != V_IN) cf_die(vala_line(p), "Vala: delegate expects value arguments");
-        lowered[i] = convert_argument(p, args[i], p->unit->params[delegate->params + i].type);
+        lowered[i] = convert_argument(p, &args[i], p->unit->params[delegate->params + i].type);
     }
     VType result = delegate->result;
     bool throws = delegate->error_count != 0;
@@ -573,7 +625,7 @@ VExpr vala_call_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t count) {
     for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
     vala_discard(p, callee);
     VExpr value = vala_value(result, wire);
-    value.owned_reference = vala_owns_class(p, result) || vala_owns_string(result);
+    value.owned_reference = vala_owns_class(p, result) || vala_owns_string(result) || vala_owns_value_box(result);
     return value;
 }
 
@@ -636,7 +688,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         if (args[i].argument_mode != param->mode ||
             (param->mode != V_IN && !vala_types_equal(args[i].type, type)))
             cf_die(vala_line(p), "Vala: ref/out argument does not match parameter '%.*s'", CF_STR_FMT(param->name));
-        VExpr arg = convert_argument(p, args[i], type);
+        VExpr arg = convert_argument(p, &args[i], type);
         if (param->mode == V_OUT) {
             VType output = type;
             output.stars--;
@@ -728,7 +780,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         for (uint16_t id = function->record; id != V_NO_RECORD; id = p->unit->records[id].parent)
             floating |= p->unit->records[id].floating;
     if (floating) result = vala_ref_sink(p, result);
-    result.owned_reference = vala_owns_class(p, result.type) ||
+    result.owned_reference = vala_owns_class(p, result.type) || vala_owns_value_box(result.type) ||
                              ((delegate_result || result.type.array) && !result.type.unowned) ||
                              ((!dispatch->external || dispatch->error_count) && vala_owns_string(result.type));
     if (function->receiver) vala_discard(p, receiver);
@@ -825,7 +877,7 @@ VExpr vala_call_binding(VParser *p, const VBinding *binding, VExpr *args, uint8_
         if (args[i].argument_mode != V_IN)
             cf_die(vala_line(p), "Vala: '%s' expects value arguments", binding->path);
         lowered[i + out_string] = i < binding->count ?
-            convert_argument(p, args[i], binding->params[i]) : variadic_arg(p, args[i]);
+            convert_argument(p, &args[i], binding->params[i]) : variadic_arg(p, args[i]);
     }
     VType call_result = out_string ? abi_result : binding->result;
     uint16_t wire = vala_call_abi(p, OP_EXTERN_CALL, id, call_result, lowered, count + out_string, fixed);
@@ -906,7 +958,18 @@ static VExpr foreign_reference(VParser *p, VExpr value, bool retain) {
 VExpr vala_own(VParser *p, VExpr value) {
     value = vala_rvalue(p, value);
     if (value.owned_reference) return value;
-    if (value.type.array) {
+    if (vala_owns_value_box(value.type)) {
+        VExpr copy = {.type = VP(TY_VOID), .place = V_SLOT, .wire = vala_slot(p, VP(TY_VOID))};
+        vala_assign(p, copy, vala_value(copy.type, vala_int(p, 0)), true);
+        uint32_t done = cf_new_label(vala_line(p));
+        vala_branch(p, OP_BRZ, value.wire, done);
+        VType storage = box_storage(value.type);
+        uint16_t address = vala_allocate(p, vala_size(p, storage));
+        vala_copy(p, address, value.wire, vala_size(p, storage), vala_align(p, storage));
+        vala_assign(p, copy, vala_value(copy.type, address), true);
+        vala_branch(p, OP_LABEL, V_NONE, done);
+        value.wire = vala_rvalue(p, copy).wire;
+    } else if (value.type.array) {
         VExpr copy = vala_new_array(p, value.type, value.length);
         vala_copy_array(p, value.type, copy.wire, value.wire, value.length);
         value = copy;
@@ -945,7 +1008,7 @@ VExpr vala_own(VParser *p, VExpr value) {
 
 void vala_discard(VParser *p, VExpr value) {
     if (!value.owned_reference) return;
-    if (value.type.array) {
+    if (value.type.array || value.type.boxed_value) {
         vala_free(p, vala_rvalue(p, value).wire);
         return;
     }
@@ -1259,7 +1322,7 @@ void vala_cleanup_fields(VParser *p, uint16_t record_id, uint16_t address) {
         if (field->locked && (record->gobject || record->fundamental))
             vala_mutex_call(p, vala_field_mutex(p, field, address), "g_rec_mutex_clear");
         if (!field->storage) continue;
-        if (!field->managed_string && !vala_owns_class(p, field->type) &&
+        if (!field->managed_string && !vala_owns_class(p, field->type) && !vala_owns_value_box(field->type) &&
             !(vala_delegate_has_target(p, field->type) && !field->type.unowned)) continue;
         VExpr value = vala_field_storage(p, field, address);
         value.owned_reference = true;

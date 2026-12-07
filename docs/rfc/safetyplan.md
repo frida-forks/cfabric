@@ -36,8 +36,10 @@ before its ordinary lowering.
 Vala lowers typed source directly to the netlist. It already emits retain,
 copy, release, and scope cleanup. Its `(owned)` transfer leaves `null` in the
 source. The parser retains `?` on reference types. Existing Vala
-compilation can lower a nullable dereference to a plain load. Vala already
-has ABI and cleanup hooks the verifier can build on. Vala's `requires` and
+compilation can lower a nullable dereference to a plain load. The GObject
+profile runs cleanup on error propagation and exchanges errors with native
+functions through `GError **`. Checked ownership needs to account for those
+exceptional exits. Vala's `requires` and
 `ensures` clauses currently lower to runtime checks, with warnings for
 provable violations. A successful precondition can justify a fact along
 the success edge. A failed postcondition warns and still returns its
@@ -45,7 +47,8 @@ value, so a caller needs a separate proof before relying on that clause.
 [Vala type parsing](../../src/frontend/vala/parser.c) ·
 [Vala expressions](../../src/frontend/vala/expr.c) ·
 [Vala method contracts](../vala.md#method-contracts) ·
-[Vala ownership roadmap](../../src/frontend/vala/ROADMAP.md)
+[Vala error handling](../vala.md#errors) ·
+[Vala compatibility roadmap](../../src/frontend/vala/ROADMAP.md)
 
 Fab and the legacy micro-frontends translate to C. Fab emits `restrict` for
 pointer types, and the C parser currently consumes that qualifier without
@@ -680,10 +683,13 @@ An atomic pointer can publish an address with release/acquire ordering. Its
 pointee still needs a lifetime guarantee, such as a retained owner or a lock
 that prevents reclamation. A reference-counted value can cross threads only
 if its retention, release, and contained data satisfy the concurrency rules.
-CFabric-generated Vala reference counts currently use ordinary loads and
-stores. Keep those references thread-confined unless a thread-safe protocol
-is implemented and verified.
-[Vala reference-count lowering](../../src/frontend/vala/ir.c) ·
+CFabric's libc-backed Vala classes use ordinary loads and stores for
+reference counts. In the GObject profile, generated fundamental classes
+use GLib atomic reference counts and GObject subclasses use the GObject
+runtime. Checked thread transfers still need to verify the contained data
+and any mutation protocol.
+[Libc reference-count lowering](../../src/frontend/vala/ir.c) ·
+[GType reference-count lowering](../../src/frontend/vala/gtype.c) ·
 [Rust thread transfer and sharing](https://doc.rust-lang.org/stable/book/ch16-04-extensible-concurrency-sync-and-send.html)
 
 ## Acceptance and delivery

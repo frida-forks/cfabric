@@ -22,6 +22,7 @@ static double position(VParser *p) {
 static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
     CfStr *text = NULL;
     if (cf_str_eq(key, CF_STR_LIT("cname"))) text = &attr->cname;
+    else if (cf_str_eq(key, CF_STR_LIT("finish_name"))) text = &attr->finish_name;
     else if (cf_str_eq(key, CF_STR_LIT("cprefix"))) text = &attr->cprefix;
     else if (cf_str_eq(key, CF_STR_LIT("lower_case_cprefix"))) text = &attr->lower_case_cprefix;
     else if (p->binding_source && cf_str_eq(key, CF_STR_LIT("type_id"))) text = &attr->type_id;

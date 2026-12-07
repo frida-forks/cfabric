@@ -7,7 +7,7 @@ static VUnit unit;
 enum {
     MOD_STATIC = 1, MOD_PUBLIC = 2, MOD_PRIVATE = 4, MOD_EXTERN = 8, MOD_PROTECTED = 16,
     MOD_VIRTUAL = 32, MOD_ABSTRACT = 64, MOD_OVERRIDE = 128,
-    MOD_INTERNAL = 256, MOD_SEALED = 512, MOD_NEW = 1024, MOD_INLINE = 2048,
+    MOD_INTERNAL = 256, MOD_SEALED = 512, MOD_NEW = 1024, MOD_INLINE = 2048, MOD_ASYNC = 4096,
     MOD_ACCESS = MOD_PUBLIC | MOD_PRIVATE | MOD_PROTECTED | MOD_INTERNAL,
 };
 
@@ -349,13 +349,18 @@ VType vala_type(VParser *p, bool required) {
         if (vala_types_equal(element, VT(TY_VOID)) || vala_is_struct(p, element) || vala_is_class(p, element))
             cf_die(vala_line(p), "Vala: arrays require scalar elements");
     }
-    if (vala_kind(p) == '?' && (required || p->unit->tokens[p->pos + 1].kind == V_ID)) {
-        if (!vala_is_pointer(type) || vala_is_struct(p, type))
-            cf_die(vala_line(p), "Vala: nullable value types require boxing");
+    if (vala_kind(p) == '?' && (required || p->unit->tokens[p->pos + 1].kind == V_ID ||
+                                           p->unit->tokens[p->pos + 1].kind == ')')) {
+        if (vala_is_numeric(type) || vala_is_enum(type) || vala_is_struct(p, type) ||
+            vala_types_equal(type, VT(TY_BOOL)))
+            type.boxed_value = true;
+        if (!vala_is_pointer(type))
+            cf_die(vala_line(p), "Vala: boxing this value type is unsupported");
         type.nullable = true;
         p->pos++;
     }
-    if (unowned && !type.array && base != V_STRING && !vala_is_class(p, type) && !vala_is_delegate(type) && required)
+    if (unowned && !type.array && !type.boxed_value && base != V_STRING &&
+        !vala_is_class(p, type) && !vala_is_delegate(type) && required)
         cf_die(vala_line(p), "Vala: 'unowned' requires a reference type");
     type.unowned = unowned;
     return type;
@@ -377,6 +382,7 @@ static uint16_t modifiers(VParser *p) {
         else if (vala_take_word(p, CF_STR_LIT("sealed"))) next = MOD_SEALED;
         else if (vala_take_word(p, CF_STR_LIT("new"))) next = MOD_NEW;
         else if (vala_take_word(p, CF_STR_LIT("inline"))) next = MOD_INLINE;
+        else if (vala_take_word(p, CF_STR_LIT("async"))) next = MOD_ASYNC;
         else return bits;
         if (bits & next || ((next & MOD_ACCESS) && (bits & MOD_ACCESS)))
             cf_die(vala_line(p), "Vala: conflicting declaration modifiers");
@@ -507,7 +513,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     VRecord *record = p->record == V_NO_RECORD ? NULL : &p->unit->records[p->record];
     bool external = (mods & MOD_EXTERN) || p->binding_source || (record && record->foreign && !record->error_type);
     bool native_virtual = p->binding_source && record && record->gobject && !ctor &&
-        !(mods & MOD_STATIC) && ((mods & (MOD_VIRTUAL | MOD_ABSTRACT)) || attr.vfunc_name.len);
+        !(mods & (MOD_STATIC | MOD_ASYNC)) && ((mods & (MOD_VIRTUAL | MOD_ABSTRACT)) || attr.vfunc_name.len);
     bool native_required = native_virtual && (mods & MOD_ABSTRACT);
     if (p->binding_source) mods &= ~(MOD_VIRTUAL | MOD_ABSTRACT | MOD_OVERRIDE);
     if ((mods & MOD_PROTECTED) && (!record || !record->is_class))
@@ -554,6 +560,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                       .abstract = (mods & MOD_ABSTRACT) != 0, .override = (mods & MOD_OVERRIDE) != 0,
                       .interface_implementation = implemented_interface,
                       .native_virtual = native_virtual, .native_required = native_required,
+                      .async = (mods & MOD_ASYNC) != 0,
                       .native_member = attr.vfunc_name.len ? attr.vfunc_name : name,
                       .native_header = attr.c_header};
     CType types[MAX_CALL_ARGS];
@@ -588,7 +595,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             if (external && !native_delegate(p, type))
                 cf_die(vala_line(p), "Vala: native delegates require CCode has_target = false");
             if (mode != V_IN) {
-                if (type.array || vala_is_class(p, type) || vala_is_delegate(type) ||
+                if (type.array || type.boxed_value || vala_is_class(p, type) || vala_is_delegate(type) ||
                     (!external && vala_types_equal(type, VT(V_STRING))) ||
                     vala_types_equal(type, VT(TY_VOID)))
                     cf_die(vala_line(p), "Vala: ref and out require a scalar or struct parameter");
@@ -638,6 +645,9 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                     cf_die(line, "Vala: parameter 'result' conflicts with the postcondition result");
         }
     }
+    if (fn->async && (ctor || fn->virtual_decl || fn->override || fn->requires || fn->ensures ||
+                      p->specialization || (!record && cf_str_eq(name, CF_STR_LIT("main")))))
+        cf_die(vala_line(p), "Vala: unsupported async declaration modifier or contract");
     if (fn->receiver && fn->receiver_last) types[abi_count++] = vala_abi_type(VP(TY_VOID));
     if (result.array) {
         if (abi_count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
@@ -662,7 +672,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         char symbol[CF_IDENT_SIZE];
         vala_symbol(p, symbol, attr.cname);
         VType abi_result = fn->modifies_receiver ? VP(TY_VOID) : result;
-        fn->core = (uint16_t)vala_extern(p, symbol, vala_abi_type(abi_result), types, abi_count, fn->variadic);
+        if (fn->async) vala_define_async(p, fn, types, abi_count, symbol, attr.finish_name);
+        else fn->core = (uint16_t)vala_extern(p, symbol, vala_abi_type(abi_result), types, abi_count, fn->variadic);
         vala_expect(p, ';', "';' after extern declaration");
         return;
     }
@@ -697,6 +708,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     core->num_params = abi_count;
     core->param_offset = cf_reserve_param_types(abi_count);
     if (abi_count) memcpy(g_cf.param_types + core->param_offset, types, abi_count * sizeof(*types));
+    if (fn->async) vala_define_async(p, fn, types, abi_count, core->name, attr.finish_name);
     if (fn->abstract) {
         vala_expect(p, ';', "';' after abstract method");
         return;
@@ -917,11 +929,11 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
         define_function(p, name, type, mods, false, attr, implemented_interface);
         return;
     }
-    if (implemented_interface || (mods & MOD_INLINE)) cf_die(vala_line(p), "Vala: expected a method");
+    if (implemented_interface || (mods & (MOD_INLINE | MOD_ASYNC))) cf_die(vala_line(p), "Vala: expected a method");
     bool is_static = (mods & MOD_STATIC) != 0;
     if (record->foreign || (mods & MOD_EXTERN) || type.array || vala_types_equal(type, VT(TY_VOID)) ||
         (is_static && !record->is_class) ||
-        (!record->is_class && vala_is_class(p, type)))
+        (!record->is_class && (vala_is_class(p, type) || type.boxed_value)))
         cf_die(vala_line(p), "Vala: unsupported field type or storage");
     if (record->compact && !record->opaque && !is_static && !(mods & (MOD_PUBLIC | MOD_INTERNAL)))
         cf_die(vala_line(p), "Vala: private compact fields require [Compact (opaque = true)]");
@@ -1783,9 +1795,11 @@ static bool declaration(VParser *p) {
         bool initialized = vala_take(p, '=');
         if (!initialized && inferred) cf_die(vala_line(p), "Vala: inferred locals require an initializer");
         VExpr init = {0};
-        if (initialized)
+        if (initialized) {
+            p->yield_at = p->pos;
             init = declared.array && vala_take(p, '{') ? array_initializer(p, declared) :
                    vala_expected_expr(p, declared);
+        }
         VType type = inferred ? init.type : declared;
         if (inferred) type.unowned = false;
         if (vala_types_equal(type, VT(TY_VOID)) || type.base == V_NULL)
@@ -1793,7 +1807,11 @@ static bool declaration(VParser *p) {
         VExpr target = {.type = type, .length = V_NONE, .managed_string = vala_owns_string(type)};
         target.managed_array = type.array && !type.unowned &&
                                (!init.stack_array || p->array_assignments[cf_str_hash(name) & 255u] > 1);
-        if (vala_is_struct(p, type)) {
+        if (p->async) {
+            if (captured_scalar(p, name, type))
+                cf_die(vala_line(p), "Vala: async locals cannot be captured");
+            target = vala_async_local(p, type);
+        } else if (vala_is_struct(p, type)) {
             target.place = V_MEMORY;
             if (init.temporary_record && vala_types_equal(type, init.type)) {
                 target.wire = init.wire;
@@ -1814,6 +1832,7 @@ static bool declaration(VParser *p) {
             else if (vala_delegate_has_target(p, type)) target.length = vala_slot(p, VP(TY_VOID));
         }
         bool owns = target.managed_string || target.managed_array || vala_owns_class(p, type) ||
+                    vala_owns_value_box(type) ||
                     (vala_delegate_has_target(p, type) && !type.unowned);
         if (initialized) vala_assign(p, target, init, true);
         else if (owns) {
@@ -2010,7 +2029,8 @@ static bool try_statement(VParser *p) {
         error.type = VT(TY_STRUCT_BASE + spec.domain);
         error.owned_reference = true;
         if (name.len) {
-            VExpr target = {.type = error.type, .place = V_SLOT, .wire = vala_slot(p, error.type)};
+            VExpr target = p->async ? vala_async_local(p, error.type) :
+                (VExpr){.type = error.type, .place = V_SLOT, .wire = vala_slot(p, error.type)};
             vala_assign(p, target, error, true);
             local(p, name, target, true);
         } else {
@@ -2119,6 +2139,10 @@ void vala_failed_precondition(VParser *p) {
         wire = vala_int(p, negative ? -1 : 0);
     }
     release_locals(p, 0);
+    if (p->async) {
+        vala_async_complete(p, vala_value(type, wire));
+        return;
+    }
     vala_node(p, OP_RET, flags, 0, wire, V_NONE, V_NONE, 0);
 }
 
@@ -2313,7 +2337,7 @@ static void emit_return(VParser *p, VExpr value) {
     } else {
         value = vala_convert(p, value, type, false);
         bool delegate = vala_delegate_has_target(p, type);
-        if (vala_owns_class(p, type) || vala_owns_string(type) ||
+        if (vala_owns_class(p, type) || vala_owns_string(type) || vala_owns_value_box(type) ||
             ((delegate || type.array) && !type.unowned))
             value = vala_own(p, value);
         else if (type.unowned && (value.owned_reference || value.managed_string))
@@ -2345,6 +2369,10 @@ static void emit_return(VParser *p, VExpr value) {
     if (p->function->entry && vala_types_equal(type, VT(TY_VOID)))
         value = vala_value(VT(TY_I32), vala_int(p, 0));
     unwind_locals(p, NULL, 0);
+    if (p->async) {
+        vala_async_complete(p, value);
+        return;
+    }
     vala_node(p, OP_RET, vala_flags(value.type), 0, value.wire, V_NONE, V_NONE, 0);
 }
 
@@ -2433,6 +2461,7 @@ static bool switch_statement(VParser *p) {
 }
 
 static bool lock_statement(VParser *p, bool acquire) {
+    if (p->async) cf_die(vala_line(p), "Vala: locks in async methods are unsupported");
     if (vala_posix_profile() || p->record == V_NO_RECORD ||
         (!p->unit->records[p->record].gobject && !p->unit->records[p->record].fundamental))
         cf_die(vala_line(p), "Vala: lock and unlock require a non-compact class in the GObject profile");
@@ -2506,6 +2535,11 @@ static bool statement_inner(VParser *p) {
         return flows;
     }
     if (vala_take(p, ';')) return true;
+    if (vala_at_word(p, CF_STR_LIT("yield")) && p->unit->tokens[p->pos + 1].kind == ';') {
+        vala_async_pause(p);
+        p->pos += 2;
+        return true;
+    }
     if (vala_take_word(p, CF_STR_LIT("lock"))) return lock_statement(p, true);
     if (vala_take_word(p, CF_STR_LIT("unlock"))) return lock_statement(p, false);
     if (vala_take_word(p, CF_STR_LIT("try"))) return try_statement(p);
@@ -2525,6 +2559,7 @@ static bool statement_inner(VParser *p) {
     if (vala_take_word(p, CF_STR_LIT("return"))) {
         if (p->inside_finally) cf_die(vala_line(p), "Vala: jump out of finally block is not permitted");
         VType type = p->function->result;
+        p->yield_at = p->pos;
         VExpr value = type.array && vala_take(p, '{') ? array_initializer(p, type) :
                       vala_kind(p) == ';' ? vala_value(VT(TY_VOID), V_NONE) : vala_expected_expr(p, type);
         vala_expect(p, ';', "';' after return");
@@ -2572,7 +2607,10 @@ static bool statement_inner(VParser *p) {
         return true;
     }
     if (vala_take_word(p, CF_STR_LIT("foreach"))) {
+        bool no_suspend = p->no_suspend;
+        p->no_suspend = true;
         foreach_statement(p);
+        p->no_suspend = no_suspend;
         return true;
     }
     if (vala_take_word(p, CF_STR_LIT("switch"))) return switch_statement(p);
@@ -2588,6 +2626,7 @@ static bool statement_inner(VParser *p) {
         vala_branch(p, OP_JMP, V_NONE, stop ? scope->end : scope->next);
         return false;
     }
+    p->yield_at = p->pos;
     if (!declaration(p)) vala_discard(p, vala_expr(p));
     vala_expect(p, ';', "';' after statement");
     return true;
@@ -2609,6 +2648,7 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
     p->error_scope = p->finally_boundary = NULL;
     p->temporaries = NULL;
     p->inside_finally = p->constructor_object = false;
+    p->yielding = p->no_suspend = false;
     p->space = fn->space;
     p->record = fn->record;
     p->specialization = fn->specialization;
@@ -2621,13 +2661,26 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
     } else {
         find_address_taken(p);
     }
-    IPCore *core = p->core = &g_cf.cores[wrapper ? fn->contract_core - 1 : fn->core];
+    IPCore *core = p->core = &g_cf.cores[wrapper ? fn->contract_core - 1 : fn->async ? fn->async_resume : fn->core];
     if (g_cf.cli_flags & CLI_CHECKED_VIEWS) {
         core->has_checked_memory = true;
         core->no_inline = true;
     }
     core->start_node = g_cf.node_count;
+    VAsyncState async = {0};
     VExpr result = {0}, self = {0};
+    if (fn->async) {
+        vala_async_enter(p, &async);
+        for (uint8_t i = 0; i < fn->count; i++) {
+            const VParam *param = &p->unit->params[fn->params + i];
+            VExpr value = vala_async_local(p, param->type);
+            if (captured_scalar(p, param->name, value.type))
+                cf_die(vala_line(p), "Vala: async parameters cannot be captured");
+            local(p, param->name, value, value.managed_string || vala_owns_class(p, value.type) ||
+                                       vala_owns_value_box(value.type));
+        }
+        goto body;
+    }
     if (vala_is_struct(p, fn->result) || vala_delegate_has_target(p, fn->result))
         result = parameter(p, VP(TY_VOID));
     if (fn->receiver) self = parameter(p, VP(TY_VOID));
@@ -2644,6 +2697,7 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
             value.length = parameter(p, VP(TY_VOID)).wire;
         value.managed_string = vala_owns_string(value.type);
         local(p, param->name, value, value.managed_string || vala_owns_class(p, value.type) ||
+              vala_owns_value_box(value.type) ||
               (vala_delegate_has_target(p, value.type) && !value.type.unowned));
     }
     if (fn->result.array) result = parameter(p, VP(TY_I32));
@@ -2670,6 +2724,8 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
                                     .assignment_out = mode == V_OUT,
                                     .assignment_local = mode == V_OUT ? i + 1 : 0};
             vala_note_assignment(p, binding->value, V_ASSIGN_RESET);
+        } else if (vala_owns_value_box(value.type)) {
+            vala_assign(p, value, value, true);
         } else if (vala_owns_class(p, value.type) || (vala_delegate_has_target(p, value.type) && !value.type.unowned)) {
             (void)vala_own(p, value);
         } else if (vala_is_struct(p, value.type)) {
@@ -2704,6 +2760,7 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
         }
         local(p, field.name, value, false)->constant = field.constant;
     }
+body:;
     uint16_t receiver = p->self;
     if (fn->class_constructor && fn->requires) p->self = vala_int(p, 0);
     emit_contracts(p, fn->requires, NULL, true);
@@ -2771,6 +2828,7 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
     core->end_node = g_cf.node_count;
     vala_check_assignments(p);
     core->local_mem_bytes = (core->local_mem_bytes + 15u) & ~15u;
+    if (fn->async) vala_async_leave(p);
 }
 
 static bool references_name(VParser *p, uint32_t first, uint32_t end, CfStr name) {
@@ -3054,7 +3112,7 @@ static void lower_signal_closure(VParser *p, VSignalClosure closure) {
         VCapture capture = p->unit->captures[closure.captures + i];
         if (capture.sender) continue;
         if (capture.boxed) vala_box_release(p, vala_load_pointer(p, context, (int32_t)capture.offset));
-        else if (vala_is_class(p, capture.type)) {
+        else if (vala_is_class(p, capture.type) || vala_owns_value_box(capture.type)) {
             VExpr value = capture_place(capture, context);
             value.owned_reference = true;
             vala_discard(p, value);
@@ -3223,6 +3281,7 @@ static void compile_sources(const char *source, const char *const *paths, int co
     unit.closure_release_core = -1;
     unit.closure_count = unit.capture_count = 0;
     unit.native_signal_count = 0;
+    unit.async_callback = unit.async_delegate = unit.async_source_destroy = V_NONE;
     unit.token_count = 0;
     unit.lex_source = 0;
     unit.paths = paths;
@@ -3313,6 +3372,7 @@ static void compile_sources(const char *source, const char *const *paths, int co
     check_constructor_chains(&p);
     check_contract_calls(&p);
     vala_emit_error_domains(&p);
+    vala_emit_async_callback(&p);
     vala_emit_reference_helpers(&p);
     vala_emit_dispatch_tables(&p);
     cf_codegen(start, parsed, cf_now_ns());

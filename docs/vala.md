@@ -220,6 +220,16 @@ creation method can pass supported native properties to `Object` before
 instance construction, as in [gtkhello.vala](../examples/vala/gtkhello.vala).
 A GObject `construct { ... }` block runs through the native constructor hook
 after the parent constructor has initialized the instance.
+Supported public properties on GObject subclasses register with the native
+class. Use `get; construct;` for a construct-only property and
+`get; set construct;` for a property writable during and after construction.
+Automatic setters notify native listeners when the value changes.
+
+Nullable numeric, boolean, enum, and supported struct values use pointer-sized
+storage in both profiles. Assigning a value creates a box, assignment between
+owning variables copies the payload, and `(owned)` moves the box. Use a cast
+or a non-nullable destination to read the payload and `??` to provide a
+fallback for null.
 
 In the GObject profile, `lock (member) { ... }` takes a recursive mutex for
 a field or property declared by the current non-compact class. Scoped locks
@@ -262,9 +272,9 @@ directories and `PKG_CONFIG_LIBDIR` to override the default directories.
 Imported GObject instances use the library's reference operations.
 `typeof` returns the native `GLib.Type` for scalar and imported GObject
 types. Its `name()` and `is_a()` methods call the GObject runtime.
-The GTK
-subset supports connecting parameterless signal lambdas with read-only
-captures. Captured objects stay alive until disconnection, and a capture
+Source GObject subclasses can declare and emit void signals. Connect a lambda
+to a source or imported signal to receive its supported parameters. Captured
+objects and mutable scalars stay alive until disconnection, and a capture
 that names the signal sender can use the callback's instance argument.
 The installed GTK and GIO VAPIs supply these declarations for the GTK
 Hello World example when available.
@@ -283,7 +293,7 @@ binding package can omit its own `.pc` file when its symbols come from libc
 or a declared dependency.
 
 Installed VAPIs supply supported native functions, opaque compact classes,
-GObject classes, constructors, interfaces, and parameterless signals.
+GObject classes, constructors, interfaces, and signals with supported signatures.
 CFabric links native entry points directly. For example, Vala code can call
 `GLib.File.read` on an imported interface and catch its errors. Registered
 enum and flags members are resolved through GType at runtime.
@@ -291,8 +301,16 @@ enum and flags members are resolved through GType at runtime.
 Source classes can implement imported interfaces such as `GLib.Initable` and
 override supported virtual methods declared by imported classes. CFabric
 uses the installed C headers and package flags to determine native vtable
-offsets. Bindings that require C macros, by-value aggregates, generic ABI
-lowering, or signal handlers with parameters need further support.
+offsets. Bindings that require C macros, by-value aggregates, or generic ABI
+lowering need further support.
+
+With `--pkg gio-2.0` in the GObject profile, `async` functions and GObject
+methods can start with `.begin()` and retrieve the result or error in a
+completion callback with `.end()`. Within an async function, use `yield`
+with a source or imported async call as a statement, local initializer,
+local assignment, or return value. Use `GLib.Idle.add (method.callback)` or
+`GLib.Timeout.add (interval, method.callback)` followed by `yield;` to resume
+through a GLib source callback.
 
 `GLib.HashTable<K,V>` supports string, pointer, and up to 32-bit integer
 keys and values. The constructor accepts native hash and equality

@@ -47,6 +47,13 @@ ownership rules allow it.
   both source signals and installed VAPI bindings.
 - Supported public GObject properties are registered for native access,
   including construction properties and change notifications.
+- Nullable numeric, boolean, enum, and supported struct values use owned
+  boxes. Locals, class fields, parameters, and returns support copying
+  and ownership transfer in both profiles.
+- The GObject profile can lower async functions and GObject methods to
+  resumable functions with `.begin()` and `.end()` entry points. They can
+  yield to supported GIO functions and resume through GLib idle or timeout
+  callbacks. Thrown errors propagate through the finish entry point.
 - `--pkg` resolves native `.pc` metadata and loads installed VAPIs with
   their `.deps` files. `--vapidir` adds a directory to the search path.
   Installed bindings supply the supported native declarations used by an
@@ -70,8 +77,8 @@ The [frontend guide](../../../docs/vala.md) documents the supported subset.
 | Imported interfaces and virtual methods | Expand imported vfunc coverage to signatures that depend on pending native ABI features. Compare against `valac` across packages and hosted targets. |
 | GObject properties and signals | Expand property registration to additional types and interface properties. Add signal return values, default handlers, detailed signal syntax, and additional parameter types. |
 | Delegates and closures | Add bound methods and captures of objects and aggregates. Implement the native function, user-data, and destroy-notification convention for delegates that carry targets. |
-| Errors and async | Register error domains with GType. Lower `async` and `yield` to resumable functions with `.begin()` and `.end()` entry points and GIO callback support. Exercise error propagation through async and native callers. |
-| Ownership and nullable types | Implement weak references and nullable value boxing. Complete copy, move, borrow, and cleanup rules across locals, fields, array elements, parameters, returns, closures, and early exits. |
+| Errors and async | Register error domains with GType. Add virtual and abstract async methods, async entry points, additional suspension contexts and callback forms, and async signatures with aggregates or output parameters. |
+| Ownership and nullable types | Implement weak references and boxed elements in arrays. Extend boxed ownership rules for struct fields, reference and output parameters, and closure captures. |
 | Generics, arrays, and collections | Add generic classes, interfaces, and methods, type argument inference, and the public generic ABI. Support multidimensional arrays, owning reference elements, and the general `foreach` iterator protocol. Expand GLib and Gee operations and element types. |
 | Class members and contracts | Add Vala `class` fields and `class construct` blocks. Cover extern contracts and close remaining syntax, visibility, and diagnostic differences found by the upstream suite. |
 | VAPI and native ABI coverage | Expand which installed declarations the frontend can lower. Complete `[CCode]` argument and length positions, generic arguments, callback targets, and ownership hooks. Handle native by-value aggregates, C constants, macros, and inline APIs exposed by bindings. Use GIR metadata where needed and complete attribute handling, including availability and D-Bus metadata. |
@@ -84,9 +91,8 @@ The [frontend guide](../../../docs/vala.md) documents the supported subset.
    as native ABI coverage expands.
 2. Expand native GObject property and signal signatures. Extend delegate
    lifetimes at native boundaries so callback targets and their owners stay valid.
-3. Build async lowering on the existing error propagation and callback ABI.
-   Extend ownership analysis, generic types, arrays, and iteration as their
-   source and native ABI requirements are exercised.
+3. Expand async signatures and suspension contexts. Extend ownership analysis,
+   generic types, arrays, and iteration as their ABI requirements are exercised.
 4. Extend the focused comparisons with the pinned upstream suite for each
    milestone. Track failures by profile and target ABI and broaden library
    interoperability in both directions.

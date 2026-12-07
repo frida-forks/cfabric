@@ -18,7 +18,8 @@ static VExpr address_of(VParser *p, VExpr value) {
 
 static VExpr hold_reference(VParser *p, VExpr value) {
     value = vala_rvalue(p, value);
-    if (value.managed_string || (vala_owns_class(p, value.type) && vala_can_retain_class(p, value.type)) ||
+    if (value.managed_string || vala_owns_value_box(value.type) ||
+        (vala_owns_class(p, value.type) && vala_can_retain_class(p, value.type)) ||
         (vala_delegate_has_target(p, value.type) && !value.type.unowned))
         value = vala_own(p, value);
     return value;
@@ -56,7 +57,62 @@ static uint8_t arguments(VParser *p, VExpr *args, uint8_t count) {
     return typed_arguments(p, args, count, 0, 0);
 }
 
+static bool lambda_start(const VParser *p) {
+    const VToken *token = &p->unit->tokens[p->pos];
+    if (token->kind == V_ID) return token[1].kind == V_LAMBDA;
+    if (token->kind != '(') return false;
+    do { token++; } while (token->kind == V_ID || token->kind == ',');
+    return token->kind == ')' && token[1].kind == V_LAMBDA;
+}
+
+static VExpr invoke_async(VParser *p, VFunction *fn, VExpr receiver, CfStr operation) {
+    bool wait = !operation.len;
+    if (wait && !p->yielding)
+        cf_die(vala_line(p), "Vala: async calls require yield, .begin, or .end");
+    if (!wait && p->yielding)
+        cf_die(vala_line(p), "Vala: yield expects the async function name without .begin or .end");
+    if (!vala_can_call(p, fn))
+        cf_die(vala_line(p), "Vala: method '%.*s' is inaccessible", CF_STR_FMT(fn->name));
+    if (fn->receiver && receiver.wire == V_NONE)
+        cf_die(vala_line(p), "Vala: async method requires an instance");
+    p->yielding = false;
+    if (fn->receiver) receiver = hold_reference(p, receiver);
+    VTemporary temporary;
+    track_temporary(p, &temporary, &receiver);
+    VExpr args[MAX_CALL_ARGS];
+    if (cf_str_eq(operation, CF_STR_LIT("end"))) {
+        uint8_t count = arguments(p, args, 0);
+        if (count != 1) cf_die(vala_line(p), "Vala: async finish expects one result argument");
+        p->temporaries = temporary.parent;
+        return vala_async_end(p, fn, receiver, args[0]);
+    }
+
+    VExpr callback = vala_value(VT(V_NULL), V_NONE);
+    uint8_t count = 0;
+    VTemporary temporaries[MAX_CALL_ARGS];
+    vala_expect(p, '(', "'(' after async function");
+    if (!vala_take(p, ')')) {
+        do {
+            if (!wait && (count == fn->count || lambda_start(p))) {
+                callback = vala_expected_expr(p, vala_async_callback_type(p));
+                if (callback.type.base != V_NULL && !vala_types_equal(callback.type, vala_async_callback_type(p)))
+                    cf_die(vala_line(p), "Vala: expected an async ready callback");
+                break;
+            }
+            if (count == fn->count) cf_die(vala_line(p), "Vala: too many async arguments");
+            args[count] = hold_reference(p, vala_expected_expr(p, p->unit->params[fn->params + count].type));
+            track_temporary(p, &temporaries[count], &args[count]);
+            count++;
+        } while (vala_take(p, ','));
+        vala_expect(p, ')', "')' after async arguments");
+    }
+    p->temporaries = temporary.parent;
+    return vala_async_call(p, fn, receiver, args, count, callback, wait);
+}
+
 static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
+    if (function->async) return invoke_async(p, function, receiver, (CfStr){0});
+    if (p->yielding) cf_die(vala_line(p), "Vala: yield requires an async call");
     if (!vala_can_call(p, function))
         cf_die(vala_line(p), "Vala: method '%.*s' is inaccessible", CF_STR_FMT(function->name));
     if (function->receiver && !function->modifies_receiver &&
@@ -254,6 +310,15 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     }
     VType type = receiver.type;
     if (arrow && type.stars) type.stars--;
+    if (type.boxed_value && vala_is_struct(p, vala_box_contents(type))) {
+        if (receiver.owned_reference)
+            cf_die(vala_line(p), "Vala: bind a nullable struct before accessing its fields");
+        VExpr storage = receiver;
+        receiver = vala_convert(p, receiver, vala_box_contents(type), false);
+        /* Accesses to a field use the payload address as writable storage. */
+        receiver.read_only = storage.read_only;
+        type = receiver.type;
+    }
     if (!vala_is_struct(p, type) && !vala_is_class(p, type))
         cf_die(vala_line(p), "Vala: member access requires a struct or class");
     uint16_t record = type.base - TY_STRUCT_BASE;
@@ -309,6 +374,16 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         if (!fn->receiver) vala_discard(p, vala_rvalue(p, receiver));
         return result;
     }
+    if (vala_kind(p) == '.') {
+        VFunction *function = vala_function(p, record, (CfStr){0}, name, false);
+        if (function && function->async) {
+            p->pos++;
+            CfStr operation = vala_name(p);
+            if (!cf_str_eq(operation, CF_STR_LIT("begin")) && !cf_str_eq(operation, CF_STR_LIT("end")))
+                cf_die(vala_line(p), "Vala: expected begin or end after async method");
+            return invoke_async(p, function, receiver, operation);
+        }
+    }
     VField *field = vala_field(p, record, name);
     if (!field) cf_die(vala_line(p), "Vala: unknown field '%.*s'", CF_STR_FMT(name));
     if (!field->property && !vala_can_access(p, field->record, field->private, field->protected))
@@ -319,7 +394,8 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         if (vala_is_struct(p, value.type))
             cf_die(vala_line(p), "Vala: bind the instance before accessing this struct field");
         value = vala_rvalue(p, value);
-        if (value.managed_string || vala_owns_class(p, value.type)) value = vala_own(p, value);
+        if (value.managed_string || vala_owns_class(p, value.type) || vala_owns_value_box(value.type))
+            value = vala_own(p, value);
         vala_discard(p, receiver);
     }
     return value;
@@ -400,6 +476,24 @@ bool vala_constant_initializer(VParser *p, uint32_t end) {
     return true;
 }
 
+static VExpr async_source(VParser *p, bool timeout) {
+    vala_expect(p, '(', "'(' after GLib source function");
+    VExpr interval = {0};
+    if (timeout) {
+        interval = vala_convert(p, vala_expr(p), VT(TY_U32), false);
+        vala_expect(p, ',', "',' after timeout interval");
+    }
+    if (vala_take_word(p, CF_STR_LIT("this"))) vala_expect(p, '.', "'.' after this");
+    CfStr name = vala_name(p);
+    vala_expect(p, '.', "'.' before async callback");
+    if (!cf_str_eq(name, p->function->name) || !vala_take_word(p, CF_STR_LIT("callback")))
+        cf_die(vala_line(p), "Vala: expected the current async function's callback");
+    VExpr priority = vala_take(p, ',') ? vala_convert(p, vala_expr(p), VT(TY_I32), false) :
+                     vala_value(VT(TY_I32), vala_int(p, timeout ? 0 : 200));
+    vala_expect(p, ')', "')' after GLib source callback");
+    return vala_async_source(p, timeout, interval, priority);
+}
+
 static VExpr builtin_name(VParser *p, CfStr first) {
     char name[CF_IDENT_SIZE];
     size_t length = 0;
@@ -444,6 +538,32 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     }
 
     if (vala_kind(p) == '(') {
+        if (p->async) {
+            if (!strcmp(name, "GLib.Idle.add") || !strcmp(name, "Idle.add")) return async_source(p, false);
+            if (!strcmp(name, "GLib.Timeout.add") || !strcmp(name, "Timeout.add")) return async_source(p, true);
+        }
+        if (prefix.len && (cf_str_eq(part, CF_STR_LIT("begin")) || cf_str_eq(part, CF_STR_LIT("end")))) {
+            CfStr owner = vala_parent_namespace(prefix);
+            VFunction *fn = NULL;
+            VExpr receiver = vala_value(VT(TY_VOID), V_NONE);
+            if (owner.len) {
+                fn = vala_function(p, V_NO_RECORD, vala_qualified_space(p, owner), previous, false);
+                CfStr type_name = cf_str(owner.ptr + vala_parent_namespace(owner).len, owner.len - vala_parent_namespace(owner).len);
+                if (type_name.ptr[0] == '.') { type_name.ptr++; type_name.len--; }
+                int record = vala_find_record(p, vala_parent_namespace(owner), type_name);
+                if (!fn && record >= 0) fn = vala_function(p, (uint16_t)record, (CfStr){0}, previous, false);
+            } else {
+                if (p->record != V_NO_RECORD) {
+                    fn = vala_function(p, p->record, (CfStr){0}, previous, false);
+                    if (fn && fn->receiver) receiver = vala_value(VT(TY_STRUCT_BASE + p->record), p->self);
+                }
+                for (CfStr space = p->space; !fn; space = vala_parent_namespace(space)) {
+                    fn = vala_function(p, V_NO_RECORD, space, previous, false);
+                    if (!space.len) break;
+                }
+            }
+            if (fn && fn->async) return invoke_async(p, fn, receiver, part);
+        }
         VFunction *function = prefix.len ? vala_function(p, V_NO_RECORD, scope, part, false) : NULL;
         CfStr global = {0};
         if (!function && prefix.len) {
@@ -480,6 +600,15 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     VExpr native_constant;
     if (vala_glib_callback(p, cf_str(name, length), &native_constant)) return native_constant;
     if (vala_gobject_constant(p, cf_str(name, length), &native_constant)) return native_constant;
+    if (vala_has_glib() && (!strncmp(name, "GLib.Priority.", 14) ||
+                            (!vala_posix_profile() && !strncmp(name, "Priority.", 9)))) {
+        static const struct { const char *name; int value; } priorities[] = {
+            {"HIGH", -100}, {"DEFAULT", 0}, {"HIGH_IDLE", 100}, {"DEFAULT_IDLE", 200}, {"LOW", 300},
+        };
+        for (size_t i = 0; i < sizeof(priorities) / sizeof(*priorities); i++)
+            if (cf_str_eq(part, cf_str_cstr(priorities[i].name)))
+                return vala_value(VT(TY_I32), vala_int(p, priorities[i].value));
+    }
     static const struct { const char *name; int value; } constants[] = {
         {"STDIN_FILENO", 0}, {"STDOUT_FILENO", 1}, {"STDERR_FILENO", 2},
         {"EXIT_SUCCESS", 0}, {"EXIT_FAILURE", 1},
@@ -706,6 +835,18 @@ static VExpr primary(VParser *p) {
 static VExpr unary(VParser *p) {
     int op = vala_kind(p);
     const VToken *token = &p->unit->tokens[p->pos];
+    if (vala_at_word(p, CF_STR_LIT("yield"))) {
+        if (!p->async) cf_die(token->line, "Vala: yield requires an async function");
+        if (p->pos != p->yield_at || p->inside_finally || p->no_suspend || p->temporaries)
+            cf_die(token->line, "Vala: yield requires a standalone call, local initializer, or return value");
+        p->pos++;
+        p->yielding = true;
+        vala_enter(p);
+        VExpr value = unary(p);
+        p->depth--;
+        if (p->yielding) cf_die(token->line, "Vala: yield requires an async call");
+        return value;
+    }
     if (op == V_ID && token[1].kind == V_LAMBDA) return vala_lambda(p, p->expected);
     if (op == '(') {
         const VToken *end = token + 1;
@@ -718,6 +859,7 @@ static VExpr unary(VParser *p) {
             VExpr source = unary(p);
             p->depth--;
             bool manages = source.managed_string || vala_owns_class(p, source.type) ||
+                           vala_owns_value_box(source.type) ||
                            (vala_delegate_has_target(p, source.type) && !source.type.unowned);
             if (!manages || source.place == V_VALUE || source.read_only)
                 cf_die(vala_line(p), "Vala: ownership transfer requires writable owning storage");
@@ -755,6 +897,7 @@ static VExpr unary(VParser *p) {
             return value;
         }
         if (op == '!') return vala_value(VT(TY_BOOL), vala_op(p, OP_LNOT, vala_bool(p, value), V_NONE));
+        if (value.type.boxed_value) value = vala_convert(p, value, vala_box_contents(value.type), false);
         if (op == '~' && vala_is_enum(value.type) && value.type.enum_kind == 2) {
             VExpr bits = vala_rvalue(p, value);
             uint16_t wire = vala_op(p, OP_BITNOT, bits.wire, V_NONE);
@@ -858,10 +1001,45 @@ static VExpr concatenate_strings(VParser *p, VExpr left, VExpr right) {
     return result;
 }
 
+static VExpr binary(VParser *p, int op, VExpr left, VExpr right);
+
+static VExpr compare_value_boxes(VParser *p, VExpr left, VExpr right, bool unequal) {
+    uint8_t comparison = unequal ? CC_NE : CC_EQ;
+    bool left_boxed = left.type.boxed_value, right_boxed = right.type.boxed_value;
+    if (left.type.base == V_NULL || right.type.base == V_NULL) {
+        VExpr result = compare(p, left.wire, right.wire, comparison, 0);
+        vala_discard(p, left);
+        vala_discard(p, right);
+        return result;
+    }
+
+    VExpr result = {.type = VT(TY_BOOL), .place = V_SLOT, .wire = vala_slot(p, VT(TY_BOOL))};
+    VExpr null_result = left_boxed && right_boxed ? compare(p, left.wire, right.wire, comparison, 0) :
+                       vala_value(VT(TY_BOOL), vala_int(p, unequal));
+    vala_assign(p, result, null_result, true);
+    uint32_t done = cf_new_label(vala_line(p));
+    VExpr a = left, b = right;
+    a.owned_reference = b.owned_reference = false;
+    if (left_boxed) vala_branch(p, OP_BRZ, left.wire, done);
+    if (right_boxed) vala_branch(p, OP_BRZ, right.wire, done);
+    if (left_boxed) a = vala_convert(p, a, vala_box_contents(a.type), false);
+    if (right_boxed) b = vala_convert(p, b, vala_box_contents(b.type), false);
+    vala_assign(p, result, binary(p, unequal ? V_NE : V_EQ, a, b), true);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    vala_discard(p, left);
+    vala_discard(p, right);
+    return vala_rvalue(p, result);
+}
+
 static VExpr binary(VParser *p, int op, VExpr left, VExpr right) {
     left = vala_rvalue(p, left);
     right = vala_rvalue(p, right);
     bool equality = op == V_EQ || op == V_NE;
+    if (left.type.boxed_value || right.type.boxed_value) {
+        if (equality) return compare_value_boxes(p, left, right, op == V_NE);
+        if (left.type.boxed_value) left = vala_convert(p, left, vala_box_contents(left.type), false);
+        if (right.type.boxed_value) right = vala_convert(p, right, vala_box_contents(right.type), false);
+    }
     if (vala_is_enum(left.type) || vala_is_enum(right.type)) {
         VType enumeration = left.type;
         bool flags = enumeration.enum_kind == 2 && (op == '&' || op == '|' || op == '^');
@@ -938,6 +1116,7 @@ static VExpr binary(VParser *p, int op, VExpr left, VExpr right) {
 
 static VExpr update(VParser *p, VExpr target, bool decrement, bool post) {
     VExpr old = vala_rvalue(p, target);
+    if (old.type.boxed_value) old = vala_convert(p, old, vala_box_contents(old.type), false);
     VExpr step = vala_value(VT(TY_I32), vala_int(p, 1));
     VExpr value = binary(p, decrement ? '-' : '+', old, step);
     vala_assign(p, target, value, false);
@@ -969,6 +1148,7 @@ static VExpr conditional(VParser *p, VExpr condition) {
     VType type = yes.type;
     if (vala_is_numeric(type) && vala_is_numeric(no.type)) type = common_numeric(type, no.type);
     else if (type.base == V_NULL) type = no.type;
+    else if (no.type.boxed_value && vala_types_equal(type, vala_box_contents(no.type))) type = no.type;
     if (type.array || vala_is_struct(p, type) || vala_types_equal(type, VT(TY_VOID)))
         cf_die(vala_line(p), "Vala: conditional result must be scalar or a reference");
     bool string_result = vala_types_equal(type, VT(V_STRING));
@@ -983,7 +1163,8 @@ static VExpr conditional(VParser *p, VExpr condition) {
     vala_assign(p, slot, yes, true);
     vala_branch(p, OP_LABEL, V_NONE, end);
     VExpr value = vala_rvalue(p, slot);
-    value.owned_reference = owns_string || vala_owns_class(p, type) || (delegate && !type.unowned);
+    value.owned_reference = owns_string || vala_owns_class(p, type) || vala_owns_value_box(type) ||
+                            (delegate && !type.unowned);
     value.managed_string = string_result && (yes.managed_string || no.managed_string);
     return value;
 }
@@ -1009,12 +1190,14 @@ static VExpr coalesce(VParser *p, VExpr left) {
     vala_assign(p, result, left, true);
     vala_branch(p, OP_LABEL, V_NONE, end);
     result = vala_rvalue(p, result);
-    result.owned_reference = string || vala_owns_class(p, type) || (delegate && !type.unowned);
+    result.owned_reference = string || vala_owns_class(p, type) || vala_owns_value_box(type) ||
+                             (delegate && !type.unowned);
     return result;
 }
 
 static VExpr expression(VParser *p, int minimum) {
     vala_enter(p);
+    uint32_t first = p->pos;
     VExpr left = unary(p);
     while (vala_kind(p) <= V_DOTS) {
         int op = vala_kind(p);
@@ -1058,6 +1241,9 @@ static VExpr expression(VParser *p, int minimum) {
             VExpr old = compound && !append ? vala_rvalue(p, left) : left;
             VType saved = p->expected;
             p->expected = left.type;
+            if (p->async && first == p->yield_at && op == '=' && left.place == V_MEMORY &&
+                left.wire == p->async->frame)
+                p->yield_at = p->pos;
             VExpr right = expression(p, priority);
             p->expected = saved;
             if (compound && !append) right = binary(p, compound, old, right);
@@ -1087,8 +1273,8 @@ static VExpr expression(VParser *p, int minimum) {
             vala_branch(p, OP_LABEL, V_NONE, end);
             left = vala_rvalue(p, slot);
         } else {
-            left = !p->constant_context && vala_types_equal(left.type, VT(V_STRING)) ? hold_reference(p, left) :
-                   vala_rvalue(p, left);
+            left = !p->constant_context && (vala_types_equal(left.type, VT(V_STRING)) || left.type.boxed_value) ?
+                   hold_reference(p, left) : vala_rvalue(p, left);
             VTemporary temporary;
             track_temporary(p, &temporary, &left);
             VExpr right = expression(p, priority + 1);

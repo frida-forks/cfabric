@@ -108,9 +108,10 @@ typedef struct {
 static VPropertyType property_type(VParser *p, VType type) {
     if (vala_is_gobject(p, type)) return (VPropertyType){"object", VP(TY_VOID), 0, 0, false};
     if (vala_is_enum(type) && type.base >= TY_STRUCT_BASE &&
+        type.base < TY_STRUCT_BASE + p->unit->record_count &&
         p->unit->records[type.base - TY_STRUCT_BASE].type_function)
         return (VPropertyType){type.enum_kind == 2 ? "flags" : "enum", vala_enum_integer(type), 0, 0, false};
-    if (type.array || type.stars || vala_is_enum(type)) return (VPropertyType){0};
+    if (type.array || type.stars || type.boxed_value || vala_is_enum(type)) return (VPropertyType){0};
     switch (type.base) {
     case TY_BOOL: return (VPropertyType){"boolean", VT(TY_BOOL), 0, 0, false};
     case TY_I8: return (VPropertyType){"schar", VT(TY_I8), INT8_MIN, INT8_MAX, true};
@@ -668,12 +669,19 @@ VExpr vala_emit_signal(VParser *p, VExpr receiver, VNativeSignal signal, VExpr *
                         .count = 2, .variadic = true, .flags = V_BIND_GOBJECT};
     VExpr instance = vala_rvalue(p, receiver);
     VExpr values[MAX_CALL_ARGS] = {pointer(instance.wire), property_name(p, signal.name)};
+    VExpr objects[MAX_CALL_ARGS - 2] = {0};
     for (uint8_t i = 0; i < count; i++) {
         if (args[i].argument_mode != V_IN)
             cf_die(vala_line(p), "Vala: signal arguments must be passed by value");
-        values[2 + i] = vala_convert(p, args[i], p->unit->params[signal.params + i].type, false);
+        VExpr value = vala_convert(p, args[i], p->unit->params[signal.params + i].type, false);
+        if (vala_is_class(p, value.type)) {
+            objects[i] = value;
+            value = pointer(value.wire);
+        }
+        values[2 + i] = value;
     }
     VExpr result = vala_call_binding(p, &binding, values, count + 2);
+    for (uint8_t i = 0; i < count; i++) vala_discard(p, objects[i]);
     vala_discard(p, instance);
     return result;
 }

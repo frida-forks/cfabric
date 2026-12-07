@@ -212,16 +212,17 @@ extern int exercise_members (GLib.Object object);
 class NativeMembers : GLib.Object {
     public int current_value { get; set; }
     public int seed { get; construct; default = 4; }
-    public signal void moved (int amount, string label, double scale);
+    public signal void moved (int amount, string label, double scale, GLib.Object object);
     public NativeMembers (int initial) { Object (seed: initial); }
-    public void fire () { moved (7, "vala", 1.5); }
+    public void fire () { moved (7, "vala", 1.5, this); }
 }
 
 int main () {
     var instance = new NativeMembers (12);
     int total = 0;
-    instance.moved.connect ((amount, label, scale) => {
-        if ((label == "vala" && scale == 1.5) || (label == "c" && scale == 2.5))
+    instance.moved.connect ((amount, label, scale, object) => {
+        if (object == instance &&
+            ((label == "vala" && scale == 1.5) || (label == "c" && scale == 2.5)))
             total += amount;
     });
     instance.fire ();
@@ -249,7 +250,7 @@ int exercise_members(GObject *object) {
     GParamSpec *property = g_object_class_find_property(G_OBJECT_GET_CLASS(object), "seed");
     if (notifications != 1 || value != 9 || seed != 12 || !property ||
         !(property->flags & G_PARAM_CONSTRUCT_ONLY)) return 1;
-    g_signal_emit_by_name(object, "moved", 35, "c", 2.5);
+    g_signal_emit_by_name(object, "moved", 35, "c", 2.5, object);
     return 0;
 }
 """
@@ -1815,6 +1816,205 @@ def test_imported_dispatch(directory, hosted):
     expect(run(exe), code=42)
 
 
+def test_nullable_values(directory, hosted):
+    source = fixture(directory, "nullable_values.vala", """
+        enum Choice { NONE, GOOD }
+        struct Pair {
+            public int x;
+            public int y;
+        }
+        class BoxHolder {
+            public int? value { get; set; }
+        }
+        int? box (int? n) { return n; }
+        Pair? pair () {
+            var value = Pair ();
+            value.x = 40;
+            value.y = 2;
+            return value;
+        }
+        int consume (int n) { return n; }
+        int main () {
+            int? original = 38;
+            int? copy = box (original);
+            int? absent = null;
+            bool? flag = true;
+            double? ratio = 1.5;
+            Choice? option = Choice.GOOD;
+            var holder = new BoxHolder ();
+            holder.value = 42;
+            if (holder.value != 42 || option != Choice.GOOD || ratio != 1.5 ||
+                copy != original || copy != 38) return 1;
+            if (flag ?? false) { original = null; } else { return 2; }
+            int? moved = (owned)copy;
+            if (copy != null || original != absent || (absent ?? 4) != 4) return 3;
+            Pair? first = pair ();
+            Pair? second = first;
+            second.x = 1;
+            Pair payload = pair ();
+            if (first.x != 40 || second.x != 1 || payload.y != 2) return 4;
+            return consume (box (moved)) + (absent ?? 4);
+        }
+    """)
+    profiles = ["posix"]
+    if shutil.which("pkg-config") and run("pkg-config", "--exists", "glib-2.0", "gobject-2.0").returncode == 0:
+        profiles.append("gobject")
+    for profile in profiles:
+        args = (CFABRIC, f"--profile={profile}")
+        for options in ({}, {"CF_NO_OPT": "1"}):
+            expect(run(*args, source, env={**os.environ, **options}), code=42)
+        if profile == "gobject" and shutil.which("valac"):
+            reference = directory / "nullable_reference"
+            expect(run("valac", f"--profile={profile}", "-o", reference, source))
+            expect(run(reference), code=42)
+        if not hosted:
+            continue
+        bridge = fixture(directory, "nullable_bridge.c", """
+            #include <stdlib.h>
+            #ifdef POSIX_PROFILE
+            #include <stdbool.h>
+            typedef bool BoxBool;
+            #else
+            typedef int BoxBool;
+            #endif
+            int *roundtrip_box(const int *value, const BoxBool *enabled) {
+                if (!value || !enabled || !*enabled) return NULL;
+                int *result = malloc(sizeof(*result));
+                if (result) *result = *value + 1;
+                return result;
+            }
+        """)
+        object_file = directory / "nullable_bridge.o"
+        flags = ["-DPOSIX_PROFILE"] if profile == "posix" else []
+        expect(run("cc", *flags, "-c", "-o", object_file, bridge))
+        caller = fixture(directory, "nullable_caller.vala", """
+            extern int? roundtrip_box (int? value, bool? enabled);
+            int main () {
+                var invalid = roundtrip_box (41, null);
+                var valid = roundtrip_box (41, true);
+                return invalid == null && valid != null ? (int)valid : 1;
+            }
+        """)
+        exe = directory / "nullable_abi"
+        expect(run(*args, "-o", exe, caller, object_file))
+        expect(run(exe), code=42)
+
+
+def test_async(directory, hosted):
+    if not shutil.which("valac") or not shutil.which("pkg-config"):
+        return
+    if run("pkg-config", "--exists", "gio-2.0").returncode:
+        return
+    present = fixture(directory, "async_present", "input")
+    missing = directory / "async_missing"
+    source = fixture(directory, "async.vala", f"""
+        async int deferred_value () {{
+            GLib.Idle.add (deferred_value.callback);
+            yield;
+            GLib.Timeout.add (1, deferred_value.callback);
+            yield;
+            return 40;
+        }}
+        async int read_value (string path) throws GLib.Error {{
+            var file = GLib.File.new_for_path (path);
+            var stream = yield file.read_async ();
+            return stream != null ? 20 : 2;
+        }}
+        class AsyncReader : GLib.Object {{
+            public int adjustment = 2;
+            public async int total () {{
+                AsyncTrace.marker++;
+                try {{
+                    int sum = yield read_value ("{present}");
+                    for (int i = 0; i < 2; i++) {{
+                        int value = yield read_value ("{present}");
+                        sum += value;
+                    }}
+                    if (sum != 60) return 1;
+                    return yield read_value ("{missing}");
+                }} catch (GLib.IOError.NOT_FOUND error) {{
+                    int recovered = yield deferred_value ();
+                    return recovered + adjustment;
+                }} catch {{
+                    return 3;
+                }} finally {{
+                    AsyncTrace.marker++;
+                }}
+            }}
+        }}
+        class AsyncTrace {{
+            public static int marker = 0;
+        }}
+        int main () {{
+            var reader = new AsyncReader ();
+            int answer = 0;
+            reader.total.begin ((sender, result) => {{
+                var owner = (AsyncReader)sender;
+                answer = owner.total.end (result);
+            }});
+            if (answer != 0 || AsyncTrace.marker != 1) return 4;
+            while (answer == 0) GLib.MainContext.default ().iteration (true);
+            return AsyncTrace.marker == 2 ? answer : 5;
+        }}
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    for options in ({}, {"CF_NO_OPT": "1"}):
+        expect(run(*args, source, env={**os.environ, **options}), code=42)
+    reference = directory / "async_reference"
+    expect(run("valac", "--pkg", "gio-2.0", "-o", reference, source))
+    expect(run(reference), code=42)
+    if hosted:
+        exe = directory / "async_hosted"
+        expect(run(*args, "-o", exe, source))
+        expect(run(exe), code=42)
+        bridge = fixture(directory, "async_bridge.c", """
+            #include <gio/gio.h>
+            typedef struct { GMainLoop *loop; int result; } Computation;
+            extern void compute_async(int n, GAsyncReadyCallback callback, gpointer data);
+            extern int compute_finish(GAsyncResult *result, GError **error);
+            static void finished(GObject *source, GAsyncResult *result, gpointer data) {
+                Computation *computation = data;
+                GError *error = NULL;
+                computation->result = compute_finish(result, &error);
+                if (error) {
+                    computation->result = 1;
+                    g_error_free(error);
+                }
+                g_main_loop_quit(computation->loop);
+            }
+            int run_computation(void) {
+                Computation computation = {g_main_loop_new(NULL, FALSE), 0};
+                compute_async(41, finished, &computation);
+                if (computation.result == 0) g_main_loop_run(computation.loop);
+                else computation.result = 2;
+                g_main_loop_unref(computation.loop);
+                return computation.result;
+            }
+        """)
+        object_file = directory / "async_bridge.o"
+        flags = shlex.split(run("pkg-config", "--cflags", "gio-2.0").stdout)
+        expect(run("cc", *flags, "-c", "-o", object_file, bridge))
+        caller = fixture(directory, "async_caller.vala", """
+            extern int run_computation ();
+            async int compute_async (int input) throws GLib.Error { return input + 1; }
+            int main () { return run_computation (); }
+        """)
+        expect(run(*args, "-o", exe, caller, object_file))
+        expect(run(exe), code=42)
+
+    unassigned = fixture(directory, "async_unassigned.vala", """
+        async int leaf () { return 42; }
+        async int broken () {
+            int value;
+            int result = yield leaf ();
+            return value + result;
+        }
+        void main () {}
+    """)
+    rejected = run(*args, "--emit-only", unassigned)
+    assert rejected.returncode == 1 and "possibly unassigned" in rejected.stderr, rejected.stderr
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     if enabled.returncode and "disabled at build time" in enabled.stderr:
@@ -1829,6 +2029,8 @@ def main():
         test_source_semantics(directory, hosted)
         test_errors(directory, hosted)
         test_imported_dispatch(directory, hosted)
+        test_nullable_values(directory, hosted)
+        test_async(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"

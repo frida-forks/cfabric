@@ -75,7 +75,7 @@ static uint32_t close_group(const VToken *tokens, uint32_t pos, int close) {
 
 static bool binding_modifier(VToken token) {
     static const char *const modifiers[] = {"public", "private", "internal", "protected", "extern",
-        "abstract", "sealed", "virtual", "override", "static", "new", "inline"};
+        "abstract", "sealed", "virtual", "override", "static", "new", "inline", "async"};
     for (size_t i = 0; i < sizeof(modifiers) / sizeof(*modifiers); i++)
         if (vala_word(token, cf_str_cstr(modifiers[i]))) return true;
     return false;
@@ -93,7 +93,9 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
             if (vala_word(tokens[pos + 1], CF_STR_LIT("NoWrapper"))) decl.usable = false;
             pos = close_group(tokens, pos, ']');
         }
+        bool async = false;
         while (binding_modifier(tokens[pos])) {
+            async |= vala_word(tokens[pos], CF_STR_LIT("async"));
             decl.required |= vala_word(tokens[pos], CF_STR_LIT("abstract"));
             pos++;
         }
@@ -132,6 +134,10 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
                 for (uint32_t i = pos + 1; i < close; i++) {
                     if (tokens[i].kind == '<' || vala_word(tokens[i], CF_STR_LIT("owned")))
                         unsupported = true;
+                    if (async && ((tokens[i].kind == '[' && tokens[i + 1].kind == ']') ||
+                                  vala_word(tokens[i], CF_STR_LIT("ref")) ||
+                                  vala_word(tokens[i], CF_STR_LIT("out"))))
+                        unsupported = true;
                     if (i + 2 < close && vala_word(tokens[i], CF_STR_LIT("array_length_type")) &&
                         tokens[i + 1].kind == '=' && !cf_str_eq(tokens[i + 2].text, CF_STR_LIT("int")) &&
                         !cf_str_eq(tokens[i + 2].text, CF_STR_LIT("gint")))
@@ -144,10 +150,11 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
                 pos = close_group(tokens, pos, '}');
                 if (!initializer) break;
             } else if (token.kind == '[') {
+                if (async && tokens[pos + 1].kind == ']') unsupported = true;
                 pos = close_group(tokens, pos, ']');
             } else {
                 if (token.kind == '=') initializer = true;
-                if (vala_word(token, CF_STR_LIT("async")) || token.kind == '<') unsupported = true;
+                if (token.kind == '<') unsupported = true;
                 pos++;
             }
         }
@@ -155,6 +162,7 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         if (tokens[pos].kind == ';') pos++;
         if (decl.kind == B_OTHER && arguments && !initializer) decl.kind = B_METHOD;
         if (decl.kind == B_METHOD || decl.kind == B_DELEGATE) decl.usable &= !unsupported && !body;
+        if (async) decl.required = false;
         decl.end = pos;
         if (body && decl.kind >= B_NAMESPACE && decl.kind <= B_INTERFACE) decl.signature = body;
         int id = (int)index->count;

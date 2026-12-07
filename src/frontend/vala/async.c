@@ -1,0 +1,459 @@
+#include "vala.h"
+#include "pkgconfig/pkgconfig.h"
+#include <stdlib.h>
+
+enum {
+    ASYNC_STATE = 0, ASYNC_TICKET = 4, ASYNC_VALUE = 8,
+    ASYNC_ERROR = 16, ASYNC_WAITING = 24, ASYNC_PARAMS = 32,
+};
+
+static VExpr pointer(uint16_t wire) { return vala_value(VP(TY_VOID), wire); }
+
+static VExpr native(VParser *p, const char *name, VType type, VExpr *args, uint8_t count) {
+    VBinding binding = {.path = name, .symbol = name, .result = type, .count = count,
+                        .flags = V_BIND_GOBJECT};
+    for (uint8_t i = 0; i < count; i++) binding.params[i] = args[i].type;
+    return vala_call_binding(p, &binding, args, count);
+}
+
+static VExpr frame_value(VType type, uint16_t frame, uint32_t offset) {
+    return (VExpr){.type = type, .place = V_MEMORY, .wire = frame, .offset = (int32_t)offset,
+                   .managed_string = vala_owns_string(type)};
+}
+
+static bool async_owns(VParser *p, VType type) {
+    return vala_owns_string(type) || vala_owns_class(p, type) || vala_owns_value_box(type);
+}
+
+static bool async_type(VParser *p, VType type) {
+    return !type.array && !vala_is_delegate(type) && !vala_is_struct(p, type);
+}
+
+static void core_signature(uint16_t id, const char *symbol, CType result, const CType *types,
+                           uint8_t count, bool private) {
+    IPCore *core = &g_cf.cores[id];
+    if (symbol != core->name) strcpy(core->name, symbol);
+    core->is_static = private;
+    core->ret_type = result;
+    core->num_params = count;
+    core->param_offset = cf_reserve_param_types(count);
+    memcpy(g_cf.param_types + core->param_offset, types, count * sizeof(*types));
+}
+
+void vala_define_async(VParser *p, VFunction *fn, const CType *types, uint8_t count,
+                       const char *symbol, CfStr finish_name) {
+    if (vala_posix_profile() || !cf_pkg_config_has(g_cf.packages, "gio-2.0"))
+        cf_die(vala_line(p), "Vala: async requires the GObject profile and --pkg gio-2.0");
+    if (fn->variadic || fn->receiver_last || fn->modifies_receiver || !async_type(p, fn->result))
+        cf_die(vala_line(p), "Vala: unsupported async signature");
+    for (uint8_t i = 0; i < fn->count; i++) {
+        const VParam *param = &p->unit->params[fn->params + i];
+        if (param->mode != V_IN || !async_type(p, param->type) ||
+            (!fn->external && param->type.unowned &&
+             (vala_is_class(p, param->type) || param->type.base == V_STRING || param->type.boxed_value)))
+            cf_die(vala_line(p), "Vala: unsupported async parameter");
+    }
+    const CType pointer_type = vala_abi_type(VP(TY_VOID));
+    const CType void_type = vala_abi_type(VT(TY_VOID));
+    const CType error_type = {.base = TY_VOID, .ptr_depth = 2};
+    CType begin[MAX_CALL_ARGS];
+    uint8_t input = count - (fn->error_count != 0);
+    if (input > MAX_CALL_ARGS - 2) cf_die(vala_line(p), "Vala: too many async parameters");
+    memcpy(begin, types, input * sizeof(*types));
+    begin[input++] = pointer_type;
+    begin[input++] = pointer_type;
+    CType finish[] = {pointer_type, pointer_type, error_type};
+    uint8_t outputs = 1 + fn->receiver + (fn->error_count != 0);
+    if (outputs == 2 && fn->error_count) finish[1] = error_type;
+    char name[CF_IDENT_SIZE];
+    if (finish_name.len) {
+        vala_symbol(p, name, finish_name);
+    } else {
+        size_t length = strlen(symbol);
+        if (length >= 6 && !strcmp(symbol + length - 6, "_async")) length -= 6;
+        int written = snprintf(name, sizeof(name), "%.*s_finish", (int)length, symbol);
+        if (written < 0 || (size_t)written >= sizeof(name))
+            cf_die(vala_line(p), "Vala: async finish symbol is too long");
+    }
+    if (fn->external) {
+        fn->core = (uint16_t)vala_extern(p, symbol, void_type, begin, input, false);
+        fn->async_finish = (uint16_t)vala_extern(p, name, vala_abi_type(fn->result), finish, outputs, false);
+    } else {
+        bool private = g_cf.cores[fn->core].is_static;
+        core_signature(fn->core, symbol, void_type, begin, input, private);
+        fn->async_finish = vala_native_core(p, "async_finish", 0);
+        core_signature(fn->async_finish, name, vala_abi_type(fn->result), finish, outputs, private);
+        fn->async_resume = vala_native_core(p, "async_resume", 3);
+        fn->async_continue = V_NONE;
+    }
+}
+
+VExpr vala_async_local(VParser *p, VType type) {
+    if (!async_type(p, type)) cf_die(vala_line(p), "Vala: async locals cannot be aggregates or delegates");
+    uint32_t align = vala_align(p, type), size = vala_size(p, type);
+    uint32_t offset = (p->async->size + align - 1) & ~(align - 1);
+    if (offset > INT32_MAX - size) cf_die(vala_line(p), "Vala: async frame is too large");
+    p->async->size = offset + size;
+    return frame_value(type, p->async->frame, offset);
+}
+
+static VExpr task_frame(VParser *p, uint16_t task) {
+    return native(p, "g_task_get_task_data", VP(TY_VOID), (VExpr[]){pointer(task)}, 1);
+}
+
+static VExpr finish_value(VParser *p, uint16_t address) {
+    return frame_value(p->function->result, address, ASYNC_VALUE);
+}
+
+void vala_async_enter(VParser *p, VAsyncState *state) {
+    p->async = state;
+    state->source = vala_read_parameter(p, VP(TY_VOID));
+    state->result = vala_read_parameter(p, VP(TY_VOID));
+    state->task = vala_read_parameter(p, VP(TY_VOID));
+    state->frame = task_frame(p, state->task).wire;
+    state->size = ASYNC_PARAMS;
+    p->self = V_NONE;
+    p->result = V_NONE;
+    p->error_out = V_NONE;
+    if (p->function->receiver) {
+        if (!p->unit->records[p->function->record].gobject)
+            cf_die(vala_line(p), "Vala: async instance methods require a GObject receiver");
+        p->self = native(p, "g_task_get_source_object", VP(TY_VOID),
+                         (VExpr[]){pointer(state->task)}, 1).wire;
+    }
+    if (p->function->error_count)
+        p->error_out = vala_node(p, OP_ADD_IMM, FLAG_PURE, 0, state->frame, V_NONE, V_NONE, ASYNC_ERROR);
+    state->dispatcher = cf_new_label(vala_line(p));
+    state->first = cf_new_label(vala_line(p));
+    /* Keep the straight-line source control flow until definite assignment has run. */
+    state->dispatch_node = vala_node(p, OP_NOP, 0, 0, V_NONE, V_NONE, V_NONE, state->dispatcher);
+    vala_branch(p, OP_LABEL, V_NONE, state->first);
+}
+
+static void emit_begin(VParser *p, const VFunction *fn, uint32_t size) {
+    IPCore *core = p->core = &g_cf.cores[fn->core];
+    core->start_node = g_cf.node_count;
+    uint16_t self = fn->receiver ? vala_read_parameter(p, VP(TY_VOID)) : V_NONE;
+    VExpr args[MAX_CALL_ARGS];
+    for (uint8_t i = 0; i < fn->count; i++) {
+        VType type = p->unit->params[fn->params + i].type;
+        args[i] = vala_value(type, vala_read_parameter(p, type));
+    }
+    uint16_t callback = vala_read_parameter(p, VP(TY_VOID));
+    uint16_t data = vala_read_parameter(p, VP(TY_VOID));
+    VExpr nil = pointer(vala_int(p, 0));
+    VExpr source = self == V_NONE ? nil : pointer(self);
+    VExpr task = native(p, "g_task_new", VP(TY_VOID),
+                        (VExpr[]){source, nil, pointer(callback), pointer(data)}, 4);
+    VExpr tag = pointer(vala_core_pointer(p, fn->core));
+    native(p, "g_task_set_source_tag", VT(TY_VOID), (VExpr[]){task, tag}, 2);
+
+    VAsyncState *state = p->async;
+    state->frame = vala_allocate(p, size);
+    state->size = ASYNC_PARAMS;
+    for (uint8_t i = 0; i < fn->count; i++) {
+        VExpr target = vala_async_local(p, args[i].type);
+        vala_assign(p, target, args[i], true);
+    }
+    uint16_t destroy = vala_native_core(p, "async_frame_destroy", 1);
+    native(p, "g_task_set_task_data", VT(TY_VOID),
+           (VExpr[]){task, pointer(state->frame), pointer(vala_core_pointer(p, destroy))}, 3);
+    vala_call_abi(p, OP_CORE_CALL, fn->async_resume, VT(TY_VOID), (VExpr[]){source, nil, task}, 3, 3);
+    vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+    core->end_node = g_cf.node_count;
+
+    core = p->core = &g_cf.cores[destroy];
+    core->start_node = g_cf.node_count;
+    uint16_t frame = vala_read_parameter(p, VP(TY_VOID));
+    if (async_owns(p, fn->result)) {
+        VExpr result = finish_value(p, frame);
+        result.owned_reference = true;
+        vala_discard(p, result);
+    }
+    vala_free(p, frame);
+    vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+    core->end_node = g_cf.node_count;
+}
+
+static void emit_finish(VParser *p, const VFunction *fn) {
+    IPCore *core = p->core = &g_cf.cores[fn->async_finish];
+    core->start_node = g_cf.node_count;
+    VExpr source = pointer(fn->receiver ? vala_read_parameter(p, VP(TY_VOID)) : vala_int(p, 0));
+    VExpr task = pointer(vala_read_parameter(p, VP(TY_VOID)));
+    VType error_type = {.base = TY_VOID, .stars = 2};
+    VExpr error = vala_value(error_type, fn->error_count ? vala_read_parameter(p, error_type) : vala_int(p, 0));
+    VExpr valid = native(p, "g_task_is_valid", VT(TY_I32), (VExpr[]){task, source}, 2);
+    vala_abort_unless(p, valid.wire);
+    VExpr tag = pointer(vala_core_pointer(p, fn->core));
+    VExpr tagged = native(p, "g_async_result_is_tagged", VT(TY_I32), (VExpr[]){task, tag}, 2);
+    vala_abort_unless(p, tagged.wire);
+    VExpr ok = native(p, "g_task_propagate_boolean", VT(TY_I32), (VExpr[]){task, error}, 2);
+    VType type = fn->result;
+    uint8_t flags = vala_flags(type);
+    if (!vala_types_equal(type, VT(TY_VOID))) {
+        uint32_t success = cf_new_label(vala_line(p));
+        vala_branch(p, OP_BRNZ, ok.wire, success);
+        uint16_t zero = flags ? vala_convert(p, vala_value(VT(TY_I32), vala_int(p, 0)), type, true).wire :
+                                vala_int(p, 0);
+        vala_node(p, OP_RET, flags, 0, zero, V_NONE, V_NONE, 0);
+        vala_branch(p, OP_LABEL, V_NONE, success);
+        VExpr storage = finish_value(p, task_frame(p, task.wire).wire);
+        VExpr value = vala_rvalue(p, storage);
+        if (async_owns(p, type)) vala_assign(p, storage, vala_value(type, vala_int(p, 0)), true);
+        vala_node(p, OP_RET, flags, 0, value.wire, V_NONE, V_NONE, 0);
+    } else {
+        vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+    }
+    core->end_node = g_cf.node_count;
+}
+
+static void emit_source_callback(VParser *p, const VFunction *fn) {
+    IPCore *core = p->core = &g_cf.cores[fn->async_continue];
+    core->start_node = g_cf.node_count;
+    uint16_t data = vala_read_parameter(p, VP(TY_VOID));
+    VExpr task = pointer(vala_load_pointer(p, data, 0));
+    VType ticket_type = VT(TY_U32);
+    uint16_t ticket = vala_rvalue(p, frame_value(ticket_type, data, cf_ptr_size())).wire;
+    VExpr waiting = frame_value(ticket_type, task_frame(p, task.wire).wire, ASYNC_WAITING);
+    uint16_t match = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, ticket,
+                               vala_rvalue(p, waiting).wire, V_NONE, 0);
+    uint32_t done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, match, done);
+    vala_assign(p, waiting, vala_value(ticket_type, vala_int(p, 0)), true);
+    VExpr nil = pointer(vala_int(p, 0));
+    vala_call_abi(p, OP_CORE_CALL, fn->async_resume, VT(TY_VOID), (VExpr[]){nil, nil, task}, 3, 3);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    vala_node(p, OP_RET, 0, 0, vala_int(p, 0), V_NONE, V_NONE, 0);
+    core->end_node = g_cf.node_count;
+}
+
+void vala_async_leave(VParser *p) {
+    VAsyncState *state = p->async;
+    IPCore *core = p->core;
+    g_cf.nodes[state->dispatch_node].op = OP_JMP;
+    for (size_t i = 0; i < state->count; i++)
+        g_cf.nodes[state->points[i].suspend].op = OP_RET;
+    vala_branch(p, OP_LABEL, V_NONE, state->dispatcher);
+    VExpr current = vala_rvalue(p, frame_value(VT(TY_U32), state->frame, ASYNC_STATE));
+    vala_branch(p, OP_BRZ, current.wire, state->first);
+    for (size_t i = 0; i < state->count; i++) {
+        uint16_t equal = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, current.wire,
+                                   vala_int(p, (int64_t)i + 1), V_NONE, 0);
+        vala_branch(p, OP_BRNZ, equal, state->points[i].label);
+    }
+    vala_abort_unless(p, vala_int(p, 0));
+    vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+    core->end_node = g_cf.node_count;
+    free(state->points);
+    emit_begin(p, p->function, state->size);
+    emit_finish(p, p->function);
+    if (p->function->async_continue != V_NONE) emit_source_callback(p, p->function);
+    p->async = NULL;
+}
+
+void vala_async_complete(VParser *p, VExpr value) {
+    VAsyncState *state = p->async;
+    VExpr task = pointer(state->task);
+    uint32_t ok = cf_new_label(vala_line(p)), done = cf_new_label(vala_line(p));
+    if (p->function->error_count) {
+        uint16_t error = vala_load_pointer(p, state->frame, ASYNC_ERROR);
+        vala_branch(p, OP_BRZ, error, ok);
+        vala_store_pointer(p, state->frame, ASYNC_ERROR, vala_int(p, 0));
+        native(p, "g_task_return_error", VT(TY_VOID), (VExpr[]){task, pointer(error)}, 2);
+        vala_branch(p, OP_JMP, V_NONE, done);
+        vala_branch(p, OP_LABEL, V_NONE, ok);
+    }
+    if (!vala_types_equal(value.type, VT(TY_VOID)))
+        vala_assign(p, finish_value(p, state->frame), value, true);
+    native(p, "g_task_return_boolean", VT(TY_VOID),
+           (VExpr[]){task, vala_value(VT(TY_I32), vala_int(p, 1))}, 2);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    native(p, "g_object_unref", VT(TY_VOID), &task, 1);
+    vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+}
+
+VType vala_async_callback_type(VParser *p) {
+    VUnit *u = p->unit;
+    if (u->async_delegate != V_NONE) return VT(V_DELEGATE_BASE + u->async_delegate);
+    if (u->delegate_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many delegate types");
+    u->async_delegate = u->delegate_count++;
+    u->delegates[u->async_delegate] = (VDelegate){.name = CF_STR_LIT("<async callback>"), .result = VT(TY_VOID),
+                                               .params = (uint32_t)u->param_count, .count = 2};
+    u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), u->param_count + 2);
+    const CfStr names[] = {CF_STR_LIT("Object"), CF_STR_LIT("AsyncResult")};
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
+        int record = vala_find_record(p, CF_STR_LIT("GLib"), names[i]);
+        VType type = record < 0 ? VP(TY_VOID) : VT(TY_STRUCT_BASE + record);
+        type.unowned = true;
+        u->params[u->param_count++] = (VParam){.type = type};
+    }
+    return VT(V_DELEGATE_BASE + u->async_delegate);
+}
+
+static uint16_t callback_data(VParser *p, VExpr callback) {
+    if (p->unit->async_callback == V_NONE) p->unit->async_callback = vala_native_core(p, "async_ready", 3);
+    uint16_t context = vala_allocate(p, 2 * cf_ptr_size());
+    callback = vala_own(p, callback);
+    vala_store_pointer(p, context, 0, callback.wire);
+    vala_store_pointer(p, context, cf_ptr_size(), callback.length == V_NONE ? vala_int(p, 0) : callback.length);
+    return context;
+}
+
+void vala_emit_async_callback(VParser *p) {
+    if (p->unit->async_source_destroy != V_NONE) {
+        IPCore *core = p->core = &g_cf.cores[p->unit->async_source_destroy];
+        core->start_node = g_cf.node_count;
+        uint16_t data = vala_read_parameter(p, VP(TY_VOID));
+        VExpr task = pointer(vala_load_pointer(p, data, 0));
+        native(p, "g_object_unref", VT(TY_VOID), &task, 1);
+        vala_free(p, data);
+        vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+        core->end_node = g_cf.node_count;
+    }
+    uint16_t id = p->unit->async_callback;
+    if (id == V_NONE) return;
+    IPCore *core = p->core = &g_cf.cores[id];
+    core->start_node = g_cf.node_count;
+    VExpr args[] = {pointer(vala_read_parameter(p, VP(TY_VOID))), pointer(vala_read_parameter(p, VP(TY_VOID)))};
+    uint16_t context = vala_read_parameter(p, VP(TY_VOID));
+    VExpr callback = vala_value(vala_async_callback_type(p), vala_load_pointer(p, context, 0));
+    callback.length = vala_load_pointer(p, context, cf_ptr_size());
+    callback.owned_reference = true;
+    const VDelegate *delegate = &p->unit->delegates[callback.type.base - V_DELEGATE_BASE];
+    for (uint8_t i = 0; i < 2; i++) args[i].type = p->unit->params[delegate->params + i].type;
+    vala_call_delegate(p, callback, args, 2);
+    vala_free(p, context);
+    vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+    core->end_node = g_cf.node_count;
+}
+
+VExpr vala_async_end(VParser *p, const VFunction *fn, VExpr receiver, VExpr result) {
+    VFunction finish = *fn;
+    finish.async = false;
+    finish.count = 1;
+    finish.core = fn->async_finish;
+    finish.params = (uint32_t)p->unit->param_count;
+    VType type = VP(TY_VOID);
+    p->unit->params = vala_grow(p->unit->params, &p->unit->param_capacity,
+                                sizeof(*p->unit->params), finish.params + 1);
+    p->unit->params[p->unit->param_count++] = (VParam){.type = type};
+    result = vala_rvalue(p, result);
+    if (!vala_is_pointer(result.type) || result.argument_mode != V_IN)
+        cf_die(vala_line(p), "Vala: async finish requires a result object");
+    VExpr argument = pointer(result.wire);
+    VTemporary temporary = {p->temporaries, &result};
+    if (result.owned_reference) p->temporaries = &temporary;
+    VExpr value = vala_call_function(p, &finish, receiver, &argument, 1);
+    if (fn->external && vala_owns_string(value.type)) value.owned_reference = true;
+    p->temporaries = temporary.parent;
+    vala_discard(p, result);
+    return value;
+}
+
+static void set_resume_state(VParser *p) {
+    VAsyncState *state = p->async;
+    vala_assign(p, frame_value(VT(TY_U32), state->frame, ASYNC_STATE),
+                vala_value(VT(TY_U32), vala_int(p, (int64_t)state->count + 1)), true);
+}
+
+static void emit_suspend(VParser *p) {
+    VAsyncState *state = p->async;
+    state->points = vala_grow(state->points, &state->capacity, sizeof(*state->points), state->count + 1);
+    uint32_t resume = cf_new_label(vala_line(p));
+    uint16_t suspend = vala_node(p, OP_NOP, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+    state->points[state->count++] = (VResumePoint){.label = resume, .suspend = suspend};
+    vala_branch(p, OP_LABEL, V_NONE, resume);
+}
+
+VExpr vala_async_source(VParser *p, bool timeout, VExpr interval, VExpr priority) {
+    VFunction *fn = p->function;
+    if (fn->async_continue == V_NONE) {
+        fn->async_continue = vala_native_core(p, "async_continue", 1);
+        g_cf.cores[fn->async_continue].ret_type = vala_abi_type(VT(TY_I32));
+    }
+    VExpr task = native(p, "g_object_ref", VP(TY_VOID), (VExpr[]){pointer(p->async->task)}, 1);
+    uint16_t data = vala_allocate(p, cf_ptr_size() + 4);
+    vala_store_pointer(p, data, 0, task.wire);
+    VType type = VT(TY_U32);
+    VExpr ticket = frame_value(type, p->async->frame, ASYNC_TICKET);
+    uint16_t next = vala_op(p, OP_ADD, vala_rvalue(p, ticket).wire, vala_int(p, 1));
+    VExpr value = vala_convert(p, vala_value(VT(TY_U64), next), type, false);
+    vala_abort_unless(p, value.wire);
+    vala_assign(p, ticket, value, true);
+    vala_assign(p, frame_value(type, data, cf_ptr_size()), value, true);
+
+    if (p->unit->async_source_destroy == V_NONE)
+        p->unit->async_source_destroy = vala_native_core(p, "async_source_destroy", 1);
+    VExpr args[5] = {priority};
+    uint8_t count = 1;
+    if (timeout) args[count++] = interval;
+    args[count++] = pointer(vala_core_pointer(p, fn->async_continue));
+    args[count++] = pointer(data);
+    args[count++] = pointer(vala_core_pointer(p, p->unit->async_source_destroy));
+    return native(p, timeout ? "g_timeout_add_full" : "g_idle_add_full", VT(TY_U32), args, count);
+}
+
+void vala_async_pause(VParser *p) {
+    if (!p->async || p->inside_finally || p->no_suspend)
+        cf_die(vala_line(p), "Vala: yield is unavailable outside a suspendable async statement");
+    set_resume_state(p);
+    VType type = VT(TY_U32);
+    VExpr ticket = vala_rvalue(p, frame_value(type, p->async->frame, ASYNC_TICKET));
+    vala_assign(p, frame_value(type, p->async->frame, ASYNC_WAITING), ticket, true);
+    emit_suspend(p);
+}
+
+VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *args, uint8_t count,
+                      VExpr callback, bool wait) {
+    for (; count < fn->count; count++) {
+        const VParam *param = &p->unit->params[fn->params + count];
+        if (!param->initializer) break;
+        VExpr previous[MAX_CALL_ARGS];
+        for (uint8_t i = 0; i < count; i++) {
+            previous[i] = args[i];
+            previous[i].owned_reference = false;
+        }
+        args[count] = vala_call_function(p, &p->unit->functions[param->default_function],
+                                         vala_value(VT(TY_VOID), V_NONE), previous, count);
+    }
+    if (count != fn->count)
+        cf_die(vala_line(p), "Vala: wrong number of async arguments to '%.*s'", CF_STR_FMT(fn->name));
+    VExpr lowered[MAX_CALL_ARGS];
+    uint8_t used = 0;
+    receiver = vala_rvalue(p, receiver);
+    if (fn->receiver) lowered[used++] = pointer(receiver.wire);
+    for (uint8_t i = 0; i < count; i++) {
+        const VParam *param = &p->unit->params[fn->params + i];
+        if (args[i].argument_mode != V_IN) cf_die(vala_line(p), "Vala: async arguments are passed by value");
+        VExpr borrowed = args[i];
+        borrowed.owned_reference = false;
+        VType type = param->type;
+        if (type.boxed_value && !borrowed.type.boxed_value) type.unowned = false;
+        lowered[used++] = vala_convert(p, borrowed, type, false);
+    }
+
+    VAsyncState *state = p->async;
+    uint16_t ready = vala_int(p, 0), data = ready;
+    if (wait) {
+        set_resume_state(p);
+        ready = vala_core_pointer(p, p->function->async_resume);
+        data = state->task;
+    } else if (callback.type.base != V_NULL) {
+        data = callback_data(p, callback);
+        ready = vala_core_pointer(p, p->unit->async_callback);
+    }
+    lowered[used++] = pointer(ready);
+    lowered[used++] = pointer(data);
+    vala_call_abi(p, fn->external ? OP_EXTERN_CALL : OP_CORE_CALL, fn->core, VT(TY_VOID), lowered, used, used);
+    for (uint8_t i = 0; i < count; i++) {
+        vala_discard(p, lowered[i + fn->receiver]);
+        vala_discard(p, args[i]);
+    }
+    if (fn->receiver) vala_discard(p, receiver);
+    if (!wait) return vala_value(VT(TY_VOID), V_NONE);
+
+    emit_suspend(p);
+    VExpr source = fn->receiver ? vala_value(VT(TY_STRUCT_BASE + fn->record), state->source) :
+                                 vala_value(VT(TY_VOID), V_NONE);
+    return vala_async_end(p, fn, source, pointer(state->result));
+}

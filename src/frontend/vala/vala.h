@@ -32,7 +32,7 @@ enum { V_STRING = TY_ARM_VA_LIST + 1, V_NULL, V_DELEGATE_BASE, V_GTYPE = V_DELEG
 typedef struct {
     uint16_t base;
     uint8_t stars;
-    bool array : 1, unowned : 1, nullable : 1;
+    bool array : 1, unowned : 1, nullable : 1, boxed_value : 1;
     uint8_t enum_kind;
 } VType;
 
@@ -127,12 +127,14 @@ typedef struct {
     CfStr native_member, native_header;
     uint16_t record, core, virtual_slot, interface_implementation, interface_thunk;
     uint16_t constructor_target, accessor_origin, contract_core, dispatch_origin;
+    uint16_t async_finish, async_resume, async_continue;
     uint8_t count;
     uint16_t capture_count;
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
     bool closure_context, modifies_receiver, protected, virtual_decl, abstract, override;
     bool property_accessor, setter, automatic_accessor, class_constructor;
     bool native_virtual, native_required, native_slot_needed;
+    bool async;
 } VFunction;
 
 typedef struct {
@@ -170,7 +172,7 @@ typedef struct {
 
 typedef struct {
     CfStr cname, cprefix, lower_case_cprefix, type_id, quark_function;
-    CfStr c_header, c_class, vfunc_name;
+    CfStr c_header, c_class, vfunc_name, finish_name;
     CfStr ref_function, unref_function, dup_function, free_function;
     double length_pos;
     bool compact, opaque, no_length, length_pos_set, receiver_last, ref_function_void, no_target, flags;
@@ -282,6 +284,7 @@ typedef struct {
     size_t closure_count, closure_capacity;
     VNativeSignal *native_signals;
     size_t native_signal_count, native_signal_capacity;
+    uint16_t async_callback, async_delegate, async_source_destroy;
 } VUnit;
 
 enum VPlace { V_VALUE, V_SLOT, V_MEMORY, V_SUBSCRIPT, V_PROPERTY };
@@ -319,6 +322,18 @@ struct VLocal {
 
 typedef struct VTry VTry;
 
+typedef struct {
+    uint32_t label;
+    uint16_t suspend;
+} VResumePoint;
+
+typedef struct {
+    VResumePoint *points;
+    size_t count, capacity;
+    uint32_t size, dispatcher, first;
+    uint16_t task, result, source, frame, dispatch_node;
+} VAsyncState;
+
 typedef struct VLoop {
     const struct VLoop *parent;
     const VTry *error_scope;
@@ -343,6 +358,9 @@ typedef struct {
     const VLoop *loop;
     const VTry *error_scope, *finally_boundary;
     uint16_t error_out;
+    VAsyncState *async;
+    uint32_t yield_at;
+    bool yielding, no_suspend;
     const struct VTemporary *temporaries;
     bool inside_finally, constructor_object;
     const VExpr *contract_result;
@@ -462,6 +480,19 @@ uint16_t vala_call_abi(VParser *p, uint8_t op, int id, VType result,
 void vala_prepare_gtypes(VParser *p);
 void vala_emit_gtypes(VParser *p);
 void vala_notify_property(VParser *p, const VFunction *setter);
+void vala_define_async(VParser *p, VFunction *fn, const CType *types, uint8_t abi_count,
+                       const char *symbol, CfStr finish_name);
+void vala_async_enter(VParser *p, VAsyncState *state);
+void vala_async_leave(VParser *p);
+void vala_async_complete(VParser *p, VExpr value);
+VExpr vala_async_local(VParser *p, VType type);
+VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *args, uint8_t count,
+                      VExpr callback, bool wait);
+VExpr vala_async_end(VParser *p, const VFunction *fn, VExpr receiver, VExpr result);
+VExpr vala_async_source(VParser *p, bool timeout, VExpr interval, VExpr priority);
+void vala_async_pause(VParser *p);
+VType vala_async_callback_type(VParser *p);
+void vala_emit_async_callback(VParser *p);
 VExpr vala_new_gobject(VParser *p, VType type);
 VExpr vala_new_gobject_with(VParser *p, VType type, uint16_t gtype, VObjectArgument *properties, uint8_t count);
 VExpr vala_new_fundamental(VParser *p, VType type);
@@ -585,7 +616,14 @@ static inline bool vala_is_delegate(VType type) {
            !type.array && !type.stars;
 }
 static inline bool vala_is_enum(VType type) {
-    return type.enum_kind && !type.stars && !type.array;
+    return type.enum_kind && !type.stars && !type.array && !type.boxed_value;
+}
+static inline bool vala_owns_value_box(VType type) {
+    return type.boxed_value && !type.stars && !type.array && !type.unowned;
+}
+static inline VType vala_box_contents(VType type) {
+    type.boxed_value = type.nullable = type.unowned = false;
+    return type;
 }
 static inline CfStr vala_parent_namespace(CfStr name) {
     size_t i = name.len;
