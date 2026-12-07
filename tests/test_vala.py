@@ -2664,6 +2664,78 @@ def test_foreach_protocol(directory, hosted):
     expect(run(executable), code=42)
 
 
+def test_class_fields(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
+        return
+    fields = fixture(directory, "class_fields.vala", """
+        class ClassSeed : GLib.Object {
+            public static int class_count;
+            protected class int value = 2;
+            private class int extra = 1;
+            public virtual int reading () { return value + extra; }
+            public void increase () { this.value++; }
+            class construct {
+                class_count++;
+                value = 5;
+            }
+        }
+        class ClassChild : ClassSeed {
+            private class int bonus = 4;
+            class construct { value += 5; }
+            public override int reading () { return base.reading () + bonus; }
+        }
+        class ClassGrandchild : ClassChild {
+            public virtual int more () { return reading (); }
+        }
+        class FundamentalClass {
+            private class int fundamental;
+            class construct { fundamental = 5; }
+            public int reading () { return fundamental; }
+        }
+        int main () {
+            var seed = new ClassSeed ();
+            ClassSeed child = new ClassChild ();
+            var grandchild = new ClassGrandchild ();
+            child.increase ();
+            var another = new ClassChild ();
+            var fundamental = new FundamentalClass ();
+            if (seed.reading () != 3 || child.reading () != 16 || another.reading () != 16 ||
+                grandchild.more () != 15 || ClassSeed.class_count != 3) return 1;
+            return child.reading () + another.reading () + seed.reading () +
+                   fundamental.reading () + 2;
+        }
+    """)
+    managed = fixture(directory, "class_field_ownership.vala", """
+        class ClassState : GLib.Object {
+            public class string greeting = "base";
+            public class GLib.Object item = new GLib.Object ();
+            public string say () { return greeting; }
+        }
+        class ClassDerivedState : ClassState {
+            class construct { greeting = "child"; item = new GLib.Object (); }
+        }
+        int main () {
+            var first = new ClassState ();
+            var second = new ClassDerivedState ();
+            return first.say () == "base" && second.say () == "child" &&
+                   first.item != second.item ? 42 : 1;
+        }
+    """)
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    for source in (fields, managed):
+        expect(run(CFABRIC, source, env=env), code=42)
+        if hosted:
+            executable = directory / "class_fields"
+            expect(run(CFABRIC, "-o", executable, source))
+            expect(run(executable, env=env), code=42)
+    valac = shutil.which("valac")
+    if valac:
+        executable = directory / "reference_class_fields"
+        expect(run(valac, "--directory", directory, "-o", executable, fields, cwd=directory))
+        expect(run(executable, env=env), code=42)
+
+
 def test_cli_help(enabled):
     general = run(CFABRIC, "--help")
     expect(general)
@@ -2776,6 +2848,7 @@ def main():
         test_native_callbacks(directory, hosted)
         test_managed_aggregates(directory, hosted)
         test_foreach_protocol(directory, hosted)
+        test_class_fields(directory, hosted)
         test_public_api(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)

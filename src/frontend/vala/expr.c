@@ -815,10 +815,12 @@ static VExpr primary(VParser *p) {
     }
     for (uint16_t owner = p->record; owner != V_NO_RECORD; owner = vala_enclosing_record(p, owner)) {
         VField *field = vala_field(p, owner, name);
-        if (field && (field->static_member || (owner == p->record && p->self != V_NONE))) {
+        bool class_access = field && field->class_member && p->class_context && owner == p->record;
+        if (field && (field->static_member || class_access || (owner == p->record && p->self != V_NONE))) {
             if (!field->property && !vala_can_access(p, field->record, field->private, field->protected))
                 cf_die(token.line, "Vala: field '%.*s' is inaccessible", CF_STR_FMT(name));
             vala_require_runtime(p);
+            if (class_access) return vala_class_storage(p, field, p->class_self);
             return vala_member(p, field, p->self);
         }
     }

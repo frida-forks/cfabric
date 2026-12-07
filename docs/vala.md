@@ -269,6 +269,12 @@ Static fields and properties use shared class storage and can be accessed by
 type name. Constant initializers are available immediately. Runtime
 initializers and `static construct` run once when the class is initialized.
 Static members support locking in the GObject profile.
+
+`class` fields in the GObject profile belong to the runtime class of the
+receiver. A subclass starts with its parent's class state and can change
+its own copy in a `class construct` block. GType runs each applicable
+class construction block when initializing a class, including when a
+subclass initializes for the first time.
 Classes and interfaces can contain nested classes, interfaces, structs, enums,
 and delegates. Use `Outer.Inner` to qualify a nested type outside its scope.
 Declarations can refer to nested types defined later in the enclosing type.

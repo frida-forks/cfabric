@@ -149,7 +149,7 @@ static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
     p->self = p->result = V_NONE;
     p->error_scope = p->finally_boundary = NULL;
     p->temporaries = NULL;
-    p->inside_finally = p->constructor_object = false;
+    p->inside_finally = p->constructor_object = p->class_context = false;
     VFunction wrapper = {.result = fn->result, .errors = fn->errors, .error_count = fn->error_count};
     p->function = &wrapper;
     VExpr args[MAX_CALL_ARGS];

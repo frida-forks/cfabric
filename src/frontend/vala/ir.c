@@ -382,6 +382,7 @@ uint16_t vala_bool(VParser *p, VExpr value) {
 }
 
 VExpr vala_field_storage(VParser *p, const VField *field, uint16_t receiver) {
+    if (field->class_member) return vala_class_storage(p, field, vala_load_pointer(p, receiver, 0));
     if (field->static_member) {
         receiver = vala_global_address(p, field->global_offset);
     } else if (field->record != V_NO_RECORD) {
@@ -1552,7 +1553,7 @@ void vala_cleanup_fields(VParser *p, uint16_t record_id, uint16_t address) {
     }
     for (uint32_t i = 0; i < record->field_count; i++) {
         VField *field = &p->unit->fields[record->first_field + i];
-        if (field->static_member) continue;
+        if (field->static_member || field->class_member) continue;
         if (field->locked && (record->gobject || record->fundamental))
             vala_mutex_call(p, vala_field_mutex(p, field, address), "g_rec_mutex_clear");
         if (!field->storage) continue;

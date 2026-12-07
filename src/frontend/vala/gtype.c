@@ -188,6 +188,8 @@ void vala_prepare_gtypes(VParser *p) {
         record->type_cache = vala_global_storage(p, "type_cache", word_size, false);
         record->class_init = vala_native_core(p, "class_init", 2);
         if (record->interface) continue;
+        if (record->class_construct_block || record->class_private_size)
+            record->base_init = vala_native_core(p, "base_init", 1) + 1;
         if (record->gobject) prepare_properties(p, record);
         if (record->fundamental) prepare_fundamental_helpers(p);
         for (uint16_t i = 0; i < record->interface_count; i++)
@@ -223,6 +225,13 @@ uint16_t vala_native_field_address(VParser *p, const VRecord *record, uint16_t r
     return vala_op(p, OP_ADD, receiver, offset);
 }
 
+VExpr vala_class_storage(VParser *p, const VField *field, uint16_t klass) {
+    VExpr type = vala_typeof(p, VT(TY_STRUCT_BASE + field->record));
+    VExpr data = native(p, "g_type_class_get_private", VP(TY_VOID), (VExpr[]){pointer(klass), type}, 2);
+    return (VExpr){.type = field->type, .place = V_MEMORY, .wire = data.wire, .length = V_NONE,
+                   .offset = (int32_t)field->offset, .managed_string = field->managed_string};
+}
+
 uint16_t vala_gobject_instance_address(VParser *p, const VRecord *record, uint16_t receiver) {
     uint16_t prefix = vala_load_pointer(p, vala_global_address(p, record->instance_base_size), 0);
     return vala_op(p, OP_ADD, receiver, prefix);
@@ -253,14 +262,36 @@ uint16_t vala_native_base_target(VParser *p, const VFunction *method) {
     return target;
 }
 
+static uint16_t type_info(VParser *p, const VRecord *record, uint16_t class_size, uint16_t instance_size) {
+    /* GTypeInfo has aligned pointer fields around its 16-bit class and instance sizes. */
+    uint32_t word = cf_ptr_size();
+    uint16_t info = vala_stack(p, 9 * word, word);
+    vala_copy(p, info, V_NONE, 9 * word, word);
+    store_int(p, info, 0, MEM_U16, class_size);
+    if (record->base_init) vala_store_pointer(p, info, word, vala_core_pointer(p, record->base_init - 1));
+    vala_store_pointer(p, info, 3 * word, vala_core_pointer(p, record->class_init));
+    store_int(p, info, 6 * word, MEM_U16, instance_size);
+    if (!record->interface && record->instance_init != V_NONE)
+        vala_store_pointer(p, info, 7 * word, vala_core_pointer(p, record->instance_init));
+    return info;
+}
+
 static VExpr register_type(VParser *p, const VRecord *record, VExpr parent,
                            uint16_t class_size, uint16_t instance_size) {
+    VExpr flags = vala_value(VT(TY_U32), vala_int(p, record->abstract ? GTYPE_ABSTRACT : 0));
+    if (record->base_init) {
+        uint16_t info = type_info(p, record, class_size, instance_size);
+        VExpr registered = native(p, "g_type_register_static", vala_gtype(),
+                                 (VExpr[]){parent, native_type_name(p, record), pointer(info), flags}, 4);
+        vala_abort_unless(p, registered.wire);
+        return registered;
+    }
     VExpr registered = native(p, "g_type_register_static_simple", vala_gtype(), (VExpr[]){
         parent, native_type_name(p, record), vala_value(VT(TY_U32), class_size),
         pointer(vala_core_pointer(p, record->class_init)), vala_value(VT(TY_U32), instance_size),
         !record->interface && record->instance_init != V_NONE ?
             pointer(vala_core_pointer(p, record->instance_init)) : empty_pointer(p),
-        vala_value(VT(TY_U32), vala_int(p, record->abstract ? GTYPE_ABSTRACT : 0)),
+        flags,
     }, 7);
     vala_abort_unless(p, registered.wire);
     return registered;
@@ -310,13 +341,7 @@ static VExpr register_fundamental(VParser *p, const VRecord *record, uint16_t cl
     vala_store_pointer(p, table, 6 * word, format);
     vala_store_pointer(p, table, 7 * word, vala_core_pointer(p, value_cores[VALUE_LCOPY]));
 
-    /* GTypeInfo has aligned pointer fields around its 16-bit class and instance sizes. */
-    uint16_t info = vala_stack(p, 9 * word, word);
-    vala_copy(p, info, V_NONE, 9 * word, word);
-    store_int(p, info, 0, MEM_U16, class_size);
-    vala_store_pointer(p, info, 3 * word, vala_core_pointer(p, record->class_init));
-    store_int(p, info, 6 * word, MEM_U16, vala_int(p, record->size));
-    vala_store_pointer(p, info, 7 * word, vala_core_pointer(p, record->instance_init));
+    uint16_t info = type_info(p, record, class_size, vala_int(p, record->size));
     vala_store_pointer(p, info, 8 * word, table);
 
     uint16_t flags = vala_stack(p, 4, 4);
@@ -357,6 +382,12 @@ static VExpr register_class(VParser *p, uint16_t id, const VRecord *record) {
         instance_size = vala_op(p, OP_ADD, instance_size, vala_int(p, record->size));
         registered = register_type(p, record, parent, class_size, instance_size);
     }
+    if (record->class_private_size) {
+        VType size_type = VT(word_size == 4 ? TY_U32 : TY_U64);
+        native(p, "g_type_add_class_private", VT(TY_VOID), (VExpr[]){
+            registered, vala_value(size_type, vala_int(p, record->class_private_size)),
+        }, 2);
+    }
     if (record->private_size) {
         VType size_type = VT(word_size == 4 ? TY_U32 : TY_U64);
         VExpr offset = native(p, "g_type_add_instance_private", VT(TY_I32), (VExpr[]){
@@ -386,6 +417,46 @@ static void emit_type_getter(VParser *p, uint16_t id, const VRecord *record) {
     native(p, "g_once_init_leave", VT(TY_VOID), (VExpr[]){pointer(cache), registered}, 2);
     vala_branch(p, OP_LABEL, V_NONE, done);
     end_helper(p, core, vala_load_pointer(p, cache, 0));
+}
+
+static void emit_base_init(VParser *p, const VRecord *record) {
+    IPCore *core = begin_helper(p, record->base_init - 1);
+    uint16_t klass = vala_read_parameter(p, VP(TY_VOID));
+    if (record->class_private_size) {
+        uint16_t current = vala_load_pointer(p, klass, 0);
+        uint16_t owner = vala_load_pointer(p, vala_global_address(p, record->type_cache), 0);
+        uint16_t own_class = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, current, owner, V_NONE, 0);
+        uint32_t done = cf_new_label(vala_line(p));
+        vala_branch(p, OP_BRNZ, own_class, done);
+        /* GLib copies the parent's class storage before calling base_init. */
+        for (uint32_t i = 0; i < record->field_count; i++) {
+            const VField *field = &p->unit->fields[record->first_field + i];
+            if (!field->class_member || !vala_owns_storage(p, field->type)) continue;
+            VExpr storage = vala_class_storage(p, field, klass);
+            vala_assign(p, storage, vala_own(p, storage), true);
+        }
+        vala_branch(p, OP_LABEL, V_NONE, done);
+    }
+    if (record->class_construct_block) {
+        uint16_t body = p->unit->functions[record->class_construct_block - 1].core;
+        VExpr arg = pointer(klass);
+        vala_call_abi(p, OP_CORE_CALL, body, VT(TY_VOID), &arg, 1, 1);
+    }
+    end_helper(p, core, V_NONE);
+}
+
+static void initialize_class_fields(VParser *p, uint16_t id, uint16_t klass) {
+    const VRecord *record = &p->unit->records[id];
+    VParser context = {.unit = p->unit, .core = p->core, .record = id, .space = record->space,
+                       .self = V_NONE, .class_self = klass, .class_context = true};
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        const VField *field = &p->unit->fields[record->first_field + i];
+        if (!field->class_member || !field->initializer) continue;
+        context.pos = field->initializer;
+        VExpr value = vala_expected_expr(&context, field->type);
+        vala_expect(&context, ';', "';' after class field initializer");
+        vala_assign(&context, vala_class_storage(&context, field, klass), value, false);
+    }
 }
 
 static void emit_class_init(VParser *p, uint16_t id, const VRecord *record) {
@@ -429,6 +500,7 @@ static void emit_class_init(VParser *p, uint16_t id, const VRecord *record) {
     }
     install_properties(p, record, klass);
     install_signals(p, id, klass);
+    if (record->class_private_size) initialize_class_fields(p, id, klass);
     vala_initialize_static_fields(p, id);
     end_helper(p, core, V_NONE);
 }
@@ -588,6 +660,7 @@ void vala_emit_gtypes(VParser *p) {
         if ((!record->gobject && !record->fundamental) || record->foreign) continue;
         emit_type_getter(p, id, record);
         emit_class_init(p, id, record);
+        if (record->base_init) emit_base_init(p, record);
         if (record->get_property_core) emit_property_bridge(p, record, false);
         if (record->set_property_core) emit_property_bridge(p, record, true);
         if (record->construct_block) emit_construct_block(p, record);

@@ -70,6 +70,7 @@ typedef struct {
     uint16_t getter, setter, record, gproperty;
     bool private, protected, managed_string, private_storage;
     bool property, readable, writable, storage, locked, static_member, construct, construct_only;
+    bool class_member;
 } VField;
 
 enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_LIST, V_COLLECTION_SLIST,
@@ -92,6 +93,8 @@ typedef struct {
     uint16_t type_core, class_init, instance_init, finalize, native_root;
     uint16_t construct_block, constructor_core, get_property_core, set_property_core;
     uint16_t static_construct_block, static_init_core;
+    uint16_t class_construct_block, base_init;
+    uint32_t class_private_size;
     uint16_t struct_copy[2], struct_clear;
     uint32_t static_once;
     VType key_type, element_type;
@@ -137,6 +140,7 @@ typedef struct {
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
     bool closure_context, modifies_receiver, protected, virtual_decl, abstract, override;
     bool property_accessor, setter, automatic_accessor, class_constructor;
+    bool class_block;
     bool native_virtual, native_required, native_slot_needed;
     bool async, public_api;
 } VFunction;
@@ -387,6 +391,7 @@ typedef struct {
     VLocal locals[MAX_LOCALS];
     uint16_t local_count;
     uint16_t self, result;
+    uint16_t class_self;
     uint16_t depth;
     const VLoop *loop;
     const VTry *error_scope, *finally_boundary;
@@ -402,7 +407,7 @@ typedef struct {
     uint8_t array_assignments[256];
     VType expected;
     bool constant_context, binding_source;
-    bool in_precondition;
+    bool in_precondition, class_context;
 } VParser;
 
 typedef struct VTemporary {
@@ -619,6 +624,7 @@ VExpr vala_construct(VParser *p, uint16_t record, const VFunction *constructor,
                      VExpr *args, uint8_t count);
 void vala_emit_reference_helpers(VParser *p);
 void vala_emit_collection_helpers(VParser *p);
+VExpr vala_class_storage(VParser *p, const VField *field, uint16_t klass);
 VExpr vala_own(VParser *p, VExpr value);
 void vala_discard(VParser *p, VExpr value);
 bool vala_owns_string(VType type);
