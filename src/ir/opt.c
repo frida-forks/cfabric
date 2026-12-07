@@ -7765,6 +7765,11 @@ void cf_opt_netlist(void) {
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
         if (!cf_core_has_body(core)) continue;
+        if (core->has_checked_memory) {
+            /* Keep borrow accesses and cleanup side effects on their verified paths. */
+            OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
+            continue;
+        }
         OPT_PASS(P_NULL, pass_null_checks(core, has_result_contracts));
         OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
         if (!core->label_addresses) {
@@ -7812,7 +7817,7 @@ void cf_opt_netlist(void) {
         bool any_inlined = false;
         for (uint32_t c = 0; c < g_cf.core_count; c++) {
             IPCore *core = &g_cf.cores[c];
-            if (!cf_core_has_body(core) || core->label_addresses) continue;
+            if (!cf_core_has_body(core) || core->label_addresses || core->has_checked_memory) continue;
             bool inlined = false;
             OPT_PASS(P_INLINE, inlined = inline_into_core(c));
             if (inlined) {
@@ -7866,7 +7871,7 @@ void cf_opt_netlist(void) {
     /* Round 3: General LICM, global base hoisting & cold loop-exit outlining */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
-        if (!cf_core_has_body(core) || core->label_addresses) continue;
+        if (!cf_core_has_body(core) || core->label_addresses || core->has_checked_memory) continue;
         if (pass_branch_sink(core)) {
             OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));

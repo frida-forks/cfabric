@@ -353,11 +353,13 @@ test-vala: all
 	python3 tests/test_vala.py
 
 CHECKED_TEST_OBJS := $(if $(filter 1,$(CHECKED_C)),,build/ir/checked.o)
-build/test_checked_ir: tests/test_checked_ir.c $(CHECKED_TEST_OBJS) $(LIB_TARGET)
+build/test_checked_ir build/test_checked_cleanup build/test_checked_borrows: build/%: tests/%.c $(CHECKED_TEST_OBJS) $(LIB_TARGET)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $< $(CHECKED_TEST_OBJS) ./$(LIB_TARGET) -Wl,-rpath,'$(CURDIR)'
 
-test-checked: build/test_checked_ir $(TARGET)
-	python3 tests/test_checked_ir.py build/test_checked_ir --compiler ./$(TARGET) $(if $(filter 1,$(CHECKED_C)),,--disabled)
+test-checked: build/test_checked_ir build/test_checked_cleanup build/test_checked_borrows $(TARGET)
+	python3 tests/test_checked_ir.py build/test_checked_ir --cleanup-fixture build/test_checked_cleanup --compiler ./$(TARGET) $(if $(filter 1,$(CHECKED_C)),,--disabled)
+	env -u CF_NO_OPT ./build/test_checked_borrows
+	CF_NO_OPT=1 ./build/test_checked_borrows
 
 test-portable: all
 	$(MAKE) test-checked

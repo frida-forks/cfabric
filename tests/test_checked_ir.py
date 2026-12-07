@@ -62,6 +62,76 @@ module testbench;
 endmodule
 """
 
+CLEANUP_TESTBENCH = """\
+module testbench;
+    reg clk = 0;
+    reg rst_n = 0;
+    reg start = 0;
+    reg clear_trace = 0;
+    reg [63:0] arg = 0;
+    reg [63:0] trace = 0;
+    integer writes = 0;
+    wire [63:0] result, addr, data;
+    wire done, we;
+    always #5 clk = ~clk;
+    checked_cleanup dut(.clk(clk), .rst_n(rst_n), .start(start),
+                        .arg0(arg), .arg1(64'd128), .result(result), .done(done),
+                        .mem_addr(addr), .mem_wdata(data), .mem_we(we), .mem_rdata(trace));
+
+    always @(posedge clk) begin
+        if (!rst_n || clear_trace) begin
+            trace <= 0;
+            writes <= 0;
+        end else if (we) begin
+            if (addr !== 64'd128) $fatal(1, "wrong cleanup trace address");
+            trace <= data;
+            writes <= writes + 1;
+        end
+    end
+
+    task check;
+        input [63:0] choice, expected;
+        input integer count;
+        integer cycles;
+        begin
+            @(negedge clk);
+            clear_trace = 1;
+            @(negedge clk);
+            clear_trace = 0;
+            arg = 64'hfedcba9876543200 | choice;
+            start = 1;
+            @(posedge clk);
+            #1;
+            if (done) $fatal(1, "completed before cleanup");
+            @(negedge clk);
+            start = 0;
+            cycles = 0;
+            while (!done && cycles < 20) begin
+                @(posedge clk);
+                #1;
+                cycles = cycles + 1;
+            end
+            if (!done || result !== 64'd77 || trace !== expected || writes != count)
+                $fatal(1, "choice %0d, result %0d, trace %0d, writes %0d",
+                          choice, result, trace, writes);
+            $display("choice %0d took %0d cycles", choice, cycles);
+            @(posedge clk);
+            #1;
+            if (writes != count) $fatal(1, "cleanup ran after completion");
+        end
+    endtask
+
+    initial begin
+        repeat (2) @(negedge clk);
+        rst_n = 1;
+        check(64'd0, 64'd{first}, {count});
+        check(64'd1, 64'd{second}, {count});
+        check(64'd0, 64'd{first}, {count});
+        $finish;
+    end
+endmodule
+"""
+
 DIAGNOSTIC = "checked_join:8:12: read of possibly uninitialized place 'x'\n"
 MOVE_DIAGNOSTIC = (
     "checked_join:8:12: read of possibly moved-from place 'x'\n"
@@ -136,7 +206,7 @@ def hosted_arm64():
     return platform.machine() in ("arm64", "aarch64") and sys.platform in ("darwin", "linux")
 
 
-def simulate(rtl):
+def simulate(rtl, bench=TESTBENCH):
     iverilog, vvp = shutil.which("iverilog"), shutil.which("vvp")
     verilator = shutil.which("verilator")
     if not ((iverilog and vvp) or verilator):
@@ -144,7 +214,7 @@ def simulate(rtl):
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         (directory / "join.v").write_text(rtl)
-        (directory / "testbench.sv").write_text(TESTBENCH)
+        (directory / "testbench.sv").write_text(bench)
         if iverilog and vvp:
             run(iverilog, "-g2012", "-s", "testbench", "-o", "sim", "join.v", "testbench.sv", cwd=tmp)
             return run(vvp, "sim", cwd=tmp).stdout
@@ -172,6 +242,29 @@ def test(binary):
                 cycles = [line for line in result.splitlines() if line.startswith("choice ")]
                 assert cycles == ["choice 0 took 3 cycles", "choice 1 took 3 cycles"], result
                 print(f"{name}, {mode}: native and diagnostics passed, both RTL paths took 3 cycles")
+
+
+def test_cleanup(binary):
+    for optimized in (True, False):
+        env = mode_env(optimized)
+        mode = "optimized" if optimized else "unoptimized"
+        for name, flags, first, second, count in (
+            ("shared return", (), 21, 22, 1),
+            ("direct returns", ("--direct",), 21, 22, 1),
+            ("ordered drops", ("--ordered",), 8469, 8469, 2),
+        ):
+            run(binary, *flags, env=env)
+            rtl = run(binary, *flags, "--verilog", env=env).stdout
+            bench = CLEANUP_TESTBENCH.format(first=first, second=second, count=count)
+            result = simulate(rtl, bench)
+            if result is None:
+                print(f"{name}, {mode}: native and RTL emission passed (no Verilog simulator)")
+            else:
+                cycles = [line for line in result.splitlines() if line.startswith("choice ")]
+                assert len(cycles) == 3 and cycles[0] == cycles[2], result
+                print(f"{name}, {mode}: native and RTL passed ({', '.join(cycles[:2])})")
+        run(binary, "--never", env=env)
+        assert "mem_we" not in run(binary, "--never", "--verilog", env=env).stdout
 
 
 def test_source(compiler, disabled):
@@ -245,8 +338,13 @@ def test_source(compiler, disabled):
     print("checked C source: native, diagnostics and RTL passed at -O2 and -O0")
 
 
-def measure(binary, move_baseline=None):
-    if move_baseline:
+def measure(binary, move_baseline=None, cleanup_fixture=None):
+    if cleanup_fixture:
+        cases = (("before, scalar", move_baseline, ("--move-copy",)),
+                 ("after, scalar", binary, ("--move-copy",)),
+                 ("after, direct cleanup", cleanup_fixture, ("--direct",)),
+                 ("after, conditional cleanup", cleanup_fixture, ()))
+    elif move_baseline:
         cases = (("before, copy", move_baseline, ("--move-copy",)),
                  ("after, copy", binary, ("--move-copy",)),
                  ("after, move", binary, ("--move",)))
@@ -271,7 +369,7 @@ def measure(binary, move_baseline=None):
                   f"(p95 {compile_ns[tail] / 1000:.3f}), "
                   f"execute {statistics.median(exec_ns) / 1e6:.3f} ms "
                   f"(p95 {exec_ns[tail] / 1e6:.3f}), "
-                  f"{emitted[0]} code bytes, {scratch[0]} verifier scratch bytes")
+                  f"{emitted[0]} code bytes, {scratch[0]} caller scratch bytes")
             if verify_ns[-1]:
                 print(f"    verifier alone {statistics.median(verify_ns):.1f} ns "
                       f"(p95 {verify_ns[tail]})")
@@ -326,6 +424,7 @@ def main():
     parser.add_argument("--disabled", action="store_true")
     parser.add_argument("--baseline", type=Path, help="measure checked C against a baseline compiler")
     parser.add_argument("--move-baseline", type=Path, help="measure moves against a baseline IR fixture")
+    parser.add_argument("--cleanup-fixture", type=Path)
     args = parser.parse_args()
     if args.baseline:
         if not args.compiler or not hosted_arm64():
@@ -333,9 +432,12 @@ def main():
         measure_source(args.baseline.resolve(), args.compiler.resolve())
         return
     if args.move_baseline:
-        measure(args.fixture.resolve(), args.move_baseline.resolve())
+        cleanup = args.cleanup_fixture.resolve() if args.cleanup_fixture else None
+        measure(args.fixture.resolve(), args.move_baseline.resolve(), cleanup)
         return
     (measure if args.bench else test)(args.fixture.resolve())
+    if args.cleanup_fixture and not args.bench:
+        test_cleanup(args.cleanup_fixture.resolve())
     if args.compiler and not args.bench:
         test_source(args.compiler.resolve(), args.disabled)
 

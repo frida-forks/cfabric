@@ -5,6 +5,8 @@
 
 #define CF_CHECKED_MAX_BLOCKS 256
 #define CF_CHECKED_PLACE_WORDS ((MAX_LOCALS + 63) / 64)
+#define CF_CHECKED_MAX_LOANS 64
+#define CF_CHECKED_MAX_REFERENCES 64
 
 typedef struct {
     uint32_t line, column;
@@ -13,6 +15,10 @@ typedef struct {
 typedef enum {
     CF_CHECKED_BOOL,
     CF_CHECKED_I64,
+    CF_CHECKED_SHARED_BOOL,
+    CF_CHECKED_SHARED_I64,
+    CF_CHECKED_EXCLUSIVE_BOOL,
+    CF_CHECKED_EXCLUSIVE_I64,
 } CfCheckedType;
 
 typedef struct {
@@ -24,6 +30,12 @@ typedef enum {
     CF_CHECKED_CONST,
     CF_CHECKED_COPY,
     CF_CHECKED_MOVE, /* Transfer a whole place and make the source unavailable. */
+    CF_CHECKED_BORROW, /* dest = reference, borrow.place = scalar referent. */
+    CF_CHECKED_LOAD,   /* dest = scalar, source = reference. */
+    CF_CHECKED_STORE,  /* dest = exclusive reference, source = scalar. */
+    CF_CHECKED_END_LOAN,
+    CF_CHECKED_STORAGE_LIVE, /* Start a new, uninitialized lifetime for dest. */
+    CF_CHECKED_STORAGE_DEAD, /* End the lifetime of dest after its loans end. */
 } CfCheckedOpcode;
 
 typedef struct {
@@ -33,6 +45,10 @@ typedef struct {
     union {
         int64_t constant;
         uint16_t source;
+        uint16_t loan; /* END_LOAN uses only this operand. */
+        struct {
+            uint16_t place, loan;
+        } borrow;
     } value;
 } CfCheckedOp;
 
@@ -62,6 +78,9 @@ typedef struct {
     uint16_t place_count, param_count, block_count;
     uint32_t op_count;
     CfCheckedType result;
+    const uint16_t *drop_order; /* Owning places, in cleanup order at normal returns. */
+    uint16_t drop_count;
+    uint16_t loan_count; /* Dense IDs, each defined by one BORROW operation. */
 } CfCheckedFunction;
 
 typedef struct {
@@ -75,10 +94,21 @@ typedef struct {
     const char *message;
     CfStr place;
     CfCheckedSpan move_span;
+    CfCheckedSpan loan_span;
 } CfCheckedError;
+
+typedef struct {
+    /* A trusted lowering hook appends at most max_nodes straight-line nodes.
+     * The owner value has already been checked and, when needed, guarded. */
+    void (*emit)(IPCore *core, uint16_t place, uint16_t value, void *context);
+    void *context;
+    uint16_t max_nodes;
+} CfCheckedDropHook;
 
 bool cf_checked_verify(const CfCheckedFunction *fn, CfCheckedScratch *scratch, CfCheckedError *error);
 /* Verify before appending a function to the current netlist. */
 bool cf_checked_lower(const CfCheckedFunction *fn, CfCheckedScratch *scratch, CfCheckedError *error);
+bool cf_checked_lower_with_cleanup(const CfCheckedFunction *fn, CfCheckedScratch *scratch,
+                                   const CfCheckedDropHook *hook, CfCheckedError *error);
 
 #endif

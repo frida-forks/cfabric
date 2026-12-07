@@ -26,8 +26,10 @@ tests. Keep it stable if the title or delivery order changes.
 
 The shared checked IR verifies definite initialization and explicit
 whole-local moves for booleans and signed 64-bit integers. The checked C
-adapter emits copies for assignments. The IR still needs reference types,
-addressable places, loan tracking, and resource cleanup.
+adapter emits copies for assignments. The IR can elaborate whole-local
+cleanup on normal returns through a trusted lowering hook. Reference types,
+addressable places, loan tracking, and resource-specific frontend hooks are
+future work.
 [Checked IR](../../src/ir/checked.h) ·
 [Checked C adapter](../../src/frontend/c/c_checked.c)
 
@@ -427,6 +429,66 @@ their corresponding language features.
 [Vala cleanup](../../src/frontend/vala/parser.c) ·
 [Rust drop elaboration](https://rustc-dev-guide.rust-lang.org/mir/drop-elaboration.html)
 
+#### Normal-return cleanup
+
+A checked function can list whole-function owning places in cleanup order.
+The verifier intersects definite availability and unions possible
+availability for owners. A move transfers the cleanup obligation. A copy
+involving an owner, a write that may replace a live owner, and a return of
+an owning place are rejected in this slice.
+
+Lowering evaluates the scalar return value before cleanup. It drops a
+definitely live place directly, skips unavailable places, and guards a
+possibly live place with a flag. A slot gets a runtime flag only if
+some reachable return can see both ownership states. The lowering hook
+supplies the drop effect. The optimizer preserves its order and guards
+and limits cleanup functions to dead-code elimination in this slice.
+
+The fixture traces drops through a native test word and a register on
+the RTL memory bus. A conditional move to `y` records exactly one drop.
+The trace identifies `x` on the path that keeps it and `y` on the path
+that moves it. The tests also cover an early return on each branch,
+cleanup order for two live owners, and a return with no live owners.
+Scope exits, replacement cleanup, unwinding, and frontend resource
+hooks build on this normal-return slice.
+[Cleanup verifier and lowering](../../src/ir/checked.c) ·
+[Cleanup fixture](../../tests/test_checked_cleanup.c)
+
+The ARM64 macOS benchmark uses 25 samples after five warmups. Each sample
+executes 10 million alternating calls. The scalar copy fixture compares
+base revision `9263a11` with the new implementation. The two cleanup
+variants both record one drop per call. Each direct return has a known
+owner, and the shared return has two conditional owner slots.
+
+| Optimization and fixture | Compile µs, median (p95) | Native execution ms, median (p95) | Verifier ns, median (p95) | Native bytes |
+| --- | ---: | ---: | ---: | ---: |
+| On, scalar before | 107.000 (112.833) | 9.476 (9.679) | 82 (84) | 36 |
+| On, scalar after | 105.250 (122.792) | 9.450 (9.778) | 90 (92) | 36 |
+| On, direct returns | 77.916 (95.334) | 19.044 (19.531) | 99 (102) | 76 |
+| On, shared return | 79.542 (109.167) | 24.910 (25.613) | 124 (126) | 104 |
+| Off, scalar before | 66.083 (72.542) | 15.607 (16.153) | 81 (84) | 36 |
+| Off, scalar after | 64.708 (73.625) | 15.572 (16.205) | 90 (92) | 36 |
+| Off, direct returns | 63.458 (72.458) | 18.938 (19.160) | 98 (99) | 80 |
+| Off, shared return | 67.375 (74.917) | 24.611 (24.743) | 122 (126) | 104 |
+
+The verifier uses the existing 17,152 bytes of caller scratch.
+Functions with owners use 17,536 additional bytes of temporary analysis
+and lowering storage. The analysis performs no heap allocations. In
+Icarus Verilog, the shared return took six cycles when keeping `x` and
+seven when moving to `y`. The direct returns took four cycles each.
+These counts exclude the start-acceptance edge and hold at both
+optimization levels.
+
+Build `build/test_checked_ir` at the base revision, then compare it
+with the current fixtures.
+
+```sh
+make test-checked
+python3 tests/test_checked_ir.py build/test_checked_ir \
+    --cleanup-fixture build/test_checked_cleanup \
+    --move-baseline /path/to/baseline/build/test_checked_ir
+```
+
 <a name="saf-009"></a>
 ### SAF-009 · Check lexical borrows and overlap
 
@@ -631,10 +693,10 @@ check and performance baseline from [SAF-002](#saf-002) in the release criteria.
 <a name="saf-016"></a>
 ### SAF-016 · Deliver the first checked slice on ARM64 and Verilog
 
-Opt-in dispatch, the typed graph, definite initialization, and whole-local
-moves are in place ([SAF-001](#saf-001), [SAF-004](#saf-004) through
-[SAF-006](#saf-006)). Take the lexical-borrow slice below next. Then
-qualify cleanup on conditional moves and returns with one owned heap
+Opt-in dispatch, the typed graph, definite initialization, whole-local moves,
+and stack-local lexical borrows are in place ([SAF-001](#saf-001),
+[SAF-004](#saf-004) through [SAF-006](#saf-006), [SAF-009](#saf-009)).
+Next qualify cleanup on conditional moves and returns with one owned heap
 resource ([SAF-008](#saf-008), [SAF-018](#saf-018), [SAF-022](#saf-022)).
 Use Vala's existing retain and release hooks when adding checked
 `unowned` views of storage with a known owner. Check call effects before
@@ -653,36 +715,58 @@ the borrow and call rules and verified synchronization primitives
 ([SAF-014](#saf-014)). Apply [SAF-015](#saf-015) at each milestone before
 expanding the checked subset.
 
-#### Next implementation slice · Lexical borrows of stack locals
+#### Initial lexical borrows of stack locals
 
-Extend the shared checked IR with shared and exclusive references to an
-initialized, whole scalar local, explicit scope ends, and loads and stores
-through references. Start with a typed-IR fixture and a hosted ARM64
-lowering. Creating a reference requires a known live place and a loan
-with the appropriate permission. Shared references can be copied.
-Exclusive references transfer by move. References in this slice stay
-within the function. Defer pointer parameters and returns, raw addresses,
-heap storage, projections, and reborrows.
+The shared checked IR supports shared and exclusive references to
+initialized, whole boolean and signed 64-bit scalar places. Shared
+references can be copied. Exclusive references transfer by move. A borrow
+site defines a loan ID, and the IR ends that loan explicitly on scope-exit
+edges. A storage-lifetime operation can end or restart the scalar slot's
+lifetime. A restart requires reinitializing the slot before borrowing it.
+References in this slice stay within the function and point to ordinary
+scalar storage. Connecting C and Vala source references to this IR remains
+open, along with raw addresses, pointer parameters and returns, heap
+storage, projections, and reborrows.
 
-Use the existing worklist to keep definite initialization by intersection
-and possible live loans by union. Check conflicts against the converged
-facts. End loans on every edge that leaves their lexical scope and
-reject a reference use after its loan or the referent's storage ends.
-Reject a return of a local reference even if its binding is still
-initialized. Report both the borrow origin and the conflicting operation.
+The worklist intersects definite initialization and unions possible active
+loans and reference origins. It checks conflicts against the converged facts.
+Ending a loan invalidates every copy, even if a loop later executes the same
+borrow site. The verifier reports the loan origin alongside a conflicting
+access or a use after the loan ends. Borrow facts use bounded temporary
+storage only in functions with loans.
 
-The first fixture should accept reads through shared loans, writes through
-an exclusive loan, and writes to the original local after the borrow scope
-ends. It should reject writes through a shared reference, moves or writes
-of shared-borrowed storage, and direct access to an exclusively borrowed
-local. Also cover borrowing an uninitialized local, dereferencing an
-expired loan, and a conflict reached through one arm of a join or a loop
-back edge. Cover a copied shared reference so rebinding one variable
-cannot release another variable's loan. Run the accepted cases on ARM64
-with and without optimization and check that stack accesses need no
-runtime null guard. Keep the existing scalar Verilog tests passing and
-reject the new pointer operations on targets whose checked lowering has
-yet to be qualified.
+On hosted ARM64, borrowed places live in aligned stack slots, with
+indirect accesses emitted as ordinary loads and stores. The netlist has
+no runtime null guard for these accesses. Optimization of borrow functions
+is limited to dead-code elimination at this stage. The typed-IR fixture
+checks shared copies and exclusive moves, scope exits, joins, back edges,
+and both optimization modes. Verilog still accepts the scalar checked
+fixtures and rejects stack-reference IR before lowering.
+[Checked IR](../../src/ir/checked.h) ·
+[Borrow fixture](../../tests/test_checked_borrows.c)
+
+On ARM64 macOS, the borrow benchmark compares the same pointer selection
+in legacy C and checked IR on the borrow implementation. It measures
+in-process compilation and 10 million alternating calls over 25 samples
+after five warmups. The legacy compilation includes source parsing, while
+checked compilation starts with a typed graph.
+
+| Optimization and fixture | Compile µs, median (p95) | Native execution ms, median (p95) | Native bytes |
+| --- | ---: | ---: | ---: |
+| On, legacy C | 158.750 (177.042) | 9.311 (9.428) | 56 |
+| On, checked borrow | 75.917 (83.917) | 15.523 (15.754) | 60 |
+| Off, legacy C | 123.375 (139.042) | 15.578 (15.883) | 64 |
+| Off, checked borrow | 72.041 (84.917) | 15.601 (16.094) | 64 |
+
+The borrow verifier alone took 491 ns (p95 499 ns) with optimization
+enabled and 492 ns (p95 504 ns) with optimization disabled. It uses
+the existing 17,152 bytes of caller scratch and a temporary loan table for
+each block. With the normal-return cleanup patch applied in both builds,
+the scalar checked baseline measured 115.500 → 122.833 µs optimized and
+73.666 → 69.333 µs unoptimized. Its verifier medians were 97 → 111 ns and
+98 → 107 ns respectively. Scalar native code size stayed at 32 and 36 bytes.
+
+Repeat with `python3 tests/test_checked_ir.py build/test_checked_borrows --bench`.
 
 <a name="saf-017"></a>
 #### SAF-017 · Qualify C and Vala nullability end to end

@@ -20,6 +20,7 @@
 
 /* --- Static Table Capacities --- */
 #define MAX_NODES         65534     /* 64K-2 netlist nodes (u16 before WIRE_NONE) */
+#define MAX_VERILOG_BLOCKS 4096
 #define MAX_CORES         4096       /* Up to 4096 C functions (IP Cores) */
 #define MAX_LABELS        ((int)UINT16_MAX + 1) /* Label IDs fit GlobalInit.sym_id */
 #define MAX_FIXUPS        16384     /* Forward branch/call patch entries */
@@ -697,6 +698,7 @@ typedef struct {
                                 * survive a bare branch back to body_offset, so
                                 * the emitters give this core a real frame. */
     uint8_t  is_static;
+    bool     has_checked_memory;
     uint32_t start_node;
     uint32_t end_node;
     uint32_t cold_start;       /* Start of outlined cold loop-exit blocks (0 if none) */

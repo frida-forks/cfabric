@@ -58,8 +58,8 @@ static const char *v_cc_op(uint8_t cc, bool *out_unsigned) {
     }
 }
 
-static uint32_t s_bb_start[4096];
-static uint32_t s_bb_end[4096];
+static uint32_t s_bb_start[MAX_VERILOG_BLOCKS];
+static uint32_t s_bb_end[MAX_VERILOG_BLOCKS];
 static uint32_t s_lbl_to_bb[MAX_LABELS];
 static uint8_t  s_cross_bb[MAX_NODES];
 static uint32_t s_node_bb[MAX_NODES];
@@ -141,6 +141,8 @@ static void emit_verilog_core(const IPCore *core) {
             continue;
         }
         if (!cur_has_nodes) {
+            if (num_bb == MAX_VERILOG_BLOCKS)
+                cf_die(0, "--verilog: too many states in '%s'", core->name);
             s_bb_start[num_bb] = i;
             cur_has_nodes = true;
         }
