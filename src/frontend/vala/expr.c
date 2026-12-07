@@ -10,7 +10,7 @@ static bool is_imported(VParser *p, CfStr name) {
 
 static VExpr address_of(VParser *p, VExpr value) {
     if (value.property) cf_die(vala_line(p), "Vala: cannot take the address of a property");
-    if (value.read_only) cf_die(vala_line(p), "Vala: cannot take the address of a captured variable");
+    if (value.read_only) cf_die(vala_line(p), "Vala: cannot take the address of a read-only value");
     if (value.place != V_MEMORY && !vala_is_struct(p, value.type))
         cf_die(vala_line(p), "Vala: address requires a memory-backed value");
     if (value.type.array || vala_is_class(p, value.type))
@@ -563,6 +563,7 @@ static VExpr primary(VParser *p) {
     }
 
     CfStr name = vala_name(p);
+    if (p->contract_result && cf_str_eq(name, CF_STR_LIT("result"))) return *p->contract_result;
     if (cf_str_eq(name, CF_STR_LIT("this"))) {
         vala_require_runtime(p);
         if (p->self == V_NONE) cf_die(token.line, "Vala: 'this' used outside an instance method");
@@ -579,6 +580,8 @@ static VExpr primary(VParser *p) {
     for (uint16_t i = p->local_count; i > 0; i--) {
         VLocal *local = &p->locals[i - 1];
         if (!cf_str_eq(local->name, name)) continue;
+        if (p->in_precondition && p->unit->params[p->function->params + i - 1].mode == V_OUT)
+            cf_die(token.line, "Vala: a precondition cannot read an out parameter");
         if (local->constant.type.base) return vala_constant(p, local->constant);
         vala_require_runtime(p);
         return local->value;

@@ -49,6 +49,30 @@ in `using` directives and qualified symbol references.
 Generic functions such as `T identity<T> (T value)` compile specialized
 native functions for explicit type arguments such as `identity<int> (42)`.
 
+## Method contracts
+
+    int half (int n)
+        requires (n >= 0)
+        ensures (result >= 0)
+    {
+        return n / 2;
+    }
+
+Functions and ordinary methods can declare multiple boolean `requires` and
+`ensures` clauses. Preconditions run at entry. A failed precondition reports
+the failure and returns the profile's fallback value without entering the
+body. For example, a signed integer function returns `-1` under GObject and
+`0` under POSIX. Postconditions run on each normal exit, including fallthrough
+from a void function. A postcondition can read the return value as `result`
+in a non-void function. Failure reports a warning and preserves the return
+value.
+
+The frontend warns about provable violations in simple constant expressions
+and direct calls. Proven checks can be removed, and the shared optimizer can
+reuse a successful non-null precondition inside the method.
+Contracts on constructors, externs, virtual and abstract declarations, and
+preconditions that read `out` parameters remain unsupported.
+
 ## Struct methods and classes
 
     struct Point {

@@ -614,7 +614,16 @@ VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
     } else if (function->abstract) {
         cf_die(vala_line(p), "Vala: cannot call an abstract base method");
     }
+    uint32_t call = g_cf.node_count + used;
     uint16_t wire = vala_call_abi(p, op, target, abi_result, lowered, used, fixed);
+    if (op == OP_CORE_CALL && function->requires) {
+        VUnit *u = p->unit;
+        u->contract_calls = vala_grow(u->contract_calls, &u->contract_call_capacity,
+                                     sizeof(*u->contract_calls), u->contract_call_count + 1);
+        u->contract_calls[u->contract_call_count++] = (VContractCall){
+            (uint16_t)(function - u->functions), (uint16_t)call, vala_line(p),
+        };
+    }
     if (function->modifies_receiver) {
         VExpr head = vala_value(receiver.type, wire);
         head.owned_reference = true;

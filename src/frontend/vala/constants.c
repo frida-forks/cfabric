@@ -242,6 +242,40 @@ static uint64_t fold(VParser *p, uint8_t op, uint8_t flags, uint8_t cc, uint64_t
     cf_die(vala_line(p), "Vala: division by zero in constant expression");
 }
 
+static bool contract_operand(VParser *p, uint16_t wire, const Node *args, uint8_t count,
+                             unsigned *budget, uint64_t *value) {
+    if (wire == V_NONE || !*budget) return false;
+    --*budget;
+    const Node *node = &g_cf.nodes[wire];
+    if (node->flags & FLAG_FLOAT) return false;
+    if (node->op == OP_CONST) {
+        *value = g_cf.consts[node->imm];
+        return true;
+    }
+    if (node->op == OP_FFLOP_RD && (uint32_t)node->imm < count)
+        return contract_operand(p, args[node->imm].in0, NULL, 0, budget, value);
+
+    uint64_t a, b = 0;
+    switch (node->op) {
+    case OP_CMP: case OP_ADD: case OP_SUB: case OP_MUL:
+        if (!contract_operand(p, node->in1, args, count, budget, &b)) return false;
+        break;
+    case OP_NEG: case OP_LNOT:
+    case OP_SXTB: case OP_SXTH: case OP_SXTW: case OP_UXTB: case OP_UXTH: case OP_UXTW:
+        break;
+    default:
+        return false;
+    }
+    if (!contract_operand(p, node->in0, args, count, budget, &a)) return false;
+    *value = fold(p, node->op, node->flags, node->aux, a, b);
+    return true;
+}
+
+bool vala_contract_value(VParser *p, uint16_t wire, const Node *args, uint8_t count, uint64_t *value) {
+    unsigned budget = 64;
+    return contract_operand(p, wire, args, count, &budget, value);
+}
+
 uint16_t vala_fold_constant(VParser *p, uint8_t op, uint8_t flags, uint8_t cc,
                             uint16_t a, uint16_t b) {
     uint64_t bits = fold(p, op, flags, cc, operand(p, a), operand(p, b));

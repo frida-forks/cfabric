@@ -11,6 +11,7 @@ enum {
 };
 
 static void skip_lambda_expression(VParser *p);
+static uint32_t closing_paren(const VUnit *unit, uint32_t open);
 
 static bool enclosed_by(CfStr child, CfStr parent) {
     return !parent.len || (child.len >= parent.len && !memcmp(child.ptr, parent.ptr, parent.len) &&
@@ -330,6 +331,18 @@ static void skip_block(VParser *p) {
     }
 }
 
+static uint32_t skip_contracts(VParser *p, CfStr keyword) {
+    uint32_t first = p->pos;
+    while (vala_take_word(p, keyword)) {
+        uint32_t open = p->pos;
+        vala_expect(p, '(', "'(' after contract keyword");
+        uint32_t close = closing_paren(p->unit, open);
+        if (!close) cf_die(vala_line(p), "Vala: unterminated method contract");
+        p->pos = close + 1;
+    }
+    return p->pos == first ? 0 : first;
+}
+
 static void skip_initializer(VParser *p) {
     unsigned depth = 0;
     while (vala_kind(p) != V_EOF) {
@@ -478,6 +491,18 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             if (delegate_target) types[abi_count++] = vala_abi_type(VP(TY_VOID));
         } while (vala_take(p, ','));
         vala_expect(p, ')', "')'");
+    }
+    fn->requires = skip_contracts(p, CF_STR_LIT("requires"));
+    fn->ensures = skip_contracts(p, CF_STR_LIT("ensures"));
+    if (fn->requires || fn->ensures) {
+        int line = p->unit->tokens[fn->requires ? fn->requires : fn->ensures].line;
+        if (ctor || external || fn->virtual_decl)
+            cf_die(line, "Vala: contracts on constructors, externs, and virtual declarations are unsupported");
+        if (fn->ensures && !vala_types_equal(result, VT(TY_VOID))) {
+            for (uint8_t i = 0; i < fn->count; i++)
+                if (cf_str_eq(p->unit->params[fn->params + i].name, CF_STR_LIT("result")))
+                    cf_die(line, "Vala: parameter 'result' conflicts with the postcondition result");
+        }
     }
     if (fn->receiver && fn->receiver_last) types[abi_count++] = vala_abi_type(VP(TY_VOID));
     if (result.array) {
@@ -1454,10 +1479,14 @@ static void find_address_taken(VParser *p) {
     memset(p->captured_names, 0, sizeof(p->captured_names));
     memset(p->array_assignments, 0, sizeof(p->array_assignments));
     unsigned depth = 1;
-    const VToken *token = p->unit->tokens + p->pos + 1;
-    for (; depth; token++) {
-        if (token->kind == '{') depth++;
-        if (token->kind == '}') depth--;
+    const VToken *body = p->unit->tokens + p->pos + 1;
+    uint32_t contract = p->function->requires ? p->function->requires : p->function->ensures;
+    const VToken *token = contract ? &p->unit->tokens[contract] : body;
+    for (; token < body || depth; token++) {
+        if (token >= body) {
+            if (token->kind == '{') depth++;
+            if (token->kind == '}') depth--;
+        }
         if (token->kind == V_LAMBDA) find_captured_names(p, token);
         if (token->kind == V_ID && (token[1].kind == '=' || token[1].kind == V_ADD_EQ)) {
             uint8_t *count = &p->array_assignments[cf_str_hash(token->text) & 255u];
@@ -1576,6 +1605,122 @@ static uint16_t condition(VParser *p) {
     uint16_t value = vala_bool(p, vala_expr(p));
     vala_expect(p, ')', "')'");
     return value;
+}
+
+static VExpr contract_string(VParser *p, const char *text, size_t length) {
+    uint32_t offset = cf_store_literal(text, length + 1);
+    return vala_value(VT(V_STRING), vala_node(p, OP_STR_ADDR, FLAG_PURE, 0,
+                                            V_NONE, V_NONE, V_NONE, (int32_t)offset));
+}
+
+static void report_contract_failure(VParser *p, const VToken *keyword, bool precondition) {
+    const char *first = keyword[1].text.ptr + 1;
+    const char *last = p->unit->tokens[p->pos - 1].text.ptr;
+    size_t length = (size_t)(last - first);
+    char expression[256];
+    if (length >= sizeof(expression)) length = sizeof(expression) - 1;
+    memcpy(expression, first, length);
+    expression[length] = '\0';
+    char name[2 * CF_IDENT_SIZE];
+    CfStr owner = p->record == V_NO_RECORD ? p->space : p->unit->records[p->record].name;
+    snprintf(name, sizeof(name), "%.*s%s%.*s",
+             CF_STR_FMT(owner), owner.len ? "." : "", CF_STR_FMT(p->function->name));
+    if (vala_posix_profile()) {
+        char message[sizeof(name) + sizeof(expression) + 60];
+        int size = snprintf(message, sizeof(message), "Vala: %s: %s failed: %s\n",
+                            name, precondition ? "precondition" : "postcondition", expression);
+        VExpr args[] = {vala_value(VT(TY_I32), vala_int(p, 2)), contract_string(p, message, (size_t)size),
+                        vala_value(VT(TY_U64), vala_int(p, size))};
+        const VBinding *write = vala_binding(CF_STR_LIT("Posix.write"), true);
+        vala_call_binding(p, write, args, 3);
+    } else {
+        VExpr domain = vala_value(VT(V_NULL), vala_int(p, 0));
+        VExpr function = contract_string(p, name, strlen(name));
+        VExpr text = contract_string(p, expression, length);
+        if (precondition) {
+            const VBinding report = {.path = "g_return_if_fail_warning", .symbol = "g_return_if_fail_warning",
+                .result = VT(TY_VOID), .params = {VT(V_STRING), VT(V_STRING), VT(V_STRING)},
+                .count = 3, .flags = V_BIND_GLIB};
+            VExpr args[] = {domain, function, text};
+            vala_call_binding(p, &report, args, 3);
+        } else {
+            const VBinding report = {.path = "g_warn_message", .symbol = "g_warn_message",
+                .result = VT(TY_VOID), .params = {VT(V_STRING), VT(V_STRING), VT(TY_I32), VT(V_STRING), VT(V_STRING)},
+                .count = 5, .flags = V_BIND_GLIB};
+            VExpr args[] = {domain, contract_string(p, "<vala>", sizeof("<vala>") - 1),
+                            vala_value(VT(TY_I32), vala_int(p, keyword->line)), function, text};
+            vala_call_binding(p, &report, args, 5);
+        }
+    }
+}
+
+static void emit_failed_precondition(VParser *p) {
+    VType type = p->function->result;
+    if (type.array)
+        vala_node(p, OP_MEM_ST, 0, MEM_I32, p->result, V_NONE, vala_int(p, 0), 0);
+    else if (vala_delegate_has_target(p, type))
+        vala_store_pointer(p, p->result, 0, vala_int(p, 0));
+    else if (vala_is_struct(p, type)) {
+        vala_copy(p, p->result, V_NONE, vala_size(p, type), vala_align(p, type));
+        type = VT(TY_VOID);
+    }
+    uint16_t wire = V_NONE;
+    uint8_t flags = vala_flags(type);
+    bool negative = !vala_posix_profile() && vala_is_numeric(type) && !ty_is_unsigned(vala_abi_type(type));
+    if (flags) {
+        VExpr fallback = vala_value(VT(TY_I32), vala_int(p, negative ? -1 : 0));
+        wire = vala_convert(p, fallback, type, false).wire;
+    } else if (p->function->entry || !vala_types_equal(type, VT(TY_VOID))) {
+        wire = vala_int(p, negative ? -1 : 0);
+    }
+    release_locals(p, 0);
+    vala_node(p, OP_RET, flags, 0, wire, V_NONE, V_NONE, 0);
+}
+
+static void emit_contracts(VParser *p, uint32_t start, const VExpr *result, bool precondition) {
+    if (!start) return;
+    uint32_t resume = p->pos;
+    uint16_t locals = p->local_count;
+    p->pos = start;
+    p->local_count = p->function->count;
+    p->contract_result = result;
+    p->in_precondition = precondition;
+    CfStr keyword = precondition ? CF_STR_LIT("requires") : CF_STR_LIT("ensures");
+    bool pure_prefix = precondition;
+    if (precondition) p->function->first_guard = (uint32_t)p->unit->contract_guard_count;
+    while (vala_take_word(p, keyword)) {
+        uint32_t clause = p->pos - 1;
+        uint32_t first = g_cf.node_count;
+        uint16_t wire = condition(p);
+        const VToken *token = &p->unit->tokens[clause];
+        // Only reuse guards whose parameter reads still observe the incoming values.
+        if (pure_prefix) {
+            for (uint32_t i = first; i < g_cf.node_count; i++)
+                pure_prefix &= (g_cf.nodes[i].flags & FLAG_PURE) != 0;
+        }
+        uint64_t value;
+        if (vala_contract_value(p, wire, NULL, 0, &value)) {
+            if (value) continue;
+            fprintf(stderr, "cfabric: line %d: warning: Vala: %s in '%.*s' is false on this path\n",
+                    token->line, precondition ? "precondition" : "postcondition",
+                    CF_STR_FMT(p->function->name));
+        } else if (pure_prefix) {
+            VUnit *u = p->unit;
+            u->contract_guards = vala_grow(u->contract_guards, &u->contract_guard_capacity,
+                                           sizeof(*u->contract_guards), u->contract_guard_count + 1);
+            u->contract_guards[u->contract_guard_count++] = (VContractGuard){wire, token->line};
+            p->function->guard_count++;
+        }
+        uint32_t passed = cf_new_label(token->line);
+        vala_branch(p, OP_BRNZ, wire, passed);
+        report_contract_failure(p, token, precondition);
+        if (precondition) emit_failed_precondition(p);
+        vala_branch(p, OP_LABEL, V_NONE, passed);
+    }
+    p->in_precondition = false;
+    p->contract_result = NULL;
+    p->local_count = locals;
+    p->pos = resume;
 }
 
 static void expression_list(VParser *p, int end) {
@@ -1736,6 +1881,13 @@ static void emit_return(VParser *p, VExpr value) {
             vala_store_pointer(p, p->result, 0, value.length == V_NONE ? vala_int(p, 0) : value.length);
         else if (type.array)
             vala_node(p, OP_MEM_ST, 0, MEM_I32, p->result, V_NONE, value.length, 0);
+    }
+    if (p->function->ensures) {
+        VExpr result = vala_is_struct(p, type) ? vala_value(type, p->result) : value;
+        result.owned_reference = false;
+        result.read_only = true;
+        emit_contracts(p, p->function->ensures,
+                       vala_types_equal(type, VT(TY_VOID)) ? NULL : &result, false);
     }
     if (p->function->entry && vala_types_equal(type, VT(TY_VOID)))
         value = vala_value(VT(TY_I32), vala_int(p, 0));
@@ -2067,6 +2219,7 @@ static void lower_function(VParser *p, VFunction *fn) {
         }
         local(p, field.name, value, false)->constant = field.constant;
     }
+    emit_contracts(p, fn->requires, NULL, true);
     bool flows = !fn->expression_body && !fn->automatic_accessor;
     if (fn->automatic_accessor) {
         const VField *field = &p->unit->fields[fn->accessor_field];
@@ -2408,6 +2561,24 @@ static void check_constructor_chains(VParser *p) {
     }
 }
 
+static void check_contract_calls(VParser *p) {
+    const VUnit *u = p->unit;
+    for (size_t i = 0; i < u->contract_call_count; i++) {
+        const VContractCall *site = &u->contract_calls[i];
+        const VFunction *fn = &u->functions[site->function];
+        const Node *call = &g_cf.nodes[site->call];
+        for (uint32_t j = 0; j < fn->guard_count; j++) {
+            const VContractGuard *guard = &u->contract_guards[fn->first_guard + j];
+            uint64_t value;
+            if (!vala_contract_value(p, guard->wire, call - call->aux, call->aux, &value) || value)
+                continue;
+            fprintf(stderr, "cfabric: line %d: warning: Vala: call to '%.*s' violates its precondition (line %d)\n",
+                    site->line, CF_STR_FMT(fn->name), guard->line);
+            break;
+        }
+    }
+}
+
 void vala_compile_pipeline(const char *source) {
     int64_t start = cf_now_ns();
     cf_reset_ir();
@@ -2416,6 +2587,8 @@ void vala_compile_pipeline(const char *source) {
     unit.interface_count = 0;
     unit.constant_count = 0;
     unit.case_count = 0;
+    unit.contract_guard_count = 0;
+    unit.contract_call_count = 0;
     unit.delegate_count = 0;
     unit.generic_count = 0;
     unit.specialization_count = 0;
@@ -2468,6 +2641,7 @@ void vala_compile_pipeline(const char *source) {
         if (signal < unit.closure_count) lower_signal_closure(&p, unit.closures[signal++]);
     }
     check_constructor_chains(&p);
+    check_contract_calls(&p);
     vala_emit_reference_helpers(&p);
     vala_emit_dispatch_tables(&p);
     cf_codegen(start, parsed, cf_now_ns());

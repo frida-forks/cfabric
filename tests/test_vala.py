@@ -1406,6 +1406,78 @@ def main():
             assert sum(line.split()[1].startswith("BR") for line in body.splitlines()[1:]) == count, body
         expect(run(*posix_cli, nullable, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
 
+        contracts = fixture(directory, "contracts.vala", """
+            int calls () {
+                int count = 0;
+                int failed = checked (0, ref count);
+                int warned = checked (1, ref count);
+                int passed = checked (2, ref count);
+                return failed + warned + passed + count;
+            }
+            int checked (int n, ref int count)
+                requires (n >= 0)
+                requires (n > 0)
+                ensures (result > 1)
+                ensures (count > 0)
+            {
+                count++;
+                if (n == 1) return n;
+                return n + 38;
+            }
+            int main () { return calls (); }
+        """)
+        for options in ({}, {"CF_NO_OPT": "1"}):
+            checked = run(*posix_cli, contracts, env={**os.environ, **options})
+            expect(checked, code=43)
+            assert "'checked' violates its precondition" in checked.stderr, checked.stderr
+            assert checked.stderr.count("precondition failed: n > 0") == 1, checked.stderr
+            assert checked.stderr.count("postcondition failed: result > 1") == 1, checked.stderr
+
+        contract_results = fixture(directory, "contract_results.vala", """
+            struct Pair {
+                public int value;
+                public int read () ensures (result == this.value) { return value; }
+            }
+            Pair pair (int n) ensures (result.value == n) {
+                Pair p = Pair ();
+                p.value = n;
+                return p;
+            }
+            int[] array (int n) requires (n > 0) ensures (result.length == 1) {
+                return { n };
+            }
+            void finish (ref int n) ensures (n == 42) { n += 2; }
+            int main () {
+                int[] empty = array (0);
+                int[] numbers = array (40);
+                int n = pair (numbers[0]).read ();
+                finish (ref n);
+                return n + empty.length;
+            }
+        """)
+        result = run(*posix_cli, contract_results)
+        expect(result, code=42)
+        assert result.stderr.count("precondition failed: n > 0") == 1, result.stderr
+        assert "postcondition failed" not in result.stderr, result.stderr
+
+        contract_opt = fixture(directory, "contract_opt.vala", """
+            int guarded (int*? p) requires (p != null) {
+                if (p == null) return 7;
+                return *p;
+            }
+            int constant_check () ensures (result == 42) { return 42; }
+            int main () {
+                int n = constant_check ();
+                return guarded (&n) + guarded (null);
+            }
+        """)
+        result = run(*posix_cli, "--netlist", contract_opt)
+        expect(result, code=42)
+        guarded = result.stderr.split("=== IP Core: guarded (", 1)[1].split("=== IP Core:", 1)[0]
+        assert sum(line.split()[1].startswith("BR") for line in guarded.splitlines()[1:]) == 1, guarded
+        proven = result.stderr.split("=== IP Core: constant_check (", 1)[1].split("=== IP Core:", 1)[0]
+        assert "BR" not in proven and "EXTERN_CALL" not in proven, proven
+
         wasm = directory / "program.wasm"
         expect(run(*posix_cli, "--wasm", "-o", wasm, optimized))
         if shutil.which("node"):
@@ -1456,6 +1528,9 @@ def main():
             ('const int A = B; const int B = A;', "circular constant"),
             ('const int N = 1 / 0;', "division by zero in constant expression"),
             ('const uint8 N = 300;', "constant is out of range"),
+            ('int read (int n) requires (n) { return n; }', "condition must be bool"),
+            ('int read () ensures (n > 0) { int n = 1; return n; }', "unknown name 'n'"),
+            ('void read () ensures (result > 0) {}', "unknown name 'result'"),
             ('#if GOBJECT\nvoid main () {}', "missing #endif"),
             ('#else\nvoid main () {}', "no matching #if"),
             ('void main () { switch (1) { case 1: break; case 1: break; } }', "duplicate switch case"),
@@ -1469,6 +1544,11 @@ def main():
         hosted = platform.machine() in ("arm64", "aarch64")
         if hosted:
             exe = directory / "program"
+            expect(run(*posix_cli, "-o", exe, contracts))
+            compiled = run(exe)
+            expect(compiled, code=43)
+            assert compiled.stderr.count("precondition failed: n > 0") == 1, compiled.stderr
+            assert compiled.stderr.count("postcondition failed: result > 1") == 1, compiled.stderr
             expect(run(*posix_cli, "-o", exe, formatting))
             expect(run(exe), formatted_output)
             expect(run(*posix_cli, "--exe", "-o", exe, constants))
@@ -1525,6 +1605,10 @@ def main():
             expect(run(CFABRIC, gtype, env=env), "gchararray GObject 1\n")
             gobject = fixture(directory, "gobject.vala", GOBJECT_CLASSES)
             gobject_output = "DerivedCounter\nchild:12\nparent:live 42\n"
+            checked = run(CFABRIC, contracts, env=env)
+            expect(checked, code=42)
+            assert "assertion 'n > 0' failed" in checked.stderr, checked.stderr
+            assert "runtime check failed: (result > 1)" in checked.stderr, checked.stderr
             expect(run(CFABRIC, gobject, env=env), gobject_output, code=42)
             expect(run(CFABRIC, gobject, env={**env, "CF_NO_OPT": "1"}), gobject_output, code=42)
             ginterfaces = fixture(directory, "ginterfaces.vala", GOBJECT_INTERFACES)

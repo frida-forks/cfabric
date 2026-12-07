@@ -111,6 +111,7 @@ typedef struct {
     CfStr name, space;
     VType result;
     uint32_t params, body, body_end, captures, specialization, interface_table, accessor_field;
+    uint32_t requires, ensures, first_guard, guard_count;
     uint16_t record, core, virtual_slot, interface_implementation, interface_thunk;
     uint16_t constructor_target, accessor_origin;
     uint8_t count;
@@ -119,6 +120,16 @@ typedef struct {
     bool closure_context, modifies_receiver, protected, virtual_decl, abstract, override;
     bool property_accessor, setter, automatic_accessor, native_constructor;
 } VFunction;
+
+typedef struct {
+    uint16_t wire;
+    int line;
+} VContractGuard;
+
+typedef struct {
+    uint16_t function, call;
+    int line;
+} VContractCall;
 
 #define V_MAX_GENERIC_PARAMS 8
 typedef struct {
@@ -196,6 +207,10 @@ typedef struct {
     size_t constant_count, constant_capacity;
     VCase *cases;
     size_t case_count, case_capacity;
+    VContractGuard *contract_guards;
+    size_t contract_guard_count, contract_guard_capacity;
+    VContractCall *contract_calls;
+    size_t contract_call_count, contract_call_capacity;
     VRecord records[MAX_STRUCTS];
     VFunction functions[MAX_CORES];
     VGeneric generics[MAX_STRUCTS];
@@ -268,11 +283,13 @@ typedef struct {
     uint16_t self, result;
     uint16_t depth;
     const VLoop *loop;
+    const VExpr *contract_result;
     uint64_t address_taken[16];
     uint64_t captured_names[16];
     uint8_t array_assignments[256];
     VType expected;
     bool constant_context, binding_source;
+    bool in_precondition;
 } VParser;
 
 enum VBindingFlags {
@@ -301,6 +318,7 @@ VAttributes vala_attributes(VParser *p);
 void vala_symbol(VParser *p, char *out, CfStr symbol);
 const char *vala_preprocess(VPreprocessor *pp, const char *directive, int line);
 uint32_t vala_string(VToken token);
+bool vala_contract_value(VParser *p, uint16_t wire, const Node *args, uint8_t count, uint64_t *value);
 VExpr vala_number(VParser *p, VToken token);
 VType vala_type(VParser *p, bool required);
 int vala_find_record(const VParser *p, CfStr space, CfStr name);
