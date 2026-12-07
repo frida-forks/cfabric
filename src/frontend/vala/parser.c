@@ -278,6 +278,16 @@ static int find_delegate(VParser *p, CfStr space, CfStr name) {
     return found;
 }
 
+static VType nullable_type(VParser *p, VType type) {
+    if (vala_is_numeric(type) || vala_is_enum(type) || vala_is_struct(p, type) ||
+        vala_types_equal(type, VT(TY_BOOL)))
+        type.boxed_value = true;
+    if (!vala_is_pointer(type))
+        cf_die(vala_line(p), "Vala: boxing this value type is unsupported");
+    type.nullable = true;
+    return type;
+}
+
 VType vala_type(VParser *p, bool required) {
     uint32_t start = p->pos;
     bool unowned = vala_take_word(p, CF_STR_LIT("unowned"));
@@ -352,26 +362,24 @@ VType vala_type(VParser *p, bool required) {
     }
     bool element_nullable = vala_kind(p) == '?' && p->unit->tokens[p->pos + 1].kind == '[' &&
                             p->unit->tokens[p->pos + 2].kind == ']';
-    if (element_nullable) p->pos++;
+    if (element_nullable) {
+        p->pos++;
+        type = nullable_type(p, type);
+    }
     if (vala_kind(p) == '[' && p->unit->tokens[p->pos + 1].kind == ']') {
         if (type.array) cf_die(vala_line(p), "Vala: nested array types are unsupported");
         p->pos += 2;
         type.array = true;
-        type.element_nullable = element_nullable;
+        type.element_nullable = type.nullable;
+        type.element_boxed = type.boxed_value;
+        type.nullable = type.boxed_value = false;
         VType element = vala_array_element(type);
         if (vala_types_equal(element, VT(TY_VOID)))
             cf_die(vala_line(p), "Vala: unsupported array element type");
-        if (element_nullable && (!vala_is_pointer(element) || vala_is_struct(p, element)))
-            cf_die(vala_line(p), "Vala: nullable value elements require array boxing");
     }
     if (vala_kind(p) == '?' && (required || p->unit->tokens[p->pos + 1].kind == V_ID ||
                                            p->unit->tokens[p->pos + 1].kind == ')')) {
-        if (vala_is_numeric(type) || vala_is_enum(type) || vala_is_struct(p, type) ||
-            vala_types_equal(type, VT(TY_BOOL)))
-            type.boxed_value = true;
-        if (!vala_is_pointer(type))
-            cf_die(vala_line(p), "Vala: boxing this value type is unsupported");
-        type.nullable = true;
+        type = nullable_type(p, type);
         p->pos++;
     }
     if (unowned && !type.array && !type.boxed_value && base != V_STRING &&
@@ -600,7 +608,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             cf_die(vala_line(p), "Vala: native array returns require a synchronous nonvirtual function");
         if (attr.no_length && !attr.null_terminated)
             cf_die(vala_line(p), "Vala: native array returns require a length output or a terminator");
-        if (element.boxed_value || vala_is_struct(p, element) || vala_is_delegate(element) ||
+        if (vala_is_struct(p, vala_box_contents(element)) || vala_is_delegate(element) ||
             (vala_is_compact(p, element) && !result.unowned && !vala_can_retain_class(p, element)) ||
             (!vala_posix_profile() && vala_types_equal(element, VT(TY_BOOL))))
             cf_die(vala_line(p), "Vala: unsupported native array result element type");
@@ -675,7 +683,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             }
             if (external && vala_is_struct(p, type))
                 cf_die(vala_line(p), "Vala: use pointer types for aggregate extern parameters");
-            if (external && type.array && vala_is_struct(p, vala_array_element(type)))
+            if (external && type.array && vala_is_struct(p, vala_box_contents(vala_array_element(type))))
                 cf_die(vala_line(p), "Vala: native record arrays require a binding ABI");
             if (vala_types_equal(type, VT(TY_VOID))) cf_die(vala_line(p), "Vala: parameter cannot have type void");
             bool no_length = external && type.array && ((!result.array && attr.no_length) || param_attr.no_length);
@@ -1671,6 +1679,7 @@ static bool top_level_declaration(const VParser *p) {
         }
     }
     while (token->kind == '*') token++;
+    if (token->kind == '?' && token[1].kind == '[' && token[2].kind == ']') token++;
     while (token->kind == '[' && token[1].kind == ']') token += 2;
     if (token->kind == '?') token++;
     return token->kind == V_ID;

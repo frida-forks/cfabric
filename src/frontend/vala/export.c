@@ -69,7 +69,7 @@ static bool supported_type(VParser *p, VType type) {
 
 static void c_type(FILE *file, VParser *p, VType type) {
     const VRecord *record = type_record(p, type);
-    unsigned pointers = type.stars + type.array + type.boxed_value;
+    unsigned pointers = type.stars + type.array + type.boxed_value + type.element_boxed;
     if (type.base == V_GTYPE) {
         fputs("GType", file);
     } else if (record) {
@@ -129,8 +129,7 @@ static bool callable(VParser *p, const VFunction *fn) {
     if (fn->entry || fn->async || fn->variadic || !supported_type(p, fn->result)) return false;
     if (fn->result.array) {
         VType element = vala_array_element(fn->result);
-        if (element.boxed_value ||
-            (!vala_posix_profile() && vala_types_equal(element, VT(TY_BOOL))))
+        if (!vala_posix_profile() && vala_types_equal(element, VT(TY_BOOL)))
             return false;
     }
     for (uint8_t i = 0; i < fn->count; i++) {
@@ -241,7 +240,7 @@ static void gir_type(FILE *file, VParser *p, VType type, bool array, unsigned le
         fprintf(file, "<array length=\"%u\" zero-terminated=\"0\" c:type=\"", length);
         c_type(file, p, type);
         fputs("\">", file);
-        type.array = false;
+        type = vala_array_element(type);
     }
     const VRecord *record = type_record(p, type);
     fputs("<type name=\"", file);

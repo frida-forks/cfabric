@@ -887,7 +887,7 @@ static VExpr primary(VParser *p) {
         vala_require_runtime(p);
         VType type = vala_type(p, true);
         if (vala_take(p, '[')) {
-            if (type.array || type.boxed_value || vala_types_equal(type, VT(TY_VOID)))
+            if (type.array || vala_types_equal(type, VT(TY_VOID)))
                 cf_die(vala_line(p), "Vala: unsupported array element type");
             int line = vala_line(p);
             VExpr size = vala_rvalue(p, vala_expr(p));
@@ -898,7 +898,8 @@ static VExpr primary(VParser *p) {
             VType array_type = type;
             array_type.array = true;
             array_type.element_nullable = type.nullable;
-            array_type.nullable = false;
+            array_type.element_boxed = type.boxed_value;
+            array_type.nullable = array_type.boxed_value = false;
             if (node->op == OP_CONST) {
                 int64_t count = g_cf.consts[node->imm];
                 uint64_t bytes = (uint64_t)count * vala_size(p, type);

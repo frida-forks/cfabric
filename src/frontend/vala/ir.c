@@ -25,7 +25,7 @@ bool vala_types_equal(VType a, VType b) {
     /* Existing type compatibility compares representation. Checked
      * nullability rules use the qualifier separately. */
     return a.base == b.base && a.stars == b.stars && a.array == b.array &&
-           a.boxed_value == b.boxed_value;
+           a.boxed_value == b.boxed_value && a.element_boxed == b.element_boxed;
 }
 
 bool vala_owns_string(VType type) {
@@ -99,17 +99,18 @@ bool vala_is_numeric(VType type) {
 }
 
 CType vala_abi_type(VType type) {
-    CType abi = {.base = type.base, .ptr_depth = type.stars + type.array + type.boxed_value};
+    bool boxed = type.boxed_value || type.element_boxed;
+    CType abi = {.base = type.base, .ptr_depth = type.stars + type.array + boxed};
     if (type.enum_kind) {
         abi.base = vala_enum_integer(type).base;
-    } else if (type.boxed_value && type.base == TY_BOOL && !vala_posix_profile()) {
+    } else if (boxed && type.base == TY_BOOL && !vala_posix_profile()) {
         abi.base = TY_I32;
     } else if (type.base == V_STRING) {
         abi.base = TY_I8;
         abi.ptr_depth++;
     } else if (type.base >= TY_STRUCT_BASE) {
         abi.base = TY_VOID;
-        if (!type.boxed_value) abi.ptr_depth++;
+        if (!boxed) abi.ptr_depth++;
     }
     return abi;
 }
@@ -1348,7 +1349,7 @@ static uint16_t array_bytes(VParser *p, VType type, uint16_t length) {
 }
 
 static bool array_has_pointer_terminator(VParser *p, VType element) {
-    return vala_owns_string(element) || vala_is_class(p, element);
+    return vala_owns_string(element) || vala_is_class(p, element) || vala_owns_value_box(element);
 }
 
 VExpr vala_array_item(VParser *p, VExpr array, uint16_t index) {

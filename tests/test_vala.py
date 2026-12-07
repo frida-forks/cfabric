@@ -3617,6 +3617,7 @@ def test_public_array_returns(directory, hosted):
             }
             public unowned int[] view (unowned int[] values) { return values; }
             public Sequence[] sequences () { return {new Sequence (), new Sequence ()}; }
+            public bool?[] flags () { return {false, null, true}; }
             public class Sequence : GLib.Object {
                 public int[] first () { return {20, 22}; }
                 public string[] labels () { return {"first", "last"}; }
@@ -3665,6 +3666,12 @@ def test_public_array_returns(directory, hosted):
             g_object_unref(sequences[0]);
             g_object_unref(sequences[1]);
             g_free(sequences);
+            gboolean **boxes = numbers_flags(&size);
+            if (!boxes || size != 3 || !boxes[0] || *boxes[0] || boxes[1] ||
+                !boxes[2] || !*boxes[2] || boxes[3]) return 9;
+            g_free(boxes[0]);
+            g_free(boxes[2]);
+            g_free(boxes);
             array = numbers_sequence_first(sequence, &size);
             int result = array && size == 2 ? array[0] + array[1] : 5;
             g_free(array);
@@ -3680,6 +3687,8 @@ def test_public_array_returns(directory, hosted):
             var sequence = new Numbers.Sequence ();
             Numbers.Sequence[] sequences = Numbers.sequences ();
             if (sequences.length != 2 || sequences[1].first ().length != 2) return 5;
+            bool?[] flags = Numbers.flags ();
+            if (flags.length != 3 || flags[0] != false || flags[1] != null || flags[2] != true) return 6;
             string[] labels = sequence.labels ();
             if (labels.length != 2 || labels[0] != "first" || labels[1] != "last") return 4;
             try {
@@ -4008,6 +4017,62 @@ def test_owned_record_arrays(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_boxed_value_arrays(directory, hosted):
+    source = fixture(directory, "boxed_value_arrays.vala", """
+        class TrackBox {
+            public static int destroyed;
+            public int value;
+            public TrackBox (int value) { this.value = value; }
+            ~TrackBox () { destroyed++; }
+        }
+        struct EntryBox {
+            public TrackBox owner;
+            public string label;
+            public EntryBox (int n) {
+                owner = new TrackBox (n);
+                label = "slot";
+            }
+        }
+        EntryBox?[] entries () { return {EntryBox (22), null}; }
+        int?[] initial () { return {20, null, 22}; }
+        int main () {
+            int?[] numbers = initial ();
+            int?[] copy = numbers;
+            numbers[0] = 11;
+            numbers += copy[0];
+            int?[] tail = numbers[2:];
+            bool?[] flags = new bool?[3];
+            flags[0] = false;
+            flags[2] = true;
+            if (numbers[1] != null || copy[0] != 20 || tail.length != 2 || tail[1] != 20 ||
+                flags[0] != false || flags[1] != null || flags[2] != true ||
+                initial ()[0] != 20) return 1;
+            {
+                EntryBox?[] owners = entries ();
+                EntryBox?[] backup = owners;
+                owners[0] = EntryBox (11);
+                if (backup[0] == null || owners[1] != null || TrackBox.destroyed != 0) return 2;
+                EntryBox found = (EntryBox)backup[0];
+                if (found.label != "slot" || found.owner.value != 22) return 3;
+            }
+            if (TrackBox.destroyed != 2) return 4;
+            return (int)tail[0] + (int)tail[1];
+        }
+    """)
+    env = {**os.environ, "G_DEBUG": "fatal-warnings", "MallocScribble": "1", "MALLOC_PERTURB_": "173"}
+    for profile in ("gobject", "posix"):
+        expect(run(CFABRIC, f"--profile={profile}", source, env=env), code=42)
+        if hosted:
+            executable = directory / f"boxed_arrays_{profile}"
+            expect(run(CFABRIC, f"--profile={profile}", "-o", executable, source))
+            expect(run(executable, env=env), code=42)
+    valac = shutil.which("valac")
+    if valac:
+        executable = directory / "reference_boxed_arrays"
+        expect(run(valac, "--directory", directory, "-o", executable, source, cwd=directory))
+        expect(run(executable, env=env), code=42)
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     disabled = enabled.returncode and "disabled at build time" in enabled.stderr
@@ -4048,6 +4113,7 @@ def main():
         test_owned_string_arrays(directory, hosted)
         test_owned_object_arrays(directory, hosted)
         test_owned_record_arrays(directory, hosted)
+        test_boxed_value_arrays(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"
