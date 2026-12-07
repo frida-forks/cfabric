@@ -374,7 +374,7 @@ static void a_frame_mem_q(uint32_t op, uint32_t reg, uint32_t off, uint32_t outg
 static bool arm_op_is_vec(uint8_t op) {
     return op == OP_VLOAD || op == OP_VSPLAT || op == OP_VADD || op == OP_VSUB ||
            op == OP_VMUL || op == OP_VFMA || op == OP_VBIT || op == OP_VMIN ||
-           op == OP_VMAX || op == OP_VCMPEQZ;
+           op == OP_VMAX || op == OP_VCMPEQZ || op == OP_VPADAL;
 }
 
 static void a_frame_mem(uint32_t op, uint32_t reg, uint32_t off, uint32_t outgoing) {
@@ -2244,6 +2244,33 @@ static void emit_one_core_arm64(IPCore *core) {
              * and PnR never assigns them, so the loop cannot clobber a live
              * wire; dest/source keep their registers for the unrolled tail. */
             uint32_t iters = size >> 4, tail = size & 15u, head = 0;
+            /* Small blocks: unroll instead of paying for loop setup.  x0/x1
+             * are argument registers, dead after the prologue. */
+            if (size <= 64) {
+                uint32_t off = 0;
+                for (; off + 16 <= size; off += 16) {
+                    uint32_t imm7 = (off / 8u) << 15;
+                    if (copy) {
+                        emit32(0xA9400000u | imm7 | (1u << 10) | (source << 5)); /* ldp x0,x1,[src] */
+                        emit32(0xA9000000u | imm7 | (1u << 10) | (dest << 5));   /* stp x0,x1,[dst] */
+                    } else {
+                        emit32(0xA9000000u | imm7 | (31u << 10) | (dest << 5) | 31u); /* stp xzr,xzr */
+                    }
+                }
+                for (; off + 8 <= size; off += 8) {
+                    if (copy) emit_arm_mem_op(false, MEM_I64, 0, source, WIRE_NONE, 0, (int32_t)off);
+                    emit_arm_mem_op(true, MEM_I64, copy ? 0u : 31u, dest, WIRE_NONE, 0, (int32_t)off);
+                }
+                for (; off < size;) {
+                    uint32_t left = size - off;
+                    unsigned width = left >= 4 ? 4 : left >= 2 ? 2 : 1;
+                    uint8_t kind = width == 4 ? MEM_U32 : width == 2 ? MEM_U16 : MEM_U8;
+                    if (copy) emit_arm_mem_op(false, kind, 0, source, WIRE_NONE, 0, (int32_t)off);
+                    emit_arm_mem_op(true, kind, copy ? 0u : 31u, dest, WIRE_NONE, 0, (int32_t)off);
+                    off += width;
+                }
+                break;
+            }
             if (iters) {
                 a_mov_reg(0, dest);                             /* x0 = dst cursor */
                 if (copy) a_mov_reg(1, source);                 /* x1 = src cursor */
@@ -2923,11 +2950,13 @@ static void emit_one_core_arm64(IPCore *core) {
             uint32_t vd = dst_fp_reg(n, 0);
             uint32_t opc = 0;
             if (op == OP_VADD) {
-                opc = (n->aux == VEC_I32x4) ? 0x4EA08400u :
+                opc = (n->aux == VEC_I8x16) ? 0x4E208400u :   /* add.16b */
+                      (n->aux == VEC_I32x4) ? 0x4EA08400u :
                       (n->aux == VEC_I64x2) ? 0x4EE08400u :
                       (n->aux == VEC_F32x4) ? 0x4E20D400u : 0x4E60D400u;
             } else if (op == OP_VSUB) {
-                opc = (n->aux == VEC_I32x4) ? 0x6EA08400u :
+                opc = (n->aux == VEC_I8x16) ? 0x6E208400u :   /* sub.16b */
+                      (n->aux == VEC_I32x4) ? 0x6EA08400u :
                       (n->aux == VEC_I64x2) ? 0x6EE08400u :
                       (n->aux == VEC_F32x4) ? 0x4EA0D400u : 0x4EE0D400u;
             } else if (op == OP_VMIN) {
@@ -2970,6 +2999,26 @@ static void emit_one_core_arm64(IPCore *core) {
             uint32_t vn = load_fp_op(n->in0, 0);
             uint32_t vd = dst_fp_reg(n, 0);
             emit32(0x4E209800u | (vn << 5) | vd); /* cmeq vd.16b, vn.16b, #0 */
+            store_fp_dst(n, vd);
+            break;
+        }
+        case OP_VPADAL: {
+            /* acc.4s += pairwise-widen(u8 src) twice: uaddlp to u16, then
+             * uadalp to u32.  All 16 source bytes land in the accumulator.
+             * v0-v2 are the only scratch registers (as VFMA assumes); v8-v15
+             * are call-crossing slots and v16-v31 combinational wires. */
+            uint32_t va = load_fp_op(n->in0, 0);
+            uint32_t vs = load_fp_op(n->in1, 1);
+            uint32_t vd = dst_fp_reg(n, 0);
+            if (vd == va) {
+                uint32_t tmp = (vs != 0u && va != 0u) ? 0u : (vs != 1u && va != 1u) ? 1u : 2u;
+                emit32(0x6E202800u | (vs << 5) | tmp);  /* uaddlp tmp.8h, vs.16b */
+                emit32(0x6E606800u | (tmp << 5) | va);  /* uadalp va.4s, tmp.8h */
+            } else {
+                emit32(0x6E202800u | (vs << 5) | vd);   /* uaddlp vd.8h, vs.16b */
+                emit32(0x6E606800u | (vd << 5) | va);   /* uadalp va.4s, vd.8h */
+                a_vmov_reg(vd, va);
+            }
             store_fp_dst(n, vd);
             break;
         }

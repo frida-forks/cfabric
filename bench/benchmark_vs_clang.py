@@ -125,6 +125,22 @@ static uint64_t bench_kernel(int z) {
     return (uint64_t)cnt;
 }
 """),
+    "Byte Sum N=1M": (1000, 4000, """
+static unsigned char g_byte_sum_buf[1u << 20];
+static uint64_t bench_kernel(int z) {
+    static int ready;
+    if (!ready) {
+        for (unsigned i = 0; i < (1u << 20); i++)
+            g_byte_sum_buf[i] = (unsigned char)(i * 131u + 7u);
+        ready = 1;
+    }
+    /* z is volatile, so the sum cannot be hoisted out of the timed loop. */
+    unsigned n = (1u << 20) - (unsigned)z;
+    unsigned long s = 0;
+    for (unsigned i = 0; i < n; i++) s += g_byte_sum_buf[i];
+    return (uint64_t)s;
+}
+"""),
     "fib(35)": (2, 6, """
 static int fib(int n) {
     if (n <= 1) return n;

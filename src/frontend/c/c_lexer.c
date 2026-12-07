@@ -50,6 +50,12 @@
 static char   s_pp_arena[PP_STATIC_ARENA_SIZE];
 static size_t s_pp_arena_used;
 
+/* Direct-mapped dedup for string literals: identical literals share one slot
+ * in g_cf.str_pool (and therefore one data-arena copy and one address).
+ * Best-effort - a collision only costs a missed dedup, never correctness. */
+#define LITERAL_DEDUP_SLOTS 1024u
+static struct { uint32_t off, hash; uint16_t len; } s_literal_dedup[LITERAL_DEDUP_SLOTS];
+
 typedef struct {
     char *data;
     size_t len;
@@ -255,6 +261,15 @@ typedef struct {
     int64_t  mtime_ns;
     int64_t  size;
     uint32_t off;
+    /* Multiple-include optimisation: when the file is wrapped in a classic
+     * include guard (or starts with #pragma once) a repeat include can be
+     * skipped without reading or preprocessing it again.  guard_off/len name
+     * the guard macro inside the arena; kind 2 = #pragma once and `seen`
+     * records that it has been processed at least once. */
+    uint32_t guard_off;
+    uint16_t guard_len;
+    uint8_t  guard_kind;
+    uint8_t  seen;
 } IncCacheFile;
 
 static IncCacheFile s_inc_cache[INC_CACHE_FILES];
@@ -950,6 +965,158 @@ static bool read_include_text(int fd, PpBuffer *buf, CfStr prefix) {
     }
 }
 
+/* ---- Multiple-include optimisation --------------------------------------
+ * A header wrapped in the classic guard
+ *
+ *     #ifndef FOO_H
+ *     #define FOO_H
+ *     ...
+ *     #endif
+ *
+ * (or starting with #pragma once) is skipped on a repeat include once FOO_H
+ * is defined.  Skipping the text keeps diagnostics correct: the line map is
+ * anchored on (source line, pp line) deltas, and both counters simply advance
+ * one for the directive line instead of the header's lines, so the delta is
+ * unchanged and every later token maps to the same source line.
+ *
+ * Detection is deliberately conservative: the guard must be the first
+ * directive, the #define must follow immediately, there must be no #else or
+ * #elif at the guard's own level, and nothing but comments may follow the
+ * closing #endif.  Anything else falls back to normal preprocessing. */
+typedef struct {
+    uint8_t     kind;      /* 0 none, 1 include guard, 2 #pragma once */
+    const char *name;
+    size_t      name_len;
+} IncludeGuard;
+
+static const char *scan_ws(const char *q, const char *end) {
+    while (q < end && (*q == ' ' || *q == '\t' || *q == '\r')) q++;
+    return q;
+}
+
+/* `!defined(NAME)` / `!defined NAME`, with an optional trailing comment. */
+static bool scan_not_defined(const char *q, const char *end,
+                             const char **name, size_t *name_len) {
+    q = scan_ws(q, end);
+    if (q >= end || *q != '!') return false;
+    q = scan_ws(q + 1, end);
+    if (end - q < 7 || memcmp(q, "defined", 7) != 0) return false;
+    q = scan_ws(q + 7, end);
+    bool paren = q < end && *q == '(';
+    if (paren) q = scan_ws(q + 1, end);
+    const char *s = q;
+    while (q < end && is_ident_char(*q)) q++;
+    if (q == s) return false;
+    *name = s;
+    *name_len = (size_t)(q - s);
+    if (paren) {
+        q = scan_ws(q, end);
+        if (q >= end || *q != ')') return false;
+        q++;
+    }
+    q = scan_ws(q, end);
+    return q == end || (q + 1 < end && q[0] == '/' && (q[1] == '/' || q[1] == '*'));
+}
+
+static IncludeGuard scan_include_guard(const char *s, size_t n) {
+    IncludeGuard g = {0};
+    const char *p = s, *end = s + n;
+    bool in_block = false, after_end = false, awaiting_define = false;
+    int depth = 0;
+    int directives = 0;
+    const char *guard = NULL;
+    size_t guard_len = 0;
+
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        const char *le = nl ? nl : end;
+        const char *q = p;
+        p = nl ? nl + 1 : end;
+
+        for (;;) {  /* strip leading whitespace and comments */
+            if (in_block) {
+                while (q + 1 < le && !(q[0] == '*' && q[1] == '/')) q++;
+                if (q + 1 < le) { in_block = false; q += 2; continue; }
+                q = le;
+                break;
+            }
+            q = scan_ws(q, le);
+            if (q + 1 < le && q[0] == '/' && q[1] == '*') { in_block = true; q += 2; continue; }
+            if (q + 1 < le && q[0] == '/' && q[1] == '/') { q = le; break; }
+            break;
+        }
+        if (q >= le) continue;  /* blank or comment-only line */
+
+        if (*q != '#') {
+            if (directives == 0 || after_end) return (IncludeGuard){0};
+            continue;  /* ordinary code inside the guard */
+        }
+        q++;
+        q = scan_ws(q, le);
+        const char *kw = q;
+        while (q < le && is_ident_char(*q)) q++;
+        size_t kw_len = (size_t)(q - kw);
+        q = scan_ws(q, le);
+
+        if (after_end) return (IncludeGuard){0};  /* content after #endif */
+
+        if (directives++ == 0) {
+            if (kw_len == 6 && memcmp(kw, "pragma", 6) == 0) {
+                if (le - q >= 4 && memcmp(q, "once", 4) == 0 &&
+                    (q + 4 == le || q[4] == ' ' || q[4] == '\t' ||
+                     (q + 5 < le && q[4] == '/' && q[5] == '*'))) {
+                    g.kind = 2;
+                }
+                return g;
+            }
+            if (kw_len == 6 && memcmp(kw, "ifndef", 6) == 0) {
+                const char *ns = q;
+                while (q < le && is_ident_char(*q)) q++;
+                if (q == ns) return (IncludeGuard){0};
+                guard = ns;
+                guard_len = (size_t)(q - ns);
+            } else if (kw_len == 2 && memcmp(kw, "if", 2) == 0) {
+                if (!scan_not_defined(q, le, &guard, &guard_len)) return (IncludeGuard){0};
+            } else {
+                return (IncludeGuard){0};
+            }
+            depth = 1;
+            awaiting_define = true;
+            continue;
+        }
+
+        if (awaiting_define) {
+            awaiting_define = false;
+            const char *ns = q;
+            while (q < le && is_ident_char(*q)) q++;
+            if (kw_len != 6 || memcmp(kw, "define", 6) != 0 ||
+                (size_t)(q - ns) != guard_len || memcmp(ns, guard, guard_len) != 0)
+                return (IncludeGuard){0};
+            continue;
+        }
+
+        if (kw_len == 2 && memcmp(kw, "if", 2) == 0) depth++;
+        else if (kw_len == 5 && memcmp(kw, "ifdef", 5) == 0) depth++;
+        else if (kw_len == 6 && memcmp(kw, "ifndef", 6) == 0) depth++;
+        else if (kw_len == 5 && memcmp(kw, "endif", 5) == 0) {
+            if (--depth <= 0) { depth = 0; after_end = true; }
+        } else if (depth == 1 &&
+                   ((kw_len == 4 && memcmp(kw, "else", 4) == 0) ||
+                    (kw_len == 4 && memcmp(kw, "elif", 4) == 0) ||
+                    (kw_len == 7 && memcmp(kw, "elifdef", 7) == 0) ||
+                    (kw_len == 8 && memcmp(kw, "elifndef", 8) == 0))) {
+            return (IncludeGuard){0};
+        }
+    }
+
+    if (after_end && !awaiting_define && guard) {
+        g.kind = 1;
+        g.name = guard;
+        g.name_len = guard_len;
+    }
+    return g;
+}
+
 static bool include_file(CfStr name, CfStr dir, bool quoted, int depth, int line) {
     PpBuffer *path_buf = &s_inc_paths[depth];
     struct stat st;
@@ -978,11 +1145,15 @@ static bool include_file(CfStr name, CfStr dir, bool quoted, int depth, int line
     int64_t mt   = inc_mtime_ns(&st);
     int64_t size = (int64_t)st.st_size;
     for (uint32_t i = 0; i < s_inc_cache_count; i++) {
-        const IncCacheFile *e = &s_inc_cache[i];
-        if (e->mtime_ns == mt && e->size == size && cf_str_eq(e->path, path_text)) {
-            preprocess_text(s_inc_cache_arena + e->off, depth + 1, child_dir, true);
+        IncCacheFile *e = &s_inc_cache[i];
+        if (e->mtime_ns != mt || e->size != size || !cf_str_eq(e->path, path_text)) continue;
+        if (e->guard_kind == 1 &&
+            find_macro(cf_str(s_inc_cache_arena + e->guard_off, e->guard_len)) >= 0)
             return true;
-        }
+        if (e->guard_kind == 2 && e->seen)
+            return true;
+        preprocess_text(s_inc_cache_arena + e->off, depth + 1, child_dir, true);
+        return true;
     }
 
     int fd = open(path, O_RDONLY);
@@ -1011,6 +1182,28 @@ static bool include_file(CfStr name, CfStr dir, bool quoted, int depth, int line
             memcpy(key, path, path_text.len);
             e->path = cf_str(key, path_text.len);
             s_inc_cache_used += (uint32_t)path_text.len;
+
+            /* Record the guard once, then a repeat include is a lookup. */
+            IncludeGuard guard = scan_include_guard(dst, (size_t)n);
+            if (guard.kind) {
+                uint32_t room = INC_CACHE_ARENA - s_inc_cache_used;
+                uint32_t glen = guard.name_len > 255 ? 255u : (uint32_t)guard.name_len;
+                if (guard.kind == 2 || glen < room) {
+                    if (guard.kind == 1) {
+                        memcpy(s_inc_cache_arena + s_inc_cache_used, guard.name, glen);
+                        e->guard_off = s_inc_cache_used;
+                        e->guard_len = (uint16_t)glen;
+                        s_inc_cache_used += glen;
+                    }
+                    e->guard_kind = guard.kind;
+                    if (guard.kind == 2) e->seen = 1;
+                }
+            }
+            /* The guard can already be set on the first include (another file
+             * defining it, or a recursive include). */
+            if (e->guard_kind == 1 &&
+                find_macro(cf_str(s_inc_cache_arena + e->guard_off, e->guard_len)) >= 0)
+                return true;
             preprocess_text(dst, depth + 1, child_dir, true);
             return true;
         }
@@ -1657,6 +1850,7 @@ static void preprocess_source(const char *src) {
     cf_pp_reset_virtual_headers();
     g_cf.tok_count = 0;
     g_cf.str_used  = 0;
+    memset(s_literal_dedup, 0, sizeof(s_literal_dedup));
 
     DEFINE_MACRO("__STDC__", "1");
     {
@@ -1959,22 +2153,25 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
         /* String literal (automatically concatenates adjacent "..." "...") */
         if (*p == '"') {
             uint32_t off = g_cf.str_used;
+            uint32_t lit_len = 0;
             while (*p == '"') {
                 p++;
-                while (*p && *p != '"') {
+                for (;;) {
+                    /* Copy an ordinary run in one go: strcspn skips to the next
+                     * quote, backslash or raw newline, so a literal costs one
+                     * cf_store_literal per run instead of one per byte. */
+                    size_t run = strcspn(p, "\"\\\n");
+                    if (run) { cf_store_literal(p, run); lit_len += (uint32_t)run; p += run; }
+                    if (*p != '\\' && *p != '\n') break;  /* '"' or NUL */
+                    if (*p == '\n') { line++; p++; continue; }
+                    /* A backslash-newline inside a literal is line splicing
+                     * (C99 5.1.1.2): it contributes no character. */
+                    if (p[1] == '\n') { p += 2; line++; continue; }
                     char bytes[4];
-                    size_t len = 1;
-                    if (*p == '\\') {
-                        /* A backslash-newline inside a literal is line splicing
-                         * (C99 5.1.1.2): it contributes no character. */
-                        if (p[1] == '\n') { p += 2; line++; continue; }
-                        p++;
-                        len = string_escape(&p, line, bytes);
-                    } else {
-                        if (*p == '\n') line++;
-                        bytes[0] = *p++;
-                    }
+                    p++;
+                    size_t len = string_escape(&p, line, bytes);
                     cf_store_literal(bytes, len);
+                    lit_len += (uint32_t)len;
                 }
                 if (*p != '"') {
                     cf_die((int)line, "unterminated string literal");
@@ -1992,10 +2189,26 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
                     line = look_line;
                 }
             }
-            uint32_t slen = g_cf.str_used - off;
-            if (slen > UINT16_MAX) cf_die((int)line, "string literal exceeds %u bytes", (unsigned)UINT16_MAX);
-            cf_store_literal("", 1);
-            emit_tok(TOK_STR, (uint16_t)slen, line, (int64_t)off);
+            if (lit_len > UINT16_MAX) cf_die((int)line, "string literal exceeds %u bytes", (unsigned)UINT16_MAX);
+            /* Identical literals share one pool slot (and one runtime address,
+             * which C permits).  The duplicate bytes are the tail of the pool,
+             * so rolling str_used back is safe: nothing refers to them yet. */
+            uint32_t hash = cf_str_hash(cf_str(g_cf.str_pool + off, lit_len));
+            uint32_t slot = hash & (LITERAL_DEDUP_SLOTS - 1u);
+            uint32_t use = off;
+            if (lit_len && s_literal_dedup[slot].hash == hash &&
+                s_literal_dedup[slot].len == lit_len &&
+                memcmp(g_cf.str_pool + s_literal_dedup[slot].off,
+                       g_cf.str_pool + off, lit_len) == 0) {
+                g_cf.str_used = off;
+                use = s_literal_dedup[slot].off;
+            } else {
+                s_literal_dedup[slot].off = off;
+                s_literal_dedup[slot].hash = hash;
+                s_literal_dedup[slot].len = (uint16_t)lit_len;
+                cf_store_literal("", 1);   /* keep the pool NUL-terminated */
+            }
+            emit_tok(TOK_STR, (uint16_t)lit_len, line, (int64_t)use);
             continue;
         }
 

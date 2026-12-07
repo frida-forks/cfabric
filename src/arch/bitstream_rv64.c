@@ -23,6 +23,8 @@
 #define RV_T2    7u   /* Scratch 2 */
 #define RV_S0    8u   /* Frame pointer (fp) */
 #define RV_A0   10u   /* a0..a7 = 10..17 */
+#define RV_A1   (RV_A0 + 1u)
+#define RV_A2   (RV_A0 + 2u)
 
 #define RV_FT0   0u   /* FP Scratch 0 */
 #define RV_FT1   1u   /* FP Scratch 1 */
@@ -1631,6 +1633,24 @@ static void emit_one_core_rv64(IPCore *core) {
             uint32_t source = copy ? load_int_op(n->in1, RV_T1) : 0;
             uint32_t dst = RV_A0, src = RV_A0 + 1, cnt = RV_A0 + 2;
             uint32_t iters = size >> 4, tail = size & 15u, head = 0;
+            /* Small blocks: unroll instead of paying for loop setup.  a2 is
+             * an argument register, dead after the prologue. */
+            if (size <= 64) {
+                uint32_t off = 0;
+                for (; off + 8 <= size; off += 8) {
+                    if (copy) { rv_ld(RV_A2, source, (int32_t)off); rv_sd(RV_A2, dest, (int32_t)off); }
+                    else      { rv_sd(RV_ZERO, dest, (int32_t)off); }
+                }
+                for (; off < size;) {
+                    uint32_t left = size - off;
+                    unsigned width = left >= 4 ? 4 : left >= 2 ? 2 : 1;
+                    uint8_t kind = width == 4 ? MEM_U32 : width == 2 ? MEM_U16 : MEM_U8;
+                    if (copy) emit_rv_mem_op(false, kind, RV_A2, source, WIRE_NONE, 0, (int32_t)off);
+                    emit_rv_mem_op(true, kind, copy ? RV_A2 : RV_ZERO, dest, WIRE_NONE, 0, (int32_t)off);
+                    off += width;
+                }
+                break;
+            }
             if (iters) {
                 rv_mv(dst, dest);                          /* a0 = dst cursor */
                 if (copy) rv_mv(src, source);              /* a1 = src cursor */
@@ -1640,11 +1660,14 @@ static void emit_one_core_rv64(IPCore *core) {
                 if (copy) {
                     rv_ld(RV_T0, src, 0);                   /* ld  t0, 0(a1) */
                     rv_sd(RV_T0, dst, 0);                   /* sd  t0, 0(a0) */
-                    rv_addi(src, src, 8);                   /* addi a1, a1, 8 */
+                    rv_ld(RV_T0, src, 8);                   /* ld  t0, 8(a1) */
+                    rv_sd(RV_T0, dst, 8);                   /* sd  t0, 8(a0) */
+                    rv_addi(src, src, 16);                  /* addi a1, a1, 16 */
                 } else {
                     rv_sd(RV_ZERO, dst, 0);                 /* sd  zero, 0(a0) */
+                    rv_sd(RV_ZERO, dst, 8);                 /* sd  zero, 8(a0) */
                 }
-                rv_addi(dst, dst, 8);                       /* addi a0, a0, 8 */
+                rv_addi(dst, dst, 16);                      /* addi a0, a0, 16 */
                 rv_addi(cnt, cnt, -1);                      /* addi a2, a2, -1 */
                 rv_emit_cond_br(1u, cnt, RV_ZERO, lbl);     /* bne a2, zero, loop */
                 head = iters << 4;

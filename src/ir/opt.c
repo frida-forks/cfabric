@@ -2349,7 +2349,7 @@ uint32_t cf_op_latency(uint8_t op) {
         return 4u;
     case OP_MUL: case OP_FMUL: case OP_FADD: case OP_FSUB:
     case OP_DSP_MADD: case OP_DSP_MSUB: case OP_DSP_FMADD: case OP_DSP_FMSUB:
-    case OP_VMUL: case OP_VFMA:
+    case OP_VMUL: case OP_VFMA: case OP_VPADAL:
         return 3u;
     case OP_LABEL: case OP_NOP: case OP_CONST: case OP_ARG:
         return 0u;

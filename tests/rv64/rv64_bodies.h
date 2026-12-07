@@ -460,11 +460,27 @@ static uint64_t t_fpconv(void) {
     return h;
 }
 
+/* ---- 24. large aggregate copies (the MEM_BLOCK register loop) ---- */
+static uint64_t t_bulkcopy(void) {
+    typedef struct { uint64_t w[16]; } Big;
+    Big a, b;
+    uint64_t h = 0;
+    for (int i = 0; i < 16; i++) a.w[i] = (uint64_t)i * 0x9E3779B97F4A7C15ULL + 7u;
+    for (int r = 0; r < 12; r++) {
+        b = a;                              /* one 128-byte block copy */
+        a.w[r & 15] ^= b.w[15 - (r & 15)];
+        h += b.w[r & 15] ^ b.w[15 - (r & 15)];
+        h = (h << 3) | (h >> 61);
+    }
+    for (int i = 0; i < 16; i++) h += b.w[i];
+    return h;
+}
+
 static uint64_t (*const rv64_tests[])(void) = {
     t_arith,  t_divmod, t_mux,    t_loops,  t_rec,    t_mem,
     t_fp,     t_bits,   t_globals, t_fnptr, t_mandel, t_sieve,
     t_merge,  t_args,   t_fpargs, t_divconst, t_switch, t_strings,
-    t_widths, t_compound, t_ptrs, t_static, t_pressure, t_fpconv
+    t_widths, t_compound, t_ptrs, t_static, t_pressure, t_fpconv, t_bulkcopy
 };
 #define RV64_N_TESTS ((int)(sizeof(rv64_tests) / sizeof(rv64_tests[0])))
 

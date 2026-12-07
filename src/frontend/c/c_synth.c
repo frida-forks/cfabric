@@ -2032,6 +2032,31 @@ static ExprVal synth_float_classification(enum FloatClassification kind) {
     return (ExprVal){result, make_type(TY_I32)};
 }
 
+/* A string literal argument materialises as OP_STR_ADDR with the pool offset
+ * in imm; the pool is NUL-terminated, so its text is recoverable here. */
+static bool literal_text(uint16_t wire, const char **text) {
+    if (wire == WIRE_NONE || wire >= g_cf.node_count) return false;
+    const Node *n = &g_cf.nodes[wire];
+    if (n->op != OP_STR_ADDR) return false;
+    *text = g_cf.str_pool + n->imm;
+    return true;
+}
+
+/* Constant-fold libc string calls whose result is fully specified.  strcmp and
+ * friends are deliberately absent: only the sign of their result is defined, so
+ * folding them could change programs that compare the exact value. */
+static bool fold_string_builtin(CfStr name, const ExprVal *args, uint8_t nargs,
+                                uint32_t bucket, ExprVal *out) {
+    if (nargs != 1 || !cf_str_eq(name, CF_STR_LIT("strlen"))) return false;
+    int eid = find_symbol_in_bucket(SYM_EXTERN, name, bucket);
+    if (eid < 0 || g_cf.externs[eid].is_var ||
+        find_symbol_in_bucket(SYM_CORE, name, bucket) >= 0) return false;
+    const char *text;
+    if (!literal_text(args[0].wire, &text)) return false;
+    *out = (ExprVal){emit_const_int((int64_t)strlen(text)), g_cf.externs[eid].ret_type};
+    return true;
+}
+
 static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
     expect_tok(TOK_LPAREN, "'('");
 
@@ -2238,6 +2263,11 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
         }
     }
     expect_tok(TOK_RPAREN, "')'");
+
+    {
+        ExprVal folded;
+        if (fold_string_builtin(name, args, nargs, bucket, &folded)) return folded;
+    }
 
     /* Check internal IP Core first, then Extern C FFI */
     int cid = find_symbol_in_bucket(SYM_CORE, name, bucket);
@@ -5334,6 +5364,15 @@ static bool try_synth_simd_for_impl(uint32_t in_s, uint32_t in_e, uint32_t body_
                 else if (a_arr.base_ty == TY_F32 && acc_loc->type.base == TY_F32) ok_red = true;
                 else if (a_arr.base_ty == TY_I32 && acc_loc->type.base == TY_I32) ok_red = true;
                 else if (a_arr.base_ty == TY_I64 && acc_loc->type.base == TY_I64 && !is_dot) ok_red = true;
+                /* u8 sums widen each 16-byte load into u32 lanes (OP_VPADAL),
+                 * so a byte lane never overflows.  The x64 SWAR path is kept:
+                 * its allocator has no register outside every pool to use as
+                 * scratch, unlike ARM64's v8-v15. */
+                else if (a_arr.base_ty == TY_U8 && !is_dot &&
+                         g_cf.target_arch == ARCH_ARM64 && !(g_cf.cli_flags & CLI_VERILOG) &&
+                         (acc_loc->type.base == TY_I32 || acc_loc->type.base == TY_U32 ||
+                          acc_loc->type.base == TY_I64 || acc_loc->type.base == TY_U64))
+                    ok_red = true;
 
                 if (ok_red) {
                     int step_e = a_arr.lanes * 2; /* 32 bytes/iter */
@@ -5353,9 +5392,12 @@ static bool try_synth_simd_for_impl(uint32_t in_s, uint32_t in_e, uint32_t body_
                     emit_node(OP_BRZ, 0, 0, c0, WIRE_NONE, WIRE_NONE, (int32_t)lbl_rem_check);
 
                     bool is_fp = (a_arr.base_ty == TY_F32 || a_arr.base_ty == TY_F64);
+                    bool u8_sum = (a_arr.base_ty == TY_U8);
+                    /* Byte sums accumulate in 32-bit lanes after widening. */
+                    uint8_t acc_kind = u8_sum ? VEC_I32x4 : a_arr.vec_kind;
                     uint16_t z_sc = is_fp ? (a_arr.base_ty == TY_F32 ? emit_const_f32(0.0f) : emit_const_f64(0))
                                           : emit_const_int(0);
-                    uint16_t vz   = emit_node(OP_VSPLAT, FLAG_PURE | FLAG_FLOAT, a_arr.vec_kind, z_sc, WIRE_NONE, WIRE_NONE, 0);
+                    uint16_t vz   = emit_node(OP_VSPLAT, FLAG_PURE | FLAG_FLOAT, acc_kind, z_sc, WIRE_NONE, WIRE_NONE, 0);
                     uint16_t ab   = emit_simd_arr_base(&a_arr);
                     uint16_t siv  = emit_simd_scaled_iv(iv0, a_arr.elem_sh);
                     uint16_t slm  = emit_simd_scaled_iv(lim, a_arr.elem_sh);
@@ -5389,6 +5431,9 @@ static bool try_synth_simd_for_impl(uint32_t in_s, uint32_t in_e, uint32_t body_
                                 ac0 = emit_node(OP_VADD, FLAG_PURE | FLAG_FLOAT, a_arr.vec_kind, ac0, m0, WIRE_NONE, 0);
                                 ac1 = emit_node(OP_VADD, FLAG_PURE | FLAG_FLOAT, a_arr.vec_kind, ac1, m1, WIRE_NONE, 0);
                             }
+                        } else if (u8_sum) {
+                            ac0 = emit_node(OP_VPADAL, FLAG_PURE | FLAG_FLOAT, VEC_I8x16, ac0, a0, WIRE_NONE, 0);
+                            ac1 = emit_node(OP_VPADAL, FLAG_PURE | FLAG_FLOAT, VEC_I8x16, ac1, a1, WIRE_NONE, 0);
                         } else {
                             ac0 = emit_node(OP_VADD, FLAG_PURE | FLAG_FLOAT, a_arr.vec_kind, ac0, a0, WIRE_NONE, 0);
                             ac1 = emit_node(OP_VADD, FLAG_PURE | FLAG_FLOAT, a_arr.vec_kind, ac1, a1, WIRE_NONE, 0);
@@ -5411,9 +5456,9 @@ static bool try_synth_simd_for_impl(uint32_t in_s, uint32_t in_e, uint32_t body_
                     {
                         uint16_t ac0 = emit_node(OP_FFLOP_RD, FLAG_PURE | FLAG_FLOAT, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, va0_sl);
                         uint16_t ac1 = emit_node(OP_FFLOP_RD, FLAG_PURE | FLAG_FLOAT, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, va1_sl);
-                        uint16_t vsm = emit_node(OP_VADD, FLAG_PURE | FLAG_FLOAT, a_arr.vec_kind, ac0, ac1, WIRE_NONE, 0);
+                        uint16_t vsm = emit_node(OP_VADD, FLAG_PURE | FLAG_FLOAT, acc_kind, ac0, ac1, WIRE_NONE, 0);
                         uint8_t  hfl = FLAG_PURE | (is_fp ? (FLAG_FLOAT | (a_arr.base_ty == TY_F32 ? FLAG_F32 : 0)) : 0);
-                        uint16_t hsm = emit_node(OP_VHSUM, hfl, a_arr.vec_kind, vsm, WIRE_NONE, WIRE_NONE, 0);
+                        uint16_t hsm = emit_node(OP_VHSUM, hfl, acc_kind, vsm, WIRE_NONE, WIRE_NONE, 0);
                         uint16_t cur_acc = read_flop(acc_loc->slot);
                         uint16_t new_acc = emit_node(is_fp ? OP_FADD : OP_ADD, hfl, 0, cur_acc, hsm, WIRE_NONE, 0);
                         if (acc_loc->type.base == TY_I32) {

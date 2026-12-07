@@ -447,6 +447,18 @@ Lexing is still the largest phase at 51.2 ms (42%), and ~70% of what it processe
 the same header text re-parsed 82 times. That is what a lexed-text or PCH-style
 cache would address; everything else is now proportional to the input.
 
+The multiple-include fast path (`include_file()` in `src/frontend/c/c_lexer.c`)
+now takes the common half of that: a header whose first directive is a classic
+`#ifndef X` / `#define X` guard (or `#pragma once`) is recorded in the include
+cache, and once `X` is defined a repeat include is skipped without reading or
+preprocessing the file. The guard is only accepted when it wraps the whole file
+- balanced `#endif`, no `#else`/`#elif` at its own level, only comments after it -
+and the record is revalidated against `(mtime, size)`, so an edited header is
+still re-read. Skipping the text keeps diagnostics exact: the line map is a
+delta between source and pp lines, and both advance by one for the directive
+line, so the delta is unchanged. A general lexed-text cache for unguarded or
+macro-dependent headers is still future work.
+
 All timings are the **fastest of five runs** after a warm-up (the machine is
 shared; the minimum is the run least disturbed by other load, and reproduces an
 idle machine's median to within a few percent). Each results file records the load
@@ -773,6 +785,77 @@ The 19-kernel corpus geomean is `0.881×` by default, `0.891×` with
 `CF_IV_SR` and `0.886×` with both - within per-kernel run noise, which is why
 neither transform is enabled by default. Native tests pass 40/40 with both
 gates on.
+
+### 8.5 Byte-sum SIMD widening (`OP_VPADAL`)
+
+The SIMD reduction matcher (`V5` in `src/frontend/c/c_synth.c`) only accepted
+`F64`/`F32`/`I32`/`I64` element types. `u8` was excluded for a good reason: the
+only available byte-lane arithmetic was `VADD`, which wraps at 8 bits, so summing
+a byte array in `VEC_I8x16` lanes would silently overflow. Byte sums therefore
+fell through to the 32-byte SWAR template in the C2 case - four 64-bit loads per
+iteration, each masked, shifted and added, around 15 instructions per 16 bytes.
+
+The new `OP_VPADAL` is a fused widening accumulate: `acc.4s += pairwise-widen(src)`
+twice, i.e. every four consecutive source bytes are added into one 32-bit lane of
+the accumulator. Because the accumulator is 32-bit, a byte lane can never
+overflow (a lane would need ~4 million iterations). ARM64 lowers it to two
+instructions - `uaddlp vtmp.8h, vsrc.16b` then `uadalp vacc.4s, vtmp.8h` - and the
+matcher now accepts a `u8` sum whose accumulator is `int`, `unsigned`, `long` or
+`unsigned long`.
+
+Measured on a standalone 2 GB byte-sum kernel (checksum identical to Clang):
+
+| Engine | Time | vs Clang `-O3` |
+| :--- | ---: | ---: |
+| Clang `-O3` | 0.05 s | `1.00×` |
+| CFabric, SWAR path | 2.16 s | `~43×` |
+| CFabric, `OP_VPADAL` | **0.10 s** | **`~2×`** |
+
+That is a **21× speedup** over the SWAR path. x86-64 keeps SWAR: unlike ARM64,
+which has v0-v2 as emitter scratch, the x64 allocator has no XMM register outside
+every pool (xmm14/15 are in `X64_FP_COMB`), so a widening sequence there would
+have to clobber a live value. The kernel is now part of
+`bench/benchmark_vs_clang.py` ("Byte Sum N=1M"), so future matrix runs track it.
+
+The same audit also fixed the `VEC_I8x16` encodings of `VADD`/`VSUB`: ARM64 fell
+through to `fadd.2d`/`fsub.2d` and x86-64 to `addpd`/`subpd` for byte lanes; they
+now emit `add.16b`/`sub.16b` and `paddb`/`psubb`. (No current matcher emits byte
+`VADD`, which is why the bug was latent - `OP_VPADAL` is the intended byte path.)
+
+### 8.6 Small memory-block unrolling and an RV64 copy fix
+
+`OP_MEM_BLOCK` is how a struct assignment or a bulk copy reaches the backends, and
+every backend used to lower it as a 16-byte register loop even when the block was a
+single 16- or 32-byte struct copy - six instructions of loop setup for one or two
+useful moves. Blocks of at most 64 bytes are now unrolled with immediate offsets:
+ARM64 uses `ldp`/`stp` pairs (`stp xzr, xzr` for zero fill), x86-64 uses 8-byte
+moves through `r11`, and RV64 uses `ld`/`sd`. The 16-byte loop remains for larger
+blocks.
+
+While doing this, the RV64 loop turned out to be copying only half its bytes: it
+emitted one 8-byte `ld`/`sd` pair per iteration but advanced the cursor by 16 and
+counted `size >> 4` iterations, so a 128-byte block copied 64. It now emits both
+halves. `tests/rv64/rv64_bodies.h` gained a 128-byte aggregate-copy kernel so the
+differential suite would catch a regression; it passes 25/25 checksums against
+`clang -O2`.
+
+### 8.7 Frontend string/char fast paths
+
+- **Multiple-include fast path** (`src/frontend/c/c_lexer.c`, see §6.4): a repeat
+  include of a guarded header no longer reads or preprocesses it.
+- **Bulk literal capture**: the string-literal loop stored one byte per
+  `cf_store_literal`; it now copies a `strcspn` run at a time.
+- **Literal dedup**: identical string literals share one `str_pool` slot, and thus
+  one runtime address (which C permits).
+- **`strlen("literal")` folding**: folded to a constant when the name resolves to a
+  declared extern and no user core shadows it. `strcmp`/`memcmp` are deliberately
+  *not* folded: only the sign of their result is defined, and this compiler already
+  documents that Darwin and ASan return different exact values.
+
+Identifier interning (hashing each identifier once) was investigated and dropped:
+macro lookup runs during preprocessing before tokens exist, so there is no token
+hash to reuse, and the parallel-prefix lexer forks, so intern ids could not cross
+the process boundary.
 
 ## 9. Key Takeaways
 

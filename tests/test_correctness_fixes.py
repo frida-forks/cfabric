@@ -1150,6 +1150,13 @@ suffix %s %c\n", TEXT, symbol);
     out["legal_variadic"] = (
         "#include <stdio.h>\n"
         "int main(void){ printf(\"%d %d %d\\n\", 1, 2, 3); return 0; }")
+
+    # strlen of a literal is folded; strlen of a variable must not be.
+    out["strlen_literal_fold"] = (
+        "#include <stdio.h>\n#include <string.h>\n"
+        "int main(void){ const char *s = \"world!\"; "
+        "printf(\"%d %d %d\\n\", (int)strlen(\"hello\"), (int)strlen(s), (int)strlen(\"\")); "
+        "return 0; }")
     return out
 
 

@@ -22,6 +22,52 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Added
 
+- **Byte-sum SIMD widening (`OP_VPADAL`, `src/frontend/c/c_synth.c`,
+  `src/arch/bitstream_arm64.c`)**. `u8` reductions were excluded from the SIMD
+  matcher because byte-lane `VADD` wraps, so they fell to the 32-byte SWAR
+  template. A fused widening accumulate adds four consecutive source bytes into
+  each 32-bit accumulator lane (`uaddlp` + `uadalp` on ARM64), so a byte lane
+  cannot overflow, and a `u8` sum with an `int`/`unsigned`/`long` accumulator now
+  vectorises on ARM64. On a 2 GB byte-sum kernel: **2.16 s -> 0.10 s** (21x),
+  from ~43x Clang `-O3` down to ~2x, identical checksum. x86-64 keeps the SWAR
+  path (no register outside its allocator pools for scratch). "Byte Sum N=1M" is
+  now a `bench/benchmark_vs_clang.py` kernel.
+
+- **Multiple-include fast path (`src/frontend/c/c_lexer.c`)**. A header whose
+  first directive is a classic `#ifndef X` / `#define X` guard (or
+  `#pragma once`) is recorded in the include cache, and a repeat include is
+  skipped without reading or preprocessing it once the guard is defined. The
+  guard is accepted only when it wraps the whole file (balanced, no
+  `#else`/`#elif` at its level, only comments after `#endif`) and the record is
+  revalidated against `(mtime, size)`. Skipping keeps diagnostics exact because
+  the line map is a delta between source and pp lines, both of which advance by
+  one for the directive.
+
+- **Bulk string-literal capture, literal dedup and `strlen` folding**
+  (`src/frontend/c/c_lexer.c`, `src/frontend/c/c_synth.c`). Ordinary literal
+  runs are copied with one `cf_store_literal` per `strcspn` run instead of one
+  per byte; identical literals share one `str_pool` slot (and one runtime
+  address); `strlen("literal")` folds to its length when the name resolves to a
+  declared extern and no user core shadows it.
+
+- **Small `OP_MEM_BLOCK` unrolling
+  (`src/arch/bitstream_{arm64,x64,rv64}.c`)**. Blocks of at most 64 bytes are
+  unrolled with immediate offsets (ARM64 `ldp`/`stp`, x86-64 8-byte moves, RV64
+  `ld`/`sd`) instead of paying for loop setup.
+
+### Fixed
+
+- **RV64 `OP_MEM_BLOCK` copied 8 of every 16 bytes
+  (`src/arch/bitstream_rv64.c`)**. The 16-byte loop emitted one 8-byte
+  load/store pair per iteration while advancing the cursor by 16 and counting
+  `size >> 4` iterations, so a block larger than 64 bytes copied only half its
+  bytes. It now emits both halves; `tests/rv64/rv64_bodies.h` gains a 128-byte
+  aggregate-copy kernel (RV64 differential suite 25/25).
+
+- **`VEC_I8x16` `VADD`/`VSUB` encodings (`src/arch/bitstream_{arm64,x64}.c`)**.
+  ARM64 fell through to `fadd.2d`/`fsub.2d` and x86-64 to `addpd`/`subpd` for
+  byte lanes; both now emit `add/sub.16b` and `paddb/psubb`.
+
 - **`CF_INLINE_DEBUG=1` inliner trace (`src/ir/opt.c`)**. Prints, for every
   inlining query, the caller and callee, the callee's live node count, loop
   count, callsite count, callsite heat and whether it has calls, followed by

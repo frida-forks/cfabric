@@ -111,7 +111,7 @@ static const uint8_t ARM_VEC_ORDER[4]   = { 32+4, 32+5, 32+6, 32+7 };
 static bool pnr_op_is_vec(uint8_t op) {
     return op == OP_VLOAD || op == OP_VSPLAT || op == OP_VADD || op == OP_VSUB ||
            op == OP_VMUL || op == OP_VFMA || op == OP_VBIT || op == OP_VMIN ||
-           op == OP_VMAX || op == OP_VCMPEQZ;
+           op == OP_VMAX || op == OP_VCMPEQZ || op == OP_VPADAL;
 }
 static const uint8_t ARM_FP_COMB[16]    = { 32+16, 32+17, 32+18, 32+19, 32+20, 32+21, 32+22, 32+23,
                                             32+24, 32+25, 32+26, 32+27, 32+28, 32+29, 32+30, 32+31 };
@@ -1323,7 +1323,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             if (n->op == OP_VLOAD || n->op == OP_VADD || n->op == OP_VSUB ||
                 n->op == OP_VMUL || n->op == OP_VFMA || n->op == OP_VSPLAT ||
                 n->op == OP_VBIT || n->op == OP_VMIN || n->op == OP_VMAX ||
-                n->op == OP_VCMPEQZ)
+                n->op == OP_VCMPEQZ || n->op == OP_VPADAL)
                 is_vec = true;
             if (!is_vec) {
                 uint8_t abi_cand = REG_NONE;
@@ -1373,7 +1373,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             bool is_vec = (n->op == OP_VLOAD || n->op == OP_VADD || n->op == OP_VSUB ||
                            n->op == OP_VMUL || n->op == OP_VFMA || n->op == OP_VSPLAT ||
                            n->op == OP_VBIT || n->op == OP_VMIN || n->op == OP_VMAX ||
-                           n->op == OP_VCMPEQZ);
+                           n->op == OP_VCMPEQZ || n->op == OP_VPADAL);
             if (!is_vec && (target_arch == ARCH_ARM64 || target_arch == ARCH_RV64 ||
                             (target_arch == ARCH_X64 && !is_fp))) {
                 const uint8_t *pool = NULL;
