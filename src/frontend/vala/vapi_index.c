@@ -1,0 +1,211 @@
+#include "vala.h"
+
+#include <stdlib.h>
+
+enum BindingKind { B_OTHER, B_NAMESPACE, B_CLASS, B_INTERFACE, B_ENUM, B_METHOD, B_DELEGATE };
+
+typedef struct {
+    uint32_t first, signature, end;
+    int parent;
+    CfStr name;
+    enum BindingKind kind;
+    bool usable, selected;
+} BindingDeclaration;
+
+typedef struct {
+    BindingDeclaration *items;
+    size_t count, capacity;
+    VUnit *unit;
+} BindingIndex;
+
+enum { DEMAND_SOURCE = 1, DEMAND_TYPE = 2 };
+typedef struct {
+    CfStr name;
+    uint8_t flags;
+} DemandName;
+
+typedef struct {
+    DemandName *entries;
+    size_t capacity, count;
+} Demand;
+
+static size_t demand_slot(DemandName *entries, size_t capacity, CfStr name) {
+    size_t slot = cf_str_hash(name) & (capacity - 1);
+    while (entries[slot].name.len && !cf_str_eq(entries[slot].name, name))
+        slot = (slot + 1) & (capacity - 1);
+    return slot;
+}
+
+static void demand_add(Demand *demand, CfStr name, uint8_t flags) {
+    if (!name.len) return;
+    if (demand->count * 2 >= demand->capacity) {
+        size_t capacity = demand->capacity ? demand->capacity * 2 : 128;
+        DemandName *entries = calloc(capacity, sizeof(*entries));
+        if (!entries) cf_die(0, "Vala: cannot allocate a binding index");
+        for (size_t i = 0; i < demand->capacity; i++) {
+            DemandName entry = demand->entries[i];
+            if (entry.name.len) entries[demand_slot(entries, capacity, entry.name)] = entry;
+        }
+        free(demand->entries);
+        demand->entries = entries;
+        demand->capacity = capacity;
+    }
+    DemandName *entry = &demand->entries[demand_slot(demand->entries, demand->capacity, name)];
+    if (!entry->name.len) {
+        entry->name = name;
+        demand->count++;
+    }
+    entry->flags |= flags;
+}
+
+static bool demanded(const Demand *demand, CfStr name, uint8_t flags) {
+    return name.len && (demand->entries[demand_slot(demand->entries, demand->capacity, name)].flags & flags);
+}
+
+static uint32_t close_group(const VToken *tokens, uint32_t pos, int close) {
+    int open = tokens[pos++].kind;
+    unsigned depth = 1;
+    while (tokens[pos].kind != V_EOF) {
+        int kind = tokens[pos++].kind;
+        if (kind == open) depth++;
+        if (kind == close && !--depth) return pos;
+    }
+    cf_die(tokens[pos].line, "Vala: unterminated group in binding");
+}
+
+static bool binding_modifier(VToken token) {
+    static const char *const modifiers[] = {"public", "private", "internal", "protected", "extern",
+        "abstract", "sealed", "virtual", "override", "static", "new", "inline"};
+    for (size_t i = 0; i < sizeof(modifiers) / sizeof(*modifiers); i++)
+        if (vala_word(token, cf_str_cstr(modifiers[i]))) return true;
+    return false;
+}
+
+static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int parent) {
+    const VToken *tokens = index->unit->tokens;
+    for (uint32_t pos = first; pos < last;) {
+        if (tokens[pos].kind == ';') {
+            pos++;
+            continue;
+        }
+        BindingDeclaration decl = {.first = pos, .parent = parent, .usable = true};
+        while (tokens[pos].kind == '[') {
+            if (vala_word(tokens[pos + 1], CF_STR_LIT("NoWrapper"))) decl.usable = false;
+            pos = close_group(tokens, pos, ']');
+        }
+        while (binding_modifier(tokens[pos])) pos++;
+        if (vala_word(tokens[pos], CF_STR_LIT("namespace"))) decl.kind = B_NAMESPACE;
+        else if (vala_word(tokens[pos], CF_STR_LIT("class"))) decl.kind = B_CLASS;
+        else if (vala_word(tokens[pos], CF_STR_LIT("interface"))) decl.kind = B_INTERFACE;
+        else if (vala_word(tokens[pos], CF_STR_LIT("enum"))) decl.kind = B_ENUM;
+        else if (vala_word(tokens[pos], CF_STR_LIT("delegate"))) decl.kind = B_DELEGATE;
+        if (decl.kind >= B_NAMESPACE && decl.kind <= B_ENUM) {
+            decl.name = tokens[++pos].text;
+            if (tokens[pos + 1].kind == '<') decl.usable = false;
+            if (decl.kind == B_CLASS && parent < 0 && cf_str_eq(decl.name, CF_STR_LIT("string")))
+                decl.usable = false;
+        }
+        bool signal = vala_word(tokens[pos], CF_STR_LIT("signal"));
+        decl.signature = pos;
+        bool arguments = false;
+        bool initializer = false;
+        bool unsupported = false;
+        uint32_t body = 0;
+        while (pos < last && tokens[pos].kind != ';') {
+            VToken token = tokens[pos];
+            if (token.kind == '(') {
+                if (!arguments && !initializer && pos > decl.signature && tokens[pos - 1].kind == V_ID)
+                    decl.name = tokens[pos - 1].text;
+                uint32_t close = close_group(tokens, pos, ')');
+                if (tokens[pos + 1].kind == V_DOTS) unsupported = true;
+                if (signal && (!vala_word(tokens[decl.signature + 1], CF_STR_LIT("void")) ||
+                               close != pos + 2))
+                    unsupported = true;
+                for (uint32_t i = pos + 1; i < close; i++)
+                    if (tokens[i].kind == '<' || vala_word(tokens[i], CF_STR_LIT("owned")))
+                        unsupported = true;
+                arguments = true;
+                pos = close;
+            } else if (token.kind == '{') {
+                body = pos;
+                pos = close_group(tokens, pos, '}');
+                if (!initializer) break;
+            } else if (token.kind == '[') {
+                pos = close_group(tokens, pos, ']');
+            } else {
+                if (token.kind == '=') initializer = true;
+                if (vala_word(token, CF_STR_LIT("throws")) || vala_word(token, CF_STR_LIT("async")) ||
+                    token.kind == '<') unsupported = true;
+                pos++;
+            }
+        }
+        if (pos == decl.first) cf_die(tokens[pos].line, "Vala: expected a binding declaration");
+        if (tokens[pos].kind == ';') pos++;
+        if (decl.kind == B_OTHER && arguments && !initializer) decl.kind = B_METHOD;
+        if (decl.kind == B_METHOD || decl.kind == B_DELEGATE) decl.usable &= !unsupported && !body;
+        decl.end = pos;
+        if (body && decl.kind >= B_NAMESPACE && decl.kind <= B_INTERFACE) decl.signature = body;
+        int id = (int)index->count;
+        index->items = vala_grow(index->items, &index->capacity, sizeof(*index->items), index->count + 1);
+        index->items[index->count++] = decl;
+        if (body && decl.kind >= B_NAMESPACE && decl.kind <= B_INTERFACE)
+            index_scope(index, body + 1, close_group(tokens, body, '}') - 1, id);
+    }
+}
+
+static void demand_types(Demand *demand, const VToken *tokens, uint32_t first, uint32_t end) {
+    for (uint32_t i = first; i < end; i++)
+        if (tokens[i].kind == V_ID) demand_add(demand, tokens[i].text, DEMAND_TYPE);
+}
+
+void vala_project_bindings(VUnit *unit, uint32_t source_end) {
+    unit->binding_skip = vala_grow(unit->binding_skip, &unit->binding_skip_capacity,
+                                   sizeof(*unit->binding_skip), unit->token_count);
+    memset(unit->binding_skip, 0, unit->token_count * sizeof(*unit->binding_skip));
+    BindingIndex index = {.unit = unit};
+    for (size_t i = 0; i < unit->source_count; i++) {
+        const VBindingSource *source = &unit->sources[i];
+        if (!source->project) continue;
+        uint32_t end = source->first;
+        while (unit->tokens[end].kind != V_EOF) end++;
+        index_scope(&index, source->first, end, -1);
+    }
+    if (!index.count) return;
+    Demand demand = {0};
+    demand_add(&demand, CF_STR_LIT("Object"), DEMAND_TYPE);
+    demand_add(&demand, CF_STR_LIT("GLib"), DEMAND_TYPE);
+    for (uint32_t i = 0; i < source_end; i++)
+        if (unit->tokens[i].kind == V_ID)
+            demand_add(&demand, unit->tokens[i].text, DEMAND_SOURCE | DEMAND_TYPE);
+
+    bool progress;
+    do {
+        progress = false;
+        for (size_t i = 0; i < index.count; i++) {
+            BindingDeclaration *decl = &index.items[i];
+            if (decl->selected || !decl->usable) continue;
+            if (decl->parent >= 0 && !index.items[decl->parent].selected) continue;
+            if (decl->kind == B_NAMESPACE) {
+                if (demanded(&demand, decl->name, DEMAND_TYPE)) {
+                    decl->selected = true;
+                    progress = true;
+                }
+                continue;
+            }
+            if (decl->kind == B_OTHER) continue;
+            unsigned flags = decl->kind == B_METHOD ? DEMAND_SOURCE : DEMAND_TYPE;
+            if (!demanded(&demand, decl->name, flags)) continue;
+            decl->selected = true;
+            progress = true;
+            if (decl->kind != B_ENUM)
+                demand_types(&demand, unit->tokens, decl->first,
+                    decl->kind == B_CLASS || decl->kind == B_INTERFACE ? decl->signature : decl->end);
+        }
+    } while (progress);
+    for (size_t i = 0; i < index.count; i++) {
+        const BindingDeclaration *decl = &index.items[i];
+        if (!decl->selected) unit->binding_skip[decl->first] = decl->end;
+    }
+    free(demand.entries);
+    free(index.items);
+}

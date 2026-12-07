@@ -139,7 +139,7 @@ static const char *lex_tokens(VUnit *unit, const char *source, int *current_line
         int token_line = line;
         int kind = V_EOF;
         size_t length;
-        if (ident_start((unsigned char)*s) || (*s == '@' && ident_start((unsigned char)s[1]))) {
+        if (ident_start((unsigned char)*s) || (*s == '@' && ident_char((unsigned char)s[1]))) {
             if (*s == '@') text = ++s;
             do { s++; } while (ident_char((unsigned char)*s));
             kind = V_ID;

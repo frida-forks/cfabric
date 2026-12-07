@@ -35,8 +35,9 @@ ownership rules allow it.
 - Delegates support named functions, lambdas, mutable scalar captures, and
   targetless C callbacks. The built-in GTK bindings also support a limited
   set of signal connections.
-- `--pkg` resolves native `.pc` metadata. `--vapidir` loads a subset of VAPI
-  declarations. Built-in bindings call Posix, GLib, GIO, GTK, and Gee
+- `--pkg` resolves native `.pc` metadata and finds installed VAPIs with
+  their `.deps` files. `--vapidir` adds a directory to the search path.
+  Built-in bindings call Posix, GLib, GIO, GTK, and Gee
   directly for supported operations, including selected GLib and Gee
   collections.
 - `--profile=gobject` is the default. `--profile=posix` and its CFabric alias
@@ -45,8 +46,7 @@ ownership rules allow it.
 
 The [frontend guide](../../../docs/vala.md) documents the supported subset.
 [gtkhello.vala](../../../examples/vala/gtkhello.vala) uses a user-defined
-`Gtk.ApplicationWindow` subclass and built-in GTK bindings. The stock
-`gtk4.vapi` still requires broader VAPI support.
+`Gtk.ApplicationWindow` subclass and compiles with the stock GTK 4 VAPI.
 
 ## Remaining work
 
@@ -59,7 +59,7 @@ The [frontend guide](../../../docs/vala.md) documents the supported subset.
 | Delegates and closures | Add bound methods and captures of objects and aggregates. Implement the native function, user-data, and destroy-notification convention for delegates that carry targets. Preserve targetless C function pointers and escaping mutable captures. |
 | Errors and async | Implement `errordomain`, `throws`, `throw`, and `try`/`catch`/`finally`, including cleanup during error propagation and the `GError **` convention. Lower `async` and `yield` to resumable functions with `.begin()` and `.end()` entry points and GIO callback support. |
 | Generics, arrays, and collections | Add generic classes, interfaces, and methods, type argument inference, and the public generic ABI. Support multidimensional arrays, owning reference elements, and the general `foreach` iterator protocol. Expand GLib and Gee operations and element types through their native bindings. |
-| VAPI and native ABI | Discover stock bindings in standard search directories, resolve `.deps`, and consume GIR metadata. Complete attribute semantics, including `[CCode]` for native names, argument positions, array lengths, generic arguments, callback targets, and ownership hooks. Support native aggregate arguments and returns plus C constants, macros, and inline APIs exposed by bindings. Cover upstream attributes such as `[Version]`, `[Signal]`, and `[DBus]`. |
+| VAPI and native ABI | Consume GIR metadata and complete attribute semantics, including `[CCode]` argument positions, array lengths, generic arguments, callback targets, and ownership hooks. Support native aggregate arguments and returns plus C constants, macros, and inline APIs exposed by bindings. Cover upstream attributes such as `[Version]`, `[Signal]`, and `[DBus]`. |
 | Runtime profiles | Match the language features, implicit packages, predefined symbols, and runtime calls for each profile. Verify that plain POSIX executables run with a libc baseline and that explicitly selected packages supply their own dependencies. |
 | Native library exports | Match public symbols, layouts, calling conventions, and GType registration so C and `valac` clients can consume CFabric-built libraries. Emit public C headers, VAPIs, and GIR where applicable. These exports are part of library and toolchain parity. |
 

@@ -83,9 +83,39 @@ void vala_evaluate_constant(VParser *p, VConstantDecl *decl) {
     decl->evaluating = false;
 }
 
+static VExpr native_enum_value(VParser *p, const VConstantDecl *decl) {
+    vala_require_runtime(p);
+    const VRecord *record = &p->unit->records[decl->record];
+    if (!record->type_function)
+        cf_die(vala_line(p), "Vala: native enum '%.*s' has no GType getter", CF_STR_FMT(record->name));
+    CfStr prefix = cf_str_eq(decl->name, decl->native_enum) ? record->cprefix : (CfStr){0};
+    char name[CF_IDENT_SIZE];
+    int size = snprintf(name, sizeof(name), "%.*s%.*s", CF_STR_FMT(prefix), CF_STR_FMT(decl->native_enum));
+    if (size < 0 || (size_t)size >= sizeof(name)) cf_die(vala_line(p), "Vala: native enum name too long");
+    VBinding ref = {.path = "enum type", .symbol = "g_type_class_ref", .result = VP(TY_VOID),
+                    .params = {vala_gtype()}, .count = 1};
+    VExpr type = vala_typeof(p, decl->value.type);
+    VExpr klass = vala_call_binding(p, &ref, &type, 1);
+    VBinding lookup = {.path = "enum member",
+        .symbol = record->enum_kind == 2 ? "g_flags_get_value_by_name" : "g_enum_get_value_by_name",
+        .result = VP(TY_VOID), .params = {VP(TY_VOID), VT(V_STRING)}, .count = 2};
+    uint16_t literal = vala_node(p, OP_STR_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE,
+                                 cf_store_literal(name, (size_t)size + 1));
+    VExpr args[] = {klass, vala_value(VT(V_STRING), literal)};
+    VExpr value = vala_call_binding(p, &lookup, args, 2);
+    vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE,
+                                  value.wire, vala_int(p, 0), V_NONE, 0));
+    uint16_t bits = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_I32, value.wire, V_NONE, V_NONE, 0);
+    VBinding unref = {.path = "enum type", .symbol = "g_type_class_unref", .result = VT(TY_VOID),
+                      .params = {VP(TY_VOID)}, .count = 1};
+    vala_call_binding(p, &unref, &klass, 1);
+    return vala_value(decl->value.type, bits);
+}
+
 VExpr vala_constant_ref(VParser *p, VConstantDecl *decl) {
     if (!vala_can_access(p, decl->record, decl->private, false))
         cf_die(vala_line(p), "Vala: constant '%.*s' is private", CF_STR_FMT(decl->name));
+    if (decl->native_enum.len) return native_enum_value(p, decl);
     vala_evaluate_constant(p, decl);
     return vala_constant(p, decl->value);
 }

@@ -51,7 +51,7 @@ typedef struct {
 } VCase;
 
 typedef struct {
-    CfStr name, space;
+    CfStr name, space, native_enum;
     VConstant value;
     uint32_t initializer;
     uint16_t record;
@@ -81,6 +81,7 @@ typedef struct {
     uint16_t enclosing;
     uint32_t declaration;
     const char *void_signal, *type_function;
+    char native_type_function[CF_IDENT_SIZE];
     uint32_t type_cache, private_offset, private_size, private_member, parent_finalize, class_base_size;
     uint32_t instance_base_size, parent_constructor;
     uint16_t type_core, class_init, instance_init, finalize, native_root;
@@ -92,6 +93,7 @@ typedef struct {
     uint8_t enum_kind;
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
     bool abstract, sealed, interface, dispatch_ready, resolving_dispatch, gobject, fundamental, binding_source;
+    bool floating;
 } VRecord;
 
 enum VParamMode { V_IN, V_REF, V_OUT };
@@ -100,7 +102,7 @@ typedef struct {
     CfStr name;
     VType type;
     enum VParamMode mode;
-    bool length_first, no_length;
+    bool length_first, no_length, default_null;
     uint32_t initializer;
     uint16_t default_function;
 } VParam;
@@ -141,11 +143,17 @@ typedef struct {
 } VDelegate;
 
 typedef struct {
-    CfStr cname, cprefix, ref_function, unref_function, dup_function, free_function;
+    CfStr cname, cprefix, lower_case_cprefix, type_id;
+    CfStr ref_function, unref_function, dup_function, free_function;
     double length_pos;
     bool compact, opaque, no_length, length_pos_set, receiver_last, ref_function_void, no_target, flags;
-    bool modifies_receiver;
+    bool modifies_receiver, floating;
 } VAttributes;
+
+typedef struct {
+    CfStr name;
+    uint16_t record;
+} VNativeSignal;
 
 typedef struct {
     CfStr name;
@@ -164,6 +172,7 @@ typedef struct {
 typedef struct {
     char *text;
     uint32_t first;
+    bool project;
 } VBindingSource;
 
 typedef struct {
@@ -175,6 +184,8 @@ typedef struct {
     size_t token_count, token_capacity;
     VBindingSource *sources;
     size_t source_count, source_capacity;
+    uint32_t *binding_skip;
+    size_t binding_skip_capacity;
     VParam *params;
     size_t param_count, param_capacity;
     VField *fields;
@@ -202,6 +213,8 @@ typedef struct {
     VSignalClosure *closures;
     size_t capture_count, capture_capacity;
     size_t closure_count, closure_capacity;
+    VNativeSignal *native_signals;
+    size_t native_signal_count, native_signal_capacity;
 } VUnit;
 
 enum VPlace { V_VALUE, V_SLOT, V_MEMORY, V_SUBSCRIPT, V_PROPERTY };
@@ -281,6 +294,9 @@ typedef struct {
 void *vala_grow(void *data, size_t *capacity, size_t element, size_t needed);
 void vala_lex(VUnit *unit, const char *source);
 void vala_load_bindings(VUnit *unit);
+void vala_project_bindings(VUnit *unit, uint32_t source_end);
+bool vala_binding_package(const char *name);
+void vala_binding_record(VParser *p, VRecord *record, VAttributes attr);
 VAttributes vala_attributes(VParser *p);
 void vala_symbol(VParser *p, char *out, CfStr symbol);
 const char *vala_preprocess(VPreprocessor *pp, const char *directive, int line);
@@ -332,7 +348,7 @@ VExpr vala_constant_ref(VParser *p, VConstantDecl *decl);
 void vala_initialize_fields(VParser *p, uint16_t record, uint16_t address);
 void vala_initialize_static_fields(VParser *p, uint16_t record);
 void vala_cleanup_fields(VParser *p, uint16_t record, uint16_t address);
-VExpr vala_connect_signal(VParser *p, VExpr receiver, const char *signal);
+VExpr vala_connect_signal(VParser *p, VExpr receiver, CfStr signal);
 void vala_import_gobject(VParser *p);
 bool vala_gobject_constant(VParser *p, CfStr path, VExpr *out);
 VExpr vala_typeof(VParser *p, VType type);

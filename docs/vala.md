@@ -163,7 +163,8 @@ The GTK
 subset supports connecting parameterless signal lambdas with read-only
 captures. Captured objects stay alive until disconnection, and a capture
 that names the signal sender can use the callback's instance argument.
-This covers the GTK Hello World example with the built-in bindings.
+The installed GTK and GIO VAPIs supply these declarations for the GTK
+Hello World example when available.
 Standalone delegate declarations support named functions and noncapturing
 lambdas with expression or block bodies. A delegate marked
 `[CCode (has_target = false)]` can be passed as a native function pointer.
@@ -172,10 +173,18 @@ mutable scalar storage, and an owning delegate keeps that storage alive
 when it is returned or copied. Capturing arbitrary reference types is
 outside this subset.
 
-Use `--vapidir DIR --pkg NAME` to read `DIR/NAME.vapi` in addition to the
-package's native linker metadata. This supports declarations that fit the
-frontend's native ABI subset, including functions and opaque compact
-classes using supported `CCode` options.
+`--pkg NAME` also looks for `NAME.vapi` in the Vala data directories.
+`--vapidir DIR` adds a search directory ahead of the installed bindings.
+An adjacent `NAME.deps` lists further VAPI packages, one per line. A
+binding package can omit its own `.pc` file when its symbols come from libc
+or a declared dependency.
+
+VAPIs support native functions, opaque compact classes, and a subset of
+GObject classes, constructors, interfaces, and parameterless signals.
+Registered enum and flags members are resolved through GType at runtime.
+CFabric links the native symbols directly. Bindings that require C macros,
+by-value aggregates, generic ABI lowering, or parameterized signal handlers
+need further support.
 
 `GLib.HashTable<K,V>` supports string, pointer, and up to 32-bit integer
 keys and values. The constructor accepts native hash and equality

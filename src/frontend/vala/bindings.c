@@ -81,7 +81,7 @@ const VBinding *vala_method_binding(VType receiver, CfStr name) {
 
 VExpr vala_typeof(VParser *p, VType type) {
     if (!vala_has_glib()) cf_die(vala_line(p), "Vala: typeof requires the GObject bindings");
-    if (vala_has_gtype(p, type)) {
+    if (vala_has_gtype(p, type) || vala_is_enum(type)) {
         const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
         const char *symbol = record->type_function;
         if (symbol) {
@@ -89,7 +89,7 @@ VExpr vala_typeof(VParser *p, VType type) {
                                 .flags = V_BIND_GOBJECT};
             return vala_call_binding(p, &binding, NULL, 0);
         }
-        if (!record->foreign)
+        if (!record->foreign && !record->enum_kind)
             return vala_value(vala_gtype(), vala_call_abi(p, OP_CORE_CALL, record->type_core,
                                                          vala_gtype(), NULL, 0, 0));
     }

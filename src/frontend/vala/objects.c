@@ -177,7 +177,7 @@ static void resolve_class(VParser *p, uint16_t id) {
             method->virtual_slot = ++record->virtual_count;
         }
     }
-    if (!record->interface) check_interfaces(p, id);
+    if (!record->interface && !record->foreign) check_interfaces(p, id);
     if (!record->abstract && !record->interface) {
         for (uint16_t slot = 1; slot <= record->virtual_count; slot++) {
             const VFunction *method = virtual_implementation(p, id, slot);

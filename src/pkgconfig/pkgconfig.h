@@ -8,6 +8,7 @@ typedef struct CfPkgConfig CfPkgConfig;
 
 CfPkgConfig *cf_pkg_config_new(void);
 void cf_pkg_config_add(CfPkgConfig *config, const char *package);
+void cf_pkg_config_allow_missing(CfPkgConfig *config, const char *package);
 void cf_pkg_config_resolve(CfPkgConfig *config);
 void cf_pkg_config_load(const CfPkgConfig *config);
 bool cf_pkg_config_has(const CfPkgConfig *config, const char *package);

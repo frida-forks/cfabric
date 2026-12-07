@@ -62,6 +62,8 @@ void vala_import_gobject(VParser *p) {
     bool gtk = cf_pkg_config_has(g_cf.packages, "gtk4");
     bool gio = cf_pkg_config_has(g_cf.packages, "gio-2.0");
     if (!gtk && !gio && !vala_has_glib()) return;
+    if (vala_binding_package("gobject-2.0") && (!gtk || vala_binding_package("gtk4")) &&
+        (!gio || vala_binding_package("gio-2.0"))) return;
     VUnit *u = p->unit;
     uint16_t limit = gtk ? GTK_TYPE_COUNT : gio ? GTK_APPLICATION : G_APPLICATION;
     for (uint16_t i = 0; i < limit; i++) {

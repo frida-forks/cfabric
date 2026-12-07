@@ -46,6 +46,7 @@ int cf_link_sources(CfLanguage language, const char *const *paths, int n,
 
 #if CF_FRONTEND_VALA
 void vala_compile_pipeline(const char *source);
+void vala_prepare_bindings(void);
 #endif
 #if CF_LEGACY_MICRO
 void micro_compile(CfLanguage language, const char *source);

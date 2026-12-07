@@ -22,8 +22,9 @@ static double position(VParser *p) {
 static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
     CfStr *text = NULL;
     if (cf_str_eq(key, CF_STR_LIT("cname"))) text = &attr->cname;
-    else if (cf_str_eq(key, CF_STR_LIT("cprefix")) ||
-             cf_str_eq(key, CF_STR_LIT("lower_case_cprefix"))) text = &attr->cprefix;
+    else if (cf_str_eq(key, CF_STR_LIT("cprefix"))) text = &attr->cprefix;
+    else if (cf_str_eq(key, CF_STR_LIT("lower_case_cprefix"))) text = &attr->lower_case_cprefix;
+    else if (p->binding_source && cf_str_eq(key, CF_STR_LIT("type_id"))) text = &attr->type_id;
     else if (cf_str_eq(key, CF_STR_LIT("ref_function"))) text = &attr->ref_function;
     else if (cf_str_eq(key, CF_STR_LIT("unref_function"))) text = &attr->unref_function;
     else if (cf_str_eq(key, CF_STR_LIT("dup_function"))) text = &attr->dup_function;
@@ -47,7 +48,26 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
         if (pos != 0 && pos != -1)
             cf_die(vala_line(p), "Vala: instance_pos must be 0 or -1");
         attr->receiver_last = pos < 0;
+    } else if (p->binding_source && cf_str_eq(key, CF_STR_LIT("ref_sink_function"))) {
+        attr->floating = cf_str_eq(vala_peek(p).text, CF_STR_LIT("g_object_ref_sink"));
+        vala_expect(p, V_TEXT, "quoted reference sink function");
+    } else if (p->binding_source && cf_str_eq(key, CF_STR_LIT("array_length_type"))) {
+        CfStr type = vala_peek(p).text;
+        if (!cf_str_eq(type, CF_STR_LIT("int")) && !cf_str_eq(type, CF_STR_LIT("gint")))
+            cf_die(vala_line(p), "Vala: unsupported native array length type '%.*s'", CF_STR_FMT(type));
+        vala_expect(p, V_TEXT, "quoted array length type");
     } else {
+        static const char *const metadata[] = {
+            "gir_namespace", "gir_version", "type", "array_length_cname",
+            "get_value_function", "set_value_function", "take_value_function", "param_spec_function",
+            "marshaller_type_name", "type_cname", "has_type_id", "has_construct_function", "has_new_function",
+        };
+        if (p->binding_source) for (size_t i = 0; i < sizeof(metadata) / sizeof(*metadata); i++) {
+            if (!cf_str_eq(key, cf_str_cstr(metadata[i]))) continue;
+            if (vala_take(p, V_TEXT) || vala_take_word(p, CF_STR_LIT("true")) ||
+                vala_take_word(p, CF_STR_LIT("false"))) return;
+            cf_die(vala_line(p), "Vala: expected binding metadata value");
+        }
         cf_die(vala_line(p), "Vala: unsupported CCode option '%.*s'", CF_STR_FMT(key));
     }
 }
@@ -58,6 +78,14 @@ VAttributes vala_attributes(VParser *p) {
         CfStr name = vala_name(p);
         bool compact = cf_str_eq(name, CF_STR_LIT("Compact"));
         bool flags = cf_str_eq(name, CF_STR_LIT("Flags"));
+        if (p->binding_source && (cf_str_eq(name, CF_STR_LIT("Version")) ||
+                                  cf_str_eq(name, CF_STR_LIT("Deprecated")) ||
+                                  cf_str_eq(name, CF_STR_LIT("PrintfFormat")) ||
+                                  cf_str_eq(name, CF_STR_LIT("HasEmitter")))) {
+            while (vala_kind(p) != ']' && vala_kind(p) != V_EOF) p->pos++;
+            vala_expect(p, ']', "']' after binding metadata");
+            continue;
+        }
         if (cf_str_eq(name, CF_STR_LIT("ReturnsModifiedPointer"))) {
             if (vala_take(p, '(')) vala_expect(p, ')', "')' after ReturnsModifiedPointer");
             vala_expect(p, ']', "']' after ReturnsModifiedPointer");

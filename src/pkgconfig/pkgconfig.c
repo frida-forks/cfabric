@@ -28,7 +28,7 @@ typedef struct {
 } Package;
 
 struct CfPkgConfig {
-    Strings directories, requests, cflags, libs;
+    Strings directories, requests, cflags, libs, optional;
     Package *packages;
     size_t count, capacity;
 };
@@ -159,6 +159,10 @@ void cf_pkg_config_add(CfPkgConfig *config, const char *package) {
     push(&config->requests, duplicate(package, strlen(package)), true);
 }
 
+void cf_pkg_config_allow_missing(CfPkgConfig *config, const char *package) {
+    push(&config->optional, duplicate(package, strlen(package)), true);
+}
+
 typedef struct {
     const char *key;
     const char *value;
@@ -273,7 +277,7 @@ static size_t load_package(CfPkgConfig *config, CfStr name) {
         free(path.text);
         return id;
     }
-    cf_die(0, "pkg-config package '%.*s' was not found", CF_STR_FMT(name));
+    return SIZE_MAX;
 }
 
 static int version_compare(CfStr a, CfStr b) {
@@ -392,6 +396,14 @@ static void collect(CfPkgConfig *config, const char *requires, bool link) {
         CfStr name = cf_str_between(start, p);
         size_t id = load_package(config, name);
         while (isspace((unsigned char)*p)) p++;
+        if (id == SIZE_MAX) {
+            bool versioned = *p && strchr("<>=!", *p);
+            bool optional = false;
+            for (size_t i = 0; !versioned && i < config->optional.count; i++)
+                optional |= cf_str_eq(name, cf_str_cstr(config->optional.items[i]));
+            if (optional) continue;
+            cf_die(0, "pkg-config package '%.*s' was not found", CF_STR_FMT(name));
+        }
         if (*p && strchr("<>=!", *p)) {
             start = p++;
             if (*p == '=') p++;

@@ -239,12 +239,17 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     }
     if (vala_is_foreign(p, type) && vala_kind(p) == '.') {
         for (uint16_t id = record; id != V_NO_RECORD; id = p->unit->records[id].parent) {
-            const char *signal = p->unit->records[id].void_signal;
-            if (!signal || !cf_str_eq(name, cf_str_cstr(signal))) continue;
+            const char *builtin = p->unit->records[id].void_signal;
+            bool signal = builtin && cf_str_eq(name, cf_str_cstr(builtin));
+            for (size_t i = 0; i < p->unit->native_signal_count && !signal; i++) {
+                VNativeSignal entry = p->unit->native_signals[i];
+                signal = entry.record == id && cf_str_eq(entry.name, name);
+            }
+            if (!signal) continue;
             p->pos++;
             if (!vala_take_word(p, CF_STR_LIT("connect")))
-                cf_die(vala_line(p), "Vala: expected connect on '%s' signal", signal);
-            return vala_connect_signal(p, receiver, signal);
+                cf_die(vala_line(p), "Vala: expected connect on '%.*s' signal", CF_STR_FMT(name));
+            return vala_connect_signal(p, receiver, name);
         }
     }
     if (vala_kind(p) == '(') {

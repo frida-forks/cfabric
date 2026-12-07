@@ -248,6 +248,11 @@ VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
         value.type = type;
         return value;
     }
+    if (vala_is_enum(type) && vala_is_numeric(from) && !vala_flags(from) && value.wire != V_NONE &&
+        g_cf.nodes[value.wire].op == OP_CONST && !g_cf.consts[g_cf.nodes[value.wire].imm]) {
+        value.type = type;
+        return value;
+    }
     if (vala_is_numeric(from) && vala_is_numeric(type)) {
         uint8_t src_flags = vala_flags(from), dst_flags = vala_flags(type);
         uint16_t wire = value.wire;
@@ -538,9 +543,13 @@ VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
         }
         for (; count < function->count; count++) {
             const VParam *param = &p->unit->params[function->params + count];
-            if (!param->initializer) break;
-            const VFunction *thunk = &p->unit->functions[param->default_function];
-            args[count] = vala_call_function(p, thunk, vala_value(VT(TY_VOID), V_NONE), borrowed, count);
+            if (param->default_null) {
+                args[count] = vala_value(VT(V_NULL), vala_int(p, 0));
+            } else {
+                if (!param->initializer) break;
+                const VFunction *thunk = &p->unit->functions[param->default_function];
+                args[count] = vala_call_function(p, thunk, vala_value(VT(TY_VOID), V_NONE), borrowed, count);
+            }
             borrowed[count] = args[count];
             borrowed[count].owned_reference = false;
         }
@@ -614,7 +623,11 @@ VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
     if (delegate_result) result.length = vala_load_pointer(p, result.length, 0);
     else if (function->result.array)
         result.length = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_I32, result.length, V_NONE, V_NONE, 0);
-    if (function->floating_result) result = vala_ref_sink(p, result);
+    bool floating = function->floating_result;
+    if (function->ctor && function->external)
+        for (uint16_t id = function->record; id != V_NO_RECORD; id = p->unit->records[id].parent)
+            floating |= p->unit->records[id].floating;
+    if (floating) result = vala_ref_sink(p, result);
     result.owned_reference = vala_owns_class(p, result.type) ||
                              ((delegate_result || result.type.array) && !result.type.unowned) ||
                              (!function->external && vala_owns_string(result.type));

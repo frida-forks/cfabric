@@ -1347,7 +1347,9 @@ def main():
         bindings = directory / "bindings"
         bindings.mkdir()
         fixture(bindings, "audit-vala.pc", "Name: Vala audit\nDescription: libc fixture\nVersion: 1.0\n")
-        fixture(bindings, "audit-vala.vapi", '''
+        fixture(bindings, "audit-vala.vapi", "namespace Audit {}\n")
+        fixture(bindings, "audit-vala.deps", "# Native declarations\naudit-libc\n")
+        fixture(bindings, "audit-libc.vapi", '''
             [CCode (cheader_filename = "stdlib.h")]
             namespace Audit {
                 [CCode (cname = "abs")]

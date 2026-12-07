@@ -375,6 +375,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                             VAttributes attr, uint16_t implemented_interface) {
     VRecord *record = p->record == V_NO_RECORD ? NULL : &p->unit->records[p->record];
     bool external = (mods & MOD_EXTERN) || p->binding_source || (record && record->foreign);
+    if (p->binding_source) mods &= ~(MOD_VIRTUAL | MOD_ABSTRACT | MOD_OVERRIDE);
     if ((mods & MOD_SEALED) || ((mods & MOD_NEW) && (!record || ctor || (mods & MOD_OVERRIDE))))
         cf_die(vala_line(p), "Vala: invalid modifier for this method");
     uint8_t dispatch = mods & (MOD_VIRTUAL | MOD_ABSTRACT | MOD_OVERRIDE);
@@ -428,11 +429,15 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             VType type = vala_type(p, true);
             CfStr param_name = vala_name(p);
             uint32_t initializer = 0;
+            bool default_null = false;
             if (vala_take(p, '=')) {
-                if (mode != V_IN || type.array || vala_is_struct(p, type) || p->specialization)
+                default_null = external && type.array && vala_take_word(p, CF_STR_LIT("null"));
+                if (!default_null && (mode != V_IN || type.array || vala_is_struct(p, type) || p->specialization))
                     cf_die(vala_line(p), "Vala: unsupported parameter default");
-                initializer = p->pos;
-                skip_lambda_expression(p);
+                if (!default_null) {
+                    initializer = p->pos;
+                    skip_lambda_expression(p);
+                }
             }
             if (external && !native_delegate(p, type))
                 cf_die(vala_line(p), "Vala: native delegates require CCode has_target = false");
@@ -463,7 +468,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             p->unit->params[p->unit->param_count++] = (VParam){
                 .name = param_name, .type = type, .mode = mode,
                 .length_first = length_first, .no_length = no_length,
-                .initializer = initializer,
+                .initializer = initializer, .default_null = default_null,
             };
             fn->count++;
             if (length_first) types[abi_count++] = vala_abi_type(VT(TY_I32));
@@ -638,6 +643,19 @@ static void define_property(VParser *p, VRecord *record, VField *field, uint16_t
 }
 
 static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16_t mods) {
+    if (p->binding_source && vala_take_word(p, CF_STR_LIT("signal"))) {
+        if (!vala_take_word(p, CF_STR_LIT("void")))
+            cf_die(vala_line(p), "Vala: native signals must return void");
+        CfStr name = vala_name(p);
+        vala_expect(p, '(', "'(' after signal");
+        vala_expect(p, ')', "')' for a parameterless signal");
+        vala_expect(p, ';', "';' after signal");
+        VUnit *u = p->unit;
+        u->native_signals = vala_grow(u->native_signals, &u->native_signal_capacity,
+                                     sizeof(*u->native_signals), u->native_signal_count + 1);
+        u->native_signals[u->native_signal_count++] = (VNativeSignal){name, p->record};
+        return;
+    }
     if (vala_at_word(p, CF_STR_LIT("construct")) && p->unit->tokens[p->pos + 1].kind == '{') {
         p->pos++;
         bool is_static = mods == MOD_STATIC;
@@ -776,12 +794,16 @@ static void declare_enum_members(VParser *p, const VRecord *record) {
     int64_t next = 0;
     unsigned flag = 0;
     while (vala_kind(p) != '}') {
+        VAttributes attr = p->binding_source ? vala_attributes(p) : (VAttributes){0};
         CfStr name = vala_name(p);
         if (vala_find_constant(p, p->space, p->record, name))
             cf_die(vala_line(p), "Vala: duplicate enum member '%.*s'", CF_STR_FMT(name));
-        int64_t bits;
+        int64_t bits = 0;
+        CfStr native_enum = {0};
         if (vala_take(p, '=')) {
             bits = vala_constant_expression(p, vala_enum_integer(type)).bits;
+        } else if (p->binding_source) {
+            native_enum = attr.cname.len ? attr.cname : name;
         } else if (type.enum_kind == 2) {
             if (flag == 32) cf_die(vala_line(p), "Vala: too many implicit flag values");
             bits = UINT32_C(1) << flag++;
@@ -794,7 +816,7 @@ static void declare_enum_members(VParser *p, const VRecord *record) {
         u->constants = vala_grow(u->constants, &u->constant_capacity, sizeof(*u->constants),
                                  u->constant_count + 1);
         u->constants[u->constant_count++] = (VConstantDecl){
-            .name = name, .space = p->space, .record = p->record,
+            .name = name, .space = p->space, .record = p->record, .native_enum = native_enum,
             .value = {.type = type, .bits = bits},
         };
         if (!vala_take(p, ',')) break;
@@ -980,6 +1002,10 @@ static void record_members(VParser *p, VRecord *record, bool predeclare) {
     vala_expect(p, '{', "'{' after type declaration");
     vala_enter(p);
     while (vala_kind(p) != '}' && vala_kind(p) != V_EOF) {
+        if (p->binding_source && p->unit->binding_skip[p->pos]) {
+            p->pos = p->unit->binding_skip[p->pos];
+            continue;
+        }
         if (vala_take(p, ';')) continue;
         VAttributes attr = vala_attributes(p);
         uint16_t mods = modifiers(p);
@@ -1013,14 +1039,14 @@ static void define_record(VParser *p, uint16_t id) {
     p->record = id;
     record->first_interface = (uint32_t)p->unit->interface_count;
     if (vala_take(p, ':')) do {
-        if (!record->is_class || record->foreign)
+        if (!record->is_class || (record->foreign && !p->binding_source))
             cf_die(vala_line(p), "Vala: only source classes can inherit");
         VType base = vala_type(p, true);
         if (!vala_is_class(p, base)) cf_die(vala_line(p), "Vala: a base class must be a class");
         uint16_t parent_id = base.base - TY_STRUCT_BASE;
         const VRecord *parent = &p->unit->records[parent_id];
-        if (parent->sealed) cf_die(vala_line(p), "Vala: cannot inherit a sealed class");
-        if (parent->foreign && !parent->gobject)
+        if (parent->sealed && !p->binding_source) cf_die(vala_line(p), "Vala: cannot inherit a sealed class");
+        if (parent->foreign && !parent->gobject && !p->binding_source)
             cf_die(vala_line(p), "Vala: this imported class cannot be inherited");
         if (parent->compact != record->compact)
             cf_die(vala_line(p), "Vala: compact classes can only inherit from compact classes");
@@ -1064,11 +1090,11 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
         }
         return true;
     }
-    bool foreign = (mods & MOD_EXTERN) || (p->binding_source && class_type);
+    bool foreign = (mods & MOD_EXTERN) || (p->binding_source && (class_type || interface));
     if (foreign && !attr.compact && !p->binding_source)
         cf_die(vala_line(p), "Vala: external classes require [Compact]");
     if (attr.compact && !class_type) cf_die(vala_line(p), "Vala: Compact attribute requires a class");
-    if ((mods & MOD_ABSTRACT) && (!class_type || attr.compact || foreign))
+    if ((mods & MOD_ABSTRACT) && (!class_type || attr.compact || (foreign && !p->binding_source)))
         cf_die(vala_line(p), "Vala: only non-compact source classes can be abstract");
     if ((mods & MOD_SEALED) && (!class_type || (mods & MOD_ABSTRACT)))
         cf_die(vala_line(p), "Vala: only concrete classes can be sealed");
@@ -1091,7 +1117,10 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
         .ref_function = attr.ref_function, .unref_function = attr.unref_function,
         .dup_function = attr.dup_function, .free_function = attr.free_function,
         .ref_function_void = attr.ref_function_void, .release_core = -1, .parent = V_NO_RECORD,
+        .floating = attr.floating,
     };
+    if (attr.lower_case_cprefix.len && !enum_type) record->cprefix = attr.lower_case_cprefix;
+    if (p->binding_source) vala_binding_record(p, record, attr);
     skip_record_header(p);
     if (enum_type) {
         skip_block(p);
@@ -1121,6 +1150,10 @@ static void define_nested_records(VParser *p) {
 
 static void declarations(VParser *p, bool predeclare) {
     while (vala_kind(p) != V_EOF && vala_kind(p) != '}') {
+        if (p->binding_source && p->unit->binding_skip[p->pos]) {
+            p->pos = p->unit->binding_skip[p->pos];
+            continue;
+        }
         if (vala_take(p, ';')) continue;
         if (vala_take_word(p, CF_STR_LIT("using"))) {
             CfStr name = namespace_path(p, (CfStr){0});
@@ -1143,7 +1176,8 @@ static void declarations(VParser *p, bool predeclare) {
             CfStr outer = p->space;
             p->space = namespace_path(p, outer);
             CfStr previous_prefix = p->native_prefix;
-            if (p->binding_source && attr.cprefix.len) p->native_prefix = attr.cprefix;
+            if (p->binding_source && (attr.lower_case_cprefix.len || attr.cprefix.len))
+                p->native_prefix = attr.lower_case_cprefix.len ? attr.lower_case_cprefix : attr.cprefix;
             vala_expect(p, '{', "'{' after namespace");
             vala_enter(p);
             declarations(p, predeclare);
@@ -2179,7 +2213,7 @@ static VExpr capture_place(VCapture capture, uint16_t environment) {
                    .offset = (int32_t)capture.offset, .read_only = true};
 }
 
-VExpr vala_connect_signal(VParser *p, VExpr receiver, const char *signal) {
+VExpr vala_connect_signal(VParser *p, VExpr receiver, CfStr signal) {
     vala_require_runtime(p);
     VUnit *u = p->unit;
     vala_expect(p, '(', "'(' after connect");
@@ -2242,8 +2276,12 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, const char *signal) {
     uint16_t cb = vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, callback);
     uint16_t notify = destroy == V_NONE ? vala_int(p, 0) :
         vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, destroy);
+    char signal_name[CF_IDENT_SIZE];
+    if (signal.len >= sizeof(signal_name)) cf_die(vala_line(p), "Vala: signal name is too long");
+    cf_str_terminate(signal_name, signal);
+    for (size_t i = 0; i < signal.len; i++) if (signal_name[i] == '_') signal_name[i] = '-';
     uint16_t name = vala_node(p, OP_STR_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE,
-                              cf_store_literal(signal, strlen(signal) + 1));
+                              cf_store_literal(signal_name, signal.len + 1));
     VType handler_id = VT(cf_long_size() == 4 ? TY_U32 : TY_U64);
     VBinding connect = {.path = "connect", .symbol = "g_signal_connect_data",
         .result = handler_id, .params = {VP(TY_VOID), VT(V_STRING),
@@ -2386,10 +2424,13 @@ void vala_compile_pipeline(const char *source) {
     unit.fundamental_ref = unit.fundamental_unref = V_NONE;
     unit.closure_release_core = -1;
     unit.closure_count = unit.capture_count = 0;
+    unit.native_signal_count = 0;
     unit.token_count = 0;
-    vala_load_bindings(&unit);
-    uint32_t first = (uint32_t)unit.token_count;
     vala_lex(&unit, source);
+    uint32_t source_end = (uint32_t)unit.token_count;
+    vala_load_bindings(&unit);
+    vala_project_bindings(&unit, source_end);
+    uint32_t first = 0;
     VParser p = {.unit = &unit, .record = V_NO_RECORD, .self = V_NONE};
     vala_import_gobject(&p);
     parse_sources(&p, first, true);

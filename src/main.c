@@ -1206,6 +1206,12 @@ int main(int argc, char **argv) {
         if (!g_cf.packages) g_cf.packages = cf_pkg_config_new();
         cf_pkg_config_add(g_cf.packages, "posix");
     }
+#if CF_FRONTEND_VALA
+    if ((input_arg && input_language(input_arg) == CF_LANG_VALA) ||
+        ((g_cf.cli_flags & CLI_INLINE_CODE) && g_language == CF_LANG_VALA) ||
+        uses_vala_source(native_inputs, native_count) || uses_vala_source(link_inputs, link_count))
+        vala_prepare_bindings();
+#endif
     configure_packages();
     if (g_cf.packages && (special_output || g_cf.target_os != HOST_OS || g_cf.target_arch != HOST_ARCH))
         cf_die(0, "--pkg currently requires the native hosted target");
