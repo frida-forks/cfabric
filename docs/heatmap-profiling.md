@@ -266,7 +266,8 @@ against a deep path on the same line.
 
 The model is deliberately relative: it ignores clock skew, real gate delays and
 per-(launch, capture) hold pairs, so treat `Short = 0` as a warning to inspect,
-not as signoff. Inter-core calls are charged their own latency but the callee's
+not as signoff. See [`timing-analysis.md`](timing-analysis.md) for the corpus
+audit, the heat × depth workflow, and worked case studies. Inter-core calls are charged their own latency but the callee's
 internal path is reported separately in the callee's row.
 
 The `Attrib` column answers *why* a path is deep: `fpdiv=28` points at

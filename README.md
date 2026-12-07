@@ -274,7 +274,7 @@ whether a core is latency-bound (`ILP ≈ 1`) or throughput-bound, and `Hot`
 not mistaken for a hot one. It is a relative model for comparing
 cores and catching regressions, not timing signoff.
 
-See [`docs/heatmap-profiling.md`](docs/heatmap-profiling.md) for the full guide to `--heatmap`, ARM64 PGO (`--profile-gen` / `--profile-use`), `CritCost`, `RegPressure`, and thermal circuit SVG generation, and to `--timing` and the `CRITPATH` gap tag.
+See [`docs/heatmap-profiling.md`](docs/heatmap-profiling.md) for the full guide to `--heatmap`, ARM64 PGO (`--profile-gen` / `--profile-use`), `CritCost`, `RegPressure`, and thermal circuit SVG generation, and to `--timing` and the `CRITPATH` gap tag. [`docs/timing-analysis.md`](docs/timing-analysis.md) covers how to read the timing table, the heat × depth workflow, and what a corpus audit found.
 
 On Linux ARM64, put `-o` before the C file to save a native executable.
 CFabric writes the native object and invokes `cc` to link it.
