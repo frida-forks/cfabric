@@ -1676,6 +1676,64 @@ def test_errors(directory, hosted):
             expect(run(CFABRIC, "--pkg", "gio-2.0", gio), code=42)
 
 
+def test_imported_dispatch(directory, hosted):
+    if not shutil.which("valac") or not shutil.which("pkg-config"):
+        return
+    if run("pkg-config", "--exists", "gio-2.0").returncode:
+        return
+    source = fixture(directory, "imported_interface.vala", """
+        class ReadyObject : GLib.Object, GLib.Initable {
+            public bool GLib.Initable.init (GLib.Cancellable? cancellable) throws GLib.Error {
+                return cancellable == null;
+            }
+        }
+        int main () {
+            GLib.Initable object = new ReadyObject ();
+            try { return object.init (null) ? 42 : 1; }
+            catch { return 2; }
+        }
+    """)
+    for options in ({}, {"CF_NO_OPT": "1"}):
+        expect(run(CFABRIC, "--pkg", "gio-2.0", source, env={**os.environ, **options}), code=42)
+    missing = fixture(directory, "missing_interface.vala", """
+        class MissingInit : GLib.Object, GLib.Initable {}
+        void main () {}
+    """)
+    rejected = run(CFABRIC, "--pkg", "gio-2.0", "--emit-only", missing)
+    assert rejected.returncode == 1 and "must implement 'init'" in rejected.stderr, rejected.stderr
+    if not hosted:
+        return
+    exe = directory / "native_dispatch"
+    expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", exe, source))
+    expect(run(exe), code=42)
+
+    if run("pkg-config", "--exists", "gtk4").returncode:
+        return
+    klass = fixture(directory, "imported_override.vala", """
+        class CustomWidget : Gtk.Widget {
+            public override Gtk.SizeRequestMode get_request_mode () {
+                return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH;
+            }
+        }
+        extern int check_widget_vfunc (GLib.Type type);
+        int main () { return check_widget_vfunc (typeof (CustomWidget)); }
+    """)
+    bridge = fixture(directory, "imported_override.c", """
+        #include <gtk/gtk.h>
+        int check_widget_vfunc (GType type) {
+            GtkWidgetClass *klass = g_type_class_ref(type);
+            GtkSizeRequestMode mode = klass->get_request_mode(NULL);
+            g_type_class_unref(klass);
+            return mode == GTK_SIZE_REQUEST_HEIGHT_FOR_WIDTH ? 42 : 1;
+        }
+    """)
+    flags = shlex.split(run("pkg-config", "--cflags", "gtk4").stdout)
+    obj = directory / "imported_override.o"
+    expect(run("cc", "-c", *flags, "-o", obj, bridge))
+    expect(run(CFABRIC, "--pkg", "gtk4", "-o", exe, klass, obj))
+    expect(run(exe), code=42)
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     if enabled.returncode and "disabled at build time" in enabled.stderr:
@@ -1689,6 +1747,7 @@ def main():
         hosted = platform.machine() in ("arm64", "aarch64")
         test_source_semantics(directory, hosted)
         test_errors(directory, hosted)
+        test_imported_dispatch(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"

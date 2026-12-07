@@ -78,6 +78,7 @@ enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_LIST, V_CO
 typedef struct {
     CfStr name, space, member_space, native_prefix;
     CfStr cprefix, ref_function, unref_function, dup_function, free_function;
+    CfStr c_header, c_class, c_name, c_namespace;
     uint32_t first_field, field_count, size, align, dispatch_table, first_interface, type_test_table;
     int release_core;
     uint16_t parent, destructor, virtual_count, interface_count;
@@ -122,6 +123,8 @@ typedef struct {
     uint32_t errors, error_count;
     uint32_t params, body, body_end, captures, specialization, interface_table, accessor_field;
     uint32_t requires, ensures, first_guard, guard_count;
+    uint32_t native_offset;
+    CfStr native_member, native_header;
     uint16_t record, core, virtual_slot, interface_implementation, interface_thunk;
     uint16_t constructor_target, accessor_origin, contract_core, dispatch_origin;
     uint8_t count;
@@ -129,6 +132,7 @@ typedef struct {
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
     bool closure_context, modifies_receiver, protected, virtual_decl, abstract, override;
     bool property_accessor, setter, automatic_accessor, class_constructor;
+    bool native_virtual, native_required, native_slot_needed;
 } VFunction;
 
 typedef struct {
@@ -166,6 +170,7 @@ typedef struct {
 
 typedef struct {
     CfStr cname, cprefix, lower_case_cprefix, type_id, quark_function;
+    CfStr c_header, c_class, vfunc_name;
     CfStr ref_function, unref_function, dup_function, free_function;
     double length_pos;
     bool compact, opaque, no_length, length_pos_set, receiver_last, ref_function_void, no_target, flags;
@@ -322,7 +327,7 @@ typedef struct {
     VUnit *unit;
     uint32_t pos, member_limit;
     CfStr space;
-    CfStr native_prefix;
+    CfStr native_prefix, native_header, native_namespace;
     uint16_t record;
     uint32_t specialization;
     VFunction *function;
@@ -504,6 +509,10 @@ VExpr vala_base_construct(VParser *p, uint16_t record, uint16_t receiver, CfStr 
 void vala_chain_constructor(VParser *p);
 uint32_t vala_class_header(void);
 void vala_resolve_dispatch(VParser *p);
+void vala_prepare_native_slots(VParser *p);
+uint32_t vala_native_slot(VParser *p, const VFunction *function);
+const VFunction *vala_dispatch_origin(VParser *p, const VFunction *function);
+uint16_t vala_native_base_target(VParser *p, const VFunction *method);
 uint16_t vala_class_table(VParser *p, uint16_t record);
 uint16_t vala_virtual_target(VParser *p, const VFunction *function, uint16_t receiver);
 const VFunction *vala_interface_implementation(VParser *p, uint16_t record, const VFunction *method);

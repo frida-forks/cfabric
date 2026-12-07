@@ -13,6 +13,10 @@ static bool same_signature(VParser *p, const VFunction *method, const VFunction 
     return vala_errors_compatible(p, method->errors, method->error_count, base->errors, base->error_count);
 }
 
+const VFunction *vala_dispatch_origin(VParser *p, const VFunction *function) {
+    return function->dispatch_origin ? &p->unit->functions[function->dispatch_origin - 1] : function;
+}
+
 static const VFunction *virtual_implementation(VParser *p, uint16_t record, uint16_t slot) {
     for (; record != V_NO_RECORD; record = p->unit->records[record].parent) {
         for (uint16_t i = 0; i < p->unit->function_count; i++) {
@@ -92,7 +96,8 @@ static VFunction *overridden_interface_method(VParser *p, uint16_t id, const VFu
         for (uint16_t i = 0; i < record->interface_count; i++) {
             uint16_t iface = p->unit->interfaces[record->first_interface + i].record;
             VFunction *method = matching_member(p, iface, candidate, true);
-            if (!method || !method->virtual_slot || !p->unit->records[method->record].interface) continue;
+            if (!method || (!method->virtual_slot && !method->native_virtual) ||
+                !p->unit->records[method->record].interface) continue;
             if (found && found != method)
                 cf_die(vala_line(p), "Vala: ambiguous override '%.*s'", CF_STR_FMT(candidate->name));
             found = method;
@@ -120,17 +125,22 @@ static void check_interfaces(VParser *p, uint16_t id) {
         }
     }
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
-        const VFunction *method = &p->unit->functions[i];
+        VFunction *method = &p->unit->functions[i];
         if (method->record == id && method->interface_implementation) {
             uint16_t iface = method->interface_implementation - 1;
             VFunction *member = vala_function(p, iface, (CfStr){0}, method->name, false);
-            if (!member || member->record != iface || !member->virtual_slot || !lists_interface(p, record, iface))
+            if (!member || member->record != iface || (!member->virtual_slot && !member->native_virtual) ||
+                !lists_interface(p, record, iface))
                 cf_die(vala_line(p), "Vala: no interface method to implement for '%.*s'", CF_STR_FMT(method->name));
         }
         if (method->record == V_NO_RECORD || !p->unit->records[method->record].interface ||
-            !method->virtual_slot || !vala_record_is_a(p, id, method->record)) continue;
+            (!method->virtual_slot && !method->native_virtual) || !vala_record_is_a(p, id, method->record)) continue;
+        if (method->native_virtual && !lists_interface(p, record, method->record)) continue;
         const VFunction *impl = vala_interface_implementation(p, id, method);
-        if (impl->abstract && (!record->abstract || impl == method))
+        if (method->native_virtual && impl != method) method->native_slot_needed = true;
+        if ((impl->abstract && (!record->abstract || impl == method)) ||
+            (method->native_required && impl == method && !record->abstract &&
+             (record->parent == V_NO_RECORD || !vala_record_is_a(p, record->parent, method->record))))
             cf_die(vala_line(p), "Vala: class '%.*s' must implement '%.*s'",
                    CF_STR_FMT(record->name), CF_STR_FMT(method->name));
     }
@@ -163,7 +173,8 @@ static void resolve_class(VParser *p, uint16_t id) {
         if (method->override) {
             VFunction *base = matching_member(p, parent, method, false);
             if (!base) base = overridden_interface_method(p, id, method);
-            if (!base || !base->virtual_slot)
+            const VFunction *origin = base ? vala_dispatch_origin(p, base) : NULL;
+            if (!base || (!base->virtual_slot && !origin->native_virtual))
                 cf_die(vala_line(p), "Vala: no virtual method to override for '%.*s'", CF_STR_FMT(method->name));
             if (!same_signature(p, method, base))
                 cf_die(vala_line(p), "Vala: incompatible override of '%.*s'", CF_STR_FMT(method->name));
@@ -172,8 +183,12 @@ static void resolve_class(VParser *p, uint16_t id) {
                     (uint16_t)(base - p->unit->functions) + 1;
             method->dispatch_origin = base->dispatch_origin ? base->dispatch_origin :
                 (uint16_t)(base - p->unit->functions) + 1;
-            method->virtual_slot = p->unit->records[base->record].interface ?
-                ++record->virtual_count : base->virtual_slot;
+            if (origin->native_virtual && !p->unit->records[origin->record].interface) {
+                p->unit->functions[origin - p->unit->functions].native_slot_needed = true;
+            } else {
+                method->virtual_slot = p->unit->records[base->record].interface ?
+                    ++record->virtual_count : base->virtual_slot;
+            }
         } else if (method->virtual_decl) {
             method->virtual_slot = ++record->virtual_count;
         }

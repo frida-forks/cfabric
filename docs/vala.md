@@ -280,12 +280,17 @@ An adjacent `NAME.deps` lists further VAPI packages, one per line. A
 binding package can omit its own `.pc` file when its symbols come from libc
 or a declared dependency.
 
-VAPIs support native functions, opaque compact classes, and a subset of
+Installed VAPIs supply supported native functions, opaque compact classes,
 GObject classes, constructors, interfaces, and parameterless signals.
-Registered enum and flags members are resolved through GType at runtime.
-CFabric links the native symbols directly. Bindings that require C macros,
-by-value aggregates, generic ABI lowering, or parameterized signal handlers
-need further support.
+CFabric links native entry points directly. For example, Vala code can call
+`GLib.File.read` on an imported interface and catch its errors. Registered
+enum and flags members are resolved through GType at runtime.
+
+Source classes can implement imported interfaces such as `GLib.Initable` and
+override supported virtual methods declared by imported classes. CFabric
+uses the installed C headers and package flags to determine native vtable
+offsets. Bindings that require C macros, by-value aggregates, generic ABI
+lowering, or signal handlers with parameters need further support.
 
 `GLib.HashTable<K,V>` supports string, pointer, and up to 32-bit integer
 keys and values. The constructor accepts native hash and equality

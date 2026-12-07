@@ -604,9 +604,8 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         ((receiver.place != V_SLOT && receiver.place != V_MEMORY) || receiver.property ||
          receiver.read_only || receiver.type.unowned))
         cf_die(vala_line(p), "Vala: native pointer update requires an owning variable");
-    const VFunction *dispatch = function;
-    if (function->virtual_slot && function->dispatch_origin && !receiver.base_receiver)
-        dispatch = &p->unit->functions[function->dispatch_origin - 1];
+    const VFunction *dispatch = receiver.base_receiver ? function : vala_dispatch_origin(p, function);
+    bool native_dispatch = !receiver.base_receiver && dispatch->native_virtual;
     bool throws = function->error_count || dispatch->error_count;
     for (uint32_t i = 0; i < dispatch->error_count; i++)
         vala_check_error_effect(p, p->unit->error_specs[dispatch->errors + i]);
@@ -674,7 +673,15 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     uint8_t op = function->external ? OP_EXTERN_CALL : OP_CORE_CALL;
     uint16_t target = function->core;
     const VFunction *contracts = function;
-    if (function->virtual_slot && !receiver.base_receiver) {
+    if (native_dispatch) {
+        op = OP_EXTERN_CALL;
+        target = dispatch->core;
+    } else if (receiver.base_receiver && function->native_virtual) {
+        if (function->native_required)
+            cf_die(vala_line(p), "Vala: cannot call an abstract base method");
+        op = OP_CALL_IND;
+        target = vala_native_base_target(p, function);
+    } else if (function->virtual_slot && !receiver.base_receiver) {
         if (!dispatch_body && dispatch->contract_core) {
             contracts = dispatch;
             target = dispatch->contract_core - 1;
@@ -720,7 +727,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     if (floating) result = vala_ref_sink(p, result);
     result.owned_reference = vala_owns_class(p, result.type) ||
                              ((delegate_result || result.type.array) && !result.type.unowned) ||
-                             ((!function->external || function->error_count) && vala_owns_string(result.type));
+                             ((!dispatch->external || dispatch->error_count) && vala_owns_string(result.type));
     if (function->receiver) vala_discard(p, receiver);
     for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
     return result;

@@ -9,7 +9,7 @@ typedef struct {
     int parent;
     CfStr name;
     enum BindingKind kind;
-    bool usable, selected;
+    bool usable, selected, required;
 } BindingDeclaration;
 
 typedef struct {
@@ -18,7 +18,7 @@ typedef struct {
     VUnit *unit;
 } BindingIndex;
 
-enum { DEMAND_SOURCE = 1, DEMAND_TYPE = 2 };
+enum { DEMAND_SOURCE = 1, DEMAND_TYPE = 2, DEMAND_IMPLEMENT = 4 };
 typedef struct {
     CfStr name;
     uint8_t flags;
@@ -93,7 +93,10 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
             if (vala_word(tokens[pos + 1], CF_STR_LIT("NoWrapper"))) decl.usable = false;
             pos = close_group(tokens, pos, ']');
         }
-        while (binding_modifier(tokens[pos])) pos++;
+        while (binding_modifier(tokens[pos])) {
+            decl.required |= vala_word(tokens[pos], CF_STR_LIT("abstract"));
+            pos++;
+        }
         if (vala_word(tokens[pos], CF_STR_LIT("namespace"))) decl.kind = B_NAMESPACE;
         else if (vala_word(tokens[pos], CF_STR_LIT("class"))) decl.kind = B_CLASS;
         else if (vala_word(tokens[pos], CF_STR_LIT("interface"))) decl.kind = B_INTERFACE;
@@ -182,9 +185,17 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
     Demand demand = {0};
     demand_add(&demand, CF_STR_LIT("Object"), DEMAND_TYPE);
     demand_add(&demand, CF_STR_LIT("GLib"), DEMAND_TYPE);
-    for (uint32_t i = 0; i < source_end; i++)
-        if (unit->tokens[i].kind == V_ID)
-            demand_add(&demand, unit->tokens[i].text, DEMAND_SOURCE | DEMAND_TYPE);
+    for (uint32_t i = 0; i < source_end; i++) {
+        const VToken *token = unit->tokens + i;
+        if (token->kind == V_ID) demand_add(&demand, token->text, DEMAND_SOURCE | DEMAND_TYPE);
+        if (!vala_word(*token, CF_STR_LIT("class")) || i + 2 >= source_end ||
+            token[1].kind != V_ID || token[2].kind != ':') continue;
+        for (uint32_t base = i + 3; base < source_end; base++) {
+            int kind = unit->tokens[base].kind;
+            if (kind == V_ID) demand_add(&demand, unit->tokens[base].text, DEMAND_IMPLEMENT);
+            else if (kind != '.' && kind != ',') break;
+        }
+    }
 
     bool progress;
     do {
@@ -202,7 +213,10 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
             }
             if (decl->kind == B_OTHER) continue;
             unsigned flags = decl->kind == B_METHOD ? DEMAND_SOURCE : DEMAND_TYPE;
-            if (!demanded(&demand, decl->name, flags)) continue;
+            bool required = decl->required && decl->kind == B_METHOD && decl->parent >= 0 &&
+                index.items[decl->parent].kind == B_INTERFACE &&
+                demanded(&demand, index.items[decl->parent].name, DEMAND_IMPLEMENT);
+            if (!required && !demanded(&demand, decl->name, flags)) continue;
             decl->selected = true;
             progress = true;
             if (decl->kind != B_ENUM && decl->kind != B_ERROR)

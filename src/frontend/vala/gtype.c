@@ -163,6 +163,15 @@ uint16_t vala_native_interface_target(VParser *p, const VFunction *method, uint1
     return vala_load_pointer(p, table.wire, interface_slot(method->virtual_slot));
 }
 
+uint16_t vala_native_base_target(VParser *p, const VFunction *method) {
+    uint16_t parent = p->unit->records[p->record].parent;
+    VExpr type = vala_typeof(p, VT(TY_STRUCT_BASE + parent));
+    VExpr klass = native(p, "g_type_class_peek", VP(TY_VOID), &type, 1);
+    uint16_t target = vala_load_pointer(p, klass.wire, (int32_t)vala_native_slot(p, method));
+    vala_abort_unless(p, target);
+    return target;
+}
+
 static VExpr register_type(VParser *p, const VRecord *record, VExpr parent,
                            uint16_t class_size, uint16_t instance_size) {
     VExpr registered = native(p, "g_type_register_static_simple", vala_gtype(), (VExpr[]){
@@ -323,9 +332,14 @@ static void emit_class_init(VParser *p, uint16_t id, const VRecord *record) {
     }
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
         const VFunction *fn = &p->unit->functions[i];
-        if (fn->record != id || !fn->virtual_slot || fn->abstract) continue;
+        if (fn->record != id || fn->abstract) continue;
+        const VFunction *origin = vala_dispatch_origin(p, fn);
+        bool imported = origin->native_virtual && !p->unit->records[origin->record].interface;
+        if (!fn->virtual_slot && !imported) continue;
         uint16_t implementation = vala_core_pointer(p, fn->core);
-        if (record->interface) {
+        if (imported) {
+            vala_store_pointer(p, klass, (int32_t)vala_native_slot(p, origin), implementation);
+        } else if (record->interface) {
             vala_store_pointer(p, klass, interface_slot(fn->virtual_slot), implementation);
         } else {
             uint16_t address = vala_native_virtual_address(p, record, klass, fn->virtual_slot);
@@ -355,11 +369,12 @@ static void emit_interface_init(VParser *p, uint16_t record, const VInterface *e
     (void)vala_slot(p, VP(TY_VOID));
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
         const VFunction *fn = &p->unit->functions[i];
-        if (fn->record != entry->record || !fn->virtual_slot) continue;
+        if (fn->record != entry->record || (!fn->virtual_slot && !fn->native_virtual)) continue;
         const VFunction *impl = vala_interface_implementation(p, record, fn);
         if (impl == fn) continue;
         uint16_t target = impl->virtual_slot ? interface_thunk(p, impl) : impl->core;
-        vala_store_pointer(p, table, interface_slot(fn->virtual_slot), vala_core_pointer(p, target));
+        int32_t offset = fn->native_virtual ? (int32_t)vala_native_slot(p, fn) : interface_slot(fn->virtual_slot);
+        vala_store_pointer(p, table, offset, vala_core_pointer(p, target));
     }
     end_helper(p, core, V_NONE);
 }

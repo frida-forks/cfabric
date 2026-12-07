@@ -25,6 +25,9 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
     else if (cf_str_eq(key, CF_STR_LIT("cprefix"))) text = &attr->cprefix;
     else if (cf_str_eq(key, CF_STR_LIT("lower_case_cprefix"))) text = &attr->lower_case_cprefix;
     else if (p->binding_source && cf_str_eq(key, CF_STR_LIT("type_id"))) text = &attr->type_id;
+    else if (cf_str_eq(key, CF_STR_LIT("cheader_filename"))) text = &attr->c_header;
+    else if (p->binding_source && cf_str_eq(key, CF_STR_LIT("type_cname"))) text = &attr->c_class;
+    else if (p->binding_source && cf_str_eq(key, CF_STR_LIT("vfunc_name"))) text = &attr->vfunc_name;
     else if (cf_str_eq(key, CF_STR_LIT("quark_function"))) text = &attr->quark_function;
     else if (cf_str_eq(key, CF_STR_LIT("ref_function"))) text = &attr->ref_function;
     else if (cf_str_eq(key, CF_STR_LIT("unref_function"))) text = &attr->unref_function;
@@ -33,8 +36,6 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
     if (text) {
         *text = vala_peek(p).text;
         if (!vala_take(p, V_VERBATIM)) vala_expect(p, V_TEXT, "quoted CCode attribute value");
-    } else if (cf_str_eq(key, CF_STR_LIT("cheader_filename"))) {
-        if (!vala_take(p, V_VERBATIM)) vala_expect(p, V_TEXT, "a quoted C header name");
     } else if (cf_str_eq(key, CF_STR_LIT("array_length"))) {
         attr->no_length = !boolean(p);
     } else if (cf_str_eq(key, CF_STR_LIT("ref_function_void"))) {
@@ -61,8 +62,7 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
         static const char *const metadata[] = {
             "gir_namespace", "gir_version", "type", "array_length_cname",
             "get_value_function", "set_value_function", "take_value_function", "param_spec_function",
-            "marshaller_type_name", "type_cname", "has_type_id", "has_construct_function", "has_new_function",
-            "vfunc_name",
+            "marshaller_type_name", "has_type_id", "has_construct_function", "has_new_function",
         };
         if (p->binding_source) for (size_t i = 0; i < sizeof(metadata) / sizeof(*metadata); i++) {
             if (!cf_str_eq(key, cf_str_cstr(metadata[i]))) continue;

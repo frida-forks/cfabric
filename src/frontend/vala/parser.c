@@ -506,6 +506,9 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                             VAttributes attr, uint16_t implemented_interface) {
     VRecord *record = p->record == V_NO_RECORD ? NULL : &p->unit->records[p->record];
     bool external = (mods & MOD_EXTERN) || p->binding_source || (record && record->foreign && !record->error_type);
+    bool native_virtual = p->binding_source && record && record->gobject && !ctor &&
+        !(mods & MOD_STATIC) && ((mods & (MOD_VIRTUAL | MOD_ABSTRACT)) || attr.vfunc_name.len);
+    bool native_required = native_virtual && (mods & MOD_ABSTRACT);
     if (p->binding_source) mods &= ~(MOD_VIRTUAL | MOD_ABSTRACT | MOD_OVERRIDE);
     if ((mods & MOD_PROTECTED) && (!record || !record->is_class))
         cf_die(vala_line(p), "Vala: protected methods require a class or interface");
@@ -549,7 +552,10 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                       .private = (mods & MOD_PRIVATE) != 0, .protected = (mods & MOD_PROTECTED) != 0,
                       .virtual_decl = (mods & (MOD_VIRTUAL | MOD_ABSTRACT)) != 0,
                       .abstract = (mods & MOD_ABSTRACT) != 0, .override = (mods & MOD_OVERRIDE) != 0,
-                      .interface_implementation = implemented_interface};
+                      .interface_implementation = implemented_interface,
+                      .native_virtual = native_virtual, .native_required = native_required,
+                      .native_member = attr.vfunc_name.len ? attr.vfunc_name : name,
+                      .native_header = attr.c_header};
     CType types[MAX_CALL_ARGS];
     uint8_t abi_count = 0;
     if (vala_is_struct(p, result) || vala_delegate_has_target(p, result))
@@ -863,7 +869,20 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
     CfStr name = vala_name(p);
     uint16_t implemented_interface = 0;
     if (vala_take(p, '.')) {
-        int iface = vala_find_record(p, (CfStr){0}, name);
+        char qualified[CF_IDENT_SIZE];
+        size_t length = 0;
+        CfStr scope = {0};
+        while (p->unit->tokens[p->pos + 1].kind == '.') {
+            if (length + name.len + 1 >= sizeof(qualified))
+                cf_die(vala_line(p), "Vala: qualified interface name is too long");
+            if (length) qualified[length++] = '.';
+            memcpy(qualified + length, name.ptr, name.len);
+            length += name.len;
+            name = vala_name(p);
+            vala_expect(p, '.', "'.' in qualified interface implementation");
+        }
+        if (length) scope = cf_str(qualified, length);
+        int iface = vala_find_record(p, scope, name);
         if (!record->is_class || record->interface || (mods & (MOD_STATIC | MOD_PRIVATE | MOD_PROTECTED)) ||
             iface < 0 || !p->unit->records[iface].interface)
             cf_die(vala_line(p), "Vala: expected an interface qualifying an instance method");
@@ -1305,6 +1324,8 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
     VRecord *record = &p->unit->records[id];
     *record = (VRecord){.name = name, .space = p->space, .native_prefix = p->native_prefix,
         .binding_source = p->binding_source, .declaration = p->pos, .enclosing = (uint16_t)(enclosing + 1),
+        .c_header = attr.c_header.len ? attr.c_header : p->native_header,
+        .c_class = attr.c_class, .c_name = attr.cname, .c_namespace = p->native_namespace,
         .access = declared_access(mods, p->binding_source ? V_ACCESS_PUBLIC : V_ACCESS_INTERNAL),
         .is_class = class_type || interface, .compact = attr.compact, .opaque = attr.opaque,
         .interface = interface, .abstract = (mods & MOD_ABSTRACT) != 0, .sealed = (mods & MOD_SEALED) != 0,
@@ -1394,9 +1415,12 @@ static void declarations(VParser *p, bool predeclare) {
                 for (uint16_t i = 0; i < p->unit->namespace_count; i++)
                     if (p->space.ptr == p->unit->namespaces[i]) p->unit->namespace_declared[i] = true;
             }
-            CfStr previous_prefix = p->native_prefix;
+            CfStr previous_prefix = p->native_prefix, previous_header = p->native_header;
+            CfStr previous_namespace = p->native_namespace;
             if (p->binding_source && (attr.lower_case_cprefix.len || attr.cprefix.len))
                 p->native_prefix = attr.lower_case_cprefix.len ? attr.lower_case_cprefix : attr.cprefix;
+            if (attr.c_header.len) p->native_header = attr.c_header;
+            if (attr.cprefix.len) p->native_namespace = attr.cprefix;
             vala_expect(p, '{', "'{' after namespace");
             vala_enter(p);
             declarations(p, predeclare);
@@ -1404,6 +1428,8 @@ static void declarations(VParser *p, bool predeclare) {
             vala_expect(p, '}', "'}' after namespace");
             p->space = outer;
             p->native_prefix = previous_prefix;
+            p->native_header = previous_header;
+            p->native_namespace = previous_namespace;
             continue;
         }
         if (record_declaration(p, predeclare, attr, mods)) continue;
@@ -3184,6 +3210,7 @@ static void compile_sources(const char *source, const char *const *paths, int co
     mark_lock_fields(&p);
     for (uint16_t i = 0; i < unit.record_count; i++) layout(&p, &unit.records[i]);
     vala_resolve_dispatch(&p);
+    vala_prepare_native_slots(&p);
     check_implicit_constructors(&p);
     for (size_t i = 0; i < unit.constant_count; i++) vala_evaluate_constant(&p, &unit.constants[i]);
     vala_prepare_static_fields(&p);

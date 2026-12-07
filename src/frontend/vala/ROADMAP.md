@@ -43,11 +43,14 @@ ownership rules allow it.
 - Delegates support named functions, lambdas, mutable scalar captures, and
   targetless C callbacks. The built-in GTK bindings also support a limited
   set of signal connections.
-- `--pkg` resolves native `.pc` metadata and finds installed VAPIs with
+- `--pkg` resolves native `.pc` metadata and loads installed VAPIs with
   their `.deps` files. `--vapidir` adds a directory to the search path.
-  Built-in bindings call Posix, GLib, GIO, GTK, and Gee
-  directly for supported operations, including selected GLib and Gee
-  collections.
+  Installed bindings supply the supported native declarations used by an
+  application. Vala can call methods on imported interfaces, including
+  `GLib.File.read`. Source implementations of `GLib.Initable` and overrides
+  of imported class virtual methods install native vtable entries using
+  offsets from the installed C headers. Built-in bindings also cover selected POSIX, GLib, GIO,
+  GTK, and Gee operations and collections.
 - `--profile=gobject` is the default. `--profile=posix` and its CFabric alias
   `libc` use a libc baseline and implicitly import `Posix`. Both profiles
   support their respective conditional symbols and explicit packages.
@@ -60,41 +63,42 @@ The [frontend guide](../../../docs/vala.md) documents the supported subset.
 
 | Area | Work needed for parity |
 | --- | --- |
-| Source and semantic analysis | Compare the implemented multi-file resolution, definite assignment, visibility, and contracts against the full upstream suite. Close the remaining syntax and diagnostic differences for the reference release. |
-| Ownership and nullable types | Implement weak references and nullable value boxing. Apply copy, move, borrow, and cleanup rules consistently across locals, fields, array elements, parameters, returns, closures, and early exits. |
-| Additional class and interface declarations | Add per-type class storage, class construction blocks, and VAPI-imported virtual and interface declarations. Verify exported class and interface symbols against the upstream ABI. |
-| GObject properties and signals | Register user-defined managed and construct-only properties with GObject, including notifications. Add signal declaration, emission, and marshalling. Support signal handlers with parameters and use the same delegate lifetime machinery as other callbacks. |
-| Delegates and closures | Add bound methods and captures of objects and aggregates. Implement the native function, user-data, and destroy-notification convention for delegates that carry targets. Preserve targetless C function pointers and escaping mutable captures. |
-| Errors and async | Extend error conformance against the upstream suite and expand stock bindings as their other ABI features become available. Add error-domain GType registration. Lower `async` and `yield` to resumable functions with `.begin()` and `.end()` entry points and GIO callback support. |
-| Generics, arrays, and collections | Add generic classes, interfaces, and methods, type argument inference, and the public generic ABI. Support multidimensional arrays, owning reference elements, and the general `foreach` iterator protocol. Expand GLib and Gee operations and element types through their native bindings. |
-| VAPI and native ABI | Consume GIR metadata and complete attribute semantics, including `[CCode]` argument positions, array lengths, generic arguments, callback targets, and ownership hooks. Support native aggregate arguments and returns plus C constants, macros, and inline APIs exposed by bindings. Cover upstream attributes such as `[Version]`, `[Signal]`, and `[DBus]`. |
-| Runtime profiles | Match the language features, implicit packages, predefined symbols, and runtime calls for each profile. Verify that plain POSIX executables run with a libc baseline and that explicitly selected packages supply their own dependencies. |
-| Native library exports | Match public symbols, layouts, calling conventions, and GType registration so C and `valac` clients can consume CFabric-built libraries. Emit public C headers, VAPIs, and GIR where applicable. These exports are part of library and toolchain parity. |
+| Imported interfaces and virtual methods | Expand imported vfunc coverage to signatures that depend on pending native ABI features. Compare against `valac` across packages and hosted targets. |
+| GObject properties and signals | Register source properties with GObject, including construct-only properties and notifications. Add source signal declaration, emission, and marshalling, and support imported signal handlers with parameters. |
+| Delegates and closures | Add bound methods and captures of objects and aggregates. Implement the native function, user-data, and destroy-notification convention for delegates that carry targets. |
+| Errors and async | Register error domains with GType. Lower `async` and `yield` to resumable functions with `.begin()` and `.end()` entry points and GIO callback support. Exercise error propagation through async and native callers. |
+| Ownership and nullable types | Implement weak references and nullable value boxing. Complete copy, move, borrow, and cleanup rules across locals, fields, array elements, parameters, returns, closures, and early exits. |
+| Generics, arrays, and collections | Add generic classes, interfaces, and methods, type argument inference, and the public generic ABI. Support multidimensional arrays, owning reference elements, and the general `foreach` iterator protocol. Expand GLib and Gee operations and element types. |
+| Class members and contracts | Add Vala `class` fields and `class construct` blocks. Cover extern contracts and close remaining syntax, visibility, and diagnostic differences found by the upstream suite. |
+| VAPI and native ABI coverage | Expand which installed declarations the frontend can lower. Complete `[CCode]` argument and length positions, generic arguments, callback targets, and ownership hooks. Handle native by-value aggregates, C constants, macros, and inline APIs exposed by bindings. Use GIR metadata where needed and complete attribute handling, including availability and D-Bus metadata. |
+| Runtime profiles | Audit implicit packages, predefined symbols, and runtime calls against the reference profiles. Extend libc-only link checks across supported hosted targets. Vala's POSIX profile excludes error handling. |
+| Native library interoperability | Verify public symbols, layouts, calling conventions, and GType registration when C and `valac` clients consume CFabric-built libraries. Emit public C headers, VAPIs, and GIR where applicable. |
 
 ## Implementation order
 
-1. Extend the focused differential checks to the upstream test suite.
-   Record expected failures by feature and profile.
-2. Extend type and ownership analysis, array semantics, and native ABI
-   lowering. Build on that foundation for stock VAPI loading and callback
-   lifetimes.
-3. Build on the native class and interface layouts to add managed properties,
-   signals, and virtual overrides declared in stock bindings.
-4. Add async lowering using the same error propagation, ownership, and callback rules. Complete generic types and collection
-   iteration against the resulting type system.
-5. Add native library exports and verify interoperability in both directions.
-   Close the remaining language and profile gaps with the conformance suite.
+1. Keep the headless `GLib.Initable` and GTK class vfunc fixtures passing
+   as native ABI coverage expands.
+2. Add GObject property registration and signals. Extend delegate lifetimes
+   at native boundaries so callback targets and their owners stay valid.
+3. Build async lowering on the existing error propagation and callback ABI.
+   Extend ownership analysis, generic types, arrays, and iteration as their
+   source and native ABI requirements are exercised.
+4. Extend the focused comparisons with the pinned upstream suite for each
+   milestone. Track failures by profile and target ABI and broaden library
+   interoperability in both directions.
 
 ## Conformance criteria
 
 - Use the pinned upstream test suite and focused fixtures to compare program
   acceptance, rejection, and observable behavior with `valac`. Run applicable
   tests under both profiles and keep `make FRONTENDS=vala test-vala` passing.
-- Compile [gtkhello.vala](../../../examples/vala/gtkhello.vala) with the stock
-  GTK bindings. Exercise an application with a custom GTK subclass, an
-  owned closure, and an asynchronous GIO call that can report an error.
-- Compile a POSIX application with no explicitly requested GLib packages
-  and verify that the resulting executable has no GLib dependency.
+- Keep compiling [gtkhello.vala](../../../examples/vala/gtkhello.vala) with
+  the stock GTK 4 VAPI. Exercise implementation of a stock GIO interface and
+  an imported virtual override through their native entry points. Cover a
+  custom GTK subclass with an owned closure and an asynchronous GIO call
+  that can report an error.
+- Keep plain POSIX executables independent of GLib unless a GLib package is
+  selected explicitly. The POSIX example links only to libSystem on macOS ARM64.
 - Link CFabric-generated code with libraries built by C compilers and
   `valac`. Link C and `valac` clients against CFabric-generated libraries.
   Exercise structs, exported GTypes, virtual dispatch, signals, callbacks,
@@ -102,14 +106,12 @@ The [frontend guide](../../../docs/vala.md) documents the supported subset.
 - Track known gaps by release, profile, and target ABI. A compatibility
   claim requires evidence for each configuration it covers.
 
-The CFabric Vala suite covers inheritance, virtual method and property
-dispatch, interface prerequisites, casts, and class lifetimes in both
-profiles. C fixtures exercise native instance layouts, interface tables, and
-`GValue` callbacks. The original audit confirmed additional gaps in errors,
-async, multidimensional arrays, generic inference, object captures, nullable
-scalars, and shared declarations across files. The focused source-semantics
-tests now cover shared declarations, delayed assignments, member and signature
-visibility, and constructor and dispatch contracts.
+The Vala suite covers source inheritance and interfaces, virtual method
+and property dispatch, casts, shared declarations across files, definite
+assignment, and contracts. C fixtures exercise native layouts, interface
+tables, `GValue` callbacks, and errors passed in both directions with
+`GError **`. Stock package tests cover GTK 4 and calls that throw through
+GLib and GIO bindings. The full upstream suite remains to be run.
 
 ## References
 
