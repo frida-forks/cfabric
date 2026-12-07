@@ -129,7 +129,10 @@ types. Owners are declared in the function's outer block. Test
 `__checked_resize_slice(owner, length)` as conditions of an `if`.
 A successful allocation creates an owner and a failed resize leaves the
 old buffer usable. Declare a view with `&owner` and use `view[index]`
-for a bounded access. End the view's scope before resizing or calling
+for a bounded access. Use `const long long *entry = &owner[index]` to
+borrow a single entry after checking its bounds. Entry loans protect
+the whole owner against writes through another loan, moves, and release.
+End the borrow's scope before resizing or calling
 `__checked_release_slice(owner)`. A declaration initialized with
 `__checked_move_slice(owner)` transfers ownership to a new slot.
 Remaining owners are dropped automatically on return.
@@ -872,7 +875,11 @@ Vala also accepts read-only borrowed results derived from a function's
 sole array parameter. At a direct call, the resulting view carries the
 loan of the corresponding argument. The shared IR supports direct calls
 to already verified helpers with one shared i64 reference input and a
-result derived from that input. Collection bindings remain open.
+result derived from that input. The Vala fixed-index collection example
+returns a one-element view from a lookup. The checker rejects removal
+through a potentially aliased parameter while that result is live.
+Checked C exposes a shared reference to a single slice entry.
+General container bindings and per-entry alias analysis remain open.
 [Vala checked views](../vala.md#checked-array-views) ·
 [Checked Vala examples](../../examples/vala/README.md)
 

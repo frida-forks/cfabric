@@ -1200,6 +1200,7 @@ def test_checked_views():
     views = examples / "checked_views.vala"
     calls = examples / "checked_view_calls.vala"
     results = examples / "checked_borrow_results.vala"
+    entries = examples / "checked_collection_entries.vala"
     profiles = ["posix"]
     if shutil.which("pkg-config") and run("pkg-config", "--exists", "glib-2.0").returncode == 0:
         profiles.append("gobject")
@@ -1210,11 +1211,18 @@ def test_checked_views():
                 env.pop("CF_NO_OPT", None)
             else:
                 env["CF_NO_OPT"] = "1"
-            for path in (views, calls, results):
+            for path in (views, calls, results, entries):
                 expect(run(CFABRIC, f"--profile={profile}", "--checked-views", path, env=env))
 
     view_source, call_source = views.read_text(), calls.read_text()
     for source, diagnostic in (
+        (entries.read_text() + """
+int check_alias (int[] storage, int[] alias) {
+    unowned int[] entry = lookup_entry (storage, 1);
+    remove_entry (alias, 1);
+    return entry[0];
+}
+""", "call to 'remove_entry' may write storage with a live unowned view"),
         (results.read_text().replace("value = view[0];", "owner += 7; value = view[0];"),
          "replacement of 'owner' conflicts with a live unowned view"),
         ("unowned int[] bad (int[] src) { int[] local = new int[2]; return local[:]; }",

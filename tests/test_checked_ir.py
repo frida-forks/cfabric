@@ -402,8 +402,8 @@ long long checked_buffer(long long count, long long grown, long long index) {
             writer[0] = 42;
         }
         if (__checked_resize_slice(owner, grown)) {
-            __checked_view reader = &owner;
-            return reader[index];
+            const long long *entry = &owner[index];
+            return *entry;
         } else {
             __checked_view old = &owner;
             return old[index];
@@ -414,8 +414,10 @@ long long checked_buffer(long long count, long long grown, long long index) {
 """
     invalid = source.replace("writer[0] = 42;", "writer[0] = 42; __checked_release_slice(owner);")
     resize = source.replace("writer[0] = 42;", "if (__checked_resize_slice(owner, grown)) writer[0] = 42;")
+    entry_mutation = source.replace("return *entry;",
+                                    "__checked_mut_view alias = &owner; alias[0] = 1; return *entry;")
     for mode in ("-O0", "-O2"):
-        for bad in (invalid, resize):
+        for bad in (invalid, resize, entry_mutation):
             rejected = run(compiler, "--checked", mode, "--emit-only", "-e", bad, check=False)
             assert rejected.returncode == 1 and "access conflicts with an active loan 'owner'" in rejected.stderr, rejected
         if not hosted_arm64():
@@ -433,6 +435,14 @@ long long checked_buffer(long long count, long long grown, long long index) {
             run(compiler, "--checked", mode, "-c", "-o", obj, path)
             run(os.environ.get("CC", "cc"), harness, obj, "-o", root / "slice")
             run(root / "slice")
+            harness.write_text(
+                "#include <stdlib.h>\n"
+                "long long checked_buffer(long long, long long, long long);\n"
+                "int main(int argc, char **argv) { (void)argc; return checked_buffer(2, 4, atol(argv[1])); }\n"
+            )
+            run(os.environ.get("CC", "cc"), harness, obj, "-o", root / "bounds")
+            for index in ("-1", "4"):
+                assert run(root / "bounds", index, cwd=root, check=False).returncode < 0
 
 
 def measure(binary, move_baseline=None, cleanup_fixture=None):

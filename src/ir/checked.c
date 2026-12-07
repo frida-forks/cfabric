@@ -59,7 +59,16 @@ static bool heap_type(CfCheckedType type) {
 }
 
 static bool indexed_access(const CfCheckedOp *op) {
-    return op->opcode == CF_CHECKED_LOAD_INDEX || op->opcode == CF_CHECKED_STORE_INDEX;
+    return op->opcode == CF_CHECKED_LOAD_INDEX || op->opcode == CF_CHECKED_STORE_INDEX ||
+           op->opcode == CF_CHECKED_BORROW_INDEX;
+}
+
+static bool starts_loan(const CfCheckedOp *op) {
+    return op->opcode == CF_CHECKED_BORROW || op->opcode == CF_CHECKED_BORROW_INDEX;
+}
+
+static uint16_t loan_id(const CfCheckedOp *op) {
+    return op->opcode == CF_CHECKED_BORROW_INDEX ? op->value.indexed.loan : op->value.borrow.loan;
 }
 
 static bool indirect_store(const CfCheckedOp *op) {
@@ -195,15 +204,18 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
                                       fn->places[op->value.source].name);
                 }
                 break;
-            case CF_CHECKED_BORROW: {
-                uint16_t place = op->value.borrow.place, loan = op->value.borrow.loan;
+            case CF_CHECKED_BORROW: case CF_CHECKED_BORROW_INDEX: {
+                bool entry = op->opcode == CF_CHECKED_BORROW_INDEX;
+                uint16_t place = entry ? op->value.indexed.place : op->value.borrow.place;
+                uint16_t loan = loan_id(op);
                 if (!borrows || loan >= fn->loan_count || borrows->origins[loan] ||
                     !reference_type(type) || place >= fn->place_count)
                     return reject(error, op->span, "invalid loan definition", dest->name);
                 CfCheckedType referent = fn->places[place].type;
                 bool heap = heap_type(referent);
-                if (slice_type(referent) != slice_type(type) ||
-                    (heap ? CF_CHECKED_I64 : referent) != pointee_type(type))
+                if (entry ? (referent != CF_CHECKED_OWNED_SLICE_I64 || type != CF_CHECKED_SHARED_I64) :
+                    (slice_type(referent) != slice_type(type) ||
+                     (heap ? CF_CHECKED_I64 : referent) != pointee_type(type)))
                     return reject(error, op->span, "invalid loan definition", dest->name);
                 if (!heap && cleanup && is_initialized(cleanup->owners, place))
                     return reject(error, op->span, "cannot borrow a place scheduled for cleanup",
@@ -228,10 +240,6 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
                     fn->places[scalar].type != pointee_type(ref->type) ||
                     (cleanup && is_initialized(cleanup->owners, scalar)))
                     return reject(error, op->span, "invalid indirect access", ref->name);
-                if (indexed && (op->value.indexed.index >= fn->place_count ||
-                                fn->places[op->value.indexed.index].type != CF_CHECKED_I64 ||
-                                (cleanup && is_initialized(cleanup->owners, op->value.indexed.index))))
-                    return reject(error, op->span, "slice index must be a signed 64-bit scalar", ref->name);
                 break;
             }
             case CF_CHECKED_STORAGE_LIVE:
@@ -256,6 +264,10 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
             default:
                 return reject(error, op->span, "unknown checked operation", no_place);
             }
+            if (indexed_access(op) && (op->value.indexed.index >= fn->place_count ||
+                                      fn->places[op->value.indexed.index].type != CF_CHECKED_I64 ||
+                                      (cleanup && is_initialized(cleanup->owners, op->value.indexed.index))))
+                return reject(error, op->span, "slice index must be a signed 64-bit scalar", dest->name);
         }
 
         switch (term->kind) {
@@ -309,7 +321,7 @@ static uint16_t source_place(const CfCheckedOp *op) {
     switch (op->opcode) {
     case CF_CHECKED_COPY: case CF_CHECKED_MOVE: case CF_CHECKED_LOAD: case CF_CHECKED_STORE:
         return op->value.source;
-    case CF_CHECKED_LOAD_INDEX: case CF_CHECKED_STORE_INDEX:
+    case CF_CHECKED_LOAD_INDEX: case CF_CHECKED_STORE_INDEX: case CF_CHECKED_BORROW_INDEX:
         return op->value.indexed.place;
     case CF_CHECKED_CALL_BORROW:
         return op->value.call.argument;
@@ -325,7 +337,7 @@ static uint16_t source_place(const CfCheckedOp *op) {
 static bool writes_value(const CfCheckedOp *op) {
     switch (op->opcode) {
     case CF_CHECKED_CONST: case CF_CHECKED_COPY: case CF_CHECKED_MOVE: case CF_CHECKED_BORROW:
-    case CF_CHECKED_LOAD: case CF_CHECKED_LOAD_INDEX: case CF_CHECKED_CALL_BORROW:
+    case CF_CHECKED_LOAD: case CF_CHECKED_LOAD_INDEX: case CF_CHECKED_CALL_BORROW: case CF_CHECKED_BORROW_INDEX:
         return true;
     default:
         return false;
@@ -349,8 +361,8 @@ static bool updates_owner(const CfCheckedOp *op, const CleanupFacts *cleanup) {
 static void transfer_borrows(const CfCheckedFunction *fn, const CfCheckedOp *op,
                              const BorrowFacts *borrows, BorrowState *state) {
     switch (op->opcode) {
-    case CF_CHECKED_BORROW: {
-        uint64_t bit = UINT64_C(1) << op->value.borrow.loan;
+    case CF_CHECKED_BORROW: case CF_CHECKED_BORROW_INDEX: {
+        uint64_t bit = UINT64_C(1) << loan_id(op);
         state->active |= bit;
         state->references[borrows->reference_index[op->dest]] = (ReferenceLoans){.live = bit};
         break;
@@ -484,8 +496,8 @@ static bool check_borrow_accesses(const CfCheckedFunction *fn, const CfCheckedOp
                                   const BorrowFacts *borrows, const BorrowState *state,
                                   CfCheckedError *error) {
     const CfCheckedPlace *places = fn->places;
-    if (op->opcode == CF_CHECKED_BORROW) {
-        uint64_t loan = UINT64_C(1) << op->value.borrow.loan;
+    if (starts_loan(op)) {
+        uint64_t loan = UINT64_C(1) << loan_id(op);
         if (state->active & loan)
             return reject_loan(error, op->span, "borrow site already has an active loan", places[source].name,
                                borrows, loan);
@@ -1062,6 +1074,10 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
             } else if (op->opcode == CF_CHECKED_BORROW) {
                 uint16_t place = op->value.borrow.place;
                 wire = offsets[place] == WIRE_NONE ? lower_slot(fn, values, place) : stack_address(offsets[place]);
+            } else if (op->opcode == CF_CHECKED_BORROW_INDEX) {
+                uint16_t source = op->value.indexed.place;
+                wire = indexed_address(fn, values, offsets, source, lengths[source],
+                                       op->value.indexed.index, bounds_failure);
             } else if (op->opcode == CF_CHECKED_LOAD) {
                 wire = load_scalar(fn, op->dest, lower_slot(fn, values, op->value.source));
             } else if (op->opcode == CF_CHECKED_LOAD_INDEX) {

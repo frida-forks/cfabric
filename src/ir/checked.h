@@ -35,6 +35,7 @@ typedef enum {
     CF_CHECKED_COPY,
     CF_CHECKED_MOVE, /* Transfer a whole place and make the source unavailable. */
     CF_CHECKED_BORROW, /* dest = reference, borrow.place = scalar or heap owner. */
+    CF_CHECKED_BORROW_INDEX, /* dest = shared entry reference, indexed.place = slice owner. */
     CF_CHECKED_LOAD,   /* dest = scalar, source = reference. */
     CF_CHECKED_STORE,  /* dest = exclusive reference, source = scalar. */
     CF_CHECKED_END_LOAN,
@@ -58,7 +59,7 @@ typedef struct {
             uint16_t place, loan;
         } borrow;
         struct {
-            uint16_t place, index;
+            uint16_t place, index, loan;
         } indexed;
         struct {
             uint16_t argument, core;
@@ -98,7 +99,7 @@ typedef struct {
     CfCheckedType result; /* A shared i64 reference result is tied to the sole reference input. */
     const uint16_t *drop_order; /* Owning places, in cleanup order at normal returns. */
     uint16_t drop_count;
-    uint16_t loan_count; /* Dense IDs, each defined by one BORROW operation. */
+    uint16_t loan_count; /* Dense IDs, each defined by one borrow operation. */
 } CfCheckedFunction;
 
 typedef struct {

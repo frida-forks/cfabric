@@ -126,7 +126,7 @@ static CfCheckedOp parse_value(CheckedC *c, CfCheckedType type, bool allow_index
             uint16_t index = materialize(c, CF_CHECKED_I64, parse_value(c, CF_CHECKED_I64, false));
             expect_tok(TOK_RBRACK, "']' after the checked index");
             return (CfCheckedOp){.span = span(token), .opcode = CF_CHECKED_LOAD_INDEX,
-                                 .value.indexed = {source, index}};
+                                 .value.indexed = {.place = source, .index = index}};
         }
         if (c->places[source].type != type)
             cf_die((int)token->line, "--checked C copies require matching types");
@@ -214,16 +214,28 @@ static void parse_local(CheckedC *c) {
         bool borrow = take(TOK_AMP);
         uint16_t source = find_place(c, parse_name());
         CfCheckedType referent = slice_reference(type) ? CF_CHECKED_OWNED_SLICE_I64 : pointee(type);
-        if (c->places[source].type != (borrow ? referent : type))
+        bool entry = borrow && c->places[source].type == CF_CHECKED_OWNED_SLICE_I64 && take(TOK_LBRACK);
+        if (entry && type != CF_CHECKED_SHARED_I64)
+            cf_die((int)start->line, "--checked C entry borrow requires 'const long long *'");
+        if (!entry && c->places[source].type != (borrow ? referent : type))
             cf_die((int)start->line, "--checked C borrow requires a matching local");
         if (borrow) {
             if (c->fn.loan_count == CF_CHECKED_MAX_LOANS)
                 cf_die((int)start->line, "--checked C loan capacity exceeded");
             uint16_t loan = c->fn.loan_count++;
             c->loans[dest] = loan;
-            write_place(c, dest, (CfCheckedOp){
-                .span = span(start), .opcode = CF_CHECKED_BORROW, .value.borrow = {source, loan},
-            });
+            if (entry) {
+                uint16_t index = materialize(c, CF_CHECKED_I64, parse_value(c, CF_CHECKED_I64, false));
+                expect_tok(TOK_RBRACK, "']' after the checked entry index");
+                write_place(c, dest, (CfCheckedOp){
+                    .span = span(start), .opcode = CF_CHECKED_BORROW_INDEX,
+                    .value.indexed = {source, index, loan},
+                });
+            } else {
+                write_place(c, dest, (CfCheckedOp){
+                    .span = span(start), .opcode = CF_CHECKED_BORROW, .value.borrow = {source, loan},
+                });
+            }
         } else {
             write_place(c, dest, (CfCheckedOp){.span = span(start), .opcode = CF_CHECKED_COPY, .value.source = source});
         }
@@ -355,7 +367,7 @@ static void parse_statement(CheckedC *c) {
             expect_tok(TOK_ASSIGN, "'=' after the checked index");
             uint16_t source = materialize(c, CF_CHECKED_I64, parse_value(c, CF_CHECKED_I64, true));
             write_place(c, dest, (CfCheckedOp){.span = span(token), .opcode = CF_CHECKED_STORE_INDEX,
-                                              .value.indexed = {source, index}});
+                                              .value.indexed = {.place = source, .index = index}});
         } else {
             if (local_reference(type) || slice_reference(type) || type == CF_CHECKED_OWNED_SLICE_I64)
                 cf_die((int)token->line, "--checked C borrow and owner bindings cannot be reassigned");

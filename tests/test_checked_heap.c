@@ -88,12 +88,12 @@ static const CfCheckedOp slice_ops[] = {
     CONST(1, VALUE, -1), CONST(2, ZERO, 0),
     CONST(4, VALUE, 42),
     BORROW(5, WRITE_VIEW, SLICE, 0),
-    {{6, 1}, CF_CHECKED_STORE_INDEX, WRITE_VIEW, {.indexed = {VALUE, ZERO}}},
+    {{6, 1}, CF_CHECKED_STORE_INDEX, WRITE_VIEW, {.indexed = {.place = VALUE, .index = ZERO}}},
     END(7, 0),
     FROM(8, CF_CHECKED_MOVE, NEXT, SLICE),
     BORROW(11, READ_VIEW, NEXT, 1),
     FROM(12, CF_CHECKED_COPY, ALIAS, READ_VIEW),
-    {{13, 1}, CF_CHECKED_LOAD_INDEX, VALUE, {.indexed = {ALIAS, INDEX}}},
+    {{13, 1}, CF_CHECKED_LOAD_INDEX, VALUE, {.indexed = {.place = ALIAS, .index = INDEX}}},
     END(14, 1),
 };
 static const CfCheckedBlock slice_blocks[] = {
