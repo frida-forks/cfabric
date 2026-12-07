@@ -967,10 +967,16 @@ static VExpr primary(VParser *p) {
             }
         }
         if (fn) {
+            VExpr receiver = vala_value(VT(TY_STRUCT_BASE + p->record), p->self);
             if (vala_kind(p) != '(')
-                return vala_delegate_function(p, fn, p->expected, vala_value(VT(TY_STRUCT_BASE + p->record), p->self));
-            if (fn->receiver && p->self == V_NONE) cf_die(token.line, "Vala: instance method requires a receiver");
-            return invoke(p, fn, vala_value(VT(TY_STRUCT_BASE + p->record), p->self));
+                return vala_delegate_function(p, fn, p->expected, receiver);
+            if (fn->class_method && p->class_context) {
+                receiver = vala_value(VP(TY_VOID), p->class_self);
+                receiver.class_receiver = true;
+            } else if (fn->receiver && p->self == V_NONE) {
+                cf_die(token.line, "Vala: instance method requires a receiver");
+            }
+            return invoke(p, fn, receiver);
         }
     } else {
         VConstantDecl *decl = unqualified_constant(p, name);

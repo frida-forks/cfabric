@@ -832,8 +832,12 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         result.length = vala_stack(p, cf_ptr_size(), cf_ptr_size());
         lowered[used++] = vala_value(VP(TY_VOID), result.length);
     }
-    if (function->receiver && !function->receiver_last)
-        lowered[used++] = vala_value(VP(TY_VOID), vala_rvalue(p, receiver).wire);
+    if (function->receiver && !function->receiver_last) {
+        uint16_t wire = vala_rvalue(p, receiver).wire;
+        if (function->class_method && !receiver.class_receiver)
+            wire = vala_load_pointer(p, wire, 0);
+        lowered[used++] = vala_value(VP(TY_VOID), wire);
+    }
     for (uint8_t i = 0; i < function->count; i++) {
         const VParam *param = &p->unit->params[function->params + i];
         VType type = param->type;

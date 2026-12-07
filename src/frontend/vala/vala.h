@@ -146,7 +146,7 @@ typedef struct {
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
     bool closure_context, modifies_receiver, protected, virtual_decl, abstract, override;
     bool property_accessor, setter, automatic_accessor, class_constructor;
-    bool class_block;
+    bool class_block, class_method;
     bool native_virtual, native_required, native_slot_needed;
     bool async, public_api, main_block;
 } VFunction;
@@ -360,7 +360,7 @@ typedef struct {
     bool temporary_record, read_only, constant, boxed;
     bool subscript_owner, subscript_key_owner;
     bool stack_array, managed_array, frame_array;
-    bool property, base_receiver, assignment_out, never_returns;
+    bool property, base_receiver, class_receiver, assignment_out, never_returns;
 } VExpr;
 
 typedef struct {

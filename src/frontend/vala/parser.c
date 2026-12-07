@@ -580,6 +580,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                       .params = (uint32_t)p->unit->param_count, .external = external,
                       .receiver = record && !(mods & MOD_STATIC) && !(external && ctor), .ctor = ctor,
                       .class_constructor = ctor && !external && record->is_class,
+                      .class_method = (mods & MOD_CLASS) != 0,
                       .receiver_last = external && attr.receiver_last,
                       .modifies_receiver = attr.modifies_receiver,
                       .private = (mods & MOD_PRIVATE) != 0, .protected = (mods & MOD_PROTECTED) != 0,
@@ -1045,14 +1046,13 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
         }
         if (length) scope = cf_str(qualified, length);
         int iface = vala_find_record(p, scope, name);
-        if (!record->is_class || record->interface || (mods & (MOD_STATIC | MOD_PRIVATE | MOD_PROTECTED)) ||
+        if (!record->is_class || record->interface || (mods & (MOD_STATIC | MOD_CLASS | MOD_PRIVATE | MOD_PROTECTED)) ||
             iface < 0 || !p->unit->records[iface].interface)
             cf_die(vala_line(p), "Vala: expected an interface qualifying an instance method");
         implemented_interface = (uint16_t)iface + 1;
         name = vala_name(p);
     }
     if (vala_kind(p) == '(') {
-        if (class_member) cf_die(vala_line(p), "Vala: class members must be fields");
         define_function(p, name, type, mods, false, attr, implemented_interface);
         return;
     }
@@ -3075,7 +3075,7 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
     p->yielding = p->no_suspend = false;
     p->space = fn->space;
     p->record = fn->record;
-    p->class_context = fn->class_block;
+    p->class_context = fn->class_block || fn->class_method;
     p->specialization = fn->specialization;
     p->pos = wrapper ? (fn->requires ? fn->requires : fn->ensures) : fn->body;
     p->local_count = 0;
@@ -3130,7 +3130,7 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
     uint16_t context = fn->closure_context ? vala_read_parameter(p, VP(TY_VOID)) : V_NONE;
     p->error_out = fn->error_count ? vala_read_parameter(p, error_pointer) : V_NONE;
     p->self = fn->receiver ? vala_rvalue(p, self).wire : V_NONE;
-    if (fn->class_block) {
+    if (p->class_context) {
         p->class_self = p->self;
         p->self = V_NONE;
     }

@@ -3180,6 +3180,63 @@ def test_class_fields(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_class_methods(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
+        return
+    classes = """
+        class ClassReader : GLib.Object {
+            protected class int state = 2;
+            public class int read (int delta)
+                requires (delta >= -2)
+                ensures (result == state + delta)
+            {
+                return state + delta;
+            }
+            public class int doubled (int delta) { return read (delta) * 2; }
+            public int through_instance (int delta) { return read (delta); }
+            class construct { state = read (3); }
+        }
+        class DerivedReader : ClassReader {
+            class construct { state = read (8); }
+        }
+    """
+    source = fixture(directory, "class_methods.vala", classes + """
+        int main () {
+            var sample = new ClassReader ();
+            ClassReader derived = new DerivedReader ();
+            return sample.read (3) + derived.doubled (0) + derived.through_instance (-2);
+        }
+    """)
+    bound = fixture(directory, "bound_class_method.vala", classes + """
+        delegate int Reader (int delta);
+        int main () {
+            ClassReader derived = new DerivedReader ();
+            Reader bound = derived.read;
+            return bound (29);
+        }
+    """)
+    for program in (source, bound):
+        expect(run(CFABRIC, program), code=42)
+        if hosted:
+            executable = directory / program.stem
+            expect(run(CFABRIC, "-o", executable, program))
+            expect(run(executable), code=42)
+    invalid = fixture(directory, "class_method_this.vala", """
+        class ClassReader : GLib.Object {
+            public class ClassReader read () { return this; }
+        }
+        int main () { return 0; }
+    """)
+    rejected = run(CFABRIC, invalid)
+    assert rejected.returncode and "'this' used outside an instance method" in rejected.stderr, rejected.stderr
+    valac = shutil.which("valac")
+    if valac:
+        executable = directory / "reference_class_methods"
+        expect(run(valac, "--directory", directory, "-o", executable, source, cwd=directory))
+        expect(run(executable), code=42)
+
+
 def test_cli_help(enabled):
     general = run(CFABRIC, "--help")
     expect(general)
@@ -3328,6 +3385,7 @@ def main():
         test_enum_gtypes(directory, hosted)
         test_signal_results(directory, hosted)
         test_class_fields(directory, hosted)
+        test_class_methods(directory, hosted)
         test_public_api(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)

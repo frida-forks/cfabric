@@ -122,6 +122,7 @@ static void api_symbol(VParser *p, const VFunction *fn, const VRecord *record, C
 }
 
 static bool callable(VParser *p, const VFunction *fn) {
+    if (fn->class_method) return false;
     if (fn->entry || fn->async || fn->variadic || fn->result.array || !supported_type(p, fn->result)) return false;
     for (uint8_t i = 0; i < fn->count; i++) {
         const VParam *param = &p->unit->params[fn->params + i];
