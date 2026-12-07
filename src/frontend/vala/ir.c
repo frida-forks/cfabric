@@ -816,19 +816,29 @@ VExpr vala_call_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t count) {
     return value;
 }
 
-static uint16_t terminated_array_length(VParser *p, VExpr array) {
+uint16_t vala_terminated_array_length(VParser *p, VExpr array) {
     VType element = vala_array_element(array.type);
     VType integer = VT(TY_I32);
     VExpr count = {.type = integer, .place = V_SLOT, .wire = vala_slot(p, integer)};
     VType pointer = VP(TY_VOID);
     VExpr base = {.type = pointer, .place = V_SLOT, .wire = vala_slot(p, pointer)};
     vala_assign(p, base, vala_value(pointer, array.wire), true);
+    VExpr limit = {.type = integer, .place = V_SLOT, .wire = V_NONE};
+    if (array.length != V_NONE) {
+        limit.wire = vala_slot(p, integer);
+        vala_assign(p, limit, vala_value(integer, array.length), true);
+    }
     uint16_t zero = vala_int(p, 0);
     vala_assign(p, count, vala_value(integer, zero), true);
     uint32_t loop = cf_new_label(vala_line(p)), done = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRZ, array.wire, done);
     vala_branch(p, OP_LABEL, V_NONE, loop);
     uint16_t index = vala_rvalue(p, count).wire;
+    if (limit.wire != V_NONE) {
+        uint16_t end = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HS, index,
+                                 vala_rvalue(p, limit).wire, V_NONE, 0);
+        vala_branch(p, OP_BRNZ, end, done);
+    }
     uint16_t offset = vala_op(p, OP_MUL, index, vala_int(p, vala_size(p, element)));
     uint16_t address = vala_op(p, OP_ADD, vala_rvalue(p, base).wire, offset);
     uint8_t flags = vala_flags(element);
@@ -1034,7 +1044,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     if (!indirect) result.wire = wire;
     if (delegate_result) result.length = vala_load_pointer(p, result.length, 0);
     else if (function->native_array_terminated) {
-        result.length = terminated_array_length(p, result);
+        result.length = vala_terminated_array_length(p, result);
     } else if (function->result.array) {
         result.length = vala_node(p, OP_MEM_LD, FLAG_PURE, mem_kind(length_type), result.length, V_NONE, V_NONE, 0);
         if (function->external) {

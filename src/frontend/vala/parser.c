@@ -3315,9 +3315,12 @@ body:;
             const VField *property = &p->unit->fields[origin->accessor_field];
             if (property->gproperty) {
                 uint32_t done = cf_new_label(vala_line(p));
-                uint16_t equal = vala_equal(p, storage, p->locals[0].value);
+                VExpr source = p->locals[0].value;
+                uint16_t equal = storage.type.array ?
+                    vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, vala_rvalue(p, storage).wire,
+                              vala_rvalue(p, source).wire, V_NONE, 0) : vala_equal(p, storage, source);
                 vala_branch(p, OP_BRNZ, equal, done);
-                vala_assign(p, storage, p->locals[0].value, false);
+                vala_assign(p, storage, source, false);
                 vala_notify_property(p, fn);
                 vala_branch(p, OP_LABEL, V_NONE, done);
             } else {

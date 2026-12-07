@@ -3621,6 +3621,7 @@ def test_public_array_returns(directory, hosted):
             public class Sequence : GLib.Object {
                 public int[] first () { return {20, 22}; }
                 public string[] labels () { return {"first", "last"}; }
+                public string[] titles { get; set; }
             }
         }
     """)
@@ -3630,6 +3631,7 @@ def test_public_array_returns(directory, hosted):
     assert '<return-value transfer-ownership="full"><array length="2" zero-terminated="0" c:type="int32_t*">' in metadata
     assert '<return-value transfer-ownership="none"><array length="2" zero-terminated="0" c:type="int32_t*">' in metadata
     assert 'name="result_length" direction="out"' in metadata
+    assert '<property name="titles" readable="1" writable="1"><array zero-terminated="1" c:type="char**">' in metadata
     gir_compiler = shutil.which("g-ir-compiler")
     if gir_compiler:
         expect(run(gir_compiler, gir, "-o", directory / "Numbers-1.0.typelib"))
@@ -4209,6 +4211,60 @@ def test_array_properties(directory, hosted):
     assert rejected.returncode and "cannot return an owning array as unowned" in rejected.stderr, rejected.stderr
 
 
+def test_native_strv_properties(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not hosted or not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
+        return
+    source = fixture(directory, "native_strv_properties.vala", """
+        class PropertyOwner : GLib.Object {
+            public string?[] names { owned get; set; }
+            public string[] seeded { get; construct; }
+            public PropertyOwner (string[] names) { Object (seeded: names); }
+        }
+        extern int probe_strv (PropertyOwner owner);
+        int main () {
+            string[] input = {"20", "22"};
+            var owner = new PropertyOwner (input);
+            int changes = 0;
+            owner.notify["names"].connect (() => { changes++; });
+            string?[] sparse = {"a", null, "tail"};
+            owner.names = sparse;
+            if (owner.seeded.length != 2 || owner.names.length != 3 ||
+                owner.seeded[0] != "20" || changes != 1) return 1;
+            int result = probe_strv (owner);
+            return changes == 2 ? result : 5;
+        }
+    """)
+    bridge = fixture(directory, "native_strv_properties.c", """
+        #include <glib-object.h>
+
+        int probe_strv(GObject *owner) {
+            GParamSpec *property = g_object_class_find_property(G_OBJECT_GET_CLASS(owner), "names");
+            if (!property || G_PARAM_SPEC_VALUE_TYPE(property) != G_TYPE_STRV) return 2;
+            char **out = NULL;
+            g_object_get(owner, "names", &out, NULL);
+            if (!out || g_strv_length(out) != 1 || g_strcmp0(out[0], "a")) return 3;
+            g_strfreev(out);
+            char first[] = "20";
+            char *items[] = {first, "22", NULL};
+            g_object_set(owner, "names", items, NULL);
+            first[0] = 'Z';
+            g_object_get(owner, "names", &out, NULL);
+            if (!out || g_strv_length(out) != 2) return 4;
+            int result = (int)(g_ascii_strtoll(out[0], NULL, 10) + g_ascii_strtoll(out[1], NULL, 10));
+            g_strfreev(out);
+            return result;
+        }
+    """)
+    flags = shlex.split(run(pkg_config, "--cflags", "gobject-2.0").stdout)
+    object_file = directory / "native_strv_properties.o"
+    expect(run("cc", "-c", "-o", object_file, bridge, *flags))
+    executable = directory / "native_strv_properties"
+    env = {**os.environ, "G_DEBUG": "fatal-warnings", "MallocScribble": "1", "MALLOC_PERTURB_": "173"}
+    expect(run(CFABRIC, "--pkg", "gobject-2.0", "-o", executable, source, object_file))
+    expect(run(executable, env=env), code=42)
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     disabled = enabled.returncode and "disabled at build time" in enabled.stderr
@@ -4252,6 +4308,7 @@ def main():
         test_boxed_value_arrays(directory, hosted)
         test_array_fields(directory, hosted)
         test_array_properties(directory, hosted)
+        test_native_strv_properties(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"

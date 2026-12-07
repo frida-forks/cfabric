@@ -58,7 +58,8 @@ appears in [Remaining work](#remaining-work).
   classes, and supported interfaces register their GTypes and use native
   layout, dispatch, and lifetime operations. GObject classes register
   supported public properties, including construction properties and
-  change notifications. Source enums and flags register GTypes for
+  change notifications. String-array properties use `G_TYPE_STRV` for native
+  access and construction. Source enums and flags register GTypes for
   `typeof`, native properties, and signal signatures.
 - [x] **Errors.** The GObject profile supports typed catches, `finally`,
   rethrows, and the native `GError **` convention. Public error domains
@@ -136,7 +137,7 @@ appears in [Remaining work](#remaining-work).
 | Generic types | Add generic classes, interfaces, and methods, inferred type arguments, and the public generic ABI. Expand use of instantiated generic types in imported declarations. |
 | Arrays and ownership | Add multidimensional arrays, array `ref` and `out` parameters, and ownership-taking array setters. Extend array ownership to elements without a retain operation where supported. Implement weak references and compare nullable-reference behavior with `valac`. |
 | GLib and Gee collections | Add more containers, boxed value types, and callback-based operations. Verify key and element ownership for mutable entries and iterator results. |
-| GType, properties, and signals | Add native interface properties and more property types, including `G_TYPE_STRV` string arrays. Extend signal marshalling to arrays, records, and boxed values. Support delegate-valued handlers. |
+| GType, properties, and signals | Add native interface properties and more property types. Extend signal marshalling to arrays, records, and boxed values. Support delegate-valued handlers. |
 | Native delegates and aggregate ABI | Support native entry points that receive stateful delegate inputs, return them directly, or use them in virtual methods. Add aggregate and array callback signatures and owning array captures. Verify managed struct layouts and ownership across C and Vala, including by-value records. Support native result arrays whose elements require ABI conversion or managed ownership, and array returns in native virtual methods. Support Vala-defined variadic methods and `va_list`. |
 | Async | Support suspension inside larger expressions and through more callback forms. Extend async signatures to arrays, records, delegates, and `ref` and `out` parameters. Cover imported async virtual methods and the associated start and finish ABI. |
 | VAPI and imported APIs | Complete `[CCode]` argument, receiver, array length, callback target, and ownership handling. Resolve native constants, external fields, macros, and inline APIs exposed by bindings. Use GIR metadata where needed and support availability annotations, dynamic objects, and D-Bus generation. Broaden imported interface and vfunc coverage across packages and hosted targets. |

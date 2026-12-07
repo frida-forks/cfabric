@@ -222,6 +222,7 @@ typedef struct {
 } VPropertyType;
 
 static VPropertyType property_type(VParser *p, VType type) {
+    if (vala_is_strv(type)) return (VPropertyType){"boxed", VP(TY_VOID), 0, 0, false};
     if (vala_is_gobject(p, type)) return (VPropertyType){"object", VP(TY_VOID), 0, 0, false};
     if (vala_enum_has_gtype(p, type))
         return (VPropertyType){type.enum_kind == 2 ? "flags" : "enum", vala_enum_integer(type), 0, 0, false};
@@ -1063,12 +1064,14 @@ static void install_properties(VParser *p, const VRecord *record, uint16_t klass
         VExpr args[7] = {name, name, name};
         uint8_t count = 3;
         bool object = vala_is_gobject(p, field->type);
+        bool strv = vala_is_strv(field->type);
         if (object || vala_is_enum(field->type)) args[count++] = vala_typeof(p, field->type);
+        else if (strv) args[count++] = native(p, "g_strv_get_type", vala_gtype(), NULL, 0);
         if (type.ranged) {
             args[count++] = property_bound(p, type, false);
             args[count++] = property_bound(p, type, true);
         }
-        if (!object) args[count++] = property_default(p, field, type.abi);
+        if (!object && !strv) args[count++] = property_default(p, field, type.abi);
         unsigned flags = (public_accessor(p, field->getter) ? 1u : 0u) |
             (public_accessor(p, field->setter) ? 2u : 0u) |
             (field->construct ? 4u : 0u) | (field->construct_only ? 8u : 0u) | (1u << 30);
@@ -1079,6 +1082,16 @@ static void install_properties(VParser *p, const VRecord *record, uint16_t klass
         VExpr property_id = vala_value(VT(TY_U32), vala_int(p, field->gproperty));
         native(p, "g_object_class_install_property", VT(TY_VOID), (VExpr[]){pointer(klass), property_id, spec}, 3);
     }
+}
+
+static VExpr copy_property_strv(VParser *p, VExpr value) {
+    value = vala_rvalue(p, value);
+    VExpr prefix = value;
+    prefix.owned_reference = false;
+    prefix.length = vala_terminated_array_length(p, prefix);
+    VExpr copy = vala_own(p, prefix);
+    vala_discard(p, value);
+    return pointer(copy.wire);
 }
 
 static void emit_property_bridge(VParser *p, const VRecord *record, bool setter) {
@@ -1093,6 +1106,7 @@ static void emit_property_bridge(VParser *p, const VRecord *record, bool setter)
         if (!field->gproperty || !public_accessor(p, accessor)) continue;
         const VFunction *function = &p->unit->functions[accessor - 1];
         VPropertyType type = property_type(p, field->type);
+        bool strv = vala_is_strv(field->type);
         uint32_t next = cf_new_label(vala_line(p));
         vala_branch(p, OP_BRZ, equals(p, id, field->gproperty), next);
         VExpr receiver = vala_value(VT(TY_STRUCT_BASE + field->record), object);
@@ -1101,12 +1115,16 @@ static void emit_property_bridge(VParser *p, const VRecord *record, bool setter)
             snprintf(symbol, sizeof(symbol), "g_value_get_%s", type.suffix);
             VExpr argument = native(p, symbol, type.abi, &value, 1);
             if (vala_is_gobject(p, field->type) || vala_is_enum(field->type)) argument.type = field->type;
+            if (strv) {
+                argument.type = field->type;
+                argument.length = vala_terminated_array_length(p, argument);
+            }
             vala_call_function(p, function, receiver, &argument, 1);
         } else {
             VExpr result = vala_call_function(p, function, receiver, NULL, 0);
-            bool transfer = vala_types_equal(field->type, VT(V_STRING)) || vala_is_gobject(p, field->type);
+            bool transfer = strv || vala_types_equal(field->type, VT(V_STRING)) || vala_is_gobject(p, field->type);
             snprintf(symbol, sizeof(symbol), "g_value_%s_%s", transfer ? "take" : "set", type.suffix);
-            VExpr argument = vala_value(type.abi, result.wire);
+            VExpr argument = strv ? copy_property_strv(p, result) : vala_value(type.abi, result.wire);
             native(p, symbol, VT(TY_VOID), (VExpr[]){value, argument}, 2);
         }
         vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
@@ -1123,6 +1141,14 @@ void vala_notify_property(VParser *p, const VFunction *setter) {
 }
 
 static void collect_property(VParser *p, uint16_t value, VExpr type, VExpr source, uint16_t collected) {
+    vala_copy(p, value, V_NONE, gvalue_data_offset(p) + 16, vala_align(p, VT(TY_I64)));
+    native(p, "g_value_init", VP(TY_VOID), (VExpr[]){pointer(value), type}, 2);
+    if (vala_is_strv(source.type)) {
+        VExpr strv = native(p, "g_strv_get_type", vala_gtype(), NULL, 0);
+        vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, type.wire, strv.wire, V_NONE, 0));
+        native(p, "g_value_take_boxed", VT(TY_VOID), (VExpr[]){pointer(value), copy_property_strv(p, source)}, 2);
+        return;
+    }
     VExpr table = native(p, "g_type_value_table_peek", VP(TY_VOID), &type, 1);
     vala_abort_unless(p, table.wire);
     uint32_t word = cf_ptr_size();
@@ -1162,8 +1188,6 @@ static void collect_property(VParser *p, uint16_t value, VExpr type, VExpr sourc
         cf_die(vala_line(p), "Vala: unsupported construction property value");
     }
     vala_abort_unless(p, compatible);
-    vala_copy(p, value, V_NONE, gvalue_data_offset(p) + 16, vala_align(p, VT(TY_I64)));
-    native(p, "g_value_init", VP(TY_VOID), (VExpr[]){pointer(value), type}, 2);
     uint16_t collect = vala_load_pointer(p, table.wire, 5 * word);
     VExpr args[] = {pointer(value), vala_value(VT(TY_U32), vala_int(p, 1)), pointer(collected),
                     vala_value(VT(TY_U32), vala_int(p, 0))};

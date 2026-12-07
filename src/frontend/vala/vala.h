@@ -618,6 +618,7 @@ void vala_free(VParser *p, uint16_t pointer);
 void vala_abort_unless(VParser *p, uint16_t condition);
 VExpr vala_new_array(VParser *p, VType type, uint16_t length);
 VExpr vala_array_item(VParser *p, VExpr array, uint16_t index);
+uint16_t vala_terminated_array_length(VParser *p, VExpr array);
 VExpr vala_append_array(VParser *p, VExpr target, VExpr element);
 uint16_t vala_read_parameter(VParser *p, VType type);
 uint16_t vala_native_core(VParser *p, const char *name, uint8_t count);
@@ -749,6 +750,9 @@ static inline VType vala_array_element(VType array) {
     array.boxed_value = array.element_boxed;
     array.array = array.unowned = array.element_nullable = array.element_boxed = false;
     return array;
+}
+static inline bool vala_is_strv(VType type) {
+    return type.array && type.base == V_STRING && !type.stars && !type.element_boxed;
 }
 static inline VType vala_box_contents(VType type) {
     type.boxed_value = type.nullable = type.unowned = false;

@@ -1,6 +1,7 @@
 #include "vala.h"
 #include "cli.h"
 #include <ctype.h>
+#include <limits.h>
 
 typedef struct {
     const char *vala, *c, *gir;
@@ -237,7 +238,8 @@ static void print_namespace(FILE *file, CfStr name) {
 
 static void gir_type(FILE *file, VParser *p, VType type, bool array, unsigned length) {
     if (array) {
-        fprintf(file, "<array length=\"%u\" zero-terminated=\"0\" c:type=\"", length);
+        if (length == UINT_MAX) fputs("<array zero-terminated=\"1\" c:type=\"", file);
+        else fprintf(file, "<array length=\"%u\" zero-terminated=\"0\" c:type=\"", length);
         c_type(file, p, type);
         fputs("\">", file);
         type = vala_array_element(type);
@@ -632,7 +634,7 @@ void vala_emit_public_api(VParser *p) {
                     getter && getter->public_api, setter && setter->public_api,
                     field->construct ? " construct=\"1\"" : "",
                     field->construct_only ? " construct-only=\"1\"" : "");
-            gir_type(files.gir, p, field->type, false, 0);
+            gir_type(files.gir, p, field->type, vala_is_strv(field->type), UINT_MAX);
             fputs("</property>\n", files.gir);
         }
         if (files.vapi) {
