@@ -31,9 +31,9 @@ ARM64 smoke probes showed that a nullable dereference can lower to a plain
 load and that a repeated null test can survive optimization. Vala is a real
 first client for the shared verifier and already has ABI and cleanup hooks
 the verifier can build on.
-[Vala type parsing](../src/frontend/vala/parser.c) ·
-[Vala expressions](../src/frontend/vala/expr.c) ·
-[Vala ownership roadmap](../src/frontend/vala/ROADMAP.md)
+[Vala type parsing](../../src/frontend/vala/parser.c) ·
+[Vala expressions](../../src/frontend/vala/expr.c) ·
+[Vala ownership roadmap](../../src/frontend/vala/ROADMAP.md)
 
 Fab and the legacy micro-frontends translate to C. Fab emits `restrict` for
 pointer types, and the C parser currently consumes that qualifier without
@@ -41,18 +41,23 @@ recording it at that point. The C declaration parser also skips GNU
 `nonnull`. A frontend using this verifier needs to preserve source-level
 ownership, lifetime, and nullability before translation or through an explicit
 interface to lowering.
-[Fab lowering](../src/frontend/fab/fab_synth.c) ·
-[Micro frontend pipeline](../src/micro/micro_common.c) ·
-[C declaration parser](../src/frontend/c/c_decl.c)
+[Fab lowering](../../src/frontend/fab/fab_synth.c) ·
+[Micro frontend pipeline](../../src/micro/micro_common.c) ·
+[C declaration parser](../../src/frontend/c/c_decl.c)
+
+MicroRust currently translates a numeric and HLS subset to C. Rust source
+ownership needs a frontend that preserves Rust types, places, and lifetime
+information through checked IR construction ([SAF-021](#saf-021)).
+[Frontend support matrix](../M10_RELEASE_READINESS.md#2-supported-language-matrix)
 
 The netlist uses 16-byte nodes and 16-bit wire indices. It already carries
 atomic load, store, read-modify-write, compare-exchange, and fence operations.
 The C frontend supports atomic objects and builtins on ARM64 and a narrower
 builtin path on Metal. A fetch-add smoke probe emitted `ATOMIC_ADD` on ARM64
 and was rejected on x64.
-[Netlist definitions](../src/ir/cfabric_ir.h) ·
-[C atomic builtins](../src/frontend/c/c_synth.c) ·
-[Metal atomics](gpu-targets.md#supported-netlist-subset)
+[Netlist definitions](../../src/ir/cfabric_ir.h) ·
+[C atomic builtins](../../src/frontend/c/c_synth.c) ·
+[Metal atomics](../gpu-targets.md#supported-netlist-subset)
 
 ## Adoption and build cost
 
@@ -72,8 +77,8 @@ exclude the verifier from compiler builds that contain no checked frontend.
 Use the existing frontend build configuration to include the verifier once
 a checked frontend is enabled. If a binary built without the verifier receives
 a checked-mode request, report that the mode is unavailable.
-[Frontend configuration](../src/frontend/config.h) ·
-[Frontend dispatch](../src/frontend/frontend.c)
+[Frontend configuration](../../src/frontend/config.h) ·
+[Frontend dispatch](../../src/frontend/frontend.c)
 
 <a name="saf-002"></a>
 ### SAF-002 · Establish and enforce performance baselines
@@ -94,8 +99,8 @@ implementation before widening the supported subset. Report the cost and
 code generation effect of each analysis as it lands. Keep check elimination
 out of the correctness requirement when a language permits a cheap runtime
 guard.
-[Compile telemetry](../src/ir/codegen.c) ·
-[Compile benchmarks and golden checks](../Makefile)
+[Compile telemetry](../../src/ir/codegen.c) ·
+[Compile benchmarks and golden checks](../../Makefile)
 
 ## Semantics and verification
 
@@ -109,6 +114,13 @@ pointers. A safe reference carries a valid pointee and a lifetime guarantee.
 A nonzero raw address establishes only non-nullness. Creating a reference from
 a raw address requires an explicitly trusted operation with obligations for
 the allocation, bounds, alignment, initialization, lifetime, and aliases.
+
+For each checked frontend mode, list the supported types and operations,
+the guarantees they provide, and any restrictions relative to its existing
+language mode. Define how value copies, ownership transfers, retains,
+releases, and borrows map to the checked IR. Specify which forms of shared
+mutation are permitted and which checked primitive or trusted contract
+controls them.
 
 Authorize unsafe operations individually. Keep initialization, typing, and
 borrow checks active around them. The compiler, checked lowering and backend,
@@ -128,6 +140,11 @@ and temporaries, and stable place IDs for storage such as `x`, `x.field`, or
 an indexed element. Keep source spans on operations. Represent copy, move,
 borrow, read, write, call, branch, and drop explicitly. Include normal exits,
 early returns, loop exits, and any failure edges the frontend supports.
+Record where storage and temporary lifetimes begin and end. Keep enough type
+and projection information to follow reference values through assignments,
+aggregate fields, and control-flow joins. Represent implicit reborrows and
+potential destructor calls explicitly so verification can see their effects.
+
 Keep language parsing, ABI representation, and runtime hooks in the frontend
 or target. For example, Vala can encode an ownership transfer followed by a
 null assignment, while a move-only frontend can leave the source unavailable.
@@ -141,7 +158,7 @@ Vala's source types and validate behavior against the compatibility policy
 defined in its roadmap. Treat boxed nullable scalars and weak reference
 representation as separate ABI and runtime work.
 [Rust MIR](https://rustc-dev-guide.rust-lang.org/mir/) ·
-[Vala compatibility roadmap](../src/frontend/vala/ROADMAP.md)
+[Vala compatibility roadmap](../../src/frontend/vala/ROADMAP.md)
 
 <a name="saf-005"></a>
 ### SAF-005 · Solve facts per function with reusable scratch space
@@ -155,7 +172,7 @@ Use one dataflow framework for the analyses while keeping their transfer rules
 and diagnostics explicit. Check capacity failures instead of truncating the
 graph or silently skipping a proof.
 [Rust MIR dataflow](https://rustc-dev-guide.rust-lang.org/mir/dataflow.html) ·
-[CFabric capacity limits](architecture.md#7-capacity-limits)
+[CFabric capacity limits](../architecture.md#7-capacity-limits)
 
 <a name="saf-006"></a>
 ### SAF-006 · Check initialization, moves, and reinitialization
@@ -199,34 +216,73 @@ owner, omit cleanup for a definitely moved or uninitialized place, and use
 a runtime drop flag or an existing equivalent representation when ownership
 depends on the path taken. Preserve the frontend's drop order and use its
 concrete cleanup hooks, including Vala's existing release operations. Track
-field-level obligations once partial moves are supported. Add failure and
-unwind edges alongside their corresponding language features.
-[Vala cleanup](../src/frontend/vala/parser.c) ·
+field-level obligations once partial moves are supported. Transfer those
+obligations with moved fields and drop exactly the initialized fields of the
+active enum variant when a partially initialized value leaves scope. Check
+implicit cleanup against the loan rules before emitting drops and flags.
+Preserve the frontend's evaluation order for replacement, including when
+the previous value is destroyed. Add failure and unwind edges alongside
+their corresponding language features.
+[Vala cleanup](../../src/frontend/vala/parser.c) ·
 [Rust drop elaboration](https://rustc-dev-guide.rust-lang.org/mir/drop-elaboration.html)
 
 <a name="saf-009"></a>
 ### SAF-009 · Check lexical borrows and overlap
 
-Record each borrow's source place, permission, scope, and relationship to
-any parent borrow. Shared borrows permit reads and block conflicting writes
-to their place. An exclusive borrow reserves access through itself and its
-derived reborrows. Check for conflicts when accessing, moving, overwriting,
-or dropping an overlapping place. Reject an escape beyond the owner's
-lifetime. Treat unknown projections as potentially overlapping. Accept known
-disjoint fields when the layout guarantees disjointness. Diagnose conflicts
-with both the borrow's origin and the operation that conflicts with it.
+Record a loan for each borrow with its source place, permission, scope, and
+parent loan, if any. Track the possible loans carried by each reference value
+through permitted copies, moves, assignments, aggregate fields, and calls.
+At control-flow joins, conservatively retain possible loans from every
+reachable predecessor, including loop back edges. Reassigning one reference
+variable leaves the loans carried by other values in force. In the lexical
+subset, give each loan an explicit scope bound from the body or a lifetime
+bound from the signature. Reject references that escape their loan's bound
+or outlive their referent.
+
+Shared loans permit reads and block conflicting writes, moves, and drops.
+Exclusive loans block overlapping access outside their own access path and
+its permitted reborrows. A child loan can only use permissions granted by
+its parent. While a child loan is active, suspend any incompatible access
+through the parent to that overlapping place, and allow it again once the
+conflicting child loans end and the parent is still live. Apply these rules
+to explicit operations, calls, and implicit cleanup. Treat unknown
+projections as potentially overlapping. Accept known disjoint fields when
+the layout guarantees disjointness. Point diagnostics at the loan's origin
+and the conflicting operation.
+
+For checked Vala, `unowned` describes the absence of an owning reference.
+Determine the view's lifetime and access permissions from its source and
+operations. Vala supports writes through `unowned` slices. Admit such a write
+when the verifier proves exclusive access or a trusted shared-mutation
+contract covers it. Diagnose cases outside the documented checked subset.
+[Vala slice fixture](../../tests/test_vala.py) ·
 [Rust borrow checker](https://rustc-dev-guide.rust-lang.org/borrow-check.html)
 
 <a name="saf-010"></a>
 ### SAF-010 · Extend borrow checking to inferred lifetimes and partial moves
 
-Add use-based liveness and outlives constraints on the same graph so borrows
-can end at their last use and signatures can tie borrowed results to inputs.
-Track moves and initialization at field granularity, including the interaction
-with custom destructors and enum variants. Solve region constraints only in
-bodies that need them. Add escaping captures and borrows across suspension as
-their lifetime and cleanup rules become available. Treat lexical checking as
-the initial sound subset and measure the incremental cost of each extension.
+Infer regions over control-flow points using reference liveness and outlives
+constraints. Include uses through copies, aggregates, reborrows, and calls,
+as well as implicit destructor uses when a destructor may observe the
+reference. A loan can end when no remaining use or outlives obligation
+requires it along that path. Instantiate signature lifetime relationships at
+each call and check that borrowed results remain valid for the required
+region. Solve region constraints only in bodies that need them.
+
+Track ownership and initialization for permitted move paths rooted in owned
+storage. Define which projections support moves, including fields, indexing,
+and dereferences. After a partial move, independently initialized siblings
+remain available. A whole-value use requires all fields to be initialized,
+considering only the active variant for an enum. Reinitializing the missing
+fields restores that use. A Rust-style mode rejects moving fields out of a
+value with a custom destructor and moving ownership out through a borrowed
+reference. A frontend that permits partial moves with custom destructors
+must specify which initialized fields each destructor may observe and check
+those requirements before cleanup.
+
+Add escaping captures and borrows across suspension as their lifetime and
+cleanup rules become available. Treat lexical checking as the initial sound
+subset and measure the incremental cost of each extension.
 [Rust region inference](https://rustc-dev-guide.rust-lang.org/borrow-check/region-inference.html) ·
 [Rust move paths](https://rustc-dev-guide.rust-lang.org/borrow-check/moves-and-initialization/move-paths.html)
 
@@ -234,12 +290,18 @@ the initial sound subset and measure the incremental cost of each extension.
 ### SAF-011 · Verify calls using contracts
 
 Record which arguments a function copies, consumes, borrows, or writes
-through, which references it can retain, and which input lifetimes bound
-borrowed results. Check definitions against their contracts and calls against
+through and which references it can retain. For borrowed results, record
+their possible origins and permissions, the input lifetimes that bound them,
+and which operations can invalidate their storage. A collection can outlive
+a view into an entry that a later call removes. Specify whether an effect
+applies to a whole argument or receiver or to a known projection. Treat a
+call that may invalidate a live loan as a conflict, including when it acts
+through an alias. Check definitions against their contracts and calls against
 the declared signatures. Use summaries across functions and translation
 units. Check generic bodies once against their declared bounds where possible,
 then resolve layout and type capabilities and verify any obligations specific
-to a specialization. Assume a conservative effect when a fact is unavailable.
+to a specialization. Assume a conservative effect when a fact is unavailable
+and reject the call in checked code if its safety cannot be established.
 
 Require a trusted declaration or wrapper for foreign functions that create,
 write through, or retain references. Validate representation properties at
@@ -247,7 +309,7 @@ the ABI boundary when they can be checked locally. A null test can validate
 an address property, while the wrapper still owes the lifetime and aliasing
 guarantees. Include asynchronous callbacks and out parameters when those
 forms gain checked support.
-[Vala native calls](vala.md#native-calls) ·
+[Vala native calls](../vala.md#native-calls) ·
 [Vala binding ownership](https://docs.vala.dev/developer-guides/bindings/writing-a-vapi-manually/05-00-fundamentals-of-binding-a-c-function/05-02-ownership.html)
 
 ## Lowering, atomics, and concurrency
@@ -272,9 +334,9 @@ Keep the 16-byte `Node` layout. Consider scoped alias or dereferenceability
 facts for the optimizer only once the netlist needs them and transformations
 know how to maintain them. Keep guards when a transformation cannot establish
 their redundancy.
-[Netlist validator](../src/ir/netlist_dump.c) ·
-[Optimization passes](../src/ir/opt.c) ·
-[Node layout](../src/ir/cfabric_ir.h)
+[Netlist validator](../../src/ir/netlist_dump.c) ·
+[Optimization passes](../../src/ir/opt.c) ·
+[Node layout](../../src/ir/cfabric_ir.h)
 
 <a name="saf-013"></a>
 ### SAF-013 · Share target-aware atomic validation and lowering
@@ -289,8 +351,8 @@ controlled. Begin with the existing ARM64 operations. Qualify additional targets
 by operation, width, and required runtime or ISA features. Reject unsupported
 combinations during compilation. Measure generated code separately for atomic
 loads and stores, fences, and contention in read-modify-write retry loops.
-[ARM64 atomic emitter](../src/arch/bitstream_arm64.c) ·
-[Metal atomic support](gpu-targets.md) ·
+[ARM64 atomic emitter](../../src/arch/bitstream_arm64.c) ·
+[Metal atomic support](../gpu-targets.md) ·
 [Atomic ordering](https://doc.rust-lang.org/std/sync/atomic/enum.Ordering.html)
 
 <a name="saf-014"></a>
@@ -310,7 +372,7 @@ if its retention, release, and contained data satisfy the concurrency rules.
 CFabric-generated Vala reference counts currently use ordinary loads and
 stores. Keep those references thread-confined unless a thread-safe protocol
 is implemented and verified.
-[Vala reference-count lowering](../src/frontend/vala/ir.c) ·
+[Vala reference-count lowering](../../src/frontend/vala/ir.c) ·
 [Rust thread transfer and sharing](https://doc.rust-lang.org/stable/book/ch16-04-extensible-concurrency-sync-and-send.html)
 
 ## Acceptance and delivery
@@ -334,9 +396,9 @@ Compare supported Vala behavior with the pinned `valac` reference. When safe
 threads land, cover rejected transfers, memory-ordering litmus tests, and
 multithreaded stress tests on each supported target. Keep the legacy golden
 check and performance baseline from [SAF-002](#saf-002) in the release criteria.
-[Vala conformance criteria](../src/frontend/vala/ROADMAP.md#conformance-criteria) ·
-[Hosted atomic tests](../tests/test_hosted.py) ·
-[GPU atomic tests](../tests/test_gpu_targets.py)
+[Vala conformance criteria](../../src/frontend/vala/ROADMAP.md#conformance-criteria) ·
+[Hosted atomic tests](../../tests/test_hosted.py) ·
+[GPU atomic tests](../../tests/test_gpu_targets.py)
 
 <a name="saf-016"></a>
 ### SAF-016 · Deliver the first checked slice on hosted ARM64
@@ -350,11 +412,14 @@ guard-preserving lowering ([SAF-006](#saf-006) through [SAF-008](#saf-008),
 [SAF-018](#saf-018).
 
 Next add lexical borrows and call contracts ([SAF-009](#saf-009),
-[SAF-011](#saf-011)). Inferred lifetimes and partial moves extend that work
-([SAF-010](#saf-010)). The shared atomic builder can proceed independently
-([SAF-013](#saf-013)). Enabling safe threads requires both the borrow and call
-rules and verified synchronization primitives ([SAF-014](#saf-014)). Apply
-[SAF-015](#saf-015) at each milestone before expanding the checked subset.
+[SAF-011](#saf-011)) and qualify them with [SAF-019](#saf-019). Deliver
+inferred lifetimes and partial moves ([SAF-010](#saf-010)) with the acceptance
+cases in [SAF-020](#saf-020). Track Rust source support under
+[SAF-021](#saf-021) if it becomes a delivery target. The shared atomic builder
+can proceed independently ([SAF-013](#saf-013)). Enabling safe threads requires
+the borrow and call rules and verified synchronization primitives
+([SAF-014](#saf-014)). Apply [SAF-015](#saf-015) at each milestone before
+expanding the checked subset.
 
 <a name="saf-017"></a>
 #### SAF-017 · Qualify Vala nullability end to end
@@ -369,3 +434,51 @@ Exercise a stale refinement after reassignment as well.
 In a Rust-shaped typed-IR fixture, a conditional move makes a subsequent
 unconditional use fail verification. With the invalid use removed,
 instrumented cleanup runs exactly on the paths that still own the value.
+
+<a name="saf-019"></a>
+#### SAF-019 · Qualify lexical borrows and call contracts end to end
+
+Use typed-IR fixtures and source tests for the supported checked frontend
+features. Accept overlapping shared loans, simultaneous exclusive borrows
+of disjoint fields, and access through a parent once a conflicting reborrow
+ends. Reject conflicting overlapping loans, incompatible parent access
+during a reborrow, a move or drop of borrowed storage while a loan is live,
+and a reference escaping a local's lifetime. Check that the diagnostic
+identifies both the loan and the conflict.
+
+Exercise a Vala `unowned` slice whose backing storage and write permission
+can be proven. Use a collection binding or a controlled wrapper to test a
+borrowed entry result. Accept a read while the entry is valid and reject
+an invalidating call through a collection alias when the result's loan is
+still live, even though the collection remains owned.
+
+<a name="saf-020"></a>
+#### SAF-020 · Qualify inferred lifetimes and partial moves end to end
+
+Accept mutation after the last use of a reference. Reject the same mutation
+when a copy of the reference is used after a branch join or on a later loop
+iteration, or when a destructor can still observe it. Accept a returned
+borrow tied to an input by its signature and reject one that originates in
+a local. Run source cases for each checked frontend that exposes the feature.
+
+Use a conditional field move to verify that an initialized sibling remains
+usable, whole-value use is rejected until the missing field is reinitialized,
+and each resource is dropped exactly once by its current owner on each exit.
+Cover active enum variants and rejected field moves from types with custom
+destructors in a Rust-style mode. Compare instrumented cleanup traces with
+optimization on and off.
+
+<a name="saf-021"></a>
+#### SAF-021 · Define the checked Rust source subset
+
+If Rust source compatibility is a delivery target, specify the edition,
+reference `rustc` version, and supported ownership features before enabling
+checked Rust. Preserve source-level places, ownership, borrow expressions,
+and lifetime relationships through checked IR construction. Define the
+supported forms of implicit reborrows, lifetime elision, and two-phase
+borrows, including whether calls such as `v.push(v.len())` are supported.
+List deferred features such as escaping captures or borrows across suspension
+until their checking and lowering rules are available. Compare accepted and
+rejected source cases in the supported subset against the reference compiler.
+[Rust lifetime elision](https://doc.rust-lang.org/reference/lifetime-elision.html) ·
+[Rust two-phase borrows](https://rustc-dev-guide.rust-lang.org/borrow-check/two-phase-borrows.html)
