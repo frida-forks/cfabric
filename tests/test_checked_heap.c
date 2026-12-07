@@ -110,6 +110,46 @@ static const CfCheckedFunction slices = {
     .block_count = COUNT(slice_blocks), .op_count = COUNT(slice_ops),
     .result = CF_CHECKED_I64, .drop_order = slice_order, .drop_count = COUNT(slice_order), .loan_count = 2,
 };
+
+enum { MOVE_FIELD, FIELD_INPUT, FIELD_RESULT, A_LEFT, A_RIGHT, B_LEFT, B_RIGHT, EXTRA, LREF, RREF, SIBLING };
+static const CfCheckedPlace field_places[] = {
+    {CF_STR_LIT("move_field"), CF_CHECKED_BOOL}, {CF_STR_LIT("input"), CF_CHECKED_I64},
+    {CF_STR_LIT("result"), CF_CHECKED_I64},
+    {CF_STR_LIT("a.left"), CF_CHECKED_OWNED_I64}, {CF_STR_LIT("a.right"), CF_CHECKED_OWNED_I64},
+    {CF_STR_LIT("b.left"), CF_CHECKED_OWNED_I64}, {CF_STR_LIT("b.right"), CF_CHECKED_OWNED_I64},
+    {CF_STR_LIT("extra"), CF_CHECKED_OWNED_I64}, {CF_STR_LIT("left_ref"), CF_CHECKED_EXCLUSIVE_I64},
+    {CF_STR_LIT("right_ref"), CF_CHECKED_EXCLUSIVE_I64}, {CF_STR_LIT("sibling"), CF_CHECKED_SHARED_I64},
+};
+static const CfCheckedAggregate field_structs[] = {
+    {CF_STR_LIT("a"), A_LEFT, 2},
+    {CF_STR_LIT("b"), B_LEFT, 2},
+};
+static const uint16_t field_drops[] = {EXTRA, B_RIGHT, B_LEFT, A_RIGHT, A_LEFT};
+static const CfCheckedOp field_ops[] = {
+    CONST(1, FIELD_RESULT, -1),
+    BORROW(4, LREF, A_LEFT, 0), BORROW(5, RREF, A_RIGHT, 1),
+    FROM(6, CF_CHECKED_STORE, LREF, FIELD_INPUT), FROM(7, CF_CHECKED_STORE, RREF, FIELD_INPUT),
+    END(8, 1), END(9, 0),
+    FROM(11, CF_CHECKED_MOVE, EXTRA, A_LEFT),
+    FROM(13, CF_CHECKED_MOVE_FIELDS, 1, 0),
+    BORROW(14, SIBLING, A_RIGHT, 2), FROM(15, CF_CHECKED_LOAD, FIELD_RESULT, SIBLING), END(16, 2),
+};
+static const CfCheckedBlock field_blocks[] = {
+    {0, 1, ALLOC(2, A_LEFT, 1, 6)},
+    {1, 0, ALLOC(3, A_RIGHT, 2, 6)},
+    {1, 6, BRANCH(10, MOVE_FIELD, 3, 4)},
+    {7, 1, ALLOC(12, A_LEFT, 4, 5)},
+    {8, 1, {{13, 1}, CF_CHECKED_RETURN, FIELD_INPUT, 0, 0, 0}},
+    {9, 3, {{17, 1}, CF_CHECKED_RETURN, FIELD_RESULT, 0, 0, 0}},
+    {12, 0, {{18, 1}, CF_CHECKED_RETURN, FIELD_RESULT, 0, 0, 0}},
+};
+static const CfCheckedFunction fields = {
+    .name = "checked_struct_fields", .places = field_places, .blocks = field_blocks, .ops = field_ops,
+    .place_count = COUNT(field_places), .param_count = 2, .block_count = COUNT(field_blocks),
+    .op_count = COUNT(field_ops), .result = CF_CHECKED_I64, .loan_count = 3,
+    .drop_order = field_drops, .drop_count = COUNT(field_drops),
+    .aggregates = field_structs, .aggregate_count = COUNT(field_structs),
+};
 static CfCheckedScratch scratch;
 
 static CfCheckedError reject(const CfCheckedFunction *fn, const char *message, uint32_t line) {
@@ -119,6 +159,31 @@ static CfCheckedError reject(const CfCheckedFunction *fn, const char *message, u
         fprintf(stderr, "%s:%u: %s (expected %u: %s)\n", fn->name, error.span.line, error.message, line, message);
     assert(!strcmp(error.message, message) && error.span.line == line);
     return error;
+}
+
+static void check_fields(void) {
+    CfCheckedFunction fn = fields;
+    CfCheckedOp work[COUNT(field_ops)];
+    CfCheckedBlock cfg[COUNT(field_blocks)];
+    memcpy(work, field_ops, sizeof(work));
+    memcpy(cfg, field_blocks, sizeof(cfg));
+    fn.ops = work;
+    fn.blocks = cfg;
+    assert(cf_checked_verify(&fn, &scratch, NULL));
+
+    cfg[3].term = (CfCheckedTerm){{12, 1}, CF_CHECKED_GOTO, 0, 4, 0, 0};
+    CfCheckedError error = reject(&fn, "read of possibly moved-from place", 13);
+    assert(error.move_span.line == 11 && cf_str_eq(error.place, CF_STR_LIT("a.left")));
+    cfg[3] = field_blocks[3];
+
+    work[2].value.borrow.place = A_LEFT;
+    assert(reject(&fn, "access conflicts with an active loan", 5).loan_span.line == 4);
+    work[2] = field_ops[2];
+
+    CfCheckedAggregate overlap[] = {field_structs[0], field_structs[1]};
+    overlap[1].first_field = A_RIGHT;
+    fn.aggregates = overlap;
+    reject(&fn, "aggregate fields must be disjoint value places", 0);
 }
 
 static void check_ownership(void) {
@@ -209,27 +274,41 @@ static void check_slices(void) {
 
 static struct {
     void *live;
+    void *cells[3];
     unsigned attempts, releases, fail_attempt;
     uint64_t last_place;
     int64_t last_value;
+    uint64_t released_places;
 } trace;
 
 static void *allocate_cell(size_t bytes) {
     assert(bytes == sizeof(int64_t) && !trace.live);
     if (++trace.attempts == trace.fail_attempt) return NULL;
-    trace.live = malloc(bytes);
-    assert(trace.live);
-    memset(trace.live, 0xa5, bytes);
-    return trace.live;
+    for (size_t i = 0; i < COUNT(trace.cells); i++) {
+        if (trace.cells[i]) continue;
+        trace.cells[i] = malloc(bytes);
+        assert(trace.cells[i]);
+        memset(trace.cells[i], 0xa5, bytes);
+        return trace.cells[i];
+    }
+    abort();
 }
 
 static void release_cell(void *address, uint64_t place) {
-    assert(address && address == trace.live);
+    assert(address && place < 64);
+    if (address == trace.live) {
+        trace.live = NULL;
+    } else {
+        size_t i = 0;
+        while (i < COUNT(trace.cells) && trace.cells[i] != address) i++;
+        assert(i < COUNT(trace.cells));
+        trace.cells[i] = NULL;
+    }
     trace.last_value = *(int64_t *)address;
     trace.last_place = place;
     trace.releases++;
+    trace.released_places |= UINT64_C(1) << place;
     free(address);
-    trace.live = NULL;
 }
 
 static void *resize_slice(void *address, size_t old_bytes, size_t bytes) {
@@ -308,6 +387,7 @@ static void register_hooks(void) {
 
 static void reset_trace(unsigned fail_attempt) {
     assert(!trace.live);
+    for (size_t i = 0; i < COUNT(trace.cells); i++) assert(!trace.cells[i]);
     memset(&trace, 0, sizeof(trace));
     trace.fail_attempt = fail_attempt;
 }
@@ -334,13 +414,15 @@ static void check_lowering(int argc, char **argv) {
     assert(cf_checked_lower_with_cleanup(&conditional, &scratch, &hook, &error));
     assert(cf_checked_lower_with_cleanup(&replacement, &scratch, &hook, &error));
     assert(cf_checked_lower_with_cleanup(&slices, &scratch, &hook, &error));
+    assert(cf_checked_lower_with_cleanup(&fields, &scratch, &hook, &error));
     assert(cf_ir_validate("checked heap lowering"));
     assert(cf_codegen(start, start, cf_now_ns()) == 0);
 
     int64_t (*entry)(bool, bool, int64_t) = (int64_t (*)(bool, bool, int64_t))cf_get_fn(conditional.name);
     int64_t (*replace)(bool, bool, int64_t) = (int64_t (*)(bool, bool, int64_t))cf_get_fn(replacement.name);
     int64_t (*slice)(int64_t, int64_t, int64_t) = (int64_t (*)(int64_t, int64_t, int64_t))cf_get_fn(slices.name);
-    assert(entry && replace && slice);
+    int64_t (*field)(bool, int64_t) = (int64_t (*)(bool, int64_t))cf_get_fn(fields.name);
+    assert(entry && replace && slice && field);
     if (argc == 2) {
         struct rlimit no_core = {0, 0};
         assert(setrlimit(RLIMIT_CORE, &no_core) == 0);
@@ -348,6 +430,17 @@ static void check_lowering(int argc, char **argv) {
         (void)slice(index, 2, 4);
         abort();
     }
+    for (unsigned move = 0; move < 2; move++) {
+        reset_trace(0);
+        assert(field(move, 42) == 42 && trace.releases == 2 + move);
+        assert(trace.released_places == ((UINT64_C(1) << B_LEFT) | (UINT64_C(1) << B_RIGHT) |
+                                         ((uint64_t)move << EXTRA)));
+    }
+    reset_trace(3);
+    assert(field(true, 23) == 23 && trace.releases == 2);
+    assert(trace.released_places == ((UINT64_C(1) << EXTRA) | (UINT64_C(1) << A_RIGHT)));
+    reset_trace(2);
+    assert(field(true, 23) == -1 && trace.releases == 1 && trace.last_place == A_LEFT);
     for (unsigned move = 0; move < 2; move++) {
         for (unsigned early = 0; early < 2; early++) {
             reset_trace(0);
@@ -382,6 +475,7 @@ static void check_lowering(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+    check_fields();
     check_ownership();
     check_replacement();
     check_slices();

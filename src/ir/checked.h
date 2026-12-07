@@ -30,6 +30,11 @@ typedef struct {
     CfCheckedType type;
 } CfCheckedPlace;
 
+typedef struct {
+    CfStr name;
+    uint16_t first_field, field_count; /* Disjoint, consecutive local places in layout order. */
+} CfCheckedAggregate;
+
 typedef enum {
     CF_CHECKED_CONST,
     CF_CHECKED_COPY,
@@ -45,6 +50,7 @@ typedef enum {
     CF_CHECKED_LOAD_INDEX,  /* dest = scalar, indexed.place = slice. */
     CF_CHECKED_STORE_INDEX, /* dest = exclusive slice, indexed.place = scalar. */
     CF_CHECKED_CALL_BORROW, /* Call a verified shared-i64-reference helper. */
+    CF_CHECKED_MOVE_FIELDS, /* dest and source are aggregate IDs with matching field types. */
 } CfCheckedOpcode;
 
 typedef struct {
@@ -101,6 +107,8 @@ typedef struct {
     uint16_t drop_count;
     uint16_t loan_count; /* Dense IDs, each defined by one borrow operation. */
     bool infer_loan_ends; /* Use reference liveness in addition to explicit END_LOAN operations. */
+    const CfCheckedAggregate *aggregates;
+    uint16_t aggregate_count;
 } CfCheckedFunction;
 
 typedef struct {

@@ -232,36 +232,29 @@ static VExpr gee_method(VParser *p, VExpr receiver, CfStr name, VExpr *args, uin
     return value;
 }
 
-typedef struct {
-    const char *name, *symbol;
-    uint8_t count;
-    bool store;
-    uint16_t result;
-} HashMethod;
+const VHashMethod *vala_hash_method(CfStr name) {
+    static const VHashMethod methods[] = {
+        {"insert", "g_hash_table_insert", 2, true, TY_BOOL, V_HASH_MUTATE},
+        {"set", "g_hash_table_insert", 2, true, TY_BOOL, V_HASH_MUTATE},
+        {"replace", "g_hash_table_replace", 2, true, TY_BOOL, V_HASH_MUTATE},
+        {"lookup", "g_hash_table_lookup", 1, false, TY_VOID, V_HASH_LOOKUP},
+        {"get", "g_hash_table_lookup", 1, false, TY_VOID, V_HASH_LOOKUP},
+        {"contains", "g_hash_table_contains", 1, false, TY_BOOL, V_HASH_READ},
+        {"remove", "g_hash_table_remove", 1, false, TY_BOOL, V_HASH_MUTATE},
+        {"remove_all", "g_hash_table_remove_all", 0, false, TY_VOID, V_HASH_MUTATE},
+        {"size", "g_hash_table_size", 0, false, TY_U32, V_HASH_READ},
+    };
+    for (size_t i = 0; i < sizeof(methods) / sizeof(*methods); i++)
+        if (cf_str_eq(name, cf_str_cstr(methods[i].name))) return &methods[i];
+    return NULL;
+}
 
 static VExpr hash_method(VParser *p, VExpr receiver, CfStr name, VExpr *args, uint8_t count, bool temporary) {
-    static const HashMethod methods[] = {
-        {"insert", "g_hash_table_insert", 2, true, TY_BOOL},
-        {"set", "g_hash_table_insert", 2, true, TY_BOOL},
-        {"replace", "g_hash_table_replace", 2, true, TY_BOOL},
-        {"lookup", "g_hash_table_lookup", 1, false, TY_VOID},
-        {"get", "g_hash_table_lookup", 1, false, TY_VOID},
-        {"contains", "g_hash_table_contains", 1, false, TY_BOOL},
-        {"remove", "g_hash_table_remove", 1, false, TY_BOOL},
-        {"remove_all", "g_hash_table_remove_all", 0, false, TY_VOID},
-        {"size", "g_hash_table_size", 0, false, TY_U32},
-    };
-    const HashMethod *method = NULL;
-    for (size_t i = 0; i < sizeof(methods) / sizeof(*methods); i++) {
-        if (cf_str_eq(name, cf_str_cstr(methods[i].name))) {
-            method = &methods[i];
-            break;
-        }
-    }
+    const VHashMethod *method = vala_hash_method(name);
     if (!method) cf_die(vala_line(p), "Vala: unknown HashTable method '%.*s'", CF_STR_FMT(name));
     if (count != method->count) cf_die(vala_line(p), "Vala: wrong number of HashTable arguments");
     const VRecord *record = &p->unit->records[receiver.type.base - TY_STRUCT_BASE];
-    bool lookup = method->result == TY_VOID && count == 1;
+    bool lookup = method->effect == V_HASH_LOOKUP;
     VType result_type = lookup ? VP(TY_VOID) : VT(method->result == TY_BOOL ? TY_I32 : method->result);
     VBinding binding = {
         .path = method->name, .symbol = method->symbol, .result = result_type,

@@ -483,6 +483,14 @@ void vala_write_bool_reference(VParser *p, uint16_t destination, uint16_t source
 uint16_t vala_load_pointer(VParser *p, uint16_t address, int32_t offset);
 void vala_store_pointer(VParser *p, uint16_t address, int32_t offset, uint16_t value);
 int vala_collection_type(VParser *p, CfStr space, CfStr name);
+typedef struct {
+    const char *name, *symbol;
+    uint8_t count;
+    bool store;
+    uint16_t result;
+    enum { V_HASH_READ, V_HASH_LOOKUP, V_HASH_MUTATE } effect;
+} VHashMethod;
+const VHashMethod *vala_hash_method(CfStr name);
 VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args, uint8_t count);
 VExpr vala_collection_method(VParser *p, VExpr storage, VExpr receiver, CfStr name, VExpr *args, uint8_t count);
 bool vala_collection_release(VParser *p, VExpr value);

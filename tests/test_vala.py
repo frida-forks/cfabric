@@ -1251,6 +1251,7 @@ def test_checked_views():
     results = examples / "checked_borrow_results.vala"
     entries = examples / "checked_collection_entries.vala"
     last_use = examples / "checked_view_last_use.vala"
+    hash_entries = examples / "checked_hash_entries.vala"
     profiles = ["posix"]
     if shutil.which("pkg-config") and run("pkg-config", "--exists", "glib-2.0").returncode == 0:
         profiles.append("gobject")
@@ -1263,6 +1264,16 @@ def test_checked_views():
                 env["CF_NO_OPT"] = "1"
             for path in (views, calls, results, entries, last_use):
                 expect(run(CFABRIC, f"--profile={profile}", "--checked-views", path, env=env))
+            if profile == "gobject":
+                expect(run(CFABRIC, "--profile=gobject", "--checked-views", hash_entries, env=env))
+
+    if "gobject" in profiles:
+        original = hash_entries.read_text()
+        for mutation in ('alias.insert ("key", "other")', 'alias.replace ("key", "other")',
+                         'alias.remove ("key")', 'alias.remove_all ()'):
+            source = original.replace('if (copy != "before")', f'{mutation};\n    if (copy != "before")')
+            rejected = run(CFABRIC, "--profile=gobject", "--checked-views", "--emit-only", "--lang=vala", "-e", source)
+            assert rejected.returncode == 1 and "conflicts with a live borrowed HashTable entry" in rejected.stderr, rejected
 
     view_source, call_source = views.read_text(), calls.read_text()
     for source, diagnostic in (

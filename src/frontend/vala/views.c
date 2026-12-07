@@ -2,7 +2,7 @@
 
 #include <stdlib.h>
 
-enum ViewKind { VIEW_SCALAR, VIEW_OWNER, VIEW_PARAMETER, VIEW_BORROW };
+enum ViewKind { VIEW_SCALAR, VIEW_OWNER, VIEW_PARAMETER, VIEW_BORROW, VIEW_TABLE, VIEW_ENTRY };
 enum ViewOp { VIEW_USE, VIEW_DEFINE, VIEW_WRITE, VIEW_CALL };
 
 #define NO_VIEW_EDGE SIZE_MAX
@@ -52,6 +52,10 @@ typedef struct {
 static void check_expression(ViewCheck *check);
 static void check_statement(ViewCheck *check);
 
+static bool is_borrow(enum ViewKind kind) {
+    return kind == VIEW_BORROW || kind == VIEW_ENTRY;
+}
+
 static size_t new_block(ViewCheck *check) {
     size_t id = check->block_count++;
     check->blocks = vala_grow(check->blocks, &check->block_capacity, sizeof(*check->blocks), check->block_count);
@@ -69,7 +73,7 @@ static void emit_event(ViewCheck *check, ViewEvent event) {
 }
 
 static void record_use(ViewCheck *check, uint16_t local) {
-    if (check->locals[local].kind == VIEW_BORROW)
+    if (is_borrow(check->locals[local].kind))
         emit_event(check, (ViewEvent){.op = VIEW_USE, .local = local});
 }
 
@@ -79,7 +83,7 @@ static void add_local(ViewCheck *check, CfStr name, enum ViewKind kind, uint16_t
     uint16_t local = check->local_count++;
     check->bindings[check->binding_count++] = local;
     check->locals[local] = (ViewLocal){name, kind, owner, parameter};
-    if (kind == VIEW_BORROW) {
+    if (is_borrow(kind)) {
         check->has_borrows = true;
         emit_event(check, (ViewEvent){.op = VIEW_DEFINE, .local = local});
     }
@@ -95,7 +99,7 @@ static uint16_t local_index(ViewCheck *check, VToken token) {
 
 static uint16_t array_owner(ViewCheck *check, uint16_t local) {
     ViewLocal *value = &check->locals[local];
-    if (value->kind == VIEW_SCALAR)
+    if (value->kind != VIEW_OWNER && value->kind != VIEW_PARAMETER && value->kind != VIEW_BORROW)
         cf_die(vala_line(check->parser), "Vala: --checked-views expected an array local or parameter");
     return value->kind == VIEW_BORROW ? value->owner : local;
 }
@@ -122,6 +126,9 @@ static bool record_write(ViewCheck *check, uint16_t function, uint16_t parameter
 }
 
 static void reject_write(const ViewLocal *array, int line, bool replace) {
+    if (array->kind == VIEW_TABLE)
+        cf_die(line, "Vala: mutation of '%.*s' conflicts with a live borrowed HashTable entry",
+               CF_STR_FMT(array->name));
     cf_die(line, "Vala: %s of '%.*s' conflicts with a live unowned view",
            replace ? "replacement" : "write", CF_STR_FMT(array->name));
 }
@@ -150,6 +157,94 @@ static uint16_t borrowed_input(const VUnit *u, const VFunction *fn) {
 
 static bool returns_view(const VFunction *fn) {
     return fn->result.array && fn->result.unowned && fn->result.base == TY_I32;
+}
+
+static void expect_word(VParser *p, const char *word) {
+    if (!vala_take_word(p, cf_str_cstr(word))) cf_die(vala_line(p), "Vala: expected '%s'", word);
+}
+
+static void hash_table_type(VParser *p) {
+    expect_word(p, "GLib");
+    vala_expect(p, '.', "'.' after GLib");
+    expect_word(p, "HashTable");
+    vala_expect(p, '<', "'<' after HashTable");
+    expect_word(p, "string");
+    vala_expect(p, ',', "',' between HashTable types");
+    expect_word(p, "string");
+    vala_expect(p, '>', "'>' after HashTable types");
+}
+
+static uint16_t hash_table_root(ViewCheck *check, uint16_t local, int line) {
+    const ViewLocal *table = &check->locals[local];
+    if (table->kind != VIEW_TABLE)
+        cf_die(line, "Vala: checked HashTable operation requires a local HashTable");
+    return table->owner == V_NONE ? local : table->owner;
+}
+
+static uint16_t check_hash_method(ViewCheck *check, uint16_t table, bool lookup) {
+    VParser *p = check->parser;
+    vala_expect(p, '.', "'.' before a checked HashTable method");
+    int line = vala_line(p);
+    CfStr name = vala_name(p);
+    const VHashMethod *method = vala_hash_method(name);
+    if (!method || lookup != (method->effect == V_HASH_LOOKUP))
+        cf_die(line, "Vala: unsupported checked HashTable method '%.*s'", CF_STR_FMT(name));
+    vala_expect(p, '(', "'(' after a checked HashTable method");
+    for (uint8_t i = 0; i < method->count; i++) {
+        if (i) vala_expect(p, ',', "',' between HashTable arguments");
+        vala_expect(p, V_TEXT, "a string literal as a checked HashTable argument");
+    }
+    vala_expect(p, ')', "')' after HashTable arguments");
+    uint16_t root = hash_table_root(check, table, line);
+    if (method->effect == V_HASH_MUTATE)
+        emit_event(check, (ViewEvent){.op = VIEW_WRITE, .local = root, .line = line});
+    return root;
+}
+
+static void check_hash_table_local(ViewCheck *check) {
+    VParser *p = check->parser;
+    if (!vala_has_glib()) cf_die(vala_line(p), "Vala: checked HashTable requires the GObject profile");
+    hash_table_type(p);
+    CfStr name = vala_name(p);
+    vala_expect(p, '=', "'=' in a checked HashTable declaration");
+    uint16_t root = V_NONE;
+    if (vala_take_word(p, CF_STR_LIT("new"))) {
+        hash_table_type(p);
+        vala_expect(p, '(', "'(' after the checked HashTable type");
+        expect_word(p, "GLib");
+        vala_expect(p, '.', "'.' after GLib");
+        expect_word(p, "str_hash");
+        vala_expect(p, ',', "',' between HashTable callbacks");
+        expect_word(p, "GLib");
+        vala_expect(p, '.', "'.' after GLib");
+        expect_word(p, "str_equal");
+        vala_expect(p, ')', "')' after the checked HashTable callbacks");
+    } else {
+        VToken source = vala_peek(p);
+        vala_expect(p, V_ID, "a local HashTable alias");
+        root = hash_table_root(check, local_index(check, source), source.line);
+    }
+    vala_expect(p, ';', "';' after a checked HashTable declaration");
+    add_local(check, name, VIEW_TABLE, root, V_NONE);
+}
+
+static void check_hash_entry(ViewCheck *check) {
+    VParser *p = check->parser;
+    vala_expect(p, '?', "'?' in a checked HashTable entry type");
+    CfStr name = vala_name(p);
+    vala_expect(p, '=', "'=' in a checked HashTable entry declaration");
+    VToken source = vala_peek(p);
+    vala_expect(p, V_ID, "a local HashTable or borrowed entry");
+    uint16_t local = local_index(check, source);
+    uint16_t root;
+    if (check->locals[local].kind == VIEW_ENTRY) {
+        record_use(check, local);
+        root = check->locals[local].owner;
+    } else {
+        root = check_hash_method(check, local, true);
+    }
+    vala_expect(p, ';', "';' after a checked HashTable entry declaration");
+    add_local(check, name, VIEW_ENTRY, root, V_NONE);
 }
 
 static uint16_t check_call(ViewCheck *check, VToken token, bool view_result) {
@@ -208,8 +303,8 @@ static void check_atom(ViewCheck *check) {
         vala_expect(p, ')', "')'");
         return;
     }
-    if (vala_take(p, V_INT) || vala_take_word(p, CF_STR_LIT("true")) ||
-        vala_take_word(p, CF_STR_LIT("false"))) return;
+    if (vala_take(p, V_INT) || vala_take(p, V_TEXT) || vala_take_word(p, CF_STR_LIT("true")) ||
+        vala_take_word(p, CF_STR_LIT("false")) || vala_take_word(p, CF_STR_LIT("null"))) return;
     VToken token = vala_peek(p);
     vala_expect(p, V_ID, "a scalar expression in --checked-views");
     if (vala_kind(p) == '(') {
@@ -218,6 +313,14 @@ static void check_atom(ViewCheck *check) {
     }
     uint16_t local = local_index(check, token);
     if (check->locals[local].kind == VIEW_SCALAR) return;
+    if (check->locals[local].kind == VIEW_ENTRY) {
+        record_use(check, local);
+        return;
+    }
+    if (check->locals[local].kind == VIEW_TABLE) {
+        check_hash_method(check, local, false);
+        return;
+    }
     if (vala_take(p, '[')) {
         check_expression(check);
         vala_expect(p, ']', "']' after an array index");
@@ -363,9 +466,16 @@ static void check_statement(ViewCheck *check) {
         check->blocks[check->block].next = check->exit;
         check->block = new_block(check);
     } else if (!vala_take(p, ';')) {
+        if (vala_at_word(p, CF_STR_LIT("GLib"))) {
+            check_hash_table_local(check);
+            p->depth--;
+            return;
+        }
         bool unowned = vala_take_word(p, CF_STR_LIT("unowned"));
         bool integer = vala_take_word(p, CF_STR_LIT("int"));
-        if (unowned || integer || vala_take_word(p, CF_STR_LIT("bool"))) {
+        if (unowned && vala_take_word(p, CF_STR_LIT("string"))) {
+            check_hash_entry(check);
+        } else if (unowned || integer || vala_take_word(p, CF_STR_LIT("bool"))) {
             if (unowned && !integer)
                 cf_die(vala_line(p), "Vala: --checked-views supports unowned int arrays");
             check_local(check, unowned, integer);
@@ -376,7 +486,9 @@ static void check_statement(ViewCheck *check) {
                 check_call(check, token, false);
             } else {
                 uint16_t local = local_index(check, token);
-                if (vala_take(p, '[')) {
+                if (check->locals[local].kind == VIEW_TABLE) {
+                    check_hash_method(check, local, false);
+                } else if (vala_take(p, '[')) {
                     check_expression(check);
                     vala_expect(p, ']', "']' after the index");
                     vala_expect(p, '=', "'=' after the checked index");

@@ -111,6 +111,96 @@ static bool is_initialized(const uint64_t *facts, uint16_t place) {
     return (facts[place / 64] & (UINT64_C(1) << (place % 64))) != 0;
 }
 
+static bool expand_field_moves(const CfCheckedFunction *fn, CfCheckedFunction *flat,
+                               CfCheckedBlock *blocks, CfCheckedOp **ops, CfCheckedError *error) {
+    const CfCheckedSpan no_span = {0};
+    const CfStr no_place = {0};
+    if (!fn->aggregates || fn->aggregate_count > fn->place_count || !fn->places ||
+        fn->place_count > MAX_LOCALS || !fn->blocks || !fn->block_count ||
+        fn->block_count > CF_CHECKED_MAX_BLOCKS || fn->op_count > MAX_NODES / 2 ||
+        (fn->op_count && !fn->ops))
+        return reject(error, no_span, "invalid aggregate function tables", no_place);
+    uint64_t fields[CF_CHECKED_PLACE_WORDS] = {0};
+    for (uint16_t i = 0; i < fn->aggregate_count; i++) {
+        const CfCheckedAggregate *aggregate = &fn->aggregates[i];
+        uint32_t end = (uint32_t)aggregate->first_field + aggregate->field_count;
+        if (!aggregate->field_count || aggregate->first_field < fn->param_count || end > fn->place_count)
+            return reject(error, no_span, "invalid aggregate field range", aggregate->name);
+        for (uint16_t p = aggregate->first_field; p < end; p++) {
+            CfCheckedType type = fn->places[p].type;
+            if (is_initialized(fields, p) || (!scalar_type(type) && !heap_type(type)))
+                return reject(error, no_span, "aggregate fields must be disjoint value places", fn->places[p].name);
+            initialize_place(fields, p);
+        }
+    }
+
+    uint32_t count = 0, next = 0;
+    for (uint16_t b = 0; b < fn->block_count; b++) {
+        const CfCheckedBlock *block = &fn->blocks[b];
+        if (block->first_op != next || block->op_count > fn->op_count - next)
+            return reject(error, block->term.span, "invalid block operation range", no_place);
+        next += block->op_count;
+        blocks[b] = (CfCheckedBlock){.first_op = count, .term = block->term};
+        for (uint32_t i = block->first_op; i < next; i++) {
+            const CfCheckedOp *op = &fn->ops[i];
+            uint16_t width = 1;
+            if (op->opcode == CF_CHECKED_MOVE_FIELDS) {
+                if (op->dest >= fn->aggregate_count || op->value.source >= fn->aggregate_count ||
+                    op->dest == op->value.source)
+                    return reject(error, op->span, "invalid aggregate move operand", no_place);
+                const CfCheckedAggregate *dest = &fn->aggregates[op->dest];
+                const CfCheckedAggregate *source = &fn->aggregates[op->value.source];
+                width = dest->field_count;
+                if (width != source->field_count)
+                    return reject(error, op->span, "aggregate move requires matching fields", dest->name);
+                for (uint16_t f = 0; f < width; f++)
+                    if (fn->places[dest->first_field + f].type != fn->places[source->first_field + f].type)
+                        return reject(error, op->span, "aggregate move requires matching fields", dest->name);
+            }
+            if (width > MAX_NODES / 2 - count)
+                return reject(error, op->span, "expanded aggregate moves exceed IR capacity", no_place);
+            count += width;
+        }
+        blocks[b].op_count = count - blocks[b].first_op;
+    }
+    if (next != fn->op_count)
+        return reject(error, no_span, "operation table has entries outside blocks", no_place);
+    *ops = count ? malloc(count * sizeof(**ops)) : NULL;
+    if (count && !*ops) return reject(error, no_span, "cannot allocate aggregate operations", no_place);
+    CfCheckedOp *out = *ops;
+    for (uint32_t i = 0; i < fn->op_count; i++) {
+        const CfCheckedOp *op = &fn->ops[i];
+        if (op->opcode != CF_CHECKED_MOVE_FIELDS) {
+            *out++ = *op;
+            continue;
+        }
+        const CfCheckedAggregate *dest = &fn->aggregates[op->dest];
+        const CfCheckedAggregate *source = &fn->aggregates[op->value.source];
+        for (uint16_t f = 0; f < dest->field_count; f++)
+            *out++ = (CfCheckedOp){.span = op->span, .opcode = CF_CHECKED_MOVE,
+                                  .dest = dest->first_field + f, .value.source = source->first_field + f};
+    }
+    *flat = *fn;
+    flat->blocks = blocks;
+    flat->ops = *ops;
+    flat->op_count = count;
+    flat->aggregate_count = 0;
+    return true;
+}
+
+static bool process_aggregate_fields(const CfCheckedFunction *fn, CfCheckedScratch *scratch,
+                                     const CfCheckedDropHook *hook, bool lower, CfCheckedError *error) {
+    /* A whole move is a sequence of ordinary moves between disjoint fields. */
+    CfCheckedFunction flat;
+    CfCheckedBlock blocks[CF_CHECKED_MAX_BLOCKS];
+    CfCheckedOp *ops;
+    if (!expand_field_moves(fn, &flat, blocks, &ops, error)) return false;
+    bool valid = lower ? cf_checked_lower_with_cleanup(&flat, scratch, hook, error) :
+                         cf_checked_verify(&flat, scratch, error);
+    free(ops);
+    return valid;
+}
+
 static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup, BorrowFacts *borrows,
                              CfCheckedError *error) {
     const CfCheckedSpan no_span = {0};
@@ -822,6 +912,7 @@ static __attribute__((noinline)) bool verify_owners(const CfCheckedFunction *fn,
 }
 
 bool cf_checked_verify(const CfCheckedFunction *fn, CfCheckedScratch *scratch, CfCheckedError *error) {
+    if (fn->aggregate_count) return process_aggregate_fields(fn, scratch, NULL, false, error);
     if (fn->drop_count) return verify_owners(fn, scratch, error);
     return verify_function(fn, scratch, NULL, error);
 }
@@ -1251,6 +1342,7 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
 bool cf_checked_lower(const CfCheckedFunction *fn, CfCheckedScratch *scratch, CfCheckedError *error) {
     if (fn->drop_count)
         return reject(error, (CfCheckedSpan){0}, "checked owners require a cleanup hook", (CfStr){0});
+    if (fn->aggregate_count) return process_aggregate_fields(fn, scratch, NULL, true, error);
     return verify_function(fn, scratch, NULL, error) && lower_verified(fn, scratch, NULL, NULL, error);
 }
 
@@ -1259,6 +1351,7 @@ bool cf_checked_lower_with_cleanup(const CfCheckedFunction *fn, CfCheckedScratch
     if (!fn->drop_count) return cf_checked_lower(fn, scratch, error);
     if (!hook || !hook->emit)
         return reject(error, (CfCheckedSpan){0}, "checked owners require a cleanup hook", (CfStr){0});
+    if (fn->aggregate_count) return process_aggregate_fields(fn, scratch, hook, true, error);
     CleanupFacts cleanup;
     return verify_function(fn, scratch, &cleanup, error) && lower_verified(fn, scratch, &cleanup, hook, error);
 }
