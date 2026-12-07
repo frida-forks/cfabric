@@ -41,10 +41,11 @@ void micro_nim_to_c(const char *src, MicroBuf *out) {
     int indent_stack[32] = {0};
     int sp = 0;
 
-    const char *p = src;
-    while (*p) {
-        const char *eol = strchr(p, '\n');
-        size_t linelen = eol ? (size_t)(eol - p) : strlen(p);
+    const char *cursor = src;
+    while (*cursor) {
+        CfStr raw = micro_next_line(&cursor);
+        const char *p = raw.ptr;
+        size_t linelen = raw.len;
         while (linelen > 0 && (p[linelen - 1] == '\r' || isspace((unsigned char)p[linelen - 1]))) linelen--;
         size_t pos = 0;
         while (pos < linelen && (p[pos] == ' ' || p[pos] == '\t')) pos++;
@@ -57,7 +58,6 @@ void micro_nim_to_c(const char *src, MicroBuf *out) {
         lbuf[clen] = '\0';
 
         if (len == 0 || lbuf[0] == '#') {
-            p = eol ? eol + 1 : p + strlen(p);
             continue;
         }
 
@@ -114,7 +114,6 @@ void micro_nim_to_c(const char *src, MicroBuf *out) {
             nim_emit_expr(out, lbuf, clen);
             mb_puts(out, ";\n");
         }
-        p = eol ? eol + 1 : p + strlen(p);
     }
     while (sp > 0) {
         sp--;

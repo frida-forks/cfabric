@@ -1,9 +1,42 @@
 #ifndef MICRO_COMMON_H
 #define MICRO_COMMON_H
 
+#include "cf_str.h"
+#include <ctype.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+
+static inline CfStr micro_next_line(const char **cursor) {
+    const char *start = *cursor;
+    const char *eol = strchr(start, '\n');
+    if (eol) {
+        *cursor = eol + 1;
+        return cf_str_between(start, eol);
+    }
+    CfStr line = cf_str_cstr(start);
+    *cursor = start + line.len;
+    return line;
+}
+
+static inline CfStr micro_next_trimmed_line(const char **cursor) {
+    CfStr line = micro_next_line(cursor);
+    while (line.len && isspace((unsigned char)line.ptr[line.len - 1])) line.len--;
+    while (line.len && isspace((unsigned char)*line.ptr)) {
+        line.ptr++;
+        line.len--;
+    }
+    return line;
+}
+
+static inline bool micro_starts_ci(const char *text, size_t len, const char *prefix) {
+    size_t prefix_len = strlen(prefix);
+    if (len < prefix_len) return false;
+    for (size_t i = 0; i < prefix_len; i++) {
+        if (toupper((unsigned char)text[i]) != toupper((unsigned char)prefix[i])) return false;
+    }
+    return true;
+}
 
 typedef struct {
     char  *data;

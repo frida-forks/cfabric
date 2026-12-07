@@ -10,15 +10,11 @@ void micro_js_to_c(const char *src, MicroBuf *out) {
     mb_emit_prelude(out);
     const char *p = src;
     while (*p) {
-        const char *eol = strchr(p, '\n');
-        size_t linelen = eol ? (size_t)(eol - p) : strlen(p);
-        while (linelen > 0 && (p[linelen - 1] == '\r' || isspace((unsigned char)p[linelen - 1]))) linelen--;
-        size_t pos = 0;
-        while (pos < linelen && isspace((unsigned char)p[pos])) pos++;
-        const char *line = p + pos;
-        size_t len = linelen - pos;
+        CfStr text = micro_next_trimmed_line(&p);
+        const char *line = text.ptr;
+        size_t len = text.len;
 
-        if (len == 0) { p = eol ? eol + 1 : p + strlen(p); continue; }
+        if (len == 0) { continue; }
 
         if (len > 9 && strncmp(line, "function ", 9) == 0) {
             const char *lp = memchr(line + 9, '(', len - 9);
@@ -69,6 +65,5 @@ void micro_js_to_c(const char *src, MicroBuf *out) {
         } else {
             mb_printf(out, "    %.*s\n", (int)len, line);
         }
-        p = eol ? eol + 1 : p + strlen(p);
     }
 }

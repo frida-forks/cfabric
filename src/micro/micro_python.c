@@ -51,10 +51,11 @@ void micro_python_to_c(const char *src, MicroBuf *out) {
     int nlocals = 0;
     int in_func = 0;
 
-    const char *p = src;
-    while (*p) {
-        const char *eol = strchr(p, '\n');
-        size_t linelen = eol ? (size_t)(eol - p) : strlen(p);
+    const char *cursor = src;
+    while (*cursor) {
+        CfStr raw = micro_next_line(&cursor);
+        const char *p = raw.ptr;
+        size_t linelen = raw.len;
         if (linelen > 0 && p[linelen - 1] == '\r') linelen--;
 
         int ind = 0;
@@ -76,7 +77,6 @@ void micro_python_to_c(const char *src, MicroBuf *out) {
         if (code_end > pos) {
             /* Skip decorators like @hw, @pipeline */
             if (p[pos] == '@') {
-                p = eol ? eol + 1 : p + strlen(p);
                 continue;
             }
             while (sp > 0 && ind < indent_stack[sp]) {
@@ -236,7 +236,6 @@ void micro_python_to_c(const char *src, MicroBuf *out) {
                 mb_puts(out, ";\n");
             }
         }
-        p = eol ? eol + 1 : p + strlen(p);
     }
     while (sp > 0) {
         sp--;

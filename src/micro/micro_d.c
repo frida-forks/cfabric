@@ -34,33 +34,31 @@ void micro_d_to_c(const char *src, MicroBuf *out) {
     int in_block_comment = 0;
 
     while (*p) {
-        const char *eol = strchr(p, '\n');
-        size_t raw_len = eol ? (size_t)(eol - p) : strlen(p);
+        CfStr raw = micro_next_line(&p);
         char line[1024];
         size_t llen = 0;
         int in_str = 0;
 
-        for (size_t i = 0; i < raw_len && llen + 1 < sizeof(line); i++) {
+        for (size_t i = 0; i < raw.len && llen + 1 < sizeof(line); i++) {
             if (in_block_comment) {
-                if (p[i] == '*' && i + 1 < raw_len && p[i + 1] == '/') {
+                if (raw.ptr[i] == '*' && i + 1 < raw.len && raw.ptr[i + 1] == '/') {
                     in_block_comment = 0;
                     i++;
                 }
                 continue;
             }
-            if (!in_str && p[i] == '/' && i + 1 < raw_len && p[i + 1] == '/') {
+            if (!in_str && raw.ptr[i] == '/' && i + 1 < raw.len && raw.ptr[i + 1] == '/') {
                 break;
             }
-            if (!in_str && p[i] == '/' && i + 1 < raw_len && p[i + 1] == '*') {
+            if (!in_str && raw.ptr[i] == '/' && i + 1 < raw.len && raw.ptr[i + 1] == '*') {
                 in_block_comment = 1;
                 i++;
                 continue;
             }
-            if (p[i] == '"' && (i == 0 || p[i - 1] != '\\')) in_str = !in_str;
-            line[llen++] = p[i];
+            if (raw.ptr[i] == '"' && (i == 0 || raw.ptr[i - 1] != '\\')) in_str = !in_str;
+            line[llen++] = raw.ptr[i];
         }
         line[llen] = '\0';
-        p = eol ? eol + 1 : p + raw_len;
 
         const char *s = line;
         d_skip_ws(&s);

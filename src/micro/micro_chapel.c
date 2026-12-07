@@ -14,13 +14,9 @@ void micro_chapel_to_c(const char *src, MicroBuf *out) {
 
     const char *p = src;
     while (*p) {
-        const char *eol = strchr(p, '\n');
-        size_t linelen = eol ? (size_t)(eol - p) : strlen(p);
-        while (linelen > 0 && (p[linelen - 1] == '\r' || isspace((unsigned char)p[linelen - 1]))) linelen--;
-        size_t pos = 0;
-        while (pos < linelen && isspace((unsigned char)p[pos])) pos++;
-        const char *line = p + pos;
-        size_t len = linelen - pos;
+        CfStr text = micro_next_trimmed_line(&p);
+        const char *line = text.ptr;
+        size_t len = text.len;
 
         char lbuf[1024];
         size_t clen = len < sizeof(lbuf) - 1 ? len : sizeof(lbuf) - 1;
@@ -28,7 +24,6 @@ void micro_chapel_to_c(const char *src, MicroBuf *out) {
         lbuf[clen] = '\0';
 
         if (len == 0 || strncmp(lbuf, "//", 2) == 0) {
-            p = eol ? eol + 1 : p + strlen(p);
             continue;
         }
         if (strncmp(lbuf, "proc main()", 11) == 0) {
@@ -64,7 +59,6 @@ void micro_chapel_to_c(const char *src, MicroBuf *out) {
         } else {
             mb_printf(out, "%s\n", lbuf);
         }
-        p = eol ? eol + 1 : p + strlen(p);
     }
     if (!has_main) mb_puts(out, "    return 0;\n}\n");
 }

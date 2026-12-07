@@ -19,16 +19,11 @@ void micro_php_to_c(const char *src, MicroBuf *out) {
     int nlocals = 0;
     const char *p = src;
     while (*p) {
-        const char *eol = strchr(p, '\n');
-        size_t linelen = eol ? (size_t)(eol - p) : strlen(p);
-        while (linelen > 0 && (p[linelen - 1] == '\r' || isspace((unsigned char)p[linelen - 1]))) linelen--;
-        size_t pos = 0;
-        while (pos < linelen && isspace((unsigned char)p[pos])) pos++;
-        const char *line = p + pos;
-        size_t len = linelen - pos;
+        CfStr text = micro_next_trimmed_line(&p);
+        const char *line = text.ptr;
+        size_t len = text.len;
 
         if (len == 0 || strncmp(line, "<?php", 5) == 0 || strncmp(line, "?>", 2) == 0) {
-            p = eol ? eol + 1 : p + strlen(p);
             continue;
         }
         if (len > 9 && strncmp(line, "function ", 9) == 0) {
@@ -96,6 +91,5 @@ void micro_php_to_c(const char *src, MicroBuf *out) {
             php_emit_expr(out, line, len);
             mb_puts(out, "\n");
         }
-        p = eol ? eol + 1 : p + strlen(p);
     }
 }

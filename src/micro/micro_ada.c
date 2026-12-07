@@ -97,19 +97,17 @@ void micro_ada_to_c(const char *src, MicroBuf *out) {
     const char *p = src;
 
     while (*p) {
-        const char *eol = strchr(p, '\n');
-        size_t raw_len = eol ? (size_t)(eol - p) : strlen(p);
+        CfStr raw = micro_next_line(&p);
         char line[1024];
         size_t llen = 0;
         int in_str = 0;
 
-        for (size_t i = 0; i < raw_len && llen + 1 < sizeof(line); i++) {
-            if (!in_str && p[i] == '-' && i + 1 < raw_len && p[i + 1] == '-') break;
-            if (p[i] == '"' && (i == 0 || p[i - 1] != '\\')) in_str = !in_str;
-            line[llen++] = p[i];
+        for (size_t i = 0; i < raw.len && llen + 1 < sizeof(line); i++) {
+            if (!in_str && raw.ptr[i] == '-' && i + 1 < raw.len && raw.ptr[i + 1] == '-') break;
+            if (raw.ptr[i] == '"' && (i == 0 || raw.ptr[i - 1] != '\\')) in_str = !in_str;
+            line[llen++] = raw.ptr[i];
         }
         line[llen] = '\0';
-        p = eol ? eol + 1 : p + raw_len;
 
         const char *s = line;
         ada_skip_ws(&s);
