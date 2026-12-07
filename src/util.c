@@ -12,6 +12,18 @@ void cf_write_zeros(FILE *out, uint64_t count) {
     }
 }
 
+bool cf_write_file(const char *path, const void *data, size_t size) {
+    FILE *out = fopen(path, "wb");
+    if (!out) return false;
+    if (size && (fwrite(data, 1, size, out) != size || ferror(out))) {
+        int error = errno;
+        fclose(out);
+        errno = error;
+        return false;
+    }
+    return fclose(out) == 0;
+}
+
 bool cf_wait_child(pid_t pid) {
     int status;
     pid_t waited;

@@ -1,7 +1,9 @@
 #include "binopt.h"
 #include "arm64_dec.h"
 #include "../arch/cf_macho.h"
+#include "util.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -163,14 +165,11 @@ int cf_binopt_file(const char *in_path, const char *out_path,
     cf_binopt_arm64_buf((uint32_t *)(buf + text_off), (size_t)(text_size / 4), &stats);
     if (out_stats) *out_stats = stats;
 
-    FILE *out = fopen(out_path, "wb");
-    if (!out) {
-        fprintf(stderr, "binopt: cannot write '%s'\n", out_path);
+    if (!cf_write_file(out_path, buf, (size_t)fsize)) {
+        fprintf(stderr, "binopt: cannot write '%s': %s\n", out_path, strerror(errno));
         free(buf);
         return 1;
     }
-    fwrite(buf, 1, (size_t)fsize, out);
-    fclose(out);
     free(buf);
 
     chmod(out_path, 0755);

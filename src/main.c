@@ -25,6 +25,7 @@ static CfLanguage input_language(const char *path) {
 }
 #include "cfabric.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,7 +39,6 @@ static CfLanguage input_language(const char *path) {
 
 #if defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__))
 #define CF_HOSTED_ARM64 1
-#include <errno.h>
 #include <limits.h>
 #include <spawn.h>
 
@@ -1407,14 +1407,12 @@ int main(int argc, char **argv) {
         if (g_cf.cli_flags & CLI_GPU_PERSIST) cf_gpu_emit_persistent();
         const char *text = cf_gpu_source();
         size_t len = cf_gpu_source_len();
-        FILE *fp = stdout;
         if (out_path) {
-            fp = fopen(out_path, "w");
-            if (!fp) cf_die(0, "cannot create GPU source file '%s'", out_path);
+            if (!cf_write_file(out_path, text, len))
+                cf_die(0, "cannot write GPU source file '%s': %s", out_path, strerror(errno));
+        } else if (!(g_cf.cli_flags & CLI_GPU_RUN) && len && fwrite(text, 1, len, stdout) != len) {
+            cf_die(0, "short write of GPU source");
         }
-        if ((out_path || !(g_cf.cli_flags & CLI_GPU_RUN)) && len &&
-            fwrite(text, 1, len, fp) != len) cf_die(0, "short write of GPU source");
-        if (out_path) fclose(fp);
         if (g_cf.cli_flags & CLI_GPU_RUN) {
             if (cf_gpu_launch(text, gpu_args, 256,
                               g_cf.target_arch != ARCH_METAL && g_cf.data_used ? g_cf.data_arena : NULL,
@@ -1449,11 +1447,8 @@ int main(int argc, char **argv) {
     /* Mode 2: WebAssembly module emission */
     if (g_cf.target_arch == ARCH_WASM) {
         if (!out_path) cf_die(0, "--wasm requires -o <output.wasm>");
-        FILE *fp = fopen(out_path, "wb");
-        if (!fp) cf_die(0, "cannot create '%s'", out_path);
-        if (g_cf.jit_len && fwrite(g_cf.jit_buf, 1, g_cf.jit_len, fp) != g_cf.jit_len)
-            cf_die(0, "short write to '%s'", out_path);
-        fclose(fp);
+        if (!cf_write_file(out_path, g_cf.jit_buf, g_cf.jit_len))
+            cf_die(0, "cannot write '%s': %s", out_path, strerror(errno));
         if (g_cf.cli_flags & CLI_DUMP_STATS) {
             fprintf(stderr, "[CFabric WASM] compile=%.1f us | module=%u B | out=%s\n",
                     (double)g_cf.compile_ns / 1000.0, g_cf.jit_len, out_path);
@@ -1465,10 +1460,8 @@ int main(int argc, char **argv) {
     if (g_cf.cli_flags & CLI_BARE_METAL) {
         if (!out_path) cf_die(0, "--bare-metal requires -o <output_path>");
         if (g_cf.target_arch == ARCH_ARM64) {
-            FILE *fp = fopen(out_path, "wb");
-            if (!fp) cf_die(0, "cannot create '%s'", out_path);
-            fwrite(g_cf.jit_buf, 1, g_cf.jit_len, fp);
-            fclose(fp);
+            if (!cf_write_file(out_path, g_cf.jit_buf, g_cf.jit_len))
+                cf_die(0, "cannot write '%s': %s", out_path, strerror(errno));
         } else if (g_cf.target_arch == ARCH_RV64) {
             if (g_cf.main_core_id < 0) cf_die(0, "--bare-metal requires main() or kmain()");
             uint32_t init_off = (g_cf.init_core_id >= 0) ? g_cf.cores[g_cf.init_core_id].jit_offset : 0u;
