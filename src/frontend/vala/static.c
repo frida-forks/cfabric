@@ -25,7 +25,7 @@ static void initialize_namespace_value(VParser *p, VType type, uint32_t offset) 
         vala_expect(p, '}', "'}' after namespace struct initializer");
         return;
     }
-    if (vala_owns_storage(p, type))
+    if (type.array || vala_owns_storage(p, type))
         cf_die(vala_line(p), "Vala: owned namespace fields must be initialized inside a function");
     vala_initialize_global(offset, vala_constant_expression(p, type));
 }
@@ -40,7 +40,8 @@ void vala_prepare_global_fields(VParser *p) {
         if (vala_find_constant(p, p->space, V_NO_RECORD, field->name) ||
             vala_function(p, V_NO_RECORD, p->space, field->name, false))
             cf_die(vala_line(p), "Vala: duplicate namespace declaration '%.*s'", CF_STR_FMT(field->name));
-        field->global_offset = vala_global_storage(p, "namespace_field", vala_size(p, field->type), field->initializer != 0);
+        uint32_t size = vala_field_size(p, field->type);
+        field->global_offset = vala_global_storage(p, "namespace_field", size, field->initializer != 0);
         GlobalVar *global = &g_cf.globals[g_cf.global_count - 1];
         global->runtime_state = false;
         global->is_static = field->private;
@@ -85,7 +86,7 @@ void vala_prepare_static_fields(VParser *p) {
             field->managed_string = vala_owns_string(field->type);
             p->pos = field->initializer;
             bool constant = field->initializer && static_constant(p, field);
-            field->global_offset = vala_global_storage(p, "static_field", vala_size(p, field->type), constant);
+            field->global_offset = vala_global_storage(p, "static_field", vala_field_size(p, field->type), constant);
             g_cf.globals[g_cf.global_count - 1].runtime_state = false;
             if (constant) {
                 vala_initialize_global(field->global_offset, vala_constant_expression(p, field->type));
@@ -130,7 +131,7 @@ void vala_initialize_static_fields(VParser *p, uint16_t id) {
         const VField *field = &p->unit->fields[record->first_field + i];
         if (!field->static_member || !field->initializer) continue;
         p->pos = field->initializer;
-        VExpr value = vala_expected_expr(p, field->type);
+        VExpr value = vala_initializer(p, field->type);
         vala_expect(p, ';', "';' after static initializer");
         vala_assign(p, vala_field_storage(p, field, V_NONE), value, false);
     }

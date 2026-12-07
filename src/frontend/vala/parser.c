@@ -1121,7 +1121,7 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
     }
     if (implemented_interface || (mods & (MOD_INLINE | MOD_ASYNC))) cf_die(vala_line(p), "Vala: expected a method");
     bool is_static = (mods & MOD_STATIC) != 0;
-    if (record->foreign || (mods & MOD_EXTERN) || type.array || vala_types_equal(type, VT(TY_VOID)) ||
+    if (record->foreign || (mods & MOD_EXTERN) || vala_types_equal(type, VT(TY_VOID)) ||
         (is_static && !record->is_class))
         cf_die(vala_line(p), "Vala: unsupported field type or storage");
     if (record->compact && !record->opaque && !is_static && !(mods & (MOD_PUBLIC | MOD_INTERNAL)))
@@ -1627,7 +1627,7 @@ static void define_nested_records(VParser *p) {
 
 static void declare_global_field(VParser *p, VType type, CfStr name, uint16_t mods, VAttributes attr) {
     if (p->binding_source || (mods & ~(MOD_ACCESS | MOD_STATIC)) || (mods & MOD_PROTECTED) ||
-        type.array || vala_types_equal(type, VT(TY_VOID)))
+        vala_types_equal(type, VT(TY_VOID)))
         cf_die(vala_line(p), "Vala: unsupported namespace field type or modifier");
     check_type_access(p, type, mods, V_ACCESS_INTERNAL, V_NO_RECORD, "field");
     VField field = {.name = name, .type = type, .record = V_NO_RECORD, .storage = true,
@@ -1888,14 +1888,14 @@ static void layout(VParser *p, VRecord *record) {
                                  (field->private || field->property);
         if (vala_is_struct(p, field->type))
             layout(p, &p->unit->records[field->type.base - TY_STRUCT_BASE]);
-        if (!record->is_class) record->managed_fields |= vala_owns_storage(p, field->type);
+        if (!record->is_class) record->managed_fields |= vala_owns_field(p, field->type);
         uint32_t align = vala_align(p, field->type);
         uint64_t *field_size = field->class_member ? &class_private_size :
                                field->private_storage ? &private_size : &size;
         if (field_size == &size && align > alignment) alignment = align;
         *field_size = (*field_size + align - 1) & ~((uint64_t)align - 1);
         field->offset = (uint32_t)*field_size;
-        *field_size += vala_size(p, field->type);
+        *field_size += vala_field_size(p, field->type);
         if (*field_size > INT32_MAX - 16u) cf_die(vala_line(p), "Vala: record too large");
     }
     if (record->gobject || record->fundamental) {
@@ -1938,7 +1938,7 @@ void vala_initialize_fields(VParser *p, uint16_t record_id, uint16_t address) {
         p->space = record->space;
         p->self = address;
         p->class_context = false;
-        VExpr value = vala_expected_expr(p, field->type);
+        VExpr value = vala_initializer(p, field->type);
         vala_expect(p, ';', "';' after field initializer");
         vala_assign(p, vala_field_storage(p, field, address), value, true);
         p->record = current;
@@ -2018,6 +2018,11 @@ static VExpr array_initializer(VParser *p, VType type) {
     p->temporaries = temporary.parent;
     vala_expect(p, '}', "'}' after array initializer");
     return array;
+}
+
+VExpr vala_initializer(VParser *p, VType type) {
+    if (type.array && vala_take(p, '{')) return array_initializer(p, type);
+    return vala_expected_expr(p, type);
 }
 
 /* Keep ordinary locals in the IR's scalar slots. A lightweight address-taken
@@ -2115,8 +2120,7 @@ static bool declaration(VParser *p) {
         VExpr init = {0};
         if (initialized) {
             p->yield_at = p->pos;
-            init = declared.array && vala_take(p, '{') ? array_initializer(p, declared) :
-                   vala_expected_expr(p, declared);
+            init = vala_initializer(p, declared);
         }
         VType type = inferred ? init.type : declared;
         if (inferred) type.unowned = false;
@@ -3046,8 +3050,7 @@ static bool statement_inner(VParser *p) {
         if (p->inside_finally) cf_die(vala_line(p), "Vala: jump out of finally block is not permitted");
         VType type = p->function->result;
         p->yield_at = p->pos;
-        VExpr value = type.array && vala_take(p, '{') ? array_initializer(p, type) :
-                      vala_kind(p) == ';' ? vala_value(VT(TY_VOID), V_NONE) : vala_expected_expr(p, type);
+        VExpr value = vala_kind(p) == ';' ? vala_value(VT(TY_VOID), V_NONE) : vala_initializer(p, type);
         vala_expect(p, ';', "';' after return");
         emit_return(p, value);
         return false;

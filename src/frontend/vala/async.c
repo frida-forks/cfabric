@@ -105,7 +105,7 @@ VExpr vala_async_parameter(VParser *p, VType type) {
     (void)vala_async_local(p, VT(TY_I32));
     value.type = type;
     value.managed_array = !type.unowned;
-    value.frame_array = true;
+    value.inline_array_length = true;
     return value;
 }
 

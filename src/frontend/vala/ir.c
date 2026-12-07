@@ -63,6 +63,10 @@ bool vala_owns_storage(VParser *p, VType type) {
            (vala_is_struct(p, type) && p->unit->records[type.base - TY_STRUCT_BASE].managed_fields);
 }
 
+bool vala_owns_field(VParser *p, VType type) {
+    return (type.array && !type.unowned) || vala_owns_storage(p, type);
+}
+
 bool vala_can_retain_class(VParser *p, VType type) {
     if (!vala_is_compact(p, type)) return true;
     const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
@@ -119,6 +123,10 @@ uint32_t vala_size(VParser *p, VType type) {
     if (vala_is_struct(p, type)) return p->unit->records[type.base - TY_STRUCT_BASE].size;
     if (vala_delegate_has_target(p, type)) return 2 * cf_ptr_size();
     return cf_type_size(vala_abi_type(type));
+}
+
+uint32_t vala_field_size(VParser *p, VType type) {
+    return type.array ? 2 * cf_ptr_size() : vala_size(p, type);
 }
 
 uint32_t vala_align(VParser *p, VType type) {
@@ -244,7 +252,7 @@ VExpr vala_rvalue(VParser *p, VExpr value) {
         if (!vala_is_struct(p, value.type)) {
             if (vala_delegate_has_target(p, value.type))
                 value.length = vala_load_pointer(p, value.wire, value.offset + cf_ptr_size());
-            if (value.frame_array)
+            if (value.inline_array_length)
                 value.length = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_I32, value.wire,
                                          V_NONE, V_NONE, value.offset + cf_ptr_size());
             value.wire = vala_node(p, OP_MEM_LD, flags | FLAG_PURE, mem_kind(value.type),
@@ -399,8 +407,13 @@ VExpr vala_field_storage(VParser *p, const VField *field, uint16_t receiver) {
         if (field->private_storage) receiver = vala_native_field_address(p, record, receiver);
         else if (record->gobject && !record->foreign) receiver = vala_gobject_instance_address(p, record, receiver);
     }
-    return (VExpr){.type = field->type, .place = V_MEMORY, .wire = receiver,
-                   .length = V_NONE, .offset = (int32_t)field->offset, .managed_string = field->managed_string};
+    return vala_field_place(field, receiver);
+}
+
+VExpr vala_field_place(const VField *field, uint16_t address) {
+    return (VExpr){.type = field->type, .place = V_MEMORY, .wire = address,
+                   .length = V_NONE, .offset = (int32_t)field->offset, .managed_string = field->managed_string,
+                   .inline_array_length = field->type.array, .managed_array = field->type.array && !field->type.unowned};
 }
 
 VExpr vala_member(VParser *p, const VField *field, uint16_t receiver) {
@@ -476,7 +489,9 @@ static void copy_record_fields(VParser *p, const VRecord *record, uint16_t desti
             uint8_t flags = vala_flags(field->type);
             uint16_t zero = flags ? vala_node(p, OP_CONST, FLAG_PURE | flags, 0, V_NONE, V_NONE,
                                               V_NONE, cf_add_const(0)) : vala_int(p, 0);
-            vala_assign(p, target, vala_value(field->type, zero), true);
+            VExpr value = vala_value(field->type, zero);
+            if (field->type.array) value.length = zero;
+            vala_assign(p, target, value, true);
         }
     }
 }
@@ -558,7 +573,7 @@ void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
         if (delegate)
             vala_store_pointer(p, target.wire, target.offset + cf_ptr_size(),
                                source.length == V_NONE ? vala_int(p, 0) : source.length);
-        if (target.frame_array)
+        if (target.inline_array_length)
             vala_node(p, OP_MEM_ST, 0, MEM_I32, target.wire, V_NONE, source.length,
                       target.offset + cf_ptr_size());
     }
@@ -1431,7 +1446,8 @@ static void copy_array(VParser *p, VExpr destination, VExpr source) {
 }
 
 VExpr vala_append_array(VParser *p, VExpr target, VExpr element) {
-    if (!target.managed_array || target.place != V_SLOT || target.read_only)
+    if (!target.managed_array || target.read_only ||
+        (target.place != V_SLOT && !(target.place == V_MEMORY && target.inline_array_length)))
         cf_die(vala_line(p), "Vala: array append requires an owning array variable");
     VType type = vala_array_element(target.type);
     element = vala_convert(p, element, type, false);
@@ -1710,7 +1726,7 @@ void vala_cleanup_fields(VParser *p, uint16_t record_id, uint16_t address) {
         if (field->locked && (record->gobject || record->fundamental))
             vala_mutex_call(p, vala_field_mutex(p, field, address), "g_rec_mutex_clear");
         if (!field->storage) continue;
-        if (!vala_owns_storage(p, field->type)) continue;
+        if (!vala_owns_field(p, field->type)) continue;
         VExpr value = vala_field_storage(p, field, address);
         value.owned_reference = true;
         vala_discard(p, value);

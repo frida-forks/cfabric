@@ -351,8 +351,7 @@ uint16_t vala_native_field_address(VParser *p, const VRecord *record, uint16_t r
 VExpr vala_class_storage(VParser *p, const VField *field, uint16_t klass) {
     VExpr type = vala_typeof(p, VT(TY_STRUCT_BASE + field->record));
     VExpr data = native(p, "g_type_class_get_private", VP(TY_VOID), (VExpr[]){pointer(klass), type}, 2);
-    return (VExpr){.type = field->type, .place = V_MEMORY, .wire = data.wire, .length = V_NONE,
-                   .offset = (int32_t)field->offset, .managed_string = field->managed_string};
+    return vala_field_place(field, data.wire);
 }
 
 VExpr vala_class_ref(VParser *p, uint16_t record) {
@@ -563,7 +562,7 @@ static void emit_base_init(VParser *p, const VRecord *record) {
         /* GLib copies the parent's class storage before calling base_init. */
         for (uint32_t i = 0; i < record->field_count; i++) {
             const VField *field = &p->unit->fields[record->first_field + i];
-            if (!field->class_member || !field->storage || !vala_owns_storage(p, field->type)) continue;
+            if (!field->class_member || !field->storage || !vala_owns_field(p, field->type)) continue;
             VExpr storage = vala_class_storage(p, field, klass);
             vala_assign(p, storage, vala_own(p, storage), true);
         }
@@ -585,7 +584,7 @@ static void initialize_class_fields(VParser *p, uint16_t id, uint16_t klass) {
         const VField *field = &p->unit->fields[record->first_field + i];
         if (!field->class_member || !field->initializer) continue;
         context.pos = field->initializer;
-        VExpr value = vala_expected_expr(&context, field->type);
+        VExpr value = vala_initializer(&context, field->type);
         vala_expect(&context, ';', "';' after class field initializer");
         vala_assign(&context, vala_class_storage(&context, field, klass), value, false);
     }

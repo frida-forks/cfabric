@@ -369,7 +369,7 @@ typedef struct {
     bool managed_string;  /* owning string storage or a borrow from it */
     bool temporary_record, read_only, constant, boxed;
     bool subscript_owner, subscript_key_owner;
-    bool stack_array, managed_array, frame_array;
+    bool stack_array, managed_array, inline_array_length;
     bool property, base_receiver, class_receiver, assignment_out, never_returns;
 } VExpr;
 
@@ -504,6 +504,7 @@ VFunction *vala_specialize(VParser *p, CfStr space, CfStr name);
 VExpr vala_expr(VParser *p);
 uint16_t vala_equal(VParser *p, VExpr a, VExpr b);
 VExpr vala_expected_expr(VParser *p, VType type);
+VExpr vala_initializer(VParser *p, VType type);
 bool vala_lambda_start(const VParser *p);
 VExpr vala_lambda(VParser *p, VType type);
 VExpr vala_delegate_function(VParser *p, VFunction *function, VType type, VExpr receiver);
@@ -711,6 +712,9 @@ uint16_t vala_stack(VParser *p, uint32_t size, uint32_t alignment);
 VExpr vala_member(VParser *p, const VField *field, uint16_t receiver);
 VExpr vala_class_property(const VField *field, uint16_t klass);
 VExpr vala_field_storage(VParser *p, const VField *field, uint16_t receiver);
+VExpr vala_field_place(const VField *field, uint16_t address);
+uint32_t vala_field_size(VParser *p, VType type);
+bool vala_owns_field(VParser *p, VType type);
 uint16_t vala_field_mutex(VParser *p, const VField *field, uint16_t receiver);
 void vala_mutex_call(VParser *p, uint16_t mutex, const char *symbol);
 void vala_initialize_global(uint32_t offset, VConstant constant);

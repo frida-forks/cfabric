@@ -4073,6 +4073,81 @@ def test_boxed_value_arrays(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_array_fields(directory, hosted):
+    declarations = fixture(directory, "array_field_declarations.vala", """
+        namespace SharedFields { public int[] common; }
+    """)
+    source = fixture(directory, "array_fields.vala", """
+        class ItemOwner {
+            public static int closed;
+            ~ItemOwner () { closed++; }
+        }
+        class ArrayOwner {
+            public static string[] labels = {"outer", "inner"};
+            public int[] values = {20, 22};
+            public ItemOwner[] items = {new ItemOwner ()};
+            #if GOBJECT
+            protected class int[] shared = {10, 11};
+            public int class_value () { return shared[0]; }
+            #endif
+        }
+        #if GOBJECT
+        class DerivedOwner : ArrayOwner {
+            class construct { shared[0] = 100; }
+        }
+        #endif
+        struct PacketData {
+            public string[] words;
+            public PacketData () {
+                string[] input = {"first", "second"};
+                words = input;
+            }
+        }
+        int main () {
+            {
+                var owner = new ArrayOwner ();
+                SharedFields.common = owner.values;
+                owner.values += 3;
+                owner.items += new ItemOwner ();
+                if (owner.values.length != 3 || owner.items.length != 2 || ArrayOwner.labels[1] != "inner" ||
+                    SharedFields.common.length != 2 || ItemOwner.closed != 0) return 1;
+                #if GOBJECT
+                var derived = new DerivedOwner ();
+                if (derived.class_value () != 100) return 2;
+                #if !REFERENCE_COMPILER
+                if (owner.class_value () != 10) return 2;
+                #endif
+                #endif
+            }
+            #if GOBJECT
+            if (ItemOwner.closed != 3) return 3;
+            #else
+            if (ItemOwner.closed != 2) return 3;
+            #endif
+            var item = PacketData ();
+            var copy = item;
+            item.words[0] = "changed";
+            item.words += "third";
+            int[] detached = new ArrayOwner ().values;
+            if (copy.words[0] != "first" || item.words.length != 3 || detached[1] != 22) return 4;
+            return SharedFields.common[0] + SharedFields.common[1];
+        }
+    """)
+    env = {**os.environ, "G_DEBUG": "fatal-warnings", "MallocScribble": "1", "MALLOC_PERTURB_": "173"}
+    for profile in ("gobject", "posix"):
+        expect(run(CFABRIC, f"--profile={profile}", source, declarations, env=env), code=42)
+        if hosted:
+            executable = directory / f"array_fields_{profile}"
+            expect(run(CFABRIC, f"--profile={profile}", "-o", executable, source, declarations))
+            expect(run(executable, env=env), code=42)
+    valac = shutil.which("valac")
+    if valac:
+        executable = directory / "reference_array_fields"
+        expect(run(valac, "-D", "REFERENCE_COMPILER", "--directory", directory, "-o", executable,
+                   source, declarations, cwd=directory))
+        expect(run(executable, env=env), code=42)
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     disabled = enabled.returncode and "disabled at build time" in enabled.stderr
@@ -4114,6 +4189,7 @@ def main():
         test_owned_object_arrays(directory, hosted)
         test_owned_record_arrays(directory, hosted)
         test_boxed_value_arrays(directory, hosted)
+        test_array_fields(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"

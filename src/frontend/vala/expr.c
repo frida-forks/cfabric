@@ -460,7 +460,7 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         if (vala_is_struct(p, value.type) && !vala_is_struct(p, type))
             cf_die(vala_line(p), "Vala: bind the instance before accessing this struct field");
         value = vala_rvalue(p, value);
-        if (vala_is_struct(p, value.type) || vala_owns_storage(p, value.type))
+        if (value.type.array || vala_is_struct(p, value.type) || vala_owns_storage(p, value.type))
             value = vala_own(p, value);
         vala_discard(p, receiver);
     }
