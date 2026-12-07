@@ -1513,6 +1513,64 @@ def test_assertions(directory, hosted):
     assert invalid.returncode == 1 and "condition must be bool" in invalid.stderr, invalid.stderr
 
 
+def test_namespace_fields(directory, hosted):
+    declarations = fixture(directory, "namespace_fields.vala", """
+        int file_counter = 18;
+        namespace Shared {
+            public struct DataPair {
+                public int value;
+                public unowned string name;
+            }
+            public DataPair numbers = { 19, "hello" };
+            public string? saved;
+            private int hidden = 1;
+            public int finish (int value) { return value + hidden + file_counter; }
+        }
+    """)
+    consumer = fixture(directory, "namespace_consumer.vala", """
+        using Shared;
+        void increase (ref int value) { value++; }
+        int main () {
+            saved = "old";
+            Shared.saved = numbers.name;
+            increase (ref Shared.numbers.value);
+            file_counter++;
+            return saved == "hello" && Shared.hidden == 1 ? finish (numbers.value + 2) : 1;
+        }
+    """)
+    args = (CFABRIC, "--profile=posix")
+    for sources in ((declarations, consumer), (consumer, declarations)):
+        expect(run(*args, *sources), code=42)
+    if hosted:
+        executable = directory / "namespace_exe"
+        expect(run(*args, "-o", executable, consumer, declarations))
+        expect(run(executable), code=42)
+        valac = shutil.which("valac")
+        if valac:
+            expect(run(valac, "--profile=posix", "-o", executable, consumer, declarations, cwd=directory))
+            expect(run(executable), code=42)
+        bridge = fixture(directory, "namespace_fields.c", """
+            extern int file_counter;
+            int advance_counter(void) { return ++file_counter; }
+        """)
+        native = fixture(directory, "namespace_native.vala", """
+            extern int advance_counter ();
+            int file_counter = 41;
+            int main () { advance_counter (); return file_counter; }
+        """)
+        obj = directory / "namespace_fields.o"
+        expect(run("cc", "-c", "-o", obj, bridge))
+        expect(run(*args, "-o", executable, native, obj))
+        expect(run(executable), code=42)
+    for code, diagnostic in (
+        ("int make () { return 1; } int n = make ();", "expected a constant expression"),
+        ('string value = "text";', "owned namespace fields"),
+        ("int value; int value () { return 1; }", "duplicate namespace declaration"),
+    ):
+        rejected = run(*args, "--lang=vala", "--emit-only", "-e", code)
+        assert rejected.returncode == 1 and diagnostic in rejected.stderr, rejected.stderr
+
+
 def test_source_semantics(directory, hosted):
     helper = fixture(directory, "shared_helper.vala", """
         namespace Fixture.Math {
@@ -3210,6 +3268,7 @@ def main():
         directory = Path(tmp)
         hosted = platform.machine() in ("arm64", "aarch64")
         test_source_semantics(directory, hosted)
+        test_namespace_fields(directory, hosted)
         test_assertions(directory, hosted)
         test_errors(directory, hosted)
         test_imported_dispatch(directory, hosted)

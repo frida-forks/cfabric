@@ -40,6 +40,11 @@ after the call completes. Class members without a visibility modifier are
 private by default. Calls through a virtual method use the visibility of
 its original declaration.
 
+Mutable fields can be declared at file or namespace scope. Use a constant
+initializer or assign to the field from a function. Owned references start
+out null and acquire ownership on assignment. Struct fields also accept
+constant brace initializers.
+
 ## Constants
 
 Declare numeric, boolean, and string constants with `const` inside a function,

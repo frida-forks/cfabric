@@ -130,6 +130,14 @@ VField *vala_static_field(VParser *p, uint16_t record, CfStr name) {
     return field && field->static_member ? field : NULL;
 }
 
+const VField *vala_global_field(VParser *p, CfStr space, CfStr name) {
+    for (size_t i = 0; i < p->unit->global_field_count; i++) {
+        const VGlobalField *global = &p->unit->global_fields[i];
+        if (cf_str_eq(global->space, space) && cf_str_eq(global->field.name, name)) return &global->field;
+    }
+    return NULL;
+}
+
 VField *vala_class_field(VParser *p, uint16_t record, CfStr name) {
     while (record != V_NO_RECORD) {
         VField *field = local_field(p, record, name);
@@ -1555,6 +1563,29 @@ static void define_nested_records(VParser *p) {
     p->binding_source = false;
 }
 
+static void declare_global_field(VParser *p, VType type, CfStr name, uint16_t mods, VAttributes attr) {
+    if (p->binding_source || (mods & ~(MOD_ACCESS | MOD_STATIC)) || (mods & MOD_PROTECTED) ||
+        type.array || vala_types_equal(type, VT(TY_VOID)))
+        cf_die(vala_line(p), "Vala: unsupported namespace field type or modifier");
+    check_type_access(p, type, mods, V_ACCESS_INTERNAL, V_NO_RECORD, "field");
+    VField field = {.name = name, .type = type, .record = V_NO_RECORD, .storage = true,
+                    .static_member = true, .managed_string = vala_owns_string(type),
+                    .private = (mods & (MOD_PRIVATE | MOD_STATIC)) != 0};
+    if (vala_take(p, '=')) {
+        field.initializer = p->pos;
+        skip_initializer(p);
+        field.initializer_end = p->pos;
+    }
+    vala_expect(p, ';', "';' after namespace field");
+    if (vala_global_field(p, p->space, name))
+        cf_die(vala_line(p), "Vala: duplicate namespace field '%.*s'", CF_STR_FMT(name));
+    VUnit *u = p->unit;
+    u->global_fields = vala_grow(u->global_fields, &u->global_field_capacity,
+                                 sizeof(*u->global_fields), u->global_field_count + 1);
+    u->global_fields[u->global_field_count++] =
+        (VGlobalField){.field = field, .space = p->space, .c_name = attr.cname};
+}
+
 static void declarations(VParser *p, bool predeclare) {
     uint32_t first = p->pos;
     size_t first_import = p->unit->import_count;
@@ -1619,7 +1650,8 @@ static void declarations(VParser *p, bool predeclare) {
         } else if (!generic_declaration(p, mods)) {
             VType result = vala_type(p, true);
             CfStr name = vala_name(p);
-            define_function(p, name, result, mods, false, attr, 0);
+            if (vala_kind(p) == '(') define_function(p, name, result, mods, false, attr, 0);
+            else declare_global_field(p, result, name, mods, attr);
         }
     }
     if (predeclare) {
@@ -3663,7 +3695,8 @@ static void compile_sources(const char *source, const char *const *paths, int co
     int64_t start = cf_now_ns();
     cf_reset_ir();
     g_cf.str_used = 0;
-    unit.param_count = unit.field_count = unit.function_count = unit.record_count = unit.import_count = 0;
+    unit.param_count = unit.field_count = unit.global_field_count = 0;
+    unit.function_count = unit.record_count = unit.import_count = 0;
     unit.interface_count = 0;
     unit.constant_count = 0;
     unit.error_count = unit.saved_local_count = 0;
@@ -3752,6 +3785,7 @@ static void compile_sources(const char *source, const char *const *paths, int co
     vala_prepare_native_slots(&p);
     check_implicit_constructors(&p);
     for (size_t i = 0; i < unit.constant_count; i++) vala_evaluate_constant(&p, &unit.constants[i]);
+    vala_prepare_global_fields(&p);
     vala_prepare_static_fields(&p);
     prepare_defaults(&p);
     vala_prepare_gtypes(&p);

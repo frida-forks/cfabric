@@ -27,6 +27,9 @@ appears in [Remaining work](#remaining-work).
   locals, constants, namespaces, multiline strings and templates, default
   arguments, enums and flags, common control flow, and specialization of
   top-level generic functions with explicit type arguments.
+- [x] **Mutable namespace fields.** Source units share top-level and
+  namespace fields. Scalar and struct fields support constant initializers,
+  and owning references can be assigned at runtime.
 - [x] **Source contracts.** Functions, constructors, and virtual or abstract
   methods support `requires` and `ensures`. The compiler diagnoses provable
   violations and emits runtime checks for contracts it cannot resolve
@@ -103,14 +106,14 @@ appears in [Remaining work](#remaining-work).
 
 | Area | Work needed for parity |
 | --- | --- |
-| Source syntax and declarations | Add top-level mutable fields and main blocks, class-bound methods and properties, and custom indexing and membership through `get`, `set`, and `contains`. Cover extern contracts and remaining acceptance, visibility, and diagnostic differences exposed by the upstream suite. |
+| Source syntax and declarations | Add main blocks, class-bound methods and properties, and custom indexing and membership through `get`, `set`, and `contains`. Cover extern contracts and remaining acceptance, visibility, and diagnostic differences exposed by the upstream suite. |
 | Generic types | Add generic classes, interfaces, and methods, inferred type arguments, and the public generic ABI. Expand use of instantiated generic types in imported declarations. |
 | Arrays and ownership | Add multidimensional arrays, array-valued fields and properties, array `ref` and `out` parameters, and owning arrays of references, records, and boxed values. Check element lifetimes on copy, slice, overwrite, return, and cleanup. Implement weak references and compare nullable-reference behavior with `valac`. |
 | GLib and Gee collections | Add more containers, boxed value types, and callback-based operations. Verify key and element ownership for mutable entries and iterator results. |
 | GType, properties, and signals | Add native interface properties and more property types. Extend signal marshalling to arrays, records, and boxed values. Support named signal handlers, typed disconnection, and detailed notification signals from imported types such as `notify["property"]`. |
 | Native delegates and aggregate ABI | Support native entry points that receive stateful delegate inputs, return them directly, or use them in virtual methods. Add aggregate and array callback signatures and owning array captures. Verify managed struct layouts and ownership across C and Vala, including by-value records and native array returns. Support Vala-defined variadic methods and `va_list`. |
 | Async | Support suspension inside larger expressions and through more callback forms. Extend async signatures to arrays, records, delegates, and `ref` and `out` parameters. Cover imported async virtual methods and the associated start and finish ABI. |
-| VAPI and imported APIs | Complete `[CCode]` argument, receiver, array length, callback target, and ownership handling. Resolve native constants, macros, and inline APIs exposed by bindings. Use GIR metadata where needed and support availability annotations, dynamic objects, and D-Bus generation. Broaden imported interface and vfunc coverage across packages and hosted targets. |
+| VAPI and imported APIs | Complete `[CCode]` argument, receiver, array length, callback target, and ownership handling. Resolve native constants, external fields, macros, and inline APIs exposed by bindings. Use GIR metadata where needed and support availability annotations, dynamic objects, and D-Bus generation. Broaden imported interface and vfunc coverage across packages and hosted targets. |
 | Library exports | Extend C headers, VAPIs, and GIR to structs, delegates, interfaces, signals, and async methods. Cover returned arrays, more parent types, and native subclassing and virtual override declarations in generated headers. |
 | Runtime and target coverage | Audit implicit packages, predefined symbols, and runtime calls against each reference profile. Extend libc-only link checks across supported hosted targets. Qualify runtime-independent WebAssembly and Verilog separately from native features that require GLib or GIO. |
 

@@ -431,6 +431,26 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
 
 static VExpr update(VParser *p, VExpr target, bool decrement, bool post);
 
+static const VField *unqualified_global(VParser *p, CfStr name) {
+    if (!p->unit->global_field_count) return NULL;
+    for (CfStr space = p->space;; space = vala_parent_namespace(space)) {
+        const VField *field = vala_global_field(p, space, name);
+        if (field) return field;
+        if (!space.len) break;
+    }
+    const VField *field = NULL;
+    for (size_t i = 0; i < p->unit->import_count; i++) {
+        const VImport *import = &p->unit->imports[i];
+        if (!vala_import_visible(p, import)) continue;
+        const VField *candidate = vala_global_field(p, import->name, name);
+        if (!candidate) continue;
+        if (field && field != candidate)
+            cf_die(vala_line(p), "Vala: ambiguous namespace field '%.*s'", CF_STR_FMT(name));
+        field = candidate;
+    }
+    return field;
+}
+
 static VConstantDecl *unqualified_constant(VParser *p, CfStr name) {
     if (!p->unit->constant_count) return NULL;
     VConstantDecl *decl = NULL;
@@ -615,6 +635,13 @@ static VExpr builtin_name(VParser *p, CfStr first) {
             if (decl) return vala_constant_ref(p, decl);
         }
         if (prefix.len) {
+            if (p->unit->global_field_count) {
+                const VField *field = vala_global_field(p, vala_qualified_space(p, prefix), part);
+                if (field) {
+                    vala_require_runtime(p);
+                    return vala_field_storage(p, field, V_NONE);
+                }
+            }
             int record = vala_find_record(p, vala_parent_namespace(prefix), previous);
             if (record >= 0) {
                 VField *field = vala_static_field(p, (uint16_t)record, part);
@@ -907,6 +934,11 @@ static VExpr primary(VParser *p) {
             if (class_access) return vala_class_storage(p, field, p->class_self);
             return vala_member(p, field, p->self);
         }
+    }
+    const VField *global = unqualified_global(p, name);
+    if (global) {
+        vala_require_runtime(p);
+        return vala_field_storage(p, global, V_NONE);
     }
     if (p->self != V_NONE && (vala_kind(p) == '(' || vala_kind(p) == '[' || vala_kind(p) == '.')) {
         VNativeSignal signal = vala_find_signal(p, p->record, name);

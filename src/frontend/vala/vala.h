@@ -73,6 +73,11 @@ typedef struct {
     bool class_member;
 } VField;
 
+typedef struct {
+    VField field;
+    CfStr space, c_name;
+} VGlobalField;
+
 enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_LIST, V_COLLECTION_SLIST,
                    V_COLLECTION_QUEUE, V_COLLECTION_ARRAY, V_COLLECTION_GEE_LIST, V_COLLECTION_GEE_MAP };
 
@@ -290,6 +295,8 @@ typedef struct {
     size_t param_count, param_capacity;
     VField *fields;
     size_t field_count, field_capacity;
+    VGlobalField *global_fields;
+    size_t global_field_count, global_field_capacity;
     VInterface *interfaces;
     size_t interface_count, interface_capacity;
     VConstantDecl *constants;
@@ -467,6 +474,7 @@ bool vala_import_visible(const VParser *p, const VImport *import);
 bool vala_is_imported(const VParser *p, CfStr name);
 VField *vala_field(VParser *p, uint16_t record, CfStr name);
 VField *vala_static_field(VParser *p, uint16_t record, CfStr name);
+const VField *vala_global_field(VParser *p, CfStr space, CfStr name);
 VField *vala_class_field(VParser *p, uint16_t record, CfStr name);
 bool vala_can_access(VParser *p, uint16_t record, bool private, bool protected);
 bool vala_can_call(VParser *p, const VFunction *fn);
@@ -641,6 +649,7 @@ uint16_t vala_type_test(VParser *p, VExpr value, VType target);
 VExpr vala_safe_cast(VParser *p, VExpr value, VType target);
 void vala_emit_dispatch_tables(VParser *p);
 void vala_prepare_static_fields(VParser *p);
+void vala_prepare_global_fields(VParser *p);
 void vala_emit_static_fields(VParser *p);
 void vala_run_static_init(VParser *p, uint16_t record);
 VExpr vala_construct(VParser *p, uint16_t record, const VFunction *constructor,
