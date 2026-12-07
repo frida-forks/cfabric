@@ -234,3 +234,38 @@ python3 tools/gap_diff.py --all --topo --baseline /tmp/gaps_base.json
    - `HOT_COLD_OVERLAP` — Cold `ret`/`bl` blocks laid out spatially inside a loop's address span.
 6. **Consecutive-Scan Baseline Diff (`--baseline <prev.json>`)**: Compares the current scan against a previous `--json` baseline, reporting per-benchmark ratio delta, loop-spill delta (`prev->curr`), geomean change, and flagging `DIRTY / REGRESSED` areas (`> +2%` slowdown or new topology violations).
 7. **Branch Entropy Inspector (`--entropy`)**: Parses the `[PGO] Branch Entropy Report` that `--profile-use --heatmap` prints (section 2) and, per hotspot, counts the branches by class (`HIGH (MUX)` / `MED` / `LOW (BR/OUTLINE)`) and lists the ones that are both hard to predict (`H ≥ 0.70`) and executed inside the hot loop (at least 10% of the core's peak heat). Each such branch is ranked by *exposure* = `(taken + not_taken) × H(p)`: executions scaled by unpredictability, a mispredict-exposure proxy from the heat model rather than a measured miss count. A hotspot with one gets the `BRENTROPY(exec=…,H=…)` root-cause tag, the dynamic counterpart of the static `IFCONV` tag, and every hotspot's entropy summary is written to the `--json` report.
+
+## 7. Static Timing (`--timing`)
+
+Where `--heatmap` says *how much* a core costs, `--timing` says *how deep* its
+dependency chain is. It runs two relaxations over the flat netlist between
+sequential boundaries (Flip-Flop reads/writes, calls, ports):
+
+```bash
+./cfabric --timing --emit-only examples/sudoku_dlx.c
+./cfabric --timing=0.7 --emit-only examples/sudoku_dlx.c   # 0.7 ns per latency unit
+./cfabric --netlist --timing --emit-only tests/programs/03_dsp_fusion.c
+```
+
+| Column | Meaning |
+|---|---|
+| `Long` | Setup critical path: latest arrival, max over predecessors |
+| `Short` | Hold proxy: earliest arrival seeded only at Flip-Flop reads; `0` is a direct flop-to-flop copy |
+| `Fmax(MHz)` | `1 / (Long × ns_per_unit)`; `ns_per_unit` defaults to `1.0` and is set with `--timing=<ns>` |
+| `Critical path` | The op chain ending at the `Long` wire (up to 8 ops) |
+
+Latencies come from `cf_op_latency()` (the same weights as `CritCost`), with
+Flip-Flop pins, constants, address materialization and control pins at `0`, and
+`+8` for a spilled value (store + reload). `--netlist --timing` annotates every
+wire with its `long=` / `short=` arrival, so a high-heat wire can be checked
+against a deep path on the same line.
+
+The model is deliberately relative: it ignores clock skew, real gate delays and
+per-(launch, capture) hold pairs, so treat `Short = 0` as a warning to inspect,
+not as signoff. Inter-core calls are charged their own latency but the callee's
+internal path is reported separately in the callee's row.
+
+`tools/gap_diff.py` consumes the table and adds a `CRITPATH(long=…,short=…)`
+root-cause tag to hotspots whose critical path is at least `CRITPATH_MIN`
+latency units deep, alongside `SPILL`, `IFCONV` and `BRENTROPY`; the values are
+also written to the `--json` report under each hotspot's `timing` key.

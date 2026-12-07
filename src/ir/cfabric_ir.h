@@ -163,6 +163,7 @@ enum CfTargetOs {
 #define CLI_CHECKED       (1u << 21) /* verify the opt-in frontend subset */
 #define CLI_CHECKED_VIEWS (1u << 22) /* verify Vala local array views */
 #define CLI_OVERFLOW      (1u << 23) /* trap on signed integer overflow */
+#define CLI_TIMING        (1u << 24) /* print static timing (long/short path) per core */
 
 /* ============================================================================
  * Token Struct (16 bytes)
@@ -1188,6 +1189,15 @@ bool     cf_pgo_get_branch(const char *core_name, uint32_t br_ord,
 double   cf_branch_entropy(uint64_t taken, uint64_t not_taken);
 void     cf_compute_core_heat(const IPCore *core);
 void     cf_dump_heatmap(void);
+/* Static timing: per-wire arrival times in abstract latency units.  A wire
+ * with no Flip-Flop-to-Flip-Flop path reports CF_TIMING_NONE for the short
+ * (hold) arrival. */
+#define CF_TIMING_NONE 0xFFFFFFFFu
+void     cf_set_timing_unit(double ns_per_unit);
+void     cf_compute_timing(void);
+void     cf_dump_timing(void);
+uint32_t cf_timing_long(uint32_t node);
+uint32_t cf_timing_short(uint32_t node);
 void     cf_pnr_allocate(int target_arch);
 bool     cf_pnr_is_loop_header(uint32_t label, uint32_t position);
 bool     cf_pnr_arm_int_store_only(uint32_t wire);

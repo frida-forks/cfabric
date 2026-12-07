@@ -118,6 +118,7 @@ static void print_usage(void) {
         "  --density              Prefer compact encodings (Xtensa .n, RV64 RVC, x86 rel8/imm8)\n"
         "  --wasm-names           wasm: emit the \"name\" section (debug symbols)\n"
         "  --netlist              Print synthesized FPGA circuit netlist\n"
+        "  --timing[=<ns>]        Print static timing (longest/shortest path) per IP core\n"
         "  --disasm               Dump emitted machine-code hex bitstream\n"
         "  --stats                Print compile/run telemetry\n"
         "  --checked              Verify the restricted C subset before emitting code\n"
@@ -930,6 +931,12 @@ int main(int argc, char **argv) {
         }
         if (strcmp(a, "--netlist") == 0)    { g_cf.cli_flags |= CLI_DUMP_NETLIST; continue; }
         if (strcmp(a, "--heatmap") == 0)    { g_cf.cli_flags |= CLI_HEATMAP;      continue; }
+        if (strcmp(a, "--timing") == 0)     { g_cf.cli_flags |= CLI_TIMING;       continue; }
+        if (strncmp(a, "--timing=", 9) == 0) {
+            cf_set_timing_unit(atof(a + 9));
+            g_cf.cli_flags |= CLI_TIMING;
+            continue;
+        }
         if (strncmp(a, "--profile-gen=", 14) == 0) {
             snprintf(g_cf_pgo_gen_path, sizeof(g_cf_pgo_gen_path), "%s", a + 14);
             continue;
@@ -1411,6 +1418,7 @@ int main(int argc, char **argv) {
     bool batched_object = g_cf.object_ir_batched;
     if ((g_cf.cli_flags & CLI_DUMP_NETLIST) && !batched_object) cf_netlist_dump(stderr, NULL);
     if ((g_cf.cli_flags & CLI_HEATMAP) && !batched_object) cf_dump_heatmap();
+    if ((g_cf.cli_flags & CLI_TIMING) && !batched_object) cf_dump_timing();
     if ((g_cf.cli_flags & CLI_DUMP_DISASM) && !(g_cf.cli_flags & CLI_VERILOG) &&
         g_cf.target_arch != ARCH_WASM) dump_disasm();
 

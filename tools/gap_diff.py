@@ -44,6 +44,11 @@ ENTROPY_HOT_SHARE = 0.10
 # total CritCost, i.e. when the kernel was inlined into it.
 MAIN_HOTSPOT_SHARE = 0.50
 
+# A hotspot's critical path is worth calling out once it is deeper than this
+# many latency units (roughly two 64-bit divides, or eight dependent ALU ops),
+# which is when a dependency chain -- not instruction count -- limits it.
+CRITPATH_MIN = 8
+
 
 def strip_static_for(src: str, keep_public: set) -> str:
     """Expose only the non-inlined hotspot functions so inlining matches the real build 1:1."""
@@ -88,6 +93,41 @@ def parse_heatmap(stderr: str):
                     pass
     cores.sort(key=lambda c: c["crit_cost"], reverse=True)
     return cores
+
+
+def parse_timing(stderr: str):
+    """Parse the `--timing` table -> {core: {nodes, long, short, fmax, path}}.
+
+    `long` is the setup critical path and `short` the hold proxy, both in
+    abstract latency units; `short` is None when no flop-to-flop path exists.
+    """
+    rows = {}
+    in_tbl = False
+    for line in stderr.splitlines():
+        if line.startswith("IP Core") and "Fmax" in line:
+            in_tbl = True
+            continue
+        if not in_tbl:
+            continue
+        if line.startswith("---"):
+            continue
+        if not line.strip() or line.startswith("["):
+            in_tbl = False
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 6:
+            continue
+        try:
+            rows[parts[0]] = {
+                "nodes": int(parts[1]),
+                "long": int(parts[2]),
+                "short": None if parts[3] == "-" else int(parts[3]),
+                "fmax": None if parts[4] == "-" else float(parts[4]),
+                "path": parts[5],
+            }
+        except ValueError:
+            pass
+    return rows
 
 
 def parse_entropy(stderr: str):
@@ -377,9 +417,12 @@ def validate_topology_rules(cf_m, o3_m):
     return viols
 
 
-def classify_gaps(cf_m, o3_m, hot_calls_ir):
+def classify_gaps(cf_m, o3_m, hot_calls_ir, timing=None):
     """Return list of general root-cause tags for a hotspot where CFabric lags Clang -O3."""
     tags = []
+    if timing and timing["long"] >= CRITPATH_MIN:
+        short = "-" if timing["short"] is None else timing["short"]
+        tags.append(f"CRITPATH(long={timing['long']},short={short})")
     if not cf_m or not o3_m:
         return tags
     if o3_m["simd"] >= 4 and cf_m["simd"] * 2 < o3_m["simd"]:
@@ -430,10 +473,11 @@ def analyze_benchmark(name: str, src_code: str, reps: int):
 
         # 2. PGO v2 heatmap on original source (with all `static` intact!)
         subprocess.run([CF, f"--profile-gen={prof}", src], capture_output=True, text=True, check=True)
-        hm = subprocess.run([CF, f"--profile-use={prof}", "--heatmap", src],
+        hm = subprocess.run([CF, f"--profile-use={prof}", "--heatmap", "--timing", src],
                             capture_output=True, text=True, check=True)
         cores = parse_heatmap(hm.stderr)
         ent_rows = parse_entropy(hm.stderr)
+        tim_rows = parse_timing(hm.stderr)
         total_crit = sum(c["crit_cost"] for c in cores) or 1
         keep_pub = {c["name"] for c in cores if c["name"] not in ("main", "_now_ms", "__cf_init_globals")}
         with open(pub, "w") as f:
@@ -462,7 +506,8 @@ def analyze_benchmark(name: str, src_code: str, reps: int):
             cf_m = cf_asm.get(c["name"])
             o3_m = o3_asm.get(c["name"])
             ent = summarize_entropy(ent_rows, c["name"], c["max_heat"])
-            tags = classify_gaps(cf_m, o3_m, c["hot_calls"]) + entropy_tags(ent)
+            tim = tim_rows.get(c["name"])
+            tags = classify_gaps(cf_m, o3_m, c["hot_calls"], tim) + entropy_tags(ent)
             topo_viols = validate_topology_rules(cf_m, o3_m)
             hotspots.append({
                 "name": c["name"],
@@ -474,6 +519,7 @@ def analyze_benchmark(name: str, src_code: str, reps: int):
                 "tags": tags,
                 "topo_violations": topo_viols,
                 "entropy": ent,
+                "timing": tim,
             })
             acc += share
             if acc >= 0.90 or len(hotspots) >= 3:

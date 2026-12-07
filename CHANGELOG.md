@@ -43,6 +43,20 @@ All notable changes to CFabric are recorded here. The format follows
   `LLONG_MIN/LLONG_MAX` pairs for add/sub/mul/div/mod/neg) and by
   `tests/test_correctness_fixes.py`.
 
+- **`--timing`: static timing analysis (`src/ir/timing.c`)**. Two relaxations
+  over the flat netlist between sequential boundaries report, per IP core, the
+  setup critical path (`Long`, max arrival) and a hold proxy (`Short`, min
+  arrival seeded only at Flip-Flop reads; `0` is a direct flop-to-flop copy),
+  plus an `Fmax` estimate from `--timing=<ns>` (default `1.0` ns per latency
+  unit) and the op chain on the critical path. Latencies reuse
+  `cf_op_latency()` with Flip-Flop pins, constants, address materialization and
+  control pins at zero and `+8` for spills. `--netlist --timing` annotates each
+  wire with `long=` / `short=`. `tools/gap_diff.py` parses the table and adds a
+  `CRITPATH(long=…,short=…)` root-cause tag (and a `timing` JSON field) to
+  hotspots whose path is at least `CRITPATH_MIN` units deep. Covered by
+  `tests/test_timing.py` and a `timing-arm64` golden mode. The model is
+  relative (no clock skew or gate delays), not timing signoff.
+
 - **Combined byte-scan vectorisation (`V9` in `src/frontend/c/c_synth.c`)**.
   `s += a[i]; hits += (a[i] == K);` over a `u8` array now shares one loaded
   vector: the sum widens with `OP_VPADAL`, and the hit count masks the bytes

@@ -75,6 +75,7 @@ void cf_netlist_dump(FILE *f, const char *tu_label) {
     if (!f) return;
     if (tu_label)
         fprintf(f, "=== TU: %s ===\n", tu_label);
+    if (g_cf.cli_flags & CLI_TIMING) cf_compute_timing();
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         const IPCore *core = &g_cf.cores[c];
         if (!cf_core_has_body(core)) continue;
@@ -112,6 +113,11 @@ void cf_netlist_dump(FILE *f, const char *tu_label) {
             if (g_cf.cli_flags & CLI_HEATMAP) {
                 uint32_t lat = cf_op_latency(n->op);
                 fprintf(f, " heat=%u cost=%u", g_cf_node_heat[i], g_cf_node_heat[i] * lat);
+            }
+            if (g_cf.cli_flags & CLI_TIMING) {
+                uint32_t sh = cf_timing_short(i);
+                if (sh == CF_TIMING_NONE) fprintf(f, " long=%u short=-", cf_timing_long(i));
+                else fprintf(f, " long=%u short=%u", cf_timing_long(i), sh);
             }
             fprintf(f, "\n");
         }

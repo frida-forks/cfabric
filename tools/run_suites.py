@@ -46,6 +46,7 @@ SUITES = [
     ("hosted",          ["python3", "tests/test_hosted.py"]),
     ("boundaries",      ["python3", "tests/test_boundaries.py"]),
     ("correctness",     ["python3", "tests/test_correctness_fixes.py"]),
+    ("timing",          ["python3", "tests/test_timing.py"]),
     ("redeclarations",  ["python3", "tests/test_redeclarations.py"]),
     ("switch_dispatch", ["python3", "tests/test_switch_dispatch.py"]),
     ("tooling",         ["python3", "tests/test_tooling.py"]),

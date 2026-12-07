@@ -243,6 +243,8 @@ arch -x86_64 ./cfabric-x64 --stats examples/sudoku_dlx.c
 # Inspect synthesized FPGA circuit netlist or emitted machine-code bitstream for any ISA
 ./cfabric --netlist --stats tests/programs/03_dsp_fusion.c
 ./cfabric --heatmap --emit-only examples/sudoku_dlx.c
+./cfabric --timing --emit-only examples/sudoku_dlx.c          # longest/shortest path per core
+./cfabric --netlist --timing --emit-only tests/programs/03_dsp_fusion.c   # per-wire long=/short=
 ./cfabric --profile-gen=/tmp/p.cfprof examples/sudoku_dlx.c && ./cfabric --profile-use=/tmp/p.cfprof --heatmap --emit-only examples/sudoku_dlx.c
 ./cfabric --arch=x64 --disasm -e 'int add(int a, int b) { return a + b; }'
 ./cfabric --arch=rv64 --netlist --disasm -e 'int add(int a, int b) { return a + b; }'
@@ -259,7 +261,15 @@ wasm; the trap is a breakpoint (`unreachable` on wasm), so no runtime library is
 needed. On hosted targets the trap first writes
 `cfabric: <reason> in <function> at line <n>` to stderr.
 
-See [`docs/heatmap-profiling.md`](docs/heatmap-profiling.md) for the full guide to `--heatmap`, ARM64 PGO (`--profile-gen` / `--profile-use`), `CritCost`, `RegPressure`, and thermal circuit SVG generation.
+`--timing` prints a per-IP-core static timing table: `Long` is the setup
+critical path (longest combinational path between sequential boundaries) and
+`Short` is the hold proxy (shortest Flip-Flop-to-Flip-Flop path; `0` means a
+direct flop-to-flop copy). Both are in abstract latency units from
+`cf_op_latency()` plus the spill penalty, and `--timing=<ns>` sets the delay per
+unit for the `Fmax` estimate (default `1.0`). It is a relative model for
+comparing cores and catching regressions, not timing signoff.
+
+See [`docs/heatmap-profiling.md`](docs/heatmap-profiling.md) for the full guide to `--heatmap`, ARM64 PGO (`--profile-gen` / `--profile-use`), `CritCost`, `RegPressure`, and thermal circuit SVG generation, and to `--timing` and the `CRITPATH` gap tag.
 
 On Linux ARM64, put `-o` before the C file to save a native executable.
 CFabric writes the native object and invokes `cc` to link it.

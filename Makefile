@@ -40,6 +40,7 @@ CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $
              src/ir/builder.c src/ir/codegen.c src/ir/types.c \
              $(if $(filter 1,$(CHECKED_C)),src/ir/checked.c) \
              src/ir/opt.c \
+             src/ir/timing.c \
              src/ir/pnr.c \
              src/arch/bitstream_arm64.c \
              src/arch/bitstream_x64.c \
@@ -183,6 +184,7 @@ test: all x64
 	python3 tests/test_hosted.py
 	python3 tests/test_boundaries.py
 	python3 tests/test_correctness_fixes.py
+	python3 tests/test_timing.py
 	python3 tests/test_redeclarations.py
 	python3 tests/test_switch_dispatch.py
 	python3 tests/test_tooling.py
@@ -369,6 +371,7 @@ test-portable: all
 	python3 tests/run_tests.py
 	python3 tests/test_boundaries.py
 	python3 tests/test_correctness_fixes.py
+	python3 tests/test_timing.py
 	python3 tests/test_redeclarations.py
 	python3 tests/test_switch_dispatch.py
 	python3 tests/test_2d_arrays.py

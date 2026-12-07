@@ -1,0 +1,164 @@
+/* ============================================================================
+ * CFabric -- Static timing analysis for the flat FPGA netlist.
+ *
+ * The netlist is a dataflow DAG between sequential boundaries (Flip-Flops,
+ * calls, ports), so two relaxations in node order give the two numbers that
+ * matter for a synchronous design:
+ *
+ *   long[]  -- latest arrival, max over predecessors -> setup critical path
+ *   short[] -- earliest arrival, min over predecessors, seeded only at
+ *              Flip-Flop reads                      -> hold proxy
+ *
+ * A short path of 0 is a direct flop-to-flop copy: the classic hold hazard.
+ * Restricting the launch points to Flip-Flop reads is what makes the number a
+ * hold metric instead of a meaningless 0 through constants.
+ *
+ * Latencies are abstract units from cf_op_latency(); a spilled value is
+ * charged the store+reload pair, matching the heat model (CritCost).  One
+ * unit is cf_set_timing_unit() nanoseconds (default 1.0), so
+ * Fmax = 1 / (long * unit).  This is a relative model, not timing signoff.
+ * ============================================================================ */
+#include "cfabric_ir.h"
+
+static uint32_t s_long[MAX_NODES];      /* latest arrival at a wire */
+static uint32_t s_short[MAX_NODES];     /* earliest arrival from a Flip-Flop */
+static uint32_t s_long_pred[MAX_NODES]; /* predecessor on the critical path */
+static uint32_t s_forward_refs;         /* inputs numbered after their user */
+static bool     s_computed;
+static double   s_ns_per_unit = 1.0;
+
+void cf_set_timing_unit(double ns_per_unit) {
+    if (ns_per_unit > 0.0) s_ns_per_unit = ns_per_unit;
+}
+
+/* Flip-Flop pins, constants and markers are wires, not logic; everything else
+ * costs its cf_op_latency().  A spilled value pays a store and a reload. */
+static uint32_t timing_latency(const Node *n) {
+    uint32_t lat;
+    switch (n->op) {
+    case OP_FFLOP_RD: case OP_FFLOP_WR:
+    case OP_CONST: case OP_ARG: case OP_LABEL: case OP_NOP:
+    case OP_STACK_ADDR: case OP_GLOB_ADDR: case OP_STR_ADDR: case OP_CORE_ADDR:
+    /* Control pins terminate a path; the compare that drives them is its own
+     * node, so charging the branch again would inflate every loop's Long. */
+    case OP_RET: case OP_JMP: case OP_BRZ: case OP_BRNZ:
+    case OP_BR_CMP: case OP_BR_CMP_IMM: case OP_BR_FCMP:
+        lat = 0;
+        break;
+    default:
+        lat = cf_op_latency(n->op);
+        break;
+    }
+    if (n->reg == REG_SPILLED) lat += 8u;
+    return lat;
+}
+
+static uint32_t sat_add(uint32_t a, uint32_t b) {
+    if (a == CF_TIMING_NONE) return CF_TIMING_NONE;
+    return (a > CF_TIMING_NONE - b) ? CF_TIMING_NONE : a + b;
+}
+
+void cf_compute_timing(void) {
+    memset(s_long, 0, sizeof s_long);
+    memset(s_long_pred, 0xFF, sizeof s_long_pred);
+    for (uint32_t i = 0; i < MAX_NODES; i++) s_short[i] = CF_TIMING_NONE;
+    s_forward_refs = 0;
+
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        const IPCore *core = &g_cf.cores[c];
+        if (!core->is_defined || core->end_node <= core->start_node) continue;
+        for (uint32_t i = core->start_node; i < core->end_node; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if (n->flags & FLAG_DEAD) continue;
+            uint32_t lat = timing_latency(n);
+            uint32_t best = 0, best_pred = CF_TIMING_NONE;
+            uint32_t min_arr = CF_TIMING_NONE;
+            const uint16_t ins[3] = { n->in0, n->in1, n->in2 };
+            for (int k = 0; k < 3; k++) {
+                uint32_t w = ins[k];
+                if (w == WIRE_NONE || w >= g_cf.node_count) continue;
+                /* Cross-core wires are ports/call results: treat them as
+                 * sources so a callee never inherits its caller's path. */
+                if (w < core->start_node || w >= core->end_node) continue;
+                if (w >= i) { s_forward_refs++; continue; }
+                if (s_long[w] > best) { best = s_long[w]; best_pred = w; }
+                if (s_short[w] < min_arr) min_arr = s_short[w];
+            }
+            s_long[i] = sat_add(best, lat);
+            s_long_pred[i] = best_pred;
+            s_short[i] = (n->op == OP_FFLOP_RD) ? 0u : sat_add(min_arr, lat);
+        }
+    }
+    s_computed = true;
+}
+
+uint32_t cf_timing_long(uint32_t node) {
+    if (!s_computed) cf_compute_timing();
+    return node < g_cf.node_count ? s_long[node] : 0;
+}
+
+uint32_t cf_timing_short(uint32_t node) {
+    if (!s_computed) cf_compute_timing();
+    return node < g_cf.node_count ? s_short[node] : CF_TIMING_NONE;
+}
+
+/* Compact op chain ending at the critical wire, most expensive last. */
+static void format_critical_path(uint32_t end, char *buf, size_t cap) {
+    const char *ops[8];
+    uint32_t nops = 0;
+    for (uint32_t cur = end; cur != CF_TIMING_NONE && nops < 8; cur = s_long_pred[cur]) {
+        const Node *n = &g_cf.nodes[cur];
+        if (timing_latency(n) > 0) ops[nops++] = cf_op_name(n->op);
+    }
+    size_t used = 0;
+    buf[0] = '\0';
+    for (uint32_t k = nops; k > 0; k--) {
+        int wrote = snprintf(buf + used, cap - used, "%s%s",
+                             used ? " -> " : "", ops[k - 1]);
+        if (wrote < 0 || (size_t)wrote >= cap - used) break;
+        used += (size_t)wrote;
+    }
+    if (!buf[0]) snprintf(buf, cap, "-");
+}
+
+void cf_dump_timing(void) {
+    /* Always relax the current netlist: a library user may compile more than
+     * one source per process, and s_computed would then be stale. */
+    cf_compute_timing();
+    fprintf(stderr, "\n=== CFabric Static Timing (latency units, %.2f ns/unit) ===\n",
+            s_ns_per_unit);
+    fprintf(stderr, "%-26s | %5s | %6s | %5s | %9s | %s\n",
+            "IP Core", "Nodes", "Long", "Short", "Fmax(MHz)", "Critical path");
+    fprintf(stderr,
+            "---------------------------------------------------------------------------------------"
+            "-------\n");
+    for (uint32_t c = 0; c < g_cf.core_count; c++) {
+        const IPCore *core = &g_cf.cores[c];
+        if (!core->is_defined || core->end_node <= core->start_node) continue;
+        uint32_t live = 0, long_max = 0, long_arg = CF_TIMING_NONE;
+        uint32_t short_min = CF_TIMING_NONE;
+        for (uint32_t i = core->start_node; i < core->end_node; i++) {
+            const Node *n = &g_cf.nodes[i];
+            if ((n->flags & FLAG_DEAD) || n->op == OP_NOP) continue;
+            live++;
+            if (s_long[i] > long_max) { long_max = s_long[i]; long_arg = i; }
+            if (n->op == OP_FFLOP_WR && n->in0 != WIRE_NONE &&
+                n->in0 >= core->start_node && n->in0 < core->end_node &&
+                s_short[n->in0] < short_min)
+                short_min = s_short[n->in0];
+        }
+        if (!live) continue;
+        char shortbuf[16], fmaxbuf[16], path[96];
+        if (short_min == CF_TIMING_NONE) snprintf(shortbuf, sizeof shortbuf, "-");
+        else snprintf(shortbuf, sizeof shortbuf, "%u", short_min);
+        if (long_max == 0) snprintf(fmaxbuf, sizeof fmaxbuf, "-");
+        else snprintf(fmaxbuf, sizeof fmaxbuf, "%.1f",
+                      1000.0 / ((double)long_max * s_ns_per_unit));
+        format_critical_path(long_arg, path, sizeof path);
+        fprintf(stderr, "%-26s | %5u | %6u | %5s | %9s | %s\n",
+                core->name, live, long_max, shortbuf, fmaxbuf, path);
+    }
+    if (s_forward_refs)
+        fprintf(stderr, "[timing] %u forward references treated as sources\n",
+                s_forward_refs);
+}

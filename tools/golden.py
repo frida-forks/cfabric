@@ -32,6 +32,7 @@ CFABRIC = os.path.join(ROOT, "cfabric")
 # binary.  Netlist + stats + Verilog + wasm are all position-independent.
 MODES = [
     ("netlist-arm64", ["--netlist", "--emit-only"]),
+    ("timing-arm64", ["--timing", "--emit-only"]),
     ("stats-arm64", ["--stats", "--emit-only"]),
     ("netlist-x64", ["--arch=x64", "--netlist", "--emit-only"]),
     ("netlist-rv64", ["--arch=rv64", "--netlist", "--emit-only"]),
