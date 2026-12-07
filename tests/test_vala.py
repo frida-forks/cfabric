@@ -3616,6 +3616,7 @@ def test_public_array_returns(directory, hosted):
                 return {values[0], values[values.length - 1]};
             }
             public unowned int[] view (unowned int[] values) { return values; }
+            public Sequence[] sequences () { return {new Sequence (), new Sequence ()}; }
             public class Sequence : GLib.Object {
                 public int[] first () { return {20, 22}; }
                 public string[] labels () { return {"first", "last"}; }
@@ -3657,6 +3658,13 @@ def test_public_array_returns(directory, hosted):
             if (!labels || size != 2 || labels[2] ||
                 g_strcmp0(labels[0], "first") || g_strcmp0(labels[1], "last")) return 7;
             g_strfreev(labels);
+            NumbersSequence **sequences = numbers_sequences(&size);
+            if (!sequences || size != 2 || sequences[2] ||
+                !G_TYPE_CHECK_INSTANCE_TYPE(sequences[0], numbers_sequence_get_type()) ||
+                !G_TYPE_CHECK_INSTANCE_TYPE(sequences[1], numbers_sequence_get_type())) return 8;
+            g_object_unref(sequences[0]);
+            g_object_unref(sequences[1]);
+            g_free(sequences);
             array = numbers_sequence_first(sequence, &size);
             int result = array && size == 2 ? array[0] + array[1] : 5;
             g_free(array);
@@ -3670,6 +3678,8 @@ def test_public_array_returns(directory, hosted):
     client = fixture(directory, "consumer.vala", """
         int main () {
             var sequence = new Numbers.Sequence ();
+            Numbers.Sequence[] sequences = Numbers.sequences ();
+            if (sequences.length != 2 || sequences[1].first ().length != 2) return 5;
             string[] labels = sequence.labels ();
             if (labels.length != 2 || labels[0] != "first" || labels[1] != "last") return 4;
             try {
@@ -3873,6 +3883,60 @@ def test_owned_string_arrays(directory, hosted):
         expect(run(CFABRIC, "--pkg", "glib-2.0", split, env=env), code=42)
 
 
+def test_owned_object_arrays(directory, hosted):
+    source = fixture(directory, "owned_object_arrays.vala", """
+        class TrackNode {
+            public static int destroyed;
+            public int value;
+            public TrackNode (int value) { this.value = value; }
+            ~TrackNode () { destroyed++; }
+        }
+        class DerivedNode : TrackNode {
+            public DerivedNode (int value) { base (value); }
+        }
+        TrackNode[] fresh () {
+            return {new TrackNode (20), new TrackNode (22)};
+        }
+        int main () {
+            {
+                TrackNode[] owners = fresh ();
+                TrackNode[] copy = owners;
+                unowned TrackNode[] view = owners;
+                view[0] = new TrackNode (11);
+                TrackNode[] slice = owners[0:1];
+                owners[0] = owners[1];
+                owners += copy[0];
+                TrackNode?[] slots = new TrackNode?[2];
+                slots[1] = owners[0];
+                if (slots[0] != null || slots[1].value != 22 || slice[0].value != 11 ||
+                    TrackNode.destroyed != 0 || owners.length != 3 || copy[0].value != 20) return 1;
+            }
+            if (TrackNode.destroyed != 3) return 2;
+            {
+                var retained = fresh ()[1];
+                if (TrackNode.destroyed != 4 || retained.value != 22) return 3;
+            }
+            if (TrackNode.destroyed != 5) return 4;
+            DerivedNode[] children = {new DerivedNode (42)};
+            TrackNode[] upcast = children;
+            TrackNode[]? missing = null;
+            return missing == null ? upcast[0].value : 5;
+        }
+    """)
+    env = {**os.environ, "G_DEBUG": "fatal-warnings", "MallocScribble": "1", "MALLOC_PERTURB_": "173"}
+    for profile in ("gobject", "posix"):
+        expect(run(CFABRIC, f"--profile={profile}", source, env=env), code=42)
+        if hosted:
+            executable = directory / f"owned_objects_{profile}"
+            expect(run(CFABRIC, f"--profile={profile}", "-o", executable, source))
+            expect(run(executable, env=env), code=42)
+    valac = shutil.which("valac")
+    if valac:
+        executable = directory / "reference_owned_objects"
+        expect(run(valac, "--directory", directory, "-o", executable, source, cwd=directory))
+        expect(run(executable, env=env), code=42)
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     disabled = enabled.returncode and "disabled at build time" in enabled.stderr
@@ -3911,6 +3975,7 @@ def main():
         test_native_array_lengths(directory, hosted)
         test_native_terminated_arrays(directory, hosted)
         test_owned_string_arrays(directory, hosted)
+        test_owned_object_arrays(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"

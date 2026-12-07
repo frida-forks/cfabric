@@ -88,9 +88,10 @@ appears in [Remaining work](#remaining-work).
   dispatch through classes and GObject interfaces. An `async main` can
   return `void` or `int` and take `string[] args`.
 - [x] **Arrays, iteration, and collections.** One-dimensional scalar
-  arrays support slicing, append, and owning returns. String arrays copy
-  and release their elements on assignment, slicing, overwrite, and
-  cleanup, including arrays received from native bindings. `foreach` supports
+  arrays support slicing, append, and owning returns. Arrays of strings and
+  retainable objects manage their elements on assignment, slicing, overwrite,
+  and cleanup, including arrays received from native bindings. Object arrays
+  support nullable elements and upcasts of the element type. `foreach` supports
   arrays, supported collections, `size` with `get(index)`, and
   `iterator()` with `next()` and `get()` or nullable `next_value()`.
   Supported GLib collections include `HashTable`, `List`, `SList`, `Queue`,
@@ -126,7 +127,7 @@ appears in [Remaining work](#remaining-work).
 | --- | --- |
 | Source syntax and declarations | Add local functions and custom indexing and membership through `get`, `set`, and `contains`. Cover extern contracts and remaining acceptance, visibility, and diagnostic differences exposed by the upstream suite. |
 | Generic types | Add generic classes, interfaces, and methods, inferred type arguments, and the public generic ABI. Expand use of instantiated generic types in imported declarations. |
-| Arrays and ownership | Add multidimensional arrays, array-valued fields and properties, array `ref` and `out` parameters, and owning arrays of references, records, and boxed values. Check element lifetimes on copy, slice, overwrite, return, and cleanup. Implement weak references and compare nullable-reference behavior with `valac`. |
+| Arrays and ownership | Add multidimensional arrays, array-valued fields and properties, array `ref` and `out` parameters, and owning arrays of records and boxed values. Extend array ownership to elements without a retain operation where supported. Implement weak references and compare nullable-reference behavior with `valac`. |
 | GLib and Gee collections | Add more containers, boxed value types, and callback-based operations. Verify key and element ownership for mutable entries and iterator results. |
 | GType, properties, and signals | Add native interface properties and more property types. Extend signal marshalling to arrays, records, and boxed values. Support delegate-valued handlers. |
 | Native delegates and aggregate ABI | Support native entry points that receive stateful delegate inputs, return them directly, or use them in virtual methods. Add aggregate and array callback signatures and owning array captures. Verify managed struct layouts and ownership across C and Vala, including by-value records. Support native result arrays whose elements require ABI conversion or managed ownership, and array returns in native virtual methods. Support Vala-defined variadic methods and `va_list`. |

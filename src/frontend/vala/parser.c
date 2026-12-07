@@ -350,14 +350,19 @@ VType vala_type(VParser *p, bool required) {
         if (type.stars == UINT8_MAX - 2) cf_die(vala_line(p), "Vala: too many pointer indirections");
         type.stars++;
     }
+    bool element_nullable = vala_kind(p) == '?' && p->unit->tokens[p->pos + 1].kind == '[' &&
+                            p->unit->tokens[p->pos + 2].kind == ']';
+    if (element_nullable) p->pos++;
     if (vala_kind(p) == '[' && p->unit->tokens[p->pos + 1].kind == ']') {
         if (type.array) cf_die(vala_line(p), "Vala: nested array types are unsupported");
         p->pos += 2;
         type.array = true;
-        VType element = type;
-        element.array = false;
-        if (vala_types_equal(element, VT(TY_VOID)) || vala_is_struct(p, element) || vala_is_class(p, element))
-            cf_die(vala_line(p), "Vala: arrays require scalar elements");
+        type.element_nullable = element_nullable;
+        VType element = vala_array_element(type);
+        if (vala_types_equal(element, VT(TY_VOID)) || vala_is_struct(p, element))
+            cf_die(vala_line(p), "Vala: unsupported array element type");
+        if (element_nullable && !vala_is_pointer(element))
+            cf_die(vala_line(p), "Vala: nullable value elements require array boxing");
     }
     if (vala_kind(p) == '?' && (required || p->unit->tokens[p->pos + 1].kind == V_ID ||
                                            p->unit->tokens[p->pos + 1].kind == ')')) {
@@ -590,14 +595,13 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     uint8_t native_array_length = 0;
     bool native_array_terminated = false;
     if (external && result.array) {
-        VType element = result;
-        element.array = false;
+        VType element = vala_array_element(result);
         if ((mods & MOD_ASYNC) || native_virtual)
             cf_die(vala_line(p), "Vala: native array returns require a synchronous nonvirtual function");
         if (attr.no_length && !attr.null_terminated)
             cf_die(vala_line(p), "Vala: native array returns require a length output or a terminator");
         if (element.boxed_value || vala_is_struct(p, element) || vala_is_delegate(element) ||
-            (vala_owns_storage(p, element) && !vala_owns_string(element)) ||
+            (vala_is_compact(p, element) && !result.unowned && !vala_can_retain_class(p, element)) ||
             (!vala_posix_profile() && vala_types_equal(element, VT(TY_BOOL))))
             cf_die(vala_line(p), "Vala: unsupported native array result element type");
         native_array_terminated = attr.no_length;
@@ -1978,8 +1982,7 @@ static VExpr array_initializer(VParser *p, VType type) {
         }
         last = token;
     }
-    VType element = type;
-    element.array = element.unowned = false;
+    VType element = vala_array_element(type);
     uint32_t size = vala_size(p, element), align = vala_align(p, element);
     if ((uint64_t)size * count > INT32_MAX) cf_die(vala_line(p), "Vala: array initializer too large");
     uint16_t length = vala_int(p, count);

@@ -64,7 +64,7 @@ static bool supported_type(VParser *p, VType type) {
     if (type.base == V_GTYPE) return true;
     if (type.base < sizeof(primitive) / sizeof(*primitive) && primitive[type.base].vala) return true;
     const VRecord *record = type_record(p, type);
-    return record && (public_enum(record) || ((public_record(record) || root_object(record)) && !type.array));
+    return record && (public_enum(record) || public_record(record) || root_object(record));
 }
 
 static void c_type(FILE *file, VParser *p, VType type) {
@@ -91,7 +91,10 @@ static void v_type(FILE *file, VParser *p, VType type) {
     else if (record) record_name(file, record, true);
     else fputs(primitive[type.base].vala, file);
     for (unsigned i = 0; i < type.stars; i++) fputc('*', file);
-    if (type.array) fputs("[]", file);
+    if (type.array) {
+        if (type.element_nullable) fputc('?', file);
+        fputs("[]", file);
+    }
     if (type.nullable) fputc('?', file);
 }
 
@@ -125,10 +128,8 @@ static bool callable(VParser *p, const VFunction *fn) {
     if (fn->class_method) return false;
     if (fn->entry || fn->async || fn->variadic || !supported_type(p, fn->result)) return false;
     if (fn->result.array) {
-        VType element = fn->result;
-        element.array = false;
+        VType element = vala_array_element(fn->result);
         if (element.boxed_value ||
-            (vala_owns_storage(p, element) && !vala_owns_string(element) && !fn->result.unowned) ||
             (!vala_posix_profile() && vala_types_equal(element, VT(TY_BOOL))))
             return false;
     }

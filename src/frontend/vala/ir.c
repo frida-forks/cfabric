@@ -299,7 +299,8 @@ static VExpr unbox_value(VParser *p, VExpr value) {
 VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast) {
     value = vala_rvalue(p, value);
     VType from = value.type;
-    if (vala_types_equal(from, type) || vala_is_subtype(p, from, type)) {
+    if (vala_types_equal(from, type) || vala_is_subtype(p, from, type) ||
+        (from.array && type.array && vala_is_subtype(p, vala_array_element(from), vala_array_element(type)))) {
         value.type = type;
         return value;
     }
@@ -796,8 +797,7 @@ VExpr vala_call_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t count) {
 }
 
 static uint16_t terminated_array_length(VParser *p, VExpr array) {
-    VType element = array.type;
-    element.array = false;
+    VType element = vala_array_element(array.type);
     VType integer = VT(TY_I32);
     VExpr count = {.type = integer, .place = V_SLOT, .wire = vala_slot(p, integer)};
     VType pointer = VP(TY_VOID);
@@ -1233,9 +1233,17 @@ VExpr vala_own(VParser *p, VExpr value) {
         value.wire = address;
         value.temporary_record = true;
     } else if (value.type.array) {
+        VType pointer = VP(TY_VOID);
+        VExpr storage = {.type = pointer, .place = V_SLOT, .wire = vala_slot(p, pointer)};
+        vala_assign(p, storage, vala_value(pointer, vala_int(p, 0)), true);
+        uint32_t done = cf_new_label(vala_line(p));
+        vala_branch(p, OP_BRZ, value.wire, done);
         VExpr copy = vala_new_array(p, value.type, value.length);
         copy_array(p, copy, value);
-        value = copy;
+        vala_assign(p, storage, vala_value(pointer, copy.wire), false);
+        vala_branch(p, OP_LABEL, V_NONE, done);
+        value.type.unowned = false;
+        value.wire = vala_rvalue(p, storage).wire;
     } else if (vala_types_equal(value.type, VT(V_STRING))) {
         const char *symbol = vala_posix_profile() ? "strdup" : "g_strdup";
         const VBinding strdup_fn = {.path = symbol, .symbol = symbol, .result = VT(V_STRING),
@@ -1335,17 +1343,16 @@ uint16_t vala_allocate(VParser *p, uint32_t size) {
 }
 
 static uint16_t array_bytes(VParser *p, VType type, uint16_t length) {
-    type.array = false;
-    return vala_op(p, OP_MUL, length, vala_int(p, vala_size(p, type)));
+    uint32_t size = vala_size(p, vala_array_element(type));
+    return size == 1 ? length : vala_op(p, OP_MUL, length, vala_int(p, size));
 }
 
-static VType array_element(VType array) {
-    array.array = array.unowned = false;
-    return array;
+static bool array_has_pointer_terminator(VParser *p, VType element) {
+    return vala_owns_string(element) || vala_is_class(p, element);
 }
 
 VExpr vala_array_item(VParser *p, VExpr array, uint16_t index) {
-    VType type = array_element(array.type);
+    VType type = vala_array_element(array.type);
     uint16_t offset = array_bytes(p, array.type, index);
     return (VExpr){.type = type, .place = V_MEMORY, .length = V_NONE,
                    .wire = vala_op(p, OP_ADD, array.wire, offset), .managed_string = vala_owns_string(type)};
@@ -1389,14 +1396,14 @@ static void manage_array_items(VParser *p, VExpr source, VExpr destination) {
 }
 
 static void release_array(VParser *p, VExpr array) {
-    if (vala_owns_storage(p, array_element(array.type)))
+    if (vala_owns_storage(p, vala_array_element(array.type)))
         manage_array_items(p, array, vala_value(array.type, V_NONE));
     vala_free(p, array.wire);
 }
 
 VExpr vala_new_array(VParser *p, VType type, uint16_t length) {
     uint16_t bytes = array_bytes(p, type, length);
-    uint32_t extra = vala_owns_string(array_element(type)) ? cf_ptr_size() : 1;
+    uint32_t extra = array_has_pointer_terminator(p, vala_array_element(type)) ? cf_ptr_size() : 1;
     uint16_t max = vala_int(p, cf_ptr_size() == 4 ? UINT32_MAX - extra : INT64_MAX);
     vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LS, bytes, max, V_NONE, 0));
     type.unowned = false;
@@ -1407,7 +1414,7 @@ VExpr vala_new_array(VParser *p, VType type, uint16_t length) {
 }
 
 static void copy_array(VParser *p, VExpr destination, VExpr source) {
-    if (vala_owns_storage(p, array_element(destination.type))) {
+    if (vala_owns_storage(p, vala_array_element(destination.type))) {
         manage_array_items(p, source, destination);
         return;
     }
@@ -1425,15 +1432,15 @@ static void copy_array(VParser *p, VExpr destination, VExpr source) {
 VExpr vala_append_array(VParser *p, VExpr target, VExpr element) {
     if (!target.managed_array || target.place != V_SLOT || target.read_only)
         cf_die(vala_line(p), "Vala: array append requires an owning array variable");
-    VType type = array_element(target.type);
+    VType type = vala_array_element(target.type);
     element = vala_convert(p, element, type, false);
     VExpr value = vala_rvalue(p, target);
     vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LO, value.length,
                                   vala_int(p, INT32_MAX), V_NONE, 0));
     uint16_t length = vala_op(p, OP_ADD, value.length, vala_int(p, 1));
     uint16_t bytes = array_bytes(p, target.type, length);
-    bool string = vala_owns_string(type);
-    if (string) bytes = vala_op(p, OP_ADD, bytes, vala_int(p, cf_ptr_size()));
+    bool terminated = array_has_pointer_terminator(p, type);
+    if (terminated) bytes = vala_op(p, OP_ADD, bytes, vala_int(p, cf_ptr_size()));
     VType size = VT(cf_ptr_size() == 4 ? TY_U32 : TY_U64);
     if (cf_ptr_size() == 4)
         vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LS, bytes,
@@ -1447,7 +1454,7 @@ VExpr vala_append_array(VParser *p, VExpr target, VExpr element) {
     result.length = length;
     result.owned_reference = true;
     vala_assign(p, vala_array_item(p, result, value.length), element, true);
-    if (string) {
+    if (terminated) {
         VExpr terminator = vala_array_item(p, result, length);
         vala_store_pointer(p, terminator.wire, 0, vala_int(p, 0));
     }

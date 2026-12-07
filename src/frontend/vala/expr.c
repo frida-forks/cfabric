@@ -887,15 +887,18 @@ static VExpr primary(VParser *p) {
         vala_require_runtime(p);
         VType type = vala_type(p, true);
         if (vala_take(p, '[')) {
-            if (type.array || vala_is_class(p, type) || vala_is_struct(p, type) ||
-                vala_types_equal(type, VT(TY_VOID)))
-                cf_die(vala_line(p), "Vala: array construction requires scalar elements");
+            if (type.array || type.boxed_value || vala_is_struct(p, type) || vala_types_equal(type, VT(TY_VOID)))
+                cf_die(vala_line(p), "Vala: unsupported array element type");
             int line = vala_line(p);
             VExpr size = vala_rvalue(p, vala_expr(p));
             vala_expect(p, ']', "']'");
             if (!vala_is_numeric(size.type) || vala_flags(size.type))
                 cf_die(line, "Vala: invalid array size");
             const Node *node = &g_cf.nodes[size.wire];
+            VType array_type = type;
+            array_type.array = true;
+            array_type.element_nullable = type.nullable;
+            array_type.nullable = false;
             if (node->op == OP_CONST) {
                 int64_t count = g_cf.consts[node->imm];
                 uint64_t bytes = (uint64_t)count * vala_size(p, type);
@@ -905,8 +908,7 @@ static VExpr primary(VParser *p) {
                     uint32_t align = vala_align(p, type);
                     uint16_t storage = vala_stack(p, bytes ? (uint32_t)bytes : align, align);
                     vala_copy(p, storage, V_NONE, (uint32_t)bytes, align);
-                    type.array = true;
-                    VExpr array = vala_value(type, storage);
+                    VExpr array = vala_value(array_type, storage);
                     array.length = size.wire;
                     array.stack_array = true;
                     return array;
@@ -914,8 +916,7 @@ static VExpr primary(VParser *p) {
             }
             vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LS, size.wire,
                                           vala_int(p, INT32_MAX), V_NONE, 0));
-            type.array = true;
-            return vala_new_array(p, type, size.wire);
+            return vala_new_array(p, array_type, size.wire);
         }
         if (!vala_is_class(p, type) && !vala_is_struct(p, type))
             cf_die(token.line, "Vala: 'new' requires a class or struct type");
@@ -1230,6 +1231,13 @@ static VExpr binary(VParser *p, int op, VExpr left, VExpr right) {
     left = vala_rvalue(p, left);
     right = vala_rvalue(p, right);
     bool equality = op == V_EQ || op == V_NE;
+    if (equality && ((left.type.array && right.type.base == V_NULL) ||
+                     (right.type.array && left.type.base == V_NULL))) {
+        VExpr result = compare(p, left.wire, right.wire, op == V_EQ ? CC_EQ : CC_NE, 0);
+        vala_discard(p, left);
+        vala_discard(p, right);
+        return result;
+    }
     if (left.type.boxed_value || right.type.boxed_value) {
         if (equality) return compare_value_boxes(p, left, right, op == V_NE);
         if (left.type.boxed_value) left = vala_convert(p, left, vala_box_contents(left.type), false);

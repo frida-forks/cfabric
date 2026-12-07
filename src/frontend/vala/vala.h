@@ -32,7 +32,7 @@ enum { V_STRING = TY_ARM_VA_LIST + 1, V_NULL, V_DELEGATE_BASE, V_GTYPE = V_DELEG
 typedef struct {
     uint16_t base;
     uint8_t stars;
-    bool array : 1, unowned : 1, nullable : 1, boxed_value : 1;
+    bool array : 1, unowned : 1, nullable : 1, boxed_value : 1, element_nullable : 1;
     uint8_t enum_kind;
 } VType;
 
@@ -738,6 +738,11 @@ static inline bool vala_is_enum(VType type) {
 }
 static inline bool vala_owns_value_box(VType type) {
     return type.boxed_value && !type.stars && !type.array && !type.unowned;
+}
+static inline VType vala_array_element(VType array) {
+    array.nullable = array.element_nullable;
+    array.array = array.unowned = array.element_nullable = false;
+    return array;
 }
 static inline VType vala_box_contents(VType type) {
     type.boxed_value = type.nullable = type.unowned = false;
