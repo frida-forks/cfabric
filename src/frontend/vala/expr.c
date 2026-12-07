@@ -77,7 +77,11 @@ static VExpr invoke_async(VParser *p, VFunction *fn, VExpr receiver, CfStr opera
     if (fn->receiver && receiver.wire == V_NONE)
         cf_die(vala_line(p), "Vala: async method requires an instance");
     p->yielding = false;
-    if (fn->receiver) receiver = hold_reference(p, receiver);
+    if (fn->receiver) {
+        bool base_call = receiver.base_receiver;
+        receiver = hold_reference(p, receiver);
+        receiver.base_receiver = base_call;
+    }
     VTemporary temporary;
     track_temporary(p, &temporary, &receiver);
     VExpr args[MAX_CALL_ARGS];

@@ -504,9 +504,12 @@ static void emit_class_init(VParser *p, uint16_t id, const VRecord *record) {
             vala_store_pointer(p, klass, (int32_t)vala_native_slot(p, origin), implementation);
         } else if (record->interface) {
             vala_store_pointer(p, klass, interface_slot(fn->virtual_slot), implementation);
+            if (fn->async) vala_store_pointer(p, klass, interface_slot(fn->virtual_slot + 1),
+                                              vala_core_pointer(p, fn->async_finish));
         } else {
             uint16_t address = vala_native_virtual_address(p, record, klass, fn->virtual_slot);
             vala_store_pointer(p, address, 0, implementation);
+            if (fn->async) vala_store_pointer(p, address, cf_ptr_size(), vala_core_pointer(p, fn->async_finish));
         }
     }
     install_properties(p, record, klass);
@@ -516,17 +519,18 @@ static void emit_class_init(VParser *p, uint16_t id, const VRecord *record) {
     end_helper(p, core, V_NONE);
 }
 
-static uint16_t interface_thunk(VParser *p, const VFunction *implementation) {
+static uint16_t interface_thunk(VParser *p, const VFunction *implementation, bool finish) {
     VFunction *fn = &p->unit->functions[implementation - p->unit->functions];
-    if (!fn->interface_thunk) {
-        const IPCore *method = &g_cf.cores[fn->core];
-        fn->interface_thunk = vala_native_core(p, "interface_thunk", method->num_params) + 1;
-        IPCore *thunk = &g_cf.cores[fn->interface_thunk - 1];
+    uint16_t *id = finish ? &fn->async_finish_thunk : &fn->interface_thunk;
+    if (!*id) {
+        const IPCore *method = &g_cf.cores[finish ? fn->async_finish : fn->core];
+        *id = vala_native_core(p, "interface_thunk", method->num_params) + 1;
+        IPCore *thunk = &g_cf.cores[*id - 1];
         thunk->ret_type = method->ret_type;
         memcpy(g_cf.param_types + thunk->param_offset, g_cf.param_types + method->param_offset,
                method->num_params * sizeof(*g_cf.param_types));
     }
-    return fn->interface_thunk - 1;
+    return *id - 1;
 }
 
 static void emit_interface_init(VParser *p, uint16_t record, const VInterface *entry) {
@@ -538,15 +542,20 @@ static void emit_interface_init(VParser *p, uint16_t record, const VInterface *e
         if (fn->record != entry->record || (!fn->virtual_slot && !fn->native_virtual)) continue;
         const VFunction *impl = vala_interface_implementation(p, record, fn);
         if (impl == fn) continue;
-        uint16_t target = impl->virtual_slot ? interface_thunk(p, impl) : impl->core;
+        uint16_t target = impl->virtual_slot ? interface_thunk(p, impl, false) : impl->core;
         int32_t offset = fn->native_virtual ? (int32_t)vala_native_slot(p, fn) : interface_slot(fn->virtual_slot);
         vala_store_pointer(p, table, offset, vala_core_pointer(p, target));
+        if (fn->async) {
+            uint16_t finish = impl->virtual_slot ? interface_thunk(p, impl, true) : impl->async_finish;
+            vala_store_pointer(p, table, interface_slot(fn->virtual_slot + 1), vala_core_pointer(p, finish));
+        }
     }
     end_helper(p, core, V_NONE);
 }
 
-static void emit_interface_thunk(VParser *p, const VFunction *method) {
-    IPCore *core = begin_helper(p, method->interface_thunk - 1);
+static void emit_interface_thunk(VParser *p, const VFunction *method, bool finish) {
+    uint16_t id = finish ? method->async_finish_thunk : method->interface_thunk;
+    IPCore *core = begin_helper(p, id - 1);
     VExpr args[MAX_CALL_ARGS];
     for (uint8_t i = 0; i < core->num_params; i++) {
         CType abi = g_cf.param_types[core->param_offset + i];
@@ -554,8 +563,10 @@ static void emit_interface_thunk(VParser *p, const VFunction *method) {
         args[i] = vala_value(type, vala_read_parameter(p, type));
     }
     bool hidden_result = vala_is_struct(p, method->result) || vala_delegate_has_target(p, method->result);
-    uint16_t target = vala_virtual_target(p, method, args[hidden_result].wire);
-    VType result = vala_is_struct(p, method->result) ? VT(TY_VOID) : method->result;
+    VFunction dispatch = *method;
+    dispatch.virtual_slot += finish;
+    uint16_t target = vala_virtual_target(p, &dispatch, args[hidden_result].wire);
+    VType result = vala_is_struct(p, method->result) || (method->async && !finish) ? VT(TY_VOID) : method->result;
     uint16_t value = vala_call_abi(p, OP_CALL_IND, target, result, args, core->num_params, core->num_params);
     end_helper(p, core, vala_types_equal(result, VT(TY_VOID)) ? V_NONE : value);
 }
@@ -706,8 +717,11 @@ void vala_emit_gtypes(VParser *p) {
             end_helper(p, core, V_NONE);
         }
     }
-    for (uint16_t i = 0; i < p->unit->function_count; i++)
-        if (p->unit->functions[i].interface_thunk) emit_interface_thunk(p, &p->unit->functions[i]);
+    for (uint16_t i = 0; i < p->unit->function_count; i++) {
+        const VFunction *method = &p->unit->functions[i];
+        if (method->interface_thunk) emit_interface_thunk(p, method, false);
+        if (method->async_finish_thunk) emit_interface_thunk(p, method, true);
+    }
     if (p->unit->fundamental_ref != V_NONE) {
         emit_fundamental_reference(p, true);
         emit_fundamental_reference(p, false);

@@ -2140,6 +2140,100 @@ def test_async(directory, hosted):
     assert rejected.returncode == 1 and "possibly unassigned" in rejected.stderr, rejected.stderr
 
 
+def test_async_dispatch(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not pkg_config or run(pkg_config, "--exists", "gio-2.0").returncode:
+        return
+    dispatch = fixture(directory, "async_dispatch.vala", """
+        interface Fetcher : GLib.Object {
+            public abstract async int get_number (int value);
+        }
+        abstract class Provider : GLib.Object, Fetcher {
+            public abstract async int get_number (int value);
+            public virtual async int adjust (int value) {
+                GLib.Idle.add (adjust.callback);
+                yield;
+                return value + 1;
+            }
+        }
+        class Supplier : Provider {
+            public override async int get_number (int value) {
+                return yield adjust (value);
+            }
+            public override async int adjust (int value) {
+                int base_value = yield base.adjust (value);
+                return base_value + 1;
+            }
+        }
+        async int main (string[] args) {
+            Provider provider = new Supplier ();
+            Fetcher fetcher = provider;
+            int first = yield provider.get_number (10);
+            int second = yield fetcher.get_number (11);
+            int third = yield provider.adjust (15);
+            if (args.length != 2 || args[1] != "hello") return 3;
+            return first + second + third;
+        }
+    """)
+    begin_end = fixture(directory, "async_begin_end.vala", """
+        errordomain DispatchError { FAILED }
+        abstract class AsyncAction : GLib.Object {
+            public abstract async int run (bool fail) throws DispatchError;
+        }
+        class ComputeAction : AsyncAction {
+            public override async int run (bool fail) throws DispatchError {
+                if (fail) throw new DispatchError.FAILED ("failed");
+                return 42;
+            }
+        }
+        int main () {
+            AsyncAction action = new ComputeAction ();
+            int result = 0;
+            action.run.begin (true, (sender, completed) => {
+                try { result = action.run.end (completed); }
+                catch (DispatchError error) { result = error.message == "failed" ? 42 : 1; }
+            });
+            while (result == 0) GLib.MainContext.default ().iteration (true);
+            return result;
+        }
+    """)
+    void_main = fixture(directory, "async_void_main.vala", """
+        async void main () {
+            GLib.Idle.add (main.callback);
+            yield;
+            print ("complete\n");
+        }
+    """)
+    for source, arguments, output, status in (
+        (dispatch, ("hello",), "", 42), (begin_end, (), "", 42), (void_main, (), "complete\n", 0)
+    ):
+        args = (CFABRIC, "--pkg", "gio-2.0")
+        for options in ({}, {"CF_NO_OPT": "1"}):
+            env = {**os.environ, "G_DEBUG": "fatal-warnings", **options}
+            expect(run(*args, source, "--", *arguments, env=env), output, code=status)
+        if hosted:
+            executable = directory / "async_dispatch"
+            expect(run(*args, "-o", executable, source))
+            expect(run(executable, *arguments), output, code=status)
+        valac = shutil.which("valac")
+        if valac:
+            executable = directory / "async_dispatch_reference"
+            result = run(valac, "--pkg", "gio-2.0", "-o", executable, source, cwd=directory)
+            assert result.returncode == 0, result.stderr
+            expect(run(executable, *arguments), output, code=status)
+
+    bad = fixture(directory, "async_override_mismatch.vala", """
+        abstract class AsyncAction : GLib.Object {
+            public abstract async int run ();
+        }
+        class ComputeAction : AsyncAction {
+            public override int run () { return 42; }
+        }
+    """)
+    result = run(CFABRIC, "--pkg", "gio-2.0", "--emit-only", bad)
+    assert result.returncode == 1 and "incompatible override" in result.stderr, result.stderr
+
+
 def test_native_callbacks(directory, hosted):
     examples = ROOT / "examples/vala"
     if shutil.which("valac") and shutil.which("pkg-config") and run("pkg-config", "--exists", "glib-2.0").returncode == 0:
@@ -2957,6 +3051,7 @@ def main():
         test_imported_dispatch(directory, hosted)
         test_nullable_values(directory, hosted)
         test_async(directory, hosted)
+        test_async_dispatch(directory, hosted)
         test_native_callbacks(directory, hosted)
         test_managed_aggregates(directory, hosted)
         test_foreach_protocol(directory, hosted)

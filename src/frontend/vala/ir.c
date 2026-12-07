@@ -239,6 +239,9 @@ VExpr vala_rvalue(VParser *p, VExpr value) {
         if (!vala_is_struct(p, value.type)) {
             if (vala_delegate_has_target(p, value.type))
                 value.length = vala_load_pointer(p, value.wire, value.offset + cf_ptr_size());
+            if (value.frame_array)
+                value.length = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_I32, value.wire,
+                                         V_NONE, V_NONE, value.offset + cf_ptr_size());
             value.wire = vala_node(p, OP_MEM_LD, flags | FLAG_PURE, mem_kind(value.type),
                                    value.wire, V_NONE, V_NONE, value.offset);
         } else if (value.offset) {
@@ -535,6 +538,9 @@ void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
         if (delegate)
             vala_store_pointer(p, target.wire, target.offset + cf_ptr_size(),
                                source.length == V_NONE ? vala_int(p, 0) : source.length);
+        if (target.frame_array)
+            vala_node(p, OP_MEM_ST, 0, MEM_I32, target.wire, V_NONE, source.length,
+                      target.offset + cf_ptr_size());
     }
 }
 

@@ -363,6 +363,15 @@ local assignment, or return value. Use `GLib.Idle.add (method.callback)` or
 `GLib.Timeout.add (interval, method.callback)` followed by `yield;` to resume
 through a GLib source callback.
 
+Virtual and abstract async methods dispatch both the start and finish calls
+through the runtime type. This works with `yield`, `.begin()` and `.end()`,
+and calls through GObject interfaces. An override can use `yield base.method ()`
+to invoke its parent's implementation.
+
+An `async main` can return `void` or `int` and take an optional
+`string[] args` parameter. CFabric runs a GLib main loop until the entry
+point finishes and uses its integer result as the process exit status.
+
 `GLib.HashTable<K,V>` supports string, pointer, GObject, and up to 32-bit
 integer keys and values. The constructor accepts native hash and equality
 callbacks such as `GLib.str_hash` and `GLib.str_equal`. The table owns its

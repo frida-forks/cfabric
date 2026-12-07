@@ -702,8 +702,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                     cf_die(line, "Vala: parameter 'result' conflicts with the postcondition result");
         }
     }
-    if (fn->async && (ctor || fn->virtual_decl || fn->override || fn->requires || fn->ensures ||
-                      p->specialization || (!record && cf_str_eq(name, CF_STR_LIT("main")))))
+    if (fn->async && (ctor || fn->requires || fn->ensures || p->specialization))
         cf_die(vala_line(p), "Vala: unsupported async declaration modifier or contract");
     if (fn->receiver && fn->receiver_last) {
         positions[abi_count] = -1;
@@ -772,7 +771,18 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     core->num_params = abi_count;
     core->param_offset = cf_reserve_param_types(abi_count);
     if (abi_count) memcpy(g_cf.param_types + core->param_offset, types, abi_count * sizeof(*types));
-    if (fn->async) vala_define_async(p, fn, types, abi_count, core->name, attr.finish_name);
+    if (fn->async) {
+        if (fn->entry) {
+            fn->core = vala_native_core(p, "async_main", 0);
+            if (fn->count) {
+                /* The native entry uses argc, argv. The async method uses argv, length. */
+                CType swap = types[0];
+                types[0] = types[1];
+                types[1] = swap;
+            }
+        }
+        vala_define_async(p, fn, types, abi_count, g_cf.cores[fn->core].name, attr.finish_name);
+    }
     if (fn->abstract) {
         vala_expect(p, ';', "';' after abstract method");
         return;
@@ -2674,7 +2684,7 @@ static void emit_return(VParser *p, VExpr value) {
         if (local_var->owns) vala_copy(p, output.wire, V_NONE, size, align);
         vala_branch(p, OP_LABEL, V_NONE, done);
     }
-    if (p->function->entry && vala_types_equal(type, VT(TY_VOID)))
+    if (p->function->entry && !p->async && vala_types_equal(type, VT(TY_VOID)))
         value = vala_value(VT(TY_I32), vala_int(p, 0));
     unwind_locals(p, NULL, 0);
     if (p->async) {
@@ -2982,10 +2992,10 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
         vala_async_enter(p, &async);
         for (uint8_t i = 0; i < fn->count; i++) {
             const VParam *param = &p->unit->params[fn->params + i];
-            VExpr value = vala_async_local(p, param->type);
+            VExpr value = vala_async_parameter(p, param->type);
             if (captured_local(p, param->name, value.type))
                 cf_die(vala_line(p), "Vala: async parameters cannot be captured");
-            local(p, param->name, value, value.managed_string || vala_owns_class(p, value.type) ||
+            local(p, param->name, value, value.managed_string || value.managed_array || vala_owns_class(p, value.type) ||
                                        vala_owns_value_box(value.type));
         }
         goto body;

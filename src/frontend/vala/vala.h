@@ -134,7 +134,7 @@ typedef struct {
     CfStr native_member, native_header, export_name;
     uint16_t record, core, virtual_slot, interface_implementation, interface_thunk;
     uint16_t constructor_target, accessor_origin, contract_core, dispatch_origin;
-    uint16_t async_finish, async_resume, async_continue;
+    uint16_t async_finish, async_resume, async_continue, async_finish_thunk;
     uint8_t count;
     uint8_t abi_count, abi_order[MAX_CALL_ARGS];
     uint16_t capture_count;
@@ -351,7 +351,7 @@ typedef struct {
     bool managed_string;  /* owning string storage or a borrow from it */
     bool temporary_record, read_only, constant, boxed;
     bool subscript_owner, subscript_key_owner;
-    bool stack_array, managed_array;
+    bool stack_array, managed_array, frame_array;
     bool property, base_receiver, assignment_out;
 } VExpr;
 
@@ -560,6 +560,7 @@ void vala_async_enter(VParser *p, VAsyncState *state);
 void vala_async_leave(VParser *p);
 void vala_async_complete(VParser *p, VExpr value);
 VExpr vala_async_local(VParser *p, VType type);
+VExpr vala_async_parameter(VParser *p, VType type);
 VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *args, uint8_t count,
                       VExpr callback, bool wait);
 VExpr vala_async_end(VParser *p, const VFunction *fn, VExpr receiver, VExpr result);

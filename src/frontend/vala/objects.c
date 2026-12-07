@@ -2,7 +2,8 @@
 
 static bool same_signature(VParser *p, const VFunction *method, const VFunction *base) {
     if (!vala_types_equal(method->result, base->result) ||
-        method->result.unowned != base->result.unowned || method->count != base->count)
+        method->result.unowned != base->result.unowned || method->count != base->count ||
+        method->async != base->async)
         return false;
     for (uint8_t i = 0; i < method->count; i++) {
         const VParam *a = &p->unit->params[method->params + i];
@@ -35,7 +36,9 @@ static const VFunction *virtual_implementation(VParser *p, uint16_t record, uint
     for (; record != V_NO_RECORD; record = p->unit->records[record].parent) {
         for (uint16_t i = 0; i < p->unit->function_count; i++) {
             const VFunction *method = &p->unit->functions[i];
-            if (method->record == record && method->virtual_slot == slot) return method;
+            if (method->record == record && method->virtual_slot &&
+                (method->virtual_slot == slot || (method->async && method->virtual_slot + 1 == slot)))
+                return method;
         }
     }
     return NULL;
@@ -185,6 +188,8 @@ static void resolve_class(VParser *p, uint16_t id) {
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
         VFunction *method = &p->unit->functions[i];
         if (method->record != id) continue;
+        if (method->async && method->receiver && !method->external && !record->gobject)
+            cf_die(vala_line(p), "Vala: async instance methods require a GObject receiver");
         if (method->override) {
             VFunction *base = matching_member(p, parent, method, false);
             if (!base) base = overridden_interface_method(p, id, method);
@@ -202,11 +207,16 @@ static void resolve_class(VParser *p, uint16_t id) {
             if (origin->native_virtual && !p->unit->records[origin->record].interface) {
                 p->unit->functions[origin - p->unit->functions].native_slot_needed = true;
             } else {
-                method->virtual_slot = p->unit->records[base->record].interface ?
-                    ++record->virtual_count : base->virtual_slot;
+                if (p->unit->records[base->record].interface) {
+                    method->virtual_slot = record->virtual_count + 1;
+                    record->virtual_count += 1 + method->async;
+                } else {
+                    method->virtual_slot = base->virtual_slot;
+                }
             }
         } else if (method->virtual_decl) {
-            method->virtual_slot = ++record->virtual_count;
+            method->virtual_slot = record->virtual_count + 1;
+            record->virtual_count += 1 + method->async;
         }
     }
     if (!record->interface && !record->foreign) check_interfaces(p, id);
