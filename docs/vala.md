@@ -431,7 +431,8 @@ library. Use the platform's shared-library suffix for the output.
 sibling header unless you specify `-H` or `--header`.
 The GIR filename supplies its namespace and version.
 
-The generated interface covers public enums and flags, public functions with supported scalar,
+The generated interface covers public enums, flags, and error domains.
+It covers public functions with supported scalar,
 string, pointer, input array, and ref/out types, and public GObject classes
 with supported constructors, methods, and property accessors. The header
 declares opaque GObject class types and their GType registration functions.

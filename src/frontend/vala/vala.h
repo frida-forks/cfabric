@@ -605,6 +605,8 @@ VConstantDecl *vala_error_code(VParser *p, VErrorSpec spec);
 bool vala_error_covered(const VParser *p, uint32_t first, uint32_t count, VErrorSpec effect);
 bool vala_errors_compatible(const VParser *p, uint32_t first, uint32_t count, uint32_t allowed, uint32_t capacity);
 VExpr vala_error_quark(VParser *p, uint16_t domain);
+void vala_error_quark_symbol(VParser *p, const VRecord *record, char *out);
+void vala_error_quark_name(VParser *p, const VRecord *record, char *out);
 void vala_prepare_error_domains(VParser *p);
 void vala_emit_error_domains(VParser *p);
 VExpr vala_new_error(VParser *p, VErrorSpec spec, CfStr constructor, VExpr *args, uint8_t count);

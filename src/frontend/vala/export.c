@@ -31,6 +31,10 @@ static bool public_enum(const VRecord *record) {
            !record->enclosing;
 }
 
+static bool public_error_domain(const VRecord *record) {
+    return record->error_core && record->access == V_ACCESS_PUBLIC && !record->enclosing;
+}
+
 static const VRecord *type_record(VParser *p, VType type) {
     return type.base >= TY_STRUCT_BASE && type.base < TY_STRUCT_BASE + p->unit->record_count ?
            &p->unit->records[type.base - TY_STRUCT_BASE] : NULL;
@@ -259,6 +263,26 @@ static void gir_function(FILE *file, VParser *p, const VFunction *fn, const char
     fprintf(file, "    </%s>\n", kind);
 }
 
+static void vapi_errors(FILE *file, VParser *p, const VFunction *fn) {
+    if (!fn->error_count) return;
+    const VErrorSpec *errors = &p->unit->error_specs[fn->errors];
+    for (uint32_t i = 0; i < fn->error_count; i++) {
+        if (!public_error_domain(&p->unit->records[errors[i].domain])) {
+            fputs(" throws GLib.Error", file);
+            return;
+        }
+    }
+    bool first = true;
+    for (uint32_t i = 0; i < fn->error_count; i++) {
+        bool repeated = false;
+        for (uint32_t j = 0; j < i; j++) repeated |= errors[j].domain == errors[i].domain;
+        if (repeated) continue;
+        fputs(first ? " throws " : ", ", file);
+        record_name(file, &p->unit->records[errors[i].domain], true);
+        first = false;
+    }
+}
+
 static void emit_function(ApiFiles *files, VParser *p, VFunction *fn, const VRecord *record) {
     char symbol[CF_IDENT_SIZE];
     char accessor[CF_IDENT_SIZE];
@@ -319,7 +343,7 @@ static void emit_function(ApiFiles *files, VParser *p, VFunction *fn, const VRec
             fprintf(file, " arg%u", i);
         }
         fputc(')', file);
-        if (fn->error_count) fputs(" throws GLib.Error", file);
+        vapi_errors(file, p, fn);
         fputs(";\n", file);
         if (!record && fn->space.len) fputs("}\n", file);
     }
@@ -365,6 +389,20 @@ static void check_space(ApiFiles *files, CfStr space) {
                CF_STR_FMT(files->space), CF_STR_FMT(space));
 }
 
+static void emit_quark_alias(VParser *p, uint16_t domain, const char *name) {
+    for (uint16_t i = 0; i < g_cf.core_count; i++)
+        if (!strcmp(g_cf.cores[i].name, name)) cf_die(vala_line(p), "Vala: duplicate quark symbol '%s'", name);
+    uint16_t id = vala_native_core(p, "quark_alias", 0);
+    IPCore *core = p->core = &g_cf.cores[id];
+    strcpy(core->name, name);
+    core->is_static = false;
+    core->ret_type = vala_abi_type(VT(TY_U32));
+    core->start_node = g_cf.node_count;
+    VExpr quark = vala_error_quark(p, domain);
+    vala_node(p, OP_RET, 0, 0, quark.wire, V_NONE, V_NONE, 0);
+    core->end_node = g_cf.node_count;
+}
+
 static void emit_enum(ApiFiles *files, VParser *p, uint16_t id) {
     const VRecord *record = &p->unit->records[id];
     check_space(files, record->space);
@@ -374,6 +412,12 @@ static void emit_enum(ApiFiles *files, VParser *p, uint16_t id) {
     }
     const char *getter = record->enum_type_core ? g_cf.cores[record->enum_type_core - 1].name : NULL;
     bool flags = record->enum_kind == 2;
+    bool error = public_error_domain(record);
+    char quark_symbol[CF_IDENT_SIZE];
+    if (error) {
+        vala_error_quark_symbol(p, record, quark_symbol);
+        if (strcmp(quark_symbol, record->error_quark)) emit_quark_alias(p, id, quark_symbol);
+    }
     const char *tag = flags ? "bitfield" : "enumeration";
     if (files->header) fputs("typedef enum {\n", files->header);
     if (files->vapi) {
@@ -386,7 +430,7 @@ static void emit_enum(ApiFiles *files, VParser *p, uint16_t id) {
         else fputs(", has_type_id = false", file);
         fputs(")]\n", file);
         if (flags) fputs("  [Flags]\n", file);
-        fprintf(file, "  public enum %.*s {\n", CF_STR_FMT(record->name));
+        fprintf(file, "  public %s %.*s {\n", error ? "errordomain" : "enum", CF_STR_FMT(record->name));
     }
     if (files->gir) {
         FILE *file = files->gir;
@@ -396,6 +440,11 @@ static void emit_enum(ApiFiles *files, VParser *p, uint16_t id) {
             fputs("\" glib:type-name=\"", file);
             record_name(file, record, false);
             fprintf(file, "\" glib:get-type=\"%s", getter);
+        }
+        if (error) {
+            char quark[CF_IDENT_SIZE];
+            vala_error_quark_name(p, record, quark);
+            fprintf(file, "\" glib:error-domain=\"%s", quark);
         }
         fputs("\">\n", file);
     }
@@ -421,6 +470,15 @@ static void emit_enum(ApiFiles *files, VParser *p, uint16_t id) {
         record_name(files->header, record, false);
         fputs(";\n", files->header);
         if (getter) fprintf(files->header, "GType %s(void);\n", getter);
+        if (error) {
+            fprintf(files->header, "GQuark %s(void);\n", record->error_quark);
+            if (strcmp(quark_symbol, record->error_quark))
+                fprintf(files->header, "GQuark %s(void);\n", quark_symbol);
+            fputs("#define ", files->header);
+            for (size_t j = 0; j < strlen(quark_symbol) - (sizeof("_quark") - 1); j++)
+                fputc(toupper((unsigned char)quark_symbol[j]), files->header);
+            fprintf(files->header, " (%s())\n", record->error_quark);
+        }
     }
     if (files->vapi) {
         fputs("  }\n", files->vapi);
@@ -461,7 +519,8 @@ void vala_emit_public_api(VParser *p) {
                 CF_STR_FMT(files.space), CF_STR_FMT(files.version), vala_cli.library_file);
     }
     for (uint16_t i = 0; i < p->unit->record_count; i++)
-        if (public_enum(&p->unit->records[i])) emit_enum(&files, p, i);
+        if (public_enum(&p->unit->records[i]) || public_error_domain(&p->unit->records[i]))
+            emit_enum(&files, p, i);
     for (uint16_t i = 0; i < p->unit->record_count; i++) {
         VRecord *record = &p->unit->records[i];
         if (!public_record(record)) continue;

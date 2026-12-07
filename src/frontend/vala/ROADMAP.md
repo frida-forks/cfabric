@@ -87,10 +87,11 @@ appears in [Remaining work](#remaining-work).
   native calls. Fixtures implement `GLib.Initable` and override a GTK class
   vfunc using an offset derived from installed headers.
 - [x] **Shared-library outputs.** Hosted ARM64 builds emit C headers, VAPIs,
-  and GIR for public enums and flags, supported functions, and opaque GObject classes, including
-  constructors, methods, property accessors, and GType getters. The fixture
-  compiles the GIR and runs C, CFabric Vala, and `valac` clients against the
-  generated library when the corresponding tools are installed.
+  and GIR for public enums, flags, and error domains, supported functions,
+  and opaque GObject classes with supported constructors, methods, property
+  accessors, and GType getters. The fixture compiles the GIR and runs C,
+  CFabric Vala, and `valac` clients against the generated library when the
+  corresponding tools are installed.
 - [x] **Runtime profiles and checked views.** GObject and POSIX have
   separate runtime defaults and conditional symbols. POSIX can explicitly
   import native packages. CFabric's optional `--checked-views` mode checks
@@ -110,7 +111,7 @@ appears in [Remaining work](#remaining-work).
 | Native delegates and aggregate ABI | Support native entry points that receive stateful delegate inputs, return them directly, or use them in virtual methods. Add aggregate and array callback signatures and owning array captures. Verify managed struct layouts and ownership across C and Vala, including by-value records and native array returns. Support Vala-defined variadic methods and `va_list`. |
 | Async | Support suspension inside larger expressions and through more callback forms. Extend async signatures to arrays, records, delegates, and `ref` and `out` parameters. Cover imported async virtual methods and the associated start and finish ABI. |
 | VAPI and imported APIs | Complete `[CCode]` argument, receiver, array length, callback target, and ownership handling. Resolve native constants, macros, and inline APIs exposed by bindings. Use GIR metadata where needed and support availability annotations, dynamic objects, and D-Bus generation. Broaden imported interface and vfunc coverage across packages and hosted targets. |
-| Library exports | Extend C headers, VAPIs, and GIR to structs, error domains, delegates, interfaces, signals, and async methods. Cover returned arrays, more parent types, and native subclassing and virtual override declarations in generated headers. |
+| Library exports | Extend C headers, VAPIs, and GIR to structs, delegates, interfaces, signals, and async methods. Cover returned arrays, more parent types, and native subclassing and virtual override declarations in generated headers. |
 | Runtime and target coverage | Audit implicit packages, predefined symbols, and runtime calls against each reference profile. Extend libc-only link checks across supported hosted targets. Qualify runtime-independent WebAssembly and Verilog separately from native features that require GLib or GIO. |
 
 The opt-in checked view subset is a CFabric extension. Broader ownership

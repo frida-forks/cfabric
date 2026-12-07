@@ -18,6 +18,24 @@ void vala_import_error(VParser *p) {
     };
 }
 
+static const char quark_suffix[] = "_quark";
+
+void vala_error_quark_symbol(VParser *p, const VRecord *record, char *out) {
+    size_t used = 0, capacity = CF_IDENT_SIZE - sizeof(quark_suffix);
+    if (record->space.len) {
+        used = vala_native_words(p, out, used, capacity - 1, record->space);
+        out[used++] = '_';
+    }
+    used = vala_native_words(p, out, used, capacity, record->name);
+    memcpy(out + used, quark_suffix, sizeof(quark_suffix));
+}
+
+void vala_error_quark_name(VParser *p, const VRecord *record, char *out) {
+    vala_error_quark_symbol(p, record, out);
+    for (char *c = out; *c; c++)
+        if (*c == '_') *c = '-';
+}
+
 void vala_error_domain(VParser *p, VRecord *record, VAttributes attr) {
     record->parent = p->unit->error_record;
     record->is_class = record->compact = record->foreign = record->defined = record->error_type = true;
@@ -30,19 +48,17 @@ void vala_error_domain(VParser *p, VRecord *record, VAttributes attr) {
     }
     size_t used = 0;
     if (attr.lower_case_cprefix.len) {
-        used = vala_native_words(p, symbol, used, CF_IDENT_SIZE - sizeof("_quark"), attr.lower_case_cprefix);
+        used = vala_native_words(p, symbol, used, CF_IDENT_SIZE - sizeof(quark_suffix), attr.lower_case_cprefix);
         if (used && symbol[used - 1] == '_') used--;
+    } else if (record->binding_source && cf_str_eq(record->space, CF_STR_LIT("GLib"))) {
+        symbol[used++] = 'g';
+        symbol[used++] = '_';
+        used = vala_native_words(p, symbol, used, CF_IDENT_SIZE - sizeof(quark_suffix), record->name);
     } else {
-        if (record->binding_source && cf_str_eq(record->space, CF_STR_LIT("GLib"))) {
-            symbol[used++] = 'g';
-            symbol[used++] = '_';
-        } else if (record->space.len) {
-            used = vala_native_words(p, symbol, used, CF_IDENT_SIZE - sizeof("_quark"), record->space);
-            symbol[used++] = '_';
-        }
-        used = vala_native_words(p, symbol, used, CF_IDENT_SIZE - sizeof("_quark"), record->name);
+        vala_error_quark_symbol(p, record, symbol);
+        return;
     }
-    memcpy(symbol + used, "_quark", sizeof("_quark"));
+    memcpy(symbol + used, quark_suffix, sizeof(quark_suffix));
 }
 
 VErrorSpec vala_error_spec(VParser *p) {
@@ -97,9 +113,7 @@ static VExpr load_error_quark(VParser *p, uint16_t domain) {
         return vala_call_binding(p, &quark, NULL, 0);
     }
     char name[CF_IDENT_SIZE];
-    strcpy(name, record->error_quark);
-    for (char *c = name; *c; c++)
-        if (*c == '_') *c = '-';
+    vala_error_quark_name(p, record, name);
     const VBinding quark = {.path = "error domain", .symbol = "g_quark_from_string",
                             .result = VT(TY_U32), .params = {VT(V_STRING)}, .count = 1, .flags = V_BIND_GLIB};
     VExpr arg = error_string(p, name);
