@@ -3805,6 +3805,7 @@ def test_native_terminated_arrays(directory, hosted):
             unowned string[] words = terminated_words (1);
             unowned double[] floats = terminated_floats ();
             if (numbers.length != 2 || words.length != 2 || words[1] != "last" ||
+                terminated_words (1).length != 2 ||
                 terminated_words (0).length != 0 || floats.length != 2 || floats[0] != 20.0)
                 return 1;
             return numbers[0] + numbers[1];

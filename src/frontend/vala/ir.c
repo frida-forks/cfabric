@@ -800,16 +800,20 @@ static uint16_t terminated_array_length(VParser *p, VExpr array) {
     element.array = false;
     VType integer = VT(TY_I32);
     VExpr count = {.type = integer, .place = V_SLOT, .wire = vala_slot(p, integer)};
+    VType pointer = VP(TY_VOID);
+    VExpr base = {.type = pointer, .place = V_SLOT, .wire = vala_slot(p, pointer)};
+    vala_assign(p, base, vala_value(pointer, array.wire), true);
     uint16_t zero = vala_int(p, 0);
     vala_assign(p, count, vala_value(integer, zero), true);
     uint32_t loop = cf_new_label(vala_line(p)), done = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRZ, array.wire, done);
-    uint8_t flags = vala_flags(element);
-    uint16_t terminator = flags ? vala_convert(p, vala_value(integer, zero), element, false).wire : zero;
     vala_branch(p, OP_LABEL, V_NONE, loop);
     uint16_t index = vala_rvalue(p, count).wire;
     uint16_t offset = vala_op(p, OP_MUL, index, vala_int(p, vala_size(p, element)));
-    uint16_t address = vala_op(p, OP_ADD, array.wire, offset);
+    uint16_t address = vala_op(p, OP_ADD, vala_rvalue(p, base).wire, offset);
+    uint8_t flags = vala_flags(element);
+    uint16_t terminator = flags ? vala_convert(p, vala_value(integer, vala_int(p, 0)), element, false).wire :
+                                  vala_int(p, 0);
     uint16_t value = vala_node(p, OP_MEM_LD, FLAG_PURE | flags, mem_kind(element), address, V_NONE, V_NONE, 0);
     uint16_t end = vala_node(p, flags ? OP_FCMP : OP_CMP, FLAG_PURE | FLAG_BOOL | (flags & FLAG_F32),
                               CC_EQ, value, terminator, V_NONE, 0);
@@ -1349,19 +1353,35 @@ VExpr vala_array_item(VParser *p, VExpr array, uint16_t index) {
 
 static void manage_array_items(VParser *p, VExpr source, VExpr destination) {
     VType integer = VT(TY_I32);
+    VType pointer = VP(TY_VOID);
+    /* Reload the addresses and bounds on every trip through the loop. */
     VExpr cursor = {.type = integer, .place = V_SLOT, .wire = vala_slot(p, integer)};
+    VExpr count = cursor;
+    count.wire = vala_slot(p, integer);
+    VExpr data = {.type = pointer, .place = V_SLOT, .wire = vala_slot(p, pointer)};
+    vala_assign(p, count, vala_value(integer, source.length), true);
+    vala_assign(p, data, vala_value(pointer, source.wire), true);
+    bool copy = destination.wire != V_NONE;
+    VExpr output = data;
+    if (copy) {
+        output.wire = vala_slot(p, pointer);
+        vala_assign(p, output, vala_value(pointer, destination.wire), true);
+    }
     vala_assign(p, cursor, vala_value(integer, vala_int(p, 0)), true);
     uint32_t loop = cf_new_label(vala_line(p)), done = cf_new_label(vala_line(p));
     vala_branch(p, OP_LABEL, V_NONE, loop);
     uint16_t index = vala_rvalue(p, cursor).wire;
-    uint16_t end = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HS, index, source.length, V_NONE, 0);
+    uint16_t end = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HS, index,
+                              vala_rvalue(p, count).wire, V_NONE, 0);
     vala_branch(p, OP_BRNZ, end, done);
+    source.wire = vala_rvalue(p, data).wire;
     VExpr item = vala_array_item(p, source, index);
-    if (destination.wire == V_NONE) {
+    if (copy) {
+        destination.wire = vala_rvalue(p, output).wire;
+        vala_assign(p, vala_array_item(p, destination, index), item, true);
+    } else {
         item.owned_reference = true;
         vala_discard(p, item);
-    } else {
-        vala_assign(p, vala_array_item(p, destination, index), item, true);
     }
     vala_assign(p, cursor, vala_value(integer, vala_op(p, OP_ADD, index, vala_int(p, 1))), false);
     vala_branch(p, OP_JMP, V_NONE, loop);
