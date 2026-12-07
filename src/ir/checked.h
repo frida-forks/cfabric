@@ -16,7 +16,7 @@ typedef enum {
 } CfCheckedType;
 
 typedef struct {
-    const char *name;
+    CfStr name;
     CfCheckedType type;
 } CfCheckedPlace;
 
@@ -72,7 +72,7 @@ typedef struct {
 typedef struct {
     CfCheckedSpan span;
     const char *message;
-    const char *place;
+    CfStr place;
 } CfCheckedError;
 
 bool cf_checked_verify(const CfCheckedFunction *fn, CfCheckedScratch *scratch, CfCheckedError *error);

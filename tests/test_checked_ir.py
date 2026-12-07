@@ -4,10 +4,14 @@ import argparse
 import math
 import os
 from pathlib import Path
+import platform
+import re
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
+import time
 
 
 TESTBENCH = """\
@@ -27,7 +31,7 @@ module testbench;
         integer cycles;
         begin
             @(negedge clk);
-            arg = choice;
+            arg = 64'hfedcba9876543200 | choice;
             start = 1;
             @(posedge clk);
             #1;
@@ -59,6 +63,48 @@ endmodule
 """
 
 DIAGNOSTIC = "checked_join:8:12: read of possibly uninitialized place 'x'\n"
+C_JOIN = """\
+long long checked_join(_Bool choice) {
+    long long x;
+    if (choice) {
+        x = 23;
+    } else {
+        x = 19;
+    }
+    return x;
+}
+"""
+C_NESTED = """\
+long long checked_scope(_Bool outer, _Bool inner) {
+    long long x = 4;
+    if (outer) {
+        long long x = 6;
+        if (inner) return x;
+    } else {
+        x = 10;
+    }
+    return x;
+}
+"""
+NATIVE_TIMER = """\
+#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include <time.h>
+extern long long checked_join(_Bool choice);
+static long long now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+int main(void) {
+    long long value = 0, start = now();
+    for (unsigned i = 0; i < 10000000; i++) value += checked_join(i & 1);
+    long long elapsed = now() - start;
+    if (value != 210000000) return 1;
+    printf("%lld\\n", elapsed);
+    return 0;
+}
+"""
 
 
 def run(*cmd, env=None, cwd=None, check=True):
@@ -75,6 +121,10 @@ def mode_env(optimized):
     else:
         env["CF_NO_OPT"] = "1"
     return env
+
+
+def hosted_arm64():
+    return platform.machine() in ("arm64", "aarch64") and sys.platform in ("darwin", "linux")
 
 
 def simulate(rtl):
@@ -113,6 +163,76 @@ def test(binary):
             print(f"{mode}: native and diagnostics passed, both RTL paths took 3 cycles")
 
 
+def test_source(compiler, disabled):
+    flags = (compiler, "--checked")
+    if disabled:
+        result = run(*flags, "--emit-only", "-e", C_JOIN, check=False)
+        assert result.returncode == 1 and "checked C was disabled at build time" in result.stderr, result
+        return
+
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        source = directory / "join.c"
+        rejected_output = directory / "reject.v"
+        cc = os.environ.get("CC", "cc")
+        for optimization in ("-O2", "-O0"):
+            source.write_text(C_JOIN)
+            netlist = run(*flags, optimization, "--emit-only", "--netlist", source, env=mode_env(True)).stderr
+            assert bool(re.search(r"\bMUX\b", netlist)) == (optimization == "-O2"), netlist
+            rtl = run(*flags, optimization, "--verilog", source).stdout
+            assert "module checked_join (" in rtl and "UNSUPPORTED" not in rtl, rtl
+            result = simulate(rtl)
+            if result is not None:
+                cycles = [line for line in result.splitlines() if line.startswith("choice ")]
+                assert cycles == ["choice 0 took 3 cycles", "choice 1 took 3 cycles"], result
+
+            if hosted_arm64():
+                source.write_text(C_JOIN + C_NESTED)
+                obj = directory / "join.o"
+                harness = directory / "harness.c"
+                harness.write_text(
+                    "long long checked_join(_Bool);\n"
+                    "long long checked_scope(_Bool, _Bool);\n"
+                    "int main(void) { return checked_join(0) != 19 || checked_join(1) != 23 ||\n"
+                    "    checked_scope(1, 1) != 6 || checked_scope(1, 0) != 4 ||\n"
+                    "    checked_scope(0, 0) != 10; }\n"
+                )
+                run(*flags, optimization, "-c", "-o", obj, source)
+                executable = directory / "native"
+                run(cc, harness, obj, "-o", executable)
+                run(executable)
+
+            for assignment in ("x = 23;", "x = 19;"):
+                source.write_text(C_JOIN.replace(assignment, ";"))
+                targets = [(("--emit-only",), None), (("--verilog", "-o", rejected_output), rejected_output)]
+                if hosted_arm64():
+                    rejected_object = directory / "reject.o"
+                    targets.append((("-c", "-o", rejected_object), rejected_object))
+                for target, output in targets:
+                    if output:
+                        output.write_text("existing output\n")
+                    result = run(*flags, optimization, *target, source, check=False)
+                    assert result.returncode == 1 and not result.stdout, result
+                    assert "line 8: read of possibly uninitialized place 'x'" in result.stderr, result
+                    if output:
+                        assert output.read_text() == "existing output\n"
+            run(compiler, optimization, "--emit-only", source)
+
+    for text, diagnostic in (
+        ("long long f(_Bool p) { while (p) {} return 0; }", "unsupported statement"),
+        ("long long f(void) { long long x = x; return x; }", "uninitialized place 'x'"),
+        ("long long f(_Bool p) { if (p) return 1; }", "without returning"),
+        ("long long f(void) { return 9223372036854775808LL; }", "integer literal in range"),
+    ):
+        result = run(*flags, "--emit-only", "-e", text, check=False)
+        assert result.returncode == 1 and diagnostic in result.stderr, result
+    result = run(*flags, "--lang=vala", "--verilog", "-e", "void main() {}", check=False)
+    assert result.returncode == 1 and "only supported by the C frontend" in result.stderr, result
+    result = run(*flags, "--wasm", "-e", C_JOIN, check=False)
+    assert result.returncode == 1 and "--checked requires" in result.stderr, result
+    print("checked C source: native, diagnostics and RTL passed at -O2 and -O0")
+
+
 def measure(binary):
     warmups, samples = 5, 25
     for optimized in (True, False):
@@ -138,12 +258,63 @@ def measure(binary):
                       f"(p95 {verify_ns[tail]})")
 
 
+def measure_source(before, after):
+    modes = (("before, legacy", (before,)), ("after, legacy", (after,)),
+             ("after, checked", (after, "--checked")))
+    warmups, samples = 5, 25
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        source, harness, obj = (directory / name for name in ("join.c", "timer.c", "join.o"))
+        source.write_text(C_JOIN)
+        harness.write_text(NATIVE_TIMER)
+        for optimization in ("-O2", "-O0"):
+            environments = [mode_env(optimization == "-O2")] * 2 + [mode_env(True)]
+            executables, timings = [], [[] for _ in modes]
+            for kind, (_, args) in enumerate(modes):
+                executable = directory / f"native_{kind}"
+                run(*args, optimization, "-c", "-o", obj, source, env=environments[kind])
+                run(os.environ.get("CC", "cc"), "-O2", harness, obj, "-o", executable)
+                executables.append(executable)
+            for i in range(warmups + samples):
+                for j in range(len(modes)):
+                    kind = (i + j) % len(modes)
+                    args = modes[kind][1]
+                    start = time.perf_counter_ns()
+                    result = run(*args, optimization, "--stats", "--emit-only", source,
+                                 env=environments[kind])
+                    wall_ns = time.perf_counter_ns() - start
+                    stats = re.search(r"compile=([\d.]+) us \| code=(\d+) B", result.stderr)
+                    assert stats, result.stderr
+                    exec_ns = int(run(executables[kind]).stdout)
+                    if i >= warmups:
+                        timings[kind].append((wall_ns, float(stats[1]), exec_ns, int(stats[2])))
+            print(optimization)
+            for (name, _), rows in zip(modes, timings):
+                wall, compile_us, execute, code = map(sorted, zip(*rows))
+                tail = math.ceil(samples * .95) - 1
+                print(f"  {name}: wall {statistics.median(wall) / 1e6:.3f} ms "
+                      f"(p95 {wall[tail] / 1e6:.3f}), "
+                      f"compiler {statistics.median(compile_us):.1f} us (p95 {compile_us[tail]:.1f}), "
+                      f"execute {statistics.median(execute) / 1e6:.3f} ms (p95 {execute[tail] / 1e6:.3f}), "
+                      f"{code[0]} code bytes")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
     parser.add_argument("--bench", action="store_true")
+    parser.add_argument("--compiler", type=Path)
+    parser.add_argument("--disabled", action="store_true")
+    parser.add_argument("--baseline", type=Path, help="measure checked C against a baseline compiler")
     args = parser.parse_args()
+    if args.baseline:
+        if not args.compiler or not hosted_arm64():
+            parser.error("--baseline requires --compiler and a hosted ARM64 system")
+        measure_source(args.baseline.resolve(), args.compiler.resolve())
+        return
     (measure if args.bench else test)(args.fixture.resolve())
+    if args.compiler and not args.bench:
+        test_source(args.compiler.resolve(), args.disabled)
 
 
 if __name__ == "__main__":

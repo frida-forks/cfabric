@@ -1440,6 +1440,22 @@ static void emit_tok(uint16_t kind, uint16_t len, uint32_t line, int64_t val) {
     t->val  = val;
 }
 
+#if CF_FRONTEND_CHECKED_C
+static void check_integer_literal(const char *start, const char *suffix, const char *end,
+                                  uint64_t value, uint32_t line) {
+    if (value > INT64_MAX || (*start == '0' && suffix - start > 1))
+        cf_die((int)line, "--checked C requires a signed decimal integer literal in range");
+    for (const char *p = start; p < suffix; p++) {
+        if (*p < '0' || *p > '9')
+            cf_die((int)line, "--checked C requires a signed decimal integer literal");
+    }
+    if (suffix == end) return;
+    if ((*suffix != 'l' && *suffix != 'L') || end - suffix > 2 ||
+        (end - suffix == 2 && suffix[1] != *suffix))
+        cf_die((int)line, "--checked C supports only the L and LL integer suffixes");
+}
+#endif
+
 static void emit_virtual_tokens(const VirtualDeclSpan *span, uint32_t line) {
     const VirtualDeclBlock *block = span->block;
     size_t needed = (size_t)g_cf.tok_count + block->token_count;
@@ -1903,12 +1919,18 @@ static LexerCursor tokenize_text(const char *base, const char *p, const char *en
                 } else {
                     uv = strtoull(num_st, NULL, 0);
                 }
+#if CF_FRONTEND_CHECKED_C
+                const char *suffix = p;
+#endif
                 uint16_t sfx = 0;
                 while (*p == 'u' || *p == 'U' || *p == 'l' || *p == 'L') {
                     if (*p == 'u' || *p == 'U') sfx |= 1;
                     if (*p == 'l' || *p == 'L') sfx |= 2;
                     p++;
                 }
+#if CF_FRONTEND_CHECKED_C
+                if (g_cf.cli_flags & CLI_CHECKED) check_integer_literal(st, suffix, p, uv, line);
+#endif
                 emit_tok(TOK_INT, sfx, line, (int64_t)uv);
             }
             continue;

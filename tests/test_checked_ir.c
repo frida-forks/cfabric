@@ -9,7 +9,8 @@
 enum { CHOICE, VALUE, RESULT };
 
 static const CfCheckedPlace places[] = {
-    {"choice", CF_CHECKED_BOOL}, {"x", CF_CHECKED_I64}, {"result", CF_CHECKED_I64},
+    {CF_STR_LIT("choice"), CF_CHECKED_BOOL}, {CF_STR_LIT("x"), CF_CHECKED_I64},
+    {CF_STR_LIT("result"), CF_CHECKED_I64},
 };
 static const CfCheckedBlock blocks[] = {
     {0, 0, {{3, 5}, CF_CHECKED_BRANCH, CHOICE, 1, 2}},
@@ -52,7 +53,7 @@ static void check_verifier(void) {
     for (unsigned arm = 1; arm <= 2; arm++) {
         CfCheckedFunction fn = without_write(arm, body, operations);
         assert(!cf_checked_verify(&fn, &scratch, &error));
-        assert(error.span.line == 8 && error.span.column == 12 && !strcmp(error.place, "x"));
+        assert(error.span.line == 8 && error.span.column == 12 && cf_str_eq(error.place, CF_STR_LIT("x")));
         body[arm].term.target = 0;
         assert(cf_checked_verify(&fn, &scratch, &error));
         assert(cf_checked_verify(&join, &scratch, &error));
@@ -79,7 +80,7 @@ static void check_verifier(void) {
     fn.block_count = 1;
     fn.op_count = 0;
     assert(!cf_checked_verify(&fn, &scratch, &error));
-    assert(error.span.column == 4 && !strcmp(error.place, "x"));
+    assert(error.span.column == 4 && cf_str_eq(error.place, CF_STR_LIT("x")));
     fn.param_count = 2;
     assert(cf_checked_verify(&fn, &scratch, &error));
 
@@ -97,7 +98,7 @@ static void check_verifier(void) {
     fn.param_count = 0;
     fn.result = CF_CHECKED_BOOL;
     assert(!cf_checked_verify(&fn, &scratch, &error));
-    assert(error.span.line == 3 && !strcmp(error.place, "choice"));
+    assert(error.span.line == 3 && cf_str_eq(error.place, CF_STR_LIT("choice")));
     fn.param_count = 1;
     assert(cf_checked_verify(&fn, &scratch, &error));
 }
@@ -132,8 +133,8 @@ int main(int argc, char **argv) {
         cf_reset_ir();
         if (!cf_checked_lower(&fn, &scratch, &error)) {
             assert(g_cf.core_count == 0 && g_cf.node_count == 0 && g_cf.label_count == 0);
-            fprintf(stderr, "checked_join:%u:%u: %s '%s'\n", error.span.line, error.span.column,
-                    error.message, error.place ? error.place : "?");
+            fprintf(stderr, "checked_join:%u:%u: %s '%.*s'\n", error.span.line, error.span.column,
+                    error.message, CF_STR_FMT(error.place.len ? error.place : CF_STR_LIT("?")));
             return 1;
         }
         if (reject_join) return 2;

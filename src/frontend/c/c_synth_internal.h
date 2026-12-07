@@ -22,6 +22,9 @@ typedef struct {
 
 /* Interfaces shared by the declaration parser and expression/body lowering. */
 extern uint32_t cf_token_pos;
+#if CF_FRONTEND_CHECKED_C
+void cf_synth_checked_c(void);
+#endif
 
 static inline bool uses_arm_va_record(void) {
     return g_cf.target_arch == ARCH_ARM64 && !CF_ABI_DARWIN;

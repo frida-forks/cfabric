@@ -4,7 +4,7 @@
 
 enum { UNREACHED, QUEUED, PROCESSED };
 
-static bool reject(CfCheckedError *error, CfCheckedSpan span, const char *message, const char *place) {
+static bool reject(CfCheckedError *error, CfCheckedSpan span, const char *message, CfStr place) {
     if (error) *error = (CfCheckedError){span, message, place};
     return false;
 }
@@ -15,14 +15,15 @@ static bool checked_type(CfCheckedType type) {
 
 static bool verify_structure(const CfCheckedFunction *fn, CfCheckedError *error) {
     const CfCheckedSpan no_span = {0};
+    const CfStr no_place = {0};
     if (!fn->name || !*fn->name || strlen(fn->name) >= CF_IDENT_SIZE || !checked_type(fn->result))
-        return reject(error, no_span, "invalid function signature", NULL);
+        return reject(error, no_span, "invalid function signature", no_place);
     if (fn->block_count > CF_CHECKED_MAX_BLOCKS || fn->place_count > MAX_LOCALS ||
         fn->param_count > MAX_CALL_ARGS || fn->op_count > MAX_NODES / 2)
-        return reject(error, no_span, "checked function exceeds IR capacity", NULL);
+        return reject(error, no_span, "checked function exceeds IR capacity", no_place);
     if (!fn->block_count || !fn->blocks || fn->param_count > fn->place_count ||
         (fn->place_count && !fn->places) || (fn->op_count && !fn->ops))
-        return reject(error, no_span, "invalid function tables", NULL);
+        return reject(error, no_span, "invalid function tables", no_place);
     for (uint16_t p = 0; p < fn->place_count; p++) {
         if (!checked_type(fn->places[p].type))
             return reject(error, no_span, "invalid place type", fn->places[p].name);
@@ -33,12 +34,12 @@ static bool verify_structure(const CfCheckedFunction *fn, CfCheckedError *error)
         const CfCheckedBlock *block = &fn->blocks[b];
         const CfCheckedTerm *term = &block->term;
         if (block->first_op != next_op || block->op_count > fn->op_count - next_op)
-            return reject(error, term->span, "invalid block operation range", NULL);
+            return reject(error, term->span, "invalid block operation range", no_place);
         next_op += block->op_count;
         for (uint32_t i = block->first_op; i < next_op; i++) {
             const CfCheckedOp *op = &fn->ops[i];
             if (op->dest >= fn->place_count)
-                return reject(error, op->span, "invalid destination place", NULL);
+                return reject(error, op->span, "invalid destination place", no_place);
             CfCheckedType type = fn->places[op->dest].type;
             switch (op->opcode) {
             case CF_CHECKED_CONST:
@@ -50,31 +51,31 @@ static bool verify_structure(const CfCheckedFunction *fn, CfCheckedError *error)
                     return reject(error, op->span, "invalid copy operand", fn->places[op->dest].name);
                 break;
             default:
-                return reject(error, op->span, "unknown checked operation", NULL);
+                return reject(error, op->span, "unknown checked operation", no_place);
             }
         }
 
         switch (term->kind) {
         case CF_CHECKED_GOTO:
             if (term->target >= fn->block_count)
-                return reject(error, term->span, "invalid jump target", NULL);
+                return reject(error, term->span, "invalid jump target", no_place);
             break;
         case CF_CHECKED_BRANCH:
             if (term->value >= fn->place_count || fn->places[term->value].type != CF_CHECKED_BOOL)
-                return reject(error, term->span, "branch requires a boolean place", NULL);
+                return reject(error, term->span, "branch requires a boolean place", no_place);
             if (term->target >= fn->block_count || term->otherwise >= fn->block_count)
-                return reject(error, term->span, "invalid branch target", NULL);
+                return reject(error, term->span, "invalid branch target", no_place);
             break;
         case CF_CHECKED_RETURN:
             if (term->value >= fn->place_count || fn->places[term->value].type != fn->result)
-                return reject(error, term->span, "return place has the wrong type", NULL);
+                return reject(error, term->span, "return place has the wrong type", no_place);
             break;
         default:
-            return reject(error, term->span, "unknown block terminator", NULL);
+            return reject(error, term->span, "unknown block terminator", no_place);
         }
     }
     if (next_op != fn->op_count)
-        return reject(error, no_span, "operation table has entries outside blocks", NULL);
+        return reject(error, no_span, "operation table has entries outside blocks", no_place);
     return true;
 }
 
@@ -165,18 +166,25 @@ static uint8_t place_flags(const CfCheckedFunction *fn, uint16_t place) {
 }
 
 static uint16_t lower_read(const CfCheckedFunction *fn, uint16_t *values, uint16_t place) {
-    if (values[place] == WIRE_NONE)
-        values[place] = cf_ir_append(OP_FFLOP_RD, FLAG_PURE | place_flags(fn, place), 0,
+    if (values[place] == WIRE_NONE) {
+        uint8_t flags = place_flags(fn, place);
+        bool abi_bool = place < fn->param_count && fn->places[place].type == CF_CHECKED_BOOL;
+        uint16_t wire = cf_ir_append(OP_FFLOP_RD, FLAG_PURE | (abi_bool ? 0 : flags), 0,
                                      WIRE_NONE, WIRE_NONE, WIRE_NONE, place);
+        /* A caller may leave the bits above the incoming bool byte unset. */
+        if (abi_bool)
+            wire = cf_ir_append(OP_UXTB, FLAG_PURE | flags, 0, wire, WIRE_NONE, WIRE_NONE, 0);
+        values[place] = wire;
+    }
     return values[place];
 }
 
 bool cf_checked_lower(const CfCheckedFunction *fn, CfCheckedScratch *scratch, CfCheckedError *error) {
     if (!cf_checked_verify(fn, scratch, error)) return false;
-    /* Two nodes per operation and at most four per block including its label. */
+    /* A read may also normalize an incoming boolean before use. */
     if (g_cf.core_count >= MAX_CORES || fn->block_count > MAX_LABELS - g_cf.label_count ||
-        2 * fn->op_count + 4 * fn->block_count > MAX_NODES - g_cf.node_count)
-        return reject(error, (CfCheckedSpan){0}, "checked function exceeds netlist capacity", NULL);
+        3 * fn->op_count + 5 * fn->block_count > MAX_NODES - g_cf.node_count)
+        return reject(error, (CfCheckedSpan){0}, "checked function exceeds netlist capacity", (CfStr){0});
 
     IPCore *core = &g_cf.cores[g_cf.core_count++];
     cf_reset_core(core);

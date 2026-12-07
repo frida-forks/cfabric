@@ -4,6 +4,9 @@
 #ifndef CF_FRONTEND_C
 #define CF_FRONTEND_C 1
 #endif
+#ifndef CF_FRONTEND_CHECKED_C
+#define CF_FRONTEND_CHECKED_C CF_FRONTEND_C
+#endif
 #ifndef CF_FRONTEND_FAB
 #define CF_FRONTEND_FAB CF_FRONTEND_C
 #endif

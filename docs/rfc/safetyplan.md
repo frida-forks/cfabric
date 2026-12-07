@@ -88,6 +88,35 @@ a checked-mode request, report that the mode is unavailable.
 [Frontend configuration](../../src/frontend/config.h) ·
 [Frontend dispatch](../../src/frontend/frontend.c)
 
+#### Checked C source entry point
+
+`--checked` feeds the existing C lexer and preprocessor into the typed
+graph builder before code generation. It supports function definitions
+with `_Bool` and signed `long long` parameters, locals, and results.
+The first slice admits scoped blocks, declarations, assignments,
+`if` / `else` on a boolean place, and returns. Copies require matching
+types. Signed decimal literals within the signed 64-bit range can use
+`L` or `LL` suffixes. The adapter reports unsupported source and
+uninitialized reads using the C lexer's source line mapping.
+
+The checked CLI entry points in this slice are native `--emit-only`,
+hosted ARM64 `-c`, and `--verilog`. Use `-O0` to disable optimization
+while still requiring verification. Build with `CHECKED_C=0` to omit
+the checked C adapter and verifier from the compiler.
+
+```sh
+./cfabric --checked -O0 --emit-only --netlist join.c
+./cfabric --checked -c -o join.o join.c
+./cfabric --checked --verilog -o join.v join.c
+```
+
+`make test-checked` covers both omitted-assignment cases, nested scopes,
+and invalid syntax. On ARM64 it links and runs the emitted object. The
+Verilog test simulates both branch values with nonzero bits above the input
+boolean byte.
+[Checked C adapter](../../src/frontend/c/c_checked.c) ·
+[Source acceptance tests](../../tests/test_checked_ir.py)
+
 <a name="saf-002"></a>
 ### SAF-002 · Establish and enforce performance baselines
 
@@ -130,6 +159,33 @@ out of the correctness requirement when a language permits a cheap runtime
 guard.
 [Compile telemetry](../../src/ir/codegen.c) ·
 [Compile benchmarks and golden checks](../../Makefile)
+
+#### Checked C source measurements
+
+The source benchmark compares `4e175d3` with the checked C adapter on
+ARM64 macOS using the same initialized branch-and-join function. It runs
+25 samples after five warmups. Compile wall time measures
+`--emit-only` from process launch through exit. Native execution measures
+10 million alternating calls to the emitted object. Legacy builds use
+`CF_NO_OPT=1` for the unoptimized comparison. Checked C uses `-O0`.
+
+| Optimization and mode | Compile wall ms, median (p95) | Compiler µs, median (p95) | Native execution ms, median (p95) | Native code bytes |
+| --- | ---: | ---: | ---: | ---: |
+| On, legacy before | 4.108 (4.522) | 184.3 (210.0) | 12.292 (12.419) | 28 |
+| On, legacy after | 4.077 (4.353) | 186.2 (193.2) | 12.276 (12.353) | 28 |
+| On, checked | 4.129 (4.491) | 149.2 (169.5) | 12.284 (12.363) | 32 |
+| Off, legacy before | 4.079 (4.390) | 143.8 (162.5) | 20.479 (20.568) | 36 |
+| Off, legacy after | 4.138 (4.391) | 146.5 (159.8) | 20.506 (20.601) | 36 |
+| Off, checked | 4.032 (4.562) | 111.0 (127.4) | 20.510 (20.634) | 32 |
+
+Both checked Verilog branches completed in three cycles after start
+was accepted, with optimization on and off. The default CLI binary
+grew from 1,496,728 to 1,513,576 bytes. A single `time -l` sample measured
+maximum resident set sizes of 3,702,784 bytes before the change, 3,735,552
+bytes in the new legacy mode, and 3,358,720 bytes in checked mode.
+
+Repeat the native comparison with
+`python3 tests/test_checked_ir.py build/test_checked_ir --compiler ./cfabric --baseline /path/to/before/cfabric`.
 
 ## Semantics and verification
 

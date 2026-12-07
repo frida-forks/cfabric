@@ -10,6 +10,7 @@ CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Isrc/ir -Isrc/frontend -Isrc/arch -
 
 FRONTENDS ?= c fab vala
 LEGACY_MICRO ?= $(if $(filter c,$(FRONTENDS)),1,0)
+CHECKED_C ?= $(if $(filter c,$(FRONTENDS)),1,0)
 
 ifeq ($(strip $(FRONTENDS)),)
     $(error FRONTENDS must select at least one of c, fab, vala)
@@ -18,21 +19,26 @@ ifneq ($(filter-out c fab vala,$(FRONTENDS)),)
     $(error unknown frontend in FRONTENDS=$(FRONTENDS))
 endif
 ifeq ($(filter c,$(FRONTENDS)),)
-    ifneq ($(filter fab,$(FRONTENDS))$(filter 1,$(LEGACY_MICRO)),)
-        $(error Fab and the legacy micro-languages currently require the C frontend)
+    ifneq ($(filter fab,$(FRONTENDS))$(filter 1,$(LEGACY_MICRO) $(CHECKED_C)),)
+        $(error Fab, the legacy micro-languages, and checked C require the C frontend)
     endif
 endif
 
 FRONTEND_FLAGS := -DCF_FRONTEND_C=$(if $(filter c,$(FRONTENDS)),1,0) \
                   -DCF_FRONTEND_FAB=$(if $(filter fab,$(FRONTENDS)),1,0) \
                   -DCF_FRONTEND_VALA=$(if $(filter vala,$(FRONTENDS)),1,0) \
-                  -DCF_LEGACY_MICRO=$(if $(filter 1,$(LEGACY_MICRO)),1,0)
+                  -DCF_LEGACY_MICRO=$(if $(filter 1,$(LEGACY_MICRO)),1,0) \
+                  -DCF_FRONTEND_CHECKED_C=$(if $(filter 1,$(CHECKED_C)),1,0)
 FRONTEND_SRCS := src/frontend/frontend.c \
                  $(foreach lang,$(sort $(FRONTENDS)),$(wildcard src/frontend/$(lang)/*.c)) \
                  $(if $(filter 1,$(LEGACY_MICRO)),$(wildcard src/micro/micro_*.c))
+ifneq ($(CHECKED_C),1)
+    FRONTEND_SRCS := $(filter-out src/frontend/c/c_checked.c,$(FRONTEND_SRCS))
+endif
 
 CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $(FRONTEND_SRCS) \
              src/ir/builder.c src/ir/codegen.c src/ir/types.c \
+             $(if $(filter 1,$(CHECKED_C)),src/ir/checked.c) \
              src/ir/opt.c \
              src/ir/pnr.c \
              src/arch/bitstream_arm64.c \
@@ -346,11 +352,12 @@ bench-gpu-all-kernels: all
 test-vala: all
 	python3 tests/test_vala.py
 
-build/test_checked_ir: tests/test_checked_ir.c build/ir/checked.o $(LIB_TARGET)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $< build/ir/checked.o ./$(LIB_TARGET) -Wl,-rpath,'$(CURDIR)'
+CHECKED_TEST_OBJS := $(if $(filter 1,$(CHECKED_C)),,build/ir/checked.o)
+build/test_checked_ir: tests/test_checked_ir.c $(CHECKED_TEST_OBJS) $(LIB_TARGET)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $< $(CHECKED_TEST_OBJS) ./$(LIB_TARGET) -Wl,-rpath,'$(CURDIR)'
 
-test-checked: build/test_checked_ir
-	python3 tests/test_checked_ir.py build/test_checked_ir
+test-checked: build/test_checked_ir $(TARGET)
+	python3 tests/test_checked_ir.py build/test_checked_ir --compiler ./$(TARGET) $(if $(filter 1,$(CHECKED_C)),,--disabled)
 
 test-portable: all
 	$(MAKE) test-checked

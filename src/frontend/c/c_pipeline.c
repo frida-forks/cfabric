@@ -1,4 +1,4 @@
-#include "cfabric_ir.h"
+#include "c_synth_internal.h"
 
 #include <stdlib.h>
 
@@ -10,6 +10,12 @@ int cf_compile_pipeline(const char *src) {
     if (trace_step) fprintf(stderr, "[step] lex\n");
     cf_lex_and_preprocess(src);
     int64_t t_lex = cf_now_ns();
+#if CF_FRONTEND_CHECKED_C
+    if (g_cf.cli_flags & CLI_CHECKED) {
+        cf_synth_checked_c();
+        return cf_codegen(t0, t_lex, cf_now_ns());
+    }
+#endif
 #if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
     uint32_t lex_strings = g_cf.str_used;
     if (cf_batches_object_ir()) cf_arm64_object_pipeline_begin(trace_phase, true);

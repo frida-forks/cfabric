@@ -60,7 +60,7 @@ static bool is_ignored_option(const char *arg) {
      * dependency flags do not write depfiles and codegen uses its normal settings. */
     static const char *const ignored[] = {
         "-MD", "-MMD", "-MP",
-        "-g", "-w", "-O0", "-O1", "-O2", "-O3", "-Og", "-Os",
+        "-g", "-w",
         "-fno-common", "-fvisibility=hidden", "-fwrapv",
     };
     /* Leave -Wl,..., -Wa,..., and -Wp,... to their respective drivers. */
@@ -120,6 +120,7 @@ static void print_usage(void) {
         "  --netlist              Print synthesized FPGA circuit netlist\n"
         "  --disasm               Dump emitted machine-code hex bitstream\n"
         "  --stats                Print compile/run telemetry\n"
+        "  --checked              Verify the restricted C subset before emitting code\n"
         "  --emit-only            Compile and emit, then stop before running (native)\n"
         "  --link a.c b.c ...     Compile each file separately and link them (native or Windows x64)\n"
         "  --jobs[=N]             Compile TUs concurrently for hosted links and --link\n"
@@ -854,6 +855,7 @@ int main(int argc, char **argv) {
     bool  dependency_scan = false;
     bool  shared = false;
     bool  compile_only = false;
+    bool  checked_no_opt = false;
     if (needs_native_link(argc, argv, &compile_only)) {
         native_inputs = malloc((size_t)argc * sizeof(*native_inputs));
         if (!native_inputs) cf_die(0, "cannot allocate linker inputs");
@@ -882,6 +884,13 @@ int main(int argc, char **argv) {
         if (input_arg != NULL && !(g_cf.cli_flags & CLI_HOSTED_OBJ)) {
             prog_arg_start = i;
             break;
+        }
+        /* In ordinary mode these remain compiler-driver compatibility flags. */
+        if (strcmp(a, "-O0") == 0) { checked_no_opt = true; continue; }
+        if (strcmp(a, "-O1") == 0 || strcmp(a, "-O2") == 0 || strcmp(a, "-O3") == 0 ||
+            strcmp(a, "-Os") == 0 || strcmp(a, "-Og") == 0) {
+            checked_no_opt = false;
+            continue;
         }
         if (is_ignored_option(a)) continue;
         if (strcmp(a, "-M") == 0) {
@@ -929,6 +938,7 @@ int main(int argc, char **argv) {
         }
         if (strcmp(a, "--disasm") == 0)     { g_cf.cli_flags |= CLI_DUMP_DISASM;  continue; }
         if (strcmp(a, "--stats") == 0)      { g_cf.cli_flags |= CLI_DUMP_STATS;   continue; }
+        if (strcmp(a, "--checked") == 0)    { g_cf.cli_flags |= CLI_CHECKED;      continue; }
         if (strcmp(a, "--opt-bin") == 0 && i + 1 < argc) {
             const char *in_bin = argv[++i];
             const char *out_bin = in_bin;
@@ -1087,13 +1097,6 @@ int main(int argc, char **argv) {
             g_cf.cli_flags |= CLI_WASM_NAMES;
             continue;
         }
-        if (strcmp(a, "-O0") == 0) {
-            g_cf.no_opt = true; continue;
-        }
-        if (strcmp(a, "-O1") == 0 || strcmp(a, "-O2") == 0 ||
-            strcmp(a, "-O3") == 0 || strcmp(a, "-Os") == 0 || strcmp(a, "-Og") == 0) {
-            g_cf.no_opt = false; continue;
-        }
         if (strcmp(a, "--parallel") == 0) {
             g_cf.par_threads = cf_hw_threads(); continue;
         }
@@ -1160,6 +1163,21 @@ int main(int argc, char **argv) {
 
     bool gpu_mode = (g_cf.target_arch == ARCH_CUDA || g_cf.target_arch == ARCH_HIP ||
                      g_cf.target_arch == ARCH_METAL);
+    if (g_cf.cli_flags & CLI_CHECKED) {
+        if (!CF_FRONTEND_CHECKED_C) cf_die(0, "checked C was disabled at build time");
+        g_cf.no_opt = checked_no_opt;
+        bool native_arch = g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64;
+        bool trailing_rtl_path = (g_cf.cli_flags & CLI_VERILOG) && !out_path &&
+                                 prog_arg_start == argc - 2 && prog_arg_start >= 0 &&
+                                 !strcmp(argv[prog_arg_start], "-o");
+        if (dependency_scan || link_mode || native_inputs || g_cf.par_threads || g_cf.par_unroll ||
+            (g_cf.cli_flags & (CLI_HOSTED_EXE | CLI_BARE_METAL)) || !native_arch ||
+            g_cf.target_os != HOST_OS ||
+            (prog_arg_start < argc && !trailing_rtl_path) ||
+            (!(g_cf.cli_flags & (CLI_VERILOG | CLI_HOSTED_OBJ)) &&
+             (!(g_cf.cli_flags & CLI_EMIT_ONLY) || out_path)))
+            cf_die(0, "--checked requires --emit-only, native ARM64 -c, or --verilog on a single C input");
+    }
     if (g_cf.target_os == CF_OS_WINDOWS) {
         if (g_cf.target_arch != ARCH_X64)
             cf_die(0, "Windows support currently targets x86-64 only");
