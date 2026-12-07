@@ -197,20 +197,23 @@ void cf_dump_timing(void) {
     cf_compute_timing();
     fprintf(stderr, "\n=== CFabric Static Timing (latency units, %.2f ns/unit) ===\n",
             s_ns_per_unit);
-    fprintf(stderr, "%-26s | %5s | %6s | %5s | %9s | %-34s | %s\n",
-            "IP Core", "Nodes", "Long", "Short", "Fmax(MHz)", "Critical path", "Attrib");
+    fprintf(stderr, "%-26s | %5s | %6s | %5s | %9s | %-34s | %s | %6s | %5s\n",
+            "IP Core", "Nodes", "Long", "Short", "Fmax(MHz)", "Critical path", "Attrib",
+            "Work", "ILP");
     fprintf(stderr,
             "---------------------------------------------------------------------------------------------------"
-            "----------------\n");
+            "--------------------------\n");
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         const IPCore *core = &g_cf.cores[c];
         if (!core->is_defined || core->end_node <= core->start_node) continue;
         uint32_t live = 0, long_max = 0, long_arg = CF_TIMING_NONE;
         uint32_t short_min = CF_TIMING_NONE;
+        uint64_t work = 0;
         for (uint32_t i = core->start_node; i < core->end_node; i++) {
             const Node *n = &g_cf.nodes[i];
             if ((n->flags & FLAG_DEAD) || n->op == OP_NOP) continue;
             live++;
+            work += timing_latency(n);
             if (s_long[i] > long_max) { long_max = s_long[i]; long_arg = i; }
             if (n->op == OP_FFLOP_WR && n->in0 != WIRE_NONE &&
                 n->in0 >= core->start_node && n->in0 < core->end_node &&
@@ -218,18 +221,24 @@ void cf_dump_timing(void) {
                 short_min = s_short[n->in0];
         }
         if (!live) continue;
-        char shortbuf[16], fmaxbuf[16], path[96], attrib[96];
+        char shortbuf[16], fmaxbuf[16], path[96], attrib[96], ilpbuf[16];
         uint32_t cost[TF_COUNT];
         if (short_min == CF_TIMING_NONE) snprintf(shortbuf, sizeof shortbuf, "-");
         else snprintf(shortbuf, sizeof shortbuf, "%u", short_min);
         if (long_max == 0) snprintf(fmaxbuf, sizeof fmaxbuf, "-");
         else snprintf(fmaxbuf, sizeof fmaxbuf, "%.1f",
                       1000.0 / ((double)long_max * s_ns_per_unit));
+        /* Work is every latency unit in the core, so Work / Long is an upper
+         * bound on the parallelism the dependency graph exposes: 1.0 is a
+         * single chain, high values mean the code is throughput-bound. */
+        if (long_max == 0) snprintf(ilpbuf, sizeof ilpbuf, "-");
+        else snprintf(ilpbuf, sizeof ilpbuf, "%.2f", (double)work / (double)long_max);
         format_critical_path(long_arg, path, sizeof path);
         attribute_path(long_arg, cost);
         format_attribution(cost, attrib, sizeof attrib);
-        fprintf(stderr, "%-26s | %5u | %6u | %5s | %9s | %-34s | %s\n",
-                core->name, live, long_max, shortbuf, fmaxbuf, path, attrib);
+        fprintf(stderr, "%-26s | %5u | %6u | %5s | %9s | %-34s | %s | %6llu | %5s\n",
+                core->name, live, long_max, shortbuf, fmaxbuf, path, attrib,
+                (unsigned long long)work, ilpbuf);
     }
     if (s_forward_refs)
         fprintf(stderr, "[timing] %u forward references treated as sources\n",

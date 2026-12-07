@@ -14,6 +14,7 @@ Covered here:
   T4  the netlist annotation (`--netlist --timing`) carries long=/short= per wire
   T5  `--timing=<ns>` scales the Fmax estimate
   T6  critical-path attribution sums to Long and names the dominant family
+  T7  Work bounds Long and ILP = Work / Long (a serial chain exposes ILP ~ 1)
 """
 import os
 import re
@@ -46,12 +47,16 @@ def parse_timing(stderr):
             for tok in parts[6].split():
                 fam, _, val = tok.partition("=")
                 attrib[fam] = int(val)
+        work = int(parts[7]) if len(parts) >= 8 else None
+        ilp = float(parts[8]) if len(parts) >= 9 and parts[8] != "-" else None
         rows[m.group("core").strip()] = {
             "nodes": int(m.group("nodes")),
             "long": int(m.group("long")),
             "short": None if m.group("short") == "-" else int(m.group("short")),
             "fmax": None if m.group("fmax") == "-" else float(m.group("fmax")),
             "attrib": attrib,
+            "work": work,
+            "ilp": ilp,
         }
     return rows
 
@@ -82,6 +87,11 @@ def test_invariants():
                 assert abs(row["fmax"] - 1000.0 / row["long"]) < 0.1, (path, core, row)
             # The attribution walks the same critical path Long was built from.
             assert sum(row["attrib"].values()) == row["long"], (path, core, row)
+            # Work is every latency unit in the core, so it bounds Long.
+            assert row["work"] is not None and row["work"] >= row["long"], (path, core, row)
+            if row["long"] > 0:
+                assert row["ilp"] is not None, (path, core, row)
+                assert abs(row["ilp"] - row["work"] / row["long"]) < 0.01, (path, core, row)
             checked += 1
     assert checked > 0
 
@@ -97,12 +107,19 @@ long long balanced(long long a, long long b, long long c, long long d) {
 long long adds(long long a, long long b, long long c, long long d) {
     return a + b + c + d;
 }
+long long par(long long a, long long b, long long c, long long d) {
+    return a / b + c / d;
+}
 """
     rows = timing_of(source)
-    for name in ("chain", "balanced", "adds"):
+    for name in ("chain", "balanced", "adds", "par"):
         assert name in rows, (name, rows)
     assert rows["chain"]["long"] > rows["balanced"]["long"], rows
     assert rows["balanced"]["long"] > rows["adds"]["long"], rows
+    # A serial chain exposes no parallelism (ILP ~ 1); two independent divides
+    # overlap, so Work exceeds Long and ILP rises above 1.
+    assert rows["chain"]["ilp"] < 1.1, rows
+    assert rows["par"]["ilp"] > rows["chain"]["ilp"], rows
 
 
 def test_attribution():

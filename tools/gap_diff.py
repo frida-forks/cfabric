@@ -133,6 +133,9 @@ def parse_timing(stderr: str):
                 "fmax": None if parts[4] == "-" else float(parts[4]),
                 "path": parts[5],
                 "attrib": attrib,
+                "work": int(parts[7]) if len(parts) >= 8 else None,
+                "ilp": (float(parts[8]) if len(parts) >= 9 and parts[8] != "-"
+                        else None),
             }
         except ValueError:
             pass
