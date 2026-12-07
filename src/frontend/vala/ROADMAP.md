@@ -50,8 +50,10 @@ ownership rules allow it.
 - Supported public GObject properties are registered for native access,
   including construction properties and change notifications.
 - Nullable numeric, boolean, enum, and supported struct values use owned
-  boxes. Locals, class fields, parameters, and returns support copying
-  and ownership transfer in both profiles.
+  boxes. Locals, fields, parameters, and returns support copying and ownership
+  transfer in both profiles. Structs can contain owned boxes, delegates,
+  strings, and class references. Native calls support owning delegates
+  transferred through `ref` and `out`.
 - The GObject profile can lower async functions and GObject methods to
   resumable functions with `.begin()` and `.end()` entry points. They can
   yield to supported GIO functions and resume through GLib idle or timeout
@@ -78,9 +80,9 @@ The [frontend guide](../../../docs/vala.md) documents the supported subset.
 | --- | --- |
 | Imported interfaces and virtual methods | Expand imported vfunc coverage to signatures that depend on pending native ABI features. Compare against `valac` across packages and hosted targets. |
 | GObject properties and signals | Expand property registration to additional types and interface properties. Add signal return values, default handlers, detailed signal syntax, and additional parameter types. |
-| Delegates and closures | Expand native callback signatures and support inbound native delegates and delegate returns. Extend captures to owning arrays and cover native virtual implementations that receive stateful callbacks. |
+| Delegates and closures | Expand native callback signatures to aggregate values and support native entry points that receive stateful delegates as input parameters. Add the native ABI for direct delegate returns. Extend captures to owning arrays and cover native virtual implementations that receive stateful callbacks. |
 | Errors and async | Register error domains with GType. Add virtual and abstract async methods, async entry points, additional suspension contexts and callback forms, and async signatures with aggregates or output parameters. |
-| Ownership and nullable types | Implement weak references and boxed elements in arrays. Extend boxed ownership rules for struct fields, reference and output parameters, and closure captures. |
+| Ownership and nullable types | Implement weak references and boxed elements in arrays. Verify native layouts for managed struct fields and expand ownership coverage across array and collection elements. |
 | Generics, arrays, and collections | Add generic classes, interfaces, and methods, type argument inference, and the public generic ABI. Support multidimensional arrays, owning reference elements, and the general `foreach` iterator protocol. Expand GLib and Gee operations and element types. |
 | Class members and contracts | Add Vala `class` fields and `class construct` blocks. Cover extern contracts and close remaining syntax, visibility, and diagnostic differences found by the upstream suite. |
 | VAPI and native ABI coverage | Expand which installed declarations the frontend can lower. Complete `[CCode]` argument and length positions, generic arguments, callback targets, and ownership hooks. Handle native by-value aggregates, C constants, macros, and inline APIs exposed by bindings. Use GIR metadata where needed and complete attribute handling, including availability and D-Bus metadata. |

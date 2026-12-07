@@ -12,6 +12,7 @@ Build CFabric with `make` and run these commands from the repository root.
 | `glib.vala` | `using GLib`, the monotonic clock, process environment, and `g_print` | `hello from GLib` |
 | `glib_callbacks.vala` | Bound methods and capturing lambdas passed to GLib idle sources | `42` |
 | `native_callbacks.vala` and `native_callbacks.c` | Borrowed and retained callbacks across a C ABI, with explicit user-data positions | `40`, `41`, and `42` on separate lines |
+| `managed_structs.vala` | A struct with a capturing delegate and boxed value, struct copying, and `ref` and `out` parameters | `40 42` |
 | `gtkhello.vala` | GTK 4 bindings, a GObject signal, and a capturing lambda | A window with “Hello, world!” |
 | `constants.vala` | Local `const` declarations and a constant expression | `3 x 4 = 12 cells` |
 | `checked_views.vala` | Scoped array view, slice bounds, and a read-only call with contracts | Exit status 0 |
@@ -19,12 +20,14 @@ Build CFabric with `make` and run these commands from the repository root.
 | `checked_borrow_results.vala` | A borrowed slice returned by a helper and tied to the caller's owner | Exit status 0 |
 | `checked_collection_entries.vala` | A borrowed lookup in a fixed-size array with entry replacement and removal | Exit status 0 |
 | `checked_view_last_use.vala` | Append after the last use of a view, branch-specific mutation, and fresh loop borrows | Exit status 0 |
+| `checked_hash_entries.vala` | Checked GLib hash entry lookups, owning aliases, and mutation after the last use | Exit status 0 |
 
 ```sh
 for example in inference arrays constants objects native_out posix; do
     ./cfabric "examples/vala/$example.vala" || exit $?
 done
 ./cfabric examples/vala/inference.vala meters
+./cfabric --profile=posix examples/vala/managed_structs.vala
 ```
 
 Run the checked examples with the Vala array-view verifier.
@@ -35,6 +38,7 @@ Run the checked examples with the Vala array-view verifier.
 ./cfabric --profile=posix --checked-views examples/vala/checked_borrow_results.vala
 ./cfabric --profile=posix --checked-views examples/vala/checked_collection_entries.vala
 ./cfabric --profile=posix --checked-views examples/vala/checked_view_last_use.vala
+./cfabric --profile=gobject --checked-views examples/vala/checked_hash_entries.vala
 ```
 
 With the GLib development package installed, CFabric can read its `.pc`

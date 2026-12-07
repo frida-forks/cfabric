@@ -2,12 +2,13 @@
 
 static VExpr expression(VParser *p, int minimum);
 
-static VExpr address_of(VParser *p, VExpr value) {
+static VExpr address_of(VParser *p, VExpr value, bool by_reference) {
     if (value.property) cf_die(vala_line(p), "Vala: cannot take the address of a property");
     if (value.read_only) cf_die(vala_line(p), "Vala: cannot take the address of a read-only value");
-    if (value.place != V_MEMORY && !vala_is_struct(p, value.type))
+    if (value.place != V_MEMORY && (by_reference || !vala_is_struct(p, value.type)))
         cf_die(vala_line(p), "Vala: address requires a memory-backed value");
-    if (value.type.array || vala_is_class(p, value.type))
+    if (value.type.array || (!by_reference && (vala_is_class(p, value.type) ||
+                                               vala_delegate_has_target(p, value.type))))
         cf_die(vala_line(p), "Vala: cannot take the address of a managed reference");
     if (value.offset)
         value.wire = vala_node(p, OP_ADD_IMM, FLAG_PURE, 0,
@@ -42,7 +43,7 @@ static uint8_t typed_arguments(VParser *p, VExpr *args, uint8_t count, uint32_t 
         VType type = count < expected ? p->unit->params[params + count].type : VT(TY_VOID);
         VExpr value = vala_expected_expr(p, type);
         if (mode == V_REF) vala_note_assignment(p, value, V_ASSIGN_READ);
-        args[count] = mode == V_IN ? hold_reference(p, value) : address_of(p, value);
+        args[count] = mode == V_IN ? hold_reference(p, value) : address_of(p, value, true);
         if (mode == V_OUT) args[count].assignment_local = value.assignment_local;
         args[count].argument_mode = mode;
         track_temporary(p, &temporaries[count], &args[count]);
@@ -366,7 +367,8 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         p->temporaries = temporary.parent;
         return vala_emit_signal(p, receiver, signal, args, count);
     }
-    if (vala_kind(p) == '(') {
+    VField *field = vala_field(p, record, name);
+    if (vala_kind(p) == '(' && (!field || !vala_is_delegate(field->type))) {
         VFunction *fn = vala_function(p, record, (CfStr){0}, name, false);
         if (!fn)
             cf_die(vala_line(p), "Vala: unknown instance method '%.*s'", CF_STR_FMT(name));
@@ -384,7 +386,6 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
             return invoke_async(p, function, receiver, operation);
         }
     }
-    VField *field = vala_field(p, record, name);
     if (!field && vala_is_delegate(p->expected)) {
         VFunction *function = vala_function(p, record, (CfStr){0}, name, false);
         if (function) {
@@ -399,10 +400,10 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     VExpr value = vala_member(p, field, vala_rvalue(p, receiver).wire);
     value.base_receiver = receiver.base_receiver;
     if (receiver.owned_reference) {
-        if (vala_is_struct(p, value.type))
+        if (vala_is_struct(p, value.type) && !vala_is_struct(p, type))
             cf_die(vala_line(p), "Vala: bind the instance before accessing this struct field");
         value = vala_rvalue(p, value);
-        if (value.managed_string || vala_owns_class(p, value.type) || vala_owns_value_box(value.type))
+        if (vala_is_struct(p, value.type) || vala_owns_storage(p, value.type))
             value = vala_own(p, value);
         vala_discard(p, receiver);
     }
@@ -918,7 +919,7 @@ static VExpr unary(VParser *p) {
         VExpr value = unary(p);
         p->depth--;
         if (op == V_INC || op == V_DEC) return update(p, value, op == V_DEC, false);
-        if (op == '&') return address_of(p, value);
+        if (op == '&') return address_of(p, value, false);
         if (op == '*') {
             value = vala_rvalue(p, value);
             if (!value.type.stars || value.type.array)

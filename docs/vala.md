@@ -89,6 +89,15 @@ append after a borrowed read, mutation on a branch, and fresh borrows in a
 loop. The [checked Vala examples](../examples/vala/README.md) run under
 `make test-vala`.
 
+The GObject profile also checks local `GLib.HashTable<string,string>`
+instances constructed with `GLib.str_hash` and `GLib.str_equal`. An owning
+alias declared from another local shares the same table identity. A
+`lookup` or `get` result can initialize an `unowned string?`. Table
+mutations such as `replace` and `remove_all` are rejected through any
+alias while an entry or a copy of it can still be used. The checker
+currently accepts literal string keys and values and keeps table bindings
+fixed after declaration. [Checked HashTable example](../examples/vala/checked_hash_entries.vala)
+
 ## Method contracts
 
     int half (int n)
@@ -231,6 +240,12 @@ owning variables copies the payload, and `(owned)` moves the box. Use a cast
 or a non-nullable destination to read the payload and `??` to provide a
 fallback for null.
 
+Structs can own delegates, boxed values, strings, and class references.
+Copying a struct retains its references and copies its owned payloads.
+`ref` updates the caller's storage, and `out` transfers the new value back
+after a successful call. These rules also apply to managed fields nested
+inside a struct.
+
 In the GObject profile, `lock (member) { ... }` takes a recursive mutex for
 a field or property declared by the current non-compact class. Scoped locks
 release on fallthrough, `return`, `break`, and `continue`. Pair an unscoped
@@ -292,6 +307,9 @@ for the duration of the call.
 Set `instance_pos` on a delegate to position its user data within the
 callback. Use `pos`, `delegate_target_pos`, and `destroy_notify_pos` on
 native parameters to arrange the arguments of the call itself.
+Delegate signatures can include `ref` and `out` parameters. For an owning
+delegate passed by `ref` or `out` to a native function, CFabric passes
+addresses for the function pointer, user data, and destroy notification.
 
 `--pkg NAME` also looks for `NAME.vapi` in the Vala data directories.
 `--vapidir DIR` adds a search directory ahead of the installed bindings.

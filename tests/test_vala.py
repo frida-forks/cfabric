@@ -2171,6 +2171,223 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cf-vala-") as tmp:
         directory = Path(tmp)
         hosted = platform.machine() in ("arm64", "aarch64")
+def test_managed_aggregates(directory, hosted):
+    source = fixture(directory, "managed_aggregates.vala", """
+        delegate int Mapper (int n);
+        class Tracker {
+            public static int closed = 0;
+            public int plus (int a) { return 41 + a; }
+            ~Tracker () { closed++; }
+        }
+        struct Inner {
+            public Mapper? mapper;
+            public int? count;
+            public string title;
+            public Tracker? owner;
+        }
+        struct Outer {
+            public Inner child;
+        }
+        Outer make () {
+            var value = Outer ();
+            var tracker = new Tracker ();
+            value.child.owner = tracker;
+            value.child.mapper = tracker.plus;
+            value.child.count = 42;
+            value.child.title = "original";
+            return value;
+        }
+        void change (ref Mapper? cb, out int? number) {
+            cb = n => n + 40;
+            number = 42;
+        }
+        void get (out Outer result) { result = make (); }
+        void by_value (Outer copy) { copy.child.title = "changed"; copy.child.mapper = null; }
+        int main () {
+            int answer;
+            {
+                var original = make ();
+                var copy = original;
+                original = original;
+                original.child.owner = null;
+                original.child.mapper = null;
+                original.child.title = "changed";
+                by_value (copy);
+                if (copy.child.mapper == null || copy.child.mapper (1) != 42 ||
+                    copy.child.title != "original" || copy.child.count != 42 || Tracker.closed != 0) return 1;
+                change (ref copy.child.mapper, out copy.child.count);
+                if (copy.child.mapper (2) != 42 || copy.child.count != 42) return 2;
+                copy.child.owner = null;
+                if (Tracker.closed != 1) return 3;
+                get (out copy);
+                Outer? boxed = copy;
+                copy.child.owner = null;
+                copy.child.mapper = null;
+                var restored = (Outer) boxed;
+                if (restored.child.mapper (1) != 42 || restored.child.count != 42) return 4;
+                answer = restored.child.count;
+            }
+            return Tracker.closed == 2 ? answer : 5;
+        }
+    """)
+    profiles = ["posix"]
+    if shutil.which("pkg-config") and run("pkg-config", "--exists", "glib-2.0", "gobject-2.0").returncode == 0:
+        profiles.append("gobject")
+    for profile in profiles:
+        for options in ({}, {"CF_NO_OPT": "1"}):
+            expect(run(CFABRIC, f"--profile={profile}", source, env={**os.environ, **options}), code=42)
+    if "gobject" in profiles:
+        failed = fixture(directory, "managed_failed_out.vala", """
+            errordomain Problem { FAILED }
+            class Holder {
+                public static int destroyed = 0;
+                ~Holder () { destroyed++; }
+            }
+            struct State { public Holder? owner; public int? number; }
+            void replace (out State value, ref int? n) throws Problem {
+                var state = State ();
+                state.owner = new Holder ();
+                state.number = 1;
+                value = state;
+                n = (n ?? 0) + 2;
+                throw new Problem.FAILED ("failed");
+            }
+            int main () {
+                var state = State ();
+                state.number = 40;
+                int? n = 40;
+                try { replace (out state, ref n); return 1; }
+                catch (Problem.FAILED error) {
+                    if (state.number != 40 || n != 42 || Holder.destroyed != 1) return 2;
+                }
+                return (int)n;
+            }
+        """)
+        expect(run(CFABRIC, failed), code=42)
+    expect(run(CFABRIC, "--profile=posix", ROOT / "examples/vala/managed_structs.vala"), "40 42\n")
+    if not hosted:
+        return
+
+    bridge = fixture(directory, "delegate_ref_out.c", """
+        #include <stdlib.h>
+        #include <stdbool.h>
+        typedef int (*Mapper)(void *, int);
+        typedef void (*Destroy)(void *);
+        #ifdef POSIX_CALLBACKS
+        typedef bool Truth;
+        #else
+        typedef int Truth;
+        #endif
+        typedef void (*Toggle)(Truth *, Truth *, void *);
+        static int released;
+        static int increment(void *data, int n) { return *(int *)data + n; }
+        static void clear(void *data) { released++; free(data); }
+        int count_drops(void) { return released; }
+        void make_mapper(void **target, Mapper *result, int seed, Destroy *destroy) {
+            int *data = malloc(sizeof(*data));
+            *data = seed;
+            *target = data;
+            *result = increment;
+            *destroy = clear;
+        }
+        void replace_mapper(Mapper *result, void **target, Destroy *destroy) {
+            if (*result && (*result)(*target, 2) != 42) abort();
+            if (*destroy) (*destroy)(*target);
+            make_mapper(target, result, 40, destroy);
+        }
+        void keep_mapper(Mapper *result, void **target, Destroy *destroy) {}
+        void do_update(void (*callback)(int *, int *, void *), void *target, int *number) {
+            int output;
+            callback(number, &output, target);
+            *number += output;
+        }
+        void replace_boxes(int **value, int **previous) {
+            *previous = *value;
+            *value = malloc(sizeof(**value));
+            **value = **previous + 2;
+        }
+        int check_toggle(Toggle callback, void *target) {
+            #ifdef POSIX_CALLBACKS
+            Truth value = true;
+            #else
+            Truth value = 256;
+            #endif
+            Truth previous = 0;
+            callback(&value, &previous, target);
+            return !value && previous == 1;
+        }
+        static void flip(Truth *value, Truth *previous, void *target) {
+            *previous = *value;
+            *value = !*value;
+        }
+        void get_toggle(Toggle *callback, void **target, Destroy *destroy) {
+            *callback = flip;
+            *target = NULL;
+            *destroy = NULL;
+        }
+    """)
+    source = fixture(directory, "delegate_ref_out.vala", """
+        [CCode (instance_pos = 0)] delegate int Mapper (int n);
+        delegate void Update (ref int n, out int result);
+        delegate void Toggle (ref bool value, out bool previous);
+        extern int count_drops ();
+        extern void make_mapper (
+            [CCode (delegate_target_pos = 0.1, destroy_notify_pos = 2.5)] out Mapper? result, int seed);
+        extern void replace_mapper (ref Mapper? result);
+        extern void keep_mapper (ref Mapper? result);
+        extern void do_update (Update callback, ref int number);
+        extern void replace_boxes (ref int? value, out int? previous);
+        extern int check_toggle (Toggle toggle);
+        extern void get_toggle (out Toggle toggle);
+        class Updater {
+            public void change (ref int n, out int result) { n++; result = n; }
+        }
+        int main () {
+            Mapper? callback = n => n + 40;
+            keep_mapper (ref callback);
+            replace_mapper (ref callback);
+            if (callback (2) != 42 || count_drops () != 0) return 1;
+            make_mapper (out callback, 40);
+            if (callback (2) != 42 || count_drops () != 1) return 2;
+            callback = null;
+            if (count_drops () != 2) return 3;
+            int? boxed = 40;
+            int? previous;
+            replace_boxes (ref boxed, out previous);
+            if (boxed != 42 || previous != 40) return 4;
+            int x = 20;
+            int offset = 1;
+            do_update ((ref y, out result) => { y += offset; result = y; }, ref x);
+            if (x != 42) return 5;
+            var updater = new Updater ();
+            x = 20;
+            do_update (updater.change, ref x);
+            if (x != 42) return 6;
+            Update local = updater.change;
+            int result;
+            x = 41;
+            local (ref x, out result);
+            if (x != 42) return 7;
+            if (check_toggle ((ref value, out old) => { old = value; value = !value; }) != 1) return 8;
+            Toggle toggle;
+            get_toggle (out toggle);
+            bool flag = true;
+            bool was_set;
+            toggle (ref flag, out was_set);
+            return !flag && was_set ? result : 9;
+        }
+    """)
+    object_file = directory / "delegate_ref_out.o"
+    for profile in profiles:
+        flags = ["-DPOSIX_CALLBACKS"] if profile == "posix" else []
+        expect(run("cc", *flags, "-c", "-o", object_file, bridge))
+        executable = directory / "delegate_ref_out"
+        for options in ({}, {"CF_NO_OPT": "1"}):
+            expect(run(CFABRIC, f"--profile={profile}", "-o", executable, source, object_file,
+                       env={**os.environ, **options}))
+            expect(run(executable), code=42)
+
+
         test_source_semantics(directory, hosted)
         test_errors(directory, hosted)
         test_imported_dispatch(directory, hosted)
@@ -2188,6 +2405,7 @@ def main():
         expect(run(CFABRIC, "-D", "WITH_BRANCH", conditional), code=3)
         expect(run(*posix_cli, "-DWITH_BRANCH", conditional), code=7)
         expect(run(*posix_cli, "--link", "-DWITH_BRANCH", conditional), code=7)
+        test_managed_aggregates(directory, hosted)
         constants = fixture(directory, "constants.vala", CONSTANTS)
         constants_output = "board size=13 first=1 factor=5.0 match=1\n"
         expect(run(*posix_cli, numeric, "direct"), "49 32 3 4 direct\n")

@@ -92,13 +92,14 @@ typedef struct {
     uint16_t type_core, class_init, instance_init, finalize, native_root;
     uint16_t construct_block, constructor_core, get_property_core, set_property_core;
     uint16_t static_construct_block, static_init_core;
+    uint16_t struct_copy[2], struct_clear;
     uint32_t static_once;
     VType key_type, element_type;
     enum VCollection collection;
     uint8_t enum_kind, access;
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
     bool abstract, sealed, interface, dispatch_ready, resolving_dispatch, gobject, fundamental, binding_source;
-    bool floating, error_type;
+    bool floating, error_type, managed_fields;
 } VRecord;
 
 enum VParamMode { V_IN, V_REF, V_OUT };
@@ -108,7 +109,7 @@ typedef struct {
     CfStr name;
     VType type;
     enum VParamMode mode;
-    bool length_first, no_length, default_null;
+    bool length_first, no_length, default_null, native_delegate_ref;
     uint32_t initializer;
     uint16_t default_function;
     enum VCallbackScope callback_scope;
@@ -170,7 +171,7 @@ typedef struct {
     uint32_t params, errors, error_count;
     uint8_t count, access;
     uint16_t enclosing;
-    uint16_t native_callback[2];
+    uint16_t native_callback[2], native_import;
     uint8_t target_index;
     enum VCallbackScope scope;
     bool no_target;
@@ -312,7 +313,7 @@ typedef struct {
     size_t closure_cleanup_count, closure_cleanup_capacity;
     VBoundDelegate *bound_delegates;
     size_t bound_delegate_count, bound_delegate_capacity;
-    uint16_t native_callback_cleanup;
+    uint16_t native_callback_cleanup, native_import_cleanup;
     VNativeSignal *native_signals;
     size_t native_signal_count, native_signal_capacity;
     uint16_t async_callback, async_delegate, async_source_destroy;
@@ -464,6 +465,7 @@ VExpr vala_delegate_function(VParser *p, VFunction *function, VType type, VExpr 
 VExpr vala_call_delegate(VParser *p, VExpr delegate, VExpr *args, uint8_t count);
 uint16_t vala_invoke_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t count, VExpr error);
 bool vala_delegate_has_target(VParser *p, VType type);
+bool vala_owns_storage(VParser *p, VType type);
 enum { V_CONTEXT_PAYLOAD = 16 };
 VExpr vala_box(VParser *p, VType type);
 void vala_box_retain(VParser *p, uint16_t pointer);
@@ -472,6 +474,12 @@ uint16_t vala_context_new(VParser *p, uint32_t size, uint16_t destroy);
 uint16_t vala_context_destroy(VParser *p);
 void vala_emit_delegates(VParser *p);
 uint16_t vala_native_callback(VParser *p, VExpr delegate, enum VCallbackScope scope, VExpr *args);
+uint16_t vala_native_delegate_reference(VParser *p, VType type, uint16_t destination,
+                                       enum VParamMode mode, VExpr *args);
+VExpr vala_adopt_native_delegate(VParser *p, VType type, uint16_t storage);
+bool vala_native_bool_reference(const VParam *param);
+uint16_t vala_bridge_bool_reference(VParser *p, uint16_t address, enum VParamMode mode, bool to_native);
+void vala_write_bool_reference(VParser *p, uint16_t destination, uint16_t source, bool to_native);
 uint16_t vala_load_pointer(VParser *p, uint16_t address, int32_t offset);
 void vala_store_pointer(VParser *p, uint16_t address, int32_t offset, uint16_t value);
 int vala_collection_type(VParser *p, CfStr space, CfStr name);
