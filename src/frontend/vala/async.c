@@ -59,7 +59,7 @@ void vala_define_async(VParser *p, VFunction *fn, const CType *types, uint8_t co
     CType begin[MAX_CALL_ARGS];
     uint8_t input = count - (fn->error_count != 0);
     if (input > MAX_CALL_ARGS - 2) cf_die(vala_line(p), "Vala: too many async parameters");
-    memcpy(begin, types, input * sizeof(*types));
+    if (input) memcpy(begin, types, input * sizeof(*types));
     begin[input++] = pointer_type;
     begin[input++] = pointer_type;
     CType finish[] = {pointer_type, pointer_type, error_type};

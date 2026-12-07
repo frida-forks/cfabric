@@ -45,6 +45,11 @@ initializer or assign to the field from a function. Owned references start
 out null and acquire ownership on assignment. Struct fields also accept
 constant brace initializers.
 
+Statements at file scope start an implicit `void main ()` block. Put
+namespace declarations and helper functions before the block or in another
+source file. A main block containing `yield` runs as an async entry point in
+the GObject profile with GIO.
+
 ## Constants
 
 Declare numeric, boolean, and string constants with `const` inside a function,

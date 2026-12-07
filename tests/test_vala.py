@@ -1571,6 +1571,52 @@ def test_namespace_fields(directory, hosted):
         assert rejected.returncode == 1 and diagnostic in rejected.stderr, rejected.stderr
 
 
+def test_main_blocks(directory, hosted):
+    helper = fixture(directory, "main_block_helper.vala", """
+        namespace Demo {
+            public void increase (ref int value) { value++; }
+        }
+    """)
+    source = fixture(directory, "main_block.vala", """
+        using Demo;
+        int initial = 40;
+        var value = initial;
+        {
+            int increment = 2;
+            for (int i = 0; i < increment; i++) increase (ref value);
+        }
+        print ("%d\n", value);
+    """)
+    cases = [(("--profile=posix",), (source, helper), "42\n")]
+    pkg_config = shutil.which("pkg-config")
+    if pkg_config and run(pkg_config, "--exists", "gio-2.0").returncode == 0:
+        asynchronous = fixture(directory, "async_main_block.vala", """
+            async int compute () { return 42; }
+            int value = 0;
+            value = 1;
+            GLib.Idle.add (main.callback);
+            yield;
+            var answer = yield compute ();
+            print ("%d\n", answer + value - 1);
+        """)
+        cases.append((("--pkg", "gio-2.0"), (asynchronous,), "42\n"))
+    for flags, files, output in cases:
+        expect(run(CFABRIC, *flags, *files), output)
+        if hosted:
+            executable = directory / "main_block_exe"
+            expect(run(CFABRIC, *flags, "-o", executable, *files))
+            expect(run(executable), output)
+            valac = shutil.which("valac")
+            if valac:
+                expect(run(valac, "--disable-warnings", *flags, "-o", executable, *files, cwd=directory))
+                expect(run(executable), output)
+    another = fixture(directory, "other_main_block.vala", 'print ("duplicate");')
+    duplicate = run(CFABRIC, "--profile=posix", "--emit-only", source, helper, another)
+    assert duplicate.returncode == 1 and "multiple entry points" in duplicate.stderr, duplicate.stderr
+    invalid = run(CFABRIC, "--profile=posix", "--lang=vala", "--emit-only", "-e", "return 42;")
+    assert invalid.returncode == 1 and "incompatible types" in invalid.stderr, invalid.stderr
+
+
 def test_source_semantics(directory, hosted):
     helper = fixture(directory, "shared_helper.vala", """
         namespace Fixture.Math {
@@ -3269,6 +3315,7 @@ def main():
         hosted = platform.machine() in ("arm64", "aarch64")
         test_source_semantics(directory, hosted)
         test_namespace_fields(directory, hosted)
+        test_main_blocks(directory, hosted)
         test_assertions(directory, hosted)
         test_errors(directory, hosted)
         test_imported_dispatch(directory, hosted)

@@ -1586,6 +1586,64 @@ static void declare_global_field(VParser *p, VType type, CfStr name, uint16_t mo
         (VGlobalField){.field = field, .space = p->space, .c_name = attr.cname};
 }
 
+static bool top_level_declaration(const VParser *p) {
+    const VToken *token = &p->unit->tokens[p->pos];
+    if (token->kind == '[') return true;
+    if (token->kind != V_ID) return false;
+    static const char *const declarations[] = {
+        "using", "namespace", "const", "class", "struct", "interface", "enum", "errordomain", "delegate",
+        "public", "private", "protected", "internal", "static", "extern", "virtual", "abstract",
+        "override", "sealed", "inline", "async",
+    };
+    for (size_t i = 0; i < sizeof(declarations) / sizeof(*declarations); i++)
+        if (vala_word(*token, cf_str_cstr(declarations[i]))) return true;
+    if (vala_word(*token, CF_STR_LIT("var")) || vala_word(*token, CF_STR_LIT("new")) ||
+        vala_word(*token, CF_STR_LIT("return")) || vala_word(*token, CF_STR_LIT("throw")) ||
+        vala_word(*token, CF_STR_LIT("yield"))) return false;
+    if (vala_word(*token, CF_STR_LIT("unowned"))) token++;
+    if (token++->kind != V_ID) return false;
+    while (token->kind == '.' && token[1].kind == V_ID) token += 2;
+    if (token->kind == '<') {
+        int depth = 1;
+        token++;
+        while (depth > 0) {
+            if (token->kind == '<') depth++;
+            else if (token->kind == '>') depth--;
+            else if (token->kind == V_SHR) depth -= 2;
+            else if (token->kind != V_ID && token->kind != '.' && token->kind != ',' &&
+                     token->kind != '*' && token->kind != '?' && token->kind != '[' && token->kind != ']')
+                return false;
+            token++;
+        }
+    }
+    while (token->kind == '*') token++;
+    while (token->kind == '[' && token[1].kind == ']') token += 2;
+    if (token->kind == '?') token++;
+    return token->kind == V_ID;
+}
+
+static void declare_main_block(VParser *p, uint32_t end) {
+    if (g_cf.main_core_id >= 0) cf_die(vala_line(p), "Vala: multiple entry points");
+    if (p->unit->function_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
+    bool async = false;
+    for (uint32_t i = p->pos; i < end; i++)
+        async |= vala_word(p->unit->tokens[i], CF_STR_LIT("yield"));
+    uint16_t entry = vala_native_core(p, "main", 0);
+    IPCore *core = &g_cf.cores[entry];
+    strcpy(core->name, "main");
+    core->is_static = false;
+    core->ret_type = vala_abi_type(VT(TY_I32));
+    g_cf.main_core_id = entry;
+    VFunction *fn = &p->unit->functions[p->unit->function_count++];
+    *fn = (VFunction){.name = CF_STR_LIT("main"), .result = VT(TY_VOID), .record = V_NO_RECORD,
+                      .core = entry, .body = p->pos, .body_end = end, .entry = true,
+                      .async = async, .main_block = true};
+    if (async) {
+        fn->core = vala_native_core(p, "async_main", 0);
+        vala_define_async(p, fn, NULL, 0, g_cf.cores[fn->core].name, (CfStr){0});
+    }
+}
+
 static void declarations(VParser *p, bool predeclare) {
     uint32_t first = p->pos;
     size_t first_import = p->unit->import_count;
@@ -1595,6 +1653,13 @@ static void declarations(VParser *p, bool predeclare) {
             continue;
         }
         if (vala_take(p, ';')) continue;
+        if (p->record == V_NO_RECORD && !p->space.len && !p->binding_source && !top_level_declaration(p)) {
+            uint32_t end = p->pos;
+            while (p->unit->tokens[end].kind != V_EOF) end++;
+            if (!predeclare) declare_main_block(p, end);
+            p->pos = end;
+            break;
+        }
         if (vala_take_word(p, CF_STR_LIT("using"))) {
             uint32_t position = p->pos;
             CfStr name = namespace_path(p, (CfStr){0});
@@ -1917,10 +1982,12 @@ static void find_address_taken(VParser *p) {
     memset(p->captured_names, 0, sizeof(p->captured_names));
     memset(p->array_assignments, 0, sizeof(p->array_assignments));
     unsigned depth = 1;
-    const VToken *body = p->unit->tokens + p->pos + 1;
+    bool main_block = p->function->main_block;
+    const VToken *body = p->unit->tokens + p->pos + !main_block;
+    const VToken *end = p->unit->tokens + p->function->body_end;
     uint32_t contract = p->function->requires ? p->function->requires : p->function->ensures;
     const VToken *token = contract ? &p->unit->tokens[contract] : body;
-    for (; token < body || depth; token++) {
+    for (; main_block ? token < end : token < body || depth; token++) {
         if (token >= body) {
             if (token->kind == '{') depth++;
             if (token->kind == '}') depth--;
@@ -1932,7 +1999,7 @@ static void find_address_taken(VParser *p) {
         }
         if (token[1].kind != V_ID) continue;
         bool address = token->kind == '&';
-        if (address) {
+        if (address && token != p->unit->tokens) {
             const VToken previous = token[-1];
             switch (previous.kind) {
             case V_ID:
@@ -3187,6 +3254,12 @@ body:;
         vala_chain_constructor(p);
         p->constructor_object = true;
         flows = block_body(p);
+    } else if (fn->main_block) {
+        flows = true;
+        while (vala_kind(p) != V_EOF) {
+            bool next = statement(p);
+            flows = flows && next;
+        }
     } else {
         flows = block(p);
     }

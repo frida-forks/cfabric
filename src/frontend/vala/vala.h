@@ -148,7 +148,7 @@ typedef struct {
     bool property_accessor, setter, automatic_accessor, class_constructor;
     bool class_block;
     bool native_virtual, native_required, native_slot_needed;
-    bool async, public_api;
+    bool async, public_api, main_block;
 } VFunction;
 
 typedef struct {
