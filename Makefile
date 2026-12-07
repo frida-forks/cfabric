@@ -85,7 +85,7 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -Wl,--no-as-needed -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test test-gpu test-par test-portable test-vala check asan size fuzz install uninstall \
+.PHONY: all lib x64 clean test test-gpu test-par test-portable test-vala test-checked check asan size fuzz install uninstall \
         bench-gpu-objects \
         test-xtensa-enc test-xtensa-qemu test-rv64-enc test-oracles density-report \
         test-windows \
@@ -159,6 +159,7 @@ test: all x64
 	python3 tests/test_gpu_targets.py
 	python3 tests/run_tests.py --wasm
 	python3 tests/test_libcfabric.py
+	$(MAKE) test-checked
 	python3 tests/test_vala.py
 	python3 tests/test_pkgconfig.py
 	python3 tests/test_verilog_and_bm.py
@@ -345,7 +346,14 @@ bench-gpu-all-kernels: all
 test-vala: all
 	python3 tests/test_vala.py
 
+build/test_checked_ir: tests/test_checked_ir.c build/ir/checked.o $(LIB_TARGET)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $< build/ir/checked.o ./$(LIB_TARGET) -Wl,-rpath,'$(CURDIR)'
+
+test-checked: build/test_checked_ir
+	python3 tests/test_checked_ir.py build/test_checked_ir
+
 test-portable: all
+	$(MAKE) test-checked
 	python3 tests/test_vala.py
 	python3 tests/test_pkgconfig.py
 	python3 tests/test_gpu_targets.py

@@ -229,6 +229,46 @@ the transfer that invalidated a use. A frontend can express a replacement
 value after a move when its language defines one.
 [Rust move paths](https://rustc-dev-guide.rust-lang.org/borrow-check/moves-and-initialization/move-paths.html)
 
+#### Initial checked control-flow fixture
+
+`make test-checked` exercises the typed graph through the existing native
+and Verilog backends. The fixture uses boolean and signed 64-bit places
+with constant assignments, copies, jumps, branches, and returns. Its
+structural verifier checks operation ranges, place types, and successors.
+The initialization worklist intersects facts from reachable predecessors,
+then verifies each read using the converged state. The accepted fixture
+returns 19 or 23 depending on the branch. Omitting either assignment
+produces an error at the read of `x` before lowering. Tests cover a loop
+back edge, an unreachable block, and optimization on and off.
+
+The fixture links the checked implementation into the test executable.
+It is the first slice of SAF-004 through SAF-006. Language adapters,
+moves, and cleanup follow in their respective work items.
+[Typed IR and verifier](../../src/ir/checked.c) ·
+[Fixture and benchmark](../../tests/test_checked_ir.py)
+
+The measurements compare the equivalent legacy C function from base
+revision `5755152` with the checked graph. Both paths use the same backend
+on ARM64 macOS and execute 10 million calls with alternating inputs.
+Compile time is in-process wall time through code emission. The C path
+includes parsing and the checked path starts with an already constructed
+graph. The table shows medians and p95 from 25 runs after five warmups.
+
+| Optimization | Compile µs, median (p95) | Native execution ms, median (p95) | Native code bytes |
+| --- | ---: | ---: | ---: |
+| On | 184.042 (209.833) → 116.875 (135.417) | 12.276 (12.459) → 12.276 (12.359) | 28 → 28 |
+| Off | 136.458 (153.208) → 78.250 (84.625) | 20.447 (20.530) → 20.452 (20.499) | 36 → 32 |
+
+The verifier alone took 101 ns per function at the median and 102 ns at
+p95. It uses 17,152 bytes of reusable scratch capacity and performs no
+heap allocations. Icarus Verilog simulated both the legacy C and checked
+modules. Both branches took three clock cycles after start was accepted
+at both optimization levels. The fixture measures execution latency in
+simulation. Synthesized frequency is unavailable for this run.
+
+Repeat the native comparison with
+`python3 tests/test_checked_ir.py build/test_checked_ir --bench`.
+
 <a name="saf-007"></a>
 ### SAF-007 · Refine nullability and bounds across control flow
 

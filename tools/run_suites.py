@@ -28,6 +28,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SUITES = [
     ("run_tests",       ["python3", "tests/run_tests.py", "--wasm"]),
     ("libcfabric",      ["python3", "tests/test_libcfabric.py"]),
+    ("checked_ir",      ["make", "test-checked"]),
     ("vala",            ["python3", "tests/test_vala.py"]),
     ("pkgconfig",       ["python3", "tests/test_pkgconfig.py"]),
     ("verilog_bm",      ["python3", "tests/test_verilog_and_bm.py"]),
