@@ -392,6 +392,49 @@ long long exclusive(_Bool early, long long x) {
                 run(root / "shared")
 
 
+def test_source_slices(compiler):
+    source = """\
+long long checked_buffer(long long count, long long grown, long long index) {
+    __checked_slice owner;
+    if (__checked_alloc_slice(owner, count)) {
+        {
+            __checked_mut_view writer = &owner;
+            writer[0] = 42;
+        }
+        if (__checked_resize_slice(owner, grown)) {
+            __checked_view reader = &owner;
+            return reader[index];
+        } else {
+            __checked_view old = &owner;
+            return old[index];
+        }
+    }
+    return -1;
+}
+"""
+    invalid = source.replace("writer[0] = 42;", "writer[0] = 42; __checked_release_slice(owner);")
+    resize = source.replace("writer[0] = 42;", "if (__checked_resize_slice(owner, grown)) writer[0] = 42;")
+    for mode in ("-O0", "-O2"):
+        for bad in (invalid, resize):
+            rejected = run(compiler, "--checked", mode, "--emit-only", "-e", bad, check=False)
+            assert rejected.returncode == 1 and "access conflicts with an active loan 'owner'" in rejected.stderr, rejected
+        if not hosted_arm64():
+            continue
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path, obj, harness = (root / name for name in ("slice.c", "slice.o", "main.c"))
+            path.write_text(source)
+            harness.write_text(
+                "long long checked_buffer(long long, long long, long long);\n"
+                "int main(void) { return checked_buffer(2, 4, 0) != 42 ||\n"
+                "    checked_buffer(2, 4, 3) != 0 || checked_buffer(2, -1, 0) != 42 ||\n"
+                "    checked_buffer(0, 4, 0) != -1; }\n"
+            )
+            run(compiler, "--checked", mode, "-c", "-o", obj, path)
+            run(os.environ.get("CC", "cc"), harness, obj, "-o", root / "slice")
+            run(root / "slice")
+
+
 def measure(binary, move_baseline=None, cleanup_fixture=None):
     if cleanup_fixture:
         cases = (("before, scalar", move_baseline, ("--move-copy",)),
@@ -506,6 +549,7 @@ def main():
         test_source(args.compiler.resolve(), args.disabled)
         if not args.disabled:
             test_source_borrows(args.compiler.resolve())
+            test_source_slices(args.compiler.resolve())
 
 
 if __name__ == "__main__":

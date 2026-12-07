@@ -122,6 +122,18 @@ and accessing its referent directly while the loan is active.
 The adapter ends loans on block exits and after evaluating return
 expressions. Borrow bindings have an initializer and cannot be reassigned.
 
+The hosted ARM64 checked C extension also exposes `__checked_slice`
+owners and the shared `__checked_view` and exclusive `__checked_mut_view`
+types. Owners are declared in the function's outer block. Test
+`__checked_alloc_slice(owner, length)` and
+`__checked_resize_slice(owner, length)` as conditions of an `if`.
+A successful allocation creates an owner and a failed resize leaves the
+old buffer usable. Declare a view with `&owner` and use `view[index]`
+for a bounded access. End the view's scope before resizing or calling
+`__checked_release_slice(owner)`. A declaration initialized with
+`__checked_move_slice(owner)` transfers ownership to a new slot.
+Remaining owners are dropped automatically on return.
+
 The checked CLI entry points in this slice are native `--emit-only`,
 hosted ARM64 `-c`, and `--verilog`. Use `-O0` to disable optimization
 while still requiring verification. Build with `CHECKED_C=0` to omit
@@ -959,7 +971,8 @@ access traps on hosted ARM64. Allocation and resize have explicit
 failure edges. The trusted resize hook preserves the old allocation on
 failure and preserves the common prefix and zeroes the new tail on
 success. The fixture verifies failure, zero-fill, and bounds traps with
-optimization on and off. Source bindings and subrange views remain open.
+optimization on and off. Checked C exposes this slice through native
+object emission. Subrange views in the shared IR remain open.
 
 <a name="saf-023"></a>
 #### SAF-023 · Preserve reference validity across representation changes
