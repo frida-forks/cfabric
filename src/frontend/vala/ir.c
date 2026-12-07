@@ -1434,6 +1434,7 @@ VExpr vala_append_array(VParser *p, VExpr target, VExpr element) {
         cf_die(vala_line(p), "Vala: array append requires an owning array variable");
     VType type = vala_array_element(target.type);
     element = vala_convert(p, element, type, false);
+    if (vala_is_struct(p, type)) element = vala_own(p, element);
     VExpr value = vala_rvalue(p, target);
     vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LO, value.length,
                                   vala_int(p, INT32_MAX), V_NONE, 0));

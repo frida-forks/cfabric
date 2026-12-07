@@ -359,9 +359,9 @@ VType vala_type(VParser *p, bool required) {
         type.array = true;
         type.element_nullable = element_nullable;
         VType element = vala_array_element(type);
-        if (vala_types_equal(element, VT(TY_VOID)) || vala_is_struct(p, element))
+        if (vala_types_equal(element, VT(TY_VOID)))
             cf_die(vala_line(p), "Vala: unsupported array element type");
-        if (element_nullable && !vala_is_pointer(element))
+        if (element_nullable && (!vala_is_pointer(element) || vala_is_struct(p, element)))
             cf_die(vala_line(p), "Vala: nullable value elements require array boxing");
     }
     if (vala_kind(p) == '?' && (required || p->unit->tokens[p->pos + 1].kind == V_ID ||
@@ -675,6 +675,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             }
             if (external && vala_is_struct(p, type))
                 cf_die(vala_line(p), "Vala: use pointer types for aggregate extern parameters");
+            if (external && type.array && vala_is_struct(p, vala_array_element(type)))
+                cf_die(vala_line(p), "Vala: native record arrays require a binding ABI");
             if (vala_types_equal(type, VT(TY_VOID))) cf_die(vala_line(p), "Vala: parameter cannot have type void");
             bool no_length = external && type.array && ((!result.array && attr.no_length) || param_attr.no_length);
             if (param_attr.null_terminated && type.array)

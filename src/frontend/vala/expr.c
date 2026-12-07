@@ -289,8 +289,7 @@ static VExpr array_slice(VParser *p, VExpr value, VExpr start) {
     uint16_t in_range = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LS,
                                   stop.wire, value.length, V_NONE, 0);
     vala_abort_unless(p, vala_op(p, OP_AND, ordered, in_range));
-    VType element = value.type;
-    element.array = false;
+    VType element = vala_array_element(value.type);
     uint16_t offset = vala_op(p, OP_MUL, start.wire, vala_int(p, vala_size(p, element)));
     VExpr slice = vala_value(value.type, vala_op(p, OP_ADD, value.wire, offset));
     slice.type.unowned = true;
@@ -349,7 +348,8 @@ static VExpr indexed(VParser *p, VExpr value) {
     }
     if (value.type.array && value.owned_reference) {
         result = vala_rvalue(p, result);
-        if (vala_owns_storage(p, result.type)) result = vala_own(p, result);
+        if (vala_is_struct(p, result.type) || vala_owns_storage(p, result.type))
+            result = vala_own(p, result);
         vala_discard(p, value);
     }
     return result;
@@ -887,7 +887,7 @@ static VExpr primary(VParser *p) {
         vala_require_runtime(p);
         VType type = vala_type(p, true);
         if (vala_take(p, '[')) {
-            if (type.array || type.boxed_value || vala_is_struct(p, type) || vala_types_equal(type, VT(TY_VOID)))
+            if (type.array || type.boxed_value || vala_types_equal(type, VT(TY_VOID)))
                 cf_die(vala_line(p), "Vala: unsupported array element type");
             int line = vala_line(p);
             VExpr size = vala_rvalue(p, vala_expr(p));

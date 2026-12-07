@@ -3937,6 +3937,77 @@ def test_owned_object_arrays(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_owned_record_arrays(directory, hosted):
+    source = fixture(directory, "owned_record_arrays.vala", """
+        class TrackOwner {
+            public static int destroyed;
+            public int value;
+            public TrackOwner (int value) { this.value = value; }
+            ~TrackOwner () { destroyed++; }
+        }
+        struct Entry {
+            public TrackOwner owner;
+            public string label;
+            public Entry (TrackOwner owner, string label) { this.owner = owner; this.label = label; }
+        }
+        struct PlainPair {
+            public int first;
+            public int last;
+            public PlainPair (int first, int last) { this.first = first; this.last = last; }
+        }
+        Entry[] entries () {
+            return {Entry (new TrackOwner (20), "first"), Entry (new TrackOwner (22), "last")};
+        }
+        PlainPair[] pairs () { return {PlainPair (20, 22)}; }
+        #if GOBJECT && !REFERENCE_COMPILER
+        errordomain ArrayError { FAILED }
+        Entry fail_entry () throws ArrayError { throw new ArrayError.FAILED ("failed"); }
+        #endif
+        int main () {
+            {
+                Entry[] rows = entries ();
+                Entry[] copy = rows;
+                rows += rows[0];
+                rows[0].label = "other";
+                rows[1] = copy[0];
+                Entry[] tail = rows[1:];
+                if (tail.length != 2 || tail[1].owner.value != 20 || TrackOwner.destroyed != 0 ||
+                    copy[0].label != "first" || tail[0].label != "first") return 1;
+            }
+            if (TrackOwner.destroyed != 2) return 2;
+            {
+                Entry retained = entries ()[1];
+                if (retained.owner.value != 22 || retained.label != "last" ||
+                    TrackOwner.destroyed != 3) return 3;
+            }
+            if (TrackOwner.destroyed != 4) return 4;
+            #if GOBJECT && !REFERENCE_COMPILER
+            try {
+                Entry[] partial = {Entry (new TrackOwner (1), "partial"), fail_entry ()};
+                return partial.length + 5;
+            } catch (ArrayError error) {
+                if (TrackOwner.destroyed != 5) return 5;
+            }
+            #endif
+            PlainPair pair = pairs ()[0];
+            return pair.first + pair.last;
+        }
+    """)
+    env = {**os.environ, "G_DEBUG": "fatal-warnings", "MallocScribble": "1", "MALLOC_PERTURB_": "173"}
+    for profile in ("gobject", "posix"):
+        expect(run(CFABRIC, f"--profile={profile}", source, env=env), code=42)
+        if hosted:
+            executable = directory / f"owned_records_{profile}"
+            expect(run(CFABRIC, f"--profile={profile}", "-o", executable, source))
+            expect(run(executable, env=env), code=42)
+    valac = shutil.which("valac")
+    if valac:
+        executable = directory / "reference_owned_records"
+        expect(run(valac, "-D", "REFERENCE_COMPILER", "--directory", directory, "-o", executable,
+                   source, cwd=directory))
+        expect(run(executable, env=env), code=42)
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     disabled = enabled.returncode and "disabled at build time" in enabled.stderr
@@ -3976,6 +4047,7 @@ def main():
         test_native_terminated_arrays(directory, hosted)
         test_owned_string_arrays(directory, hosted)
         test_owned_object_arrays(directory, hosted)
+        test_owned_record_arrays(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"
