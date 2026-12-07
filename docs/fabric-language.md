@@ -8,8 +8,10 @@ Fabric is a minimal, C-ABI-compatible language built on CFabric's wire-based IR,
 
 ### CLI
 ```sh
-./cfabric hello.fab
+./cfabric examples/fab/primes.fab
 ```
+
+See [examples/fab](../examples/fab/) for runnable programs and the [syntax reference](fabric-syntax.md#6-structs-methods-enums-result-and-when) for struct methods and receiver-first calls.
 
 ### Embedded (`libcfabric`)
 ```c

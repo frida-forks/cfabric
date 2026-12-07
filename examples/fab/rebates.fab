@@ -1,0 +1,28 @@
+struct Rebate
+    minimum: int
+    percent: int
+
+    accepts(cents: int) -> bool = cents >= self.minimum
+    discount(cents: int) -> int = cents * self.percent / 100
+
+eligible_orders(orders: [int], policy: Rebate) -> int =
+    orders
+    | keep where policy.accepts(it)
+    | count
+
+rebate_cents(orders: [int], policy: Rebate) -> int =
+    orders
+    | keep where policy.accepts(it)
+    | map(policy.discount(it))
+    | sum
+
+main():
+    orders: [int] = [5000, -900, 2000, 8000, 4500]
+    standard: Rebate = Rebate(4000, 10)
+    promo: Rebate = standard with (minimum: 6000, percent: 15)
+
+    printf("standard: %lld orders, %lld cents\n",
+           eligible_orders(orders, standard), rebate_cents(orders, standard))
+    printf("promo: %lld orders, %lld cents\n",
+           eligible_orders(orders, promo), rebate_cents(orders, promo))
+    return 0

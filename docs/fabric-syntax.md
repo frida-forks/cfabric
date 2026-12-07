@@ -1,6 +1,6 @@
 # Fabric (`.fab`) Current Syntax Reference
 
-This document describes the syntax currently implemented and verified in [src/fab_lexer.c](file:///Users/lasarux/ai/projects/compilers/cfabric/src/fab_lexer.c) and [src/fab_synth.c](file:///Users/lasarux/ai/projects/compilers/cfabric/src/fab_synth.c).
+This document describes the syntax implemented in the [Fab lexer](../src/frontend/fab/fab_lexer.c) and [lowering pass](../src/frontend/fab/fab_synth.c). See [examples/fab](../examples/fab/) for runnable programs.
 
 ---
 
@@ -77,16 +77,33 @@ This document describes the syntax currently implemented and verified in [src/fa
 
 ---
 
-## 6. Structs, Enums, `Result`, and `when`
-- **`struct` with defaults, constructors, and `with`:**
+## 6. Structs, Methods, Enums, `Result`, and `when`
+- **Struct constructors and `with`:**
   ```fab
   struct Point
       x: int
-      y: int = 0
+      y: int
 
-  p1: Point = Point(3)
+  p1: Point = Point(3, 0)
   p2: Point = p1 with (x: 10)
   ```
+- **Struct methods** declare their ordinary parameters inside the struct and access the receiver through `self`.
+  ```fab
+  struct Counter
+      value: int
+
+      add(amount: int = 1):
+          self.value += amount
+
+      doubled() -> int = self.value * 2
+
+  main():
+      counter: Counter = Counter(20)
+      counter.add()
+      return counter.doubled() - 42
+  ```
+  A method on a variable or a field can update the original struct through `self`. Calls on constructor results and other temporary values use a temporary receiver.
+- **Receiver-first calls** allow `code.evaluate()` as shorthand for `evaluate(code)` when the free function is already defined and takes a first argument. A field takes priority over dot-call lookup. If `entry.size` is a field, access it as `entry.size` and call a same-named free function as `size(entry)`. Calling the field as `entry.size()` is an error.
 - **`enum` (unit & payload variants):**
   ```fab
   enum ParseError

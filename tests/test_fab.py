@@ -240,6 +240,77 @@ main():
     print("  [PASS] .fab struct constructor & with (Point(3, 4), p1 with (x: 10))")
 
 
+def test_methods():
+    code = """
+struct Counter
+    value: int
+    twice() -> int = self.get() * 2
+    add(amount: int = 1):
+        self.value += amount
+    get() -> int = self.value
+
+struct Meter
+    value: int
+    get() -> int = self.value * 10
+
+struct Holder
+    counter: Counter
+
+make(x: int) -> Counter = Counter(x)
+evaluate(code: [int], offset: int = 0) -> int = code.data[0] + offset
+
+total(counters: [Counter]) -> int =
+    counters
+    | keep where it.get() > 5
+    | map(it.twice())
+    | sum
+
+main():
+    counter: Counter = Counter(20)
+    counter.add()
+    meter: Meter = Meter(3)
+    holder: Holder = Holder(counter)
+    holder.counter.add(meter.get())
+    if counter.twice() != 42 or holder.counter.get() != 51:
+        return 1
+    if make(4).twice() != 8 or Counter(5).get() != 5:
+        return 2
+    data: [int] = [41]
+    if data.evaluate(1) != 42 or data.evaluate() != evaluate(data):
+        return 3
+    counters: [Counter] = [Counter(4), Counter(7), Counter(14)]
+    if total(counters) != 42:
+        return 4
+    return 0
+"""
+    res = subprocess.run([CFABRIC, "--lang=fab", "-e", code],
+                         capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0, f"Fab methods failed ({res.returncode}): {res.stderr}"
+    print("  [PASS] .fab struct methods, mutation, temporary receivers and receiver-first calls")
+
+
+def test_method_field_collision():
+    code = """
+struct Entry
+    size: int
+
+size(entry: Entry) -> int = entry.size * 2
+
+main():
+    entry: Entry = Entry(21)
+    return size(entry) - entry.size - 21
+"""
+    res = subprocess.run([CFABRIC, "--lang=fab", "-e", code],
+                         capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0, f"Fab field or free function failed: {res.stderr}"
+
+    bad_code = code.replace("size(entry) - entry.size - 21", "entry.size()")
+    res = subprocess.run([CFABRIC, "--lang=fab", "-e", bad_code],
+                         capture_output=True, text=True, timeout=15)
+    assert res.returncode != 0 and "field 'size' is not callable" in res.stderr, res.stderr
+    print("  [PASS] .fab fields take precedence over receiver-first calls")
+
+
 def test_lists():
     code = """
 sum_doubled_evens(nums: [int]) -> int =
@@ -427,6 +498,8 @@ if __name__ == "__main__":
     test_enum()
     test_result()
     test_struct_with()
+    test_methods()
+    test_method_field_collision()
     test_lists()
     test_forth_word_factoring()
     test_inline_test_block()

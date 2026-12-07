@@ -1,0 +1,35 @@
+enum StockEvent
+    Receive(units: int)
+    Ship(units: int)
+    Audit
+
+apply_event(stock: int, event: StockEvent) -> Result[int]:
+    when event
+        Receive(n) ->
+            if n <= 0:
+                return err("invalid receipt")
+            return ok(stock + n)
+        Ship(n) ->
+            if n <= 0 or n > stock:
+                return err("invalid shipment")
+            return ok(stock - n)
+        Audit -> return ok(stock)
+    return err("unknown stock event")
+
+report(stock: int, event: StockEvent) -> int:
+    result: Result[int] = apply_event(stock, event)
+    when result
+        ok(next) ->
+            printf("stock: %lld\n", next)
+            return next
+        err(reason) ->
+            printf("rejected: %s\n", reason)
+            return stock
+    return stock
+
+main():
+    stock := report(5, Receive(8))
+    stock = report(stock, Ship(20))
+    stock = report(stock, Ship(4))
+    report(stock, Audit)
+    return 0

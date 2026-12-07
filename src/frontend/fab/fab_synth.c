@@ -21,10 +21,24 @@ typedef struct {
 } FabStructDef;
 
 typedef struct {
-    char name[64];
+    char name[CF_IDENT_SIZE];
+    int  owner;
     int  nparams;
+    bool variadic;
+    uint32_t decl_pos;
+    char result[128];
     char pdefs[16][128];
 } FabFnDef;
+
+typedef struct {
+    char type[128];
+    bool lvalue;
+} FabValue;
+
+typedef struct {
+    FabTok name;
+    FabValue value;
+} FabBinding;
 
 typedef struct {
     FabTok  *toks;
@@ -40,20 +54,37 @@ typedef struct {
     int        enum_var_count;
     FabStructDef structs[32];
     int          struct_count;
-    FabFnDef     fns[64];
-    int          fn_count;
+    FabFnDef    *fns;
+    size_t       fn_count;
+    size_t       fn_capacity;
+    FabBinding  *bindings;
+    int          binding_count;
+    const char  *self_type;
+    const char  *it_type;
 } FabParser;
 
-static void sb_append(FabParser *p, const char *s, size_t n) {
+static void sb_reserve(FabParser *p, size_t n) {
     if (p->len + n + 1 > p->cap) {
         p->cap = p->cap ? p->cap * 2 : 4096;
         while (p->len + n + 1 > p->cap) p->cap *= 2;
         p->buf = (char *)realloc(p->buf, p->cap);
         if (!p->buf) cf_die(0, "fab: out of memory");
     }
+}
+
+static void sb_append(FabParser *p, const char *s, size_t n) {
+    sb_reserve(p, n);
     memcpy(p->buf + p->len, s, n);
     p->len += n;
     p->buf[p->len] = '\0';
+}
+
+static void sb_insert(FabParser *p, size_t pos, const char *s) {
+    size_t n = strlen(s);
+    sb_reserve(p, n);
+    memmove(p->buf + pos + n, p->buf + pos, p->len - pos + 1);
+    memcpy(p->buf + pos, s, n);
+    p->len += n;
 }
 
 static void sb_printf(FabParser *p, const char *fmt, ...) {
@@ -67,10 +98,10 @@ static void sb_printf(FabParser *p, const char *fmt, ...) {
 
 static FabTok *peek(FabParser *p) { return &p->toks[p->pos]; }
 static bool at(FabParser *p, FabTokKind k) { return peek(p)->kind == k; }
-static bool at_ident(FabParser *p, const char *s) {
-    FabTok *t = peek(p);
+static bool ident_is(const FabTok *t, const char *s) {
     return t->kind == FAB_IDENT && strlen(s) == t->len && memcmp(t->ptr, s, t->len) == 0;
 }
+static bool at_ident(FabParser *p, const char *s) { return ident_is(peek(p), s); }
 static FabTok *advance(FabParser *p) { return &p->toks[p->pos++]; }
 static void expect(FabParser *p, FabTokKind k, const char *msg) {
     if (!at(p, k)) cf_die((int)peek(p)->line, "fab: expected %s", msg);
@@ -149,143 +180,314 @@ static void map_type(FabParser *p, char *out, size_t out_sz) {
     }
 }
 
-static void emit_expr(FabParser *p, const char *it_name) {
-    /* Emit expression tokens until newline, dedent, comma, rparen, rbrack, pipe, or '..' */
-    int depth = 0;
-    while (!at(p, FAB_EOF)) {
-        FabTok *t = peek(p);
-        if (depth == 0 && (t->kind == FAB_NEWLINE || t->kind == FAB_DEDENT ||
-                           t->kind == FAB_COMMA || t->kind == FAB_RPAREN ||
-                           t->kind == FAB_RBRACK || t->kind == FAB_PIPE ||
-                           t->kind == FAB_DOTDOT || t->kind == FAB_DOTDOTEQ ||
-                           t->kind == FAB_ARROW || t->kind == FAB_COLON)) {
-            break;
+static FabValue value_of(const char *type, bool lvalue) {
+    FabValue value = {.lvalue = lvalue};
+    snprintf(value.type, sizeof(value.type), "%s", type);
+    return value;
+}
+
+static void bind_local(FabParser *p, const FabTok *name, const char *type) {
+    if (p->self_type && ident_is(name, "self"))
+        cf_die((int)name->line, "fab: 'self' is reserved inside a method");
+    if (p->binding_count >= MAX_LOCALS)
+        cf_die((int)name->line, "fab: too many local bindings");
+    p->bindings[p->binding_count++] = (FabBinding){*name, value_of(type, true)};
+}
+
+static FabValue local_value(FabParser *p, const FabTok *name) {
+    for (int i = p->binding_count - 1; i >= 0; i--) {
+        FabBinding *binding = &p->bindings[i];
+        if (binding->name.len == name->len && !memcmp(binding->name.ptr, name->ptr, name->len))
+            return binding->value;
+    }
+    return value_of("", true);
+}
+
+static int find_struct(FabParser *p, const char *name) {
+    for (int i = 0; i < p->struct_count; i++)
+        if (!strcmp(p->structs[i].name, name)) return i;
+    return -1;
+}
+
+static FabFnDef *find_function(FabParser *p, const FabTok *name, int owner) {
+    for (size_t i = 0; i < p->fn_count; i++) {
+        FabFnDef *fn = &p->fns[i];
+        if (fn->owner == owner && ident_is(name, fn->name)) return fn;
+    }
+    return NULL;
+}
+
+static FabValue pointee_of(FabValue value) {
+    char *star = strrchr(value.type, '*');
+    if (!star) return (FabValue){0};
+    while (star > value.type && star[-1] == ' ') star--;
+    *star = '\0';
+    value.lvalue = true;
+    return value;
+}
+
+static FabValue field_value(FabParser *p, FabValue base, const FabTok *member) {
+    int owner = find_struct(p, base.type);
+    if (owner >= 0) {
+        FabStructDef *def = &p->structs[owner];
+        for (int i = 0; i < def->nfields; i++)
+            if (ident_is(member, def->fnames[i]))
+                return value_of(def->ftypes[i], base.lvalue);
+    }
+    if (!strncmp(base.type, "_fab_list_", 10)) {
+        if (ident_is(member, "len")) return value_of("int64_t", base.lvalue);
+        if (ident_is(member, "data")) {
+            FabValue value = {.lvalue = base.lvalue};
+            const char *elem = base.type + 10;
+            snprintf(value.type, sizeof(value.type), "%s *", !strcmp(elem, "cstr") ? "const char *" : elem);
+            return value;
         }
+    }
+    return value_of("", base.lvalue);
+}
+
+static FabValue emit_expr(FabParser *p, const char *it_name);
+
+static void emit_args(FabParser *p, const char *it_name, const FabFnDef *fn, int argc) {
+    expect(p, FAB_LPAREN, "'('");
+    while (!at(p, FAB_RPAREN) && !at(p, FAB_EOF)) {
+        if (fn && !fn->variadic && argc == fn->nparams)
+            cf_die((int)peek(p)->line, "fab: too many arguments to '%s'", fn->name);
+        if (argc++) sb_append(p, ", ", 2);
+        emit_expr(p, it_name);
+        if (!at(p, FAB_COMMA)) break;
         advance(p);
+    }
+    expect(p, FAB_RPAREN, "')'");
+    for (; fn && argc < fn->nparams; argc++) {
+        const char *def = argc < 16 ? fn->pdefs[argc] : "";
+        if (!def[0] && fn->owner >= 0)
+            cf_die((int)p->toks[p->pos - 1].line, "fab: missing argument to '%s'", fn->name);
+        if (argc) sb_append(p, ", ", 2);
+        sb_printf(p, "%s", def[0] ? def : "0");
+    }
+}
+
+static const char *stack_method(const FabTok *name) {
+    if (ident_is(name, "push")) return "_fab_spush";
+    if (ident_is(name, "dup")) return "_fab_sdup";
+    if (ident_is(name, "swap")) return "_fab_sswap";
+    if (ident_is(name, "drop")) return "_fab_sdrop";
+    return NULL;
+}
+
+static void emit_receiver_call(FabParser *p, const char *it_name, size_t start,
+                               FabValue value, const char *callee, const FabFnDef *fn,
+                               bool address) {
+    char prefix[CF_IDENT_SIZE + sizeof(value.type) + 32];
+    /* A method needs addressable storage even when the receiver is a value. */
+    bool temporary = address && !value.lvalue;
+    if (temporary)
+        snprintf(prefix, sizeof(prefix), "%s(&((%s[1]){", callee, value.type);
+    else
+        snprintf(prefix, sizeof(prefix), "%s(%s(", callee, address ? "&" : "");
+    sb_insert(p, start, prefix);
+    if (temporary) sb_append(p, "})[0]", 5);
+    else sb_append(p, ")", 1);
+    emit_args(p, it_name, fn, 1);
+    sb_append(p, ")", 1);
+}
+
+static FabValue emit_postfix(FabParser *p, const char *it_name, size_t start, FabValue value) {
+    for (;;) {
+        if (at(p, FAB_LBRACK)) {
+            advance(p);
+            sb_append(p, "[", 1);
+            emit_expr(p, it_name);
+            expect(p, FAB_RBRACK, "']'");
+            sb_append(p, "]", 1);
+            value = pointee_of(value);
+            continue;
+        }
+        if (at(p, FAB_LPAREN)) {
+            sb_append(p, "(", 1);
+            emit_args(p, it_name, NULL, 0);
+            sb_append(p, ")", 1);
+            value = (FabValue){0};
+            continue;
+        }
+        if (!at(p, FAB_DOT)) return value;
+
+        advance(p);
+        FabTok *name = peek(p);
+        expect(p, FAB_IDENT, "member name");
+        FabValue field = field_value(p, value, name);
+        if (at(p, FAB_LPAREN)) {
+            if (field.type[0])
+                cf_die((int)name->line, "fab: field '%.*s' is not callable", (int)name->len, name->ptr);
+            int owner = find_struct(p, value.type);
+            int pointer_owner = find_struct(p, pointee_of(value).type);
+            FabFnDef *fn = owner >= 0 || pointer_owner >= 0
+                ? find_function(p, name, owner >= 0 ? owner : pointer_owner) : NULL;
+            const char *stack = !strcmp(value.type, "_fab_stack_int64_t") ? stack_method(name) : NULL;
+            if (fn) {
+                char callee[64];
+                snprintf(callee, sizeof(callee), "_fab_method_%zu", (size_t)(fn - p->fns));
+                emit_receiver_call(p, it_name, start, value, callee, fn, pointer_owner < 0);
+                value = value_of(fn->result, false);
+                continue;
+            }
+            if (stack) {
+                emit_receiver_call(p, it_name, start, value, stack, NULL, true);
+                value = value_of("void", false);
+                continue;
+            }
+
+            fn = find_function(p, name, -1);
+            if (fn && fn->nparams > 0) {
+                emit_receiver_call(p, it_name, start, value, fn->name, fn, false);
+                value = value_of(fn->result, false);
+                continue;
+            }
+            if (owner >= 0 || pointer_owner >= 0)
+                cf_die((int)name->line, "fab: unknown method '%.*s' for '%s'",
+                       (int)name->len, name->ptr, p->structs[owner >= 0 ? owner : pointer_owner].name);
+        }
+        sb_printf(p, ".%.*s", (int)name->len, name->ptr);
+        value = field;
+    }
+}
+
+static FabValue emit_comptime(FabParser *p, const char *it_name) {
+    FabParser tmp = *p;
+    tmp.buf = NULL; tmp.len = 0; tmp.cap = 0;
+    FabValue value = emit_expr(&tmp, it_name);
+    p->pos = tmp.pos;
+    if (!tmp.buf) return value;
+    char *end;
+    long long lhs = strtoll(tmp.buf, &end, 0);
+    while (*end == ' ') end++;
+    char op = *end;
+    if (op == '+' || op == '-' || op == '*') {
+        long long rhs = strtoll(end + 1, &end, 0);
+        while (*end == ' ') end++;
+        if (!*end) {
+            if (op == '+') lhs += rhs;
+            else if (op == '-') lhs -= rhs;
+            else lhs *= rhs;
+            sb_printf(p, "%lld", lhs);
+            free(tmp.buf);
+            return value_of("int64_t", false);
+        }
+    }
+    sb_append(p, tmp.buf, tmp.len);
+    free(tmp.buf);
+    return value;
+}
+
+static FabValue emit_ident(FabParser *p, const char *it_name, const FabTok *name) {
+    if (it_name && ident_is(name, "it")) {
+        sb_printf(p, "%s", it_name);
+        return value_of(p->it_type ? p->it_type : "int64_t", true);
+    }
+    if (p->self_type && ident_is(name, "self")) {
+        sb_append(p, "(*_fab_self)", 12);
+        return value_of(p->self_type, true);
+    }
+    if (!at(p, FAB_LPAREN)) {
+        sb_printf(p, "%.*s", (int)name->len, name->ptr);
+        return local_value(p, name);
+    }
+    if (ident_is(name, "stack")) {
+        advance(p);
+        expect(p, FAB_RPAREN, "')'");
+        const char *literal = "(_fab_stack_int64_t){ {0}, 0 }";
+        sb_append(p, literal, strlen(literal));
+        return value_of("_fab_stack_int64_t", false);
+    }
+    if (ident_is(name, "ok") || ident_is(name, "err")) {
+        bool ok = ident_is(name, "ok");
+        advance(p);
+        sb_printf(p, "(_fab_res_int64_t_cstr){ .is_ok = %s, .%s_val = (",
+                  ok ? "true" : "false", ok ? "ok" : "err");
+        emit_expr(p, it_name);
+        expect(p, FAB_RPAREN, "')'");
+        sb_append(p, ") }", 3);
+        return value_of("_fab_res_int64_t_cstr", false);
+    }
+    for (int i = 0; i < p->struct_count; i++) {
+        FabStructDef *def = &p->structs[i];
+        if (!ident_is(name, def->name)) continue;
+        advance(p);
+        sb_printf(p, "(%s){ ", def->name);
+        int argc = 0;
+        while (argc < def->nfields && !at(p, FAB_RPAREN) && !at(p, FAB_EOF)) {
+            if (argc++) sb_append(p, ", ", 2);
+            emit_expr(p, it_name);
+            if (!at(p, FAB_COMMA)) break;
+            advance(p);
+        }
+        expect(p, FAB_RPAREN, "')'");
+        for (; argc < def->nfields; argc++) {
+            if (argc) sb_append(p, ", ", 2);
+            sb_printf(p, "%s", def->fdefs[argc][0] ? def->fdefs[argc] : "0");
+        }
+        sb_append(p, " }", 2);
+        return value_of(def->name, false);
+    }
+    FabFnDef *fn = find_function(p, name, -1);
+    sb_printf(p, "%.*s(", (int)name->len, name->ptr);
+    emit_args(p, it_name, fn, 0);
+    sb_append(p, ")", 1);
+    return value_of(fn ? fn->result : "", false);
+}
+
+static bool expr_end(FabTokKind kind) {
+    switch (kind) {
+    case FAB_EOF: case FAB_NEWLINE: case FAB_DEDENT: case FAB_COMMA:
+    case FAB_RPAREN: case FAB_RBRACK: case FAB_PIPE: case FAB_DOTDOT:
+    case FAB_DOTDOTEQ: case FAB_ARROW: case FAB_COLON:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static FabValue emit_expr(FabParser *p, const char *it_name) {
+    FabValue result = {0};
+    bool first = true;
+    while (!expr_end(peek(p)->kind)) {
+        size_t start = p->len;
+        FabTok *t = advance(p);
+        FabValue value = {0};
+        bool atom = true;
         switch (t->kind) {
-        case FAB_LPAREN: depth++; sb_append(p, "(", 1); break;
-        case FAB_RPAREN: depth--; sb_append(p, ")", 1); break;
-        case FAB_LBRACK: depth++; sb_append(p, "[", 1); break;
-        case FAB_RBRACK: depth--; sb_append(p, "]", 1); break;
-        case FAB_IDENT:
-            if (it_name && t->len == 2 && !memcmp(t->ptr, "it", 2)) {
-                sb_printf(p, "%s", it_name);
-            } else if (t->len == 5 && !memcmp(t->ptr, "bitor", 5)) {
-                sb_append(p, " | ", 3);
-            } else if (t->len == 3 && !memcmp(t->ptr, "not", 3)) {
-                sb_append(p, "!", 1);
-            } else if (t->len == 3 && !memcmp(t->ptr, "and", 3)) {
-                sb_append(p, " && ", 4);
-            } else if (t->len == 2 && !memcmp(t->ptr, "or", 2)) {
-                sb_append(p, " || ", 4);
-            } else if ((t->len == 5 && !memcmp(t->ptr, "stack", 5)) && at(p, FAB_LPAREN)) {
+        case FAB_LPAREN:
+            sb_append(p, "(", 1);
+            value = emit_expr(p, it_name);
+            while (at(p, FAB_COMMA)) {
                 advance(p);
-                expect(p, FAB_RPAREN, "')'");
-                const char *st_lit = "(_fab_stack_int64_t){ {0}, 0 }";
-                sb_append(p, st_lit, strlen(st_lit));
-            } else if ((t->len == 2 && !memcmp(t->ptr, "ok", 2)) && at(p, FAB_LPAREN)) {
-                advance(p);
-                const char *ok_pre = "(_fab_res_int64_t_cstr){ .is_ok = true, .ok_val = (";
-                sb_append(p, ok_pre, strlen(ok_pre));
-                emit_expr(p, it_name);
-                expect(p, FAB_RPAREN, "')'");
-                sb_append(p, ") }", 3);
-            } else if ((t->len == 3 && !memcmp(t->ptr, "err", 3)) && at(p, FAB_LPAREN)) {
-                advance(p);
-                const char *err_pre = "(_fab_res_int64_t_cstr){ .is_ok = false, .err_val = (";
-                sb_append(p, err_pre, strlen(err_pre));
-                emit_expr(p, it_name);
-                expect(p, FAB_RPAREN, "')'");
-                sb_append(p, ") }", 3);
-            } else if (t->len == 8 && !memcmp(t->ptr, "comptime", 8)) {
-                FabParser ct = *p;
-                ct.buf = NULL; ct.len = 0; ct.cap = 0;
-                emit_expr(&ct, it_name);
-                p->pos = ct.pos;
-                /* Fold simple integer constant expressions at compile time */
-                if (ct.buf) {
-                    const char *s = ct.buf;
-                    char *endp = NULL;
-                    long long v = strtoll(s, &endp, 0);
-                    while (endp && *endp == ' ') endp++;
-                    if (endp && (*endp == '+' || *endp == '-' || *endp == '*')) {
-                        char op = *endp++;
-                        long long rhs = strtoll(endp, &endp, 0);
-                        while (endp && *endp == ' ') endp++;
-                        if (endp && *endp == '\0') {
-                            if (op == '+') v += rhs;
-                            else if (op == '-') v -= rhs;
-                            else if (op == '*') v *= rhs;
-                            sb_printf(p, "%lld", v);
-                            free(ct.buf);
-                            continue;
-                        }
-                    }
-                    sb_append(p, ct.buf, strlen(ct.buf));
-                    free(ct.buf);
-                }
+                sb_append(p, ", ", 2);
+                value = emit_expr(p, it_name);
+                value.lvalue = false;
+            }
+            expect(p, FAB_RPAREN, "')'");
+            sb_append(p, ")", 1);
+            break;
+        case FAB_IDENT: {
+            const char *op = NULL;
+            if (ident_is(t, "bitor")) op = " | ";
+            else if (ident_is(t, "not")) op = "!";
+            else if (ident_is(t, "and")) op = " && ";
+            else if (ident_is(t, "or")) op = " || ";
+            if (op) {
+                sb_append(p, op, strlen(op));
+                atom = false;
+            } else if (ident_is(t, "comptime")) {
+                value = emit_comptime(p, it_name);
             } else {
-                FabStructDef *sd = NULL;
-                for (int si = 0; si < p->struct_count; si++) {
-                    if (strlen(p->structs[si].name) == t->len &&
-                        memcmp(p->structs[si].name, t->ptr, t->len) == 0) {
-                        sd = &p->structs[si];
-                        break;
-                    }
-                }
-                if (sd && at(p, FAB_LPAREN)) {
-                    advance(p);
-                    sb_printf(p, "(%s){ ", sd->name);
-                    int arg_i = 0;
-                    while (!at(p, FAB_RPAREN) && !at(p, FAB_EOF) && arg_i < sd->nfields) {
-                        if (arg_i > 0) sb_append(p, ", ", 2);
-                        emit_expr(p, it_name);
-                        arg_i++;
-                        if (at(p, FAB_COMMA)) advance(p);
-                        else break;
-                    }
-                    expect(p, FAB_RPAREN, "')'");
-                    for (; arg_i < sd->nfields; arg_i++) {
-                        if (arg_i > 0) sb_append(p, ", ", 2);
-                        sb_printf(p, "%s", sd->fdefs[arg_i][0] ? sd->fdefs[arg_i] : "0");
-                    }
-                    sb_append(p, " }", 2);
-                } else {
-                    FabFnDef *fd = NULL;
-                    for (int fi = 0; fi < p->fn_count; fi++) {
-                        if (strlen(p->fns[fi].name) == t->len &&
-                            memcmp(p->fns[fi].name, t->ptr, t->len) == 0) {
-                            fd = &p->fns[fi];
-                            break;
-                        }
-                    }
-                    if (fd && at(p, FAB_LPAREN)) {
-                        advance(p);
-                        sb_printf(p, "%s(", fd->name);
-                        int arg_i = 0;
-                        while (!at(p, FAB_RPAREN) && !at(p, FAB_EOF) && arg_i < fd->nparams) {
-                            if (arg_i > 0) sb_append(p, ", ", 2);
-                            emit_expr(p, it_name);
-                            arg_i++;
-                            if (at(p, FAB_COMMA)) advance(p);
-                            else break;
-                        }
-                        expect(p, FAB_RPAREN, "')'");
-                        for (; arg_i < fd->nparams; arg_i++) {
-                            if (arg_i > 0) sb_append(p, ", ", 2);
-                            sb_printf(p, "%s", fd->pdefs[arg_i][0] ? fd->pdefs[arg_i] : "0");
-                        }
-                        sb_append(p, ")", 1);
-                    } else {
-                        sb_append(p, t->ptr, t->len);
-                    }
-                }
+                value = emit_ident(p, it_name, t);
             }
             break;
+        }
         case FAB_INT:   sb_printf(p, "%lld", (long long)t->ival); break;
         case FAB_FLOAT: sb_printf(p, "%g", t->fval); break;
         case FAB_STR:   sb_printf(p, "\"%.*s\"", (int)t->len, t->ptr); break;
-        case FAB_COMMA: sb_append(p, ", ", 2); break;
         case FAB_PLUS:       sb_append(p, " + ", 3); break;
         case FAB_PLUSPLUS:   sb_append(p, "++", 2); break;
         case FAB_PLUSEQ:     sb_append(p, " += ", 4); break;
@@ -308,7 +510,14 @@ static void emit_expr(FabParser *p, const char *it_name) {
         case FAB_EQ:    sb_append(p, " = ", 3); break;
         default: break;
         }
+        if (atom && (t->kind == FAB_LPAREN || t->kind == FAB_IDENT || t->kind == FAB_STR ||
+                     t->kind == FAB_INT || t->kind == FAB_FLOAT)) {
+            value = emit_postfix(p, it_name, start, value);
+        }
+        result = first ? value : (FabValue){0};
+        first = false;
     }
+    return result;
 }
 
 static void emit_pipeline_or_expr(FabParser *p, const char *ret_target) {
@@ -316,7 +525,7 @@ static void emit_pipeline_or_expr(FabParser *p, const char *ret_target) {
     uint32_t save = p->pos;
     FabParser tmp = *p;
     tmp.buf = NULL; tmp.len = 0; tmp.cap = 0;
-    emit_expr(&tmp, NULL);
+    FabValue source = emit_expr(&tmp, NULL);
     if (at(&tmp, FAB_DOTDOT)) {
         p->pos = tmp.pos + 1; /* skip '..' */
         char start_expr[256], end_expr[256];
@@ -366,8 +575,10 @@ static void emit_pipeline_or_expr(FabParser *p, const char *ret_target) {
         return;
     }
     uint32_t pipe_scan = tmp.pos;
+    bool in_indent = false;
     while (pipe_scan < tmp.count &&
            (tmp.toks[pipe_scan].kind == FAB_NEWLINE || tmp.toks[pipe_scan].kind == FAB_INDENT)) {
+        if (tmp.toks[pipe_scan].kind == FAB_INDENT) in_indent = true;
         pipe_scan++;
     }
     if (pipe_scan < tmp.count && tmp.toks[pipe_scan].kind == FAB_PIPE && tmp.buf && tmp.buf[0]) {
@@ -377,11 +588,7 @@ static void emit_pipeline_or_expr(FabParser *p, const char *ret_target) {
         free(tmp.buf);
 
         uint32_t st_pos = p->pos + 1;
-        if (st_pos < p->count && p->toks[st_pos].kind == FAB_IDENT &&
-            ((p->toks[st_pos].len == 4 && !memcmp(p->toks[st_pos].ptr, "push", 4)) ||
-             (p->toks[st_pos].len == 4 && !memcmp(p->toks[st_pos].ptr, "swap", 4)) ||
-             (p->toks[st_pos].len == 3 && !memcmp(p->toks[st_pos].ptr, "dup", 3)) ||
-             (p->toks[st_pos].len == 4 && !memcmp(p->toks[st_pos].ptr, "drop", 4)))) {
+        if (st_pos < p->count && stack_method(&p->toks[st_pos])) {
             while (at(p, FAB_PIPE)) {
                 advance(p);
                 if (at_ident(p, "push")) {
@@ -400,43 +607,55 @@ static void emit_pipeline_or_expr(FabParser *p, const char *ret_target) {
                 }
                 while (at(p, FAB_NEWLINE)) advance(p);
             }
+            if (in_indent && at(p, FAB_DEDENT)) advance(p);
             return;
         }
 
         int id = p->tmp_id++;
-        char acc[32], idx[32], iv[32];
+        char acc[32], idx[32], iv[32], mapped[32];
         snprintf(acc, sizeof(acc), "_fab_acc_%d", id);
         snprintf(idx, sizeof(idx), "_fab_idx_%d", id);
         snprintf(iv, sizeof(iv), "_fab_it_%d", id);
 
+        const char *saved_it_type = p->it_type;
+        int record = !strncmp(source.type, "_fab_list_", 10) ? find_struct(p, source.type + 10) : -1;
+        p->it_type = record >= 0 ? p->structs[record].name : "int64_t";
+        const char *item = iv;
         sb_printf(p, "int64_t %s = 0;\n", acc);
         sb_printf(p, "for (int64_t %s = 0; %s < (%s).len; %s++) {\n", idx, idx, list_expr, idx);
-        sb_printf(p, "int64_t %s = (%s).data[%s];\n", iv, list_expr, idx);
+        sb_printf(p, "%s %s = (%s).data[%s];\n", p->it_type, item, list_expr, idx);
         int close_braces = 1;
-        bool in_indent = false;
-        while (at(p, FAB_NEWLINE) || at(p, FAB_INDENT)) {
-            if (at(p, FAB_INDENT)) in_indent = true;
-            advance(p);
-        }
         while (at(p, FAB_PIPE)) {
             advance(p);
             if (at_ident(p, "keep")) {
                 advance(p);
                 if (at_ident(p, "where")) advance(p);
                 sb_printf(p, "if (");
-                emit_expr(p, iv);
+                emit_expr(p, item);
                 sb_printf(p, ") {\n");
                 close_braces++;
             } else if (at_ident(p, "map")) {
                 advance(p);
                 expect(p, FAB_LPAREN, "'(' after map");
-                sb_printf(p, "%s = (", iv);
-                emit_expr(p, iv);
+                if (record >= 0) {
+                    snprintf(mapped, sizeof(mapped), "_fab_mapped_%d", id);
+                    sb_printf(p, "int64_t %s = (", mapped);
+                } else {
+                    sb_printf(p, "%s = (", item);
+                }
+                emit_expr(p, item);
                 expect(p, FAB_RPAREN, "')'");
                 sb_append(p, ");\n", 3);
+                if (record >= 0) {
+                    item = mapped;
+                    p->it_type = "int64_t";
+                    record = -1;
+                }
             } else if (at_ident(p, "sum")) {
+                if (record >= 0)
+                    cf_die((int)peek(p)->line, "fab: map struct values to integers before 'sum'");
                 advance(p);
-                sb_printf(p, "%s += %s;\n", acc, iv);
+                sb_printf(p, "%s += %s;\n", acc, item);
             } else if (at_ident(p, "count")) {
                 advance(p);
                 sb_printf(p, "%s += 1;\n", acc);
@@ -444,7 +663,7 @@ static void emit_pipeline_or_expr(FabParser *p, const char *ret_target) {
                 advance(p);
                 expect(p, FAB_LPAREN, "'(' after push");
                 sb_printf(p, "_fab_spush(&(%s), ", list_expr);
-                emit_expr(p, iv);
+                emit_expr(p, item);
                 expect(p, FAB_RPAREN, "')'");
                 sb_append(p, ");\n", 3);
             } else if (at_ident(p, "swap") || at_ident(p, "dup") || at_ident(p, "drop")) {
@@ -457,6 +676,7 @@ static void emit_pipeline_or_expr(FabParser *p, const char *ret_target) {
             while (at(p, FAB_NEWLINE)) advance(p);
         }
         if (in_indent && at(p, FAB_DEDENT)) advance(p);
+        p->it_type = saved_it_type;
         for (int b = 0; b < close_braces; b++) sb_append(p, "}\n", 2);
         if (ret_target) sb_printf(p, "%s %s;\n", ret_target, acc);
         return;
@@ -470,6 +690,7 @@ static void emit_pipeline_or_expr(FabParser *p, const char *ret_target) {
 
 static void parse_block(FabParser *p) {
     expect(p, FAB_INDENT, "indented block");
+    int binding_start = p->binding_count;
     char defers[16][256];
     int ndefer = 0;
     while (!at(p, FAB_DEDENT) && !at(p, FAB_EOF)) {
@@ -532,7 +753,10 @@ static void parse_block(FabParser *p) {
                       (int)var->len, var->ptr);
             if (at(p, FAB_COLON)) advance(p);
             if (at(p, FAB_NEWLINE)) advance(p);
+            int loop_scope = p->binding_count;
+            bind_local(p, var, "int64_t");
             parse_block(p);
+            p->binding_count = loop_scope;
             sb_append(p, "}\n", 2);
         } else if (at_ident(p, "when")) {
             advance(p);
@@ -567,34 +791,28 @@ static void parse_block(FabParser *p) {
                     }
                     expect(p, FAB_RPAREN, "')'");
                 }
-                char guard_buf[256] = "";
-                if (at_ident(p, "if")) {
-                    advance(p);
-                    FabParser g = *p;
-                    g.buf = NULL; g.len = 0; g.cap = 0;
-                    emit_expr(&g, NULL);
-                    p->pos = g.pos;
-                    if (g.buf) snprintf(guard_buf, sizeof(guard_buf), "%s", g.buf);
-                    free(g.buf);
-                }
-                expect(p, FAB_ARROW, "'->'");
+                bool guarded = at_ident(p, "if");
+                int arm_scope = p->binding_count;
                 if (strcmp(pbuf, "_") == 0) {
                     sb_printf(p, "%s{\n", arm_idx > 0 ? "else " : "");
                 } else if (strcmp(pbuf, "ok") == 0) {
                     sb_printf(p, "%sif (%.*s.is_ok) {\n", arm_idx > 0 ? "else " : "", (int)subj->len, subj->ptr);
                     if (nbinds > 0 && !(binds[0]->len == 1 && binds[0]->ptr[0] == '_')) {
+                        bind_local(p, binds[0], "int64_t");
                         sb_printf(p, "int64_t %.*s = %.*s.ok_val;\n",
                                   (int)binds[0]->len, binds[0]->ptr, (int)subj->len, subj->ptr);
                     }
                 } else if (strcmp(pbuf, "err") == 0) {
                     sb_printf(p, "%sif (!%.*s.is_ok) {\n", arm_idx > 0 ? "else " : "", (int)subj->len, subj->ptr);
                     if (nbinds > 0 && !(binds[0]->len == 1 && binds[0]->ptr[0] == '_')) {
+                        bind_local(p, binds[0], "const char *");
                         sb_printf(p, "const char * %.*s = %.*s.err_val;\n",
                                   (int)binds[0]->len, binds[0]->ptr, (int)subj->len, subj->ptr);
                     }
                 } else if (strcmp(pbuf, "some") == 0) {
                     sb_printf(p, "%sif (%.*s.has_val) {\n", arm_idx > 0 ? "else " : "", (int)subj->len, subj->ptr);
                     if (nbinds > 0 && !(binds[0]->len == 1 && binds[0]->ptr[0] == '_')) {
+                        bind_local(p, binds[0], "int64_t");
                         sb_printf(p, "int64_t %.*s = %.*s.val;\n",
                                   (int)binds[0]->len, binds[0]->ptr, (int)subj->len, subj->ptr);
                     }
@@ -606,6 +824,7 @@ static void parse_block(FabParser *p) {
                               (int)subj->len, subj->ptr, ev->enum_name, ev->name);
                     for (int bi = 0; bi < nbinds && bi < ev->nfields; bi++) {
                         if (binds[bi]->len == 1 && binds[bi]->ptr[0] == '_') continue;
+                        bind_local(p, binds[bi], ev->ftypes[bi]);
                         sb_printf(p, "%s %.*s = %.*s.u.%s.%s;\n",
                                   ev->ftypes[bi], (int)binds[bi]->len, binds[bi]->ptr,
                                   (int)subj->len, subj->ptr, ev->name, ev->fnames[bi]);
@@ -617,14 +836,20 @@ static void parse_block(FabParser *p) {
                 if (has_wild) {
                     fprintf(stderr, "fab: line %u: warning: unreachable 'when' arm after '_'\n", pat->line);
                 }
-                if (!guard_buf[0]) {
+                if (!guarded) {
                     if (strcmp(pbuf, "_") == 0) has_wild = true;
                     else if (strcmp(pbuf, "ok") == 0) has_ok = true;
                     else if (strcmp(pbuf, "err") == 0) has_err = true;
                     else if (strcmp(pbuf, "some") == 0) has_some = true;
                     else if (strcmp(pbuf, "none") == 0) has_none = true;
                 }
-                if (guard_buf[0]) sb_printf(p, "if (%s) {\n", guard_buf);
+                if (guarded) {
+                    advance(p);
+                    sb_append(p, "if (", 4);
+                    emit_expr(p, NULL);
+                    sb_append(p, ") {\n", 4);
+                }
+                expect(p, FAB_ARROW, "'->'");
                 if (at(p, FAB_NEWLINE)) {
                     while (at(p, FAB_NEWLINE)) advance(p);
                     parse_block(p);
@@ -634,8 +859,9 @@ static void parse_block(FabParser *p) {
             } else {
                     emit_pipeline_or_expr(p, NULL);
                 }
-                if (guard_buf[0]) sb_append(p, "}\n", 2);
+                if (guarded) sb_append(p, "}\n", 2);
                 sb_append(p, "}\n", 2);
+                p->binding_count = arm_scope;
                 while (at(p, FAB_NEWLINE)) advance(p);
             }
             if (at(p, FAB_DEDENT)) advance(p);
@@ -684,13 +910,16 @@ static void parse_block(FabParser *p) {
             uint32_t do_start = p->pos;
             uint32_t do_end = do_start;
             for (int r = 0; r < nrows; r++) {
+                int row_scope = p->binding_count;
                 sb_append(p, "{\n", 2);
                 for (int c = 0; c < ncols; c++) {
+                    bind_local(p, cols[c], "int64_t");
                     sb_printf(p, "int64_t %.*s = (%s);\n",
                               (int)cols[c]->len, cols[c]->ptr, rows[r][c]);
                 }
                 p->pos = do_start;
                 parse_block(p);
+                p->binding_count = row_scope;
                 do_end = p->pos;
                 sb_append(p, "}\n", 2);
             }
@@ -705,24 +934,6 @@ static void parse_block(FabParser *p) {
             sb_append(p, "if (!(", 6);
             emit_expr(p, NULL);
             sb_printf(p, ")) { printf(\"FAIL: line %u\\n\"); return 1; }\n", aline);
-        } else if (p->pos + 1 < p->count && p->toks[p->pos + 1].kind == FAB_DOT &&
-                   p->pos + 2 < p->count && p->toks[p->pos + 2].kind == FAB_IDENT &&
-                   ((p->toks[p->pos + 2].len == 4 && !memcmp(p->toks[p->pos + 2].ptr, "push", 4)) ||
-                    (p->toks[p->pos + 2].len == 3 && !memcmp(p->toks[p->pos + 2].ptr, "dup", 3)) ||
-                    (p->toks[p->pos + 2].len == 4 && !memcmp(p->toks[p->pos + 2].ptr, "swap", 4)) ||
-                    (p->toks[p->pos + 2].len == 4 && !memcmp(p->toks[p->pos + 2].ptr, "drop", 4)))) {
-            FabTok *sv = advance(p);
-            advance(p); /* . */
-            FabTok *op = advance(p);
-            expect(p, FAB_LPAREN, "'('");
-            if (op->len == 4 && !memcmp(op->ptr, "push", 4)) {
-                sb_printf(p, "_fab_spush(&%.*s, ", (int)sv->len, sv->ptr);
-                emit_expr(p, NULL);
-                sb_append(p, ");\n", 3);
-            } else {
-                sb_printf(p, "_fab_s%.*s(&%.*s);\n", (int)op->len, op->ptr, (int)sv->len, sv->ptr);
-            }
-            expect(p, FAB_RPAREN, "')'");
         } else if (at_ident(p, "if")) {
             advance(p);
             sb_append(p, "if (", 4);
@@ -773,6 +984,8 @@ static void parse_block(FabParser *p) {
                               (int)vars[vi]->len, vars[vi]->ptr, id, vi);
                 }
             }
+            for (int vi = 0; vi < nvars; vi++)
+                if (!ident_is(vars[vi], "_")) bind_local(p, vars[vi], "int64_t");
         } else if (p->pos + 1 < p->count && p->toks[p->pos + 1].kind == FAB_COLON &&
                    peek(p)->kind == FAB_IDENT) {
             FabTok *name = advance(p);
@@ -780,6 +993,7 @@ static void parse_block(FabParser *p) {
             char vtype[128];
             map_type(p, vtype, sizeof(vtype));
             expect(p, FAB_EQ, "'='");
+            bind_local(p, name, vtype);
             sb_printf(p, "%s %.*s = ", vtype, (int)name->len, name->ptr);
             if (strncmp(vtype, "_fab_list_", 10) == 0 && at(p, FAB_LBRACK)) {
                 advance(p);
@@ -807,7 +1021,8 @@ static void parse_block(FabParser *p) {
                 FabTok *base = advance(p);
                 advance(p); /* with */
                 expect(p, FAB_LPAREN, "'(' after with");
-                sb_printf(p, "%.*s;\n", (int)base->len, base->ptr);
+                emit_ident(p, NULL, base);
+                sb_append(p, ";\n", 2);
                 while (!at(p, FAB_RPAREN) && !at(p, FAB_EOF)) {
                     FabTok *fld = peek(p);
                     expect(p, FAB_IDENT, "field name");
@@ -826,6 +1041,7 @@ static void parse_block(FabParser *p) {
         } else if (p->pos + 1 < p->count && p->toks[p->pos + 1].kind == FAB_COLONEQ) {
             FabTok *name = advance(p);
             advance(p); /* := */
+            bind_local(p, name, "int64_t");
             sb_printf(p, "int64_t %.*s = ", (int)name->len, name->ptr);
             emit_expr(p, NULL);
             sb_append(p, ";\n", 2);
@@ -836,6 +1052,7 @@ static void parse_block(FabParser *p) {
     }
     if (at(p, FAB_DEDENT)) advance(p);
     for (int di = ndefer - 1; di >= 0; di--) sb_append(p, defers[di], strlen(defers[di]));
+    p->binding_count = binding_start;
 }
 
 static void parse_top(FabParser *p);
@@ -912,6 +1129,134 @@ static void parse_test(FabParser *p) {
     sb_printf(p, "static int _fab_test_%d(void) {\n", tid);
     parse_block(p);
     sb_printf(p, "printf(\"[PASS] %.*s\\n\");\nreturn 0;\n}\n\n", (int)tname->len, tname->ptr);
+}
+
+static FabFnDef *register_function(FabParser *p, const FabTok *name, int owner) {
+    if (owner >= 0 && find_function(p, name, owner))
+        cf_die((int)name->line, "fab: duplicate method '%.*s'", (int)name->len, name->ptr);
+    if (p->fn_count == p->fn_capacity) {
+        size_t capacity = p->fn_capacity ? p->fn_capacity * 2 : 32;
+        FabFnDef *fns = realloc(p->fns, capacity * sizeof(*fns));
+        if (!fns) cf_die((int)name->line, "fab: out of memory");
+        p->fns = fns;
+        p->fn_capacity = capacity;
+    }
+    FabFnDef *fn = &p->fns[p->fn_count++];
+    *fn = (FabFnDef){.owner = owner, .decl_pos = p->pos};
+    snprintf(fn->name, sizeof(fn->name), "%.*s", (int)name->len, name->ptr);
+    return fn;
+}
+
+static void skip_method(FabParser *p) {
+    while (!at(p, FAB_NEWLINE) && !at(p, FAB_DEDENT) && !at(p, FAB_EOF)) advance(p);
+    while (at(p, FAB_NEWLINE)) advance(p);
+    if (!at(p, FAB_INDENT)) return;
+    int depth = 1;
+    advance(p);
+    while (depth && !at(p, FAB_EOF)) {
+        FabTokKind kind = advance(p)->kind;
+        if (kind == FAB_INDENT) depth++;
+        if (kind == FAB_DEDENT) depth--;
+    }
+}
+
+static void parse_function(FabParser *p, FabFnDef *fn, bool declaration, bool is_extern) {
+    FabTok *name = peek(p);
+    expect(p, FAB_IDENT, "function name");
+    expect(p, FAB_LPAREN, "'('");
+    int binding_start = p->binding_count;
+    bool method = fn && fn->owner >= 0;
+    p->self_type = method ? p->structs[fn->owner].name : NULL;
+
+    char params[512] = "";
+    size_t plen = 0;
+    int argc = 0;
+    if (method) {
+        plen = (size_t)snprintf(params, sizeof(params), "%s *_fab_self", p->self_type);
+        argc = 1;
+    }
+    bool variadic = false;
+    while (!at(p, FAB_RPAREN) && !at(p, FAB_EOF)) {
+        bool ellipsis = at(p, FAB_ELLIPSIS);
+        FabTok *param = advance(p);
+        char type[128] = "int64_t";
+        if (!ellipsis) {
+            if (param->kind != FAB_IDENT) cf_die((int)param->line, "fab: expected parameter name");
+            if (at(p, FAB_COLON)) {
+                advance(p);
+                map_type(p, type, sizeof(type));
+            }
+            bind_local(p, param, type);
+            if (at(p, FAB_EQ)) {
+                advance(p);
+                FabParser def = *p;
+                def.buf = NULL; def.len = 0; def.cap = 0;
+                emit_expr(&def, NULL);
+                p->pos = def.pos;
+                if (fn && argc < 16 && def.buf) snprintf(fn->pdefs[argc], 128, "%s", def.buf);
+                free(def.buf);
+            }
+            argc++;
+        }
+
+        int n = ellipsis
+            ? snprintf(params + plen, sizeof(params) - plen, "%s...", plen ? ", " : "")
+            : snprintf(params + plen, sizeof(params) - plen, "%s%s %.*s",
+                       plen ? ", " : "", type, (int)param->len, param->ptr);
+        if (n < 0 || (size_t)n >= sizeof(params) - plen)
+            cf_die((int)param->line, "fab: parameter list too long");
+        plen += (size_t)n;
+        if (ellipsis) {
+            variadic = true;
+            break;
+        }
+        if (at(p, FAB_COMMA)) advance(p);
+    }
+    expect(p, FAB_RPAREN, "')'");
+
+    char result[128];
+    if (at(p, FAB_ARROW)) {
+        advance(p);
+        map_type(p, result, sizeof(result));
+    } else {
+        const char *type = !method && ident_is(name, "main") ? "int" : at(p, FAB_EQ) ? "int64_t" : "void";
+        snprintf(result, sizeof(result), "%s", type);
+    }
+    if (fn) {
+        fn->nparams = argc;
+        fn->variadic = variadic;
+        snprintf(fn->result, sizeof(fn->result), "%s", result);
+    }
+
+    if (method)
+        sb_printf(p, "static %s _fab_method_%zu(%s)", result, (size_t)(fn - p->fns), params);
+    else
+        sb_printf(p, "%s%s %.*s(%s)", is_extern ? "extern " : "", result,
+                  (int)name->len, name->ptr, plen ? params : "void");
+
+    if (declaration || is_extern) {
+        sb_append(p, ";\n", 2);
+    } else {
+        sb_append(p, " {\n", 3);
+        if (at(p, FAB_EQ)) {
+            advance(p);
+            while (at(p, FAB_NEWLINE)) advance(p);
+            bool indented = at(p, FAB_INDENT);
+            if (indented) advance(p);
+            emit_pipeline_or_expr(p, strcmp(result, "void") == 0 ? NULL : "return");
+            if (indented) {
+                while (at(p, FAB_NEWLINE)) advance(p);
+                expect(p, FAB_DEDENT, "end of expression body");
+            }
+        } else {
+            expect(p, FAB_COLON, "':' or '='");
+            while (at(p, FAB_NEWLINE)) advance(p);
+            parse_block(p);
+        }
+        sb_append(p, "}\n\n", 3);
+    }
+    p->binding_count = binding_start;
+    p->self_type = NULL;
 }
 
 static void parse_top(FabParser *p) {
@@ -1034,6 +1379,8 @@ static void parse_top(FabParser *p) {
             expect(p, FAB_INDENT, "indented struct fields");
             sb_printf(p, "typedef struct {\n");
             FabStructDef *sd = (p->struct_count < 32) ? &p->structs[p->struct_count++] : NULL;
+            int owner = sd ? (int)(sd - p->structs) : -1;
+            size_t first_method = p->fn_count;
             if (sd) {
                 memset(sd, 0, sizeof(*sd));
                 snprintf(sd->name, sizeof(sd->name), "%.*s", (int)sname->len, sname->ptr);
@@ -1050,6 +1397,12 @@ static void parse_top(FabParser *p) {
                 }
                 if (at_ident(p, "pub")) advance(p);
                 FabTok *fld = peek(p);
+                if (fld->kind == FAB_IDENT && p->toks[p->pos + 1].kind == FAB_LPAREN) {
+                    if (owner < 0) cf_die((int)fld->line, "fab: too many structs");
+                    register_function(p, fld, owner);
+                    skip_method(p);
+                    continue;
+                }
                 expect(p, FAB_IDENT, "field name");
                 expect(p, FAB_COLON, "':'");
                 char ftype[128];
@@ -1076,99 +1429,31 @@ static void parse_top(FabParser *p) {
                       (int)sname->len, sname->ptr, (int)sname->len, sname->ptr);
             sb_printf(p, "typedef struct { %.*s *data; int64_t len; } _fab_list_%.*s;\n\n",
                       (int)sname->len, sname->ptr, (int)sname->len, sname->ptr);
+            uint32_t next_decl = p->pos;
+            if (owner >= 0) {
+                /* Sibling methods can call each other in any declaration order. */
+                for (int pass = 0; pass < 2; pass++) {
+                    for (size_t i = first_method; i < p->fn_count; i++) {
+                        FabFnDef *method = &p->fns[i];
+                        if (method->owner != owner) continue;
+                        p->pos = method->decl_pos;
+                        parse_function(p, method, pass == 0, false);
+                    }
+                }
+            }
+            p->pos = next_decl;
             continue;
         }
-        bool is_extern = false;
-        if (at_ident(p, "extern")) {
-            is_extern = true;
-            advance(p);
-        }
-        FabTok *fname = peek(p);
-        if (fname->kind != FAB_IDENT) cf_die((int)fname->line, "fab: expected function name");
-        advance(p);
-        expect(p, FAB_LPAREN, "'('");
-
-        char params[512];
-        size_t plen = 0;
-        params[0] = '\0';
-        FabFnDef *fd = (!is_extern && p->fn_count < 64) ? &p->fns[p->fn_count++] : NULL;
-        if (fd) {
-            memset(fd, 0, sizeof(*fd));
-            snprintf(fd->name, sizeof(fd->name), "%.*s", (int)fname->len, fname->ptr);
-        }
-        if (at(p, FAB_RPAREN)) {
-            snprintf(params, sizeof(params), "void");
-        } else {
-            while (!at(p, FAB_RPAREN) && !at(p, FAB_EOF)) {
-                if (plen > 0) plen += (size_t)snprintf(params + plen, sizeof(params) - plen, ", ");
-                if (at(p, FAB_ELLIPSIS)) {
-                    advance(p);
-                    plen += (size_t)snprintf(params + plen, sizeof(params) - plen, "...");
-                    break;
-                }
-                FabTok *pname = peek(p);
-                expect(p, FAB_IDENT, "parameter name");
-                char ptype[128] = "int64_t";
-                if (at(p, FAB_COLON)) {
-                    advance(p);
-                    map_type(p, ptype, sizeof(ptype));
-                }
-                int pi = (fd && fd->nparams < 16) ? fd->nparams++ : -1;
-                if (at(p, FAB_EQ)) {
-                    advance(p);
-                    FabParser def = *p;
-                    def.buf = NULL; def.len = 0; def.cap = 0;
-                    emit_expr(&def, NULL);
-                    p->pos = def.pos;
-                    if (pi >= 0 && def.buf) snprintf(fd->pdefs[pi], 128, "%s", def.buf);
-                    free(def.buf);
-                }
-                plen += (size_t)snprintf(params + plen, sizeof(params) - plen, "%s %.*s",
-                                         ptype, (int)pname->len, pname->ptr);
-                if (at(p, FAB_COMMA)) advance(p);
-            }
-        }
-        expect(p, FAB_RPAREN, "')'");
-
-        char rtype[128] = "";
-        if (at(p, FAB_ARROW)) {
-            advance(p);
-            map_type(p, rtype, sizeof(rtype));
-        } else if (fname->len == 4 && !memcmp(fname->ptr, "main", 4)) {
-            snprintf(rtype, sizeof(rtype), "int");
-        } else if (at(p, FAB_EQ)) {
-            snprintf(rtype, sizeof(rtype), "int64_t");
-        } else {
-            snprintf(rtype, sizeof(rtype), "void");
-        }
-
-        if (is_extern) {
-            sb_printf(p, "extern %s %.*s(%s);\n", rtype, (int)fname->len, fname->ptr, params);
-            while (at(p, FAB_NEWLINE)) advance(p);
-            continue;
-        }
-
-        sb_printf(p, "%s %.*s(%s) {\n", rtype, (int)fname->len, fname->ptr, params);
-        if (at(p, FAB_EQ)) {
-            advance(p);
-            bool fn_indent = false;
-            while (at(p, FAB_NEWLINE) || at(p, FAB_INDENT)) {
-                if (at(p, FAB_INDENT)) fn_indent = true;
-                advance(p);
-            }
-            emit_pipeline_or_expr(p, strcmp(rtype, "void") == 0 ? NULL : "return");
-            if (fn_indent && at(p, FAB_DEDENT)) advance(p);
-        } else {
-            expect(p, FAB_COLON, "':' or '='");
-            while (at(p, FAB_NEWLINE)) advance(p);
-            parse_block(p);
-        }
-        sb_append(p, "}\n\n", 2);
+        bool is_extern = at_ident(p, "extern");
+        if (is_extern) advance(p);
+        FabFnDef *fn = is_extern ? NULL : register_function(p, peek(p), -1);
+        parse_function(p, fn, false, is_extern);
     }
 }
 
 void fab_compile_pipeline(const char *src) {
-    FabParser p = {0};
+    FabBinding bindings[MAX_LOCALS];
+    FabParser p = {.bindings = bindings};
     fab_lex(src, &p.toks, &p.count);
     const char *prelude =
         "typedef signed char int8_t; typedef short int16_t; typedef int int32_t; typedef long long int64_t;\n"
@@ -1193,6 +1478,7 @@ void fab_compile_pipeline(const char *src) {
         "static inline void print_inline(const char *msg) { printf(\"%s\", msg); }\n\n";
     sb_append(&p, prelude, strlen(prelude));
     parse_top(&p);
+    free(p.fns);
     free(p.toks);
     cf_compile_pipeline(p.buf);
     free(p.buf);

@@ -1,0 +1,43 @@
+# Nonnegative tokens are literals. -1 subtracts and -2 multiplies.
+evaluate(code: [int]) -> Result[int]:
+    s: stack[int] = stack()
+
+    for i in 0..code.len:
+        token := code.data[i]
+        if token >= 0:
+            if s.len == 256:
+                return err("stack full")
+            s.push(token)
+            skip
+
+        if token != -1 and token != -2:
+            return err("unknown opcode")
+        if s.len < 2:
+            return err("missing operands")
+
+        rhs := s.data[s.len - 1]
+        lhs := s.data[s.len - 2]
+        s | drop | drop
+
+        if token == -1:
+            s.push(lhs - rhs)
+            skip
+        s.push(lhs * rhs)
+
+    if s.len != 1:
+        return err("expected one result")
+    return ok(s.data[0])
+
+show(code: [int]):
+    result: Result[int] = code.evaluate()
+    when result
+        ok(value) -> printf("value: %lld\n", value)
+        err(reason) -> printf("error: %s\n", reason)
+
+main():
+    valid: [int] = [8, 3, -1, 6, -2]
+    incomplete: [int] = [8, -1]
+    valid.show()
+    show(valid)
+    show(incomplete)
+    return 0
