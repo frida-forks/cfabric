@@ -31,6 +31,8 @@ appears in [Remaining work](#remaining-work).
   methods support `requires` and `ensures`. The compiler diagnoses provable
   violations and emits runtime checks for contracts it cannot resolve
   statically.
+- [x] **Assertions.** Both profiles support `assert` with their runtime
+  diagnostics. GObject also supports the terminating `assert_not_reached`.
 - [x] **Structs, classes, and interfaces.** Struct methods use a typed
   receiver. Classes support inheritance, virtual and abstract methods and
   properties, explicit base calls, constructor and destructor chaining,
@@ -99,7 +101,7 @@ appears in [Remaining work](#remaining-work).
 
 | Area | Work needed for parity |
 | --- | --- |
-| Source syntax and declarations | Add top-level mutable fields and main blocks, `assert` and `assert_not_reached`, class-bound methods and properties, and custom indexing and membership through `get`, `set`, and `contains`. Cover extern contracts and remaining acceptance, visibility, and diagnostic differences exposed by the upstream suite. |
+| Source syntax and declarations | Add top-level mutable fields and main blocks, class-bound methods and properties, and custom indexing and membership through `get`, `set`, and `contains`. Cover extern contracts and remaining acceptance, visibility, and diagnostic differences exposed by the upstream suite. |
 | Generic types | Add generic classes, interfaces, and methods, inferred type arguments, and the public generic ABI. Expand use of instantiated generic types in imported declarations. |
 | Arrays and ownership | Add multidimensional arrays, array-valued fields and properties, array `ref` and `out` parameters, and owning arrays of references, records, and boxed values. Check element lifetimes on copy, slice, overwrite, return, and cleanup. Implement weak references and compare nullable-reference behavior with `valac`. |
 | GLib and Gee collections | Add more containers, boxed value types, and callback-based operations. Verify key and element ownership for mutable entries and iterator results. |

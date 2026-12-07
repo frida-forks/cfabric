@@ -2945,9 +2945,14 @@ static bool statement_inner(VParser *p) {
         return false;
     }
     p->yield_at = p->pos;
-    if (!declaration(p)) vala_discard(p, vala_expr(p));
+    bool flows = true;
+    if (!declaration(p)) {
+        VExpr value = vala_expr(p);
+        flows = !value.never_returns;
+        vala_discard(p, value);
+    }
     vala_expect(p, ';', "';' after statement");
-    return true;
+    return flows;
 }
 
 static bool statement(VParser *p) {

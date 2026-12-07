@@ -541,7 +541,64 @@ static VExpr async_source(VParser *p, bool timeout) {
     return vala_async_source(p, timeout, interval, priority);
 }
 
+static VExpr assertion_text(VParser *p, CfStr text) {
+    if (!text.len) text = CF_STR_LIT("");
+    uint32_t offset = cf_store_literal(text.ptr, text.len);
+    cf_store_literal("", 1);
+    return vala_value(VT(V_STRING), vala_node(p, OP_STR_ADDR, FLAG_PURE, 0,
+                                             V_NONE, V_NONE, V_NONE, offset));
+}
+
+static VExpr assertion(VParser *p, VToken token, bool posix, bool unreachable) {
+    const char *expression = vala_peek(p).text.ptr + 1;
+    vala_expect(p, '(', "'(' after assertion");
+    uint16_t predicate = unreachable ? V_NONE : vala_bool(p, vala_expr(p));
+    const char *end = vala_peek(p).text.ptr;
+    vala_expect(p, ')', "')' after assertion");
+    VExpr result = vala_value(VT(TY_VOID), V_NONE);
+    uint32_t passed = 0;
+    if (!unreachable) {
+        uint64_t value;
+        if (vala_contract_value(p, predicate, NULL, 0, &value) && value) return result;
+        passed = cf_new_label(token.line);
+        vala_branch(p, OP_BRNZ, predicate, passed);
+    }
+
+    const char *path = vala_source_path(p->unit, token.source);
+    VExpr file = assertion_text(p, cf_str_cstr(path ? path : "<vala>"));
+    VExpr function = assertion_text(p, p->function ? p->function->name : CF_STR_LIT("<initializer>"));
+    VExpr line = vala_value(VT(TY_I32), vala_int(p, token.line));
+    VExpr null = vala_value(VT(V_STRING), vala_int(p, 0));
+    VExpr text = unreachable ? null : assertion_text(p, cf_str(expression, (size_t)(end - expression)));
+    if (!posix) {
+        const VBinding report = {.path = "assertion", .symbol = "g_assertion_message_expr",
+            .result = VT(TY_VOID), .params = {VT(V_STRING), VT(V_STRING), VT(TY_I32), VT(V_STRING), VT(V_STRING)},
+            .count = 5, .flags = V_BIND_GLIB};
+        vala_call_binding(p, &report, (VExpr[]){null, file, line, function, text}, 5);
+    } else if (g_cf.target_os == CF_OS_DARWIN) {
+        const VBinding report = {.path = "assertion", .symbol = "__assert_rtn",
+            .result = VT(TY_VOID), .params = {VT(V_STRING), VT(V_STRING), VT(TY_I32), VT(V_STRING)}, .count = 4};
+        vala_call_binding(p, &report, (VExpr[]){function, file, line, text}, 4);
+    } else if (cf_target_windows()) {
+        const VBinding report = {.path = "assertion", .symbol = "_assert",
+            .result = VT(TY_VOID), .params = {VT(V_STRING), VT(V_STRING), VT(TY_U32)}, .count = 3};
+        vala_call_binding(p, &report, (VExpr[]){text, file, line}, 3);
+    } else {
+        const VBinding report = {.path = "assertion", .symbol = "__assert_fail",
+            .result = VT(TY_VOID), .params = {VT(V_STRING), VT(V_STRING), VT(TY_U32), VT(V_STRING)}, .count = 4};
+        vala_call_binding(p, &report, (VExpr[]){text, file, line, function}, 4);
+    }
+    if (unreachable) {
+        vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+        result.never_returns = true;
+    } else {
+        vala_branch(p, OP_LABEL, V_NONE, passed);
+    }
+    return result;
+}
+
 static VExpr builtin_name(VParser *p, CfStr first) {
+    VToken token = p->unit->tokens[p->pos - 1];
     char name[CF_IDENT_SIZE];
     size_t length = 0;
     CfStr part = first, previous = {0};
@@ -640,6 +697,14 @@ static VExpr builtin_name(VParser *p, CfStr first) {
             if (function->receiver) cf_die(vala_line(p), "Vala: instance method requires a receiver");
             return invoke(p, function, vala_value(VT(TY_VOID), V_NONE));
         }
+
+        if (!strcmp(name, "assert")) return assertion(p, token, vala_posix_profile(), false);
+        if (!strcmp(name, "Posix.assert") && (vala_posix_profile() || vala_is_imported(p, CF_STR_LIT("Posix"))))
+            return assertion(p, token, true, false);
+        if (vala_has_glib() && !strcmp(name, "GLib.assert")) return assertion(p, token, false, false);
+        if (vala_has_glib() && (!strcmp(name, "GLib.assert_not_reached") ||
+                               (!vala_posix_profile() && !strcmp(name, "assert_not_reached"))))
+            return assertion(p, token, false, true);
 
         const VBinding *binding = vala_binding(cf_str(name, length), vala_is_imported(p, CF_STR_LIT("Posix")));
         if (!binding) cf_die(vala_line(p), "Vala: unknown function '%s'", name);

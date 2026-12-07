@@ -352,7 +352,7 @@ typedef struct {
     bool temporary_record, read_only, constant, boxed;
     bool subscript_owner, subscript_key_owner;
     bool stack_array, managed_array, frame_array;
-    bool property, base_receiver, assignment_out;
+    bool property, base_receiver, assignment_out, never_returns;
 } VExpr;
 
 typedef struct {

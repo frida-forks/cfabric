@@ -168,6 +168,13 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         if (tokens[pos].kind == ';') pos++;
         if (decl.kind == B_OTHER && arguments && !initializer) decl.kind = B_METHOD;
         if (decl.kind == B_METHOD || decl.kind == B_DELEGATE) decl.usable &= !unsupported && !body;
+        if (decl.kind == B_METHOD && parent >= 0 && index->items[parent].kind == B_NAMESPACE) {
+            CfStr owner = index->items[parent].name;
+            bool glib = cf_str_eq(owner, CF_STR_LIT("GLib"));
+            if (((glib || cf_str_eq(owner, CF_STR_LIT("Posix"))) && cf_str_eq(decl.name, CF_STR_LIT("assert"))) ||
+                (glib && cf_str_eq(decl.name, CF_STR_LIT("assert_not_reached"))))
+                decl.usable = false;
+        }
         if (async) decl.required = false;
         decl.end = pos;
         if (body && decl.kind >= B_NAMESPACE && decl.kind <= B_INTERFACE) decl.signature = body;

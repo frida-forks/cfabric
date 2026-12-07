@@ -1464,6 +1464,55 @@ def test_library():
         assert second() == 42 and first() == 42
 
 
+def test_assertions(directory, hosted):
+    source = fixture(directory, "assertions.vala", """
+        bool advance (ref int n) { n++; return n == 42; }
+        int main () {
+            int n = 41;
+            assert (advance (ref n));
+            assert (n == 42);
+            return n;
+        }
+    """)
+    failure = fixture(directory, "failed_assertion.vala", """
+        void verify (int n) {
+            assert (n == 42);
+        }
+        void main () { verify (0); }
+    """)
+    def expect_failure(result, expression):
+        assert result.returncode == -signal.SIGABRT and expression in result.stderr, (
+            f"{result.args}: rc={result.returncode}\n{result.stderr}"
+        )
+
+    glib = shutil.which("pkg-config") and run("pkg-config", "--exists", "glib-2.0").returncode == 0
+    for profile in (("posix", "gobject") if glib else ("posix",)):
+        args = (CFABRIC, f"--profile={profile}")
+        expect(run(*args, source), code=42)
+        expect_failure(run(*args, failure), "n == 42")
+        if hosted:
+            exe = directory / "assertions"
+            expect(run(*args, "-o", exe, failure))
+            expect_failure(run(exe), "n == 42")
+    if glib:
+        terminal = fixture(directory, "assert_not_reached.vala", """
+            int choose (bool valid) {
+                if (valid) return 42;
+                GLib.assert_not_reached ();
+            }
+            int main (string[] args) {
+                GLib.assert (true);
+                return choose (args.length == 1);
+            }
+        """)
+        expect(run(CFABRIC, "--pkg", "glib-2.0", terminal), code=42)
+        expect_failure(run(CFABRIC, "--pkg", "glib-2.0", terminal, "--", "fail"),
+                       "code should not be reached")
+    invalid = run(CFABRIC, "--profile=posix", "--lang=vala", "--emit-only", "-e",
+                  "void main () { assert (1); }")
+    assert invalid.returncode == 1 and "condition must be bool" in invalid.stderr, invalid.stderr
+
+
 def test_source_semantics(directory, hosted):
     helper = fixture(directory, "shared_helper.vala", """
         namespace Fixture.Math {
@@ -3047,6 +3096,7 @@ def main():
         directory = Path(tmp)
         hosted = platform.machine() in ("arm64", "aarch64")
         test_source_semantics(directory, hosted)
+        test_assertions(directory, hosted)
         test_errors(directory, hosted)
         test_imported_dispatch(directory, hosted)
         test_nullable_values(directory, hosted)

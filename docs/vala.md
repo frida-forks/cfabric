@@ -115,6 +115,10 @@ fixed after declaration. [Checked HashTable example](../examples/vala/checked_ha
 
 ## Method contracts
 
+`assert (condition)` evaluates a boolean once and terminates with the
+profile's assertion diagnostic if it is false. In the GObject profile,
+`assert_not_reached ()` terminates unconditionally.
+
     int half (int n)
         requires (n >= 0)
         ensures (result >= 0)
