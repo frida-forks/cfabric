@@ -2,12 +2,6 @@
 
 static VExpr expression(VParser *p, int minimum);
 
-static bool is_imported(VParser *p, CfStr name) {
-    for (uint16_t i = 0; i < p->unit->import_count; i++)
-        if (cf_str_eq(p->unit->imports[i], name)) return true;
-    return false;
-}
-
 static VExpr address_of(VParser *p, VExpr value) {
     if (value.property) cf_die(vala_line(p), "Vala: cannot take the address of a property");
     if (value.read_only) cf_die(vala_line(p), "Vala: cannot take the address of a read-only value");
@@ -38,7 +32,9 @@ static uint8_t typed_arguments(VParser *p, VExpr *args, uint8_t count, uint32_t 
         enum VParamMode mode = vala_arg_mode(p);
         VType type = count < expected ? p->unit->params[params + count].type : VT(TY_VOID);
         VExpr value = vala_expected_expr(p, type);
+        if (mode == V_REF) vala_note_assignment(p, value, V_ASSIGN_READ);
         args[count] = mode == V_IN ? hold_reference(p, value) : address_of(p, value);
+        if (mode == V_OUT) args[count].assignment_local = value.assignment_local;
         args[count++].argument_mode = mode;
     } while (vala_take(p, ','));
     vala_expect(p, ')', "')'");
@@ -50,7 +46,7 @@ static uint8_t arguments(VParser *p, VExpr *args, uint8_t count) {
 }
 
 static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
-    if (!vala_can_access(p, function->record, function->private, function->protected))
+    if (!vala_can_call(p, function))
         cf_die(vala_line(p), "Vala: method '%.*s' is inaccessible", CF_STR_FMT(function->name));
     if (function->receiver && !function->modifies_receiver &&
         !(receiver.place == V_VALUE && receiver.wire == p->self))
@@ -69,7 +65,7 @@ static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
     VFunction *ctor = vala_function(p, record_id, (CfStr){0}, name, true);
     if (!ctor && name.len)
         cf_die(vala_line(p), "Vala: unknown constructor '%.*s'", CF_STR_FMT(name));
-    if (ctor && !vala_can_access(p, record_id, ctor->private, ctor->protected))
+    if (ctor && (ctor->private || ctor->protected) && !vala_can_access(p, record_id, true, false))
         cf_die(vala_line(p), "Vala: constructor is inaccessible");
     VExpr args[MAX_CALL_ARGS];
     uint8_t count = ctor ? typed_arguments(p, args, 0, ctor->params, ctor->count) : arguments(p, args, 0);
@@ -79,11 +75,11 @@ static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
 void vala_chain_constructor(VParser *p) {
     uint16_t target = p->unit->records[p->record].parent;
     int next = p->unit->tokens[p->pos + 1].kind;
-    bool native = p->function->native_constructor;
+    bool gobject = p->unit->records[p->record].gobject;
     VType type = VT(TY_STRUCT_BASE + p->record);
     uint16_t receiver = p->self;
-    if (native) p->self = V_NONE;
-    if (native && next == '(' && vala_take_word(p, CF_STR_LIT("Object"))) {
+    p->self = V_NONE;
+    if (gobject && next == '(' && vala_take_word(p, CF_STR_LIT("Object"))) {
         VObjectArgument properties[MAX_CALL_ARGS];
         uint8_t count = 0;
         vala_expect(p, '(', "'('");
@@ -112,8 +108,11 @@ void vala_chain_constructor(VParser *p) {
             explicit = vala_function(p, owner, (CfStr){0}, p->unit->tokens[p->pos + 2].text, true) != NULL;
         if (explicit && this_call) target = p->record;
     }
-    if (target == V_NO_RECORD && !explicit) return;
-    if (explicit && target == V_NO_RECORD) cf_die(vala_line(p), "Vala: class has no base constructor");
+    if (target == V_NO_RECORD && !explicit) {
+        p->self = vala_allocate_class(p, type, receiver).wire;
+        return;
+    }
+    if (target == V_NO_RECORD) cf_die(vala_line(p), "Vala: class has no base constructor");
 
     CfStr name = {0};
     VExpr args[MAX_CALL_ARGS];
@@ -129,13 +128,19 @@ void vala_chain_constructor(VParser *p) {
         const VFunction *ctor = vala_function(p, owner, (CfStr){0}, name, true);
         if (ctor) {
             if (ctor == p->function) cf_die(vala_line(p), "Vala: cyclic constructor chain");
+            if (ctor->private && !ctor->external &&
+                (!explicit || vala_peek(p).source != p->unit->tokens[ctor->body].source))
+                cf_die(vala_line(p), "Vala: unable to chain to a private base constructor");
             if (!ctor->external) p->function->constructor_target = (uint16_t)(ctor - p->unit->functions) + 1;
             break;
         }
         if (name.len || count) break;
     }
-    VExpr chained = vala_base_construct(p, target, receiver, name, args, count);
-    if (native) p->self = chained.wire;
+    p->self = vala_base_construct(p, target, receiver, name, args, count).wire;
+    uint32_t initialized = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRNZ, p->self, initialized);
+    vala_failed_precondition(p);
+    vala_branch(p, OP_LABEL, V_NONE, initialized);
 }
 
 static VExpr array_slice(VParser *p, VExpr value, VExpr start) {
@@ -285,14 +290,16 @@ static VConstantDecl *unqualified_constant(VParser *p, CfStr name) {
     if (!p->unit->constant_count) return NULL;
     VConstantDecl *decl = NULL;
     for (uint16_t owner = p->record; owner != V_NO_RECORD && !decl; owner = vala_enclosing_record(p, owner))
-        decl = vala_find_constant(p, p->space, owner, name);
+        for (uint16_t base = owner; base != V_NO_RECORD && !decl; base = p->unit->records[base].parent)
+            decl = vala_find_constant(p, p->space, base, name);
     for (CfStr space = p->space; !decl; space = vala_parent_namespace(space)) {
         decl = vala_find_constant(p, space, V_NO_RECORD, name);
         if (!space.len) break;
     }
     if (decl) return decl;
-    for (uint16_t i = 0; i < p->unit->import_count; i++) {
-        VConstantDecl *candidate = vala_find_constant(p, p->unit->imports[i], V_NO_RECORD, name);
+    for (size_t i = 0; i < p->unit->import_count; i++) {
+        if (!vala_import_visible(p, &p->unit->imports[i])) continue;
+        VConstantDecl *candidate = vala_find_constant(p, p->unit->imports[i].name, V_NO_RECORD, name);
         if (!candidate) continue;
         if (decl && decl != candidate)
             cf_die(vala_line(p), "Vala: ambiguous constant '%.*s'", CF_STR_FMT(name));
@@ -303,7 +310,7 @@ static VConstantDecl *unqualified_constant(VParser *p, CfStr name) {
 
 static VConstantDecl *qualified_constant(VParser *p, CfStr prefix, CfStr owner, CfStr name) {
     if (!p->unit->constant_count || !prefix.len) return NULL;
-    VConstantDecl *decl = vala_find_constant(p, prefix, V_NO_RECORD, name);
+    VConstantDecl *decl = vala_find_constant(p, vala_qualified_space(p, prefix), V_NO_RECORD, name);
     if (decl) return decl;
     int record = vala_find_record(p, vala_parent_namespace(prefix), owner);
     return record < 0 ? NULL : vala_find_constant(p, (CfStr){0}, (uint16_t)record, name);
@@ -386,16 +393,17 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     } while (true);
     name[length] = '\0';
 
-    VFunction *special = vala_specialize(p, prefix, part);
+    CfStr scope = prefix.len ? vala_qualified_space(p, prefix) : prefix;
+    VFunction *special = vala_specialize(p, scope, part);
     if (special) return invoke(p, special, vala_value(VT(TY_VOID), V_NONE));
 
     if (prefix.len && vala_kind(p) != '(' && vala_is_delegate(p->expected)) {
-        VFunction *fn = vala_function(p, V_NO_RECORD, prefix, part, false);
+        VFunction *fn = vala_function(p, V_NO_RECORD, scope, part, false);
         if (fn) return vala_delegate_function(p, fn, p->expected);
     }
 
     if (vala_kind(p) == '(') {
-        VFunction *function = prefix.len ? vala_function(p, V_NO_RECORD, prefix, part, false) : NULL;
+        VFunction *function = prefix.len ? vala_function(p, V_NO_RECORD, scope, part, false) : NULL;
         CfStr global = {0};
         if (!function && prefix.len) {
             int record = vala_find_record(p, vala_parent_namespace(prefix), previous);
@@ -415,7 +423,7 @@ static VExpr builtin_name(VParser *p, CfStr first) {
             return invoke(p, function, vala_value(VT(TY_VOID), V_NONE));
         }
 
-        const VBinding *binding = vala_binding(cf_str(name, length), is_imported(p, CF_STR_LIT("Posix")));
+        const VBinding *binding = vala_binding(cf_str(name, length), vala_is_imported(p, CF_STR_LIT("Posix")));
         if (!binding) cf_die(vala_line(p), "Vala: unknown function '%s'", name);
         VExpr args[MAX_CALL_ARGS];
         uint8_t count = arguments(p, args, 0);
@@ -433,7 +441,7 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     };
     CfStr constant = cf_str(name, length);
     if (!strncmp(name, "Posix.", 6)) constant = cf_str(name + 6, length - 6);
-    if (constant.ptr != name || vala_posix_profile() || is_imported(p, CF_STR_LIT("Posix"))) {
+    if (constant.ptr != name || vala_posix_profile() || vala_is_imported(p, CF_STR_LIT("Posix"))) {
         for (size_t i = 0; i < sizeof(constants) / sizeof(*constants); i++) {
             if (cf_str_eq(constant, cf_str_cstr(constants[i].name)))
                 return vala_value(VT(TY_I32), vala_int(p, constants[i].value));
@@ -583,8 +591,6 @@ static VExpr primary(VParser *p) {
     for (uint16_t i = p->local_count; i > 0; i--) {
         VLocal *local = &p->locals[i - 1];
         if (!cf_str_eq(local->name, name)) continue;
-        if (p->in_precondition && p->unit->params[p->function->params + i - 1].mode == V_OUT)
-            cf_die(token.line, "Vala: a precondition cannot read an out parameter");
         if (local->constant.type.base) return vala_constant(p, local->constant);
         vala_require_runtime(p);
         return local->value;
@@ -611,8 +617,9 @@ static VExpr primary(VParser *p) {
             if (!space.len) break;
         }
         if (!fn) {
-            for (uint16_t i = 0; i < p->unit->import_count; i++) {
-                VFunction *candidate = vala_function(p, V_NO_RECORD, p->unit->imports[i], name, false);
+            for (size_t i = 0; i < p->unit->import_count; i++) {
+                if (!vala_import_visible(p, &p->unit->imports[i])) continue;
+                VFunction *candidate = vala_function(p, V_NO_RECORD, p->unit->imports[i].name, name, false);
                 if (!candidate) continue;
                 if (fn && fn != candidate)
                     cf_die(vala_line(p), "Vala: ambiguous function '%.*s'", CF_STR_FMT(name));

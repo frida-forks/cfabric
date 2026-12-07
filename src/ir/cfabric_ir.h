@@ -860,6 +860,7 @@ typedef struct {
     int       lib_mode;
     jmp_buf   err_jmpbuf;
     char      last_err[512];
+    const char *diagnostic_file;
 
     /* Bulk storage, touched as entries are used. */
     Node      nodes[MAX_NODES];

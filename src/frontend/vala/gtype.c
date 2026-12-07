@@ -135,13 +135,6 @@ void vala_prepare_gtypes(VParser *p) {
             record->finalize = vala_native_core(p, "finalize", 1);
         }
     }
-    for (uint16_t i = 0; i < p->unit->function_count; i++) {
-        VFunction *fn = &p->unit->functions[i];
-        if (!fn->ctor || fn->external || !p->unit->records[fn->record].gobject) continue;
-        fn->native_constructor = true;
-        fn->result = VT(TY_STRUCT_BASE + fn->record);
-        g_cf.cores[fn->core].ret_type = vala_abi_type(fn->result);
-    }
 }
 
 uint16_t vala_native_field_address(VParser *p, const VRecord *record, uint16_t receiver) {

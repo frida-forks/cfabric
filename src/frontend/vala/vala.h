@@ -15,6 +15,7 @@ typedef struct {
     CfStr text;
     int kind;
     int line;
+    uint32_t source;
 } VToken;
 
 typedef struct {
@@ -50,12 +51,14 @@ typedef struct {
     uint32_t label, next;
 } VCase;
 
+enum VAccess { V_ACCESS_PUBLIC, V_ACCESS_PROTECTED, V_ACCESS_INTERNAL, V_ACCESS_PRIVATE };
+
 typedef struct {
     CfStr name, space, native_enum;
     VConstant value;
     uint32_t initializer;
     uint16_t record;
-    bool private, evaluating;
+    bool private, protected, evaluating;
 } VConstantDecl;
 
 typedef struct {
@@ -78,8 +81,8 @@ typedef struct {
     uint32_t first_field, field_count, size, align, dispatch_table, first_interface, type_test_table;
     int release_core;
     uint16_t parent, destructor, virtual_count, interface_count;
-    uint16_t enclosing;
-    uint32_t declaration;
+    uint16_t enclosing, allocator;
+    uint32_t declaration, members;
     const char *void_signal, *type_function;
     char native_type_function[CF_IDENT_SIZE];
     uint32_t type_cache, private_offset, private_size, private_member, parent_finalize, class_base_size;
@@ -90,7 +93,7 @@ typedef struct {
     uint32_t static_once;
     VType key_type, element_type;
     enum VCollection collection;
-    uint8_t enum_kind;
+    uint8_t enum_kind, access;
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
     bool abstract, sealed, interface, dispatch_ready, resolving_dispatch, gobject, fundamental, binding_source;
     bool floating;
@@ -113,12 +116,12 @@ typedef struct {
     uint32_t params, body, body_end, captures, specialization, interface_table, accessor_field;
     uint32_t requires, ensures, first_guard, guard_count;
     uint16_t record, core, virtual_slot, interface_implementation, interface_thunk;
-    uint16_t constructor_target, accessor_origin;
+    uint16_t constructor_target, accessor_origin, contract_core, dispatch_origin;
     uint8_t count;
     uint16_t capture_count;
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
     bool closure_context, modifies_receiver, protected, virtual_decl, abstract, override;
-    bool property_accessor, setter, automatic_accessor, native_constructor;
+    bool property_accessor, setter, automatic_accessor, class_constructor;
 } VFunction;
 
 typedef struct {
@@ -149,7 +152,8 @@ typedef struct {
     CfStr name, space;
     VType result;
     uint32_t params;
-    uint8_t count;
+    uint8_t count, access;
+    uint16_t enclosing;
     bool no_target;
 } VDelegate;
 
@@ -187,11 +191,30 @@ typedef struct {
 } VBindingSource;
 
 typedef struct {
+    CfStr name, scope;
+    uint32_t first, end, position;
+} VImport;
+
+typedef struct {
     uint16_t record, init_core;
 } VInterface;
 
+enum VAssignmentKind {
+    V_ASSIGN_READ, V_ASSIGN_WRITE, V_ASSIGN_RESET, V_ASSIGN_OUT_READ, V_ASSIGN_FALLTHROUGH, V_ASSIGN_LOOP_TEST
+};
+
+typedef struct {
+    CfStr name;
+    uint32_t node, source, label;
+    int line;
+    uint16_t local;
+    enum VAssignmentKind kind;
+} VAssignment;
+
 typedef struct {
     VToken *tokens;
+    VAssignment *assignments;
+    size_t assignment_count, assignment_capacity;
     size_t token_count, token_capacity;
     VBindingSource *sources;
     size_t source_count, source_capacity;
@@ -218,10 +241,16 @@ typedef struct {
     size_t specialization_count, specialization_capacity;
     uint16_t generic_count;
     VDelegate delegates[MAX_STRUCTS];
-    CfStr imports[MAX_STRUCTS];
+    VImport *imports;
+    size_t import_count, import_capacity;
+    uint32_t lex_source;
+    const char *const *paths;
+    char **inputs;
+    size_t input_count, input_capacity;
     char namespaces[MAX_STRUCTS][CF_IDENT_SIZE];
+    bool namespace_declared[MAX_STRUCTS];
     uint16_t namespace_count;
-    uint16_t record_count, function_count, import_count, delegate_count;
+    uint16_t record_count, function_count, delegate_count;
     int retain_core, release_core, closure_release_core;
     uint16_t fundamental_ref, fundamental_unref, fundamental_value_cores[6];
     VCapture *captures;
@@ -240,6 +269,7 @@ typedef struct {
     uint16_t length;     /* array length wire or slot */
     int32_t offset;      /* field displacement for a memory place */
     uint16_t getter, setter;
+    uint16_t assignment_local;
     enum VPlace place;
     enum VParamMode argument_mode;
     bool owned_reference; /* temporary whose ownership can be transferred */
@@ -247,7 +277,7 @@ typedef struct {
     bool temporary_record, read_only, constant, boxed;
     bool subscript_owner, subscript_key_owner;
     bool stack_array, managed_array;
-    bool property, base_receiver;
+    bool property, base_receiver, assignment_out;
 } VExpr;
 
 typedef struct {
@@ -259,6 +289,7 @@ typedef struct {
     CfStr name;
     VExpr value;
     bool owns, owns_box, unlock;
+    uint16_t out_parameter;
     VConstant constant;
 } VLocal;
 
@@ -279,7 +310,7 @@ typedef struct {
     VFunction *function;
     IPCore *core;
     VLocal locals[MAX_LOCALS];
-    uint16_t local_count, scope;
+    uint16_t local_count;
     uint16_t self, result;
     uint16_t depth;
     const VLoop *loop;
@@ -311,6 +342,10 @@ typedef struct {
 void *vala_grow(void *data, size_t *capacity, size_t element, size_t needed);
 void vala_lex(VUnit *unit, const char *source);
 void vala_check_views(VParser *p);
+void vala_note_assignment(VParser *p, VExpr value, enum VAssignmentKind kind);
+void vala_check_assignments(VParser *p);
+void vala_note_fallthrough(VParser *p);
+void vala_note_loop_test(VParser *p, uint32_t label);
 void vala_load_bindings(VUnit *unit);
 void vala_project_bindings(VUnit *unit, uint32_t source_end);
 bool vala_binding_package(const char *name);
@@ -323,10 +358,14 @@ bool vala_contract_value(VParser *p, uint16_t wire, const Node *args, uint8_t co
 VExpr vala_number(VParser *p, VToken token);
 VType vala_type(VParser *p, bool required);
 int vala_find_record(const VParser *p, CfStr space, CfStr name);
+bool vala_import_visible(const VParser *p, const VImport *import);
+bool vala_is_imported(const VParser *p, CfStr name);
 VField *vala_field(VParser *p, uint16_t record, CfStr name);
 VField *vala_static_field(VParser *p, uint16_t record, CfStr name);
 VField *vala_class_field(VParser *p, uint16_t record, CfStr name);
 bool vala_can_access(VParser *p, uint16_t record, bool private, bool protected);
+bool vala_can_call(VParser *p, const VFunction *fn);
+CfStr vala_qualified_space(const VParser *p, CfStr space);
 uint16_t vala_enclosing_record(const VParser *p, uint16_t record);
 VFunction *vala_function(VParser *p, uint16_t record, CfStr space, CfStr name, bool ctor);
 VFunction *vala_class_function(VParser *p, uint16_t record, CfStr name);
@@ -410,6 +449,11 @@ VExpr vala_call_binding(VParser *p, const VBinding *binding, VExpr *args, uint8_
 VExpr vala_binding_address(VParser *p, const VBinding *binding);
 VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
                          VExpr *args, uint8_t count);
+VExpr vala_dispatch_body(VParser *p, const VFunction *function, VExpr receiver,
+                         VExpr *args, uint8_t count);
+VExpr vala_allocate_class(VParser *p, VType type, uint16_t allocator);
+void vala_emit_class_allocators(VParser *p);
+void vala_failed_precondition(VParser *p);
 VExpr vala_base_construct(VParser *p, uint16_t record, uint16_t receiver, CfStr name,
                           VExpr *args, uint8_t count);
 void vala_chain_constructor(VParser *p);
@@ -464,7 +508,14 @@ void vala_branch(VParser *p, uint8_t op, uint16_t condition, uint32_t label);
 
 #define V_NONE WIRE_NONE
 
-static inline VToken vala_peek(const VParser *p) { return p->unit->tokens[p->pos]; }
+static inline const char *vala_source_path(const VUnit *u, uint32_t source) {
+    return source < u->input_count ? u->paths[source] : NULL;
+}
+static inline VToken vala_peek(const VParser *p) {
+    VToken token = p->unit->tokens[p->pos];
+    g_cf.diagnostic_file = vala_source_path(p->unit, token.source);
+    return token;
+}
 static inline int vala_kind(const VParser *p) { return vala_peek(p).kind; }
 static inline int vala_line(const VParser *p) { return vala_peek(p).line; }
 static inline bool vala_posix_profile(void) { return g_cf.vala_profile == CF_VALA_PROFILE_POSIX; }

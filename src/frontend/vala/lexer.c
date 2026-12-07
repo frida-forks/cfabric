@@ -21,7 +21,7 @@ static bool ident_char(unsigned char c) { return isalnum(c) || c == '_'; }
 static void push_token(VUnit *unit, int kind, const char *text, size_t length, int line) {
     unit->tokens = vala_grow(unit->tokens, &unit->token_capacity,
                              sizeof(*unit->tokens), unit->token_count + 1);
-    unit->tokens[unit->token_count++] = (VToken){cf_str(text, length), kind, line};
+    unit->tokens[unit->token_count++] = (VToken){cf_str(text, length), kind, line, unit->lex_source};
 }
 
 static const char *lex_tokens(VUnit *unit, const char *source, int *current_line, unsigned nesting);
@@ -209,6 +209,7 @@ static const char *lex_tokens(VUnit *unit, const char *source, int *current_line
 void vala_lex(VUnit *unit, const char *source) {
     int line = 1;
     lex_tokens(unit, source, &line, 0);
+    unit->lex_source++;
 }
 
 static unsigned char literal_byte(VToken token, size_t *index) {

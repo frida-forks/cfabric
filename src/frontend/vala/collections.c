@@ -12,8 +12,7 @@ static bool supported_element(VType type) {
 int vala_collection_type(VParser *p, CfStr space, CfStr name) {
     bool gee = cf_str_eq(space, CF_STR_LIT("Gee"));
     if (!space.len && (cf_str_eq(name, CF_STR_LIT("ArrayList")) || cf_str_eq(name, CF_STR_LIT("HashMap")))) {
-        for (uint16_t i = 0; i < p->unit->import_count; i++)
-            gee |= cf_str_eq(p->unit->imports[i], CF_STR_LIT("Gee"));
+        gee |= vala_is_imported(p, CF_STR_LIT("Gee"));
     }
     if (gee ? !cf_pkg_config_has(g_cf.packages, "gee-0.8") :
         ((space.len && !cf_str_eq(space, CF_STR_LIT("GLib"))) || !vala_has_glib())) return -1;

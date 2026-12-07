@@ -178,6 +178,11 @@ static bool is_link_artifact(const char *arg) {
                       !strcmp(suffix, ".so") || strstr(name, ".so."));
 }
 
+static bool source_suffix(const char *path, const char *extension) {
+    const char *suffix = strrchr(path, '.');
+    return suffix && !strcasecmp(suffix, extension);
+}
+
 static bool uses_vala_source(char *const inputs[], int count) {
     for (int i = 0; i < count; i++) {
         const char *input = inputs[i];
@@ -222,6 +227,7 @@ static void configure_packages(void) {
 
 static bool needs_native_link(int argc, char **argv, bool *compile_only) {
     bool output = false, first_artifact = false, artifact = false, link_flag = false, jobs = false;
+    bool vala_source = false, c_source = false;
     int files = 0;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -247,10 +253,14 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
             bool binary = is_link_artifact(arg);
             if (!files) first_artifact = binary;
             artifact |= binary;
+            if (!binary) {
+                vala_source |= source_suffix(arg, ".vala");
+                c_source |= source_suffix(arg, ".c") || source_suffix(arg, ".i");
+            }
             files++;
         }
     }
-    return first_artifact || link_flag || (output && (artifact || (jobs && files > 1)));
+    return first_artifact || link_flag || (output && (artifact || (vala_source && c_source) || (jobs && files > 1)));
 }
 
 static enum {
@@ -599,7 +609,8 @@ static int write_hosted(const char *input, const char *output, bool object) {
     return rc;
 }
 
-static pid_t start_link_input(const char *source, const char *object, bool parallel) {
+static pid_t start_link_input(const char *source, const char *object, bool parallel,
+                              const char *const *vala_paths, int vala_count) {
     /* A failed translation unit exits in cf_die. Keep it in a child so the
      * driver can still remove all the staged files. */
     pid_t worker = fork();
@@ -615,6 +626,15 @@ static pid_t start_link_input(const char *source, const char *object, bool paral
         cf_die(0, "could not configure native link worker");
     g_cf.cli_flags |= CLI_HOSTED_OBJ;
     if (cf_fabric_init() != 0) cf_die(0, "failed to initialize JIT fabric");
+#if CF_FRONTEND_VALA
+    if (vala_count > 1) {
+        vala_compile_files(vala_paths, vala_count);
+        _exit(write_hosted_object(object));
+    }
+#else
+    (void)vala_paths;
+    (void)vala_count;
+#endif
     const char *text = cf_load_source(source);
     if (!text) {
         fprintf(stderr, "%s\n", g_cf.last_err);
@@ -676,7 +696,9 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     args[arg_end++] = "-o";
     args[arg_end++] = binary;
     if (pkg_count) memcpy(args + arg_end, pkg_libs, pkg_count * sizeof(*args));
-    int c_count = 0;
+    int c_count = 0, vala_count = 0, first_vala = -1;
+    const char **vala_paths = calloc((size_t)count, sizeof(*vala_paths));
+    if (!vala_paths) cf_die(0, "cannot allocate Vala linker inputs");
 #ifdef __APPLE__
     int c_index = 0;
     bool can_overlap = pkg_count == 0;
@@ -699,6 +721,14 @@ static int link_native(char *const inputs[], int count, const char *output, bool
         bool c_source = suffix && (!strcmp(suffix, ".c") || !strcmp(suffix, ".i"));
         bool vala_source = !is_link_artifact(inputs[i]) && input_language(inputs[i]) == CF_LANG_VALA;
         if (!c_source && !vala_source) continue;
+        if (vala_source) {
+            vala_paths[vala_count++] = inputs[i];
+            if (first_vala >= 0) {
+                args[i + first] = NULL;
+                continue;
+            }
+            first_vala = i;
+        }
         char path[PATH_MAX + 32];
         snprintf(path, sizeof(path), "%s/input-%d.o", temp_dir, i);
         char *object = strdup(path);
@@ -715,7 +745,7 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     }
 #ifdef __APPLE__
     NativeLink link = {0};
-    if (rc == 0 && can_overlap && c_count == 1 && !(g_cf.par_threads > 0 && !g_cf.par_unroll))
+    if (rc == 0 && can_overlap && vala_count <= 1 && c_count == 1 && !(g_cf.par_threads > 0 && !g_cf.par_unroll))
         link = start_native_link(args, &args[c_index], inputs[c_index - first]);
 #endif
     if (jobs < 1) jobs = 1;
@@ -724,8 +754,9 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     const char *action = "compile native link input";
     int active = 0;
     for (int i = 0; i < count && rc == 0; i++) {
-        if (args[i + first] == inputs[i]) continue;
-        pid_t pid = start_link_input(inputs[i], args[i + first], jobs > 1);
+        if (!args[i + first] || args[i + first] == inputs[i]) continue;
+        pid_t pid = start_link_input(inputs[i], args[i + first], jobs > 1,
+                                     vala_paths, i == first_vala ? vala_count : 0);
         if (pid < 0) {
             rc = 1;
             break;
@@ -741,13 +772,28 @@ static int link_native(char *const inputs[], int count, const char *output, bool
 #ifdef __APPLE__
     if (link.pid) linked = wait_native_link(link, args[c_index], rc == 0);
 #endif
-    if (rc == 0 && !linked) rc = run_cc(args, shared ? "link shared library" : "link executable");
+    if (rc == 0 && !linked && vala_count <= 1) {
+        rc = run_cc(args, shared ? "link shared library" : "link executable");
+    } else if (rc == 0 && !linked) {
+        char **link_args = calloc((size_t)arg_end + pkg_count + 1, sizeof(*link_args));
+        if (!link_args) {
+            fprintf(stderr, "cfabric: cannot allocate native linker arguments\n");
+            rc = 1;
+        } else {
+            int used = 0;
+            for (size_t i = 0; i < (size_t)arg_end + pkg_count; i++)
+                if (args[i]) link_args[used++] = args[i];
+            rc = run_cc(link_args, shared ? "link shared library" : "link executable");
+            free(link_args);
+        }
+    }
     rc = publish_output(rc, binary, output);
     for (int i = 0; i < count; i++) {
-        if (args[i + first] == inputs[i]) continue;
+        if (!args[i + first] || args[i + first] == inputs[i]) continue;
         unlink(args[i + first]);
         free(args[i + first]);
     }
+    free(vala_paths);
     unlink(binary);
     if (par_rt_path[0]) unlink(par_rt_path);
     rmdir(temp_dir);
@@ -852,6 +898,8 @@ int main(int argc, char **argv) {
     const char *out_path  = NULL;
     int prog_arg_start    = argc;
     char *link_inputs[256];
+    const char *vala_inputs[256];
+    int vala_input_count = 0;
     char **native_inputs = NULL;
     int   native_count = 0;
     const char *dependency_target = NULL;
@@ -884,8 +932,23 @@ int main(int argc, char **argv) {
             link_inputs[link_count++] = argv[i];
             continue;
         }
+        if (input_arg && !(g_cf.cli_flags & CLI_INLINE_CODE) &&
+            input_language(input_arg) == CF_LANG_VALA && a[0] != '-' &&
+            source_suffix(a, ".vala")) {
+            if (!vala_input_count) vala_inputs[vala_input_count++] = input_arg;
+            if (vala_input_count == 256) cf_die(0, "too many Vala inputs (max 256)");
+            vala_inputs[vala_input_count++] = a;
+            continue;
+        }
+        if (vala_input_count && !strcmp(a, "-o")) {
+            if (i + 1 >= argc) cf_die(0, "-o requires an output path");
+            out_path = argv[++i];
+            continue;
+        }
         if (input_arg != NULL && !(g_cf.cli_flags & CLI_HOSTED_OBJ)) {
-            prog_arg_start = i;
+            bool vala_separator = !(g_cf.cli_flags & CLI_INLINE_CODE) &&
+                input_language(input_arg) == CF_LANG_VALA && !strcmp(a, "--");
+            prog_arg_start = i + vala_separator;
             break;
         }
         /* In ordinary mode these remain compiler-driver compatibility flags. */
@@ -1220,7 +1283,7 @@ int main(int argc, char **argv) {
     bool special_output = gpu_mode || g_cf.target_arch == ARCH_WASM ||
                           (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
     if ((g_cf.cli_flags & CLI_CHECKED_VIEWS) &&
-        (dependency_scan || link_mode || native_inputs || special_output || g_cf.packages ||
+        (dependency_scan || link_mode || native_inputs || vala_input_count || special_output || g_cf.packages ||
          g_cf.par_threads || g_cf.par_unroll || g_cf.target_os != HOST_OS ||
          (g_cf.target_arch != HOST_ARCH && !(g_cf.cli_flags & CLI_EMIT_ONLY)) ||
          (g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64) ||
@@ -1392,7 +1455,7 @@ int main(int argc, char **argv) {
     }
 
     const char *source = input_arg;
-    if (!(g_cf.cli_flags & CLI_INLINE_CODE)) {
+    if (!(g_cf.cli_flags & CLI_INLINE_CODE) && !vala_input_count) {
         source = cf_load_source(input_arg);
         if (!source) {
             fprintf(stderr, "%s\n", g_cf.last_err);
@@ -1412,6 +1475,17 @@ int main(int argc, char **argv) {
         memset(g_cf_pgo_core_counts, 0, sizeof(g_cf_pgo_core_counts));
         memset(g_cf_pgo_lbl_counts,  0, sizeof(g_cf_pgo_lbl_counts));
     }
+#if CF_FRONTEND_VALA
+    if (vala_input_count) {
+#ifdef CF_HOSTED_ARM64
+        if (out_path) {
+            for (int i = 0; i < vala_input_count; i++)
+                if (same_file(vala_inputs[i], out_path)) cf_die(0, "output '%s' is an input file", out_path);
+        }
+#endif
+        vala_compile_files(vala_inputs, vala_input_count);
+    } else
+#endif
     cf_frontend_compile(lang, source);
     cf_set_par_threads(g_cf.par_threads);
 

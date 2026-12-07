@@ -59,17 +59,27 @@ static void link_add_define(const char *def) {
  * the TU's string literals into the data arena, and report where everything
  * ended.  On failure g_cf.last_err (or the printed diagnostic) explains why. */
 static int link_compile_tu(CfLanguage language, const char *path, uint32_t code_base,
-                           uint32_t data_base, TuLanded *out, int dump_netlist) {
+                           uint32_t data_base, TuLanded *out, int dump_netlist,
+                           const char *const *vala_paths, int vala_count) {
     out->main_off = -1;
     out->init_off = -1;
-
-    const char *source = cf_load_source(path);
-    if (!source) return -1;
 
     g_cf.jit_base_off = code_base;
     g_cf.data_base    = data_base;
 
-    cf_frontend_compile(language == CF_LANG_AUTO ? cf_frontend_detect(path) : language, source);
+#if CF_FRONTEND_VALA
+    if (vala_count > 1) {
+        vala_compile_files(vala_paths, vala_count);
+    } else
+#else
+    (void)vala_paths;
+    (void)vala_count;
+#endif
+    {
+        const char *source = cf_load_source(path);
+        if (!source) return -1;
+        cf_frontend_compile(language == CF_LANG_AUTO ? cf_frontend_detect(path) : language, source);
+    }
 
     /* Optional per-TU netlist dump for tools/netlist_graph.py.  Append, so one
      * file accumulates every TU behind a banner that names it; the caller is
@@ -224,7 +234,7 @@ static void link_child_run(CfLanguage language, const char *const *paths, int n,
          * rather than killing the worker mid-instruction; the attempt is
          * discarded if it crossed its slice.  g_cf.jit_slab_size is the mapped
          * size inherited from the parent. */
-        if (link_compile_tu(language, paths[i], code_base, data_base, &landed, 0) != 0) _exit(1);
+        if (link_compile_tu(language, paths[i], code_base, data_base, &landed, 0, NULL, 0) != 0) _exit(1);
 
         uint32_t syms  = cf_link_sym_count()    - sym0;
         uint32_t rels  = cf_link_reloc_count()  - rel0;
@@ -349,6 +359,10 @@ static int link_compile_parallel(CfLanguage language, const char *const *paths, 
     return ok ? 0 : -1;
 }
 
+static bool is_vala_path(CfLanguage language, const char *path) {
+    return (language == CF_LANG_AUTO ? cf_frontend_detect(path) : language) == CF_LANG_VALA;
+}
+
 /* Compile and link `n` translation units.  `inc_dirs` are searched for
  * #include "..." after the including file's own directory; `defs` are
  * preprocessor defines ("NAME" or "NAME=VALUE").  Returns 0 on success, -1 on
@@ -380,7 +394,28 @@ int cf_link_sources(CfLanguage language, const char *const *paths, int n,
         g_cf.cli_flags = saved_cli_flags;
         return -1;
     }
+    int vala_count = 0, first_vala = -1;
+    for (int i = 0; i < n; i++) {
+        if (!is_vala_path(language, paths[i])) continue;
+        if (!vala_count++) first_vala = i;
+    }
+    const char **vala_paths = NULL;
+    if (vala_count > 1) {
+        vala_paths = malloc((size_t)vala_count * sizeof(*vala_paths));
+        if (!vala_paths) {
+            snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: cannot allocate Vala linker inputs");
+            g_cf.cli_flags = saved_cli_flags;
+            return -1;
+        }
+        int j = 0;
+        for (int i = first_vala; i < n; i++)
+            if (is_vala_path(language, paths[i])) vala_paths[j++] = paths[i];
+    }
     if (setjmp(g_cf.err_jmpbuf) != 0) {
+#if CF_FRONTEND_VALA
+        if (vala_paths) vala_clear_inputs();
+#endif
+        free(vala_paths);
         cf_link_end();   /* cf_die unwinds here from anywhere below */
         g_cf.cli_flags = saved_cli_flags;
         return -1;
@@ -404,7 +439,7 @@ int cf_link_sources(CfLanguage language, const char *const *paths, int n,
     uint32_t libraries = 0;
 
     s_parallel_linked = 0;
-    int parallel = link_parallel_available(n);
+    int parallel = vala_count <= 1 && link_parallel_available(n);
     if (parallel && link_compile_parallel(language, paths, n, trace_tu, &libraries) == 0) {
         /* Every TU was compiled by a worker and imported in order. */
     } else {
@@ -418,12 +453,15 @@ int cf_link_sources(CfLanguage language, const char *const *paths, int n,
             s_main_off = -1;
         }
         for (int i = 0; i < n; i++) {
+            if (vala_count > 1 && i != first_vala && is_vala_path(language, paths[i])) continue;
             int64_t tu_t0 = trace_tu ? cf_now_ns() : 0;
             TuLanded landed;
             uint32_t code_base = g_cf.jit_len;
             uint32_t data_base = cf_link_data_end();
 
-            if (link_compile_tu(language, paths[i], code_base, data_base, &landed, 1) != 0) {
+            if (link_compile_tu(language, paths[i], code_base, data_base, &landed, 1,
+                                vala_paths, i == first_vala ? vala_count : 0) != 0) {
+                free(vala_paths);
                 cf_link_end();
                 g_cf.cli_flags = saved_cli_flags;
                 return -1;
@@ -445,6 +483,7 @@ int cf_link_sources(CfLanguage language, const char *const *paths, int n,
     if (cf_link_finalize() > 0) {
         snprintf(g_cf.last_err, sizeof(g_cf.last_err),
                  "cfabric: link: unresolved symbols (see stderr)");
+        free(vala_paths);
         cf_link_end();
         g_cf.cli_flags = saved_cli_flags;
         return -1;
@@ -462,6 +501,7 @@ int cf_link_sources(CfLanguage language, const char *const *paths, int n,
     if (!emit_only && g_cf.target_os != CF_OS_WINDOWS) cf_link_run_inits();
     cf_link_end();
     g_cf.cli_flags = saved_cli_flags;
+    free(vala_paths);
     return 0;
 }
 

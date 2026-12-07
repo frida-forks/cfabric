@@ -165,12 +165,13 @@ static void resolve_class(VParser *p, uint16_t id) {
             if (!base) base = overridden_interface_method(p, id, method);
             if (!base || !base->virtual_slot)
                 cf_die(vala_line(p), "Vala: no virtual method to override for '%.*s'", CF_STR_FMT(method->name));
-            if (!same_signature(p, method, base) ||
-                (!method->property_accessor && method->protected != base->protected))
+            if (!same_signature(p, method, base))
                 cf_die(vala_line(p), "Vala: incompatible override of '%.*s'", CF_STR_FMT(method->name));
             if (method->property_accessor)
                 method->accessor_origin = base->accessor_origin ? base->accessor_origin :
                     (uint16_t)(base - p->unit->functions) + 1;
+            method->dispatch_origin = base->dispatch_origin ? base->dispatch_origin :
+                (uint16_t)(base - p->unit->functions) + 1;
             method->virtual_slot = p->unit->records[base->record].interface ?
                 ++record->virtual_count : base->virtual_slot;
         } else if (method->virtual_decl) {

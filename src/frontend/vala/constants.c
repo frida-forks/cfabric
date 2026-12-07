@@ -113,8 +113,9 @@ static VExpr native_enum_value(VParser *p, const VConstantDecl *decl) {
 }
 
 VExpr vala_constant_ref(VParser *p, VConstantDecl *decl) {
-    if (!vala_can_access(p, decl->record, decl->private, false))
-        cf_die(vala_line(p), "Vala: constant '%.*s' is private", CF_STR_FMT(decl->name));
+    if (!vala_can_access(p, decl->record, decl->private, decl->protected))
+        cf_die(vala_line(p), "Vala: constant '%.*s' is %s", CF_STR_FMT(decl->name),
+               decl->private ? "private" : "protected");
     if (decl->native_enum.len) return native_enum_value(p, decl);
     vala_evaluate_constant(p, decl);
     return vala_constant(p, decl->value);

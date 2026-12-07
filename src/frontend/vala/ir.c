@@ -182,6 +182,10 @@ static void check_accessor(VParser *p, uint16_t accessor, bool setter) {
 }
 
 VExpr vala_rvalue(VParser *p, VExpr value) {
+    if (value.place != V_VALUE) {
+        vala_note_assignment(p, value, V_ASSIGN_READ);
+        value.assignment_local = 0;
+    }
     if (value.property) check_accessor(p, value.getter, false);
     if (value.place == V_PROPERTY) {
         const VFunction *getter = &p->unit->functions[value.getter - 1];
@@ -402,6 +406,8 @@ void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
         return;
     }
     source = vala_convert(p, source, target.type, false);
+    vala_note_assignment(p, target, V_ASSIGN_WRITE);
+    target.assignment_local = 0;
     uint8_t flags = vala_flags(target.type);
     if (vala_is_struct(p, target.type)) {
         copy_record(p, target.type, vala_rvalue(p, target).wire, source.wire);
@@ -484,6 +490,8 @@ static VExpr convert_argument(VParser *p, VExpr value, VType type) {
 VExpr vala_delegate_function(VParser *p, VFunction *function, VType type) {
     vala_require_runtime(p);
     const VDelegate *delegate = &p->unit->delegates[type.base - V_DELEGATE_BASE];
+    if (!vala_can_call(p, function))
+        cf_die(vala_line(p), "Vala: method '%.*s' is inaccessible", CF_STR_FMT(function->name));
     if (function->entry || function->receiver || function->variadic ||
         function->count != delegate->count || !vala_types_equal(function->result, delegate->result))
         cf_die(vala_line(p), "Vala: function does not match the delegate signature");
@@ -533,8 +541,8 @@ VExpr vala_call_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t count) {
     return value;
 }
 
-VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
-                         VExpr *args, uint8_t count) {
+static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver,
+                           VExpr *args, uint8_t count, bool dispatch_body) {
     vala_require_runtime(p);
     if (function->entry) cf_die(vala_line(p), "Vala: cannot call the program entry point");
     if (count < function->count) {
@@ -564,6 +572,7 @@ VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
          receiver.read_only || receiver.type.unowned))
         cf_die(vala_line(p), "Vala: native pointer update requires an owning variable");
     VExpr lowered[MAX_CALL_ARGS];
+    uint16_t out_slots[MAX_CALL_ARGS];
     uint8_t used = 0;
     bool indirect = vala_is_struct(p, function->result);
     bool delegate_result = vala_delegate_has_target(p, function->result);
@@ -585,6 +594,13 @@ VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
             (param->mode != V_IN && !vala_types_equal(args[i].type, type)))
             cf_die(vala_line(p), "Vala: ref/out argument does not match parameter '%.*s'", CF_STR_FMT(param->name));
         VExpr arg = convert_argument(p, args[i], type);
+        if (param->mode == V_OUT) {
+            VType output = type;
+            output.stars--;
+            uint32_t size = vala_size(p, output), align = vala_align(p, output);
+            out_slots[i] = arg.wire = vala_stack(p, size, align);
+            vala_copy(p, arg.wire, V_NONE, size, align);
+        }
         if (type.array && param->length_first)
             lowered[used++] = vala_value(VT(TY_I32), arg.length);
         if (vala_delegate_has_target(p, type)) {
@@ -608,20 +624,35 @@ VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
     VType abi_result = function->modifies_receiver ? VP(TY_VOID) : indirect ? VT(TY_VOID) : function->result;
     uint8_t op = function->external ? OP_EXTERN_CALL : OP_CORE_CALL;
     uint16_t target = function->core;
+    const VFunction *contracts = function;
     if (function->virtual_slot && !receiver.base_receiver) {
-        op = OP_CALL_IND;
-        target = vala_virtual_target(p, function, vala_rvalue(p, receiver).wire);
+        const VFunction *origin = function->dispatch_origin ?
+            &p->unit->functions[function->dispatch_origin - 1] : function;
+        if (!dispatch_body && origin->contract_core) {
+            contracts = origin;
+            target = origin->contract_core - 1;
+        } else {
+            op = OP_CALL_IND;
+            target = vala_virtual_target(p, function, vala_rvalue(p, receiver).wire);
+        }
     } else if (function->abstract) {
         cf_die(vala_line(p), "Vala: cannot call an abstract base method");
     }
     uint32_t call = g_cf.node_count + used;
     uint16_t wire = vala_call_abi(p, op, target, abi_result, lowered, used, fixed);
-    if (op == OP_CORE_CALL && function->requires) {
+    for (uint8_t i = 0; i < function->count; i++) {
+        if (args[i].argument_mode != V_OUT) continue;
+        VType output = args[i].type;
+        output.stars--;
+        vala_copy(p, args[i].wire, out_slots[i], vala_size(p, output), vala_align(p, output));
+        vala_note_assignment(p, args[i], V_ASSIGN_WRITE);
+    }
+    if (op == OP_CORE_CALL && contracts->requires) {
         VUnit *u = p->unit;
         u->contract_calls = vala_grow(u->contract_calls, &u->contract_call_capacity,
                                      sizeof(*u->contract_calls), u->contract_call_count + 1);
         u->contract_calls[u->contract_call_count++] = (VContractCall){
-            (uint16_t)(function - u->functions), (uint16_t)call, vala_line(p),
+            (uint16_t)(contracts - u->functions), (uint16_t)call, vala_line(p),
         };
     }
     if (function->modifies_receiver) {
@@ -645,6 +676,16 @@ VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
     if (function->receiver) vala_discard(p, receiver);
     for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
     return result;
+}
+
+VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
+                         VExpr *args, uint8_t count) {
+    return call_function(p, function, receiver, args, count, false);
+}
+
+VExpr vala_dispatch_body(VParser *p, const VFunction *function, VExpr receiver,
+                         VExpr *args, uint8_t count) {
+    return call_function(p, function, receiver, args, count, true);
 }
 
 int vala_extern(VParser *p, const char *name, CType result, const CType *types,
@@ -1026,16 +1067,14 @@ VExpr vala_base_construct(VParser *p, uint16_t record_id, uint16_t address, CfSt
     }
     VFunction *ctor = vala_function(p, record_id, (CfStr){0}, name, true);
     if (ctor) {
-        if (!vala_can_access(p, record_id, ctor->private, ctor->protected))
-            cf_die(vala_line(p), "Vala: base constructor is inaccessible");
-        VType receiver = ctor->native_constructor ? VP(TY_VOID) : type;
+        VType receiver = ctor->class_constructor ? VP(TY_VOID) : type;
         return vala_call_function(p, ctor, vala_value(receiver, address), args, count);
     } else {
         if (name.len || count) cf_die(vala_line(p), "Vala: no matching base constructor");
         uint16_t parent = p->unit->records[record_id].parent;
         if (parent != V_NO_RECORD) return vala_base_construct(p, parent, address, name, args, count);
     }
-    return vala_value(VT(TY_VOID), V_NONE);
+    return vala_allocate_class(p, type, address);
 }
 
 VExpr vala_construct(VParser *p, uint16_t record_id, const VFunction *constructor,
@@ -1057,29 +1096,72 @@ VExpr vala_construct(VParser *p, uint16_t record_id, const VFunction *constructo
         value.type = type;
         return value;
     }
-    if (record->fundamental) {
-        value = vala_new_fundamental(p, type);
-        value.owned_reference = false;
-    } else if (record->is_class) {
-        vala_run_static_init(p, record_id);
-        value.wire = vala_allocate(p, record->size);
-        if (!record->compact) {
-            vala_node(p, OP_MEM_ST, 0, MEM_I64, value.wire, V_NONE, vala_int(p, 1), 0);
-            if (record->release_core < 0) record->release_core = vala_native_core(p, "finalize", 1);
-            vala_store_pointer(p, value.wire, 8, vala_class_table(p, record_id));
+    if (record->is_class) {
+        if (!record->allocator) record->allocator = vala_native_core(p, "allocate_class", 0) + 1;
+        if (!constructor && record->parent == V_NO_RECORD && !count) {
+            value.wire = vala_call_abi(p, OP_CORE_CALL, record->allocator - 1, type, NULL, 0, 0);
+            value.owned_reference = true;
+            return value;
         }
-    } else {
-        value.temporary_record = true;
-        value.wire = vala_stack(p, record->size, record->align);
-        copy_record(p, type, value.wire, V_NONE);
+        uint16_t allocator = vala_core_pointer(p, record->allocator - 1);
+        value = vala_base_construct(p, record_id, allocator,
+                                    constructor ? constructor->name : (CfStr){0}, args, count);
+        value.type = type;
+        return value;
     }
-    if (!record->gobject && !record->fundamental) vala_initialize_fields(p, record_id, value.wire);
+    value.temporary_record = true;
+    value.wire = vala_stack(p, record->size, record->align);
+    copy_record(p, type, value.wire, V_NONE);
+    vala_initialize_fields(p, record_id, value.wire);
     if (constructor) vala_call_function(p, constructor, value, args, count);
     else if (count) cf_die(vala_line(p), "Vala: default constructor takes no arguments");
-    else if (record->parent != V_NO_RECORD)
-        vala_base_construct(p, record->parent, value.wire, (CfStr){0}, args, 0);
-    value.owned_reference = record->is_class;
     return value;
+}
+
+VExpr vala_allocate_class(VParser *p, VType type, uint16_t allocator) {
+    VExpr value = vala_value(type, vala_call_abi(p, OP_CALL_IND, allocator, type, NULL, 0, 0));
+    value.owned_reference = true;
+    return value;
+}
+
+void vala_emit_class_allocators(VParser *p) {
+    /* Field initializers can introduce another allocator during this pass. */
+    bool progress;
+    do {
+        progress = false;
+        for (uint16_t id = 0; id < p->unit->record_count; id++) {
+            VRecord *record = &p->unit->records[id];
+            if (!record->allocator) continue;
+            IPCore *core = &g_cf.cores[record->allocator - 1];
+            if (core->end_node) continue;
+            p->core = core;
+            p->record = id;
+            p->space = record->space;
+            p->pos = record->declaration;
+            p->function = NULL;
+            p->local_count = 0;
+            core->ret_type = vala_abi_type(VP(TY_VOID));
+            core->start_node = g_cf.node_count;
+            VType type = VT(TY_STRUCT_BASE + id);
+            uint16_t address;
+            if (record->fundamental) {
+                address = vala_new_fundamental(p, type).wire;
+            } else {
+                vala_run_static_init(p, id);
+                address = vala_allocate(p, record->size);
+                if (!record->compact) {
+                    vala_node(p, OP_MEM_ST, 0, MEM_I64, address, V_NONE, vala_int(p, 1), 0);
+                    if (record->release_core < 0) record->release_core = vala_native_core(p, "finalize", 1);
+                    vala_store_pointer(p, address, 8, vala_class_table(p, id));
+                }
+                vala_initialize_fields(p, id, address);
+            }
+            vala_node(p, OP_RET, 0, 0, address, V_NONE, V_NONE, 0);
+            core->end_node = g_cf.node_count;
+            core->local_mem_bytes = (core->local_mem_bytes + 15u) & ~15u;
+            progress = true;
+        }
+    } while (progress);
 }
 
 static void emit_reference_helper(VParser *p, int id, bool retain) {

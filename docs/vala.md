@@ -22,6 +22,21 @@ The CLI supports JIT execution, native object and executable output on hosted
 ARM64, and the existing scalar WebAssembly and Verilog targets. The library
 exposes cf_compile_vala() alongside cf_compile() and cf_compile_fab().
 
+## Source files and local variables
+
+Pass multiple `.vala` files to share declarations in one compilation unit.
+Each file keeps its own `using` directives. Use `--` before program
+arguments when running a multi-file program.
+
+    ./cfabric --profile=posix main.vala helper.vala -- argument
+    ./cfabric --profile=posix -o app main.vala helper.vala
+
+Typed locals can be declared before assignment. The compiler checks that an
+assignment reaches each read on every path. An `out` argument is assigned
+after the call completes. Class members without a visibility modifier are
+private by default. Calls through a virtual method use the visibility of
+its original declaration.
+
 ## Constants
 
 Declare numeric, boolean, and string constants with `const` inside a function,
@@ -93,8 +108,11 @@ value.
 The frontend warns about provable violations in simple constant expressions
 and direct calls. Proven checks can be removed, and the shared optimizer can
 reuse a successful non-null precondition inside the method.
-Contracts on constructors, externs, virtual and abstract declarations, and
-preconditions that read `out` parameters remain unsupported.
+Constructors can declare both clauses. A failed class constructor
+precondition returns null before instance allocation. Postconditions can read
+the constructed instance through `this`. Virtual and abstract declarations
+check their contracts around dispatch, and concrete implementations check
+any contracts declared on their own bodies. Extern contracts remain unsupported.
 
 ## Struct methods and classes
 

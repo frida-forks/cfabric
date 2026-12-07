@@ -1300,6 +1300,204 @@ def test_library():
         assert second() == 42 and first() == 42
 
 
+def test_source_semantics(directory, hosted):
+    helper = fixture(directory, "shared_helper.vala", """
+        namespace Fixture.Math {
+            public const int Offset = 1;
+            public class Counter : Middle {
+                public int value;
+                public Counter (int n) { value = n; }
+                public int read () {
+                    Measurement measurement;
+                    measurement = Measurement ();
+                    measurement.value = value;
+                    return measurement.value + adjustment ();
+                }
+            }
+            public int twice (int n) { return n * 2; }
+        }
+        namespace Fixture {
+            using Math;
+            int read (int n) { return twice (n) + Math.Offset; }
+        }
+    """)
+    entry = fixture(directory, "shared_entry.vala", """
+        using Fixture.Math;
+#if CF_LINK_NATIVE
+        extern int native_value (int value);
+#endif
+        int main (string[] args) {
+            var counter = new Counter (19);
+            int answer = Fixture.read (counter.read ()) + Offset;
+#if CF_LINK_NATIVE
+            return native_value (answer);
+#else
+            return answer;
+#endif
+        }
+    """)
+    base = fixture(directory, "shared_base.vala", """
+        namespace Fixture.Math {
+            public class RootCounter {
+                public struct Measurement { public int value; }
+            }
+            public class Middle : RootCounter {}
+            private int adjustment () { return 1; }
+        }
+    """)
+    for inputs in ((entry, helper, base), (base, helper, entry)):
+        expect(run(CFABRIC, "--profile=posix", *inputs), code=42)
+        expect(run(CFABRIC, "--profile=posix", "--link", *inputs), code=42)
+    if hosted:
+        exe = directory / "shared_program"
+        expect(run(CFABRIC, "--profile=posix", entry, helper, base, "-o", exe))
+        expect(run(exe), code=42)
+        c_frontend = run(CFABRIC, "--lang=c", "--emit-only", "-e", "int main(void) {return 0;}")
+        if c_frontend.returncode == 0:
+            native = fixture(directory, "shared_native.c", "int native_value(int value) { return value; }")
+            expect(run(CFABRIC, "--profile=posix", "--link", "-DCF_LINK_NATIVE",
+                       entry, native, helper, base), code=42)
+            expect(run(CFABRIC, "--profile=posix", "-DCF_LINK_NATIVE", "-o", exe, entry, native, helper, base))
+            expect(run(exe), code=42)
+    isolated = fixture(directory, "isolated.vala", "int check () { return twice (5); }")
+    bad = run(CFABRIC, "--profile=posix", "--emit-only", entry, helper, base, isolated)
+    assert bad.returncode == 1 and f"{isolated}:1:" in bad.stderr and "unknown function" in bad.stderr, bad.stderr
+
+    private_base = fixture(directory, "private_base.vala", "class Parent { private Parent () {} }")
+    private_child = fixture(directory, "private_child.vala", """
+        class Child : Parent { public Child () { base (); } }
+        void main () {}
+    """)
+    bad = run(CFABRIC, "--profile=posix", "--emit-only", private_child, private_base)
+    assert bad.returncode == 1 and "private base constructor" in bad.stderr, bad.stderr
+
+    assigned = fixture(directory, "assigned.vala", """
+        void fill (out int number) { number = 20; }
+        int main (string[] args) {
+            int n, step, other;
+            if (args.length == 1) n = 20;
+            else n = 19;
+            for (step = 0; step < 1; step++) {}
+            switch (step) {
+            case 1: other = 1; break;
+            default: other = 0; break;
+            }
+            int output;
+            fill (out output);
+            return n + step + other + output;
+        }
+    """)
+    expect(run(CFABRIC, "--profile=posix", assigned), code=42)
+    expect(run(CFABRIC, "--profile=posix", "--lang=vala", "-e",
+               "int main () { if (true) return 42; }"), code=42)
+
+    bad_sources = (
+        ("unassigned.vala",
+         "int main (string[] args) { int n; if (args.length > 1) n = 42; return n; }",
+         "possibly unassigned local variable 'n'"),
+        ("do_assignment.vala",
+         "int main () { int n; do { n = 42; } while (false); return n; }",
+         "possibly unassigned local variable 'n'"),
+        ("out_order.vala",
+         "void fill(out int a, int b) { a = b; } void main() { int n; fill(out n, n); }",
+         "possibly unassigned local variable 'n'"),
+        ("private_method.vala",
+         "class Counter { int read () { return 1; } } void main () { new Counter ().read (); }",
+         "method 'read' is inaccessible"),
+        ("protected_constructor.vala",
+         "class Counter { protected Counter () {} } void main () { new Counter (); }",
+         "constructor is inaccessible"),
+        ("signature_visibility.vala",
+         "internal class Counter {} public Counter create () { return new Counter (); } void main () {}",
+         "less accessible"),
+    )
+    for name, source, diagnostic in bad_sources:
+        path = fixture(directory, name, source)
+        bad = run(CFABRIC, "--profile=posix", "--emit-only", path)
+        assert bad.returncode == 1 and diagnostic in bad.stderr, bad.stderr
+
+    contracts = fixture(directory, "source_contracts.vala", """
+        abstract class BaseCounter {
+            public int value;
+            protected BaseCounter (int n)
+                requires (n > 0) ensures (value == n) { value = n; }
+            public virtual int round (int n)
+                requires (n > 0) ensures (result > 0) { return n; }
+            public abstract int read (int n)
+                requires (n > 0) ensures (result > 20);
+        }
+        interface Calculable : BaseCounter {
+            public abstract int adjust (int n)
+                requires (n > 0) ensures (result > 0);
+        }
+        class ConcreteCounter : BaseCounter, Calculable {
+            public ConcreteCounter (int n) { base (n); value++; }
+            protected override int round (int input)
+                requires (input < 3) { return input; }
+            public override int read (int input) { return input; }
+            public int adjust (int input) { return input; }
+        }
+        int main () {
+#if CF_CHECK_FAILED_CHAIN
+            if (new ConcreteCounter (0) != null) return 1;
+#endif
+            var counter = new ConcreteCounter (40);
+            BaseCounter base_counter = counter;
+            Calculable view = counter;
+            base_counter.round (0);
+            counter.round (3);
+            base_counter.read (10);
+            view.adjust (0);
+            return counter.value + view.adjust (1);
+        }
+    """)
+    have_gobject = shutil.which("pkg-config") and run("pkg-config", "--exists", "gobject-2.0").returncode == 0
+    profiles = ("posix", "gobject") if have_gobject else ("posix",)
+    for profile in profiles:
+        checked = run(CFABRIC, f"--profile={profile}", "-DCF_CHECK_FAILED_CHAIN", contracts)
+        expect(checked, code=42)
+        for expression in ("n > 0", "input < 3", "result > 20"):
+            assert expression in checked.stderr, checked.stderr
+        no_opt = run(CFABRIC, f"--profile={profile}", "-DCF_CHECK_FAILED_CHAIN", contracts,
+                     env={**os.environ, "CF_NO_OPT": "1"})
+        expect(no_opt, code=42)
+        if hosted:
+            exe = directory / f"source_contracts_{profile}"
+            expect(run(CFABRIC, f"--profile={profile}", "-DCF_CHECK_FAILED_CHAIN", "-o", exe, contracts))
+            expect(run(exe), code=42)
+
+    if have_gobject:
+        native_contracts = fixture(directory, "native_contracts.vala", """
+            class NativeCounter : GLib.Object {
+                public int value;
+                public NativeCounter (int n) requires (n > 0) ensures (value == n) { value = n; }
+            }
+            int main () {
+                if (new NativeCounter (0) != null) return 1;
+                return new NativeCounter (42).value;
+            }
+        """)
+        expect(run(CFABRIC, native_contracts), code=42)
+
+    valac = shutil.which("valac")
+    if valac and run(valac, "--version").stdout.strip() == "Vala 0.56.19":
+        generated = directory / "upstream"
+        generated.mkdir()
+        for profile in profiles:
+            reference = (valac, f"--profile={profile}", "-C", "-d", generated)
+            for inputs in ((base, helper, entry), (assigned,), (contracts,)):
+                result = run(*reference, *inputs)
+                assert result.returncode == 0, result.stderr
+            if hosted and profile == "gobject":
+                exe = generated / "upstream_contracts"
+                result = run(valac, "-o", exe, contracts, cwd=generated)
+                assert result.returncode == 0, result.stderr
+                expect(run(exe), code=42)
+            for name, _, _ in bad_sources:
+                assert run(*reference, directory / name).returncode != 0
+            assert run(*reference, private_child, private_base).returncode != 0
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     if enabled.returncode and "disabled at build time" in enabled.stderr:
@@ -1310,6 +1508,8 @@ def main():
     posix_cli = (CFABRIC, "--profile=posix")
     with tempfile.TemporaryDirectory(prefix="cf-vala-") as tmp:
         directory = Path(tmp)
+        hosted = platform.machine() in ("arm64", "aarch64")
+        test_source_semantics(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"
@@ -1601,7 +1801,6 @@ def main():
             result = run(CFABRIC, "--lang=vala", "-e", source)
             assert result.returncode == 1 and diagnostic in result.stderr, result.stderr
 
-        hosted = platform.machine() in ("arm64", "aarch64")
         if hosted:
             exe = directory / "program"
             expect(run(*posix_cli, "-o", exe, contracts))

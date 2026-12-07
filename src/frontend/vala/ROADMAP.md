@@ -16,8 +16,12 @@ ownership rules allow it.
 - The frontend supports inferred locals, constants, multiline strings,
   namespaces, enums and flags, common control flow, scalar arrays, and
   generic functions with explicit type arguments.
-- Functions and ordinary methods support preconditions and postconditions,
-  with runtime diagnostics and compile-time warnings for provable violations.
+- Multiple Vala source files share declarations and retain file-local imports.
+  The frontend checks definite assignment of typed locals and enforces member
+  and signature visibility.
+- Functions, constructors, and virtual or abstract methods support
+  preconditions and postconditions, with runtime diagnostics and
+  compile-time warnings for provable violations.
 - Struct methods use a typed receiver. Source classes support inheritance,
   sealed and abstract classes, virtual and abstract methods and properties,
   overrides, `base` access, constructor chaining, and destructor chaining.
@@ -54,7 +58,7 @@ The [frontend guide](../../../docs/vala.md) documents the supported subset.
 
 | Area | Work needed for parity |
 | --- | --- |
-| Source and semantic analysis | Resolve multiple `.vala` files in a shared compilation unit. Complete visibility and definite-assignment checks, contracts on constructors and virtual declarations, and the remaining syntax and diagnostics required by the reference release. |
+| Source and semantic analysis | Compare the implemented multi-file resolution, definite assignment, visibility, and contracts against the full upstream suite. Close the remaining syntax and diagnostic differences for the reference release. |
 | Ownership and nullable types | Implement weak references and nullable value boxing. Apply copy, move, borrow, and cleanup rules consistently across locals, fields, array elements, parameters, returns, closures, and early exits. |
 | Additional class and interface declarations | Add per-type class storage, class construction blocks, and VAPI-imported virtual and interface declarations. Verify exported class and interface symbols against the upstream ABI. |
 | GObject properties and signals | Register user-defined managed and construct-only properties with GObject, including notifications. Add signal declaration, emission, and marshalling. Support signal handlers with parameters and use the same delegate lifetime machinery as other callbacks. |
@@ -67,8 +71,8 @@ The [frontend guide](../../../docs/vala.md) documents the supported subset.
 
 ## Implementation order
 
-1. Establish differential tests and shared source resolution. Record
-   expected failures by feature and profile.
+1. Extend the focused differential checks to the upstream test suite.
+   Record expected failures by feature and profile.
 2. Extend type and ownership analysis, array semantics, and native ABI
    lowering. Build on that foundation for stock VAPI loading and callback
    lifetimes.
@@ -102,7 +106,9 @@ dispatch, interface prerequisites, casts, and class lifetimes in both
 profiles. C fixtures exercise native instance layouts, interface tables, and
 `GValue` callbacks. The original audit confirmed additional gaps in errors,
 async, multidimensional arrays, generic inference, object captures, nullable
-scalars, and shared declarations across files.
+scalars, and shared declarations across files. The focused source-semantics
+tests now cover shared declarations, delayed assignments, member and signature
+visibility, and constructor and dispatch contracts.
 
 ## References
 

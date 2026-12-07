@@ -442,7 +442,9 @@ void cf_die(int line, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     if (line > 0) {
-        int n = snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: line %d: ", line);
+        int n = g_cf.diagnostic_file ?
+            snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: %s:%d: ", g_cf.diagnostic_file, line) :
+            snprintf(g_cf.last_err, sizeof(g_cf.last_err), "cfabric: line %d: ", line);
         if (n < 0) n = 0;
         if ((size_t)n < sizeof(g_cf.last_err)) {
             vsnprintf(g_cf.last_err + n, sizeof(g_cf.last_err) - (size_t)n, fmt, ap);
@@ -455,6 +457,7 @@ void cf_die(int line, const char *fmt, ...) {
         }
     }
     va_end(ap);
+    g_cf.diagnostic_file = NULL;
 
     if (g_cf.lib_mode) {
         /* An error raised while the emitter holds the slab writable would
