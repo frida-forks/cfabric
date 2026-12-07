@@ -434,10 +434,16 @@ def validate_topology_rules(cf_m, o3_m):
 def classify_gaps(cf_m, o3_m, hot_calls_ir, timing=None):
     """Return list of general root-cause tags for a hotspot where CFabric lags Clang -O3."""
     tags = []
-    if timing and timing["long"] >= CRITPATH_MIN:
-        attrib = timing.get("attrib") or {}
-        top = max(attrib, key=attrib.get) if attrib else "-"
-        tags.append(f"CRITPATH(long={timing['long']},top={top})")
+    if timing:
+        # Prefer the hot path: the longest path in a hot function is often
+        # cold solution/error code, and tagging it sends the next optimization
+        # after code that never runs in the benchmark's hot loop.
+        depth = timing["hot"] if timing.get("hot") is not None else timing["long"]
+        if depth >= CRITPATH_MIN:
+            attrib = timing.get("attrib") or {}
+            top = max(attrib, key=attrib.get) if attrib else "-"
+            extra = "" if depth == timing["long"] else f",long={timing['long']}"
+            tags.append(f"CRITPATH(hot={depth}{extra},top={top})")
     if not cf_m or not o3_m:
         return tags
     if o3_m["simd"] >= 4 and cf_m["simd"] * 2 < o3_m["simd"]:

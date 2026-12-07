@@ -283,7 +283,8 @@ division in the solution-reporting block (`heat=10`), while the hot loop sits at
 orders of that peak. All three are netlist-level models, not measured IPC.
 
 `tools/gap_diff.py` consumes the table and adds a
-`CRITPATH(long=…,top=<family>)` root-cause tag to hotspots whose critical path
-is at least `CRITPATH_MIN` latency units deep, alongside `SPILL`, `IFCONV` and
+`CRITPATH(hot=…,top=<family>)` root-cause tag to hotspots whose *hot* critical
+path (falling back to `Long` when heat is unavailable) is at least
+`CRITPATH_MIN` latency units deep, alongside `SPILL`, `IFCONV` and
 `BRENTROPY`; the full breakdown is also written to the `--json` report under
 each hotspot's `timing` key.

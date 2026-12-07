@@ -59,8 +59,9 @@ All notable changes to CFabric are recorded here. The format follows
   `--heatmap`) reports the deepest hot path (heat within two orders of the
   core's peak) so a long cold path is not mistaken for a hot one.
   `tools/gap_diff.py` parses the table and adds a
-  `CRITPATH(long=…,top=<family>)` root-cause tag (and a `timing` JSON field) to
-  hotspots whose path is at least `CRITPATH_MIN` units deep. Covered by
+  `CRITPATH(hot=…,top=<family>)` root-cause tag (and a `timing` JSON field) to
+  hotspots whose hot path is at least `CRITPATH_MIN` units deep, so a long
+  cold path is not prioritized. Covered by
   `tests/test_timing.py` and a `timing-arm64` golden mode. The model is
   relative (no clock skew or gate delays), not timing signoff.
 
