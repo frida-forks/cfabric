@@ -588,15 +588,20 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     if (p->unit->function_count == MAX_CORES)
         cf_die(vala_line(p), "Vala: too many functions");
     uint8_t native_array_length = 0;
+    bool native_array_terminated = false;
     if (external && result.array) {
         VType element = result;
         element.array = false;
-        if (attr.no_length || (mods & MOD_ASYNC) || native_virtual)
-            cf_die(vala_line(p), "Vala: native array returns require a synchronous function with an explicit length output");
+        if ((mods & MOD_ASYNC) || native_virtual)
+            cf_die(vala_line(p), "Vala: native array returns require a synchronous nonvirtual function");
+        if (attr.no_length && !attr.null_terminated)
+            cf_die(vala_line(p), "Vala: native array returns require a length output or a terminator");
         if (element.boxed_value || vala_is_struct(p, element) || vala_is_delegate(element) ||
             vala_owns_storage(p, element) || (!vala_posix_profile() && vala_types_equal(element, VT(TY_BOOL))))
             cf_die(vala_line(p), "Vala: unsupported native array result element type");
-        native_array_length = native_array_length_type(p, attr.array_length_type);
+        native_array_terminated = attr.no_length;
+        if (!native_array_terminated)
+            native_array_length = native_array_length_type(p, attr.array_length_type);
     }
     if (ctor && (mods & MOD_STATIC)) cf_die(vala_line(p), "Vala: a constructor cannot be static");
     if (ctor && record->abstract && (mods & MOD_PUBLIC))
@@ -619,6 +624,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                       .interface_implementation = implemented_interface,
                       .native_virtual = native_virtual, .native_required = native_required,
                       .native_array_length = native_array_length,
+                      .native_array_terminated = native_array_terminated,
                       .async = (mods & MOD_ASYNC) != 0,
                       .public_api = access == V_ACCESS_PUBLIC && !external,
                       .export_name = attr.cname,
@@ -666,6 +672,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                 cf_die(vala_line(p), "Vala: use pointer types for aggregate extern parameters");
             if (vala_types_equal(type, VT(TY_VOID))) cf_die(vala_line(p), "Vala: parameter cannot have type void");
             bool no_length = external && type.array && ((!result.array && attr.no_length) || param_attr.no_length);
+            if (param_attr.null_terminated && type.array)
+                cf_die(vala_line(p), "Vala: zero-terminated native array parameters are unsupported");
             bool delegate_target = vala_delegate_has_target(p, type);
             enum VCallbackScope scope = V_CALLBACK_CALL;
             if (external && delegate_target) {
@@ -750,7 +758,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         positions[abi_count] = -1;
         types[abi_count++] = vala_abi_type(VP(TY_VOID));
     }
-    if (result.array) {
+    if (result.array && !native_array_terminated) {
         if (abi_count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
         if (external) positions[abi_count] = attr.length_pos_set ? attr.length_pos : -0.1;
         types[abi_count++] = vala_abi_type(VP(native_array_length ? native_array_length : TY_I32));

@@ -3742,6 +3742,75 @@ def test_native_array_lengths(directory, hosted):
         assert run(executable, "bad-length").returncode < 0
 
 
+def test_native_terminated_arrays(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    valac = shutil.which("valac")
+    if valac and pkg_config and run(pkg_config, "--exists", "glib-2.0").returncode == 0:
+        languages = fixture(directory, "imported_languages.vala", """
+            int main () {
+                unowned string[] languages = GLib.Intl.get_language_names ();
+                foreach (unowned string language in languages) {
+                    if (language == "C") return 42;
+                }
+                return 1;
+            }
+        """)
+        env = {**os.environ, "LC_ALL": "C", "LANGUAGE": "C"}
+        expect(run(CFABRIC, "--pkg", "glib-2.0", languages, env=env), code=42)
+        reference = directory / "reference_imported_languages"
+        expect(run(valac, "--directory", directory, "-o", reference, languages, cwd=directory))
+        expect(run(reference, env=env), code=42)
+    if not hosted:
+        return
+    bridge = fixture(directory, "terminated_arrays.c", """
+        #include <stdint.h>
+        #include <stdlib.h>
+
+        int16_t *terminated_numbers(const int16_t *input, int32_t count) {
+            if (count != 2) abort();
+            int16_t *array = calloc(3, sizeof(*array));
+            if (!array) abort();
+            array[0] = input[0];
+            array[1] = input[1];
+            return array;
+        }
+
+        const char **terminated_words(int32_t present) {
+            static const char *words[] = {"first", "last", NULL};
+            return present ? words : NULL;
+        }
+
+        const double *terminated_floats(void) {
+            static const double values[] = {20.0, 22.0, -0.0};
+            return values;
+        }
+    """)
+    source = fixture(directory, "terminated_arrays.vala", """
+        [CCode (array_length = false, array_null_terminated = true)]
+        extern int16[] terminated_numbers (int16[] input);
+        [CCode (array_length = false, array_null_terminated = true)]
+        extern unowned string[] terminated_words (int present);
+        [CCode (array_length = false, array_null_terminated = true)]
+        extern unowned double[] terminated_floats ();
+        int main () {
+            int16[] input = {20, 22};
+            int16[] numbers = terminated_numbers (input);
+            unowned string[] words = terminated_words (1);
+            unowned double[] floats = terminated_floats ();
+            if (numbers.length != 2 || words.length != 2 || words[1] != "last" ||
+                terminated_words (0).length != 0 || floats.length != 2 || floats[0] != 20.0)
+                return 1;
+            return numbers[0] + numbers[1];
+        }
+    """)
+    object_file = directory / "terminated_arrays.o"
+    expect(run("cc", "-c", "-o", object_file, bridge))
+    for profile in ("gobject", "posix"):
+        executable = directory / f"terminated_arrays_{profile}"
+        expect(run(CFABRIC, f"--profile={profile}", "-o", executable, source, object_file))
+        expect(run(executable), code=42)
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     disabled = enabled.returncode and "disabled at build time" in enabled.stderr
@@ -3778,6 +3847,7 @@ def main():
         test_public_api(directory, hosted)
         test_public_array_returns(directory, hosted)
         test_native_array_lengths(directory, hosted)
+        test_native_terminated_arrays(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"

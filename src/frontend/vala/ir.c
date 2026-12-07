@@ -795,6 +795,34 @@ VExpr vala_call_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t count) {
     return value;
 }
 
+static uint16_t terminated_array_length(VParser *p, VExpr array) {
+    VType element = array.type;
+    element.array = false;
+    VType integer = VT(TY_I32);
+    VExpr count = {.type = integer, .place = V_SLOT, .wire = vala_slot(p, integer)};
+    uint16_t zero = vala_int(p, 0);
+    vala_assign(p, count, vala_value(integer, zero), true);
+    uint32_t loop = cf_new_label(vala_line(p)), done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, array.wire, done);
+    uint8_t flags = vala_flags(element);
+    uint16_t terminator = flags ? vala_convert(p, vala_value(integer, zero), element, false).wire : zero;
+    vala_branch(p, OP_LABEL, V_NONE, loop);
+    uint16_t index = vala_rvalue(p, count).wire;
+    uint16_t offset = vala_op(p, OP_MUL, index, vala_int(p, vala_size(p, element)));
+    uint16_t address = vala_op(p, OP_ADD, array.wire, offset);
+    uint16_t value = vala_node(p, OP_MEM_LD, FLAG_PURE | flags, mem_kind(element), address, V_NONE, V_NONE, 0);
+    uint16_t end = vala_node(p, flags ? OP_FCMP : OP_CMP, FLAG_PURE | FLAG_BOOL | (flags & FLAG_F32),
+                              CC_EQ, value, terminator, V_NONE, 0);
+    vala_branch(p, OP_BRNZ, end, done);
+    uint16_t in_range = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LO, index,
+                                 vala_int(p, INT32_MAX), V_NONE, 0);
+    vala_abort_unless(p, in_range);
+    vala_assign(p, count, vala_value(integer, vala_op(p, OP_ADD, index, vala_int(p, 1))), false);
+    vala_branch(p, OP_JMP, V_NONE, loop);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    return vala_rvalue(p, count).wire;
+}
+
 static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver,
                            VExpr *args, uint8_t count, bool dispatch_body) {
     vala_require_runtime(p);
@@ -896,7 +924,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     if (function->receiver && function->receiver_last)
         lowered[used++] = vala_value(VP(TY_VOID), vala_rvalue(p, receiver).wire);
     VType length_type = VT(function->native_array_length ? function->native_array_length : TY_I32);
-    if (function->result.array) {
+    if (function->result.array && !function->native_array_terminated) {
         result.length = vala_stack(p, vala_size(p, length_type), vala_align(p, length_type));
         if (function->external)
             vala_assign(p, (VExpr){.type = length_type, .place = V_MEMORY, .wire = result.length},
@@ -981,7 +1009,9 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     }
     if (!indirect) result.wire = wire;
     if (delegate_result) result.length = vala_load_pointer(p, result.length, 0);
-    else if (function->result.array) {
+    else if (function->native_array_terminated) {
+        result.length = terminated_array_length(p, result);
+    } else if (function->result.array) {
         result.length = vala_node(p, OP_MEM_LD, FLAG_PURE, mem_kind(length_type), result.length, V_NONE, V_NONE, 0);
         if (function->external) {
             uint16_t in_range = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LS, result.length,

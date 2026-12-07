@@ -57,6 +57,8 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
         if (!vala_take(p, V_VERBATIM)) vala_expect(p, V_TEXT, "quoted CCode attribute value");
     } else if (cf_str_eq(key, CF_STR_LIT("array_length"))) {
         attr->no_length = !boolean(p);
+    } else if (cf_str_eq(key, CF_STR_LIT("array_null_terminated"))) {
+        attr->null_terminated = boolean(p);
     } else if (cf_str_eq(key, CF_STR_LIT("ref_function_void"))) {
         attr->ref_function_void = boolean(p);
     } else if (cf_str_eq(key, CF_STR_LIT("has_target"))) {
