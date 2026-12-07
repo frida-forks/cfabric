@@ -1734,6 +1734,49 @@ def test_errors(directory, hosted):
     for extra_env in ({}, {"CF_NO_OPT": "1"}):
         expect(run(CFABRIC, source, env={**os.environ, **extra_env}), code=42)
 
+    error_type = fixture(directory, "error_type.vala", """
+        namespace Demo {
+            public errordomain ProbeError { NEGATIVE = -2, LONG_WORD = 41, AFTER, ALIAS = 41 }
+        }
+        int main () {
+            return typeof (Demo.ProbeError) == typeof (GLib.Error) &&
+                   typeof (Demo.ProbeError).name () == "GError" ? 42 : 1;
+        }
+    """)
+    expect(run(CFABRIC, error_type), code=42)
+    if hosted:
+        bridge = fixture(directory, "error_type_check.c", """
+            #include <glib-object.h>
+            #include <string.h>
+
+            GType demo_probe_error_get_type(void);
+            GQuark demo_probe_error_quark(void);
+            int check_error_type(void) {
+                GType type = demo_probe_error_get_type();
+                if (!G_TYPE_IS_ENUM(type) || type != demo_probe_error_get_type() ||
+                    strcmp(g_type_name(type), "DemoProbeError") != 0 ||
+                    strcmp(g_quark_to_string(demo_probe_error_quark()), "demo-probe-error-quark") != 0) return 2;
+                GEnumClass *klass = g_type_class_ref(type);
+                GEnumValue *negative = g_enum_get_value_by_name(klass, "DEMO_PROBE_ERROR_NEGATIVE");
+                GEnumValue *long_word = g_enum_get_value_by_nick(klass, "long-word");
+                GEnumValue *alias = g_enum_get_value_by_name(klass, "DEMO_PROBE_ERROR_ALIAS");
+                GEnumValue *after = g_enum_get_value(klass, 42);
+                int result = negative && negative->value == -2 && long_word && long_word->value == 41 &&
+                             alias && alias->value == 41 && after && strcmp(after->value_nick, "after") == 0 ? 42 : 3;
+                g_type_class_unref(klass);
+                return result;
+            }
+        """)
+        probe = fixture(directory, "error_type_check.vala", error_type.read_text().replace(
+            "int main () {", "extern int check_error_type ();\nint main () {").replace(
+            '== "GError" ? 42 : 1;', '== "GError" ? check_error_type () : 1;'))
+        obj = directory / "error_type_check.o"
+        exe = directory / "error_type_check"
+        flags = shlex.split(run("pkg-config", "--cflags", "gobject-2.0").stdout)
+        expect(run("cc", "-c", "-o", obj, bridge, *flags))
+        expect(run(CFABRIC, "-o", exe, probe, obj))
+        expect(run(exe, env={**os.environ, "G_DEBUG": "fatal-warnings"}), code=42)
+
     ownership = fixture(directory, "error_cleanup.vala", r"""
         errordomain CleanupError { BAD }
         class LifetimeGuard {

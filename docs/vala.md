@@ -170,8 +170,10 @@ break, continue, and propagation through the protected statement.
 Throwing methods, constructors, and delegates use the GLib `GError **`
 calling convention. A source `extern` declaration with `throws` calls a C
 function with that error parameter. Supported stock VAPI declarations also
-use it, including `GLib.Dir.open` and `GLib.File.read`. A source error
-domain exports its quark getter according to its visibility.
+use it, including `GLib.Dir.open` and `GLib.File.read`. A public source
+error domain exports a quark getter and an enum GType getter for C callers.
+The enum GType reports the domain's numeric codes, names, and nicknames.
+`typeof (Domain)` yields the boxed `GError` type, as it does in `valac`.
 
 The POSIX profile accepts error domain declarations and rejects error
 creation, `throws`, `throw`, and `try`, consistent with the Vala profile.

@@ -51,19 +51,22 @@ static VExpr literal(VParser *p, const char *text, size_t length) {
     return vala_value(VT(V_STRING), vala_node(p, OP_STR_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, offset));
 }
 
-static VExpr native_type_name(VParser *p, const VRecord *record) {
+VExpr vala_native_type_name(VParser *p, const VRecord *record) {
     char name[CF_IDENT_SIZE];
     size_t written = 0;
-    size_t length = record->space.len + record->name.len;
+    bool named_error = record->error_type && record->c_name.len;
+    CfStr space = named_error ? (CfStr){0} : record->space;
+    CfStr short_name = named_error ? record->c_name : record->name;
+    size_t length = space.len + short_name.len;
     if (length + 3 >= sizeof(name)) cf_die(vala_line(p), "Vala: GType name is too long");
     if (length < 3) {
         name[written++] = 'C';
         name[written++] = 'f';
     }
-    for (size_t i = 0; i < record->space.len; i++)
-        if (record->space.ptr[i] != '.') name[written++] = record->space.ptr[i];
-    memcpy(name + written, record->name.ptr, record->name.len);
-    written += record->name.len;
+    for (size_t i = 0; i < space.len; i++)
+        if (space.ptr[i] != '.') name[written++] = space.ptr[i];
+    memcpy(name + written, short_name.ptr, short_name.len);
+    written += short_name.len;
     name[written] = '\0';
     VExpr original = literal(p, name, written);
     if (!g_cf.lib_mode || cf_link_active()) return original;
@@ -290,12 +293,12 @@ static VExpr register_type(VParser *p, const VRecord *record, VExpr parent,
     if (record->base_init) {
         uint16_t info = type_info(p, record, class_size, instance_size);
         VExpr registered = native(p, "g_type_register_static", vala_gtype(),
-                                 (VExpr[]){parent, native_type_name(p, record), pointer(info), flags}, 4);
+                                 (VExpr[]){parent, vala_native_type_name(p, record), pointer(info), flags}, 4);
         vala_abort_unless(p, registered.wire);
         return registered;
     }
     VExpr registered = native(p, "g_type_register_static_simple", vala_gtype(), (VExpr[]){
-        parent, native_type_name(p, record), vala_value(VT(TY_U32), class_size),
+        parent, vala_native_type_name(p, record), vala_value(VT(TY_U32), class_size),
         pointer(vala_core_pointer(p, record->class_init)), vala_value(VT(TY_U32), instance_size),
         !record->interface && record->instance_init != V_NONE ?
             pointer(vala_core_pointer(p, record->instance_init)) : empty_pointer(p),
@@ -356,7 +359,7 @@ static VExpr register_fundamental(VParser *p, const VRecord *record, uint16_t cl
     store_int(p, flags, 0, MEM_U32, vala_int(p, GTYPE_FUNDAMENTAL_FLAGS));
     VExpr next = native(p, "g_type_fundamental_next", vala_gtype(), NULL, 0);
     VExpr registered = native(p, "g_type_register_fundamental", vala_gtype(), (VExpr[]){
-        next, native_type_name(p, record), pointer(info), pointer(flags),
+        next, vala_native_type_name(p, record), pointer(info), pointer(flags),
         vala_value(VT(TY_U32), vala_int(p, record->abstract ? GTYPE_ABSTRACT : 0)),
     }, 5);
     vala_abort_unless(p, registered.wire);

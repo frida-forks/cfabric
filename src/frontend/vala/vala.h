@@ -83,11 +83,12 @@ typedef struct {
     uint32_t first_field, field_count, size, align, dispatch_table, first_interface, type_test_table;
     int release_core;
     uint16_t parent, destructor, virtual_count, interface_count;
-    uint16_t enclosing, allocator, error_core;
+    uint16_t enclosing, allocator, error_core, error_type_core;
     uint32_t declaration, members;
     const char *void_signal, *type_function;
     char native_type_function[CF_IDENT_SIZE];
     char error_quark[CF_IDENT_SIZE];
+    CfStr error_cprefix;
     uint32_t type_cache, private_offset, private_size, private_member, parent_finalize, class_base_size;
     uint32_t instance_base_size, parent_constructor;
     uint16_t type_core, class_init, instance_init, finalize, native_root;
@@ -537,6 +538,7 @@ VExpr vala_emit_signal(VParser *p, VExpr receiver, VNativeSignal signal, VExpr d
 void vala_import_gobject(VParser *p);
 bool vala_gobject_constant(VParser *p, CfStr path, VExpr *out);
 VExpr vala_typeof(VParser *p, VType type);
+VExpr vala_native_type_name(VParser *p, const VRecord *record);
 bool vala_is_subtype(VParser *p, VType type, VType parent);
 bool vala_is_foreign(VParser *p, VType type);
 bool vala_is_gobject(VParser *p, VType type);

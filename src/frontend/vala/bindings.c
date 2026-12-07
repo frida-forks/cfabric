@@ -81,6 +81,11 @@ const VBinding *vala_method_binding(VType receiver, CfStr name) {
 
 VExpr vala_typeof(VParser *p, VType type) {
     if (!vala_has_glib()) cf_die(vala_line(p), "Vala: typeof requires the GObject bindings");
+    if (vala_is_error(p, type)) {
+        const VBinding error_type = {.path = "typeof", .symbol = "g_error_get_type",
+                                     .result = vala_gtype(), .flags = V_BIND_GOBJECT};
+        return vala_call_binding(p, &error_type, NULL, 0);
+    }
     if (vala_has_gtype(p, type) || vala_is_enum(type)) {
         const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
         const char *symbol = record->type_function;
