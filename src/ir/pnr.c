@@ -1716,7 +1716,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
             if (preg == REG_NONE) continue;
             if (core->slots[s].is_vec) {
                 n_vec_slot++;
-                if (REG_IS_FP(preg) && REG_FP_NUM(preg) > 7u) n_vec_hi++;
+                if (REG_IS_FP(preg) && REG_FP_NUM(preg) > 7) n_vec_hi++;
             }
             if (REG_IS_FP(preg)) { slot_mask |= (1u << REG_FP_NUM(preg)); n_slot_fp++; }
             else if (preg < 32u) islot_mask |= (1u << preg);

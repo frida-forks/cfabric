@@ -16,7 +16,7 @@ typedef struct {
     char name[64];
     int  nfields;
     char fnames[16][64];
-    char ftypes[16][64];
+    char ftypes[16][128];
     char fdefs[16][128];
 } FabStructDef;
 
@@ -108,12 +108,22 @@ static void expect(FabParser *p, FabTokKind k, const char *msg) {
     p->pos++;
 }
 
+static void join_type(char *out, size_t out_sz, const char *left, const char *right, const FabTok *t) {
+    size_t left_len = strlen(left);
+    size_t right_len = strlen(right);
+    if (left_len + right_len >= out_sz) cf_die((int)t->line, "fab: type name too long");
+    /* The right-hand string can be the type already in out. */
+    memmove(out + left_len, right, right_len + 1);
+    memcpy(out, left, left_len);
+}
+
 static void map_type(FabParser *p, char *out, size_t out_sz) {
+    FabTok *t = peek(p);
     if (at(p, FAB_STAR)) {
         advance(p);
         char inner[128];
         map_type(p, inner, sizeof(inner));
-        snprintf(out, out_sz, "%s * restrict", inner);
+        join_type(out, out_sz, inner, " * restrict", t);
         return;
     }
     if (at(p, FAB_LBRACK)) {
@@ -121,13 +131,9 @@ static void map_type(FabParser *p, char *out, size_t out_sz) {
         char inner[128];
         map_type(p, inner, sizeof(inner));
         expect(p, FAB_RBRACK, "']'");
-        if (strcmp(inner, "int64_t") == 0) snprintf(out, out_sz, "_fab_list_int64_t");
-        else if (strcmp(inner, "double") == 0) snprintf(out, out_sz, "_fab_list_double");
-        else if (strcmp(inner, "const char *") == 0) snprintf(out, out_sz, "_fab_list_cstr");
-        else snprintf(out, out_sz, "_fab_list_%s", inner);
+        join_type(out, out_sz, "_fab_list_", strcmp(inner, "const char *") == 0 ? "cstr" : inner, t);
         return;
     }
-    FabTok *t = peek(p);
     if (t->kind != FAB_IDENT) cf_die((int)t->line, "fab: expected type");
     advance(p);
     if (t->len == 6 && !memcmp(t->ptr, "Result", 6) && at(p, FAB_LBRACK)) {
@@ -168,15 +174,13 @@ static void map_type(FabParser *p, char *out, size_t out_sz) {
     else if (t->len == 3 && !memcmp(t->ptr, "f64", 3)) snprintf(out, out_sz, "double");
     else if (t->len == 4 && !memcmp(t->ptr, "bool", 4)) snprintf(out, out_sz, "bool");
     else if (t->len == 4 && !memcmp(t->ptr, "void", 4)) snprintf(out, out_sz, "void");
-    else snprintf(out, out_sz, "%.*s", (int)t->len, t->ptr);
+    else {
+        if (t->len >= out_sz) cf_die((int)t->line, "fab: type name too long");
+        cf_str_terminate(out, cf_str(t->ptr, t->len));
+    }
     if (at(p, FAB_QMARK)) {
         advance(p);
-        char opt[128];
-        if (strcmp(out, "int64_t") == 0) snprintf(opt, sizeof(opt), "_fab_opt_int64_t");
-        else if (strcmp(out, "double") == 0) snprintf(opt, sizeof(opt), "_fab_opt_double");
-        else if (strcmp(out, "const char *") == 0) snprintf(opt, sizeof(opt), "_fab_opt_cstr");
-        else snprintf(opt, sizeof(opt), "_fab_opt_%s", out);
-        snprintf(out, out_sz, "%s", opt);
+        join_type(out, out_sz, "_fab_opt_", strcmp(out, "const char *") == 0 ? "cstr" : out, t);
     }
 }
 
@@ -1389,7 +1393,7 @@ static void parse_top(FabParser *p) {
                 int fi = (sd && sd->nfields < 16) ? sd->nfields++ : -1;
                 if (fi >= 0) {
                     snprintf(sd->fnames[fi], 64, "%.*s", (int)fld->len, fld->ptr);
-                    snprintf(sd->ftypes[fi], 64, "%s", ftype);
+                    snprintf(sd->ftypes[fi], sizeof(sd->ftypes[fi]), "%s", ftype);
                 }
                 if (at(p, FAB_EQ)) {
                     advance(p);

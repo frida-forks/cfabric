@@ -2344,8 +2344,8 @@ static void emit_one_core_arm64(IPCore *core) {
                         if ((o2 - o1 == stride || o1 - o2 == stride) &&
                             (lo % stride) == 0 && lo >= -64 * stride && lo <= 63 * stride) {
                             bool fp_mk = (mk == MEM_F32 || mk == MEM_F64);
-                            uint32_t rt1 = fp_mk ? REG_FP_NUM(n->reg) : (uint32_t)n->reg;
-                            uint32_t rt2 = fp_mk ? REG_FP_NUM(n2->reg) : (uint32_t)n2->reg;
+                            uint32_t rt1 = fp_mk ? (uint32_t)REG_FP_NUM(n->reg) : (uint32_t)n->reg;
+                            uint32_t rt2 = fp_mk ? (uint32_t)REG_FP_NUM(n2->reg) : (uint32_t)n2->reg;
                             if (o2 < o1) { uint32_t t = rt1; rt1 = rt2; rt2 = t; }
                             if (rt1 != rt2) {
                                 uint32_t base = s_arm_frame_fold[i] ? 31u : load_int_op(n->in0, 8);
@@ -2421,8 +2421,8 @@ static void emit_one_core_arm64(IPCore *core) {
                             if (fp_mk) {
                                 bool sp1 = (g_cf.nodes[n->in2].reg == REG_SPILLED);
                                 bool sp2 = (g_cf.nodes[n2->in2].reg == REG_SPILLED);
-                                uint32_t raw1 = sp1 ? 0u : REG_FP_NUM(g_cf.nodes[n->in2].reg);
-                                uint32_t raw2 = sp2 ? 1u : REG_FP_NUM(g_cf.nodes[n2->in2].reg);
+                                uint32_t raw1 = sp1 ? 0u : (uint32_t)REG_FP_NUM(g_cf.nodes[n->in2].reg);
+                                uint32_t raw2 = sp2 ? 1u : (uint32_t)REG_FP_NUM(g_cf.nodes[n2->in2].reg);
                                 if ((sp1 && !sp2 && raw2 == 0u) || (sp2 && !sp1 && raw1 == 1u)) {
                                     ok_pair = false;
                                 } else {
