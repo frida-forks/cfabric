@@ -17,6 +17,7 @@
  * of the ELF entry point; the stub is what reaches the compiled code.
  * ============================================================================ */
 #include "cfabric_ir.h"
+#include "util.h"
 #include "xtensa_enc.h"
 
 #include <stdio.h>
@@ -190,31 +191,15 @@ void cf_bm_xtensa_write_elf(const char *out_path, const uint8_t *code, uint32_t 
     fwrite(&eh, 1, sizeof(eh), fp);
     fwrite(ph, sizeof(ph[0]), phnum, fp);
 
-    uint8_t zero[256];
-    memset(zero, 0, sizeof(zero));
-    uint32_t cur = (uint32_t)(sizeof(eh) + (size_t)phnum * sizeof(ph[0]));
-    while (cur < SEG_ROM_FILE) {
-        uint32_t chunk = (SEG_ROM_FILE - cur > sizeof(zero)) ? (uint32_t)sizeof(zero) : SEG_ROM_FILE - cur;
-        fwrite(zero, 1, chunk, fp);
-        cur += chunk;
-    }
+    cf_write_zeros(fp, SEG_ROM_FILE - (sizeof(eh) + phnum * sizeof(ph[0])));
     fwrite(rom, 1, sizeof(rom), fp);
-    cur += (uint32_t)sizeof(rom);
-    while (cur < SEG_CODE_FILE) {
-        uint32_t chunk = (SEG_CODE_FILE - cur > sizeof(zero)) ? (uint32_t)sizeof(zero) : SEG_CODE_FILE - cur;
-        fwrite(zero, 1, chunk, fp);
-        cur += chunk;
-    }
+    cf_write_zeros(fp, SEG_CODE_FILE - (SEG_ROM_FILE + sizeof(rom)));
     fwrite(entry, 1, sizeof(entry), fp);
     if (code_len) fwrite(code, 1, code_len, fp);
-    cur += code_sz;
 
     if (str_len) {
-        while (cur < SEG_STR_FILE) {
-            uint32_t chunk = (SEG_STR_FILE - cur > sizeof(zero)) ? (uint32_t)sizeof(zero) : SEG_STR_FILE - cur;
-            fwrite(zero, 1, chunk, fp);
-            cur += chunk;
-        }
+        uint32_t code_end = SEG_CODE_FILE + code_sz;
+        if (code_end < SEG_STR_FILE) cf_write_zeros(fp, SEG_STR_FILE - code_end);
         fwrite(str_pool, 1, str_len, fp);
     }
     fclose(fp);

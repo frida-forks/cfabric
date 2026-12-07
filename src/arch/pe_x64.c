@@ -9,6 +9,7 @@
  *     jmp qword ptr [rip + iat_slot]
  * ============================================================================ */
 #include "cfabric_ir.h"
+#include "util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -154,8 +155,7 @@ static FILE *open_output(const char *path) {
 
 static void write_padded(FILE *f, const uint8_t *data, uint32_t size) {
     if (size && fwrite(data, 1, size, f) != size) cf_die(0, "short write to Windows image");
-    uint32_t pad = align_up(size, PE_FILE_ALIGN) - size;
-    for (uint32_t i = 0; i < pad; i++) fputc(0, f);
+    cf_write_zeros(f, align_up(size, PE_FILE_ALIGN) - size);
 }
 
 static int win_import_sort(const void *ap, const void *bp) {

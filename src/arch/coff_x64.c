@@ -8,6 +8,7 @@
  * Cross-TU linking is left to lld-link/clang, which supplies the UCRT.
  * ============================================================================ */
 #include "cfabric_ir.h"
+#include "util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -329,11 +330,11 @@ int cf_coff_x64_write(const char *path) {
         if (fwrite(sh, 1, sizeof(sh), f) != sizeof(sh)) cf_die(0, "short write to '%s'", path);
     }
     if (text_size && fwrite(text, 1, text_size, f) != text_size) cf_die(0, "short write to '%s'", path);
-    for (uint32_t i = text_size; i < text_pad; i++) fputc(0, f);
+    cf_write_zeros(f, text_pad - text_size);
     if (rdata_size && fwrite(rdata, 1, rdata_size, f) != rdata_size) cf_die(0, "short write to '%s'", path);
-    for (uint32_t i = rdata_size; i < rdata_pad; i++) fputc(0, f);
+    cf_write_zeros(f, rdata_pad - rdata_size);
     if (data_size && fwrite(data, 1, data_size, f) != data_size) cf_die(0, "short write to '%s'", path);
-    for (uint32_t i = data_size; i < data_pad; i++) fputc(0, f);
+    cf_write_zeros(f, data_pad - data_size);
 
     for (uint32_t i = 0; i < text_reloc_count; i++) {
         uint8_t r[10];
@@ -356,7 +357,8 @@ int cf_coff_x64_write(const char *path) {
 
     /* Symbol table.  Section symbols first, each followed by one aux record. */
     long pos = ftell(f);
-    while (pos >= 0 && (uint32_t)pos < symbol_off) { fputc(0, f); pos++; }
+    if (pos >= 0 && (uint64_t)pos < symbol_off)
+        cf_write_zeros(f, symbol_off - (uint64_t)pos);
     if (symbol_entries && fwrite(symbuf, 18, symbol_entries, f) != symbol_entries)
         cf_die(0, "short write to '%s'", path);
 

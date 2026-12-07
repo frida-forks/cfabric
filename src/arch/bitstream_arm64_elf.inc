@@ -199,15 +199,6 @@ static void elf_finish_symbols(ArmElfObject *obj) {
     }
 }
 
-static void elf_pad(FILE *out, uint64_t size) {
-    static const char zero[256];
-    while (size) {
-        size_t part = size < sizeof(zero) ? (size_t)size : sizeof(zero);
-        fwrite(zero, part, 1, out);
-        size -= part;
-    }
-}
-
 static uint8_t g_elf_osabi = ELFOSABI_NONE;
 
 static bool elf_write(FILE *out, ArmElfObject *obj) {
@@ -232,11 +223,11 @@ static bool elf_write(FILE *out, ArmElfObject *obj) {
         const ArmElfSection *section = &obj->sections[i];
         const Elf64_Shdr *sh = &section->header;
         if (sh->sh_type == SHT_NOBITS) continue;
-        elf_pad(out, sh->sh_offset - offset);
+        cf_write_zeros(out, sh->sh_offset - offset);
         if (sh->sh_size) fwrite(section->data, 1, sh->sh_size, out);
         offset = sh->sh_offset + sh->sh_size;
     }
-    elf_pad(out, header.e_shoff - offset);
+    cf_write_zeros(out, header.e_shoff - offset);
     for (unsigned i = 0; i < E_COUNT; i++)
         fwrite(&obj->sections[i].header, sizeof(Elf64_Shdr), 1, out);
     return !ferror(out);

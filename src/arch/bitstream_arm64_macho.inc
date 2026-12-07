@@ -240,15 +240,6 @@ static uint32_t macho_min_version(void) {
     return (version / 10000u << 16) | (version / 100u % 100u << 8) | (version % 100u);
 }
 
-static void macho_pad(FILE *out, uint32_t count) {
-    static const char zero[256];
-    while (count) {
-        uint32_t chunk = count < sizeof(zero) ? count : sizeof(zero);
-        fwrite(zero, 1, chunk, out);
-        count -= chunk;
-    }
-}
-
 typedef struct {
     uint32_t id;
     const char *name;
@@ -341,11 +332,11 @@ static bool macho_write(FILE *out, MachObject *obj) {
     for (unsigned i = 0; i < M_SECTION_COUNT; i++) {
         MachSection *section = &obj->sections[i];
         if (section->header.flags == S_ZEROFILL) continue;
-        macho_pad(out, section->header.offset - offset);
+        cf_write_zeros(out, section->header.offset - offset);
         if (section->header.size) fwrite(section->contents, 1, section->header.size, out);
         offset = section->header.offset + (uint32_t)section->header.size;
     }
-    macho_pad(out, reloc_start - offset);
+    cf_write_zeros(out, reloc_start - offset);
     for (unsigned i = 0; i < M_SECTION_COUNT; i++) {
         MachSection *section = &obj->sections[i];
         uint32_t count = section->header.nreloc;

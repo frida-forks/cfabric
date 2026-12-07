@@ -11,6 +11,7 @@
  *      calls kmain() at 0x00100200 + entry_off, then powers off QEMU.
  * ============================================================================ */
 #include "cfabric_ir.h"
+#include "util.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -158,7 +159,8 @@ void cf_bm_x64_write_elf(const char *out_path, const uint8_t *code, uint32_t cod
     /* Assemble minimal 2-segment Multiboot1 ELF32 file */
     uint32_t seg0_off = 0x1000u; /* file offset of stub+code */
     uint32_t seg0_sz  = (uint32_t)sizeof(stub) + code_len;
-    uint32_t seg1_off = (seg0_off + seg0_sz + 15u) & ~15u;
+    uint32_t seg0_end = seg0_off + seg0_sz;
+    uint32_t seg1_off = (seg0_end + 15u) & ~15u;
     uint32_t seg1_sz  = (str_len > 0) ? str_len : 1u;
 
     Elf32Ehdr eh;
@@ -204,26 +206,13 @@ void cf_bm_x64_write_elf(const char *out_path, const uint8_t *code, uint32_t cod
     fwrite(&eh, 1, sizeof(eh), fp);
     fwrite(ph, 1, sizeof(ph), fp);
 
-    /* Pad to seg0_off */
-    uint32_t cur = (uint32_t)(sizeof(eh) + sizeof(ph));
-    uint8_t zero[256];
-    memset(zero, 0, sizeof(zero));
-    while (cur < seg0_off) {
-        uint32_t chunk = (seg0_off - cur > sizeof(zero)) ? (uint32_t)sizeof(zero) : (seg0_off - cur);
-        fwrite(zero, 1, chunk, fp);
-        cur += chunk;
-    }
+    cf_write_zeros(fp, seg0_off - sizeof(eh) - sizeof(ph));
 
     fwrite(stub, 1, sizeof(stub), fp);
     fwrite(code, 1, code_len, fp);
-    cur += seg0_sz;
-
-    while (cur < seg1_off) {
-        fwrite(zero, 1, 1, fp);
-        cur++;
-    }
+    if (seg0_end < seg1_off) cf_write_zeros(fp, seg1_off - seg0_end);
     if (str_len > 0) fwrite(str_pool, 1, str_len, fp);
-    else             fwrite(zero, 1, 1, fp);
+    else             cf_write_zeros(fp, 1);
 
     fclose(fp);
 }

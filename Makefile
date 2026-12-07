@@ -31,7 +31,7 @@ FRONTEND_SRCS := src/frontend/frontend.c \
                  $(foreach lang,$(sort $(FRONTENDS)),$(wildcard src/frontend/$(lang)/*.c)) \
                  $(if $(filter 1,$(LEGACY_MICRO)),$(wildcard src/micro/micro_*.c))
 
-CORE_SRCS := src/runtime.c src/link_api.c src/pkgconfig/pkgconfig.c $(FRONTEND_SRCS) \
+CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $(FRONTEND_SRCS) \
              src/ir/builder.c src/ir/codegen.c src/ir/types.c \
              src/ir/opt.c \
              src/ir/pnr.c \
