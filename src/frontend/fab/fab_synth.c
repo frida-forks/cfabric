@@ -520,171 +520,149 @@ static FabValue emit_expr(FabParser *p, const char *it_name) {
     return result;
 }
 
-static void emit_pipeline_or_expr(FabParser *p, const char *ret_target) {
-    /* Check for range `start..end | ...` */
-    uint32_t save = p->pos;
-    FabParser tmp = *p;
-    tmp.buf = NULL; tmp.len = 0; tmp.cap = 0;
-    FabValue source = emit_expr(&tmp, NULL);
-    if (at(&tmp, FAB_DOTDOT)) {
-        p->pos = tmp.pos + 1; /* skip '..' */
-        char start_expr[256], end_expr[256];
-        snprintf(start_expr, sizeof(start_expr), "%s", tmp.buf ? tmp.buf : "0");
-        free(tmp.buf);
+static uint32_t pipeline_start(FabParser *p, bool *in_indent) {
+    uint32_t pos = p->pos;
+    while (pos < p->count) {
+        FabTokKind kind = p->toks[pos].kind;
+        if (kind != FAB_NEWLINE && kind != FAB_INDENT) break;
+        if (kind == FAB_INDENT) *in_indent = true;
+        pos++;
+    }
+    return pos;
+}
 
-        FabParser tmp2 = *p;
-        tmp2.buf = NULL; tmp2.len = 0; tmp2.cap = 0;
-        emit_expr(&tmp2, NULL);
-        p->pos = tmp2.pos;
-        snprintf(end_expr, sizeof(end_expr), "%s", tmp2.buf ? tmp2.buf : "0");
-        free(tmp2.buf);
+static void take_pipeline_expr(FabParser *p, size_t start, char *out, size_t cap) {
+    CfStr text = start < p->len ? cf_str(p->buf + start, p->len - start) : CF_STR_LIT("0");
+    cf_str_terminate(out, cf_str_clip(text, cap - 1));
+    p->len = start;
+    p->buf[start] = '\0';
+}
 
-        int id = p->tmp_id++;
-        char acc[32], iv[32];
-        snprintf(acc, sizeof(acc), "_fab_acc_%d", id);
+static bool emit_stack_stage(FabParser *p, const char *receiver, const char *item) {
+    const char *callee = stack_method(peek(p));
+    if (!callee) return false;
+    bool push = at_ident(p, "push");
+    advance(p);
+    if (push) {
+        expect(p, FAB_LPAREN, "'(' after push");
+        sb_printf(p, "%s(&(%s), ", callee, receiver);
+        emit_expr(p, item);
+        expect(p, FAB_RPAREN, "')'");
+        sb_append(p, ");\n", 3);
+    } else {
+        if (at(p, FAB_LPAREN)) { advance(p); expect(p, FAB_RPAREN, "')'"); }
+        sb_printf(p, "%s(&(%s));\n", callee, receiver);
+    }
+    return true;
+}
+
+static void emit_loop_pipeline(FabParser *p, const char *input, const char *range_end,
+                               const char *source_type, bool in_indent, bool returns) {
+    int id = p->tmp_id++;
+    char acc[32], iv[32], mapped[32];
+    snprintf(acc, sizeof(acc), "_fab_acc_%d", id);
+    sb_printf(p, "int64_t %s = 0;\n", acc);
+
+    const char *saved_it_type = p->it_type;
+    int record = -1;
+    if (range_end) {
         snprintf(iv, sizeof(iv), "_fab_i_%d", id);
+        sb_printf(p, "for (int64_t %s = (%s); %s < (%s); %s++) {\n", iv, input, iv, range_end, iv);
+    } else {
+        char idx[32];
+        snprintf(idx, sizeof(idx), "_fab_idx_%d", id);
+        snprintf(iv, sizeof(iv), "_fab_it_%d", id);
+        if (!strncmp(source_type, "_fab_list_", 10)) record = find_struct(p, source_type + 10);
+        p->it_type = record >= 0 ? p->structs[record].name : "int64_t";
+        sb_printf(p, "for (int64_t %s = 0; %s < (%s).len; %s++) {\n", idx, idx, input, idx);
+        sb_printf(p, "%s %s = (%s).data[%s];\n", p->it_type, iv, input, idx);
+    }
 
-        sb_printf(p, "int64_t %s = 0;\n", acc);
-        sb_printf(p, "for (int64_t %s = (%s); %s < (%s); %s++) {\n", iv, start_expr, iv, end_expr, iv);
-        int close_braces = 1;
-        bool in_indent = false;
-        while (at(p, FAB_NEWLINE) || at(p, FAB_INDENT)) {
-            if (at(p, FAB_INDENT)) in_indent = true;
+    const char *item = iv;
+    int close_braces = 1;
+    while (at(p, FAB_PIPE)) {
+        advance(p);
+        if (at_ident(p, "keep")) {
             advance(p);
-        }
-        while (at(p, FAB_PIPE)) {
+            if (at_ident(p, "where")) advance(p);
+            sb_append(p, "if (", 4);
+            emit_expr(p, item);
+            sb_append(p, ") {\n", 4);
+            close_braces++;
+        } else if (at_ident(p, "sum")) {
+            if (record >= 0)
+                cf_die((int)peek(p)->line, "fab: map struct values to integers before 'sum'");
             advance(p);
-            if (at_ident(p, "keep")) {
-                advance(p);
-                if (at_ident(p, "where")) advance(p);
-                sb_printf(p, "if (");
-                emit_expr(p, iv);
-                sb_printf(p, ") {\n");
-                close_braces++;
-            } else if (at_ident(p, "sum")) {
-                advance(p);
-                sb_printf(p, "%s += %s;\n", acc, iv);
+            sb_printf(p, "%s += %s;\n", acc, item);
+        } else if (range_end) {
+            cf_die((int)peek(p)->line, "fab: unknown pipeline stage");
+        } else if (at_ident(p, "map")) {
+            advance(p);
+            expect(p, FAB_LPAREN, "'(' after map");
+            if (record >= 0) {
+                snprintf(mapped, sizeof(mapped), "_fab_mapped_%d", id);
+                sb_printf(p, "int64_t %s = (", mapped);
             } else {
-                cf_die((int)peek(p)->line, "fab: unknown pipeline stage");
+                sb_printf(p, "%s = (", item);
             }
-            while (at(p, FAB_NEWLINE)) advance(p);
+            emit_expr(p, item);
+            expect(p, FAB_RPAREN, "')'");
+            sb_append(p, ");\n", 3);
+            if (record >= 0) {
+                item = mapped;
+                p->it_type = "int64_t";
+                record = -1;
+            }
+        } else if (at_ident(p, "count")) {
+            advance(p);
+            sb_printf(p, "%s += 1;\n", acc);
+        } else if (!emit_stack_stage(p, input, item)) {
+            cf_die((int)peek(p)->line, "fab: unknown pipeline stage");
         }
-        if (in_indent && at(p, FAB_DEDENT)) advance(p);
-        for (int b = 0; b < close_braces; b++) sb_append(p, "}\n", 2);
-        if (ret_target) sb_printf(p, "%s %s;\n", ret_target, acc);
+        while (at(p, FAB_NEWLINE)) advance(p);
+    }
+    if (in_indent && at(p, FAB_DEDENT)) advance(p);
+    p->it_type = saved_it_type;
+    for (int b = 0; b < close_braces; b++) sb_append(p, "}\n", 2);
+    if (returns) sb_printf(p, "return %s;\n", acc);
+}
+
+static void emit_pipeline_or_expr(FabParser *p, bool returns) {
+    size_t start = p->len;
+    FabValue source = emit_expr(p, NULL);
+    if (at(p, FAB_DOTDOT)) {
+        advance(p);
+        char begin[256], end[256];
+        take_pipeline_expr(p, start, begin, sizeof(begin));
+        emit_expr(p, NULL);
+        take_pipeline_expr(p, start, end, sizeof(end));
+        bool in_indent = false;
+        p->pos = pipeline_start(p, &in_indent);
+        emit_loop_pipeline(p, begin, end, source.type, in_indent, returns);
         return;
     }
-    uint32_t pipe_scan = tmp.pos;
-    bool in_indent = false;
-    while (pipe_scan < tmp.count &&
-           (tmp.toks[pipe_scan].kind == FAB_NEWLINE || tmp.toks[pipe_scan].kind == FAB_INDENT)) {
-        if (tmp.toks[pipe_scan].kind == FAB_INDENT) in_indent = true;
-        pipe_scan++;
-    }
-    if (pipe_scan < tmp.count && tmp.toks[pipe_scan].kind == FAB_PIPE && tmp.buf && tmp.buf[0]) {
-        p->pos = pipe_scan;
-        char list_expr[256];
-        snprintf(list_expr, sizeof(list_expr), "%s", tmp.buf);
-        free(tmp.buf);
 
-        uint32_t st_pos = p->pos + 1;
-        if (st_pos < p->count && stack_method(&p->toks[st_pos])) {
+    bool in_indent = false;
+    uint32_t pipe = pipeline_start(p, &in_indent);
+    if (p->len > start && pipe < p->count && p->toks[pipe].kind == FAB_PIPE) {
+        p->pos = pipe;
+        char input[256];
+        take_pipeline_expr(p, start, input, sizeof(input));
+        if (pipe + 1 < p->count && stack_method(&p->toks[pipe + 1])) {
             while (at(p, FAB_PIPE)) {
                 advance(p);
-                if (at_ident(p, "push")) {
-                    advance(p);
-                    expect(p, FAB_LPAREN, "'(' after push");
-                    sb_printf(p, "_fab_spush(&(%s), ", list_expr);
-                    emit_expr(p, NULL);
-                    expect(p, FAB_RPAREN, "')'");
-                    sb_append(p, ");\n", 3);
-                } else if (at_ident(p, "swap") || at_ident(p, "dup") || at_ident(p, "drop")) {
-                    FabTok *sop = advance(p);
-                    if (at(p, FAB_LPAREN)) { advance(p); expect(p, FAB_RPAREN, "')'"); }
-                    sb_printf(p, "_fab_s%.*s(&(%s));\n", (int)sop->len, sop->ptr, list_expr);
-                } else {
+                if (!emit_stack_stage(p, input, NULL))
                     cf_die((int)peek(p)->line, "fab: unknown stack stage");
-                }
                 while (at(p, FAB_NEWLINE)) advance(p);
             }
             if (in_indent && at(p, FAB_DEDENT)) advance(p);
-            return;
+        } else {
+            emit_loop_pipeline(p, input, NULL, source.type, in_indent, returns);
         }
-
-        int id = p->tmp_id++;
-        char acc[32], idx[32], iv[32], mapped[32];
-        snprintf(acc, sizeof(acc), "_fab_acc_%d", id);
-        snprintf(idx, sizeof(idx), "_fab_idx_%d", id);
-        snprintf(iv, sizeof(iv), "_fab_it_%d", id);
-
-        const char *saved_it_type = p->it_type;
-        int record = !strncmp(source.type, "_fab_list_", 10) ? find_struct(p, source.type + 10) : -1;
-        p->it_type = record >= 0 ? p->structs[record].name : "int64_t";
-        const char *item = iv;
-        sb_printf(p, "int64_t %s = 0;\n", acc);
-        sb_printf(p, "for (int64_t %s = 0; %s < (%s).len; %s++) {\n", idx, idx, list_expr, idx);
-        sb_printf(p, "%s %s = (%s).data[%s];\n", p->it_type, item, list_expr, idx);
-        int close_braces = 1;
-        while (at(p, FAB_PIPE)) {
-            advance(p);
-            if (at_ident(p, "keep")) {
-                advance(p);
-                if (at_ident(p, "where")) advance(p);
-                sb_printf(p, "if (");
-                emit_expr(p, item);
-                sb_printf(p, ") {\n");
-                close_braces++;
-            } else if (at_ident(p, "map")) {
-                advance(p);
-                expect(p, FAB_LPAREN, "'(' after map");
-                if (record >= 0) {
-                    snprintf(mapped, sizeof(mapped), "_fab_mapped_%d", id);
-                    sb_printf(p, "int64_t %s = (", mapped);
-                } else {
-                    sb_printf(p, "%s = (", item);
-                }
-                emit_expr(p, item);
-                expect(p, FAB_RPAREN, "')'");
-                sb_append(p, ");\n", 3);
-                if (record >= 0) {
-                    item = mapped;
-                    p->it_type = "int64_t";
-                    record = -1;
-                }
-            } else if (at_ident(p, "sum")) {
-                if (record >= 0)
-                    cf_die((int)peek(p)->line, "fab: map struct values to integers before 'sum'");
-                advance(p);
-                sb_printf(p, "%s += %s;\n", acc, item);
-            } else if (at_ident(p, "count")) {
-                advance(p);
-                sb_printf(p, "%s += 1;\n", acc);
-            } else if (at_ident(p, "push")) {
-                advance(p);
-                expect(p, FAB_LPAREN, "'(' after push");
-                sb_printf(p, "_fab_spush(&(%s), ", list_expr);
-                emit_expr(p, item);
-                expect(p, FAB_RPAREN, "')'");
-                sb_append(p, ");\n", 3);
-            } else if (at_ident(p, "swap") || at_ident(p, "dup") || at_ident(p, "drop")) {
-                FabTok *sop = advance(p);
-                if (at(p, FAB_LPAREN)) { advance(p); expect(p, FAB_RPAREN, "')'"); }
-                sb_printf(p, "_fab_s%.*s(&(%s));\n", (int)sop->len, sop->ptr, list_expr);
-            } else {
-                cf_die((int)peek(p)->line, "fab: unknown pipeline stage");
-            }
-            while (at(p, FAB_NEWLINE)) advance(p);
-        }
-        if (in_indent && at(p, FAB_DEDENT)) advance(p);
-        p->it_type = saved_it_type;
-        for (int b = 0; b < close_braces; b++) sb_append(p, "}\n", 2);
-        if (ret_target) sb_printf(p, "%s %s;\n", ret_target, acc);
         return;
     }
-    free(tmp.buf);
-    p->pos = save;
-    if (ret_target) sb_printf(p, "%s ", ret_target);
-    emit_expr(p, NULL);
+
+    if (returns) sb_insert(p, start, "return ");
     sb_append(p, ";\n", 2);
 }
 
@@ -709,7 +687,7 @@ static void parse_block(FabParser *p) {
         if (at_ident(p, "return")) {
             advance(p);
             for (int di = ndefer - 1; di >= 0; di--) sb_append(p, defers[di], strlen(defers[di]));
-            emit_pipeline_or_expr(p, "return");
+            emit_pipeline_or_expr(p, true);
         } else if (at_ident(p, "break")) {
             advance(p);
             sb_append(p, "break;\n", 7);
@@ -855,9 +833,9 @@ static void parse_block(FabParser *p) {
                     parse_block(p);
                 } else if (at_ident(p, "return")) {
                     advance(p);
-                    emit_pipeline_or_expr(p, "return");
+                    emit_pipeline_or_expr(p, true);
             } else {
-                    emit_pipeline_or_expr(p, NULL);
+                    emit_pipeline_or_expr(p, false);
                 }
                 if (guarded) sb_append(p, "}\n", 2);
                 sb_append(p, "}\n", 2);
@@ -1036,7 +1014,7 @@ static void parse_block(FabParser *p) {
                 expect(p, FAB_RPAREN, "')'");
                 while (at(p, FAB_NEWLINE)) advance(p);
             } else {
-                emit_pipeline_or_expr(p, NULL);
+                emit_pipeline_or_expr(p, false);
             }
         } else if (p->pos + 1 < p->count && p->toks[p->pos + 1].kind == FAB_COLONEQ) {
             FabTok *name = advance(p);
@@ -1046,7 +1024,7 @@ static void parse_block(FabParser *p) {
             emit_expr(p, NULL);
             sb_append(p, ";\n", 2);
         } else {
-            emit_pipeline_or_expr(p, NULL);
+            emit_pipeline_or_expr(p, false);
         }
         while (at(p, FAB_NEWLINE)) advance(p);
     }
@@ -1243,7 +1221,7 @@ static void parse_function(FabParser *p, FabFnDef *fn, bool declaration, bool is
             while (at(p, FAB_NEWLINE)) advance(p);
             bool indented = at(p, FAB_INDENT);
             if (indented) advance(p);
-            emit_pipeline_or_expr(p, strcmp(result, "void") == 0 ? NULL : "return");
+            emit_pipeline_or_expr(p, strcmp(result, "void") != 0);
             if (indented) {
                 while (at(p, FAB_NEWLINE)) advance(p);
                 expect(p, FAB_DEDENT, "end of expression body");
