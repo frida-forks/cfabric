@@ -677,12 +677,12 @@ static int overflow_write_extern(void) {
     return id;
 }
 
-static void emit_overflow_trap(void) {
+static void emit_trap(const char *what) {
     if (!(g_cf.cli_flags & (CLI_BARE_METAL | CLI_VERILOG))) {
         char msg[160];
         int n = snprintf(msg, sizeof msg,
-                         "cfabric: signed integer overflow in %s at line %u\n",
-                         s_cur_core->name, (unsigned)cur_line());
+                         "cfabric: %s in %s at line %u\n",
+                         what, s_cur_core->name, (unsigned)cur_line());
         if (n > 0 && (size_t)n < sizeof msg) {
             uint32_t off = cf_store_literal(msg, (size_t)n);
             int eid = overflow_write_extern();
@@ -702,12 +702,12 @@ static void emit_overflow_trap(void) {
 
 /* Branch over a trap when ovf is zero.  The condition is consumed here, so the
  * caller may keep using values defined before the split after the join label. */
-static void emit_overflow_guard(uint16_t ovf) {
+static void emit_trap_guard(uint16_t ovf, const char *what) {
     uint32_t lbl_ok = alloc_label();
     flush_dirty_flops();
     emit_node(OP_BRZ, 0, 0, ovf, WIRE_NONE, WIRE_NONE, (int32_t)lbl_ok);
     flush_and_invalidate_flops();
-    emit_overflow_trap();
+    emit_trap(what);
     emit_label(lbl_ok);
 }
 
@@ -743,7 +743,7 @@ static void emit_overflow_check(uint8_t nop, uint16_t a, uint16_t b, uint16_t w,
         uint16_t minv = emit_const_int((int64_t)((uint64_t)1 << 63));
         ovf = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, a, minv, WIRE_NONE, 0);
     }
-    emit_overflow_guard(ovf);
+    emit_trap_guard(ovf, "signed integer overflow");
 }
 
 /* INT_MIN / -1 (and INT_MIN % -1) is the one signed division overflow.  It has
@@ -760,7 +760,28 @@ static void emit_div_overflow_check(uint16_t a, uint16_t b, CType ct) {
     uint16_t is_min  = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, a,
                                  emit_const_int(minv), WIRE_NONE, 0);
     uint16_t ovf     = emit_node(OP_AND, FLAG_PURE, 0, is_neg1, is_min, WIRE_NONE, 0);
-    emit_overflow_guard(ovf);
+    emit_trap_guard(ovf, "signed integer overflow");
+}
+
+/* Division or remainder by zero is undefined for both signedness classes, and
+ * ARM64's sdiv/udiv silently return 0 instead of faulting like x86-64. */
+static void emit_div_zero_check(uint16_t b) {
+    if (!(g_cf.cli_flags & CLI_OVERFLOW)) return;
+    uint16_t is_zero = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, b,
+                                 emit_const_int(0), WIRE_NONE, 0);
+    emit_trap_guard(is_zero, "division by zero");
+}
+
+/* Shifting by a negative count or by the operand width (or more) is undefined.
+ * A single unsigned compare catches both: a negative count is a huge unsigned
+ * value.  The width follows the promoted left operand, not the value. */
+static void emit_shift_check(uint16_t count, CType ct) {
+    if (!(g_cf.cli_flags & CLI_OVERFLOW)) return;
+    if (ct.ptr_depth > 0 || ct.is_array || ty_is_float(ct)) return;
+    int64_t width = (ct.base == TY_I32 || ct.base == TY_U32) ? 32 : 64;
+    uint16_t bad = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HS, count,
+                             emit_const_int(width), WIRE_NONE, 0);
+    emit_trap_guard(bad, "shift count out of range");
 }
 
 static CType usual_arith_type(CType a, CType b) {
@@ -2867,6 +2888,9 @@ static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
     default: cf_die((int)cur_line(), "invalid binary operator");
     }
     if (nop == OP_SDIV || nop == OP_SMOD) emit_div_overflow_check(lw, rw, ct);
+    if (nop == OP_SDIV || nop == OP_SMOD || nop == OP_UDIV || nop == OP_UMOD)
+        emit_div_zero_check(rw);
+    if (nop == OP_SHL || nop == OP_ASR || nop == OP_LSR) emit_shift_check(rw, ct);
     uint16_t w = emit_node(nop, FLAG_PURE, 0, lw, rw, WIRE_NONE, 0);
     emit_overflow_check(nop, lw, rw, w, ct);
     if (ct.base == TY_U32 && (nop == OP_ADD || nop == OP_SUB || nop == OP_MUL || nop == OP_SHL)) {

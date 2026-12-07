@@ -252,10 +252,12 @@ arch -x86_64 ./cfabric-x64 --stats examples/sudoku_dlx.c
 
 `--overflow-checks` traps signed 32/64-bit `+`, `-`, `*`, `/`, `%`, `-x`,
 `++`/`--` and `+=`-style compound assignment when the result does not fit, and
-leaves unsigned wraparound alone. It is supported on ARM64, x86-64, RV64 and
+leaves unsigned wraparound alone. It also traps division/remainder by zero and
+shift counts that are negative or at least the operand width (both are
+undefined for every signedness). It is supported on ARM64, x86-64, RV64 and
 wasm; the trap is a breakpoint (`unreachable` on wasm), so no runtime library is
 needed. On hosted targets the trap first writes
-`cfabric: signed integer overflow in <function> at line <n>` to stderr.
+`cfabric: <reason> in <function> at line <n>` to stderr.
 
 See [`docs/heatmap-profiling.md`](docs/heatmap-profiling.md) for the full guide to `--heatmap`, ARM64 PGO (`--profile-gen` / `--profile-use`), `CritCost`, `RegPressure`, and thermal circuit SVG generation.
 
