@@ -338,6 +338,39 @@ def test_source(compiler, disabled):
     print("checked C source: native, diagnostics and RTL passed at -O2 and -O0")
 
 
+def test_source_borrows(compiler):
+    source = """\
+long long shared(_Bool early, long long x) {
+    long long value;
+    {
+        const long long *p = &x;
+        const long long *alias = p;
+        if (early) return *alias;
+        value = *alias;
+    }
+    x = 7;
+    return value;
+}
+"""
+    invalid = source.replace("value = *alias;", "x = 7; value = *alias;")
+    for mode in ("-O0", "-O2"):
+        result = run(compiler, "--checked", mode, "--emit-only", "-e", invalid, check=False)
+        assert result.returncode == 1 and "access conflicts with an active loan 'x'" in result.stderr, result
+        assert "borrow starts at line 4" in result.stderr, result
+        if hosted_arm64():
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path, obj, harness = (root / name for name in ("shared.c", "shared.o", "main.c"))
+                path.write_text(source)
+                harness.write_text(
+                    "long long shared(_Bool, long long);\n"
+                    "int main(void) { return shared(1, 21) != 21 || shared(0, 42) != 42; }\n"
+                )
+                run(compiler, "--checked", mode, "-c", "-o", obj, path)
+                run(os.environ.get("CC", "cc"), harness, obj, "-o", root / "shared")
+                run(root / "shared")
+
+
 def measure(binary, move_baseline=None, cleanup_fixture=None):
     if cleanup_fixture:
         cases = (("before, scalar", move_baseline, ("--move-copy",)),
@@ -440,6 +473,8 @@ def main():
         test_cleanup(args.cleanup_fixture.resolve())
     if args.compiler and not args.bench:
         test_source(args.compiler.resolve(), args.disabled)
+        if not args.disabled:
+            test_source_borrows(args.compiler.resolve())
 
 
 if __name__ == "__main__":

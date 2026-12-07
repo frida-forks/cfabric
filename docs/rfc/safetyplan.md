@@ -113,6 +113,12 @@ types. Signed decimal literals within the signed 64-bit range can use
 `L` or `LL` suffixes. The adapter reports unsupported source and
 uninitialized reads using the C lexer's source line mapping.
 
+On hosted ARM64, a declaration such as `const long long *p = &x;`
+borrows a local for the declaration's enclosing block. A second shared
+binding can copy that reference, and `*p` reads the borrowed value.
+The adapter ends loans on block exits and after evaluating return
+expressions. Borrow bindings have an initializer and cannot be reassigned.
+
 The checked CLI entry points in this slice are native `--emit-only`,
 hosted ARM64 `-c`, and `--verilog`. Use `-O0` to disable optimization
 while still requiring verification. Build with `CHECKED_C=0` to omit
