@@ -15,9 +15,9 @@ Covered here:
   T5  `--timing=<ns>` scales the Fmax estimate
   T6  critical-path attribution sums to Long and names the dominant family
   T7  Work bounds Long and ILP = Work / Long (a serial chain exposes ILP ~ 1)
+  T8  Hot (with --heatmap) is the deepest path through loop-resident nodes
 """
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -25,39 +25,53 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CF = os.path.join(ROOT, "cfabric")
 
-ROW = re.compile(
-    r"^(?P<core>\S.*?)\s*\|\s*(?P<nodes>\d+)\s*\|\s*(?P<long>\d+)\s*\|"
-    r"\s*(?P<short>\d+|-)\s*\|\s*(?P<fmax>\S+)\s*\|")
-
-
 def run(args):
     return subprocess.run([CF] + args, capture_output=True, text=True, timeout=300)
 
 
 def parse_timing(stderr):
-    """-> {core: {"nodes", "long", "short", "fmax"}} from the --timing table."""
+    """-> {core: {nodes, long, short, fmax, attrib, work, ilp, hot}}.
+
+    Scoped to the --timing table: a run that also passes --heatmap prints a
+    second, similarly shaped table first.
+    """
     rows = {}
+    in_tbl = False
     for line in stderr.splitlines():
-        m = ROW.match(line)
-        if not m:
+        if line.startswith("IP Core") and "Fmax" in line:
+            in_tbl = True
+            continue
+        if not in_tbl:
+            continue
+        if line.startswith("---"):
+            continue
+        if not line.strip() or line.startswith("["):
+            in_tbl = False
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 6:
             continue
         attrib = {}
-        parts = [p.strip() for p in line.split("|")]
         if len(parts) >= 7 and parts[6] != "-":
             for tok in parts[6].split():
                 fam, _, val = tok.partition("=")
-                attrib[fam] = int(val)
-        work = int(parts[7]) if len(parts) >= 8 else None
-        ilp = float(parts[8]) if len(parts) >= 9 and parts[8] != "-" else None
-        rows[m.group("core").strip()] = {
-            "nodes": int(m.group("nodes")),
-            "long": int(m.group("long")),
-            "short": None if m.group("short") == "-" else int(m.group("short")),
-            "fmax": None if m.group("fmax") == "-" else float(m.group("fmax")),
-            "attrib": attrib,
-            "work": work,
-            "ilp": ilp,
-        }
+                if fam and val.isdigit():
+                    attrib[fam] = int(val)
+        try:
+            rows[parts[0]] = {
+                "nodes": int(parts[1]),
+                "long": int(parts[2]),
+                "short": None if parts[3] == "-" else int(parts[3]),
+                "fmax": None if parts[4] == "-" else float(parts[4]),
+                "attrib": attrib,
+                "work": int(parts[7]) if len(parts) >= 8 else None,
+                "ilp": (float(parts[8]) if len(parts) >= 9 and parts[8] != "-"
+                        else None),
+                "hot": (int(parts[9]) if len(parts) >= 10 and parts[9] != "-"
+                        else None),
+            }
+        except ValueError:
+            pass
     return rows
 
 
@@ -146,6 +160,23 @@ long long acc(long long n) {
     assert rows["acc"]["short"] <= rows["acc"]["long"], rows
 
 
+def test_hot_path():
+    source = """
+long long loop(long long n) {
+    long long s = 0;
+    while (n > 0) { s += n * 3; n--; }
+    return s;
+}
+"""
+    # Without --heatmap there is no heat to filter on.
+    assert timing_of(source)["loop"]["hot"] is None
+    r = run(["--timing", "--heatmap", "--emit-only", "-e", source])
+    assert r.returncode == 0, r
+    row = parse_timing(r.stderr)["loop"]
+    # The loop body is hot (heat >= 10), so Hot is a real path depth.
+    assert row["hot"] is not None and row["hot"] <= row["long"], row
+
+
 def test_determinism():
     path = os.path.join(ROOT, "tests", "programs", "14_core_bricks_opt.c")
     a = run(["--timing", "--emit-only", path])
@@ -179,7 +210,7 @@ def main():
         return 2
     failures = 0
     for fn in (test_invariants, test_shape, test_attribution,
-               test_loop_carried_short_path, test_determinism,
+               test_loop_carried_short_path, test_hot_path, test_determinism,
                test_netlist_annotations, test_unit_scaling):
         try:
             fn()

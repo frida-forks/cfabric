@@ -55,12 +55,22 @@ All notable changes to CFabric are recorded here. The format follows
   critical path to an op family (`fpdiv`/`div`/`call`/`mem`/`mul`/`alu`/`spill`,
   summing to `Long`), so a deep path names its cause instead of just its depth;
   `Work` (total latency) and `ILP` (`Work / Long`, ~1 = latency-bound, high =
-  throughput-bound) complete the structural picture.
+  throughput-bound) complete the structural picture, and `Hot` (with
+  `--heatmap`) reports the deepest hot path (heat within two orders of the
+  core's peak) so a long cold path is not mistaken for a hot one.
   `tools/gap_diff.py` parses the table and adds a
-  `CRITPATH(long=…,top=<family>)` root-cause tag (and a `timing` JSON field) to
-  hotspots whose path is at least `CRITPATH_MIN` units deep. Covered by
+  `CRITPATH(hot=…,top=<family>)` root-cause tag (and a `timing` JSON field) to
+  hotspots whose hot path is at least `CRITPATH_MIN` units deep, so a long
+  cold path is not prioritized. Covered by
   `tests/test_timing.py` and a `timing-arm64` golden mode. The model is
   relative (no clock skew or gate delays), not timing signoff.
+
+- **Integer constant rematerialization (`src/ir/pnr.c`,
+  `src/arch/bitstream_arm64.c`)**. A spilled integer `CONST` is no longer
+  stored to and reloaded from a frame slot: the value is re-materialized at
+  each use as a `mov` immediate. This is always safe because a constant has no
+  liveness, and it removes 12 constant spills across the corpus (`sudoku_dlx`
+  shrinks by 64 B). `CF_NO_REMAT=1` still disables rematerialization.
 
 - **Combined byte-scan vectorisation (`V9` in `src/frontend/c/c_synth.c`)**.
   `s += a[i]; hits += (a[i] == K);` over a `u8` array now shares one loaded

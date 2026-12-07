@@ -210,6 +210,13 @@ static bool is_branch_op(uint8_t op) {
 static void pnr_mark_remat(uint32_t i) {
     if (getenv("CF_NO_REMAT")) return;
     const Node *n = &g_cf.nodes[i];
+    /* A constant has no liveness: re-materialising it at each use is never
+     * stale and always cheaper than a spill round-trip.  FP constants are left
+     * alone because their materialisation goes through the literal pool. */
+    if (n->op == OP_CONST) {
+        if (!(n->flags & FLAG_FLOAT)) g_cf_remat[i] = 1;
+        return;
+    }
     uint8_t mk = MEM_AUX_KIND(n->aux);
     if (mk != MEM_I32 && mk != MEM_U32 && mk != MEM_I64) return;
     if (n->op != OP_MEM_LD || n->in1 != WIRE_NONE || n->in0 == WIRE_NONE || n->in0 >= i) return;

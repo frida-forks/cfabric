@@ -256,6 +256,7 @@ sequential boundaries (Flip-Flop reads/writes, calls, ports):
 | `Attrib` | Latency on the critical path per op family (`fpdiv`, `div`, `call`, `mem`, `mul`, `alu`, `spill`), most expensive first; the values sum to `Long` |
 | `Work` | Sum of every live node's latency in the core |
 | `ILP` | `Work / Long`: an upper bound on exposed parallelism. `~1` is one dependency chain (latency-bound); high values mean the core is throughput-bound |
+| `Hot` | With `--heatmap`: the deepest arrival among hot nodes (heat within two orders of the core's peak, and at least one loop deep). `Long` alone can chase cold code, so compare the two |
 
 Latencies come from `cf_op_latency()` (the same weights as `CritCost`), with
 Flip-Flop pins, constants, address materialization and control pins at `0`, and
@@ -275,10 +276,15 @@ same predecessor chain `Long` was built from, so the family costs always sum to
 `Long`. `Work` and `ILP` answer the complementary question: a core with
 `ILP ≈ 1` has no independent work to overlap and is latency-bound, while a high
 `ILP` means the critical path is short relative to the total work and the cost
-is instruction count. Both are netlist-level models, not measured IPC.
+is instruction count. `Hot` guards against optimizing cold code: in
+`sudoku_dlx` the deepest `dlx_search` path (`Long=21`) is the magic-number
+division in the solution-reporting block (`heat=10`), while the hot loop sits at
+`heat=10000`, so `Hot` reports only the deepest path through nodes within two
+orders of that peak. All three are netlist-level models, not measured IPC.
 
 `tools/gap_diff.py` consumes the table and adds a
-`CRITPATH(long=…,top=<family>)` root-cause tag to hotspots whose critical path
-is at least `CRITPATH_MIN` latency units deep, alongside `SPILL`, `IFCONV` and
+`CRITPATH(hot=…,top=<family>)` root-cause tag to hotspots whose *hot* critical
+path (falling back to `Long` when heat is unavailable) is at least
+`CRITPATH_MIN` latency units deep, alongside `SPILL`, `IFCONV` and
 `BRENTROPY`; the full breakdown is also written to the `--json` report under
 each hotspot's `timing` key.
