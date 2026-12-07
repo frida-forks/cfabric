@@ -136,6 +136,11 @@ static bool callable(VParser *p, const VFunction *fn) {
     for (uint8_t i = 0; i < fn->count; i++) {
         const VParam *param = &p->unit->params[fn->params + i];
         if (!supported_type(p, param->type) || vala_native_bool_reference(param)) return false;
+        if (param->type.array && param->mode != V_IN && !vala_posix_profile()) {
+            VType element = vala_array_element(param->type);
+            element.stars--;
+            if (vala_types_equal(element, VT(TY_BOOL))) return false;
+        }
     }
     return true;
 }
@@ -198,10 +203,11 @@ static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
         args[i] = vala_value(type, vala_read_parameter(p, type));
         g_cf.param_types[core->param_offset + at++] = vala_abi_type(type);
         if (param->type.array) {
+            VType length_type = param->mode == V_IN ? VT(TY_I32) : VP(TY_I32);
             args[i].type = param->type;
-            args[i].length = vala_read_parameter(p, VT(TY_I32));
+            args[i].length = vala_read_parameter(p, length_type);
             args[i].owned_reference = param->owned_array;
-            g_cf.param_types[core->param_offset + at++] = vala_abi_type(VT(TY_I32));
+            g_cf.param_types[core->param_offset + at++] = vala_abi_type(length_type);
         }
         args[i].argument_mode = param->mode;
         args[i].assignment_out = param->mode == V_OUT;
@@ -237,14 +243,7 @@ static void print_namespace(FILE *file, CfStr name) {
     if (name.len) fprintf(file, "namespace %.*s {\n", CF_STR_FMT(name));
 }
 
-static void gir_type(FILE *file, VParser *p, VType type, bool array, unsigned length) {
-    if (array) {
-        if (length == UINT_MAX) fputs("<array zero-terminated=\"1\" c:type=\"", file);
-        else fprintf(file, "<array length=\"%u\" zero-terminated=\"0\" c:type=\"", length);
-        c_type(file, p, type);
-        fputs("\">", file);
-        type = vala_array_element(type);
-    }
+static void gir_type(FILE *file, VParser *p, VType type) {
     const VRecord *record = type_record(p, type);
     fputs("<type name=\"", file);
     if (record && root_object(record)) fputs("GObject.Object", file);
@@ -255,7 +254,16 @@ static void gir_type(FILE *file, VParser *p, VType type, bool array, unsigned le
     fputs("\" c:type=\"", file);
     c_type(file, p, type);
     fputs("\"/>", file);
-    if (array) fputs("</array>", file);
+}
+
+static void gir_array(FILE *file, VParser *p, VType type, unsigned length, bool indirect) {
+    if (length == UINT_MAX) fputs("<array zero-terminated=\"1\" c:type=\"", file);
+    else fprintf(file, "<array length=\"%u\" zero-terminated=\"0\" c:type=\"", length);
+    c_type(file, p, type);
+    fputs("\">", file);
+    if (indirect) type.stars--;
+    gir_type(file, p, vala_array_element(type));
+    fputs("</array>", file);
 }
 
 static void gir_function(FILE *file, VParser *p, const VFunction *fn, const char *symbol, CfStr name) {
@@ -268,12 +276,13 @@ static void gir_function(FILE *file, VParser *p, const VFunction *fn, const char
     fprintf(file, "      <return-value transfer-ownership=\"%s\"%s>",
             owns_result ? "full" : "none",
             fn->result.nullable ? " nullable=\"1\"" : "");
-    gir_type(file, p, fn->result, fn->result.array, api_parameter_count(p, fn));
+    if (fn->result.array) gir_array(file, p, fn->result, api_parameter_count(p, fn), false);
+    else gir_type(file, p, fn->result);
     fputs("</return-value>\n", file);
     if (parameters) fputs("      <parameters>\n", file);
     if (self) {
         fputs("        <instance-parameter name=\"self\" transfer-ownership=\"none\">", file);
-        gir_type(file, p, VT(TY_STRUCT_BASE + fn->record), false, 0);
+        gir_type(file, p, VT(TY_STRUCT_BASE + fn->record));
         fputs("</instance-parameter>\n", file);
     }
     unsigned index = 0;
@@ -282,17 +291,19 @@ static void gir_function(FILE *file, VParser *p, const VFunction *fn, const char
         VType type = param->type;
         VType value = type;
         if (param->mode != V_IN) value.stars--;
+        const char *direction = param->mode == V_OUT ? " direction=\"out\"" :
+                                param->mode == V_REF ? " direction=\"inout\"" : "";
+        bool transfer = param->owned_array ||
+                        ((param->mode == V_OUT || (param->mode == V_REF && type.array)) && vala_owns_field(p, value));
         fprintf(file, "        <parameter name=\"%.*s\" transfer-ownership=\"%s\"%s%s>",
-                CF_STR_FMT(param->name), param->owned_array || (param->mode == V_OUT && vala_owns_storage(p, value)) ?
-                "full" : "none",
-                param->mode == V_OUT ? " direction=\"out\"" : param->mode == V_REF ? " direction=\"inout\"" : "",
-                type.nullable ? " nullable=\"1\"" : "");
-        gir_type(file, p, type, type.array, index + 1);
+                CF_STR_FMT(param->name), transfer ? "full" : "none", direction, type.nullable ? " nullable=\"1\"" : "");
+        if (type.array) gir_array(file, p, type, index + 1, param->mode != V_IN);
+        else gir_type(file, p, type);
         fputs("</parameter>\n", file);
         index++;
         if (type.array) {
-            fprintf(file, "        <parameter name=\"length%u\" transfer-ownership=\"none\">", i);
-            gir_type(file, p, VT(TY_I32), false, 0);
+            fprintf(file, "        <parameter name=\"length%u\" transfer-ownership=\"none\"%s>", i, direction);
+            gir_type(file, p, param->mode == V_IN ? VT(TY_I32) : VP(TY_I32));
             fputs("</parameter>\n", file);
             index++;
         }
@@ -300,7 +311,7 @@ static void gir_function(FILE *file, VParser *p, const VFunction *fn, const char
     if (fn->result.array) {
         fputs("        <parameter name=\"result_length\" direction=\"out\" caller-allocates=\"0\" transfer-ownership=\"none\">",
               file);
-        gir_type(file, p, VP(TY_I32), false, 0);
+        gir_type(file, p, VP(TY_I32));
         fputs("</parameter>\n", file);
     }
     if (parameters) fputs("      </parameters>\n", file);
@@ -355,7 +366,7 @@ static void emit_function(ApiFiles *files, VParser *p, VFunction *fn, const VRec
             if (count++) fputs(", ", file);
             c_type(file, p, param->type);
             fprintf(file, " arg%u", i);
-            if (param->type.array) fprintf(file, ", int32_t length%u", i);
+            if (param->type.array) fprintf(file, ", int32_t%s length%u", param->mode == V_IN ? "" : "*", i);
         }
         if (fn->result.array) fprintf(file, "%sint32_t* result_length", count++ ? ", " : "");
         if (fn->error_count) fprintf(file, "%sGError** error", count++ ? ", " : "");
@@ -637,7 +648,8 @@ void vala_emit_public_api(VParser *p) {
                     getter && getter->public_api, setter && setter->public_api,
                     field->construct ? " construct=\"1\"" : "",
                     field->construct_only ? " construct-only=\"1\"" : "");
-            gir_type(files.gir, p, field->type, vala_is_strv(field->type), UINT_MAX);
+            if (vala_is_strv(field->type)) gir_array(files.gir, p, field->type, UINT_MAX, false);
+            else gir_type(files.gir, p, field->type);
             fputs("</property>\n", files.gir);
         }
         if (files.vapi) {

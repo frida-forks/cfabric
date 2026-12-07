@@ -100,6 +100,8 @@ appears in [Remaining work](#remaining-work).
   support automatic and custom accessors, borrowed and owned getters,
   ownership-taking setters, and virtual dispatch. An `owned` array argument
   transfers storage to the callee and supports explicit moves.
+  Array `ref` and `out` parameters pass both the data pointer and length by
+  reference. Failed calls leave the caller's `out` array unchanged.
   `foreach` supports
   arrays, supported collections, `size` with `get(index)`, and
   `iterator()` with `next()` and `get()` or nullable `next_value()`.
@@ -136,7 +138,7 @@ appears in [Remaining work](#remaining-work).
 | --- | --- |
 | Source syntax and declarations | Add local functions and custom indexing and membership through `get`, `set`, and `contains`. Cover extern contracts and remaining acceptance, visibility, and diagnostic differences exposed by the upstream suite. |
 | Generic types | Add generic classes, interfaces, and methods, inferred type arguments, and the public generic ABI. Expand use of instantiated generic types in imported declarations. |
-| Arrays and ownership | Add multidimensional arrays and array `ref` and `out` parameters. Extend array ownership to elements without a retain operation where supported. Implement weak references and compare nullable-reference behavior with `valac`. |
+| Arrays and ownership | Add multidimensional arrays. Extend array ownership to elements without a retain operation where supported. Implement weak references and compare nullable-reference behavior with `valac`. |
 | GLib and Gee collections | Add more containers, boxed value types, and callback-based operations. Verify key and element ownership for mutable entries and iterator results. |
 | GType, properties, and signals | Add native interface properties and more property types. Extend signal marshalling to arrays, records, and boxed values. Support delegate-valued handlers. |
 | Native delegates and aggregate ABI | Support native entry points that receive stateful delegate inputs, return them directly, or use them in virtual methods. Add aggregate and array callback signatures and owning array captures. Verify managed struct layouts and ownership across C and Vala, including by-value records. Support native result arrays whose elements require ABI conversion or managed ownership, and array returns in native virtual methods. Support Vala-defined variadic methods and `va_list`. |

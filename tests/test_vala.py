@@ -3618,6 +3618,11 @@ def test_public_array_returns(directory, hosted):
             public unowned int[] view (unowned int[] values) { return values; }
             public Sequence[] sequences () { return {new Sequence (), new Sequence ()}; }
             public bool?[] flags () { return {false, null, true}; }
+            public void resize (ref int[] values, out string[] words) {
+                values = {values[0], 22};
+                words = {"first", "last"};
+            }
+            public void words (out string[] result) { result = {"first", "last"}; }
             public class Sequence : GLib.Object {
                 public int[] first () { return {20, 22}; }
                 public string[] labels () { return {"first", "last"}; }
@@ -3631,6 +3636,7 @@ def test_public_array_returns(directory, hosted):
     assert '<return-value transfer-ownership="full"><array length="2" zero-terminated="0" c:type="int32_t*">' in metadata
     assert '<return-value transfer-ownership="none"><array length="2" zero-terminated="0" c:type="int32_t*">' in metadata
     assert 'name="result_length" direction="out"' in metadata
+    assert 'name="length0" transfer-ownership="none" direction="inout"' in metadata
     assert '<property name="titles" readable="1" writable="1"><array zero-terminated="1" c:type="char**">' in metadata
     gir_compiler = shutil.which("g-ir-compiler")
     if gir_compiler:
@@ -3679,6 +3685,22 @@ def test_public_array_returns(directory, hosted):
             g_free(boxes[0]);
             g_free(boxes[2]);
             g_free(boxes);
+            array = g_new(int32_t, 1);
+            array[0] = 20;
+            size = 1;
+            char **words = NULL;
+            int32_t word_count = -1;
+            numbers_resize(&array, &size, &words, &word_count);
+            if (size != 2 || array[0] != 20 || array[1] != 22 || word_count != 2 ||
+                !words || g_strcmp0(words[1], "last")) return 11;
+            g_free(array);
+            g_strfreev(words);
+            word_count = -1;
+            numbers_words(NULL, &word_count);
+            if (word_count != 2) return 12;
+            numbers_words(&words, NULL);
+            if (!words || g_strcmp0(words[0], "first")) return 13;
+            g_strfreev(words);
             array = numbers_sequence_first(sequence, &size);
             int result = array && size == 2 ? array[0] + array[1] : 5;
             g_free(array);
@@ -3699,6 +3721,10 @@ def test_public_array_returns(directory, hosted):
             if (sequences.length != 2 || sequences[1].first ().length != 2) return 5;
             bool?[] flags = Numbers.flags ();
             if (flags.length != 3 || flags[0] != false || flags[1] != null || flags[2] != true) return 6;
+            int[] resized = {20};
+            string[] words;
+            Numbers.resize (ref resized, out words);
+            if (resized.length != 2 || resized[1] != 22 || words.length != 2 || words[1] != "last") return 8;
             string[] labels = sequence.labels ();
             if (labels.length != 2 || labels[0] != "first" || labels[1] != "last") return 4;
             try {
@@ -3751,6 +3777,17 @@ def test_native_array_lengths(directory, hosted):
             *length = (size_t)INT32_MAX + 1;
             return &value;
         }
+
+        void array_length_before_ref(int32_t *length, int16_t **values,
+                                     int16_t **copy, int32_t *copy_length) {
+            if (*length != 2 || (*values)[0] != 20 || (*values)[1] != 22) abort();
+            *copy = *values;
+            *copy_length = *length;
+            *values = malloc(sizeof(**values));
+            if (!*values) abort();
+            (*values)[0] = 42;
+            *length = 1;
+        }
     """)
     source = fixture(directory, "array_lengths.vala", """
         [CCode (array_length_pos = 0.5, array_length_type = "size_t")]
@@ -3759,6 +3796,7 @@ def test_native_array_lengths(directory, hosted):
         extern unowned uint8[] array_with_uint_length (int input);
         [CCode (array_length_type = "size_t")]
         extern unowned uint8[] bad_array_length ();
+        extern void array_length_before_ref ([CCode (array_length_pos = 0.5)] ref int16[] values, out int16[] copy);
         int main (string[] args) {
             if (args.length > 1) return bad_array_length ().length;
             int[] more = {22};
@@ -3766,7 +3804,11 @@ def test_native_array_lengths(directory, hosted):
             unowned uint8[] bytes = array_with_uint_length (1);
             if (values.length != 2 || bytes.length != 1 || bytes[0] != 42 ||
                 array_with_uint_length (0).length != 0) return 1;
-            return values[0] + values[1];
+            int16[] original = {20, 22};
+            int16[] copied;
+            array_length_before_ref (ref original, out copied);
+            return original.length == 1 && original[0] == 42 && copied.length == 2 &&
+                   copied[0] == values[0] && copied[1] == values[1] ? 42 : 2;
         }
     """)
     object_file = directory / "array_lengths.o"
@@ -4315,6 +4357,74 @@ def test_owned_array_arguments(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_array_references(directory, hosted):
+    source = fixture(directory, "array_references.vala", """
+        #if GOBJECT && !REFERENCE_COMPILER
+        class TrackToken {
+            public static int closed;
+            ~TrackToken () { closed++; }
+        }
+        errordomain OutputError { FAILED }
+        void fail (out TrackToken[] values) throws OutputError {
+            values = {new TrackToken ()};
+            throw new OutputError.FAILED ("failed");
+        }
+        #endif
+        void mutate (ref int[] items, out string[] text) {
+            items = {items[0], 22};
+            text = {"twenty", "two"};
+        }
+        void forward (ref int[] items, out string[] text) {
+            mutate (ref items, out text);
+        }
+        struct RecordData {
+            public int[] values;
+            public string[] names;
+        }
+        int main () {
+            int[] numbers = {20};
+            string[] text;
+            forward (ref numbers, out text);
+            if (numbers.length != 2 || text.length != 2 || text[1] != "two") return 1;
+            var fields = RecordData ();
+            fields.values = {20};
+            mutate (ref fields.values, out fields.names);
+            if (fields.values.length != 2 || fields.names[0] != "twenty") return 2;
+            int[] moved = (owned)fields.values;
+            if (fields.values != null || fields.values.length != 0) return 3;
+            #if GOBJECT && !REFERENCE_COMPILER
+            {
+                TrackToken[] original = {new TrackToken (), new TrackToken ()};
+                try { fail (out original); return 4; }
+                catch (OutputError error) { if (original.length != 2 || TrackToken.closed != 1) return 5; }
+            }
+            if (TrackToken.closed != 3) return 6;
+            #endif
+            return moved[0] + moved[1];
+        }
+    """)
+    env = {**os.environ, "G_DEBUG": "fatal-warnings", "MallocScribble": "1", "MALLOC_PERTURB_": "173"}
+    for profile in ("gobject", "posix"):
+        expect(run(CFABRIC, f"--profile={profile}", source, env=env), code=42)
+        if hosted:
+            executable = directory / f"array_references_{profile}"
+            expect(run(CFABRIC, f"--profile={profile}", "-o", executable, source))
+            expect(run(executable, env=env), code=42)
+    valac = shutil.which("valac")
+    if valac:
+        executable = directory / "reference_array_references"
+        expect(run(valac, "--disable-warnings", "-D", "REFERENCE_COMPILER", "--directory", directory,
+                   "-o", executable, source, cwd=directory))
+        expect(run(executable, env=env), code=42)
+    invalid = fixture(directory, "array_reference_mismatch.vala", """
+        void replace (ref int[] values) { values = {42}; }
+        void call (int[] borrowed) { replace (ref borrowed); }
+        int main () { return 0; }
+    """)
+    rejected = run(CFABRIC, invalid)
+    assert rejected.returncode and "ref/out argument does not match" in rejected.stderr, rejected.stderr
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     disabled = enabled.returncode and "disabled at build time" in enabled.stderr
@@ -4360,6 +4470,7 @@ def main():
         test_array_properties(directory, hosted)
         test_native_strv_properties(directory, hosted)
         test_owned_array_arguments(directory, hosted)
+        test_array_references(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"

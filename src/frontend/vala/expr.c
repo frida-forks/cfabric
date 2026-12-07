@@ -7,14 +7,17 @@ static VExpr address_of(VParser *p, VExpr value, bool by_reference) {
     if (value.read_only) cf_die(vala_line(p), "Vala: cannot take the address of a read-only value");
     if (value.place != V_MEMORY && (by_reference || !vala_is_struct(p, value.type)))
         cf_die(vala_line(p), "Vala: address requires a memory-backed value");
-    if (value.type.array || (!by_reference && (vala_is_class(p, value.type) ||
-                                               vala_delegate_has_target(p, value.type))))
+    if (!by_reference && (value.type.array || vala_is_class(p, value.type) ||
+                          vala_delegate_has_target(p, value.type)))
         cf_die(vala_line(p), "Vala: cannot take the address of a managed reference");
+    uint16_t length = value.type.array ? vala_array_length_address(p, value) : V_NONE;
     if (value.offset)
         value.wire = vala_node(p, OP_ADD_IMM, FLAG_PURE, 0,
                                value.wire, V_NONE, V_NONE, value.offset);
     value.type.stars++;
-    return vala_value(value.type, value.wire);
+    VExpr address = vala_value(value.type, value.wire);
+    address.length = length;
+    return address;
 }
 
 static VExpr hold_reference(VParser *p, VExpr value) {
@@ -1444,7 +1447,8 @@ static VExpr expression(VParser *p, int minimum) {
             if (p->async && first == p->yield_at && op == '=' && left.place == V_MEMORY &&
                 left.wire == p->async->frame)
                 p->yield_at = p->pos;
-            VExpr right = expression(p, priority);
+            VExpr right = op == '=' && left.type.array && vala_kind(p) == '{' ?
+                          vala_initializer(p, left.type) : expression(p, priority);
             p->expected = saved;
             if (compound && !append) right = binary(p, compound, old, right);
             if (append) {

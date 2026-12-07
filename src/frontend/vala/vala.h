@@ -388,7 +388,7 @@ struct VLocal {
     CfStr name;
     VExpr value;
     bool owns, owns_box, unlock;
-    uint16_t out_parameter;
+    uint16_t out_parameter, out_length;
     VConstant constant;
 };
 
@@ -618,6 +618,8 @@ void vala_free(VParser *p, uint16_t pointer);
 void vala_abort_unless(VParser *p, uint16_t condition);
 VExpr vala_new_array(VParser *p, VType type, uint16_t length);
 VExpr vala_array_item(VParser *p, VExpr array, uint16_t index);
+uint16_t vala_array_length_address(VParser *p, VExpr storage);
+void vala_write_array_output(VParser *p, VExpr value, uint16_t address, uint16_t length_address);
 uint16_t vala_terminated_array_length(VParser *p, VExpr array);
 VExpr vala_append_array(VParser *p, VExpr target, VExpr element);
 uint16_t vala_read_parameter(VParser *p, VType type);

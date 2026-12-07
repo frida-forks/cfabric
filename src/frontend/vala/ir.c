@@ -252,9 +252,9 @@ VExpr vala_rvalue(VParser *p, VExpr value) {
         if (!vala_is_struct(p, value.type)) {
             if (vala_delegate_has_target(p, value.type))
                 value.length = vala_load_pointer(p, value.wire, value.offset + cf_ptr_size());
-            if (value.inline_array_length)
-                value.length = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_I32, value.wire,
-                                         V_NONE, V_NONE, value.offset + cf_ptr_size());
+            if (value.type.array)
+                value.length = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_I32, vala_array_length_address(p, value),
+                                         V_NONE, V_NONE, 0);
             value.wire = vala_node(p, OP_MEM_LD, flags | FLAG_PURE, mem_kind(value.type),
                                    value.wire, V_NONE, V_NONE, value.offset);
         } else if (value.offset) {
@@ -577,9 +577,8 @@ void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize) {
         if (delegate)
             vala_store_pointer(p, target.wire, target.offset + cf_ptr_size(),
                                source.length == V_NONE ? vala_int(p, 0) : source.length);
-        if (target.inline_array_length)
-            vala_node(p, OP_MEM_ST, 0, MEM_I32, target.wire, V_NONE, source.length,
-                      target.offset + cf_ptr_size());
+        if (target.type.array)
+            vala_node(p, OP_MEM_ST, 0, MEM_I32, vala_array_length_address(p, target), V_NONE, source.length, 0);
     }
 }
 
@@ -665,27 +664,55 @@ static void check_argument_mode(VParser *p, VExpr argument, const VParam *param)
 static VExpr temporary_output(VParser *p, VType pointer) {
     VType type = pointer;
     type.stars--;
-    uint32_t size = vala_size(p, type), align = vala_align(p, type);
+    uint32_t size = vala_field_size(p, type), align = vala_align(p, type);
     uint16_t address = vala_stack(p, size, align);
     vala_copy(p, address, V_NONE, size, align);
     return (VExpr){.type = type, .place = V_MEMORY, .wire = address,
-                   .owned_reference = vala_owns_storage(p, type)};
+                   .owned_reference = vala_owns_field(p, type), .inline_array_length = type.array};
 }
 
 static VExpr argument_storage(VExpr argument, VType type) {
     return (VExpr){.type = type, .place = V_MEMORY, .wire = argument.wire,
+                   .length = argument.length, .managed_array = type.array && !type.unowned,
                    .managed_string = vala_owns_string(type), .assignment_local = argument.assignment_local};
+}
+
+void vala_write_array_output(VParser *p, VExpr value, uint16_t address, uint16_t length_address) {
+    value = vala_rvalue(p, value);
+    uint32_t data = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, length_address, data);
+    vala_node(p, OP_MEM_ST, 0, MEM_I32, length_address, V_NONE, value.length, 0);
+    vala_branch(p, OP_LABEL, V_NONE, data);
+    uint32_t skip = cf_new_label(vala_line(p)), done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, address, skip);
+    vala_store_pointer(p, address, 0, value.wire);
+    vala_branch(p, OP_JMP, V_NONE, done);
+    vala_branch(p, OP_LABEL, V_NONE, skip);
+    vala_discard(p, value);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+}
+
+static void validate_native_array(VParser *p, VExpr value) {
+    uint16_t in_range = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LS, value.length,
+                                  vala_int(p, INT32_MAX), V_NONE, 0);
+    vala_abort_unless(p, in_range);
+    uint16_t valid = vala_op(p, OP_OR, value.wire, vala_op(p, OP_LNOT, value.length, V_NONE));
+    vala_abort_unless(p, valid);
 }
 
 static void assign_output(VParser *p, VExpr argument, VExpr output) {
     VExpr target = argument_storage(argument, output.type);
     if (!argument.assignment_out) {
-        if (output.place == V_MEMORY && !output.owned_reference) {
+        if (output.place == V_MEMORY && !output.owned_reference && !output.type.array) {
             vala_copy(p, argument.wire, output.wire, vala_size(p, output.type), vala_align(p, output.type));
             vala_note_assignment(p, argument, V_ASSIGN_WRITE);
         } else {
             vala_assign(p, target, output, false);
         }
+        return;
+    }
+    if (output.type.array) {
+        vala_write_array_output(p, output, argument.wire, argument.length);
         return;
     }
     /* A forwarding thunk receives native out storage, which can be null or uninitialized. */
@@ -937,13 +964,15 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         if (param->mode == V_OUT) {
             outputs[i] = temporary_output(p, type);
             arg.wire = outputs[i].wire;
+            if (type.array) arg.length = vala_array_length_address(p, outputs[i]);
         }
         if (function->external && vala_native_bool_reference(param)) {
             bool_references[i] = vala_bridge_bool_reference(p, arg.wire, param->mode, true);
             arg = vala_value(VP(TY_I32), bool_references[i]);
         }
+        VType length_type = param->mode == V_IN ? VT(TY_I32) : VP(TY_I32);
         if (type.array && param->length_first)
-            lowered[used++] = vala_value(VT(TY_I32), arg.length);
+            lowered[used++] = vala_value(length_type, arg.length);
         if (vala_delegate_has_target(p, type)) {
             if (function->external) {
                 uint16_t release = vala_native_callback(p, arg, param->callback_scope, lowered + used);
@@ -957,7 +986,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
             lowered[used++] = arg;
         }
         if (type.array && !param->length_first && !param->no_length)
-            lowered[used++] = vala_value(VT(TY_I32), arg.length);
+            lowered[used++] = vala_value(length_type, arg.length);
     }
     if (function->receiver && function->receiver_last)
         lowered[used++] = vala_value(VP(TY_VOID), vala_rvalue(p, receiver).wire);
@@ -1027,6 +1056,14 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         else vala_assign(p, argument_storage(args[i], type), delegate, false);
     }
     if (throws) check_call_error(p, error_address, receiver, args, count, outputs, function->count);
+    if (function->external) for (uint8_t i = 0; i < function->count; i++) {
+        const VParam *param = &p->unit->params[function->params + i];
+        if (!param->type.array || param->mode == V_IN) continue;
+        VType value_type = param->type;
+        value_type.stars--;
+        VExpr storage = param->mode == V_OUT ? outputs[i] : argument_storage(args[i], value_type);
+        validate_native_array(p, vala_rvalue(p, storage));
+    }
     for (uint8_t i = 0; i < function->count; i++) {
         if (args[i].argument_mode != V_OUT) continue;
         assign_output(p, args[i], outputs[i]);
@@ -1051,14 +1088,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         result.length = vala_terminated_array_length(p, result);
     } else if (function->result.array) {
         result.length = vala_node(p, OP_MEM_LD, FLAG_PURE, mem_kind(length_type), result.length, V_NONE, V_NONE, 0);
-        if (function->external) {
-            uint16_t in_range = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LS, result.length,
-                                          vala_int(p, INT32_MAX), V_NONE, 0);
-            vala_abort_unless(p, in_range);
-            uint16_t valid = vala_op(p, OP_OR, result.wire,
-                                     vala_op(p, OP_LNOT, result.length, V_NONE));
-            vala_abort_unless(p, valid);
-        }
+        if (function->external) validate_native_array(p, result);
     }
     bool floating = function->floating_result;
     if (function->ctor && function->external)
@@ -1246,6 +1276,13 @@ static void release_array(VParser *p, VExpr array);
 
 VExpr vala_move(VParser *p, VExpr source) {
     VExpr value = vala_rvalue(p, source);
+    if (source.type.array && source.place == V_MEMORY) {
+        VExpr snapshot = {.type = source.type, .place = V_SLOT, .wire = vala_slot(p, source.type),
+                          .length = vala_slot(p, VT(TY_I32))};
+        vala_assign(p, snapshot, value, true);
+        value = vala_rvalue(p, snapshot);
+    }
+    source.managed_array = false;
     vala_assign(p, source, vala_value(VT(V_NULL), vala_int(p, 0)), true);
     value.owned_reference = true;
     value.managed_string = false;
@@ -1400,6 +1437,12 @@ VExpr vala_array_item(VParser *p, VExpr array, uint16_t index) {
                    .wire = vala_op(p, OP_ADD, array.wire, offset), .managed_string = vala_owns_string(type)};
 }
 
+uint16_t vala_array_length_address(VParser *p, VExpr storage) {
+    return storage.inline_array_length ?
+        vala_node(p, OP_ADD_IMM, FLAG_PURE, 0, storage.wire, V_NONE, V_NONE, storage.offset + cf_ptr_size()) :
+        storage.length;
+}
+
 static void manage_array_items(VParser *p, VExpr source, VExpr destination) {
     VType integer = VT(TY_I32);
     VType pointer = VP(TY_VOID);
@@ -1473,7 +1516,7 @@ static void copy_array(VParser *p, VExpr destination, VExpr source) {
 
 VExpr vala_append_array(VParser *p, VExpr target, VExpr element) {
     if (!target.managed_array || target.read_only ||
-        (target.place != V_SLOT && !(target.place == V_MEMORY && target.inline_array_length)))
+        (target.place != V_SLOT && target.place != V_MEMORY))
         cf_die(vala_line(p), "Vala: array append requires an owning array variable");
     VType type = vala_array_element(target.type);
     element = vala_convert(p, element, type, false);
