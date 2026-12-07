@@ -400,14 +400,18 @@ uint16_t vala_bool(VParser *p, VExpr value) {
 
 VExpr vala_field_storage(VParser *p, const VField *field, uint16_t receiver) {
     if (field->class_member) return vala_class_storage(p, field, vala_load_pointer(p, receiver, 0));
+    bool persistent = field->static_member;
     if (field->static_member) {
         receiver = vala_global_address(p, field->global_offset);
     } else if (field->record != V_NO_RECORD) {
         const VRecord *record = &p->unit->records[field->record];
+        persistent = record->is_class && receiver == p->self;
         if (field->private_storage) receiver = vala_native_field_address(p, record, receiver);
         else if (record->gobject && !record->foreign) receiver = vala_gobject_instance_address(p, record, receiver);
     }
-    return vala_field_place(field, receiver);
+    VExpr value = vala_field_place(field, receiver);
+    value.persistent_field = persistent;
+    return value;
 }
 
 VExpr vala_field_place(const VField *field, uint16_t address) {
@@ -420,7 +424,7 @@ VExpr vala_member(VParser *p, const VField *field, uint16_t receiver) {
     if (!field->property) return vala_field_storage(p, field, receiver);
     if (field->class_member)
         return vala_class_property(field, receiver == V_NONE ? V_NONE : vala_load_pointer(p, receiver, 0));
-    bool dispatch = !field->storage || field->gproperty ||
+    bool dispatch = !field->storage || field->gproperty || field->type.array ||
         (field->getter && p->unit->functions[field->getter - 1].virtual_slot) ||
         (field->setter && p->unit->functions[field->setter - 1].virtual_slot);
     VExpr value = dispatch ? vala_value(field->type, receiver) : vala_field_storage(p, field, receiver);

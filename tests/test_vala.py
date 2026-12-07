@@ -4148,6 +4148,67 @@ def test_array_fields(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_array_properties(directory, hosted):
+    source = fixture(directory, "array_properties.vala", """
+        class PropertyOwner {
+            public int[] counts { get; set; default = {20, 22}; }
+            public string[] names { get; private set; }
+            public static int[] shared { get; set; default = {40, 2}; }
+            private int[] backing = {19, 22};
+            public int[] borrowed {
+                get { return backing; }
+                set { backing = value; }
+            }
+            public int[] snapshot { owned get { return backing; } }
+            public virtual int[] reads { owned get { return {20, 22}; } }
+            public PropertyOwner () {
+                string[] labels = {"one", "two"};
+                names = labels;
+            }
+        }
+        class DerivedProperty : PropertyOwner {
+            public override int[] reads { owned get { return {2, 40}; } }
+        }
+        int main () {
+            PropertyOwner instance = new DerivedProperty ();
+            if (instance.counts.length != 2 || instance.counts[0] != 20) return 1;
+            int[] vector = {1, 21};
+            instance.borrowed = vector;
+            int[] snapshot = instance.snapshot;
+            unowned int[] borrow = instance.borrowed;
+            borrow[0] = 22;
+            instance.names[0] = "changed";
+            instance.counts = vector;
+            instance.counts[0] = 20;
+            if (snapshot[0] != 1 || instance.borrowed[0] != 22 || instance.names[0] != "changed" ||
+                instance.counts[0] != 20 || PropertyOwner.shared[0] != 40) return 2;
+            return instance.reads[0] + instance.reads[1];
+        }
+    """)
+    env = {**os.environ, "G_DEBUG": "fatal-warnings", "MallocScribble": "1", "MALLOC_PERTURB_": "173"}
+    for profile in ("gobject", "posix"):
+        expect(run(CFABRIC, f"--profile={profile}", source, env=env), code=42)
+        if hosted:
+            executable = directory / f"array_properties_{profile}"
+            expect(run(CFABRIC, f"--profile={profile}", "-o", executable, source))
+            expect(run(executable, env=env), code=42)
+    valac = shutil.which("valac")
+    if valac:
+        executable = directory / "reference_array_properties"
+        expect(run(valac, "--disable-warnings", "--directory", directory, "-o", executable, source, cwd=directory))
+        expect(run(executable, env=env), code=42)
+    invalid = fixture(directory, "array_property_borrowed_local.vala", """
+        class PropertyOwner {
+            public int[] values {
+                get { int[] local = {20, 22}; return local; }
+            }
+        }
+        int main () { return 0; }
+    """)
+    rejected = run(CFABRIC, invalid)
+    assert rejected.returncode and "cannot return an owning array as unowned" in rejected.stderr, rejected.stderr
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     disabled = enabled.returncode and "disabled at build time" in enabled.stderr
@@ -4190,6 +4251,7 @@ def main():
         test_owned_record_arrays(directory, hosted)
         test_boxed_value_arrays(directory, hosted)
         test_array_fields(directory, hosted)
+        test_array_properties(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"

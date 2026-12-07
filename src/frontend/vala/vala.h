@@ -369,7 +369,7 @@ typedef struct {
     bool managed_string;  /* owning string storage or a borrow from it */
     bool temporary_record, read_only, constant, boxed;
     bool subscript_owner, subscript_key_owner;
-    bool stack_array, managed_array, inline_array_length;
+    bool stack_array, managed_array, inline_array_length, persistent_field;
     bool property, base_receiver, class_receiver, assignment_out, never_returns;
 } VExpr;
 

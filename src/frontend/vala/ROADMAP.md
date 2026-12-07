@@ -95,7 +95,9 @@ appears in [Remaining work](#remaining-work).
   arrays preserve managed fields on copy and cleanup. Arrays of nullable
   scalars and supported structs copy and release each element's box.
   Namespace, instance, static, class, and struct array fields preserve their
-  lengths and ownership through assignment and append.
+  lengths and ownership through assignment and append. Array properties
+  support automatic and custom accessors, borrowed and owned getters,
+  and virtual dispatch.
   `foreach` supports
   arrays, supported collections, `size` with `get(index)`, and
   `iterator()` with `next()` and `get()` or nullable `next_value()`.
@@ -132,9 +134,9 @@ appears in [Remaining work](#remaining-work).
 | --- | --- |
 | Source syntax and declarations | Add local functions and custom indexing and membership through `get`, `set`, and `contains`. Cover extern contracts and remaining acceptance, visibility, and diagnostic differences exposed by the upstream suite. |
 | Generic types | Add generic classes, interfaces, and methods, inferred type arguments, and the public generic ABI. Expand use of instantiated generic types in imported declarations. |
-| Arrays and ownership | Add multidimensional arrays, array-valued properties, and array `ref` and `out` parameters. Extend array ownership to elements without a retain operation where supported. Implement weak references and compare nullable-reference behavior with `valac`. |
+| Arrays and ownership | Add multidimensional arrays, array `ref` and `out` parameters, and ownership-taking array setters. Extend array ownership to elements without a retain operation where supported. Implement weak references and compare nullable-reference behavior with `valac`. |
 | GLib and Gee collections | Add more containers, boxed value types, and callback-based operations. Verify key and element ownership for mutable entries and iterator results. |
-| GType, properties, and signals | Add native interface properties and more property types. Extend signal marshalling to arrays, records, and boxed values. Support delegate-valued handlers. |
+| GType, properties, and signals | Add native interface properties and more property types, including `G_TYPE_STRV` string arrays. Extend signal marshalling to arrays, records, and boxed values. Support delegate-valued handlers. |
 | Native delegates and aggregate ABI | Support native entry points that receive stateful delegate inputs, return them directly, or use them in virtual methods. Add aggregate and array callback signatures and owning array captures. Verify managed struct layouts and ownership across C and Vala, including by-value records. Support native result arrays whose elements require ABI conversion or managed ownership, and array returns in native virtual methods. Support Vala-defined variadic methods and `va_list`. |
 | Async | Support suspension inside larger expressions and through more callback forms. Extend async signatures to arrays, records, delegates, and `ref` and `out` parameters. Cover imported async virtual methods and the associated start and finish ABI. |
 | VAPI and imported APIs | Complete `[CCode]` argument, receiver, array length, callback target, and ownership handling. Resolve native constants, external fields, macros, and inline APIs exposed by bindings. Use GIR metadata where needed and support availability annotations, dynamic objects, and D-Bus generation. Broaden imported interface and vfunc coverage across packages and hosted targets. |

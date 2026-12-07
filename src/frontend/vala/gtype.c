@@ -351,7 +351,9 @@ uint16_t vala_native_field_address(VParser *p, const VRecord *record, uint16_t r
 VExpr vala_class_storage(VParser *p, const VField *field, uint16_t klass) {
     VExpr type = vala_typeof(p, VT(TY_STRUCT_BASE + field->record));
     VExpr data = native(p, "g_type_class_get_private", VP(TY_VOID), (VExpr[]){pointer(klass), type}, 2);
-    return vala_field_place(field, data.wire);
+    VExpr value = vala_field_place(field, data.wire);
+    value.persistent_field = true;
+    return value;
 }
 
 VExpr vala_class_ref(VParser *p, uint16_t record) {

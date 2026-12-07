@@ -880,18 +880,20 @@ static void declare_constant(VParser *p, uint16_t mods, CfStr symbol) {
 }
 
 static uint16_t define_accessor(VParser *p, VField *field, uint16_t mods, uint16_t access,
-                                bool setter, bool automatic) {
+                               bool setter, bool automatic, bool owned) {
     VUnit *u = p->unit;
     if (u->function_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
     bool receiver = !field->static_member;
-    uint16_t core = vala_native_core(p, setter ? "property_set" : "property_get", receiver + setter);
+    VType type = field->type;
+    uint16_t core = vala_native_core(p, setter ? "property_set" : "property_get", receiver + setter + type.array);
     uint16_t id = u->function_count++;
     bool abstract = (mods & MOD_ABSTRACT) != 0;
-    VType type = field->type;
+    VType result = setter ? VT(TY_VOID) : type;
+    if (result.array) result.unowned = !owned;
     u->functions[id] = (VFunction){
         .name = field->name,
         .record = p->record, .receiver = receiver, .space = p->space, .core = core,
-        .result = setter ? VT(TY_VOID) : type, .body = p->pos,
+        .result = result, .body = p->pos,
         .params = (uint32_t)u->param_count, .count = setter,
         .property_accessor = true, .setter = setter, .automatic_accessor = automatic && !abstract,
         .class_method = field->class_member,
@@ -906,6 +908,9 @@ static uint16_t define_accessor(VParser *p, VField *field, uint16_t mods, uint16
         u->params[u->param_count++] = (VParam){.name = CF_STR_LIT("value"), .type = type};
         g_cf.param_types[g_cf.cores[core].param_offset + receiver] = vala_abi_type(type);
     }
+    if (type.array)
+        g_cf.param_types[g_cf.cores[core].param_offset + receiver + setter] =
+            vala_abi_type(setter ? VT(TY_I32) : VP(TY_I32));
     g_cf.cores[core].ret_type = vala_abi_type(u->functions[id].result);
     g_cf.cores[core].is_defined = !abstract;
     if (!automatic) {
@@ -916,7 +921,7 @@ static uint16_t define_accessor(VParser *p, VField *field, uint16_t mods, uint16
 }
 
 static void define_property(VParser *p, VRecord *record, VField *field, uint16_t mods) {
-    if (field->type.array || vala_is_struct(p, field->type) || vala_is_delegate(field->type))
+    if (vala_is_struct(p, field->type) || vala_is_delegate(field->type))
         cf_die(vala_line(p), "Vala: property requires a scalar or class type");
     field->property = true;
     bool automatic = false, custom = false, abstract = (mods & MOD_ABSTRACT) != 0;
@@ -939,6 +944,7 @@ static void define_property(VParser *p, VRecord *record, VField *field, uint16_t
         if (access & ~MOD_ACCESS) cf_die(vala_line(p), "Vala: invalid modifier for a property accessor");
         if (dispatch && (access & MOD_PRIVATE))
             cf_die(vala_line(p), "Vala: a virtual property cannot have a private accessor");
+        bool owned = vala_take_word(p, CF_STR_LIT("owned"));
         bool setter = vala_take_word(p, CF_STR_LIT("set"));
         bool construction = vala_take_word(p, CF_STR_LIT("construct"));
         if (construction) {
@@ -951,6 +957,8 @@ static void define_property(VParser *p, VRecord *record, VField *field, uint16_t
         }
         if (!setter && !vala_take_word(p, CF_STR_LIT("get")))
             cf_die(vala_line(p), "Vala: expected a property accessor");
+        if (owned && (setter || (!field->type.array && !vala_owns_storage(p, field->type))))
+            cf_die(vala_line(p), "Vala: owned accessors require a getter with an owning type");
         bool *seen = setter ? &field->writable : &field->readable;
         if (*seen) cf_die(vala_line(p), "Vala: duplicate property accessor");
         *seen = true;
@@ -960,7 +968,7 @@ static void define_property(VParser *p, VRecord *record, VField *field, uint16_t
             cf_die(vala_line(p), "Vala: an interface property cannot have automatic storage");
         automatic |= declaration;
         custom |= !declaration;
-        uint16_t id = define_accessor(p, field, mods, access, setter, declaration);
+        uint16_t id = define_accessor(p, field, mods, access, setter, declaration, owned);
         if (setter) field->setter = id;
         else field->getter = id;
     }
@@ -2816,7 +2824,7 @@ static void emit_return(VParser *p, VExpr value) {
         value = vala_value(type, p->self);
         value.owned_reference = true;
     }
-    if (type.array && type.unowned && value.type.array && !value.type.unowned)
+    if (type.array && type.unowned && value.type.array && !value.type.unowned && !value.persistent_field)
         cf_die(vala_line(p), "Vala: cannot return an owning array as unowned");
     if (vala_is_struct(p, type)) {
         VExpr target = {.type = type, .place = V_MEMORY, .wire = p->result};
