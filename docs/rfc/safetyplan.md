@@ -856,7 +856,11 @@ non-escape, and propagates parameter writes through calls, including
 forwarded arguments. Unknown calls are outside this source slice.
 The existing Vala array representation supplies each view's address and
 length. The compiler emits bounds checks for indexing and slicing.
-Collection bindings and borrowed results remain open.
+Vala also accepts read-only borrowed results derived from a function's
+sole array parameter. At a direct call, the resulting view carries the
+loan of the corresponding argument. The shared IR supports direct calls
+to already verified helpers with one shared i64 reference input and a
+result derived from that input. Collection bindings remain open.
 [Vala checked views](../vala.md#checked-array-views) ·
 [Checked Vala examples](../../examples/vala/README.md)
 

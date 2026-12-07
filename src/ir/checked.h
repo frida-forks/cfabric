@@ -43,6 +43,7 @@ typedef enum {
     CF_CHECKED_RELEASE, /* Drop the heap owner in dest and make it unavailable. */
     CF_CHECKED_LOAD_INDEX,  /* dest = scalar, indexed.place = slice. */
     CF_CHECKED_STORE_INDEX, /* dest = exclusive slice, indexed.place = scalar. */
+    CF_CHECKED_CALL_BORROW, /* Call a verified shared-i64-reference helper. */
 } CfCheckedOpcode;
 
 typedef struct {
@@ -59,6 +60,9 @@ typedef struct {
         struct {
             uint16_t place, index;
         } indexed;
+        struct {
+            uint16_t argument, core;
+        } call;
     } value;
 } CfCheckedOp;
 
@@ -91,7 +95,7 @@ typedef struct {
     const CfCheckedOp *ops;
     uint16_t place_count, param_count, block_count;
     uint32_t op_count;
-    CfCheckedType result;
+    CfCheckedType result; /* A shared i64 reference result is tied to the sole reference input. */
     const uint16_t *drop_order; /* Owning places, in cleanup order at normal returns. */
     uint16_t drop_count;
     uint16_t loan_count; /* Dense IDs, each defined by one BORROW operation. */

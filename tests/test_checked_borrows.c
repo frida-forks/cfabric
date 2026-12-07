@@ -218,6 +218,36 @@ static const CfCheckedFunction bool_argument = {
     .result = CF_CHECKED_BOOL, .loan_count = 1,
 };
 
+static const CfCheckedPlace helper_places[] = {
+    {CF_STR_LIT("input"), CF_CHECKED_SHARED_I64},
+    {CF_STR_LIT("local"), CF_CHECKED_I64},
+    {CF_STR_LIT("ref"), CF_CHECKED_SHARED_I64},
+};
+static const CfCheckedBlock helper_block = {0, 0, RETURN(1, 0)};
+static const CfCheckedFunction helper = {
+    .name = "checked_reference_identity", .places = helper_places, .blocks = &helper_block,
+    .place_count = COUNT(helper_places), .param_count = 1, .block_count = 1,
+    .result = CF_CHECKED_SHARED_I64,
+};
+
+static void check_call_result(const CfCheckedFunction *caller) {
+    CfCheckedOp local_ops[] = {CONST(1, 1, 9), BORROW(2, 2, 1, 0)};
+    CfCheckedBlock local_block = {0, COUNT(local_ops), RETURN(3, 2)};
+    CfCheckedFunction bad = helper;
+    bad.ops = local_ops;
+    bad.blocks = &local_block;
+    bad.op_count = COUNT(local_ops);
+    bad.loan_count = 1;
+    reject(&bad, "returned borrow must come from the reference parameter", 3, 2);
+
+    CfCheckedOp caller_ops[5];
+    memcpy(caller_ops, caller->ops, sizeof(caller_ops));
+    caller_ops[3] = (CfCheckedOp)CONST(4, X, 17);
+    bad = *caller;
+    bad.ops = caller_ops;
+    reject(&bad, "access conflicts with an active loan", 4, 2);
+}
+
 static void check_lowering(void) {
     CfCheckedError error;
     cf_reset_ir();
@@ -239,6 +269,23 @@ static void check_lowering(void) {
     assert(cf_checked_lower(&joined, &scratch, &error));
     assert(cf_checked_lower(&loop, &scratch, &error));
     assert(cf_checked_lower(&bool_argument, &scratch, &error));
+    uint16_t callee = (uint16_t)g_cf.core_count;
+    assert(cf_checked_lower(&helper, &scratch, &error));
+    const CfCheckedOp caller_ops[] = {
+        CONST(1, X, 42),
+        BORROW(2, SHARED, X, 0),
+        {{3, 1}, CF_CHECKED_CALL_BORROW, ALIAS, {.call = {SHARED, callee}}},
+        FROM(4, CF_CHECKED_LOAD, RESULT, ALIAS),
+        END(5, 0),
+    };
+    const CfCheckedBlock caller_block = {0, COUNT(caller_ops), RETURN(6, RESULT)};
+    const CfCheckedFunction caller = {
+        .name = "checked_run_borrowed_call", .places = places, .blocks = &caller_block, .ops = caller_ops,
+        .place_count = COUNT(places), .param_count = 1, .block_count = 1, .op_count = COUNT(caller_ops),
+        .loan_count = 1, .result = CF_CHECKED_I64,
+    };
+    check_call_result(&caller);
+    assert(cf_checked_lower(&caller, &scratch, &error));
     assert(cf_ir_validate("checked borrow lowering"));
     assert(cf_codegen(start, start, cf_now_ns()) == 0);
     unsigned branches = 0, loads = 0, stores = 0;
@@ -255,10 +302,12 @@ static void check_lowering(void) {
     long long (*select)(bool) = (long long (*)(bool))cf_get_fn(joined.name);
     long long (*iterate)(bool) = (long long (*)(bool))cf_get_fn(loop.name);
     bool (*flag)(bool) = (bool (*)(bool))cf_get_fn(bool_argument.name);
+    long long (*call)(bool) = (long long (*)(bool))cf_get_fn(caller.name);
     assert(single && single(false) == 19);
     assert(select && select(true) == 19 && select(false) == 23);
     assert(iterate && iterate(true) == 23 && iterate(false) == 19);
     assert(flag && flag(true) && !flag(false));
+    assert(call && call(false) == 42);
 }
 
 static int measure(bool legacy) {

@@ -702,6 +702,7 @@ typedef struct {
                                 * the emitters give this core a real frame. */
     uint8_t  is_static;
     bool     has_checked_memory;
+    bool     checked_borrow_result;
     uint32_t start_node;
     uint32_t end_node;
     uint32_t cold_start;       /* Start of outlined cold loop-exit blocks (0 if none) */

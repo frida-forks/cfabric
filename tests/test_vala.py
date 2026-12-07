@@ -1199,6 +1199,7 @@ def test_checked_views():
     examples = ROOT / "examples" / "vala"
     views = examples / "checked_views.vala"
     calls = examples / "checked_view_calls.vala"
+    results = examples / "checked_borrow_results.vala"
     profiles = ["posix"]
     if shutil.which("pkg-config") and run("pkg-config", "--exists", "glib-2.0").returncode == 0:
         profiles.append("gobject")
@@ -1209,11 +1210,17 @@ def test_checked_views():
                 env.pop("CF_NO_OPT", None)
             else:
                 env["CF_NO_OPT"] = "1"
-            for path in (views, calls):
+            for path in (views, calls, results):
                 expect(run(CFABRIC, f"--profile={profile}", "--checked-views", path, env=env))
 
     view_source, call_source = views.read_text(), calls.read_text()
     for source, diagnostic in (
+        (results.read_text().replace("value = view[0];", "owner += 7; value = view[0];"),
+         "replacement of 'owner' conflicts with a live unowned view"),
+        ("unowned int[] bad (int[] src) { int[] local = new int[2]; return local[:]; }",
+         "returned view must be borrowed from its array parameter"),
+        ("unowned int[] bad (int[] src) { src[0] = 1; return src[:]; }",
+         "a borrowed-result function must leave its input read-only"),
         (view_source.replace("total = sum (view);", "owner += 7; total = sum (view);"),
          "replacement of 'owner' conflicts with a live unowned view"),
         (view_source.replace("total = sum (view);", "view[0] = 77; total = sum (view);"),

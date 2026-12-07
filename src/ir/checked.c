@@ -15,6 +15,7 @@ typedef struct {
 
 typedef struct {
     uint64_t live, ended;
+    bool input;
 } ReferenceLoans;
 
 typedef struct {
@@ -38,6 +39,10 @@ static bool reject(CfCheckedError *error, CfCheckedSpan span, const char *messag
 
 static bool scalar_type(CfCheckedType type) {
     return type == CF_CHECKED_BOOL || type == CF_CHECKED_I64;
+}
+
+static bool borrowed_result(const CfCheckedFunction *fn) {
+    return fn->result == CF_CHECKED_SHARED_I64;
 }
 
 static bool reference_type(CfCheckedType type) {
@@ -94,7 +99,8 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
                              CfCheckedError *error) {
     const CfCheckedSpan no_span = {0};
     const CfStr no_place = {0};
-    if (!fn->name || !*fn->name || strlen(fn->name) >= CF_IDENT_SIZE || !scalar_type(fn->result))
+    if (!fn->name || !*fn->name || strlen(fn->name) >= CF_IDENT_SIZE ||
+        (!scalar_type(fn->result) && !borrowed_result(fn)))
         return reject(error, no_span, "invalid function signature", no_place);
     if (fn->block_count > CF_CHECKED_MAX_BLOCKS || fn->place_count > MAX_LOCALS ||
         fn->param_count > MAX_CALL_ARGS || fn->op_count > MAX_NODES / 2 ||
@@ -103,6 +109,9 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
     if (!fn->block_count || !fn->blocks || fn->param_count > fn->place_count ||
         (fn->place_count && !fn->places) || (fn->op_count && !fn->ops))
         return reject(error, no_span, "invalid function tables", no_place);
+    if (borrowed_result(fn) &&
+        (fn->param_count != 1 || fn->places[0].type != CF_CHECKED_SHARED_I64))
+        return reject(error, no_span, "borrowed result requires one shared i64 reference parameter", no_place);
     if (cleanup) {
         if (!fn->drop_order || fn->drop_count > fn->place_count)
             return reject(error, no_span, "invalid cleanup order", no_place);
@@ -133,7 +142,7 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
         if (!borrows || !reference_type(place->type) ||
             (slice_type(place->type) && (!cleanup || !cleanup->has_slices)))
             return reject(error, no_span, "invalid place type", fn->places[p].name);
-        if (p < fn->param_count)
+        if (p < fn->param_count && !borrowed_result(fn))
             return reject(error, no_span, "reference parameters are unsupported", place->name);
         if (borrows->reference_count == CF_CHECKED_MAX_REFERENCES)
             return reject(error, no_span, "checked function exceeds reference capacity", place->name);
@@ -234,6 +243,16 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
                 if (!heap_type(type))
                     return reject(error, op->span, "release requires a heap owner", dest->name);
                 break;
+            case CF_CHECKED_CALL_BORROW: {
+                uint16_t core = op->value.call.core, arg = op->value.call.argument;
+                if (core >= g_cf.core_count || !g_cf.cores[core].checked_borrow_result ||
+                    !cf_core_has_body(&g_cf.cores[core]))
+                    return reject(error, op->span, "borrowed call requires a verified callee", dest->name);
+                if (type != CF_CHECKED_SHARED_I64 || arg >= fn->place_count ||
+                    fn->places[arg].type != CF_CHECKED_SHARED_I64)
+                    return reject(error, op->span, "borrowed call requires a shared i64 reference", dest->name);
+                break;
+            }
             default:
                 return reject(error, op->span, "unknown checked operation", no_place);
             }
@@ -264,7 +283,7 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
                 return reject(error, term->span, "invalid allocation edges", no_place);
             break;
         case CF_CHECKED_RETURN:
-            if (term->value < fn->place_count && reference_type(fn->places[term->value].type))
+            if (!borrowed_result(fn) && term->value < fn->place_count && reference_type(fn->places[term->value].type))
                 return reject(error, term->span, "cannot return a local reference", fn->places[term->value].name);
             if (term->value < fn->place_count && heap_type(fn->places[term->value].type))
                 return reject(error, term->span, "cannot return a local heap owner", fn->places[term->value].name);
@@ -292,6 +311,8 @@ static uint16_t source_place(const CfCheckedOp *op) {
         return op->value.source;
     case CF_CHECKED_LOAD_INDEX: case CF_CHECKED_STORE_INDEX:
         return op->value.indexed.place;
+    case CF_CHECKED_CALL_BORROW:
+        return op->value.call.argument;
     case CF_CHECKED_BORROW:
         return op->value.borrow.place;
     case CF_CHECKED_RELEASE:
@@ -304,7 +325,7 @@ static uint16_t source_place(const CfCheckedOp *op) {
 static bool writes_value(const CfCheckedOp *op) {
     switch (op->opcode) {
     case CF_CHECKED_CONST: case CF_CHECKED_COPY: case CF_CHECKED_MOVE: case CF_CHECKED_BORROW:
-    case CF_CHECKED_LOAD: case CF_CHECKED_LOAD_INDEX:
+    case CF_CHECKED_LOAD: case CF_CHECKED_LOAD_INDEX: case CF_CHECKED_CALL_BORROW:
         return true;
     default:
         return false;
@@ -345,9 +366,9 @@ static void transfer_borrows(const CfCheckedFunction *fn, const CfCheckedOp *op,
         }
         break;
     }
-    case CF_CHECKED_COPY: case CF_CHECKED_MOVE:
+    case CF_CHECKED_COPY: case CF_CHECKED_MOVE: case CF_CHECKED_CALL_BORROW:
         if (reference_type(fn->places[op->dest].type)) {
-            ReferenceLoans *source = &state->references[borrows->reference_index[op->value.source]];
+            ReferenceLoans *source = &state->references[borrows->reference_index[source_place(op)]];
             state->references[borrows->reference_index[op->dest]] = *source;
             if (op->opcode == CF_CHECKED_MOVE) *source = (ReferenceLoans){0};
         }
@@ -454,7 +475,7 @@ static bool check_reference(const CfCheckedPlace *places, uint16_t place, CfChec
     if (ref.ended)
         return reject_loan(error, span, "use of a reference after its loan ended", places[place].name,
                            borrows, ref.ended);
-    if (!ref.live)
+    if (!ref.live && !ref.input)
         return reject(error, span, "reference has no live loan", places[place].name);
     return true;
 }
@@ -540,6 +561,12 @@ static bool verify_block_reads(const CfCheckedFunction *fn, const CfCheckedScrat
     }
     if (!is_initialized(facts, term->value))
         return reject_read(fn, scratch, b, end, term->value, term->span, error);
+    if (term->kind == CF_CHECKED_RETURN && borrowed_result(fn)) {
+        ReferenceLoans ref = state->references[borrows->reference_index[term->value]];
+        if (!ref.input || ref.live || ref.ended)
+            return reject_loan(error, term->span, "returned borrow must come from the reference parameter",
+                               fn->places[term->value].name, borrows, ref.live | ref.ended);
+    }
     if (term->kind == CF_CHECKED_RETURN && borrows && cleanup) {
         for (uint16_t i = 0; i < fn->drop_count; i++) {
             uint16_t owner = fn->drop_order[i];
@@ -568,6 +595,8 @@ static bool merge_borrows(BorrowState *input, const BorrowState *state, unsigned
         ReferenceLoans *ref = &input->references[i];
         changed |= merge_possible(&ref->live, &state->references[i].live, 1);
         changed |= merge_possible(&ref->ended, &state->references[i].ended, 1);
+        changed |= !ref->input && state->references[i].input;
+        ref->input |= state->references[i].input;
     }
     return changed;
 }
@@ -606,6 +635,7 @@ static bool verify(const CfCheckedFunction *fn, CfCheckedScratch *scratch,
     uint64_t facts[CF_CHECKED_PLACE_WORDS] = {0};
     for (uint16_t p = 0; p < fn->param_count; p++) initialize_place(facts, p);
     BorrowState *state = borrows ? &borrows->working : NULL;
+    if (borrowed_result(fn)) state->references[borrows->reference_index[0]].input = true;
     if (!cleanup && fn->block_count == 1 && fn->blocks[0].term.kind == CF_CHECKED_RETURN)
         return verify_block_reads(fn, scratch, 0, facts, NULL, borrows, state, error);
 
@@ -670,7 +700,7 @@ static __attribute__((noinline)) bool verify_borrows(const CfCheckedFunction *fn
 
 static bool verify_function(const CfCheckedFunction *fn, CfCheckedScratch *scratch,
                             CleanupFacts *cleanup, CfCheckedError *error) {
-    if (fn->loan_count) return verify_borrows(fn, scratch, cleanup, error);
+    if (fn->loan_count || borrowed_result(fn)) return verify_borrows(fn, scratch, cleanup, error);
     return verify(fn, scratch, cleanup, NULL, error);
 }
 
@@ -686,6 +716,7 @@ bool cf_checked_verify(const CfCheckedFunction *fn, CfCheckedScratch *scratch, C
 }
 
 static CType abi_type(CfCheckedType type) {
+    if (type == CF_CHECKED_SHARED_I64) return (CType){.base = TY_I64, .ptr_depth = 1};
     return (CType){.base = type == CF_CHECKED_BOOL ? TY_BOOL : TY_I64};
 }
 
@@ -898,7 +929,7 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
             nodes += 3;
         }
     }
-    if (fn->loan_count) {
+    if (fn->loan_count || borrowed_result(fn)) {
         if (!hosted_arm64)
             return reject(error, (CfCheckedSpan){0}, "checked references require hosted ARM64 lowering", (CfStr){0});
         memset(stack_offsets, 0xff, sizeof(stack_offsets));
@@ -958,6 +989,7 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
     cf_reset_core(core);
     strcpy(core->name, fn->name);
     core->is_defined = true;
+    core->is_static = core->checked_borrow_result = borrowed_result(fn);
     core->has_checked_memory = cleanup != NULL || offsets != NULL;
     core->no_inline = core->has_checked_memory;
     core->local_mem_bytes = (frame + 15u) & ~15u;
@@ -1037,6 +1069,12 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
                 uint16_t address = indexed_address(fn, values, offsets, source, lengths[source],
                                                    op->value.indexed.index, bounds_failure);
                 wire = load_scalar(fn, op->dest, address);
+            } else if (op->opcode == CF_CHECKED_CALL_BORROW) {
+                uint16_t arg = lower_slot(fn, values, op->value.call.argument);
+                uint16_t node = cf_ir_append(OP_ARG, 0, 0, arg, WIRE_NONE, WIRE_NONE, 8);
+                g_cf.nodes[node].next = WIRE_NONE;
+                wire = cf_ir_append(OP_CORE_CALL, 0, 1, WIRE_NONE, WIRE_NONE, WIRE_NONE, op->value.call.core);
+                core->has_calls = true;
             } else {
                 wire = lower_read(fn, values, offsets, op->value.source);
                 if (op->opcode == CF_CHECKED_MOVE) values[op->value.source] = WIRE_NONE;

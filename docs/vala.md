@@ -63,6 +63,10 @@ storage during the loan is a compile error. Direct helper bodies are
 checked for writes to array parameters, including writes through forwarded
 arguments. A verified read-only helper can read a view or its owner.
 Calls with unknown effects are rejected in this mode.
+A helper with exactly one array parameter can return an `unowned int[]`
+view of that parameter. The verifier checks the result's origin on each
+return and keeps the caller's array under a shared loan while the result
+is in scope. Such a helper must leave its input read-only.
 
 The [checked views](../examples/vala/checked_views.vala) and
 [checked calls](../examples/vala/checked_view_calls.vala) examples are
