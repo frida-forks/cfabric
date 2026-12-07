@@ -771,6 +771,10 @@ static void emit_value_node(const Node *n) {
     case OP_JMP: wasm_die("internal: JMP in value emitter");
     case OP_BRZ: case OP_BRNZ: case OP_BR_CMP: case OP_BR_CMP_IMM: case OP_BR_FCMP:
         wasm_die("internal: branch in value emitter");
+    case OP_BREAKPOINT:
+        /* The trap used by --overflow-checks and the checked frontend. */
+        w8(W_UNREACHABLE);
+        break;
 
     default:
         cf_die(0, "wasm: unsupported op %u", (unsigned)op);

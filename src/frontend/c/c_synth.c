@@ -647,6 +647,54 @@ static uint16_t coerce_wire(uint16_t w, CType from, CType to) {
     }
 }
 
+/* --- Runtime signed-overflow checks (--overflow-checks) -------------------
+ * Emits `if (overflowed) trap;` right after an arithmetic result.  a/b are the
+ * operands already coerced to ct and w is the raw 64-bit result of nop.
+ * Only signed 32/64-bit arithmetic is checked: unsigned wraps by definition,
+ * narrower types are promoted to int first, and pointers are not arithmetic
+ * values.  The trap is OP_BREAKPOINT (int3/brk/ebreak/unreachable), the same
+ * op the checked frontend uses, so it needs no runtime and works bare-metal.
+ */
+static void emit_overflow_check(uint8_t nop, uint16_t a, uint16_t b, uint16_t w, CType ct) {
+    if (!(g_cf.cli_flags & CLI_OVERFLOW)) return;
+    if (ct.ptr_depth > 0 || ct.is_array || ty_is_float(ct) || ty_is_unsigned(ct)) return;
+    if (ct.base != TY_I32 && ct.base != TY_I64) return;
+    if (nop != OP_ADD && nop != OP_SUB && nop != OP_MUL && nop != OP_NEG) return;
+
+    uint32_t lbl_ok = alloc_label();
+    uint16_t ovf;
+    if (ct.base == TY_I32) {
+        /* Both operands are sign-extended int32 values, so the 64-bit result
+         * is exact; it overflows iff it does not fit back into int32. */
+        uint16_t r32 = emit_node(OP_SXTW, FLAG_PURE, 0, w, WIRE_NONE, WIRE_NONE, 0);
+        ovf = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE, r32, w, WIRE_NONE, 0);
+    } else if (nop == OP_ADD) {
+        uint16_t x = emit_node(OP_XOR, FLAG_PURE, 0, a, w, WIRE_NONE, 0);
+        uint16_t y = emit_node(OP_XOR, FLAG_PURE, 0, b, w, WIRE_NONE, 0);
+        uint16_t t = emit_node(OP_AND, FLAG_PURE, 0, x, y, WIRE_NONE, 0);
+        ovf = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, t, emit_const_int(0), WIRE_NONE, 0);
+    } else if (nop == OP_SUB) {
+        uint16_t x = emit_node(OP_XOR, FLAG_PURE, 0, a, b, WIRE_NONE, 0);
+        uint16_t y = emit_node(OP_XOR, FLAG_PURE, 0, a, w, WIRE_NONE, 0);
+        uint16_t t = emit_node(OP_AND, FLAG_PURE, 0, x, y, WIRE_NONE, 0);
+        ovf = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT, t, emit_const_int(0), WIRE_NONE, 0);
+    } else if (nop == OP_MUL) {
+        /* The high half of a signed product must be the sign extension of
+         * the low half.  SMULH exists on every target that has BREAKPOINT. */
+        uint16_t hi = emit_node(OP_SMULH, FLAG_PURE, 0, a, b, WIRE_NONE, 0);
+        uint16_t sg = emit_node(OP_ASR_IMM, FLAG_PURE, 63, w, WIRE_NONE, WIRE_NONE, 0);
+        ovf = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE, hi, sg, WIRE_NONE, 0);
+    } else { /* OP_NEG: INT64_MIN is the only value without a positive twin */
+        uint16_t minv = emit_const_int((int64_t)((uint64_t)1 << 63));
+        ovf = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, a, minv, WIRE_NONE, 0);
+    }
+    flush_dirty_flops();
+    emit_node(OP_BRZ, 0, 0, ovf, WIRE_NONE, WIRE_NONE, (int32_t)lbl_ok);
+    flush_and_invalidate_flops();
+    emit_node(OP_BREAKPOINT, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, 0);
+    emit_label(lbl_ok);
+}
+
 static CType usual_arith_type(CType a, CType b) {
     if (ty_is_quad(a) || ty_is_quad(b)) return make_type(TY_F128);
     if (a.base == TY_F64 || b.base == TY_F64) return make_type(TY_F64);
@@ -1776,6 +1824,7 @@ static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
                 int64_t step = (lv.type.ptr_depth > 0) ? (int64_t)cf_type_size(cf_deref_type(lv.type)) : 1;
                 uint16_t one = emit_const_int(step);
                 next_w = emit_node(k == TOK_INC ? OP_ADD : OP_SUB, FLAG_PURE, 0, old_v.wire, one, WIRE_NONE, 0);
+                emit_overflow_check(k == TOK_INC ? OP_ADD : OP_SUB, old_v.wire, one, next_w, lv.type);
                 if (lv.type.ptr_depth == 0 && lv.type.base != TY_I32 && lv.type.base != TY_I64 && lv.type.base != TY_U64) {
                     next_w = coerce_wire(next_w, make_type(TY_I64), lv.type);
                 }
@@ -2540,6 +2589,7 @@ static ExprVal synth_unary(void) {
         }
         CType rt = (cf_type_size(v.type) < 4) ? make_type(TY_I32) : v.type;
         uint16_t w = emit_node(OP_NEG, FLAG_PURE, 0, v.wire, WIRE_NONE, WIRE_NONE, 0);
+        emit_overflow_check(OP_NEG, v.wire, WIRE_NONE, w, rt);
         if (rt.base == TY_U32) w = emit_node(OP_UXTW, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
         else if (rt.base == TY_I32) w = emit_node(OP_SXTW, FLAG_PURE, 0, w, WIRE_NONE, WIRE_NONE, 0);
         ExprVal r = { w, rt };
@@ -2631,6 +2681,7 @@ static ExprVal synth_unary(void) {
             int64_t step = (lv.type.ptr_depth > 0) ? (int64_t)cf_type_size(cf_deref_type(lv.type)) : 1;
             uint16_t one = emit_const_int(step);
             next_w = emit_node(k == TOK_INC ? OP_ADD : OP_SUB, FLAG_PURE, 0, old_v.wire, one, WIRE_NONE, 0);
+            emit_overflow_check(k == TOK_INC ? OP_ADD : OP_SUB, old_v.wire, one, next_w, lv.type);
             if (lv.type.ptr_depth == 0 && lv.type.base != TY_I32 && lv.type.base != TY_I64 && lv.type.base != TY_U64) {
                 next_w = coerce_wire(next_w, make_type(TY_I64), lv.type);
             }
@@ -2748,6 +2799,7 @@ static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
     default: cf_die((int)cur_line(), "invalid binary operator");
     }
     uint16_t w = emit_node(nop, FLAG_PURE, 0, lw, rw, WIRE_NONE, 0);
+    emit_overflow_check(nop, lw, rw, w, ct);
     if (ct.base == TY_U32 && (nop == OP_ADD || nop == OP_SUB || nop == OP_MUL || nop == OP_SHL)) {
         w = emit_node(OP_UXTW, FLAG_PURE | FLAG_NONNEG, 0, w, WIRE_NONE, WIRE_NONE, 0);
     } else if (ct.base == TY_I32 && (nop == OP_SHL)) {
@@ -5076,6 +5128,9 @@ static bool try_synth_simd_for_impl(uint32_t in_s, uint32_t in_e, uint32_t body_
                                CfStr iv_name, LocalVar *iv_loc,
                                bool bound_is_const, int64_t bound_c, LocalVar *bound_loc) {
     if (g_cf.cli_flags & CLI_VERILOG) return false;
+    /* The SIMD templates emit their own arithmetic, which would bypass the
+     * per-operation overflow checks; keep those loops scalar when enabled. */
+    if (g_cf.cli_flags & CLI_OVERFLOW) return false;
     if (g_cf.target_arch == ARCH_RV64) return false; /* RV64IMAFD baseline: scalar/unrolled path */
     if (g_cf.target_arch == ARCH_XTENSA) return false; /* no SIMD on ESP32/S2/S3 */
     if (g_cf.target_arch == ARCH_WASM) return false; /* scalar MVP; Wasm SIMD is a later phase */

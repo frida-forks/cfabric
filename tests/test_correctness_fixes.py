@@ -1297,6 +1297,62 @@ def line_number_cases():
     ]
 
 
+# --------------------------------------------------------------------------
+# --overflow-checks: signed overflow must trap (SIGTRAP), defined arithmetic
+# (unsigned wrap, in-range results) must not.
+# --------------------------------------------------------------------------
+def overflow_cases():
+    """(name, source, traps) -- traps means the process must die on SIGTRAP."""
+    def binop(ty, a, b, op):
+        return ("#include <stdio.h>\n"
+                "int main(void) {\n"
+                "    volatile %s x = %s, y = %s;\n"
+                "    %s r = x %s y;\n"
+                "    printf(\"%%lld\\n\", (long long)r);\n"
+                "    return 0;\n"
+                "}\n" % (ty, a, b, ty, op))
+
+    def neg(ty, a):
+        return ("#include <stdio.h>\n"
+                "int main(void) {\n"
+                "    volatile %s x = %s;\n"
+                "    %s r = -x;\n"
+                "    printf(\"%%lld\\n\", (long long)r);\n"
+                "    return 0;\n"
+                "}\n" % (ty, a, ty))
+
+    def incdec(ty, a, expr):
+        return ("#include <stdio.h>\n"
+                "int main(void) {\n"
+                "    volatile %s x = %s;\n"
+                "    %s;\n"
+                "    printf(\"%%lld\\n\", (long long)x);\n"
+                "    return 0;\n"
+                "}\n" % (ty, a, expr))
+
+    return [
+        ("i32_add_max", binop("int", "2147483647", "1", "+"), True),
+        ("i32_add_ok",  binop("int", "2147483646", "1", "+"), False),
+        ("i32_sub_min", binop("int", "-2147483647 - 1", "1", "-"), True),
+        ("i32_mul_max", binop("int", "2147483647", "2", "*"), True),
+        ("i32_mul_ok",  binop("int", "-100000", "3", "*"), False),
+        ("i32_neg_min", neg("int", "-2147483647 - 1"), True),
+        ("i32_neg_ok",  neg("int", "2147483647"), False),
+        ("i64_add_max", binop("long long", "9223372036854775807LL", "1", "+"), True),
+        ("i64_sub_min", binop("long long", "-9223372036854775807LL - 1", "1", "-"), True),
+        ("i64_mul_max", binop("long long", "9223372036854775807LL", "2", "*"), True),
+        ("i64_mul_ok",  binop("long long", "1000000000LL", "1000000000LL", "*"), False),
+        ("i64_neg_min", neg("long long", "-9223372036854775807LL - 1"), True),
+        ("i32_postinc_max", incdec("int", "2147483647", "x++"), True),
+        ("i32_preinc_max",  incdec("int", "2147483647", "++x"), True),
+        ("i32_predec_min",  incdec("int", "-2147483647 - 1", "--x"), True),
+        ("i32_preinc_ok",   incdec("int", "41", "++x"), False),
+        # unsigned wraps by definition: never a trap
+        ("u32_add_wrap", binop("unsigned", "4294967295u", "1u", "+"), False),
+        ("u64_add_wrap", binop("unsigned long long", "18446744073709551615ULL", "1ULL", "+"), False),
+    ]
+
+
 def main():
     print("\n=== Correctness-fix regressions ===")
     if not os.path.exists(CF):
@@ -1372,6 +1428,46 @@ def main():
             elif int(m.group(1)) != want:
                 print("  [FAIL] ln_%s: reported line %s, expected %d"
                       % (name, m.group(1), want))
+                fails += 1
+
+        # --- --overflow-checks ---
+        first_src = None
+        for name, src, traps in overflow_cases():
+            path = os.path.join(td, "ov_" + name + ".c")
+            open(path, "w").write(src)
+            if first_src is None:
+                first_src = path
+            for label, base in (("arm64", CF), ("x64", CF_X64)):
+                if not os.path.exists(base):
+                    continue
+                got = run([base, "--overflow-checks", path], cwd=td)
+                checked += 1
+                if traps and got.returncode != -5:
+                    print("  [FAIL] ov_%s [%s]: expected SIGTRAP, rc=%d %r"
+                          % (name, label, got.returncode,
+                             (got.stderr or got.stdout).strip()[:120]))
+                    fails += 1
+                elif not traps and got.returncode != 0:
+                    print("  [FAIL] ov_%s [%s]: expected success, rc=%d %r"
+                          % (name, label, got.returncode,
+                             (got.stderr or got.stdout).strip()[:120]))
+                    fails += 1
+        # Without the flag an overflowing add still wraps, as before.
+        if first_src is not None:
+            got = run([CF, first_src], cwd=td)
+            checked += 1
+            if got.returncode != 0:
+                print("  [FAIL] overflow check changed default semantics: rc=%d"
+                      % got.returncode)
+                fails += 1
+        # wasm lowers the trap to `unreachable`: at least it must compile.
+        if first_src is not None:
+            got = run([CF, "--wasm", "--overflow-checks", "-o",
+                       os.path.join(td, "ov.wasm"), first_src], cwd=td)
+            checked += 1
+            if got.returncode != 0:
+                print("  [FAIL] wasm overflow-check compile: rc=%d %r"
+                      % (got.returncode, (got.stderr or got.stdout).strip()[:120]))
                 fails += 1
 
     if fails:

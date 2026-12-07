@@ -162,6 +162,7 @@ enum CfTargetOs {
 #define CLI_HEATMAP       (1u << 20) /* print component & wire heat map summary */
 #define CLI_CHECKED       (1u << 21) /* verify the opt-in frontend subset */
 #define CLI_CHECKED_VIEWS (1u << 22) /* verify Vala local array views */
+#define CLI_OVERFLOW      (1u << 23) /* trap on signed integer overflow */
 
 /* ============================================================================
  * Token Struct (16 bytes)
