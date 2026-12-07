@@ -286,6 +286,7 @@ VType vala_type(VParser *p, bool required) {
     if (vala_kind(p) == '?' && (required || p->unit->tokens[p->pos + 1].kind == V_ID)) {
         if (!vala_is_pointer(type) || vala_is_struct(p, type))
             cf_die(vala_line(p), "Vala: nullable value types require boxing");
+        type.nullable = true;
         p->pos++;
     }
     if (unowned && !type.array && base != V_STRING && !vala_is_class(p, type) && !vala_is_delegate(type) && required)

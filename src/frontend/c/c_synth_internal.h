@@ -16,6 +16,8 @@ typedef struct {
     bool no_inline;
     bool weak;
     bool thread_local;
+    bool nonnull_all;
+    FnNullability nullability;
 } DeclAttributes;
 
 /* Interfaces shared by the declaration parser and expression/body lowering. */

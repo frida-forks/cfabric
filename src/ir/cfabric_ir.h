@@ -38,6 +38,7 @@
 #define MAX_TYPEDEFS      4096       /* Up to 4096 typedef aliases */
 #define CF_IDENT_SIZE     256        /* Identifier bytes, including the terminator */
 #define MAX_CALL_ARGS     127       /* C99 minimum for arguments and parameters */
+#define CF_PARAM_WORDS    ((MAX_CALL_ARGS + 63) / 64)
 
 /* Is the *host ABI* Darwin?  Emitted code follows the host it will run on, and
  * CFabric only ever emits for the machine it was built on, so this is a
@@ -556,6 +557,11 @@ typedef struct {
 } FnSig;
 
 typedef struct {
+    uint64_t nonnull_params[CF_PARAM_WORDS];
+    bool returns_nonnull;
+} FnNullability;
+
+typedef struct {
     CfStr    name;
     uint32_t quad_offset; /* Stack offset for a binary128 parameter. */
 } FunctionParam;
@@ -658,6 +664,7 @@ typedef struct {
     bool     weak;
     bool     thread_local;
     bool     weak_undefined;
+    FnNullability nullability;
     uint32_t asm_label;         /* offset plus one into the string pool */
     void    *resolved_addr;     /* dlsym(name); for a var, the object's address */
 } ExternFn;
@@ -702,6 +709,7 @@ typedef struct {
     bool     no_inline;
     bool     inline_hint;
     bool     weak;
+    FnNullability nullability;
     uint32_t local_mem_bytes;  /* Stack bytes for &local, local arrays & structs */
     bool     dynamic_stack;
     uint32_t jit_offset;       /* Byte offset of prologue in jit_buf */

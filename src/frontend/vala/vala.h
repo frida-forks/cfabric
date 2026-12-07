@@ -31,7 +31,7 @@ enum { V_STRING = TY_ARM_VA_LIST + 1, V_NULL, V_DELEGATE_BASE, V_GTYPE = V_DELEG
 typedef struct {
     uint16_t base;
     uint8_t stars;
-    bool array, unowned;
+    bool array : 1, unowned : 1, nullable : 1;
     uint8_t enum_kind;
 } VType;
 

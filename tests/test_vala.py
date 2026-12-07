@@ -1382,6 +1382,30 @@ def main():
         assert "CORE_CALL" not in netlist.stderr and "stack=0B" in netlist.stderr, netlist.stderr
         expect(run(*posix_cli, optimized, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
 
+        nullable = fixture(directory, "nullable.vala", """
+            int twice (int*? p) {
+                if (p == null) return 1;
+                if (p == null) return 2;
+                return *p;
+            }
+            int replaced (int*? p, int*? other) {
+                if (p == null) return 1;
+                p = other;
+                if (p == null) return 2;
+                return *p;
+            }
+            int main () {
+                int value = 39;
+                return twice (&value) + twice (null) + replaced (&value, null);
+            }
+        """)
+        optimized_nulls = run(*posix_cli, "--netlist", nullable)
+        expect(optimized_nulls, code=42)
+        for name, count in (("twice", 1), ("replaced", 2)):
+            body = optimized_nulls.stderr.split(f"=== IP Core: {name} (", 1)[1].split("=== IP Core:", 1)[0]
+            assert sum(line.split()[1].startswith("BR") for line in body.splitlines()[1:]) == count, body
+        expect(run(*posix_cli, nullable, env={**os.environ, "CF_NO_OPT": "1"}), code=42)
+
         wasm = directory / "program.wasm"
         expect(run(*posix_cli, "--wasm", "-o", wasm, optimized))
         if shutil.which("node"):

@@ -201,6 +201,29 @@ static void parse_alignment_spec(DeclAttributes *attrs, bool standard) {
     if (value > attrs->alignment) attrs->alignment = (uint8_t)value;
 }
 
+static void parse_nonnull(DeclAttributes *attrs) {
+    if (peek_kind() != TOK_LPAREN) {
+        attrs->nonnull_all = true;
+        return;
+    }
+    cf_token_pos++;
+    if (peek_kind() == TOK_RPAREN) {
+        cf_token_pos++;
+        attrs->nonnull_all = true;
+        return;
+    }
+    for (;;) {
+        int64_t index = cf_parse_const_expr();
+        if (index >= 1 && index <= MAX_CALL_ARGS) {
+            unsigned param = (unsigned)index - 1;
+            attrs->nullability.nonnull_params[param / 64] |= UINT64_C(1) << (param % 64);
+        }
+        if (peek_kind() != TOK_COMMA) break;
+        cf_token_pos++;
+    }
+    expect_tok(TOK_RPAREN, "')' after nonnull arguments");
+}
+
 void cf_parse_gnu_attributes(DeclAttributes *attrs) {
     do {
         cf_token_pos++;
@@ -226,12 +249,18 @@ void cf_parse_gnu_attributes(DeclAttributes *attrs) {
                 if (attrs) attrs->weak = true;
             } else if (cf_str_eq(name, CF_STR_LIT("noinline"))) {
                 if (attrs) attrs->no_inline = true;
+            } else if (cf_str_eq(name, CF_STR_LIT("nonnull")) && attrs) {
+                parse_nonnull(attrs);
+            } else if (cf_str_eq(name, CF_STR_LIT("returns_nonnull")) && attrs &&
+                       peek_kind() != TOK_LPAREN) {
+                attrs->nullability.returns_nonnull = true;
             } else {
                 if (!(cf_str_eq(name, CF_STR_LIT("unused")) ||
                       cf_str_eq(name, CF_STR_LIT("deprecated")) ||
                       cf_str_eq(name, CF_STR_LIT("warn_unused_result")) ||
                       cf_str_eq(name, CF_STR_LIT("format")) ||
                       cf_str_eq(name, CF_STR_LIT("nonnull")) ||
+                      cf_str_eq(name, CF_STR_LIT("returns_nonnull")) ||
                       cf_str_eq(name, CF_STR_LIT("nothrow")) ||
                       cf_str_eq(name, CF_STR_LIT("malloc")) ||
                       cf_str_eq(name, CF_STR_LIT("alloc_size")) ||

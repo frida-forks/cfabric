@@ -22,6 +22,8 @@ void vala_branch(VParser *p, uint8_t op, uint16_t condition, uint32_t label) {
 }
 
 bool vala_types_equal(VType a, VType b) {
+    /* Existing type compatibility compares representation. Checked
+     * nullability rules use the qualifier separately. */
     return a.base == b.base && a.stars == b.stars && a.array == b.array;
 }
 

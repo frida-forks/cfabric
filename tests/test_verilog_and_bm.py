@@ -82,6 +82,58 @@ def test_verilog():
         else:
             print("  [SKIP] verilator not installed")
 
+    nullability = """
+    long read(long tag, long *p, long *q) __attribute__((nonnull(2)));
+    long read(long tag, long *p, long *q) {
+        if (!p) return -1;
+        if (!q) return tag;
+        return *p + *q;
+    }
+    long *identity(long *p) __attribute__((noinline, returns_nonnull));
+    long *identity(long *p) { return p; }
+    long result(long *p) {
+        long *q = identity(p);
+        if (!q) return -1;
+        return *q;
+    }
+    long replaced(long *p, long *q) __attribute__((nonnull(1)));
+    long replaced(long *p, long *q) {
+        p = q;
+        if (!p) return -1;
+        return *p;
+    }
+    """
+    emitted = run([CF, "--verilog", "--netlist", "-e", nullability])
+    assert emitted.returncode == 0, emitted.stderr
+    expected_checks = {"read": 1, "result": 0, "replaced": 1}
+    for name, count in expected_checks.items():
+        rtl = emitted.stdout.split(f"module {name} (", 1)[1].split("endmodule", 1)[0]
+        assert rtl.count(") next_state = ST_BB") == count, rtl
+
+    native = nullability + """
+    void clear(long **p) { *p = 0; }
+    long aliased(long *p) {
+        if (!p) return -1;
+        clear(&p);
+        if (!p) return -2;
+        return *p;
+    }
+    long joined(long *p, int skip) {
+        if (!skip && !p) return -1;
+        if (!p) return -2;
+        return *p;
+    }
+    int main(void) {
+        long value = 5;
+        return !(read(7, &value, 0) == 7 && result(&value) == 5 &&
+                 replaced(&value, 0) == -1 && aliased(&value) == -2 &&
+                 joined(0, 1) == -2 && joined(0, 0) == -1);
+    }
+    """
+    executed = run([CF, "-e", native])
+    assert executed.returncode == 0, executed.stderr
+    print("  [PASS] nullability contracts and reassignment in Verilog")
+
 
 def test_bare_metal_arm64():
     print("\n=== Bare-Metal ARM64 EL1 Kernel Test ===")

@@ -2834,6 +2834,161 @@ static bool is_opt_branch(uint8_t op) {
            op == OP_BR_CMP || op == OP_BR_CMP_IMM || op == OP_BR_FCMP;
 }
 
+/* Decode a comparison against zero. The result is the tested value and
+ * whether a nonzero value makes the comparison true or the branch taken. */
+static uint16_t null_test(const Node *n, bool *on_nonzero) {
+    uint16_t wire = resolve_copy(n->in0);
+    if (n->op == OP_LNOT || n->op == OP_BRZ || n->op == OP_BRNZ) {
+        *on_nonzero = n->op == OP_BRNZ;
+        if (n->op == OP_LNOT || wire == WIRE_NONE) return wire;
+        const Node *cond = &g_cf.nodes[wire];
+        if (cond->op == OP_LNOT || cond->op == OP_CMP || cond->op == OP_CMP_IMM) {
+            bool cond_nonzero;
+            uint16_t tested = null_test(cond, &cond_nonzero);
+            if (tested != WIRE_NONE) {
+                *on_nonzero = *on_nonzero == cond_nonzero;
+                return tested;
+            }
+        }
+        return wire;
+    }
+
+    if (n->aux != CC_EQ && n->aux != CC_NE) return WIRE_NONE;
+    *on_nonzero = n->aux == CC_NE;
+    if (n->op == OP_CMP_IMM) return n->imm == 0 ? wire : WIRE_NONE;
+    if (n->op == OP_BR_CMP_IMM) return n->next == 0 ? wire : WIRE_NONE;
+    if (n->op == OP_CMP || n->op == OP_BR_CMP) {
+        uint16_t rhs = resolve_copy(n->in1);
+        int64_t value;
+        if (is_int_const(rhs, &value) && value == 0) return wire;
+        if (is_int_const(wire, &value) && value == 0) return rhs;
+    }
+    return WIRE_NONE;
+}
+
+static uint16_t stable_pointer_param(uint16_t wire, const uint64_t *params) {
+    if (wire == WIRE_NONE || g_cf.nodes[wire].op != OP_FFLOP_RD) return WIRE_NONE;
+    uint32_t slot = (uint32_t)g_cf.nodes[wire].imm;
+    if (slot >= MAX_CALL_ARGS || !(params[slot / 64] & (UINT64_C(1) << (slot % 64))))
+        return WIRE_NONE;
+    return (uint16_t)slot;
+}
+
+static bool call_returns_nonnull(uint16_t wire) {
+    const Node *value = &g_cf.nodes[wire];
+    uint32_t id = (uint32_t)value->imm;
+    if (value->op == OP_CORE_CALL && id < g_cf.core_count)
+        return g_cf.cores[id].nullability.returns_nonnull;
+    if (value->op == OP_EXTERN_CALL && id < g_cf.extern_count)
+        return g_cf.externs[id].nullability.returns_nonnull;
+    return false;
+}
+
+/* The first nullability pass follows the tested parameter along fallthrough
+ * and single-predecessor forward edges. Mutable and address-taken parameters
+ * require value tracking beyond this pass. Address-taken slots lower to
+ * memory, so a reload cannot inherit the fact attached to the incoming slot. */
+static void pass_null_checks(const IPCore *core, bool has_result_contracts) {
+    if (core->label_addresses || core->has_tail_call) return;
+    uint64_t params[CF_PARAM_WORDS] = {0};
+    bool has_pointer_param = false;
+    for (unsigned i = 0; i < core->num_params && i < MAX_CALL_ARGS; i++) {
+        if (g_cf.param_types[core->param_offset + i].ptr_depth) {
+            params[i / 64] |= UINT64_C(1) << (i % 64);
+            has_pointer_param = true;
+        }
+    }
+    if (!has_pointer_param && !(has_result_contracts && core->has_calls)) return;
+
+    uint32_t start = core->start_node, end = core->end_node;
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        switch (n->op) {
+        case OP_LABEL:
+            s_opt_lbl_uses[n->imm] = 0;
+            break;
+        case OP_FFLOP_WR:
+            if ((uint32_t)n->imm < MAX_CALL_ARGS)
+                params[n->imm / 64] &= ~(UINT64_C(1) << (n->imm % 64));
+            break;
+        case OP_SWITCH_TBL: case OP_JMP_IND: case OP_CORE_TAIL:
+            return;
+        default:
+            break;
+        }
+    }
+
+    /* A label records one predecessor, or UINT32_MAX for multiple branches.
+     * The scan below accounts for fallthrough separately. */
+    for (uint32_t i = start; i < end; i++) {
+        const Node *n = &g_cf.nodes[i];
+        if (!(n->flags & FLAG_DEAD) && is_opt_branch(n->op)) {
+            uint32_t *pred = &s_opt_lbl_uses[n->imm];
+            *pred = *pred ? UINT32_MAX : i + 1;
+        }
+    }
+
+    uint16_t known_slot = WIRE_NONE;
+    uint32_t constants[2] = {UINT32_MAX, UINT32_MAX};
+    bool fallthrough = true;
+    for (uint32_t i = start; i < end; i++) {
+        Node *n = &g_cf.nodes[i];
+        if (n->flags & FLAG_DEAD) continue;
+        if (n->op == OP_LABEL) {
+            uint32_t pred = s_opt_lbl_uses[n->imm];
+            if (!pred) continue;
+            known_slot = WIRE_NONE;
+            if (!fallthrough && pred <= i) {
+                bool on_nonzero;
+                uint16_t wire = null_test(&g_cf.nodes[pred - 1], &on_nonzero);
+                if (wire != WIRE_NONE && on_nonzero)
+                    known_slot = stable_pointer_param(wire, params);
+            }
+            fallthrough = true;
+            continue;
+        }
+        if (!fallthrough) continue;
+        if (n->op == OP_JMP || n->op == OP_RET) {
+            fallthrough = false;
+            continue;
+        }
+        switch (n->op) {
+        case OP_LNOT: case OP_CMP: case OP_CMP_IMM:
+        case OP_BRZ: case OP_BRNZ: case OP_BR_CMP: case OP_BR_CMP_IMM:
+            break;
+        default:
+            continue;
+        }
+
+        bool on_nonzero;
+        uint16_t wire = null_test(n, &on_nonzero);
+        if (wire == WIRE_NONE) continue;
+        uint16_t slot = stable_pointer_param(wire, params);
+        bool nonnull = slot != WIRE_NONE &&
+            (slot == known_slot ||
+             (core->nullability.nonnull_params[slot / 64] & (UINT64_C(1) << (slot % 64))));
+        bool branch = is_opt_branch(n->op);
+        if (nonnull || (has_result_contracts && call_returns_nonnull(wire))) {
+            n->in0 = n->in1 = n->in2 = WIRE_NONE;
+            if (branch) {
+                n->op = on_nonzero ? OP_JMP : OP_NOP;
+                if (!on_nonzero) n->flags |= FLAG_DEAD;
+                fallthrough = !on_nonzero;
+            } else {
+                if (constants[on_nonzero] == UINT32_MAX)
+                    constants[on_nonzero] = cf_add_const(on_nonzero);
+                n->op = OP_CONST;
+                n->imm = (int32_t)constants[on_nonzero];
+                n->flags = FLAG_PURE | FLAG_NONNEG | FLAG_BOOL;
+            }
+            g_cf.stat_const_fold++;
+        } else if (branch && !on_nonzero && slot != WIRE_NONE) {
+            known_slot = slot;
+        }
+    }
+}
+
 /* ============================================================================
  * Pass 4a: General Netlist Branchless If-Conversion (Diamond -> OP_MUX)
  * Converts short straight-line if/else diamonds (including symmetric conditional
@@ -7565,8 +7720,10 @@ void cf_opt_netlist(void) {
      * because compile time is a first-class metric here: when a pass is made
      * faster the next one simply becomes the hot spot, and guessing which one
      * wastes more time than these four counters cost. */
-    static int64_t pass_ns[14];
-    static const char *pass_names[14];
+    enum { P_CAS, P_SROA, P_TAIL, P_IFC, P_IDIOM, P_DIV, P_DSP, P_DCE,
+           P_INLINE, P_LICM, P_PEEL, P_HOIST, P_OUTLINE, P_CFG, P_NULL, P_COUNT };
+    static int64_t pass_ns[P_COUNT];
+    static const char *pass_names[P_COUNT];
     static int trace = -1;
     if (trace < 0) trace = getenv("CF_OPT_TRACE") != NULL;
     memset(pass_ns, 0, sizeof(pass_ns));
@@ -7577,8 +7734,6 @@ void cf_opt_netlist(void) {
         if (trace) pass_ns[slot] += cf_now_ns() - _t0;                \
     } while (0)
 #define OPT_NAME(slot, text) do { pass_names[slot] = (text); } while (0)
-    enum { P_CAS, P_SROA, P_TAIL, P_IFC, P_IDIOM, P_DIV, P_DSP, P_DCE,
-           P_INLINE, P_LICM, P_PEEL, P_HOIST, P_OUTLINE, P_CFG };
     OPT_NAME(P_CAS, "const_and_sr"); OPT_NAME(P_SROA, "sroa");
     OPT_NAME(P_TAIL, "tail_accum");
     OPT_NAME(P_IFC, "if_convert");   OPT_NAME(P_IDIOM, "bit_idioms");
@@ -7587,6 +7742,7 @@ void cf_opt_netlist(void) {
     OPT_NAME(P_LICM, "licm");        OPT_NAME(P_PEEL, "loop_peel");
     OPT_NAME(P_HOIST, "hoist_globals");
     OPT_NAME(P_OUTLINE, "outline_cold"); OPT_NAME(P_CFG, "cfg_peephole");
+    OPT_NAME(P_NULL, "null_checks");
 
     cf_opt_validate_parallel();
     cf_opt_validate_unrolled();
@@ -7599,10 +7755,17 @@ void cf_opt_netlist(void) {
         return;
     }
 
+    bool has_result_contracts = false;
+    for (uint32_t i = 0; i < g_cf.core_count && !has_result_contracts; i++)
+        has_result_contracts = g_cf.cores[i].nullability.returns_nonnull;
+    for (uint32_t i = 0; i < g_cf.extern_count && !has_result_contracts; i++)
+        has_result_contracts = g_cf.externs[i].nullability.returns_nonnull;
+
     /* Round 1: Optimize every core so leaf sizes & dead writes are accurate before inlining */
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         IPCore *core = &g_cf.cores[c];
         if (!cf_core_has_body(core)) continue;
+        OPT_PASS(P_NULL, pass_null_checks(core, has_result_contracts));
         OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
         if (!core->label_addresses) {
             bool sroa_ch = false;
@@ -7737,7 +7900,7 @@ void cf_opt_netlist(void) {
 
     if (trace) {
         fprintf(stderr, "[opt]");
-        for (int i = 0; i <= P_CFG; i++) {
+        for (int i = 0; i < P_COUNT; i++) {
             if (pass_names[i] && pass_ns[i] > 0)
                 fprintf(stderr, " %s=%.3f", pass_names[i], (double)pass_ns[i] / 1e6);
         }

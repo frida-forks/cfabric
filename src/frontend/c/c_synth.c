@@ -3574,6 +3574,29 @@ static void add_local_var(CfStr name, CType ty, bool has_init, uint8_t alignment
 }
 
 
+static void merge_function_nullability(FnNullability *dst, const FnNullability *src) {
+    for (unsigned i = 0; i < CF_PARAM_WORDS; i++)
+        dst->nonnull_params[i] |= src->nonnull_params[i];
+    dst->returns_nonnull |= src->returns_nonnull;
+}
+
+static FnNullability function_nullability(FnSig sig, const DeclAttributes *attrs) {
+    FnNullability result = {
+        .returns_nonnull = sig.ret_type.ptr_depth && attrs->nullability.returns_nonnull,
+    };
+    bool has_param_contract = attrs->nonnull_all;
+    for (unsigned w = 0; w < CF_PARAM_WORDS; w++)
+        has_param_contract |= attrs->nullability.nonnull_params[w] != 0;
+    if (!has_param_contract) return result;
+    for (unsigned i = 0; i < sig.num_params; i++) {
+        if (!g_cf.param_types[sig.param_offset + i].ptr_depth) continue;
+        uint64_t bit = UINT64_C(1) << (i % 64);
+        if (attrs->nonnull_all || (attrs->nullability.nonnull_params[i / 64] & bit))
+            result.nonnull_params[i / 64] |= bit;
+    }
+    return result;
+}
+
 /* Register (or refresh) an extern *object*: `extern int x;`.  Its address
  * comes from dlsym at run time (or from the link symbol table), and uses of the
  * name load/store at the object's real type. */
@@ -3678,6 +3701,8 @@ static void synth_local_decl(void) {
                 g_cf.externs[eid].num_params = sig.num_params;
                 g_cf.externs[eid].is_variadic = sig.is_variadic;
                 g_cf.externs[eid].visibility = cf_merge_visibility(g_cf.externs[eid].visibility, attrs.visibility);
+                FnNullability nullability = function_nullability(sig, &attrs);
+                merge_function_nullability(&g_cf.externs[eid].nullability, &nullability);
                 if (attrs.no_inline) {
                     int cid = cf_synth_find_symbol(SYM_CORE, name);
                     if (cid >= 0) g_cf.cores[cid].no_inline = true;
@@ -8573,6 +8598,8 @@ static void register_function_prototype(CfStr name, FnSig sig, DeclAttributes at
     uint8_t visibility = cf_merge_visibility(ef->visibility, attrs.visibility);
     bool no_inline = ef->no_inline || attrs.no_inline;
     bool weak = ef->weak || attrs.weak;
+    FnNullability nullability = function_nullability(sig, &attrs);
+    merge_function_nullability(&nullability, &ef->nullability);
     if (ef->asm_label) {
         if (label && strcmp(g_cf.str_pool + label - 1, g_cf.str_pool + ef->asm_label - 1))
             cf_die((int)cur_line(), "conflicting assembler labels for '%.*s'", CF_STR_FMT(name));
@@ -8588,10 +8615,12 @@ static void register_function_prototype(CfStr name, FnSig sig, DeclAttributes at
     ef->visibility = visibility;
     ef->no_inline = no_inline;
     ef->weak = weak;
+    ef->nullability = nullability;
     int cid = cf_synth_find_symbol(SYM_CORE, name);
     if (cid >= 0) {
         g_cf.cores[cid].no_inline |= no_inline;
         g_cf.cores[cid].weak |= weak;
+        merge_function_nullability(&g_cf.cores[cid].nullability, &nullability);
     }
 }
 
@@ -9038,6 +9067,8 @@ void cf_synth_program(void) {
                         c->is_static   = 1;
                     }
                     g_cf.cores[cid].no_inline |= attrs.no_inline;
+                    FnNullability nullability = function_nullability(sig, &attrs);
+                    merge_function_nullability(&g_cf.cores[cid].nullability, &nullability);
                 }
             } else if (peek_kind() == TOK_LBRACE) {
                 int cid = cf_synth_find_symbol(SYM_CORE, name);
@@ -9078,6 +9109,9 @@ void cf_synth_program(void) {
                                                       attrs.visibility);
                 bool no_inline = attrs.no_inline || (cid >= 0 && g_cf.cores[cid].no_inline) ||
                                  (eid >= 0 && g_cf.externs[eid].no_inline);
+                FnNullability nullability = function_nullability(sig, &attrs);
+                if (cid >= 0) merge_function_nullability(&nullability, &g_cf.cores[cid].nullability);
+                if (eid >= 0) merge_function_nullability(&nullability, &g_cf.externs[eid].nullability);
                 if (cid < 0) {
                     if (g_cf.core_count >= MAX_CORES) cf_die((int)cur_line(), "too many functions");
                     cid = (int)g_cf.core_count++;
@@ -9096,6 +9130,7 @@ void cf_synth_program(void) {
                 c->visibility = visibility;
                 c->no_inline = no_inline;
                 c->weak = attrs.weak || (eid >= 0 && g_cf.externs[eid].weak);
+                c->nullability = nullability;
 
                 if (cf_str_eq(name, CF_STR_LIT("main")) || cf_str_eq(name, CF_STR_LIT("kmain"))) {
                     g_cf.main_core_id = cid;
@@ -9281,6 +9316,7 @@ void cf_synth_program(void) {
             ef->ret_type   = g_cf.cores[i].ret_type;
             ef->param_offset = g_cf.cores[i].param_offset;
             ef->num_params = g_cf.cores[i].num_params;
+            ef->nullability = g_cf.cores[i].nullability;
         }
     }
     /* ---- Pass B: Synthesize every defined IP Core ---- */

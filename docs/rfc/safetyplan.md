@@ -26,24 +26,25 @@ tests. Keep it stable if the title or delivery order changes.
 
 Vala lowers typed source directly to the netlist. It already emits retain,
 copy, release, and scope cleanup. Its `(owned)` transfer leaves `null` in the
-source. The parser accepts `?` on reference types and discards the qualifier.
-ARM64 smoke probes showed that a nullable dereference can lower to a plain
-load and that a repeated null test can survive optimization. Vala is a real
-first client for the shared verifier and already has ABI and cleanup hooks
-the verifier can build on.
+source. The parser retains `?` on reference types. Existing Vala
+compilation can lower a nullable dereference to a plain load. Vala already
+has ABI and cleanup hooks the verifier can build on.
 [Vala type parsing](../../src/frontend/vala/parser.c) ·
 [Vala expressions](../../src/frontend/vala/expr.c) ·
 [Vala ownership roadmap](../../src/frontend/vala/ROADMAP.md)
 
 Fab and the legacy micro-frontends translate to C. Fab emits `restrict` for
 pointer types, and the C parser currently consumes that qualifier without
-recording it at that point. The C declaration parser also skips GNU
-`nonnull`. A frontend using this verifier needs to preserve source-level
-ownership, lifetime, and nullability before translation or through an explicit
-interface to lowering.
+recording it at that point. C records GNU `nonnull` and `returns_nonnull` on
+direct function declarations. The shared optimizer uses those contracts
+and dominating tests of stable pointer parameters to fold comparisons
+against zero. A frontend using the verifier needs to preserve source-level
+ownership, lifetime, and nullability before translation or through an
+explicit interface to lowering.
 [Fab lowering](../../src/frontend/fab/fab_synth.c) ·
 [Micro frontend pipeline](../../src/micro/micro_common.c) ·
-[C declaration parser](../../src/frontend/c/c_decl.c)
+[C declaration parser](../../src/frontend/c/c_decl.c) ·
+[Null-check optimization](../../src/ir/opt.c)
 
 MicroRust currently translates a numeric and HLS subset to C. Rust source
 ownership needs a frontend that preserves Rust types, places, and lifetime
@@ -58,6 +59,13 @@ and was rejected on x64.
 [Netlist definitions](../../src/ir/cfabric_ir.h) ·
 [C atomic builtins](../../src/frontend/c/c_synth.c) ·
 [Metal atomics](../gpu-targets.md#supported-netlist-subset)
+
+Verilog lowers branches and memory operations into separate FSM states. Its
+memory ports have a write enable but no read-request signal. A branch can
+skip the state that samples read data. Suppressing a transaction at an
+attached device requires a protocol that indicates when a read is issued.
+The emitter currently warns about some unsupported opcodes and continues.
+[Verilog emitter](../../src/fpga/verilog.c)
 
 ## Adoption and build cost
 
@@ -89,14 +97,35 @@ binary size, and peak memory for the existing C and Vala paths. Extend
 builds with the verifier excluded, included with checked mode off, and
 included with checked mode on. Measure checked builds on small functions,
 branch-heavy functions, large functions, and borrow-heavy loops. Record
-verifier time, peak scratch memory, emitted code size, guard count, and
-drop-flag count. Compare median and tail latency across repeated runs with the
-same host, compiler flags, and inputs.
+verifier time, peak scratch memory, scratch allocation count, emitted code
+size, guard count, and drop-flag count.
+
+Record before-and-after results for each SAF work item as it lands. Use the
+revision immediately before the item and its completed revision, with the
+same inputs, flags, host, toolchain, and optimization setting. Report
+compiler wall time and generated-code execution time separately. For
+native execution, time a repeatable workload that runs the generated
+function enough times to distinguish its cost from process startup. For
+Verilog report clock cycles from accepted start through completion at the
+same clock configuration. Where the item changes the RTL, also report
+synthesized maximum frequency when the same FPGA toolchain and constraints
+are available. Keep simulator wall time separate from hardware execution
+latency.
+
+Record the revisions, commands, workload sizes, warmup and sample counts,
+median, tail, and relative change. Include both the disabled path and the
+checked path when supported. Measure the same accepted input on both
+revisions for a direct comparison. If a checked feature is newly available,
+report its checked cost alongside the comparable legacy workload and label
+the difference in guarantees. For compile-only work, report compiler
+measurements, compare the emitted output, and mark generated execution
+timings as unavailable only when there is no executable workload. Attach
+the results to the corresponding SAF review so later items can be measured
+independently.
 
 The disabled path should stay within baseline measurement noise and preserve
 legacy golden output. Set checked-mode budgets from the first measured
-implementation before widening the supported subset. Report the cost and
-code generation effect of each analysis as it lands. Keep check elimination
+implementation before widening the supported subset. Keep check elimination
 out of the correctness requirement when a language permits a cheap runtime
 guard.
 [Compile telemetry](../../src/ir/codegen.c) ·
@@ -126,9 +155,10 @@ Authorize unsafe operations individually. Keep initialization, typing, and
 borrow checks active around them. The compiler, checked lowering and backend,
 runtime, and trusted unsafe or foreign code form the trust boundary. Specify
 arithmetic behavior and failure semantics for the subset as part of this
-contract. Start with single-threaded checked code on hosted ARM64 and
-abort-on-panic. Add unwinding only when the graph and runtime can represent
-and test cleanup on unwind edges.
+contract. Start with single-threaded checked code. On hosted ARM64, a failed
+runtime check traps. For the first checked Verilog fixture, it completes the
+invocation with an error indication. Add unwinding only when the graph and
+runtime can represent and test cleanup on unwind edges.
 [Rust Reference on undefined behavior](https://doc.rust-lang.org/reference/behavior-considered-undefined.html) ·
 [Unsafe Rust](https://doc.rust-lang.org/book/ch20-01-unsafe-rust.html)
 
@@ -152,26 +182,38 @@ null assignment, while a move-only frontend can leave the source unavailable.
 Add a structural verifier for types, operands, place projections, control
 flow, call signatures, permissions, and allowed origins of references and
 other restricted values. Run it before lowering every checked function.
-Use small IR fixtures to test it directly, then add a Vala adapter that
-builds checked IR before emitting netlist nodes. Keep reference nullability in
-Vala's source types and validate behavior against the compatibility policy
-defined in its roadmap. Treat boxed nullable scalars and weak reference
-representation as separate ABI and runtime work.
+Use small IR fixtures to test it directly. Start the frontend adapters with
+direct C functions and Vala reference types. Preserve C's GNU `nonnull` and
+`returns_nonnull` on resolved function signatures, including across
+redeclarations. Preserve Vala's `?` in its source types and validate
+behavior against the compatibility policy defined in its roadmap. Both
+adapters feed the same verifier before emitting netlist nodes. Treat boxed
+nullable scalars and weak reference representation as separate ABI and
+runtime work. Fab can reuse the C adapter for contracts carried through its
+generated C and needs its own mapping when source ownership and lifetimes
+become available.
 [Rust MIR](https://rustc-dev-guide.rust-lang.org/mir/) ·
-[Vala compatibility roadmap](../../src/frontend/vala/ROADMAP.md)
+[Vala compatibility roadmap](../../src/frontend/vala/ROADMAP.md) ·
+[GNU function attributes](https://gcc.gnu.org/onlinedocs/gcc/Common-Attributes.html#nonnull)
 
 <a name="saf-005"></a>
 ### SAF-005 · Solve facts per function with reusable scratch space
 
-Assign dense IDs to blocks, places, and borrows. Reuse an arena or equivalent
-bounded scratch storage and release the function's analysis data after
-lowering. Use a linear transfer pass for straight-line bodies and queue blocks
-whose input changes when handling joins and loops. Store common facts in
-compact bitsets and create projected place and region data only when needed.
-Use one dataflow framework for the analyses while keeping their transfer rules
-and diagnostics explicit. Check capacity failures instead of truncating the
-graph or silently skipping a proof.
+Assign dense IDs to blocks, tracked values, places, and loans. Allocate their
+tables from bounded scratch storage owned by the compilation context. Acquire
+scratch on demand and reset it after lowering each function so capacity can
+be reused. Use flat arrays and avoid individual allocations for blocks,
+operations, and facts. Track only values relevant to each analysis.
+
+Use a linear transfer pass for straight-line bodies and queue blocks whose
+input changes when handling joins and loops. Store common facts in packed
+bitsets at block boundaries. Create projected place and region data only
+when needed. For bodies with joins or loops, report diagnostics and decide
+which checks can be removed using the converged facts. Use one dataflow
+framework while keeping each analysis's transfer rules explicit. Diagnose
+capacity failures in checked compilation.
 [Rust MIR dataflow](https://rustc-dev-guide.rust-lang.org/mir/dataflow.html) ·
+[CFabric register liveness](../../src/ir/pnr.c#L432) ·
 [CFabric capacity limits](../architecture.md#7-capacity-limits)
 
 <a name="saf-006"></a>
@@ -192,8 +234,10 @@ value after a move when its language defines one.
 
 Associate refinements with the exact tested value. After `if (p == null)
 return`, the surviving edge proves that the tested value is non-null.
-Assignment replaces the fact. Calls and stores invalidate facts about
-storage they may write through an alias. An unchanged local snapshot can
+Copies preserve the fact for the copied value and assignment changes which
+value a place holds. At a join, keep only the guarantees that hold on every
+reachable incoming edge. Calls and stores invalidate facts about storage
+they may write through an alias. An unchanged local snapshot can
 retain the null fact, while a separate lifetime proof establishes whether
 its pointee remains live. Similarly, matching `Some(xs)` in an optional slice
 proves that the slice exists. Indexing still requires a proof or a runtime
@@ -309,6 +353,16 @@ the ABI boundary when they can be checked locally. A null test can validate
 an address property, while the wrapper still owes the lifetime and aliasing
 guarantees. Include asynchronous callbacks and out parameters when those
 forms gain checked support.
+
+In checked code, a C `nonnull` parameter requires a non-null argument and
+`returns_nonnull` requires a non-null result. Check the obligation at the
+call or definition, use a boundary guard when the checked mode permits one,
+or record an explicitly trusted foreign contract. Seed analysis facts only
+from an established obligation. Keep GNU C's optimization semantics for the
+attribute distinct from the checked-mode guarantee. Vala declarations feed
+the same analysis, with the Vala adapter defining which boundaries require
+validation. Borrowing from either language also requires known storage and
+access permissions.
 [Vala native calls](../vala.md#native-calls) ·
 [Vala binding ownership](https://docs.vala.dev/developer-guides/bindings/writing-a-vapi-manually/05-00-fundamentals-of-binding-a-c-function/05-02-ownership.html)
 
@@ -334,9 +388,20 @@ Keep the 16-byte `Node` layout. Consider scoped alias or dereferenceability
 facts for the optimizer only once the netlist needs them and transformations
 know how to maintain them. Keep guards when a transformation cannot establish
 their redundancy.
+
+Use the same guard and failure edges for ARM64 and Verilog. Lower an
+unproven access to a guard that controls entry to the access state. Map
+failure to a native trap on ARM64 and a clocked error completion on Verilog.
+Define result validity and reset behavior for that completion. Keep
+guard-dependent requests and writes off the failure path. For external
+memory, require an explicit request indication before admitting checked
+reads with observable transactions. Start with a statically identified
+memory region and the access widths supported by the fixture. Reject
+unsupported checked operations before emitting RTL.
 [Netlist validator](../../src/ir/netlist_dump.c) ·
 [Optimization passes](../../src/ir/opt.c) ·
-[Node layout](../../src/ir/cfabric_ir.h)
+[Node layout](../../src/ir/cfabric_ir.h) ·
+[Verilog emitter](../../src/fpga/verilog.c)
 
 <a name="saf-013"></a>
 ### SAF-013 · Share target-aware atomic validation and lowering
@@ -391,6 +456,11 @@ cases. Compare the linear fast path with the general solver on generated
 straight-line bodies, and test the worklist on small graphs with joins and
 back edges.
 
+Simulate the first shared bounded-access fixture on Verilog. Check that the
+success path accesses the expected address and returns the expected value.
+Check that the failure path completes with an error and issues no memory
+request. Run both cases with optimization on and off.
+
 Add tests for checked CLI and library entry points as they are enabled.
 Compare supported Vala behavior with the pinned `valac` reference. When safe
 threads land, cover rejected transfers, memory-ordering litmus tests, and
@@ -398,18 +468,23 @@ multithreaded stress tests on each supported target. Keep the legacy golden
 check and performance baseline from [SAF-002](#saf-002) in the release criteria.
 [Vala conformance criteria](../../src/frontend/vala/ROADMAP.md#conformance-criteria) ·
 [Hosted atomic tests](../../tests/test_hosted.py) ·
-[GPU atomic tests](../../tests/test_gpu_targets.py)
+[GPU atomic tests](../../tests/test_gpu_targets.py) ·
+[Verilog simulation tests](../../tests/test_fpga_hls.py)
 
 <a name="saf-016"></a>
-### SAF-016 · Deliver the first checked slice on hosted ARM64
+### SAF-016 · Deliver the first checked slice on ARM64 and Verilog
 
 Start with opt-in dispatch and the benchmark baseline ([SAF-001](#saf-001),
 [SAF-002](#saf-002)). Land the typed graph, structural verifier, and
 per-function scratch storage ([SAF-003](#saf-003) through
-[SAF-005](#saf-005)). Then wire in initialization, nullability, cleanup, and
-guard-preserving lowering ([SAF-006](#saf-006) through [SAF-008](#saf-008),
-[SAF-012](#saf-012)). Qualify the slice with [SAF-017](#saf-017) and
-[SAF-018](#saf-018).
+[SAF-005](#saf-005)). Use nullability as the first shared analysis and
+exercise C and Vala inputs ([SAF-007](#saf-007), [SAF-017](#saf-017)).
+Qualify guard-preserving lowering on hosted ARM64 and the Verilog
+bounded-access fixture ([SAF-012](#saf-012), [SAF-015](#saf-015)).
+Add definite initialization, moves, and cleanup before enabling checked
+ownership operations ([SAF-006](#saf-006), [SAF-008](#saf-008),
+[SAF-018](#saf-018)). The first hosted Vala slice can use its existing
+reference-management hooks.
 
 Next add lexical borrows and call contracts ([SAF-009](#saf-009),
 [SAF-011](#saf-011)) and qualify them with [SAF-019](#saf-019). Deliver
@@ -422,11 +497,48 @@ the borrow and call rules and verified synchronization primitives
 expanding the checked subset.
 
 <a name="saf-017"></a>
-#### SAF-017 · Qualify Vala nullability end to end
+#### SAF-017 · Qualify C and Vala nullability end to end
 
 In checked Vala, a guarded nullable access emits one necessary null branch,
 and an unguarded access at a static-proof site produces a source diagnostic.
 Exercise a stale refinement after reassignment as well.
+
+In C, exercise an annotated prototype followed by a definition, argument
+indices on a mixed scalar and pointer signature, and a call result with
+`returns_nonnull`. For both frontends, check that a second test of the same
+value is redundant after an early null return. Keep the second test when the
+place has been reassigned from a possibly null source or reloaded after a
+call that can modify it through an alias. Inspect the optimized netlist and
+emitted Verilog for the shared lowering fixture.
+
+##### Initial nullability optimization measurements
+
+The [benchmark](../../bench/safety_nullability.py) compares base revision
+`33e6fcc` with the first nullability patch. Both compilers were built with
+Apple clang 21 and the default `make` flags on ARM64 macOS 27.2.1. Each
+native fixture calls its load function 10 million times. The harness
+alternates compiler order over five warmups and 25 measured runs per
+configuration. Compiler wall time includes launching `--emit-only`.
+Execution time is CFabric's measurement of generated native code.
+
+| Fixture | Compile wall ms, median (p95) | Native execution ms, median (p95) | Emitted native bytes |
+| --- | ---: | ---: | ---: |
+| C, optimized | 4.134 (4.677) → 4.094 (4.612), −1.0% | 26.744 (26.909) → 26.308 (26.791), −1.6% | 152 → 136 |
+| Vala, optimized | 4.505 (5.033) → 4.503 (4.959), <0.1% | 26.768 (26.964) → 26.265 (26.626), −1.9% | 204 → 176 |
+| C, optimization disabled | 3.947 (4.673) → 3.978 (4.788), +0.8% | 26.992 (27.222) → 27.019 (27.218), +0.1% | 180 → 180 |
+| Vala, optimization disabled | 4.270 (4.668) → 4.258 (4.515), −0.3% | 33.904 (34.390) → 33.866 (34.151), −0.1% | 252 → 252 |
+
+Run `python3 bench/safety_nullability.py /path/to/baseline/cfabric ./cfabric`
+to repeat the comparison. The compiler-only median reported by `--stats`
+was 232.0 → 224.1 µs for optimized C and 266.9 → 255.0 µs for optimized Vala.
+These small fixtures establish a reference for the nullability optimization.
+
+For the same load functions emitted as standalone Verilog modules, the
+non-null path takes three clock edges after start is accepted in C and four
+in Vala, both before and after the patch. The removed comparisons become
+unconditional transitions in the emitted FSM. Those counts come from
+inspecting the RTL. Simulation and synthesized frequency were unavailable
+on the benchmark host.
 
 <a name="saf-018"></a>
 #### SAF-018 · Qualify conditional moves and cleanup end to end
