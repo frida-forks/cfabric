@@ -136,6 +136,8 @@ def parse_timing(stderr: str):
                 "work": int(parts[7]) if len(parts) >= 8 else None,
                 "ilp": (float(parts[8]) if len(parts) >= 9 and parts[8] != "-"
                         else None),
+                "hot": (int(parts[9]) if len(parts) >= 10 and parts[9] != "-"
+                        else None),
             }
         except ValueError:
             pass

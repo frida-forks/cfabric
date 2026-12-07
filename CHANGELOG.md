@@ -55,7 +55,9 @@ All notable changes to CFabric are recorded here. The format follows
   critical path to an op family (`fpdiv`/`div`/`call`/`mem`/`mul`/`alu`/`spill`,
   summing to `Long`), so a deep path names its cause instead of just its depth;
   `Work` (total latency) and `ILP` (`Work / Long`, ~1 = latency-bound, high =
-  throughput-bound) complete the structural picture.
+  throughput-bound) complete the structural picture, and `Hot` (with
+  `--heatmap`) reports the deepest hot path (heat within two orders of the
+  core's peak) so a long cold path is not mistaken for a hot one.
   `tools/gap_diff.py` parses the table and adds a
   `CRITPATH(long=…,top=<family>)` root-cause tag (and a `timing` JSON field) to
   hotspots whose path is at least `CRITPATH_MIN` units deep. Covered by
