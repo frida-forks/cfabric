@@ -176,6 +176,9 @@ static void check_back_edges(void) {
     assert(cf_checked_verify(&fn, &scratch, NULL));
     ops[5] = (CfCheckedOp)CONST(7, RESULT, 42);
     reject(&fn, "access conflicts with an active loan", 3, 5);
+    fn.infer_loan_ends = true;
+    assert(cf_checked_verify(&fn, &scratch, NULL));
+    fn.infer_loan_ends = false;
 
     CfCheckedOp stale_ops[] = {
         CONST(1, X, 19),
@@ -196,6 +199,8 @@ static void check_back_edges(void) {
     fn.blocks = stale_blocks;
     fn.op_count = COUNT(stale_ops);
     fn.loan_count = 2;
+    reject(&fn, "use of a reference after its loan ended", 5, 4);
+    fn.infer_loan_ends = true;
     reject(&fn, "use of a reference after its loan ended", 5, 4);
     stale_ops[6] = (CfCheckedOp)CONST(7, RESULT, 42);
     reject(&fn, "borrow site already has an active loan", 4, 4);

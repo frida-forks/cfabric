@@ -100,6 +100,7 @@ typedef struct {
     const uint16_t *drop_order; /* Owning places, in cleanup order at normal returns. */
     uint16_t drop_count;
     uint16_t loan_count; /* Dense IDs, each defined by one borrow operation. */
+    bool infer_loan_ends; /* Use reference liveness in addition to explicit END_LOAN operations. */
 } CfCheckedFunction;
 
 typedef struct {

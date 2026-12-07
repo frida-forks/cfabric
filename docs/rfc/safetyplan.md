@@ -107,20 +107,23 @@ a checked-mode request, report that the mode is unavailable.
 `--checked` feeds the existing C lexer and preprocessor into the typed
 graph builder before code generation. It supports function definitions
 with `_Bool` and signed `long long` parameters, locals, and results.
-The first slice admits scoped blocks, declarations, assignments,
-`if` / `else` on a boolean place, and returns. Copies require matching
+The subset admits scoped blocks, declarations, assignments, `if` / `else`
+and `while` on a boolean place, and returns. Copies require matching
 types. Signed decimal literals within the signed 64-bit range can use
 `L` or `LL` suffixes. The adapter reports unsupported source and
 uninitialized reads using the C lexer's source line mapping.
 
 On hosted ARM64, a declaration such as `const long long *p = &x;`
-borrows a local for the declaration's enclosing block. A second shared
-binding can copy that reference, and `*p` reads the borrowed value.
+borrows a local. A second shared binding can copy that reference, and
+`*p` reads the borrowed value.
 Without `const` on the pointee, the loan is exclusive and `*p = value`
 writes through it. The verifier rejects copying an exclusive reference
 and accessing its referent directly while the loan is active.
-The adapter ends loans on block exits and after evaluating return
-expressions. Borrow bindings have an initializer and cannot be reassigned.
+The verifier uses the last use of the reference and its copies on each
+control-flow path. A possible future use after a join or on a later
+loop iteration keeps a loan active. The adapter also emits explicit
+ends at block exits and after evaluating return expressions. Borrow
+bindings have an initializer and cannot be reassigned.
 
 The hosted ARM64 checked C extension also exposes `__checked_slice`
 owners and the shared `__checked_view` and exclusive `__checked_mut_view`
@@ -132,7 +135,7 @@ old buffer usable. Declare a view with `&owner` and use `view[index]`
 for a bounded access. Use `const long long *entry = &owner[index]` to
 borrow a single entry after checking its bounds. Entry loans protect
 the whole owner against writes through another loan, moves, and release.
-End the borrow's scope before resizing or calling
+Finish using the borrow before resizing or calling
 `__checked_release_slice(owner)`. A declaration initialized with
 `__checked_move_slice(owner)` transfers ownership to a new slot.
 Remaining owners are dropped automatically on return.
@@ -891,6 +894,14 @@ when a copy of the reference is used after a branch join or on a later loop
 iteration, or when a destructor can still observe it. Accept a returned
 borrow tied to an input by its signature and reject one that originates in
 a local. Run source cases for each checked frontend that exposes the feature.
+
+Checked C opts into backward reference liveness in the shared IR.
+It accepts a write on a branch with no later use and accepts resize or
+release after the last use of a slice or entry loan. Tests also reject
+writes with a use through a copied reference after a join or on a loop
+back-edge. Typed IR callers can opt in with `infer_loan_ends`. The current
+Vala source checker uses lexical array views. Inference for Vala and
+borrows observable through destructors remains open.
 
 Use a conditional field move to verify that an initialized sibling remains
 usable, whole-value use is rejected until the missing field is reinitialized,

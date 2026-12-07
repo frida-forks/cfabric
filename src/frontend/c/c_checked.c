@@ -277,16 +277,21 @@ static void branch_join(CheckedC *c, uint16_t from, uint16_t to, CfCheckedSpan l
         c->blocks[from].term = (CfCheckedTerm){.span = location, .kind = CF_CHECKED_GOTO, .target = to};
 }
 
+static uint16_t parse_condition_place(CheckedC *c, const char *statement) {
+    const Token *name = parse_name();
+    uint16_t place = find_place(c, name);
+    if (c->places[place].type != CF_CHECKED_BOOL)
+        cf_die((int)name->line, "--checked C %s requires a _Bool local or parameter", statement);
+    return place;
+}
+
 static void parse_if(CheckedC *c, CfCheckedSpan location) {
     expect_tok(TOK_LPAREN, "'(' after if");
     CfCheckedTerm condition = {.span = span(cur_tok()), .kind = CF_CHECKED_BRANCH};
     if (take_word(CF_STR_LIT("__checked_alloc_slice"))) condition.kind = CF_CHECKED_ALLOC_SLICE;
     else if (take_word(CF_STR_LIT("__checked_resize_slice"))) condition.kind = CF_CHECKED_RESIZE_SLICE;
     if (condition.kind == CF_CHECKED_BRANCH) {
-        const Token *name = parse_name();
-        condition.value = find_place(c, name);
-        if (c->places[condition.value].type != CF_CHECKED_BOOL)
-            cf_die((int)name->line, "--checked C if requires a _Bool local or parameter");
+        condition.value = parse_condition_place(c, "if");
     } else {
         expect_tok(TOK_LPAREN, "'(' after the checked slice operation");
         condition.value = find_place(c, parse_name());
@@ -320,12 +325,32 @@ static void parse_if(CheckedC *c, CfCheckedSpan location) {
     }
 }
 
+static void parse_while(CheckedC *c, CfCheckedSpan location) {
+    expect_tok(TOK_LPAREN, "'(' after while");
+    uint16_t condition = parse_condition_place(c, "while");
+    expect_tok(TOK_RPAREN, "')' after the checked loop condition");
+
+    uint16_t head = new_block(c);
+    branch_join(c, c->block, head, location);
+    uint16_t body = new_block(c);
+    c->block = body;
+    parse_statement(c);
+    uint16_t exit = new_block(c);
+    branch_join(c, c->block, head, location);
+    c->blocks[head].term = (CfCheckedTerm){
+        .span = location, .kind = CF_CHECKED_BRANCH, .value = condition, .target = body, .otherwise = exit,
+    };
+    c->block = exit;
+}
+
 static void parse_statement(CheckedC *c) {
     const Token *token = cur_tok();
     if (peek_kind() == TOK_LBRACE) {
         parse_compound(c, false);
     } else if (take(TOK_KW_IF)) {
         parse_if(c, span(token));
+    } else if (take(TOK_KW_WHILE)) {
+        parse_while(c, span(token));
     } else if (take(TOK_KW_RETURN)) {
         CfCheckedOp value = parse_value(c, c->fn.result, true);
         expect_tok(TOK_SEMI, "';' after the checked return value");
@@ -502,6 +527,7 @@ static void parse_function(CheckedC *c, CfCheckedScratch *scratch) {
 
     c->fn = (CfCheckedFunction){
         .name = name, .places = c->places, .blocks = c->blocks, .ops = c->ops, .result = result,
+        .infer_loan_ends = true,
     };
     c->binding_count = c->scope_base = c->depth = 0;
     c->block = new_block(c);

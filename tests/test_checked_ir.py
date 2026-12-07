@@ -325,7 +325,7 @@ def test_source(compiler, disabled):
             run(compiler, optimization, "--emit-only", source)
 
     for text, diagnostic in (
-        ("long long f(_Bool p) { while (p) {} return 0; }", "unsupported statement"),
+        ("long long f(void) { for (;;) {} return 0; }", "unsupported statement"),
         ("long long f(void) { long long x = x; return x; }", "uninitialized place 'x'"),
         ("long long f(_Bool p) { if (p) return 1; }", "without returning"),
         ("long long f(void) { return 9223372036854775808LL; }", "integer literal in range"),
@@ -369,7 +369,7 @@ long long exclusive(_Bool early, long long x) {
         assert result.returncode == 1 and "access conflicts with an active loan 'x'" in result.stderr, result
         assert "borrow starts at line 4" in result.stderr, result
         for bad, diagnostic in (
-            (exclusive.replace("return *p;", "return x;"), "access conflicts with an active loan 'x'"),
+            (exclusive.replace("*p = 13;", "x = 7; *p = 13;"), "access conflicts with an active loan 'x'"),
             (exclusive.replace("*p = 13;", "long long *copy = p;"), "cannot copy an exclusive reference"),
             (exclusive.replace("*p = 13;", "const long long *other = &x;"), "access conflicts with an active loan 'x'"),
             (exclusive.replace("long long *p", "const long long *p"), "cannot write through a shared reference"),
@@ -392,18 +392,81 @@ long long exclusive(_Bool early, long long x) {
                 run(root / "shared")
 
 
+def test_source_last_use(compiler):
+    source = """\
+long long branch(_Bool read, long long x) {
+    const long long *p = &x;
+    const long long *alias = p;
+    long long value = 0;
+    if (read) {
+        value = *alias;
+    } else {
+        x = 42;
+        value = x;
+    }
+    x = 7;
+    return value;
+}
+
+long long loop(_Bool more, long long x) {
+    const long long *p = &x;
+    const long long *alias = p;
+    long long value = 0;
+    while (more) {
+        value = *alias;
+        more = false;
+    }
+    x = 8;
+    return value;
+}
+
+long long fresh(_Bool more, _Bool again, long long x) {
+    long long value = 0;
+    while (more) {
+        const long long *p = &x;
+        value = *p;
+        x = 9;
+        more = again;
+        again = false;
+    }
+    return value;
+}
+"""
+    after_join = source.replace("x = 7;\n    return value;", "x = 7;\n    return *alias;")
+    across_loop = source.replace("more = false;", "x = 8; more = false;")
+    for mode in ("-O0", "-O2"):
+        for bad in (after_join, across_loop):
+            rejected = run(compiler, "--checked", mode, "--emit-only", "-e", bad, check=False)
+            assert rejected.returncode == 1 and "access conflicts with an active loan 'x'" in rejected.stderr, rejected
+        if not hosted_arm64():
+            continue
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path, obj, harness = (root / name for name in ("last_use.c", "last_use.o", "main.c"))
+            path.write_text(source)
+            harness.write_text(
+                "long long branch(_Bool, long long), loop(_Bool, long long), fresh(_Bool, _Bool, long long);\n"
+                "int main(void) { return branch(1, 21) != 21 || branch(0, 0) != 42 ||\n"
+                "    loop(1, 23) != 23 || loop(0, 23) != 0 ||\n"
+                "    fresh(1, 1, 21) != 9 || fresh(1, 0, 21) != 21; }\n"
+            )
+            run(compiler, "--checked", mode, "-c", "-o", obj, path)
+            run(os.environ.get("CC", "cc"), harness, obj, "-o", root / "last_use")
+            run(root / "last_use")
+
+
 def test_source_slices(compiler):
     source = """\
 long long checked_buffer(long long count, long long grown, long long index) {
     __checked_slice owner;
     if (__checked_alloc_slice(owner, count)) {
-        {
-            __checked_mut_view writer = &owner;
-            writer[0] = 42;
-        }
+        __checked_mut_view writer = &owner;
+        writer[0] = 42;
         if (__checked_resize_slice(owner, grown)) {
             const long long *entry = &owner[index];
-            return *entry;
+            long long value = *entry;
+            __checked_release_slice(owner);
+            return value;
         } else {
             __checked_view old = &owner;
             return old[index];
@@ -412,10 +475,10 @@ long long checked_buffer(long long count, long long grown, long long index) {
     return -1;
 }
 """
-    invalid = source.replace("writer[0] = 42;", "writer[0] = 42; __checked_release_slice(owner);")
+    invalid = source.replace("writer[0] = 42;", "__checked_release_slice(owner); writer[0] = 42;")
     resize = source.replace("writer[0] = 42;", "if (__checked_resize_slice(owner, grown)) writer[0] = 42;")
-    entry_mutation = source.replace("return *entry;",
-                                    "__checked_mut_view alias = &owner; alias[0] = 1; return *entry;")
+    entry_mutation = source.replace("long long value = *entry;",
+                                    "__checked_mut_view alias = &owner; alias[0] = 1; long long value = *entry;")
     for mode in ("-O0", "-O2"):
         for bad in (invalid, resize, entry_mutation):
             rejected = run(compiler, "--checked", mode, "--emit-only", "-e", bad, check=False)
@@ -559,6 +622,7 @@ def main():
         test_source(args.compiler.resolve(), args.disabled)
         if not args.disabled:
             test_source_borrows(args.compiler.resolve())
+            test_source_last_use(args.compiler.resolve())
             test_source_slices(args.compiler.resolve())
 
 

@@ -1,5 +1,6 @@
 #include "checked.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 enum { UNREACHED, QUEUED, PROCESSED };
@@ -25,8 +26,14 @@ typedef struct {
 } BorrowState;
 
 typedef struct {
+    uint64_t at_term[CF_CHECKED_MAX_BLOCKS];
+    uint64_t *at_op;
+} ReferenceLiveness;
+
+typedef struct {
     BorrowState *inputs;
     BorrowState working;
+    const ReferenceLiveness *liveness;
     const CfCheckedOp *origins[CF_CHECKED_MAX_LOANS];
     uint64_t shared[MAX_LOCALS], exclusive[MAX_LOCALS];
     uint8_t reference_index[MAX_LOCALS], reference_count;
@@ -348,6 +355,77 @@ static bool changes_lifetime(const CfCheckedOp *op) {
     return op->opcode == CF_CHECKED_STORAGE_LIVE || op->opcode == CF_CHECKED_STORAGE_DEAD;
 }
 
+static uint64_t reference_bit(const CfCheckedFunction *fn, const BorrowFacts *borrows, uint16_t place) {
+    if (place == WIRE_NONE || !reference_type(fn->places[place].type)) return 0;
+    return UINT64_C(1) << borrows->reference_index[place];
+}
+
+static void reference_use_def(const CfCheckedFunction *fn, const BorrowFacts *borrows,
+                              const CfCheckedOp *op, uint64_t *uses, uint64_t *defs) {
+    *uses = reference_bit(fn, borrows, source_place(op));
+    if (indirect_store(op)) *uses |= reference_bit(fn, borrows, op->dest);
+    *defs = writes_value(op) ? reference_bit(fn, borrows, op->dest) : 0;
+    if (op->opcode == CF_CHECKED_MOVE) *defs |= *uses;
+}
+
+static uint64_t term_liveness(const CfCheckedFunction *fn, const BorrowFacts *borrows,
+                              const CfCheckedTerm *term, const uint64_t *entry) {
+    if (term->kind == CF_CHECKED_RETURN) return reference_bit(fn, borrows, term->value);
+    uint64_t live = entry[term->target];
+    if (has_two_edges(term->kind)) live |= entry[term->otherwise];
+    return live;
+}
+
+static void solve_reference_liveness(const CfCheckedFunction *fn, const BorrowFacts *borrows,
+                                     ReferenceLiveness *liveness) {
+    /* A reference needed on any successor path is live before the branch. */
+    uint64_t entry[CF_CHECKED_MAX_BLOCKS] = {0};
+    uint64_t use[CF_CHECKED_MAX_BLOCKS] = {0}, def[CF_CHECKED_MAX_BLOCKS] = {0};
+    for (uint16_t b = 0; b < fn->block_count; b++) {
+        const CfCheckedBlock *block = &fn->blocks[b];
+        for (uint32_t i = block->first_op; i < block->first_op + block->op_count; i++) {
+            uint64_t reads, writes;
+            reference_use_def(fn, borrows, &fn->ops[i], &reads, &writes);
+            use[b] |= reads & ~def[b];
+            def[b] |= writes;
+        }
+    }
+
+    bool changed;
+    do {
+        changed = false;
+        for (uint16_t b = fn->block_count; b-- > 0;) {
+            uint64_t out = term_liveness(fn, borrows, &fn->blocks[b].term, entry);
+            uint64_t in = (out & ~def[b]) | use[b];
+            changed |= entry[b] != in;
+            entry[b] = in;
+        }
+    } while (changed);
+
+    for (uint16_t b = 0; b < fn->block_count; b++) {
+        const CfCheckedBlock *block = &fn->blocks[b];
+        uint64_t live = term_liveness(fn, borrows, &block->term, entry);
+        liveness->at_term[b] = live;
+        for (uint32_t i = block->first_op + block->op_count; i > block->first_op;) {
+            uint64_t reads, writes;
+            reference_use_def(fn, borrows, &fn->ops[--i], &reads, &writes);
+            live = (live & ~writes) | reads;
+            liveness->at_op[i] = live;
+        }
+    }
+}
+
+static uint64_t needed_loans(const BorrowState *state, uint64_t references) {
+    /* Forward provenance includes all copies, including those explicitly ended.
+     * Only future uses of still-valid references keep their loans active. */
+    uint64_t loans = 0;
+    while (references) {
+        loans |= state->references[__builtin_ctzll(references)].live;
+        references &= references - 1;
+    }
+    return loans;
+}
+
 static void transfer_availability(uint64_t *facts, const CfCheckedOp *op) {
     if (op->opcode == CF_CHECKED_MOVE) clear_place(facts, op->value.source);
     if (writes_value(op)) initialize_place(facts, op->dest);
@@ -470,11 +548,11 @@ static bool reject_loan(CfCheckedError *error, CfCheckedSpan span, const char *m
 
 static bool check_access(const CfCheckedPlace *places, uint16_t place, CfCheckedSpan span,
                          bool write, bool starts_storage, const BorrowFacts *borrows,
-                         const BorrowState *state, CfCheckedError *error) {
+                         const BorrowState *state, uint64_t active, CfCheckedError *error) {
     if (!starts_storage && is_initialized(state->dead_storage, place))
         return reject(error, span, "access to storage outside its lifetime", places[place].name);
-    uint64_t loans = state->active & borrows->exclusive[place];
-    if (write) loans |= state->active & borrows->shared[place];
+    uint64_t loans = active & borrows->exclusive[place];
+    if (write) loans |= active & borrows->shared[place];
     if (loans)
         return reject_loan(error, span, "access conflicts with an active loan", places[place].name,
                            borrows, loans);
@@ -493,12 +571,12 @@ static bool check_reference(const CfCheckedPlace *places, uint16_t place, CfChec
 }
 
 static bool check_borrow_accesses(const CfCheckedFunction *fn, const CfCheckedOp *op, uint16_t source,
-                                  const BorrowFacts *borrows, const BorrowState *state,
+                                  const BorrowFacts *borrows, const BorrowState *state, uint64_t active,
                                   CfCheckedError *error) {
     const CfCheckedPlace *places = fn->places;
     if (starts_loan(op)) {
         uint64_t loan = UINT64_C(1) << loan_id(op);
-        if (state->active & loan)
+        if (active & loan)
             return reject_loan(error, op->span, "borrow site already has an active loan", places[source].name,
                                borrows, loan);
     }
@@ -507,7 +585,7 @@ static bool check_borrow_accesses(const CfCheckedFunction *fn, const CfCheckedOp
             (op->opcode == CF_CHECKED_BORROW && exclusive_reference(places[op->dest].type));
         if (reference_type(places[source].type)) {
             if (!check_reference(places, source, op->span, borrows, state, error)) return false;
-        } else if (!check_access(places, source, op->span, write, false, borrows, state, error)) {
+        } else if (!check_access(places, source, op->span, write, false, borrows, state, active, error)) {
             return false;
         }
     }
@@ -515,7 +593,7 @@ static bool check_borrow_accesses(const CfCheckedFunction *fn, const CfCheckedOp
         return check_reference(places, op->dest, op->span, borrows, state, error);
     if ((writes_value(op) || changes_lifetime(op)) && !reference_type(places[op->dest].type))
         return check_access(places, op->dest, op->span, true, op->opcode == CF_CHECKED_STORAGE_LIVE,
-                            borrows, state, error);
+                            borrows, state, active, error);
     return true;
 }
 
@@ -523,6 +601,7 @@ static bool verify_block_reads(const CfCheckedFunction *fn, const CfCheckedScrat
                                uint16_t b, uint64_t *facts, CleanupFacts *cleanup,
                                const BorrowFacts *borrows, BorrowState *state, CfCheckedError *error) {
     const CfCheckedBlock *block = &fn->blocks[b];
+    const ReferenceLiveness *liveness = borrows ? borrows->liveness : NULL;
     uint32_t end = block->first_op + block->op_count;
     for (uint32_t i = block->first_op; i < end; i++) {
         const CfCheckedOp *op = &fn->ops[i];
@@ -530,16 +609,17 @@ static bool verify_block_reads(const CfCheckedFunction *fn, const CfCheckedScrat
         if (source != WIRE_NONE && !is_initialized(facts, source))
             return reject_read(fn, scratch, b, i, source, op->span, error);
         if (borrows) {
+            uint64_t active = liveness ? needed_loans(state, liveness->at_op[i]) : state->active;
             if (indirect_store(op) && !is_initialized(facts, op->dest))
                 return reject_read(fn, scratch, b, i, op->dest, op->span, error);
             if (indexed_access(op)) {
                 uint16_t index = op->value.indexed.index;
                 if (!is_initialized(facts, index))
                     return reject_read(fn, scratch, b, i, index, op->span, error);
-                if (!check_access(fn->places, index, op->span, false, false, borrows, state, error))
+                if (!check_access(fn->places, index, op->span, false, false, borrows, state, active, error))
                     return false;
             }
-            if (!check_borrow_accesses(fn, op, source, borrows, state, error)) return false;
+            if (!check_borrow_accesses(fn, op, source, borrows, state, active, error)) return false;
             transfer_borrows(fn, op, borrows, state);
         }
         if (cleanup && updates_owner(op, cleanup)) {
@@ -552,14 +632,17 @@ static bool verify_block_reads(const CfCheckedFunction *fn, const CfCheckedScrat
     }
     const CfCheckedTerm *term = &block->term;
     if (term->kind == CF_CHECKED_GOTO) return true;
+    uint64_t active = liveness ? needed_loans(state, liveness->at_term[b]) : state ? state->active : 0;
     if (creates_owner(term->kind) || term->kind == CF_CHECKED_RESIZE_SLICE) {
         if (term->kind != CF_CHECKED_ALLOC) {
             if (!is_initialized(facts, term->length))
                 return reject_read(fn, scratch, b, end, term->length, term->span, error);
-            if (borrows && !check_access(fn->places, term->length, term->span, false, false, borrows, state, error))
+            if (borrows && !check_access(fn->places, term->length, term->span, false, false,
+                                         borrows, state, active, error))
                 return false;
         }
-        if (borrows && !check_access(fn->places, term->value, term->span, true, false, borrows, state, error))
+        if (borrows && !check_access(fn->places, term->value, term->span, true, false,
+                                     borrows, state, active, error))
             return false;
         if (term->kind == CF_CHECKED_RESIZE_SLICE) {
             if (!is_initialized(facts, term->value))
@@ -583,11 +666,12 @@ static bool verify_block_reads(const CfCheckedFunction *fn, const CfCheckedScrat
         for (uint16_t i = 0; i < fn->drop_count; i++) {
             uint16_t owner = fn->drop_order[i];
             if (heap_type(fn->places[owner].type) &&
-                !check_access(fn->places, owner, term->span, true, false, borrows, state, error))
+                !check_access(fn->places, owner, term->span, true, false, borrows, state, active, error))
                 return false;
         }
     }
-    return !borrows || check_access(fn->places, term->value, term->span, false, false, borrows, state, error);
+    return !borrows || check_access(fn->places, term->value, term->span, false, false,
+                                    borrows, state, active, error);
 }
 
 static bool merge_possible(uint64_t *input, const uint64_t *from, unsigned words) {
@@ -638,11 +722,8 @@ static void merge_predecessor(CfCheckedScratch *scratch, unsigned *pending,
     }
 }
 
-static bool verify(const CfCheckedFunction *fn, CfCheckedScratch *scratch,
-                   CleanupFacts *cleanup, BorrowFacts *borrows, CfCheckedError *error) {
-    if (error) *error = (CfCheckedError){0};
-    if (!verify_structure(fn, cleanup, borrows, error)) return false;
-
+static bool verify_flow(const CfCheckedFunction *fn, CfCheckedScratch *scratch,
+                        CleanupFacts *cleanup, BorrowFacts *borrows, CfCheckedError *error) {
     unsigned words = (fn->place_count + 63u) / 64u;
     uint64_t facts[CF_CHECKED_PLACE_WORDS] = {0};
     for (uint16_t p = 0; p < fn->param_count; p++) initialize_place(facts, p);
@@ -699,6 +780,24 @@ static bool verify(const CfCheckedFunction *fn, CfCheckedScratch *scratch,
         }
     }
     return true;
+}
+
+static bool verify(const CfCheckedFunction *fn, CfCheckedScratch *scratch,
+                   CleanupFacts *cleanup, BorrowFacts *borrows, CfCheckedError *error) {
+    if (error) *error = (CfCheckedError){0};
+    if (!verify_structure(fn, cleanup, borrows, error)) return false;
+    if (!borrows || !fn->infer_loan_ends) return verify_flow(fn, scratch, cleanup, borrows, error);
+
+    ReferenceLiveness liveness;
+    liveness.at_op = fn->op_count ? malloc(fn->op_count * sizeof(*liveness.at_op)) : NULL;
+    if (fn->op_count && !liveness.at_op)
+        return reject(error, (CfCheckedSpan){0}, "cannot allocate reference liveness table", (CfStr){0});
+    solve_reference_liveness(fn, borrows, &liveness);
+    borrows->liveness = &liveness;
+    bool valid = verify_flow(fn, scratch, cleanup, borrows, error);
+    borrows->liveness = NULL;
+    free(liveness.at_op);
+    return valid;
 }
 
 static __attribute__((noinline)) bool verify_borrows(const CfCheckedFunction *fn, CfCheckedScratch *scratch,
