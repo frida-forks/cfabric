@@ -53,6 +53,36 @@ static uint32_t timing_latency(const Node *n) {
     return lat;
 }
 
+/* Op families for critical-path attribution, mirroring cf_op_latency()'s
+ * buckets.  A spill is charged separately so a deep path caused by register
+ * pressure does not look like a deep path through memory ops. */
+enum {
+    TF_ALU = 0, TF_MUL, TF_MEM, TF_CALL, TF_DIV, TF_FPDIV, TF_SPILL, TF_COUNT
+};
+
+static const char *const s_family_names[TF_COUNT] = {
+    "alu", "mul", "mem", "call", "div", "fpdiv", "spill"
+};
+
+static uint32_t timing_family(uint8_t op) {
+    switch (op) {
+    case OP_FDIV: case OP_FSQRT:
+        return TF_FPDIV;
+    case OP_SDIV: case OP_UDIV: case OP_SMOD: case OP_UMOD:
+        return TF_DIV;
+    case OP_CORE_CALL: case OP_EXTERN_CALL: case OP_CALL_IND:
+        return TF_CALL;
+    case OP_MEM_LD: case OP_MEM_ST: case OP_VLOAD: case OP_VSTORE:
+        return TF_MEM;
+    case OP_MUL: case OP_FMUL: case OP_FADD: case OP_FSUB:
+    case OP_DSP_MADD: case OP_DSP_MSUB: case OP_DSP_FMADD: case OP_DSP_FMSUB:
+    case OP_VMUL: case OP_VFMA: case OP_VPADAL:
+        return TF_MUL;
+    default:
+        return TF_ALU;
+    }
+}
+
 static uint32_t sat_add(uint32_t a, uint32_t b) {
     if (a == CF_TIMING_NONE) return CF_TIMING_NONE;
     return (a > CF_TIMING_NONE - b) ? CF_TIMING_NONE : a + b;
@@ -121,17 +151,57 @@ static void format_critical_path(uint32_t end, char *buf, size_t cap) {
     if (!buf[0]) snprintf(buf, cap, "-");
 }
 
+/* Attribute every latency unit on the critical path to its op family.  The
+ * walk follows the same s_long_pred chain Long was built from, so the family
+ * costs sum to Long exactly (the test suite relies on that invariant). */
+static void attribute_path(uint32_t end, uint32_t *cost) {
+    memset(cost, 0, TF_COUNT * sizeof cost[0]);
+    for (uint32_t cur = end; cur != CF_TIMING_NONE; cur = s_long_pred[cur]) {
+        const Node *n = &g_cf.nodes[cur];
+        uint32_t lat = timing_latency(n);
+        if (!lat) continue;
+        if (n->reg == REG_SPILLED && lat >= 8u) {
+            cost[TF_SPILL] += 8u;
+            lat -= 8u;
+        }
+        if (lat) cost[timing_family(n->op)] += lat;
+    }
+}
+
+/* "fpdiv=28 mul=10 spill=16": non-zero families, most expensive first. */
+static void format_attribution(const uint32_t *cost, char *buf, size_t cap) {
+    uint32_t order[TF_COUNT];
+    uint32_t n = 0;
+    for (uint32_t f = 0; f < TF_COUNT; f++)
+        if (cost[f]) order[n++] = f;
+    for (uint32_t i = 0; i < n; i++)
+        for (uint32_t j = i + 1; j < n; j++)
+            if (cost[order[j]] > cost[order[i]]) {
+                uint32_t t = order[i]; order[i] = order[j]; order[j] = t;
+            }
+    size_t used = 0;
+    buf[0] = '\0';
+    for (uint32_t i = 0; i < n && i < 5; i++) {
+        int wrote = snprintf(buf + used, cap - used, "%s%s=%u",
+                             used ? " " : "", s_family_names[order[i]],
+                             cost[order[i]]);
+        if (wrote < 0 || (size_t)wrote >= cap - used) break;
+        used += (size_t)wrote;
+    }
+    if (!buf[0]) snprintf(buf, cap, "-");
+}
+
 void cf_dump_timing(void) {
     /* Always relax the current netlist: a library user may compile more than
      * one source per process, and s_computed would then be stale. */
     cf_compute_timing();
     fprintf(stderr, "\n=== CFabric Static Timing (latency units, %.2f ns/unit) ===\n",
             s_ns_per_unit);
-    fprintf(stderr, "%-26s | %5s | %6s | %5s | %9s | %s\n",
-            "IP Core", "Nodes", "Long", "Short", "Fmax(MHz)", "Critical path");
+    fprintf(stderr, "%-26s | %5s | %6s | %5s | %9s | %-34s | %s\n",
+            "IP Core", "Nodes", "Long", "Short", "Fmax(MHz)", "Critical path", "Attrib");
     fprintf(stderr,
-            "---------------------------------------------------------------------------------------"
-            "-------\n");
+            "---------------------------------------------------------------------------------------------------"
+            "----------------\n");
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
         const IPCore *core = &g_cf.cores[c];
         if (!core->is_defined || core->end_node <= core->start_node) continue;
@@ -148,15 +218,18 @@ void cf_dump_timing(void) {
                 short_min = s_short[n->in0];
         }
         if (!live) continue;
-        char shortbuf[16], fmaxbuf[16], path[96];
+        char shortbuf[16], fmaxbuf[16], path[96], attrib[96];
+        uint32_t cost[TF_COUNT];
         if (short_min == CF_TIMING_NONE) snprintf(shortbuf, sizeof shortbuf, "-");
         else snprintf(shortbuf, sizeof shortbuf, "%u", short_min);
         if (long_max == 0) snprintf(fmaxbuf, sizeof fmaxbuf, "-");
         else snprintf(fmaxbuf, sizeof fmaxbuf, "%.1f",
                       1000.0 / ((double)long_max * s_ns_per_unit));
         format_critical_path(long_arg, path, sizeof path);
-        fprintf(stderr, "%-26s | %5u | %6u | %5s | %9s | %s\n",
-                core->name, live, long_max, shortbuf, fmaxbuf, path);
+        attribute_path(long_arg, cost);
+        format_attribution(cost, attrib, sizeof attrib);
+        fprintf(stderr, "%-26s | %5u | %6u | %5s | %9s | %-34s | %s\n",
+                core->name, live, long_max, shortbuf, fmaxbuf, path, attrib);
     }
     if (s_forward_refs)
         fprintf(stderr, "[timing] %u forward references treated as sources\n",

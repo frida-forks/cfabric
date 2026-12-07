@@ -266,8 +266,10 @@ critical path (longest combinational path between sequential boundaries) and
 `Short` is the hold proxy (shortest Flip-Flop-to-Flip-Flop path; `0` means a
 direct flop-to-flop copy). Both are in abstract latency units from
 `cf_op_latency()` plus the spill penalty, and `--timing=<ns>` sets the delay per
-unit for the `Fmax` estimate (default `1.0`). It is a relative model for
-comparing cores and catching regressions, not timing signoff.
+unit for the `Fmax` estimate (default `1.0`). The `Attrib` column splits the
+critical path's latency by op family (`fpdiv`/`div`/`call`/`mem`/`mul`/`alu`/
+`spill`, summing to `Long`), so a deep path names its cause. It is a relative
+model for comparing cores and catching regressions, not timing signoff.
 
 See [`docs/heatmap-profiling.md`](docs/heatmap-profiling.md) for the full guide to `--heatmap`, ARM64 PGO (`--profile-gen` / `--profile-use`), `CritCost`, `RegPressure`, and thermal circuit SVG generation, and to `--timing` and the `CRITPATH` gap tag.
 

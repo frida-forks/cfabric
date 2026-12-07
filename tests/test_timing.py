@@ -13,6 +13,7 @@ Covered here:
   T3  determinism: two runs produce byte-identical tables
   T4  the netlist annotation (`--netlist --timing`) carries long=/short= per wire
   T5  `--timing=<ns>` scales the Fmax estimate
+  T6  critical-path attribution sums to Long and names the dominant family
 """
 import os
 import re
@@ -39,11 +40,18 @@ def parse_timing(stderr):
         m = ROW.match(line)
         if not m:
             continue
+        attrib = {}
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) >= 7 and parts[6] != "-":
+            for tok in parts[6].split():
+                fam, _, val = tok.partition("=")
+                attrib[fam] = int(val)
         rows[m.group("core").strip()] = {
             "nodes": int(m.group("nodes")),
             "long": int(m.group("long")),
             "short": None if m.group("short") == "-" else int(m.group("short")),
             "fmax": None if m.group("fmax") == "-" else float(m.group("fmax")),
+            "attrib": attrib,
         }
     return rows
 
@@ -72,6 +80,8 @@ def test_invariants():
             if row["fmax"] is not None:
                 assert row["long"] > 0, (path, core, row)
                 assert abs(row["fmax"] - 1000.0 / row["long"]) < 0.1, (path, core, row)
+            # The attribution walks the same critical path Long was built from.
+            assert sum(row["attrib"].values()) == row["long"], (path, core, row)
             checked += 1
     assert checked > 0
 
@@ -93,6 +103,16 @@ long long adds(long long a, long long b, long long c, long long d) {
         assert name in rows, (name, rows)
     assert rows["chain"]["long"] > rows["balanced"]["long"], rows
     assert rows["balanced"]["long"] > rows["adds"]["long"], rows
+
+
+def test_attribution():
+    source = """
+long long divs(long long a, long long b, long long c) { return a / b / c; }
+long long mul(long long a, long long b) { return a * b + a; }
+"""
+    rows = timing_of(source)
+    assert rows["divs"]["attrib"].get("div") == rows["divs"]["long"] == 20, rows
+    assert rows["mul"]["attrib"].get("mul") == rows["mul"]["long"] == 3, rows
 
 
 def test_loop_carried_short_path():
@@ -141,8 +161,9 @@ def main():
         print("test_timing: build the compiler first (make)", file=sys.stderr)
         return 2
     failures = 0
-    for fn in (test_invariants, test_shape, test_loop_carried_short_path,
-               test_determinism, test_netlist_annotations, test_unit_scaling):
+    for fn in (test_invariants, test_shape, test_attribution,
+               test_loop_carried_short_path, test_determinism,
+               test_netlist_annotations, test_unit_scaling):
         try:
             fn()
             print("  [PASS] %s" % fn.__name__)

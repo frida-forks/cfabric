@@ -51,8 +51,11 @@ All notable changes to CFabric are recorded here. The format follows
   unit) and the op chain on the critical path. Latencies reuse
   `cf_op_latency()` with Flip-Flop pins, constants, address materialization and
   control pins at zero and `+8` for spills. `--netlist --timing` annotates each
-  wire with `long=` / `short=`. `tools/gap_diff.py` parses the table and adds a
-  `CRITPATH(long=…,short=…)` root-cause tag (and a `timing` JSON field) to
+  wire with `long=` / `short=`. An `Attrib` column attributes every unit on the
+  critical path to an op family (`fpdiv`/`div`/`call`/`mem`/`mul`/`alu`/`spill`,
+  summing to `Long`), so a deep path names its cause instead of just its depth.
+  `tools/gap_diff.py` parses the table and adds a
+  `CRITPATH(long=…,top=<family>)` root-cause tag (and a `timing` JSON field) to
   hotspots whose path is at least `CRITPATH_MIN` units deep. Covered by
   `tests/test_timing.py` and a `timing-arm64` golden mode. The model is
   relative (no clock skew or gate delays), not timing signoff.

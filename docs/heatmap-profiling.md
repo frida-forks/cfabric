@@ -253,6 +253,7 @@ sequential boundaries (Flip-Flop reads/writes, calls, ports):
 | `Short` | Hold proxy: earliest arrival seeded only at Flip-Flop reads; `0` is a direct flop-to-flop copy |
 | `Fmax(MHz)` | `1 / (Long × ns_per_unit)`; `ns_per_unit` defaults to `1.0` and is set with `--timing=<ns>` |
 | `Critical path` | The op chain ending at the `Long` wire (up to 8 ops) |
+| `Attrib` | Latency on the critical path per op family (`fpdiv`, `div`, `call`, `mem`, `mul`, `alu`, `spill`), most expensive first; the values sum to `Long` |
 
 Latencies come from `cf_op_latency()` (the same weights as `CritCost`), with
 Flip-Flop pins, constants, address materialization and control pins at `0`, and
@@ -265,7 +266,14 @@ per-(launch, capture) hold pairs, so treat `Short = 0` as a warning to inspect,
 not as signoff. Inter-core calls are charged their own latency but the callee's
 internal path is reported separately in the callee's row.
 
-`tools/gap_diff.py` consumes the table and adds a `CRITPATH(long=…,short=…)`
-root-cause tag to hotspots whose critical path is at least `CRITPATH_MIN`
-latency units deep, alongside `SPILL`, `IFCONV` and `BRENTROPY`; the values are
-also written to the `--json` report under each hotspot's `timing` key.
+The `Attrib` column answers *why* a path is deep: `fpdiv=28` points at
+division/sqrt strength reduction, `spill=16` at register pressure, `mem=12` at
+address/load chains and `call=6` at an un-inlined call on the path. It walks the
+same predecessor chain `Long` was built from, so the family costs always sum to
+`Long`.
+
+`tools/gap_diff.py` consumes the table and adds a
+`CRITPATH(long=…,top=<family>)` root-cause tag to hotspots whose critical path
+is at least `CRITPATH_MIN` latency units deep, alongside `SPILL`, `IFCONV` and
+`BRENTROPY`; the full breakdown is also written to the `--json` report under
+each hotspot's `timing` key.

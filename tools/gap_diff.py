@@ -117,6 +117,14 @@ def parse_timing(stderr: str):
         parts = [p.strip() for p in line.split("|")]
         if len(parts) < 6:
             continue
+        attrib = {}
+        if len(parts) >= 7 and parts[6] != "-":
+            for tok in parts[6].split():
+                fam, _, val = tok.partition("=")
+                try:
+                    attrib[fam] = int(val)
+                except ValueError:
+                    pass
         try:
             rows[parts[0]] = {
                 "nodes": int(parts[1]),
@@ -124,6 +132,7 @@ def parse_timing(stderr: str):
                 "short": None if parts[3] == "-" else int(parts[3]),
                 "fmax": None if parts[4] == "-" else float(parts[4]),
                 "path": parts[5],
+                "attrib": attrib,
             }
         except ValueError:
             pass
@@ -421,8 +430,9 @@ def classify_gaps(cf_m, o3_m, hot_calls_ir, timing=None):
     """Return list of general root-cause tags for a hotspot where CFabric lags Clang -O3."""
     tags = []
     if timing and timing["long"] >= CRITPATH_MIN:
-        short = "-" if timing["short"] is None else timing["short"]
-        tags.append(f"CRITPATH(long={timing['long']},short={short})")
+        attrib = timing.get("attrib") or {}
+        top = max(attrib, key=attrib.get) if attrib else "-"
+        tags.append(f"CRITPATH(long={timing['long']},top={top})")
     if not cf_m or not o3_m:
         return tags
     if o3_m["simd"] >= 4 and cf_m["simd"] * 2 < o3_m["simd"]:
