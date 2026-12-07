@@ -1,4 +1,5 @@
 #include "vala.h"
+#include "cli.h"
 #include "pkgconfig/pkgconfig.h"
 
 #include <ctype.h>
@@ -112,8 +113,8 @@ static bool resolve_binding(const char *name, unsigned depth) {
     if (depth >= 256) cf_die(0, "Vala: package dependencies are nested too deeply");
     char path[PATH_MAX];
     bool found = false;
-    for (uint8_t dir = 0; dir < g_cf.vala_vapidir_count && !found; dir++)
-        found = binding_at(path, g_cf.vala_vapidirs[dir], name);
+    for (uint8_t dir = 0; dir < vala_cli.vapidir_count && !found; dir++)
+        found = binding_at(path, vala_cli.vapidir[dir], name);
     bool project = !found;
     if (found) {
         /* Explicitly selecting an installed Vala directory also uses projection. */

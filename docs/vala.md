@@ -18,6 +18,9 @@ Use FRONTENDS='c fab vala' LEGACY_MICRO=0 for the three first-class
 frontends without the legacy translators. Fab currently uses C for lowering,
 so a build that includes Fab also includes C.
 
+Run `./cfabric --help-vala` for Vala-specific options. This help topic and
+its options are available in builds that include the Vala frontend.
+
 The CLI supports JIT execution, native object and executable output on hosted
 ARM64, and the existing scalar WebAssembly and Verilog targets. The library
 exposes cf_compile_vala() alongside cf_compile() and cf_compile_fab().
@@ -387,6 +390,23 @@ Vala file or resolve a symbol registered with cf_add_symbol() in an embedding
 host.
 Vala-defined functions also support scalar and struct `ref` and `out`
 parameters.
+
+## Building a shared library
+
+On hosted ARM64, request a C header, VAPI, and GIR alongside the shared
+library. Use the platform's shared-library suffix for the output.
+
+    ./cfabric -shared -o libdemo.so --header demo.h --library demo --gir Demo-1.0.gir demo.vala
+
+`--library demo` defaults the binding filename to `demo.vapi`. Use
+`--vapi <path>` to choose another filename. A VAPI output also generates a
+sibling header unless you specify `-H` or `--header`.
+The GIR filename supplies its namespace and version.
+
+The generated interface covers public functions with supported scalar,
+string, pointer, input array, and ref/out types, and public GObject classes
+with supported constructors, methods, and property accessors. The header
+declares opaque GObject class types and their GType registration functions.
 
 ## Runtime profiles
 

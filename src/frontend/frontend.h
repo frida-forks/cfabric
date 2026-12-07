@@ -39,6 +39,10 @@ CfLanguage cf_frontend_detect(const char *path);
 CfLanguage cf_frontend_parse(const char *name);
 const char *cf_frontend_name(CfLanguage language);
 bool cf_frontend_enabled(CfLanguage language);
+typedef enum { CF_FRONTEND_UNHANDLED, CF_FRONTEND_HANDLED, CF_FRONTEND_EXIT } CfFrontendOption;
+bool cf_frontend_option_has_arg(const char *arg);
+CfFrontendOption cf_frontend_option(int argc, char **argv, int *index);
+void cf_frontend_help_topics(void);
 void cf_frontend_compile(CfLanguage language, const char *source);
 int cf_link_sources(CfLanguage language, const char *const *paths, int n,
                     const char *const *inc_dirs, int n_inc,

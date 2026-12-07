@@ -90,7 +90,7 @@ The [frontend guide](../../../docs/vala.md) documents the supported subset.
 | Class members and contracts | Add Vala `class` fields and `class construct` blocks. Cover extern contracts and close remaining syntax, visibility, and diagnostic differences found by the upstream suite. |
 | VAPI and native ABI coverage | Expand which installed declarations the frontend can lower. Complete `[CCode]` argument and length positions, generic arguments, callback targets, and ownership hooks. Handle native by-value aggregates, C constants, macros, and inline APIs exposed by bindings. Use GIR metadata where needed and complete attribute handling, including availability and D-Bus metadata. |
 | Runtime profiles | Audit implicit packages, predefined symbols, and runtime calls against the reference profiles. Extend libc-only link checks across supported hosted targets. Vala's POSIX profile excludes error handling. |
-| Native library interoperability | Verify public symbols, layouts, calling conventions, and GType registration when C and `valac` clients consume CFabric-built libraries. Emit public C headers, VAPIs, and GIR where applicable. |
+| Native library interoperability | Extend the emitted headers, VAPIs, and GIR to more public ABI types, including records, delegates, interfaces, and asynchronous methods. |
 
 ## Implementation order
 

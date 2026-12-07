@@ -127,7 +127,7 @@ typedef struct {
     uint32_t params, body, body_end, captures, specialization, interface_table, accessor_field;
     uint32_t requires, ensures, first_guard, guard_count;
     uint32_t native_offset;
-    CfStr native_member, native_header;
+    CfStr native_member, native_header, export_name;
     uint16_t record, core, virtual_slot, interface_implementation, interface_thunk;
     uint16_t constructor_target, accessor_origin, contract_core, dispatch_origin;
     uint16_t async_finish, async_resume, async_continue;
@@ -138,7 +138,7 @@ typedef struct {
     bool closure_context, modifies_receiver, protected, virtual_decl, abstract, override;
     bool property_accessor, setter, automatic_accessor, class_constructor;
     bool native_virtual, native_required, native_slot_needed;
-    bool async;
+    bool async, public_api;
 } VFunction;
 
 typedef struct {
@@ -531,6 +531,7 @@ uint16_t vala_core_pointer(VParser *p, uint16_t core);
 uint16_t vala_call_abi(VParser *p, uint8_t op, int id, VType result,
                        VExpr *args, uint8_t count, uint8_t fixed);
 void vala_prepare_gtypes(VParser *p);
+void vala_emit_public_api(VParser *p);
 void vala_emit_gtypes(VParser *p);
 void vala_notify_property(VParser *p, const VFunction *setter);
 void vala_define_async(VParser *p, VFunction *fn, const CType *types, uint8_t abi_count,

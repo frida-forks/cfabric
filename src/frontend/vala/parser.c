@@ -1,4 +1,5 @@
 #include "vala.h"
+#include "cli.h"
 #include "pkgconfig/pkgconfig.h"
 #include <stdlib.h>
 
@@ -578,6 +579,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                       .interface_implementation = implemented_interface,
                       .native_virtual = native_virtual, .native_required = native_required,
                       .async = (mods & MOD_ASYNC) != 0,
+                      .public_api = access == V_ACCESS_PUBLIC && !external,
+                      .export_name = attr.cname,
                       .native_member = attr.vfunc_name.len ? attr.vfunc_name : name,
                       .native_header = attr.c_header};
     CType types[MAX_CALL_ARGS];
@@ -814,6 +817,7 @@ static uint16_t define_accessor(VParser *p, VField *field, uint16_t mods, uint16
         .result = setter ? VT(TY_VOID) : type, .body = p->pos,
         .params = (uint32_t)u->param_count, .count = setter,
         .property_accessor = true, .setter = setter, .automatic_accessor = automatic && !abstract,
+        .public_api = (mods & MOD_PUBLIC) && (!access || (access & MOD_PUBLIC)),
         .accessor_field = (uint32_t)u->field_count, .abstract = abstract,
         .virtual_decl = (mods & (MOD_VIRTUAL | MOD_ABSTRACT)) != 0, .override = (mods & MOD_OVERRIDE) != 0,
         .private = access ? (access & MOD_PRIVATE) != 0 : field->private,
@@ -3671,6 +3675,8 @@ static void compile_sources(const char *source, const char *const *paths, int co
     vala_emit_error_domains(&p);
     vala_emit_async_callback(&p);
     vala_emit_delegates(&p);
+    if (vala_cli.api_output[VALA_HEADER] || vala_cli.api_output[VALA_VAPI] || vala_cli.api_output[VALA_GIR])
+        vala_emit_public_api(&p);
     check_contract_calls(&p);
     vala_emit_reference_helpers(&p);
     vala_emit_dispatch_tables(&p);

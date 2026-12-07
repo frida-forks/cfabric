@@ -13,6 +13,9 @@
  * ============================================================================ */
 #include "cfabric_ir.h"
 #include "frontend/frontend.h"
+#if CF_FRONTEND_VALA
+#include "frontend/vala/cli.h"
+#endif
 #include "pkgconfig/pkgconfig.h"
 #include "util.h"
 
@@ -111,8 +114,6 @@ static void print_usage(void) {
         "  --gpu-kernel=<name>     Emit only that kernel function (skip host main)\n"
         "  --lang=<name>          Select frontend (default: detect from extension)\n"
         "  --pkg <name>           Resolve compiler and linker flags from a .pc package\n"
-        "  --profile=gobject|posix|libc  Select the Vala runtime (default: gobject)\n"
-        "  --vapidir <dir>       Search a directory for Vala package bindings\n"
         "  --version              Print the CFabric version and host ISA\n"
         "  --zbb                  RV64: use Zbb (cpop/ctz) instead of SWAR sequences\n"
         "  --density              Prefer compact encodings (Xtensa .n, RV64 RVC, x86 rel8/imm8)\n"
@@ -122,7 +123,6 @@ static void print_usage(void) {
         "  --disasm               Dump emitted machine-code hex bitstream\n"
         "  --stats                Print compile/run telemetry\n"
         "  --checked              Verify the restricted C subset before emitting code\n"
-        "  --checked-views        Verify Vala local array views and calls\n"
         "  --overflow-checks      Trap on signed integer overflow (add/sub/mul/neg)\n"
         "  --emit-only            Compile and emit, then stop before running (native)\n"
         "  --link a.c b.c ...     Compile each file separately and link them (native or Windows x64)\n"
@@ -144,6 +144,7 @@ static void print_usage(void) {
         "  -I <dir>               Add #include search directory\n"
         "  -D NAME[=VAL]          Define macro\n",
         HOST_ARCH == ARCH_ARM64 ? "arm64" : (HOST_ARCH == ARCH_RV64 ? "rv64" : "x64"));
+    cf_frontend_help_topics();
 }
 
 static bool link_option_has_arg(const char *arg) {
@@ -183,6 +184,7 @@ static bool source_suffix(const char *path, const char *extension) {
     return suffix && !strcasecmp(suffix, extension);
 }
 
+#if CF_FRONTEND_VALA
 static bool uses_vala_source(char *const inputs[], int count) {
     for (int i = 0; i < count; i++) {
         const char *input = inputs[i];
@@ -192,6 +194,7 @@ static bool uses_vala_source(char *const inputs[], int count) {
     }
     return false;
 }
+#endif
 
 static void add_define(const char *definition) {
     if (!definition || g_cf.cli_def_count >= 64) return;
@@ -233,8 +236,7 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
         const char *arg = argv[i];
         if (!strcmp(arg, "--")) break;
         if (!files && !strcmp(arg, "-M")) return false;
-        if (!strcmp(arg, "-MT") || !strcmp(arg, "--pkg") || !strcmp(arg, "--profile") ||
-            !strcmp(arg, "--vapidir")) { i++; continue; }
+        if (!strcmp(arg, "-MT") || !strcmp(arg, "--pkg") || cf_frontend_option_has_arg(arg)) { i++; continue; }
         if (!strcmp(arg, "-c")) { *compile_only = true; return false; }
         if (!strcmp(arg, "-e") || !strcmp(arg, "--link")) return false;
         if (is_shared_option(arg) && (!files || output || artifact)) return true;
@@ -655,17 +657,48 @@ static int link_native(char *const inputs[], int count, const char *output, bool
         }
     }
     if (!has_input) cf_die(0, "native linking requires an input file");
+#if CF_FRONTEND_VALA
     if (g_cf.vala_profile == CF_VALA_PROFILE_GOBJECT && uses_vala_source(inputs, count))
         require_native_package("gobject-2.0");
+#endif
 
     size_t pkg_count;
     char *const *pkg_libs = cf_pkg_config_libs(g_cf.packages, &pkg_count);
     char **args = calloc((size_t)count + pkg_count + 16, sizeof(*args));
     if (!args) cf_die(0, "cannot allocate linker arguments");
     char temp_dir[PATH_MAX], binary[PATH_MAX + 16];
+#if CF_FRONTEND_VALA
+    const char *destinations[VALA_OUTPUT_COUNT];
+    char stages[VALA_OUTPUT_COUNT][PATH_MAX] = {{0}};
+    char staged[VALA_OUTPUT_COUNT][PATH_MAX + 16];
+    memcpy(destinations, vala_cli.api_output, sizeof(destinations));
+    for (unsigned i = 0; i < VALA_OUTPUT_COUNT; i++) {
+        if (!destinations[i]) continue;
+        if (same_file(output, destinations[i]))
+            cf_die(0, "Vala metadata output '%s' conflicts with the library output", destinations[i]);
+        for (unsigned j = 0; j < i; j++)
+            if (destinations[j] && same_file(destinations[i], destinations[j]))
+                cf_die(0, "duplicate Vala metadata output '%s'", destinations[i]);
+        for (int j = 0; j < count; j++) {
+            if (link_option_has_arg(inputs[j])) { j++; continue; }
+            if (inputs[j][0] != '-' && same_file(destinations[i], inputs[j]))
+                cf_die(0, "Vala metadata output '%s' is an input file", destinations[i]);
+        }
+    }
+#endif
     stage_output(output, temp_dir);
     snprintf(binary, sizeof(binary), "%s/output", temp_dir);
+#if CF_FRONTEND_VALA
+    for (unsigned i = 0; i < VALA_OUTPUT_COUNT; i++) {
+        if (!destinations[i]) continue;
+        stage_output(destinations[i], stages[i]);
+        snprintf(staged[i], sizeof(staged[i]), "%s/output", stages[i]);
+        vala_cli.api_output[i] = staged[i];
+    }
+    vala_cli.library_file = strrchr(output, '/');
+    vala_cli.library_file = vala_cli.library_file ? vala_cli.library_file + 1 : output;
 
+#endif
     int first = 0;
     args[first++] = "cc";
     if (shared) {
@@ -788,6 +821,15 @@ static int link_native(char *const inputs[], int count, const char *output, bool
         }
     }
     rc = publish_output(rc, binary, output);
+#if CF_FRONTEND_VALA
+    for (unsigned i = 0; i < VALA_OUTPUT_COUNT; i++) {
+        if (!destinations[i]) continue;
+        rc = publish_output(rc, staged[i], destinations[i]);
+        unlink(staged[i]);
+        rmdir(stages[i]);
+        vala_cli.api_output[i] = destinations[i];
+    }
+#endif
     for (int i = 0; i < count; i++) {
         if (!args[i + first] || args[i + first] == inputs[i]) continue;
         unlink(args[i + first]);
@@ -915,7 +957,9 @@ int main(int argc, char **argv) {
     int   link_count = 0;
     int   link_jobs  = 0;   /* 0 = pick a default at link time */
     bool  link_mode = false;
+#if CF_FRONTEND_VALA
     bool  posix_package = false;
+#endif
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -1011,7 +1055,6 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--disasm") == 0)     { g_cf.cli_flags |= CLI_DUMP_DISASM;  continue; }
         if (strcmp(a, "--stats") == 0)      { g_cf.cli_flags |= CLI_DUMP_STATS;   continue; }
         if (strcmp(a, "--checked") == 0)    { g_cf.cli_flags |= CLI_CHECKED;      continue; }
-        if (strcmp(a, "--checked-views") == 0) { g_cf.cli_flags |= CLI_CHECKED_VIEWS; continue; }
         if (strcmp(a, "--overflow-checks") == 0) { g_cf.cli_flags |= CLI_OVERFLOW; continue; }
         if (strcmp(a, "--opt-bin") == 0 && i + 1 < argc) {
             const char *in_bin = argv[++i];
@@ -1022,31 +1065,24 @@ int main(int argc, char **argv) {
             return cf_binopt_file(in_bin, out_bin, 1, NULL);
         }
         if (strcmp(a, "--emit-only") == 0)  { g_cf.cli_flags |= CLI_EMIT_ONLY;    continue; }
-        if (!strcmp(a, "--profile") || !strncmp(a, "--profile=", 10)) {
-            const char *name = a[9] == '=' ? a + 10 : (i + 1 < argc ? argv[++i] : "");
-            if (!strcmp(name, "gobject")) g_cf.vala_profile = CF_VALA_PROFILE_GOBJECT;
-            else if (!strcmp(name, "posix") || !strcmp(name, "libc")) g_cf.vala_profile = CF_VALA_PROFILE_POSIX;
-            else cf_die(0, "unknown Vala profile '%s'", name);
-            continue;
-        }
         if (!strcmp(a, "--pkg") || !strncmp(a, "--pkg=", 6)) {
             const char *name = a[5] == '=' ? a + 6 : (i + 1 < argc ? argv[++i] : "");
+#if CF_FRONTEND_VALA
             if (!strcmp(name, "posix")) {
                 posix_package = true;
                 continue;
             }
+#endif
             if (!g_cf.packages) g_cf.packages = cf_pkg_config_new();
             cf_pkg_config_add(g_cf.packages, name);
             continue;
         }
-        if (!strcmp(a, "--vapidir") || !strncmp(a, "--vapidir=", 10)) {
-            const char *directory = a[9] == '=' ? a + 10 : (i + 1 < argc ? argv[++i] : "");
-            if (!*directory || *directory == '-') cf_die(0, "--vapidir requires a directory");
-            if (g_cf.vala_vapidir_count == sizeof(g_cf.vala_vapidirs) / sizeof(*g_cf.vala_vapidirs))
-                cf_die(0, "too many Vala binding directories");
-            g_cf.vala_vapidirs[g_cf.vala_vapidir_count++] = directory;
-            continue;
+        CfFrontendOption frontend_option = cf_frontend_option(argc, argv, &i);
+        if (frontend_option == CF_FRONTEND_EXIT) {
+            free(native_inputs);
+            return 0;
         }
+        if (frontend_option == CF_FRONTEND_HANDLED) continue;
         if (strncmp(a, "--lang=", 7) == 0) {
             g_language = cf_frontend_parse(a + 7);
             if (g_language == CF_LANG_AUTO && strcmp(a + 7, "auto") != 0)
@@ -1237,6 +1273,9 @@ int main(int argc, char **argv) {
 
     bool gpu_mode = (g_cf.target_arch == ARCH_CUDA || g_cf.target_arch == ARCH_HIP ||
                      g_cf.target_arch == ARCH_METAL);
+#if CF_FRONTEND_VALA
+    vala_cli_prepare_api(shared && uses_vala_source(native_inputs, native_count));
+#endif
     if ((g_cf.cli_flags & CLI_OVERFLOW) &&
         (g_cf.cli_flags & CLI_VERILOG ||
          !(g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64 ||
@@ -1282,6 +1321,7 @@ int main(int argc, char **argv) {
 
     bool special_output = gpu_mode || g_cf.target_arch == ARCH_WASM ||
                           (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
+#if CF_FRONTEND_VALA
     if ((g_cf.cli_flags & CLI_CHECKED_VIEWS) &&
         (dependency_scan || link_mode || native_inputs || vala_input_count || special_output || g_cf.packages ||
          g_cf.par_threads || g_cf.par_unroll || g_cf.target_os != HOST_OS ||
@@ -1289,18 +1329,19 @@ int main(int argc, char **argv) {
          (g_cf.target_arch != ARCH_ARM64 && g_cf.target_arch != ARCH_X64) ||
          (g_cf.cli_flags & (CLI_CHECKED | CLI_HOSTED)) || out_path))
         cf_die(0, "--checked-views requires a single Vala source in native JIT or --emit-only mode");
+#endif
     if ((g_cf.cli_flags & CLI_DENSITY) && (gpu_mode || (g_cf.cli_flags & CLI_VERILOG)))
         cf_die(0, "--density is not meaningful for GPU or Verilog output");
     /* The Xtensa backend currently emits a bare-metal image only; there is no
      * hosted/object path and no in-process execution on a non-Xtensa host. */
     if (g_cf.target_arch == ARCH_XTENSA && !(g_cf.cli_flags & CLI_BARE_METAL))
         cf_die(0, "Xtensa requires --bare-metal -o <output.elf> (ESP32 image)");
+#if CF_FRONTEND_VALA
     if (posix_package && !(input_arg && input_language(input_arg) == CF_LANG_VALA) &&
         !uses_vala_source(native_inputs, native_count) && !uses_vala_source(link_inputs, link_count)) {
         if (!g_cf.packages) g_cf.packages = cf_pkg_config_new();
         cf_pkg_config_add(g_cf.packages, "posix");
     }
-#if CF_FRONTEND_VALA
     if ((input_arg && input_language(input_arg) == CF_LANG_VALA) ||
         ((g_cf.cli_flags & CLI_INLINE_CODE) && g_language == CF_LANG_VALA) ||
         uses_vala_source(native_inputs, native_count) || uses_vala_source(link_inputs, link_count))

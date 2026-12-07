@@ -161,7 +161,9 @@ enum CfTargetOs {
 #define CLI_DENSITY       (1u << 19) /* prefer compact instruction encodings (per-target) */
 #define CLI_HEATMAP       (1u << 20) /* print component & wire heat map summary */
 #define CLI_CHECKED       (1u << 21) /* verify the opt-in frontend subset */
+#if CF_FRONTEND_VALA
 #define CLI_CHECKED_VIEWS (1u << 22) /* verify Vala local array views */
+#endif
 #define CLI_OVERFLOW      (1u << 23) /* trap on signed integer overflow */
 #define CLI_TIMING        (1u << 24) /* print static timing (long/short path) per core */
 
@@ -812,9 +814,9 @@ typedef struct {
     char      **inc_dirs;
     uint32_t  inc_dir_count;
     struct CfPkgConfig *packages;
+#if CF_FRONTEND_VALA
     CfValaProfile vala_profile;
-    const char *vala_vapidirs[32];
-    uint8_t vala_vapidir_count;
+#endif
     char      base_dir[256];
     uint32_t  cli_def_count;
 

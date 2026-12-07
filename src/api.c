@@ -71,11 +71,15 @@ int cf_compile_vala_with_profile(const char *vala_src, CfValaProfile profile) {
         strcpy(g_cf.last_err, "cfabric: invalid Vala profile");
         return -1;
     }
+#if CF_FRONTEND_VALA
     CfValaProfile old = g_cf.vala_profile;
     g_cf.vala_profile = profile;
     int result = compile_jit(vala_src, CF_LANG_VALA);
     g_cf.vala_profile = old;
     return result;
+#else
+    return compile_jit(vala_src, CF_LANG_VALA);
+#endif
 }
 
 void *cf_get_fn(const char *name) {

@@ -2597,9 +2597,102 @@ def test_foreach_protocol(directory, hosted):
     expect(run(executable), code=42)
 
 
+def test_cli_help(enabled):
+    general = run(CFABRIC, "--help")
+    expect(general)
+    assert "--pkg" in general.stderr, general.stderr
+    flags = ("--profile=", "--vapidir", "--checked-views", "--header", "--vapi <",
+             "--gir", "--library")
+    assert all(flag not in general.stderr for flag in flags), general.stderr
+    vala = run(CFABRIC, "--help-vala")
+    if enabled:
+        assert "--help-vala" in general.stderr, general.stderr
+        expect(vala)
+        assert all(flag in vala.stderr for flag in flags), vala.stderr
+    else:
+        assert "--help-vala" not in general.stderr, general.stderr
+        assert vala.returncode != 0 and "CFabric Vala options" not in vala.stderr, vala.stderr
+
+
+def test_public_api(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not hosted or not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
+        return
+    directory = directory / "public-api"
+    directory.mkdir()
+    library = directory / ("libdemo.dylib" if sys.platform == "darwin" else "libdemo.so")
+    header = directory / "demo.h"
+    vapi = directory / "demo.vapi"
+    gir = directory / "Demo-1.0.gir"
+    source = fixture(directory, "meter.vala", """
+        namespace Demo {
+            public class Meter : GLib.Object {
+                public int value { get; set; }
+                public int reading () { return value; }
+            }
+            private int scale (int n) { return 2 * n; }
+        }
+    """)
+    helper = fixture(directory, "demo.vala", """
+        namespace Demo {
+            public int answer (int n, out int doubled) { doubled = scale (n); return 42; }
+            public string message () { return "hello"; }
+        }
+    """)
+    expect(run(CFABRIC, "--library=demo", "-H", header, "--gir", gir,
+               "-shared", "-o", library, source, helper, cwd=directory))
+    for metadata in (header, vapi, gir):
+        assert "demo_scale" not in metadata.read_text()
+    assert 'name="value"' in gir.read_text()
+    gir_compiler = shutil.which("g-ir-compiler")
+    if gir_compiler:
+        expect(run(gir_compiler, gir, "-o", directory / "Demo-1.0.typelib"))
+    rpath = f"-Wl,-rpath,{directory}"
+    executable = directory / "consumer"
+    bridge = fixture(directory, "consumer.c", """
+        #include "demo.h"
+        #include <string.h>
+
+        int main(void) {
+            DemoMeter *meter = demo_meter_new();
+            if (!meter || !G_TYPE_CHECK_INSTANCE_TYPE(meter, demo_meter_get_type())) return 1;
+            demo_meter_set_value(meter, 20);
+            int measured = demo_meter_reading(meter);
+            g_object_unref(meter);
+            int doubled;
+            char *message = demo_message();
+            int valid = demo_answer(21, &doubled) == 42 && strcmp(message, "hello") == 0;
+            g_free(message);
+            return valid && measured == 20 ? doubled : 2;
+        }
+    """)
+    flags = shlex.split(run(pkg_config, "--cflags", "--libs", "gobject-2.0").stdout)
+    expect(run("cc", "-o", executable, bridge, library, rpath, *flags))
+    expect(run(executable), code=42)
+    client = fixture(directory, "consumer.vala", """
+        int main () {
+            int doubled;
+            int answer = Demo.answer (21, out doubled);
+            var meter = new Demo.Meter ();
+            meter.set_value (20);
+            return answer == 42 && meter.reading () == 20 && Demo.message () == "hello" ? doubled : 1;
+        }
+    """)
+    expect(run(CFABRIC, "--vapidir", directory, "--pkg", "demo", "-o", executable,
+               client, library, rpath))
+    expect(run(executable), code=42)
+    valac = shutil.which("valac")
+    if valac:
+        expect(run(valac, "--vapidir", directory, "--pkg", "demo", "-o", executable,
+                   "-X", f"-I{directory}", "-X", library, "-X", rpath, client, cwd=directory))
+        expect(run(executable), code=42)
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
-    if enabled.returncode and "disabled at build time" in enabled.stderr:
+    disabled = enabled.returncode and "disabled at build time" in enabled.stderr
+    test_cli_help(not disabled)
+    if disabled:
         print("  [SKIP] Vala frontend disabled")
         return
     expect(enabled)
@@ -2616,6 +2709,7 @@ def main():
         test_native_callbacks(directory, hosted)
         test_managed_aggregates(directory, hosted)
         test_foreach_protocol(directory, hosted)
+        test_public_api(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"

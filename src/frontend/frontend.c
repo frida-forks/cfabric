@@ -4,6 +4,9 @@
 #if CF_FRONTEND_FAB
 #include "fab/fab.h"
 #endif
+#if CF_FRONTEND_VALA
+#include "vala/cli.h"
+#endif
 
 #include <strings.h>
 
@@ -45,6 +48,32 @@ static const Language languages[] = {
 
 #define LANGUAGE_COUNT (sizeof(languages) / sizeof(*languages))
 
+bool cf_frontend_option_has_arg(const char *arg) {
+#if CF_FRONTEND_VALA
+    return vala_cli_option_has_arg(arg);
+#else
+    (void)arg;
+    return false;
+#endif
+}
+
+CfFrontendOption cf_frontend_option(int argc, char **argv, int *index) {
+#if CF_FRONTEND_VALA
+    return vala_cli_option(argc, argv, index);
+#else
+    (void)argc;
+    (void)argv;
+    (void)index;
+    return CF_FRONTEND_UNHANDLED;
+#endif
+}
+
+void cf_frontend_help_topics(void) {
+#if CF_FRONTEND_VALA
+    vala_cli_help_topic();
+#endif
+}
+
 bool cf_frontend_enabled(CfLanguage language) {
     switch (language) {
     case CF_LANG_AUTO: return true;
@@ -82,8 +111,10 @@ const char *cf_frontend_name(CfLanguage language) {
 
 void cf_frontend_compile(CfLanguage language, const char *source) {
     if (language == CF_LANG_AUTO) language = cf_frontend_detect(NULL);
+#if CF_FRONTEND_VALA
     if ((g_cf.cli_flags & CLI_CHECKED_VIEWS) && language != CF_LANG_VALA)
         cf_die(0, "--checked-views is only supported by the Vala frontend");
+#endif
     if (g_cf.cli_flags & CLI_CHECKED) {
         if (!CF_FRONTEND_CHECKED_C) cf_die(0, "checked C was disabled at build time");
         if (language != CF_LANG_C) cf_die(0, "--checked is only supported by the C frontend");
