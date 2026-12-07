@@ -614,6 +614,13 @@ an address property, while the wrapper still owes the lifetime and aliasing
 guarantees. Include asynchronous callbacks and out parameters when those
 forms gain checked support.
 
+For native callbacks, record whether the callee can invoke the callback
+synchronously, retain it, reenter checked code, or invoke it on another
+thread. Check the callback's capture lifetime and any effects it can have
+on live loans at the call site. A foreign nonlocal exit that can bypass
+cleanup or a required join needs an explicit control-flow edge and a
+cleanup contract. Reject such a boundary when either is unavailable.
+
 In checked code, a C `nonnull` parameter requires a non-null argument and
 `returns_nonnull` requires a non-null result. Check the obligation at the
 call or definition, use a boundary guard when the checked mode permits one,
@@ -728,6 +735,15 @@ and `pthread_join`. Worker input is limited to the slice and its length.
 A join error traps before any parent access resumes. Scoped shared
 borrows, thread-safe reference-counted objects, and locks remain open.
 [Checked thread tests](../../tests/test_checked_ir.py)
+
+For the first scoped shared borrow, let a worker read an immutable slice
+while the parent retains the owner. The successful spawn attaches a loan
+to the join handle. The loan stays live through join even if the parent's
+last use of its view occurred before spawn. Parent and worker can read
+concurrently. Mutation, resize, move, and release of the owner require
+the loan to end. A failed spawn leaves only the parent's existing loans.
+Test both spawn outcomes, early return with a pending join, and mutation
+immediately after a successful join.
 
 ## Acceptance and delivery
 
@@ -1081,13 +1097,17 @@ admits ARM64, x86-64, RV64, and wasm.
 The C shift guard now checks the full count against the promoted left
 operand's width. Regression tests cover wide and negative counts,
 compound shifts, and invalid counts in constant expressions. Define
-the rules for the sign and range of
-signed left shifts, conversions and narrowing, and the length and offset
-arithmetic used before allocation or pointer formation.
+the rules for the sign and range of signed left shifts, conversions and
+narrowing, and the length and offset arithmetic used before allocation or
+pointer formation. Hosted ARM64 currently evaluates a negative signed
+left operand such as `-1 << 1` under `--overflow-checks` without a
+diagnostic or trap. Qualify constant and runtime cases for negative
+operands, the top-bit and overflow boundaries, and compound assignment.
 
 Specify the supported frontend, mode, and target combinations. Vala
-currently accepts the flag without adding arithmetic guards. Reject
-unsupported combinations until their operations are covered. Qualify
+currently accepts the flag without adding arithmetic guards, including
+when `--checked-views` is enabled. Reject unsupported combinations until
+their operations are covered. Qualify
 promotions, constant evaluation, and dynamic guards with optimization on
 and off. Test that folding or moving an operation preserves the specified
 result or trap. Record separately which targets execute the tests and
@@ -1134,13 +1154,33 @@ before admitted operations can rely on them. Add release checks for any
 mode and target advertised with the full guarantee.
 [Checked modes and trust boundary](#saf-003) · [Lowering](#saf-012) · [Acceptance tests](#saf-015)
 
+##### Initial qualification matrix
+
+| Mode and evidence | Current guarantee for the admitted operations | Open qualification |
+| --- | --- | --- |
+| Hosted ARM64 checked C and typed IR. Source diagnostics, native execution, and instrumented drops. | Definite initialization and moves, disjoint field ownership in typed IR, stack loans, and cleanup on modeled normal returns. Heap slice accesses use a bounds guard before computing the address. Allocation and release trust the paired runtime hooks. | Add checked nullable access and more projected borrows. Verify trusted ABI entry contracts and inspect the optimized failure path for each admitted memory operation. [Checked IR fixtures](../../tests/test_checked_ir.py) · [Heap and field fixtures](../../tests/test_checked_heap.c) |
+| Hosted ARM64 checked C with joinable workers. Source diagnostics and native execution. | A successful spawn transfers one owned slice. The worker has exclusive access until join synchronizes and returns ownership. The lowering trusts the POSIX runtime's spawn and join contracts. | Shared borrowed captures, checked atomic access rights, and lock guards. [SAF-014](#saf-014) |
+| Vala `--checked-views`. Source diagnostics and native examples. | Last-use checking for read-only array views, direct call effects, and local string HashTable entry borrows. Array indexing and slicing are bounds-guarded. | Checked reference-counted object borrows, nullable dereferences, and cleanup through errors or suspension. [Vala regression tests](../../tests/test_vala.py) |
+| Ordinary C `--overflow-checks`. Hosted ARM64 runtime evidence and wasm emission coverage. | Guards for the covered signed arithmetic, divide and remainder faults, and full-width shift counts. | Specify the signed shift value domain, checked conversions, and frontend option handling. Record execution separately for other targets. [Arithmetic regression tests](../../tests/test_correctness_fixes.py) |
+| Checked Verilog scalar entry point. RTL emission and scalar simulation fixtures. | The verifier checks the supported scalar control flow before emission. | Run a bounded external-memory simulation and show that the failure path completes without issuing a memory request. [SAF-012](#saf-012), [SAF-015](#saf-015). |
+
+For each claim promoted to release criteria, record a positive case, a
+rejected or trapping case, and the flags and target used for each.
+Execute runtime cases on the claimed target with optimization on and off.
+For a failed guard, check that the protected operation and its side
+effects are absent on the failure path. Keep emitted-code evidence
+separate from runtime or RTL simulation evidence.
+
 ### Next implementation milestones
 
-1. Define signed left-shift and conversion behavior under
-   [SAF-025](#saf-025), and start the [SAF-027](#saf-027) matrix for hosted ARM64.
+1. Make `--overflow-checks` reject unsupported frontend combinations.
+   Define signed left-shift behavior, add constant and runtime coverage,
+   then qualify conversions under [SAF-025](#saf-025). Use the
+   [SAF-027](#saf-027) matrix to record the first hosted ARM64 checks.
 2. Extend projected ownership to nested fields and explicit reborrows
-   under [SAF-020](#saf-020). Use the Vala collection work to qualify
-   strong reference ownership and borrowed results under [SAF-024](#saf-024).
-3. Add a scoped shared borrow that ends at join under [SAF-014](#saf-014).
-   Then admit synchronized mutation through checked atomic objects or
-   lock guards and qualify the relevant operations under [SAF-013](#saf-013).
+   under [SAF-020](#saf-020). Use an object-valued GObject collection
+   to qualify the distinction between retaining an element and borrowing
+   it from the collection under [SAF-024](#saf-024).
+3. Keep the first scoped shared loan live through join under
+   [SAF-014](#saf-014). Then admit synchronized mutation through checked
+   atomic objects or lock guards under [SAF-013](#saf-013).
