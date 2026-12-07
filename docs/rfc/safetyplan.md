@@ -29,7 +29,7 @@ tests. Keep it stable if the title or delivery order changes.
 | Checked C and typed IR | Opt-in CLI, a typed control-flow graph, definite initialization, whole-local moves, and conditional heap cleanup on normal returns. Checked C exposes slice allocation, resize, move, release, and bounds-checked entry borrows on hosted ARM64. | Qualify more exits and backends. Verify the shared bounded-memory RTL fixture and its request protocol. [SAF-001](#saf-001), [SAF-004–006](#saf-004), [SAF-008](#saf-008), [SAF-012](#saf-012), [SAF-018](#saf-018), [SAF-022](#saf-022). |
 | Borrows and calls | Checked C and Vala array views use last-use analysis across branches and loops. Typed IR tracks ownership of disjoint struct fields. Vala tracks borrowed lookups and invalidation through local `GLib.HashTable` aliases. | Add nested projections, reborrows, destructors, and checked reference-counted owners. Extend cleanup and ownership rules to exceptional exits and suspension. [SAF-009–011](#saf-009), [SAF-019–020](#saf-019), [SAF-024](#saf-024), [SAF-026](#saf-026). |
 | Nullability and provenance | C and Vala can eliminate some redundant null checks, and checked slices emit bounds guards. | Qualify checked nullable access end to end and track allocation identity, extent, alignment, and permissions for any admitted raw-pointer conversion. [SAF-007](#saf-007), [SAF-017](#saf-017), [SAF-023](#saf-023). |
-| Integer safety | The ordinary C path has opt-in checks for signed overflow, division faults, and shift counts at their full width. | Define arithmetic and option support per frontend and target. [SAF-025](#saf-025). |
+| Integer safety | The ordinary C path checks signed arithmetic and left shifts, division faults, full-width shift counts, and integer conversions to signed destinations. Unsupported frontend combinations are rejected. | Qualify the remaining targets and cover floating-point conversions and unchecked length and offset arithmetic. [SAF-025](#saf-025). |
 | Thread safety | Hosted ARM64 C checks builtin atomic alignment and orderings. Checked C can transfer an owned slice to a joinable worker and recover it after join. | Check scoped borrowed captures and shared mutation through verified primitives. Qualify atomics on additional targets. [SAF-013](#saf-013), [SAF-014](#saf-014). |
 | No undefined behavior | Checked paths verify selected operations and emit runtime guards where required by their subset. | Combine the guarantees by mode and target and qualify them through lowering and optimization. [SAF-003](#saf-003), [SAF-012](#saf-012), [SAF-015](#saf-015), [SAF-027](#saf-027). |
 
@@ -1088,32 +1088,32 @@ with a lifetime that covers the access.
 <a name="saf-025"></a>
 #### SAF-025 · Define and verify integer behavior
 
-The ordinary C path's `--overflow-checks` emits guards for signed 32-bit
-and 64-bit arithmetic overflow, division or remainder by zero, and
-out-of-range shift counts. It preserves defined unsigned wraparound.
-Guards are emitted during C lowering. CLI target selection currently
-admits ARM64, x86-64, RV64, and wasm.
+The ordinary C path's `--overflow-checks` emits guards for signed
+arithmetic overflow and integer division or remainder faults. Shifts
+check the full count against the promoted left operand's width. Signed
+left shift also checks that the left operand is nonnegative and the
+result fits the promoted signed type. Integer conversions to signed
+destinations check the destination's range, including narrowing stores
+to signed bit-fields. Integer conversions to unsigned types preserve
+modulo behavior.
 
-The C shift guard now checks the full count against the promoted left
-operand's width. Regression tests cover wide and negative counts,
-compound shifts, and invalid counts in constant expressions. Define
-the rules for the sign and range of signed left shifts, conversions and
-narrowing, and the length and offset arithmetic used before allocation or
-pointer formation. Hosted ARM64 currently evaluates a negative signed
-left operand such as `-1 << 1` under `--overflow-checks` without a
-diagnostic or trap. Qualify constant and runtime cases for negative
-operands, the top-bit and overflow boundaries, and compound assignment.
+The constant evaluator diagnoses invalid evaluated integer arithmetic,
+shifts, and signed conversions. Runtime invalid values trap. The flag
+requires the ordinary C frontend and rejects other frontend combinations,
+including Vala's `--checked-views` and C's `--checked`. CLI target
+selection admits ARM64, x86-64, RV64, and wasm. The regression fixtures
+cover wide and negative counts, signed shift value boundaries, and
+integer conversions. Wasm fixtures exercise valid results and trap paths
+when Node is available.
 
-Specify the supported frontend, mode, and target combinations. Vala
-currently accepts the flag without adding arithmetic guards, including
-when `--checked-views` is enabled. Reject unsupported combinations until
-their operations are covered. Qualify
-promotions, constant evaluation, and dynamic guards with optimization on
-and off. Test that folding or moving an operation preserves the specified
-result or trap. Record separately which targets execute the tests and
-which only compile or emit code.
+Continue with floating-point-to-integer conversions and the remaining
+length and offset arithmetic used before allocation or pointer formation.
+Qualify promotions, constant evaluation, and dynamic guards with
+optimization on and off. Record separately which targets execute the
+tests and which only compile or emit code.
 [C arithmetic lowering](../../src/frontend/c/c_synth.c) ·
-[Arithmetic regression tests](../../tests/test_correctness_fixes.py)
+[Arithmetic regression tests](../../tests/test_correctness_fixes.py) ·
+[C11 draft, §6.3.1.3 and §6.5.7](https://www.sigbus.info/n1570)
 
 <a name="saf-026"></a>
 #### SAF-026 · Verify lifetimes on error and suspension edges
@@ -1161,7 +1161,7 @@ mode and target advertised with the full guarantee.
 | Hosted ARM64 checked C and typed IR. Source diagnostics, native execution, and instrumented drops. | Definite initialization and moves, disjoint field ownership in typed IR, stack loans, and cleanup on modeled normal returns. Heap slice accesses use a bounds guard before computing the address. Allocation and release trust the paired runtime hooks. | Add checked nullable access and more projected borrows. Verify trusted ABI entry contracts and inspect the optimized failure path for each admitted memory operation. [Checked IR fixtures](../../tests/test_checked_ir.py) · [Heap and field fixtures](../../tests/test_checked_heap.c) |
 | Hosted ARM64 checked C with joinable workers. Source diagnostics and native execution. | A successful spawn transfers one owned slice. The worker has exclusive access until join synchronizes and returns ownership. The lowering trusts the POSIX runtime's spawn and join contracts. | Shared borrowed captures, checked atomic access rights, and lock guards. [SAF-014](#saf-014) |
 | Vala `--checked-views`. Source diagnostics and native examples. | Last-use checking for read-only array views, direct call effects, and local string HashTable entry borrows. Array indexing and slicing are bounds-guarded. | Checked reference-counted object borrows, nullable dereferences, and cleanup through errors or suspension. [Vala regression tests](../../tests/test_vala.py) |
-| Ordinary C `--overflow-checks`. Hosted ARM64 runtime evidence and wasm emission coverage. | Guards for the covered signed arithmetic, divide and remainder faults, and full-width shift counts. | Specify the signed shift value domain, checked conversions, and frontend option handling. Record execution separately for other targets. [Arithmetic regression tests](../../tests/test_correctness_fixes.py) |
+| Ordinary C `--overflow-checks`. Hosted ARM64 and wasm runtime fixtures. | Guards for covered signed arithmetic and left shifts, divide and remainder faults, full-width shift counts, and integer conversions to signed destinations. | Cover floating-point-to-integer conversions and qualify x86-64 and RV64 runtime execution. [Arithmetic regression tests](../../tests/test_correctness_fixes.py) |
 | Checked Verilog scalar entry point. RTL emission and scalar simulation fixtures. | The verifier checks the supported scalar control flow before emission. | Run a bounded external-memory simulation and show that the failure path completes without issuing a memory request. [SAF-012](#saf-012), [SAF-015](#saf-015). |
 
 For each claim promoted to release criteria, record a positive case, a
@@ -1173,10 +1173,9 @@ separate from runtime or RTL simulation evidence.
 
 ### Next implementation milestones
 
-1. Make `--overflow-checks` reject unsupported frontend combinations.
-   Define signed left-shift behavior, add constant and runtime coverage,
-   then qualify conversions under [SAF-025](#saf-025). Use the
-   [SAF-027](#saf-027) matrix to record the first hosted ARM64 checks.
+1. Extend [SAF-025](#saf-025) to floating-point-to-integer conversions and
+   allocation size and offset arithmetic. Record execution and lowering
+   evidence for each target in the [SAF-027](#saf-027) matrix.
 2. Extend projected ownership to nested fields and explicit reborrows
    under [SAF-020](#saf-020). Use an object-valued GObject collection
    to qualify the distinction between retaining an element and borrowing

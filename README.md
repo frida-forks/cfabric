@@ -252,13 +252,16 @@ arch -x86_64 ./cfabric-x64 --stats examples/sudoku_dlx.c
 ./cfabric --overflow-checks examples/sudoku_dlx.c   # trap on signed int overflow
 ```
 
-`--overflow-checks` traps signed 32/64-bit `+`, `-`, `*`, `/`, `%`, `-x`,
-`++`/`--` and `+=`-style compound assignment when the result does not fit, and
-leaves unsigned wraparound alone. It also traps division/remainder by zero and
-shift counts that are negative or at least the operand width (both are
-undefined for every signedness). It is supported on ARM64, x86-64, RV64 and
-wasm; the trap is a breakpoint (`unreachable` on wasm), so no runtime library is
-needed. On hosted targets the trap first writes
+`--overflow-checks` checks ordinary C on ARM64, x86-64, RV64, and wasm.
+It traps signed arithmetic overflow, division or remainder by zero, and
+negative or oversized shift counts. Signed left shifts also require a
+nonnegative left operand and a result that fits its promoted signed type.
+Integer conversions to signed destinations check the destination's range.
+Unsigned arithmetic and integer conversions to unsigned types retain
+modulo behavior. Invalid integer constant expressions are compile errors.
+Floating-point conversions are outside this flag's coverage.
+The trap uses a breakpoint or wasm `unreachable`. On hosted native targets
+it first writes
 `cfabric: <reason> in <function> at line <n>` to stderr.
 
 `--timing` prints a per-IP-core static timing table: `Long` is the setup

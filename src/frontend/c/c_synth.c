@@ -678,7 +678,7 @@ static int overflow_write_extern(void) {
 }
 
 static void emit_trap(const char *what) {
-    if (!(g_cf.cli_flags & (CLI_BARE_METAL | CLI_VERILOG))) {
+    if (g_cf.target_arch != ARCH_WASM && !(g_cf.cli_flags & (CLI_BARE_METAL | CLI_VERILOG))) {
         char msg[160];
         int n = snprintf(msg, sizeof msg,
                          "cfabric: %s in %s at line %u\n",
@@ -709,6 +709,42 @@ static void emit_trap_guard(uint16_t ovf, const char *what) {
     flush_and_invalidate_flops();
     emit_trap(what);
     emit_label(lbl_ok);
+}
+
+static unsigned integer_width(CType type) {
+    if (type.ptr_depth || type.is_array || type.base < TY_BOOL || type.base > TY_U64) return 0;
+    return type.base == TY_BOOL ? 1 : cf_type_size(type) * 8;
+}
+
+static int64_t signed_maximum(unsigned width) {
+    return INT64_MAX >> (64 - width);
+}
+
+static void check_signed_range(uint16_t value, unsigned width, bool unsigned_source) {
+    int64_t max = signed_maximum(width);
+    uint16_t bad = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, unsigned_source ? CC_HI : CC_GT,
+                             value, emit_const_int(max), WIRE_NONE, 0);
+    if (!unsigned_source) {
+        uint16_t low = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LT,
+                                 value, emit_const_int(-max - 1), WIRE_NONE, 0);
+        bad = emit_node(OP_OR, FLAG_PURE | FLAG_BOOL, 0, bad, low, WIRE_NONE, 0);
+    }
+    emit_trap_guard(bad, "integer conversion out of range");
+}
+
+/* A source conversion checks the value. Internal wire coercions also
+ * normalize low bits after loads and must remain usable for that purpose. */
+static uint16_t convert_value(uint16_t value, CType from, CType to) {
+    if (g_cf.cli_flags & CLI_OVERFLOW) {
+        unsigned source = integer_width(from), dest = integer_width(to);
+        bool unsigned_source = ty_is_unsigned(from);
+        if (source && dest > 1 && !ty_is_unsigned(to) &&
+            (source > dest || (source == dest && unsigned_source))) {
+            uint16_t full = coerce_wire(value, from, make_type(unsigned_source ? TY_U64 : TY_I64));
+            check_signed_range(full, dest, unsigned_source);
+        }
+    }
+    return coerce_wire(value, from, to);
 }
 
 static void emit_overflow_check(uint8_t nop, uint16_t a, uint16_t b, uint16_t w, CType ct) {
@@ -779,12 +815,19 @@ static unsigned shift_width(CType type) {
     return type.base == TY_I32 || type.base == TY_U32 ? 32 : 64;
 }
 
-static void emit_shift_check(uint16_t count, CType ct) {
+static void emit_shift_check(uint16_t lhs, uint16_t count, CType ct, bool left) {
     if (!(g_cf.cli_flags & CLI_OVERFLOW)) return;
     if (ct.ptr_depth > 0 || ct.is_array || ty_is_float(ct)) return;
-    uint16_t bad = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HS, count,
-                             emit_const_int(shift_width(ct)), WIRE_NONE, 0);
+    unsigned width = shift_width(ct);
+    uint16_t bad = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HS, count, emit_const_int(width), WIRE_NONE, 0);
     emit_trap_guard(bad, "shift count out of range");
+    if (left && !ty_is_unsigned(ct)) {
+        uint16_t limit = emit_node(OP_LSR, FLAG_PURE, 0, emit_const_int(signed_maximum(width)),
+                                   count, WIRE_NONE, 0);
+        /* The unsigned comparison also rejects a negative left operand. */
+        bad = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HI, lhs, limit, WIRE_NONE, 0);
+        emit_trap_guard(bad, "signed left shift out of range");
+    }
 }
 
 static CType usual_arith_type(CType a, CType b) {
@@ -891,6 +934,22 @@ static ConstInt int_constant(uint64_t bits, CType type) {
 
 static ConstInt parse_const_cond(bool evaluate);
 
+static void check_const_signed_range(ConstInt value, unsigned width, int line) {
+    int64_t max = signed_maximum(width);
+    bool outside = ty_is_unsigned(value.type) ? value.bits > (uint64_t)max :
+                   (int64_t)value.bits < -max - 1 || (int64_t)value.bits > max;
+    if (outside) cf_die(line, "integer conversion out of range");
+}
+
+static uint64_t convert_const_int(ConstInt value, CType to, bool evaluate, int line) {
+    if (evaluate && (g_cf.cli_flags & CLI_OVERFLOW)) {
+        unsigned dest = integer_width(to);
+        if (dest > 1 && !ty_is_unsigned(to) && integer_width(value.type))
+            check_const_signed_range(value, dest, line);
+    }
+    return value.bits;
+}
+
 static bool s_const_expr_in_array_bound;
 
 bool cf_const_expr_in_array_bound(bool enable) {
@@ -936,7 +995,8 @@ static ConstInt parse_const_primary(bool evaluate) {
         if (cf_is_type_start(cf_token_pos)) {
             CType type = cf_parse_type_name();
             expect_tok(TOK_RPAREN, "')'");
-            return int_constant(parse_const_primary(evaluate).bits, type);
+            ConstInt operand = parse_const_primary(evaluate);
+            return int_constant(convert_const_int(operand, type, evaluate, (int)t->line), type);
         }
         ConstInt value = parse_const_cond(evaluate);
         expect_tok(TOK_RPAREN, "')'");
@@ -947,7 +1007,14 @@ static ConstInt parse_const_primary(bool evaluate) {
         ConstInt value = parse_const_primary(evaluate);
         CType type = usual_arith_type(value.type, int_type);
         if (t->kind == TOK_BANG) return int_constant(!value.bits, int_type);
-        if (t->kind == TOK_MINUS) value.bits = -value.bits;
+        if (t->kind == TOK_MINUS) {
+            if (evaluate && (g_cf.cli_flags & CLI_OVERFLOW) && !ty_is_unsigned(type)) {
+                unsigned width = integer_width(type);
+                if (width && (int64_t)value.bits == -signed_maximum(width) - 1)
+                    cf_die((int)t->line, "signed integer overflow");
+            }
+            value.bits = -value.bits;
+        }
         if (t->kind == TOK_TILDE) value.bits = ~value.bits;
         return int_constant(value.bits, type);
     }
@@ -957,15 +1024,43 @@ static ConstInt parse_const_primary(bool evaluate) {
     return int_constant(0, int_type);
 }
 
-static ConstInt const_binary(uint16_t op, ConstInt lhs, ConstInt rhs, bool evaluate) {
+static void check_const_arithmetic(uint16_t op, uint64_t lhs, uint64_t rhs, CType type, int line) {
+    unsigned width = integer_width(type);
+    if (!width) return;
+    bool unsigned_op = ty_is_unsigned(type);
+    int64_t max = signed_maximum(width);
+    if (op == TOK_LSHIFT || op == TOK_RSHIFT) {
+        if (rhs >= width) cf_die(line, "shift count out of range");
+        if (op == TOK_LSHIFT && !unsigned_op && lhs > ((uint64_t)max >> rhs))
+            cf_die(line, "signed left shift out of range");
+        return;
+    }
+    if (op == TOK_SLASH || op == TOK_PERCENT) {
+        if (!rhs) cf_die(line, "division by zero");
+        if (!unsigned_op && (int64_t)lhs == -max - 1 && rhs == UINT64_MAX)
+            cf_die(line, "signed integer overflow");
+        return;
+    }
+    if (unsigned_op) return;
+    int64_t result;
+    bool overflow;
+    switch (op) {
+    case TOK_PLUS:  overflow = __builtin_add_overflow((int64_t)lhs, (int64_t)rhs, &result); break;
+    case TOK_MINUS: overflow = __builtin_sub_overflow((int64_t)lhs, (int64_t)rhs, &result); break;
+    case TOK_STAR:  overflow = __builtin_mul_overflow((int64_t)lhs, (int64_t)rhs, &result); break;
+    default: return;
+    }
+    if (overflow || result < -max - 1 || result > max) cf_die(line, "signed integer overflow");
+}
+
+static ConstInt const_binary(uint16_t op, ConstInt lhs, ConstInt rhs, bool evaluate, int line) {
     bool shift = op == TOK_LSHIFT || op == TOK_RSHIFT;
     CType int_type = make_type(TY_I32);
     CType type = usual_arith_type(lhs.type, shift ? int_type : rhs.type);
     bool unsigned_op = ty_is_unsigned(type);
     uint64_t l = int_constant(lhs.bits, type).bits;
     uint64_t r = shift ? rhs.bits : int_constant(rhs.bits, type).bits;
-    if (evaluate && shift && (g_cf.cli_flags & CLI_OVERFLOW) && r >= shift_width(type))
-        cf_die((int)cur_line(), "shift count out of range");
+    if (evaluate && (g_cf.cli_flags & CLI_OVERFLOW)) check_const_arithmetic(op, l, r, type, line);
     uint64_t bits;
     switch (op) {
     case TOK_STAR: bits = l * r; break;
@@ -1004,9 +1099,10 @@ static ConstInt parse_const_prec(int min_prec, bool evaluate) {
         uint16_t op = peek_kind();
         int prec = binop_prec(op);
         if (prec < min_prec) return lhs;
+        int line = (int)cur_line();
         cf_token_pos++;
         bool eval_rhs = evaluate && (op != TOK_LAND || lhs.bits) && (op != TOK_LOR || !lhs.bits);
-        lhs = const_binary(op, lhs, parse_const_prec(prec + 1, eval_rhs), evaluate);
+        lhs = const_binary(op, lhs, parse_const_prec(prec + 1, eval_rhs), evaluate, line);
     }
 }
 
@@ -1166,6 +1262,8 @@ static void emit_mem_store(LVal lv, uint16_t val_wire) {
         return;
     }
     if (lv.kind == LV_BITFIELD) {
+        if ((g_cf.cli_flags & CLI_OVERFLOW) && lv.type.base != TY_BOOL && !ty_is_unsigned(lv.type))
+            check_signed_range(val_wire, (unsigned)lv.slot >> 3, false);
         access_bitfield(lv, val_wire);
         return;
     }
@@ -1336,7 +1434,7 @@ static CType promote_vararg(CType type) {
 }
 
 static uint16_t external_arg(ExprVal arg, CType type) {
-    uint16_t wire = coerce_wire(arg.wire, arg.type, type);
+    uint16_t wire = convert_value(arg.wire, arg.type, type);
     if (uses_arm_va_record() && is_va_list(type)) {
         uint16_t copy = emit_node(OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
                                   (int32_t)reserve_local_storage(type, 0));
@@ -1920,7 +2018,7 @@ static ExprVal synth_postfix_tail(LVal *out_lv, LVal lv, ExprVal ev) {
                 next_w = emit_node(k == TOK_INC ? OP_ADD : OP_SUB, FLAG_PURE, 0, old_v.wire, one, WIRE_NONE, 0);
                 emit_overflow_check(k == TOK_INC ? OP_ADD : OP_SUB, old_v.wire, one, next_w, lv.type);
                 if (lv.type.ptr_depth == 0 && lv.type.base != TY_I32 && lv.type.base != TY_I64 && lv.type.base != TY_U64) {
-                    next_w = coerce_wire(next_w, make_type(TY_I64), lv.type);
+                    next_w = convert_value(next_w, make_type(TY_I64), lv.type);
                 }
             }
             if (lv.kind == LV_FLOP) write_flop((uint16_t)lv.slot, next_w);
@@ -2445,7 +2543,7 @@ static ExprVal synth_call_by_name(CfStr name, uint32_t line, uint32_t bucket) {
         CType    ptys[MAX_CALL_ARGS];
         for (uint8_t i = 0; i < nargs; i++) {
             ptys[i] = i < cal->num_params ? g_cf.param_types[cal->param_offset + i] : promote_vararg(args[i].type);
-            coerced[i] = coerce_wire(args[i].wire, args[i].type, ptys[i]);
+            coerced[i] = convert_value(args[i].wire, args[i].type, ptys[i]);
         }
         uint16_t quad = quad_result_slot(cal->ret_type);
         uint8_t int_idx = 0, fp_idx = 0;
@@ -2679,7 +2777,7 @@ static ExprVal synth_unary(void) {
             ExprVal r = { emit_const_int(0), make_type(TY_I32) };
             return r;
         }
-        ExprVal r = { coerce_wire(v.wire, v.type, target), target };
+        ExprVal r = { convert_value(v.wire, v.type, target), target };
         return r;
     }
 
@@ -2800,7 +2898,7 @@ static ExprVal synth_unary(void) {
             next_w = emit_node(k == TOK_INC ? OP_ADD : OP_SUB, FLAG_PURE, 0, old_v.wire, one, WIRE_NONE, 0);
             emit_overflow_check(k == TOK_INC ? OP_ADD : OP_SUB, old_v.wire, one, next_w, lv.type);
             if (lv.type.ptr_depth == 0 && lv.type.base != TY_I32 && lv.type.base != TY_I64 && lv.type.base != TY_U64) {
-                next_w = coerce_wire(next_w, make_type(TY_I64), lv.type);
+                next_w = convert_value(next_w, make_type(TY_I64), lv.type);
             }
         }
         if (lv.kind == LV_FLOP) write_flop((uint16_t)lv.slot, next_w);
@@ -2879,6 +2977,8 @@ static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
     bool shift = op == TOK_LSHIFT || op == TOK_RSHIFT;
     CType ct = usual_arith_type(lhs.type, rhs.type);
     if (shift) {
+        if ((g_cf.cli_flags & CLI_OVERFLOW) && (!integer_width(lhs.type) || !integer_width(rhs.type)))
+            cf_die((int)cur_line(), "shift requires integer operands");
         /* C: shifts use integer promotion on the LEFT operand only; the right
          * (the count) never participates in the result type.  Folding both
          * sides together made `int64 >> uint64` unsigned and emitted a logical
@@ -2921,7 +3021,7 @@ static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
     if (nop == OP_SDIV || nop == OP_SMOD) emit_div_overflow_check(lw, rw, ct);
     if (nop == OP_SDIV || nop == OP_SMOD || nop == OP_UDIV || nop == OP_UMOD)
         emit_div_zero_check(rw);
-    if (shift) emit_shift_check(rw, ct);
+    if (shift) emit_shift_check(lw, rw, ct, nop == OP_SHL);
     uint16_t w = emit_node(nop, FLAG_PURE, 0, lw, rw, WIRE_NONE, 0);
     emit_overflow_check(nop, lw, rw, w, ct);
     if (ct.base == TY_U32 && (nop == OP_ADD || nop == OP_SUB || nop == OP_MUL || nop == OP_SHL)) {
@@ -3253,11 +3353,11 @@ static ExprVal synth_assign(void) {
         }
         uint16_t val_w;
         if (aop == TOK_ASSIGN) {
-            val_w = coerce_wire(rhs.wire, rhs.type, lv.type);
+            val_w = convert_value(rhs.wire, rhs.type, lv.type);
         } else {
             ExprVal cur = lval_to_rval(lv);
             ExprVal res = synth_binary_op(compound_to_binop(aop), cur, rhs);
-            val_w = coerce_wire(res.wire, res.type, lv.type);
+            val_w = convert_value(res.wire, res.type, lv.type);
         }
         if (lv.kind == LV_FLOP) write_flop((uint16_t)lv.slot, val_w);
         else emit_mem_store(lv, val_w);
@@ -3549,7 +3649,7 @@ static void parse_local_aggregate(uint32_t off, CType type) {
             parse_local_aggregate(slot.offset, slot.type);
         } else {
             if (ty_is_struct(slot.type)) emit_struct_copy(lval_address(lv), value.wire, size);
-            else emit_mem_store(lv, coerce_wire(value.wire, value.type, slot.type));
+            else emit_mem_store(lv, convert_value(value.wire, value.type, slot.type));
         }
         if (slot.repeat) {
             uint16_t source = lval_address(lv);
@@ -3720,7 +3820,7 @@ static LVal synth_compound_literal(CType type) {
         init_local_aggregate(off, type);
     } else {
         ExprVal value = synth_scalar_initializer();
-        emit_mem_store(lv, coerce_wire(value.wire, value.type, type));
+        emit_mem_store(lv, convert_value(value.wire, value.type, type));
     }
     return lv;
 }
@@ -3767,12 +3867,12 @@ static void add_local_var(CfStr name, CType ty, bool has_init, uint8_t alignment
                 if (ty_is_struct(ty)) {
                     emit_struct_copy(base, iv.wire, cf_type_size(ty));
                 } else {
-                    uint16_t w = coerce_wire(iv.wire, iv.type, ty);
+                    uint16_t w = convert_value(iv.wire, iv.type, ty);
                     LVal lv = { LV_MEM, 0, base, WIRE_NONE, 0, 0, ty };
                     emit_mem_store(lv, w);
                 }
             } else {
-                uint16_t w = coerce_wire(iv.wire, iv.type, ty);
+                uint16_t w = convert_value(iv.wire, iv.type, ty);
                 write_flop(v->slot, w);
             }
         }
@@ -6863,7 +6963,7 @@ static void synth_stmt_value(ExprVal *value) {
                     CType pty = (i < s_cur_core->num_params)
                                 ? g_cf.param_types[s_cur_core->param_offset + i] : promote_vararg(args[i].type);
                     ptypes[i] = pty;
-                    coerced[i] = coerce_wire(args[i].wire, args[i].type, pty);
+                    coerced[i] = convert_value(args[i].wire, args[i].type, pty);
                 }
                 /* Does any argument miss the register file?  A self-tail-call
                  * lowers to a bare `b` to the callee's body, but OP_ARG has
@@ -6916,7 +7016,7 @@ static void synth_stmt_value(ExprVal *value) {
         }
         ExprVal rv = synth_expr();
         expect_tok(TOK_SEMI, "';' after return");
-        uint16_t rw = coerce_wire(rv.wire, rv.type, s_cur_core->ret_type);
+        uint16_t rw = convert_value(rv.wire, rv.type, s_cur_core->ret_type);
         flush_dirty_flops();
         emit_node(OP_RET, type_wire_flags(s_cur_core->ret_type), ty_is_quad(s_cur_core->ret_type) ? ARG_QUAD : 0,
                   rw, WIRE_NONE, WIRE_NONE, 0);
@@ -8486,9 +8586,12 @@ static void record_glob_init(uint32_t off, uint8_t mk, int64_t val) {
 static int64_t parse_const_val_for_type(CType ty);
 
 static void parse_global_bitfield(uint32_t off, const StructField *field) {
-    uint64_t val = (uint64_t)cf_parse_const_expr();
-    if (field->type.base == TY_BOOL) val = val != 0;
+    int line = (int)cur_line();
+    ConstInt value = parse_const_cond(true);
     unsigned width = field->bit_size - 1, shift = field->bit_shift;
+    if ((g_cf.cli_flags & CLI_OVERFLOW) && width && field->type.base != TY_BOOL && !ty_is_unsigned(field->type))
+        check_const_signed_range(value, width, line);
+    uint64_t val = field->type.base == TY_BOOL ? value.bits != 0 : value.bits;
     while (width) {
         unsigned count = 8 - shift;
         if (count > width) count = width;
@@ -8761,7 +8864,8 @@ static int64_t parse_const_val_for_type(CType ty) {
         memcpy(&bits, &dv, 8);
         return bits;
     }
-    return cf_parse_const_expr();
+    int line = (int)cur_line();
+    return (int64_t)convert_const_int(parse_const_cond(true), ty, true, line);
 }
 
 static void retain_body(uint16_t index, uint16_t *queue, uint32_t *count) {

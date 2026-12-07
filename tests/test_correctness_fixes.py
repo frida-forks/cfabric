@@ -1352,10 +1352,18 @@ def overflow_cases():
         ("i32_mod_zero", binop("int", "1", "0", "%"), True),
         ("u32_div_zero", binop("unsigned", "1u", "0u", "/"), True),
         ("i32_shl_32",  binop("int", "1", "32", "<<"), True),
-        ("i32_shl_31",  binop("int", "1", "31", "<<"), False),
+        ("i32_shl_31",  binop("int", "1", "31", "<<"), True),
+        ("i32_shl_negative_lhs", binop("int", "-1", "1", "<<"), True),
+        ("i32_shl_30_ok", binop("int", "1", "30", "<<"), False),
+        ("i32_shl_large_lhs", binop("int", "1073741824", "2", "<<"), True),
         ("i32_shl_neg", binop("int", "1", "-1", "<<"), True),
         ("i64_shl_64",  binop("long long", "1LL", "64", "<<"), True),
-        ("i64_shl_63",  binop("long long", "1LL", "63", "<<"), False),
+        ("i64_shl_63",  binop("long long", "1LL", "63", "<<"), True),
+        ("i64_shl_wrapped_zero", binop("long long", "4611686018427387904LL", "2", "<<"), True),
+        ("i64_shl_zero_ok", binop("long long", "0", "63", "<<"), False),
+        ("i64_shl_max_ok", binop("long long", "9223372036854775807LL", "0", "<<"), False),
+        ("i32_shleq_negative", incdec("int", "-1", "x <<= 1"), True),
+        ("i32_shr_negative_ok", binop("int", "-8", "1", ">>"), False),
         ("u32_shr_32",  binop("unsigned", "8u", "32u", ">>"), True),
         ("u32_shl_wide", wide_shift("x << n", "unsigned long long", "4294967296ULL", 8), True),
         ("u32_shr_wide_neg", wide_shift("x >> n", "long long", "-4294967296LL", 8), True),
@@ -1370,7 +1378,31 @@ def overflow_cases():
         ("i32_preinc_max",  incdec("int", "2147483647", "++x"), True),
         ("i32_predec_min",  incdec("int", "-2147483647 - 1", "--x"), True),
         ("i32_preinc_ok",   incdec("int", "41", "++x"), False),
+        ("i8_postinc_narrow", incdec("signed char", "127", "x++"), True),
+        ("signed_cast_wide", "int main(void) { volatile long long x = 2147483648LL; return (int)x; }", True),
+        ("signed_cast_lower", "int main(void) { volatile int x = -129; return (signed char)x; }", True),
+        ("signed_cast_ok", "int main(void) { volatile int x = -128; return (signed char)x != -128; }", False),
+        ("signed_init_wide", "int main(void) { volatile int x = 128; signed char y = x; return y; }", True),
+        ("signed_store", "int main(void) { volatile int x = 128; volatile signed char y; y = x; return y; }", True),
+        ("signed_field_store",
+         "int main(void) { volatile int x = 4; struct { signed int n:3; } v; v.n = x; return v.n; }", True),
+        ("signed_unsigned64",
+         "int main(void) { volatile unsigned long long x = 9223372036854775808ULL; long long y = x; return y; }", True),
+        ("signed_arg",
+         "int check(short n) { return n; } int main(void) { volatile int x = 32768; return check(x); }", True),
+        ("signed_return",
+         "short narrow(int n) { return n; } int main(void) { volatile int x = -32769; return narrow(x); }", True),
+        ("skipped_signed_checks", """
+            enum { value = 0 && ((-1 << 1) || (int)2147483648LL || 1 / 0) };
+            int main(void) {
+                volatile int take = 0, x = -1;
+                volatile long long y = 2147483648LL;
+                return value || (take && ((x << 1) || (int)y));
+            }""", False),
+        ("unsigned_conversion_ok",
+         "int main(void) { volatile int x = -1; unsigned char y = x; return y != 255; }", False),
         # unsigned wraps by definition: never a trap
+        ("u32_shl_top_ok", wide_shift("x << n", "unsigned", "31u", 0), False),
         ("u32_add_wrap", binop("unsigned", "4294967295u", "1u", "+"), False),
         ("u64_add_wrap", binop("unsigned long long", "18446744073709551615ULL", "1ULL", "+"), False),
     ]
@@ -1483,21 +1515,60 @@ def main():
                 print("  [FAIL] overflow check changed default semantics: rc=%d"
                       % got.returncode)
                 fails += 1
-        # wasm lowers the trap to `unreachable`: at least it must compile.
-        if first_src is not None:
-            got = run([CF, "--wasm", "--overflow-checks", "-o",
-                       os.path.join(td, "ov.wasm"), first_src], cwd=td)
+        wasm = os.path.join(td, "ov.wasm")
+        got = run([CF, "--wasm", "--overflow-checks", "-o", wasm, "-e",
+                   "int shift(int value, int count) { return value << count; }"
+                   "int narrow(int value) { return (signed char)value; }"], cwd=td)
+        checked += 1
+        if got.returncode != 0:
+            print("  [FAIL] wasm overflow-check compile: rc=%d %r"
+                  % (got.returncode, (got.stderr or got.stdout).strip()[:120]))
+            fails += 1
+        elif shutil.which("node"):
+            got = run(["node", "-e", """
+                const bytes = require('fs').readFileSync(process.argv[1]);
+                const {shift, narrow} = new WebAssembly.Instance(new WebAssembly.Module(bytes), {}).exports;
+                const traps = fn => {
+                    try { fn(); } catch (error) { return error instanceof WebAssembly.RuntimeError; }
+                    return false;
+                };
+                if (shift(1n, 30n) !== 1073741824n || narrow(-128n) !== -128n ||
+                    !traps(() => shift(-1n, 1n)) || !traps(() => shift(1n, 31n)) ||
+                    !traps(() => narrow(128n))) process.exit(1);
+            """, wasm], cwd=td)
             checked += 1
             if got.returncode != 0:
-                print("  [FAIL] wasm overflow-check compile: rc=%d %r"
-                      % (got.returncode, (got.stderr or got.stdout).strip()[:120]))
+                print("  [FAIL] wasm overflow-check runtime: rc=%d %r" % (got.returncode, got.stderr))
                 fails += 1
-        got = run([CF, "--overflow-checks", "--emit-only", "-e",
-                   "enum { value = 1u << 4294967296ULL }; int main(void) { return value; }"], cwd=td)
-        checked += 1
-        if got.returncode != 1 or "shift count out of range" not in got.stderr:
-            print("  [FAIL] constant shift count validation: rc=%d %r" % (got.returncode, got.stderr))
-            fails += 1
+        for source, diagnostic in (
+            ("enum { value = 1u << 4294967296ULL };", "shift count out of range"),
+            ("enum { value = -1 << 1 };", "signed left shift out of range"),
+            ("enum { value = 1 << 31 };", "signed left shift out of range"),
+            ("long long value = 1LL << 63;", "signed left shift out of range"),
+            ("int value = 2147483647 + 1;", "signed integer overflow"),
+            ("int value = (-2147483647 - 1) / -1;", "signed integer overflow"),
+            ("unsigned value = 1u % 0u;", "division by zero"),
+            ("enum { value = (signed char)128 };", "integer conversion out of range"),
+            ("signed char value = 128;", "integer conversion out of range"),
+            ("struct { signed int n:3; } value = {4};", "integer conversion out of range"),
+            ("int shift(int value) { return value << 1.5; }", "shift requires integer operands"),
+        ):
+            got = run([CF, "--overflow-checks", "--emit-only", "-e",
+                       source + " int main(void) { return 0; }"], cwd=td)
+            checked += 1
+            if got.returncode != 1 or diagnostic not in got.stderr:
+                print("  [FAIL] invalid constant %r: rc=%d %r" % (source, got.returncode, got.stderr))
+                fails += 1
+        for extra, source in (
+            (["--lang=vala"], "int main () { return 0; }"),
+            (["--lang=vala", "--checked-views"], "int main () { return 0; }"),
+            (["--checked"], "long long checked(void) { return 0; }"),
+        ):
+            got = run([CF, "--overflow-checks", "--emit-only", *extra, "-e", source], cwd=td)
+            checked += 1
+            if got.returncode != 1 or "requires the ordinary C frontend" not in got.stderr:
+                print("  [FAIL] unsupported overflow-check mode %r: rc=%d %r" % (extra, got.returncode, got.stderr))
+                fails += 1
 
     if fails:
         print("  %d correctness-fix failure(s) (%d checks)" % (fails, checked))

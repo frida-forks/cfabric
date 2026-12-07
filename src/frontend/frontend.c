@@ -119,6 +119,8 @@ void cf_frontend_compile(CfLanguage language, const char *source) {
         if (!CF_FRONTEND_CHECKED_C) cf_die(0, "checked C was disabled at build time");
         if (language != CF_LANG_C) cf_die(0, "--checked is only supported by the C frontend");
     }
+    if ((g_cf.cli_flags & CLI_OVERFLOW) && (language != CF_LANG_C || (g_cf.cli_flags & CLI_CHECKED)))
+        cf_die(0, "--overflow-checks requires the ordinary C frontend and cannot be combined with --checked");
     if (!cf_frontend_enabled(language))
         cf_die(0, "frontend '%s' was disabled at build time", cf_frontend_name(language));
     switch (language) {

@@ -123,7 +123,7 @@ static void print_usage(void) {
         "  --disasm               Dump emitted machine-code hex bitstream\n"
         "  --stats                Print compile/run telemetry\n"
         "  --checked              Verify the restricted C subset before emitting code\n"
-        "  --overflow-checks      Trap on signed integer overflow (add/sub/mul/neg)\n"
+        "  --overflow-checks      Check C integer arithmetic and conversions\n"
         "  --emit-only            Compile and emit, then stop before running (native)\n"
         "  --link a.c b.c ...     Compile each file separately and link them (native or Windows x64)\n"
         "  --jobs[=N]             Compile TUs concurrently for hosted links and --link\n"
