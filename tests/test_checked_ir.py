@@ -434,10 +434,18 @@ long long fresh(_Bool more, _Bool again, long long x) {
 """
     after_join = source.replace("x = 7;\n    return value;", "x = 7;\n    return *alias;")
     across_loop = source.replace("more = false;", "x = 8; more = false;")
+    chunks = source.split("\n\n")
     for mode in ("-O0", "-O2"):
         for bad in (after_join, across_loop):
-            rejected = run(compiler, "--checked", mode, "--emit-only", "-e", bad, check=False)
-            assert rejected.returncode == 1 and "access conflicts with an active loan 'x'" in rejected.stderr, rejected
+            # Compile only the mutated function.  Off hosted ARM64 the checked
+            # frontend cannot lower references at all, so a *valid* earlier
+            # function would abort the translation unit before the verifier
+            # ever reaches the function carrying the loan conflict.
+            for original, mutated in zip(chunks, bad.split("\n\n")):
+                if original == mutated:
+                    continue
+                rejected = run(compiler, "--checked", mode, "--emit-only", "-e", mutated, check=False)
+                assert rejected.returncode == 1 and "access conflicts with an active loan 'x'" in rejected.stderr, rejected
         if not hosted_arm64():
             continue
         with tempfile.TemporaryDirectory() as tmp:
