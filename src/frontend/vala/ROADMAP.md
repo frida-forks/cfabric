@@ -98,16 +98,18 @@ appears in [Remaining work](#remaining-work).
   metadata and loads installed VAPIs and their `.deps`. `--vapidir` adds
   binding search paths. Supported bindings cover opaque compact handles,
   registered enums and flags, GObject classes and interfaces, signals, and
-  native calls. Fixtures implement `GLib.Initable` and override a GTK class
+  native calls. Native array results with explicit lengths support
+  `array_length_pos` and common signed, unsigned, and pointer-sized length
+  types. Fixtures implement `GLib.Initable` and override a GTK class
   vfunc using an offset derived from installed headers.
 - [x] **Shared-library outputs.** Hosted ARM64 builds emit C headers, VAPIs,
   and GIR for public enums, flags, and error domains, supported functions,
   and opaque GObject classes with supported constructors, methods, property
   accessors, and GType getters. Functions and methods returning supported
   arrays export an optional length output and record ownership in GIR.
-  The fixtures compile the GIR and run C,
-  CFabric Vala, and `valac` clients against the generated library when the
-  corresponding tools are installed.
+  The fixtures compile the GIR and run C, CFabric Vala, and `valac`
+  clients against the generated library when the corresponding tools
+  are installed.
 - [x] **Runtime profiles and checked views.** GObject and POSIX have
   separate runtime defaults and conditional symbols. POSIX can explicitly
   import native packages. CFabric's optional `--checked-views` mode checks
@@ -124,7 +126,7 @@ appears in [Remaining work](#remaining-work).
 | Arrays and ownership | Add multidimensional arrays, array-valued fields and properties, array `ref` and `out` parameters, and owning arrays of references, records, and boxed values. Check element lifetimes on copy, slice, overwrite, return, and cleanup. Implement weak references and compare nullable-reference behavior with `valac`. |
 | GLib and Gee collections | Add more containers, boxed value types, and callback-based operations. Verify key and element ownership for mutable entries and iterator results. |
 | GType, properties, and signals | Add native interface properties and more property types. Extend signal marshalling to arrays, records, and boxed values. Support delegate-valued handlers. |
-| Native delegates and aggregate ABI | Support native entry points that receive stateful delegate inputs, return them directly, or use them in virtual methods. Add aggregate and array callback signatures and owning array captures. Verify managed struct layouts and ownership across C and Vala, including by-value records. Import native array returns. Support Vala-defined variadic methods and `va_list`. |
+| Native delegates and aggregate ABI | Support native entry points that receive stateful delegate inputs, return them directly, or use them in virtual methods. Add aggregate and array callback signatures and owning array captures. Verify managed struct layouts and ownership across C and Vala, including by-value records. Import zero-terminated array returns and support native result arrays whose elements require ABI conversion or managed ownership. Support Vala-defined variadic methods and `va_list`. |
 | Async | Support suspension inside larger expressions and through more callback forms. Extend async signatures to arrays, records, delegates, and `ref` and `out` parameters. Cover imported async virtual methods and the associated start and finish ABI. |
 | VAPI and imported APIs | Complete `[CCode]` argument, receiver, array length, callback target, and ownership handling. Resolve native constants, external fields, macros, and inline APIs exposed by bindings. Use GIR metadata where needed and support availability annotations, dynamic objects, and D-Bus generation. Broaden imported interface and vfunc coverage across packages and hosted targets. |
 | Library exports | Extend C headers, VAPIs, and GIR to structs, delegates, interfaces, signals, async methods, and class-bound methods and properties. Export returned arrays whose elements need native ABI conversion or managed ownership. Cover more parent types, native subclassing, and virtual override declarations in generated headers. |

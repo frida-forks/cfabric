@@ -90,10 +90,8 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
     } else if (p->binding_source && cf_str_eq(key, CF_STR_LIT("ref_sink_function"))) {
         attr->floating = cf_str_eq(vala_peek(p).text, CF_STR_LIT("g_object_ref_sink"));
         vala_expect(p, V_TEXT, "quoted reference sink function");
-    } else if (p->binding_source && cf_str_eq(key, CF_STR_LIT("array_length_type"))) {
-        CfStr type = vala_peek(p).text;
-        if (!cf_str_eq(type, CF_STR_LIT("int")) && !cf_str_eq(type, CF_STR_LIT("gint")))
-            cf_die(vala_line(p), "Vala: unsupported native array length type '%.*s'", CF_STR_FMT(type));
+    } else if (cf_str_eq(key, CF_STR_LIT("array_length_type"))) {
+        attr->array_length_type = vala_peek(p).text;
         vala_expect(p, V_TEXT, "quoted array length type");
     } else {
         static const char *const metadata[] = {

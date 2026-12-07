@@ -141,7 +141,7 @@ typedef struct {
     uint16_t constructor_target, accessor_origin, contract_core, dispatch_origin;
     uint16_t async_finish, async_resume, async_continue, async_finish_thunk;
     uint8_t count;
-    uint8_t abi_count, abi_order[MAX_CALL_ARGS];
+    uint8_t abi_count, abi_order[MAX_CALL_ARGS], native_array_length;
     uint16_t capture_count;
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
     bool closure_context, modifies_receiver, protected, virtual_decl, abstract, override;
@@ -191,6 +191,7 @@ typedef struct {
     CfStr cname, cprefix, lower_case_cprefix, type_id, quark_function;
     CfStr c_header, c_class, vfunc_name, finish_name;
     CfStr ref_function, unref_function, dup_function, free_function;
+    CfStr array_length_type;
     double length_pos, position, instance_pos, delegate_target_pos, destroy_notify_pos;
     enum VCallbackScope scope;
     bool compact, opaque, no_length, length_pos_set, receiver_last, ref_function_void, no_target, flags;

@@ -895,9 +895,15 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     }
     if (function->receiver && function->receiver_last)
         lowered[used++] = vala_value(VP(TY_VOID), vala_rvalue(p, receiver).wire);
+    VType length_type = VT(function->native_array_length ? function->native_array_length : TY_I32);
     if (function->result.array) {
-        result.length = vala_stack(p, 4, 4);
-        lowered[used++] = vala_value(VP(TY_I32), result.length);
+        result.length = vala_stack(p, vala_size(p, length_type), vala_align(p, length_type));
+        if (function->external)
+            vala_assign(p, (VExpr){.type = length_type, .place = V_MEMORY, .wire = result.length},
+                        vala_value(length_type, vala_int(p, 0)), true);
+        VType address = length_type;
+        address.stars++;
+        lowered[used++] = vala_value(address, result.length);
     }
     uint16_t error_address = V_NONE;
     if (throws) {
@@ -975,8 +981,17 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     }
     if (!indirect) result.wire = wire;
     if (delegate_result) result.length = vala_load_pointer(p, result.length, 0);
-    else if (function->result.array)
-        result.length = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_I32, result.length, V_NONE, V_NONE, 0);
+    else if (function->result.array) {
+        result.length = vala_node(p, OP_MEM_LD, FLAG_PURE, mem_kind(length_type), result.length, V_NONE, V_NONE, 0);
+        if (function->external) {
+            uint16_t in_range = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LS, result.length,
+                                          vala_int(p, INT32_MAX), V_NONE, 0);
+            vala_abort_unless(p, in_range);
+            uint16_t valid = vala_op(p, OP_OR, result.wire,
+                                     vala_op(p, OP_LNOT, result.length, V_NONE));
+            vala_abort_unless(p, valid);
+        }
+    }
     bool floating = function->floating_result;
     if (function->ctor && function->external)
         for (uint16_t id = function->record; id != V_NO_RECORD; id = p->unit->records[id].parent)

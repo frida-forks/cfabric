@@ -3662,21 +3662,84 @@ def test_public_array_returns(directory, hosted):
     flags = shlex.split(run(pkg_config, "--cflags", "--libs", "gobject-2.0").stdout)
     expect(run("cc", "-o", executable, bridge, library, rpath, *flags))
     expect(run(executable), code=42)
+    client = fixture(directory, "consumer.vala", """
+        int main () {
+            var sequence = new Numbers.Sequence ();
+            try {
+                int[] first = sequence.first ();
+                int[] inputs = {first[0], 99, first[1]};
+                int[] values = Numbers.bounds (inputs);
+                unowned int[] view = Numbers.view (values);
+                if (values.length != 2 || view.length != 2) return 1;
+                try { Numbers.bounds (new int[0]); return 3; }
+                catch (Numbers.Error.EMPTY error) { }
+                return view[0] + view[1];
+            } catch (Numbers.Error error) { return 2; }
+        }
+    """)
+    expect(run(CFABRIC, "--vapidir", directory, "--pkg", "numbers", "-o", executable,
+               client, library, rpath))
+    expect(run(executable), code=42)
     valac = shutil.which("valac")
     if valac:
-        client = fixture(directory, "consumer.vala", """
-            int main () {
-                var sequence = new Numbers.Sequence ();
-                try {
-                    int[] first = sequence.first ();
-                    int[] values = Numbers.bounds ({first[0], 99, first[1]});
-                    return values.length == 2 ? values[0] + values[1] : 1;
-                } catch (Numbers.Error error) { return 2; }
-            }
-        """)
         expect(run(valac, "--disable-warnings", "--vapidir", directory, "--pkg", "numbers", "-o", executable,
                    "-X", f"-I{directory}", "-X", library, "-X", rpath, client, cwd=directory))
         expect(run(executable), code=42)
+
+
+def test_native_array_lengths(directory, hosted):
+    if not hosted:
+        return
+    bridge = fixture(directory, "array_lengths.c", """
+        #include <stdint.h>
+        #include <stdlib.h>
+
+        int32_t *array_with_length_first(size_t *length, int32_t first, const int32_t *more, int32_t count) {
+            if (count != 1) abort();
+            int32_t *values = malloc(2 * sizeof(*values));
+            if (!values) abort();
+            values[0] = first;
+            values[1] = more[0];
+            *length = 2;
+            return values;
+        }
+
+        const uint8_t *array_with_uint_length(int32_t input, uint32_t *length) {
+            static const uint8_t values[] = {42};
+            *length = input > 0;
+            return input > 0 ? values : NULL;
+        }
+
+        const uint8_t *bad_array_length(size_t *length) {
+            static const uint8_t value = 0;
+            *length = (size_t)INT32_MAX + 1;
+            return &value;
+        }
+    """)
+    source = fixture(directory, "array_lengths.vala", """
+        [CCode (array_length_pos = 0.5, array_length_type = "size_t")]
+        extern int[] array_with_length_first (int first, int[] more);
+        [CCode (array_length_type = "uint32_t")]
+        extern unowned uint8[] array_with_uint_length (int input);
+        [CCode (array_length_type = "size_t")]
+        extern unowned uint8[] bad_array_length ();
+        int main (string[] args) {
+            if (args.length > 1) return bad_array_length ().length;
+            int[] more = {22};
+            int[] values = array_with_length_first (20, more);
+            unowned uint8[] bytes = array_with_uint_length (1);
+            if (values.length != 2 || bytes.length != 1 || bytes[0] != 42 ||
+                array_with_uint_length (0).length != 0) return 1;
+            return values[0] + values[1];
+        }
+    """)
+    object_file = directory / "array_lengths.o"
+    expect(run("cc", "-c", "-o", object_file, bridge))
+    for profile in ("gobject", "posix"):
+        executable = directory / f"array_lengths_{profile}"
+        expect(run(CFABRIC, f"--profile={profile}", "-o", executable, source, object_file))
+        expect(run(executable), code=42)
+        assert run(executable, "bad-length").returncode < 0
 
 
 def main():
@@ -3714,6 +3777,7 @@ def main():
         test_class_properties(directory, hosted)
         test_public_api(directory, hosted)
         test_public_array_returns(directory, hosted)
+        test_native_array_lengths(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"

@@ -533,6 +533,26 @@ static void native_parameter_order(VFunction *fn, CType *types, const double *po
     for (uint8_t i = 0; i < count; i++) types[i] = original[fn->abi_order[i]];
 }
 
+static uint8_t native_array_length_type(VParser *p, CfStr name) {
+    if (!name.len) return TY_I32;
+    static const struct { const char *name; uint8_t type; } types[] = {
+        {"int", TY_I32}, {"gint", TY_I32}, {"int32_t", TY_I32}, {"gint32", TY_I32},
+        {"unsigned int", TY_U32}, {"guint", TY_U32}, {"uint32_t", TY_U32}, {"guint32", TY_U32},
+        {"int64_t", TY_I64}, {"gint64", TY_I64}, {"uint64_t", TY_U64}, {"guint64", TY_U64},
+    };
+    for (size_t i = 0; i < sizeof(types) / sizeof(*types); i++)
+        if (cf_str_eq(name, cf_str_cstr(types[i].name))) return types[i].type;
+    if (cf_str_eq(name, CF_STR_LIT("size_t")) || cf_str_eq(name, CF_STR_LIT("gsize")))
+        return cf_ptr_size() == 4 ? TY_U32 : TY_U64;
+    if (cf_str_eq(name, CF_STR_LIT("ssize_t")) || cf_str_eq(name, CF_STR_LIT("gssize")))
+        return cf_ptr_size() == 4 ? TY_I32 : TY_I64;
+    if (cf_str_eq(name, CF_STR_LIT("long")) || cf_str_eq(name, CF_STR_LIT("glong")))
+        return cf_long_size() == 4 ? TY_I32 : TY_I64;
+    if (cf_str_eq(name, CF_STR_LIT("unsigned long")) || cf_str_eq(name, CF_STR_LIT("gulong")))
+        return cf_long_size() == 4 ? TY_U32 : TY_U64;
+    cf_die(vala_line(p), "Vala: unsupported native array length type '%.*s'", CF_STR_FMT(name));
+}
+
 static void define_function(VParser *p, CfStr name, VType result, uint16_t mods, bool ctor,
                             VAttributes attr, uint16_t implemented_interface) {
     VRecord *record = p->record == V_NO_RECORD ? NULL : &p->unit->records[p->record];
@@ -567,7 +587,17 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         cf_die(vala_line(p), "Vala: duplicate function '%.*s'", CF_STR_FMT(name));
     if (p->unit->function_count == MAX_CORES)
         cf_die(vala_line(p), "Vala: too many functions");
-    if (result.array && external) cf_die(vala_line(p), "Vala: returning native arrays requires a binding ABI");
+    uint8_t native_array_length = 0;
+    if (external && result.array) {
+        VType element = result;
+        element.array = false;
+        if (attr.no_length || (mods & MOD_ASYNC) || native_virtual)
+            cf_die(vala_line(p), "Vala: native array returns require a synchronous function with an explicit length output");
+        if (element.boxed_value || vala_is_struct(p, element) || vala_is_delegate(element) ||
+            vala_owns_storage(p, element) || (!vala_posix_profile() && vala_types_equal(element, VT(TY_BOOL))))
+            cf_die(vala_line(p), "Vala: unsupported native array result element type");
+        native_array_length = native_array_length_type(p, attr.array_length_type);
+    }
     if (ctor && (mods & MOD_STATIC)) cf_die(vala_line(p), "Vala: a constructor cannot be static");
     if (ctor && record->abstract && (mods & MOD_PUBLIC))
         cf_die(vala_line(p), "Vala: a constructor of an abstract class cannot be public");
@@ -588,6 +618,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                       .abstract = (mods & MOD_ABSTRACT) != 0, .override = (mods & MOD_OVERRIDE) != 0,
                       .interface_implementation = implemented_interface,
                       .native_virtual = native_virtual, .native_required = native_required,
+                      .native_array_length = native_array_length,
                       .async = (mods & MOD_ASYNC) != 0,
                       .public_api = access == V_ACCESS_PUBLIC && !external,
                       .export_name = attr.cname,
@@ -634,7 +665,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             if (external && vala_is_struct(p, type))
                 cf_die(vala_line(p), "Vala: use pointer types for aggregate extern parameters");
             if (vala_types_equal(type, VT(TY_VOID))) cf_die(vala_line(p), "Vala: parameter cannot have type void");
-            bool no_length = external && type.array && (attr.no_length || param_attr.no_length);
+            bool no_length = external && type.array && ((!result.array && attr.no_length) || param_attr.no_length);
             bool delegate_target = vala_delegate_has_target(p, type);
             enum VCallbackScope scope = V_CALLBACK_CALL;
             if (external && delegate_target) {
@@ -653,6 +684,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             if (param_attr.destroy_notify_pos_set && scope != V_CALLBACK_NOTIFIED)
                 cf_die(vala_line(p), "Vala: destroy_notify_pos requires a notified callback");
             bool has_length = type.array && !no_length;
+            if (param_attr.array_length_type.len && native_array_length_type(p, param_attr.array_length_type) != TY_I32)
+                cf_die(vala_line(p), "Vala: array parameter lengths require int");
             if (param_attr.length_pos_set &&
                 (!external || !has_length || !(param_attr.length_pos > fn->count &&
                  param_attr.length_pos < fn->count + 2.0 && param_attr.length_pos != fn->count + 1.0)))
@@ -719,7 +752,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     }
     if (result.array) {
         if (abi_count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
-        types[abi_count++] = vala_abi_type(VP(TY_I32));
+        if (external) positions[abi_count] = attr.length_pos_set ? attr.length_pos : -0.1;
+        types[abi_count++] = vala_abi_type(VP(native_array_length ? native_array_length : TY_I32));
     }
     if (fn->error_count) {
         if (abi_count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
