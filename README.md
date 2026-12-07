@@ -375,6 +375,7 @@ if (cf_compile("double saxpy(double a, const double *x, double *y, int n) { ... 
 ./cfabric --verilog -o accel.v tests/programs/03_dsp_fusion.c
 verilator --lint-only -Wno-WIDTH --top-module poly_mac accel.v
 ```
+`--verilog` predefines `__VERILOG__` so host-only I/O (such as `putchar` in `examples/rule110.c`) can be guarded with `#ifndef __VERILOG__`.
 
 ### 4. Bare-Metal Kernels for ARM64 EL1, x86-64 Long Mode & RISC-V 64 M-Mode (`--bare-metal`)
 ```sh

@@ -1706,6 +1706,8 @@ static void preprocess_source(const char *src) {
 
     /* Built-in target identification macros */
     DEFINE_MACRO("__CFABRIC__", "1");
+    if (g_cf.cli_flags & CLI_VERILOG)
+        DEFINE_MACRO("__VERILOG__", "1");
     if (g_cf.target_arch == ARCH_CUDA || g_cf.target_arch == ARCH_HIP ||
         g_cf.target_arch == ARCH_METAL)
         DEFINE_MACRO("__CF_GPU__", "1");
