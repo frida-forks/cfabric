@@ -1321,6 +1321,11 @@ def overflow_cases():
                 "    return 0;\n"
                 "}\n" % (ty, a, ty))
 
+    def wide_shift(op, count_type, count, want):
+        return (f"int main(void) {{ volatile unsigned x = 8; "
+                f"volatile {count_type} n = {count}; "
+                f"return ({op}) != {want}; }}\n")
+
     def incdec(ty, a, expr):
         return ("#include <stdio.h>\n"
                 "int main(void) {\n"
@@ -1352,6 +1357,10 @@ def overflow_cases():
         ("i64_shl_64",  binop("long long", "1LL", "64", "<<"), True),
         ("i64_shl_63",  binop("long long", "1LL", "63", "<<"), False),
         ("u32_shr_32",  binop("unsigned", "8u", "32u", ">>"), True),
+        ("u32_shl_wide", wide_shift("x << n", "unsigned long long", "4294967296ULL", 8), True),
+        ("u32_shr_wide_neg", wide_shift("x >> n", "long long", "-4294967296LL", 8), True),
+        ("u32_shleq_wide", wide_shift("x <<= n", "unsigned long long", "4294967297ULL", 16), True),
+        ("u32_shreq_wide_ok", wide_shift("x >>= n", "long long", "1LL", 4), False),
         ("i64_add_max", binop("long long", "9223372036854775807LL", "1", "+"), True),
         ("i64_sub_min", binop("long long", "-9223372036854775807LL - 1", "1", "-"), True),
         ("i64_mul_max", binop("long long", "9223372036854775807LL", "2", "*"), True),
@@ -1483,6 +1492,12 @@ def main():
                 print("  [FAIL] wasm overflow-check compile: rc=%d %r"
                       % (got.returncode, (got.stderr or got.stdout).strip()[:120]))
                 fails += 1
+        got = run([CF, "--overflow-checks", "--emit-only", "-e",
+                   "enum { value = 1u << 4294967296ULL }; int main(void) { return value; }"], cwd=td)
+        checked += 1
+        if got.returncode != 1 or "shift count out of range" not in got.stderr:
+            print("  [FAIL] constant shift count validation: rc=%d %r" % (got.returncode, got.stderr))
+            fails += 1
 
     if fails:
         print("  %d correctness-fix failure(s) (%d checks)" % (fails, checked))

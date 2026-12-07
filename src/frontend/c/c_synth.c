@@ -775,12 +775,15 @@ static void emit_div_zero_check(uint16_t b) {
 /* Shifting by a negative count or by the operand width (or more) is undefined.
  * A single unsigned compare catches both: a negative count is a huge unsigned
  * value.  The width follows the promoted left operand, not the value. */
+static unsigned shift_width(CType type) {
+    return type.base == TY_I32 || type.base == TY_U32 ? 32 : 64;
+}
+
 static void emit_shift_check(uint16_t count, CType ct) {
     if (!(g_cf.cli_flags & CLI_OVERFLOW)) return;
     if (ct.ptr_depth > 0 || ct.is_array || ty_is_float(ct)) return;
-    int64_t width = (ct.base == TY_I32 || ct.base == TY_U32) ? 32 : 64;
     uint16_t bad = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HS, count,
-                             emit_const_int(width), WIRE_NONE, 0);
+                             emit_const_int(shift_width(ct)), WIRE_NONE, 0);
     emit_trap_guard(bad, "shift count out of range");
 }
 
@@ -961,6 +964,8 @@ static ConstInt const_binary(uint16_t op, ConstInt lhs, ConstInt rhs, bool evalu
     bool unsigned_op = ty_is_unsigned(type);
     uint64_t l = int_constant(lhs.bits, type).bits;
     uint64_t r = shift ? rhs.bits : int_constant(rhs.bits, type).bits;
+    if (evaluate && shift && (g_cf.cli_flags & CLI_OVERFLOW) && r >= shift_width(type))
+        cf_die((int)cur_line(), "shift count out of range");
     uint64_t bits;
     switch (op) {
     case TOK_STAR: bits = l * r; break;
@@ -2848,8 +2853,9 @@ static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
     }
 
     /* Arithmetic & Bitwise */
+    bool shift = op == TOK_LSHIFT || op == TOK_RSHIFT;
     CType ct = usual_arith_type(lhs.type, rhs.type);
-    if (op == TOK_LSHIFT || op == TOK_RSHIFT) {
+    if (shift) {
         /* C: shifts use integer promotion on the LEFT operand only; the right
          * (the count) never participates in the result type.  Folding both
          * sides together made `int64 >> uint64` unsigned and emitted a logical
@@ -2859,7 +2865,9 @@ static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
         ct = usual_arith_type(lhs.type, make_type(TY_I32));
     }
     uint16_t lw = coerce_wire(lhs.wire, lhs.type, ct);
-    uint16_t rw = coerce_wire(rhs.wire, rhs.type, ct);
+    /* Retain the full count and sign-extend signed counts for the unsigned guard. */
+    CType count_type = shift && (g_cf.cli_flags & CLI_OVERFLOW) ? make_type(TY_U64) : ct;
+    uint16_t rw = coerce_wire(rhs.wire, rhs.type, count_type);
 
     if (ty_is_float(ct)) {
         uint8_t nop = OP_FADD;
@@ -2890,7 +2898,7 @@ static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
     if (nop == OP_SDIV || nop == OP_SMOD) emit_div_overflow_check(lw, rw, ct);
     if (nop == OP_SDIV || nop == OP_SMOD || nop == OP_UDIV || nop == OP_UMOD)
         emit_div_zero_check(rw);
-    if (nop == OP_SHL || nop == OP_ASR || nop == OP_LSR) emit_shift_check(rw, ct);
+    if (shift) emit_shift_check(rw, ct);
     uint16_t w = emit_node(nop, FLAG_PURE, 0, lw, rw, WIRE_NONE, 0);
     emit_overflow_check(nop, lw, rw, w, ct);
     if (ct.base == TY_U32 && (nop == OP_ADD || nop == OP_SUB || nop == OP_MUL || nop == OP_SHL)) {
