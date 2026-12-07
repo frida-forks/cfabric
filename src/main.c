@@ -14,6 +14,7 @@
 #include "cfabric_ir.h"
 #include "frontend/frontend.h"
 #include "pkgconfig/pkgconfig.h"
+#include "util.h"
 
 static CfLanguage g_language = CF_LANG_AUTO;
 static bool g_verilog_tb = false;
@@ -40,7 +41,6 @@ static CfLanguage input_language(const char *path) {
 #include <errno.h>
 #include <limits.h>
 #include <spawn.h>
-#include <sys/wait.h>
 
 extern char **environ;
 #endif
@@ -256,12 +256,7 @@ static enum {
 
 #ifdef CF_HOSTED_ARM64
 static int wait_for_tool(pid_t pid, const char *action) {
-    int status;
-    pid_t waited;
-    do {
-        waited = waitpid(pid, &status, 0);
-    } while (waited < 0 && errno == EINTR);
-    if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    if (!cf_wait_child(pid)) {
         fprintf(stderr, "cfabric: could not %s\n", action);
         return 1;
     }
@@ -385,12 +380,7 @@ static bool wait_native_link(NativeLink link, const char *object, bool compiled)
         }
     }
     close(link.filelist);
-    int status;
-    pid_t waited;
-    do {
-        waited = waitpid(link.pid, &status, 0);
-    } while (waited < 0 && errno == EINTR);
-    bool ok = sent && waited == link.pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    bool ok = cf_wait_child(link.pid) && sent;
     if (ok) {
         rewind(link.diagnostics);
         char buf[1024];

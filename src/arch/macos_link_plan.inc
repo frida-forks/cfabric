@@ -100,15 +100,8 @@ static bool get_link_plan(char *const args[], MacLinkPlan *plan) {
             char *probe[LINK_PLAN_ARGS + 1] = {"cc", "-###"};
             for (size_t i = 1; args[i]; i++) probe[i + 1] = args[i];
             pid_t pid;
-            if (!posix_spawn(&pid, "/usr/bin/cc", &actions, NULL, probe, environ)) {
-                int status;
-                pid_t waited;
-                do {
-                    waited = waitpid(pid, &status, 0);
-                } while (waited < 0 && errno == EINTR);
-                ok = waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
-                     read_link_plan(log, plan);
-            }
+            if (!posix_spawn(&pid, "/usr/bin/cc", &actions, NULL, probe, environ))
+                ok = cf_wait_child(pid) && read_link_plan(log, plan);
         }
         posix_spawn_file_actions_destroy(&actions);
     }

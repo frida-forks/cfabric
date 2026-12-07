@@ -8,6 +8,7 @@
  * ============================================================================ */
 #include "c_preprocess.h"
 #include "c_virtual_decls.h"
+#include "util.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -22,7 +23,6 @@
 
 #if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
 #include <sys/mman.h>
-#include <sys/wait.h>
 #define CF_LEX_PREFIX 1
 #endif
 

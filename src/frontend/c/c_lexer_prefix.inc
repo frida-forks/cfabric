@@ -17,12 +17,7 @@ static struct {
 } s_lex_prefix;
 
 static bool wait_lex_prefix(void) {
-    int status;
-    pid_t waited;
-    do {
-        waited = waitpid(s_lex_prefix.child, &status, 0);
-    } while (waited < 0 && errno == EINTR);
-    bool ok = waited == s_lex_prefix.child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    bool ok = cf_wait_child(s_lex_prefix.child);
     s_lex_prefix.child = 0;
     return ok;
 }

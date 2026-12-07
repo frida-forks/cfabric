@@ -183,13 +183,9 @@ static struct {
 } s_object_pipeline;
 
 static void arm_wait_object_batch(void) {
-    int status;
-    pid_t pid;
-    do {
-        pid = waitpid(s_object_pipeline.pids[s_object_pipeline.reaped], &status, 0);
-    } while (pid < 0 && errno == EINTR);
+    bool ok = cf_wait_child(s_object_pipeline.pids[s_object_pipeline.reaped]);
     s_object_pipeline.reaped++;
-    if (pid < 0 || status != 0) s_object_pipeline.failed = true;
+    if (!ok) s_object_pipeline.failed = true;
 }
 
 static void arm_release_object_batches(void) {

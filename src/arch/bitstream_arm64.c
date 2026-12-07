@@ -15,10 +15,8 @@
 #include <string.h>
 
 #if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
-#include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #endif
 

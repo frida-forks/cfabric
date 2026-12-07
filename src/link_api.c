@@ -10,13 +10,13 @@
  * ============================================================================ */
 #include "cfabric_ir.h"
 #include "frontend/frontend.h"
+#include "util.h"
 
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 static int      s_main_off  = -1;
@@ -299,13 +299,8 @@ static int link_compile_parallel(CfLanguage language, const char *const *paths, 
 
     int64_t tf1 = cf_now_ns();
     int ok = (forked > 0);
-    for (int w = 0; w < forked; w++) {
-        /* A clean exit is status 0; an exit code or a signal is not.  This
-         * avoids the WIFEXITED/WEXITSTATUS macros, which the self-hosted
-         * virtual <sys/wait.h> does not need to provide. */
-        int status = 0;
-        if (waitpid(pids[w], &status, 0) < 0 || status != 0) ok = 0;
-    }
+    for (int w = 0; w < forked; w++)
+        if (!cf_wait_child(pids[w])) ok = 0;
 
     uint32_t code_end = 0, data_end = 0;
     uint32_t code_used = 0, data_used = 0;
