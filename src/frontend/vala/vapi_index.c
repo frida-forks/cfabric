@@ -5,11 +5,11 @@
 enum BindingKind { B_OTHER, B_NAMESPACE, B_CLASS, B_INTERFACE, B_ENUM, B_ERROR, B_METHOD, B_DELEGATE };
 
 typedef struct {
-    uint32_t first, signature, end;
+    uint32_t first, signature, end, parameters;
     int parent;
     CfStr name;
     enum BindingKind kind;
-    bool usable, selected, required;
+    bool usable, selected, required, iterator_bases;
 } BindingDeclaration;
 
 typedef struct {
@@ -18,7 +18,7 @@ typedef struct {
     VUnit *unit;
 } BindingIndex;
 
-enum { DEMAND_SOURCE = 1, DEMAND_TYPE = 2, DEMAND_IMPLEMENT = 4 };
+enum { DEMAND_SOURCE = 1, DEMAND_TYPE = 2, DEMAND_IMPLEMENT = 4, DEMAND_ITERATOR = 8 };
 typedef struct {
     CfStr name;
     uint8_t flags;
@@ -124,8 +124,10 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         while (pos < last && tokens[pos].kind != ';') {
             VToken token = tokens[pos];
             if (token.kind == '(') {
-                if (!arguments && !initializer && pos > decl.signature && tokens[pos - 1].kind == V_ID)
+                if (!arguments && !initializer && pos > decl.signature && tokens[pos - 1].kind == V_ID) {
                     decl.name = tokens[pos - 1].text;
+                    decl.parameters = pos;
+                }
                 uint32_t close = close_group(tokens, pos, ')');
                 if (tokens[pos + 1].kind == V_DOTS) unsupported = true;
                 if (signal && !vala_word(tokens[decl.signature + 1], CF_STR_LIT("void"))) unsupported = true;
@@ -189,6 +191,20 @@ static bool supported_owned_parameters(const BindingDeclaration *decl, const VTo
     return true;
 }
 
+static bool iterator_method(CfStr name) {
+    return cf_str_eq(name, CF_STR_LIT("next")) || cf_str_eq(name, CF_STR_LIT("get")) ||
+           cf_str_eq(name, CF_STR_LIT("next_value"));
+}
+
+static void demand_iterator_bases(Demand *demand, const VToken *tokens, BindingDeclaration *decl) {
+    uint32_t pos = decl->first;
+    while (tokens[pos].kind == '[') pos = close_group(tokens, pos, ']');
+    while (pos < decl->signature && tokens[pos].kind != ':') pos++;
+    for (pos++; pos < decl->signature; pos++)
+        if (tokens[pos].kind == V_ID) demand_add(demand, tokens[pos].text, DEMAND_ITERATOR);
+    decl->iterator_bases = true;
+}
+
 void vala_project_bindings(VUnit *unit, uint32_t source_end) {
     unit->binding_skip = vala_grow(unit->binding_skip, &unit->binding_skip_capacity,
                                    sizeof(*unit->binding_skip), unit->token_count);
@@ -213,9 +229,11 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
     free(delegates.entries);
     demand_add(&demand, CF_STR_LIT("Object"), DEMAND_TYPE);
     demand_add(&demand, CF_STR_LIT("GLib"), DEMAND_TYPE);
+    bool foreach = false;
     for (uint32_t i = 0; i < source_end; i++) {
         const VToken *token = unit->tokens + i;
         if (token->kind == V_ID) demand_add(&demand, token->text, DEMAND_SOURCE | DEMAND_TYPE);
+        foreach |= vala_word(*token, CF_STR_LIT("foreach"));
         if (!vala_word(*token, CF_STR_LIT("class")) || i + 2 >= source_end ||
             token[1].kind != V_ID || token[2].kind != ':') continue;
         for (uint32_t base = i + 3; base < source_end; base++) {
@@ -230,6 +248,12 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
         progress = false;
         for (size_t i = 0; i < index.count; i++) {
             BindingDeclaration *decl = &index.items[i];
+            if (decl->selected && !decl->iterator_bases &&
+                (decl->kind == B_CLASS || decl->kind == B_INTERFACE) &&
+                demanded(&demand, decl->name, DEMAND_ITERATOR)) {
+                demand_iterator_bases(&demand, unit->tokens, decl);
+                progress = true;
+            }
             if (decl->selected || !decl->usable) continue;
             if (decl->parent >= 0 && !index.items[decl->parent].selected) continue;
             if (decl->kind == B_NAMESPACE) {
@@ -244,9 +268,18 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
             bool required = decl->required && decl->kind == B_METHOD && decl->parent >= 0 &&
                 index.items[decl->parent].kind == B_INTERFACE &&
                 demanded(&demand, index.items[decl->parent].name, DEMAND_IMPLEMENT);
-            if (!required && !demanded(&demand, decl->name, flags)) continue;
+            const BindingDeclaration *owner = decl->parent >= 0 ? &index.items[decl->parent] : NULL;
+            bool member = decl->kind == B_METHOD && owner && (owner->kind == B_CLASS || owner->kind == B_INTERFACE);
+            bool factory = foreach && member && cf_str_eq(decl->name, CF_STR_LIT("iterator"));
+            bool step = member && iterator_method(decl->name) && demanded(&demand, owner->name, DEMAND_ITERATOR);
+            if (!required && !factory && !step && !demanded(&demand, decl->name, flags)) continue;
             decl->selected = true;
             progress = true;
+            if (factory && decl->parameters > decl->signature + 1) {
+                const VToken *result = &unit->tokens[decl->parameters - 2];
+                if (result->kind == '?') result--;
+                if (result->kind == V_ID) demand_add(&demand, result->text, DEMAND_ITERATOR);
+            }
             if (decl->kind != B_ENUM && decl->kind != B_ERROR)
                 demand_types(&demand, unit->tokens, decl->first,
                     decl->kind == B_CLASS || decl->kind == B_INTERFACE ? decl->signature : decl->end);

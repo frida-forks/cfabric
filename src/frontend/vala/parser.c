@@ -2267,12 +2267,17 @@ static void expression_list(VParser *p, int end) {
     do { vala_discard(p, vala_expr(p)); } while (vala_take(p, ','));
 }
 
-static void loop_body(VParser *p, uint32_t next, uint32_t end) {
+static bool loop_body_with_locals(VParser *p, uint32_t next, uint32_t end, uint16_t locals) {
     VLoop loop = {.parent = p->loop, .error_scope = p->error_scope,
-                  .locals = p->local_count, .next = next, .end = end};
+                  .locals = locals, .next = next, .end = end};
     p->loop = &loop;
-    scoped_statement(p);
+    bool flows = scoped_statement(p);
     p->loop = loop.parent;
+    return flows;
+}
+
+static void loop_body(VParser *p, uint32_t next, uint32_t end) {
+    loop_body_with_locals(p, next, end, p->local_count);
 }
 
 static uint32_t for_step_end(VParser *p) {
@@ -2313,26 +2318,58 @@ static void for_statement(VParser *p) {
     p->local_count = before;
 }
 
-static void foreach_list(VParser *p, VExpr list, CfStr name, VType type, bool inferred) {
+static VExpr foreach_storage(VParser *p, VType type) {
+    VExpr value = {.type = type, .length = V_NONE, .managed_string = vala_owns_string(type),
+                   .managed_array = type.array && !type.unowned};
+    if (vala_is_struct(p, type)) {
+        value.place = V_MEMORY;
+        value.wire = vala_stack(p, vala_size(p, type), vala_align(p, type));
+    } else {
+        value.place = V_SLOT;
+        value.wire = vala_slot(p, type);
+        if (type.array) value.length = vala_slot(p, VT(TY_I32));
+        else if (vala_delegate_has_target(p, type)) value.length = vala_slot(p, VP(TY_VOID));
+    }
+    return value;
+}
+
+static void foreach_item(VParser *p, CfStr name, VType type, VExpr source, uint32_t next, uint32_t end) {
+    if (vala_types_equal(type, VT(TY_VOID))) {
+        type = source.type;
+        type.unowned = false;
+    }
+    uint16_t locals = p->local_count;
+    VExpr item;
+    if (captured_local(p, name, type)) {
+        item = vala_box(p, type);
+    } else if (backs_memory(p, name) && !type.array && !vala_is_struct(p, type)) {
+        item = (VExpr){.type = type, .place = V_MEMORY,
+                       .managed_string = vala_owns_string(type),
+                       .wire = vala_stack(p, vala_size(p, type), vala_align(p, type))};
+    } else {
+        item = foreach_storage(p, type);
+    }
+    vala_assign(p, item, source, true);
+    VLocal *binding = local(p, name, item, item.managed_array || vala_owns_storage(p, type));
+    binding->owns_box = item.boxed;
+    if (loop_body_with_locals(p, next, end, locals)) release_locals(p, locals);
+    p->local_count = locals;
+}
+
+static void foreach_list(VParser *p, VExpr list, CfStr name, VType type) {
     uint16_t before = p->local_count;
     if (list.owned_reference) {
         VExpr owner = {.type = list.type, .place = V_SLOT, .wire = vala_slot(p, list.type)};
         vala_assign(p, owner, list, true);
         local(p, (CfStr){0}, owner, true);
     }
-    if (inferred) type = p->unit->records[list.type.base - TY_STRUCT_BASE].element_type;
-    VExpr item = {.type = type, .place = V_SLOT, .wire = vala_slot(p, type),
-                  .managed_string = vala_owns_string(type)};
-    local(p, name, item, item.managed_string);
-    if (item.managed_string) vala_assign(p, item, vala_value(type, vala_int(p, 0)), true);
     VExpr cursor = {.type = VP(TY_VOID), .place = V_SLOT, .wire = vala_slot(p, VP(TY_VOID))};
     vala_assign(p, cursor, vala_value(VP(TY_VOID), list.wire), true);
     uint32_t start = cf_new_label(vala_line(p)), next = cf_new_label(vala_line(p)), end = cf_new_label(vala_line(p));
     vala_branch(p, OP_LABEL, V_NONE, start);
     uint16_t node = vala_rvalue(p, cursor).wire;
     vala_branch(p, OP_BRZ, node, end);
-    vala_assign(p, item, vala_list_element(p, list.type, node), !item.managed_string);
-    loop_body(p, next, end);
+    foreach_item(p, name, type, vala_list_element(p, list.type, node), next, end);
     vala_branch(p, OP_LABEL, V_NONE, next);
     vala_assign(p, cursor, vala_list_next(p, node), false);
     vala_branch(p, OP_JMP, V_NONE, start);
@@ -2341,35 +2378,17 @@ static void foreach_list(VParser *p, VExpr list, CfStr name, VType type, bool in
     p->local_count = before;
 }
 
-static void foreach_statement(VParser *p) {
-    vala_expect(p, '(', "'(' after foreach");
-    bool inferred = vala_take_word(p, CF_STR_LIT("var"));
-    VType type = inferred ? VT(TY_VOID) : vala_type(p, true);
-    CfStr name = vala_name(p);
-    if (!vala_take_word(p, CF_STR_LIT("in"))) cf_die(vala_line(p), "Vala: expected 'in' in foreach");
-    VExpr array = vala_rvalue(p, vala_expr(p));
-    vala_expect(p, ')', "')' after foreach");
-    if (vala_is_list(p, array.type)) {
-        foreach_list(p, array, name, type, inferred);
-        return;
-    }
-    if (!array.type.array) cf_die(vala_line(p), "Vala: foreach requires an array or GLib list");
+static void foreach_array(VParser *p, VExpr array, CfStr name, VType type) {
     VType element = array.type;
     element.array = false;
-    if (inferred) type = element;
     /* Capture the array once and reload its data and length on each iteration. */
     VExpr iterable = {.type = array.type, .place = V_SLOT,
                       .wire = vala_slot(p, array.type), .length = vala_slot(p, VT(TY_I32)),
                       .managed_array = array.owned_reference};
     vala_assign(p, iterable, array, true);
     VExpr index = {.type = VT(TY_I32), .place = V_SLOT, .wire = vala_slot(p, VT(TY_I32))};
-    VExpr item = {.type = type, .place = V_SLOT, .wire = vala_slot(p, type),
-                  .managed_string = vala_owns_string(type)};
     uint16_t before = p->local_count;
     if (iterable.managed_array) local(p, (CfStr){0}, iterable, true);
-    local(p, name, item, item.managed_string);
-    if (item.managed_string)
-        vala_assign(p, item, vala_value(type, vala_int(p, 0)), true);
     vala_assign(p, index, vala_value(VT(TY_I32), vala_int(p, 0)), true);
     uint32_t start = cf_new_label(vala_line(p)), next = cf_new_label(vala_line(p)), end = cf_new_label(vala_line(p));
     vala_branch(p, OP_LABEL, V_NONE, start);
@@ -2379,14 +2398,164 @@ static void foreach_statement(VParser *p) {
     vala_branch(p, OP_BRNZ, check, end);
     uint16_t offset = vala_op(p, OP_MUL, i, vala_int(p, vala_size(p, element)));
     VExpr source = {.type = element, .place = V_MEMORY, .wire = vala_op(p, OP_ADD, array.wire, offset)};
-    vala_assign(p, item, source, !item.managed_string);
-    loop_body(p, next, end);
+    foreach_item(p, name, type, source, next, end);
     vala_branch(p, OP_LABEL, V_NONE, next);
     vala_assign(p, index, vala_value(VT(TY_I32), vala_op(p, OP_ADD, i, vala_int(p, 1))), false);
     vala_branch(p, OP_JMP, V_NONE, start);
     vala_branch(p, OP_LABEL, V_NONE, end);
     release_locals(p, before);
     p->local_count = before;
+}
+
+static bool foreach_method(VParser *p, const VFunction *method, uint8_t count) {
+    return method && method->receiver && !method->async && !method->variadic &&
+           method->count == count && vala_can_call(p, method);
+}
+
+static VExpr foreach_call(VParser *p, const VFunction *method, VExpr receiver, VExpr *args, uint8_t count) {
+    receiver = vala_rvalue(p, receiver);
+    receiver.owned_reference = false;
+    VExpr result = vala_call_function(p, method, receiver, args, count);
+    if (method->external && vala_owns_string(result.type)) result.owned_reference = true;
+    return result;
+}
+
+static VExpr foreach_owner(VParser *p, VExpr source) {
+    VType type = source.type;
+    type.unowned = false;
+    VExpr owner = foreach_storage(p, type);
+    vala_assign(p, owner, source, true);
+    if (vala_is_struct(p, type)) {
+        /* Reload the cursor address on each trip through the loop. */
+        VExpr address = foreach_storage(p, VP(TY_VOID));
+        vala_assign(p, address, vala_value(address.type, owner.wire), true);
+        owner = address;
+        owner.type = type;
+    }
+    local(p, (CfStr){0}, owner, vala_owns_storage(p, type));
+    return owner;
+}
+
+static void foreach_iterator(VParser *p, VExpr iterable, const VFunction *factory, CfStr name, VType type) {
+    uint16_t before = p->local_count;
+    if (!foreach_method(p, factory, 0))
+        cf_die(vala_line(p), "Vala: foreach iterator() must be an accessible parameterless instance method");
+    VType cursor = factory->result;
+    if (!vala_is_struct(p, cursor) && !vala_is_class(p, cursor))
+        cf_die(vala_line(p), "Vala: foreach iterator() must return a class, interface, or struct");
+    uint16_t record = cursor.base - TY_STRUCT_BASE;
+    const VFunction *step = vala_function(p, record, (CfStr){0}, CF_STR_LIT("next_value"), false);
+    const VFunction *get = NULL;
+    if (step) {
+        if (!foreach_method(p, step, 0) || !step->result.nullable ||
+            !vala_is_pointer(step->result) || vala_is_struct(p, step->result))
+            cf_die(vala_line(p), "Vala: foreach next_value() must be an accessible parameterless method returning a nullable value");
+    } else {
+        step = vala_function(p, record, (CfStr){0}, CF_STR_LIT("next"), false);
+        get = vala_function(p, record, (CfStr){0}, CF_STR_LIT("get"), false);
+        if (!foreach_method(p, step, 0) || !vala_types_equal(step->result, VT(TY_BOOL)))
+            cf_die(vala_line(p), "Vala: foreach iterator requires a parameterless bool next() or nullable next_value()");
+        if (!foreach_method(p, get, 0) || vala_types_equal(get->result, VT(TY_VOID)))
+            cf_die(vala_line(p), "Vala: foreach iterator requires a parameterless get() returning an element");
+    }
+    VTemporary temporary = {p->temporaries, &iterable};
+    if (iterable.owned_reference) p->temporaries = &temporary;
+    VExpr initial = foreach_call(p, factory, iterable, NULL, 0);
+    VExpr iterator = foreach_owner(p, initial);
+    p->temporaries = temporary.parent;
+    vala_discard(p, iterable);
+
+    uint32_t start = cf_new_label(vala_line(p)), end = cf_new_label(vala_line(p));
+    vala_branch(p, OP_LABEL, V_NONE, start);
+    VExpr value = foreach_call(p, step, iterator, NULL, 0);
+    vala_branch(p, OP_BRZ, get ? vala_bool(p, value) : value.wire, end);
+    if (get) value = foreach_call(p, get, iterator, NULL, 0);
+    foreach_item(p, name, type, value, start, end);
+    vala_branch(p, OP_JMP, V_NONE, start);
+    vala_branch(p, OP_LABEL, V_NONE, end);
+    release_locals(p, before);
+    p->local_count = before;
+}
+
+static bool foreach_integer(VType type) {
+    return vala_is_numeric(type) && !vala_flags(type);
+}
+
+static void foreach_indexed(VParser *p, VExpr iterable, const VField *size, const VFunction *get,
+                           CfStr name, VType type) {
+    uint16_t before = p->local_count;
+    VExpr owner = foreach_owner(p, iterable);
+    VExpr length;
+    if (size) {
+        length = vala_rvalue(p, vala_member(p, size, vala_rvalue(p, owner).wire));
+    } else {
+        const VRecord *record = &p->unit->records[owner.type.base - TY_STRUCT_BASE];
+        CfStr property = record->collection == V_COLLECTION_ARRAY ? CF_STR_LIT("length") : CF_STR_LIT("size");
+        if (!vala_collection_property(p, owner, property, &length))
+            cf_die(vala_line(p), "Vala: foreach cannot read the collection size");
+    }
+    bool uns = ty_is_unsigned(vala_abi_type(length.type));
+    VType counter = VT(uns ? TY_U64 : TY_I64);
+    VExpr limit = foreach_storage(p, counter);
+    vala_assign(p, limit, length, true);
+    VExpr index = foreach_storage(p, counter);
+    vala_assign(p, index, vala_value(counter, vala_int(p, 0)), true);
+    uint32_t start = cf_new_label(vala_line(p)), next = cf_new_label(vala_line(p)), end = cf_new_label(vala_line(p));
+    vala_branch(p, OP_LABEL, V_NONE, start);
+    VExpr position = vala_rvalue(p, index);
+    uint16_t finished = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, uns ? CC_HS : CC_GE,
+                                  position.wire, vala_rvalue(p, limit).wire, V_NONE, 0);
+    vala_branch(p, OP_BRNZ, finished, end);
+    VExpr item;
+    if (get) item = foreach_call(p, get, owner, &position, 1);
+    else if (!vala_collection_index(p, owner, position, false, &item))
+        cf_die(vala_line(p), "Vala: foreach cannot index the collection");
+    foreach_item(p, name, type, item, next, end);
+    vala_branch(p, OP_LABEL, V_NONE, next);
+    vala_assign(p, index, vala_value(counter, vala_op(p, OP_ADD, position.wire, vala_int(p, 1))), false);
+    vala_branch(p, OP_JMP, V_NONE, start);
+    vala_branch(p, OP_LABEL, V_NONE, end);
+    release_locals(p, before);
+    p->local_count = before;
+}
+
+static void foreach_statement(VParser *p) {
+    vala_expect(p, '(', "'(' after foreach");
+    VType type = VT(TY_VOID);
+    if (!vala_take_word(p, CF_STR_LIT("var"))) {
+        type = vala_type(p, true);
+        if (vala_types_equal(type, VT(TY_VOID))) cf_die(vala_line(p), "Vala: foreach item cannot have type void");
+    }
+    CfStr name = vala_name(p);
+    if (!vala_take_word(p, CF_STR_LIT("in"))) cf_die(vala_line(p), "Vala: expected 'in' in foreach");
+    VExpr iterable = vala_rvalue(p, vala_expr(p));
+    vala_expect(p, ')', "')' after foreach");
+    if (iterable.type.array) {
+        foreach_array(p, iterable, name, type);
+        return;
+    }
+    if (vala_is_list(p, iterable.type)) {
+        foreach_list(p, iterable, name, type);
+        return;
+    }
+    if (!vala_is_class(p, iterable.type) && !vala_is_struct(p, iterable.type))
+        cf_die(vala_line(p), "Vala: foreach requires an iterable value");
+    uint16_t record = iterable.type.base - TY_STRUCT_BASE;
+    enum VCollection collection = p->unit->records[record].collection;
+    if (collection == V_COLLECTION_ARRAY || collection == V_COLLECTION_GEE_LIST) {
+        foreach_indexed(p, iterable, NULL, NULL, name, type);
+        return;
+    }
+    const VField *size = vala_field(p, record, CF_STR_LIT("size"));
+    const VFunction *get = vala_function(p, record, (CfStr){0}, CF_STR_LIT("get"), false);
+    if (size && size->getter && !size->static_member && foreach_integer(size->type) &&
+        vala_can_call(p, &p->unit->functions[size->getter - 1]) &&
+        foreach_method(p, get, 1) && !vala_types_equal(get->result, VT(TY_VOID)) &&
+        p->unit->params[get->params].mode == V_IN && foreach_integer(p->unit->params[get->params].type)) {
+        foreach_indexed(p, iterable, size, get, name, type);
+        return;
+    }
+    foreach_iterator(p, iterable, vala_function(p, record, (CfStr){0}, CF_STR_LIT("iterator"), false), name, type);
 }
 
 static void emit_return(VParser *p, VExpr value) {

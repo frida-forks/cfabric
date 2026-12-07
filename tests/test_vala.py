@@ -1061,7 +1061,9 @@ void main () {
     queue.push_tail ("queued");
     var array = new GLib.GenericArray<string> ();
     array.add (queue.pop_head ());
-    print ("%d %u %s\n", total, array.length, array[0]);
+    print ("%d %u ", total, array.length);
+    foreach (var value in array) print ("%s", value);
+    print ("\n");
 }
 """
 
@@ -1073,7 +1075,9 @@ void main () {
     list[0] = "one";
     var map = new Gee.HashMap<string,int> ();
     map["key"] = 42;
-    print ("%s %d %d %d\n", list[0], map["key"], list.size, map.size);
+    string first = "";
+    foreach (var value in list) first = value;
+    print ("%s %d %d %d\n", first, map["key"], list.size, map.size);
 }
 """
 
@@ -2388,6 +2392,211 @@ def test_managed_aggregates(directory, hosted):
             expect(run(executable), code=42)
 
 
+def test_foreach_protocol(directory, hosted):
+    source = fixture(directory, "foreach_protocol.vala", """
+        class IterationItem {
+            public static int destroyed = 0;
+            public int value;
+            public IterationItem (int value) { this.value = value; }
+            ~IterationItem () { destroyed++; }
+        }
+        class ItemCursor {
+            public static int destroyed = 0;
+            int current;
+            public bool next () { return ++current <= 4; }
+            public IterationItem @get () { return new IterationItem (current); }
+            ~ItemCursor () { destroyed++; }
+        }
+        class ItemSource {
+            public static int factories = 0;
+            public virtual ItemCursor iterator () { return new ItemCursor (); }
+        }
+        class CountingSource : ItemSource {
+            public override ItemCursor iterator () {
+                factories++;
+                return base.iterator ();
+            }
+        }
+        struct Counter {
+            int current;
+            public bool next () { return false; }
+            public int @get () { return -1; }
+            public int? next_value () {
+                if (current == 4) return null;
+                return current++;
+            }
+        }
+        class NumberSource {
+            public Counter iterator () { return Counter (); }
+        }
+        class IndexedSource {
+            public uint size { get { return 2; } }
+            public int @get (int index) { return 15 + index; }
+            public ItemCursor iterator () { return new ItemCursor (); }
+        }
+        int first_item (ItemSource source) {
+            foreach (var item in source) return item.value;
+            return 0;
+        }
+        int main () {
+            int sum = 0;
+            ItemSource source = new CountingSource ();
+            foreach (var item in source) {
+                if (item.value == 2) continue;
+                sum += item.value;
+                if (item.value == 3) break;
+            }
+            if (IterationItem.destroyed != 3 || ItemCursor.destroyed != 1) return 1;
+            int first = first_item (source);
+            if (first != 1 || IterationItem.destroyed != 4 ||
+                ItemCursor.destroyed != 2 || ItemSource.factories != 2) return 2;
+            foreach (var number in new NumberSource ()) sum += (int)number;
+            foreach (var number in new IndexedSource ()) sum += number;
+            if (ItemCursor.destroyed != 2) return 3;
+            return sum + first;
+        }
+    """)
+    captures = fixture(directory, "foreach_captures.vala", """
+        struct Counter {
+            int current;
+            public int? next_value () {
+                if (current == 4) return null;
+                return current++;
+            }
+        }
+        class NumberSource {
+            public Counter iterator () { return Counter (); }
+        }
+        delegate int ReadValue ();
+        int main () {
+            ReadValue? first = null;
+            ReadValue? last = null;
+            foreach (var number in new NumberSource ()) {
+                if (number == 0) first = () => (int)number;
+                last = () => (int)number;
+            }
+            if (first == null || last == null) return 1;
+            return first () == 0 && last () == 3 ? 42 : 2;
+        }
+    """)
+    for options in ({}, {"CF_NO_OPT": "1"}):
+        expect(run(CFABRIC, "--profile=posix", source, env={**os.environ, **options}), code=42)
+        expect(run(CFABRIC, "--profile=posix", captures, env={**os.environ, **options}), code=42)
+    if hosted:
+        executable = directory / "foreach_hosted"
+        expect(run(CFABRIC, "--profile=posix", "-o", executable, source))
+        expect(run(executable), code=42)
+    expect(run(CFABRIC, "--profile=posix", ROOT / "examples/vala/iterators.vala"), "6\n")
+
+    rejected = fixture(directory, "foreach_nonnullable.vala", """
+        class Cursor {
+            public int next_value () { return 0; }
+            public bool next () { return false; }
+            public int @get () { return 0; }
+        }
+        class Iterable {
+            public Cursor iterator () { return new Cursor (); }
+        }
+        void main () { foreach (var value in new Iterable ()) {} }
+    """)
+    result = run(CFABRIC, "--profile=posix", "--emit-only", rejected)
+    assert result.returncode == 1 and "next_value() must be" in result.stderr, result.stderr
+
+    if shutil.which("pkg-config") and run("pkg-config", "--exists", "glib-2.0", "gobject-2.0").returncode == 0:
+        expect(run(CFABRIC, source), code=42)
+        if shutil.which("valac"):
+            reference = directory / "foreach_reference"
+            expect(run("valac", "--disable-warnings", "-o", reference, source, cwd=directory))
+            expect(run(reference), code=42)
+        failure = fixture(directory, "foreach_error.vala", """
+            errordomain IterationError { FAILED }
+            class Cursor {
+                public static int destroyed = 0;
+                public bool next () throws IterationError { throw new IterationError.FAILED ("failed"); }
+                public int @get () { return 0; }
+                ~Cursor () { destroyed++; }
+            }
+            class IterationSource {
+                public Cursor iterator () { return new Cursor (); }
+            }
+            int main () {
+                try {
+                    foreach (var item in new IterationSource ()) return 1;
+                    return 2;
+                } catch (IterationError.FAILED error) {
+                    return Cursor.destroyed == 1 ? 42 : 3;
+                }
+            }
+        """)
+        expect(run(CFABRIC, failure), code=42)
+
+    if not hosted:
+        return
+    bindings = directory / "vala-iterator-bindings"
+    bindings.mkdir()
+    fixture(bindings, "loop-native.vapi", """
+        namespace NativeLoop {
+            [Compact]
+            [CCode (cname = "CursorBase", free_function = "cursor_free")]
+            public class CursorBase {
+                [CCode (cname = "cursor_next")]
+                public bool next ();
+                [CCode (cname = "cursor_get")]
+                public int @get ();
+            }
+            [Compact]
+            [CCode (cname = "Cursor", free_function = "cursor_free")]
+            public class Cursor : CursorBase {}
+            [Compact]
+            [CCode (cname = "Series", free_function = "series_free")]
+            public class Series {
+                [CCode (cname = "series_new")]
+                public Series ();
+                [CCode (cname = "series_iterator")]
+                public Cursor iterator ();
+            }
+        }
+    """)
+    bridge = fixture(directory, "loop_native.c", """
+        #include <stdlib.h>
+        typedef struct { int length; } Series;
+        typedef struct { int index, length; } Cursor;
+        static int released;
+        Series *series_new(void) {
+            Series *series = malloc(sizeof(*series));
+            series->length = 4;
+            return series;
+        }
+        Cursor *series_iterator(Series *series) {
+            Cursor *cursor = calloc(1, sizeof(*cursor));
+            cursor->length = series->length;
+            return cursor;
+        }
+        void series_free(Series *series) { free(series); }
+        void cursor_free(Cursor *cursor) { released++; free(cursor); }
+        int cursor_next(Cursor *cursor) { return ++cursor->index <= cursor->length; }
+        int cursor_get(Cursor *cursor) { return 12 + cursor->index; }
+        int cursor_released(void) { return released; }
+    """)
+    native = fixture(directory, "foreach_native.vala", """
+        extern int cursor_released ();
+        int main () {
+            int result = 0;
+            foreach (int value in new NativeLoop.Series ()) {
+                result += value;
+                if (value == 15) break;
+            }
+            return cursor_released () == 1 ? result : 2;
+        }
+    """)
+    object_file = directory / "loop_native.o"
+    executable = directory / "foreach_native"
+    expect(run("cc", "-c", "-o", object_file, bridge))
+    expect(run(CFABRIC, "--profile=posix", "--pkg", "loop-native", "--vapidir", bindings,
+               "-o", executable, native, object_file))
+    expect(run(executable), code=42)
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     if enabled.returncode and "disabled at build time" in enabled.stderr:
@@ -2406,6 +2615,7 @@ def main():
         test_async(directory, hosted)
         test_native_callbacks(directory, hosted)
         test_managed_aggregates(directory, hosted)
+        test_foreach_protocol(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"

@@ -16,6 +16,9 @@ ownership rules allow it.
 - The frontend supports inferred locals, constants, multiline strings,
   namespaces, enums and flags, common control flow, scalar arrays, and
   generic functions with explicit type arguments.
+- `foreach` supports arrays, GLib lists and pointer arrays, and Gee
+  array lists. It also supports `size` with `get(index)` and the
+  `iterator()` protocols `next()` with `get()` and nullable `next_value()`.
 - Multiple Vala source files share declarations and retain file-local imports.
   The frontend checks definite assignment of typed locals and enforces member
   and signature visibility.
@@ -83,7 +86,7 @@ The [frontend guide](../../../docs/vala.md) documents the supported subset.
 | Delegates and closures | Expand native callback signatures to aggregate values and support native entry points that receive stateful delegates as input parameters. Add the native ABI for direct delegate returns. Extend captures to owning arrays and cover native virtual implementations that receive stateful callbacks. |
 | Errors and async | Register error domains with GType. Add virtual and abstract async methods, async entry points, additional suspension contexts and callback forms, and async signatures with aggregates or output parameters. |
 | Ownership and nullable types | Implement weak references and boxed elements in arrays. Verify native layouts for managed struct fields and expand ownership coverage across array and collection elements. |
-| Generics, arrays, and collections | Add generic classes, interfaces, and methods, type argument inference, and the public generic ABI. Support multidimensional arrays, owning reference elements, and the general `foreach` iterator protocol. Expand GLib and Gee operations and element types. |
+| Generics, arrays, and collections | Add generic classes, interfaces, and methods, type argument inference, and the public generic ABI. Support multidimensional arrays and owning reference elements. Expand GLib and Gee operations and element types. |
 | Class members and contracts | Add Vala `class` fields and `class construct` blocks. Cover extern contracts and close remaining syntax, visibility, and diagnostic differences found by the upstream suite. |
 | VAPI and native ABI coverage | Expand which installed declarations the frontend can lower. Complete `[CCode]` argument and length positions, generic arguments, callback targets, and ownership hooks. Handle native by-value aggregates, C constants, macros, and inline APIs exposed by bindings. Use GIR metadata where needed and complete attribute handling, including availability and D-Bus metadata. |
 | Runtime profiles | Audit implicit packages, predefined symbols, and runtime calls against the reference profiles. Extend libc-only link checks across supported hosted targets. Vala's POSIX profile excludes error handling. |

@@ -6,6 +6,7 @@ Build CFabric with `make` and run these commands from the repository root.
 | --- | --- | --- |
 | `inference.vala` | `var` inference, floating-point arithmetic, casts, command-line arguments, `string.printf()` | `6.00 units (6 whole)` printed twice |
 | `arrays.vala` | Array literals, fixed-size allocation, indexing, `.length`, `for`, and `foreach` | `sum=6 dot=32` |
+| `iterators.vala` | A struct iterator with nullable `next_value()` and `foreach` | `6` |
 | `objects.vala` | Struct copies, named constructors, implicit receivers, and class aliases | `original=8 copy=11 marker=13 moves=1` |
 | `native_out.vala` | Calling libc's math ABI through `extern`, `CCode`, and an `out` parameter | `whole=5 fraction=0.25` |
 | `posix.vala` | `using Posix`, `STDOUT_FILENO`, and `write` | `hello from POSIX` |
@@ -27,6 +28,7 @@ for example in inference arrays constants objects native_out posix; do
     ./cfabric "examples/vala/$example.vala" || exit $?
 done
 ./cfabric examples/vala/inference.vala meters
+./cfabric --profile=posix examples/vala/iterators.vala
 ./cfabric --profile=posix examples/vala/managed_structs.vala
 ```
 

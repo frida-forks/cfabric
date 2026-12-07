@@ -64,6 +64,18 @@ in `using` directives and qualified symbol references.
 Generic functions such as `T identity<T> (T value)` compile specialized
 native functions for explicit type arguments such as `identity<int> (42)`.
 
+## Iteration
+
+`foreach` evaluates its collection expression once. For an indexed
+collection with an integer `size` property and `get(index)`, it saves the
+size and reads elements in index order. Otherwise it calls `iterator()`.
+The iterator can expose `bool next()` and `get()` or return each element
+from a nullable `next_value()`. A null result ends a `next_value()` loop.
+Both methods work with class or struct iterators.
+
+Use an explicit element type or `var`. A closure that captures the element
+keeps that iteration's value. See [iterators.vala](../examples/vala/iterators.vala).
+
 ## Checked array views
 
 Use `--checked-views` to check a single Vala source file in native JIT or
@@ -345,11 +357,11 @@ counting. `lookup` and `get` borrow string results.
 The same element types work with `GLib.List<T>`, `GLib.SList<T>`,
 `GLib.Queue<T>`, and `GLib.GenericArray<T>`. Lists support append, prepend,
 `nth_data`, length, and `foreach`. Queues support push, peek, pop, length,
-and emptiness checks. Generic arrays support `add`, `length`, and indexed
-reads.
+and emptiness checks. Generic arrays support `add`, `length`, indexed reads,
+and `foreach`.
 With `--pkg gee-0.8`, `Gee.ArrayList<T>` and `Gee.HashMap<K,V>` call libgee
 directly. They support indexed reads and writes plus the `size` property.
-Array lists also support `add`.
+Array lists also support `add` and `foreach`.
 
 Functions can also be declared directly in Vala source. Use extern to call
 a symbol with the same name or CCode to specify its native name.
