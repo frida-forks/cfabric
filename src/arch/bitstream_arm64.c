@@ -396,6 +396,10 @@ static uint32_t load_int_op(uint16_t w, uint32_t scratch) {
     Node *n = &g_cf.nodes[w];
     if (n->reg == REG_SPILLED) {
         if (g_cf_remat[w]) {
+            if (n->op == OP_CONST) {
+                a_mov_imm64(scratch, (uint64_t)g_cf.consts[n->imm]);
+                return scratch;
+            }
             /* PnR marked this as a single-use constant-offset load: re-execute
              * it into the consumer's scratch instead of a frame round-trip.
              * Fold the STACK_ADDR base and the field offset into one frame

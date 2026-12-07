@@ -64,6 +64,13 @@ All notable changes to CFabric are recorded here. The format follows
   `tests/test_timing.py` and a `timing-arm64` golden mode. The model is
   relative (no clock skew or gate delays), not timing signoff.
 
+- **Integer constant rematerialization (`src/ir/pnr.c`,
+  `src/arch/bitstream_arm64.c`)**. A spilled integer `CONST` is no longer
+  stored to and reloaded from a frame slot: the value is re-materialized at
+  each use as a `mov` immediate. This is always safe because a constant has no
+  liveness, and it removes 12 constant spills across the corpus (`sudoku_dlx`
+  shrinks by 64 B). `CF_NO_REMAT=1` still disables rematerialization.
+
 - **Combined byte-scan vectorisation (`V9` in `src/frontend/c/c_synth.c`)**.
   `s += a[i]; hits += (a[i] == K);` over a `u8` array now shares one loaded
   vector: the sum widens with `OP_VPADAL`, and the hit count masks the bytes
