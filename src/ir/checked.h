@@ -20,6 +20,9 @@ typedef enum {
     CF_CHECKED_EXCLUSIVE_BOOL,
     CF_CHECKED_EXCLUSIVE_I64,
     CF_CHECKED_OWNED_I64, /* Unique owner of an initialized heap cell. */
+    CF_CHECKED_OWNED_SLICE_I64,
+    CF_CHECKED_SHARED_SLICE_I64,
+    CF_CHECKED_EXCLUSIVE_SLICE_I64,
 } CfCheckedType;
 
 typedef struct {
@@ -38,6 +41,8 @@ typedef enum {
     CF_CHECKED_STORAGE_LIVE, /* Start a new, uninitialized lifetime for dest. */
     CF_CHECKED_STORAGE_DEAD, /* End the lifetime of dest after its loans end. */
     CF_CHECKED_RELEASE, /* Drop the heap owner in dest and make it unavailable. */
+    CF_CHECKED_LOAD_INDEX,  /* dest = scalar, indexed.place = slice. */
+    CF_CHECKED_STORE_INDEX, /* dest = exclusive slice, indexed.place = scalar. */
 } CfCheckedOpcode;
 
 typedef struct {
@@ -51,6 +56,9 @@ typedef struct {
         struct {
             uint16_t place, loan;
         } borrow;
+        struct {
+            uint16_t place, index;
+        } indexed;
     } value;
 } CfCheckedOp;
 
@@ -59,6 +67,8 @@ typedef enum {
     CF_CHECKED_BRANCH,
     CF_CHECKED_RETURN,
     CF_CHECKED_ALLOC, /* Allocate and zero an i64 cell, with separate success and failure edges. */
+    CF_CHECKED_ALLOC_SLICE,
+    CF_CHECKED_RESIZE_SLICE,
 } CfCheckedTermKind;
 
 typedef struct {
@@ -66,6 +76,7 @@ typedef struct {
     CfCheckedTermKind kind;
     uint16_t value; /* Condition, return place, or allocation destination. */
     uint16_t target, otherwise; /* For ALLOC, success and failure respectively. */
+    uint16_t length; /* Signed element count place for ALLOC_SLICE and RESIZE_SLICE. */
 } CfCheckedTerm;
 
 typedef struct {
@@ -113,6 +124,12 @@ typedef struct {
      * writable by the caller and releasable by emit. */
     uint16_t (*allocate)(IPCore *core, uint32_t bytes, void *context);
     uint16_t max_alloc_nodes;
+    /* With a null address, allocate zeroed storage. Otherwise resize the
+     * existing allocation, preserving its prefix and zeroing newly added
+     * bytes. A null result leaves the previous allocation intact. All
+     * operands are wires. Append at most max_resize_nodes straight-line nodes. */
+    uint16_t (*resize)(IPCore *core, uint16_t address, uint16_t old_bytes, uint16_t bytes, void *context);
+    uint16_t max_resize_nodes;
 } CfCheckedDropHook;
 
 bool cf_checked_verify(const CfCheckedFunction *fn, CfCheckedScratch *scratch, CfCheckedError *error);

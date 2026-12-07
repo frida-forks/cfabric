@@ -15,10 +15,10 @@ static const CfCheckedPlace places[] = {
 };
 static const uint16_t order[] = {OWNER_Y, OWNER_X};
 static const CfCheckedBlock blocks[] = {
-    {0, 2, {{3, 5}, CF_CHECKED_BRANCH, CHOICE, 1, 2}},
-    {2, 1, {{5, 5}, CF_CHECKED_GOTO, 0, 3, 0}},
-    {3, 0, {{7, 5}, CF_CHECKED_GOTO, 0, 3, 0}},
-    {3, 0, {{8, 5}, CF_CHECKED_RETURN, RESULT, 0, 0}},
+    {0, 2, {{3, 5}, CF_CHECKED_BRANCH, CHOICE, 1, 2, 0}},
+    {2, 1, {{5, 5}, CF_CHECKED_GOTO, 0, 3, 0, 0}},
+    {3, 0, {{7, 5}, CF_CHECKED_GOTO, 0, 3, 0, 0}},
+    {3, 0, {{8, 5}, CF_CHECKED_RETURN, RESULT, 0, 0, 0}},
 };
 static const CfCheckedOp ops[] = {
     {{2, 5}, CF_CHECKED_CONST, RESULT, {.constant = 77}},

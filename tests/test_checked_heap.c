@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 
 enum { MOVE_OWNER, RELEASE_EARLY, INPUT, RESULT, OWNER, MOVED, REF, NEW_REF };
 
@@ -13,9 +14,9 @@ enum { MOVE_OWNER, RELEASE_EARLY, INPUT, RESULT, OWNER, MOVED, REF, NEW_REF };
 #define BORROW(line, dest, owner, id) {{line, 1}, CF_CHECKED_BORROW, dest, {.borrow = {owner, id}}}
 #define END(line, id) {{line, 1}, CF_CHECKED_END_LOAN, WIRE_NONE, {.loan = id}}
 #define RELEASE(line, owner) {{line, 1}, CF_CHECKED_RELEASE, owner, {0}}
-#define ALLOC(line, owner, yes, no) {{line, 1}, CF_CHECKED_ALLOC, owner, yes, no}
-#define BRANCH(line, choice, yes, no) {{line, 1}, CF_CHECKED_BRANCH, choice, yes, no}
-#define RETURN(line) {{line, 1}, CF_CHECKED_RETURN, RESULT, 0, 0}
+#define ALLOC(line, owner, yes, no) {{line, 1}, CF_CHECKED_ALLOC, owner, yes, no, 0}
+#define BRANCH(line, choice, yes, no) {{line, 1}, CF_CHECKED_BRANCH, choice, yes, no, 0}
+#define RETURN(line) {{line, 1}, CF_CHECKED_RETURN, RESULT, 0, 0, 0}
 
 static const CfCheckedPlace places[] = {
     {CF_STR_LIT("move_owner"), CF_CHECKED_BOOL},
@@ -41,7 +42,7 @@ static const CfCheckedBlock blocks[] = {
     {0, 1, ALLOC(2, OWNER, 1, 5)},
     {1, 4, BRANCH(7, MOVE_OWNER, 2, 4)},
     {5, 1, BRANCH(9, RELEASE_EARLY, 3, 5)},
-    {6, 1, {{11, 1}, CF_CHECKED_GOTO, 0, 5, 0}},
+    {6, 1, {{11, 1}, CF_CHECKED_GOTO, 0, 5, 0, 0}},
     {7, 0, RETURN(12)},
     {7, 0, RETURN(13)},
 };
@@ -72,6 +73,42 @@ static const CfCheckedFunction replacement = {
     .place_count = COUNT(places), .param_count = 3,
     .block_count = COUNT(replacement_blocks), .op_count = COUNT(replacement_ops),
     .result = CF_CHECKED_I64, .drop_order = order, .drop_count = COUNT(order), .loan_count = 2,
+};
+
+enum { INDEX, COUNT_IN, COUNT_OUT, VALUE, ZERO, SLICE, NEXT, WRITE_VIEW, READ_VIEW, ALIAS };
+static const CfCheckedPlace slice_places[] = {
+    {CF_STR_LIT("index"), CF_CHECKED_I64}, {CF_STR_LIT("count_in"), CF_CHECKED_I64},
+    {CF_STR_LIT("count_out"), CF_CHECKED_I64}, {CF_STR_LIT("value"), CF_CHECKED_I64},
+    {CF_STR_LIT("zero"), CF_CHECKED_I64}, {CF_STR_LIT("slice"), CF_CHECKED_OWNED_SLICE_I64},
+    {CF_STR_LIT("next"), CF_CHECKED_OWNED_SLICE_I64}, {CF_STR_LIT("write_view"), CF_CHECKED_EXCLUSIVE_SLICE_I64},
+    {CF_STR_LIT("read_view"), CF_CHECKED_SHARED_SLICE_I64}, {CF_STR_LIT("alias"), CF_CHECKED_SHARED_SLICE_I64},
+};
+static const uint16_t slice_order[] = {NEXT, SLICE};
+static const CfCheckedOp slice_ops[] = {
+    CONST(1, VALUE, -1), CONST(2, ZERO, 0),
+    CONST(4, VALUE, 42),
+    BORROW(5, WRITE_VIEW, SLICE, 0),
+    {{6, 1}, CF_CHECKED_STORE_INDEX, WRITE_VIEW, {.indexed = {VALUE, ZERO}}},
+    END(7, 0),
+    FROM(8, CF_CHECKED_MOVE, NEXT, SLICE),
+    BORROW(11, READ_VIEW, NEXT, 1),
+    FROM(12, CF_CHECKED_COPY, ALIAS, READ_VIEW),
+    {{13, 1}, CF_CHECKED_LOAD_INDEX, VALUE, {.indexed = {ALIAS, INDEX}}},
+    END(14, 1),
+};
+static const CfCheckedBlock slice_blocks[] = {
+    {0, 2, {{3, 1}, CF_CHECKED_ALLOC_SLICE, SLICE, 1, 5, COUNT_IN}},
+    {2, 5, {{9, 1}, CF_CHECKED_RESIZE_SLICE, NEXT, 2, 3, COUNT_OUT}},
+    {7, 0, {{10, 1}, CF_CHECKED_GOTO, 0, 4, 0, 0}},
+    {7, 0, {{10, 1}, CF_CHECKED_GOTO, 0, 4, 0, 0}},
+    {7, 4, {{15, 1}, CF_CHECKED_RETURN, VALUE, 0, 0, 0}},
+    {11, 0, {{16, 1}, CF_CHECKED_RETURN, VALUE, 0, 0, 0}},
+};
+static const CfCheckedFunction slices = {
+    .name = "checked_slice", .places = slice_places, .blocks = slice_blocks, .ops = slice_ops,
+    .place_count = COUNT(slice_places), .param_count = 3,
+    .block_count = COUNT(slice_blocks), .op_count = COUNT(slice_ops),
+    .result = CF_CHECKED_I64, .drop_order = slice_order, .drop_count = COUNT(slice_order), .loan_count = 2,
 };
 static CfCheckedScratch scratch;
 
@@ -153,6 +190,23 @@ static void check_replacement(void) {
     assert(reject(&fn, "read of possibly released owner", 9).release_span.line == 8);
 }
 
+static void check_slices(void) {
+    CfCheckedFunction fn = slices;
+    CfCheckedOp work[COUNT(slice_ops)];
+    CfCheckedBlock cfg[COUNT(slice_blocks)];
+    memcpy(work, slice_ops, sizeof(work));
+    memcpy(cfg, slice_blocks, sizeof(cfg));
+    fn.ops = work;
+    fn.blocks = cfg;
+    assert(cf_checked_verify(&fn, &scratch, NULL));
+    work[6] = (CfCheckedOp)RELEASE(8, SLICE);
+    work[5] = (CfCheckedOp)CONST(7, ZERO, 0);
+    assert(reject(&fn, "access conflicts with an active loan", 8).loan_span.line == 5);
+    cfg[1].term.value = SLICE;
+    work[6] = (CfCheckedOp)CONST(8, ZERO, 0);
+    assert(reject(&fn, "access conflicts with an active loan", 9).loan_span.line == 5);
+}
+
 static struct {
     void *live;
     unsigned attempts, releases, fail_attempt;
@@ -178,7 +232,17 @@ static void release_cell(void *address, uint64_t place) {
     trace.live = NULL;
 }
 
-enum { ALLOCATOR, RELEASER };
+static void *resize_slice(void *address, size_t old_bytes, size_t bytes) {
+    assert(address == trace.live && bytes && bytes % sizeof(int64_t) == 0);
+    if (++trace.attempts == trace.fail_attempt) return NULL;
+    void *result = realloc(address, bytes);
+    if (!result) return NULL;
+    if (bytes > old_bytes) memset((char *)result + old_bytes, 0, bytes - old_bytes);
+    trace.live = result;
+    return result;
+}
+
+enum { ALLOCATOR, RELEASER, RESIZER };
 
 static uint16_t literal(int64_t value) {
     return cf_ir_append(OP_CONST, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, cf_add_const(value));
@@ -205,8 +269,18 @@ static void emit_release(IPCore *core, uint16_t place, uint16_t address, void *c
     cf_ir_append(OP_EXTERN_CALL, 0, 2, WIRE_NONE, WIRE_NONE, WIRE_NONE, RELEASER);
 }
 
+static uint16_t emit_resize(IPCore *core, uint16_t address, uint16_t old_bytes, uint16_t bytes, void *context) {
+    (void)context;
+    core->has_calls = true;
+    argument(0, address);
+    argument(1, old_bytes);
+    argument(2, bytes);
+    return cf_ir_append(OP_EXTERN_CALL, 0, 3, WIRE_NONE, WIRE_NONE, WIRE_NONE, RESIZER);
+}
+
 static const CfCheckedDropHook hook = {
     .emit = emit_release, .max_nodes = 4, .allocate = emit_alloc, .max_alloc_nodes = 3,
+    .resize = emit_resize, .max_resize_nodes = 4,
 };
 
 static void register_hooks(void) {
@@ -222,7 +296,14 @@ static void register_hooks(void) {
     };
     g_cf.param_types[g_cf.externs[RELEASER].param_offset] = pointer;
     g_cf.param_types[g_cf.externs[RELEASER].param_offset + 1] = integer;
-    g_cf.extern_count = 2;
+    g_cf.externs[RESIZER] = (ExternFn){
+        .name = "checked_test_resize", .ret_type = pointer, .num_params = 3,
+        .param_offset = cf_reserve_param_types(3), .resolved_addr = (void *)resize_slice,
+    };
+    g_cf.param_types[g_cf.externs[RESIZER].param_offset] = pointer;
+    g_cf.param_types[g_cf.externs[RESIZER].param_offset + 1] = integer;
+    g_cf.param_types[g_cf.externs[RESIZER].param_offset + 2] = integer;
+    g_cf.extern_count = 3;
 }
 
 static void reset_trace(unsigned fail_attempt) {
@@ -231,7 +312,7 @@ static void reset_trace(unsigned fail_attempt) {
     trace.fail_attempt = fail_attempt;
 }
 
-static void check_lowering(void) {
+static void check_lowering(int argc, char **argv) {
     CfCheckedError error;
     cf_reset_ir();
     g_cf.target_arch = ARCH_ARM64;
@@ -252,12 +333,21 @@ static void check_lowering(void) {
     int64_t start = cf_now_ns();
     assert(cf_checked_lower_with_cleanup(&conditional, &scratch, &hook, &error));
     assert(cf_checked_lower_with_cleanup(&replacement, &scratch, &hook, &error));
+    assert(cf_checked_lower_with_cleanup(&slices, &scratch, &hook, &error));
     assert(cf_ir_validate("checked heap lowering"));
     assert(cf_codegen(start, start, cf_now_ns()) == 0);
 
     int64_t (*entry)(bool, bool, int64_t) = (int64_t (*)(bool, bool, int64_t))cf_get_fn(conditional.name);
     int64_t (*replace)(bool, bool, int64_t) = (int64_t (*)(bool, bool, int64_t))cf_get_fn(replacement.name);
-    assert(entry && replace);
+    int64_t (*slice)(int64_t, int64_t, int64_t) = (int64_t (*)(int64_t, int64_t, int64_t))cf_get_fn(slices.name);
+    assert(entry && replace && slice);
+    if (argc == 2) {
+        struct rlimit no_core = {0, 0};
+        assert(setrlimit(RLIMIT_CORE, &no_core) == 0);
+        int64_t index = !strcmp(argv[1], "--negative-index") ? -1 : 4;
+        (void)slice(index, 2, 4);
+        abort();
+    }
     for (unsigned move = 0; move < 2; move++) {
         for (unsigned early = 0; early < 2; early++) {
             reset_trace(0);
@@ -279,11 +369,22 @@ static void check_lowering(void) {
     reset_trace(2);
     assert(replace(false, false, 42) == -1);
     assert(trace.attempts == 2 && trace.releases == 1 && !trace.live && trace.last_value == 42);
+    reset_trace(0);
+    assert(slice(0, 2, 4) == 42 && trace.releases == 1);
+    reset_trace(0);
+    assert(slice(3, 2, 4) == 0 && trace.releases == 1);
+    reset_trace(2);
+    assert(slice(1, 2, 1) == 0 && trace.releases == 1 && trace.attempts == 2);
+    reset_trace(0);
+    assert(slice(0, INT64_MAX, 1) == -1 && trace.attempts == 0 && trace.releases == 0);
+    assert(slice(0, 0, 1) == -1 && trace.attempts == 0);
+    assert(slice(0, -1, 1) == -1 && trace.attempts == 0);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     check_ownership();
     check_replacement();
-    check_lowering();
+    check_slices();
+    check_lowering(argc, argv);
     return 0;
 }

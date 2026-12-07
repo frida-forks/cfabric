@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -478,6 +479,7 @@ def main():
     parser.add_argument("--baseline", type=Path, help="measure checked C against a baseline compiler")
     parser.add_argument("--move-baseline", type=Path, help="measure moves against a baseline IR fixture")
     parser.add_argument("--cleanup-fixture", type=Path)
+    parser.add_argument("--heap-fixture", type=Path)
     args = parser.parse_args()
     if args.baseline:
         if not args.compiler or not hosted_arm64():
@@ -491,6 +493,15 @@ def main():
     (measure if args.bench else test)(args.fixture.resolve())
     if args.cleanup_fixture and not args.bench:
         test_cleanup(args.cleanup_fixture.resolve())
+    if args.heap_fixture and not args.bench:
+        for optimized in (True, False):
+            heap = args.heap_fixture.resolve()
+            env = mode_env(optimized)
+            run(heap, env=env)
+            if hosted_arm64():
+                for case in ("--negative-index", "--past-end"):
+                    result = run(heap, case, env=env, check=False)
+                    assert result.returncode == -signal.SIGTRAP, result
     if args.compiler and not args.bench:
         test_source(args.compiler.resolve(), args.disabled)
         if not args.disabled:

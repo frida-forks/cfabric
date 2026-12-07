@@ -907,8 +907,8 @@ The hosted ARM64 fixture uses an instrumented allocator and release hook
 backed by `malloc` and `free`. It injects failures, verifies exactly one
 release per successful allocation, and checks that old references stay
 expired after replacement. It exercises allocation, moves, early returns,
-and release with optimization on and off. Arrays, resizing, owner arguments
-and results, and frontend syntax remain open.
+and release with optimization on and off. Owner arguments and results
+remain open.
 [Heap ownership fixture](../../tests/test_checked_heap.c) ·
 [Checked IR](../../src/ir/checked.h)
 
@@ -930,6 +930,20 @@ The heap verifier took 657 ns (p95 675 ns) with optimization enabled and
 the existing checked stack-borrow fixture's verifier medians were
 490 → 515 ns optimized and 489 → 504 ns unoptimized. Its native code size
 stayed at 60 and 64 bytes, respectively.
+
+##### Checked heap slices
+
+The typed IR supports nonempty buffers of signed 64-bit elements and
+shared or exclusive views of their full extent. An owner or view carries
+its address and element count through moves or permitted copies.
+The verifier rejects release or resize while a view is live. Lowering
+checks the requested length before multiplying it by the element size
+and checks each signed index before forming an address. Out-of-bounds
+access traps on hosted ARM64. Allocation and resize have explicit
+failure edges. The trusted resize hook preserves the old allocation on
+failure and preserves the common prefix and zeroes the new tail on
+success. The fixture verifies failure, zero-fill, and bounds traps with
+optimization on and off. Source bindings and subrange views remain open.
 
 <a name="saf-023"></a>
 #### SAF-023 · Preserve reference validity across representation changes

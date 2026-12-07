@@ -13,10 +13,10 @@ static const CfCheckedPlace places[] = {
     {CF_STR_LIT("result"), CF_CHECKED_I64},
 };
 static const CfCheckedBlock blocks[] = {
-    {0, 0, {{3, 5}, CF_CHECKED_BRANCH, CHOICE, 1, 2}},
-    {0, 1, {{4, 5}, CF_CHECKED_GOTO, 0, 3, 0}},
-    {1, 1, {{6, 5}, CF_CHECKED_GOTO, 0, 3, 0}},
-    {2, 1, {{8, 5}, CF_CHECKED_RETURN, RESULT, 0, 0}},
+    {0, 0, {{3, 5}, CF_CHECKED_BRANCH, CHOICE, 1, 2, 0}},
+    {0, 1, {{4, 5}, CF_CHECKED_GOTO, 0, 3, 0, 0}},
+    {1, 1, {{6, 5}, CF_CHECKED_GOTO, 0, 3, 0, 0}},
+    {2, 1, {{8, 5}, CF_CHECKED_RETURN, RESULT, 0, 0, 0}},
 };
 static const CfCheckedOp ops[] = {
     {{4, 9}, CF_CHECKED_CONST, VALUE, {.constant = 23}},
@@ -29,10 +29,10 @@ static const CfCheckedFunction join = {
     .result = CF_CHECKED_I64,
 };
 static const CfCheckedBlock move_blocks[] = {
-    {0, 1, {{3, 5}, CF_CHECKED_BRANCH, CHOICE, 1, 2}},
-    {1, 2, {{5, 5}, CF_CHECKED_GOTO, 0, 3, 0}},
-    {3, 1, {{7, 5}, CF_CHECKED_GOTO, 0, 3, 0}},
-    {4, 0, {{8, 12}, CF_CHECKED_RETURN, VALUE, 0, 0}},
+    {0, 1, {{3, 5}, CF_CHECKED_BRANCH, CHOICE, 1, 2, 0}},
+    {1, 2, {{5, 5}, CF_CHECKED_GOTO, 0, 3, 0, 0}},
+    {3, 1, {{7, 5}, CF_CHECKED_GOTO, 0, 3, 0, 0}},
+    {4, 0, {{8, 12}, CF_CHECKED_RETURN, VALUE, 0, 0, 0}},
 };
 static const CfCheckedOp move_ops[] = {
     {{2, 9}, CF_CHECKED_CONST, VALUE, {.constant = 23}},
@@ -91,7 +91,7 @@ static void check_moves(void) {
     assert(!strcmp(error.message, "cannot move a place to itself"));
 
     fn = move_fixture(body, operations, true, false);
-    body[0] = (CfCheckedBlock){0, 2, {{6, 9}, CF_CHECKED_RETURN, RESULT, 0, 0}};
+    body[0] = (CfCheckedBlock){0, 2, {{6, 9}, CF_CHECKED_RETURN, RESULT, 0, 0, 0}};
     fn.block_count = 1;
     fn.op_count = 2;
     assert(cf_checked_verify(&fn, &scratch, &error));
@@ -120,9 +120,9 @@ static void check_moves(void) {
     /* The failing read precedes the move in its block. The back edge
      * carries the move from the previous iteration to the read. */
     const CfCheckedBlock loop[] = {
-        {0, 1, {{2, 5}, CF_CHECKED_GOTO, 0, 1, 0}},
-        {1, 2, {{5, 5}, CF_CHECKED_BRANCH, CHOICE, 1, 2}},
-        {3, 0, {{8, 5}, CF_CHECKED_RETURN, RESULT, 0, 0}},
+        {0, 1, {{2, 5}, CF_CHECKED_GOTO, 0, 1, 0, 0}},
+        {1, 2, {{5, 5}, CF_CHECKED_BRANCH, CHOICE, 1, 2, 0}},
+        {3, 0, {{8, 5}, CF_CHECKED_RETURN, RESULT, 0, 0, 0}},
     };
     operations[1] = (CfCheckedOp){{3, 12}, CF_CHECKED_COPY, RESULT, {.source = VALUE}};
     operations[2] = move_ops[1];
@@ -161,7 +161,7 @@ static void check_verifier(void) {
     assert(!cf_checked_verify(&fn, &scratch, &error));
     assert(!strcmp(error.message, "invalid block operation range"));
 
-    CfCheckedBlock single = {0, 0, {{1, 4}, CF_CHECKED_RETURN, VALUE, 0, 0}};
+    CfCheckedBlock single = {0, 0, {{1, 4}, CF_CHECKED_RETURN, VALUE, 0, 0, 0}};
     fn = join;
     fn.blocks = &single;
     fn.block_count = 1;
@@ -173,10 +173,10 @@ static void check_verifier(void) {
 
     const CfCheckedOp back_edge_write = {{5, 5}, CF_CHECKED_CONST, CHOICE, {.constant = 1}};
     const CfCheckedBlock loop[] = {
-        {0, 0, {{2, 5}, CF_CHECKED_GOTO, 0, 1, 0}},
-        {0, 0, {{3, 5}, CF_CHECKED_BRANCH, CHOICE, 2, 3}},
-        {0, 1, {{6, 5}, CF_CHECKED_GOTO, 0, 1, 0}},
-        {1, 0, {{8, 5}, CF_CHECKED_RETURN, CHOICE, 0, 0}},
+        {0, 0, {{2, 5}, CF_CHECKED_GOTO, 0, 1, 0, 0}},
+        {0, 0, {{3, 5}, CF_CHECKED_BRANCH, CHOICE, 2, 3, 0}},
+        {0, 1, {{6, 5}, CF_CHECKED_GOTO, 0, 1, 0, 0}},
+        {1, 0, {{8, 5}, CF_CHECKED_RETURN, CHOICE, 0, 0, 0}},
     };
     fn = join;
     fn.blocks = loop;

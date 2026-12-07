@@ -12,9 +12,9 @@ enum { CHOICE, X, Y, RESULT, SHARED, ALIAS, EXCLUSIVE, MOVED };
 #define FROM(line, op, dest, place) {{line, 1}, op, dest, {.source = place}}
 #define BORROW(line, dest, source, loan_id) {{line, 1}, CF_CHECKED_BORROW, dest, {.borrow = {source, loan_id}}}
 #define END(line, loan_id) {{line, 1}, CF_CHECKED_END_LOAN, WIRE_NONE, {.loan = loan_id}}
-#define JUMP(line, target) {{line, 1}, CF_CHECKED_GOTO, 0, target, 0}
-#define BRANCH(line, yes, no) {{line, 1}, CF_CHECKED_BRANCH, CHOICE, yes, no}
-#define RETURN(line, place) {{line, 1}, CF_CHECKED_RETURN, place, 0, 0}
+#define JUMP(line, target) {{line, 1}, CF_CHECKED_GOTO, 0, target, 0, 0}
+#define BRANCH(line, yes, no) {{line, 1}, CF_CHECKED_BRANCH, CHOICE, yes, no, 0}
+#define RETURN(line, place) {{line, 1}, CF_CHECKED_RETURN, place, 0, 0, 0}
 
 static const CfCheckedPlace places[] = {
     {CF_STR_LIT("choice"), CF_CHECKED_BOOL},
