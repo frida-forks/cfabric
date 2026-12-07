@@ -22,6 +22,14 @@ All notable changes to CFabric are recorded here. The format follows
 
 ### Added
 
+- **Combined byte-scan vectorisation (`V9` in `src/frontend/c/c_synth.c`)**.
+  `s += a[i]; hits += (a[i] == K);` over a `u8` array now shares one loaded
+  vector: the sum widens with `OP_VPADAL`, and the hit count masks the bytes
+  (xor with the splatted key, compare-to-zero) and widens that with `OP_VPADAL`
+  too, recovering the count with an exact `/255`.  On a 2 GB scan: **2.17 s ->
+  0.25 s**, against Clang `-O3`'s 0.45 s (best of 3); the 0..200-length
+  remainder path is verified element-for-element against Clang.
+
 - **Byte-sum SIMD widening (`OP_VPADAL`, `src/frontend/c/c_synth.c`,
   `src/arch/bitstream_arm64.c`)**. `u8` reductions were excluded from the SIMD
   matcher because byte-lane `VADD` wraps, so they fell to the 32-byte SWAR

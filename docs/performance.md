@@ -811,7 +811,19 @@ Measured on a standalone 2 GB byte-sum kernel (checksum identical to Clang):
 | CFabric, SWAR path | 2.16 s | `~43×` |
 | CFabric, `OP_VPADAL` | **0.10 s** | **`~2×`** |
 
-That is a **21× speedup** over the SWAR path. x86-64 keeps SWAR: unlike ARM64,
+That is a **21× speedup** over the SWAR path.
+
+The same widening also made the combined scan - `s += a[i]; hits += (a[i] == K);` -
+vectorise (template `V9`). Both reductions share the loaded vector: the sum uses
+`OP_VPADAL`, and the hit count turns the bytes into an all-ones mask
+(`VBIT` xor with the splatted key, then `VCMPEQZ`) which `OP_VPADAL` also widens.
+A mask byte is `0xFF`, so the accumulator totals `255 × matches` and one exact
+`/255` at the end recovers the count. On the same 2 GB scan the kernel went from
+**2.17 s** (scalar) to **0.25 s**, against Clang `-O3`'s **0.45 s** (best of 3) -
+it now beats Clang, where before it was ~4.7× behind. The 0..200-length
+remainder path is verified element-for-element against Clang.
+
+x86-64 keeps SWAR: unlike ARM64,
 which has v0-v2 as emitter scratch, the x64 allocator has no XMM register outside
 every pool (xmm14/15 are in `X64_FP_COMB`), so a widening sequence there would
 have to clobber a live value. The kernel is now part of
