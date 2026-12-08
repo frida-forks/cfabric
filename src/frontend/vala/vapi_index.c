@@ -84,6 +84,13 @@ static bool binding_modifier(VToken token) {
     return false;
 }
 
+static bool native_list_result(const VToken *tokens, uint32_t start, uint32_t angle) {
+    if (angle < start + 3 || !vala_word(tokens[angle - 3], CF_STR_LIT("GLib")) ||
+        tokens[angle - 2].kind != '.') return false;
+    return vala_word(tokens[angle - 1], CF_STR_LIT("List")) ||
+           vala_word(tokens[angle - 1], CF_STR_LIT("SList"));
+}
+
 static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int parent) {
     const VToken *tokens = index->unit->tokens;
     for (uint32_t pos = first; pos < last;) {
@@ -179,7 +186,8 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
                 pos = close_group(tokens, pos, ']');
             } else {
                 if (token.kind == '=') initializer = true;
-                if (token.kind == '<') unsupported = true;
+                if (token.kind == '<' && (arguments || initializer || index->posix ||
+                    !native_list_result(tokens, decl.signature, pos))) unsupported = true;
                 pos++;
             }
         }

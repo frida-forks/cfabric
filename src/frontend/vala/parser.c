@@ -344,7 +344,7 @@ static int glib_func_type(VParser *p, CfStr space, CfStr name) {
 
 VType vala_type(VParser *p, bool required) {
     uint32_t start = p->pos;
-    bool unowned = vala_take_word(p, CF_STR_LIT("unowned"));
+    bool unowned = vala_take_word(p, CF_STR_LIT("unowned")) || vala_take_word(p, CF_STR_LIT("weak"));
     CfStr name = vala_peek(p).text;
     if (!vala_take(p, V_ID)) {
         if (required) cf_die(vala_line(p), "Vala: expected a type");

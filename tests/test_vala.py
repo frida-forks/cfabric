@@ -2036,6 +2036,37 @@ def test_regex_literals(directory, hosted):
         assert diagnostic in result.stderr, result.stderr
 
 
+def test_native_list_results(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not pkg_config or run(pkg_config, "--exists", "json-glib-1.0").returncode:
+        return
+    source = fixture(directory, "native_list_results.vala", """
+        int main () {
+            var object = new Json.Object ();
+            object.set_string_member ("key", "value");
+            object.set_string_member ("more", "also");
+            int count = 0;
+            foreach (unowned string key in object.get_members ()) {
+                if (key != "key" && key != "more") return 1;
+                count++;
+            }
+            GLib.List<weak Json.Node>? values = object.get_values ();
+            foreach (unowned Json.Node value in values) {
+                if (value.get_string () != "value" && value.get_string () != "also") return 2;
+                count++;
+            }
+            if (count != 4 || object.get_string_member ("key") != "value") return 3;
+            return new Json.Object ().get_members () == null ? 42 : 4;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "json-glib-1.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_list_results"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_json_boxed_ownership(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     valac = shutil.which("valac")
@@ -5481,6 +5512,7 @@ def main():
         test_regex_literals(directory, hosted)
         test_array_membership(directory, hosted)
         test_native_enum_constants(directory, hosted)
+        test_native_list_results(directory, hosted)
         test_json_boxed_ownership(directory, hosted)
         test_posix_bindings(directory, hosted)
         test_namespace_fields(directory, hosted)
