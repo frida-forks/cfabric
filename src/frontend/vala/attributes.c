@@ -70,6 +70,9 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
     } else if (cf_str_eq(key, CF_STR_LIT("array_length_pos"))) {
         attr->length_pos = position(p);
         attr->length_pos_set = true;
+    } else if (cf_str_eq(key, CF_STR_LIT("type"))) {
+        /* A C cast on a binding parameter does not change its machine ABI. */
+        vala_expect(p, V_TEXT, "quoted C ABI type");
     } else if (cf_str_eq(key, CF_STR_LIT("sentinel"))) {
         VToken sentinel = vala_peek(p);
         vala_expect(p, V_TEXT, "quoted variadic sentinel");

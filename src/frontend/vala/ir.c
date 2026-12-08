@@ -992,7 +992,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         }
         check_argument_mode(p, args[i], param);
         VExpr arg = convert_argument(p, &args[i], type);
-        if (param->owned_array || param->native_owned_class) {
+        if (param->owned_array || param->native_owned_value) {
             arg = vala_own(p, arg);
             args[i].owned_reference = false;
         }
@@ -1344,8 +1344,18 @@ static VExpr foreign_reference(VParser *p, VExpr value, bool retain) {
     bool boxed = !strcmp(symbol, "g_boxed_copy") || !strcmp(symbol, "g_boxed_free");
     uint8_t flags = (record->collection || record->error_type) ? V_BIND_GLIB :
                     record->gobject ? V_BIND_GOBJECT : 0;
-    VExpr result = boxed ? boxed_reference_call(p, record, symbol, result_type, address) :
-                           reference_call(p, symbol, result_type, address, flags);
+    VExpr result;
+    if (boxed) {
+        result = boxed_reference_call(p, record, symbol, result_type, address);
+    } else if (!retain && !strcmp(symbol, "g_string_free")) {
+        VType pointer = VP(TY_VOID);
+        VBinding free_string = {.path = symbol, .symbol = symbol, .result = pointer,
+                               .params = {pointer, VT(TY_BOOL)}, .count = 2, .flags = V_BIND_GLIB};
+        VExpr args[] = {vala_value(pointer, address), vala_value(VT(TY_BOOL), vala_int(p, 1))};
+        result = vala_call_binding(p, &free_string, args, 2);
+    } else {
+        result = reference_call(p, symbol, result_type, address, flags);
+    }
     if (copied) vala_assign(p, slot, result, true);
     vala_branch(p, OP_LABEL, V_NONE, done);
     return vala_value(value.type, copied ? vala_rvalue(p, slot).wire : address);

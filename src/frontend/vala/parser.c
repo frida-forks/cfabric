@@ -738,9 +738,9 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             if (native_delegate_ref) scope = V_CALLBACK_NOTIFIED;
             if (owned && type.array && (type.unowned || fn->async))
                 cf_die(vala_line(p), "Vala: invalid ownership for an array parameter");
-            bool native_owned_class = external && !fn->async && mode == V_IN && owned &&
-                                      vala_is_class(p, type) && !type.unowned;
-            if (owned && !type.array && !vala_is_delegate(type) && !native_delegate_ref && !native_owned_class)
+            bool native_owned_value = external && !fn->async && mode == V_IN && owned &&
+                                      (vala_is_class(p, type) || vala_owns_string(type)) && !type.unowned;
+            if (owned && !type.array && !vala_is_delegate(type) && !native_delegate_ref && !native_owned_value)
                 cf_die(vala_line(p), "Vala: unsupported explicit owned parameter");
             if (external && !delegate_target && !native_delegate_ref &&
                 (param_attr.delegate_target_pos_set || param_attr.destroy_notify_pos_set))
@@ -766,7 +766,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                 .length_first = length_first, .no_length = no_length,
                 .initializer = initializer, .default_null = default_null,
                 .callback_scope = scope, .native_delegate_ref = native_delegate_ref,
-                .owned_array = owned && type.array, .native_owned_class = native_owned_class,
+                .owned_array = owned && type.array, .native_owned_value = native_owned_value,
                 .native_terminated_array = native_terminated_array,
             };
             fn->count++;

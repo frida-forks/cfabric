@@ -439,6 +439,22 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     if (!vala_is_struct(p, type) && !vala_is_class(p, type))
         cf_die(vala_line(p), "Vala: member access requires a struct or class");
     uint16_t record = type.base - TY_STRUCT_BASE;
+    if (vala_kind(p) != '(' && p->unit->records[record].foreign &&
+        cf_str_eq(p->unit->records[record].c_name, CF_STR_LIT("GString"))) {
+        bool text = cf_str_eq(name, CF_STR_LIT("str"));
+        bool length = cf_str_eq(name, CF_STR_LIT("len"));
+        bool capacity = cf_str_eq(name, CF_STR_LIT("allocated_len"));
+        if (text || length || capacity) {
+            receiver = vala_rvalue(p, receiver);
+            VExpr field = {.type = text ? VT(V_STRING) : VT(cf_ptr_size() == 4 ? TY_U32 : TY_U64),
+                           .place = V_MEMORY, .wire = receiver.wire, .managed_string = text,
+                           .offset = text ? 0 : (int32_t)cf_ptr_size() * (capacity ? 2 : 1)};
+            VExpr value = vala_rvalue(p, field);
+            if (text && receiver.owned_reference) value = vala_own(p, value);
+            vala_discard(p, receiver);
+            return value;
+        }
+    }
     if (vala_is_error(p, type) && vala_kind(p) != '(')
         return vala_error_field(p, receiver, name);
     if (vala_is_error(p, type) && cf_str_eq(name, CF_STR_LIT("copy"))) {
