@@ -97,7 +97,7 @@ enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_SET, V_COL
 typedef struct {
     CfStr name, space, member_space, native_prefix;
     CfStr cprefix, ref_function, unref_function, ref_sink_function, dup_function, free_function;
-    CfStr c_header, c_class, c_name, c_namespace;
+    CfStr c_header, c_class, c_name, c_namespace, dbus_name;
     uint32_t first_field, field_count, size, align, dispatch_table, first_interface, type_test_table;
     int release_core;
     uint16_t parent, destructor, virtual_count, interface_count;
@@ -154,7 +154,7 @@ typedef struct {
     uint32_t params, body, body_end, captures, specialization, interface_table, accessor_field;
     uint32_t requires, ensures, first_guard, guard_count;
     uint32_t native_offset;
-    CfStr native_member, native_header, export_name, async_owner;
+    CfStr native_member, native_header, export_name, async_owner, dbus_name;
     const char *native_array_size;
     uint16_t record, core, virtual_slot, interface_implementation, interface_thunk;
     uint16_t constructor_target, accessor_origin, contract_core, dispatch_origin;
@@ -223,7 +223,7 @@ typedef struct {
 
 typedef struct {
     CfStr cname, cprefix, lower_case_cprefix, lower_case_csuffix, type_id, quark_function;
-    CfStr c_header, c_class, vfunc_name, finish_name;
+    CfStr c_header, c_class, vfunc_name, finish_name, dbus_name;
     CfStr ref_function, unref_function, ref_sink_function, dup_function, free_function;
     CfStr array_length_type;
     double length_pos, position, instance_pos, delegate_target_pos, destroy_notify_pos, error_pos;
@@ -738,6 +738,11 @@ void vala_raise(VParser *p, VExpr error);
 void vala_check_error_effect(VParser *p, VErrorSpec effect);
 bool vala_has_glib(void);
 VExpr vala_call_binding(VParser *p, const VBinding *binding, VExpr *args, uint8_t count);
+VExpr vala_dbus_proxy(VParser *p, VType type, VExpr *args, uint8_t count);
+VExpr vala_dbus_call(VParser *p, const VFunction *fn, VExpr receiver);
+VExpr vala_error_argument(VParser *p);
+void vala_check_call_error(VParser *p, uint16_t address, VExpr receiver, VExpr *args, uint8_t count,
+                           const VExpr *outputs, uint8_t output_count);
 VExpr vala_binding_address(VParser *p, const VBinding *binding);
 VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
                          VExpr *args, uint8_t count);

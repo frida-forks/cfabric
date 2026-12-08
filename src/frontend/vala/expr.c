@@ -1743,6 +1743,15 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     name[length] = '\0';
 
     CfStr scope = prefix.len ? vala_qualified_space(p, prefix) : prefix;
+    if (vala_kind(p) == '<' && (!strcmp(name, "Bus.get_proxy_sync") ||
+                                !strcmp(name, "GLib.Bus.get_proxy_sync"))) {
+        p->pos++;
+        VType type = vala_type(p, true);
+        vala_expect(p, '>', "'>' after D-Bus interface");
+        VExpr args[MAX_CALL_ARGS];
+        uint8_t count = arguments(p, args, 0);
+        return vala_dbus_proxy(p, type, args, count);
+    }
     VFunction *special = vala_specialize(p, scope, part);
     if (special) return invoke(p, special, vala_value(VT(TY_VOID), V_NONE));
 

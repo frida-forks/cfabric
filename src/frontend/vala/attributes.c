@@ -166,6 +166,15 @@ static void read_attribute(VParser *p, VAttributes *attr) {
         if (depth) cf_die(vala_line(p), "Vala: unterminated binding attribute");
         return;
     }
+    if (cf_str_eq(name, CF_STR_LIT("DBus"))) {
+        vala_expect(p, '(', "'(' after DBus");
+        if (!vala_take_word(p, CF_STR_LIT("name"))) cf_die(vala_line(p), "Vala: expected a D-Bus name");
+        vala_expect(p, '=', "'=' after D-Bus name");
+        attr->dbus_name = vala_peek(p).text;
+        vala_expect(p, V_TEXT, "quoted D-Bus name");
+        vala_expect(p, ')', "')' after D-Bus name");
+        return;
+    }
     bool modifies_receiver = cf_str_eq(name, CF_STR_LIT("ReturnsModifiedPointer"));
     bool destroys_receiver = cf_str_eq(name, CF_STR_LIT("DestroysInstance"));
     if (modifies_receiver || destroys_receiver) {

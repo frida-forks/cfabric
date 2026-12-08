@@ -666,14 +666,14 @@ static VExpr convert_argument(VParser *p, VExpr *argument, VType type) {
     return vala_convert(p, value, type, false);
 }
 
-static VExpr error_argument(VParser *p) {
+VExpr vala_error_argument(VParser *p) {
     VType pointer = {.base = TY_VOID, .stars = 2};
     uint16_t address = vala_stack(p, cf_ptr_size(), cf_ptr_size());
     vala_store_pointer(p, address, 0, vala_int(p, 0));
     return vala_value(pointer, address);
 }
 
-static void check_call_error(VParser *p, uint16_t address, VExpr receiver, VExpr *args, uint8_t count,
+void vala_check_call_error(VParser *p, uint16_t address, VExpr receiver, VExpr *args, uint8_t count,
                              const VExpr *outputs, uint8_t output_count) {
     VExpr error = vala_value(vala_error_type(p), vala_load_pointer(p, address, 0));
     error.owned_reference = true;
@@ -887,9 +887,9 @@ VExpr vala_call_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t count) {
     bool throws = delegate->error_count != 0;
     for (uint32_t i = 0; i < delegate->error_count; i++)
         vala_check_error_effect(p, p->unit->error_specs[delegate->errors + i]);
-    VExpr error = throws ? error_argument(p) : (VExpr){0};
+    VExpr error = throws ? vala_error_argument(p) : (VExpr){0};
     uint16_t wire = vala_invoke_delegate(p, callee, lowered, count, error);
-    if (throws) check_call_error(p, error.wire, callee, args, count, outputs, count);
+    if (throws) vala_check_call_error(p, error.wire, callee, args, count, outputs, count);
     for (uint8_t i = 0; i < count; i++)
         if (args[i].argument_mode == V_OUT) assign_output(p, args[i], outputs[i]);
     for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
@@ -947,6 +947,11 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
                            VExpr *args, uint8_t count, bool dispatch_body) {
     vala_require_runtime(p);
     if (function->entry) cf_die(vala_line(p), "Vala: cannot call the program entry point");
+    if (function->abstract && function->record != V_NO_RECORD &&
+        p->unit->records[function->record].dbus_name.len) {
+        if (count) cf_die(vala_line(p), "Vala: D-Bus method inputs are unsupported");
+        return vala_dbus_call(p, function, receiver);
+    }
     if (count < function->count) {
         VExpr borrowed[MAX_CALL_ARGS];
         for (uint8_t i = 0; i < count; i++) {
@@ -1112,7 +1117,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         cf_die(vala_line(p), "Vala: too many call arguments");
     uint16_t error_address = V_NONE;
     if (throws) {
-        VExpr error = error_argument(p);
+        VExpr error = vala_error_argument(p);
         error_address = error.wire;
         lowered[used++] = error;
     }
@@ -1168,7 +1173,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         if (param->mode == V_OUT) outputs[i] = delegate;
         else vala_assign(p, argument_storage(args[i], type), delegate, false);
     }
-    if (throws) check_call_error(p, error_address, receiver, args, count, outputs, function->count);
+    if (throws) vala_check_call_error(p, error_address, receiver, args, count, outputs, function->count);
     if (function->external) for (uint8_t i = 0; i < function->count; i++) {
         const VParam *param = &p->unit->params[function->params + i];
         if (!param->type.array || param->mode == V_IN) continue;

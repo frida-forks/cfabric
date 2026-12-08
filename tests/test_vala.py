@@ -3463,6 +3463,31 @@ def test_native_async_strv(directory, hosted):
     expect(run(executable), code=42)
 
 
+def test_dbus_proxy(directory, hosted):
+    source = fixture(directory, "dbus_proxy.vala", """
+        [DBus (name = "org.freedesktop.DBus")]
+        private interface TestBus : Object {
+            public abstract string[] list_names () throws GLib.Error;
+        }
+        int main () {
+            try {
+                var proxy = Bus.get_proxy_sync<TestBus> (BusType.SESSION,
+                    "org.freedesktop.DBus", "/org/freedesktop/DBus");
+                return (int) proxy.list_names ().length;
+            } catch (GLib.Error error) {
+                return 42;
+            }
+        }
+    """)
+    env = {**os.environ, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={directory}/missing-bus"}
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "dbus_proxy"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_async_progress(directory, hosted):
     data = fixture(directory, "copy-source", "sample text")
     destination = directory / "copy-destination"
@@ -6518,6 +6543,7 @@ def main():
         test_thread_pool(directory, hosted)
         test_async(directory, hosted)
         test_native_async_strv(directory, hosted)
+        test_dbus_proxy(directory, hosted)
         test_native_async_progress(directory, hosted)
         test_async_dispatch(directory, hosted)
         test_native_callbacks(directory, hosted)

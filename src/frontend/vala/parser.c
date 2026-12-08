@@ -749,7 +749,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                       .async = (mods & MOD_ASYNC) != 0,
                       .native_owned_string = p->binding_source && vala_owns_string(result),
                       .public_api = access == V_ACCESS_PUBLIC && !external,
-                      .export_name = attr.cname,
+                      .export_name = attr.cname, .dbus_name = attr.dbus_name,
                       .native_member = attr.vfunc_name.len ? attr.vfunc_name : name,
                       .native_header = attr.c_header};
     CType types[MAX_CALL_ARGS];
@@ -1743,6 +1743,8 @@ static void define_record_base(VParser *p, uint16_t id) {
         if (parent->compact != record->compact)
             cf_die(vala_line(p), "Vala: compact classes can only inherit from compact classes");
         if (parent->interface) {
+            if (parent->dbus_name.len)
+                cf_die(vala_line(p), "Vala: implementing D-Bus interfaces is unsupported");
             for (uint16_t i = 0; i < record->interface_count; i++)
                 if (p->unit->interfaces[record->first_interface + i].record == parent_id)
                     cf_die(vala_line(p), "Vala: duplicate interface '%.*s'", CF_STR_FMT(parent->name));
@@ -1792,6 +1794,8 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
         }
         return true;
     }
+    if (attr.dbus_name.len && !interface)
+        cf_die(vala_line(p), "Vala: D-Bus proxy names require an interface");
     bool foreign = (mods & MOD_EXTERN) || (p->binding_source && (class_type || interface));
     if (foreign && !attr.compact && !p->binding_source)
         cf_die(vala_line(p), "Vala: external classes require [Compact]");
@@ -1814,6 +1818,7 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
         .binding_source = p->binding_source, .declaration = p->pos, .enclosing = (uint16_t)(enclosing + 1),
         .c_header = attr.c_header.len ? attr.c_header : p->native_header,
         .c_class = attr.c_class, .c_name = attr.cname, .c_namespace = p->native_namespace,
+        .dbus_name = attr.dbus_name,
         .access = declared_access(mods, p->binding_source ? V_ACCESS_PUBLIC : V_ACCESS_INTERNAL),
         .is_class = class_type || interface, .compact = attr.compact, .opaque = attr.opaque,
         .interface = interface, .abstract = (mods & MOD_ABSTRACT) != 0, .sealed = (mods & MOD_SEALED) != 0,
