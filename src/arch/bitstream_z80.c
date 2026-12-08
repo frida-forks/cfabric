@@ -290,7 +290,7 @@ static void z80_emit_core(IPCore *core) {
         }
         case OP_AND_IMM:
             z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in0].next));
-            z80_ld_rr_nn(&s_b, Z80_RP_DE, (uint16_t)n->imm);
+            z80_ld_rr_nn(&s_b, Z80_RP_DE, (uint16_t)g_cf.consts[n->imm]);
             z80_ld_r_r(&s_b, Z80_R_A, Z80_R_L); z80_and_r(&s_b, Z80_R_E); z80_ld_r_r(&s_b, Z80_R_L, Z80_R_A);
             z80_ld_r_r(&s_b, Z80_R_A, Z80_R_H); z80_and_r(&s_b, Z80_R_D); z80_ld_r_r(&s_b, Z80_R_H, Z80_R_A);
             z80_store_hl_slot(dst_slot);

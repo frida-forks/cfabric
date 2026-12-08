@@ -54,10 +54,28 @@ static int cc_ok(uint8_t cc) {
     return 0;
 }
 
+static uint8_t vram[16384], vdp_regs[8], vdp_latch, vdp_flip;
+static uint16_t vdp_addr;
+
+static void vdp_out(uint8_t port, uint8_t val) {
+    if (port == 0x99) {
+        if (!vdp_flip) { vdp_latch = val; vdp_flip = 1; }
+        else {
+            vdp_flip = 0;
+            if ((val & 0xC0) == 0x80) vdp_regs[val & 7] = vdp_latch;
+            else vdp_addr = (uint16_t)(vdp_latch | ((val & 0x3F) << 8));
+        }
+    } else if (port == 0x98) {
+        vram[vdp_addr & 0x3FFF] = val;
+        vdp_addr++;
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
     int is_sna = (argc >= 3 && strcmp(argv[1], "--sna") == 0);
-    const char *path = is_sna ? argv[2] : argv[1];
+    int is_msx = (argc >= 3 && strcmp(argv[1], "--msx") == 0);
+    const char *path = (is_sna || is_msx) ? argv[2] : argv[1];
     FILE *f = fopen(path, "rb");
     if (!f) return 2;
     if (is_sna) {
@@ -68,6 +86,12 @@ int main(int argc, char **argv) {
         if (n != 49152) return 2;
         SP = (uint16_t)(hdr[23] | (hdr[24] << 8));
         PC = pop16();
+    } else if (is_msx) {
+        size_t n = fread(mem + 0x4000, 1, 16384, f);
+        fclose(f);
+        if (n == 0) return 2;
+        PC = rd16(0x4002);
+        SP = 0xF380;
     } else {
         size_t n = fread(mem + 0x0100, 1, 65536 - 0x0100, f);
         fclose(f);
@@ -147,8 +171,10 @@ int main(int argc, char **argv) {
             w8(r, v); set_sz(v); F = (F & ~FLAG_C) | c;
             continue;
         }
+        if (op == 0xF3) continue; /* DI */
         if (op == 0xED) {
             uint8_t ed = mem[PC++];
+            if (ed == 0x79) { vdp_out(C, A); continue; }
             if ((ed & 0xCF) == 0x42 || (ed & 0xCF) == 0x4A) {
                 uint8_t rp = (ed >> 4) & 3;
                 uint32_t rhs = (rp == 0) ? BC() : (rp == 1) ? DE() : (rp == 2) ? HL() : SP;
@@ -175,6 +201,10 @@ int main(int argc, char **argv) {
     if (is_sna && argc >= 4) {
         FILE *vf = fopen(argv[3], "wb");
         if (vf) { fwrite(mem + 0x4000, 1, 6912, vf); fclose(vf); }
+    }
+    if (is_msx && argc >= 4) {
+        FILE *vf = fopen(argv[3], "wb");
+        if (vf) { fwrite(vram, 1, 16384, vf); fclose(vf); }
     }
     printf("HL=%u\n", (unsigned)HL());
     return 0;
