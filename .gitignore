@@ -1,3 +1,4 @@
+a.out
 build/
 build_x64/
 # PGO profile lives outside build/ so `make clean` between the two pgo

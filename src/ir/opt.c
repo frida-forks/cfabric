@@ -3885,34 +3885,22 @@ static void brs_branch(BrSinkCtx *ctx, uint8_t brop, uint16_t w, uint32_t target
         ctx->changed = true;
         inl_emit(&ctx->out_cnt, OP_BR_CMP, 0,
                  (eff == OP_BRZ) ? invert_cc(cn->aux) : cn->aux,
-                 cn->in0, cn->in1, WIRE_NONE, 0);
+                 cn->in0, cn->in1, WIRE_NONE, (int32_t)target);
         return;
     }
     if (cn->op == OP_CMP_IMM && cn->imm >= 0 && cn->imm <= 61440) {
         ctx->changed = true;
-        Node nd;
-        memset(&nd, 0, sizeof(nd));
-        nd.op = OP_BR_CMP_IMM;
-        nd.aux = (eff == OP_BRZ) ? invert_cc(cn->aux) : cn->aux;
-        nd.in0 = cn->in0;
-        nd.imm = (int32_t)target;
-        nd.next = (uint16_t)cn->imm;
-        nd.reg = REG_NONE;
-        s_inl_buf[ctx->out_cnt++] = nd;
+        uint16_t branch = inl_emit(&ctx->out_cnt, OP_BR_CMP_IMM, 0,
+                                   (eff == OP_BRZ) ? invert_cc(cn->aux) : cn->aux,
+                                   cn->in0, WIRE_NONE, WIRE_NONE, (int32_t)target);
+        s_inl_buf[branch].next = (uint16_t)cn->imm;
         return;
     }
     if (cn->op == OP_FCMP) {
         ctx->changed = true;
-        Node nd;
-        memset(&nd, 0, sizeof(nd));
-        nd.op = OP_BR_FCMP;
-        nd.aux = (eff == OP_BRZ) ? invert_cc(cn->aux) : cn->aux;
-        nd.flags = (cn->flags & FLAG_F32);
-        nd.in0 = cn->in0;
-        nd.in1 = cn->in1;
-        nd.imm = (int32_t)target;
-        nd.reg = REG_NONE;
-        s_inl_buf[ctx->out_cnt++] = nd;
+        inl_emit(&ctx->out_cnt, OP_BR_FCMP, cn->flags & FLAG_F32,
+                 (eff == OP_BRZ) ? invert_cc(cn->aux) : cn->aux,
+                 cn->in0, cn->in1, WIRE_NONE, (int32_t)target);
         return;
     }
     if (cw != w) ctx->changed = true;

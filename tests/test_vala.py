@@ -5664,9 +5664,7 @@ def test_native_weakref(directory, hosted):
         int main () {
             Observed? object = new Observed ();
             Probe probe = observe (object);
-            GLib.Object? observed = probe ();
-            if (observed != object) return 1;
-            observed = null;
+            if (probe () != object) return 1;
             object = null;
             return probe () == null ? 42 : 2;
         }
