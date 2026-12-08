@@ -5894,6 +5894,41 @@ def test_native_floating_variants(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_native_gtk_records(directory, hosted):
+    if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gtk4").returncode:
+        return
+    source = fixture(directory, "native_gtk_records.vala", """
+        int alias_width (Gdk.Rectangle? rectangle) { return rectangle.width; }
+        int main () {
+            var color = Gdk.RGBA ();
+            if (!color.parse ("#ff0000") || color.red != 1.0f || color.green != 0.0f || color.alpha != 1.0f)
+                return 1;
+            var rect = Graphene.Rect ();
+            rect.origin.x = 2.0f;
+            rect.origin.y = 3.0f;
+            rect.size.width = 4.0f;
+            rect.size.height = 5.0f;
+            var point = Graphene.Point () { x = 4.0f, y = 6.0f };
+            if (!rect.contains_point (point) || rect.size.height != 5.0f) return 2;
+            var buffer = new Gtk.TextBuffer (null);
+            buffer.text = "abc";
+            Gtk.TextIter first, last;
+            buffer.get_bounds (out first, out last);
+            if (!first.forward_char ()) return 3;
+            if (buffer.get_text (first, last, false) != "bc") return 4;
+            Gdk.Rectangle box = {1, 2, 4, 8};
+            if (!box.contains_point (2, 3)) return 5;
+            return alias_width ({1, 2, 42, 8});
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gtk4")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_gtk_records"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_native_gtk_properties(directory, hosted):
     if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gtk4").returncode:
         return
@@ -6607,6 +6642,7 @@ def main():
         test_native_gvalue(directory, hosted)
         test_native_property_binding(directory, hosted)
         test_native_gtk_properties(directory, hosted)
+        test_native_gtk_records(directory, hosted)
         test_get_native_object_class(directory, hosted)
         test_param_spec_fields(directory, hosted)
         test_native_properties(directory, hosted)

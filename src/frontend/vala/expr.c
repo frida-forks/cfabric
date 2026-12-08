@@ -2739,8 +2739,31 @@ uint16_t vala_equal(VParser *p, VExpr a, VExpr b) {
     return binary(p, V_EQ, a, b).wire;
 }
 
+static VExpr positional_struct(VParser *p, VType type) {
+    uint16_t id = type.base - TY_STRUCT_BASE;
+    const VRecord *record = &p->unit->records[id];
+    VExpr value = vala_construct(p, id, NULL, NULL, 0);
+    VTemporary temporary;
+    track_temporary(p, &temporary, &value);
+    vala_expect(p, '{', "'{' in struct initializer");
+    for (uint32_t i = 0; i < record->field_count && vala_kind(p) != '}'; i++) {
+        const VField *field = &p->unit->fields[record->first_field + i];
+        if (!field->storage || field->static_member) continue;
+        VExpr target = vala_member(p, field, value.wire);
+        vala_assign(p, target, vala_expected_expr(p, field->type), false);
+        if (!vala_take(p, ',')) break;
+    }
+    vala_expect(p, '}', "'}' after struct initializer");
+    p->temporaries = temporary.parent;
+    return value;
+}
+
 VExpr vala_expected_expr(VParser *p, VType type) {
-    if (type.array && vala_kind(p) == '{') return vala_array_initializer(p, type, NULL);
+    if (vala_kind(p) == '{') {
+        if (type.array) return vala_array_initializer(p, type, NULL);
+        VType value = type.boxed_value ? vala_box_contents(type) : type;
+        if (vala_is_struct(p, value)) return positional_struct(p, value);
+    }
     VType saved = p->expected;
     p->expected = type;
     VExpr value = vala_expr(p);
