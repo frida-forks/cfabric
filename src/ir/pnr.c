@@ -343,6 +343,12 @@ static inline void pnr_note_use(uint16_t wire, uint32_t user) {
     s_last_use[wire] = user;
 }
 
+static inline void pnr_note_loop_use(uint16_t wire, uint32_t start,
+                                     uint32_t header, uint32_t back_edge) {
+    if (wire != WIRE_NONE && wire >= start && wire < header && s_last_use[wire] < back_edge)
+        s_last_use[wire] = back_edge;
+}
+
 static void pnr_one_core(IPCore *core, int target_arch) {
     uint32_t start    = core->start_node;
     uint32_t end      = core->end_node;
@@ -402,7 +408,7 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         s_call_pref[i] = call_cnt;
     }
 
-    /* Scan back-edge loops in hot body [start .. main_end) for loop depth & call-loop marking */
+    /* Mark hot loops and keep live-in wires available on each iteration. */
     for (uint32_t i = start; i < main_end; i++) {
         Node *n = &g_cf.nodes[i];
         if (!(n->flags & FLAG_DEAD) && is_branch_op(n->op)) {
@@ -413,6 +419,11 @@ static void pnr_one_core(IPCore *core, int target_arch) {
                 for (uint32_t k = target; k <= i; k++) {
                     if (s_loop_depth[k] < 6) s_loop_depth[k]++;
                     if (loop_has_call) s_in_call_loop[k] = 1;
+                    Node *body = &g_cf.nodes[k];
+                    if (body->flags & FLAG_DEAD) continue;
+                    pnr_note_loop_use(body->in0, start, target, i);
+                    pnr_note_loop_use(body->in1, start, target, i);
+                    pnr_note_loop_use(body->in2, start, target, i);
                 }
             }
         }

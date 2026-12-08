@@ -2291,6 +2291,39 @@ def test_utf8_character_iteration(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_utf8_struct_append(directory, hosted):
+    source = fixture(directory, "utf8_struct_append.vala", """
+        public struct Tile {
+            public string text;
+            public string? link;
+            public int width;
+        }
+        public class TileRow : GLib.Object {
+            internal Tile[] tiles = {};
+            private int unused = 10;
+            public void append (string text) {
+                string valid = text.make_valid ();
+                int index = 0;
+                unichar c;
+                while (valid.get_next_char (ref index, out c)) {
+                    tiles += Tile () { text = c.to_string (), width = 1 };
+                }
+            }
+        }
+        int main () {
+            var row = new TileRow ();
+            row.append ("welcome");
+            return row.tiles.length == 7 && row.tiles[6].text == "e" ? 42 : 1;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "utf8_struct_append"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_utf8_character_offsets(directory, hosted):
     source = fixture(directory, "utf8_character_offsets.vala", """
         int main () {
@@ -6177,6 +6210,7 @@ def main():
         test_character_methods(directory, hosted)
         test_utf8_character_iteration(directory, hosted)
         test_utf8_character_offsets(directory, hosted)
+        test_utf8_struct_append(directory, hosted)
         test_string_membership(directory, hosted)
         test_native_list_results(directory, hosted)
         test_json_boxed_ownership(directory, hosted)
