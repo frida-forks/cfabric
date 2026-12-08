@@ -161,7 +161,10 @@ VExpr vala_constant_ref(VParser *p, VConstantDecl *decl) {
                decl->private ? "private" : "protected");
     if (decl->native_enum.len) return native_enum_value(p, decl);
     if (decl->native_header.len) {
-        decl->value.bits = vala_native_constant(p, decl->native_header, decl->c_name);
+        decl->value.string_literal = vala_types_equal(decl->value.type, VT(V_STRING));
+        decl->value.bits = decl->value.string_literal ?
+            vala_native_string_constant(p, decl->native_header, decl->c_name) :
+            vala_native_constant(p, decl->native_header, decl->c_name);
         decl->native_header = (CfStr){0};
     }
     vala_evaluate_constant(p, decl);

@@ -683,6 +683,7 @@ int vala_extern(VParser *p, const char *name, CType result, const CType *types,
 const VBinding *vala_binding(CfStr path, bool posix);
 bool vala_posix_constant(CfStr name, int64_t *value);
 int64_t vala_native_constant(VParser *p, CfStr header, CfStr name);
+uint32_t vala_native_string_constant(VParser *p, CfStr header, CfStr name);
 const VBinding *vala_method_binding(VType receiver, CfStr name);
 void vala_import_error(VParser *p);
 void vala_error_domain(VParser *p, VRecord *record, VAttributes attr);

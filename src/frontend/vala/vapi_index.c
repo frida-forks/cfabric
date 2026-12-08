@@ -122,7 +122,7 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
             decl.name = tokens[pos + 1].text;
             decl.usable = false;
         }
-        else if (index->posix && parent >= 0 && index->items[parent].kind == B_NAMESPACE &&
+        else if (parent >= 0 && index->items[parent].kind == B_NAMESPACE &&
                  vala_word(tokens[pos], CF_STR_LIT("const")))
             decl.kind = B_CONSTANT;
         if (decl.kind >= B_NAMESPACE && decl.kind <= B_ERROR) {
@@ -195,11 +195,14 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         }
         if (decl.kind == B_CONSTANT) {
             uint16_t base = vala_builtin_type(tokens[decl.signature + 1].text, CF_STR_LIT("Posix"));
-            int64_t value;
             decl.name = tokens[decl.signature + 2].text;
-            decl.usable &= base >= TY_BOOL && base <= TY_U64 &&
-                           tokens[decl.signature + 2].kind == V_ID &&
-                           !vala_posix_constant(decl.name, &value);
+            decl.usable &= tokens[decl.signature + 2].kind == V_ID;
+            if (index->posix) {
+                int64_t value;
+                decl.usable &= base >= TY_BOOL && base <= TY_U64 && !vala_posix_constant(decl.name, &value);
+            } else {
+                decl.usable &= base == V_STRING && tokens[decl.signature + 3].kind == ';';
+            }
         }
         if (pos == decl.first) cf_die(tokens[pos].line, "Vala: expected a binding declaration");
         if (tokens[pos].kind == ';') pos++;

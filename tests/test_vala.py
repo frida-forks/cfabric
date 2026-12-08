@@ -1964,6 +1964,22 @@ def test_array_membership(directory, hosted):
     assert "membership requires an array or string on the right" in invalid.stderr
 
 
+def test_native_string_constants(directory, hosted):
+    source = fixture(directory, "native_string_constants.vala", """
+        const string COMBINED = GLib.FileAttribute.STANDARD_SIZE + "," + FileAttribute.STANDARD_NAME;
+        int main () {
+            if (COMBINED != "standard::size,standard::name") return 1;
+            return GLib.FileAttribute.STANDARD_SIZE == "standard::size" ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_string_constants"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_native_enum_constants(directory, hosted):
     fixture(directory, "plain-enum.h", """
         enum { AUDIT_MODE_FIRST = -7, AUDIT_CUSTOM = 42, AUDIT_BITS_HIGH = (1u << 31) };
@@ -5551,6 +5567,7 @@ def main():
         test_source_semantics(directory, hosted)
         test_regex_literals(directory, hosted)
         test_array_membership(directory, hosted)
+        test_native_string_constants(directory, hosted)
         test_native_enum_constants(directory, hosted)
         test_string_membership(directory, hosted)
         test_native_list_results(directory, hosted)

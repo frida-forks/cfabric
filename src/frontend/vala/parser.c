@@ -971,10 +971,12 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
 }
 
 static void declare_constant(VParser *p, uint16_t mods, VAttributes attr) {
-    bool native = p->binding_source && cf_str_eq(p->space, CF_STR_LIT("Posix"));
+    VType type = vala_type(p, true);
+    bool text = vala_types_equal(type, VT(V_STRING));
+    bool native = p->binding_source && (text || cf_str_eq(p->space, CF_STR_LIT("Posix")));
     if (!native && ((mods & MOD_EXTERN) || attr.cname.len))
         cf_die(vala_line(p), "Vala: external constants are unsupported");
-    VType type = vala_type(p, true);
+    CfStr header = attr.c_header.len ? attr.c_header : p->native_header;
     CfStr name = vala_name(p);
     if (vala_find_constant(p, p->space, p->record, name))
         cf_die(vala_line(p), "Vala: duplicate constant '%.*s'", CF_STR_FMT(name));
@@ -982,10 +984,10 @@ static void declare_constant(VParser *p, uint16_t mods, VAttributes attr) {
     if (vala_take(p, '=')) {
         initializer = p->pos;
         skip_initializer(p, ';');
-    } else if (!native || !attr.c_header.len) {
+    } else if (!native || !header.len) {
         cf_die(vala_line(p), "Vala: expected '=' in constant declaration");
-    } else if (!vala_types_equal(type, VT(TY_BOOL)) && (!vala_is_numeric(type) || vala_flags(type))) {
-        cf_die(vala_line(p), "Vala: native constants require an integer type");
+    } else if (!text && !vala_types_equal(type, VT(TY_BOOL)) && (!vala_is_numeric(type) || vala_flags(type))) {
+        cf_die(vala_line(p), "Vala: native constants require a string or integer type");
     }
     vala_expect(p, ';', "';' after constant declaration");
     VUnit *u = p->unit;
@@ -994,7 +996,7 @@ static void declare_constant(VParser *p, uint16_t mods, VAttributes attr) {
     u->constants[u->constant_count++] = (VConstantDecl){
         .name = name, .space = p->space, .record = p->record, .initializer = initializer,
         .c_name = attr.cname.len ? attr.cname : name,
-        .native_header = initializer ? (CfStr){0} : attr.c_header,
+        .native_header = initializer ? (CfStr){0} : header,
         .value.type = type, .private = p->record != V_NO_RECORD && !(mods & (MOD_PUBLIC | MOD_INTERNAL | MOD_PROTECTED)),
         .protected = (mods & MOD_PROTECTED) != 0,
     };

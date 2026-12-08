@@ -226,6 +226,34 @@ int64_t vala_native_constant(VParser *p, CfStr header, CfStr name) {
     return probe.value;
 }
 
+static bool write_string_constant(FILE *file, void *data) {
+    const ConstantProbe *probe = data;
+    if (!identifier(probe->name) || !headers(file, probe->header) ||
+        fputs("const char cfabric_vala_probe[] = \"", file) == EOF) return false;
+    for (size_t i = 0; i < sizeof(marker); i++)
+        if (fprintf(file, "\\%03o", (unsigned)marker[i]) < 0) return false;
+    return fprintf(file, "\" %.*s;\n", CF_STR_FMT(probe->name)) >= 0;
+}
+
+static bool read_string_constant(FILE *file, void *data) {
+    ConstantProbe *probe = data;
+    char *text = NULL;
+    size_t capacity = 0;
+    ssize_t length = getdelim(&text, &capacity, 0, file);
+    bool complete = length > 0 && !text[length - 1];
+    if (complete) probe->value = cf_store_literal(text, (size_t)length);
+    free(text);
+    return complete;
+}
+
+uint32_t vala_native_string_constant(VParser *p, CfStr header, CfStr name) {
+    ConstantProbe probe = {.header = header, .name = name};
+    if (!run_probe(&probe, write_string_constant, read_string_constant))
+        cf_die(vala_line(p), "Vala: cannot resolve native string constant '%.*s' from '%.*s'",
+               CF_STR_FMT(name), CF_STR_FMT(header));
+    return (uint32_t)probe.value;
+}
+
 uint32_t vala_native_slot(VParser *p, const VFunction *function) {
     VFunction *method = &p->unit->functions[function - p->unit->functions];
     if (!method->native_offset) {
