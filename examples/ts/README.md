@@ -18,7 +18,9 @@ including for inline source. Use `--lang=microjs` for the legacy translator.
 `make FRONTENDS=ts` builds the frontend independently.
 
 Use the built-in `console.log("text");` at the top level or inside a function.
-It prints one quoted string literal followed by a newline.
+It prints a quoted string literal followed by a newline. To append a number,
+use `console.log("Result = " + result);` or parenthesize a sum as in
+`console.log("Result = " + (a + b));`.
 
 Functions have explicit parameter and return types and accept up to eight parameters.
 `number` uses binary64 floating point, `boolean` uses `true` and `false`, and
@@ -45,12 +47,12 @@ through the in-process linker or build an executable on a hosted ARM64 target.
 ```sh
 ./cfabric --profile=posix --link examples/ts/native.ts examples/ts/native/math.c \
   examples/ts/native/math.fab examples/ts/native/math.vala
-echo $?  # 42
+echo $?  # 0
 
 ./cfabric --profile=posix -o ./native-demo examples/ts/native.ts examples/ts/native/math.c \
   examples/ts/native/math.fab examples/ts/native/math.vala
 ./native-demo
-echo $?  # 42
+echo $?  # 0
 ```
 
 The TypeScript module spec follows React Native's pattern of an exported interface

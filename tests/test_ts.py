@@ -39,10 +39,11 @@ def test_cli():
         run("--lang=typescript", "-e", "function main(): void { return noop(); }\n"
             "function noop(): void {}", no_opt=no_opt)
         run("--lang=ts", "-e", r'''
-            console.log('before');
+            console.log('before: 100% ' + increment((1 + 2)));
             function main(): void { console.log("brace } and \"quote\""); }
             console.log("after\tdeclaration");
-        ''', stdout='before\nafter\tdeclaration\nbrace } and "quote"\n', no_opt=no_opt)
+            function increment(a: number): number { return a + 0.25; }
+        ''', stdout='before: 100% 3.25\nafter\tdeclaration\nbrace } and "quote"\n', no_opt=no_opt)
 
     for source, error in (
         ("function main(a: number): number { return a; }", "main must have no parameters"),
@@ -56,6 +57,7 @@ def test_cli():
         ("function main(): number {\n/* never closed", "line 2: TypeScript: unterminated"),
         ('console.warn("oops");', "console supports only log()"),
         ('console.log("unterminated);', "unterminated string literal"),
+        ('console.log("value: " + true);', "expected number, got boolean"),
     ):
         run("--lang=ts", "-e", source, expected=1, error=error)
 
@@ -105,14 +107,14 @@ def test_mixed_link():
             return  # The example uses frontends excluded from a minimal build.
         assert probe.returncode == 0, probe
     examples = ROOT / "examples" / "ts"
-    inputs = [examples / "native.ts", *(examples / "native" / f"math.{ext}" for ext in ("c", "fab", "vala"))]
-    text = "C, Fab, and Vala are linked into this program.\n"
-    run("--profile=posix", "--link", *inputs, expected=42, stdout=text)
+    inputs = [*(examples / "native" / f"math.{ext}" for ext in ("c", "fab", "vala")), examples / "native.ts"]
+    text = "C, Fab, and Vala are linked into this program.\nResult = 42\n"
+    run("--link", "--profile=posix", *inputs, stdout=text)
     if platform.machine().lower() in ("arm64", "aarch64") and sys.platform in ("darwin", "linux"):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "native-demo"
             run("--profile=posix", "--jobs=2", "-o", output, *inputs)
-            run(program=output, expected=42, stdout=text)
+            run(program=output, stdout=text)
 
 
 def test_library():
