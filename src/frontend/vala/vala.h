@@ -119,7 +119,7 @@ typedef struct {
     uint8_t enum_kind, access;
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
     bool abstract, sealed, interface, dispatch_ready, resolving_dispatch, gobject, fundamental, binding_source;
-    bool floating, error_type, managed_fields, no_type_id;
+    bool floating, error_type, managed_fields, no_type_id, native_gvalue;
     bool thread_pool, thread_pool_members;
 } VRecord;
 
@@ -657,6 +657,10 @@ void vala_async_pause(VParser *p);
 VType vala_async_callback_type(VParser *p);
 void vala_emit_async_callback(VParser *p);
 bool vala_param_spec_field(VParser *p, VExpr receiver, CfStr name, VExpr *out);
+void vala_define_gvalue(VParser *p, VRecord *record);
+VExpr vala_construct_gvalue(VParser *p, VType type, VExpr *args, uint8_t count);
+void vala_copy_gvalue(VParser *p, uint16_t destination, uint16_t source, bool initialize);
+void vala_clear_gvalue(VParser *p, uint16_t value);
 VExpr vala_new_gobject(VParser *p, VType type);
 VExpr vala_new_gobject_with(VParser *p, VType type, uint16_t gtype, VObjectArgument *properties, uint8_t count);
 VExpr vala_new_fundamental(VParser *p, VType type);

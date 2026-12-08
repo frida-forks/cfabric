@@ -120,7 +120,9 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         else if (vala_word(tokens[pos], CF_STR_LIT("struct"))) {
             decl.kind = B_STRUCT;
             decl.name = tokens[pos + 1].text;
-            decl.usable = false;
+            decl.usable = !index->posix && parent >= 0 &&
+                cf_str_eq(index->items[parent].name, CF_STR_LIT("GLib")) &&
+                cf_str_eq(decl.name, CF_STR_LIT("Value"));
         }
         else if (parent >= 0 && index->items[parent].kind == B_NAMESPACE &&
                  vala_word(tokens[pos], CF_STR_LIT("const")))
@@ -266,8 +268,14 @@ static bool supported_signature(const BindingDeclaration *decl, const VToken *to
                                 const Demand *references, const Demand *structures) {
     for (uint32_t i = decl->signature; i < decl->end; i++) {
         if (tokens[i].kind == V_ID && demanded(structures, tokens[i].text, DEMAND_TYPE) &&
-            !demanded(references, tokens[i].text, DEMAND_TYPE))
-            return false;
+            !demanded(references, tokens[i].text, DEMAND_TYPE)) {
+            bool gvalue_property = i > decl->parameters && i >= decl->signature + 2 &&
+                vala_word(tokens[i], CF_STR_LIT("Value")) && tokens[i - 1].kind == '.' &&
+                vala_word(tokens[i - 2], CF_STR_LIT("GLib")) &&
+                (cf_str_eq(decl->name, CF_STR_LIT("get_property")) ||
+                 cf_str_eq(decl->name, CF_STR_LIT("set_property")));
+            if (!gvalue_property) return false;
+        }
         if (decl->kind == B_PROPERTY || !vala_word(tokens[i], CF_STR_LIT("owned"))) continue;
         uint32_t type = i + 1;
         while (type + 2 < decl->end && tokens[type + 1].kind == '.') type += 2;

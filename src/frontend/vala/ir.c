@@ -1823,6 +1823,7 @@ VExpr vala_construct(VParser *p, uint16_t record_id, const VFunction *constructo
     if (record->interface) cf_die(vala_line(p), "Vala: cannot instantiate an interface");
     if (record->abstract) cf_die(vala_line(p), "Vala: cannot instantiate an abstract class");
     VType type = VT(TY_STRUCT_BASE + record_id);
+    if (record->native_gvalue) return vala_construct_gvalue(p, type, args, count);
     VExpr value = vala_value(type, V_NONE);
     if (record->foreign) {
         if (!constructor && record->gobject && !count && record->parent == V_NO_RECORD)
@@ -1985,7 +1986,10 @@ static bool emit_struct_helpers(VParser *p, uint16_t id) {
         uint16_t destination = vala_read_parameter(p, VP(TY_VOID));
         if (i < 2) {
             uint16_t source = vala_read_parameter(p, VP(TY_VOID));
-            copy_record_fields(p, record, destination, source, i != 0);
+            if (record->native_gvalue) vala_copy_gvalue(p, destination, source, i != 0);
+            else copy_record_fields(p, record, destination, source, i != 0);
+        } else if (record->native_gvalue) {
+            vala_clear_gvalue(p, destination);
         } else {
             vala_cleanup_fields(p, id, destination);
         }

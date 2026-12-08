@@ -5102,6 +5102,36 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_native_gvalue(directory, hosted):
+    source = fixture(directory, "native_gvalue.vala", """
+        public class Named : GLib.Object {
+            public string label { get; set; }
+        }
+        int main () {
+            var original = new Named ();
+            original.label = "before";
+            var value = GLib.Value (typeof (string));
+            original.get_property ("label", ref value);
+            GLib.Value snapshot = value;
+            original.label = "after";
+            original.get_property ("label", ref value);
+            var copy = new Named ();
+            copy.set_property ("label", snapshot);
+            if (copy.label != "before") return 1;
+            snapshot = value;
+            snapshot = snapshot;
+            copy.set_property ("label", snapshot);
+            return copy.label == "after" ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_gvalue"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_param_spec_fields(directory, hosted):
     source = fixture(directory, "param_spec_fields.vala", """
         int main () {
@@ -5628,6 +5658,7 @@ def main():
         test_array_references(directory, hosted)
         test_numeric_ordering(directory, hosted)
         test_scalar_strings(directory, hosted)
+        test_native_gvalue(directory, hosted)
         test_param_spec_fields(directory, hosted)
         test_native_properties(directory, hosted)
         test_byte_array_string_cast(directory, hosted)

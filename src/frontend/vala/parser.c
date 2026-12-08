@@ -763,7 +763,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                     cf_die(vala_line(p), "Vala: unsupported ref or out parameter type");
                 type.stars++;
             }
-            if (external && vala_is_struct(p, type))
+            if (external && vala_is_struct(p, type) && !p->unit->records[type.base - TY_STRUCT_BASE].native_gvalue)
                 cf_die(vala_line(p), "Vala: use pointer types for aggregate extern parameters");
             if (external && type.array) {
                 VType element = vala_array_element(type);
@@ -1726,6 +1726,7 @@ static void define_record(VParser *p, uint16_t id) {
     p->pos = record->members;
     record->first_field = (uint32_t)p->unit->field_count;
     if (record->enum_kind || record->error_type) declare_enum_members(p, record);
+    else if (record->native_gvalue) skip_block(p);
     else record_members(p, record, false);
     p->record = enclosing;
 }
@@ -1786,9 +1787,14 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
     };
     if (attr.lower_case_cprefix.len && !enum_type) record->cprefix = attr.lower_case_cprefix;
     if (error_type) vala_error_domain(p, record, attr);
-    if (p->binding_source) vala_binding_record(p, record, attr);
+    if (p->binding_source) {
+        vala_binding_record(p, record, attr);
+        if (!record->is_class && !record->enum_kind && !record->error_type &&
+            cf_str_eq(p->space, CF_STR_LIT("GLib")) && cf_str_eq(name, CF_STR_LIT("Value")))
+            vala_define_gvalue(p, record);
+    }
     skip_record_header(p);
-    if (enum_type || error_type) {
+    if (enum_type || error_type || record->native_gvalue) {
         skip_block(p);
     } else {
         p->record = id;

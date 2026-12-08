@@ -757,6 +757,49 @@ static uint32_t gvalue_data_offset(VParser *p) {
     return (cf_ptr_size() + align - 1) & ~(align - 1);
 }
 
+void vala_define_gvalue(VParser *p, VRecord *record) {
+    record->native_gvalue = record->managed_fields = record->defined = true;
+    record->size = gvalue_data_offset(p) + 16;
+    record->align = vala_align(p, VT(TY_I64));
+}
+
+VExpr vala_construct_gvalue(VParser *p, VType type, VExpr *args, uint8_t count) {
+    if (count != 1 || args[0].argument_mode != V_IN)
+        cf_die(vala_line(p), "Vala: GLib.Value requires one GType argument");
+    VExpr actual = vala_convert(p, args[0], vala_gtype(), false);
+    uint32_t size = vala_size(p, type), align = vala_align(p, type);
+    uint16_t address = vala_stack(p, size, align);
+    vala_copy(p, address, V_NONE, size, align);
+    native(p, "g_value_init", VP(TY_VOID), (VExpr[]){pointer(address), actual}, 2);
+    VExpr value = vala_value(type, address);
+    value.temporary_record = value.owned_reference = true;
+    return value;
+}
+
+void vala_clear_gvalue(VParser *p, uint16_t value) {
+    uint32_t done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, vala_load_pointer(p, value, 0), done);
+    native(p, "g_value_unset", VT(TY_VOID), (VExpr[]){pointer(value)}, 1);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+}
+
+void vala_copy_gvalue(VParser *p, uint16_t destination, uint16_t source, bool initialize) {
+    uint32_t done = cf_new_label(vala_line(p));
+    if (initialize) {
+        vala_copy(p, destination, V_NONE, gvalue_data_offset(p) + 16, vala_align(p, VT(TY_I64)));
+    } else {
+        uint16_t same = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, destination, source, V_NONE, 0);
+        vala_branch(p, OP_BRNZ, same, done);
+        vala_clear_gvalue(p, destination);
+    }
+    uint16_t type = vala_load_pointer(p, source, 0);
+    vala_branch(p, OP_BRZ, type, done);
+    VExpr target = pointer(destination);
+    native(p, "g_value_init", VP(TY_VOID), (VExpr[]){target, vala_value(vala_gtype(), type)}, 2);
+    native(p, "g_value_copy", VT(TY_VOID), (VExpr[]){pointer(source), target}, 2);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+}
+
 static void emit_value_callback(VParser *p, unsigned kind) {
     IPCore *core = begin_helper(p, p->unit->fundamental_value_cores[kind]);
     uint16_t value = vala_read_parameter(p, VP(TY_VOID));
