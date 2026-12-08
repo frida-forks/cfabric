@@ -112,7 +112,7 @@ typedef struct {
     uint16_t static_construct_block, static_init_core;
     uint16_t class_construct_block, base_init;
     uint32_t class_private_size;
-    uint16_t struct_copy[2], struct_clear;
+    uint16_t struct_copy[2], struct_clear, collection_destroy;
     uint32_t static_once;
     VType key_type, element_type;
     enum VCollection collection;

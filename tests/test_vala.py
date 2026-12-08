@@ -1118,6 +1118,21 @@ int main () {
 }
 """
 
+GLIB_COMPACT_COLLECTIONS = r"""
+int main () {
+    var array = new GLib.GenericArray<GLib.Source?> ();
+    {
+        GLib.Source original = new GLib.IdleSource ();
+        original.set_priority (42);
+        array.add (null);
+        array.add (original);
+    }
+    GLib.Source saved = array[1];
+    array.remove_range (0, 2);
+    return saved.get_priority ();
+}
+"""
+
 GEE_OBJECT_COLLECTIONS = r"""
 class CollectionItem : GLib.Object {
     public static int released;
@@ -5303,6 +5318,12 @@ def main():
             sequences = fixture(directory, "sequences.vala", GLIB_SEQUENCES)
             expect(run(CFABRIC, sequences, env=env), "left right 5 1 queued\n")
             object_collections = fixture(directory, "object_collections.vala", GLIB_OBJECT_COLLECTIONS)
+            compact_collections = fixture(directory, "compact_collections.vala", GLIB_COMPACT_COLLECTIONS)
+            expect(run(CFABRIC, "--pkg", "glib-2.0", compact_collections), code=42)
+            if hosted:
+                executable = directory / "compact_collections"
+                expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, compact_collections))
+                expect(run(executable), code=42)
             expect(run(CFABRIC, object_collections, env=env), code=42)
             expect(run(*posix_cli, "--pkg", "glib-2.0", sequences, env=env), "left right 5 1 queued\n")
             expect(run(CFABRIC, "--profile=gobject", formatting, env=env), formatted_output)

@@ -4,16 +4,20 @@
 #define PTR {.base = TY_VOID, .stars = 1}
 #define TYPE(t) {.base = (t)}
 
-static bool supported_element(VParser *p, VType type) {
-    return !type.array && !type.unowned && !type.boxed_value &&
-           (type.stars || (type.base >= TY_BOOL && type.base <= TY_U32) || type.base == V_STRING ||
-            (vala_is_class(p, type) && !vala_is_compact(p, type)));
+static bool supported_element(VParser *p, VType type, bool gee) {
+    if (type.array || type.unowned || type.boxed_value) return false;
+    if (type.stars || (type.base >= TY_BOOL && type.base <= TY_U32) || type.base == V_STRING) return true;
+    if (!vala_is_class(p, type)) return false;
+    if (gee) return vala_is_gobject(p, type);
+    if (!vala_is_compact(p, type)) return true;
+    const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
+    return record->error_type ||
+           ((record->ref_function.len || record->dup_function.len) &&
+            (record->unref_function.len || record->free_function.len));
 }
 
 static bool reference_element(VParser *p, VType type) {
-    if (vala_is_class(p, type) && !vala_is_gobject(p, type))
-        cf_die(vala_line(p), "Vala: collection object elements require GObject instances");
-    return vala_is_gobject(p, type) || vala_types_equal(type, VT(V_STRING));
+    return vala_is_class(p, type) || vala_types_equal(type, VT(V_STRING));
 }
 
 int vala_collection_type(VParser *p, CfStr space, CfStr name) {
@@ -43,8 +47,8 @@ int vala_collection_type(VParser *p, CfStr space, CfStr name) {
     }
     VType value = vala_type(p, true);
     vala_expect(p, '>', "'>' after collection type arguments");
-    if ((map && !supported_element(p, key)) || !supported_element(p, value))
-        cf_die(vala_line(p), "Vala: collections support strings, pointers, GObjects, and integers up to 32 bits");
+    if ((map && !supported_element(p, key, gee)) || !supported_element(p, value, gee))
+        cf_die(vala_line(p), "Vala: collection element type must fit in a pointer and support copying");
     VUnit *u = p->unit;
     for (uint16_t i = 0; i < u->record_count; i++) {
         const VRecord *record = &u->records[i];
@@ -206,11 +210,28 @@ void vala_emit_collection_helpers(VParser *p) {
         vala_node(&callback, OP_RET, 0, 0, retain ? arg.wire : V_NONE, V_NONE, V_NONE, 0);
         core->end_node = g_cf.node_count;
     }
+    for (uint16_t i = 0; i < p->unit->record_count; i++) {
+        uint16_t id = p->unit->records[i].collection_destroy;
+        if (!id) continue;
+        IPCore *core = callback.core = &g_cf.cores[id - 1];
+        core->ret_type = vala_abi_type(VT(TY_VOID));
+        core->start_node = g_cf.node_count;
+        VExpr element = vala_value(VT(TY_STRUCT_BASE + i), vala_read_parameter(&callback, VP(TY_VOID)));
+        element.owned_reference = true;
+        vala_discard(&callback, element);
+        vala_node(&callback, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+        core->end_node = g_cf.node_count;
+    }
 }
 
 static VExpr destroy_callback(VParser *p, VType type) {
     static const VBinding release = {"g_free", "g_free", TYPE(TY_VOID), {PTR}, 1, false, V_BIND_GLIB};
     if (vala_is_gobject(p, type)) return object_callback(p, false);
+    if (vala_is_class(p, type)) {
+        uint16_t *core = &p->unit->records[type.base - TY_STRUCT_BASE].collection_destroy;
+        if (!*core) *core = vala_native_core(p, "collection_destroy", 1) + 1;
+        return vala_value(VP(TY_VOID), vala_core_pointer(p, *core - 1));
+    }
     if (vala_types_equal(type, VT(V_STRING))) return vala_binding_address(p, &release);
     return vala_value(VP(TY_VOID), vala_int(p, 0));
 }
@@ -288,7 +309,7 @@ VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args,
 
 static VExpr element_argument(VParser *p, VType type, VExpr *arg, bool store) {
     VExpr value = vala_convert(p, *arg, type, false);
-    if (store && vala_is_gobject(p, type)) {
+    if (store && vala_is_class(p, type)) {
         value = vala_own(p, value);
         arg->owned_reference = false;
     }
