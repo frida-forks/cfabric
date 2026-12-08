@@ -115,7 +115,7 @@ See the [CPU and GPU build benchmarks](docs/gpu-build-benchmark.md).
 
 | Frontend | Status | Extensions / `--lang` | Scope & Limitations |
 | :--- | :--- | :--- | :--- |
-| **C99 + `libc` FFI** | **Mature (Primary)** | `.c`, `.h` / `--lang=c` | Full C99 compiler & micro-JIT; runs Doom, SQLite, Game Boy emulator, and all `make test` suites. |
+| **C99 + `libc` FFI** | **Mature (Primary)** | `.c`, `.h` / `--lang=c` | Full C99 compiler & micro-JIT; runs Doom, the Game Boy emulator, and all `make test` suites. |
 | **Fab** | **Stable** | `.fab` / `--lang=fab` | Indentation-based systems and HLS language. Uses the C frontend for lowering. |
 | **Vala** | **Experimental** | `.vala` / `--lang=vala` | Direct netlist frontend with typed inference, structs, classes, and native ABI calls. [Vala frontend](docs/vala.md) |
 | **TypeScript** | **Experimental** | `.ts` / `--lang=ts` | Native functions, strings, JSON data, and typed native-module imports on ARM64 and x86-64. [TypeScript examples](examples/ts/) |
