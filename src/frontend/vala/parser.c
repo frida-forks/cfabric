@@ -1030,7 +1030,10 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
 static void declare_constant(VParser *p, uint16_t mods, VAttributes attr) {
     VType type = vala_type(p, true);
     bool text = vala_types_equal(type, VT(V_STRING));
-    bool native = p->binding_source && (text || cf_str_eq(p->space, CF_STR_LIT("Posix")));
+    bool native_integer = attr.c_header.len && attr.cname.len && !type.stars && !type.array &&
+                          (type.base == TY_BOOL || (vala_is_numeric(type) && !vala_flags(type)));
+    bool native = p->binding_source &&
+                  (text || native_integer || cf_str_eq(p->space, CF_STR_LIT("Posix")));
     if (!native && ((mods & MOD_EXTERN) || attr.cname.len))
         cf_die(vala_line(p), "Vala: external constants are unsupported");
     CfStr header = attr.c_header.len ? attr.c_header : p->native_header;

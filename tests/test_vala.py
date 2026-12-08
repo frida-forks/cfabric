@@ -6112,6 +6112,28 @@ def test_native_floating_variants(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_native_gtk_key_constants(directory, hosted):
+    if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gtk4").returncode:
+        return
+    source = fixture(directory, "native_gtk_key_constants.vala", """
+        const uint STOP = Gdk.Key.Escape;
+        int main () {
+            switch (STOP) {
+            case Gdk.Key.Escape:
+                return Gdk.Key.@0 == 48 && STOP == 0xff1b ? 42 : 1;
+            default:
+                return 2;
+            }
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gtk4")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_gtk_key_constants"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_native_gtk_records(directory, hosted):
     if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gtk4").returncode:
         return
@@ -6930,6 +6952,7 @@ def main():
         test_object_data(directory, hosted)
         test_native_gtk_properties(directory, hosted)
         test_native_gtk_records(directory, hosted)
+        test_native_gtk_key_constants(directory, hosted)
         test_get_native_object_class(directory, hosted)
         test_param_spec_fields(directory, hosted)
         test_native_properties(directory, hosted)

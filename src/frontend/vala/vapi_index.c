@@ -228,7 +228,15 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
                 int64_t value;
                 decl.usable &= base >= TY_BOOL && base <= TY_U64 && !vala_posix_constant(decl.name, &value);
             } else {
-                decl.usable &= base == V_STRING && tokens[decl.signature + 3].kind == ';';
+                bool header = false, symbol = false;
+                for (uint32_t i = decl.first; i + 2 < decl.signature; i++) {
+                    if (tokens[i + 1].kind != '=' || tokens[i + 2].kind != V_TEXT) continue;
+                    header |= vala_word(tokens[i], CF_STR_LIT("cheader_filename"));
+                    symbol |= vala_word(tokens[i], CF_STR_LIT("cname"));
+                }
+                bool integer = base >= TY_BOOL && base <= TY_U64;
+                decl.usable &= (base == V_STRING || (integer && header && symbol)) &&
+                               tokens[decl.signature + 3].kind == ';';
             }
         }
         if (pos == decl.first) cf_die(tokens[pos].line, "Vala: expected a binding declaration");
