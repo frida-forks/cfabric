@@ -985,6 +985,17 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         vala_check_error_effect(p, p->unit->error_specs[dispatch->errors + i]);
     if (throws && count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many call arguments");
 
+    if (function->destroys_receiver) {
+        if (receiver.owned_reference || vala_can_retain_class(p, receiver.type)) {
+            receiver = vala_own(p, receiver);
+        } else {
+            if ((receiver.place != V_SLOT && receiver.place != V_MEMORY) || receiver.property ||
+                receiver.read_only || receiver.type.unowned)
+                cf_die(vala_line(p), "Vala: consuming a compact receiver requires an owning variable");
+            receiver = vala_move(p, receiver);
+        }
+        receiver.owned_reference = false;
+    }
     VExpr lowered[MAX_CALL_ARGS];
     VExpr outputs[MAX_CALL_ARGS] = {0};
     uint16_t callbacks[MAX_CALL_ARGS];

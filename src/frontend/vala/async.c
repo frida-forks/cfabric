@@ -47,7 +47,7 @@ void vala_define_async(VParser *p, VFunction *fn, const CType *types, const doub
     if (vala_posix_profile() || !cf_pkg_config_has(g_cf.packages, "gio-2.0"))
         cf_die(vala_line(p), "Vala: async requires the GObject profile and --pkg gio-2.0");
     bool array_result = !fn->external && fn->result.array;
-    if (fn->variadic || fn->receiver_last || fn->modifies_receiver ||
+    if (fn->variadic || fn->receiver_last || fn->modifies_receiver || fn->destroys_receiver ||
         (!array_result && !async_type(p, fn->result)))
         cf_die(vala_line(p), "Vala: unsupported async signature");
     for (uint8_t i = 0; i < fn->count; i++) {

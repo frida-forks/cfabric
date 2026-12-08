@@ -200,7 +200,8 @@ static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
     if (p->yielding) cf_die(vala_line(p), "Vala: yield requires an async call");
     if (!vala_can_call(p, function))
         cf_die(vala_line(p), "Vala: method '%.*s' is inaccessible", CF_STR_FMT(function->name));
-    if (function->receiver && !function->modifies_receiver &&
+    bool moves_receiver = function->destroys_receiver && !vala_can_retain_class(p, receiver.type);
+    if (function->receiver && !function->modifies_receiver && !moves_receiver &&
         !(receiver.place == V_VALUE && receiver.wire == p->self))
         receiver = hold_reference(p, receiver);
     VExpr args[MAX_CALL_ARGS];

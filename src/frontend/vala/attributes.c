@@ -165,9 +165,11 @@ static void read_attribute(VParser *p, VAttributes *attr) {
         return;
     }
     bool modifies_receiver = cf_str_eq(name, CF_STR_LIT("ReturnsModifiedPointer"));
-    if (modifies_receiver) {
+    bool destroys_receiver = cf_str_eq(name, CF_STR_LIT("DestroysInstance"));
+    if (modifies_receiver || destroys_receiver) {
         if (vala_take(p, '(')) vala_expect(p, ')', "')' after ownership attribute");
         attr->modifies_receiver |= modifies_receiver;
+        attr->destroys_receiver |= destroys_receiver;
         return;
     }
     if (!compact && !flags && !signal && !cf_str_eq(name, CF_STR_LIT("CCode")))

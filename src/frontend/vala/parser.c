@@ -721,6 +721,9 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         (!external || !record || !record->compact || record->ref_function.len ||
          ctor || (mods & MOD_STATIC) || !vala_types_equal(result, VT(TY_VOID))))
         cf_die(vala_line(p), "Vala: ReturnsModifiedPointer requires a void native compact instance method");
+    if (attr.destroys_receiver && (!external || !record || !record->is_class ||
+                                  ctor || (mods & MOD_STATIC) || attr.modifies_receiver))
+        cf_die(vala_line(p), "Vala: DestroysInstance requires a native class instance method");
     VFunction *fn = &p->unit->functions[p->unit->function_count++];
     *fn = (VFunction){.name = name, .space = p->space, .record = p->record, .result = result,
                       .params = (uint32_t)p->unit->param_count, .external = external,
@@ -729,6 +732,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                       .class_method = (mods & MOD_CLASS) != 0,
                       .receiver_last = external && attr.receiver_last,
                       .modifies_receiver = attr.modifies_receiver,
+                      .destroys_receiver = attr.destroys_receiver,
                       .private = (mods & MOD_PRIVATE) != 0, .protected = (mods & MOD_PROTECTED) != 0,
                       .virtual_decl = (mods & (MOD_VIRTUAL | MOD_ABSTRACT)) != 0,
                       .abstract = (mods & MOD_ABSTRACT) != 0, .override = (mods & MOD_OVERRIDE) != 0,

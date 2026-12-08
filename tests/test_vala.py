@@ -2175,6 +2175,59 @@ def test_glib_variadic_sentinel(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_native_consuming_calls(directory, hosted):
+    if not hosted:
+        return
+    bridge = fixture(directory, "consuming_calls.c", """
+        #include <stdarg.h>
+        static int value;
+        int *new_handle(void) { value = 0; return &value; }
+        void close_handle(int *handle) { ++*handle; }
+        int close_count(void) { return value; }
+        int sum_until_end(int first, ...) {
+            va_list args;
+            va_start(args, first);
+            for (int i = 0; i < 10; ++i) {
+                int next = va_arg(args, int);
+                if (next == -1) break;
+                first += next;
+            }
+            va_end(args);
+            return first;
+        }
+    """)
+    fixture(directory, "consuming-calls.vapi", """
+        namespace Native {
+            [Compact, CCode (free_function = "close_handle")]
+            public class Handle {
+                [CCode (cname = "new_handle")]
+                public Handle ();
+                [DestroysInstance, CCode (cname = "close_handle")]
+                public void close ();
+            }
+            [CCode (cname = "close_count")]
+            public int close_count ();
+            [CCode (cname = "sum_until_end", sentinel = "-1")]
+            public int sum (int first, ...);
+        }
+    """)
+    source = fixture(directory, "consuming_calls.vala", """
+        int main () {
+            {
+                var handle = new Native.Handle ();
+                handle.close ();
+            }
+            return Native.close_count () == 1 ? Native.sum (12, 30) : 1;
+        }
+    """)
+    object_file = directory / "consuming_calls.o"
+    executable = directory / "consuming_calls"
+    expect(run("cc", "-c", "-o", object_file, bridge))
+    expect(run(CFABRIC, "--pkg", "consuming-calls", "--vapidir", directory,
+               "-o", executable, source, object_file))
+    expect(run(executable), code=42)
+
+
 def test_glib_log_macros(directory, hosted):
     source = fixture(directory, "glib_log_macros.vala", """
         int main () {
@@ -6270,6 +6323,7 @@ def main():
         test_struct_initializers(directory, hosted)
         test_utf8_byte_copy(directory, hosted)
         test_glib_variadic_sentinel(directory, hosted)
+        test_native_consuming_calls(directory, hosted)
         test_glib_log_macros(directory, hosted)
         test_native_namespace_prefixes(directory, hosted)
         test_glib_string_comparison(directory, hosted)

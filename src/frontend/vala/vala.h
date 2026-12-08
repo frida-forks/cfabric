@@ -165,7 +165,7 @@ typedef struct {
     bool property_accessor, setter, automatic_accessor, class_constructor;
     bool class_block, class_method;
     bool native_virtual, native_required, native_slot_needed, native_array_terminated;
-    bool async, public_api, main_block, native_owned_string;
+    bool async, public_api, main_block, native_owned_string, destroys_receiver;
     enum VSentinel variadic_sentinel;
     int32_t sentinel_value;
 } VFunction;
@@ -226,7 +226,7 @@ typedef struct {
     double length_pos, position, instance_pos, delegate_target_pos, destroy_notify_pos, error_pos;
     enum VCallbackScope scope;
     bool compact, opaque, no_length, null_terminated, length_pos_set, receiver_last, ref_function_void, no_target, flags;
-    bool modifies_receiver, floating;
+    bool modifies_receiver, floating, destroys_receiver;
     bool position_set, instance_pos_set, delegate_target_pos_set, destroy_notify_pos_set, scope_set;
     bool sentinel_set, format_function;
     enum VSentinel sentinel;
