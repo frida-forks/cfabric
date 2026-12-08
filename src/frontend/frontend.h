@@ -32,7 +32,8 @@ typedef enum {
     CF_LANG_D,
     CF_LANG_ADA,
     CF_LANG_MOJO,
-    CF_LANG_V
+    CF_LANG_V,
+    CF_LANG_TS
 } CfLanguage;
 
 CfLanguage cf_frontend_detect(const char *path);
@@ -43,7 +44,7 @@ typedef enum { CF_FRONTEND_UNHANDLED, CF_FRONTEND_HANDLED, CF_FRONTEND_EXIT } Cf
 bool cf_frontend_option_has_arg(const char *arg);
 CfFrontendOption cf_frontend_option(int argc, char **argv, int *index);
 void cf_frontend_help_topics(void);
-void cf_frontend_compile(CfLanguage language, const char *source);
+void cf_frontend_compile(CfLanguage language, const char *source, const char *path);
 int cf_link_sources(CfLanguage language, const char *const *paths, int n,
                     const char *const *inc_dirs, int n_inc,
                     const char *const *defs, int n_defs, int emit_only);
@@ -53,6 +54,9 @@ void vala_compile_pipeline(const char *source);
 void vala_compile_files(const char *const *paths, int count);
 void vala_clear_inputs(void);
 void vala_prepare_bindings(void);
+#endif
+#if CF_FRONTEND_TS
+void ts_compile_pipeline(const char *source, const char *path);
 #endif
 #if CF_LEGACY_MICRO
 void micro_compile(CfLanguage language, const char *source);

@@ -13,6 +13,9 @@
 #ifndef CF_FRONTEND_VALA
 #define CF_FRONTEND_VALA 1
 #endif
+#ifndef CF_FRONTEND_TS
+#define CF_FRONTEND_TS 1
+#endif
 #ifndef CF_LEGACY_MICRO
 #define CF_LEGACY_MICRO CF_FRONTEND_C
 #endif

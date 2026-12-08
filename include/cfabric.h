@@ -25,6 +25,7 @@ extern "C" {
  * Returns 0 on success, -1 on error (inspect cf_last_error()). */
 int cf_compile(const char *c_src);
 int cf_compile_fab(const char *fab_src);
+int cf_compile_ts(const char *ts_src);
 int cf_compile_vala(const char *vala_src);
 typedef enum {
     CF_VALA_PROFILE_GOBJECT = 0,

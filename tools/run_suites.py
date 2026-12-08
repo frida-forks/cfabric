@@ -30,6 +30,7 @@ SUITES = [
     ("libcfabric",      ["python3", "tests/test_libcfabric.py"]),
     ("checked_ir",      ["make", "test-checked"]),
     ("vala",            ["python3", "tests/test_vala.py"]),
+    ("ts",              ["python3", "tests/test_ts.py"]),
     ("pkgconfig",       ["python3", "tests/test_pkgconfig.py"]),
     ("verilog_bm",      ["python3", "tests/test_verilog_and_bm.py"]),
     ("rv64_qemu",       ["python3", "tests/test_rv64_qemu.py"]),

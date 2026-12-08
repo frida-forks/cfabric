@@ -8,14 +8,14 @@ CC      := cc
 CFABRIC_VERSION := $(shell cat VERSION 2>/dev/null || echo unknown)
 CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Isrc/ir -Isrc/frontend -Isrc/arch -Isrc/gpu -Isrc/fpga -Isrc/micro -Iinclude -MMD -MP
 
-FRONTENDS ?= c fab vala
+FRONTENDS ?= c fab vala ts
 LEGACY_MICRO ?= $(if $(filter c,$(FRONTENDS)),1,0)
 CHECKED_C ?= $(if $(filter c,$(FRONTENDS)),1,0)
 
 ifeq ($(strip $(FRONTENDS)),)
-    $(error FRONTENDS must select at least one of c, fab, vala)
+    $(error FRONTENDS must select at least one of c, fab, vala, ts)
 endif
-ifneq ($(filter-out c fab vala,$(FRONTENDS)),)
+ifneq ($(filter-out c fab vala ts,$(FRONTENDS)),)
     $(error unknown frontend in FRONTENDS=$(FRONTENDS))
 endif
 ifeq ($(filter c,$(FRONTENDS)),)
@@ -27,6 +27,7 @@ endif
 FRONTEND_FLAGS := -DCF_FRONTEND_C=$(if $(filter c,$(FRONTENDS)),1,0) \
                   -DCF_FRONTEND_FAB=$(if $(filter fab,$(FRONTENDS)),1,0) \
                   -DCF_FRONTEND_VALA=$(if $(filter vala,$(FRONTENDS)),1,0) \
+                  -DCF_FRONTEND_TS=$(if $(filter ts,$(FRONTENDS)),1,0) \
                   -DCF_LEGACY_MICRO=$(if $(filter 1,$(LEGACY_MICRO)),1,0) \
                   -DCF_FRONTEND_CHECKED_C=$(if $(filter 1,$(CHECKED_C)),1,0)
 FRONTEND_SRCS := src/frontend/frontend.c \
@@ -92,7 +93,7 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -Wl,--no-as-needed -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test test-gpu test-par test-portable test-vala test-checked check asan size fuzz install uninstall \
+.PHONY: all lib x64 clean test test-gpu test-par test-portable test-vala test-ts test-checked check asan size fuzz install uninstall \
         bench-gpu-objects \
         test-xtensa-enc test-xtensa-qemu test-rv64-enc test-oracles density-report \
         test-windows \
@@ -168,6 +169,7 @@ test: all x64
 	python3 tests/test_libcfabric.py
 	$(MAKE) test-checked
 	python3 tests/test_vala.py
+	python3 tests/test_ts.py
 	python3 tests/test_pkgconfig.py
 	python3 tests/test_verilog_and_bm.py
 	python3 tests/test_rv64_qemu.py
@@ -354,6 +356,9 @@ bench-gpu-all-kernels: all
 test-vala: all
 	python3 tests/test_vala.py
 
+test-ts: all
+	python3 tests/test_ts.py
+
 CHECKED_TEST_OBJS := $(if $(filter 1,$(CHECKED_C)),,build/ir/checked.o)
 build/test_checked_ir build/test_checked_cleanup build/test_checked_borrows build/test_checked_heap: build/%: tests/%.c $(CHECKED_TEST_OBJS) $(LIB_TARGET)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $< $(CHECKED_TEST_OBJS) ./$(LIB_TARGET) -Wl,-rpath,'$(CURDIR)'
@@ -366,6 +371,7 @@ test-checked: build/test_checked_ir build/test_checked_cleanup build/test_checke
 test-portable: all
 	$(MAKE) test-checked
 	python3 tests/test_vala.py
+	python3 tests/test_ts.py
 	python3 tests/test_pkgconfig.py
 	python3 tests/test_gpu_targets.py
 	python3 tests/run_tests.py
@@ -667,6 +673,7 @@ install: all
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/lib/pkgconfig
 	$(INSTALL) -m 755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/$(TARGET)
 	$(INSTALL) -m 644 include/cfabric.h $(DESTDIR)$(PREFIX)/include/cfabric.h
+	$(INSTALL) -m 644 include/cfabric-native.d.ts $(DESTDIR)$(PREFIX)/include/cfabric-native.d.ts
 	$(INSTALL) -m 644 $(LIB_TARGET) $(DESTDIR)$(PREFIX)/lib/$(LIB_TARGET)
 	@printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: cfabric\nDescription: CFabric C99 compiler and embeddable micro-JIT\nVersion: %s\nLibs: -L$${libdir} -lcfabric\nCflags: -I$${includedir}\n' \
 	  '$(PREFIX)' '$(CFABRIC_VERSION)' > $(DESTDIR)$(PREFIX)/lib/pkgconfig/cfabric.pc
@@ -674,5 +681,6 @@ install: all
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/$(TARGET) \
 	      $(DESTDIR)$(PREFIX)/include/cfabric.h \
+	      $(DESTDIR)$(PREFIX)/include/cfabric-native.d.ts \
 	      $(DESTDIR)$(PREFIX)/lib/$(LIB_TARGET) \
 	      $(DESTDIR)$(PREFIX)/lib/pkgconfig/cfabric.pc

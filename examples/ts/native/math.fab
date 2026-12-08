@@ -1,0 +1,1 @@
+native_math_accepts(value: f64) -> bool = value == 41.0

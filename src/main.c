@@ -230,7 +230,7 @@ static void configure_packages(void) {
 
 static bool needs_native_link(int argc, char **argv, bool *compile_only) {
     bool output = false, first_artifact = false, artifact = false, link_flag = false, jobs = false;
-    bool vala_source = false, c_source = false;
+    bool vala_source = false, c_source = false, ts_source = false;
     int files = 0;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -258,11 +258,13 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
             if (!binary) {
                 vala_source |= source_suffix(arg, ".vala");
                 c_source |= source_suffix(arg, ".c") || source_suffix(arg, ".i");
+                ts_source |= CF_FRONTEND_TS && source_suffix(arg, ".ts");
             }
             files++;
         }
     }
-    return first_artifact || link_flag || (output && (artifact || (vala_source && c_source) || (jobs && files > 1)));
+    return first_artifact || link_flag ||
+           (output && (artifact || (vala_source && c_source) || ((jobs || ts_source) && files > 1)));
 }
 
 static enum {
@@ -642,7 +644,7 @@ static pid_t start_link_input(const char *source, const char *object, bool paral
         fprintf(stderr, "%s\n", g_cf.last_err);
         _exit(1);
     }
-    cf_frontend_compile(input_language(source), text);
+    cf_frontend_compile(input_language(source), text, source);
     _exit(write_hosted_object(object));
 }
 
@@ -729,11 +731,11 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     args[arg_end++] = "-o";
     args[arg_end++] = binary;
     if (pkg_count) memcpy(args + arg_end, pkg_libs, pkg_count * sizeof(*args));
-    int c_count = 0, vala_count = 0, first_vala = -1;
+    int source_count = 0, vala_count = 0, first_vala = -1;
     const char **vala_paths = calloc((size_t)count, sizeof(*vala_paths));
     if (!vala_paths) cf_die(0, "cannot allocate Vala linker inputs");
 #ifdef __APPLE__
-    int c_index = 0;
+    int source_index = 0;
     bool can_overlap = pkg_count == 0;
 #endif
     for (int i = 0; i < count && rc == 0; i++) {
@@ -749,12 +751,13 @@ static int link_native(char *const inputs[], int count, const char *output, bool
             can_overlap = false;
 #endif
         if (link_option_has_arg(inputs[i])) { i++; continue; }
-        if (inputs[i][0] == '-') continue;
+        if (inputs[i][0] == '-' || is_link_artifact(inputs[i])) continue;
         const char *suffix = strrchr(inputs[i], '.');
         bool c_source = suffix && (!strcmp(suffix, ".c") || !strcmp(suffix, ".i"));
-        bool vala_source = !is_link_artifact(inputs[i]) && input_language(inputs[i]) == CF_LANG_VALA;
-        if (!c_source && !vala_source) continue;
-        if (vala_source) {
+        CfLanguage language = input_language(inputs[i]);
+        if (!c_source && language != CF_LANG_VALA && language != CF_LANG_TS && language != CF_LANG_FAB)
+            continue;
+        if (language == CF_LANG_VALA) {
             vala_paths[vala_count++] = inputs[i];
             if (first_vala >= 0) {
                 args[i + first] = NULL;
@@ -771,19 +774,19 @@ static int link_native(char *const inputs[], int count, const char *output, bool
             break;
         }
         args[i + first] = object;
-        c_count++;
+        source_count++;
 #ifdef __APPLE__
-        c_index = i + first;
+        source_index = i + first;
 #endif
     }
 #ifdef __APPLE__
     NativeLink link = {0};
-    if (rc == 0 && can_overlap && vala_count <= 1 && c_count == 1 && !(g_cf.par_threads > 0 && !g_cf.par_unroll))
-        link = start_native_link(args, &args[c_index], inputs[c_index - first]);
+    if (rc == 0 && can_overlap && vala_count <= 1 && source_count == 1 && !(g_cf.par_threads > 0 && !g_cf.par_unroll))
+        link = start_native_link(args, &args[source_index], inputs[source_index - first]);
 #endif
     if (jobs < 1) jobs = 1;
     if (jobs > 32) jobs = 32;
-    if (jobs > c_count) jobs = c_count;
+    if (jobs > source_count) jobs = source_count;
     const char *action = "compile native link input";
     int active = 0;
     for (int i = 0; i < count && rc == 0; i++) {
@@ -803,7 +806,7 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     while (active-- > 0) rc |= wait_for_tool(-1, action);
     bool linked = false;
 #ifdef __APPLE__
-    if (link.pid) linked = wait_native_link(link, args[c_index], rc == 0);
+    if (link.pid) linked = wait_native_link(link, args[source_index], rc == 0);
 #endif
     if (rc == 0 && !linked && vala_count <= 1) {
         rc = run_cc(args, shared ? "link shared library" : "link executable");
@@ -1527,7 +1530,7 @@ int main(int argc, char **argv) {
         vala_compile_files(vala_inputs, vala_input_count);
     } else
 #endif
-    cf_frontend_compile(lang, source);
+    cf_frontend_compile(lang, source, (g_cf.cli_flags & CLI_INLINE_CODE) ? NULL : input_arg);
     cf_set_par_threads(g_cf.par_threads);
 
     bool batched_object = g_cf.object_ir_batched;

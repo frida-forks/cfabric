@@ -39,7 +39,7 @@ static int compile_jit(const char *source, CfLanguage language) {
     }
     g_cf.jit_buf = g_cf.jit_slab_cur;
 
-    cf_frontend_compile(language, source);
+    cf_frontend_compile(language, source, NULL);
 
     /* Advance slab cursor (16-byte aligned) */
     uint32_t adv = (g_cf.jit_len + 15u) & ~15u;
@@ -60,6 +60,10 @@ int cf_compile(const char *c_src) {
 
 int cf_compile_fab(const char *fab_src) {
     return compile_jit(fab_src, CF_LANG_FAB);
+}
+
+int cf_compile_ts(const char *ts_src) {
+    return compile_jit(ts_src, CF_LANG_TS);
 }
 
 int cf_compile_vala(const char *vala_src) {

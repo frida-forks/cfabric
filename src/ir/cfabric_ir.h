@@ -721,6 +721,7 @@ typedef struct {
     uint8_t  visibility;
     bool     no_inline;
     bool     inline_hint;
+    bool     no_fp_contract;  /* Keep floating-point multiply and add separately rounded. */
     bool     weak;
     FnNullability nullability;
     uint32_t local_mem_bytes;  /* Stack bytes for &local, local arrays & structs */

@@ -1738,7 +1738,8 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
 
 static uint16_t s_dsp_uses[MAX_NODES];
 
-static void pass_dsp_fusion(uint32_t start, uint32_t end) {
+static void pass_dsp_fusion(const IPCore *core) {
+    uint32_t start = core->start_node, end = core->end_node;
     for (uint32_t i = start; i < end; i++) s_dsp_uses[i] = 0;
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
@@ -1853,7 +1854,7 @@ static void pass_dsp_fusion(uint32_t start, uint32_t end) {
                 g_cf.stat_dsp_fusions++;
                 continue;
             }
-        } else if (n->op == OP_FADD) {
+        } else if (!core->no_fp_contract && n->op == OP_FADD) {
             /* FMADD: a*b + c */
             if (n->in0 >= bb_start && g_cf.nodes[n->in0].op == OP_FMUL && s_dsp_uses[n->in0] == 1) {
                 Node *m = &g_cf.nodes[n->in0];
@@ -1873,7 +1874,7 @@ static void pass_dsp_fusion(uint32_t start, uint32_t end) {
                 g_cf.stat_dsp_fusions++;
                 continue;
             }
-        } else if (n->op == OP_FSUB) {
+        } else if (!core->no_fp_contract && n->op == OP_FSUB) {
             /* FMSUB: c - a*b */
             if (n->in1 >= bb_start && g_cf.nodes[n->in1].op == OP_FMUL && s_dsp_uses[n->in1] == 1) {
                 Node *m = &g_cf.nodes[n->in1];
@@ -7811,7 +7812,7 @@ void cf_opt_netlist(void) {
         if (core->label_addresses) {
             /* Address-taken labels keep their identity and can have indirect
              * predecessors. Restrict these functions to local rewrites. */
-            OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
+            OPT_PASS(P_DSP, pass_dsp_fusion(core));
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
             continue;
         }
@@ -7834,7 +7835,7 @@ void cf_opt_netlist(void) {
         if (pass_expand_const_div(core)) {
             OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
         }
-        OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
+        OPT_PASS(P_DSP, pass_dsp_fusion(core));
         OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         OPT_PASS(P_CFG, pass_cfg_peephole(core));
         pass_switch_tail_dup(core);
@@ -7876,7 +7877,7 @@ void cf_opt_netlist(void) {
                 if (pass_expand_const_div(core)) {
                     OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
                 }
-                OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
+                OPT_PASS(P_DSP, pass_dsp_fusion(core));
                 OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
                 OPT_PASS(P_CFG, pass_cfg_peephole(core));
         pass_switch_tail_dup(core);
@@ -7917,7 +7918,7 @@ void cf_opt_netlist(void) {
         OPT_PASS(P_LICM, licm = pass_licm(core));
         if (licm) {
             OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
-            OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
+            OPT_PASS(P_DSP, pass_dsp_fusion(core));
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }
         if (pass_loop_unroll(core)) {

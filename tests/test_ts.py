@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Exercise the TypeScript frontend through the CLI and the native JIT ABI."""
+import ctypes
+import os
+import platform
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+COMPILER = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "cfabric"
+LIBRARY = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else ROOT / (
+    "libcfabric.dylib" if sys.platform == "darwin" else "libcfabric.so"
+)
+
+
+def run(*args, expected=0, error="", stdout="", no_opt=False, program=COMPILER):
+    env = os.environ.copy()
+    if no_opt:
+        env["CF_NO_OPT"] = "1"
+    result = subprocess.run([program, *args], env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == expected and error in result.stderr and result.stdout == stdout, result
+
+
+def test_cli():
+    for no_opt in (False, True):
+        run(ROOT / "examples" / "ts" / "hello.ts", stdout="Hello, world!\n", no_opt=no_opt)
+        for name, status in (("arithmetic", 42), ("sum", 55), ("factorial", 120)):
+            run(ROOT / "examples" / "ts" / f"{name}.ts", expected=status, no_opt=no_opt)
+        run("--lang=ts", "-e", """
+            function main(): number {
+                if (false && spin()) return 1;
+                if (true || spin()) return 42;
+                return 1;
+            }
+            function spin(): boolean { return spin(); }
+        """, expected=42, no_opt=no_opt)
+        run("--lang=typescript", "-e", "function main(): void { return noop(); }\n"
+            "function noop(): void {}", no_opt=no_opt)
+        run("--lang=ts", "-e", r'''
+            console.log('before');
+            function main(): void { console.log("brace } and \"quote\""); }
+            console.log("after\tdeclaration");
+        ''', stdout='before\nafter\tdeclaration\nbrace } and "quote"\n', no_opt=no_opt)
+
+    for source, error in (
+        ("function main(a: number): number { return a; }", "main must have no parameters"),
+        ("function main(): number { return true; }", "expected number, got boolean"),
+        ("function main(): number { if (true) return 1; }", "without returning a value"),
+        ("function main(): void { const x = 1; x = 2; }", "cannot assign to const"),
+        ("function main(): void { { let x = 1; } x = 2; }", "unknown variable 'x'"),
+        ("function main(): number { return f(1); } function f(): number { return 1; }",
+         "too many arguments"),
+        ("function main(): void { let x = 2; let y = --x; }", "expected an expression"),
+        ("function main(): number {\n/* never closed", "line 2: TypeScript: unterminated"),
+        ('console.warn("oops");', "console supports only log()"),
+        ('console.log("unterminated);', "unterminated string literal"),
+    ):
+        run("--lang=ts", "-e", source, expected=1, error=error)
+
+
+def write_spec(path, methods, prefix=""):
+    path.write_text(f'''
+        import {{ NativeModuleRegistry, type NativeModule, type Int32 }} from "cfabric:native";
+        export interface Spec extends NativeModule {{ {methods} }}
+        export default NativeModuleRegistry.getEnforcing<Spec>("{prefix}",);
+    ''')
+
+
+def test_native_imports():
+    with tempfile.TemporaryDirectory() as directory:
+        directory = Path(directory)
+        spec = directory / "NativeLibC.ts"
+        source = directory / "app.ts"
+        write_spec(spec, "abs(value: Int32): Int32;")
+        imports = '''
+            import LibC from "./NativeLibC.js";
+            import SameLib from "./NativeLibC.ts";
+        '''
+        source.write_text(imports + "function main(): number { return LibC.abs(-SameLib.abs(-42.75)); }")
+        run(source, expected=42)
+        run(source, expected=42, no_opt=True)
+
+        source.write_text(imports + "function main(): number { return LibC.abs(true); }")
+        run(source, expected=1, error="expected number, got boolean")
+        source.write_text(imports + "function main(): number { return LibC.unknown(42); }")
+        run(source, expected=1, error="unknown native method 'unknown'")
+        write_spec(spec, "abs(value: Int32): Int32;", "ts_test_missing_")
+        source.write_text(imports + "function main(): number { return LibC.abs(-42); }")
+        run(source, expected=1, error="ts_test_missing_abs")
+        spec.write_text(spec.read_text().replace("getEnforcing<Spec>", "getEnforcing<Wrong>"))
+        run(source, expected=1, error="registry must use interface 'Spec'")
+
+
+def test_mixed_link():
+    for language, args, source in (
+        ("c", [], "int noop(void) { return 0; }"),
+        ("fab", [], "noop() -> i32 = 0"),
+        ("vala", ["--profile=posix"], "public int noop() { return 0; }"),
+    ):
+        probe = subprocess.run([COMPILER, f"--lang={language}", *args, "--emit-only", "-e", source],
+                               capture_output=True, text=True, timeout=10)
+        if f"frontend '{language}' was disabled" in probe.stderr or "unknown option" in probe.stderr:
+            return  # The example uses frontends excluded from a minimal build.
+        assert probe.returncode == 0, probe
+    examples = ROOT / "examples" / "ts"
+    inputs = [examples / "native.ts", *(examples / "native" / f"math.{ext}" for ext in ("c", "fab", "vala"))]
+    text = "C, Fab, and Vala are linked into this program.\n"
+    run("--profile=posix", "--link", *inputs, expected=42, stdout=text)
+    if platform.machine().lower() in ("arm64", "aarch64") and sys.platform in ("darwin", "linux"):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "native-demo"
+            run("--profile=posix", "--jobs=2", "-o", output, *inputs)
+            run(program=output, expected=42, stdout=text)
+
+
+def test_library():
+    lib = ctypes.CDLL(str(LIBRARY))
+    lib.cf_compile_ts.argtypes = [ctypes.c_char_p]
+    lib.cf_compile_ts.restype = ctypes.c_int
+    lib.cf_get_fn.argtypes = [ctypes.c_char_p]
+    lib.cf_get_fn.restype = ctypes.c_void_p
+    lib.cf_last_error.restype = ctypes.c_char_p
+    source = b"""
+        export function select(a: number, useA: boolean, b: number): number {
+            if (useA) return a;
+            return b;
+        }
+        function le(a: number, b: number): boolean {
+            if (a <= b) return true;
+            return false;
+        }
+        function ne(a: number, b: number): boolean { return a !== b; }
+        function multiplyAdd(a: number, b: number, c: number): number { return a * b + c; }
+    """
+    assert lib.cf_compile_ts(source) == 0, lib.cf_last_error()
+    number, boolean = ctypes.c_double, ctypes.c_bool
+
+    def function(name, result, *params):
+        address = lib.cf_get_fn(name)
+        assert address, name
+        return ctypes.CFUNCTYPE(result, *params)(address)
+
+    select = function(b"select", number, number, boolean, number)
+    assert select(1.25, True, 2.5) == 1.25 and select(1.25, False, 2.5) == 2.5
+    le = function(b"le", boolean, number, number)
+    ne = function(b"ne", boolean, number, number)
+    nan = float("nan")
+    assert le(1, 2) and le(1, 1) and not le(2, 1) and not le(nan, 1) and not le(1, nan)
+    assert not ne(1, 1) and ne(2, 1) and ne(nan, nan)
+    multiply_add = function(b"multiplyAdd", number, number, number, number)
+    assert multiply_add(134217729, 134217727, -18014398509481984) == 0
+
+    assert lib.cf_compile_ts(b"function broken(): boolean { return 2; }") == -1
+    assert b"expected boolean, got number" in lib.cf_last_error()
+    assert lib.cf_compile_ts(b"function main(): number { return 42.5; }") == 0, lib.cf_last_error()
+    assert function(b"main", ctypes.c_int)() == 42
+    assert select(4, True, 3) == 4
+
+    logged = []
+
+    @ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p)
+    def capture_puts(text):
+        logged.append(text)
+        return 0
+
+    lib.cf_add_symbol.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
+    lib.cf_add_symbol.restype = ctypes.c_int
+    assert lib.cf_add_symbol(b"puts", capture_puts) == 0
+    assert lib.cf_compile_ts(b"function puts(): void {}") == 0, lib.cf_last_error()
+    assert lib.cf_compile_ts(b'console.log("Hello, world!");') == 0, lib.cf_last_error()
+    hello = function(b"main", ctypes.c_int)
+    assert lib.cf_compile_ts(b'console.log("another string pool");') == 0, lib.cf_last_error()
+    assert hello() == 0 and logged == [b"Hello, world!"]
+
+    @ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32)
+    def decrement(value):
+        return value - 1
+
+    assert lib.cf_add_symbol(b"ts_test_decrement", decrement) == 0
+    with tempfile.TemporaryDirectory() as directory:
+        spec = Path(directory) / "NativeHost.ts"
+        write_spec(spec, "decrement(value: Int32): Int32;", "ts_test_")
+        relative = os.path.relpath(spec)
+        source = f'''
+            import Host from "./{relative}";
+            export function next(value: number): number {{ return Host.decrement(value); }}
+        '''
+        assert lib.cf_compile_ts(source.encode()) == 0, lib.cf_last_error()
+        assert function(b"next", number, number)(-41) == -42
+
+
+if __name__ == "__main__":
+    if platform.machine().lower() in ("arm64", "aarch64", "x86_64", "amd64"):
+        test_cli()
+        test_native_imports()
+        test_mixed_link()
+        test_library()
+        print("TypeScript frontend tests passed")
+    else:
+        print("TypeScript frontend tests require an ARM64 or x86-64 host")
