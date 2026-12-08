@@ -63,6 +63,13 @@ to Zilog Z80 machine code for CP/M (`.com`, `ORG 0x0100`), ZX Spectrum 48K
 against `sjasmplus` (`make test-z80-enc`) and `z80_bdos_run` / `openMSX`.
 See [`docs/z80-8bit-graphics.md`](docs/z80-8bit-graphics.md) and `make z80-mandelbrot`.
 
+**Experimental (6502):** `--arch=6502` compiles the 16-bit/8-bit integer C subset
+to MOS 6502 machine code using Zero Page (`$02..$0F`) virtual registers and a
+software frame stack for Commodore 64 (`.prg`), Apple II (`.a2`), and Apple I
+(`.a1` / Wozmon `.mon`). Validated against `ca65` (`make test-6502-enc`),
+`m6502_run` (`make test-6502-emu`), and VICE (`x64sc`).
+See [`docs/6502-targets.md`](docs/6502-targets.md) and `make 6502-mandelbrot`.
+
 **Code size:** `--density` selects each target's compact encoding. Today that
 means Xtensa 16-bit `.n` forms (including forward short branches), RV64 RVC
 (the full integer subset plus compressed loads/stores and branches), x86-64

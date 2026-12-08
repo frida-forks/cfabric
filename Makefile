@@ -50,6 +50,8 @@ CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $
              src/arch/xtensa_enc.c \
              src/arch/bitstream_z80.c \
              src/arch/z80_enc.c \
+             src/arch/bitstream_6502.c \
+             src/arch/m6502_enc.c \
              src/arch/bitstream_wasm.c \
              src/arch/coff_x64.c \
              src/arch/pe_x64.c \
@@ -62,6 +64,7 @@ CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $
              src/arch/bm_rv64.c \
              src/arch/bm_xtensa.c \
              src/arch/bm_z80.c \
+             src/arch/bm_6502.c \
              src/fpga/verilog.c \
              src/ir/netlist_dump.c \
              src/binopt/arm64_dec.c \
@@ -227,6 +230,19 @@ z80-mandelbrot: $(TARGET)
 	./$(TARGET) --arch=z80 -o build/z80/mandel_cpm.com examples/mandelbrot_z80.c
 	./$(TARGET) --arch=z80 -o build/z80/mandel_spectrum.sna examples/mandelbrot_spectrum.c
 	./$(TARGET) --arch=z80 -o build/z80/mandel_msx.rom examples/mandelbrot_msx.c
+
+test-6502-enc:
+	@python3 tests/test_6502_enc.py
+
+test-6502-emu: $(TARGET)
+	@python3 tests/test_6502_emu.py
+
+6502-mandelbrot: $(TARGET)
+	@mkdir -p build/6502
+	./$(TARGET) --arch=6502 -o build/6502/mandel_c64.prg examples/mandelbrot_6502_c64.c
+	./$(TARGET) --arch=6502 -o build/6502/mandel_apple2.a2 examples/mandelbrot_6502_apple2.c
+	./$(TARGET) --arch=6502 -o build/6502/mandel_apple1.a1 examples/mandelbrot_6502_apple1.c
+	./$(TARGET) --arch=6502 -o build/6502/mandel_apple1.mon examples/mandelbrot_6502_apple1.c
 
 # End-to-end ESP32/Xtensa images under QEMU's `sim` machine.  QEMU is not a
 # build dependency; without it (or before building) the test skips (77).

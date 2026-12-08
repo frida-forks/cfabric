@@ -111,6 +111,7 @@
 #define ARCH_METAL        6   /* Apple: MSL compiled in-process via the Metal framework */
 #define ARCH_XTENSA       7   /* Espressif ESP32/S2/S3: Xtensa LX6/LX7, 32-bit ILP32 */
 #define ARCH_Z80          8   /* Zilog Z80: 8-bit CPU, 16-bit addressing */
+#define ARCH_6502         9   /* MOS 6502: 8-bit CPU, 16-bit addressing */
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define HOST_ARCH         ARCH_ARM64
@@ -827,6 +828,9 @@ typedef struct {
     uint8_t  *jit_buf;
     uint32_t  jit_len;
     uint16_t  z80_code_base;
+    uint16_t  m6502_code_base;
+    uint16_t  m6502_stack_top;
+    uint8_t   m6502_target;    /* 0=raw, 1=c64(.prg), 2=apple2(.a2), 3=apple1(.a1/.mon) */
     uint32_t  jit_slab_size;   /* mapped size of the slab (JIT_BUF_SIZE unless
                                 * a larger shared slab was planned for --link) */
     uint32_t  jit_base_off;    /* link mode: where this TU's code starts in jit_buf */
@@ -886,7 +890,7 @@ extern CFState g_cf;
  * `size_t`) while the POSIX 64-bit targets are LP64.  Keep those decisions in
  * one place so the type system, struct layout and ABI cannot disagree. */
 static inline bool cf_target_ilp16(void) {
-    return g_cf.target_arch == ARCH_Z80;
+    return g_cf.target_arch == ARCH_Z80 || g_cf.target_arch == ARCH_6502;
 }
 static inline bool cf_target_ilp32(void) {
     return g_cf.target_arch == ARCH_XTENSA;
@@ -1265,6 +1269,7 @@ int      cf_link_lookup_off(const char *name, int *is_code, uint32_t *offset);
 void     cf_bitstream_emit_rv64(void);
 void     cf_bitstream_emit_xtensa(void);
 void     cf_bitstream_emit_z80(void);
+void     cf_bitstream_emit_6502(void);
 void     cf_bitstream_emit_wasm(void);
 /* GPU targets: emit PTX, HIP C or Metal Shading Language from the netlist. */
 /* The generated MSL parameter signals a buffer with a 32-bit byte count followed by text. */
@@ -1340,6 +1345,9 @@ void     cf_bm_xtensa_write_elf(const char *out_path, const uint8_t *code, uint3
 void     cf_bm_z80_write_com(const char *out_path, const uint8_t *code, uint32_t code_len,
                              uint32_t entry_off, uint32_t init_off, bool has_init,
                              const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
+void     cf_bm_6502_write(const char *out_path, const uint8_t *code, uint32_t code_len,
+                          uint32_t entry_off, uint32_t init_off, bool has_init,
+                          const uint8_t *str_pool, uint32_t str_len, uint32_t data_used);
 void     cf_verilog_emit(int out_fd);
 void     cf_verilog_emit_tb(int out_fd);
 

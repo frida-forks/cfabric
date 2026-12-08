@@ -53,6 +53,7 @@ static const char *arch_label(int arch) {
     if (arch == ARCH_RV64)  return "RV64";
     if (arch == ARCH_XTENSA) return "Xtensa/ESP32";
     if (arch == ARCH_Z80)    return "Z80";
+    if (arch == ARCH_6502)   return "6502";
     if (arch == ARCH_CUDA)  return "CUDA/PTX";
     if (arch == ARCH_HIP)   return "HIP/ROCm";
     if (arch == ARCH_METAL) return "Metal/MSL";
@@ -105,7 +106,8 @@ static void print_usage(void) {
         "  --target=x86_64-windows   Cross-compile Windows x64 (PE32+/COFF)\n"
         "  --os=windows              Target the Windows ABI (use with --arch=x64)\n"
         "  --arch=xtensa           ESP32/S2/S3 (Xtensa LX6/LX7); requires --bare-metal\n"
-        "  --arch=z80              Zilog Z80 (CP/M .COM or --bare-metal .bin)\n"
+        "  --arch=z80              Zilog Z80 (CP/M .COM, ZX Spectrum .SNA, MSX1 .ROM)\n"
+        "  --arch=6502             MOS 6502 (C64 .prg, Apple II .a2, Apple I .a1/.mon)\n"
         "  --gpu=cuda|hip|metal    Emit PTX, HIP C or MSL kernel source (in-process)\n"
         "  --gpu-dump=<path>       Write GPU source to a file (default: stdout or -o)\n"
         "  --gpu-run               Launch the emitted kernel in-process and print args[255]\n"
@@ -1191,6 +1193,11 @@ int main(int argc, char **argv) {
             g_cf.cli_flags |= CLI_BARE_METAL;
             continue;
         }
+        if (strcmp(a, "--arch=6502") == 0) {
+            g_cf.target_arch = ARCH_6502;
+            g_cf.cli_flags |= CLI_BARE_METAL;
+            continue;
+        }
         if (strcmp(a, "--arch=wasm") == 0 || strcmp(a, "--wasm") == 0) {
             g_cf.target_arch = ARCH_WASM; continue;
         }
@@ -1368,6 +1375,28 @@ int main(int argc, char **argv) {
                 g_cf.z80_code_base = 0x8000u;
             else if (olen >= 4 && strcmp(out_path + olen - 4, ".rom") == 0)
                 g_cf.z80_code_base = 0x4011u;
+        }
+    }
+    if (g_cf.target_arch == ARCH_6502) {
+        g_cf.m6502_target = 0u;
+        g_cf.m6502_code_base = 0x0810u;
+        g_cf.m6502_stack_top = 0x9FFFu;
+        if (out_path) {
+            size_t olen = strlen(out_path);
+            if (olen >= 4 && strcmp(out_path + olen - 4, ".prg") == 0) {
+                g_cf.m6502_target = 1u;
+                g_cf.m6502_code_base = 0x081Du;
+                g_cf.m6502_stack_top = 0x9FFFu;
+            } else if (olen >= 3 && strcmp(out_path + olen - 3, ".a2") == 0) {
+                g_cf.m6502_target = 2u;
+                g_cf.m6502_code_base = 0x0810u;
+                g_cf.m6502_stack_top = 0x95FFu;
+            } else if ((olen >= 3 && strcmp(out_path + olen - 3, ".a1") == 0) ||
+                       (olen >= 4 && strcmp(out_path + olen - 4, ".mon") == 0)) {
+                g_cf.m6502_target = 3u;
+                g_cf.m6502_code_base = 0x0310u;
+                g_cf.m6502_stack_top = 0x7FFFu;
+            }
         }
     }
 #if CF_FRONTEND_VALA
@@ -1674,6 +1703,13 @@ int main(int argc, char **argv) {
                                 g_cf.cores[g_cf.main_core_id].jit_offset,
                                 init_off, g_cf.init_core_id >= 0,
                                 (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
+        } else if (g_cf.target_arch == ARCH_6502) {
+            if (g_cf.main_core_id < 0) cf_die(0, "--arch=6502 requires main() or kmain()");
+            uint32_t init_off = (g_cf.init_core_id >= 0) ? g_cf.cores[g_cf.init_core_id].jit_offset : 0u;
+            cf_bm_6502_write(out_path, g_cf.jit_buf, g_cf.jit_len,
+                             g_cf.cores[g_cf.main_core_id].jit_offset,
+                             init_off, g_cf.init_core_id >= 0,
+                             (const uint8_t *)g_cf.str_pool, g_cf.str_used, g_cf.data_used);
         } else {
             if (g_cf.main_core_id < 0) cf_die(0, "--bare-metal requires main() or kmain()");
             cf_bm_x64_write_elf(out_path, g_cf.jit_buf, g_cf.jit_len,
