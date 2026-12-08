@@ -966,6 +966,28 @@ static bool stdio_call(VParser *p, const char *path, VExpr *result) {
     return true;
 }
 
+static bool integer_format(VParser *p, CfStr prefix, CfStr owner, CfStr name, VExpr *result) {
+    bool modifier_only = cf_str_eq(name, CF_STR_LIT("FORMAT_MODIFIER"));
+    if (!modifier_only && !cf_str_eq(name, CF_STR_LIT("FORMAT"))) return false;
+    CfStr space = vala_parent_namespace(prefix);
+    if (space.len && !cf_str_eq(space, CF_STR_LIT("GLib"))) return false;
+    bool size_type = cf_str_eq(owner, CF_STR_LIT("size_t")) || cf_str_eq(owner, CF_STR_LIT("ssize_t"));
+    VType type = VT(vala_builtin_type(owner, space));
+    if (type.base < TY_I16 || type.base > TY_U64) return false;
+    const char *modifier = "";
+    if (type.base == TY_I16 || type.base == TY_U16) modifier = "h";
+    if (type.base == TY_I64 || type.base == TY_U64) {
+        bool long_format = !cf_target_ilp32() && !cf_target_llp64() &&
+                           (size_type || g_cf.target_os == CF_OS_LINUX);
+        modifier = long_format ? "l" : "ll";
+    }
+    char text[4];
+    snprintf(text, sizeof(text), "%s%s", modifier,
+             modifier_only ? "" : ty_is_unsigned(vala_abi_type(type)) ? "u" : "i");
+    *result = literal_string(p, text);
+    return true;
+}
+
 static bool numeric_limit(VParser *p, CfStr prefix, CfStr owner, CfStr name, VExpr *result) {
     bool maximum = cf_str_eq(name, CF_STR_LIT("MAX"));
     if (!maximum && !cf_str_eq(name, CF_STR_LIT("MIN"))) return false;
@@ -1239,7 +1261,8 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     }
 
     VExpr native_constant;
-    if (prefix.len && numeric_limit(p, prefix, previous, part, &native_constant)) return native_constant;
+    if (prefix.len && (numeric_limit(p, prefix, previous, part, &native_constant) ||
+                       integer_format(p, prefix, previous, part, &native_constant))) return native_constant;
     if (vala_glib_callback(p, cf_str(name, length), &native_constant)) return native_constant;
     if (vala_gobject_constant(p, cf_str(name, length), &native_constant)) return native_constant;
     if (vala_has_glib() && (!strncmp(name, "GLib.Priority.", 14) ||

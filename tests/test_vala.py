@@ -4864,7 +4864,11 @@ def test_scalar_strings(directory, hosted):
                 return 3;
             var ascii = 'A';
             unichar lambda = 955;
-            return ascii.to_string () == "A" && lambda.to_string () == "λ" ? 42 : 4;
+            const string SIGNED_FORMAT = "%" + int64.FORMAT;
+            const string UNSIGNED_FORMAT = "%" + uint64.FORMAT_MODIFIER + "u";
+            if (SIGNED_FORMAT.printf (-4200000000L) != "-4200000000" ||
+                UNSIGNED_FORMAT.printf (limit) != limit.to_string ()) return 4;
+            return ascii.to_string () == "A" && lambda.to_string () == "λ" ? 42 : 5;
         }
     """)
     expect(run(CFABRIC, source), code=42)
