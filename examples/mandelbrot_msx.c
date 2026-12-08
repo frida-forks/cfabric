@@ -36,8 +36,14 @@ static void vdp_set_addr(int addr) {
 }
 
 int main(void) {
-    /* C-BIOS Screen 0 name table at 0x0000 (40x24) */
-    vdp_set_addr(0x0000);
+    /* Set VDP R#2 = 2 (name table at 0x0800), R#4 = 0 (pattern table at 0x0000) */
+    outp(0x99, 0x02);
+    outp(0x99, 0x82);
+    outp(0x99, 0x00);
+    outp(0x99, 0x84);
+    /* Set VDP write address = 0x0800 */
+    outp(0x99, 0x00);
+    outp(0x99, 0x48);
     int py = 0;
     while (py < 24) {
         int cy = -84 + py * 7;

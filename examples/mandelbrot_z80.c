@@ -33,10 +33,10 @@ static void put_shade(int it) {
 int main(void) {
     int py = 0;
     while (py < 22) {
-        int cy = -77 + py * 7;
+        int cy = -84 + py * 8;
         int px = 0;
         while (px < 48) {
-            int cx = -128 + px * 4;
+            int cx = -132 + px * 4;
             int it = mandel_iter(cx, cy);
             put_shade(it);
             px = px + 1;
