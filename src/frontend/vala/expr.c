@@ -2618,6 +2618,23 @@ static VExpr compare_value_boxes(VParser *p, VExpr left, VExpr right, bool unequ
     return vala_rvalue(p, result);
 }
 
+static VExpr pointer_arithmetic(VParser *p, int op, VExpr pointer, VExpr offset) {
+    VType element = pointer.type;
+    element.stars--;
+    if (vala_types_equal(element, VT(TY_VOID)))
+        cf_die(vala_line(p), "Vala: pointer arithmetic is unsupported for void*");
+    uint16_t stride = vala_int(p, vala_size(p, element));
+    if (op == '-' && vala_types_equal(pointer.type, offset.type)) {
+        uint16_t bytes = vala_op(p, OP_SUB, pointer.wire, offset.wire);
+        VType size = VT(cf_ptr_size() == 4 ? TY_U32 : TY_U64);
+        return vala_convert(p, vala_value(VT(TY_I64), vala_op(p, OP_SDIV, bytes, stride)), size, true);
+    }
+    if (!vala_is_numeric(offset.type) || vala_flags(offset.type))
+        cf_die(vala_line(p), "Vala: pointer offset must be an integer");
+    uint16_t bytes = vala_op(p, OP_MUL, offset.wire, stride);
+    return vala_value(pointer.type, vala_op(p, op == '+' ? OP_ADD : OP_SUB, pointer.wire, bytes));
+}
+
 static VExpr binary(VParser *p, int op, VExpr left, VExpr right) {
     left = vala_rvalue(p, left);
     right = vala_rvalue(p, right);
@@ -2634,6 +2651,8 @@ static VExpr binary(VParser *p, int op, VExpr left, VExpr right) {
         if (left.type.boxed_value) left = vala_convert(p, left, vala_box_contents(left.type), false);
         if (right.type.boxed_value) right = vala_convert(p, right, vala_box_contents(right.type), false);
     }
+    if (left.type.stars && !left.type.array && (op == '+' || op == '-'))
+        return pointer_arithmetic(p, op, left, right);
     bool left_enum = vala_is_enum(left.type), right_enum = vala_is_enum(right.type);
     if (left_enum || right_enum) {
         VType enumeration = left_enum ? left.type : right.type;

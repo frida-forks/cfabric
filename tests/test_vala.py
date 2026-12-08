@@ -7304,6 +7304,31 @@ def test_nullable_member_access(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_pointer_arithmetic(directory, hosted):
+    source = fixture(directory, "pointer_arithmetic.vala", """
+        int main () {
+            uint8[] header = {0, 0, 0, 0, 0, 0};
+            uint8* start = (uint8*) header;
+            uint8* payload = start + 4;
+            *payload = 22;
+            if (header[4] != 22 || payload - start != 4) return 1;
+            int[] words = {0, 0, 0};
+            int* cursor = (int*) words + 2;
+            int step = -1;
+            cursor += step;
+            *cursor = 20;
+            cursor++;
+            if (words[1] != 20 || *(cursor - 1) != 20 || cursor - (int*) words != 2) return 2;
+            return header[4] + words[1];
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "pointer_arithmetic"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_nullable_indices(directory, hosted):
     source = fixture(directory, "nullable_indices.vala", """
         int main () {
@@ -7719,6 +7744,7 @@ def main():
         test_constant_arrays(directory, hosted)
         test_multidimensional_arrays(directory, hosted)
         test_nullable_indices(directory, hosted)
+        test_pointer_arithmetic(directory, hosted)
         test_nullable_member_access(directory, hosted)
         test_array_copy_method(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
