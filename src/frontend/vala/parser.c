@@ -4221,24 +4221,33 @@ static void prepare_defaults(VParser *p) {
             uint8_t abi_count = vala_delegate_has_target(p, param->type);
             CType types[MAX_CALL_ARGS];
             if (abi_count) types[0] = vala_abi_type(VP(TY_VOID));
+            VType result = param->type;
+            uint32_t body = param->initializer;
+            param->default_function = u->function_count;
+            uint32_t parameters = (uint32_t)u->param_count;
+            u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), parameters + j);
             for (uint8_t k = 0; k < j; k++) {
-                const VParam *prior = &u->params[function->params + k];
-                if (prior->no_length || prior->length_first)
-                    cf_die(vala_line(p), "Vala: default follows an unsupported parameter ABI");
-                types[abi_count++] = vala_abi_type(prior->type);
-                for (unsigned dim = 0; dim < prior->type.array; dim++)
-                    types[abi_count++] = vala_abi_type(prior->mode == V_IN ? VT(TY_I32) : VP(TY_I32));
-                if (vala_delegate_has_target(p, prior->type))
-                    types[abi_count++] = vala_abi_type(VP(TY_VOID));
+                VParam prior = u->params[function->params + k];
+                /* The thunk uses the Vala ABI and only borrows its inputs. */
+                prior.no_length = prior.length_first = prior.native_terminated_array = false;
+                prior.native_delegate_ref = prior.owned_array = prior.owned_value = false;
+                prior.native_length_base = TY_I32;
+                u->params[u->param_count++] = prior;
+                bool target = vala_delegate_has_target(p, prior.type);
+                if (abi_count + 1 + prior.type.array + target > MAX_CALL_ARGS)
+                    cf_die(vala_line(p), "Vala: too many default argument parameters");
+                types[abi_count++] = vala_abi_type(prior.type);
+                for (unsigned dim = 0; dim < prior.type.array; dim++)
+                    types[abi_count++] = vala_abi_type(prior.mode == V_IN ? VT(TY_I32) : VP(TY_I32));
+                if (target) types[abi_count++] = vala_abi_type(VP(TY_VOID));
             }
             uint16_t core = vala_native_core(p, "default_argument", abi_count);
-            g_cf.cores[core].ret_type = vala_abi_type(param->type);
+            g_cf.cores[core].ret_type = vala_abi_type(result);
             memcpy(g_cf.param_types + g_cf.cores[core].param_offset, types, abi_count * sizeof(*types));
-            param->default_function = u->function_count;
             u->functions[u->function_count++] = (VFunction){
                 .name = CF_STR_LIT("<parameter default>"), .space = function->space,
-                .record = function->record, .result = param->type, .core = core,
-                .params = function->params, .count = j, .body = param->initializer,
+                .record = function->record, .result = result, .core = core,
+                .params = parameters, .count = j, .body = body,
                 .expression_body = true, .parameter_default = true,
             };
         }
