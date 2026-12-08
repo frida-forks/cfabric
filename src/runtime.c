@@ -2,6 +2,9 @@
  * CFabric — Dual-OS / Dual-ISA Runtime Fabric, W^X JIT Slab, Timer & dlsym FFI
  * ============================================================================ */
 #include "cfabric_ir.h"
+#if CF_FRONTEND_TS
+#include "frontend/ts/ts_runtime.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -515,12 +518,16 @@ static void *load_glib_library(bool gobject, int line) {
     cf_die(line, "%s is required for this call; set %s to its shared library", library, setting);
 }
 
-void cf_load_runtime_libraries(uint32_t libraries, int line) {
+void cf_load_host_runtime_libraries(uint32_t libraries, int line) {
     static void *glib, *gobject;
-    if ((g_cf.cli_flags & (CLI_HOSTED | CLI_VERILOG | CLI_BARE_METAL)) ||
-        g_cf.target_arch != HOST_ARCH || g_cf.target_os != HOST_OS) return;
     if ((libraries & CF_RUNTIME_GLIB) && !glib) glib = load_glib_library(false, line);
     if ((libraries & CF_RUNTIME_GOBJECT) && !gobject) gobject = load_glib_library(true, line);
+}
+
+void cf_load_runtime_libraries(uint32_t libraries, int line) {
+    if ((g_cf.cli_flags & (CLI_HOSTED | CLI_VERILOG | CLI_BARE_METAL)) ||
+        g_cf.target_arch != HOST_ARCH || g_cf.target_os != HOST_OS) return;
+    cf_load_host_runtime_libraries(libraries, line);
 }
 
 static void *cf_resolve_internal(const char *name, int loud) {
@@ -580,6 +587,12 @@ static void *cf_resolve_internal(const char *name, int loud) {
     if (strcmp(name, "signal")   == 0) return (void *)(uintptr_t)&signal;
     if (strcmp(name, "exit")     == 0) return (void *)(uintptr_t)&exit;
     if (strcmp(name, "cf_run_parallel") == 0) return (void *)(uintptr_t)&cf_run_parallel;
+#if CF_FRONTEND_TS
+    if (strncmp(name, "__cf_ts_", sizeof("__cf_ts_") - 1) == 0) {
+        void *address = cf_ts_resolve_runtime(name);
+        if (address) return address;
+    }
+#endif
 
     /* 3. Dynamic lookup in host libc/libSystem/libm via dlsym */
     void *sym = dlsym(RTLD_DEFAULT, name);

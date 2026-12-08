@@ -21,7 +21,7 @@
 /* --- Static Table Capacities --- */
 #define MAX_NODES         65534     /* 64K-2 netlist nodes (u16 before WIRE_NONE) */
 #define MAX_VERILOG_BLOCKS 4096
-#define MAX_CORES         4096       /* Up to 4096 C functions (IP Cores) */
+#define MAX_CORES         8192       /* Up to 8192 compiled functions (IP Cores) */
 #define MAX_LABELS        ((int)UINT16_MAX + 1) /* Label IDs fit GlobalInit.sym_id */
 #define MAX_FIXUPS        16384     /* Forward branch/call patch entries */
 #define MAX_LOCALS        512       /* Up to 512 scalar variables per function */
@@ -708,6 +708,7 @@ typedef struct {
                                 * the emitters give this core a real frame. */
     uint8_t  is_static;
     bool     has_checked_memory;
+    bool     checked_scalar_inline; /* Eligible for scalar-only inlining in a checked caller. */
     bool     checked_thread_worker;
     bool     checked_borrow_result;
     uint32_t start_node;
@@ -722,6 +723,7 @@ typedef struct {
     uint8_t  visibility;
     bool     no_inline;
     bool     inline_hint;
+    bool     no_fp_contract;  /* Keep floating-point multiply and add separately rounded. */
     bool     weak;
     FnNullability nullability;
     uint32_t local_mem_bytes;  /* Stack bytes for &local, local arrays & structs */
@@ -924,6 +926,12 @@ static inline bool cf_target_gpu(void) {
            g_cf.target_arch == ARCH_METAL;
 }
 
+static inline bool cf_target_checks_overflow(void) {
+    return !(g_cf.cli_flags & CLI_VERILOG) &&
+           (g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64 ||
+            g_cf.target_arch == ARCH_RV64 || g_cf.target_arch == ARCH_WASM);
+}
+
 /* Bulk block memory (OP_MEM_BLOCK) is emitted on the three native codegen
  * paths; the wasm, Verilog and GPU emitters have no case for it and keep the
  * per-element unrolled form. */
@@ -1114,8 +1122,13 @@ static inline uint16_t cf_ir_append(uint8_t op, uint8_t flags, uint8_t aux,
     g_cf.nodes[id] = (Node){op, flags, REG_NONE, aux, a, b, c, 0, imm};
     return id;
 }
+/* Update a live, thread-confined 64-bit count and return the new value.
+ * A retain can branch before overflow if given a label other than UINT32_MAX. */
+uint16_t cf_ir_update_refcount(uint16_t address, int32_t offset, bool retain, uint32_t overflow);
 uint32_t cf_store_literal(const void *data, size_t length);
-enum CfRuntimeLibrary { CF_RUNTIME_GLIB = 1u, CF_RUNTIME_GOBJECT = 2u };
+uint32_t cf_reserve_literal(size_t length);
+enum CfRuntimeLibrary { CF_RUNTIME_GLIB = 1u, CF_RUNTIME_GOBJECT = 2u, CF_RUNTIME_TS = 4u };
+void     cf_load_host_runtime_libraries(uint32_t libraries, int line);
 void     cf_load_runtime_libraries(uint32_t libraries, int line);
 void    *cf_resolve_extern(const char *name);
 
@@ -1172,9 +1185,9 @@ void     cf_run_parallel(cf_par_fn fn, int nchunks, void *ctx, int64_t trips);
 void     cf_set_par_threads(int n);
 int      cf_hw_threads(void);
 
-void     cf_lex_and_preprocess(const char *src);
+void     cf_lex_and_preprocess(const char *src, bool use_cli_defines);
 bool     cf_write_dependencies(FILE *out, const char *src, const char *path, const char *target);
-void     cf_synth_program(void);
+void     cf_synth_program(bool check_overflow);
 uint32_t cf_array_dimension(uint32_t length, uint32_t next, int line);
 CType    cf_array_element(CType t);
 uint32_t cf_type_size(CType t);
@@ -1359,6 +1372,9 @@ void     cf_netlist_dump(FILE *f, const char *tu_label);
 bool     cf_ir_validate(const char *stage);
 
 int      cf_compile_pipeline(const char *src);
+int      cf_compile_generated_c(const char *src, bool check_overflow);
 int      cf_codegen(int64_t start, int64_t parsed, int64_t lowered);
+int      cf_codegen_object_batches(int64_t start, int64_t parsed, int64_t lowered,
+                                   bool (*load)(void *), void *context);
 
 #endif /* CFABRIC_IR_H */

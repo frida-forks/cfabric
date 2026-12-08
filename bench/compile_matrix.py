@@ -71,7 +71,7 @@ GCC = find_gcc()
 FILES = sorted(glob.glob(os.path.join(ROOT, "tests", "programs", "*.c")))
 EXAMPLES = ["raytracer", "sort_merge", "sort_quick", "sudoku", "sudoku_dlx"]
 for e in EXAMPLES:
-    p = os.path.join(ROOT, "examples", e + ".c")
+    p = os.path.join(ROOT, "examples", "c", e + ".c")
     if os.path.exists(p):
         FILES.append(p)
 

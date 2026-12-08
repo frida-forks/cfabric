@@ -131,7 +131,7 @@ void vala_initialize_static_fields(VParser *p, uint16_t id) {
         const VField *field = &p->unit->fields[record->first_field + i];
         if (!field->static_member || !field->initializer) continue;
         p->pos = field->initializer;
-        VExpr value = vala_initializer(p, field->type);
+        VExpr value = vala_expected_expr(p, field->type);
         vala_expect(p, ';', "';' after static initializer");
         vala_assign(p, vala_field_storage(p, field, V_NONE), value, false);
     }

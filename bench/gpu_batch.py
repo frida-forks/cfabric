@@ -26,7 +26,7 @@ def main():
         src = os.path.join(td, "k." + suffix)
         exe = os.path.join(td, "bench")
         r = subprocess.run([CF, "--gpu=" + target,
-                            os.path.join(ROOT, "examples", "gpu", "vector_update.c"),
+                            os.path.join(ROOT, "examples", "c", "gpu", "vector_update.c"),
                             "-o", src], cwd=ROOT, capture_output=True, text=True)
         if r.returncode:
             print(f"FAIL: {target} emission failed", r.stderr[:200]); return 1

@@ -155,7 +155,8 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang make
+          # valac pulls in the VAPI bindings and GLib headers used by test-portable.
+          sudo apt-get install -y --no-install-recommends clang make valac
           clang --version
 
       - name: Build with warnings as errors

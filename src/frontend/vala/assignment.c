@@ -49,10 +49,10 @@ static bool ends_block(uint8_t op) {
 
 /* Propagate the union of possibly unassigned locals. Check reads after the
  * fixed point, so loops and switch arms work regardless of emission order. */
-static void transfer(const VAssignment *events, const VAssignmentBlock *block,
+static void transfer(const VUnit *u, const VAssignmentBlock *block,
                      uint64_t *state, bool diagnose, VAssignment *error) {
     for (size_t i = block->first_event; i < block->end_event; i++) {
-        VAssignment event = events[i];
+        VAssignment event = u->assignments[i];
         uint64_t *word = &state[event.local / 64];
         uint64_t bit = UINT64_C(1) << (event.local % 64);
         switch (event.kind) {
@@ -60,8 +60,8 @@ static void transfer(const VAssignment *events, const VAssignmentBlock *block,
         case V_ASSIGN_WRITE: *word &= ~bit; break;
         case V_ASSIGN_OUT_READ:
             if (diagnose && (*word & bit))
-                fprintf(stderr, "cfabric: line %d: warning: Vala: possibly unassigned out parameter '%.*s'\n",
-                        event.line, CF_STR_FMT(event.name));
+                vala_warn(u, event.source, event.line, "possibly unassigned out parameter '%.*s'",
+                          CF_STR_FMT(event.name));
             break;
         case V_ASSIGN_READ:
             if (diagnose && (*word & bit) && !error->name.len) *error = event;
@@ -118,7 +118,7 @@ void vala_check_assignments(VParser *p) {
         }
         if (last->op == OP_JMP || last->op == OP_BRZ || last->op == OP_BRNZ) {
             uint64_t value;
-            if (last->op == OP_JMP || !vala_contract_value(p, last->in0, NULL, 0, &value)) {
+            if (last->op == OP_JMP || !vala_contract_value(p, last->in0, &value)) {
                 block->next[1] = labels[last->imm];
             } else if ((value != 0) == (last->op == OP_BRNZ)) {
                 block->next[0] = labels[last->imm];
@@ -135,7 +135,7 @@ void vala_check_assignments(VParser *p) {
         block->queued = false;
         uint64_t state[ASSIGN_WORDS];
         memcpy(state, block->unassigned, sizeof(state));
-        transfer(u->assignments, block, state, false, NULL);
+        transfer(u, block, state, false, NULL);
         for (size_t edge = 0; edge < sizeof(block->next) / sizeof(*block->next); edge++) {
             uint32_t next = block->next[edge];
             if (next == count) continue;
@@ -155,7 +155,7 @@ void vala_check_assignments(VParser *p) {
     VAssignment error = {0};
     for (uint32_t i = 0; i < count; i++)
         if (blocks[i].reached)
-            transfer(u->assignments, &blocks[i], blocks[i].unassigned, true, &error);
+            transfer(u, &blocks[i], blocks[i].unassigned, true, &error);
     free(pending);
     free(blocks);
     u->assignment_count = 0;

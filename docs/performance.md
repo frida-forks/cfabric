@@ -162,7 +162,7 @@ The example-program table in §5.3 was collected in the baseline RV64GC profile;
 
 ## 5. Example Programs — End-to-End (compile + execution)
 
-Sections 1–4 measure isolated kernels. This section runs the **five flagship programs in `examples/`** (each a complete `main()` with `printf`/`malloc`) through CFabric, Clang and GCC on all three ISAs. Reproduce with `make bench-examples` ([`bench/examples_matrix.py`](../bench/examples_matrix.py)); raw output in [`bench/examples_results.txt`](../bench/examples_results.txt).
+Sections 1–4 measure isolated kernels. This section runs the **five flagship programs in `examples/c/`** (each a complete `main()` with `printf`/`malloc`) through CFabric, Clang and GCC on all three ISAs. Reproduce with `make bench-examples` ([`bench/examples_matrix.py`](../bench/examples_matrix.py)); raw output in [`bench/examples_results.txt`](../bench/examples_results.txt).
 
 **Methodology**
 - **Native (ARM64, x86-64)**: real compile + real execution time. Execution is the **minimum of 25 process runs** with the **process-startup constant subtracted** (a do-nothing binary built and launched the same way: ≈2.4 ms on ARM64, ≈12 ms for `arch -x86_64`/Rosetta). Without that correction macOS dyld startup alone would dominate these 2–10 ms programs. CFabric's execution time comes from its in-process `--stats` measurement, which excludes startup by construction.
@@ -222,7 +222,7 @@ branchless `cmpltsd`+`andnpd` selects — allocation and if-conversion depth.
 
 ### 5.5 The Juggler — Eric Graham's 1987 raytracer, realtime
 
-`make demo-juggler` runs Graham's own renderer (`examples/juggler/graham_rt1.c`,
+`make demo-juggler` runs Graham's own renderer (`examples/c/juggler/graham_rt1.c`,
 notice retained) over his own scene (`robot.dat`: 79 spheres, three chrome balls,
 a humanoid assembled from interpolated sphere chains) in a Cocoa window at 60 fps.
 The published 1987 source had no `.dat` reader, so `scene.c` is new; `bvh.c` is
@@ -257,7 +257,7 @@ had to use was never a performance trick, and the demo no longer uses one:
 its xyz tables are 2-D now, with frames bit-identical to the flattened version
 (0x69197e81d91a3f6b through both CFabric and clang).
 
-Full provenance, deviations and the animation design: [`examples/juggler/README.md`](../examples/juggler/README.md).
+Full provenance, deviations and the animation design: [`examples/c/juggler/README.md`](../examples/c/juggler/README.md).
 
 ---
 
@@ -302,7 +302,7 @@ are an exact worklist for fixed-point DCE (netlist-identical, ~10% off opt on
 the largest single TU) and fork-based parallel `--link`, which is opt-in by
 size and falls back to this sequential pipeline on any surprise.
 
-The scaling is the interesting part: on the largest input, `examples/sudoku_dlx.c`,
+The scaling is the interesting part: on the largest input, `examples/c/sudoku_dlx.c`,
 CFabric takes 1.77 ms pipeline / 5.46 ms wall against 28.5 ms (tcc), 180.9 ms
 (clang) and 281.1 ms (gcc) — CFabric's cost tracks the netlist, while the native
 compilers' tracks inlining and header parsing.
@@ -521,7 +521,7 @@ for variant in main nonull; do
     make -C "$tree" CC=clang lib
     clang -std=c99 -O2 -I"$tree/src" bench/benchmark_parser.c \
         -L"$tree" -lcfabric -Wl,-rpath,"$tree" -o "$bench_dir/bench-$variant"
-    "$bench_dir/bench-$variant" 500 examples/gameboy/gb_core.c
+    "$bench_dir/bench-$variant" 500 examples/c/gameboy/gb_core.c
 done
 git worktree remove "$bench_dir/main"
 ```
@@ -707,7 +707,7 @@ Two coordinated optimization rounds improved standalone native executables and i
 
 ### 8.3 Masked-blit SIMD template (Punity 2D+DSP)
 
-The 2D blit in `examples/punity/punity.h` is the hottest loop of the Punity
+The 2D blit in `examples/c/punity/punity.h` is the hottest loop of the Punity
 benchmark:
 
 ```c

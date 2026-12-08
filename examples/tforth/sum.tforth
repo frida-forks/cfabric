@@ -1,0 +1,19 @@
+( Sum a borrowed array, starting at its last element. )
+: sum_slice ( slice -- i64 )
+    0 swap slice-len swap
+    begin over 0 > while
+        swap 1 - swap
+        over slice@ -rot 2swap + -rot
+    repeat
+    drop drop
+;
+
+: main ( -- i64 )
+    3 slice-new
+    0 10 slice!
+    1 12 slice!
+    2 20 slice!
+    borrow sum_slice swap drop
+    "sum([10, 12, 20]) = " type
+    dup . 42 = if 0 else 1 then
+;

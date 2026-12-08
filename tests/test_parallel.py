@@ -40,7 +40,7 @@ def main():
     # 1. Byte-identical output on every shipped example.
     examples = ["raytracer.c", "sort_merge.c", "sort_quick.c", "sudoku.c", "sudoku_dlx.c"]
     for ex in examples:
-        path = os.path.join(ROOT, "examples", ex)
+        path = os.path.join(ROOT, "examples", "c", ex)
         serial = run([path])
         par = run(["--parallel", path])
         ok = (serial.returncode == par.returncode == 0 and
@@ -49,7 +49,7 @@ def main():
               f"serial_rc={serial.returncode} par_rc={par.returncode}")
 
     # 2. Determinism: the reduction fold order is fixed by chunk index.
-    ray = os.path.join(ROOT, "examples", "raytracer.c")
+    ray = os.path.join(ROOT, "examples", "c", "raytracer.c")
     outs = {run(["--parallel", ray]).stdout for _ in range(5)}
     check("raytracer: 5 runs produce 1 distinct output", len(outs) == 1,
           f"{len(outs)} distinct")

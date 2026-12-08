@@ -6,7 +6,7 @@ full benchmark corpus (bench/benchmark_vs_clang.py) or any standalone C file.
 
 Usage:
     python3 tools/gap_diff.py --all [--topo] [--entropy]
-    python3 tools/gap_diff.py --examples [--topo] [--entropy]   # examples/allalgorithms/*.c
+    python3 tools/gap_diff.py --examples [--topo] [--entropy]   # examples/c/allalgorithms/*.c
     python3 tools/gap_diff.py "DLX"
     python3 tools/gap_diff.py path/to/file.c
     python3 tools/gap_diff.py --all --reps 5 --json /tmp/gaps.json
@@ -25,7 +25,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CF = os.path.join(ROOT, "cfabric")
-CF_EXAMPLES = os.path.join(ROOT, "examples", "allalgorithms")
+CF_EXAMPLES = os.path.join(ROOT, "examples", "c", "allalgorithms")
 
 # ARM64 instruction-family classifiers
 BR_COND_RE = re.compile(r"^(b\.[a-z]+|cbz|cbnz|tbz|tbnz)$")

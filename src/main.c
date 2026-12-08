@@ -251,7 +251,7 @@ static void die_trailing_args(int argc, char **argv, int start) {
 
 static bool needs_native_link(int argc, char **argv, bool *compile_only) {
     bool output = false, first_artifact = false, artifact = false, link_flag = false, jobs = false;
-    bool vala_source = false, c_source = false;
+    bool vala_source = false, c_source = false, ts_source = false, typed_forth_source = false;
     int files = 0;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -279,11 +279,15 @@ static bool needs_native_link(int argc, char **argv, bool *compile_only) {
             if (!binary) {
                 vala_source |= source_suffix(arg, ".vala");
                 c_source |= source_suffix(arg, ".c") || source_suffix(arg, ".i");
+                ts_source |= CF_FRONTEND_TS && source_suffix(arg, ".ts");
+                typed_forth_source |= CF_FRONTEND_TYPED_FORTH && cf_frontend_detect(arg) == CF_LANG_TYPED_FORTH;
             }
             files++;
         }
     }
-    return first_artifact || link_flag || (output && (artifact || (vala_source && c_source) || (jobs && files > 1)));
+    return first_artifact || link_flag ||
+           (output && (artifact || (vala_source && c_source) ||
+                       ((jobs || ts_source || typed_forth_source) && files > 1)));
 }
 
 static enum {
@@ -549,19 +553,47 @@ static void require_native_package(const char *name) {
     cf_pkg_config_resolve(g_cf.packages);
 }
 
-static int link_hosted(char *const base[]) {
+#if CF_FRONTEND_TS
+static int stage_ts_runtime(const char *dir, char *path, size_t capacity) {
+    static const unsigned char archive[] = {
+#include "../build/cf_ts_runtime.inc"
+    };
+    snprintf(path, capacity, "%s/libcf_ts_runtime.a", dir);
+    FILE *file = fopen(path, "wb");
+    if (file) {
+        size_t bytes = fwrite(archive, 1, sizeof(archive), file);
+        if (fclose(file) == 0 && bytes == sizeof(archive)) return 0;
+    }
+    fprintf(stderr, "cfabric: cannot stage TypeScript runtime '%s'\n", path);
+    return 1;
+}
+#endif
+
+static int link_hosted(char *const base[], const char *dir) {
     if (g_cf.required_libraries & CF_RUNTIME_GOBJECT) require_native_package("gobject-2.0");
     if (g_cf.required_libraries & CF_RUNTIME_GLIB) require_native_package("glib-2.0");
     size_t count;
     char *const *libs = cf_pkg_config_libs(g_cf.packages, &count);
-    if (!count) return run_cc(base, "link executable");
+    char ts_archive[PATH_MAX + sizeof("/libcf_ts_runtime.a")] = "";
+#if CF_FRONTEND_TS
+    if ((g_cf.required_libraries & CF_RUNTIME_TS) &&
+        stage_ts_runtime(dir, ts_archive, sizeof(ts_archive)) != 0) {
+        unlink(ts_archive);
+        return 1;
+    }
+#else
+    (void)dir;
+#endif
+    if (!count && !ts_archive[0]) return run_cc(base, "link executable");
     size_t argc = 0;
     while (base[argc]) argc++;
-    char **args = calloc(argc + count + 1, sizeof(*args));
+    char **args = calloc(argc + count + 2, sizeof(*args));
     if (!args) cf_die(0, "cannot allocate package linker arguments");
     memcpy(args, base, argc * sizeof(*args));
-    memcpy(args + argc, libs, count * sizeof(*args));
+    if (count) memcpy(args + argc, libs, count * sizeof(*args));
+    if (ts_archive[0]) args[argc + count] = ts_archive;
     int rc = run_cc(args, "link executable");
+    if (ts_archive[0]) unlink(ts_archive);
     free(args);
     return rc;
 }
@@ -613,14 +645,14 @@ static int write_hosted(const char *input, const char *output, bool object) {
                 char *args[] = {"cc", "-O2", "-pie", object_path, par_rt_path,
                                 "-o", binary, "-lm", "-ldl", "-lpthread", NULL};
 #endif
-                rc = link_hosted(args);
+                rc = link_hosted(args, temp_dir);
             } else {
 #ifdef __APPLE__
                 char *args[] = {"cc", object_path, "-o", binary, "-lm", NULL};
 #else
                 char *args[] = {"cc", "-pie", object_path, "-o", binary, "-lm", "-ldl", NULL};
 #endif
-                rc = link_hosted(args);
+                rc = link_hosted(args, temp_dir);
             }
         }
         if (par_rt_path[0]) unlink(par_rt_path);
@@ -663,7 +695,7 @@ static pid_t start_link_input(const char *source, const char *object, bool paral
         fprintf(stderr, "%s\n", g_cf.last_err);
         _exit(1);
     }
-    cf_frontend_compile(input_language(source), text);
+    cf_frontend_compile(input_language(source), text, source);
     _exit(write_hosted_object(object));
 }
 
@@ -750,11 +782,25 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     args[arg_end++] = "-o";
     args[arg_end++] = binary;
     if (pkg_count) memcpy(args + arg_end, pkg_libs, pkg_count * sizeof(*args));
-    int c_count = 0, vala_count = 0, first_vala = -1;
+    int link_arg_count = arg_end + (int)pkg_count;
+    char ts_archive[PATH_MAX + sizeof("/libcf_ts_runtime.a")] = "";
+#if CF_FRONTEND_TS
+    for (int i = 0; i < count && rc == 0; i++) {
+        const char *input = inputs[i];
+        if (link_option_has_arg(input)) { i++; continue; }
+        if (input[0] == '-') continue;
+        if (is_link_artifact(input) || input_language(input) == CF_LANG_TS) {
+            rc = stage_ts_runtime(temp_dir, ts_archive, sizeof(ts_archive));
+            if (rc == 0) args[link_arg_count++] = ts_archive;
+            break;
+        }
+    }
+#endif
+    int source_count = 0, vala_count = 0, first_vala = -1;
     const char **vala_paths = calloc((size_t)count, sizeof(*vala_paths));
     if (!vala_paths) cf_die(0, "cannot allocate Vala linker inputs");
 #ifdef __APPLE__
-    int c_index = 0;
+    int source_index = 0;
     bool can_overlap = pkg_count == 0;
 #endif
     for (int i = 0; i < count && rc == 0; i++) {
@@ -770,12 +816,14 @@ static int link_native(char *const inputs[], int count, const char *output, bool
             can_overlap = false;
 #endif
         if (link_option_has_arg(inputs[i])) { i++; continue; }
-        if (inputs[i][0] == '-') continue;
+        if (inputs[i][0] == '-' || is_link_artifact(inputs[i])) continue;
         const char *suffix = strrchr(inputs[i], '.');
         bool c_source = suffix && (!strcmp(suffix, ".c") || !strcmp(suffix, ".i"));
-        bool vala_source = !is_link_artifact(inputs[i]) && input_language(inputs[i]) == CF_LANG_VALA;
-        if (!c_source && !vala_source) continue;
-        if (vala_source) {
+        CfLanguage language = input_language(inputs[i]);
+        if (!c_source && language != CF_LANG_VALA && language != CF_LANG_TS &&
+            language != CF_LANG_FAB && language != CF_LANG_TYPED_FORTH)
+            continue;
+        if (language == CF_LANG_VALA) {
             vala_paths[vala_count++] = inputs[i];
             if (first_vala >= 0) {
                 args[i + first] = NULL;
@@ -792,19 +840,19 @@ static int link_native(char *const inputs[], int count, const char *output, bool
             break;
         }
         args[i + first] = object;
-        c_count++;
+        source_count++;
 #ifdef __APPLE__
-        c_index = i + first;
+        source_index = i + first;
 #endif
     }
 #ifdef __APPLE__
     NativeLink link = {0};
-    if (rc == 0 && can_overlap && vala_count <= 1 && c_count == 1 && !(g_cf.par_threads > 0 && !g_cf.par_unroll))
-        link = start_native_link(args, &args[c_index], inputs[c_index - first]);
+    if (rc == 0 && can_overlap && vala_count <= 1 && source_count == 1 && !(g_cf.par_threads > 0 && !g_cf.par_unroll))
+        link = start_native_link(args, &args[source_index], inputs[source_index - first]);
 #endif
     if (jobs < 1) jobs = 1;
     if (jobs > 32) jobs = 32;
-    if (jobs > c_count) jobs = c_count;
+    if (jobs > source_count) jobs = source_count;
     const char *action = "compile native link input";
     int active = 0;
     for (int i = 0; i < count && rc == 0; i++) {
@@ -824,18 +872,18 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     while (active-- > 0) rc |= wait_for_tool(-1, action);
     bool linked = false;
 #ifdef __APPLE__
-    if (link.pid) linked = wait_native_link(link, args[c_index], rc == 0);
+    if (link.pid) linked = wait_native_link(link, args[source_index], rc == 0);
 #endif
     if (rc == 0 && !linked && vala_count <= 1) {
         rc = run_cc(args, shared ? "link shared library" : "link executable");
     } else if (rc == 0 && !linked) {
-        char **link_args = calloc((size_t)arg_end + pkg_count + 1, sizeof(*link_args));
+        char **link_args = calloc((size_t)link_arg_count + 1, sizeof(*link_args));
         if (!link_args) {
             fprintf(stderr, "cfabric: cannot allocate native linker arguments\n");
             rc = 1;
         } else {
             int used = 0;
-            for (size_t i = 0; i < (size_t)arg_end + pkg_count; i++)
+            for (int i = 0; i < link_arg_count; i++)
                 if (args[i]) link_args[used++] = args[i];
             rc = run_cc(link_args, shared ? "link shared library" : "link executable");
             free(link_args);
@@ -859,6 +907,7 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     free(vala_paths);
     unlink(binary);
     if (par_rt_path[0]) unlink(par_rt_path);
+    if (ts_archive[0]) unlink(ts_archive);
     rmdir(temp_dir);
     free(args);
     return rc;
@@ -1307,10 +1356,7 @@ int main(int argc, char **argv) {
 #if CF_FRONTEND_VALA
     vala_cli_prepare_api(shared && uses_vala_source(native_inputs, native_count));
 #endif
-    if ((g_cf.cli_flags & CLI_OVERFLOW) &&
-        (g_cf.cli_flags & CLI_VERILOG ||
-         !(g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64 ||
-           g_cf.target_arch == ARCH_RV64 || g_cf.target_arch == ARCH_WASM)))
+    if ((g_cf.cli_flags & CLI_OVERFLOW) && !cf_target_checks_overflow())
         cf_die(0, "--overflow-checks requires ARM64, x86-64, RV64 or wasm");
     if (g_cf.cli_flags & CLI_CHECKED) {
         if (!CF_FRONTEND_CHECKED_C) cf_die(0, "checked C was disabled at build time");
@@ -1400,15 +1446,15 @@ int main(int argc, char **argv) {
         }
     }
 #if CF_FRONTEND_VALA
-    if (posix_package && !(input_arg && input_language(input_arg) == CF_LANG_VALA) &&
-        !uses_vala_source(native_inputs, native_count) && !uses_vala_source(link_inputs, link_count)) {
+    bool vala_source = (input_arg && input_language(input_arg) == CF_LANG_VALA) ||
+        ((g_cf.cli_flags & CLI_INLINE_CODE) && g_language == CF_LANG_VALA) ||
+        uses_vala_source(native_inputs, native_count) || uses_vala_source(link_inputs, link_count);
+    if (vala_source) {
+        vala_prepare_bindings(posix_package);
+    } else if (posix_package) {
         if (!g_cf.packages) g_cf.packages = cf_pkg_config_new();
         cf_pkg_config_add(g_cf.packages, "posix");
     }
-    if ((input_arg && input_language(input_arg) == CF_LANG_VALA) ||
-        ((g_cf.cli_flags & CLI_INLINE_CODE) && g_language == CF_LANG_VALA) ||
-        uses_vala_source(native_inputs, native_count) || uses_vala_source(link_inputs, link_count))
-        vala_prepare_bindings();
 #endif
     configure_packages();
     if (g_cf.packages && (special_output || g_cf.target_os != HOST_OS || g_cf.target_arch != HOST_ARCH))
@@ -1590,7 +1636,7 @@ int main(int argc, char **argv) {
         vala_compile_files(vala_inputs, vala_input_count);
     } else
 #endif
-    cf_frontend_compile(lang, source);
+    cf_frontend_compile(lang, source, (g_cf.cli_flags & CLI_INLINE_CODE) ? NULL : input_arg);
     cf_set_par_threads(g_cf.par_threads);
 
     bool batched_object = g_cf.object_ir_batched;

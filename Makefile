@@ -8,25 +8,27 @@ CC      := cc
 CFABRIC_VERSION := $(shell cat VERSION 2>/dev/null || echo unknown)
 CFLAGS  := -O2 -Wall -Wextra -std=c99 -Isrc -Isrc/ir -Isrc/frontend -Isrc/arch -Isrc/gpu -Isrc/fpga -Isrc/micro -Iinclude -MMD -MP
 
-FRONTENDS ?= c fab vala
+FRONTENDS ?= c fab vala ts tforth
 LEGACY_MICRO ?= $(if $(filter c,$(FRONTENDS)),1,0)
 CHECKED_C ?= $(if $(filter c,$(FRONTENDS)),1,0)
 
 ifeq ($(strip $(FRONTENDS)),)
-    $(error FRONTENDS must select at least one of c, fab, vala)
+    $(error FRONTENDS must select at least one of c, fab, vala, ts, tforth)
 endif
-ifneq ($(filter-out c fab vala,$(FRONTENDS)),)
+ifneq ($(filter-out c fab vala ts tforth,$(FRONTENDS)),)
     $(error unknown frontend in FRONTENDS=$(FRONTENDS))
 endif
 ifeq ($(filter c,$(FRONTENDS)),)
-    ifneq ($(filter fab,$(FRONTENDS))$(filter 1,$(LEGACY_MICRO) $(CHECKED_C)),)
-        $(error Fab, the legacy micro-languages, and checked C require the C frontend)
+    ifneq ($(filter fab tforth,$(FRONTENDS))$(filter 1,$(LEGACY_MICRO) $(CHECKED_C)),)
+        $(error Fab, Typed Forth, the legacy micro-languages, and checked C require the C frontend)
     endif
 endif
 
 FRONTEND_FLAGS := -DCF_FRONTEND_C=$(if $(filter c,$(FRONTENDS)),1,0) \
                   -DCF_FRONTEND_FAB=$(if $(filter fab,$(FRONTENDS)),1,0) \
                   -DCF_FRONTEND_VALA=$(if $(filter vala,$(FRONTENDS)),1,0) \
+                  -DCF_FRONTEND_TS=$(if $(filter ts,$(FRONTENDS)),1,0) \
+                  -DCF_FRONTEND_TYPED_FORTH=$(if $(filter tforth,$(FRONTENDS)),1,0) \
                   -DCF_LEGACY_MICRO=$(if $(filter 1,$(LEGACY_MICRO)),1,0) \
                   -DCF_FRONTEND_CHECKED_C=$(if $(filter 1,$(CHECKED_C)),1,0)
 FRONTEND_SRCS := src/frontend/frontend.c \
@@ -98,7 +100,7 @@ else
     LIB_LDFLAGS    := -shared -Wl,-Bsymbolic -Wl,--no-as-needed -ldl -lm
 endif
 
-.PHONY: all lib x64 clean test test-gpu test-par test-portable test-vala test-checked check asan size fuzz install uninstall \
+.PHONY: all lib x64 clean test test-gpu test-par test-portable test-vala test-ts test-tforth test-checked check asan size fuzz install uninstall \
         bench-gpu-objects \
         test-xtensa-enc test-xtensa-qemu test-rv64-enc test-oracles density-report \
         test-windows \
@@ -131,6 +133,27 @@ build/.cflags: FORCE | build
 build/%.o: src/%.c src/ir/cfabric_ir.h include/cfabric.h build/.cflags | build
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(FRONTEND_FLAGS) $(CFLAGS) -c -o $@ $<
+
+ifneq ($(filter ts,$(FRONTENDS)),)
+TS_RUNTIME := build/libcf_ts_runtime.a
+TS_RUNTIME_OBJS := build/ts_runtime_standalone.o build/ts_json_standalone.o
+
+$(TS_RUNTIME_OBJS): build/%_standalone.o: src/frontend/ts/%.c build/.cflags | build
+	$(CC) $(CPPFLAGS) $(filter-out -fsanitize% -fprofile% -fcoverage% -flto%,$(CFLAGS)) -c -o $@ $<
+
+-include $(TS_RUNTIME_OBJS:.o=.d)
+
+$(TS_RUNTIME): $(TS_RUNTIME_OBJS)
+	$(AR) rcs $@.tmp $^
+	mv $@.tmp $@
+
+# The CLI ships its small standalone runtime inside the compiler binary.
+build/cf_ts_runtime.inc: $(TS_RUNTIME)
+	LC_ALL=C od -An -v -tu1 $< | awk '{for (i=1; i<=NF; i++) printf "%s,", $$i; print ""}' > $@.tmp
+	mv $@.tmp $@
+
+build/main.o: build/cf_ts_runtime.inc
+endif
 
 # -MMD -MP (see CFLAGS) keeps a .d beside every .o, so a header edit rebuilds
 # whatever includes it -- including headers added later, which the previous
@@ -174,6 +197,8 @@ test: all x64
 	python3 tests/test_libcfabric.py
 	$(MAKE) test-checked
 	python3 tests/test_vala.py
+	python3 tests/test_ts.py
+	$(if $(filter tforth,$(FRONTENDS)),python3 tests/test_tforth.py)
 	python3 tests/test_pkgconfig.py
 	python3 tests/test_verilog_and_bm.py
 	python3 tests/test_rv64_qemu.py
@@ -388,6 +413,12 @@ bench-gpu-all-kernels: all
 test-vala: all
 	python3 tests/test_vala.py
 
+test-ts: all
+	python3 tests/test_ts.py
+
+test-tforth: all
+	python3 tests/test_tforth.py
+
 CHECKED_TEST_OBJS := $(if $(filter 1,$(CHECKED_C)),,build/ir/checked.o)
 build/test_checked_ir build/test_checked_cleanup build/test_checked_borrows build/test_checked_heap: build/%: tests/%.c $(CHECKED_TEST_OBJS) $(LIB_TARGET)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $< $(CHECKED_TEST_OBJS) ./$(LIB_TARGET) -Wl,-rpath,'$(CURDIR)'
@@ -400,6 +431,8 @@ test-checked: build/test_checked_ir build/test_checked_cleanup build/test_checke
 test-portable: all
 	$(MAKE) test-checked
 	python3 tests/test_vala.py
+	python3 tests/test_ts.py
+	$(if $(filter tforth,$(FRONTENDS)),python3 tests/test_tforth.py)
 	python3 tests/test_pkgconfig.py
 	python3 tests/test_gpu_targets.py
 	python3 tests/run_tests.py
@@ -474,7 +507,7 @@ doom-run: all
 	python3 tools/doom_link.py --doom "$(DOOM_SRC)" --run --iwad "$(DOOM_WAD)" \
 	    --frame "$(DOOM_FRAME)" \
 	    $(if $(DOOM_ARGS),--args "$(DOOM_ARGS)",) \
-	    --port examples/doom/port_headless.c --driver examples/doom/driver.c
+	    --port examples/c/doom/port_headless.c --driver examples/c/doom/driver.c
 
 # Play it in a native Cocoa window: the engine is JIT-linked by libcfabric and
 # calls the six DG_* hooks as host functions -- no SDL, no third-party deps.
@@ -484,7 +517,7 @@ doom-play: all
 	@test -n "$(DOOM_SRC)" || { echo "set DOOM_SRC=/path/to/doomgeneric"; exit 1; }
 	@test -f "$(DOOM_WAD)" || { echo "no WAD at $(DOOM_WAD) (try: make doom-wad)"; exit 1; }
 	$(CC) -O2 -fobjc-arc -DNORMALUNIX -DLINUX -Iinclude -I"$(DOOM_SRC)" \
-	      -o doom_mac examples/doom/doom_mac.m examples/doom/doom_audio.m \
+	      -o doom_mac examples/c/doom/doom_mac.m examples/c/doom/doom_audio.m \
 	      -L$(CURDIR) -lcfabric -framework Cocoa -framework AudioToolbox \
 	      -Wl,-rpath,$(CURDIR)
 	./doom_mac --doom "$(DOOM_SRC)" --iwad "$(DOOM_WAD)" $(DOOM_ARGS)
@@ -525,17 +558,17 @@ bench-doom: all
 	@test -n "$(DOOM_SRC)" || { echo "set DOOM_SRC=/path/to/doomgeneric"; exit 1; }
 	python3 bench/doom_matrix.py --doom "$(DOOM_SRC)"
 
-# --- TIGR demo (real 2D rasteriser, see examples/tigr/README.md) ---
-TIGR_DIR  := $(CURDIR)/examples/tigr
+# --- TIGR demo (real 2D rasteriser, see examples/c/tigr/README.md) ---
+TIGR_DIR  := $(CURDIR)/examples/c/tigr
 SDL2_DIR  := $(shell brew --prefix sdl2 2>/dev/null || echo /opt/homebrew)
 
 demo-tigr: all
-	./cfabric examples/tigr/tigr_demo.c
+	./cfabric examples/c/tigr/tigr_demo.c
 	@echo "wrote tigr_demo.ppm  (open tigr_demo.ppm)"
 
 demo-tigr-window: all
-	$(CC) -O2 -Iinclude -Iexamples/tigr -I$(SDL2_DIR)/include/SDL2 \
-	      -DTIGR_DIR='"$(TIGR_DIR)"' -o tigr_sdl examples/tigr/tigr_sdl.c \
+	$(CC) -O2 -Iinclude -Iexamples/c/tigr -I$(SDL2_DIR)/include/SDL2 \
+	      -DTIGR_DIR='"$(TIGR_DIR)"' -o tigr_sdl examples/c/tigr/tigr_sdl.c \
 	      -L$(CURDIR) -lcfabric -L$(SDL2_DIR)/lib -lSDL2 \
 	      -Wl,-rpath,$(CURDIR) -Wl,-rpath,$(SDL2_DIR)/lib
 	@echo "running tigr_sdl (ESC to quit)..."
@@ -543,8 +576,8 @@ demo-tigr-window: all
 
 # Same cart, native Cocoa window: no SDL, no GL — AppKit + CoreGraphics only.
 demo-tigr-cocoa: all
-	$(CC) -O2 -fobjc-arc -Iinclude -Iexamples/tigr \
-	      -DTIGR_DIR='"$(TIGR_DIR)"' -o tigr_cocoa examples/tigr/tigr_cocoa.m \
+	$(CC) -O2 -fobjc-arc -Iinclude -Iexamples/c/tigr \
+	      -DTIGR_DIR='"$(TIGR_DIR)"' -o tigr_cocoa examples/c/tigr/tigr_cocoa.m \
 	      -L$(CURDIR) -lcfabric -framework Cocoa -framework ImageIO -framework AudioToolbox \
 	      -Wl,-rpath,$(CURDIR)
 	@echo "running tigr_cocoa (ESC to quit)..."
@@ -552,8 +585,8 @@ demo-tigr-cocoa: all
 
 # Same host, auto-playing Pong cart
 demo-tigr-pong: all
-	$(CC) -O2 -fobjc-arc -Iinclude -Iexamples/tigr \
-	      -DTIGR_DIR='"$(TIGR_DIR)"' -o tigr_cocoa examples/tigr/tigr_cocoa.m \
+	$(CC) -O2 -fobjc-arc -Iinclude -Iexamples/c/tigr \
+	      -DTIGR_DIR='"$(TIGR_DIR)"' -o tigr_cocoa examples/c/tigr/tigr_cocoa.m \
 	      -L$(CURDIR) -lcfabric -framework Cocoa -framework ImageIO -framework AudioToolbox \
 	      -Wl,-rpath,$(CURDIR)
 	@echo "running Pong (ESC to quit)..."
@@ -561,33 +594,33 @@ demo-tigr-pong: all
 
 # --- The Juggler: Eric Graham's 1987 raytracer + scene, realtime (Cocoa only) ---
 # The cart is four translation units that the host inlines into one JIT input;
-# see examples/tigr/tigr_host.h and examples/juggler/README.md.
-JUGGLER_PARTS := --include examples/juggler/graham_rt1.c \
-                 --include examples/juggler/bvh.c \
-                 --include examples/juggler/scene.c \
-                 --include examples/juggler/juggler_core.c
+# see examples/c/tigr/tigr_host.h and examples/c/juggler/README.md.
+JUGGLER_PARTS := --include examples/c/juggler/graham_rt1.c \
+                 --include examples/c/juggler/bvh.c \
+                 --include examples/c/juggler/scene.c \
+                 --include examples/c/juggler/juggler_core.c
 
 # Depends on $(LIB_TARGET): the host links -lcfabric, so a rebuilt library has
 # to relink this binary or it keeps running stale code (an rpath baked in by an
 # older build is what made `make test` fail on a moved checkout).
-tigr_cocoa: $(LIB_TARGET) examples/tigr/tigr_cocoa.m examples/tigr/tigr_host.h
-	$(CC) -O2 -fobjc-arc -Iinclude -Iexamples/tigr \
-	      -DTIGR_DIR='"$(TIGR_DIR)"' -o tigr_cocoa examples/tigr/tigr_cocoa.m \
+tigr_cocoa: $(LIB_TARGET) examples/c/tigr/tigr_cocoa.m examples/c/tigr/tigr_host.h
+	$(CC) -O2 -fobjc-arc -Iinclude -Iexamples/c/tigr \
+	      -DTIGR_DIR='"$(TIGR_DIR)"' -o tigr_cocoa examples/c/tigr/tigr_cocoa.m \
 	      -L$(CURDIR) -lcfabric -framework Cocoa -framework ImageIO -framework AudioToolbox \
 	      -Wl,-rpath,$(CURDIR)
 
 demo-juggler: tigr_cocoa
 	@echo "running the Juggler (ESC to quit)..."
-	./tigr_cocoa $(JUGGLER_PARTS) --cart examples/juggler/juggler_cart.c
+	./tigr_cocoa $(JUGGLER_PARTS) --cart examples/c/juggler/juggler_cart.c
 
 demo-gameboy-web: all
 	@mkdir -p build
-	./cfabric --wasm -o build/gb_core.wasm examples/gameboy/gb_core.c
+	./cfabric --wasm -o build/gb_core.wasm examples/c/gameboy/gb_core.c
 	@echo ""
 	@echo "Game Boy WebAssembly demo ready (build/gb_core.wasm)."
 	@echo "Serve the repo root, then open the page:"
-	@echo "  make demo-gameboy-web-serve          # or: python3 examples/gameboy/web/serve.py"
-	@echo "  open http://localhost:8000/examples/gameboy/web/"
+	@echo "  make demo-gameboy-web-serve          # or: python3 examples/c/gameboy/web/serve.py"
+	@echo "  open http://localhost:8000/examples/c/gameboy/web/"
 
 # Builds the module, then serves the repo root so the page can fetch
 # build/gb_core.wasm and the vendored ROMs. Ctrl-C to stop.
@@ -597,28 +630,28 @@ PORT ?= 8000
 BIND ?= 127.0.0.1
 demo-gameboy-web-serve: demo-gameboy-web
 	@echo ""
-	@python3 examples/gameboy/web/serve.py --port $(PORT) --bind $(BIND) --root .
+	@python3 examples/c/gameboy/web/serve.py --port $(PORT) --bind $(BIND) --root .
 
 demo-gameboy-wasm: all
 	@echo "building the Game Boy core to WebAssembly and running Libbet for 600 frames..."
 	@mkdir -p build
-	./cfabric --wasm -o build/gb_core.wasm examples/gameboy/gb_core.c
-	node examples/gameboy/gb_wasm.js build/gb_core.wasm examples/gameboy/roms/libbet.gb 600
+	./cfabric --wasm -o build/gb_core.wasm examples/c/gameboy/gb_core.c
+	node examples/c/gameboy/gb_wasm.js build/gb_core.wasm examples/c/gameboy/roms/libbet.gb 600
 
 demo-gameboy: tigr_cocoa
 	@echo "running the Game Boy -- Libbet (arrows/X/Z/Return/Shift, ESC to quit, sound on)..."
-	./tigr_cocoa --include examples/gameboy/gb_core.c --cart examples/gameboy/gb_cart.c
+	./tigr_cocoa --include examples/c/gameboy/gb_core.c --cart examples/c/gameboy/gb_cart.c
 
 # The generated code, drawn: the Game Boy core's netlist tiled by node kind,
 # aggregated by RTL role, and attributed to the biggest IP cores. Regenerate
 # after codegen changes; the figure is derived, never hand-edited.
 fpga-mosaic: all
-	@python3 tools/netlist_svg.py examples/gameboy/gb_core.c -o docs/img/gb_netlist.svg
+	@python3 tools/netlist_svg.py examples/c/gameboy/gb_core.c -o docs/img/gb_netlist.svg
 
 # The wiring, not just the composition: every node and every edge of the core,
 # as a poster plus a self-contained pan/zoom viewer, plus one labelled core.
 netlist-graph: all
-	@python3 tools/netlist_graph.py examples/gameboy/gb_core.c \
+	@python3 tools/netlist_graph.py examples/c/gameboy/gb_core.c \
 		--poster docs/img/gb_netlist_graph.svg \
 		--viewer docs/netlist/gb_netlist.html \
 		--core gb_render_line --core-svg docs/img/gb_netlist_core.svg
@@ -627,7 +660,7 @@ netlist-graph: all
 # i.e. roughly what a 4-bit-per-channel HAM-6 display could show.
 demo-juggler-ham: tigr_cocoa
 	@echo "running the Juggler, HAM-6 style (ESC to quit)..."
-	./tigr_cocoa --define JUGGLER_HAM=1 $(JUGGLER_PARTS) --cart examples/juggler/juggler_cart.c
+	./tigr_cocoa --define JUGGLER_HAM=1 $(JUGGLER_PARTS) --cart examples/c/juggler/juggler_cart.c
 
 clean:
 	rm -rf build build_x64 $(TARGET) $(LIB_TARGET) cfabric-x64 libcfabric-x64.dylib \
@@ -701,12 +734,18 @@ install: all
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/lib/pkgconfig
 	$(INSTALL) -m 755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/$(TARGET)
 	$(INSTALL) -m 644 include/cfabric.h $(DESTDIR)$(PREFIX)/include/cfabric.h
+	$(INSTALL) -m 644 include/cfabric-native.d.ts $(DESTDIR)$(PREFIX)/include/cfabric-native.d.ts
 	$(INSTALL) -m 644 $(LIB_TARGET) $(DESTDIR)$(PREFIX)/lib/$(LIB_TARGET)
+ifneq ($(TS_RUNTIME),)
+	$(INSTALL) -m 644 $(TS_RUNTIME) $(DESTDIR)$(PREFIX)/lib/libcf_ts_runtime.a
+endif
 	@printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: cfabric\nDescription: CFabric C99 compiler and embeddable micro-JIT\nVersion: %s\nLibs: -L$${libdir} -lcfabric\nCflags: -I$${includedir}\n' \
 	  '$(PREFIX)' '$(CFABRIC_VERSION)' > $(DESTDIR)$(PREFIX)/lib/pkgconfig/cfabric.pc
 
 uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/lib/libcf_ts_runtime.a
 	rm -f $(DESTDIR)$(PREFIX)/bin/$(TARGET) \
 	      $(DESTDIR)$(PREFIX)/include/cfabric.h \
+	      $(DESTDIR)$(PREFIX)/include/cfabric-native.d.ts \
 	      $(DESTDIR)$(PREFIX)/lib/$(LIB_TARGET) \
 	      $(DESTDIR)$(PREFIX)/lib/pkgconfig/cfabric.pc

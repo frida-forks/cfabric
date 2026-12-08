@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real-library test: TIGR (TIny GRaphics) CPU rasteriser compiled by CFabric.
 
-examples/tigr/ vendors tigr's backend-free core (tigr_bitmaps.c + tigr_utils.c,
+examples/c/tigr/ vendors tigr's backend-free core (tigr_bitmaps.c + tigr_utils.c,
 with TIGR_HEADLESS) — the same drawing primitives, alpha/tint blits, clipping
 and bitmap font that a tigr program uses, minus the platform window layer
 (Objective-C on macOS, X11, GDI, GL), which the SDL host in tigr_sdl.c replaces.
@@ -18,7 +18,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CART_HASHES = {}   # cart -> {host: hash}, compared across hosts
 CF = os.path.join(ROOT, "cfabric")
-DEMO = os.path.join(ROOT, "examples", "tigr", "tigr_demo.c")
+DEMO = os.path.join(ROOT, "examples", "c", "tigr", "tigr_demo.c")
 
 
 def run(cmd, cwd=None, timeout=180):
@@ -74,10 +74,10 @@ def test_sdl_host_headless():
     if not cc or not os.path.isdir(sdl_inc):
         print("  [SKIP] SDL2 headers not found (brew install sdl2)")
         return
-    src = os.path.join(ROOT, "examples", "tigr", "tigr_sdl.c")
+    src = os.path.join(ROOT, "examples", "c", "tigr", "tigr_sdl.c")
     with tempfile.TemporaryDirectory() as td:
         binp = os.path.join(td, "tigr_sdl")
-        tigr_dir = os.path.join(ROOT, "examples", "tigr")
+        tigr_dir = os.path.join(ROOT, "examples", "c", "tigr")
         r = run([cc, "-O2", "-I" + os.path.join(ROOT, "include"),
                  "-I" + tigr_dir, "-I" + sdl_inc,
                  '-DTIGR_DIR="%s"' % tigr_dir, "-o", binp, src,
@@ -132,8 +132,8 @@ def test_cocoa_color_channels():
     if not cc or sys.platform != "darwin":
         print("  [SKIP] needs macOS + clang")
         return
-    src = os.path.join(ROOT, "examples", "tigr", "tigr_cocoa.m")
-    tigr_dir = os.path.join(ROOT, "examples", "tigr")
+    src = os.path.join(ROOT, "examples", "c", "tigr", "tigr_cocoa.m")
+    tigr_dir = os.path.join(ROOT, "examples", "c", "tigr")
     with tempfile.TemporaryDirectory() as td:
         binp = os.path.join(td, "tigr_cocoa")
         r = run([cc, "-O2", "-fobjc-arc", "-I" + os.path.join(ROOT, "include"),
@@ -159,8 +159,8 @@ def test_sdl_color_channels():
     if not cc or not os.path.isdir(sdl_inc):
         print("  [SKIP] SDL2 headers not found")
         return
-    src = os.path.join(ROOT, "examples", "tigr", "tigr_sdl.c")
-    tigr_dir = os.path.join(ROOT, "examples", "tigr")
+    src = os.path.join(ROOT, "examples", "c", "tigr", "tigr_sdl.c")
+    tigr_dir = os.path.join(ROOT, "examples", "c", "tigr")
     with tempfile.TemporaryDirectory() as td:
         binp = os.path.join(td, "tigr_sdl")
         r = run([cc, "-O2", "-I" + os.path.join(ROOT, "include"), "-I" + tigr_dir,
@@ -184,8 +184,8 @@ def test_cocoa_host_headless():
     if not cc or sys.platform != "darwin":
         print("  [SKIP] needs macOS + clang")
         return
-    src = os.path.join(ROOT, "examples", "tigr", "tigr_cocoa.m")
-    tigr_dir = os.path.join(ROOT, "examples", "tigr")
+    src = os.path.join(ROOT, "examples", "c", "tigr", "tigr_cocoa.m")
+    tigr_dir = os.path.join(ROOT, "examples", "c", "tigr")
     with tempfile.TemporaryDirectory() as td:
         binp = os.path.join(td, "tigr_cocoa")
         r = run([cc, "-O2", "-fobjc-arc", "-I" + os.path.join(ROOT, "include"),
@@ -228,7 +228,7 @@ def test_pong_invariants():
     if not cc:
         print("  [SKIP] no clang")
         return
-    tigr_dir = os.path.join(ROOT, "examples", "tigr")
+    tigr_dir = os.path.join(ROOT, "examples", "c", "tigr")
     src = os.path.join(tigr_dir, "tigr_pong_check.c")
     with tempfile.TemporaryDirectory() as td:
         binp = os.path.join(td, "pongcheck")

@@ -7,8 +7,8 @@ enum VTokenKind {
     V_EOF = 0, V_ID = 256, V_INT, V_REAL, V_TEXT, V_CHAR,
     V_EQ, V_NE, V_LE, V_GE, V_SHL, V_SHR, V_AND, V_OR, V_COALESCE, V_INC, V_DEC,
     V_ADD_EQ, V_SUB_EQ, V_MUL_EQ, V_DIV_EQ, V_MOD_EQ, V_LAMBDA,
-    V_AND_EQ, V_OR_EQ, V_XOR_EQ, V_SHL_EQ, V_SHR_EQ, V_DOTS, V_ARROW,
-    V_TEMPLATE, V_TEMPLATE_VALUE, V_TEMPLATE_BOUNDARY, V_TEMPLATE_END, V_VERBATIM
+    V_AND_EQ, V_OR_EQ, V_XOR_EQ, V_SHL_EQ, V_SHR_EQ, V_DOTS, V_ARROW, V_NULL_MEMBER,
+    V_TEMPLATE, V_TEMPLATE_VALUE, V_TEMPLATE_BOUNDARY, V_TEMPLATE_END, V_VERBATIM, V_REGEX, V_MEMBERSHIP
 };
 
 typedef struct {
@@ -16,7 +16,15 @@ typedef struct {
     int kind;
     int line;
     uint32_t source;
+    uint32_t regex_flags, regex_cache;
 } VToken;
+
+static inline unsigned vala_array_rank(const VToken *token) {
+    if (token->kind != '[') return 0;
+    const VToken *end = token + 1;
+    while (end->kind == ',') end++;
+    return end->kind == ']' ? (unsigned)(end - token) : 0;
+}
 
 typedef struct {
     bool parent_active, selected, had_else;
@@ -32,14 +40,18 @@ enum { V_STRING = TY_ARM_VA_LIST + 1, V_NULL, V_DELEGATE_BASE, V_GTYPE = V_DELEG
 typedef struct {
     uint16_t base;
     uint8_t stars;
-    bool array : 1, unowned : 1, nullable : 1, boxed_value : 1;
-    bool element_nullable : 1, element_boxed : 1;
-    uint8_t enum_kind;
+    bool unowned : 1, nullable : 1, boxed_value : 1;
+    bool element_nullable : 1, element_boxed : 1, byte_char : 1, unicode_char : 1;
+    uint8_t array, enum_kind; /* Array rank, or zero for a non-array type. */
 } VType;
 
 #define VT(base_type) ((VType){.base = (base_type)})
 #define VP(base_type) ((VType){.base = (base_type), .stars = 1})
 #define V_NO_RECORD UINT16_MAX
+#define V_MAX_ARRAY_RANK 16
+/* Imported VAPI functions occupy declarations without requiring an IR core. */
+#define V_MAX_FUNCTIONS (MAX_CORES + MAX_EXTERNS)
+#define V_STACK_ARRAY_LIMIT (16u * 1024)
 
 typedef struct {
     VType type;
@@ -55,9 +67,9 @@ typedef struct {
 enum VAccess { V_ACCESS_PUBLIC, V_ACCESS_PROTECTED, V_ACCESS_INTERNAL, V_ACCESS_PRIVATE };
 
 typedef struct {
-    CfStr name, space, native_enum, c_name;
+    CfStr name, space, native_enum, c_name, native_header;
     VConstant value;
-    uint32_t initializer;
+    uint32_t initializer, array_offset, array_extents[V_MAX_ARRAY_RANK];
     uint16_t record;
     bool private, protected, evaluating;
 } VConstantDecl;
@@ -71,7 +83,7 @@ typedef struct {
     uint16_t getter, setter, record, gproperty;
     bool private, protected, managed_string, private_storage;
     bool property, readable, writable, storage, locked, static_member, construct, construct_only;
-    bool class_member;
+    bool class_member, no_notify;
 } VField;
 
 typedef struct {
@@ -79,20 +91,22 @@ typedef struct {
     CfStr space, c_name;
 } VGlobalField;
 
-enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_LIST, V_COLLECTION_SLIST,
-                   V_COLLECTION_QUEUE, V_COLLECTION_ARRAY, V_COLLECTION_GEE_LIST, V_COLLECTION_GEE_MAP };
+enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_SET, V_COLLECTION_LIST, V_COLLECTION_SLIST,
+                   V_COLLECTION_QUEUE, V_COLLECTION_ARRAY, V_COLLECTION_VALUE_ARRAY,
+                   V_COLLECTION_HASH_ITER,
+                   V_COLLECTION_GEE_LIST, V_COLLECTION_GEE_MAP };
 
 typedef struct {
     CfStr name, space, member_space, native_prefix;
-    CfStr cprefix, ref_function, unref_function, dup_function, free_function;
-    CfStr c_header, c_class, c_name, c_namespace;
+    CfStr cprefix, ref_function, unref_function, ref_sink_function, dup_function, free_function;
+    CfStr c_header, c_class, c_name, c_namespace, dbus_name;
     uint32_t first_field, field_count, size, align, dispatch_table, first_interface, type_test_table;
     int release_core;
     uint16_t parent, destructor, virtual_count, interface_count;
     uint16_t enclosing, allocator, error_core, enum_type_core;
     uint32_t declaration, members;
     const char *void_signal, *type_function;
-    char native_type_function[CF_IDENT_SIZE];
+    char native_type_function[CF_IDENT_SIZE], native_method_prefix[CF_IDENT_SIZE];
     char error_quark[CF_IDENT_SIZE];
     CfStr enum_cprefix;
     uint32_t type_cache, private_offset, private_size, private_member, parent_finalize, class_base_size;
@@ -102,15 +116,19 @@ typedef struct {
     uint16_t static_construct_block, static_init_core;
     uint16_t class_construct_block, base_init;
     uint32_t class_private_size;
-    uint16_t struct_copy[2], struct_clear;
+    uint16_t struct_copy[2], struct_clear, collection_destroy, collection_compare[2], collection_sort;
+    uint16_t collection_visit[2];
     uint32_t static_once;
     VType key_type, element_type;
     enum VCollection collection;
     uint8_t enum_kind, access;
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
     bool abstract, sealed, interface, dispatch_ready, resolving_dispatch, gobject, fundamental, binding_source;
-    bool floating, error_type, managed_fields, no_type_id;
+    bool error_type, managed_fields, no_type_id, native_gvalue, native_weakref, native_c_layout;
+    bool thread_pool, thread_pool_members;
 } VRecord;
+
+enum VSentinel { V_SENTINEL_NONE, V_SENTINEL_NULL, V_SENTINEL_INT };
 
 enum VParamMode { V_IN, V_REF, V_OUT };
 enum VCallbackScope { V_CALLBACK_CALL, V_CALLBACK_NOTIFIED, V_CALLBACK_ONCE };
@@ -119,9 +137,11 @@ typedef struct {
     CfStr name;
     VType type;
     enum VParamMode mode;
-    bool length_first, no_length, default_null, native_delegate_ref, owned_array;
+    bool length_first, no_length, default_null, native_delegate_ref, owned_array, native_closure;
+    bool owned_value, native_terminated_array;
     uint32_t initializer;
     uint16_t default_function;
+    uint8_t native_length_base;
     enum VCallbackScope callback_scope;
 } VParam;
 
@@ -137,30 +157,46 @@ typedef struct {
     uint32_t params, body, body_end, captures, specialization, interface_table, accessor_field;
     uint32_t requires, ensures, first_guard, guard_count;
     uint32_t native_offset;
-    CfStr native_member, native_header, export_name;
+    CfStr native_member, native_header, export_name, async_owner, dbus_name;
+    const char *native_array_size;
     uint16_t record, core, virtual_slot, interface_implementation, interface_thunk;
     uint16_t constructor_target, accessor_origin, contract_core, dispatch_origin;
     uint16_t async_finish, async_resume, async_continue, async_finish_thunk;
     uint8_t count;
-    uint8_t abi_count, abi_order[MAX_CALL_ARGS], native_array_length;
+    uint8_t abi_count, abi_order[MAX_CALL_ARGS], native_array_length, async_outputs;
     uint16_t capture_count;
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
+    bool parameter_default;
     bool closure_context, modifies_receiver, protected, virtual_decl, abstract, override;
-    bool property_accessor, setter, automatic_accessor, class_constructor;
+    bool property_accessor, setter, automatic_accessor, class_constructor, native_generic_property;
     bool class_block, class_method;
     bool native_virtual, native_required, native_slot_needed, native_array_terminated;
-    bool async, public_api, main_block;
+    bool async, public_api, main_block, native_owned_string, destroys_receiver;
+    enum VSentinel variadic_sentinel;
+    int32_t sentinel_value;
 } VFunction;
 
 typedef struct {
     uint16_t wire;
     int line;
+    uint32_t source, batch;
 } VContractGuard;
 
 typedef struct {
-    uint16_t function, call;
+    uint16_t function;
     int line;
+    uint32_t source;
+    uint64_t known[CF_PARAM_WORDS], arguments[MAX_CALL_ARGS];
 } VContractCall;
+
+typedef struct {
+    Node *nodes;
+    uint32_t count;
+} VObjectBatch;
+
+typedef struct {
+    uint32_t batch, first, end;
+} VObjectBody;
 
 #define V_MAX_GENERIC_PARAMS 8
 typedef struct {
@@ -189,17 +225,21 @@ typedef struct {
 } VDelegate;
 
 typedef struct {
-    CfStr cname, cprefix, lower_case_cprefix, type_id, quark_function;
-    CfStr c_header, c_class, vfunc_name, finish_name;
-    CfStr ref_function, unref_function, dup_function, free_function;
+    CfStr cname, cprefix, lower_case_cprefix, lower_case_csuffix, type_id, quark_function;
+    CfStr c_header, c_class, vfunc_name, finish_name, dbus_name;
+    CfStr ref_function, unref_function, ref_sink_function, dup_function, free_function;
     CfStr array_length_type;
-    double length_pos, position, instance_pos, delegate_target_pos, destroy_notify_pos;
+    double length_pos, position, instance_pos, delegate_target_pos, destroy_notify_pos, error_pos;
     enum VCallbackScope scope;
     bool compact, opaque, no_length, null_terminated, length_pos_set, receiver_last, ref_function_void, no_target, flags;
-    bool modifies_receiver, floating;
+    bool modifies_receiver, floating_result, destroys_receiver;
     bool position_set, instance_pos_set, delegate_target_pos_set, destroy_notify_pos_set, scope_set;
+    bool sentinel_set, format_function, native_closure;
+    enum VSentinel sentinel;
+    int32_t sentinel_value;
+    bool error_pos_set;
     bool signal_detailed, signal_action, signal_no_recurse, signal_no_hooks;
-    bool no_type_id;
+    bool no_type_id, no_notify, no_accessor_method, no_wrapper;
     uint8_t signal_run;
 } VAttributes;
 
@@ -248,8 +288,8 @@ typedef struct {
 } VSignalMethod;
 
 typedef struct {
-    CfStr space;
-    VType result;
+    CfStr space, sender_parameter;
+    VType result, sender_type;
     uint32_t body, body_end, captures, count, params;
     uint16_t callback, destroy, record;
     uint8_t parameter_count;
@@ -258,8 +298,9 @@ typedef struct {
 
 typedef struct {
     char *text;
+    const char *path;
     uint32_t first;
-    bool project;
+    bool project, posix;
 } VBindingSource;
 
 typedef struct {
@@ -311,12 +352,15 @@ typedef struct {
     size_t constant_count, constant_capacity;
     VCase *cases;
     size_t case_count, case_capacity;
+    VObjectBatch *object_batches;
+    VObjectBody object_bodies[MAX_CORES];
+    size_t object_batch_count, object_batch_capacity, object_batch_next;
     VContractGuard *contract_guards;
     size_t contract_guard_count, contract_guard_capacity;
     VContractCall *contract_calls;
     size_t contract_call_count, contract_call_capacity;
     VRecord records[MAX_STRUCTS];
-    VFunction functions[MAX_CORES];
+    VFunction functions[V_MAX_FUNCTIONS];
     VGeneric generics[MAX_STRUCTS];
     VSpecialization *specializations;
     size_t specialization_count, specialization_capacity;
@@ -325,6 +369,7 @@ typedef struct {
     VImport *imports;
     size_t import_count, import_capacity;
     uint32_t lex_source;
+    const char *source_path;
     const char *const *paths;
     char **inputs;
     size_t input_count, input_capacity;
@@ -333,7 +378,7 @@ typedef struct {
     uint16_t namespace_count;
     uint16_t record_count, function_count, delegate_count;
     int retain_core, release_core, closure_release_core;
-    uint16_t collection_retain, collection_release;
+    uint16_t collection_retain, collection_release, thread_pool_worker;
     uint16_t fundamental_ref, fundamental_unref, fundamental_value_cores[6];
     VCapture *captures;
     VSignalClosure *closures;
@@ -347,7 +392,7 @@ typedef struct {
     size_t bound_delegate_count, bound_delegate_capacity;
     VSignalMethod *signal_methods;
     size_t signal_method_count, signal_method_capacity;
-    uint16_t native_callback_cleanup, native_import_cleanup;
+    uint16_t native_callback_cleanup, native_import_cleanup, native_closure_cleanup;
     VNativeSignal *native_signals;
     size_t native_signal_count, native_signal_capacity;
     uint16_t async_callback, async_delegate, async_source_destroy;
@@ -358,8 +403,12 @@ enum VPlace { V_VALUE, V_SLOT, V_MEMORY, V_SUBSCRIPT, V_PROPERTY };
 typedef struct {
     VType type;
     uint16_t wire;       /* value wire, slot number, or memory address */
-    uint16_t length;     /* array length wire or slot */
+    union {
+        uint16_t length; /* Rank-one length or delegate target. */
+        uint16_t lengths[V_MAX_ARRAY_RANK]; /* Wires, slots, or addresses by place. */
+    };
     int32_t offset;      /* field displacement for a memory place */
+    int32_t box_frame_offset; /* Nonzero when wire addresses the async frame holding the box. */
     uint16_t getter, setter;
     uint16_t assignment_local;
     uint32_t error_code;
@@ -369,7 +418,7 @@ typedef struct {
     bool managed_string;  /* owning string storage or a borrow from it */
     bool temporary_record, read_only, constant, boxed;
     bool subscript_owner, subscript_key_owner;
-    bool stack_array, managed_array, inline_array_length, persistent_field;
+    bool stack_array, managed_array, inline_array_length, fixed_array_lengths, persistent_field;
     bool property, base_receiver, class_receiver, assignment_out, never_returns;
 } VExpr;
 
@@ -388,7 +437,7 @@ struct VLocal {
     CfStr name;
     VExpr value;
     bool owns, owns_box, unlock;
-    uint16_t out_parameter, out_length;
+    uint16_t out_parameter, out_lengths[V_MAX_ARRAY_RANK];
     VConstant constant;
 };
 
@@ -402,8 +451,8 @@ typedef struct {
 typedef struct {
     VResumePoint *points;
     size_t count, capacity;
-    uint32_t size, dispatcher, first;
-    uint16_t task, result, source, frame, dispatch_node;
+    uint32_t size, first, body_start;
+    uint16_t task, result, source, frame;
 } VAsyncState;
 
 typedef struct VLoop {
@@ -418,7 +467,7 @@ typedef struct {
     VUnit *unit;
     uint32_t pos, member_limit;
     CfStr space;
-    CfStr native_prefix, native_header, native_namespace;
+    CfStr native_prefix, native_header, native_namespace, native_prefix_space;
     uint16_t record;
     uint32_t specialization;
     VFunction *function;
@@ -426,14 +475,14 @@ typedef struct {
     VLocal locals[MAX_LOCALS];
     uint16_t local_count;
     uint16_t self, result;
+    uint16_t result_lengths[V_MAX_ARRAY_RANK];
     uint16_t class_self;
     uint16_t depth;
     const VLoop *loop;
     const VTry *error_scope, *finally_boundary;
     uint16_t error_out;
     VAsyncState *async;
-    uint32_t yield_at;
-    bool yielding, no_suspend;
+    bool yielding;
     const struct VTemporary *temporaries;
     bool inside_finally, constructor_object;
     const VExpr *contract_result;
@@ -468,7 +517,8 @@ typedef struct {
 } VBinding;
 
 void *vala_grow(void *data, size_t *capacity, size_t element, size_t needed);
-void vala_lex(VUnit *unit, const char *source);
+void vala_lex(VUnit *unit, const char *source, const char *path);
+void vala_warn(const VUnit *u, uint32_t source, int line, const char *fmt, ...);
 void vala_check_views(VParser *p);
 void vala_note_assignment(VParser *p, VExpr value, enum VAssignmentKind kind);
 void vala_check_assignments(VParser *p);
@@ -483,9 +533,12 @@ void vala_symbol(VParser *p, char *out, CfStr symbol);
 size_t vala_native_words(VParser *p, char *out, size_t used, size_t capacity, CfStr name);
 const char *vala_preprocess(VPreprocessor *pp, const char *directive, int line);
 uint32_t vala_string(VToken token);
-bool vala_contract_value(VParser *p, uint16_t wire, const Node *args, uint8_t count, uint64_t *value);
+bool vala_contract_value(VParser *p, uint16_t wire, uint64_t *value);
+bool vala_contract_guard(VParser *p, const Node *nodes, uint16_t wire, const VContractCall *call, uint64_t *value);
 VExpr vala_number(VParser *p, VToken token);
+uint16_t vala_builtin_type(CfStr name, CfStr space);
 VType vala_type(VParser *p, bool required);
+VType vala_nullable_type(VParser *p, VType type);
 int vala_find_record(const VParser *p, CfStr space, CfStr name);
 bool vala_import_visible(const VParser *p, const VImport *import);
 bool vala_is_imported(const VParser *p, CfStr name);
@@ -504,15 +557,18 @@ VFunction *vala_specialize(VParser *p, CfStr space, CfStr name);
 VExpr vala_expr(VParser *p);
 uint16_t vala_equal(VParser *p, VExpr a, VExpr b);
 VExpr vala_expected_expr(VParser *p, VType type);
-VExpr vala_initializer(VParser *p, VType type);
+void vala_array_initializer_extents(VParser *p, VType type, uint32_t *extents);
+VExpr vala_array_initializer(VParser *p, VType type, const uint16_t *sizes);
 bool vala_lambda_start(const VParser *p);
 VExpr vala_lambda(VParser *p, VType type);
+bool vala_raw_callback(const VParser *p, VType type);
 VExpr vala_delegate_function(VParser *p, VFunction *function, VType type, VExpr receiver);
 VExpr vala_call_delegate(VParser *p, VExpr delegate, VExpr *args, uint8_t count);
 uint16_t vala_invoke_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t count, VExpr error);
 bool vala_delegate_has_target(VParser *p, VType type);
 bool vala_owns_storage(VParser *p, VType type);
 enum { V_CONTEXT_PAYLOAD = 16 };
+VExpr vala_box_place(VType type, uint16_t address);
 VExpr vala_box(VParser *p, VType type);
 void vala_box_retain(VParser *p, uint16_t pointer);
 void vala_box_release(VParser *p, uint16_t pointer);
@@ -521,6 +577,7 @@ uint16_t vala_context_destroy(VParser *p);
 void vala_emit_delegates(VParser *p);
 uint16_t vala_signal_method(VParser *p, VNativeSignal signal, const VSignalReference *reference);
 uint16_t vala_native_callback(VParser *p, VExpr delegate, enum VCallbackScope scope, VExpr *args);
+VExpr vala_native_closure(VParser *p, VExpr delegate);
 uint16_t vala_native_delegate_reference(VParser *p, VType type, uint16_t destination,
                                        enum VParamMode mode, VExpr *args);
 VExpr vala_adopt_native_delegate(VParser *p, VType type, uint16_t storage);
@@ -530,6 +587,11 @@ void vala_write_bool_reference(VParser *p, uint16_t destination, uint16_t source
 uint16_t vala_load_pointer(VParser *p, uint16_t address, int32_t offset);
 void vala_store_pointer(VParser *p, uint16_t address, int32_t offset, uint16_t value);
 int vala_collection_type(VParser *p, CfStr space, CfStr name);
+uint8_t vala_native_array_length_base(CfStr name);
+int vala_thread_pool_type(VParser *p, CfStr space, CfStr name);
+void vala_declare_thread_pool_members(VParser *p, uint16_t record);
+VExpr vala_thread_pool_worker(VParser *p, VType callback);
+void vala_emit_thread_pool_worker(VParser *p);
 typedef struct {
     const char *name, *symbol;
     uint8_t count;
@@ -540,6 +602,10 @@ typedef struct {
 const VHashMethod *vala_hash_method(CfStr name);
 VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args, uint8_t count);
 VExpr vala_collection_method(VParser *p, VExpr storage, VExpr receiver, CfStr name, VExpr *args, uint8_t count);
+VType vala_collection_sort_type(VParser *p, VType array, bool no_target);
+void vala_collection_sort(VParser *p, VExpr array, VExpr compare, bool no_target);
+VType vala_collection_foreach_type(VParser *p, VType type, bool remove);
+VExpr vala_collection_foreach(VParser *p, VExpr table, VExpr callback, bool remove);
 bool vala_collection_release(VParser *p, VExpr value);
 bool vala_collection_property(VParser *p, VExpr receiver, CfStr name, VExpr *result);
 bool vala_collection_index(VParser *p, VExpr receiver, VExpr index, bool temporary, VExpr *result);
@@ -562,6 +628,8 @@ void vala_initialize_static_fields(VParser *p, uint16_t record);
 void vala_cleanup_fields(VParser *p, uint16_t record, uint16_t address);
 VNativeSignal vala_find_signal(VParser *p, uint16_t record, CfStr name);
 VType vala_signal_abi(VType type);
+uint8_t vala_signal_arity(const VUnit *u, VNativeSignal signal);
+void vala_signal_signature(const VUnit *u, VNativeSignal signal, IPCore *core);
 VExpr vala_signal_name(VParser *p, VNativeSignal signal, VExpr detail);
 VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSignal signal, VExpr detail, bool after);
 VExpr vala_disconnect_signal(VParser *p, VExpr receiver, VNativeSignal signal, VExpr detail);
@@ -591,20 +659,43 @@ void vala_prepare_gtypes(VParser *p);
 void vala_emit_public_api(VParser *p);
 void vala_emit_gtypes(VParser *p);
 void vala_notify_property(VParser *p, const VFunction *setter);
-void vala_define_async(VParser *p, VFunction *fn, const CType *types, uint8_t abi_count,
-                       const char *symbol, CfStr finish_name);
+void vala_native_parameter_order(VFunction *fn, CType *types, const double *positions, uint8_t count);
+void vala_define_async(VParser *p, VFunction *fn, const CType *types, const double *positions,
+                       uint8_t abi_count, const char *symbol, CfStr finish_name);
 void vala_async_enter(VParser *p, VAsyncState *state);
 void vala_async_leave(VParser *p);
+void vala_preserve_async_values(VParser *p);
+void vala_emit_async_dispatcher(VParser *p);
+void vala_clear_object_batches(VUnit *unit);
+bool vala_core_lowered(VParser *p, const IPCore *core);
+void vala_save_object_batch(VParser *p, bool final);
+bool vala_load_object_batch(void *context);
 void vala_async_complete(VParser *p, VExpr value);
 VExpr vala_async_local(VParser *p, VType type);
+VExpr vala_async_box(VParser *p, VType type);
+VExpr vala_resolve_box(VParser *p, VExpr value);
 VExpr vala_async_parameter(VParser *p, VType type);
 VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *args, uint8_t count,
                       VExpr callback, bool wait);
-VExpr vala_async_end(VParser *p, const VFunction *fn, VExpr receiver, VExpr result);
+VExpr vala_async_end(VParser *p, const VFunction *fn, VExpr receiver, VExpr result,
+                    const VExpr *outputs, uint8_t count);
 VExpr vala_async_source(VParser *p, bool timeout, VExpr interval, VExpr priority);
+VExpr vala_async_resume_value(VParser *p);
+CfStr vala_async_owner(const VParser *p);
+unsigned vala_async_callback_tokens(const VToken *token, CfStr owner);
+VExpr vala_captured_async_callback(VParser *p);
 void vala_async_pause(VParser *p);
 VType vala_async_callback_type(VParser *p);
 void vala_emit_async_callback(VParser *p);
+bool vala_param_spec_field(VParser *p, VExpr receiver, CfStr name, VExpr *out);
+void vala_define_gvalue(VParser *p, VRecord *record);
+VExpr vala_construct_gvalue(VParser *p, VType type, VExpr *args, uint8_t count);
+VExpr vala_value_from_expression(VParser *p, VType type, VExpr source);
+void vala_copy_gvalue(VParser *p, uint16_t destination, uint16_t source, bool initialize);
+void vala_clear_gvalue(VParser *p, uint16_t value);
+VExpr vala_construct_weakref(VParser *p, VType type, VExpr *args, uint8_t count);
+void vala_copy_weakref(VParser *p, uint16_t destination, uint16_t source, bool initialize);
+void vala_clear_weakref(VParser *p, uint16_t value);
 VExpr vala_new_gobject(VParser *p, VType type);
 VExpr vala_new_gobject_with(VParser *p, VType type, uint16_t gtype, VObjectArgument *properties, uint8_t count);
 VExpr vala_new_fundamental(VParser *p, VType type);
@@ -616,18 +707,28 @@ VExpr vala_fundamental_reference(VParser *p, VExpr value, bool retain);
 uint16_t vala_allocate(VParser *p, uint32_t size);
 void vala_free(VParser *p, uint16_t pointer);
 void vala_abort_unless(VParser *p, uint16_t condition);
-VExpr vala_new_array(VParser *p, VType type, uint16_t length);
+VExpr vala_new_array(VParser *p, VExpr shape);
 VExpr vala_array_item(VParser *p, VExpr array, uint16_t index);
-uint16_t vala_array_length_address(VParser *p, VExpr storage);
-void vala_write_array_output(VParser *p, VExpr value, uint16_t address, uint16_t length_address);
+uint16_t vala_array_count(VParser *p, VExpr array);
+uint16_t vala_array_length_address(VParser *p, VExpr storage, unsigned dimension);
+void vala_write_array_lengths(VParser *p, VExpr value, const uint16_t *addresses);
+void vala_write_array_output(VParser *p, VExpr value, uint16_t address, const uint16_t *length_addresses);
 uint16_t vala_terminated_array_length(VParser *p, VExpr array);
 VExpr vala_append_array(VParser *p, VExpr target, VExpr element);
 uint16_t vala_read_parameter(VParser *p, VType type);
 uint16_t vala_native_core(VParser *p, const char *name, uint8_t count);
 
+bool vala_native_signature_matches(const char *name, CType result, const CType *types, uint8_t count);
+VExpr vala_destroy_notify(VParser *p, VType type);
+VExpr vala_native_property(VParser *p, const VFunction *function, VExpr receiver, VExpr *args);
 int vala_extern(VParser *p, const char *name, CType result, const CType *types,
                 uint8_t count, bool variadic);
 const VBinding *vala_binding(CfStr path, bool posix);
+bool vala_posix_constant(CfStr name, int64_t *value);
+const char *vala_native_struct_name(CfStr space, CfStr name);
+void vala_native_record_layout(VParser *p, VRecord *record);
+int64_t vala_native_constant(VParser *p, CfStr header, CfStr name);
+uint32_t vala_native_string_constant(VParser *p, CfStr header, CfStr name);
 const VBinding *vala_method_binding(VType receiver, CfStr name);
 void vala_import_error(VParser *p);
 void vala_error_domain(VParser *p, VRecord *record, VAttributes attr);
@@ -651,6 +752,11 @@ void vala_raise(VParser *p, VExpr error);
 void vala_check_error_effect(VParser *p, VErrorSpec effect);
 bool vala_has_glib(void);
 VExpr vala_call_binding(VParser *p, const VBinding *binding, VExpr *args, uint8_t count);
+VExpr vala_dbus_proxy(VParser *p, VType type, VExpr *args, uint8_t count);
+VExpr vala_dbus_call(VParser *p, const VFunction *fn, VExpr receiver);
+VExpr vala_error_argument(VParser *p);
+void vala_check_call_error(VParser *p, uint16_t address, VExpr receiver, VExpr *args, uint8_t count,
+                           const VExpr *outputs, uint8_t output_count);
 VExpr vala_binding_address(VParser *p, const VBinding *binding);
 VExpr vala_call_function(VParser *p, const VFunction *function, VExpr receiver,
                          VExpr *args, uint8_t count);
@@ -706,6 +812,7 @@ VExpr vala_value(VType type, uint16_t wire);
 VExpr vala_rvalue(VParser *p, VExpr value);
 VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast);
 void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize);
+void vala_assign_output(VParser *p, VExpr argument, VExpr output);
 uint16_t vala_bool(VParser *p, VExpr value);
 uint16_t vala_int(VParser *p, int64_t number);
 uint16_t vala_node(VParser *p, uint8_t op, uint8_t flags, uint8_t aux,
@@ -728,7 +835,11 @@ void vala_branch(VParser *p, uint8_t op, uint16_t condition, uint32_t label);
 #define V_NONE WIRE_NONE
 
 static inline const char *vala_source_path(const VUnit *u, uint32_t source) {
-    return source < u->input_count ? u->paths[source] : NULL;
+    if (source < u->input_count) return u->paths[source];
+    if (source == 0 && u->source_path) return u->source_path;
+    if (source < u->lex_source && u->lex_source - source <= u->source_count)
+        return u->sources[u->source_count - (u->lex_source - source)].path;
+    return NULL;
 }
 static inline VToken vala_peek(const VParser *p) {
     VToken token = p->unit->tokens[p->pos];
@@ -741,6 +852,10 @@ static inline bool vala_posix_profile(void) { return g_cf.vala_profile == CF_VAL
 static inline bool vala_is_delegate(VType type) {
     return type.base >= V_DELEGATE_BASE && type.base < V_DELEGATE_BASE + MAX_STRUCTS &&
            !type.array && !type.stars;
+}
+static inline VType vala_record_type(const VParser *p, uint16_t record) {
+    if (record == V_NO_RECORD) return VT(TY_VOID);
+    return (VType){.base = TY_STRUCT_BASE + record, .enum_kind = p->unit->records[record].enum_kind};
 }
 static inline bool vala_is_enum(VType type) {
     return type.enum_kind && !type.stars && !type.array && !type.boxed_value;
@@ -755,7 +870,7 @@ static inline VType vala_array_element(VType array) {
     return array;
 }
 static inline bool vala_is_strv(VType type) {
-    return type.array && type.base == V_STRING && !type.stars && !type.element_boxed;
+    return type.array == 1 && type.base == V_STRING && !type.stars && !type.element_boxed;
 }
 static inline VType vala_box_contents(VType type) {
     type.boxed_value = type.nullable = type.unowned = false;

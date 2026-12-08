@@ -57,7 +57,7 @@ benchmark corpus and emits `CRITPATH(hot=…,top=<family>)`.
 
 ## 3. Corpus snapshot
 
-145 cores from the 51-file C corpus (`examples/*.c`, `tests/programs/*.c`;
+145 cores from the 51-file C corpus (`examples/c/*.c`, `tests/programs/*.c`;
 one file produced no cores). 60 have `Hot >= 8`. Family totals over the 56 cores where the deep path *is* the hot
 path (`Hot == Long`, so `Attrib` describes what actually runs):
 
@@ -176,18 +176,18 @@ its own branch with differential testing.
 
 ```bash
 # Per-core table, with and without heat
-./cfabric --timing --emit-only examples/sudoku_dlx.c
-./cfabric --timing --heatmap --emit-only examples/sudoku_dlx.c
+./cfabric --timing --emit-only examples/c/sudoku_dlx.c
+./cfabric --timing --heatmap --emit-only examples/c/sudoku_dlx.c
 
 # Per-wire long=/short= arrival times
-./cfabric --netlist --timing --heatmap --emit-only examples/sudoku_dlx.c
+./cfabric --netlist --timing --heatmap --emit-only examples/c/sudoku_dlx.c
 
 # Corpus-wide gap tags (adds CRITPATH(hot=…,top=…) to hotspots)
 python3 tools/gap_diff.py --all --reps 3
 
 # Code-size A/B of rematerialization
-CF_NO_REMAT=1 ./cfabric --stats --emit-only examples/sudoku_dlx.c
-./cfabric --stats --emit-only examples/sudoku_dlx.c
+CF_NO_REMAT=1 ./cfabric --stats --emit-only examples/c/sudoku_dlx.c
+./cfabric --stats --emit-only examples/c/sudoku_dlx.c
 
 # Timing regression suite
 python3 tests/test_timing.py

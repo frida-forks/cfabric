@@ -1,0 +1,19 @@
+: first ( slice -- i64 )
+    0 slice@ swap drop
+;
+
+: take_first ( owned-slice -- i64 )
+    borrow first
+    swap drop
+;
+
+: main ( -- i64 )
+    1 slice-new
+    0 21 slice!
+    ( The borrow ends when first consumes the view. )
+    borrow first 2 *
+    0 swap slice!
+    ( take_first receives ownership and releases the allocation. )
+    "Updated slice value = " type
+    take_first dup . 42 = if 0 else 1 then
+;

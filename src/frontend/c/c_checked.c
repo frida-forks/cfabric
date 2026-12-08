@@ -12,7 +12,7 @@ typedef struct {
     uint16_t bindings[MAX_LOCALS];
     uint16_t loans[MAX_LOCALS];
     uint16_t owners[MAX_LOCALS];
-    uint16_t resize_core, free_external, create_thread_external, join_thread_external;
+    uint16_t resize_core, malloc_external, free_external, create_thread_external, join_thread_external;
     uint16_t binding_count, scope_base, block, depth;
 } CheckedC;
 
@@ -55,7 +55,8 @@ static bool slice_reference(CfCheckedType type) {
 
 static bool checked_declaration(void) {
     return at_word(CF_STR_LIT("__checked_slice")) || at_word(CF_STR_LIT("__checked_view")) ||
-           at_word(CF_STR_LIT("__checked_mut_view")) || at_word(CF_STR_LIT("__checked_thread"));
+           at_word(CF_STR_LIT("__checked_mut_view")) || at_word(CF_STR_LIT("__checked_thread")) ||
+           at_word(CF_STR_LIT("__checked_ref"));
 }
 
 static CfCheckedType pointee(CfCheckedType type) {
@@ -176,11 +177,27 @@ static void end_loans(CheckedC *c, uint16_t first, CfCheckedSpan location) {
     }
 }
 
+static void parse_strong_initializer(CheckedC *c, uint16_t dest) {
+    CfCheckedSpan location = span(cur_tok());
+    CfCheckedOpcode op = CF_CHECKED_RETAIN;
+    if (!take_word(CF_STR_LIT("__checked_retain"))) {
+        if (!take_word(CF_STR_LIT("__checked_move_ref")))
+            cf_die((int)location.line, "initialize a strong handle with __checked_retain or __checked_move_ref");
+        op = CF_CHECKED_MOVE;
+    }
+    expect_tok(TOK_LPAREN, "'(' before the strong handle");
+    uint16_t source = find_place(c, parse_name());
+    expect_tok(TOK_RPAREN, "')' after the strong handle");
+    write_place(c, dest, (CfCheckedOp){.span = location, .opcode = op, .value.source = source});
+}
+
 static void parse_local(CheckedC *c) {
     bool shared = take(TOK_KW_CONST);
     CfCheckedType type;
     if (!shared && take_word(CF_STR_LIT("__checked_slice"))) {
         type = CF_CHECKED_OWNED_SLICE_I64;
+    } else if (!shared && take_word(CF_STR_LIT("__checked_ref"))) {
+        type = CF_CHECKED_STRONG_I64;
     } else if (!shared && take_word(CF_STR_LIT("__checked_thread"))) {
         type = CF_CHECKED_THREAD_I64;
     } else if (!shared && take_word(CF_STR_LIT("__checked_view"))) {
@@ -200,6 +217,11 @@ static void parse_local(CheckedC *c) {
     if (type == CF_CHECKED_THREAD_I64) {
         if (c->depth != 1)
             cf_die((int)cur_line(), "declare checked thread handles in the outer function block");
+    } else if (type == CF_CHECKED_STRONG_I64) {
+        if (c->depth != 1)
+            cf_die((int)cur_line(), "declare checked strong handles in the outer function block");
+        c->owners[c->fn.drop_count++] = dest;
+        if (take(TOK_ASSIGN)) parse_strong_initializer(c, dest);
     } else if (type == CF_CHECKED_OWNED_SLICE_I64) {
         if (c->depth != 1)
             cf_die((int)cur_line(), "declare checked slice owners in the outer function block");
@@ -220,9 +242,12 @@ static void parse_local(CheckedC *c) {
         uint16_t source = find_place(c, parse_name());
         CfCheckedType referent = slice_reference(type) ? CF_CHECKED_OWNED_SLICE_I64 : pointee(type);
         bool entry = borrow && c->places[source].type == CF_CHECKED_OWNED_SLICE_I64 && take(TOK_LBRACK);
+        bool strong = borrow && c->places[source].type == CF_CHECKED_STRONG_I64;
         if (entry && type != CF_CHECKED_SHARED_I64)
             cf_die((int)start->line, "--checked C entry borrow requires 'const long long *'");
-        if (!entry && c->places[source].type != (borrow ? referent : type))
+        if (strong && type != CF_CHECKED_SHARED_I64)
+            cf_die((int)start->line, "a strong handle permits only 'const long long *' borrows");
+        if (!entry && !strong && c->places[source].type != (borrow ? referent : type))
             cf_die((int)start->line, "--checked C borrow requires a matching local");
         if (borrow) {
             if (c->fn.loan_count == CF_CHECKED_MAX_LOANS)
@@ -305,6 +330,7 @@ static void parse_if(CheckedC *c, CfCheckedSpan location) {
     expect_tok(TOK_LPAREN, "'(' after if");
     CfCheckedTerm condition = {.span = span(cur_tok()), .kind = CF_CHECKED_BRANCH};
     if (take_word(CF_STR_LIT("__checked_alloc_slice"))) condition.kind = CF_CHECKED_ALLOC_SLICE;
+    else if (take_word(CF_STR_LIT("__checked_alloc_ref"))) condition.kind = CF_CHECKED_ALLOC_STRONG;
     else if (take_word(CF_STR_LIT("__checked_resize_slice"))) condition.kind = CF_CHECKED_RESIZE_SLICE;
     else if (take_word(CF_STR_LIT("__checked_spawn_thread"))) condition.kind = CF_CHECKED_SPAWN_THREAD;
     if (condition.kind == CF_CHECKED_BRANCH) {
@@ -397,10 +423,14 @@ static void parse_statement(CheckedC *c) {
                                                parse_value(c, c->fn.result, true);
         expect_tok(TOK_SEMI, "';' after the checked return value");
         checked_return(c, value);
-    } else if (take_word(CF_STR_LIT("__checked_release_slice"))) {
-        expect_tok(TOK_LPAREN, "'(' after __checked_release_slice");
-        uint16_t dest = find_place(c, parse_name());
-        expect_tok(TOK_RPAREN, "')' after the slice owner");
+    } else if (take_word(CF_STR_LIT("__checked_release_slice")) || take_word(CF_STR_LIT("__checked_release_ref"))) {
+        bool strong = cf_str_eq(tok_name(token), CF_STR_LIT("__checked_release_ref"));
+        expect_tok(TOK_LPAREN, "'(' after the release operation");
+        const Token *name = parse_name();
+        uint16_t dest = find_place(c, name);
+        if (c->places[dest].type != (strong ? CF_CHECKED_STRONG_I64 : CF_CHECKED_OWNED_SLICE_I64))
+            cf_die((int)name->line, "release requires a matching checked owner");
+        expect_tok(TOK_RPAREN, "')' after the checked owner");
         expect_tok(TOK_SEMI, "';' after release");
         write_place(c, dest, (CfCheckedOp){.span = span(token), .opcode = CF_CHECKED_RELEASE});
     } else if (take_word(CF_STR_LIT("__checked_join_thread"))) {
@@ -433,6 +463,9 @@ static void parse_statement(CheckedC *c) {
             uint16_t source = materialize(c, CF_CHECKED_I64, parse_value(c, CF_CHECKED_I64, true));
             write_place(c, dest, (CfCheckedOp){.span = span(token), .opcode = CF_CHECKED_STORE_INDEX,
                                               .value.indexed = {.place = source, .index = index}});
+        } else if (type == CF_CHECKED_STRONG_I64) {
+            expect_tok(TOK_ASSIGN, "'=' before a strong handle initializer");
+            parse_strong_initializer(c, dest);
         } else {
             if (local_reference(type) || slice_reference(type) || type == CF_CHECKED_OWNED_SLICE_I64 ||
                 type == CF_CHECKED_THREAD_I64)
@@ -469,12 +502,21 @@ static uint16_t resize_slice(IPCore *core, uint16_t address, uint16_t old_bytes,
     return cf_ir_append(OP_CORE_CALL, 0, 3, WIRE_NONE, WIRE_NONE, WIRE_NONE, c->resize_core);
 }
 
-static void release_slice(IPCore *core, uint16_t place, uint16_t address, void *context) {
+static void release_heap(IPCore *core, uint16_t place, uint16_t address, void *context) {
     const CheckedC *c = context;
     (void)place;
     native_argument(0, address, 8);
     cf_ir_append(OP_EXTERN_CALL, 0, 1, WIRE_NONE, WIRE_NONE, WIRE_NONE, c->free_external);
     core->has_calls = true;
+}
+
+static uint16_t allocate_heap(IPCore *core, uint32_t bytes, void *context) {
+    const CheckedC *c = context;
+    uint16_t size = cf_ir_append(OP_CONST, FLAG_PURE | FLAG_NONNEG, 0,
+                                 WIRE_NONE, WIRE_NONE, WIRE_NONE, cf_add_const(bytes));
+    native_argument(0, size, 8);
+    core->has_calls = true;
+    return cf_ir_append(OP_EXTERN_CALL, 0, 1, WIRE_NONE, WIRE_NONE, WIRE_NONE, c->malloc_external);
 }
 
 static bool slice_libc_name(const char *name) {
@@ -483,6 +525,23 @@ static bool slice_libc_name(const char *name) {
 
 static bool thread_libc_name(const char *name) {
     return !strcmp(name, "pthread_create") || !strcmp(name, "pthread_join");
+}
+
+static bool strong_libc_name(const char *name) {
+    return !strcmp(name, "malloc") || !strcmp(name, "free");
+}
+
+static void prepare_strong_runtime(CheckedC *c) {
+    if (c->malloc_external != WIRE_NONE) return;
+    for (uint32_t core = 0; core < g_cf.core_count; core++)
+        if (strong_libc_name(g_cf.cores[core].name))
+            cf_die(0, "cannot redefine '%s' in a checked C strong handle unit", g_cf.cores[core].name);
+    if (g_cf.extern_count > MAX_EXTERNS - 2)
+        cf_die(0, "--checked C strong handle runtime exceeds netlist capacity");
+    CType pointer = {.base = TY_VOID, .ptr_depth = 1}, size = {.base = TY_U64};
+    c->malloc_external = libc_function("malloc", pointer, &size, 1);
+    if (c->free_external == WIRE_NONE)
+        c->free_external = libc_function("free", (CType){.base = TY_VOID}, &pointer, 1);
 }
 
 static void prepare_thread_runtime(CheckedC *c) {
@@ -533,7 +592,8 @@ static void prepare_slice_runtime(CheckedC *c) {
     CType pointer = {.base = TY_VOID, .ptr_depth = 1}, size = {.base = TY_U64};
     uint16_t realloc_id = libc_function("realloc", pointer, (CType[]){pointer, size}, 2);
     uint16_t memset_id = libc_function("memset", pointer, (CType[]){pointer, {.base = TY_I32}, size}, 3);
-    c->free_external = libc_function("free", (CType){.base = TY_VOID}, &pointer, 1);
+    if (c->free_external == WIRE_NONE)
+        c->free_external = libc_function("free", (CType){.base = TY_VOID}, &pointer, 1);
     c->resize_core = (uint16_t)g_cf.core_count++;
     IPCore *core = &g_cf.cores[c->resize_core];
     cf_reset_core(core);
@@ -573,8 +633,16 @@ static void prepare_slice_runtime(CheckedC *c) {
 
 static bool lower_function(CheckedC *c, CfCheckedScratch *scratch, CfCheckedError *error) {
     if (!c->fn.drop_count) return cf_checked_lower(&c->fn, scratch, error);
-    if (slice_libc_name(c->fn.name))
+    bool slices = false, strong = false;
+    for (uint16_t i = 0; i < c->fn.drop_count; i++) {
+        CfCheckedType type = c->places[c->owners[i]].type;
+        slices |= type == CF_CHECKED_OWNED_SLICE_I64;
+        strong |= type == CF_CHECKED_STRONG_I64;
+    }
+    if (slices && slice_libc_name(c->fn.name))
         cf_die(0, "cannot redefine '%s' in a checked C slice unit", c->fn.name);
+    if (strong && strong_libc_name(c->fn.name))
+        cf_die(0, "cannot redefine '%s' in a checked C strong handle unit", c->fn.name);
     c->fn.drop_order = c->owners;
     for (uint16_t i = 0, j = c->fn.drop_count - 1; i < j; i++, j--) {
         uint16_t owner = c->owners[i];
@@ -582,12 +650,16 @@ static bool lower_function(CheckedC *c, CfCheckedScratch *scratch, CfCheckedErro
         c->owners[j] = owner;
     }
     if (!cf_checked_verify(&c->fn, scratch, error)) return false;
-    if (g_cf.target_arch != ARCH_ARM64 || (g_cf.cli_flags & CLI_VERILOG))
-        cf_die(0, "--checked C heap slices require hosted ARM64 lowering");
-    prepare_slice_runtime(c);
+    if (g_cf.target_arch != ARCH_ARM64 || g_cf.target_os == CF_OS_WINDOWS ||
+        (g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL)))
+        cf_die(0, strong ? "--checked C strong handles require hosted ARM64 lowering" :
+                           "--checked C heap slices require hosted ARM64 lowering");
+    if (slices) prepare_slice_runtime(c);
+    if (strong) prepare_strong_runtime(c);
     if (c->fn.thread_worker_core != WIRE_NONE) prepare_thread_runtime(c);
     const CfCheckedDropHook hook = {
-        .emit = release_slice, .max_nodes = 2, .resize = resize_slice, .max_resize_nodes = 4,
+        .emit = release_heap, .max_nodes = 2, .allocate = allocate_heap, .max_alloc_nodes = 3,
+        .resize = resize_slice, .max_resize_nodes = 4,
         .spawn = spawn_thread, .join = join_thread, .max_spawn_nodes = 8, .max_join_nodes = 5,
         .context = c,
     };
@@ -610,6 +682,8 @@ static void parse_function(CheckedC *c, CfCheckedScratch *scratch) {
         cf_die((int)name_token->line, "unsupported function name '%s' in --checked C", name);
     if (c->resize_core != WIRE_NONE && slice_libc_name(name))
         cf_die((int)name_token->line, "cannot redefine '%s' in a checked C slice unit", name);
+    if (c->malloc_external != WIRE_NONE && strong_libc_name(name))
+        cf_die((int)name_token->line, "cannot redefine '%s' in a checked C strong handle unit", name);
     if (c->create_thread_external != WIRE_NONE && thread_libc_name(name))
         cf_die((int)name_token->line, "cannot redefine '%s' in a checked C thread unit", name);
 
@@ -653,6 +727,7 @@ void cf_synth_checked_c(void) {
     cf_token_pos = 0;
     CheckedC builder;
     builder.resize_core = WIRE_NONE;
+    builder.malloc_external = builder.free_external = WIRE_NONE;
     builder.create_thread_external = WIRE_NONE;
     CfCheckedScratch scratch;
     if (peek_kind() == TOK_EOF) cf_die((int)cur_line(), "--checked C requires a function definition");

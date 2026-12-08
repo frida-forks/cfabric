@@ -14,6 +14,7 @@ typedef struct {
 
 static BindingPackage *packages;
 static size_t package_count, package_capacity;
+static bool posix_requested;
 
 bool vala_binding_package(const char *name) {
     for (size_t i = 0; i < package_count; i++)
@@ -22,11 +23,20 @@ bool vala_binding_package(const char *name) {
 }
 
 void vala_binding_record(VParser *p, VRecord *record, VAttributes attr) {
+    if (!record->cprefix.len && attr.lower_case_csuffix.len) {
+        char *prefix = record->native_method_prefix;
+        int n = snprintf(prefix, sizeof(record->native_method_prefix), "%.*s%.*s_",
+                         CF_STR_FMT(record->native_prefix), CF_STR_FMT(attr.lower_case_csuffix));
+        if (n < 0 || (size_t)n >= sizeof(record->native_method_prefix))
+            cf_die(vala_line(p), "Vala: native method prefix is too long");
+        record->cprefix = cf_str(prefix, (size_t)n);
+    }
     bool object = record->is_class && !record->compact &&
         (attr.type_id.len || cf_str_eq(attr.ref_function, CF_STR_LIT("g_object_ref")));
     bool compact = record->is_class && record->compact && !record->error_type;
     record->gobject = object;
-    if (!object && !compact && !((record->enum_kind || record->error_type) && attr.type_id.len)) return;
+    if (!object && !compact &&
+        !((record->enum_kind || record->error_type || record->native_c_layout) && attr.type_id.len)) return;
     CfStr type_id = attr.type_id;
     for (size_t i = 0; i < type_id.len; i++) {
         if (type_id.ptr[i] != '(') continue;
@@ -34,7 +44,7 @@ void vala_binding_record(VParser *p, VRecord *record, VAttributes attr) {
         while (end && isspace((unsigned char)type_id.ptr[end - 1])) end--;
         vala_symbol(p, record->native_type_function, cf_str(type_id.ptr, end));
         record->type_function = record->native_type_function;
-        if ((object || compact) && !record->cprefix.len && end >= 9 &&
+        if ((object || compact || record->native_c_layout) && !record->cprefix.len && end >= 9 &&
             !memcmp(type_id.ptr + end - 9, "_get_type", 9))
             record->cprefix = cf_str(record->native_type_function, end - 8);
         if (!compact || record->cprefix.len) return;
@@ -109,6 +119,8 @@ static bool search_data_dirs(char path[PATH_MAX], const char *dirs, const char *
 }
 
 static bool resolve_binding(const char *name, unsigned depth) {
+    bool posix = !strcmp(name, "posix");
+    if (posix && depth) posix_requested = true;
     if (vala_binding_package(name)) return true;
     if (depth >= 256) cf_die(0, "Vala: package dependencies are nested too deeply");
     char path[PATH_MAX];
@@ -139,10 +151,13 @@ static bool resolve_binding(const char *name, unsigned depth) {
     if (!found) return false;
 
     packages = vala_grow(packages, &package_capacity, sizeof(*packages), package_count + 1);
-    packages[package_count++] = (BindingPackage){copy_text(name), copy_text(path), project};
-    cf_pkg_config_allow_missing(g_cf.packages, name);
-    /* A package may describe declarations supplied by libc or by its .deps. */
-    cf_pkg_config_add(g_cf.packages, name);
+    packages[package_count++] = (BindingPackage){copy_text(name), copy_text(path), project || posix};
+    if (!posix) {
+        if (!g_cf.packages) g_cf.packages = cf_pkg_config_new();
+        cf_pkg_config_allow_missing(g_cf.packages, name);
+        /* A package may describe declarations supplied by libc or by its .deps. */
+        cf_pkg_config_add(g_cf.packages, name);
+    }
     memcpy(path + strlen(path) - 5, ".deps", 6);
     FILE *deps = open_optional(path);
     if (!deps) return true;
@@ -171,7 +186,15 @@ static bool resolve_binding(const char *name, unsigned depth) {
     return true;
 }
 
-void vala_prepare_bindings(void) {
+static bool load_posix(void) {
+    return (posix_requested || vala_posix_profile()) &&
+        g_cf.target_arch == HOST_ARCH && g_cf.target_os == HOST_OS &&
+        !(g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
+}
+
+void vala_prepare_bindings(bool posix) {
+    posix_requested |= posix;
+    if (load_posix()) resolve_binding("posix", 0);
     size_t count;
     cf_pkg_config_requests(g_cf.packages, &count);
     for (size_t i = 0; i < count; i++) {
@@ -187,7 +210,17 @@ void vala_prepare_bindings(void) {
     }
 }
 
-static void load_binding(VUnit *unit, const char *path, bool project) {
+static VBindingSource *binding_source(VUnit *unit, const char *path, bool project, bool posix) {
+    unit->sources = vala_grow(unit->sources, &unit->source_capacity,
+                              sizeof(*unit->sources), unit->source_count + 1);
+    VBindingSource *source = &unit->sources[unit->source_count++];
+    *source = (VBindingSource){.first = (uint32_t)unit->token_count, .path = path,
+                              .project = project, .posix = posix};
+    return source;
+}
+
+static void load_binding(VUnit *unit, const BindingPackage *package, bool posix) {
+    const char *path = package->path;
     FILE *file = open_optional(path);
     if (!file) cf_die(0, "Vala: binding '%s' disappeared", path);
     long length = fseek(file, 0, SEEK_END) == 0 ? ftell(file) : -1;
@@ -195,11 +228,8 @@ static void load_binding(VUnit *unit, const char *path, bool project) {
         fclose(file);
         cf_die(0, "Vala: invalid binding size for '%s'", path);
     }
-    unit->sources = vala_grow(unit->sources, &unit->source_capacity,
-                              sizeof(*unit->sources), unit->source_count + 1);
-    VBindingSource *source = &unit->sources[unit->source_count++];
-    *source = (VBindingSource){.first = (uint32_t)unit->token_count,
-                              .text = malloc((size_t)length + 1), .project = project};
+    VBindingSource *source = binding_source(unit, path, package->project, posix);
+    source->text = malloc((size_t)length + 1);
     if (!source->text) {
         fclose(file);
         cf_die(0, "Vala: cannot allocate binding '%s'", path);
@@ -208,11 +238,42 @@ static void load_binding(VUnit *unit, const char *path, bool project) {
     fclose(file);
     if (read != (size_t)length) cf_die(0, "Vala: cannot read binding '%s'", path);
     source->text[read] = '\0';
-    vala_lex(unit, source->text);
+    vala_lex(unit, source->text, source->path);
+}
+
+static void load_thread_binding(VUnit *unit) {
+    /* The native thread callback returns a pointer. CFabric currently
+     * supports the Thread<void*> specialization of the GLib binding. */
+    static const char text[] =
+        "namespace GLib {"
+        "  [CCode (scope = \"async\")] internal delegate void* CFabricThreadFunc ();"
+        "  [Compact] [CCode (ref_function = \"g_thread_ref\", unref_function = \"g_thread_unref\")]"
+        "  public class Thread {"
+        "    [CCode (cname = \"g_thread_new\")] public Thread (string? name, owned CFabricThreadFunc func);"
+        "  }"
+        "}";
+    VBindingSource *source = binding_source(unit, "glib-thread.vapi", false, false);
+    source->text = copy_text(text);
+    vala_lex(unit, source->text, source->path);
 }
 
 void vala_load_bindings(VUnit *unit) {
+    bool regex = false, thread = false;
+    for (size_t i = 0; i < unit->token_count; i++) {
+        VToken token = unit->tokens[i];
+        regex |= token.kind == V_REGEX;
+        thread |= vala_word(token, CF_STR_LIT("Thread")) && i + 1 < unit->token_count &&
+                  unit->tokens[i + 1].kind == '<';
+    }
+    if (regex && vala_has_glib() && resolve_binding("glib-2.0", 0))
+        cf_pkg_config_resolve(g_cf.packages);
     for (size_t i = 0; i < unit->source_count; i++) free(unit->sources[i].text);
     unit->source_count = 0;
-    for (size_t i = 0; i < package_count; i++) load_binding(unit, packages[i].path, packages[i].project);
+    bool posix = load_posix();
+    if (posix) resolve_binding("posix", 0);
+    for (size_t i = 0; i < package_count; i++) {
+        bool is_posix = !strcmp(packages[i].name, "posix");
+        if (!is_posix || posix) load_binding(unit, &packages[i], is_posix);
+    }
+    if (thread && vala_has_glib()) load_thread_binding(unit);
 }

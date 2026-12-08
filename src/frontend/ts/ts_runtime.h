@@ -1,0 +1,62 @@
+#ifndef CF_TS_RUNTIME_H
+#define CF_TS_RUNTIME_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* A reference count of zero marks an immortal literal. Length counts UTF-16
+ * code units, including any embedded zeroes or unpaired surrogates. */
+typedef struct {
+    uint64_t refs, length;
+    uint16_t text[];
+} CfTsString;
+
+enum { CF_TS_NUMBER_TEXT = 32 };
+size_t cf_ts_format_number(double number, char *text);
+
+CfTsString *__cf_ts_string_retain(CfTsString *string);
+void __cf_ts_string_release(CfTsString *string);
+bool __cf_ts_string_equal(const CfTsString *left, const CfTsString *right);
+void __cf_ts_string_log(const CfTsString *string);
+
+typedef struct CfTsAny CfTsAny;
+
+enum CfTsPartKind { CF_TS_PART_STRING, CF_TS_PART_NUMBER, CF_TS_PART_BOOLEAN, CF_TS_PART_ANY };
+typedef struct {
+    uint64_t kind;
+    union {
+        const CfTsString *string;
+        double number;
+        uint64_t boolean;
+        const CfTsAny *any;
+    } value;
+    size_t length;
+    char ascii[CF_TS_NUMBER_TEXT];
+} CfTsStringPart;
+CfTsString *__cf_ts_join_parts(CfTsStringPart *parts, size_t count);
+void __cf_ts_log_parts(CfTsStringPart *parts, size_t count);
+
+CfTsAny *__cf_ts_any_retain(CfTsAny *value);
+void __cf_ts_any_release(CfTsAny *value);
+CfTsAny *__cf_ts_any_empty(bool is_null);
+CfTsAny *__cf_ts_any_from_number(double number);
+CfTsAny *__cf_ts_any_from_bool(bool boolean);
+CfTsAny *__cf_ts_any_from_string(CfTsString *string);
+double __cf_ts_any_expect_number(const CfTsAny *value);
+bool __cf_ts_any_expect_bool(const CfTsAny *value);
+CfTsString *__cf_ts_any_expect_string(const CfTsAny *value);
+CfTsAny *__cf_ts_any_add(const CfTsAny *left, const CfTsAny *right);
+bool __cf_ts_any_equal(const CfTsAny *left, const CfTsAny *right);
+bool __cf_ts_any_truthy(const CfTsAny *value);
+CfTsAny *__cf_ts_any_array(void);
+CfTsAny *__cf_ts_any_object(void);
+void __cf_ts_array_push(CfTsAny *array, CfTsAny *value);
+void __cf_ts_object_set(CfTsAny *object, CfTsString *key, CfTsAny *value);
+CfTsAny *__cf_ts_any_get(const CfTsAny *value, const CfTsAny *key);
+CfTsAny *__cf_ts_json_parse(const CfTsString *text);
+CfTsAny *__cf_ts_json_stringify(const CfTsAny *value);
+
+void *cf_ts_resolve_runtime(const char *name);
+
+#endif

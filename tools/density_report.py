@@ -56,7 +56,7 @@ def corpus(arch, extra):
         ]
     files = sorted(glob.glob(os.path.join(ROOT, "tests", "programs", "*.c")))
     for name in ("raytracer.c", "sudoku.c", "sudoku_dlx.c"):
-        p = os.path.join(ROOT, "examples", name)
+        p = os.path.join(ROOT, "examples", "c", name)
         if os.path.exists(p):
             files.append(p)
     return [(os.path.basename(p), p) for p in files]

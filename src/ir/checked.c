@@ -14,6 +14,7 @@ typedef struct {
     bool has_heap;
     bool has_slices;
     bool has_threads;
+    bool has_strong;
 } CleanupFacts;
 
 typedef struct {
@@ -64,7 +65,8 @@ static bool slice_type(CfCheckedType type) {
 }
 
 static bool heap_type(CfCheckedType type) {
-    return type == CF_CHECKED_OWNED_I64 || type == CF_CHECKED_OWNED_SLICE_I64;
+    return type == CF_CHECKED_OWNED_I64 || type == CF_CHECKED_OWNED_SLICE_I64 ||
+           type == CF_CHECKED_STRONG_I64;
 }
 
 static bool indexed_access(const CfCheckedOp *op) {
@@ -85,7 +87,7 @@ static bool indirect_store(const CfCheckedOp *op) {
 }
 
 static bool creates_owner(CfCheckedTermKind kind) {
-    return kind == CF_CHECKED_ALLOC || kind == CF_CHECKED_ALLOC_SLICE;
+    return kind == CF_CHECKED_ALLOC || kind == CF_CHECKED_ALLOC_SLICE || kind == CF_CHECKED_ALLOC_STRONG;
 }
 
 static bool has_two_edges(CfCheckedTermKind kind) {
@@ -234,6 +236,7 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
         cleanup->has_heap = false;
         cleanup->has_slices = false;
         cleanup->has_threads = false;
+        cleanup->has_strong = false;
         for (uint16_t i = 0; i < fn->drop_count; i++) {
             uint16_t place = fn->drop_order[i];
             if (place >= fn->place_count || is_initialized(cleanup->owners, place))
@@ -243,6 +246,7 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
                 return reject(error, no_span, "invalid cleanup order", no_place);
             cleanup->has_heap |= type == CF_CHECKED_OWNED_I64;
             cleanup->has_slices |= type == CF_CHECKED_OWNED_SLICE_I64;
+            cleanup->has_strong |= type == CF_CHECKED_STRONG_I64;
             initialize_place(cleanup->owners, place);
         }
     }
@@ -320,6 +324,11 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
                                       fn->places[op->value.source].name);
                 }
                 break;
+            case CF_CHECKED_RETAIN:
+                if (type != CF_CHECKED_STRONG_I64 || op->value.source >= fn->place_count ||
+                    fn->places[op->value.source].type != type)
+                    return reject(error, op->span, "retain requires two strong handle places", dest->name);
+                break;
             case CF_CHECKED_BORROW: case CF_CHECKED_BORROW_INDEX: {
                 bool entry = op->opcode == CF_CHECKED_BORROW_INDEX;
                 uint16_t place = entry ? op->value.indexed.place : op->value.borrow.place;
@@ -329,6 +338,8 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
                     return reject(error, op->span, "invalid loan definition", dest->name);
                 CfCheckedType referent = fn->places[place].type;
                 bool heap = heap_type(referent);
+                if (referent == CF_CHECKED_STRONG_I64 && type != CF_CHECKED_SHARED_I64)
+                    return reject(error, op->span, "a strong handle permits only shared borrows", dest->name);
                 if (entry ? (referent != CF_CHECKED_OWNED_SLICE_I64 || type != CF_CHECKED_SHARED_I64) :
                     (slice_type(referent) != slice_type(type) ||
                      (heap ? CF_CHECKED_I64 : referent) != pointee_type(type)))
@@ -403,19 +414,24 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
             if (term->target >= fn->block_count || term->otherwise >= fn->block_count)
                 return reject(error, term->span, "invalid branch target", no_place);
             break;
-        case CF_CHECKED_ALLOC: case CF_CHECKED_ALLOC_SLICE: case CF_CHECKED_RESIZE_SLICE:
+        case CF_CHECKED_ALLOC: case CF_CHECKED_ALLOC_STRONG:
+        case CF_CHECKED_ALLOC_SLICE: case CF_CHECKED_RESIZE_SLICE: {
+            CfCheckedType owner_type = term->kind == CF_CHECKED_ALLOC ? CF_CHECKED_OWNED_I64 :
+                term->kind == CF_CHECKED_ALLOC_STRONG ? CF_CHECKED_STRONG_I64 : CF_CHECKED_OWNED_SLICE_I64;
             if (term->value >= fn->place_count ||
-                fn->places[term->value].type != (term->kind == CF_CHECKED_ALLOC ?
-                                                 CF_CHECKED_OWNED_I64 : CF_CHECKED_OWNED_SLICE_I64))
+                fn->places[term->value].type != owner_type)
                 return reject(error, term->span, "allocation requires a heap owner destination", no_place);
             if (term->kind != CF_CHECKED_ALLOC &&
                 (term->length >= fn->place_count || fn->places[term->length].type != CF_CHECKED_I64 ||
                  is_initialized(cleanup->owners, term->length)))
-                return reject(error, term->span, "slice length must be a signed 64-bit scalar", no_place);
+                return reject(error, term->span, term->kind == CF_CHECKED_ALLOC_STRONG ?
+                              "initial value must be a signed 64-bit scalar" :
+                              "slice length must be a signed 64-bit scalar", no_place);
             if (term->target >= fn->block_count || term->otherwise >= fn->block_count ||
                 term->target == term->otherwise)
                 return reject(error, term->span, "invalid allocation edges", no_place);
             break;
+        }
         case CF_CHECKED_SPAWN_THREAD:
             if (term->value >= fn->place_count || fn->places[term->value].type != CF_CHECKED_THREAD_I64 ||
                 term->length >= fn->place_count || fn->places[term->length].type != CF_CHECKED_OWNED_SLICE_I64)
@@ -454,7 +470,7 @@ static bool verify_structure(const CfCheckedFunction *fn, CleanupFacts *cleanup,
 static uint16_t source_place(const CfCheckedOp *op) {
     switch (op->opcode) {
     case CF_CHECKED_COPY: case CF_CHECKED_MOVE: case CF_CHECKED_LOAD: case CF_CHECKED_STORE:
-    case CF_CHECKED_JOIN_THREAD:
+    case CF_CHECKED_JOIN_THREAD: case CF_CHECKED_RETAIN:
         return op->value.source;
     case CF_CHECKED_LOAD_INDEX: case CF_CHECKED_STORE_INDEX: case CF_CHECKED_BORROW_INDEX:
         return op->value.indexed.place;
@@ -473,7 +489,7 @@ static bool writes_value(const CfCheckedOp *op) {
     switch (op->opcode) {
     case CF_CHECKED_CONST: case CF_CHECKED_COPY: case CF_CHECKED_MOVE: case CF_CHECKED_BORROW:
     case CF_CHECKED_LOAD: case CF_CHECKED_LOAD_INDEX: case CF_CHECKED_CALL_BORROW: case CF_CHECKED_BORROW_INDEX:
-    case CF_CHECKED_JOIN_THREAD:
+    case CF_CHECKED_JOIN_THREAD: case CF_CHECKED_RETAIN:
         return true;
     default:
         return false;
@@ -1049,14 +1065,22 @@ static void write_drop_flag(uint16_t flag, uint16_t *values, bool live) {
     cf_ir_append(OP_FFLOP_WR, flags, 0, wire, WIRE_NONE, WIRE_NONE, flag);
 }
 
-static void lower_allocation(const CfCheckedTerm *term, const CleanupFacts *cleanup,
-                             const CfCheckedDropHook *hook, IPCore *core, uint16_t *values,
+enum { STRONG_COUNT_OFFSET = 8, STRONG_CELL_BYTES = 16 };
+
+static void lower_allocation(const CfCheckedFunction *fn, const CfCheckedTerm *term,
+                             const CleanupFacts *cleanup, const CfCheckedDropHook *hook,
+                             IPCore *core, uint16_t *values, const uint16_t *offsets,
                              uint32_t label_base, uint16_t block) {
-    uint16_t address = hook->allocate(core, sizeof(int64_t), hook->context);
+    bool strong = term->kind == CF_CHECKED_ALLOC_STRONG;
+    uint16_t address = hook->allocate(core, strong ? STRONG_CELL_BYTES : sizeof(int64_t), hook->context);
     cf_ir_append(OP_BRZ, 0, 0, address, WIRE_NONE, WIRE_NONE, label_base + term->otherwise);
-    uint16_t zero = cf_ir_append(OP_CONST, FLAG_PURE | FLAG_NONNEG, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
-                                 cf_add_const(0));
-    cf_ir_append(OP_MEM_ST, 0, MEM_I64, address, WIRE_NONE, zero, 0);
+    uint16_t initial = cf_ir_append(OP_CONST, FLAG_PURE | FLAG_NONNEG, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE,
+                                    cf_add_const(strong));
+    if (strong) {
+        cf_ir_append(OP_MEM_ST, 0, MEM_I64, address, WIRE_NONE, initial, STRONG_COUNT_OFFSET);
+        initial = lower_read(fn, values, offsets, term->length);
+    }
+    cf_ir_append(OP_MEM_ST, 0, MEM_I64, address, WIRE_NONE, initial, 0);
     cf_ir_append(OP_FFLOP_WR, 0, 0, address, WIRE_NONE, WIRE_NONE, term->value);
     uint16_t flag = cleanup->flags[term->value];
     if (flag != WIRE_NONE) write_drop_flag(flag, values, true);
@@ -1157,6 +1181,19 @@ static uint16_t indexed_address(const CfCheckedFunction *fn, uint16_t *values, c
     return cf_ir_append(OP_ADD, FLAG_PURE, 0, base, offset, WIRE_NONE, 0);
 }
 
+static void lower_drop(const CfCheckedFunction *fn, const CfCheckedDropHook *hook,
+                       IPCore *core, uint16_t owner, uint16_t value) {
+    if (fn->places[owner].type != CF_CHECKED_STRONG_I64) {
+        hook->emit(core, owner, value, hook->context);
+        return;
+    }
+    uint32_t skip = cf_new_label(0);
+    uint16_t count = cf_ir_update_refcount(value, STRONG_COUNT_OFFSET, false, UINT32_MAX);
+    cf_ir_append(OP_BRNZ, 0, 0, count, WIRE_NONE, WIRE_NONE, skip);
+    hook->emit(core, owner, value, hook->context);
+    cf_ir_append(OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, skip);
+}
+
 static void lower_drops(const CfCheckedFunction *fn, const CfCheckedScratch *scratch,
                         const CleanupFacts *cleanup, const CfCheckedDropHook *hook,
                         IPCore *core, uint16_t b, uint16_t *values) {
@@ -1176,7 +1213,7 @@ static void lower_drops(const CfCheckedFunction *fn, const CfCheckedScratch *scr
             cf_ir_append(OP_BRZ, 0, 0, wire, WIRE_NONE, WIRE_NONE, skip);
         }
         uint16_t value = lower_slot(fn, values, owner);
-        hook->emit(core, owner, value, hook->context);
+        lower_drop(fn, hook, core, owner, value);
         if (conditional)
             cf_ir_append(OP_LABEL, 0, 0, WIRE_NONE, WIRE_NONE, WIRE_NONE, skip);
     }
@@ -1206,15 +1243,29 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
                         !(g_cf.cli_flags & (CLI_VERILOG | CLI_BARE_METAL));
     bool has_slices = fn->thread_entry || (cleanup && cleanup->has_slices);
     bool needs_trap = false;
-    if (cleanup && (cleanup->has_heap || cleanup->has_slices)) {
+    if (cleanup && (cleanup->has_heap || cleanup->has_slices || cleanup->has_strong)) {
         if (!hosted_arm64)
             return reject(error, (CfCheckedSpan){0}, "checked heap owners require hosted ARM64 lowering", (CfStr){0});
-        if (cleanup->has_heap && (!hook->allocate || !hook->max_alloc_nodes))
+        if ((cleanup->has_heap || cleanup->has_strong) && (!hook->allocate || !hook->max_alloc_nodes))
             return reject(error, (CfCheckedSpan){0}, "checked heap owners require an allocation hook", (CfStr){0});
-        for (uint32_t i = 0; i < fn->op_count; i++)
-            if (fn->ops[i].opcode == CF_CHECKED_RELEASE) nodes += 1u + hook->max_nodes;
-        for (uint16_t b = 0; b < fn->block_count; b++)
-            if (fn->blocks[b].term.kind == CF_CHECKED_ALLOC) nodes += 5u + hook->max_alloc_nodes;
+        for (uint32_t i = 0; i < fn->op_count; i++) {
+            const CfCheckedOp *op = &fn->ops[i];
+            if (op->opcode == CF_CHECKED_RELEASE) {
+                nodes += 1u + hook->max_nodes;
+                if (fn->places[op->dest].type == CF_CHECKED_STRONG_I64) {
+                    nodes += 6;
+                    labels++;
+                }
+            } else if (op->opcode == CF_CHECKED_RETAIN) {
+                nodes += 5;
+                needs_trap = true;
+            }
+        }
+        for (uint16_t b = 0; b < fn->block_count; b++) {
+            CfCheckedTermKind kind = fn->blocks[b].term.kind;
+            if (kind == CF_CHECKED_ALLOC || kind == CF_CHECKED_ALLOC_STRONG)
+                nodes += 8u + hook->max_alloc_nodes;
+        }
     }
     if (has_slices) {
         if (cleanup && cleanup->has_slices && (!hook->resize || !hook->max_resize_nodes))
@@ -1302,6 +1353,10 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
                 if (!is_initialized(cleanup->possible[b], owner)) continue;
                 nodes += 2u + hook->max_nodes;
                 rtl_blocks += hook->max_nodes;
+                if (fn->places[owner].type == CF_CHECKED_STRONG_I64) {
+                    nodes += 6;
+                    labels++;
+                }
                 if (!is_initialized(scratch->initialized[b], owner)) {
                     nodes += 3;
                     rtl_blocks += 2;
@@ -1383,7 +1438,7 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
             }
             if (op->opcode == CF_CHECKED_RELEASE) {
                 uint16_t owner = op->dest;
-                hook->emit(core, owner, lower_slot(fn, values, owner), hook->context);
+                lower_drop(fn, hook, core, owner, lower_slot(fn, values, owner));
                 values[owner] = WIRE_NONE;
                 if (cleanup->flags[owner] != WIRE_NONE) write_drop_flag(cleanup->flags[owner], values, false);
                 continue;
@@ -1427,6 +1482,8 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
                 core->has_calls = true;
             } else {
                 wire = lower_read(fn, values, offsets, op->value.source);
+                if (op->opcode == CF_CHECKED_RETAIN)
+                    cf_ir_update_refcount(wire, STRONG_COUNT_OFFSET, true, failure);
                 if (op->opcode == CF_CHECKED_MOVE) values[op->value.source] = WIRE_NONE;
             }
             lower_value(fn, values, offsets, op->dest, wire, flags);
@@ -1467,8 +1524,8 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
             cf_ir_append(OP_RET, 0, 0, result, WIRE_NONE, WIRE_NONE, 0);
             break;
         }
-        case CF_CHECKED_ALLOC:
-            lower_allocation(term, cleanup, hook, core, values, label_base, b);
+        case CF_CHECKED_ALLOC: case CF_CHECKED_ALLOC_STRONG:
+            lower_allocation(fn, term, cleanup, hook, core, values, offsets, label_base, b);
             break;
         case CF_CHECKED_ALLOC_SLICE: case CF_CHECKED_RESIZE_SLICE:
             lower_slice_allocation(fn, term, cleanup, hook, core, values, offsets,

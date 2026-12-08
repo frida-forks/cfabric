@@ -78,7 +78,7 @@ static int link_compile_tu(CfLanguage language, const char *path, uint32_t code_
     {
         const char *source = cf_load_source(path);
         if (!source) return -1;
-        cf_frontend_compile(language == CF_LANG_AUTO ? cf_frontend_detect(path) : language, source);
+        cf_frontend_compile(language == CF_LANG_AUTO ? cf_frontend_detect(path) : language, source, path);
     }
 
     /* Optional per-TU netlist dump for tools/netlist_graph.py.  Append, so one

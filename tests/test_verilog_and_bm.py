@@ -137,7 +137,7 @@ def test_verilog():
 
 def test_bare_metal_arm64():
     print("\n=== Bare-Metal ARM64 EL1 Kernel Test ===")
-    src = os.path.join(ROOT, "examples", "cos_kernel_arm64.c")
+    src = os.path.join(ROOT, "examples", "c", "cos_kernel_arm64.c")
     with tempfile.TemporaryDirectory() as td:
         img = os.path.join(td, "cos_arm64.bin")
         r = run([CF, "--bare-metal", "--arch=arm64", "--stats", "-o", img, src])
@@ -160,7 +160,7 @@ def test_bare_metal_arm64():
 
 def test_bare_metal_x64():
     print("\n=== Bare-Metal x86-64 Long Mode Kernel Test ===")
-    src = os.path.join(ROOT, "examples", "cos_kernel_x64.c")
+    src = os.path.join(ROOT, "examples", "c", "cos_kernel_x64.c")
     with tempfile.TemporaryDirectory() as td:
         img = os.path.join(td, "cos_x64.elf")
         r = run([CF, "--bare-metal", "--arch=x64", "--stats", "-o", img, src])
@@ -182,7 +182,7 @@ def test_bare_metal_x64():
 
 def test_bare_metal_rv64():
     print("\n=== Bare-Metal RISC-V 64-bit M-Mode Kernel Test ===")
-    src = os.path.join(ROOT, "examples", "cos_kernel_riscv64.c")
+    src = os.path.join(ROOT, "examples", "c", "cos_kernel_riscv64.c")
     with tempfile.TemporaryDirectory() as td:
         img = os.path.join(td, "cos_rv64.elf")
         r = run([CF, "--bare-metal", "--arch=rv64", "--stats", "-o", img, src])

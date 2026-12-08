@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Game Boy emulator: differential and behavioural tests of the JIT vs clang.
 
-The core (examples/gameboy/gb_core.c) executes blargg'sLR35902 test suites,
+The core (examples/c/gameboy/gb_core.c) executes blargg'sLR35902 test suites,
 whose verdicts travel over the serial port. For every ROM we assert:
 
   1. the suite's own verdict: all 13 ROMs must report "Passed" (mem_timing
@@ -13,7 +13,7 @@ Phase 3 adds the APU: the Libbet sample stream must be byte-identical through
 both compilers, synthetic ROMs pin square/wave pitch, and blargg's dmg_sound
 suite is checked with its six known deviations pinned.
 
-ROM provenance lives in examples/gameboy/roms/README.md (blargg's freely
+ROM provenance lives in examples/c/gameboy/roms/README.md (blargg's freely
 redistributable test suites, mirrored at retrio/gb-test-roms).
 """
 import array
@@ -28,7 +28,7 @@ import wave
 import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-GB = os.path.join(ROOT, "examples", "gameboy")
+GB = os.path.join(ROOT, "examples", "c", "gameboy")
 CC = os.environ.get("CC", "cc")
 
 # (rom file, cycles, expected verdict rc, must-pass)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Min-of-N stage timing for the compiler itself (uses CF_LINK_TRACE).
 
-    python3 bench/compile_stages.py examples/gameboy/gb_cli.c --reps 20
+    python3 bench/compile_stages.py examples/c/gameboy/gb_cli.c --reps 20
 
 Reports the fastest observed run, because a short compile is dominated by
 scheduler noise and the minimum is the least contaminated estimate.  This is a

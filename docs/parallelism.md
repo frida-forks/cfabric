@@ -141,7 +141,7 @@ private frame. That "private frame" assumption is checked at the call site: a
 loop that passes a **global object** (or its address, or a value loaded from
 one) as an argument is rejected, because the callee may write through it. This
 is not hypothetical — `analyze_with_forcing_chains()` in
-`examples/sudoku_dlx.c` calls `assign_in(CAND, i, bit)`, which only stores via
+`examples/c/sudoku_dlx.c` calls `assign_in(CAND, i, bit)`, which only stores via
 its `grid` parameter and therefore looked pure, while every iteration raced on
 the global `CAND`. The same rule catches `memcpy`/`memset` on a global buffer,
 which are otherwise whitelisted as pure externs. This needs a purity bit on

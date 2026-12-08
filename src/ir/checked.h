@@ -24,6 +24,7 @@ typedef enum {
     CF_CHECKED_SHARED_SLICE_I64,
     CF_CHECKED_EXCLUSIVE_SLICE_I64,
     CF_CHECKED_THREAD_I64, /* Joinable thread uniquely holding an owned slice. */
+    CF_CHECKED_STRONG_I64, /* Strong handle to an immutable i64 heap cell. */
 } CfCheckedType;
 
 typedef struct {
@@ -53,6 +54,7 @@ typedef enum {
     CF_CHECKED_CALL_BORROW, /* Call a verified shared-i64-reference helper. */
     CF_CHECKED_MOVE_FIELDS, /* dest and source are aggregate IDs with matching field types. */
     CF_CHECKED_JOIN_THREAD, /* source is the handle, dest receives the slice. */
+    CF_CHECKED_RETAIN, /* Create another strong handle from source. */
 } CfCheckedOpcode;
 
 typedef struct {
@@ -83,6 +85,7 @@ typedef enum {
     CF_CHECKED_ALLOC_SLICE,
     CF_CHECKED_RESIZE_SLICE,
     CF_CHECKED_SPAWN_THREAD,
+    CF_CHECKED_ALLOC_STRONG, /* Allocate an immutable cell initialized from length. */
 } CfCheckedTermKind;
 
 typedef struct {
@@ -90,7 +93,7 @@ typedef struct {
     CfCheckedTermKind kind;
     uint16_t value; /* Condition, return place, or allocation destination. */
     uint16_t target, otherwise; /* For ALLOC, success and failure respectively. */
-    uint16_t length; /* Element count for slice allocation/resize, source owner for SPAWN_THREAD. */
+    uint16_t length; /* Slice length, spawned owner, or initial value for ALLOC_STRONG. */
 } CfCheckedTerm;
 
 typedef struct {
@@ -134,7 +137,8 @@ typedef struct {
 typedef struct {
     /* A trusted lowering hook appends at most max_nodes straight-line nodes.
      * The owner value has already been checked and, when needed, guarded.
-     * For a heap owner, emit releases the cell from the paired allocator. */
+     * For a heap owner, emit frees the cell from the paired allocator.
+     * For a strong handle, lowering calls emit only on the final release. */
     void (*emit)(IPCore *core, uint16_t place, uint16_t value, void *context);
     void *context;
     uint16_t max_nodes;

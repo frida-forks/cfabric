@@ -1363,7 +1363,7 @@ if _fsh_src:
 
 
 def _load_punity_kernel():
-    p_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples", "punity")
+    p_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples", "c", "punity")
     p_bench = os.path.join(p_dir, "punity_bench.c")
     p_hdr = os.path.join(p_dir, "punity.h")
     if not os.path.isfile(p_bench) or not os.path.isfile(p_hdr):

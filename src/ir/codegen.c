@@ -39,6 +39,43 @@ void cf_discard_jit_unit_data(void) {
     free(unit);
 }
 
+int cf_codegen_object_batches(int64_t start, int64_t parsed, int64_t lowered,
+                              bool (*load)(void *), void *context) {
+    bool trace = getenv("CF_LINK_TRACE") != NULL;
+    bool time_phases = trace || (g_cf.cli_flags & CLI_DUMP_STATS);
+    int64_t opt_ns = 0, pnr_ns = 0, emit_ns = 0;
+    g_cf.object_ir_batched = true;
+    cf_fabric_write_enable();
+    cf_arm64_emit_start();
+    while (load(context)) {
+        int64_t before = time_phases ? cf_now_ns() : 0;
+        cf_opt_netlist();
+        int64_t after_opt = time_phases ? cf_now_ns() : 0;
+        cf_pnr_allocate(ARCH_ARM64);
+        int64_t after_pnr = time_phases ? cf_now_ns() : 0;
+        if (g_cf.cli_flags & CLI_DUMP_NETLIST) cf_netlist_dump(stderr, NULL);
+        cf_arm64_emit_batch();
+        if (time_phases) {
+            opt_ns += after_opt - before;
+            pnr_ns += after_pnr - after_opt;
+            emit_ns += cf_now_ns() - after_pnr;
+        }
+    }
+    cf_arm64_emit_finish();
+    cf_fabric_exec_enable();
+    g_cf.compile_ns = cf_now_ns() - start;
+    g_cf.parse_ns = parsed - start;
+    g_cf.ir_gen_ns = lowered - parsed;
+    g_cf.opt_ns = opt_ns;
+    g_cf.codegen_ns = pnr_ns + emit_ns;
+    if (trace) {
+        fprintf(stderr, "[phase] lex %.2f synth %.2f opt %.2f pnr %.2f emit %.2f ms\n",
+                (double)(parsed - start) / 1e6, (double)(lowered - parsed) / 1e6,
+                (double)opt_ns / 1e6, (double)pnr_ns / 1e6, (double)emit_ns / 1e6);
+    }
+    return 0;
+}
+
 int cf_codegen(int64_t start, int64_t parsed, int64_t lowered) {
     bool trace_phase = getenv("CF_LINK_TRACE") != NULL;
     bool trace_step = getenv("CF_JIT_TRACE") != NULL;

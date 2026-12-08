@@ -1112,9 +1112,54 @@ int main () {
         array.remove_range (0, 2);
         var map = new GLib.HashTable<CollectionItem,CollectionItem> (GLib.direct_hash, GLib.direct_equal);
         map.insert (item, saved);
-        if (map.lookup (item).number != 8 || !map.remove (item)) return 3;
+        {
+            GLib.List<unowned CollectionItem> values = map.get_values ();
+            foreach (unowned CollectionItem entry in values)
+                if (entry.number != 8) return 2;
+            foreach (unowned CollectionItem key in map.get_keys ())
+                if (key.number != 7) return 3;
+        }
+        if (map.lookup (item).number != 8 || !map.remove (item)) return 5;
     }
     return CollectionItem.released == 6 ? total : 4;
+}
+"""
+
+GLIB_GENERIC_SET = r"""
+class SetItem : GLib.Object {
+    public static int released;
+    ~SetItem () { released++; }
+}
+int main () {
+    var names = new GLib.GenericSet<string> (GLib.str_hash, GLib.str_equal, null);
+    if (!names.add ("first") || names.add ("first") || !names.contains ("first") || names.length != 1)
+        return 1;
+    if (!names.remove ("first") || names.length != 0)
+        return 2;
+    var objects = new GLib.GenericSet<SetItem> (GLib.direct_hash, GLib.direct_equal);
+    {
+        var item = new SetItem ();
+        objects.add (item);
+        if (!objects.contains (item) || SetItem.released != 0)
+            return 3;
+    }
+    objects.remove_all ();
+    return SetItem.released == 1 && objects.length == 0 ? 42 : 4;
+}
+"""
+
+GLIB_COMPACT_COLLECTIONS = r"""
+int main () {
+    var array = new GLib.GenericArray<GLib.Source?> ();
+    {
+        GLib.Source original = new GLib.IdleSource ();
+        original.set_priority (42);
+        array.add (null);
+        array.add (original);
+    }
+    GLib.Source saved = array[1];
+    array.remove_range (0, 2);
+    return saved.get_priority ();
 }
 """
 
@@ -1202,6 +1247,9 @@ void main () {
     const int OFFSET = 2, INDEX = OFFSET << 1;
     const float FACTOR = 2.5f * 2;
     const bool MATCH = INDEX == 4;
+    const int LIMIT = int.MAX;
+    if (LIMIT <= 2000000000 || int.MIN >= -2000000000 ||
+        uint64.MAX <= uint32.MAX || float.MIN <= 0.0f || double.MAX <= 1.0e300) return;
     int[] cells = new int[Settings.Board.SIZE + OFFSET];
     cells[INDEX] = new Settings.Board ().first ();
     print ("%s=%d first=%d factor=%.1f match=%d\n", DESCRIPTION,
@@ -1415,6 +1463,56 @@ unowned int[] bad (int[] a)
         assert result.returncode == -signal.SIGABRT, result
 
 
+def test_posix_bindings(directory, hosted):
+    bindings = directory / "posix-bindings"
+    bindings.mkdir()
+    fixture(bindings, "posix.vapi", """
+        namespace Posix {
+            [CCode (cname = "getgid", cheader_filename = "unistd.h")]
+            public gid_t fixture_group ();
+            [CCode (cname = "SEEK_END", cheader_filename = "stdio.h")]
+            public const int FIXTURE_END;
+        }
+    """)
+    bare = """int main () {
+        return fixture_group () == %d && FIXTURE_END == Posix.FIXTURE_END ? 42 : 1;
+    }""" % os.getgid()
+    expect(run(CFABRIC, "--profile=posix", "--vapidir", bindings, "--lang=vala", "-e", bare), code=42)
+    qualified = bare.replace("fixture_group ()", "Posix.fixture_group ()").replace(
+        "&& FIXTURE_END", "&& Posix.FIXTURE_END")
+    expect(run(CFABRIC, "--pkg", "posix", "--vapidir", bindings, "--lang=vala", "-e", qualified), code=42)
+
+    valac = shutil.which("valac")
+    if not valac:
+        return
+    source = fixture(directory, "stock_posix.vala", """
+        using Posix;
+        const int END = Posix.SEEK_END;
+        int main () {
+            gid_t gid = getgid ();
+            if (gid != Posix.getgid () || geteuid () != Posix.geteuid ()) return 1;
+            Posix.errno = 0;
+            if (lseek (-1, 0, END) != -1 || Posix.errno != Posix.EBADF) return 2;
+            int[] fds = new int[2];
+            if (pipe (fds) != 0) return 3;
+            if (Posix.close (fds[0]) != 0 || Posix.close (fds[1]) != 0) return 4;
+            var dir = opendir (".");
+            if (dir == null || dirfd (dir) < 0) return 5;
+            var copy = Posix.strdup ("ok");
+            return copy == "ok" ? 42 : 6;
+        }
+    """)
+    reference = directory / "stock_posix_reference"
+    expect(run(valac, "--profile=posix", "--directory", directory, "-o", reference, source, cwd=directory))
+    expect(run(reference), code=42)
+    for flags in (("--profile=posix",), ("--pkg=posix",)):
+        expect(run(CFABRIC, *flags, source), code=42)
+    if hosted:
+        executable = directory / "stock_posix"
+        expect(run(CFABRIC, "--profile=posix", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_library():
     name = "libcfabric.dylib" if sys.platform == "darwin" else "libcfabric.so"
     lib = ctypes.CDLL(str(ROOT / name))
@@ -1438,6 +1536,12 @@ def test_library():
     assert pid() == os.getpid()
     assert lib.cf_compile_vala(profile_source) == -1
     assert b"unknown function 'getpid'" in lib.cf_last_error()
+    if shutil.which("valac"):
+        source = b"uint group_id () { return getgid (); }"
+        assert lib.cf_compile_vala_with_profile(source, 1) == 0, lib.cf_last_error()
+        group_id = ctypes.CFUNCTYPE(ctypes.c_uint)(lib.cf_get_fn(b"group_id"))
+        assert group_id() == os.getgid()
+        assert lib.cf_compile_vala(source) == -1
     if lib.cf_compile(b"int twice(int x) { return x * 2; }") == 0:
         twice = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)(lib.cf_get_fn(b"twice"))
         assert twice(21) == 42
@@ -1525,6 +1629,10 @@ def test_namespace_fields(directory, hosted):
             public string? saved;
             private int hidden = 1;
             public int finish (int value) { return value + hidden + file_counter; }
+            namespace Tools {
+                public struct Answer { public int value; }
+                public int value (Answer answer) { return answer.value; }
+            }
         }
     """)
     consumer = fixture(directory, "namespace_consumer.vala", """
@@ -1535,7 +1643,9 @@ def test_namespace_fields(directory, hosted):
             Shared.saved = numbers.name;
             increase (ref Shared.numbers.value);
             file_counter++;
-            return saved == "hello" && Shared.hidden == 1 ? finish (numbers.value + 2) : 1;
+            Tools.Answer answer = Tools.Answer ();
+            answer.value = finish (numbers.value + 2);
+            return saved == "hello" && Shared.hidden == 1 ? Tools.value (answer) : 1;
         }
     """)
     args = (CFABRIC, "--profile=posix")
@@ -1813,6 +1923,782 @@ def test_source_semantics(directory, hosted):
             for name, _, _ in bad_sources:
                 assert run(*reference, directory / name).returncode != 0
             assert run(*reference, private_child, private_base).returncode != 0
+
+
+def test_array_membership(directory, hosted):
+    source = fixture(directory, "array_membership.vala", """
+        int calls = 0;
+        int needle () { calls++; return 42; }
+        int[] values () { calls *= 2; return {1, 23, 42}; }
+        struct Entry {
+            public int id;
+            public string label;
+            public Entry (int id, string label) { this.id = id; this.label = label; }
+        }
+        int main () {
+            string?[] letters = {"a", null, "last"};
+            string word = "%s".printf ("last");
+            if (!(null in letters) || !(word in letters) || "other" in letters) return 1;
+            int[] empty = {};
+            if (42 in empty || !(needle () in values ()) || calls != 2) return 2;
+            int? number = null;
+            int[] plain = {1, 23, 42};
+            if (number in plain) return 3;
+            number = 42;
+            if (!(number in plain)) return 4;
+            int[,] matrix = {{1, 2}, {3, 42}};
+            if (!(2 | 40 in matrix) || 7 in matrix) return 5;
+            Entry[] entries = {Entry (1, "yes"), Entry (2, "no"), Entry (2, "yes")};
+            if (!(Entry (2, "yes") in entries) || Entry (3, "yes") in entries) return 6;
+            return 42;
+        }
+    """)
+    for profile in ("gobject", "posix"):
+        expect(run(CFABRIC, f"--profile={profile}", source), code=42)
+    if hosted:
+        executable = directory / "array_membership"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+    invalid = run(CFABRIC, "--lang=vala", "-e", "bool invalid () { return 1 in 2; }")
+    expect(invalid, code=1)
+    assert "membership requires an array, string, or flags enum on the right" in invalid.stderr
+
+
+def test_posix_realpath(directory, hosted):
+    source = fixture(directory, "posix_realpath.vala", """
+        int main () {
+            string? path = Posix.realpath ("/./");
+            if (path != "/" || Posix.realpath ("/", null) != "/") return 1;
+            return Posix.realpath ("") == null ? 42 : 2;
+        }
+    """)
+    for profile in ("gobject", "posix"):
+        expect(run(CFABRIC, f"--profile={profile}", "--pkg", "posix", source), code=42)
+    if hosted:
+        executable = directory / "posix_realpath"
+        expect(run(CFABRIC, "--pkg", "posix", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_posix_stat(directory, hosted):
+    source = fixture(directory, "posix_stat.vala", """
+        int main (string[] args) {
+            int fd = Posix.open (args[1], Posix.O_RDONLY);
+            if (fd < 0) return 1;
+            Posix.Stat status;
+            int rc = Posix.fstat (fd, out status);
+            Posix.close (fd);
+            if (rc != 0 || status.st_size != 4 || status.st_uid != Posix.geteuid ()) return 2;
+            Posix.Stat copy = status;
+            if ((copy.st_mode & 0777) != 0600 || !Posix.S_ISREG (copy.st_mode) || Posix.S_ISDIR (copy.st_mode))
+                return 3;
+            Posix.Stat root;
+            if (Posix.stat ("/", out root) != 0) return 4;
+            return Posix.S_ISDIR (root.st_mode) && !Posix.S_ISREG (root.st_mode) ? 42 : 5;
+        }
+    """)
+    sample = fixture(directory, "stat_input", "test")
+    sample.chmod(0o600)
+    expect(run(CFABRIC, "--pkg", "posix", source, sample), code=42)
+    if hosted:
+        executable = directory / "posix_stat"
+        expect(run(CFABRIC, "--pkg", "posix", "-o", executable, source))
+        expect(run(executable, sample), code=42)
+
+
+def test_flags_membership(directory, hosted):
+    source = fixture(directory, "flags_membership.vala", """
+        [Flags]
+        public enum Modes { NONE = 0, SAVE, READ, WRITE }
+        int main () {
+            Modes modes = Modes.SAVE | Modes.READ;
+            if (!(Modes.NONE in modes) || Modes.WRITE in modes) return 1;
+            if (!((Modes.SAVE | Modes.READ) in modes)) return 2;
+            return !((Modes.SAVE | Modes.WRITE) in modes) ? 42 : 3;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "flags_membership"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_large_vapi(directory):
+    methods = "".join(f"public int sample{i} ();\n" for i in range(4200))
+    fixture(directory, "large-binding.vapi", "namespace Large {\n" + methods + "}\n")
+    source = fixture(directory, "large_binding.vala", "int main () { return 42; }")
+    expect(run(CFABRIC, "--pkg", "large-binding", "--vapidir", directory, "--emit-only", source))
+
+
+def test_hash_table_iterator(directory, hosted):
+    source = fixture(directory, "hash_table_iterator.vala", """
+        int main () {
+            var values = new HashTable<int, Object> (direct_hash, direct_equal);
+            Object? value = new Object ();
+            WeakRef weak = WeakRef (value);
+            values.insert (40, value);
+            value = null;
+            HashTableIter<int, Object> iter = HashTableIter<int, Object> (values);
+            if (iter.get_hash_table () != values) return 1;
+            int key;
+            if (!iter.next (out key, out value) || key != 40) return 2;
+            iter.remove ();
+            if (weak.get () == null || iter.next (null, null)) return 3;
+            value = null;
+            return weak.get () == null ? key + 2 : 4;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "hash_table_iterator"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_hash_collection_foreach(directory, hosted):
+    source = fixture(directory, "hash_collection_foreach.vala", """
+        int main () {
+            var values = new HashTable<int, string> (direct_hash, direct_equal);
+            values.insert (-3, "one");
+            values.insert (30, "two");
+            var unique = new GenericSet<string> (str_hash, str_equal);
+            unique.add ("value");
+            unique.add ("more");
+            int total = 0;
+            values.foreach ((key, value) => { total += key + value.length; });
+            unique.foreach ((value) => { total += value.length; });
+            return total;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "hash_collection_foreach"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_hash_collection_foreach_remove(directory, hosted):
+    source = fixture(directory, "hash_collection_foreach_remove.vala", """
+        class Marker : Object {
+            public bool discard;
+            public Marker (bool discard) { this.discard = discard; }
+        }
+        int main () {
+            var entries = new HashTable<int, Marker> (direct_hash, direct_equal);
+            Marker? removed = new Marker (true);
+            WeakRef marker = WeakRef (removed);
+            entries.insert (1, removed);
+            entries.insert (42, new Marker (false));
+            entries.insert (100, new Marker (true));
+            removed = null;
+            int minimum = 5;
+            uint removed_count = entries.foreach_remove ((key, value) => key < minimum || value.discard);
+            if (removed_count != 2 || marker.get () != null) return 1;
+            if (entries.foreach_remove ((key, value) => false) != 0 || entries.size () != 1) return 2;
+            int total = 0;
+            entries.foreach ((key, value) => { total += key; });
+            return total;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "hash_collection_foreach_remove"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_unowned_struct_foreach(directory, hosted):
+    source = fixture(directory, "unowned_struct_foreach.vala", """
+        struct Entry {
+            public string label;
+            public Object object;
+        }
+        Entry[] make_entries (Object object) { return {{"value", object}}; }
+        int main () {
+            Object object = new Object ();
+            foreach (unowned Entry entry in make_entries (object)) {
+                if (entry.label != "value" || entry.object != object) return 1;
+            }
+            return 42;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "unowned_struct_foreach"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_unowned_foreach(directory, hosted):
+    source = fixture(directory, "unowned_foreach.vala", """
+        int main () {
+            var items = new GenericArray<Object> ();
+            Object? value = new Object ();
+            WeakRef weak = WeakRef (value);
+            items.add (value);
+            value = null;
+            foreach (unowned var item in items) {
+                items.remove (item);
+                return weak.get () == null ? 42 : 1;
+            }
+            return 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "unowned_foreach"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_boxed_hash_keys(directory, hosted):
+    source = fixture(directory, "boxed_hash_keys.vala", """
+        int main () {
+            var ids = new HashTable<int64?, bool> (int64_hash, int64_equal);
+            int64 id = 0x7ffffffffffffff0L;
+            int64 other = 0x1fffffff0L;
+            ids.insert (id, true);
+            ids.insert (other, true);
+            if (!ids.contains (id) || !ids.contains (other) || ids.contains (id - 1)) return 1;
+            if (!ids.remove (id) || ids.size () != 1) return 2;
+            return ids.lookup (other) ? 42 : 3;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "boxed_hash_keys"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_native_string_constants(directory, hosted):
+    source = fixture(directory, "native_string_constants.vala", """
+        const string COMBINED = GLib.FileAttribute.STANDARD_SIZE + "," + FileAttribute.STANDARD_NAME;
+        int main () {
+            if (COMBINED != "standard::size,standard::name") return 1;
+            return GLib.FileAttribute.STANDARD_SIZE == "standard::size" ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_string_constants"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_native_enum_constants(directory, hosted):
+    fixture(directory, "plain-enum.h", """
+        enum { AUDIT_MODE_FIRST = -7, AUDIT_CUSTOM = 42, AUDIT_BITS_HIGH = (1u << 31) };
+    """)
+    fixture(directory, "plain-enum.vapi", """
+        [CCode (cheader_filename = "plain-enum.h", lower_case_cprefix = "audit_")]
+        namespace PlainEnum {
+            [CCode (has_type_id = false)]
+            public enum Mode { FIRST, [CCode (cname = "AUDIT_CUSTOM")] OTHER }
+            [Flags]
+            public enum Bits { HIGH }
+        }
+    """)
+    source = fixture(directory, "native_enum_constants.vala", """
+        const int ANSWER = (int) PlainEnum.Mode.OTHER;
+        int main () {
+            if ((int) PlainEnum.Mode.FIRST != -7) return 1;
+            if ((uint) PlainEnum.Bits.HIGH != 0x80000000u) return 2;
+            return ANSWER;
+        }
+    """)
+    command = (CFABRIC, "--profile=posix", "--pkg", "plain-enum",
+               "--vapidir", directory, "-I", directory)
+    expect(run(*command, source), code=42)
+    if hosted:
+        executable = directory / "native_enum_constants"
+        expect(run(*command, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_regex_literals(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not pkg_config or not shutil.which("valac") or run(pkg_config, "--exists", "glib-2.0").returncode:
+        return
+
+    source = fixture(directory, "regex_literals.vala", r'''
+        GLib.Regex url () { return /^https?:\/\/([^\/]+)$/i; }
+
+        int main () {
+            int value = 84 /* division after a comment */ / 2;
+            value /= 2;
+            var regex = url ();
+            if (regex != url () || !regex.match ("HTTPS://example.org")) return 1;
+            if (!/^ a . b $/xms.match ("z\na\nb\nz")) return 2;
+            if (!/^@@ -([0-9]+) \+/.match ("@@ -12 +")) return 3;
+            try {
+                GLib.MatchInfo result;
+                if (!/https?:\/\/([^\/]+)/io.match_full ("-HTTP://site/path", -1, 1,
+                        GLib.RegexMatchFlags.ANCHORED, out result)) return 4;
+                if (result.fetch (1) != "site") return 5;
+            } catch (GLib.RegexError error) { return 6; }
+            return value * 2;
+        }
+    ''')
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "regex_literals"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+    for literal, diagnostic in (
+        ("/[/", "invalid regular expression"),
+        ("/abc", "unterminated regex literal"),
+        ("/abc/ii", "duplicate regex modifier"),
+        ("/abc/q", "unknown regex modifier"),
+    ):
+        result = run(CFABRIC, "--lang=vala", "--emit-only", "-e",
+                     "void main () { var regex = " + literal + "; }")
+        expect(result, code=1)
+        assert diagnostic in result.stderr, result.stderr
+
+
+def test_struct_initializers(directory, hosted):
+    source = fixture(directory, "struct_initializers.vala", """
+        public struct Point { public int x; public int y; }
+        public struct Cell {
+            public string label;
+            public Point point;
+            public int[] widths;
+            public Cell (string initial) { label = initial; }
+        }
+        Cell make_cell () {
+            return Cell ("before") {
+                label = "after", point = Point () { x = 20, y = 22 }, widths = {7, 9},
+            };
+        }
+        int main () {
+            Cell cell = make_cell ();
+            if (cell.label != "after" || cell.widths.length != 2 || cell.widths[1] != 9) return 1;
+            return cell.point.x + cell.point.y;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "struct_initializers"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_utf8_byte_copy(directory, hosted):
+    source = fixture(directory, "utf8_byte_copy.vala", """
+        int main () {
+            string word = "aλ";
+            char[] bytes = word.to_utf8 ();
+            if (bytes.length != 3 || (uint8) bytes[1] != 206) return 1;
+            bytes[0] = 'b';
+            if ((string) bytes != "bλ" || word != "aλ") return 2;
+            if ("".to_utf8 ().length != 0) return 3;
+            return (string) "%s".printf (word).to_utf8 () == "aλ" ? 42 : 4;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "utf8_byte_copy"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_glib_variadic_sentinel(directory, hosted):
+    source = fixture(directory, "glib_variadic_sentinel.vala", """
+        int main () {
+            string root = "/tmp";
+            string directory = GLib.Path.build_filename (root, "alpha");
+            string nested = GLib.Path.build_filename (directory, "beta", "file");
+            return nested == "/tmp/alpha/beta/file" && Path.build_filename (root) == root ? 42 : 1;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "glib_variadic_sentinel"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_native_variadic_objects(directory, hosted):
+    source = fixture(directory, "native_variadic_objects.vala", """
+        int main () {
+            var fields = new VariantBuilder (new VariantType ("a{sv}"));
+            fields.add ("{sv}", "value", new Variant.int32 (42));
+            return fields.end ().lookup_value ("value", new VariantType ("i")).get_int32 ();
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_variadic_objects"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_native_consuming_calls(directory, hosted):
+    if not hosted:
+        return
+    bridge = fixture(directory, "consuming_calls.c", """
+        #include <stdarg.h>
+        static int value;
+        int *new_handle(void) { value = 0; return &value; }
+        void close_handle(int *handle) { ++*handle; }
+        int close_count(void) { return value; }
+        int sum_until_end(int first, ...) {
+            va_list args;
+            va_start(args, first);
+            for (int i = 0; i < 10; ++i) {
+                int next = va_arg(args, int);
+                if (next == -1) break;
+                first += next;
+            }
+            va_end(args);
+            return first;
+        }
+    """)
+    fixture(directory, "consuming-calls.vapi", """
+        namespace Native {
+            [Compact, CCode (free_function = "close_handle")]
+            public class Handle {
+                [CCode (cname = "new_handle")]
+                public Handle ();
+                [DestroysInstance, CCode (cname = "close_handle")]
+                public void close ();
+            }
+            [CCode (cname = "close_count")]
+            public int close_count ();
+            [CCode (cname = "sum_until_end", sentinel = "-1")]
+            public int sum (int first, ...);
+        }
+    """)
+    source = fixture(directory, "consuming_calls.vala", """
+        int main () {
+            {
+                var handle = new Native.Handle ();
+                handle.close ();
+            }
+            return Native.close_count () == 1 ? Native.sum (12, 30) : 1;
+        }
+    """)
+    object_file = directory / "consuming_calls.o"
+    executable = directory / "consuming_calls"
+    expect(run("cc", "-c", "-o", object_file, bridge))
+    expect(run(CFABRIC, "--pkg", "consuming-calls", "--vapidir", directory,
+               "-o", executable, source, object_file))
+    expect(run(executable), code=42)
+
+
+def test_glib_log_macros(directory, hosted):
+    source = fixture(directory, "glib_log_macros.vala", """
+        int main () {
+            GLib.warning ("parsed: %d", 42);
+            debug ("selected: %s", "account");
+            return 42;
+        }
+    """)
+    env = {**os.environ, "G_MESSAGES_DEBUG": "all"}
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    result = run(*args, source, env=env)
+    assert result.returncode == 42 and "parsed: 42" in result.stderr, result
+    assert "selected: account" in result.stdout + result.stderr, result
+    if hosted:
+        executable = directory / "glib_log_macros"
+        expect(run(*args, "-o", executable, source))
+        result = run(executable, env=env)
+        assert result.returncode == 42 and "parsed: 42" in result.stderr, result
+        assert "selected: account" in result.stdout + result.stderr, result
+
+
+def test_native_namespace_prefixes(directory, hosted):
+    source = fixture(directory, "native_namespace_prefixes.vala", """
+        int check () throws GLib.Error {
+            if (Path.get_basename ("/tmp/file") != "file" || !GLib.Path.is_absolute ("/tmp")) return 1;
+            uint8[] decoded = GLib.Base64.decode ("MzQ=");
+            if (decoded.length != 2 || decoded[0] != 51 || decoded[1] != 52) return 2;
+            if (!GLib.Uuid.string_is_valid (GLib.Uuid.string_random ())) return 3;
+            int value = 0;
+            GLib.AtomicInt.set (ref value, 42);
+            return GLib.AtomicInt.get (ref value);
+        }
+        int main () { try { return check (); } catch (GLib.Error e) { return 4; } }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_namespace_prefixes"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_glib_string_comparison(directory, hosted):
+    source = fixture(directory, "glib_string_comparison.vala", """
+        int main () {
+            if (strcmp (null, null) != 0 || GLib.strcmp (null, "a") >= 0) return 1;
+            return strcmp ("z", null) > 0 && strcmp ("a", "z") < 0 ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "glib_string_comparison"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_glib_string_hash(directory, hosted):
+    source = fixture(directory, "glib_string_hash.vala", """
+        int main () {
+            string word = "aλ";
+            if (str_hash ("") != 5381 || GLib.str_hash (word) != word.hash ()) return 1;
+            return GLib.str_hash ("%s".printf (word)) != str_hash ("") ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "glib_string_hash"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_character_methods(directory, hosted):
+    source = fixture(directory, "character_methods.vala", """
+        int main () {
+            string word = "7_Aλ";
+            if (!word[0].isdigit () || word[1].isalnum () || !word[2].isalpha ()) return 1;
+            if (word[3].isalpha () || word[2].tolower () != 'a' || word[0].digit_value () != 7) return 2;
+            unichar wide = 29483, mark = 769, letter = 955, invalid = 0x110000;
+            if (!wide.iswide () || !mark.iszerowidth () || invalid.validate ()) return 3;
+            return letter.isalpha () && letter.toupper ().to_string () == "Λ" ? 42 : 4;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "character_methods"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_utf8_character_iteration(directory, hosted):
+    source = fixture(directory, "utf8_character_iteration.vala", """
+        int main () {
+            string word = "aλ猫";
+            if (word.get_char () != 'a' || word.get_char (1).to_string () != "λ") return 1;
+            int index = 0, count = 0;
+            unichar code;
+            while (word.get_next_char (ref index, out code)) {
+                if (code != word.get_char (word.index_of_nth_char (count))) return 2;
+                count++;
+            }
+            if (count != 3 || index != 6 || code != 0) return 3;
+            while (word.get_prev_char (ref index, out code)) {
+                if (code != word.get_char (word.index_of_nth_char (--count))) return 4;
+            }
+            return count == 0 && index == 0 && code == 0 ? 42 : 5;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "utf8_character_iteration"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_utf8_struct_append(directory, hosted):
+    source = fixture(directory, "utf8_struct_append.vala", """
+        public struct Tile {
+            public string text;
+            public string? link;
+            public int width;
+        }
+        public class TileRow : GLib.Object {
+            internal Tile[] tiles = {};
+            private int unused = 10;
+            public void append (string text) {
+                string valid = text.make_valid ();
+                int index = 0;
+                unichar c;
+                while (valid.get_next_char (ref index, out c)) {
+                    tiles += Tile () { text = c.to_string (), width = 1 };
+                }
+            }
+        }
+        int main () {
+            var row = new TileRow ();
+            row.append ("welcome");
+            return row.tiles.length == 7 && row.tiles[6].text == "e" ? 42 : 1;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "utf8_struct_append"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_octal_escapes(directory, hosted):
+    source = fixture(directory, "octal_escapes.vala", r"""
+        int main () {
+            string terminal = "\0332\007\011\01z";
+            string end = "end\0ignored";
+            return terminal.length == 6 && terminal[0] == 27 && terminal[1] == '2' &&
+                   terminal[2] == 7 && terminal[3] == '\011' && terminal[4] == 1 &&
+                   terminal[5] == 'z' && end == "end" ? 42 : 1;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "octal_escapes"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_utf8_character_offsets(directory, hosted):
+    source = fixture(directory, "utf8_character_offsets.vala", """
+        int main () {
+            string word = "aλ猫";
+            if (word.index_of_nth_char (0) != 0 || word.index_of_nth_char (1) != 1)
+                return 1;
+            if (word.index_of_nth_char (2) != 3 || word.index_of_nth_char (3) != 6)
+                return 2;
+            return "%s!".printf (word).index_of_nth_char (4) == 7 ? 42 : 3;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "utf8_character_offsets"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_string_membership(directory, hosted):
+    source = fixture(directory, "string_membership.vala", """
+        int main () {
+            string word = "aλbc";
+            if (!("λ" in word) || "ab" in word || !("" in "")) return 1;
+            return ("%s".printf ("bc") in "%s".printf (word)) ? 42 : 2;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "string_membership"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_native_list_data(directory, hosted):
+    source = fixture(directory, "native_list_data.vala", """
+        SList<string> make_words () {
+            SList<string> words = new SList<string> ();
+            words.append ("word".dup ());
+            return (owned) words;
+        }
+        int main () {
+            SList<string> words = make_words ();
+            unowned string first = words.data;
+            return first == "word" && make_words ().data == "word" ? 42 : 1;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_list_data"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_native_list_results(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    if not pkg_config or run(pkg_config, "--exists", "json-glib-1.0").returncode:
+        return
+    source = fixture(directory, "native_list_results.vala", """
+        int main () {
+            var object = new Json.Object ();
+            object.set_string_member ("key", "value");
+            object.set_string_member ("more", "also");
+            int count = 0;
+            foreach (unowned string key in object.get_members ()) {
+                if (key != "key" && key != "more") return 1;
+                count++;
+            }
+            GLib.List<weak Json.Node>? values = object.get_values ();
+            foreach (unowned Json.Node value in values) {
+                if (value.get_string () != "value" && value.get_string () != "also") return 2;
+                count++;
+            }
+            if (count != 4 || object.get_string_member ("key") != "value") return 3;
+            return new Json.Object ().get_members () == null ? 42 : 4;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "json-glib-1.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_list_results"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_json_boxed_ownership(directory, hosted):
+    pkg_config = shutil.which("pkg-config")
+    valac = shutil.which("valac")
+    if not pkg_config or not valac or run(pkg_config, "--exists", "json-glib-1.0").returncode:
+        return
+
+    source = fixture(directory, "json_boxed_ownership.vala", r"""
+        Json.Node? rpc_result () throws GLib.Error {
+            var parser = new Json.Parser ();
+            parser.load_from_data ("{\"jsonrpc\":\"2.0\",\"result\":42}");
+            unowned Json.Node? result = parser.get_root ().get_object ().get_member ("result");
+            Json.Node? saved = result;
+            parser.load_from_data ("{}");
+            return saved;
+        }
+
+        int main () {
+            try {
+                Json.Node? node = rpc_result ();
+                if (node == null || node.get_int () != 42) return 1;
+                {
+                    Json.Node? alias = node;
+                    alias.set_int (41);
+                    if (node.get_int () != 41) return 2;
+                    var copy = node.copy ();
+                    if (copy.get_int () != 41) return 3;
+                }
+                Json.Node? empty = null;
+                Json.Node? copy_of_null = empty;
+                return copy_of_null == null ? (int) node.get_int () + 1 : 4;
+            } catch (GLib.Error error) { return 5; }
+        }
+    """)
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    command = (CFABRIC, "--pkg", "json-glib-1.0")
+    expect(run(*command, source, env=env), code=42)
+    if hosted:
+        executable = directory / "json_boxed_ownership"
+        expect(run(*command, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+    reference = directory / "json_boxed_reference"
+    expect(run(valac, "--pkg", "json-glib-1.0", "-o", reference, source, cwd=directory))
+    expect(run(reference, env=env), code=42)
 
 
 def test_errors(directory, hosted):
@@ -2178,11 +3064,437 @@ def test_nullable_values(directory, hosted):
         expect(run(exe), code=42)
 
 
+def test_native_sized_input(directory, hosted):
+    if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gio-2.0").returncode:
+        return
+    destination = directory / "native_sized_input.txt"
+    source = fixture(directory, "native_sized_input.vala", f"""
+        int main () {{
+            try {{
+                var file = GLib.File.new_for_path ("{destination}");
+                var stream = file.replace (null, false, GLib.FileCreateFlags.NONE, null);
+                size_t written;
+                string message = "abcλ42";
+                if (!stream.write_all (message.data[3:], out written, null)) return 1;
+                if (!stream.write_all ("!".data, null)) return 4;
+                stream.close ();
+                return written == 4 ? 42 : 2;
+            }} catch (GLib.Error error) {{ return 3; }}
+        }}
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    expect(run(*args, source), code=42)
+    assert destination.read_text() == "λ42!"
+    if hosted:
+        executable = directory / "native_sized_input"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+        assert destination.read_text() == "λ42!"
+
+
+def test_generic_callbacks(directory, hosted):
+    if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gio-2.0").returncode:
+        return
+    source = fixture(directory, "generic_callbacks.vala", """
+        int main () {
+            var cancellable = new GLib.Cancellable ();
+            int called = 0;
+            ulong handler = cancellable.connect ((sender) => {
+                if (sender.is_cancelled ()) called += 20;
+            });
+            cancellable.cancel ();
+            cancellable.disconnect (handler);
+            ulong immediate = cancellable.connect (() => { called += 22; });
+            return immediate == 0 ? called : 1;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "generic_callbacks"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_thread_pool(directory, hosted):
+    if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gobject-2.0").returncode:
+        return
+    source = fixture(directory, "thread_pool.vala", """
+        private int order_seen;
+        private int released;
+
+        class WorkItem : GLib.Object {
+            public int number;
+            public WorkItem (int number) { this.number = number; }
+            ~WorkItem () { released++; }
+        }
+
+        void consume (owned WorkItem item) {
+            order_seen = order_seen * 10 + item.number;
+        }
+
+        void submit (int first, GLib.ThreadPool<WorkItem> pool, int second) throws GLib.ThreadError {
+            pool.add (new WorkItem (first));
+            pool.add (new WorkItem (second));
+        }
+
+        int main () {
+            try {
+                {
+                    GLib.ThreadPool<WorkItem>? pool = null;
+                    pool = new GLib.ThreadPool<WorkItem>.with_owned_data (consume, 1, false);
+                    submit (4, pool, 2);
+                }
+                return released == 2 ? order_seen : 1;
+            } catch (GLib.ThreadError error) { return 2; }
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "thread_pool"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_async(directory, hosted):
     if not shutil.which("valac") or not shutil.which("pkg-config"):
         return
     if run("pkg-config", "--exists", "gio-2.0").returncode:
         return
+    aggregate = fixture(directory, "async_aggregates.vala", """
+        delegate int Work (int value);
+        Work adjustment () {
+            int delta = 2;
+            return (value) => value + delta;
+        }
+        async int[] compute (int[] values, Work work) {
+            GLib.Idle.add (compute.callback);
+            yield;
+            int[] answer = {work (values[0]), values[1]};
+            return answer;
+        }
+        async int main () {
+            int[] result = yield compute ({20, 20}, adjustment ());
+            return result[0] + result[1];
+        }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", aggregate), code=42)
+    if hosted:
+        executable = directory / "async_aggregates"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, aggregate))
+        expect(run(executable), code=42)
+    resumes = fixture(directory, "async_resume_delegate.vala", """
+        class Reader : GLib.Object {
+            public async int read_value () {
+                GLib.SourceFunc resume = this.read_value.callback;
+                var source = new GLib.IdleSource ();
+                source.set_callback (resume);
+                source.attach (null);
+                GLib.Idle.add (resume);
+                yield;
+                GLib.Timeout.add (1, read_value.callback);
+                yield;
+                return 42;
+            }
+        }
+        async int main () { return yield new Reader ().read_value (); }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", resumes), code=42)
+    if hosted:
+        executable = directory / "async_resume_delegate"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, resumes))
+        expect(run(executable), code=42)
+    utf8_input = fixture(directory, "async_lines.txt", "λ\nsecond\n")
+    native_outputs = fixture(directory, "native_async_outputs.vala", f"""
+        async int main () {{
+            try {{
+                var file = GLib.File.new_for_path ("{utf8_input}");
+                var stream = new GLib.DataInputStream (yield file.read_async ());
+                size_t length;
+                string? first = yield stream.read_line_utf8_async (0, null, out length);
+                if (first != "λ" || length != 2) return 1;
+                string? second = yield stream.read_line_utf8_async ();
+                if (second != "second") return 2;
+                return (yield stream.read_line_utf8_async (0, null, null)) == null ? 42 : 3;
+            }} catch (GLib.Error error) {{ return 4; }}
+        }}
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", native_outputs), code=42)
+    if hosted:
+        executable = directory / "native_async_outputs"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, native_outputs))
+        expect(run(executable), code=42)
+    async_private_receiver = fixture(directory, "async_private_receiver.vala", """
+        class Reader : GLib.Object {
+            private int answer = 42;
+            public async int read_value () {
+                int value = answer;
+                GLib.Idle.add (read_value.callback);
+                yield;
+                return value;
+            }
+        }
+        async int main () { return yield new Reader ().read_value (); }
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    for options in ({}, {"CF_NO_OPT": "1"}):
+        expect(run(*args, async_private_receiver, env={**os.environ, **options}), code=42)
+    if hosted:
+        executable = directory / "async_private_receiver"
+        expect(run(*args, "-o", executable, async_private_receiver))
+        expect(run(executable), code=42)
+    nested_resume = fixture(directory, "nested_async_resume.vala", """
+        class Reader : GLib.Object {
+            public async int read_value () {
+                int answer = 0;
+                new GLib.Thread<void*> ("reader", () => {
+                    answer = 42;
+                    GLib.Idle.add (() => {
+                        this.read_value.callback ();
+                        return GLib.Source.REMOVE;
+                    });
+                    return null;
+                });
+                yield;
+                return answer;
+            }
+        }
+        async int main () { return yield new Reader ().read_value (); }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", nested_resume), code=42)
+    if hosted:
+        executable = directory / "nested_async_resume"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, nested_resume))
+        expect(run(executable), code=42)
+    implicit_async_receiver = fixture(directory, "implicit_async_receiver.vala", """
+        class Reader : GLib.Object {
+            private async int calculate () { return 42; }
+            public void start () {
+                calculate.begin ((sender, result) => {
+                    answer = calculate.end (result);
+                });
+            }
+        }
+        private int answer;
+        int main () {
+            new Reader ().start ();
+            while (answer == 0) GLib.MainContext.default ().iteration (true);
+            return answer;
+        }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", implicit_async_receiver), code=42)
+    if hosted:
+        executable = directory / "implicit_async_receiver"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, implicit_async_receiver))
+        expect(run(executable), code=42)
+    implicit_signal_receiver = fixture(directory, "implicit_signal_receiver.vala", """
+        public class Emitter : GLib.Object {
+            public signal void report (int value);
+            public void schedule () {
+                GLib.Idle.add (() => {
+                    report (42);
+                    return GLib.Source.REMOVE;
+                });
+            }
+        }
+        int main () {
+            var source = new Emitter ();
+            int reported = 0;
+            source.report.connect ((value) => { reported = value; });
+            source.schedule ();
+            while (reported == 0) GLib.MainContext.default ().iteration (true);
+            return reported;
+        }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", implicit_signal_receiver), code=42)
+    if hosted:
+        executable = directory / "implicit_signal_receiver"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, implicit_signal_receiver))
+        expect(run(executable), code=42)
+    signal_resume = fixture(directory, "signal_resume.vala", """
+        public class Emitter : GLib.Object {
+            public signal void advance (int code);
+        }
+        async int receive (Emitter source) {
+            GLib.SourceFunc resume = receive.callback;
+            int value = 0;
+            ulong handler = source.advance.connect ((code) => {
+                value = code;
+                resume ();
+            });
+            GLib.Idle.add (() => {
+                source.advance (42);
+                return GLib.Source.REMOVE;
+            });
+            yield;
+            source.disconnect (handler);
+            return value;
+        }
+        async int main () { return yield receive (new Emitter ()); }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", signal_resume), code=42)
+    if hosted:
+        executable = directory / "signal_resume"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, signal_resume))
+        expect(run(executable), code=42)
+    captured_arrays = fixture(directory, "captured_arrays.vala", """
+        delegate void Update ();
+        async void later (Update update) {
+            GLib.Idle.add (later.callback);
+            yield;
+            update ();
+        }
+        Update updater (int[] borrowed) {
+            return () => { borrowed[0] = 42; };
+        }
+        async string[] gather (string[] input) {
+            string[] results = {};
+            yield later (() => { results = input; results += "end"; });
+            return results;
+        }
+        async int main () {
+            int[] numbers = {1};
+            Update set_number = updater (numbers);
+            set_number ();
+            if (numbers[0] != 42) return 1;
+            string[] words = yield gather ({"begin"});
+            if (words.length != 2 || words[0] != "begin" || words[1] != "end") return 2;
+            int[,] matrix = new int[2, 3];
+            Update set_corner = () => { matrix[1, 2] = 42; };
+            set_corner ();
+            return matrix.length[0] == 2 && matrix.length[1] == 3 ? matrix[1, 2] : 3;
+        }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", captured_arrays), code=42)
+    if hosted:
+        executable = directory / "captured_arrays"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, captured_arrays))
+        expect(run(executable), code=42)
+    native_buffers = fixture(directory, "native_async_buffers.vala", """
+        uint8[] payload () { return {97, 206, 187, 98}; }
+        async int main () {
+            try {
+                GLib.FileIOStream stream;
+                var file = GLib.File.new_tmp ("cfabric-native-async-XXXXXX", out stream);
+                GLib.FileUtils.unlink (file.get_path ());
+                size_t written;
+                if (!(yield stream.output_stream.write_all_async (payload (), 0, null, out written)))
+                    return 1;
+                if (written != 4 || !(yield stream.output_stream.write_all_async (payload (), 0, null, null)))
+                    return 2;
+                stream.seek (0, GLib.SeekType.SET);
+                uint8[] read = new uint8[4];
+                size_t received;
+                if (!(yield stream.input_stream.read_all_async (read, 0, null, out received)))
+                    return 3;
+                return received == 4 && read[1] == 206 && read[3] == 98 ? 42 : 4;
+            } catch (GLib.Error error) { return 5; }
+        }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", native_buffers), code=42)
+    if hosted:
+        executable = directory / "native_async_buffers"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, native_buffers))
+        expect(run(executable), code=42)
+    async_finally = fixture(directory, "async_finally.vala", """
+        private int cleaned;
+        async int deferred () {
+            GLib.Idle.add (deferred.callback);
+            yield;
+            return 1;
+        }
+        async int finish (bool fail) throws GLib.Error {
+            try {
+                if (fail) throw new GLib.IOError.FAILED ("original");
+                return 42;
+            } finally {
+                cleaned += yield deferred ();
+            }
+        }
+        async int main () {
+            try {
+                int value = yield finish (false);
+                if (value != 42 || cleaned != 1) return 1;
+                yield finish (true);
+                return 2;
+            } catch (GLib.Error error) {
+                return error.message == "original" && cleaned == 2 ? 42 : 3;
+            }
+        }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", async_finally), code=42)
+    if hosted:
+        executable = directory / "async_finally"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, async_finally))
+        expect(run(executable), code=42)
+    expressions = fixture(directory, "async_expressions.vala", """
+        private int calls;
+        string prefix () {
+            calls++;
+            return "%d".printf (20);
+        }
+        int combine (string first, int second) { return int.parse (first) + second; }
+        async int deferred (int number) {
+            GLib.Idle.add (deferred.callback);
+            yield;
+            return number;
+        }
+        async int main () {
+            int result = combine (prefix (), yield deferred (20));
+            foreach (int number in new int[] {1, 1})
+                if ((yield deferred (number)) == 1) result++;
+            return calls == 1 ? result : 2;
+        }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", expressions), code=42)
+    if hosted:
+        executable = directory / "async_expressions"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, expressions))
+        expect(run(executable), code=42)
+    captures = fixture(directory, "async_captures.vala", """
+        delegate int Next ();
+        async int calculate (string initial, int value, int addend) {
+            string text = initial;
+            Next increment = () => {
+                text += "!";
+                return ++value;
+            };
+            increment ();
+            GLib.Idle.add (calculate.callback);
+            yield;
+            return text == "answer!" ? increment () + addend : 1;
+        }
+        async int main () { return yield calculate ("answer", 20, 20); }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", captures), code=42)
+    if hosted:
+        executable = directory / "async_captures"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, captures))
+        expect(run(executable), code=42)
+    outputs = fixture(directory, "async_outputs.vala", """
+        async int[] compute (int x, out string text, out int number) throws GLib.Error {
+            GLib.Idle.add (compute.callback);
+            yield;
+            text = "answer";
+            number = x;
+            return {20, 2};
+        }
+        async int main () {
+            try {
+                string text = "before";
+                int number;
+                int[] result = yield compute (20, out text, out number);
+                if (text != "answer" || result.length != 2) return 1;
+                return number + result[0] + result[1];
+            } catch (GLib.Error error) { return 2; }
+        }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", outputs), code=42)
+    if hosted:
+        executable = directory / "async_outputs"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, outputs))
+        expect(run(executable), code=42)
     present = fixture(directory, "async_present", "input")
     missing = directory / "async_missing"
     source = fixture(directory, "async.vala", f"""
@@ -2291,6 +3603,203 @@ def test_async(directory, hosted):
     """)
     rejected = run(*args, "--emit-only", unassigned)
     assert rejected.returncode == 1 and "possibly unassigned" in rejected.stderr, rejected.stderr
+
+
+def test_async_borrowed_compact(directory, hosted):
+    source = fixture(directory, "async_borrowed_compact.vala", """
+        async int append (StringBuilder builder) {
+            Idle.add (append.callback);
+            yield;
+            builder.append ("ready");
+            return (int) builder.len;
+        }
+        async int main () {
+            var builder = new StringBuilder ("started");
+            if ((yield append (builder)) != 12 || builder.str != "startedready") return 1;
+            return (yield append (new StringBuilder ())) == 5 ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "async_borrowed_compact"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_owned_async_arrays(directory, hosted):
+    source = fixture(directory, "owned_async_arrays.vala", """
+        async int sum (owned int[] numbers) {
+            GLib.Idle.add (sum.callback);
+            yield;
+            return numbers[0] + numbers[1];
+        }
+        async int main () {
+            var ids = new GLib.Array<int> ();
+            ids.append_val (20);
+            ids.append_val (22);
+            if (ids.length != 2) return 1;
+            return yield sum (ids.data);
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "owned_async_arrays"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_native_async_gvalue(directory, hosted):
+    if not hosted:
+        return
+    bridge = fixture(directory, "native_async_gvalue.c", """
+        #include <gio/gio.h>
+
+        static void release(gpointer data) {
+            g_value_unset(data);
+            g_free(data);
+        }
+
+        void read_value_async(GAsyncReadyCallback callback, gpointer data) {
+            GTask *task = g_task_new(NULL, NULL, callback, data);
+            GValue *value = g_new0(GValue, 1);
+            g_value_init(value, G_TYPE_STRING);
+            g_value_set_string(value, "value");
+            g_task_set_task_data(task, value, release);
+            g_task_return_boolean(task, TRUE);
+            g_object_unref(task);
+        }
+
+        const GValue *read_value_finish(GAsyncResult *result, GError **error) {
+            GTask *task = G_TASK(result);
+            return g_task_propagate_boolean(task, error) ? g_task_get_task_data(task) : NULL;
+        }
+    """)
+    fixture(directory, "native-async-gvalue.vapi", """
+        [CCode (cname = "read_value_async")]
+        public async unowned GLib.Value? read_value_async () throws GLib.Error;
+    """)
+    source = fixture(directory, "native_async_gvalue.vala", """
+        async int main () {
+            try {
+                GLib.Value? value = yield read_value_async ();
+                Idle.add (main.callback);
+                yield;
+                return value != null && value.get_string () == "value" ? 42 : 1;
+            } catch (GLib.Error error) {
+                return 2;
+            }
+        }
+    """)
+    flags = shlex.split(run("pkg-config", "--cflags", "gio-2.0").stdout)
+    object_file = directory / "native_async_gvalue.o"
+    executable = directory / "native_async_gvalue"
+    expect(run("cc", "-c", *flags, "-o", object_file, bridge))
+    expect(run(CFABRIC, "--pkg", "gobject-2.0", "--pkg", "gio-2.0", "--pkg", "native-async-gvalue",
+               "--vapidir", directory, "-o", executable, source, object_file))
+    expect(run(executable, env={**os.environ, "G_DEBUG": "fatal-warnings"}), code=42)
+
+
+def test_native_async_strv(directory, hosted):
+    if not hosted:
+        return
+    bridge = fixture(directory, "native_async_strv.c", """
+        #include <gio/gio.h>
+
+        static gboolean complete(gpointer data) {
+            GTask *task = G_TASK(data);
+            const char *const *values = g_task_get_task_data(task);
+            int result = values && !g_strcmp0(values[0], "image/png") && !values[1] ? 42 : 1;
+            g_task_return_int(task, result);
+            g_object_unref(task);
+            return G_SOURCE_REMOVE;
+        }
+
+        void read_types_async(const char *const *values, GAsyncReadyCallback callback, gpointer data) {
+            GTask *task = g_task_new(NULL, NULL, callback, data);
+            g_task_set_task_data(task, (gpointer) values, NULL);
+            g_idle_add(complete, task);
+        }
+
+        int read_types_finish(GAsyncResult *result, GError **error) {
+            return g_task_propagate_int(G_TASK(result), error);
+        }
+    """)
+    fixture(directory, "native-async-strv.vapi", """
+        [CCode (cname = "read_types_async")]
+        public static async int read_types_async (
+            [CCode (array_length = false, array_null_terminated = true)] string[] types) throws GLib.Error;
+    """)
+    source = fixture(directory, "native_async_strv.vala", """
+        async int main () {
+            string[] types = {"image/png", "text/plain"};
+            try {
+                return yield read_types_async (types[0:1]);
+            } catch (GLib.Error error) {
+                return 2;
+            }
+        }
+    """)
+    object_file = directory / "native_async_strv.o"
+    executable = directory / "native_async_strv"
+    flags = shlex.split(run("pkg-config", "--cflags", "gio-2.0").stdout)
+    expect(run("cc", "-c", *flags, "-o", object_file, bridge))
+    expect(run(CFABRIC, "--pkg", "gio-2.0", "--pkg", "native-async-strv", "--vapidir", directory,
+               "-o", executable, source, object_file))
+    expect(run(executable), code=42)
+
+
+def test_dbus_proxy(directory, hosted):
+    source = fixture(directory, "dbus_proxy.vala", """
+        [DBus (name = "org.freedesktop.DBus")]
+        private interface TestBus : Object {
+            public abstract string[] list_names () throws GLib.Error;
+        }
+        int main () {
+            try {
+                var proxy = Bus.get_proxy_sync<TestBus> (BusType.SESSION,
+                    "org.freedesktop.DBus", "/org/freedesktop/DBus");
+                return (int) proxy.list_names ().length;
+            } catch (GLib.Error error) {
+                return 42;
+            }
+        }
+    """)
+    env = {**os.environ, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={directory}/missing-bus"}
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "dbus_proxy"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_native_async_progress(directory, hosted):
+    data = fixture(directory, "copy-source", "sample text")
+    destination = directory / "copy-destination"
+    source = fixture(directory, "native_async_progress.vala", f"""
+        async int main () {{
+            var from = File.new_for_path ("{data}");
+            var to = File.new_for_path ("{destination}");
+            try {{
+                if (!(yield from.copy_async (to, FileCopyFlags.OVERWRITE))) return 1;
+                int64 bytes = 0;
+                bool copied = yield from.copy_async (to, FileCopyFlags.OVERWRITE,
+                    Priority.DEFAULT, null, (current, total) => {{ bytes = current; }});
+                return copied && bytes == 11 ? 42 : 2;
+            }} catch (Error error) {{
+                return 3;
+            }}
+        }}
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_async_progress"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
 
 
 def test_async_dispatch(directory, hosted):
@@ -2526,7 +4035,7 @@ def test_native_callbacks(directory, hosted):
         executable = directory / "callback_abi"
         expect(run(*args, "-o", executable, source, object_file, env={**os.environ, **options}))
         expect(run(executable), code=42)
-    expect(run("cc", "-c", "-o", object_file, examples / "native_callbacks.c"))
+    expect(run("cc", "-c", "-o", object_file, ROOT / "examples/c/vala/native_callbacks.c"))
     executable = directory / "native_callbacks_example"
     expect(run(CFABRIC, "--profile=posix", "-o", executable, examples / "native_callbacks.vala", object_file))
     expect(run(executable), "40\n41\n42\n")
@@ -2960,7 +4469,16 @@ def test_enum_gtypes(directory, hosted):
         return
     source = fixture(directory, "enum_gtypes.vala", """
         namespace Demo {
-            public enum CompassPoint { UNKNOWN, NORTH_EAST = 10, NEXT, AGAIN = 10 }
+            public enum CompassPoint {
+                UNKNOWN, NORTH_EAST = 10, NEXT, AGAIN = 10;
+                public static CompassPoint next_point () { return NEXT; }
+                public int code () {
+                    switch (this) {
+                    case NEXT: return (int) this;
+                    default: return -1;
+                    }
+                }
+            }
             [Flags] public enum AccessBits { READ, WRITE, EXECUTE }
             [CCode (cname = "CustomName", cprefix = "ALT_")]
             public enum Renamed { VALUE }
@@ -2974,8 +4492,15 @@ def test_enum_gtypes(directory, hosted):
         }
         int main () {
             var direction = new Demo.Direction ();
-            direction.direction = Demo.CompassPoint.NEXT;
+            direction.direction = Demo.CompassPoint.next_point ();
+            if (direction.direction.code () != 11 || Demo.CompassPoint.UNKNOWN.code () != -1) return 2;
+            int integer_direction = direction.direction;
+            direction.direction = integer_direction;
             direction.access = Demo.AccessBits.READ | Demo.AccessBits.WRITE;
+            uint64 integer_access = direction.access;
+            if (integer_access != 3 || integer_direction != Demo.CompassPoint.NEXT ||
+                4294967296L <= Demo.CompassPoint.NEXT || Demo.CompassPoint.NEXT <= Demo.AccessBits.READ)
+                return 3;
             print ("%s %s %s %s %d\n", typeof (Demo.CompassPoint).name (), typeof (Demo.AccessBits).name (),
                    typeof (Demo.Renamed).name (), typeof (Demo.Untyped).name (),
                    (int) direction.check (direction.direction));
@@ -3230,6 +4755,231 @@ def test_signal_disconnection(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_native_nullable_signal_result(directory, hosted):
+    if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gtk4").returncode:
+        return
+    source = fixture(directory, "native_nullable_signal_result.vala", """
+        int main () {
+            var drag = new Gtk.DragSource ();
+            drag.prepare.connect ((x, y) => {
+                if (x != 42) return null;
+                GLib.Value value = "payload";
+                return new Gdk.ContentProvider.for_value (value);
+            });
+            if (drag.prepare (0, 0) != null) return 1;
+            return drag.prepare (42, 0) != null ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gtk4")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_nullable_signal_result"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_native_virtual_signal(directory, hosted):
+    source = fixture(directory, "native_virtual_signal.vala", """
+        class ReceiverApp : GLib.Application {
+            public int seen;
+            public ReceiverApp () {
+                Object (application_id: "org.example.ReceiverApp", flags: ApplicationFlags.NON_UNIQUE | ApplicationFlags.HANDLES_OPEN);
+            }
+            protected override void open (File[] files, string hint) {
+                if (files.length == 1 && files[0].get_basename () == "example.vcf") seen = 42;
+            }
+        }
+        int main (string[] args) {
+            var app = new ReceiverApp ();
+            app.run (args);
+            return app.seen;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    example = directory / "example.vcf"
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, "--", example, env=env), code=42)
+    if hosted:
+        executable = directory / "native_virtual_signal"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, example, env=env), code=42)
+
+
+def test_native_unwrapped_virtual(directory, hosted):
+    source = fixture(directory, "native_unwrapped_virtual.vala", """
+        class ConstructedObject : Object {
+            public int seen;
+            public override void constructed () {
+                base.constructed ();
+                seen += 21;
+            }
+        }
+        const string MESSAGE = GLib.N_ ("constructed");
+        int main () {
+            var object = new ConstructedObject ();
+            object.constructed ();
+            return MESSAGE == "constructed" ? object.seen : 1;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_unwrapped_virtual"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_native_boxed_signal(directory, hosted):
+    if not shutil.which("pkg-config") or run("pkg-config", "--exists", "json-glib-1.0").returncode:
+        return
+    source = fixture(directory, "native_boxed_signal.vala", """
+        class Relay : Object {
+            public signal void data_received (Json.Array data);
+        }
+        int main () {
+            var relay = new Relay ();
+            int received = 0;
+            relay.data_received.connect ((data) => { received = (int) data.get_int_element (0); });
+            var array = new Json.Array ();
+            array.add_int_element (42);
+            relay.data_received (array);
+            return received;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "json-glib-1.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_boxed_signal"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_native_signal_weakref(directory, hosted):
+    source = fixture(directory, "native_signal_weakref.vala", """
+        class Relay : Object {
+            public signal int lookup ();
+        }
+        Relay listen (Object object) {
+            var result = new Relay ();
+            WeakRef target = WeakRef (object);
+            result.lookup.connect ((sender) => {
+                return target.get () != null ? 40 : 2;
+            });
+            return result;
+        }
+        int main () {
+            var target = new Object ();
+            var relay = listen (target);
+            int before = relay.lookup ();
+            target = null;
+            return before + relay.lookup ();
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_signal_weakref"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_native_signal_connect_object(directory, hosted):
+    source = fixture(directory, "native_signal_connect_object.vala", """
+        class PulseSource : GLib.Object {
+            public signal bool accept (int value);
+        }
+        class Target : GLib.Object {
+            public int seen;
+            public static bool receive (PulseSource source, int value, Target target) {
+                target.seen += value;
+                return target.seen == 42;
+            }
+            public static bool receive_swapped (Target target, int value, PulseSource source) {
+                return receive (source, value, target);
+            }
+        }
+        int main () {
+            var source = new PulseSource ();
+            Target? target = new Target ();
+            ulong handler = Signal.connect_object (source, "accept",
+                (Callback) Target.receive, target, (ConnectFlags) 0);
+            if (handler == 0 || !source.accept (42) || target.seen != 42) return 1;
+            target = null;
+            if (SignalHandler.is_connected (source, handler)) return 2;
+            var swapped = new Target ();
+            GLib.Signal.connect_object (source, "accept", (GLib.Callback) Target.receive_swapped,
+                                       swapped, ConnectFlags.SWAPPED | ConnectFlags.AFTER);
+            return source.accept (42) && swapped.seen == 42 ? 42 : 3;
+        }
+    """)
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_signal_connect_object"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_native_signal_string_capture(directory, hosted):
+    source = fixture(directory, "native_signal_string_capture.vala", """
+        class Relay : Object {
+            public signal int read ();
+        }
+        Relay connect () {
+            Relay relay = new Relay ();
+            string label = "draft".dup ();
+            relay.read.connect (() => { return label.length == 9 ? 42 : 1; });
+            label = "completed".dup ();
+            return relay;
+        }
+        int main () { return connect ().read (); }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_signal_string_capture"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_native_signal_arrays(directory, hosted):
+    source = fixture(directory, "native_signal_arrays.vala", """
+        class Relay : GLib.Object {
+            public signal void numbers (int[] samples, int offset);
+            public signal void messages (string[] strings, uint token);
+            public signal int first (int[] samples) { return samples[0]; }
+            public int current;
+            public void receive (string[] strings, uint token) {
+                if (strings.length == 1 && strings[0] == "working") current += (int) token;
+            }
+        }
+        int main () {
+            var relay = new Relay ();
+            relay.numbers.connect ((sender, samples, offset) => {
+                if (samples.length == 2) sender.current = samples[0] + samples[1] + offset;
+            });
+            relay.messages.connect (relay.receive);
+            relay.numbers ({5, 6}, 4);
+            string[] text = {"working", "ignored"};
+            relay.messages (text[0:1], 17);
+            return relay.current + relay.first ({10, 99});
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_signal_arrays"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_notify(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
@@ -3238,6 +4988,8 @@ def test_native_notify(directory, hosted):
         class NotifySource : GLib.Object {
             public int observed_value { get; set; }
             public int other { get; set; }
+            [CCode (notify = false)]
+            public int silent { get; set; }
         }
         int main () {
             var source = new NotifySource ();
@@ -3256,6 +5008,8 @@ def test_native_notify(directory, hosted):
             source.observed_value = 31;
             source.other = 1;
             source.notify_property ("observed-value");
+            source.notify["silent"].connect (() => { emissions += 100; });
+            source.silent = 1;
             return observed != null && observed.get_name () == "observed-value" ?
                    source.observed_value + emissions - 1 : 1;
         }
@@ -3778,6 +5532,11 @@ def test_native_array_lengths(directory, hosted):
             return &value;
         }
 
+        int array_length_after_int(const int32_t *values, int extra, size_t count) {
+            if (count != 2) abort();
+            return values[0] + values[1] + extra;
+        }
+
         void array_length_before_ref(int32_t *length, int16_t **values,
                                      int16_t **copy, int32_t *copy_length) {
             if (*length != 2 || (*values)[0] != 20 || (*values)[1] != 22) abort();
@@ -3797,7 +5556,9 @@ def test_native_array_lengths(directory, hosted):
         [CCode (array_length_type = "size_t")]
         extern unowned uint8[] bad_array_length ();
         extern void array_length_before_ref ([CCode (array_length_pos = 0.5)] ref int16[] values, out int16[] copy);
+        extern int array_length_after_int ([CCode (array_length_type = "size_t", array_length_pos = 2.1)] int[] values, int n);
         int main (string[] args) {
+            if (array_length_after_int ({10, 20}, 12) != 42) return 1;
             if (args.length > 1) return bad_array_length ().length;
             int[] more = {22};
             int[] values = array_with_length_first (20, more);
@@ -3820,6 +5581,25 @@ def test_native_array_lengths(directory, hosted):
         assert run(executable, "bad-length").returncode < 0
 
 
+def test_inet_address_bytes(directory, hosted):
+    source = fixture(directory, "inet_address_bytes.vala", """
+        int main () {
+            var ipv4 = new InetAddress.from_string ("192.0.2.1");
+            var ipv6 = new InetAddress.from_string ("2001:db8::1");
+            unowned uint8[] address = ipv4.to_bytes ();
+            if (address.length != 4 || address[0] != 192 || address[3] != 1) return 1;
+            address = ipv6.to_bytes ();
+            return address.length == 16 && address[0] == 0x20 && address[15] == 1 ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "inet_address_bytes"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_native_terminated_arrays(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     valac = shutil.which("valac")
@@ -3838,6 +5618,20 @@ def test_native_terminated_arrays(directory, hosted):
         reference = directory / "reference_imported_languages"
         expect(run(valac, "--directory", directory, "-o", reference, languages, cwd=directory))
         expect(run(reference, env=env), code=42)
+        environment = fixture(directory, "owned_environ.vala", """
+            int main () {
+                string[] before = {"one=1", "two=2"};
+                string[] after = Environ.set_variable (before[0:1], "two", "42");
+                if (before[1] != "two=2" || Environ.get_variable (after, "one") != "1") return 1;
+                string[] reduced = Environ.unset_variable ((owned) after, "one");
+                return reduced.length == 1 && Environ.get_variable (reduced, "two") == "42" ? 42 : 2;
+            }
+        """)
+        expect(run(CFABRIC, "--pkg", "glib-2.0", environment), code=42)
+        if hosted:
+            executable = directory / "owned_environ"
+            expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, environment))
+            expect(run(executable), code=42)
     if not hosted:
         return
     bridge = fixture(directory, "terminated_arrays.c", """
@@ -4261,6 +6055,27 @@ def test_array_properties(directory, hosted):
     assert rejected.returncode and "cannot return an owning array as unowned" in rejected.stderr, rejected.stderr
 
 
+def test_variadic_strv_property(directory, hosted):
+    source = fixture(directory, "variadic_strv_property.vala", """
+        class ListObject : Object {
+            public string[] names { get; set; }
+        }
+        int main () {
+            ListObject target = new ListObject ();
+            string[] names = {"selected", "unused"};
+            target.set ("names", names[0:1]);
+            return target.names.length == 1 && target.names[0] == "selected" ? 42 : 1;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "variadic_strv_property"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_strv_properties(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not hosted or not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
@@ -4425,6 +6240,1246 @@ def test_array_references(directory, hosted):
     assert rejected.returncode and "ref/out argument does not match" in rejected.stderr, rejected.stderr
 
 
+def test_numeric_ordering(directory, hosted):
+    source = fixture(directory, "numeric_ordering.vala", """
+        int main () {
+            if (int.min (42, -17) != -17 || int64.max (int64.MIN, -4200000000L) != -4200000000L)
+                return 1;
+            if (uint64.max (uint64.MAX, 42) != uint64.MAX || uint.min (uint.MAX, 1U) != 1U)
+                return 2;
+            if (double.max (-1.25, 0.0) != 0.0 || double.min (1.25, -2.0) != -2.0)
+                return 3;
+            int value = 99;
+            if (value.clamp (-5, 42) != 42 || (-99).clamp (-5, 42) != -5 ||
+                (4).clamp (-5, 42) != 4) return 4;
+            return 42;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "numeric_ordering"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_scalar_strings(directory, hosted):
+    source = fixture(directory, "scalar_strings.vala", """
+        int main () {
+            bool yes = true, no = false;
+            if (yes.to_string () != "true" || no.to_string () != "false")
+                return 1;
+            int value = -42;
+            uint64 limit = uint64.MAX;
+            if (value.to_string () != "-42" || limit.to_string () != "18446744073709551615")
+                return 2;
+            if (value.to_string ("%+05d") != "-0042" || 1.25.to_string () != "1.25")
+                return 3;
+            var ascii = 'A';
+            unichar lambda = 955;
+            const string SIGNED_FORMAT = "%" + int64.FORMAT;
+            const string UNSIGNED_FORMAT = "%" + uint64.FORMAT_MODIFIER + "u";
+            if (SIGNED_FORMAT.printf (-4200000000L) != "-4200000000" ||
+                UNSIGNED_FORMAT.printf (limit) != limit.to_string ()) return 4;
+            return ascii.to_string () == "A" && lambda.to_string () == "λ" ? 42 : 5;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "scalar_strings"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_unowned_var_capture(directory, hosted):
+    source = fixture(directory, "unowned_var_capture.vala", """
+        class Channel : GLib.Object {
+            public signal void report ();
+            public int number = 42;
+        }
+        int seen;
+        void connect (Channel source) {
+            unowned var borrowed = source;
+            source.report.connect (() => { seen = borrowed.number; });
+        }
+        int main () {
+            Channel? source = new Channel ();
+            GLib.WeakRef weak_source = GLib.WeakRef (source);
+            connect (source);
+            source.report ();
+            source = null;
+            return weak_source.get () == null ? seen : 1;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "unowned_var_capture"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_signal_closure_receiver(directory, hosted):
+    source = fixture(directory, "signal_closure_receiver.vala", """
+        public class Channel : GLib.Object {
+            public signal void report (int value);
+            private int offset = 2;
+            public ulong watch (Channel source) {
+                return source.report.connect ((value) => { accept (value); });
+            }
+            public void watch_self () {
+                report.connect ((value) => { accept (value); });
+            }
+            private void accept (int value) { received = value + offset; }
+        }
+        private int received;
+        int main () {
+            Channel? observer = new Channel ();
+            var source = new Channel ();
+            var handle = observer.watch (source);
+            observer = null;
+            source.report (40);
+            source.disconnect (handle);
+            if (received != 42) return 1;
+            source.watch_self ();
+            source.report (41);
+            return received == 43 ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "signal_closure_receiver"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_generic_array_steal(directory, hosted):
+    source = fixture(directory, "generic_array_steal.vala", """
+        class Marker : GLib.Object {
+            public int number = 39;
+        }
+        int main () {
+            var words = new GLib.GenericArray<string> ();
+            string[] empty = words.steal ();
+            if (empty.length != 0) return 1;
+            words.add ("first");
+            words.add ("second");
+            string[] moved = words.steal ();
+            words.add ("replacement");
+            if (moved.length != 2 || moved[0] != "first" || moved[1] != "second" ||
+                words.length != 1 || words[0] != "replacement") return 2;
+            var numbers = new GLib.GenericArray<int> ();
+            numbers.add (-1);
+            numbers.add (4);
+            int[] packed = numbers.steal ();
+            if (numbers.length != 0 || packed.length != 2) return 3;
+            var objects = new GLib.GenericArray<Marker> ();
+            objects.add (new Marker ());
+            Marker[] saved = objects.steal ();
+            if (objects.length != 0 || saved.length != 1) return 4;
+            return saved[0].number + packed[0] + packed[1];
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "generic_array_steal"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_generic_array_sort(directory, hosted):
+    source = fixture(directory, "generic_array_sort.vala", """
+        public class Ranked : GLib.Object {
+            public int rank;
+            public Ranked (int rank) { this.rank = rank; }
+        }
+        int main () {
+            var values = new GLib.GenericArray<Ranked> ();
+            values.add (new Ranked (4));
+            values.add (new Ranked (-2));
+            values.add (new Ranked (42));
+            int direction = -1;
+            values.sort_with_data ((a, b) => direction * (a.rank - b.rank));
+            if (values[0].rank != 42 || values[2].rank != -2) return 1;
+            values.sort ((a, b) => a.rank - b.rank);
+            if (values[0].rank != -2 || values[2].rank != 42) return 2;
+            var numbers = new GLib.GenericArray<int> ();
+            numbers.add (42);
+            numbers.add (-7);
+            numbers.add (1);
+            numbers.sort ((a, b) => a - b);
+            return numbers[0] == -7 && numbers[2] == 42 ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "generic_array_sort"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_object_constructor_prelude(directory, hosted):
+    source = fixture(directory, "object_constructor_prelude.vala", """
+        public class Constructed : GLib.Object {
+            public string label { get; construct; }
+            public int length { get; private set; }
+            public Constructed (string text) {
+                if (text == "none") return;
+                string clean = text.strip ();
+                while (clean.has_prefix ("!")) { clean = clean.substring (1); }
+                Object (label: clean);
+                length = clean.length;
+            }
+        }
+        int main () {
+            var value = new Constructed ("  !!ok  ");
+            if (value.label != "ok" || value.length != 2) return 1;
+            return new Constructed ("none") == null ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "object_constructor_prelude"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_native_weakref(directory, hosted):
+    source = fixture(directory, "native_weakref.vala", """
+        public class Observed : GLib.Object { }
+        delegate GLib.Object? Probe ();
+        Probe observe (Observed object) {
+            GLib.WeakRef reference = GLib.WeakRef (object);
+            GLib.WeakRef duplicate = reference;
+            reference.set (null);
+            return () => duplicate.get ();
+        }
+        int main () {
+            Observed? object = new Observed ();
+            Probe probe = observe (object);
+            if (probe () != object) return 1;
+            object = null;
+            return probe () == null ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_weakref"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_native_floating_variants(directory, hosted):
+    source = fixture(directory, "floating_variants.vala", """
+        int main () {
+            var builder = new VariantBuilder (new VariantType ("as"));
+            builder.add_value (new Variant.string ("ready"));
+            var value = builder.end ();
+            if (value.is_floating ()) return 1;
+            if (value.get_child_value (0).get_string () != "ready") return 2;
+            var dict = new VariantDict (null);
+            return dict.end ().is_floating () ? 3 : 42;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "floating_variants"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_native_gtk_key_constants(directory, hosted):
+    if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gtk4").returncode:
+        return
+    source = fixture(directory, "native_gtk_key_constants.vala", """
+        const uint STOP = Gdk.Key.Escape;
+        int main () {
+            switch (STOP) {
+            case Gdk.Key.Escape:
+                return Gdk.Key.@0 == 48 && STOP == 0xff1b ? 42 : 1;
+            default:
+                return 2;
+            }
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gtk4")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_gtk_key_constants"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_native_gtk_records(directory, hosted):
+    if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gtk4").returncode:
+        return
+    source = fixture(directory, "native_gtk_records.vala", """
+        int alias_width (Gdk.Rectangle? rectangle) { return rectangle.width; }
+        int main () {
+            var color = Gdk.RGBA ();
+            if (!color.parse ("#ff0000") || color.red != 1.0f || color.green != 0.0f || color.alpha != 1.0f)
+                return 1;
+            var rect = Graphene.Rect ();
+            rect.origin.x = 2.0f;
+            rect.origin.y = 3.0f;
+            rect.size.width = 4.0f;
+            rect.size.height = 5.0f;
+            var point = Graphene.Point () { x = 4.0f, y = 6.0f };
+            if (!rect.contains_point (point) || rect.size.height != 5.0f) return 2;
+            var buffer = new Gtk.TextBuffer (null);
+            buffer.text = "abc";
+            Gtk.TextIter first, last;
+            buffer.get_bounds (out first, out last);
+            if (!first.forward_char ()) return 3;
+            if (buffer.get_text (first, last, false) != "bc") return 4;
+            Gdk.Rectangle box = {1, 2, 4, 8};
+            if (!box.contains_point (2, 3)) return 5;
+            return alias_width ({1, 2, 42, 8});
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gtk4")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_gtk_records"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_native_gtk_properties(directory, hosted):
+    if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gtk4").returncode:
+        return
+    source = fixture(directory, "native_gtk_properties.vala", """
+        int main () {
+            var buffer = new Gtk.EntryBuffer ();
+            buffer.set_text ({65});
+            if (buffer.text != "A") return 1;
+            buffer.text = "sample";
+            if (buffer.get_text () != "sample") return 2;
+            var str = new Gtk.StringObject ("complete");
+            if (str.get_string () != "complete") return 3;
+            var ip = new InetAddress.from_string ("192.0.2.1");
+            uint8* bytes = (uint8*) ip.bytes;
+            return bytes[0] == 192 ? 42 : 4;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gtk4", "--pkg", "gio-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_gtk_properties"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_object_pointer_cast(directory, hosted):
+    source = fixture(directory, "object_pointer_cast.vala", """
+        class Tracker : Object {
+            public int number = 42;
+        }
+        int read (void* data) {
+            unowned Tracker tracker = (Tracker) data;
+            return tracker.number;
+        }
+        int main () { return read (new Tracker ()); }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "object_pointer_cast"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_object_data(directory, hosted):
+    source = fixture(directory, "object_data.vala", """
+        class Owner : GLib.Object {}
+        int main () {
+            var owner = new Owner ();
+            owner.set_data<int> ("number", -1);
+            owner.set_data<bool> ("flag", true);
+            owner.set_data<string> ("text", "message".dup ());
+            Owner? target = new Owner ();
+            WeakRef weak = WeakRef (target);
+            owner.set_data ("target", target);
+            target = null;
+            if (owner.get_data<int> ("number") != -1 || !owner.get_data<bool> ("flag") ||
+                owner.get_data<string> ("text") != "message" || weak.get () == null) return 1;
+            owner.set_data<Owner?> ("target", null);
+            if (weak.get () != null) return 2;
+            string text = owner.steal_data<string> ("text");
+            return text == "message" && owner.get_data<string?> ("text") == null ? 42 : 3;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "object_data"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_native_property_binding(directory, hosted):
+    source = fixture(directory, "native_property_binding.vala", """
+        class SourceWidget : GLib.Object {
+            public bool active { get; set; }
+        }
+        class DestinationWidget : GLib.Object {
+            public int count { get; set; }
+        }
+        int main () {
+            var source = new SourceWidget ();
+            var target = new DestinationWidget ();
+            int notifications = 0;
+            source.bind_property ("active", target, "count", BindingFlags.SYNC_CREATE,
+                (binding, from, ref to) => {
+                    notifications++;
+                    to.set_int (from.get_boolean () ? 42 : 0);
+                    return true;
+                });
+            source.active = true;
+            return notifications == 2 ? target.count : 1;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_property_binding"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_borrowed_property_getters(directory, hosted):
+    source = fixture(directory, "borrowed_property_getters.vala", """
+        class Settings : Object { public string label = "nested"; }
+        class Holder : Object {
+            private Settings settings = new Settings ();
+            public Settings selection { get; private set; default = new Settings (); }
+            public string selected { get { return selection.label; } }
+            private string? fallback;
+            public string conditional { get { return label.length > 0 ? label : "empty"; } }
+            public string coalesced { get { return fallback ?? label; } }
+            public string nested { get { return settings.label; } }
+            public Object child { get; set; }
+            private string[] paths = {"track"};
+            public string? path { get { return paths[0]; } }
+            public Object forwarded { get { return child; } }
+            public string label { get; set; default = "known"; }
+            public string name { get { return label; } }
+            public Holder () { child = new Object (); }
+        }
+        int main () {
+            var holder = new Holder ();
+            unowned Object? borrowed = holder.forwarded;
+            unowned string name = holder.name;
+            WeakRef weak = WeakRef (borrowed);
+            if (borrowed != holder.child || name != "known" || holder.path != "track" ||
+                holder.nested != "nested" || holder.selected != "nested" ||
+                holder.conditional != "known" || holder.coalesced != "known") return 1;
+            {
+                Value stored = Value (typeof (Object));
+                holder.get_property ("forwarded", ref stored);
+                holder.child = new Object ();
+                if (weak.get () == null) return 2;
+            }
+            return weak.get () == null ? 42 : 3;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "borrowed_property_getters"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_implicit_gvalue(directory, hosted):
+    source = fixture(directory, "implicit_gvalue.vala", """
+        class Target : Object {
+            public string label { get; set; }
+        }
+        int check (Value? number) { return number.get_int (); }
+        int main () {
+            Target target = new Target ();
+            target.set_property ("label", "value".dup ());
+            if (target.label != "value") return 1;
+            Value enabled = true;
+            return enabled.get_boolean () ? check (42) : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "implicit_gvalue"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_native_gvalue_dup_object(directory, hosted):
+    source = fixture(directory, "native_gvalue_dup_object.vala", """
+        class Result : Object { public int count = 42; }
+        Object duplicate () {
+            Value value = Value (typeof (Object));
+            value.set_object (new Result ());
+            return value.dup_object ();
+        }
+        int main () { return ((Result) duplicate ()).count; }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_gvalue_dup_object"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
+def test_native_gvalue(directory, hosted):
+    source = fixture(directory, "native_gvalue.vala", """
+        public class Named : GLib.Object {
+            public string label { get; set; }
+        }
+        int main () {
+            var original = new Named ();
+            original.label = "before";
+            var value = GLib.Value (typeof (string));
+            original.get_property ("label", ref value);
+            GLib.Value snapshot = value;
+            original.label = "after";
+            original.get_property ("label", ref value);
+            var copy = new Named ();
+            copy.set_property ("label", snapshot);
+            if (copy.label != "before") return 1;
+            snapshot = value;
+            snapshot = snapshot;
+            copy.set_property ("label", snapshot);
+            return copy.label == "after" ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_gvalue"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_get_native_object_class(directory, hosted):
+    source = fixture(directory, "native_object_class.vala", """
+        public class NativeNamed : GLib.Object {
+            public string label { get; set; }
+        }
+        int main () {
+            var value = new NativeNamed ();
+            unowned GLib.ObjectClass klass = value.get_class ();
+            unowned GLib.ParamSpec? info = klass.find_property ("label");
+            return info != null && info.value_type == typeof (string) ? 42 : 1;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_object_class"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_param_spec_fields(directory, hosted):
+    source = fixture(directory, "param_spec_fields.vala", """
+        int main () {
+            const GLib.ParamFlags RW = GLib.ParamFlags.READABLE | GLib.ParamFlags.WRITABLE;
+            GLib.ParamSpec spec = new GLib.ParamSpecInt ("count", "Count", "Count",
+                                                         0, 100, 42, RW);
+            if ((spec.flags & RW) != RW || spec.value_type != typeof (int)) return 1;
+            return spec.name == "count" ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "param_spec_fields"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_native_properties(directory, hosted):
+    source = fixture(directory, "native_properties.vala", """
+        int check () throws GLib.Error {
+            GLib.FileIOStream stream;
+            var file = GLib.File.new_tmp ("cfabric-native-property-XXXXXX", out stream);
+            GLib.FileUtils.unlink (file.get_path ());
+            GLib.OutputStream output = stream.output_stream;
+            if (output == null) return 1;
+            size_t written;
+            output.write_all ("test".data, out written);
+            string name = new GLib.SimpleAction ("label", null).name;
+            if (name != "label") return 4;
+            var socket = new GLib.Socket (GLib.SocketFamily.IPV4, GLib.SocketType.STREAM,
+                                          GLib.SocketProtocol.TCP);
+            socket.blocking = false;
+            return !socket.blocking && written == 4 ? 42 : 2;
+        }
+        int main () {
+            try { return check (); } catch (GLib.Error e) { return 3; }
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_properties"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_byte_array_string_cast(directory, hosted):
+    source = fixture(directory, "byte_array_string_cast.vala", """
+        uint8[] payload () { return {97, 206, 187, 0, 98}; }
+        int main () {
+            uint8[] bytes = payload ();
+            unowned string view = (string) bytes;
+            string copy = (string) bytes;
+            bytes[0] = 98;
+            if (view != "bλ" || copy != "aλ") return 1;
+            return (string) payload () == "aλ" ? 42 : 2;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "byte_array_string_cast"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_byte_array_fields(directory, hosted):
+    source = fixture(directory, "byte_array_fields.vala", """
+        GLib.ByteArray bytes () {
+            var value = new GLib.ByteArray ();
+            value.append ("aλ".data);
+            return value;
+        }
+        int main () {
+            var value = bytes ();
+            if (value.len != 3 || value.data[1] != 206) return 1;
+            uint8[] snapshot = bytes ().data;
+            return snapshot.length == 3 && snapshot[2] == 187 ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "byte_array_fields"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_data_views(directory, hosted):
+    source = fixture(directory, "data_views.vala", """
+        GLib.GenericArray<string> strings () {
+            var values = new GLib.GenericArray<string> ();
+            values.add ("42");
+            return values;
+        }
+        int main () {
+            var values = strings ();
+            unowned string[] view = values.data;
+            string[] copied = strings ().data;
+            if (view.length != 1 || view[0] != "42" || copied[0] != "42") return 1;
+            var numbers = new GLib.GenericArray<int> ();
+            numbers.add (-1);
+            numbers.add (42);
+            int[] packed = numbers.data;
+            if (packed.length != 2 || packed[0] != -1 || packed[1] != 42) return 2;
+            uint8[] bytes = "%s".printf ("aλ").data;
+            return bytes.length == 3 && bytes[0] == 97 && bytes[1] == 206 && bytes[2] == 187 ? 42 : 3;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "data_views"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_glib_constants(directory):
+    source = fixture(directory, "glib_constants.vala", """
+        const string PATH = "top" + Path.DIR_SEPARATOR_S + "child";
+        int main () {
+            if (Source.REMOVE || !GLib.Source.CONTINUE) return 1;
+            GLib.TimeSpan delay = 30 * TimeSpan.SECOND;
+            if (delay != 30000000L || TimeSpan.DAY != 24 * GLib.TimeSpan.HOUR) return 2;
+            return PATH == "top/child" && GLib.Path.DIR_SEPARATOR == '/' &&
+                   Path.SEARCHPATH_SEPARATOR_S == ":" && GLib.Path.SEARCHPATH_SEPARATOR == ':' ? 42 : 2;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+
+
+def test_large_object(directory, hosted):
+    if not hosted or platform.machine() not in ("arm64", "aarch64"):
+        return
+    body = "value = ((value * 3) ^ 1) & 255;\n" * 100
+    fillers = "\n".join(f"public int filler_{i} (int value) {{ {body} return value; }}"
+                        for i in range(90))
+    source = fixture(directory, "large_object.vala", f"""
+        class Bucket {{
+            public int value;
+        }}
+        int front (int value) {{
+            var bucket = new Bucket ();
+            bucket.value = back (value);
+            return bucket.value;
+        }}
+        {fillers}
+        int back (int value) requires (value > 0) {{ return value * 2; }}
+        int main () {{ return front (21); }}
+    """)
+    obj = directory / "large_object.o"
+    executable = directory / "large_object"
+    expect(run(CFABRIC, "--profile=posix", "-O0", "-c", "-o", obj, source))
+    expect(run("cc", "-o", executable, obj))
+    expect(run(executable), code=42)
+
+
+def test_substring(directory, hosted):
+    source = fixture(directory, "substring.vala", """
+        int main () {
+            string word = "aλbc";
+            if (word.substring (1, 2) != "λ" || word.substring (-2) != "bc") return 1;
+            if (word.slice (1, -1) != "λb" || word[1:-1] != "λb") return 2;
+            if (word[:1] != "a" || word[3:] != "bc" || word.substring (5) != "") return 3;
+            return 42;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "substring"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_string_search(directory, hosted):
+    source = fixture(directory, "string_search.vala", """
+        int main () {
+            string text = "aλbλ";
+            if (!text.contains ("λb") || text.contains ("absent")) return 1;
+            if (text.index_of ("λ") != 1 || text.index_of ("λ", 3) != 4 ||
+                text.last_index_of ("λ") != 4 || text.index_of ("x") != -1) return 2;
+            unichar lambda = 955;
+            if (text.index_of_char (lambda) != 1 || text.last_index_of_char (lambda) != 4 ||
+                text.index_of_char (lambda, 3) != 4) return 3;
+            return 42;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "string_search"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_joinv(directory, hosted):
+    source = fixture(directory, "joinv.vala", """
+        int main () {
+            string?[] values = {"first", null, "last", "extra"};
+            if (string.joinv ("/", values[0:3]) != "first//last") return 1;
+            if (string.joinv (null, values[0:3]) != "firstlast") return 2;
+            if (string.joinv ("/", null) != "" || string.joinv ("/", values[0:0]) != "") return 3;
+            return 42;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "joinv"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_string_replace(directory, hosted):
+    source = fixture(directory, "string_replace.vala", r"""
+        int main () {
+            string original = "a.λ..";
+            if (original.replace (".", "\\1") != "a\\1λ\\1\\1") return 1;
+            if (original.replace ("", "!") != original || original.replace ("a", "a") != original ||
+                "".replace ("a", "b") != "") return 2;
+            if ("ababab".replace ("ab", "") != "" || original.replace ("λ", "B") != "a.B..") return 3;
+            return 42;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "string_replace"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_string_trim(directory, hosted):
+    source = fixture(directory, "string_trim.vala", """
+        int main () {
+            string original = " \\tHello\\r\\n";
+            if (original.strip () != "Hello" || original.chomp () != " \\tHello" ||
+                original.chug () != "Hello\\r\\n" || original != " \\tHello\\r\\n") return 1;
+            return ("%s".printf ("  \\n")).strip () == "" ? 42 : 2;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "string_trim"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_floating_parsing(directory, hosted):
+    source = fixture(directory, "floating_parsing.vala", """
+        string amount () { return "21.25MiB"; }
+        int main () {
+            double value = double.parse (amount ());
+            float number = float.parse ("20.75");
+            if (value != 21.25 || number != 20.75f || double.parse ("missing") != 0.0) return 1;
+            return (int) (value + number);
+        }
+    """)
+    for profile in ((), ("--profile=posix",)):
+        expect(run(CFABRIC, *profile, source), code=42)
+        if hosted:
+            executable = directory / "floating_parsing"
+            expect(run(CFABRIC, *profile, "-o", executable, source))
+            expect(run(executable), code=42)
+
+
+def test_integer_parsing(directory, hosted):
+    source = fixture(directory, "integer_parsing.vala", """
+        int main () {
+            int value;
+            if (!int.try_parse ("-42", out value) || value != -42) return 1;
+            if (int.try_parse ("2147483648", out value) || value != int.MAX) return 2;
+            if (int.try_parse ("") || int.try_parse ("abc")) return 3;
+            string text = "42px";
+            unowned string rest;
+            if (int.try_parse (text, out value, out rest) || value != 42 || rest != "px") return 4;
+            int64 wide;
+            if (!int64.try_parse ("ff", out wide, null, 16) || wide != 255) return 5;
+            if (uint64.try_parse ("18446744073709551616")) return 6;
+            uint64 limit = uint64.parse ("ffffffffffffffff", 16);
+            return limit == uint64.MAX ? int.parse ("42 items") : 7;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "integer_parsing"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_conditional_structs(directory, hosted):
+    source = fixture(directory, "conditional_structs.vala", """
+        struct Entry { public string label; }
+        static int calls;
+        Entry make () {
+            calls++;
+            return Entry () { label = "later".dup () };
+        }
+        Entry choose (bool first, Entry source) { return first ? source : make (); }
+        int main () {
+            Entry original = Entry () { label = "before".dup () };
+            Entry first = choose (true, original);
+            original.label = "changed";
+            if (calls != 0 || first.label != "before") return 1;
+            return choose (false, original).label == "later" && calls == 1 ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "conditional_structs"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_conditional_arrays(directory, hosted):
+    source = fixture(directory, "conditional_arrays.vala", """
+        string[] choose (bool left, string[] source) {
+            return left ? source : new string[] {};
+        }
+        int main () {
+            string[] original = {"first", "second"};
+            string[] copied = choose (true, original);
+            copied[0] = "changed";
+            if (original[0] != "first" || copied.length != 2 || choose (false, original).length != 0)
+                return 1;
+            unowned string[] view = copied.length == 2 ? original : copied;
+            original[0] = "updated";
+            return view[0] == "updated" ? 42 : 2;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "conditional_arrays"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_constant_arrays(directory, hosted):
+    source = fixture(directory, "constant_arrays.vala", """
+        class Keywords {
+            private const string PREFIX = "op";
+            private const string[] WORDS = {PREFIX + "en", "close"};
+            public static unowned string[] words () { return WORDS; }
+        }
+        const int[,] VALUES = {{11, 12}, {19, 20}};
+        const int[] EMPTY = {};
+        int main () {
+            unowned string[] words = Keywords.words ();
+            if (words.length != 2 || words[0] != "open" || words[1] != "close" || EMPTY.length != 0)
+                return 1;
+            string[] copy = words;
+            copy[0] = "changed";
+            if (words[0] != "open") return 2;
+            return VALUES[0, 1] + VALUES[1, 0] + VALUES[0, 0];
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "constant_arrays"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_array_copy_method(directory, hosted):
+    source = fixture(directory, "array_copy_method.vala", """
+        string[] make_words () { return {"answer", "other"}; }
+        int main () {
+            int[] original = {0, 42};
+            int[] copy = original.copy ();
+            original[1] = 0;
+            string[] words = make_words ().copy ();
+            return words[0] == "answer" ? copy[1] : 1;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "array_copy_method"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_nullable_member_access(directory, hosted):
+    source = fixture(directory, "nullable_member_access.vala", """
+        delegate int Lookup (int n);
+        class Item {
+            public Item? next;
+            public Lookup? lookup;
+            public int count { get; set; }
+            public Item? sibling (int n) { return n == 1 ? next : null; }
+            public void touch (int n) { count += n; }
+        }
+        Item? make_item () {
+            var item = new Item ();
+            item.next = new Item ();
+            item.next.count = 40;
+            item.next.lookup = n => n;
+            return item;
+        }
+        int main () {
+            Item? item = null;
+            int calls = 0;
+            Item? missing = item?.sibling (++calls);
+            item?.touch (++calls);
+            int? absent = item?.count;
+            int? absent_call = item?.lookup (++calls);
+            if (missing != null || absent != null || absent_call != null || calls != 0) return 1;
+            item = make_item ();
+            unowned Item? borrowed = item?.next;
+            if (borrowed == null || borrowed.count != 40) return 2;
+            Item? child = make_item ()?.sibling (++calls);
+            if (child == null || calls != 1) return 2;
+            child?.touch (child?.lookup (++calls) ?? 0);
+            return (child?.sibling (1)?.count ?? 0) + (child?.count ?? 3);
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "nullable_member_access"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_nullable_indices(directory, hosted):
+    source = fixture(directory, "nullable_indices.vala", """
+        int main () {
+            int? index = 1;
+            var list = new GenericArray<int> ();
+            list.add (0);
+            list.add (22);
+            int[,] matrix = {{0, 0}, {0, 20}};
+            return list[index] + matrix[index, index];
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "nullable_indices"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_multidimensional_arrays(directory, hosted):
+    source = fixture(directory, "multidimensional.vala", """
+        int[,] replace (int[,] input, ref int[,] changed, out int[,] output) {
+            changed = {{3}, {4}};
+            output = {{5, 6, 7}};
+            return input;
+        }
+        int main (string[] args) {
+            var cube = new int[2, args.length + 1, 3];
+            cube[1, 0, 2] = 15;
+            int[,] matrix = new int[,] {{1, 2, 3}, {4, 5, 6}};
+            int[,] changed = null;
+            int[,] output;
+            var copy = replace (matrix, ref changed, out output);
+            matrix[1, 2] = 0;
+            if (cube.length[0] != 2 || cube.length[2] != 3 ||
+                copy.length[0] != 2 || copy.length[1] != 3 ||
+                changed.length[0] != 2 || changed.length[1] != 1 ||
+                output.length[0] != 1 || output.length[1] != 3) return 1;
+            int sum = 0;
+            foreach (int item in copy) sum += item;
+            return sum + cube[1, 0, 2] + output[0, 1];
+        }
+    """)
+    managed = fixture(directory, "managed_multidimensional.vala", """
+        class MatrixToken {
+            public static int closed;
+            public int value;
+            public MatrixToken (int n) { value = n; }
+            ~MatrixToken () { closed++; }
+        }
+        struct MatrixOwner { public MatrixToken?[,] values; }
+        int main () {
+            {
+                var owner = MatrixOwner ();
+                owner.values = {{new MatrixToken (20), null}, {null, new MatrixToken (22)}};
+                var copy = owner;
+                MatrixToken?[,] moved = (owned)owner.values;
+                if (owner.values != null || owner.values.length[0] != 0 ||
+                    owner.values.length[1] != 0 || moved.length[1] != 2) return 1;
+                moved[1, 1] = null;
+                if (MatrixToken.closed != 0 || copy.values[1, 1].value != 22) return 2;
+                copy.values = new MatrixToken?[1, 3];
+                if (MatrixToken.closed != 1 || moved[0, 0].value != 20) return 3;
+            }
+            return MatrixToken.closed == 2 ? 42 : 4;
+        }
+    """)
+    for profile in ("posix", "gobject"):
+        for extra in ({}, {"CF_NO_OPT": "1"}):
+            env = {**os.environ, "MallocScribble": "1", **extra}
+            for path in (source, managed):
+                expect(run(CFABRIC, f"--profile={profile}", path, env=env), code=42)
+
+    valac = shutil.which("valac")
+    if valac:
+        executable = directory / "multidimensional_reference"
+        expect(run(valac, "--profile=posix", "--directory", directory, "-o", executable, source, cwd=directory))
+        expect(run(executable), code=42)
+
+    for code, diagnostic in (
+        ("int[,] a = {{1, 2}, {3}};", "must be rectangular"),
+        ("int[,] a = new int[2, 2]; int n = a[1];", "requires 2 indices"),
+        ("int[,] a = new int[2, 2]; int n = a.length[2];", "dimension in range"),
+    ):
+        result = run(CFABRIC, "--profile=posix", "--emit-only", "--lang=vala", "-e", f"void main () {{ {code} }}")
+        assert result.returncode == 1 and diagnostic in result.stderr, result.stderr
+
+    for code in (
+        "int[,] a = {{1, 2}, {3, 4}}; return a[0, args.length + 1];",
+        "int[,] a = new int[50000 * args.length, 50000]; return a.length[0];",
+    ):
+        snippet = f"int main (string[] args) {{ {code} }}"
+        result = run(CFABRIC, "--profile=posix", "--lang=vala", "-e", snippet)
+        assert result.returncode == -signal.SIGABRT, result
+    expect(run(CFABRIC, "--profile=posix", "--lang=vala", "-e", """
+        int main () {
+            int[,] matrix = new int[3000, 3000];
+            matrix[2999, 2999] = 42;
+            return matrix[2999, 2999];
+        }
+    """), code=42)
+
+    if hosted:
+        bridge = fixture(directory, "multidimensional_native.c", """
+            #include <stdlib.h>
+            int *native_matrix(const int *data, int rows, int cols, int *out_rows, int *out_cols) {
+                if (rows != 2 || cols != 3 || data[5] != 9) return NULL;
+                int *copy = calloc(3, sizeof(int));
+                if (!copy) return NULL;
+                copy[2] = 42;
+                *out_rows = 3;
+                *out_cols = 1;
+                return copy;
+            }
+        """)
+        consumer = fixture(directory, "multidimensional_native.vala", """
+            extern int[,] native_matrix (int[,] input);
+            int main () {
+                var output = native_matrix ({{1, 2, 3}, {4, 5, 9}});
+                return output.length[0] == 3 && output.length[1] == 1 ? output[2, 0] : 1;
+            }
+        """)
+        obj = directory / "multidimensional_native.o"
+        executable = directory / "multidimensional_native"
+        expect(run("cc", "-c", bridge, "-o", obj))
+        expect(run(CFABRIC, "--profile=posix", "-o", executable, consumer, obj))
+        expect(run(executable), code=42)
+
+
+def test_checked_multidimensional_arrays():
+    if platform.machine() not in ("arm64", "aarch64", "x86_64", "AMD64"):
+        return
+    flags = (CFABRIC, "--profile=posix", "--checked-views", "--lang=vala")
+    source = """
+        int plus_one (int value) { return value + 1; }
+        int main () {
+            int[,] matrix = {{7, 8}, {9, 10}};
+            unowned int[,] view = matrix;
+            int sum = view[0, 0] - 3;
+            foreach (int value in view) {
+                sum = sum + plus_one (value);
+            }
+            return sum;
+        }
+    """
+    env = dict(os.environ)
+    env.pop("CF_NO_OPT", None)
+    expect(run(*flags, "-e", source, env=env), code=42)
+    optimized = run(*flags, "--emit-only", "--netlist", "-e", source, env=env)
+    expect(optimized)
+    netlist = optimized.stderr.split("=== IP Core: main ", 1)[1]
+    assert "CORE_CALL" not in netlist and "EXTERN_CALL" not in netlist, netlist
+    expect(run(*flags, "-e", source, env={**env, "CF_NO_OPT": "1"}), code=42)
+    guarded = run(*flags, "--emit-only", "--netlist", "-e", """
+        int at (int[,] matrix, int row, int col) { return matrix[row, col]; }
+        int main () { int[,] matrix = {{42}}; return at (matrix, 0, 0); }
+    """, env=env)
+    expect(guarded)
+    assert guarded.stderr.count("extern=abort") == 1, guarded.stderr
+
+    for invalid in (
+        source.replace("int sum = view", "matrix[0, 0] = 3; int sum = view"),
+        source.replace("sum = sum +", "matrix = new int[3, 2]; sum = sum +"),
+    ):
+        result = run(*flags, "--emit-only", "-e", invalid)
+        assert result.returncode == 1 and "conflicts with a live unowned view" in result.stderr, result.stderr
+
+
+def test_defaults_after_outputs(directory, hosted):
+    source = fixture(directory, "defaults_after_outputs.vala", """
+        int stored = 20;
+        int snapshot () { return stored; }
+
+        void set (out int value, int first = snapshot (), int second = snapshot ()) {
+            value = first + second + 2;
+        }
+
+        int main () {
+            set (out stored);
+            return stored;
+        }
+    """)
+    result = run(CFABRIC, source)
+    expect(result, code=42)
+    assert not result.stderr, result.stderr
+    if hosted:
+        executable = directory / "defaults_after_outputs"
+        result = run(CFABRIC, "-o", executable, source)
+        expect(result)
+        assert not result.stderr, result.stderr
+        expect(run(executable), code=42)
+
+
+def test_constant_struct_arrays(directory, hosted):
+    source = fixture(directory, "constant_struct_arrays.vala", """
+        struct Entry { unowned string name; int priority; }
+        const Entry[] entries = { {"base", 20}, {"helper", 22} };
+        int main () {
+            if (entries.length != 2 || entries[1].name != "helper") return 1;
+            int sum = 0;
+            foreach (Entry entry in entries) sum += entry.priority;
+            return sum;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "constant_struct_arrays"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
+def test_unicode_escapes(directory, hosted):
+    source = fixture(directory, "unicode_escapes.vala", r"""
+        const string LABEL = "\u00e9\u2026a";
+        int main () {
+            unichar mark = '\u2026';
+            int count = 42;
+            string title = @"caf\u00e9\u2026$count";
+            if (LABEL != "é…a" || title != "café…42" || mark != 0x2026) return 1;
+            return count;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "unicode_escapes"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+    for escaped, diagnostic in [(r"\u42", "incomplete Unicode escape"),
+                                (r"\uD800", "cannot encode a surrogate")]:
+        invalid = fixture(directory, "bad_unicode_escape.vala", f'void main () {{ print ("{escaped}"); }}')
+        result = run(CFABRIC, invalid)
+        assert result.returncode == 1 and diagnostic in result.stderr, result
+
+
+def test_hex_escapes(directory):
+    source = fixture(directory, "hex_escapes.vala", r"""
+        const string sentinel = "\xEF\xBF\xBC";
+        int main () { return sentinel == "￼" && '\x00041' == 'A' ? 42 : 1; }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    invalid = fixture(directory, "bad_hex_escape.vala", r'void main () { print ("\x4142"); }')
+    result = run(CFABRIC, invalid)
+    assert result.returncode == 1 and "hex escape sequence out of range" in result.stderr, result
+
+
+def test_diagnostic_locations(directory):
+    source = fixture(directory, "diagnostic.vala",
+                     "void empty (out int value) {\n    value++;\n}\nvoid main () {}\n")
+    result = run(CFABRIC, "--emit-only", source)
+    expect(result)
+    assert f"{source}:2: warning: Vala: possibly unassigned out parameter 'value'" in result.stderr, result.stderr
+
+    bad = fixture(directory, "unknown.vala", "\nint main () { return missing; }\n")
+    result = run(CFABRIC, "--emit-only", bad)
+    assert result.returncode == 1 and f"{bad}:2: Vala: unknown name 'missing'" in result.stderr, result.stderr
+
+    contract = fixture(directory, "guard.vala",
+                       "int checked (int n)\n    requires (n > 0) { return n; }\n")
+    caller = fixture(directory, "caller.vala", "int main () { return checked (0); }")
+    result = run(CFABRIC, "--emit-only", caller, contract)
+    expect(result)
+    assert f"{caller}:1: warning: Vala: call to 'checked'" in result.stderr, result.stderr
+    assert f"violates its precondition ({contract}:2)" in result.stderr, result.stderr
+
+    binding = fixture(directory, "broken-location.vapi",
+                      '\nnamespace Broken { public const string TEXT = "unterminated;\n')
+    result = run(CFABRIC, "--emit-only", "--vapidir", directory, "--pkg", binding.stem, caller)
+    assert result.returncode == 1 and f"{binding}:2: Vala: unterminated literal" in result.stderr, result.stderr
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     disabled = enabled.returncode and "disabled at build time" in enabled.stderr
@@ -4434,27 +7489,83 @@ def main():
         return
     expect(enabled)
     test_checked_views()
+    test_checked_multidimensional_arrays()
     posix_cli = (CFABRIC, "--profile=posix")
     with tempfile.TemporaryDirectory(prefix="cf-vala-") as tmp:
         directory = Path(tmp)
         hosted = platform.machine() in ("arm64", "aarch64")
         test_source_semantics(directory, hosted)
+        test_defaults_after_outputs(directory, hosted)
+        test_constant_struct_arrays(directory, hosted)
+        test_hex_escapes(directory)
+        test_unicode_escapes(directory, hosted)
+        test_diagnostic_locations(directory)
+        test_regex_literals(directory, hosted)
+        test_array_membership(directory, hosted)
+        test_posix_realpath(directory, hosted)
+        test_posix_stat(directory, hosted)
+        test_flags_membership(directory, hosted)
+        test_large_vapi(directory)
+        test_boxed_hash_keys(directory, hosted)
+        test_hash_table_iterator(directory, hosted)
+        test_hash_collection_foreach(directory, hosted)
+        test_hash_collection_foreach_remove(directory, hosted)
+        test_native_string_constants(directory, hosted)
+        test_native_enum_constants(directory, hosted)
+        test_struct_initializers(directory, hosted)
+        test_utf8_byte_copy(directory, hosted)
+        test_glib_variadic_sentinel(directory, hosted)
+        test_native_consuming_calls(directory, hosted)
+        test_native_variadic_objects(directory, hosted)
+        test_glib_log_macros(directory, hosted)
+        test_native_namespace_prefixes(directory, hosted)
+        test_glib_string_comparison(directory, hosted)
+        test_glib_string_hash(directory, hosted)
+        test_character_methods(directory, hosted)
+        test_utf8_character_iteration(directory, hosted)
+        test_utf8_character_offsets(directory, hosted)
+        test_utf8_struct_append(directory, hosted)
+        test_octal_escapes(directory, hosted)
+        test_string_membership(directory, hosted)
+        test_native_list_results(directory, hosted)
+        test_native_list_data(directory, hosted)
+        test_json_boxed_ownership(directory, hosted)
+        test_posix_bindings(directory, hosted)
         test_namespace_fields(directory, hosted)
         test_main_blocks(directory, hosted)
         test_assertions(directory, hosted)
         test_errors(directory, hosted)
         test_imported_dispatch(directory, hosted)
         test_nullable_values(directory, hosted)
+        test_native_sized_input(directory, hosted)
+        test_generic_callbacks(directory, hosted)
+        test_thread_pool(directory, hosted)
         test_async(directory, hosted)
+        test_owned_async_arrays(directory, hosted)
+        test_async_borrowed_compact(directory, hosted)
+        test_native_async_strv(directory, hosted)
+        test_native_async_gvalue(directory, hosted)
+        test_dbus_proxy(directory, hosted)
+        test_native_async_progress(directory, hosted)
         test_async_dispatch(directory, hosted)
         test_native_callbacks(directory, hosted)
         test_managed_aggregates(directory, hosted)
         test_foreach_protocol(directory, hosted)
+        test_unowned_foreach(directory, hosted)
+        test_unowned_struct_foreach(directory, hosted)
         test_enum_gtypes(directory, hosted)
         test_signal_results(directory, hosted)
         test_named_signal_handlers(directory, hosted)
         test_signal_disconnection(directory, hosted)
         test_native_notify(directory, hosted)
+        test_native_virtual_signal(directory, hosted)
+        test_native_nullable_signal_result(directory, hosted)
+        test_native_unwrapped_virtual(directory, hosted)
+        test_native_boxed_signal(directory, hosted)
+        test_native_signal_weakref(directory, hosted)
+        test_native_signal_arrays(directory, hosted)
+        test_native_signal_string_capture(directory, hosted)
+        test_native_signal_connect_object(directory, hosted)
         test_class_fields(directory, hosted)
         test_class_methods(directory, hosted)
         test_class_properties(directory, hosted)
@@ -4462,6 +7573,7 @@ def main():
         test_public_array_returns(directory, hosted)
         test_native_array_lengths(directory, hosted)
         test_native_terminated_arrays(directory, hosted)
+        test_inet_address_bytes(directory, hosted)
         test_owned_string_arrays(directory, hosted)
         test_owned_object_arrays(directory, hosted)
         test_owned_record_arrays(directory, hosted)
@@ -4469,8 +7581,50 @@ def main():
         test_array_fields(directory, hosted)
         test_array_properties(directory, hosted)
         test_native_strv_properties(directory, hosted)
+        test_variadic_strv_property(directory, hosted)
         test_owned_array_arguments(directory, hosted)
         test_array_references(directory, hosted)
+        test_numeric_ordering(directory, hosted)
+        test_scalar_strings(directory, hosted)
+        test_signal_closure_receiver(directory, hosted)
+        test_unowned_var_capture(directory, hosted)
+        test_generic_array_sort(directory, hosted)
+        test_generic_array_steal(directory, hosted)
+        test_object_constructor_prelude(directory, hosted)
+        test_native_weakref(directory, hosted)
+        test_native_floating_variants(directory, hosted)
+        test_native_gvalue(directory, hosted)
+        test_native_gvalue_dup_object(directory, hosted)
+        test_implicit_gvalue(directory, hosted)
+        test_borrowed_property_getters(directory, hosted)
+        test_native_property_binding(directory, hosted)
+        test_object_data(directory, hosted)
+        test_object_pointer_cast(directory, hosted)
+        test_native_gtk_properties(directory, hosted)
+        test_native_gtk_records(directory, hosted)
+        test_native_gtk_key_constants(directory, hosted)
+        test_get_native_object_class(directory, hosted)
+        test_param_spec_fields(directory, hosted)
+        test_native_properties(directory, hosted)
+        test_byte_array_string_cast(directory, hosted)
+        test_byte_array_fields(directory, hosted)
+        test_data_views(directory, hosted)
+        test_glib_constants(directory)
+        test_large_object(directory, hosted)
+        test_substring(directory, hosted)
+        test_string_search(directory, hosted)
+        test_joinv(directory, hosted)
+        test_string_replace(directory, hosted)
+        test_string_trim(directory, hosted)
+        test_integer_parsing(directory, hosted)
+        test_floating_parsing(directory, hosted)
+        test_conditional_arrays(directory, hosted)
+        test_conditional_structs(directory, hosted)
+        test_constant_arrays(directory, hosted)
+        test_multidimensional_arrays(directory, hosted)
+        test_nullable_indices(directory, hosted)
+        test_nullable_member_access(directory, hosted)
+        test_array_copy_method(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"
@@ -4849,6 +8003,18 @@ def main():
             sequences = fixture(directory, "sequences.vala", GLIB_SEQUENCES)
             expect(run(CFABRIC, sequences, env=env), "left right 5 1 queued\n")
             object_collections = fixture(directory, "object_collections.vala", GLIB_OBJECT_COLLECTIONS)
+            generic_set = fixture(directory, "generic_set.vala", GLIB_GENERIC_SET)
+            expect(run(CFABRIC, generic_set), code=42)
+            if hosted:
+                executable = directory / "generic_set"
+                expect(run(CFABRIC, "--pkg", "gobject-2.0", "-o", executable, generic_set))
+                expect(run(executable), code=42)
+            compact_collections = fixture(directory, "compact_collections.vala", GLIB_COMPACT_COLLECTIONS)
+            expect(run(CFABRIC, "--pkg", "glib-2.0", compact_collections), code=42)
+            if hosted:
+                executable = directory / "compact_collections"
+                expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, compact_collections))
+                expect(run(executable), code=42)
             expect(run(CFABRIC, object_collections, env=env), code=42)
             expect(run(*posix_cli, "--pkg", "glib-2.0", sequences, env=env), "left right 5 1 queued\n")
             expect(run(CFABRIC, "--profile=gobject", formatting, env=env), formatted_output)

@@ -1,3 +1,4 @@
+a.out
 build/
 build_x64/
 # PGO profile lives outside build/ so `make clean` between the two pgo
@@ -12,9 +13,9 @@ cfabric-x64
 libcfabric.dylib
 libcfabric-x64.dylib
 libcfabric.so
-examples/*.bin
-examples/*.elf
-examples/*.ppm
+examples/c/*.bin
+examples/c/*.elf
+examples/c/*.ppm
 __pycache__/
 *.pyc
 .DS_Store

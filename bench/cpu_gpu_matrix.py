@@ -22,7 +22,7 @@ ITERS = int(os.environ.get("MATRIX_ITERS", "20"))
 # name, source, kernel, scenario, extra args, threads, globals MB
 CASES = [
     ("raytrace 128x96",   "bench/gpu_raytrace.c",             "k",           0, [],       192,  128),
-    ("mandelbrot 256^2",  "examples/gpu/mandelbrot.c",        "k",           0, [],     65536,   64),
+    ("mandelbrot 256^2",  "examples/c/gpu/mandelbrot.c",        "k",           0, [],     65536,   64),
     ("dot_f32",           "tests/programs/08_floats_f32_f64_fma.c", "dot_f32",   9, [],         1,    4),
     ("prime sieve(100)",  "tests/programs/12_prime_sieve.c",  "prime_sieve", 0, ["100"],    1,    4),
     ("fib(20)",           "tests/programs/14_core_bricks_opt.c", "fib",      0, ["20"],     1,    4),

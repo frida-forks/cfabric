@@ -1,6 +1,7 @@
 #include "vala.h"
 
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdlib.h>
 
 void *vala_grow(void *data, size_t *capacity, size_t element, size_t needed) {
@@ -21,7 +22,44 @@ static bool ident_char(unsigned char c) { return isalnum(c) || c == '_'; }
 static void push_token(VUnit *unit, int kind, const char *text, size_t length, int line) {
     unit->tokens = vala_grow(unit->tokens, &unit->token_capacity,
                              sizeof(*unit->tokens), unit->token_count + 1);
-    unit->tokens[unit->token_count++] = (VToken){cf_str(text, length), kind, line, unit->lex_source};
+    unit->tokens[unit->token_count++] = (VToken){
+        .text = cf_str(text, length), .kind = kind, .line = line, .source = unit->lex_source,
+    };
+}
+
+static bool regex_context(VToken previous) {
+    switch (previous.kind) {
+    case V_EOF:
+    case '=': case ',': case '(': case '[': case '{': case '?': case ':': case ';':
+    case '!': case '~': case '+': case '-': case '*': case '%': case '<': case '>':
+    case V_EQ: case V_NE: case V_LE: case V_GE: case V_AND: case V_OR: case V_COALESCE: case V_LAMBDA:
+        return true;
+    default:
+        return vala_word(previous, CF_STR_LIT("return")) || vala_word(previous, CF_STR_LIT("yield"));
+    }
+}
+
+static const char *lex_regex(VUnit *unit, const char *s, int line) {
+    const char *pattern = s;
+    while (*s && *s != '/' && *s != '\n' && *s != '\r') {
+        if (*s++ == '\\' && *s && *s != '\n' && *s != '\r') s++;
+    }
+    if (*s != '/') cf_die(line, "Vala: unterminated regex literal");
+    push_token(unit, V_REGEX, pattern, (size_t)(s - pattern), line);
+
+    /* GRegexCompileFlags values are part of the GLib ABI. */
+    static const char modifiers[] = "imsxo";
+    static const uint32_t compile_flags[] = {1u << 0, 1u << 1, 1u << 2, 1u << 3, 1u << 13};
+    uint32_t flags = 0;
+    for (s++; ident_char((unsigned char)*s); s++) {
+        const char *modifier = strchr(modifiers, *s);
+        if (!modifier) cf_die(line, "Vala: unknown regex modifier '%c'", *s);
+        uint32_t flag = compile_flags[modifier - modifiers];
+        if (flags & flag) cf_die(line, "Vala: duplicate regex modifier '%c'", *s);
+        flags |= flag;
+    }
+    unit->tokens[unit->token_count - 1].regex_flags = flags;
+    return s;
 }
 
 static const char *lex_tokens(VUnit *unit, const char *source, int *current_line, unsigned nesting);
@@ -80,7 +118,7 @@ static const char *lex_tokens(VUnit *unit, const char *source, int *current_line
         {"=>", V_LAMBDA}, {"<<=", V_SHL_EQ}, {">>=", V_SHR_EQ}, {"...", V_DOTS},
         {"==", V_EQ}, {"!=", V_NE}, {"<=", V_LE}, {">=", V_GE},
         {"<<", V_SHL}, {">>", V_SHR}, {"&&", V_AND}, {"||", V_OR},
-        {"??", V_COALESCE},
+        {"??", V_COALESCE}, {"?.", V_NULL_MEMBER},
         {"++", V_INC}, {"--", V_DEC}, {"+=", V_ADD_EQ}, {"-=", V_SUB_EQ},
         {"*=", V_MUL_EQ}, {"/=", V_DIV_EQ}, {"%=", V_MOD_EQ},
         {"&=", V_AND_EQ}, {"|=", V_OR_EQ}, {"^=", V_XOR_EQ}, {"->", V_ARROW},
@@ -90,6 +128,7 @@ static const char *lex_tokens(VUnit *unit, const char *source, int *current_line
     unsigned parentheses = 0;
     const char *s = source;
     VPreprocessor pp = {.active = true};
+    size_t first_token = unit->token_count;
     for (;;) {
         if (*s && isspace((unsigned char)*s)) {
             if (*s++ == '\n') line++;
@@ -131,6 +170,12 @@ static const char *lex_tokens(VUnit *unit, const char *source, int *current_line
         }
         if (!strncmp(s, "\"\"\"", 3)) {
             s = lex_verbatim(unit, s + 3, &line);
+            continue;
+        }
+
+        if (*s == '/' && (unit->token_count == first_token ||
+                         regex_context(unit->tokens[unit->token_count - 1]))) {
+            s = lex_regex(unit, s + 1, line);
             continue;
         }
 
@@ -206,10 +251,48 @@ static const char *lex_tokens(VUnit *unit, const char *source, int *current_line
     }
 }
 
-void vala_lex(VUnit *unit, const char *source) {
+void vala_lex(VUnit *unit, const char *source, const char *path) {
+    const char *previous = g_cf.diagnostic_file;
+    g_cf.diagnostic_file = path;
     int line = 1;
     lex_tokens(unit, source, &line, 0);
     unit->lex_source++;
+    g_cf.diagnostic_file = previous;
+}
+
+void vala_warn(const VUnit *u, uint32_t source, int line, const char *fmt, ...) {
+    const char *file = vala_source_path(u, source);
+    if (file) fprintf(stderr, "cfabric: %s:%d: warning: Vala: ", file, line);
+    else fprintf(stderr, "cfabric: line %d: warning: Vala: ", line);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+}
+
+static int hex_digit(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool unicode_escape(VToken token, size_t *index, uint32_t *value) {
+    size_t i = *index;
+    if (i + 1 >= token.text.len || token.text.ptr[i] != '\\' || token.text.ptr[i + 1] != 'u') return false;
+    if (token.text.len - i < 6) cf_die(token.line, "Vala: incomplete Unicode escape sequence");
+    uint32_t codepoint = 0;
+    for (size_t digit = i + 2; digit < i + 6; digit++) {
+        int hex = hex_digit(token.text.ptr[digit]);
+        if (hex < 0) cf_die(token.line, "Vala: expected four hexadecimal digits in Unicode escape");
+        codepoint = codepoint * 16 + (unsigned)hex;
+    }
+    if (codepoint >= 0xd800 && codepoint <= 0xdfff)
+        cf_die(token.line, "Vala: Unicode escape cannot encode a surrogate");
+    *index += 6;
+    *value = codepoint;
+    return true;
 }
 
 static unsigned char literal_byte(VToken token, size_t *index) {
@@ -225,7 +308,28 @@ static unsigned char literal_byte(VToken token, size_t *index) {
     case 't': return '\t';
     case 'v': return '\v';
     case '\\': case '"': case '\'': case '$': return c;
-    case '0': return 0;
+    case 'x': {
+        unsigned value = 0;
+        size_t start = *index;
+        while (*index < token.text.len) {
+            int digit = hex_digit(token.text.ptr[*index]);
+            if (digit < 0) break;
+            value = value * 16 + (unsigned)digit;
+            if (value > UINT8_MAX) cf_die(token.line, "Vala: hex escape sequence out of range");
+            (*index)++;
+        }
+        if (*index == start) cf_die(token.line, "Vala: expected a hexadecimal escape digit");
+        return (unsigned char)value;
+    }
+    case '0':
+        c = 0;
+        for (int digit = 0; digit < 2 && *index < token.text.len; digit++) {
+            unsigned char next = (unsigned char)token.text.ptr[*index];
+            if (next < '0' || next > '7') break;
+            c = (unsigned char)(c * 8 + next - '0');
+            (*index)++;
+        }
+        return c;
     default: cf_die(token.line, "Vala: unsupported escape sequence \\%c", c);
     }
 }
@@ -235,11 +339,26 @@ uint32_t vala_string(VToken token) {
     static size_t capacity;
     decoded = vala_grow(decoded, &capacity, 1, token.text.len + 1);
     size_t count = 0;
-    if (token.kind == V_VERBATIM) {
+    if (token.kind == V_VERBATIM || token.kind == V_REGEX) {
         count = token.text.len;
         memcpy(decoded, token.text.ptr, count);
     } else {
-        for (size_t i = 0; i < token.text.len;) decoded[count++] = (char)literal_byte(token, &i);
+        for (size_t i = 0; i < token.text.len;) {
+            uint32_t codepoint;
+            if (!unicode_escape(token, &i, &codepoint)) {
+                decoded[count++] = (char)literal_byte(token, &i);
+            } else if (codepoint < 0x80) {
+                decoded[count++] = (char)codepoint;
+            } else {
+                if (codepoint >= 0x800) {
+                    decoded[count++] = (char)(0xe0 | (codepoint >> 12));
+                    decoded[count++] = (char)(0x80 | ((codepoint >> 6) & 0x3f));
+                } else {
+                    decoded[count++] = (char)(0xc0 | (codepoint >> 6));
+                }
+                decoded[count++] = (char)(0x80 | (codepoint & 0x3f));
+            }
+        }
     }
     decoded[count] = '\0';
     return cf_store_literal(decoded, count + 1);
@@ -250,9 +369,11 @@ VExpr vala_number(VParser *p, VToken token) {
     if (token.kind == V_CHAR) {
         size_t i = 0;
         if (!token.text.len) cf_die(token.line, "Vala: empty character literal");
-        unsigned char c = literal_byte(token, &i);
-        if (i != token.text.len) cf_die(token.line, "Vala: expected one ASCII character");
-        return vala_value(VT(TY_U32), vala_int(p, c));
+        uint32_t c;
+        bool unicode = unicode_escape(token, &i, &c);
+        if (!unicode) c = literal_byte(token, &i);
+        if (i != token.text.len) cf_die(token.line, "Vala: expected one character");
+        return vala_value(((VType){.base = TY_U32, .byte_char = !unicode, .unicode_char = unicode}), vala_int(p, c));
     }
     if (token.kind == V_REAL) {
         char *end;

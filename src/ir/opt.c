@@ -1738,7 +1738,8 @@ static void pass_const_and_sr(uint32_t start, uint32_t end, uint8_t num_params) 
 
 static uint16_t s_dsp_uses[MAX_NODES];
 
-static void pass_dsp_fusion(uint32_t start, uint32_t end) {
+static void pass_dsp_fusion(const IPCore *core) {
+    uint32_t start = core->start_node, end = core->end_node;
     for (uint32_t i = start; i < end; i++) s_dsp_uses[i] = 0;
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
@@ -1853,7 +1854,7 @@ static void pass_dsp_fusion(uint32_t start, uint32_t end) {
                 g_cf.stat_dsp_fusions++;
                 continue;
             }
-        } else if (n->op == OP_FADD) {
+        } else if (!core->no_fp_contract && n->op == OP_FADD) {
             /* FMADD: a*b + c */
             if (n->in0 >= bb_start && g_cf.nodes[n->in0].op == OP_FMUL && s_dsp_uses[n->in0] == 1) {
                 Node *m = &g_cf.nodes[n->in0];
@@ -1873,7 +1874,7 @@ static void pass_dsp_fusion(uint32_t start, uint32_t end) {
                 g_cf.stat_dsp_fusions++;
                 continue;
             }
-        } else if (n->op == OP_FSUB) {
+        } else if (!core->no_fp_contract && n->op == OP_FSUB) {
             /* FMSUB: c - a*b */
             if (n->in1 >= bb_start && g_cf.nodes[n->in1].op == OP_FMUL && s_dsp_uses[n->in1] == 1) {
                 Node *m = &g_cf.nodes[n->in1];
@@ -2427,13 +2428,36 @@ void cf_dump_heatmap(void) {
     }
 }
 
+static bool checked_scalar_leaf(const IPCore *core) {
+    if (!core->checked_scalar_inline || core->local_mem_bytes || ty_is_ptr_or_arr(core->ret_type))
+        return false;
+    const CType *params = g_cf.param_types + core->param_offset;
+    for (unsigned i = 0; i < core->num_params; i++)
+        if (ty_is_ptr_or_arr(params[i])) return false;
+
+    unsigned live = 0;
+    bool returned = false;
+    for (uint32_t i = core->start_node; i < core->end_node; i++) {
+        const Node *node = &g_cf.nodes[i];
+        if (node->flags & FLAG_DEAD) continue;
+        if (++live > 16 || returned) return false;
+        uint8_t op = node->op;
+        if (op == OP_RET) returned = true;
+        else if (!(op == OP_FFLOP_RD || op == OP_FFLOP_WR || (op >= OP_CONST && op <= OP_CMP_IMM)))
+            return false;
+    }
+    return returned;
+}
+
 static bool core_is_inlinable_impl(uint32_t cid, uint32_t caller_id, uint32_t site_heat) {
     if (cid == caller_id) return false;
     const IPCore *cal = &g_cf.cores[cid];
     if (cf_core_has_quad_abi(cal)) return false;
-    if (!cal->is_defined || cal->no_inline || cal->label_addresses || cal->dynamic_stack ||
+    if (!cal->is_defined || cal->label_addresses || cal->dynamic_stack ||
         cf_preemptible_function(cal)) return false;
     if (strcmp(cal->name, "__cf_init_globals") == 0 || strcmp(cal->name, "main") == 0) return false;
+    if (g_cf.cores[caller_id].checked_scalar_inline) return checked_scalar_leaf(cal);
+    if (cal->no_inline) return false;
     uint32_t live = 0;
     bool has_call = false;
     for (uint32_t i = cal->start_node; i < cal->end_node; i++) {
@@ -2498,6 +2522,7 @@ static bool core_is_inlinable(uint32_t cid, uint32_t caller_id, uint32_t site_he
 
 static bool inline_into_core(uint32_t caller_id) {
     IPCore *caller = &g_cf.cores[caller_id];
+    bool direct_return = caller->checked_scalar_inline;
     uint32_t start = caller->start_node;
     uint32_t end   = caller->end_node;
     uint32_t span = end - start;
@@ -2598,7 +2623,7 @@ static bool inline_into_core(uint32_t caller_id) {
                 new_slots_total++;
                 if (!cal->slots[s].is_fp) new_int_slots++;
             }
-            if (has_ret) new_slots_total++;
+            if (has_ret && !direct_return) new_slots_total++;
 
             /* Gate looping callees against register-pressure thrashing in already-saturated callers */
             uint32_t cal_loops = count_core_loops(cal);
@@ -2656,7 +2681,7 @@ static bool inline_into_core(uint32_t caller_id) {
                     slot_map[s] = ns;
                 }
                 int ret_slot = -1;
-                if (has_ret) {
+                if (has_ret && !direct_return) {
                     bool rfp = ty_is_float(cal->ret_type);
                     uint16_t rs = cf_add_core_slot(caller, (FlopSlot){
                         .is_fp = rfp, .is_f32 = ty_is_f32(cal->ret_type),
@@ -2696,7 +2721,7 @@ static bool inline_into_core(uint32_t caller_id) {
                 n_pending = 0;
 
                 /* 3. Pre-allocate fresh labels for all labels in callee + end_lbl */
-                uint32_t end_lbl = cf_new_label(0);
+                uint32_t end_lbl = direct_return ? 0 : cf_new_label(0);
                 for (uint32_t j = cal->start_node; j < cal->end_node; j++) {
                     const Node *cn = &g_cf.nodes[j];
                     if (!(cn->flags & FLAG_DEAD) && cn->op == OP_LABEL) {
@@ -2736,6 +2761,10 @@ static bool inline_into_core(uint32_t caller_id) {
                     } else if (cn.op == OP_STACK_ADDR) {
                         cn.imm += (int32_t)stack_rebase;
                     } else if (cn.op == OP_RET) {
+                        if (direct_return) {
+                            s_caller_map[i] = cn.in0;
+                            continue;
+                        }
                         if (ret_slot >= 0 && cn.in0 != WIRE_NONE) {
                             Node wr;
                             memset(&wr, 0, sizeof(wr));
@@ -2763,6 +2792,7 @@ static bool inline_into_core(uint32_t caller_id) {
                     s_cal_map[j] = (uint16_t)out_cnt;
                     s_inl_buf[out_cnt++] = cn;
                 }
+                if (direct_return) continue;
 
                 /* 5. Emit end_lbl and read return value wire */
                 Node el;
@@ -3856,34 +3886,22 @@ static void brs_branch(BrSinkCtx *ctx, uint8_t brop, uint16_t w, uint32_t target
         ctx->changed = true;
         inl_emit(&ctx->out_cnt, OP_BR_CMP, 0,
                  (eff == OP_BRZ) ? invert_cc(cn->aux) : cn->aux,
-                 cn->in0, cn->in1, WIRE_NONE, 0);
+                 cn->in0, cn->in1, WIRE_NONE, (int32_t)target);
         return;
     }
     if (cn->op == OP_CMP_IMM && cn->imm >= 0 && cn->imm <= 61440) {
         ctx->changed = true;
-        Node nd;
-        memset(&nd, 0, sizeof(nd));
-        nd.op = OP_BR_CMP_IMM;
-        nd.aux = (eff == OP_BRZ) ? invert_cc(cn->aux) : cn->aux;
-        nd.in0 = cn->in0;
-        nd.imm = (int32_t)target;
-        nd.next = (uint16_t)cn->imm;
-        nd.reg = REG_NONE;
-        s_inl_buf[ctx->out_cnt++] = nd;
+        uint16_t branch = inl_emit(&ctx->out_cnt, OP_BR_CMP_IMM, 0,
+                                   (eff == OP_BRZ) ? invert_cc(cn->aux) : cn->aux,
+                                   cn->in0, WIRE_NONE, WIRE_NONE, (int32_t)target);
+        s_inl_buf[branch].next = (uint16_t)cn->imm;
         return;
     }
     if (cn->op == OP_FCMP) {
         ctx->changed = true;
-        Node nd;
-        memset(&nd, 0, sizeof(nd));
-        nd.op = OP_BR_FCMP;
-        nd.aux = (eff == OP_BRZ) ? invert_cc(cn->aux) : cn->aux;
-        nd.flags = (cn->flags & FLAG_F32);
-        nd.in0 = cn->in0;
-        nd.in1 = cn->in1;
-        nd.imm = (int32_t)target;
-        nd.reg = REG_NONE;
-        s_inl_buf[ctx->out_cnt++] = nd;
+        inl_emit(&ctx->out_cnt, OP_BR_FCMP, cn->flags & FLAG_F32,
+                 (eff == OP_BRZ) ? invert_cc(cn->aux) : cn->aux,
+                 cn->in0, cn->in1, WIRE_NONE, (int32_t)target);
         return;
     }
     if (cw != w) ctx->changed = true;
@@ -5306,7 +5324,7 @@ static bool pass_loop_unroll(IPCore *core) {
  * test as `brnz iv, main_arm` the hot direction is a *taken* branch.  The same
  * body usually ends every arm but the last with `jmp merge` so that only one
  * arm falls through into the shared latch: a second taken branch per
- * iteration.  On examples/allalgorithms/knapsack_01.c that is 19 instructions
+ * iteration.  On examples/c/allalgorithms/knapsack_01.c that is 19 instructions
  * and 3 taken branches per iteration against clang's 15 and 1, which is the
  * whole 1.5x gap: both compilers emit the same arithmetic.
  *
@@ -7783,7 +7801,7 @@ void cf_opt_netlist(void) {
         if (core->label_addresses) {
             /* Address-taken labels keep their identity and can have indirect
              * predecessors. Restrict these functions to local rewrites. */
-            OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
+            OPT_PASS(P_DSP, pass_dsp_fusion(core));
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
             continue;
         }
@@ -7806,7 +7824,7 @@ void cf_opt_netlist(void) {
         if (pass_expand_const_div(core)) {
             OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
         }
-        OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
+        OPT_PASS(P_DSP, pass_dsp_fusion(core));
         OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         OPT_PASS(P_CFG, pass_cfg_peephole(core));
         pass_switch_tail_dup(core);
@@ -7818,11 +7836,16 @@ void cf_opt_netlist(void) {
         bool any_inlined = false;
         for (uint32_t c = 0; c < g_cf.core_count; c++) {
             IPCore *core = &g_cf.cores[c];
-            if (!cf_core_has_body(core) || core->label_addresses || core->has_checked_memory) continue;
+            if (!cf_core_has_body(core) || core->label_addresses ||
+                (core->has_checked_memory && !core->checked_scalar_inline)) continue;
             bool inlined = false;
             OPT_PASS(P_INLINE, inlined = inline_into_core(c));
             if (inlined) {
                 any_inlined = true;
+                if (core->has_checked_memory) {
+                    OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
+                    continue;
+                }
                 OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
                 bool sroa_ch = false;
                 OPT_PASS(P_SROA, sroa_ch = pass_sroa(core));
@@ -7843,7 +7866,7 @@ void cf_opt_netlist(void) {
                 if (pass_expand_const_div(core)) {
                     OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
                 }
-                OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
+                OPT_PASS(P_DSP, pass_dsp_fusion(core));
                 OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
                 OPT_PASS(P_CFG, pass_cfg_peephole(core));
         pass_switch_tail_dup(core);
@@ -7884,7 +7907,7 @@ void cf_opt_netlist(void) {
         OPT_PASS(P_LICM, licm = pass_licm(core));
         if (licm) {
             OPT_PASS(P_CAS, pass_const_and_sr(core->start_node, core->end_node, core->num_params));
-            OPT_PASS(P_DSP, pass_dsp_fusion(core->start_node, core->end_node));
+            OPT_PASS(P_DSP, pass_dsp_fusion(core));
             OPT_PASS(P_DCE, pass_dce(core->start_node, core->end_node));
         }
         if (pass_loop_unroll(core)) {

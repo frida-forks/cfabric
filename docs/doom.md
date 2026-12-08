@@ -93,7 +93,7 @@ is byte-identical to a clang build of the same 82 files, except the malloc'd
 zone address.
 
 Without an IWAD that is as far as any Doom binary gets. With the shareware IWAD
-the headless port (`examples/doom/port_headless.c`) captures frames, so the
+the headless port (`examples/c/doom/port_headless.c`) captures frames, so the
 next section is about what it actually draws.
 
 ## The netlist, drawn
@@ -174,7 +174,7 @@ make doom-run DOOM_SRC=/path/to/doomgeneric DOOM_FRAME=150 DOOM_ARGS="-warp 1 1"
 to the engine's command line verbatim. The frame is written to
 `doom_frame.ppm` in the current directory.
 
-`examples/doom/port_headless.c` is a headless port: it pumps
+`examples/c/doom/port_headless.c` is a headless port: it pumps
 `doomgeneric_Tick()` and writes the framebuffer to `doom_frame.ppm` at a chosen
 frame (`-DDG_CAPTURE_FRAME=N`, default 90), then exits. The linked engine runs
 Doom's whole startup against the real WAD:
@@ -264,7 +264,7 @@ With the shareware IWAD the engine initialises, loads `doom1.wad`, builds the
 BSP (236 nodes on E1M1), runs the attract demos and plays the game. Everything
 is drawn by the real renderer: textured walls, floors and ceilings, sprites,
 the full status bar, and the melt screen wipe between pages.
-`examples/doom/port_headless.c` captures the framebuffer to a PPM so this is
+`examples/c/doom/port_headless.c` captures the framebuffer to a PPM so this is
 checkable rather than anecdotal:
 
 | run (640×400 RGB capture) | screen | FNV-1a |
@@ -284,7 +284,7 @@ The renderer path is exercised end to end: `R_DrawColumn` (walls),
 
 `doom-run` is headless (it captures a PPM). To actually play, `doom-play`
 builds a native macOS host — the same shape as the Game Boy demo in
-`examples/gameboy`:
+`examples/c/gameboy`:
 
 - the host is ordinary Objective-C compiled by clang, linking `libcfabric`;
   it owns an AppKit window and a CoreGraphics view. No SDL, no third-party
@@ -317,7 +317,7 @@ doomgeneric's platform interface has no audio at all: the engine's sound layer
 expects a `sound_module_t` from the platform, and upstream supplies it in
 `i_sdlsound.c`/`i_allegrosound.c`.  Neither is in the engine TU set, so the
 native host defines `DG_sound_module` and `DG_music_module` itself
-(`examples/doom/doom_audio.m`) and registers them with `cf_add_symbol()`:
+(`examples/c/doom/doom_audio.m`) and registers them with `cf_add_symbol()`:
 
 - **SFX** are DMX 8-bit unsigned mono lumps, mixed on demand into an AudioQueue
   at 44.1 kHz stereo with fractional resampling and panning.  Explosions,
@@ -347,7 +347,7 @@ writes the last frame, which is how the host is smoke-tested without a human:
 ./doom_mac --doom /path --iwad wads/doom1.wad --frames 60 --shot f.ppm -warp 1 1
 ```
 
-`docs/doom.md` (this file) and `examples/doom/doom_mac.m` are the reference.
+`docs/doom.md` (this file) and `examples/c/doom/doom_mac.m` are the reference.
 
 ## C99 varargs (ARM64)
 
@@ -429,7 +429,7 @@ So the sequence is:
   base + symbol table + `movz/movk` fixups) carries over.
 - **M3 — port**: doomgeneric's surface is six functions (`DG_Init`,
   `DG_DrawFrame`, `DG_SleepMs`, `DG_GetTicksMs`, `DG_GetKey`,
-  `DG_SetWindowTitle`); TIGR is already in `examples/tigr` and opens a Cocoa
+  `DG_SetWindowTitle`); TIGR is already in `examples/c/tigr` and opens a Cocoa
   window.
 
 Doom is single-threaded and fixed-point, so `--parallel` does nothing for it

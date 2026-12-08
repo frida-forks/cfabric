@@ -1,0 +1,15 @@
+( Compute factorial for nonnegative integers. )
+: factorial ( i64 -- i64 )
+    dup 1 <= if
+        drop 1
+    else
+        dup 1 - factorial *
+    then
+;
+
+: main ( -- i64 )
+    0 factorial 1 =
+    "5! = " type
+    5 factorial dup . 120 =
+    and if 0 else 1 then
+;

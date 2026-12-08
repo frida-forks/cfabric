@@ -18,7 +18,7 @@ the figure follows.
 
 Usage
 -----
-    ./tools/netlist_svg.py examples/gameboy/gb_core.c -o docs/img/gb_netlist.svg
+    ./tools/netlist_svg.py examples/c/gameboy/gb_core.c -o docs/img/gb_netlist.svg
     ./tools/netlist_svg.py --dump /tmp/net.txt -o out.svg   # reuse a saved dump
 
 The output is deterministic (sorted categories, stable layout), so a diff in
@@ -420,7 +420,7 @@ def load_dump(args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("source", nargs="?", default="examples/gameboy/gb_core.c")
+    ap.add_argument("source", nargs="?", default="examples/c/gameboy/gb_core.c")
     ap.add_argument("-o", "--out", default="docs/img/gb_netlist.svg")
     ap.add_argument("--dump", help="reuse a saved `--netlist` dump")
     ap.add_argument("--cfabric", help="path to the compiler binary")

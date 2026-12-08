@@ -56,7 +56,7 @@ metadata and load the library for the JIT or link a native executable.
 Build the C callback example on a hosted target.
 
 ```sh
-cc -c examples/vala/native_callbacks.c -o /tmp/cfabric-vala-callbacks.o
+cc -c examples/c/vala/native_callbacks.c -o /tmp/cfabric-vala-callbacks.o
 ./cfabric --profile=posix -o /tmp/cfabric-vala-callbacks \
     examples/vala/native_callbacks.vala /tmp/cfabric-vala-callbacks.o
 /tmp/cfabric-vala-callbacks

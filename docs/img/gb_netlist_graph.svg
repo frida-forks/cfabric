@@ -11,7 +11,7 @@
 </style></defs>
 <text class="t" x="44" y="40">gb_core.c — the whole netlist</text>
 <text class="s" x="44" y="62">gb_core.c · 11,618 live nodes · 8,853 data edges · 649 flip-flop edges · 115 IP-core calls · 125 cores</text>
-<text class="m" x="44" y="80">cfabric --netlist --emit-only examples/gameboy/gb_core.c</text>
+<text class="m" x="44" y="80">cfabric --netlist --emit-only examples/c/gameboy/gb_core.c</text>
 <rect x="44" y="90" width="8" height="8" fill="#0072B2"/>
 <text class="m" x="56" y="98">A address / const</text>
 <rect x="176.3" y="90" width="8" height="8" fill="#009E73"/>

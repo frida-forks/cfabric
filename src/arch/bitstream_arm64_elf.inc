@@ -239,6 +239,22 @@ bool cf_arm64_write_elf_osabi(FILE *out, uint8_t osabi) {
 }
 
 bool cf_arm64_write_elf(FILE *out) {
+    /* TLS_ADDR currently lowers to a Darwin TLV thunk call. Reject TLS
+     * before emitting any ELF sections or relocations. */
+    for (uint32_t i = 0; i < g_cf.global_count; i++) {
+        if (g_cf.globals[i].thread_local) {
+            fprintf(stderr, "cfabric: ELF output does not support thread-local storage ('%s')\n",
+                    g_cf.globals[i].name);
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < g_cf.extern_count; i++) {
+        if (g_cf.externs[i].thread_local) {
+            fprintf(stderr, "cfabric: ELF output does not support thread-local storage ('%s')\n",
+                    g_cf.externs[i].name);
+            return false;
+        }
+    }
     static const char *const section_names[E_COUNT] = {
         "", ".text", ".rodata", ".data", ".bss", ".init_array", ".note.GNU-stack",
         ".rela.text", ".rela.data", ".rela.init_array", ".symtab", ".strtab", ".shstrtab",

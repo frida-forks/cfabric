@@ -26,6 +26,7 @@ static const VBinding bindings[] = {
     {"Posix.chdir", "chdir", T(TY_I32), {T(V_STRING)}, 1, false, false},
     {"Posix.access", "access", T(TY_I32), {T(V_STRING), T(TY_I32)}, 2, false, false},
     {"Posix.open", "open", T(TY_I32), {T(V_STRING), T(TY_I32)}, 2, true, false},
+    {"Posix.openat", "openat", T(TY_I32), {T(TY_I32), T(V_STRING), T(TY_I32)}, 3, true, false},
     {"Posix.read", "read", T(TY_I64), {T(TY_I32), PTR, T(TY_U64)}, 3, false, false},
     {"Posix.write", "write", T(TY_I64), {T(TY_I32), PTR, T(TY_U64)}, 3, false, false},
     {"Posix.strlen", "strlen", T(TY_U64), {T(V_STRING)}, 1, false, false},
@@ -34,6 +35,10 @@ static const VBinding bindings[] = {
     {"Posix.exit", "exit", T(TY_VOID), {T(TY_I32)}, 1, false, false},
     {"Posix.malloc", "malloc", PTR, {T(TY_U64)}, 1, false, false},
     {"Posix.free", "free", T(TY_VOID), {PTR}, 1, false, false},
+    {"GLib.Signal.stop_emission_by_name", "g_signal_stop_emission_by_name", T(TY_VOID),
+     {PTR, T(V_STRING)}, 2, false, V_BIND_GOBJECT},
+    {"GLib.strcmp", "g_strcmp0", T(TY_I32), {T(V_STRING), T(V_STRING)}, 2, false, V_BIND_GLIB},
+    {"GLib.str_hash", "g_str_hash", T(TY_U32), {T(V_STRING)}, 1, false, V_BIND_GLIB},
     {"GLib.get_monotonic_time", "g_get_monotonic_time", T(TY_I64), {{0}}, 0, false, V_BIND_GLIB},
     {"GLib.get_real_time", "g_get_real_time", T(TY_I64), {{0}}, 0, false, V_BIND_GLIB},
     {"GLib.Environment.get_variable", "g_getenv", T(V_STRING), {T(V_STRING)}, 1, false, V_BIND_GLIB},
@@ -52,6 +57,10 @@ static const struct {
     VBinding binding;
 } methods[] = {
     {T(V_STRING), FORMAT("printf", "asprintf", V_STRING, V_BIND_OUT_STRING)},
+    {T(TY_I32), {"abs", "abs", T(TY_I32), {T(TY_I32)}, 1, false, false}},
+    {T(TY_I64), {"abs", "llabs", T(TY_I64), {T(TY_I64)}, 1, false, false}},
+    {T(TY_F32), {"abs", "fabsf", T(TY_F32), {T(TY_F32)}, 1, false, false}},
+    {T(TY_F64), {"abs", "fabs", T(TY_F64), {T(TY_F64)}, 1, false, false}},
 };
 
 bool vala_has_glib(void) {
@@ -86,7 +95,9 @@ VExpr vala_typeof(VParser *p, VType type) {
                                      .result = vala_gtype(), .flags = V_BIND_GOBJECT};
         return vala_call_binding(p, &error_type, NULL, 0);
     }
-    if (vala_has_gtype(p, type) || (vala_is_enum(type) && type.base >= TY_STRUCT_BASE)) {
+    bool native_boxed = (vala_is_compact(p, type) || vala_is_struct(p, type)) &&
+        p->unit->records[type.base - TY_STRUCT_BASE].type_function;
+    if (native_boxed || vala_has_gtype(p, type) || (vala_is_enum(type) && type.base >= TY_STRUCT_BASE)) {
         VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
         const char *symbol = record->type_function;
         if (symbol) {
@@ -127,4 +138,20 @@ const VBinding *vala_binding(CfStr path, bool posix) {
             cf_str_eq(path, cf_str_cstr(entry->path + 5))) return entry;
     }
     return NULL;
+}
+
+bool vala_posix_constant(CfStr name, int64_t *value) {
+    static const struct { const char *name; int value; } constants[] = {
+        {"STDIN_FILENO", 0}, {"STDOUT_FILENO", 1}, {"STDERR_FILENO", 2},
+        {"EXIT_SUCCESS", 0}, {"EXIT_FAILURE", 1},
+        {"F_OK", 0}, {"X_OK", 1}, {"W_OK", 2}, {"R_OK", 4},
+        {"O_RDONLY", 0}, {"O_WRONLY", 1}, {"O_RDWR", 2},
+    };
+    for (size_t i = 0; i < sizeof(constants) / sizeof(*constants); i++) {
+        if (cf_str_eq(name, cf_str_cstr(constants[i].name))) {
+            *value = constants[i].value;
+            return true;
+        }
+    }
+    return false;
 }

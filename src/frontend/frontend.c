@@ -23,7 +23,7 @@ static const Language languages[] = {
     [CF_LANG_PYTHON]  = {"micropython", {".py"}, {"py", "python"}},
     [CF_LANG_RUST]    = {"microrust",   {".rs"}, {"rs", "rust"}},
     [CF_LANG_GO]      = {"microgo",     {".go"}, {"go"}},
-    [CF_LANG_JS]      = {"microjs",     {".js", ".ts"}, {"js", "ts"}},
+    [CF_LANG_JS]      = {"microjs",     {".js"}, {"js"}},
     [CF_LANG_JAVA]    = {"microjava",   {".java"}, {"java"}},
     [CF_LANG_PHP]     = {"microphp",    {".php"}, {"php"}},
     [CF_LANG_BASIC]   = {"microbasic",  {".bas"}, {"bas", "basic"}},
@@ -44,6 +44,8 @@ static const Language languages[] = {
     [CF_LANG_ADA]     = {"microada",    {".adb", ".ads"}, {"ada"}},
     [CF_LANG_MOJO]    = {"micromojo",   {".mojo"}, {"mojo"}},
     [CF_LANG_V]       = {"microv",      {".v"}, {"v", "vlang"}},
+    [CF_LANG_TS]      = {"ts",         {".ts"}, {"typescript"}},
+    [CF_LANG_TYPED_FORTH] = {"tforth", {".tforth", ".forth"}, {"typed-forth"}},
 };
 
 #define LANGUAGE_COUNT (sizeof(languages) / sizeof(*languages))
@@ -80,6 +82,8 @@ bool cf_frontend_enabled(CfLanguage language) {
     case CF_LANG_C: return CF_FRONTEND_C;
     case CF_LANG_FAB: return CF_FRONTEND_FAB;
     case CF_LANG_VALA: return CF_FRONTEND_VALA;
+    case CF_LANG_TS: return CF_FRONTEND_TS;
+    case CF_LANG_TYPED_FORTH: return CF_FRONTEND_TYPED_FORTH;
     default: return CF_LEGACY_MICRO && (unsigned)language < LANGUAGE_COUNT;
     }
 }
@@ -88,11 +92,17 @@ CfLanguage cf_frontend_detect(const char *path) {
     const char *suffix = path ? strrchr(path, '.') : NULL;
     if (suffix) {
         for (size_t i = 1; i < LANGUAGE_COUNT; i++) {
-            for (size_t j = 0; languages[i].extensions[j]; j++)
-                if (!strcasecmp(suffix, languages[i].extensions[j])) return (CfLanguage)i;
+            for (size_t j = 0; languages[i].extensions[j]; j++) {
+                if (strcasecmp(suffix, languages[i].extensions[j])) continue;
+                if (i == CF_LANG_TS && !CF_FRONTEND_TS && CF_LEGACY_MICRO)
+                    return CF_LANG_JS;
+                return (CfLanguage)i;
+            }
         }
     }
-    return CF_FRONTEND_C ? CF_LANG_C : CF_LANG_VALA;
+    if (CF_FRONTEND_C) return CF_LANG_C;
+    if (CF_FRONTEND_VALA) return CF_LANG_VALA;
+    return CF_LANG_TS;
 }
 
 CfLanguage cf_frontend_parse(const char *name) {
@@ -109,7 +119,8 @@ const char *cf_frontend_name(CfLanguage language) {
         languages[language].name : "auto";
 }
 
-void cf_frontend_compile(CfLanguage language, const char *source) {
+void cf_frontend_compile(CfLanguage language, const char *source, const char *path) {
+    (void)path;
     if (language == CF_LANG_AUTO) language = cf_frontend_detect(NULL);
 #if CF_FRONTEND_VALA
     if ((g_cf.cli_flags & CLI_CHECKED_VIEWS) && language != CF_LANG_VALA)
@@ -119,8 +130,9 @@ void cf_frontend_compile(CfLanguage language, const char *source) {
         if (!CF_FRONTEND_CHECKED_C) cf_die(0, "checked C was disabled at build time");
         if (language != CF_LANG_C) cf_die(0, "--checked is only supported by the C frontend");
     }
-    if ((g_cf.cli_flags & CLI_OVERFLOW) && (language != CF_LANG_C || (g_cf.cli_flags & CLI_CHECKED)))
-        cf_die(0, "--overflow-checks requires the ordinary C frontend and cannot be combined with --checked");
+    if ((g_cf.cli_flags & CLI_OVERFLOW) &&
+        ((language != CF_LANG_C && language != CF_LANG_TYPED_FORTH) || (g_cf.cli_flags & CLI_CHECKED)))
+        cf_die(0, "--overflow-checks requires the ordinary C frontend or TForth and cannot be combined with --checked");
     if (!cf_frontend_enabled(language))
         cf_die(0, "frontend '%s' was disabled at build time", cf_frontend_name(language));
     switch (language) {
@@ -131,7 +143,13 @@ void cf_frontend_compile(CfLanguage language, const char *source) {
     case CF_LANG_FAB: fab_compile_pipeline(source); return;
 #endif
 #if CF_FRONTEND_VALA
-    case CF_LANG_VALA: vala_compile_pipeline(source); return;
+    case CF_LANG_VALA: vala_compile_pipeline(source, path); return;
+#endif
+#if CF_FRONTEND_TS
+    case CF_LANG_TS: ts_compile_pipeline(source, path); return;
+#endif
+#if CF_FRONTEND_TYPED_FORTH
+    case CF_LANG_TYPED_FORTH: typed_forth_compile_pipeline(source, path); return;
 #endif
     default:
 #if CF_LEGACY_MICRO

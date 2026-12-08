@@ -28,8 +28,8 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CF = os.path.join(ROOT, "cfabric")
-PORT = os.path.join(ROOT, "examples", "doom", "port_headless.c")
-DRIVER = os.path.join(ROOT, "examples", "doom", "driver.c")
+PORT = os.path.join(ROOT, "examples", "c", "doom", "port_headless.c")
+DRIVER = os.path.join(ROOT, "examples", "c", "doom", "driver.c")
 DEFINES = ["-DNORMALUNIX", "-DLINUX"]
 SIZE = shutil.which("size")
 

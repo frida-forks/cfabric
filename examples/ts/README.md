@@ -1,0 +1,104 @@
+# Native TypeScript examples
+
+From the repository root, build with `make` and run each `.ts` file directly.
+
+```sh
+./cfabric examples/ts/hello.ts  # prints Hello, world!
+./cfabric examples/ts/arithmetic.ts
+echo $?  # 42
+./cfabric examples/ts/sum.ts
+echo $?  # 55
+./cfabric examples/ts/factorial.ts
+echo $?  # 120
+./cfabric examples/ts/strings.ts  # typed strings, grouping, and Unicode
+./cfabric examples/ts/dynamic.ts  # numeric + and string + through any
+./cfabric examples/ts/numbers.ts  # JavaScript number-to-string conversion
+```
+
+The frontend compiles an experimental subset directly to CFabric's netlist and
+the ARM64 and x86-64 native backends. Use `--lang=ts` to select it explicitly,
+including for inline source. Use `--lang=microjs` for the legacy translator.
+`make FRONTENDS=ts` builds the frontend independently.
+
+Use the built-in `console.log("text");` at the top level or inside a function.
+It prints one value followed by a newline. Use `+` to concatenate strings
+with strings, numbers, or booleans. A numeric sum on the right can be grouped
+as in `console.log("Result = " + (a + b));`.
+
+Functions have explicit parameter and return types and accept up to eight parameters.
+`number` uses binary64 floating point, `boolean` uses `true` and `false`, and
+`string` stores immutable UTF-16 text. Functions can return `void`. Calls can
+refer to later functions or recurse.
+For `any` values, `+` checks the runtime types and selects concatenation or
+numeric addition. Dynamic values can hold numbers, booleans, strings, `null`,
+or `undefined`. Assignment from `any` to an explicitly typed value checks the
+runtime type before using the native typed representation.
+String concatenation folds constants at compile time. Runtime chains with a
+known string result use a single allocation when materialized. When such a chain
+goes straight to `console.log`, the runtime writes its parts directly.
+Inside functions, use initialized `let` and `const` locals with optional type
+annotations, assignment, blocks, `if`/`else`, `while`, and `return`. Expressions
+support `+`, `-`, `*`, `/`, numeric comparisons, `===`, `!==`, and boolean
+`!`, `&&`, and `||`. Conditions require `boolean`. Local names must be distinct
+from active locals and functions. End declarations, assignments, call
+statements, and returns with semicolons.
+
+The CLI runs top-level `console.log` statements in source order, then calls
+`main()` if defined. Give `main()` a `number` return type with a small whole-number
+result to set the process exit status, or `void` for status zero. Embedded callers
+can use `cf_compile_ts()` and `cf_get_fn()` to access functions through the native
+ABI. Use `double` for `number`, C `bool` for `boolean`, and `int` for the
+generated `main` entry point.
+
+The CLI adds the string runtime when linking a standalone program. When passing
+TypeScript object files directly to a system linker, include `libcf_ts_runtime.a`
+from the build or the CFabric installation's library directory.
+
+## Native modules
+
+`native.ts` imports a module with methods implemented by C, Fab, and Vala. Run it
+through the in-process linker or build an executable on a hosted ARM64 target.
+
+```sh
+./cfabric --profile=posix --link examples/ts/native.ts examples/c/ts/native/math.c \
+  examples/ts/native/math.fab examples/ts/native/math.vala
+echo $?  # 0
+
+./cfabric --profile=posix -o ./native-demo examples/ts/native.ts examples/c/ts/native/math.c \
+  examples/ts/native/math.fab examples/ts/native/math.vala
+./native-demo
+echo $?  # 0
+```
+
+The TypeScript module spec follows React Native's pattern of an exported interface
+and a default export from a typed registry. The application uses an ordinary
+default ESM import, and CFabric lowers each method call to a native symbol.
+[React Native native-module introduction](https://reactnative.dev/docs/turbo-native-modules-introduction#1-declare-typed-specification)
+
+`NativeModuleRegistry.getEnforcing<Spec>("native_math_")` binds each method to
+the C symbol made by joining `native_math_` and the method name. An empty prefix
+binds names directly, such as `abs` from libc. Export matching native function
+signatures from the linked source files or objects. An embedded host can also
+register functions with `cf_add_symbol()`.
+
+| Spec type | C ABI | Fab | Vala with `--profile=posix` |
+| --- | --- | --- | --- |
+| `number` | `double` | `f64` | `double` |
+| `boolean` | `bool` | `bool` | `bool` |
+| `Int32` | `int32_t` | `i32` | `int` |
+| `void` | `void` return | `void` return | `void` return |
+
+Pass numbers within the signed 32-bit range to `Int32` parameters. CFabric
+truncates the fractional part toward zero and converts `Int32` results back to
+TypeScript numbers. Relative spec paths resolve beside the importing file, or
+from the working directory for inline source and `cf_compile_ts()`. The `.js`
+specifier resolves to the corresponding `.ts` spec.
+[TypeScript file extension substitution](https://www.typescriptlang.org/docs/handbook/modules/reference.html#file-extension-substitution)
+
+To check the example with TypeScript's own compiler, include the declaration
+for the built-in `cfabric:native` module.
+
+```sh
+tsc --strict --noEmit --module esnext --moduleResolution bundler \
+  include/cfabric-native.d.ts examples/ts/native.ts
+```

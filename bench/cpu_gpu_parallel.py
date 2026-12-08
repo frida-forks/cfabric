@@ -62,7 +62,7 @@ def main():
         return 0
 
     suffix = "hip" if target == "hip" else "metal"
-    sources = sorted(p for p in glob.glob(os.path.join(ROOT, "examples", "gpu", "*.c"))
+    sources = sorted(p for p in glob.glob(os.path.join(ROOT, "examples", "c", "gpu", "*.c"))
                      if os.path.basename(p) != "gpu_ppm.c")
     with tempfile.TemporaryDirectory() as td:
         exe = os.path.join(td, "bench")

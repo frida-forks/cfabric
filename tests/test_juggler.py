@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The Juggler: Eric Graham's 1987 raytracer, run by CFabric in realtime.
 
-examples/juggler/ vendors rt1.c (the renderer, notice retained) and robot.dat
+examples/c/juggler/ vendors rt1.c (the renderer, notice retained) and robot.dat
 (the scene: 79 spheres, 3 chrome balls, a humanoid built from interpolated sphere
 chains) and adds a .dat reader, a BVH and a three-ball animation.
 
@@ -26,7 +26,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CF = os.path.join(ROOT, "cfabric")
-JDIR = os.path.join(ROOT, "examples", "juggler")
+JDIR = os.path.join(ROOT, "examples", "c", "juggler")
 CLI = os.path.join(JDIR, "juggler_cli.c")
 DAT = os.path.join(JDIR, "juggler.dat")
 CART = os.path.join(JDIR, "juggler_cart.c")
@@ -190,7 +190,7 @@ def test_host_matches_clang():
             '  for(int i=0;i<t->w*t->h;i++){ unsigned v=*(unsigned*)&t->pix[i]; h^=v; h*=0x100000001b3ULL; }\n'
             '  printf("cart %dx%d hash=0x%016llx\\n", t->w, t->h, h); return 0; }\n')
         binp = os.path.join(td, "drv")
-        r = run([CC, "-O2", "-I", os.path.join(ROOT, "examples", "tigr"),
+        r = run([CC, "-O2", "-I", os.path.join(ROOT, "examples", "c", "tigr"),
                  "-I", JDIR, "-o", binp, drv, "-lm"])
         assert r.returncode == 0, f"clang cart build failed: {r.stderr[:600]}"
         r = run([binp], cwd=ROOT)

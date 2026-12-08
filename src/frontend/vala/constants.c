@@ -64,6 +64,54 @@ VConstantDecl *vala_find_constant(VParser *p, CfStr space, uint16_t record, CfSt
     return NULL;
 }
 
+static void initialize_constant_value(VParser *p, VType type, uint32_t offset) {
+    if (!vala_is_struct(p, type)) {
+        vala_initialize_global(offset, vala_constant_expression(p, type));
+        return;
+    }
+    const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
+    vala_expect(p, '{', "'{' in constant struct initializer");
+    for (uint32_t i = 0; i < record->field_count && vala_kind(p) != '}'; i++) {
+        const VField *field = &p->unit->fields[record->first_field + i];
+        if (!field->storage || field->static_member) continue;
+        initialize_constant_value(p, field->type, offset + field->offset);
+        if (!vala_take(p, ',')) break;
+    }
+    vala_expect(p, '}', "'}' after constant struct initializer");
+}
+
+static void initialize_array_level(VParser *p, VType element, unsigned rank,
+                                   uint32_t size, uint32_t *offset) {
+    vala_expect(p, '{', "'{' in constant array initializer");
+    while (vala_kind(p) != '}') {
+        if (rank > 1) {
+            initialize_array_level(p, element, rank - 1, size, offset);
+        } else {
+            initialize_constant_value(p, element, *offset);
+            *offset += size;
+        }
+        if (!vala_take(p, ',')) break;
+    }
+    vala_expect(p, '}', "'}' after constant array initializer");
+}
+
+static void evaluate_array_constant(VParser *p, VConstantDecl *decl) {
+    VType type = decl->value.type, element = vala_array_element(type);
+    if (!vala_is_numeric(element) && !vala_is_enum(element) && !vala_types_equal(element, VT(TY_BOOL)) &&
+        !vala_types_equal(element, VT(V_STRING)) && !vala_is_struct(p, element))
+        cf_die(vala_line(p), "Vala: unsupported constant array element type");
+    vala_array_initializer_extents(p, type, decl->array_extents);
+    uint32_t size = vala_size(p, element), bytes = size;
+    for (unsigned i = 0; i < type.array; i++) {
+        uint32_t extent = decl->array_extents[i];
+        if (extent == UINT32_MAX || (extent && bytes > (DATA_ARENA_SIZE - size) / extent))
+            cf_die(vala_line(p), "Vala: invalid or oversized constant array initializer");
+        bytes *= extent;
+    }
+    uint32_t offset = decl->array_offset = vala_global_storage(p, "array_constant", bytes + size, true);
+    initialize_array_level(p, element, type.array, size, &offset);
+}
+
 void vala_evaluate_constant(VParser *p, VConstantDecl *decl) {
     if (!decl->initializer) return;
     if (decl->evaluating) cf_die(vala_line(p), "Vala: circular constant '%.*s'", CF_STR_FMT(decl->name));
@@ -74,7 +122,8 @@ void vala_evaluate_constant(VParser *p, VConstantDecl *decl) {
     p->pos = decl->initializer;
     p->record = decl->record;
     p->space = decl->space;
-    decl->value = vala_constant_expression(p, decl->value.type);
+    if (decl->value.type.array) evaluate_array_constant(p, decl);
+    else decl->value = vala_constant_expression(p, decl->value.type);
     vala_expect(p, ';', "';' after constant declaration");
     p->pos = pos;
     p->record = record;
@@ -83,15 +132,18 @@ void vala_evaluate_constant(VParser *p, VConstantDecl *decl) {
     decl->evaluating = false;
 }
 
-static VExpr native_enum_value(VParser *p, const VConstantDecl *decl) {
-    vala_require_runtime(p);
+static VExpr native_enum_value(VParser *p, VConstantDecl *decl) {
     const VRecord *record = &p->unit->records[decl->record];
+    char name[CF_IDENT_SIZE];
+    vala_enum_member_name(p, name, record, decl);
+    if (!record->type_function && record->c_header.len && !record->error_type) {
+        decl->value.bits = vala_native_constant(p, record->c_header, cf_str_cstr(name));
+        decl->native_enum = (CfStr){0};
+        return vala_constant(p, decl->value);
+    }
+    vala_require_runtime(p);
     if (!record->type_function)
         cf_die(vala_line(p), "Vala: native enum '%.*s' has no GType getter", CF_STR_FMT(record->name));
-    CfStr prefix = cf_str_eq(decl->name, decl->native_enum) ? record->cprefix : (CfStr){0};
-    char name[CF_IDENT_SIZE];
-    int size = snprintf(name, sizeof(name), "%.*s%.*s", CF_STR_FMT(prefix), CF_STR_FMT(decl->native_enum));
-    if (size < 0 || (size_t)size >= sizeof(name)) cf_die(vala_line(p), "Vala: native enum name too long");
     VBinding ref = {.path = "enum type", .symbol = "g_type_class_ref", .result = VP(TY_VOID),
                     .params = {vala_gtype()}, .count = 1};
     VExpr type;
@@ -107,7 +159,7 @@ static VExpr native_enum_value(VParser *p, const VConstantDecl *decl) {
         .symbol = record->enum_kind == 2 ? "g_flags_get_value_by_name" : "g_enum_get_value_by_name",
         .result = VP(TY_VOID), .params = {VP(TY_VOID), VT(V_STRING)}, .count = 2};
     uint16_t literal = vala_node(p, OP_STR_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE,
-                                 cf_store_literal(name, (size_t)size + 1));
+                                 cf_store_literal(name, strlen(name) + 1));
     VExpr args[] = {klass, vala_value(VT(V_STRING), literal)};
     VExpr value = vala_call_binding(p, &lookup, args, 2);
     vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE,
@@ -124,7 +176,23 @@ VExpr vala_constant_ref(VParser *p, VConstantDecl *decl) {
         cf_die(vala_line(p), "Vala: constant '%.*s' is %s", CF_STR_FMT(decl->name),
                decl->private ? "private" : "protected");
     if (decl->native_enum.len) return native_enum_value(p, decl);
+    if (decl->native_header.len) {
+        decl->value.string_literal = vala_types_equal(decl->value.type, VT(V_STRING));
+        decl->value.bits = decl->value.string_literal ?
+            vala_native_string_constant(p, decl->native_header, decl->c_name) :
+            vala_native_constant(p, decl->native_header, decl->c_name);
+        decl->native_header = (CfStr){0};
+    }
     vala_evaluate_constant(p, decl);
+    if (decl->value.type.array) {
+        VType type = decl->value.type;
+        type.unowned = true;
+        VExpr array = vala_value(type, vala_global_address(p, decl->array_offset));
+        array.constant = array.read_only = true;
+        for (unsigned i = 0; i < type.array; i++)
+            array.lengths[i] = vala_int(p, decl->array_extents[i]);
+        return array;
+    }
     return vala_constant(p, decl->value);
 }
 
@@ -250,23 +318,27 @@ static uint64_t fold(VParser *p, uint8_t op, uint8_t flags, uint8_t cc, uint64_t
     cf_die(vala_line(p), "Vala: division by zero in constant expression");
 }
 
-static bool contract_operand(VParser *p, uint16_t wire, const Node *args, uint8_t count,
+static bool contract_operand(VParser *p, const Node *nodes, uint16_t wire, const VContractCall *call,
                              unsigned *budget, uint64_t *value) {
     if (wire == V_NONE || !*budget) return false;
     --*budget;
-    const Node *node = &g_cf.nodes[wire];
+    const Node *node = &nodes[wire];
     if (node->flags & FLAG_FLOAT) return false;
     if (node->op == OP_CONST) {
         *value = g_cf.consts[node->imm];
         return true;
     }
-    if (node->op == OP_FFLOP_RD && (uint32_t)node->imm < count)
-        return contract_operand(p, args[node->imm].in0, NULL, 0, budget, value);
+    if (node->op == OP_FFLOP_RD && call && (uint32_t)node->imm < MAX_CALL_ARGS) {
+        uint32_t slot = node->imm;
+        if (!(call->known[slot / 64] & (UINT64_C(1) << (slot % 64)))) return false;
+        *value = call->arguments[slot];
+        return true;
+    }
 
     uint64_t a, b = 0;
     switch (node->op) {
-    case OP_CMP: case OP_ADD: case OP_SUB: case OP_MUL:
-        if (!contract_operand(p, node->in1, args, count, budget, &b)) return false;
+    case OP_CMP: case OP_ADD: case OP_SUB: case OP_MUL: case OP_AND: case OP_OR:
+        if (!contract_operand(p, nodes, node->in1, call, budget, &b)) return false;
         break;
     case OP_NEG: case OP_LNOT:
     case OP_SXTB: case OP_SXTH: case OP_SXTW: case OP_UXTB: case OP_UXTH: case OP_UXTW:
@@ -274,14 +346,18 @@ static bool contract_operand(VParser *p, uint16_t wire, const Node *args, uint8_
     default:
         return false;
     }
-    if (!contract_operand(p, node->in0, args, count, budget, &a)) return false;
+    if (!contract_operand(p, nodes, node->in0, call, budget, &a)) return false;
     *value = fold(p, node->op, node->flags, node->aux, a, b);
     return true;
 }
 
-bool vala_contract_value(VParser *p, uint16_t wire, const Node *args, uint8_t count, uint64_t *value) {
+bool vala_contract_guard(VParser *p, const Node *nodes, uint16_t wire, const VContractCall *call, uint64_t *value) {
     unsigned budget = 64;
-    return contract_operand(p, wire, args, count, &budget, value);
+    return contract_operand(p, nodes, wire, call, &budget, value);
+}
+
+bool vala_contract_value(VParser *p, uint16_t wire, uint64_t *value) {
+    return vala_contract_guard(p, g_cf.nodes, wire, NULL, value);
 }
 
 uint16_t vala_fold_constant(VParser *p, uint8_t op, uint8_t flags, uint8_t cc,

@@ -5,6 +5,18 @@
 static uint32_t     s_param_type_count, s_body_param_count;
 static size_t       s_param_type_capacity, s_body_param_capacity;
 
+uint16_t cf_ir_update_refcount(uint16_t address, int32_t offset, bool retain, uint32_t overflow) {
+    bool guard = retain && overflow != UINT32_MAX;
+    if (g_cf.node_count > MAX_NODES - 4u - guard) cf_die(0, "netlist node limit exceeded");
+    uint16_t count = cf_ir_append(OP_MEM_LD, FLAG_PURE, MEM_I64, address, WIRE_NONE, WIRE_NONE, offset);
+    uint16_t one = cf_ir_append(OP_CONST, FLAG_PURE | FLAG_NONNEG, 0,
+                                WIRE_NONE, WIRE_NONE, WIRE_NONE, cf_add_const(1));
+    count = cf_ir_append(retain ? OP_ADD : OP_SUB, FLAG_PURE, 0, count, one, WIRE_NONE, 0);
+    if (guard) cf_ir_append(OP_BRZ, 0, 0, count, WIRE_NONE, WIRE_NONE, overflow);
+    cf_ir_append(OP_MEM_ST, 0, MEM_I64, address, WIRE_NONE, count, offset);
+    return count;
+}
+
 typedef struct {
     uint32_t length, next;
 } ArrayDimension;
@@ -78,7 +90,7 @@ uint32_t cf_add_const(int64_t value) {
     return id;
 }
 
-uint32_t cf_store_literal(const void *data, size_t length) {
+uint32_t cf_reserve_literal(size_t length) {
     static size_t capacity;
     uint32_t offset = g_cf.str_used;
     if (length > INT32_MAX - offset) cf_die(0, "literal pool overflow");
@@ -91,8 +103,13 @@ uint32_t cf_store_literal(const void *data, size_t length) {
         g_cf.str_pool = pool;
         capacity = next;
     }
-    memcpy(g_cf.str_pool + offset, data, length);
     g_cf.str_used = (uint32_t)required;
+    return offset;
+}
+
+uint32_t cf_store_literal(const void *data, size_t length) {
+    uint32_t offset = cf_reserve_literal(length);
+    memcpy(g_cf.str_pool + offset, data, length);
     return offset;
 }
 

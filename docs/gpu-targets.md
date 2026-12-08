@@ -154,8 +154,8 @@ and locale-specific conversions are unsupported. `printf` and `puts` are
 unavailable in persistent kernels.
 
 The program's data arena is passed as the kernel's device globals buffer. The
-flagship examples in `examples/` still need extern calls, MMIO and multi-TU
-linking, so they cannot be emitted yet. `examples/gpu/` instead holds small
+flagship examples in `examples/c/` still need extern calls, MMIO and multi-TU
+linking, so they cannot be emitted yet. `examples/c/gpu/` instead holds small
 kernels that work on both paths: `__CF_GPU__` selects a per-thread body on the
 device and the equivalent serial loop on the CPU, while `main()`/I/O exist only
 in the CPU build. `make bench-gpu-examples` runs them on both and prints
