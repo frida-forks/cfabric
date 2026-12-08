@@ -1846,13 +1846,20 @@ static VExpr binary(VParser *p, int op, VExpr left, VExpr right) {
         if (left.type.boxed_value) left = vala_convert(p, left, vala_box_contents(left.type), false);
         if (right.type.boxed_value) right = vala_convert(p, right, vala_box_contents(right.type), false);
     }
-    if (vala_is_enum(left.type) || vala_is_enum(right.type)) {
-        VType enumeration = left.type;
+    bool left_enum = vala_is_enum(left.type), right_enum = vala_is_enum(right.type);
+    if (left_enum || right_enum) {
+        VType enumeration = left_enum ? left.type : right.type;
         bool flags = enumeration.enum_kind == 2 && (op == '&' || op == '|' || op == '^');
-        if (!vala_types_equal(left.type, right.type) ||
-            !(flags || equality || op == '<' || op == '>' || op == V_LE || op == V_GE))
+        bool comparison = equality || op == '<' || op == '>' || op == V_LE || op == V_GE;
+        bool same_type = vala_types_equal(left.type, right.type);
+        bool integer_left = left_enum ? left.type.enum_kind <= 2 :
+                            vala_is_numeric(left.type) && !vala_flags(left.type);
+        bool integer_right = right_enum ? right.type.enum_kind <= 2 :
+                             vala_is_numeric(right.type) && !vala_flags(right.type);
+        if (!(comparison && (same_type || (integer_left && integer_right))) && !(flags && same_type))
             cf_die(vala_line(p), "Vala: operator requires compatible enum operands");
-        left.type = right.type = vala_enum_integer(enumeration);
+        if (left_enum) left.type = vala_enum_integer(left.type);
+        if (right_enum) right.type = vala_enum_integer(right.type);
         VExpr result = binary(p, op, left, right);
         if (flags) result.type = enumeration;
         return result;

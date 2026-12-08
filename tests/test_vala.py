@@ -3385,7 +3385,9 @@ def test_enum_gtypes(directory, hosted):
             direction.direction = integer_direction;
             direction.access = Demo.AccessBits.READ | Demo.AccessBits.WRITE;
             uint64 integer_access = direction.access;
-            if (integer_access != 3) return 3;
+            if (integer_access != 3 || integer_direction != Demo.CompassPoint.NEXT ||
+                4294967296L <= Demo.CompassPoint.NEXT || Demo.CompassPoint.NEXT <= Demo.AccessBits.READ)
+                return 3;
             print ("%s %s %s %s %d\n", typeof (Demo.CompassPoint).name (), typeof (Demo.AccessBits).name (),
                    typeof (Demo.Renamed).name (), typeof (Demo.Untyped).name (),
                    (int) direction.check (direction.direction));
