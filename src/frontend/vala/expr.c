@@ -500,6 +500,38 @@ static bool scalar_to_string(VParser *p, VExpr receiver, CfStr name, VExpr *resu
     return true;
 }
 
+static VExpr numeric_choice(VParser *p, VExpr a, VExpr b, VExpr when_true, VExpr when_false, bool greater) {
+    VType type = a.type;
+    bool uns = ty_is_unsigned(vala_abi_type(type));
+    uint8_t comparison = greater ? (uns ? CC_HI : CC_GT) : (uns ? CC_LO : CC_LT);
+    uint8_t flags = vala_flags(type);
+    VExpr test = compare(p, a.wire, b.wire, comparison, flags);
+    if (!flags) {
+        uint16_t wire = vala_node(p, OP_MUX, FLAG_PURE, 0, when_true.wire, when_false.wire, test.wire, 0);
+        return vala_value(type, wire);
+    }
+    VExpr value = {.type = type, .place = V_SLOT, .wire = vala_slot(p, type)};
+    vala_assign(p, value, when_false, true);
+    uint32_t done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, test.wire, done);
+    vala_assign(p, value, when_true, true);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    return vala_rvalue(p, value);
+}
+
+static VExpr numeric_ordering(VParser *p, VType type, VExpr receiver, CfStr name) {
+    bool clamp = receiver.wire != V_NONE;
+    if (clamp) receiver = vala_rvalue(p, receiver);
+    VExpr args[MAX_CALL_ARGS];
+    if (arguments(p, args, 0) != 2)
+        cf_die(vala_line(p), "Vala: '%.*s' expects two arguments", CF_STR_FMT(name));
+    VExpr a = vala_convert(p, args[0], type, false);
+    VExpr b = vala_convert(p, args[1], type, false);
+    if (!clamp) return numeric_choice(p, a, b, a, b, cf_str_eq(name, CF_STR_LIT("max")));
+    VExpr bounded = numeric_choice(p, receiver, a, a, receiver, false);
+    return numeric_choice(p, receiver, b, b, bounded, true);
+}
+
 static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     CfStr name = vala_name(p);
     VExpr property;
@@ -529,6 +561,8 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         }
     }
     if (!arrow && vala_kind(p) == '(') {
+        if (vala_is_numeric(receiver.type) && cf_str_eq(name, CF_STR_LIT("clamp")))
+            return numeric_ordering(p, receiver.type, receiver, name);
         VExpr text;
         if (scalar_to_string(p, receiver, name, &text)) return text;
         const VBinding *binding = vala_method_binding(receiver.type, name);
@@ -1190,6 +1224,11 @@ static VExpr builtin_name(VParser *p, CfStr first) {
             return assertion(p, token, false, true);
 
         VExpr builtin;
+        if (prefix.len && (cf_str_eq(part, CF_STR_LIT("min")) || cf_str_eq(part, CF_STR_LIT("max")))) {
+            VType type = VT(vala_builtin_type(previous, vala_parent_namespace(prefix)));
+            if (vala_is_numeric(type))
+                return numeric_ordering(p, type, vala_value(VT(TY_VOID), V_NONE), part);
+        }
         if (prefix.len && integer_parsing(p, prefix, previous, part, &builtin)) return builtin;
         if (stdio_call(p, name, &builtin)) return builtin;
         const VBinding *binding = vala_binding(cf_str(name, length), vala_is_imported(p, CF_STR_LIT("Posix")));

@@ -4818,6 +4818,28 @@ def test_array_references(directory, hosted):
     assert rejected.returncode and "ref/out argument does not match" in rejected.stderr, rejected.stderr
 
 
+def test_numeric_ordering(directory, hosted):
+    source = fixture(directory, "numeric_ordering.vala", """
+        int main () {
+            if (int.min (42, -17) != -17 || int64.max (int64.MIN, -4200000000L) != -4200000000L)
+                return 1;
+            if (uint64.max (uint64.MAX, 42) != uint64.MAX || uint.min (uint.MAX, 1U) != 1U)
+                return 2;
+            if (double.max (-1.25, 0.0) != 0.0 || double.min (1.25, -2.0) != -2.0)
+                return 3;
+            int value = 99;
+            if (value.clamp (-5, 42) != 42 || (-99).clamp (-5, 42) != -5 ||
+                (4).clamp (-5, 42) != 4) return 4;
+            return 42;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "numeric_ordering"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_scalar_strings(directory, hosted):
     source = fixture(directory, "scalar_strings.vala", """
         int main () {
@@ -5110,6 +5132,7 @@ def main():
         test_native_strv_properties(directory, hosted)
         test_owned_array_arguments(directory, hosted)
         test_array_references(directory, hosted)
+        test_numeric_ordering(directory, hosted)
         test_scalar_strings(directory, hosted)
         test_string_trim(directory, hosted)
         test_integer_parsing(directory, hosted)
