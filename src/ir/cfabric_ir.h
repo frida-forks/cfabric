@@ -22,7 +22,7 @@
 #define MAX_NODES         65534     /* 64K-2 netlist nodes (u16 before WIRE_NONE) */
 #define MAX_VERILOG_BLOCKS 4096
 #define MAX_CORES         8192       /* Up to 8192 compiled functions (IP Cores) */
-#define MAX_LABELS        ((int)UINT16_MAX + 1) /* Label IDs fit GlobalInit.sym_id */
+#define MAX_LABELS        131072    /* Label IDs are translation-unit-wide across object batches */
 #define MAX_FIXUPS        16384     /* Forward branch/call patch entries */
 #define MAX_LOCALS        512       /* Up to 512 scalar variables per function */
 #define PNR_WORDS         ((MAX_LOCALS + 63) / 64)  /* 64-bit words per Flip-Flop
@@ -657,7 +657,7 @@ typedef struct {
     uint32_t data_off;
     uint8_t  mem_kind;
     uint8_t  sym_kind;
-    uint16_t sym_id;
+    uint32_t sym_id;
     int64_t  val;
 } GlobalInit;
 

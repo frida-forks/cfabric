@@ -7041,6 +7041,22 @@ def test_large_object(directory, hosted):
     expect(run(executable), code=42)
 
 
+def test_large_label_space(directory, hosted):
+    if not hosted:
+        return
+    branch = "if (value < 0) {} else {}\n" * 230
+    functions = "\n".join(f"public int filler_{i} (int value) {{ {branch} return value; }}"
+                          for i in range(150))
+    source = fixture(directory, "many_labels.vala", functions + """
+        int main () { return filler_149 (42); }
+    """)
+    obj = directory / "many_labels.o"
+    executable = directory / "many_labels"
+    expect(run(CFABRIC, "--profile=posix", "--grow-buffers", "-c", "-o", obj, source))
+    expect(run("cc", "-o", executable, obj))
+    expect(run(executable), code=42)
+
+
 def test_substring(directory, hosted):
     source = fixture(directory, "substring.vala", """
         int main () {
@@ -7732,6 +7748,7 @@ def main():
         test_data_views(directory, hosted)
         test_glib_constants(directory)
         test_large_object(directory, hosted)
+        test_large_label_space(directory, hosted)
         test_substring(directory, hosted)
         test_string_search(directory, hosted)
         test_joinv(directory, hosted)

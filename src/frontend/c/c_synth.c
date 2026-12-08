@@ -8681,7 +8681,7 @@ static bool parse_static_address(GlobalInit *init, CType *type, bool addressed, 
         CType object = {0};
         if (peek_kind() == TOK_LAND) {
             init->sym_kind = INIT_LABEL;
-            init->sym_id = (uint16_t)parse_label_address();
+            init->sym_id = parse_label_address();
             *type = addr_of_type(make_type(TY_VOID));
         } else if (peek_kind() == TOK_STR) {
             init->sym_kind = INIT_STRING;

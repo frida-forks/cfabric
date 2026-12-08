@@ -7184,7 +7184,7 @@ static void pass_cfg_peephole(IPCore *core) {
     }
     /* Drop unreferenced labels so dead trampoline blocks are pruned below */
     uint8_t lbl_ref[MAX_LABELS];
-    memset(lbl_ref, 0, sizeof(lbl_ref));
+    memset(lbl_ref, 0, g_cf.label_count * sizeof(*lbl_ref));
     bool has_indirect_br = false;
     for (uint32_t i = start; i < end; i++) {
         const Node *n = &g_cf.nodes[i];
