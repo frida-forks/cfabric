@@ -143,7 +143,7 @@ static void print_usage(void) {
         "  <object> ...           Link native ARM64 objects and libraries into an executable\n"
         "  -M [-MT target]       Print C source and header dependencies as a make rule\n"
         "  -fPIC                  Enable the PIC macros for hosted output\n"
-        "  --grow-buffers         Allow heap growth for large sources/headers (default: static)\n"
+        "  --grow-buffers         Allow larger sources, headers, and label tables (default: static)\n"
         "  -o <path>              Output path (before source, or after it in an output mode)\n"
         "  -I <dir>               Add #include search directory\n"
         "  -D NAME[=VAL]          Define macro\n",

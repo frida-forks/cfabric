@@ -22,7 +22,8 @@
 #define MAX_NODES         65534     /* 64K-2 netlist nodes (u16 before WIRE_NONE) */
 #define MAX_VERILOG_BLOCKS 4096
 #define MAX_CORES         8192       /* Up to 8192 compiled functions (IP Cores) */
-#define MAX_LABELS        131072    /* Label IDs are translation-unit-wide across object batches */
+#define STATIC_LABELS     65536
+#define MAX_LABELS        (2 * STATIC_LABELS) /* Label IDs are shared across object batches */
 #define MAX_FIXUPS        16384     /* Forward branch/call patch entries */
 #define MAX_LOCALS        512       /* Up to 512 scalar variables per function */
 #define PNR_WORDS         ((MAX_LOCALS + 63) / 64)  /* 64-bit words per Flip-Flop
@@ -1104,8 +1105,14 @@ void     cf_link_reloc_get(uint32_t i, uint32_t *patch_off, char *name, size_t c
 void    *cf_resolve_extern_quiet(const char *name);
 int64_t  cf_now_ns(void);
 void     cf_die(int line, const char *fmt, ...) __attribute__((noreturn));
+static inline uint32_t cf_label_limit(void) {
+    return g_cf.allow_buffer_growth ? MAX_LABELS : STATIC_LABELS;
+}
+
 static inline uint32_t cf_new_label(int line) {
-    if (g_cf.label_count >= MAX_LABELS) cf_die(line, "label table overflow");
+    if (g_cf.label_count >= cf_label_limit())
+        cf_die(line, g_cf.allow_buffer_growth ? "label table overflow"
+                                             : "label table overflow (use --grow-buffers)");
     return g_cf.label_count++;
 }
 void     cf_add_include_dir(const char *dir);

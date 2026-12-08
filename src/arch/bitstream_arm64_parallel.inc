@@ -108,7 +108,7 @@ static bool arm_join_shards(ArmObjectShard *const *shards, unsigned count, bool 
             placed[i] |= shard->cores[i].offset != UINT32_MAX;
         if (source && shard->string_base != UINT32_MAX) {
             labels += shard->label_count - shard->label_base;
-            if (labels > MAX_LABELS || shard->string_bytes > INT32_MAX - strings) return false;
+            if (labels > cf_label_limit() || shard->string_bytes > INT32_MAX - strings) return false;
             strings += shard->string_bytes;
         }
     }

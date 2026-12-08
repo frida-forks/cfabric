@@ -6497,7 +6497,7 @@ static void pass_outline_cold_exits(IPCore *core) {
             }
         }
         if (!ok) continue;
-        if (g_cf.label_count >= MAX_LABELS) break;
+        if (g_cf.label_count >= cf_label_limit()) break;
 
         uint32_t cold_lbl = cf_new_label(0);
         c_br[n_cands]     = i;
@@ -6694,7 +6694,7 @@ static void pass_switch_tail_dup(IPCore *core) {
             int_lbl_old[n_int_old++] = (uint32_t)kn->imm;
         }
     }
-    if (g_cf.label_count + n_sites * (uint32_t)n_int_old + 4 >= MAX_LABELS) return;
+    if (g_cf.label_count + n_sites * (uint32_t)n_int_old + 4 >= cf_label_limit()) return;
 
     /* Rebuild core in s_inl_buf[], replacing each backedge OP_JMP with a cloned dispatch */
     uint32_t out_cnt = 0;
@@ -6845,7 +6845,7 @@ static bool pass_tail_accum_loop(uint32_t cid) {
         if (!matched) n_base++;
     }
 
-    if (n_sites == 0 || n_base == 0 || g_cf.label_count + 1 >= MAX_LABELS) return false;
+    if (n_sites == 0 || n_base == 0 || g_cf.label_count + 1 >= cf_label_limit()) return false;
     if (g_cf.node_count + (end - start) * 2 + 48 >= MAX_NODES) return false;
 
     /* Check if the function has a rotatable single-entry base-case guard:

@@ -1366,7 +1366,7 @@ static bool lower_verified(const CfCheckedFunction *fn, const CfCheckedScratch *
         }
     }
     if (g_cf.core_count >= MAX_CORES || slots > MAX_LOCALS ||
-        labels > MAX_LABELS - g_cf.label_count || nodes > MAX_NODES - g_cf.node_count ||
+        labels > cf_label_limit() - g_cf.label_count || nodes > MAX_NODES - g_cf.node_count ||
         ((g_cf.cli_flags & CLI_VERILOG) && rtl_blocks > MAX_VERILOG_BLOCKS))
         return reject(error, (CfCheckedSpan){0}, "checked function exceeds netlist capacity", (CfStr){0});
 

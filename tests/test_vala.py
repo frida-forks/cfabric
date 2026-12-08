@@ -7052,6 +7052,9 @@ def test_large_label_space(directory, hosted):
     """)
     obj = directory / "many_labels.o"
     executable = directory / "many_labels"
+    env = {**os.environ, "CF_GROW_BUFFERS": "0"}
+    limited = run(CFABRIC, "--profile=posix", "-c", "-o", obj, source, env=env)
+    assert limited.returncode == 1 and "label table overflow (use --grow-buffers)" in limited.stderr, limited
     expect(run(CFABRIC, "--profile=posix", "--grow-buffers", "-c", "-o", obj, source))
     expect(run("cc", "-o", executable, obj))
     expect(run(executable), code=42)

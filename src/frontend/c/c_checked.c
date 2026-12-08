@@ -586,7 +586,7 @@ static void prepare_slice_runtime(CheckedC *c) {
         if (slice_libc_name(g_cf.cores[core].name))
             cf_die(0, "cannot redefine '%s' in a checked C slice unit", g_cf.cores[core].name);
     if (g_cf.core_count == MAX_CORES || g_cf.extern_count > MAX_EXTERNS - 3 ||
-        g_cf.node_count > MAX_NODES - 19 || g_cf.label_count == MAX_LABELS)
+        g_cf.node_count > MAX_NODES - 19 || g_cf.label_count >= cf_label_limit())
         cf_die(0, "--checked C slice runtime exceeds netlist capacity");
 
     CType pointer = {.base = TY_VOID, .ptr_depth = 1}, size = {.base = TY_U64};
