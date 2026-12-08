@@ -6860,6 +6860,25 @@ def test_constant_arrays(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_nullable_indices(directory, hosted):
+    source = fixture(directory, "nullable_indices.vala", """
+        int main () {
+            int? index = 1;
+            var list = new GenericArray<int> ();
+            list.add (0);
+            list.add (22);
+            int[,] matrix = {{0, 0}, {0, 20}};
+            return list[index] + matrix[index, index];
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "nullable_indices"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_multidimensional_arrays(directory, hosted):
     source = fixture(directory, "multidimensional.vala", """
         int[,] replace (int[,] input, ref int[,] changed, out int[,] output) {
@@ -7219,6 +7238,7 @@ def main():
         test_conditional_arrays(directory, hosted)
         test_constant_arrays(directory, hosted)
         test_multidimensional_arrays(directory, hosted)
+        test_nullable_indices(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"

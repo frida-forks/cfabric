@@ -568,9 +568,13 @@ static VExpr indexed(VParser *p, VExpr value) {
     p->temporaries = retained.parent;
     VExpr item;
     if (vala_collection_index(p, value, index, temporary, &item)) return item;
-    for (unsigned i = 0; i < dimensions; i++)
+    for (unsigned i = 0; i < dimensions; i++) {
+        if (indices[i].type.boxed_value)
+            indices[i] = vala_convert(p, indices[i], vala_box_contents(indices[i].type), false);
         if (!vala_is_numeric(indices[i].type) || vala_flags(indices[i].type))
             cf_die(vala_line(p), "Vala: array index must be an integer");
+    }
+    index = indices[0];
     VType element = value.type;
     if (element.array) element.array = false;
     else if (element.stars) element.stars--;

@@ -776,6 +776,8 @@ bool vala_collection_index(VParser *p, VExpr receiver, VExpr index, bool tempora
         return true;
     }
     if (record->collection != V_COLLECTION_ARRAY) return false;
+    if (index.type.boxed_value)
+        index = vala_convert(p, index, vala_box_contents(index.type), false);
     if (!vala_is_numeric(index.type) || vala_flags(index.type))
         cf_die(vala_line(p), "Vala: collection index must be an integer");
     receiver = vala_rvalue(p, receiver);
