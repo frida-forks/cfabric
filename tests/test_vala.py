@@ -1118,6 +1118,29 @@ int main () {
 }
 """
 
+GLIB_GENERIC_SET = r"""
+class SetItem : GLib.Object {
+    public static int released;
+    ~SetItem () { released++; }
+}
+int main () {
+    var names = new GLib.GenericSet<string> (GLib.str_hash, GLib.str_equal, null);
+    if (!names.add ("first") || names.add ("first") || !names.contains ("first") || names.length != 1)
+        return 1;
+    if (!names.remove ("first") || names.length != 0)
+        return 2;
+    var objects = new GLib.GenericSet<SetItem> (GLib.direct_hash, GLib.direct_equal);
+    {
+        var item = new SetItem ();
+        objects.add (item);
+        if (!objects.contains (item) || SetItem.released != 0)
+            return 3;
+    }
+    objects.remove_all ();
+    return SetItem.released == 1 && objects.length == 0 ? 42 : 4;
+}
+"""
+
 GLIB_COMPACT_COLLECTIONS = r"""
 int main () {
     var array = new GLib.GenericArray<GLib.Source?> ();
@@ -5328,6 +5351,12 @@ def main():
             sequences = fixture(directory, "sequences.vala", GLIB_SEQUENCES)
             expect(run(CFABRIC, sequences, env=env), "left right 5 1 queued\n")
             object_collections = fixture(directory, "object_collections.vala", GLIB_OBJECT_COLLECTIONS)
+            generic_set = fixture(directory, "generic_set.vala", GLIB_GENERIC_SET)
+            expect(run(CFABRIC, generic_set), code=42)
+            if hosted:
+                executable = directory / "generic_set"
+                expect(run(CFABRIC, "--pkg", "gobject-2.0", "-o", executable, generic_set))
+                expect(run(executable), code=42)
             compact_collections = fixture(directory, "compact_collections.vala", GLIB_COMPACT_COLLECTIONS)
             expect(run(CFABRIC, "--pkg", "glib-2.0", compact_collections), code=42)
             if hosted:

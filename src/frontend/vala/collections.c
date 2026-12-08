@@ -28,7 +28,8 @@ int vala_collection_type(VParser *p, CfStr space, CfStr name) {
     if (gee ? !cf_pkg_config_has(g_cf.packages, "gee-0.8") :
         ((space.len && !cf_str_eq(space, CF_STR_LIT("GLib"))) || !vala_has_glib())) return -1;
     static const char *names[] = {
-        [V_COLLECTION_HASH] = "HashTable", [V_COLLECTION_LIST] = "List", [V_COLLECTION_SLIST] = "SList",
+        [V_COLLECTION_HASH] = "HashTable", [V_COLLECTION_SET] = "GenericSet",
+        [V_COLLECTION_LIST] = "List", [V_COLLECTION_SLIST] = "SList",
         [V_COLLECTION_QUEUE] = "Queue", [V_COLLECTION_ARRAY] = "GenericArray",
         [V_COLLECTION_GEE_LIST] = "ArrayList", [V_COLLECTION_GEE_MAP] = "HashMap",
     };
@@ -47,6 +48,7 @@ int vala_collection_type(VParser *p, CfStr space, CfStr name) {
     }
     VType value = vala_type(p, true);
     vala_expect(p, '>', "'>' after collection type arguments");
+    if (kind == V_COLLECTION_SET) key = value;
     if ((map && !supported_element(p, key, gee)) || !supported_element(p, value, gee))
         cf_die(vala_line(p), "Vala: collection element type must fit in a pointer and support copying");
     VUnit *u = p->unit;
@@ -63,7 +65,7 @@ int vala_collection_type(VParser *p, CfStr space, CfStr name) {
         .is_class = true, .compact = !gee, .foreign = true, .defined = true,
         .parent = V_NO_RECORD, .release_core = -1,
     };
-    if (kind == V_COLLECTION_HASH) {
+    if (kind == V_COLLECTION_HASH || kind == V_COLLECTION_SET) {
         u->records[id].ref_function = CF_STR_LIT("g_hash_table_ref");
         u->records[id].unref_function = CF_STR_LIT("g_hash_table_unref");
     } else if (kind == V_COLLECTION_ARRAY) {
@@ -272,7 +274,8 @@ static VExpr gee_construct(VParser *p, VType type, const VRecord *record) {
 
 VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args, uint8_t count) {
     const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
-    if (record->collection != V_COLLECTION_HASH) {
+    bool set = record->collection == V_COLLECTION_SET;
+    if (record->collection != V_COLLECTION_HASH && !set) {
         bool sized_array = record->collection == V_COLLECTION_ARRAY && count == 1;
         if (name.len || (count && !sized_array))
             cf_die(vala_line(p), "Vala: wrong collection constructor arguments");
@@ -294,13 +297,16 @@ VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args,
         result.owned_reference = true;
         return result;
     }
-    if (name.len || count != 2)
-        cf_die(vala_line(p), "Vala: HashTable expects two callback arguments");
+    bool default_destroy = set && count == 3 && args[2].type.base == V_NULL && args[2].argument_mode == V_IN;
+    if (name.len || (count != 2 && !default_destroy))
+        cf_die(vala_line(p), "Vala: %.*s expects two callback arguments", CF_STR_FMT(record->name));
     static const VBinding create = {
-        "HashTable", "g_hash_table_new_full", PTR, {PTR, PTR, PTR, PTR}, 4, false, V_BIND_GLIB,
+        "g_hash_table_new_full", "g_hash_table_new_full", PTR, {PTR, PTR, PTR, PTR}, 4, false, V_BIND_GLIB,
     };
-    VExpr params[] = {args[0], args[1], destroy_callback(p, record->key_type),
-                      destroy_callback(p, record->element_type)};
+    VExpr destroy_key = destroy_callback(p, record->key_type);
+    VExpr destroy_value = set ? vala_value(VP(TY_VOID), vala_int(p, 0)) :
+                                destroy_callback(p, record->element_type);
+    VExpr params[] = {args[0], args[1], destroy_key, destroy_value};
     VExpr value = vala_call_binding(p, &create, params, 4);
     value.type = type;
     value.owned_reference = true;
@@ -432,10 +438,17 @@ const VHashMethod *vala_hash_method(CfStr name) {
 }
 
 static VExpr hash_method(VParser *p, VExpr receiver, CfStr name, VExpr *args, uint8_t count, bool temporary) {
-    const VHashMethod *method = vala_hash_method(name);
-    if (!method) cf_die(vala_line(p), "Vala: unknown HashTable method '%.*s'", CF_STR_FMT(name));
-    if (count != method->count) cf_die(vala_line(p), "Vala: wrong number of HashTable arguments");
     const VRecord *record = &p->unit->records[receiver.type.base - TY_STRUCT_BASE];
+    const VHashMethod *method = vala_hash_method(name);
+    if (record->collection == V_COLLECTION_SET) {
+        static const VHashMethod add = {"add", "g_hash_table_add", 1, true, TY_BOOL, V_HASH_MUTATE};
+        if (cf_str_eq(name, CF_STR_LIT("add"))) method = &add;
+        else if (method && (method->effect == V_HASH_LOOKUP || method->count > 1)) method = NULL;
+    }
+    if (!method)
+        cf_die(vala_line(p), "Vala: unknown %.*s method '%.*s'", CF_STR_FMT(record->name), CF_STR_FMT(name));
+    if (count != method->count)
+        cf_die(vala_line(p), "Vala: wrong number of %.*s arguments", CF_STR_FMT(record->name));
     bool lookup = method->effect == V_HASH_LOOKUP;
     VType result_type = lookup ? VP(TY_VOID) : VT(method->result == TY_BOOL ? TY_I32 : method->result);
     VBinding binding = {
@@ -445,7 +458,7 @@ static VExpr hash_method(VParser *p, VExpr receiver, CfStr name, VExpr *args, ui
     VExpr params[] = {vala_value(VP(TY_VOID), receiver.wire), {0}, {0}};
     for (uint8_t i = 0; i < count; i++) {
         if (args[i].argument_mode != V_IN)
-            cf_die(vala_line(p), "Vala: HashTable expects value arguments");
+            cf_die(vala_line(p), "Vala: hash collection methods expect value arguments");
         params[i + 1] = element_argument(p, i ? record->element_type : record->key_type, &args[i], method->store);
     }
     VExpr result = vala_call_binding(p, &binding, params, count + 1);
@@ -510,7 +523,12 @@ bool vala_collection_property(VParser *p, VExpr receiver, CfStr name, VExpr *res
         *result = gee_method(p, receiver, name, NULL, 0);
         return true;
     }
-    if (!cf_str_eq(name, CF_STR_LIT("length")) || collection != V_COLLECTION_ARRAY) return false;
+    if (!cf_str_eq(name, CF_STR_LIT("length"))) return false;
+    if (collection == V_COLLECTION_SET) {
+        *result = hash_method(p, vala_rvalue(p, receiver), CF_STR_LIT("size"), NULL, 0, false);
+        return true;
+    }
+    if (collection != V_COLLECTION_ARRAY) return false;
     VExpr length = {.type = VT(TY_U32), .place = V_MEMORY, .offset = (int32_t)cf_ptr_size(),
                     .wire = vala_rvalue(p, receiver).wire};
     *result = vala_rvalue(p, length);
@@ -702,7 +720,7 @@ static VExpr sequence_method(VParser *p, VExpr storage, VExpr receiver, CfStr na
 
 VExpr vala_collection_method(VParser *p, VExpr storage, VExpr receiver, CfStr name, VExpr *args, uint8_t count) {
     enum VCollection collection = p->unit->records[receiver.type.base - TY_STRUCT_BASE].collection;
-    if (collection == V_COLLECTION_HASH)
+    if (collection == V_COLLECTION_HASH || collection == V_COLLECTION_SET)
         return hash_method(p, receiver, name, args, count, storage.owned_reference);
     if (collection >= V_COLLECTION_GEE_LIST) return gee_method(p, receiver, name, args, count);
     return sequence_method(p, storage, receiver, name, args, count);
