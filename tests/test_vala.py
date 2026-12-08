@@ -1871,6 +1871,75 @@ def test_source_semantics(directory, hosted):
             assert run(*reference, private_child, private_base).returncode != 0
 
 
+def test_array_membership(directory, hosted):
+    source = fixture(directory, "array_membership.vala", """
+        int calls = 0;
+        int needle () { calls++; return 42; }
+        int[] values () { calls *= 2; return {1, 23, 42}; }
+        struct Entry {
+            public int id;
+            public string label;
+            public Entry (int id, string label) { this.id = id; this.label = label; }
+        }
+        int main () {
+            string?[] letters = {"a", null, "last"};
+            string word = "%s".printf ("last");
+            if (!(null in letters) || !(word in letters) || "other" in letters) return 1;
+            int[] empty = {};
+            if (42 in empty || !(needle () in values ()) || calls != 2) return 2;
+            int? number = null;
+            int[] plain = {1, 23, 42};
+            if (number in plain) return 3;
+            number = 42;
+            if (!(number in plain)) return 4;
+            int[,] matrix = {{1, 2}, {3, 42}};
+            if (!(2 | 40 in matrix) || 7 in matrix) return 5;
+            Entry[] entries = {Entry (1, "yes"), Entry (2, "no"), Entry (2, "yes")};
+            if (!(Entry (2, "yes") in entries) || Entry (3, "yes") in entries) return 6;
+            return 42;
+        }
+    """)
+    for profile in ("gobject", "posix"):
+        expect(run(CFABRIC, f"--profile={profile}", source), code=42)
+    if hosted:
+        executable = directory / "array_membership"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+    invalid = run(CFABRIC, "--lang=vala", "-e", "bool invalid () { return 1 in 2; }")
+    expect(invalid, code=1)
+    assert "array membership requires a value and an array" in invalid.stderr
+
+
+def test_native_enum_constants(directory, hosted):
+    fixture(directory, "plain-enum.h", """
+        enum { AUDIT_MODE_FIRST = -7, AUDIT_CUSTOM = 42, AUDIT_BITS_HIGH = (1u << 31) };
+    """)
+    fixture(directory, "plain-enum.vapi", """
+        [CCode (cheader_filename = "plain-enum.h", lower_case_cprefix = "audit_")]
+        namespace PlainEnum {
+            [CCode (has_type_id = false)]
+            public enum Mode { FIRST, [CCode (cname = "AUDIT_CUSTOM")] OTHER }
+            [Flags]
+            public enum Bits { HIGH }
+        }
+    """)
+    source = fixture(directory, "native_enum_constants.vala", """
+        const int ANSWER = (int) PlainEnum.Mode.OTHER;
+        int main () {
+            if ((int) PlainEnum.Mode.FIRST != -7) return 1;
+            if ((uint) PlainEnum.Bits.HIGH != 0x80000000u) return 2;
+            return ANSWER;
+        }
+    """)
+    command = (CFABRIC, "--profile=posix", "--pkg", "plain-enum",
+               "--vapidir", directory, "-I", directory)
+    expect(run(*command, source), code=42)
+    if hosted:
+        executable = directory / "native_enum_constants"
+        expect(run(*command, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_regex_literals(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not pkg_config or not shutil.which("valac") or run(pkg_config, "--exists", "glib-2.0").returncode:
@@ -4688,6 +4757,8 @@ def main():
         hosted = platform.machine() in ("arm64", "aarch64")
         test_source_semantics(directory, hosted)
         test_regex_literals(directory, hosted)
+        test_array_membership(directory, hosted)
+        test_native_enum_constants(directory, hosted)
         test_posix_bindings(directory, hosted)
         test_namespace_fields(directory, hosted)
         test_main_blocks(directory, hosted)

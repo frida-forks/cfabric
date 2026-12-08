@@ -85,12 +85,10 @@ void vala_evaluate_constant(VParser *p, VConstantDecl *decl) {
 
 static VExpr native_enum_value(VParser *p, VConstantDecl *decl) {
     const VRecord *record = &p->unit->records[decl->record];
-    CfStr prefix = cf_str_eq(decl->name, decl->native_enum) ? record->cprefix : (CfStr){0};
     char name[CF_IDENT_SIZE];
-    int size = snprintf(name, sizeof(name), "%.*s%.*s", CF_STR_FMT(prefix), CF_STR_FMT(decl->native_enum));
-    if (size < 0 || (size_t)size >= sizeof(name)) cf_die(vala_line(p), "Vala: native enum name too long");
-    if (record->no_type_id && record->c_header.len && !record->type_function) {
-        decl->value.bits = vala_native_constant(p, record->c_header, cf_str(name, (size_t)size));
+    vala_enum_member_name(p, name, record, decl);
+    if (!record->type_function && record->c_header.len && !record->error_type) {
+        decl->value.bits = vala_native_constant(p, record->c_header, cf_str_cstr(name));
         decl->native_enum = (CfStr){0};
         return vala_constant(p, decl->value);
     }
@@ -112,7 +110,7 @@ static VExpr native_enum_value(VParser *p, VConstantDecl *decl) {
         .symbol = record->enum_kind == 2 ? "g_flags_get_value_by_name" : "g_enum_get_value_by_name",
         .result = VP(TY_VOID), .params = {VP(TY_VOID), VT(V_STRING)}, .count = 2};
     uint16_t literal = vala_node(p, OP_STR_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE,
-                                 cf_store_literal(name, (size_t)size + 1));
+                                 cf_store_literal(name, strlen(name) + 1));
     VExpr args[] = {klass, vala_value(VT(V_STRING), literal)};
     VExpr value = vala_call_binding(p, &lookup, args, 2);
     vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_NE,

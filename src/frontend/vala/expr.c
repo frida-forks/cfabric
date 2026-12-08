@@ -1429,6 +1429,80 @@ static VExpr binary(VParser *p, int op, VExpr left, VExpr right) {
     return vala_convert(p, vala_value(VT(TY_I64), wire), type, true);
 }
 
+static uint16_t membership_equal(VParser *p, VExpr needle, VExpr item) {
+    needle = vala_rvalue(p, needle);
+    item = vala_rvalue(p, item);
+    if (item.type.array) return compare(p, needle.wire, item.wire, CC_EQ, 0).wire;
+    VType type = vala_box_contents(item.type);
+    if (!vala_is_struct(p, type)) {
+        if (needle.type.base == V_NULL && vala_is_pointer(item.type))
+            needle = vala_convert(p, needle, item.type, false);
+        return vala_equal(p, needle, item);
+    }
+
+    VExpr equal = {.type = VT(TY_BOOL), .place = V_SLOT, .wire = vala_slot(p, VT(TY_BOOL))};
+    VExpr same = compare(p, needle.wire, item.wire, CC_EQ, 0);
+    if (needle.type.base == V_NULL && item.type.boxed_value) return same.wire;
+    if (!vala_types_equal(vala_box_contents(needle.type), type))
+        cf_die(vala_line(p), "Vala: incompatible array membership operands");
+    uint32_t done = cf_new_label(vala_line(p));
+    vala_assign(p, equal, same, true);
+    vala_branch(p, OP_BRNZ, same.wire, done);
+    if (needle.type.boxed_value) vala_branch(p, OP_BRZ, needle.wire, done);
+    if (item.type.boxed_value) vala_branch(p, OP_BRZ, item.wire, done);
+    const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        const VField *field = &p->unit->fields[record->first_field + i];
+        if (!field->storage || field->static_member || field->class_member) continue;
+        VExpr a = vala_field_place(field, needle.wire);
+        VExpr b = vala_field_place(field, item.wire);
+        vala_branch(p, OP_BRZ, membership_equal(p, a, b), done);
+    }
+    vala_assign(p, equal, vala_value(VT(TY_BOOL), vala_int(p, 1)), false);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    return vala_rvalue(p, equal).wire;
+}
+
+static VExpr array_membership(VParser *p, VExpr needle, VExpr array) {
+    if (!array.type.array || needle.type.array)
+        cf_die(vala_line(p), "Vala: array membership requires a value and an array");
+    array = vala_rvalue(p, array);
+    VType integer = VT(TY_I32), pointer = VP(TY_VOID);
+    VExpr index = {.type = integer, .place = V_SLOT, .wire = vala_slot(p, integer)};
+    VExpr count = {.type = integer, .place = V_SLOT, .wire = vala_slot(p, integer)};
+    VExpr data = {.type = pointer, .place = V_SLOT, .wire = vala_slot(p, pointer)};
+    VExpr found = {.type = VT(TY_BOOL), .place = V_SLOT, .wire = vala_slot(p, VT(TY_BOOL))};
+    VExpr saved = {.type = needle.type, .place = V_SLOT, .wire = vala_slot(p, needle.type)};
+    vala_assign(p, index, vala_value(integer, vala_int(p, 0)), true);
+    vala_assign(p, count, vala_value(integer, vala_array_count(p, array)), true);
+    vala_assign(p, data, vala_value(pointer, array.wire), true);
+    vala_assign(p, found, vala_value(VT(TY_BOOL), vala_int(p, 0)), true);
+    /* The original value keeps ownership while the search borrows the snapshot. */
+    vala_node(p, OP_FFLOP_WR, vala_flags(needle.type), 0, needle.wire, V_NONE, V_NONE, saved.wire);
+    if (vala_delegate_has_target(p, needle.type)) {
+        saved.length = vala_slot(p, pointer);
+        uint16_t target = needle.length == V_NONE ? vala_int(p, 0) : needle.length;
+        vala_node(p, OP_FFLOP_WR, 0, 0, target, V_NONE, V_NONE, saved.length);
+    }
+
+    uint32_t loop = cf_new_label(vala_line(p)), done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, array.wire, done);
+    vala_branch(p, OP_LABEL, V_NONE, loop);
+    uint16_t cursor = vala_rvalue(p, index).wire;
+    vala_branch(p, OP_BRNZ, compare(p, cursor, vala_rvalue(p, count).wire, CC_GE, 0).wire, done);
+    VExpr elements = vala_value(array.type, vala_rvalue(p, data).wire);
+    uint16_t match = membership_equal(p, saved, vala_array_item(p, elements, cursor));
+    vala_assign(p, found, vala_value(VT(TY_BOOL), match), false);
+    vala_branch(p, OP_BRNZ, match, done);
+    cursor = vala_rvalue(p, index).wire;
+    vala_assign(p, index, vala_value(integer, vala_op(p, OP_ADD, cursor, vala_int(p, 1))), false);
+    vala_branch(p, OP_JMP, V_NONE, loop);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    vala_discard(p, array);
+    vala_discard(p, needle);
+    return vala_rvalue(p, found);
+}
+
 static VExpr update(VParser *p, VExpr target, bool decrement, bool post) {
     VExpr old = vala_rvalue(p, target);
     if (old.type.boxed_value) old = vala_convert(p, old, vala_box_contents(old.type), false);
@@ -1438,16 +1512,17 @@ static VExpr update(VParser *p, VExpr target, bool decrement, bool post) {
     return post ? old : vala_rvalue(p, target);
 }
 
-static const struct { uint8_t precedence; int compound; } operators[V_DOTS + 1] = {
+static const struct { uint8_t precedence; int compound; } operators[V_MEMBERSHIP + 1] = {
     ['='] = {1, 0}, [V_ADD_EQ] = {1, '+'}, [V_SUB_EQ] = {1, '-'},
     [V_MUL_EQ] = {1, '*'}, [V_DIV_EQ] = {1, '/'}, [V_MOD_EQ] = {1, '%'},
     [V_AND_EQ] = {1, '&'}, [V_OR_EQ] = {1, '|'}, [V_XOR_EQ] = {1, '^'},
     [V_SHL_EQ] = {1, V_SHL}, [V_SHR_EQ] = {1, V_SHR},
-    [V_OR] = {2, 0}, [V_AND] = {3, 0}, ['|'] = {4, 0}, ['^'] = {5, 0}, ['&'] = {6, 0},
-    [V_EQ] = {7, 0}, [V_NE] = {7, 0},
-    ['<'] = {8, 0}, ['>'] = {8, 0}, [V_LE] = {8, 0}, [V_GE] = {8, 0},
-    [V_SHL] = {9, 0}, [V_SHR] = {9, 0}, ['+'] = {10, 0}, ['-'] = {10, 0},
-    ['*'] = {11, 0}, ['/'] = {11, 0}, ['%'] = {11, 0},
+    [V_OR] = {2, 0}, [V_AND] = {3, 0}, [V_MEMBERSHIP] = {4, 0},
+    ['|'] = {5, 0}, ['^'] = {6, 0}, ['&'] = {7, 0},
+    [V_EQ] = {8, 0}, [V_NE] = {8, 0},
+    ['<'] = {9, 0}, ['>'] = {9, 0}, [V_LE] = {9, 0}, [V_GE] = {9, 0},
+    [V_SHL] = {10, 0}, [V_SHR] = {10, 0}, ['+'] = {11, 0}, ['-'] = {11, 0},
+    ['*'] = {12, 0}, ['/'] = {12, 0}, ['%'] = {12, 0},
 };
 
 static VExpr conditional(VParser *p, VExpr condition) {
@@ -1515,10 +1590,10 @@ static VExpr expression(VParser *p, int minimum) {
     uint32_t first = p->pos;
     VExpr left = unary(p);
     while (vala_kind(p) <= V_DOTS) {
-        int op = vala_kind(p);
+        int op = vala_at_word(p, CF_STR_LIT("in")) ? V_MEMBERSHIP : vala_kind(p);
         bool is = vala_at_word(p, CF_STR_LIT("is"));
         bool as = vala_at_word(p, CF_STR_LIT("as"));
-        if ((is || as) && minimum <= 10) {
+        if ((is || as) && minimum <= operators['<'].precedence + 2) {
             p->pos++;
             VType target = vala_type(p, true);
             if (is && vala_is_error(p, left.type) && vala_is_error(p, target)) {
@@ -1589,13 +1664,19 @@ static VExpr expression(VParser *p, int minimum) {
             vala_branch(p, OP_LABEL, V_NONE, end);
             left = vala_rvalue(p, slot);
         } else {
-            left = !p->constant_context && (vala_types_equal(left.type, VT(V_STRING)) || left.type.boxed_value) ?
-                   hold_reference(p, left) : vala_rvalue(p, left);
+            if (op == V_MEMBERSHIP) {
+                vala_require_runtime(p);
+                left = hold_reference(p, left);
+                if (vala_is_struct(p, left.type)) left = vala_own(p, left);
+            } else {
+                left = !p->constant_context && (vala_types_equal(left.type, VT(V_STRING)) || left.type.boxed_value) ?
+                       hold_reference(p, left) : vala_rvalue(p, left);
+            }
             VTemporary temporary;
             track_temporary(p, &temporary, &left);
             VExpr right = expression(p, priority + 1);
             p->temporaries = temporary.parent;
-            left = binary(p, op, left, right);
+            left = op == V_MEMBERSHIP ? array_membership(p, left, right) : binary(p, op, left, right);
         }
     }
     p->depth--;

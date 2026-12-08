@@ -71,7 +71,9 @@ it with `int[,] grid = {{1, 2}, {3, 4}}`. Use `grid[row, column]` to access
 an element and `grid.length[0]` or `grid.length[1]` to read a dimension.
 The dimension selector must be a constant. `foreach` traverses elements in
 row-major order. Each index must be in bounds for its dimension. Slicing and
-append are available for one-dimensional arrays.
+append are available for one-dimensional arrays. Use `value in array` to
+test whether any element equals a value. The search evaluates both operands
+once, scans in row-major order, and stops at the first match.
 
 Owning copies and moves carry every dimension, including when arrays contain
 managed elements or live in a field. Function parameters and results pass
@@ -388,7 +390,9 @@ Installed VAPIs supply supported native functions, opaque compact classes,
 GObject classes, constructors, interfaces, and signals with supported signatures.
 CFabric links native entry points directly. For example, Vala code can call
 `GLib.File.read` on an imported interface and catch its errors. Registered
-enum and flags members are resolved through GType at runtime.
+enum and flags members with a GType getter are resolved through it at
+runtime. For native enums and flags without a getter, CFabric reads member
+values from the binding's C headers on the native host.
 
 Source classes can implement imported interfaces such as `GLib.Initable` and
 override supported virtual methods declared by imported classes. CFabric

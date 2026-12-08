@@ -110,7 +110,13 @@ void vala_enum_member_name(VParser *p, char *name, const VRecord *record, const 
         if (used > capacity) cf_die(vala_line(p), "Vala: enum member name is too long");
         memcpy(name, record->enum_cprefix.ptr, used);
     } else {
-        used = enum_stem(p, name, capacity - 1, record);
+        if (record->binding_source && record->native_prefix.len) {
+            used = vala_native_words(p, name, 0, capacity - 1, record->native_prefix);
+            if (name[used - 1] != '_') name[used++] = '_';
+            used = vala_native_words(p, name, used, capacity - 1, record->name);
+        } else {
+            used = enum_stem(p, name, capacity - 1, record);
+        }
         for (size_t j = 0; j < used; j++) name[j] = (char)toupper((unsigned char)name[j]);
         name[used++] = '_';
     }
