@@ -342,8 +342,16 @@ VType vala_type(VParser *p, bool required) {
         }
         if (record < 0 && vala_kind(p) == '<') record = vala_collection_type(p, space, name);
         if (record >= 0) {
+            const VRecord *decl = &p->unit->records[record];
+            if (decl->binding_source && cf_str_eq(decl->space, CF_STR_LIT("GLib")) &&
+                cf_str_eq(decl->name, CF_STR_LIT("Thread"))) {
+                vala_expect(p, '<', "'<' after Thread");
+                if (!vala_types_equal(vala_type(p, true), VP(TY_VOID)))
+                    cf_die(vala_line(p), "Vala: Thread currently requires a void* result");
+                vala_expect(p, '>', "'>' after Thread result");
+            }
             base = (uint16_t)(TY_STRUCT_BASE + record);
-            enum_kind = p->unit->records[record].enum_kind;
+            enum_kind = decl->enum_kind;
         }
         else if (base == UINT16_MAX) {
             if (delegate < 0) delegate = find_delegate(p, space, name);

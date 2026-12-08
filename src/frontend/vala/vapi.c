@@ -23,6 +23,14 @@ bool vala_binding_package(const char *name) {
 }
 
 void vala_binding_record(VParser *p, VRecord *record, VAttributes attr) {
+    if (!record->cprefix.len && attr.lower_case_csuffix.len) {
+        char *prefix = record->native_method_prefix;
+        int n = snprintf(prefix, sizeof(record->native_method_prefix), "%.*s%.*s_",
+                         CF_STR_FMT(record->native_prefix), CF_STR_FMT(attr.lower_case_csuffix));
+        if (n < 0 || (size_t)n >= sizeof(record->native_method_prefix))
+            cf_die(vala_line(p), "Vala: native method prefix is too long");
+        record->cprefix = cf_str(prefix, (size_t)n);
+    }
     bool object = record->is_class && !record->compact &&
         (attr.type_id.len || cf_str_eq(attr.ref_function, CF_STR_LIT("g_object_ref")));
     bool compact = record->is_class && record->compact && !record->error_type;
@@ -201,6 +209,15 @@ void vala_prepare_bindings(bool posix) {
     }
 }
 
+static VBindingSource *binding_source(VUnit *unit, const char *path, bool project, bool posix) {
+    unit->sources = vala_grow(unit->sources, &unit->source_capacity,
+                              sizeof(*unit->sources), unit->source_count + 1);
+    VBindingSource *source = &unit->sources[unit->source_count++];
+    *source = (VBindingSource){.first = (uint32_t)unit->token_count, .path = path,
+                              .project = project, .posix = posix};
+    return source;
+}
+
 static void load_binding(VUnit *unit, const BindingPackage *package, bool posix) {
     const char *path = package->path;
     FILE *file = open_optional(path);
@@ -210,11 +227,8 @@ static void load_binding(VUnit *unit, const BindingPackage *package, bool posix)
         fclose(file);
         cf_die(0, "Vala: invalid binding size for '%s'", path);
     }
-    unit->sources = vala_grow(unit->sources, &unit->source_capacity,
-                              sizeof(*unit->sources), unit->source_count + 1);
-    VBindingSource *source = &unit->sources[unit->source_count++];
-    *source = (VBindingSource){.first = (uint32_t)unit->token_count, .path = path,
-                              .text = malloc((size_t)length + 1), .project = package->project, .posix = posix};
+    VBindingSource *source = binding_source(unit, path, package->project, posix);
+    source->text = malloc((size_t)length + 1);
     if (!source->text) {
         fclose(file);
         cf_die(0, "Vala: cannot allocate binding '%s'", path);
@@ -226,13 +240,32 @@ static void load_binding(VUnit *unit, const BindingPackage *package, bool posix)
     vala_lex(unit, source->text);
 }
 
+static void load_thread_binding(VUnit *unit) {
+    /* The native thread callback returns a pointer. CFabric currently
+     * supports the Thread<void*> specialization of the GLib binding. */
+    static const char text[] =
+        "namespace GLib {"
+        "  [CCode (scope = \"async\")] internal delegate void* CFabricThreadFunc ();"
+        "  [Compact] [CCode (ref_function = \"g_thread_ref\", unref_function = \"g_thread_unref\")]"
+        "  public class Thread {"
+        "    [CCode (cname = \"g_thread_new\")] public Thread (string? name, owned CFabricThreadFunc func);"
+        "  }"
+        "}";
+    VBindingSource *source = binding_source(unit, "glib-thread.vapi", false, false);
+    source->text = copy_text(text);
+    vala_lex(unit, source->text);
+}
+
 void vala_load_bindings(VUnit *unit) {
+    bool regex = false, thread = false;
     for (size_t i = 0; i < unit->token_count; i++) {
-        if (unit->tokens[i].kind != V_REGEX) continue;
-        if (vala_has_glib() && resolve_binding("glib-2.0", 0))
-            cf_pkg_config_resolve(g_cf.packages);
-        break;
+        VToken token = unit->tokens[i];
+        regex |= token.kind == V_REGEX;
+        thread |= vala_word(token, CF_STR_LIT("Thread")) && i + 1 < unit->token_count &&
+                  unit->tokens[i + 1].kind == '<';
     }
+    if (regex && vala_has_glib() && resolve_binding("glib-2.0", 0))
+        cf_pkg_config_resolve(g_cf.packages);
     for (size_t i = 0; i < unit->source_count; i++) free(unit->sources[i].text);
     unit->source_count = 0;
     bool posix = load_posix();
@@ -241,4 +274,5 @@ void vala_load_bindings(VUnit *unit) {
         bool is_posix = !strcmp(packages[i].name, "posix");
         if (!is_posix || posix) load_binding(unit, &packages[i], is_posix);
     }
+    if (thread && vala_has_glib()) load_thread_binding(unit);
 }

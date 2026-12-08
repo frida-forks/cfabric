@@ -102,7 +102,7 @@ typedef struct {
     uint16_t enclosing, allocator, error_core, enum_type_core;
     uint32_t declaration, members;
     const char *void_signal, *type_function;
-    char native_type_function[CF_IDENT_SIZE];
+    char native_type_function[CF_IDENT_SIZE], native_method_prefix[CF_IDENT_SIZE];
     char error_quark[CF_IDENT_SIZE];
     CfStr enum_cprefix;
     uint32_t type_cache, private_offset, private_size, private_member, parent_finalize, class_base_size;
@@ -200,7 +200,7 @@ typedef struct {
 } VDelegate;
 
 typedef struct {
-    CfStr cname, cprefix, lower_case_cprefix, type_id, quark_function;
+    CfStr cname, cprefix, lower_case_cprefix, lower_case_csuffix, type_id, quark_function;
     CfStr c_header, c_class, vfunc_name, finish_name;
     CfStr ref_function, unref_function, dup_function, free_function;
     CfStr array_length_type;

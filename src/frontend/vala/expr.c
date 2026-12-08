@@ -190,7 +190,13 @@ static VExpr signal_access(VParser *p, VExpr receiver, VNativeSignal signal) {
 }
 
 static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
-    if (p->unit->records[record_id].collection) {
+    const VRecord *record = &p->unit->records[record_id];
+    if (record->binding_source && cf_str_eq(record->name, CF_STR_LIT("Thread")) &&
+        cf_str_eq(record->space, CF_STR_LIT("GLib"))) {
+        g_cf.required_libraries |= CF_RUNTIME_GLIB;
+        if (!cf_link_active()) cf_load_runtime_libraries(CF_RUNTIME_GLIB, vala_line(p));
+    }
+    if (record->collection) {
         VExpr args[MAX_CALL_ARGS];
         uint8_t count = arguments(p, args, 0);
         return vala_collection_construct(p, VT(TY_STRUCT_BASE + record_id), name, args, count);
@@ -695,6 +701,93 @@ static VExpr assertion(VParser *p, VToken token, bool posix, bool unreachable) {
     return result;
 }
 
+static VExpr stdio_read_line(VParser *p, VExpr stream) {
+    VType pointer = VP(TY_VOID);
+    VType size = VT(cf_ptr_size() == 4 ? TY_U32 : TY_U64);
+    uint16_t buffer = vala_stack(p, cf_ptr_size(), cf_ptr_size());
+    uint16_t capacity = vala_stack(p, cf_ptr_size(), cf_ptr_size());
+    vala_store_pointer(p, buffer, 0, vala_int(p, 0));
+    vala_store_pointer(p, capacity, 0, vala_int(p, 0));
+    VBinding getline = {.path = "read_line", .symbol = "getline",
+                        .result = VT(cf_ptr_size() == 4 ? TY_I32 : TY_I64),
+                        .params = {VP(V_STRING), VP(size.base), pointer}, .count = 3};
+    VExpr args[] = {vala_value(VP(V_STRING), buffer), vala_value(VP(size.base), capacity), stream};
+    uint16_t size_wire = vala_call_binding(p, &getline, args, 3).wire;
+    uint16_t address = vala_load_pointer(p, buffer, 0);
+    uint16_t empty = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LE, size_wire,
+                               vala_int(p, 0), V_NONE, 0);
+    uint32_t eof = cf_new_label(vala_line(p)), done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRNZ, empty, eof);
+    uint16_t last = vala_op(p, OP_ADD, address, vala_op(p, OP_SUB, size_wire, vala_int(p, 1)));
+    uint16_t byte = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_U8, last, V_NONE, V_NONE, 0);
+    uint16_t newline = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, byte,
+                                 vala_int(p, '\n'), V_NONE, 0);
+    vala_branch(p, OP_BRZ, newline, done);
+    vala_node(p, OP_MEM_ST, 0, MEM_U8, last, V_NONE, vala_int(p, 0), 0);
+    vala_branch(p, OP_JMP, V_NONE, done);
+    vala_branch(p, OP_LABEL, V_NONE, eof);
+    vala_free(p, address);
+    vala_store_pointer(p, buffer, 0, vala_int(p, 0));
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    VExpr result = vala_value((VType){.base = V_STRING, .nullable = true}, vala_load_pointer(p, buffer, 0));
+    result.owned_reference = true;
+    return result;
+}
+
+static bool stdio_call(VParser *p, const char *path, VExpr *result) {
+    if (!strncmp(path, "GLib.", 5)) path += 5;
+    else if (!strncmp(path, "Posix.", 6)) path += 6;
+    static const char *const streams[] = {"stdin", "stdout", "stderr"};
+    static const char *const darwin[] = {"__stdinp", "__stdoutp", "__stderrp"};
+    size_t index = 0;
+    for (; index < sizeof(streams) / sizeof(*streams); index++) {
+        size_t length = strlen(streams[index]);
+        if (!strncmp(path, streams[index], length) && path[length] == '.') {
+            path += length + 1;
+            break;
+        }
+    }
+    if (index == sizeof(streams) / sizeof(*streams)) return false;
+    if (g_cf.target_os == CF_OS_WINDOWS || (index == 1 && !strcmp(path, "printf"))) return false;
+
+    VType pointer = VP(TY_VOID);
+    VBinding binding = {.path = path, .result = VT(TY_I32), .params = {pointer}, .count = 1};
+    bool read = !strcmp(path, "read_line"), puts = !strcmp(path, "puts");
+    if (puts) {
+        binding.symbol = "fputs";
+        binding.params[0] = VT(V_STRING);
+        binding.params[1] = pointer;
+        binding.count = 2;
+    } else if (!strcmp(path, "printf")) {
+        binding.symbol = "fprintf";
+        binding.params[1] = VT(V_STRING);
+        binding.count = 2;
+        binding.variadic = true;
+    } else if (!strcmp(path, "flush")) binding.symbol = "fflush";
+    else if (!strcmp(path, "fileno")) binding.symbol = "fileno";
+    else if (!read) return false;
+
+    const char *symbol = g_cf.target_os == CF_OS_DARWIN ? darwin[index] : streams[index];
+    int id = vala_extern(p, symbol, vala_abi_type(pointer), NULL, 0, false);
+    g_cf.externs[id].is_var = true;
+    uint16_t address = vala_node(p, OP_CORE_ADDR, FLAG_PURE, 1, V_NONE, V_NONE, V_NONE, id);
+    VExpr stream = vala_value(pointer, vala_load_pointer(p, address, 0));
+    if (read) {
+        vala_expect(p, '(', "'('");
+        vala_expect(p, ')', "')'");
+        *result = stdio_read_line(p, stream);
+        return true;
+    }
+    VExpr args[MAX_CALL_ARGS] = {stream};
+    uint8_t count = arguments(p, args, 1);
+    if (puts && count == 2) {
+        args[0] = args[1];
+        args[1] = stream;
+    }
+    *result = vala_call_binding(p, &binding, args, count);
+    return true;
+}
+
 static VExpr builtin_name(VParser *p, CfStr first) {
     VToken token = p->unit->tokens[p->pos - 1];
     char name[CF_IDENT_SIZE];
@@ -812,6 +905,8 @@ static VExpr builtin_name(VParser *p, CfStr first) {
                                (!vala_posix_profile() && !strcmp(name, "assert_not_reached"))))
             return assertion(p, token, false, true);
 
+        VExpr standard_io;
+        if (stdio_call(p, name, &standard_io)) return standard_io;
         const VBinding *binding = vala_binding(cf_str(name, length), vala_is_imported(p, CF_STR_LIT("Posix")));
         if (!binding) cf_die(vala_line(p), "Vala: unknown function '%s'", name);
         VExpr args[MAX_CALL_ARGS];
