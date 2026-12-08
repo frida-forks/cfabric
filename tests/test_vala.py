@@ -5344,6 +5344,33 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_object_constructor_prelude(directory, hosted):
+    source = fixture(directory, "object_constructor_prelude.vala", """
+        public class Constructed : GLib.Object {
+            public string label { get; construct; }
+            public int length { get; private set; }
+            public Constructed (string text) {
+                if (text == "none") return;
+                string clean = text.strip ();
+                while (clean.has_prefix ("!")) { clean = clean.substring (1); }
+                Object (label: clean);
+                length = clean.length;
+            }
+        }
+        int main () {
+            var value = new Constructed ("  !!ok  ");
+            if (value.label != "ok" || value.length != 2) return 1;
+            return new Constructed ("none") == null ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "object_constructor_prelude"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_native_weakref(directory, hosted):
     source = fixture(directory, "native_weakref.vala", """
         public class Observed : GLib.Object { }
@@ -5937,6 +5964,7 @@ def main():
         test_array_references(directory, hosted)
         test_numeric_ordering(directory, hosted)
         test_scalar_strings(directory, hosted)
+        test_object_constructor_prelude(directory, hosted)
         test_native_weakref(directory, hosted)
         test_native_gvalue(directory, hosted)
         test_param_spec_fields(directory, hosted)

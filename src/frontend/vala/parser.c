@@ -3071,7 +3071,7 @@ static void emit_return(VParser *p, VExpr value) {
     if (p->function->class_constructor) {
         if (!vala_types_equal(value.type, VT(TY_VOID)))
             cf_die(vala_line(p), "Vala: a constructor cannot return a value");
-        value = vala_value(type, p->self);
+        value = vala_value(type, p->self == V_NONE ? vala_int(p, 0) : p->self);
         value.owned_reference = true;
     }
     if (type.array && type.unowned && value.type.array && !value.type.unowned && !value.persistent_field)
@@ -3392,6 +3392,26 @@ static bool statement(VParser *p) {
     return flows;
 }
 
+static uint32_t object_chain_position(VParser *p) {
+    if (!p->unit->records[p->record].gobject) return p->pos;
+    const VToken *tokens = p->unit->tokens;
+    unsigned depth = 0;
+    for (uint32_t i = p->pos; i < p->function->body_end; i++) {
+        if (!depth && vala_word(tokens[i], CF_STR_LIT("Object")) && tokens[i + 1].kind == '(' &&
+            (i == p->pos || tokens[i - 1].kind == ';' || tokens[i - 1].kind == '}'))
+            return i;
+        switch (tokens[i].kind) {
+        case '{': case '(': case '[': case V_TEMPLATE: depth++; break;
+        case '}': case ')': case ']': case V_TEMPLATE_END:
+            if (!depth) return p->pos;
+            depth--;
+            break;
+        default: break;
+        }
+    }
+    return p->pos;
+}
+
 static VExpr parameter(VParser *p, VType type) {
     return (VExpr){.type = type, .place = V_SLOT, .wire = vala_slot(p, type), .length = V_NONE};
 }
@@ -3643,9 +3663,18 @@ body:;
         emit_return(p, value);
     } else if (fn->ctor && vala_is_class(p, VT(TY_STRUCT_BASE + fn->record))) {
         vala_expect(p, '{', "'{'");
+        uint32_t chain = object_chain_position(p);
+        uint16_t construction_type = p->self;
+        p->self = V_NONE;
+        while (p->pos < chain) {
+            bool next = statement(p);
+            flows = flows && next;
+        }
+        p->self = construction_type;
         vala_chain_constructor(p);
         p->constructor_object = true;
-        flows = block_body(p);
+        bool body_flows = block_body(p);
+        flows = flows && body_flows;
     } else if (fn->main_block) {
         flows = true;
         while (vala_kind(p) != V_EOF) {
