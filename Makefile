@@ -129,14 +129,15 @@ build/%.o: src/%.c src/ir/cfabric_ir.h include/cfabric.h build/.cflags | build
 
 ifneq ($(filter ts,$(FRONTENDS)),)
 TS_RUNTIME := build/libcf_ts_runtime.a
+TS_RUNTIME_OBJS := build/ts_runtime_standalone.o build/ts_json_standalone.o
 
-build/ts_runtime_standalone.o: src/frontend/ts/ts_runtime.c build/.cflags | build
+$(TS_RUNTIME_OBJS): build/%_standalone.o: src/frontend/ts/%.c build/.cflags | build
 	$(CC) $(CPPFLAGS) $(filter-out -fsanitize% -fprofile% -fcoverage% -flto%,$(CFLAGS)) -c -o $@ $<
 
--include build/ts_runtime_standalone.d
+-include $(TS_RUNTIME_OBJS:.o=.d)
 
-$(TS_RUNTIME): build/ts_runtime_standalone.o
-	$(AR) rcs $@.tmp $<
+$(TS_RUNTIME): $(TS_RUNTIME_OBJS)
+	$(AR) rcs $@.tmp $^
 	mv $@.tmp $@
 
 # The CLI ships its small standalone runtime inside the compiler binary.

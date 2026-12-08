@@ -84,12 +84,20 @@ See the [CPU and GPU build benchmarks](docs/gpu-build-benchmark.md).
 | **C99 + `libc` FFI** | **Mature (Primary)** | `.c`, `.h` / `--lang=c` | Full C99 compiler & micro-JIT; runs Doom, SQLite, Game Boy emulator, and all `make test` suites. |
 | **Fab** | **Stable** | `.fab` / `--lang=fab` | Indentation-based systems and HLS language. Uses the C frontend for lowering. |
 | **Vala** | **Experimental** | `.vala` / `--lang=vala` | Direct netlist frontend with typed inference, structs, classes, and native ABI calls. [Vala frontend](docs/vala.md) |
-| **TypeScript** | **Experimental** | `.ts` / `--lang=ts` | Direct netlist frontend for numeric and boolean functions with typed native-module imports on ARM64 and x86-64. [TypeScript examples](examples/ts/) |
+| **TypeScript** | **Experimental** | `.ts` / `--lang=ts` | Native functions, strings, JSON data, and typed native-module imports on ARM64 and x86-64. [TypeScript examples](examples/ts/) |
 | **24 Legacy Micro-Languages** | **Experimental (v1.2.0)** | **MicroPython** (`.py`), **MicroRust** (`.rs`), **MicroGo** (`.go`), **MicroJS** (`.js`), **MicroJava** (`.java`), **MicroPHP** (`.php`), **MicroBASIC** (`.bas`), **MicroForth** (`.fs`/`.fth`), **MicroJulia** (`.jl`), **MicroLua** (`.lua`), **MicroR** (`.r`), **MicroFortran** (`.f90`/`.f`), **MicroPascal** (`.pas`), **MicroC++** (`.cpp`/`.cc`), **MicroC#** (`.cs`), **MicroZig** (`.zig`), **MicroNim** (`.nim`), **MicroMATLAB** (`.m`), **MicroChapel** (`.chpl`), **MicroOdin** (`.odin`), **MicroD** (`.d`), **MicroAda** (`.adb`/`.ads`), **MicroMojo** (`.mojo`), **MicroV** (`.v`) | Statically-typed / type-inferred numeric & HLS micro-subsets (`src/micro/`). **No** dynamic runtime, GC, exceptions, reflection, or full stdlib. Intended for numeric, control-flow, and `--verilog --tb` FPGA HLS kernels. Verified by `python3 tests/test_micro_samples.py` (20/20) and `python3 tests/test_micro_conformance.py` (60/60 native + Verilator). See [`docs/M10_RELEASE_READINESS.md`](docs/M10_RELEASE_READINESS.md) for per-language limitations and target matrix. |
 
 ---
 
 Build an individual frontend with `make FRONTENDS=vala` or `make FRONTENDS=ts`. The default build includes C, Fab, Vala, TypeScript, and the legacy micro-language translators. [Frontend configuration and Vala usage](docs/vala.md)
+
+The TypeScript frontend supports single-argument `JSON.parse(text)` and
+`JSON.stringify(value)`. Use object and array literals to build data, and use
+dot or bracket access to read fields, elements, and array lengths. These
+collections use the frontend's `any` type. Invalid JSON and input nested beyond
+256 levels produce a runtime error. Run the
+[configuration example](examples/ts/json.ts) or the
+[JSON-RPC example](examples/ts/json-rpc.ts) with `./cfabric`.
 
 ## Performance: CFabric vs. TinyCC (`tcc`) vs. Clang
 

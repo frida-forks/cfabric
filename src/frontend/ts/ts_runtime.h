@@ -49,6 +49,13 @@ CfTsString *__cf_ts_any_expect_string(const CfTsAny *value);
 CfTsAny *__cf_ts_any_add(const CfTsAny *left, const CfTsAny *right);
 bool __cf_ts_any_equal(const CfTsAny *left, const CfTsAny *right);
 bool __cf_ts_any_truthy(const CfTsAny *value);
+CfTsAny *__cf_ts_any_array(void);
+CfTsAny *__cf_ts_any_object(void);
+void __cf_ts_array_push(CfTsAny *array, CfTsAny *value);
+void __cf_ts_object_set(CfTsAny *object, CfTsString *key, CfTsAny *value);
+CfTsAny *__cf_ts_any_get(const CfTsAny *value, const CfTsAny *key);
+CfTsAny *__cf_ts_json_parse(const CfTsString *text);
+CfTsAny *__cf_ts_json_stringify(const CfTsAny *value);
 
 void *cf_ts_resolve_runtime(const char *name);
 

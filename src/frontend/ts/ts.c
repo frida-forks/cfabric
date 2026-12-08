@@ -587,6 +587,96 @@ static TsValue ascii_literal(TsParser *p, CfStr ascii) {
     return (TsValue){TS_TYPE_STRING, string_address(p, offset)};
 }
 
+static double decimal_literal(TsToken token) {
+    char *end;
+    double number = strtod(token.text.ptr, &end);
+    if (end != token.text.ptr + token.text.len)
+        cf_die(token.line, "TypeScript: invalid decimal literal");
+    return number;
+}
+
+static TsValue local_value(TsParser *p, TsToken name) {
+    TsLocal *local = find_local(p, name.text);
+    if (!local)
+        cf_die(name.line, "TypeScript: unknown variable '%.*s'", CF_STR_FMT(name.text));
+    return retain_value(p, (TsValue){local->type, read_slot(p, local->type, local->slot)});
+}
+
+static TsValue empty_value(TsParser *p, bool is_null) {
+    TsValue arg = {TY_BOOL, constant(p, FLAG_BOOL | FLAG_NONNEG, is_null)};
+    return runtime_call(p, CF_STR_LIT("__cf_ts_any_empty"), TS_TYPE_ANY, &arg, 1);
+}
+
+static TsValue object_key(TsParser *p) {
+    TsToken token = p->lex.token;
+    if (take(p, TS_STRING)) return string_literal(p, token);
+    if (take(p, TS_NUM)) {
+        char text[CF_TS_NUMBER_TEXT];
+        size_t length = cf_ts_format_number(decimal_literal(token), text);
+        return ascii_literal(p, cf_str_between(text, text + length));
+    }
+    if (!name_start(*token.text.ptr))
+        cf_die(token.line, "TypeScript: expected an object property name");
+    advance(&p->lex);
+    return ascii_literal(p, token.text);
+}
+
+static TsValue object_literal(TsParser *p) {
+    TsValue object = runtime_call(p, CF_STR_LIT("__cf_ts_any_object"), TS_TYPE_ANY, NULL, 0);
+    while (p->lex.token.kind != '}') {
+        TsToken property = p->lex.token;
+        TsValue key = object_key(p);
+        TsValue value;
+        if (take(p, ':')) value = expression(p, 1);
+        else if (property.kind == TS_NAME) value = local_value(p, property);
+        else cf_die(p->lex.token.line, "TypeScript: expected ':' after object property name");
+        TsValue args[] = {object, key, coerce(p, property.line, TS_TYPE_ANY, value)};
+        runtime_call(p, CF_STR_LIT("__cf_ts_object_set"), TY_VOID, args, 3);
+        release_value(p, args[2]);
+        if (!take(p, ',')) break;
+    }
+    expect(p, '}', "'}' after object literal");
+    return object;
+}
+
+static TsValue array_literal(TsParser *p) {
+    TsValue array = runtime_call(p, CF_STR_LIT("__cf_ts_any_array"), TS_TYPE_ANY, NULL, 0);
+    while (p->lex.token.kind != ']') {
+        TsToken item = p->lex.token;
+        TsValue value = item.kind == ',' ? empty_value(p, false) : expression(p, 1);
+        TsValue args[] = {array, coerce(p, item.line, TS_TYPE_ANY, value)};
+        runtime_call(p, CF_STR_LIT("__cf_ts_array_push"), TY_VOID, args, 2);
+        release_value(p, args[1]);
+        if (!take(p, ',')) break;
+    }
+    expect(p, ']', "']' after array literal");
+    return array;
+}
+
+static TsValue member_access(TsParser *p, TsValue value) {
+    while (p->lex.token.kind == '.' || p->lex.token.kind == '[') {
+        TsToken access = p->lex.token;
+        TsValue receiver = coerce(p, access.line, TS_TYPE_ANY, value);
+        TsValue key;
+        if (take(p, '.')) {
+            TsToken name = p->lex.token;
+            if (!name_start(*name.text.ptr))
+                cf_die(name.line, "TypeScript: expected a property name after '.'");
+            advance(&p->lex);
+            key = ascii_literal(p, name.text);
+        } else {
+            advance(&p->lex);
+            key = expression(p, 1);
+            expect(p, ']', "']' after property index");
+        }
+        TsValue args[] = {receiver, coerce(p, access.line, TS_TYPE_ANY, key)};
+        value = runtime_call(p, CF_STR_LIT("__cf_ts_any_get"), TS_TYPE_ANY, args, 2);
+        release_value(p, args[1]);
+        release_value(p, receiver);
+    }
+    return value;
+}
+
 static int find_method(const TsModule *module, TsToken method) {
     for (uint32_t i = 0; i < module->method_count; i++) {
         int id = native_methods[module->first_method + i];
@@ -595,11 +685,34 @@ static int find_method(const TsModule *module, TsToken method) {
     return -1;
 }
 
+static TsValue parse_json_call(TsParser *p) {
+    TsToken method = name_token(p);
+    CfStr helper;
+    uint8_t input;
+    if (cf_str_eq(method.text, CF_STR_LIT("parse"))) {
+        helper = CF_STR_LIT("__cf_ts_json_parse");
+        input = TS_TYPE_STRING;
+    } else if (cf_str_eq(method.text, CF_STR_LIT("stringify"))) {
+        helper = CF_STR_LIT("__cf_ts_json_stringify");
+        input = TS_TYPE_ANY;
+    } else {
+        cf_die(method.line, "TypeScript: JSON supports parse() and stringify()");
+    }
+    expect(p, '(', "'(' before JSON argument");
+    TsValue arg = coerce(p, method.line, input, expression(p, 1));
+    take(p, ',');
+    expect(p, ')', "')' after the JSON argument");
+    TsValue result = runtime_call(p, helper, TS_TYPE_ANY, &arg, 1);
+    release_value(p, arg);
+    return result;
+}
+
 static TsValue parse_call(TsParser *p, TsToken name) {
     uint8_t kind = OP_CORE_CALL;
     int id;
     if (take(p, '.')) {
         const TsModule *module = find_module(name.text);
+        if (!module && cf_str_eq(name.text, CF_STR_LIT("JSON"))) return parse_json_call(p);
         if (!module) cf_die(name.line, "TypeScript: unknown native module '%.*s'", CF_STR_FMT(name.text));
         name = name_token(p);
         id = find_method(module, name);
@@ -638,6 +751,8 @@ static TsValue operand(TsParser *p) {
         expect(p, ')', "')'");
         return value;
     }
+    if (take(p, '{')) return object_literal(p);
+    if (take(p, '[')) return array_literal(p);
     if (take(p, '-') || take(p, '+') || take(p, '!')) {
         /* Unary operators bind tighter than every binary operator. */
         TsValue value = expression(p, 7);
@@ -649,27 +764,20 @@ static TsValue operand(TsParser *p) {
         return value;
     }
     if (take(p, TS_NUM)) {
-        char *end;
-        double number = strtod(tok.text.ptr, &end);
-        if (end != tok.text.ptr + tok.text.len)
-            cf_die(tok.line, "TypeScript: invalid decimal literal");
+        double number = decimal_literal(tok);
         int64_t bits;
         memcpy(&bits, &number, sizeof(bits));
         return (TsValue){TY_F64, constant(p, FLAG_FLOAT, bits)};
     }
     if (take(p, TS_TRUE) || take(p, TS_FALSE))
         return (TsValue){TY_BOOL, constant(p, FLAG_BOOL | FLAG_NONNEG, tok.kind == TS_TRUE)};
-    if (take(p, TS_NULL) || take(p, TS_UNDEFINED)) {
-        TsValue is_null = {TY_BOOL, constant(p, FLAG_BOOL | FLAG_NONNEG, tok.kind == TS_NULL)};
-        return runtime_call(p, CF_STR_LIT("__cf_ts_any_empty"), TS_TYPE_ANY, &is_null, 1);
-    }
+    if (take(p, TS_NULL) || take(p, TS_UNDEFINED)) return empty_value(p, tok.kind == TS_NULL);
     if (take(p, TS_STRING)) return string_literal(p, tok);
     if (tok.kind == TS_NAME) {
         TsToken name = name_token(p);
-        if (p->lex.token.kind == '(' || p->lex.token.kind == '.') return parse_call(p, name);
-        TsLocal *local = find_local(p, name.text);
-        if (!local) cf_die(tok.line, "TypeScript: unknown variable '%.*s'", CF_STR_FMT(name.text));
-        return retain_value(p, (TsValue){local->type, read_slot(p, local->type, local->slot)});
+        if (p->lex.token.kind == '(' ||
+            (p->lex.token.kind == '.' && !find_local(p, name.text))) return parse_call(p, name);
+        return local_value(p, name);
     }
     cf_die(tok.line, "TypeScript: expected an expression");
 }
@@ -841,7 +949,7 @@ static TsValue dynamic_binary(TsParser *p, TsToken token, TsValue lhs, TsValue r
 
 static TsValue expression(TsParser *p, int min_precedence) {
     enter(p);
-    TsValue lhs = operand(p);
+    TsValue lhs = member_access(p, operand(p));
     for (int prec; (prec = precedence(p->lex.token.kind)) >= min_precedence;) {
         TsToken tok = p->lex.token;
         advance(&p->lex);

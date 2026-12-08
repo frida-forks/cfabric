@@ -1,0 +1,41 @@
+#ifndef CF_TS_VALUE_H
+#define CF_TS_VALUE_H
+
+#include "ts_runtime.h"
+
+enum CfTsTag {
+    CF_TS_UNDEFINED, CF_TS_NULL, CF_TS_BOOLEAN, CF_TS_NUMBER, CF_TS_STRING, CF_TS_ARRAY, CF_TS_OBJECT,
+};
+
+typedef struct {
+    CfTsString *key;
+    CfTsAny *value;
+    uint32_t index; /* UINT32_MAX for a property that is not an array index. */
+} CfTsProperty;
+
+typedef struct {
+    size_t length, capacity;
+    CfTsProperty *entries;
+    size_t *lookup; /* One-based offsets into entries, in a table twice its capacity. */
+} CfTsCollection;
+
+struct CfTsAny {
+    union {
+        uint64_t refs;
+        CfTsAny *pending_release;
+    } lifetime;
+    enum CfTsTag tag;
+    union {
+        bool boolean;
+        double number;
+        CfTsString *string;
+        CfTsCollection *collection;
+    } as;
+};
+
+CfTsString *cf_ts_new_string(size_t length);
+CfTsAny *cf_ts_box_owned_string(CfTsString *string);
+void *cf_ts_grow_buffer(void *data, size_t *capacity, size_t unit_size);
+void cf_ts_runtime_error(const char *message) __attribute__((noreturn));
+
+#endif

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the TypeScript frontend through the CLI and the native JIT ABI."""
 import ctypes
+import json
 import os
 import platform
 import subprocess
@@ -174,6 +175,88 @@ def test_dynamic_values():
     """, expected=1, error="expected number at typed value boundary")
 
 
+def test_json():
+    source = r'''
+        function response(request: any): any {
+            const params = request.params;
+            const index = 0;
+            const first = params[index]["text"];
+            const length: number = params.length;
+            return {jsonrpc: "2.0", id: request.id, result: [first, length, null, true]};
+        }
+
+        function main(): void {
+            const reply = response(JSON.parse('{"id":42,"params":[{"text":"\\uD83C\\uDF55"}]}'));
+            const text: string = JSON.stringify(reply);
+            console.log(text);
+            console.log(JSON.parse(text).result[0]);
+            console.log(JSON.stringify({b: 3, 10: 0, "2": true, 1: null,
+                                        "4294967295": 4, missing: undefined, "01": 5}));
+            console.log(JSON.stringify(JSON.parse('{"a":0,"__proto__":9,"a":2,"1":null}')));
+            console.log(JSON.stringify(JSON.parse(' \r\n [] \t')));
+            console.log(JSON.stringify([{}, [], , undefined, 0 / 0, 1 / 0, -0]));
+            console.log(JSON.stringify(JSON.parse('[-0,1e400,1.25e-2,5e-324,true,false,null]')));
+            console.log(JSON.stringify(JSON.parse('"\\b\\f\\n\\r\\t\\u0000\\u001F\\ud800\\\\\\"\\/"')));
+            console.log(JSON.stringify(undefined));
+            const data = {reply, default: 42, nested: {a: 1}};
+            const other = {a: 1};
+            if (data.reply === reply && data.nested !== other) console.log(data.default);
+            if (reply.result[99] === undefined && reply.result["01"] === undefined)
+                console.log(reply.missing);
+            const zero: number = JSON.parse("-0");
+            console.log(1 / zero);
+        }
+    '''
+    output = (
+        '{"jsonrpc":"2.0","id":42,"result":["🍕",1,null,true]}\n'
+        '🍕\n'
+        '{"1":null,"2":true,"10":0,"b":3,"4294967295":4,"01":5}\n'
+        '{"1":null,"a":2,"__proto__":9}\n'
+        '[]\n'
+        '[{},[],null,null,null,null,0]\n'
+        '[0,null,0.0125,5e-324,true,false,null]\n'
+        '"\\b\\f\\n\\r\\t\\u0000\\u001f\\ud800\\\\\\"/"\n'
+        'undefined\n42\nundefined\n-Infinity\n'
+    )
+    for no_opt in (False, True):
+        run("--lang=ts", "-e", source, stdout=output, no_opt=no_opt)
+    if platform.machine().lower() in ("arm64", "aarch64") and sys.platform in ("darwin", "linux"):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "json.ts"
+            path.write_text(source)
+            output_path = path.with_suffix("")
+            object_file = path.with_suffix(".o")
+            run("--exe", "-o", output_path, path)
+            run(program=output_path, stdout=output)
+            run("-c", "-o", object_file, path)
+            run("-o", output_path, object_file)
+            run(program=output_path, stdout=output)
+
+    for malformed in ("", "01", ".5", "1.", "1e+", "NaN", "[,]", "[1,]", "[1 2]", "{} []",
+                      '{"a":1,}', '{a:1}', '"\\x41"', '"\\u12"', '"\n"', '"\0"', '\u00a0null'):
+        arg = json.dumps(malformed)
+        run("--lang=ts", "-e", f"console.log(JSON.parse({arg}));", expected=1,
+            error="JSON.parse: invalid JSON at UTF-16 offset")
+    nested = "[" * 257 + "0" + "]" * 257
+    run("--lang=ts", "-e", f"console.log(JSON.parse({json.dumps(nested)}));", expected=1,
+        error="JSON.parse: nesting limit exceeded")
+    many_keys = json.dumps({f"key_{i}": i for i in range(80)}, separators=(",", ":"))
+    run("--lang=ts", "-e", f"console.log(JSON.stringify(JSON.parse({json.dumps(many_keys)})));",
+        stdout=many_keys + "\n")
+    run("--lang=ts", "-e", """
+        function main(): void {
+            let tree: any = null;
+            let i = 0;
+            while (i < 30000) {
+                tree = {previous: tree};
+                i = i + 1;
+            }
+        }
+    """)
+    run("--lang=ts", "-e", "console.log(JSON.parse('null').field);", expected=1,
+        error="cannot read a property of null or undefined")
+
+
 def test_concat_lowering():
     source = """
         export function join(x: number, y: string): string {
@@ -199,6 +282,11 @@ def test_concat_lowering():
 def test_examples():
     examples = ROOT / "examples" / "ts"
     outputs = {
+        "json.ts": '{"service":"api","firstPort":443,"portCount":2,"tls":true}\n',
+        "json-rpc.ts": (
+            '{"jsonrpc":"2.0","id":1,"result":42}\n'
+            '{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Method not found"}}\n'
+        ),
         "strings.ts": "Inventory: bolt x42, ready=true\nGrouped sum = 6\nLeft to right = 42\nUnicode = 🍕\n",
         "dynamic.ts": (
             "Numeric + = 42\nString + = 42 bolts\nBoolean = false\nNull = null\nUndefined = undefined\n"
@@ -303,6 +391,14 @@ def test_library():
     assert function(b"main", ctypes.c_int)() == 42
     assert select(4, True, 3) == 4
 
+    assert lib.cf_compile_ts(b'''
+        export function json_value(value: number): number {
+            const text: string = JSON.stringify({values: [value]});
+            return JSON.parse(text).values[0];
+        }
+    ''') == 0, lib.cf_last_error()
+    assert function(b"json_value", number, number)(42.25) == 42.25
+
     logged = []
 
     @ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p)
@@ -341,6 +437,7 @@ if __name__ == "__main__":
         test_cli()
         test_strings()
         test_dynamic_values()
+        test_json()
         test_concat_lowering()
         test_examples()
         test_native_imports()

@@ -1,4 +1,4 @@
-#include "ts_runtime.h"
+#include "ts_value.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -15,7 +15,21 @@
 #undef d2s_buffered_n
 #undef RYU_OPTIMIZE_SIZE
 
-static CfTsString *new_string(size_t length) {
+void *cf_ts_grow_buffer(void *data, size_t *capacity, size_t unit_size) {
+    size_t next = *capacity ? *capacity * 2 : 8;
+    if (next < *capacity || next > SIZE_MAX / unit_size) abort();
+    void *result = realloc(data, next * unit_size);
+    if (!result) abort();
+    *capacity = next;
+    return result;
+}
+
+void cf_ts_runtime_error(const char *message) {
+    fprintf(stderr, "cfabric: TypeScript: %s\n", message);
+    exit(EXIT_FAILURE);
+}
+
+CfTsString *cf_ts_new_string(size_t length) {
     if (length > (SIZE_MAX - sizeof(CfTsString)) / sizeof(uint16_t)) abort();
     CfTsString *string = malloc(sizeof(*string) + length * sizeof(*string->text));
     if (!string) abort();
@@ -113,34 +127,43 @@ static size_t encode_utf8(char *out, uint32_t c) {
     return 4;
 }
 
-enum CfTsTag { CF_TS_UNDEFINED, CF_TS_NULL, CF_TS_BOOLEAN, CF_TS_NUMBER, CF_TS_STRING };
-
-struct CfTsAny {
-    uint64_t refs;
-    enum CfTsTag tag;
-    union {
-        bool boolean;
-        double number;
-        CfTsString *string;
-    } as;
-};
-
 static CfTsAny *new_any(enum CfTsTag tag) {
     CfTsAny *value = malloc(sizeof(*value));
     if (!value) abort();
-    value->refs = 1;
+    value->lifetime.refs = 1;
     value->tag = tag;
     return value;
 }
 
 CfTsAny *__cf_ts_any_retain(CfTsAny *value) {
-    if (value->refs) value->refs++;
+    if (value->lifetime.refs) value->lifetime.refs++;
     return value;
 }
 
+static void queue_release(CfTsAny **pending, CfTsAny *value) {
+    if (!value->lifetime.refs || --value->lifetime.refs) return;
+    value->lifetime.pending_release = *pending;
+    *pending = value;
+}
+
 void __cf_ts_any_release(CfTsAny *value) {
-    if (value->refs && --value->refs == 0) {
+    CfTsAny *pending = NULL;
+    queue_release(&pending, value);
+    /* A loop can build a chain much deeper than the source nesting limit. */
+    while (pending) {
+        value = pending;
+        pending = value->lifetime.pending_release;
         if (value->tag == CF_TS_STRING) __cf_ts_string_release(value->as.string);
+        if (value->tag == CF_TS_ARRAY || value->tag == CF_TS_OBJECT) {
+            CfTsCollection *collection = value->as.collection;
+            for (size_t i = 0; i < collection->length; i++) {
+                CfTsProperty *entry = &collection->entries[i];
+                if (entry->key) __cf_ts_string_release(entry->key);
+                queue_release(&pending, entry->value);
+            }
+            free(collection->entries);
+            free(collection->lookup);
+        }
         free(value);
     }
 }
@@ -163,14 +186,96 @@ CfTsAny *__cf_ts_any_from_bool(bool boolean) {
     return &values[boolean];
 }
 
-static CfTsAny *box_owned_string(CfTsString *string) {
+CfTsAny *cf_ts_box_owned_string(CfTsString *string) {
     CfTsAny *value = new_any(CF_TS_STRING);
     value->as.string = string;
     return value;
 }
 
 CfTsAny *__cf_ts_any_from_string(CfTsString *string) {
-    return box_owned_string(__cf_ts_string_retain(string));
+    return cf_ts_box_owned_string(__cf_ts_string_retain(string));
+}
+
+typedef struct {
+    CfTsAny value;
+    CfTsCollection collection;
+} TsAggregate;
+
+static CfTsAny *new_collection(enum CfTsTag tag) {
+    TsAggregate *aggregate = malloc(sizeof(*aggregate));
+    if (!aggregate) abort();
+    *aggregate = (TsAggregate){.value = {.lifetime.refs = 1, .tag = tag,
+                                         .as.collection = &aggregate->collection}};
+    return &aggregate->value;
+}
+
+CfTsAny *__cf_ts_any_array(void) {
+    return new_collection(CF_TS_ARRAY);
+}
+
+CfTsAny *__cf_ts_any_object(void) {
+    return new_collection(CF_TS_OBJECT);
+}
+
+static void grow_collection(CfTsCollection *collection) {
+    collection->entries = cf_ts_grow_buffer(collection->entries, &collection->capacity,
+                                             sizeof(*collection->entries));
+}
+
+void __cf_ts_array_push(CfTsAny *array, CfTsAny *value) {
+    CfTsCollection *collection = array->as.collection;
+    if (collection->length == collection->capacity) grow_collection(collection);
+    collection->entries[collection->length++] = (CfTsProperty){.value = __cf_ts_any_retain(value)};
+}
+
+static uint32_t array_index(const CfTsString *key) {
+    if (!key->length || key->length > 10 || (key->length > 1 && key->text[0] == '0'))
+        return UINT32_MAX;
+    uint64_t n = 0;
+    for (size_t i = 0; i < key->length; i++) {
+        uint16_t c = key->text[i];
+        if (c < '0' || c > '9') return UINT32_MAX;
+        n = 10 * n + (c - '0');
+    }
+    return n < UINT32_MAX ? (uint32_t)n : UINT32_MAX;
+}
+
+static size_t *find_property(const CfTsCollection *collection, const CfTsString *key) {
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < key->length; i++)
+        hash = (hash ^ key->text[i]) * UINT64_C(1099511628211);
+    size_t mask = collection->capacity * 2 - 1;
+    size_t slot = (size_t)hash & mask;
+    while (collection->lookup[slot]) {
+        size_t entry = collection->lookup[slot] - 1;
+        if (__cf_ts_string_equal(collection->entries[entry].key, key)) break;
+        slot = (slot + 1) & mask;
+    }
+    return &collection->lookup[slot];
+}
+
+void __cf_ts_object_set(CfTsAny *object, CfTsString *key, CfTsAny *value) {
+    CfTsCollection *collection = object->as.collection;
+    size_t *slot = collection->capacity ? find_property(collection, key) : NULL;
+    if (slot && *slot) {
+        CfTsProperty *entry = &collection->entries[*slot - 1];
+        CfTsAny *previous = entry->value;
+        entry->value = __cf_ts_any_retain(value);
+        __cf_ts_any_release(previous);
+        return;
+    }
+    if (collection->length == collection->capacity) {
+        grow_collection(collection);
+        free(collection->lookup);
+        collection->lookup = calloc(collection->capacity * 2, sizeof(*collection->lookup));
+        if (!collection->lookup) abort();
+        for (size_t i = 0; i < collection->length; i++)
+            *find_property(collection, collection->entries[i].key) = i + 1;
+        slot = find_property(collection, key);
+    }
+    collection->entries[collection->length] =
+        (CfTsProperty){__cf_ts_string_retain(key), __cf_ts_any_retain(value), array_index(key)};
+    *slot = ++collection->length;
 }
 
 static void expect_tag(const CfTsAny *value, enum CfTsTag tag, const char *name) {
@@ -204,8 +309,7 @@ static void part_boolean(CfTsStringPart *part, bool value) {
     else part_ascii(part, "false", 5);
 }
 
-/* ToString for a supported dynamic primitive. The characters stay in the
- * original string or in the caller's scratch buffer until copied or logged. */
+/* Characters stay in the original string or in the caller's scratch buffer. */
 static void any_to_string_part(CfTsStringPart *part, const CfTsAny *value) {
     switch (value->tag) {
     case CF_TS_UNDEFINED: part_ascii(part, "undefined", 9); break;
@@ -217,6 +321,8 @@ static void any_to_string_part(CfTsStringPart *part, const CfTsAny *value) {
         part->value.string = value->as.string;
         part->length = value->as.string->length;
         break;
+    case CF_TS_OBJECT: part_ascii(part, "[object Object]", 15); break;
+    case CF_TS_ARRAY: cf_ts_runtime_error("use JSON.stringify() to convert an array to text");
     }
 }
 
@@ -237,7 +343,7 @@ CfTsString *__cf_ts_join_parts(CfTsStringPart *parts, size_t count) {
         if (parts[i].length > SIZE_MAX - length) abort();
         length += parts[i].length;
     }
-    CfTsString *string = new_string(length);
+    CfTsString *string = cf_ts_new_string(length);
     uint16_t *out = string->text;
     for (size_t i = 0; i < count; i++) {
         const CfTsStringPart *part = &parts[i];
@@ -249,6 +355,39 @@ CfTsString *__cf_ts_join_parts(CfTsStringPart *parts, size_t count) {
         out += part->length;
     }
     return string;
+}
+
+static CfTsAny *get_property(const CfTsAny *value, const CfTsString *key) {
+    if (value->tag == CF_TS_OBJECT) {
+        const CfTsCollection *object = value->as.collection;
+        size_t property = object->capacity ? *find_property(object, key) : 0;
+        if (property) return __cf_ts_any_retain(object->entries[property - 1].value);
+    } else if (value->tag == CF_TS_ARRAY || value->tag == CF_TS_STRING) {
+        static const uint16_t length_key[] = {'l', 'e', 'n', 'g', 't', 'h'};
+        size_t length = value->tag == CF_TS_ARRAY ? value->as.collection->length : value->as.string->length;
+        if (key->length == 6 && memcmp(key->text, length_key, sizeof(length_key)) == 0)
+            return __cf_ts_any_from_number((double)length);
+        uint32_t index = array_index(key);
+        if (index != UINT32_MAX && index < length) {
+            if (value->tag == CF_TS_ARRAY)
+                return __cf_ts_any_retain(value->as.collection->entries[index].value);
+            CfTsString *unit = cf_ts_new_string(1);
+            unit->text[0] = value->as.string->text[index];
+            return cf_ts_box_owned_string(unit);
+        }
+    }
+    return __cf_ts_any_empty(false);
+}
+
+CfTsAny *__cf_ts_any_get(const CfTsAny *value, const CfTsAny *key) {
+    if (value->tag == CF_TS_NULL || value->tag == CF_TS_UNDEFINED)
+        cf_ts_runtime_error("cannot read a property of null or undefined");
+    if (key->tag == CF_TS_STRING) return get_property(value, key->as.string);
+    CfTsStringPart part = {.kind = CF_TS_PART_ANY, .value.any = key};
+    CfTsString *name = __cf_ts_join_parts(&part, 1);
+    CfTsAny *property = get_property(value, name);
+    __cf_ts_string_release(name);
+    return property;
 }
 
 typedef struct {
@@ -308,18 +447,21 @@ static double numeric_primitive(const CfTsAny *value) {
     case CF_TS_NULL: return 0;
     case CF_TS_BOOLEAN: return value->as.boolean;
     case CF_TS_NUMBER: return value->as.number;
-    case CF_TS_STRING: break; /* Addition dispatches strings before numeric conversion. */
+    case CF_TS_STRING: case CF_TS_OBJECT: case CF_TS_ARRAY: break;
     }
     abort();
 }
 
 CfTsAny *__cf_ts_any_add(const CfTsAny *left, const CfTsAny *right) {
-    if (left->tag == CF_TS_STRING || right->tag == CF_TS_STRING) {
+    if (left->tag == CF_TS_ARRAY || right->tag == CF_TS_ARRAY)
+        cf_ts_runtime_error("array coercion in addition is unsupported");
+    if (left->tag == CF_TS_STRING || right->tag == CF_TS_STRING ||
+        left->tag == CF_TS_OBJECT || right->tag == CF_TS_OBJECT) {
         CfTsStringPart parts[] = {
             {.kind = CF_TS_PART_ANY, .value.any = left},
             {.kind = CF_TS_PART_ANY, .value.any = right},
         };
-        return box_owned_string(__cf_ts_join_parts(parts, 2));
+        return cf_ts_box_owned_string(__cf_ts_join_parts(parts, 2));
     }
     return __cf_ts_any_from_number(numeric_primitive(left) + numeric_primitive(right));
 }
@@ -331,6 +473,7 @@ bool __cf_ts_any_equal(const CfTsAny *left, const CfTsAny *right) {
     case CF_TS_BOOLEAN: return left->as.boolean == right->as.boolean;
     case CF_TS_NUMBER: return left->as.number == right->as.number;
     case CF_TS_STRING: return __cf_ts_string_equal(left->as.string, right->as.string);
+    case CF_TS_ARRAY: case CF_TS_OBJECT: return left == right;
     }
     abort();
 }
@@ -341,6 +484,7 @@ bool __cf_ts_any_truthy(const CfTsAny *value) {
     case CF_TS_BOOLEAN: return value->as.boolean;
     case CF_TS_NUMBER: return value->as.number != 0 && !isnan(value->as.number);
     case CF_TS_STRING: return value->as.string->length != 0;
+    case CF_TS_ARRAY: case CF_TS_OBJECT: return true;
     }
     abort();
 }
@@ -365,6 +509,13 @@ void *cf_ts_resolve_runtime(const char *name) {
     RESOLVE(__cf_ts_any_add);
     RESOLVE(__cf_ts_any_equal);
     RESOLVE(__cf_ts_any_truthy);
+    RESOLVE(__cf_ts_any_array);
+    RESOLVE(__cf_ts_any_object);
+    RESOLVE(__cf_ts_array_push);
+    RESOLVE(__cf_ts_object_set);
+    RESOLVE(__cf_ts_any_get);
+    RESOLVE(__cf_ts_json_parse);
+    RESOLVE(__cf_ts_json_stringify);
 #undef RESOLVE
     return NULL;
 }
