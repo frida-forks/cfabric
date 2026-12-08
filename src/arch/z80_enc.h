@@ -132,4 +132,13 @@ void z80_ret(Z80Buf *b);
 void z80_ret_cc(Z80Buf *b, Z80CC cc);
 void z80_rst(Z80Buf *b, uint8_t vec); /* 0x00, 0x08, ..., 0x38 */
 
+/* Sharp SM83 (Game Boy) specific instructions */
+void sm83_ld_hl_sp_d(Z80Buf *b, int8_t d); /* 0xF8 d: LD HL, SP+d */
+void sm83_add_sp_d(Z80Buf *b, int8_t d);    /* 0xE8 d: ADD SP, d */
+void sm83_ldh_n_a(Z80Buf *b, uint8_t n);    /* 0xE0 n: LDH (0xFF00+n), A */
+void sm83_ldh_a_n(Z80Buf *b, uint8_t n);    /* 0xF0 n: LDH A, (0xFF00+n) */
+void sm83_ld_nn_a(Z80Buf *b, uint16_t nn);  /* 0xEA nn: LD (nn), A */
+void sm83_ld_a_nn(Z80Buf *b, uint16_t nn);  /* 0xFA nn: LD A, (nn) */
+void sm83_bit_r(Z80Buf *b, uint8_t bit, Z80Reg8 r); /* 0xCB (0x40 | bit<<3 | r) */
+
 #endif /* CF_Z80_ENC_H */

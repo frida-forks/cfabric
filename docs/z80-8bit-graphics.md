@@ -8,6 +8,7 @@ Overview of classic 8-bit computer graphics hardware, focusing on Z80-based mach
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **ZX Spectrum 48K** | Z80 | ULA | 32×24 (software) | 256×192 (1-bit + 32×24 attributes) | 15 colors (7×2 brightness + black); 2 per 8×8 cell | None |
 | **MSX1** | Z80 | TI TMS9918A VDP | 40×24, 32×24 | 256×192 (Screen 2), 64×48 (Screen 3) | 15 colors + transparent | 32 sprites (4/scanline) |
+| **Game Boy (DMG)** | Sharp SM83 | DMG PPU | 20×18 tiles (32×32 BG map) | 160×144 (2bpp 8×8 tiles; 252-tile 144×112 bitmap) | 4 shades of green (10+ via 2×2 Bayer dither) | 40 sprites (10/scanline) |
 | **Amstrad CPC** | Z80 | Motorola 6845 CRTC + Gate Array | 20×25, 40×25, 80×25 | Mode 0: 160×200 (16c)<br>Mode 1: 320×200 (4c)<br>Mode 2: 640×200 (2c) | 27-color hardware palette | None |
 | **Commodore 64** | 6510 | MOS VIC-II | 40×25 | 320×200 (2c/cell), 160×200 (4c/cell) | 16 fixed colors | 8 hardware sprites |
 | **Atari 8-bit** | 6502 | ANTIC + CTIA/GTIA | 40×24, 20×24, 20×12 | Up to 320×192 (2c), 160×192 (4c), 80×192 (16c) | Up to 256 colors (GTIA: 16 hues × 16 lum) | 4 players + 4 missiles |
@@ -61,6 +62,7 @@ Overview of classic 8-bit computer graphics hardware, focusing on Z80-based mach
 | `.com` | CP/M binary | `0x0100` (code at `0x010C`, exits via BDOS `C=0`) |
 | `.sna` | ZX Spectrum 48K snapshot | `0x8000` (48 KB RAM `0x4000–0xFFFF`, `SP=0xFF00`) |
 | `.rom` | MSX1 16 KB cartridge ROM | `0x4011` (`"AB"` header at `0x4000`, `DI` + `CALL main`) |
+| `.gb` | Nintendo Game Boy 32 KB ROM | `0x015D` (Nintendo logo + checksums at `0x0100–0x014F`, `SP=0xDFFF`) |
 
 ### Building & Running the Mandelbrot Examples
 ```sh
@@ -78,5 +80,32 @@ zesarux --noconfig --machine 48k --snap build/z80/mandel_spectrum.sna
 openmsx -machine C-BIOS_MSX1 -cart build/z80/mandel_msx.rom
 ```
 
-### 3. Amstrad CPC
+---
+
+## 4. Game Boy (Sharp SM83 / LR35902) Mode (`--arch=gb` / `--arch=sm83`)
+
+Although the Game Boy CPU (**Sharp SM83 / LR35902**) is Z80/8080-derived, it is not binary-compatible with Zilog Z80. Passing `--arch=gb`, `--arch=sm83`, or `--arch=z80 -o out.gb` switches the Z80 backend (`z80_is_gb = 1`) into SM83 mode:
+
+### SM83 ISA & Codegen Differences
+- **HRAM Frame Pointer (`$FF80/$FF81`) instead of `IX`**: SM83 has no `IX`/`IY` index registers (`0xDD`/`0xFD` are illegal). Function prologues push the caller's `$FF80/$FF81` frame pointer, allocate `frame_bytes` with `ADD SP, s8` (`0xE8`), and store `LD HL, SP+0` (`0xF8 0x00`) into `$FF80/$FF81`. Slot accesses use `LDH A, ($80)`/`ADC A, 0` + `LDI A, (HL)` (`0x2A`) / `LDI (HL), A` (`0x22`), with `z80_load_slot_de` preserving `HL` via `PUSH HL` / `POP HL`.
+- **Replaced Z80-only instructions**:
+  - `EX DE, HL` (`0xEB` hangs on SM83) → 6-byte register swap through `A`
+  - `SBC HL, DE` (`0xED 0x52`) → `LD A, L ; SUB E ; LD L, A ; LD A, H ; SBC A, D ; LD H, A`
+  - `z80_prepare_cmp`: preserves `C` (16-bit borrow) while computing `Z = (HL == 0)` via `H | L` and `SCF`
+  - `OP_MUX` / `OP_MUX_CMP_IMM`: patches relative `JR` offsets dynamically since SM83 slot loads alter `Z` and exceed 6 bytes
+  - `OP_CMP` / `OP_MUX_CMP_IMM`: maps unsigned `CC_LO/LS/HI/HS` to `CC_LT/LE/GT/GE` after skipping the `0x80` sign-bit flip
+  - `putchar(c)`: writes to Game Boy Serial (`SB = $FF01`, `SC = $FF02 = 0x81`)
+- **`.gb` ROM Header (`src/arch/bm_z80.c`)**: Emits a 32 KB ROM with `NOP; JP 0x0150` at `$0100`, the 48-byte Nintendo logo (`$0104–$0133`), header checksum (`$014D`), global checksum (`$014E–$014F`), and startup stub (`DI; LD SP, $DFFF; CALL init/main; HALT`).
+
+### DMG PPU Mandelbrot (`examples/mandelbrot_gb.c`)
+- Turns off LCD (`LCDC = 0x00` at `$FF40`) for unrestricted VRAM access, sets `BGP = 0xE4`, and maps **252 unique 2bpp 8×8 tiles** (`0..251` at `$8000–$8FBF`) centered in the `32×32` `$9800` tilemap (`144×112` pixels, border filled with solid dark tile `255`).
+- Computes `Q4.6` (`1.0 = 64`, `max_iter = 24`) with vertical symmetry and **2×2 Bayer ordered dithering** over the 4 hardware shades, then enables `LCDC = 0x91`.
+
+### Building & Running in CFabric's Built-in Game Boy Emulator
+```sh
+make gb-mandelbrot
+./build/gb/gb_cli --rom build/gb/mandel_gb.gb --frames 25000 --ppm build/gb/mandel_gb.ppm
+```
+
+### 5. Amstrad CPC
 - Uses a **Motorola 6845 CRTC** paired with a **Gate Array** for palette/mode selection (`Mode 0`: 160×200×16, `Mode 1`: 320×200×4, `Mode 2`: 640×200×2) mapped directly into Z80 RAM (`0xC000`–`0xFFFF` by default).

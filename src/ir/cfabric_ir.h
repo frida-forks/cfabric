@@ -832,6 +832,7 @@ typedef struct {
     uint8_t  *jit_buf;
     uint32_t  jit_len;
     uint16_t  z80_code_base;
+    uint8_t   z80_is_gb;       /* 1 = Game Boy Sharp SM83 (LR35902) mode */
     uint16_t  m6502_code_base;
     uint16_t  m6502_stack_top;
     uint8_t   m6502_target;    /* 0=raw, 1=c64(.prg), 2=apple2(.a2), 3=apple1(.a1/.mon) */

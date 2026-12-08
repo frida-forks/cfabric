@@ -1274,6 +1274,12 @@ int main(int argc, char **argv) {
             g_cf.cli_flags |= CLI_BARE_METAL;
             continue;
         }
+        if (strcmp(a, "--arch=gb") == 0 || strcmp(a, "--arch=sm83") == 0) {
+            g_cf.target_arch = ARCH_Z80;
+            g_cf.z80_is_gb = 1u;
+            g_cf.cli_flags |= CLI_BARE_METAL;
+            continue;
+        }
         if (strcmp(a, "--arch=6502") == 0) {
             g_cf.target_arch = ARCH_6502;
             g_cf.cli_flags |= CLI_BARE_METAL;
@@ -1458,7 +1464,10 @@ int main(int argc, char **argv) {
                 g_cf.z80_code_base = 0x8000u;
             else if (olen >= 4 && strcmp(out_path + olen - 4, ".rom") == 0)
                 g_cf.z80_code_base = 0x4011u;
+            else if (olen >= 3 && strcmp(out_path + olen - 3, ".gb") == 0)
+                g_cf.z80_is_gb = 1u;
         }
+        if (g_cf.z80_is_gb) g_cf.z80_code_base = 0x015Du;
     }
     if (g_cf.target_arch == ARCH_6502) {
         g_cf.m6502_target = 0u;

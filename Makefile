@@ -259,6 +259,11 @@ z80-mandelbrot: $(TARGET)
 	./$(TARGET) --arch=z80 -o build/z80/mandel_spectrum.sna examples/mandelbrot_spectrum.c
 	./$(TARGET) --arch=z80 -o build/z80/mandel_msx.rom examples/mandelbrot_msx.c
 
+gb-mandelbrot: $(TARGET)
+	@mkdir -p build/gb
+	./$(TARGET) --arch=gb -o build/gb/mandel_gb.gb examples/mandelbrot_gb.c
+	$(CC) -O2 -std=c99 examples/c/gameboy/gb_cli.c -o build/gb/gb_cli
+
 test-6502-enc:
 	@python3 tests/test_6502_enc.py
 

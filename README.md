@@ -57,11 +57,14 @@ Espressif's `xtensa-esp-elf-as` (`make test-xtensa-enc`, 89/89). Not yet:
 ESP-IDF / windowed ABI, floating point, 64-bit integers, global initializers
 and libc. See [`docs/xtensa-plan.md`](docs/xtensa-plan.md).
 
-**Experimental (Z80):** `--arch=z80` compiles the 16-bit/8-bit integer C subset
+**Experimental (Z80 / Game Boy SM83):** `--arch=z80` compiles the 16-bit/8-bit integer C subset
 to Zilog Z80 machine code for CP/M (`.com`, `ORG 0x0100`), ZX Spectrum 48K
-(`.sna`, `ORG 0x8000`), and MSX1 cartridges (`.rom`, `ORG 0x4011`). Validated
-against `sjasmplus` (`make test-z80-enc`) and `z80_bdos_run` / `openMSX`.
-See [`docs/z80-8bit-graphics.md`](docs/z80-8bit-graphics.md) and `make z80-mandelbrot`.
+(`.sna`, `ORG 0x8000`), and MSX1 cartridges (`.rom`, `ORG 0x4011`); `--arch=gb`
+(`--arch=sm83` or `-o *.gb`) targets the Game Boy Sharp SM83 CPU and 32 KB
+`.gb` ROMs (`ORG 0x015D`). Validated against `sjasmplus` (`make test-z80-enc`),
+`z80_bdos_run`, `openMSX`, and `cfabric`'s built-in Game Boy emulator (`gb_cli`).
+See [`docs/z80-8bit-graphics.md`](docs/z80-8bit-graphics.md), `make z80-mandelbrot`,
+and `make gb-mandelbrot`.
 
 **Experimental (6502):** `--arch=6502` compiles the 16-bit/8-bit integer C subset
 to MOS 6502 machine code using Zero Page (`$02..$0F`) virtual registers and a

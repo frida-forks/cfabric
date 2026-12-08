@@ -142,3 +142,14 @@ void z80_call_cc(Z80Buf *b, Z80CC cc, uint16_t addr) {
 void z80_ret(Z80Buf *b) { z80_emit8(b, 0xc9u); }
 void z80_ret_cc(Z80Buf *b, Z80CC cc) { z80_emit8(b, (uint8_t)(0xc0u | ((cc & 7u) << 3))); }
 void z80_rst(Z80Buf *b, uint8_t vec) { z80_emit8(b, (uint8_t)(0xc7u | (vec & 0x38u))); }
+
+void sm83_ld_hl_sp_d(Z80Buf *b, int8_t d) { z80_emit8(b, 0xf8u); z80_emit8(b, (uint8_t)d); }
+void sm83_add_sp_d(Z80Buf *b, int8_t d)    { z80_emit8(b, 0xe8u); z80_emit8(b, (uint8_t)d); }
+void sm83_ldh_n_a(Z80Buf *b, uint8_t n)    { z80_emit8(b, 0xe0u); z80_emit8(b, n); }
+void sm83_ldh_a_n(Z80Buf *b, uint8_t n)    { z80_emit8(b, 0xf0u); z80_emit8(b, n); }
+void sm83_ld_nn_a(Z80Buf *b, uint16_t nn)  { z80_emit8(b, 0xeau); z80_emit16(b, nn); }
+void sm83_ld_a_nn(Z80Buf *b, uint16_t nn)  { z80_emit8(b, 0xfau); z80_emit16(b, nn); }
+void sm83_bit_r(Z80Buf *b, uint8_t bit, Z80Reg8 r) {
+    z80_emit8(b, 0xcbu);
+    z80_emit8(b, (uint8_t)(0x40u | ((bit & 7u) << 3) | (r & 7u)));
+}
