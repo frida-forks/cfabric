@@ -119,7 +119,7 @@ typedef struct {
     uint8_t enum_kind, access;
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
     bool abstract, sealed, interface, dispatch_ready, resolving_dispatch, gobject, fundamental, binding_source;
-    bool floating, error_type, managed_fields, no_type_id, native_gvalue;
+    bool floating, error_type, managed_fields, no_type_id, native_gvalue, native_weakref;
     bool thread_pool, thread_pool_members;
 } VRecord;
 
@@ -661,6 +661,9 @@ void vala_define_gvalue(VParser *p, VRecord *record);
 VExpr vala_construct_gvalue(VParser *p, VType type, VExpr *args, uint8_t count);
 void vala_copy_gvalue(VParser *p, uint16_t destination, uint16_t source, bool initialize);
 void vala_clear_gvalue(VParser *p, uint16_t value);
+VExpr vala_construct_weakref(VParser *p, VType type, VExpr *args, uint8_t count);
+void vala_copy_weakref(VParser *p, uint16_t destination, uint16_t source, bool initialize);
+void vala_clear_weakref(VParser *p, uint16_t value);
 VExpr vala_new_gobject(VParser *p, VType type);
 VExpr vala_new_gobject_with(VParser *p, VType type, uint16_t gtype, VObjectArgument *properties, uint8_t count);
 VExpr vala_new_fundamental(VParser *p, VType type);

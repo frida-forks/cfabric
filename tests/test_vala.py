@@ -5138,6 +5138,34 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_native_weakref(directory, hosted):
+    source = fixture(directory, "native_weakref.vala", """
+        public class Observed : GLib.Object { }
+        delegate GLib.Object? Probe ();
+        Probe observe (Observed object) {
+            GLib.WeakRef reference = GLib.WeakRef (object);
+            GLib.WeakRef duplicate = reference;
+            reference.set (null);
+            return () => duplicate.get ();
+        }
+        int main () {
+            Observed? object = new Observed ();
+            Probe probe = observe (object);
+            GLib.Object? observed = probe ();
+            if (observed != object) return 1;
+            observed = null;
+            object = null;
+            return probe () == null ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_weakref"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_native_gvalue(directory, hosted):
     source = fixture(directory, "native_gvalue.vala", """
         public class Named : GLib.Object {
@@ -5696,6 +5724,7 @@ def main():
         test_array_references(directory, hosted)
         test_numeric_ordering(directory, hosted)
         test_scalar_strings(directory, hosted)
+        test_native_weakref(directory, hosted)
         test_native_gvalue(directory, hosted)
         test_param_spec_fields(directory, hosted)
         test_native_properties(directory, hosted)

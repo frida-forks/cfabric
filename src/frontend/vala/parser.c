@@ -1790,8 +1790,14 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
     if (p->binding_source) {
         vala_binding_record(p, record, attr);
         if (!record->is_class && !record->enum_kind && !record->error_type &&
-            cf_str_eq(p->space, CF_STR_LIT("GLib")) && cf_str_eq(name, CF_STR_LIT("Value")))
-            vala_define_gvalue(p, record);
+            cf_str_eq(p->space, CF_STR_LIT("GLib"))) {
+            if (cf_str_eq(name, CF_STR_LIT("Value"))) vala_define_gvalue(p, record);
+            if (cf_str_eq(name, CF_STR_LIT("WeakRef"))) {
+                record->native_weakref = record->managed_fields = record->defined = true;
+                record->size = record->align = cf_ptr_size();
+                record->cprefix = CF_STR_LIT("g_weak_ref_");
+            }
+        }
     }
     skip_record_header(p);
     if (enum_type || error_type || record->native_gvalue) {

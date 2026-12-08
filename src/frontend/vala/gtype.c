@@ -800,6 +800,37 @@ void vala_copy_gvalue(VParser *p, uint16_t destination, uint16_t source, bool in
     vala_branch(p, OP_LABEL, V_NONE, done);
 }
 
+VExpr vala_construct_weakref(VParser *p, VType type, VExpr *args, uint8_t count) {
+    if (count != 1 || args[0].argument_mode != V_IN)
+        cf_die(vala_line(p), "Vala: GLib.WeakRef requires one nullable object");
+    VExpr value = vala_rvalue(p, args[0]);
+    if (value.type.base != V_NULL && !vala_is_gobject(p, value.type))
+        cf_die(vala_line(p), "Vala: GLib.WeakRef requires a GObject");
+    uint16_t address = vala_stack(p, cf_ptr_size(), cf_ptr_size());
+    native(p, "g_weak_ref_init", VT(TY_VOID), (VExpr[]){pointer(address), pointer(value.wire)}, 2);
+    vala_discard(p, value);
+    VExpr result = vala_value(type, address);
+    result.temporary_record = result.owned_reference = true;
+    return result;
+}
+
+void vala_copy_weakref(VParser *p, uint16_t destination, uint16_t source, bool initialize) {
+    VExpr object = native(p, "g_weak_ref_get", VP(TY_VOID), (VExpr[]){pointer(source)}, 1);
+    native(p, initialize ? "g_weak_ref_init" : "g_weak_ref_set", VT(TY_VOID),
+           (VExpr[]){pointer(destination), object}, 2);
+    uint32_t done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, object.wire, done);
+    native(p, "g_object_unref", VT(TY_VOID), &object, 1);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+}
+
+void vala_clear_weakref(VParser *p, uint16_t value) {
+    uint32_t done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, vala_load_pointer(p, value, 0), done);
+    native(p, "g_weak_ref_clear", VT(TY_VOID), (VExpr[]){pointer(value)}, 1);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+}
+
 static void emit_value_callback(VParser *p, unsigned kind) {
     IPCore *core = begin_helper(p, p->unit->fundamental_value_cores[kind]);
     uint16_t value = vala_read_parameter(p, VP(TY_VOID));

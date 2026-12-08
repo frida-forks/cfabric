@@ -122,7 +122,8 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
             decl.name = tokens[pos + 1].text;
             decl.usable = !index->posix && parent >= 0 &&
                 cf_str_eq(index->items[parent].name, CF_STR_LIT("GLib")) &&
-                cf_str_eq(decl.name, CF_STR_LIT("Value"));
+                (cf_str_eq(decl.name, CF_STR_LIT("Value")) ||
+                 cf_str_eq(decl.name, CF_STR_LIT("WeakRef")));
         }
         else if (parent >= 0 && index->items[parent].kind == B_NAMESPACE &&
                  vala_word(tokens[pos], CF_STR_LIT("const")))
@@ -227,6 +228,9 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         }
         if (decl.kind == B_PROPERTY) decl.usable &= !unsupported && !index->posix;
         if (decl.kind == B_METHOD || decl.kind == B_DELEGATE) decl.usable &= !unsupported && !body;
+        if (decl.kind == B_METHOD && parent >= 0 && index->items[parent].kind == B_STRUCT &&
+            cf_str_eq(index->items[parent].name, CF_STR_LIT("WeakRef")) &&
+            cf_str_eq(decl.name, CF_STR_LIT("WeakRef"))) decl.usable = false;
         if (decl.kind == B_METHOD && parent >= 0 && index->items[parent].kind == B_NAMESPACE) {
             CfStr owner = index->items[parent].name;
             bool glib = cf_str_eq(owner, CF_STR_LIT("GLib"));
@@ -254,7 +258,8 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         int id = (int)index->count;
         index->items = vala_grow(index->items, &index->capacity, sizeof(*index->items), index->count + 1);
         index->items[index->count++] = decl;
-        if (body && decl.kind >= B_NAMESPACE && decl.kind <= B_INTERFACE)
+        if (body && ((decl.kind >= B_NAMESPACE && decl.kind <= B_INTERFACE) ||
+                     (decl.kind == B_STRUCT && decl.usable && cf_str_eq(decl.name, CF_STR_LIT("WeakRef")))))
             index_scope(index, body + 1, close_group(tokens, body, '}') - 1, id);
     }
 }
