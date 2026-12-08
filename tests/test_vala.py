@@ -5598,6 +5598,26 @@ def test_native_gvalue(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_get_native_object_class(directory, hosted):
+    source = fixture(directory, "native_object_class.vala", """
+        public class NativeNamed : GLib.Object {
+            public string label { get; set; }
+        }
+        int main () {
+            var value = new NativeNamed ();
+            unowned GLib.ObjectClass klass = value.get_class ();
+            unowned GLib.ParamSpec? info = klass.find_property ("label");
+            return info != null && info.value_type == typeof (string) ? 42 : 1;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_object_class"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_param_spec_fields(directory, hosted):
     source = fixture(directory, "param_spec_fields.vala", """
         int main () {
@@ -6140,6 +6160,7 @@ def main():
         test_object_constructor_prelude(directory, hosted)
         test_native_weakref(directory, hosted)
         test_native_gvalue(directory, hosted)
+        test_get_native_object_class(directory, hosted)
         test_param_spec_fields(directory, hosted)
         test_native_properties(directory, hosted)
         test_byte_array_string_cast(directory, hosted)
