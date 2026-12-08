@@ -1964,6 +1964,28 @@ def test_array_membership(directory, hosted):
     assert "membership requires an array or string on the right" in invalid.stderr
 
 
+def test_posix_stat(directory, hosted):
+    source = fixture(directory, "posix_stat.vala", """
+        int main (string[] args) {
+            int fd = Posix.open (args[1], Posix.O_RDONLY);
+            if (fd < 0) return 1;
+            Posix.Stat status;
+            int rc = Posix.fstat (fd, out status);
+            Posix.close (fd);
+            if (rc != 0 || status.st_size != 4 || status.st_uid != Posix.geteuid ()) return 2;
+            Posix.Stat copy = status;
+            return (copy.st_mode & 0777) == 0600 ? 42 : 3;
+        }
+    """)
+    sample = fixture(directory, "stat_input", "test")
+    sample.chmod(0o600)
+    expect(run(CFABRIC, "--pkg", "posix", source, sample), code=42)
+    if hosted:
+        executable = directory / "posix_stat"
+        expect(run(CFABRIC, "--pkg", "posix", "-o", executable, source))
+        expect(run(executable, sample), code=42)
+
+
 def test_native_string_constants(directory, hosted):
     source = fixture(directory, "native_string_constants.vala", """
         const string COMBINED = GLib.FileAttribute.STANDARD_SIZE + "," + FileAttribute.STANDARD_NAME;
@@ -5757,6 +5779,7 @@ def main():
         test_source_semantics(directory, hosted)
         test_regex_literals(directory, hosted)
         test_array_membership(directory, hosted)
+        test_posix_stat(directory, hosted)
         test_native_string_constants(directory, hosted)
         test_native_enum_constants(directory, hosted)
         test_utf8_byte_copy(directory, hosted)

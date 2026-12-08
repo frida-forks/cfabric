@@ -119,7 +119,7 @@ typedef struct {
     uint8_t enum_kind, access;
     bool is_class, defined, laying_out, foreign, compact, opaque, ref_function_void;
     bool abstract, sealed, interface, dispatch_ready, resolving_dispatch, gobject, fundamental, binding_source;
-    bool floating, error_type, managed_fields, no_type_id, native_gvalue, native_weakref;
+    bool floating, error_type, managed_fields, no_type_id, native_gvalue, native_weakref, native_c_layout;
     bool thread_pool, thread_pool_members;
 } VRecord;
 
@@ -691,6 +691,7 @@ int vala_extern(VParser *p, const char *name, CType result, const CType *types,
                 uint8_t count, bool variadic);
 const VBinding *vala_binding(CfStr path, bool posix);
 bool vala_posix_constant(CfStr name, int64_t *value);
+void vala_native_record_layout(VParser *p, VRecord *record);
 int64_t vala_native_constant(VParser *p, CfStr header, CfStr name);
 uint32_t vala_native_string_constant(VParser *p, CfStr header, CfStr name);
 const VBinding *vala_method_binding(VType receiver, CfStr name);

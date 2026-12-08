@@ -191,6 +191,66 @@ void vala_prepare_native_slots(VParser *p) {
 }
 
 typedef struct {
+    VParser *parser;
+    VRecord *record;
+} RecordProbe;
+
+static bool write_record_layout(FILE *file, void *data) {
+    const RecordProbe *probe = data;
+    const VRecord *record = probe->record;
+    CfStr type = record->c_name;
+    if (type.len <= 7 || memcmp(type.ptr, "struct ", 7) ||
+        !identifier(cf_str(type.ptr + 7, type.len - 7)) ||
+        fputs("#include <stddef.h>\n", file) == EOF || !headers(file, record->c_header) ||
+        fputs("#define CF_U32(x) ((x)&255), (((x)>>8)&255), (((x)>>16)&255), (((x)>>24)&255)\n", file) == EOF ||
+        !start_probe_array(file)) return false;
+    if (fprintf(file, "CF_U32(sizeof(%.*s)),CF_U32(_Alignof(%.*s)),\n",
+                CF_STR_FMT(type), CF_STR_FMT(type)) < 0) return false;
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        const VField *field = &probe->parser->unit->fields[record->first_field + i];
+        if (!identifier(field->name) ||
+            fprintf(file, "CF_U32(offsetof(%.*s,%.*s)),CF_U32(sizeof(((%.*s*)0)->%.*s)),\n",
+                    CF_STR_FMT(type), CF_STR_FMT(field->name), CF_STR_FMT(type), CF_STR_FMT(field->name)) < 0)
+            return false;
+    }
+    return fputs("};\n", file) != EOF;
+}
+
+static bool probe_u32(FILE *file, uint32_t *value) {
+    uint32_t result = 0;
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        int byte = fgetc(file);
+        if (byte == EOF) return false;
+        result |= (uint32_t)byte << shift;
+    }
+    *value = result;
+    return true;
+}
+
+static bool read_record_layout(FILE *file, void *data) {
+    RecordProbe *probe = data;
+    VRecord *record = probe->record;
+    if (!probe_u32(file, &record->size) || !probe_u32(file, &record->align) ||
+        !record->size || record->size > INT32_MAX || !record->align ||
+        (record->align & (record->align - 1))) return false;
+    for (uint32_t i = 0; i < record->field_count; i++) {
+        VField *field = &probe->parser->unit->fields[record->first_field + i];
+        uint32_t size;
+        if (!probe_u32(file, &field->offset) || !probe_u32(file, &size) ||
+            size != vala_size(probe->parser, field->type) ||
+            size > record->size || field->offset > record->size - size) return false;
+    }
+    return true;
+}
+
+void vala_native_record_layout(VParser *p, VRecord *record) {
+    RecordProbe probe = {p, record};
+    if (!run_probe(&probe, write_record_layout, read_record_layout))
+        cf_die(vala_line(p), "Vala: cannot resolve native layout for '%.*s'", CF_STR_FMT(record->name));
+    record->defined = true;
+}
+
+typedef struct {
     CfStr header, name;
     int64_t value;
 } ConstantProbe;

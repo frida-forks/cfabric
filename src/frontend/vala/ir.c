@@ -536,7 +536,7 @@ static void copy_record(VParser *p, VType type, uint16_t destination, uint16_t s
         if (!*core) *core = vala_native_core(p, initialize ? "copy_struct" : "assign_struct", 2) + 1;
         VExpr args[] = {vala_value(VP(TY_VOID), destination), vala_value(VP(TY_VOID), source)};
         vala_call_abi(p, OP_CORE_CALL, *core - 1, VT(TY_VOID), args, 2, 2);
-    } else if (record->size > 64 || record->managed_fields) {
+    } else if (record->size > 64 || record->managed_fields || record->native_c_layout) {
         vala_copy(p, destination, source, record->size, record->align);
     } else {
         /* Keep small, typed fields visible to scalar replacement. */

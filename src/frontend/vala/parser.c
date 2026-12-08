@@ -258,6 +258,7 @@ uint16_t vala_builtin_type(CfStr name, CfStr space) {
     if (cf_str_eq(name, CF_STR_LIT("size_t"))) return cf_ptr_size() == 4 ? TY_U32 : TY_U64;
     if (cf_str_eq(name, CF_STR_LIT("ssize_t"))) return cf_ptr_size() == 4 ? TY_I32 : TY_I64;
     if (cf_str_eq(name, CF_STR_LIT("mode_t"))) return g_cf.target_os == CF_OS_DARWIN ? TY_U16 : TY_U32;
+    if (cf_str_eq(name, CF_STR_LIT("uid_t")) || cf_str_eq(name, CF_STR_LIT("gid_t"))) return TY_U32;
     if (cf_str_eq(name, CF_STR_LIT("off_t")) || cf_str_eq(name, CF_STR_LIT("time_t")))
         return cf_ptr_size() == 4 ? TY_I32 : TY_I64;
     return UINT16_MAX;
@@ -1789,6 +1790,8 @@ static bool record_declaration(VParser *p, bool predeclare, VAttributes attr, ui
     if (error_type) vala_error_domain(p, record, attr);
     if (p->binding_source) {
         vala_binding_record(p, record, attr);
+        record->native_c_layout = !record->is_class && !record->enum_kind && !record->error_type &&
+            cf_str_eq(p->space, CF_STR_LIT("Posix")) && cf_str_eq(name, CF_STR_LIT("Stat"));
         if (!record->is_class && !record->enum_kind && !record->error_type &&
             cf_str_eq(p->space, CF_STR_LIT("GLib"))) {
             if (cf_str_eq(name, CF_STR_LIT("Value"))) vala_define_gvalue(p, record);
@@ -2056,6 +2059,10 @@ static void mark_lock_fields(VParser *p) {
 
 static void layout(VParser *p, VRecord *record) {
     if (record->defined) return;
+    if (record->native_c_layout) {
+        vala_native_record_layout(p, record);
+        return;
+    }
     if (record->laying_out) cf_die(vala_line(p), "Vala: recursive value type '%.*s'", CF_STR_FMT(record->name));
     record->laying_out = true;
     uint64_t size = 0, private_size = 0, class_private_size = 0;
