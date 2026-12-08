@@ -3126,7 +3126,9 @@ static void emit_return(VParser *p, VExpr value) {
     }
     if (p->function->property_accessor && p->function->setter && !p->function->automatic_accessor)
         vala_notify_property(p, p->function);
-    for (uint8_t i = 0; i < p->function->count; i++) {
+    /* A default expression has its own scope and never returns the callee's outputs. */
+    uint8_t param_count = p->function->parameter_default ? 0 : p->function->count;
+    for (uint8_t i = 0; i < param_count; i++) {
         const VLocal *local_var = &p->locals[i];
         if (p->unit->params[p->function->params + i].mode != V_OUT) continue;
         VExpr output = local_var->value;
@@ -4225,7 +4227,7 @@ static void prepare_defaults(VParser *p) {
                 .name = CF_STR_LIT("<parameter default>"), .space = function->space,
                 .record = function->record, .result = param->type, .core = core,
                 .params = function->params, .count = j, .body = param->initializer,
-                .expression_body = true,
+                .expression_body = true, .parameter_default = true,
             };
         }
     }

@@ -1160,9 +1160,9 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         VExpr storage = param->mode == V_OUT ? outputs[i] : argument_storage(args[i], value_type);
         validate_native_array(p, vala_rvalue(p, storage));
     }
-    for (uint8_t i = 0; i < function->count; i++) {
-        if (args[i].argument_mode != V_OUT) continue;
-        assign_output(p, args[i], outputs[i]);
+    if (!function->parameter_default) {
+        for (uint8_t i = 0; i < function->count; i++)
+            if (args[i].argument_mode == V_OUT) assign_output(p, args[i], outputs[i]);
     }
     if (op == OP_CORE_CALL && contracts->requires) {
         VUnit *u = p->unit;

@@ -6193,6 +6193,31 @@ def test_checked_multidimensional_arrays():
         assert result.returncode == 1 and "conflicts with a live unowned view" in result.stderr, result.stderr
 
 
+def test_defaults_after_outputs(directory, hosted):
+    source = fixture(directory, "defaults_after_outputs.vala", """
+        int stored = 20;
+        int snapshot () { return stored; }
+
+        void set (out int value, int first = snapshot (), int second = snapshot ()) {
+            value = first + second + 2;
+        }
+
+        int main () {
+            set (out stored);
+            return stored;
+        }
+    """)
+    result = run(CFABRIC, source)
+    expect(result, code=42)
+    assert not result.stderr, result.stderr
+    if hosted:
+        executable = directory / "defaults_after_outputs"
+        result = run(CFABRIC, "-o", executable, source)
+        expect(result)
+        assert not result.stderr, result.stderr
+        expect(run(executable), code=42)
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     disabled = enabled.returncode and "disabled at build time" in enabled.stderr
@@ -6208,6 +6233,7 @@ def main():
         directory = Path(tmp)
         hosted = platform.machine() in ("arm64", "aarch64")
         test_source_semantics(directory, hosted)
+        test_defaults_after_outputs(directory, hosted)
         test_regex_literals(directory, hosted)
         test_array_membership(directory, hosted)
         test_posix_realpath(directory, hosted)

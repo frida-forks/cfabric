@@ -158,6 +158,7 @@ typedef struct {
     uint8_t abi_count, abi_order[MAX_CALL_ARGS], native_array_length, async_outputs;
     uint16_t capture_count;
     bool receiver, receiver_last, ctor, entry, private, external, variadic, floating_result, expression_body;
+    bool parameter_default;
     bool closure_context, modifies_receiver, protected, virtual_decl, abstract, override;
     bool property_accessor, setter, automatic_accessor, class_constructor;
     bool class_block, class_method;
