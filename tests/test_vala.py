@@ -6293,6 +6293,40 @@ def test_signal_closure_receiver(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_generic_array_steal(directory, hosted):
+    source = fixture(directory, "generic_array_steal.vala", """
+        class Marker : GLib.Object {
+            public int number = 39;
+        }
+        int main () {
+            var words = new GLib.GenericArray<string> ();
+            string[] empty = words.steal ();
+            if (empty.length != 0) return 1;
+            words.add ("first");
+            words.add ("second");
+            string[] moved = words.steal ();
+            words.add ("replacement");
+            if (moved.length != 2 || moved[0] != "first" || moved[1] != "second" ||
+                words.length != 1 || words[0] != "replacement") return 2;
+            var numbers = new GLib.GenericArray<int> ();
+            numbers.add (-1);
+            numbers.add (4);
+            int[] packed = numbers.steal ();
+            if (numbers.length != 0 || packed.length != 2) return 3;
+            var objects = new GLib.GenericArray<Marker> ();
+            objects.add (new Marker ());
+            Marker[] saved = objects.steal ();
+            if (objects.length != 0 || saved.length != 1) return 4;
+            return saved[0].number + packed[0] + packed[1];
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "generic_array_steal"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_generic_array_sort(directory, hosted):
     source = fixture(directory, "generic_array_sort.vala", """
         public class Ranked : GLib.Object {
@@ -7451,6 +7485,7 @@ def main():
         test_scalar_strings(directory, hosted)
         test_signal_closure_receiver(directory, hosted)
         test_generic_array_sort(directory, hosted)
+        test_generic_array_steal(directory, hosted)
         test_object_constructor_prelude(directory, hosted)
         test_native_weakref(directory, hosted)
         test_native_floating_variants(directory, hosted)

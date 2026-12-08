@@ -694,25 +694,8 @@ bool vala_collection_release(VParser *p, VExpr value) {
     return true;
 }
 
-static VExpr collection_array_data(VParser *p, VExpr receiver, VType element, bool packed) {
-    receiver = vala_rvalue(p, receiver);
-    VType integer = VT(TY_I32), size = VT(TY_U32);
-    VExpr length = {.type = size, .place = V_MEMORY, .wire = receiver.wire, .offset = (int32_t)cf_ptr_size()};
-    VType type = element;
-    type.array = 1;
-    type.unowned = true;
-    type.element_nullable = element.nullable;
-    type.nullable = false;
-    VExpr view = vala_value(type, pointer_field(p, receiver.wire, 0).wire);
-    view.length = vala_convert(p, length, integer, true).wire;
-    if (packed || element.stars || reference_element(p, element)) {
-        if (receiver.owned_reference) view = vala_own(p, view);
-        vala_discard(p, receiver);
-        return view;
-    }
-
-    /* GPtrArray stores scalar elements in pointer-sized slots. Convert
-     * those entries into the packed layout of a Vala value array. */
+static VExpr copy_pointer_array(VParser *p, VExpr view, bool transfer) {
+    VType integer = VT(TY_I32), element = vala_array_element(view.type);
     VExpr copy = vala_new_array(p, view);
     VExpr cursor = {.type = integer, .place = V_SLOT, .wire = vala_slot(p, integer)};
     vala_assign(p, cursor, vala_value(integer, vala_int(p, 0)), true);
@@ -724,12 +707,63 @@ static VExpr collection_array_data(VParser *p, VExpr receiver, VType element, bo
     uint16_t offset = vala_op(p, OP_MUL, index, vala_int(p, cf_ptr_size()));
     uint16_t address = vala_op(p, OP_ADD, view.wire, offset);
     VExpr value = element_result(p, element, pointer_field(p, address, 0).wire);
+    if (transfer) value = owned_glib_element(p, value);
     vala_assign(p, vala_array_item(p, copy, index), value, true);
     vala_assign(p, cursor, vala_value(integer, vala_op(p, OP_ADD, index, vala_int(p, 1))), false);
     vala_branch(p, OP_JMP, V_NONE, loop);
     vala_branch(p, OP_LABEL, V_NONE, done);
-    vala_discard(p, receiver);
     return copy;
+}
+
+static VType collection_array_type(VType element) {
+    element.array = 1;
+    element.element_nullable = element.nullable;
+    element.nullable = false;
+    return element;
+}
+
+static VExpr collection_array_data(VParser *p, VExpr receiver, VType element, bool packed) {
+    receiver = vala_rvalue(p, receiver);
+    VExpr length = {.type = VT(TY_U32), .place = V_MEMORY, .wire = receiver.wire, .offset = (int32_t)cf_ptr_size()};
+    VType type = collection_array_type(element);
+    type.unowned = true;
+    VExpr view = vala_value(type, pointer_field(p, receiver.wire, 0).wire);
+    view.length = vala_convert(p, length, VT(TY_I32), true).wire;
+    if (packed || element.stars || reference_element(p, element)) {
+        if (receiver.owned_reference) view = vala_own(p, view);
+    } else {
+        /* GPtrArray stores scalars in pointer-sized slots. */
+        view = copy_pointer_array(p, view, false);
+    }
+    vala_discard(p, receiver);
+    return view;
+}
+
+static VExpr steal_pointer_array(VParser *p, VExpr receiver, VType element) {
+    const VBinding steal = {"GenericArray.steal", "g_ptr_array_steal", PTR, {PTR, PTR}, 2, false, V_BIND_GLIB};
+    const VBinding release = {"g_free", "g_free", TYPE(TY_VOID), {PTR}, 1, false, V_BIND_GLIB};
+    VType size = VT(cf_ptr_size() == 4 ? TY_U32 : TY_U64), pointer = VP(TY_VOID);
+    uint16_t address = vala_stack(p, cf_ptr_size(), cf_ptr_size());
+    VExpr args[] = {vala_value(pointer, receiver.wire), vala_value(pointer, address)};
+    VExpr data = vala_call_binding(p, &steal, args, 2);
+    vala_discard(p, receiver);
+    VExpr length = vala_rvalue(p, (VExpr){.type = size, .place = V_MEMORY, .wire = address});
+    vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LS,
+                                  length.wire, vala_int(p, INT32_MAX), V_NONE, 0));
+    VExpr view = vala_value(collection_array_type(element), data.wire);
+    view.length = vala_convert(p, length, VT(TY_I32), true).wire;
+    VExpr slot = {.type = pointer, .place = V_SLOT, .wire = vala_slot(p, pointer)};
+    vala_assign(p, slot, data, true);
+    uint32_t done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, data.wire, done);
+    /* Move entries into ordinary Vala storage, with room for its terminator. */
+    VExpr array = copy_pointer_array(p, view, true);
+    vala_assign(p, slot, vala_value(pointer, array.wire), false);
+    vala_call_binding(p, &release, &data, 1);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    view.wire = vala_rvalue(p, slot).wire;
+    view.owned_reference = true;
+    return view;
 }
 
 bool vala_collection_property(VParser *p, VExpr receiver, CfStr name, VExpr *result) {
@@ -880,6 +914,10 @@ static VExpr sequence_method(VParser *p, VExpr storage, VExpr receiver, CfStr na
             cf_die(vala_line(p), "Vala: get requires one index");
         vala_collection_index(p, receiver, args[0], storage.owned_reference, &result);
         return result;
+    }
+    if (record->collection == V_COLLECTION_ARRAY && cf_str_eq(name, CF_STR_LIT("steal"))) {
+        if (count) cf_die(vala_line(p), "Vala: GenericArray.steal takes no arguments");
+        return steal_pointer_array(p, receiver, record->element_type);
     }
     if (record->collection == V_COLLECTION_ARRAY && cf_str_eq(name, CF_STR_LIT("set"))) {
         if (count != 2 || args[0].argument_mode != V_IN || args[1].argument_mode != V_IN)
