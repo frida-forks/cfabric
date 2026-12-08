@@ -4723,6 +4723,30 @@ def test_signal_disconnection(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_native_nullable_signal_result(directory, hosted):
+    if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gtk4").returncode:
+        return
+    source = fixture(directory, "native_nullable_signal_result.vala", """
+        int main () {
+            var drag = new Gtk.DragSource ();
+            drag.prepare.connect ((x, y) => {
+                if (x != 42) return null;
+                GLib.Value value = "payload";
+                return new Gdk.ContentProvider.for_value (value);
+            });
+            if (drag.prepare (0, 0) != null) return 1;
+            return drag.prepare (42, 0) != null ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gtk4")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_nullable_signal_result"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_virtual_signal(directory, hosted):
     source = fixture(directory, "native_virtual_signal.vala", """
         class ReceiverApp : GLib.Application {
@@ -7339,6 +7363,7 @@ def main():
         test_signal_disconnection(directory, hosted)
         test_native_notify(directory, hosted)
         test_native_virtual_signal(directory, hosted)
+        test_native_nullable_signal_result(directory, hosted)
         test_native_unwrapped_virtual(directory, hosted)
         test_native_boxed_signal(directory, hosted)
         test_native_signal_weakref(directory, hosted)
