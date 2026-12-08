@@ -1035,10 +1035,17 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
             bool_references[i] = vala_bridge_bool_reference(p, arg.wire, param->mode, true);
             arg = vala_value(VP(TY_I32), bool_references[i]);
         }
-        VType length_type = param->mode == V_IN ? VT(TY_I32) : VP(TY_I32);
+        uint8_t length_base = param->native_length_base ? param->native_length_base : TY_I32;
+        VType length_type = param->mode == V_IN ? VT(length_base) : VP(length_base);
+        VExpr lengths[V_MAX_ARRAY_RANK];
+        if (!param->no_length)
+            for (unsigned j = 0; j < type.array; j++) {
+                VExpr length = vala_value(param->mode == V_IN ? VT(TY_I32) : length_type, arg.lengths[j]);
+                lengths[j] = vala_convert(p, length, length_type, false);
+            }
         if (param->length_first)
             for (unsigned j = 0; j < type.array; j++)
-                lowered[used++] = vala_value(length_type, arg.lengths[j]);
+                lowered[used++] = lengths[j];
         if (vala_delegate_has_target(p, type)) {
             if (function->external) {
                 uint16_t release = vala_native_callback(p, arg, param->callback_scope, lowered + used);
@@ -1053,7 +1060,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         }
         if (!param->length_first && !param->no_length)
             for (unsigned j = 0; j < type.array; j++)
-                lowered[used++] = vala_value(length_type, arg.lengths[j]);
+                lowered[used++] = lengths[j];
     }
     if (function->receiver && function->receiver_last)
         lowered[used++] = vala_value(receiver_type, vala_rvalue(p, receiver).wire);

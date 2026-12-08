@@ -156,9 +156,16 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
                                   vala_word(tokens[i], CF_STR_LIT("ref"))))
                         unsupported = true;
                     if (i + 2 < close && vala_word(tokens[i], CF_STR_LIT("array_length_type")) &&
-                        tokens[i + 1].kind == '=' && !cf_str_eq(tokens[i + 2].text, CF_STR_LIT("int")) &&
-                        !cf_str_eq(tokens[i + 2].text, CF_STR_LIT("gint")))
-                        unsupported = true;
+                        tokens[i + 1].kind == '=') {
+                        uint8_t length = vala_native_array_length_base(tokens[i + 2].text);
+                        uint32_t attribute = i;
+                        while (attribute > pos && tokens[attribute].kind != '[') attribute--;
+                        uint32_t after = attribute > pos ? close_group(tokens, attribute, ']') : i + 3;
+                        while (after < close && tokens[after].kind == '[') after = close_group(tokens, after, ']');
+                        bool reference = vala_word(tokens[after], CF_STR_LIT("ref")) ||
+                                         vala_word(tokens[after], CF_STR_LIT("out"));
+                        if (length == TY_VOID || (length != TY_I32 && reference)) unsupported = true;
+                    }
                 }
                 arguments = true;
                 pos = close;

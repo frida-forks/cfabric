@@ -616,11 +616,11 @@ static void native_parameter_order(VFunction *fn, CType *types, const double *po
     for (uint8_t i = 0; i < count; i++) types[i] = original[fn->abi_order[i]];
 }
 
-static uint8_t native_array_length_type(VParser *p, CfStr name) {
+uint8_t vala_native_array_length_base(CfStr name) {
     if (!name.len) return TY_I32;
     static const struct { const char *name; uint8_t type; } types[] = {
         {"int", TY_I32}, {"gint", TY_I32}, {"int32_t", TY_I32}, {"gint32", TY_I32},
-        {"unsigned int", TY_U32}, {"guint", TY_U32}, {"uint32_t", TY_U32}, {"guint32", TY_U32},
+        {"unsigned int", TY_U32}, {"uint", TY_U32}, {"guint", TY_U32}, {"uint32_t", TY_U32}, {"guint32", TY_U32},
         {"int64_t", TY_I64}, {"gint64", TY_I64}, {"uint64_t", TY_U64}, {"guint64", TY_U64},
     };
     for (size_t i = 0; i < sizeof(types) / sizeof(*types); i++)
@@ -633,7 +633,13 @@ static uint8_t native_array_length_type(VParser *p, CfStr name) {
         return cf_long_size() == 4 ? TY_I32 : TY_I64;
     if (cf_str_eq(name, CF_STR_LIT("unsigned long")) || cf_str_eq(name, CF_STR_LIT("gulong")))
         return cf_long_size() == 4 ? TY_U32 : TY_U64;
-    cf_die(vala_line(p), "Vala: unsupported native array length type '%.*s'", CF_STR_FMT(name));
+    return TY_VOID;
+}
+
+static uint8_t native_array_length_type(VParser *p, CfStr name) {
+    uint8_t base = vala_native_array_length_base(name);
+    if (base == TY_VOID) cf_die(vala_line(p), "Vala: unsupported native array length type '%.*s'", CF_STR_FMT(name));
+    return base;
 }
 
 static void define_function(VParser *p, CfStr name, VType result, uint16_t mods, bool ctor,
@@ -797,14 +803,13 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             if (param_attr.destroy_notify_pos_set && scope != V_CALLBACK_NOTIFIED)
                 cf_die(vala_line(p), "Vala: destroy_notify_pos requires a notified callback");
             unsigned lengths = no_length ? 0 : type.array;
-            if (param_attr.array_length_type.len && native_array_length_type(p, param_attr.array_length_type) != TY_I32)
-                cf_die(vala_line(p), "Vala: array parameter lengths require int");
-            if (param_attr.length_pos_set &&
-                (!external || !lengths || !(param_attr.length_pos > fn->count &&
-                 param_attr.length_pos < fn->count + 2.0 && param_attr.length_pos != fn->count + 1.0)))
-                cf_die(vala_line(p), "Vala: array_length_pos must place the length next to the array");
-            bool length_first = external && lengths && param_attr.length_pos_set &&
-                                param_attr.length_pos < fn->count + 1.0;
+            uint8_t length_base = native_array_length_type(p, param_attr.array_length_type);
+            if (length_base != TY_I32 && (!external || mode != V_IN))
+                cf_die(vala_line(p), "Vala: native length types on parameters require a borrowed or owned input array");
+            if (param_attr.length_pos_set && (!external || !lengths))
+                cf_die(vala_line(p), "Vala: array_length_pos requires a native array length");
+            double position = param_attr.position_set ? param_attr.position : fn->count + 1.0;
+            bool length_first = external && lengths && param_attr.length_pos_set && param_attr.length_pos < position;
             if (abi_count + 1 + lengths + delegate_target + native_delegate_ref + (scope == V_CALLBACK_NOTIFIED) +
                 (fn->receiver && fn->receiver_last) > MAX_CALL_ARGS)
                 cf_die(vala_line(p), "Vala: too many function parameters");
@@ -812,14 +817,14 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                 .name = param_name, .type = type, .mode = mode,
                 .length_first = length_first, .no_length = no_length,
                 .initializer = initializer, .default_null = default_null,
+                .native_length_base = length_base,
                 .callback_scope = scope, .native_delegate_ref = native_delegate_ref,
                 .owned_array = owned && type.array, .owned_value = owned_value,
                 .native_terminated_array = native_terminated_array,
             };
             fn->count++;
-            double position = param_attr.position_set ? param_attr.position : fn->count;
             double length = param_attr.length_pos_set ? param_attr.length_pos : position + 0.1;
-            VType length_type = mode == V_IN ? VT(TY_I32) : VP(TY_I32);
+            VType length_type = mode == V_IN ? VT(length_base) : VP(length_base);
             if (length_first)
                 for (unsigned i = 0; i < lengths; i++) {
                     positions[abi_count] = length + i * 0.001;

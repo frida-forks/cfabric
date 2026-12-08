@@ -2444,6 +2444,31 @@ def test_nullable_values(directory, hosted):
         expect(run(exe), code=42)
 
 
+def test_native_sized_input(directory, hosted):
+    if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gio-2.0").returncode:
+        return
+    destination = directory / "native_sized_input.txt"
+    source = fixture(directory, "native_sized_input.vala", f"""
+        int main () {{
+            try {{
+                var file = GLib.File.new_for_path ("{destination}");
+                var stream = file.replace (null, false, GLib.FileCreateFlags.NONE, null);
+                size_t written;
+                string message = "abcλ42";
+                if (!stream.write_all (message.data[3:], out written, null)) return 1;
+                stream.close ();
+                return written == 4 ? 42 : 2;
+            }} catch (GLib.Error error) {{ return 3; }}
+        }}
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_sized_input"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_generic_callbacks(directory, hosted):
     if not shutil.which("pkg-config") or run("pkg-config", "--exists", "gio-2.0").returncode:
         return
@@ -4255,6 +4280,11 @@ def test_native_array_lengths(directory, hosted):
             return &value;
         }
 
+        int array_length_after_int(const int32_t *values, int extra, size_t count) {
+            if (count != 2) abort();
+            return values[0] + values[1] + extra;
+        }
+
         void array_length_before_ref(int32_t *length, int16_t **values,
                                      int16_t **copy, int32_t *copy_length) {
             if (*length != 2 || (*values)[0] != 20 || (*values)[1] != 22) abort();
@@ -4274,7 +4304,9 @@ def test_native_array_lengths(directory, hosted):
         [CCode (array_length_type = "size_t")]
         extern unowned uint8[] bad_array_length ();
         extern void array_length_before_ref ([CCode (array_length_pos = 0.5)] ref int16[] values, out int16[] copy);
+        extern int array_length_after_int ([CCode (array_length_type = "size_t", array_length_pos = 2.1)] int[] values, int n);
         int main (string[] args) {
+            if (array_length_after_int ({10, 20}, 12) != 42) return 1;
             if (args.length > 1) return bad_array_length ().length;
             int[] more = {22};
             int[] values = array_with_length_first (20, more);
@@ -5356,6 +5388,7 @@ def main():
         test_errors(directory, hosted)
         test_imported_dispatch(directory, hosted)
         test_nullable_values(directory, hosted)
+        test_native_sized_input(directory, hosted)
         test_generic_callbacks(directory, hosted)
         test_thread_pool(directory, hosted)
         test_async(directory, hosted)

@@ -134,6 +134,7 @@ typedef struct {
     bool owned_value, native_terminated_array;
     uint32_t initializer;
     uint16_t default_function;
+    uint8_t native_length_base;
     enum VCallbackScope callback_scope;
 } VParam;
 
@@ -565,6 +566,7 @@ void vala_write_bool_reference(VParser *p, uint16_t destination, uint16_t source
 uint16_t vala_load_pointer(VParser *p, uint16_t address, int32_t offset);
 void vala_store_pointer(VParser *p, uint16_t address, int32_t offset, uint16_t value);
 int vala_collection_type(VParser *p, CfStr space, CfStr name);
+uint8_t vala_native_array_length_base(CfStr name);
 int vala_thread_pool_type(VParser *p, CfStr space, CfStr name);
 void vala_declare_thread_pool_members(VParser *p, uint16_t record);
 VExpr vala_thread_pool_worker(VParser *p, VType callback);
