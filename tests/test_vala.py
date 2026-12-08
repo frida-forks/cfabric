@@ -1099,8 +1099,10 @@ int main () {
         var queue = new GLib.Queue<CollectionItem> ();
         queue.push_nth (new CollectionItem (5), 0);
         queue.push_nth (new CollectionItem (7), -1);
+        if (queue.length != 2 || new GLib.Queue<CollectionItem> ().length != 0) return 1;
         queue.reverse ();
         CollectionItem item = queue.pop_nth (0);
+        if (queue.length != 1) return 2;
         total += item.number + queue.peek_nth (0).number;
         var array = new GLib.GenericArray<CollectionItem?> (2);
         array.add (null);

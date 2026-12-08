@@ -794,9 +794,12 @@ bool vala_collection_property(VParser *p, VExpr receiver, CfStr name, VExpr *res
         *result = hash_method(p, vala_rvalue(p, receiver), CF_STR_LIT("size"), NULL, 0, false);
         return true;
     }
-    if (collection != V_COLLECTION_ARRAY && !packed) return false;
-    VExpr length = {.type = VT(TY_U32), .place = V_MEMORY, .offset = (int32_t)cf_ptr_size(),
-                    .wire = vala_rvalue(p, receiver).wire};
+    bool queue = collection == V_COLLECTION_QUEUE;
+    if (collection != V_COLLECTION_ARRAY && !packed && !queue) return false;
+    receiver = vala_rvalue(p, receiver);
+    /* A GQueue stores its length after the head and tail pointers. */
+    int32_t offset = (int32_t)cf_ptr_size() * (queue ? 2 : 1);
+    VExpr length = {.type = VT(TY_U32), .place = V_MEMORY, .offset = offset, .wire = receiver.wire};
     *result = vala_rvalue(p, length);
     vala_discard(p, receiver);
     return true;
