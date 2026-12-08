@@ -512,6 +512,14 @@ static bool string_trim(VParser *p, VExpr receiver, CfStr name, VExpr *result) {
     return true;
 }
 
+static VExpr string_contains(VParser *p, VExpr text, VExpr needle) {
+    VExpr args[] = {text, needle};
+    const VBinding search = {.path = "strstr", .symbol = "strstr", .result = VP(TY_VOID),
+                             .params = {VT(V_STRING), VT(V_STRING)}, .count = 2};
+    VExpr found = vala_call_binding(p, &search, args, 2);
+    return compare(p, found.wire, vala_int(p, 0), CC_NE, 0);
+}
+
 static bool string_search(VParser *p, VExpr receiver, CfStr name, VExpr *result) {
     bool contains = cf_str_eq(name, CF_STR_LIT("contains"));
     bool first = cf_str_eq(name, CF_STR_LIT("index_of"));
@@ -524,13 +532,17 @@ static bool string_search(VParser *p, VExpr receiver, CfStr name, VExpr *result)
     uint8_t count = arguments(p, args, 1);
     if (count < 2 || count > (contains ? 2 : 3))
         cf_die(vala_line(p), "Vala: wrong number of '%.*s' arguments", CF_STR_FMT(name));
+    if (contains) {
+        *result = string_contains(p, args[0], args[1]);
+        return true;
+    }
     VType integer = VT(TY_I32), pointer = VP(TY_VOID);
     VType word = VT(cf_ptr_size() == 4 ? TY_U32 : TY_U64);
-    uint16_t base = args[0].wire, start = base, zero = vala_int(p, 0);
+    uint16_t base = args[0].wire, start = base;
     uint16_t missing = vala_int(p, -1);
     VExpr offset = {.type = integer, .place = V_SLOT, .wire = vala_slot(p, integer)};
     uint32_t done = cf_new_label(vala_line(p));
-    if (!contains) vala_assign(p, offset, vala_value(integer, missing), true);
+    vala_assign(p, offset, vala_value(integer, missing), true);
     if (count == 3) {
         VExpr index = vala_convert(p, args[2], integer, false);
         VExpr borrowed = args[0];
@@ -558,15 +570,11 @@ static bool string_search(VParser *p, VExpr receiver, CfStr name, VExpr *result)
         inputs[2] = needle;
     }
     VExpr found = vala_call_binding(p, &search, inputs, search.count);
-    if (contains) {
-        *result = compare(p, found.wire, zero, CC_NE, 0);
-    } else {
-        vala_branch(p, OP_BRZ, found.wire, done);
-        uint16_t delta = vala_op(p, OP_SUB, found.wire, base);
-        vala_assign(p, offset, vala_convert(p, vala_value(word, delta), integer, true), true);
-        vala_branch(p, OP_LABEL, V_NONE, done);
-        *result = vala_rvalue(p, offset);
-    }
+    vala_branch(p, OP_BRZ, found.wire, done);
+    uint16_t delta = vala_op(p, OP_SUB, found.wire, base);
+    vala_assign(p, offset, vala_convert(p, vala_value(word, delta), integer, true), true);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    *result = vala_rvalue(p, offset);
     for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
     return true;
 }
@@ -2236,9 +2244,10 @@ static uint16_t membership_equal(VParser *p, VExpr needle, VExpr item) {
     return vala_rvalue(p, equal).wire;
 }
 
-static VExpr array_membership(VParser *p, VExpr needle, VExpr array) {
+static VExpr membership(VParser *p, VExpr needle, VExpr array) {
+    if (vala_types_equal(array.type, VT(V_STRING))) return string_contains(p, array, needle);
     if (!array.type.array || needle.type.array)
-        cf_die(vala_line(p), "Vala: array membership requires a value and an array");
+        cf_die(vala_line(p), "Vala: membership requires an array or string on the right");
     array = vala_rvalue(p, array);
     VType integer = VT(TY_I32), pointer = VP(TY_VOID);
     VExpr index = {.type = integer, .place = V_SLOT, .wire = vala_slot(p, integer)};
@@ -2450,7 +2459,7 @@ static VExpr expression(VParser *p, int minimum) {
             track_temporary(p, &temporary, &left);
             VExpr right = expression(p, priority + 1);
             p->temporaries = temporary.parent;
-            left = op == V_MEMBERSHIP ? array_membership(p, left, right) : binary(p, op, left, right);
+            left = op == V_MEMBERSHIP ? membership(p, left, right) : binary(p, op, left, right);
         }
     }
     p->depth--;

@@ -1961,7 +1961,7 @@ def test_array_membership(directory, hosted):
         expect(run(executable), code=42)
     invalid = run(CFABRIC, "--lang=vala", "-e", "bool invalid () { return 1 in 2; }")
     expect(invalid, code=1)
-    assert "array membership requires a value and an array" in invalid.stderr
+    assert "membership requires an array or string on the right" in invalid.stderr
 
 
 def test_native_enum_constants(directory, hosted):
@@ -2034,6 +2034,21 @@ def test_regex_literals(directory, hosted):
                      "void main () { var regex = " + literal + "; }")
         expect(result, code=1)
         assert diagnostic in result.stderr, result.stderr
+
+
+def test_string_membership(directory, hosted):
+    source = fixture(directory, "string_membership.vala", """
+        int main () {
+            string word = "aλbc";
+            if (!("λ" in word) || "ab" in word || !("" in "")) return 1;
+            return ("%s".printf ("bc") in "%s".printf (word)) ? 42 : 2;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "string_membership"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
 
 
 def test_native_list_results(directory, hosted):
@@ -5512,6 +5527,7 @@ def main():
         test_regex_literals(directory, hosted)
         test_array_membership(directory, hosted)
         test_native_enum_constants(directory, hosted)
+        test_string_membership(directory, hosted)
         test_native_list_results(directory, hosted)
         test_json_boxed_ownership(directory, hosted)
         test_posix_bindings(directory, hosted)
