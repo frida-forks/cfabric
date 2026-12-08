@@ -130,7 +130,7 @@ typedef struct {
     VType type;
     enum VParamMode mode;
     bool length_first, no_length, default_null, native_delegate_ref, owned_array;
-    bool native_owned_value, native_terminated_array;
+    bool owned_value, native_terminated_array;
     uint32_t initializer;
     uint16_t default_function;
     enum VCallbackScope callback_scope;

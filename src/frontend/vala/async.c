@@ -148,8 +148,10 @@ static void emit_begin(VParser *p, const VFunction *fn, uint32_t size) {
     uint16_t self = fn->receiver ? vala_read_parameter(p, VP(TY_VOID)) : V_NONE;
     VExpr args[MAX_CALL_ARGS];
     for (uint8_t i = 0; i < fn->count; i++) {
-        VType type = p->unit->params[fn->params + i].type;
+        const VParam *param = &p->unit->params[fn->params + i];
+        VType type = param->type;
         args[i] = vala_value(type, vala_read_parameter(p, type));
+        args[i].owned_reference = param->owned_value;
         if (type.array) args[i].length = vala_read_parameter(p, VT(TY_I32));
     }
     uint16_t callback = vala_read_parameter(p, VP(TY_VOID));
@@ -488,11 +490,17 @@ VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *ar
     for (uint8_t i = 0; i < count; i++) {
         const VParam *param = &p->unit->params[fn->params + i];
         if (args[i].argument_mode != V_IN) cf_die(vala_line(p), "Vala: async arguments are passed by value");
-        VExpr borrowed = args[i];
-        borrowed.owned_reference = false;
+        VExpr value = args[i];
+        if (!param->owned_value) value.owned_reference = false;
         VType type = param->type;
-        if (type.boxed_value && !borrowed.type.boxed_value) type.unowned = false;
-        lowered[used++] = vala_convert(p, borrowed, type, false);
+        if (type.boxed_value && !value.type.boxed_value) type.unowned = false;
+        value = vala_convert(p, value, type, false);
+        if (param->owned_value) {
+            value = vala_own(p, value);
+            value.owned_reference = false;
+            args[i].owned_reference = false;
+        }
+        lowered[used++] = value;
         if (type.array) {
             uint16_t length = lowered[used - 1].length;
             lowered[used++] = vala_value(VT(TY_I32), length);

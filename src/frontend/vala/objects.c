@@ -9,7 +9,7 @@ static bool same_signature(VParser *p, const VFunction *method, const VFunction 
         const VParam *a = &p->unit->params[method->params + i];
         const VParam *b = &p->unit->params[base->params + i];
         if (!vala_types_equal(a->type, b->type) || a->type.unowned != b->type.unowned ||
-            a->mode != b->mode || a->owned_array != b->owned_array)
+            a->mode != b->mode || a->owned_array != b->owned_array || a->owned_value != b->owned_value)
             return false;
     }
     return vala_errors_compatible(p, method->errors, method->error_count, base->errors, base->error_count);

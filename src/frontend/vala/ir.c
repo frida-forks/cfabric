@@ -992,7 +992,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         }
         check_argument_mode(p, args[i], param);
         VExpr arg = convert_argument(p, &args[i], type);
-        if (param->owned_array || param->native_owned_value) {
+        if (param->owned_array || param->owned_value) {
             arg = vala_own(p, arg);
             args[i].owned_reference = false;
         }

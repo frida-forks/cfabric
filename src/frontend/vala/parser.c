@@ -737,9 +737,9 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             if (native_delegate_ref) scope = V_CALLBACK_NOTIFIED;
             if (owned && type.array && (type.unowned || fn->async))
                 cf_die(vala_line(p), "Vala: invalid ownership for an array parameter");
-            bool native_owned_value = external && !fn->async && mode == V_IN && owned &&
-                                      (vala_is_class(p, type) || vala_owns_string(type)) && !type.unowned;
-            if (owned && !type.array && !vala_is_delegate(type) && !native_delegate_ref && !native_owned_value)
+            bool owned_value = (!external || !fn->async) && mode == V_IN && owned &&
+                               (vala_is_class(p, type) || vala_owns_string(type)) && !type.unowned;
+            if (owned && !type.array && !vala_is_delegate(type) && !native_delegate_ref && !owned_value)
                 cf_die(vala_line(p), "Vala: unsupported explicit owned parameter");
             if (external && !delegate_target && !native_delegate_ref &&
                 (param_attr.delegate_target_pos_set || param_attr.destroy_notify_pos_set))
@@ -765,7 +765,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                 .length_first = length_first, .no_length = no_length,
                 .initializer = initializer, .default_null = default_null,
                 .callback_scope = scope, .native_delegate_ref = native_delegate_ref,
-                .owned_array = owned && type.array, .native_owned_value = native_owned_value,
+                .owned_array = owned && type.array, .owned_value = owned_value,
                 .native_terminated_array = native_terminated_array,
             };
             fn->count++;
@@ -3303,7 +3303,7 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
     for (uint8_t i = 0; i < fn->count; i++) {
         VParam *param = &p->unit->params[fn->params + i];
         VExpr value = parameter(p, param->type);
-        if (vala_is_compact(p, value.type)) value.type.unowned = true;
+        if (vala_is_compact(p, value.type) && !param->owned_value) value.type.unowned = true;
         if (param->type.array) {
             VType length_type = param->mode == V_IN ? VT(TY_I32) : VP(TY_I32);
             for (unsigned j = 0; j < param->type.array; j++)
@@ -3333,8 +3333,10 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
                                                     .wire = result_slots[i]}).wire;
     for (uint8_t i = 0; i < fn->count; i++) {
         VLocal *binding = &p->locals[i];
+        const VParam *param = &p->unit->params[fn->params + i];
         VExpr value = binding->value;
-        if (p->unit->params[fn->params + i].mode != V_IN) {
+        value.owned_reference = param->owned_value;
+        if (param->mode != V_IN) {
             VType pointee = value.type;
             pointee.stars--;
             enum VParamMode mode = p->unit->params[fn->params + i].mode;
@@ -3395,9 +3397,10 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
                              .managed_string = value.managed_string};
             vala_assign(p, storage, value, true);
             binding->value = storage;
-        } else if (vala_owns_value_box(value.type) || value.managed_string) {
+        } else if (!param->owned_value && (vala_owns_value_box(value.type) || value.managed_string)) {
             vala_assign(p, value, value, true);
-        } else if (vala_owns_class(p, value.type) || (vala_delegate_has_target(p, value.type) && !value.type.unowned)) {
+        } else if (!param->owned_value &&
+                   (vala_owns_class(p, value.type) || (vala_delegate_has_target(p, value.type) && !value.type.unowned))) {
             (void)vala_own(p, value);
         } else if ((vala_is_numeric(value.type) || vala_is_enum(value.type)) && !vala_flags(value.type) &&
                    vala_size(p, value.type) < 8) {

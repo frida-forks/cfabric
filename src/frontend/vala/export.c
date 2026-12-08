@@ -196,6 +196,7 @@ static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
         const VParam *param = &p->unit->params[fn->params + i];
         VType type = native_type(param->type);
         args[i] = vala_value(type, vala_read_parameter(p, type));
+        args[i].owned_reference = param->owned_value;
         g_cf.param_types[core->param_offset + at++] = vala_abi_type(type);
         if (param->type.array) {
             VType length_type = param->mode == V_IN ? VT(TY_I32) : VP(TY_I32);
@@ -302,7 +303,7 @@ static void gir_function(FILE *file, VParser *p, const VFunction *fn, const char
         if (param->mode != V_IN) value.stars--;
         const char *direction = param->mode == V_OUT ? " direction=\"out\"" :
                                 param->mode == V_REF ? " direction=\"inout\"" : "";
-        bool transfer = param->owned_array ||
+        bool transfer = param->owned_array || param->owned_value ||
                         ((param->mode == V_OUT || (param->mode == V_REF && type.array)) && vala_owns_field(p, value));
         fprintf(file, "        <parameter name=\"%.*s\" transfer-ownership=\"%s\"%s%s>",
                 CF_STR_FMT(param->name), transfer ? "full" : "none", direction, type.nullable ? " nullable=\"1\"" : "");
@@ -417,7 +418,7 @@ static void emit_function(ApiFiles *files, VParser *p, VFunction *fn, const VRec
                 fputs(param->mode == V_OUT ? "out " : "ref ", file);
                 type.stars--;
             }
-            if (param->owned_array) fputs("owned ", file);
+            if (param->owned_array || param->owned_value) fputs("owned ", file);
             v_type(file, p, type);
             fprintf(file, " arg%u", i);
         }
