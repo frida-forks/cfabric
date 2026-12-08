@@ -447,6 +447,54 @@ static bool string_trim(VParser *p, VExpr receiver, CfStr name, VExpr *result) {
     return true;
 }
 
+static VExpr string_replace(VParser *p, VExpr receiver) {
+    VExpr args[MAX_CALL_ARGS] = {hold_reference(p, receiver)};
+    if (arguments(p, args, 1) != 3)
+        cf_die(vala_line(p), "Vala: string.replace expects a search string and a replacement");
+    VType text = VT(V_STRING), integer = VT(TY_I32), pointer = VP(TY_VOID);
+    VType ssize = VT(cf_ptr_size() == 4 ? TY_I32 : TY_I64);
+    VType error = {.base = TY_VOID, .stars = 2};
+    VExpr source = vala_convert(p, args[0], text, false);
+    VExpr pattern = vala_convert(p, args[1], text, false);
+    VExpr replacement = vala_convert(p, args[2], text, false);
+    source.owned_reference = pattern.owned_reference = replacement.owned_reference = false;
+    VExpr output = {.type = text, .place = V_SLOT, .wire = vala_slot(p, text), .managed_string = true};
+    uint16_t zero = vala_int(p, 0);
+    uint32_t original = cf_new_label(vala_line(p)), done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_U8, source.wire, V_NONE, V_NONE, 0), original);
+    vala_branch(p, OP_BRZ, vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_U8, pattern.wire, V_NONE, V_NONE, 0), original);
+    vala_branch(p, OP_BRNZ, vala_equal(p, pattern, replacement), original);
+
+    VBinding escape = {.path = "string.replace", .symbol = "g_regex_escape_string", .result = text,
+                       .params = {text, integer}, .count = 2, .flags = V_BIND_GLIB | V_BIND_OWNED_RESULT};
+    VExpr escaped = vala_call_binding(p, &escape, (VExpr[]){pattern, vala_value(integer, vala_int(p, -1))}, 2);
+    VType flags = VT(TY_U32);
+    VExpr no_flags = vala_value(flags, zero), no_error = vala_value(error, zero);
+    VBinding create = {.path = "string.replace", .symbol = "g_regex_new", .result = pointer,
+                       .params = {text, flags, flags, error}, .count = 4, .flags = V_BIND_GLIB};
+    VExpr regex = vala_call_binding(p, &create, (VExpr[]){escaped, no_flags, no_flags, no_error}, 4);
+    vala_abort_unless(p, regex.wire);
+    VBinding replace = {.path = "string.replace", .symbol = "g_regex_replace_literal", .result = text,
+                        .params = {pointer, text, ssize, integer, text, flags, error},
+                        .count = 7, .flags = V_BIND_GLIB | V_BIND_OWNED_RESULT};
+    VExpr params[] = {regex, source, vala_value(ssize, vala_int(p, -1)), vala_value(integer, zero),
+                      replacement, no_flags, no_error};
+    VExpr result = vala_call_binding(p, &replace, params, 7);
+    VBinding release = {.path = "string.replace", .symbol = "g_regex_unref", .result = VT(TY_VOID),
+                        .params = {pointer}, .count = 1, .flags = V_BIND_GLIB};
+    vala_call_binding(p, &release, &regex, 1);
+    vala_abort_unless(p, result.wire);
+    vala_assign(p, output, result, true);
+    vala_branch(p, OP_JMP, V_NONE, done);
+    vala_branch(p, OP_LABEL, V_NONE, original);
+    vala_assign(p, output, source, true);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    for (uint8_t i = 0; i < 3; i++) vala_discard(p, args[i]);
+    result = vala_rvalue(p, output);
+    result.owned_reference = true;
+    return result;
+}
+
 static VExpr literal_string(VParser *p, const char *text) {
     return vala_constant(p, (VConstant){.type = VT(V_STRING), .string_literal = true,
                                        .bits = cf_store_literal(text, strlen(text) + 1)});
@@ -574,6 +622,7 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         if (vala_types_equal(receiver.type, VT(V_STRING))) {
             VExpr trimmed;
             if (string_trim(p, receiver, name, &trimmed)) return trimmed;
+            if (vala_has_glib() && cf_str_eq(name, CF_STR_LIT("replace"))) return string_replace(p, receiver);
             int record = vala_find_record(p, (CfStr){0}, CF_STR_LIT("string"));
             if (record >= 0 && p->unit->records[record].binding_source) {
                 VFunction *method = vala_function(p, (uint16_t)record, (CfStr){0}, name, false);

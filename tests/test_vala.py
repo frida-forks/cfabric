@@ -4878,6 +4878,24 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_string_replace(directory, hosted):
+    source = fixture(directory, "string_replace.vala", r"""
+        int main () {
+            string original = "a.λ..";
+            if (original.replace (".", "\\1") != "a\\1λ\\1\\1") return 1;
+            if (original.replace ("", "!") != original || original.replace ("a", "a") != original ||
+                "".replace ("a", "b") != "") return 2;
+            if ("ababab".replace ("ab", "") != "" || original.replace ("λ", "B") != "a.B..") return 3;
+            return 42;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "string_replace"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_string_trim(directory, hosted):
     source = fixture(directory, "string_trim.vala", """
         int main () {
@@ -5148,6 +5166,7 @@ def main():
         test_array_references(directory, hosted)
         test_numeric_ordering(directory, hosted)
         test_scalar_strings(directory, hosted)
+        test_string_replace(directory, hosted)
         test_string_trim(directory, hosted)
         test_integer_parsing(directory, hosted)
         test_constant_arrays(directory, hosted)
