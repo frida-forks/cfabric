@@ -196,6 +196,23 @@ def test_concat_lowering():
     run("--lang=ts", "-e", source, stdout="result: number=42, true\n")
 
 
+def test_examples():
+    examples = ROOT / "examples" / "ts"
+    outputs = {
+        "strings.ts": "Inventory: bolt x42, ready=true\nGrouped sum = 6\nLeft to right = 42\nUnicode = 🍕\n",
+        "dynamic.ts": (
+            "Numeric + = 42\nString + = 42 bolts\nBoolean = false\nNull = null\nUndefined = undefined\n"
+        ),
+        "numbers.ts": (
+            "Exact integer = 1000000000000001\nNegative zero = 0\nInfinity = Infinity\nNaN = NaN\n"
+            "Fixed = 0.000001\nScientific = 1e-7\nSmallest positive = 5e-324\n"
+        ),
+    }
+    for name, output in outputs.items():
+        for no_opt in (False, True):
+            run(examples / name, stdout=output, no_opt=no_opt)
+
+
 def test_native_imports():
     with tempfile.TemporaryDirectory() as directory:
         directory = Path(directory)
@@ -325,6 +342,7 @@ if __name__ == "__main__":
         test_strings()
         test_dynamic_values()
         test_concat_lowering()
+        test_examples()
         test_native_imports()
         test_mixed_link()
         test_library()

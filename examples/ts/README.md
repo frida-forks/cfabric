@@ -10,6 +10,9 @@ echo $?  # 42
 echo $?  # 55
 ./cfabric examples/ts/factorial.ts
 echo $?  # 120
+./cfabric examples/ts/strings.ts  # typed strings, grouping, and Unicode
+./cfabric examples/ts/dynamic.ts  # numeric + and string + through any
+./cfabric examples/ts/numbers.ts  # JavaScript number-to-string conversion
 ```
 
 The frontend compiles an experimental subset directly to CFabric's netlist and
