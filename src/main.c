@@ -1360,6 +1360,16 @@ int main(int argc, char **argv) {
      * hosted/object path and no in-process execution on a non-Xtensa host. */
     if (g_cf.target_arch == ARCH_XTENSA && !(g_cf.cli_flags & CLI_BARE_METAL))
         cf_die(0, "Xtensa requires --bare-metal -o <output.elf> (ESP32 image)");
+    if (g_cf.target_arch == ARCH_Z80) {
+        g_cf.z80_code_base = 0x010Cu;
+        if (out_path) {
+            size_t olen = strlen(out_path);
+            if (olen >= 4 && strcmp(out_path + olen - 4, ".sna") == 0)
+                g_cf.z80_code_base = 0x8000u;
+            else if (olen >= 4 && strcmp(out_path + olen - 4, ".rom") == 0)
+                g_cf.z80_code_base = 0x4011u;
+        }
+    }
 #if CF_FRONTEND_VALA
     if (posix_package && !(input_arg && input_language(input_arg) == CF_LANG_VALA) &&
         !uses_vala_source(native_inputs, native_count) && !uses_vala_source(link_inputs, link_count)) {

@@ -30,6 +30,7 @@ typedef struct {
 } Z80Arg;
 
 static Z80Buf   s_b;
+static uint16_t s_code_base = 0x010Cu;
 static uint32_t s_lbl[MAX_LABELS];
 static Z80Fixup s_fix[MAX_FIXUPS];
 static uint32_t s_fix_cnt;
@@ -272,6 +273,22 @@ static void z80_emit_core(IPCore *core) {
             z80_store_hl_slot(dst_slot);
             break;
         }
+        case OP_DSP_ADD_SHL: {
+            z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in1].next));
+            uint8_t sh = (uint8_t)(n->aux & 0x0fu);
+            for (uint8_t s = 0; s < sh; s++) z80_add_hl_rr(&s_b, Z80_RP_HL);
+            z80_load_slot_de((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in0].next));
+            z80_add_hl_rr(&s_b, Z80_RP_DE);
+            z80_store_hl_slot(dst_slot);
+            break;
+        }
+        case OP_AND_IMM:
+            z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in0].next));
+            z80_ld_rr_nn(&s_b, Z80_RP_DE, (uint16_t)n->imm);
+            z80_ld_r_r(&s_b, Z80_R_A, Z80_R_L); z80_and_r(&s_b, Z80_R_E); z80_ld_r_r(&s_b, Z80_R_L, Z80_R_A);
+            z80_ld_r_r(&s_b, Z80_R_A, Z80_R_H); z80_and_r(&s_b, Z80_R_D); z80_ld_r_r(&s_b, Z80_R_H, Z80_R_A);
+            z80_store_hl_slot(dst_slot);
+            break;
         case OP_AND:
             z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in0].next));
             z80_load_slot_de((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in1].next));
@@ -300,6 +317,36 @@ static void z80_emit_core(IPCore *core) {
             z80_sbc_hl_rr(&s_b, Z80_RP_DE);
             z80_store_hl_slot(dst_slot);
             break;
+        case OP_MUX: {
+            z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in2].next));
+            z80_ld_r_r(&s_b, Z80_R_A, Z80_R_H);
+            z80_or_r(&s_b, Z80_R_L);
+            z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in0].next));
+            z80_jr_cc(&s_b, Z80_CC_NZ, 6);
+            z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in1].next));
+            z80_store_hl_slot(dst_slot);
+            break;
+        }
+        case OP_MUX_CMP_IMM: {
+            z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in2].next));
+            z80_ld_rr_nn(&s_b, Z80_RP_DE, (uint16_t)(int16_t)n->imm);
+            z80_prepare_cmp(n->aux);
+            /* Evaluate condition -> A = 1 if true, 0 if false, then select in0 or in1 */
+            z80_ld_r_n(&s_b, Z80_R_A, 1u);
+            if (n->aux == CC_EQ)      { z80_jr_cc(&s_b, Z80_CC_Z, 2); }
+            else if (n->aux == CC_NE) { z80_jr_cc(&s_b, Z80_CC_NZ, 2); }
+            else if (n->aux == CC_GE) { z80_jr_cc(&s_b, Z80_CC_NC, 2); }
+            else if (n->aux == CC_LE) { z80_jr_cc(&s_b, Z80_CC_C, 4); z80_jr_cc(&s_b, Z80_CC_Z, 2); }
+            else if (n->aux == CC_GT) { z80_jr_cc(&s_b, Z80_CC_C, 2); z80_jr_cc(&s_b, Z80_CC_NZ, 2); z80_xor_r(&s_b, Z80_R_A); }
+            else                      { z80_jr_cc(&s_b, Z80_CC_C, 2); }
+            if (n->aux != CC_GT) z80_xor_r(&s_b, Z80_R_A);
+            z80_or_r(&s_b, Z80_R_A);
+            z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in0].next));
+            z80_jr_cc(&s_b, Z80_CC_NZ, 6);
+            z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in1].next));
+            z80_store_hl_slot(dst_slot);
+            break;
+        }
         case OP_CMP: {
             z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in0].next));
             z80_load_slot_de((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in1].next));
@@ -326,6 +373,16 @@ static void z80_emit_core(IPCore *core) {
         }
         case OP_MEM_LD: {
             z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in0].next));
+            if (n->in1 != 0xffffu) {
+                z80_load_slot_de((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in1].next));
+                uint8_t sc = (uint8_t)((n->aux >> 4) & 3u);
+                if (sc > 0) {
+                    z80_ex_de_hl(&s_b);
+                    for (uint8_t s = 0; s < sc; s++) z80_add_hl_rr(&s_b, Z80_RP_HL);
+                    z80_ex_de_hl(&s_b);
+                }
+                z80_add_hl_rr(&s_b, Z80_RP_DE);
+            }
             if (n->imm != 0) {
                 z80_ld_rr_nn(&s_b, Z80_RP_DE, (uint16_t)n->imm);
                 z80_add_hl_rr(&s_b, Z80_RP_DE);
@@ -345,6 +402,16 @@ static void z80_emit_core(IPCore *core) {
         }
         case OP_MEM_ST: {
             z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in0].next));
+            if (n->in1 != 0xffffu) {
+                z80_load_slot_de((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in1].next));
+                uint8_t sc = (uint8_t)((n->aux >> 4) & 3u);
+                if (sc > 0) {
+                    z80_ex_de_hl(&s_b);
+                    for (uint8_t s = 0; s < sc; s++) z80_add_hl_rr(&s_b, Z80_RP_HL);
+                    z80_ex_de_hl(&s_b);
+                }
+                z80_add_hl_rr(&s_b, Z80_RP_DE);
+            }
             if (n->imm != 0) {
                 z80_ld_rr_nn(&s_b, Z80_RP_DE, (uint16_t)n->imm);
                 z80_add_hl_rr(&s_b, Z80_RP_DE);
@@ -416,14 +483,24 @@ static void z80_emit_core(IPCore *core) {
             break;
         }
         case OP_EXTERN_CALL: {
-            if (s_argc > 0) {
+            if (s_argc == 2) {
+                /* outp(port, val): LD C, port; LD A, val; OUT (C), A (0xED 0x79) */
                 z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[s_args[0].wire].next));
+                z80_ld_r_r(&s_b, Z80_R_C, Z80_R_L);
+                z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[s_args[1].wire].next));
+                z80_ld_r_r(&s_b, Z80_R_A, Z80_R_L);
+                z80_emit8(&s_b, 0xedu);
+                z80_emit8(&s_b, 0x79u);
+            } else {
+                if (s_argc > 0) {
+                    z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[s_args[0].wire].next));
+                }
+                /* CP/M BDOS putchar: LD E, L; LD C, 2; CALL 0x0005 */
+                z80_ld_r_r(&s_b, Z80_R_E, Z80_R_L);
+                z80_ld_r_n(&s_b, Z80_R_C, 0x02u);
+                z80_call(&s_b, 0x0005u);
             }
             s_argc = 0;
-            /* CP/M BDOS putchar: LD E, L; LD C, 2; CALL 0x0005 */
-            z80_ld_r_r(&s_b, Z80_R_E, Z80_R_L);
-            z80_ld_r_n(&s_b, Z80_R_C, 0x02u);
-            z80_call(&s_b, 0x0005u);
             if (n->reg != REG_NONE) z80_store_hl_slot(dst_slot);
             break;
         }
@@ -459,7 +536,7 @@ static void z80_emit_core(IPCore *core) {
     z80_ret(&s_b);
 
     for (uint32_t f = 0; f < s_fix_cnt; f++) {
-        uint16_t addr = (uint16_t)(Z80_CODE_BASE + s_lbl[s_fix[f].target]);
+        uint16_t addr = (uint16_t)(s_code_base + s_lbl[s_fix[f].target]);
         s_b.buf[s_fix[f].off]     = (uint8_t)(addr & 0xffu);
         s_b.buf[s_fix[f].off + 1] = (uint8_t)((addr >> 8) & 0xffu);
     }
@@ -469,6 +546,7 @@ void cf_bitstream_emit_z80(void) {
     s_b.buf = g_cf.jit_buf;
     s_b.off = 0;
     s_b.cap = JIT_BUF_SIZE;
+    s_code_base = g_cf.z80_code_base ? g_cf.z80_code_base : Z80_CODE_BASE;
     s_core_fix_cnt = 0;
 
     for (uint32_t c = 0; c < g_cf.core_count; c++) {
@@ -476,8 +554,8 @@ void cf_bitstream_emit_z80(void) {
     }
     for (uint32_t f = 0; f < s_core_fix_cnt; f++) {
         uint16_t addr = (s_core_fix[f].kind == 1u)
-            ? (uint16_t)(Z80_CODE_BASE + g_cf.cores[s_core_fix[f].target].jit_offset)
-            : (uint16_t)(Z80_CODE_BASE + s_b.off + s_core_fix[f].target);
+            ? (uint16_t)(s_code_base + g_cf.cores[s_core_fix[f].target].jit_offset)
+            : (uint16_t)(s_code_base + s_b.off + s_core_fix[f].target);
         s_b.buf[s_core_fix[f].off]     = (uint8_t)(addr & 0xffu);
         s_b.buf[s_core_fix[f].off + 1] = (uint8_t)((addr >> 8) & 0xffu);
     }

@@ -826,6 +826,7 @@ typedef struct {
     uint8_t  *jit_slab_cur;
     uint8_t  *jit_buf;
     uint32_t  jit_len;
+    uint16_t  z80_code_base;
     uint32_t  jit_slab_size;   /* mapped size of the slab (JIT_BUF_SIZE unless
                                 * a larger shared slab was planned for --link) */
     uint32_t  jit_base_off;    /* link mode: where this TU's code starts in jit_buf */

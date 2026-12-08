@@ -56,14 +56,25 @@ static int cc_ok(uint8_t cc) {
 
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
-    FILE *f = fopen(argv[1], "rb");
+    int is_sna = (argc >= 3 && strcmp(argv[1], "--sna") == 0);
+    const char *path = is_sna ? argv[2] : argv[1];
+    FILE *f = fopen(path, "rb");
     if (!f) return 2;
-    size_t n = fread(mem + 0x0100, 1, 65536 - 0x0100, f);
-    fclose(f);
-    if (n == 0) return 2;
-
-    PC = 0x0100;
-    SP = 0xFFFE;
+    if (is_sna) {
+        uint8_t hdr[27];
+        if (fread(hdr, 1, 27, f) != 27) { fclose(f); return 2; }
+        size_t n = fread(mem + 0x4000, 1, 49152, f);
+        fclose(f);
+        if (n != 49152) return 2;
+        SP = (uint16_t)(hdr[23] | (hdr[24] << 8));
+        PC = pop16();
+    } else {
+        size_t n = fread(mem + 0x0100, 1, 65536 - 0x0100, f);
+        fclose(f);
+        if (n == 0) return 2;
+        PC = 0x0100;
+        SP = 0xFFFE;
+    }
     for (int steps = 0; steps < 20000000; steps++) {
         if (PC == 0x0005) {
             if (C == 0) break;
@@ -160,6 +171,10 @@ int main(int argc, char **argv) {
         }
         fprintf(stderr, "z80_bdos_run: unknown opcode 0x%02X at PC=0x%04X\n", op, PC - 1);
         return 1;
+    }
+    if (is_sna && argc >= 4) {
+        FILE *vf = fopen(argv[3], "wb");
+        if (vf) { fwrite(mem + 0x4000, 1, 6912, vf); fclose(vf); }
     }
     printf("HL=%u\n", (unsigned)HL());
     return 0;
