@@ -12,6 +12,7 @@ typedef struct {
     CfStr name;
     enum ViewKind kind;
     uint16_t owner, parameter;
+    uint8_t rank;
 } ViewLocal;
 
 typedef struct {
@@ -77,12 +78,13 @@ static void record_use(ViewCheck *check, uint16_t local) {
         emit_event(check, (ViewEvent){.op = VIEW_USE, .local = local});
 }
 
-static void add_local(ViewCheck *check, CfStr name, enum ViewKind kind, uint16_t owner, uint16_t parameter) {
+static void add_local(ViewCheck *check, CfStr name, enum ViewKind kind, uint16_t owner, uint16_t parameter,
+                      uint8_t rank) {
     if (check->local_count == MAX_LOCALS)
         cf_die(vala_line(check->parser), "Vala: too many locals for --checked-views");
     uint16_t local = check->local_count++;
     check->bindings[check->binding_count++] = local;
-    check->locals[local] = (ViewLocal){name, kind, owner, parameter};
+    check->locals[local] = (ViewLocal){name, kind, owner, parameter, rank};
     if (is_borrow(kind)) {
         check->has_borrows = true;
         emit_event(check, (ViewEvent){.op = VIEW_DEFINE, .local = local});
@@ -225,7 +227,7 @@ static void check_hash_table_local(ViewCheck *check) {
         root = hash_table_root(check, local_index(check, source), source.line);
     }
     vala_expect(p, ';', "';' after a checked HashTable declaration");
-    add_local(check, name, VIEW_TABLE, root, V_NONE);
+    add_local(check, name, VIEW_TABLE, root, V_NONE, 0);
 }
 
 static void check_hash_entry(ViewCheck *check) {
@@ -244,7 +246,7 @@ static void check_hash_entry(ViewCheck *check) {
         root = check_hash_method(check, local, true);
     }
     vala_expect(p, ';', "';' after a checked HashTable entry declaration");
-    add_local(check, name, VIEW_ENTRY, root, V_NONE);
+    add_local(check, name, VIEW_ENTRY, root, V_NONE, 0);
 }
 
 static uint16_t check_call(ViewCheck *check, VToken token, bool view_result) {
@@ -295,6 +297,15 @@ static uint16_t check_call(ViewCheck *check, VToken token, bool view_result) {
     return result;
 }
 
+static void check_indices(ViewCheck *check, unsigned rank) {
+    VParser *p = check->parser;
+    for (unsigned i = 0; i < rank; i++) {
+        if (i) vala_expect(p, ',', "',' between array indices");
+        check_expression(check);
+    }
+    vala_expect(p, ']', "']' after array indices");
+}
+
 static void check_atom(ViewCheck *check) {
     VParser *p = check->parser;
     while (vala_take(p, '!') || vala_take(p, '-') || vala_take(p, '+')) {}
@@ -322,12 +333,15 @@ static void check_atom(ViewCheck *check) {
         return;
     }
     if (vala_take(p, '[')) {
-        check_expression(check);
-        vala_expect(p, ']', "']' after an array index");
+        check_indices(check, check->locals[local].rank);
     } else {
         vala_expect(p, '.', "an array index or '.length' in --checked-views");
         if (!vala_take_word(p, CF_STR_LIT("length")))
             cf_die(vala_line(p), "Vala: --checked-views supports only the array length member");
+        if (check->locals[local].rank > 1) {
+            vala_expect(p, '[', "'[' after multidimensional array length");
+            check_indices(check, 1);
+        }
     }
     record_use(check, local);
 }
@@ -352,13 +366,32 @@ static void check_expression(ViewCheck *check) {
     p->depth--;
 }
 
-static void check_new_array(ViewCheck *check) {
+static void check_array_initializer(ViewCheck *check, unsigned rank) {
     VParser *p = check->parser;
+    vala_expect(p, '{', "'{' in checked array initializer");
+    while (vala_kind(p) != '}') {
+        if (rank == 1) check_expression(check);
+        else check_array_initializer(check, rank - 1);
+        if (!vala_take(p, ',')) break;
+    }
+    vala_expect(p, '}', "'}' after checked array initializer");
+}
+
+static void check_new_array(ViewCheck *check, unsigned rank) {
+    VParser *p = check->parser;
+    if (vala_kind(p) == '{') {
+        check_array_initializer(check, rank);
+        return;
+    }
     if (!vala_take_word(p, CF_STR_LIT("new")) || !vala_take_word(p, CF_STR_LIT("int")))
         cf_die(vala_line(p), "Vala: a checked owner requires a fresh int array");
-    vala_expect(p, '[', "'[' after new int");
-    check_expression(check);
-    vala_expect(p, ']', "']' after the array length");
+    unsigned inferred = vala_array_rank(p->unit->tokens + p->pos);
+    if (inferred && inferred == rank) p->pos += inferred + 1;
+    else {
+        vala_expect(p, '[', "'[' after new int");
+        check_indices(check, rank);
+    }
+    if (inferred || vala_kind(p) == '{') check_array_initializer(check, rank);
 }
 
 static uint16_t check_view_expression(ViewCheck *check) {
@@ -369,11 +402,13 @@ static uint16_t check_view_expression(ViewCheck *check) {
     uint16_t local = local_index(check, source);
     uint16_t owner = array_owner(check, local);
     if (!vala_take(p, '[')) {
-        if (check->locals[local].kind != VIEW_BORROW)
+        if (check->locals[local].kind != VIEW_BORROW && check->locals[local].rank == 1)
             cf_die(source.line, "Vala: a checked view of an owner requires a slice");
         record_use(check, local);
         return owner;
     }
+    if (check->locals[local].rank != 1)
+        cf_die(source.line, "Vala: a checked slice requires a one-dimensional array");
     if (vala_kind(p) != ':') check_expression(check);
     vala_expect(p, ':', "':' in the checked slice");
     if (vala_kind(p) != ']') check_expression(check);
@@ -384,22 +419,23 @@ static uint16_t check_view_expression(ViewCheck *check) {
 
 static void check_local(ViewCheck *check, bool unowned, bool integer) {
     VParser *p = check->parser;
-    bool array = integer && vala_take(p, '[');
-    if (array) vala_expect(p, ']', "']' in an array type");
-    if (unowned && !array)
+    unsigned rank = integer ? vala_array_rank(p->unit->tokens + p->pos) : 0;
+    if (rank > V_MAX_ARRAY_RANK) cf_die(vala_line(p), "Vala: array rank exceeds %d", V_MAX_ARRAY_RANK);
+    if (rank) p->pos += rank + 1;
+    if (unowned && !rank)
         cf_die(vala_line(p), "Vala: --checked-views supports unowned int arrays");
     CfStr name = vala_name(p);
     vala_expect(p, '=', "'=' in a checked initializer");
     uint16_t owner = V_NONE;
     if (unowned) {
         owner = check_view_expression(check);
-    } else if (array) {
-        check_new_array(check);
+    } else if (rank) {
+        check_new_array(check, rank);
     } else {
         check_expression(check);
     }
     vala_expect(p, ';', "';' after the checked initializer");
-    add_local(check, name, unowned ? VIEW_BORROW : array ? VIEW_OWNER : VIEW_SCALAR, owner, V_NONE);
+    add_local(check, name, unowned ? VIEW_BORROW : rank ? VIEW_OWNER : VIEW_SCALAR, owner, V_NONE, rank);
 }
 
 static void check_scope(ViewCheck *check) {
@@ -451,6 +487,31 @@ static void check_statement(ViewCheck *check) {
         check_scope(check);
         check->blocks[check->block].next = head;
         check->block = done;
+    } else if (vala_take_word(p, CF_STR_LIT("foreach"))) {
+        vala_expect(p, '(', "'(' after foreach");
+        if (!vala_take_word(p, CF_STR_LIT("var"))) expect_word(p, "int");
+        CfStr name = vala_name(p);
+        expect_word(p, "in");
+        VToken source = vala_peek(p);
+        vala_expect(p, V_ID, "a local array or view to iterate");
+        uint16_t local = local_index(check, source);
+        uint16_t owner = array_owner(check, local);
+        vala_expect(p, ')', "')' after foreach");
+        record_use(check, local);
+        uint16_t bindings = check->binding_count, loan = check->local_count;
+        add_local(check, (CfStr){0}, VIEW_BORROW, owner, V_NONE, check->locals[local].rank);
+        size_t head = new_block(check), body = new_block(check), done = new_block(check);
+        check->blocks[check->block].next = head;
+        check->blocks[head].next = body;
+        check->blocks[head].alternate = done;
+        check->block = body;
+        add_local(check, name, VIEW_SCALAR, V_NONE, V_NONE, 0);
+        check_scope(check);
+        /* Iteration still uses the original storage after the body. */
+        record_use(check, loan);
+        check->blocks[check->block].next = head;
+        check->block = done;
+        check->binding_count = bindings;
     } else if (vala_take_word(p, CF_STR_LIT("return"))) {
         const VFunction *fn = &p->unit->functions[check->function];
         if (returns_view(fn)) {
@@ -489,12 +550,13 @@ static void check_statement(ViewCheck *check) {
                 if (check->locals[local].kind == VIEW_TABLE) {
                     check_hash_method(check, local, false);
                 } else if (vala_take(p, '[')) {
-                    check_expression(check);
-                    vala_expect(p, ']', "']' after the index");
+                    check_indices(check, check->locals[local].rank);
                     vala_expect(p, '=', "'=' after the checked index");
                     check_expression(check);
                     record_write_access(check, local, token.line, false);
                 } else if (vala_take(p, V_ADD_EQ)) {
+                    if (check->locals[local].rank != 1)
+                        cf_die(token.line, "Vala: append requires a one-dimensional array");
                     check_expression(check);
                     record_write_access(check, local, token.line, true);
                 } else {
@@ -502,7 +564,7 @@ static void check_statement(ViewCheck *check) {
                     if (check->locals[local].kind == VIEW_SCALAR) {
                         check_expression(check);
                     } else {
-                        check_new_array(check);
+                        check_new_array(check, check->locals[local].rank);
                         record_write_access(check, local, token.line, true);
                     }
                 }
@@ -591,8 +653,8 @@ static void check_function(ViewCheck *check, const VFunction *fn) {
         const VParam *param = &p->unit->params[fn->params + i];
         if (param->mode != V_IN || param->initializer || param->type.stars || param->type.nullable ||
             (param->type.base != TY_I32 && (param->type.array || param->type.base != TY_BOOL)))
-            cf_die(line, "Vala: --checked-views parameters must be int, bool, or int[] input values");
-        add_local(check, param->name, param->type.array ? VIEW_PARAMETER : VIEW_SCALAR, V_NONE, i);
+            cf_die(line, "Vala: --checked-views parameters must be int, bool, or int array input values");
+        add_local(check, param->name, param->type.array ? VIEW_PARAMETER : VIEW_SCALAR, V_NONE, i, param->type.array);
     }
     if (fn->requires) {
         p->pos = fn->requires;
@@ -603,7 +665,8 @@ static void check_function(ViewCheck *check, const VFunction *fn) {
         p->pos = fn->ensures;
         uint16_t result = check->local_count;
         if (fn->result.base != TY_VOID)
-            add_local(check, CF_STR_LIT("result"), returns_view(fn) ? VIEW_BORROW : VIEW_SCALAR, input, V_NONE);
+            add_local(check, CF_STR_LIT("result"), returns_view(fn) ? VIEW_BORROW : VIEW_SCALAR, input, V_NONE,
+                      fn->result.array);
         while (vala_take_word(p, CF_STR_LIT("ensures"))) check_condition(check);
         if (returns_view(fn)) record_use(check, result);
         check->binding_count = fn->count;

@@ -70,7 +70,7 @@ static bool supported_type(VParser *p, VType type) {
 
 static void c_type(FILE *file, VParser *p, VType type) {
     const VRecord *record = type_record(p, type);
-    unsigned pointers = type.stars + type.array + type.boxed_value + type.element_boxed;
+    unsigned pointers = type.stars + (type.array != 0) + type.boxed_value + type.element_boxed;
     if (type.base == V_GTYPE) {
         fputs("GType", file);
     } else if (record) {
@@ -94,7 +94,9 @@ static void v_type(FILE *file, VParser *p, VType type) {
     for (unsigned i = 0; i < type.stars; i++) fputc('*', file);
     if (type.array) {
         if (type.element_nullable) fputc('?', file);
-        fputs("[]", file);
+        fputc('[', file);
+        for (unsigned i = 1; i < type.array; i++) fputc(',', file);
+        fputc(']', file);
     }
     if (type.nullable) fputc('?', file);
 }
@@ -157,13 +159,6 @@ static unsigned api_parameter_count(VParser *p, const VFunction *fn) {
     return count;
 }
 
-static void write_result_length(VParser *p, uint16_t address, uint16_t length) {
-    uint32_t done = cf_new_label(vala_line(p));
-    vala_branch(p, OP_BRZ, address, done);
-    vala_node(p, OP_MEM_ST, 0, MEM_I32, address, V_NONE, length, 0);
-    vala_branch(p, OP_LABEL, V_NONE, done);
-}
-
 static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
     uint8_t count = api_parameter_count(p, fn) + (fn->receiver && !fn->ctor) +
                     fn->result.array + (fn->error_count != 0);
@@ -205,17 +200,19 @@ static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
         if (param->type.array) {
             VType length_type = param->mode == V_IN ? VT(TY_I32) : VP(TY_I32);
             args[i].type = param->type;
-            args[i].length = vala_read_parameter(p, length_type);
             args[i].owned_reference = param->owned_array;
-            g_cf.param_types[core->param_offset + at++] = vala_abi_type(length_type);
+            for (unsigned j = 0; j < param->type.array; j++) {
+                args[i].lengths[j] = vala_read_parameter(p, length_type);
+                g_cf.param_types[core->param_offset + at++] = vala_abi_type(length_type);
+            }
         }
         args[i].argument_mode = param->mode;
         args[i].assignment_out = param->mode == V_OUT;
     }
-    uint16_t length = V_NONE;
-    if (fn->result.array) {
+    uint16_t lengths[V_MAX_ARRAY_RANK];
+    for (unsigned i = 0; i < fn->result.array; i++) {
         VType pointer = VP(TY_I32);
-        length = vala_read_parameter(p, pointer);
+        lengths[i] = vala_read_parameter(p, pointer);
         g_cf.param_types[core->param_offset + at++] = vala_abi_type(pointer);
     }
     p->error_out = V_NONE;
@@ -223,7 +220,9 @@ static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
         VType error = {.base = TY_VOID, .stars = 2};
         p->error_out = vala_read_parameter(p, error);
         g_cf.param_types[core->param_offset + at++] = vala_abi_type(error);
-        if (length != V_NONE) write_result_length(p, length, vala_int(p, 0));
+        VExpr zero = vala_value(fn->result, V_NONE);
+        for (unsigned i = 0; i < fn->result.array; i++) zero.lengths[i] = vala_int(p, 0);
+        vala_write_array_lengths(p, zero, lengths);
     }
     for (uint8_t i = 0; i < fn->count; i++) {
         const VParam *param = &p->unit->params[fn->params + i];
@@ -232,7 +231,7 @@ static void emit_wrapper(VParser *p, VFunction *fn, const char *name) {
     }
     VExpr result = fn->ctor ? vala_construct(p, fn->record, fn->body ? fn : NULL, args, fn->count) :
                              vala_call_function(p, fn, receiver, args, fn->count);
-    if (length != V_NONE) write_result_length(p, length, result.length);
+    vala_write_array_lengths(p, result, lengths);
     vala_node(p, OP_RET, vala_flags(result.type), 0, result.wire, V_NONE, V_NONE, 0);
     core->end_node = g_cf.node_count;
     core->local_mem_bytes = (core->local_mem_bytes + 15u) & ~15u;
@@ -266,11 +265,21 @@ static void gir_array(FILE *file, VParser *p, VType type, unsigned length, bool 
     fputs("</array>", file);
 }
 
+static void length_name(FILE *file, const char *prefix, unsigned rank, unsigned dimension) {
+    fputs(prefix, file);
+    if (rank > 1) fprintf(file, "_%u", dimension + 1);
+}
+
 static void gir_function(FILE *file, VParser *p, const VFunction *fn, const char *symbol, CfStr name) {
     bool self = fn->receiver && !fn->ctor;
     const char *kind = fn->ctor ? "constructor" : self ? "method" : "function";
-    fprintf(file, "    <%s name=\"%.*s\" c:identifier=\"%s\"%s>\n", kind,
-            CF_STR_FMT(name), symbol, fn->error_count ? " throws=\"1\"" : "");
+    /* GIR can associate only one array length with a C pointer. */
+    bool introspectable = fn->result.array <= 1;
+    for (uint8_t i = 0; i < fn->count; i++)
+        introspectable &= p->unit->params[fn->params + i].type.array <= 1;
+    fprintf(file, "    <%s name=\"%.*s\" c:identifier=\"%s\"%s%s>\n", kind,
+            CF_STR_FMT(name), symbol, fn->error_count ? " throws=\"1\"" : "",
+            introspectable ? "" : " introspectable=\"0\"");
     bool owns_result = fn->result.array ? !fn->result.unowned : vala_owns_storage(p, fn->result);
     bool parameters = fn->count || self || fn->result.array;
     fprintf(file, "      <return-value transfer-ownership=\"%s\"%s>",
@@ -301,16 +310,21 @@ static void gir_function(FILE *file, VParser *p, const VFunction *fn, const char
         else gir_type(file, p, type);
         fputs("</parameter>\n", file);
         index++;
-        if (type.array) {
-            fprintf(file, "        <parameter name=\"length%u\" transfer-ownership=\"none\"%s>", i, direction);
+        for (unsigned dim = 0; dim < type.array; dim++) {
+            char prefix[24];
+            snprintf(prefix, sizeof(prefix), "length%u", i);
+            fputs("        <parameter name=\"", file);
+            length_name(file, prefix, type.array, dim);
+            fprintf(file, "\" transfer-ownership=\"none\"%s>", direction);
             gir_type(file, p, param->mode == V_IN ? VT(TY_I32) : VP(TY_I32));
             fputs("</parameter>\n", file);
             index++;
         }
     }
-    if (fn->result.array) {
-        fputs("        <parameter name=\"result_length\" direction=\"out\" caller-allocates=\"0\" transfer-ownership=\"none\">",
-              file);
+    for (unsigned dim = 0; dim < fn->result.array; dim++) {
+        fputs("        <parameter name=\"", file);
+        length_name(file, "result_length", fn->result.array, dim);
+        fputs("\" direction=\"out\" caller-allocates=\"0\" transfer-ownership=\"none\">", file);
         gir_type(file, p, VP(TY_I32));
         fputs("</parameter>\n", file);
     }
@@ -366,9 +380,17 @@ static void emit_function(ApiFiles *files, VParser *p, VFunction *fn, const VRec
             if (count++) fputs(", ", file);
             c_type(file, p, param->type);
             fprintf(file, " arg%u", i);
-            if (param->type.array) fprintf(file, ", int32_t%s length%u", param->mode == V_IN ? "" : "*", i);
+            for (unsigned dim = 0; dim < param->type.array; dim++) {
+                char prefix[24];
+                snprintf(prefix, sizeof(prefix), "length%u", i);
+                fprintf(file, ", int32_t%s ", param->mode == V_IN ? "" : "*");
+                length_name(file, prefix, param->type.array, dim);
+            }
         }
-        if (fn->result.array) fprintf(file, "%sint32_t* result_length", count++ ? ", " : "");
+        for (unsigned dim = 0; dim < fn->result.array; dim++) {
+            fprintf(file, "%sint32_t* ", count++ ? ", " : "");
+            length_name(file, "result_length", fn->result.array, dim);
+        }
         if (fn->error_count) fprintf(file, "%sGError** error", count++ ? ", " : "");
         if (!count) fputs("void", file);
         fputs(");\n", file);

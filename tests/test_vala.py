@@ -4425,6 +4425,155 @@ def test_array_references(directory, hosted):
     assert rejected.returncode and "ref/out argument does not match" in rejected.stderr, rejected.stderr
 
 
+def test_multidimensional_arrays(directory, hosted):
+    source = fixture(directory, "multidimensional.vala", """
+        int[,] replace (int[,] input, ref int[,] changed, out int[,] output) {
+            changed = {{3}, {4}};
+            output = {{5, 6, 7}};
+            return input;
+        }
+        int main (string[] args) {
+            var cube = new int[2, args.length + 1, 3];
+            cube[1, 0, 2] = 15;
+            int[,] matrix = new int[,] {{1, 2, 3}, {4, 5, 6}};
+            int[,] changed = null;
+            int[,] output;
+            var copy = replace (matrix, ref changed, out output);
+            matrix[1, 2] = 0;
+            if (cube.length[0] != 2 || cube.length[2] != 3 ||
+                copy.length[0] != 2 || copy.length[1] != 3 ||
+                changed.length[0] != 2 || changed.length[1] != 1 ||
+                output.length[0] != 1 || output.length[1] != 3) return 1;
+            int sum = 0;
+            foreach (int item in copy) sum += item;
+            return sum + cube[1, 0, 2] + output[0, 1];
+        }
+    """)
+    managed = fixture(directory, "managed_multidimensional.vala", """
+        class MatrixToken {
+            public static int closed;
+            public int value;
+            public MatrixToken (int n) { value = n; }
+            ~MatrixToken () { closed++; }
+        }
+        struct MatrixOwner { public MatrixToken?[,] values; }
+        int main () {
+            {
+                var owner = MatrixOwner ();
+                owner.values = {{new MatrixToken (20), null}, {null, new MatrixToken (22)}};
+                var copy = owner;
+                MatrixToken?[,] moved = (owned)owner.values;
+                if (owner.values != null || owner.values.length[0] != 0 ||
+                    owner.values.length[1] != 0 || moved.length[1] != 2) return 1;
+                moved[1, 1] = null;
+                if (MatrixToken.closed != 0 || copy.values[1, 1].value != 22) return 2;
+                copy.values = new MatrixToken?[1, 3];
+                if (MatrixToken.closed != 1 || moved[0, 0].value != 20) return 3;
+            }
+            return MatrixToken.closed == 2 ? 42 : 4;
+        }
+    """)
+    for profile in ("posix", "gobject"):
+        for extra in ({}, {"CF_NO_OPT": "1"}):
+            env = {**os.environ, "MallocScribble": "1", **extra}
+            for path in (source, managed):
+                expect(run(CFABRIC, f"--profile={profile}", path, env=env), code=42)
+
+    valac = shutil.which("valac")
+    if valac:
+        executable = directory / "multidimensional_reference"
+        expect(run(valac, "--profile=posix", "--directory", directory, "-o", executable, source, cwd=directory))
+        expect(run(executable), code=42)
+
+    for code, diagnostic in (
+        ("int[,] a = {{1, 2}, {3}};", "must be rectangular"),
+        ("int[,] a = new int[2, 2]; int n = a[1];", "requires 2 indices"),
+        ("int[,] a = new int[2, 2]; int n = a.length[2];", "dimension in range"),
+    ):
+        result = run(CFABRIC, "--profile=posix", "--emit-only", "--lang=vala", "-e", f"void main () {{ {code} }}")
+        assert result.returncode == 1 and diagnostic in result.stderr, result.stderr
+
+    for code in (
+        "int[,] a = {{1, 2}, {3, 4}}; return a[0, args.length + 1];",
+        "int[,] a = new int[50000 * args.length, 50000]; return a.length[0];",
+    ):
+        snippet = f"int main (string[] args) {{ {code} }}"
+        result = run(CFABRIC, "--profile=posix", "--lang=vala", "-e", snippet)
+        assert result.returncode == -signal.SIGABRT, result
+    expect(run(CFABRIC, "--profile=posix", "--lang=vala", "-e", """
+        int main () {
+            int[,] matrix = new int[3000, 3000];
+            matrix[2999, 2999] = 42;
+            return matrix[2999, 2999];
+        }
+    """), code=42)
+
+    if hosted:
+        bridge = fixture(directory, "multidimensional_native.c", """
+            #include <stdlib.h>
+            int *native_matrix(const int *data, int rows, int cols, int *out_rows, int *out_cols) {
+                if (rows != 2 || cols != 3 || data[5] != 9) return NULL;
+                int *copy = calloc(3, sizeof(int));
+                if (!copy) return NULL;
+                copy[2] = 42;
+                *out_rows = 3;
+                *out_cols = 1;
+                return copy;
+            }
+        """)
+        consumer = fixture(directory, "multidimensional_native.vala", """
+            extern int[,] native_matrix (int[,] input);
+            int main () {
+                var output = native_matrix ({{1, 2, 3}, {4, 5, 9}});
+                return output.length[0] == 3 && output.length[1] == 1 ? output[2, 0] : 1;
+            }
+        """)
+        obj = directory / "multidimensional_native.o"
+        executable = directory / "multidimensional_native"
+        expect(run("cc", "-c", bridge, "-o", obj))
+        expect(run(CFABRIC, "--profile=posix", "-o", executable, consumer, obj))
+        expect(run(executable), code=42)
+
+
+def test_checked_multidimensional_arrays():
+    if platform.machine() not in ("arm64", "aarch64", "x86_64", "AMD64"):
+        return
+    flags = (CFABRIC, "--profile=posix", "--checked-views", "--lang=vala")
+    source = """
+        int plus_one (int value) { return value + 1; }
+        int main () {
+            int[,] matrix = {{7, 8}, {9, 10}};
+            unowned int[,] view = matrix;
+            int sum = view[0, 0] - 3;
+            foreach (int value in view) {
+                sum = sum + plus_one (value);
+            }
+            return sum;
+        }
+    """
+    env = dict(os.environ)
+    env.pop("CF_NO_OPT", None)
+    expect(run(*flags, "-e", source, env=env), code=42)
+    optimized = run(*flags, "--emit-only", "--netlist", "-e", source, env=env)
+    expect(optimized)
+    netlist = optimized.stderr.split("=== IP Core: main ", 1)[1]
+    assert "CORE_CALL" not in netlist and "EXTERN_CALL" not in netlist, netlist
+    expect(run(*flags, "-e", source, env={**env, "CF_NO_OPT": "1"}), code=42)
+    guarded = run(*flags, "--emit-only", "--netlist", "-e", """
+        int at (int[,] matrix, int row, int col) { return matrix[row, col]; }
+        int main () { int[,] matrix = {{42}}; return at (matrix, 0, 0); }
+    """, env=env)
+    expect(guarded)
+    assert guarded.stderr.count("extern=abort") == 1, guarded.stderr
+
+    for invalid in (
+        source.replace("int sum = view", "matrix[0, 0] = 3; int sum = view"),
+        source.replace("sum = sum +", "matrix = new int[3, 2]; sum = sum +"),
+    ):
+        result = run(*flags, "--emit-only", "-e", invalid)
+        assert result.returncode == 1 and "conflicts with a live unowned view" in result.stderr, result.stderr
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     disabled = enabled.returncode and "disabled at build time" in enabled.stderr
@@ -4434,6 +4583,7 @@ def main():
         return
     expect(enabled)
     test_checked_views()
+    test_checked_multidimensional_arrays()
     posix_cli = (CFABRIC, "--profile=posix")
     with tempfile.TemporaryDirectory(prefix="cf-vala-") as tmp:
         directory = Path(tmp)
@@ -4471,6 +4621,7 @@ def main():
         test_native_strv_properties(directory, hosted)
         test_owned_array_arguments(directory, hosted)
         test_array_references(directory, hosted)
+        test_multidimensional_arrays(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"

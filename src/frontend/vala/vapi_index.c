@@ -156,7 +156,7 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
                 pos = close_group(tokens, pos, '}');
                 if (!initializer) break;
             } else if (token.kind == '[') {
-                if (async && tokens[pos + 1].kind == ']') unsupported = true;
+                if (async && vala_array_rank(tokens + pos)) unsupported = true;
                 pos = close_group(tokens, pos, ']');
             } else {
                 if (token.kind == '=') initializer = true;
@@ -198,7 +198,7 @@ static bool supported_owned_parameters(const BindingDeclaration *decl, const VTo
         while (type + 2 < decl->end && tokens[type + 1].kind == '.') type += 2;
         uint32_t suffix = type + 1;
         while (suffix < decl->end && (tokens[suffix].kind == '*' || tokens[suffix].kind == '?')) suffix++;
-        bool array = suffix + 1 < decl->end && tokens[suffix].kind == '[' && tokens[suffix + 1].kind == ']';
+        bool array = suffix < decl->end && vala_array_rank(tokens + suffix);
         if (!array && !demanded(delegates, tokens[type].text, DEMAND_TYPE)) return false;
         i = type;
     }

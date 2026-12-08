@@ -10,13 +10,14 @@ static VExpr address_of(VParser *p, VExpr value, bool by_reference) {
     if (!by_reference && (value.type.array || vala_is_class(p, value.type) ||
                           vala_delegate_has_target(p, value.type)))
         cf_die(vala_line(p), "Vala: cannot take the address of a managed reference");
-    uint16_t length = value.type.array ? vala_array_length_address(p, value) : V_NONE;
+    VExpr storage = value;
     if (value.offset)
         value.wire = vala_node(p, OP_ADD_IMM, FLAG_PURE, 0,
                                value.wire, V_NONE, V_NONE, value.offset);
     value.type.stars++;
     VExpr address = vala_value(value.type, value.wire);
-    address.length = length;
+    for (unsigned i = 0; i < storage.type.array; i++)
+        address.lengths[i] = vala_array_length_address(p, storage, i);
     return address;
 }
 
@@ -280,7 +281,7 @@ void vala_chain_constructor(VParser *p) {
 }
 
 static VExpr array_slice(VParser *p, VExpr value, VExpr start) {
-    if (!value.type.array) cf_die(vala_line(p), "Vala: slice requires an array");
+    if (value.type.array != 1) cf_die(vala_line(p), "Vala: slice requires a one-dimensional array");
     value = vala_rvalue(p, value);
     VExpr stop = vala_kind(p) == ']' ? vala_value(VT(TY_I32), value.length) : vala_rvalue(p, vala_expr(p));
     vala_expect(p, ']', "']' after slice");
@@ -320,12 +321,20 @@ static VExpr indexed(VParser *p, VExpr value) {
         p->temporaries = retained.parent;
         return slice;
     }
+    VExpr indices[V_MAX_ARRAY_RANK] = {index};
+    unsigned dimensions = 1;
+    while (vala_take(p, ',')) {
+        if (dimensions >= value.type.array)
+            cf_die(vala_line(p), "Vala: too many array indices");
+        indices[dimensions++] = vala_rvalue(p, vala_expr(p));
+    }
     vala_expect(p, ']', "']'");
     p->temporaries = retained.parent;
     VExpr item;
     if (vala_collection_index(p, value, index, temporary, &item)) return item;
-    if (!vala_is_numeric(index.type) || vala_flags(index.type))
-        cf_die(vala_line(p), "Vala: array index must be an integer");
+    for (unsigned i = 0; i < dimensions; i++)
+        if (!vala_is_numeric(indices[i].type) || vala_flags(indices[i].type))
+            cf_die(vala_line(p), "Vala: array index must be an integer");
     VType element = value.type;
     if (element.array) element.array = false;
     else if (element.stars) element.stars--;
@@ -333,12 +342,27 @@ static VExpr indexed(VParser *p, VExpr value) {
     else cf_die(vala_line(p), "Vala: expected array, pointer, or string");
     if (vala_types_equal(element, VT(TY_VOID))) cf_die(vala_line(p), "Vala: cannot index void*");
     value = vala_rvalue(p, value);
-    if ((g_cf.cli_flags & CLI_CHECKED_VIEWS) && value.type.array)
-        vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LO,
-                                      index.wire, value.length, V_NONE, 0));
     VExpr result;
     if (value.type.array) {
-        result = vala_array_item(p, value, index.wire);
+        if (dimensions != value.type.array)
+            cf_die(vala_line(p), "Vala: array requires %u indices", value.type.array);
+        bool checked = dimensions > 1 || (g_cf.cli_flags & CLI_CHECKED_VIEWS);
+        uint16_t offset = index.wire, valid = V_NONE;
+        for (unsigned i = 0; i < dimensions; i++) {
+            if (checked) {
+                uint16_t in_range = vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LO,
+                                              indices[i].wire, value.lengths[i], V_NONE, 0);
+                uint64_t proven;
+                if (!vala_contract_value(p, in_range, NULL, 0, &proven) || !proven)
+                    valid = valid == V_NONE ? in_range : vala_op(p, OP_AND, valid, in_range);
+            }
+            if (i) {
+                offset = vala_op(p, OP_MUL, offset, value.lengths[i]);
+                offset = vala_op(p, OP_ADD, offset, indices[i].wire);
+            }
+        }
+        if (valid != V_NONE) vala_abort_unless(p, valid);
+        result = vala_array_item(p, value, offset);
     } else {
         uint32_t size = vala_size(p, element);
         uint16_t off = size == 1 ? index.wire : vala_op(p, OP_MUL, index.wire, vala_int(p, size));
@@ -366,8 +390,20 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     if (cf_str_eq(name, CF_STR_LIT("length")) && !arrow) {
         if (receiver.type.array) {
             receiver = vala_rvalue(p, receiver);
+            unsigned dimension = 0;
+            if (receiver.type.array > 1) {
+                vala_expect(p, '[', "'[' after multidimensional array length");
+                VExpr axis = vala_rvalue(p, vala_expr(p));
+                vala_expect(p, ']', "']' after array dimension");
+                if (!vala_is_numeric(axis.type) || vala_flags(axis.type))
+                    cf_die(vala_line(p), "Vala: array length requires an integer dimension");
+                const Node *node = &g_cf.nodes[axis.wire];
+                if (node->op != OP_CONST || (uint64_t)g_cf.consts[node->imm] >= receiver.type.array)
+                    cf_die(vala_line(p), "Vala: array length requires a constant dimension in range");
+                dimension = (unsigned)g_cf.consts[node->imm];
+            }
             vala_discard(p, receiver);
-            return vala_value(VT(TY_I32), receiver.length);
+            return vala_value(VT(TY_I32), receiver.lengths[dimension]);
         }
         if (vala_types_equal(receiver.type, VT(V_STRING))) {
             const VBinding *fn = vala_binding(CF_STR_LIT("Posix.strlen"), false);
@@ -868,6 +904,58 @@ static VExpr string_template(VParser *p) {
     return vala_call_binding(p, vala_method_binding(VT(V_STRING), CF_STR_LIT("printf")), args, count);
 }
 
+static VExpr new_array(VParser *p, VType element) {
+    if (element.array || vala_types_equal(element, VT(TY_VOID)))
+        cf_die(vala_line(p), "Vala: unsupported array element type");
+    VType type = element;
+    type.array = 0;
+    type.element_nullable = element.nullable;
+    type.element_boxed = element.boxed_value;
+    type.nullable = type.boxed_value = false;
+    VExpr shape = vala_value(type, V_NONE);
+    uint32_t extents[V_MAX_ARRAY_RANK];
+    bool constant = true, empty = false;
+    do {
+        int line = vala_line(p);
+        if (shape.type.array == V_MAX_ARRAY_RANK)
+            cf_die(line, "Vala: array rank exceeds %d", V_MAX_ARRAY_RANK);
+        VExpr size = vala_rvalue(p, vala_expr(p));
+        if (!vala_is_numeric(size.type) || vala_flags(size.type))
+            cf_die(line, "Vala: invalid array size");
+        unsigned dimension = shape.type.array++;
+        shape.lengths[dimension] = size.wire;
+        const Node *node = &g_cf.nodes[size.wire];
+        if (node->op != OP_CONST) {
+            constant = false;
+            continue;
+        }
+        uint64_t count = g_cf.consts[node->imm];
+        if (count > INT32_MAX) cf_die(line, "Vala: invalid array size");
+        extents[dimension] = (uint32_t)count;
+        empty |= count == 0;
+    } while (vala_take(p, ','));
+    vala_expect(p, ']', "']' after array sizes");
+    if (vala_kind(p) == '{') return vala_array_initializer(p, shape.type, shape.lengths);
+    if (constant) {
+        uint64_t count = empty ? 0 : 1;
+        for (unsigned i = 0; i < shape.type.array; i++) {
+            count *= extents[i];
+            if (count > INT32_MAX) cf_die(vala_line(p), "Vala: invalid array size");
+        }
+        uint64_t bytes = count * vala_size(p, element);
+        if (shape.type.array == 1 && bytes > INT32_MAX)
+            cf_die(vala_line(p), "Vala: invalid array size");
+        if (!vala_owns_storage(p, element) && (shape.type.array == 1 || bytes <= V_STACK_ARRAY_LIMIT)) {
+            uint32_t align = vala_align(p, element);
+            shape.wire = vala_stack(p, bytes ? (uint32_t)bytes : align, align);
+            vala_copy(p, shape.wire, V_NONE, (uint32_t)bytes, align);
+            shape.stack_array = true;
+            return shape;
+        }
+    }
+    return vala_new_array(p, shape);
+}
+
 static VExpr primary(VParser *p) {
     VToken token = vala_peek(p);
     if (token.kind == V_INT || token.kind == V_REAL || token.kind == V_CHAR) {
@@ -889,39 +977,8 @@ static VExpr primary(VParser *p) {
     if (vala_take_word(p, CF_STR_LIT("new"))) {
         vala_require_runtime(p);
         VType type = vala_type(p, true);
-        if (vala_take(p, '[')) {
-            if (type.array || vala_types_equal(type, VT(TY_VOID)))
-                cf_die(vala_line(p), "Vala: unsupported array element type");
-            int line = vala_line(p);
-            VExpr size = vala_rvalue(p, vala_expr(p));
-            vala_expect(p, ']', "']'");
-            if (!vala_is_numeric(size.type) || vala_flags(size.type))
-                cf_die(line, "Vala: invalid array size");
-            const Node *node = &g_cf.nodes[size.wire];
-            VType array_type = type;
-            array_type.array = true;
-            array_type.element_nullable = type.nullable;
-            array_type.element_boxed = type.boxed_value;
-            array_type.nullable = array_type.boxed_value = false;
-            if (node->op == OP_CONST) {
-                int64_t count = g_cf.consts[node->imm];
-                uint64_t bytes = (uint64_t)count * vala_size(p, type);
-                if (count < 0 || count > INT32_MAX || bytes > INT32_MAX)
-                    cf_die(line, "Vala: invalid array size");
-                if (!vala_owns_storage(p, type)) {
-                    uint32_t align = vala_align(p, type);
-                    uint16_t storage = vala_stack(p, bytes ? (uint32_t)bytes : align, align);
-                    vala_copy(p, storage, V_NONE, (uint32_t)bytes, align);
-                    VExpr array = vala_value(array_type, storage);
-                    array.length = size.wire;
-                    array.stack_array = true;
-                    return array;
-                }
-            }
-            vala_abort_unless(p, vala_node(p, OP_CMP, FLAG_PURE | FLAG_BOOL, CC_LS, size.wire,
-                                          vala_int(p, INT32_MAX), V_NONE, 0));
-            return vala_new_array(p, array_type, size.wire);
-        }
+        if (type.array && vala_kind(p) == '{') return vala_array_initializer(p, type, NULL);
+        if (vala_take(p, '[')) return new_array(p, type);
         if (!vala_is_class(p, type) && !vala_is_struct(p, type))
             cf_die(token.line, "Vala: 'new' requires a class or struct type");
         if (vala_is_struct(p, type))
@@ -1448,7 +1505,7 @@ static VExpr expression(VParser *p, int minimum) {
                 left.wire == p->async->frame)
                 p->yield_at = p->pos;
             VExpr right = op == '=' && left.type.array && vala_kind(p) == '{' ?
-                          vala_initializer(p, left.type) : expression(p, priority);
+                          vala_array_initializer(p, left.type, NULL) : expression(p, priority);
             p->expected = saved;
             if (compound && !append) right = binary(p, compound, old, right);
             if (append) {
@@ -1497,6 +1554,7 @@ uint16_t vala_equal(VParser *p, VExpr a, VExpr b) {
 }
 
 VExpr vala_expected_expr(VParser *p, VType type) {
+    if (type.array && vala_kind(p) == '{') return vala_array_initializer(p, type, NULL);
     VType saved = p->expected;
     p->expected = type;
     VExpr value = vala_expr(p);

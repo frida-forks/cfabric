@@ -265,7 +265,7 @@ static bool contract_operand(VParser *p, uint16_t wire, const Node *args, uint8_
 
     uint64_t a, b = 0;
     switch (node->op) {
-    case OP_CMP: case OP_ADD: case OP_SUB: case OP_MUL:
+    case OP_CMP: case OP_ADD: case OP_SUB: case OP_MUL: case OP_AND: case OP_OR:
         if (!contract_operand(p, node->in1, args, count, budget, &b)) return false;
         break;
     case OP_NEG: case OP_LNOT:

@@ -65,6 +65,21 @@ Owning arrays accept `+=` to append an element. Slices such as
 `array[start:end]` can borrow the original storage or copy it into an
 owning variable.
 
+Rectangular arrays support up to 16 dimensions in both runtime profiles.
+Declare a matrix with `int[,] grid = new int[rows, columns]` or initialize
+it with `int[,] grid = {{1, 2}, {3, 4}}`. Use `grid[row, column]` to access
+an element and `grid.length[0]` or `grid.length[1]` to read a dimension.
+The dimension selector must be a constant. `foreach` traverses elements in
+row-major order. Each index must be in bounds for its dimension. Slicing and
+append are available for one-dimensional arrays.
+
+Owning copies and moves carry every dimension, including when arrays contain
+managed elements or live in a field. Function parameters and results pass
+one length per dimension, with pointer lengths for `ref`, `out`, and
+returns. This also applies to supported native bindings and C/VAPI exports.
+GIR marks multidimensional signatures as non-introspectable because it can
+associate an array pointer with only one length.
+
 Enums support scoped member names, explicit values, casts to and from
 integers, and comparisons between values of the same type. A `[Flags]`
 enum also supports bitwise combination and complement.
@@ -96,8 +111,9 @@ keeps that iteration's value. See [iterators.vala](../examples/vala/iterators.va
 
 Use `--checked-views` to check a single Vala source file in native JIT or
 `--emit-only` mode on hosted ARM64 and x86-64. The mode accepts top-level
-functions with scalar or borrowed array results, `int[]` owners created
-with `new`, and read-only `unowned int[]` views.
+functions with scalar or borrowed array results, owning integer arrays,
+and read-only `unowned` views. Borrow a whole multidimensional array with
+`unowned int[,] view = grid`.
 It checks each access against the array or view's length.
 
 An unowned view keeps its source storage under a shared loan through its
@@ -107,10 +123,18 @@ same block. A possible future use after a branch join or on a later loop
 iteration keeps the loan active. Direct helper bodies are checked for writes
 to array parameters, including writes through forwarded arguments. Calls with
 unknown effects are rejected in this mode.
-A helper with exactly one array parameter can return an `unowned int[]`
-view of that parameter. The verifier checks the result's origin on each
-return and keeps the caller's array under a shared loan through the last
-use of the result. Such a helper must leave its input read-only.
+A helper with exactly one array parameter can return an unowned integer
+array view of that parameter. The verifier checks the result's origin on
+each return and keeps the caller's array under a shared loan through the
+last use of the result. Such a helper must leave its input read-only.
+A checked `foreach` keeps a shared loan on the array during iteration.
+
+The compiler drops bounds checks it can prove from a stable array shape and
+constant indices. A remaining multidimensional access emits one guard for
+all unproven indices. Flat `foreach` computes the element count once and
+uses the loop condition to bound each access. Checked code can inline
+short, straight-line scalar helpers without moving the surrounding memory
+accesses or cleanup.
 
 The [last-use example](../examples/vala/checked_view_last_use.vala) covers
 append after a borrowed read, mutation on a branch, and fresh borrows in a
@@ -476,5 +500,5 @@ indentation, dollar signs, and backslashes verbatim.
 Owning string locals and class fields release their contents when overwritten
 or destroyed. String array elements and struct fields use borrowed storage.
 
-Full upstream VAPI coverage, generic classes, implicit generic argument
-inference, and multidimensional arrays are outside the current subset.
+Full upstream VAPI coverage, generic classes, and implicit generic argument
+inference are outside the current subset.

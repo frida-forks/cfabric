@@ -18,6 +18,13 @@ typedef struct {
     uint32_t source;
 } VToken;
 
+static inline unsigned vala_array_rank(const VToken *token) {
+    if (token->kind != '[') return 0;
+    const VToken *end = token + 1;
+    while (end->kind == ',') end++;
+    return end->kind == ']' ? (unsigned)(end - token) : 0;
+}
+
 typedef struct {
     bool parent_active, selected, had_else;
 } VConditional;
@@ -32,14 +39,16 @@ enum { V_STRING = TY_ARM_VA_LIST + 1, V_NULL, V_DELEGATE_BASE, V_GTYPE = V_DELEG
 typedef struct {
     uint16_t base;
     uint8_t stars;
-    bool array : 1, unowned : 1, nullable : 1, boxed_value : 1;
+    bool unowned : 1, nullable : 1, boxed_value : 1;
     bool element_nullable : 1, element_boxed : 1;
-    uint8_t enum_kind;
+    uint8_t array, enum_kind; /* Array rank, or zero for a non-array type. */
 } VType;
 
 #define VT(base_type) ((VType){.base = (base_type)})
 #define VP(base_type) ((VType){.base = (base_type), .stars = 1})
 #define V_NO_RECORD UINT16_MAX
+#define V_MAX_ARRAY_RANK 16
+#define V_STACK_ARRAY_LIMIT (16u * 1024)
 
 typedef struct {
     VType type;
@@ -358,7 +367,10 @@ enum VPlace { V_VALUE, V_SLOT, V_MEMORY, V_SUBSCRIPT, V_PROPERTY };
 typedef struct {
     VType type;
     uint16_t wire;       /* value wire, slot number, or memory address */
-    uint16_t length;     /* array length wire or slot */
+    union {
+        uint16_t length; /* Rank-one length or delegate target. */
+        uint16_t lengths[V_MAX_ARRAY_RANK]; /* Wires, slots, or addresses by place. */
+    };
     int32_t offset;      /* field displacement for a memory place */
     uint16_t getter, setter;
     uint16_t assignment_local;
@@ -369,7 +381,7 @@ typedef struct {
     bool managed_string;  /* owning string storage or a borrow from it */
     bool temporary_record, read_only, constant, boxed;
     bool subscript_owner, subscript_key_owner;
-    bool stack_array, managed_array, inline_array_length, persistent_field;
+    bool stack_array, managed_array, inline_array_length, fixed_array_lengths, persistent_field;
     bool property, base_receiver, class_receiver, assignment_out, never_returns;
 } VExpr;
 
@@ -388,7 +400,7 @@ struct VLocal {
     CfStr name;
     VExpr value;
     bool owns, owns_box, unlock;
-    uint16_t out_parameter, out_length;
+    uint16_t out_parameter, out_lengths[V_MAX_ARRAY_RANK];
     VConstant constant;
 };
 
@@ -426,6 +438,7 @@ typedef struct {
     VLocal locals[MAX_LOCALS];
     uint16_t local_count;
     uint16_t self, result;
+    uint16_t result_lengths[V_MAX_ARRAY_RANK];
     uint16_t class_self;
     uint16_t depth;
     const VLoop *loop;
@@ -504,7 +517,7 @@ VFunction *vala_specialize(VParser *p, CfStr space, CfStr name);
 VExpr vala_expr(VParser *p);
 uint16_t vala_equal(VParser *p, VExpr a, VExpr b);
 VExpr vala_expected_expr(VParser *p, VType type);
-VExpr vala_initializer(VParser *p, VType type);
+VExpr vala_array_initializer(VParser *p, VType type, const uint16_t *sizes);
 bool vala_lambda_start(const VParser *p);
 VExpr vala_lambda(VParser *p, VType type);
 VExpr vala_delegate_function(VParser *p, VFunction *function, VType type, VExpr receiver);
@@ -616,10 +629,12 @@ VExpr vala_fundamental_reference(VParser *p, VExpr value, bool retain);
 uint16_t vala_allocate(VParser *p, uint32_t size);
 void vala_free(VParser *p, uint16_t pointer);
 void vala_abort_unless(VParser *p, uint16_t condition);
-VExpr vala_new_array(VParser *p, VType type, uint16_t length);
+VExpr vala_new_array(VParser *p, VExpr shape);
 VExpr vala_array_item(VParser *p, VExpr array, uint16_t index);
-uint16_t vala_array_length_address(VParser *p, VExpr storage);
-void vala_write_array_output(VParser *p, VExpr value, uint16_t address, uint16_t length_address);
+uint16_t vala_array_count(VParser *p, VExpr array);
+uint16_t vala_array_length_address(VParser *p, VExpr storage, unsigned dimension);
+void vala_write_array_lengths(VParser *p, VExpr value, const uint16_t *addresses);
+void vala_write_array_output(VParser *p, VExpr value, uint16_t address, const uint16_t *length_addresses);
 uint16_t vala_terminated_array_length(VParser *p, VExpr array);
 VExpr vala_append_array(VParser *p, VExpr target, VExpr element);
 uint16_t vala_read_parameter(VParser *p, VType type);
@@ -755,7 +770,7 @@ static inline VType vala_array_element(VType array) {
     return array;
 }
 static inline bool vala_is_strv(VType type) {
-    return type.array && type.base == V_STRING && !type.stars && !type.element_boxed;
+    return type.array == 1 && type.base == V_STRING && !type.stars && !type.element_boxed;
 }
 static inline VType vala_box_contents(VType type) {
     type.boxed_value = type.nullable = type.unowned = false;

@@ -587,7 +587,7 @@ static void initialize_class_fields(VParser *p, uint16_t id, uint16_t klass) {
         const VField *field = &p->unit->fields[record->first_field + i];
         if (!field->class_member || !field->initializer) continue;
         context.pos = field->initializer;
-        VExpr value = vala_initializer(&context, field->type);
+        VExpr value = vala_expected_expr(&context, field->type);
         vala_expect(&context, ';', "';' after class field initializer");
         vala_assign(&context, vala_class_storage(&context, field, klass), value, false);
     }
