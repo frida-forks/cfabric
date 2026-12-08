@@ -378,6 +378,8 @@ VType vala_type(VParser *p, bool required) {
         return VT(UINT16_MAX);
     }
     VType type = VT(base);
+    type.byte_char = base == TY_I8 && cf_str_eq(name, CF_STR_LIT("char"));
+    type.unicode_char = base == TY_U32 && cf_str_eq(name, CF_STR_LIT("unichar"));
     type.enum_kind = enum_kind;
     if (base == V_GTYPE) type = vala_gtype();
     if (substitution.base != UINT16_MAX) type = substitution;

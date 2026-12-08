@@ -447,6 +447,59 @@ static bool string_trim(VParser *p, VExpr receiver, CfStr name, VExpr *result) {
     return true;
 }
 
+static VExpr literal_string(VParser *p, const char *text) {
+    return vala_constant(p, (VConstant){.type = VT(V_STRING), .string_literal = true,
+                                       .bits = cf_store_literal(text, strlen(text) + 1)});
+}
+
+static bool scalar_to_string(VParser *p, VExpr receiver, CfStr name, VExpr *result) {
+    VType type = receiver.type;
+    bool boolean = vala_types_equal(type, VT(TY_BOOL));
+    if (!cf_str_eq(name, CF_STR_LIT("to_string")) || (!boolean && !vala_is_numeric(type)))
+        return false;
+    receiver = vala_rvalue(p, receiver);
+    bool utf8 = type.unicode_char;
+    bool ascii_double = type.base == TY_F64;
+    if ((utf8 || ascii_double) && !vala_has_glib()) return false;
+    VExpr args[MAX_CALL_ARGS];
+    uint8_t count = arguments(p, args, 0);
+    if (count > (boolean || utf8 || ascii_double ? 0 : 1))
+        cf_die(vala_line(p), "Vala: wrong number of to_string arguments");
+    if (boolean) {
+        uint16_t yes = literal_string(p, "true").wire;
+        uint16_t no = literal_string(p, "false").wire;
+        uint16_t text = vala_node(p, OP_MUX, FLAG_PURE, 0, yes, no, receiver.wire, 0);
+        *result = vala_own(p, vala_value(VT(V_STRING), text));
+    } else if (utf8) {
+        VType pointer = VP(TY_VOID);
+        VBinding convert = {.path = "unichar.to_string", .symbol = "g_unichar_to_utf8", .result = VT(TY_I32),
+                            .params = {VT(TY_U32), pointer}, .count = 2, .flags = V_BIND_GLIB};
+        uint16_t buffer = vala_stack(p, 7, 1);
+        VExpr len = vala_call_binding(p, &convert, (VExpr[]){receiver, vala_value(pointer, buffer)}, 2);
+        VExpr end = {.type = VT(TY_U8), .place = V_MEMORY, .wire = vala_op(p, OP_ADD, buffer, len.wire)};
+        vala_assign(p, end, vala_value(end.type, vala_int(p, 0)), true);
+        *result = vala_own(p, vala_value(VT(V_STRING), buffer));
+    } else if (ascii_double) {
+        enum { DTOSTR_BUFFER_SIZE = 39 };
+        VType pointer = VP(TY_VOID), integer = VT(TY_I32);
+        VBinding convert = {.path = "double.to_string", .symbol = "g_ascii_dtostr",
+                            .result = {.base = V_STRING, .unowned = true},
+                            .params = {pointer, integer, VT(TY_F64)}, .count = 3, .flags = V_BIND_GLIB};
+        VExpr output[] = {vala_value(pointer, vala_stack(p, DTOSTR_BUFFER_SIZE, 1)),
+                          vala_value(integer, vala_int(p, DTOSTR_BUFFER_SIZE)), receiver};
+        *result = vala_own(p, vala_call_binding(p, &convert, output, 3));
+    } else {
+        static const char *formats[] = {
+            [TY_I8] = "%hhi", [TY_U8] = "%hhu", [TY_I16] = "%hi", [TY_U16] = "%hu",
+            [TY_I32] = "%i", [TY_U32] = "%u", [TY_I64] = "%lli", [TY_U64] = "%llu", [TY_F32] = "%g",
+        };
+        VExpr format = count ? args[0] : literal_string(p, type.byte_char ? "%c" : formats[type.base]);
+        const VBinding *printf_fn = vala_method_binding(VT(V_STRING), CF_STR_LIT("printf"));
+        *result = vala_call_binding(p, printf_fn, (VExpr[]){format, receiver}, 2);
+    }
+    return true;
+}
+
 static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     CfStr name = vala_name(p);
     VExpr property;
@@ -476,6 +529,8 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         }
     }
     if (!arrow && vala_kind(p) == '(') {
+        VExpr text;
+        if (scalar_to_string(p, receiver, name, &text)) return text;
         const VBinding *binding = vala_method_binding(receiver.type, name);
         if (binding) {
             VExpr args[MAX_CALL_ARGS] = {hold_reference(p, receiver)};

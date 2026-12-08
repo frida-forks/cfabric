@@ -4794,6 +4794,30 @@ def test_array_references(directory, hosted):
     assert rejected.returncode and "ref/out argument does not match" in rejected.stderr, rejected.stderr
 
 
+def test_scalar_strings(directory, hosted):
+    source = fixture(directory, "scalar_strings.vala", """
+        int main () {
+            bool yes = true, no = false;
+            if (yes.to_string () != "true" || no.to_string () != "false")
+                return 1;
+            int value = -42;
+            uint64 limit = uint64.MAX;
+            if (value.to_string () != "-42" || limit.to_string () != "18446744073709551615")
+                return 2;
+            if (value.to_string ("%+05d") != "-0042" || 1.25.to_string () != "1.25")
+                return 3;
+            var ascii = 'A';
+            unichar lambda = 955;
+            return ascii.to_string () == "A" && lambda.to_string () == "λ" ? 42 : 4;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "scalar_strings"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_string_trim(directory, hosted):
     source = fixture(directory, "string_trim.vala", """
         int main () {
@@ -5062,6 +5086,7 @@ def main():
         test_native_strv_properties(directory, hosted)
         test_owned_array_arguments(directory, hosted)
         test_array_references(directory, hosted)
+        test_scalar_strings(directory, hosted)
         test_string_trim(directory, hosted)
         test_integer_parsing(directory, hosted)
         test_constant_arrays(directory, hosted)

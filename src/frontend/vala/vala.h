@@ -41,7 +41,7 @@ typedef struct {
     uint16_t base;
     uint8_t stars;
     bool unowned : 1, nullable : 1, boxed_value : 1;
-    bool element_nullable : 1, element_boxed : 1;
+    bool element_nullable : 1, element_boxed : 1, byte_char : 1, unicode_char : 1;
     uint8_t array, enum_kind; /* Array rank, or zero for a non-array type. */
 } VType;
 

@@ -296,7 +296,7 @@ VExpr vala_number(VParser *p, VToken token) {
         if (!token.text.len) cf_die(token.line, "Vala: empty character literal");
         unsigned char c = literal_byte(token, &i);
         if (i != token.text.len) cf_die(token.line, "Vala: expected one ASCII character");
-        return vala_value(VT(TY_U32), vala_int(p, c));
+        return vala_value(((VType){.base = TY_U32, .byte_char = true}), vala_int(p, c));
     }
     if (token.kind == V_REAL) {
         char *end;
