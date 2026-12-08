@@ -78,7 +78,7 @@ uint32_t cf_add_const(int64_t value) {
     return id;
 }
 
-uint32_t cf_store_literal(const void *data, size_t length) {
+uint32_t cf_reserve_literal(size_t length) {
     static size_t capacity;
     uint32_t offset = g_cf.str_used;
     if (length > INT32_MAX - offset) cf_die(0, "literal pool overflow");
@@ -91,8 +91,13 @@ uint32_t cf_store_literal(const void *data, size_t length) {
         g_cf.str_pool = pool;
         capacity = next;
     }
-    memcpy(g_cf.str_pool + offset, data, length);
     g_cf.str_used = (uint32_t)required;
+    return offset;
+}
+
+uint32_t cf_store_literal(const void *data, size_t length) {
+    uint32_t offset = cf_reserve_literal(length);
+    memcpy(g_cf.str_pool + offset, data, length);
     return offset;
 }
 

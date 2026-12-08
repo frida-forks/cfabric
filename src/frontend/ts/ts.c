@@ -1,5 +1,6 @@
 #include "frontend/frontend.h"
 #include "cfabric_ir.h"
+#include "ts_runtime.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -15,6 +16,7 @@ enum {
 /* Stay within the eight ARM64 argument registers for each type. macOS uses
  * compact stack slots for small C parameters once those registers fill up. */
 enum { TS_MAX_PARAMS = 8 };
+enum { TS_TYPE_STRING = TY_U16 };
 
 typedef struct {
     CfStr text;
@@ -200,12 +202,13 @@ static bool take_word(TsParser *p, CfStr word) {
     return p->lex.token.kind == TS_NAME && cf_str_eq(p->lex.token.text, word) && take(p, TS_NAME);
 }
 
-static uint8_t parse_type(TsParser *p, bool allow_void, bool allow_int32) {
+static uint8_t parse_type(TsParser *p, bool allow_void, bool native_spec, bool allow_int32) {
     TsToken tok = p->lex.token;
     if (allow_void && take(p, TS_VOID)) return TY_VOID;
     if (take(p, TS_NAME)) {
         if (cf_str_eq(tok.text, CF_STR_LIT("number"))) return TY_F64;
         if (cf_str_eq(tok.text, CF_STR_LIT("boolean"))) return TY_BOOL;
+        if (!native_spec && cf_str_eq(tok.text, CF_STR_LIT("string"))) return TS_TYPE_STRING;
         if (allow_int32 && cf_str_eq(tok.text, CF_STR_LIT("Int32"))) return TY_I32;
     }
     cf_die(tok.line, "TypeScript: unsupported type");
@@ -215,6 +218,7 @@ static const char *type_name(uint8_t type) {
     switch (type) {
     case TY_BOOL: return "boolean";
     case TY_F64: return "number";
+    case TS_TYPE_STRING: return "string";
     default: return "void";
     }
 }
@@ -242,14 +246,18 @@ static int find_extern(CfStr name) {
     return -1;
 }
 
-static int register_extern(CfStr name, uint8_t result, const CType *params, uint8_t count,
-                           bool variadic, int line) {
+static CType abi_type(uint8_t type) {
+    return (CType){.base = type, .ptr_depth = type == TS_TYPE_STRING};
+}
+
+static int register_extern(CfStr name, CType result, const CType *params, uint8_t count, int line) {
     if (find_function(name) >= 0)
         cf_die(line, "TypeScript: native symbol '%.*s' conflicts with a function", CF_STR_FMT(name));
     int id = find_extern(name);
     if (id >= 0) {
         const ExternFn *e = &g_cf.externs[id];
-        if (e->ret_type.base != result || e->num_params != count || e->is_variadic != variadic)
+        if (e->ret_type.base != result.base || e->ret_type.ptr_depth != result.ptr_depth ||
+            e->num_params != count)
             cf_die(line, "TypeScript: conflicting signatures for '%.*s'", CF_STR_FMT(name));
         for (uint8_t i = 0; i < count; i++) {
             CType previous = g_cf.param_types[e->param_offset + i];
@@ -261,7 +269,7 @@ static int register_extern(CfStr name, uint8_t result, const CType *params, uint
     if (g_cf.extern_count == MAX_EXTERNS) cf_die(line, "TypeScript: too many native symbols");
     id = (int)g_cf.extern_count++;
     ExternFn *e = &g_cf.externs[id];
-    *e = (ExternFn){.ret_type.base = result, .num_params = count, .is_variadic = variadic,
+    *e = (ExternFn){.ret_type = result, .num_params = count,
                     .param_offset = cf_reserve_param_types(count)};
     cf_str_terminate(e->name, name);
     if (count) memcpy(g_cf.param_types + e->param_offset, params, count * sizeof(*params));
@@ -342,12 +350,6 @@ static TsSignature call_signature(uint8_t kind, int id) {
     return (TsSignature){core->param_offset, core->num_params, core->ret_type.base};
 }
 
-static void emit_argument(TsParser *p, uint8_t flags, uint8_t reg, uint16_t wire,
-                          int32_t size, uint16_t variadic_index) {
-    uint16_t arg = emit(p, OP_ARG, flags, reg, wire, WIRE_NONE, size);
-    g_cf.nodes[arg].next = variadic_index;
-}
-
 static TsValue emit_call(TsParser *p, uint8_t kind, int id, TsSignature sig, const TsValue *args) {
     uint16_t wires[TS_MAX_PARAMS];
     for (uint8_t i = 0; i < sig.count; i++) {
@@ -361,8 +363,9 @@ static TsValue emit_call(TsParser *p, uint8_t kind, int id, TsSignature sig, con
     for (uint8_t i = 0; i < sig.count; i++) {
         CType type = g_cf.param_types[sig.param_offset + i];
         bool number = type.base == TY_F64;
-        emit_argument(p, value_flags(type.base), number ? fp++ : gp++, wires[i],
-                      (int32_t)cf_type_size(type), UINT16_MAX);
+        uint16_t arg = emit(p, OP_ARG, value_flags(type.base), number ? fp++ : gp++, wires[i],
+                            WIRE_NONE, (int32_t)cf_type_size(type));
+        g_cf.nodes[arg].next = UINT16_MAX;
     }
     uint8_t type = sig.result;
     bool native_bool = kind == OP_EXTERN_CALL && type == TY_BOOL;
@@ -374,6 +377,147 @@ static TsValue emit_call(TsParser *p, uint8_t kind, int id, TsSignature sig, con
     }
     if (native_bool) wire = boolean_bit(p, wire);
     return (TsValue){type, wire};
+}
+
+static TsValue runtime_call(TsParser *p, CfStr name, uint8_t result, const TsValue *args, uint8_t count) {
+    CType types[TS_MAX_PARAMS];
+    for (uint8_t i = 0; i < count; i++) types[i] = abi_type(args[i].type);
+    int id = register_extern(name, abi_type(result), types, count, p->lex.token.line);
+    g_cf.required_libraries |= CF_RUNTIME_TS;
+    return emit_call(p, OP_EXTERN_CALL, id, call_signature(OP_EXTERN_CALL, id), args);
+}
+
+static uint16_t string_address(TsParser *p, uint32_t offset) {
+    return emit(p, OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, (int32_t)offset);
+}
+
+static bool string_is_literal(TsValue value) {
+    return value.type == TS_TYPE_STRING && g_cf.nodes[value.wire].op == OP_STR_ADDR;
+}
+
+static void release_value(TsParser *p, TsValue value) {
+    if (value.type == TS_TYPE_STRING && !string_is_literal(value))
+        runtime_call(p, CF_STR_LIT("__cf_ts_string_release"), TY_VOID, &value, 1);
+}
+
+static TsValue retain_value(TsParser *p, TsValue value) {
+    if (value.type == TS_TYPE_STRING && !string_is_literal(value))
+        return runtime_call(p, CF_STR_LIT("__cf_ts_string_retain"), TS_TYPE_STRING, &value, 1);
+    return value;
+}
+
+static void release_locals(TsParser *p, unsigned first) {
+    for (unsigned i = p->local_count; i > first; i--) {
+        const TsLocal *local = &p->locals[i - 1];
+        if (local->type == TS_TYPE_STRING)
+            release_value(p, (TsValue){local->type, read_slot(p, local->type, local->slot)});
+    }
+}
+
+static uint32_t allocate_literal(size_t length) {
+    if (length > (INT32_MAX - sizeof(CfTsString)) / sizeof(uint16_t))
+        cf_die(0, "TypeScript: string literal is too long");
+    static const char zeroes[sizeof(uint64_t)] = {0};
+    size_t padding = (0u - g_cf.str_used) % sizeof(zeroes);
+    if (padding) cf_store_literal(zeroes, padding);
+    uint32_t offset = cf_reserve_literal(sizeof(CfTsString) + length * sizeof(uint16_t));
+    CfTsString *string = (CfTsString *)(g_cf.str_pool + offset);
+    string->refs = 0;
+    string->length = length;
+    return offset;
+}
+
+static const CfTsString *literal_string(uint32_t offset) {
+    return (const CfTsString *)(g_cf.str_pool + offset);
+}
+
+static uint32_t hex_escape(TsToken token, const char **at, const char *end, unsigned digits) {
+    uint32_t value = 0;
+    const char *start = *at;
+    while (*at < end && (digits ? (size_t)(*at - start) < digits : **at != '}')) {
+        unsigned char c = (unsigned char)*(*at)++;
+        if (c >= '0' && c <= '9') c -= '0';
+        else if (c >= 'a' && c <= 'f') c -= 'a' - 10;
+        else if (c >= 'A' && c <= 'F') c -= 'A' - 10;
+        else cf_die(token.line, "TypeScript: invalid hexadecimal string escape");
+        value = value * 16 + c;
+        if (value > 0x10ffff) cf_die(token.line, "TypeScript: invalid Unicode code point");
+    }
+    if (digits ? (size_t)(*at - start) != digits : (*at == start || *at == end))
+        cf_die(token.line, "TypeScript: incomplete hexadecimal string escape");
+    if (!digits) (*at)++;
+    return value;
+}
+
+static uint32_t utf8_character(TsToken token, uint32_t c, const char **at, const char *end) {
+    if (c < 0x80) return c;
+    unsigned extra = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+    uint32_t value = c & (0x7f >> (extra + 1));
+    if (c < 0xc2 || c > 0xf4 || (size_t)(end - *at) < extra)
+        cf_die(token.line, "TypeScript: invalid UTF-8 in string literal");
+    for (unsigned i = 0; i < extra; i++) {
+        unsigned char byte = (unsigned char)*(*at)++;
+        if ((byte & 0xc0) != 0x80) cf_die(token.line, "TypeScript: invalid UTF-8 in string literal");
+        value = (value << 6) | (byte & 63);
+    }
+    if ((extra == 2 && value < 0x800) || (extra == 3 && value < 0x10000) ||
+        (value >= 0xd800 && value <= 0xdfff) || value > 0x10ffff)
+        cf_die(token.line, "TypeScript: invalid UTF-8 in string literal");
+    return value;
+}
+
+static size_t decode_literal(TsToken token, uint16_t *text) {
+    size_t length = 0;
+    const char *at = token.text.ptr + 1, *end = at + token.text.len - 2;
+    while (at < end) {
+        uint32_t c = (unsigned char)*at++;
+        if (c == '\\') {
+            c = (unsigned char)*at++;
+            switch (c) {
+            case 'b': c = '\b'; break;
+            case 'f': c = '\f'; break;
+            case 'n': c = '\n'; break;
+            case 'r': c = '\r'; break;
+            case 't': c = '\t'; break;
+            case 'v': c = '\v'; break;
+            case 'x': c = hex_escape(token, &at, end, 2); break;
+            case 'u':
+                if (at < end && *at == '{') {
+                    at++;
+                    c = hex_escape(token, &at, end, 0);
+                } else {
+                    c = hex_escape(token, &at, end, 4);
+                }
+                break;
+            case '0':
+                if (at == end || !digit(*at)) { c = 0; break; }
+                /* Fall through for a legacy octal escape. */
+            case '1': case '2': case '3': case '4': case '5':
+            case '6': case '7': case '8': case '9':
+                cf_die(token.line, "TypeScript: invalid decimal escape in string literal");
+            default: c = utf8_character(token, c, &at, end); break;
+            }
+        } else {
+            c = utf8_character(token, c, &at, end);
+        }
+        if (c > 0xffff) {
+            c -= 0x10000;
+            if (text) text[length] = (uint16_t)(0xd800 | (c >> 10));
+            length++;
+            c = 0xdc00 | (c & 1023);
+        }
+        if (text) text[length] = (uint16_t)c;
+        length++;
+    }
+    return length;
+}
+
+static TsValue string_literal(TsParser *p, TsToken token) {
+    size_t length = decode_literal(token, NULL);
+    uint32_t offset = allocate_literal(length);
+    CfTsString *string = (CfTsString *)(g_cf.str_pool + offset);
+    decode_literal(token, string->text);
+    return (TsValue){TS_TYPE_STRING, string_address(p, offset)};
 }
 
 static int find_method(const TsModule *module, TsToken method) {
@@ -415,7 +559,9 @@ static TsValue parse_call(TsParser *p, TsToken name) {
     }
     if (count != sig.count)
         cf_die(name.line, "TypeScript: too few arguments to '%.*s'", CF_STR_FMT(name.text));
-    return emit_call(p, kind, id, sig, args);
+    TsValue result = emit_call(p, kind, id, sig, args);
+    for (unsigned i = 0; i < count; i++) release_value(p, args[i]);
+    return result;
 }
 
 static TsValue operand(TsParser *p) {
@@ -445,12 +591,13 @@ static TsValue operand(TsParser *p) {
     }
     if (take(p, TS_TRUE) || take(p, TS_FALSE))
         return (TsValue){TY_BOOL, constant(p, FLAG_BOOL | FLAG_NONNEG, tok.kind == TS_TRUE)};
+    if (take(p, TS_STRING)) return string_literal(p, tok);
     if (tok.kind == TS_NAME) {
         TsToken name = name_token(p);
         if (p->lex.token.kind == '(' || p->lex.token.kind == '.') return parse_call(p, name);
         TsLocal *local = find_local(p, name.text);
         if (!local) cf_die(tok.line, "TypeScript: unknown variable '%.*s'", CF_STR_FMT(name.text));
-        return (TsValue){local->type, read_slot(p, local->type, local->slot)};
+        return retain_value(p, (TsValue){local->type, read_slot(p, local->type, local->slot)});
     }
     cf_die(tok.line, "TypeScript: expected an expression");
 }
@@ -488,6 +635,38 @@ static uint16_t compare(TsParser *p, int kind, TsValue a, TsValue b) {
     return kind == TS_NE ? op(p, OP_LNOT, FLAG_BOOL, result, WIRE_NONE) : result;
 }
 
+/* Conversion transfers ownership to the resulting string. */
+static TsValue to_string(TsParser *p, TsValue value, int line) {
+    switch (value.type) {
+    case TS_TYPE_STRING: return value;
+    case TY_F64: return runtime_call(p, CF_STR_LIT("__cf_ts_string_from_number"), TS_TYPE_STRING, &value, 1);
+    case TY_BOOL: return runtime_call(p, CF_STR_LIT("__cf_ts_string_from_bool"), TS_TYPE_STRING, &value, 1);
+    default: cf_die(line, "TypeScript: cannot convert %s to string", type_name(value.type));
+    }
+}
+
+static TsValue concatenate(TsParser *p, TsValue lhs, TsValue rhs, int line) {
+    lhs = to_string(p, lhs, line);
+    rhs = to_string(p, rhs, line);
+    if (string_is_literal(lhs) && string_is_literal(rhs)) {
+        uint32_t left = (uint32_t)g_cf.nodes[lhs.wire].imm;
+        uint32_t right = (uint32_t)g_cf.nodes[rhs.wire].imm;
+        size_t left_len = literal_string(left)->length, right_len = literal_string(right)->length;
+        if (left_len == 0) return rhs;
+        if (right_len == 0) return lhs;
+        uint32_t offset = allocate_literal(left_len + right_len);
+        CfTsString *out = (CfTsString *)(g_cf.str_pool + offset);
+        memcpy(out->text, literal_string(left)->text, left_len * sizeof(uint16_t));
+        memcpy(out->text + left_len, literal_string(right)->text, right_len * sizeof(uint16_t));
+        return (TsValue){TS_TYPE_STRING, string_address(p, offset)};
+    }
+    TsValue args[] = {lhs, rhs};
+    TsValue joined = runtime_call(p, CF_STR_LIT("__cf_ts_string_join"), TS_TYPE_STRING, args, 2);
+    release_value(p, rhs);
+    release_value(p, lhs);
+    return joined;
+}
+
 static TsValue expression(TsParser *p, int min_precedence) {
     enter(p);
     TsValue lhs = operand(p);
@@ -509,7 +688,15 @@ static TsValue expression(TsParser *p, int min_precedence) {
         }
 
         TsValue rhs = expression(p, prec + 1);
-        if (prec <= 4) {
+        if (tok.kind == '+' && (lhs.type == TS_TYPE_STRING || rhs.type == TS_TYPE_STRING)) {
+            lhs = concatenate(p, lhs, rhs, tok.line);
+        } else if (prec == 3 && lhs.type == TS_TYPE_STRING && rhs.type == TS_TYPE_STRING) {
+            TsValue args[] = {lhs, rhs};
+            lhs = runtime_call(p, CF_STR_LIT("__cf_ts_string_equal"), TY_BOOL, args, 2);
+            release_value(p, args[1]);
+            release_value(p, args[0]);
+            if (tok.kind == TS_NE) lhs.wire = op(p, OP_LNOT, FLAG_BOOL, lhs.wire, WIRE_NONE);
+        } else if (prec <= 4) {
             uint8_t type = prec == 3 && lhs.type == TY_BOOL ? TY_BOOL : TY_F64;
             require_type(tok.line, type, lhs.type);
             require_type(tok.line, type, rhs.type);
@@ -537,16 +724,13 @@ static void skip_to_closing(TsParser *p, int open, int close) {
     }
 }
 
-static TsToken console_log_start(TsParser *p) {
+static void console_log_start(TsParser *p) {
     expect(p, TS_CONSOLE, "'console'");
     expect(p, '.', "'.' after console");
     TsToken method = name_token(p);
     if (!cf_str_eq(method.text, CF_STR_LIT("log")))
         cf_die(method.line, "TypeScript: console supports only log()");
     expect(p, '(', "'(' after console.log");
-    TsToken literal = p->lex.token;
-    expect(p, TS_STRING, "a string literal in console.log");
-    return literal;
 }
 
 static void console_log_end(TsParser *p) {
@@ -577,47 +761,43 @@ static uint32_t store_string(TsToken literal) {
     return offset;
 }
 
-static uint16_t string_address(TsParser *p, uint32_t offset) {
-    return emit(p, OP_STR_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, (int32_t)offset);
+static bool plain_log_literal(TsToken token) {
+    for (size_t i = 1; i < token.text.len - 1; i++) {
+        unsigned char c = (unsigned char)token.text.ptr[i];
+        if (c >= 0x80) return false;
+        if (c == '\\' && !strchr("nrt\\'\"", token.text.ptr[++i])) return false;
+    }
+    return true;
 }
 
 static void console_log(TsParser *p) {
-    TsToken literal = console_log_start(p);
-    bool concatenate = take(p, '+');
-    uint16_t number = WIRE_NONE;
-    if (concatenate) {
-        int line = p->lex.token.line;
-        TsValue value = expression(p, precedence('+') + 1);
-        require_type(line, TY_F64, value.type);
-        number = value.wire;
+    console_log_start(p);
+    TsToken token = p->lex.token;
+    if (token.kind == TS_STRING) {
+        TsLexer next = p->lex;
+        advance(&next);
+        if (next.token.kind == ')' && plain_log_literal(token)) {
+            /* Keep the native puts hook for a single C-compatible literal. */
+            p->lex = next;
+            console_log_end(p);
+            CType pointer = {.base = TY_I8, .ptr_depth = 1};
+            int id = register_extern(CF_STR_LIT("puts"), abi_type(TY_I32), &pointer, 1, token.line);
+            TsValue text = {TY_I8, string_address(p, store_string(token))};
+            emit_call(p, OP_EXTERN_CALL, id, call_signature(OP_EXTERN_CALL, id), &text);
+            return;
+        }
     }
+    TsValue value = to_string(p, expression(p, 1), token.line);
     console_log_end(p);
-
-    CType arg_type = {.base = TY_I8, .ptr_depth = 1};
-    CfStr name = concatenate ? CF_STR_LIT("printf") : CF_STR_LIT("puts");
-    int id = register_extern(name, TY_I32, &arg_type, 1, concatenate, literal.line);
-    uint16_t text = string_address(p, store_string(literal));
-    uint16_t first = text;
-    if (concatenate) {
-        static const char format[] = "%s%.15g\n";
-        first = string_address(p, cf_store_literal(format, sizeof(format)));
-    }
-    int32_t ptr_size = (int32_t)cf_ptr_size();
-    emit_argument(p, 0, 0, first, ptr_size, UINT16_MAX);
-    if (concatenate) {
-        emit_argument(p, 0, 1, text, ptr_size, 0);
-        emit_argument(p, FLAG_FLOAT, 0, number, (int32_t)cf_type_size((CType){.base = TY_F64}), 1);
-    }
-    uint16_t call = emit(p, OP_EXTERN_CALL, 0, concatenate ? 3 : 1, WIRE_NONE, WIRE_NONE, id);
-    g_cf.nodes[call].next = concatenate ? 2 : 0;
-    p->core->has_calls = true;
+    runtime_call(p, CF_STR_LIT("__cf_ts_string_log"), TY_VOID, &value, 1);
+    release_value(p, value);
 }
 
 static void declaration(TsParser *p) {
     bool read_only = take(p, TS_CONST);
     if (!read_only) expect(p, TS_LET, "'let'");
     TsToken name = name_token(p);
-    uint8_t type = take(p, ':') ? parse_type(p, false, false) : TY_VOID;
+    uint8_t type = take(p, ':') ? parse_type(p, false, false, false) : TY_VOID;
     expect(p, '=', "'=' in local declaration");
     TsValue value = expression(p, 1);
     require_type(name.line, type == TY_VOID ? value.type : type, value.type);
@@ -638,6 +818,7 @@ static bool block(TsParser *p) {
             returns |= statement(p);
     }
     expect(p, '}', "'}'");
+    if (!returns) release_locals(p, first);
     p->local_count = first;
     return returns;
 }
@@ -668,6 +849,7 @@ static bool lower_statement(TsParser *p) {
         }
         require_type(tok.line, p->core->ret_type.base, value.type);
         expect(p, ';', "';' after return");
+        release_locals(p, 0);
         emit(p, OP_RET, value_flags(value.type), 0,
              value.type == TY_VOID ? WIRE_NONE : value.wire, WIRE_NONE, 0);
         return true;
@@ -700,7 +882,7 @@ static bool lower_statement(TsParser *p) {
     if (tok.kind == TS_NAME) {
         TsToken name = name_token(p);
         if (p->lex.token.kind == '(' || p->lex.token.kind == '.') {
-            (void)parse_call(p, name);
+            release_value(p, parse_call(p, name));
         } else {
             TsLocal *local = find_local(p, name.text);
             if (!local) cf_die(name.line, "TypeScript: unknown variable '%.*s'", CF_STR_FMT(name.text));
@@ -709,6 +891,8 @@ static bool lower_statement(TsParser *p) {
             expect(p, '=', "'=' in assignment");
             TsValue value = expression(p, 1);
             require_type(name.line, local->type, value.type);
+            if (local->type == TS_TYPE_STRING)
+                release_value(p, (TsValue){local->type, read_slot(p, local->type, local->slot)});
             write_slot(p, value, local->slot);
         }
         expect(p, ';', "';' after statement");
@@ -725,7 +909,7 @@ static bool statement(TsParser *p) {
 }
 
 static uint8_t parse_signature(TsParser *p, TsToken name, CfStr *names, CType *params,
-                               uint8_t *count_out, bool allow_int32) {
+                               uint8_t *count_out, bool native_spec, bool allow_int32) {
     uint8_t count = 0;
     expect(p, '(', "'(' after function name");
     if (!take(p, ')')) {
@@ -738,13 +922,13 @@ static uint8_t parse_signature(TsParser *p, TsToken name, CfStr *names, CType *p
                     cf_die(param.line, "TypeScript: duplicate parameter '%.*s'", CF_STR_FMT(param.text));
             names[count] = param.text;
             expect(p, ':', "':' before parameter type");
-            params[count++] = (CType){.base = parse_type(p, false, allow_int32)};
+            params[count++] = abi_type(parse_type(p, false, native_spec, allow_int32));
         } while (take(p, ',') && p->lex.token.kind != ')');
         expect(p, ')', "')' after parameters");
     }
     expect(p, ':', "':' before return type");
     *count_out = count;
-    return parse_type(p, true, allow_int32);
+    return parse_type(p, true, native_spec, allow_int32);
 }
 
 static void skip_body(TsParser *p) {
@@ -889,13 +1073,14 @@ static void register_import(TsParser *p, const char *source_path) {
         CfStr names[TS_MAX_PARAMS];
         CType params[TS_MAX_PARAMS];
         uint8_t count;
-        uint8_t result = parse_signature(p, method, names, params, &count, allow_int32);
+        uint8_t result = parse_signature(p, method, names, params, &count, true, allow_int32);
         expect(p, ';', "';' after native method signature");
         if (method_count == MAX_EXTERNS) cf_die(method.line, "TypeScript: too many native methods");
         char symbol[CF_IDENT_SIZE];
         memcpy(symbol, prefix.ptr, prefix.len);
         memcpy(symbol + prefix.len, method.text.ptr, method.text.len);
-        int id = register_extern(cf_str(symbol, prefix.len + method.text.len), result, params, count, false, method.line);
+        int id = register_extern(cf_str(symbol, prefix.len + method.text.len), abi_type(result),
+                                 params, count, method.line);
         native_methods[method_count++] = (uint16_t)id;
         module.method_count++;
     }
@@ -918,9 +1103,9 @@ static void register_function(TsParser *p) {
     CfStr names[TS_MAX_PARAMS];
     CType params[TS_MAX_PARAMS];
     uint8_t count;
-    uint8_t result = parse_signature(p, name, names, params, &count, false);
+    uint8_t result = parse_signature(p, name, names, params, &count, false, false);
     bool is_main = cf_str_eq(name.text, CF_STR_LIT("main"));
-    if (is_main && (count || result == TY_BOOL))
+    if (is_main && (count || (result != TY_F64 && result != TY_VOID)))
         cf_die(name.line, "TypeScript: main must have no parameters and return number or void");
 
     uint32_t id = g_cf.core_count++;
@@ -929,7 +1114,7 @@ static void register_function(TsParser *p) {
     cf_str_terminate(core->name, is_main ? CF_STR_LIT(".Lcf_ts_main") : name.text);
     core->is_static = is_main;
     core->no_fp_contract = true;
-    core->ret_type = (CType){.base = result};
+    core->ret_type = abi_type(result);
     core->num_params = count;
     core->param_offset = cf_reserve_param_types(count);
     if (count) memcpy(g_cf.param_types + core->param_offset, params, count * sizeof(*params));
@@ -951,12 +1136,16 @@ static void lower_function(TsParser *p, uint32_t id) {
             /* The native ABI may leave the high bits of a bool argument unspecified. */
             uint16_t incoming = emit(p, OP_FFLOP_RD, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, i);
             write_slot(p, (TsValue){TY_BOOL, boolean_bit(p, incoming)}, i);
+        } else if (type == TS_TYPE_STRING) {
+            TsValue incoming = {type, read_slot(p, type, i)};
+            write_slot(p, retain_value(p, incoming), i);
         }
     }
     if (!statement(p)) {
         if (core->ret_type.base != TY_VOID)
             cf_die(functions[id].body.token.line, "TypeScript: '%.*s' can reach the end without returning a value",
                    CF_STR_FMT(functions[id].name));
+        release_locals(p, 0);
         emit(p, OP_RET, 0, 0, WIRE_NONE, WIRE_NONE, 0);
     }
     core->end_node = g_cf.node_count;
@@ -1008,8 +1197,8 @@ void ts_compile_pipeline(const char *source, const char *path) {
     while (p.lex.token.kind) {
         if (take(&p, ';')) continue;
         if (p.lex.token.kind == TS_CONSOLE) {
-            (void)console_log_start(&p);
-            if (take(&p, '+')) skip_to_closing(&p, '(', ')');
+            console_log_start(&p);
+            skip_to_closing(&p, '(', ')');
             console_log_end(&p);
             has_top_level_log = true;
         } else if (p.lex.token.kind == TS_IMPORT) {

@@ -18,13 +18,14 @@ including for inline source. Use `--lang=microjs` for the legacy translator.
 `make FRONTENDS=ts` builds the frontend independently.
 
 Use the built-in `console.log("text");` at the top level or inside a function.
-It prints a quoted string literal followed by a newline. To append a number,
-use `console.log("Result = " + result);` or parenthesize a sum as in
-`console.log("Result = " + (a + b));`.
+It prints one value followed by a newline. Use `+` to concatenate strings
+with strings, numbers, or booleans. A numeric sum on the right can be grouped
+as in `console.log("Result = " + (a + b));`.
 
 Functions have explicit parameter and return types and accept up to eight parameters.
 `number` uses binary64 floating point, `boolean` uses `true` and `false`, and
-functions can return `void`. Calls can refer to later functions or recurse.
+`string` stores immutable UTF-16 text. Functions can return `void`. Calls can
+refer to later functions or recurse.
 Inside functions, use initialized `let` and `const` locals with optional type
 annotations, assignment, blocks, `if`/`else`, `while`, and `return`. Expressions
 support `+`, `-`, `*`, `/`, numeric comparisons, `===`, `!==`, and boolean
@@ -38,6 +39,10 @@ result to set the process exit status, or `void` for status zero. Embedded calle
 can use `cf_compile_ts()` and `cf_get_fn()` to access functions through the native
 ABI. Use `double` for `number`, C `bool` for `boolean`, and `int` for the
 generated `main` entry point.
+
+The CLI adds the string runtime when linking a standalone program. When passing
+TypeScript object files directly to a system linker, include `libcf_ts_runtime.a`
+from the build or the CFabric installation's library directory.
 
 ## Native modules
 

@@ -127,6 +127,26 @@ build/%.o: src/%.c src/ir/cfabric_ir.h include/cfabric.h build/.cflags | build
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(FRONTEND_FLAGS) $(CFLAGS) -c -o $@ $<
 
+ifneq ($(filter ts,$(FRONTENDS)),)
+TS_RUNTIME := build/libcf_ts_runtime.a
+
+build/ts_runtime_standalone.o: src/frontend/ts/ts_runtime.c build/.cflags | build
+	$(CC) $(CPPFLAGS) $(filter-out -fsanitize% -fprofile% -fcoverage% -flto%,$(CFLAGS)) -c -o $@ $<
+
+-include build/ts_runtime_standalone.d
+
+$(TS_RUNTIME): build/ts_runtime_standalone.o
+	$(AR) rcs $@.tmp $<
+	mv $@.tmp $@
+
+# The CLI ships its small standalone runtime inside the compiler binary.
+build/cf_ts_runtime.inc: $(TS_RUNTIME)
+	LC_ALL=C od -An -v -tu1 $< | awk '{for (i=1; i<=NF; i++) printf "%s,", $$i; print ""}' > $@.tmp
+	mv $@.tmp $@
+
+build/main.o: build/cf_ts_runtime.inc
+endif
+
 # -MMD -MP (see CFLAGS) keeps a .d beside every .o, so a header edit rebuilds
 # whatever includes it -- including headers added later, which the previous
 # hand-written two-header prerequisite list would have silently missed.
@@ -675,10 +695,14 @@ install: all
 	$(INSTALL) -m 644 include/cfabric.h $(DESTDIR)$(PREFIX)/include/cfabric.h
 	$(INSTALL) -m 644 include/cfabric-native.d.ts $(DESTDIR)$(PREFIX)/include/cfabric-native.d.ts
 	$(INSTALL) -m 644 $(LIB_TARGET) $(DESTDIR)$(PREFIX)/lib/$(LIB_TARGET)
+ifneq ($(TS_RUNTIME),)
+	$(INSTALL) -m 644 $(TS_RUNTIME) $(DESTDIR)$(PREFIX)/lib/libcf_ts_runtime.a
+endif
 	@printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: cfabric\nDescription: CFabric C99 compiler and embeddable micro-JIT\nVersion: %s\nLibs: -L$${libdir} -lcfabric\nCflags: -I$${includedir}\n' \
 	  '$(PREFIX)' '$(CFABRIC_VERSION)' > $(DESTDIR)$(PREFIX)/lib/pkgconfig/cfabric.pc
 
 uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/lib/libcf_ts_runtime.a
 	rm -f $(DESTDIR)$(PREFIX)/bin/$(TARGET) \
 	      $(DESTDIR)$(PREFIX)/include/cfabric.h \
 	      $(DESTDIR)$(PREFIX)/include/cfabric-native.d.ts \

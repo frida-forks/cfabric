@@ -530,19 +530,47 @@ static void require_native_package(const char *name) {
     cf_pkg_config_resolve(g_cf.packages);
 }
 
-static int link_hosted(char *const base[]) {
+#if CF_FRONTEND_TS
+static int stage_ts_runtime(const char *dir, char *path, size_t capacity) {
+    static const unsigned char archive[] = {
+#include "../build/cf_ts_runtime.inc"
+    };
+    snprintf(path, capacity, "%s/libcf_ts_runtime.a", dir);
+    FILE *file = fopen(path, "wb");
+    if (file) {
+        size_t bytes = fwrite(archive, 1, sizeof(archive), file);
+        if (fclose(file) == 0 && bytes == sizeof(archive)) return 0;
+    }
+    fprintf(stderr, "cfabric: cannot stage TypeScript runtime '%s'\n", path);
+    return 1;
+}
+#endif
+
+static int link_hosted(char *const base[], const char *dir) {
     if (g_cf.required_libraries & CF_RUNTIME_GOBJECT) require_native_package("gobject-2.0");
     if (g_cf.required_libraries & CF_RUNTIME_GLIB) require_native_package("glib-2.0");
     size_t count;
     char *const *libs = cf_pkg_config_libs(g_cf.packages, &count);
-    if (!count) return run_cc(base, "link executable");
+    char ts_archive[PATH_MAX + sizeof("/libcf_ts_runtime.a")] = "";
+#if CF_FRONTEND_TS
+    if ((g_cf.required_libraries & CF_RUNTIME_TS) &&
+        stage_ts_runtime(dir, ts_archive, sizeof(ts_archive)) != 0) {
+        unlink(ts_archive);
+        return 1;
+    }
+#else
+    (void)dir;
+#endif
+    if (!count && !ts_archive[0]) return run_cc(base, "link executable");
     size_t argc = 0;
     while (base[argc]) argc++;
-    char **args = calloc(argc + count + 1, sizeof(*args));
+    char **args = calloc(argc + count + 2, sizeof(*args));
     if (!args) cf_die(0, "cannot allocate package linker arguments");
     memcpy(args, base, argc * sizeof(*args));
-    memcpy(args + argc, libs, count * sizeof(*args));
+    if (count) memcpy(args + argc, libs, count * sizeof(*args));
+    if (ts_archive[0]) args[argc + count] = ts_archive;
     int rc = run_cc(args, "link executable");
+    if (ts_archive[0]) unlink(ts_archive);
     free(args);
     return rc;
 }
@@ -594,14 +622,14 @@ static int write_hosted(const char *input, const char *output, bool object) {
                 char *args[] = {"cc", "-O2", "-pie", object_path, par_rt_path,
                                 "-o", binary, "-lm", "-ldl", "-lpthread", NULL};
 #endif
-                rc = link_hosted(args);
+                rc = link_hosted(args, temp_dir);
             } else {
 #ifdef __APPLE__
                 char *args[] = {"cc", object_path, "-o", binary, "-lm", NULL};
 #else
                 char *args[] = {"cc", "-pie", object_path, "-o", binary, "-lm", "-ldl", NULL};
 #endif
-                rc = link_hosted(args);
+                rc = link_hosted(args, temp_dir);
             }
         }
         if (par_rt_path[0]) unlink(par_rt_path);
@@ -731,6 +759,20 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     args[arg_end++] = "-o";
     args[arg_end++] = binary;
     if (pkg_count) memcpy(args + arg_end, pkg_libs, pkg_count * sizeof(*args));
+    int link_arg_count = arg_end + (int)pkg_count;
+    char ts_archive[PATH_MAX + sizeof("/libcf_ts_runtime.a")] = "";
+#if CF_FRONTEND_TS
+    for (int i = 0; i < count && rc == 0; i++) {
+        const char *input = inputs[i];
+        if (link_option_has_arg(input)) { i++; continue; }
+        if (input[0] == '-') continue;
+        if (is_link_artifact(input) || input_language(input) == CF_LANG_TS) {
+            rc = stage_ts_runtime(temp_dir, ts_archive, sizeof(ts_archive));
+            if (rc == 0) args[link_arg_count++] = ts_archive;
+            break;
+        }
+    }
+#endif
     int source_count = 0, vala_count = 0, first_vala = -1;
     const char **vala_paths = calloc((size_t)count, sizeof(*vala_paths));
     if (!vala_paths) cf_die(0, "cannot allocate Vala linker inputs");
@@ -811,13 +853,13 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     if (rc == 0 && !linked && vala_count <= 1) {
         rc = run_cc(args, shared ? "link shared library" : "link executable");
     } else if (rc == 0 && !linked) {
-        char **link_args = calloc((size_t)arg_end + pkg_count + 1, sizeof(*link_args));
+        char **link_args = calloc((size_t)link_arg_count + 1, sizeof(*link_args));
         if (!link_args) {
             fprintf(stderr, "cfabric: cannot allocate native linker arguments\n");
             rc = 1;
         } else {
             int used = 0;
-            for (size_t i = 0; i < (size_t)arg_end + pkg_count; i++)
+            for (int i = 0; i < link_arg_count; i++)
                 if (args[i]) link_args[used++] = args[i];
             rc = run_cc(link_args, shared ? "link shared library" : "link executable");
             free(link_args);
@@ -841,6 +883,7 @@ static int link_native(char *const inputs[], int count, const char *output, bool
     free(vala_paths);
     unlink(binary);
     if (par_rt_path[0]) unlink(par_rt_path);
+    if (ts_archive[0]) unlink(ts_archive);
     rmdir(temp_dir);
     free(args);
     return rc;

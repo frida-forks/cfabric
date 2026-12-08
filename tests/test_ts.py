@@ -57,7 +57,7 @@ def test_cli():
         ("function main(): number {\n/* never closed", "line 2: TypeScript: unterminated"),
         ('console.warn("oops");', "console supports only log()"),
         ('console.log("unterminated);', "unterminated string literal"),
-        ('console.log("value: " + true);', "expected number, got boolean"),
+        ('function f(): void {} console.log("value: " + f());', "cannot convert void to string"),
     ):
         run("--lang=ts", "-e", source, expected=1, error=error)
 
@@ -68,6 +68,47 @@ def write_spec(path, methods, prefix=""):
         export interface Spec extends NativeModule {{ {methods} }}
         export default NativeModuleRegistry.getEnforcing<Spec>("{prefix}",);
     ''')
+
+
+STRING_SOURCE = r'''
+    function decorate(text: string, value: number): string {
+        return text + value + "!";
+    }
+
+    function main(): void {
+        const label = "total" + "= ";
+        let message: string = label;
+        if (message === label) message = decorate(message, 42);
+        console.log(message);
+        console.log(1 + 2 + "x");
+        console.log("x" + 1 + 2);
+        console.log(message + " " + true);
+        console.log("a\0b" + "\uD83C" + "\uDF55");
+        let i = 0;
+        while (i < 3) {
+            const result = decorate("", i);
+            i = i + 1;
+            if (i === 3) console.log(result);
+        }
+    }
+'''
+STRING_OUTPUT = "total= 42!\n3x\nx12\ntotal= 42! true\na\0b🍕\n2!\n"
+
+
+def test_strings():
+    for no_opt in (False, True):
+        run("--lang=ts", "-e", STRING_SOURCE, stdout=STRING_OUTPUT, no_opt=no_opt)
+    if platform.machine().lower() in ("arm64", "aarch64") and sys.platform in ("darwin", "linux"):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "strings.ts"
+            source.write_text(STRING_SOURCE)
+            output = Path(directory) / "strings"
+            object_file = output.with_suffix(".o")
+            run("--exe", "-o", output, source)
+            run(program=output, stdout=STRING_OUTPUT)
+            run("-c", "-o", object_file, source)
+            run("-o", output, object_file)
+            run(program=output, stdout=STRING_OUTPUT)
 
 
 def test_native_imports():
@@ -196,6 +237,7 @@ def test_library():
 if __name__ == "__main__":
     if platform.machine().lower() in ("arm64", "aarch64", "x86_64", "amd64"):
         test_cli()
+        test_strings()
         test_native_imports()
         test_mixed_link()
         test_library()
