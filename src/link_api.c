@@ -382,9 +382,9 @@ int cf_link_sources(CfLanguage language, const char *const *paths, int n,
         g_cf.target_os   = HOST_OS;
     }
 
-    if (HOST_ARCH != ARCH_ARM64 && HOST_ARCH != ARCH_X64) {
+    if (HOST_ARCH != ARCH_ARM64 && HOST_ARCH != ARCH_X64 && HOST_ARCH != ARCH_RV64) {
         snprintf(g_cf.last_err, sizeof(g_cf.last_err),
-                 "cfabric: linking requires an ARM64 or x86-64 host");
+                 "cfabric: linking requires an ARM64, x86-64 or RV64 host");
         g_cf.cli_flags = saved_cli_flags;
         return -1;
     }

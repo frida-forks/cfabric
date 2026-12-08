@@ -829,7 +829,9 @@ int cf_link_finalize(void) {
             continue;
         }
         uint64_t value = (uint64_t)(uintptr_t)addr;
-        if (g_cf.target_arch == ARCH_X64) {
+        if (g_cf.target_arch == ARCH_X64 || g_cf.target_arch == ARCH_RV64) {
+            /* Both record the address of a plain 8-byte immediate slot: an
+             * absolute imm64 for x86-64, the literal loaded by auipc+ld on RV64. */
             memcpy(g_cf.jit_buf + r->patch_off, &value, sizeof(value));
         } else {
             link_patch_mov64(r->patch_off, value);

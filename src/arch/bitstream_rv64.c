@@ -1633,8 +1633,17 @@ static void emit_one_core_rv64(IPCore *core) {
             uint32_t source = copy ? load_int_op(n->in1, RV_T1) : 0;
             uint32_t dst = RV_A0, src = RV_A0 + 1, cnt = RV_A0 + 2;
             uint32_t iters = size >> 4, tail = size & 15u, head = 0;
-            /* Small blocks: unroll instead of paying for loop setup.  a2 is
-             * an argument register, dead after the prologue. */
+            /* Stage the addresses out of a0..a2 before using them as copy
+             * data/cursors.  PnR never assigns a0..a2, but a call result is
+             * returned in a0 through the ABI, so `dest` or `source` can be
+             * a0 here and the unrolled `ld a2,[source]` would then clobber
+             * the address it still needs.  t2/t1 are never assigned and are
+             * not used as data below (the tail uses t0). */
+            if (copy) {
+                rv_mv(RV_T2, dest);   dest = RV_T2;
+                rv_mv(RV_T1, source); source = RV_T1;
+            }
+            /* Small blocks: unroll instead of paying for loop setup. */
             if (size <= 64) {
                 uint32_t off = 0;
                 for (; off + 8 <= size; off += 8) {
@@ -1810,16 +1819,40 @@ static void emit_one_core_rv64(IPCore *core) {
                 break;
             }
             if (is_bm) cf_die(0, "extern call '%s' not available in --bare-metal mode", ef->name);
-            if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
-            if (!ef->resolved_addr) {
-                /* Never emit a call through address 0: an extern that
-                 * dlsym cannot resolve is a hard error on every target, not
-                 * just the host -- a cross build used to call address 0. */
-                cf_die(0, "unresolved external symbol '%s' (not available for this target)",
-                       ef->name);
+            uint32_t arg_stk;
+            if (cf_link_active()) {
+                /* In link mode only the program's own symbols bind at emit
+                 * time; libc and later TUs become relocations patched once
+                 * every TU has been compiled. */
+                if (!ef->resolved_addr) ef->resolved_addr = cf_link_lookup(ef->name);
+                if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern_quiet(ef->name);
+                arg_stk = flush_pending_args(REG_NONE);
+                if (ef->resolved_addr) {
+                    rv_mov_imm64(RV_T0, (uint64_t)(uintptr_t)ef->resolved_addr);
+                } else {
+                    /* jal over an 8-byte literal that the linker patches in
+                     * place, then load it pc-relative:
+                     *   jal x0, 12 ; .8byte addr ; auipc t0, 0 ; ld t0, -8(t0) */
+                    emit32(enc_j(12, RV_ZERO));
+                    uint32_t lit = s_off;
+                    emit32(0);
+                    emit32(0);
+                    cf_link_record_reloc(lit, ef->name);
+                    rv_auipc(RV_T0, 0);
+                    emit32(enc_i(-8, RV_T0, 3, RV_T0, 0x03)); /* ld t0, -8(t0) */
+                }
+            } else {
+                if (!ef->resolved_addr) ef->resolved_addr = cf_resolve_extern(ef->name);
+                if (!ef->resolved_addr) {
+                    /* Never emit a call through address 0: an extern that
+                     * dlsym cannot resolve is a hard error on every target, not
+                     * just the host -- a cross build used to call address 0. */
+                    cf_die(0, "unresolved external symbol '%s' (not available for this target)",
+                           ef->name);
+                }
+                arg_stk = flush_pending_args(REG_NONE);
+                rv_mov_imm64(RV_T0, (uint64_t)(uintptr_t)ef->resolved_addr);
             }
-            uint32_t arg_stk = flush_pending_args(REG_NONE);
-            rv_mov_imm64(RV_T0, (uint64_t)(uintptr_t)ef->resolved_addr);
             rv_jalr(RV_RA, RV_T0, 0);
             if (arg_stk > 0) rv_add_imm(RV_SP, RV_SP, (int32_t)arg_stk, RV_T0);
             if (is_fp) {
@@ -1946,7 +1979,8 @@ static void emit_one_core_rv64(IPCore *core) {
 }
 
 void cf_bitstream_emit_rv64(void) {
-    s_off      = 0;
+    /* In link mode each TU is appended at its own slab offset. */
+    s_off      = cf_link_active() ? g_cf.jit_base_off : 0;
     s_end      = cf_jit_capacity();
     s_fix_cnt  = 0;
     s_pool_cnt = 0;

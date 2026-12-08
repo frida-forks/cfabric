@@ -228,6 +228,23 @@ static void configure_packages(void) {
     }
 }
 
+/* A trailing argument that names a compilable or linkable file is almost
+ * always a second input, not a program argument.  `cfabric --exe -o app a.c
+ * b.c` used to fail with the generic "pass program arguments to the generated
+ * executable", which hides the actual mistake. */
+static bool prog_arg_is_input_file(const char *arg) {
+    return is_link_artifact(arg) || source_suffix(arg, ".c") || source_suffix(arg, ".i") ||
+           source_suffix(arg, ".vala");
+}
+
+static void die_trailing_args(int argc, char **argv, int start) {
+    if (start >= argc) return;
+    if (prog_arg_is_input_file(argv[start]))
+        cf_die(0, "'%s' looks like another input file: use --link to compile several files",
+               argv[start]);
+    cf_die(0, "pass program arguments to the generated executable");
+}
+
 static bool needs_native_link(int argc, char **argv, bool *compile_only) {
     bool output = false, first_artifact = false, artifact = false, link_flag = false, jobs = false;
     bool vala_source = false, c_source = false;
@@ -857,8 +874,8 @@ static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog
             return 1;
         }
     } else if (g_cf.target_arch != HOST_ARCH ||
-               (HOST_ARCH != ARCH_ARM64 && HOST_ARCH != ARCH_X64)) {
-        fprintf(stderr, "cfabric: --link requires a native ARM64 or x86-64 target\n");
+               (HOST_ARCH != ARCH_ARM64 && HOST_ARCH != ARCH_X64 && HOST_ARCH != ARCH_RV64)) {
+        fprintf(stderr, "cfabric: --link requires a native ARM64, x86-64 or RV64 target\n");
         return 1;
     }
     if (g_cf.cli_flags & (CLI_BARE_METAL | CLI_VERILOG)) {
@@ -1414,7 +1431,7 @@ int main(int argc, char **argv) {
         if (special_output) cf_die(0, "%s cannot be combined with --wasm, --verilog or --bare-metal", hosted_mode);
         if (g_cf.target_os == CF_OS_WINDOWS) {
             if (g_cf.target_arch != ARCH_X64) cf_die(0, "Windows support currently targets x86-64 only");
-            if (prog_arg_start < argc) cf_die(0, "pass program arguments to the generated executable");
+            die_trailing_args(argc, argv, prog_arg_start);
             if (!out_path && input_arg && object) {
                 char default_object[PATH_MAX];
                 const char *source_name = (g_cf.cli_flags & CLI_INLINE_CODE) ? "a" : input_arg;
@@ -1430,7 +1447,7 @@ int main(int argc, char **argv) {
         } else {
 #ifdef CF_HOSTED_ARM64
         if (g_cf.target_arch != HOST_ARCH) cf_die(0, "%s requires the native ARM64 target", hosted_mode);
-        if (prog_arg_start < argc) cf_die(0, "pass program arguments to the generated executable");
+        die_trailing_args(argc, argv, prog_arg_start);
         if (!out_path && input_arg && object) {
             const char *source_name = (g_cf.cli_flags & CLI_INLINE_CODE) ? "a" : input_arg;
             const char *slash = strrchr(source_name, '/');
