@@ -3,7 +3,7 @@
 #include <stdlib.h>
 
 enum BindingKind { B_OTHER, B_NAMESPACE, B_CLASS, B_INTERFACE, B_ENUM, B_ERROR,
-                   B_METHOD, B_DELEGATE, B_CONSTANT };
+                   B_METHOD, B_DELEGATE, B_CONSTANT, B_STRUCT };
 
 typedef struct {
     uint32_t first, signature, end, parameters;
@@ -109,6 +109,11 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         else if (vala_word(tokens[pos], CF_STR_LIT("enum"))) decl.kind = B_ENUM;
         else if (vala_word(tokens[pos], CF_STR_LIT("errordomain"))) decl.kind = B_ERROR;
         else if (vala_word(tokens[pos], CF_STR_LIT("delegate"))) decl.kind = B_DELEGATE;
+        else if (vala_word(tokens[pos], CF_STR_LIT("struct"))) {
+            decl.kind = B_STRUCT;
+            decl.name = tokens[pos + 1].text;
+            decl.usable = false;
+        }
         else if (index->posix && parent >= 0 && index->items[parent].kind == B_NAMESPACE &&
                  vala_word(tokens[pos], CF_STR_LIT("const")))
             decl.kind = B_CONSTANT;
@@ -219,9 +224,12 @@ static void demand_types(Demand *demand, const VToken *tokens, uint32_t first, u
         if (tokens[i].kind == V_ID) demand_add(demand, tokens[i].text, DEMAND_TYPE);
 }
 
-static bool supported_owned_parameters(const BindingDeclaration *decl, const VToken *tokens,
-                                       const Demand *references) {
+static bool supported_signature(const BindingDeclaration *decl, const VToken *tokens,
+                                const Demand *references, const Demand *structures) {
     for (uint32_t i = decl->signature; i < decl->end; i++) {
+        if (tokens[i].kind == V_ID && demanded(structures, tokens[i].text, DEMAND_TYPE) &&
+            !demanded(references, tokens[i].text, DEMAND_TYPE))
+            return false;
         if (!vala_word(tokens[i], CF_STR_LIT("owned"))) continue;
         uint32_t type = i + 1;
         while (type + 2 < decl->end && tokens[type + 1].kind == '.') type += 2;
@@ -294,11 +302,15 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
     }
     if (!index.count) return;
     Demand demand = {0};
-    Demand references = {0}, posix_handles = {0};
-    for (size_t i = 0; i < index.count; i++)
-        if (index.items[i].kind == B_DELEGATE || index.items[i].kind == B_CLASS ||
-            index.items[i].kind == B_INTERFACE)
-            demand_add(&references, index.items[i].name, DEMAND_TYPE);
+    Demand references = {0}, posix_handles = {0}, structures = {0};
+    for (size_t i = 0; i < index.count; i++) {
+        const BindingDeclaration *decl = &index.items[i];
+        if (decl->kind == B_DELEGATE || decl->kind == B_CLASS || decl->kind == B_INTERFACE)
+            demand_add(&references, decl->name, DEMAND_TYPE);
+        else if (decl->kind == B_STRUCT &&
+                 vala_builtin_type(decl->name, decl->posix ? CF_STR_LIT("Posix") : CF_STR_LIT("GLib")) == UINT16_MAX)
+            demand_add(&structures, decl->name, DEMAND_TYPE);
+    }
     for (size_t i = 0; i < index.count; i++) {
         const BindingDeclaration *decl = &index.items[i];
         if (decl->posix && decl->usable && decl->kind == B_CLASS)
@@ -308,11 +320,12 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
         BindingDeclaration *decl = &index.items[i];
         if (!decl->usable || (decl->kind != B_METHOD && decl->kind != B_DELEGATE)) continue;
         if (decl->posix) decl->usable = supported_posix_method(decl, unit->tokens, &posix_handles);
-        if (decl->usable && decl->kind == B_METHOD)
-            decl->usable = supported_owned_parameters(decl, unit->tokens, &references);
+        if (decl->usable)
+            decl->usable = supported_signature(decl, unit->tokens, &references, &structures);
     }
     free(posix_handles.entries);
     free(references.entries);
+    free(structures.entries);
     demand_add(&demand, CF_STR_LIT("Object"), DEMAND_TYPE);
     demand_add(&demand, CF_STR_LIT("GLib"), DEMAND_TYPE);
     if (vala_posix_profile()) demand_add(&demand, CF_STR_LIT("Posix"), DEMAND_TYPE);
