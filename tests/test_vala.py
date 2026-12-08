@@ -2026,6 +2026,29 @@ def test_flags_membership(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_native_inherited_property(directory, hosted):
+    source = fixture(directory, "native_inherited_property.vala", """
+        class Viewer : GLib.Application {
+            public bool test_id () { return application_id == "example.Viewer"; }
+        }
+        int main () {
+            var viewer = new Viewer ();
+            viewer.set_application_id ("example.Viewer");
+            if (!viewer.test_id ()) return 1;
+            SimpleAction? action = new SimpleAction ("test", null);
+            bool? enabled = action?.enabled;
+            action = null;
+            return (enabled ?? false) && action?.enabled == null ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_inherited_property"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_large_vapi(directory):
     methods = "".join(f"public int sample{i} ();\n" for i in range(4200))
     fixture(directory, "large-binding.vapi", "namespace Large {\n" + methods + "}\n")
@@ -7665,6 +7688,7 @@ def main():
         test_posix_stat(directory, hosted)
         test_flags_membership(directory, hosted)
         test_large_vapi(directory)
+        test_native_inherited_property(directory, hosted)
         test_boxed_hash_keys(directory, hosted)
         test_hash_table_iterator(directory, hosted)
         test_hash_collection_foreach(directory, hosted)

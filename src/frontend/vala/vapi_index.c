@@ -11,7 +11,7 @@ typedef struct {
     CfStr name;
     enum BindingKind kind;
     bool usable, selected, required, iterator_bases, posix, compact;
-    bool native_layout;
+    bool native_layout, inherited_members;
 } BindingDeclaration;
 
 typedef struct {
@@ -21,7 +21,8 @@ typedef struct {
     bool posix;
 } BindingIndex;
 
-enum { DEMAND_SOURCE = 1, DEMAND_TYPE = 2, DEMAND_IMPLEMENT = 4, DEMAND_ITERATOR = 8, DEMAND_MEMBER = 16 };
+enum { DEMAND_SOURCE = 1, DEMAND_TYPE = 2, DEMAND_IMPLEMENT = 4, DEMAND_ITERATOR = 8,
+       DEMAND_MEMBER = 16, DEMAND_INHERITED_MEMBER = 32 };
 typedef struct {
     CfStr name;
     uint8_t flags;
@@ -394,13 +395,12 @@ static bool iterator_method(CfStr name) {
            cf_str_eq(name, CF_STR_LIT("next_value"));
 }
 
-static void demand_iterator_bases(Demand *demand, const VToken *tokens, BindingDeclaration *decl) {
+static void demand_bases(Demand *demand, const VToken *tokens, const BindingDeclaration *decl, uint8_t flags) {
     uint32_t pos = decl->first;
     while (tokens[pos].kind == '[') pos = close_group(tokens, pos, ']');
     while (pos < decl->signature && tokens[pos].kind != ':') pos++;
     for (pos++; pos < decl->signature; pos++)
-        if (tokens[pos].kind == V_ID) demand_add(demand, tokens[pos].text, DEMAND_ITERATOR);
-    decl->iterator_bases = true;
+        if (tokens[pos].kind == V_ID) demand_add(demand, tokens[pos].text, flags);
 }
 
 void vala_project_bindings(VUnit *unit, uint32_t source_end) {
@@ -473,9 +473,11 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
     bool foreach = false;
     for (uint32_t i = 0; i < source_end; i++) {
         const VToken *token = unit->tokens + i;
-        if (token->kind == V_ID)
+        if (token->kind == V_ID) {
+            bool member = i && (token[-1].kind == '.' || token[-1].kind == V_NULL_MEMBER);
             demand_add(&demand, token->text, DEMAND_SOURCE | DEMAND_TYPE |
-                       (i && token[-1].kind == '.' ? DEMAND_MEMBER : 0));
+                       (member ? DEMAND_MEMBER : 0));
+        }
         if (i + 2 < source_end && vala_word(*token, CF_STR_LIT("Posix")) &&
             token[1].kind == '.' && token[2].kind == V_ID)
             demand_add(&qualified_posix, token[2].text, DEMAND_SOURCE | DEMAND_TYPE);
@@ -487,7 +489,8 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
             token[1].kind != V_ID || token[2].kind != ':') continue;
         for (uint32_t base = i + 3; base < source_end; base++) {
             int kind = unit->tokens[base].kind;
-            if (kind == V_ID) demand_add(&demand, unit->tokens[base].text, DEMAND_IMPLEMENT);
+            if (kind == V_ID)
+                demand_add(&demand, unit->tokens[base].text, DEMAND_IMPLEMENT | DEMAND_INHERITED_MEMBER);
             else if (kind != '.' && kind != ',') break;
         }
     }
@@ -500,11 +503,17 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
         progress = false;
         for (size_t i = 0; i < index.count; i++) {
             BindingDeclaration *decl = &index.items[i];
-            if (decl->selected && !decl->iterator_bases &&
-                (decl->kind == B_CLASS || decl->kind == B_INTERFACE) &&
-                demanded(&demand, decl->name, DEMAND_ITERATOR)) {
-                demand_iterator_bases(&demand, unit->tokens, decl);
-                progress = true;
+            if (decl->selected && (decl->kind == B_CLASS || decl->kind == B_INTERFACE)) {
+                if (!decl->iterator_bases && demanded(&demand, decl->name, DEMAND_ITERATOR)) {
+                    demand_bases(&demand, unit->tokens, decl, DEMAND_ITERATOR);
+                    decl->iterator_bases = true;
+                    progress = true;
+                }
+                if (!decl->inherited_members && demanded(&demand, decl->name, DEMAND_INHERITED_MEMBER)) {
+                    demand_bases(&demand, unit->tokens, decl, DEMAND_INHERITED_MEMBER);
+                    decl->inherited_members = true;
+                    progress = true;
+                }
             }
             if (decl->selected || !decl->usable) continue;
             if (decl->parent >= 0 && !index.items[decl->parent].selected) continue;
@@ -522,6 +531,9 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
                 index.items[decl->parent].kind == B_INTERFACE &&
                 demanded(&demand, index.items[decl->parent].name, DEMAND_IMPLEMENT);
             const BindingDeclaration *owner = decl->parent >= 0 ? &index.items[decl->parent] : NULL;
+            if (owner && (decl->kind == B_PROPERTY || decl->kind == B_FIELD) &&
+                demanded(&demand, owner->name, DEMAND_INHERITED_MEMBER))
+                flags |= DEMAND_SOURCE;
             bool member = decl->kind == B_METHOD && owner && (owner->kind == B_CLASS || owner->kind == B_INTERFACE);
             bool factory = foreach && member && cf_str_eq(decl->name, CF_STR_LIT("iterator"));
             bool step = member && iterator_method(decl->name) && demanded(&demand, owner->name, DEMAND_ITERATOR);
