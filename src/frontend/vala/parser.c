@@ -682,6 +682,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     bool native_virtual = p->binding_source && record && record->gobject && !ctor &&
         !(mods & (MOD_STATIC | MOD_ASYNC)) && ((mods & (MOD_VIRTUAL | MOD_ABSTRACT)) || attr.vfunc_name.len);
     bool native_required = native_virtual && (mods & MOD_ABSTRACT);
+    if (attr.no_wrapper && !native_virtual)
+        cf_die(vala_line(p), "Vala: NoWrapper requires a native virtual method");
     if (p->binding_source) mods &= ~(MOD_VIRTUAL | MOD_ABSTRACT | MOD_OVERRIDE);
     if ((mods & MOD_PROTECTED) && (!record || !record->is_class))
         cf_die(vala_line(p), "Vala: protected methods require a class or interface");
@@ -965,7 +967,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         if (fn->async) vala_define_async(p, fn, types, positions, abi_count, symbol, attr.finish_name);
         else {
             vala_native_parameter_order(fn, types, positions, abi_count);
-            fn->core = (uint16_t)vala_extern(p, symbol, vala_abi_type(abi_result), types, abi_count, fn->variadic);
+            fn->core = attr.no_wrapper ? V_NONE :
+                (uint16_t)vala_extern(p, symbol, vala_abi_type(abi_result), types, abi_count, fn->variadic);
         }
         vala_expect(p, ';', "';' after extern declaration");
         return;
@@ -1287,6 +1290,17 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
                               .body = p->pos};
             skip_block(p);
             fn->body_end = p->pos;
+        }
+        if (signal.external && (mods & MOD_VIRTUAL) &&
+            !local_function(p, p->record, p->space, signal.name, false)) {
+            if (u->function_count == V_MAX_FUNCTIONS) cf_die(vala_line(p), "Vala: too many functions");
+            /* An imported signal can expose a class closure slot without a C wrapper. */
+            u->functions[u->function_count++] = (VFunction){
+                .name = signal.name, .space = p->space, .record = p->record,
+                .result = result, .params = signal.params, .count = signal.count,
+                .core = V_NONE, .receiver = true, .external = true, .native_virtual = true,
+                .native_member = signal.name, .native_header = attr.c_header,
+            };
         }
         for (size_t i = 0; i < u->native_signal_count; i++)
             if (u->native_signals[i].record == signal.record && cf_str_eq(u->native_signals[i].name, signal.name))

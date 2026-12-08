@@ -236,7 +236,7 @@ typedef struct {
     int32_t sentinel_value;
     bool error_pos_set;
     bool signal_detailed, signal_action, signal_no_recurse, signal_no_hooks;
-    bool no_type_id, no_notify, no_accessor_method;
+    bool no_type_id, no_notify, no_accessor_method, no_wrapper;
     uint8_t signal_run;
 } VAttributes;
 

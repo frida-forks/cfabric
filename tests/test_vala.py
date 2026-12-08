@@ -4467,6 +4467,54 @@ def test_signal_disconnection(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_native_virtual_signal(directory, hosted):
+    source = fixture(directory, "native_virtual_signal.vala", """
+        class ReceiverApp : GLib.Application {
+            public int seen;
+            public ReceiverApp () {
+                Object (application_id: "org.example.ReceiverApp", flags: ApplicationFlags.NON_UNIQUE | ApplicationFlags.HANDLES_OPEN);
+            }
+            protected override void open (File[] files, string hint) {
+                if (files.length == 1 && files[0].get_basename () == "example.vcf") seen = 42;
+            }
+        }
+        int main (string[] args) {
+            var app = new ReceiverApp ();
+            app.run (args);
+            return app.seen;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    example = directory / "example.vcf"
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, "--", example, env=env), code=42)
+    if hosted:
+        executable = directory / "native_virtual_signal"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, example, env=env), code=42)
+
+
+def test_native_unwrapped_virtual(directory, hosted):
+    source = fixture(directory, "native_unwrapped_virtual.vala", """
+        class ConstructedObject : Object {
+            public int seen;
+            public override void constructed () {
+                base.constructed ();
+                seen = 42;
+            }
+        }
+        const string MESSAGE = GLib.N_ ("constructed");
+        int main () { return MESSAGE == "constructed" ? new ConstructedObject ().seen : 1; }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_unwrapped_virtual"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_signal_weakref(directory, hosted):
     source = fixture(directory, "native_signal_weakref.vala", """
         class Relay : Object {
@@ -6677,6 +6725,8 @@ def main():
         test_named_signal_handlers(directory, hosted)
         test_signal_disconnection(directory, hosted)
         test_native_notify(directory, hosted)
+        test_native_virtual_signal(directory, hosted)
+        test_native_unwrapped_virtual(directory, hosted)
         test_native_signal_weakref(directory, hosted)
         test_native_signal_arrays(directory, hosted)
         test_class_fields(directory, hosted)

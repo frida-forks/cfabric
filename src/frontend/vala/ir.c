@@ -943,10 +943,36 @@ uint16_t vala_terminated_array_length(VParser *p, VExpr array) {
 
 static VExpr reference_call(VParser *p, const char *symbol, VType result, uint16_t pointer, uint8_t flags);
 
+static const VFunction *native_interface_wrapper(VParser *p, const VFunction *method) {
+    const VRecord *record = &p->unit->records[method->record];
+    for (uint16_t i = 0; i < record->interface_count; i++) {
+        uint16_t iface = p->unit->interfaces[record->first_interface + i].record;
+        VFunction *candidate = vala_function(p, iface, (CfStr){0}, method->name, false);
+        if (!candidate || !candidate->external || candidate->core == V_NONE || candidate->count != method->count ||
+            !vala_types_equal(candidate->result, method->result)) continue;
+        bool match = true;
+        for (uint8_t j = 0; j < candidate->count; j++) {
+            const VParam *left = &p->unit->params[candidate->params + j];
+            const VParam *right = &p->unit->params[method->params + j];
+            match &= left->mode == right->mode && vala_types_equal(left->type, right->type) &&
+                     left->owned_array == right->owned_array && left->owned_value == right->owned_value;
+        }
+        if (match) return candidate;
+    }
+    return NULL;
+}
+
 static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver,
                            VExpr *args, uint8_t count, bool dispatch_body) {
     vala_require_runtime(p);
     if (function->entry) cf_die(vala_line(p), "Vala: cannot call the program entry point");
+    const VFunction *origin = vala_dispatch_origin(p, function);
+    if (!receiver.base_receiver && origin->native_virtual && origin->core == V_NONE) {
+        /* Vala exposes some interface implementations as wrapper-less class slots. */
+        const VFunction *wrapper = native_interface_wrapper(p, origin);
+        if (!wrapper) cf_die(vala_line(p), "Vala: native virtual method has no direct C wrapper");
+        function = wrapper;
+    }
     if (function->abstract && function->record != V_NO_RECORD &&
         p->unit->records[function->record].dbus_name.len) {
         if (count) cf_die(vala_line(p), "Vala: D-Bus method inputs are unsupported");

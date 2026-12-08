@@ -166,6 +166,11 @@ static void read_attribute(VParser *p, VAttributes *attr) {
         if (depth) cf_die(vala_line(p), "Vala: unterminated binding attribute");
         return;
     }
+    if (p->binding_source && cf_str_eq(name, CF_STR_LIT("NoWrapper"))) {
+        if (vala_take(p, '(')) vala_expect(p, ')', "')' after NoWrapper");
+        attr->no_wrapper = true;
+        return;
+    }
     if (p->binding_source && cf_str_eq(name, CF_STR_LIT("NoAccessorMethod"))) {
         if (vala_take(p, '(')) vala_expect(p, ')', "')' after NoAccessorMethod");
         attr->no_accessor_method = true;
