@@ -4683,11 +4683,15 @@ def test_native_unwrapped_virtual(directory, hosted):
             public int seen;
             public override void constructed () {
                 base.constructed ();
-                seen = 42;
+                seen += 21;
             }
         }
         const string MESSAGE = GLib.N_ ("constructed");
-        int main () { return MESSAGE == "constructed" ? new ConstructedObject ().seen : 1; }
+        int main () {
+            var object = new ConstructedObject ();
+            object.constructed ();
+            return MESSAGE == "constructed" ? object.seen : 1;
+        }
     """)
     args = (CFABRIC, "--pkg", "gobject-2.0")
     env = {**os.environ, "G_DEBUG": "fatal-warnings"}

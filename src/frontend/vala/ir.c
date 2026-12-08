@@ -1012,8 +1012,9 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     if (!receiver.base_receiver && origin->native_virtual && origin->core == V_NONE) {
         /* Vala exposes some interface implementations as wrapper-less class slots. */
         const VFunction *wrapper = native_interface_wrapper(p, origin);
-        if (!wrapper) cf_die(vala_line(p), "Vala: native virtual method has no direct C wrapper");
-        function = wrapper;
+        if (wrapper) function = wrapper;
+        else if (p->unit->records[origin->record].interface)
+            cf_die(vala_line(p), "Vala: native interface method has no direct C wrapper");
     }
     if (function->abstract && function->record != V_NO_RECORD &&
         p->unit->records[function->record].dbus_name.len) {
@@ -1212,8 +1213,14 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     uint16_t target = function->core;
     const VFunction *contracts = function;
     if (native_dispatch) {
-        op = OP_EXTERN_CALL;
-        target = dispatch->core;
+        if (dispatch->core == V_NONE) {
+            uint16_t klass = vala_load_pointer(p, vala_rvalue(p, receiver).wire, 0);
+            op = OP_CALL_IND;
+            target = vala_load_pointer(p, klass, (int32_t)vala_native_slot(p, dispatch));
+        } else {
+            op = OP_EXTERN_CALL;
+            target = dispatch->core;
+        }
     } else if (receiver.base_receiver && function->native_virtual) {
         if (function->native_required)
             cf_die(vala_line(p), "Vala: cannot call an abstract base method");
