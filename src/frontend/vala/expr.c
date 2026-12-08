@@ -607,6 +607,47 @@ static bool string_search(VParser *p, VExpr receiver, CfStr name, VExpr *result)
     return true;
 }
 
+static VExpr string_unicode_char(VParser *p, VExpr receiver, bool advance) {
+    VExpr args[MAX_CALL_ARGS] = {hold_reference(p, receiver)};
+    uint8_t count = arguments(p, args, 1);
+    VType integer = VT(TY_I32), unicode = {.base = TY_U32, .unicode_char = true};
+    VType pointer = VP(TY_VOID);
+    VExpr index = vala_value(integer, vala_int(p, 0));
+    VExpr offset = {.type = integer, .place = V_MEMORY};
+    if (advance) {
+        if (count != 3 || args[1].argument_mode != V_REF || args[2].argument_mode != V_OUT ||
+            !vala_types_equal(args[1].type, VP(TY_I32)) || !vala_types_equal(args[2].type, VP(TY_U32)))
+            cf_die(vala_line(p), "Vala: get_next_char requires ref int and out unichar");
+        offset.wire = args[1].wire;
+        index = vala_rvalue(p, offset);
+    } else {
+        if (count > 2 || (count == 2 && args[1].argument_mode != V_IN))
+            cf_die(vala_line(p), "Vala: get_char accepts one optional byte offset");
+        if (count == 2) index = vala_convert(p, args[1], VT(cf_long_size() == 4 ? TY_I32 : TY_I64), false);
+    }
+    uint16_t start = vala_op(p, OP_ADD, args[0].wire, index.wire);
+    const VBinding decode = {.path = "g_utf8_get_char", .symbol = "g_utf8_get_char",
+                              .result = unicode, .params = {pointer}, .count = 1, .flags = V_BIND_GLIB};
+    VExpr value = vala_call_binding(p, &decode, (VExpr[]){vala_value(pointer, start)}, 1);
+    if (advance) {
+        VExpr target = {.type = unicode, .place = V_MEMORY, .wire = args[2].wire,
+                        .assignment_local = args[2].assignment_local};
+        vala_assign(p, target, value, true);
+        uint32_t done = cf_new_label(vala_line(p));
+        vala_branch(p, OP_BRZ, value.wire, done);
+        const VBinding skip_table = {.path = "g_utf8_skip", .symbol = "g_utf8_skip",
+                                     .result = pointer, .flags = V_BIND_GLIB};
+        uint16_t table = vala_load_pointer(p, vala_binding_address(p, &skip_table).wire, 0);
+        uint16_t byte = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_U8, start, V_NONE, V_NONE, 0);
+        uint16_t entry = vala_op(p, OP_ADD, table, byte);
+        uint16_t step = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_U8, entry, V_NONE, V_NONE, 0);
+        vala_assign(p, offset, vala_value(integer, vala_op(p, OP_ADD, index.wire, step)), false);
+        vala_branch(p, OP_LABEL, V_NONE, done);
+    }
+    vala_discard(p, args[0]);
+    return advance ? compare(p, value.wire, vala_int(p, 0), CC_NE, 0) : value;
+}
+
 static VExpr string_character_offset(VParser *p, VExpr receiver) {
     VExpr args[MAX_CALL_ARGS] = {hold_reference(p, receiver)};
     if (arguments(p, args, 1) != 2)
@@ -933,8 +974,11 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
             }
             VExpr value;
             if (string_trim(p, receiver, name, &value)) return value;
-            if (vala_has_glib() && cf_str_eq(name, CF_STR_LIT("index_of_nth_char")))
-                return string_character_offset(p, receiver);
+            if (vala_has_glib()) {
+                if (cf_str_eq(name, CF_STR_LIT("get_char"))) return string_unicode_char(p, receiver, false);
+                if (cf_str_eq(name, CF_STR_LIT("get_next_char"))) return string_unicode_char(p, receiver, true);
+                if (cf_str_eq(name, CF_STR_LIT("index_of_nth_char"))) return string_character_offset(p, receiver);
+            }
             if (vala_has_glib() && string_search(p, receiver, name, &value)) return value;
             if (vala_has_glib() && cf_str_eq(name, CF_STR_LIT("replace"))) return string_replace(p, receiver);
             int record = vala_find_record(p, (CfStr){0}, CF_STR_LIT("string"));

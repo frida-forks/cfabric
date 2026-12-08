@@ -2154,6 +2154,27 @@ def test_character_methods(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_utf8_character_iteration(directory, hosted):
+    source = fixture(directory, "utf8_character_iteration.vala", """
+        int main () {
+            string word = "aλ猫";
+            if (word.get_char () != 'a' || word.get_char (1).to_string () != "λ") return 1;
+            int index = 0, count = 0;
+            unichar code;
+            while (word.get_next_char (ref index, out code)) {
+                if (code != word.get_char (word.index_of_nth_char (count))) return 2;
+                count++;
+            }
+            return count == 3 && index == 6 && code == 0 ? 42 : 3;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "utf8_character_iteration"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_utf8_character_offsets(directory, hosted):
     source = fixture(directory, "utf8_character_offsets.vala", """
         int main () {
@@ -5833,6 +5854,7 @@ def main():
         test_struct_initializers(directory, hosted)
         test_utf8_byte_copy(directory, hosted)
         test_character_methods(directory, hosted)
+        test_utf8_character_iteration(directory, hosted)
         test_utf8_character_offsets(directory, hosted)
         test_string_membership(directory, hosted)
         test_native_list_results(directory, hosted)
