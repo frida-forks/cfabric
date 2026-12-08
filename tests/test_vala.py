@@ -2602,6 +2602,37 @@ def test_async(directory, hosted):
         executable = directory / "native_async_outputs"
         expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, native_outputs))
         expect(run(executable), code=42)
+    async_finally = fixture(directory, "async_finally.vala", """
+        private int cleaned;
+        async int deferred () {
+            GLib.Idle.add (deferred.callback);
+            yield;
+            return 1;
+        }
+        async int finish (bool fail) throws GLib.Error {
+            try {
+                if (fail) throw new GLib.IOError.FAILED ("original");
+                return 42;
+            } finally {
+                cleaned += yield deferred ();
+            }
+        }
+        async int main () {
+            try {
+                int value = yield finish (false);
+                if (value != 42 || cleaned != 1) return 1;
+                yield finish (true);
+                return 2;
+            } catch (GLib.Error error) {
+                return error.message == "original" && cleaned == 2 ? 42 : 3;
+            }
+        }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", async_finally), code=42)
+    if hosted:
+        executable = directory / "async_finally"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, async_finally))
+        expect(run(executable), code=42)
     expressions = fixture(directory, "async_expressions.vala", """
         private int calls;
         string prefix () {

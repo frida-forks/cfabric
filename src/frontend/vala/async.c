@@ -568,8 +568,7 @@ VExpr vala_async_source(VParser *p, bool timeout, VExpr interval, VExpr priority
 }
 
 void vala_async_pause(VParser *p) {
-    if (!p->async || p->inside_finally)
-        cf_die(vala_line(p), "Vala: yield is unavailable outside a suspendable async statement");
+    if (!p->async) cf_die(vala_line(p), "Vala: yield requires an async function");
     set_resume_state(p);
     VType type = VT(TY_U32);
     VExpr ticket = next_source_ticket(p);

@@ -1914,7 +1914,6 @@ static VExpr unary(VParser *p) {
     const VToken *token = &p->unit->tokens[p->pos];
     if (vala_at_word(p, CF_STR_LIT("yield"))) {
         if (!p->async) cf_die(token->line, "Vala: yield requires an async function");
-        if (p->inside_finally) cf_die(token->line, "Vala: yield is unavailable inside finally");
         p->pos++;
         p->yielding = true;
         vala_enter(p);
