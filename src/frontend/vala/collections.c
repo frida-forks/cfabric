@@ -199,6 +199,27 @@ static VExpr object_callback(VParser *p, bool retain) {
     return vala_value(VP(TY_VOID), vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, *id - 1));
 }
 
+static VExpr element_result(VParser *p, VType type, uint16_t wire);
+
+static void emit_array_sort(VParser *p, const VRecord *record) {
+    IPCore *core = p->core = &g_cf.cores[record->collection_sort - 1];
+    core->start_node = g_cf.node_count;
+    VType pointer = VP(TY_VOID);
+    uint16_t left = vala_read_parameter(p, pointer);
+    uint16_t right = vala_read_parameter(p, pointer);
+    uint16_t context = vala_read_parameter(p, pointer);
+    VType compare_type = VT(V_DELEGATE_BASE + record->collection_compare - 1);
+    VExpr compare = vala_value(compare_type, vala_load_pointer(p, context, 0));
+    compare.length = vala_load_pointer(p, context, cf_ptr_size());
+    VExpr args[MAX_CALL_ARGS] = {
+        element_result(p, record->element_type, vala_load_pointer(p, left, 0)),
+        element_result(p, record->element_type, vala_load_pointer(p, right, 0)),
+    };
+    uint16_t value = vala_invoke_delegate(p, compare, args, 2, vala_value(pointer, V_NONE));
+    vala_node(p, OP_RET, 0, 0, value, V_NONE, V_NONE, 0);
+    core->end_node = g_cf.node_count;
+}
+
 void vala_emit_collection_helpers(VParser *p) {
     VParser callback = {.unit = p->unit, .record = V_NO_RECORD, .pos = p->pos};
     for (unsigned retain = 0; retain <= 1; retain++) {
@@ -221,7 +242,9 @@ void vala_emit_collection_helpers(VParser *p) {
         core->end_node = g_cf.node_count;
     }
     for (uint16_t i = 0; i < p->unit->record_count; i++) {
-        uint16_t id = p->unit->records[i].collection_destroy;
+        const VRecord *record = &p->unit->records[i];
+        if (record->collection_sort) emit_array_sort(&callback, record);
+        uint16_t id = record->collection_destroy;
         if (!id) continue;
         IPCore *core = callback.core = &g_cf.cores[id - 1];
         core->ret_type = vala_abi_type(VT(TY_VOID));
@@ -351,6 +374,48 @@ static VExpr element_result(VParser *p, VType type, uint16_t wire) {
     if (type.base == TY_BOOL)
         return vala_value(type, vala_op(p, OP_LNOT, vala_op(p, OP_LNOT, wire, V_NONE), V_NONE));
     return vala_convert(p, vala_value(VT(TY_I64), wire), type, true);
+}
+
+VType vala_collection_sort_type(VParser *p, VType array) {
+    VUnit *u = p->unit;
+    VRecord *record = &u->records[array.base - TY_STRUCT_BASE];
+    if (!record->collection_compare) {
+        if (u->delegate_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many delegate types");
+        uint16_t id = u->delegate_count++;
+        u->delegates[id] = (VDelegate){.name = CF_STR_LIT("CompareDataFunc"), .space = CF_STR_LIT("GLib"),
+                                      .enclosing = V_NO_RECORD, .result = VT(TY_I32), .count = 2,
+                                      .params = (uint32_t)u->param_count};
+        u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), u->param_count + 2);
+        VType item = record->element_type;
+        item.unowned = reference_element(p, item);
+        u->params[u->param_count++] = (VParam){.type = item};
+        u->params[u->param_count++] = (VParam){.type = item};
+        record->collection_compare = id + 1;
+    }
+    return VT(V_DELEGATE_BASE + record->collection_compare - 1);
+}
+
+void vala_collection_sort(VParser *p, VExpr array, VExpr compare) {
+    VRecord *record = &p->unit->records[array.type.base - TY_STRUCT_BASE];
+    compare = vala_convert(p, compare, vala_collection_sort_type(p, array.type), false);
+    if (!record->collection_sort) {
+        uint16_t id = vala_native_core(p, "array_sort", 3);
+        g_cf.cores[id].ret_type = vala_abi_type(VT(TY_I32));
+        record->collection_sort = id + 1;
+    }
+    VType pointer = VP(TY_VOID);
+    /* GLib calls the comparator synchronously with pointers to array slots. */
+    uint16_t data = vala_stack(p, 2 * cf_ptr_size(), cf_ptr_size());
+    vala_store_pointer(p, data, 0, compare.wire);
+    vala_store_pointer(p, data, cf_ptr_size(), compare.length == V_NONE ? vala_int(p, 0) : compare.length);
+    const VBinding sort = {.path = "GenericArray.sort_with_data", .symbol = "g_ptr_array_sort_with_data",
+                           .result = VT(TY_VOID), .params = {pointer, pointer, pointer},
+                           .count = 3, .flags = V_BIND_GLIB};
+    uint16_t core = vala_core_pointer(p, record->collection_sort - 1);
+    VExpr args[] = {vala_value(pointer, array.wire), vala_value(pointer, core), vala_value(pointer, data)};
+    vala_call_binding(p, &sort, args, 3);
+    vala_discard(p, compare);
+    vala_discard(p, array);
 }
 
 static VExpr owned_glib_element(VParser *p, VExpr value) {

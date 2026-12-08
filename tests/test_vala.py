@@ -5344,6 +5344,36 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_generic_array_sort(directory, hosted):
+    source = fixture(directory, "generic_array_sort.vala", """
+        public class Ranked : GLib.Object {
+            public int rank;
+            public Ranked (int rank) { this.rank = rank; }
+        }
+        int main () {
+            var values = new GLib.GenericArray<Ranked> ();
+            values.add (new Ranked (4));
+            values.add (new Ranked (-2));
+            values.add (new Ranked (42));
+            int direction = -1;
+            values.sort_with_data ((a, b) => direction * (a.rank - b.rank));
+            if (values[0].rank != 42 || values[2].rank != -2) return 1;
+            var numbers = new GLib.GenericArray<int> ();
+            numbers.add (42);
+            numbers.add (-7);
+            numbers.add (1);
+            numbers.sort_with_data ((a, b) => a - b);
+            return numbers[0] == -7 && numbers[2] == 42 ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "generic_array_sort"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_object_constructor_prelude(directory, hosted):
     source = fixture(directory, "object_constructor_prelude.vala", """
         public class Constructed : GLib.Object {
@@ -5964,6 +5994,7 @@ def main():
         test_array_references(directory, hosted)
         test_numeric_ordering(directory, hosted)
         test_scalar_strings(directory, hosted)
+        test_generic_array_sort(directory, hosted)
         test_object_constructor_prelude(directory, hosted)
         test_native_weakref(directory, hosted)
         test_native_gvalue(directory, hosted)

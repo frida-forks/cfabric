@@ -1103,6 +1103,15 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         VExpr args[MAX_CALL_ARGS];
         VTemporary temporary;
         track_temporary(p, &temporary, &receiver);
+        if (p->unit->records[record].collection == V_COLLECTION_ARRAY &&
+            cf_str_eq(name, CF_STR_LIT("sort_with_data"))) {
+            vala_expect(p, '(', "'('");
+            VExpr compare = vala_expected_expr(p, vala_collection_sort_type(p, receiver.type));
+            vala_expect(p, ')', "')' after comparator");
+            p->temporaries = temporary.parent;
+            vala_collection_sort(p, receiver, compare);
+            return vala_value(VT(TY_VOID), V_NONE);
+        }
         uint8_t count = arguments(p, args, 0);
         p->temporaries = temporary.parent;
         return vala_collection_method(p, storage, receiver, name, args, count);
