@@ -2154,6 +2154,21 @@ def test_utf8_byte_copy(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_glib_string_comparison(directory, hosted):
+    source = fixture(directory, "glib_string_comparison.vala", """
+        int main () {
+            if (strcmp (null, null) != 0 || GLib.strcmp (null, "a") >= 0) return 1;
+            return strcmp ("z", null) > 0 && strcmp ("a", "z") < 0 ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "glib_string_comparison"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_glib_string_hash(directory, hosted):
     source = fixture(directory, "glib_string_hash.vala", """
         int main () {
@@ -5994,6 +6009,7 @@ def main():
         test_native_enum_constants(directory, hosted)
         test_struct_initializers(directory, hosted)
         test_utf8_byte_copy(directory, hosted)
+        test_glib_string_comparison(directory, hosted)
         test_glib_string_hash(directory, hosted)
         test_character_methods(directory, hosted)
         test_utf8_character_iteration(directory, hosted)
