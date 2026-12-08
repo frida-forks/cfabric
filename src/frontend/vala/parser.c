@@ -779,7 +779,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     if (!vala_take(p, ')')) {
         do {
             if (external && vala_take(p, V_DOTS)) {
-                if (!fn->count) cf_die(vala_line(p), "Vala: variadic extern requires a fixed parameter");
+                if (!fn->count && !fn->receiver)
+                    cf_die(vala_line(p), "Vala: variadic extern requires a fixed parameter");
                 fn->variadic = true;
                 fn->variadic_sentinel = attr.sentinel_set ? attr.sentinel :
                     p->binding_source && !attr.format_function ? V_SENTINEL_NULL : V_SENTINEL_NONE;

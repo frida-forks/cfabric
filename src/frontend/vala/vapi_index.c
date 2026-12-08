@@ -108,9 +108,10 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
             decl.compact |= vala_word(tokens[pos + 1], CF_STR_LIT("Compact"));
             pos = close_group(tokens, pos, ']');
         }
-        bool async = false;
+        bool async = false, static_member = false;
         while (binding_modifier(tokens[pos])) {
             async |= vala_word(tokens[pos], CF_STR_LIT("async"));
+            static_member |= vala_word(tokens[pos], CF_STR_LIT("static"));
             decl.required |= vala_word(tokens[pos], CF_STR_LIT("abstract"));
             pos++;
         }
@@ -155,7 +156,14 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
                     decl.parameters = pos;
                 }
                 uint32_t close = close_group(tokens, pos, ')');
-                if (tokens[pos + 1].kind == V_DOTS) unsupported = true;
+                if (tokens[pos + 1].kind == V_DOTS) {
+                    const BindingDeclaration *owner = parent >= 0 ? &index->items[parent] : NULL;
+                    bool instance = owner && (owner->kind == B_CLASS || owner->kind == B_INTERFACE) &&
+                                    !static_member && !cf_str_eq(decl.name, owner->name);
+                    if (instance && pos > decl.signature + 2 && tokens[pos - 2].kind == '.' &&
+                        vala_word(tokens[pos - 3], owner->name)) instance = false;
+                    if (!instance) unsupported = true;
+                }
                 if (signal) {
                     for (uint32_t i = decl.signature + 1; i < pos; i++)
                         if (tokens[i].kind == '[' || tokens[i].kind == '?' ||
