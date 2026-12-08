@@ -6355,6 +6355,44 @@ def test_signal_closure_receiver(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_list_remove(directory, hosted):
+    source = fixture(directory, "list_remove.vala", """
+        class Marker : GLib.Object {}
+        int main () {
+            var list = new GLib.List<Marker> ();
+            Marker? first = new Marker ();
+            Marker? second = new Marker ();
+            Marker missing = new Marker ();
+            GLib.WeakRef weak_second = GLib.WeakRef (second);
+            list.append (first);
+            list.append (second);
+            list.append (second);
+            list.remove (missing);
+            if (list.length () != 3) return 1;
+            list.remove (first);
+            list.remove (second);
+            if (list.length () != 1 || list.data != second) return 2;
+            list.remove (second);
+            second = null;
+            if (weak_second.get () != null || list != null) return 3;
+            var numbers = new GLib.SList<int> ();
+            numbers.append (1);
+            numbers.append (2);
+            numbers.append (42);
+            numbers.remove (2);
+            numbers.remove (1);
+            return numbers.data;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "list_remove"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_generic_array_steal(directory, hosted):
     source = fixture(directory, "generic_array_steal.vala", """
         class Marker : GLib.Object {
@@ -7592,6 +7630,7 @@ def main():
         test_unowned_var_capture(directory, hosted)
         test_generic_array_sort(directory, hosted)
         test_generic_array_steal(directory, hosted)
+        test_list_remove(directory, hosted)
         test_object_constructor_prelude(directory, hosted)
         test_native_weakref(directory, hosted)
         test_native_floating_variants(directory, hosted)

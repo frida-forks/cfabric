@@ -555,7 +555,7 @@ static VExpr gee_method(VParser *p, VExpr receiver, CfStr name, VExpr *args, uin
         .result = method->result.base == TY_BOOL ? VT(TY_I32) : method->result,
         .count = count + 1 + method->discard_output, .params = {PTR, PTR, PTR}, .flags = V_BIND_GLIB,
     };
-    VExpr params[3] = {vala_value(VP(TY_VOID), vala_rvalue(p, receiver).wire)};
+    VExpr params[] = {vala_value(VP(TY_VOID), vala_rvalue(p, receiver).wire), {0}, {0}};
     for (uint8_t i = 0; i < count; i++) {
         if (args[i].argument_mode != V_IN)
             cf_die(vala_line(p), "Vala: Gee methods expect value arguments");
@@ -633,7 +633,7 @@ static VExpr hash_method(VParser *p, VExpr receiver, CfStr name, VExpr *args, ui
         .path = method->name, .symbol = method->symbol, .result = result_type,
         .params = {PTR, PTR, PTR}, .count = count + 1, .flags = V_BIND_GLIB,
     };
-    VExpr params[3] = {vala_value(VP(TY_VOID), receiver.wire)};
+    VExpr params[] = {vala_value(VP(TY_VOID), receiver.wire), {0}, {0}};
     for (uint8_t i = 0; i < count; i++) {
         if (args[i].argument_mode != V_IN)
             cf_die(vala_line(p), "Vala: hash collection methods expect value arguments");
@@ -857,7 +857,7 @@ VExpr vala_collection_set(VParser *p, VExpr target, VExpr value) {
     return value;
 }
 
-enum SequenceResult { SEQ_VOID, SEQ_IGNORED_POINTER, SEQ_HEAD, SEQ_BORROW, SEQ_TAKE,
+enum SequenceResult { SEQ_VOID, SEQ_IGNORED_POINTER, SEQ_HEAD, SEQ_REMOVE, SEQ_BORROW, SEQ_TAKE,
                       SEQ_LENGTH, SEQ_BOOL, SEQ_INDEX };
 enum SequenceParam { SEQ_END, SEQ_ELEMENT, SEQ_OWNED, SEQ_SIGNED_INDEX, SEQ_UNSIGNED_INDEX };
 
@@ -867,11 +867,31 @@ typedef struct {
     enum SequenceParam params[2];
 } SequenceMethod;
 
+static void remove_owned_list_item(VParser *p, const char *prefix, VExpr storage, VType element, VExpr *args) {
+    char symbol[CF_IDENT_SIZE];
+    VBinding binding = {.path = "List.remove", .symbol = symbol, .result = VP(TY_VOID),
+                        .params = {PTR, PTR}, .count = 2, .flags = V_BIND_GLIB};
+    snprintf(symbol, sizeof(symbol), "%sfind", prefix);
+    VExpr link = vala_call_binding(p, &binding, args, 2);
+    uint32_t done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_BRZ, link.wire, done);
+    VExpr item = pointer_field(p, link.wire, 0);
+    snprintf(symbol, sizeof(symbol), "%sdelete_link", prefix);
+    VExpr head = vala_call_binding(p, &binding, (VExpr[]){args[0], link}, 2);
+    head.type = storage.type;
+    head.owned_reference = true;
+    vala_assign(p, storage, head, true);
+    VExpr destroy = vala_destroy_notify(p, element);
+    vala_call_abi(p, OP_CALL_IND, destroy.wire, VT(TY_VOID), &item, 1, 1);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+}
+
 static VExpr sequence_method(VParser *p, VExpr storage, VExpr receiver, CfStr name, VExpr *args, uint8_t count) {
     static const SequenceMethod list[] = {
         {"append", SEQ_HEAD, {SEQ_OWNED}},
         {"prepend", SEQ_HEAD, {SEQ_OWNED}},
         {"insert", SEQ_HEAD, {SEQ_OWNED, SEQ_SIGNED_INDEX}},
+        {"remove", SEQ_REMOVE, {SEQ_ELEMENT}},
         {"reverse", SEQ_HEAD, {SEQ_END}},
         {"nth_data", SEQ_BORROW, {SEQ_UNSIGNED_INDEX}},
         {"length", SEQ_LENGTH, {SEQ_END}},
@@ -939,19 +959,19 @@ static VExpr sequence_method(VParser *p, VExpr storage, VExpr receiver, CfStr na
     if (!method->name) cf_die(vala_line(p), "Vala: unknown collection method '%.*s'", CF_STR_FMT(name));
     unsigned expected = (method->params[0] != SEQ_END) + (method->params[1] != SEQ_END);
     if (count != expected) cf_die(vala_line(p), "Vala: wrong collection method arguments");
-    if (method->result == SEQ_HEAD &&
+    if ((method->result == SEQ_HEAD || method->result == SEQ_REMOVE) &&
         (storage.place == V_VALUE || storage.read_only || storage.type.unowned))
         cf_die(vala_line(p), "Vala: list mutation requires an owning variable");
     char symbol[CF_IDENT_SIZE];
     snprintf(symbol, sizeof(symbol), "%s%s", prefixes[record->collection], method->name);
     static const VType results[] = {
-        [SEQ_VOID] = TYPE(TY_VOID), [SEQ_IGNORED_POINTER] = PTR, [SEQ_HEAD] = PTR,
+        [SEQ_VOID] = TYPE(TY_VOID), [SEQ_IGNORED_POINTER] = PTR, [SEQ_HEAD] = PTR, [SEQ_REMOVE] = PTR,
         [SEQ_BORROW] = PTR, [SEQ_TAKE] = PTR, [SEQ_LENGTH] = TYPE(TY_U32),
         [SEQ_BOOL] = TYPE(TY_I32), [SEQ_INDEX] = TYPE(TY_I32),
     };
     VBinding binding = {.path = method->name, .symbol = symbol, .result = results[method->result],
                         .params = {PTR, PTR, PTR}, .count = count + 1, .flags = V_BIND_GLIB};
-    VExpr params[3] = {vala_value(VP(TY_VOID), receiver.wire)};
+    VExpr params[] = {vala_value(VP(TY_VOID), receiver.wire), {0}, {0}};
     for (uint8_t i = 0; i < count; i++) {
         if (args[i].argument_mode != V_IN) cf_die(vala_line(p), "Vala: collection methods expect value arguments");
         enum SequenceParam param = method->params[i];
@@ -962,9 +982,14 @@ static VExpr sequence_method(VParser *p, VExpr storage, VExpr receiver, CfStr na
             params[i + 1] = element_argument(p, record->element_type, &args[i], param == SEQ_OWNED);
         }
     }
+    if (method->result == SEQ_REMOVE && !record->element_type.unowned && reference_element(p, record->element_type)) {
+        remove_owned_list_item(p, prefixes[record->collection], storage, record->element_type, params);
+        vala_discard(p, args[0]);
+        return vala_value(VT(TY_VOID), V_NONE);
+    }
     VExpr result = vala_call_binding(p, &binding, params, count + 1);
     switch (method->result) {
-    case SEQ_HEAD: {
+    case SEQ_HEAD: case SEQ_REMOVE: {
         /* GLib returns the same list with a possibly different head. */
         VExpr head = vala_value(storage.type, result.wire);
         head.owned_reference = true;
