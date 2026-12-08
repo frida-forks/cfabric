@@ -7039,6 +7039,24 @@ def test_constant_arrays(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_array_copy_method(directory, hosted):
+    source = fixture(directory, "array_copy_method.vala", """
+        string[] make_words () { return {"answer", "other"}; }
+        int main () {
+            int[] original = {0, 42};
+            int[] copy = original.copy ();
+            original[1] = 0;
+            string[] words = make_words ().copy ();
+            return words[0] == "answer" ? copy[1] : 1;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "array_copy_method"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_nullable_indices(directory, hosted):
     source = fixture(directory, "nullable_indices.vala", """
         int main () {
@@ -7424,6 +7442,7 @@ def main():
         test_constant_arrays(directory, hosted)
         test_multidimensional_arrays(directory, hosted)
         test_nullable_indices(directory, hosted)
+        test_array_copy_method(directory, hosted)
         numeric = fixture(directory, "numeric.vala", NUMERIC)
         formatting = fixture(directory, "formatting.vala", STRING_FORMAT)
         formatted_output = "units 2.5 -7 % | <[new:42]> | 100%\n5 2 1\na!\nb!\n"

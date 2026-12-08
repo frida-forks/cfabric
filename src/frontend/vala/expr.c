@@ -1088,6 +1088,16 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         }
     }
     if (!arrow && vala_kind(p) == '(') {
+        if (receiver.type.array && cf_str_eq(name, CF_STR_LIT("copy"))) {
+            vala_expect(p, '(', "'(' after array copy");
+            vala_expect(p, ')', "')' after array copy");
+            receiver = vala_rvalue(p, receiver);
+            VExpr borrowed = receiver;
+            borrowed.owned_reference = false;
+            VExpr copy = vala_own(p, borrowed);
+            vala_discard(p, receiver);
+            return copy;
+        }
         if (vala_is_numeric(receiver.type) && cf_str_eq(name, CF_STR_LIT("clamp")))
             return numeric_ordering(p, receiver.type, receiver, name);
         VExpr text;
