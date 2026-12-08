@@ -271,6 +271,30 @@ void vala_warn(const VUnit *u, uint32_t source, int line, const char *fmt, ...) 
     fputc('\n', stderr);
 }
 
+static int hex_digit(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool unicode_escape(VToken token, size_t *index, uint32_t *value) {
+    size_t i = *index;
+    if (i + 1 >= token.text.len || token.text.ptr[i] != '\\' || token.text.ptr[i + 1] != 'u') return false;
+    if (token.text.len - i < 6) cf_die(token.line, "Vala: incomplete Unicode escape sequence");
+    uint32_t codepoint = 0;
+    for (size_t digit = i + 2; digit < i + 6; digit++) {
+        int hex = hex_digit(token.text.ptr[digit]);
+        if (hex < 0) cf_die(token.line, "Vala: expected four hexadecimal digits in Unicode escape");
+        codepoint = codepoint * 16 + (unsigned)hex;
+    }
+    if (codepoint >= 0xd800 && codepoint <= 0xdfff)
+        cf_die(token.line, "Vala: Unicode escape cannot encode a surrogate");
+    *index += 6;
+    *value = codepoint;
+    return true;
+}
+
 static unsigned char literal_byte(VToken token, size_t *index) {
     unsigned char c = (unsigned char)token.text.ptr[(*index)++];
     if (c != '\\') return c;
@@ -288,13 +312,9 @@ static unsigned char literal_byte(VToken token, size_t *index) {
         unsigned value = 0;
         size_t start = *index;
         while (*index < token.text.len) {
-            unsigned char next = (unsigned char)token.text.ptr[*index];
-            unsigned digit;
-            if (next >= '0' && next <= '9') digit = next - '0';
-            else if (next >= 'a' && next <= 'f') digit = next - 'a' + 10;
-            else if (next >= 'A' && next <= 'F') digit = next - 'A' + 10;
-            else break;
-            value = value * 16 + digit;
+            int digit = hex_digit(token.text.ptr[*index]);
+            if (digit < 0) break;
+            value = value * 16 + (unsigned)digit;
             if (value > UINT8_MAX) cf_die(token.line, "Vala: hex escape sequence out of range");
             (*index)++;
         }
@@ -323,7 +343,22 @@ uint32_t vala_string(VToken token) {
         count = token.text.len;
         memcpy(decoded, token.text.ptr, count);
     } else {
-        for (size_t i = 0; i < token.text.len;) decoded[count++] = (char)literal_byte(token, &i);
+        for (size_t i = 0; i < token.text.len;) {
+            uint32_t codepoint;
+            if (!unicode_escape(token, &i, &codepoint)) {
+                decoded[count++] = (char)literal_byte(token, &i);
+            } else if (codepoint < 0x80) {
+                decoded[count++] = (char)codepoint;
+            } else {
+                if (codepoint >= 0x800) {
+                    decoded[count++] = (char)(0xe0 | (codepoint >> 12));
+                    decoded[count++] = (char)(0x80 | ((codepoint >> 6) & 0x3f));
+                } else {
+                    decoded[count++] = (char)(0xc0 | (codepoint >> 6));
+                }
+                decoded[count++] = (char)(0x80 | (codepoint & 0x3f));
+            }
+        }
     }
     decoded[count] = '\0';
     return cf_store_literal(decoded, count + 1);
@@ -334,9 +369,11 @@ VExpr vala_number(VParser *p, VToken token) {
     if (token.kind == V_CHAR) {
         size_t i = 0;
         if (!token.text.len) cf_die(token.line, "Vala: empty character literal");
-        unsigned char c = literal_byte(token, &i);
-        if (i != token.text.len) cf_die(token.line, "Vala: expected one ASCII character");
-        return vala_value(((VType){.base = TY_U32, .byte_char = true}), vala_int(p, c));
+        uint32_t c;
+        bool unicode = unicode_escape(token, &i, &c);
+        if (!unicode) c = literal_byte(token, &i);
+        if (i != token.text.len) cf_die(token.line, "Vala: expected one character");
+        return vala_value(((VType){.base = TY_U32, .byte_char = !unicode, .unicode_char = unicode}), vala_int(p, c));
     }
     if (token.kind == V_REAL) {
         char *end;

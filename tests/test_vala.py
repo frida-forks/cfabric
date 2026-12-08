@@ -7343,6 +7343,29 @@ def test_constant_struct_arrays(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_unicode_escapes(directory, hosted):
+    source = fixture(directory, "unicode_escapes.vala", r"""
+        const string LABEL = "\u00e9\u2026a";
+        int main () {
+            unichar mark = '\u2026';
+            int count = 42;
+            string title = @"caf\u00e9\u2026$count";
+            if (LABEL != "é…a" || title != "café…42" || mark != 0x2026) return 1;
+            return count;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "unicode_escapes"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+    for escaped, diagnostic in [(r"\u42", "incomplete Unicode escape"),
+                                (r"\uD800", "cannot encode a surrogate")]:
+        invalid = fixture(directory, "bad_unicode_escape.vala", f'void main () {{ print ("{escaped}"); }}')
+        result = run(CFABRIC, invalid)
+        assert result.returncode == 1 and diagnostic in result.stderr, result
+
+
 def test_hex_escapes(directory):
     source = fixture(directory, "hex_escapes.vala", r"""
         const string sentinel = "\xEF\xBF\xBC";
@@ -7397,6 +7420,7 @@ def main():
         test_defaults_after_outputs(directory, hosted)
         test_constant_struct_arrays(directory, hosted)
         test_hex_escapes(directory)
+        test_unicode_escapes(directory, hosted)
         test_diagnostic_locations(directory)
         test_regex_literals(directory, hosted)
         test_array_membership(directory, hosted)
