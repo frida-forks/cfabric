@@ -2417,12 +2417,12 @@ static void find_address_taken(VParser *p) {
     memset(p->captured_names, 0, sizeof(p->captured_names));
     memset(p->array_assignments, 0, sizeof(p->array_assignments));
     unsigned depth = 1;
-    bool main_block = p->function->main_block;
-    const VToken *body = p->unit->tokens + p->pos + !main_block;
+    bool bounded = p->function->main_block || p->function->expression_body;
+    const VToken *body = p->unit->tokens + p->pos + !bounded;
     const VToken *end = p->unit->tokens + p->function->body_end;
     uint32_t contract = p->function->requires ? p->function->requires : p->function->ensures;
     const VToken *token = contract ? &p->unit->tokens[contract] : body;
-    for (; main_block ? token < end : token < body || depth; token++) {
+    for (; bounded ? token < end : token < body || depth; token++) {
         if (token >= body) {
             if (token->kind == '{') depth++;
             if (token->kind == '}') depth--;
@@ -4225,7 +4225,8 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSigna
 static void lower_signal_closure(VParser *p, VSignalClosure closure) {
     p->class_context = false;
     VFunction function = {.name = CF_STR_LIT("<signal handler>"), .result = closure.result,
-                          .record = V_NO_RECORD, .body = closure.body, .body_end = closure.body_end};
+                          .record = V_NO_RECORD, .body = closure.body, .body_end = closure.body_end,
+                          .expression_body = closure.expression_body};
     p->function = &function;
     p->error_scope = p->finally_boundary = NULL;
     p->temporaries = NULL;
@@ -4256,6 +4257,18 @@ static void lower_signal_closure(VParser *p, VSignalClosure closure) {
         if (param->name.len) local(p, param->name, value, false);
     }
     uint16_t context = vala_read_parameter(p, VP(TY_VOID));
+    for (uint16_t i = 0; i < p->local_count; i++) {
+        VLocal *binding = &p->locals[i];
+        if (!captured_local(p, binding->name)) continue;
+        VExpr source = binding->value;
+        VType type = source.type;
+        if (vala_can_retain_class(p, type)) type.unowned = false;
+        VExpr storage = vala_box(p, type);
+        vala_assign(p, storage, source, true);
+        storage.read_only = source.read_only;
+        binding->value = storage;
+        binding->owns_box = true;
+    }
     for (uint32_t i = 0; i < closure.count; i++) {
         VCapture capture = p->unit->captures[closure.captures + i];
         VExpr value = capture.sender ? vala_value(capture.type, sender) : capture_place(capture, context);

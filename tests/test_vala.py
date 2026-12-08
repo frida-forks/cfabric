@@ -6336,6 +6336,31 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_nested_signal_capture(directory, hosted):
+    source = fixture(directory, "nested_signal_capture.vala", """
+        delegate int Saved ();
+        class Channel : Object {
+            public signal void report (int amount, string text);
+        }
+        int main () {
+            var channel = new Channel ();
+            Saved result = () => 0;
+            channel.report.connect ((amount, text) => {
+                result = () => amount + text.length;
+                amount++;
+            });
+            channel.report (38, "foo");
+            return result ();
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "nested_signal_capture"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_unowned_var_capture(directory, hosted):
     source = fixture(directory, "unowned_var_capture.vala", """
         class Channel : GLib.Object {
@@ -7772,6 +7797,7 @@ def main():
         test_scalar_strings(directory, hosted)
         test_signal_closure_receiver(directory, hosted)
         test_unowned_var_capture(directory, hosted)
+        test_nested_signal_capture(directory, hosted)
         test_generic_array_sort(directory, hosted)
         test_generic_array_steal(directory, hosted)
         test_list_remove(directory, hosted)
