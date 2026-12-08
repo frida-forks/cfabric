@@ -161,9 +161,20 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
                     for (uint32_t i = decl.signature + 1; i < pos; i++)
                         if (tokens[i].kind == '[' || tokens[i].kind == '?' ||
                             vala_word(tokens[i], CF_STR_LIT("unowned"))) unsupported = true;
-                    for (uint32_t i = pos + 1; i < close; i++)
-                        if (tokens[i].kind == '[' || vala_word(tokens[i], CF_STR_LIT("ref")) ||
-                            vala_word(tokens[i], CF_STR_LIT("out"))) unsupported = true;
+                    for (uint32_t i = pos + 1; i < close; i++) {
+                        if (tokens[i].kind == '[' && !vala_array_rank(tokens + i)) {
+                            uint32_t end = close_group(tokens, i, ']');
+                            for (uint32_t attribute = i + 2; attribute + 1 < end; attribute++) {
+                                if (tokens[attribute + 1].kind != '=') continue;
+                                if (!vala_word(tokens[attribute], CF_STR_LIT("array_length_cname")) &&
+                                    !vala_word(tokens[attribute], CF_STR_LIT("array_length_pos"))) unsupported = true;
+                            }
+                            i = end - 1;
+                            continue;
+                        }
+                        if (vala_word(tokens[i], CF_STR_LIT("ref")) || vala_word(tokens[i], CF_STR_LIT("out")))
+                            unsupported = true;
+                    }
                 }
                 for (uint32_t i = pos + 1; i < close; i++) {
                     if (tokens[i].kind == '<' &&

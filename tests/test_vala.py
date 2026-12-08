@@ -4497,6 +4497,38 @@ def test_native_signal_weakref(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_native_signal_arrays(directory, hosted):
+    source = fixture(directory, "native_signal_arrays.vala", """
+        class Relay : GLib.Object {
+            public signal void numbers (int[] samples, int offset);
+            public signal void messages (string[] strings, uint token);
+            public signal int first (int[] samples) { return samples[0]; }
+            public int current;
+            public void receive (string[] strings, uint token) {
+                if (strings.length == 1 && strings[0] == "working") current += (int) token;
+            }
+        }
+        int main () {
+            var relay = new Relay ();
+            relay.numbers.connect ((sender, samples, offset) => {
+                if (samples.length == 2) sender.current = samples[0] + samples[1] + offset;
+            });
+            relay.messages.connect (relay.receive);
+            relay.numbers ({5, 6}, 4);
+            string[] text = {"working", "ignored"};
+            relay.messages (text[0:1], 17);
+            return relay.current + relay.first ({10, 99});
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_signal_arrays"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_notify(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
@@ -6646,6 +6678,7 @@ def main():
         test_signal_disconnection(directory, hosted)
         test_native_notify(directory, hosted)
         test_native_signal_weakref(directory, hosted)
+        test_native_signal_arrays(directory, hosted)
         test_class_fields(directory, hosted)
         test_class_methods(directory, hosted)
         test_class_properties(directory, hosted)

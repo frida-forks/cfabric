@@ -302,7 +302,7 @@ void vala_prepare_gtypes(VParser *p) {
         for (uint8_t j = 0; j < signal->count; j++) {
             VType type = p->unit->params[signal->params + j].type;
             type.unowned = false;
-            if (!supported_signal_type(p, type))
+            if (!supported_signal_type(p, type.array ? vala_array_element(type) : type))
                 cf_die(vala_line(p), "Vala: unsupported parameter type for GObject signal '%.*s'",
                        CF_STR_FMT(signal->name));
         }
@@ -971,7 +971,25 @@ VType vala_signal_abi(VType type) {
     return type;
 }
 
+uint8_t vala_signal_arity(const VUnit *u, VNativeSignal signal) {
+    uint8_t count = signal.count;
+    for (uint8_t i = 0; i < signal.count; i++) count += u->params[signal.params + i].type.array;
+    return count;
+}
+
+void vala_signal_signature(const VUnit *u, VNativeSignal signal, IPCore *core) {
+    core->ret_type = vala_abi_type(vala_signal_abi(signal.result));
+    CType *types = g_cf.param_types + core->param_offset + 1;
+    for (uint8_t i = 0; i < signal.count; i++) {
+        VType param = u->params[signal.params + i].type;
+        *types++ = vala_abi_type(vala_signal_abi(param));
+        if (param.array) *types++ = vala_abi_type(VT(TY_I32));
+    }
+}
+
 static VExpr signal_type(VParser *p, VType type) {
+    if (vala_is_strv(type)) return native(p, "g_strv_get_type", vala_gtype(), NULL, 0);
+    if (type.array) return vala_typeof(p, VP(TY_VOID));
     if (type.base == V_GTYPE && !type.stars) return native(p, "g_gtype_get_type", vala_gtype(), NULL, 0);
     return vala_typeof(p, type);
 }
@@ -1026,15 +1044,25 @@ VExpr vala_emit_signal(VParser *p, VExpr receiver, VNativeSignal signal, VExpr d
     VExpr instance = vala_rvalue(p, receiver);
     VExpr values[MAX_CALL_ARGS] = {pointer(instance.wire), vala_signal_name(p, signal, detail)};
     VExpr objects[MAX_CALL_ARGS - 2] = {0};
+    uint8_t used = 2;
     for (uint8_t i = 0; i < count; i++) {
         if (args[i].argument_mode != V_IN)
             cf_die(vala_line(p), "Vala: signal arguments must be passed by value");
         VExpr value = vala_convert(p, args[i], p->unit->params[signal.params + i].type, false);
-        if (vala_is_class(p, value.type)) {
-            objects[i] = value;
-            value = pointer(value.wire);
+        if (vala_is_strv(value.type)) {
+            VExpr borrowed = value;
+            borrowed.owned_reference = false;
+            VExpr terminated = vala_own(p, borrowed);
+            vala_discard(p, value);
+            value = terminated;
         }
-        values[2 + i] = value;
+        if (vala_is_class(p, value.type) || value.type.array) {
+            objects[i] = value;
+            values[used++] = pointer(value.wire);
+            if (value.type.array) values[used++] = vala_value(VT(TY_I32), value.length);
+        } else {
+            values[used++] = value;
+        }
     }
     VType abi = vala_signal_abi(signal.result);
     VExpr result = vala_value(VT(TY_VOID), V_NONE);
@@ -1043,9 +1071,9 @@ VExpr vala_emit_signal(VParser *p, VExpr receiver, VNativeSignal signal, VExpr d
         result = (VExpr){.type = abi, .place = V_MEMORY,
                          .wire = vala_stack(p, vala_size(p, abi), vala_align(p, abi))};
         vala_copy(p, result.wire, V_NONE, vala_size(p, abi), vala_align(p, abi));
-        values[2 + count] = pointer(result.wire);
+        values[used++] = pointer(result.wire);
     }
-    vala_call_binding(p, &binding, values, count + 2 + returns);
+    vala_call_binding(p, &binding, values, used);
     for (uint8_t i = 0; i < count; i++) vala_discard(p, objects[i]);
     vala_discard(p, instance);
     if (!returns) return result;
@@ -1061,11 +1089,18 @@ static void install_signals(VParser *p, uint16_t record, uint16_t klass) {
         const VNativeSignal *signal = &p->unit->native_signals[i];
         if (signal->record != record || signal->external) continue;
         VExpr types = empty_pointer(p);
-        if (signal->count) {
-            types = pointer(vala_stack(p, word * signal->count, word));
+        uint8_t arity = vala_signal_arity(p->unit, *signal);
+        if (arity) {
+            types = pointer(vala_stack(p, word * arity, word));
+            uint32_t offset = 0;
             for (uint8_t j = 0; j < signal->count; j++) {
                 VType param = p->unit->params[signal->params + j].type;
-                vala_store_pointer(p, types.wire, j * word, signal_type(p, param).wire);
+                vala_store_pointer(p, types.wire, offset, signal_type(p, param).wire);
+                offset += word;
+                if (param.array) {
+                    vala_store_pointer(p, types.wire, offset, signal_type(p, VT(TY_I32)).wire);
+                    offset += word;
+                }
             }
         }
         VExpr zero = empty_pointer(p);
@@ -1093,7 +1128,7 @@ static void install_signals(VParser *p, uint16_t record, uint16_t klass) {
             property_name(p, signal->name), owner,
             vala_value(VT(TY_U32), vala_int(p, signal->flags)),
             closure, zero, zero, zero, signal_type(p, signal->result),
-            vala_value(VT(TY_U32), vala_int(p, signal->count)), types,
+            vala_value(VT(TY_U32), vala_int(p, arity)), types,
         }, 10);
     }
 }

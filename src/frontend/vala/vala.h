@@ -621,6 +621,8 @@ void vala_initialize_static_fields(VParser *p, uint16_t record);
 void vala_cleanup_fields(VParser *p, uint16_t record, uint16_t address);
 VNativeSignal vala_find_signal(VParser *p, uint16_t record, CfStr name);
 VType vala_signal_abi(VType type);
+uint8_t vala_signal_arity(const VUnit *u, VNativeSignal signal);
+void vala_signal_signature(const VUnit *u, VNativeSignal signal, IPCore *core);
 VExpr vala_signal_name(VParser *p, VNativeSignal signal, VExpr detail);
 VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSignal signal, VExpr detail, bool after);
 VExpr vala_disconnect_signal(VParser *p, VExpr receiver, VNativeSignal signal, VExpr detail);

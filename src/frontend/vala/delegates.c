@@ -311,7 +311,7 @@ uint16_t vala_signal_method(VParser *p, VNativeSignal signal, const VSignalRefer
             cf_str_eq(entry->signal.name, signal.name) && entry->base_receiver == base)
             return entry->core;
     }
-    uint16_t core = vala_native_core(p, "signal_method", signal.count + 2);
+    uint16_t core = vala_native_core(p, "signal_method", vala_signal_arity(u, signal) + 2);
     u->signal_methods = vala_grow(u->signal_methods, &u->signal_method_capacity,
                                   sizeof(*u->signal_methods), u->signal_method_count + 1);
     u->signal_methods[u->signal_method_count++] = (VSignalMethod){
@@ -326,14 +326,14 @@ static void emit_signal_method(VParser *p, const VSignalMethod *entry) {
     const VFunction *method = &p->unit->functions[entry->method];
     IPCore *core = begin_core(p, entry->core);
     VType result_type = vala_signal_abi(signal.result);
-    core->ret_type = vala_abi_type(result_type);
+    vala_signal_signature(p->unit, signal, core);
     VType sender_type = VT(TY_STRUCT_BASE + signal.record);
     VExpr sender = vala_value(sender_type, vala_read_parameter(p, VP(TY_VOID)));
     VExpr values[MAX_CALL_ARGS];
     for (uint8_t i = 0; i < signal.count; i++) {
         VType type = vala_signal_abi(p->unit->params[signal.params + i].type);
-        g_cf.param_types[core->param_offset + i + 1] = vala_abi_type(type);
         values[i] = vala_value(type, vala_read_parameter(p, type));
+        if (type.array) values[i].length = vala_read_parameter(p, VT(TY_I32));
     }
     uint16_t context = vala_read_parameter(p, VP(TY_VOID));
     VExpr args[MAX_CALL_ARGS];

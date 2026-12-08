@@ -1248,13 +1248,20 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
             cf_str_eq(record->name, CF_STR_LIT("Object")) && cf_str_eq(signal.name, CF_STR_LIT("notify")))
             signal.flags |= V_SIGNAL_DETAILED;
         bool returns = !vala_types_equal(result, VT(TY_VOID));
+        uint8_t abi_count = 0;
         vala_expect(p, '(', "'(' after signal");
         if (!vala_take(p, ')')) {
             do {
+                VAttributes parameter = vala_attributes(p);
                 VType type = vala_type(p, true);
                 CfStr name = vala_name(p);
-                if (signal.count == MAX_CALL_ARGS - 2 - returns || type.array || type.boxed_value ||
-                    vala_is_struct(p, type) || vala_is_delegate(type) || vala_types_equal(type, VT(TY_VOID)))
+                abi_count += 1 + type.array;
+                if (parameter.length_pos_set &&
+                    (parameter.length_pos <= signal.count + 1.0 || parameter.length_pos >= signal.count + 2.0))
+                    cf_die(vala_line(p), "Vala: a signal array length must immediately follow the array");
+                if (abi_count > MAX_CALL_ARGS - 2 - returns || type.array > 1 ||
+                    type.boxed_value || vala_is_struct(p, type) ||
+                    vala_is_delegate(type) || vala_types_equal(type, VT(TY_VOID)))
                     cf_die(vala_line(p), "Vala: unsupported signal parameter");
                 VUnit *u = p->unit;
                 u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), u->param_count + 1);
@@ -1269,11 +1276,8 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
                 cf_die(vala_line(p), "Vala: invalid signal default handler");
             if (u->function_count == V_MAX_FUNCTIONS || local_function(p, p->record, p->space, signal.name, false))
                 cf_die(vala_line(p), "Vala: cannot declare signal default handler '%.*s'", CF_STR_FMT(signal.name));
-            uint16_t handler = vala_native_core(p, "signal_handler", signal.count + 1);
-            IPCore *core = &g_cf.cores[handler];
-            core->ret_type = vala_abi_type(vala_signal_abi(result));
-            for (uint8_t i = 0; i < signal.count; i++)
-                g_cf.param_types[core->param_offset + i + 1] = vala_abi_type(vala_signal_abi(u->params[signal.params + i].type));
+            uint16_t handler = vala_native_core(p, "signal_handler", abi_count + 1);
+            vala_signal_signature(u, signal, &g_cf.cores[handler]);
             signal.handler = u->function_count + 1;
             VFunction *fn = &u->functions[u->function_count++];
             *fn = (VFunction){.name = signal.name, .space = p->space, .record = p->record,
@@ -4172,11 +4176,8 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSigna
         }
     }
 
-    uint16_t callback = vala_native_core(p, "signal", signal.count + 2);
-    IPCore *core = &g_cf.cores[callback];
-    core->ret_type = vala_abi_type(vala_signal_abi(signal.result));
-    for (uint8_t i = 0; i < signal.count; i++)
-        g_cf.param_types[core->param_offset + i + 1] = vala_abi_type(vala_signal_abi(u->params[params + i].type));
+    uint16_t callback = vala_native_core(p, "signal", vala_signal_arity(u, signal) + 2);
+    vala_signal_signature(u, signal, &g_cf.cores[callback]);
     uint16_t destroy = data_size ? vala_native_core(p, "signal_destroy", 2) : V_NONE;
     u->closures = vala_grow(u->closures, &u->closure_capacity, sizeof(*u->closures), u->closure_count + 1);
     u->closures[u->closure_count++] = (VSignalClosure){
@@ -4217,6 +4218,7 @@ static void lower_signal_closure(VParser *p, VSignalClosure closure) {
     for (uint8_t i = 0; i < closure.parameter_count; i++) {
         const VParam *param = &p->unit->params[closure.params + i];
         VExpr value = parameter(p, param->type);
+        if (value.type.array) value.length = vala_slot(p, VT(TY_I32));
         value.type.unowned = true;
         if (param->name.len) local(p, param->name, value, false);
     }
