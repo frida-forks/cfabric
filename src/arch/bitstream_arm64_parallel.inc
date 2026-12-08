@@ -86,6 +86,7 @@ static void arm_object_worker(ArmObjectShard *shard, uint32_t first, uint32_t en
         shard->cores[i] = (ArmCorePlacement){core->jit_offset, core->body_offset};
     }
     memcpy(shard->labels, s_lbl_off, frontend_labels * sizeof(*s_lbl_off));
+    if (s_reloc_count > MAX_NODES) _exit(1);
     memcpy(shard->relocs, s_relocs, s_reloc_count * sizeof(*s_relocs));
     shard->reloc_count = s_reloc_count;
     shard->call_count = calls;
@@ -112,7 +113,7 @@ static bool arm_join_shards(ArmObjectShard *const *shards, unsigned count, bool 
             strings += shard->string_bytes;
         }
     }
-    if (bytes > cf_jit_capacity() || relocs > MAX_NODES) return false;
+    if (bytes > cf_jit_capacity() || (!g_cf.allow_buffer_growth && relocs > MAX_NODES)) return false;
     for (unsigned w = 0; w < count; w++) {
         const ArmObjectShard *shard = shards[w];
         for (uint32_t i = 0; i < shard->call_count; i++)
@@ -121,6 +122,7 @@ static bool arm_join_shards(ArmObjectShard *const *shards, unsigned count, bool 
 
     cf_fabric_write_enable();
     cf_arm64_emit_start();
+    reserve_relocations(relocs);
     for (unsigned w = 0; w < count; w++) {
         const ArmObjectShard *shard = shards[w];
         uint32_t base = offsets[w];

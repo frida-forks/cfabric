@@ -66,8 +66,10 @@ typedef struct {
     uint8_t kind;
 } ArmReloc;
 
-/* At most one relocatable address per IR node, recorded in code order. */
-static ArmReloc s_relocs[MAX_NODES];
+/* Each batch uses bounded IR, but relocations accumulate for the whole object. */
+static ArmReloc s_static_relocs[MAX_NODES];
+static ArmReloc *s_relocs = s_static_relocs;
+static size_t s_reloc_capacity = MAX_NODES;
 static uint32_t s_reloc_count;
 
 static uint32_t arm64_add_fp_pool(uint64_t val, uint32_t start) {
@@ -240,8 +242,24 @@ static void a_mov64_placeholder(uint32_t rd) {
 
 static void patch_arm_branch(const ArmFixup *fixup, uint32_t target);
 
+static void reserve_relocations(uint32_t required) {
+    if (required <= s_reloc_capacity) return;
+    if (!g_cf.allow_buffer_growth) cf_die(0, "too many ARM64 relocations (use --grow-buffers)");
+    size_t capacity = s_reloc_capacity;
+    while (capacity < required) {
+        if (capacity > SIZE_MAX / 2 / sizeof(*s_relocs)) cf_die(0, "too many ARM64 relocations");
+        capacity *= 2;
+    }
+    bool first_growth = s_relocs == s_static_relocs;
+    ArmReloc *table = realloc(first_growth ? NULL : s_relocs, capacity * sizeof(*table));
+    if (!table) cf_die(0, "cannot grow ARM64 relocation table");
+    if (first_growth) memcpy(table, s_static_relocs, s_reloc_count * sizeof(*table));
+    s_relocs = table;
+    s_reloc_capacity = capacity;
+}
+
 static void a_reloc(uint32_t rd, enum ArmRelocKind kind, uint32_t target) {
-    if (s_reloc_count == MAX_NODES) cf_die(0, "too many ARM64 relocations");
+    reserve_relocations(s_reloc_count + 1);
     s_relocs[s_reloc_count++] = (ArmReloc){s_off, target, (uint8_t)rd, (uint8_t)kind};
 
     /* Reserve the same instruction widths as the linker expressions below.
@@ -3169,6 +3187,9 @@ void cf_arm64_emit_start(void) {
     s_end         = cf_jit_capacity();
     s_fix_cnt     = 0;
     s_fp_pool_cnt = 0;
+    if (s_relocs != s_static_relocs) free(s_relocs);
+    s_relocs = s_static_relocs;
+    s_reloc_capacity = MAX_NODES;
     s_reloc_count = 0;
 
     if (g_cf.cli_flags & CLI_BARE_METAL) {

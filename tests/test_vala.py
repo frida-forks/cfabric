@@ -7171,6 +7171,25 @@ def test_large_object(directory, hosted):
     expect(run(executable), code=42)
 
 
+def test_large_arm64_relocation_space(directory, hosted):
+    if not hosted or platform.machine() not in ("arm64", "aarch64"):
+        return
+    calls = "getpid ();\n" * 460
+    functions = "\n".join(f"public void filler_{i} () {{ {calls} }}" for i in range(150))
+    source = fixture(directory, "many_relocations.vala", functions + """
+        int main () { filler_149 (); return 42; }
+    """)
+    obj = directory / "many_relocations.o"
+    executable = directory / "many_relocations"
+    args = (CFABRIC, "--profile=posix", "-c", "-o", obj, source)
+    env = {**os.environ, "CF_GROW_BUFFERS": "0"}
+    limited = run(*args, env=env)
+    assert limited.returncode == 1 and "too many ARM64 relocations (use --grow-buffers)" in limited.stderr, limited
+    expect(run(CFABRIC, "--grow-buffers", *args[1:]))
+    expect(run("cc", "-o", executable, obj))
+    expect(run(executable), code=42)
+
+
 def test_large_label_space(directory, hosted):
     if not hosted:
         return
@@ -7886,6 +7905,7 @@ def main():
         test_data_views(directory, hosted)
         test_glib_constants(directory)
         test_large_object(directory, hosted)
+        test_large_arm64_relocation_space(directory, hosted)
         test_large_label_space(directory, hosted)
         test_substring(directory, hosted)
         test_string_search(directory, hosted)
