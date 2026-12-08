@@ -115,6 +115,21 @@ static void z80_emit_udiv16(void) {
     z80_ld_r_r(&s_b, Z80_R_L, Z80_R_C);
 }
 
+static void z80_prepare_cmp(uint8_t cc) {
+    bool is_signed = (cc == CC_LT || cc == CC_LE || cc == CC_GT || cc == CC_GE);
+    if (is_signed) {
+        /* Flip sign bits so signed order matches unsigned order. */
+        z80_ld_r_r(&s_b, Z80_R_A, Z80_R_H);
+        z80_xor_n(&s_b, 0x80u);
+        z80_ld_r_r(&s_b, Z80_R_H, Z80_R_A);
+        z80_ld_r_r(&s_b, Z80_R_A, Z80_R_D);
+        z80_xor_n(&s_b, 0x80u);
+        z80_ld_r_r(&s_b, Z80_R_D, Z80_R_A);
+    }
+    z80_or_r(&s_b, Z80_R_A);
+    z80_sbc_hl_rr(&s_b, Z80_RP_DE);
+}
+
 static void z80_emit_core(IPCore *core) {
     core->jit_offset = s_b.off;
     s_fix_cnt = 0;
@@ -218,7 +233,7 @@ static void z80_emit_core(IPCore *core) {
         case OP_LSR_IMM:
         case OP_ASR_IMM: {
             z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in0].next));
-            uint8_t sh = (uint8_t)(n->imm & 0x0fu);
+            uint8_t sh = (uint8_t)(n->aux & 0x1fu);
             for (uint8_t s = 0; s < sh; s++) {
                 if (n->op == OP_SHL_IMM) {
                     z80_add_hl_rr(&s_b, Z80_RP_HL);
@@ -288,12 +303,19 @@ static void z80_emit_core(IPCore *core) {
         case OP_CMP: {
             z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in0].next));
             z80_load_slot_de((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in1].next));
-            z80_or_r(&s_b, Z80_R_A);
-            z80_sbc_hl_rr(&s_b, Z80_RP_DE);
+            z80_prepare_cmp(n->aux);
             z80_ld_rr_nn(&s_b, Z80_RP_HL, 1u);
             if (n->aux == CC_EQ) {
                 z80_jr_cc(&s_b, Z80_CC_Z, 3);
             } else if (n->aux == CC_NE) {
+                z80_jr_cc(&s_b, Z80_CC_NZ, 3);
+            } else if (n->aux == CC_GE) {
+                z80_jr_cc(&s_b, Z80_CC_NC, 3);
+            } else if (n->aux == CC_LE) {
+                z80_jr_cc(&s_b, Z80_CC_C, 5);
+                z80_jr_cc(&s_b, Z80_CC_Z, 3);
+            } else if (n->aux == CC_GT) {
+                z80_jr_cc(&s_b, Z80_CC_C, 2);
                 z80_jr_cc(&s_b, Z80_CC_NZ, 3);
             } else {
                 z80_jr_cc(&s_b, Z80_CC_C, 3);
@@ -372,19 +394,18 @@ static void z80_emit_core(IPCore *core) {
             } else {
                 z80_load_slot_de((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in1].next));
             }
-            z80_or_r(&s_b, Z80_R_A);
-            z80_sbc_hl_rr(&s_b, Z80_RP_DE);
+            z80_prepare_cmp(n->aux);
             if (n->aux == CC_EQ) {
                 z80_jp_cc(&s_b, Z80_CC_Z, 0u);
             } else if (n->aux == CC_NE) {
                 z80_jp_cc(&s_b, Z80_CC_NZ, 0u);
+            } else if (n->aux == CC_GE) {
+                z80_jp_cc(&s_b, Z80_CC_NC, 0u);
             } else if (n->aux == CC_LE) {
-                /* HL <= DE iff HL < DE || HL == DE */
                 z80_jp_cc(&s_b, Z80_CC_C, 0u);
                 z80_add_fixup(s_b.off - 2u, (uint32_t)n->imm, 0u);
                 z80_jp_cc(&s_b, Z80_CC_Z, 0u);
             } else if (n->aux == CC_GT) {
-                /* HL > DE iff !C && !Z */
                 z80_jr_cc(&s_b, Z80_CC_C, 5);
                 z80_jr_cc(&s_b, Z80_CC_Z, 3);
                 z80_jp(&s_b, 0u);

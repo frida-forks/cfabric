@@ -64,7 +64,7 @@ int main(int argc, char **argv) {
 
     PC = 0x0100;
     SP = 0xFFFE;
-    for (int steps = 0; steps < 2000000; steps++) {
+    for (int steps = 0; steps < 20000000; steps++) {
         if (PC == 0x0005) {
             if (C == 0) break;
             if (C == 2) putchar(E);
@@ -117,6 +117,7 @@ int main(int argc, char **argv) {
         if (op == 0xE6) { A &= mem[PC++]; set_sz(A); F &= ~FLAG_C; continue; }
         if ((op & 0xF8) == 0xB0) { A |= r8(op); set_sz(A); F &= ~FLAG_C; continue; }
         if ((op & 0xF8) == 0xA8) { A ^= r8(op); set_sz(A); F &= ~FLAG_C; continue; }
+        if (op == 0xEE) { A ^= mem[PC++]; set_sz(A); F &= ~FLAG_C; continue; }
         if (op == 0x18) { int8_t d = (int8_t)mem[PC++]; PC += d; continue; }
         if ((op & 0xE7) == 0x20) { int8_t d = (int8_t)mem[PC++]; if (cc_ok((op >> 3) & 3)) PC += d; continue; }
         if (op == 0xC3) { PC = rd16(PC); continue; }
