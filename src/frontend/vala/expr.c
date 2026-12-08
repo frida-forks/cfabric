@@ -1523,6 +1523,19 @@ static bool integer_parsing(VParser *p, CfStr prefix, CfStr owner, CfStr name, V
     return true;
 }
 
+static VExpr posix_realpath(VParser *p) {
+    VExpr args[MAX_CALL_ARGS];
+    uint8_t count = arguments(p, args, 0);
+    if (!count || count > 2 || (count == 2 && (args[1].type.base != V_NULL || args[1].argument_mode != V_IN)))
+        cf_die(vala_line(p), "Vala: realpath expects a path and an optional null buffer");
+    const VBinding resolve = {.path = "Posix.realpath", .symbol = "realpath",
+                              .result = {.base = V_STRING, .nullable = true},
+                              .params = {VT(V_STRING), VP(TY_VOID)}, .count = 2,
+                              .flags = V_BIND_OWNED_RESULT};
+    args[1] = vala_value(VP(TY_VOID), vala_int(p, 0));
+    return vala_call_binding(p, &resolve, args, 2);
+}
+
 static VExpr builtin_name(VParser *p, CfStr first) {
     VToken token = p->unit->tokens[p->pos - 1];
     char name[CF_IDENT_SIZE];
@@ -1651,6 +1664,10 @@ static VExpr builtin_name(VParser *p, CfStr first) {
         }
         if (prefix.len && integer_parsing(p, prefix, previous, part, &builtin)) return builtin;
         if (stdio_call(p, name, &builtin)) return builtin;
+        if (g_cf.target_arch == HOST_ARCH && g_cf.target_os == HOST_OS &&
+            (!strcmp(name, "Posix.realpath") || (!strcmp(name, "realpath") &&
+             (vala_posix_profile() || vala_is_imported(p, CF_STR_LIT("Posix"))))))
+            return posix_realpath(p);
         const VBinding *binding = vala_binding(cf_str(name, length), vala_is_imported(p, CF_STR_LIT("Posix")));
         if (!binding) cf_die(vala_line(p), "Vala: unknown function '%s'", name);
         VExpr args[MAX_CALL_ARGS];

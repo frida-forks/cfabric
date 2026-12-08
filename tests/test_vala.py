@@ -1964,6 +1964,22 @@ def test_array_membership(directory, hosted):
     assert "membership requires an array or string on the right" in invalid.stderr
 
 
+def test_posix_realpath(directory, hosted):
+    source = fixture(directory, "posix_realpath.vala", """
+        int main () {
+            string? path = Posix.realpath ("/./");
+            if (path != "/" || Posix.realpath ("/", null) != "/") return 1;
+            return Posix.realpath ("") == null ? 42 : 2;
+        }
+    """)
+    for profile in ("gobject", "posix"):
+        expect(run(CFABRIC, f"--profile={profile}", "--pkg", "posix", source), code=42)
+    if hosted:
+        executable = directory / "posix_realpath"
+        expect(run(CFABRIC, "--pkg", "posix", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_posix_stat(directory, hosted):
     source = fixture(directory, "posix_stat.vala", """
         int main (string[] args) {
@@ -5779,6 +5795,7 @@ def main():
         test_source_semantics(directory, hosted)
         test_regex_literals(directory, hosted)
         test_array_membership(directory, hosted)
+        test_posix_realpath(directory, hosted)
         test_posix_stat(directory, hosted)
         test_native_string_constants(directory, hosted)
         test_native_enum_constants(directory, hosted)
