@@ -179,7 +179,13 @@ static void z80_emit_core(IPCore *core) {
             z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in0].next));
             z80_store_hl_slot(core->slots[n->imm].spill_idx);
             break;
+        case OP_UXTB:
+            z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in0].next));
+            z80_ld_r_n(&s_b, Z80_R_H, 0u);
+            z80_store_hl_slot(dst_slot);
+            break;
         case OP_COPY:
+        case OP_SXTW:
             z80_load_slot_hl((uint16_t)(core->num_extra_flops + g_cf.nodes[n->in0].next));
             z80_store_hl_slot(dst_slot);
             break;

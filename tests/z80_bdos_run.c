@@ -75,7 +75,7 @@ int main(int argc, char **argv) {
         PC = 0x0100;
         SP = 0xFFFE;
     }
-    for (int steps = 0; steps < 20000000; steps++) {
+    for (int steps = 0; steps < 500000000; steps++) {
         if (PC == 0x0005) {
             if (C == 0) break;
             if (C == 2) putchar(E);
