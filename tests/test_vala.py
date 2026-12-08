@@ -6465,7 +6465,15 @@ def test_native_property_binding(directory, hosted):
 
 def test_borrowed_property_getters(directory, hosted):
     source = fixture(directory, "borrowed_property_getters.vala", """
+        class Settings : Object { public string label = "nested"; }
         class Holder : Object {
+            private Settings settings = new Settings ();
+            public Settings selection { get; private set; default = new Settings (); }
+            public string selected { get { return selection.label; } }
+            private string? fallback;
+            public string conditional { get { return label.length > 0 ? label : "empty"; } }
+            public string coalesced { get { return fallback ?? label; } }
+            public string nested { get { return settings.label; } }
             public Object child { get; set; }
             private string[] paths = {"track"};
             public string? path { get { return paths[0]; } }
@@ -6479,7 +6487,9 @@ def test_borrowed_property_getters(directory, hosted):
             unowned Object? borrowed = holder.forwarded;
             unowned string name = holder.name;
             WeakRef weak = WeakRef (borrowed);
-            if (borrowed != holder.child || name != "known" || holder.path != "track") return 1;
+            if (borrowed != holder.child || name != "known" || holder.path != "track" ||
+                holder.nested != "nested" || holder.selected != "nested" ||
+                holder.conditional != "known" || holder.coalesced != "known") return 1;
             {
                 Value stored = Value (typeof (Object));
                 holder.get_property ("forwarded", ref stored);

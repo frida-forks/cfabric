@@ -251,6 +251,7 @@ VExpr vala_rvalue(VParser *p, VExpr value) {
         receiver.base_receiver = value.base_receiver;
         receiver.class_receiver = getter->class_method;
         VExpr result = vala_call_function(p, getter, receiver, NULL, 0);
+        result.persistent_field |= value.persistent_field && !result.owned_reference;
         if (acquire) vala_class_unref(p, receiver);
         return result;
     }
@@ -470,7 +471,11 @@ VExpr vala_member(VParser *p, const VField *field, uint16_t receiver) {
         (field->getter && p->unit->functions[field->getter - 1].virtual_slot) ||
         (field->setter && p->unit->functions[field->setter - 1].virtual_slot);
     VExpr value = dispatch ? vala_value(field->type, receiver) : vala_field_storage(p, field, receiver);
-    if (dispatch) value.place = V_PROPERTY;
+    if (dispatch) {
+        value.place = V_PROPERTY;
+        value.persistent_field = field->getter && p->unit->functions[field->getter - 1].automatic_accessor &&
+            (field->static_member || (receiver != V_NONE && receiver == p->self));
+    }
     value.property = true;
     value.getter = field->getter;
     value.setter = field->setter;

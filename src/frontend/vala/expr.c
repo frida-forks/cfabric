@@ -1275,6 +1275,7 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
     if (!field->property && !vala_can_access(p, field->record, field->private, field->protected))
         cf_die(vala_line(p), "Vala: field '%.*s' is inaccessible", CF_STR_FMT(name));
     VExpr value = vala_member(p, field, vala_rvalue(p, receiver).wire);
+    value.persistent_field |= receiver.persistent_field && !receiver.type.unowned && !receiver.owned_reference;
     value.base_receiver = receiver.base_receiver;
     if (receiver.owned_reference) {
         if (vala_is_struct(p, value.type) && !vala_is_struct(p, type))
@@ -2693,6 +2694,13 @@ static void assign_conditional_arm(VParser *p, VExpr slot, VType type, bool aggr
     vala_assign(p, slot, arm, true);
 }
 
+static void merge_string_lifetime(VExpr *result, VExpr left, VExpr right) {
+    if (!vala_types_equal(result->type, VT(V_STRING))) return;
+    result->managed_string = left.managed_string || right.managed_string;
+    result->persistent_field = (!left.managed_string || left.persistent_field) &&
+                               (!right.managed_string || right.persistent_field);
+}
+
 static VExpr conditional(VParser *p, VExpr condition) {
     vala_require_runtime(p);
     uint32_t otherwise = cf_new_label(vala_line(p)), use_yes = cf_new_label(vala_line(p));
@@ -2733,7 +2741,7 @@ static VExpr conditional(VParser *p, VExpr condition) {
     value.temporary_record = aggregate;
     value.owned_reference = aggregate || owns_string || slot.managed_array || vala_owns_class(p, type) ||
                             vala_owns_value_box(type) || (delegate && !type.unowned);
-    value.managed_string = string_result && (yes.managed_string || no.managed_string);
+    merge_string_lifetime(&value, yes, no);
     return value;
 }
 
@@ -2760,6 +2768,7 @@ static VExpr coalesce(VParser *p, VExpr left) {
     result = vala_rvalue(p, result);
     result.owned_reference = string || vala_owns_class(p, type) || vala_owns_value_box(type) ||
                              (delegate && !type.unowned);
+    merge_string_lifetime(&result, left, right);
     return result;
 }
 
