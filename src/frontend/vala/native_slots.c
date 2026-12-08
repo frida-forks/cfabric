@@ -1,4 +1,5 @@
 #include "vala.h"
+#include "cli.h"
 #include "pkgconfig/pkgconfig.h"
 #include "util.h"
 
@@ -9,6 +10,15 @@
 #include <unistd.h>
 
 extern char **environ;
+
+typedef struct {
+    const char *header;
+    char name[CF_IDENT_SIZE];
+    uint16_t external;
+} VHeaderBridge;
+
+static VHeaderBridge *header_bridges;
+static size_t header_bridge_count, header_bridge_capacity;
 
 static const unsigned char marker[] = {
     0x43, 0x46, 0x56, 0x41, 0x4c, 0x41, 0x9b, 0xf2,
@@ -94,13 +104,14 @@ static bool write_slots(FILE *file, void *data) {
     return fputs("\n};\n", file) != EOF;
 }
 
-static bool compile_probe(const char *source, const char *object) {
+static bool compile_native_c(const char *source, const char *object, bool bridge) {
     size_t count;
     char *const *flags = cf_pkg_config_cflags(g_cf.packages, &count);
-    char **args = calloc(count + 2 * g_cf.inc_dir_count + 9, sizeof(*args));
+    char **args = calloc(count + 2 * g_cf.inc_dir_count + g_cf.cli_def_count + 10, sizeof(*args));
     if (!args) return false;
     size_t n = 0;
     args[n++] = "cc";
+    if (bridge) args[n++] = "-O2";
     args[n++] = "-x";
     args[n++] = "c";
     args[n++] = "-c";
@@ -112,10 +123,98 @@ static bool compile_probe(const char *source, const char *object) {
         args[n++] = "-I";
         args[n++] = g_cf.inc_dirs[i];
     }
+    char defines[sizeof(g_cf.cli_defs_name) / sizeof(*g_cf.cli_defs_name)]
+                [sizeof(*g_cf.cli_defs_name) + sizeof(*g_cf.cli_defs_val) + 4];
+    if (bridge) for (uint32_t i = 0; i < g_cf.cli_def_count; i++) {
+        snprintf(defines[i], sizeof(defines[i]), "-D%s=%s", g_cf.cli_defs_name[i], g_cf.cli_defs_val[i]);
+        args[n++] = defines[i];
+    }
     pid_t pid;
     int status = posix_spawnp(&pid, args[0], NULL, NULL, args, environ);
     free(args);
     return status == 0 && cf_wait_child(pid);
+}
+
+void vala_reset_header_bridges(void) {
+    header_bridge_count = 0;
+}
+
+bool vala_has_header_bridges(void) {
+    return header_bridge_count != 0;
+}
+
+static const char *bridge_type(CType type) {
+    static const char *const scalar[] = {
+        [TY_VOID] = "void", [TY_BOOL] = "uint8_t", [TY_I8] = "int8_t", [TY_U8] = "uint8_t",
+        [TY_I16] = "int16_t", [TY_U16] = "uint16_t", [TY_I32] = "int32_t", [TY_U32] = "uint32_t",
+        [TY_I64] = "int64_t", [TY_U64] = "uint64_t", [TY_F32] = "float", [TY_F64] = "double",
+    };
+    if (ty_is_ptr_or_arr(type)) return "void *";
+    return type.base < sizeof(scalar) / sizeof(*scalar) ? scalar[type.base] : NULL;
+}
+
+int vala_header_extern(VParser *p, const char *name, CfStr header, CType result, const CType *types,
+                       uint8_t count, bool variadic) {
+    const char *requested = NULL;
+    for (unsigned i = 0; i < vala_cli.c_header_count; i++) {
+        if (cf_str_eq(header, cf_str_cstr(vala_cli.c_headers[i]))) {
+            requested = vala_cli.c_headers[i];
+            break;
+        }
+    }
+    if (!requested) return vala_extern(p, name, result, types, count, variadic);
+    if (!identifier(cf_str_cstr(name)) || variadic || !bridge_type(result))
+        cf_die(vala_line(p), "Vala: unsupported native header signature for '%s'", name);
+    for (uint8_t i = 0; i < count; i++) {
+        if (!bridge_type(types[i]))
+            cf_die(vala_line(p), "Vala: unsupported native header argument for '%s'", name);
+    }
+    char symbol[CF_IDENT_SIZE];
+    int length = snprintf(symbol, sizeof(symbol), "__cf_vala_h_%08x_%s", cf_str_hash(header), name);
+    if (length < 0 || (size_t)length >= sizeof(symbol))
+        cf_die(vala_line(p), "Vala: native header symbol is too long");
+    int id = vala_extern(p, symbol, result, types, count, false);
+    for (size_t i = 0; i < header_bridge_count; i++)
+        if (header_bridges[i].external == id) return id;
+    header_bridges = vala_grow(header_bridges, &header_bridge_capacity,
+                               sizeof(*header_bridges), header_bridge_count + 1);
+    VHeaderBridge *bridge = &header_bridges[header_bridge_count++];
+    bridge->header = requested;
+    strcpy(bridge->name, name);
+    bridge->external = id;
+    return id;
+}
+
+bool vala_compile_header_bridges(const char *source, const char *object) {
+    FILE *file = fopen(source, "w");
+    if (!file) return false;
+    bool ok = fputs("#include <stdint.h>\n", file) != EOF;
+    for (unsigned i = 0; ok && i < vala_cli.c_header_count; i++) {
+        const char *header = vala_cli.c_headers[i];
+        for (size_t j = 0; j < header_bridge_count; j++) {
+            if (strcmp(header, header_bridges[j].header)) continue;
+            ok = headers(file, cf_str_cstr(header));
+            break;
+        }
+    }
+    for (size_t i = 0; ok && i < header_bridge_count; i++) {
+        const VHeaderBridge *bridge = &header_bridges[i];
+        const ExternFn *external = &g_cf.externs[bridge->external];
+        const char *result = bridge_type(external->ret_type);
+        fprintf(file, "\n__attribute__((weak, visibility(\"hidden\")))\n%s %s(",
+                result, external->name);
+        if (!external->num_params) fputs("void", file);
+        for (uint8_t j = 0; j < external->num_params; j++)
+            fprintf(file, "%s%s a%u", j ? ", " : "", bridge_type(g_cf.param_types[external->param_offset + j]), j);
+        fputs(") {\n    ", file);
+        if (external->ret_type.base != TY_VOID || external->ret_type.ptr_depth)
+            fprintf(file, "return (%s)", result);
+        fprintf(file, "%s(", bridge->name);
+        for (uint8_t j = 0; j < external->num_params; j++) fprintf(file, "%sa%u", j ? ", " : "", j);
+        ok = fputs(");\n}\n", file) != EOF && !ferror(file);
+    }
+    if (fclose(file) != 0) ok = false;
+    return ok && compile_native_c(source, object, true);
 }
 
 static bool find_probe_array(FILE *file) {
@@ -165,7 +264,7 @@ static bool run_probe(void *data, bool (*write)(FILE *, void *), bool (*read)(FI
         ok = write(file, data);
         if (fclose(file)) ok = false;
     }
-    if (ok) ok = compile_probe(source, object);
+    if (ok) ok = compile_native_c(source, object, false);
     if (ok) {
         file = fopen(object, "rb");
         ok = file && find_probe_array(file) && read(file, data);

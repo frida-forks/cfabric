@@ -11,7 +11,8 @@ void vala_cli_help_topic(void) {
 }
 
 bool vala_cli_option_has_arg(const char *arg) {
-    if (!strcmp(arg, "-H") || !strcmp(arg, "--profile") || !strcmp(arg, "--vapidir")) return true;
+    if (!strcmp(arg, "-H") || !strcmp(arg, "--profile") || !strcmp(arg, "--vapidir") ||
+        !strcmp(arg, "--vala-c-header")) return true;
     for (unsigned i = 0; i < sizeof(export_flags) / sizeof(*export_flags); i++)
         if (!strcmp(arg, export_flags[i])) return true;
     return false;
@@ -36,6 +37,7 @@ CfFrontendOption vala_cli_option(int argc, char **argv, int *index) {
             "CFabric Vala options\n"
             "  --profile=gobject|posix|libc  Select the runtime (default: gobject)\n"
             "  --vapidir <dir>               Search a directory for Vala bindings\n"
+            "  --vala-c-header <name>       Bridge source externs from a C header in hosted builds\n"
             "  --checked-views               Verify local array views and calls\n"
             "  -H, --header <path>           Emit a public C header with -shared\n"
             "  --vapi <path>                 Emit a public Vala binding with -shared\n"
@@ -60,6 +62,14 @@ CfFrontendOption vala_cli_option(int argc, char **argv, int *index) {
         if (vala_cli.vapidir_count == sizeof(vala_cli.vapidir) / sizeof(*vala_cli.vapidir))
             cf_die(0, "too many Vala binding directories");
         vala_cli.vapidir[vala_cli.vapidir_count++] = dir;
+        return CF_FRONTEND_HANDLED;
+    }
+    if (value_option(arg, "--vala-c-header")) {
+        const char *header = option_value("--vala-c-header", argc, argv, index);
+        if (!*header || *header == '-') cf_die(0, "--vala-c-header requires a header name");
+        if (vala_cli.c_header_count == sizeof(vala_cli.c_headers) / sizeof(*vala_cli.c_headers))
+            cf_die(0, "too many Vala C headers");
+        vala_cli.c_headers[vala_cli.c_header_count++] = header;
         return CF_FRONTEND_HANDLED;
     }
     for (unsigned i = 0; i < sizeof(export_flags) / sizeof(*export_flags); i++) {

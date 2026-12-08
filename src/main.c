@@ -521,6 +521,34 @@ static int write_par_runtime_c(const char *path, int max_threads) {
     return 0;
 }
 
+#if CF_FRONTEND_VALA
+static int merge_vala_header_bridges(const char *path) {
+    char directory[PATH_MAX];
+    stage_output(path, directory);
+    char source[PATH_MAX + sizeof("/headers.c")], bridge[PATH_MAX + sizeof("/headers.o")];
+    char output[PATH_MAX + sizeof("/merged.o")];
+    snprintf(source, sizeof(source), "%s/headers.c", directory);
+    snprintf(bridge, sizeof(bridge), "%s/headers.o", directory);
+    snprintf(output, sizeof(output), "%s/merged.o", directory);
+    int result = 1;
+    if (vala_compile_header_bridges(source, bridge)) {
+        char *args[] = {"cc", "-nostdlib",
+#ifndef __APPLE__
+                        "-no-pie",
+#endif
+                        "-Wl,-r", (char *)path, bridge, "-o", output, NULL};
+        result = publish_output(run_cc(args, "merge Vala C header bridges"), output, path);
+    } else {
+        fprintf(stderr, "cfabric: cannot compile Vala C header bridges\n");
+    }
+    unlink(source);
+    unlink(bridge);
+    unlink(output);
+    rmdir(directory);
+    return result;
+}
+#endif
+
 static int write_hosted_object(const char *path) {
     FILE *out = fopen(path, "wb");
     if (!out) {
@@ -543,6 +571,9 @@ static int write_hosted_object(const char *path) {
     }
     if (fclose(out) != 0) ok = false;
     if (!ok) fprintf(stderr, "cfabric: cannot write temporary object\n");
+#if CF_FRONTEND_VALA
+    if (ok && vala_has_header_bridges()) return merge_vala_header_bridges(path);
+#endif
     return ok ? 0 : 1;
 }
 
@@ -1512,6 +1543,13 @@ int main(int argc, char **argv) {
         out_path = "a.exe";
     if (out_path && !link_mode && !special_output && !(g_cf.cli_flags & CLI_HOSTED_OBJ))
         g_cf.cli_flags |= CLI_HOSTED_EXE;
+#if CF_FRONTEND_VALA
+    if (vala_cli.c_header_count && (!(g_cf.cli_flags & CLI_HOSTED) || g_cf.target_arch != ARCH_ARM64 ||
+                                    HOST_ARCH != ARCH_ARM64 || g_cf.target_os != HOST_OS ||
+                                    g_os_sel == OS_SEL_IOS || g_os_sel == OS_SEL_FREEBSD ||
+                                    g_os_sel == OS_SEL_NETBSD || g_os_sel == OS_SEL_OPENBSD))
+        cf_die(0, "--vala-c-header requires native ARM64 -c or executable output");
+#endif
     if ((g_cf.cli_flags & CLI_PIC) && !(g_cf.cli_flags & CLI_HOSTED)) cf_die(0, "-fPIC requires -c or executable output");
     bool object = (g_cf.cli_flags & CLI_HOSTED_OBJ) != 0;
     const char *hosted_mode = object ? "-c" : "--exe";

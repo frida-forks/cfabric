@@ -2475,6 +2475,30 @@ def test_native_consuming_calls(directory, hosted):
     expect(run(executable), code=42)
 
 
+def test_native_c_header_bridge(directory, hosted):
+    if not hosted or platform.machine() not in ("arm64", "aarch64"):
+        return
+    fixture(directory, "native_inline.h", """
+        static inline int inline_scale(int value) { return value * SCALE; }
+        #define inline_offset(value) ((value) + 2)
+    """)
+    source = fixture(directory, "native_inline.vala", """
+        [CCode (cname = "inline_scale", cheader_filename = "native_inline.h")]
+        extern int scale (int value);
+        [CCode (cname = "inline_offset", cheader_filename = "native_inline.h")]
+        extern int offset (int value);
+        int main () { return offset (scale (20)); }
+    """)
+    args = (CFABRIC, "--profile=posix", "--vala-c-header=native_inline.h", "-I", directory, "-DSCALE=2")
+    obj = directory / "native_inline.o"
+    executable = directory / "native_inline"
+    expect(run(*args, "-c", "-o", obj, source))
+    expect(run("cc", "-o", executable, obj))
+    expect(run(executable), code=42)
+    expect(run(*args, "-o", executable, source))
+    expect(run(executable), code=42)
+
+
 def test_explicit_c_namespace_prefix(directory, hosted):
     source = fixture(directory, "explicit_c_namespace_prefix.vala", """
         [CCode (lower_case_cprefix = "ll")]
@@ -7844,6 +7868,7 @@ def main():
         test_emit_signal_by_name(directory, hosted)
         test_glib_log_macros(directory, hosted)
         test_explicit_c_namespace_prefix(directory, hosted)
+        test_native_c_header_bridge(directory, hosted)
         test_native_namespace_prefixes(directory, hosted)
         test_glib_string_comparison(directory, hosted)
         test_glib_string_hash(directory, hosted)

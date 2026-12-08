@@ -971,8 +971,12 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         if (fn->async) vala_define_async(p, fn, types, positions, abi_count, symbol, attr.finish_name);
         else {
             vala_native_parameter_order(fn, types, positions, abi_count);
-            fn->core = attr.no_wrapper ? V_NONE :
-                (uint16_t)vala_extern(p, symbol, vala_abi_type(abi_result), types, abi_count, fn->variadic);
+            CfStr header = attr.c_header.len ? attr.c_header : p->native_header;
+            if (attr.no_wrapper) fn->core = V_NONE;
+            else if (!p->binding_source && vala_cli.c_header_count)
+                fn->core = vala_header_extern(p, symbol, header, vala_abi_type(abi_result), types,
+                                              abi_count, fn->variadic);
+            else fn->core = vala_extern(p, symbol, vala_abi_type(abi_result), types, abi_count, fn->variadic);
         }
         vala_expect(p, ';', "';' after extern declaration");
         return;
@@ -4496,6 +4500,7 @@ void vala_clear_inputs(void) {
 
 static void compile_sources(const char *source, const char *path, const char *const *paths, int count) {
     vala_clear_inputs();
+    vala_reset_header_bridges();
     int64_t start = cf_now_ns();
     cf_reset_ir();
     g_cf.str_used = 0;

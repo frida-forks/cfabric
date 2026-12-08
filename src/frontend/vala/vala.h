@@ -723,6 +723,9 @@ VExpr vala_destroy_notify(VParser *p, VType type);
 VExpr vala_native_property(VParser *p, const VFunction *function, VExpr receiver, VExpr *args);
 int vala_extern(VParser *p, const char *name, CType result, const CType *types,
                 uint8_t count, bool variadic);
+void vala_reset_header_bridges(void);
+int vala_header_extern(VParser *p, const char *name, CfStr header, CType result, const CType *types,
+                       uint8_t count, bool variadic);
 const VBinding *vala_binding(CfStr path, bool posix);
 bool vala_posix_constant(CfStr name, int64_t *value);
 const char *vala_native_struct_name(CfStr space, CfStr name);
