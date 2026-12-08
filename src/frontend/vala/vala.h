@@ -632,8 +632,9 @@ void vala_prepare_gtypes(VParser *p);
 void vala_emit_public_api(VParser *p);
 void vala_emit_gtypes(VParser *p);
 void vala_notify_property(VParser *p, const VFunction *setter);
-void vala_define_async(VParser *p, VFunction *fn, const CType *types, uint8_t abi_count,
-                       const char *symbol, CfStr finish_name);
+void vala_native_parameter_order(VFunction *fn, CType *types, const double *positions, uint8_t count);
+void vala_define_async(VParser *p, VFunction *fn, const CType *types, const double *positions,
+                       uint8_t abi_count, const char *symbol, CfStr finish_name);
 void vala_async_enter(VParser *p, VAsyncState *state);
 void vala_async_leave(VParser *p);
 void vala_preserve_async_values(VParser *p);

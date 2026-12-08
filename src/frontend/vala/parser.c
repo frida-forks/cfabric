@@ -597,7 +597,7 @@ static void set_core_name(VParser *p, IPCore *core, VFunction *fn) {
         cf_die(vala_line(p), "Vala: mangled function name too long");
 }
 
-static void native_parameter_order(VFunction *fn, CType *types, const double *positions, uint8_t count) {
+void vala_native_parameter_order(VFunction *fn, CType *types, const double *positions, uint8_t count) {
     CType original[MAX_CALL_ARGS];
     memcpy(original, types, count * sizeof(*types));
     fn->abi_count = count;
@@ -909,9 +909,9 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         char symbol[CF_IDENT_SIZE];
         vala_symbol(p, symbol, attr.cname);
         VType abi_result = fn->modifies_receiver ? VP(TY_VOID) : result;
-        if (fn->async) vala_define_async(p, fn, types, abi_count, symbol, attr.finish_name);
+        if (fn->async) vala_define_async(p, fn, types, positions, abi_count, symbol, attr.finish_name);
         else {
-            native_parameter_order(fn, types, positions, abi_count);
+            vala_native_parameter_order(fn, types, positions, abi_count);
             fn->core = (uint16_t)vala_extern(p, symbol, vala_abi_type(abi_result), types, abi_count, fn->variadic);
         }
         vala_expect(p, ';', "';' after extern declaration");
@@ -959,7 +959,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                 types[1] = swap;
             }
         }
-        vala_define_async(p, fn, types, abi_count, g_cf.cores[fn->core].name, attr.finish_name);
+        vala_define_async(p, fn, types, NULL, abi_count, g_cf.cores[fn->core].name, attr.finish_name);
     }
     if (fn->abstract) {
         vala_expect(p, ';', "';' after abstract method");
@@ -1904,7 +1904,7 @@ static void declare_main_block(VParser *p, uint32_t end) {
                       .async = async, .main_block = true};
     if (async) {
         fn->core = vala_native_core(p, "async_main", 0);
-        vala_define_async(p, fn, NULL, 0, g_cf.cores[fn->core].name, (CfStr){0});
+        vala_define_async(p, fn, NULL, NULL, 0, g_cf.cores[fn->core].name, (CfStr){0});
     }
 }
 

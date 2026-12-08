@@ -160,9 +160,11 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
                     if (tokens[i].kind == '<' &&
                         (index->posix || !vala_word(tokens[i - 1], CF_STR_LIT("Func"))))
                         unsupported = true;
-                    if (async && ((tokens[i].kind == '[' && tokens[i + 1].kind == ']') ||
-                                  vala_word(tokens[i], CF_STR_LIT("ref"))))
-                        unsupported = true;
+                    if (async && vala_word(tokens[i], CF_STR_LIT("ref"))) unsupported = true;
+                    if (async && vala_word(tokens[i], CF_STR_LIT("out"))) {
+                        for (uint32_t j = i + 1; j < close && tokens[j].kind != ','; j++)
+                            if (vala_array_rank(tokens + j)) unsupported = true;
+                    }
                     if (i + 2 < close && vala_word(tokens[i], CF_STR_LIT("array_length_type")) &&
                         tokens[i + 1].kind == '=') {
                         uint8_t length = vala_native_array_length_base(tokens[i + 2].text);

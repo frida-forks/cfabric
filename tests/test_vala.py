@@ -2648,6 +2648,31 @@ def test_async(directory, hosted):
         executable = directory / "native_async_outputs"
         expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, native_outputs))
         expect(run(executable), code=42)
+    native_buffers = fixture(directory, "native_async_buffers.vala", """
+        uint8[] payload () { return {97, 206, 187, 98}; }
+        async int main () {
+            try {
+                GLib.FileIOStream stream;
+                var file = GLib.File.new_tmp ("cfabric-native-async-XXXXXX", out stream);
+                GLib.FileUtils.unlink (file.get_path ());
+                size_t written;
+                if (!(yield stream.output_stream.write_all_async (payload (), 0, null, out written)))
+                    return 1;
+                if (written != 4) return 2;
+                stream.seek (0, GLib.SeekType.SET);
+                uint8[] read = new uint8[4];
+                size_t received;
+                if (!(yield stream.input_stream.read_all_async (read, 0, null, out received)))
+                    return 3;
+                return received == 4 && read[1] == 206 && read[3] == 98 ? 42 : 4;
+            } catch (GLib.Error error) { return 5; }
+        }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", native_buffers), code=42)
+    if hosted:
+        executable = directory / "native_async_buffers"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, native_buffers))
+        expect(run(executable), code=42)
     async_finally = fixture(directory, "async_finally.vala", """
         private int cleaned;
         async int deferred () {
