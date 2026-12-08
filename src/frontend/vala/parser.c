@@ -1356,6 +1356,7 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
         if (!record->is_class) cf_die(vala_line(p), "Vala: a property requires a class");
         if (native_property) define_native_property(p, record, &field);
         else define_property(p, record, &field, mods);
+        field.no_notify = attr.no_notify;
     } else {
         if ((record->interface && !is_static) || (mods & (MOD_ABSTRACT | MOD_OVERRIDE | MOD_VIRTUAL)))
             cf_die(vala_line(p), "Vala: expected a property declaration");

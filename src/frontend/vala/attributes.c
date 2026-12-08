@@ -112,6 +112,8 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
         else if (cf_str_eq(scope, CF_STR_LIT("notified"))) attr->scope = V_CALLBACK_NOTIFIED;
         else cf_die(vala_line(p), "Vala: unsupported callback scope '%.*s'", CF_STR_FMT(scope));
         attr->scope_set = true;
+    } else if (cf_str_eq(key, CF_STR_LIT("notify"))) {
+        attr->no_notify = !boolean(p);
     } else if (cf_str_eq(key, CF_STR_LIT("returns_floating_reference"))) {
         attr->floating_result = boolean(p);
     } else if (cf_str_eq(key, CF_STR_LIT("array_length_type"))) {

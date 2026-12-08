@@ -1217,7 +1217,7 @@ static void emit_property_bridge(VParser *p, const VRecord *record, bool setter)
 void vala_notify_property(VParser *p, const VFunction *setter) {
     const VFunction *origin = vala_dispatch_origin(p, setter);
     const VField *field = &p->unit->fields[origin->accessor_field];
-    if (!field->gproperty) return;
+    if (!field->gproperty || field->no_notify) return;
     native(p, "g_object_notify", VT(TY_VOID), (VExpr[]){pointer(p->self), property_name(p, field->name)}, 2);
 }
 

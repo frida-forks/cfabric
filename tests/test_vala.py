@@ -4368,6 +4368,8 @@ def test_native_notify(directory, hosted):
         class NotifySource : GLib.Object {
             public int observed_value { get; set; }
             public int other { get; set; }
+            [CCode (notify = false)]
+            public int silent { get; set; }
         }
         int main () {
             var source = new NotifySource ();
@@ -4386,6 +4388,8 @@ def test_native_notify(directory, hosted):
             source.observed_value = 31;
             source.other = 1;
             source.notify_property ("observed-value");
+            source.notify["silent"].connect (() => { emissions += 100; });
+            source.silent = 1;
             return observed != null && observed.get_name () == "observed-value" ?
                    source.observed_value + emissions - 1 : 1;
         }

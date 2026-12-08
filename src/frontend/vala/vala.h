@@ -81,7 +81,7 @@ typedef struct {
     uint16_t getter, setter, record, gproperty;
     bool private, protected, managed_string, private_storage;
     bool property, readable, writable, storage, locked, static_member, construct, construct_only;
-    bool class_member;
+    bool class_member, no_notify;
 } VField;
 
 typedef struct {
@@ -233,7 +233,7 @@ typedef struct {
     int32_t sentinel_value;
     bool error_pos_set;
     bool signal_detailed, signal_action, signal_no_recurse, signal_no_hooks;
-    bool no_type_id;
+    bool no_type_id, no_notify;
     uint8_t signal_run;
 } VAttributes;
 
