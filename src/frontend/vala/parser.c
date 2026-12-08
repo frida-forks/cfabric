@@ -2961,8 +2961,9 @@ static VExpr foreach_storage(VParser *p, VType type) {
 
 static void foreach_item(VParser *p, CfStr name, VType type, VExpr source, uint32_t next, uint32_t end) {
     if (vala_types_equal(type, VT(TY_VOID))) {
+        bool unowned = type.unowned;
         type = source.type;
-        type.unowned = false;
+        type.unowned = unowned;
     }
     uint16_t locals = p->local_count;
     VExpr item;
@@ -3146,7 +3147,10 @@ static void foreach_indexed(VParser *p, VExpr iterable, const VField *size, cons
 static void foreach_statement(VParser *p) {
     vala_expect(p, '(', "'(' after foreach");
     VType type = VT(TY_VOID);
+    uint32_t type_position = p->pos;
+    type.unowned = vala_take_word(p, CF_STR_LIT("unowned"));
     if (!vala_take_word(p, CF_STR_LIT("var"))) {
+        p->pos = type_position;
         type = vala_type(p, true);
         if (vala_types_equal(type, VT(TY_VOID))) cf_die(vala_line(p), "Vala: foreach item cannot have type void");
     }

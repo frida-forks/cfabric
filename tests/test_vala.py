@@ -2082,6 +2082,30 @@ def test_hash_collection_foreach(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_unowned_foreach(directory, hosted):
+    source = fixture(directory, "unowned_foreach.vala", """
+        int main () {
+            var items = new GenericArray<Object> ();
+            Object? value = new Object ();
+            WeakRef weak = WeakRef (value);
+            items.add (value);
+            value = null;
+            foreach (unowned var item in items) {
+                items.remove (item);
+                return weak.get () == null ? 42 : 1;
+            }
+            return 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "unowned_foreach"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_boxed_hash_keys(directory, hosted):
     source = fixture(directory, "boxed_hash_keys.vala", """
         int main () {
@@ -7039,6 +7063,7 @@ def main():
         test_native_callbacks(directory, hosted)
         test_managed_aggregates(directory, hosted)
         test_foreach_protocol(directory, hosted)
+        test_unowned_foreach(directory, hosted)
         test_enum_gtypes(directory, hosted)
         test_signal_results(directory, hosted)
         test_named_signal_handlers(directory, hosted)
