@@ -505,6 +505,55 @@ def test_macho_generated_c(td):
     return True
 
 
+def test_macho_tls_extern(td):
+    if sys.platform != "darwin" or os.uname().machine != "arm64":
+        return True
+
+    sources = {
+        "tls_definition.c": "thread_local int slot = 6;\n",
+        "tls_access.c": "int step(void) { extern _Thread_local int slot; return ++slot; }\n",
+        "tls_main.c": """
+            #include <pthread.h>
+            int step(void);
+            static void *worker(void *unused) {
+                (void)unused;
+                return step() == 7 ? 0 : (void *)1;
+            }
+            int main(void) {
+                pthread_t thread;
+                void *result;
+                return step() != 7 || pthread_create(&thread, 0, worker, 0) ||
+                    pthread_join(thread, &result) || result || step() != 8;
+            }
+        """,
+    }
+    for path, body in sources.items():
+        with open(os.path.join(td, path), "w") as f:
+            f.write(body)
+    for mode in ("-O0", "-O2"):
+        for cmd in (
+            [CF, "-std=c23", mode, "-c", "-o", "tls_definition.o", "tls_definition.c"],
+            [CF, mode, "-c", "-o", "tls_access.o", "tls_access.c"],
+            ["cc", "tls_main.c", "tls_definition.o", "tls_access.o", "-pthread", "-o", "tls_test"],
+            ["./tls_test"],
+        ):
+            result = run(cmd, cwd=td)
+            if result.returncode:
+                print(f"  [FAIL] cross-object TLS {mode} {cmd}: {result.returncode} {result.stderr}")
+                return False
+    print("  [PASS] cross-object TLS is isolated per pthread at -O0 and -O2")
+
+    for source in ("tls_definition.c", "tls_access.c"):
+        output = "tls_elf.o"
+        result = run([CF, "--os=linux", "-std=c23", "-c", "-o", output, source], cwd=td)
+        if (result.returncode == 0 or "ELF output does not support thread-local storage" not in result.stderr or
+                os.path.exists(os.path.join(td, output))):
+            print(f"  [FAIL] ELF TLS rejection for {source}: {result.returncode} {result.stderr}")
+            return False
+    print("  [PASS] ELF output rejects both defined and imported TLS")
+    return True
+
+
 def test_pipelined_object(td):
     if sys.platform not in ("darwin", "linux") or os.uname().machine not in ("arm64", "aarch64"):
         return True
@@ -1114,6 +1163,8 @@ def main():
         if not test_macho_sdk_aliases(td):
             fails += 1
         if not test_macho_generated_c(td):
+            fails += 1
+        if not test_macho_tls_extern(td):
             fails += 1
         if not test_pipelined_object(td):
             fails += 1

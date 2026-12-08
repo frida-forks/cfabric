@@ -89,14 +89,12 @@ ownership needs a frontend that preserves Rust types, places, and lifetime
 information through checked IR construction ([SAF-021](#saf-021)).
 [Frontend support matrix](../M10_RELEASE_READINESS.md#2-supported-language-matrix)
 
-The netlist uses 16-byte nodes and 16-bit wire indices. It already carries
-atomic load, store, read-modify-write, compare-exchange, and fence operations.
-The C frontend supports atomic objects and builtins on ARM64 and a narrower
-builtin path on Metal. A fetch-add smoke probe emitted `ATOMIC_ADD` on ARM64
-and was rejected on x64.
+The netlist uses 16-byte nodes and 16-bit wire indices. It carries atomic
+loads, stores, read-modify-write operations, compare-exchange, fences, and
+thread-local address resolution. ARM64 and Metal support different subsets
+of these operations.
 [Netlist definitions](../../src/ir/cfabric_ir.h) ·
-[C atomic builtins](../../src/frontend/c/c_synth.c) ·
-[Metal atomics](../gpu-targets.md#supported-netlist-subset)
+[Atomic and TLS support](#current-atomic-and-tls-support)
 
 Verilog lowers branches and memory operations into separate FSM states. Its
 memory ports have a write enable but no read-request signal. A branch can
@@ -704,6 +702,21 @@ remain open.
 [ARM64 atomic emitter](../../src/arch/bitstream_arm64.c) ·
 [Metal atomic support](../gpu-targets.md) ·
 [Atomic ordering](https://doc.rust-lang.org/std/sync/atomic/enum.Ordering.html)
+
+#### Current atomic and TLS support
+
+| Target or entry point | Supported operations and evidence | Gaps |
+| --- | --- | --- |
+| Ordinary C on ARM64 | Integer and pointer atomics. Hosted tests cover 1, 2, 4, and 8 byte accesses, compare-exchange, contended fetch-add, and release/acquire publication. Codegen uses acquire/release loads and stores, exclusive retry loops for read-modify-write, and barriers for fences. The optimizer preserves an atomic fetch-add whose result is unused. | The virtual `<stdatomic.h>` covers a subset of C11. Probes rejected `atomic_flag`, `atomic_is_lock_free`, and the C11 spelling `atomic_thread_fence`. The GNU spelling `__atomic_thread_fence` works. Nonconstant order arguments use a conservative compile-time fallback. |
+| Ordinary C targeting Metal | 32-bit device atomics through builtins. Relaxed fetch-add and ordered store and compare-exchange emitted MSL. Ordered operations and device fences require MSL 4.1. | The frontend rejects `_Atomic` and 64-bit builtin objects. Source emission was verified. Device execution requires a Metal device. |
+| Other C targets and checked C | Checked C transfers a unique slice to a joinable worker on hosted ARM64. | The C atomic builtin path rejects x86-64, RV64, wasm, CUDA, HIP, and Verilog. GPU internals can still emit atomics for operations such as allocator bookkeeping. Checked IR has no atomic access rights or cross-thread strong handles. |
+| Ordinary C on macOS ARM64, native objects | File-scope `_Thread_local` definitions and `extern` declarations, including block-scope `extern`. C23 accepts `thread_local` with `-std=c23`. Mach-O stores a TLV descriptor in `__thread_vars` and the initial template in `__thread_data`. `TLS_ADDR` resolves the current thread's address through the descriptor thunk. A separate-object pthread test verified initialized data and thread isolation at `-O0` and `-O2`. | JIT, ELF and other target ABIs, block-scope TLS definitions, and GNU `__thread` are unsupported. The ELF writer rejects TLS definitions and imports before serializing an object, including when cross-compiling from macOS. Zero-initialized TLS uses regular template bytes. Checked IR has no TLS lifetime or escape rules. |
+
+[Hosted atomics tests](../../tests/test_hosted.py) ·
+[C virtual atomics header](../../src/frontend/c/c_virtual_headers.c) ·
+[Metal atomics](../gpu-targets.md#supported-netlist-subset) ·
+[Mach-O TLS lowering](../../src/arch/bitstream_arm64_macho.inc) ·
+[TLS object tests](../../tests/test_tooling.py)
 
 <a name="saf-014"></a>
 ### SAF-014 · Check thread transfer and shared mutation
