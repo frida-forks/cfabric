@@ -48,6 +48,8 @@ CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $
              src/arch/rv64_enc.c \
              src/arch/bitstream_xtensa.c \
              src/arch/xtensa_enc.c \
+             src/arch/bitstream_z80.c \
+             src/arch/z80_enc.c \
              src/arch/bitstream_wasm.c \
              src/arch/coff_x64.c \
              src/arch/pe_x64.c \
@@ -59,6 +61,7 @@ CORE_SRCS := src/runtime.c src/util.c src/link_api.c src/pkgconfig/pkgconfig.c $
              src/arch/bm_x64.c \
              src/arch/bm_rv64.c \
              src/arch/bm_xtensa.c \
+             src/arch/bm_z80.c \
              src/fpga/verilog.c \
              src/ir/netlist_dump.c \
              src/binopt/arm64_dec.c \
@@ -214,6 +217,9 @@ golden-check:
 # install of `xtensa-esp-elf` to run it.
 test-xtensa-enc:
 	@python3 tests/test_xtensa_enc.py; rc=$$?; \
+
+test-z80-enc:
+	@python3 tests/test_z80_enc.py
 	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
 
 # End-to-end ESP32/Xtensa images under QEMU's `sim` machine.  QEMU is not a

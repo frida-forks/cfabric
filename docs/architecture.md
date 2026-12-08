@@ -264,6 +264,10 @@ Two rules keep this honest, both learned the hard way:
    there reaches the tokenizer. (Relatedly, a `#ifdef` inside a parenthesised
    multi-line call is swallowed by the line-joining rule.)
 
+Returning a *composite* from a foreign function is a separate gap: CFabric's
+aggregate-return convention is its own, so it matches CFabric-compiled callees
+but not the platform ABI. See §13.
+
 On a target with no host libc -- wasm, `--bare-metal`, Verilog -- these functions
 resolve to nothing, and the emit stage reports
 `unresolved external symbol 'X' (not available for this target)` rather than
@@ -449,3 +453,46 @@ The Xtensa encoder's `.n` forms are checked byte-for-byte against
 modes). The RVC encoders are checked against `llvm-mc`
 (`make test-rv64-enc`, 49/49), and the 24-kernel RV64 differential suite runs
 in both modes.
+
+## 13. Aggregate returns from foreign functions (known limitation)
+
+CFabric returns a struct by value as a pointer to the callee's frame object in
+`x0`. Both sides are CFabric-compiled then, so the convention is internally
+consistent and works across translation units (including `--link`). Code built
+by another compiler does not follow it: the platform C ABI returns small
+composites in registers (`x0`/`x1`, or `v0`-`v3` for homogeneous float
+aggregates on AAPCS64) and large ones through a caller-provided buffer whose
+address is passed in `x8` (AAPCS64), as a hidden first argument (SysV x86-64)
+or in `rcx` (Windows x64).
+
+When a CFabric program declares such a function `extern` and calls it, the
+caller neither passes that buffer nor interprets the register result correctly:
+
+    /* lib.c, built with clang */
+    typedef struct { int v[16]; } T;
+    T make_t(void) { ... }
+
+    /* main.c, built with cfabric */
+    typedef struct { int v[16]; } T;
+    T make_t(void);
+    T t = make_t();      /* the caller treats x0 as a pointer to a struct */
+
+The result is a crash or silently wrong fields, never a diagnostic. It was
+found by preloading a clang-built library (`DYLD_INSERT_LIBRARIES`) and
+declaring its function `extern`: the 64-byte case segfaulted in the callee,
+which stored through a garbage indirect-result pointer because the caller never
+set `x8`.
+
+This affects only composites returned from code CFabric did not compile.
+Scalar and pointer returns are fine, and calls between CFabric translation
+units are fine. Struct *arguments* to foreign functions raise the same
+question but are not covered by this note; only returns were reproduced.
+
+Workaround: keep the aggregate-returning function on the CFabric side, or have
+the foreign function return through an out-parameter (`void make_t(T *out);`),
+which is an ordinary pointer argument and follows the platform ABI.
+
+Fixing it properly means adopting the platform ABI for aggregate returns on
+both sides of every call: frontend return lowering, SROA (which currently
+promotes the result buffer to a flop slot), PnR, and each backend. It is
+tracked as a design change, not a local patch.

@@ -1095,6 +1095,15 @@ static void pnr_one_core(IPCore *core, int target_arch) {
         core->num_int_flops = (uint16_t)max_int_used;
         core->num_fp_flops  = 0;
         for (int k = 0; k < 4; k++) active_int_comb[n_active_int_comb++] = XTENSA_INT_COMB[k];
+    } else if (target_arch == ARCH_Z80) {
+        /* Z80: spill all locals to the IX-based stack frame in Milestone 1. */
+        for (uint16_t idx = 0; idx < core->num_locals; idx++) {
+            uint16_t s = slot_order[idx];
+            if (!slot_used[s]) continue;
+            core->slots[s].spill_idx = core->num_extra_flops++;
+        }
+        core->num_int_flops = 0;
+        core->num_fp_flops  = 0;
     } else {
         /* x86-64: interval-color call-crossing int -> rbx, r12..r15 (5);
          * call-free int -> r8..r10 (+3) or rbx, r12..r15; call-free FP -> the
