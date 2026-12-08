@@ -2090,6 +2090,33 @@ def test_regex_literals(directory, hosted):
         assert diagnostic in result.stderr, result.stderr
 
 
+def test_struct_initializers(directory, hosted):
+    source = fixture(directory, "struct_initializers.vala", """
+        public struct Point { public int x; public int y; }
+        public struct Cell {
+            public string label;
+            public Point point;
+            public int[] widths;
+            public Cell (string initial) { label = initial; }
+        }
+        Cell make_cell () {
+            return Cell ("before") {
+                label = "after", point = Point () { x = 20, y = 22 }, widths = {7, 9},
+            };
+        }
+        int main () {
+            Cell cell = make_cell ();
+            if (cell.label != "after" || cell.widths.length != 2 || cell.widths[1] != 9) return 1;
+            return cell.point.x + cell.point.y;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "struct_initializers"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_utf8_byte_copy(directory, hosted):
     source = fixture(directory, "utf8_byte_copy.vala", """
         int main () {
@@ -5803,6 +5830,7 @@ def main():
         test_posix_stat(directory, hosted)
         test_native_string_constants(directory, hosted)
         test_native_enum_constants(directory, hosted)
+        test_struct_initializers(directory, hosted)
         test_utf8_byte_copy(directory, hosted)
         test_character_methods(directory, hosted)
         test_utf8_character_offsets(directory, hosted)

@@ -210,6 +210,33 @@ static VExpr signal_access(VParser *p, VExpr receiver, VNativeSignal signal) {
     return vala_emit_signal(p, receiver, signal, detail, args, count);
 }
 
+static VExpr initialize_struct(VParser *p, uint16_t record, VExpr value) {
+    if (!vala_take(p, '{')) return value;
+    uint32_t count = p->unit->records[record].field_count;
+    bool initialized[count ? count : 1];
+    memset(initialized, 0, sizeof(initialized));
+    VTemporary temporary;
+    track_temporary(p, &temporary, &value);
+    while (vala_kind(p) != '}') {
+        CfStr name = vala_name(p);
+        const VField *field = vala_field(p, record, name);
+        if (!field || field->static_member ||
+            !vala_can_access(p, field->record, field->private, field->protected))
+            cf_die(vala_line(p), "Vala: no accessible instance field '%.*s'", CF_STR_FMT(name));
+        size_t index = (size_t)(field - p->unit->fields) - p->unit->records[record].first_field;
+        if (initialized[index]) cf_die(vala_line(p), "Vala: duplicate initializer for '%.*s'", CF_STR_FMT(name));
+        initialized[index] = true;
+        VExpr target = vala_member(p, field, value.wire);
+        vala_expect(p, '=', "'=' in field initializer");
+        VExpr source = vala_expected_expr(p, target.type);
+        vala_assign(p, target, source, false);
+        if (!vala_take(p, ',')) break;
+    }
+    vala_expect(p, '}', "'}' after struct initializer");
+    p->temporaries = temporary.parent;
+    return value;
+}
+
 static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
     const VRecord *record = &p->unit->records[record_id];
     if (record->thread_pool ||
@@ -238,7 +265,8 @@ static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
         args[count++] = vala_value(VP(TY_VOID), worker.wire);
         args[0] = vala_thread_pool_worker(p, callback);
     }
-    return vala_construct(p, record_id, ctor, args, count);
+    VExpr value = vala_construct(p, record_id, ctor, args, count);
+    return vala_is_struct(p, value.type) ? initialize_struct(p, record_id, value) : value;
 }
 
 void vala_chain_constructor(VParser *p) {
