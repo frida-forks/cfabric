@@ -226,6 +226,12 @@ test-xtensa-qemu: all
 density-report: all
 	@python3 tools/density_report.py
 
+# RV64 Linux user-mode under qemu-riscv64.  Needs a riscv64 build of cfabric
+# (make CC=riscv64-linux-gnu-gcc) and qemu-user, so it skips (77) elsewhere.
+test-rv64-linux:
+	@python3 tests/test_rv64_linux.py; rc=$$?; \
+	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
+
 # RV64C encoders vs LLVM's assembler (skips 77 without llvm-mc).
 test-rv64-enc:
 	@python3 tests/test_rv64_enc.py; rc=$$?; \

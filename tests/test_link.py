@@ -207,6 +207,51 @@ WIDE_B = "\n".join(
 )
 
 
+# Returning aggregates by value across a TU boundary.  The ABI result register
+# (x0 on ARM64, a0 on RV64) is also used as scratch by the block-copy lowering,
+# so a large struct return used to copy through its own address: the loaded
+# payload overwrote the address and the next iteration read through it.  The
+# sizes cross both the register-return limit (16 B) and the MEM_BLOCK unrolled
+# (<= 64 B) / register-loop (> 64 B) split.
+STRUCT_DEFS = r"""
+typedef struct { int v[4]; } S16;
+typedef struct { int v[16]; } S64;
+typedef struct { int v[25]; } S100;
+typedef struct { const char *name; int key; struct { int a, b, c, d, e, f; } holes[10]; } S248;
+"""
+
+STRUCT_A = STRUCT_DEFS + r"""
+S16 make16(void) { S16 s; for (int i = 0; i < 4; i++) s.v[i] = i + 10; return s; }
+S64 make64(void) { S64 s; for (int i = 0; i < 16; i++) s.v[i] = i + 20; return s; }
+S100 make100(void) { S100 s; for (int i = 0; i < 25; i++) s.v[i] = i + 30; return s; }
+S248 make248(void) {
+    S248 s; s.name = "struct248"; s.key = 7;
+    for (int i = 0; i < 10; i++) {
+        s.holes[i].a = i; s.holes[i].b = i + 1; s.holes[i].c = i + 2;
+        s.holes[i].d = i + 3; s.holes[i].e = i + 4; s.holes[i].f = i + 5;
+    }
+    return s;
+}
+"""
+
+STRUCT_B = STRUCT_DEFS + r"""
+#include <stdio.h>
+S16 make16(void); S64 make64(void); S100 make100(void); S248 make248(void);
+int main(void) {
+    S16 a = make16();
+    S64 b = make64();
+    S100 c = make100();
+    S248 d = make248();
+    /* A call result consumed directly (no named temporary) takes the same path. */
+    int direct = make64().v[15];
+    printf("%d %d | %d %d | %d %d | %s %d %d %d | %d\n",
+           a.v[0], a.v[3], b.v[0], b.v[15], c.v[0], c.v[24],
+           d.name, d.key, d.holes[0].e, d.holes[9].f, direct);
+    return 0;
+}
+"""
+
+
 # The preprocessor caches the text of included files and revalidates it with
 # stat(), because Doom's 82 TUs read the same ~40 headers 3,608 times.  A header
 # rewritten between two compiles in the *same process* must still be re-read;
@@ -314,6 +359,31 @@ def main():
                 break
         else:
             print("  [PASS] addresses of extern functions are distinct and correct")
+
+        # Aggregates returned by value across a TU boundary, at every size class.
+        sa = os.path.join(td, "sa.c")
+        sb = os.path.join(td, "sb.c")
+        open(sa, "w").write(STRUCT_A)
+        open(sb, "w").write(STRUCT_B)
+        sref = os.path.join(td, "sref")
+        sc = run([clang, "-w", "-o", sref, sa, sb])
+        if sc.returncode != 0:
+            print("  [FAIL] clang could not build the struct-return reference: %s"
+                  % (sc.stderr or "").strip()[:200])
+            fails += 1
+        else:
+            swant = run([sref]).stdout
+            for order in ((sa, sb), (sb, sa)):
+                r = run([CF, "--link"] + list(order))
+                label = "A then B" if order[0] == sa else "B then A"
+                if r.returncode != 0 or r.stdout != swant:
+                    print("  [FAIL] aggregate returns by value (%s): rc=%d out=%r want=%r err=%r"
+                          % (label, r.returncode, r.stdout.strip(), swant.strip(),
+                             (r.stderr or "").strip()[:200]))
+                    fails += 1
+                    break
+            else:
+                print("  [PASS] aggregates of 16/64/100/248 bytes return correctly across TUs")
 
         # Block-scope extern objects (scalar and array) must alias the real ones.
         ea = os.path.join(td, "ea.c")

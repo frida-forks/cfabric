@@ -1633,8 +1633,17 @@ static void emit_one_core_rv64(IPCore *core) {
             uint32_t source = copy ? load_int_op(n->in1, RV_T1) : 0;
             uint32_t dst = RV_A0, src = RV_A0 + 1, cnt = RV_A0 + 2;
             uint32_t iters = size >> 4, tail = size & 15u, head = 0;
-            /* Small blocks: unroll instead of paying for loop setup.  a2 is
-             * an argument register, dead after the prologue. */
+            /* Stage the addresses out of a0..a2 before using them as copy
+             * data/cursors.  PnR never assigns a0..a2, but a call result is
+             * returned in a0 through the ABI, so `dest` or `source` can be
+             * a0 here and the unrolled `ld a2,[source]` would then clobber
+             * the address it still needs.  t2/t1 are never assigned and are
+             * not used as data below (the tail uses t0). */
+            if (copy) {
+                rv_mv(RV_T2, dest);   dest = RV_T2;
+                rv_mv(RV_T1, source); source = RV_T1;
+            }
+            /* Small blocks: unroll instead of paying for loop setup. */
             if (size <= 64) {
                 uint32_t off = 0;
                 for (; off + 8 <= size; off += 8) {

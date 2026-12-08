@@ -2243,10 +2243,20 @@ static void emit_one_core_arm64(IPCore *core) {
             if (!size) break;
             uint32_t dest = load_int_op(n->in0, 8);
             uint32_t source = copy ? load_int_op(n->in1, 17) : 0;
-            /* 16 bytes per iteration through x0..x4. Argument registers are
-             * dead after the prologue (parameters were moved to Flip-Flops)
-             * and PnR never assigns them, so the loop cannot clobber a live
-             * wire; dest/source keep their registers for the unrolled tail. */
+            /* Stage the addresses out of x0/x1 before using them as copy
+             * data.  PnR never assigns x0/x1/x6/x7, but a call result is
+             * legitimately returned in x0 through the ABI, so `dest` or
+             * `source` can be x0 here.  Without staging, `ldp x0,x1,[x0]`
+             * overwrites the source address with the loaded data and the
+             * next iteration reads through it.  x6/x7 are never assigned and
+             * load_int_op only uses x8/x17 as spill scratch. */
+            if (copy) {
+                a_mov_reg(6, dest);   dest = 6;
+                a_mov_reg(7, source); source = 7;
+            }
+            /* 16 bytes per iteration through x0..x4, all free of dest/source
+             * after the staging above; dest/source keep their registers for
+             * the unrolled tail. */
             uint32_t iters = size >> 4, tail = size & 15u, head = 0;
             /* Small blocks: unroll instead of paying for loop setup.  x0/x1
              * are argument registers, dead after the prologue. */

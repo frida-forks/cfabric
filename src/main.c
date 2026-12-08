@@ -857,8 +857,8 @@ static int run_link(char **inputs, int n_inputs, int argc, char **argv, int prog
             return 1;
         }
     } else if (g_cf.target_arch != HOST_ARCH ||
-               (HOST_ARCH != ARCH_ARM64 && HOST_ARCH != ARCH_X64)) {
-        fprintf(stderr, "cfabric: --link requires a native ARM64 or x86-64 target\n");
+               (HOST_ARCH != ARCH_ARM64 && HOST_ARCH != ARCH_X64 && HOST_ARCH != ARCH_RV64)) {
+        fprintf(stderr, "cfabric: --link requires a native ARM64, x86-64 or RV64 target\n");
         return 1;
     }
     if (g_cf.cli_flags & (CLI_BARE_METAL | CLI_VERILOG)) {

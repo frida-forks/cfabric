@@ -178,3 +178,28 @@ jobs:
           make clean
           make CC=gcc
           make test-portable
+
+  # RISC-V 64 Linux user mode.  The compiler is cross-built for riscv64 and
+  # every program it JITs runs under qemu-riscv64; this is the only place the
+  # RV64 backend sees a real Linux user-mode environment (macOS has no
+  # qemu-user).  It also links several TUs in-process, so the multi-TU
+  # aggregate-return ABI is exercised on RV64, not just ARM64.
+  riscv-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install RISC-V cross toolchain and QEMU user emulation
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-riscv64-linux-gnu qemu-user-static
+          riscv64-linux-gnu-gcc --version | head -1
+
+      - name: Cross-build cfabric for riscv64 Linux
+        run: make CC=riscv64-linux-gnu-gcc -j"$(nproc)"
+
+      - name: Run under qemu-riscv64
+        env:
+          QEMU_LD_PREFIX: /usr/riscv64-linux-gnu
+        run: python3 tests/test_rv64_linux.py
