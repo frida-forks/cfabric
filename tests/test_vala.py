@@ -3597,6 +3597,57 @@ def test_owned_async_arrays(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_native_async_gvalue(directory, hosted):
+    if not hosted:
+        return
+    bridge = fixture(directory, "native_async_gvalue.c", """
+        #include <gio/gio.h>
+
+        static void release(gpointer data) {
+            g_value_unset(data);
+            g_free(data);
+        }
+
+        void read_value_async(GAsyncReadyCallback callback, gpointer data) {
+            GTask *task = g_task_new(NULL, NULL, callback, data);
+            GValue *value = g_new0(GValue, 1);
+            g_value_init(value, G_TYPE_STRING);
+            g_value_set_string(value, "value");
+            g_task_set_task_data(task, value, release);
+            g_task_return_boolean(task, TRUE);
+            g_object_unref(task);
+        }
+
+        const GValue *read_value_finish(GAsyncResult *result, GError **error) {
+            GTask *task = G_TASK(result);
+            return g_task_propagate_boolean(task, error) ? g_task_get_task_data(task) : NULL;
+        }
+    """)
+    fixture(directory, "native-async-gvalue.vapi", """
+        [CCode (cname = "read_value_async")]
+        public async unowned GLib.Value? read_value_async () throws GLib.Error;
+    """)
+    source = fixture(directory, "native_async_gvalue.vala", """
+        async int main () {
+            try {
+                GLib.Value? value = yield read_value_async ();
+                Idle.add (main.callback);
+                yield;
+                return value != null && value.get_string () == "value" ? 42 : 1;
+            } catch (GLib.Error error) {
+                return 2;
+            }
+        }
+    """)
+    flags = shlex.split(run("pkg-config", "--cflags", "gio-2.0").stdout)
+    object_file = directory / "native_async_gvalue.o"
+    executable = directory / "native_async_gvalue"
+    expect(run("cc", "-c", *flags, "-o", object_file, bridge))
+    expect(run(CFABRIC, "--pkg", "gobject-2.0", "--pkg", "gio-2.0", "--pkg", "native-async-gvalue",
+               "--vapidir", directory, "-o", executable, source, object_file))
+    expect(run(executable, env={**os.environ, "G_DEBUG": "fatal-warnings"}), code=42)
+
+
 def test_native_async_strv(directory, hosted):
     if not hosted:
         return
@@ -7231,6 +7282,7 @@ def main():
         test_owned_async_arrays(directory, hosted)
         test_async_borrowed_compact(directory, hosted)
         test_native_async_strv(directory, hosted)
+        test_native_async_gvalue(directory, hosted)
         test_dbus_proxy(directory, hosted)
         test_native_async_progress(directory, hosted)
         test_async_dispatch(directory, hosted)

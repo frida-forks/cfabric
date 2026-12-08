@@ -327,14 +327,17 @@ static bool supported_signature(const BindingDeclaration *decl, const VToken *to
     for (uint32_t i = decl->signature; i < decl->end; i++) {
         if (tokens[i].kind == V_ID && demanded(structures, tokens[i].text, DEMAND_TYPE) &&
             !demanded(references, tokens[i].text, DEMAND_TYPE)) {
-            bool gvalue_input = i > decl->parameters && i >= decl->signature + 2 &&
+            bool nullable = tokens[i + 1].kind == '?';
+            bool borrowed_result = decl->kind == B_METHOD && decl->parameters && i < decl->parameters &&
+                nullable && i >= decl->signature + 3 && vala_word(tokens[i - 3], CF_STR_LIT("unowned"));
+            bool gvalue = (i > decl->parameters || borrowed_result) && i >= decl->signature + 2 &&
                 vala_word(tokens[i], CF_STR_LIT("Value")) && tokens[i - 1].kind == '.' &&
                 vala_word(tokens[i - 2], CF_STR_LIT("GLib")) &&
-                !vala_array_rank(tokens + i + 1 + (tokens[i + 1].kind == '?'));
+                !vala_array_rank(tokens + i + 1 + nullable);
             bool stat = decl->posix && i > decl->parameters && vala_word(tokens[i], CF_STR_LIT("Stat"));
             bool native_input = decl->kind != B_DELEGATE && i > decl->parameters &&
                 !vala_array_rank(tokens + i + 1) && demanded(native_layouts, tokens[i].text, DEMAND_TYPE);
-            if (!gvalue_input && !stat && !native_input) return false;
+            if (!gvalue && !stat && !native_input) return false;
         }
         if (decl->kind == B_PROPERTY || !vala_word(tokens[i], CF_STR_LIT("owned"))) continue;
         uint32_t type = i + 1;
