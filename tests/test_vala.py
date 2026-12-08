@@ -3414,6 +3414,32 @@ def test_async(directory, hosted):
     assert rejected.returncode == 1 and "possibly unassigned" in rejected.stderr, rejected.stderr
 
 
+def test_native_async_progress(directory, hosted):
+    data = fixture(directory, "copy-source", "sample text")
+    destination = directory / "copy-destination"
+    source = fixture(directory, "native_async_progress.vala", f"""
+        async int main () {{
+            var from = File.new_for_path ("{data}");
+            var to = File.new_for_path ("{destination}");
+            try {{
+                if (!(yield from.copy_async (to, FileCopyFlags.OVERWRITE))) return 1;
+                int64 bytes = 0;
+                bool copied = yield from.copy_async (to, FileCopyFlags.OVERWRITE,
+                    Priority.DEFAULT, null, (current, total) => {{ bytes = current; }});
+                return copied && bytes == 11 ? 42 : 2;
+            }} catch (Error error) {{
+                return 3;
+            }}
+        }}
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_async_progress"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_async_dispatch(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not pkg_config or run(pkg_config, "--exists", "gio-2.0").returncode:
@@ -6442,6 +6468,7 @@ def main():
         test_generic_callbacks(directory, hosted)
         test_thread_pool(directory, hosted)
         test_async(directory, hosted)
+        test_native_async_progress(directory, hosted)
         test_async_dispatch(directory, hosted)
         test_native_callbacks(directory, hosted)
         test_managed_aggregates(directory, hosted)

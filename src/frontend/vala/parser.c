@@ -781,7 +781,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             bool default_null = false;
             if (vala_take(p, '=')) {
                 bool nullable_out = mode == V_OUT && !type.array && !vala_is_delegate(type);
-                default_null = external && (type.array || nullable_out) && vala_take_word(p, CF_STR_LIT("null"));
+                default_null = external && (type.array || nullable_out || (fn->async && vala_is_delegate(type))) &&
+                               vala_take_word(p, CF_STR_LIT("null"));
                 if (!default_null && (mode != V_IN || type.array || vala_is_struct(p, type) || p->specialization))
                     cf_die(vala_line(p), "Vala: unsupported parameter default");
                 if (!default_null) {
@@ -822,8 +823,6 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             }
             enum VCallbackScope scope = V_CALLBACK_CALL;
             if (external && delegate_target) {
-                if (fn->async)
-                    cf_die(vala_line(p), "Vala: async signatures with callback parameters are unsupported");
                 const VDelegate *delegate = &p->unit->delegates[type.base - V_DELEGATE_BASE];
                 scope = param_attr.scope_set ? param_attr.scope : delegate->scope;
                 if (scope == V_CALLBACK_CALL && owned && !param_attr.scope_set) scope = V_CALLBACK_NOTIFIED;

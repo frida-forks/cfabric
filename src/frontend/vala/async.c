@@ -59,7 +59,7 @@ void vala_define_async(VParser *p, VFunction *fn, const CType *types, const doub
             fn->async_outputs++;
             continue;
         }
-        bool aggregate = param->type.array || (!fn->external && vala_is_delegate(param->type));
+        bool aggregate = param->type.array || vala_is_delegate(param->type);
         if (param->mode != V_IN || fn->async_outputs || (!async_type(p, param->type) && !aggregate) ||
             (!fn->external && param->type.unowned &&
              (vala_is_class(p, param->type) || param->type.base == V_STRING || param->type.boxed_value)))
@@ -586,6 +586,10 @@ VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *ar
     uint8_t expected = wait ? fn->count : inputs;
     for (; count < inputs; count++) {
         const VParam *param = &p->unit->params[fn->params + count];
+        if (param->default_null) {
+            args[count] = vala_value(VT(V_NULL), vala_int(p, 0));
+            continue;
+        }
         if (!param->initializer) break;
         VExpr previous[MAX_CALL_ARGS];
         for (uint8_t i = 0; i < count; i++) {
@@ -601,7 +605,8 @@ VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *ar
     if (count != expected)
         cf_die(vala_line(p), "Vala: wrong number of async arguments to '%.*s'", CF_STR_FMT(fn->name));
     VExpr lowered[MAX_CALL_ARGS], converted[MAX_CALL_ARGS];
-    uint8_t used = 0;
+    uint16_t callbacks[MAX_CALL_ARGS];
+    uint8_t used = 0, callback_count = 0;
     receiver = vala_rvalue(p, receiver);
     if (fn->receiver) lowered[used++] = pointer(receiver.wire);
     for (uint8_t i = 0; i < inputs; i++) {
@@ -628,11 +633,24 @@ VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *ar
             lengths[j] = vala_convert(p, vala_value(VT(TY_I32), value.lengths[j]), length_type, false);
         if (param->length_first)
             for (unsigned j = 0; j < dimensions; j++) lowered[used++] = lengths[j];
-        lowered[used++] = value;
+        if (fn->external && vala_delegate_has_target(p, type)) {
+            if (args[i].type.base == V_NULL) {
+                for (uint8_t j = 0; j < 2 + (param->callback_scope == V_CALLBACK_NOTIFIED); j++)
+                    lowered[used++] = pointer(vala_int(p, 0));
+            } else {
+                if (!wait && param->callback_scope == V_CALLBACK_CALL)
+                    cf_die(vala_line(p), "Vala: yield the native async call to keep its borrowed callback alive");
+                uint16_t release = vala_native_callback(p, value, param->callback_scope, lowered + used);
+                if (release != V_NONE) callbacks[callback_count++] = release;
+                used += 2 + (param->callback_scope == V_CALLBACK_NOTIFIED);
+            }
+        } else {
+            lowered[used++] = value;
+            if (vala_delegate_has_target(p, type))
+                lowered[used++] = pointer(value.length == V_NONE ? vala_int(p, 0) : value.length);
+        }
         if (!param->length_first)
             for (unsigned j = 0; j < dimensions; j++) lowered[used++] = lengths[j];
-        if (vala_delegate_has_target(p, type))
-            lowered[used++] = pointer(value.length == V_NONE ? vala_int(p, 0) : value.length);
     }
 
     VExpr output_addresses[MAX_CALL_ARGS];
@@ -677,6 +695,7 @@ VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *ar
     if (!wait) return vala_value(VT(TY_VOID), V_NONE);
 
     emit_suspend(p);
+    for (uint8_t i = 0; i < callback_count; i++) vala_box_release(p, callbacks[i]);
     if (fn->external)
         for (uint8_t i = 0; i < inputs; i++)
             if (args[i].type.array) vala_discard(p, args[i]);
