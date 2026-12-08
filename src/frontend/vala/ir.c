@@ -770,7 +770,7 @@ static void validate_native_array(VParser *p, VExpr value) {
     vala_abort_unless(p, valid);
 }
 
-static void assign_output(VParser *p, VExpr argument, VExpr output) {
+void vala_assign_output(VParser *p, VExpr argument, VExpr output) {
     VExpr target = argument_storage(argument, output.type);
     if (!argument.assignment_out) {
         if (output.place == V_MEMORY && !output.owned_reference && !output.type.array) {
@@ -918,7 +918,7 @@ VExpr vala_call_delegate(VParser *p, VExpr callee, VExpr *args, uint8_t count) {
     uint16_t wire = vala_invoke_delegate(p, callee, lowered, count, error);
     if (throws) vala_check_call_error(p, error.wire, callee, args, count, outputs, count);
     for (uint8_t i = 0; i < count; i++)
-        if (args[i].argument_mode == V_OUT) assign_output(p, args[i], outputs[i]);
+        if (args[i].argument_mode == V_OUT) vala_assign_output(p, args[i], outputs[i]);
     for (uint8_t i = 0; i < count; i++) vala_discard(p, args[i]);
     vala_discard(p, callee);
     VType result = delegate->result;
@@ -1238,7 +1238,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     }
     if (!function->parameter_default) {
         for (uint8_t i = 0; i < function->count; i++)
-            if (args[i].argument_mode == V_OUT) assign_output(p, args[i], outputs[i]);
+            if (args[i].argument_mode == V_OUT) vala_assign_output(p, args[i], outputs[i]);
     }
     if (op == OP_CORE_CALL && contracts->requires) {
         VUnit *u = p->unit;

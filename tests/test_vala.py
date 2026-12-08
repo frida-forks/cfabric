@@ -2031,6 +2031,33 @@ def test_large_vapi(directory):
     expect(run(CFABRIC, "--pkg", "large-binding", "--vapidir", directory, "--emit-only", source))
 
 
+def test_hash_table_iterator(directory, hosted):
+    source = fixture(directory, "hash_table_iterator.vala", """
+        int main () {
+            var values = new HashTable<int, Object> (direct_hash, direct_equal);
+            Object? value = new Object ();
+            WeakRef weak = WeakRef (value);
+            values.insert (40, value);
+            value = null;
+            HashTableIter<int, Object> iter = HashTableIter<int, Object> (values);
+            if (iter.get_hash_table () != values) return 1;
+            int key;
+            if (!iter.next (out key, out value) || key != 40) return 2;
+            iter.remove ();
+            if (weak.get () == null || iter.next (null, null)) return 3;
+            value = null;
+            return weak.get () == null ? key + 2 : 4;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "hash_table_iterator"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_boxed_hash_keys(directory, hosted):
     source = fixture(directory, "boxed_hash_keys.vala", """
         int main () {
@@ -6948,6 +6975,7 @@ def main():
         test_flags_membership(directory, hosted)
         test_large_vapi(directory)
         test_boxed_hash_keys(directory, hosted)
+        test_hash_table_iterator(directory, hosted)
         test_native_string_constants(directory, hosted)
         test_native_enum_constants(directory, hosted)
         test_struct_initializers(directory, hosted)

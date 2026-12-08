@@ -93,6 +93,7 @@ typedef struct {
 
 enum VCollection { V_COLLECTION_NONE, V_COLLECTION_HASH, V_COLLECTION_SET, V_COLLECTION_LIST, V_COLLECTION_SLIST,
                    V_COLLECTION_QUEUE, V_COLLECTION_ARRAY, V_COLLECTION_VALUE_ARRAY,
+                   V_COLLECTION_HASH_ITER,
                    V_COLLECTION_GEE_LIST, V_COLLECTION_GEE_MAP };
 
 typedef struct {
@@ -807,6 +808,7 @@ VExpr vala_value(VType type, uint16_t wire);
 VExpr vala_rvalue(VParser *p, VExpr value);
 VExpr vala_convert(VParser *p, VExpr value, VType type, bool explicit_cast);
 void vala_assign(VParser *p, VExpr target, VExpr source, bool initialize);
+void vala_assign_output(VParser *p, VExpr argument, VExpr output);
 uint16_t vala_bool(VParser *p, VExpr value);
 uint16_t vala_int(VParser *p, int64_t number);
 uint16_t vala_node(VParser *p, uint8_t op, uint8_t flags, uint8_t aux,

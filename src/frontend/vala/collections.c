@@ -46,6 +46,13 @@ static uint16_t collection_record(VParser *p, enum VCollection kind, CfStr name,
     } else if (kind == V_COLLECTION_VALUE_ARRAY) {
         u->records[id].ref_function = CF_STR_LIT("g_array_ref");
         u->records[id].unref_function = CF_STR_LIT("g_array_unref");
+    } else if (kind == V_COLLECTION_HASH_ITER) {
+        VRecord *record = &u->records[id];
+        record->is_class = record->compact = false;
+        record->native_c_layout = true;
+        record->c_name = CF_STR_LIT("GHashTableIter");
+        record->c_header = CF_STR_LIT("glib.h");
+        vala_native_record_layout(p, record);
     }
     return id;
 }
@@ -62,6 +69,7 @@ int vala_collection_type(VParser *p, CfStr space, CfStr name) {
         [V_COLLECTION_LIST] = "List", [V_COLLECTION_SLIST] = "SList",
         [V_COLLECTION_QUEUE] = "Queue", [V_COLLECTION_ARRAY] = "GenericArray",
         [V_COLLECTION_VALUE_ARRAY] = "Array",
+        [V_COLLECTION_HASH_ITER] = "HashTableIter",
         [V_COLLECTION_GEE_LIST] = "ArrayList", [V_COLLECTION_GEE_MAP] = "HashMap",
     };
     enum VCollection kind = V_COLLECTION_NONE;
@@ -72,7 +80,8 @@ int vala_collection_type(VParser *p, CfStr space, CfStr name) {
     if (!kind) return -1;
     vala_expect(p, '<', "'<' after collection type");
     VType key = VT(TY_VOID);
-    bool map = kind == V_COLLECTION_HASH || kind == V_COLLECTION_GEE_MAP;
+    bool hash = kind == V_COLLECTION_HASH || kind == V_COLLECTION_HASH_ITER;
+    bool map = hash || kind == V_COLLECTION_GEE_MAP;
     if (map) {
         key = vala_type(p, true);
         vala_expect(p, ',', "',' between HashTable type arguments");
@@ -86,8 +95,8 @@ int vala_collection_type(VParser *p, CfStr space, CfStr name) {
             cf_die(vala_line(p), "Vala: GLib.Array requires a numeric value type");
         return collection_record(p, kind, name, key, value);
     }
-    bool boxed_key = kind == V_COLLECTION_HASH && vala_owns_value_box(key) && vala_is_numeric(vala_box_contents(key));
-    bool boxed_value = kind == V_COLLECTION_HASH && vala_owns_value_box(value) &&
+    bool boxed_key = hash && vala_owns_value_box(key) && vala_is_numeric(vala_box_contents(key));
+    bool boxed_value = hash && vala_owns_value_box(value) &&
                        vala_is_numeric(vala_box_contents(value));
     if ((map && !boxed_key && !supported_element(p, key, gee)) ||
         (!boxed_value && !supported_element(p, value, gee) && !(list && value.unowned && reference_element(p, value))))
@@ -334,11 +343,32 @@ static VExpr value_array_construct(VParser *p, VType type, VType element, CfStr 
     return result;
 }
 
+static VType hash_iter_table(VParser *p, const VRecord *iter) {
+    return VT(TY_STRUCT_BASE + collection_record(p, V_COLLECTION_HASH, CF_STR_LIT("HashTable"),
+                                                 iter->key_type, iter->element_type));
+}
+
+static VExpr hash_iter_construct(VParser *p, VType type, const VRecord *record, CfStr name,
+                                VExpr *args, uint8_t count) {
+    if (name.len || count != 1 || args[0].argument_mode != V_IN)
+        cf_die(vala_line(p), "Vala: HashTableIter expects one hash table");
+    VExpr table = vala_convert(p, args[0], hash_iter_table(p, record), false);
+    uint16_t address = vala_stack(p, record->size, record->align);
+    const VBinding init = {"HashTableIter", "g_hash_table_iter_init", TYPE(TY_VOID),
+                           {PTR, PTR}, 2, false, V_BIND_GLIB};
+    vala_call_binding(p, &init, (VExpr[]){vala_value(VP(TY_VOID), address),
+                                        vala_value(VP(TY_VOID), table.wire)}, 2);
+    vala_discard(p, table);
+    return vala_value(type, address);
+}
+
 VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args, uint8_t count) {
     const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
     bool set = record->collection == V_COLLECTION_SET;
     if (record->collection == V_COLLECTION_VALUE_ARRAY)
         return value_array_construct(p, type, record->element_type, name, args, count);
+    if (record->collection == V_COLLECTION_HASH_ITER)
+        return hash_iter_construct(p, type, record, name, args, count);
     if (record->collection != V_COLLECTION_HASH && !set) {
         bool sized_array = record->collection == V_COLLECTION_ARRAY && count == 1;
         if (name.len || (count && !sized_array))
@@ -914,11 +944,63 @@ static VExpr value_array_method(VParser *p, VExpr receiver, VType element, CfStr
     return vala_value(VT(TY_VOID), V_NONE);
 }
 
+static VExpr hash_iter_next(VParser *p, const VRecord *iter, VExpr receiver, VExpr *args, uint8_t count) {
+    if (count != 2) cf_die(vala_line(p), "Vala: HashTableIter.next expects key and value outputs");
+    VType element[] = {iter->key_type, iter->element_type};
+    VType pointer = VP(TY_VOID);
+    VExpr values[] = {receiver, {0}, {0}};
+    for (uint8_t i = 0; i < 2; i++) {
+        if (args[i].type.base == V_NULL) {
+            values[i + 1] = args[i];
+            continue;
+        }
+        VType destination = element[i];
+        destination.stars++;
+        if (args[i].argument_mode != V_OUT || !vala_types_equal(args[i].type, destination))
+            cf_die(vala_line(p), "Vala: HashTableIter.next output type does not match the hash table");
+        uint16_t address = vala_stack(p, cf_ptr_size(), cf_ptr_size());
+        vala_store_pointer(p, address, 0, vala_int(p, 0));
+        values[i + 1] = vala_value(pointer, address);
+    }
+    const VBinding next = {"HashTableIter.next", "g_hash_table_iter_next", TYPE(TY_BOOL),
+                           {PTR, PTR, PTR}, 3, false, V_BIND_GLIB};
+    VExpr result = vala_call_binding(p, &next, values, 3);
+    for (uint8_t i = 0; i < 2; i++) {
+        if (args[i].type.base == V_NULL) continue;
+        VExpr item = element_result(p, element[i], vala_load_pointer(p, values[i + 1].wire, 0));
+        item.type.unowned = args[i].type.unowned;
+        vala_assign_output(p, args[i], item);
+    }
+    return result;
+}
+
+static VExpr hash_iter_method(VParser *p, const VRecord *record, VExpr receiver, CfStr name,
+                              VExpr *args, uint8_t count) {
+    VExpr address = vala_value(VP(TY_VOID), receiver.wire);
+    if (cf_str_eq(name, CF_STR_LIT("next"))) return hash_iter_next(p, record, address, args, count);
+    const char *symbol;
+    VType result = VT(TY_VOID);
+    if (cf_str_eq(name, CF_STR_LIT("remove"))) symbol = "g_hash_table_iter_remove";
+    else if (cf_str_eq(name, CF_STR_LIT("steal"))) symbol = "g_hash_table_iter_steal";
+    else if (cf_str_eq(name, CF_STR_LIT("get_hash_table"))) {
+        symbol = "g_hash_table_iter_get_hash_table";
+        result = hash_iter_table(p, record);
+        result.unowned = true;
+    } else {
+        cf_die(vala_line(p), "Vala: unknown HashTableIter method '%.*s'", CF_STR_FMT(name));
+    }
+    if (count) cf_die(vala_line(p), "Vala: unexpected HashTableIter method arguments");
+    const VBinding binding = {symbol, symbol, result, {PTR}, 1, false, V_BIND_GLIB};
+    return vala_call_binding(p, &binding, &address, 1);
+}
+
 VExpr vala_collection_method(VParser *p, VExpr storage, VExpr receiver, CfStr name, VExpr *args, uint8_t count) {
     const VRecord *record = &p->unit->records[receiver.type.base - TY_STRUCT_BASE];
     enum VCollection collection = record->collection;
     if (collection == V_COLLECTION_VALUE_ARRAY)
         return value_array_method(p, receiver, record->element_type, name, args, count);
+    if (collection == V_COLLECTION_HASH_ITER)
+        return hash_iter_method(p, record, receiver, name, args, count);
     if (collection == V_COLLECTION_HASH || collection == V_COLLECTION_SET)
         return hash_method(p, receiver, name, args, count, storage.owned_reference);
     if (collection >= V_COLLECTION_GEE_LIST) return gee_method(p, receiver, name, args, count);

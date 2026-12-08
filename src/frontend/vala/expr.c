@@ -1838,6 +1838,10 @@ static VExpr builtin_name(VParser *p, CfStr first) {
         uint8_t count = arguments(p, args, 0);
         return vala_dbus_proxy(p, type, args, count);
     }
+    if (vala_kind(p) == '<' && cf_str_eq(part, CF_STR_LIT("HashTableIter"))) {
+        int record = vala_collection_type(p, scope, part);
+        if (record >= 0) return construct(p, (uint16_t)record, (CfStr){0});
+    }
     VFunction *special = vala_specialize(p, scope, part);
     if (special) return invoke(p, special, vala_value(VT(TY_VOID), V_NONE));
 
