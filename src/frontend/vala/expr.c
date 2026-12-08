@@ -2409,11 +2409,17 @@ static uint16_t membership_equal(VParser *p, VExpr needle, VExpr item) {
     return vala_rvalue(p, equal).wire;
 }
 
-static VExpr membership(VParser *p, VExpr needle, VExpr array) {
-    if (vala_types_equal(array.type, VT(V_STRING))) return string_contains(p, array, needle);
-    if (!array.type.array || needle.type.array)
-        cf_die(vala_line(p), "Vala: membership requires an array or string on the right");
-    array = vala_rvalue(p, array);
+static VExpr membership(VParser *p, VExpr needle, VExpr container) {
+    if (vala_types_equal(container.type, VT(V_STRING))) return string_contains(p, container, needle);
+    if (vala_is_enum(container.type) && container.type.enum_kind == 2) {
+        if (!vala_types_equal(needle.type, container.type))
+            cf_die(vala_line(p), "Vala: flags membership requires operands of the same enum");
+        uint16_t flags = vala_rvalue(p, container).wire;
+        return compare(p, vala_op(p, OP_AND, flags, needle.wire), needle.wire, CC_EQ, 0);
+    }
+    if (!container.type.array || needle.type.array)
+        cf_die(vala_line(p), "Vala: membership requires an array, string, or flags enum on the right");
+    VExpr array = vala_rvalue(p, container);
     VType integer = VT(TY_I32), pointer = VP(TY_VOID);
     VExpr index = {.type = integer, .place = V_SLOT, .wire = vala_slot(p, integer)};
     VExpr count = {.type = integer, .place = V_SLOT, .wire = vala_slot(p, integer)};

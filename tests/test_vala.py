@@ -1961,7 +1961,7 @@ def test_array_membership(directory, hosted):
         expect(run(executable), code=42)
     invalid = run(CFABRIC, "--lang=vala", "-e", "bool invalid () { return 1 in 2; }")
     expect(invalid, code=1)
-    assert "membership requires an array or string on the right" in invalid.stderr
+    assert "membership requires an array, string, or flags enum on the right" in invalid.stderr
 
 
 def test_posix_realpath(directory, hosted):
@@ -2000,6 +2000,24 @@ def test_posix_stat(directory, hosted):
         executable = directory / "posix_stat"
         expect(run(CFABRIC, "--pkg", "posix", "-o", executable, source))
         expect(run(executable, sample), code=42)
+
+
+def test_flags_membership(directory, hosted):
+    source = fixture(directory, "flags_membership.vala", """
+        [Flags]
+        public enum Modes { NONE = 0, SAVE, READ, WRITE }
+        int main () {
+            Modes modes = Modes.SAVE | Modes.READ;
+            if (!(Modes.NONE in modes) || Modes.WRITE in modes) return 1;
+            if (!((Modes.SAVE | Modes.READ) in modes)) return 2;
+            return !((Modes.SAVE | Modes.WRITE) in modes) ? 42 : 3;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "flags_membership"
+        expect(run(CFABRIC, "--pkg", "glib-2.0", "-o", executable, source))
+        expect(run(executable), code=42)
 
 
 def test_native_string_constants(directory, hosted):
@@ -5865,6 +5883,7 @@ def main():
         test_array_membership(directory, hosted)
         test_posix_realpath(directory, hosted)
         test_posix_stat(directory, hosted)
+        test_flags_membership(directory, hosted)
         test_native_string_constants(directory, hosted)
         test_native_enum_constants(directory, hosted)
         test_struct_initializers(directory, hosted)
