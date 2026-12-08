@@ -288,7 +288,7 @@ typedef struct {
 } VSignalMethod;
 
 typedef struct {
-    CfStr space, sender_parameter;
+    CfStr space, sender_parameter, async_owner;
     VType result, sender_type;
     uint32_t body, body_end, captures, count, params;
     uint16_t callback, destroy, record;

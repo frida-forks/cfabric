@@ -3900,12 +3900,24 @@ unsigned vala_async_callback_tokens(const VToken *token, CfStr owner) {
         vala_word(token[qualifier + 2], CF_STR_LIT("callback")) ? qualifier + 3 : 0;
 }
 
-static bool references_async_callback(VParser *p, uint32_t first, CfStr owner) {
+static bool references_async_callback(VParser *p, uint32_t first, uint32_t end, CfStr owner) {
     if (!owner.len) return false;
-    for (uint32_t i = first; i < p->pos; i++)
+    for (uint32_t i = first; i < end; i++)
         if (p->unit->tokens[i - 1].kind != '.' && vala_async_callback_tokens(&p->unit->tokens[i], owner))
             return true;
     return false;
+}
+
+static VExpr box_async_callback(VParser *p) {
+    if (p->async) {
+        VExpr resume = vala_async_resume_value(p);
+        VExpr storage = vala_box(p, resume.type);
+        vala_assign(p, storage, resume, true);
+        return storage;
+    }
+    VExpr storage = vala_resolve_box(p, vala_captured_async_callback(p));
+    vala_box_retain(p, storage.wire);
+    return storage;
 }
 
 VExpr vala_lambda(VParser *p, VType type) {
@@ -3965,18 +3977,10 @@ VExpr vala_lambda(VParser *p, VType type) {
     }
     CfStr async_owner = vala_async_owner(p);
     uint16_t continuation_box = V_NONE;
-    if (references_async_callback(p, body, async_owner)) {
+    if (references_async_callback(p, body, p->pos, async_owner)) {
         if (delegate->no_target)
             cf_die(vala_line(p), "Vala: capturing the async continuation requires a stateful delegate");
-        VExpr storage;
-        if (p->async) {
-            VExpr resume = vala_async_resume_value(p);
-            storage = vala_box(p, resume.type);
-            vala_assign(p, storage, resume, true);
-        } else {
-            storage = vala_captured_async_callback(p);
-            vala_box_retain(p, storage.wire);
-        }
+        VExpr storage = box_async_callback(p);
         continuation_box = storage.wire;
         VCapture resume = {.name = async_capture_name, .type = storage.type, .boxed = true,
                            .offset = V_CONTEXT_PAYLOAD + boxes++ * cf_ptr_size()};
@@ -4177,6 +4181,19 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSigna
         u->captures[u->capture_count++] = capture;
     }
 
+    CfStr async_owner = vala_async_owner(p);
+    uint16_t continuation_box = V_NONE;
+    if (references_async_callback(p, body, end, async_owner)) {
+        VExpr storage = box_async_callback(p);
+        continuation_box = storage.wire;
+        u->captures = vala_grow(u->captures, &u->capture_capacity, sizeof(*u->captures), u->capture_count + 1);
+        u->captures[u->capture_count++] = (VCapture){.name = async_capture_name, .type = storage.type,
+                                                     .boxed = true, .offset = data_size};
+        data_size += 8;
+    } else {
+        async_owner = (CfStr){0};
+    }
+
     if (lambda_uses_receiver(p, body, end, count, params)) {
         VType type = vala_record_type(p, p->record);
         if (!vala_is_class(p, type))
@@ -4191,6 +4208,10 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSigna
     for (size_t i = first; i < u->capture_count; i++) {
         VCapture capture = u->captures[i];
         if (capture.sender || capture.constant.type.base) continue;
+        if (cf_str_eq(capture.name, async_capture_name)) {
+            vala_store_pointer(p, context, (int32_t)capture.offset, continuation_box);
+            continue;
+        }
         if (cf_str_eq(capture.name, CF_STR_LIT("this"))) {
             vala_assign(p, capture_place(capture, context), vala_value(capture.type, p->self), true);
             continue;
@@ -4217,7 +4238,7 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSigna
         .space = p->space, .body = body, .body_end = end, .captures = first, .record = p->record,
         .count = (uint32_t)u->capture_count - first, .callback = callback, .destroy = destroy,
         .params = params, .parameter_count = signal.count, .result = signal.result, .expression_body = expression_body,
-        .sender_parameter = sender_parameter, .sender_type = sender.type,
+        .sender_parameter = sender_parameter, .sender_type = sender.type, .async_owner = async_owner,
     };
     return connect_signal_callback(p, receiver, signal, detail, after, callback, context, destroy, false);
 }
@@ -4226,7 +4247,7 @@ static void lower_signal_closure(VParser *p, VSignalClosure closure) {
     p->class_context = false;
     VFunction function = {.name = CF_STR_LIT("<signal handler>"), .result = closure.result,
                           .record = V_NO_RECORD, .body = closure.body, .body_end = closure.body_end,
-                          .expression_body = closure.expression_body};
+                          .expression_body = closure.expression_body, .async_owner = closure.async_owner};
     p->function = &function;
     p->error_scope = p->finally_boundary = NULL;
     p->temporaries = NULL;

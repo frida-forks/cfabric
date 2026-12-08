@@ -6361,6 +6361,34 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_signal_async_continuation(directory, hosted):
+    source = fixture(directory, "signal_async_continuation.vala", """
+        class Gate : Object {
+            public signal void opened ();
+            public void schedule () {
+                Idle.add (() => {
+                    opened ();
+                    return Source.REMOVE;
+                });
+            }
+        }
+        async int main () {
+            var gate = new Gate ();
+            ulong handler = gate.opened.connect (() => { main.callback (); });
+            gate.schedule ();
+            yield;
+            gate.disconnect (handler);
+            return 42;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "signal_async_continuation"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_nested_signal_capture(directory, hosted):
     source = fixture(directory, "nested_signal_capture.vala", """
         delegate int Saved ();
@@ -7832,6 +7860,7 @@ def main():
         test_signal_closure_receiver(directory, hosted)
         test_unowned_var_capture(directory, hosted)
         test_nested_signal_capture(directory, hosted)
+        test_signal_async_continuation(directory, hosted)
         test_generic_array_sort(directory, hosted)
         test_generic_array_steal(directory, hosted)
         test_list_remove(directory, hosted)
