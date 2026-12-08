@@ -150,7 +150,7 @@ typedef struct {
     uint32_t params, body, body_end, captures, specialization, interface_table, accessor_field;
     uint32_t requires, ensures, first_guard, guard_count;
     uint32_t native_offset;
-    CfStr native_member, native_header, export_name;
+    CfStr native_member, native_header, export_name, async_owner;
     uint16_t record, core, virtual_slot, interface_implementation, interface_thunk;
     uint16_t constructor_target, accessor_origin, contract_core, dispatch_origin;
     uint16_t async_finish, async_resume, async_continue, async_finish_thunk;
@@ -656,6 +656,9 @@ VExpr vala_async_end(VParser *p, const VFunction *fn, VExpr receiver, VExpr resu
                     const VExpr *outputs, uint8_t count);
 VExpr vala_async_source(VParser *p, bool timeout, VExpr interval, VExpr priority);
 VExpr vala_async_resume_value(VParser *p);
+CfStr vala_async_owner(const VParser *p);
+unsigned vala_async_callback_tokens(const VToken *token, CfStr owner);
+VExpr vala_captured_async_callback(VParser *p);
 void vala_async_pause(VParser *p);
 VType vala_async_callback_type(VParser *p);
 void vala_emit_async_callback(VParser *p);

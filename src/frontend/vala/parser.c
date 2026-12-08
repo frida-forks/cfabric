@@ -3750,6 +3750,34 @@ static void skip_lambda_expression(VParser *p) {
     }
 }
 
+static const CfStr async_capture_name = CF_STR_LIT("<async continuation>");
+
+VExpr vala_captured_async_callback(VParser *p) {
+    for (uint16_t i = p->local_count; i; i--)
+        if (cf_str_eq(p->locals[i - 1].name, async_capture_name)) return p->locals[i - 1].value;
+    cf_die(vala_line(p), "Vala: missing captured async continuation");
+}
+
+CfStr vala_async_owner(const VParser *p) {
+    if (!p->function) return (CfStr){0};
+    return p->async ? p->function->name : p->function->async_owner;
+}
+
+unsigned vala_async_callback_tokens(const VToken *token, CfStr owner) {
+    if (!owner.len) return 0;
+    unsigned qualifier = vala_word(*token, CF_STR_LIT("this")) && token[1].kind == '.' ? 2 : 0;
+    return vala_word(token[qualifier], owner) && token[qualifier + 1].kind == '.' &&
+        vala_word(token[qualifier + 2], CF_STR_LIT("callback")) ? qualifier + 3 : 0;
+}
+
+static bool references_async_callback(VParser *p, uint32_t first, CfStr owner) {
+    if (!owner.len) return false;
+    for (uint32_t i = first; i < p->pos; i++)
+        if (p->unit->tokens[i - 1].kind != '.' && vala_async_callback_tokens(&p->unit->tokens[i], owner))
+            return true;
+    return false;
+}
+
 VExpr vala_lambda(VParser *p, VType type) {
     vala_require_runtime(p);
     if (!vala_is_delegate(type)) cf_die(vala_line(p), "Vala: lambda requires a delegate type");
@@ -3805,6 +3833,28 @@ VExpr vala_lambda(VParser *p, VType type) {
         u->captures = vala_grow(u->captures, &u->capture_capacity, sizeof(*u->captures), u->capture_count + 1);
         u->captures[u->capture_count++] = capture;
     }
+    CfStr async_owner = vala_async_owner(p);
+    uint16_t continuation_box = V_NONE;
+    if (references_async_callback(p, body, async_owner)) {
+        if (delegate->no_target)
+            cf_die(vala_line(p), "Vala: capturing the async continuation requires a stateful delegate");
+        VExpr storage;
+        if (p->async) {
+            VExpr resume = vala_async_resume_value(p);
+            storage = vala_box(p, resume.type);
+            vala_assign(p, storage, resume, true);
+        } else {
+            storage = vala_captured_async_callback(p);
+            vala_box_retain(p, storage.wire);
+        }
+        continuation_box = storage.wire;
+        VCapture resume = {.name = async_capture_name, .type = storage.type, .boxed = true,
+                           .offset = V_CONTEXT_PAYLOAD + boxes++ * cf_ptr_size()};
+        u->captures = vala_grow(u->captures, &u->capture_capacity, sizeof(*u->captures), u->capture_count + 1);
+        u->captures[u->capture_count++] = resume;
+    } else {
+        async_owner = (CfStr){0};
+    }
     uint16_t self_box = V_NONE;
     if (lambda_uses_receiver(p, body, delegate, params)) {
         VType self_type = VT(TY_STRUCT_BASE + p->record);
@@ -3833,6 +3883,10 @@ VExpr vala_lambda(VParser *p, VType type) {
                 vala_store_pointer(p, context, (int32_t)capture.offset, self_box);
                 continue;
             }
+            if (cf_str_eq(capture.name, async_capture_name)) {
+                vala_store_pointer(p, context, (int32_t)capture.offset, continuation_box);
+                continue;
+            }
             for (uint16_t j = p->local_count; j > 0; j--) {
                 const VLocal *binding = &p->locals[j - 1];
                 if (!cf_str_eq(binding->name, capture.name)) continue;
@@ -3856,7 +3910,7 @@ VExpr vala_lambda(VParser *p, VType type) {
         .result = delegate->result, .core = core, .params = params,
         .count = delegate->count, .body = body, .expression_body = expression_body,
         .captures = first, .capture_count = (uint16_t)(u->capture_count - first),
-        .closure_context = boxes != 0,
+        .closure_context = boxes != 0, .async_owner = async_owner,
         .specialization = p->specialization,
     };
     VExpr value = vala_value(type, vala_node(p, OP_CORE_ADDR, FLAG_PURE, 0, V_NONE, V_NONE, V_NONE, core));

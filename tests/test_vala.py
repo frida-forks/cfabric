@@ -2861,6 +2861,29 @@ def test_async(directory, hosted):
         executable = directory / "native_async_outputs"
         expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, native_outputs))
         expect(run(executable), code=42)
+    nested_resume = fixture(directory, "nested_async_resume.vala", """
+        class Reader : GLib.Object {
+            public async int read_value () {
+                int answer = 0;
+                new GLib.Thread<void*> ("reader", () => {
+                    answer = 42;
+                    GLib.Idle.add (() => {
+                        this.read_value.callback ();
+                        return GLib.Source.REMOVE;
+                    });
+                    return null;
+                });
+                yield;
+                return answer;
+            }
+        }
+        async int main () { return yield new Reader ().read_value (); }
+    """)
+    expect(run(CFABRIC, "--pkg", "gio-2.0", nested_resume), code=42)
+    if hosted:
+        executable = directory / "nested_async_resume"
+        expect(run(CFABRIC, "--pkg", "gio-2.0", "-o", executable, nested_resume))
+        expect(run(executable), code=42)
     implicit_async_receiver = fixture(directory, "implicit_async_receiver.vala", """
         class Reader : GLib.Object {
             private async int calculate () { return 42; }
