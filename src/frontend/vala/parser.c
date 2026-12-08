@@ -344,9 +344,22 @@ static int glib_func_type(VParser *p, CfStr space, CfStr name) {
     return id;
 }
 
+static int type_record(const VParser *p, CfStr space, CfStr name, bool absolute) {
+    if (!absolute) return vala_find_record(p, space, name);
+    for (uint16_t i = 0; i < p->unit->record_count; i++) {
+        const VRecord *record = &p->unit->records[i];
+        if (!record->collection && !record->thread_pool &&
+            cf_str_eq(space, record->space) && cf_str_eq(name, record->name)) return i;
+    }
+    return -1;
+}
+
 VType vala_type(VParser *p, bool required) {
     uint32_t start = p->pos;
     bool unowned = vala_take_word(p, CF_STR_LIT("unowned")) || vala_take_word(p, CF_STR_LIT("weak"));
+    const VToken *token = p->unit->tokens + p->pos;
+    bool absolute = vala_word(*token, CF_STR_LIT("global")) && token[1].kind == ':' && token[2].kind == ':';
+    if (absolute) p->pos += 3;
     CfStr name = vala_peek(p).text;
     if (!vala_take(p, V_ID)) {
         if (required) cf_die(vala_line(p), "Vala: expected a type");
@@ -356,7 +369,7 @@ VType vala_type(VParser *p, bool required) {
     CfStr space = {0};
     uint16_t base = vala_builtin_type(name, space);
     VType substitution = VT(UINT16_MAX);
-    if (p->specialization) {
+    if (p->specialization && !absolute) {
         const VSpecialization *spec = &p->unit->specializations[p->specialization - 1];
         const VGeneric *generic = &p->unit->generics[spec->generic];
         for (uint8_t i = 0; i < generic->count; i++) {
@@ -368,7 +381,7 @@ VType vala_type(VParser *p, bool required) {
     char scope[CF_IDENT_SIZE];
     size_t length = 0;
     if (base == UINT16_MAX) {
-        int record = vala_find_record(p, space, name);
+        int record = type_record(p, space, name, absolute);
         while (record < 0 && base == UINT16_MAX && vala_kind(p) == '.' &&
                p->unit->tokens[p->pos + 1].kind == V_ID) {
             if (length + name.len + 2 > sizeof(scope))
@@ -380,15 +393,15 @@ VType vala_type(VParser *p, bool required) {
             p->pos++;
             name = vala_name(p);
             base = vala_builtin_type(name, space);
-            if (base == UINT16_MAX) record = vala_find_record(p, space, name);
+            if (base == UINT16_MAX) record = type_record(p, space, name, absolute);
         }
         int delegate = -1;
         while (record >= 0 && vala_kind(p) == '.' && p->unit->tokens[p->pos + 1].kind == V_ID) {
             CfStr members = p->unit->records[record].member_space;
             if (!members.len) break;
             CfStr member = p->unit->tokens[p->pos + 1].text;
-            int nested = vala_find_record(p, members, member);
-            if (nested < 0) delegate = find_delegate(p, members, member);
+            int nested = type_record(p, members, member, absolute);
+            if (nested < 0) delegate = absolute ? local_delegate(p, members, member) : find_delegate(p, members, member);
             if (nested < 0 && delegate < 0) break;
             p->pos += 2;
             record = nested;
@@ -411,7 +424,7 @@ VType vala_type(VParser *p, bool required) {
             enum_kind = decl->enum_kind;
         }
         else if (base == UINT16_MAX) {
-            if (delegate < 0) delegate = find_delegate(p, space, name);
+            if (delegate < 0) delegate = absolute ? local_delegate(p, space, name) : find_delegate(p, space, name);
             if (delegate >= 0) base = (uint16_t)(V_DELEGATE_BASE + delegate);
         }
     }
