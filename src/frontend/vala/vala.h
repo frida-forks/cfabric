@@ -162,7 +162,7 @@ typedef struct {
     bool property_accessor, setter, automatic_accessor, class_constructor;
     bool class_block, class_method;
     bool native_virtual, native_required, native_slot_needed, native_array_terminated;
-    bool async, public_api, main_block, native_owned_string;
+    bool async, public_api, main_block, native_owned_string, variadic_sentinel;
 } VFunction;
 
 typedef struct {
@@ -222,6 +222,7 @@ typedef struct {
     bool compact, opaque, no_length, null_terminated, length_pos_set, receiver_last, ref_function_void, no_target, flags;
     bool modifies_receiver, floating;
     bool position_set, instance_pos_set, delegate_target_pos_set, destroy_notify_pos_set, scope_set;
+    bool sentinel_set, null_sentinel, format_function;
     bool error_pos_set;
     bool signal_detailed, signal_action, signal_no_recurse, signal_no_hooks;
     bool no_type_id;

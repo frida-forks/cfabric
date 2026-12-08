@@ -2158,6 +2158,23 @@ def test_utf8_byte_copy(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_glib_variadic_sentinel(directory, hosted):
+    source = fixture(directory, "glib_variadic_sentinel.vala", """
+        int main () {
+            string root = "/tmp";
+            string directory = GLib.Path.build_filename (root, "alpha");
+            string nested = GLib.Path.build_filename (directory, "beta", "file");
+            return nested == "/tmp/alpha/beta/file" && Path.build_filename (root) == root ? 42 : 1;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "glib_variadic_sentinel"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_glib_log_macros(directory, hosted):
     source = fixture(directory, "glib_log_macros.vala", """
         int main () {
@@ -6152,6 +6169,7 @@ def main():
         test_native_enum_constants(directory, hosted)
         test_struct_initializers(directory, hosted)
         test_utf8_byte_copy(directory, hosted)
+        test_glib_variadic_sentinel(directory, hosted)
         test_glib_log_macros(directory, hosted)
         test_native_namespace_prefixes(directory, hosted)
         test_glib_string_comparison(directory, hosted)

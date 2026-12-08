@@ -76,7 +76,10 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
     } else if (cf_str_eq(key, CF_STR_LIT("sentinel"))) {
         VToken sentinel = vala_peek(p);
         vala_expect(p, V_TEXT, "quoted variadic sentinel");
-        if (sentinel.text.len) cf_die(sentinel.line, "Vala: unsupported variadic sentinel");
+        attr->sentinel_set = true;
+        attr->null_sentinel = cf_str_eq(sentinel.text, CF_STR_LIT("NULL"));
+        if (sentinel.text.len && !attr->null_sentinel)
+            cf_die(sentinel.line, "Vala: unsupported variadic sentinel");
     } else if (cf_str_eq(key, CF_STR_LIT("error_pos"))) {
         attr->error_pos = position(p);
         attr->error_pos_set = true;
@@ -130,15 +133,17 @@ VAttributes vala_attributes(VParser *p) {
         bool compact = cf_str_eq(name, CF_STR_LIT("Compact"));
         bool flags = cf_str_eq(name, CF_STR_LIT("Flags"));
         bool signal = cf_str_eq(name, CF_STR_LIT("Signal"));
+        bool format_function = cf_str_eq(name, CF_STR_LIT("PrintfFormat")) ||
+                               cf_str_eq(name, CF_STR_LIT("ScanfFormat"));
+        if (format_function) attr.format_function = true;
         if (p->binding_source && (cf_str_eq(name, CF_STR_LIT("Version")) ||
                                   cf_str_eq(name, CF_STR_LIT("GIR")) ||
                                   cf_str_eq(name, CF_STR_LIT("Diagnostics")) ||
                                   cf_str_eq(name, CF_STR_LIT("NoReturn")) ||
                                   cf_str_eq(name, CF_STR_LIT("Deprecated")) ||
-                                  cf_str_eq(name, CF_STR_LIT("PrintfFormat")) ||
+                                  format_function ||
                                   cf_str_eq(name, CF_STR_LIT("HasEmitter")) ||
                                   cf_str_eq(name, CF_STR_LIT("FormatArg")) ||
-                                  cf_str_eq(name, CF_STR_LIT("ScanfFormat")) ||
                                   cf_str_eq(name, CF_STR_LIT("Immutable")) ||
                                   cf_str_eq(name, CF_STR_LIT("SimpleType")) ||
                                   cf_str_eq(name, CF_STR_LIT("IntegerType")))) {
