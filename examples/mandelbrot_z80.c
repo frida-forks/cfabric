@@ -1,19 +1,19 @@
 /* ============================================================================
- * 16-bit Fixed-Point (Q8.8) Mandelbrot for Z80
- *   - CP/M (ASCII):   ./cfabric --arch=z80 -DTARGET_CPM -o mandel.com examples/mandelbrot_z80.c
- *   - ZX Spectrum:    ./cfabric --arch=z80 -DTARGET_SPECTRUM -o mandel.bin examples/mandelbrot_z80.c
- *   - MSX:            ./cfabric --arch=z80 -DTARGET_MSX -o mandel.bin examples/mandelbrot_z80.c
+ * 16-bit Fixed-Point (Q4.6: 1.0 = 64, 4.0 = 256) Mandelbrot for Z80
+ *   - CP/M (ASCII): ./cfabric --arch=z80 -o mandel.com examples/mandelbrot_z80.c
  * ============================================================================ */
+
+int putchar(int c);
 
 static int mandel_iter(int cx, int cy) {
     int x = 0;
     int y = 0;
     int iter = 0;
     while (iter < 16) {
-        int xx = (x * x) >> 8;
-        int yy = (y * y) >> 8;
-        if (xx + yy > 1024) break; /* 4.0 in Q8.8 */
-        int xy = (x * y) >> 7;
+        int xx = (x * x) >> 6;
+        int yy = (y * y) >> 6;
+        if (xx + yy > 256) break; /* 4.0 in Q4.6 */
+        int xy = (x * y) >> 5;
         x = xx - yy + cx;
         y = xy + cy;
         iter = iter + 1;
@@ -21,19 +21,28 @@ static int mandel_iter(int cx, int cy) {
     return iter;
 }
 
+static void put_shade(int it) {
+    if (it >= 16) { putchar('#'); return; }
+    if (it >= 12) { putchar('*'); return; }
+    if (it >= 8)  { putchar('+'); return; }
+    if (it >= 4)  { putchar(':'); return; }
+    if (it >= 2)  { putchar('.'); return; }
+    putchar(' ');
+}
+
 int main(void) {
-    /* 32x24 grid over [-2.0, 1.0] x [-1.2, 1.2] in Q8.8 */
     int py = 0;
-    int total = 0;
-    while (py < 24) {
-        int cy = -307 + py * 26;
+    while (py < 22) {
+        int cy = -77 + py * 7;
         int px = 0;
-        while (px < 32) {
-            int cx = -512 + px * 24;
-            total = total + mandel_iter(cx, cy);
+        while (px < 48) {
+            int cx = -128 + px * 4;
+            int it = mandel_iter(cx, cy);
+            put_shade(it);
             px = px + 1;
         }
+        putchar(10);
         py = py + 1;
     }
-    return total;
+    return 0;
 }
