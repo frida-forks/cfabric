@@ -56,8 +56,10 @@ static int vala_relative_space(CfStr lexical, CfStr space, CfStr qualified) {
 }
 
 CfStr vala_qualified_space(const VParser *p, CfStr space) {
-    CfStr selected = space;
+    if (!space.len) return space;
+    CfStr selected = space, imported = {0};
     int depth = 0;
+    bool exact = false, ambiguous = false;
     for (uint16_t i = 0; i < p->unit->namespace_count; i++) {
         if (!p->unit->namespace_declared[i]) continue;
         CfStr candidate = cf_str_cstr(p->unit->namespaces[i]);
@@ -66,16 +68,20 @@ CfStr vala_qualified_space(const VParser *p, CfStr space) {
             depth = relative;
             selected = candidate;
         }
-    }
-    if (!depth && !vala_posix_profile()) {
-        for (uint16_t i = 0; i < p->unit->namespace_count; i++) {
-            if (!p->unit->namespace_declared[i]) continue;
-            CfStr candidate = cf_str_cstr(p->unit->namespaces[i]);
-            if (cf_str_eq(candidate, space)) return space;
-            if (vala_relative_space(CF_STR_LIT("GLib"), space, candidate)) selected = candidate;
+        exact |= cf_str_eq(candidate, space);
+        if (candidate.len <= space.len + 1) continue;
+        size_t parent_length = candidate.len - space.len - 1;
+        if (candidate.ptr[parent_length] != '.' ||
+            memcmp(candidate.ptr + parent_length + 1, space.ptr, space.len))
+            continue;
+        if (vala_is_imported(p, cf_str(candidate.ptr, parent_length))) {
+            ambiguous |= imported.len != 0;
+            imported = candidate;
         }
     }
-    return selected;
+    if (depth || exact) return selected;
+    if (ambiguous) cf_die(vala_line(p), "Vala: ambiguous namespace '%.*s'", CF_STR_FMT(space));
+    return imported.len ? imported : space;
 }
 
 static int nested_record(const VParser *p, CfStr name) {
@@ -97,6 +103,7 @@ int vala_find_record(const VParser *p, CfStr space, CfStr name) {
         int nested = nested_record(p, name);
         if (nested >= 0) return nested;
     }
+    if (space.len) space = vala_qualified_space(p, space);
     int found = -1, lexical = -1, implicit = -1, relative = 0;
     bool ambiguous = false;
     for (uint16_t i = 0; i < p->unit->record_count; i++) {

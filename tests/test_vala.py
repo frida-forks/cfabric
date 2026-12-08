@@ -1622,6 +1622,10 @@ def test_namespace_fields(directory, hosted):
             public string? saved;
             private int hidden = 1;
             public int finish (int value) { return value + hidden + file_counter; }
+            namespace Tools {
+                public struct Answer { public int value; }
+                public int value (Answer answer) { return answer.value; }
+            }
         }
     """)
     consumer = fixture(directory, "namespace_consumer.vala", """
@@ -1632,7 +1636,9 @@ def test_namespace_fields(directory, hosted):
             Shared.saved = numbers.name;
             increase (ref Shared.numbers.value);
             file_counter++;
-            return saved == "hello" && Shared.hidden == 1 ? finish (numbers.value + 2) : 1;
+            Tools.Answer answer = Tools.Answer ();
+            answer.value = finish (numbers.value + 2);
+            return saved == "hello" && Shared.hidden == 1 ? Tools.value (answer) : 1;
         }
     """)
     args = (CFABRIC, "--profile=posix")
