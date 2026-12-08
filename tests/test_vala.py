@@ -4515,6 +4515,32 @@ def test_native_unwrapped_virtual(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_native_boxed_signal(directory, hosted):
+    if not shutil.which("pkg-config") or run("pkg-config", "--exists", "json-glib-1.0").returncode:
+        return
+    source = fixture(directory, "native_boxed_signal.vala", """
+        class Relay : Object {
+            public signal void data_received (Json.Array data);
+        }
+        int main () {
+            var relay = new Relay ();
+            int received = 0;
+            relay.data_received.connect ((data) => { received = (int) data.get_int_element (0); });
+            var array = new Json.Array ();
+            array.add_int_element (42);
+            relay.data_received (array);
+            return received;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "json-glib-1.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_boxed_signal"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_signal_weakref(directory, hosted):
     source = fixture(directory, "native_signal_weakref.vala", """
         class Relay : Object {
@@ -6727,6 +6753,7 @@ def main():
         test_native_notify(directory, hosted)
         test_native_virtual_signal(directory, hosted)
         test_native_unwrapped_virtual(directory, hosted)
+        test_native_boxed_signal(directory, hosted)
         test_native_signal_weakref(directory, hosted)
         test_native_signal_arrays(directory, hosted)
         test_class_fields(directory, hosted)

@@ -89,7 +89,9 @@ VExpr vala_typeof(VParser *p, VType type) {
                                      .result = vala_gtype(), .flags = V_BIND_GOBJECT};
         return vala_call_binding(p, &error_type, NULL, 0);
     }
-    if (vala_has_gtype(p, type) || (vala_is_enum(type) && type.base >= TY_STRUCT_BASE)) {
+    bool native_boxed = (vala_is_compact(p, type) || vala_is_struct(p, type)) &&
+        p->unit->records[type.base - TY_STRUCT_BASE].type_function;
+    if (native_boxed || vala_has_gtype(p, type) || (vala_is_enum(type) && type.base >= TY_STRUCT_BASE)) {
         VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
         const char *symbol = record->type_function;
         if (symbol) {

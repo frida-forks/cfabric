@@ -287,8 +287,12 @@ static void install_signals(VParser *p, uint16_t record, uint16_t klass);
 static void emit_property_bridge(VParser *p, const VRecord *record, bool setter);
 
 static bool supported_signal_type(VParser *p, VType type) {
-    return !type.unowned && !type.array && !type.boxed_value &&
-           (type.stars || type.base == V_GTYPE || property_type(p, type).suffix);
+    if (type.unowned || type.array || type.boxed_value) return false;
+    if (vala_is_compact(p, type)) {
+        const VRecord *record = &p->unit->records[type.base - TY_STRUCT_BASE];
+        return record->type_function && vala_can_retain_class(p, type);
+    }
+    return type.stars || type.base == V_GTYPE || property_type(p, type).suffix;
 }
 
 void vala_prepare_gtypes(VParser *p) {
