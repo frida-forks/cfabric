@@ -145,7 +145,7 @@ void vala_preserve_async_values(VParser *p) {
     if (!state->count) return;
     IPCore *core = p->core;
     /* Values from the prologue are recomputed by each call to the resume function. */
-    uint32_t first = state->dispatch_node + 1, count = g_cf.node_count - first;
+    uint32_t first = state->body_start, count = g_cf.node_count - first;
     size_t words = (count + core->num_locals + 63) / 64;
     Node *nodes = malloc(count * sizeof(*nodes));
     uint16_t *map = malloc(count * sizeof(*map));
@@ -161,6 +161,8 @@ void vala_preserve_async_values(VParser *p) {
     uint32_t scratch = core->local_mem_bytes ? frame_storage(p, core->local_mem_bytes, 16) : 0;
     core->local_mem_bytes = 0;
     g_cf.node_count = first;
+    /* Resume dispatch precedes its targets so the prologue values stay live along each forward edge. */
+    vala_emit_async_dispatcher(p);
     for (uint32_t i = 0; i < count; i++) {
         Node node;
         if (nodes[i].op == OP_ARG) {

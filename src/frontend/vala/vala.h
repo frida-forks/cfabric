@@ -435,8 +435,8 @@ typedef struct {
 typedef struct {
     VResumePoint *points;
     size_t count, capacity;
-    uint32_t size, dispatcher, first;
-    uint16_t task, result, source, frame, dispatch_node;
+    uint32_t size, first, body_start;
+    uint16_t task, result, source, frame;
 } VAsyncState;
 
 typedef struct VLoop {
@@ -641,6 +641,7 @@ void vala_define_async(VParser *p, VFunction *fn, const CType *types, const doub
 void vala_async_enter(VParser *p, VAsyncState *state);
 void vala_async_leave(VParser *p);
 void vala_preserve_async_values(VParser *p);
+void vala_emit_async_dispatcher(VParser *p);
 void vala_clear_object_batches(VUnit *unit);
 bool vala_core_lowered(VParser *p, const IPCore *core);
 void vala_save_object_batch(VParser *p, bool final);

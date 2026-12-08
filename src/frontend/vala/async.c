@@ -156,10 +156,9 @@ void vala_async_enter(VParser *p, VAsyncState *state) {
     }
     if (p->function->error_count)
         p->error_out = vala_node(p, OP_ADD_IMM, FLAG_PURE, 0, state->frame, V_NONE, V_NONE, ASYNC_ERROR);
-    state->dispatcher = cf_new_label(vala_line(p));
     state->first = cf_new_label(vala_line(p));
-    /* Keep the straight-line source control flow until definite assignment has run. */
-    state->dispatch_node = vala_node(p, OP_NOP, 0, 0, V_NONE, V_NONE, V_NONE, state->dispatcher);
+    /* Keep the source control flow until definite assignment has run. */
+    state->body_start = g_cf.node_count;
     vala_branch(p, OP_LABEL, V_NONE, state->first);
 }
 
@@ -361,14 +360,8 @@ static void emit_source_callback(VParser *p, const VFunction *fn) {
     core->end_node = g_cf.node_count;
 }
 
-void vala_async_leave(VParser *p) {
+void vala_emit_async_dispatcher(VParser *p) {
     VAsyncState *state = p->async;
-    IPCore *core = p->core;
-    vala_preserve_async_values(p);
-    g_cf.nodes[state->dispatch_node].op = OP_JMP;
-    for (size_t i = 0; i < state->count; i++)
-        g_cf.nodes[state->points[i].suspend].op = OP_RET;
-    vala_branch(p, OP_LABEL, V_NONE, state->dispatcher);
     VExpr current = vala_rvalue(p, frame_value(VT(TY_U32), state->frame, ASYNC_STATE));
     vala_branch(p, OP_BRZ, current.wire, state->first);
     for (size_t i = 0; i < state->count; i++) {
@@ -378,6 +371,14 @@ void vala_async_leave(VParser *p) {
     }
     vala_abort_unless(p, vala_int(p, 0));
     vala_node(p, OP_RET, 0, 0, V_NONE, V_NONE, V_NONE, 0);
+}
+
+void vala_async_leave(VParser *p) {
+    VAsyncState *state = p->async;
+    IPCore *core = p->core;
+    vala_preserve_async_values(p);
+    for (size_t i = 0; i < state->count; i++)
+        g_cf.nodes[state->points[i].suspend].op = OP_RET;
     core->end_node = g_cf.node_count;
     free(state->points);
     emit_begin(p, p->function, state->size);
