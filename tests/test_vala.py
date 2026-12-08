@@ -6206,11 +6206,13 @@ def test_generic_array_sort(directory, hosted):
             int direction = -1;
             values.sort_with_data ((a, b) => direction * (a.rank - b.rank));
             if (values[0].rank != 42 || values[2].rank != -2) return 1;
+            values.sort ((a, b) => a.rank - b.rank);
+            if (values[0].rank != -2 || values[2].rank != 42) return 2;
             var numbers = new GLib.GenericArray<int> ();
             numbers.add (42);
             numbers.add (-7);
             numbers.add (1);
-            numbers.sort_with_data ((a, b) => a - b);
+            numbers.sort ((a, b) => a - b);
             return numbers[0] == -7 && numbers[2] == 42 ? 42 : 2;
         }
     """)

@@ -231,7 +231,7 @@ static void emit_array_sort(VParser *p, const VRecord *record) {
     uint16_t left = vala_read_parameter(p, pointer);
     uint16_t right = vala_read_parameter(p, pointer);
     uint16_t context = vala_read_parameter(p, pointer);
-    VType compare_type = VT(V_DELEGATE_BASE + record->collection_compare - 1);
+    VType compare_type = VT(V_DELEGATE_BASE + record->collection_compare[0] - 1);
     VExpr compare = vala_value(compare_type, vala_load_pointer(p, context, 0));
     compare.length = vala_load_pointer(p, context, cf_ptr_size());
     VExpr args[MAX_CALL_ARGS] = {
@@ -453,28 +453,33 @@ static VExpr element_result(VParser *p, VType type, uint16_t wire) {
     return vala_convert(p, vala_value(VT(TY_I64), wire), type, true);
 }
 
-VType vala_collection_sort_type(VParser *p, VType array) {
+VType vala_collection_sort_type(VParser *p, VType array, bool no_target) {
     VUnit *u = p->unit;
     VRecord *record = &u->records[array.base - TY_STRUCT_BASE];
-    if (!record->collection_compare) {
+    uint16_t *compare = &record->collection_compare[no_target];
+    if (!*compare) {
         if (u->delegate_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many delegate types");
         uint16_t id = u->delegate_count++;
-        u->delegates[id] = (VDelegate){.name = CF_STR_LIT("CompareDataFunc"), .space = CF_STR_LIT("GLib"),
-                                      .enclosing = V_NO_RECORD, .result = VT(TY_I32), .count = 2,
-                                      .params = (uint32_t)u->param_count};
+        u->delegates[id] = (VDelegate){
+            .name = no_target ? CF_STR_LIT("CompareFunc") : CF_STR_LIT("CompareDataFunc"),
+            .space = CF_STR_LIT("GLib"), .enclosing = V_NO_RECORD, .result = VT(TY_I32),
+            .count = 2, .params = (uint32_t)u->param_count, .no_target = no_target,
+        };
         u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), u->param_count + 2);
         VType item = record->element_type;
         item.unowned = reference_element(p, item);
         u->params[u->param_count++] = (VParam){.type = item};
         u->params[u->param_count++] = (VParam){.type = item};
-        record->collection_compare = id + 1;
+        *compare = id + 1;
     }
-    return VT(V_DELEGATE_BASE + record->collection_compare - 1);
+    return VT(V_DELEGATE_BASE + *compare - 1);
 }
 
-void vala_collection_sort(VParser *p, VExpr array, VExpr compare) {
+void vala_collection_sort(VParser *p, VExpr array, VExpr compare, bool no_target) {
     VRecord *record = &p->unit->records[array.type.base - TY_STRUCT_BASE];
-    compare = vala_convert(p, compare, vala_collection_sort_type(p, array.type), false);
+    compare = vala_convert(p, compare, vala_collection_sort_type(p, array.type, no_target), false);
+    /* The shared trampoline handles a plain callback via a null target. */
+    (void)vala_collection_sort_type(p, array.type, false);
     if (!record->collection_sort) {
         uint16_t id = vala_native_core(p, "array_sort", 3);
         g_cf.cores[id].ret_type = vala_abi_type(VT(TY_I32));

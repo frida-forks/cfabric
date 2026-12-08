@@ -1214,13 +1214,14 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         VExpr args[MAX_CALL_ARGS];
         VTemporary temporary;
         track_temporary(p, &temporary, &receiver);
+        bool sort = cf_str_eq(name, CF_STR_LIT("sort"));
         if (p->unit->records[record].collection == V_COLLECTION_ARRAY &&
-            cf_str_eq(name, CF_STR_LIT("sort_with_data"))) {
+            (sort || cf_str_eq(name, CF_STR_LIT("sort_with_data")))) {
             vala_expect(p, '(', "'('");
-            VExpr compare = vala_expected_expr(p, vala_collection_sort_type(p, receiver.type));
+            VExpr compare = vala_expected_expr(p, vala_collection_sort_type(p, receiver.type, sort));
             vala_expect(p, ')', "')' after comparator");
             p->temporaries = temporary.parent;
-            vala_collection_sort(p, receiver, compare);
+            vala_collection_sort(p, receiver, compare, sort);
             return vala_value(VT(TY_VOID), V_NONE);
         }
         if ((decl->collection == V_COLLECTION_HASH || decl->collection == V_COLLECTION_SET) &&

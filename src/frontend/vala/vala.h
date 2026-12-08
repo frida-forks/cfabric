@@ -116,7 +116,7 @@ typedef struct {
     uint16_t static_construct_block, static_init_core;
     uint16_t class_construct_block, base_init;
     uint32_t class_private_size;
-    uint16_t struct_copy[2], struct_clear, collection_destroy, collection_compare, collection_sort;
+    uint16_t struct_copy[2], struct_clear, collection_destroy, collection_compare[2], collection_sort;
     uint16_t collection_visit;
     uint32_t static_once;
     VType key_type, element_type;
@@ -601,8 +601,8 @@ typedef struct {
 const VHashMethod *vala_hash_method(CfStr name);
 VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args, uint8_t count);
 VExpr vala_collection_method(VParser *p, VExpr storage, VExpr receiver, CfStr name, VExpr *args, uint8_t count);
-VType vala_collection_sort_type(VParser *p, VType array);
-void vala_collection_sort(VParser *p, VExpr array, VExpr compare);
+VType vala_collection_sort_type(VParser *p, VType array, bool no_target);
+void vala_collection_sort(VParser *p, VExpr array, VExpr compare, bool no_target);
 VType vala_collection_foreach_type(VParser *p, VType type);
 void vala_collection_foreach(VParser *p, VExpr table, VExpr callback);
 bool vala_collection_release(VParser *p, VExpr value);
