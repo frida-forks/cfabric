@@ -636,8 +636,7 @@ VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *ar
 
     VExpr output_addresses[MAX_CALL_ARGS];
     for (uint8_t i = inputs; i < count; i++) {
-        const VParam *param = &p->unit->params[fn->params + i];
-        if (param->default_null && args[i].type.base == V_NULL) continue;
+        if (args[i].type.base == V_NULL) continue;
         if (args[i].argument_mode != V_OUT) cf_die(vala_line(p), "Vala: expected an async output argument");
         VType pointer_type = VP(TY_VOID);
         output_addresses[i - inputs] = vala_async_local(p, pointer_type);

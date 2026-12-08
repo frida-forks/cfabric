@@ -135,7 +135,7 @@ static VExpr invoke_async(VParser *p, VFunction *fn, VExpr receiver, CfStr opera
             if (count == expected) cf_die(vala_line(p), "Vala: too many async arguments");
             const VParam *param = &p->unit->params[fn->params + count];
             enum VParamMode mode = vala_arg_mode(p);
-            bool omitted = param->mode == V_OUT && param->default_null && mode == V_IN &&
+            bool omitted = param->mode == V_OUT && !param->type.array && mode == V_IN &&
                            vala_at_word(p, CF_STR_LIT("null"));
             if (mode != param->mode && !omitted) cf_die(vala_line(p), "Vala: incorrect async argument direction");
             VExpr value = vala_expected_expr(p, param->type);

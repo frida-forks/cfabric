@@ -1009,7 +1009,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     for (uint8_t i = 0; i < function->count; i++) {
         const VParam *param = &p->unit->params[function->params + i];
         VType type = param->type;
-        if (param->mode == V_OUT && param->default_null && !type.array && args[i].type.base == V_NULL) {
+        if (param->mode == V_OUT && !type.array && args[i].type.base == V_NULL) {
             omitted_out[i] = true;
             lowered[used++] = vala_value(type, args[i].wire);
             continue;

@@ -2611,6 +2611,7 @@ def test_native_sized_input(directory, hosted):
                 size_t written;
                 string message = "abcλ42";
                 if (!stream.write_all (message.data[3:], out written, null)) return 1;
+                if (!stream.write_all ("!".data, null)) return 4;
                 stream.close ();
                 return written == 4 ? 42 : 2;
             }} catch (GLib.Error error) {{ return 3; }}
@@ -2618,10 +2619,12 @@ def test_native_sized_input(directory, hosted):
     """)
     args = (CFABRIC, "--pkg", "gio-2.0")
     expect(run(*args, source), code=42)
+    assert destination.read_text() == "λ42!"
     if hosted:
         executable = directory / "native_sized_input"
         expect(run(*args, "-o", executable, source))
         expect(run(executable), code=42)
+        assert destination.read_text() == "λ42!"
 
 
 def test_generic_callbacks(directory, hosted):
@@ -2826,7 +2829,8 @@ def test_async(directory, hosted):
                 size_t written;
                 if (!(yield stream.output_stream.write_all_async (payload (), 0, null, out written)))
                     return 1;
-                if (written != 4) return 2;
+                if (written != 4 || !(yield stream.output_stream.write_all_async (payload (), 0, null, null)))
+                    return 2;
                 stream.seek (0, GLib.SeekType.SET);
                 uint8[] read = new uint8[4];
                 size_t received;
