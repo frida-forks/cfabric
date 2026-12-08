@@ -140,7 +140,7 @@ void cf_frontend_compile(CfLanguage language, const char *source, const char *pa
     case CF_LANG_FAB: fab_compile_pipeline(source); return;
 #endif
 #if CF_FRONTEND_VALA
-    case CF_LANG_VALA: vala_compile_pipeline(source); return;
+    case CF_LANG_VALA: vala_compile_pipeline(source, path); return;
 #endif
 #if CF_FRONTEND_TS
     case CF_LANG_TS: ts_compile_pipeline(source, path); return;

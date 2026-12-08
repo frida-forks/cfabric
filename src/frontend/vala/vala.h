@@ -169,12 +169,13 @@ typedef struct {
 typedef struct {
     uint16_t wire;
     int line;
-    uint32_t batch;
+    uint32_t source, batch;
 } VContractGuard;
 
 typedef struct {
     uint16_t function;
     int line;
+    uint32_t source;
     uint64_t known[CF_PARAM_WORDS], arguments[MAX_CALL_ARGS];
 } VContractCall;
 
@@ -356,6 +357,7 @@ typedef struct {
     VImport *imports;
     size_t import_count, import_capacity;
     uint32_t lex_source;
+    const char *source_path;
     const char *const *paths;
     char **inputs;
     size_t input_count, input_capacity;
@@ -503,7 +505,8 @@ typedef struct {
 } VBinding;
 
 void *vala_grow(void *data, size_t *capacity, size_t element, size_t needed);
-void vala_lex(VUnit *unit, const char *source);
+void vala_lex(VUnit *unit, const char *source, const char *path);
+void vala_warn(const VUnit *u, uint32_t source, int line, const char *fmt, ...);
 void vala_check_views(VParser *p);
 void vala_note_assignment(VParser *p, VExpr value, enum VAssignmentKind kind);
 void vala_check_assignments(VParser *p);
@@ -803,6 +806,7 @@ void vala_branch(VParser *p, uint8_t op, uint16_t condition, uint32_t label);
 
 static inline const char *vala_source_path(const VUnit *u, uint32_t source) {
     if (source < u->input_count) return u->paths[source];
+    if (source == 0 && u->source_path) return u->source_path;
     if (source < u->lex_source && u->lex_source - source <= u->source_count)
         return u->sources[u->source_count - (u->lex_source - source)].path;
     return NULL;

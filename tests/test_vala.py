@@ -6218,6 +6218,31 @@ def test_defaults_after_outputs(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_diagnostic_locations(directory):
+    source = fixture(directory, "diagnostic.vala",
+                     "void empty (out int value) {\n    value++;\n}\nvoid main () {}\n")
+    result = run(CFABRIC, "--emit-only", source)
+    expect(result)
+    assert f"{source}:2: warning: Vala: possibly unassigned out parameter 'value'" in result.stderr, result.stderr
+
+    bad = fixture(directory, "unknown.vala", "\nint main () { return missing; }\n")
+    result = run(CFABRIC, "--emit-only", bad)
+    assert result.returncode == 1 and f"{bad}:2: Vala: unknown name 'missing'" in result.stderr, result.stderr
+
+    contract = fixture(directory, "guard.vala",
+                       "int checked (int n)\n    requires (n > 0) { return n; }\n")
+    caller = fixture(directory, "caller.vala", "int main () { return checked (0); }")
+    result = run(CFABRIC, "--emit-only", caller, contract)
+    expect(result)
+    assert f"{caller}:1: warning: Vala: call to 'checked'" in result.stderr, result.stderr
+    assert f"violates its precondition ({contract}:2)" in result.stderr, result.stderr
+
+    binding = fixture(directory, "broken-location.vapi",
+                      '\nnamespace Broken { public const string TEXT = "unterminated;\n')
+    result = run(CFABRIC, "--emit-only", "--vapidir", directory, "--pkg", binding.stem, caller)
+    assert result.returncode == 1 and f"{binding}:2: Vala: unterminated literal" in result.stderr, result.stderr
+
+
 def main():
     enabled = run(CFABRIC, "--lang=vala", "--emit-only", "-e", "void main () {}")
     disabled = enabled.returncode and "disabled at build time" in enabled.stderr
@@ -6234,6 +6259,7 @@ def main():
         hosted = platform.machine() in ("arm64", "aarch64")
         test_source_semantics(directory, hosted)
         test_defaults_after_outputs(directory, hosted)
+        test_diagnostic_locations(directory)
         test_regex_literals(directory, hosted)
         test_array_membership(directory, hosted)
         test_posix_realpath(directory, hosted)

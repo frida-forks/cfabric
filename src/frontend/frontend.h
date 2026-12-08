@@ -50,7 +50,7 @@ int cf_link_sources(CfLanguage language, const char *const *paths, int n,
                     const char *const *defs, int n_defs, int emit_only);
 
 #if CF_FRONTEND_VALA
-void vala_compile_pipeline(const char *source);
+void vala_compile_pipeline(const char *source, const char *path);
 void vala_compile_files(const char *const *paths, int count);
 void vala_clear_inputs(void);
 void vala_prepare_bindings(bool posix);

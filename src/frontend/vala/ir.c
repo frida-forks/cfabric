@@ -1169,7 +1169,9 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         u->contract_calls = vala_grow(u->contract_calls, &u->contract_call_capacity,
                                      sizeof(*u->contract_calls), u->contract_call_count + 1);
         VContractCall *site = &u->contract_calls[u->contract_call_count++];
-        *site = (VContractCall){.function = (uint16_t)(contracts - u->functions), .line = vala_line(p)};
+        VToken token = vala_peek(p);
+        *site = (VContractCall){.function = (uint16_t)(contracts - u->functions),
+                                .line = token.line, .source = token.source};
         for (uint8_t i = 0; i < used; i++)
             if (vala_contract_value(p, lowered[i].wire, &site->arguments[i]))
                 site->known[i / 64] |= UINT64_C(1) << (i % 64);

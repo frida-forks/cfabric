@@ -1,6 +1,7 @@
 #include "vala.h"
 
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdlib.h>
 
 void *vala_grow(void *data, size_t *capacity, size_t element, size_t needed) {
@@ -250,10 +251,24 @@ static const char *lex_tokens(VUnit *unit, const char *source, int *current_line
     }
 }
 
-void vala_lex(VUnit *unit, const char *source) {
+void vala_lex(VUnit *unit, const char *source, const char *path) {
+    const char *previous = g_cf.diagnostic_file;
+    g_cf.diagnostic_file = path;
     int line = 1;
     lex_tokens(unit, source, &line, 0);
     unit->lex_source++;
+    g_cf.diagnostic_file = previous;
+}
+
+void vala_warn(const VUnit *u, uint32_t source, int line, const char *fmt, ...) {
+    const char *file = vala_source_path(u, source);
+    if (file) fprintf(stderr, "cfabric: %s:%d: warning: Vala: ", file, line);
+    else fprintf(stderr, "cfabric: line %d: warning: Vala: ", line);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
 }
 
 static unsigned char literal_byte(VToken token, size_t *index) {

@@ -2495,8 +2495,8 @@ void vala_check_error_effect(VParser *p, VErrorSpec effect) {
     if (p->function->error_count &&
         vala_error_covered(p, p->function->errors, p->function->error_count, effect)) return;
     CfStr name = p->unit->records[effect.domain].name;
-    int line = vala_line(p);
-    fprintf(stderr, "cfabric: line %d: warning: Vala: unhandled error '%.*s'\n", line, CF_STR_FMT(name));
+    VToken token = vala_peek(p);
+    vala_warn(p->unit, token.source, token.line, "unhandled error '%.*s'", CF_STR_FMT(name));
 }
 
 static void emit_finally(VParser *p, const VTry *scope) {
@@ -2772,15 +2772,15 @@ static void emit_contracts(VParser *p, uint32_t start, const VExpr *result, bool
         uint64_t value;
         if (vala_contract_value(p, wire, &value)) {
             if (value) continue;
-            fprintf(stderr, "cfabric: line %d: warning: Vala: %s in '%.*s' is false on this path\n",
-                    token->line, precondition ? "precondition" : "postcondition",
-                    CF_STR_FMT(p->function->name));
+            vala_warn(p->unit, token->source, token->line, "%s in '%.*s' is false on this path",
+                      precondition ? "precondition" : "postcondition", CF_STR_FMT(p->function->name));
         } else if (pure_prefix) {
             VUnit *u = p->unit;
             u->contract_guards = vala_grow(u->contract_guards, &u->contract_guard_capacity,
                                            sizeof(*u->contract_guards), u->contract_guard_count + 1);
             u->contract_guards[u->contract_guard_count++] = (VContractGuard){
-                .wire = wire, .line = token->line, .batch = (uint32_t)u->object_batch_count,
+                .wire = wire, .line = token->line, .source = token->source,
+                .batch = (uint32_t)u->object_batch_count,
             };
             p->function->guard_count++;
         }
@@ -4302,8 +4302,9 @@ static void check_contract_calls(VParser *p) {
             const Node *nodes = guard->batch < u->object_batch_count ? u->object_batches[guard->batch].nodes : g_cf.nodes;
             if (!vala_contract_guard(p, nodes, guard->wire, site, &value) || value)
                 continue;
-            fprintf(stderr, "cfabric: line %d: warning: Vala: call to '%.*s' violates its precondition (line %d)\n",
-                    site->line, CF_STR_FMT(fn->name), guard->line);
+            const char *file = vala_source_path(u, guard->source);
+            vala_warn(u, site->source, site->line, "call to '%.*s' violates its precondition (%s%s%d)",
+                      CF_STR_FMT(fn->name), file ? file : "line ", file ? ":" : "", guard->line);
             break;
         }
     }
@@ -4336,10 +4337,11 @@ void vala_clear_inputs(void) {
     vala_clear_object_batches(&unit);
     g_cf.diagnostic_file = NULL;
     while (unit.input_count) free(unit.inputs[--unit.input_count]);
+    unit.source_path = NULL;
     unit.paths = NULL;
 }
 
-static void compile_sources(const char *source, const char *const *paths, int count) {
+static void compile_sources(const char *source, const char *path, const char *const *paths, int count) {
     vala_clear_inputs();
     int64_t start = cf_now_ns();
     cf_reset_ir();
@@ -4369,8 +4371,9 @@ static void compile_sources(const char *source, const char *const *paths, int co
     unit.thread_pool_worker = V_NONE;
     unit.token_count = 0;
     unit.lex_source = 0;
+    unit.source_path = path;
     unit.paths = paths;
-    if (source) vala_lex(&unit, source);
+    if (source) vala_lex(&unit, source, path);
     for (int i = 0; i < count; i++) {
         const char *text = cf_load_source(paths[i]);
         if (!text) {
@@ -4385,10 +4388,8 @@ static void compile_sources(const char *source, const char *const *paths, int co
         if (!copy) cf_die(0, "Vala: cannot allocate source text");
         unit.inputs[unit.input_count++] = copy;
         memcpy(copy, text, length);
-        g_cf.diagnostic_file = paths[i];
-        vala_lex(&unit, copy);
+        vala_lex(&unit, copy, paths[i]);
     }
-    g_cf.diagnostic_file = NULL;
     uint32_t source_end = (uint32_t)unit.token_count;
     vala_load_bindings(&unit);
     vala_project_bindings(&unit, source_end);
@@ -4482,12 +4483,12 @@ static void compile_sources(const char *source, const char *const *paths, int co
     vala_clear_inputs();
 }
 
-void vala_compile_pipeline(const char *source) {
-    compile_sources(source, NULL, 0);
+void vala_compile_pipeline(const char *source, const char *path) {
+    compile_sources(source, path, NULL, 0);
 }
 
 void vala_compile_files(const char *const *paths, int count) {
     if (g_cf.cli_flags & CLI_CHECKED)
         cf_die(0, "--checked is only supported by the C frontend");
-    compile_sources(NULL, paths, count);
+    compile_sources(NULL, NULL, paths, count);
 }

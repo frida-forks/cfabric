@@ -237,7 +237,7 @@ static void load_binding(VUnit *unit, const BindingPackage *package, bool posix)
     fclose(file);
     if (read != (size_t)length) cf_die(0, "Vala: cannot read binding '%s'", path);
     source->text[read] = '\0';
-    vala_lex(unit, source->text);
+    vala_lex(unit, source->text, source->path);
 }
 
 static void load_thread_binding(VUnit *unit) {
@@ -253,7 +253,7 @@ static void load_thread_binding(VUnit *unit) {
         "}";
     VBindingSource *source = binding_source(unit, "glib-thread.vapi", false, false);
     source->text = copy_text(text);
-    vala_lex(unit, source->text);
+    vala_lex(unit, source->text, source->path);
 }
 
 void vala_load_bindings(VUnit *unit) {
