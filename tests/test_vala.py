@@ -6459,6 +6459,60 @@ def test_generic_array_sort(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_class_member_initializer(directory, hosted):
+    source = fixture(directory, "class_member_initializer.vala", """
+        class TabBase : Object {
+            public string name = "base";
+            public int number { get; set; }
+        }
+        class Tab : TabBase {
+            public string[] kinds;
+            public Tab (int label) { step (label); }
+        }
+        errordomain BuildError { FAILED }
+        class Tracked : Object {
+            ~Tracked () { released++; }
+        }
+        class Failing : Object {
+            public Tracked value;
+            public Failing (Tracked argument) throws BuildError {
+                throw new BuildError.FAILED ("failed");
+            }
+        }
+        int released;
+        int order;
+        int step (int digit) {
+            order = order * 10 + digit;
+            return digit;
+        }
+        string title () {
+            step (2);
+            return "Images";
+        }
+        int main () {
+            Tab[] tabs = { new Tab (step (1)) {
+                name = title (), kinds = {"Gif", "Image"}, number = step (3), name = "Ready",
+            } };
+            Tab tab = tabs[0];
+            if (order != 1231 || tab.name != "Ready" || tab.kinds.length != 2 || tab.kinds[1] != "Image")
+                return 1;
+            try {
+                new Failing (new Tracked ()) { value = new Tracked () };
+                return 2;
+            } catch (BuildError e) {
+                if (released != 2) return 3;
+            }
+            return tab.number + 39;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "class_member_initializer"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_object_constructor_prelude(directory, hosted):
     source = fixture(directory, "object_constructor_prelude.vala", """
         public class Constructed : GLib.Object {
@@ -7632,6 +7686,7 @@ def main():
         test_generic_array_steal(directory, hosted)
         test_list_remove(directory, hosted)
         test_object_constructor_prelude(directory, hosted)
+        test_class_member_initializer(directory, hosted)
         test_native_weakref(directory, hosted)
         test_native_floating_variants(directory, hosted)
         test_native_gvalue(directory, hosted)

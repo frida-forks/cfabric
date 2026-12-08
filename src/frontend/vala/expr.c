@@ -1,6 +1,7 @@
 #include "vala.h"
 #include <dlfcn.h>
 #include <float.h>
+#include <stdlib.h>
 
 static VExpr expression(VParser *p, int minimum);
 static VExpr literal_string(VParser *p, const char *text);
@@ -344,6 +345,56 @@ static VExpr initialize_struct(VParser *p, uint16_t record, VExpr value) {
     return value;
 }
 
+typedef struct VMemberInitializer {
+    struct VMemberInitializer *next;
+    uint32_t field;
+    VExpr value;
+    VTemporary temporary;
+} VMemberInitializer;
+
+static VExpr construct_initialized_class(VParser *p, uint16_t record, VFunction *ctor,
+                                          VExpr *args, uint8_t count) {
+    VMemberInitializer *first = NULL, **next = &first;
+    const VTemporary *outer = p->temporaries;
+    VTemporary arguments[MAX_CALL_ARGS];
+    for (uint8_t i = 0; i < count; i++) track_temporary(p, &arguments[i], &args[i]);
+    while (vala_kind(p) != '}') {
+        CfStr name = vala_name(p);
+        const VField *field = vala_field(p, record, name);
+        if (!field || field->static_member || field->class_member ||
+            (!field->property && !vala_can_access(p, field->record, field->private, field->protected)))
+            cf_die(vala_line(p), "Vala: no accessible instance member '%.*s'", CF_STR_FMT(name));
+        uint32_t index = (uint32_t)(field - p->unit->fields);
+        VType type = field->type;
+        vala_expect(p, '=', "'=' in member initializer");
+        VExpr source = vala_convert(p, vala_expected_expr(p, type), type, false);
+        if (vala_owns_field(p, type) || vala_is_struct(p, type))
+            source = vala_own(p, source);
+        VMemberInitializer *entry = malloc(sizeof(*entry));
+        if (!entry) cf_die(vala_line(p), "Vala: cannot allocate member initializer");
+        *entry = (VMemberInitializer){.field = index, .value = source};
+        *next = entry;
+        next = &entry->next;
+        track_temporary(p, &entry->temporary, &entry->value);
+        if (!vala_take(p, ',')) break;
+    }
+    vala_expect(p, '}', "'}' after member initializer");
+    /* The constructor call handles its own argument cleanup. */
+    p->temporaries = outer;
+    for (VMemberInitializer *entry = first; entry; entry = entry->next)
+        track_temporary(p, &entry->temporary, &entry->value);
+    VExpr object = vala_construct(p, record, ctor, args, count);
+    p->temporaries = outer;
+    while (first) {
+        VMemberInitializer *entry = first;
+        first = entry->next;
+        VExpr target = vala_member(p, &p->unit->fields[entry->field], object.wire);
+        vala_assign(p, target, entry->value, false);
+        free(entry);
+    }
+    return object;
+}
+
 static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
     const VRecord *record = &p->unit->records[record_id];
     if (record->thread_pool ||
@@ -372,6 +423,8 @@ static VExpr construct(VParser *p, uint16_t record_id, CfStr name) {
         args[count++] = vala_value(VP(TY_VOID), worker.wire);
         args[0] = vala_thread_pool_worker(p, callback);
     }
+    if (record->is_class && vala_take(p, '{'))
+        return construct_initialized_class(p, record_id, ctor, args, count);
     VExpr value = vala_construct(p, record_id, ctor, args, count);
     return vala_is_struct(p, value.type) ? initialize_struct(p, record_id, value) : value;
 }
