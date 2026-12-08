@@ -6447,6 +6447,8 @@ def test_borrowed_property_getters(directory, hosted):
     source = fixture(directory, "borrowed_property_getters.vala", """
         class Holder : Object {
             public Object child { get; set; }
+            private string[] paths = {"track"};
+            public string? path { get { return paths[0]; } }
             public Object forwarded { get { return child; } }
             public string label { get; set; default = "known"; }
             public string name { get { return label; } }
@@ -6457,7 +6459,7 @@ def test_borrowed_property_getters(directory, hosted):
             unowned Object? borrowed = holder.forwarded;
             unowned string name = holder.name;
             WeakRef weak = WeakRef (borrowed);
-            if (borrowed != holder.child || name != "known") return 1;
+            if (borrowed != holder.child || name != "known" || holder.path != "track") return 1;
             {
                 Value stored = Value (typeof (Object));
                 holder.get_property ("forwarded", ref stored);
