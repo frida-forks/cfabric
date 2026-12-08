@@ -4083,22 +4083,23 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSigna
     if (!vala_lambda_start(p)) return connect_signal_method(p, receiver, signal, detail, after, closing_paren(u, open));
     bool parens = vala_take(p, '(');
     uint8_t count = 0;
-    uint32_t params = (uint32_t)u->param_count;
+    CfStr names[MAX_CALL_ARGS];
     if (!parens || vala_kind(p) != ')') {
         do {
-            if (count == signal.count) cf_die(vala_line(p), "Vala: too many signal handler parameters");
-            CfStr name = vala_name(p);
-            VType type = u->params[signal.params + count].type;
-            u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), u->param_count + 1);
-            u->params[u->param_count++] = (VParam){.name = name, .type = type};
-            count++;
+            if (count > signal.count) cf_die(vala_line(p), "Vala: too many signal handler parameters");
+            names[count++] = vala_name(p);
         } while (parens && vala_take(p, ','));
     }
     if (parens) vala_expect(p, ')', "')' after signal handler parameters");
-    for (uint8_t i = count; i < signal.count; i++) {
+    bool has_sender = count == signal.count + 1;
+    CfStr sender_parameter = has_sender ? names[0] : (CfStr){0};
+    count -= has_sender;
+    uint32_t params = (uint32_t)u->param_count;
+    u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), u->param_count + signal.count);
+    for (uint8_t i = 0; i < signal.count; i++) {
         VType type = u->params[signal.params + i].type;
-        u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), u->param_count + 1);
-        u->params[u->param_count++] = (VParam){.type = type};
+        CfStr name = i < count ? names[i + has_sender] : (CfStr){0};
+        u->params[u->param_count++] = (VParam){.name = name, .type = type};
     }
     vala_expect(p, V_LAMBDA, "'=>' in signal callback");
     uint32_t body = p->pos;
@@ -4113,7 +4114,7 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSigna
     for (uint16_t i = p->local_count; i > 0; i--) {
         VLocal *local_var = &p->locals[i - 1];
         if (!references_name(p, body, end, local_var->name)) continue;
-        bool shadowed = false;
+        bool shadowed = has_sender && cf_str_eq(local_var->name, sender_parameter);
         for (uint8_t j = 0; j < count; j++) shadowed |= cf_str_eq(local_var->name, u->params[params + j].name);
         for (size_t j = first; j < u->capture_count; j++)
             shadowed |= cf_str_eq(local_var->name, u->captures[j].name);
@@ -4123,7 +4124,7 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSigna
         VCapture capture = {.name = local_var->name, .type = type, .offset = data_size,
                             .constant = local_var->constant, .boxed = value.boxed};
         if (!capture.constant.type.base) {
-            if ((!capture.boxed && (type.array || vala_is_delegate(type))) || vala_is_struct(p, type) ||
+            if ((!capture.boxed && (type.array || vala_is_delegate(type) || vala_is_struct(p, type))) ||
                 (vala_is_compact(p, type) && !vala_can_retain_class(p, type)) ||
                 type.stars || type.base == V_STRING ||
                 (value.place == V_MEMORY && !value.read_only && !value.boxed))
@@ -4182,6 +4183,7 @@ VExpr vala_connect_signal(VParser *p, VExpr receiver, VExpr sender, VNativeSigna
         .space = p->space, .body = body, .body_end = end, .captures = first, .record = p->record,
         .count = (uint32_t)u->capture_count - first, .callback = callback, .destroy = destroy,
         .params = params, .parameter_count = signal.count, .result = signal.result, .expression_body = expression_body,
+        .sender_parameter = sender_parameter, .sender_type = sender.type,
     };
     return connect_signal_callback(p, receiver, signal, detail, after, callback, context, destroy, false);
 }
@@ -4207,6 +4209,11 @@ static void lower_signal_closure(VParser *p, VSignalClosure closure) {
     IPCore *core = p->core = &g_cf.cores[closure.callback];
     core->start_node = g_cf.node_count;
     uint16_t sender = vala_read_parameter(p, VP(TY_VOID));
+    if (closure.sender_parameter.len) {
+        VExpr value = vala_value(closure.sender_type, sender);
+        value.type.unowned = value.read_only = true;
+        local(p, closure.sender_parameter, value, false);
+    }
     for (uint8_t i = 0; i < closure.parameter_count; i++) {
         const VParam *param = &p->unit->params[closure.params + i];
         VExpr value = parameter(p, param->type);

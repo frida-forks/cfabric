@@ -4467,6 +4467,36 @@ def test_signal_disconnection(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_native_signal_weakref(directory, hosted):
+    source = fixture(directory, "native_signal_weakref.vala", """
+        class Relay : Object {
+            public signal int lookup ();
+        }
+        Relay listen (Object object) {
+            var result = new Relay ();
+            WeakRef target = WeakRef (object);
+            result.lookup.connect ((sender) => {
+                return target.get () != null ? 40 : 2;
+            });
+            return result;
+        }
+        int main () {
+            var target = new Object ();
+            var relay = listen (target);
+            int before = relay.lookup ();
+            target = null;
+            return before + relay.lookup ();
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_signal_weakref"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_notify(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     if not pkg_config or run(pkg_config, "--exists", "gobject-2.0").returncode:
@@ -6615,6 +6645,7 @@ def main():
         test_named_signal_handlers(directory, hosted)
         test_signal_disconnection(directory, hosted)
         test_native_notify(directory, hosted)
+        test_native_signal_weakref(directory, hosted)
         test_class_fields(directory, hosted)
         test_class_methods(directory, hosted)
         test_class_properties(directory, hosted)
