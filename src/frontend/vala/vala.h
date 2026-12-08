@@ -155,6 +155,7 @@ typedef struct {
     uint32_t requires, ensures, first_guard, guard_count;
     uint32_t native_offset;
     CfStr native_member, native_header, export_name, async_owner;
+    const char *native_array_size;
     uint16_t record, core, virtual_slot, interface_implementation, interface_thunk;
     uint16_t constructor_target, accessor_origin, contract_core, dispatch_origin;
     uint16_t async_finish, async_resume, async_continue, async_finish_thunk;

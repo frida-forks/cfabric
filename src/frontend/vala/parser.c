@@ -698,11 +698,17 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         cf_die(vala_line(p), "Vala: too many functions");
     uint8_t native_array_length = 0;
     bool native_array_terminated = false;
+    const char *native_array_size = NULL;
     if (external && result.array) {
         VType element = vala_array_element(result);
-        if ((mods & MOD_ASYNC) || native_virtual)
+        /* GInetAddress returns a borrowed buffer whose size depends on its family. */
+        if (p->binding_source && attr.no_length && record &&
+            cf_str_eq(record->space, CF_STR_LIT("GLib")) &&
+            cf_str_eq(record->name, CF_STR_LIT("InetAddress")) && cf_str_eq(name, CF_STR_LIT("to_bytes")))
+            native_array_size = "g_inet_address_get_native_size";
+        if ((mods & MOD_ASYNC) || (native_virtual && !native_array_size))
             cf_die(vala_line(p), "Vala: native array returns require a synchronous nonvirtual function");
-        if (attr.no_length && !attr.null_terminated)
+        if (attr.no_length && !attr.null_terminated && !native_array_size)
             cf_die(vala_line(p), "Vala: native array returns require a length output or a terminator");
         if (attr.no_length && result.array > 1)
             cf_die(vala_line(p), "Vala: native multidimensional array returns require dimension lengths");
@@ -710,8 +716,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
             (vala_is_compact(p, element) && !result.unowned && !vala_can_retain_class(p, element)) ||
             (!vala_posix_profile() && vala_types_equal(element, VT(TY_BOOL))))
             cf_die(vala_line(p), "Vala: unsupported native array result element type");
-        native_array_terminated = attr.no_length;
-        if (!native_array_terminated)
+        native_array_terminated = attr.no_length && attr.null_terminated;
+        if (!attr.no_length)
             native_array_length = native_array_length_type(p, attr.array_length_type);
     }
     if (ctor && (mods & MOD_STATIC)) cf_die(vala_line(p), "Vala: a constructor cannot be static");
@@ -738,7 +744,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                       .abstract = (mods & MOD_ABSTRACT) != 0, .override = (mods & MOD_OVERRIDE) != 0,
                       .interface_implementation = implemented_interface,
                       .native_virtual = native_virtual, .native_required = native_required,
-                      .native_array_length = native_array_length,
+                      .native_array_length = native_array_length, .native_array_size = native_array_size,
                       .native_array_terminated = native_array_terminated,
                       .async = (mods & MOD_ASYNC) != 0,
                       .native_owned_string = p->binding_source && vala_owns_string(result),
@@ -907,7 +913,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         positions[abi_count] = -1;
         types[abi_count++] = vala_abi_type(receiver_type);
     }
-    if (!native_array_terminated) {
+    if (!native_array_terminated && !native_array_size) {
         if (abi_count + result.array > MAX_CALL_ARGS)
             cf_die(vala_line(p), "Vala: too many function parameters");
         double length = attr.length_pos_set ? attr.length_pos : -0.1;

@@ -4968,6 +4968,25 @@ def test_native_array_lengths(directory, hosted):
         assert run(executable, "bad-length").returncode < 0
 
 
+def test_inet_address_bytes(directory, hosted):
+    source = fixture(directory, "inet_address_bytes.vala", """
+        int main () {
+            var ipv4 = new InetAddress.from_string ("192.0.2.1");
+            var ipv6 = new InetAddress.from_string ("2001:db8::1");
+            unowned uint8[] address = ipv4.to_bytes ();
+            if (address.length != 4 || address[0] != 192 || address[3] != 1) return 1;
+            address = ipv6.to_bytes ();
+            return address.length == 16 && address[0] == 0x20 && address[15] == 1 ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gio-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "inet_address_bytes"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_native_terminated_arrays(directory, hosted):
     pkg_config = shutil.which("pkg-config")
     valac = shutil.which("valac")
@@ -6395,6 +6414,7 @@ def main():
         test_public_array_returns(directory, hosted)
         test_native_array_lengths(directory, hosted)
         test_native_terminated_arrays(directory, hosted)
+        test_inet_address_bytes(directory, hosted)
         test_owned_string_arrays(directory, hosted)
         test_owned_object_arrays(directory, hosted)
         test_owned_record_arrays(directory, hosted)

@@ -1096,7 +1096,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     if (function->receiver && function->receiver_last)
         lowered[used++] = vala_value(receiver_type, vala_rvalue(p, receiver).wire);
     VType length_type = VT(function->native_array_length ? function->native_array_length : TY_I32);
-    if (!function->native_array_terminated) {
+    if (!function->native_array_terminated && !function->native_array_size) {
         for (unsigned i = 0; i < function->result.array; i++) {
             uint16_t address = vala_stack(p, vala_size(p, length_type), vala_align(p, length_type));
             result.lengths[i] = address;
@@ -1201,6 +1201,10 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     if (delegate_result) result.length = vala_load_pointer(p, result.length, 0);
     else if (function->native_array_terminated) {
         result.length = vala_terminated_array_length(p, result);
+    } else if (function->native_array_size) {
+        VExpr size = reference_call(p, function->native_array_size, vala_gtype(),
+                                    vala_rvalue(p, receiver).wire, 0);
+        result.length = vala_convert(p, size, VT(TY_I32), true).wire;
     } else if (function->result.array) {
         for (unsigned i = 0; i < function->result.array; i++)
             result.lengths[i] = vala_node(p, OP_MEM_LD, FLAG_PURE, mem_kind(length_type),
