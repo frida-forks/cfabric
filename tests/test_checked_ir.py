@@ -516,6 +516,59 @@ long long checked_buffer(long long count, long long grown, long long index) {
                 assert run(root / "bounds", index, cwd=root, check=False).returncode < 0
 
 
+def test_source_strong_handles(compiler):
+    source = """\
+long long checked_ref(long long input, _Bool keep) {
+    __checked_ref owner;
+    __checked_ref alias;
+    __checked_ref moved;
+    if (__checked_alloc_ref(owner, input)) {
+        alias = __checked_retain(owner);
+        __checked_release_ref(owner);
+        if (keep) {
+            moved = __checked_move_ref(alias);
+            const long long *view = &moved;
+            long long value = *view;
+            __checked_release_ref(moved);
+            return value;
+        }
+    }
+    return -1;
+}
+"""
+    invalid = (
+        (source.replace("long long value = *view;\n            __checked_release_ref(moved);",
+                        "__checked_release_ref(moved);\n            long long value = *view;"),
+         "access conflicts with an active loan 'moved'"),
+        (source.replace("const long long *view", "long long *view"),
+         "a strong handle permits only"),
+        (source.replace("__checked_move_ref(alias)", "__checked_retain(owner)"),
+         "read of possibly released owner"),
+        (source.replace("moved = __checked_move_ref(alias);",
+                        "alias = __checked_retain(alias); moved = __checked_move_ref(alias);"),
+         "write would replace a possibly live owner"),
+    )
+    for mode in ("-O0", "-O2"):
+        for bad, diagnostic in invalid:
+            result = run(compiler, "--checked", mode, "--emit-only", "-e", bad, check=False)
+            assert result.returncode == 1 and diagnostic in result.stderr, result
+        if not hosted_arm64():
+            continue
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path, obj, harness = (root / name for name in ("ref.c", "ref.o", "main.c"))
+            path.write_text(source)
+            harness.write_text(
+                "#include <limits.h>\n"
+                "long long checked_ref(long long, _Bool);\n"
+                "int main(void) { return checked_ref(LLONG_MIN, 1) != LLONG_MIN ||\n"
+                "    checked_ref(42, 0) != -1; }\n"
+            )
+            run(compiler, "--checked", mode, "-c", "-o", obj, path)
+            run(os.environ.get("CC", "cc"), harness, obj, "-o", root / "ref")
+            run(root / "ref")
+
+
 def test_source_threads(compiler):
     child = """\
 __checked_worker void fill(__checked_mut_view data, long long count) {
@@ -743,6 +796,7 @@ def main():
             test_source_borrows(args.compiler.resolve())
             test_source_last_use(args.compiler.resolve())
             test_source_slices(args.compiler.resolve())
+            test_source_strong_handles(args.compiler.resolve())
             test_source_threads(args.compiler.resolve())
 
 

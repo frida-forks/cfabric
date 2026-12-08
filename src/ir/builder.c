@@ -5,6 +5,18 @@
 static uint32_t     s_param_type_count, s_body_param_count;
 static size_t       s_param_type_capacity, s_body_param_capacity;
 
+uint16_t cf_ir_update_refcount(uint16_t address, int32_t offset, bool retain, uint32_t overflow) {
+    bool guard = retain && overflow != UINT32_MAX;
+    if (g_cf.node_count > MAX_NODES - 4u - guard) cf_die(0, "netlist node limit exceeded");
+    uint16_t count = cf_ir_append(OP_MEM_LD, FLAG_PURE, MEM_I64, address, WIRE_NONE, WIRE_NONE, offset);
+    uint16_t one = cf_ir_append(OP_CONST, FLAG_PURE | FLAG_NONNEG, 0,
+                                WIRE_NONE, WIRE_NONE, WIRE_NONE, cf_add_const(1));
+    count = cf_ir_append(retain ? OP_ADD : OP_SUB, FLAG_PURE, 0, count, one, WIRE_NONE, 0);
+    if (guard) cf_ir_append(OP_BRZ, 0, 0, count, WIRE_NONE, WIRE_NONE, overflow);
+    cf_ir_append(OP_MEM_ST, 0, MEM_I64, address, WIRE_NONE, count, offset);
+    return count;
+}
+
 typedef struct {
     uint32_t length, next;
 } ArrayDimension;

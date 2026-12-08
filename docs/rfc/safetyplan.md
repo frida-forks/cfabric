@@ -27,7 +27,7 @@ tests. Keep it stable if the title or delivery order changes.
 | Area | Delivered in the current subset | Remaining work |
 | --- | --- | --- |
 | Checked C and typed IR | Opt-in CLI, a typed control-flow graph, definite initialization, whole-local moves, and conditional heap cleanup on normal returns. Checked C exposes slice allocation, resize, move, release, and bounds-checked entry borrows on hosted ARM64. | Qualify more exits and backends. Verify the shared bounded-memory RTL fixture and its request protocol. [SAF-001](#saf-001), [SAF-004–006](#saf-004), [SAF-008](#saf-008), [SAF-012](#saf-012), [SAF-018](#saf-018), [SAF-022](#saf-022). |
-| Borrows and calls | Checked C and Vala array views use last-use analysis across branches and loops. Typed IR tracks ownership of disjoint struct fields. Vala tracks borrowed lookups and invalidation through local `GLib.HashTable` aliases. | Add nested projections, reborrows, destructors, and checked reference-counted owners. Extend cleanup and ownership rules to exceptional exits and suspension. [SAF-009–011](#saf-009), [SAF-019–020](#saf-019), [SAF-024](#saf-024), [SAF-026](#saf-026). |
+| Borrows and calls | Checked C and Vala array views use last-use analysis across branches and loops. Typed IR tracks ownership of disjoint struct fields and strong handles to immutable heap cells. Vala tracks borrowed lookups and invalidation through local `GLib.HashTable` aliases. | Add nested projections, reborrows, destructors, and checked foreign reference-counted objects. Extend cleanup and ownership rules to exceptional exits and suspension. [SAF-009–011](#saf-009), [SAF-019–020](#saf-019), [SAF-024](#saf-024), [SAF-026](#saf-026). |
 | Nullability and provenance | C and Vala can eliminate some redundant null checks, and checked slices emit bounds guards. | Qualify checked nullable access end to end and track allocation identity, extent, alignment, and permissions for any admitted raw-pointer conversion. [SAF-007](#saf-007), [SAF-017](#saf-017), [SAF-023](#saf-023). |
 | Integer safety | The ordinary C path checks signed arithmetic and left shifts, division faults, full-width shift counts, and integer conversions to signed destinations. Unsupported frontend combinations are rejected. | Qualify the remaining targets and cover floating-point conversions and unchecked length and offset arithmetic. [SAF-025](#saf-025). |
 | Thread safety | Hosted ARM64 C checks builtin atomic alignment and orderings. Checked C can transfer an owned slice to a joinable worker and recover it after join. | Check scoped borrowed captures and shared mutation through verified primitives. Qualify atomics on additional targets. [SAF-013](#saf-013), [SAF-014](#saf-014). |
@@ -1089,11 +1089,64 @@ requires proof of uniqueness or a trusted access protocol. Tie each
 Track view invalidation separately when an object remains alive but a
 call can replace the storage behind the view.
 
-Qualify strong-reference copies, transfers, and cleanup using Vala's
-reference-management hooks. Cover rebinding or releasing the last known
-strong reference while an `unowned` view remains live. Add weak-reference
-reads when the runtime can upgrade them to an optional strong reference
-with a lifetime that covers the access.
+##### Native strong handles
+
+On hosted ARM64, checked C supports `__checked_ref` locals in the outer
+function block. `__checked_alloc_ref(handle, initial)` in an `if`
+condition allocates an immutable signed 64-bit cell. The handle is live
+only on the success edge and must be empty before allocation.
+
+```c
+long long read_ref(long long initial) {
+    __checked_ref source;
+    __checked_ref retained;
+    if (__checked_alloc_ref(source, initial)) {
+        retained = __checked_retain(source);
+        __checked_release_ref(source);
+        const long long *view = &retained;
+        return *view;
+    }
+    return -1;
+}
+```
+
+Compile the function to an object with
+`./cfabric --checked -c -o read_ref.o read_ref.c`. The caller uses the
+ordinary C ABI for the scalar parameter and result.
+
+- Use `__checked_retain(source)` to initialize an empty handle that owns
+  the same cell. Use `__checked_move_ref(source)` to transfer the handle
+  and empty the source without changing the count.
+- A `const long long *` borrowed with `&handle` leaves the count alone.
+  The verifier ties the view to the handle used to create it. To use the
+  cell after releasing that handle, borrow through a different live
+  handle. A release or move can follow the last use of the original view.
+- `__checked_release_ref(handle)` consumes the handle immediately. Each
+  normal return releases any handles still live in reverse declaration
+  order. The final release frees the cell. Allocation failure leaves
+  the destination empty.
+
+Frontends that build checked IR use `CF_CHECKED_STRONG_I64`,
+`CF_CHECKED_ALLOC_STRONG`, and `CF_CHECKED_RETAIN` alongside the existing
+move, borrow, release, and cleanup operations. Lowering manages the count
+and checks for overflow before incrementing it. The allocation and free
+hooks supply and reclaim storage. This first type is local, immutable,
+and thread-confined. Its borrows and handles cannot cross the function's
+ABI or transfer to a worker.
+
+Vala's native class lowering uses the same netlist helper for updating a
+count. It uses its own object layout and finalizers, and GObject references
+use their existing runtime hooks. Checked Vala object borrows, generic
+payloads, weak upgrades, synchronized access, and cleanup through errors
+or suspension remain open. For Vala, qualify strong-reference copies,
+transfers, and cleanup using the existing reference-management hooks.
+Cover rebinding or releasing the last known strong reference with a live
+`unowned` view as well as storage invalidation through collections.
+
+[Checked IR](../../src/ir/checked.h) ·
+[Checked C adapter](../../src/frontend/c/c_checked.c) ·
+[Native counter lowering](../../src/ir/builder.c) ·
+[Instrumented cleanup tests](../../tests/test_checked_heap.c)
 
 <a name="saf-025"></a>
 #### SAF-025 · Define and verify integer behavior
@@ -1170,6 +1223,7 @@ mode and target advertised with the full guarantee.
 | Mode and evidence | Current guarantee for the admitted operations | Open qualification |
 | --- | --- | --- |
 | Hosted ARM64 checked C and typed IR. Source diagnostics, native execution, and instrumented drops. | Definite initialization and moves, disjoint field ownership in typed IR, stack loans, and cleanup on modeled normal returns. Heap slice accesses use a bounds guard before computing the address. Allocation and release trust the paired runtime hooks. | Add checked nullable access and more projected borrows. Verify trusted ABI entry contracts and inspect the optimized failure path for each admitted memory operation. [Checked IR fixtures](../../tests/test_checked_ir.py) · [Heap and field fixtures](../../tests/test_checked_heap.c) |
+| Hosted ARM64 checked C strong handles. Source diagnostics, native objects, and instrumented frees. | Immutable cells, retained aliases, handle moves, shared borrows, and exactly one free on final release. Normal returns clean up conditionally live handles. | Qualify foreign object hooks, generic payloads, and thread transfer. [SAF-024](#saf-024) |
 | Hosted ARM64 checked C with joinable workers. Source diagnostics and native execution. | A successful spawn transfers one owned slice. The worker has exclusive access until join synchronizes and returns ownership. The lowering trusts the POSIX runtime's spawn and join contracts. | Shared borrowed captures, checked atomic access rights, and lock guards. [SAF-014](#saf-014) |
 | Vala `--checked-views`. Source diagnostics and native examples. | Last-use checking for read-only array views, direct call effects, and local string HashTable entry borrows. Array indexing and slicing are bounds-guarded. | Checked reference-counted object borrows, nullable dereferences, and cleanup through errors or suspension. [Vala regression tests](../../tests/test_vala.py) |
 | Ordinary C `--overflow-checks`. Hosted ARM64 and wasm runtime fixtures. | Guards for covered signed arithmetic and left shifts, divide and remainder faults, full-width shift counts, and integer conversions to signed destinations. | Cover floating-point-to-integer conversions and qualify x86-64 and RV64 runtime execution. [Arithmetic regression tests](../../tests/test_correctness_fixes.py) |

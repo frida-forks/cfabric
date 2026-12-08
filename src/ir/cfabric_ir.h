@@ -1113,6 +1113,9 @@ static inline uint16_t cf_ir_append(uint8_t op, uint8_t flags, uint8_t aux,
     g_cf.nodes[id] = (Node){op, flags, REG_NONE, aux, a, b, c, 0, imm};
     return id;
 }
+/* Update a live, thread-confined 64-bit count and return the new value.
+ * A retain can branch before overflow if given a label other than UINT32_MAX. */
+uint16_t cf_ir_update_refcount(uint16_t address, int32_t offset, bool retain, uint32_t overflow);
 uint32_t cf_store_literal(const void *data, size_t length);
 uint32_t cf_reserve_literal(size_t length);
 enum CfRuntimeLibrary { CF_RUNTIME_GLIB = 1u, CF_RUNTIME_GOBJECT = 2u, CF_RUNTIME_TS = 4u };

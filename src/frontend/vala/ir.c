@@ -1937,9 +1937,7 @@ static void emit_reference_helper(VParser *p, int id, bool retain) {
     uint16_t address = vala_read_parameter(p, VP(TY_VOID));
     uint32_t end = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRZ, address, end);
-    uint16_t refs = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_I64, address, V_NONE, V_NONE, 0);
-    refs = vala_op(p, retain ? OP_ADD : OP_SUB, refs, vala_int(p, 1));
-    vala_node(p, OP_MEM_ST, 0, MEM_I64, address, V_NONE, refs, 0);
+    uint16_t refs = cf_ir_update_refcount(address, 0, retain, UINT32_MAX);
     if (!retain) {
         vala_branch(p, OP_BRNZ, refs, end);
         /* Destructors can call methods on the still-live instance. */

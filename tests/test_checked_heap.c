@@ -52,6 +52,36 @@ static const CfCheckedFunction conditional = {
     .result = CF_CHECKED_I64, .drop_order = order, .drop_count = COUNT(order), .loan_count = 1,
 };
 
+enum { KEEP_ALIAS, STRONG_INPUT, STRONG_RESULT, STRONG, ALIAS_REF, MOVED_REF, STRONG_VIEW };
+static const CfCheckedPlace strong_places[] = {
+    {CF_STR_LIT("keep_alias"), CF_CHECKED_BOOL}, {CF_STR_LIT("input"), CF_CHECKED_I64},
+    {CF_STR_LIT("result"), CF_CHECKED_I64}, {CF_STR_LIT("owner"), CF_CHECKED_STRONG_I64},
+    {CF_STR_LIT("alias"), CF_CHECKED_STRONG_I64}, {CF_STR_LIT("moved"), CF_CHECKED_STRONG_I64},
+    {CF_STR_LIT("view"), CF_CHECKED_SHARED_I64},
+};
+static const uint16_t strong_order[] = {MOVED_REF, ALIAS_REF, STRONG};
+static const CfCheckedOp strong_ops[] = {
+    CONST(1, STRONG_RESULT, -1),
+    FROM(4, CF_CHECKED_RETAIN, ALIAS_REF, STRONG),
+    RELEASE(5, STRONG),
+    FROM(6, CF_CHECKED_MOVE, MOVED_REF, ALIAS_REF),
+    BORROW(7, STRONG_VIEW, MOVED_REF, 0),
+    FROM(8, CF_CHECKED_LOAD, STRONG_RESULT, STRONG_VIEW),
+};
+static const CfCheckedBlock strong_blocks[] = {
+    {0, 1, {{2, 1}, CF_CHECKED_ALLOC_STRONG, STRONG, 1, 3, STRONG_INPUT}},
+    {1, 0, BRANCH(3, KEEP_ALIAS, 2, 3)},
+    {1, 5, {{9, 1}, CF_CHECKED_GOTO, 0, 3, 0, 0}},
+    {6, 0, {{10, 1}, CF_CHECKED_RETURN, STRONG_RESULT, 0, 0, 0}},
+};
+static const CfCheckedFunction strong = {
+    .name = "checked_strong", .places = strong_places, .blocks = strong_blocks, .ops = strong_ops,
+    .place_count = COUNT(strong_places), .param_count = 2,
+    .block_count = COUNT(strong_blocks), .op_count = COUNT(strong_ops),
+    .result = CF_CHECKED_I64, .drop_order = strong_order, .drop_count = COUNT(strong_order),
+    .loan_count = 1, .infer_loan_ends = true,
+};
+
 static const CfCheckedOp replacement_ops[] = {
     CONST(1, RESULT, -1),
     BORROW(3, REF, OWNER, 0),
@@ -282,7 +312,7 @@ static struct {
 } trace;
 
 static void *allocate_cell(size_t bytes) {
-    assert(bytes == sizeof(int64_t) && !trace.live);
+    assert((bytes == sizeof(int64_t) || bytes == 2 * sizeof(int64_t)) && !trace.live);
     if (++trace.attempts == trace.fail_attempt) return NULL;
     for (size_t i = 0; i < COUNT(trace.cells); i++) {
         if (trace.cells[i]) continue;
@@ -415,6 +445,7 @@ static void check_lowering(int argc, char **argv) {
     assert(cf_checked_lower_with_cleanup(&replacement, &scratch, &hook, &error));
     assert(cf_checked_lower_with_cleanup(&slices, &scratch, &hook, &error));
     assert(cf_checked_lower_with_cleanup(&fields, &scratch, &hook, &error));
+    assert(cf_checked_lower_with_cleanup(&strong, &scratch, &hook, &error));
     assert(cf_ir_validate("checked heap lowering"));
     assert(cf_codegen(start, start, cf_now_ns()) == 0);
 
@@ -422,7 +453,8 @@ static void check_lowering(int argc, char **argv) {
     int64_t (*replace)(bool, bool, int64_t) = (int64_t (*)(bool, bool, int64_t))cf_get_fn(replacement.name);
     int64_t (*slice)(int64_t, int64_t, int64_t) = (int64_t (*)(int64_t, int64_t, int64_t))cf_get_fn(slices.name);
     int64_t (*field)(bool, int64_t) = (int64_t (*)(bool, int64_t))cf_get_fn(fields.name);
-    assert(entry && replace && slice && field);
+    int64_t (*strong_cell)(bool, int64_t) = (int64_t (*)(bool, int64_t))cf_get_fn(strong.name);
+    assert(entry && replace && slice && field && strong_cell);
     if (argc == 2) {
         struct rlimit no_core = {0, 0};
         assert(setrlimit(RLIMIT_CORE, &no_core) == 0);
@@ -472,6 +504,17 @@ static void check_lowering(int argc, char **argv) {
     assert(slice(0, INT64_MAX, 1) == -1 && trace.attempts == 0 && trace.releases == 0);
     assert(slice(0, 0, 1) == -1 && trace.attempts == 0);
     assert(slice(0, -1, 1) == -1 && trace.attempts == 0);
+
+    for (unsigned keep = 0; keep < 2; keep++) {
+        reset_trace(0);
+        assert(strong_cell(keep, INT64_MIN) == (keep ? INT64_MIN : -1));
+        assert(trace.attempts == 1 && trace.releases == 1);
+        assert(trace.last_place == (keep ? MOVED_REF : STRONG) && trace.last_value == INT64_MIN);
+    }
+    reset_trace(1);
+    assert(strong_cell(true, 42) == -1);
+    assert(trace.attempts == 1 && trace.releases == 0);
+    reset_trace(0);
 }
 
 int main(int argc, char **argv) {
@@ -479,6 +522,8 @@ int main(int argc, char **argv) {
     check_ownership();
     check_replacement();
     check_slices();
+    CfCheckedError error;
+    assert(cf_checked_verify(&strong, &scratch, &error));
     check_lowering(argc, argv);
     return 0;
 }
