@@ -26,6 +26,10 @@ Functions have explicit parameter and return types and accept up to eight parame
 `number` uses binary64 floating point, `boolean` uses `true` and `false`, and
 `string` stores immutable UTF-16 text. Functions can return `void`. Calls can
 refer to later functions or recurse.
+For `any` values, `+` checks the runtime types and selects concatenation or
+numeric addition. Dynamic values can hold numbers, booleans, strings, `null`,
+or `undefined`. Assignment from `any` to an explicitly typed value checks the
+runtime type before using the native typed representation.
 Inside functions, use initialized `let` and `const` locals with optional type
 annotations, assignment, blocks, `if`/`else`, `while`, and `return`. Expressions
 support `+`, `-`, `*`, `/`, numeric comparisons, `===`, `!==`, and boolean

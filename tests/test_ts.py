@@ -125,6 +125,46 @@ def test_strings():
             run(program=output, stdout=STRING_OUTPUT)
 
 
+def test_dynamic_values():
+    source = """
+        function add(left: any, right: any): any {
+            return left + right;
+        }
+
+        function typed(value: string): string {
+            return value;
+        }
+
+        function main(): void {
+            let value: any = 40;
+            value = add(value, 2);
+            const number: number = value;
+            console.log("number=" + number);
+            value = add(value, "!");
+            console.log(typed(value));
+            const prefix = "result" + value;
+            console.log(prefix);
+            console.log(value + " result");
+            if (value === "42!" && value !== 42) console.log(add(null, true));
+            if (!add(undefined, 1)) console.log("missing=" + undefined);
+            const nan = add(undefined, 1);
+            if (nan !== nan) console.log(nan);
+            value = false;
+            if (!value) console.log(add(value, " value"));
+            console.log(add(null, " pointer"));
+        }
+    """
+    output = "number=42\n42!\nresult42!\n42! result\n1\nmissing=undefined\nNaN\nfalse value\nnull pointer\n"
+    for no_opt in (False, True):
+        run("--lang=ts", "-e", source, stdout=output, no_opt=no_opt)
+    run("--lang=ts", "-e", """
+        function main(): void {
+            const dynamic: any = "text";
+            const number: number = dynamic;
+        }
+    """, expected=1, error="expected number at typed value boundary")
+
+
 def test_native_imports():
     with tempfile.TemporaryDirectory() as directory:
         directory = Path(directory)
@@ -252,6 +292,7 @@ if __name__ == "__main__":
     if platform.machine().lower() in ("arm64", "aarch64", "x86_64", "amd64"):
         test_cli()
         test_strings()
+        test_dynamic_values()
         test_native_imports()
         test_mixed_link()
         test_library()

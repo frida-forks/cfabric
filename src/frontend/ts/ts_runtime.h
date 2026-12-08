@@ -22,6 +22,22 @@ bool __cf_ts_string_equal(const CfTsString *left, const CfTsString *right);
 CfTsString *__cf_ts_string_from_number(double number);
 CfTsString *__cf_ts_string_from_bool(bool value);
 void __cf_ts_string_log(const CfTsString *string);
+
+typedef struct CfTsAny CfTsAny;
+CfTsAny *__cf_ts_any_retain(CfTsAny *value);
+void __cf_ts_any_release(CfTsAny *value);
+CfTsAny *__cf_ts_any_empty(bool is_null);
+CfTsAny *__cf_ts_any_from_number(double number);
+CfTsAny *__cf_ts_any_from_bool(bool boolean);
+CfTsAny *__cf_ts_any_from_string(CfTsString *string);
+double __cf_ts_any_expect_number(const CfTsAny *value);
+bool __cf_ts_any_expect_bool(const CfTsAny *value);
+CfTsString *__cf_ts_any_expect_string(const CfTsAny *value);
+CfTsString *__cf_ts_any_to_string(const CfTsAny *value);
+CfTsAny *__cf_ts_any_add(const CfTsAny *left, const CfTsAny *right);
+bool __cf_ts_any_equal(const CfTsAny *left, const CfTsAny *right);
+bool __cf_ts_any_truthy(const CfTsAny *value);
+
 void *cf_ts_resolve_runtime(const char *name);
 
 #endif
