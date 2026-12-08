@@ -55,6 +55,10 @@ static const struct {
     VBinding binding;
 } methods[] = {
     {T(V_STRING), FORMAT("printf", "asprintf", V_STRING, V_BIND_OUT_STRING)},
+    {T(TY_I32), {"abs", "abs", T(TY_I32), {T(TY_I32)}, 1, false, false}},
+    {T(TY_I64), {"abs", "llabs", T(TY_I64), {T(TY_I64)}, 1, false, false}},
+    {T(TY_F32), {"abs", "fabsf", T(TY_F32), {T(TY_F32)}, 1, false, false}},
+    {T(TY_F64), {"abs", "fabs", T(TY_F64), {T(TY_F64)}, 1, false, false}},
 };
 
 bool vala_has_glib(void) {
