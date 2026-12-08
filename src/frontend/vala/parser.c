@@ -678,7 +678,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     uint8_t abi_count = 0;
     if (vala_is_struct(p, result) || vala_delegate_has_target(p, result))
         types[abi_count++] = vala_abi_type(VP(TY_VOID));
-    if (fn->receiver && !fn->receiver_last) types[abi_count++] = vala_abi_type(VP(TY_VOID));
+    VType receiver_type = record && record->enum_kind ? vala_record_type(p, p->record) : VP(TY_VOID);
+    if (fn->receiver && !fn->receiver_last) types[abi_count++] = vala_abi_type(receiver_type);
     vala_expect(p, '(', "'('");
     if (!vala_take(p, ')')) {
         do {
@@ -817,11 +818,12 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                     cf_die(line, "Vala: parameter 'result' conflicts with the postcondition result");
         }
     }
-    if (fn->async && (ctor || fn->requires || fn->ensures || p->specialization))
+    if (fn->async && (ctor || fn->requires || fn->ensures || p->specialization ||
+                      (fn->receiver && record->enum_kind)))
         cf_die(vala_line(p), "Vala: unsupported async declaration modifier or contract");
     if (fn->receiver && fn->receiver_last) {
         positions[abi_count] = -1;
-        types[abi_count++] = vala_abi_type(VP(TY_VOID));
+        types[abi_count++] = vala_abi_type(receiver_type);
     }
     if (!native_array_terminated) {
         if (abi_count + result.array > MAX_CALL_ARGS)
@@ -1286,7 +1288,7 @@ static void declare_enum_members(VParser *p, const VRecord *record) {
         (VType){.base = TY_STRUCT_BASE + p->record, .enum_kind = record->enum_kind};
     int64_t next = 0;
     unsigned flag = 0;
-    while (vala_kind(p) != '}' && !((p->binding_source || record->error_type) && vala_kind(p) == ';')) {
+    while (vala_kind(p) != '}' && vala_kind(p) != ';') {
         VAttributes attr = vala_attributes(p);
         CfStr name = vala_name(p);
         if (vala_find_constant(p, p->space, p->record, name))
@@ -1315,7 +1317,7 @@ static void declare_enum_members(VParser *p, const VRecord *record) {
         };
         if (!vala_take(p, ',')) break;
     }
-    if ((p->binding_source || record->error_type) && vala_take(p, ';')) {
+    if (vala_take(p, ';')) {
         while (vala_kind(p) != '}') {
             if (p->binding_source) {
                 skip_member(p);
@@ -1323,7 +1325,7 @@ static void declare_enum_members(VParser *p, const VRecord *record) {
             }
             VAttributes attr = vala_attributes(p);
             uint16_t mods = modifiers(p);
-            if (!(mods & MOD_STATIC))
+            if (record->error_type && !(mods & MOD_STATIC))
                 cf_die(vala_line(p), "Vala: error domains only support static methods");
             VType result = vala_type(p, true);
             CfStr name = vala_name(p);
@@ -3309,7 +3311,10 @@ static void lower_function(VParser *p, VFunction *fn, bool wrapper) {
     }
     if (vala_is_struct(p, fn->result) || vala_delegate_has_target(p, fn->result))
         result = parameter(p, VP(TY_VOID));
-    if (fn->receiver) self = parameter(p, VP(TY_VOID));
+    if (fn->receiver) {
+        VType type = vala_record_type(p, fn->record);
+        self = parameter(p, vala_is_enum(type) ? type : VP(TY_VOID));
+    }
     /* All incoming slot numbers must precede locals and temporaries. */
     uint16_t argc = V_NONE;
     if (fn->entry && fn->count) argc = parameter(p, VT(TY_I32)).wire;
@@ -3456,7 +3461,7 @@ body:;
             }
             args[i] = value;
         }
-        VExpr value = vala_dispatch_body(p, fn, vala_value(VT(TY_STRUCT_BASE + fn->record), p->self),
+        VExpr value = vala_dispatch_body(p, fn, vala_value(vala_record_type(p, fn->record), p->self),
                                          args, fn->count);
         emit_return(p, value);
         flows = false;

@@ -976,11 +976,12 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         result.length = vala_stack(p, cf_ptr_size(), cf_ptr_size());
         lowered[used++] = vala_value(VP(TY_VOID), result.length);
     }
+    VType receiver_type = vala_is_enum(receiver.type) ? receiver.type : VP(TY_VOID);
     if (function->receiver && !function->receiver_last) {
         uint16_t wire = vala_rvalue(p, receiver).wire;
         if (function->class_method && !receiver.class_receiver)
             wire = vala_load_pointer(p, wire, 0);
-        lowered[used++] = vala_value(VP(TY_VOID), wire);
+        lowered[used++] = vala_value(receiver_type, wire);
     }
     for (uint8_t i = 0; i < function->count; i++) {
         const VParam *param = &p->unit->params[function->params + i];
@@ -1043,7 +1044,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
                 lowered[used++] = vala_value(length_type, arg.lengths[j]);
     }
     if (function->receiver && function->receiver_last)
-        lowered[used++] = vala_value(VP(TY_VOID), vala_rvalue(p, receiver).wire);
+        lowered[used++] = vala_value(receiver_type, vala_rvalue(p, receiver).wire);
     VType length_type = VT(function->native_array_length ? function->native_array_length : TY_I32);
     if (!function->native_array_terminated) {
         for (unsigned i = 0; i < function->result.array; i++) {

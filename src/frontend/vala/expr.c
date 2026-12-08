@@ -467,6 +467,12 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
         receiver.read_only = storage.read_only;
         type = receiver.type;
     }
+    if (!arrow && vala_is_enum(type)) {
+        VFunction *method = vala_function(p, type.base - TY_STRUCT_BASE, (CfStr){0}, name, false);
+        if (!method || !method->receiver || vala_kind(p) != '(')
+            cf_die(vala_line(p), "Vala: unknown enum instance method '%.*s'", CF_STR_FMT(name));
+        return invoke(p, method, receiver);
+    }
     if (!vala_is_struct(p, type) && !vala_is_class(p, type))
         cf_die(vala_line(p), "Vala: member access requires a struct or class");
     uint16_t record = type.base - TY_STRUCT_BASE;
@@ -1207,7 +1213,7 @@ static VExpr primary(VParser *p) {
     if (cf_str_eq(name, CF_STR_LIT("this"))) {
         vala_require_runtime(p);
         if (p->self == V_NONE) cf_die(token.line, "Vala: 'this' used outside an instance method");
-        return vala_value(VT(TY_STRUCT_BASE + p->record), p->self);
+        return vala_value(vala_record_type(p, p->record), p->self);
     }
     if (cf_str_eq(name, CF_STR_LIT("base"))) {
         vala_require_runtime(p);
@@ -1269,7 +1275,7 @@ static VExpr primary(VParser *p) {
             }
         }
         if (fn) {
-            VExpr receiver = vala_value(VT(TY_STRUCT_BASE + p->record), p->self);
+            VExpr receiver = vala_value(vala_record_type(p, p->record), p->self);
             if (vala_kind(p) != '(')
                 return function_reference(p, fn, receiver);
             if (fn->class_method && p->class_context) {

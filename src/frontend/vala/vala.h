@@ -773,6 +773,10 @@ static inline bool vala_is_delegate(VType type) {
     return type.base >= V_DELEGATE_BASE && type.base < V_DELEGATE_BASE + MAX_STRUCTS &&
            !type.array && !type.stars;
 }
+static inline VType vala_record_type(const VParser *p, uint16_t record) {
+    if (record == V_NO_RECORD) return VT(TY_VOID);
+    return (VType){.base = TY_STRUCT_BASE + record, .enum_kind = p->unit->records[record].enum_kind};
+}
 static inline bool vala_is_enum(VType type) {
     return type.enum_kind && !type.stars && !type.array && !type.boxed_value;
 }

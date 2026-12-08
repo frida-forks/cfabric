@@ -3272,7 +3272,16 @@ def test_enum_gtypes(directory, hosted):
         return
     source = fixture(directory, "enum_gtypes.vala", """
         namespace Demo {
-            public enum CompassPoint { UNKNOWN, NORTH_EAST = 10, NEXT, AGAIN = 10 }
+            public enum CompassPoint {
+                UNKNOWN, NORTH_EAST = 10, NEXT, AGAIN = 10;
+                public static CompassPoint next_point () { return NEXT; }
+                public int code () {
+                    switch (this) {
+                    case NEXT: return (int) this;
+                    default: return -1;
+                    }
+                }
+            }
             [Flags] public enum AccessBits { READ, WRITE, EXECUTE }
             [CCode (cname = "CustomName", cprefix = "ALT_")]
             public enum Renamed { VALUE }
@@ -3286,7 +3295,8 @@ def test_enum_gtypes(directory, hosted):
         }
         int main () {
             var direction = new Demo.Direction ();
-            direction.direction = Demo.CompassPoint.NEXT;
+            direction.direction = Demo.CompassPoint.next_point ();
+            if (direction.direction.code () != 11 || Demo.CompassPoint.UNKNOWN.code () != -1) return 2;
             direction.access = Demo.AccessBits.READ | Demo.AccessBits.WRITE;
             print ("%s %s %s %s %d\n", typeof (Demo.CompassPoint).name (), typeof (Demo.AccessBits).name (),
                    typeof (Demo.Renamed).name (), typeof (Demo.Untyped).name (),
