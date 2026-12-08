@@ -1174,17 +1174,25 @@ VExpr vala_dispatch_body(VParser *p, const VFunction *function, VExpr receiver,
     return call_function(p, function, receiver, args, count, true);
 }
 
+static bool same_native_abi(CType a, CType b) {
+    if (a.ptr_depth && b.ptr_depth) return true;
+    if (a.ptr_depth != b.ptr_depth) return false;
+    if (a.base == b.base) return true;
+    return (a.base == TY_I32 && b.base == TY_U32) || (a.base == TY_U32 && b.base == TY_I32) ||
+           (a.base == TY_I64 && b.base == TY_U64) || (a.base == TY_U64 && b.base == TY_I64);
+}
+
 int vala_extern(VParser *p, const char *name, CType result, const CType *types,
                 uint8_t count, bool variadic) {
     for (uint32_t i = 0; i < g_cf.extern_count; i++) {
         const ExternFn *external = &g_cf.externs[i];
         if (strcmp(name, external->name)) continue;
         if (external->num_params != count || external->is_variadic != variadic ||
-            external->ret_type.base != result.base || external->ret_type.ptr_depth != result.ptr_depth)
+            !same_native_abi(external->ret_type, result))
             cf_die(vala_line(p), "Vala: conflicting ABI for external symbol '%s'", name);
         for (uint8_t j = 0; j < count; j++) {
             CType type = g_cf.param_types[external->param_offset + j];
-            if (types[j].base != type.base || types[j].ptr_depth != type.ptr_depth)
+            if (!same_native_abi(type, types[j]))
                 cf_die(vala_line(p), "Vala: conflicting ABI for external symbol '%s'", name);
         }
         return (int)i;
