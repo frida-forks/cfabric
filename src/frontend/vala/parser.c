@@ -813,7 +813,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
                 cf_die(vala_line(p), "Vala: ref and out arrays require a native length parameter");
             bool native_terminated_array = param_attr.null_terminated && type.array;
             if (native_terminated_array &&
-                (!external || mode != V_IN || fn->async || !vala_is_strv(type)))
+                (!external || mode != V_IN || !vala_is_strv(type)))
                 cf_die(vala_line(p), "Vala: zero-terminated native array parameters require a string[] input");
             bool delegate_target = vala_delegate_has_target(p, type);
             if (param_attr.native_closure) {

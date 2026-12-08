@@ -3414,6 +3414,55 @@ def test_async(directory, hosted):
     assert rejected.returncode == 1 and "possibly unassigned" in rejected.stderr, rejected.stderr
 
 
+def test_native_async_strv(directory, hosted):
+    if not hosted:
+        return
+    bridge = fixture(directory, "native_async_strv.c", """
+        #include <gio/gio.h>
+
+        static gboolean complete(gpointer data) {
+            GTask *task = G_TASK(data);
+            const char *const *values = g_task_get_task_data(task);
+            int result = values && !g_strcmp0(values[0], "image/png") && !values[1] ? 42 : 1;
+            g_task_return_int(task, result);
+            g_object_unref(task);
+            return G_SOURCE_REMOVE;
+        }
+
+        void read_types_async(const char *const *values, GAsyncReadyCallback callback, gpointer data) {
+            GTask *task = g_task_new(NULL, NULL, callback, data);
+            g_task_set_task_data(task, (gpointer) values, NULL);
+            g_idle_add(complete, task);
+        }
+
+        int read_types_finish(GAsyncResult *result, GError **error) {
+            return g_task_propagate_int(G_TASK(result), error);
+        }
+    """)
+    fixture(directory, "native-async-strv.vapi", """
+        [CCode (cname = "read_types_async")]
+        public static async int read_types_async (
+            [CCode (array_length = false, array_null_terminated = true)] string[] types) throws GLib.Error;
+    """)
+    source = fixture(directory, "native_async_strv.vala", """
+        async int main () {
+            string[] types = {"image/png", "text/plain"};
+            try {
+                return yield read_types_async (types[0:1]);
+            } catch (GLib.Error error) {
+                return 2;
+            }
+        }
+    """)
+    object_file = directory / "native_async_strv.o"
+    executable = directory / "native_async_strv"
+    flags = shlex.split(run("pkg-config", "--cflags", "gio-2.0").stdout)
+    expect(run("cc", "-c", *flags, "-o", object_file, bridge))
+    expect(run(CFABRIC, "--pkg", "gio-2.0", "--pkg", "native-async-strv", "--vapidir", directory,
+               "-o", executable, source, object_file))
+    expect(run(executable), code=42)
+
+
 def test_native_async_progress(directory, hosted):
     data = fixture(directory, "copy-source", "sample text")
     destination = directory / "copy-destination"
@@ -6468,6 +6517,7 @@ def main():
         test_generic_callbacks(directory, hosted)
         test_thread_pool(directory, hosted)
         test_async(directory, hosted)
+        test_native_async_strv(directory, hosted)
         test_native_async_progress(directory, hosted)
         test_async_dispatch(directory, hosted)
         test_native_callbacks(directory, hosted)

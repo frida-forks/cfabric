@@ -604,9 +604,9 @@ VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *ar
     }
     if (count != expected)
         cf_die(vala_line(p), "Vala: wrong number of async arguments to '%.*s'", CF_STR_FMT(fn->name));
-    VExpr lowered[MAX_CALL_ARGS], converted[MAX_CALL_ARGS];
+    VExpr lowered[MAX_CALL_ARGS], converted[MAX_CALL_ARGS], terminated[MAX_CALL_ARGS];
     uint16_t callbacks[MAX_CALL_ARGS];
-    uint8_t used = 0, callback_count = 0;
+    uint8_t used = 0, callback_count = 0, terminated_count = 0;
     receiver = vala_rvalue(p, receiver);
     if (fn->receiver) lowered[used++] = pointer(receiver.wire);
     for (uint8_t i = 0; i < inputs; i++) {
@@ -624,6 +624,11 @@ VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *ar
             args[i].owned_reference = false;
         }
         converted[i] = value;
+        if (param->native_terminated_array) {
+            if (!wait) cf_die(vala_line(p), "Vala: yield the native async call to keep its terminated array alive");
+            terminated[terminated_count] = vala_own(p, value);
+            value.wire = terminated[terminated_count++].wire;
+        }
         if (fn->external && type.array && !wait && args[i].owned_reference)
             cf_die(vala_line(p), "Vala: bind the async array argument before calling begin");
         VExpr lengths[V_MAX_ARRAY_RANK];
@@ -696,6 +701,7 @@ VExpr vala_async_call(VParser *p, const VFunction *fn, VExpr receiver, VExpr *ar
 
     emit_suspend(p);
     for (uint8_t i = 0; i < callback_count; i++) vala_box_release(p, callbacks[i]);
+    for (uint8_t i = 0; i < terminated_count; i++) vala_discard(p, terminated[i]);
     if (fn->external)
         for (uint8_t i = 0; i < inputs; i++)
             if (args[i].type.array) vala_discard(p, args[i]);
