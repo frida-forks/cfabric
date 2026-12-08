@@ -1112,7 +1112,14 @@ int main () {
         array.remove_range (0, 2);
         var map = new GLib.HashTable<CollectionItem,CollectionItem> (GLib.direct_hash, GLib.direct_equal);
         map.insert (item, saved);
-        if (map.lookup (item).number != 8 || !map.remove (item)) return 3;
+        {
+            GLib.List<unowned CollectionItem> values = map.get_values ();
+            foreach (unowned CollectionItem entry in values)
+                if (entry.number != 8) return 2;
+            foreach (unowned CollectionItem key in map.get_keys ())
+                if (key.number != 7) return 3;
+        }
+        if (map.lookup (item).number != 8 || !map.remove (item)) return 5;
     }
     return CollectionItem.released == 6 ? total : 4;
 }

@@ -20,6 +20,33 @@ static bool reference_element(VParser *p, VType type) {
     return vala_is_class(p, type) || vala_types_equal(type, VT(V_STRING));
 }
 
+static uint16_t collection_record(VParser *p, enum VCollection kind, CfStr name, VType key, VType value) {
+    bool gee = kind >= V_COLLECTION_GEE_LIST;
+    VUnit *u = p->unit;
+    for (uint16_t i = 0; i < u->record_count; i++) {
+        const VRecord *record = &u->records[i];
+        if (record->collection == kind &&
+            vala_types_equal(record->key_type, key) && vala_types_equal(record->element_type, value) &&
+            record->element_type.unowned == value.unowned)
+            return i;
+    }
+    if (u->record_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many types");
+    uint16_t id = u->record_count++;
+    u->records[id] = (VRecord){.name = name, .space = gee ? CF_STR_LIT("Gee") : CF_STR_LIT("GLib"),
+        .key_type = key, .element_type = value, .collection = kind,
+        .is_class = true, .compact = !gee, .foreign = true, .defined = true,
+        .parent = V_NO_RECORD, .release_core = -1,
+    };
+    if (kind == V_COLLECTION_HASH || kind == V_COLLECTION_SET) {
+        u->records[id].ref_function = CF_STR_LIT("g_hash_table_ref");
+        u->records[id].unref_function = CF_STR_LIT("g_hash_table_unref");
+    } else if (kind == V_COLLECTION_ARRAY) {
+        u->records[id].ref_function = CF_STR_LIT("g_ptr_array_ref");
+        u->records[id].unref_function = CF_STR_LIT("g_ptr_array_unref");
+    }
+    return id;
+}
+
 int vala_collection_type(VParser *p, CfStr space, CfStr name) {
     bool gee = cf_str_eq(space, CF_STR_LIT("Gee"));
     if (!space.len && (cf_str_eq(name, CF_STR_LIT("ArrayList")) || cf_str_eq(name, CF_STR_LIT("HashMap")))) {
@@ -49,30 +76,11 @@ int vala_collection_type(VParser *p, CfStr space, CfStr name) {
     VType value = vala_type(p, true);
     vala_expect(p, '>', "'>' after collection type arguments");
     if (kind == V_COLLECTION_SET) key = value;
-    if ((map && !supported_element(p, key, gee)) || !supported_element(p, value, gee))
+    bool list = kind == V_COLLECTION_LIST || kind == V_COLLECTION_SLIST;
+    if ((map && !supported_element(p, key, gee)) ||
+        (!supported_element(p, value, gee) && !(list && value.unowned && reference_element(p, value))))
         cf_die(vala_line(p), "Vala: collection element type must fit in a pointer and support copying");
-    VUnit *u = p->unit;
-    for (uint16_t i = 0; i < u->record_count; i++) {
-        const VRecord *record = &u->records[i];
-        if (record->collection == kind &&
-            vala_types_equal(record->key_type, key) && vala_types_equal(record->element_type, value))
-            return i;
-    }
-    if (u->record_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many types");
-    uint16_t id = u->record_count++;
-    u->records[id] = (VRecord){.name = name, .space = gee ? CF_STR_LIT("Gee") : CF_STR_LIT("GLib"),
-        .key_type = key, .element_type = value, .collection = kind,
-        .is_class = true, .compact = !gee, .foreign = true, .defined = true,
-        .parent = V_NO_RECORD, .release_core = -1,
-    };
-    if (kind == V_COLLECTION_HASH || kind == V_COLLECTION_SET) {
-        u->records[id].ref_function = CF_STR_LIT("g_hash_table_ref");
-        u->records[id].unref_function = CF_STR_LIT("g_hash_table_unref");
-    } else if (kind == V_COLLECTION_ARRAY) {
-        u->records[id].ref_function = CF_STR_LIT("g_ptr_array_ref");
-        u->records[id].unref_function = CF_STR_LIT("g_ptr_array_unref");
-    }
-    return id;
+    return collection_record(p, kind, name, key, value);
 }
 
 int vala_thread_pool_type(VParser *p, CfStr space, CfStr name) {
@@ -315,6 +323,7 @@ VExpr vala_collection_construct(VParser *p, VType type, CfStr name, VExpr *args,
 
 static VExpr element_argument(VParser *p, VType type, VExpr *arg, bool store) {
     VExpr value = vala_convert(p, *arg, type, false);
+    store = store && !type.unowned;
     if (store && vala_is_class(p, type)) {
         value = vala_own(p, value);
         arg->owned_reference = false;
@@ -437,8 +446,30 @@ const VHashMethod *vala_hash_method(CfStr name) {
     return NULL;
 }
 
+static VExpr hash_entries(VParser *p, VExpr receiver, VType element, bool keys) {
+    element.unowned = reference_element(p, element);
+    uint16_t list = collection_record(p, V_COLLECTION_LIST, CF_STR_LIT("List"), VT(TY_VOID), element);
+    const char *symbol = keys ? "g_hash_table_get_keys" : "g_hash_table_get_values";
+    VBinding binding = {.path = symbol, .symbol = symbol, .result = VP(TY_VOID),
+                        .params = {PTR}, .count = 1, .flags = V_BIND_GLIB};
+    VExpr arg = vala_value(VP(TY_VOID), receiver.wire);
+    VExpr result = vala_call_binding(p, &binding, &arg, 1);
+    result.type = VT(TY_STRUCT_BASE + list);
+    result.owned_reference = true;
+    vala_discard(p, receiver);
+    return result;
+}
+
 static VExpr hash_method(VParser *p, VExpr receiver, CfStr name, VExpr *args, uint8_t count, bool temporary) {
     const VRecord *record = &p->unit->records[receiver.type.base - TY_STRUCT_BASE];
+    bool keys = record->collection == V_COLLECTION_HASH && cf_str_eq(name, CF_STR_LIT("get_keys"));
+    if (keys || cf_str_eq(name, CF_STR_LIT("get_values"))) {
+        if (count) cf_die(vala_line(p), "Vala: '%.*s' takes no arguments", CF_STR_FMT(name));
+        VType element = keys ? record->key_type : record->element_type;
+        if (temporary && reference_element(p, element))
+            cf_die(vala_line(p), "Vala: bind the hash collection before borrowing its entries");
+        return hash_entries(p, receiver, element, keys);
+    }
     const VHashMethod *method = vala_hash_method(name);
     if (record->collection == V_COLLECTION_SET) {
         static const VHashMethod add = {"add", "g_hash_table_add", 1, true, TY_BOOL, V_HASH_MUTATE};
@@ -501,14 +532,14 @@ bool vala_collection_release(VParser *p, VExpr value) {
         [V_COLLECTION_QUEUE] = {"g_queue_free", "g_queue_free_full"},
     };
     if (record->collection < V_COLLECTION_LIST || record->collection > V_COLLECTION_QUEUE) return false;
-    bool destroy_elements = reference_element(p, record->element_type);
+    bool destroy_elements = !record->element_type.unowned && reference_element(p, record->element_type);
     const char *symbol = releases[record->collection][destroy_elements];
     VBinding binding = {
         .path = symbol, .symbol = symbol, .result = VT(TY_VOID),
         .params = {PTR, PTR}, .count = 1 + destroy_elements, .flags = V_BIND_GLIB,
     };
-    VExpr args[] = {vala_value(VP(TY_VOID), vala_rvalue(p, value).wire),
-                    destroy_callback(p, record->element_type)};
+    VExpr args[2] = {vala_value(VP(TY_VOID), vala_rvalue(p, value).wire)};
+    if (destroy_elements) args[1] = destroy_callback(p, record->element_type);
     uint32_t done = cf_new_label(vala_line(p));
     vala_branch(p, OP_BRZ, args[0].wire, done);
     vala_call_binding(p, &binding, args, binding.count);
