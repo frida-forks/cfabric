@@ -2154,6 +2154,27 @@ def test_utf8_byte_copy(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_native_namespace_prefixes(directory, hosted):
+    source = fixture(directory, "native_namespace_prefixes.vala", """
+        int check () throws GLib.Error {
+            if (Path.get_basename ("/tmp/file") != "file" || !GLib.Path.is_absolute ("/tmp")) return 1;
+            uint8[] decoded = GLib.Base64.decode ("MzQ=");
+            if (decoded.length != 2 || decoded[0] != 51 || decoded[1] != 52) return 2;
+            if (!GLib.Uuid.string_is_valid (GLib.Uuid.string_random ())) return 3;
+            int value = 0;
+            GLib.AtomicInt.set (ref value, 42);
+            return GLib.AtomicInt.get (ref value);
+        }
+        int main () { try { return check (); } catch (GLib.Error e) { return 4; } }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "native_namespace_prefixes"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_glib_string_comparison(directory, hosted):
     source = fixture(directory, "glib_string_comparison.vala", """
         int main () {
@@ -6067,6 +6088,7 @@ def main():
         test_native_enum_constants(directory, hosted)
         test_struct_initializers(directory, hosted)
         test_utf8_byte_copy(directory, hosted)
+        test_native_namespace_prefixes(directory, hosted)
         test_glib_string_comparison(directory, hosted)
         test_glib_string_hash(directory, hosted)
         test_character_methods(directory, hosted)

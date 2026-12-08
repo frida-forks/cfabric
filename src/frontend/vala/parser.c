@@ -1,6 +1,7 @@
 #include "vala.h"
 #include "cli.h"
 #include "pkgconfig/pkgconfig.h"
+#include <ctype.h>
 #include <stdlib.h>
 
 static VUnit unit;
@@ -643,6 +644,24 @@ static uint8_t native_array_length_type(VParser *p, CfStr name) {
     return base;
 }
 
+static CfStr native_function_prefix(VParser *p, const VRecord *record, char prefix[CF_IDENT_SIZE]) {
+    if (record && record->cprefix.len) return record->cprefix;
+    CfStr space = p->native_prefix_space;
+    if (record || !space.len || space.len >= p->space.len || !p->native_prefix.len)
+        return p->native_prefix;
+    size_t used = p->native_prefix.len;
+    if (used >= CF_IDENT_SIZE) cf_die(vala_line(p), "Vala: native namespace prefix too long");
+    memcpy(prefix, p->native_prefix.ptr, used);
+    for (size_t i = space.len + 1; i < p->space.len; i++) {
+        unsigned char c = p->space.ptr[i];
+        if (used + 2 >= CF_IDENT_SIZE) cf_die(vala_line(p), "Vala: native namespace prefix too long");
+        if (isupper(c) && islower((unsigned char)p->space.ptr[i - 1])) prefix[used++] = '_';
+        prefix[used++] = c == '.' ? '_' : (char)tolower(c);
+    }
+    prefix[used++] = '_';
+    return cf_str(prefix, used);
+}
+
 static void define_function(VParser *p, CfStr name, VType result, uint16_t mods, bool ctor,
                             VAttributes attr, uint16_t implemented_interface) {
     VRecord *record = p->record == V_NO_RECORD ? NULL : &p->unit->records[p->record];
@@ -896,8 +915,8 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
         types[abi_count++] = (CType){.base = TY_VOID, .ptr_depth = 2};
     }
     if (external) {
-        char cname[CF_IDENT_SIZE];
-        CfStr prefix = record && record->cprefix.len ? record->cprefix : p->native_prefix;
+        char cname[CF_IDENT_SIZE], inferred_prefix[CF_IDENT_SIZE];
+        CfStr prefix = attr.cname.len ? (CfStr){0} : native_function_prefix(p, record, inferred_prefix);
         if (!attr.cname.len && prefix.len) {
             const char *part = ctor ? name.len ? "new_" : "new" : "";
             int n = snprintf(cname, sizeof(cname), "%.*s%s%.*s",
@@ -1968,9 +1987,11 @@ static void declarations(VParser *p, bool predeclare) {
                     if (p->space.ptr == p->unit->namespaces[i]) p->unit->namespace_declared[i] = true;
             }
             CfStr previous_prefix = p->native_prefix, previous_header = p->native_header;
-            CfStr previous_namespace = p->native_namespace;
-            if (p->binding_source && (attr.lower_case_cprefix.len || attr.cprefix.len))
+            CfStr previous_namespace = p->native_namespace, previous_prefix_space = p->native_prefix_space;
+            if (p->binding_source && (attr.lower_case_cprefix.len || attr.cprefix.len)) {
                 p->native_prefix = attr.lower_case_cprefix.len ? attr.lower_case_cprefix : attr.cprefix;
+                p->native_prefix_space = p->space;
+            }
             if (attr.c_header.len) p->native_header = attr.c_header;
             if (attr.cprefix.len) p->native_namespace = attr.cprefix;
             vala_expect(p, '{', "'{' after namespace");
@@ -1982,6 +2003,7 @@ static void declarations(VParser *p, bool predeclare) {
             p->native_prefix = previous_prefix;
             p->native_header = previous_header;
             p->native_namespace = previous_namespace;
+            p->native_prefix_space = previous_prefix_space;
             continue;
         }
         if (record_declaration(p, predeclare, attr, mods)) continue;

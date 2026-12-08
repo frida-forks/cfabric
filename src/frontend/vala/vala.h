@@ -451,7 +451,7 @@ typedef struct {
     VUnit *unit;
     uint32_t pos, member_limit;
     CfStr space;
-    CfStr native_prefix, native_header, native_namespace;
+    CfStr native_prefix, native_header, native_namespace, native_prefix_space;
     uint16_t record;
     uint32_t specialization;
     VFunction *function;
