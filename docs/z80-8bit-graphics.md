@@ -44,5 +44,39 @@ Overview of classic 8-bit computer graphics hardware, focusing on Z80-based mach
 - Uses BDOS `CALL 0x0005` (`C=2` for `putchar`, `C=0` for exit) at `ORG 0x0100`.
 - **Example**: [examples/mandelbrot_z80.c](file:///Users/lasarux/ai/projects/compilers/cfabric/examples/mandelbrot_z80.c) (72×23 Q4.6 fixed-point Mandelbrot)
 
+---
+
+## Writing, Building & Running Z80 Apps
+
+### Data Model & C Subset
+- **Types**: `int` and pointers are 16-bit; `char` is 8-bit.
+- **Supported ops**: 16-bit integer arithmetic (`+`, `-`, `*`, `/`, `%`, shifts, bitwise ops), signed/unsigned comparisons, loops, recursion, and 8/16-bit memory-mapped pointers (`volatile unsigned char *`).
+- **Built-in intrinsics** (declare in C without a header):
+  - `int putchar(int c);` — CP/M BDOS console output (`LD E, L; LD C, 2; CALL 0x0005`)
+  - `void outp(int port, int val);` — Z80 I/O port write (`OUT (C), A`)
+
+### Output Formats (Selected by `-o` Extension)
+| Extension | Target | Load / Entry Address |
+| :--- | :--- | :--- |
+| `.com` | CP/M binary | `0x0100` (code at `0x010C`, exits via BDOS `C=0`) |
+| `.sna` | ZX Spectrum 48K snapshot | `0x8000` (48 KB RAM `0x4000–0xFFFF`, `SP=0xFF00`) |
+| `.rom` | MSX1 16 KB cartridge ROM | `0x4011` (`"AB"` header at `0x4000`, `DI` + `CALL main`) |
+
+### Building & Running the Mandelbrot Examples
+```sh
+# Build all three Z80 binaries into build/z80/
+make z80-mandelbrot
+
+# 1. CP/M ASCII (via built-in Z80+BDOS runner or cpmsim)
+cc -O2 tests/z80_bdos_run.c -o build/z80/z80_bdos_run
+./build/z80/z80_bdos_run build/z80/mandel_cpm.com
+
+# 2. ZX Spectrum 48K (256x192 monochrome)
+zesarux --noconfig --machine 48k --snap build/z80/mandel_spectrum.sna
+
+# 3. MSX1 Graphics 2 (256x192)
+openmsx -machine C-BIOS_MSX1 -cart build/z80/mandel_msx.rom
+```
+
 ### 3. Amstrad CPC
 - Uses a **Motorola 6845 CRTC** paired with a **Gate Array** for palette/mode selection (`Mode 0`: 160×200×16, `Mode 1`: 320×200×4, `Mode 2`: 640×200×2) mapped directly into Z80 RAM (`0xC000`–`0xFFFF` by default).
