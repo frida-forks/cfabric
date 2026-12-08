@@ -2453,7 +2453,8 @@ def test_thread_pool(directory, hosted):
         int main () {
             try {
                 {
-                    var pool = new GLib.ThreadPool<WorkItem>.with_owned_data (consume, 1, false);
+                    GLib.ThreadPool<WorkItem>? pool = null;
+                    pool = new GLib.ThreadPool<WorkItem>.with_owned_data (consume, 1, false);
                     submit (4, pool, 2);
                 }
                 return released == 2 ? order_seen : 1;

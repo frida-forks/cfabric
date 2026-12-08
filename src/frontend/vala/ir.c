@@ -1322,6 +1322,9 @@ static VExpr boxed_reference_call(VParser *p, const VRecord *record, const char 
 }
 
 static VExpr foreign_reference(VParser *p, VExpr value, bool retain) {
+    uint16_t address = vala_rvalue(p, value).wire;
+    if (address != V_NONE && g_cf.nodes[address].op == OP_CONST && !g_cf.consts[g_cf.nodes[address].imm])
+        return vala_value(value.type, address);
     VRecord *record = &p->unit->records[value.type.base - TY_STRUCT_BASE];
     char name[CF_IDENT_SIZE];
     const char *symbol = retain ? "g_object_ref" : "g_object_unref";
@@ -1341,7 +1344,6 @@ static VExpr foreign_reference(VParser *p, VExpr value, bool retain) {
         vala_symbol(p, name, hook);
         symbol = name;
     }
-    uint16_t address = vala_rvalue(p, value).wire;
     VExpr slot;
     if (copied) {
         slot = (VExpr){.type = VP(TY_VOID), .place = V_SLOT, .wire = vala_slot(p, VP(TY_VOID))};
