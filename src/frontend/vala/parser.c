@@ -694,7 +694,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     if (ctor && record->is_class) result = VT(TY_STRUCT_BASE + p->record);
     if (!implemented_interface && local_function(p, p->record, p->space, name, ctor))
         cf_die(vala_line(p), "Vala: duplicate function '%.*s'", CF_STR_FMT(name));
-    if (p->unit->function_count == MAX_CORES)
+    if (p->unit->function_count == V_MAX_FUNCTIONS)
         cf_die(vala_line(p), "Vala: too many functions");
     uint8_t native_array_length = 0;
     bool native_array_terminated = false;
@@ -1032,7 +1032,7 @@ static void declare_constant(VParser *p, uint16_t mods, VAttributes attr) {
 static uint16_t define_accessor(VParser *p, VField *field, uint16_t mods, uint16_t access,
                                bool setter, bool automatic, bool owned) {
     VUnit *u = p->unit;
-    if (u->function_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
+    if (u->function_count == V_MAX_FUNCTIONS) cf_die(vala_line(p), "Vala: too many functions");
     bool receiver = !field->static_member;
     VType type = field->type;
     uint16_t core = vala_native_core(p, setter ? "property_set" : "property_get", receiver + setter + type.array);
@@ -1075,7 +1075,7 @@ static uint16_t define_accessor(VParser *p, VField *field, uint16_t mods, uint16
 static uint16_t native_property_accessor(VParser *p, const VRecord *record, const VField *field,
                                          VAttributes attr, bool setter, bool owned) {
     VUnit *u = p->unit;
-    if (u->function_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
+    if (u->function_count == V_MAX_FUNCTIONS) cf_die(vala_line(p), "Vala: too many functions");
     VType result = setter ? VT(TY_VOID) : field->type;
     if (!setter && !owned && (vala_is_class(p, result) || vala_owns_string(result) || result.boxed_value))
         result.unowned = true;
@@ -1237,7 +1237,7 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
         if (!vala_take(p, ';')) {
             if (signal.external || (signal.private && (mods & MOD_VIRTUAL)))
                 cf_die(vala_line(p), "Vala: invalid signal default handler");
-            if (u->function_count == MAX_CORES || local_function(p, p->record, p->space, signal.name, false))
+            if (u->function_count == V_MAX_FUNCTIONS || local_function(p, p->record, p->space, signal.name, false))
                 cf_die(vala_line(p), "Vala: cannot declare signal default handler '%.*s'", CF_STR_FMT(signal.name));
             uint16_t handler = vala_native_core(p, "signal_handler", signal.count + 1);
             IPCore *core = &g_cf.cores[handler];
@@ -1271,7 +1271,7 @@ static void declare_member(VParser *p, VRecord *record, VAttributes attr, uint16
             (mods && mods != MOD_CLASS && !is_static) || *block ||
             (is_static && record->compact))
             cf_die(vala_line(p), "Vala: invalid construction block");
-        if (p->unit->function_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
+        if (p->unit->function_count == V_MAX_FUNCTIONS) cf_die(vala_line(p), "Vala: too many functions");
         uint16_t core = vala_native_core(p, "construct_block", !is_static);
         *block = p->unit->function_count + 1;
         p->unit->functions[p->unit->function_count++] = (VFunction){
@@ -1932,7 +1932,7 @@ static bool top_level_declaration(const VParser *p) {
 
 static void declare_main_block(VParser *p, uint32_t end) {
     if (g_cf.main_core_id >= 0) cf_die(vala_line(p), "Vala: multiple entry points");
-    if (p->unit->function_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
+    if (p->unit->function_count == V_MAX_FUNCTIONS) cf_die(vala_line(p), "Vala: too many functions");
     bool async = false;
     for (uint32_t i = p->pos; i < end; i++)
         async |= vala_word(p->unit->tokens[i], CF_STR_LIT("yield"));
@@ -3929,7 +3929,7 @@ VExpr vala_lambda(VParser *p, VType type) {
             }
         }
     }
-    if (u->function_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
+    if (u->function_count == V_MAX_FUNCTIONS) cf_die(vala_line(p), "Vala: too many functions");
     uint16_t core = vala_native_core(p, "lambda", delegate->count + (boxes != 0) + (delegate->error_count != 0));
     IPCore *native = &g_cf.cores[core];
     native->ret_type = vala_abi_type(delegate->result);
@@ -4211,7 +4211,7 @@ static void prepare_defaults(VParser *p) {
         for (uint8_t j = 0; j < function->count; j++) {
             VParam *param = &u->params[function->params + j];
             if (!param->initializer) continue;
-            if (u->function_count == MAX_CORES) cf_die(vala_line(p), "Vala: too many functions");
+            if (u->function_count == V_MAX_FUNCTIONS) cf_die(vala_line(p), "Vala: too many functions");
             uint8_t abi_count = vala_delegate_has_target(p, param->type);
             CType types[MAX_CALL_ARGS];
             if (abi_count) types[0] = vala_abi_type(VP(TY_VOID));
@@ -4280,7 +4280,7 @@ static void check_implicit_constructors(VParser *p) {
 }
 
 static void check_constructor_chains(VParser *p) {
-    uint8_t state[MAX_CORES] = {0};
+    uint8_t state[V_MAX_FUNCTIONS] = {0};
     for (uint16_t i = 0; i < p->unit->function_count; i++) {
         uint16_t cursor = i + 1;
         while (cursor && !state[cursor - 1]) {

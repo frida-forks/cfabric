@@ -2024,6 +2024,13 @@ def test_flags_membership(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_large_vapi(directory):
+    methods = "".join(f"public int sample{i} ();\n" for i in range(4200))
+    fixture(directory, "large-binding.vapi", "namespace Large {\n" + methods + "}\n")
+    source = fixture(directory, "large_binding.vala", "int main () { return 42; }")
+    expect(run(CFABRIC, "--pkg", "large-binding", "--vapidir", directory, "--emit-only", source))
+
+
 def test_native_string_constants(directory, hosted):
     source = fixture(directory, "native_string_constants.vala", """
         const string COMBINED = GLib.FileAttribute.STANDARD_SIZE + "," + FileAttribute.STANDARD_NAME;
@@ -6342,6 +6349,7 @@ def main():
         test_posix_realpath(directory, hosted)
         test_posix_stat(directory, hosted)
         test_flags_membership(directory, hosted)
+        test_large_vapi(directory)
         test_native_string_constants(directory, hosted)
         test_native_enum_constants(directory, hosted)
         test_struct_initializers(directory, hosted)

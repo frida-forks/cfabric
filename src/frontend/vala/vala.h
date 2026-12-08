@@ -49,6 +49,8 @@ typedef struct {
 #define VP(base_type) ((VType){.base = (base_type), .stars = 1})
 #define V_NO_RECORD UINT16_MAX
 #define V_MAX_ARRAY_RANK 16
+/* Imported VAPI functions occupy declarations without requiring an IR core. */
+#define V_MAX_FUNCTIONS (MAX_CORES + MAX_EXTERNS)
 #define V_STACK_ARRAY_LIMIT (16u * 1024)
 
 typedef struct {
@@ -354,7 +356,7 @@ typedef struct {
     VContractCall *contract_calls;
     size_t contract_call_count, contract_call_capacity;
     VRecord records[MAX_STRUCTS];
-    VFunction functions[MAX_CORES];
+    VFunction functions[V_MAX_FUNCTIONS];
     VGeneric generics[MAX_STRUCTS];
     VSpecialization *specializations;
     size_t specialization_count, specialization_capacity;

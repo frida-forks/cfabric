@@ -113,7 +113,7 @@ void vala_declare_thread_pool_members(VParser *p, uint16_t record) {
     VUnit *u = p->unit;
     VRecord *pool = &u->records[record];
     if (pool->thread_pool_members) return;
-    if (u->delegate_count == MAX_STRUCTS || u->function_count > MAX_CORES - 2)
+    if (u->delegate_count == MAX_STRUCTS || u->function_count > V_MAX_FUNCTIONS - 2)
         cf_die(vala_line(p), "Vala: too many types or functions");
     pool->thread_pool_members = true;
     uint16_t callback = u->delegate_count++;
