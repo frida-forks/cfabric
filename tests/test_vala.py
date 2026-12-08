@@ -2324,6 +2324,23 @@ def test_utf8_struct_append(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_octal_escapes(directory, hosted):
+    source = fixture(directory, "octal_escapes.vala", r"""
+        int main () {
+            string terminal = "\0332\007\011\01z";
+            string end = "end\0ignored";
+            return terminal.length == 6 && terminal[0] == 27 && terminal[1] == '2' &&
+                   terminal[2] == 7 && terminal[3] == '\011' && terminal[4] == 1 &&
+                   terminal[5] == 'z' && end == "end" ? 42 : 1;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    if hosted:
+        executable = directory / "octal_escapes"
+        expect(run(CFABRIC, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_utf8_character_offsets(directory, hosted):
     source = fixture(directory, "utf8_character_offsets.vala", """
         int main () {
@@ -6211,6 +6228,7 @@ def main():
         test_utf8_character_iteration(directory, hosted)
         test_utf8_character_offsets(directory, hosted)
         test_utf8_struct_append(directory, hosted)
+        test_octal_escapes(directory, hosted)
         test_string_membership(directory, hosted)
         test_native_list_results(directory, hosted)
         test_json_boxed_ownership(directory, hosted)

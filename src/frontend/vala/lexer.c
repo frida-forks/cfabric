@@ -269,7 +269,15 @@ static unsigned char literal_byte(VToken token, size_t *index) {
     case 't': return '\t';
     case 'v': return '\v';
     case '\\': case '"': case '\'': case '$': return c;
-    case '0': return 0;
+    case '0':
+        c = 0;
+        for (int digit = 0; digit < 2 && *index < token.text.len; digit++) {
+            unsigned char next = (unsigned char)token.text.ptr[*index];
+            if (next < '0' || next > '7') break;
+            c = (unsigned char)(c * 8 + next - '0');
+            (*index)++;
+        }
+        return c;
     default: cf_die(token.line, "Vala: unsupported escape sequence \\%c", c);
     }
 }
