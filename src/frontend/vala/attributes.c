@@ -69,6 +69,13 @@ static void ccode_option(VParser *p, VAttributes *attr, CfStr key) {
     } else if (cf_str_eq(key, CF_STR_LIT("array_length_pos"))) {
         attr->length_pos = position(p);
         attr->length_pos_set = true;
+    } else if (cf_str_eq(key, CF_STR_LIT("sentinel"))) {
+        VToken sentinel = vala_peek(p);
+        vala_expect(p, V_TEXT, "quoted variadic sentinel");
+        if (sentinel.text.len) cf_die(sentinel.line, "Vala: unsupported variadic sentinel");
+    } else if (cf_str_eq(key, CF_STR_LIT("error_pos"))) {
+        attr->error_pos = position(p);
+        attr->error_pos_set = true;
     } else if (cf_str_eq(key, CF_STR_LIT("pos"))) {
         attr->position = position(p);
         attr->position_set = true;
@@ -125,7 +132,9 @@ VAttributes vala_attributes(VParser *p) {
                                   cf_str_eq(name, CF_STR_LIT("NoReturn")) ||
                                   cf_str_eq(name, CF_STR_LIT("Deprecated")) ||
                                   cf_str_eq(name, CF_STR_LIT("PrintfFormat")) ||
-                                  cf_str_eq(name, CF_STR_LIT("HasEmitter")))) {
+                                  cf_str_eq(name, CF_STR_LIT("HasEmitter")) ||
+                                  cf_str_eq(name, CF_STR_LIT("SimpleType")) ||
+                                  cf_str_eq(name, CF_STR_LIT("IntegerType")))) {
             while (vala_kind(p) != ']' && vala_kind(p) != V_EOF) p->pos++;
             vala_expect(p, ']', "']' after binding metadata");
             continue;

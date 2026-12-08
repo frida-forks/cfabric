@@ -314,10 +314,17 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
     demand_add(&demand, CF_STR_LIT("Object"), DEMAND_TYPE);
     demand_add(&demand, CF_STR_LIT("GLib"), DEMAND_TYPE);
     if (vala_posix_profile()) demand_add(&demand, CF_STR_LIT("Posix"), DEMAND_TYPE);
+    Demand qualified_posix = {0};
+    bool using_posix = vala_posix_profile();
     bool foreach = false;
     for (uint32_t i = 0; i < source_end; i++) {
         const VToken *token = unit->tokens + i;
         if (token->kind == V_ID) demand_add(&demand, token->text, DEMAND_SOURCE | DEMAND_TYPE);
+        if (i + 2 < source_end && vala_word(*token, CF_STR_LIT("Posix")) &&
+            token[1].kind == '.' && token[2].kind == V_ID)
+            demand_add(&qualified_posix, token[2].text, DEMAND_SOURCE | DEMAND_TYPE);
+        if (i + 1 < source_end && vala_word(*token, CF_STR_LIT("using")) &&
+            vala_word(token[1], CF_STR_LIT("Posix"))) using_posix = true;
         if (token->kind == V_REGEX) demand_add(&demand, CF_STR_LIT("Regex"), DEMAND_TYPE);
         foreach |= vala_word(*token, CF_STR_LIT("foreach"));
         if (!vala_word(*token, CF_STR_LIT("class")) || i + 2 >= source_end ||
@@ -358,7 +365,11 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
             bool member = decl->kind == B_METHOD && owner && (owner->kind == B_CLASS || owner->kind == B_INTERFACE);
             bool factory = foreach && member && cf_str_eq(decl->name, CF_STR_LIT("iterator"));
             bool step = member && iterator_method(decl->name) && demanded(&demand, owner->name, DEMAND_ITERATOR);
-            if (!required && !factory && !step && !demanded(&demand, decl->name, flags)) continue;
+            /* Names from another namespace, including instance method names,
+             * cannot refer to POSIX declarations without an import or qualifier. */
+            const Demand *names = decl->posix && owner && owner->kind == B_NAMESPACE && !using_posix ?
+                                  &qualified_posix : &demand;
+            if (!required && !factory && !step && !demanded(names, decl->name, flags)) continue;
             decl->selected = true;
             progress = true;
             if (factory && decl->parameters > decl->signature + 1) {
@@ -375,6 +386,7 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
         const BindingDeclaration *decl = &index.items[i];
         if (!decl->selected) unit->binding_skip[decl->first] = decl->end;
     }
+    free(qualified_posix.entries);
     free(demand.entries);
     free(index.items);
 }

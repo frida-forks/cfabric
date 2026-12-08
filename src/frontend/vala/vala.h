@@ -203,11 +203,12 @@ typedef struct {
     CfStr c_header, c_class, vfunc_name, finish_name;
     CfStr ref_function, unref_function, dup_function, free_function;
     CfStr array_length_type;
-    double length_pos, position, instance_pos, delegate_target_pos, destroy_notify_pos;
+    double length_pos, position, instance_pos, delegate_target_pos, destroy_notify_pos, error_pos;
     enum VCallbackScope scope;
     bool compact, opaque, no_length, null_terminated, length_pos_set, receiver_last, ref_function_void, no_target, flags;
     bool modifies_receiver, floating;
     bool position_set, instance_pos_set, delegate_target_pos_set, destroy_notify_pos_set, scope_set;
+    bool error_pos_set;
     bool signal_detailed, signal_action, signal_no_recurse, signal_no_hooks;
     bool no_type_id;
     uint8_t signal_run;

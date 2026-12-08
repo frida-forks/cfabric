@@ -808,7 +808,7 @@ static void define_function(VParser *p, CfStr name, VType result, uint16_t mods,
     }
     if (fn->error_count) {
         if (abi_count == MAX_CALL_ARGS) cf_die(vala_line(p), "Vala: too many function parameters");
-        positions[abi_count] = -0.01;
+        positions[abi_count] = attr.error_pos_set ? attr.error_pos : -0.01;
         types[abi_count++] = (CType){.base = TY_VOID, .ptr_depth = 2};
     }
     if (external) {
