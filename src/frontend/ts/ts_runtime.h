@@ -17,13 +17,26 @@ size_t cf_ts_format_number(double number, char *text);
 
 CfTsString *__cf_ts_string_retain(CfTsString *string);
 void __cf_ts_string_release(CfTsString *string);
-CfTsString *__cf_ts_string_join(const CfTsString *left, const CfTsString *right);
 bool __cf_ts_string_equal(const CfTsString *left, const CfTsString *right);
-CfTsString *__cf_ts_string_from_number(double number);
-CfTsString *__cf_ts_string_from_bool(bool value);
 void __cf_ts_string_log(const CfTsString *string);
 
 typedef struct CfTsAny CfTsAny;
+
+enum CfTsPartKind { CF_TS_PART_STRING, CF_TS_PART_NUMBER, CF_TS_PART_BOOLEAN, CF_TS_PART_ANY };
+typedef struct {
+    uint64_t kind;
+    union {
+        const CfTsString *string;
+        double number;
+        uint64_t boolean;
+        const CfTsAny *any;
+    } value;
+    size_t length;
+    char ascii[CF_TS_NUMBER_TEXT];
+} CfTsStringPart;
+CfTsString *__cf_ts_join_parts(CfTsStringPart *parts, size_t count);
+void __cf_ts_log_parts(CfTsStringPart *parts, size_t count);
+
 CfTsAny *__cf_ts_any_retain(CfTsAny *value);
 void __cf_ts_any_release(CfTsAny *value);
 CfTsAny *__cf_ts_any_empty(bool is_null);
@@ -33,7 +46,6 @@ CfTsAny *__cf_ts_any_from_string(CfTsString *string);
 double __cf_ts_any_expect_number(const CfTsAny *value);
 bool __cf_ts_any_expect_bool(const CfTsAny *value);
 CfTsString *__cf_ts_any_expect_string(const CfTsAny *value);
-CfTsString *__cf_ts_any_to_string(const CfTsAny *value);
 CfTsAny *__cf_ts_any_add(const CfTsAny *left, const CfTsAny *right);
 bool __cf_ts_any_equal(const CfTsAny *left, const CfTsAny *right);
 bool __cf_ts_any_truthy(const CfTsAny *value);

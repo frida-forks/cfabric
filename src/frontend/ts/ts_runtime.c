@@ -33,23 +33,9 @@ void __cf_ts_string_release(CfTsString *string) {
     if (string->refs && --string->refs == 0) free(string);
 }
 
-CfTsString *__cf_ts_string_join(const CfTsString *left, const CfTsString *right) {
-    if (left->length > SIZE_MAX - right->length) abort();
-    CfTsString *result = new_string(left->length + right->length);
-    memcpy(result->text, left->text, left->length * sizeof(*left->text));
-    memcpy(result->text + left->length, right->text, right->length * sizeof(*right->text));
-    return result;
-}
-
 bool __cf_ts_string_equal(const CfTsString *left, const CfTsString *right) {
     return left == right || (left->length == right->length &&
            memcmp(left->text, right->text, left->length * sizeof(*left->text)) == 0);
-}
-
-static CfTsString *ascii_string(const char *text, size_t length) {
-    CfTsString *result = new_string(length);
-    for (size_t i = 0; i < length; i++) result->text[i] = (unsigned char)text[i];
-    return result;
 }
 
 /* Ryu supplies the shortest round-trip digits. Apply ECMAScript's rules
@@ -104,16 +90,6 @@ size_t cf_ts_format_number(double number, char *text) {
     return (size_t)(out - text);
 }
 
-CfTsString *__cf_ts_string_from_number(double number) {
-    char text[CF_TS_NUMBER_TEXT];
-    size_t length = cf_ts_format_number(number, text);
-    return ascii_string(text, length);
-}
-
-CfTsString *__cf_ts_string_from_bool(bool value) {
-    return value ? ascii_string("true", 4) : ascii_string("false", 5);
-}
-
 static size_t encode_utf8(char *out, uint32_t c) {
     if (c < 0x80) {
         out[0] = (char)c;
@@ -135,30 +111,6 @@ static size_t encode_utf8(char *out, uint32_t c) {
     out[2] = (char)(0x80 | ((c >> 6) & 63));
     out[3] = (char)(0x80 | (c & 63));
     return 4;
-}
-
-void __cf_ts_string_log(const CfTsString *string) {
-    char buffer[256];
-    size_t size = 0;
-    for (size_t i = 0; i < string->length; i++) {
-        uint32_t c = string->text[i];
-        if (c >= 0xd800 && c <= 0xdfff) {
-            uint32_t next = i + 1 < string->length ? string->text[i + 1] : 0;
-            if (c < 0xdc00 && next >= 0xdc00 && next <= 0xdfff) {
-                c = 0x10000 + ((c - 0xd800) << 10) + (next - 0xdc00);
-                i++;
-            } else {
-                c = 0xfffd;
-            }
-        }
-        size += encode_utf8(buffer + size, c);
-        if (size > sizeof(buffer) - 4) {
-            fwrite(buffer, 1, size, stdout);
-            size = 0;
-        }
-    }
-    buffer[size++] = '\n';
-    fwrite(buffer, 1, size, stdout);
 }
 
 enum CfTsTag { CF_TS_UNDEFINED, CF_TS_NULL, CF_TS_BOOLEAN, CF_TS_NUMBER, CF_TS_STRING };
@@ -242,16 +194,112 @@ CfTsString *__cf_ts_any_expect_string(const CfTsAny *value) {
     return __cf_ts_string_retain(value->as.string);
 }
 
-/* All supported dynamic tags are primitives, so ToPrimitive preserves them. */
-CfTsString *__cf_ts_any_to_string(const CfTsAny *value) {
+static void part_ascii(CfTsStringPart *part, const char *text, size_t length) {
+    memcpy(part->ascii, text, length);
+    part->length = length;
+}
+
+static void part_boolean(CfTsStringPart *part, bool value) {
+    if (value) part_ascii(part, "true", 4);
+    else part_ascii(part, "false", 5);
+}
+
+/* ToString for a supported dynamic primitive. The characters stay in the
+ * original string or in the caller's scratch buffer until copied or logged. */
+static void any_to_string_part(CfTsStringPart *part, const CfTsAny *value) {
     switch (value->tag) {
-    case CF_TS_UNDEFINED: return ascii_string("undefined", 9);
-    case CF_TS_NULL: return ascii_string("null", 4);
-    case CF_TS_BOOLEAN: return __cf_ts_string_from_bool(value->as.boolean);
-    case CF_TS_NUMBER: return __cf_ts_string_from_number(value->as.number);
-    case CF_TS_STRING: return __cf_ts_string_retain(value->as.string);
+    case CF_TS_UNDEFINED: part_ascii(part, "undefined", 9); break;
+    case CF_TS_NULL: part_ascii(part, "null", 4); break;
+    case CF_TS_BOOLEAN: part_boolean(part, value->as.boolean); break;
+    case CF_TS_NUMBER: part->length = cf_ts_format_number(value->as.number, part->ascii); break;
+    case CF_TS_STRING:
+        part->kind = CF_TS_PART_STRING;
+        part->value.string = value->as.string;
+        part->length = value->as.string->length;
+        break;
     }
-    abort();
+}
+
+static void part_to_string(CfTsStringPart *part) {
+    switch (part->kind) {
+    case CF_TS_PART_STRING: part->length = part->value.string->length; break;
+    case CF_TS_PART_NUMBER: part->length = cf_ts_format_number(part->value.number, part->ascii); break;
+    case CF_TS_PART_BOOLEAN: part_boolean(part, part->value.boolean != 0); break;
+    case CF_TS_PART_ANY: any_to_string_part(part, part->value.any); break;
+    default: abort();
+    }
+}
+
+CfTsString *__cf_ts_join_parts(CfTsStringPart *parts, size_t count) {
+    size_t length = 0;
+    for (size_t i = 0; i < count; i++) {
+        part_to_string(&parts[i]);
+        if (parts[i].length > SIZE_MAX - length) abort();
+        length += parts[i].length;
+    }
+    CfTsString *string = new_string(length);
+    uint16_t *out = string->text;
+    for (size_t i = 0; i < count; i++) {
+        const CfTsStringPart *part = &parts[i];
+        if (part->kind == CF_TS_PART_STRING) {
+            memcpy(out, part->value.string->text, part->length * sizeof(*out));
+        } else {
+            for (size_t j = 0; j < part->length; j++) out[j] = (unsigned char)part->ascii[j];
+        }
+        out += part->length;
+    }
+    return string;
+}
+
+typedef struct {
+    char buffer[256];
+    size_t used;
+    uint32_t high;
+} TsOutput;
+
+static void write_codepoint(TsOutput *out, uint32_t c) {
+    out->used += encode_utf8(out->buffer + out->used, c);
+    if (out->used > sizeof(out->buffer) - 4) {
+        fwrite(out->buffer, 1, out->used, stdout);
+        out->used = 0;
+    }
+}
+
+static void write_codeunit(TsOutput *out, uint32_t c) {
+    if (out->high) {
+        uint32_t high = out->high;
+        out->high = 0;
+        if (c >= 0xdc00 && c <= 0xdfff) {
+            write_codepoint(out, 0x10000 + ((high - 0xd800) << 10) + (c - 0xdc00));
+            return;
+        }
+        write_codepoint(out, 0xfffd);
+    }
+    if (c >= 0xd800 && c < 0xdc00) out->high = c;
+    else write_codepoint(out, c >= 0xdc00 && c <= 0xdfff ? 0xfffd : c);
+}
+
+void __cf_ts_log_parts(CfTsStringPart *parts, size_t count) {
+    TsOutput out = {0};
+    flockfile(stdout);
+    for (size_t i = 0; i < count; i++) {
+        CfTsStringPart *part = &parts[i];
+        part_to_string(part);
+        if (part->kind == CF_TS_PART_STRING) {
+            const uint16_t *text = part->value.string->text;
+            for (size_t j = 0; j < part->length; j++) write_codeunit(&out, text[j]);
+        } else {
+            for (size_t j = 0; j < part->length; j++) write_codeunit(&out, (unsigned char)part->ascii[j]);
+        }
+    }
+    write_codeunit(&out, '\n');
+    if (out.used) fwrite(out.buffer, 1, out.used, stdout);
+    funlockfile(stdout);
+}
+
+void __cf_ts_string_log(const CfTsString *string) {
+    CfTsStringPart part = {.kind = CF_TS_PART_STRING, .value.string = string};
+    __cf_ts_log_parts(&part, 1);
 }
 
 static double numeric_primitive(const CfTsAny *value) {
@@ -267,12 +315,11 @@ static double numeric_primitive(const CfTsAny *value) {
 
 CfTsAny *__cf_ts_any_add(const CfTsAny *left, const CfTsAny *right) {
     if (left->tag == CF_TS_STRING || right->tag == CF_TS_STRING) {
-        CfTsString *a = __cf_ts_any_to_string(left);
-        CfTsString *b = __cf_ts_any_to_string(right);
-        CfTsString *result = __cf_ts_string_join(a, b);
-        __cf_ts_string_release(b);
-        __cf_ts_string_release(a);
-        return box_owned_string(result);
+        CfTsStringPart parts[] = {
+            {.kind = CF_TS_PART_ANY, .value.any = left},
+            {.kind = CF_TS_PART_ANY, .value.any = right},
+        };
+        return box_owned_string(__cf_ts_join_parts(parts, 2));
     }
     return __cf_ts_any_from_number(numeric_primitive(left) + numeric_primitive(right));
 }
@@ -302,11 +349,10 @@ void *cf_ts_resolve_runtime(const char *name) {
 #define RESOLVE(fn) if (strcmp(name, #fn) == 0) return (void *)(uintptr_t)&fn
     RESOLVE(__cf_ts_string_retain);
     RESOLVE(__cf_ts_string_release);
-    RESOLVE(__cf_ts_string_join);
     RESOLVE(__cf_ts_string_equal);
-    RESOLVE(__cf_ts_string_from_number);
-    RESOLVE(__cf_ts_string_from_bool);
     RESOLVE(__cf_ts_string_log);
+    RESOLVE(__cf_ts_join_parts);
+    RESOLVE(__cf_ts_log_parts);
     RESOLVE(__cf_ts_any_retain);
     RESOLVE(__cf_ts_any_release);
     RESOLVE(__cf_ts_any_empty);
@@ -316,7 +362,6 @@ void *cf_ts_resolve_runtime(const char *name) {
     RESOLVE(__cf_ts_any_expect_number);
     RESOLVE(__cf_ts_any_expect_bool);
     RESOLVE(__cf_ts_any_expect_string);
-    RESOLVE(__cf_ts_any_to_string);
     RESOLVE(__cf_ts_any_add);
     RESOLVE(__cf_ts_any_equal);
     RESOLVE(__cf_ts_any_truthy);

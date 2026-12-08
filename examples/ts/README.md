@@ -30,6 +30,9 @@ For `any` values, `+` checks the runtime types and selects concatenation or
 numeric addition. Dynamic values can hold numbers, booleans, strings, `null`,
 or `undefined`. Assignment from `any` to an explicitly typed value checks the
 runtime type before using the native typed representation.
+String concatenation folds constants at compile time. Runtime chains with a
+known string result use a single allocation when materialized. When such a chain
+goes straight to `console.log`, the runtime writes its parts directly.
 Inside functions, use initialized `let` and `const` locals with optional type
 annotations, assignment, blocks, `if`/`else`, `while`, and `return`. Expressions
 support `+`, `-`, `*`, `/`, numeric comparisons, `===`, `!==`, and boolean

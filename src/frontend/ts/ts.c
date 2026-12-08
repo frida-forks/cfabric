@@ -16,7 +16,7 @@ enum {
 /* Stay within the eight ARM64 argument registers for each type. macOS uses
  * compact stack slots for small C parameters once those registers fill up. */
 enum { TS_MAX_PARAMS = 8 };
-enum { TS_TYPE_STRING = TY_U16, TS_TYPE_ANY = TY_U64 };
+enum { TS_TYPE_STRING = TY_U16, TS_TYPE_ANY = TY_U64, TS_TYPE_PARTS = TY_I8, TS_TYPE_CONCAT = 255 };
 
 typedef struct {
     CfStr text;
@@ -53,6 +53,11 @@ typedef struct {
 } TsValue;
 
 typedef struct {
+    TsValue left, right;
+    uint32_t count;
+} TsConcat;
+
+typedef struct {
     CfStr name;
     uint16_t slot;
     uint8_t type;
@@ -65,6 +70,7 @@ typedef struct {
     TsLocal locals[MAX_LOCALS];
     unsigned local_count;
     unsigned depth;
+    uint32_t concat_count;
 } TsParser;
 
 /* Signatures and bodies are registered before lowering, so direct calls may
@@ -73,6 +79,10 @@ static TsFunction functions[MAX_CORES];
 static TsModule modules[MAX_CORES];
 static uint16_t native_methods[MAX_EXTERNS];
 static uint32_t module_count, method_count;
+/* Concatenations stay in the frontend until their consumer is known. The
+ * temporary array doubles as a traversal stack while flattening the tree. */
+static TsConcat concats[MAX_NODES];
+static TsValue concat_parts[MAX_NODES];
 
 static bool digit(char c) { return c >= '0' && c <= '9'; }
 
@@ -220,7 +230,7 @@ static const char *type_name(uint8_t type) {
     switch (type) {
     case TY_BOOL: return "boolean";
     case TY_F64: return "number";
-    case TS_TYPE_STRING: return "string";
+    case TS_TYPE_STRING: case TS_TYPE_CONCAT: return "string";
     case TS_TYPE_ANY: return "any";
     default: return "void";
     }
@@ -254,7 +264,7 @@ static bool managed_type(uint8_t type) {
 }
 
 static CType abi_type(uint8_t type) {
-    return (CType){.base = type, .ptr_depth = managed_type(type)};
+    return (CType){.base = type, .ptr_depth = managed_type(type) || type == TS_TYPE_PARTS};
 }
 
 static int register_extern(CfStr name, CType result, const CType *params, uint8_t count, int line) {
@@ -347,6 +357,7 @@ static void enter(TsParser *p) {
 }
 
 static TsValue expression(TsParser *p, int min_precedence);
+static TsValue materialize(TsParser *p, TsValue value);
 
 static TsSignature call_signature(uint8_t kind, int id) {
     if (kind == OP_EXTERN_CALL) {
@@ -426,6 +437,7 @@ static void release_locals(TsParser *p, unsigned first) {
 }
 
 static TsValue coerce(TsParser *p, int line, uint8_t expected, TsValue value) {
+    value = materialize(p, value);
     if (expected == value.type) return value;
     CfStr helper = {0};
     if (expected == TS_TYPE_ANY) {
@@ -536,8 +548,10 @@ static size_t decode_literal(TsToken token, uint16_t *text) {
                 }
                 break;
             case '0':
-                if (at == end || !digit(*at)) { c = 0; break; }
-                /* Fall through for a legacy octal escape. */
+                if (at < end && digit(*at))
+                    cf_die(token.line, "TypeScript: invalid decimal escape in string literal");
+                c = 0;
+                break;
             case '1': case '2': case '3': case '4': case '5':
             case '6': case '7': case '8': case '9':
                 cf_die(token.line, "TypeScript: invalid decimal escape in string literal");
@@ -693,50 +707,123 @@ static uint16_t compare(TsParser *p, int kind, TsValue a, TsValue b) {
     return kind == TS_NE ? op(p, OP_LNOT, FLAG_BOOL, result, WIRE_NONE) : result;
 }
 
-/* Conversion transfers ownership to the resulting string. */
-static TsValue to_string(TsParser *p, TsValue value, int line) {
-    if ((value.type == TY_F64 || value.type == TY_BOOL) && g_cf.nodes[value.wire].op == OP_CONST) {
-        int64_t bits = g_cf.consts[g_cf.nodes[value.wire].imm];
-        if (value.type == TY_BOOL) return ascii_literal(p, bits ? CF_STR_LIT("true") : CF_STR_LIT("false"));
-        double number;
-        memcpy(&number, &bits, sizeof(number));
-        char text[CF_TS_NUMBER_TEXT];
-        size_t length = cf_ts_format_number(number, text);
-        return ascii_literal(p, cf_str(text, length));
-    }
-    switch (value.type) {
-    case TS_TYPE_STRING: return value;
-    case TY_F64: return runtime_call(p, CF_STR_LIT("__cf_ts_string_from_number"), TS_TYPE_STRING, &value, 1);
-    case TY_BOOL: return runtime_call(p, CF_STR_LIT("__cf_ts_string_from_bool"), TS_TYPE_STRING, &value, 1);
-    case TS_TYPE_ANY: {
-        TsValue string = runtime_call(p, CF_STR_LIT("__cf_ts_any_to_string"), TS_TYPE_STRING, &value, 1);
-        release_value(p, value);
-        return string;
-    }
-    default: cf_die(line, "TypeScript: cannot convert %s to string", type_name(value.type));
-    }
+static bool string_like(TsValue value) {
+    return value.type == TS_TYPE_STRING || value.type == TS_TYPE_CONCAT;
+}
+
+static void check_string_conversion(TsValue value, int line) {
+    if (value.type == TY_VOID) cf_die(line, "TypeScript: cannot convert void to string");
+}
+
+static uint32_t part_count(TsValue value) {
+    return value.type == TS_TYPE_CONCAT ? concats[value.wire].count : 1;
 }
 
 static TsValue concatenate(TsParser *p, TsValue lhs, TsValue rhs, int line) {
-    lhs = to_string(p, lhs, line);
-    rhs = to_string(p, rhs, line);
-    if (string_is_literal(lhs) && string_is_literal(rhs)) {
-        uint32_t left = (uint32_t)g_cf.nodes[lhs.wire].imm;
-        uint32_t right = (uint32_t)g_cf.nodes[rhs.wire].imm;
-        size_t left_len = literal_string(left)->length, right_len = literal_string(right)->length;
-        if (left_len == 0) return rhs;
-        if (right_len == 0) return lhs;
-        uint32_t offset = allocate_literal(left_len + right_len);
-        CfTsString *out = (CfTsString *)(g_cf.str_pool + offset);
-        memcpy(out->text, literal_string(left)->text, left_len * sizeof(uint16_t));
-        memcpy(out->text + left_len, literal_string(right)->text, right_len * sizeof(uint16_t));
-        return (TsValue){TS_TYPE_STRING, string_address(p, offset)};
+    check_string_conversion(lhs, line);
+    check_string_conversion(rhs, line);
+    uint32_t count = part_count(lhs) + part_count(rhs);
+    if (count > MAX_NODES || p->concat_count >= MAX_NODES)
+        cf_die(line, "TypeScript: too many concatenation operands");
+    uint16_t index = (uint16_t)p->concat_count++;
+    concats[index] = (TsConcat){lhs, rhs, count};
+    return (TsValue){TS_TYPE_CONCAT, index};
+}
+
+static uint32_t flatten_parts(TsValue value) {
+    uint32_t count = part_count(value);
+    uint32_t pending = count;
+    concat_parts[--pending] = value;
+    for (uint32_t i = 0; i < count; i++) {
+        TsValue part = concat_parts[pending++];
+        while (part.type == TS_TYPE_CONCAT) {
+            const TsConcat *node = &concats[part.wire];
+            concat_parts[--pending] = node->right;
+            part = node->left;
+        }
+        concat_parts[i] = part;
     }
-    TsValue args[] = {lhs, rhs};
-    TsValue joined = runtime_call(p, CF_STR_LIT("__cf_ts_string_join"), TS_TYPE_STRING, args, 2);
-    release_value(p, rhs);
-    release_value(p, lhs);
-    return joined;
+    return count;
+}
+
+static bool constant_part(TsValue part) {
+    return string_is_literal(part) ||
+           ((part.type == TY_BOOL || part.type == TY_F64) && g_cf.nodes[part.wire].op == OP_CONST);
+}
+
+static TsValue constant_part_string(TsParser *p, TsValue part) {
+    if (part.type == TS_TYPE_STRING) return part;
+    int64_t bits = g_cf.consts[g_cf.nodes[part.wire].imm];
+    if (part.type == TY_BOOL) return ascii_literal(p, bits ? CF_STR_LIT("true") : CF_STR_LIT("false"));
+    double number;
+    memcpy(&number, &bits, sizeof(number));
+    char text[CF_TS_NUMBER_TEXT];
+    size_t length = cf_ts_format_number(number, text);
+    return ascii_literal(p, cf_str(text, length));
+}
+
+static TsValue fold_parts(TsParser *p, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++)
+        if (!constant_part(concat_parts[i])) return (TsValue){TY_VOID, WIRE_NONE};
+    if (count == 1) return constant_part_string(p, concat_parts[0]);
+    size_t length = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        concat_parts[i] = constant_part_string(p, concat_parts[i]);
+        const CfTsString *part = literal_string((uint32_t)g_cf.nodes[concat_parts[i].wire].imm);
+        length += part->length;
+    }
+    uint32_t offset = allocate_literal(length);
+    CfTsString *string = (CfTsString *)(g_cf.str_pool + offset);
+    uint16_t *out = string->text;
+    for (uint32_t i = 0; i < count; i++) {
+        const CfTsString *part = literal_string((uint32_t)g_cf.nodes[concat_parts[i].wire].imm);
+        memcpy(out, part->text, part->length * sizeof(*out));
+        out += part->length;
+    }
+    return (TsValue){TS_TYPE_STRING, string_address(p, offset)};
+}
+
+static uint64_t runtime_part_kind(TsValue value) {
+    switch (value.type) {
+    case TS_TYPE_STRING: return CF_TS_PART_STRING;
+    case TY_F64: return CF_TS_PART_NUMBER;
+    case TY_BOOL: return CF_TS_PART_BOOLEAN;
+    case TS_TYPE_ANY: return CF_TS_PART_ANY;
+    }
+    cf_die(0, "TypeScript: invalid concatenation operand");
+}
+
+static void store_part_word(TsParser *p, uint16_t base, int32_t offset, uint16_t wire, bool number) {
+    uint16_t store = emit(p, OP_MEM_ST, number ? FLAG_FLOAT : 0, number ? MEM_F64 : MEM_I64,
+                          base, WIRE_NONE, offset);
+    g_cf.nodes[store].in2 = wire;
+}
+
+static TsValue emit_parts(TsParser *p, uint32_t count, bool log) {
+    /* Operands are evaluated before filling the scratch area. Every consumer
+     * in this function can reuse the same stack space. */
+    uint32_t bytes = count * sizeof(CfTsStringPart);
+    if (bytes > p->core->local_mem_bytes) p->core->local_mem_bytes = bytes;
+    uint16_t base = emit(p, OP_STACK_ADDR, FLAG_PURE, 0, WIRE_NONE, WIRE_NONE, 0);
+    for (uint32_t i = 0; i < count; i++) {
+        TsValue part = concat_parts[i];
+        int32_t at = (int32_t)(i * sizeof(CfTsStringPart));
+        uint16_t kind = constant(p, FLAG_NONNEG, (int64_t)runtime_part_kind(part));
+        store_part_word(p, base, at + offsetof(CfTsStringPart, kind), kind, false);
+        store_part_word(p, base, at + offsetof(CfTsStringPart, value), part.wire, part.type == TY_F64);
+    }
+    TsValue args[] = {{TS_TYPE_PARTS, base}, {TY_I64, constant(p, FLAG_NONNEG, count)}};
+    CfStr name = log ? CF_STR_LIT("__cf_ts_log_parts") : CF_STR_LIT("__cf_ts_join_parts");
+    TsValue result = runtime_call(p, name, log ? TY_VOID : TS_TYPE_STRING, args, 2);
+    for (uint32_t i = count; i > 0; i--) release_value(p, concat_parts[i - 1]);
+    return result;
+}
+
+static TsValue materialize(TsParser *p, TsValue value) {
+    if (value.type != TS_TYPE_CONCAT) return value;
+    uint32_t count = flatten_parts(value);
+    TsValue folded = fold_parts(p, count);
+    return folded.type == TS_TYPE_STRING ? folded : emit_parts(p, count, false);
 }
 
 static TsValue dynamic_binary(TsParser *p, TsToken token, TsValue lhs, TsValue rhs) {
@@ -773,12 +860,14 @@ static TsValue expression(TsParser *p, int min_precedence) {
         }
 
         TsValue rhs = expression(p, prec + 1);
-        if (tok.kind == '+' && (lhs.type == TS_TYPE_STRING || rhs.type == TS_TYPE_STRING)) {
+        if (tok.kind == '+' && (string_like(lhs) || string_like(rhs))) {
             lhs = concatenate(p, lhs, rhs, tok.line);
         } else if ((tok.kind == '+' || prec == 3) && (lhs.type == TS_TYPE_ANY || rhs.type == TS_TYPE_ANY)) {
             lhs = dynamic_binary(p, tok, lhs, rhs);
-        } else if (prec == 3 && lhs.type == TS_TYPE_STRING && rhs.type == TS_TYPE_STRING) {
-            TsValue args[] = {lhs, rhs};
+        } else if (prec == 3 && string_like(lhs) && string_like(rhs)) {
+            TsValue args[2];
+            args[0] = materialize(p, lhs);
+            args[1] = materialize(p, rhs);
             lhs = runtime_call(p, CF_STR_LIT("__cf_ts_string_equal"), TY_BOOL, args, 2);
             release_value(p, args[1]);
             release_value(p, args[0]);
@@ -874,8 +963,17 @@ static void console_log(TsParser *p) {
             return;
         }
     }
-    TsValue value = to_string(p, expression(p, 1), token.line);
+    TsValue value = expression(p, 1);
+    check_string_conversion(value, token.line);
     console_log_end(p);
+    if (value.type != TS_TYPE_STRING) {
+        uint32_t count = flatten_parts(value);
+        value = fold_parts(p, count);
+        if (value.type != TS_TYPE_STRING) {
+            emit_parts(p, count, true);
+            return;
+        }
+    }
     runtime_call(p, CF_STR_LIT("__cf_ts_string_log"), TY_VOID, &value, 1);
     release_value(p, value);
 }
@@ -888,7 +986,7 @@ static void declaration(TsParser *p) {
     expect(p, '=', "'=' in local declaration");
     TsValue value = expression(p, 1);
     if (value.type == TY_VOID) cf_die(name.line, "TypeScript: a local requires a value");
-    if (type != TY_VOID) value = coerce(p, name.line, type, value);
+    value = type == TY_VOID ? materialize(p, value) : coerce(p, name.line, type, value);
     expect(p, ';', "';' after declaration");
     add_local(p, name, value.type, read_only);
     write_slot(p, value, p->locals[p->local_count - 1].slot);
@@ -1210,6 +1308,7 @@ static void register_function(TsParser *p) {
 }
 
 static void lower_function(TsParser *p, uint32_t id) {
+    p->concat_count = 0;
     p->lex = functions[id].body;
     IPCore *core = p->core = &g_cf.cores[id];
     core->start_node = g_cf.node_count;
@@ -1238,6 +1337,7 @@ static void lower_function(TsParser *p, uint32_t id) {
 }
 
 static void lower_entry(TsParser *p, int id, TsLexer first) {
+    p->concat_count = 0;
     if (g_cf.core_count >= MAX_CORES) cf_die(0, "TypeScript: too many functions for a native entry point");
     if (find_extern(CF_STR_LIT("main")) >= 0) cf_die(0, "TypeScript: native symbol 'main' conflicts with the entry point");
     IPCore *core = p->core = &g_cf.cores[g_cf.core_count];

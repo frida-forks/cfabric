@@ -75,6 +75,11 @@ STRING_SOURCE = r'''
         return text + value + "!";
     }
 
+    function piece(text: string): string {
+        console.log(text);
+        return text;
+    }
+
     function main(): void {
         const label = "total" + "= ";
         let message: string = label;
@@ -84,6 +89,10 @@ STRING_SOURCE = r'''
         console.log("x" + 1 + 2);
         console.log(message + " " + true);
         console.log("a\0b" + "\uD83C" + "\uDF55");
+        const high = "\uD83C";
+        const low = "\uDF55";
+        console.log((high + "") + (low + "!"));
+        console.log((piece("a") + piece("b")) + (piece("c") + piece("d")));
         console.log("n=" + 1000000000000001);
         console.log(decorate("n=", 1000000000000001));
         console.log(decorate("n=", -0));
@@ -103,7 +112,7 @@ STRING_SOURCE = r'''
     }
 '''
 STRING_OUTPUT = (
-    "total= 42!\n3x\nx12\ntotal= 42! true\na\0b🍕\n"
+    "total= 42!\n3x\nx12\ntotal= 42! true\na\0b🍕\n🍕!\na\nb\nc\nd\nabcd\n"
     "n=1000000000000001\nn=1000000000000001!\nn=0!\nn=Infinity!\nn=NaN!\n"
     "n=0.000001!\nn=1e-7!\nn=100000000000000000000!\nn=1e+21!\nn=5e-324!\n2!\n"
 )
@@ -163,6 +172,28 @@ def test_dynamic_values():
             const number: number = dynamic;
         }
     """, expected=1, error="expected number at typed value boundary")
+
+
+def test_concat_lowering():
+    source = """
+        export function join(x: number, y: string): string {
+            return ("number=" + x) + (y + true);
+        }
+        export function folded(): string {
+            return ("boolean=" + true) + ("/" + 1e-6);
+        }
+        function main(): void {
+            console.log("result: " + join(42, ", "));
+        }
+    """
+    env = os.environ.copy()
+    env["CF_NO_OPT"] = "1"  # Count calls before backend inlining.
+    result = subprocess.run([COMPILER, "--netlist", "--emit-only", "--lang=ts", "-e", source],
+                            env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result
+    assert result.stderr.count("extern=__cf_ts_join_parts") == 1, result.stderr
+    assert result.stderr.count("extern=__cf_ts_log_parts") == 1, result.stderr
+    run("--lang=ts", "-e", source, stdout="result: number=42, true\n")
 
 
 def test_native_imports():
@@ -293,6 +324,7 @@ if __name__ == "__main__":
         test_cli()
         test_strings()
         test_dynamic_values()
+        test_concat_lowering()
         test_native_imports()
         test_mixed_link()
         test_library()
