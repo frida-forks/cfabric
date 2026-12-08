@@ -1203,6 +1203,35 @@ static void collect_property(VParser *p, uint16_t value, VExpr type, VExpr sourc
     vala_discard(p, source);
 }
 
+static VExpr param_spec_type(VParser *p, uint16_t spec, bool owner) {
+    /* The type follows the class pointer, interned name and GParamFlags. */
+    return vala_value(vala_gtype(), vala_load_pointer(p, spec, cf_ptr_size() * (owner ? 4 : 3)));
+}
+
+bool vala_param_spec_field(VParser *p, VExpr receiver, CfStr name, VExpr *out) {
+    int record = vala_find_record(p, CF_STR_LIT("GLib"), CF_STR_LIT("ParamSpec"));
+    if (record < 0 || !vala_is_subtype(p, receiver.type, VT(TY_STRUCT_BASE + record))) return false;
+    bool flags = cf_str_eq(name, CF_STR_LIT("flags"));
+    bool interned_name = cf_str_eq(name, CF_STR_LIT("name"));
+    bool owner = cf_str_eq(name, CF_STR_LIT("owner_type"));
+    if (!flags && !interned_name && !owner && !cf_str_eq(name, CF_STR_LIT("value_type"))) return false;
+    receiver = vala_rvalue(p, receiver);
+    if (flags) {
+        int kind = vala_find_record(p, CF_STR_LIT("GLib"), CF_STR_LIT("ParamFlags"));
+        if (kind < 0) cf_die(vala_line(p), "Vala: a binding for GLib.ParamFlags is required");
+        uint16_t value = vala_node(p, OP_MEM_LD, FLAG_PURE, MEM_U32, receiver.wire, V_NONE, V_NONE,
+                                   (int32_t)cf_ptr_size() * 2);
+        *out = vala_value(vala_record_type(p, (uint16_t)kind), value);
+    } else if (interned_name) {
+        VType text = {.base = V_STRING, .unowned = true};
+        *out = vala_value(text, vala_load_pointer(p, receiver.wire, cf_ptr_size()));
+    } else {
+        *out = param_spec_type(p, receiver.wire, owner);
+    }
+    vala_discard(p, receiver);
+    return true;
+}
+
 VExpr vala_new_gobject_with(VParser *p, VType type, uint16_t gtype, VObjectArgument *properties, uint8_t count) {
     VExpr actual = vala_value(vala_gtype(), gtype);
     VExpr names = empty_pointer(p), values = empty_pointer(p);
@@ -1219,8 +1248,7 @@ VExpr vala_new_gobject_with(VParser *p, VType type, uint16_t gtype, VObjectArgum
             vala_store_pointer(p, names.wire, i * word, name.wire);
             VExpr spec = native(p, "g_object_class_find_property", VP(TY_VOID), (VExpr[]){klass, name}, 2);
             vala_abort_unless(p, spec.wire);
-            /* GParamSpec starts with a class pointer, name, flags and value type. */
-            VExpr property_type = vala_value(vala_gtype(), vala_load_pointer(p, spec.wire, 3 * word));
+            VExpr property_type = param_spec_type(p, spec.wire, false);
             collect_property(p, at_offset(p, values.wire, i * value_size), property_type,
                              properties[i].value, collected);
         }

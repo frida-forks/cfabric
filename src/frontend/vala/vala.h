@@ -656,6 +656,7 @@ VExpr vala_async_resume_value(VParser *p);
 void vala_async_pause(VParser *p);
 VType vala_async_callback_type(VParser *p);
 void vala_emit_async_callback(VParser *p);
+bool vala_param_spec_field(VParser *p, VExpr receiver, CfStr name, VExpr *out);
 VExpr vala_new_gobject(VParser *p, VType type);
 VExpr vala_new_gobject_with(VParser *p, VType type, uint16_t gtype, VObjectArgument *properties, uint8_t count);
 VExpr vala_new_fundamental(VParser *p, VType type);

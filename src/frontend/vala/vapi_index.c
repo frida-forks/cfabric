@@ -392,6 +392,9 @@ void vala_project_bindings(VUnit *unit, uint32_t source_end) {
         }
     }
 
+    if (demanded(&demand, CF_STR_LIT("flags"), DEMAND_MEMBER))
+        demand_add(&demand, CF_STR_LIT("ParamFlags"), DEMAND_TYPE);
+
     bool progress;
     do {
         progress = false;

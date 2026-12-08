@@ -895,6 +895,9 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
             return value;
         }
     }
+    VExpr native_field;
+    if (vala_kind(p) != '(' && vala_param_spec_field(p, receiver, name, &native_field))
+        return native_field;
     if (vala_is_error(p, type) && vala_kind(p) != '(')
         return vala_error_field(p, receiver, name);
     if (vala_is_error(p, type) && cf_str_eq(name, CF_STR_LIT("copy"))) {

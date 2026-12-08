@@ -5102,6 +5102,24 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_param_spec_fields(directory, hosted):
+    source = fixture(directory, "param_spec_fields.vala", """
+        int main () {
+            const GLib.ParamFlags RW = GLib.ParamFlags.READABLE | GLib.ParamFlags.WRITABLE;
+            GLib.ParamSpec spec = new GLib.ParamSpecInt ("count", "Count", "Count",
+                                                         0, 100, 42, RW);
+            if ((spec.flags & RW) != RW || spec.value_type != typeof (int)) return 1;
+            return spec.name == "count" ? 42 : 2;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "gobject-2.0")
+    expect(run(*args, source), code=42)
+    if hosted:
+        executable = directory / "param_spec_fields"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable), code=42)
+
+
 def test_native_properties(directory, hosted):
     source = fixture(directory, "native_properties.vala", """
         int check () throws GLib.Error {
@@ -5610,6 +5628,7 @@ def main():
         test_array_references(directory, hosted)
         test_numeric_ordering(directory, hosted)
         test_scalar_strings(directory, hosted)
+        test_param_spec_fields(directory, hosted)
         test_native_properties(directory, hosted)
         test_byte_array_string_cast(directory, hosted)
         test_byte_array_fields(directory, hosted)
