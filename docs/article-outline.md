@@ -58,7 +58,7 @@ no LLVM knowledge required.
    Honest limitations: full demo matrix is macOS ARM64; Linux x86-64 runs the
    compiler and portable suites; RV64 bare-metal multi-hart is scaffolded but
    blocked; Windows x64 is a cross-compilation target, not a supported host.
-10. **Try it** — `make`, `./cfabric examples/raytracer.c`, `make test-portable`,
+10. **Try it** — `make`, `./cfabric examples/c/raytracer.c`, `make test-portable`,
     `make demo-gameboy-web-serve`; link the release tag.
 11. **What’s next** — RV64 native Linux, RTL memory arbitration, more C99
     (VLAs, `_Complex`), and a broader fuzz

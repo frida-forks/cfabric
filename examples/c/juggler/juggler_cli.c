@@ -4,8 +4,8 @@
  * This is the binary the test suite and the benchmark use, so it must agree
  * with the cart pixel for pixel. Build it with CFabric (single JIT) or clang:
  *
- *   ./cfabric -I examples/juggler examples/juggler/juggler_cli.c -- --frames 24
- *   clang -O2 -I examples/juggler -o juggler_cli examples/juggler/juggler_cli.c -lm
+ *   ./cfabric -I examples/c/juggler examples/c/juggler/juggler_cli.c -- --frames 24
+ *   clang -O2 -I examples/c/juggler -o juggler_cli examples/c/juggler/juggler_cli.c -lm
  *
  * Options: --frames N  --static  --ham  --brute  --ppm PATH  --dat PATH
  *          --dat-camera   (robot.dat's exact -10 degree still framing)
@@ -33,7 +33,7 @@ static int jug_write_ppm(const char *path, const unsigned char *img) {
 }
 
 int main(int argc, char **argv) {
-    const char *dat = "examples/juggler/juggler.dat";
+    const char *dat = "examples/c/juggler/juggler.dat";
     const char *ppm = 0;
     int frames = 1, animate = 1, ham = 0, i, trace = 0;
     unsigned long long h;

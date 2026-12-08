@@ -19,7 +19,7 @@
 #include "juggler_core.c"
 
 #ifndef JUGGLER_DAT
-#define JUGGLER_DAT "examples/juggler/juggler.dat"
+#define JUGGLER_DAT "examples/c/juggler/juggler.dat"
 #endif
 
 #ifndef JUGGLER_HAM

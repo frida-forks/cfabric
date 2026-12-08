@@ -41,11 +41,11 @@ make demo-tigr-window   # shapes cart in an SDL2 window (needs: brew install sdl
 # tigr and before the cart; --define prepends a #define, so one cart can have
 # host-selectable variants without editing source:
 ./tigr_cocoa --define JUGGLER_HAM=1 \
-             --include examples/juggler/graham_rt1.c \
-             --include examples/juggler/bvh.c \
-             --include examples/juggler/scene.c \
-             --include examples/juggler/juggler_core.c \
-             --cart examples/juggler/juggler_cart.c
+             --include examples/c/juggler/graham_rt1.c \
+             --include examples/c/juggler/bvh.c \
+             --include examples/c/juggler/scene.c \
+             --include examples/c/juggler/juggler_core.c \
+             --cart examples/c/juggler/juggler_cart.c
 ```
 
 The window sizes itself from the cart's first frame (`Tigr::w × Tigr::h`, 3× on
@@ -62,17 +62,17 @@ only); `make demo-tigr-window` needs SDL2 (`brew install sdl2` on macOS,
 Manual equivalents (same thing without make):
 
 ```sh
-./cfabric examples/tigr/tigr_demo.c       # headless: writes tigr_demo.ppm
+./cfabric examples/c/tigr/tigr_demo.c       # headless: writes tigr_demo.ppm
 
 # macOS (Homebrew SDL2 path):
-clang -O2 -Iinclude -Iexamples/tigr -I/opt/homebrew/include/SDL2 \
-      -DTIGR_DIR="\"$PWD/examples/tigr\"" -o tigr_sdl examples/tigr/tigr_sdl.c \
+clang -O2 -Iinclude -Iexamples/c/tigr -I/opt/homebrew/include/SDL2 \
+      -DTIGR_DIR="\"$PWD/examples/c/tigr\"" -o tigr_sdl examples/c/tigr/tigr_sdl.c \
       -L$PWD -lcfabric -L/opt/homebrew/lib -lSDL2 \
       -Wl,-rpath,$PWD -Wl,-rpath,/opt/homebrew/lib
 
 # Linux (SDL2 via the system package, no Homebrew):
-clang -O2 -Iinclude -Iexamples/tigr $(sdl2-config --cflags) \
-      -DTIGR_DIR="\"$PWD/examples/tigr\"" -o tigr_sdl examples/tigr/tigr_sdl.c \
+clang -O2 -Iinclude -Iexamples/c/tigr $(sdl2-config --cflags) \
+      -DTIGR_DIR="\"$PWD/examples/c/tigr\"" -o tigr_sdl examples/c/tigr/tigr_sdl.c \
       -L$PWD -lcfabric $(sdl2-config --libs) -Wl,-rpath,$PWD
 
 ./tigr_sdl              # window, ESC to quit

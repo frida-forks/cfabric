@@ -11,7 +11,7 @@
  *
  * Build (see the Makefile target):
  *   clang -O2 -fobjc-arc -Iinclude -I"$DOOM_SRC" -o doom_mac \
- *         examples/doom/doom_mac.m -L. -lcfabric -framework Cocoa \
+ *         examples/c/doom/doom_mac.m -L. -lcfabric -framework Cocoa \
  *         -Wl,-rpath,.
  */
 #import <Cocoa/Cocoa.h>

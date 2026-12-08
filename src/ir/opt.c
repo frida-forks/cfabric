@@ -5323,7 +5323,7 @@ static bool pass_loop_unroll(IPCore *core) {
  * test as `brnz iv, main_arm` the hot direction is a *taken* branch.  The same
  * body usually ends every arm but the last with `jmp merge` so that only one
  * arm falls through into the shared latch: a second taken branch per
- * iteration.  On examples/allalgorithms/knapsack_01.c that is 19 instructions
+ * iteration.  On examples/c/allalgorithms/knapsack_01.c that is 19 instructions
  * and 3 taken branches per iteration against clang's 15 and 1, which is the
  * whole 1.5x gap: both compilers emit the same arithmetic.
  *

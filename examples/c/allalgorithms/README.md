@@ -33,9 +33,9 @@ python3 tools/gap_diff.py --examples --reps 3 --topo --entropy
 Or one example at a time:
 
 ```bash
-python3 tools/gap_diff.py examples/allalgorithms/knapsack_01.c --reps 3 --topo
-python3 tools/gap_diff.py examples/allalgorithms/lcs.c --reps 3 --topo
-python3 tools/gap_diff.py examples/allalgorithms/dijkstra.c --reps 3 --topo
-python3 tools/gap_diff.py examples/allalgorithms/red_black_tree.c --reps 3 --topo
-python3 tools/gap_diff.py examples/allalgorithms/lu_decomposition.c --reps 3 --topo
+python3 tools/gap_diff.py examples/c/allalgorithms/knapsack_01.c --reps 3 --topo
+python3 tools/gap_diff.py examples/c/allalgorithms/lcs.c --reps 3 --topo
+python3 tools/gap_diff.py examples/c/allalgorithms/dijkstra.c --reps 3 --topo
+python3 tools/gap_diff.py examples/c/allalgorithms/red_black_tree.c --reps 3 --topo
+python3 tools/gap_diff.py examples/c/allalgorithms/lu_decomposition.c --reps 3 --topo
 ```

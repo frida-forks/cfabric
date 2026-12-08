@@ -1,5 +1,5 @@
 /* Core War VM & Assembler — Ring Memory + Redcode-style ASM
- * Run with: ./cfabric examples/corewar.c examples/warriors/imp.red examples/warriors/dwarf.red
+ * Run with: ./cfabric examples/c/corewar.c examples/c/warriors/imp.red examples/c/warriors/dwarf.red
  */
 #include <ctype.h>
 #include <stdio.h>

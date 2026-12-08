@@ -60,9 +60,9 @@ it: emitted bytes embed the randomised JIT slab address.
 ### Measuring the compiler itself
 
 ```sh
-CF_LINK_TRACE=1 ./cfabric --emit-only examples/gameboy/gb_cli.c   # stages
-CF_OPT_TRACE=1  ./cfabric --emit-only examples/gameboy/gb_cli.c   # optimizer passes
-python3 bench/compile_stages.py examples/gameboy/gb_cli.c --reps 20
+CF_LINK_TRACE=1 ./cfabric --emit-only examples/c/gameboy/gb_cli.c   # stages
+CF_OPT_TRACE=1  ./cfabric --emit-only examples/c/gameboy/gb_cli.c   # optimizer passes
+python3 bench/compile_stages.py examples/c/gameboy/gb_cli.c --reps 20
 ```
 
 See [`docs/compile-parallelism.md`](docs/compile-parallelism.md) for what the
@@ -101,8 +101,8 @@ ci: run the parallel gate on Linux too
 
 Contributions are accepted under the repository's MIT license. Vendored code
 must have a compatible license and an attribution note (see
-`examples/tigr/README.md`, `examples/juggler/README.md` and
-`examples/gameboy/roms/README.md`). Do **not** vendor ROMs, game data or other
+`examples/c/tigr/README.md`, `examples/c/juggler/README.md` and
+`examples/c/gameboy/roms/README.md`). Do **not** vendor ROMs, game data or other
 artifacts whose license is unclear.
 
 ## Reporting bugs

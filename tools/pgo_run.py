@@ -19,7 +19,7 @@ CF = os.path.join(ROOT, "cfabric")
 
 SOURCES = sorted(glob.glob(os.path.join(ROOT, "tests", "programs", "*.c")))
 for e in ("raytracer", "sort_merge", "sort_quick", "sudoku", "sudoku_dlx"):
-    p = os.path.join(ROOT, "examples", e + ".c")
+    p = os.path.join(ROOT, "examples", "c", e + ".c")
     if os.path.exists(p):
         SOURCES.append(p)
 

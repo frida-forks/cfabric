@@ -60,11 +60,11 @@ from the build or the CFabric installation's library directory.
 through the in-process linker or build an executable on a hosted ARM64 target.
 
 ```sh
-./cfabric --profile=posix --link examples/ts/native.ts examples/ts/native/math.c \
+./cfabric --profile=posix --link examples/ts/native.ts examples/c/ts/native/math.c \
   examples/ts/native/math.fab examples/ts/native/math.vala
 echo $?  # 0
 
-./cfabric --profile=posix -o ./native-demo examples/ts/native.ts examples/ts/native/math.c \
+./cfabric --profile=posix -o ./native-demo examples/ts/native.ts examples/c/ts/native/math.c \
   examples/ts/native/math.fab examples/ts/native/math.vala
 ./native-demo
 echo $?  # 0

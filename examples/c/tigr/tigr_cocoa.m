@@ -1,13 +1,13 @@
 /* macOS host for a CFabric-compiled TIGR cart — Cocoa only, no SDL, no GL.
  *
- * The cart (examples/tigr/tigr_cart.c) is JIT-compiled by CFabric and draws into
+ * The cart (examples/c/tigr/tigr_cart.c) is JIT-compiled by CFabric and draws into
  * a Tigr framebuffer; this Objective-C host owns the window, the 60 Hz timer and
  * the presentation, and touches nothing but AppKit + CoreGraphics + ImageIO —
  * all system frameworks.
  *
  * Build (see `make demo-tigr-cocoa`):
- *   clang -O2 -fobjc-arc -Iinclude -Iexamples/tigr \
- *         -DTIGR_DIR='"<abs>/examples/tigr"' -o tigr_cocoa examples/tigr/tigr_cocoa.m \
+ *   clang -O2 -fobjc-arc -Iinclude -Iexamples/c/tigr \
+ *         -DTIGR_DIR='"<abs>/examples/c/tigr"' -o tigr_cocoa examples/c/tigr/tigr_cocoa.m \
  *         -L. -lcfabric -framework Cocoa -Wl,-rpath,<abs>
  *
  * Run:

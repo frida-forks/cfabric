@@ -28,7 +28,7 @@ deliberately not implemented; §4 explains why.
 `CF_LINK_TRACE=1 ./cfabric --emit-only <file>` prints the pipeline stages;
 `CF_OPT_TRACE=1` breaks the optimizer down per pass.
 
-`examples/gameboy/gb_cli.c` (130 cores, 12.7k nodes, 61 KB of code), minimum of
+`examples/c/gameboy/gb_cli.c` (130 cores, 12.7k nodes, 61 KB of code), minimum of
 15 runs on an M-class Mac:
 
 | Stage | Time | Share |
@@ -145,7 +145,7 @@ Upstream doomgeneric at today's HEAD, 82 TUs, `make doom-link` equivalent
 | 8 | 66.8 ms | 2.36× |
 
 Correctness was checked the only way that really counts: with the shareware
-IWAD (`wads/doom1.wad`), `--frame 90 --port examples/doom/port_headless.c`
+IWAD (`wads/doom1.wad`), `--frame 90 --port examples/c/doom/port_headless.c`
 renders **the same PPM byte for byte** at `--jobs 1`, 4 and 8
 (`sha256 3dae4b3928688fca2c2555c212d80097c66a6fb8`, port FNV `40bc03a5`), and the
 no-IWAD startup log is identical after normalising its one ASLR-dependent
@@ -215,9 +215,9 @@ These do not change compiler output at all:
 
 ```sh
 make
-CF_LINK_TRACE=1 ./cfabric --emit-only examples/gameboy/gb_cli.c
-CF_OPT_TRACE=1  ./cfabric --emit-only examples/gameboy/gb_cli.c
-python3 bench/compile_stages.py examples/gameboy/gb_cli.c --reps 20
+CF_LINK_TRACE=1 ./cfabric --emit-only examples/c/gameboy/gb_cli.c
+CF_OPT_TRACE=1  ./cfabric --emit-only examples/c/gameboy/gb_cli.c
+python3 bench/compile_stages.py examples/c/gameboy/gb_cli.c --reps 20
 make golden            # freeze netlist/stats/Verilog/wasm for the corpus
 make golden-check      # after a change: must print "identical"
 python3 tests/test_link_parallel.py

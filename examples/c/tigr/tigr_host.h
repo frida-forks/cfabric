@@ -13,11 +13,11 @@
  * variant without editing the source:
  *
  *   ./tigr_cocoa --define JUGGLER_HAM=1 \
- *                --include examples/juggler/graham_rt1.c \
- *                --include examples/juggler/bvh.c \
- *                --include examples/juggler/scene.c \
- *                --include examples/juggler/juggler_core.c \
- *                --cart examples/juggler/juggler_cart.c
+ *                --include examples/c/juggler/graham_rt1.c \
+ *                --include examples/c/juggler/bvh.c \
+ *                --include examples/c/juggler/scene.c \
+ *                --include examples/c/juggler/juggler_core.c \
+ *                --cart examples/c/juggler/juggler_cart.c
  */
 #ifndef TIGR_HOST_H
 #define TIGR_HOST_H
@@ -29,7 +29,7 @@
 #include "cfabric.h"
 
 #ifndef TIGR_DIR
-#define TIGR_DIR "examples/tigr"
+#define TIGR_DIR "examples/c/tigr"
 #endif
 
 #define TIGR_MAX_EXTRA   16
@@ -99,7 +99,7 @@ static char *tigr_build_source_opts(const struct tigr_build_opts *o) {
         if (!tigr_append_file(buf, cap, &len, o->extra[p])) { free(buf); return NULL; }
     }
     /* a bare file name is looked up in the tigr dir (--cart tigr_pong.c);
-     * a path with a slash is taken as-is (--cart examples/juggler/...). */
+     * a path with a slash is taken as-is (--cart examples/c/juggler/...). */
     if (o->cart && strchr(o->cart, '/')) {
         snprintf(path, sizeof(path), "%s", o->cart);
     } else {

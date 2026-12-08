@@ -1,7 +1,7 @@
 /* tigr core (CPU rasteriser) compiled by CFabric.
  *
- * Build:  ./cfabric examples/tigr/tigr_demo.c
- * Ref:    clang -O2 -DTIGR_HEADLESS examples/tigr/tigr_demo.c -o /tmp/tigr_ref
+ * Build:  ./cfabric examples/c/tigr/tigr_demo.c
+ * Ref:    clang -O2 -DTIGR_HEADLESS examples/c/tigr/tigr_demo.c -o /tmp/tigr_ref
  *
  * TIGR_HEADLESS drops the platform backends (ObjC/Cocoa on macOS, X11, GDI, GL);
  * the drawing primitives are pure software rasterisation over TPixel *pix, so a

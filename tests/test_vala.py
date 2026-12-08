@@ -3808,7 +3808,7 @@ def test_native_callbacks(directory, hosted):
         executable = directory / "callback_abi"
         expect(run(*args, "-o", executable, source, object_file, env={**os.environ, **options}))
         expect(run(executable), code=42)
-    expect(run("cc", "-c", "-o", object_file, examples / "native_callbacks.c"))
+    expect(run("cc", "-c", "-o", object_file, ROOT / "examples/c/vala/native_callbacks.c"))
     executable = directory / "native_callbacks_example"
     expect(run(CFABRIC, "--profile=posix", "-o", executable, examples / "native_callbacks.vala", object_file))
     expect(run(executable), "40\n41\n42\n")

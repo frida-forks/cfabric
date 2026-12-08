@@ -19,7 +19,7 @@
 extern void host_audio_push(const int16_t *buf, int frames);
 
 #ifndef GB_DEFAULT_ROM
-#define GB_DEFAULT_ROM "examples/gameboy/roms/libbet.gb"
+#define GB_DEFAULT_ROM "examples/c/gameboy/roms/libbet.gb"
 #endif
 
 static Tigr *gb_screen;

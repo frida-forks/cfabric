@@ -32,7 +32,7 @@
 ### Phase C — build, test, document (done)
 - [x] **Build** with `make all x64` at zero warnings under `-O2 -Wall -Wextra -std=c99` (the unused `rv_ori` helper that triggered the last `-Wunused-function` warning was removed).
 - [x] Confirm the existing suite still passes: `make test` → 15/15 ARM64, 15/15 x86-64, libcfabric, Verilator lint, QEMU ARM64 + x86-64 boot. No behaviour change on the other two ISAs.
-- [x] `examples/cos_kernel_riscv64.c`: NS16550A UART at `0x10000000`, `cpu_poweroff()` via the SiFive Test Finisher, prints `CFabric RISC-V 64-bit Kernel booted!` and `sum=5050`.
+- [x] `examples/c/cos_kernel_riscv64.c`: NS16550A UART at `0x10000000`, `cpu_poweroff()` via the SiFive Test Finisher, prints `CFabric RISC-V 64-bit Kernel booted!` and `sum=5050`.
 - [x] `tests/test_verilog_and_bm.py`: `test_bare_metal_rv64()` — ELF class/magic, `EM_RISCV` (243), entry `0x80000000`, `EF_RISCV_FLOAT_ABI_DOUBLE` (4), QEMU boot, serial output check.
 - [x] `tests/rv64/` + `tests/test_rv64_qemu.py`: see section 3.
 - [x] Binary size check (`-Oz`, `-Os`, `-O2`, stripped), compared with the pre-RV64 baselines.
@@ -182,7 +182,7 @@ make test-portable                    # Linux gate
 python3 tests/test_rv64_qemu.py       # 32-program smoke + 24-kernel differential
 make bench-rv64                       # CFabric vs GCC vs Clang, bare-metal under QEMU
 ./cfabric --arch=rv64 --netlist --disasm -e 'int add(int a,int b){return a+b;}'
-./cfabric --bare-metal --arch=rv64 -o /tmp/k.elf examples/cos_kernel_riscv64.c
+./cfabric --bare-metal --arch=rv64 -o /tmp/k.elf examples/c/cos_kernel_riscv64.c
 qemu-system-riscv64 -M virt -bios none -nographic -kernel /tmp/k.elf
 ```
 

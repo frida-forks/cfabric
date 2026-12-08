@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Static server for the CFabric Game Boy browser demo.
 
-    python3 examples/gameboy/web/serve.py [--port 8000] [--bind 127.0.0.1]
+    python3 examples/c/gameboy/web/serve.py [--port 8000] [--bind 127.0.0.1]
 
 Serves the repository root so the page can fetch `build/gb_core.wasm` and the
 vendored ROMs. On top of `http.server` it:
@@ -94,7 +94,7 @@ def main(argv=None):
 
     srv = make_server(args.bind, args.port, os.path.abspath(args.root), args.quiet)
     host = "localhost" if args.bind in ("127.0.0.1", "::1") else args.bind
-    print(f"Serving http://{host}:{srv.server_address[1]}/examples/gameboy/web/ "
+    print(f"Serving http://{host}:{srv.server_address[1]}/examples/c/gameboy/web/ "
           f"(Ctrl-C to stop)")
     try:
         srv.serve_forever()

@@ -23,7 +23,7 @@ Outputs, one layout so they agree:
 
 Usage
 -----
-    ./tools/netlist_graph.py examples/gameboy/gb_core.c \
+    ./tools/netlist_graph.py examples/c/gameboy/gb_core.c \
         --poster docs/img/gb_netlist_graph.svg \
         --viewer docs/netlist/gb_netlist.html \
         --core gb_render_line --core-svg docs/img/gb_netlist_core.svg
@@ -1175,7 +1175,7 @@ def main():
     ap.add_argument("--cfabric")
     args = ap.parse_args()
     if not args.sources and not args.dump:
-        args.sources = ["examples/gameboy/gb_core.c"]
+        args.sources = ["examples/c/gameboy/gb_core.c"]
 
     text, label, cmd, ntus = load_dump(args)
     nodes, cores, order = parse(text, fallback_tu=label)

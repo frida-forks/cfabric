@@ -14,7 +14,7 @@ CFabric computes per-component and per-wire **execution heat** directly on its f
 Run `--heatmap` on any C source file to print a per-IP-core summary table without executing the program:
 
 ```bash
-./cfabric --heatmap --emit-only examples/sudoku_dlx.c
+./cfabric --heatmap --emit-only examples/c/sudoku_dlx.c
 ```
 
 Each row reports:
@@ -52,7 +52,7 @@ Static `10^d` heat cannot distinguish a 3-iteration loop from a 200,000-iteratio
 
 ### Step 1: Generate a profile
 ```bash
-./cfabric --profile-gen=/tmp/sudoku.cfprof examples/sudoku_dlx.c
+./cfabric --profile-gen=/tmp/sudoku.cfprof examples/c/sudoku_dlx.c
 ```
 
 The generated `/tmp/sudoku.cfprof` file is human-readable:
@@ -78,10 +78,10 @@ LBL propagate_grid 3 486045
 ### Step 2: Compile or inspect with real PGO heat
 ```bash
 # Inspect the real PGO heat map
-./cfabric --profile-use=/tmp/sudoku.cfprof --heatmap --emit-only examples/sudoku_dlx.c
+./cfabric --profile-use=/tmp/sudoku.cfprof --heatmap --emit-only examples/c/sudoku_dlx.c
 
 # Run with PGO-guided inlining and Flip-Flop register pinning
-./cfabric --profile-use=/tmp/sudoku.cfprof examples/sudoku_dlx.c
+./cfabric --profile-use=/tmp/sudoku.cfprof examples/c/sudoku_dlx.c
 ```
 
 Example output on `bench/benchmark_vs_clang.py`'s 3-Body Orbit (200k steps):
@@ -109,7 +109,7 @@ behaviours made hot kernels look cold:
 Combining `--heatmap` and `--netlist` annotates every live wire with its `heat=<N>` and latency-weighted `cost=<N>`:
 
 ```bash
-./cfabric --profile-use=/tmp/sudoku.cfprof --heatmap --netlist --emit-only examples/sudoku_dlx.c 2> /tmp/sudoku_heat.ir
+./cfabric --profile-use=/tmp/sudoku.cfprof --heatmap --netlist --emit-only examples/c/sudoku_dlx.c 2> /tmp/sudoku_heat.ir
 ```
 
 ```text
@@ -203,7 +203,7 @@ python3 tools/gap_diff.py "FFT" --reps 5
 python3 tools/gap_diff.py "Fortran" --reps 5
 python3 tools/gap_diff.py path/to/file.c
 
-# Every adapted algorithm example in examples/allalgorithms/ (same scan, its own table and geomean)
+# Every adapted algorithm example in examples/c/allalgorithms/ (same scan, its own table and geomean)
 python3 tools/gap_diff.py --examples --reps 3
 
 # Export structured JSON baseline, and print the CFG/loop Topology Error Inspector
@@ -217,7 +217,7 @@ python3 tools/gap_diff.py --all --topo --baseline /tmp/gaps_base.json
 ### How It Works
 
 1. **Wall-clock & Checksum Gate**: Runs both CFabric and `clang -O3` for `--reps` iterations, reporting median ms, `CF/O3` ratio, and asserting bit-identical checksums.
-2. **PGO v2 Hotspot Discovery**: Runs `--profile-gen` / `--profile-use --heatmap` on the original source (keeping all `static` helpers intact so inlining matches the real build 1:1) to identify the top functions covering ≥90% of `CritCost`. `main` is normally skipped as setup code, but it counts as a hotspot when it holds ≥50% of the `CritCost` -- the case where the kernel is a small leaf that was inlined into it (`examples/allalgorithms/matmul.c`).
+2. **PGO v2 Hotspot Discovery**: Runs `--profile-gen` / `--profile-use --heatmap` on the original source (keeping all `static` helpers intact so inlining matches the real build 1:1) to identify the top functions covering ≥90% of `CritCost`. `main` is normally skipped as setup code, but it counts as a hotspot when it holds ≥50% of the `CritCost` -- the case where the kernel is a small leaf that was inlined into it (`examples/c/allalgorithms/matmul.c`).
 3. **ARM64 Instruction-Mix Diff**: Compiles both to `.o` (exposing only the non-inlined hotspot symbols) and classifies `objdump -d` per hotspot into structural delta tags:
    - `SIMD(cf=..., o3=...)` — Clang emitted NEON vector ops where CFabric stayed scalar.
    - `INLINE(cf_bl=..., o3_bl=...)` — CFabric kept `bl` calls that Clang inlined or fused (e.g. `sin`+`cos` → `___sincos_stret`).
@@ -242,8 +242,8 @@ dependency chain is. It runs two relaxations over the flat netlist between
 sequential boundaries (Flip-Flop reads/writes, calls, ports):
 
 ```bash
-./cfabric --timing --emit-only examples/sudoku_dlx.c
-./cfabric --timing=0.7 --emit-only examples/sudoku_dlx.c   # 0.7 ns per latency unit
+./cfabric --timing --emit-only examples/c/sudoku_dlx.c
+./cfabric --timing=0.7 --emit-only examples/c/sudoku_dlx.c   # 0.7 ns per latency unit
 ./cfabric --netlist --timing --emit-only tests/programs/03_dsp_fusion.c
 ```
 

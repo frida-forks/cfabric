@@ -338,7 +338,12 @@ def test_mixed_link():
             return  # The example uses frontends excluded from a minimal build.
         assert probe.returncode == 0, probe
     examples = ROOT / "examples" / "ts"
-    inputs = [*(examples / "native" / f"math.{ext}" for ext in ("c", "fab", "vala")), examples / "native.ts"]
+    inputs = [
+        ROOT / "examples/c/ts/native/math.c",
+        examples / "native/math.fab",
+        examples / "native/math.vala",
+        examples / "native.ts",
+    ]
     text = "C, Fab, and Vala are linked into this program.\nResult = 42\n"
     run("--link", "--profile=posix", *inputs, stdout=text)
     if platform.machine().lower() in ("arm64", "aarch64") and sys.platform in ("darwin", "linux"):

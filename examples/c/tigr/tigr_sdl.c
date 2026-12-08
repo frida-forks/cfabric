@@ -8,9 +8,9 @@
  * itself stays pure computation (the same cart runs on bare-metal RISC-V).
  *
  * Build (from the repository root):
- *   clang -O2 -Iinclude -Iexamples/tigr -I/opt/homebrew/include/SDL2 \
- *         -DTIGR_DIR='"<abs path>/examples/tigr"' \
- *         -o tigr_sdl examples/tigr/tigr_sdl.c \
+ *   clang -O2 -Iinclude -Iexamples/c/tigr -I/opt/homebrew/include/SDL2 \
+ *         -DTIGR_DIR='"<abs path>/examples/c/tigr"' \
+ *         -o tigr_sdl examples/c/tigr/tigr_sdl.c \
  *         -L. -lcfabric -L/opt/homebrew/lib -lSDL2 \
  *         -Wl,-rpath,<abs path> -Wl,-rpath,/opt/homebrew/lib
  *   (or just: make demo-tigr-window)

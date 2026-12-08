@@ -51,9 +51,9 @@ RUN_MODES = ["raytracer.c", "sort_merge.c", "sort_quick.c", "sudoku.c",
 def corpus():
     files = []
     files += sorted(glob.glob(os.path.join(ROOT, "tests", "programs", "*.c")))
-    files += sorted(glob.glob(os.path.join(ROOT, "examples", "*.c")))
-    files += [os.path.join(ROOT, "examples", "gameboy", "gb_cli.c"),
-              os.path.join(ROOT, "examples", "juggler", "juggler_cli.c")]
+    files += sorted(glob.glob(os.path.join(ROOT, "examples", "c", "*.c")))
+    files += [os.path.join(ROOT, "examples", "c", "gameboy", "gb_cli.c"),
+              os.path.join(ROOT, "examples", "c", "juggler", "juggler_cli.c")]
     return [f for f in files if os.path.exists(f)]
 
 
@@ -91,7 +91,7 @@ def collect():
             rows.append((rel, "wasm", digest([CFABRIC, "--arch=wasm", "-o",
                                              os.path.join(td, "out.wasm"), rel])))
     for name in RUN_MODES:
-        rel = os.path.join("examples", name)
+        rel = os.path.join("examples", "c", name)
         if os.path.exists(os.path.join(ROOT, rel)):
             rows.append((rel, "run", digest([CFABRIC, rel])))
     return rows

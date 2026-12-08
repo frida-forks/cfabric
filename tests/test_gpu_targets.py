@@ -452,7 +452,7 @@ def main():
 
             if batch:
                 vec = emit(["--gpu-kernel=k",
-                            os.path.join(ROOT, "examples", "gpu", "vector_update.c")], "vec")
+                            os.path.join(ROOT, "examples", "c", "gpu", "vector_update.c")], "vec")
                 if vec:
                     got = subprocess.run([batch, vec], cwd=ROOT, capture_output=True,
                                          text=True, env=env, timeout=300)
@@ -497,8 +497,8 @@ def main():
                 fails += 1
 
     # 5d. FP correctness: the Mandelbrot PPM must be byte-identical on GPU
-    example = os.path.join(ROOT, "examples", "gpu", "mandelbrot.c")
-    ppmsrc = os.path.join(ROOT, "examples", "gpu", "gpu_ppm.c")
+    example = os.path.join(ROOT, "examples", "c", "gpu", "mandelbrot.c")
+    ppmsrc = os.path.join(ROOT, "examples", "c", "gpu", "gpu_ppm.c")
     if shutil.which("xcrun") and os.path.exists(example) and os.path.exists(ppmsrc):
         with tempfile.TemporaryDirectory() as td:
             cpu_ppm = os.path.join(td, "cpu.ppm")
@@ -534,7 +534,7 @@ def main():
     if shutil.which("xcrun") and os.path.exists(batchsrc):
         with tempfile.TemporaryDirectory() as td:
             msl = os.path.join(td, "k.metal")
-            e = run([CF, "--gpu=metal", os.path.join(ROOT, "examples", "gpu", "vector_update.c"),
+            e = run([CF, "--gpu=metal", os.path.join(ROOT, "examples", "c", "gpu", "vector_update.c"),
                      "-o", msl])
             exe = os.path.join(td, "batch")
             cc = subprocess.run(["cc", "-std=c99", "-I" + os.path.join(ROOT, "include"),

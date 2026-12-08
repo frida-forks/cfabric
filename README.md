@@ -17,8 +17,8 @@ suites additionally use `clang`; the harness scripts use Python 3.
 
 ```sh
 make                          # builds cfabric + libcfabric.so/.dylib
-./cfabric examples/raytracer.c
-./cfabric --stats examples/sudoku.c
+./cfabric examples/c/raytracer.c
+./cfabric --stats examples/c/sudoku.c
 ./cfabric --version
 sudo make install             # optional: PREFIX=$HOME/.local, DESTDIR=...
 
@@ -157,7 +157,7 @@ CFabric lands within **1.18× of Clang `-O2`** and **1.38× of GCC `-O2`** on in
 
 ### Example Programs (end-to-end, ARM64)
 
-The five flagship programs in `examples/` (real `main()`, `printf`, `malloc`) rather than isolated kernels. Execution time is the minimum of 25 process runs with the ~2.4 ms macOS process-startup constant subtracted. Reproduce with `make bench-examples`; full ARM64/x86-64/RV64 tables are in [`docs/performance.md` §5](docs/performance.md#5-example-programs--end-to-end-compile--execution).
+The five flagship programs in `examples/c/` (real `main()`, `printf`, `malloc`) rather than isolated kernels. Execution time is the minimum of 25 process runs with the ~2.4 ms macOS process-startup constant subtracted. Reproduce with `make bench-examples`; full ARM64/x86-64/RV64 tables are in [`docs/performance.md` §5](docs/performance.md#5-example-programs--end-to-end-compile--execution).
 
 | Example | **CFabric compile** | **CFabric run** | Clang `-O3` compile | Clang `-O3` run | CFabric run vs `-O3` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -215,8 +215,8 @@ dmg-acid2's 23,040 framebuffer bytes match the native JIT, and 600 frames take
 `make demo-gameboy-wasm` builds and runs it in Node; `make
 demo-gameboy-web-serve` builds the browser demo (canvas, WebAudio, keyboard,
 drag-and-drop ROMs) and serves it at
-`http://localhost:8000/examples/gameboy/web/`; see
-[`examples/gameboy/README.md`](examples/gameboy/README.md#webassembly).
+`http://localhost:8000/examples/c/gameboy/web/`; see
+[`examples/c/gameboy/README.md`](examples/c/gameboy/README.md#webassembly).
 
 Reproduce with `make bench-wasm`, `make bench-wasm-cfabric` and
 `make demo-gameboy-wasm`.
@@ -243,23 +243,23 @@ Reproduce with `make bench-wasm`, `make bench-wasm-cfabric` and
 make          # builds native cfabric + libcfabric.dylib/.so
 make x64      # on Apple Silicon macOS, also builds cfabric-x64 + libcfabric-x64.dylib
 
-./cfabric --stats examples/raytracer.c
-./cfabric --stats examples/sudoku.c
-./cfabric --stats examples/sudoku_dlx.c
-./cfabric --stats examples/sort_merge.c
-./cfabric --stats examples/sort_quick.c
-arch -x86_64 ./cfabric-x64 --stats examples/sudoku_dlx.c
+./cfabric --stats examples/c/raytracer.c
+./cfabric --stats examples/c/sudoku.c
+./cfabric --stats examples/c/sudoku_dlx.c
+./cfabric --stats examples/c/sort_merge.c
+./cfabric --stats examples/c/sort_quick.c
+arch -x86_64 ./cfabric-x64 --stats examples/c/sudoku_dlx.c
 
 # Inspect synthesized FPGA circuit netlist or emitted machine-code bitstream for any ISA
 ./cfabric --netlist --stats tests/programs/03_dsp_fusion.c
-./cfabric --heatmap --emit-only examples/sudoku_dlx.c
-./cfabric --timing --emit-only examples/sudoku_dlx.c          # longest/shortest path per core
+./cfabric --heatmap --emit-only examples/c/sudoku_dlx.c
+./cfabric --timing --emit-only examples/c/sudoku_dlx.c          # longest/shortest path per core
 ./cfabric --netlist --timing --emit-only tests/programs/03_dsp_fusion.c   # per-wire long=/short=
-./cfabric --profile-gen=/tmp/p.cfprof examples/sudoku_dlx.c && ./cfabric --profile-use=/tmp/p.cfprof --heatmap --emit-only examples/sudoku_dlx.c
+./cfabric --profile-gen=/tmp/p.cfprof examples/c/sudoku_dlx.c && ./cfabric --profile-use=/tmp/p.cfprof --heatmap --emit-only examples/c/sudoku_dlx.c
 ./cfabric --arch=x64 --disasm -e 'int add(int a, int b) { return a + b; }'
 ./cfabric --arch=rv64 --netlist --disasm -e 'int add(int a, int b) { return a + b; }'
 ./cfabric --arch=rv64 --zbb --stats tests/programs/14_core_bricks_opt.c   # RV64GC + Zbb
-./cfabric --overflow-checks examples/sudoku_dlx.c   # trap on signed int overflow
+./cfabric --overflow-checks examples/c/sudoku_dlx.c   # trap on signed int overflow
 ```
 
 `--overflow-checks` checks ordinary C on ARM64, x86-64, RV64, and wasm.
@@ -367,7 +367,7 @@ the object build. Use `-MT` to set the rule's target.
 ./cfabric -M -MT library.o -fPIC library.c
 ```
 
-### 1b. Real libraries: the TIGR rasteriser (`examples/tigr`)
+### 1b. Real libraries: the TIGR rasteriser (`examples/c/tigr`)
 ```sh
 make demo-tigr          # 1,067 lines of unmodified tigr -> tigr_demo.ppm
                         # (output is byte-identical to clang's: hash + full PPM)
@@ -378,11 +378,11 @@ make demo-tigr-window   # the same carts in an SDL2 window (brew install sdl2)
 ```
 Compiling it required five real compiler fixes (struct parameters and returns by
 value, `(*p) = v` lvalues, the AAPCS64 9th-argument ABI, and missing virtual
-`<stdio.h>` declarations) — see [`examples/tigr/README.md`](examples/tigr/README.md).
+`<stdio.h>` declarations) — see [`examples/c/tigr/README.md`](examples/c/tigr/README.md).
 
 ![TIGR rasteriser output](docs/images/tigr.png)
 
-### 1c. The Juggler: Eric Graham's 1987 raytracer, live (`examples/juggler`)
+### 1c. The Juggler: Eric Graham's 1987 raytracer, live (`examples/c/juggler`)
 ```sh
 make demo-juggler       # Graham's own rt1.c + robot.dat (79 spheres), 8.2 ms/frame
 make demo-juggler-ham   # the same, quantised like a HAM-6 display
@@ -393,7 +393,7 @@ CFabric is within **1.24×** of clang `-O2` (8.2 vs 6.6 ms/frame) and the frames
 are **bit-identical**; a new BVH makes it 4.3× faster than testing all 79 spheres
 per ray, with `--brute` asserted to produce the same image. The original took
 reportedly 45 minutes per frame on a 7.14 MHz Amiga. See
-[`examples/juggler/README.md`](examples/juggler/README.md).
+[`examples/c/juggler/README.md`](examples/c/juggler/README.md).
 
 ![The Juggler, rendered by CFabric](docs/images/juggler.png)
 
@@ -413,22 +413,22 @@ if (cf_compile("double saxpy(double a, const double *x, double *y, int n) { ... 
 ./cfabric --verilog -o accel.v tests/programs/03_dsp_fusion.c
 verilator --lint-only -Wno-WIDTH --top-module poly_mac accel.v
 ```
-`--verilog` predefines `__VERILOG__` so host-only I/O (such as `putchar` in `examples/rule110.c`) can be guarded with `#ifndef __VERILOG__`.
+`--verilog` predefines `__VERILOG__` so host-only I/O (such as `putchar` in `examples/c/rule110.c`) can be guarded with `#ifndef __VERILOG__`.
 
 ### 4. Bare-Metal Kernels for ARM64 EL1, x86-64 Long Mode & RISC-V 64 M-Mode (`--bare-metal`)
 ```sh
 # ARM64 EL1 kernel (688 B image with "ARM\x64" header, PL011 UART0 & PSCI shutdown)
-./cfabric --bare-metal --arch=arm64 -o examples/cos_arm64.bin examples/cos_kernel_arm64.c
-qemu-system-aarch64 -M virt -cpu cortex-a72 -m 128M -nographic -kernel examples/cos_arm64.bin
+./cfabric --bare-metal --arch=arm64 -o examples/c/cos_arm64.bin examples/c/cos_kernel_arm64.c
+qemu-system-aarch64 -M virt -cpu cortex-a72 -m 128M -nographic -kernel examples/c/cos_arm64.bin
 
 # x86-64 Long Mode kernel (5.2 KB Multiboot1 ELF32 -> 1 GB 2 MB page tables -> 64-bit Long Mode + COM1)
-./cfabric --bare-metal --arch=x64 -o examples/cos_x64.elf examples/cos_kernel_x64.c
-qemu-system-x86_64 -nographic -no-reboot -kernel examples/cos_x64.elf
+./cfabric --bare-metal --arch=x64 -o examples/c/cos_x64.elf examples/c/cos_kernel_x64.c
+qemu-system-x86_64 -nographic -no-reboot -kernel examples/c/cos_x64.elf
 
 # RISC-V 64 kernel (4.9 KB ELF64 EM_RISCV @ 0x80000000, M-mode stub parks secondary harts,
 # enables mstatus.FS, NS16550A UART0 @ 0x10000000, SiFive Test Finisher poweroff)
-./cfabric --bare-metal --arch=rv64 -o examples/cos_kernel_riscv64.elf examples/cos_kernel_riscv64.c
-qemu-system-riscv64 -M virt -bios none -nographic -kernel examples/cos_kernel_riscv64.elf
+./cfabric --bare-metal --arch=rv64 -o examples/c/cos_kernel_riscv64.elf examples/c/cos_kernel_riscv64.c
+qemu-system-riscv64 -M virt -bios none -nographic -kernel examples/c/cos_kernel_riscv64.elf
 ```
 
 ---
@@ -572,7 +572,7 @@ make bench  # Runs CFabric vs TinyCC vs Clang (-O0/-O3) across both host ISAs
 make bench-compile   # compile time + code size: CFabric vs gcc, tcc and clang
 make bench-doom      # the same matrix on doomgeneric (82 TUs); needs DOOM_SRC=
 make bench-rv64  # CFabric vs GCC vs Clang on RV64, bare-metal under QEMU
-make bench-examples  # examples/ end-to-end: compile + execution on all three ISAs
+make bench-examples  # examples/c/ end-to-end: compile + execution on all three ISAs
 make bench-par       # CFabric --parallel vs gcc -O3 -fopenmp, kernel by kernel
 ```
 

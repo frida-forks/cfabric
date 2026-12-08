@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run examples/gpu/*.c on the CPU JIT and on Apple Metal, print timings.
+"""Run examples/c/gpu/*.c on the CPU JIT and on Apple Metal, print timings.
 
 Each example uses __CF_GPU__ to select a per-thread body on the device and the
 equivalent serial loop on the CPU; main()/I/O exist only in the CPU build.
@@ -29,10 +29,10 @@ def main():
     # gpu_ppm.c is a host harness, and mandelbrot uses a globals buffer much
     # larger than the fixed harness buffer (it is checked via PPM comparison).
     skip = {"gpu_ppm.c", "mandelbrot.c"}
-    examples = sorted(p for p in glob.glob(os.path.join(ROOT, "examples", "gpu", "*.c"))
+    examples = sorted(p for p in glob.glob(os.path.join(ROOT, "examples", "c", "gpu", "*.c"))
                       if os.path.basename(p) not in skip)
     if not os.path.exists(CF) or not shutil.which("xcrun") or not examples:
-        print("SKIP: cfabric, xcrun or examples/gpu unavailable")
+        print("SKIP: cfabric, xcrun or examples/c/gpu unavailable")
         return 0
 
     with tempfile.TemporaryDirectory() as td:

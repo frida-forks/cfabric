@@ -1,6 +1,6 @@
 /* Browser front end for the CFabric-compiled Game Boy core.
  *
- * The emulator itself is examples/gameboy/gb_core.c lowered to wasm32 by
+ * The emulator itself is examples/c/gameboy/gb_core.c lowered to wasm32 by
  * `cfabric --wasm`. This file owns only presentation: canvas, WebAudio,
  * keyboard, file loading and frame pacing.
  */
@@ -9,7 +9,7 @@ import {
   SCREEN_WIDTH, SCREEN_HEIGHT, AUDIO_RATE,
 } from "./gb_wasm_api.js";
 
-const WASM_URL = new URL("../../../build/gb_core.wasm", import.meta.url);
+const WASM_URL = new URL("../../../../build/gb_core.wasm", import.meta.url);
 const DEFAULT_ROM = new URL("../roms/libbet.gb", import.meta.url);
 const FPS_INTERVAL = 1000 / 59.7275;
 

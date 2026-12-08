@@ -4,8 +4,8 @@
  * Rule 110: 1D Turing-complete elementary cellular automaton.
  * Prints 32 generations of a 64-cell tape starting from a single 1 bit.
  *
- *   ./cfabric examples/rule110.c
- *   ./cfabric --verilog examples/rule110.c
+ *   ./cfabric examples/c/rule110.c
+ *   ./cfabric --verilog examples/c/rule110.c
  */
 
 #define WIDTH 64

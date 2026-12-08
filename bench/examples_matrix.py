@@ -3,7 +3,7 @@
 
 Scope
 -----
-The five compute examples in examples/ are full programs with main(), printf and
+The five compute examples in examples/c/ are full programs with main(), printf and
 malloc, unlike the micro-kernels in benchmark_vs_clang.py. They are measured in
 three places:
 
@@ -403,7 +403,7 @@ def main():
           "x86-64 -O3 %.2f ms\n" % (startup_arm_o0, startup_arm_o3, startup_x64_o3))
 
     for name in EXAMPLES:
-        src = os.path.join("examples", name + ".c")
+        src = os.path.join("examples", "c", name + ".c")
         text = open(os.path.join(ROOT, src)).read()
         print(f"  {name}")
 

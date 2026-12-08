@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /* Runs the CFabric-compiled Game Boy core (gb_core.c -> .wasm) in Node.
  *
- *   node examples/gameboy/gb_wasm.js build/gb_core.wasm rom.gb [frames]
- *   node examples/gameboy/gb_wasm.js build/gb_core.wasm rom.gb --cycles N
+ *   node examples/c/gameboy/gb_wasm.js build/gb_core.wasm rom.gb [frames]
+ *   node examples/c/gameboy/gb_wasm.js build/gb_core.wasm rom.gb --cycles N
  *
  * Prints the same state hash the native gb_cli prints (plus an FNV-1a over the
  * framebuffer), so a Wasm run can be diffed against `gb_cli` exactly. The

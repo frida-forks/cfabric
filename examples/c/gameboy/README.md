@@ -118,7 +118,7 @@ The core is also a hardware design, so the compiler's output can be looked at
 directly. `make fpga-mosaic` runs `cfabric --netlist --emit-only` and renders
 the result with `tools/netlist_svg.py`:
 
-![Game Boy core netlist](../../docs/img/gb_netlist.svg)
+![Game Boy core netlist](../../../docs/img/gb_netlist.svg)
 
 1,615 lines (66 KB) of C become **125 IP cores and 11,618 live netlist nodes**
 of **49 distinct kinds**. The figure has three panels:
@@ -148,7 +148,7 @@ silicon.
 The composition chart says *what* the netlist is made of. This one says *how it
 is connected* — every node and every edge:
 
-![Game Boy core netlist graph](../../docs/img/gb_netlist_graph.svg)
+![Game Boy core netlist graph](../../../docs/img/gb_netlist_graph.svg)
 
 `make netlist-graph` produces it from the same `--netlist` dump. **11,618 live
 nodes, 8,853 operand wires, 649 flip-flop-slot edges and 115 IP-core calls**,
@@ -186,7 +186,7 @@ or wire id, category filters, and a 125-core index that zooms to a cluster.
 One core in detail — `gb_render_line`, 668 nodes and 589 wires across 41
 dataflow layers:
 
-![gb_render_line netlist](../../docs/img/gb_netlist_core.svg)
+![gb_render_line netlist](../../../docs/img/gb_netlist_core.svg)
 
 Reading it left to right: the first columns are address arithmetic, constants
 and `FFLOP_RD` frame loads; the middle is the tile fetch and palette work; the
@@ -196,7 +196,7 @@ inputs and RTL role.
 
 The same tool draws a linked program, not just one TU: Doom's 82-TU build is
 **167,846 nodes and 1,016 IP cores**, rendered in
-[`docs/doom.md`](../../docs/doom.md#the-netlist-drawn).
+[`docs/doom.md`](../../../docs/doom.md#the-netlist-drawn).
 
 ## Running other cartridges
 
@@ -204,7 +204,7 @@ The same tool draws a linked program, not just one TU: Doom's 82-TU build is
 
 ```sh
 GB_ROM=/path/to/game.gb make demo-gameboy
-GB_ROM=examples/gameboy/roms/cpu_instrs.gb make demo-gameboy   # on-screen verdicts
+GB_ROM=examples/c/gameboy/roms/cpu_instrs.gb make demo-gameboy   # on-screen verdicts
 ```
 
 Compatibility envelope, measured rather than assumed:
@@ -268,8 +268,8 @@ Only freely redistributable test ROMs are vendored — see
 and SHA-256 of every file. Bring-your-own ROMs are supported at runtime:
 
 ```sh
-clang -O2 -I. gb_cli.c -o gbcli && ./gbcli --rom /path/to/rom.gb
-./cfabric gb_cli.c --rom /path/to/rom.gb            # same thing, JIT-compiled
+clang -O2 examples/c/gameboy/gb_cli.c -o gbcli && ./gbcli --rom /path/to/rom.gb
+./cfabric examples/c/gameboy/gb_cli.c --rom /path/to/rom.gb
 ```
 
 ## WebAssembly
@@ -280,8 +280,8 @@ non-trivial CFabric-Wasm target because the CPU dispatches opcodes through
 that `gb_reset()` fills at run time.
 
 ```sh
-./cfabric --wasm -o build/gb_core.wasm gb_core.c
-node gb_wasm.js build/gb_core.wasm roms/dmg-acid2.gb 120
+./cfabric --wasm -o build/gb_core.wasm examples/c/gameboy/gb_core.c
+node examples/c/gameboy/gb_wasm.js build/gb_core.wasm examples/c/gameboy/roms/dmg-acid2.gb 120
 # hash=0x... fb=0x... frames=120 80.2ms
 ```
 
@@ -294,7 +294,7 @@ imports the same `web/gb_wasm_api.js` loader the Node harness uses.
 
 ```sh
 make demo-gameboy-web-serve              # builds build/gb_core.wasm, serves the repo
-open http://localhost:8000/examples/gameboy/web/
+open http://localhost:8000/examples/c/gameboy/web/
 
 make demo-gameboy-web-serve PORT=8080    # another port
 make demo-gameboy-web-serve BIND=0.0.0.0 # phone/LAN testing

@@ -2,7 +2,7 @@
 """Browser front end tests for the Wasm Game Boy demo.
 
 Serves the repository, drives headless Chrome to
-`examples/gameboy/web/?frames=N`, and checks:
+`examples/c/gameboy/web/?frames=N`, and checks:
 
   1. the page boots the CFabric-compiled wasm core and reports the same state
      hash the native CLI/Node harness produce for the same ROM and frame count;
@@ -24,10 +24,10 @@ import threading
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-GB = os.path.join(ROOT, "examples", "gameboy")
+GB = os.path.join(ROOT, "examples", "c", "gameboy")
 CF = os.path.join(ROOT, "cfabric")
 WASM = os.path.join(ROOT, "build", "gb_core.wasm")
-PAGE = "/examples/gameboy/web/"
+PAGE = "/examples/c/gameboy/web/"
 WEB = os.path.join(GB, "web")
 
 sys.path.insert(0, WEB)

@@ -1,6 +1,6 @@
 /* Bare-Metal x86-64 Long Mode Kernel written in C and compiled by CFabric!
- * Build: ./cfabric --bare-metal --arch=x64 -o examples/cos_x64.elf examples/cos_kernel_x64.c
- * Boot:  qemu-system-x86_64 -nographic -no-reboot -kernel examples/cos_x64.elf
+ * Build: ./cfabric --bare-metal --arch=x64 -o examples/c/cos_x64.elf examples/c/cos_kernel_x64.c
+ * Boot:  qemu-system-x86_64 -nographic -no-reboot -kernel examples/c/cos_x64.elf
  */
 #include <stdint.h>
 #include <cfabric/mmio.h>
