@@ -151,6 +151,14 @@ static VExpr invoke(VParser *p, VFunction *function, VExpr receiver) {
     track_temporary(p, &temporary, &receiver);
     uint8_t count = typed_arguments(p, args, 0, function->params, function->count);
     p->temporaries = temporary.parent;
+    if (function->external && !function->receiver && count == 1 &&
+        cf_str_eq(function->space, CF_STR_LIT("GLib")) && cf_str_eq(function->name, CF_STR_LIT("_"))) {
+        const VBinding translate = {.path = "_", .symbol = "g_dgettext",
+                                    .result = {.base = V_STRING, .unowned = true},
+                                    .params = {VT(V_STRING), VT(V_STRING)}, .count = 2,
+                                    .flags = V_BIND_GLIB};
+        return vala_call_binding(p, &translate, (VExpr[]){vala_value(VT(V_NULL), vala_int(p, 0)), args[0]}, 2);
+    }
     return vala_call_function(p, function, receiver, args, count);
 }
 
@@ -423,6 +431,13 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
             VExpr args[MAX_CALL_ARGS] = {hold_reference(p, receiver)};
             uint8_t count = arguments(p, args, 1);
             return vala_call_binding(p, binding, args, count);
+        }
+        if (vala_types_equal(receiver.type, VT(V_STRING))) {
+            int record = vala_find_record(p, (CfStr){0}, CF_STR_LIT("string"));
+            if (record >= 0 && p->unit->records[record].binding_source) {
+                VFunction *method = vala_function(p, (uint16_t)record, (CfStr){0}, name, false);
+                if (method && method->receiver) return invoke(p, method, receiver);
+            }
         }
     }
     VType type = receiver.type;

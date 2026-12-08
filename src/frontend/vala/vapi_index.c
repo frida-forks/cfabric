@@ -120,10 +120,9 @@ static void index_scope(BindingIndex *index, uint32_t first, uint32_t last, int 
         if (decl.kind >= B_NAMESPACE && decl.kind <= B_ERROR) {
             decl.name = tokens[++pos].text;
             if (tokens[pos + 1].kind == '<') decl.usable = false;
-            if (decl.kind == B_CLASS &&
-                ((parent < 0 && cf_str_eq(decl.name, CF_STR_LIT("string"))) ||
-                 (parent >= 0 && cf_str_eq(index->items[parent].name, CF_STR_LIT("GLib")) &&
-                  cf_str_eq(decl.name, CF_STR_LIT("Error")))))
+            if (decl.kind == B_CLASS && parent >= 0 &&
+                cf_str_eq(index->items[parent].name, CF_STR_LIT("GLib")) &&
+                cf_str_eq(decl.name, CF_STR_LIT("Error")))
                 decl.usable = false;
         }
         bool signal = vala_word(tokens[pos], CF_STR_LIT("signal"));
