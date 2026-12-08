@@ -4887,6 +4887,20 @@ def test_scalar_strings(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_glib_constants(directory):
+    source = fixture(directory, "glib_constants.vala", """
+        const string PATH = "top" + Path.DIR_SEPARATOR_S + "child";
+        int main () {
+            if (Source.REMOVE || !GLib.Source.CONTINUE) return 1;
+            GLib.TimeSpan delay = 30 * TimeSpan.SECOND;
+            if (delay != 30000000L || TimeSpan.DAY != 24 * GLib.TimeSpan.HOUR) return 2;
+            return PATH == "top/child" && GLib.Path.DIR_SEPARATOR == '/' &&
+                   Path.SEARCHPATH_SEPARATOR_S == ":" && GLib.Path.SEARCHPATH_SEPARATOR == ':' ? 42 : 2;
+        }
+    """)
+    expect(run(CFABRIC, source), code=42)
+
+
 def test_large_object(directory, hosted):
     if not hosted or platform.machine() not in ("arm64", "aarch64"):
         return
@@ -5278,6 +5292,7 @@ def main():
         test_array_references(directory, hosted)
         test_numeric_ordering(directory, hosted)
         test_scalar_strings(directory, hosted)
+        test_glib_constants(directory)
         test_large_object(directory, hosted)
         test_substring(directory, hosted)
         test_string_search(directory, hosted)

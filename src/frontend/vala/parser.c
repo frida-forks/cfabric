@@ -243,8 +243,10 @@ uint16_t vala_builtin_type(CfStr name, CfStr space) {
         {"string", V_STRING}, {"pid_t", TY_I32}, {"uid_t", TY_U32},
         {"gid_t", TY_U32},
     };
-    if ((!space.len || cf_str_eq(space, CF_STR_LIT("GLib"))) &&
-        cf_str_eq(name, CF_STR_LIT("Quark")) && vala_has_glib()) return TY_U32;
+    if ((!space.len || cf_str_eq(space, CF_STR_LIT("GLib"))) && vala_has_glib()) {
+        if (cf_str_eq(name, CF_STR_LIT("Quark"))) return TY_U32;
+        if (cf_str_eq(name, CF_STR_LIT("TimeSpan"))) return TY_I64;
+    }
     if (space.len && !cf_str_eq(space, CF_STR_LIT("GLib")) && !cf_str_eq(space, CF_STR_LIT("Posix")))
         return UINT16_MAX;
     for (size_t i = 0; i < sizeof(types) / sizeof(*types); i++)

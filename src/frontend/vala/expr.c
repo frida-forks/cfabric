@@ -1204,6 +1204,45 @@ static bool stdio_call(VParser *p, const char *path, VExpr *result) {
     return true;
 }
 
+static bool glib_constant(VParser *p, CfStr prefix, CfStr owner, CfStr name, VExpr *result) {
+    CfStr space = vala_parent_namespace(prefix);
+    if (!vala_has_glib() || (space.len ? !cf_str_eq(space, CF_STR_LIT("GLib")) : vala_posix_profile()))
+        return false;
+    if (cf_str_eq(owner, CF_STR_LIT("Source"))) {
+        bool again = cf_str_eq(name, CF_STR_LIT("CONTINUE"));
+        if (!again && !cf_str_eq(name, CF_STR_LIT("REMOVE"))) return false;
+        *result = vala_constant(p, (VConstant){.type = VT(TY_BOOL), .bits = again});
+        return true;
+    }
+    if (cf_str_eq(owner, CF_STR_LIT("TimeSpan"))) {
+        static const struct { const char *name; int64_t microseconds; } durations[] = {
+            {"DAY", INT64_C(86400000000)}, {"HOUR", INT64_C(3600000000)}, {"MINUTE", INT64_C(60000000)},
+            {"SECOND", INT64_C(1000000)}, {"MILLISECOND", INT64_C(1000)},
+        };
+        for (size_t i = 0; i < sizeof(durations) / sizeof(*durations); i++) {
+            if (!cf_str_eq(name, cf_str_cstr(durations[i].name))) continue;
+            *result = vala_constant(p, (VConstant){.type = VT(TY_I64), .bits = durations[i].microseconds});
+            return true;
+        }
+        return false;
+    }
+    if (!cf_str_eq(owner, CF_STR_LIT("Path"))) return false;
+    bool directory = cf_str_eq(name, CF_STR_LIT("DIR_SEPARATOR")) ||
+                     cf_str_eq(name, CF_STR_LIT("DIR_SEPARATOR_S"));
+    bool search = cf_str_eq(name, CF_STR_LIT("SEARCHPATH_SEPARATOR")) ||
+                  cf_str_eq(name, CF_STR_LIT("SEARCHPATH_SEPARATOR_S"));
+    if (!directory && !search) return false;
+    char separator = directory ? (cf_target_windows() ? '\\' : '/') : (cf_target_windows() ? ';' : ':');
+    bool string = name.ptr[name.len - 1] == 'S';
+    if (string) {
+        char text[] = {separator, 0};
+        *result = literal_string(p, text);
+    } else {
+        *result = vala_constant(p, (VConstant){.type = {.base = TY_I8, .byte_char = true}, .bits = separator});
+    }
+    return true;
+}
+
 static bool integer_format(VParser *p, CfStr prefix, CfStr owner, CfStr name, VExpr *result) {
     bool modifier_only = cf_str_eq(name, CF_STR_LIT("FORMAT_MODIFIER"));
     if (!modifier_only && !cf_str_eq(name, CF_STR_LIT("FORMAT"))) return false;
@@ -1501,7 +1540,8 @@ static VExpr builtin_name(VParser *p, CfStr first) {
     }
 
     VExpr native_constant;
-    if (prefix.len && (numeric_limit(p, prefix, previous, part, &native_constant) ||
+    if (prefix.len && (glib_constant(p, prefix, previous, part, &native_constant) ||
+                       numeric_limit(p, prefix, previous, part, &native_constant) ||
                        integer_format(p, prefix, previous, part, &native_constant))) return native_constant;
     if (vala_glib_callback(p, cf_str(name, length), &native_constant)) return native_constant;
     if (vala_gobject_constant(p, cf_str(name, length), &native_constant)) return native_constant;
