@@ -1325,10 +1325,7 @@ int main(int argc, char **argv) {
 #if CF_FRONTEND_VALA
     vala_cli_prepare_api(shared && uses_vala_source(native_inputs, native_count));
 #endif
-    if ((g_cf.cli_flags & CLI_OVERFLOW) &&
-        (g_cf.cli_flags & CLI_VERILOG ||
-         !(g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64 ||
-           g_cf.target_arch == ARCH_RV64 || g_cf.target_arch == ARCH_WASM)))
+    if ((g_cf.cli_flags & CLI_OVERFLOW) && !cf_target_checks_overflow())
         cf_die(0, "--overflow-checks requires ARM64, x86-64, RV64 or wasm");
     if (g_cf.cli_flags & CLI_CHECKED) {
         if (!CF_FRONTEND_CHECKED_C) cf_die(0, "checked C was disabled at build time");

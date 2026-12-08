@@ -65,6 +65,7 @@ typedef enum {
     FORTH_AND, FORTH_OR, FORTH_NOT,
     FORTH_TRUE, FORTH_FALSE,
     FORTH_PRINT_INT, FORTH_TYPE, FORTH_NARROW, FORTH_WIDEN,
+    FORTH_WRAP_ADD, FORTH_WRAP_SUB, FORTH_WRAP_MUL,
     FORTH_NEW, FORTH_BORROW, FORTH_LEN, FORTH_GET, FORTH_SET,
     FORTH_USER_WORD
 } ForthPrimitive;
@@ -79,6 +80,7 @@ static const char *const primitive_names[] = {
     [FORTH_TRUE] = "true", [FORTH_FALSE] = "false",
     [FORTH_PRINT_INT] = ".", [FORTH_TYPE] = "type",
     [FORTH_NARROW] = "i64>i32", [FORTH_WIDEN] = "i32>i64",
+    [FORTH_WRAP_ADD] = "wrap+", [FORTH_WRAP_SUB] = "wrap-", [FORTH_WRAP_MUL] = "wrap*",
     [FORTH_NEW] = "slice-new", [FORTH_BORROW] = "borrow", [FORTH_LEN] = "slice-len",
     [FORTH_GET] = "slice@", [FORTH_SET] = "slice!",
 };
@@ -395,6 +397,11 @@ static void require_hosted(ForthToken token) {
         cf_die(token.line, "tforth: '%.*s' requires a hosted native target", CF_STR_FMT(token.text));
 }
 
+static void require_checked_arithmetic(ForthToken token) {
+    if (!cf_target_checks_overflow())
+        cf_die(token.line, "tforth: '%.*s' requires a target with integer traps", CF_STR_FMT(token.text));
+}
+
 static void emit_call(ForthBody *body, const ForthWord *word, ForthToken token) {
     if (is_token(word->name, "main"))
         cf_die(token.line, "tforth: main is an entry word and cannot be called");
@@ -452,11 +459,7 @@ static void emit_literal(ForthBody *body, ForthToken token, ForthType type, int6
 static void emit_conversion(ForthBody *body, ForthToken token, bool narrow) {
     ForthValue input = pop_type(&body->stack, narrow ? FORTH_I64 : FORTH_I32, token);
     ForthValue result = new_value(body, narrow ? FORTH_I32 : FORTH_I64, token);
-    if (narrow) {
-        require_hosted(token);
-        emit("if (__tf_v%u < (-2147483647LL - 1LL) || __tf_v%u > 2147483647LL) abort();\n",
-             input.id, input.id);
-    }
+    if (narrow) require_checked_arithmetic(token);
     const char *type = value_ctype(result.type);
     emit("%s __tf_v%u = (%s)__tf_v%u;\n", type, result.id, type, input.id);
     push(&body->stack, result, token);
@@ -477,18 +480,26 @@ static void emit_operator(ForthBody *body, ForthToken token, ForthPrimitive prim
     } else {
         ForthValue left = pop_type(&body->stack, input, token);
         const char *op = operators[primitive];
-        if (primitive == FORTH_DIV || primitive == FORTH_MOD) {
-            require_hosted(token);
-            emit("if (__tf_v%u == 0 || (__tf_v%u == (-9223372036854775807LL - 1LL) && "
-                 "__tf_v%u == -1)) abort();\n", right.id, left.id, right.id);
-        }
-        if (primitive <= FORTH_MUL)
-            emit("long long __tf_v%u = (long long)((unsigned long long)__tf_v%u %s "
-                 "(unsigned long long)__tf_v%u);\n", result.id, left.id, op, right.id);
-        else
-            emit("%s __tf_v%u = __tf_v%u %s __tf_v%u;\n",
-                 value_ctype(result.type), result.id, left.id, op, right.id);
+        if (primitive <= FORTH_MOD) require_checked_arithmetic(token);
+        emit("%s __tf_v%u = __tf_v%u %s __tf_v%u;\n",
+             value_ctype(result.type), result.id, left.id, op, right.id);
     }
+    push(&body->stack, result, token);
+}
+
+static void emit_wrapping_operator(ForthBody *body, ForthToken token, ForthPrimitive primitive) {
+    ForthValue right = pop_type(&body->stack, FORTH_I64, token);
+    ForthValue left = pop_type(&body->stack, FORTH_I64, token);
+    ForthValue bits = new_value(body, FORTH_I64, token);
+    ForthValue result = new_value(body, FORTH_I64, token);
+    char op = "+-*"[primitive - FORTH_WRAP_ADD];
+    emit("unsigned long long __tf_v%u = (unsigned long long)__tf_v%u %c (unsigned long long)__tf_v%u;\n",
+         bits.id, left.id, op, right.id);
+    /* Convert the low 63 bits in range, then apply the sign bit with signed
+     * operations whose intermediate results fit. */
+    emit("long long __tf_v%u = (long long)(__tf_v%u & 9223372036854775807ULL);\n", result.id, bits.id);
+    emit("if (__tf_v%u > 9223372036854775807ULL) __tf_v%u = __tf_v%u - 9223372036854775807LL - 1LL;\n",
+         bits.id, result.id, result.id);
     push(&body->stack, result, token);
 }
 
@@ -505,6 +516,13 @@ static void check_bounds(ForthValue slice, ForthValue index) {
          slice.id, index.id, index.id, slice.id);
 }
 
+static void emit_slice_length_guard(unsigned id) {
+    /* Both the byte extent and any element-to-byte offset must fit in ptrdiff_t
+     * on the supported 64-bit hosted targets. */
+    emit("if (__tf_n%u < 0 || (unsigned long long)__tf_n%u > 9223372036854775807ULL / sizeof(long long))"
+         " abort();\n", id, id);
+}
+
 static void emit_slice_op(ForthBody *body, ForthToken token, ForthPrimitive primitive) {
     require_hosted(token);
     ForthStack *stack = &body->stack;
@@ -513,8 +531,7 @@ static void emit_slice_op(ForthBody *body, ForthToken token, ForthPrimitive prim
         ForthValue count = pop_type(stack, FORTH_I64, token);
         ForthValue owner = new_value(body, FORTH_OWNED_SLICE, token);
         emit("long long __tf_n%u = __tf_v%u;\n", owner.id, count.id);
-        emit("if (__tf_n%u < 0 || (unsigned long long)__tf_n%u > ((size_t)-1) / sizeof(long long))"
-             " abort();\n", owner.id, owner.id);
+        emit_slice_length_guard(owner.id);
         emit("long long *__tf_p%u = __tf_n%u ? calloc((size_t)__tf_n%u, sizeof(long long)) : 0;\n",
              owner.id, owner.id, owner.id);
         emit("if (__tf_n%u && !__tf_p%u) abort();\n", owner.id, owner.id);
@@ -625,6 +642,11 @@ static void emit_atom(ForthBody *body, ForthToken token) {
     case FORTH_WIDEN:
         emit_conversion(body, token, primitive == FORTH_NARROW);
         break;
+    case FORTH_WRAP_ADD:
+    case FORTH_WRAP_SUB:
+    case FORTH_WRAP_MUL:
+        emit_wrapping_operator(body, token, primitive);
+        break;
     case FORTH_NEW:
     case FORTH_BORROW:
     case FORTH_LEN:
@@ -731,16 +753,47 @@ static ForthToken emit_sequence(ForthBody *body, unsigned depth) {
     }
 }
 
+static void emit_parameter_guards(const ForthWord *word) {
+    for (unsigned i = 0; i < word->input_count; i++) {
+        ForthType type = word->inputs[i];
+        if (type == FORTH_CSTR) {
+            require_hosted(word->name);
+            emit("if (!__tf_v%u) abort();\n", i);
+        } else if (is_slice(type)) {
+            require_hosted(word->name);
+            emit_slice_length_guard(i);
+            emit("unsigned long long __tf_start%u = (unsigned long long)__tf_p%u;\n", i, i);
+            emit("unsigned long long __tf_bytes%u = (unsigned long long)__tf_n%u * sizeof(long long);\n", i, i);
+            emit("if ((!__tf_start%u && __tf_bytes%u) || (__tf_start%u & (_Alignof(long long) - 1U)) ||"
+                 " __tf_bytes%u > (~0ULL - __tf_start%u)) abort();\n", i, i, i, i, i);
+            emit("unsigned long long __tf_end%u = __tf_start%u + __tf_bytes%u;\n", i, i, i);
+        }
+    }
+    /* Shared views can overlap. If either argument owns its buffer, the
+     * described ranges must be disjoint and nonnull base addresses distinct. */
+    for (unsigned i = 0; i < word->input_count; i++) {
+        if (!is_slice(word->inputs[i])) continue;
+        for (unsigned j = i + 1; j < word->input_count; j++) {
+            if (!is_slice(word->inputs[j]) ||
+                (word->inputs[i] != FORTH_OWNED_SLICE && word->inputs[j] != FORTH_OWNED_SLICE)) continue;
+            emit("if (__tf_start%u && __tf_start%u && (__tf_start%u == __tf_start%u ||"
+                 " (__tf_bytes%u && __tf_bytes%u && __tf_start%u < __tf_end%u && __tf_start%u < __tf_end%u)))"
+                 " abort();\n", i, j, i, j, i, j, i, j, j, i);
+        }
+    }
+}
+
 static void emit_word(const ForthWord *word) {
     ForthBody body = {.lexer = word->body, .next_value = word->input_count};
     for (unsigned i = 0; i < word->input_count; i++) {
         ForthType type = word->inputs[i];
         unsigned owner = type == FORTH_OWNED_SLICE ? i + 1 : 0;
         push(&body.stack, (ForthValue){type, i, owner}, word->name);
-        body.locals += is_slice(type) ? 2 : 1;
+        body.locals += is_slice(type) ? 5 : 1; /* A slice also needs three guard locals. */
     }
     signature(word);
     emit(" {\n");
+    emit_parameter_guards(word);
     ForthToken end = emit_sequence(&body, 0);
     if (!is_token(end, ";"))
         cf_die(end.line, "tforth: unexpected '%.*s'", CF_STR_FMT(end.text));
@@ -772,5 +825,5 @@ void typed_forth_compile_pipeline(const char *source, const char *path) {
         if (!forth_words[i].is_extern) emit_word(&forth_words[i]);
     }
     g_cf.diagnostic_file = previous_file;
-    cf_compile_generated_c(forth_output);
+    cf_compile_generated_c(forth_output, cf_target_checks_overflow());
 }

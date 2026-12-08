@@ -5,6 +5,7 @@ import ctypes
 import os
 import platform
 import resource
+import shutil
 import signal
 import subprocess
 import sys
@@ -49,10 +50,15 @@ def test_cli():
         (": main ( -- i64 ) 5 factorial ; "
          ": factorial ( i64 -- i64 ) dup 1 > if dup 1 - factorial * else drop 1 then ;", 120),
         (": main ( -- i64 ) 42 true if 1 1 - + then ;", 42),
+        (": main ( -- i64 ) false if 1 0 / else 42 then ;", 42),
         (": main ( -- i64 ) 0 42 1 begin dup 0 > while 1 - -rot swap rot repeat "
          "drop drop ;", 42),
-        (": main ( -- i64 ) 9223372036854775807 1 + -9223372036854775808 = "
-         "if 42 else 1 then ;", 42),
+        (": main ( -- i64 ) 9223372036854775807 1 wrap+ -9223372036854775808 = "
+         "-9223372036854775808 1 wrap- 9223372036854775807 = and "
+         "-9223372036854775808 -1 wrap* -9223372036854775808 = and if 42 else 1 then ;", 42),
+        (": main ( -- i64 ) 9223372036854775806 1 + 9223372036854775807 = "
+         "-9223372036854775807 1 - -9223372036854775808 = and "
+         "3037000499 3037000499 * 9223372030926249001 = and if 42 else 1 then ;", 42),
         (": main ( -- i64 ) 1 slice-new true if 0 42 slice! then 0 slice@ swap drop ;", 42),
         (": main ( -- i64 ) 1 slice-new 0 42 slice! take_first ; "
          ": take_first ( owned-slice -- i64 ) 0 slice@ swap drop ;", 42),
@@ -69,11 +75,24 @@ def test_cli():
             '-2147483648 i64>i32 i32>i64 . 0 ;',
             stdout='(100%); "quote" \\ slash\t-2147483648\n', no_opt=no_opt)
         for body in ("0 slice-new 0 slice@ swap drop", "1 slice-new -1 slice@ swap drop",
-                     "1 slice-new 1 42 slice! drop 0", "1 0 /", "-9223372036854775808 -1 mod",
-                     "2147483648 i64>i32 drop 0", "-2147483649 i64>i32 drop 0"):
+                     "1 slice-new 1 42 slice! drop 0", "-1 slice-new drop 0",
+                     "1152921504606846976 slice-new drop 0"):
             run("--lang=tforth", "-e", f": main ( -- i64 ) {body} ;",
                 expected=-signal.SIGABRT, no_opt=no_opt)
+        for body, error in (
+            ("9223372036854775807 1 + drop 0", "signed integer overflow"),
+            ("-9223372036854775808 1 - drop 0", "signed integer overflow"),
+            ("3037000500 3037000500 * drop 0", "signed integer overflow"),
+            ("1 0 /", "division by zero"),
+            ("-9223372036854775808 -1 mod", "signed integer overflow"),
+            ("2147483648 i64>i32 drop 0", "integer conversion out of range"),
+            ("-2147483649 i64>i32 drop 0", "integer conversion out of range"),
+            ("2147483648", "integer conversion out of range"),
+        ):
+            run("--lang=tforth", "-e", f": main ( -- i64 ) {body} ;",
+                expected=-signal.SIGTRAP, error=error, no_opt=no_opt)
     run("--lang=typed-forth", "-e", ": main ( -- i64 ) 0 ;")
+    run("--overflow-checks", "--lang=tforth", "-e", ": main ( -- i64 ) 1 1 - ;")
 
     rejected = (
         (": main ( -- i64 )\n dup ;", "line 2: tforth: stack underflow"),
@@ -110,11 +129,13 @@ def test_cli():
     for source, error in rejected:
         run("--lang=tforth", "-e", source, expected=1, error=error)
     run("--verilog", "--lang=tforth", "-e", ": main ( -- i64 ) 1 0 / ;",
-        expected=1, error="requires a hosted native target")
+        expected=1, error="requires a target with integer traps")
 
 
 def test_library():
     lib = ctypes.CDLL(str(LIBRARY))
+    lib.cf_compile.argtypes = [ctypes.c_char_p]
+    lib.cf_compile.restype = ctypes.c_int
     lib.cf_compile_typed_forth.argtypes = [ctypes.c_char_p]
     lib.cf_compile_typed_forth.restype = ctypes.c_int
     lib.cf_last_error.restype = ctypes.c_char_p
@@ -155,6 +176,12 @@ def test_library():
     invoke_host = ctypes.CFUNCTYPE(I64, I64)(address)
     assert invoke_host(-12) == 42
 
+    assert lib.cf_compile(b"long long ordinary_add(long long n) { return n + 1; }") == 0, lib.cf_last_error()
+    address = lib.cf_get_fn(b"ordinary_add")
+    assert address
+    ordinary_add = ctypes.CFUNCTYPE(I64, I64)(address)
+    assert ordinary_add((1 << 63) - 1) == -(1 << 63)
+
 
 def test_native_output():
     if platform.machine() not in ("arm64", "aarch64"):
@@ -165,6 +192,10 @@ def test_native_output():
         for name, stdout in EXAMPLE_OUTPUTS.items():
             run("-o", binary, EXAMPLES / name)
             run(program=binary, stdout=stdout)
+        for no_opt in (False, True):
+            run("--lang=tforth", "-o", binary, "-e",
+                ": main ( -- i64 ) 9223372036854775807 1 + drop 0 ;", no_opt=no_opt)
+            run(program=binary, expected=-signal.SIGTRAP, error="signed integer overflow")
 
         words = root / "words.tforth"
         words.write_text(SUM_EXAMPLE.read_text().split(": main")[0])
@@ -202,9 +233,111 @@ def test_native_output():
         run(program=binary, stdout="42\n")
 
 
+def test_abi_guards():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        words = root / "guards.tforth"
+        words.write_text("""
+            extern mark_entered ( -- ) ;
+
+            : inspect ( slice -- i64 )
+                mark_entered slice-len swap drop
+            ;
+            : consume ( owned-slice slice -- i64 )
+                mark_entered drop drop 0
+            ;
+            : consume_two ( owned-slice owned-slice -- i64 )
+                mark_entered drop drop 0
+            ;
+            : share ( slice slice -- i64 )
+                mark_entered drop drop 0
+            ;
+            : inspect_text ( cstr -- i64 )
+                mark_entered drop 0
+            ;
+        """)
+        caller = root / "caller.c"
+        caller.write_text(r"""
+            #include <stdint.h>
+            #include <stdio.h>
+            #include <stdlib.h>
+
+            extern long long inspect(const long long *, long long);
+            extern long long consume(long long *, long long, const long long *, long long);
+            extern long long consume_two(long long *, long long, long long *, long long);
+            extern long long share(const long long *, long long, const long long *, long long);
+            extern long long inspect_text(const char *);
+
+            void mark_entered(void) { fputs("entered\n", stderr); }
+
+            int main(int argc, char **argv) {
+                long long data[2] = {0, 0};
+                switch (argv[1][0]) {
+                case 'n': return inspect(0, 1);
+                case 'l': return inspect(data, -1);
+                case 'm': return inspect((const long long *)((const char *)data + 1), 1);
+                case 'e': return inspect(data, 1152921504606846976LL);
+                case 'w': return inspect((const long long *)(uintptr_t)~7ULL, 1);
+                case 'a': return consume(data, 2, data + 1, 1);
+                case 'd': return consume_two(data, 0, data, 0);
+                case 's': return inspect_text(0);
+                default:
+                    return inspect(0, 0) || inspect(data, 2) != 2 || share(data, 2, data + 1, 1) ||
+                           consume(calloc(2, sizeof(long long)), 2, data, 2) || inspect_text("ok");
+                }
+            }
+        """)
+        for no_opt in (False, True):
+            args = ("--link", caller, words, "--")
+            run(*args, "valid", error="entered", no_opt=no_opt)
+            for mode in "nlmewads":
+                result = run(*args, mode, expected=-signal.SIGABRT, no_opt=no_opt)
+                assert "entered" not in result.stderr, result
+            if platform.machine() in ("arm64", "aarch64"):
+                binary = root / "guards"
+                run("-o", binary, caller, words, no_opt=no_opt)
+                run("valid", program=binary, error="entered")
+                for mode in "nlmewads":
+                    result = run(mode, program=binary, expected=-signal.SIGABRT)
+                    assert "entered" not in result.stderr, result
+
+
+def test_wasm_arithmetic():
+    node = shutil.which("node")
+    if not node:
+        return
+    source = """
+        : add ( i64 i64 -- i64 ) + ;
+        : product ( i64 i64 -- i64 ) * ;
+        : quotient ( i64 i64 -- i64 ) / ;
+        : narrow ( i64 -- i32 ) i64>i32 ;
+    """
+    script = """
+        const bytes = require('fs').readFileSync(process.argv[1]);
+        const { add, product, quotient, narrow } = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+        if (add(20n, 22n) !== 42n || product(6n, 7n) !== 42n ||
+            quotient(84n, 2n) !== 42n || narrow(42n) !== 42n) throw new Error('wrong arithmetic result');
+        for (const fail of [() => add(9223372036854775807n, 1n), () => product(3037000500n, 3037000500n),
+                            () => quotient(1n, 0n), () => narrow(2147483648n)]) {
+            try { fail(); } catch (error) {
+                if (error instanceof WebAssembly.RuntimeError) continue;
+                throw error;
+            }
+            throw new Error('arithmetic did not trap');
+        }
+    """
+    with tempfile.TemporaryDirectory() as directory:
+        module = Path(directory) / "arithmetic.wasm"
+        for no_opt in (False, True):
+            run("--wasm", "--lang=tforth", "-o", module, "-e", source, no_opt=no_opt)
+            run("-e", script, module, program=node)
+
+
 if __name__ == "__main__":
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     test_cli()
     test_library()
     test_native_output()
-    print("Typed Forth CLI, ownership, JIT ABI, and native output checks passed")
+    test_abi_guards()
+    test_wasm_arithmetic()
+    print("Typed Forth CLI, ownership, native output, and WebAssembly checks passed")

@@ -74,6 +74,7 @@ static size_t       s_object_ir_used, s_object_ir_capacity;
 static uint32_t     s_object_ir_next, s_object_ir_limit;
 static uint32_t     s_object_batches_loaded;
 static bool         s_check_span_declarations, s_object_span_mutates_decls;
+static bool         s_check_overflow;
 
 /* Per-function synthesis state */
 uint32_t cf_token_pos;
@@ -735,7 +736,7 @@ static void check_signed_range(uint16_t value, unsigned width, bool unsigned_sou
 /* A source conversion checks the value. Internal wire coercions also
  * normalize low bits after loads and must remain usable for that purpose. */
 static uint16_t convert_value(uint16_t value, CType from, CType to) {
-    if (g_cf.cli_flags & CLI_OVERFLOW) {
+    if (s_check_overflow) {
         unsigned source = integer_width(from), dest = integer_width(to);
         bool unsigned_source = ty_is_unsigned(from);
         if (source && dest > 1 && !ty_is_unsigned(to) &&
@@ -748,7 +749,7 @@ static uint16_t convert_value(uint16_t value, CType from, CType to) {
 }
 
 static void emit_overflow_check(uint8_t nop, uint16_t a, uint16_t b, uint16_t w, CType ct) {
-    if (!(g_cf.cli_flags & CLI_OVERFLOW)) return;
+    if (!s_check_overflow) return;
     if (ct.ptr_depth > 0 || ct.is_array || ty_is_float(ct) || ty_is_unsigned(ct)) return;
     if (ct.base != TY_I32 && ct.base != TY_I64) return;
     if (nop != OP_ADD && nop != OP_SUB && nop != OP_MUL && nop != OP_NEG) return;
@@ -785,7 +786,7 @@ static void emit_overflow_check(uint8_t nop, uint16_t a, uint16_t b, uint16_t w,
 /* INT_MIN / -1 (and INT_MIN % -1) is the one signed division overflow.  It has
  * to be checked BEFORE the division: x86-64 `idiv` raises SIGFPE on it. */
 static void emit_div_overflow_check(uint16_t a, uint16_t b, CType ct) {
-    if (!(g_cf.cli_flags & CLI_OVERFLOW)) return;
+    if (!s_check_overflow) return;
     if (ct.ptr_depth > 0 || ct.is_array || ty_is_float(ct) || ty_is_unsigned(ct)) return;
     if (ct.base != TY_I32 && ct.base != TY_I64) return;
 
@@ -802,7 +803,7 @@ static void emit_div_overflow_check(uint16_t a, uint16_t b, CType ct) {
 /* Division or remainder by zero is undefined for both signedness classes, and
  * ARM64's sdiv/udiv silently return 0 instead of faulting like x86-64. */
 static void emit_div_zero_check(uint16_t b) {
-    if (!(g_cf.cli_flags & CLI_OVERFLOW)) return;
+    if (!s_check_overflow) return;
     uint16_t is_zero = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_EQ, b,
                                  emit_const_int(0), WIRE_NONE, 0);
     emit_trap_guard(is_zero, "division by zero");
@@ -816,7 +817,7 @@ static unsigned shift_width(CType type) {
 }
 
 static void emit_shift_check(uint16_t lhs, uint16_t count, CType ct, bool left) {
-    if (!(g_cf.cli_flags & CLI_OVERFLOW)) return;
+    if (!s_check_overflow) return;
     if (ct.ptr_depth > 0 || ct.is_array || ty_is_float(ct)) return;
     unsigned width = shift_width(ct);
     uint16_t bad = emit_node(OP_CMP, FLAG_PURE | FLAG_BOOL, CC_HS, count, emit_const_int(width), WIRE_NONE, 0);
@@ -942,7 +943,7 @@ static void check_const_signed_range(ConstInt value, unsigned width, int line) {
 }
 
 static uint64_t convert_const_int(ConstInt value, CType to, bool evaluate, int line) {
-    if (evaluate && (g_cf.cli_flags & CLI_OVERFLOW)) {
+    if (evaluate && s_check_overflow) {
         unsigned dest = integer_width(to);
         if (dest > 1 && !ty_is_unsigned(to) && integer_width(value.type))
             check_const_signed_range(value, dest, line);
@@ -1008,7 +1009,7 @@ static ConstInt parse_const_primary(bool evaluate) {
         CType type = usual_arith_type(value.type, int_type);
         if (t->kind == TOK_BANG) return int_constant(!value.bits, int_type);
         if (t->kind == TOK_MINUS) {
-            if (evaluate && (g_cf.cli_flags & CLI_OVERFLOW) && !ty_is_unsigned(type)) {
+            if (evaluate && s_check_overflow && !ty_is_unsigned(type)) {
                 unsigned width = integer_width(type);
                 if (width && (int64_t)value.bits == -signed_maximum(width) - 1)
                     cf_die((int)t->line, "signed integer overflow");
@@ -1060,7 +1061,7 @@ static ConstInt const_binary(uint16_t op, ConstInt lhs, ConstInt rhs, bool evalu
     bool unsigned_op = ty_is_unsigned(type);
     uint64_t l = int_constant(lhs.bits, type).bits;
     uint64_t r = shift ? rhs.bits : int_constant(rhs.bits, type).bits;
-    if (evaluate && (g_cf.cli_flags & CLI_OVERFLOW)) check_const_arithmetic(op, l, r, type, line);
+    if (evaluate && s_check_overflow) check_const_arithmetic(op, l, r, type, line);
     uint64_t bits;
     switch (op) {
     case TOK_STAR: bits = l * r; break;
@@ -1262,7 +1263,7 @@ static void emit_mem_store(LVal lv, uint16_t val_wire) {
         return;
     }
     if (lv.kind == LV_BITFIELD) {
-        if ((g_cf.cli_flags & CLI_OVERFLOW) && lv.type.base != TY_BOOL && !ty_is_unsigned(lv.type))
+        if (s_check_overflow && lv.type.base != TY_BOOL && !ty_is_unsigned(lv.type))
             check_signed_range(val_wire, (unsigned)lv.slot >> 3, false);
         access_bitfield(lv, val_wire);
         return;
@@ -2977,7 +2978,7 @@ static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
     bool shift = op == TOK_LSHIFT || op == TOK_RSHIFT;
     CType ct = usual_arith_type(lhs.type, rhs.type);
     if (shift) {
-        if ((g_cf.cli_flags & CLI_OVERFLOW) && (!integer_width(lhs.type) || !integer_width(rhs.type)))
+        if (s_check_overflow && (!integer_width(lhs.type) || !integer_width(rhs.type)))
             cf_die((int)cur_line(), "shift requires integer operands");
         /* C: shifts use integer promotion on the LEFT operand only; the right
          * (the count) never participates in the result type.  Folding both
@@ -2989,7 +2990,7 @@ static ExprVal synth_binary_op(uint16_t op, ExprVal lhs, ExprVal rhs) {
     }
     uint16_t lw = coerce_wire(lhs.wire, lhs.type, ct);
     /* Retain the full count and sign-extend signed counts for the unsigned guard. */
-    CType count_type = shift && (g_cf.cli_flags & CLI_OVERFLOW) ? make_type(TY_U64) : ct;
+    CType count_type = shift && s_check_overflow ? make_type(TY_U64) : ct;
     uint16_t rw = coerce_wire(rhs.wire, rhs.type, count_type);
 
     if (ty_is_float(ct)) {
@@ -5355,7 +5356,7 @@ static bool try_synth_simd_for_impl(uint32_t in_s, uint32_t in_e, uint32_t body_
     if (g_cf.cli_flags & CLI_VERILOG) return false;
     /* The SIMD templates emit their own arithmetic, which would bypass the
      * per-operation overflow checks; keep those loops scalar when enabled. */
-    if (g_cf.cli_flags & CLI_OVERFLOW) return false;
+    if (s_check_overflow) return false;
     if (g_cf.target_arch == ARCH_RV64) return false; /* RV64IMAFD baseline: scalar/unrolled path */
     if (g_cf.target_arch == ARCH_XTENSA) return false; /* no SIMD on ESP32/S2/S3 */
     if (g_cf.target_arch == ARCH_WASM) return false; /* scalar MVP; Wasm SIMD is a later phase */
@@ -8590,7 +8591,7 @@ static void parse_global_bitfield(uint32_t off, const StructField *field) {
     int line = (int)cur_line();
     ConstInt value = parse_const_cond(true);
     unsigned width = field->bit_size - 1, shift = field->bit_shift;
-    if ((g_cf.cli_flags & CLI_OVERFLOW) && width && field->type.base != TY_BOOL && !ty_is_unsigned(field->type))
+    if (s_check_overflow && width && field->type.base != TY_BOOL && !ty_is_unsigned(field->type))
         check_const_signed_range(value, width, line);
     uint64_t val = field->type.base == TY_BOOL ? value.bits != 0 : value.bits;
     while (width) {
@@ -9443,7 +9444,8 @@ static bool synth_object_source_spans(void) {
 }
 #endif
 
-void cf_synth_program(void) {
+void cf_synth_program(bool check_overflow) {
+    s_check_overflow = check_overflow;
     cf_reset_ir();
     g_cf.object_ir_batched = cf_batches_object_ir();
     reset_synthesis();

@@ -61,6 +61,16 @@ value, so a caller needs a separate proof before relying on that clause.
 [Vala error handling](../vala.md#errors) ·
 [Vala compatibility roadmap](../../src/frontend/vala/ROADMAP.md)
 
+TForth verifies stack types, owner moves, and live shared borrows in its own
+frontend before lowering to C. Its joins preserve ownership and borrow
+origins and its scalar results prevent views from escaping through returns.
+It uses the ordinary C lowering for integer traps. C-ABI entry guards check
+slice lengths, alignment, address overflow, conflicting argument ranges, and
+null string arguments. The trusted caller still supplies valid storage and
+preserves alias and lifetime contracts beyond the stated arguments.
+[TForth safety and C ABI](../tforth.md#slices-and-ownership) ·
+[TForth regression tests](../../tests/test_tforth.py)
+
 Fab and the legacy micro-frontends translate to C. Fab emits `restrict` for
 pointer types, and the C parser currently consumes that qualifier without
 recording it at that point. C records GNU `nonnull` and `returns_nonnull` on
@@ -1098,10 +1108,11 @@ to signed bit-fields. Integer conversions to unsigned types preserve
 modulo behavior.
 
 The constant evaluator diagnoses invalid evaluated integer arithmetic,
-shifts, and signed conversions. Runtime invalid values trap. The flag
-requires the ordinary C frontend and rejects other frontend combinations,
-including Vala's `--checked-views` and C's `--checked`. CLI target
-selection admits ARM64, x86-64, RV64, and wasm. The regression fixtures
+shifts, and signed conversions. Runtime invalid values trap. TForth enables
+the same lowering for signed arithmetic and narrowing by default and offers
+explicit wrapping operators. The flag accepts ordinary C and TForth. It
+rejects other frontend combinations, including Vala's `--checked-views` and
+C's `--checked`. CLI target selection admits ARM64, x86-64, RV64, and wasm. The regression fixtures
 cover wide and negative counts, signed shift value boundaries, and
 integer conversions. Wasm fixtures exercise valid results and trap paths
 when Node is available.
@@ -1162,6 +1173,7 @@ mode and target advertised with the full guarantee.
 | Hosted ARM64 checked C with joinable workers. Source diagnostics and native execution. | A successful spawn transfers one owned slice. The worker has exclusive access until join synchronizes and returns ownership. The lowering trusts the POSIX runtime's spawn and join contracts. | Shared borrowed captures, checked atomic access rights, and lock guards. [SAF-014](#saf-014) |
 | Vala `--checked-views`. Source diagnostics and native examples. | Last-use checking for read-only array views, direct call effects, and local string HashTable entry borrows. Array indexing and slicing are bounds-guarded. | Checked reference-counted object borrows, nullable dereferences, and cleanup through errors or suspension. [Vala regression tests](../../tests/test_vala.py) |
 | Ordinary C `--overflow-checks`. Hosted ARM64 and wasm runtime fixtures. | Guards for covered signed arithmetic and left shifts, divide and remainder faults, full-width shift counts, and integer conversions to signed destinations. | Cover floating-point-to-integer conversions and qualify x86-64 and RV64 runtime execution. [Arithmetic regression tests](../../tests/test_correctness_fixes.py) |
+| TForth. Hosted ARM64 JIT and native executable fixtures, plus wasm scalar execution. | Static stack and ownership checks, runtime slice and ABI descriptor guards, and checked signed arithmetic and narrowing. | Foreign allocation provenance and effects remain trusted. Qualify runtime execution on additional native targets. [TForth regression tests](../../tests/test_tforth.py) |
 | Checked Verilog scalar entry point. RTL emission and scalar simulation fixtures. | The verifier checks the supported scalar control flow before emission. | Run a bounded external-memory simulation and show that the failure path completes without issuing a memory request. [SAF-012](#saf-012), [SAF-015](#saf-015). |
 
 For each claim promoted to release criteria, record a positive case, a

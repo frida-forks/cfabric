@@ -917,6 +917,12 @@ static inline bool cf_target_gpu(void) {
            g_cf.target_arch == ARCH_METAL;
 }
 
+static inline bool cf_target_checks_overflow(void) {
+    return !(g_cf.cli_flags & CLI_VERILOG) &&
+           (g_cf.target_arch == ARCH_ARM64 || g_cf.target_arch == ARCH_X64 ||
+            g_cf.target_arch == ARCH_RV64 || g_cf.target_arch == ARCH_WASM);
+}
+
 /* Bulk block memory (OP_MEM_BLOCK) is emitted on the three native codegen
  * paths; the wasm, Verilog and GPU emitters have no case for it and keep the
  * per-element unrolled form. */
@@ -1169,7 +1175,7 @@ int      cf_hw_threads(void);
 
 void     cf_lex_and_preprocess(const char *src, bool use_cli_defines);
 bool     cf_write_dependencies(FILE *out, const char *src, const char *path, const char *target);
-void     cf_synth_program(void);
+void     cf_synth_program(bool check_overflow);
 uint32_t cf_array_dimension(uint32_t length, uint32_t next, int line);
 CType    cf_array_element(CType t);
 uint32_t cf_type_size(CType t);
@@ -1346,7 +1352,7 @@ void     cf_netlist_dump(FILE *f, const char *tu_label);
 bool     cf_ir_validate(const char *stage);
 
 int      cf_compile_pipeline(const char *src);
-int      cf_compile_generated_c(const char *src);
+int      cf_compile_generated_c(const char *src, bool check_overflow);
 int      cf_codegen(int64_t start, int64_t parsed, int64_t lowered);
 int      cf_codegen_object_batches(int64_t start, int64_t parsed, int64_t lowered,
                                    bool (*load)(void *), void *context);

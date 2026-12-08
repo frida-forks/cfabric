@@ -46,15 +46,18 @@ borrows agree.
 Use `( ... )` for comments and a backslash for a line comment. Literals are
 signed decimal `i64` values and `true` or `false`. Integer words include
 `+`, `-`, `*`, `/`, `mod`, `=`, `<>`, `<`, `<=`, `>`, and `>=`.
-Addition, subtraction, and multiplication wrap at 64 bits. Division rounds
-toward zero. Division and remainder abort on a zero divisor or the signed
-overflow case. Boolean words are `and`, `or`, and `not`. Stack words are
+Addition, subtraction, and multiplication trap on signed `i64` overflow.
+Division rounds toward zero. Division and remainder trap on a zero divisor
+or on `INT64_MIN` with a divisor of `-1`. Use `wrap+`, `wrap-`, or `wrap*` for
+explicit arithmetic modulo 2⁶⁴. Boolean words are `and`, `or`, and `not`. Stack words are
 `dup`, `over`, `swap`, `rot`, `-rot`, `2swap`, and `drop`.
 
 Double-quoted literals push `cstr` values. They support `\n`, `\r`, `\t`,
 `\\`, and `\"`. `type ( cstr -- )` prints text and `. ( i64 -- )` prints
 a decimal integer followed by a newline. `i32>i64` widens a signed integer.
-On hosted native targets, `i64>i32` checks the range and aborts on overflow.
+`i64>i32` checks the range and traps on overflow. Checked arithmetic and
+narrowing use CFabric's existing integer lowering on ARM64, x86-64, RV64, and
+WebAssembly. Targets without integer traps reject these checked words.
 
 ## Slices and ownership
 
@@ -70,8 +73,8 @@ On hosted native targets, `i64>i32` checks the range and aborts on overflow.
 `S` is either slice type. Indices start at zero. `slice!` takes the index
 below the value. `slice-new` returns a zero-filled slice and aborts on an
 invalid length or allocation failure. Indexing aborts for out-of-range
-indices. Slice words and guarded division and remainder require a hosted
-native target.
+indices. Slice words require a hosted native target. Slice lengths must fit
+in the target's signed pointer difference type after scaling to bytes.
 
 An owned slice can be moved around the stack or transferred to a word
 that takes `owned-slice`. Every normal path must consume each owner by
@@ -79,7 +82,9 @@ releasing it or transferring it. A borrow lives while any copy of its
 `slice` remains on the stack. During that time, the compiler rejects writes
 to the owner, releases, and transfers. Passing a `slice` to a word consumes
 that view argument. Word results are scalars, so a borrow cannot escape
-through a return.
+through a return. TForth checks these rules in its typed stack before
+lowering. Branches and loop back-edges must agree on the types, owners, and
+borrow origins they carry.
 
 ## Calling C
 
@@ -88,7 +93,8 @@ and call it by name. Match the C prototype using `i32` for `int`, `i64` for
 `long long`, `bool` for `_Bool`, and `cstr` for `const char *` arguments.
 Results can be `i32`, `i64`, `bool`, or empty for `void`. C callees receive
 `cstr` arguments as read-only, NUL-terminated strings for the duration of
-the call.
+the call. `extern` is a trusted declaration. The callee must honor the ABI,
+return normally, and preserve the lifetime of TForth values.
 
 ```forth
 extern puts ( cstr -- i32 ) ;
@@ -109,10 +115,18 @@ writes an executable. Extern calls and printing require a hosted native target.
 A `slice` parameter in a TForth word expands to `const long long *` followed
 by a `long long` element count.
 An `owned-slice` parameter uses `long long *` and the same count. C callers
-must supply a valid array for the stated count for the duration of the call.
-A null pointer can represent an empty slice. Ownership transfers from C
-require a uniquely owned, `free`-compatible allocation with no aliases among
-the other slice arguments.
+must supply a valid, initialized array for the duration of the call. A null
+pointer can represent an empty slice. Entry guards reject negative or
+oversized lengths, null pointers for nonempty slices, misaligned addresses,
+and ranges whose end wraps. Two shared views can overlap. A range that
+overlaps an owned argument, or shares its nonnull base address, aborts before
+the word runs. `cstr` entries also reject null.
+
+C callers must establish the actual allocation extent, lifetime, and aliases
+outside the argument list. Ownership transfers require a uniquely owned,
+`free`-compatible allocation with the stated extent. C string callers must
+provide readable, NUL-terminated storage. Runtime traps terminate without
+unwinding. Normal ownership cleanup follows the word's stack effect.
 
 To run a file directly, define `main` with `( -- i64 )`. It lowers to C
 `int main(void)`. Library words can be compiled with
