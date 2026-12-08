@@ -284,6 +284,23 @@ static unsigned char literal_byte(VToken token, size_t *index) {
     case 't': return '\t';
     case 'v': return '\v';
     case '\\': case '"': case '\'': case '$': return c;
+    case 'x': {
+        unsigned value = 0;
+        size_t start = *index;
+        while (*index < token.text.len) {
+            unsigned char next = (unsigned char)token.text.ptr[*index];
+            unsigned digit;
+            if (next >= '0' && next <= '9') digit = next - '0';
+            else if (next >= 'a' && next <= 'f') digit = next - 'a' + 10;
+            else if (next >= 'A' && next <= 'F') digit = next - 'A' + 10;
+            else break;
+            value = value * 16 + digit;
+            if (value > UINT8_MAX) cf_die(token.line, "Vala: hex escape sequence out of range");
+            (*index)++;
+        }
+        if (*index == start) cf_die(token.line, "Vala: expected a hexadecimal escape digit");
+        return (unsigned char)value;
+    }
     case '0':
         c = 0;
         for (int digit = 0; digit < 2 && *index < token.text.len; digit++) {

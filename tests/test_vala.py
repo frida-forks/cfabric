@@ -6706,6 +6706,17 @@ def test_defaults_after_outputs(directory, hosted):
         expect(run(executable), code=42)
 
 
+def test_hex_escapes(directory):
+    source = fixture(directory, "hex_escapes.vala", r"""
+        const string sentinel = "\xEF\xBF\xBC";
+        int main () { return sentinel == "￼" && '\x00041' == 'A' ? 42 : 1; }
+    """)
+    expect(run(CFABRIC, source), code=42)
+    invalid = fixture(directory, "bad_hex_escape.vala", r'void main () { print ("\x4142"); }')
+    result = run(CFABRIC, invalid)
+    assert result.returncode == 1 and "hex escape sequence out of range" in result.stderr, result
+
+
 def test_diagnostic_locations(directory):
     source = fixture(directory, "diagnostic.vala",
                      "void empty (out int value) {\n    value++;\n}\nvoid main () {}\n")
@@ -6747,6 +6758,7 @@ def main():
         hosted = platform.machine() in ("arm64", "aarch64")
         test_source_semantics(directory, hosted)
         test_defaults_after_outputs(directory, hosted)
+        test_hex_escapes(directory)
         test_diagnostic_locations(directory)
         test_regex_literals(directory, hosted)
         test_array_membership(directory, hosted)
