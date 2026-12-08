@@ -217,6 +217,7 @@ golden-check:
 # install of `xtensa-esp-elf` to run it.
 test-xtensa-enc:
 	@python3 tests/test_xtensa_enc.py; rc=$$?; \
+	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
 
 test-z80-enc:
 	@python3 tests/test_z80_enc.py
@@ -226,7 +227,6 @@ z80-mandelbrot: $(TARGET)
 	./$(TARGET) --arch=z80 -o build/z80/mandel_cpm.com examples/mandelbrot_z80.c
 	./$(TARGET) --arch=z80 -o build/z80/mandel_spectrum.sna examples/mandelbrot_spectrum.c
 	./$(TARGET) --arch=z80 -o build/z80/mandel_msx.rom examples/mandelbrot_msx.c
-	if [ $$rc -ne 0 ] && [ $$rc -ne 77 ]; then exit $$rc; fi
 
 # End-to-end ESP32/Xtensa images under QEMU's `sim` machine.  QEMU is not a
 # build dependency; without it (or before building) the test skips (77).
