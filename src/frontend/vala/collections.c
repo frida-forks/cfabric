@@ -348,16 +348,21 @@ static VType hash_iter_table(VParser *p, const VRecord *iter) {
                                                  iter->key_type, iter->element_type));
 }
 
+static uint16_t hash_iter_storage(VParser *p, const VRecord *record, uint16_t table) {
+    uint16_t address = vala_stack(p, record->size, record->align);
+    const VBinding init = {"HashTableIter", "g_hash_table_iter_init", TYPE(TY_VOID),
+                           {PTR, PTR}, 2, false, V_BIND_GLIB};
+    vala_call_binding(p, &init, (VExpr[]){vala_value(VP(TY_VOID), address),
+                                        vala_value(VP(TY_VOID), table)}, 2);
+    return address;
+}
+
 static VExpr hash_iter_construct(VParser *p, VType type, const VRecord *record, CfStr name,
                                 VExpr *args, uint8_t count) {
     if (name.len || count != 1 || args[0].argument_mode != V_IN)
         cf_die(vala_line(p), "Vala: HashTableIter expects one hash table");
     VExpr table = vala_convert(p, args[0], hash_iter_table(p, record), false);
-    uint16_t address = vala_stack(p, record->size, record->align);
-    const VBinding init = {"HashTableIter", "g_hash_table_iter_init", TYPE(TY_VOID),
-                           {PTR, PTR}, 2, false, V_BIND_GLIB};
-    vala_call_binding(p, &init, (VExpr[]){vala_value(VP(TY_VOID), address),
-                                        vala_value(VP(TY_VOID), table.wire)}, 2);
+    uint16_t address = hash_iter_storage(p, record, table.wire);
     vala_discard(p, table);
     return vala_value(type, address);
 }
@@ -944,6 +949,12 @@ static VExpr value_array_method(VParser *p, VExpr receiver, VType element, CfStr
     return vala_value(VT(TY_VOID), V_NONE);
 }
 
+static VExpr hash_iter_step(VParser *p, VExpr *arguments) {
+    const VBinding next = {"HashTableIter.next", "g_hash_table_iter_next", TYPE(TY_BOOL),
+                           {PTR, PTR, PTR}, 3, false, V_BIND_GLIB};
+    return vala_call_binding(p, &next, arguments, 3);
+}
+
 static VExpr hash_iter_next(VParser *p, const VRecord *iter, VExpr receiver, VExpr *args, uint8_t count) {
     if (count != 2) cf_die(vala_line(p), "Vala: HashTableIter.next expects key and value outputs");
     VType element[] = {iter->key_type, iter->element_type};
@@ -962,9 +973,7 @@ static VExpr hash_iter_next(VParser *p, const VRecord *iter, VExpr receiver, VEx
         vala_store_pointer(p, address, 0, vala_int(p, 0));
         values[i + 1] = vala_value(pointer, address);
     }
-    const VBinding next = {"HashTableIter.next", "g_hash_table_iter_next", TYPE(TY_BOOL),
-                           {PTR, PTR, PTR}, 3, false, V_BIND_GLIB};
-    VExpr result = vala_call_binding(p, &next, values, 3);
+    VExpr result = hash_iter_step(p, values);
     for (uint8_t i = 0; i < 2; i++) {
         if (args[i].type.base == V_NULL) continue;
         VExpr item = element_result(p, element[i], vala_load_pointer(p, values[i + 1].wire, 0));
@@ -972,6 +981,58 @@ static VExpr hash_iter_next(VParser *p, const VRecord *iter, VExpr receiver, VEx
         vala_assign_output(p, args[i], item);
     }
     return result;
+}
+
+VType vala_collection_foreach_type(VParser *p, VType type) {
+    VUnit *u = p->unit;
+    VRecord *record = &u->records[type.base - TY_STRUCT_BASE];
+    if (!record->collection_visit) {
+        if (u->delegate_count == MAX_STRUCTS) cf_die(vala_line(p), "Vala: too many delegate types");
+        uint16_t id = u->delegate_count++;
+        record->collection_visit = id + 1;
+        uint8_t count = record->collection == V_COLLECTION_SET ? 1 : 2;
+        u->delegates[id] = (VDelegate){.name = CF_STR_LIT("foreach"), .space = CF_STR_LIT("GLib"),
+            .enclosing = V_NO_RECORD, .result = VT(TY_VOID), .count = count,
+            .params = (uint32_t)u->param_count};
+        u->params = vala_grow(u->params, &u->param_capacity, sizeof(*u->params), u->param_count + count);
+        VType types[] = {record->key_type, record->element_type};
+        for (uint8_t i = 0; i < count; i++) {
+            VType item = types[i];
+            item.unowned = reference_element(p, item);
+            u->params[u->param_count++] = (VParam){.type = item};
+        }
+    }
+    return VT(V_DELEGATE_BASE + record->collection_visit - 1);
+}
+
+void vala_collection_foreach(VParser *p, VExpr table, VExpr callback) {
+    const VRecord *record = &p->unit->records[table.type.base - TY_STRUCT_BASE];
+    callback = vala_convert(p, callback, vala_collection_foreach_type(p, table.type), false);
+    uint16_t iter = collection_record(p, V_COLLECTION_HASH_ITER, CF_STR_LIT("HashTableIter"),
+                                      record->key_type, record->element_type);
+    uint16_t address = hash_iter_storage(p, &p->unit->records[iter], table.wire);
+    uint8_t count = record->collection == V_COLLECTION_SET ? 1 : 2;
+    VType pointer = VP(TY_VOID);
+    VExpr arguments[] = {
+        vala_value(pointer, address),
+        vala_value(pointer, vala_stack(p, cf_ptr_size(), cf_ptr_size())),
+        vala_value(pointer, count == 2 ? vala_stack(p, cf_ptr_size(), cf_ptr_size()) : vala_int(p, 0)),
+    };
+    uint32_t loop = cf_new_label(vala_line(p)), done = cf_new_label(vala_line(p));
+    vala_branch(p, OP_LABEL, V_NONE, loop);
+    VExpr found = hash_iter_step(p, arguments);
+    vala_branch(p, OP_BRZ, found.wire, done);
+    VType types[] = {record->key_type, record->element_type};
+    VExpr items[2];
+    for (uint8_t i = 0; i < count; i++)
+        items[i] = element_result(p, types[i], vala_load_pointer(p, arguments[i + 1].wire, 0));
+    VExpr borrowed = callback;
+    borrowed.owned_reference = false;
+    vala_call_delegate(p, borrowed, items, count);
+    vala_branch(p, OP_JMP, V_NONE, loop);
+    vala_branch(p, OP_LABEL, V_NONE, done);
+    vala_discard(p, callback);
+    vala_discard(p, table);
 }
 
 static VExpr hash_iter_method(VParser *p, const VRecord *record, VExpr receiver, CfStr name,

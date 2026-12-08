@@ -1219,6 +1219,15 @@ static VExpr member(VParser *p, VExpr receiver, bool arrow) {
             vala_collection_sort(p, receiver, compare);
             return vala_value(VT(TY_VOID), V_NONE);
         }
+        if ((decl->collection == V_COLLECTION_HASH || decl->collection == V_COLLECTION_SET) &&
+            cf_str_eq(name, CF_STR_LIT("foreach"))) {
+            vala_expect(p, '(', "'(' after foreach");
+            VExpr callback = vala_expected_expr(p, vala_collection_foreach_type(p, receiver.type));
+            vala_expect(p, ')', "')' after collection callback");
+            p->temporaries = temporary.parent;
+            vala_collection_foreach(p, receiver, callback);
+            return vala_value(VT(TY_VOID), V_NONE);
+        }
         uint8_t count = arguments(p, args, 0);
         p->temporaries = temporary.parent;
         return vala_collection_method(p, storage, receiver, name, args, count);

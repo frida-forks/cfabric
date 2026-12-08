@@ -2058,6 +2058,30 @@ def test_hash_table_iterator(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_hash_collection_foreach(directory, hosted):
+    source = fixture(directory, "hash_collection_foreach.vala", """
+        int main () {
+            var values = new HashTable<int, string> (direct_hash, direct_equal);
+            values.insert (-3, "one");
+            values.insert (30, "two");
+            var unique = new GenericSet<string> (str_hash, str_equal);
+            unique.add ("value");
+            unique.add ("more");
+            int total = 0;
+            values.foreach ((key, value) => { total += key + value.length; });
+            unique.foreach ((value) => { total += value.length; });
+            return total;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "hash_collection_foreach"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_boxed_hash_keys(directory, hosted):
     source = fixture(directory, "boxed_hash_keys.vala", """
         int main () {
@@ -6976,6 +7000,7 @@ def main():
         test_large_vapi(directory)
         test_boxed_hash_keys(directory, hosted)
         test_hash_table_iterator(directory, hosted)
+        test_hash_collection_foreach(directory, hosted)
         test_native_string_constants(directory, hosted)
         test_native_enum_constants(directory, hosted)
         test_struct_initializers(directory, hosted)
