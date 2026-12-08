@@ -2353,6 +2353,27 @@ def test_native_variadic_objects(directory, hosted):
         expect(run(executable, env=env), code=42)
 
 
+def test_native_variadic_outputs(directory, hosted):
+    source = fixture(directory, "native_variadic_outputs.vala", """
+        int main () {
+            var tuple = new Variant ("(ibsi)", 20, true, "ready", 22);
+            int left, right;
+            bool ok;
+            string text = "before";
+            tuple.get ("(ibsi)", out left, out ok, out text, out right);
+            if (!ok || text != "ready") return 1;
+            return left + right;
+        }
+    """)
+    args = (CFABRIC, "--pkg", "glib-2.0")
+    env = {**os.environ, "G_DEBUG": "fatal-warnings"}
+    expect(run(*args, source, env=env), code=42)
+    if hosted:
+        executable = directory / "native_variadic_outputs"
+        expect(run(*args, "-o", executable, source))
+        expect(run(executable, env=env), code=42)
+
+
 def test_native_consuming_calls(directory, hosted):
     if not hosted:
         return
@@ -7655,6 +7676,7 @@ def main():
         test_glib_variadic_sentinel(directory, hosted)
         test_native_consuming_calls(directory, hosted)
         test_native_variadic_objects(directory, hosted)
+        test_native_variadic_outputs(directory, hosted)
         test_glib_log_macros(directory, hosted)
         test_native_namespace_prefixes(directory, hosted)
         test_glib_string_comparison(directory, hosted)

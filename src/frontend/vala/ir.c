@@ -1088,7 +1088,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     VExpr terminated_arrays[MAX_CALL_ARGS];
     uint8_t terminated_count = 0;
     uint16_t native_references[MAX_CALL_ARGS];
-    uint16_t bool_references[MAX_CALL_ARGS];
+    uint16_t bool_references[MAX_CALL_ARGS] = {0};
     bool omitted_out[MAX_CALL_ARGS] = {0};
     uint8_t callback_count = 0;
     uint8_t used = 0;
@@ -1205,7 +1205,20 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
     bool property_values = function->external && function->core != V_NONE &&
                            !strcmp(g_cf.externs[function->core].name, "g_object_set");
     for (uint8_t i = function->count; i < count; i++) {
-        if (property_values && args[i].argument_mode == V_IN && vala_is_strv(args[i].type)) {
+        if (function->external && args[i].argument_mode == V_OUT) {
+            VType type = args[i].type;
+            VType value = type;
+            value.stars--;
+            if (value.array || vala_delegate_has_target(p, value))
+                cf_die(vala_line(p), "Vala: unsupported variadic output type");
+            outputs[i] = temporary_output(p, type);
+            uint16_t address = outputs[i].wire;
+            if (vala_native_bool_reference(&(VParam){.type = type, .mode = V_OUT})) {
+                address = bool_references[i] = vala_bridge_bool_reference(p, address, V_OUT, true);
+                type = VP(TY_I32);
+            }
+            lowered[used++] = vala_value(type, address);
+        } else if (property_values && args[i].argument_mode == V_IN && vala_is_strv(args[i].type)) {
             VExpr terminated = copy_terminated_array(p, args[i], false);
             terminated_arrays[terminated_count++] = terminated;
             lowered[used++] = vala_value(VP(TY_VOID), terminated.wire);
@@ -1263,7 +1276,10 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         if (param->mode == V_OUT) outputs[i] = delegate;
         else vala_assign(p, argument_storage(args[i], type), delegate, false);
     }
-    if (throws) vala_check_call_error(p, error_address, receiver, args, count, outputs, function->count);
+    for (uint8_t i = function->count; i < count; i++) {
+        if (bool_references[i]) vala_write_bool_reference(p, outputs[i].wire, bool_references[i], false);
+    }
+    if (throws) vala_check_call_error(p, error_address, receiver, args, count, outputs, count);
     if (function->external) for (uint8_t i = 0; i < function->count; i++) {
         const VParam *param = &p->unit->params[function->params + i];
         if (!param->type.array || param->mode == V_IN) continue;
@@ -1273,7 +1289,7 @@ static VExpr call_function(VParser *p, const VFunction *function, VExpr receiver
         validate_native_array(p, vala_rvalue(p, storage));
     }
     if (!function->parameter_default) {
-        for (uint8_t i = 0; i < function->count; i++)
+        for (uint8_t i = 0; i < count; i++)
             if (args[i].argument_mode == V_OUT) vala_assign_output(p, args[i], outputs[i]);
     }
     if (op == OP_CORE_CALL && contracts->requires) {
